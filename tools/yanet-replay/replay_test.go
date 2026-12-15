@@ -38,9 +38,13 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	readinesspb "github.com/yanet-platform/yanet2/common/readinesspb/v1"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
@@ -350,6 +354,141 @@ func (m *countingInspect) Inspect(
 ) (*ynpb.InspectResponse, error) {
 	m.calls.Add(1)
 	return &ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{}}, nil
+}
+
+// gatewayScopeName is the scope of the gateway as the gateway spells it,
+// which the fake below answers and no other.
+const gatewayScopeName = "gateway"
+
+// servingReadiness is the readiness service of a fake gateway: it answers
+// the scope of the gateway as not ready for as many calls as the test
+// says, then as ready or with the status the test says. A scope it is not
+// asked for, or any scope at all when mute, it leaves out.
+type servingReadiness struct {
+	ynpb.UnimplementedReadinessServiceServer
+	notReady atomic.Int64
+	// ending is the status the service answers once it waits no more; nil
+	// has it answer ready.
+	ending error
+	// mute has the service answer no scope at all.
+	mute  bool
+	calls atomic.Int64
+}
+
+func (m *servingReadiness) Ready(
+	ctx context.Context,
+	request *readinesspb.ReadyRequest,
+) (*readinesspb.ReadyResponse, error) {
+	m.calls.Add(1)
+	state := readinesspb.State_STATE_READY
+	if m.notReady.Add(-1) >= 0 {
+		state = readinesspb.State_STATE_NOT_READY
+	} else if m.ending != nil {
+		return nil, m.ending
+	}
+	response := &readinesspb.ReadyResponse{}
+	if !m.mute {
+		for _, name := range request.GetScopes() {
+			if name == gatewayScopeName {
+				response.Scopes = append(response.Scopes, &readinesspb.Scope{Name: name, State: state})
+			}
+		}
+	}
+	return response, nil
+}
+
+// Test_WaitReady_WaitsForTheGatewayToSaySo verifies that the wait for a
+// gateway ends when it reports its scope ready and not before: the gateway
+// serves before the services it hosts have registered, so a call made
+// earlier can meet one it does not know. A gateway that never turns ready
+// ends the wait with the context, and so does a call that reports the end
+// of the context, which it does a moment before the context itself. An
+// answer that names no scope of the gateway fails the wait at once: there
+// is nothing there to wait for.
+func Test_WaitReady_WaitsForTheGatewayToSaySo(t *testing.T) {
+	dial := func(t *testing.T, readiness *servingReadiness) *grpc.ClientConn {
+		t.Helper()
+
+		listener := bufconn.Listen(1 << 20)
+		server := grpc.NewServer()
+		ynpb.RegisterReadinessServiceServer(server, readiness)
+		served := make(chan error, 1)
+		go func() { served <- server.Serve(listener) }()
+		t.Cleanup(func() {
+			server.Stop()
+			<-served
+		})
+		connection, err := yanetsnap.Dial(yanetsnap.Endpoint{
+			Target: "passthrough:///fake",
+			Dialer: func(ctx context.Context, _ string) (net.Conn, error) {
+				return listener.DialContext(ctx)
+			},
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, connection.Close()) })
+		return connection
+	}
+
+	// The gateway turns ready after three answers that say it is not.
+	notYet := &servingReadiness{}
+	notYet.notReady.Store(3)
+	require.NoError(t, waitReady(t.Context(), dial(t, notYet)))
+	require.GreaterOrEqual(t, notYet.calls.Load(), int64(4), "the wait asks until the gateway is ready")
+
+	// One that never does ends the wait with the context.
+	never := &servingReadiness{}
+	never.notReady.Store(1 << 62)
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, waitReady(ctx, dial(t, never)), context.DeadlineExceeded)
+
+	// An answer that names no scope of the gateway is not waited out.
+	mute := &servingReadiness{mute: true}
+	require.ErrorContains(t, waitReady(t.Context(), dial(t, mute)),
+		`the gateway reports no scope "gateway" of its own`)
+	require.Equal(t, int64(1), mute.calls.Load(), "the wait stops at the first such answer")
+
+	// A call that reports the end of its context ends the wait with it.
+	cases := []struct {
+		name   string
+		status error
+		want   error
+	}{
+		{name: "cancelled", status: status.Error(codes.Canceled, "stopped"), want: context.Canceled},
+		{name: "past its deadline", status: status.Error(codes.DeadlineExceeded, "late"), want: context.DeadlineExceeded},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ended := &servingReadiness{ending: tc.status}
+			ended.notReady.Store(2)
+
+			require.ErrorIs(t, waitReady(t.Context(), dial(t, ended)), tc.want)
+			require.Equal(t, int64(3), ended.calls.Load(), "the wait asks until the call reports the end")
+		})
+	}
+}
+
+// Test_NewInstance_CostsLittleHeap verifies that an instance leaves little
+// in the heap once it is closed. The connection of the harness once took
+// two buffers of a gigabyte each, which a repeated test piled up until the
+// machine ran out of memory.
+func Test_NewInstance_CostsLittleHeap(t *testing.T) {
+	runtime.GC()
+	var before runtime.MemStats
+	runtime.ReadMemStats(&before)
+
+	t.Run("instance", func(t *testing.T) {
+		instance := newInstance(t, planHarness(&yanetsnap.Snapshot{Instance: &ynpb.InstanceInfo{}}, nil, 0), "")
+		_, err := yanetsnap.ReadInstance(t.Context(), instance.Connection())
+		require.NoError(t, err)
+	})
+
+	runtime.GC()
+	runtime.GC()
+	var after runtime.MemStats
+	runtime.ReadMemStats(&after)
+	left := int64(after.HeapAlloc) - int64(before.HeapAlloc)
+	require.Less(t, left, int64(heapBudget), "bytes of heap an instance leaves behind")
 }
 
 // Test_NewInstance_RefusesAnAddressAnotherServerHolds verifies that an

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -144,4 +145,52 @@ func Test_ObjectPath_KeepsEveryNameAFileOfItsOwn(t *testing.T) {
 	// A name that is a file name already keeps its spelling.
 	require.Equal(t, "functions/fn:a_b.json", yanetsnap.ObjectPath(yanetsnap.KindFunction, "", "fn:a_b"))
 	require.Equal(t, "functions/acl0.json", yanetsnap.ObjectPath(yanetsnap.KindFunction, "", "acl0"))
+}
+
+// Test_ObjectPath_KeepsTheEscapeOfANameFromThatName verifies that a name
+// and the name that reads as its escape make two file names: one file
+// for both would hold one object under the name of the other.
+func Test_ObjectPath_KeepsTheEscapeOfANameFromThatName(t *testing.T) {
+	escaped := yanetsnap.ObjectPath(yanetsnap.KindConfig, "acl", "a/b")
+	literal := strings.TrimSuffix(strings.TrimPrefix(escaped, "configs/acl/"), ".json")
+	require.NotEqual(t, "a/b", literal)
+
+	// Every name of the list makes a file name of its own, whatever the
+	// gateway allows in a name.
+	names := []string{"a/b", "a b", "a_b", literal, "a-b-0123456789", "a_b-c14cddc0-01234567", "", ".", ".."}
+	paths := map[string]string{}
+	for _, name := range names {
+		path := yanetsnap.ObjectPath(yanetsnap.KindConfig, "acl", name)
+		require.NotContains(t, path, " ", name)
+		first, taken := paths[path]
+		require.False(t, taken, "the names %q and %q make one file name", first, name)
+		paths[path] = name
+	}
+}
+
+// Test_Writer_RefusesTwoObjectsUnderOneFile verifies that a second object
+// whose entry names the file of one captured before is refused before its
+// document is written: written and then refused, it would replace the
+// first, and the manifest would read it under both names.
+func Test_Writer_RefusesTwoObjectsUnderOneFile(t *testing.T) {
+	directory := t.TempDir()
+	writer, err := yanetsnap.NewWriter(directory, "test")
+	require.NoError(t, err)
+	first := yanetsnap.Entry{Kind: yanetsnap.KindConfig, Type: "acl", Name: "one", Path: "configs/acl/one.json"}
+	second := yanetsnap.Entry{Kind: yanetsnap.KindConfig, Type: "acl", Name: "two", Path: "configs/acl/one.json"}
+
+	require.NoError(t, writer.Capture(first, &aclpb.ShowConfigResponse{Name: "one"}))
+	err = writer.Capture(second, &aclpb.ShowConfigResponse{Name: "two"})
+
+	require.ErrorContains(t, err, "configs/acl/one.json is the file of an object captured before")
+	manifest, err := writer.Finish()
+	require.NoError(t, err)
+	require.Equal(t, []yanetsnap.Entry{first}, manifest.Files)
+
+	// The file still holds the first object alone.
+	stored := &aclpb.ShowConfigResponse{}
+	document, err := os.ReadFile(filepath.Join(directory, first.Path))
+	require.NoError(t, err)
+	require.NoError(t, yanetsnap.Decode(document, stored))
+	require.Equal(t, "one", stored.GetName())
 }

@@ -19,6 +19,7 @@ import (
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	plainpb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
+	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
@@ -41,6 +42,19 @@ type fakeFunctions struct {
 
 func (m *fakeFunctions) Get(ctx context.Context, request *ynpb.GetFunctionRequest) (*ynpb.GetFunctionResponse, error) {
 	return &ynpb.GetFunctionResponse{Function: &ynpb.Function{Id: request.GetId()}}, nil
+}
+
+// fakeACL returns the configuration of the access control it is asked
+// for, named as it is asked.
+type fakeACL struct {
+	aclpb.UnimplementedACLServiceServer
+}
+
+func (m *fakeACL) ShowConfig(
+	ctx context.Context,
+	request *aclpb.ShowConfigRequest,
+) (*aclpb.ShowConfigResponse, error) {
+	return &aclpb.ShowConfigResponse{Name: request.GetName()}, nil
 }
 
 // fakePorts returns a port that binds no pipeline, whatever port is asked.
@@ -329,6 +343,42 @@ func Test_Dump_RecordsAClassItCouldNotList(t *testing.T) {
 				yanetsnap.Compare(empty, snapshot, yanetsnap.CompareOptions{Messages: true}))
 		})
 	}
+}
+
+// Test_Dump_KeepsTwoObjectsWhoseNamesEscapeAlike verifies that two
+// objects whose names would make one file name, a name with a byte a file
+// name does not take and the name that reads as its escape, are captured
+// apart: each keeps its own file and its own message, where one file for
+// both would replay one under the name of the other.
+func Test_Dump_KeepsTwoObjectsWhoseNamesEscapeAlike(t *testing.T) {
+	escaped := yanetsnap.ObjectPath(yanetsnap.KindConfig, "acl", "a/b")
+	literal := strings.TrimSuffix(strings.TrimPrefix(escaped, "configs/acl/"), ".json")
+	inspected := &ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{
+		CpConfigs: []*ynpb.CPConfigInfo{{Type: "acl", Name: "a/b"}, {Type: "acl", Name: literal}},
+	}}
+
+	snapshot, problems := captureFrom(t, inspected, func(server *grpc.Server) {
+		aclpb.RegisterACLServiceServer(server, &fakeACL{})
+	})
+
+	require.Empty(t, problems)
+	require.True(t, snapshot.Manifest.Complete)
+	require.Len(t, snapshot.Configs, 2)
+	var names []string
+	for _, config := range snapshot.Configs {
+		names = append(names, config.Name)
+		response, ok := config.Response.(*aclpb.ShowConfigResponse)
+		require.True(t, ok)
+		require.Equal(t, config.Name, response.GetName(), "each configuration reads back under its own name")
+	}
+	require.ElementsMatch(t, []string{"a/b", literal}, names)
+	paths := map[string]bool{}
+	for _, entry := range snapshot.Manifest.Files {
+		if entry.Kind == yanetsnap.KindConfig {
+			paths[entry.Path] = true
+		}
+	}
+	require.Len(t, paths, 2)
 }
 
 // Test_Dump_NamesAMapItCouldNotRead verifies that a map the gateway

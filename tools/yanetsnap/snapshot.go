@@ -216,15 +216,27 @@ type Writer struct {
 
 	dir      string
 	manifest Manifest
+	// written are the paths of the files captured so far: no two objects
+	// of a snapshot share one.
+	written map[string]bool
 }
 
 // Capture stores the message a read returned under the path the entry
 // names, or fails naming the object: a message that has no document, or
-// whose document does not read back as itself, is not stored.
+// whose document does not read back as itself, is not stored, and neither
+// is one whose file an object captured before holds.
 func (m *Writer) Capture(entry Entry, message proto.Message) error {
+	if m.written[entry.Path] {
+		return fmt.Errorf("%s %s: %s is the file of an object captured before",
+			entry.Kind, describe(entry), entry.Path)
+	}
 	if err := m.capture(entry, message); err != nil {
 		return fmt.Errorf("%s %s: %w", entry.Kind, describe(entry), err)
 	}
+	if m.written == nil {
+		m.written = map[string]bool{}
+	}
+	m.written[entry.Path] = true
 	m.manifest.Files = append(m.manifest.Files, entry)
 	return nil
 }
@@ -346,7 +358,9 @@ func sectionDirectory(kind string) string {
 // Device names hold colons and function names colons and equals signs, so
 // those stay. Any other byte outside letters, digits and the punctuation
 // of names becomes an underscore, and a name that had to change carries a
-// digest of itself, so two names never collapse into one file.
+// digest of itself. A name that ends the way such an escape does, with a
+// dash and eight hex digits, carries one too: no name is then the file
+// name of another, whatever a gateway allows in a name.
 func escapeName(name string) string {
 	var builder strings.Builder
 	changed := false
@@ -367,11 +381,27 @@ func escapeName(name string) string {
 	if escaped == "" || escaped == "." || escaped == ".." {
 		escaped, changed = "_", true
 	}
-	if changed {
+	if changed || looksEscaped(escaped) {
 		digest := sha256.Sum256([]byte(name))
 		escaped += "-" + hex.EncodeToString(digest[:4])
 	}
 	return escaped
+}
+
+// looksEscaped reports whether a name ends the way the escape of a name
+// does: with a dash and the first eight digits of a digest.
+func looksEscaped(name string) bool {
+	const digits = "0123456789abcdef"
+
+	if len(name) < 9 || name[len(name)-9] != '-' {
+		return false
+	}
+	for idx := len(name) - 8; idx < len(name); idx++ {
+		if strings.IndexByte(digits, name[idx]) < 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // Load reads a snapshot directory.
