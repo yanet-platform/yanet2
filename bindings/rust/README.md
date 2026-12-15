@@ -333,9 +333,21 @@ the target's own crate alone, and runs shmgen on it:
 package for what it writes). Views for arm64 come from `make native-layout`
 in a build directory configured on arm64.
 
-`PhantomData<T>` is permitted as a zero-sized shared-memory marker for a `'static` type argument, including unsized arguments. It stores no value of `T`, needs no drop and has alignment one. The Go generator omits zero-sized fields, so a trailing marker does not introduce Go's extra struct padding or a control-plane field to initialize.
+For generic structs and enums, `#[derive(ShmLayout)]` requires the complete
+type to be `'static` and each struct or variant field to implement
+`ShmLayout`. The bounds apply to the implementation, not the declaration.
+If a field stores `T::Value`, that associated type needs a shared layout,
+not necessarily `T`.
 
-`#[derive(ShmLayout)]` accepts type-generic enums with `repr(C)` or `repr(C, u8)` and the other supported integer tag representations. A fieldless enum may also take the integer alone, as `repr(u8)`, which makes it one byte, while `repr(C)` alone gives it the size of a C `int`. Every type argument and variant field must implement `ShmLayout`. The enum must have no destructor and must include a variant with tag zero. Variants remain named-field or unit variants. Lifetime and const parameters are not supported for enums.
+For example, `Index<K: ?Sized>` can identify a `str` key without storing
+it. A `PhantomData<K>` field requires `K: 'static` for layout and inherits
+the key's `Send` and `Sync` restrictions. If the key is only a type label,
+`PhantomData<fn() -> K>` does not inherit those restrictions. Neither
+marker stores a key or needs drop. Both have alignment one. The Go
+generator omits zero-sized fields, so a trailing marker adds neither
+padding in Go nor a field for the control plane to initialize.
+
+`#[derive(ShmLayout)]` accepts type-generic enums with `repr(C)` or `repr(C, u8)` and the other supported integer tag representations. A fieldless enum may also take the integer alone, as `repr(u8)`, which makes it one byte, while `repr(C)` alone gives it the size of a C `int`. The enum must have no destructor and must include a variant with tag zero. Variants remain named-field or unit variants. Lifetime and const parameters are not supported for enums.
 
 ## Worker counter cells
 

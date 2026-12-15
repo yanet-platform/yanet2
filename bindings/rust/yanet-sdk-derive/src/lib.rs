@@ -58,9 +58,12 @@ use syn::{DeriveInput, parse_macro_input};
 /// }
 /// ```
 ///
-/// A struct may take type and const parameters, but no lifetime. The generated
-/// implementation requires `ShmLayout` for every type parameter and field.
-/// Field requirements constrain the implementation, not the struct declaration.
+/// A struct may take type and const parameters, but no lifetime.
+///
+/// For both structs and enums, the complete type must be `'static` and each
+/// field must implement `ShmLayout`. These bounds apply to the generated
+/// implementation, not the declaration. A type argument used only to identify
+/// an external key needs no shared representation of its own.
 ///
 /// ```
 /// use yanet_sdk::{ShmBox, ShmLayout};
@@ -965,6 +968,101 @@ mod doctests {
     /// ```
     struct BoolVariantFieldRefused;
 
+    /// An index stores a position, not the key it identifies.
+    ///
+    /// ```
+    /// use core::marker::PhantomData;
+    ///
+    /// use yanet_sdk::ShmLayout;
+    ///
+    /// #[derive(ShmLayout)]
+    /// #[repr(C)]
+    /// struct Index<T, K: ?Sized = str> {
+    ///     position: T,
+    ///     key: PhantomData<K>,
+    /// }
+    ///
+    /// #[derive(ShmLayout)]
+    /// #[repr(C)]
+    /// enum Lookup<K: ?Sized> {
+    ///     Empty,
+    ///     Found { index: Index<u32, K> },
+    /// }
+    ///
+    /// fn is_layout<T: ShmLayout>() {}
+    /// is_layout::<Index<u32>>();
+    /// is_layout::<Lookup<[u8]>>();
+    /// is_layout::<Lookup<String>>();
+    /// ```
+    struct ExternalKeyAccepted;
+
+    /// A selector need not have a shared layout if its stored value does.
+    ///
+    /// ```
+    /// use core::{iter::Copied, slice::Iter};
+    ///
+    /// use yanet_sdk::ShmLayout;
+    ///
+    /// #[derive(ShmLayout)]
+    /// #[repr(C)]
+    /// enum Slot<I>
+    /// where
+    ///     I: Iterator,
+    /// {
+    ///     Empty,
+    ///     Full { value: I::Item },
+    /// }
+    ///
+    /// fn is_layout<T: ShmLayout>() {}
+    /// is_layout::<Slot<core::iter::Once<u64>>>();
+    /// is_layout::<Slot<Copied<Iter<'static, u64>>>>();
+    /// let _: Slot<core::iter::Once<bool>> = Slot::Full { value: false };
+    /// ```
+    struct ProjectedFieldAccepted;
+
+    /// The stored value must be valid even when it is an associated type.
+    ///
+    /// ```compile_fail,E0277
+    /// use yanet_sdk::ShmLayout;
+    ///
+    /// #[derive(ShmLayout)]
+    /// #[repr(C)]
+    /// enum Slot<I>
+    /// where
+    ///     I: Iterator,
+    /// {
+    ///     Empty,
+    ///     Full { value: I::Item },
+    /// }
+    ///
+    /// fn is_layout<T: ShmLayout>() {}
+    /// is_layout::<Slot<core::iter::Once<bool>>>();
+    /// ```
+    struct ProjectedFieldRefused;
+
+    /// Copying the item removes the borrow from the field, not the selector.
+    ///
+    /// ```compile_fail
+    /// use core::{iter::Copied, slice::Iter};
+    /// use yanet_sdk::ShmLayout;
+    ///
+    /// #[derive(ShmLayout)]
+    /// #[repr(C)]
+    /// enum Slot<I>
+    /// where
+    ///     I: Iterator,
+    /// {
+    ///     Empty,
+    ///     Full { value: I::Item },
+    /// }
+    ///
+    /// fn is_layout<T: ShmLayout>() {}
+    /// fn check<'a>(_: &'a [u64]) {
+    ///     is_layout::<Slot<Copied<Iter<'a, u64>>>>();
+    /// }
+    /// ```
+    struct BorrowedSelectorRefused;
+
     /// Different variants may use different type arguments, or neither.
     ///
     /// ```
@@ -1124,8 +1222,7 @@ mod doctests {
     /// ```
     struct GenericAccepted;
 
-    /// A generic struct instantiated with a type that is not shared-memory
-    /// data is refused.
+    /// A field that stores the argument itself requires a shared layout.
     ///
     /// ```compile_fail,E0277
     /// use yanet_sdk::ShmLayout;
