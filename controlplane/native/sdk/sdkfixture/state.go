@@ -74,14 +74,6 @@ func buildState(object *StateObject, workers, seed, count uint64) error {
 	return nil
 }
 
-// ReleaseResources releases the object's children, not the header or root.
-func (m *StateObject) ReleaseResources() {
-	context := &m.Header.Entity.MemoryContext
-	freeSlice(context, &m.Body.Slots)
-	sdk.FreeSlots(context, &m.Body.Workers)
-	sdk.FreeRegions(context, &m.Body.Regions)
-}
-
 // StateShape is the shape of a state object, as one query reads it: its
 // seed, its number of slots, and the workers and values per worker of
 // its regions.

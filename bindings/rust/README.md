@@ -39,9 +39,11 @@ Initialize each link during fill; zero is a valid index, not an unset marker.
 As with `cpconfig.LinkObject`, repeated names reuse their index. A different
 name adds another dependency; assigning the index never removes the old one.
 
-In the package containing the generated Go root, implement
-`func (m *MyModuleRoot) ReleaseResources()` for children owned by the body
-and any control-plane suffix.
+Use [`-release module_type`](../../controlplane/native/cmd/shmgen/README.md#generated-release)
+to generate the complete `ReleaseResources()` method for standard storage.
+For custom ownership, omit the flag and implement
+`func (m *MyModuleRoot) ReleaseResources()` for the children of the body
+and any control-plane suffix in the package containing the generated root.
 Build in place with `sdk.BuildModule(owner, name, func(m *MyModuleRoot) error { ... })`.
 The header is initialized and the body starts empty. Attach each resource
 as soon as acquired: a failed fill calls the same `ReleaseResources` as normal

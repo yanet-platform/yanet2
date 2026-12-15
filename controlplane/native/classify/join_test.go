@@ -80,12 +80,19 @@ func Test_Join_RefusesStagesOfOtherRuleCounts(t *testing.T) {
 func Test_Join_ZeroStagesJoinAsEmpty(t *testing.T) {
 	memory := layOut(make([]byte, memorySize))
 	table := alloc[layout.ValueTable](memory)
+	free := shmalloc.FreeSize(&memory.Allocator)
 	joint, err := (&classify.Stage{}).Join(&classify.Stage{}, table, &memory.Context, "joint")
 	require.NoError(t, err)
 
 	require.Equal(t, [][]uint32{{0}}, classifytest.Table(table), "the table")
 	require.Zero(t, joint.GroupCount(), "the joint's pairs")
 	require.Zero(t, joint.MaxValue(), "the joint's largest class")
+
+	require.False(t, memory.Context.FirstChild.IsNil())
+	classify.BindJoint(table).Release(&memory.Context)
+	require.True(t, table.MemoryContext.IsNil())
+	require.True(t, memory.Context.FirstChild.IsNil())
+	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator))
 }
 
 // collidingPairs are pairs whose pair hashes xor to zero, found by

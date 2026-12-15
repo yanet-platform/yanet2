@@ -87,6 +87,8 @@ type recordType struct {
 
 type registration struct {
 	Kind, Type, Handle, Suffix string
+	Release                    bool
+	SuffixMode                 string
 	Links                      []objectLink
 }
 
@@ -174,6 +176,7 @@ type constant struct {
 type typeGraph struct {
 	Roots     []storageType
 	Constants []constant
+	Binders   map[string]externView
 }
 
 // namedType is a storage type declared under a name.

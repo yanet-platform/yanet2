@@ -41,8 +41,3 @@ func newSlice[T any](context *layout.MemoryContext, slice *shm.Slice[T], count u
 	slice.Len = count
 	return elements, nil
 }
-
-// freeSlice frees the elements a slice field holds, which own nothing.
-func freeSlice[T any](context *layout.MemoryContext, slice *shm.Slice[T]) {
-	shmalloc.FreeArray(context, unsafe.Slice(slice.Ptr.Get(), slice.Len))
-}

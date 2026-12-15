@@ -152,8 +152,8 @@ func home(key [4]byte, slots int) uint64 {
 func (m *HostsModule) ReleaseResources() {
 	body := &m.Body
 	if slots := body.Hosts.Slots.Ptr.Get(); slots != nil {
-		shmalloc.FreeArray(&body.Hosts.MemoryContext, unsafe.Slice(slots, body.Hosts.Slots.Len))
+		sdk.FreeSlice(&body.Hosts.MemoryContext, &body.Hosts.Slots)
 		shmalloc.ContextFini(&body.Hosts.MemoryContext)
 	}
-	freeSlice(&m.Header.Entity.MemoryContext, &body.Counters)
+	sdk.FreeSlice(&m.Header.Entity.MemoryContext, &body.Counters)
 }

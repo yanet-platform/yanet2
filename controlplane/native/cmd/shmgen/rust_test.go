@@ -420,8 +420,8 @@ func checkRustViews(t *testing.T, options options, behavior, arch string, extern
 	require.NoError(t, err, string(output))
 }
 
-// runRustViews requires compilation for every target. Only native builds
-// run the generated checks and return their output and exit status.
+// runRustViews returns build errors on any target and runs the generated
+// checks when the binary is native.
 func runRustViews(t *testing.T, options options, behavior, arch string, externals ...options) ([]byte, error) {
 	t.Helper()
 	const module = "github.com/yanet-platform/yanet2/controlplane/native/cmd/shmgen/testdata/compiled/rust"
@@ -464,7 +464,9 @@ func runRustViews(t *testing.T, options options, behavior, arch string, external
 	build := exec.Command("go", "test", "-c", "-vet=off", "-overlay", overlayPath, "-o", binary, module)
 	build.Env = append(os.Environ(), "GOARCH="+arch)
 	output, err := build.CombinedOutput()
-	require.NoError(t, err, string(output))
+	if err != nil {
+		return output, err
+	}
 	if arch != runtime.GOARCH {
 		return nil, nil
 	}

@@ -287,7 +287,8 @@ func (m *rustFrontend) Load(roots, constants []string) (*typeGraph, error) {
 			root.Identity = identity
 			root.Registration = &registration{
 				Kind: request.Kind, Type: value.Constant.Name, Handle: request.Handle,
-				Suffix: request.Suffix, Links: value.Links,
+				Suffix: request.Suffix, SuffixMode: request.SuffixMode,
+				Release: request.Release, Links: value.Links,
 			}
 			aliases[root.Identity] = request.Root
 			m.track(root.Symbol())

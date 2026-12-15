@@ -26,6 +26,7 @@ type owner[T any] struct {
 	Field     shm.PerWorker[T]
 	Chunks    shm.PerWorkerChunks[T]
 	Regions   [2]shm.PerWorkerSlice[T]
+	Slice     shm.Slice[T]
 }
 
 // mapOwner returns the owner and the start of its arena in a fresh mapping.
