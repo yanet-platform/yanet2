@@ -15,6 +15,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
+	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 )
 
 // moduleType is the dataplane module an ACL configuration configures.
@@ -174,6 +175,11 @@ func checkRequest(rules []ACLRule, fw4MapName, fw6MapName string) error {
 			if _, ok := targetActions[action.Kind]; !ok {
 				return fmt.Errorf("%w: rule %d: unknown action kind %d", ErrInvalidRule, idx, action.Kind)
 			}
+		}
+		hasIPNetwork := len(rule.Src4s) != 0 || len(rule.Dst4s) != 0 ||
+			len(rule.Src6s) != 0 || len(rule.Dst6s) != 0
+		if err := aclpb.ValidateTransports(rule.Transports, len(rule.ProtoRanges), hasIPNetwork); err != nil {
+			return fmt.Errorf("%w: rules[%d]: %w", ErrInvalidRule, idx, err)
 		}
 		if err := cpconfig.CheckCounterName(rule.Counter); err != nil {
 			return fmt.Errorf("rule %d: %w", idx, err)
@@ -370,26 +376,12 @@ func newRuleset(rules []ACLRule, devices [][]uint32) *ruleset {
 		for _, network := range source.Dst6s {
 			converted.Dst6 = append(converted.Dst6, classify.Net6Network{Addr: network.Network().Addr().As16(), Mask: network.Network().Mask().As16()})
 		}
-		split := SplitProtoRanges(source.ProtoRanges)
-		converted.IPProto = lineRanges(split.IpProto)
-		converted.TCPFlags = lineRanges(split.TCPFlags)
-		converted.PlainIPProto = encodedRanges(split.Plain)
 		converted.SrcPorts = portRanges(source.SrcPortRanges)
 		converted.DstPorts = portRanges(source.DstPortRanges)
 		converted.Fragment = fragment(source.Fragment)
 		restricted := !portSideAny(converted.SrcPorts) || !portSideAny(converted.DstPorts)
 
-		flags := RulePathMembership(source.ProtoRanges, source.SrcPortRanges, source.DstPortRanges, source.Fragment)
-		if flags.ICMP {
-			for _, span := range source.ProtoRanges {
-				if types, ok := subspan(span, ipProtoICMPv4); ok {
-					converted.ICMPv4Types = append(converted.ICMPv4Types, classify.LineRange(types))
-				}
-				if types, ok := subspan(span, ipProtoICMPv6); ok {
-					converted.ICMPv6Types = append(converted.ICMPv6Types, classify.LineRange(types))
-				}
-			}
-		}
+		flags := converted.SetTransport(source)
 		set.L2.Set(idx, len(converted.Src4) == 0 && len(converted.Dst4) == 0 && len(converted.Src6) == 0 && len(converted.Dst6) == 0)
 		set.Has4.Set(idx, len(converted.Src4) > 0 && len(converted.Dst4) > 0)
 		set.Has6.Set(idx, len(converted.Src6) > 0 && len(converted.Dst6) > 0)
@@ -402,6 +394,67 @@ func newRuleset(rules []ACLRule, devices [][]uint32) *ruleset {
 		set.UDPVacuous.Set(idx, flags.UDP && !restricted)
 	}
 	return set
+}
+
+// SetTransport populates the classifier inputs and selects the matching paths.
+func (m *rule) SetTransport(source *ACLRule) PathFlags {
+	if len(source.Transports) != 0 {
+		return m.setTypedTransport(source)
+	}
+	split, flags := splitLegacyTransport(source.ProtoRanges, source.SrcPortRanges, source.DstPortRanges, source.Fragment)
+	m.IPProto = lineRanges(split.IpProto)
+	m.TCPFlags = lineRanges(split.TCPFlags)
+	m.PlainIPProto = encodedRanges(split.Plain)
+	if flags.ICMP {
+		for _, span := range source.ProtoRanges {
+			if types, ok := subspan(span, ipProtoICMPv4); ok {
+				m.ICMPv4Types = append(m.ICMPv4Types, classify.LineRange(types))
+			}
+			if types, ok := subspan(span, ipProtoICMPv6); ok {
+				m.ICMPv6Types = append(m.ICMPv6Types, classify.LineRange(types))
+			}
+		}
+	}
+	return flags
+}
+
+func (m *rule) setTypedTransport(source *ACLRule) PathFlags {
+	set := collectTransports(source.Transports)
+	m.IPProto = lineRanges(set.Protocols)
+	allMatchByNumber := true
+	for _, span := range set.Protocols {
+		if !set.MatchesByNumber(span.From) {
+			allMatchByNumber = false
+			continue
+		}
+		m.PlainIPProto = append(m.PlainIPProto, classify.LineRange{From: span.From << 8, To: span.To<<8 | 255})
+	}
+
+	allByteValues := []classify.LineRange{{From: 0, To: 255}}
+	m.TCPFlags = lineRanges(set.TCPFlags)
+	m.ICMPv4Types = lineRanges(set.ICMPv4Types)
+	m.ICMPv6Types = lineRanges(set.ICMPv6Types)
+	if set.MatchesByNumber(uint32(ipProtoTCP)) {
+		m.TCPFlags = allByteValues
+	}
+	if set.MatchesByNumber(uint32(ipProtoICMPv4)) {
+		m.ICMPv4Types = allByteValues
+	}
+	if set.MatchesByNumber(uint32(ipProtoICMPv6)) {
+		m.ICMPv6Types = allByteValues
+	}
+
+	paths := PathFlags{
+		Plain: len(m.PlainIPProto) != 0,
+		TCP:   len(m.TCPFlags) != 0,
+		UDP:   set.UDP || set.MatchesByNumber(uint32(ipProtoUDP)),
+		ICMP:  len(m.ICMPv4Types) != 0 || len(m.ICMPv6Types) != 0,
+	}
+	flags := constrainPaths(paths, allMatchByNumber, source.SrcPortRanges, source.DstPortRanges, source.Fragment)
+	if !flags.ICMP {
+		m.ICMPv4Types, m.ICMPv6Types = nil, nil
+	}
+	return flags
 }
 
 // lineRanges returns derived line intervals as the line compile takes

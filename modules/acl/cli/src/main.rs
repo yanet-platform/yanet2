@@ -35,6 +35,12 @@ pub mod aclpb {
     tonic::include_proto!("modules.acl.controlplane.aclpb.v1");
 }
 
+fn reject_file_transports<'de, D: Deserializer<'de>>(_: D) -> Result<Vec<aclpb::Transport>, D::Error> {
+    Err(de::Error::custom(
+        "transports is unsupported in ACL files. Use proto_ranges instead",
+    ))
+}
+
 /// Serializes an action kind as its declared name, an undeclared number as
 /// the number itself, so one unknown kind cannot hide the rest of a ruleset.
 fn serialize_action_kind<S: Serializer>(kind: &i32, serializer: S) -> Result<S::Ok, S::Error> {

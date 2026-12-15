@@ -82,18 +82,6 @@ func coversZero(ranges filter.ProtoRanges, proto uint8) bool {
 	return false
 }
 
-// intersects reports whether some range covers the protocol.
-func intersects(ranges filter.ProtoRanges, proto uint8) bool {
-	for _, r := range ranges {
-		lo := uint32(r.From >> 8)
-		hi := uint32(r.To >> 8)
-		if lo <= uint32(proto) && uint32(proto) <= hi {
-			return true
-		}
-	}
-	return false
-}
-
 // plainRange returns the plain path interval of one authored range,
 // kept in the authored 16 bit encoding: the span of the protocols the
 // range leaves the transport byte whole for. An edge protocol stays
@@ -206,18 +194,34 @@ func RulePathMembership(
 	srcPorts, dstPorts filter.PortRanges,
 	fragment filter.Fragment,
 ) PathFlags {
-	split := SplitProtoRanges(protos)
-	fullPorts := hasFullPorts(srcPorts) && hasFullPorts(dstPorts)
-	fragOnly := fragment == filter.FragmentFrag
-	plainOwned := split.WholeL4 && fullPorts
+	_, paths := splitLegacyTransport(protos, srcPorts, dstPorts, fragment)
+	return paths
+}
 
-	return PathFlags{
-		Plain: len(split.Plain) > 0 && (fragOnly || fullPorts),
-		TCP:   !fragOnly && intersects(protos, ipProtoTCP) && !plainOwned,
-		UDP: !fragOnly && intersects(protos, ipProtoUDP) &&
-			coversZero(protos, ipProtoUDP) && !plainOwned,
-		ICMP: !fragOnly && fullPorts && !split.WholeL4 &&
-			(intersects(protos, ipProtoICMPv4) ||
-				intersects(protos, ipProtoICMPv6)),
+func splitLegacyTransport(
+	protos filter.ProtoRanges,
+	srcPorts, dstPorts filter.PortRanges,
+	fragment filter.Fragment,
+) (ProtoSplit, PathFlags) {
+	split := SplitProtoRanges(protos)
+	paths := PathFlags{
+		Plain: len(split.Plain) != 0,
+		TCP:   len(split.TCPFlags) != 0,
+		UDP:   coversZero(protos, ipProtoUDP),
+		ICMP:  len(split.ICMPTypes) != 0,
 	}
+	return split, constrainPaths(paths, split.WholeL4, srcPorts, dstPorts, fragment)
+}
+
+// constrainPaths applies the same port and fragment constraints to both
+// representations. Whole protocols with unrestricted ports use the plain path.
+func constrainPaths(paths PathFlags, allMatchByNumber bool, srcPorts, dstPorts filter.PortRanges, fragment filter.Fragment) PathFlags {
+	fullPorts := hasFullPorts(srcPorts) && hasFullPorts(dstPorts)
+	if fragment == filter.FragmentFrag || (allMatchByNumber && fullPorts) {
+		return PathFlags{Plain: paths.Plain}
+	}
+
+	paths.Plain = paths.Plain && fullPorts
+	paths.ICMP = paths.ICMP && fullPorts
+	return paths
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
@@ -310,6 +311,7 @@ func convertRules(reqRules []*aclpb.Rule) ([]aclshm.ACLRule, error) {
 			Src6s:         src6s,
 			Dst6s:         dst6s,
 			ProtoRanges:   protoRanges,
+			Transports:    reqRule.Transports,
 			SrcPortRanges: srcPortRanges,
 			DstPortRanges: dstPortRanges,
 			Fragment:      fragment,
@@ -319,18 +321,6 @@ func convertRules(reqRules []*aclpb.Rule) ([]aclshm.ACLRule, error) {
 	return rules, nil
 }
 
-func rulesEqual(a, b []*aclpb.Rule) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for idx := range a {
-		if !proto.Equal(a[idx], b[idx]) {
-			return false
-		}
-	}
-	return true
-}
-
 func (m *ACLService) UpdateConfig(
 	ctx context.Context,
 	req *aclpb.UpdateConfigRequest,
@@ -338,16 +328,22 @@ func (m *ACLService) UpdateConfig(
 	name := req.GetName()
 	fw4MapName := req.GetFwtableNameV4()
 	fw6MapName := req.GetFwtableNameV6()
+	rules := req.GetRules()
+
+	for idx, rule := range rules {
+		if err := rule.ValidateTransports(); err != nil {
+			return nil, status.Errorf(codes.InvalidArgument, "rules[%d]: %v", idx, err)
+		}
+	}
 
 	err := m.core.Mutate(name, func(current *aclConfig, ok bool) (*aclConfig, error) {
-		if ok && rulesEqual(current.Rules(), req.Rules) &&
-			current.Fw4MapName() == fw4MapName &&
-			current.Fw6MapName() == fw6MapName {
+		if ok && current.Fw4MapName() == fw4MapName && current.Fw6MapName() == fw6MapName &&
+			slices.EqualFunc(current.Rules(), rules, equalRule) {
 			return nil, crud.ErrUnchanged
 		}
 
 		return &aclConfig{
-			rules:      req.Rules,
+			rules:      proto.CloneOf(req).GetRules(),
 			fw4MapName: fw4MapName,
 			fw6MapName: fw6MapName,
 		}, nil
@@ -371,7 +367,7 @@ func (m *ACLService) ShowConfig(
 
 	response := &aclpb.ShowConfigResponse{
 		Name:          name,
-		Rules:         config.Rules(),
+		Rules:         rulesForShow(config.Rules()),
 		FwtableNameV4: config.Fw4MapName(),
 		FwtableNameV6: config.Fw6MapName(),
 	}

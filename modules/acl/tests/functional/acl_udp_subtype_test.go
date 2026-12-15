@@ -14,6 +14,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 
 	"github.com/yanet-platform/yanet2/common/go/filter"
+	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 )
 
@@ -97,6 +98,29 @@ func TestACL_UDPSubtypeZero(t *testing.T) {
 		require.Len(t, result.Output, 1, "a UDP fragment never matches a partial subtype span")
 		assert.Empty(t, result.Drop)
 	})
+}
+
+// Test_ACL_TypedUDPHeaderOrGRE verifies that requiring a UDP header still
+// allows late GRE fragments through the same rule.
+func Test_ACL_TypedUDPHeaderOrGRE(t *testing.T) {
+	networks := []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}
+	rule := allow4Rule(networks, networks, nil)
+	rule.Transports = []*aclpb.Transport{
+		{Protocol: &aclpb.Transport_Udp{Udp: &aclpb.Udp{}}},
+		{Protocol: &aclpb.Transport_IpProtocol{IpProtocol: uint32(layers.IPProtocolGRE)}},
+	}
+	harness, agent, backend := setupACLHarness(t, []string{"port0"})
+	applyACLRules(t, backend, "test", []aclshm.ACLRule{rule})
+	wireACLPipeline(t, harness, agent, "port0", "test")
+
+	udpHeader := []byte{0, 1, 0, 2, 0, 16, 0, 0}
+	firstUDP := rawIPv4Frame(false, true, 0, layers.IPProtocolUDP, udpHeader)
+	laterUDP := rawIPv4Frame(false, false, 1, layers.IPProtocolUDP, make([]byte, 8))
+	laterGRE := rawIPv4Frame(false, false, 1, layers.IPProtocolGRE, make([]byte, 8))
+	result, err := harness.SegmentedRound(0, 0, [][]byte{firstUDP}, [][]byte{laterUDP}, [][]byte{laterGRE})
+	require.NoError(t, err)
+	require.ElementsMatch(t, [][]byte{firstUDP, laterGRE}, result.Output)
+	require.Equal(t, [][]byte{laterUDP}, result.Drop)
 }
 
 // TestACL_UDPSubtypeZeroMixedTCP verifies the mixed range shape: a

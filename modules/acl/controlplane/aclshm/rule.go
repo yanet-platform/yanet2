@@ -9,6 +9,7 @@ import (
 	"github.com/yanet-platform/xnetip"
 
 	"github.com/yanet-platform/yanet2/common/go/filter"
+	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 )
 
 // The action kinds of a rule.
@@ -42,6 +43,8 @@ type ACLRule struct {
 	Src6s []xnetip.BiContiguous
 	// Dst6s is the bi-contiguous IPv6 destination match set.
 	Dst6s []xnetip.BiContiguous
+	// Transports holds typed alternatives. Rules from legacy callers use ProtoRanges.
+	Transports []*aclpb.Transport
 	// ProtoRanges is the protocol and subtype range match set.
 	ProtoRanges filter.ProtoRanges
 	// SrcPortRanges is the source port range match set.

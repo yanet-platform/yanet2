@@ -171,6 +171,24 @@ func Test_NewConfig_RefusesInvalidRequest(t *testing.T) {
 			rule: aclshm.ACLRule{Actions: []aclshm.ACLAction{{Kind: aclshm.ActionLog + 1}}},
 			want: aclshm.ErrInvalidRule,
 		},
+		{
+			name: "IP protocol number exceeds one byte",
+			rule: aclshm.ACLRule{Src4s: any4, Transports: []*aclpb.Transport{{Protocol: &aclpb.Transport_IpProtocol{IpProtocol: 256}}}},
+			want: aclshm.ErrInvalidRule,
+		},
+		{
+			name: "legacy ranges and typed transports on the same IP rule",
+			rule: aclshm.ACLRule{
+				Src4s: any4, Dst4s: any4, ProtoRanges: protocol(protoUDP),
+				Transports: []*aclpb.Transport{{Protocol: &aclpb.Transport_Udp{Udp: &aclpb.Udp{}}}},
+			},
+			want: aclshm.ErrInvalidRule,
+		},
+		{
+			name: "typed transport on a rule without IP networks",
+			rule: aclshm.ACLRule{Transports: []*aclpb.Transport{{Protocol: &aclpb.Transport_Udp{Udp: &aclpb.Udp{}}}}},
+			want: aclshm.ErrInvalidRule,
+		},
 		{name: "counter name too long", rule: aclshm.ACLRule{Actions: allow, Counter: long}, want: cpconfig.ErrInvalidName},
 		{name: "counter name with a NUL byte", rule: aclshm.ACLRule{Actions: allow, Counter: "a\x00b"}, want: cpconfig.ErrInvalidName},
 		{

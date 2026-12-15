@@ -36,3 +36,25 @@ Metrics and rule counters are read from one pinned generation per scrape.
 module's `rx`, `tx`, `drop`, `pending_input` and `pending_output` totals, and
 the compile time and rule counts of each configuration. `GetMetricsRules`
 and `GetRulesCounters` serve the per-rule counters.
+
+### Transport conditions
+
+Binary gRPC clients can set `transports` on IP rules in `ACLService.UpdateConfig`.
+Leave `proto_ranges` empty when using `transports`. A packet satisfies the
+transport condition if it matches any listed entry.
+
+| Entries in `transports` | What they match |
+| --- | --- |
+| `udp {}` | Packets with a UDP header |
+| `ip_protocol: 17` | UDP packets, including later fragments |
+| `tcp { ack: true }`, `tcp { rst: true }` | TCP established (ACK or RST is set) |
+| `any {}` as the only entry | Any IP protocol allowed by the other rule filters |
+
+With both lists empty and default fragment handling, the rule matches any IP
+protocol if ports are unrestricted. If either port is restricted, it matches no packets.
+
+`ShowConfig` returns equivalent `proto_ranges` so existing clients can edit and
+save the rule. Use `proto_ranges` in HTTP JSON requests and in files imported
+by the CLI or web editor.
+Upgrade the ACL service before deploying clients that send `transports`.
+Older services ignore the field.

@@ -73,7 +73,7 @@ func (m *Rule) Validate() error {
 		}
 	}
 
-	return nil
+	return m.ValidateTransports()
 }
 
 func (m *Action) Validate() error {
