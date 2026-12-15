@@ -4,17 +4,19 @@
  * Module authored attribute lookups of the mirror classifiers.
  *
  * Each leaf routine reads one attribute classifier the compile side
- * produced and yields the class of every packet of the batch; the
- * network getters are batched so the parsing loops amortize over the
- * batch. The dispatchers below pair the leaves with the joints of the
- * classifier structs exactly as the control plane's builder joined
- * them.
+ * produced and yields the class of every packet of the batch; the network
+ * getters are batched so the parsing loops amortize over the batch, and
+ * gather the two address sides of a family in one pass. The dispatchers
+ * below pair the leaves with the joints of the classifier structs exactly
+ * as the control plane's builder joined them.
  */
 
 #include <rte_ip.h>
 #include <rte_mbuf.h>
 #include <rte_memcpy.h>
+#include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "common/network.h"
 #include "common/value.h"
@@ -60,95 +62,98 @@ mirror_lookup_vlan(
 	}
 }
 
+/*
+ * Points at the bytes of a packet's network header from a byte offset
+ * on, as many as asked for, or at zero bytes when they do not lie in
+ * the head segment of a chained packet.
+ *
+ * The bound covers the bytes whole, so a read of them steps no further
+ * than the data the segment holds. An absent address classifies as
+ * zero.
+ */
+static inline const uint8_t *
+mirror_packet_header_bytes(
+	const struct packet *packet, uint16_t offset, uint16_t len
+) {
+	static const uint8_t absent[NET6_LEN];
+
+	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
+	const uint32_t at = (uint32_t)packet->network_header.offset + offset;
+	if (rte_pktmbuf_data_len(mbuf) < at + len) {
+		return absent;
+	}
+	const uint8_t *header = rte_pktmbuf_mtod_offset(
+		mbuf, const uint8_t *, packet->network_header.offset
+	);
+	return header + offset;
+}
+
+// The IPv4 address at the pointer, one big-endian word.
+static inline uint32_t
+mirror_packet_net4_word(const uint8_t *addr) {
+	uint32_t word;
+	memcpy(&word, addr, NET4_LEN);
+	return word;
+}
+
+/*
+ * Gathers both address sides of a batch in one pass over the packets.
+ *
+ * A packet is located once for its two addresses: the descriptor, the
+ * mbuf and the header line of each packet are read together, and the
+ * lookups that follow take their keys from the scratch alone.
+ */
 static inline void
-mirror_packet_get_net4_src_batch(
-	const struct packet **packets, uint32_t *addrs, uint32_t packet_count
+mirror_packet_get_net4_batch(
+	const struct packet **packets,
+	uint32_t *src_addrs,
+	uint32_t *dst_addrs,
+	uint32_t packet_count
 ) {
 	for (uint32_t idx = 0; idx < packet_count; ++idx) {
 		const struct packet *packet = packets[idx];
-		struct rte_mbuf *mbuf = packet_to_mbuf(packet);
-		struct rte_ipv4_hdr *ipv4_hdr = rte_pktmbuf_mtod_offset(
-			mbuf,
-			struct rte_ipv4_hdr *,
-			packet->network_header.offset
-		);
-		// The header word can sit past the head segment of a chained
-		// packet; the absent address classifies as zero.
-		if (rte_pktmbuf_data_len(mbuf) >=
-		    packet->network_header.offset + 4) {
-			addrs[idx] = ipv4_hdr->src_addr;
-		} else {
-			addrs[idx] = 0;
-		}
+		src_addrs[idx] =
+			mirror_packet_net4_word(mirror_packet_header_bytes(
+				packet,
+				offsetof(struct rte_ipv4_hdr, src_addr),
+				NET4_LEN
+			));
+		dst_addrs[idx] =
+			mirror_packet_net4_word(mirror_packet_header_bytes(
+				packet,
+				offsetof(struct rte_ipv4_hdr, dst_addr),
+				NET4_LEN
+			));
 	}
 }
 
+// Gathers both address sides of an IPv6 batch in one pass, as the IPv4
+// getter does.
 static inline void
-mirror_packet_get_net4_dst_batch(
-	const struct packet **packets, uint32_t *addrs, uint32_t packet_count
+mirror_packet_get_net6_batch(
+	const struct packet **packets,
+	uint8_t *src_addrs,
+	uint8_t *dst_addrs,
+	uint32_t packet_count
 ) {
 	for (uint32_t idx = 0; idx < packet_count; ++idx) {
 		const struct packet *packet = packets[idx];
-		struct rte_mbuf *mbuf = packet_to_mbuf(packet);
-		struct rte_ipv4_hdr *ipv4_hdr = rte_pktmbuf_mtod_offset(
-			mbuf,
-			struct rte_ipv4_hdr *,
-			packet->network_header.offset
+		rte_mov16(
+			src_addrs + idx * NET6_LEN,
+			mirror_packet_header_bytes(
+				packet,
+				offsetof(struct rte_ipv6_hdr, src_addr),
+				NET6_LEN
+			)
 		);
-		// The header word can sit past the head segment of a chained
-		// packet; the absent address classifies as zero.
-		if (rte_pktmbuf_data_len(mbuf) >=
-		    packet->network_header.offset + 4) {
-			addrs[idx] = ipv4_hdr->dst_addr;
-		} else {
-			addrs[idx] = 0;
-		}
-	}
-}
-
-static inline void
-mirror_packet_get_net6_src_batch(
-	const struct packet **packets, uint8_t *addrs, uint32_t packet_count
-) {
-	for (uint32_t idx = 0; idx < packet_count; ++idx) {
-		const struct packet *packet = packets[idx];
-		struct rte_mbuf *mbuf = packet_to_mbuf(packet);
-		struct rte_ipv6_hdr *ipv6_hdr = rte_pktmbuf_mtod_offset(
-			mbuf,
-			struct rte_ipv6_hdr *,
-			packet->network_header.offset
+		rte_mov16(
+			dst_addrs + idx * NET6_LEN,
+			mirror_packet_header_bytes(
+				packet,
+				offsetof(struct rte_ipv6_hdr, dst_addr),
+				NET6_LEN
+			)
 		);
-		// The address can sit past the head segment of a chained
-		// packet; the absent address classifies as zero.
-		if (rte_pktmbuf_data_len(mbuf) >=
-		    packet->network_header.offset + NET6_LEN) {
-			rte_mov16(addrs + idx * NET6_LEN, ipv6_hdr->src_addr);
-		} else {
-			memset(addrs + idx * NET6_LEN, 0, NET6_LEN);
-		}
-	}
-}
-
-static inline void
-mirror_packet_get_net6_dst_batch(
-	const struct packet **packets, uint8_t *addrs, uint32_t packet_count
-) {
-	for (uint32_t idx = 0; idx < packet_count; ++idx) {
-		const struct packet *packet = packets[idx];
-		struct rte_mbuf *mbuf = packet_to_mbuf(packet);
-		struct rte_ipv6_hdr *ipv6_hdr = rte_pktmbuf_mtod_offset(
-			mbuf,
-			struct rte_ipv6_hdr *,
-			packet->network_header.offset
-		);
-		// The address can sit past the head segment of a chained
-		// packet; the absent address classifies as zero.
-		if (rte_pktmbuf_data_len(mbuf) >=
-		    packet->network_header.offset + NET6_LEN) {
-			rte_mov16(addrs + idx * NET6_LEN, ipv6_hdr->dst_addr);
-		} else {
-			memset(addrs + idx * NET6_LEN, 0, NET6_LEN);
-		}
 	}
 }
 
@@ -161,12 +166,12 @@ mirror_packet_get_net6_dst_batch(
  * classifier itself.
  */
 
-// The dispatcher scratch is one fixed frame per classifier: batches
-// are processed in chunks of MIRROR_CLASSIFY_MAX_BATCH packets, and
-// the worst frame - the ip6 dispatcher, four class arrays beside its
-// 4KB address scratch with the joint stages chained in place through
-// the class arrays - stays at 8KB, the size of the single values
-// frame of the former tape walkers.
+// The chunk of packets every dispatcher's fixed scratch holds, whatever
+// the batch size.
+//
+// The IPv6 dispatcher, the largest, keeps two addresses of sixteen bytes
+// per packet beside its four class arrays: its frame is twelve kilobytes
+// of stack.
 #define MIRROR_CLASSIFY_MAX_BATCH 256
 
 static inline void
@@ -215,7 +220,8 @@ mirror_classify_ip4(
 	uint32_t vlan[MIRROR_CLASSIFY_MAX_BATCH];
 	uint32_t n4s[MIRROR_CLASSIFY_MAX_BATCH];
 	uint32_t n4d[MIRROR_CLASSIFY_MAX_BATCH];
-	uint32_t addrs4[MIRROR_CLASSIFY_MAX_BATCH];
+	uint32_t src_addrs[MIRROR_CLASSIFY_MAX_BATCH];
+	uint32_t dst_addrs[MIRROR_CLASSIFY_MAX_BATCH];
 
 	for (uint32_t off = 0; off < packet_count;
 	     off += MIRROR_CLASSIFY_MAX_BATCH) {
@@ -226,11 +232,15 @@ mirror_classify_ip4(
 
 		mirror_lookup_vlan(&cls->vlan_attr, batch, vlan, count);
 
-		mirror_packet_get_net4_src_batch(batch, addrs4, count);
-		classify_net4_lookup(&cls->net4_src_attr, addrs4, n4s, count);
-
-		mirror_packet_get_net4_dst_batch(batch, addrs4, count);
-		classify_net4_lookup(&cls->net4_dst_attr, addrs4, n4d, count);
+		mirror_packet_get_net4_batch(
+			batch, src_addrs, dst_addrs, count
+		);
+		classify_net4_lookup(
+			&cls->net4_src_attr, src_addrs, n4s, count
+		);
+		classify_net4_lookup(
+			&cls->net4_dst_attr, dst_addrs, n4d, count
+		);
 
 		// The joint stages chain in place through the class arrays:
 		// every join consumes the partial classes of its two sides
@@ -262,7 +272,8 @@ mirror_classify_ip6(
 	uint32_t vlan[MIRROR_CLASSIFY_MAX_BATCH];
 	uint32_t n6s[MIRROR_CLASSIFY_MAX_BATCH];
 	uint32_t n6d[MIRROR_CLASSIFY_MAX_BATCH];
-	uint8_t addrs6[MIRROR_CLASSIFY_MAX_BATCH][NET6_LEN];
+	uint8_t src_addrs[MIRROR_CLASSIFY_MAX_BATCH][NET6_LEN];
+	uint8_t dst_addrs[MIRROR_CLASSIFY_MAX_BATCH][NET6_LEN];
 
 	for (uint32_t off = 0; off < packet_count;
 	     off += MIRROR_CLASSIFY_MAX_BATCH) {
@@ -273,16 +284,14 @@ mirror_classify_ip6(
 
 		mirror_lookup_vlan(&cls->vlan_attr, batch, vlan, count);
 
-		// One address scratch serves both sides: the lookup of a side
-		// finishes before the getter of the other one rewrites it.
-		mirror_packet_get_net6_src_batch(batch, addrs6[0], count);
-		classify_net6_lookup(
-			&cls->net6_src_attr, addrs6[0], n6s, count
+		mirror_packet_get_net6_batch(
+			batch, src_addrs[0], dst_addrs[0], count
 		);
-
-		mirror_packet_get_net6_dst_batch(batch, addrs6[0], count);
 		classify_net6_lookup(
-			&cls->net6_dst_attr, addrs6[0], n6d, count
+			&cls->net6_src_attr, src_addrs[0], n6s, count
+		);
+		classify_net6_lookup(
+			&cls->net6_dst_attr, dst_addrs[0], n6d, count
 		);
 
 		// The joint stages chain in place through the class arrays:

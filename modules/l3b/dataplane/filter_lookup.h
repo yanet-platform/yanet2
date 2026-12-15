@@ -41,30 +41,6 @@
 #include "config.h"
 
 static inline void
-l3b_packet_get_net4_src_batch(
-	const struct packet **packets, uint32_t *addrs, uint32_t packet_count
-) {
-	for (uint32_t idx = 0; idx < packet_count; ++idx) {
-		const struct packet *packet = packets[idx];
-		struct rte_mbuf *mbuf = packet_to_mbuf(packet);
-		struct rte_ipv4_hdr *ipv4_hdr = rte_pktmbuf_mtod_offset(
-			mbuf,
-			struct rte_ipv4_hdr *,
-			packet->network_header.offset
-		);
-		// The head-length check protects the address read.
-		// An unread address supplies a zero key, not a fixed class.
-		if (rte_pktmbuf_data_len(mbuf) >=
-		    packet->network_header.offset +
-			    sizeof(struct rte_ipv4_hdr)) {
-			addrs[idx] = ipv4_hdr->src_addr;
-		} else {
-			addrs[idx] = 0;
-		}
-	}
-}
-
-static inline void
 l3b_packet_get_net4_dst_batch(
 	const struct packet **packets, uint32_t *addrs, uint32_t packet_count
 ) {
@@ -84,30 +60,6 @@ l3b_packet_get_net4_dst_batch(
 			addrs[idx] = ipv4_hdr->dst_addr;
 		} else {
 			addrs[idx] = 0;
-		}
-	}
-}
-
-static inline void
-l3b_packet_get_net6_src_batch(
-	const struct packet **packets, uint8_t *addrs, uint32_t packet_count
-) {
-	for (uint32_t idx = 0; idx < packet_count; ++idx) {
-		const struct packet *packet = packets[idx];
-		struct rte_mbuf *mbuf = packet_to_mbuf(packet);
-		struct rte_ipv6_hdr *ipv6_hdr = rte_pktmbuf_mtod_offset(
-			mbuf,
-			struct rte_ipv6_hdr *,
-			packet->network_header.offset
-		);
-		// The head-length check protects the address read.
-		// An unread address supplies a zero key, not a fixed class.
-		if (rte_pktmbuf_data_len(mbuf) >=
-		    packet->network_header.offset +
-			    sizeof(struct rte_ipv6_hdr)) {
-			rte_mov16(addrs + idx * NET6_LEN, ipv6_hdr->src_addr);
-		} else {
-			memset(addrs + idx * NET6_LEN, 0, NET6_LEN);
 		}
 	}
 }
@@ -134,6 +86,32 @@ l3b_packet_get_net6_dst_batch(
 			memset(addrs + idx * NET6_LEN, 0, NET6_LEN);
 		}
 	}
+}
+
+/*
+ * Points at the bytes of a packet's network header from a byte offset
+ * on, as many as asked for, or at zero bytes when they do not lie in
+ * the head segment of a chained packet.
+ *
+ * The bound covers the bytes whole, so a read of them steps no further
+ * than the data the segment holds. An absent address classifies as
+ * zero.
+ */
+static inline const uint8_t *
+l3b_packet_header_bytes(
+	const struct packet *packet, uint16_t offset, uint16_t len
+) {
+	static const uint8_t absent[NET6_LEN];
+
+	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
+	const uint32_t at = (uint32_t)packet->network_header.offset + offset;
+	if (rte_pktmbuf_data_len(mbuf) < at + len) {
+		return absent;
+	}
+	const uint8_t *header = rte_pktmbuf_mtod_offset(
+		mbuf, const uint8_t *, packet->network_header.offset
+	);
+	return header + offset;
 }
 
 /*
@@ -324,10 +302,15 @@ l3b_source_filter_matches(
 	if (type == rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4)) {
 		const struct l3b_source_classifier_ip4 *cls =
 			&virtual_service->classifier_ip4;
-		uint32_t addrs4[1];
 
-		l3b_packet_get_net4_src_batch(packets, addrs4, 1);
-		classify_net4_lookup(&cls->src_attr, addrs4, nets, 1);
+		nets[0] = classify_net4_lookup_addr(
+			&cls->src_attr,
+			l3b_packet_header_bytes(
+				packet,
+				offsetof(struct rte_ipv4_hdr, src_addr),
+				NET4_LEN
+			)
+		);
 
 		l3b_lookup_port_dst(&cls->port_attr, packets, ports, 1);
 
@@ -340,10 +323,15 @@ l3b_source_filter_matches(
 	if (type == rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6)) {
 		const struct l3b_source_classifier_ip6 *cls =
 			&virtual_service->classifier_ip6;
-		uint8_t addrs6[1][NET6_LEN];
 
-		l3b_packet_get_net6_src_batch(packets, addrs6[0], 1);
-		classify_net6_lookup(&cls->src_attr, addrs6[0], nets, 1);
+		nets[0] = classify_net6_lookup_addr(
+			&cls->src_attr,
+			l3b_packet_header_bytes(
+				packet,
+				offsetof(struct rte_ipv6_hdr, src_addr),
+				NET6_LEN
+			)
+		);
 
 		l3b_lookup_port_dst(&cls->port_attr, packets, ports, 1);
 

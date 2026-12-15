@@ -237,6 +237,183 @@ func Test_NewConfig_DataplaneMirrorsByRules(t *testing.T) {
 	}
 }
 
+// ruleCountsByName returns the packet counts of the named rule counters in
+// the published generation.
+func (m *mirrorDataplane) ruleCountsByName(t *testing.T, names ...string) map[string]uint64 {
+	t.Helper()
+	counts := m.counts(t, zone.CounterTag{Key: "module_name", Value: "mirror0"})
+	out := map[string]uint64{}
+	for _, name := range names {
+		out[name] = counts[name]
+	}
+	return out
+}
+
+// segmentedFrame splits a frame into two segments at the given head length,
+// or keeps it whole when the cut reaches the end.
+func segmentedFrame(frame []byte, head int) [][]byte {
+	if head == len(frame) {
+		return [][]byte{frame}
+	}
+	return [][]byte{frame[:head], frame[head:]}
+}
+
+// Test_NewConfig_DataplaneChainedIPv4HeaderAbsentAddressesClassifyAsZero
+// verifies that an IPv4 packet whose addresses lie past the head segment is
+// classified with zero addresses in their place.
+//
+// A packet matches its real source while the source fits in the head segment,
+// matches the zero-source rule once the source crosses into the second
+// segment, and matches no destination rule once the destination crosses out of
+// the head segment.
+func Test_NewConfig_DataplaneChainedIPv4HeaderAbsentAddressesClassifyAsZero(t *testing.T) {
+	dataplane := newMirrorDataplane(t)
+	rules := []mirrorshm.MirrorRule{
+		{
+			Target: "port0", Mode: mirrorshm.ModeNone, Counter: "realSrc",
+			Src4s: []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.1.0.0/16")},
+			Dst4s: any4,
+		},
+		{
+			Target: "port0", Mode: mirrorshm.ModeNone, Counter: "realDst",
+			Src4s: any4,
+			Dst4s: []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.2.0.0/16")},
+		},
+		{
+			Target: "port0", Mode: mirrorshm.ModeNone, Counter: "zeroSrc",
+			Src4s: []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("0.0.0.0/8")},
+			Dst4s: any4,
+		},
+	}
+	module, err := mirrorshm.NewConfig(dataplane.owner, "mirror0", rules)
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
+	dataplane.publishTopology(t)
+
+	bySource := udp4(t, "10.1.0.1", "10.9.0.1")
+	byDestination := udp4(t, "10.9.0.1", "10.2.0.1")
+	const (
+		// Before both IPv4 addresses.
+		bothAbsent = 14 + 12
+		// One byte short of the source address: its last byte lies in
+		// the second segment.
+		sourceCut = 14 + 15
+		// After the IPv4 source address: the destination sits in the second
+		// segment.
+		destinationAbsent = 14 + 16
+		// One byte short of the destination address: its last byte lies
+		// in the second segment.
+		destinationCut = 14 + 19
+	)
+
+	cases := []struct {
+		name    string
+		frame   []byte
+		head    int
+		counter string
+	}{
+		{"whole frame matches source", bySource, len(bySource), "realSrc"},
+		{"destination in second segment still matches source", bySource, destinationAbsent, "realSrc"},
+		{"source cut across segments classifies as zero", bySource, sourceCut, "zeroSrc"},
+		{"both addresses in second segment classify as zero", bySource, bothAbsent, "zeroSrc"},
+		{"whole frame matches destination", byDestination, len(byDestination), "realDst"},
+		{"destination cut across segments matches no rule", byDestination, destinationCut, ""},
+		{"destination in second segment matches no rule", byDestination, destinationAbsent, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			counts := dataplane.ruleCountsByName(t, "realSrc", "realDst", "zeroSrc")
+
+			result, err := dataplane.SegmentedRound(0, 0, segmentedFrame(tc.frame, tc.head))
+
+			require.NoError(t, err)
+			require.Zero(t, result.OutstandingMbufs, "every mbuf is released")
+			if tc.counter != "" {
+				counts[tc.counter]++
+			}
+			require.Equal(t, counts, dataplane.ruleCountsByName(t, "realSrc", "realDst", "zeroSrc"))
+		})
+	}
+}
+
+// Test_NewConfig_DataplaneChainedIPv6HeaderAbsentAddressesClassifyAsZero
+// verifies that an IPv6 packet whose addresses lie past the head segment is
+// classified with zero addresses in their place.
+//
+// A packet matches its real source while the source fits in the head segment,
+// matches the zero-source rule once the source crosses into the second
+// segment, and matches no destination rule once the destination crosses out of
+// the head segment.
+func Test_NewConfig_DataplaneChainedIPv6HeaderAbsentAddressesClassifyAsZero(t *testing.T) {
+	dataplane := newMirrorDataplane(t)
+	rules := []mirrorshm.MirrorRule{
+		{
+			Target: "port0", Mode: mirrorshm.ModeNone, Counter: "realSrc",
+			Src6s: clients6,
+			Dst6s: any6,
+		},
+		{
+			Target: "port0", Mode: mirrorshm.ModeNone, Counter: "realDst",
+			Src6s: any6,
+			Dst6s: servers6,
+		},
+		{
+			Target: "port0", Mode: mirrorshm.ModeNone, Counter: "zeroSrc",
+			Src6s: []xnetip.BiContiguous{xnetip.MustParseBiContiguous("::/8")},
+			Dst6s: any6,
+		},
+	}
+	module, err := mirrorshm.NewConfig(dataplane.owner, "mirror0", rules)
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
+	dataplane.publishTopology(t)
+
+	bySource := udp6(t, "2001:db8:1::1", "2001:db8:9::1")
+	byDestination := udp6(t, "2001:dead::1", "2001:db8:2::2")
+	const (
+		// Before both IPv6 addresses.
+		bothAbsent = 14 + 8
+		// One byte short of the source address: its last byte lies in
+		// the second segment.
+		sourceCut = 14 + 23
+		// After the IPv6 source address: the destination sits in the second
+		// segment.
+		destinationAbsent = 14 + 24
+		// One byte short of the destination address: its last byte lies
+		// in the second segment.
+		destinationCut = 14 + 39
+	)
+
+	cases := []struct {
+		name    string
+		frame   []byte
+		head    int
+		counter string
+	}{
+		{"whole frame matches source", bySource, len(bySource), "realSrc"},
+		{"destination in second segment still matches source", bySource, destinationAbsent, "realSrc"},
+		{"source cut across segments classifies as zero", bySource, sourceCut, "zeroSrc"},
+		{"both addresses in second segment classify as zero", bySource, bothAbsent, "zeroSrc"},
+		{"whole frame matches destination", byDestination, len(byDestination), "realDst"},
+		{"destination cut across segments matches no rule", byDestination, destinationCut, ""},
+		{"destination in second segment matches no rule", byDestination, destinationAbsent, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			counts := dataplane.ruleCountsByName(t, "realSrc", "realDst", "zeroSrc")
+
+			result, err := dataplane.SegmentedRound(0, 0, segmentedFrame(tc.frame, tc.head))
+
+			require.NoError(t, err)
+			require.Zero(t, result.OutstandingMbufs, "every mbuf is released")
+			if tc.counter != "" {
+				counts[tc.counter]++
+			}
+			require.Equal(t, counts, dataplane.ruleCountsByName(t, "realSrc", "realDst", "zeroSrc"))
+		})
+	}
+}
+
 // benchmarkRules returns that many rules over distinct IPv4 and IPv6
 // networks and VLAN ranges, a quarter of them l2 rules of a device,
 // ending with a catch-all.
