@@ -62,7 +62,14 @@ left out. An authenticating gateway takes `--auth-token TOKEN` (or
 
 A read that fails is recorded in the manifest in place of its file and the
 capture goes on, so a config lost to a control plane restart does not cost
-the rest; the command then exits with 1 and `show` lists what is missing.
+the rest; a listing that fails is recorded the same way. The command then
+exits with 1 and `show` lists what is missing. `restore` and
+`yanet-replay` list it too and refuse the snapshot when the miss is an
+object of the configuration or a class of them, since the replay would
+run another configuration than the captured one. The views of the devices
+and the services are a record of the capture beside the instance
+description: a missed one is listed and replayed past. The view of the
+workers names the port a replay enters by, so a missed one counts.
 Every document is read back before it is stored: a message that does not
 read back as itself is reported as missed, never stored half.
 
@@ -95,7 +102,12 @@ serves the configuration changes nothing; an object the target holds and
 the snapshot does not is left alone. A map or a ring the target holds
 under a captured name is kept when it is the captured one and refused
 when it differs, since configs link it. A traffic generator takes its
-pipelines, then its frames, then its rate.
+pipelines, then its frames, then its rate; a generator the target loaded
+with frames where the capture holds none is refused before anything of it
+is written, since nothing empties it short of deleting its device.
+
+With `--keep-going` a write that fails does not stop the replay: every
+object is attempted and every failure is reported.
 
 An object nothing in the tool writes is listed as not replayed, and the
 command exits with 1: the gateway then holds another configuration than
@@ -103,7 +115,10 @@ the snapshot.
 
 `verify` captures the gateway again and reports every difference, by
 whole messages: a device, the frames and the rate of a generator, the
-kind and the sizing of a map. It exits with 1 when there is one.
+kind and the sizing of a map. An object the registries name takes part
+whether its read succeeded or not, and the rules of a config of
+multipoint labels are compared whatever their order. It exits with 1 when
+there is one.
 
 ## Replay without hardware
 
@@ -147,11 +162,16 @@ tools/yanet-replay.sh SNAPSHOT PCAP [--ingress PORT] [--per-packet] [--limit N] 
 ```
 
 The capture is read from pcap and pcapng, Ethernet link type. The
-sequential pass sends the packets in capture order, a run of frames of
-one port per round, and moves the clock of the dataplane along the
+sequential pass sends the packets in capture order, in rounds of the
+frames of one port that lie within a millisecond of the capture and of
+at most `-burst` packets, and moves the clock of the dataplane along the
 capture timestamps, so a stateful module times its state out as it did
-while the traffic was live. It writes into `-out`, the directory of the
-capture by default:
+while the traffic was live. The report of the pass sorts the packets into
+forwarded, dropped and retained ones with `-per-packet`, where every
+packet is a round of its own; without it a round cannot tell which of its
+packets a frame it put out came from, and it counts the frames it put out
+and dropped. It writes into `-out`, the directory of the capture by
+default:
 
 - `<capture>.verdicts`: one character per packet with `-per-packet`,
   `P` forwarded, `D` dropped, `K` retained by a module beyond the round,

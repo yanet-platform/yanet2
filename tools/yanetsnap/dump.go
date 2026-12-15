@@ -225,7 +225,7 @@ func Dump(ctx context.Context, connection grpc.ClientConnInterface, writer *Writ
 	case notServed(err, mapTrailer):
 		progress("the gateway serves no fwstate map service")
 	case err != nil:
-		problems = append(problems, fmt.Sprintf("fwstate maps: %s", describeError(err)))
+		listingMissed(writer, &problems, Entry{Kind: KindMap, Path: "objects/fwstatemap"}, "fwstate maps", err)
 	default:
 		names := append([]string{}, maps.GetMaps()...)
 		sort.Strings(names)
@@ -255,7 +255,7 @@ func Dump(ctx context.Context, connection grpc.ClientConnInterface, writer *Writ
 	case notServed(err, ringTrailer):
 		progress("the gateway serves no ring service")
 	case err != nil:
-		problems = append(problems, fmt.Sprintf("rings: %s", describeError(err)))
+		listingMissed(writer, &problems, Entry{Kind: KindRing, Path: "objects/ring"}, "rings", err)
 	default:
 		for _, info := range rings.GetRings() {
 			name := info.GetName()
@@ -308,6 +308,17 @@ func capture(
 	}
 	progress(fmt.Sprintf("captured %s %s", entry.Kind, describe(entry)))
 	return message, nil
+}
+
+// listingMissed records that a class of objects could not be listed, under
+// its name: none of them is in the snapshot and none of them is named, and
+// a replay and a comparison say so instead of taking the gateway for one
+// that holds none.
+func listingMissed(writer *Writer, problems *[]string, entry Entry, class string, err error) {
+	entry.Attributes = map[string]string{"class": class}
+	err = fmt.Errorf("%s: %s", class, describeError(err))
+	writer.Fail(entry, err)
+	*problems = append(*problems, err.Error())
 }
 
 // missed records an object no RPC can return, under the line the manifest

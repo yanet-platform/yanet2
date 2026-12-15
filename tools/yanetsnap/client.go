@@ -87,7 +87,9 @@ func BasicToken(username, password string) string {
 //
 // The connection surfaces an unreachable gateway on the first RPC. Large
 // messages travel compressed, as the gateway compresses a response for a
-// client that accepts zstd.
+// client that accepts zstd. The timeout of the endpoint bounds every call
+// on its own, so a capture of many objects runs as long as its calls take
+// together.
 func Dial(endpoint Endpoint) (*grpc.ClientConn, error) {
 	credentials, err := xgrpc.ClientCredentials(endpoint.TLS)
 	if err != nil {
@@ -100,7 +102,10 @@ func Dial(endpoint Endpoint) (*grpc.ClientConn, error) {
 	}
 	options := []grpc.DialOption{
 		grpc.WithTransportCredentials(credentials),
-		grpc.WithChainUnaryInterceptor(tokenInterceptor(endpoint.Token)),
+		grpc.WithChainUnaryInterceptor(
+			tokenInterceptor(endpoint.Token),
+			timeoutInterceptor(endpoint.Timeout),
+		),
 	}
 	if endpoint.Dialer != nil {
 		// A custom dialer receives the target as written, so the target
@@ -137,10 +142,29 @@ func tokenInterceptor(token string) grpc.UnaryClientInterceptor {
 	}
 }
 
-// CallContext starts the context of one RPC, bounded by the endpoint's timeout.
-func (m Endpoint) CallContext(parent context.Context) (context.Context, context.CancelFunc) {
-	if m.Timeout <= 0 {
-		return context.WithCancel(parent)
+// timeoutInterceptor bounds every call by the timeout on its own; zero
+// leaves a call unbounded.
+func timeoutInterceptor(timeout time.Duration) grpc.UnaryClientInterceptor {
+	return func(
+		ctx context.Context,
+		method string,
+		request, reply any,
+		connection *grpc.ClientConn,
+		invoker grpc.UnaryInvoker,
+		options ...grpc.CallOption,
+	) error {
+		if timeout > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, timeout)
+			defer cancel()
+		}
+		return invoker(ctx, method, request, reply, connection, options...)
 	}
-	return context.WithTimeout(parent, m.Timeout)
+}
+
+// CallContext starts the context a capture, a replay or a comparison runs
+// in and is cancelled when the caller is done. Nothing bounds the run as a
+// whole: the timeout of the endpoint bounds every call on its own.
+func (m Endpoint) CallContext(parent context.Context) (context.Context, context.CancelFunc) {
+	return context.WithCancel(parent)
 }

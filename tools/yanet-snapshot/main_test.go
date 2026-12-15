@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"flag"
 	"io"
 	"net"
@@ -76,6 +77,63 @@ func Test_RunRestore_FailsForWhatWasNotReplayed(t *testing.T) {
 	require.ErrorContains(t, err, "1 objects were not replayed")
 	require.Contains(t, output.String(),
 		"not replayed: config l3b/vip0: the capture holds no configuration")
+}
+
+// Test_RunRestore_FailsForWhatWasNotCaptured verifies that a restore
+// lists what the capture missed and fails for it: a snapshot that is not
+// whole does not leave the target in the captured state, which a script
+// must not take for a success. A registry view kept as a record is
+// listed and does not fail the command: no replay reads it. The view of
+// the workers counts, as a replay reads the port it enters by from it.
+func Test_RunRestore_FailsForWhatWasNotCaptured(t *testing.T) {
+	cases := []struct {
+		name   string
+		missed yanetsnap.Entry
+		want   string
+	}{
+		{
+			name: "a class of objects",
+			missed: yanetsnap.Entry{
+				Kind:       yanetsnap.KindMap,
+				Path:       "objects/fwstatemap",
+				Attributes: map[string]string{"class": "fwstate maps"},
+			},
+			want: "1 objects were not captured",
+		},
+		{
+			name:   "a view kept as a record",
+			missed: yanetsnap.Entry{Kind: yanetsnap.KindServices, Path: "services.json"},
+		},
+		{
+			name:   "the view of the workers",
+			missed: yanetsnap.Entry{Kind: yanetsnap.KindWorkers, Path: "workers.json"},
+			want:   "1 objects were not captured",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			directory := filepath.Join(t.TempDir(), "snapshot")
+			writer, err := yanetsnap.NewWriter(directory, "test")
+			require.NoError(t, err)
+			require.NoError(t, writer.Capture(
+				yanetsnap.Entry{Kind: yanetsnap.KindInstance, Path: "instance.json"},
+				&ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{}},
+			))
+			writer.Fail(tc.missed, errors.New(tc.missed.Path+": away"))
+			_, err = writer.Finish()
+			require.NoError(t, err)
+
+			var output bytes.Buffer
+			err = runRestore([]string{"--quiet", "--endpoint", serveNothing(t), directory}, &output)
+
+			require.Contains(t, output.String(), "not captured: "+tc.missed.Path+": away")
+			if tc.want == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
 }
 
 // Test_RunRestore_SucceedsWithNothingToReplay verifies that a snapshot of

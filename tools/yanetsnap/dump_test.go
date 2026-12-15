@@ -20,6 +20,7 @@ import (
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	plainpb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
+	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
 )
 
@@ -54,6 +55,35 @@ func (m *fakePorts) ShowDevice(
 	return &plainpb.ShowDevicePlainResponse{Device: &commonpb.Device{}}, nil
 }
 
+// fakeRegistries answers the registry views a capture keeps as a record
+// with nothing in them.
+type fakeRegistries struct {
+	ynpb.UnimplementedDeviceServiceServer
+	ynpb.UnimplementedGatewayServer
+	ynpb.UnimplementedCountersServiceServer
+}
+
+func (m *fakeRegistries) List(
+	ctx context.Context,
+	request *ynpb.ListDevicesRequest,
+) (*ynpb.ListDevicesResponse, error) {
+	return &ynpb.ListDevicesResponse{}, nil
+}
+
+func (m *fakeRegistries) ListServices(
+	ctx context.Context,
+	request *ynpb.ListServicesRequest,
+) (*ynpb.ListServicesResponse, error) {
+	return &ynpb.ListServicesResponse{}, nil
+}
+
+func (m *fakeRegistries) Workers(
+	ctx context.Context,
+	request *ynpb.WorkerCountersRequest,
+) (*ynpb.WorkerCountersResponse, error) {
+	return &ynpb.WorkerCountersResponse{}, nil
+}
+
 // fakeMaps refuses to list the maps as the test says, with the trailer the
 // test gives.
 type fakeMaps struct {
@@ -72,12 +102,25 @@ func (m *fakeMaps) ListMaps(
 	return nil, m.refusal
 }
 
+// fakeRings refuses to list the rings as the test says.
+type fakeRings struct {
+	ringpb.UnimplementedRingServiceServer
+	refusal error
+}
+
+func (m *fakeRings) ListRings(
+	ctx context.Context,
+	request *ringpb.ListRingsRequest,
+) (*ringpb.ListRingsResponse, error) {
+	return nil, m.refusal
+}
+
 // dialFake starts a gRPC server that answers the reads a capture makes as
 // far as the fake services go: the instance description given, a function
-// for every function it names and a port that binds no pipeline for every
-// plain device it names, beside the services a test registers. Every
-// other call fails the way a gateway fails a method it does not serve. It
-// returns a connection to the server.
+// for every function it names, a port that binds no pipeline for every
+// plain device it names and the registry views empty, beside the services
+// a test registers. Every other call fails the way a gateway fails a
+// method it does not serve. It returns a connection to the server.
 func dialFake(
 	t *testing.T,
 	inspected *ynpb.InspectResponse,
@@ -85,11 +128,32 @@ func dialFake(
 ) *grpc.ClientConn {
 	t.Helper()
 
+	builtin := []func(*grpc.Server){
+		func(server *grpc.Server) {
+			ynpb.RegisterInspectServiceServer(server, &fakeInspect{response: inspected})
+		},
+		func(server *grpc.Server) { ynpb.RegisterFunctionServiceServer(server, &fakeFunctions{}) },
+		func(server *grpc.Server) { plainpb.RegisterDevicePlainServiceServer(server, &fakePorts{}) },
+		func(server *grpc.Server) {
+			ynpb.RegisterDeviceServiceServer(server, &fakeRegistries{})
+			ynpb.RegisterGatewayServer(server, &fakeRegistries{})
+			ynpb.RegisterCountersServiceServer(server, &fakeRegistries{})
+		},
+	}
+	return dialServices(t, nil, append(builtin, services...)...)
+}
+
+// dialServices starts a gRPC server with the services a test registers and
+// returns a connection to it, tuned by the test where it says.
+func dialServices(
+	t *testing.T,
+	tune func(*yanetsnap.Endpoint),
+	services ...func(*grpc.Server),
+) *grpc.ClientConn {
+	t.Helper()
+
 	listener := bufconn.Listen(1 << 20)
 	server := grpc.NewServer()
-	ynpb.RegisterInspectServiceServer(server, &fakeInspect{response: inspected})
-	ynpb.RegisterFunctionServiceServer(server, &fakeFunctions{})
-	plainpb.RegisterDevicePlainServiceServer(server, &fakePorts{})
 	for _, register := range services {
 		register(server)
 	}
@@ -99,12 +163,16 @@ func dialFake(
 		server.Stop()
 		<-served
 	})
-	connection, err := yanetsnap.Dial(yanetsnap.Endpoint{
+	endpoint := yanetsnap.Endpoint{
 		Target: "passthrough:///fake",
 		Dialer: func(ctx context.Context, _ string) (net.Conn, error) {
 			return listener.DialContext(ctx)
 		},
-	})
+	}
+	if tune != nil {
+		tune(&endpoint)
+	}
+	connection, err := yanetsnap.Dial(endpoint)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, connection.Close()) })
 	return connection
@@ -157,8 +225,10 @@ func Test_Dump_RecordsWhatItCouldNotRead(t *testing.T) {
 	}}
 	snapshot, problems := captureFrom(t, inspected)
 
-	// The gateway serves no pipeline service, so that read is refused.
+	// The gateway serves no pipeline service, so that read is refused and
+	// is the only object the capture missed.
 	missed := linesStartingWith(problems, "pipeline in: ")
+	require.Equal(t, missed, problems)
 	require.Len(t, missed, 1)
 	require.False(t, snapshot.Manifest.Complete)
 	require.Equal(t, missed, linesStartingWith(snapshot.Issues, "pipeline in: "))
@@ -188,6 +258,7 @@ func Test_Dump_CapturesAnUnboundDevice(t *testing.T) {
 	}}
 	snapshot, _ := captureFrom(t, inspected)
 
+	require.True(t, snapshot.Manifest.Complete)
 	device, ok := snapshot.DeviceResponse("plain", "port0").(*plainpb.ShowDevicePlainResponse)
 	require.True(t, ok)
 	require.NotNil(t, device.GetDevice())
@@ -198,11 +269,64 @@ func Test_Dump_CapturesAnUnboundDevice(t *testing.T) {
 	require.Contains(t, string(document), `"device": {}`)
 }
 
+// Test_Dump_RecordsAClassItCouldNotList verifies that a class of objects
+// whose listing fails is recorded in the manifest and marks the capture
+// incomplete: a gateway that holds none and a gateway that could not be
+// read must not load the same.
+func Test_Dump_RecordsAClassItCouldNotList(t *testing.T) {
+	inspected := &ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{}}
+	refusal := status.Error(codes.Unavailable, "away")
+	cases := []struct {
+		name     string
+		register func(*grpc.Server)
+		want     string
+	}{
+		{
+			name: "fwstate maps",
+			register: func(server *grpc.Server) {
+				fwstatemappb.RegisterFWStateMapServiceServer(server, &fakeMaps{refusal: refusal})
+			},
+			want: "fwstate maps: Unavailable: away",
+		},
+		{
+			name: "rings",
+			register: func(server *grpc.Server) {
+				ringpb.RegisterRingServiceServer(server, &fakeRings{refusal: refusal})
+			},
+			want: "rings: Unavailable: away",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			snapshot, _ := captureFrom(t, inspected, tc.register)
+
+			require.False(t, snapshot.Manifest.Complete)
+			var recorded []string
+			for _, entry := range snapshot.Manifest.Files {
+				if entry.Error != "" {
+					recorded = append(recorded, entry.Error)
+				}
+			}
+			require.Equal(t, []string{tc.want}, recorded)
+			require.Equal(t, []string{tc.want}, snapshot.Issues)
+			require.Equal(t, []string{tc.want}, snapshot.Missed())
+			require.Equal(t, []yanetsnap.ListingMiss{{Class: tc.name, Reason: "Unavailable: away"}},
+				snapshot.ListingMisses)
+			empty := &yanetsnap.Snapshot{Instance: &ynpb.InstanceInfo{}}
+			require.Equal(t, []string{tc.name + " were not captured: Unavailable: away"},
+				yanetsnap.Compare(snapshot, empty, yanetsnap.CompareOptions{Messages: true}))
+			require.Equal(t, []string{tc.name + " could not be listed on the target: Unavailable: away"},
+				yanetsnap.Compare(empty, snapshot, yanetsnap.CompareOptions{Messages: true}))
+		})
+	}
+}
+
 // Test_Dump_TellsAnUnservedServiceFromARefusedRead verifies that a service
 // the gateway does not serve is left out of the capture without a problem
 // only when the gateway says so: by the trailer that marks an unknown
 // service, by the text kept for older clients, or by serving no such
-// service at all. Any other refusal is a problem of the capture.
+// service at all. Any other refusal is a problem of the capture and marks
+// it incomplete.
 func Test_Dump_TellsAnUnservedServiceFromARefusedRead(t *testing.T) {
 	inspected := &ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{}}
 	unregistered := metadata.Pairs("x-yanet-error-reason", "service-unregistered")
@@ -240,17 +364,19 @@ func Test_Dump_TellsAnUnservedServiceFromARefusedRead(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, problems := captureFrom(t, inspected, func(server *grpc.Server) {
+			snapshot, problems := captureFrom(t, inspected, func(server *grpc.Server) {
 				fwstatemappb.RegisterFWStateMapServiceServer(server,
 					&fakeMaps{refusal: tc.refusal, trailer: tc.trailer})
 			})
 
 			require.Equal(t, !tc.unserved, len(linesStartingWith(problems, "fwstate maps: ")) > 0)
+			require.Equal(t, tc.unserved, snapshot.Manifest.Complete)
 		})
 	}
 
 	// A gateway that serves no map service at all is not held against the
 	// capture.
-	_, problems := captureFrom(t, inspected)
+	snapshot, problems := captureFrom(t, inspected)
 	require.Empty(t, linesStartingWith(problems, "fwstate maps: "))
+	require.True(t, snapshot.Manifest.Complete)
 }

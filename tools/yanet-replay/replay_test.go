@@ -19,12 +19,14 @@
 package replay_test
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -122,7 +124,8 @@ func silenceGenerators(
 
 // reproduce creates the dataplane of this build and, when the options name
 // a snapshot, replays it onto the dataplane. The snapshot is nil without
-// one.
+// one, and a snapshot that misses an object of the configuration is
+// refused.
 func reproduce(tb testing.TB, options replayOptions, output io.Writer) (*instance, *yanetsnap.Snapshot) {
 	tb.Helper()
 
@@ -136,6 +139,9 @@ func reproduce(tb testing.TB, options replayOptions, output io.Writer) (*instanc
 		snapshot = loaded
 		for _, issue := range snapshot.Issues {
 			fmt.Fprintln(output, "not captured: "+issue)
+		}
+		if err := whole(snapshot); err != nil {
+			tb.Fatal(err)
 		}
 		plan = planHarness(snapshot, splitList(options.Devices), options.CPMemory)
 	} else {
@@ -251,6 +257,92 @@ func verifyReplay(
 	fmt.Fprintln(output, "the replayed configuration matches the snapshot")
 }
 
+// whole reports whether the snapshot holds every object of the
+// configuration the captured gateway served. A replay of one that does
+// not would run another configuration: nothing vouches for what a missed
+// object held. The registry views a capture keeps as a record are not
+// objects of the configuration.
+func whole(snapshot *yanetsnap.Snapshot) error {
+	if missed := snapshot.Missed(); len(missed) > 0 {
+		return fmt.Errorf("%d objects of the configuration were not captured", len(missed))
+	}
+	return nil
+}
+
+// Test_Whole_RefusesASnapshotThatMissesAnObject verifies that a snapshot
+// the capture did not make whole is refused, by an object of the
+// configuration as by a class of them and by the view of the workers,
+// and that the views kept as a record are passed over.
+func Test_Whole_RefusesASnapshotThatMissesAnObject(t *testing.T) {
+	// The views kept as a record are missed.
+	snapshot := &yanetsnap.Snapshot{
+		Instance: &ynpb.InstanceInfo{},
+		Manifest: yanetsnap.Manifest{Files: []yanetsnap.Entry{
+			{Kind: yanetsnap.KindServices, Path: "services.json", Error: "services: away"},
+			{Kind: yanetsnap.KindDevices, Path: "devices.json", Error: "devices: away"},
+		}},
+	}
+	require.NoError(t, whole(snapshot), "a view kept as a record is no object of the configuration")
+
+	// A ring, the listing of the rings and the view of the workers are
+	// missed on top of them.
+	snapshot.Manifest.Files = append(snapshot.Manifest.Files,
+		yanetsnap.Entry{Kind: yanetsnap.KindRing, Name: "ring0", Path: "objects/ring/ring0.json",
+			Error: "rings ring0: away"},
+		yanetsnap.Entry{Kind: yanetsnap.KindRing, Path: "objects/ring",
+			Attributes: map[string]string{"class": "rings"}, Error: "rings: away"},
+		yanetsnap.Entry{Kind: yanetsnap.KindWorkers, Path: "workers.json", Error: "workers: away"},
+	)
+
+	require.ErrorContains(t, whole(snapshot), "3 objects of the configuration were not captured")
+}
+
+// refusedTB is the testing handle of a replay that is run to be refused:
+// it keeps the message of the failure and ends its goroutine, as a
+// failure ends a test. It holds no handle of a test, so a replay that is
+// not refused and goes on to its dataplane fails on the spot.
+type refusedTB struct {
+	testing.TB
+	message string
+}
+
+func (m *refusedTB) Helper() {}
+
+func (m *refusedTB) Fatal(arguments ...any) {
+	m.message = fmt.Sprint(arguments...)
+	runtime.Goexit()
+}
+
+// Test_Reproduce_RefusesASnapshotThatMissesAnObject verifies that the
+// replay refuses a snapshot that misses an object of the configuration,
+// before it creates a dataplane, and lists what the capture missed.
+func Test_Reproduce_RefusesASnapshotThatMissesAnObject(t *testing.T) {
+	directory := t.TempDir()
+	writer, err := yanetsnap.NewWriter(directory, "test")
+	require.NoError(t, err)
+	require.NoError(t, writer.Capture(
+		yanetsnap.Entry{Kind: yanetsnap.KindInstance, Path: "instance.json"},
+		&ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{}},
+	))
+	writer.Fail(yanetsnap.Entry{
+		Kind: yanetsnap.KindRing, Name: "ring0", Path: yanetsnap.ObjectPath(yanetsnap.KindRing, "", "ring0"),
+	}, errors.New("rings ring0: away"))
+	_, err = writer.Finish()
+	require.NoError(t, err)
+
+	failed := &refusedTB{message: "the replay was not refused"}
+	var output bytes.Buffer
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		reproduce(failed, replayOptions{Snapshot: directory}, &output)
+	}()
+	<-done
+
+	require.Equal(t, "1 objects of the configuration were not captured", failed.message)
+	require.Contains(t, output.String(), "not captured: rings ring0: away")
+}
+
 // Test_VerdictOf_ClassifiesARound verifies that a packet of a round of
 // its own takes one character: forwarded when the round put anything out,
 // dropped when it put nothing out but dropped something, and retained
@@ -270,43 +362,6 @@ func Test_VerdictOf_ClassifiesARound(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, verdictOf(tc.forwarded, tc.dropped))
-		})
-	}
-}
-
-// Test_Counted_ClampsToThePacketsOfTheRun verifies that a round which puts
-// one packet out more than once counts that packet once, that a forwarded
-// packet is never counted among the dropped, and that what is left is
-// what the round retained.
-func Test_Counted_ClampsToThePacketsOfTheRun(t *testing.T) {
-	cases := []struct {
-		name         string
-		packets      int
-		output       int
-		dropped      int
-		want         [2]int
-		wantRetained int
-	}{
-		{name: "one packet put out twice", packets: 1, output: 2, want: [2]int{1, 0}},
-		{name: "every packet dropped", packets: 3, dropped: 3, want: [2]int{0, 3}},
-		{
-			name:    "one of three forwarded, the rest dropped",
-			packets: 3, output: 1, dropped: 2, want: [2]int{1, 2},
-		},
-		{
-			name:    "a forwarded packet among the drops",
-			packets: 2, output: 1, dropped: 2, want: [2]int{1, 1},
-		},
-		{
-			name: "a packet left in neither list", packets: 2, output: 1,
-			want: [2]int{1, 0}, wantRetained: 1,
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			forwarded, droppedPackets := counted(tc.packets, tc.output, tc.dropped)
-			require.Equal(t, tc.want, [2]int{forwarded, droppedPackets})
-			require.Equal(t, tc.wantRetained, tc.packets-forwarded-droppedPackets)
 		})
 	}
 }
@@ -414,10 +469,21 @@ func replayPcap(tb testing.TB, options replayOptions, snapshot *yanetsnap.Snapsh
 	fmt.Fprintf(output, "sequential replay: %d packets in %d rounds of at most %d\n",
 		outcome.Packets, outcome.Bursts, burst,
 	)
-	fmt.Fprintf(output, "  forwarded %d, dropped %d, retained %d, refused %d; %s in %s\n",
-		outcome.Forwarded, outcome.Dropped, outcome.Retained, outcome.Refused,
-		byteSize(uint64(outcome.Bytes)), outcome.Wall.Round(time.Millisecond),
-	)
+	if outcome.Verdicts == nil {
+		// A round of several packets cannot say which of them a frame it
+		// put out or dropped came from: its frames are counted, not its
+		// packets sorted.
+		fmt.Fprintf(output, "  %d frames put out, %d frames dropped, %d packets refused by the parser; %s in %s\n",
+			outcome.Output, outcome.Drop, outcome.Refused,
+			byteSize(uint64(outcome.Bytes)), outcome.Wall.Round(time.Millisecond),
+		)
+	} else {
+		fmt.Fprintf(output, "  forwarded %d, dropped %d, retained %d, refused %d; %s in %s\n",
+			outcome.class(verdictForwarded), outcome.class(verdictDropped),
+			outcome.class(verdictRetained), outcome.Refused,
+			byteSize(uint64(outcome.Bytes)), outcome.Wall.Round(time.Millisecond),
+		)
+	}
 	if err := os.MkdirAll(filepath.Dir(prefix), 0o755); err != nil {
 		tb.Fatalf("create the output directory: %v", err)
 	}
@@ -447,33 +513,29 @@ const (
 type replayOutcome struct {
 	Packets int
 	Bursts  int
-	// Forwarded counts the packets a transmit bucket took, Dropped those
-	// the pipeline dropped and Retained those a module kept beyond the
-	// round.
-	Forwarded int
-	Dropped   int
-	Retained  int
+	// Output and Drop count the frames the rounds put out and dropped.
+	Output int
+	Drop   int
 	// Refused counts the frames the packet parser rejected.
 	Refused int
 	Bytes   int
 	Wall    time.Duration
-	// Verdicts holds one character per packet; nil unless one packet ran
-	// per round.
+	// Verdicts holds one character per packet, nil unless one packet ran
+	// per round. A round of one packet classifies that packet; a round of
+	// several does not sort its packets, since a module may put one packet
+	// out twice, or hand one packet to a device and to a port.
 	Verdicts []byte
 }
 
-// counted is how many packets of a run a round forwarded and dropped. A
-// module may put one packet out more than once: a packet counts as
-// forwarded at most once, and as dropped only when it was not forwarded.
-func counted(packets, output, dropped int) (forwarded, droppedPackets int) {
-	forwarded = min(output, packets)
-	return forwarded, min(dropped, packets-forwarded)
+// class counts the packets the verdicts classifies as the character.
+func (m replayOutcome) class(verdict byte) int {
+	return bytes.Count(m.Verdicts, []byte{verdict})
 }
 
 // verdictOf is the character a packet takes from a round of its own.
-func verdictOf(forwarded, dropped int) byte {
+func verdictOf(output, dropped int) byte {
 	switch {
-	case forwarded > 0:
+	case output > 0:
 		return verdictForwarded
 	case dropped > 0:
 		return verdictDropped
@@ -482,15 +544,25 @@ func verdictOf(forwarded, dropped int) byte {
 	}
 }
 
+// burstSpan bounds the capture time one burst covers.
+//
+// The clock of the dataplane takes the timestamp of the first packet of a
+// burst and stands still for the rest of the round. A burst that spanned
+// seconds would run a reply seconds after its request at one moment and
+// keep a state alive that the capture saw time out. A millisecond is below
+// any timeout of a stateful module and above the time the poll of a worker
+// takes, so a capture of a busy link still fills its bursts.
+const burstSpan = time.Millisecond
+
 // replayCapture sends the frames through the dataplane, capture order and
 // burst by burst.
 //
-// A burst is a run of frames entering the same device, as a worker
-// deposits the batch it polled. With the clock on, the time of the
-// dataplane follows the capture timestamps, so a stateful module times
-// its state out as it did while the traffic was live. A frame the parser
-// refuses is counted and left out: a receive drops such a frame before
-// the pipeline.
+// A burst is a run of frames entering the same device within a span of the
+// capture, as a worker deposits the batch it polled. With the clock on,
+// the time of the dataplane follows the capture timestamps, so a stateful
+// module times its state out as it did while the traffic was live. A frame
+// the parser refuses is counted and left out: a receive drops such a frame
+// before the pipeline.
 func replayCapture(
 	dataplane *nativetest.Dataplane,
 	frames []frame,
@@ -504,7 +576,8 @@ func replayCapture(
 	}
 	for start := 0; start < len(frames); {
 		end := start + 1
-		for end < len(frames) && end-start < burst && frames[end].DeviceID == frames[start].DeviceID {
+		for end < len(frames) && end-start < burst && frames[end].DeviceID == frames[start].DeviceID &&
+			frames[end].Captured.Sub(frames[start].Captured) <= burstSpan {
 			end++
 		}
 		if err := m.replayBurst(dataplane, frames[start:end], withClock); err != nil {
@@ -522,20 +595,18 @@ func replayCapture(
 // Only a frame the parser refuses is counted as refused: a failure of the
 // helper ends the replay, as every later round would fail the same way.
 func (m *replayOutcome) replayBurst(dataplane *nativetest.Dataplane, run []frame, withClock bool) error {
-	forwarded, dropped, err := runBurst(dataplane, run, withClock)
+	output, dropped, err := runBurst(dataplane, run, withClock)
 	switch {
 	case err == nil:
 		m.Bursts++
-		forwarded, dropped = counted(len(run), forwarded, dropped)
-		m.Forwarded += forwarded
-		m.Dropped += dropped
-		m.Retained += len(run) - forwarded - dropped
+		m.Output += output
+		m.Drop += dropped
 		for _, item := range run {
 			m.Packets++
 			m.Bytes += len(item.Data)
 		}
 		if len(run) == 1 && m.Verdicts != nil {
-			m.Verdicts = append(m.Verdicts, verdictOf(forwarded, dropped))
+			m.Verdicts = append(m.Verdicts, verdictOf(output, dropped))
 		}
 	case len(run) == 1:
 		if !errors.Is(err, nativetest.ErrRefused) {
@@ -557,7 +628,8 @@ func (m *replayOutcome) replayBurst(dataplane *nativetest.Dataplane, run []frame
 	return nil
 }
 
-// runBurst runs one round over a run of frames entering the same device.
+// runBurst runs one round over a run of frames entering the same device
+// and returns the frames the round put out and the frames it dropped.
 func runBurst(dataplane *nativetest.Dataplane, run []frame, withClock bool) (int, int, error) {
 	if withClock {
 		if err := dataplane.SetTime(run[0].Captured); err != nil {
@@ -818,8 +890,12 @@ func writeCounters(prefix string, instance *zone.Instance, captured *ynpb.Instan
 // in place, so a benchmark over them restores the payload between rounds.
 var rewritingModules = []string{"route", "route-mpls", "nat64", "decap", "dscp"}
 
-// needsPayloadReset reports whether any function of the instance runs a
-// module that rewrites packets.
+// rewritingDevices are the device types whose handler changes the bytes of
+// a packet, by an encapsulation or a tag.
+var rewritingDevices = []string{"vlan", "vxlan"}
+
+// needsPayloadReset reports whether anything of the instance rewrites a
+// packet: a module a function runs, or a device its traffic passes.
 func needsPayloadReset(instance *ynpb.InstanceInfo) bool {
 	for _, function := range instance.GetFunctions() {
 		for _, chain := range function.GetChains() {
@@ -828,6 +904,11 @@ func needsPayloadReset(instance *ynpb.InstanceInfo) bool {
 					return true
 				}
 			}
+		}
+	}
+	for _, device := range instance.GetDevices() {
+		if slices.Contains(rewritingDevices, device.GetType()) {
+			return true
 		}
 	}
 	return false
