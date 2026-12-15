@@ -712,6 +712,90 @@ func Test_Replay_Restore_RefusesAGeneratorHoldingFrames(t *testing.T) {
 		"the guard ran before the write and left the generator unbound")
 }
 
+// Test_PlanHarness_TurnsTheNexthopCountersOffWhereTheCaptureHeldNone
+// verifies that the route service of the replay leaves the counters of its
+// nexthops out only when the capture holds a route with no counter name on
+// any of them: that is how a gateway running with the counters turned off
+// reads, where one that counts names every nexthop. A capture without a
+// route leaves them on.
+func Test_PlanHarness_TurnsTheNexthopCountersOffWhereTheCaptureHeldNone(t *testing.T) {
+	instance := &ynpb.InstanceInfo{
+		DpModules: []*ynpb.DPModuleInfo{{Name: "route"}},
+		Devices:   []*ynpb.DeviceInfo{{Type: "plain", Name: "port0", Index: 0}},
+	}
+	routes := func(nexthops ...*routepb.FIBNexthop) *yanetsnap.Snapshot {
+		return &yanetsnap.Snapshot{
+			Instance: instance,
+			Configs: []yanetsnap.Config{{Type: "route", Name: "route0", Response: &routepb.ShowFIBResponse{
+				Entries: []*routepb.FIBEntry{{Nexthops: nexthops}},
+			}}},
+		}
+	}
+	cases := []struct {
+		name     string
+		snapshot *yanetsnap.Snapshot
+		off      bool
+	}{
+		{name: "no route in the capture", snapshot: &yanetsnap.Snapshot{Instance: instance}},
+		{
+			name:     "a route with no counter to a nexthop",
+			snapshot: routes(&routepb.FIBNexthop{Device: "port0"}, &routepb.FIBNexthop{Device: "port1"}),
+			off:      true,
+		},
+		{
+			name: "every nexthop named",
+			snapshot: routes(
+				&routepb.FIBNexthop{Device: "port0", Counter: "a"},
+				&routepb.FIBNexthop{Device: "port1", Counter: "b"},
+			),
+		},
+		{
+			name:     "one nexthop named",
+			snapshot: routes(&routepb.FIBNexthop{Device: "port0"}, &routepb.FIBNexthop{Device: "port1", Counter: "b"}),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := planHarness(tc.snapshot, nil, 0)
+
+			require.Equal(t, tc.off, plan.NexthopCountersDisabled)
+			if tc.off {
+				require.Contains(t, plan.Notes,
+					"the capture holds routes with no counter to a nexthop: the replay serves them with the counters of nexthops turned off")
+			} else {
+				require.Empty(t, plan.Notes)
+			}
+		})
+	}
+}
+
+// Test_Replay_SnapshotRoundTrip_RoutesWithoutNexthopCounters verifies that
+// routes captured from a gateway that served them with the counters of
+// their nexthops turned off replay with the counters turned off. Served
+// with the counters on, the route service would name every nexthop, and
+// the replayed configuration would differ from the capture.
+func Test_Replay_SnapshotRoundTrip_RoutesWithoutNexthopCounters(t *testing.T) {
+	ctx := t.Context()
+	// The captured gateway turns the counters of nexthops off.
+	plan := firewallPlan()
+	plan.NexthopCountersDisabled = true
+	original := newInstance(t, plan, "")
+	seedFirewall(ctx, t, original.Connection())
+
+	snapshot := captureOf(t, ctx, original)
+	routes, ok := snapshot.ConfigResponse("route", "route0").(*routepb.ShowFIBResponse)
+	require.True(t, ok)
+	require.NotEmpty(t, routes.GetEntries())
+	require.Empty(t, routes.GetEntries()[0].GetNexthops()[0].GetCounter(), "the capture holds no counter to the nexthop")
+
+	replayed := newInstance(t, planHarness(snapshot, nil, 0), "")
+	report, err := snapshot.Restore(ctx, replayed.Connection(), yanetsnap.RestoreOptions{})
+	require.NoError(t, err)
+	require.Empty(t, report.Unsupported)
+	require.Empty(t, yanetsnap.Compare(snapshot, captureOf(t, ctx, replayed),
+		yanetsnap.CompareOptions{Messages: true}))
+}
+
 // Test_PlanHarness_LoadsObjectsOfTheCapture verifies that the harness
 // loads the object types the capture holds beyond the ones its module
 // types link: the tables of a NAT64 map, and a ring with no packet dump.
@@ -809,9 +893,16 @@ func placeOnPort(t *testing.T, firewall *instance, frames []frame) []frame {
 // types given beyond the ones the modules link.
 func newFirewall(t *testing.T, objects ...string) *instance {
 	t.Helper()
-	// The VLAN devices are created by the seed itself: a port of their
-	// name would collide with them.
-	plan := makePlan(
+	return newInstance(t, firewallPlan(objects...), "")
+}
+
+// firewallPlan is the plan of the stateful firewall of two VLANs the tests
+// seed.
+//
+// The VLAN devices are created by the seed itself: a port of their name
+// would collide with them.
+func firewallPlan(objects ...string) harnessPlan {
+	return makePlan(
 		[]string{"port0"},
 		[]string{"acl", "fwstate", "forward", "route"},
 		[]string{"plain", "vlan"},
@@ -819,7 +910,6 @@ func newFirewall(t *testing.T, objects ...string) *instance {
 		func(string) uint64 { return 64 << 20 },
 		0,
 	)
-	return newInstance(t, plan, "")
 }
 
 // captureOf captures what the gateway of an instance serves and loads the

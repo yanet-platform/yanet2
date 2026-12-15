@@ -345,10 +345,11 @@ func Test_Compare_ReportsAnObjectOneSideCouldNotRead(t *testing.T) {
 	}
 }
 
-// Test_Compare_IgnoresTheOrderOfRulesThatHaveNone verifies that the rules
-// of a config of multipoint labels are compared whatever their order, as
-// the module expands them out of a map, and that a rule that differs is
-// still reported.
+// Test_Compare_IgnoresTheOrderOfRulesThatHaveNone verifies that the
+// prefixes of a config of multipoint labels are compared whatever their
+// order, as the module expands them out of a map, that the nexthops of one
+// prefix keep theirs, as the dataplane selects among them by it, and that a
+// rule that differs is still reported.
 func Test_Compare_IgnoresTheOrderOfRulesThatHaveNone(t *testing.T) {
 	rule := func(network string, label uint32) *routemplspb.Rule {
 		prefix, err := commonpb.NewIPPrefixFromPrefix(netip.MustParsePrefix(network))
@@ -369,6 +370,15 @@ func Test_Compare_IgnoresTheOrderOfRulesThatHaveNone(t *testing.T) {
 	require.Empty(t, compare(config(first, second), config(second, first), true))
 	require.Equal(t, []string{"config route-mpls/m0 differs"},
 		compare(config(first, second), config(second, rule("10.0.0.0/24", 300)), true))
+
+	// The prefixes may change places around their nexthops; the nexthops of
+	// one prefix may not, as two reads that spell one through another
+	// nexthop first hold another configuration.
+	third, fourth := rule("10.0.2.0/24", 300), rule("10.0.2.0/24", 400)
+	require.Empty(t, compare(config(first, third, fourth), config(third, fourth, first), true),
+		"the prefixes change places, their nexthops with them")
+	require.Equal(t, []string{"config route-mpls/m0 differs"},
+		compare(config(first, third, fourth), config(first, fourth, third), true))
 }
 
 // Test_Compare_ReportsNothingForTheSameCapture verifies that a capture of

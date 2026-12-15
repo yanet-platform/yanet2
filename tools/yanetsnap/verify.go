@@ -154,11 +154,11 @@ type CompareOptions struct {
 // then vouches for what it holds. With messages on, each object is
 // compared by what a read returns: a device and a generator by their whole
 // messages, the frames of a generator included, and a map by its kind and
-// its sizing. The rules of a config of multipoint labels are compared
+// its sizing. The prefixes of a config of multipoint labels are compared
 // whatever their order, as two reads of one config may spell them in
-// another order. An object the target holds beyond the snapshot is
-// reported too: a replay leaves such an object in place, and it may change
-// what the dataplane forwards.
+// another order, the nexthops of each in theirs. An object the target
+// holds beyond the snapshot is reported too: a replay leaves such an
+// object in place, and it may change what the dataplane forwards.
 func Compare(expected, actual *Snapshot, options CompareOptions) []string {
 	differences := []string{}
 	note := func(object, format string, args ...any) {
@@ -295,18 +295,20 @@ func indexConfigs(snapshot *Snapshot) map[string]proto.Message {
 	return configs
 }
 
-// canonicalConfig returns the read of a config with the rules of a config
-// of multipoint labels in the order of their text: the module expands them
-// out of a map, so two reads of one configuration may spell them in
-// another order. A read the capture missed is returned as it is.
+// canonicalConfig returns the read of a config of multipoint labels with
+// its rules grouped by prefix: the module expands the prefixes out of a
+// map, so two reads of one configuration may spell them in another order.
+// The nexthops of a prefix keep the order of the read among themselves,
+// which the dataplane selects by. A read the capture missed is returned as
+// it is.
 func canonicalConfig(message proto.Message) proto.Message {
 	response, ok := message.(*routemplspb.ShowConfigResponse)
 	if !ok {
 		return message
 	}
 	sorted := proto.Clone(response).(*routemplspb.ShowConfigResponse)
-	slices.SortFunc(sorted.Rules, func(left, right *routemplspb.Rule) int {
-		return strings.Compare(left.String(), right.String())
+	slices.SortStableFunc(sorted.Rules, func(left, right *routemplspb.Rule) int {
+		return strings.Compare(left.GetPrefix().String(), right.GetPrefix().String())
 	})
 	return sorted
 }

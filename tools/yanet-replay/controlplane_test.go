@@ -138,9 +138,19 @@ func (m *moduleService) WithClosers(closers ...func()) *moduleService {
 	return m
 }
 
+// buildOptions is what a control plane is built with beyond its agent:
+// where it logs, and what the capture says of it.
+type buildOptions struct {
+	// NexthopCountersDisabled has the route service leave the counters of
+	// its nexthops out, as the captured gateway did.
+	NexthopCountersDisabled bool
+	// Log logs what the service does.
+	Log *zap.Logger
+}
+
 // moduleBuilder builds the control plane of a module type over an agent of
 // the harness, registering what the module's own constructor registers.
-type moduleBuilder func(owner *agent.Agent, deliver cpconfig.Deliver, log *zap.Logger) *moduleService
+type moduleBuilder func(owner *agent.Agent, deliver cpconfig.Deliver, options buildOptions) *moduleService
 
 // moduleBuilders are the module and device types this tool serves the
 // control plane of.
@@ -151,8 +161,8 @@ type moduleBuilder func(owner *agent.Agent, deliver cpconfig.Deliver, log *zap.L
 // dump's configs link are objects of their own, which the control plane
 // serves without it.
 var moduleBuilders = map[string]moduleBuilder{
-	"acl": func(owner *agent.Agent, deliver cpconfig.Deliver, log *zap.Logger) *moduleService {
-		service := acl.NewACLService(acl.NewBackend(owner, cpconfig.WithDelivery(deliver)), acl.WithLog(log))
+	"acl": func(owner *agent.Agent, deliver cpconfig.Deliver, options buildOptions) *moduleService {
+		service := acl.NewACLService(acl.NewBackend(owner, cpconfig.WithDelivery(deliver)), acl.WithLog(options.Log))
 		return newModuleService("acl",
 			registration{aclpb.ACLService_ServiceDesc.ServiceName, func(server *grpc.Server) {
 				aclpb.RegisterACLServiceServer(server, service)
@@ -162,7 +172,7 @@ var moduleBuilders = map[string]moduleBuilder{
 			}},
 		).WithInterceptors(service.UnaryServerInterceptor()).WithClosers(service.DrainMetricsReads)
 	},
-	"forward": func(owner *agent.Agent, deliver cpconfig.Deliver, _ *zap.Logger) *moduleService {
+	"forward": func(owner *agent.Agent, deliver cpconfig.Deliver, _ buildOptions) *moduleService {
 		service := forward.NewForwardService(forward.NewBackend(owner, cpconfig.WithDelivery(deliver)))
 		return newModuleService("forward",
 			registration{forwardpb.ForwardService_ServiceDesc.ServiceName, func(server *grpc.Server) {
@@ -173,7 +183,7 @@ var moduleBuilders = map[string]moduleBuilder{
 			}},
 		)
 	},
-	"mirror": func(owner *agent.Agent, deliver cpconfig.Deliver, _ *zap.Logger) *moduleService {
+	"mirror": func(owner *agent.Agent, deliver cpconfig.Deliver, _ buildOptions) *moduleService {
 		service := mirror.NewMirrorService(mirror.NewBackend(owner, cpconfig.WithDelivery(deliver)))
 		return newModuleService("mirror",
 			registration{mirrorpb.MirrorService_ServiceDesc.ServiceName, func(server *grpc.Server) {
@@ -181,15 +191,15 @@ var moduleBuilders = map[string]moduleBuilder{
 			}},
 		)
 	},
-	"nat64": func(owner *agent.Agent, deliver cpconfig.Deliver, log *zap.Logger) *moduleService {
-		service := nat64.NewNAT64Service(nat64.NewBackend(owner, cpconfig.WithDelivery(deliver)), nat64.WithNAT64ServiceLog(log))
+	"nat64": func(owner *agent.Agent, deliver cpconfig.Deliver, options buildOptions) *moduleService {
+		service := nat64.NewNAT64Service(nat64.NewBackend(owner, cpconfig.WithDelivery(deliver)), nat64.WithNAT64ServiceLog(options.Log))
 		return newModuleService("nat64",
 			registration{nat64pb.NAT64Service_ServiceDesc.ServiceName, func(server *grpc.Server) {
 				nat64pb.RegisterNAT64ServiceServer(server, service)
 			}},
 		)
 	},
-	"blackhole": func(owner *agent.Agent, deliver cpconfig.Deliver, _ *zap.Logger) *moduleService {
+	"blackhole": func(owner *agent.Agent, deliver cpconfig.Deliver, _ buildOptions) *moduleService {
 		service := blackhole.NewBlackholeService(blackhole.NewBackend(owner, cpconfig.WithDelivery(deliver)))
 		return newModuleService("blackhole",
 			registration{blackholepb.BlackholeService_ServiceDesc.ServiceName, func(server *grpc.Server) {
@@ -197,7 +207,7 @@ var moduleBuilders = map[string]moduleBuilder{
 			}},
 		)
 	},
-	"decap": func(owner *agent.Agent, deliver cpconfig.Deliver, _ *zap.Logger) *moduleService {
+	"decap": func(owner *agent.Agent, deliver cpconfig.Deliver, _ buildOptions) *moduleService {
 		service := decap.NewDecapService(decap.NewBackend(owner, cpconfig.WithDelivery(deliver)))
 		return newModuleService("decap",
 			registration{decappb.DecapService_ServiceDesc.ServiceName, func(server *grpc.Server) {
@@ -205,7 +215,7 @@ var moduleBuilders = map[string]moduleBuilder{
 			}},
 		)
 	},
-	"dscp": func(owner *agent.Agent, deliver cpconfig.Deliver, _ *zap.Logger) *moduleService {
+	"dscp": func(owner *agent.Agent, deliver cpconfig.Deliver, _ buildOptions) *moduleService {
 		service := dscp.NewDscpService(dscp.NewBackend(owner, cpconfig.WithDelivery(deliver)))
 		return newModuleService("dscp",
 			registration{dscppb.DscpService_ServiceDesc.ServiceName, func(server *grpc.Server) {
@@ -213,7 +223,7 @@ var moduleBuilders = map[string]moduleBuilder{
 			}},
 		)
 	},
-	"unrdup": func(owner *agent.Agent, deliver cpconfig.Deliver, _ *zap.Logger) *moduleService {
+	"unrdup": func(owner *agent.Agent, deliver cpconfig.Deliver, _ buildOptions) *moduleService {
 		service := unrdup.NewUnrdupService(unrdup.NewBackend(owner, cpconfig.WithDelivery(deliver)))
 		return newModuleService("unrdup",
 			registration{unrduppb.UnrdupService_ServiceDesc.ServiceName, func(server *grpc.Server) {
@@ -221,8 +231,15 @@ var moduleBuilders = map[string]moduleBuilder{
 			}},
 		)
 	},
-	"route": func(owner *agent.Agent, deliver cpconfig.Deliver, _ *zap.Logger) *moduleService {
-		service := route.NewRouteService(route.NewBackend(owner, cpconfig.WithDelivery(deliver)))
+	"route": func(owner *agent.Agent, deliver cpconfig.Deliver, options buildOptions) *moduleService {
+		var serviceOptions []route.RouteServiceOption
+		if options.NexthopCountersDisabled {
+			// The captured gateway published its routes with no counter
+			// to a nexthop. Left on, the service would fill the names in
+			// and the replay would count what the capture never did.
+			serviceOptions = append(serviceOptions, route.WithNexthopCountersDisabled())
+		}
+		service := route.NewRouteService(route.NewBackend(owner, cpconfig.WithDelivery(deliver)), serviceOptions...)
 		return newModuleService("route",
 			registration{routepb.RouteService_ServiceDesc.ServiceName, func(server *grpc.Server) {
 				routepb.RegisterRouteServiceServer(server, service)
@@ -232,8 +249,8 @@ var moduleBuilders = map[string]moduleBuilder{
 			}},
 		).WithInterceptors(service.UnaryServerInterceptor())
 	},
-	"route-mpls": func(owner *agent.Agent, deliver cpconfig.Deliver, log *zap.Logger) *moduleService {
-		service := route_mpls.NewRouteMPLSService(route_mpls.NewBackend(owner, cpconfig.WithDelivery(deliver)), route_mpls.WithRouteMPLSServiceLog(log))
+	"route-mpls": func(owner *agent.Agent, deliver cpconfig.Deliver, options buildOptions) *moduleService {
+		service := route_mpls.NewRouteMPLSService(route_mpls.NewBackend(owner, cpconfig.WithDelivery(deliver)), route_mpls.WithRouteMPLSServiceLog(options.Log))
 		return newModuleService("route-mpls",
 			registration{routemplspb.RouteMPLSService_ServiceDesc.ServiceName, func(server *grpc.Server) {
 				routemplspb.RegisterRouteMPLSServiceServer(server, service)
@@ -242,9 +259,9 @@ var moduleBuilders = map[string]moduleBuilder{
 	},
 	// The stateful firewall owns the maps of its state table: they are
 	// published through the module's agent and its sweeper reclaims them.
-	"fwstate": func(owner *agent.Agent, deliver cpconfig.Deliver, log *zap.Logger) *moduleService {
-		maps := fwstatemap.NewFWStateMapService(owner, fwstatemap.WithLog(log), fwstatemap.WithUpdateOptions(cpconfig.WithDelivery(deliver)))
-		service := fwstate.NewFWStateService(fwstate.NewBackend(owner, cpconfig.WithDelivery(deliver)), fwstate.WithLog(log))
+	"fwstate": func(owner *agent.Agent, deliver cpconfig.Deliver, options buildOptions) *moduleService {
+		maps := fwstatemap.NewFWStateMapService(owner, fwstatemap.WithLog(options.Log), fwstatemap.WithUpdateOptions(cpconfig.WithDelivery(deliver)))
+		service := fwstate.NewFWStateService(fwstate.NewBackend(owner, cpconfig.WithDelivery(deliver)), fwstate.WithLog(options.Log))
 		return newModuleService("fwstate",
 			registration{fwstate.FWStateServiceName, func(server *grpc.Server) {
 				fwstatepb.RegisterFWStateServiceServer(server, service)
@@ -260,7 +277,7 @@ var moduleBuilders = map[string]moduleBuilder{
 			return nil
 		})
 	},
-	"plain": func(owner *agent.Agent, deliver cpconfig.Deliver, _ *zap.Logger) *moduleService {
+	"plain": func(owner *agent.Agent, deliver cpconfig.Deliver, _ buildOptions) *moduleService {
 		service := plain.NewDevicePlainService(plain.NewBackend(owner, cpconfig.WithDelivery(deliver)))
 		return newModuleService("plain",
 			registration{plainpb.DevicePlainService_ServiceDesc.ServiceName, func(server *grpc.Server) {
@@ -268,7 +285,7 @@ var moduleBuilders = map[string]moduleBuilder{
 			}},
 		)
 	},
-	"vlan": func(owner *agent.Agent, deliver cpconfig.Deliver, _ *zap.Logger) *moduleService {
+	"vlan": func(owner *agent.Agent, deliver cpconfig.Deliver, _ buildOptions) *moduleService {
 		service := vlan.NewDeviceVlanService(vlan.NewBackend(owner, cpconfig.WithDelivery(deliver)))
 		return newModuleService("vlan",
 			registration{vlanpb.DeviceVlanService_ServiceDesc.ServiceName, func(server *grpc.Server) {
@@ -276,7 +293,7 @@ var moduleBuilders = map[string]moduleBuilder{
 			}},
 		)
 	},
-	"vxlan": func(owner *agent.Agent, deliver cpconfig.Deliver, _ *zap.Logger) *moduleService {
+	"vxlan": func(owner *agent.Agent, deliver cpconfig.Deliver, _ buildOptions) *moduleService {
 		service := vxlan.NewDeviceVxlanService(vxlan.NewBackend(owner, cpconfig.WithDelivery(deliver)))
 		return newModuleService("vxlan",
 			registration{vxlanpb.DeviceVxlanService_ServiceDesc.ServiceName, func(server *grpc.Server) {
@@ -287,7 +304,7 @@ var moduleBuilders = map[string]moduleBuilder{
 	// A generator keeps its frames and its rate in the state of its
 	// control plane, which is where its reads answer from, as in
 	// production.
-	"trafgen": func(owner *agent.Agent, deliver cpconfig.Deliver, _ *zap.Logger) *moduleService {
+	"trafgen": func(owner *agent.Agent, deliver cpconfig.Deliver, _ buildOptions) *moduleService {
 		service := trafgen.NewTrafgenService(trafgen.NewBackend(owner, cpconfig.WithDelivery(deliver)))
 		return newModuleService("trafgen",
 			registration{trafgenpb.TrafgenService_ServiceDesc.ServiceName, func(server *grpc.Server) {
@@ -473,9 +490,10 @@ func startControlplane(
 		gateway.WithBuiltinService(builtin.NewDevice(memory, "", nil, cpconfig.WithDelivery(deliver))),
 		gateway.WithBuiltinService(builtin.NewMemory(memory)),
 	}
+	build := buildOptions{Log: log, NexthopCountersDisabled: plan.NexthopCountersDisabled}
 	for _, objectType := range plan.Serviced {
 		options = append(options, gateway.WithService(
-			moduleBuilders[objectType](attach(objectType), deliver, log),
+			moduleBuilders[objectType](attach(objectType), deliver, build),
 		))
 	}
 	if plan.Rings {
