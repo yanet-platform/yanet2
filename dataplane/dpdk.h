@@ -26,6 +26,15 @@ dpdk_add_vdev_port(
 int
 dpdk_add_ring_port(const char *port_name);
 
+// Name to look a port up by: the given one, or, when it spells a PCI
+// address without its domain, the address in full written into the buffer
+// of the size of a full PCI address.
+//
+// The EAL names a device of the PCI bus by its address in full whatever
+// form the configuration wrote it in; a virtual port keeps its own name.
+const char *
+dpdk_port_lookup_name(const char *name, char *canonical, size_t size);
+
 int
 dpdk_port_init(
 	const char *name,

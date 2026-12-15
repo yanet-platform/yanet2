@@ -87,17 +87,17 @@ build_test_packet(
 	ipv6->proto = proto;
 	ipv6->hop_limits = 64;
 	/* src: 2001:db8::1 */
-	ipv6->src_addr[0] = 0x20;
-	ipv6->src_addr[1] = 0x01;
-	ipv6->src_addr[2] = 0x0d;
-	ipv6->src_addr[3] = 0xb8;
-	ipv6->src_addr[15] = 0x01;
+	ipv6->src_addr.a[0] = 0x20;
+	ipv6->src_addr.a[1] = 0x01;
+	ipv6->src_addr.a[2] = 0x0d;
+	ipv6->src_addr.a[3] = 0xb8;
+	ipv6->src_addr.a[15] = 0x01;
 	/* dst: 2001:db8::2 */
-	ipv6->dst_addr[0] = 0x20;
-	ipv6->dst_addr[1] = 0x01;
-	ipv6->dst_addr[2] = 0x0d;
-	ipv6->dst_addr[3] = 0xb8;
-	ipv6->dst_addr[15] = 0x02;
+	ipv6->dst_addr.a[0] = 0x20;
+	ipv6->dst_addr.a[1] = 0x01;
+	ipv6->dst_addr.a[2] = 0x0d;
+	ipv6->dst_addr.a[3] = 0xb8;
+	ipv6->dst_addr.a[15] = 0x02;
 
 	if (proto == IPPROTO_TCP) {
 		struct rte_tcp_hdr *tcp = rte_pktmbuf_mtod_offset(
@@ -222,8 +222,8 @@ test_sync_packet_destination(void) {
 	 * resolves and stamps the MAC addresses. */
 	assert(memcmp(ether_hdr->dst_addr.addr_bytes, zero_mac, sizeof(zero_mac)
 	       ) == 0);
-	assert(memcmp(ipv6_hdr->src_addr, src_addr, sizeof(src_addr)) == 0);
-	assert(memcmp(ipv6_hdr->dst_addr, dst_addr, sizeof(dst_addr)) == 0);
+	assert(memcmp(ipv6_hdr->src_addr.a, src_addr, sizeof(src_addr)) == 0);
+	assert(memcmp(ipv6_hdr->dst_addr.a, dst_addr, sizeof(dst_addr)) == 0);
 	assert(ipv6_hdr->payload_len == rte_cpu_to_be_16(payload_len));
 	/* The endpoint's port names both UDP ends of the session. */
 	assert(udp_hdr->src_port == dst_port);

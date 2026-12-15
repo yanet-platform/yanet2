@@ -59,11 +59,11 @@ build_ip6_tcp(
 	ip6->payload_len = rte_cpu_to_be_16(l4_len);
 	ip6->proto = IPPROTO_TCP;
 	ip6->hop_limits = 64;
-	ip6->src_addr[0] = 0x20;
-	ip6->src_addr[1] = 0x01;
-	ip6->dst_addr[0] = 0x20;
-	ip6->dst_addr[1] = 0x01;
-	ip6->dst_addr[15] = 1;
+	ip6->src_addr.a[0] = 0x20;
+	ip6->src_addr.a[1] = 0x01;
+	ip6->dst_addr.a[0] = 0x20;
+	ip6->dst_addr.a[1] = 0x01;
+	ip6->dst_addr.a[15] = 1;
 
 	struct rte_tcp_hdr *tcp = (struct rte_tcp_hdr *)(ip6 + 1);
 	tcp->src_port = rte_cpu_to_be_16(12345);
@@ -115,9 +115,9 @@ build_ip6_udp(struct packet *p) {
 	ip6->payload_len = rte_cpu_to_be_16(l4_len);
 	ip6->proto = IPPROTO_UDP;
 	ip6->hop_limits = 64;
-	ip6->src_addr[0] = 0x20;
-	ip6->dst_addr[0] = 0x20;
-	ip6->dst_addr[15] = 1;
+	ip6->src_addr.a[0] = 0x20;
+	ip6->dst_addr.a[0] = 0x20;
+	ip6->dst_addr.a[15] = 1;
 
 	struct rte_udp_hdr *udp = (struct rte_udp_hdr *)(ip6 + 1);
 	udp->src_port = rte_cpu_to_be_16(12345);

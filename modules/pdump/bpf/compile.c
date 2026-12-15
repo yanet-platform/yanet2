@@ -150,7 +150,8 @@ pdump_bpf_run(
 	);
 
 	// The converter allocates its result through the stand-in of the EAL
-	// heap, which takes it from the C heap, so free releases it.
+	// heap, which takes it from the C heap, so its stand-in release returns
+	// it there.
 	int rc = pdump_bpf_verify(prm);
 	if (rc == 0) {
 		size_t size = (size_t)prm->nb_ins * sizeof(*prm->ins);
@@ -162,7 +163,7 @@ pdump_bpf_run(
 			result->ins_count = prm->nb_ins;
 		}
 	}
-	free(prm);
+	rte_free(prm);
 	return rc;
 }
 

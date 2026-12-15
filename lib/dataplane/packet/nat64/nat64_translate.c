@@ -955,7 +955,7 @@ icmp_v6_to_v4(
 		}
 		uint32_t src_addr;
 		// TODO: check prefix?
-		rte_memcpy(&src_addr, &ipv6_payload_header->src_addr[12], 4);
+		rte_memcpy(&src_addr, &ipv6_payload_header->src_addr.a[12], 4);
 
 		// A quote is translated like the packet it comes from
 		// (RFC7915 5.3), checksum included
@@ -1942,7 +1942,7 @@ copy_ipv4_to_ipv6_hdr(
 
 	if (swap_addr) {
 		SET_IPV4_MAPPED_IPV6(
-			&new_ipv6_header->dst_addr, prefix, &dst_addr
+			&new_ipv6_header->dst_addr.a, prefix, &dst_addr
 		);
 		rte_memcpy(
 			&new_ipv6_header->src_addr, ip6, 16 * sizeof(uint8_t)
@@ -1950,7 +1950,7 @@ copy_ipv4_to_ipv6_hdr(
 	} else {
 		// bellow we write in original ip4 header memory add
 		SET_IPV4_MAPPED_IPV6(
-			&new_ipv6_header->src_addr, prefix, &src_addr
+			&new_ipv6_header->src_addr.a, prefix, &src_addr
 		);
 		rte_memcpy(
 			&new_ipv6_header->dst_addr, ip6, 16 * sizeof(uint8_t)
@@ -2947,7 +2947,7 @@ nat64_translate_v6_to_v4(
 
 	uint16_t translated_payload_length = payload_length - ext_hdrs_len;
 	uint32_t dst_addr = 0;
-	rte_memcpy(&dst_addr, &ipv6_header->dst_addr[12], sizeof(dst_addr));
+	rte_memcpy(&dst_addr, &ipv6_header->dst_addr.a[12], sizeof(dst_addr));
 
 	// The transport checksum of a first fragment is carried over
 	//

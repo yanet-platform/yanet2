@@ -110,6 +110,7 @@ pub mod batch;
 mod chunks;
 pub mod cx;
 pub mod fields;
+mod mbuf;
 pub mod module;
 pub mod object;
 mod object_slice;

@@ -81,7 +81,7 @@ l3b_packet_get_net6_dst_batch(
 		if (rte_pktmbuf_data_len(mbuf) >=
 		    packet->network_header.offset +
 			    sizeof(struct rte_ipv6_hdr)) {
-			rte_mov16(addrs + idx * NET6_LEN, ipv6_hdr->dst_addr);
+			rte_mov16(addrs + idx * NET6_LEN, ipv6_hdr->dst_addr.a);
 		} else {
 			memset(addrs + idx * NET6_LEN, 0, NET6_LEN);
 		}

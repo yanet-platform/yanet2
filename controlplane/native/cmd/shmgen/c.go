@@ -746,102 +746,152 @@ func (m *cFrontend) lower(original dwarf.Type, context string) (storageType, err
 	}
 }
 
+// aliased returns the unnamed structure a union holds, beside arrays of its
+// bytes or alone, or nil for any other type.
+//
+// Such a union is the structure: the arrays are the same fields as raw
+// words, which code writes at once. A union with a scalar or with a named
+// structure has members to choose from, and stays opaque.
+func (m *cFrontend) aliased(typ dwarf.Type) *dwarf.StructType {
+	union, ok := m.resolved(typ).(*dwarf.StructType)
+	if !ok || union.Kind != "union" {
+		return nil
+	}
+	var record *dwarf.StructType
+	for _, field := range union.Field {
+		member := m.resolved(field.Type)
+		switch member := member.(type) {
+		case *dwarf.ArrayType:
+		case *dwarf.StructType:
+			if member.Kind != "struct" || member.StructName != "" || record != nil {
+				return nil
+			}
+			record = member
+		default:
+			return nil
+		}
+	}
+	return record
+}
+
 // fields lowers the members of a structure whose view is named context.
 //
 // The view of an unnamed type a member holds is named after the member's
 // field in the structure's view, so the names the emitter gives the fields
 // are replayed in their order: bit-field runs, pointers and members alike,
-// flexible arrays aside, as the emitter names those apart.
+// flexible arrays aside, as the emitter names those apart. The fields of a
+// union aliased by its arrays are the structure's own: they take the
+// member's offset and the holding structure's name in the pointer keys,
+// and what follows the union starts after its whole size.
 func (m *cFrontend) fields(typ *dwarf.StructType, context string) ([]storageField, error) {
 	var result []storageField
 	cursor := int64(0)
 	used := map[string]bool{}
-	for idx := 0; idx < len(typ.Field); idx++ {
-		field := typ.Field[idx]
-		if field.BitSize != 0 {
-			first := field.DataBitOffset
-			if first == 0 && field.ByteOffset != 0 {
-				first = field.ByteOffset * 8
-			}
-			last := first + field.BitSize
-			names := []string{field.Name}
-			for idx+1 < len(typ.Field) && typ.Field[idx+1].BitSize != 0 {
-				idx++
-				next := typ.Field[idx]
-				last = max(last, next.DataBitOffset+next.BitSize)
-				names = append(names, next.Name)
-			}
-			start := max(first/8, cursor)
-			size := (last+7)/8 - start
-			name := fmt.Sprintf("Bits%d", start)
-			unique(used, viewFieldName(name, start))
-			result = append(result, storageField{
-				Name:    name,
-				Offset:  start,
-				Type:    &bytesType{memoryLayout{Size: size}},
-				Comment: "bit-fields " + strings.Join(names, ", "),
-			})
-			cursor = start + size
-			continue
-		}
-		key := typ.StructName + "." + field.Name
-		local, relative := m.locals[key], m.relatives[key]
-		if local && relative {
-			return nil, fmt.Errorf("struct %s: field %s is both local and relative", typ.StructName, field.Name)
-		}
-		if local || relative {
-			m.matched[key] = true
-		}
-		value := storageField{Name: field.Name, Offset: field.ByteOffset}
-		if array := m.flexibleArray(field.Type); array != nil {
-			if relative {
-				return nil, fmt.Errorf("struct %s: field %s is a flexible array but -relative requires a pointer to 8-byte pointers", typ.StructName, field.Name)
-			}
-			value.Flexible = true
-			// One named local holds the absolute pointers only the dataplane
-			// fills and follows: it gets no accessor, so its element type is
-			// not lowered, and types only the dataplane uses get no view.
-			if local {
-				if !m.isPointer(array.Type) {
-					return nil, fmt.Errorf("struct %s: field %s is local but no flexible array of 8-byte pointers", typ.StructName, field.Name)
+	// The members of one structure at its base offset, the named structure
+	// holding it owning the pointer keys.
+	var visit func(owner string, base int64, typ *dwarf.StructType) error
+	visit = func(owner string, base int64, typ *dwarf.StructType) error {
+		for idx := 0; idx < len(typ.Field); idx++ {
+			field := typ.Field[idx]
+			if field.BitSize != 0 {
+				// A bit-field's position counts from the structure declaring
+				// it, which a union may hold away from the start of the named
+				// one.
+				first := base*8 + field.DataBitOffset
+				if first == base*8 && field.ByteOffset != 0 {
+					first = (base + field.ByteOffset) * 8
 				}
-				value.Hidden = true
-				result = append(result, value)
+				last := first + field.BitSize
+				names := []string{field.Name}
+				for idx+1 < len(typ.Field) && typ.Field[idx+1].BitSize != 0 {
+					idx++
+					next := typ.Field[idx]
+					last = max(last, base*8+next.DataBitOffset+next.BitSize)
+					names = append(names, next.Name)
+				}
+				start := max(first/8, cursor)
+				size := (last+7)/8 - start
+				name := fmt.Sprintf("Bits%d", start)
+				unique(used, viewFieldName(name, start))
+				result = append(result, storageField{
+					Name:    name,
+					Offset:  start,
+					Type:    &bytesType{memoryLayout{Size: size}},
+					Comment: "bit-fields " + strings.Join(names, ", "),
+				})
+				cursor = start + size
 				continue
 			}
-			element, err := m.lower(array.Type, context+camel(field.Name)+"Element")
-			if err != nil {
-				return nil, err
-			}
-			value.Type = element
-		} else if local || relative || strings.HasPrefix(field.Name, "abs_") {
-			unique(used, viewFieldName(field.Name, field.ByteOffset))
-			pointer, ok := m.resolved(field.Type).(*dwarf.PtrType)
-			if !ok || m.size(field.Type) != 8 {
-				return nil, fmt.Errorf("struct %s: field %s is local or relative but no 8-byte pointer", typ.StructName, field.Name)
-			}
-			value.Type = &localPointer{memoryLayout{Size: 8}}
-			if relative {
-				if !m.isPointer(pointer.Type) {
-					return nil, fmt.Errorf("struct %s: field %s is relative but no pointer to 8-byte pointers", typ.StructName, field.Name)
+			if record := m.aliased(field.Type); record != nil {
+				if err := visit(owner, base+field.ByteOffset, record); err != nil {
+					return err
 				}
-				value.Type = &relativePointer{Size: 8, Target: value.Type}
+				cursor = base + field.ByteOffset + m.size(field.Type)
+				continue
 			}
-		} else {
-			fieldName := unique(used, viewFieldName(field.Name, field.ByteOffset))
-			lowered, err := m.lower(field.Type, context+fieldName)
-			if err != nil {
-				return nil, err
+			key := owner + "." + field.Name
+			local, relative := m.locals[key], m.relatives[key]
+			if local && relative {
+				return fmt.Errorf("struct %s: field %s is both local and relative", owner, field.Name)
 			}
-			value.Type = lowered
-			if m.isAtomic(field.Type) {
-				value.Comment = "atomic"
+			if local || relative {
+				m.matched[key] = true
+			}
+			value := storageField{Name: field.Name, Offset: base + field.ByteOffset}
+			if array := m.flexibleArray(field.Type); array != nil {
+				if relative {
+					return fmt.Errorf("struct %s: field %s is a flexible array but -relative requires a pointer to 8-byte pointers", owner, field.Name)
+				}
+				value.Flexible = true
+				// One named local holds the absolute pointers only the dataplane
+				// fills and follows: it gets no accessor, so its element type is
+				// not lowered, and types only the dataplane uses get no view.
+				if local {
+					if !m.isPointer(array.Type) {
+						return fmt.Errorf("struct %s: field %s is local but no flexible array of 8-byte pointers", owner, field.Name)
+					}
+					value.Hidden = true
+					result = append(result, value)
+					continue
+				}
+				element, err := m.lower(array.Type, context+camel(field.Name)+"Element")
+				if err != nil {
+					return err
+				}
+				value.Type = element
+			} else if local || relative || strings.HasPrefix(field.Name, "abs_") {
+				unique(used, viewFieldName(field.Name, base+field.ByteOffset))
+				pointer, ok := m.resolved(field.Type).(*dwarf.PtrType)
+				if !ok || m.size(field.Type) != 8 {
+					return fmt.Errorf("struct %s: field %s is local or relative but no 8-byte pointer", owner, field.Name)
+				}
+				value.Type = &localPointer{memoryLayout{Size: 8}}
+				if relative {
+					if !m.isPointer(pointer.Type) {
+						return fmt.Errorf("struct %s: field %s is relative but no pointer to 8-byte pointers", owner, field.Name)
+					}
+					value.Type = &relativePointer{Size: 8, Target: value.Type}
+				}
+			} else {
+				fieldName := unique(used, viewFieldName(field.Name, base+field.ByteOffset))
+				lowered, err := m.lower(field.Type, context+fieldName)
+				if err != nil {
+					return err
+				}
+				value.Type = lowered
+				if m.isAtomic(field.Type) {
+					value.Comment = "atomic"
+				}
+			}
+			result = append(result, value)
+			if !value.Flexible {
+				cursor = value.Offset + value.Type.Layout().Size
 			}
 		}
-		result = append(result, value)
-		if !value.Flexible {
-			cursor = value.Offset + value.Type.Layout().Size
-		}
+		return nil
+	}
+	if err := visit(typ.StructName, 0, typ); err != nil {
+		return nil, err
 	}
 	return result, nil
 }
