@@ -19,11 +19,11 @@ const WORKERS: usize = 3;
 /// A nonbinary width and a short final chunk in each row.
 const ROW: [usize; 3] = [3, 3, 2];
 
-/// The chunks a module's view opens, generic so the derive infers what its
-/// values need.
+/// Each worker updates its own counts with the same initial bias.
 #[derive(Storage)]
 struct Counts<'cx, T> {
     values: ChunksMut<'cx, T>,
+    bias: u64,
 }
 
 /// Lays out a table with independent zeroed blocks of the requested lengths.
@@ -91,9 +91,8 @@ fn values<M: Module>(ectx: &Ectx<M>, blocks: &[Vec<usize>], lengths: &[usize]) -
         .collect()
 }
 
-/// Counts each packet of its worker in the value its first byte indexes
-/// across the chunks, through the view its prepare step made, and passes the
-/// packets; a byte past the values counts nothing.
+/// Counts packets by their first byte, ignoring indices past the last chunk.
+/// Only the counts, not the adjusted bias, persist across calls.
 struct Tally;
 
 impl Module for Tally {
@@ -102,10 +101,11 @@ impl Module for Tally {
     type Prepared<'p> = CountsPrepared<'p, u64>;
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
-        let (_, Counts { mut values }, _) = cx.split();
+        let (_, mut counts, _) = cx.split();
+        counts.bias += 1;
         batch.dispatch(|packet| {
-            if let Some(value) = values.get_mut(usize::from(packet.data()[0])) {
-                *value += 1;
+            if let Some(value) = counts.values.get_mut(usize::from(packet.data()[0])) {
+                *value += counts.bias;
             }
             Verdict::Pass
         });
@@ -119,12 +119,12 @@ impl Module for Tally {
 #[test]
 fn test_per_worker_chunks_opened_values_change_in_place_across_calls() {
     let mut blocks = Vec::new();
-    // SAFETY: the setup lays out the field the configuration starts with,
-    // chunks for every worker; the module counts no counter and redirects no
-    // packet.
+    // SAFETY: the configuration holds the table for all workers followed
+    // by the bias. The module needs no counters or redirects.
     let mut ectx = unsafe {
         Ectx::<Tally>::on_worker(1, &[], |arena, body, _| {
             blocks = lay_out_chunks(arena, body, 3, &ROW);
+            write(arena, body + core::mem::offset_of!(CountsStorage<u64>, bias), 4u64);
         })
     };
 
@@ -132,9 +132,10 @@ fn test_per_worker_chunks_opened_values_change_in_place_across_calls() {
     ectx.run(&mut numbered(10));
     ectx.run(&mut numbered(4));
 
+    assert_eq!(4, ectx.prepared().bias);
     let zero = vec![vec![0; 3], vec![0; 3], vec![0; 2]];
     assert_eq!(
-        vec![zero.clone(), vec![vec![2, 2, 2], vec![2, 1, 1], vec![1, 1]], zero],
+        vec![zero.clone(), vec![vec![10, 10, 10], vec![10, 5, 5], vec![5, 5]], zero],
         values(&ectx, &blocks, &ROW)
     );
 }
@@ -204,7 +205,7 @@ impl Module for Carry {
     type Prepared<'p> = CountsPrepared<'p, u64>;
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
-        let (_, Counts { mut values }, _) = cx.split();
+        let (_, Counts { mut values, .. }, _) = cx.split();
         batch.dispatch(|packet| {
             let idx = usize::from(packet.data()[0]);
             if let Ok([value, next]) = values.get_disjoint_mut([idx, idx + 1]) {

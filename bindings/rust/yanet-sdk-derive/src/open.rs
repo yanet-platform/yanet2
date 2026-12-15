@@ -28,20 +28,31 @@ impl VisitMut for Rename<'_> {
 struct Names<'a> {
     lifetime: &'a Lifetime,
     found: bool,
+    self_type: Option<Span>,
 }
 
 impl<'ast> Visit<'ast> for Names<'_> {
+    fn visit_ident(&mut self, ident: &'ast Ident) {
+        if ident == "Self" {
+            self.self_type = Some(ident.span());
+        }
+    }
+
     fn visit_lifetime(&mut self, lifetime: &'ast Lifetime) {
         self.found |= lifetime.ident == self.lifetime.ident;
         visit::visit_lifetime(self, lifetime);
     }
 }
 
-/// Whether a type names the lifetime.
-fn names(ty: &Type, lifetime: &Lifetime) -> bool {
-    let mut names = Names { lifetime, found: false };
+/// Names whose meaning depends on the enclosing view.
+fn names<'a>(ty: &Type, lifetime: &'a Lifetime) -> Names<'a> {
+    let mut names = Names {
+        lifetime,
+        found: false,
+        self_type: None,
+    };
     names.visit_type(ty);
-    names.found
+    names
 }
 
 /// Whether a type is a path whose last segment has the name.
@@ -126,8 +137,8 @@ fn bound_payloads(ty: &Type, sdk: &Ident, generics: &mut Generics) {
     }
 }
 
-/// A call can combine arbitrary prepared values. Only worker borrows
-/// determine their own persistent representation.
+/// A complete descriptor supplies every field. A call-only view can also
+/// combine inputs prepared separately.
 pub enum Derive {
     Open,
     Storage,
@@ -139,7 +150,7 @@ fn worker_shape(ty: &Type, call: &Lifetime, sdk: &Ident) -> syn::Result<TokenStr
     let unsupported = || {
         syn::Error::new_spanned(
             ty,
-            "Storage expects &'a mut T, &'a mut [T] or ChunksMut<'a, T> with the call lifetime; use Open for other views",
+            "Storage borrows must be &'a mut T, &'a mut [T] or ChunksMut<'a, T> with the call lifetime; use Open for other views",
         )
     };
     let (lifetime, payload, shape) = match ty {
@@ -162,7 +173,7 @@ fn worker_shape(ty: &Type, call: &Lifetime, sdk: &Ident) -> syn::Result<TokenStr
         }
         _ => return Err(unsupported()),
     };
-    if lifetime.ident != call.ident || names(payload, call) {
+    if lifetime.ident != call.ident || names(payload, call).found {
         return Err(unsupported());
     }
     Ok(shape)
@@ -198,7 +209,11 @@ fn storage_generics(input: &Generics, call: &Lifetime) -> syn::Result<Generics> 
             })
             .collect();
     }
-    let mut names = Names { lifetime: call, found: false };
+    let mut names = Names {
+        lifetime: call,
+        found: false,
+        self_type: None,
+    };
     names.visit_generics(&layout);
     if names.found {
         return Err(syn::Error::new_spanned(
@@ -267,6 +282,8 @@ pub fn expand(input: &DeriveInput, derive: Derive) -> syn::Result<TokenStream> {
         return Err(syn::Error::new_spanned(&data.fields, "Storage requires named fields"));
     }
     let mut descriptors = Vec::new();
+    let mut preparations = Vec::new();
+    let mut inline_types = Vec::new();
     let mut stored_fields = Vec::new();
     let mut opens = Vec::new();
     let mut claims = Vec::new();
@@ -294,6 +311,7 @@ pub fn expand(input: &DeriveInput, derive: Derive) -> syn::Result<TokenStream> {
             Some(ident) => format!("`{name}::{ident}`"),
             None => format!("`{name}.{index}`"),
         };
+        let dependencies = names(&field.ty, call);
         // A linked object is kept by its handle, an optional one by an
         // optional handle, a type of the call by what opens to it, and any
         // other value as it is, copied at each open.
@@ -310,12 +328,33 @@ pub fn expand(input: &DeriveInput, derive: Derive) -> syn::Result<TokenStream> {
                     format!("The handle on the linked object that opens to {viewed}."),
                 ))
             }
-            None if names(&field.ty, call) => Some((
+            None if dependencies.found => Some((
                 quote_spanned!(span=> <#ty as #private::View>::Prepared<#p>),
                 format!("What opens to {viewed}."),
             )),
             None => None,
         };
+        let field_vis = &field.vis;
+        let prefix = field.ident.as_ref().map(|ident| quote!(#ident:));
+        if matches!(derive, Derive::Storage) {
+            if let Some(span) = dependencies.self_type {
+                return Err(syn::Error::new(
+                    span,
+                    "Self would refer to the generated descriptor instead of the view; use an explicit field type",
+                ));
+            }
+            if handle.is_some() || matches!(ungroup(&field.ty), Type::Reference(_)) {
+                let shape = worker_shape(&field.ty, call, &sdk)?;
+                let doc = format!("Worker storage for {viewed}.");
+                descriptors.push(quote!(#[doc = #doc] #field_vis #prefix #sdk::PerWorker<#shape>));
+                preparations.push(quote!(#member: self.#member.handle(cx)));
+            } else {
+                let doc = format!("Inline value copied to {viewed}.");
+                descriptors.push(quote!(#[doc = #doc] #field_vis #prefix #ty));
+                preparations.push(quote!(#member: self.#member));
+                inline_types.push(&field.ty);
+            }
+        }
         let (stored, value, about) = match handle {
             Some((stored, about)) => {
                 if object.is_none() {
@@ -335,13 +374,6 @@ pub fn expand(input: &DeriveInput, derive: Derive) -> syn::Result<TokenStream> {
             }
         };
         let separator = (!docs.is_empty()).then(|| quote!(#[doc = ""]));
-        let field_vis = &field.vis;
-        let prefix = field.ident.as_ref().map(|ident| quote!(#ident:));
-        if matches!(derive, Derive::Storage) {
-            let shape = worker_shape(&field.ty, call, &sdk)?;
-            let doc = format!("Worker storage for {viewed}.");
-            descriptors.push(quote!(#[doc = #doc] #field_vis #prefix #sdk::PerWorker<#shape>));
-        }
         stored_fields.push(quote!(#[doc = #about] #separator #(#docs)* #field_vis #prefix #stored));
         opens.push(quote!(#prefix #value));
         bindings.push(quote!(#member: #binding));
@@ -355,10 +387,9 @@ pub fn expand(input: &DeriveInput, derive: Derive) -> syn::Result<TokenStream> {
             let layout_doc = format!("Persistent worker storage for [`{name}`].");
             let layout_generics = storage_generics(&input.generics, call)?;
             let (params, args, layout_where) = layout_generics.split_for_impl();
-            let members = data.fields.iter().map(|field| &field.ident);
+            let predicates = where_clause.into_iter().flat_map(|clause| &clause.predicates);
 
-            // The same payload bounds suffice for selecting handles and
-            // opening them. Neither data declaration needs those bounds.
+            // Only preparation reads the inline values from shared memory.
             Some(quote! {
                 #[doc = #layout_doc]
                 #[derive(#sdk::ShmLayout)]
@@ -368,12 +399,14 @@ pub fn expand(input: &DeriveInput, derive: Derive) -> syn::Result<TokenStream> {
                 }
 
                 impl #params #layout #args #layout_where {
-                    /// Selects this worker's handles without opening its data.
+                    /// Selects this worker's handles and copies the inline values.
                     #[inline]
                     #vis fn prepare<#p, __YanetCx: #sdk::PrepareCx<#p>>(&#p self, cx: &__YanetCx) -> #prepared #ty_generics
-                    #where_clause
+                    where
+                        #(#predicates,)*
+                        #(#inline_types: #sdk::ShmLayout,)*
                     {
-                        #prepared { #(#members: self.#members.handle(cx),)* }
+                        #prepared { #(#preparations,)* }
                     }
                 }
             })

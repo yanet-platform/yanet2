@@ -71,10 +71,11 @@
 //! values per worker, each its own block, which the handler opens through the
 //! [`WorkerChunks`] handle to a [`ChunksMut`] addressing them by one index.
 //!
-//! For a component made entirely of worker slots, slices and chunks,
-//! [`macro@Storage`] derives the persistent descriptor and preparation
-//! together with the call view's opening. A larger `#[derive(Open)]` view
-//! can include that component alongside counters and links.
+//! [`macro@Storage`] derives a component's persistent descriptor, preparation
+//! and opening. Worker slots, slices and chunks stay private to each worker.
+//! Inline values live once in the descriptor and are copied at preparation
+//! and on each [`Cx::split`]. A larger `#[derive(Open)]` view can include
+//! that component alongside counters, links or separately supplied values.
 //!
 //! State that outlives the configurations, rebuilt whole on every update, is
 //! an [`Object`]: built the same way, with counters of the object's own,
