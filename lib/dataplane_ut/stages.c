@@ -71,6 +71,9 @@ dataplane_ut_run_stage(
 	struct packet_list *input,
 	struct dataplane_ut_round_result *result
 ) {
+	if (!dataplane_ut_admit_round(ut, input, result)) {
+		return -EINVAL;
+	}
 	packet_list_init(&result->output);
 	packet_list_init(&result->drop);
 	pthread_mutex_lock(dp_config_external_round_lock(ut->dp_config));

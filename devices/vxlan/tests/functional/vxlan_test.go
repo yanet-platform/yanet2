@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"hash/crc32"
-	"math"
 	"net"
 	"testing"
 
@@ -981,13 +980,9 @@ func Test_Vxlan_DecapNonIpInner(t *testing.T) {
 	requireSingleOutputEquals(t, result, expected)
 }
 
-// Test_Vxlan_DecapMultiSegment verifies that decapsulation accepts an inner
-// frame starting in the head segment and continuing into the second one.
-//
-// The result collector reports only the head segment's bytes, so the assertion
-// covers the inner frame's prefix the head carries after the outer headers are
-// stripped.
-func Test_Vxlan_DecapMultiSegment(t *testing.T) {
+// Test_Vxlan_DecapRequiresInnerEthernet verifies that a short inner header
+// drops before stripping and a complete frame in the same batch decapsulates.
+func Test_Vxlan_DecapRequiresInnerEthernet(t *testing.T) {
 	harness, owner, service := setupVxlanHarness(t)
 	wireVxlanPipelines(t, harness, owner)
 	createTunnel(t, service)
@@ -996,42 +991,12 @@ func Test_Vxlan_DecapMultiSegment(t *testing.T) {
 	inner := innerFrame(t)
 	frame := rawVxlanFrame(20, 0, inner.Data())
 
-	// 40 inner bytes stay in the head: enough for the re-parse to read the
-	// inner Ethernet and IPv4 headers resident there.
-	headResident := 40
-	head := frame[:vxlanEncapLen+headResident]
-	tail := frame[vxlanEncapLen+headResident:]
-
-	result, err := harness.SegmentedRound(0, 0, [][]byte{head, tail})
+	empty := rawVxlanFrame(20, 0, nil)
+	short := rawVxlanFrame(20, 0, inner.Data()[:etherHeaderLen-1])
+	result, err := harness.Round(0, 0, empty, short, frame)
 	require.NoError(t, err)
-	require.Empty(t, result.Drop)
-	require.Len(t, result.Output, 1)
-	require.Equal(t, inner.Data()[:headResident], result.Output[0])
-}
-
-// Test_Vxlan_DecapDropsNonResidentInnerHeader verifies that a chained frame
-// whose head segment ends exactly at the VXLAN header is dropped.
-//
-// The re-parse after the strip reads through the head segment while bounding
-// its reads by the whole-packet length, so an inner Ethernet header that starts
-// in the second segment would be read outside the head segment's data.
-func Test_Vxlan_DecapDropsNonResidentInnerHeader(t *testing.T) {
-	harness, owner, service := setupVxlanHarness(t)
-	wireVxlanPipelines(t, harness, owner)
-	createTunnel(t, service)
-	wirePortInput(t, harness, owner, "vxlan-in")
-
-	inner := innerFrame(t)
-	frame := rawVxlanFrame(20, 0, inner.Data())
-
-	head := frame[:vxlanEncapLen]
-	tail := frame[vxlanEncapLen:]
-
-	result, err := harness.SegmentedRound(0, 0, [][]byte{head, tail})
-	require.NoError(t, err)
-	require.Empty(t, result.Output)
-	require.Len(t, result.Drop, 1)
-	require.Equal(t, head, result.Drop[0])
+	require.Equal(t, [][]byte{empty, short}, result.Drop)
+	require.Equal(t, [][]byte{inner.Data()}, result.Output)
 }
 
 // crc32Castagnoli backs the CRC-32C register chain replicating the
@@ -1117,72 +1082,40 @@ func Test_Vxlan_EncapSourcePortDeterministic(t *testing.T) {
 	require.Equal(t, expectedPort, outerUDP.SrcPort)
 }
 
-// jumboInnerSegments builds an inner frame of the given total length as two
-// segments: the fixed header part in the head, zero padding after it.
-//
-// The headers stay in the head segment so the ingress parse reads only bytes
-// resident there, and so the encap prepend keeps the head segment's data_len
-// inside 16 bits. The result collector reports only the head segment's bytes.
-func jumboInnerSegments(t *testing.T, length int) ([][]byte, []byte) {
-	t.Helper()
-
-	head := fixedInnerFrame(t).Data()
-	frame := make([]byte, length)
-	copy(frame, head)
-	return [][]byte{frame[:len(head)], frame[len(head):]}, head
-}
-
-// Test_Vxlan_EncapJumboBoundary verifies that encapsulation accepts the largest
-// inner frame and drops one byte more.
-//
-// The outer IPv4 total length excludes the outer Ethernet header, so an
-// inner frame may be as large as 65535 - 36 bytes, and one byte more cannot be
-// encapsulated at all.
-func Test_Vxlan_EncapJumboBoundary(t *testing.T) {
+// Test_Vxlan_EncapJumbo verifies that a jumbo frame
+// retains its full payload and both outer lengths include the padding.
+func Test_Vxlan_EncapJumbo(t *testing.T) {
 	harness, owner, service := setupVxlanHarness(t)
 	wireVxlanPipelines(t, harness, owner)
 	wireUnderlayPipeline(t, harness, owner)
 	createTunnelWithOutput(t, service, "tun-underlay")
 	wirePortInput(t, harness, owner, "vxlan-out")
 
-	// The largest inner frame that still fits: 36 outer bytes (IPv4 + UDP +
-	// VXLAN) on top of it reach exactly the 16-bit total length maximum.
-	largest := math.MaxUint16 - 36
-	segments, head := jumboInnerSegments(t, largest)
+	inner := bytes.Repeat([]byte{0xab}, 9000)
+	copy(inner, fixedInnerFrame(t).Data())
 
-	result, err := harness.SegmentedRound(0, 0, segments)
+	result, err := harness.Round(0, 0, inner)
 	require.NoError(t, err)
 	require.Empty(t, result.Drop)
 	require.Len(t, result.Output, 1)
 
 	raw := result.Output[0]
-	require.Len(t, raw, vxlanEncapLen+len(head))
+	require.Len(t, raw, vxlanEncapLen+len(inner))
 
 	outer := xpacket.ParseEtherPacket(raw)
 	require.Nil(t, outer.ErrorLayer())
 
 	ip4Layer := outer.Layer(layers.LayerTypeIPv4).(*layers.IPv4)
-	require.Equal(t, uint16(math.MaxUint16), ip4Layer.Length)
+	require.EqualValues(t, len(raw)-etherHeaderLen, ip4Layer.Length)
 	require.Equal(t, layers.IPv4DontFragment, ip4Layer.Flags)
 	require.Equal(t, tunnelSrcIP, ip4Layer.SrcIP.String())
 	require.Equal(t, tunnelDstIP, ip4Layer.DstIP.String())
 
 	udpLayer := outer.Layer(layers.LayerTypeUDP).(*layers.UDP)
-	require.Equal(t, uint16(math.MaxUint16-20), udpLayer.Length)
+	require.EqualValues(t, len(raw)-etherHeaderLen-20, udpLayer.Length)
 	require.Equal(t, layers.UDPPort(tunnelDstPort), udpLayer.DstPort)
 
-	// The inner frame's head-carried bytes follow the outer headers intact.
-	require.Equal(t, head, raw[vxlanEncapLen:])
-
-	// One byte over: the outer total length would not fit 16 bits, and DF
-	// forbids fragmenting the datagram, so the frame is dropped unchanged.
-	tooLargeSegments, tooLargeHead := jumboInnerSegments(t, largest+1)
-
-	result, err = harness.SegmentedRound(0, 0, tooLargeSegments)
-	require.NoError(t, err)
-	require.Empty(t, result.Output)
-	require.Len(t, result.Drop, 1)
-	require.Equal(t, tooLargeHead, result.Drop[0])
+	require.Equal(t, inner, raw[vxlanEncapLen:])
 }
 
 // innerIPv6Frame builds an Ethernet/IPv6/UDP frame the tunnel carries inside.

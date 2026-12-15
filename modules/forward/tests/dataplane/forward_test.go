@@ -9,8 +9,7 @@
 // mode sends its packets to the input of the target, to its output or
 // on through the chain, that the line rule of a port resolves from the
 // context of that port afresh after a rule update, that a run ends where
-// its target has gone, and that an address beyond the head segment of a
-// chained packet classifies as zero.
+// its target has gone, and that a zero source can match a rule.
 package forward_test
 
 import (
@@ -161,23 +160,6 @@ func segmentedRound(
 	require.NoError(t, err)
 	require.Zero(t, result.OutstandingMbufs, "the round releases every mbuf it took")
 	return result
-}
-
-// requireLeavesWithHeadSegment runs one frame with a cut after a number of
-// bytes, the frame left whole when the cut falls at its end, and asserts that
-// the frame leaves once.
-func requireLeavesWithHeadSegment(
-	t *testing.T,
-	harness *nativetest.Dataplane,
-	frame []byte,
-	head int,
-) {
-	t.Helper()
-	segments := [][]byte{frame}
-	if head != len(frame) {
-		segments = [][]byte{frame[:head], frame[head:]}
-	}
-	require.Len(t, segmentedRound(t, harness, segments).Output, 1)
 }
 
 // ruleCounter returns the packets and bytes the named counter of one
@@ -657,99 +639,58 @@ func Test_ForwardHandle_NonIpPacketsTakeTheLineRule(t *testing.T) {
 	})
 }
 
-// Test_ForwardHandle_ChainedIPv6HeaderAbsentAddressesClassifyAsZero verifies
-// that an IPv6 packet whose addresses do not lie in its head segment is
-// classified by zero addresses in their place: a packet is charged by the
-// rule its real source matches while its source lies in the head segment,
-// by the rule of the zero address once the source lies beyond it, and by
-// none of its real addresses once they both lie beyond.
-func Test_ForwardHandle_ChainedIPv6HeaderAbsentAddressesClassifyAsZero(t *testing.T) {
-	harness, _, _ := newForwardHarness(t,
-		src6Rule("realSrc", "2001:db8::/32"),
-		dst6Rule("realDst", "2001:db8:ff::/48"),
-		src6Rule("zeroSrc", "::/8"),
-	)
-
-	bySource := udp6(t, 0, "2001:db8::1", "2001:db8:9::1", 0)
-	byDestination := udp6(t, 0, "2001:dead::1", "2001:db8:ff::2", 0)
-	const (
-		// After the first eight bytes of the IPv6 header: both
-		// addresses lie in the second segment.
-		bothAbsent = 14 + 8
-		// One byte short of the source address: its last byte lies in
-		// the second segment.
-		sourceCut = 14 + 23
-		// After the source address: the destination lies in the
-		// second segment.
-		destinationAbsent = 14 + 24
-	)
-
-	requireLeavesWithHeadSegment(t, harness, bySource, len(bySource))
-	requireLeavesWithHeadSegment(t, harness, bySource, destinationAbsent)
-	requireLeavesWithHeadSegment(t, harness, bySource, sourceCut)
-	requireLeavesWithHeadSegment(t, harness, bySource, bothAbsent)
-
-	requireLeavesWithHeadSegment(t, harness, byDestination, len(byDestination))
-	requireLeavesWithHeadSegment(
-		t, harness, byDestination, destinationAbsent,
-	)
-
-	// A packet is charged the length of its head segment.
-	requireRuleCounters(t, harness, mainPath, 0, map[string][2]uint64{
-		"realSrc": {2, uint64(len(bySource)) + destinationAbsent},
-		"realDst": {1, uint64(len(byDestination))},
-		"zeroSrc": {2, sourceCut + bothAbsent},
-	})
-	// The packet whose destination is absent matches no rule.
-	requireRuleCounters(t, harness, tailPath, 0, map[string][2]uint64{
-		"chain": {1, destinationAbsent},
-	})
-}
-
-// Test_ForwardHandle_ChainedIPv4HeaderAbsentAddressesClassifyAsZero verifies
-// that an IPv4 packet whose addresses do not lie in its head segment is
-// classified by zero addresses in their place, as the IPv6 one is: by the
-// rule its real source matches while the source lies in the head segment,
-// by the rule of the zero address once the source lies beyond it, and by
-// none of its real addresses once they both lie beyond.
-func Test_ForwardHandle_ChainedIPv4HeaderAbsentAddressesClassifyAsZero(t *testing.T) {
-	harness, _, _ := newForwardHarness(t,
-		src4Rule("realSrc", "10.1.0.0/16"),
-		dst4Rule("realDst", "10.2.0.0/16"),
-		src4Rule("zeroSrc", "0.0.0.0/8"),
-	)
-
-	bySource := icmp4(t, "10.1.0.1", "10.9.0.1", 0)
-	byDestination := icmp4(t, "10.9.0.1", "10.2.0.1", 0)
-	const (
-		// After the source address of a 20-byte IPv4 header: the
-		// destination lies in the second segment.
-		destinationAbsent = 14 + 16
-		// One byte short of the source address: its last byte lies in
-		// the second segment.
-		sourceCut = 14 + 15
-		// Before both addresses.
-		bothAbsent = 14 + 12
-	)
-
-	requireLeavesWithHeadSegment(t, harness, bySource, len(bySource))
-	requireLeavesWithHeadSegment(t, harness, bySource, destinationAbsent)
-	requireLeavesWithHeadSegment(t, harness, bySource, sourceCut)
-	requireLeavesWithHeadSegment(t, harness, bySource, bothAbsent)
-	requireLeavesWithHeadSegment(t, harness, byDestination, len(byDestination))
-	requireLeavesWithHeadSegment(
-		t, harness, byDestination, destinationAbsent,
-	)
-
-	// A packet is charged the length of its head segment.
-	requireRuleCounters(t, harness, mainPath, 0, map[string][2]uint64{
-		"realSrc": {2, uint64(len(bySource)) + destinationAbsent},
-		"realDst": {1, uint64(len(byDestination))},
-		"zeroSrc": {2, sourceCut + bothAbsent},
-	})
-	requireRuleCounters(t, harness, tailPath, 0, map[string][2]uint64{
-		"chain": {1, destinationAbsent},
-	})
+// Test_ForwardHandle_ZeroSourceMatchesRule verifies that a zero source
+// takes its own rule and only the unmatched frame reaches the next module.
+func Test_ForwardHandle_ZeroSourceMatchesRule(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		rules                   []forwardshm.ForwardRule
+		bySource, byDestination []byte
+		zeroSource, unmatched   []byte
+	}{
+		{
+			name: "IPv6",
+			rules: []forwardshm.ForwardRule{
+				src6Rule("realSrc", "2001:db8::/32"),
+				dst6Rule("realDst", "2001:db8:ff::/48"),
+				src6Rule("zeroSrc", "::/8"),
+			},
+			bySource:      udp6(t, 0, "2001:db8::1", "2001:db8:9::1", 0),
+			byDestination: udp6(t, 0, "2001:dead::1", "2001:db8:ff::2", 1),
+			zeroSource:    udp6(t, 0, "::", "2001:db8:9::1", 2),
+			unmatched:     udp6(t, 0, "2001:dead::1", "::", 3),
+		},
+		{
+			name: "IPv4",
+			rules: []forwardshm.ForwardRule{
+				src4Rule("realSrc", "10.1.0.0/16"),
+				dst4Rule("realDst", "10.2.0.0/16"),
+				src4Rule("zeroSrc", "0.0.0.0/8"),
+			},
+			bySource:      icmp4(t, "10.1.0.1", "10.9.0.1", 0),
+			byDestination: icmp4(t, "10.9.0.1", "10.2.0.1", 32),
+			zeroSource:    icmp4(t, "0.0.0.0", "10.9.0.1", 40),
+			unmatched:     icmp4(t, "10.9.0.1", "0.0.0.0", 48),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			harness, _, _ := newForwardHarness(t, tc.rules...)
+			frames := [][]byte{tc.bySource, tc.byDestination, tc.zeroSource, tc.unmatched}
+			result, err := harness.Round(0, 0, frames...)
+			require.NoError(t, err)
+			require.Zero(t, result.OutstandingMbufs)
+			require.ElementsMatch(t, frames, result.Output)
+			require.Empty(t, result.Drop)
+			requireRuleCounters(t, harness, mainPath, 0, map[string][2]uint64{
+				"realSrc": {1, uint64(len(tc.bySource))},
+				"realDst": {1, uint64(len(tc.byDestination))},
+				"zeroSrc": {1, uint64(len(tc.zeroSource))},
+			})
+			requireRuleCounters(t, harness, tailPath, 0, map[string][2]uint64{
+				"chain": {1, uint64(len(tc.unmatched))},
+			})
+		})
+	}
 }
 
 // Test_ForwardHandle_RunFillingABatchEndsBeforeTheRemainder verifies that

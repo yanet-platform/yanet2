@@ -565,27 +565,62 @@ func Test_Dataplane_ParseFrames_IPv6ExtensionChains(t *testing.T) {
 	}
 }
 
-// Test_Dataplane_SegmentedRound_IPv6ExtensionChainCrossingSegmentIsRefused
-// verifies that a Hop-by-Hop chain advancing past the first segment is
-// refused instead of reading header bytes beyond it: the walk follows
-// pointers into the first segment alone.
-func Test_Dataplane_SegmentedRound_IPv6ExtensionChainCrossingSegmentIsRefused(t *testing.T) {
-	dataplane := nativetest.NewDataplane(t, nativetest.Config{})
-	// One stub, 256 bytes on.
-	frame := ipv6ExtensionChainFrame(t, 300, [][2]byte{{byte(layers.IPProtocolIPv6HopByHop), 31}})
-	require.Len(t, frame, 354)
+// Test_Dataplane_SegmentedRound_RefusesWholeBatch verifies that even a
+// chain with complete headers prevents a worker iteration. The next valid
+// round reaches the published sink exactly once.
+func Test_Dataplane_SegmentedRound_RefusesWholeBatch(t *testing.T) {
+	frame := udpFrame(t)
+	valid := [][]byte{frame}
+	chain := [][]byte{frame, {1}}
+	for _, api := range []struct {
+		name string
+		run  func(*nativetest.Dataplane, ...[][]byte) (*nativetest.RoundResult, error)
+	}{
+		{"ordinary", func(dataplane *nativetest.Dataplane, frames ...[][]byte) (*nativetest.RoundResult, error) {
+			return dataplane.SegmentedRound(0, 0, frames...)
+		}},
+		{"limited headroom", func(dataplane *nativetest.Dataplane, frames ...[][]byte) (*nativetest.RoundResult, error) {
+			return dataplane.SegmentedRoundWithHeadroom(0, 0, []uint16{0}, frames...)
+		}},
+		{"extra tailroom", func(dataplane *nativetest.Dataplane, frames ...[][]byte) (*nativetest.RoundResult, error) {
+			return dataplane.SegmentedRoundWithTailroom(0, 0, []uint16{20}, frames...)
+		}},
+	} {
+		for _, tc := range []struct {
+			name   string
+			frames [][][]byte
+			packet string
+		}{
+			{"no segments", [][][]byte{nil}, "packet 0"},
+			{"chained payload", [][][]byte{chain}, "packet 0"},
+			{"chain between valid frames", [][][]byte{valid, chain, valid}, "packet 1"},
+		} {
+			t.Run(api.name+"/"+tc.name, func(t *testing.T) {
+				dataplane, path := blackholeDataplane(t)
+				result, err := api.run(dataplane, tc.frames...)
+				require.ErrorIs(t, err, nativetest.ErrRefused)
+				require.ErrorIs(t, err, syscall.EINVAL)
+				require.ErrorContains(t, err, tc.packet)
+				require.Nil(t, result)
+				workers, err := dataplane.Instance().WorkerCounters()
+				require.NoError(t, err)
+				require.Zero(t, workers[0].Iterations)
+				dataplane.RequireModuleCounter(t, path, "rx", 0, 0)
 
-	result, err := dataplane.SegmentedRound(0, 0, [][]byte{frame[:200], frame[200:]})
-
-	require.ErrorIs(t, err, nativetest.ErrRefused)
-	require.Nil(t, result)
+				result, err = api.run(dataplane, valid)
+				require.NoError(t, err)
+				require.Empty(t, result.Output)
+				require.Equal(t, [][]byte{frame}, result.Drop)
+				require.Zero(t, result.OutstandingMbufs)
+				dataplane.RequireModuleCounter(t, path, "rx", 1, uint64(len(frame)))
+			})
+		}
+	}
 }
 
-// Test_Dataplane_SegmentedRound_NonInitialFragmentAcrossSegmentsParses
-// verifies that the parser accepts a non-initial fragment whose transport
-// header region crosses a segment boundary, and that the round returns its
-// first segment.
-func Test_Dataplane_SegmentedRound_NonInitialFragmentAcrossSegmentsParses(t *testing.T) {
+// Test_Dataplane_SegmentedRound_NonInitialFragmentParses verifies that a
+// contiguous IPv6 fragment needs no complete TCP header.
+func Test_Dataplane_SegmentedRound_NonInitialFragmentParses(t *testing.T) {
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{})
 	frame := ipv6Frame(t, layers.IPProtocolIPv6Fragment,
 		&layers.IPv6Fragment{NextHeader: layers.IPProtocolTCP, FragmentOffset: 1},
@@ -593,10 +628,10 @@ func Test_Dataplane_SegmentedRound_NonInitialFragmentAcrossSegmentsParses(t *tes
 	)
 	require.Len(t, frame, 70)
 
-	result, err := dataplane.SegmentedRound(0, 0, [][]byte{frame[:64], frame[64:]})
+	result, err := dataplane.SegmentedRound(0, 0, [][]byte{frame})
 
 	require.NoError(t, err)
-	require.Equal(t, [][]byte{frame[:64]}, result.Drop)
+	require.Equal(t, [][]byte{frame}, result.Drop)
 }
 
 // Test_Dataplane_SegmentedRound_IPv6ShortExtensionChainCarriesLastNextHeader

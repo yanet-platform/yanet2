@@ -502,7 +502,7 @@ run(const struct dataplane_helper_request *req,
 	case dataplane_helper_op_round:
 		status = input(req, req->flags != 0, &list);
 		if (status == 0) {
-			dataplane_ut_run(
+			status = dataplane_ut_run(
 				ut, req->worker, address, &list, &result
 			);
 		}

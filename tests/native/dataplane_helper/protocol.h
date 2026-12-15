@@ -60,8 +60,8 @@ enum dataplane_helper_request_op {
 	dataplane_helper_op_allocation_budget,
 	// Nothing: the report carries the pool's outstanding mbufs.
 	dataplane_helper_op_pool_count,
-	// Parse every packet of the list from the first packet on, one verdict
-	// byte each at the address.
+	// Write one parse verdict byte per packet at the address. A chained
+	// mbuf skips parsing the whole list and leaves all verdicts zero.
 	dataplane_helper_op_parse,
 	// Run a round of the worker on the count of packets received on the
 	// devices at the address, and hold its result.

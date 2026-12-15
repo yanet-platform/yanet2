@@ -1,7 +1,6 @@
 package fwstate_test
 
 import (
-	"encoding/binary"
 	"net"
 	"testing"
 
@@ -169,7 +168,6 @@ func buildSyncPacketLayers(srcIP6 net.IP, syncFrame []byte) []gopacket.Serializa
 	dot1q := &layers.Dot1Q{
 		Type: layers.EthernetTypeIPv6,
 	}
-	// IPv6 payload_len = sizeof(UDP header) + sizeof(sync frame) = 8 + 56 = 64.
 	ip6 := &layers.IPv6{
 		Version:    6,
 		NextHeader: layers.IPProtocolUDP,
@@ -210,93 +208,22 @@ func buildSyncFrame(srcIP6, dstIP6 net.IP) []byte {
 	return frame
 }
 
-// buildSyncHeaderBytes returns the 66 on-wire bytes that precede the UDP payload
-// for a fwstate sync packet (Ethernet 14 + VLAN 4 + IPv6 40 + UDP 8).
-//
-// payloadLen is the UDP payload length in bytes (IPv6 payload_len = 8 + payloadLen).
-func buildSyncHeaderBytes(srcIP6 net.IP, payloadLen uint16) []byte {
-	hdr := make([]byte, 66)
-
-	// Ethernet header (14 bytes): dst, src, ether_type=0x8100 (VLAN)
-	copy(hdr[0:6], []byte{0x33, 0x33, 0x00, 0x00, 0x00, 0x01}) // multicast dst
-	copy(hdr[6:12], []byte{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff})
-	binary.BigEndian.PutUint16(hdr[12:14], 0x8100) // EtherType VLAN
-
-	// 802.1Q header (4 bytes): TCI=0, ether_type=0x86DD (IPv6)
-	binary.BigEndian.PutUint16(hdr[14:16], 0x0000) // TCI (VLAN 0, priority 0)
-	binary.BigEndian.PutUint16(hdr[16:18], 0x86dd) // EtherType IPv6
-
-	// IPv6 header (40 bytes) at offset 18.
-	// version=6, traffic class=0, flow label=0
-	hdr[18] = 0x60
-	// payload_len = 8 (UDP header) + payloadLen
-	ip6PayloadLen := uint16(8) + payloadLen
-	binary.BigEndian.PutUint16(hdr[22:24], ip6PayloadLen)
-	hdr[24] = uint8(layers.IPProtocolUDP) // next header
-	hdr[25] = 64                          // hop limit
-	copy(hdr[26:42], net.IPv6zero)        // src
-	if len(srcIP6) > 0 {
-		copy(hdr[26:42], srcIP6.To16())
-	}
-	copy(hdr[42:58], syncMulticastAddr.To16()) // dst
-
-	// UDP header (8 bytes) at offset 58.
-	binary.BigEndian.PutUint16(hdr[58:60], 12345)    // src port
-	binary.BigEndian.PutUint16(hdr[60:62], syncPort) // dst port
-	udpLen := uint16(8) + payloadLen
-	binary.BigEndian.PutUint16(hdr[62:64], udpLen) // length
-	binary.BigEndian.PutUint16(hdr[64:66], 0)      // checksum (zero, not verified)
-
-	return hdr
-}
-
-// TestFWStateSyncPacketOOBGuard is a regression test for the fwstate
-// sync-packet OOB read (#568).
-//
-// Pre-fix, fwstate accessed sync frames contiguously from segment 0 of the
-// mbuf via rte_pktmbuf_mtod_offset, walking off segment 0's tight buffer when
-// the payload was in segment 1. Post-fix, the rte_pktmbuf_data_len bound check
-// in fwstate_sync_payload_len rejects such packets as non-contiguous-sync and
-// passes them to output unchanged.
-func TestFWStateSyncPacketOOBGuard(t *testing.T) {
+// Test_FWState_ExternalSyncLength verifies that the listener consumes a
+// complete sync record and passes an incomplete record through unchanged.
+func Test_FWState_ExternalSyncLength(t *testing.T) {
 	externalSrc := net.IP{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01}
 	syncFrame := buildSyncFrame(externalSrc, syncMulticastAddr)
 
-	t.Run("well_formed_external", func(t *testing.T) {
-		// A fully contiguous, well-formed sync packet from an external source
-		// must be consumed by fwstate: it is processed and dropped (not forwarded).
-		h, agent := setupFWStateHarness(t)
-		configureFWState(t, h, agent, "test")
-		wireFWSPipeline(t, h, agent, "test")
+	harness, agent := setupFWStateHarness(t)
+	configureFWState(t, harness, agent, "test")
+	wireFWSPipeline(t, harness, agent, "test")
 
-		pkt := xpacket.LayersToPacket(t, buildSyncPacketLayers(externalSrc, syncFrame)...)
-		result, err := h.HandlePackets(pkt)
-		require.NoError(t, err)
-		require.Len(t, result.Drop, 1, "external sync packet must be consumed (dropped)")
-		require.Empty(t, result.Output, "external sync packet must not reach output")
-	})
-
-	t.Run("multiseg_external", func(t *testing.T) {
-		// THE reproducer: headers in segment 0, sync frame in segment 1.
-		//
-		// The IPv6 payload_len field is set consistently (8+56=64) so parse_packet
-		// accepts the packet. Post-fix, fwstate_sync_payload_len rejects it because
-		// claimed_payload (56) > bytes resident in segment 0 (0 past the headers),
-		// so the packet is passed to output. Pre-fix, fwstate walks off segment 0.
-		h, agent := setupFWStateHarness(t)
-		configureFWState(t, h, agent, "test")
-		wireFWSPipeline(t, h, agent, "test")
-
-		seg0 := buildSyncHeaderBytes(externalSrc, uint16(len(syncFrame)))
-		seg1 := make([]byte, len(syncFrame))
-		copy(seg1, syncFrame)
-
-		rawResult, err := h.SegmentedRound(0, 0, [][]byte{seg0, seg1})
-		require.NoError(t, err)
-		// Post-fix: packet is rejected as non-contiguous-sync and passed through.
-		require.Len(t, rawResult.Output, 1, "multi-segment external sync must be passed through post-fix")
-		require.Empty(t, rawResult.Drop, "multi-segment external sync must not be dropped post-fix")
-	})
+	complete := xpacket.LayersToPacket(t, buildSyncPacketLayers(externalSrc, syncFrame)...).Data()
+	short := xpacket.LayersToPacket(t, buildSyncPacketLayers(externalSrc, syncFrame[:len(syncFrame)-1])...).Data()
+	result, err := harness.Round(0, 0, short, complete)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{short}, result.Output)
+	require.Equal(t, [][]byte{complete}, result.Drop)
 }
 
 // Test_FWStateService_Metrics_LabelsCountersByPosition verifies that the

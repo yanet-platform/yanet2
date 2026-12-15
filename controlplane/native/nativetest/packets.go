@@ -122,111 +122,72 @@ func (m *arena) Strings(texts []string) shm.Local {
 	return sliceAddress(m.dataplane, table)
 }
 
-// buffer is the layout of a packet's head mbuf: the offset its bytes start
-// at and the length of its buffer.
-type buffer struct {
-	Offset int
-	Length int
-}
+// bufferSize includes the headroom, frame and any space left to grow.
+type bufferSize func(index, length int) int
 
-// contiguous is a buffer of the frame and the headroom a received packet
-// starts with, aligned as an mbuf.
-func contiguous(length int) buffer {
+func alignedBufferSize(_ int, length int) int {
 	align := int(helperproto.MbufAlign)
-	return buffer{Offset: headroom, Length: (headroom + length + align - 1) &^ (align - 1)}
+	return (headroom + length + align - 1) &^ (align - 1)
 }
 
-// exact is a buffer of the frame and the headroom with the tailroom behind
-// it.
-func exact(tailroom int) func(int) buffer {
-	return func(length int) buffer {
-		return buffer{Offset: headroom, Length: headroom + length + tailroom}
+// exact leaves no alignment padding after the requested tailroom.
+func exact(tailroom []uint16) bufferSize {
+	return func(idx, length int) int {
+		size := headroom + length
+		if idx < len(tailroom) {
+			size += int(tailroom[idx])
+		}
+		return size
 	}
-}
-
-// segment builds an mbuf of the packet zone holding the data at the
-// offset of its buffer, which follows it in its block. The mbuf belongs to
-// no pool: the harness frees it into the zone.
-func (m *Dataplane) segment(data []byte, shape buffer) (*helperproto.RteMbuf, error) {
-	if err := fit(len(data), shape); err != nil {
-		return nil, err
-	}
-	size := uintptr(mbufSize + shape.Length)
-	block := shmalloc.Alloc(m.packets, size)
-	if block == nil {
-		return nil, fmt.Errorf("the packet zone has no %d bytes: %w", size, syscall.ENOMEM)
-	}
-	return m.fill(unsafe.Slice((*byte)(block), size), data, shape), nil
 }
 
 // fit refuses a buffer longer than an mbuf's length field holds.
-func fit(length int, shape buffer) error {
-	if shape.Length > math.MaxUint16 {
-		return refused(syscall.EINVAL, "a segment of %d bytes does not fit a buffer", length)
+func fit(length, size int) error {
+	if length > math.MaxUint16 || size > math.MaxUint16 {
+		return refused(syscall.EINVAL, "a frame of %d bytes does not fit a buffer", length)
 	}
 	return nil
 }
 
-// fill lays an mbuf out at the start of the memory, its buffer behind it,
-// holding the data at the offset of the buffer.
-func (m *Dataplane) fill(memory []byte, data []byte, shape buffer) *helperproto.RteMbuf {
+// newPacket builds one mbuf in the packet zone with the packet descriptor
+// at the start of its headroom.
+func (m *Dataplane) newPacket(data []byte, bufLen int) (*helperproto.Packet, error) {
+	if len(data) == 0 {
+		return nil, refused(syscall.EINVAL, "empty frame")
+	}
+	if err := fit(len(data), bufLen); err != nil {
+		return nil, err
+	}
+	size := uintptr(mbufSize + bufLen)
+	block := shmalloc.Alloc(m.packets, size)
+	if block == nil {
+		return nil, fmt.Errorf("the packet zone has no %d bytes: %w", size, syscall.ENOMEM)
+	}
+	memory := unsafe.Slice((*byte)(block), size)
 	clear(memory)
-	copy(memory[mbufSize+shape.Offset:], data)
-	mbuf := (*helperproto.RteMbuf)(unsafe.Pointer(&memory[0]))
-	mbuf.BufAddr = m.address(unsafe.Add(unsafe.Pointer(&memory[0]), mbufSize))
-	mbuf.BufLen = uint16(shape.Length)
-	mbuf.DataOff = uint16(shape.Offset)
+	copy(memory[mbufSize+headroom:], data)
+	mbuf := (*helperproto.RteMbuf)(block)
+	buffer := unsafe.Add(block, mbufSize)
+	mbuf.BufAddr = m.address(buffer)
+	mbuf.BufLen = uint16(bufLen)
+	mbuf.DataOff = uint16(headroom)
 	mbuf.DataLen = uint16(len(data))
 	mbuf.PktLen = uint32(len(data))
 	mbuf.Refcnt = 1
 	mbuf.NbSegs = 1
 	// Any port but the invalid one.
 	mbuf.Port = 1
-	return mbuf
-}
 
-// newPacket builds a packet of the segments in the packet zone, its head
-// laid out as the function says, and its descriptor at the start of the
-// head's buffer.
-func (m *Dataplane) newPacket(segments [][]byte, head func(int) buffer) (*helperproto.Packet, error) {
-	total := 0
-	for _, segment := range segments {
-		total += len(segment)
-	}
-	if len(segments) == 0 || len(segments) > math.MaxUint16 || total == 0 || total > math.MaxUint16 {
-		return nil, refused(syscall.EINVAL, "%d segments of %d bytes make no packet", len(segments), total)
-	}
-	var mbufs []*helperproto.RteMbuf
-	for idx, data := range segments {
-		shape := buffer{Length: len(data)}
-		if idx == 0 {
-			shape = head(len(data))
-		}
-		mbuf, err := m.segment(data, shape)
-		if err != nil {
-			for _, built := range mbufs {
-				shmalloc.Free(m.packets, unsafe.Pointer(built), uintptr(mbufSize)+uintptr(built.BufLen))
-			}
-			return nil, err
-		}
-		if idx > 0 {
-			mbufs[idx-1].Next = m.address(unsafe.Pointer(mbuf))
-		}
-		mbufs = append(mbufs, mbuf)
-	}
-	mbufs[0].NbSegs = uint16(len(segments))
-	mbufs[0].PktLen = uint32(total)
-	packet := (*helperproto.Packet)(m.local(mbufs[0].BufAddr))
-	packet.Mbuf = m.address(unsafe.Pointer(mbufs[0]))
+	packet := (*helperproto.Packet)(buffer)
+	packet.Mbuf = m.address(block)
 	return packet, nil
 }
 
-// buildLocked builds a packet in the packet zone of each frame's segments,
-// the head of each laid out as the function says for its index.
-func (m *Dataplane) buildLocked(frames [][][]byte, head func(int) func(int) buffer) ([]*helperproto.Packet, error) {
+// buildLocked builds a packet in the packet zone for each frame.
+func (m *Dataplane) buildLocked(frames [][]byte, size bufferSize) ([]*helperproto.Packet, error) {
 	packets := make([]*helperproto.Packet, 0, len(frames))
-	for idx, segments := range frames {
-		packet, err := m.newPacket(segments, head(idx))
+	for idx, frame := range frames {
+		packet, err := m.newPacket(frame, size(idx, len(frame)))
 		if err != nil {
 			m.freePackets(packets)
 			return nil, fmt.Errorf("packet %d: %w", idx, err)
@@ -240,19 +201,15 @@ func (m *Dataplane) buildLocked(frames [][][]byte, head func(int) func(int) buff
 // hold, to the packet zone.
 func (m *Dataplane) freePackets(packets []*helperproto.Packet) {
 	for _, packet := range packets {
-		for mbuf := (*helperproto.RteMbuf)(m.local(packet.Mbuf)); mbuf != nil; {
-			next := (*helperproto.RteMbuf)(m.local(mbuf.Next))
-			shmalloc.Free(m.packets, unsafe.Pointer(mbuf), uintptr(mbufSize)+uintptr(mbuf.BufLen))
-			mbuf = next
-		}
+		mbuf := (*helperproto.RteMbuf)(m.local(packet.Mbuf))
+		shmalloc.Free(m.packets, unsafe.Pointer(mbuf), uintptr(mbufSize)+uintptr(mbuf.BufLen))
 	}
 }
 
-// built returns a round's builder of the packets of the frames' segments,
-// listed in its request.
-func (m *Dataplane) built(frames [][][]byte, head func(int) func(int) buffer) func(*arena, *helperproto.Request) ([]*helperproto.Packet, error) {
+// built returns a round's builder that lists the packets in its request.
+func (m *Dataplane) built(frames [][]byte, size bufferSize) func(*arena, *helperproto.Request) ([]*helperproto.Packet, error) {
 	return func(_ *arena, request *helperproto.Request) ([]*helperproto.Packet, error) {
-		packets, err := m.buildLocked(frames, head)
+		packets, err := m.buildLocked(frames, size)
 		m.link(request, packets)
 		request.Count = uint64(len(packets))
 		return packets, err
@@ -452,20 +409,6 @@ func (m *Dataplane) segmentData(mbuf *helperproto.RteMbuf) []byte {
 	return unsafe.Slice((*byte)(m.local(mbuf.BufAddr)), mbuf.BufLen)[mbuf.DataOff : mbuf.DataOff+mbuf.DataLen]
 }
 
-// whole makes each frame a packet of one segment.
-func whole(frames [][]byte) [][][]byte {
-	segments := make([][][]byte, len(frames))
-	for idx, frame := range frames {
-		segments[idx] = [][]byte{frame}
-	}
-	return segments
-}
-
-// every lays every packet's head out the same.
-func every(shape func(int) buffer) func(int) func(int) buffer {
-	return func(int) func(int) buffer { return shape }
-}
-
 // Round runs one round of the frames on a worker, all received on one
 // device, and returns the frames it put out and dropped.
 //
@@ -493,17 +436,17 @@ func (m *Dataplane) Round(worker int, device uint16, frames ...[]byte) (*RoundRe
 	})
 }
 
-// SegmentedRound runs a round with each frame's segments kept as separate
-// mbufs and returns only the head segment's bytes for outputs and drops.
+// SegmentedRound runs a round with exactly one segment per frame and
+// returns the head segment's bytes for outputs and drops.
 //
-// Every frame is parsed before the round runs. An empty segment list, a
-// zero-length payload or a parse failure refuses the request and releases
-// the whole batch; a later valid round can still run.
+// A chain refuses the entire batch before mbuf allocation, including with custom
+// headroom or tailroom. Empty frames and parse failures also refuse the
+// round. A later valid round can still run.
 func (m *Dataplane) SegmentedRound(worker int, device uint16, frames ...[][]byte) (*RoundResult, error) {
 	return m.segmentedRound(worker, device, nil, nil, frames)
 }
 
-// SegmentedRoundWithTailroom leaves each first mbuf exactly the specified
+// SegmentedRoundWithTailroom leaves each mbuf exactly the specified
 // room to grow. Omitted entries leave zero bytes.
 func (m *Dataplane) SegmentedRoundWithTailroom(worker int, device uint16, tailroom []uint16, frames ...[][]byte) (*RoundResult, error) {
 	return m.segmentedRound(worker, device, tailroom, nil, frames)
@@ -520,6 +463,13 @@ func (m *Dataplane) SegmentedRoundWithHeadroom(worker int, device uint16, headro
 func (m *Dataplane) segmentedRound(worker int, device uint16, tailroom, limits []uint16, frames [][][]byte) (*RoundResult, error) {
 	if len(tailroom) > len(frames) || len(limits) > len(frames) || slices.ContainsFunc(limits, func(limit uint16) bool { return int(limit) > headroom-packetSize }) {
 		return nil, refused(syscall.EINVAL, "%d tailroom entries and headroom limits %v for %d packets of %d bytes of headroom", len(tailroom), limits, len(frames), headroom-packetSize)
+	}
+	data := make([][]byte, len(frames))
+	for idx, segments := range frames {
+		if len(segments) != 1 {
+			return nil, refused(syscall.EINVAL, "packet %d: expected one segment, got %d", idx, len(segments))
+		}
+		data[idx] = segments[0]
 	}
 	round := round{
 		Name:    "segmented round",
@@ -538,12 +488,7 @@ func (m *Dataplane) segmentedRound(worker int, device uint16, tailroom, limits [
 			}
 		}
 	}
-	return m.run(round, m.built(frames, func(idx int) func(int) buffer {
-		if idx < len(tailroom) {
-			return exact(int(tailroom[idx]))
-		}
-		return exact(0)
-	}))
+	return m.run(round, m.built(data, exact(tailroom)))
 }
 
 // ParseFrames reports whether the dataplane parser accepts each contiguous
@@ -554,7 +499,7 @@ func (m *Dataplane) segmentedRound(worker int, device uint16, tailroom, limits [
 func (m *Dataplane) ParseFrames(frames ...[]byte) ([]bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	packets, err := m.buildLocked(whole(frames), every(exact(0)))
+	packets, err := m.buildLocked(frames, exact(nil))
 	if err != nil {
 		return nil, err
 	}
@@ -603,7 +548,7 @@ func (m *Dataplane) runStage(stage Stage, begin bool, frames [][]byte) (*RoundRe
 	if stage.Output {
 		request.Value = 1
 	}
-	return m.run(round{Name: "stage", Request: request, Begin: begin}, m.built(whole(frames), every(exact(0))))
+	return m.run(round{Name: "stage", Request: request, Begin: begin}, m.built(frames, exact(nil)))
 }
 
 // Result contains the decoded Ethernet frames from a packet round.
@@ -668,7 +613,7 @@ func (m *Dataplane) packetRound(worker int, hashes []uint32, packets []gopacket.
 			}
 		}
 	}
-	result, err := m.run(round, m.built(whole(frames), every(contiguous)))
+	result, err := m.run(round, m.built(frames, alignedBufferSize))
 	if err != nil {
 		return nil, err
 	}
@@ -733,7 +678,7 @@ func (m *Dataplane) prepareBench(frames [][]byte, config BenchConfig) ([][]byte,
 		return nil, err
 	}
 	for idx, frame := range frames {
-		if err := fit(len(frame), contiguous(len(frame))); err != nil {
+		if err := fit(len(frame), alignedBufferSize(idx, len(frame))); err != nil {
 			return nil, fmt.Errorf("packet %d: %w", idx, err)
 		}
 		table[idx].Length = uint64(len(frame))

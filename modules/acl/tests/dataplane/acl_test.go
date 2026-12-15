@@ -11,8 +11,7 @@
 // address families; that an ICMP type is checked for the ICMP protocol of
 // the address family of the packet alone; that the first matching rule wins
 // across the three kinds of rules; that the rules scoped to a device resolve
-// per port; that a later fragment takes the fragment rules; that an address
-// beyond the head segment of a chained packet classifies as zero; the
+// per port; that a later fragment takes the fragment rules; the
 // actions of a matched rule; that an update of the rules takes effect on the
 // next round; and that a frame of no address family follows the rules
 // without networks alone.
@@ -886,91 +885,58 @@ func Test_AclHandle_LaterFragmentsTakeTheFragmentRules(t *testing.T) {
 	})
 }
 
-// Test_AclHandle_ChainedHeaderAbsentAddressClassifiesAsZero verifies that
-// a packet whose addresses do not lie wholly in its head segment is
-// classified by zero addresses in their place, in both address families: a
-// packet takes the rule its real source matches while its source lies in
-// the head segment, the rule of the zero source once its source lies beyond
-// it, and no rule once its destination lies beyond it and its source
-// matches none.
-func Test_AclHandle_ChainedHeaderAbsentAddressClassifiesAsZero(t *testing.T) {
-	v6 := udp6(t, "2001:db8::1", "2001:db8:9::1", 40000, 40001, 0)
-	v6Elsewhere := udp6(t, "2001:dead::1", "2001:db8:ff::2", 40000, 40001, 0)
-	v4 := gre(t, 4, "10.1.0.1", "10.9.0.1", 0)
-	v4Elsewhere := gre(t, 4, "10.9.0.1", "10.2.0.1", 0)
+// Test_AclHandle_ZeroSourceMatchesDeny verifies that an explicit zero
+// source hits the deny rule while a miss drops without charging that rule.
+func Test_AclHandle_ZeroSourceMatchesDeny(t *testing.T) {
 	cases := []struct {
-		name string
-		// The offsets the head segment of the packet ends at: after
-		// the source address, inside it, and before both addresses.
-		afterSource, insideSource, beforeBoth int
-		rules                                 []aclshm.ACLRule
-		bySource, elsewhere                   []byte
+		name                    string
+		rules                   []aclshm.ACLRule
+		bySource, byDestination []byte
+		zeroSource, unmatched   []byte
 	}{
 		{
-			name:         "IPv6",
-			afterSource:  14 + 24,
-			insideSource: 14 + 16,
-			beforeBoth:   14 + 8,
+			name: "IPv6",
 			rules: []aclshm.ACLRule{
 				src6Rule("realSource", "2001:db8::/32"),
 				dst6Rule("realDestination", "2001:db8:ff::/48"),
 				src6Deny("zeroSource", "::/8"),
 			},
-			bySource:  v6,
-			elsewhere: v6Elsewhere,
+			bySource:      udp6(t, "2001:db8::1", "2001:db8:9::1", 40000, 40001, 0),
+			byDestination: udp6(t, "2001:dead::1", "2001:db8:ff::2", 40000, 40001, 1),
+			zeroSource:    udp6(t, "::", "2001:db8:9::1", 40000, 40001, 2),
+			unmatched:     udp6(t, "2001:dead::1", "::", 40000, 40001, 3),
 		},
 		{
-			name:         "IPv4",
-			afterSource:  14 + 16,
-			insideSource: 14 + 14,
-			beforeBoth:   14 + 12,
+			name: "IPv4",
 			rules: []aclshm.ACLRule{
 				src4Rule("realSource", "10.1.0.0/16"),
 				dst4Rule("realDestination", "10.2.0.0/16"),
 				src4Deny("zeroSource", "0.0.0.0/8"),
 			},
-			bySource:  v4,
-			elsewhere: v4Elsewhere,
+			bySource:      gre(t, 4, "10.1.0.1", "10.9.0.1", 0),
+			byDestination: gre(t, 4, "10.9.0.1", "10.2.0.1", 32),
+			zeroSource:    gre(t, 4, "0.0.0.0", "10.9.0.1", 40),
+			unmatched:     gre(t, 4, "10.9.0.1", "0.0.0.0", 48),
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			harness, _ := newAclHarness(t, tc.rules...)
 
-			// A round sends the frame whole, or in two segments so that
-			// its head segment ends at the offset, and returns how many
-			// packets leave.
-			round := func(frame []byte, head int) int {
-				segments := [][]byte{frame}
-				if head != len(frame) {
-					segments = [][]byte{frame[:head], frame[head:]}
-				}
-				return len(segmentedRound(t, harness, segments).Output)
-			}
-
-			// While its source lies in the head segment a packet
-			// leaves by the rule of its real source or matches no
-			// rule; once its source lies beyond the segment the rule
-			// of the zero source denies it.
-			require.Equal(t, 1, round(tc.bySource, len(tc.bySource)), "whole, by its source")
-			require.Equal(t, 1, round(tc.bySource, tc.afterSource), "destination beyond the segment")
-			require.Equal(t, 0, round(tc.bySource, tc.insideSource), "source inside the cut")
-			require.Equal(t, 0, round(tc.bySource, tc.beforeBoth), "both addresses beyond the segment")
-
-			require.Equal(t, 1, round(tc.elsewhere, len(tc.elsewhere)), "whole, by its destination")
-			require.Equal(t, 0, round(tc.elsewhere, tc.afterSource), "destination beyond the segment")
-			require.Equal(t, 0, round(tc.elsewhere, tc.insideSource), "source inside the cut")
-			require.Equal(t, 0, round(tc.elsewhere, tc.beforeBoth), "both addresses beyond the segment")
-
-			// A packet is charged the length of its head segment.
+			frames := [][]byte{tc.bySource, tc.byDestination, tc.zeroSource, tc.unmatched}
+			result, err := harness.Round(0, 0, frames...)
+			require.NoError(t, err)
+			require.Zero(t, result.OutstandingMbufs)
+			require.Equal(t, frames[:2], result.Output)
+			require.ElementsMatch(t, frames[2:], result.Drop)
 			requireRuleCounters(t, harness, mainPath, 0, map[string][2]uint64{
-				"realSource":      {2, uint64(len(tc.bySource)) + uint64(tc.afterSource)},
-				"realDestination": {1, uint64(len(tc.elsewhere))},
-				"zeroSource":      {4, 2*uint64(tc.insideSource) + 2*uint64(tc.beforeBoth)},
+				"realSource":      {1, uint64(len(tc.bySource))},
+				"realDestination": {1, uint64(len(tc.byDestination))},
+				"zeroSource":      {1, uint64(len(tc.zeroSource))},
 			})
 			requireModuleCounters(t, harness, mainPath, 0, map[string]uint64{
-				"acl_action_allow": 3,
-				"acl_action_deny":  4,
+				"acl_action_allow": 2,
+				"acl_action_deny":  1,
 				"acl_no_match":     1,
 			})
 		})

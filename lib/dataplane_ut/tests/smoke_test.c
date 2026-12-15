@@ -13,6 +13,7 @@
 #include "lib/dataplane_ut/mempool.h"
 #include "lib/dataplane_ut/stages.h"
 
+#include <errno.h>
 #include <string.h>
 
 #include <rte_mbuf.h>
@@ -324,6 +325,67 @@ run_caller_storage_test(void) {
 	return TEST_SUCCESS;
 }
 
+// Verifies that a chain in the middle prevents parsing and dispatch of
+// the whole list without advancing the worker.
+static int
+run_rx_admission_test(struct dataplane_ut *ut, const uint64_t *iterations) {
+	uint64_t before = *iterations;
+	struct packet_list input;
+	packet_list_init(&input);
+	uint8_t verdicts[] = {1, 1, 1};
+	struct packet *packets[sizeof(verdicts)];
+	for (size_t idx = 0; idx < sizeof(verdicts); ++idx) {
+		struct rte_mbuf *mbuf = dataplane_ut_alloc_mbuf(ut);
+		TEST_ASSERT_NOT_NULL(mbuf, "RX allocation");
+		char *frame = rte_pktmbuf_append(mbuf, 14);
+		TEST_ASSERT_NOT_NULL(frame, "Ethernet header");
+		memset(frame, 0, 14);
+		if (idx == 1) {
+			struct rte_mbuf *tail = dataplane_ut_alloc_mbuf(ut);
+			TEST_ASSERT_NOT_NULL(tail, "tail allocation");
+			TEST_ASSERT_NOT_NULL(
+				rte_pktmbuf_append(tail, 1), "tail byte"
+			);
+			TEST_ASSERT_SUCCESS(
+				rte_pktmbuf_chain(mbuf, tail), "RX chain"
+			);
+		}
+		struct packet *packet = mbuf_to_packet(mbuf);
+		*packet = (struct packet){.mbuf = mbuf};
+		packets[idx] = packet;
+		packet_list_add(&input, packet);
+	}
+	size_t accepted = dataplane_ut_parse(&input, NULL);
+	TEST_ASSERT_EQUAL(accepted, 0, "accepted a chain without verdicts");
+	TEST_ASSERT_EQUAL(packets[0]->data_len, 0, "parsed before refusal");
+	accepted = dataplane_ut_parse(&input, verdicts);
+	TEST_ASSERT_EQUAL(accepted, 0, "accepted a chained batch");
+	const uint16_t devices[] = {0, 0, 0};
+	TEST_ASSERT_SUCCESS(
+		dataplane_ut_run_rounds(ut, 0, devices, &input, 0, 0),
+		"zero rounds must ignore the input"
+	);
+	int rc = dataplane_ut_run_rounds(ut, 0, devices, &input, 1, 0);
+	TEST_ASSERT_EQUAL(rc, -EINVAL, "registered a chained batch");
+	struct packet *packet = input.first;
+	for (size_t idx = 0; idx < sizeof(verdicts); ++idx) {
+		TEST_ASSERT(packet == packets[idx], "changed input order");
+		TEST_ASSERT_EQUAL(verdicts[idx], 0, "stale verdict");
+		TEST_ASSERT_EQUAL(packet->data_len, 0, "parsed refused input");
+		packet = packet->next;
+	}
+	TEST_ASSERT_NULL(packet, "unexpected packet after the batch");
+	struct dataplane_ut_round_result result;
+	rc = dataplane_ut_run(ut, 0, devices, &input, &result);
+	TEST_ASSERT_EQUAL(rc, -EINVAL, "dispatched a chained batch");
+	TEST_ASSERT_NULL(input.first, "did not drain input");
+	TEST_ASSERT_NULL(result.output.first, "output on refusal");
+	TEST_ASSERT_NULL(result.drop.first, "drop on refusal");
+	TEST_ASSERT_EQUAL(*iterations, before, "refusal advanced the worker");
+	TEST_ASSERT_EQUAL(dataplane_ut_mempool_outstanding(ut), 0, "RX leak");
+	return TEST_SUCCESS;
+}
+
 int
 main(void) {
 	log_enable_name("debug");
@@ -391,13 +453,21 @@ main(void) {
 			cp_config_current_gen(cp_config);
 		uint64_t iterations = *dp_worker->iterations;
 
+		TEST_ASSERT_SUCCESS(
+			run_rx_admission_test(ut, dp_worker->iterations),
+			"RX admission failed"
+		);
+
 		// The harness round uses shared preparation for mock time,
 		// generation publication and iteration count.
 		struct packet_list empty;
 		packet_list_init(&empty);
 		struct dataplane_ut_round_result result;
 		uint16_t no_devices[1] = {0};
-		dataplane_ut_run(ut, 0, no_devices, &empty, &result);
+		TEST_ASSERT_SUCCESS(
+			dataplane_ut_run(ut, 0, no_devices, &empty, &result),
+			"worker round failed"
+		);
 		TEST_ASSERT_EQUAL(
 			(long)dp_worker->current_time,
 			(long)12345ULL,
@@ -442,7 +512,10 @@ main(void) {
 
 		// Empty-input round must complete cleanly and yield empty
 		// output and drop lists.
-		dataplane_ut_run(ut, 0, no_devices, &empty, &result);
+		TEST_ASSERT_SUCCESS(
+			dataplane_ut_run(ut, 0, no_devices, &empty, &result),
+			"empty round failed"
+		);
 		TEST_ASSERT_EQUAL(
 			(long)packet_list_count(&result.output),
 			0L,
@@ -538,9 +611,10 @@ main(void) {
 
 		uint16_t no_devices[1] = {0};
 		struct dataplane_ut_round_result result;
-		dataplane_ut_run(
+		int rc = dataplane_ut_run(
 			ut, cfg.worker_count + 1, no_devices, &input, &result
 		);
+		TEST_ASSERT_SUCCESS(rc, "out-of-range worker must still drop");
 
 		TEST_ASSERT_EQUAL(
 			(long)packet_list_count(&input),
