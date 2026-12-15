@@ -3,12 +3,17 @@ package replay_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"sync"
 	"testing"
+	"time"
 
+	readinesspb "github.com/yanet-platform/yanet2/common/readinesspb/v1"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/yanet-platform/yanet2/controlplane/builtin"
@@ -16,6 +21,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	"github.com/yanet-platform/yanet2/devices/plain/controlplane"
 	plainpb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
 	"github.com/yanet-platform/yanet2/devices/trafgen/controlplane"
@@ -339,6 +345,63 @@ func newInstance(
 	return m
 }
 
+// inMemoryBufferSize is what the connection between the replay and its
+// gateway holds in flight, as the buffer of a socket does. A message may
+// be far larger than it: the reader drains it as it comes.
+//
+// Each connection takes two such buffers of heap, and a closed one stays
+// reachable for some seconds behind the deadlines gRPC sets on it. A
+// buffer the size of a message would cost gigabytes per instance, and a
+// test repeated would run the machine out of memory.
+const inMemoryBufferSize = 1 << 20
+
+// heapBudget is what an instance may leave in the heap once it is closed:
+// many times its connection, and far from the gigabytes of a buffer the
+// size of a message.
+const heapBudget = 64 << 20
+
+// gatewayScope is the readiness scope of the gateway, ready once every
+// service it hosts has registered.
+const gatewayScope = "gateway"
+
+// waitReady waits until the gateway reports its scope ready, and ends with
+// the context when that is done first.
+//
+// The gateway serves its listener before the services it hosts have
+// registered, so a call made before that meets a gateway that does not
+// know it. The scope turns ready when the last of them is in.
+func waitReady(ctx context.Context, connection grpc.ClientConnInterface) error {
+	client := ynpb.NewReadinessServiceClient(connection)
+	for {
+		response, err := client.Ready(ctx, &readinesspb.ReadyRequest{Scopes: []string{gatewayScope}})
+		if err != nil {
+			// A call reports the end of its context a moment before the
+			// context itself does.
+			switch status.Code(err) {
+			case codes.DeadlineExceeded:
+				return context.DeadlineExceeded
+			case codes.Canceled:
+				return context.Canceled
+			}
+			return fmt.Errorf("read the readiness of the gateway: %w", err)
+		}
+		scopes := response.GetScopes()
+		if len(scopes) != 1 || scopes[0].GetName() != gatewayScope {
+			// Asked for the one scope, the gateway names another or none:
+			// there is nothing here to wait for.
+			return fmt.Errorf("the gateway reports no scope %q of its own", gatewayScope)
+		}
+		if scopes[0].GetState() == readinesspb.State_STATE_READY {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Millisecond):
+		}
+	}
+}
+
 // bindListener binds the address an instance is asked to serve, before
 // anything of the instance is created.
 //
@@ -425,7 +488,7 @@ func startControlplane(
 	configuration := gateway.DefaultConfig()
 	endpoint := yanetsnap.Endpoint{WaitForReady: true}
 	if listener == nil {
-		inMemory := bufconn.Listen(1 << 30)
+		inMemory := bufconn.Listen(inMemoryBufferSize)
 		options = append(options, gateway.WithListener(inMemory))
 		endpoint.Target = "passthrough:///in-process"
 		endpoint.Dialer = func(ctx context.Context, _ string) (net.Conn, error) {
@@ -447,11 +510,17 @@ func startControlplane(
 
 	// A call waits for the server in case its goroutine is still starting.
 	connection, err := yanetsnap.Dial(endpoint)
+	if err == nil {
+		err = waitReady(tb.Context(), connection)
+	}
 	if err != nil {
 		cancel()
 		<-done
-		closeErr := served.Close()
-		tb.Fatalf("reach the gateway: %v", errors.Join(err, closeErr))
+		var closed error
+		if connection != nil {
+			closed = connection.Close()
+		}
+		tb.Fatalf("reach the gateway: %v", errors.Join(err, closed, served.Close()))
 	}
 	servedControl := &controlplane{
 		gateway:    served,

@@ -79,13 +79,14 @@ func Test_RunRestore_FailsForWhatWasNotReplayed(t *testing.T) {
 		"not replayed: config l3b/vip0: the capture holds no configuration")
 }
 
-// Test_RunRestore_FailsForWhatWasNotCaptured verifies that a restore
-// lists what the capture missed and fails for it: a snapshot that is not
-// whole does not leave the target in the captured state, which a script
-// must not take for a success. A registry view kept as a record is
-// listed and does not fail the command: no replay reads it. The view of
-// the workers counts, as a replay reads the port it enters by from it.
-func Test_RunRestore_FailsForWhatWasNotCaptured(t *testing.T) {
+// Test_RunRestore_RefusesWhatWasNotCaptured verifies that a restore
+// lists what the capture missed and refuses the snapshot before it writes
+// anything: replayed in part, the snapshot would leave the gateway in a
+// configuration that is neither its own nor the captured one. A registry
+// view kept as a record is listed and is replayed past: no replay reads
+// it. The view of the workers counts, as a replay reads the port it
+// enters by from it.
+func Test_RunRestore_RefusesWhatWasNotCaptured(t *testing.T) {
 	cases := []struct {
 		name   string
 		missed yanetsnap.Entry
@@ -98,7 +99,7 @@ func Test_RunRestore_FailsForWhatWasNotCaptured(t *testing.T) {
 				Path:       "objects/fwstatemap",
 				Attributes: map[string]string{"class": "fwstate maps"},
 			},
-			want: "1 objects were not captured",
+			want: "1 objects of the configuration were not captured",
 		},
 		{
 			name:   "a view kept as a record",
@@ -107,7 +108,7 @@ func Test_RunRestore_FailsForWhatWasNotCaptured(t *testing.T) {
 		{
 			name:   "the view of the workers",
 			missed: yanetsnap.Entry{Kind: yanetsnap.KindWorkers, Path: "workers.json"},
-			want:   "1 objects were not captured",
+			want:   "1 objects of the configuration were not captured",
 		},
 	}
 	for _, tc := range cases {
@@ -129,9 +130,11 @@ func Test_RunRestore_FailsForWhatWasNotCaptured(t *testing.T) {
 			require.Contains(t, output.String(), "not captured: "+tc.missed.Path+": away")
 			if tc.want == "" {
 				require.NoError(t, err)
+				require.Contains(t, output.String(), "replayed 0 objects onto", "a view kept as a record is replayed past")
 				return
 			}
 			require.ErrorContains(t, err, tc.want)
+			require.NotContains(t, output.String(), "replayed", "nothing is written onto the gateway")
 		})
 	}
 }

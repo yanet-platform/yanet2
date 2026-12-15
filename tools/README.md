@@ -89,6 +89,10 @@ declared name, defaults left out. It edits by hand: a snapshot with a
 changed rule file is a scenario. A member the message does not declare
 fails the read instead of being skipped.
 
+A name with a byte a file name does not take, such as a slash, becomes an
+underscore and carries a digest of itself; a name that already reads that
+way carries one too, so no two objects share a file.
+
 ## Replay onto a gateway
 
 ```bash
@@ -157,7 +161,9 @@ the two passes below asks for it, so a served dataplane is for configuring
 and for reading a configuration back. `-serve` serves a snapshot the same
 way, beside the two passes. The address is bound before the tool creates
 anything, and one that another server holds stops the tool: the tool
-makes its own calls to the address it serves.
+makes its own calls to the address it serves. It says it serves only once
+every service of the gateway has registered, so a client that connects
+after that meets a whole gateway.
 
 ### A capture in capture order
 

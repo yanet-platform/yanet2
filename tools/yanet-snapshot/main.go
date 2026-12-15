@@ -289,6 +289,13 @@ func runRestore(args []string, output io.Writer) error {
 	for _, issue := range snapshot.Issues {
 		fmt.Fprintln(output, "not captured: "+issue)
 	}
+	// A snapshot that misses an object of the configuration is refused
+	// before anything is written: replayed in part, it would leave the
+	// gateway in a configuration that is neither its own nor the captured
+	// one.
+	if missed := snapshot.Missed(); len(missed) > 0 {
+		return fmt.Errorf("%d objects of the configuration were not captured", len(missed))
+	}
 	skipped, err := list(skip)
 	if err != nil {
 		return err
@@ -319,14 +326,10 @@ func runRestore(args []string, output io.Writer) error {
 	}
 	fmt.Fprintf(output, "replayed %d objects onto %s\n", report.Applied, settings.Address)
 	// The gateway holds another configuration than the snapshot: an object
-	// of the configuration the capture missed or nothing in the tool
-	// writes is missing from it.
+	// nothing in the tool writes is missing from it.
 	var problems []error
 	if len(report.Unsupported) > 0 {
 		problems = append(problems, fmt.Errorf("%d objects were not replayed", len(report.Unsupported)))
-	}
-	if missed := snapshot.Missed(); len(missed) > 0 {
-		problems = append(problems, fmt.Errorf("%d objects were not captured", len(missed)))
 	}
 	return errors.Join(append(problems, err)...)
 }
