@@ -10,8 +10,8 @@ use core::{marker::PhantomData, mem::size_of, ops::Deref, panic::UnwindSafe, ptr
 
 use yanet_packet::{
     ETHERTYPE_IPV4, ETHERTYPE_IPV6, IPPROTO_AH, IPPROTO_DSTOPTS, IPPROTO_FRAGMENT, IPPROTO_HOPOPTS, IPPROTO_IPIP,
-    IPPROTO_IPV6, IPPROTO_ROUTING, IPPROTO_TCP, IPPROTO_UDP, IpRepr, Ipv4Header, Ipv4Repr, Ipv6Fragment, Ipv6Header,
-    Ipv6Repr, Ports, TcpHeader, UdpHeader,
+    IPPROTO_IPV6, IPPROTO_ROUTING, IPPROTO_TCP, IPPROTO_UDP, IpHeader, IpRepr, Ipv4Header, Ipv4Repr, Ipv6Fragment,
+    Ipv6Header, Ipv6Repr, Ports, TcpHeader, UdpHeader,
     resize::{Insertion, Layout, Parsed},
 };
 
@@ -148,15 +148,6 @@ pub struct PacketMeta(bindings::packet);
 /// Lives while the batch is borrowed for [`Batch::peek`], so no input packet
 /// is taken, disposed of or written meanwhile.
 pub type PacketView<'b> = &'b PacketMeta;
-
-/// Fixed IP header selected by the packet's network tag.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum IpHeader<'a> {
-    /// IPv4 without options.
-    V4(&'a Ipv4Header),
-    /// IPv6 without extension headers.
-    V6(&'a Ipv6Header),
-}
 
 /// A resize the packet's buffer cannot take; the packet is unchanged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1472,8 +1463,10 @@ impl PacketMeta {
         self.data().get(start..start + size_of::<H>())
     }
 
-    /// Borrows the fixed IPv4 or IPv6 header if it fits in the first
-    /// segment, without checking the declared header or datagram length.
+    /// Borrows the fixed IP header selected by the network tag if it fits
+    /// in the first segment.
+    ///
+    /// The version and declared lengths on the wire are not checked.
     #[inline(always)]
     pub fn ip_header(&self) -> Option<IpHeader<'_>> {
         let offset = self.network_offset();

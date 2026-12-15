@@ -30,7 +30,7 @@ mod udp;
 pub use error::ParseError;
 pub use ethernet::{ETHERTYPE_IPV4, ETHERTYPE_IPV6, ETHERTYPE_QINQ, ETHERTYPE_VLAN, EthernetHeader, VlanTag};
 pub use icmp::{Icmpv4Header, Icmpv4Mutation, Icmpv6Header, Icmpv6Mutation};
-pub use ip::IpRepr;
+pub use ip::{IpHeader, IpRepr};
 pub use ipv4::{Ipv4Header, Ipv4Mutation, Ipv4Packet, Ipv4PacketMut, Ipv4Repr};
 pub use ipv6::{Ipv6Fragment, Ipv6Header, Ipv6Repr};
 /// The header bookkeeping of the SDK's packet insert and remove.

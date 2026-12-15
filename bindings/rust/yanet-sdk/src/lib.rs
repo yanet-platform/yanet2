@@ -145,6 +145,7 @@ pub mod layout;
 
 /// Packet header views, the `yanet-packet` crate.
 pub use yanet_packet as packet;
+pub use yanet_packet::IpHeader;
 pub use yanet_sdk_derive::{Open, ShmLayout, Storage};
 pub use yanet_shm::{
     index::{HashIndexKey, HashIndexRef},
@@ -161,11 +162,10 @@ pub use yanet_sys::{
     },
     dp::{
         AsObjectLink, Batch, BoundCounter, BoundTaggedCounters, Chunks, ChunksMut, CommitCx, Counter, CounterLayout,
-        CounterRef, Cx, Device, DeviceRef, Gauge, IpHeader, Lend, Module, ModuleConfig, ModuleCx, Object,
-        ObjectCommitCx, ObjectConfig, ObjectCounter, ObjectLink, ObjectRef, ObjectSlice, ObjectsMut, Open, OuterDscp,
-        Packet, PacketMeta, PacketView, ParseError, PerWorker, PhysicalPort, PrepareCx, ResizeError, Rss,
-        TaggedCounter, TaggedCounters, TaggedCountersRef, Traffic, TunnelError, Verdict, WorkerChunks, WorkerSlice,
-        WorkerSlot,
+        CounterRef, Cx, Device, DeviceRef, Gauge, Lend, Module, ModuleConfig, ModuleCx, Object, ObjectCommitCx,
+        ObjectConfig, ObjectCounter, ObjectLink, ObjectRef, ObjectSlice, ObjectsMut, Open, OuterDscp, Packet,
+        PacketMeta, PacketView, ParseError, PerWorker, PhysicalPort, PrepareCx, ResizeError, Rss, TaggedCounter,
+        TaggedCounters, TaggedCountersRef, Traffic, TunnelError, Verdict, WorkerChunks, WorkerSlice, WorkerSlot,
     },
 };
 
