@@ -2832,15 +2832,12 @@ dependencies = [
  "serde_ignored",
  "serde_json",
  "serde_yaml",
- "tabled",
  "tempfile",
  "tokio",
  "tonic",
  "unsafe-libyaml",
  "yanet-cli",
  "yanet-cli-build",
- "yanet-commonpb",
- "yanet-filterpb",
 ]
 
 [[package]]

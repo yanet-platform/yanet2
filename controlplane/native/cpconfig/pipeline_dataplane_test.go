@@ -439,6 +439,65 @@ func Test_DeletePipeline_PinnedReplacementDeleteRecreate(t *testing.T) {
 	require.Len(t, handlePackets(t, memory, icmpPackets(t, 2)), 2)
 }
 
+// Test_DeletePipeline_UnpinnedHonorsFences verifies that an in-place delete
+// cannot bypass writer or install checks when the last reader leaves.
+func Test_DeletePipeline_UnpinnedHonorsFences(t *testing.T) {
+	memory := newIdlePipelineFixture(t)
+	instance := memory.Instance()
+	writer := memory.AttachAgent(t, "writer", 1<<20)
+	memory.AttachAgent(t, "writer", 1<<20)
+	before := instance.Cp.CpConfigGen.Load()
+	require.EqualValues(t, 1, before.Refcnt)
+
+	err := cpconfig.DeletePipeline(instance, "idle", memory.deliver(), cpconfig.WithCurrentWriter(writer))
+	require.ErrorIs(t, err, cpconfig.ErrSupersededOwner)
+	err = cpconfig.DeletePipeline(instance, "idle", memory.deliver(), cpconfig.WithInstallCheck(func() error {
+		return cpconfig.ErrPrecondition
+	}))
+	require.ErrorIs(t, err, cpconfig.ErrPrecondition)
+	released := false
+	reservation := cpconfig.WithInstallReservation(func() error {
+		return cpconfig.ErrPrecondition
+	}, func() { released = true })
+	err = cpconfig.DeletePipeline(instance, "idle", memory.deliver(), reservation)
+	require.ErrorIs(t, err, cpconfig.ErrPrecondition)
+	require.True(t, released)
+	require.Same(t, before, instance.Cp.CpConfigGen.Load())
+	require.NotNil(t, registry.LookupPipeline(&before.PipelineRegistry, "idle"))
+
+	for _, tc := range []struct {
+		name      string
+		option    func(func()) cpconfig.UpdateOption
+		published bool
+	}{
+		{"install", cpconfig.WithInstall, false},
+		{"published", cpconfig.WithPublished, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			memory := newIdlePipelineFixture(t)
+			instance := memory.Instance()
+			before := instance.Cp.CpConfigGen.Load()
+			require.EqualValues(t, 1, before.Refcnt)
+			var observed *layout.CpConfigGen
+			calls := 0
+			observe := tc.option(func() {
+				calls++
+				observed = instance.Cp.CpConfigGen.Load()
+			})
+			require.NoError(t, cpconfig.DeletePipeline(instance, "idle", memory.deliver(), observe))
+			after := instance.Cp.CpConfigGen.Load()
+			require.NotSame(t, before, after)
+			require.Nil(t, registry.LookupPipeline(&after.PipelineRegistry, "idle"))
+			require.Equal(t, 1, calls)
+			if tc.published {
+				require.Same(t, after, observed)
+			} else {
+				require.Same(t, before, observed)
+			}
+		})
+	}
+}
+
 // Test_DeletePipeline_CutKeepsTheRunningContexts verifies that deleting
 // a pipeline no device runs takes it out of the published generation as
 // it is: no generation is built, the workers' contexts and the counter

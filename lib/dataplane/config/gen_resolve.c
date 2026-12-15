@@ -228,12 +228,16 @@ chain_ectx_resolve_absolutes(
 		chain_ectx->abs_modules = ADDR_OF(&chain_ectx->modules);
 	}
 	for (uint64_t idx = 0; idx < chain_ectx->length; ++idx) {
-		chain_ectx->abs_modules[idx] = ADDR_OF(module_slots + idx);
-		int rc = module_ectx_resolve_absolutes(
-			chain_ectx->abs_modules[idx], verdict
-		);
+		struct module_ectx *module_ectx = ADDR_OF(module_slots + idx);
+		chain_ectx->abs_modules[idx] = module_ectx;
+		int rc = module_ectx_resolve_absolutes(module_ectx, verdict);
 		if (rc != 0) {
 			return rc;
+		}
+		module_ectx->abs_next = NULL;
+		if (idx) {
+			chain_ectx->abs_modules[idx - 1]->abs_next =
+				module_ectx;
 		}
 	}
 	return 0;

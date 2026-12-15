@@ -72,7 +72,7 @@ struct cp_config_gen_verdict {
 
 _Static_assert(
 	CP_MODULE_TYPE_LEN == CP_OBJECT_TYPE_LEN &&
-		CP_MODULE_NAME_LEN == CP_OBJECT_NAME_LEN,
+		CP_MODULE_NAME_LEN >= CP_OBJECT_NAME_LEN,
 	"a verdict names modules and objects in the same fields"
 );
 
@@ -82,11 +82,13 @@ cp_config_gen_verdict_name(
 	struct cp_config_gen_verdict *verdict,
 	uint32_t kind,
 	const char type[CP_MODULE_TYPE_LEN],
-	const char name[CP_MODULE_NAME_LEN]
+	const char *name
 ) {
 	verdict->kind = kind;
 	memcpy(verdict->type, type, sizeof(verdict->type));
-	memcpy(verdict->name, name, sizeof(verdict->name));
+	size_t len = kind == CP_CONFIG_GEN_VERDICT_OBJECT ? CP_OBJECT_NAME_LEN
+							  : CP_MODULE_NAME_LEN;
+	memcpy(verdict->name, name, len);
 }
 
 /*
@@ -135,6 +137,10 @@ struct cp_config_gen {
 	// The dataplane's verdict on the generation as its publisher
 	// proposed it.
 	struct cp_config_gen_verdict verdict;
+
+	// High word of the publication number. Any wrap exhausts counter
+	// epochs.
+	uint64_t counter_epochs_exhausted;
 };
 
 /*

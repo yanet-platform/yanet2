@@ -821,6 +821,7 @@ dataplane_init(
 			"route_mpls",
 			"blackhole",
 			"l3b",
+			"set_mss",
 			"mirror",
 			"unrdup",
 		};

@@ -512,6 +512,8 @@ var exhaustionBudgets = []struct {
 	{"one 64 KB and one 4 KB block", []uintptr{64 * kilobyte, 4 * kilobyte}},
 	{"two 32 KB blocks and one 2 KB block", []uintptr{32 * kilobyte, 32 * kilobyte, 2 * kilobyte}},
 	{"two 32 KB blocks and one 4 KB block", []uintptr{32 * kilobyte, 32 * kilobyte, 4 * kilobyte}},
+	{"two 32 KB blocks and one 8 KB block", []uintptr{32 * kilobyte, 32 * kilobyte, 8 * kilobyte}},
+	{"one 128 KB block", []uintptr{128 * kilobyte}},
 }
 
 // workerPlace matches the worker a context build stopped in.

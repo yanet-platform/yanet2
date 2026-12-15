@@ -93,6 +93,8 @@ struct cp_module {
 	// resolved to per-worker object execution contexts at build time.
 	uint64_t object_count;
 	struct cp_module_object *objects;
+	// Retain management state without allowing placement in a chain.
+	uint64_t retired;
 };
 // The entity base must sit at offset zero: registry items hand out bare
 // pointers into it.

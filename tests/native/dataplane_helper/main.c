@@ -499,10 +499,20 @@ run(const struct dataplane_helper_request *req,
 		scratch = address;
 		ut = dataplane_ut_new(address);
 		return ut == NULL ? -EINVAL : 0;
-	case dataplane_helper_op_deliver:
-		return dp_config_deliver_gen(
-			(struct dp_config *)storage, address
-		);
+	case dataplane_helper_op_deliver: {
+		struct dp_config *dp = (struct dp_config *)storage;
+		struct cp_config *cp = ADDR_OF(&dp->cp_config);
+		struct cp_config_gen *gen = address;
+		if (ATOMIC_ADDR_OF(&cp->proposal) == gen) {
+			pthread_mutex_t *lock =
+				dp_config_external_round_lock(dp);
+			pthread_mutex_lock(lock);
+			dp_config_prepare_proposal(dp);
+			pthread_mutex_unlock(lock);
+			return -(int)gen->verdict.error;
+		}
+		return dp_config_deliver_gen(dp, gen);
+	}
 	case dataplane_helper_op_reassign:
 		return dataplane_ut_reassign(ut) != 0 ? -ENOENT : 0;
 	case dataplane_helper_op_time:

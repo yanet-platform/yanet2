@@ -10,7 +10,7 @@
 struct dp_config;
 
 #define COUNTER_TAG_KEY_LEN 80
-#define COUNTER_TAG_VALUE_LEN 80
+#define COUNTER_TAG_VALUE_LEN 256
 
 // A fixed-size (key, value) pair: tags travel by value inside predicates
 // and handle snapshots, so no string outlives the struct that carries it.

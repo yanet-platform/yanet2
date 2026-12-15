@@ -25,6 +25,12 @@ breaking:
   use:
     - PACKAGE
   ignore_only:
+    # The v2 cutover retires the v1 package and reserves unrdup Service.peers
+    # tag 2. Remove these exceptions as soon as the cutover is the base.
+    PACKAGE_NO_DELETE:
+      - modules/l3b/controlplane/l3bpb/v1
+    FIELD_NO_DELETE:
+      - modules/unrdup/controlplane/unrduppb/v1/unrdup.proto
     # The DSCP destination fields gain explicit direction names while their
     # numbers and types stay fixed. Legacy YAML keys remain decoding aliases.
     # Remove these name-only exceptions once the rename reaches the base.

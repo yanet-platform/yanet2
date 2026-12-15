@@ -16,14 +16,10 @@ struct l3b_session_table_object;
 // Shared-memory object type under which virtual services are registered.
 #define L3B_VIRTUAL_SERVICE_OBJECT_TYPE "l3b_virtual_service"
 
-// Service flag: clamp the TCP MSS option on SYN packets to
-// L3B_FIX_MSS_SIZE, so tunnels over small MTUs do not blackhole flows.
-#define L3B_FLAG_FIX_MSS (1u << 0)
-
-// Service flag: pure L3 balancing — the client's source port stays out of
-// the session identity (zeroed in the key), so all flows of one source
-// address share a single pin; classification uses the full port range.
+// Portless services share a pin within one transport and address pair.
 #define L3B_FLAG_PURE_L3 (1u << 1)
+#define L3B_FLAG_UDP_OPS (1u << 2)
+#define L3B_FLAG_GRE (1u << 3)
 
 // DSCP marking modes for the outer tunnel header, after the
 // first-generation encoding: never (inherit the inner DSCP), only_default
@@ -31,10 +27,6 @@ struct l3b_session_table_object;
 #define L3B_DSCP_MARK_NEVER (0u)
 #define L3B_DSCP_MARK (1u)
 #define L3B_DSCP_MARK_ALWAYS (2u)
-
-// The MSS SYN packets are clamped down to; matches the first-generation
-// balancer's value.
-#define L3B_FIX_MSS_SIZE 1220
 
 /*
  * Session lifetime policy in milliseconds, with the defaults already
@@ -51,9 +43,7 @@ struct l3b_session_timeouts {
 	uint32_t other;
 };
 
-// Scheduler flag: derive the ring slot from the module link's per-worker
-// packet counter (one-packet scheduling) instead of the packet hash; the
-// scheduler masks then select counter bits.
+// Select by the worker's WRR cursor for this VS instead of the packet hash.
 #define L3B_SCHEDULER_COUNTER (1u << 0)
 
 enum real_state {
@@ -61,21 +51,23 @@ enum real_state {
 	real_state_enabled = 1,
 };
 
-/*
- * A single backend (real server) reachable through an IP-in-IP tunnel.
- *
- * The address family of the tunnel is selected by type; source_net and
- * destination_addr carry the matching union member.
- */
+// The VS supplies the same source policy to all reals of one family.
 struct real_server {
 	// Outer tunnel address family (ip_family_ip4 or ip_family_ip6).
 	enum ip_family type;
-	// Source network used to derive the outer source address.
-	struct net source_net;
+	struct net_addr source_addr;
 	// Real server destination address used as the outer destination.
 	struct net_addr destination_addr;
 	// Whether the server is eligible to receive traffic.
 	enum real_state state;
+	uint16_t port;
+	uint8_t port_present;
+	uint8_t source_offset;
+	uint8_t incarnation[32];
+	// Across the array these positions index reals in incarnation order.
+	uint32_t by_incarnation;
+	// Earliest required observation or stream expiry, CLOCK_BOOTTIME ms.
+	uint64_t eligible_until_ms;
 };
 
 /*
@@ -130,8 +122,7 @@ struct l3b_source_classifier_ip6 {
 /*
  * A virtual service exposed to clients.
  *
- * Matched Echo requests bypass source filtering and sessions. Other traffic
- * requires source admission, then uses a live backend pin or hash/link-counter
+ * Transport traffic requires source admission, then uses a live pin or
  * scheduling. Disabled pins permit reselection for UDP and TCP setup traffic.
  * Classifiers remain zeroed without source rules and must not be queried in
  * that state: their relative pointers have no compiled targets yet.
@@ -149,7 +140,7 @@ struct virtual_service {
 	uint32_t scheduler_index_mask;
 	// Scheduling mode bits; see L3B_SCHEDULER_COUNTER.
 	uint32_t scheduler_flags;
-	// Service behavior flags; see L3B_FLAG_FIX_MSS.
+	// Session lookup and persistence flags.
 	uint32_t flags;
 	// Session lifetime policy; zero fields fall back to the defaults.
 	struct l3b_session_timeouts session_timeouts;
@@ -157,18 +148,9 @@ struct virtual_service {
 	// zero inherits the inner DSCP unchanged.
 	uint32_t dscp_flags;
 
-	// All object-scoped counters must be registered before service creation
-	// succeeds.
-	//
-	// Counters track incoming packets, filter rejections, ring selection
-	// failures, disabled backend encounters, and successful ICMP echo
-	// replies.
+	// Forwarding outcomes follow the incoming pair in registration order.
 	uint64_t counter_incoming;
-	uint64_t counter_filter_rejected;
-	uint64_t counter_ring_empty;
-	uint64_t counter_real_disabled;
-	uint64_t counter_icmp_replied;
-	// Per-real throughput counter id per real server entry, a relative
+	// First id of each real's contiguous counter group, a relative
 	// pointer into object shared memory (NULL without real servers).
 	uint64_t *real_counter_ids;
 
@@ -190,7 +172,28 @@ struct virtual_service {
  * the service by name through cp_module_link_object and resolve it to the
  * embedded struct at execution-context build time.
  */
+struct l3b_sample {
+	// High bits identify the attempt. Low bits encode its state.
+	uint64_t ticket;
+	uint64_t generation;
+	uint64_t started_ms;
+	uint64_t completed_ms;
+	uint64_t *counts;
+	struct l3s_key *seen;
+	uint64_t capacity;
+	uint32_t valid;
+};
+
 struct l3b_virtual_service_object {
 	struct cp_object cp_object;
 	struct virtual_service virtual_service;
+	// The version and its canonical export share the generation lifetime.
+	uint8_t incarnation[32];
+	uint8_t mutation_token[32];
+	uint64_t export_size;
+	uint8_t *accepted_export;
+	struct l3b_sample *samples;
+	uint16_t sample_count;
+	// Non-owning recovery link. The session table owns both layers.
+	struct fwmap *growth_front;
 };

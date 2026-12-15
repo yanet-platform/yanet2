@@ -28,6 +28,7 @@
 #include "common/test_assert.h"
 
 #include "lib/controlplane/agent/agent.h"
+#include "lib/controlplane/config/cp_counter.h"
 #include "lib/controlplane/config/econtext.h"
 #include "lib/controlplane/config/zone.h"
 #include "lib/controlplane/tests/bare_device.h"
@@ -480,6 +481,23 @@ run_prepare_hook_invoked_per_ectx_test(struct prepare_test_env *env) {
 	TEST_ASSERT_NOT_NULL(
 		hook_b_ectx, "module context of 'hook-b' must exist"
 	);
+	struct cp_config_counter_storage_registry *registered =
+		ADDR_OF(&ectx->counter_storage_registry);
+	struct cp_counter_storage *items = ADDR_OF(&registered->items);
+	unsigned matched = 0;
+	for (size_t idx = 0; idx < registered->count; ++idx) {
+		struct module_ectx *view =
+			ADDR_OF(&items[idx].position_context);
+		if (view == hook_a_ectx || view == hook_b_ectx) {
+			TEST_ASSERT(
+				ADDR_OF(&view->counter_storage) ==
+					ADDR_OF(&items[idx].storage),
+				"module context and registry disagree"
+			);
+			matched |= view == hook_a_ectx ? 1u : 2u;
+		}
+	}
+	TEST_ASSERT_EQUAL(matched, 3u, "missing module context link");
 
 	TEST_ASSERT_EQUAL(
 		prepare_test_call_count,

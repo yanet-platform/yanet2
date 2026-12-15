@@ -236,7 +236,7 @@ func Test_NewConfig_RefusesBeforeAllocating(t *testing.T) {
 		now    uint64
 		err    error
 	}{
-		{name: "module name filling its field", module: strings.Repeat("p", 80), err: cpconfig.ErrInvalidName},
+		{name: "module name filling its field", module: strings.Repeat("p", 256), err: cpconfig.ErrInvalidName},
 		{name: "ring name with a NUL", module: "capture", change: func(config *pdumpshm.Config) { config.Ring = "ring\x00tail" }, err: cpconfig.ErrInvalidName},
 		{name: "no ring", module: "capture", change: func(config *pdumpshm.Config) { config.Ring = "" }, err: pdumpshm.ErrInvalidConfig},
 		{name: "unknown mode", module: "capture", change: func(config *pdumpshm.Config) { config.Mode = 4 }, err: pdumpshm.ErrInvalidConfig},

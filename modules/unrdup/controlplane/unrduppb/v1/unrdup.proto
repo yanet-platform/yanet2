@@ -35,13 +35,26 @@ enum Protocol {
 message Endpoint {
   uint32 port = 1;
   Protocol protocol = 2;
+  bytes vs_incarnation = 3;
+}
+
+// An explicit empty list is different from an unknown membership.
+message AddressList {
+  repeated common.commonpb.v1.IPAddress members = 1;
 }
 
 // An error is redistributed only when its flow names one of the endpoints.
 message Service {
   common.commonpb.v1.IPAddress vip = 1;
-  repeated common.commonpb.v1.IPAddress peers = 2;
+  reserved 2;
   repeated Endpoint endpoints = 3;
+  bytes incarnation = 4;
+  bytes module_incarnation = 5;
+  string ingress = 6;
+  AddressList peers = 7;
+  AddressList locals = 8;
+  uint32 fanout_rate = 9;
+  uint32 fanout_burst = 10;
 }
 
 // A peer's family selects its source, so each family in use needs one.
@@ -62,17 +75,53 @@ message ShowConfigRequest { string name = 1; }
 message ShowConfigResponse {
   string name = 1;
   Config config = 2;
+  bytes revision = 3;
+  Observation observed = 4;
+}
+
+message Observation {
+  uint64 generation = 1;
+  bool adopted = 2;
+  repeated Budget budgets = 3;
+  repeated Counter counters = 4;
+}
+
+message Budget {
+  bytes incarnation = 1;
+  bool available = 2;
+  bool fanout_ready = 3;
+  optional uint64 credit_milli = 4;
+  optional uint64 last_ms = 5;
+}
+
+// One position and worker, with the original counter cell order.
+message Counter {
+  string device = 1;
+  string pipeline = 2;
+  string function = 3;
+  string chain = 4;
+  uint64 worker = 5;
+  string name = 6;
+  repeated uint64 values = 7;
 }
 
 message UpdateConfigRequest {
   string name = 1;
   Config config = 2;
+  // Empty only for first creation. Replacements must match ShowConfig.
+  bytes expected_revision = 3;
+  // Only permanent retirement may discard the balance of a removed service.
+  repeated bytes retire = 4;
 }
 
-message UpdateConfigResponse {}
+message UpdateConfigResponse { bytes revision = 1; }
 
 // DeleteConfigRequest names the config to delete.
-message DeleteConfigRequest { string name = 1; }
+message DeleteConfigRequest {
+  string name = 1;
+  bytes expected_revision = 2;
+  repeated bytes retire = 3;
+}
 
 // DeleteConfigResponse is the response to a DeleteConfig call.
 message DeleteConfigResponse {}

@@ -27,7 +27,7 @@ import (
 	dscppb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscppb/v1"
 	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
 	fwstatepb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
-	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
+	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 	mirrorpb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorpb/v1"
 	nat64pb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64pb/v1"
 	pdumppb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
@@ -207,8 +207,7 @@ var moduleKinds = map[string]moduleKind{
 			return err
 		},
 	},
-	// The load balancer returns neither its module configs nor the filters
-	// of its services; what it does return is too little to replay.
+	// Replaying a module alone cannot restore its services and live health.
 	"l3b": {
 		Service: l3bpb.L3BService_ServiceDesc.ServiceName,
 		Order:   orderLast,

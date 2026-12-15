@@ -10,7 +10,6 @@ import (
 
 	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
-	"github.com/yanet-platform/xnetip"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
@@ -115,6 +114,11 @@ func createSessionTable(owner *testAgent, name string, workers uint16, size uint
 // createVirtualService builds an unpublished service over a caller-owned
 // table; the service only points at the table, it does not own it.
 func createVirtualService(owner *testAgent, name string, config objectshm.VirtualServiceConfig, table *objectshm.SessionTable) (*testService, error) {
+	// These packet fixtures model valid observations for the entire round.
+	config.RealServers = append([]objectshm.RealServer(nil), config.RealServers...)
+	for idx := range config.RealServers {
+		config.RealServers[idx].EligibleUntilMs = ^uint64(0)
+	}
 	service, err := objectshm.NewVirtualService(owner.Native, name, config, table)
 	if err != nil {
 		return nil, err
@@ -146,7 +150,7 @@ type realInfo struct {
 	Family             objectshm.IPFamily
 	Enabled            bool
 	DestinationAddress netip.Addr
-	SourceNet          xnetip.Network
+	SourceAddress      netip.Addr
 }
 
 // serviceInfo is the scheduling masks and the real servers of a built service.
@@ -166,20 +170,10 @@ func (m *testService) Inspect() (serviceInfo, error) {
 			Enabled: real.State == layout.RealState(layout.L3bRealEnabled),
 		}
 		if real.Type == layout.IpFamily(layout.L3bIp4) {
-			network := (*layout.Net4)(unsafe.Pointer(&real.SourceNet))
-			parsed, err := xnetip.Network4From(netip.AddrFrom4(network.Addr), netip.AddrFrom4(network.Mask))
-			if err != nil {
-				return serviceInfo{}, err
-			}
-			item.SourceNet = xnetip.NetworkFrom4(parsed)
+			item.SourceAddress = netip.AddrFrom4((*layout.Net4Addr)(unsafe.Pointer(&real.SourceAddr)).Bytes)
 			item.DestinationAddress = netip.AddrFrom4((*layout.Net4Addr)(unsafe.Pointer(&real.DestinationAddr)).Bytes)
 		} else {
-			network := (*layout.Net6)(unsafe.Pointer(&real.SourceNet))
-			parsed, err := xnetip.Network6From(netip.AddrFrom16(network.Addr), netip.AddrFrom16(network.Mask))
-			if err != nil {
-				return serviceInfo{}, err
-			}
-			item.SourceNet = xnetip.NetworkFrom6(parsed)
+			item.SourceAddress = netip.AddrFrom16((*layout.Net6Addr)(unsafe.Pointer(&real.SourceAddr)).Bytes)
 			item.DestinationAddress = netip.AddrFrom16((*layout.Net6Addr)(unsafe.Pointer(&real.DestinationAddr)).Bytes)
 		}
 		info.RealServers = append(info.RealServers, item)

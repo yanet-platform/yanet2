@@ -17,8 +17,16 @@ counter_add_packets_bytes(
 	}
 
 	uint64_t *values = counter_handle_get_value(counter);
-	values[0] += packets;
-	values[1] += bytes;
+	__atomic_store_n(
+		&values[0],
+		__atomic_load_n(&values[0], __ATOMIC_RELAXED) + packets,
+		__ATOMIC_RELAXED
+	);
+	__atomic_store_n(
+		&values[1],
+		__atomic_load_n(&values[1], __ATOMIC_RELAXED) + bytes,
+		__ATOMIC_RELAXED
+	);
 }
 
 static inline void
@@ -37,27 +45,47 @@ module_ectx_process(
 	const size_t packets_count = packet_front_input_count(packet_front);
 
 	const uint64_t input_bytes = packet_front_input_bytes(packet_front);
-	counter_add_packets_bytes(
-		module_ectx->rx_counter, packets_count, input_bytes
+	uint64_t sequence =
+		__atomic_load_n(&dp_worker->counter_sequence, __ATOMIC_RELAXED);
+	struct cp_module *module = module_ectx->abs_cp_module;
+	struct counter *rx = counter_registry_get(
+		&module->counter_registry, module->rx_counter_id
 	);
+	bool managed = rx->flags & COUNTER_FLAG_MANAGED_PAIR;
+	if (!managed) {
+		counter_add_packets_bytes(
+			module_ectx->rx_counter, packets_count, input_bytes
+		);
+	}
 
 	module_ectx->handler(dp_worker, module_ectx, packet_front);
 
-	counter_add_packets_bytes(
-		module_ectx->tx_counter,
-		packet_front_output_count(packet_front),
-		packet_front_output_bytes(packet_front)
-	);
-	counter_add_packets_bytes(
-		module_ectx->drop_counter,
-		packet_front_drop_count(packet_front) - drop_count,
-		packet_front_drop_bytes(packet_front) - drop_bytes
-	);
+	if (!managed) {
+		counter_add_packets_bytes(
+			module_ectx->tx_counter,
+			packet_front_output_count(packet_front),
+			packet_front_output_bytes(packet_front)
+		);
+		counter_add_packets_bytes(
+			module_ectx->drop_counter,
+			packet_front_drop_count(packet_front) - drop_count,
+			packet_front_drop_bytes(packet_front) - drop_bytes
+		);
+	}
 	counter_add_packets_bytes(
 		module_ectx->reschedule_counter,
 		packet_front_reschedule_count(packet_front) - reschedule_count,
 		packet_front_reschedule_bytes(packet_front) - reschedule_bytes
 	);
+	// Never wrap a reader's stamp. Exhaustion leaves observations
+	// unavailable.
+	if (managed) {
+		__atomic_store_n(
+			&dp_worker->counter_sequence,
+			sequence < UINT64_MAX - 1 ? sequence + 2 : UINT64_MAX,
+			__ATOMIC_RELEASE
+		);
+	}
 }
 
 static inline void
