@@ -115,10 +115,10 @@ the snapshot.
 
 `verify` captures the gateway again and reports every difference, by
 whole messages: a device, the frames and the rate of a generator, the
-kind and the sizing of a map. An object the registries name takes part
-whether its read succeeded or not, and the rules of a config of
-multipoint labels are compared whatever their order. It exits with 1 when
-there is one.
+kind and the sizing of a map. An object a capture names, by the
+registries or by the listing of its maps and rings, takes part whether
+its read succeeded or not, and the rules of a config of multipoint labels
+are compared whatever their order. It exits with 1 when there is one.
 
 ## Replay without hardware
 
@@ -140,7 +140,9 @@ What stays out is the port itself. The replay follows the dataplane:
 - A device may not bind one pipeline as its input and as its output.
 
 The ports of the harness are the plain devices of the capture; `-devices`
-adds ports, for a capture of fewer ports than a scenario needs.
+adds ports, for a capture of fewer ports than a scenario needs. An added
+port binds no pipeline and is left out of the comparison with the
+snapshot.
 
 Without a snapshot the tool starts an empty dataplane of the module and
 device types asked for and serves it until interrupted:
@@ -153,7 +155,9 @@ The regular clients and the Rust CLIs then configure it as they configure
 a live one. No packet flows there: a pipeline round runs only when one of
 the two passes below asks for it, so a served dataplane is for configuring
 and for reading a configuration back. `-serve` serves a snapshot the same
-way, beside the two passes.
+way, beside the two passes. The address is bound before the tool creates
+anything, and one that another server holds stops the tool: the tool
+makes its own calls to the address it serves.
 
 ### A capture in capture order
 

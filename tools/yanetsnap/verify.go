@@ -147,9 +147,11 @@ type CompareOptions struct {
 // replayed from, one line per difference; no line means the configuration
 // matches.
 //
-// Every object the registries name takes part, read or not: an object one
-// side does not hold is reported, and so is one whose read failed, since
-// nothing then vouches for what it holds. With messages on, each object is
+// Every object a capture names takes part, read or not: the registries
+// name the configs, the functions, the pipelines and the devices, and the
+// listing of the maps and of the rings names them. An object one side does
+// not hold is reported, and so is one whose read failed, since nothing
+// then vouches for what it holds. With messages on, each object is
 // compared by what a read returns: a device and a generator by their whole
 // messages, the frames of a generator included, and a map by its kind and
 // its sizing. The rules of a config of multipoint labels are compared
@@ -180,18 +182,9 @@ func Compare(expected, actual *Snapshot, options CompareOptions) []string {
 	compareObjects("device", indexDeviceMessages(expected, both), indexDeviceMessages(actual, both), options, note)
 	compareObjects("frames", indexFrames(expected, both), indexFrames(actual, both), options, note)
 
-	compareAttributes("fwstate map", describeMaps(expected, options.Messages), describeMaps(actual, options.Messages), note)
-
-	expectedRings, actualRings := map[string]string{}, map[string]string{}
-	for _, captured := range expected.Rings {
-		expectedRings[captured.GetName()] = fmt.Sprintf("%d/%d", captured.GetCapacity(), captured.GetPublishBatch())
-	}
-	for _, captured := range actual.Rings {
-		actualRings[captured.GetName()] = fmt.Sprintf("%d/%d", captured.GetCapacity(), captured.GetPublishBatch())
-	}
-	compareAttributes("ring", expectedRings, actualRings, note)
-
-	compareAttributes("device", indexDevices(expected), indexDevices(actual), note)
+	compareRead("fwstate map", indexMaps(expected, options.Messages), indexMaps(actual, options.Messages), note)
+	compareRead("ring", indexRings(expected), indexRings(actual), note)
+	compareRead("device", indexDevices(expected), indexDevices(actual), note)
 
 	// A class one snapshot could not list says nothing about the objects
 	// of the gateway, on whichever side it is.
@@ -244,24 +237,38 @@ func compareObjects(
 	}
 }
 
-// compareAttributes reports the named objects one side misses and those
+// compareRead reports the named objects one side does not hold and those
 // whose one-line description differs.
-func compareAttributes(
+//
+// The description of an object whose read failed is empty, and the object
+// is reported as unread: nothing then vouches for what the gateway holds
+// under its name. A side that could not list its objects names none of
+// them and says nothing of those the other side holds.
+func compareRead(
 	kind string,
 	expected, actual map[string]string,
 	note func(object, format string, args ...any),
 ) {
 	for _, name := range sortedKeys(expected) {
-		description, ok := actual[name]
+		description, named := actual[name]
 		switch {
-		case !ok:
-			note(kind+" "+name, "%s %s is missing", kind, name)
+		case !named:
+			if actual != nil {
+				note(kind+" "+name, "%s %s is missing", kind, name)
+			}
+		case expected[name] == "":
+			note(kind+" "+name, "%s %s was not captured", kind, name)
+		case description == "":
+			note(kind+" "+name, "%s %s could not be read from the target", kind, name)
 		case description != expected[name]:
 			note(kind+" "+name, "%s %s differs: snapshot %s, target %s", kind, name, expected[name], description)
 		}
 	}
+	if expected == nil {
+		return
+	}
 	for _, name := range sortedKeys(actual) {
-		if _, ok := expected[name]; !ok {
+		if _, named := expected[name]; !named {
 			note(kind+" "+name, "%s %s is not in the snapshot", kind, name)
 		}
 	}
@@ -381,11 +388,16 @@ func indexFrames(snapshot *Snapshot, devices map[string]bool) map[string]proto.M
 	return messages
 }
 
-// describeMaps describes each map by its kind and, with messages on, by
-// the sizing its statistics return, which is what a replay recreates. The
-// worker count and the stash size are not read back and the rest of the
-// statistics change with the traffic.
-func describeMaps(snapshot *Snapshot, sized bool) map[string]string {
+// indexMaps describes each map the capture named by its kind and, with
+// messages on, by the sizing its statistics return, which is what a
+// replay recreates. The worker count and the stash size are not read back
+// and the rest of the statistics change with the traffic. The description
+// is empty where the read failed. Nil when the capture could not list the
+// maps: it then names none, whatever the gateway holds.
+func indexMaps(snapshot *Snapshot, sized bool) map[string]string {
+	if !listed(snapshot, ClassMaps) {
+		return nil
+	}
 	maps := map[string]string{}
 	for _, captured := range snapshot.Maps {
 		description := captured.Kind.String()
@@ -395,7 +407,50 @@ func describeMaps(snapshot *Snapshot, sized bool) map[string]string {
 		}
 		maps[captured.Name] = description
 	}
+	for name := range unread(snapshot, KindMap) {
+		maps[name] = ""
+	}
 	return maps
+}
+
+// indexRings describes each ring the capture named by its capacity and
+// its publish batch. The description is empty where the read failed. Nil
+// when the capture could not list the rings.
+func indexRings(snapshot *Snapshot) map[string]string {
+	if !listed(snapshot, ClassRings) {
+		return nil
+	}
+	rings := map[string]string{}
+	for _, captured := range snapshot.Rings {
+		rings[captured.GetName()] = fmt.Sprintf("%d/%d", captured.GetCapacity(), captured.GetPublishBatch())
+	}
+	for name := range unread(snapshot, KindRing) {
+		rings[name] = ""
+	}
+	return rings
+}
+
+// unread names the objects of a kind whose read the capture missed, as
+// the manifest records them one by one. A listing it missed names no
+// object.
+func unread(snapshot *Snapshot, kind string) map[string]bool {
+	names := map[string]bool{}
+	for _, entry := range snapshot.Manifest.Files {
+		if entry.Kind == kind && entry.Name != "" && entry.Error != "" {
+			names[entry.Name] = true
+		}
+	}
+	return names
+}
+
+// listed reports whether the capture could list a class of objects.
+func listed(snapshot *Snapshot, class string) bool {
+	for _, miss := range snapshot.ListingMisses {
+		if miss.Class == class {
+			return false
+		}
+	}
+	return true
 }
 
 // indexDevices describes every device by its type and pipeline bindings,

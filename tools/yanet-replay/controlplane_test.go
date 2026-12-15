@@ -333,9 +333,34 @@ func newInstance(
 	for _, option := range options {
 		option(m)
 	}
+	listener := bindListener(tb, listen)
 	m.dataplane = startDataplane(tb, plan)
-	m.control = startControlplane(tb, m.dataplane, plan, m.log, listen)
+	m.control = startControlplane(tb, m.dataplane, plan, m.log, listener)
 	return m
+}
+
+// bindListener binds the address an instance is asked to serve, before
+// anything of the instance is created.
+//
+// The replay makes its own calls to the address it serves. A listener the
+// gateway bound on its own, once the first call is on its way, would let
+// them reach the server that holds the address when it is taken. Bound
+// here, the address is the one this instance serves, or nothing is
+// created.
+func bindListener(tb testing.TB, listen string) net.Listener {
+	tb.Helper()
+
+	if listen == "" {
+		return nil
+	}
+	listener, err := net.Listen("tcp", listen)
+	if err != nil {
+		tb.Fatalf("listen on %s: %v", listen, err)
+	}
+	// The gateway closes the listener when it stops; this closes it when
+	// the gateway is never built.
+	tb.Cleanup(func() { _ = listener.Close() })
+	return listener
 }
 
 // startControlplane serves the gateway of the captured modules and
@@ -345,14 +370,14 @@ func newInstance(
 // Every module attaches its own agent under the name it has in production,
 // sized as the plan says. The framework services of the gateway inspect
 // and mutate that same memory, so a replay through this connection runs
-// the code a live control plane runs, short of the network. An address in
-// listen has the gateway serve that address too, for the regular clients.
+// the code a live control plane runs, short of the network. A listener
+// given has the gateway serve it too, for the regular clients.
 func startControlplane(
 	tb testing.TB,
 	dataplane *nativetest.Dataplane,
 	plan harnessPlan,
 	log *zap.Logger,
-	listen string,
+	listener net.Listener,
 ) *controlplane {
 	tb.Helper()
 	memory := dataplane.Instance()
@@ -399,16 +424,18 @@ func startControlplane(
 
 	configuration := gateway.DefaultConfig()
 	endpoint := yanetsnap.Endpoint{WaitForReady: true}
-	if listen == "" {
-		listener := bufconn.Listen(1 << 30)
-		options = append(options, gateway.WithListener(listener))
+	if listener == nil {
+		inMemory := bufconn.Listen(1 << 30)
+		options = append(options, gateway.WithListener(inMemory))
 		endpoint.Target = "passthrough:///in-process"
 		endpoint.Dialer = func(ctx context.Context, _ string) (net.Conn, error) {
-			return listener.DialContext(ctx)
+			return inMemory.DialContext(ctx)
 		}
 	} else {
-		configuration.Server.GRPC = &gateway.ListenerConfig{Endpoint: listen}
-		endpoint.Target = listen
+		options = append(options, gateway.WithListener(listener))
+		// The calls of the replay go to the address bound, not to the name
+		// given: a name may resolve to an address another server holds.
+		endpoint.Target = listener.Addr().String()
 	}
 	served, err := gateway.NewGateway(configuration, options...)
 	if err != nil {

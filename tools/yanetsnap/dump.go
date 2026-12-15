@@ -225,7 +225,7 @@ func Dump(ctx context.Context, connection grpc.ClientConnInterface, writer *Writ
 	case notServed(err, mapTrailer):
 		progress("the gateway serves no fwstate map service")
 	case err != nil:
-		listingMissed(writer, &problems, Entry{Kind: KindMap, Path: "objects/fwstatemap"}, "fwstate maps", err)
+		listingMissed(writer, &problems, Entry{Kind: KindMap, Path: "objects/fwstatemap"}, ClassMaps, err)
 	default:
 		names := append([]string{}, maps.GetMaps()...)
 		sort.Strings(names)
@@ -255,7 +255,7 @@ func Dump(ctx context.Context, connection grpc.ClientConnInterface, writer *Writ
 	case notServed(err, ringTrailer):
 		progress("the gateway serves no ring service")
 	case err != nil:
-		listingMissed(writer, &problems, Entry{Kind: KindRing, Path: "objects/ring"}, "rings", err)
+		listingMissed(writer, &problems, Entry{Kind: KindRing, Path: "objects/ring"}, ClassRings, err)
 	default:
 		for _, info := range rings.GetRings() {
 			name := info.GetName()
