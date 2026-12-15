@@ -67,8 +67,3 @@ func buildSweep(config *SweepModule, states []string) error {
 	}
 	return nil
 }
-
-// ReleaseResources frees the array of links, not the objects they name.
-func (m *SweepModule) ReleaseResources() {
-	freeSlice(&m.Header.Entity.MemoryContext, &m.Body.States)
-}

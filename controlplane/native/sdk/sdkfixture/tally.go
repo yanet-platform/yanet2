@@ -112,8 +112,3 @@ func buildLanes(module *layout.CpModule, field *TaggedCountersTraffic, withLanes
 	}
 	return nil
 }
-
-// ReleaseResources frees the per-worker slots.
-func (m *TallyModule) ReleaseResources() {
-	sdk.FreeSlots(&m.Header.Entity.MemoryContext, &m.Body.Seen)
-}

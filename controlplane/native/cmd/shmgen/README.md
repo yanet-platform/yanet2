@@ -102,8 +102,8 @@ reading an instance. `ModuleHeader` or `ObjectHeader` returns the native
 address. `ConfigBody` returns the in-place body. Pass `-tag TAG` to give
 both generated files the same build tag.
 
-For a producer, implement `ReleaseResources` on the root to release its
-children. The optional `,Handle` declares a local SDK owner alias and
+For a producer, generate or implement `ReleaseResources` on the root to
+release its children. The optional `,Handle` declares a local SDK owner alias and
 requires this method. For a lookup-only package, omit the alias, for
 example `-module module_type=MyModuleRoot`. No cleanup method is needed.
 
@@ -136,6 +136,51 @@ The generator runs on the build host and does not execute the target ELF.
 The shipping plugin needs no new exports, runtime calls or debuginfo.
 The layout target imports the real types, including their private fields;
 it reproduces none of their member lists.
+
+## Generated release
+
+Add `-release FIELD` for each registration that uses standard ownership.
+For example:
+
+```sh
+-object state_type=StateObject,StateHandle \
+-release state_type \
+-suffix state_type=Capacity,plain
+```
+
+The generated method releases children in reverse layout order, then the
+Go extension. The SDK owner still controls retirement, header and root
+storage. Keep the builder handwritten. Install each descriptor as soon
+as it owns storage and leave unbuilt fields zeroed. Never store ownership
+in an ordinary integer.
+
+Inline records and fixed arrays can contain worker slots, regions,
+chunks and `ShmBox<[T]>` with flat elements. The slice element size
+must be nonzero. These allocations must use
+the root's memory context and the exact stored geometry. Elements must
+own nothing, including in inactive enum variants. A slice of object links
+owns the array, not the linked objects. Use manual cleanup for single
+boxes, nested allocations, raw pointers and custom allocation order.
+
+An external view does not imply a release policy. To delegate an entire
+external descriptor, pair its view with an exact Rust type and a Go binder:
+
+```sh
+-extern github.com/yanet-platform/yanet2/controlplane/native/layout:yanet_sys::classify::Joint=ValueTable \
+-bind github.com/yanet-platform/yanet2/controlplane/native/classify:yanet_sys::classify::Joint=BindJoint
+```
+
+The binder takes the address of the field and returns a value with
+`Release(*layout.MemoryContext)` and no results. It must handle both
+an empty descriptor and a partial build. Its fields are not traversed.
+Unmatched or duplicate bindings are errors.
+
+With `-release`, every `-suffix` needs a mode. Use `,plain` for local
+records and arrays of plain values, or `,release` to supply
+`func (*Metadata) Release(*layout.MemoryContext)`. Never use a value
+receiver: a copy changes the base of every relative pointer. Run the
+generated tests to check nested plain fields and receiver safety.
+Without `-release`, omit the mode and handle any extension manually.
 
 ## Plugin-only features
 

@@ -72,8 +72,15 @@ func main() {
 			func(value string) error { return addBinding(bindings, kind, value) },
 		)
 	}
-	flag.Func("suffix", "FIELD=GoType control-plane extension of a module or object registration; repeatable",
+	flag.Func("suffix", "FIELD=GoType[,plain|release] control-plane extension of a module or object registration; repeatable",
 		func(value string) error { return addSuffix(bindings, value) },
+	)
+	flag.Func("release", "FIELD generate resource cleanup for this Rust registration; repeatable",
+		func(value string) error { return addRelease(bindings, value) },
+	)
+	binders := map[string]externView{}
+	flag.Func("bind", "PACKAGE:RUST_TYPE=BindFunc release one concrete external descriptor; repeatable",
+		func(value string) error { return addBinder(binders, value) },
 	)
 	externs := map[string]externView{}
 	flag.Func("extern", "PACKAGE:TYPE[=NAME],... types whose views that package declares as NAME; repeatable",
@@ -86,7 +93,8 @@ func main() {
 	if *binary == "" || *output == "" || (flag.NArg() == 0 && *constants == "") {
 		fmt.Fprintln(os.Stderr, "usage: shmgen -binary FILE -out FILE [-test FILE -import PATH] "+
 			"[-language c|rust] [-local STRUCT.FIELD,...] [-relative STRUCT.FIELD,...] [-extern PACKAGE:STRUCT,...] "+
-			"[-constants ENUM,...] [-module FIELD=Root[,Handle]] [-object FIELD=Root[,Handle]] [-suffix FIELD=GoType] [-tag TAG] [STRUCT...]",
+			"[-constants ENUM,...] [-module FIELD=Root[,Handle]] [-object FIELD=Root[,Handle]] [-suffix FIELD=GoType[,plain|release]] "+
+			"[-release FIELD] [-bind PACKAGE:RUST_TYPE=BindFunc] [-tag TAG] [STRUCT...]",
 		)
 		os.Exit(2)
 	}
@@ -101,6 +109,7 @@ func main() {
 		Relatives:   map[string]bool{},
 		Externs:     externs,
 		Bindings:    bindings,
+		Binders:     binders,
 		Tag:         *tag,
 	}
 	for local := range strings.SplitSeq(*locals, ",") {
@@ -143,6 +152,7 @@ type options struct {
 	Constants []string
 	// Bindings maps fields of Rust constants statics to nominal Go roots.
 	Bindings map[string]bindingRequest
+	Binders  map[string]externView
 	Tag      string
 	// Externs maps each type another package has a view of to that view.
 	Externs map[string]externView
@@ -150,6 +160,8 @@ type options struct {
 
 type bindingRequest struct {
 	Kind, Root, Handle, Suffix string
+	Release                    bool
+	SuffixMode                 string
 }
 
 func addBinding(bindings map[string]bindingRequest, kind, value string) error {
@@ -167,13 +179,36 @@ func addBinding(bindings map[string]bindingRequest, kind, value string) error {
 
 // The suffix can precede its registration on the command line.
 func addSuffix(bindings map[string]bindingRequest, value string) error {
-	field, name, ok := strings.Cut(value, "=")
+	field, suffix, ok := strings.Cut(value, "=")
+	name, mode, explicit := strings.Cut(suffix, ",")
 	binding := bindings[field]
-	if !ok || field == "" || !token.IsIdentifier(name) || name == "_" || binding.Suffix != "" {
-		return fmt.Errorf("%w: expected a unique -suffix FIELD=GoType, got %q", errInvalidRootName, value)
+	if !ok || field == "" || !token.IsIdentifier(name) || name == "_" || binding.Suffix != "" ||
+		explicit && mode != "plain" && mode != "release" {
+		return fmt.Errorf("%w: expected a unique -suffix FIELD=GoType[,plain|release], got %q", errInvalidRootName, value)
 	}
-	binding.Suffix = name
+	binding.Suffix, binding.SuffixMode = name, mode
 	bindings[field] = binding
+	return nil
+}
+
+func addRelease(bindings map[string]bindingRequest, field string) error {
+	binding := bindings[field]
+	if field == "" || binding.Release {
+		return fmt.Errorf("%w: expected a unique -release FIELD, got %q", errInvalidRootName, field)
+	}
+	binding.Release = true
+	bindings[field] = binding
+	return nil
+}
+
+// Unlike an external view, a binder applies only to one concrete type.
+func addBinder(binders map[string]externView, value string) error {
+	path, entry, _ := strings.Cut(value, ":")
+	identity, name, _ := cutTopLevel(entry, '=')
+	if path == "" || identity == "" || !token.IsIdentifier(name) || !token.IsExported(name) || binders[identity].Name != "" {
+		return fmt.Errorf("%w: expected a unique -bind PACKAGE:RUST_TYPE=BindFunc, got %q", errExternalPackage, value)
+	}
+	binders[identity] = externView{Package: path, Name: name}
 	return nil
 }
 
@@ -274,8 +309,8 @@ func packageNames(packageName, importPath string, externs map[string]string) (ma
 			return nil, fmt.Errorf("%w: %s is the generated package", errExternalPackage, path)
 		}
 		name := path[strings.LastIndexByte(path, '/')+1:]
-		if !token.IsIdentifier(name) {
-			return nil, fmt.Errorf("%w: %s ends in no Go name", errExternalPackage, path)
+		if !token.IsIdentifier(name) || name == "_" || name == "init" {
+			return nil, fmt.Errorf("%w: %s has no usable Go import name", errExternalPackage, path)
 		}
 		if types.Universe.Lookup(name) != nil {
 			return nil, fmt.Errorf("%w: %s takes the predeclared name %s", errExternalPackage, path, name)
@@ -303,11 +338,17 @@ func run(options options, roots []string) error {
 		return fmt.Errorf("-test needs -import")
 	}
 	for field, binding := range options.Bindings {
+		if binding.Release && binding.Root == "" {
+			return fmt.Errorf("%w: -release %s needs a registration", errInvalidRootName, field)
+		}
 		if binding.Suffix == "" {
 			continue
 		}
 		if binding.Root == "" || testOutput == "" {
 			return fmt.Errorf("%w: -suffix %s needs a registration and -test", errInvalidRootName, field)
+		}
+		if binding.Release != (binding.SuffixMode != "") {
+			return fmt.Errorf("%w: -suffix %s needs a plain or release mode exactly when using -release", errInvalidRootName, field)
 		}
 	}
 	file, err := elf.Open(binary)
@@ -341,8 +382,8 @@ func run(options options, roots []string) error {
 	var input frontend
 	switch options.Language {
 	case "", "c":
-		if len(options.Bindings) != 0 {
-			return fmt.Errorf("-module and -object require -language rust")
+		if len(options.Bindings) != 0 || len(options.Binders) != 0 {
+			return fmt.Errorf("-module, -object, -release and -bind require -language rust")
 		}
 		input, err = newCFrontend(data, file.ByteOrder, options)
 	case "rust":
@@ -357,6 +398,7 @@ func run(options options, roots []string) error {
 	if err != nil {
 		return err
 	}
+	schema.Binders = options.Binders
 	emitter, err := newGoEmitter(schema, packageName, importPath)
 	if err != nil {
 		return err

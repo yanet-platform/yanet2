@@ -45,6 +45,21 @@ func (m *Stage) Join(right *Stage, table *layout.ValueTable, context *layout.Mem
 	return joiner.Stage(ruleGroups), nil
 }
 
+// Joint borrows a join table at its final shared-memory address.
+type Joint struct {
+	table *layout.ValueTable
+}
+
+// BindJoint delegates cleanup of a join, including its child context.
+func BindJoint(table *layout.ValueTable) Joint {
+	return Joint{table: table}
+}
+
+// Release uses the table's own context rather than its parent's.
+func (m Joint) Release(_ *layout.MemoryContext) {
+	FreeJoin(m.table)
+}
+
 // FreeJoin releases the value table a join wrote and zeroes it, as
 // value_table_free does; it is safe on a zeroed table.
 func FreeJoin(table *layout.ValueTable) {

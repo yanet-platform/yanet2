@@ -415,7 +415,7 @@ func (m *AssignModule) ReleaseResources() {
 		classify.FreeDecode(&node.Map)
 		freeTransport(context, &node.Input)
 	})
-	freeSlice(context, &body.Actions)
+	sdk.FreeSlice(context, &body.Actions)
 }
 
 // freeFamily frees a family's classifier the box holds.
@@ -440,7 +440,7 @@ func freeTransport(context *layout.MemoryContext, box *shm.Box[transport]) {
 
 // freeJoin frees a joint's table, then its right input and its left one.
 func freeJoin[L, R any](context *layout.MemoryContext, node joint[L, R], freeLeft func(*L), freeRight func(*R)) {
-	classify.FreeJoin(node.Table)
+	classify.BindJoint(node.Table).Release(context)
 	freeBox(context, node.Right, freeRight)
 	freeBox(context, node.Left, freeLeft)
 }

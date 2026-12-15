@@ -97,11 +97,24 @@ func newGoEmitter(graph *typeGraph, packageName, importPath string) (*goEmitter,
 		}
 	}
 	externs := map[string]string{}
+	release := releaseEmitter{Binders: graph.Binders, Imports: externs, Used: map[string]bool{}}
 	for _, typ := range graph.Roots {
 		if root, ok := typ.(*recordType); ok && root.Registration != nil {
 			if err := m.emitRegistration(root, externs); err != nil {
 				return nil, err
 			}
+			if root.Registration.Release {
+				method, err := release.Method(m.names[root], root)
+				if err != nil {
+					return nil, err
+				}
+				m.methods = append(m.methods, method)
+			}
+		}
+	}
+	for _, identity := range sortedKeys(graph.Binders) {
+		if !release.Used[identity] {
+			return nil, fmt.Errorf("%w: unused -bind for %s", errExternalUnreached, identity)
 		}
 	}
 	for key, external := range m.externals {
@@ -112,6 +125,12 @@ func newGoEmitter(graph *typeGraph, packageName, importPath string) (*goEmitter,
 		return nil, err
 	}
 	m.packages = packages
+	for _, binder := range graph.Binders {
+		name := packages[binder.Package]
+		if m.views[name] != nil || m.constantNames[name] {
+			return nil, fmt.Errorf("%w: binder package %s takes the generated name %s", errExternalPackage, binder.Package, name)
+		}
+	}
 	if m.usesAtomic {
 		for path, name := range packages {
 			if name == "atomic" {
@@ -426,6 +445,10 @@ func (m *goEmitter) emitRegistration(root *recordType, imports map[string]string
 	return nil
 }
 
+func packedField(record *recordType, field storageField) bool {
+	return field.Offset%goAlignment(field.Type) != 0 || record.Alignment > 0 && goAlignment(field.Type) > goAlignment(record)
+}
+
 // emitRecord renders a structure's view and the checks of its size and
 // offsets.
 //
@@ -508,7 +531,7 @@ func (m *goEmitter) emitRecord(name string, typ *recordType) error {
 		if field.Comment != "" {
 			comment = " // " + field.Comment
 		}
-		if field.Offset%goAlignment(field.Type) != 0 || (typ.Alignment > 0 && goAlignment(field.Type) > goAlignment(typ)) {
+		if packedField(typ, field) {
 			fmt.Fprintf(&body, "\t%s [%d]byte // packed %s %s\n", fieldName, size, field.Name, expression)
 		} else {
 			fmt.Fprintf(&body, "\t%s %s%s\n", fieldName, expression, comment)
@@ -636,28 +659,46 @@ func (m *goEmitter) renderSuffixTest(out *bytes.Buffer) {
 	out.WriteString(`// Test_Layout_PortableSuffix verifies that control-plane extensions
 // contain no fields of process-local types.
 func Test_Layout_PortableSuffix(t *testing.T) {
-	var check func(string, reflect.Type)
-	check = func(path string, typ reflect.Type) {
+	var check func(string, reflect.Type, string)
+	check = func(path string, typ reflect.Type, plainPackage string) {
+		if pkg := typ.PkgPath(); plainPackage != "" && pkg != "" && pkg != plainPackage {
+			t.Errorf("%s: external type %s in plain suffix", path, typ)
+			return
+		}
 		switch typ.Kind() {
 		case reflect.Struct:
 			for field := range typ.Fields() {
-				check(path+"."+field.Name, field.Type)
+				check(path+"."+field.Name, field.Type, plainPackage)
 			}
 		case reflect.Array:
-			check(path+"[]", typ.Elem())
+			check(path+"[]", typ.Elem(), plainPackage)
 		case reflect.Pointer, reflect.UnsafePointer, reflect.Uintptr, reflect.String,
 			reflect.Slice, reflect.Map, reflect.Chan, reflect.Func, reflect.Interface:
 			t.Errorf("%s: process-local type %s", path, typ)
 		}
 	}
-	for _, root := range []reflect.Type{
+	for _, extension := range []struct {
+		root reflect.Type
+		mode string
+	}{
 `)
 	for _, root := range m.extendedRoots {
-		fmt.Fprintf(out, "\t\treflect.TypeFor[layout.%s](),\n", m.names[root])
+		fmt.Fprintf(out, "\t\t{reflect.TypeFor[layout.%s](), %q},\n", m.names[root], root.Registration.SuffixMode)
 	}
 	out.WriteString(`	} {
-		field, _ := root.FieldByName("Suffix")
-		check(root.Name()+".Suffix", field.Type)
+		field, _ := extension.root.FieldByName("Suffix")
+		path := extension.root.Name()+".Suffix"
+		var plainPackage string
+		switch extension.mode {
+		case "plain":
+			plainPackage = extension.root.PkgPath()
+		case "release":
+			// A pointer's method set also includes methods that copy the value.
+			if _, ok := field.Type.MethodByName("Release"); ok {
+				t.Errorf("%s.Release must not copy its receiver", path)
+			}
+		}
+		check(path, field.Type, plainPackage)
 	}
 }
 

@@ -122,7 +122,7 @@ func (m *FibModule) ReleaseResources() {
 	body := &m.Body
 	freeLpm(&body.LpmV6)
 	freeLpm(&body.LpmV4)
-	freeSlice(context, &body.Routes)
-	freeSlice(context, &body.RouteLists)
-	freeSlice(context, &body.RouteIndexes)
+	sdk.FreeSlice(context, &body.Routes)
+	sdk.FreeSlice(context, &body.RouteLists)
+	sdk.FreeSlice(context, &body.RouteIndexes)
 }

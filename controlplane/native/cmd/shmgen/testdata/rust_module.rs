@@ -142,6 +142,17 @@ pub mod layout {
     struct Linked {
         state: ObjectLink<Second>,
     }
+    #[repr(C)]
+    struct Table<T>(T);
+    #[repr(C)]
+    struct Resources {
+        tables: [[Table<u64>; 2]; 1],
+        other: [Table<i64>; 2],
+    }
+    static RESOURCES: Pair<State<First, Resources>, State<Second, Resources>> = Pair {
+        left_type: object("first"),
+        right_type: object("right"),
+    };
     static OBJECTS: Pair<State<First>, State<Second>> = Pair {
         left_type: object("first"),
         right_type: object("right"),
@@ -180,7 +191,7 @@ pub mod layout {
     pub extern "C" fn retain() {
         core::hint::black_box((&GOOD, &DUPLICATE, &ONE, &BARE, &WRONG, &INVALID, &UNKNOWN));
         core::hint::black_box((&OBJECTS, &REPEATED, &CLASH, &WRONG_KIND, &WRONG_ROOT, &UNBOUND));
-        core::hint::black_box((&DIRECT, &LEFT, &PADDED));
+        core::hint::black_box((&DIRECT, &LEFT, &PADDED, &RESOURCES));
     }
 }
 
