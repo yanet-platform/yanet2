@@ -32,10 +32,17 @@ import (
 
 type recordingManifestRuntime struct {
 	lab.ManifestRuntime
-	captureTimeout time.Duration
-	captureCalls   int
-	commandCalls   int
-	commandTimeout time.Duration
+	restoreSnapshot string
+	restoreError    error
+	captureTimeout  time.Duration
+	captureCalls    int
+	commandCalls    int
+	commandTimeout  time.Duration
+}
+
+func (m *recordingManifestRuntime) RestoreClean(snapshot string) error {
+	m.restoreSnapshot = snapshot
+	return m.restoreError
 }
 
 func (m *recordingManifestRuntime) SendPacketAndCaptureAllUnfiltered(
@@ -597,6 +604,39 @@ func TestRequestTimeoutMatchesActionBudget(t *testing.T) {
 	assert.Equal(t, supervisorExecTimeout+30*time.Second, requestTimeout("exec"))
 	assert.Equal(t, supervisorResetTimeout+30*time.Second, requestTimeout("reset"))
 	assert.Equal(t, supervisorShutdownTimeout, requestTimeout("down"))
+}
+
+// Test_DeadlineManifestRuntime_RestoresGuestShell verifies that shell access
+// is prepared after snapshot rollback, and that either failure stops boot.
+func Test_DeadlineManifestRuntime_RestoresGuestShell(t *testing.T) {
+	snapshotFailure := errors.New("snapshot unavailable")
+	shellFailure := errors.New("SSH setup failed")
+	for _, tc := range []struct {
+		name          string
+		restoreError  error
+		shellError    error
+		wantError     error
+		wantShellCall bool
+	}{
+		{name: "successful rollback reinstalls guest access", wantShellCall: true},
+		{name: "failed rollback does not touch guest access", restoreError: snapshotFailure, wantError: snapshotFailure},
+		{name: "failed guest access is reported", shellError: shellFailure, wantError: shellFailure, wantShellCall: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recordingRuntime := &recordingManifestRuntime{restoreError: tc.restoreError}
+			shellCalled := false
+			runtime := &deadlineManifestRuntime{
+				ManifestRuntime: recordingRuntime,
+				restoreGuestShell: func() error {
+					require.Equal(t, "preyanet", recordingRuntime.restoreSnapshot)
+					shellCalled = true
+					return tc.shellError
+				},
+			}
+			require.ErrorIs(t, runtime.RestoreClean("preyanet"), tc.wantError)
+			require.Equal(t, tc.wantShellCall, shellCalled)
+		})
+	}
 }
 
 // Test_DeadlineManifestRuntime_LongCaptureUsesRemainingBudget verifies that a
@@ -1385,6 +1425,8 @@ func TestValidatePublicFile(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, []byte("public"), 0o644))
 	require.NoError(t, validatePublicFile(path))
 	require.NoError(t, os.Chmod(path, 0o600))
+	require.NoError(t, validatePublicFile(path))
+	require.NoError(t, os.Chmod(path, 0o666))
 	require.Error(t, validatePublicFile(path))
 }
 
@@ -1468,7 +1510,7 @@ func Test_EnsureSSHKey_InvalidGeneratedPairIsRemoved(t *testing.T) {
 		publicMode  string
 	}{
 		{name: "invalid private mode", privateMode: "644", publicMode: "644"},
-		{name: "invalid public mode", privateMode: "600", publicMode: "600"},
+		{name: "invalid public mode", privateMode: "600", publicMode: "666"},
 	}
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {

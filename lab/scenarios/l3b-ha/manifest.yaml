@@ -1,0 +1,53 @@
+$schema: ../../yanet2-lab.schema.json
+version: 1
+name: l3b-ha
+description: Exercise manual dual-stack BIRD withdrawal and recovery with continuous HTTP through L3B.
+boot:
+  dataplane: dataplane.yaml
+  controlplane: controlplane.yaml
+  controlplane_filter: boot.sh
+files:
+  - {source: setup.sh, destination: /tmp/yanet/l3b-ha/setup.sh}
+  - {source: real.py, destination: /tmp/yanet/l3b-demo/real.py}
+  - {source: smoke.sh, destination: /tmp/yanet/l3b-ha/smoke.sh}
+  - {source: show.sh, destination: /tmp/yanet/l3b-ha/show.sh}
+  - {source: real.sh, destination: /tmp/yanet/l3b-ha/real.sh}
+  - {source: export.sh, destination: /tmp/yanet/l3b-ha/export.sh}
+  - {source: monitor.py, destination: /tmp/yanet/l3b-ha/monitor.py}
+  - {source: bird.conf, destination: /tmp/yanet/l3b-ha/bird.conf}
+  - {source: peer.conf, destination: /tmp/yanet/l3b-ha/peer.conf}
+steps:
+  - name: start-real-servers
+    argv: [bash, /tmp/yanet/l3b-ha/setup.sh]
+    timeout: 5m
+  - name: publish-vips
+    argv: [python3, /tmp/yanet/l3b-demo/demo.py, publish]
+    timeout: 2m
+  - name: enable-reals
+    argv:
+      - bash
+      - -ec
+      - |
+        for vs in l3b-demo l3b-demo-v6-hash l3b-demo-v6-wrr; do
+            for ip in 192.0.2.{11..15}; do
+                python3 /tmp/yanet/l3b-demo/demo.py enable "$vs" "$ip"
+            done
+        done
+    timeout: 2m
+  - name: configure-routes
+    argv: [/tmp/yanet/cli/yanet-cli-route, fib, update, --name, l3b-demo, /tmp/yanet/l3b-demo/routes.yaml]
+  - name: client-function
+    argv: [/tmp/yanet/cli/yanet-cli-function, update, --name=l3b-client, --chains, 'default:1=l3b:l3b-demo,route:l3b-demo']
+  - name: return-function
+    argv: [/tmp/yanet/cli/yanet-cli-function, update, --name=l3b-return, --chains, 'default:1=route:l3b-demo']
+  - name: client-pipeline
+    argv: [/tmp/yanet/cli/yanet-cli-pipeline, update, --name=l3b-client, --functions, l3b-client]
+  - name: return-pipeline
+    argv: [/tmp/yanet/cli/yanet-cli-pipeline, update, --name=l3b-return, --functions, l3b-return]
+  - name: attach-client
+    argv: [/tmp/yanet/cli/yanet-cli-device-plain, update, --name=virtio_user_kni0, --input, 'l3b-client:1', --output, 'dummy:1']
+  - name: attach-reals
+    argv: [/tmp/yanet/cli/yanet-cli-device-plain, update, --name=virtio_user_kni1, --input, 'l3b-return:1', --output, 'dummy:1']
+  - name: verify-requests-through-vip
+    argv: [bash, /tmp/yanet/l3b-ha/smoke.sh]
+    timeout: 6m
