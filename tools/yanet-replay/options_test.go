@@ -17,8 +17,9 @@ var (
 	flagPcap     = flag.String("pcap", "", "capture of Ethernet frames to send through the dataplane")
 	flagIngress  = flag.String("ingress", "auto",
 		"port the packets enter on: a device name, or auto for the port the captured workers poll")
-	flagLimit     = flag.Int("limit", 0, "send only the first N packets of the capture; 0 sends all")
-	flagBurst     = flag.Int("burst", 32, "packets of one pipeline round in the sequential pass")
+	flagLimit = flag.Int("limit", 0, "send only the first N packets of the capture; 0 sends all")
+	flagBurst = flag.Int("burst", 32,
+		"most packets of one port, within a millisecond of the capture, in one pipeline round of the sequential pass")
 	flagPerPacket = flag.Bool("per-packet", false,
 		"run one packet per round and write a verdict per packet")
 	flagOut   = flag.String("out", "", "directory the verdict and counter files go to; unset takes the directory of the capture")
@@ -51,7 +52,8 @@ type replayOptions struct {
 	Ingress string
 	// Limit caps the packets of the capture; 0 sends all.
 	Limit int
-	// Burst is the packets of one pipeline round in the sequential pass.
+	// Burst is the most packets of one port in one pipeline round of the
+	// sequential pass; a round covers a millisecond of the capture at most.
 	Burst int
 	// PerPacket runs one packet per round and writes a verdict per packet.
 	PerPacket bool

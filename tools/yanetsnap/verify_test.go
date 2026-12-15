@@ -1,6 +1,7 @@
 package yanetsnap_test
 
 import (
+	"net/netip"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -10,7 +11,9 @@ import (
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
 	vlanpb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanpb/v1"
+	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	pdumppb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
+	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
 )
@@ -179,6 +182,111 @@ func Test_Compare_ReportsADeviceOneInstanceLacksOnce(t *testing.T) {
 
 	require.Equal(t, []string{"device vlan/vlan100 is missing"}, compare(expected, actual, true))
 	require.Equal(t, []string{"device vlan/vlan100 is not in the snapshot"}, compare(actual, expected, true))
+
+	// A generator goes the same way, its frames included.
+	expected, actual = capturedSnapshot(), capturedSnapshot()
+	actual.Instance.Devices = actual.Instance.Devices[:1]
+	actual.Devices = actual.Devices[:1]
+	actual.Frames = nil
+	require.Equal(t, []string{"device trafgen/tg0 is missing"}, compare(expected, actual, true))
+}
+
+// Test_Compare_NamesWhatTheRegistriesHold verifies that an object the
+// registry of one snapshot names takes part in the comparison whether its
+// read succeeded or not: a config, a function or a pipeline the other
+// snapshot lacks is reported, and so is one nothing vouches for because a
+// read failed.
+func Test_Compare_NamesWhatTheRegistriesHold(t *testing.T) {
+	lacks := func() *yanetsnap.Snapshot { return &yanetsnap.Snapshot{Instance: &ynpb.InstanceInfo{}} }
+	cases := []struct {
+		name   string
+		object string
+		holds  func() *yanetsnap.Snapshot
+		unread func() *yanetsnap.Snapshot
+	}{
+		{
+			name:   "config",
+			object: "config acl/acl0",
+			holds: func() *yanetsnap.Snapshot {
+				return &yanetsnap.Snapshot{
+					Instance: &ynpb.InstanceInfo{CpConfigs: []*ynpb.CPConfigInfo{{Type: "acl", Name: "acl0"}}},
+					Configs:  []yanetsnap.Config{{Type: "acl", Name: "acl0", Response: &aclpb.ShowConfigResponse{}}},
+				}
+			},
+			unread: func() *yanetsnap.Snapshot {
+				return &yanetsnap.Snapshot{
+					Instance: &ynpb.InstanceInfo{CpConfigs: []*ynpb.CPConfigInfo{{Type: "acl", Name: "acl0"}}},
+				}
+			},
+		},
+		{
+			name:   "function",
+			object: "function fn:route",
+			holds: func() *yanetsnap.Snapshot {
+				return &yanetsnap.Snapshot{
+					Instance:  &ynpb.InstanceInfo{Functions: []*ynpb.FunctionInfo{{Name: "fn:route"}}},
+					Functions: []*ynpb.Function{{Id: &commonpb.FunctionId{Name: "fn:route"}}},
+				}
+			},
+			unread: func() *yanetsnap.Snapshot {
+				return &yanetsnap.Snapshot{
+					Instance: &ynpb.InstanceInfo{Functions: []*ynpb.FunctionInfo{{Name: "fn:route"}}},
+				}
+			},
+		},
+		{
+			name:   "pipeline",
+			object: "pipeline in",
+			holds: func() *yanetsnap.Snapshot {
+				return &yanetsnap.Snapshot{
+					Instance:  &ynpb.InstanceInfo{Pipelines: []*ynpb.PipelineInfo{{Name: "in"}}},
+					Pipelines: []*ynpb.Pipeline{{Id: &commonpb.PipelineId{Name: "in"}}},
+				}
+			},
+			unread: func() *yanetsnap.Snapshot {
+				return &yanetsnap.Snapshot{
+					Instance: &ynpb.InstanceInfo{Pipelines: []*ynpb.PipelineInfo{{Name: "in"}}},
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, messages := range []bool{false, true} {
+				require.Equal(t, []string{tc.object + " is missing"}, compare(tc.holds(), lacks(), messages))
+				require.Equal(t, []string{tc.object + " is not in the snapshot"}, compare(lacks(), tc.holds(), messages))
+			}
+			require.Empty(t, compare(tc.unread(), tc.holds(), false), "by names alone both hold the object")
+			require.Equal(t, []string{tc.object + " was not captured"}, compare(tc.unread(), tc.holds(), true))
+			require.Equal(t, []string{tc.object + " could not be read from the target"}, compare(tc.holds(), tc.unread(), true))
+		})
+	}
+}
+
+// Test_Compare_IgnoresTheOrderOfRulesThatHaveNone verifies that the rules
+// of a config of multipoint labels are compared whatever their order, as
+// the module expands them out of a map, and that a rule that differs is
+// still reported.
+func Test_Compare_IgnoresTheOrderOfRulesThatHaveNone(t *testing.T) {
+	rule := func(network string, label uint32) *routemplspb.Rule {
+		prefix, err := commonpb.NewIPPrefixFromPrefix(netip.MustParsePrefix(network))
+		require.NoError(t, err)
+		return &routemplspb.Rule{Prefix: prefix, Nexthop: &routemplspb.NextHop{Label: label}}
+	}
+	config := func(rules ...*routemplspb.Rule) *yanetsnap.Snapshot {
+		return &yanetsnap.Snapshot{
+			Instance: &ynpb.InstanceInfo{CpConfigs: []*ynpb.CPConfigInfo{{Type: "route-mpls", Name: "m0"}}},
+			Configs: []yanetsnap.Config{{
+				Type: "route-mpls", Name: "m0",
+				Response: &routemplspb.ShowConfigResponse{Name: "m0", Rules: rules},
+			}},
+		}
+	}
+	first, second := rule("10.0.0.0/24", 100), rule("10.0.1.0/24", 200)
+
+	require.Empty(t, compare(config(first, second), config(second, first), true))
+	require.Equal(t, []string{"config route-mpls/m0 differs"},
+		compare(config(first, second), config(second, rule("10.0.0.0/24", 300)), true))
 }
 
 // Test_Compare_ReportsNothingForTheSameCapture verifies that a capture of

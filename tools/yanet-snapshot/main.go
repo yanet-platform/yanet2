@@ -286,6 +286,9 @@ func runRestore(args []string, output io.Writer) error {
 	if err != nil {
 		return err
 	}
+	for _, issue := range snapshot.Issues {
+		fmt.Fprintln(output, "not captured: "+issue)
+	}
 	skipped, err := list(skip)
 	if err != nil {
 		return err
@@ -315,12 +318,17 @@ func runRestore(args []string, output io.Writer) error {
 		fmt.Fprintln(output, "failed: "+failure.String())
 	}
 	fmt.Fprintf(output, "replayed %d objects onto %s\n", report.Applied, settings.Address)
-	if err == nil && len(report.Unsupported) > 0 {
-		// The gateway holds another configuration than the snapshot: an
-		// object nothing in the tool writes is missing from it.
-		err = fmt.Errorf("%d objects were not replayed", len(report.Unsupported))
+	// The gateway holds another configuration than the snapshot: an object
+	// of the configuration the capture missed or nothing in the tool
+	// writes is missing from it.
+	var problems []error
+	if len(report.Unsupported) > 0 {
+		problems = append(problems, fmt.Errorf("%d objects were not replayed", len(report.Unsupported)))
 	}
-	return err
+	if missed := snapshot.Missed(); len(missed) > 0 {
+		problems = append(problems, fmt.Errorf("%d objects were not captured", len(missed)))
+	}
+	return errors.Join(append(problems, err)...)
 }
 
 func runVerify(args []string, output io.Writer) error {

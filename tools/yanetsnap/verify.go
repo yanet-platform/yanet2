@@ -10,6 +10,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 )
 
 // ReadInstance reads the registries a gateway serves now: the modules,
@@ -146,11 +147,16 @@ type CompareOptions struct {
 // replayed from, one line per difference; no line means the configuration
 // matches.
 //
-// With messages on, each object is compared by what a read returns: a
-// device and a generator by their whole messages, the frames of a
-// generator included, and a map by its kind and its sizing. An object the
-// target holds beyond the snapshot is reported too: a replay leaves such
-// an object in place, and it may change what the dataplane forwards.
+// Every object the registries name takes part, read or not: an object one
+// side does not hold is reported, and so is one whose read failed, since
+// nothing then vouches for what it holds. With messages on, each object is
+// compared by what a read returns: a device and a generator by their whole
+// messages, the frames of a generator included, and a map by its kind and
+// its sizing. The rules of a config of multipoint labels are compared
+// whatever their order, as two reads of one config may spell them in
+// another order. An object the target holds beyond the snapshot is
+// reported too: a replay leaves such an object in place, and it may change
+// what the dataplane forwards.
 func Compare(expected, actual *Snapshot, options CompareOptions) []string {
 	differences := []string{}
 	note := func(object, format string, args ...any) {
@@ -186,6 +192,15 @@ func Compare(expected, actual *Snapshot, options CompareOptions) []string {
 	compareAttributes("ring", expectedRings, actualRings, note)
 
 	compareAttributes("device", indexDevices(expected), indexDevices(actual), note)
+
+	// A class one snapshot could not list says nothing about the objects
+	// of the gateway, on whichever side it is.
+	for _, miss := range expected.ListingMisses {
+		note(miss.Class+" list", "%s were not captured: %s", miss.Class, miss.Reason)
+	}
+	for _, miss := range actual.ListingMisses {
+		note(miss.Class+" list", "%s could not be listed on the target: %s", miss.Class, miss.Reason)
+	}
 	return differences
 }
 
@@ -261,30 +276,62 @@ func sortedKeys[Value any](objects map[string]Value) []string {
 	return keys
 }
 
+// indexConfigs names every config the registry holds, beside the message
+// its read returned where the capture holds one.
 func indexConfigs(snapshot *Snapshot) map[string]proto.Message {
 	configs := map[string]proto.Message{}
-	for _, config := range snapshot.Configs {
-		configs[config.Type+"/"+config.Name] = config.Response
+	for _, config := range snapshot.Instance.GetCpConfigs() {
+		configs[config.GetType()+"/"+config.GetName()] = canonicalConfig(
+			snapshot.ConfigResponse(config.GetType(), config.GetName()),
+		)
 	}
 	return configs
 }
 
+// canonicalConfig returns the read of a config with the rules of a config
+// of multipoint labels in the order of their text: the module expands them
+// out of a map, so two reads of one configuration may spell them in
+// another order. A read the capture missed is returned as it is.
+func canonicalConfig(message proto.Message) proto.Message {
+	response, ok := message.(*routemplspb.ShowConfigResponse)
+	if !ok {
+		return message
+	}
+	sorted := proto.Clone(response).(*routemplspb.ShowConfigResponse)
+	slices.SortFunc(sorted.Rules, func(left, right *routemplspb.Rule) int {
+		return strings.Compare(left.String(), right.String())
+	})
+	return sorted
+}
+
+// indexFunctions names every function the registry holds, beside the
+// message its read returned where the capture holds one.
 func indexFunctions(snapshot *Snapshot) map[string]proto.Message {
-	functions := map[string]proto.Message{}
+	captured := map[string]proto.Message{}
 	for _, function := range snapshot.Functions {
 		if function.GetId() != nil {
-			functions[function.GetId().GetName()] = function
+			captured[function.GetId().GetName()] = function
 		}
+	}
+	functions := map[string]proto.Message{}
+	for _, info := range snapshot.Instance.GetFunctions() {
+		functions[info.GetName()] = captured[info.GetName()]
 	}
 	return functions
 }
 
+// indexPipelines names every pipeline the registry holds, beside the
+// message its read returned where the capture holds one.
 func indexPipelines(snapshot *Snapshot) map[string]proto.Message {
-	pipelines := map[string]proto.Message{}
+	captured := map[string]proto.Message{}
 	for _, pipeline := range snapshot.Pipelines {
 		if pipeline.GetId() != nil {
-			pipelines[pipeline.GetId().GetName()] = pipeline
+			captured[pipeline.GetId().GetName()] = pipeline
 		}
+	}
+	pipelines := map[string]proto.Message{}
+	for _, info := range snapshot.Instance.GetPipelines() {
+		pipelines[info.GetName()] = captured[info.GetName()]
 	}
 	return pipelines
 }

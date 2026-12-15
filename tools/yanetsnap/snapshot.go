@@ -166,6 +166,16 @@ type Snapshot struct {
 	// Issues lists every object the capture missed, in the order the
 	// manifest records them.
 	Issues []string
+	// ListingMisses are the classes of objects the capture could not list.
+	ListingMisses []ListingMiss
+}
+
+// ListingMiss is a class of objects the capture could not list.
+type ListingMiss struct {
+	// Class names the objects, such as the fwstate maps.
+	Class string
+	// Reason says why the gateway did not list them.
+	Reason string
 }
 
 // toolName is what a manifest records as its producer.
@@ -377,11 +387,15 @@ func Load(path string) (*Snapshot, error) {
 	for _, entry := range manifest.Files {
 		if entry.Error != "" {
 			m.Issues = append(m.Issues, entry.Error)
+			if class := entry.Attributes["class"]; class != "" {
+				m.ListingMisses = append(m.ListingMisses, ListingMiss{
+					Class:  class,
+					Reason: strings.TrimPrefix(entry.Error, class+": "),
+				})
+			}
 			continue
 		}
-		// The registry views are a record of the capture: the instance
-		// description already holds what a replay needs of them.
-		if entry.Kind == KindDevices || entry.Kind == KindServices {
+		if recordView(entry.Kind) {
 			continue
 		}
 		if err := m.load(entry); err != nil {
@@ -392,6 +406,27 @@ func Load(path string) (*Snapshot, error) {
 		return nil, fmt.Errorf("snapshot %s holds no instance description", path)
 	}
 	return m, nil
+}
+
+// recordView reports whether a kind is that of a registry view a capture
+// keeps as a record beside the instance description, which already holds
+// what a replay needs of the devices and the services.
+func recordView(kind string) bool {
+	return kind == KindDevices || kind == KindServices
+}
+
+// Missed reports what the capture missed of the configuration: an object
+// a replay writes, or a class of them it could not list. The registry
+// views of the devices and the services are left out: a capture keeps
+// them as a record, and no replay reads them.
+func (m *Snapshot) Missed() []string {
+	var missed []string
+	for _, entry := range m.Manifest.Files {
+		if entry.Error != "" && !recordView(entry.Kind) {
+			missed = append(missed, entry.Error)
+		}
+	}
+	return missed
 }
 
 func (m *Snapshot) load(entry Entry) error {

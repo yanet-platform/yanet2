@@ -34,7 +34,9 @@ type packetSource interface {
 // Both the classic capture format and the next generation one are read, of
 // Ethernet frames only: the dataplane starts at the Ethernet header. A
 // frame longer than a packet holds is skipped and counted, as a receive
-// drops a frame its buffer cannot carry.
+// drops a frame its buffer cannot carry. A limit is checked before the
+// next record is read, so nothing after the packets asked for can fail
+// the read.
 func readCapture(path string, limit int) (frames []frame, skipped []error, err error) {
 	file, err := os.Open(path)
 	if err != nil {
@@ -90,15 +92,15 @@ func readPackets(source packetSource, path string, limit int) (frames []frame, s
 		return nil, nil, fmt.Errorf("capture %s holds %s, want Ethernet frames", path, source.LinkType())
 	}
 	for {
+		if limit > 0 && len(frames) >= limit {
+			return frames, skipped, nil
+		}
 		data, info, readErr := source.Next()
 		if errors.Is(readErr, io.EOF) {
 			return frames, skipped, nil
 		}
 		if readErr != nil {
 			return nil, nil, fmt.Errorf("read capture %s: %w", path, readErr)
-		}
-		if limit > 0 && len(frames) >= limit {
-			return frames, skipped, nil
 		}
 		if len(data) > maxFrameLength {
 			skipped = append(skipped, fmt.Errorf("packet %d is %d bytes long", len(frames)+len(skipped)+1, len(data)))

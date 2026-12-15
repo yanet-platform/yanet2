@@ -271,9 +271,14 @@ func Test_Replay_SnapshotRoundTrip_Generator(t *testing.T) {
 	require.Equal(t, frames, snapshot.FramesResponse("trafgen", "tg0").(*trafgenpb.ShowPacketsResponse).GetPackets())
 
 	replayed := newInstance(t, planHarness(snapshot, nil, 0), "")
-	report, err := snapshot.Restore(ctx, replayed.Connection(), yanetsnap.RestoreOptions{})
-	require.NoError(t, err)
-	require.Empty(t, report.Unsupported)
+	// The second replay meets a target that holds the frames of the
+	// generator: the capture holds frames too, so they replace them and
+	// the generator is not refused.
+	for range 2 {
+		report, err := snapshot.Restore(ctx, replayed.Connection(), yanetsnap.RestoreOptions{})
+		require.NoError(t, err)
+		require.Empty(t, report.Unsupported)
+	}
 	require.Empty(t, yanetsnap.Compare(snapshot, captureOf(t, ctx, replayed),
 		yanetsnap.CompareOptions{Messages: true}))
 
@@ -550,6 +555,161 @@ func Test_Replay_ClockTimesStateOut(t *testing.T) {
 	outcome, err = replayCapture(still.dataplane, placed, 1, false)
 	require.NoError(t, err)
 	require.Equal(t, "PP", string(outcome.Verdicts), "with the clock standing still the state has not aged")
+
+	// A burst of the default size would hold both packets, as they enter
+	// the same port: the three seconds of the capture between them split
+	// it, and the reply is denied as it is with a packet per round.
+	bursted := newFirewall(t)
+	seedFirewall(ctx, t, bursted.Connection())
+	outcome, err = replayCapture(bursted.dataplane, placed, 32, true)
+	require.NoError(t, err)
+	require.Equal(t, 2, outcome.Bursts)
+	require.Equal(t, 1, outcome.Output, "only the request is put out")
+}
+
+// Test_ReplayCapture_SplitsBurstsByCaptureTime verifies that a burst
+// covers no more than a millisecond of the capture whatever its size, so
+// the clock of the dataplane reaches every packet within that time of the
+// moment it was captured.
+func Test_ReplayCapture_SplitsBurstsByCaptureTime(t *testing.T) {
+	frame := taggedFrame(t, 200, "203.0.113.9", "192.0.2.9", layers.IPProtocolUDP, 40003, 53, tcpFlags{})
+	capture := writeCapture(t, []captureRecord{
+		{Frame: frame},
+		{After: 400 * time.Microsecond, Frame: frame},
+		{After: 800 * time.Microsecond, Frame: frame},
+		{After: 1200 * time.Microsecond, Frame: frame},
+		{After: 5 * time.Millisecond, Frame: frame},
+	})
+	frames, skipped, err := readCapture(capture, 0)
+	require.NoError(t, err)
+	require.Empty(t, skipped)
+	firewall := newFirewall(t)
+	placed := placeOnPort(t, firewall, frames)
+
+	outcome, err := replayCapture(firewall.dataplane, placed, 32, false)
+
+	require.NoError(t, err)
+	require.Equal(t, 5, outcome.Packets)
+	// The first three packets lie within a millisecond of the first; the
+	// fourth and the fifth each start a burst of their own.
+	require.Equal(t, 3, outcome.Bursts)
+}
+
+// Test_NeedsPayloadReset_ReadsTheDevices verifies that a device whose
+// handler rewrites a packet, by a tag or an encapsulation, selects the
+// payload reset as a rewriting module does, and that a port and a
+// generator alone do not.
+func Test_NeedsPayloadReset_ReadsTheDevices(t *testing.T) {
+	cases := []struct {
+		name    string
+		devices []string
+		modules []string
+		want    bool
+	}{
+		{name: "a port and a generator", devices: []string{"plain", "trafgen"}},
+		{name: "a device of a VLAN", devices: []string{"plain", "vlan"}, want: true},
+		{name: "an overlay device", devices: []string{"plain", "vxlan"}, want: true},
+		{name: "a rewriting module", devices: []string{"plain"}, modules: []string{"nat64"}, want: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			instance := &ynpb.InstanceInfo{}
+			for _, deviceType := range tc.devices {
+				instance.Devices = append(instance.Devices, &ynpb.DeviceInfo{Type: deviceType})
+			}
+			for _, moduleType := range tc.modules {
+				module := &ynpb.ChainModuleInfo{Type: moduleType}
+				chain := &ynpb.FunctionChainInfo{Modules: []*ynpb.ChainModuleInfo{module}}
+				instance.Functions = append(instance.Functions, &ynpb.FunctionInfo{Chains: []*ynpb.FunctionChainInfo{chain}})
+			}
+
+			require.Equal(t, tc.want, needsPayloadReset(instance))
+		})
+	}
+}
+
+// Test_ReadCapture_LimitStopsBeforeWhatFollows verifies that a limit is
+// checked before the next record is read: a record after the packets
+// asked for, truncated or not, fails nothing, where it fails a read of
+// the whole capture.
+func Test_ReadCapture_LimitStopsBeforeWhatFollows(t *testing.T) {
+	frame := taggedFrame(t, 200, "203.0.113.9", "192.0.2.9", layers.IPProtocolUDP, 40003, 53, tcpFlags{})
+	path := writeCapture(t, []captureRecord{{Frame: frame}, {After: time.Microsecond, Frame: frame}})
+	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	require.NoError(t, err)
+	_, err = file.Write([]byte{0, 0, 0, 0, 0, 0})
+	require.NoError(t, err)
+	require.NoError(t, file.Close())
+
+	_, _, err = readCapture(path, 0)
+	require.Error(t, err, "a record cut short fails a read of the whole capture")
+
+	frames, skipped, err := readCapture(path, 2)
+	require.NoError(t, err)
+	require.Len(t, frames, 2)
+	require.Empty(t, skipped)
+}
+
+// Test_Replay_Restore_RefusesAGeneratorHoldingFrames verifies that a
+// generator the target loaded with frames of its own is not replayed as
+// captured with no frames: the write keeps the frames of the target, which
+// would then run at the captured rate beside the frames of a capture.
+func Test_Replay_Restore_RefusesAGeneratorHoldingFrames(t *testing.T) {
+	ctx := t.Context()
+	plan := func() harnessPlan {
+		return makePlan(
+			[]string{"port0"}, nil, []string{"plain", "trafgen"}, nil,
+			func(string) uint64 { return 0 }, 0,
+		)
+	}
+	// The capture holds a generator bound to a pipeline, of a rate and of no frame.
+	original := newInstance(t, plan(), "")
+	_, err := ynpb.NewPipelineServiceClient(original.Connection()).Update(ctx, &ynpb.UpdatePipelineRequest{
+		Pipeline: &ynpb.Pipeline{Id: &commonpb.PipelineId{Name: "gen"}},
+	})
+	require.NoError(t, err)
+	originalGenerators := trafgenpb.NewTrafgenServiceClient(original.Connection())
+	_, err = originalGenerators.UpdateDevice(ctx, &trafgenpb.UpdateDeviceRequest{
+		Name:   "tg0",
+		Device: &commonpb.Device{Input: []*commonpb.DevicePipeline{{Name: "gen", Weight: 1}}},
+	})
+	require.NoError(t, err)
+	_, err = originalGenerators.SetRate(ctx, &trafgenpb.SetRateRequest{Name: "tg0", RatePps: 1000})
+	require.NoError(t, err)
+	snapshot := captureOf(t, ctx, original)
+
+	// The target loaded the generator with frames of its own.
+	target := newInstance(t, plan(), "")
+	generators := trafgenpb.NewTrafgenServiceClient(target.Connection())
+	_, err = generators.UpdateDevice(ctx, &trafgenpb.UpdateDeviceRequest{Name: "tg0"})
+	require.NoError(t, err)
+	frames := [][]byte{
+		taggedFrame(t, 100, "10.1.2.3", "192.0.2.1", layers.IPProtocolUDP, 40000, 53, tcpFlags{}),
+	}
+	_, err = generators.UploadPcap(ctx, &trafgenpb.UploadPcapRequest{Name: "tg0", Pcap: captureBytes(t, frames)})
+	require.NoError(t, err)
+
+	report, err := snapshot.Restore(ctx, target.Connection(), yanetsnap.RestoreOptions{})
+
+	require.Error(t, err)
+	require.Len(t, report.Failures, 1)
+	require.Equal(t, "trafgen/tg0", report.Failures[0].Object)
+	require.ErrorContains(t, errors.New(report.Failures[0].Err),
+		"the target holds frames of the generator and the capture holds none; delete the device before the replay")
+	held, err := generators.ShowPackets(ctx, &trafgenpb.ShowPacketsRequest{Name: "tg0"})
+	require.NoError(t, err)
+	require.Equal(t, frames, held.GetPackets())
+	config, err := generators.ShowConfig(ctx, &trafgenpb.ShowConfigRequest{Name: "tg0"})
+	require.NoError(t, err)
+	require.Zero(t, config.GetRatePps())
+	live, err := yanetsnap.ReadInstance(ctx, target.Connection())
+	require.NoError(t, err)
+	idx := slices.IndexFunc(live.GetDevices(), func(device *ynpb.DeviceInfo) bool {
+		return device.GetType() == "trafgen" && device.GetName() == "tg0"
+	})
+	require.NotEqual(t, -1, idx)
+	require.Empty(t, live.GetDevices()[idx].GetInputPipelines(),
+		"the guard ran before the write and left the generator unbound")
 }
 
 // Test_PlanHarness_LoadsObjectsOfTheCapture verifies that the harness
@@ -801,7 +961,7 @@ func forwardCapture(
 	return captureOutcome{
 		verdicts:  outcome.Verdicts,
 		ruleHits:  formatRuleHits(expanded),
-		forwarded: outcome.Forwarded,
+		forwarded: outcome.class(verdictForwarded),
 	}
 }
 

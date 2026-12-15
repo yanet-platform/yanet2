@@ -30,7 +30,8 @@ type RestoreOptions struct {
 	// DeviceTypes restricts the device pass to these device types; nil
 	// replays every type.
 	DeviceTypes map[string]bool
-	// KeepGoing replays on past a failure and reports it at the end.
+	// KeepGoing replays on past a failure: every object is attempted and
+	// every failure is reported at the end.
 	KeepGoing bool
 	// Progress is told about every object the replay reaches; nil stays
 	// silent.
@@ -63,7 +64,8 @@ type RestoreReport struct {
 // The passes run in the order the objects depend on each other, and every
 // write brings the object of that name to the captured state, so a replay
 // onto a gateway that already serves the configuration changes nothing. An
-// object the target holds and the snapshot does not is left alone.
+// object the target holds and the snapshot does not is left alone. A write
+// that fails ends the replay where it happened, unless asked to keep going.
 func (m *Snapshot) Restore(ctx context.Context, connection grpc.ClientConnInterface, options RestoreOptions) (*RestoreReport, error) {
 	progress := options.Progress
 	if progress == nil {
@@ -117,7 +119,7 @@ func (m *Snapshot) restoreSection(
 					func(ctx context.Context) (bool, error) { return sameMap(ctx, client, request) },
 				)
 			})
-			if err != nil {
+			if err != nil && !options.KeepGoing {
 				return err
 			}
 		}
@@ -138,7 +140,7 @@ func (m *Snapshot) restoreSection(
 					func(ctx context.Context) (bool, error) { return sameRing(ctx, client, request) },
 				)
 			})
-			if err != nil {
+			if err != nil && !options.KeepGoing {
 				return err
 			}
 		}
@@ -151,7 +153,7 @@ func (m *Snapshot) restoreSection(
 				_, err := ynpb.NewFunctionServiceClient(connection).Update(ctx, request)
 				return err
 			})
-			if err != nil {
+			if err != nil && !options.KeepGoing {
 				return err
 			}
 		}
@@ -162,7 +164,7 @@ func (m *Snapshot) restoreSection(
 				_, err := ynpb.NewPipelineServiceClient(connection).Update(ctx, request)
 				return err
 			})
-			if err != nil {
+			if err != nil && !options.KeepGoing {
 				return err
 			}
 		}
@@ -215,14 +217,13 @@ func (m *Snapshot) restoreConfigs(
 			))
 			continue
 		}
-		request, err := WriteRequest(response, kind.NewWrite(), kind.NameField, published.GetName())
-		if err != nil {
-			return fail(report, progress, SectionConfigs, object, err)
-		}
-		err = m.apply(ctx, report, progress, SectionConfigs, object, func(ctx context.Context) error {
+		if err := m.apply(ctx, report, progress, SectionConfigs, object, func(ctx context.Context) error {
+			request, err := WriteRequest(response, kind.NewWrite(), kind.NameField, published.GetName())
+			if err != nil {
+				return err
+			}
 			return kind.Write(ctx, connection, request)
-		})
-		if err != nil {
+		}); err != nil && !options.KeepGoing {
 			return err
 		}
 	}
@@ -266,10 +267,6 @@ func (m *Snapshot) restoreDevices(
 			report.Unsupported = append(report.Unsupported, fmt.Sprintf("device %s: the capture holds no configuration", object))
 			continue
 		}
-		request, err := m.deviceRequest(info, config, request)
-		if err != nil {
-			return fail(report, progress, SectionDevices, object, err)
-		}
 		frames, missed := m.FramesResponse(deviceType, name), m.FramesMissed(deviceType, name)
 		if kind.Restore != nil && frames == nil {
 			// A generator without its frames would run another traffic
@@ -281,16 +278,26 @@ func (m *Snapshot) restoreDevices(
 			report.Unsupported = append(report.Unsupported, fmt.Sprintf("device %s: %s", object, reason))
 			continue
 		}
-		err = m.apply(ctx, report, progress, SectionDevices, object, func(ctx context.Context) error {
-			if err := kind.Write(ctx, connection, request); err != nil {
+		if err := m.apply(ctx, report, progress, SectionDevices, object, func(ctx context.Context) error {
+			write, err := m.deviceRequest(info, config, request)
+			if err != nil {
+				return err
+			}
+			// The guard runs before the write, so a device it refuses
+			// stays as the target held it.
+			if kind.Guard != nil {
+				if err := kind.Guard(ctx, connection, name, frames); err != nil {
+					return err
+				}
+			}
+			if err := kind.Write(ctx, connection, write); err != nil {
 				return err
 			}
 			if kind.Restore == nil {
 				return nil
 			}
 			return kind.Restore(ctx, connection, name, config, frames)
-		})
-		if err != nil {
+		}); err != nil && !options.KeepGoing {
 			return err
 		}
 	}

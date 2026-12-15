@@ -3,6 +3,7 @@ package yanetsnap
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"time"
@@ -11,6 +12,8 @@ import (
 	"github.com/gopacket/gopacket/layers"
 	"github.com/gopacket/gopacket/pcapgo"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
@@ -267,6 +270,10 @@ type deviceKind struct {
 	// it, once the device is written; nil for a type whose write carries
 	// everything.
 	Restore func(ctx context.Context, connection grpc.ClientConnInterface, name string, config, frames proto.Message) error
+	// Guard runs before the write and fails a device the target holds in a
+	// state the write keeps and the captured frames have none of; nil for a
+	// type whose write replaces everything.
+	Guard func(ctx context.Context, connection grpc.ClientConnInterface, name string, frames proto.Message) error
 }
 
 // deviceKinds maps the device type of the registry to its kind.
@@ -320,14 +327,49 @@ var deviceKinds = map[string]deviceKind{
 			return trafgenpb.NewTrafgenServiceClient(connection).ShowPackets(ctx, &trafgenpb.ShowPacketsRequest{Name: name})
 		},
 		Restore: restoreGenerator,
+		Guard:   guardGenerator,
 	},
+}
+
+// guardGenerator fails a generator of the target that holds frames where
+// the capture holds none, before the write binds it to the captured
+// pipelines: the write keeps the frames, and bound and set to the captured
+// rate the generator would send them as the traffic of the capture.
+// Nothing empties a generator short of deleting its device.
+func guardGenerator(
+	ctx context.Context,
+	connection grpc.ClientConnInterface,
+	name string,
+	frames proto.Message,
+) error {
+	if len(frames.(*trafgenpb.ShowPacketsResponse).GetPackets()) > 0 {
+		// The upload replaces the frames of the target.
+		return nil
+	}
+	held, err := trafgenpb.NewTrafgenServiceClient(connection).ShowPackets(ctx,
+		&trafgenpb.ShowPacketsRequest{Name: name})
+	if status.Code(err) == codes.NotFound {
+		// The target holds no generator of the name yet: the write creates
+		// it empty.
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if len(held.GetPackets()) == 0 {
+		return nil
+	}
+	return errors.New(
+		"the target holds frames of the generator and the capture holds none; delete the device before the replay",
+	)
 }
 
 // restoreGenerator loads the frames the capture holds for a generator and
 // sets the rate it read, once the generator is bound.
 //
 // The frames go up as the capture file the service reads. A generator that
-// holds no frames takes none: the service refuses a file without a packet.
+// holds no frames takes none, as the service refuses a file without a
+// packet.
 func restoreGenerator(
 	ctx context.Context,
 	connection grpc.ClientConnInterface,
