@@ -354,6 +354,68 @@ func Benchmark_RegisterCounterRange(b *testing.B) {
 	}
 }
 
+// Test_ReserveCounters_ExistingNames verifies that resizing and a rejected
+// oversized request preserve registered names and their positions.
+func Test_ReserveCounters_ExistingNames(t *testing.T) {
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{Modules: []string{"blackhole"}})
+	owner, err := agent.Attach(dataplane.Instance(), "reserve", 16<<20)
+	require.NoError(t, err)
+	module, err := cpconfig.NewBlackhole(owner, "reserve")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, cpconfig.FreeBlackhole(module)) })
+	counters := &module.CounterRegistry
+	first, err := cpconfig.RegisterCounter(counters, "first", 2)
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.ReserveCounters(counters, 1025))
+	require.NoError(t, cpconfig.ReserveCounters(counters, 1))
+	require.ErrorIs(t, cpconfig.ReserveCounters(counters, ^uint64(0)), shmalloc.ErrNoMemory)
+	require.Equal(t, first, cpconfig.LookupCounter(counters, "first"))
+	second, err := cpconfig.RegisterCounter(counters, "second", 2)
+	require.NoError(t, err)
+	require.Equal(t, first+1, second)
+	require.Equal(t, second, cpconfig.LookupCounter(counters, "second"))
+}
+
+// Test_RegisterPairGroup_Index verifies that ordinary lookup finds each
+// group member before and after the index grows, for all hash tail lengths.
+func Test_RegisterPairGroup_Index(t *testing.T) {
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{Modules: []string{"blackhole"}})
+	owner, err := agent.Attach(dataplane.Instance(), "groups", 16<<20)
+	require.NoError(t, err)
+	module, err := cpconfig.NewBlackhole(owner, "groups")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, cpconfig.FreeBlackhole(module)) })
+	counters := &module.CounterRegistry
+	require.NoError(t, cpconfig.ReserveCounters(counters, 1024))
+	expected := map[string]uint64{}
+	for length := 1; length <= 122; length++ {
+		base := strings.Repeat("x", length)
+		first := counters.Count
+		suffixes := []string{"a", "ab", "abc", "abcd"}
+		index, err := cpconfig.RegisterPairGroup(counters, []byte(base), suffixes)
+		require.NoError(t, err)
+		require.Equal(t, first, index)
+		expected[base] = first
+		for idx, suffix := range suffixes {
+			expected[base+"/"+suffix] = first + 1 + uint64(idx)
+		}
+	}
+	for _, suffix := range []string{"a\x00b", strings.Repeat("z", 124)} {
+		before := counters.Count
+		_, err := cpconfig.RegisterPairGroup(counters, []byte("new"), []string{suffix})
+		require.ErrorIs(t, err, cpconfig.ErrInvalidName)
+		require.Equal(t, before, counters.Count)
+	}
+	_, err = cpconfig.RegisterPairGroup(counters, []byte("x"), nil)
+	require.Error(t, err)
+	for _, capacity := range []uint64{1024, 2048} {
+		require.NoError(t, cpconfig.ReserveCounters(counters, capacity))
+		for name, index := range expected {
+			require.Equal(t, index, cpconfig.LookupCounter(counters, name), name)
+		}
+	}
+}
+
 // Test_LookupCounter_RegisteredAndMissing verifies that lookup returns stable
 // registry indexes and the public invalid sentinel.
 func Test_LookupCounter_RegisteredAndMissing(t *testing.T) {

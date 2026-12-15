@@ -89,6 +89,76 @@ type UpdateOption func(*updateOptions)
 type updateOptions struct {
 	Deliver         Deliver
 	GenerationCheck GenerationCheck
+	InstallCheck    func() error
+	Reservations    []installReservation
+	Writer          *agent.Agent
+	Install         func()
+	Published       func()
+}
+
+type installReservation struct {
+	Acquire func() error
+	Release func()
+}
+
+// WithInstallReservation reserves mutable inputs after all read-only checks.
+// The callbacks run under the generation lock and must not wait. Release runs
+// in reverse order after publication or failure, including a partial acquire.
+func WithInstallReservation(acquire func() error, release func()) UpdateOption {
+	return func(options *updateOptions) {
+		options.Reservations = append(options.Reservations, installReservation{acquire, release})
+	}
+}
+
+// WithInstallCheck revalidates time-sensitive preconditions under the generation
+// lock, before any install callback. Checks must not block or mutate shared state.
+func WithInstallCheck(check func() error) UpdateOption {
+	return func(opts *updateOptions) {
+		prior := opts.InstallCheck
+		opts.InstallCheck = func() error {
+			if prior != nil {
+				if err := prior(); err != nil {
+					return err
+				}
+			}
+			return check()
+		}
+	}
+}
+
+// WithInstall commits prepared shared-memory links under the generation lock.
+//
+// All fallible work must precede this callback. It must not block or allocate.
+func WithInstall(commit func()) UpdateOption {
+	return func(options *updateOptions) {
+		previous := options.Install
+		options.Install = func() {
+			if previous != nil {
+				previous()
+			}
+			commit()
+		}
+	}
+}
+
+// WithPublished materializes links described by the committed generation
+// before readers can pin it. Callbacks must not block, allocate or fail.
+func WithPublished(commit func()) UpdateOption {
+	return func(options *updateOptions) {
+		previous := options.Published
+		options.Published = func() {
+			if previous != nil {
+				previous()
+			}
+			commit()
+		}
+	}
+}
+
+// WithCurrentWriter fences updates and deletes against concurrent attachment.
+// The caller keeps the writer alive through publication and cleanup.
+func WithCurrentWriter(writer *agent.Agent) UpdateOption {
+	return func(m *updateOptions) { m.Writer = writer }
 }
 
 // WithDelivery hands the workers' contexts to a dataplane that runs
@@ -121,10 +191,21 @@ type GenerationCheck func(published, built *layout.CpConfigGen) error
 // whole stands once built: a module with the object it names. A refusal
 // publishes nothing, so the configuration the caller built is the
 // caller's to free, as after any failed update. A delete runs the check
-// too, on a generation that lacks what it deletes.
+// too, on a generation that lacks what it deletes. Multiple checks run in
+// option order until the first refusal.
 func WithGenerationCheck(check GenerationCheck) UpdateOption {
 	return func(m *updateOptions) {
-		m.GenerationCheck = check
+		previous := m.GenerationCheck
+		if previous == nil || check == nil {
+			m.GenerationCheck = check
+			return
+		}
+		m.GenerationCheck = func(published, built *layout.CpConfigGen) error {
+			if err := previous(published, built); err != nil {
+				return err
+			}
+			return check(published, built)
+		}
 	}
 }
 
@@ -257,7 +338,10 @@ func publish(instance *zone.Instance, options []UpdateOption, update change) err
 	// C: a displaced owner whose hold was its last reference drains here,
 	// and the sweep after the install reclaims it at once.
 	releaseOwners(owners)
-	install(cp, dp, m.gen, old, opts.Deliver)
+	if err := install(cp, dp, m.gen, old, opts); err != nil {
+		teardown.FreeGeneration(cp, m.gen)
+		return err
+	}
 	return nil
 }
 
@@ -348,7 +432,7 @@ func holdEntities(cp *layout.CpConfig, kind string, count int, entityOf func(idx
 	}
 	owners := make([]*layout.Agent, 0, count)
 	for _, entity := range entities {
-		if entity.Owner != nil && !agent.IsCurrent(cp, entity.Owner) {
+		if entity.Owner != nil && !agent.IsCurrentEntityOwner(cp, entity.Owner) {
 			releaseOwners(owners)
 			return nil, fmt.Errorf("%s %s: %w", kind, entity, ErrSupersededOwner)
 		}
@@ -380,17 +464,62 @@ func releaseOwners(owners []*layout.Agent) {
 
 // install publishes a built generation, returns once every worker runs
 // it and retires the one it replaces, as cp_config_gen_install does.
-func install(cp *layout.CpConfig, dp *layout.DpConfig, gen, old *layout.CpConfigGen, deliver Deliver) {
+func install(cp *layout.CpConfig, dp *layout.DpConfig, gen, old *layout.CpConfigGen, opts updateOptions) error {
+	// Attach takes the agent lock before the generation lock in this order.
+	if opts.Writer != nil {
+		shm.LockSpin(&cp.AgentLock.Locked)
+		if !agent.IsCurrent(cp, opts.Writer) {
+			shm.UnlockSpin(&cp.AgentLock.Locked)
+			return ErrSupersededOwner
+		}
+	}
 	shm.LockSpin(&cp.GenLock.Locked)
-	cp.CpConfigGen.Store(gen)
+	err := commitGeneration(cp, gen, opts)
 	shm.UnlockSpin(&cp.GenLock.Locked)
-
+	if opts.Writer != nil {
+		shm.UnlockSpin(&cp.AgentLock.Locked)
+	}
+	if err != nil {
+		return err
+	}
 	if dp.ExternalWorkerRounds {
-		deliver(dp, gen)
+		opts.Deliver(dp, gen)
 	} else {
 		waitForWorkers(dp, gen)
 	}
 	retire(cp, old)
+	return nil
+}
+
+func commitGeneration(cp *layout.CpConfig, gen *layout.CpConfigGen, opts updateOptions) error {
+	if opts.InstallCheck != nil {
+		if err := opts.InstallCheck(); err != nil {
+			return err
+		}
+	}
+	if len(opts.Reservations) != 0 {
+		var attempted int
+		defer func() {
+			for attempted > 0 {
+				attempted--
+				opts.Reservations[attempted].Release()
+			}
+		}()
+		for _, reservation := range opts.Reservations {
+			attempted++
+			if err := reservation.Acquire(); err != nil {
+				return err
+			}
+		}
+	}
+	if opts.Install != nil {
+		opts.Install()
+	}
+	cp.CpConfigGen.Store(gen)
+	if opts.Published != nil {
+		opts.Published()
+	}
+	return nil
 }
 
 // retire drops the publication's reference to a replaced generation and
@@ -416,7 +545,7 @@ func waitForWorkers(dp *layout.DpConfig, gen *layout.CpConfigGen) {
 		worker := workers[idx].Get()
 		expected := roots[idx].Get()
 		for attempt := 0; ; attempt++ {
-			if worker.ConfigGenEctx.Load() == expected && atomic.LoadUint64(&worker.Gen) >= gen.Gen {
+			if worker.ConfigGenEctx.Load() == expected && atomic.LoadUint64(&worker.Gen) == gen.Gen {
 				break
 			}
 			if attempt < 1024 {

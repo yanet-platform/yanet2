@@ -257,7 +257,7 @@ func Test_NewModule_RefusesBeforeAllocating(t *testing.T) {
 		mapV4, mapV6 string
 		want         error
 	}{
-		{name: "module name too long", module: strings.Repeat("f", 80), want: cpconfig.ErrInvalidName},
+		{name: "module name too long", module: strings.Repeat("f", 256), want: cpconfig.ErrInvalidName},
 		{name: "ipv4 map name too long", module: "fw0", mapV4: strings.Repeat("m", 80), want: cpconfig.ErrInvalidName},
 		{name: "ipv6 map name with a NUL", module: "fw0", mapV6: "m\x00", want: cpconfig.ErrInvalidName},
 		{name: "zero endpoint port", module: "fw0", sync: zeroEndpoint, want: fwstateshm.ErrInvalidConfig},

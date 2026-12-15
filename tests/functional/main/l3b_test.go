@@ -2,15 +2,26 @@ package functional
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/yanet-platform/yanet2/common/go/testutils/tlscert"
+	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 	"github.com/yanet-platform/yanet2/tests/functional/framework"
 )
 
@@ -23,6 +34,7 @@ const (
 	l3bOutsiderIP  = "10.0.1.1"
 	l3bVirtualIP   = "198.51.100.10"
 	l3bRealIP      = "192.0.2.1"
+	l3bSurvivorIP  = "192.0.2.3"
 	l3bClientPort  = layers.UDPPort(12345)
 	l3bVirtualPort = layers.UDPPort(53)
 )
@@ -37,42 +49,135 @@ const (
 func l3bControlplaneConfig(t *testing.T) string {
 	t.Helper()
 
-	const agent = "  l3b:\n    instance_id: 0\n    memory_requirements: 8MB\n"
+	const agent = `  l3b:
+    instance_id: 0
+    memory_requirements: 8MB
+    policy:
+      create_permit_lifetime_ms: 90000
+      list_max_records: 1234
+      read_max_response_bytes: 4096
+      session_timeouts: {tcp: 321, tcp_syn: 0, tcp_time_wait: 765}
+`
 	baseline := framework.DefaultControlplaneConfig()
 	require.Equal(t, 1, strings.Count(baseline, "\nmodules:\n"), "the baseline template holds one modules section")
 	require.NotContains(t, baseline, "  l3b:\n", "the baseline template attaches L3B itself: drop the attachment here")
 	return strings.Replace(baseline, "\nmodules:\n", "\nmodules:\n"+agent, 1)
 }
 
-// l3bServiceDocument is the service of the scenario: one real server behind
-// a source filter that admits the tunnel network on every destination port.
-//
-// The UDP session lives 300 seconds, long enough to outlive the scenario
-// under slow emulation. The timeouts are in milliseconds.
-func l3bServiceDocument() string {
-	return `real_servers:
-  - destination_address: "` + l3bRealIP + `"
-    source_network: "10.0.0.0/24"
-source_filter_rules:
-  - net6s: []
-    net4s: ["10.0.0.0/24"]
-    port_ranges:
-      - from: 0
-        to: 65535
-session_timeouts:
-  udp: 300000
+// l3bTrafficConfig grants observation calls to the local TLS fixture only.
+func l3bTrafficConfig(t *testing.T, machine *framework.TestFramework) string {
+	t.Helper()
+	program := filepath.Join(t.TempDir(), "traffic")
+	build := exec.CommandContext(t.Context(), "go", "test", "-c", "-o", program, "./testdata/l3bv2")
+	build.Env = append(os.Environ(), "CGO_ENABLED=0", "GOARCH=amd64", "GOOS=linux")
+	output, err := build.CombinedOutput()
+	require.NoError(t, err, string(output))
+	ca := tlscert.NewCA(t)
+	server := ca.IssueServer(t, "127.0.0.1")
+	client := ca.IssueClient(t, "checker")
+	// The snapshot restores the guest wall clock before the fixture CA existed.
+	_, err = machine.ExecuteCommand(fmt.Sprintf("date -u -s @%d", time.Now().Unix()))
+	require.NoError(t, err)
+	for name, path := range map[string]string{"traffic": program, "ca.pem": ca.BundleFile(), "server.pem": server.CertFile, "server.key": server.KeyFile, "client.pem": client.CertFile, "client.key": client.KeyFile} {
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.NoError(t, machine.CreateConfigFile(name, string(data)))
+	}
+	require.NoError(t, machine.CreateConfigFile("identities.yaml", "identities:\n  - username: checker\n    groups: [observers]\n"))
+	require.NoError(t, machine.CreateConfigFile("permissions.yaml", `permissions:
+  groups:
+    - name: observers
+      permissions:
+        - "/`+pb.L3BService_ServiceDesc.ServiceName+`/*"
+        - "/modules.unrdup.controlplane.unrduppb.v1.UnrdupService/*"
+        - "/controlplane.ynpb.v1.CountersService/ByTags"
+  users:
+    - username: anonymous
+      permissions:
+        - "/controlplane.ynpb.v1.ReadinessService/*"
+        - "/controlplane.ynpb.v1.Gateway/ListServices"
+        - "/controlplane.ynpb.v1.CountersService/*"
+        - "/controlplane.ynpb.v1.FunctionService/*"
+        - "/controlplane.ynpb.v1.PipelineService/*"
+        - "/modules.acl.controlplane.aclpb.v1.ACLService/*"
+        - "/modules.route.controlplane.routepb.v1.RouteService/*"
+        - "/modules.forward.controlplane.forwardpb.v1.ForwardService/*"
+        - "/devices.plain.controlplane.plainpb.v1.DevicePlainService/*"
+`))
+	boot, err := machine.ExecuteCommand("cat /proc/sys/kernel/random/boot_id")
+	require.NoError(t, err)
+	namespace, err := machine.ExecuteCommand("readlink /proc/self/ns/time")
+	require.NoError(t, err)
+	config := strings.Replace(l3bControlplaneConfig(t), `    endpoint: "0.0.0.0:8080"
+  auth:
+    mode: disabled`, `    grpc:
+      endpoint: "0.0.0.0:8080"
+      tls:
+        endpoint: "127.0.0.1:8443"
+        key_pairs:
+          - type: file
+            config:
+              cert_file: /mnt/config/server.pem
+              key_file: /mnt/config/server.key
+  auth:
+    mode: enabled
+    identity_providers:
+      - type: file
+        path: /mnt/config/identities.yaml
+    permissions_path: /mnt/config/permissions.yaml
+    authenticators:
+      - type: x509
+        config:
+          ca_sources: [/mnt/config/ca.pem]`, 1)
+	const probe = `          - address: "%s"
+            id: probe
+            quorum_source: true
+            retries: 0
+            max_age_ms: 300000
 `
+	withChecks := func(checks string) string {
+		return strings.Replace(config, "  l3b:\n", fmt.Sprintf(`  unrdup:
+    instance_id: 0
+    memory_requirements: 4MB
+  l3b:
+    set_mss: [{name: clamp}]
+    health:
+      - id: local
+        username: checker
+        vs: l3b-svc
+        revision: v2
+        clock_domain: "CLOCK_BOOTTIME:%s:%s"
+        lease_ms: 300000
+        checks:
+%s      - id: tcp6
+        username: checker
+        vs: tcp6
+        revision: v2
+        clock_domain: "CLOCK_BOOTTIME:%[1]s:%[2]s"
+        lease_ms: 300000
+        checks:
+          - address: "192.0.2.1"
+            id: probe
+            retries: 0
+            max_age_ms: 300000
+`, strings.TrimSpace(boot), strings.TrimSpace(namespace), checks), 1)
+	}
+	original, survivor := fmt.Sprintf(probe, l3bRealIP), fmt.Sprintf(probe, l3bSurvivorIP)
+	require.NoError(t, machine.CreateConfigFile("pair.yaml", withChecks(original+survivor)))
+	require.NoError(t, machine.CreateConfigFile("survivor.yaml", withChecks(survivor)))
+	return withChecks(original)
 }
 
-// l3bModuleDocument routes UDP for the virtual address to the service.
-func l3bModuleDocument() string {
-	return `destination_filter_rules:
-  - service: ` + l3bServiceName + `
-    net6s: []
-    net4s: ["` + l3bVirtualIP + `/32"]
-    proto_ranges:
-      - proto: udp
-`
+func runTrafficStep(machine *framework.TestFramework, step string) (string, error) {
+	return machine.ExecuteCommandWithTimeout("L3B_TRAFFIC="+step+" /run/traffic -test.run '^Test_L3B_Traffic$' -test.v", time.Minute)
+}
+
+func trafficStep(t *testing.T, machine *framework.TestFramework, step string) {
+	t.Helper()
+	output, err := runTrafficStep(machine, step)
+	require.NoError(t, err, output)
+	require.Contains(t, output, "--- PASS: Test_L3B_Traffic")
+	t.Log(output)
 }
 
 // selectedCounterValues reads the named counters through the given filters
@@ -104,15 +209,20 @@ func selectedCounterValues(
 // by its type and name.
 func l3bServiceCounters(t *testing.T, testFramework *framework.TestFramework) map[string][]uint64 {
 	t.Helper()
-
-	return selectedCounterValues(
+	name, err := testFramework.ExecuteCommand("od -An -v -tx1 /run/l3b-real-id | tr -d '[:space:]'")
+	require.NoError(t, err)
+	name = strings.TrimSpace(name)
+	require.Regexp(t, "^[a-f0-9]{64}$", name)
+	values := selectedCounterValues(
 		t, testFramework, "--kind object",
 		func(tags map[string]string) bool {
 			return tags["object_type"] == "l3b_virtual_service" &&
-				tags["object_name"] == l3bServiceName
+				tags["object_name"] == fmt.Sprintf("vs-%x", sha256.Sum256([]byte(l3bServiceName)))
 		},
-		"incoming", "filter_rejected", "real/0", "real_disabled", "ring_empty",
+		"incoming", "filter_rejected", "real/"+name, "real_disabled", "ring_empty",
 	)
+	values["forwarded"] = values["real/"+name]
+	return values
 }
 
 // l3bModuleCounters reads how many packets the L3B module received, forwarded
@@ -141,57 +251,6 @@ func requirePacketDelta(
 		require.Len(t, after[name], 2, "%s reads packets and bytes", name)
 		require.Equal(t, want, after[name][0]-before[name][0], "%s packet delta", name)
 	}
-}
-
-// l3bSession is one client flow pinned to a real server, as the CLI lists it.
-type l3bSession struct {
-	SourceAddress []byte `json:"source_address"`
-	SourcePort    uint32 `json:"source_port"`
-	RealAddress   []byte `json:"real_address"`
-	ExpiresAt     uint64 `json:"expires_at"`
-}
-
-// l3bSessions returns the whole session list of the service; the listing
-// must fit one page.
-func l3bSessions(t *testing.T, testFramework *framework.TestFramework) []l3bSession {
-	t.Helper()
-
-	output, err := testFramework.ExecuteCommand(
-		testFramework.Paths.CLI("yanet-cli-l3b") +
-			" list-sessions --name " + l3bServiceName + " --format json",
-	)
-	require.NoError(t, err, "list-sessions output: %q", output)
-
-	var page struct {
-		Sessions   []l3bSession `json:"sessions"`
-		NextCursor uint64       `json:"next_cursor"`
-	}
-	require.NoError(t, json.Unmarshal([]byte(output), &page), "list-sessions output: %q", output)
-	require.Zero(t, page.NextCursor, "one page must hold the whole list")
-	return page.Sessions
-}
-
-// requireRealServerEnabled verifies that the service lists its real server as
-// enabled; a created service starts with its real servers disabled.
-func requireRealServerEnabled(t *testing.T, testFramework *framework.TestFramework) {
-	t.Helper()
-
-	output, err := testFramework.ExecuteCommand(
-		testFramework.Paths.CLI("yanet-cli-l3b") +
-			" show-service --name " + l3bServiceName + " --format json",
-	)
-	require.NoError(t, err, "show-service output: %q", output)
-
-	var service struct {
-		RealServers []struct {
-			DestinationAddress []byte `json:"destination_address"`
-			Enabled            bool   `json:"enabled"`
-		} `json:"real_servers"`
-	}
-	require.NoError(t, json.Unmarshal([]byte(output), &service), "show-service output: %q", output)
-	require.Len(t, service.RealServers, 1)
-	require.Equal(t, ipv4Bytes(l3bRealIP), service.RealServers[0].DestinationAddress)
-	require.True(t, service.RealServers[0].Enabled)
 }
 
 // ipv4Bytes returns the four bytes of an IPv4 address as the CLI prints them.
@@ -240,47 +299,333 @@ func requireTunnelledToReal(t *testing.T, frame []byte, payload string) {
 //
 // The admitted datagram leaves as an IP-in-IP frame to the real server with
 // its inner packet preserved, is pinned as the service's only session and is
-// counted once. The other is dropped by the module, is counted as rejected
-// and leaves the session list as it was.
+// counted once. The ACL rejects the outsider before L3B sees the frame.
 func Test_L3B_UDPSessionToRealServer(t *testing.T) {
 	t.Parallel()
 	withBootedVM(t, testL3B)
 }
 
+// l3bTrafficDataplane gives each TCP flow its own worker without relying on RSS.
+func l3bTrafficDataplane() string {
+	return fmt.Sprintf(`
+dataplane:
+  storage: /dev/hugepages/yanet
+  dpdk_memory: 128
+  loglevel: trace
+  packet_recirc_limit: %d
+  instances:
+    - dp_memory: 96 MiB
+      cp_memory: 256 MiB
+      numa_id: 0
+  devices:
+    - port_name: 01:00.0
+      mac_addr: 52:54:00:6b:ff:a5
+      mtu: 7000
+      max_lro_packet_size: 7200
+      rss_hash: 0
+      queues: [{rx_queue_len: 1024, tx_queue_len: 1024, num_mbufs: 2048}]
+    - port_name: 02:00.0
+      mac_addr: 52:54:00:11:00:03
+      mtu: 7000
+      max_lro_packet_size: 7200
+      rss_hash: 0
+      queues: [{rx_queue_len: 1024, tx_queue_len: 1024, num_mbufs: 2048}]
+    - port_name: virtio_user_kni0
+      mac_addr: 52:54:00:6b:ff:a5
+      mtu: 7000
+      max_lro_packet_size: 7200
+      rss_hash: 0
+      queues: [{rx_queue_len: 1024, tx_queue_len: 1024, num_mbufs: 2048}]
+  workers:
+    - core_id: 0
+      instance_id: 0
+      assignments:
+        - {device: 01:00.0, queue: 0}
+    - core_id: 0
+      instance_id: 0
+      assignments:
+        - {device: 02:00.0, queue: 0}
+        - {device: virtio_user_kni0, queue: 0}
+  connections:
+    - {src_device: 01:00.0, dst_device: virtio_user_kni0}
+    - {src_device: virtio_user_kni0, dst_device: 01:00.0}
+    - {src_device: 02:00.0, dst_device: 01:00.0}
+`, testPacketRecircLimit)
+}
+
+// checkShortIPv4 verifies that each worker disposes of a malformed frame
+// before any module can count it. Unequal counts identify the ingress port.
+func checkShortIPv4(t *testing.T, machine *framework.TestFramework, request []byte) {
+	t.Helper()
+	acl := func() map[string][]uint64 {
+		return selectedCounterValues(t, machine, "--kind module --module-type acl --module-name acl0", nil, "rx", "tx", "drop")
+	}
+	beforeACL, beforeModule := acl(), l3bModuleCounters(t, machine)
+	before := workerCounters(t, machine)
+	require.Len(t, before, 2)
+	short := bytes.Clone(request)
+	short[16], short[17] = 0, 19 // Total length below the minimum IPv4 header size.
+	for idx := range before {
+		if idx == 1 {
+			copy(short, framework.MustParseMAC("52:54:00:11:00:03"))
+		}
+		for range idx + 1 {
+			frames, err := machine.SendPacketAndCaptureAllUnfiltered(idx, 0, short, 300*time.Millisecond)
+			require.NoError(t, err)
+			for _, frame := range frames {
+				require.NotContains(t, string(frame), "before-health")
+			}
+		}
+	}
+	after := workerCounters(t, machine)
+	require.Len(t, after, len(before))
+	for idx, worker := range after {
+		require.EqualValues(t, idx, before[idx].WorkerIdx)
+		require.EqualValues(t, idx, worker.WorkerIdx)
+		require.EqualValues(t, idx+1, worker.RxPackets-before[idx].RxPackets)
+		require.EqualValues(t, idx+1, worker.Disposed-before[idx].Disposed)
+		require.Equal(t, before[idx].Chained, worker.Chained)
+	}
+	require.Equal(t, beforeACL, acl())
+	require.Equal(t, beforeModule, l3bModuleCounters(t, machine))
+	t.Log("both workers disposed of short IPv4 frames before ACL and L3B")
+}
+
 // testL3B restarts the VM's YANET with L3B attached, then sends an admitted
 // and a refused datagram through it.
 func testL3B(testFramework *framework.TestFramework) {
+	var inventoryDirectory string
 	testFramework.Run("Attach_L3B", func(testFramework *framework.TestFramework, t *testing.T) {
-		testFramework.AdoptRunningConfig(
-			framework.DataplaneConfig(framework.DataplaneOptions{
-				PacketRecircLimit: testPacketRecircLimit,
-			}),
-			l3bControlplaneConfig(t),
-		)
+		testFramework.AdoptRunningConfig(l3bTrafficDataplane(), l3bTrafficConfig(t, testFramework))
 		require.NoError(t, testFramework.RestartYANET())
 		require.NoError(t, testFramework.WaitForDatapathReady(15*time.Second))
 	})
 
 	testFramework.Run("Configure_L3B", func(testFramework *framework.TestFramework, t *testing.T) {
-		require.NoError(t, testFramework.CreateConfigFile("l3b-service.yaml", l3bServiceDocument()))
-		require.NoError(t, testFramework.CreateConfigFile("l3b-module.yaml", l3bModuleDocument()))
-		// The documents land in the shared configuration directory; the
-		// guest's local copy of the configuration does not hold them.
-		const sharedConfigDir = "/mnt/config"
-		paths := testFramework.Paths
-		outputs, err := testFramework.ExecuteCommands(
-			paths.CLI("yanet-cli-l3b")+" create-service --name "+l3bServiceName+
-				" --file "+sharedConfigDir+"/l3b-service.yaml",
-			paths.CLI("yanet-cli-l3b")+" update-real-server-state --name "+l3bServiceName+
-				" --index 0 --enabled",
-			paths.CLI("yanet-cli-l3b")+" update-module-config --name "+l3bModuleName+
-				" --file "+sharedConfigDir+"/l3b-module.yaml",
-			paths.CLI("yanet-cli-function")+" update --name=test --chains chain0:1=forward:forward0,l3b:"+
-				l3bModuleName+",route:route0",
-			paths.CLI("yanet-cli-pipeline")+" update --name=test --functions test",
+		require.NoError(t, testFramework.CreateConfigFile("l3b-acl.yaml", `rules:
+  - actions: [{kind: ACTION_KIND_PASS}]
+    sources6: ["2001:db8::1/128"]
+    destinations6: ["2001:db8:1::10/128"]
+    proto_ranges: [{from: 1536, to: 1791}]
+    src_port_ranges: [{from: 0, to: 65535}]
+    dst_port_ranges: [{from: 443, to: 443}]
+  - actions: [{kind: ACTION_KIND_PASS}]
+    sources4: ["10.0.0.0/24"]
+    destinations4: ["198.51.100.10/32"]
+    proto_ranges: [{from: 4352, to: 4607}]
+    src_port_ranges: [{from: 0, to: 65535}]
+    dst_port_ranges: [{from: 53, to: 53}]
+  - actions: [{kind: ACTION_KIND_PASS}]
+    sources4: ["10.0.0.0/24"]
+    destinations4: ["198.51.100.10/32"]
+    proto_ranges: [{from: 264, to: 264}]
+    src_port_ranges: [{from: 0, to: 65535}]
+    dst_port_ranges: [{from: 0, to: 65535}]
+  - actions: [{kind: ACTION_KIND_PASS}]
+    sources4: ["10.0.0.0/24"]
+    destinations4: ["198.51.100.10/32"]
+    proto_ranges: [{from: 259, to: 259}]
+    src_port_ranges: [{from: 0, to: 65535}]
+    dst_port_ranges: [{from: 0, to: 65535}]
+  - actions: [{kind: ACTION_KIND_PASS}]
+    sources4: ["192.0.2.2/32"]
+    destinations4: ["10.0.0.100/32"]
+    proto_ranges: [{from: 1024, to: 1279}]
+    src_port_ranges: [{from: 0, to: 65535}]
+    dst_port_ranges: [{from: 0, to: 65535}]
+  - actions: [{kind: ACTION_KIND_DENY}]
+    sources4: ["0.0.0.0/0"]
+    destinations4: ["0.0.0.0/0"]
+    proto_ranges: [{from: 0, to: 65535}]
+    src_port_ranges: [{from: 0, to: 65535}]
+    dst_port_ranges: [{from: 0, to: 65535}]
+`))
+		_, err := testFramework.ExecuteCommand("install -m 700 /mnt/config/traffic /run/traffic")
+		require.NoError(t, err)
+		inventoryDirectory = bootstrapInventory(t, testFramework, func() {
+			trafficStep(t, testFramework, "create")
+			paths := testFramework.Paths
+			outputs, err := testFramework.ExecuteCommands(
+				paths.CLI("yanet-cli-acl")+" update --name acl0 /mnt/config/l3b-acl.yaml",
+				paths.CLI("yanet-cli-function")+" update --name=test --chains chain0:1=forward:forward0,acl:acl0,set_mss:clamp,unrdup:reverse,l3b:"+
+					l3bModuleName+",route:route0",
+				paths.CLI("yanet-cli-pipeline")+" update --name=test --functions test",
+				paths.CLI("yanet-cli-device-plain")+" update --name=02:00.0 --input test:1 --output dummy:1",
+			)
+			require.NoError(t, err, "guest command outputs: %q", outputs)
+		})
+		trafficStep(t, testFramework, "cold-reset")
+		checkDeniedUDP(t, testFramework, "before-health")
+		request := createNAT64Packet(net.ParseIP(l3bClientIP), net.ParseIP(l3bVirtualIP),
+			&layers.ICMPv4{TypeCode: layers.CreateICMPv4TypeCode(layers.ICMPv4TypeEchoRequest, 1), Id: 41, Seq: 9}, []byte("before-health"),
 		)
-		require.NoError(t, err, "guest command outputs: %q", outputs)
-		requireRealServerEnabled(t, testFramework)
+		checkShortIPv4(t, testFramework, request)
+		frame, err := testFramework.SendPacketAndCapture(0, 0, request, 2*time.Second)
+		require.NoError(t, err)
+		decoded := gopacket.NewPacket(frame, layers.LayerTypeEthernet, gopacket.Default)
+		response, ok := decoded.Layer(layers.LayerTypeICMPv4).(*layers.ICMPv4)
+		require.True(t, ok, decoded.Dump())
+		require.Equal(t, layers.CreateICMPv4TypeCode(layers.ICMPv4TypeEchoReply, 0), response.TypeCode)
+		require.EqualValues(t, 41, response.Id)
+		require.EqualValues(t, 9, response.Seq)
+		require.Equal(t, "before-health", string(response.Payload))
+		network := decoded.Layer(layers.LayerTypeIPv4).(*layers.IPv4)
+		require.Equal(t, l3bClientIP, network.DstIP.String())
+		require.Equal(t, l3bVirtualIP, network.SrcIP.String())
+		require.EqualValues(t, 64, network.TTL)
+		// Keep the ICMP type and outer header intact for the upstream ACL.
+		request[14+20+2] ^= 1
+		before := l3bModuleCounters(t, testFramework)
+		reverse := func() map[string][]uint64 {
+			return selectedCounterValues(t, testFramework, "--kind module --module-type unrdup --module-name reverse", nil, "rx", "tx", "drop")
+		}
+		beforeReverse := reverse()
+		frames, err := testFramework.SendPacketAndCaptureAllUnfiltered(0, 0, request, 300*time.Millisecond)
+		require.NoError(t, err)
+		for _, captured := range frames {
+			require.NotContains(t, string(captured), "before-health")
+		}
+		requirePacketDelta(t, beforeReverse, reverse(), map[string]uint64{"rx": 1, "tx": 0, "drop": 1})
+		requirePacketDelta(t, before, l3bModuleCounters(t, testFramework), map[string]uint64{"rx": 0, "tx": 0, "drop": 0})
+		trafficStep(t, testFramework, "echo")
+		trafficStep(t, testFramework, "empty")
+		trafficStep(t, testFramework, "enable")
+	})
+
+	stream := func(t *testing.T, machine *framework.TestFramework, step string, build func(uint32) []byte, receive func([]byte)) uint32 {
+		t.Helper()
+		var inputs [2]*framework.SocketClient
+		for idx := range inputs {
+			client, err := machine.GetSocketClient(idx)
+			require.NoError(t, err)
+			require.NoError(t, client.Connect())
+			inputs[idx] = client
+		}
+		secondMAC := framework.MustParseMAC("52:54:00:11:00:03")
+		send := func(sequence uint32) error {
+			request := build(sequence)
+			if sequence%2 == 1 {
+				copy(request, secondMAC)
+			}
+			return inputs[sequence%2].SendPacket(request, "")
+		}
+		var sent uint32
+		for sent < 16 {
+			require.NoError(t, send(sent))
+			sent++
+		}
+		var output string
+		var stepErr, sendErr error
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			output, stepErr = runTrafficStep(machine, step)
+		}()
+		// Pace both inputs independently of replies during publication.
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			ticker := time.NewTicker(time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-done:
+					return
+				case <-ticker.C:
+					for range inputs {
+						if sendErr = send(sent); sendErr != nil {
+							return
+						}
+						sent++
+					}
+				}
+			}
+		}()
+		defer func() {
+			<-done
+			<-stopped
+		}()
+	capture:
+		for {
+			frame, err := inputs[0].ReceivePacket(2*time.Second, "")
+			if errors.Is(err, framework.ErrCaptureTimeout) {
+				select {
+				case <-stopped:
+					break capture
+				default:
+					if step != "grow-tcp6" {
+						continue
+					}
+					t.Fatal("no GRE output during TCP6 growth")
+				}
+			}
+			require.NoError(t, err)
+			receive(frame)
+		}
+		<-done
+		require.NoError(t, sendErr)
+		require.NoError(t, stepErr, output)
+		require.Contains(t, output, "--- PASS: Test_L3B_Traffic")
+		require.Greater(t, sent, uint32(16))
+		t.Log(output)
+		return sent
+	}
+	testFramework.Run("Clamp_IPv6_SYN_before_encapsulation", func(machine *framework.TestFramework, t *testing.T) {
+		trafficStep(t, machine, "tcp6")
+		clamp := func() map[string][]uint64 {
+			return selectedCounterValues(t, machine, "--kind module --module-type set_mss --module-name clamp", nil, "malformed_mss", "drop", "tx")
+		}
+		before, moduleBefore := clamp(), l3bModuleCounters(t, machine)
+		bad := createNAT64Packet(net.ParseIP("2001:db8::1"), net.ParseIP("2001:db8:1::10"), &layers.TCP{
+			SrcPort: 10003, DstPort: 443, SYN: true, Window: 1024,
+			Options: []layers.TCPOption{
+				{OptionType: layers.TCPOptionKindMSS, OptionData: []byte{5, 180}},
+				{OptionType: layers.TCPOptionKindMSS, OptionData: []byte{1}},
+			},
+		}, []byte("l3b-bad-mss"))
+		frames, err := machine.SendPacketAndCaptureAllUnfiltered(0, 0, bad, 300*time.Millisecond)
+		require.NoError(t, err)
+		for _, frame := range frames {
+			require.False(t, bytes.Contains(frame, []byte("l3b-bad-mss")))
+		}
+		after := clamp()
+		requirePacketDelta(t, before, after, map[string]uint64{"malformed_mss": 1, "drop": 1, "tx": 0})
+		require.EqualValues(t, len(bad), after["malformed_mss"][1]-before["malformed_mss"][1])
+		requirePacketDelta(t, moduleBefore, l3bModuleCounters(t, machine), map[string]uint64{"rx": 0, "tx": 0, "drop": 0})
+		trafficStep(t, machine, "empty-tcp6")
+		syn := func(sequence uint32, mss uint16) []byte {
+			transport := &layers.TCP{
+				SrcPort: 10001 + layers.TCPPort(sequence%2), DstPort: 443, Seq: sequence, SYN: true, Window: 1024,
+			}
+			// Sequence zero has no MSS; NOP puts the other values at an odd offset.
+			if sequence != 0 {
+				transport.Options = []layers.TCPOption{
+					{OptionType: layers.TCPOptionKindNop},
+					{OptionType: layers.TCPOptionKindMSS, OptionData: []byte{byte(mss >> 8), byte(mss)}},
+				}
+			}
+			return createNAT64Packet(net.ParseIP("2001:db8::1"), net.ParseIP("2001:db8:1::10"), transport, []byte("l3b-tcp6"))
+		}
+		seen := map[uint32]bool{}
+		sent := stream(t, machine, "grow-tcp6", func(sequence uint32) []byte { return syn(sequence, 1460) }, func(frame []byte) {
+			packet := gopacket.NewPacket(frame, layers.LayerTypeEthernet, gopacket.Default)
+			outer, ok := packet.NetworkLayer().(*layers.IPv4)
+			require.True(t, ok)
+			require.Equal(t, l3bRealIP, outer.DstIP.String())
+			require.Equal(t, "10.0.0.101", outer.SrcIP.String())
+			require.Equal(t, layers.IPProtocolGRE, outer.Protocol)
+			transport, ok := packet.Layer(layers.LayerTypeTCP).(*layers.TCP)
+			require.True(t, ok)
+			sequence := transport.Seq
+			require.False(t, seen[sequence], "duplicate packet %d", sequence)
+			seen[sequence] = true
+			require.Equal(t, append([]byte{0, 0, 0x86, 0xdd}, syn(sequence, 1220)[14:]...), outer.Payload)
+		})
+		for sequence := range sent {
+			require.True(t, seen[sequence], "missing packet %d; received %d of %d", sequence, len(seen), sent)
+		}
+		require.Len(t, seen, int(sent))
+		t.Logf("%d numbered GRE packets verified across TCP6 growth", sent)
 	})
 
 	testFramework.Run("Admitted_Datagram_Is_Tunnelled_And_Pinned", func(testFramework *framework.TestFramework, t *testing.T) {
@@ -294,24 +639,19 @@ func testL3B(testFramework *framework.TestFramework) {
 		requireTunnelledToReal(t, frame, "l3b-admitted")
 
 		requirePacketDelta(t, serviceBefore, l3bServiceCounters(t, testFramework), map[string]uint64{
-			"incoming": 1, "real/0": 1,
+			"incoming": 1, "forwarded": 1,
 			"filter_rejected": 0, "real_disabled": 0, "ring_empty": 0,
 		})
 		requirePacketDelta(t, moduleBefore, l3bModuleCounters(t, testFramework), map[string]uint64{
 			"rx": 1, "tx": 1, "drop": 0,
 		})
 
-		sessions := l3bSessions(t, testFramework)
-		require.Len(t, sessions, 1, "the admitted datagram is pinned as the only session")
-		require.Equal(t, ipv4Bytes(l3bClientIP), sessions[0].SourceAddress)
-		require.Equal(t, uint32(l3bClientPort), sessions[0].SourcePort)
-		require.Equal(t, ipv4Bytes(l3bRealIP), sessions[0].RealAddress)
+		trafficStep(t, testFramework, "pin")
 	})
 
 	testFramework.Run("Datagram_Outside_Source_Filter_Is_Dropped", func(testFramework *framework.TestFramework, t *testing.T) {
 		serviceBefore := l3bServiceCounters(t, testFramework)
 		moduleBefore := l3bModuleCounters(t, testFramework)
-		pinned := l3bSessions(t, testFramework)
 
 		frames, err := testFramework.SendPacketAndCaptureAllUnfiltered(
 			0, 0, l3bDatagram(l3bOutsiderIP, "l3b-rejected"), 300*time.Millisecond,
@@ -327,17 +667,302 @@ func testL3B(testFramework *framework.TestFramework) {
 		}
 
 		requirePacketDelta(t, serviceBefore, l3bServiceCounters(t, testFramework), map[string]uint64{
-			"incoming": 1, "filter_rejected": 1,
-			"real/0": 0, "real_disabled": 0, "ring_empty": 0,
+			"incoming": 0, "filter_rejected": 0,
+			"forwarded": 0, "real_disabled": 0, "ring_empty": 0,
 		})
-		// The module's own accounting shows it dropped the datagram; the
-		// capture above is limited to this port and its window.
 		requirePacketDelta(t, moduleBefore, l3bModuleCounters(t, testFramework), map[string]uint64{
-			"rx": 1, "tx": 0, "drop": 1,
+			"rx": 0, "tx": 0, "drop": 0,
 		})
-		require.Equal(
-			t, pinned, l3bSessions(t, testFramework),
-			"a refused datagram leaves the sessions as they were",
-		)
+		trafficStep(t, testFramework, "unchanged")
 	})
+	testFramework.Run("Reverse_ICMP_delivery_and_fanout", func(machine *framework.TestFramework, t *testing.T) {
+		for _, owned := range []bool{true, false} {
+			port := l3bClientPort
+			destination := l3bRealIP
+			if !owned {
+				port++
+				destination = "192.0.2.2"
+			}
+			quoted := createNAT64Packet(net.ParseIP(l3bVirtualIP), net.ParseIP(l3bClientIP), &layers.UDP{SrcPort: l3bVirtualPort, DstPort: port}, []byte("reverse-udp"))
+			message := createNAT64Packet(net.ParseIP("10.0.0.9"), net.ParseIP(l3bVirtualIP), &layers.ICMPv4{TypeCode: layers.CreateICMPv4TypeCode(layers.ICMPv4TypeDestinationUnreachable, 3)}, quoted[14:])
+			frame, err := machine.SendPacketAndCapture(0, 0, message, 2*time.Second)
+			require.NoError(t, err)
+			require.Len(t, frame, len(message)+20)
+			require.Equal(t, ipv4Bytes(destination), frame[30:34])
+			require.Equal(t, message[14:], frame[34:])
+			buffer := gopacket.NewSerializeBuffer()
+			require.NoError(t, gopacket.SerializeLayers(buffer, gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}, &layers.IPv4{Version: 4, IHL: 5, Id: 1, TTL: 64, Protocol: layers.IPProtocolIPv4, SrcIP: net.ParseIP("192.0.2.2"), DstIP: net.ParseIP("10.0.0.100")}, gopacket.Payload(message[14:])))
+			clone := append(bytes.Clone(message[:14]), buffer.Bytes()...)
+			if owned {
+				frame, err = machine.SendPacketAndCapture(0, 0, clone, 2*time.Second)
+				require.NoError(t, err)
+				require.Len(t, frame, len(message)+20)
+				require.Equal(t, ipv4Bytes(l3bRealIP), frame[30:34])
+				require.Equal(t, message[14:], frame[34:])
+				// Owned delivery refreshes the deadline; fanout and a clone miss must not.
+				trafficStep(t, machine, "pin")
+			} else {
+				trafficStep(t, machine, "unchanged")
+				output, err := machine.ExecuteCommand(machine.Paths.CLI("yanet-cli-unrdup") +
+					" show --name reverse --format json --endpoint grpcs://127.0.0.1:8443" +
+					" --ca /mnt/config/ca.pem --client-cert /mnt/config/client.pem --client-key /mnt/config/client.key")
+				require.NoError(t, err, output)
+				var view struct {
+					Name     string
+					Revision string
+					Observed struct {
+						Adopted bool
+						Budgets []struct {
+							CreditMilli uint64 `json:"credit_milli"`
+							FanoutReady bool   `json:"fanout_ready"`
+						}
+					}
+				}
+				require.NoError(t, json.Unmarshal([]byte(output), &view))
+				require.Equal(t, "reverse", view.Name)
+				require.Regexp(t, "^[0-9a-f]{64}$", view.Revision)
+				require.True(t, view.Observed.Adopted)
+				require.Len(t, view.Observed.Budgets, 1)
+				require.True(t, view.Observed.Budgets[0].FanoutReady)
+				require.EqualValues(t, 1000, view.Observed.Budgets[0].CreditMilli)
+				t.Log("unrdup CLI: one token left after fanout, before clone miss")
+				frames, err := machine.SendPacketAndCaptureAllUnfiltered(0, 0, clone, 300*time.Millisecond)
+				require.NoError(t, err)
+				for _, frame := range frames {
+					require.NotContains(t, string(frame), "reverse-udp")
+				}
+			}
+		}
+		trafficStep(t, machine, "fanout")
+		trafficStep(t, machine, "unchanged")
+	})
+	startControlplane := func(t *testing.T, machine *framework.TestFramework, config string) {
+		t.Helper()
+		paths := machine.Paths
+		require.NoError(t, machine.StartGuestService("yanet-controlplane", paths.BuildDir+"/controlplane/yanet-controlplane", "-c", config))
+		if !assert.Eventually(t, func() bool {
+			_, err := machine.ExecuteCommand(paths.CLI("yanet-cli-ready") + " controlplane --endpoint grpc://127.0.0.1:8080 --format json")
+			return err == nil
+		}, 45*time.Second, time.Second) {
+			t.Fatal(machine.GuestServiceFailure("controlplane restart", fmt.Errorf("not ready with %s", config), "yanet-controlplane"))
+		}
+	}
+	testFramework.Run("Controlplane_restart_with_live_pin", func(machine *framework.TestFramework, t *testing.T) {
+		trafficStep(t, machine, "wlc")
+		trafficStep(t, machine, "lost-rpc")
+		trafficStep(t, machine, "resize")
+		require.NoError(t, machine.StopGuestService("yanet-controlplane"))
+		frame, err := machine.SendPacketAndCapture(0, 0, l3bDatagram(l3bClientIP, "copy-without-control"), 2*time.Second)
+		require.NoError(t, err)
+		requireTunnelledToReal(t, frame, "copy-without-control")
+		startControlplane(t, machine, machine.Paths.ConfigDir+"/controlplane.yaml")
+		trafficStep(t, machine, "recover")
+		trafficStep(t, machine, "enable")
+		trafficStep(t, machine, "read-target")
+		frame, err = machine.SendPacketAndCapture(0, 0, l3bDatagram(l3bClientIP, "after-control-restart"), 2*time.Second)
+		require.NoError(t, err)
+		requireTunnelledToReal(t, frame, "after-control-restart")
+		trafficStep(t, machine, "repin")
+	})
+	testFramework.Run("Failed_checker_blocks_existing_pin", func(machine *framework.TestFramework, t *testing.T) {
+		trafficStep(t, machine, "disable")
+		checkDeniedUDP(t, machine, "after-health")
+		trafficStep(t, machine, "both-unchanged")
+		trafficStep(t, machine, "enable")
+		trafficStep(t, machine, "tcp6-refresh")
+		trafficStep(t, machine, "read-target")
+		checkL3BOperatorProcess(t, machine, inventoryDirectory)
+		trafficStep(t, machine, "exclude")
+		trafficStep(t, machine, "reverse-before")
+		acl := func() map[string][]uint64 {
+			return selectedCounterValues(t, machine, "--kind module --module-type acl --module-name acl0", nil, "rx", "tx", "drop")
+		}
+		silent := func(packet []byte, marker string) {
+			t.Helper()
+			before := acl()
+			frames, err := machine.SendPacketAndCaptureAllUnfiltered(0, 0, packet, 300*time.Millisecond)
+			require.NoError(t, err)
+			for _, frame := range frames {
+				require.False(t, bytes.Contains(frame, []byte(marker)))
+			}
+			requirePacketDelta(t, before, acl(), map[string]uint64{"rx": 1, "tx": 1, "drop": 0})
+		}
+		for _, port := range []layers.UDPPort{l3bClientPort, l3bClientPort + 1} {
+			quoted := createNAT64Packet(net.ParseIP(l3bVirtualIP), net.ParseIP(l3bClientIP),
+				&layers.UDP{SrcPort: l3bVirtualPort, DstPort: port}, []byte("excluded-quote"))
+			msg := createNAT64Packet(net.ParseIP("10.0.0.9"), net.ParseIP(l3bVirtualIP),
+				&layers.ICMPv4{TypeCode: layers.CreateICMPv4TypeCode(layers.ICMPv4TypeDestinationUnreachable, 3)}, quoted[14:])
+			silent(msg, "excluded-quote")
+			buf := gopacket.NewSerializeBuffer()
+			require.NoError(t, gopacket.SerializeLayers(buf, gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true},
+				&layers.IPv4{Version: 4, IHL: 5, Id: 1, TTL: 64, Protocol: layers.IPProtocolIPv4,
+					SrcIP: net.ParseIP("192.0.2.2"), DstIP: net.ParseIP("10.0.0.100")}, gopacket.Payload(msg[14:])))
+			silent(append(bytes.Clone(msg[:14]), buf.Bytes()...), "excluded-quote")
+		}
+		before := l3bModuleCounters(t, machine)
+		silent(createNAT64Packet(net.ParseIP(l3bClientIP), net.ParseIP(l3bVirtualIP),
+			&layers.ICMPv4{TypeCode: layers.CreateICMPv4TypeCode(layers.ICMPv4TypeEchoRequest, 0), Id: 41, Seq: 10},
+			[]byte("excluded-echo")), "excluded-echo")
+		requirePacketDelta(t, before, l3bModuleCounters(t, machine), map[string]uint64{"rx": 1, "tx": 0, "drop": 1})
+		checkDeniedUDP(t, machine, "after-exclusion")
+		trafficStep(t, machine, "reverse-after")
+		trafficStep(t, machine, "both-unchanged")
+	})
+	testFramework.Run("Remove_active_real_under_UDP_traffic", func(machine *framework.TestFramework, t *testing.T) {
+		trafficStep(t, machine, "rebind-udp")
+		trafficStep(t, machine, "enable")
+		read := func() map[string][]uint64 {
+			return selectedCounterValues(t, machine, "--kind module --module-type l3b --module-name "+l3bModuleName,
+				nil, "rx", "tx", "drop", "session_read", "session_refresh", "ring_empty",
+			)
+		}
+		build := func(sequence uint32) []byte {
+			return createNAT64Packet(net.ParseIP(l3bClientIP), net.ParseIP(l3bVirtualIP),
+				&layers.UDP{SrcPort: l3bClientPort + layers.UDPPort(sequence%2), DstPort: l3bVirtualPort},
+				binary.BigEndian.AppendUint32([]byte("l3b-remove-real"), sequence))
+		}
+		// Pin both flows before a second server can enter the selector.
+		second := build(1)
+		copy(second, framework.MustParseMAC("52:54:00:11:00:03"))
+		frame, err := machine.SendPacketAndCapture(1, 0, second, 2*time.Second)
+		require.NoError(t, err)
+		require.Equal(t, ipv4Bytes(l3bRealIP), frame[30:34])
+		require.Equal(t, second[14:], frame[34:])
+		trafficStep(t, machine, "add-real")
+		for _, tc := range []struct{ config, health, step, destination string }{
+			{"pair.yaml", "enable-pair", "remove-pinned", l3bRealIP},
+			{"survivor.yaml", "enable", "remove-real", l3bSurvivorIP},
+		} {
+			// Keep both flow keys active while the checker assignment changes.
+			func() {
+				before := read()
+				var inputs [2]*framework.SocketClient
+				for i := range inputs {
+					client, err := machine.GetSocketClient(i)
+					require.NoError(t, err)
+					require.NoError(t, client.Connect())
+					inputs[i] = client
+				}
+				stop := make(chan struct{})
+				done := make(chan struct{})
+				var sent uint32
+				var sendErr error
+				mac := framework.MustParseMAC("52:54:00:11:00:03")
+				go func() {
+					defer close(done)
+					ticker := time.NewTicker(5 * time.Millisecond)
+					defer ticker.Stop()
+					for {
+						for i, input := range inputs {
+							packet := build(sent)
+							if i == 1 {
+								copy(packet, mac)
+							}
+							if sendErr = input.SendPacket(packet, ""); sendErr != nil {
+								return
+							}
+							sent++
+						}
+						select {
+						case <-stop:
+							return
+						case <-ticker.C:
+						}
+					}
+				}()
+				frames, err := inputs[0].CaptureDuring(func() {
+					defer func() { close(stop); <-done }()
+					require.NoError(t, machine.StopGuestService("yanet-controlplane"))
+					startControlplane(t, machine, "/mnt/config/"+tc.config)
+				})
+				require.NoError(t, err)
+				require.NoError(t, sendErr)
+				require.Greater(t, sent, uint32(2))
+				require.Eventually(t, func() bool { return read()["rx"][0]-before["rx"][0] >= uint64(sent) }, 5*time.Second, 100*time.Millisecond)
+				// The original checker can still authorize a prefix of each
+				// flow until takeover. The second restart begins unassigned.
+				after := read()
+				forwarded := uint64(len(frames))
+				require.Less(t, forwarded, uint64(sent))
+				if tc.config == "survivor.yaml" {
+					require.Zero(t, forwarded)
+				}
+				next := [2]uint32{0, 1}
+				for _, frame := range frames {
+					require.Len(t, frame, 34+len(build(0))-14)
+					require.Equal(t, ipv4Bytes(l3bRealIP), frame[30:34])
+					worker := binary.BigEndian.Uint32(frame[len(frame)-4:]) % 2
+					require.Equal(t, build(next[worker])[14:], frame[34:])
+					next[worker] += 2
+				}
+				requirePacketDelta(t, before, after, map[string]uint64{"rx": uint64(sent), "drop": uint64(sent) - forwarded, "tx": forwarded})
+			}()
+			checkDeniedUDP(t, machine, "before-"+tc.config)
+			trafficStep(t, machine, tc.health)
+			before := read()
+			var sequences [2][]uint32
+			sent := stream(t, machine, tc.step, build, func(frame []byte) {
+				packet := gopacket.NewPacket(frame, layers.LayerTypeEthernet, gopacket.Default)
+				outer, ok := packet.NetworkLayer().(*layers.IPv4)
+				require.True(t, ok)
+				require.Equal(t, layers.IPProtocolIPv4, outer.Protocol)
+				require.Equal(t, tc.destination, outer.DstIP.String())
+				datagram, ok := packet.Layer(layers.LayerTypeUDP).(*layers.UDP)
+				require.True(t, ok)
+				require.Len(t, datagram.Payload, len("l3b-remove-real")+4)
+				sequence := binary.BigEndian.Uint32(datagram.Payload[len("l3b-remove-real"):])
+				worker := sequence % 2
+				require.Equal(t, build(sequence)[14:], outer.Payload)
+				sequences[worker] = append(sequences[worker], sequence)
+			})
+			// Drain both flows before distinguishing reordering from a lost packet.
+			after := read()
+			forwarded := [2]uint32{uint32(len(sequences[0])), uint32(len(sequences[1]))}
+			for _, metric := range []string{"rx", "tx", "drop", "session_read", "session_refresh", "ring_empty"} {
+				require.Len(t, before[metric], 2, metric)
+				require.Len(t, after[metric], 2, metric)
+			}
+			t.Logf("UDP capture: sent=%d captured=%v rx=%d tx=%d drop=%d", sent, forwarded,
+				after["rx"][0]-before["rx"][0], after["tx"][0]-before["tx"][0], after["drop"][0]-before["drop"][0],
+			)
+			t.Logf("UDP reasons: session_read=%d session_refresh=%d ring_empty=%d",
+				after["session_read"][0]-before["session_read"][0], after["session_refresh"][0]-before["session_refresh"][0], after["ring_empty"][0]-before["ring_empty"][0],
+			)
+			for worker, flow := range sequences {
+				for idx, sequence := range flow {
+					expected := uint32(2*idx + worker)
+					if sequence != expected {
+						t.Fatalf("worker %d index %d: expected %d, received %d, expected packet found at index %d", worker, idx, expected, sequence, slices.Index(flow, expected))
+					}
+				}
+			}
+			for _, count := range forwarded {
+				require.Positive(t, count)
+				require.Less(t, count, sent/2)
+			}
+			output := forwarded[0] + forwarded[1]
+			requirePacketDelta(t, before, after, map[string]uint64{
+				"rx": uint64(sent), "tx": uint64(output), "drop": uint64(sent - output),
+				"session_read": 0, "session_refresh": 0, "ring_empty": uint64(sent - output),
+			})
+			t.Logf("UDP removal: sent=%d forwarded=%v dropped=%d destination=%s", sent, forwarded, sent-output, tc.destination)
+			checkDeniedUDP(t, machine, "after-"+tc.step)
+		}
+	})
+}
+
+func checkDeniedUDP(t *testing.T, machine *framework.TestFramework, marker string) {
+	t.Helper()
+	acl := func() map[string][]uint64 {
+		return selectedCounterValues(t, machine, "--kind module --module-type acl --module-name acl0", nil, "rx", "tx", "drop")
+	}
+	aclBefore := acl()
+	before := l3bModuleCounters(t, machine)
+	frames, err := machine.SendPacketAndCaptureAllUnfiltered(0, 0, l3bDatagram(l3bClientIP, marker), 300*time.Millisecond)
+	require.NoError(t, err)
+	for _, frame := range frames {
+		require.False(t, bytes.Contains(frame, []byte(marker)))
+	}
+	requirePacketDelta(t, aclBefore, acl(), map[string]uint64{"rx": 1, "tx": 1, "drop": 0})
+	requirePacketDelta(t, before, l3bModuleCounters(t, machine), map[string]uint64{"rx": 1, "tx": 0, "drop": 1})
 }

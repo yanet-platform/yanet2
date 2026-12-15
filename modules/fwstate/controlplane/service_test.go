@@ -195,7 +195,7 @@ func Test_FWStateService_UpdateConfig_InvalidMergedConfigDoesNotPublish(t *testi
 	publishConfig(t, service, &fwstatepb.UpdateConfigRequest{
 		Name: name,
 		SyncConfig: &fwstatepb.SyncConfig{
-			Tcp:                 proto.Uint64(fwstatepb.TTL48Max),
+			Tcp:                 new(fwstatepb.TTL48Max),
 			SyncSuppressTimeout: proto.Uint64(0),
 		},
 	})
@@ -440,7 +440,7 @@ func Test_FWStateService_UpdateConfig_ReportsRefusalStatuses(t *testing.T) {
 	})
 	before := showConfig(t, service, name)
 
-	_, err := service.UpdateConfig(t.Context(), &fwstatepb.UpdateConfigRequest{Name: strings.Repeat("f", 80)})
+	_, err := service.UpdateConfig(t.Context(), &fwstatepb.UpdateConfigRequest{Name: strings.Repeat("f", 256)})
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
 
 	restore := nativetest.LeaveOnly(t, &agent.Agent.BlockAllocator)

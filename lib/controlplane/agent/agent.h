@@ -48,6 +48,8 @@ struct agent {
 	struct dp_config *dp_config;
 	struct cp_config *cp_config;
 	pid_t pid;
+	// Monotonic even if detaching a successor uncovers this agent again.
+	uint32_t superseded;
 	uint64_t memory_limit;
 	uint64_t gen;
 	// Count of live generation references to this agent's modules,
@@ -83,6 +85,8 @@ struct agent {
 
 	uint64_t arena_count;
 	struct agent_arena *arenas;
+	// Native writers retain this identity across registry slot reuse.
+	uint8_t incarnation[16];
 };
 
 struct dp_config *

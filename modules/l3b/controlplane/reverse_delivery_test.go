@@ -1,0 +1,626 @@
+//go:build linux && (amd64 || arm64)
+
+package l3b_test
+
+import (
+	"encoding/binary"
+	"math"
+	"net/netip"
+	"sync/atomic"
+	"testing"
+	"unsafe"
+
+	"github.com/gopacket/gopacket/layers"
+	"github.com/stretchr/testify/require"
+	"github.com/yanet-platform/xnetip"
+
+	"github.com/yanet-platform/yanet2/common/go/filter"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/statemap"
+	"github.com/yanet-platform/yanet2/modules/decap/controlplane/decapshm"
+	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
+	moduleshm "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bshm"
+	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupshm"
+	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
+)
+
+// reverseDeliveryPipeline binds a single quoted endpoint to the adjacent L3B service.
+func reverseDeliveryPipeline(t *testing.T, config objectshm.VirtualServiceConfig, vip netip.Addr, protocol layers.IPProtocol, options ...func(*unrdupshm.Service)) (*nativetest.Dataplane, *objectshm.VirtualService, *layout.L3bSessionTableObject) {
+	t.Helper()
+	dataplane := nativeDataplane(t)
+	service, table := installReverseService(t, dataplane, config, vip, protocol, options...)
+	nativePipeline(t, dataplane, cpconfig.ChainModuleConfig{Type: "unrdup", Name: "reverse"})
+	return dataplane, service, table
+}
+
+func installReverseService(t *testing.T, dataplane *nativetest.Dataplane, config objectshm.VirtualServiceConfig, vip netip.Addr, protocol layers.IPProtocol, options ...func(*unrdupshm.Service)) (*objectshm.VirtualService, *layout.L3bSessionTableObject) {
+	t.Helper()
+	instance := dataplane.Instance()
+	owner, err := agent.Attach(instance, "l3b", 32<<20)
+	require.NoError(t, err)
+	table, err := objectshm.NewSessionTable(owner, "pins", 1, 64, 16)
+	require.NoError(t, err)
+	service, err := objectshm.NewVirtualService(owner, "pins", config, table)
+	require.NoError(t, err)
+	virtual := (*layout.L3bVirtualServiceObject)(unsafe.Pointer(service.Object()))
+	virtual.Incarnation = [32]byte{5}
+	for idx := range uint32(2) {
+		require.NoError(t, service.SetRealServerState(idx, true))
+	}
+	require.NoError(t, service.UpdateRing([]uint32{0}))
+	delivery := cpconfig.WithDelivery(dataplane.Deliver)
+	require.NoError(t, cpconfig.UpdateObjects(instance, []*layout.CpObject{service.Object(), table.Object()}, delivery))
+
+	base := uint16(protocol) << 8
+	rule := moduleshm.DestinationFilterRule{
+		VirtualService: "pins",
+		VIP:            vip,
+		Port:           new(uint32(443)),
+		Protocol:       uint8(protocol),
+		ProtoRanges:    filter.ProtoRanges{{From: base, To: base | 255}},
+	}
+	if vip.Is4() {
+		network, err := xnetip.ContiguousFromCIDR4(vip, 32)
+		require.NoError(t, err)
+		rule.Net4s = []xnetip.Contiguous[xnetip.Network4]{network}
+	} else {
+		network, err := xnetip.ContiguousFromCIDR6(vip, 128)
+		require.NoError(t, err)
+		rule.Net6s = []xnetip.BiContiguous{xnetip.BiContiguousFromContiguous(network)}
+	}
+	module, err := moduleshm.NewConfig(owner, "test", []moduleshm.DestinationFilterRule{rule})
+	require.NoError(t, err)
+	balancer := (*layout.ModuleConfig)(unsafe.Pointer(module))
+	balancer.Incarnation = [32]byte{4}
+	projected := unrdupshm.Service{
+		VIP:               vip,
+		Incarnation:       [32]byte{3},
+		ModuleIncarnation: balancer.Incarnation,
+		Peers:             []netip.Addr{},
+		Locals:            []netip.Addr{netip.MustParseAddr("203.0.113.2"), netip.MustParseAddr("2001:db8:f::2")},
+		Ingress:           "port0", FanoutRate: 10, FanoutBurst: 10,
+		Endpoints: []unrdupshm.Endpoint{{
+			Port:          443,
+			Proto:         uint8(protocol),
+			VSIncarnation: virtual.Incarnation,
+		}},
+	}
+	for _, option := range options {
+		option(&projected)
+	}
+	distributor, err := unrdupshm.NewConfig(owner, "reverse", xnetip.MustParseNetwork4("203.0.113.2/32"), xnetip.MustParseNetwork6("2001:db8:f::2/128"), []unrdupshm.Service{projected})
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{distributor, module}, delivery))
+	return service, (*layout.L3bSessionTableObject)(unsafe.Pointer(table.Object()))
+}
+
+// Test_L3B_ReverseICMPAdmission verifies that integrity precedes type and quote checks on both inputs.
+func Test_L3B_ReverseICMPAdmission(t *testing.T) {
+	for _, family := range []struct {
+		name, client, vip, router string
+	}{
+		{"IPv4", "198.51.100.7", "192.0.2.20", "203.0.113.9"},
+		{"IPv6", "2001:db8:c::7", "2001:db8:a::20", "2001:db8:d::1"},
+	} {
+		vip := netip.MustParseAddr(family.vip)
+		client := netip.MustParseAddr(family.client)
+		router := netip.MustParseAddr(family.router)
+		peer := netip.MustParseAddr("203.0.113.1")
+		local := netip.MustParseAddr("203.0.113.2")
+		for _, path := range []string{"direct", "tunnel"} {
+			t.Run(family.name+"/"+path, func(t *testing.T) {
+				dataplane, _, table := reverseDeliveryPipeline(t, sessionConfig(), vip, layers.IPProtocolUDP, func(service *unrdupshm.Service) {
+					service.Peers = []netip.Addr{peer}
+				})
+				generation, err := dataplane.Instance().Pin()
+				require.NoError(t, err)
+				defer generation.Release()
+				positions, known := cpconfig.ModulePositions(generation, "unrdup", "reverse")
+				require.True(t, known)
+				require.Len(t, positions, 1)
+				balancer, known := cpconfig.ModulePositions(generation, "l3b", "test")
+				require.True(t, known)
+				require.Len(t, balancer, 1)
+				module := (*layout.UnrdupModuleConfig)(unsafe.Pointer(generation.LookupModule("unrdup", "reverse")))
+				bucket := module.Services.Get()
+				credit, last := bucket.Credit, bucket.LastMs
+				var packets, bytes uint64
+				want := map[string][]uint64{}
+				check := func(frame []byte, reason string) {
+					t.Helper()
+					if path == "tunnel" {
+						frame = reverseICMPClone(t, frame, peer, local)
+					}
+					result, err := dataplane.Round(0, 0, frame)
+					require.NoError(t, err)
+					require.Empty(t, result.Output)
+					require.Len(t, result.Drop, 1)
+					require.Equal(t, credit, bucket.Credit)
+					require.Equal(t, last, bucket.LastMs)
+					require.Zero(t, table.Table.Head.Load().KeyCursor)
+					require.Zero(t, *table.WorkerCursors.Get())
+					dataplane.RequireModuleCounter(t, balancer[0], "rx", 0, 0)
+					packets++
+					bytes += uint64(len(frame))
+					want["rx"], want["drop"] = []uint64{packets, bytes}, []uint64{packets, bytes}
+					add := func(name string) {
+						if want[name] == nil {
+							want[name] = []uint64{0, 0}
+						}
+						want[name][0]++
+						want[name][1] += uint64(len(frame))
+					}
+					add(reason)
+					// The trusted envelope is accepted before its quote is parsed.
+					if path == "tunnel" && (reason == "unrdup_quote_ports" || reason == "unrdup_malformed_quote" || reason == "unrdup_quote_fragment") {
+						add("unrdup_tunneled_received")
+					}
+					counts, err := generation.ModuleCounters(positions[0], nil)
+					require.NoError(t, err)
+					actual := map[string][]uint64{}
+					for _, counter := range counts {
+						for _, value := range counter.Values[0] {
+							if value != 0 {
+								actual[counter.Name] = counter.Values[0]
+							}
+						}
+					}
+					require.Equal(t, want, actual, reason)
+				}
+				_, frame := reverseICMPVariant(t, client, vip, router, layers.IPProtocolUDP, 53001, 443, "partial second port")
+				offset, unsupported, badChecksum := 34, byte(4), "unrdup_bad_icmp4_checksum"
+				if vip.Is6() {
+					offset, unsupported, badChecksum = 54, 100, "unrdup_bad_icmp6_checksum"
+				}
+				message := frame[offset:]
+				original := append([]byte(nil), message...)
+				seal := func() {
+					clear(message[2:4])
+					sum := reverseChecksum(message)
+					if vip.Is6() {
+						pseudo := binary.BigEndian.AppendUint32(nil, uint32(len(message)))
+						sum = reverseChecksum(frame[22:54], binary.BigEndian.AppendUint32(pseudo, 58), message)
+					}
+					binary.BigEndian.PutUint16(message[2:4], sum)
+				}
+				message[0] = unsupported
+				clear(message[1:8])
+				seal()
+				check(frame, "unrdup_unsupported_icmp")
+				message[2] ^= 1
+				check(frame, badChecksum)
+				if vip.Is4() {
+					frame[24] ^= 1
+					check(frame, "unrdup_bad_ipv4_checksum")
+					frame[24] ^= 1
+					message[0] = 5
+					copy(message[4:8], router.AsSlice())
+					seal()
+					check(frame, "unrdup_unsupported_icmp")
+				}
+				copy(message, original)
+				check(frame, "unrdup_quote_ports")
+				message[8] = 0
+				seal()
+				check(frame, "unrdup_malformed_quote")
+				_, frame = reverseICMPVariant(t, client, vip, router, layers.IPProtocolUDP, 53001, 443, "first fragment")
+				message = frame[offset:]
+				quote := message[8:]
+				if vip.Is4() {
+					binary.BigEndian.PutUint16(quote[6:8], 1)
+					clear(quote[10:12])
+					binary.BigEndian.PutUint16(quote[10:12], reverseChecksum(quote[:20]))
+				} else {
+					binary.BigEndian.PutUint16(quote[42:44], 8)
+				}
+				seal()
+				check(frame, "unrdup_quote_fragment")
+				_, frame = reverseICMPFrames(t, client, vip, router, layers.IPProtocolUDP, 53001, 443)
+				message = frame[offset:]
+				message[0] = unsupported
+				clear(message[1:8])
+				seal()
+				check(frame, "unrdup_unsupported_icmp")
+				if vip.Is4() {
+					message[0] = 5
+					copy(message[4:8], router.AsSlice())
+					seal()
+					check(frame, "unrdup_unsupported_icmp")
+				}
+			})
+		}
+	}
+}
+
+// Test_L3B_ReverseICMPRevalidation verifies that an ownership verdict cannot
+// revive an expired pin, force reselection or bypass a failed commit.
+func Test_L3B_ReverseICMPRevalidation(t *testing.T) {
+	client := netip.MustParseAddr("198.51.100.7")
+	vip := netip.MustParseAddr("192.0.2.20")
+	router := netip.MustParseAddr("203.0.113.9")
+	for _, tc := range []struct {
+		name, reason string
+		samples      []uint64
+	}{
+		{"expired before delivery", "reverse_expired", []uint64{60999, 61000}},
+		{"expired after preparation", "reverse_expired", []uint64{60998, 60999, 61000}},
+		{"disabled", "invalid_pin", []uint64{1001, 1002}},
+		{"unavailable clock", "unrdup_indeterminate", []uint64{math.MaxUint64}},
+		{"failed refresh", "session_refresh", []uint64{1001, 1002, 1003}},
+		{"OPS suppresses UDP refresh", "", []uint64{1001, 1002, 1003}},
+		{"OPS retains TCP refresh", "", []uint64{1001, 1002, 1003}},
+		{"different port", "unrdup_not_owned", []uint64{1001}},
+		{"portless", "", []uint64{1001, 1002, 1003}},
+		{"both ports", "", []uint64{1001, 1002, 1003}},
+		{"first fragment", "", []uint64{1001, 1002, 1003}},
+		{"partial second port", "unrdup_quote_ports", nil},
+		{"other VIP", "unrdup_misaddressed", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := sessionConfig()
+			config.SessionTimeouts.Other = 12345
+			protocol := layers.IPProtocolUDP
+			if tc.name == "OPS retains TCP refresh" {
+				protocol = layers.IPProtocolTCP
+			}
+			port, variant := uint16(53001), "full"
+			switch tc.name {
+			case "portless", "different port":
+				port++
+			case "both ports", "first fragment", "partial second port", "other VIP":
+				variant = tc.name
+			}
+			if tc.name == "portless" || tc.name == "partial second port" {
+				config.Flags = objectshm.PureL3
+			}
+			dataplane, service, table := reverseDeliveryPipeline(t, config, vip, protocol)
+			request, _ := reverseICMPFrames(t, client, vip, router, protocol, 53001, 443)
+			_, message := reverseICMPVariant(t, client, vip, router, protocol, port, 443, variant)
+			first, err := dataplane.TimedSegmentedRound(0, 0, []uint64{990, 1000}, nil, [][]byte{request})
+			require.NoError(t, err)
+			require.Len(t, first.Output, 1)
+			require.NoError(t, service.UpdateRing([]uint32{1}))
+			front := table.Table.Head.Load()
+			pin := (*layout.L3sValue)(statemap.Value(front, 0))
+			switch tc.name {
+			case "disabled":
+				require.NoError(t, service.SetRealServerState(0, false))
+			case "failed refresh":
+				pin.Sequence = math.MaxUint64 - 1
+			case "OPS suppresses UDP refresh", "OPS retains TCP refresh":
+				(*layout.L3bVirtualServiceObject)(unsafe.Pointer(service.Object())).VirtualService.Flags |= objectshm.UDPOps
+			}
+			before := *pin
+			var result *nativetest.RoundResult
+			if tc.samples == nil {
+				result, err = dataplane.Round(0, 0, message)
+			} else {
+				result, err = dataplane.TimedSegmentedRound(0, 0, tc.samples, nil, [][]byte{message})
+			}
+			require.NoError(t, err)
+			require.EqualValues(t, 1, front.KeyCursor)
+			require.EqualValues(t, 1, *table.WorkerCursors.Get())
+			generation, err := dataplane.Instance().Pin()
+			require.NoError(t, err)
+			defer generation.Release()
+			positions, known := cpconfig.ModulePositions(generation, "unrdup", "reverse")
+			require.True(t, known)
+			require.Len(t, positions, 1)
+			if tc.reason != "" {
+				require.Empty(t, result.Output)
+				if tc.name == "different port" {
+					require.Equal(t, [][]byte{message}, result.Drop)
+					dataplane.RequireModuleCounter(t, positions[0], "drop", 0, 0)
+				} else {
+					require.Len(t, result.Drop, 1)
+					dataplane.RequireModuleCounter(t, positions[0], "drop", 1, uint64(len(message)))
+				}
+				require.Equal(t, before, *pin)
+				if len(tc.samples) <= 1 {
+					counts, err := generation.ModuleCounters(positions[0], []string{tc.reason})
+					require.NoError(t, err)
+					require.Len(t, counts, 1)
+					values := []uint64{1}
+					if tc.reason == "unrdup_quote_ports" {
+						values = append(values, uint64(len(message)))
+					}
+					require.Equal(t, [][]uint64{values}, counts[0].Values)
+				} else {
+					require.Equal(t, [2]uint64{1, uint64(len(message))}, nativeServiceAmounts(t, dataplane.Instance(), "pins", tc.reason))
+				}
+				return
+			}
+			require.Empty(t, result.Drop)
+			require.Len(t, result.Output, 1)
+			require.Equal(t, message[14:], result.Output[0][34:])
+			if tc.name != "OPS suppresses UDP refresh" {
+				before.Sequence += 2
+				before.ExpiresAt = 1003 + 12345
+			}
+			require.Equal(t, before, *pin)
+		})
+	}
+}
+
+// Test_L3B_ReverseSegments verifies that the distributor counts complete frames even on a late delivery failure.
+func Test_L3B_ReverseSegments(t *testing.T) {
+	client := netip.MustParseAddr("198.51.100.7")
+	vip := netip.MustParseAddr("192.0.2.20")
+	router := netip.MustParseAddr("203.0.113.9")
+	dataplane, _, table := reverseDeliveryPipeline(t, sessionConfig(), vip, layers.IPProtocolUDP, func(service *unrdupshm.Service) {
+		service.Peers = []netip.Addr{netip.MustParseAddr("203.0.113.1")}
+	})
+	generation, err := dataplane.Instance().Pin()
+	require.NoError(t, err)
+	defer generation.Release()
+	positions, known := cpconfig.ModulePositions(generation, "unrdup", "reverse")
+	require.True(t, known)
+	require.Len(t, positions, 1)
+	bucket := (*layout.UnrdupModuleConfig)(unsafe.Pointer(generation.LookupModule("unrdup", "reverse"))).Services.Get()
+	credit, last := bucket.Credit, bucket.LastMs
+	request, message := reverseICMPFrames(t, client, vip, router, layers.IPProtocolUDP, 53001, 443)
+	first, err := dataplane.TimedSegmentedRound(0, 0, []uint64{990, 1000}, nil, [][]byte{request})
+	require.NoError(t, err)
+	require.Len(t, first.Output, 1)
+	front := table.Table.Head.Load()
+	key, pin, err := objectshm.ReadSlot(front, 0)
+	require.NoError(t, err)
+	const limit = 14 + math.MaxUint16 - 20
+	var drops, dropped uint64
+	for _, tc := range []struct {
+		length  int
+		room    uint16
+		reason  string
+		samples []uint64
+	}{
+		{limit, 19, "encap_buffer", []uint64{1001, 1002}},
+		{limit + 1, 19, "encap_length", []uint64{1003, 1004}},
+		{limit, 20, "", []uint64{1005, 1006, 1007}},
+	} {
+		frame := make([]byte, tc.length)
+		copy(frame, message)
+		binary.BigEndian.PutUint16(frame[16:18], uint16(len(frame)-14))
+		clear(frame[24:26])
+		binary.BigEndian.PutUint16(frame[24:26], reverseChecksum(frame[14:34]))
+		clear(frame[36:38])
+		binary.BigEndian.PutUint16(frame[36:38], reverseChecksum(frame[34:]))
+		result, err := dataplane.TimedSegmentedRound(0, 0, tc.samples, []uint16{tc.room}, [][]byte{frame[:128], frame[128:]})
+		require.NoError(t, err)
+		require.Equal(t, credit, bucket.Credit)
+		require.Equal(t, last, bucket.LastMs)
+		require.EqualValues(t, 1, *table.WorkerCursors.Get())
+		if tc.reason == "" {
+			require.Len(t, result.Output, 1)
+			require.Len(t, result.Output[0], len(frame)+20)
+			dataplane.RequireModuleCounter(t, positions[0], "tx", 2, uint64(len(request)+len(frame)+20))
+		} else {
+			require.Empty(t, result.Output)
+			require.Equal(t, [][]byte{frame}, result.Drop)
+			currentKey, current, err := objectshm.ReadSlot(front, 0)
+			require.NoError(t, err)
+			require.Equal(t, key, currentKey)
+			require.Equal(t, pin, current)
+			require.Equal(t, [2]uint64{1, uint64(len(frame))}, nativeServiceAmounts(t, dataplane.Instance(), "pins", tc.reason))
+			drops++
+			dropped += uint64(len(frame))
+		}
+		dataplane.RequireModuleCounter(t, positions[0], "drop", drops, dropped)
+	}
+	dataplane.RequireModuleCounter(t, positions[0], "rx", 4, uint64(len(request))+dropped+limit)
+}
+
+// Test_L3B_ReverseICMPDelivery verifies that only the matching client's error reaches the pin and refreshes it with Other.
+func Test_L3B_ReverseICMPDelivery(t *testing.T) {
+	for _, tc := range []struct{ family, client, vip, router string }{
+		{"IPv4", "198.51.100.7", "192.0.2.20", "203.0.113.9"},
+		{"IPv6", "2001:db8:c::7", "2001:db8:a::20", "2001:db8:d::1"},
+	} {
+		for _, protocol := range []layers.IPProtocol{layers.IPProtocolTCP, layers.IPProtocolUDP} {
+			t.Run(tc.family+"/"+protocol.String(), func(t *testing.T) {
+				client := netip.MustParseAddr(tc.client)
+				vip := netip.MustParseAddr(tc.vip)
+				router := netip.MustParseAddr(tc.router)
+				request, message := reverseICMPFrames(t, client, vip, router, protocol, 53001, 443)
+				_, other := reverseICMPVariant(t, client, vip, router, protocol, 53001, 443, "other client")
+				config := sessionConfig()
+				config.SessionTimeouts.Other = 12345
+				config.SourceFilterRules[0].Net6s = []xnetip.BiContiguous{filter.UnspecifiedIPv6}
+				dataplane, service, table := reverseDeliveryPipeline(t, config, vip, protocol)
+				generation, err := dataplane.Instance().Pin()
+				require.NoError(t, err)
+				defer generation.Release()
+				positions, known := cpconfig.ModulePositions(generation, "unrdup", "reverse")
+				require.True(t, known)
+				require.Len(t, positions, 1)
+				checkOwnership := func(owned, missed uint64) {
+					t.Helper()
+					counts, err := generation.ModuleCounters(positions[0], []string{"unrdup_owned", "unrdup_not_owned", "unrdup_indeterminate"})
+					require.NoError(t, err)
+					got := map[string]uint64{}
+					for _, counter := range counts {
+						require.Len(t, counter.Values, 1)
+						require.Len(t, counter.Values[0], 1)
+						got[counter.Name] = counter.Values[0][0]
+					}
+					require.Equal(t, map[string]uint64{"unrdup_owned": owned, "unrdup_not_owned": missed, "unrdup_indeterminate": 0}, got)
+				}
+				position := table.WorkerCursors.Get()
+				require.NotNil(t, position)
+				front := table.Table.Head.Load()
+				require.NotNil(t, front)
+				wantKey := layout.L3sKey{Family: 4, Transport: uint8(protocol), SrcPort: 53001, DstPort: 443, PortsPresent: 1}
+				tunnelProtocol := byte(4)
+				if vip.Is6() {
+					wantKey.Family, tunnelProtocol = 6, 41
+				}
+				copy(wantKey.SrcAddr[:], client.AsSlice())
+				copy(wantKey.DstAddr[:], vip.AsSlice())
+				readPin := func() layout.L3sValue {
+					t.Helper()
+					require.EqualValues(t, 1, atomic.LoadUint64(position))
+					require.EqualValues(t, 1, front.KeyCursor)
+					key, value, err := objectshm.ReadSlot(front, 0)
+					require.NoError(t, err)
+					require.Equal(t, wantKey, key)
+					require.Equal(t, config.RealServers[0].Incarnation, value.Incarnation)
+					require.Zero(t, value.Suppressed)
+					return value
+				}
+
+				first, err := dataplane.Round(0, 0, request)
+				require.NoError(t, err)
+				require.Empty(t, first.Drop)
+				require.Len(t, first.Output, 1)
+				require.Len(t, first.Output[0], len(request)+20)
+				require.Equal(t, config.RealServers[0].DestinationAddress.AsSlice(), first.Output[0][30:34])
+				original := readPin()
+				checkOwnership(0, 0)
+				// Only a lookup can still reach A. Any new selection would pick B.
+				require.NoError(t, service.UpdateRing([]uint32{1}))
+				before, err := objectshm.MonotonicMillis()
+				require.NoError(t, err)
+				result, err := dataplane.Round(0, 0, message)
+				require.NoError(t, err)
+				after, err := objectshm.MonotonicMillis()
+				require.NoError(t, err)
+				require.Empty(t, result.Drop)
+				require.Len(t, result.Output, 1)
+				frame := result.Output[0]
+				require.Len(t, frame, len(message)+20)
+				require.Equal(t, []byte{0x08, 0x00, 0x45}, frame[12:15])
+				require.EqualValues(t, len(frame)-14, binary.BigEndian.Uint16(frame[16:18]))
+				require.Equal(t, tunnelProtocol, frame[23])
+				requireReverseChecksum(t, frame[14:34])
+				require.Equal(t, []byte{198, 51, 100, 1}, frame[26:30])
+				require.Equal(t, config.RealServers[0].DestinationAddress.AsSlice(), frame[30:34])
+				require.Equal(t, message[14:], frame[34:])
+				refreshed := readPin()
+				lifetime := uint64(config.SessionTimeouts.Other)
+				require.GreaterOrEqual(t, refreshed.ExpiresAt, before+lifetime)
+				require.LessOrEqual(t, refreshed.ExpiresAt, after+lifetime)
+				require.Less(t, refreshed.ExpiresAt, original.ExpiresAt)
+				original.ExpiresAt = refreshed.ExpiresAt
+				original.Sequence += 2
+				require.Equal(t, original, refreshed)
+				checkOwnership(1, 0)
+
+				miss, err := dataplane.Round(0, 0, other)
+				require.NoError(t, err)
+				require.Empty(t, miss.Output)
+				require.Equal(t, refreshed, readPin())
+				checkOwnership(1, 1)
+			})
+		}
+	}
+}
+
+// Test_L3B_ReverseCloneLabel verifies that both peer copies inherit the last
+// removed label across redirects while a new IPv6 envelope starts at zero.
+func Test_L3B_ReverseCloneLabel(t *testing.T) {
+	vip := netip.MustParseAddr("192.0.2.20")
+	local4, peer4 := netip.MustParseAddr("203.0.113.2"), netip.MustParseAddr("203.0.113.1")
+	local6, peer6 := netip.MustParseAddr("2001:db8:f::2"), netip.MustParseAddr("2001:db8:e::1")
+	_, message := reverseICMPFrames(t, netip.MustParseAddr("198.51.100.7"), vip, netip.MustParseAddr("203.0.113.9"), layers.IPProtocolUDP, 53001, 443)
+	want4 := reverseICMPClone(t, message, local4, peer4)
+	want6 := reverseICMPClone(t, message, local6, peer6)
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{
+		Workers: 1, CPMemory: 128 << 20,
+		Devices: []string{"port0", "port1"}, DeviceTypes: []string{"plain"},
+		Modules:     []string{"decap", "forward", "unrdup", "l3b"},
+		ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table"},
+	})
+	instance := dataplane.Instance()
+	delivery := cpconfig.WithDelivery(dataplane.Deliver)
+	_, table := installReverseService(t, dataplane, sessionConfig(), vip, layers.IPProtocolUDP, func(service *unrdupshm.Service) {
+		service.Peers = []netip.Addr{peer4, peer6}
+		service.FanoutRate, service.FanoutBurst = 1, 8
+	})
+	topology, err := agent.Attach(instance, "topology", 32<<20)
+	require.NoError(t, err)
+	strip, err := decapshm.NewConfig(topology, "strip", []netip.Prefix{netip.MustParsePrefix("2001:db8::2/128")})
+	require.NoError(t, err)
+	all := []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}
+	redirect, err := forwardshm.NewConfig(topology, "hop", []forwardshm.ForwardRule{
+		{Target: "port0", Mode: forwardshm.ModeIn, Src4s: all, Dst4s: all},
+	})
+	require.NoError(t, err)
+	sink, err := forwardshm.NewConfig(topology, "sink", []forwardshm.ForwardRule{
+		{Target: "port0", Mode: forwardshm.ModeOut, Src4s: all, Dst4s: all},
+		{Target: "port0", Mode: forwardshm.ModeOut, Src6s: []xnetip.BiContiguous{filter.UnspecifiedIPv6}, Dst6s: []xnetip.BiContiguous{filter.UnspecifiedIPv6}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{strip, redirect, sink}, delivery))
+	dataplane.WireChain(t, "hop", "hop", []cpconfig.ChainModuleConfig{
+		{Type: "decap", Name: "strip"}, {Type: "forward", Name: "hop"},
+	})
+	dataplane.WireChain(t, "test", "test", []cpconfig.ChainModuleConfig{
+		{Type: "decap", Name: "strip"}, {Type: "unrdup", Name: "reverse"},
+		{Type: "l3b", Name: "test"}, {Type: "forward", Name: "sink"},
+	})
+	require.NoError(t, dataplane.UpdatePipeline(cpconfig.PipelineConfig{Name: "out"}))
+	output := []cpconfig.DevicePipelineConfig{{Name: "out", Weight: 1}}
+	dataplane.UpdatePlainDevices(t, topology,
+		cpconfig.DeviceConfig{Name: "port0", Input: []cpconfig.DevicePipelineConfig{{Name: "test", Weight: 1}}, Output: output},
+		cpconfig.DeviceConfig{Name: "port1", Input: []cpconfig.DevicePipelineConfig{{Name: "hop", Weight: 1}}, Output: output},
+	)
+	generation, err := instance.Pin()
+	require.NoError(t, err)
+	defer generation.Release()
+	positions, known := cpconfig.ModulePositions(generation, "unrdup", "reverse")
+	require.True(t, known)
+	require.Len(t, positions, 1)
+	module := (*layout.UnrdupModuleConfig)(unsafe.Pointer(generation.LookupModule("unrdup", "reverse")))
+	require.NotNil(t, module)
+	bucket := module.Services.Get()
+	require.NotNil(t, bucket)
+	start := bucket.LastMs
+	require.EqualValues(t, 8000, bucket.Credit)
+	for idx, tc := range []struct {
+		name   string
+		device uint16
+		label  uint32
+	}{
+		{"direct", 0, 0xabcde},
+		{"redirected", 1, 0x13579},
+		{"redirected zero", 1, 0},
+		{"direct again", 0, 0xfffff},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			frame := reverseICMPClone(t, message, netip.MustParseAddr("2001:db8::1"), netip.MustParseAddr("2001:db8::2"))
+			binary.BigEndian.PutUint32(frame[14:18], 6<<28|0xb9<<20|tc.label)
+			result, err := dataplane.TimedSegmentedRound(0, tc.device, []uint64{start, start}, nil, [][]byte{frame})
+			require.NoError(t, err)
+			require.Equal(t, [][]byte{message}, result.Drop)
+			require.Len(t, result.DropDescriptors, 1)
+			require.Equal(t, tc.label, result.DropDescriptors[0].FlowLabel)
+			require.Len(t, result.Output, 2)
+			require.Len(t, result.OutputDescriptors, 2)
+			var outer6 int
+			for position, clone := range result.Output {
+				descriptor := result.OutputDescriptors[position]
+				require.Equal(t, tc.label, descriptor.FlowLabel, "clone %d metadata", position)
+				require.EqualValues(t, 14, descriptor.NetworkOffset)
+				require.GreaterOrEqual(t, len(clone), 18)
+				switch layers.EthernetType(binary.BigEndian.Uint16(clone[12:14])) {
+				case layers.EthernetTypeIPv6:
+					outer6++
+					require.EqualValues(t, 54, descriptor.TransportOffset)
+					require.Zero(t, binary.BigEndian.Uint32(clone[14:18])&0xfffff, "wire label")
+				case layers.EthernetTypeIPv4:
+					require.EqualValues(t, 34, descriptor.TransportOffset)
+				default:
+					t.Fatalf("unexpected peer envelope: %x", clone[12:14])
+				}
+			}
+			require.Equal(t, 1, outer6)
+			require.ElementsMatch(t, [][]byte{want4, want6}, result.Output)
+			require.EqualValues(t, 8000-2000*(idx+1), bucket.Credit)
+			require.Zero(t, result.OutstandingMbufs)
+			require.Zero(t, table.Table.Head.Load().KeyCursor)
+		})
+	}
+	dataplane.RequireModuleCounter(t, positions[0], "unrdup_clones_sent", 8, 4*uint64(len(want4)+len(want6)))
+}

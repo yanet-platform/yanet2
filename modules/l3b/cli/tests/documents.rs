@@ -22,8 +22,8 @@ use tonic::{
 };
 // Production dependencies are exercised through the public executable.
 use {
-    clap as _, commonpb as _, filterpb as _, log as _, prost as _, serde as _, serde_ignored as _, serde_yaml as _,
-    tabled as _, unsafe_libyaml as _, ync as _,
+    base64 as _, clap as _, http_body as _, log as _, prost as _, serde as _, serde_ignored as _, serde_yaml as _,
+    unsafe_libyaml as _, ync as _,
 };
 
 /// Records RPC paths and returns a recognizable remote rejection.
@@ -31,7 +31,7 @@ use {
 struct Recorder(Arc<Mutex<Vec<String>>>);
 
 impl NamedService for Recorder {
-    const NAME: &'static str = "modules.l3b.controlplane.l3bpb.v1.L3bService";
+    const NAME: &'static str = "modules.l3b.controlplane.l3bpb.v2.L3bService";
 }
 
 impl Service<Request<Body>> for Recorder {
@@ -65,23 +65,18 @@ async fn test_document_commands_reject_before_mutation_rpc() {
     fs::write(&config, "{}").unwrap();
 
     let commands = async {
-        for (command, method, valid) in [
-            (
-                "create-service",
-                "CreateService",
-                "real_servers: []\nsource_filter_rules: []\n",
-            ),
-            (
-                "update-service",
-                "UpdateService",
-                "real_servers: []\nsource_filter_rules: []\n",
-            ),
-            (
-                "update-module-config",
-                "UpdateModuleConfig",
-                "destination_filter_rules: []\n",
-            ),
+        let service = "key: {vip: 192.0.2.10}\nparent: {name: parent, incarnation: Cg==}\nreals: []\nscheduler: hash\n";
+        for (kind, command, method, valid) in [
+            ("vs", "create", "CreateVirtualService", service),
+            ("vs", "update", "UpdateVirtualService", service),
+            ("module-config", "create", "CreateModuleConfig", "bindings: []\n"),
+            ("module-config", "update", "UpdateModuleConfig", "bindings: []\n"),
         ] {
+            let identity = if command == "create" {
+                "--permit"
+            } else {
+                "--expected-token"
+            };
             let cases = [
                 format!("{valid}{valid}"),
                 format!("!custom\n{valid}"),
@@ -98,7 +93,7 @@ async fn test_document_commands_reject_before_mutation_rpc() {
                         .env_clear()
                         .env("YANET_CONFIG", &config)
                         .args(["--endpoint", &endpoint, "--auth", "none", "--format", "json"])
-                        .args([command, "--name", "test", "--file"])
+                        .args(["v2", kind, command, identity, "AA==", "--name", "test", "--file"])
                         .arg(&file)
                         .kill_on_drop(true)
                         .output(),
@@ -114,12 +109,12 @@ async fn test_document_commands_reject_before_mutation_rpc() {
                 );
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 if index == cases.len() - 2 {
-                    assert!(stderr.contains("ignoring unknown field future"), "{stderr}");
                     assert!(!stderr.contains("secret-value"), "{stderr}");
+                    assert!(!String::from_utf8_lossy(&output.stdout).contains("secret-value"));
                 }
                 let output: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
                 let error = &output["error"];
-                if index >= cases.len() - 2 {
+                if index == cases.len() - 1 {
                     assert_eq!("PermissionDenied", error["code"], "{error}");
                     assert_eq!(
                         vec![format!("/{}/{method}", Recorder::NAME)],
@@ -130,7 +125,7 @@ async fn test_document_commands_reject_before_mutation_rpc() {
                     let message = error["message"].as_str().unwrap();
                     assert!(message.contains("document.yaml"), "{message}");
                     assert!(
-                        message.contains("line") || message.contains("duplicate field"),
+                        message.contains("line") || message.contains("duplicate field") || message.contains("future"),
                         "{message}"
                     );
                     assert!(recorder.0.lock().unwrap().is_empty(), "{command}: {document}");
@@ -145,36 +140,22 @@ async fn test_document_commands_reject_before_mutation_rpc() {
 }
 
 #[tokio::test]
-async fn test_strict_validation_commands_are_offline_and_do_not_mutate() {
+async fn test_invalid_documents_are_rejected_offline() {
     let incoming = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("grpc://{}", incoming.local_addr().unwrap());
     // A listener without a server makes any accidental connection wait or fail.
     let directory = tempfile::tempdir().unwrap();
     let file = directory.path().join("document.yaml");
-    for (command, valid, invalid) in [
-        (
-            "validate-service",
-            "real_servers: []\nsource_filter_rules: []\n",
-            "real_servers: null\nsource_filter_rules: []\n",
-        ),
-        (
-            "validate-module-config",
-            "destination_filter_rules: []\n",
-            "destination_filter_rules: null\n",
-        ),
-    ] {
-        for (document, expected) in [
-            (valid.to_owned(), 0),
-            (format!("{valid}future: null"), 1),
-            (invalid.to_owned(), 1),
-        ] {
+    for (kind, invalid) in [("vs", "reals: null\n"), ("module-config", "bindings: null\n")] {
+        for document in ["future: null", invalid] {
             fs::write(&file, document).unwrap();
             let output = timeout(
                 Duration::from_secs(5),
                 Command::new(env!("CARGO_BIN_EXE_yanet-cli-l3b"))
                     .env_clear()
                     .env("YANET_CONFIG", directory.path().join("missing-cli-config"))
-                    .args(["--endpoint", &endpoint, "--format", "json", command])
+                    .args(["--endpoint", &endpoint, "--format", "json", "v2", kind, "create"])
+                    .args(["--name", "test", "--permit", "AA==", "--file"])
                     .arg(&file)
                     .kill_on_drop(true)
                     .output(),
@@ -183,16 +164,14 @@ async fn test_strict_validation_commands_are_offline_and_do_not_mutate() {
             .unwrap()
             .unwrap();
             assert_eq!(
-                Some(expected),
+                Some(1),
                 output.status.code(),
                 "{}",
                 String::from_utf8_lossy(&output.stderr)
             );
             let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-            if expected != 0 {
-                assert_eq!("invalid_argument", result["error"]["kind"]);
-                assert!(result["error"]["message"].as_str().unwrap().contains("document.yaml"));
-            }
+            assert_eq!("invalid_argument", result["error"]["kind"]);
+            assert!(result["error"]["message"].as_str().unwrap().contains("document.yaml"));
         }
     }
     assert!(timeout(Duration::from_millis(20), incoming.accept()).await.is_err());

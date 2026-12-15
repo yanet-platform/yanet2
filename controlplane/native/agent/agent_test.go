@@ -114,6 +114,44 @@ func zoneFree(instance *zone.Instance) uintptr {
 	return shmalloc.FreeSize(&instance.Cp.BlockAllocator)
 }
 
+// Test_AttachChecked_ChangedGeneration verifies that an intervening publication
+// prevents a candidate from taking over with obsolete validation results.
+func Test_AttachChecked_ChangedGeneration(t *testing.T) {
+	dataplane := newDataplane(t, 0)
+	instance := dataplane.Instance()
+	previous := attach(t, instance, "probe", datasize.MB)
+	delivery := cpconfig.WithDelivery(dataplane.Deliver)
+	require.NoError(t, cpconfig.UpdateModules(instance, nil, delivery))
+	checked, err := agent.AttachChecked(instance, "probe", uint64(datasize.MB), func(generation *zone.Generation) error {
+		require.Same(t, instance.Cp.CpConfigGen.Load(), generation.Gen)
+		return cpconfig.UpdateModules(instance, nil, delivery)
+	})
+	require.ErrorContains(t, err, "generation changed")
+	require.Nil(t, checked)
+	require.Same(t, previous.Agent, registered(instance, "probe"))
+	free := zoneFree(instance)
+	_, err = agent.AttachChecked(instance, "probe", uint64(datasize.MB), func(*zone.Generation) error { return zone.ErrNotReady })
+	require.ErrorIs(t, err, zone.ErrNotReady)
+	require.Equal(t, free, zoneFree(instance))
+	require.Same(t, previous.Agent, registered(instance, "probe"))
+}
+
+func Test_Attach_RejectsRecycledWriter(t *testing.T) {
+	dp := newDataplane(t, 0)
+	instance := dp.Instance()
+	first := attach(t, instance, "probe", datasize.MB)
+	attach(t, instance, "probe", datasize.MB)
+	current := attach(t, instance, "probe", datasize.MB)
+	require.Same(t, first.Agent, current.Agent)
+
+	delivery := cpconfig.WithDelivery(dp.Deliver)
+	before := instance.Cp.CpConfigGen.Load()
+	err := cpconfig.UpdateModules(instance, nil, delivery, cpconfig.WithCurrentWriter(first))
+	require.ErrorIs(t, err, cpconfig.ErrSupersededOwner)
+	require.Same(t, before, instance.Cp.CpConfigGen.Load())
+	require.NoError(t, cpconfig.UpdateModules(instance, nil, delivery, cpconfig.WithCurrentWriter(current)))
+}
+
 // Test_Attach_RegistersOverPredecessor verifies that an attach registers
 // the new agent, stamped with the published generation, over the
 // predecessor it must keep, and drops its generation pin.
@@ -195,7 +233,9 @@ func Test_Attach_RegistersOverPredecessor(t *testing.T) {
 
 			require.Same(t, attached.Agent, registered(instance, tc.agent))
 			require.Same(t, previous, attached.Agent.Prev.Get())
+			require.Zero(t, atomic.LoadUint32(&attached.Agent.Superseded))
 			if previous != nil {
+				require.EqualValues(t, 1, atomic.LoadUint32(&previous.Superseded))
 				require.Nil(t, previous.Prev.Get(), "nothing reclaimable stays chained below the predecessor")
 			}
 			require.Equal(t, names+tc.added, registryCount(instance))

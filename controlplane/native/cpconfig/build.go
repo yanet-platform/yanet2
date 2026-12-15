@@ -26,7 +26,8 @@ type build struct {
 	//
 	// It is made once for every worker's tree, by the first root that
 	// needs it.
-	linked []bool
+	linked          []bool
+	modulePositions map[*layout.CounterRegistry][]uint64
 }
 
 // newBuild starts a build from the generation the instance publishes.

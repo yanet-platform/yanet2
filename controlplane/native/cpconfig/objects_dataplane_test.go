@@ -680,7 +680,7 @@ func Test_UpdateObjects_ExhaustedZoneFreesUpdate(t *testing.T) {
 	budgets := append(slices.Clone(exhaustionBudgets), struct {
 		name   string
 		blocks []uintptr
-	}{"two 256 KB blocks", []uintptr{256 * kilobyte, 256 * kilobyte}})
+	}{"two 512 KB blocks", []uintptr{512 * kilobyte, 512 * kilobyte}})
 	failures := map[string]bool{}
 	for _, budget := range budgets {
 		t.Run(budget.name, func(t *testing.T) {

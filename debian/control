@@ -115,3 +115,17 @@ Description: YANET2 generic operator
  One instance serves one module role, started as
  yanet2-generic-operator@<instance> with its configuration in
  /etc/yanet2/generic-operator.d/<instance>.yaml.
+
+Package: yanet2-l3b-operator
+Architecture: amd64 arm64
+Depends: ${shlibs:Depends}
+ , ${misc:Depends}
+Description: YANET2 L3B operator
+ Reconciles virtual services and controls route announcements.
+
+Package: yanet2-l3b-adapter
+Architecture: amd64 arm64
+Depends: ${shlibs:Depends}
+ , ${misc:Depends}
+Description: YANET2 L3B adapter
+ Publishes versioned YAML service snapshots for the L3B operator.

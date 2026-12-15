@@ -22,7 +22,7 @@ func Test_ValidateModuleName(t *testing.T) {
 		{
 			name:    "name of the buffer size",
 			value:   strings.Repeat("m", commonpb.MaxModuleNameLen),
-			message: "module_name must be shorter than 80 bytes",
+			message: "module_name must be shorter than 256 bytes",
 		},
 		{name: "longest name", value: strings.Repeat("m", commonpb.MaxModuleNameLen-1)},
 	}

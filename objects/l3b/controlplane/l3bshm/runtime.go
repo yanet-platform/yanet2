@@ -10,11 +10,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 )
 
-// UpdateRing checks the entire replacement before changing the live ring.
-//
-// The caller serializes writers. Atomic payload stores pair with the C
-// reader's acquire loads; the sequence rejects reads during replacement.
-func (m *VirtualService) UpdateRing(indexes []uint32) error {
+func (m *VirtualService) validateRing(indexes []uint32) error {
 	if m.object == nil {
 		return fmt.Errorf("virtual service is freed")
 	}
@@ -28,6 +24,35 @@ func (m *VirtualService) UpdateRing(indexes []uint32) error {
 			return fmt.Errorf("invalid real server index %d", index)
 		}
 	}
+	return nil
+}
+
+// InitRing copies the initial selector before publication makes it visible.
+//
+// The caller exclusively owns the candidate until initialization completes.
+func (m *VirtualService) InitRing(indexes []uint32) error {
+	if err := m.validateRing(indexes); err != nil {
+		return err
+	}
+	ring := &m.object.VirtualService.RealRing
+	if atomic.LoadUint64(&m.object.CpObject.Entity.ConfigItem.Refcnt) != 0 || ring.Sequence != 0 {
+		return fmt.Errorf("ring already published or initialized")
+	}
+	copy(unsafe.Slice(ring.ServerIndexes.Get(), ring.Capacity), indexes)
+	ring.Count = uint32(len(indexes))
+	ring.Sequence = 2
+	return nil
+}
+
+// UpdateRing checks the entire replacement before changing the live ring.
+//
+// The caller serializes writers. Atomic payload stores pair with the C
+// reader's acquire loads; the sequence rejects reads during replacement.
+func (m *VirtualService) UpdateRing(indexes []uint32) error {
+	if err := m.validateRing(indexes); err != nil {
+		return err
+	}
+	ring := &m.object.VirtualService.RealRing
 	sequence := atomic.LoadUint32(&ring.Sequence)
 	if sequence&1 != 0 || sequence >= ^uint32(0)-1 {
 		return fmt.Errorf("ring sequence exhausted or unstable; replace the virtual service")

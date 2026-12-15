@@ -1,4 +1,5 @@
 dependencies = [
+  dependency('threads'),
   # The harness loads module plugins.
   dependency('dl'),
   lib_common_dep,
@@ -14,6 +15,7 @@ dependencies = [
 ]
 
 sources = files(
+  'boot_clock.c',
   'dataplane_ut.c',
   'stages.c',
   'tx_pipe.c',

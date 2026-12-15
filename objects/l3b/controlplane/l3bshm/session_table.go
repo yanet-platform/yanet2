@@ -6,6 +6,7 @@ package l3bshm
 
 import (
 	"fmt"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
@@ -16,6 +17,27 @@ import (
 )
 
 const objectType = "l3b_session_table"
+
+const (
+	LayerLive uint32 = iota
+	LayerUnlinking
+	LayerDetached
+	LayerFreeing
+)
+
+// Only a committed generation can prove that its readers never saw the old chain.
+func Settled(table *layout.L3bSessionTableObject) bool {
+	switch atomic.LoadUint32(&table.Retirement) {
+	case LayerLive:
+		return table.Table.Stale.Load() == nil
+	case LayerDetached:
+		front := table.Table.Head.Load()
+		stale := table.Table.Stale.Load()
+		return front != nil && stale != nil && stale != front && front.Next.Load() == nil
+	default:
+		return false
+	}
+}
 
 // SessionTable owns its legacy table allocation through publication.
 //
@@ -66,7 +88,18 @@ func NewSessionTable(owner *agent.Agent, name string, workerCount uint16, indexS
 		shmalloc.ContextFree(context, unsafe.Pointer(object), size)
 		return nil, err
 	}
-	if err := statemap.InsertLayer(&object.Table, &object.CpObject.Entity.MemoryContext, config); err != nil {
+	memory := &object.CpObject.Entity.MemoryContext
+	cursors, ok := shmalloc.AllocArray[uint64](memory, uint64(workerCount))
+	if !ok || len(cursors) == 0 {
+		cpconfig.FiniObject(&object.CpObject)
+		shmalloc.ContextFree(context, unsafe.Pointer(object), size)
+		return nil, fmt.Errorf("allocate worker cursors for %q: %w", name, shmalloc.ErrNoMemory)
+	}
+	clear(cursors)
+	object.WorkerCursors.Set(&cursors[0])
+	object.WorkerCount = workerCount
+	if err := statemap.InsertLayer(&object.Table, memory, config); err != nil {
+		shmalloc.FreeArray(memory, cursors)
 		cpconfig.FiniObject(&object.CpObject)
 		shmalloc.ContextFree(context, unsafe.Pointer(object), size)
 		return nil, fmt.Errorf("session table %q: first layer: %w", name, err)
@@ -94,7 +127,20 @@ func (m *SessionTable) Free() error {
 		return err
 	}
 	owner := m.object.CpObject.Entity.Agent.Get()
+	if phase := atomic.LoadUint32(&m.object.Retirement); phase != LayerLive && !Settled(m.object) {
+		cpconfig.DestroyReleased(owner)
+		return fmt.Errorf("session layer retirement interrupted")
+	}
+	if stale := m.object.Table.Stale.Get(); stale != nil {
+		for layer := m.object.Table.Head.Get(); layer != nil; layer = layer.Next.Get() {
+			if layer == stale {
+				cpconfig.DestroyReleased(owner)
+				return fmt.Errorf("overlapping session layers")
+			}
+		}
+	}
 	context := &m.object.CpObject.Entity.MemoryContext
+	shmalloc.FreeArray(context, unsafe.Slice(m.object.WorkerCursors.Get(), m.object.WorkerCount))
 	statemap.FreeStale(&m.object.Table, context)
 	for layer := m.object.Table.Head.Get(); layer != nil; {
 		next := layer.Next.Get()

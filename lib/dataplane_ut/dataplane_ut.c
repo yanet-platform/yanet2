@@ -768,6 +768,20 @@ dataplane_ut_run(
 	struct packet_list *input,
 	struct dataplane_ut_round_result *result
 ) {
+	pthread_mutex_t *lock = dp_config_external_round_lock(ut->dp_config);
+	pthread_mutex_lock(lock);
+	dataplane_ut_run_locked(ut, worker_idx, device_ids, input, result);
+	pthread_mutex_unlock(lock);
+}
+
+void
+dataplane_ut_run_locked(
+	struct dataplane_ut *ut,
+	size_t worker_idx,
+	const uint16_t *device_ids,
+	struct packet_list *input,
+	struct dataplane_ut_round_result *result
+) {
 	if (worker_idx >= ut->dp_config->worker_count) {
 		LOG(ERROR,
 		    "dataplane_ut_run: worker_idx %zu is out of range "
@@ -792,11 +806,6 @@ dataplane_ut_run(
 	struct dp_worker **workers = ADDR_OF(&ut->dp_config->workers);
 	struct dp_worker *dp_worker = ADDR_OF(&workers[worker_idx]);
 
-	// Held across the whole round: the synchronous delivery inside a
-	// generation install waits on this lock, so a context the round
-	// snapshotted cannot be retired underneath it.
-	pthread_mutex_lock(dp_config_external_round_lock(ut->dp_config));
-
 	struct worker_round round =
 		worker_round_prepare(dp_worker, ut->mock_time_ns);
 	struct cp_config_gen *cp_config_gen = round.cp_config_gen;
@@ -811,8 +820,6 @@ dataplane_ut_run(
 		while ((packet = packet_list_pop(input)) != NULL) {
 			packet_list_add(&result->drop, packet);
 		}
-		pthread_mutex_unlock(dp_config_external_round_lock(ut->dp_config
-		));
 		return;
 	}
 
@@ -866,8 +873,6 @@ dataplane_ut_run(
 			);
 		}
 	}
-
-	pthread_mutex_unlock(dp_config_external_round_lock(ut->dp_config));
 }
 
 // Metadata to restore after dispatch, with optional storage for payload reset.

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"iter"
 	"sync/atomic"
+	"syscall"
 	"unsafe"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/internal/registry"
@@ -50,6 +51,19 @@ func (m *Instance) PublishedGeneration() (uint64, error) {
 func (m *Instance) Pin() (*Generation, error) {
 	shm.LockSpin(&m.Cp.GenLock.Locked)
 	defer shm.UnlockSpin(&m.Cp.GenLock.Locked)
+	return m.pinLocked()
+}
+
+// TryPin returns EBUSY rather than waiting on another publisher.
+func (m *Instance) TryPin() (*Generation, error) {
+	if !atomic.CompareAndSwapUint32(&m.Cp.GenLock.Locked, 0, 1) {
+		return nil, syscall.EBUSY
+	}
+	defer shm.UnlockSpin(&m.Cp.GenLock.Locked)
+	return m.pinLocked()
+}
+
+func (m *Instance) pinLocked() (*Generation, error) {
 	gen := m.Cp.CpConfigGen.Load()
 	if gen == nil {
 		return &Generation{}, nil

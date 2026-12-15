@@ -3,6 +3,8 @@
 package registry
 
 import (
+	"unsafe"
+
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
@@ -101,15 +103,22 @@ func IndexFini(index *layout.HashIndex) {
 // IndexLookup returns the first value stored under the hash that matches,
 // or Invalid.
 func IndexLookup(index *layout.HashIndex, hash uint32, match func(value uint32) bool) uint32 {
-	if index.Capacity == 0 {
+	if index.Capacity == 0 || index.Count > index.Capacity || index.Entries.IsNil() ||
+		uint64(index.Capacity) > shmalloc.MaxSize/sparseFactor/uint64(unsafe.Sizeof(layout.HashIndexEntry{})) {
 		return Invalid
 	}
 	entries := indexEntries(index)
 	slots := uint32(len(entries))
-	for bucket := hash % slots; entries[bucket].Value != Invalid; bucket = (bucket + 1) % slots {
+	bucket := hash % slots
+	// Even a cluster that wraps around cannot contain more than Count values.
+	for range index.Count {
+		if entries[bucket].Value == Invalid {
+			break
+		}
 		if entries[bucket].Hash == hash && match(entries[bucket].Value) {
 			return entries[bucket].Value
 		}
+		bucket = (bucket + 1) % slots
 	}
 	return Invalid
 }

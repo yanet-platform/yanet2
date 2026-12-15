@@ -6,6 +6,7 @@ package l3bshm
 import (
 	"fmt"
 	"math"
+	"net/netip"
 	"unsafe"
 
 	"github.com/yanet-platform/xnetip"
@@ -25,6 +26,9 @@ type DestinationFilterRule struct {
 	Net4s          []xnetip.Contiguous[xnetip.Network4]
 	ProtoRanges    filter.ProtoRanges
 	VirtualService string
+	VIP            netip.Addr
+	Protocol       uint8
+	Port           *uint32
 }
 
 // NewConfig constructs an immutable module with borrowed named service links.
@@ -62,6 +66,9 @@ func NewConfig(owner *agent.Agent, name string, rules []DestinationFilterRule) (
 		return nil, err
 	}
 	config.DestinationFilterRuleCount = uint32(len(rules))
+	if err := buildBindings(config, rules); err != nil {
+		return nil, err
+	}
 	if len(rules) != 0 {
 		links, ok := shmalloc.AllocArray[uint64](context, uint64(len(rules)))
 		if !ok {
@@ -89,6 +96,7 @@ func NewConfig(owner *agent.Agent, name string, rules []DestinationFilterRule) (
 			return nil, err
 		}
 	}
+	cpconfig.ManagePairs(&config.CpModule.CounterRegistry)
 	return &config.CpModule, nil
 }
 
@@ -108,6 +116,12 @@ func Free(module *layout.CpModule) error {
 
 func destroy(config *layout.ModuleConfig) {
 	context := &config.CpModule.Entity.MemoryContext
+	if pointer := config.Bindings.Get(); pointer != nil {
+		shmalloc.FreeArray(context, unsafe.Slice(pointer, config.DestinationFilterRuleCount))
+	}
+	if pointer := config.EchoGroups.Get(); pointer != nil {
+		shmalloc.FreeArray(context, unsafe.Slice(pointer, config.EchoGroupCount))
+	}
 	classify.FreeNet4(&config.ClassifierIp4.DstAttr)
 	classify.FreePort(&config.ClassifierIp4.ProtoAttr)
 	classify.FreeJoin(&config.ClassifierIp4.RootJoint)
@@ -125,6 +139,120 @@ func destroy(config *layout.ModuleConfig) {
 	owner := config.CpModule.Entity.Agent.Get()
 	cpconfig.FiniModule(&config.CpModule)
 	shmalloc.ContextFree(&owner.MemoryContext, unsafe.Pointer(config), unsafe.Sizeof(*config))
+}
+
+// EchoCounter names the reply series independently of the binding order.
+func EchoCounter(address []byte) string {
+	return fmt.Sprintf("echo/%x", address)
+}
+
+type moduleReason struct {
+	Name  string
+	Index *uint64
+}
+
+func moduleReasons(config *layout.ModuleConfig) []moduleReason {
+	reasons := []moduleReason{
+		{"malformed_ip", &config.MalformedIp}, {"malformed_icmp", &config.MalformedIcmp},
+		{"malformed_transport", &config.MalformedTransport}, {"ipv4_checksum", &config.Ipv4Checksum},
+		{"fragment", &config.Fragment}, {"unsupported_protocol", &config.UnsupportedProtocol},
+		{"unsupported_ah", &config.UnsupportedAh}, {"unsupported_esp", &config.UnsupportedEsp},
+		{"no_next_header", &config.NoNextHeader}, {"malformed_option", &config.MalformedOption},
+		{"malformed_route", &config.MalformedRoute}, {"remaining_route", &config.RemainingRoute},
+		{"extension_length", &config.ExtensionLength}, {"extension_limit", &config.ExtensionLimit},
+		{"misplaced_hbh", &config.MisplacedHbh}, {"repeated_hbh", &config.RepeatedHbh},
+		{"malformed_tlv", &config.MalformedTlv}, {"segments_left", &config.SegmentsLeft},
+		{"option_action_01", &config.OptionAction01}, {"option_action_10", &config.OptionAction10},
+		{"option_action_11", &config.OptionAction11},
+		{"icmp_envelope_checksum", &config.IcmpEnvelopeChecksum}, {"icmp4_checksum", &config.Icmp4Checksum},
+		{"icmp6_checksum", &config.Icmp6Checksum}, {"unsupported_icmp", &config.UnsupportedIcmp},
+		{"no_match", &config.CounterNoMatch}, {"acquisition", &config.CounterAcquisition},
+		{"preparation", &config.CounterPreparation}, {"echo_inactive", &config.CounterEchoInactive},
+		{"echo_vip", &config.CounterEchoVip}, {"echo_client", &config.CounterEchoClient},
+	}
+	for idx, name := range objectshm.ForwardingErrors() {
+		metric := moduleReason{Name: name}
+		if idx == 0 {
+			metric.Index = &config.CounterForwardingErrors
+		}
+		reasons = append(reasons, metric)
+	}
+	return reasons
+}
+
+// ReasonNames returns the registered drop reasons in observation order.
+func ReasonNames(config *layout.ModuleConfig) []string {
+	reasons := moduleReasons(config)
+	names := make([]string, len(reasons))
+	for idx, reason := range reasons {
+		names[idx] = reason.Name
+	}
+	return names
+}
+
+func buildBindings(config *layout.ModuleConfig, rules []DestinationFilterRule) error {
+	registry := &config.CpModule.CounterRegistry
+	for _, metric := range append(moduleReasons(config), moduleReason{"echo_replied", &config.CounterEchoReplied}) {
+		index, err := cpconfig.RegisterCounter(registry, metric.Name, 2)
+		if err != nil {
+			return err
+		}
+		if metric.Index != nil {
+			*metric.Index = index
+		}
+	}
+	if len(rules) == 0 {
+		return nil
+	}
+	context := &config.CpModule.Entity.MemoryContext
+	bindings, ok := shmalloc.AllocArray[layout.L3bBinding](context, uint64(len(rules)))
+	if !ok {
+		return shmalloc.ErrNoMemory
+	}
+	config.Bindings.Set(&bindings[0])
+	last := map[netip.Addr]int{}
+	var groups []layout.L3bEchoGroup
+	for idx, rule := range rules {
+		binding := &bindings[idx]
+		*binding = layout.L3bBinding{Next: math.MaxUint32, Group: math.MaxUint32, Protocol: rule.Protocol}
+		if !rule.VIP.IsValid() {
+			continue
+		}
+		if rule.Port != nil {
+			if *rule.Port > math.MaxUint16 {
+				return fmt.Errorf("invalid binding port %d", *rule.Port)
+			}
+			binding.Port, binding.PortPresent = uint16(*rule.Port), 1
+		}
+		if previous, found := last[rule.VIP]; found {
+			bindings[previous].Next = uint32(idx)
+			binding.Group = bindings[previous].Group
+		} else {
+			address := rule.VIP.AsSlice()
+			counter, err := cpconfig.RegisterCounter(registry, EchoCounter(address), 2)
+			if err != nil {
+				return err
+			}
+			group := layout.L3bEchoGroup{Family: 6, Replied: counter}
+			if rule.VIP.Is4() {
+				group.Family = 4
+			}
+			copy(group.Address[:], address)
+			binding.Group = uint32(len(groups))
+			groups = append(groups, group)
+		}
+		last[rule.VIP] = idx
+	}
+	if len(groups) != 0 {
+		stored, ok := shmalloc.AllocArray[layout.L3bEchoGroup](context, uint64(len(groups)))
+		if !ok {
+			return shmalloc.ErrNoMemory
+		}
+		copy(stored, groups)
+		config.EchoGroups.Set(&stored[0])
+		config.EchoGroupCount = uint32(len(groups))
+	}
+	return nil
 }
 
 func buildDestination(config *layout.ModuleConfig, rules []DestinationFilterRule) error {

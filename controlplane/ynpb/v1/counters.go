@@ -13,7 +13,7 @@ const MaxCounterTagKeyLen = 80
 
 // MaxCounterTagValueLen is the size of the fixed counter-tag value buffer,
 // including its terminating NUL.
-const MaxCounterTagValueLen = 80
+const MaxCounterTagValueLen = 256
 
 const (
 	maxQueryPatterns = 64

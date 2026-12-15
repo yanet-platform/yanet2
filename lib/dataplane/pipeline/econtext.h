@@ -163,6 +163,9 @@ struct module_ectx {
 	// before the context is released to workers; it is zero until
 	// then.
 	void *abs_module_prepared;
+	// Adjacent placement in this worker's chain, valid during packet
+	// handling.
+	struct module_ectx *abs_next;
 };
 
 // Per-worker, per-link state for a module's link to a cp_object.
@@ -535,6 +538,8 @@ struct config_gen_ectx {
 	// links stays empty.
 	uint64_t object_count;
 	struct object_ectx **objects;
+	// One-based index into this generation's objects. Zero means idle.
+	uint64_t pending_object;
 
 	// Per-worker scratch front reused across worker rounds.
 	//

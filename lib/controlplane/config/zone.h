@@ -70,6 +70,8 @@ struct cp_config_gen {
 	// dropping one is a relaxed-atomic decrement that the last dropper
 	// follows with the generation's own teardown.
 	uint64_t refcnt;
+	// High word of the publication number. Any wrap exhausts counter epochs.
+	uint64_t counter_epochs_exhausted;
 };
 
 /*

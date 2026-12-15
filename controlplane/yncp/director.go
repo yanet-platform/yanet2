@@ -16,6 +16,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/bundle"
 	"github.com/yanet-platform/yanet2/controlplane/gateway"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
+	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
 )
 
 // dataplaneReadyTimeout is the maximum time NewDirector will wait for the
@@ -190,6 +191,11 @@ func NewDirector(cfg *Config, options ...DirectorOption) (*Director, error) {
 		gateway.WithAtomicLogLevel(opts.LogLevel),
 	}
 	for _, service := range bundle.Services() {
+		// A second gRPC hop would lose the authenticated health principal.
+		if _, ok := service.(*l3b.L3BModule); ok {
+			gatewayOptions = append(gatewayOptions, gateway.WithBuiltinService(service))
+			continue
+		}
 		gatewayOptions = append(gatewayOptions, gateway.WithService(service))
 	}
 

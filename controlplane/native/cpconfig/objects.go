@@ -336,7 +336,53 @@ func deleteObjects(instance *zone.Instance, objectType string, names []string, e
 		}
 		deleted[name] = struct{}{}
 	}
+	return publish(instance, options, removeObjects(objectType, names, deleted, expected))
+}
+
+// DeleteObjectsIfCurrent removes a set of pinned objects of different types
+// in one generation. The caller retains the pin until the call returns.
+func DeleteObjectsIfCurrent(instance *zone.Instance, objects []*layout.CpObject, options ...UpdateOption) error {
+	if len(objects) == 0 {
+		return nil
+	}
+	changes := make([]change, 0, len(objects))
+	seen := map[*layout.CpObject]bool{}
+	for _, object := range objects {
+		if object == nil {
+			return fmt.Errorf("missing expected object: %w", ErrInvalidInput)
+		}
+		if seen[object] {
+			return ErrRepeated
+		}
+		seen[object] = true
+		objectType, name := shm.String(object.Type[:]), shm.String(object.Name[:])
+		if err := CheckObjectNames(objectType, name); err != nil {
+			return err
+		}
+		changes = append(changes, removeObjects(objectType, []string{name}, map[string]struct{}{name: {}}, object))
+	}
 	return publish(instance, options, change{
+		Check: func(old *layout.CpConfigGen) error {
+			for _, removal := range changes {
+				if err := removal.Check(old); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+		Put: func(m *build) error {
+			for _, removal := range changes {
+				if err := removal.Put(m); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	})
+}
+
+func removeObjects(objectType string, names []string, deleted map[string]struct{}, expected *layout.CpObject) change {
+	return change{
 		Check: func(old *layout.CpConfigGen) error {
 			for _, name := range names {
 				current := registry.LookupObject(&old.ObjectRegistry, objectType, name)
@@ -366,7 +412,7 @@ func deleteObjects(instance *zone.Instance, objectType string, names []string, e
 			}
 			return nil
 		},
-	})
+	}
 }
 
 // linkingModule returns the first module of the generation that links an

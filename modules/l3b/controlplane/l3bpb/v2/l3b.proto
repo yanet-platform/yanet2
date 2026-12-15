@@ -424,6 +424,15 @@ message WlcStatus {
   bytes cohort = 10;
 }
 
+// QuorumObservation identifies the designated weight source even when its value has expired.
+message QuorumObservation {
+  bytes assignment_id = 1;
+  bytes config_revision = 2;
+  bytes checker_id = 3;
+  optional uint32 weight = 4;
+  optional uint64 deadline_ms = 5;
+}
+
 // RealRuntime is the runtime state of one real server.
 message RealRuntime {
   RealRef real = 1;
@@ -435,6 +444,7 @@ message RealRuntime {
   optional uint32 selector_weight = 7;
   bytes publication = 8;
   optional uint64 deadline_ms = 9;
+  QuorumObservation quorum = 10;
 }
 
 // VsRuntime is the runtime state of one virtual service.
@@ -446,6 +456,8 @@ message VsRuntime {
   optional uint32 back_slots = 5;
   WlcStatus wlc = 6;
   optional uint32 front_occupied_slots = 7;
+  // Empty until the configured assignment matches the current real incarnations.
+  bytes health_activation_id = 8;
 }
 
 // VsStatusPage is the status of one virtual service.
@@ -463,12 +475,18 @@ message VsStatusPage {
 message PrepareCreateRequest {
   optional Kind kind = 1;
   string name = 2;
+  // Close only this attempted creation and observe the name under writer ordering.
+  optional bytes resolve_incarnation = 3;
 }
 
 // PrepareCreateResponse returns the permit and its remaining lifetime.
 message PrepareCreateResponse {
   bytes permit = 1;
   uint32 valid_for_ms = 2;
+  bytes planned_incarnation = 3;
+  // Resolution never issues a permit. The current identity is absent for a missing object.
+  bytes resolved_incarnation = 4;
+  optional bytes current_incarnation = 5;
 }
 
 // CreateVirtualServiceRequest creates a virtual service under a permit.
@@ -531,6 +549,9 @@ message UpdateModuleConfigRequest {
   reserved 1 to 16;
   ModuleConfig config = 17;
   bytes expected_token = 18;
+  // Reinstatement depends on one observed generation and its boot-clock cutoff.
+  optional bytes expected_publication = 19;
+  optional uint64 admit_before_ms = 20;
 }
 
 // UpdateModuleConfigResponse returns the accepted version.

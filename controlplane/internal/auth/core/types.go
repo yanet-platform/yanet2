@@ -89,4 +89,6 @@ type Principal struct {
 	AuthTime time.Time
 	// IsAnonymous indicates if this is an unauthenticated/anonymous principal.
 	IsAnonymous bool
+	// Audit subjects have verified credentials but no resolved account.
+	AccountResolved bool
 }

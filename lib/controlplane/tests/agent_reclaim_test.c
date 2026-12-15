@@ -27,6 +27,7 @@
 #include "common/memory_address.h"
 #include "common/test_assert.h"
 #include "lib/controlplane/agent/agent.h"
+#include "lib/controlplane/config/reclaim.h"
 #include "lib/controlplane/config/zone.h"
 #include "lib/controlplane/tests/bare_device.h"
 #include "lib/dataplane_ut/dataplane_ut.h"
@@ -209,6 +210,10 @@ run_deferred_destroy_reclaims_test(struct yanet_shm *shm) {
 	);
 	TEST_ASSERT_NOT_NULL(agent_c, "the superseding attach failed");
 	TEST_ASSERT(
+		agent_b->superseded && !agent_c->superseded,
+		"only the predecessor must be superseded"
+	);
+	TEST_ASSERT(
 		ADDR_OF(&agent_c->prev) == agent_b,
 		"the superseding attach must keep the referenced predecessor"
 	);
@@ -221,6 +226,13 @@ run_deferred_destroy_reclaims_test(struct yanet_shm *shm) {
 		registry_head(&state, "reclaim") == agent_b,
 		"the force-destroyed head's slot must return to its predecessor"
 	);
+	TEST_ASSERT(agent_b->superseded, "destroy must not revive old leases");
+	cp_config_lock(state.cp_config);
+	spinlock_lock(&state.cp_config->agent_lock);
+	bool current = agent_is_current(state.cp_config, agent_b);
+	spinlock_unlock(&state.cp_config->agent_lock);
+	cp_config_unlock(state.cp_config);
+	TEST_ASSERT(!current, "destroy must not restore publication rights");
 
 	// The registry allocation follows the live slot count: growing
 	// for a new name and force-destroying it returns the pool to the
