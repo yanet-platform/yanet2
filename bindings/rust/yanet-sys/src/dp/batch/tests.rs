@@ -7,7 +7,9 @@ use alloc::{
 };
 use core::{
     alloc::Layout,
+    assert_matches,
     net::{Ipv4Addr, Ipv6Addr},
+    ptr::from_ref,
 };
 
 use yanet_packet::csum::InternetChecksum;
@@ -1365,6 +1367,92 @@ fn test_packet_reports_the_parsers_headers() {
             packet.data().len()
         )
     );
+}
+
+/// verifies that the tag selects the family even when the version and
+/// header length on the wire are zero.
+#[test]
+fn test_ip_header_borrows_at_the_tagged_offset_up_to_the_segment_end() {
+    let offset = 18;
+    for (tag, len) in [(ETHERTYPE_IPV4, Ipv4Header::MIN_LEN), (ETHERTYPE_IPV6, Ipv6Header::LEN)] {
+        let mut descriptor = headers(tag, 0, 0);
+        descriptor.network_header.offset = offset;
+        let bytes = vec![0; usize::from(offset) + len];
+        let mut frame = Frame::new(descriptor, 1, &bytes, 0);
+        let packet = frame.packet();
+        let start = match (tag, packet.ip_header()) {
+            (ETHERTYPE_IPV4, Some(IpHeader::V4(h))) => from_ref(h).cast::<u8>(),
+            (ETHERTYPE_IPV6, Some(IpHeader::V6(h))) => from_ref(h).cast::<u8>(),
+            other => panic!("unexpected network tag and header: {other:?}"),
+        };
+        assert_eq!(packet.data()[usize::from(offset)..].as_ptr(), start);
+
+        let mut short = Frame::new(descriptor, 1, &bytes[..bytes.len() - 1], 1);
+        assert_matches!(short.packet().ip_header(), None);
+    }
+}
+
+#[test]
+fn test_ip_header_refuses_non_ip_tag_over_ipv6_bytes() {
+    let bytes = ether(ETHERTYPE_IPV6, &ipv6(IPPROTO_TCP, &tcp(80, 443)));
+    let mut frame = Frame::new(headers(0x0806, 0, 0), 0, &bytes, 0);
+    assert_matches!(frame.packet().ip_header(), None);
+}
+
+/// verifies that an available transport tag still applies when the fragment
+/// offset belongs to another layer of the packet.
+#[test]
+fn test_tcp_header_and_ports_borrow_at_the_same_transport_offset() {
+    let bytes = ether(
+        ETHERTYPE_IPV6,
+        &ipv6(IPPROTO_IPIP, &ipv4(IPPROTO_TCP, 0, &tcp(80, 443))),
+    );
+    let offset = bytes.len() - TcpHeader::MIN_LEN;
+    let descriptor = bindings::packet {
+        fragment_offset: 1,
+        ..headers(ETHERTYPE_IPV6, u16::from(IPPROTO_TCP), offset as u16)
+    };
+    let mut frame = Frame::new(descriptor, 1, &bytes, 0);
+    let packet = frame.packet();
+    let start = packet.data()[offset..].as_ptr();
+    assert_eq!(start, from_ref(packet.tcp_header().unwrap()).cast::<u8>());
+    assert_eq!(start, from_ref(packet.ports().unwrap()).cast::<u8>());
+}
+
+#[test]
+fn test_ports_require_only_the_first_four_bytes_of_tcp_or_udp() {
+    let bytes = ether(ETHERTYPE_IPV4, &ipv4(IPPROTO_TCP, 0, &tcp(80, 443)));
+    let offset = bytes.len() - TcpHeader::MIN_LEN;
+    for protocol in [IPPROTO_TCP, IPPROTO_UDP] {
+        let descriptor = headers(ETHERTYPE_IPV4, u16::from(protocol), offset as u16);
+        let mut frame = Frame::new(descriptor, 0, &bytes[..offset + 4], 0);
+        let packet = frame.packet();
+        let ports = packet.ports().unwrap();
+        assert_eq!((80, 443), (ports.src_port(), ports.dst_port()));
+        assert_matches!(packet.tcp_header(), None);
+
+        let mut short = Frame::new(descriptor, 0, &bytes[..offset + 3], 1);
+        assert_matches!(short.packet().ports(), None);
+    }
+}
+
+#[test]
+fn test_tcp_header_refuses_short_tcp_and_full_length_udp() {
+    let mut short = Frame::new(headers(ETHERTYPE_IPV4, 6, 34), 0, &[0; 34 + TcpHeader::MIN_LEN - 1], 1);
+    assert_matches!(short.packet().tcp_header(), None);
+    let mut udp = Frame::new(headers(ETHERTYPE_IPV4, 17, 34), 0, &[0; 34 + TcpHeader::MIN_LEN], 0);
+    assert_matches!(udp.packet().tcp_header(), None);
+}
+
+#[test]
+fn test_transport_views_refuse_unavailable_and_unrelated_tags_despite_readable_bytes() {
+    let mark = bindings::PACKET_TRANSPORT_HEADER_UNAVAILABLE as u16;
+    for tag in [mark | 6, mark | 17, 1] {
+        let mut frame = Frame::new(headers(ETHERTYPE_IPV4, tag, 34), 0, &[0; 60], 0);
+        let packet = frame.packet();
+        assert_matches!(packet.tcp_header(), None);
+        assert_matches!(packet.ports(), None);
+    }
 }
 
 /// verifies that the declared protocol is the low byte of the transport

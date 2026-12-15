@@ -1,12 +1,20 @@
-//! An IPv4 or IPv6 header as a value written whole, such as the header a
-//! packet translated between the two takes.
+//! Borrowed IP headers and values for writing IPv4 or IPv6 headers.
 //!
 //! A value whose protocol is a transport one writes headers the packet
 //! parser reads as the value holds them, so their type, length, protocol and
 //! fragment are known without reading the bytes back; an extension header it
 //! names is the caller's to write behind them.
 
-use crate::{ETHERTYPE_IPV4, ETHERTYPE_IPV6, Ipv4Header, Ipv4Repr, Ipv6Repr, ParseError};
+use crate::{ETHERTYPE_IPV4, ETHERTYPE_IPV6, Ipv4Header, Ipv4Repr, Ipv6Header, Ipv6Repr, ParseError};
+
+/// A borrowed view of the fixed part of an IP header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IpHeader<'a> {
+    /// The first 20 bytes, excluding IPv4 options.
+    V4(&'a Ipv4Header),
+    /// The first 40 bytes, excluding IPv6 extension headers.
+    V6(&'a Ipv6Header),
+}
 
 /// An IPv4 header without options, or an IPv6 header with a Fragment header
 /// behind it when the packet is one.

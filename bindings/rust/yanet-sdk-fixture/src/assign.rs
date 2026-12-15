@@ -10,8 +10,8 @@
 //! rules of both trees.
 
 use yanet_sdk::{
-    Batch, CommitCx, Counter, Cx, Decode, Join, LineAttr, Module, Net4Attr, Net6Attr, PortAttr, Rules, ShmBox,
-    ShmLayout, Traffic, Verdict, results_min,
+    Batch, CommitCx, Counter, Cx, Decode, IpHeader, Join, LineAttr, Module, Net4Attr, Net6Attr, PortAttr, Rules,
+    ShmBox, ShmLayout, Traffic, Verdict, results_min,
 };
 
 /// The protocol and the destination port of a packet, joined.
@@ -63,41 +63,29 @@ impl Module for Assign {
         let config = cx.config();
         let actions = config.actions.resolve(cx);
         batch.dispatch(|packet| {
-            let (data, network) = (packet.data(), usize::from(packet.network_offset()));
-            let port = (packet.transport_header_available() && matches!(packet.transport_protocol(), 6 | 17))
-                .then(|| bytes(data, usize::from(packet.transport_offset()) + 2))
-                .flatten()
-                .map_or(0, u16::from_be_bytes);
-            let proto = packet.transport_protocol();
-            let family = match packet.network_type() {
-                0x0800 => match (bytes(data, network + 12), bytes(data, network + 16)) {
-                    (Some(src), Some(dst)) => Some(config.v4.resolve(cx).lookup(cx, ((src, dst), (proto, port)))),
-                    _ => None,
-                },
-                0x86dd => match (bytes(data, network + 8), bytes(data, network + 24)) {
-                    (Some(src), Some(dst)) => Some(config.v6.resolve(cx).lookup(cx, ((src, dst), (proto, port)))),
-                    _ => None,
-                },
-                _ => None,
-            };
-            let Some(family) = family else {
-                return Verdict::Drop;
+            let port = packet.ports().map_or(0, |p| p.dst_port());
+            let transport = (packet.transport_protocol(), port);
+            let family = match packet.ip_header() {
+                Some(IpHeader::V4(header)) => {
+                    let addresses = (*header.src_octets(), *header.dst_octets());
+                    config.v4.resolve(cx).lookup(cx, (addresses, transport))
+                }
+                Some(IpHeader::V6(header)) => {
+                    let addresses = (*header.src_octets(), *header.dst_octets());
+                    config.v6.resolve(cx).lookup(cx, (addresses, transport))
+                }
+                None => return Verdict::Drop,
             };
             let mut rule = [family];
-            results_min(&mut rule, &[config.any.resolve(cx).lookup(cx, (proto, port))]);
+            results_min(&mut rule, &[config.any.resolve(cx).lookup(cx, transport)]);
             let [rule] = rule;
             let Some(action) = rule.index().and_then(|rule| actions.get(rule)) else {
                 return Verdict::Drop;
             };
-            action.counter.add(cx, Traffic::packet(data.len() as u64));
+            action.counter.add(cx, Traffic::packet(packet.data().len() as u64));
             if action.pass != 0 { Verdict::Pass } else { Verdict::Drop }
         });
     }
 
     fn prepare(_: &CommitCx<'_, Self>) {}
-}
-
-/// The `N` bytes of the frame at the offset, if it holds them.
-fn bytes<const N: usize>(data: &[u8], offset: usize) -> Option<[u8; N]> {
-    data.get(offset..offset.checked_add(N)?)?.try_into().ok()
 }

@@ -10,8 +10,8 @@ use core::{marker::PhantomData, mem::size_of, ops::Deref, panic::UnwindSafe, ptr
 
 use yanet_packet::{
     ETHERTYPE_IPV4, ETHERTYPE_IPV6, IPPROTO_AH, IPPROTO_DSTOPTS, IPPROTO_FRAGMENT, IPPROTO_HOPOPTS, IPPROTO_IPIP,
-    IPPROTO_IPV6, IPPROTO_ROUTING, IPPROTO_TCP, IPPROTO_UDP, IpRepr, Ipv4Header, Ipv4Repr, Ipv6Fragment, Ipv6Header,
-    Ipv6Repr, TcpHeader, UdpHeader,
+    IPPROTO_IPV6, IPPROTO_ROUTING, IPPROTO_TCP, IPPROTO_UDP, IpHeader, IpRepr, Ipv4Header, Ipv4Repr, Ipv6Fragment,
+    Ipv6Header, Ipv6Repr, Ports, TcpHeader, UdpHeader,
     resize::{Insertion, Layout, Parsed},
 };
 
@@ -114,6 +114,10 @@ pub struct Packet<'id> {
 }
 
 /// Descriptor of a packet, read-only: the parser's results and the frame.
+///
+/// Header views borrow only the tagged bytes in the first segment. The tags
+/// do not guarantee valid header fields and, after tunnelling, may refer to
+/// different layers of encapsulation.
 ///
 /// A taken packet dereferences to it, and [`Batch::peek`] yields it for an
 /// input packet. It is the descriptor itself, in the headroom of its mbuf,
@@ -1453,6 +1457,34 @@ impl PacketMeta {
         packet.network_header.offset
     }
 
+    #[inline(always)]
+    fn header_bytes<H>(&self, offset: u16) -> Option<&[u8]> {
+        let start = usize::from(offset);
+        self.data().get(start..start + size_of::<H>())
+    }
+
+    /// Borrows the fixed IP header selected by the network tag if it fits
+    /// in the first segment.
+    ///
+    /// The version and declared lengths on the wire are not checked.
+    #[inline(always)]
+    pub fn ip_header(&self) -> Option<IpHeader<'_>> {
+        let offset = self.network_offset();
+        match self.network_type() {
+            ETHERTYPE_IPV4 => {
+                let bytes = self.header_bytes::<Ipv4Header>(offset)?;
+                let (header, _) = Ipv4Header::from_prefix(bytes).ok()?;
+                Some(IpHeader::V4(header))
+            }
+            ETHERTYPE_IPV6 => {
+                let bytes = self.header_bytes::<Ipv6Header>(offset)?;
+                let (header, _) = Ipv6Header::from_prefix(bytes).ok()?;
+                Some(IpHeader::V6(header))
+            }
+            _ => None,
+        }
+    }
+
     /// Raw transport tag the parser wrote: the protocol number in the low
     /// byte and the unavailable mark in bit 8.
     ///
@@ -1502,6 +1534,30 @@ impl PacketMeta {
     pub fn transport_offset(&self) -> u16 {
         let Self(packet) = self;
         packet.transport_header.offset
+    }
+
+    /// Borrows the fixed TCP header if tagged as available and present in
+    /// the first segment, regardless of the declared data offset.
+    #[inline(always)]
+    pub fn tcp_header(&self) -> Option<&TcpHeader> {
+        if self.transport_protocol() != IPPROTO_TCP || !self.transport_header_available() {
+            return None;
+        }
+        let bytes = self.header_bytes::<TcpHeader>(self.transport_offset())?;
+        let (header, _) = TcpHeader::from_prefix(bytes).ok()?;
+        Some(header)
+    }
+
+    /// Borrows the ports of an available TCP or UDP header. Only the first
+    /// four bytes need to fit in the first segment.
+    #[inline(always)]
+    pub fn ports(&self) -> Option<&Ports> {
+        if !matches!(self.transport_protocol(), IPPROTO_TCP | IPPROTO_UDP) || !self.transport_header_available() {
+            return None;
+        }
+        let bytes = self.header_bytes::<Ports>(self.transport_offset())?;
+        let (ports, _) = Ports::from_prefix(bytes).ok()?;
+        Some(ports)
     }
 
     /// Flow hash the parser computed: CRC-32C over the IP addresses and,

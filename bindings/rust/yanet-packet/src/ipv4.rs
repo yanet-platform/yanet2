@@ -173,6 +173,18 @@ impl Ipv4Header {
         Ipv4Addr::from(self.dst)
     }
 
+    /// Borrows the source address in wire order.
+    #[inline]
+    pub fn src_octets(&self) -> &[u8; 4] {
+        &self.src
+    }
+
+    /// Borrows the destination address in wire order.
+    #[inline]
+    pub fn dst_octets(&self) -> &[u8; 4] {
+        &self.dst
+    }
+
     /// Decrements the TTL and returns the new value.
     ///
     /// Returns `None` and leaves the header untouched when the TTL is already
@@ -570,6 +582,8 @@ mod tests {
         assert_eq!(6, h.protocol());
         assert_eq!(Ipv4Addr::new(10, 0, 0, 1), h.src());
         assert_eq!(Ipv4Addr::new(192, 168, 0, 199), h.dst());
+        assert_eq!(buf[12..16].as_ptr(), h.src_octets().as_ptr());
+        assert_eq!(buf[16..20].as_ptr(), h.dst_octets().as_ptr());
         assert!(p.options.is_empty());
         assert_eq!([1, 2, 3], p.payload);
         assert!(p.checksum_is_valid());

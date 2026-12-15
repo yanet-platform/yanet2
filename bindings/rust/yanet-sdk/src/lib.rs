@@ -145,6 +145,7 @@ pub mod layout;
 
 /// Packet header views, the `yanet-packet` crate.
 pub use yanet_packet as packet;
+pub use yanet_packet::IpHeader;
 pub use yanet_sdk_derive::{Open, ShmLayout, Storage};
 pub use yanet_shm::{
     index::{HashIndexKey, HashIndexRef},
