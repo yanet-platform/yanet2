@@ -27,7 +27,7 @@ func NewNativeAgent(instance *zone.Instance, options ...cpconfig.UpdateOption) *
 	}
 }
 
-// DeleteObject publishes a generation without the object.
+// DeleteObject takes the object out of the published generation.
 func (m *NativeAgent) DeleteObject(objectType, objectName string) error {
 	return cpconfig.DeleteObject(m.instance, objectType, objectName, m.options...)
 }

@@ -286,13 +286,18 @@ func (m *build) upsertObject(object *layout.CpObject) error {
 	return nil
 }
 
-// DeleteObject publishes a generation without the object of a type and
-// name, as cp_config_delete_object does.
+// DeleteObject removes the object of a type and name from the published
+// generation, as cp_config_delete_object does.
 //
-// It returns once every worker runs the generation. A type or name its
-// field cannot hold whole is refused before the instance is touched. An
-// object the published generation does not hold is refused as not found,
-// and one a published module links as linked, before anything is built.
+// The object has no execution context, as no module links it, so the
+// workers' contexts stay as they are: with no reader pinning the
+// generation, the object leaves its registry in place and no generation
+// is built. A pinning reader keeps the generation it holds whole, so the
+// delete then publishes one without the object and returns once every
+// worker runs it. A type or name its field cannot hold whole is refused
+// before the instance is touched. An object the published generation does
+// not hold is refused as not found, and one a published module links as
+// linked, before anything is built or removed.
 func DeleteObject(instance *zone.Instance, objectType, name string, options ...UpdateOption) error {
 	return DeleteObjects(instance, objectType, []string{name}, options...)
 }
@@ -309,15 +314,17 @@ func DeleteObjectIfCurrent(instance *zone.Instance, objectType, name string, exp
 	return deleteObjects(instance, objectType, []string{name}, expected, options...)
 }
 
-// DeleteObjects publishes one generation without the objects of a type and
-// the names given, as cp_config_delete_objects does.
+// DeleteObjects removes the objects of a type and the names given from
+// the published generation, as cp_config_delete_objects does.
 //
-// It returns once every worker runs the generation, and publishes nothing
-// for no names. A type or name its field cannot hold whole, and a name
-// given twice, are refused before the instance is touched. An object the
-// published generation does not hold is refused as not found, and one a
-// published module links as linked, before anything is built. A refusal
-// deletes none of the objects.
+// With no reader pinning the generation, the objects leave its registry
+// in place and no generation is built; a pinning reader has one
+// published without them, and the call returns once every worker runs
+// it. Nothing is removed for no names. A type or name its field cannot
+// hold whole, and a name given twice, are refused before the instance is
+// touched. An object the published generation does not hold is refused
+// as not found, and one a published module links as linked, before
+// anything is built or removed. A refusal deletes none of the objects.
 func DeleteObjects(instance *zone.Instance, objectType string, names []string, options ...UpdateOption) error {
 	return deleteObjects(instance, objectType, names, nil, options...)
 }
@@ -335,6 +342,19 @@ func deleteObjects(instance *zone.Instance, objectType string, names []string, e
 			return fmt.Errorf("delete object %s:%s: %w", objectType, name, ErrRepeated)
 		}
 		deleted[name] = struct{}{}
+	}
+	// The same removal serves the copy a publication builds and the
+	// published generation a cut empties.
+	remove := func(gen *layout.CpConfigGen) error {
+		for _, name := range names {
+			if !registry.ReplaceEntity(
+				&gen.ObjectRegistry.EntityRegistry, objectHash, registry.ObjectKeyHash(objectType, name),
+				registry.ObjectMatch(objectType, name), nil,
+			) {
+				return fmt.Errorf("delete object %s:%s from registry", objectType, name)
+			}
+		}
+		return nil
 	}
 	return publish(instance, options, change{
 		Check: func(old *layout.CpConfigGen) error {
@@ -355,17 +375,8 @@ func deleteObjects(instance *zone.Instance, objectType string, names []string, e
 			}
 			return nil
 		},
-		Put: func(m *build) error {
-			for _, name := range names {
-				if !registry.ReplaceEntity(
-					&m.gen.ObjectRegistry.EntityRegistry, objectHash, registry.ObjectKeyHash(objectType, name),
-					registry.ObjectMatch(objectType, name), nil,
-				) {
-					return fmt.Errorf("delete object %s:%s from registry", objectType, name)
-				}
-			}
-			return nil
-		},
+		Put: func(m *build) error { return remove(m.gen) },
+		Cut: remove,
 	})
 }
 

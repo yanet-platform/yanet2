@@ -215,7 +215,8 @@ func (m *Store[E]) DeleteOr(
 	m.deferMu.Lock()
 	defer m.deferMu.Unlock()
 
-	// The delete retired the generation holding the entry.
+	// The delete took the entry out of the published configuration; a
+	// retired generation may still hold it.
 	m.reclaimDeferred()
 	m.parkOrFree(current)
 

@@ -5,11 +5,14 @@ package cpconfig_test
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/c2h5oh/datasize"
@@ -67,8 +70,8 @@ func updateObjects(t testing.TB, memory *publishedFixture, objects ...*layout.Cp
 	return cpconfig.UpdateObjects(memory.Instance(), objects, memory.deliver())
 }
 
-// deleteObject deletes the ring object, delivering the contexts to the
-// workers.
+// deleteObject deletes the ring object and delivers the contexts to the
+// workers when the delete publishes a generation.
 func deleteObject(t *testing.T, memory *publishedFixture, name string) error {
 	t.Helper()
 	return cpconfig.DeleteObject(memory.Instance(), "ring", name, memory.deliver())
@@ -99,6 +102,16 @@ func workerObjects(memory *publishedFixture) [][]*layout.CpObject {
 		held = append(held, objects)
 	}
 	return held
+}
+
+// publishedCounterValues returns the values of every counter the
+// published generation's workers show, in the order of their storages.
+func publishedCounterValues(memory *publishedFixture) [][]uint64 {
+	var all [][]uint64
+	for _, values := range publishedValues(memory.Instance().Cp.CpConfigGen.Get()) {
+		all = append(all, slices.Clone(values))
+	}
+	return all
 }
 
 // freeObject frees a test object no generation holds, as a typed free
@@ -911,6 +924,40 @@ func Benchmark_UpdateObjects_Distinct(b *testing.B) {
 	}
 }
 
+// Benchmark_DeleteObject_Unlinked measures deleting unlinked objects,
+// per object.
+//
+// The objects are built and published, and those deleted freed, outside
+// the timing. No module links them, so a delete takes each out of the
+// published generation without building one.
+func Benchmark_DeleteObject_Unlinked(b *testing.B) {
+	for _, count := range []int{1000, 8000} {
+		b.Run(fmt.Sprintf("objects=%d", count), func(b *testing.B) {
+			b.ReportAllocs()
+			memory := newFixture(b, nativetest.Config{
+				ObjectTypes: []string{"ring"},
+				CPMemory:    uint64(256 * datasize.MB),
+			})
+			owner := memory.owner.Agent
+			deleted := newObjects(b, memory, owner, "service", count)
+			require.NoError(b, updateObjects(b, memory, deleted...))
+			rounds := 0
+			for b.Loop() {
+				for _, object := range deleted {
+					require.NoError(b, cpconfig.DeleteObject(memory.Instance(), "ring", shm.String(object.Name[:]), memory.deliver()))
+				}
+				b.StopTimer()
+				rounds++
+				freeReplacedObjects(b, owner, deleted)
+				deleted = newObjects(b, memory, owner, "service", count)
+				require.NoError(b, updateObjects(b, memory, deleted...))
+				b.StartTimer()
+			}
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(rounds*count), "ns/object")
+		})
+	}
+}
+
 // freeReplacedObjects frees objects of the agent no generation holds.
 func freeReplacedObjects(t testing.TB, owner *layout.Agent, objects []*layout.CpObject) {
 	t.Helper()
@@ -1197,22 +1244,142 @@ func Test_InitObject_UnknownTypeLeavesAgentAsFound(t *testing.T) {
 	require.Equal(t, free, shmalloc.FreeSize(&owner.BlockAllocator), "the agent's free bytes")
 }
 
-// Test_DeleteObject_RemovesObject verifies that deleting a published
-// object empties its registry slot, drops its owner's loaded count and
-// rebuilds every worker's contexts without it.
+// Test_DeleteObject_RemovesObject verifies that deleting an unlinked
+// object takes it out of the published generation as it is: its registry
+// slot empties, its owner's loaded count drops and the object is
+// released for its free.
 func Test_DeleteObject_RemovesObject(t *testing.T) {
 	memory := newRichFixture(t)
 	object := publishObject(t, memory, "state")
+	published := memory.Instance().Cp.CpConfigGen.Get()
 	loaded := atomic.LoadUint64(&memory.owner.Agent.LoadedEntityCount)
 
 	require.NoError(t, deleteObject(t, memory, "state"))
 
+	require.Same(t, published, memory.Instance().Cp.CpConfigGen.Get(), "no generation is built")
 	require.Nil(t, publishedObject(memory, "state"))
+	require.Zero(t, atomic.LoadUint64(&object.Entity.ConfigItem.Refcnt), "the object is released for its free")
 	require.Equal(t, loaded-1, atomic.LoadUint64(&memory.owner.Agent.LoadedEntityCount))
+}
+
+// Test_DeleteObject_KeepsTheRunningContexts verifies that deleting an
+// unlinked object changes nothing the workers run: their contexts, and
+// the counter values those hold, stay as they were.
+func Test_DeleteObject_KeepsTheRunningContexts(t *testing.T) {
+	memory := newRichFixture(t)
+	publishObject(t, memory, "state")
+	published := memory.Instance().Cp.CpConfigGen.Get()
+	roots := registry.Slice(published.ConfigGenEctxs.Get(), published.ConfigGenEctxCount)
+	countAll(memory)
+	before := publishedCounterValues(memory)
+
+	require.NoError(t, deleteObject(t, memory, "state"))
+
+	require.Same(t, published, memory.Instance().Cp.CpConfigGen.Get(), "no generation is built")
+	require.Equal(t, roots, registry.Slice(published.ConfigGenEctxs.Get(), published.ConfigGenEctxCount), "the workers' contexts")
+	require.Equal(t, before, publishedCounterValues(memory), "the counter values")
 	for _, held := range workerObjects(memory) {
-		require.NotContains(t, held, object)
 		require.Contains(t, held, publishedObject(memory, "events"))
 	}
+}
+
+// Test_DeleteObject_ExhaustedZoneRemovesObject verifies that deleting an
+// unlinked object takes nothing from the control-plane zone: with no
+// free block left, the delete takes the object out of the published
+// generation, where a delete that must build a generation fails.
+func Test_DeleteObject_ExhaustedZoneRemovesObject(t *testing.T) {
+	memory := newRichFixture(t)
+	publishObject(t, memory, "state")
+	publishObject(t, memory, "extra")
+	instance := memory.Instance()
+	published := instance.Cp.CpConfigGen.Get()
+	t.Cleanup(nativetest.LeaveOnly(t, &instance.Cp.BlockAllocator))
+
+	// A reader's pin has the delete build a generation, which has no
+	// memory for its copy.
+	pinned, err := instance.Pin()
+	require.NoError(t, err)
+	require.ErrorIs(t, deleteObject(t, memory, "state"), shmalloc.ErrNoMemory)
+	require.NotNil(t, publishedObject(memory, "state"), "a failed delete removes nothing")
+	pinned.Release()
+
+	require.NoError(t, deleteObject(t, memory, "state"))
+	require.NoError(t, deleteObject(t, memory, "extra"))
+
+	require.Same(t, published, instance.Cp.CpConfigGen.Get(), "no generation is built")
+	require.Nil(t, publishedObject(memory, "state"))
+	require.Nil(t, publishedObject(memory, "extra"))
+}
+
+// Test_DeleteObject_LastOfSupersededAgentReclaimsIt verifies that
+// deleting the last published object of a superseded agent reclaims that
+// agent in the same delete.
+func Test_DeleteObject_LastOfSupersededAgentReclaimsIt(t *testing.T) {
+	memory := newRichFixture(t)
+	require.NoError(t, updateObjects(t, memory, newObject(t, memory, attachRestarting(t, memory).Agent, "state", "hits")))
+	attachRestarting(t, memory)
+	require.Equal(t, 1, supersededCount(memory, "restarting"))
+
+	require.NoError(t, deleteObject(t, memory, "state"))
+
+	require.Zero(t, supersededCount(memory, "restarting"))
+}
+
+// Test_DeleteObject_GenerationCheckSeesGenerationWithoutObject verifies
+// that a delete asking for a generation check builds the generation the
+// check reads, without the object, and installs that one.
+func Test_DeleteObject_GenerationCheckSeesGenerationWithoutObject(t *testing.T) {
+	memory := newRichFixture(t)
+	publishObject(t, memory, "state")
+	instance := memory.Instance()
+	published := instance.Cp.CpConfigGen.Get()
+	calls := 0
+	var seen *layout.CpConfigGen
+	check := cpconfig.WithGenerationCheck(func(old, built *layout.CpConfigGen) error {
+		calls++
+		require.Same(t, published, old, "the check sees the generation published")
+		require.Nil(t, registry.LookupObject(&built.ObjectRegistry, "ring", "state"), "the generation the check reads lacks the object")
+		seen = built
+		return nil
+	})
+
+	require.NoError(t, cpconfig.DeleteObject(instance, "ring", "state", memory.deliver(), check))
+
+	require.Equal(t, 1, calls, "the check runs once")
+	require.Same(t, seen, instance.Cp.CpConfigGen.Get(), "the generation the check saw is the one installed")
+}
+
+// Test_DeleteObject_GenerationCheckRefusalKeepsObject verifies that a
+// delete returns its check's refusal as it is and removes nothing.
+func Test_DeleteObject_GenerationCheckRefusalKeepsObject(t *testing.T) {
+	memory := newRichFixture(t)
+	publishObject(t, memory, "state")
+	before := sharedState(memory)
+	refusal := errors.New("sessions still drain")
+	refuse := func(*layout.CpConfigGen, *layout.CpConfigGen) error { return refusal }
+
+	err := cpconfig.DeleteObject(memory.Instance(), "ring", "state", memory.deliver(), cpconfig.WithGenerationCheck(refuse))
+
+	require.Same(t, refusal, err)
+	requireLeftAsFound[*layout.CpObject](t, before, memory)
+}
+
+// Test_DeleteObjectIfCurrent_RemovesTheExpectedObject verifies that the
+// conditional delete takes the expected object out of the published
+// generation as it is, and refuses one whose name another object took.
+func Test_DeleteObjectIfCurrent_RemovesTheExpectedObject(t *testing.T) {
+	memory := newRichFixture(t)
+	replaced := publishObject(t, memory, "state")
+	require.NoError(t, updateObjects(t, memory, newObject(t, memory, memory.owner.Agent, "state", "hits")))
+	current := publishedObject(memory, "state")
+	published := memory.Instance().Cp.CpConfigGen.Get()
+
+	require.ErrorIs(t, cpconfig.DeleteObjectIfCurrent(memory.Instance(), "ring", "state", replaced, memory.deliver()), cpconfig.ErrObjectReplaced)
+	require.NotNil(t, publishedObject(memory, "state"), "a refused delete removes nothing")
+
+	require.NoError(t, cpconfig.DeleteObjectIfCurrent(memory.Instance(), "ring", "state", current, memory.deliver()))
+	require.Same(t, published, memory.Instance().Cp.CpConfigGen.Get(), "no generation is built")
+	require.Nil(t, publishedObject(memory, "state"))
 }
 
 // Test_DeleteObject_RefusesAbsentOrLinkedObject verifies that deleting
@@ -1241,28 +1408,111 @@ func Test_DeleteObject_RefusesAbsentOrLinkedObject(t *testing.T) {
 	}
 }
 
-// Test_DeleteObjects_RemovesEveryObjectInOneGeneration verifies that
-// deleting several published objects at once publishes one generation,
-// which holds none of them and whose workers hold none, and drops the
-// owner's loaded count by each.
-func Test_DeleteObjects_RemovesEveryObjectInOneGeneration(t *testing.T) {
+// Test_DeleteObjects_RemovesEveryObjectInPlace verifies that deleting
+// several unlinked objects at once takes them all out of the published
+// generation as it is and drops the owner's loaded count by each.
+func Test_DeleteObjects_RemovesEveryObjectInPlace(t *testing.T) {
 	memory := newRichFixture(t)
-	state := publishObject(t, memory, "state")
-	extra := publishObject(t, memory, "extra")
+	publishObject(t, memory, "state")
+	publishObject(t, memory, "extra")
+	published := memory.Instance().Cp.CpConfigGen.Get()
 	loaded := atomic.LoadUint64(&memory.owner.Agent.LoadedEntityCount)
-	gen := memory.Instance().Cp.CpConfigGen.Get().Gen
 
 	require.NoError(t, cpconfig.DeleteObjects(memory.Instance(), "ring", []string{"state", "extra"}, memory.deliver()))
 
-	require.Equal(t, gen+1, memory.Instance().Cp.CpConfigGen.Get().Gen, "one generation")
+	require.Same(t, published, memory.Instance().Cp.CpConfigGen.Get(), "no generation is built")
 	require.Nil(t, publishedObject(memory, "state"))
 	require.Nil(t, publishedObject(memory, "extra"))
 	require.Equal(t, loaded-2, atomic.LoadUint64(&memory.owner.Agent.LoadedEntityCount))
+	require.NotNil(t, publishedObject(memory, "events"), "the object a module links stays")
+}
+
+// Test_DeleteObjects_PinnedGenerationPublishesOne verifies that deleting
+// unlinked objects while a reader pins the published generation
+// publishes one generation, which holds none of them and whose workers
+// hold none.
+//
+// The pinned generation stays whole for its reader, and the owner's
+// loaded count drops once that reader lets it go.
+func Test_DeleteObjects_PinnedGenerationPublishesOne(t *testing.T) {
+	memory := newRichFixture(t)
+	state := publishObject(t, memory, "state")
+	extra := publishObject(t, memory, "extra")
+	instance := memory.Instance()
+	pinned, err := instance.Pin()
+	require.NoError(t, err)
+	defer pinned.Release()
+	loaded := atomic.LoadUint64(&memory.owner.Agent.LoadedEntityCount)
+
+	require.NoError(t, cpconfig.DeleteObjects(instance, "ring", []string{"state", "extra"}, memory.deliver()))
+
+	require.Equal(t, pinned.Gen.Gen+1, instance.Cp.CpConfigGen.Get().Gen, "one generation")
+	require.Nil(t, publishedObject(memory, "state"))
+	require.Nil(t, publishedObject(memory, "extra"))
 	for _, held := range workerObjects(memory) {
 		require.NotContains(t, held, state)
 		require.NotContains(t, held, extra)
 		require.Contains(t, held, publishedObject(memory, "events"))
 	}
+	require.Same(t, state, pinned.LookupObject("ring", "state"), "the reader's generation keeps the objects")
+	require.Same(t, extra, pinned.LookupObject("ring", "extra"))
+
+	pinned.Release()
+	require.Equal(t, loaded-2, atomic.LoadUint64(&memory.owner.Agent.LoadedEntityCount))
+}
+
+// Test_DeleteObject_RacingReadersKeepTheirPinnedGeneration verifies that
+// deletes racing readers that pin the generation never change a pinned
+// generation: a reader that finds the object under its pin finds it
+// again, whichever way the delete between went.
+//
+// The readers idle between pins, so the deletes also reach the in-place
+// path.
+func Test_DeleteObject_RacingReadersKeepTheirPinnedGeneration(t *testing.T) {
+	const readers, rounds = 4, 200
+	memory := newRichFixture(t)
+	instance := memory.Instance()
+	var stop, torn atomic.Bool
+	var inPlace atomic.Int64
+	var group sync.WaitGroup
+	for range readers {
+		group.Go(func() {
+			for !stop.Load() {
+				pinned, err := instance.Pin()
+				if err != nil {
+					torn.Store(true)
+					return
+				}
+				found := pinned.LookupObject("ring", "state")
+				runtime.Gosched()
+				again := pinned.LookupObject("ring", "state")
+				pinned.Release()
+				if found != again {
+					torn.Store(true)
+					return
+				}
+				time.Sleep(2 * time.Microsecond)
+			}
+		})
+	}
+	stopReaders := func() {
+		stop.Store(true)
+		group.Wait()
+	}
+	defer stopReaders()
+
+	for range rounds {
+		publishObject(t, memory, "state")
+		before := instance.Cp.CpConfigGen.Load()
+		require.NoError(t, deleteObject(t, memory, "state"))
+		if instance.Cp.CpConfigGen.Load() == before {
+			inPlace.Add(1)
+		}
+	}
+	stopReaders()
+
+	require.False(t, torn.Load(), "a reader saw its pinned generation change")
+	require.Positive(t, inPlace.Load(), "no delete found the generation unpinned")
 }
 
 // Test_DeleteObjects_RefusesTheWholeDeleteForOneObject verifies that a

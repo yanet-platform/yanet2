@@ -456,13 +456,15 @@ test-asan-only:
 	CGO_ENABLED=0 go test $(GO_FIXTURE_TAGS) -count=1 $$packages
 	$(if $(GO_TEST_PACKAGES),,meson test -C build)
 
+# The race suite holds the tests of lock-free protocols, where a wrong
+# ordering shows in no assertion and only to a race detector.
 test-tsan:
 	@if [ ! -d "build-tsan" ]; then \
 		meson setup build-tsan -Dbuildtype=debug -Doptimization=0 -Db_sanitize=thread $(EXTRA_MODULES_FLAG); \
 	else \
 		meson configure -Dbuildtype=debug -Doptimization=0 -Db_sanitize=thread $(EXTRA_MODULES_FLAG) build-tsan; \
 	fi
-	meson test -C build-tsan --suite common --suite fwstate
+	meson test -C build-tsan --suite common --suite fwstate --suite race
 
 test-functional:
 	@echo "Running functional tests..."

@@ -1,9 +1,10 @@
 /*
- * End-to-end test for cp_object wired through cp_config_gen: updating,
- * replacing, and deleting objects drives the same gen-swap path as
- * modules/devices/pipelines, and the refcount-based reclamation
- * releases exactly the objects retired by each installed generation.
- * Updates naming a module or an object twice are refused here too.
+ * End-to-end test of published objects. Updating and replacing them
+ * drives the same gen-swap path as modules, devices and pipelines; a
+ * delete takes the object out of the published generation itself while
+ * no reader pins it. The refcount-based reclamation releases exactly
+ * the objects each generation retires. Updates naming a module or an
+ * object twice are refused here too.
  */
 
 #include "api/agent.h"
@@ -147,10 +148,9 @@ test_cp_object_gen_update_and_lookup(struct yanet_shm *shm) {
 		"lookup_index of missing object must fail"
 	);
 
-	// Deleting each object from the live generation drops its last
-	// generation reference (the prior generation is freed by the
-	// install), so each delete mirrors the drop into
-	// loaded_entity_count.
+	// Deleting each object takes it out of the live generation, which
+	// drops its last generation reference, so each delete mirrors the
+	// drop into the agent's loaded count.
 	TEST_ASSERT_SUCCESS(
 		agent_delete_object(agent, "test", "lookup-1", &err),
 		"delete_object(lookup-1) failed: %s",
@@ -191,11 +191,10 @@ test_cp_object_gen_update_and_lookup(struct yanet_shm *shm) {
 // Replace is slot-preserving (the new object inherits the old index) and
 // the replacement's counter registry inherits the prior object's counter
 // definitions via counter_registry_link. Delete removes the object from
-// the live generation. Across the update/replace/delete gen swaps each
-// swap mirrors its generation-reference changes into loaded_entity_count,
-// so the count returns to zero once every object retires; the arena is
-// then returned to its pre-test size by tearing each object down
-// explicitly.
+// the live generation. Each of them mirrors its generation-reference
+// changes into the agent's loaded count, so the count returns to zero
+// once every object is deleted; the arena is then returned to its
+// pre-test size by tearing each object down explicitly.
 static int
 test_cp_object_gen_replace_delete(struct yanet_shm *shm) {
 	yanet_error *err = NULL;
@@ -313,8 +312,8 @@ test_cp_object_gen_replace_delete(struct yanet_shm *shm) {
 		"replacement must inherit the linked counter"
 	);
 
-	// Delete obj2: it leaves the live generation, and its last reference
-	// drops when the prior generation is freed by the install.
+	// Delete the second object: it leaves the live generation, which held
+	// its last reference.
 	TEST_ASSERT_SUCCESS(
 		agent_delete_object(agent, "test", "delete-me", &err),
 		"delete_object(delete-me) failed: %s",
@@ -1842,11 +1841,144 @@ publish_test_object(struct agent *agent, const char *name) {
 	return object;
 }
 
-// Verifies that deleting several published objects at once installs one
-// generation, which holds none of them and keeps the others, and drops
-// the owner's loaded count by each.
+// Verifies that deleting several unlinked objects at once, with no
+// reader pinning the published generation, takes them out of that
+// generation as it is: no generation is installed, the workers'
+// contexts stay, the objects leave its registry and the one not named
+// stays, the owner's loaded count drops by each, nothing is taken from
+// the control-plane zone, and the deleted objects are their owner's to
+// destroy.
 static int
-run_delete_objects_in_one_generation_test(struct yanet_shm *shm) {
+run_delete_objects_in_place_test(struct yanet_shm *shm) {
+	yanet_error *err = NULL;
+
+	struct agent *agent = agent_attach(
+		shm,
+		0,
+		"cp-object-delete-in-place",
+		CP_OBJECT_GEN_TEST_MEMORY_LIMIT,
+		&err
+	);
+	TEST_ASSERT_NOT_NULL(agent, "agent_attach failed");
+	struct dp_config *dp_config = agent_dp_config(agent);
+	struct cp_config *cp_config = ADDR_OF(&agent->cp_config);
+	size_t baseline = block_allocator_free_size(&agent->block_allocator);
+
+	struct cp_object *first = publish_test_object(agent, "in-place-first");
+	struct cp_object *second =
+		publish_test_object(agent, "in-place-second");
+	struct cp_object *kept = publish_test_object(agent, "in-place-kept");
+	TEST_ASSERT(
+		first != NULL && second != NULL && kept != NULL,
+		"publishing the objects failed"
+	);
+	struct cp_config_gen *published = cp_config_current_gen(cp_config);
+	struct config_gen_ectx **ectxs = ADDR_OF(&published->config_gen_ectxs);
+	size_t zone_free =
+		block_allocator_free_size(&cp_config->block_allocator);
+
+	const char *const names[] = {"in-place-first", "in-place-second"};
+	TEST_ASSERT_SUCCESS(
+		cp_config_delete_objects(
+			dp_config, cp_config, "test", 2, names, &err
+		),
+		"delete_objects failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+
+	TEST_ASSERT(
+		cp_config_current_gen(cp_config) == published,
+		"the delete must build no generation"
+	);
+	TEST_ASSERT(
+		ADDR_OF(&published->config_gen_ectxs) == ectxs,
+		"the workers' contexts must stay"
+	);
+	TEST_ASSERT_NULL(
+		cp_config_gen_lookup_object(
+			published, "test", "in-place-first"
+		),
+		"the first deleted object must be gone"
+	);
+	TEST_ASSERT_NULL(
+		cp_config_gen_lookup_object(
+			published, "test", "in-place-second"
+		),
+		"the second deleted object must be gone"
+	);
+	TEST_ASSERT(
+		cp_config_gen_lookup_object(
+			published, "test", "in-place-kept"
+		) == kept,
+		"the object not named must stay"
+	);
+	TEST_ASSERT_EQUAL(
+		agent->loaded_entity_count,
+		1,
+		"loaded_entity_count must drop by each deleted object"
+	);
+	TEST_ASSERT_EQUAL(
+		(long)block_allocator_free_size(&cp_config->block_allocator),
+		(long)zone_free,
+		"the delete must take nothing from the control-plane zone"
+	);
+
+	// A deleted object is its owner's to destroy; one still published
+	// refuses. Each successful gate holds the agent for the typed destroy.
+	TEST_ASSERT_SUCCESS(
+		cp_object_try_destroy(first, &err),
+		"a deleted object must be destroyable: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+	TEST_ASSERT_SUCCESS(
+		cp_object_try_destroy(second, &err),
+		"a deleted object must be destroyable: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+	TEST_ASSERT(
+		cp_object_try_destroy(kept, &err) != 0,
+		"an object still published must refuse its destroy"
+	);
+	yanet_error_free(err);
+	err = NULL;
+	cp_object_fini(first);
+	memory_bfree(&agent->memory_context, first, sizeof(*first));
+	agent_destroy_released(agent);
+	cp_object_fini(second);
+	memory_bfree(&agent->memory_context, second, sizeof(*second));
+	agent_destroy_released(agent);
+
+	TEST_ASSERT_SUCCESS(
+		agent_delete_object(agent, "test", "in-place-kept", &err),
+		"delete_object(in-place-kept) failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+	cp_object_fini(kept);
+	memory_bfree(&agent->memory_context, kept, sizeof(*kept));
+	TEST_ASSERT_EQUAL(
+		agent->loaded_entity_count,
+		0,
+		"loaded_entity_count must balance to 0"
+	);
+	TEST_ASSERT_EQUAL(
+		(long)block_allocator_free_size(&agent->block_allocator),
+		(long)baseline,
+		"the agent's arena must return to its baseline"
+	);
+
+	agent_detach(agent);
+	return TEST_SUCCESS;
+}
+
+// Verifies that deleting several unlinked objects at once while a reader
+// pins the published generation installs one generation, which holds
+// none of them and keeps the others.
+//
+// The pinned generation stays whole for its reader, so the owner's
+// loaded count drops by each deleted object once that reader releases
+// it.
+static int
+run_delete_objects_pinned_generation_test(struct yanet_shm *shm) {
 	yanet_error *err = NULL;
 
 	struct agent *agent = agent_attach(
@@ -1868,7 +2000,12 @@ run_delete_objects_in_one_generation_test(struct yanet_shm *shm) {
 		first != NULL && second != NULL && kept != NULL,
 		"publishing the objects failed"
 	);
-	uint64_t gen = cp_config_current_gen(cp_config)->gen;
+	struct cp_config_gen *pinned = cp_config_gen_acquire(cp_config);
+	TEST_ASSERT_EQUAL(
+		(long)pinned->gen,
+		(long)cp_config_current_gen(cp_config)->gen,
+		"the pin must name the published generation"
+	);
 
 	const char *const names[] = {"batch-first", "batch-second"};
 	TEST_ASSERT_SUCCESS(
@@ -1882,7 +2019,7 @@ run_delete_objects_in_one_generation_test(struct yanet_shm *shm) {
 	struct cp_config_gen *current = cp_config_current_gen(cp_config);
 	TEST_ASSERT_EQUAL(
 		(long)current->gen,
-		(long)(gen + 1),
+		(long)(pinned->gen + 1),
 		"the delete must install one generation"
 	);
 	TEST_ASSERT_NULL(
@@ -1893,14 +2030,34 @@ run_delete_objects_in_one_generation_test(struct yanet_shm *shm) {
 		cp_config_gen_lookup_object(current, "test", "batch-second"),
 		"the second deleted object must be gone"
 	);
-	TEST_ASSERT_NOT_NULL(
-		cp_config_gen_lookup_object(current, "test", "batch-kept"),
+	TEST_ASSERT(
+		cp_config_gen_lookup_object(current, "test", "batch-kept") ==
+			kept,
 		"the object not named must stay"
 	);
+	// Both generations reference the kept object, and the pinned one
+	// the two deleted.
+	TEST_ASSERT_EQUAL(
+		agent->loaded_entity_count,
+		4,
+		"the pinned generation still references the deleted objects"
+	);
+	TEST_ASSERT(
+		cp_config_gen_lookup_object(pinned, "test", "batch-first") ==
+			first,
+		"the pinned generation must keep the first object"
+	);
+	TEST_ASSERT(
+		cp_config_gen_lookup_object(pinned, "test", "batch-second") ==
+			second,
+		"the pinned generation must keep the second object"
+	);
+
+	cp_config_gen_release(cp_config, pinned);
 	TEST_ASSERT_EQUAL(
 		agent->loaded_entity_count,
 		1,
-		"loaded_entity_count must drop by each deleted object"
+		"the release must drop the deleted objects' references"
 	);
 
 	TEST_ASSERT_SUCCESS(
@@ -1921,6 +2078,65 @@ run_delete_objects_in_one_generation_test(struct yanet_shm *shm) {
 		(long)block_allocator_free_size(&agent->block_allocator),
 		(long)baseline,
 		"the agent's arena must return to its baseline"
+	);
+
+	agent_detach(agent);
+	return TEST_SUCCESS;
+}
+
+// Verifies that deleting in place the last published object of a
+// superseded agent reclaims that agent in the same delete.
+static int
+run_delete_in_place_reclaims_superseded_agent_test(struct yanet_shm *shm) {
+	yanet_error *err = NULL;
+
+	struct agent *superseded = agent_attach(
+		shm,
+		0,
+		"cp-object-delete-superseded",
+		CP_OBJECT_GEN_TEST_MEMORY_LIMIT,
+		&err
+	);
+	TEST_ASSERT_NOT_NULL(
+		superseded,
+		"agent_attach failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+	TEST_ASSERT_NOT_NULL(
+		publish_test_object(superseded, "superseded-last"),
+		"publishing the object failed"
+	);
+
+	// An attach of the same name supersedes the first agent, which its
+	// published object keeps alive.
+	struct agent *agent = agent_attach(
+		shm,
+		0,
+		"cp-object-delete-superseded",
+		CP_OBJECT_GEN_TEST_MEMORY_LIMIT,
+		&err
+	);
+	TEST_ASSERT_NOT_NULL(
+		agent,
+		"the superseding attach failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+	TEST_ASSERT_NOT_NULL(
+		ADDR_OF(&agent->prev),
+		"the superseded agent must stay while its object is published"
+	);
+
+	TEST_ASSERT_SUCCESS(
+		agent_delete_object(agent, "test", "superseded-last", &err),
+		"delete_object(superseded-last) failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+
+	// The reclaimed agent's memory must not be read afterwards, so the
+	// surviving agent's chain tells the outcome.
+	TEST_ASSERT_NULL(
+		ADDR_OF(&agent->prev),
+		"the delete must reclaim the superseded agent"
 	);
 
 	agent_detach(agent);
@@ -2446,7 +2662,13 @@ main(void) {
 		);
 	}
 	if (res == TEST_SUCCESS) {
-		res = run_delete_objects_in_one_generation_test(shm);
+		res = run_delete_objects_in_place_test(shm);
+	}
+	if (res == TEST_SUCCESS) {
+		res = run_delete_objects_pinned_generation_test(shm);
+	}
+	if (res == TEST_SUCCESS) {
+		res = run_delete_in_place_reclaims_superseded_agent_test(shm);
 	}
 	if (res == TEST_SUCCESS) {
 		res = run_delete_objects_refused_whole_test(shm);

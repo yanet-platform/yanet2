@@ -44,7 +44,8 @@ func (m *agentOps) CreateVirtualService(name string, config objectshm.VirtualSer
 	return &agentService{VirtualService: object, operations: m, table: sharedTable, name: name}, nil
 }
 
-// DeleteVirtualService publishes the service removal before removing the table.
+// DeleteVirtualService removes the service from the published generation
+// before removing the table.
 //
 // If the table removal fails, the service is already absent from the dataplane.
 // A retry removes only the table belonging to the service being deleted.
