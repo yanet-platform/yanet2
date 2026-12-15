@@ -21,6 +21,7 @@ mod ip;
 mod ipv4;
 mod ipv6;
 mod mutation;
+mod ports;
 mod tcp;
 #[cfg(test)]
 mod testing;
@@ -36,6 +37,7 @@ pub use ipv6::{Ipv6Fragment, Ipv6Header, Ipv6Repr};
 #[doc(hidden)]
 pub use mutation::resize;
 pub use mutation::{Adjusted, Mode, Unadjusted};
+pub use ports::Ports;
 pub use tcp::{TcpFlags, TcpHeader, TcpMutation, TcpPacket, TcpPacketMut, options as tcp_options};
 pub use udp::{UdpHeader, UdpMutation};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};

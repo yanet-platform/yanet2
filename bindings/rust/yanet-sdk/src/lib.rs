@@ -161,10 +161,11 @@ pub use yanet_sys::{
     },
     dp::{
         AsObjectLink, Batch, BoundCounter, BoundTaggedCounters, Chunks, ChunksMut, CommitCx, Counter, CounterLayout,
-        CounterRef, Cx, Device, DeviceRef, Gauge, Lend, Module, ModuleConfig, ModuleCx, Object, ObjectCommitCx,
-        ObjectConfig, ObjectCounter, ObjectLink, ObjectRef, ObjectSlice, ObjectsMut, Open, OuterDscp, Packet,
-        PacketMeta, PacketView, ParseError, PerWorker, PhysicalPort, PrepareCx, ResizeError, Rss, TaggedCounter,
-        TaggedCounters, TaggedCountersRef, Traffic, TunnelError, Verdict, WorkerChunks, WorkerSlice, WorkerSlot,
+        CounterRef, Cx, Device, DeviceRef, Gauge, IpHeader, Lend, Module, ModuleConfig, ModuleCx, Object,
+        ObjectCommitCx, ObjectConfig, ObjectCounter, ObjectLink, ObjectRef, ObjectSlice, ObjectsMut, Open, OuterDscp,
+        Packet, PacketMeta, PacketView, ParseError, PerWorker, PhysicalPort, PrepareCx, ResizeError, Rss,
+        TaggedCounter, TaggedCounters, TaggedCountersRef, Traffic, TunnelError, Verdict, WorkerChunks, WorkerSlice,
+        WorkerSlot,
     },
 };
 

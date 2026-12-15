@@ -119,7 +119,8 @@ mod worker;
 
 pub use attach::{PhysicalPort, Rss};
 pub use batch::{
-    Batch, DeviceRef, OuterDscp, Packet, PacketMeta, PacketView, ParseError, ResizeError, TunnelError, Verdict,
+    Batch, DeviceRef, IpHeader, OuterDscp, Packet, PacketMeta, PacketView, ParseError, ResizeError, TunnelError,
+    Verdict,
 };
 pub use chunks::{ChunksMut, WorkerChunks};
 pub use cx::{

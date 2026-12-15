@@ -160,6 +160,18 @@ impl Ipv6Header {
         Ipv6Addr::from(self.dst)
     }
 
+    /// Borrows the source address in wire order.
+    #[inline]
+    pub fn src_octets(&self) -> &[u8; 16] {
+        &self.src
+    }
+
+    /// Borrows the destination address in wire order.
+    #[inline]
+    pub fn dst_octets(&self) -> &[u8; 16] {
+        &self.dst
+    }
+
     /// Sets the traffic class; the version and the flow label are kept.
     pub fn set_traffic_class(&mut self, traffic_class: u8) {
         let word = self.version_tc_flow.get() & !0x0ff0_0000;
@@ -346,6 +358,8 @@ mod tests {
         assert_eq!(64, h.hop_limit());
         assert_eq!(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), h.src());
         assert_eq!(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2), h.dst());
+        assert_eq!(buf[8..24].as_ptr(), h.src_octets().as_ptr());
+        assert_eq!(buf[24..40].as_ptr(), h.dst_octets().as_ptr());
         assert_eq!([1, 2, 3, 4, 5, 6], payload);
     }
 
