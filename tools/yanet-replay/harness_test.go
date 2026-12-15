@@ -12,6 +12,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	routepb "github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
 	"github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapshm"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
@@ -49,6 +50,9 @@ type harnessPlan struct {
 	Objects []string
 	// Rings says the module types link rings, which the replay serves.
 	Rings bool
+	// NexthopCountersDisabled has the route service leave the counters of
+	// its nexthops out, as the captured gateway did.
+	NexthopCountersDisabled bool
 	// Serviced are the module and device types whose control plane runs
 	// in this process.
 	Serviced []string
@@ -107,9 +111,44 @@ func planHarness(
 	if len(snapshot.Rings) > 0 {
 		objects = withObject(objects, "ring")
 	}
-	return makePlan(ports, moduleTypes, adapters, objects, func(objectType string) uint64 {
+	plan := makePlan(ports, moduleTypes, adapters, objects, func(objectType string) uint64 {
 		return agentLimit(instance, objectType)
 	}, cpMemoryLimit)
+	plan.NexthopCountersDisabled = capturedWithoutNexthopCounters(snapshot)
+	if plan.NexthopCountersDisabled {
+		plan.Notes = append(plan.Notes,
+			"the capture holds routes with no counter to a nexthop: the replay serves them with the counters of nexthops turned off")
+	}
+	return plan
+}
+
+// capturedWithoutNexthopCounters reports whether the capture says the
+// gateway served its routes with the counters of their nexthops turned
+// off. A read returns the name a nexthop was published with, and a gateway
+// that counts fills every empty name in before it publishes: a nexthop
+// without one was published by a gateway that does not count. A capture
+// that holds no nexthop, or one with a name, leaves the counters on, which
+// is the choice of the module by default.
+func capturedWithoutNexthopCounters(snapshot *yanetsnap.Snapshot) bool {
+	nexthops := 0
+	for _, config := range snapshot.Configs {
+		if config.Type != "route" {
+			continue
+		}
+		response, ok := config.Response.(*routepb.ShowFIBResponse)
+		if !ok {
+			continue
+		}
+		for _, entry := range response.GetEntries() {
+			for _, nexthop := range entry.GetNexthops() {
+				if nexthop.GetCounter() != "" {
+					return false
+				}
+				nexthops++
+			}
+		}
+	}
+	return nexthops > 0
 }
 
 // mapObjectType is the type the dataplane publishes a map of the kind as.

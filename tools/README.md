@@ -121,8 +121,9 @@ the snapshot.
 whole messages: a device, the frames and the rate of a generator, the
 kind and the sizing of a map. An object a capture names, by the
 registries or by the listing of its maps and rings, takes part whether
-its read succeeded or not, and the rules of a config of multipoint labels
-are compared whatever their order. It exits with 1 when there is one.
+its read succeeded or not, and the prefixes of a config of multipoint
+labels are compared whatever their order, the nexthops of each in theirs.
+It exits with 1 when there is one.
 
 ## Replay without hardware
 
@@ -130,7 +131,9 @@ are compared whatever their order. It exits with 1 when there is one.
 (`dataplane_ut`): the real modules, the real pipeline round, one worker.
 Its control plane is the real gateway with the real module services of
 this build, served in memory, so the snapshot is replayed the way a live
-one is and every config compiles through the production code.
+one is and every config compiles through the production code. Routes the
+capture holds with no counter name on a nexthop are served with the
+counters of nexthops turned off, as the captured gateway served them.
 
 What stays out is the port itself. The replay follows the dataplane:
 
