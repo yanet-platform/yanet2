@@ -1149,16 +1149,17 @@ func protocolRules(protocol uint8) []aclshm.ACLRule {
 		ProtoRanges: filter.ProtoRanges{filter.NewProtoRange(protocol, filter.AnySubtype())},
 		Fragment:    filter.FragmentAny,
 	}
-	if protocol == uint8(layers.IPProtocolTCP) || protocol == uint8(layers.IPProtocolUDP) {
-		allow.SrcPortRanges = filter.PortRanges{{From: 0, To: 65535}}
-		allow.DstPortRanges = filter.PortRanges{{From: 0, To: 65535}}
-	}
+	allow.SrcPortRanges = filter.PortRanges{{From: 0, To: 65535}}
+	allow.DstPortRanges = filter.PortRanges{{From: 0, To: 65535}}
 	return append([]aclshm.ACLRule{allow}, aclshm.ACLRule{
-		Actions: []aclshm.ACLAction{{Kind: aclshm.ActionDeny}},
-		Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		Src6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
-		Dst6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionDeny}},
+		Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+		Dst4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+		Src6s:         []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+		Dst6s:         []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+		ProtoRanges:   filter.ProtoRanges{{From: 0, To: 0xffff}},
+		SrcPortRanges: filter.PortRanges{{From: 0, To: 65535}},
+		DstPortRanges: filter.PortRanges{{From: 0, To: 65535}},
 	})
 }
 

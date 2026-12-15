@@ -29,7 +29,7 @@ func LineMatches(rule classify.LineRule, point uint32) bool {
 	if rule.Absent {
 		return false
 	}
-	return len(rule.Ranges) == 0 || slices.ContainsFunc(rule.Ranges, func(span classify.LineRange) bool {
+	return slices.ContainsFunc(rule.Ranges, func(span classify.LineRange) bool {
 		return span.From <= point && point <= span.To
 	})
 }
@@ -41,7 +41,7 @@ func Net4Matches(rule classify.Net4Rule, addr uint32) bool {
 	}
 	var key [4]byte
 	binary.BigEndian.PutUint32(key[:], addr)
-	return len(rule.Prefixes) == 0 || slices.ContainsFunc(rule.Prefixes, func(prefix netip.Prefix) bool {
+	return slices.ContainsFunc(rule.Prefixes, func(prefix netip.Prefix) bool {
 		return prefix.Contains(netip.AddrFrom4(key))
 	})
 }
@@ -59,7 +59,7 @@ func PortMatches(rule classify.PortRule, port uint16) bool {
 	if rule.Absent {
 		return false
 	}
-	return len(rule.Ranges) == 0 || slices.ContainsFunc(rule.Ranges, func(span classify.PortRange) bool {
+	return slices.ContainsFunc(rule.Ranges, func(span classify.PortRange) bool {
 		return span.From <= port && port <= span.To
 	})
 }

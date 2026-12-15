@@ -405,6 +405,17 @@ func (m *rule) SetTransport(source *ACLRule) PathFlags {
 	m.IPProto = lineRanges(split.IpProto)
 	m.TCPFlags = lineRanges(split.TCPFlags)
 	m.PlainIPProto = encodedRanges(split.Plain)
+	if source.Fragment == filter.FragmentFrag {
+		// The transport byte is not defined for a non-initial
+		// fragment, so the byte conditions of the rule are ignored:
+		// the plain spans are the whole byte spans of the authored
+		// protocols, the whole encoded domain when no protocol is
+		// authored at all.
+		if len(m.IPProto) == 0 {
+			m.IPProto = []classify.LineRange{{From: 0, To: 0xff}}
+		}
+		m.PlainIPProto = wholeByteSpans(m.IPProto)
+	}
 	if flags.ICMP {
 		for _, span := range source.ProtoRanges {
 			if types, ok := subspan(span, ipProtoICMPv4); ok {
@@ -444,6 +455,15 @@ func (m *rule) setTypedTransport(source *ACLRule) PathFlags {
 		m.ICMPv6Types = allByteValues
 	}
 
+	if source.Fragment == filter.FragmentFrag {
+		// The transport byte is not defined for a non-initial
+		// fragment: the plain spans are the whole byte spans of the
+		// authored protocols, as in the legacy spelling.
+		if len(m.IPProto) == 0 {
+			m.IPProto = []classify.LineRange{{From: 0, To: 0xff}}
+		}
+		m.PlainIPProto = wholeByteSpans(m.IPProto)
+	}
 	paths := PathFlags{
 		Plain: len(m.PlainIPProto) != 0,
 		TCP:   len(m.TCPFlags) != 0,
@@ -477,6 +497,21 @@ func encodedRanges(ranges filter.ProtoRanges) []classify.LineRange {
 	return out
 }
 
+// wholeByteSpans returns the whole transport byte spans of the
+// protocol byte intervals: every protocol of the span with its byte
+// unconstrained, the encoding the plain path resolves fragments
+// through.
+func wholeByteSpans(spans []classify.LineRange) []classify.LineRange {
+	out := make([]classify.LineRange, len(spans))
+	for idx, span := range spans {
+		out[idx] = classify.LineRange{
+			From: span.From << 8,
+			To:   span.To<<8 | 0xff,
+		}
+	}
+	return out
+}
+
 // portRanges returns port ranges as the port compile takes them.
 func portRanges(ranges filter.PortRanges) []classify.PortRange {
 	out := make([]classify.PortRange, len(ranges))
@@ -499,10 +534,11 @@ func fragment(value filter.Fragment) classify.Fragment {
 	}
 }
 
-// portSideAny reports whether a port side is vacuous: no ranges, or a
-// first range spanning the whole domain, as the port compile judges it.
+// portSideAny reports whether a port side is vacuous: a first range
+// spanning the whole domain, as the port compile judges it. An empty
+// side matches nothing, so it always counts as restricted.
 func portSideAny(ranges []classify.PortRange) bool {
-	return len(ranges) == 0 || ranges[0].To-ranges[0].From == 65535
+	return len(ranges) > 0 && ranges[0].To-ranges[0].From == 65535
 }
 
 // Devices returns the device attribute rules of a projection.

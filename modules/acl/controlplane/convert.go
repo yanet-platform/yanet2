@@ -44,3 +44,17 @@ func toCACLKind(action *aclpb.Action) (uint32, error) {
 		return 0, fmt.Errorf("unknown action kind %d", action.GetKind())
 	}
 }
+
+// ruleKind maps the proto rule kind enum to the builder kind.
+func ruleKind(kind aclpb.RuleKind) aclshm.RuleKind {
+	switch kind {
+	case aclpb.RuleKind_RULE_KIND_L2:
+		return aclshm.RuleKindL2
+	case aclpb.RuleKind_RULE_KIND_L3:
+		return aclshm.RuleKindL3
+	case aclpb.RuleKind_RULE_KIND_L4:
+		return aclshm.RuleKindL4
+	default:
+		return aclshm.RuleKindUnspecified
+	}
+}

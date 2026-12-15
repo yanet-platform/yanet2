@@ -66,6 +66,10 @@ var icmp6Proto = filter.ProtoRanges{
 // allPorts is a port range covering every port number.
 var allPorts = filter.PortRanges{{From: 0, To: 65535}}
 
+// allProtos is the explicit whole encoded protocol domain: an empty
+// protocol set matches nothing.
+var allProtos = filter.ProtoRanges{{From: 0, To: 65535}}
+
 // setupACLHarness builds a dataplane harness with the ACL module loaded and
 // attaches a control-plane agent.
 //
@@ -1071,7 +1075,7 @@ func Test_ACL_ICMPTypesPerProtocol(t *testing.T) {
 
 	any4 := []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}
 	any6 := []xnetip.BiContiguous{filter.UnspecifiedIPv6}
-	deny := deny4Rule(any4, any4, nil)
+	deny := deny4Rule(any4, any4, allProtos)
 	deny.Src6s, deny.Dst6s = any6, any6
 	unreachable := filter.ExactSubtype(layers.ICMPv4TypeDestinationUnreachable)
 	echoRequest := filter.ExactSubtype(layers.ICMPv6TypeEchoRequest)
@@ -1114,7 +1118,7 @@ func Test_ACL_ICMPTypesPerProtocol(t *testing.T) {
 func Test_ACL_ICMPTypeChecksRequireMatchingIPFamily(t *testing.T) {
 	any4 := []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}
 	any6 := []xnetip.BiContiguous{filter.UnspecifiedIPv6}
-	allow := allow4Rule(any4, any4, nil)
+	allow := allow4Rule(any4, any4, allProtos)
 	allow.Src6s, allow.Dst6s = any6, any6
 	deny := allow
 	deny.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionDeny}}
@@ -2710,12 +2714,11 @@ func Test_ACL_GreOnlyDeny(t *testing.T) {
 	require.Len(t, result.Drop, 1)
 }
 
-// Test_ACL_NoProtoRanges_DeniesEveryProtocol verifies that a rule
-// with no authored protocol ranges constrains no protocol - the
-// notion of any the classifiers apply to an empty range set - so it
-// denies packets of every protocol through the plain path, the
-// fragments and the flagless protocols included.
-func Test_ACL_NoProtoRanges_DeniesEveryProtocol(t *testing.T) {
+// Test_ACL_NoProtoRanges_MatchesNothing verifies that a rule with no
+// authored protocol ranges matches no packet - an empty condition set
+// matches nothing, and the wildcard is the explicit whole encoded
+// range - so the rule behind it decides alone.
+func Test_ACL_NoProtoRanges_MatchesNothing(t *testing.T) {
 	allProtos := filter.ProtoRanges{{From: 0, To: 65535}}
 	unspec4 := []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}
 	rules := []aclshm.ACLRule{
@@ -2733,15 +2736,15 @@ func Test_ACL_NoProtoRanges_DeniesEveryProtocol(t *testing.T) {
 	applyACLRules(t, backend, "test", rules)
 	wireACLPipeline(t, h, agent, "port0", "test")
 
-	t.Run("gre_denied", func(t *testing.T) {
+	t.Run("gre_allowed", func(t *testing.T) {
 		gre := rawIPv4Frame(false, false, 0, layers.IPProtocolGRE, grePayload)
 		result, err := h.SegmentedRound(0, 0, [][]byte{gre})
 		require.NoError(t, err)
-		assert.Empty(t, result.Output)
-		require.Len(t, result.Drop, 1)
+		require.Len(t, result.Output, 1)
+		assert.Empty(t, result.Drop)
 	})
 
-	t.Run("tcp_denied", func(t *testing.T) {
+	t.Run("tcp_allowed", func(t *testing.T) {
 		ip4 := layers.IPv4{
 			Version:  4,
 			TTL:      64,
@@ -2755,11 +2758,11 @@ func Test_ACL_NoProtoRanges_DeniesEveryProtocol(t *testing.T) {
 
 		result, err := h.HandlePackets(pkt)
 		require.NoError(t, err)
-		assert.Empty(t, result.Output)
-		require.Len(t, result.Drop, 1)
+		require.Len(t, result.Output, 1)
+		assert.Empty(t, result.Drop)
 	})
 
-	t.Run("udp_denied", func(t *testing.T) {
+	t.Run("udp_allowed", func(t *testing.T) {
 		ip4 := layers.IPv4{
 			Version:  4,
 			TTL:      64,
@@ -2773,7 +2776,7 @@ func Test_ACL_NoProtoRanges_DeniesEveryProtocol(t *testing.T) {
 
 		result, err := h.HandlePackets(pkt)
 		require.NoError(t, err)
-		assert.Empty(t, result.Output)
-		require.Len(t, result.Drop, 1)
+		require.Len(t, result.Output, 1)
+		assert.Empty(t, result.Drop)
 	})
 }

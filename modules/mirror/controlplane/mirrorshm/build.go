@@ -199,12 +199,21 @@ func newRuleset(rules []MirrorRule, devices [][]uint32) *ruleset {
 		Has4:  make([]bool, len(rules)),
 		Has6:  make([]bool, len(rules)),
 	}
+	// The wildcard spelling of the vlan condition a rule leaves
+	// absent: an empty condition set matches nothing, so the boundary
+	// hands the compile the explicit whole domain instead. A family of
+	// a rule still participates only when both of its sides are
+	// authored: a rule naming one side alone matches nothing.
+	anyVlans := []classify.LineRange{{From: 0, To: 4095}}
 	for idx := range rules {
 		source := &rules[idx]
 		converted := &set.Rules[idx]
 		converted.Devices = devices[idx]
 		for _, vlans := range source.VlanRanges {
 			converted.Vlans = append(converted.Vlans, classify.LineRange{From: uint32(vlans.From), To: uint32(vlans.To)})
+		}
+		if len(converted.Vlans) == 0 {
+			converted.Vlans = anyVlans
 		}
 		for _, network := range source.Src4s {
 			converted.Src4 = append(converted.Src4, network.Prefix())
