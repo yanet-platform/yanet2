@@ -138,8 +138,8 @@ make_mbuf6(
 		proto == IPPROTO_UDP ? sizeof(struct rte_udp_hdr)
 				     : sizeof(struct rte_tcp_hdr)
 	);
-	memcpy(ip->src_addr, src_ip, 16);
-	memcpy(ip->dst_addr, dst_ip, 16);
+	memcpy(ip->src_addr.a, src_ip, 16);
+	memcpy(ip->dst_addr.a, dst_ip, 16);
 
 	if (proto == IPPROTO_UDP) {
 		struct rte_udp_hdr *udp = (struct rte_udp_hdr *)(ip + 1);

@@ -12,7 +12,7 @@
  * Use these structures when accessing ICMP headers from mbuf data via
  * rte_pktmbuf_mtod_offset() or similar functions.
  *
- * @note All structures use __rte_packed attribute for safe unaligned access.
+ * @note All structures are packed for safe unaligned access.
  */
 
 #include <stdint.h>

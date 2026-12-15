@@ -840,7 +840,7 @@ unrdup_find_service(
 	if (flow->family == ip_family_ip4) {
 		memcpy(&key.ip.v4.src_addr, flow->vip.v4.bytes, NET4_LEN);
 	} else {
-		memcpy(key.ip.v6.src_addr, flow->vip.v6.bytes, NET6_LEN);
+		memcpy(key.ip.v6.src_addr.a, flow->vip.v6.bytes, NET6_LEN);
 	}
 	memcpy(key.ports, flow->ports, sizeof(key.ports));
 	struct rte_mbuf key_mbuf = {

@@ -206,7 +206,7 @@ nat64_handle_v6(
 	if (NULL == new_src_addr) {
 		LOG_DBG(NAT64,
 			"not found mapping for " IPv6_BYTES_FMT "\n",
-			IPv6_BYTES(ipv6_header->src_addr));
+			IPv6_BYTES(ipv6_header->src_addr.a));
 		if (nat64_config->prefixes.drop_unknown_prefix) {
 			uint32_t prefix_index = lpm_lookup(
 				&nat64_config->prefixes.v6_prefixes,
@@ -231,7 +231,7 @@ nat64_handle_v6(
 
 	LOG_DBG(NAT64,
 		"found mapping " IPv6_BYTES_FMT " -> " IPv4_BYTES_FMT "\n",
-		IPv6_BYTES(ipv6_header->src_addr),
+		IPv6_BYTES(ipv6_header->src_addr.a),
 		IPv4_BYTES(RTE_BE32(new_src_addr->ip4)));
 
 	// An error takes two identifications, its own and the one of the

@@ -53,7 +53,7 @@ test_get_net6_dst_batch(
 			struct rte_ipv6_hdr *,
 			packet->network_header.offset
 		);
-		memcpy(addrs + idx * NET6_LEN, ipv6_hdr->dst_addr, NET6_LEN);
+		memcpy(addrs + idx * NET6_LEN, ipv6_hdr->dst_addr.a, NET6_LEN);
 	}
 }
 
@@ -71,7 +71,7 @@ test_get_net6_src_batch(
 			struct rte_ipv6_hdr *,
 			packet->network_header.offset
 		);
-		memcpy(addrs + idx * NET6_LEN, ipv6_hdr->src_addr, NET6_LEN);
+		memcpy(addrs + idx * NET6_LEN, ipv6_hdr->src_addr.a, NET6_LEN);
 	}
 }
 
@@ -84,7 +84,7 @@ test_net6_dst_at(const void *keys, uint32_t idx) {
 	struct rte_ipv6_hdr *ipv6_hdr = rte_pktmbuf_mtod_offset(
 		mbuf, struct rte_ipv6_hdr *, packet->network_header.offset
 	);
-	return ipv6_hdr->dst_addr;
+	return ipv6_hdr->dst_addr.a;
 }
 
 // The test rule: the network pair of the classified scenarios, the

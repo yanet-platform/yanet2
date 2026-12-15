@@ -17,16 +17,52 @@ use yanet_packet::csum::InternetChecksum;
 use super::*;
 use crate::dp::attach::test_batch;
 
+/// An mbuf over the given buffer, zeroed otherwise, with the given size of
+/// the buffer, offset of the data in it, and lengths of the first segment
+/// and of the whole packet.
+fn mbuf_of(buffer: &mut [u8], buf_len: u16, data_off: u16, data_len: u16, pkt_len: u32) -> bindings::rte_mbuf {
+    let mut mbuf = bindings::rte_mbuf {
+        buf_addr: buffer.as_mut_ptr().cast(),
+        ..Default::default()
+    };
+    // SAFETY: the lengths are fields of a local mbuf.
+    unsafe {
+        *mbuf::buf_len(&raw mut mbuf) = buf_len;
+        *mbuf::data_off(&raw mut mbuf) = data_off;
+        *mbuf::data_len(&raw mut mbuf) = data_len;
+        *mbuf::pkt_len(&raw mut mbuf) = pkt_len;
+    }
+    mbuf
+}
+
 /// An mbuf with the given offset and lengths over a buffer of the test,
 /// zeroed otherwise.
 fn mbuf(buffer: &mut [u8], data_off: u16, data_len: u16) -> bindings::rte_mbuf {
-    bindings::rte_mbuf {
-        buf_addr: buffer.as_mut_ptr().cast(),
-        buf_len: u16::try_from(buffer.len()).expect("the buffer exceeds the mbuf geometry"),
+    mbuf_of(
+        buffer,
+        u16::try_from(buffer.len()).expect("the buffer exceeds the mbuf geometry"),
         data_off,
         data_len,
-        pkt_len: u32::from(data_len),
-        ..Default::default()
+        u32::from(data_len),
+    )
+}
+
+/// The offset and length fields of an mbuf a test holds as a value.
+impl bindings::rte_mbuf {
+    fn data_off(&self) -> u16 {
+        // SAFETY: the field is in the mbuf the reference borrows; an integer is
+        // read.
+        unsafe { *mbuf::data_off(self) }
+    }
+
+    fn data_len(&self) -> u16 {
+        // SAFETY: as for the data offset.
+        unsafe { *mbuf::data_len(self) }
+    }
+
+    fn pkt_len(&self) -> u32 {
+        // SAFETY: as for the data offset.
+        unsafe { *mbuf::pkt_len(self) }
     }
 }
 
@@ -114,7 +150,7 @@ fn rust_grow_front(data_off: u16, len: u16) -> (bool, u16, u16, u32) {
     // SAFETY: a valid mbuf of this test.
     let grew = unsafe { grow_front(&raw mut mbuf, len) };
 
-    (grew, mbuf.data_off, mbuf.data_len, mbuf.pkt_len)
+    (grew, mbuf.data_off(), mbuf.data_len(), mbuf.pkt_len())
 }
 
 /// Runs the C pass over the same front as the Rust one.
@@ -139,7 +175,7 @@ fn c_grow_front(data_off: u16, len: u16) -> (bool, u16, u16, u32) {
     // SAFETY: a valid mbuf of this test.
     let grew = unsafe { !bindings::yanet_sys_dp_headroom_prepend(&raw mut mbuf, len).is_null() };
 
-    (grew, mbuf.data_off, mbuf.data_len, mbuf.pkt_len)
+    (grew, mbuf.data_off(), mbuf.data_len(), mbuf.pkt_len())
 }
 
 /// verifies that passing moves the input packets after the output ones
@@ -239,7 +275,7 @@ fn test_encap_udp_refuses_a_chained_packet() {
         assert_eq!(Err(TunnelError), encap(&mut packet));
         assert_eq!(
             (256, 60, 14),
-            (head.data_off, head.data_len, descriptor.network_header.offset)
+            (head.data_off(), head.data_len(), descriptor.network_header.offset)
         );
     };
 
@@ -281,17 +317,15 @@ impl Frame {
                 .add(data_off.into())
                 .copy_from_nonoverlapping(frame.as_ptr(), frame.len());
         }
-        Self {
-            base,
-            layout,
-            mbuf: bindings::rte_mbuf {
-                buf_len: u16::try_from(size).expect("the buffer exceeds the mbuf geometry"),
-                data_off,
-                data_len: len,
-                pkt_len: u32::from(len),
-                ..Default::default()
-            },
+        let mut mbuf = bindings::rte_mbuf::default();
+        // SAFETY: the lengths are fields of a local mbuf.
+        unsafe {
+            *mbuf::buf_len(&raw mut mbuf) = u16::try_from(size).expect("the buffer exceeds the mbuf geometry");
+            *mbuf::data_off(&raw mut mbuf) = data_off;
+            *mbuf::data_len(&raw mut mbuf) = len;
+            *mbuf::pkt_len(&raw mut mbuf) = u32::from(len);
         }
+        Self { base, layout, mbuf }
     }
 
     /// The descriptor, linked to the mbuf and the mbuf to the buffer.
@@ -318,8 +352,8 @@ impl Frame {
         // borrowed from this fixture writes while it is borrowed here.
         unsafe {
             core::slice::from_raw_parts(
-                self.base.as_ptr().add(self.mbuf.data_off.into()),
-                self.mbuf.data_len.into(),
+                self.base.as_ptr().add(self.mbuf.data_off().into()),
+                self.mbuf.data_len().into(),
             )
         }
     }
@@ -529,7 +563,7 @@ fn test_prepend_takes_the_headroom_and_no_more() {
         assert_eq!(accepted, prepended.is_ok(), "{len} bytes");
         assert_eq!(expected, frame.frame(), "{len} bytes");
         assert_eq!((network + shift, transport + shift), frame.offsets(), "{len} bytes");
-        assert_eq!(expected.len() as u32, frame.mbuf.pkt_len, "{len} bytes");
+        assert_eq!(expected.len() as u32, frame.mbuf.pkt_len(), "{len} bytes");
     }
 }
 
@@ -547,7 +581,7 @@ fn test_append_and_trim_resize_the_tail() {
 
     let expected = [before, b"ok".to_vec()].concat();
     assert_eq!(expected, frame.frame());
-    assert_eq!(expected.len() as u32, frame.mbuf.pkt_len);
+    assert_eq!(expected.len() as u32, frame.mbuf.pkt_len());
 }
 
 #[test]
@@ -628,10 +662,17 @@ fn test_trim_refuses_a_chained_packet() {
     let mut tail = mbuf(&mut tail_buffer, 256, 60);
     let mut head = bindings::rte_mbuf {
         next: &raw mut tail,
-        nb_segs: 2,
-        pkt_len: 120,
         ..mbuf(&mut head_buffer, 256, 60)
     };
+    // The count goes through the layout, not through the accessor the check
+    // reads: a check reading a field the fixture leaves at zero fails here.
+    //
+    // SAFETY: the segment count and the packet length are fields of a local
+    // mbuf.
+    unsafe {
+        head.__bindgen_anon_1.__bindgen_anon_1.nb_segs = 2;
+        *mbuf::pkt_len(&raw mut head) = 120;
+    }
     let mut descriptor = bindings::packet {
         mbuf: &raw mut head,
         data_len: 60,
@@ -644,7 +685,7 @@ fn test_trim_refuses_a_chained_packet() {
     };
 
     assert_eq!(Err(ResizeError), packet.trim(4));
-    assert_eq!((60, 120), (head.data_len, head.pkt_len));
+    assert_eq!((60, 120), (head.data_len(), head.pkt_len()));
 }
 
 /// A numbered frame of `len` bytes whose parsed headers carry no length: a
@@ -673,7 +714,7 @@ fn test_insert_moves_the_shorter_side_and_the_headers_after_it() {
         ("front, filling the headroom exactly", 4, 0, 4, 4, true, (18, 38)),
     ] {
         let mut frame = numbered(headroom, 42, tailroom);
-        let (before, data_off) = (frame.frame().to_vec(), frame.mbuf.data_off);
+        let (before, data_off) = (frame.frame().to_vec(), frame.mbuf.data_off());
 
         frame.packet().insert(at, len, |gap| gap.fill(0xaa)).expect(case);
 
@@ -683,7 +724,7 @@ fn test_insert_moves_the_shorter_side_and_the_headers_after_it() {
         assert_eq!(offsets, frame.offsets(), "{case}");
         assert_eq!(
             (data_off - moved, expected.len() as u32, expected.len() as u16),
-            (frame.mbuf.data_off, frame.mbuf.pkt_len, frame.descriptor().data_len),
+            (frame.mbuf.data_off(), frame.mbuf.pkt_len(), frame.descriptor().data_len),
             "{case}"
         );
     }
@@ -707,7 +748,7 @@ fn test_remove_moves_the_shorter_side_and_the_headers_after_it() {
             ..headers(0x0806, 0x100 | 17, 34)
         };
         let mut frame = Frame::new(descriptor, 0, &numbered, 0);
-        let (before, data_off) = (frame.frame().to_vec(), frame.mbuf.data_off);
+        let (before, data_off) = (frame.frame().to_vec(), frame.mbuf.data_off());
 
         assert_eq!(Ok(()), frame.packet().remove(at, len), "{case}");
 
@@ -717,7 +758,7 @@ fn test_remove_moves_the_shorter_side_and_the_headers_after_it() {
         assert_eq!(offsets, frame.offsets(), "{case}");
         assert_eq!(
             (data_off + moved, expected.len() as u32, expected.len() as u16),
-            (frame.mbuf.data_off, frame.mbuf.pkt_len, frame.descriptor().data_len),
+            (frame.mbuf.data_off(), frame.mbuf.pkt_len(), frame.descriptor().data_len),
             "{case}"
         );
     }
@@ -1299,7 +1340,7 @@ fn test_insert_and_remove_refuse_a_chained_packet() {
         (Some(ResizeError), Err(ResizeError)),
         (packet.insert(10, 4, |_| ()).err(), packet.remove(10, 4))
     );
-    assert_eq!((256, 60), (head.data_off, head.data_len));
+    assert_eq!((256, 60), (head.data_off(), head.data_len()));
 }
 
 #[test]
@@ -1329,9 +1370,10 @@ fn test_segments_read_a_chained_frame_in_order() {
     };
     let mut head = bindings::rte_mbuf {
         next: &raw mut second,
-        pkt_len: 14,
         ..mbuf(&mut first, 16, 6)
     };
+    // SAFETY: the packet length is a field of a local mbuf.
+    unsafe { *mbuf::pkt_len(&raw mut head) = 14 };
     let mut descriptor = bindings::packet {
         mbuf: &raw mut head,
         data_len: 6,

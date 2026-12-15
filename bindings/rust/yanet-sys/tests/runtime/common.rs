@@ -349,14 +349,15 @@ impl Packet {
         // in the buffer, all inside the zeroed allocation.
         unsafe {
             let buffer = base.add(MBUF);
-            let mbuf = bindings::rte_mbuf {
+            let mut mbuf = bindings::rte_mbuf {
                 buf_addr: buffer.as_ptr().cast(),
-                buf_len: DATA_OFF + FRAME,
-                data_off: DATA_OFF,
-                data_len: FRAME,
-                pkt_len: FRAME.into(),
                 ..Default::default()
             };
+            // The offset and lengths, through the unions that alias them.
+            mbuf.__bindgen_anon_1.__bindgen_anon_1.data_off = DATA_OFF;
+            mbuf.__bindgen_anon_2.__bindgen_anon_1.data_len = FRAME;
+            mbuf.__bindgen_anon_2.__bindgen_anon_1.pkt_len = FRAME.into();
+            mbuf.__bindgen_anon_2.__bindgen_anon_1.buf_len = DATA_OFF + FRAME;
             base.cast().write(mbuf);
             let packet = bindings::packet {
                 mbuf: base.as_ptr().cast(),

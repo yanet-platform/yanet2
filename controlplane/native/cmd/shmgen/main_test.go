@@ -971,3 +971,33 @@ func Test_Shmgen_AnonymousMembers(t *testing.T) {
 		})
 	}
 }
+
+// Test_Shmgen_AliasesUnnamedStructures verifies that a union of an unnamed
+// structure and arrays of its bytes gives the structure's fields to the
+// structure holding the union, at the union's offset and under the holding
+// structure's name for the pointer keys, that a bit-field of the structure
+// lands at that offset too, that what follows the union comes after the
+// arrays, and that the arrays get no view.
+func Test_Shmgen_AliasesUnnamedStructures(t *testing.T) {
+	binary := buildFixture(t, "view.c")
+	options := fixtureOptions(t, binary)
+	options.Locals["fixture_aliased_union.target"] = true
+
+	require.NoError(t, run(options, []string{"fixture_aliased_union"}))
+
+	source, err := os.ReadFile(options.Output)
+	require.NoError(t, err)
+	want := `type FixtureAliasedUnion struct {\n` +
+		`\s+Leading\s+uint32\n` +
+		`\s+_\s+\[4\]byte\n` +
+		`\s+Offset\s+uint16\n` +
+		`\s+Count\s+uint16\n` +
+		`\s+Bits12\s+\[1\]byte[^\n]*\n` +
+		`\s+_\s+\[3\]byte\n` +
+		`\s+Target\s+shm\.Local\n` +
+		`\s+_\s+\[8\]byte\n` +
+		`\s+Trailing\s+uint32\n` +
+		`\s+_\s+\[4\]byte\n`
+	require.Regexp(t, want, string(source))
+	require.NotRegexp(t, `FixtureAliasedUnionAnonymous\d`, string(source))
+}

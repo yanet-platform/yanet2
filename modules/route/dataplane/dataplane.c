@@ -98,7 +98,7 @@ route_handle_v6(
 
 	// Past the hop limit check a miss is the only remaining way to fail.
 	*drop_reason = ROUTE_DROP_NO_ROUTE;
-	return lpm_lookup(&fib->lpm_v6, 16, header->dst_addr);
+	return lpm_lookup(&fib->lpm_v6, 16, header->dst_addr.a);
 }
 
 static void

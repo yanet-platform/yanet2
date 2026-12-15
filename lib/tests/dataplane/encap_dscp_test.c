@@ -116,8 +116,8 @@ build_eth_ip6(struct packet *p) {
 	ip6->payload_len = rte_cpu_to_be_16(INNER_PAYLOAD_LEN);
 	ip6->proto = IPPROTO_UDP;
 	ip6->hop_limits = INNER_TTL;
-	memcpy(ip6->src_addr, inner_src6, NET6_LEN);
-	memcpy(ip6->dst_addr, inner_dst6, NET6_LEN);
+	memcpy(ip6->src_addr.a, inner_src6, NET6_LEN);
+	memcpy(ip6->dst_addr.a, inner_dst6, NET6_LEN);
 
 	memcpy(ip6 + 1, inner_payload, INNER_PAYLOAD_LEN);
 
