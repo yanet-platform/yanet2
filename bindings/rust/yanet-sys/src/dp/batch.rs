@@ -308,13 +308,16 @@ impl<'id> Batch<'id> {
         })
     }
 
-    /// Copies a packet into a new one from the worker's pool, `None` when
-    /// the pool is exhausted, as C's `worker_clone_packet` does.
+    /// Copies the frame and metadata into a single fresh mbuf from the
+    /// worker's pool.
     ///
-    /// The copy carries the frame and metadata of the source and is owned
-    /// like an allocated packet: it ends by its verdict or is freed. C
-    /// splits the source's recirculation budget between the two, so the
-    /// source is borrowed mutably; nothing else of it changes.
+    /// Returns `None` if the pool is exhausted or the frame does not fit.
+    /// Either failure leaves the source and its recirculation credits
+    /// unchanged.
+    ///
+    /// Only a successful copy splits the source's remaining recirculation
+    /// credits between the two packets, hence the mutable borrow. The copy
+    /// is owned like an allocated packet: it ends by its verdict or is freed.
     ///
     /// No view of the source lives across the copy:
     ///
