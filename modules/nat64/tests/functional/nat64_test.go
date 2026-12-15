@@ -1751,11 +1751,17 @@ func requirePutOut(t *testing.T, input, want, got []byte) {
 // headers, the checksum of each summed anew: the outer one, and the one
 // quoted in an error when the quote holds its header.
 func adoptIdentifications(input, want, got []byte) []byte {
-	const linkHeader, ipv6Header, ipv4Header, icmp6Header = 14, 40, 20, 8
+	const ipv6Header, ipv4Header, icmp6Header = 40, 20, 8
+	linkHeader := 14
+	if len(input) >= linkHeader && len(want) >= linkHeader &&
+		binary.BigEndian.Uint16(input[12:14]) == uint16(layers.EthernetTypeDot1Q) &&
+		binary.BigEndian.Uint16(want[12:14]) == uint16(layers.EthernetTypeDot1Q) {
+		linkHeader += 4
+	}
 	if len(input) < linkHeader+ipv6Header ||
-		binary.BigEndian.Uint16(input[12:14]) != uint16(layers.EthernetTypeIPv6) ||
+		binary.BigEndian.Uint16(input[linkHeader-2:linkHeader]) != uint16(layers.EthernetTypeIPv6) ||
 		len(want) < linkHeader+ipv4Header ||
-		binary.BigEndian.Uint16(want[12:14]) != uint16(layers.EthernetTypeIPv4) ||
+		binary.BigEndian.Uint16(want[linkHeader-2:linkHeader]) != uint16(layers.EthernetTypeIPv4) ||
 		len(got) < len(want) {
 		return want
 	}
@@ -1770,7 +1776,7 @@ func adoptIdentifications(input, want, got []byte) []byte {
 	}
 	// An error quotes a packet behind its own header, over IPv6 in the
 	// input and over IPv4 in the frames put out.
-	const quotedInput, quotedOutput = linkHeader + ipv6Header + icmp6Header, linkHeader + ipv4Header + icmp6Header
+	quotedInput, quotedOutput := linkHeader+ipv6Header+icmp6Header, linkHeader+ipv4Header+icmp6Header
 	if len(input) >= quotedInput+ipv6Header && len(adopted) >= quotedOutput+ipv4Header &&
 		input[linkHeader+ipv6Header] < 128 &&
 		input[linkHeader+6] == uint8(layers.IPProtocolICMPv6) &&
@@ -1825,6 +1831,43 @@ func Test_NAT64_TranslatesUDPOfEveryMapping(t *testing.T) {
 				frame6(t, layers.IPProtocolUDP, ip6, outer6, udpHeader(), payload),
 				frame4(t, layers.IPProtocolUDP, ip4, nat64EmbeddedOuterIPv4, udpHeader(), payload),
 			)
+		})
+	}
+}
+
+// Test_NAT64_PreservesVLANTag verifies that both translation directions keep
+// the tag's ID, priority and drop eligibility and set its inner EtherType.
+func Test_NAT64_PreservesVLANTag(t *testing.T) {
+	harness, _ := setupNAT64EmbeddedHarness(t)
+	mapping := nat64EmbeddedMappings[0]
+	remote4 := nat64EmbeddedOuterIPv4
+	remote6 := nat64Synthesized(remote4)
+	payload := gopacket.Payload(bytes.Repeat([]byte{0x42}, 32))
+
+	for _, tc := range []struct {
+		name string
+		tag  layers.Dot1Q
+	}{
+		{"VLAN 100", layers.Dot1Q{VLANIdentifier: 100, Priority: 5}},
+		{"VLAN 200", layers.Dot1Q{VLANIdentifier: 200, Priority: 3, DropEligible: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			taggedFrame := func(t *testing.T, innerType layers.EthernetType, packet []byte) []byte {
+				t.Helper()
+				tag := tc.tag
+				tag.Type = innerType
+				return serialize(t, ethernet(layers.EthernetTypeDot1Q), &tag, gopacket.Payload(packet))
+			}
+			t.Run("IPv4 to IPv6", func(t *testing.T) {
+				input := packet4(t, layers.IPProtocolUDP, remote4, mapping.IPv4.As4(), udpHeader(), payload)
+				want := packet6(t, layers.IPProtocolUDP, remote6, mapping.IPv6.As16(), udpHeader(), payload)
+				requireTranslated(t, harness, taggedFrame(t, layers.EthernetTypeIPv4, input), taggedFrame(t, layers.EthernetTypeIPv6, want))
+			})
+			t.Run("IPv6 to IPv4", func(t *testing.T) {
+				input := packet6(t, layers.IPProtocolUDP, mapping.IPv6.As16(), remote6, udpHeader(), payload)
+				want := packet4(t, layers.IPProtocolUDP, mapping.IPv4.As4(), remote4, udpHeader(), payload)
+				requireTranslated(t, harness, taggedFrame(t, layers.EthernetTypeIPv6, input), taggedFrame(t, layers.EthernetTypeIPv4, want))
+			})
 		})
 	}
 }

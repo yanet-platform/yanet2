@@ -3476,14 +3476,16 @@ nat64_translate_v4_to_v6(
 		}
 	}
 
-	struct rte_ether_hdr *eth_header =
-		rte_pktmbuf_mtod(mbuf, struct rte_ether_hdr *);
-	if (!eth_header) {
-		RTE_LOG(ERR, NAT64, "Failed to get Ethernet header from mbuf\n"
+	uint16_t *next_header_type = rte_pktmbuf_mtod_offset(
+		mbuf, uint16_t *, packet->network_header.offset - 2
+	);
+	if (!next_header_type) {
+		RTE_LOG(ERR, NAT64, "Failed to get next header type from mbuf\n"
 		);
 		return -1;
 	}
-	eth_header->ether_type = rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6);
+
+	*next_header_type = rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6);
 
 	packet->network_header.type = rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6);
 	nat64_retype_transport(
