@@ -226,7 +226,54 @@ pub fn derive_shm_layout(input: TokenStream) -> TokenStream {
 #[proc_macro_derive(Open, attributes(object, open))]
 pub fn derive_open(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
-    open::expand(&input)
+    open::expand(&input, open::Derive::Open)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Derives both persistent storage and opening for a worker component.
+///
+/// For `Pool<'a, T>` this generates `PoolStorage<T>` and the same
+/// `PoolPrepared<'p, T>` as `#[derive(Open)]`. Call `prepare` on the
+/// descriptor in a module or object prepare step. Use `Open` alone for
+/// views that mix in other values, such as links, counters or limits.
+///
+/// The struct must have named fields and a single call lifetime. A mutable
+/// reference selects a slot (including a fixed array), a mutable slice a
+/// region, and `ChunksMut` a chunk table. Spell out these shapes directly.
+/// Only the handles and shared layout require plain, copyable payloads.
+///
+/// ```
+/// #![forbid(unsafe_code)]
+/// use yanet_sdk::{ChunksMut, PrepareCx, ShmLayout, Storage};
+///
+/// #[derive(Storage)]
+/// pub struct Pool<'a, T> {
+///     used: &'a mut u64,
+///     entries: ChunksMut<'a, T>,
+/// }
+///
+/// fn prepare<'p, T: Copy + ShmLayout>(
+///     pool: &'p PoolStorage<T>,
+///     cx: &impl PrepareCx<'p>,
+/// ) -> PoolPrepared<'p, T> {
+///     pool.prepare(cx)
+/// }
+///
+/// let mut used = 0;
+/// let mut entries = [String::from("first")];
+/// let mut offsets = [0];
+/// let mut pool = Pool {
+///     used: &mut used,
+///     entries: ChunksMut::new(&mut entries, &mut offsets).unwrap(),
+/// };
+/// pool.entries.get_mut(0).unwrap().push('!');
+/// assert_eq!("first!", entries[0]);
+/// ```
+#[proc_macro_derive(Storage)]
+pub fn derive_storage(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    open::expand(&input, open::Derive::Storage)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }
@@ -235,6 +282,133 @@ pub fn derive_open(input: TokenStream) -> TokenStream {
 /// refusal produces, and the accepted twin of each.
 #[cfg(doctest)]
 mod doctests {
+    /// A fixed array occupies one slot, not a variable-length region.
+    ///
+    /// ```
+    /// use yanet_sdk::prelude::*;
+    /// #[derive(Storage)]
+    /// pub struct Buffer<'a, T, const N: usize> {
+    ///     pub fixed: &'a mut [T; N],
+    ///     pub region: &'a mut [T],
+    /// }
+    /// fn fields<T, const N: usize>(b: &BufferStorage<T, N>) {
+    ///     let _: &PerWorker<[T; N]> = &b.fixed;
+    ///     let _: &PerWorker<[T]> = &b.region;
+    /// }
+    /// assert_eq!(40, size_of::<BufferStorage<u32, 4>>());
+    /// ```
+    struct WorkerArrayAndRegion;
+
+    /// A copied call parameter has no implicit persistent representation.
+    ///
+    /// ```compile_fail
+    /// use yanet_sdk::Storage;
+    /// #[derive(Storage)]
+    /// struct Budget<'a> {
+    ///     used: &'a mut u64,
+    ///     limit: u64,
+    /// }
+    /// ```
+    struct CopiedParameterRefused;
+
+    /// A shared borrow does not identify a worker partition.
+    ///
+    /// ```compile_fail
+    /// use yanet_sdk::Storage;
+    /// #[derive(Storage)]
+    /// struct Secret<'a> {
+    ///     key: &'a u64,
+    /// }
+    /// ```
+    struct SharedBorrowRefused;
+
+    /// A region cannot contain owning edges, even if they have a shared layout.
+    ///
+    /// ```compile_fail,E0277
+    /// use yanet_sdk::{ShmBox, ShmLayout, Storage};
+    /// #[derive(Storage)]
+    /// struct Pool<'a, T> {
+    ///     items: &'a mut [T],
+    /// }
+    /// fn publish<T: ShmLayout>() {}
+    /// publish::<PoolStorage<ShmBox<u64>>>();
+    /// ```
+    struct WorkerOwnerRefused;
+
+    /// A copyable host value need not have a shared layout.
+    ///
+    /// ```compile_fail,E0599
+    /// use yanet_sdk::{PrepareCx, Storage};
+    /// #[derive(Storage)]
+    /// struct Flag<'a, T> {
+    ///     value: &'a mut T,
+    /// }
+    /// fn prepare<'p>(flags: &'p FlagStorage<bool>, cx: &impl PrepareCx<'p>) {
+    ///     let _ = flags.prepare(cx);
+    /// }
+    /// ```
+    struct HostOnlyPreparationRefused;
+
+    /// A caller can name the context explicitly and borrow a non-generic
+    /// descriptor for exactly the preparation lifetime.
+    ///
+    /// ```
+    /// use yanet_sdk::{PrepareCx, Storage};
+    /// #[derive(Storage)]
+    /// struct Counts<'a> {
+    ///     total: &'a mut u64,
+    /// }
+    /// fn prepare<'p, P: PrepareCx<'p>>(counts: &'p CountsStorage, cx: &P) -> CountsPrepared<'p> {
+    ///     counts.prepare::<P>(cx)
+    /// }
+    /// ```
+    struct StorageLoanAccepted;
+
+    /// Explicit outlives bounds on macro-provided fields do not force
+    /// a call lifetime or a static payload on the descriptor.
+    ///
+    /// ```
+    /// use yanet_sdk::{PerWorker, PrepareCx, Storage};
+    /// macro_rules! component {
+    ///     ($slot:ty, $region:ty) => {
+    ///         #[derive(Storage)]
+    ///         struct Pair<'a, T: 'a, U>
+    ///         where
+    ///             U: 'a,
+    ///         {
+    ///             first: $slot,
+    ///             rest: &'a mut $region,
+    ///         }
+    ///     };
+    /// }
+    /// component!(&'a mut T, [U]);
+    /// fn fields<T, U>(p: &PairStorage<T, U>) {
+    ///     let _: &PerWorker<T> = &p.first;
+    ///     let _: &PerWorker<[U]> = &p.rest;
+    /// }
+    /// fn prepare<'p>(
+    ///     p: &'p PairStorage<u32, u64>,
+    ///     cx: &impl PrepareCx<'p>,
+    /// ) -> PairPrepared<'p, u32, u64> {
+    ///     p.prepare(cx)
+    /// }
+    /// ```
+    struct WorkerOutlivesAccepted;
+
+    /// The borrow of the descriptor must cover the prepared handles.
+    ///
+    /// ```compile_fail
+    /// use yanet_sdk::{PrepareCx, Storage};
+    /// #[derive(Storage)]
+    /// struct Counts<'a> {
+    ///     total: &'a mut u64,
+    /// }
+    /// fn escape<'p>(counts: &CountsStorage, cx: &impl PrepareCx<'p>) -> CountsPrepared<'p> {
+    ///     counts.prepare(cx)
+    /// }
+    /// ```
+    struct ShortStorageLoanRefused;
+
     /// A field that is not shared-memory data, such as `bool`, is refused.
     ///
     /// ```compile_fail,E0277

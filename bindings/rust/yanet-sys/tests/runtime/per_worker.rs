@@ -8,7 +8,7 @@
 use alloc::{vec, vec::Vec};
 use core::{assert_matches, cell::Cell, marker::PhantomData, mem::offset_of};
 
-use yanet_sdk::Open;
+use yanet_sdk::{Open, Storage};
 use yanet_sdk_testing::BlockArena;
 use yanet_shm::{
     rel::{RelPtr, ShmBox},
@@ -824,8 +824,7 @@ fn test_per_worker_slice_handle_of_an_object_is_opened_through_a_link_handle() {
 #[repr(C)]
 struct Tracked {
     hits: Counter,
-    seen: PerWorker<u64>,
-    table: PerWorker<[u64]>,
+    own: OwnStorage<u64>,
     active: ObjectLink<Budgets>,
     draining: ObjectLink<Budgets>,
 }
@@ -837,7 +836,7 @@ unsafe impl ShmLayout for Tracked {}
 
 /// Generic worker state nested in a view, with opening bounds inferred by the
 /// derive.
-#[derive(Open)]
+#[derive(Storage)]
 struct Own<'cx, T> {
     seen: &'cx mut T,
     values: &'cx mut [T],
@@ -887,10 +886,7 @@ impl Module for Tracker {
         TrackingPrepared {
             step: 2,
             hits: config.hits.resolve(cx),
-            own: OwnPrepared {
-                seen: config.seen.handle(cx),
-                values: config.table.handle(cx),
-            },
+            own: config.own.prepare(cx),
             active: config.active.handle(cx),
             draining: distinct.then(|| config.draining.handle(cx)),
         }
@@ -944,13 +940,13 @@ fn lay_out_tracked<R>(
             .alloc(PerWorker::<u64>::block_size(WORKERS).expect("block size"))
             .as_ptr()
             .addr();
-        let field = body + offset_of!(Tracked, seen);
+        let field = body + offset_of!(Tracked, own.seen);
         // SAFETY: the setup writes the fields of the body it is given and
         // lays out blocks just allocated; each object is committed and linked
         // at the index the configuration names.
         unsafe {
             write(arena, field, seen as isize - field as isize);
-            let table = lay_out_regions(arena, body + offset_of!(Tracked, table), LEN);
+            let table = lay_out_regions(arena, body + offset_of!(Tracked, own.values), LEN);
             let hits = lay_out_counter(arena, context);
             let (active, active_slots) = budgets::<Budgets>(arena, 1);
             let objects = if shared {
@@ -1010,6 +1006,34 @@ fn test_derived_view_of_two_links_naming_one_object_keeps_one_handle() {
     ectx.run(&mut numbered(2));
 
     assert_eq!([0, 2, 0], slots::<u64, _>(&ectx, blocks.objects[0]));
+}
+
+/// Claims the whole worker component and claims its region a second time.
+struct RepeatedRegion;
+
+impl Module for RepeatedRegion {
+    const NAME: &'static str = "repeated_region";
+    type Config = Tracked;
+    type Prepared<'p> = (OwnPrepared<'p, u64>, WorkerSlice<'p, u64>);
+
+    fn handle<'id>(_: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
+        batch.dispatch(|_| Verdict::Pass);
+    }
+
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
+        let own = &cx.config().own;
+        (own.prepare(cx), own.values.handle(cx))
+    }
+}
+
+#[test]
+fn test_derived_storage_rejects_overlap_of_only_the_region() {
+    let (committed, _) = lay_out_tracked(false, |config, setup| {
+        // SAFETY: the same tracking configuration, without opening any handle.
+        unsafe { Ectx::<RepeatedRegion>::try_on_worker(1, config, setup) }.map(drop)
+    });
+
+    assert_matches!(committed, Err(ClaimOverlap));
 }
 
 /// The view of a module keeping a handle on each object its two links name.

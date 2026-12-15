@@ -7,12 +7,9 @@
 use alloc::vec::Vec;
 use core::assert_matches;
 
-use yanet_sdk::Open;
+use yanet_sdk::{Open, Storage};
 use yanet_sdk_testing::BlockArena;
-use yanet_shm::shm::ShmLayout;
-use yanet_sys::dp::{
-    __private::ClaimOverlap, Batch, Chunks, ChunksMut, CommitCx, Cx, Module, PerWorker, Verdict, WorkerChunks,
-};
+use yanet_sys::dp::{__private::ClaimOverlap, Batch, Chunks, ChunksMut, CommitCx, Cx, Module, PerWorker, Verdict};
 
 use crate::common::{Ectx, numbered, write};
 
@@ -22,19 +19,9 @@ const WORKERS: usize = 3;
 /// A nonbinary width and a short final chunk in each row.
 const ROW: [usize; 3] = [3, 3, 2];
 
-/// Configuration of a chunk-counting module: chunks of `u64`s per worker.
-#[repr(C)]
-struct Chunked {
-    values: PerWorker<Chunks<u64>>,
-}
-
-// SAFETY: a per-worker chunks field, an offset and three counts, which accept
-// every bit pattern, with no padding and no drop.
-unsafe impl ShmLayout for Chunked {}
-
 /// The chunks a module's view opens, generic so the derive infers what its
 /// values need.
-#[derive(Open)]
+#[derive(Storage)]
 struct Counts<'cx, T> {
     values: ChunksMut<'cx, T>,
 }
@@ -111,7 +98,7 @@ struct Tally;
 
 impl Module for Tally {
     const NAME: &'static str = "tally";
-    type Config = Chunked;
+    type Config = CountsStorage<u64>;
     type Prepared<'p> = CountsPrepared<'p, u64>;
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
@@ -125,9 +112,7 @@ impl Module for Tally {
     }
 
     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
-        CountsPrepared {
-            values: cx.config().values.handle(cx),
-        }
+        cx.config().prepare(cx)
     }
 }
 
@@ -215,7 +200,7 @@ struct Carry;
 
 impl Module for Carry {
     const NAME: &'static str = "carry";
-    type Config = Chunked;
+    type Config = CountsStorage<u64>;
     type Prepared<'p> = CountsPrepared<'p, u64>;
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
@@ -231,9 +216,7 @@ impl Module for Carry {
     }
 
     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
-        CountsPrepared {
-            values: cx.config().values.handle(cx),
-        }
+        cx.config().prepare(cx)
     }
 }
 
@@ -285,15 +268,15 @@ struct Twice;
 
 impl Module for Twice {
     const NAME: &'static str = "twice";
-    type Config = Chunked;
-    type Prepared<'p> = (WorkerChunks<'p, u64>, WorkerChunks<'p, u64>);
+    type Config = CountsStorage<u64>;
+    type Prepared<'p> = (CountsPrepared<'p, u64>, CountsPrepared<'p, u64>);
 
     fn handle<'id>(_: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
         batch.dispatch(|_| Verdict::Pass);
     }
 
     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
-        (cx.config().values.handle(cx), cx.config().values.handle(cx))
+        (cx.config().prepare(cx), cx.config().prepare(cx))
     }
 }
 
