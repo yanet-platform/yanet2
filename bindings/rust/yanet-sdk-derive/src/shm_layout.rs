@@ -2,7 +2,7 @@
 
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote, quote_spanned};
-use syn::{Data, DataEnum, DeriveInput, Fields, GenericParam, Generics, Ident, LitInt, spanned::Spanned};
+use syn::{Data, DataEnum, DeriveInput, Fields, Generics, Ident, LitInt, spanned::Spanned};
 
 /// Checks the representation: `C`, optionally with alignments, which it
 /// returns; the expansion bounds each by the maximum shared-memory alignment.
@@ -36,35 +36,23 @@ fn check_repr(input: &DeriveInput) -> syn::Result<Vec<LitInt>> {
     }
 }
 
-/// Implementation generics with inherited and layout bounds in one where
-/// clause.
-///
-/// Shared memory holds only `'static` data, so a lifetime is refused.
-fn bind_generics(generics: &Generics, p: &TokenStream) -> syn::Result<Generics> {
-    let mut bound = generics.clone();
-    let Generics { params, where_clause, .. } = &mut bound;
-    for param in params {
-        match param {
-            GenericParam::Type(ty) => {
-                let ident = &ty.ident;
-                let mut bounds = core::mem::take(&mut ty.bounds);
-                bounds.push(syn::parse_quote!(#p::ShmLayout));
-                where_clause
-                    .get_or_insert_with(|| syn::WhereClause {
-                        where_token: Default::default(),
-                        predicates: Default::default(),
-                    })
-                    .predicates
-                    .push(syn::parse_quote!(#ident: #bounds));
-            }
-            GenericParam::Const(_) => {}
-            GenericParam::Lifetime(lifetime) => {
-                return Err(syn::Error::new(
-                    lifetime.span(),
-                    "ShmLayout cannot be derived for a type with a lifetime: shared memory holds only 'static data",
-                ));
-            }
-        }
+/// A stored associated type can be `'static` even when the type that
+/// selects it is not. Constrain the complete shared type as well.
+fn bind_generics(input: &DeriveInput) -> syn::Result<Generics> {
+    if let Some(lifetime) = input.generics.lifetimes().next() {
+        return Err(syn::Error::new(
+            lifetime.span(),
+            "ShmLayout cannot be derived for a type with a lifetime: shared memory holds only 'static data",
+        ));
+    }
+    let mut bound = input.generics.clone();
+    if input.generics.type_params().next().is_some() {
+        let name = &input.ident;
+        let (_, args, _) = input.generics.split_for_impl();
+        bound
+            .make_where_clause()
+            .predicates
+            .push(syn::parse_quote!(#name #args: 'static));
     }
     Ok(bound)
 }
@@ -96,7 +84,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     let p = quote!(#sdk::__private);
 
     let generic = !input.generics.params.is_empty();
-    let mut generics = bind_generics(&input.generics, &p)?;
+    let mut generics = bind_generics(input)?;
     if generic {
         for field in &fields.named {
             let ty = &field.ty;
@@ -230,7 +218,7 @@ fn expand_enum(input: &DeriveInput, data: &DataEnum) -> syn::Result<TokenStream>
     let core = format_ident!("__yanet_core_for_{}", name);
     let p = quote!(#sdk::__private);
     let generic = !input.generics.params.is_empty();
-    let mut generics = bind_generics(&input.generics, &p)?;
+    let mut generics = bind_generics(input)?;
     let tag_repr = match &int {
         Some(int) => quote!(#[repr(#int)]),
         None => quote!(#[repr(C)]),
