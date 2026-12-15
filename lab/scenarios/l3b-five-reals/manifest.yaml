@@ -1,0 +1,40 @@
+$schema: ../../yanet2-lab.schema.json
+version: 1
+name: l3b-five-reals
+description: Run live IPv4 and IPv6 HTTP VIPs through L3B to five reals and compare IPv6 scheduling modes.
+boot:
+  dataplane: dataplane.yaml
+  controlplane: controlplane.yaml
+  controlplane_filter: boot.sh
+files:
+  - {source: demo.py, destination: /tmp/yanet/l3b-demo/demo.py}
+  - {source: routes.yaml, destination: /tmp/yanet/l3b-demo/routes.yaml}
+  - {source: setup.sh, destination: /tmp/yanet/l3b-demo/setup.sh}
+  - {source: real.py, destination: /tmp/yanet/l3b-demo/real.py}
+  - {source: smoke.sh, destination: /tmp/yanet/l3b-demo/smoke.sh}
+  - {source: show.sh, destination: /tmp/yanet/l3b-demo/show.sh}
+  - {source: traffic.py, destination: /tmp/yanet/l3b-demo/traffic.py}
+steps:
+  - name: start-real-servers
+    argv: [bash, /tmp/yanet/l3b-demo/setup.sh]
+    timeout: 2m
+  - name: publish-vips
+    argv: [python3, /tmp/yanet/l3b-demo/demo.py, publish]
+    timeout: 2m
+  - name: configure-routes
+    argv: [/tmp/yanet/cli/yanet-cli-route, fib, update, --name, l3b-demo, /tmp/yanet/l3b-demo/routes.yaml]
+  - name: client-function
+    argv: [/tmp/yanet/cli/yanet-cli-function, update, --name=l3b-client, --chains, 'default:1=l3b:l3b-demo,route:l3b-demo']
+  - name: return-function
+    argv: [/tmp/yanet/cli/yanet-cli-function, update, --name=l3b-return, --chains, 'default:1=route:l3b-demo']
+  - name: client-pipeline
+    argv: [/tmp/yanet/cli/yanet-cli-pipeline, update, --name=l3b-client, --functions, l3b-client]
+  - name: return-pipeline
+    argv: [/tmp/yanet/cli/yanet-cli-pipeline, update, --name=l3b-return, --functions, l3b-return]
+  - name: attach-client
+    argv: [/tmp/yanet/cli/yanet-cli-device-plain, update, --name=virtio_user_kni0, --input, 'l3b-client:1', --output, 'dummy:1']
+  - name: attach-reals
+    argv: [/tmp/yanet/cli/yanet-cli-device-plain, update, --name=virtio_user_kni1, --input, 'l3b-return:1', --output, 'dummy:1']
+  - name: verify-requests-through-vip
+    argv: [bash, /tmp/yanet/l3b-demo/smoke.sh]
+    timeout: 6m
