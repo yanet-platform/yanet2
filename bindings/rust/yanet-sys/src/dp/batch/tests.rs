@@ -620,6 +620,33 @@ fn test_trim_of_unparsed_packet_up_to_the_frame_length() {
     assert_eq!((0, 42), (whole.frame().len(), past.frame().len()));
 }
 
+/// verifies that a trim of a chained packet is refused and leaves it
+/// unchanged.
+#[test]
+fn test_trim_refuses_a_chained_packet() {
+    let (mut head_buffer, mut tail_buffer) = ([0u8; 512], [0u8; 512]);
+    let mut tail = mbuf(&mut tail_buffer, 256, 60);
+    let mut head = bindings::rte_mbuf {
+        next: &raw mut tail,
+        nb_segs: 2,
+        pkt_len: 120,
+        ..mbuf(&mut head_buffer, 256, 60)
+    };
+    let mut descriptor = bindings::packet {
+        mbuf: &raw mut head,
+        data_len: 60,
+        ..Default::default()
+    };
+    let mut packet = Packet {
+        raw: NonNull::from(&mut descriptor),
+        _brand: PhantomData,
+        _local: PhantomData,
+    };
+
+    assert_eq!(Err(ResizeError), packet.trim(4));
+    assert_eq!((60, 120), (head.data_len, head.pkt_len));
+}
+
 /// A numbered frame of `len` bytes whose parsed headers carry no length: a
 /// non-IP network header at 14 and an unavailable UDP header at 34.
 fn numbered(headroom: u16, len: usize, tailroom: u16) -> Frame {
