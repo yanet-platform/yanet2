@@ -109,7 +109,7 @@ the old slice and chunk field types. Regenerate views with the matching
 
 ### Worker components
 
-When every field borrows worker memory, declare the algorithm once:
+When the descriptor supplies every input, declare the algorithm once:
 
 ```rust
 use yanet_sdk::{ChunksMut, Storage};
@@ -118,13 +118,20 @@ use yanet_sdk::{ChunksMut, Storage};
 pub struct Pool<'a, T> {
     used: &'a mut u64,
     entries: ChunksMut<'a, T>,
+    limit: u64,
 }
 ```
 
-Use `PoolStorage<T>` in the shared configuration. It has no lifetime and
-contains `used: PerWorker<u64>` followed by `entries: PerWorker<Chunks<T>>`.
-A mutable slice would select `PerWorker<[T]>`; an array stays one slot.
-The Go builder still chooses capacities and initializes the blocks.
+Use one `PoolStorage<T>` in the shared configuration. Its `used: PerWorker<u64>`
+and `entries: PerWorker<Chunks<T>>` already partition the mutable data by
+worker. A mutable slice would select `PerWorker<[T]>`; an array stays one
+slot. The Go builder chooses capacities and initializes the blocks.
+
+Fields that do not use the call lifetime, such as `limit`, live inline in
+the descriptor, once for all workers. Initialize them directly in Go
+(`pool.Limit = limit`). Preparation copies them from shared memory and
+requires `Copy + ShmLayout`. Each `cx.split()` gets a fresh copy, even
+within the same handler. Changing that copy does not update the descriptor.
 
 In a module or object prepare step, `config.pool.prepare(cx)` returns
 `PoolPrepared<'p, T>`. A call opens it as `Pool<'_, T>`. The algorithm can

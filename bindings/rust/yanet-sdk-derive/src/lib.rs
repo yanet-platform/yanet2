@@ -238,13 +238,16 @@ pub fn derive_open(input: TokenStream) -> TokenStream {
 ///
 /// For `Pool<'a, T>` this generates `PoolStorage<T>` and the same
 /// `PoolPrepared<'p, T>` as `#[derive(Open)]`. Call `prepare` on the
-/// descriptor in a module or object prepare step. Use `Open` alone for
-/// views that mix in other values, such as links, counters or limits.
+/// descriptor in a module or object prepare step. Every field belongs to
+/// the descriptor. Use `Open` alone for views with inputs supplied
+/// separately, such as links, counters or call parameters.
 ///
 /// The struct must have named fields and a single call lifetime. A mutable
 /// reference selects a slot (including a fixed array), a mutable slice a
 /// region, and `ChunksMut` a chunk table. Spell out these shapes directly.
-/// Only the handles and shared layout require plain, copyable payloads.
+/// Fields independent of the call lifetime are stored inline, once for all
+/// workers. Preparation requires `Copy + ShmLayout` and copies those fields.
+/// Each opening gets its own copy. Changes to it do not persist.
 ///
 /// ```
 /// #![forbid(unsafe_code)]
@@ -302,17 +305,69 @@ mod doctests {
     /// ```
     struct WorkerArrayAndRegion;
 
-    /// A copied call parameter has no implicit persistent representation.
+    /// The limit is shared. The marker identifies an external key without
+    /// requiring its representation in shared memory.
     ///
-    /// ```compile_fail
-    /// use yanet_sdk::Storage;
+    /// ```
+    /// #![forbid(unsafe_code)]
+    /// use core::marker::PhantomData;
+    ///
+    /// use yanet_sdk::{Open, PrepareCx, ShmLayout, Storage};
+    ///
+    /// type Identity<K> = PhantomData<fn() -> K>;
     /// #[derive(Storage)]
-    /// struct Budget<'a> {
+    /// struct Budget<'a, K: ?Sized, L = u64> {
+    ///     limit: L,
     ///     used: &'a mut u64,
-    ///     limit: u64,
+    ///     key: Identity<K>,
+    /// }
+    /// fn limits<L>(b: &BudgetStorage<str, L>, p: &BudgetPrepared<'_, str, L>) {
+    ///     let _: (&L, &L) = (&b.limit, &p.limit);
+    /// }
+    /// fn prepare<'p>(
+    ///     b: &'p BudgetStorage<str>,
+    ///     cx: &impl PrepareCx<'p>,
+    /// ) -> BudgetPrepared<'p, str, u64> {
+    ///     b.prepare(cx)
+    /// }
+    /// assert_eq!(0, core::mem::offset_of!(BudgetStorage<str>, limit));
+    /// fn shared<T: ShmLayout + Sync>() {}
+    /// shared::<BudgetStorage<[u8]>>();
+    /// shared::<BudgetStorage<*mut ()>>();
+    /// fn opens<T: Open + Send>() {}
+    /// opens::<BudgetPrepared<'_, *mut (), bool>>();
+    /// ```
+    struct InlineLimitAndKey;
+
+    /// A copyable host-only value cannot come from a descriptor.
+    ///
+    /// ```compile_fail,E0277
+    /// use yanet_sdk::{PrepareCx, Storage};
+    /// #[derive(Storage)]
+    /// struct Budget<'a, L> {
+    ///     used: &'a mut u64,
+    ///     limit: L,
+    /// }
+    /// fn prepare<'p>(b: &'p BudgetStorage<bool>, cx: &impl PrepareCx<'p>) {
+    ///     let _ = b.prepare(cx);
     /// }
     /// ```
-    struct CopiedParameterRefused;
+    struct InlineHostValueRefused;
+
+    /// A shared layout alone does not permit copying an address-relative edge.
+    ///
+    /// ```compile_fail,E0277
+    /// use yanet_sdk::{PrepareCx, ShmBox, Storage};
+    /// #[derive(Storage)]
+    /// struct Table<'a, T> {
+    ///     used: &'a mut u64,
+    ///     data: T,
+    /// }
+    /// fn prepare<'p>(t: &'p TableStorage<ShmBox<u64>>, cx: &impl PrepareCx<'p>) {
+    ///     let _ = t.prepare(cx);
+    /// }
+    /// ```
+    struct InlineOwnerRefused;
 
     /// A shared borrow does not identify a worker partition.
     ///
