@@ -112,8 +112,10 @@ func RunOperator[C any](
 	}()
 
 	wg, ctx := errgroup.WithContext(context.Background())
+	var runErr error
 	wg.Go(func() error {
-		return runnable.Run(ctx)
+		runErr = runnable.Run(ctx)
+		return runErr
 	})
 	wg.Go(func() error {
 		return xcmd.WaitInterrupted(ctx)
@@ -125,7 +127,12 @@ func RunOperator[C any](
 		})
 	}
 
-	return wg.Wait()
+	err = wg.Wait()
+	// A signal starts shutdown but does not prove that the operator completed it.
+	if errors.Is(err, xcmd.Interrupted{}) && runErr != nil && runErr != context.Canceled {
+		return runErr
+	}
+	return err
 }
 
 func initLogging(cfg any) (*zap.Logger, error) {
