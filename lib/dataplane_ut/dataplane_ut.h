@@ -8,6 +8,7 @@
 struct block_allocator;
 struct cp_module;
 struct rte_mbuf;
+struct timespec;
 struct yanet_shm;
 struct dataplane_ut;
 
@@ -205,7 +206,8 @@ dataplane_ut_reassign(struct dataplane_ut *ut);
 // The harness is single-threaded with one pairing: an install
 // running concurrently with a round serializes with it on the harness
 // round lock. Every other concurrent pairing on the same handle races
-// on dp_worker state and the shared mempool.
+// on dp_worker state and the shared mempool. Use the paired operation
+// for two workers.
 int
 dataplane_ut_run(
 	struct dataplane_ut *ut,
@@ -213,6 +215,41 @@ dataplane_ut_run(
 	const uint16_t *device_ids,
 	struct packet_list *input,
 	struct dataplane_ut_round_result *result
+);
+
+// Run a round with a count-prefixed sequence of boot times in milliseconds.
+// UINT64_MAX and missing samples fail the clock read. Return the round
+// status and report the read count even on refusal.
+int
+dataplane_ut_run_timed(
+	struct dataplane_ut *ut,
+	size_t worker_idx,
+	const uint16_t *device_ids,
+	struct packet_list *input,
+	struct dataplane_ut_round_result *result,
+	const uint64_t *script,
+	uint64_t *reads
+);
+
+// One parsed packet per worker. A positive gate stops at that boot-clock
+// read. A zero second gate runs worker 1 entirely inside worker 0's stop.
+// On failure the caller still owns both remaining inputs and results.
+struct dataplane_ut_lane {
+	struct packet_list input;
+	struct dataplane_ut_round_result result;
+	const uint64_t *script;
+	uint64_t gate;
+	uint64_t reads;
+};
+
+// With a zero second gate, an optional pause runs after worker 1 finishes.
+// It returns zero or a positive errno and shares the monotonic deadline.
+int
+dataplane_ut_run_pair(
+	struct dataplane_ut *ut,
+	uint16_t device,
+	struct dataplane_ut_lane lanes[2],
+	int (*pause)(const struct timespec *)
 );
 
 // Report whether this dataplane build is suitable for benchmarking:

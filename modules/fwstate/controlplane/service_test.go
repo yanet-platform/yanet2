@@ -195,7 +195,7 @@ func Test_FWStateService_UpdateConfig_InvalidMergedConfigDoesNotPublish(t *testi
 	publishConfig(t, service, &fwstatepb.UpdateConfigRequest{
 		Name: name,
 		SyncConfig: &fwstatepb.SyncConfig{
-			Tcp:                 proto.Uint64(fwstatepb.TTL48Max),
+			Tcp:                 new(fwstatepb.TTL48Max),
 			SyncSuppressTimeout: proto.Uint64(0),
 		},
 	})

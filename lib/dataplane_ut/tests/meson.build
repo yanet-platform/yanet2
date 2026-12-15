@@ -1,6 +1,7 @@
 smoke_test = executable(
   'dataplane_ut_smoke_test',
   ['smoke_test.c'],
+  link_args: ['-Wl,--wrap=clock_gettime'],
   dependencies: [
     lib_dataplane_ut_dep,
     lib_logging_dep,

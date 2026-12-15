@@ -1,0 +1,56 @@
+// Script boot time for one synchronous round linked with --wrap=clock_gettime.
+
+#include <errno.h>
+#include <time.h>
+
+#include "dataplane_ut.inc.h"
+
+static _Thread_local struct dataplane_ut_clock *active_clock;
+
+void
+dataplane_ut_set_clock(struct dataplane_ut_clock *script) {
+	active_clock = script;
+}
+
+int
+__real_clock_gettime(clockid_t clock, struct timespec *instant);
+
+int
+__wrap_clock_gettime(clockid_t clock, struct timespec *instant) {
+	struct dataplane_ut_clock *script = active_clock;
+	if (clock != CLOCK_BOOTTIME || !script) {
+		return __real_clock_gettime(clock, instant);
+	}
+	const uint64_t *samples = script->samples;
+	uint64_t reads = ++script->reads;
+	if (reads == script->gate) {
+		script->on_gate();
+	}
+	if (reads > samples[0] || samples[reads] == UINT64_MAX) {
+		errno = EIO;
+		return -1;
+	}
+	uint64_t milliseconds = samples[reads];
+	instant->tv_sec = milliseconds / 1000;
+	instant->tv_nsec = (milliseconds % 1000) * 1000000;
+	return 0;
+}
+
+int
+dataplane_ut_run_timed(
+	struct dataplane_ut *ut,
+	size_t worker_idx,
+	const uint16_t *device_ids,
+	struct packet_list *input,
+	struct dataplane_ut_round_result *result,
+	const uint64_t *script,
+	uint64_t *reads
+) {
+	struct dataplane_ut_clock timer = {.samples = script};
+	dataplane_ut_set_clock(script ? &timer : NULL);
+	int status =
+		dataplane_ut_run(ut, worker_idx, device_ids, input, result);
+	dataplane_ut_set_clock(NULL);
+	*reads = timer.reads;
+	return status;
+}

@@ -42,8 +42,11 @@
 static int spins = 32768;
 
 // The harness and what it holds between requests.
+static struct dataplane_helper_channel *channel;
+static uint32_t sequence;
 static struct dataplane_ut *ut;
 static struct dataplane_ut_round_result result;
+static struct dataplane_ut_lane lanes[2];
 static uint8_t *scratch;
 static uint8_t *batch_memory;
 
@@ -79,6 +82,29 @@ await(uint32_t *word, uint32_t sequence) {
 			futex(word, FUTEX_WAIT, value);
 		}
 	}
+}
+
+// Only worker zero, on the request thread, can hand control to the client.
+static int
+pause_pair(const struct timespec *deadline) {
+	channel->report.value = 1;
+	publish(&channel->reply_sequence, sequence);
+	sequence++;
+	while (__atomic_load_n(&channel->request_sequence, __ATOMIC_SEQ_CST) !=
+	       sequence) {
+		if (syscall(SYS_futex,
+			    &channel->request_sequence,
+			    FUTEX_WAIT_BITSET,
+			    sequence - 1,
+			    deadline,
+			    NULL,
+			    FUTEX_BITSET_MATCH_ANY) < 0 &&
+		    errno != EAGAIN && errno != EINTR) {
+			return errno;
+		}
+	}
+	return channel->request.op == dataplane_helper_op_resume_pair ? 0
+								      : EPROTO;
 }
 
 // Maps the storage at the block allocator's largest alignment.
@@ -502,11 +528,70 @@ run(const struct dataplane_helper_request *req,
 	case dataplane_helper_op_round:
 		status = input(req, req->flags != 0, &list);
 		if (status == 0) {
-			status = dataplane_ut_run(
-				ut, req->worker, address, &list, &result
+			status = dataplane_ut_run_timed(
+				ut,
+				req->worker,
+				address,
+				&list,
+				&result,
+				(const uint64_t *)req->value,
+				&report->value
 			);
 		}
 		return status;
+	case dataplane_helper_op_resume_pair:
+		return -EINVAL;
+	case dataplane_helper_op_round_pair: {
+		const struct dataplane_helper_request *requests = address;
+		struct dataplane_helper_report *reports = (void *)req->value;
+		for (unsigned idx = 0; idx < 2; idx++) {
+			lanes[idx] = (struct dataplane_ut_lane){
+				.script = (void *)requests[idx].value,
+				.gate = requests[idx].flags,
+			};
+			// Parse both before starting either. input frees a
+			// refused list, so only assign successfully transferred
+			// packets.
+			struct packet_list parsed;
+			int err = input(&requests[idx], false, &parsed);
+			if (err == 0) {
+				lanes[idx].input = parsed;
+			} else {
+				status = err;
+			}
+		}
+		// A stuck handler cannot safely be cancelled inside a round.
+		// Bound the entire helper operation as well as the gate waits.
+		if (status == 0) {
+			alarm(10);
+			status = dataplane_ut_run_pair(
+				ut,
+				(uint16_t)req->device,
+				lanes,
+				req->flags ? pause_pair : NULL
+			);
+			// Even on timeout the intermediate reply belongs to the
+			// client until it resumes. The watchdog bounds a lost
+			// peer.
+			if (report->value) {
+				await(&channel->request_sequence, sequence);
+				report->value = 0;
+			}
+			alarm(0);
+		}
+		for (unsigned idx = 0; idx < 2; idx++) {
+			struct dataplane_ut_lane *lane = &lanes[idx];
+			// Setup failure or a cancelled start can leave input
+			// intact.
+			free_list(lane->input);
+			reports[idx] = (struct dataplane_helper_report){
+				.value = lane->reads,
+				.output = (uint64_t)lane->result.output.first,
+				.drop = (uint64_t)lane->result.drop.first,
+			};
+		}
+		return status;
+	}
 	case dataplane_helper_op_begin_round:
 		return dataplane_ut_begin_round(ut, req->worker);
 	case dataplane_helper_op_stage: {
@@ -526,6 +611,9 @@ run(const struct dataplane_helper_request *req,
 	}
 	case dataplane_helper_op_release:
 		dataplane_ut_round_result_free(ut, &result);
+		for (unsigned idx = 0; idx < 2; idx++) {
+			dataplane_ut_round_result_free(ut, &lanes[idx].result);
+		}
 		return 0;
 	case dataplane_helper_op_free:
 		free_list(list);
@@ -577,8 +665,7 @@ main(void) {
 		return 1;
 	}
 	close(dataplane_helper_storage_FD);
-	struct dataplane_helper_channel *channel =
-		(void *)(storage + ((size - sizeof(*channel)) & ~(size_t)63));
+	channel = (void *)(storage + ((size - sizeof(*channel)) & ~(size_t)63));
 	if ((size_t)((uint8_t *)channel - storage) >=
 	    DATAPLANE_HELPER_BATCH_MEMORY) {
 		batch_memory =
@@ -597,7 +684,7 @@ main(void) {
 	channel->optimized = (uint64_t)dataplane_ut_build_optimized();
 	publish(&channel->reply_sequence, 1);
 
-	for (uint32_t sequence = 2;; sequence++) {
+	for (sequence = 2;; sequence++) {
 		await(&channel->request_sequence, sequence);
 		// The request is the client's again once the reply is
 		// published.

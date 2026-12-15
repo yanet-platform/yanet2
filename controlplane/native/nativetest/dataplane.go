@@ -774,6 +774,15 @@ func (m *Dataplane) exchangeLocked(name string, request helperproto.Request) (he
 		return report, m.record(m.describe(fmt.Errorf("%s: %w", name, err)))
 	}
 	if report.Status != 0 {
+		// A missed clock gate or sample mismatch can follow a completed round.
+		if request.Op == uint64(helperproto.OpRoundPair) || request.Op == uint64(helperproto.OpResumePair) {
+			if syscall.Errno(-report.Status) == syscall.ETIMEDOUT {
+				return report, fmt.Errorf("%s: gate timed out: %w", name, syscall.ETIMEDOUT)
+			}
+			if syscall.Errno(-report.Status) == syscall.EPROTO {
+				return report, fmt.Errorf("%s: clock script mismatch: %w", name, syscall.EPROTO)
+			}
+		}
 		return report, fmt.Errorf("%s: %w: %w", name, ErrRefused, syscall.Errno(-report.Status))
 	}
 	return report, nil

@@ -15,6 +15,7 @@
 
 #include <errno.h>
 #include <string.h>
+#include <time.h>
 
 #include <rte_mbuf.h>
 
@@ -328,7 +329,9 @@ run_caller_storage_test(void) {
 // Verifies that a chain in the middle prevents parsing and dispatch of
 // the whole list without advancing the worker.
 static int
-run_rx_admission_test(struct dataplane_ut *ut, const uint64_t *iterations) {
+run_rx_admission_test(
+	struct dataplane_ut *ut, const uint64_t *iterations, bool timed
+) {
 	uint64_t before = *iterations;
 	struct packet_list input;
 	packet_list_init(&input);
@@ -376,7 +379,21 @@ run_rx_admission_test(struct dataplane_ut *ut, const uint64_t *iterations) {
 	}
 	TEST_ASSERT_NULL(packet, "unexpected packet after the batch");
 	struct dataplane_ut_round_result result;
-	rc = dataplane_ut_run(ut, 0, devices, &input, &result);
+	if (timed) {
+		const uint64_t script[] = {0};
+		uint64_t reads = UINT64_MAX;
+		rc = dataplane_ut_run_timed(
+			ut, 0, devices, &input, &result, script, &reads
+		);
+		TEST_ASSERT_EQUAL(reads, 0, "refusal read the clock");
+		struct timespec instant;
+		TEST_ASSERT_SUCCESS(
+			clock_gettime(CLOCK_BOOTTIME, &instant),
+			"refusal left the empty clock script active"
+		);
+	} else {
+		rc = dataplane_ut_run(ut, 0, devices, &input, &result);
+	}
 	TEST_ASSERT_EQUAL(rc, -EINVAL, "dispatched a chained batch");
 	TEST_ASSERT_NULL(input.first, "did not drain input");
 	TEST_ASSERT_NULL(result.output.first, "output on refusal");
@@ -454,8 +471,12 @@ main(void) {
 		uint64_t iterations = *dp_worker->iterations;
 
 		TEST_ASSERT_SUCCESS(
-			run_rx_admission_test(ut, dp_worker->iterations),
+			run_rx_admission_test(ut, dp_worker->iterations, false),
 			"RX admission failed"
+		);
+		TEST_ASSERT_SUCCESS(
+			run_rx_admission_test(ut, dp_worker->iterations, true),
+			"timed RX admission failed"
 		);
 
 		// The harness round uses shared preparation for mock time,
