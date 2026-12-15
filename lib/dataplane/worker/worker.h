@@ -5,10 +5,11 @@
 struct packet *
 worker_packet_alloc(struct dp_worker *worker);
 
-// Deep-copy a packet and partition its remaining recirculation credits.
+// Copy a packet into one fresh mbuf and split its recirculation credits.
 //
 // The source keeps the odd credit so best-effort mirroring cannot consume it.
-// Allocation failure leaves the source packet unchanged.
+// If the packet does not fit or allocation fails, return NULL and leave
+// the source unchanged.
 struct packet *
 worker_clone_packet(
 	struct dp_worker *dp_worker,
@@ -16,11 +17,10 @@ worker_clone_packet(
 	uint16_t packet_recirc_limit
 );
 
-// Deep-copy up to the requested frame prefix with the same credit split.
+// Deep-copy a frame prefix with the same credit split and failure rules.
 //
-// A length past the end of the packet gives the whole packet: the copy
-// never fails on a length, it only runs out of packet. A caller that
-// needs an exact prefix bounds the length itself.
+// A request past the end of the frame copies the whole frame. The copy
+// must fit in one mbuf without further truncation.
 struct packet *
 worker_clone_packet_prefix(
 	struct dp_worker *dp_worker,

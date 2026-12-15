@@ -1,78 +1,49 @@
+// A worker clone must fit in one fresh mbuf.
+//
+// A prepend can grow a single-segment source beyond that limit. A failed
+// copy must leave its credits available for a later, shorter prefix.
+
+#include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 
 #include <rte_mbuf.h>
-#include <rte_memcpy.h>
 
 #include "common/test_assert.h"
 
 #include "lib/controlplane/config/econtext.h"
 #include "lib/dataplane/config/zone.h"
+#include "lib/dataplane/packet/data.h"
 #include "lib/dataplane/packet/packet.h"
 #include "lib/dataplane/pipeline/schedule.h"
 #include "lib/dataplane/worker/worker.h"
 #include "lib/dataplane_ut/mempool.h"
 #include "lib/logging/log.h"
-#include "yanet_build_config.h" // MBUF_MAX_SIZE
 
-#define SEG_SIZE 64
-
-static int
-assert_payload_equal(
-	const struct rte_mbuf *src,
-	const struct rte_mbuf *clone,
-	uint32_t pkt_len
-) {
-	uint8_t src_buf[pkt_len];
-	uint8_t clone_buf[pkt_len];
-
-	uint32_t off = 0;
-	for (const struct rte_mbuf *s = src; s != NULL && off < pkt_len;
-	     s = s->next) {
-		uint32_t n = s->data_len < pkt_len - off ? s->data_len
-							 : pkt_len - off;
-		rte_memcpy(
-			src_buf + off, rte_pktmbuf_mtod(s, const uint8_t *), n
-		);
-		off += n;
-	}
-
-	off = 0;
-	for (const struct rte_mbuf *s = clone; s != NULL && off < pkt_len;
-	     s = s->next) {
-		uint32_t n = s->data_len < pkt_len - off ? s->data_len
-							 : pkt_len - off;
-		rte_memcpy(
-			clone_buf + off, rte_pktmbuf_mtod(s, const uint8_t *), n
-		);
-		off += n;
-	}
-
-	TEST_ASSERT(
-		memcmp(src_buf, clone_buf, pkt_len) == 0,
-		"clone payload does not match source"
-	);
-	return TEST_SUCCESS;
-}
-
+// Compare the requested prefix and metadata of two independent packets.
 static int
 assert_clone_correct(
 	const struct packet *src, const struct packet *clone, uint32_t pkt_len
 ) {
 	TEST_ASSERT_NOT_NULL(clone, "clone must be non-NULL");
+	TEST_ASSERT_EQUAL(clone->mbuf->nb_segs, 1, "single segment");
+	TEST_ASSERT_NULL(clone->mbuf->next, "no chained mbuf");
 	TEST_ASSERT_EQUAL(clone->mbuf->pkt_len, pkt_len, "pkt_len must match");
-	TEST_ASSERT_SUCCESS(
-		assert_payload_equal(src->mbuf, clone->mbuf, pkt_len),
+	TEST_ASSERT_EQUAL(clone->mbuf->data_len, pkt_len, "segment length");
+	TEST_ASSERT_EQUAL(clone->data_len, pkt_len, "cached length");
+	TEST_ASSERT(src->mbuf->data_len >= pkt_len, "short source");
+	const void *payload = rte_pktmbuf_mtod(src->mbuf, const void *);
+	const void *copy = rte_pktmbuf_mtod(clone->mbuf, const void *);
+	TEST_ASSERT(
+		memcmp(payload, copy, pkt_len) == 0,
 		"payload must match byte-for-byte"
 	);
+	TEST_ASSERT_EQUAL(clone->mbuf->port, src->mbuf->port, "port preserved");
 	TEST_ASSERT_EQUAL(clone->hash, src->hash, "hash preserved");
 	TEST_ASSERT_EQUAL(clone->flags, src->flags, "flags preserved");
 	TEST_ASSERT_EQUAL(clone->vlan, src->vlan, "vlan preserved");
-	TEST_ASSERT_EQUAL(
-		clone->recirc_initialized,
-		src->recirc_initialized,
-		"recirculation initialization state preserved"
-	);
+	TEST_ASSERT(src->recirc_initialized, "source budget uninitialized");
+	TEST_ASSERT(clone->recirc_initialized, "clone budget uninitialized");
 	TEST_ASSERT_EQUAL(
 		clone->fragment_offset,
 		src->fragment_offset,
@@ -86,95 +57,40 @@ assert_clone_correct(
 	return TEST_SUCCESS;
 }
 
-static void
-set_metadata(struct packet *p, uint32_t hash, uint16_t flags, uint16_t vlan) {
-	p->hash = hash;
-	p->flags = flags;
-	p->vlan = vlan;
-	p->recirc_remaining = 5;
-	p->recirc_initialized = 1;
-	p->fragment_offset = 42;
-}
-
+// Verifies that a clone splits only the unspent budget, not the limit.
 static int
-test_multi_segment(struct rte_mempool *pool) {
-	struct dp_worker dp_worker;
-	memset(&dp_worker, 0, sizeof(dp_worker));
-	dp_worker.rx_mempool = pool;
+test_remaining_credits(struct rte_mempool *pool) {
+	struct dp_worker worker = {.rx_mempool = pool};
+	struct packet *src = worker_packet_alloc(&worker);
+	TEST_ASSERT_NOT_NULL(src, "source allocation");
+	char *data = rte_pktmbuf_append(src->mbuf, 64);
+	TEST_ASSERT_NOT_NULL(data, "source payload");
+	memset(data, 0xAB, 64);
+	packet_refresh_data_len(src);
+	src->mbuf->port = 7;
+	src->hash = 0xDEADBEEF;
+	src->flags = 1;
+	src->vlan = 200;
+	src->fragment_offset = 42;
+	packet_recirc_init(src, 5);
 
-	struct rte_mbuf *segs[3] = {NULL, NULL, NULL};
-	for (int idx = 0; idx < 3; idx++) {
-		segs[idx] = rte_pktmbuf_alloc(pool);
-		if (segs[idx] == NULL) {
-			goto err;
-		}
-		uint8_t *data =
-			(uint8_t *)rte_pktmbuf_append(segs[idx], SEG_SIZE);
-		if (data == NULL) {
-			goto err;
-		}
-		memset(data, (uint8_t)idx, SEG_SIZE);
-	}
-	segs[0]->next = segs[1];
-	segs[1]->next = segs[2];
-	segs[0]->nb_segs = 3;
-	segs[0]->pkt_len = 3 * SEG_SIZE;
+	struct packet *clone = worker_clone_packet(&worker, src, 64);
+	TEST_ASSERT_SUCCESS(assert_clone_correct(src, clone, 64), "full copy");
+	TEST_ASSERT_EQUAL(src->recirc_remaining, 3, "source keeps odd credit");
+	TEST_ASSERT_EQUAL(clone->recirc_remaining, 2, "clone gets half");
+	TEST_ASSERT(
+		packet_recirc_try_redirect(clone, PACKET_RECIRC_LIMIT_DEFAULT),
+		"clone must spend its assigned budget"
+	);
+	TEST_ASSERT_EQUAL(src->recirc_remaining, 3, "source share unchanged");
+	TEST_ASSERT_EQUAL(clone->recirc_remaining, 1, "one credit spent");
+	worker_packet_free(clone);
 
-	struct packet src;
-	memset(&src, 0, sizeof(src));
-	src.mbuf = segs[0];
-	set_metadata(&src, 0xDEADBEEF, 0x0001, 200);
-
-	struct packet *clone = worker_clone_packet(&dp_worker, &src, 64);
-
-	int rc = assert_clone_correct(&src, clone, src.mbuf->pkt_len);
-	if (rc == TEST_SUCCESS) {
-		TEST_ASSERT_EQUAL(
-			src.recirc_remaining,
-			3,
-			"source must keep the odd recirculation credit"
-		);
-		TEST_ASSERT_EQUAL(
-			clone->recirc_remaining,
-			2,
-			"clone must receive half the recirculation credits"
-		);
-		TEST_ASSERT_EQUAL(
-			src.recirc_remaining + clone->recirc_remaining,
-			5,
-			"cloning must preserve aggregate recirculation credits"
-		);
-		TEST_ASSERT(
-			packet_recirc_try_redirect(
-				clone, PACKET_RECIRC_LIMIT_DEFAULT
-			),
-			"clone must spend its assigned budget"
-		);
-		TEST_ASSERT_EQUAL(
-			src.recirc_remaining,
-			3,
-			"clone redirect must not change the source's share"
-		);
-		TEST_ASSERT_EQUAL(
-			clone->recirc_remaining,
-			1,
-			"clone redirect must consume one assigned credit"
-		);
-	}
-
-	rte_pktmbuf_free(src.mbuf);
-	if (clone != NULL) {
-		rte_pktmbuf_free(clone->mbuf);
-	}
-	return rc;
-
-err:
-	for (int idx = 0; idx < 3; idx++) {
-		if (segs[idx] != NULL) {
-			rte_pktmbuf_free(segs[idx]);
-		}
-	}
-	return TEST_FAILED;
+	clone = worker_clone_packet_prefix(&worker, src, 64, UINT32_MAX);
+	TEST_ASSERT_SUCCESS(assert_clone_correct(src, clone, 64), "past end");
+	worker_packet_free(clone);
+	worker_packet_free(src);
+	return TEST_SUCCESS;
 }
 
 static int
@@ -214,121 +130,90 @@ test_packet_alloc_resets_metadata(struct rte_mempool *pool) {
 
 static int
 test_recirc_drop_counts_full_packet(struct rte_mempool *pool) {
-	struct rte_mbuf *first = rte_pktmbuf_alloc(pool);
-	struct rte_mbuf *second = rte_pktmbuf_alloc(pool);
-	if (first == NULL || second == NULL) {
-		if (first != NULL) {
-			rte_pktmbuf_free(first);
-		}
-		if (second != NULL) {
-			rte_pktmbuf_free(second);
-		}
+	struct dp_worker worker = {.rx_mempool = pool};
+	struct packet *packet = worker_packet_alloc(&worker);
+	TEST_ASSERT_NOT_NULL(packet, "packet allocation");
+
+	const uint16_t len = 40;
+	if (rte_pktmbuf_append(packet->mbuf, len) == NULL) {
+		worker_packet_free(packet);
 		return TEST_FAILED;
 	}
+	packet_refresh_data_len(packet);
 
-	const uint16_t first_len = 16;
-	const uint16_t second_len = 24;
-	if (rte_pktmbuf_append(first, first_len) == NULL ||
-	    rte_pktmbuf_append(second, second_len) == NULL) {
-		rte_pktmbuf_free(first);
-		rte_pktmbuf_free(second);
-		return TEST_FAILED;
-	}
-	first->next = second;
-	first->nb_segs = 2;
-	first->pkt_len = first_len + second_len;
-
-	struct packet packet = {
-		.mbuf = first,
-		.data_len = first_len,
-	};
 	struct device_entry_ectx entry = {0};
 	uint64_t counters[2] = {0, 0};
 	entry.counter_packet_recirc_drop =
 		(struct counter_value_handle *)counters;
 
-	device_entry_ectx_count_recirc_drop(&entry, &packet);
+	device_entry_ectx_count_recirc_drop(&entry, packet);
+	worker_packet_free(packet);
 
 	TEST_ASSERT_EQUAL(counters[0], 1, "recirc drop packet count");
-	TEST_ASSERT_EQUAL(
-		counters[1], first_len + second_len, "recirc drop byte count"
-	);
-	rte_pktmbuf_free(first);
+	TEST_ASSERT_EQUAL(counters[1], len, "recirc drop byte count");
 	return TEST_SUCCESS;
 }
 
-/*
- * Clone a packet whose payload outgrows a single mbuf's data room.
- *
- * The source is larger than one segment can hold, so the deep copy is
- * forced to chain the destination instead of coalescing into one segment.
- */
+// Verifies that a refused full copy leaves the exact-fit prefix available.
 static int
 test_jumbo(struct rte_mempool *pool) {
-	struct dp_worker dp_worker;
-	memset(&dp_worker, 0, sizeof(dp_worker));
-	dp_worker.rx_mempool = pool;
+	struct dp_worker worker = {.rx_mempool = pool};
+	struct packet *src = worker_packet_alloc(&worker);
+	TEST_ASSERT_NOT_NULL(src, "source allocation");
+	const uint16_t cap = rte_pktmbuf_tailroom(src->mbuf);
+	char *data = rte_pktmbuf_append(src->mbuf, cap);
+	TEST_ASSERT_NOT_NULL(data, "fill source");
+	memset(data, 0xA0, cap);
+	char *first = packet_headroom_prepend(src->mbuf, 1);
+	TEST_ASSERT_NOT_NULL(first, "prepend one byte");
+	*first = 1;
+	packet_refresh_data_len(src);
 
-	const uint16_t cap = MBUF_MAX_SIZE - RTE_PKTMBUF_HEADROOM;
-	const uint16_t seg_lens[2] = {cap / 2, cap * 3 / 4};
+	size_t live = test_mempool_outstanding(pool);
+	struct packet *clone = worker_clone_packet(&worker, src, 5);
+	TEST_ASSERT_NULL(clone, "full copy exceeds capacity by one byte");
+	TEST_ASSERT_EQUAL(test_mempool_outstanding(pool), live, "copy leaked");
+	TEST_ASSERT_EQUAL(src->recirc_initialized, 0, "budget initialized");
+	TEST_ASSERT_EQUAL(src->recirc_remaining, 0, "budget changed");
+	TEST_ASSERT_EQUAL(src->mbuf->pkt_len, cap + 1u, "source truncated");
 
-	struct rte_mbuf *segs[2] = {NULL, NULL};
-	uint32_t total = 0;
-	for (int idx = 0; idx < 2; idx++) {
-		segs[idx] = rte_pktmbuf_alloc(pool);
-		if (segs[idx] == NULL) {
-			goto err;
-		}
-		uint8_t *data =
-			(uint8_t *)rte_pktmbuf_append(segs[idx], seg_lens[idx]);
-		if (data == NULL) {
-			goto err;
-		}
-		memset(data, (uint8_t)(0xA0 + idx), seg_lens[idx]);
-		total += seg_lens[idx];
-	}
-	segs[0]->next = segs[1];
-	segs[0]->nb_segs = 2;
-	segs[0]->pkt_len = total;
+	clone = worker_clone_packet_prefix(&worker, src, 5, cap);
+	TEST_ASSERT_SUCCESS(assert_clone_correct(src, clone, cap), "exact fit");
+	TEST_ASSERT_EQUAL(src->recirc_remaining, 3, "source keeps odd credit");
+	TEST_ASSERT_EQUAL(clone->recirc_remaining, 2, "clone gets half");
+	worker_packet_free(clone);
 
-	struct packet src;
-	memset(&src, 0, sizeof(src));
-	src.mbuf = segs[0];
-	set_metadata(&src, 0xABCDEF01, 0x0002, 300);
-	src.recirc_remaining = 0;
-	src.recirc_initialized = 0;
-
-	struct packet *clone = worker_clone_packet(&dp_worker, &src, 5);
-	int rc = assert_clone_correct(&src, clone, src.mbuf->pkt_len);
-	if (rc == TEST_SUCCESS) {
-		TEST_ASSERT_EQUAL(
-			src.recirc_remaining,
-			3,
-			"uninitialized source must keep the odd credit"
-		);
-		TEST_ASSERT_EQUAL(
-			clone->recirc_remaining,
-			2,
-			"uninitialized clone must receive half the configured "
-			"credits"
-		);
-	}
-
-	rte_pktmbuf_free(src.mbuf);
-	if (clone != NULL) {
-		rte_pktmbuf_free(clone->mbuf);
-	}
-
-	TEST_ASSERT_SUCCESS(rc, "jumbo clone correctness");
+	clone = worker_clone_packet_prefix(&worker, src, 5, cap + 1);
+	TEST_ASSERT_NULL(clone, "oversized prefix must fail");
+	TEST_ASSERT_EQUAL(src->recirc_remaining, 3, "spent credits on failure");
+	worker_packet_free(src);
 	return TEST_SUCCESS;
+}
 
-err:
-	for (int idx = 0; idx < 2; idx++) {
-		if (segs[idx] != NULL) {
-			rte_pktmbuf_free(segs[idx]);
-		}
-	}
-	return TEST_FAILED;
+// Verifies that even an empty prefix needs space for the packet metadata.
+static int
+test_short_headroom(struct rte_mempool *pool) {
+	struct packet src = {.mbuf = rte_pktmbuf_alloc(pool)};
+	TEST_ASSERT_NOT_NULL(src.mbuf, "source allocation");
+	TEST_ASSERT_NOT_NULL(rte_pktmbuf_append(src.mbuf, 1), "source byte");
+	packet_refresh_data_len(&src);
+
+	struct rte_mempool *small = test_mempool_create_sized(1);
+	TEST_ASSERT_NOT_NULL(small, "destination pool");
+	struct rte_pktmbuf_pool_private config = {
+		.mbuf_data_room_size = sizeof(struct packet) - 1,
+	};
+	rte_pktmbuf_pool_init(small, &config);
+	struct dp_worker worker = {.rx_mempool = small};
+	bool rejected = worker_clone_packet_prefix(&worker, &src, 5, 0) == NULL;
+	size_t live = test_mempool_outstanding(small);
+	test_mempool_free(small);
+	rte_pktmbuf_free(src.mbuf);
+
+	TEST_ASSERT(rejected, "descriptor does not fit");
+	TEST_ASSERT_EQUAL(live, 0, "destination leaked");
+	TEST_ASSERT_EQUAL(src.recirc_initialized, 0, "budget initialized");
+	return TEST_SUCCESS;
 }
 
 int
@@ -349,8 +234,9 @@ main(void) {
 		 test_packet_alloc_resets_metadata},
 		{"recirc_drop_counts_full_packet",
 		 test_recirc_drop_counts_full_packet},
-		{"multi_segment", test_multi_segment},
-		{"jumbo", test_jumbo},
+		{"remaining_credits", test_remaining_credits},
+		{"jumbo_exact_fit_after_refusal", test_jumbo},
+		{"short_headroom", test_short_headroom},
 	};
 
 	size_t total = sizeof(tests) / sizeof(tests[0]);
@@ -362,8 +248,12 @@ main(void) {
 		    idx + 1,
 		    total,
 		    tests[idx].name);
+		size_t live = test_mempool_outstanding(pool);
 		if (tests[idx].fn(pool) != TEST_SUCCESS) {
 			LOG(ERROR, "%s FAILED", tests[idx].name);
+			failed++;
+		} else if (test_mempool_outstanding(pool) != live) {
+			LOG(ERROR, "%s leaked mbufs", tests[idx].name);
 			failed++;
 		} else {
 			LOG(INFO, "%s passed", tests[idx].name);

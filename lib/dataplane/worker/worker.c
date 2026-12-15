@@ -40,9 +40,17 @@ worker_clone_packet_prefix(
 	uint16_t packet_recirc_limit,
 	uint32_t length
 ) {
-	struct rte_mbuf *mbuf = rte_pktmbuf_copy(
-		packet->mbuf, dp_worker->rx_mempool, 0, length
-	);
+	struct rte_mempool *pool = dp_worker->rx_mempool;
+	const uint32_t room = rte_pktmbuf_data_room_size(pool);
+	const uint32_t headroom = RTE_MIN(room, (uint32_t)RTE_PKTMBUF_HEADROOM);
+	length = RTE_MIN(length, rte_pktmbuf_pkt_len(packet->mbuf));
+
+	// DPDK would chain a second buffer if the copy outgrew the first.
+	if (headroom < sizeof(struct packet) || length > room - headroom) {
+		return NULL;
+	}
+
+	struct rte_mbuf *mbuf = rte_pktmbuf_copy(packet->mbuf, pool, 0, length);
 	if (mbuf == NULL) {
 		return NULL;
 	}
