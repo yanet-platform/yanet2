@@ -21,6 +21,57 @@ struct fixture_high_bits {
 	unsigned high : 2;
 };
 
+struct fixture_array_bits {
+	uint64_t wide[2];
+	unsigned flag : 2;
+	uint8_t tail;
+};
+
+struct fixture_short_bits {
+	uint8_t prefix[2];
+	unsigned flag : 2;
+};
+
+struct fixture_atomic_bits {
+	_Atomic(uint32_t) slots[1];
+	unsigned flag : 1;
+};
+
+struct fixture_offset_bits {
+	uint32_t lead;
+	uint8_t prefix[2];
+	unsigned flag : 2;
+};
+
+struct fixture_padded_bits {
+	struct {
+		uint8_t prefix[2];
+		unsigned : 0;
+		unsigned flag : 2;
+	} nested[1];
+};
+
+struct fixture_marker_bits {
+	uint64_t marker[0];
+	unsigned : 1;
+	unsigned flag : 2;
+	uint8_t tail[];
+};
+
+#ifdef __DEC32_MANT_DIG__
+// Decimal floats outside the requested views must not prevent generation.
+struct fixture_unused_decimal {
+	uint64_t wide[2];
+	unsigned flag : 2;
+	_Decimal32 decimal;
+};
+
+struct fixture_unused_decimal_array {
+	_Decimal32 values[2];
+	unsigned flag : 2;
+};
+#endif
+
 struct fixture_anonymous_union {
 	uint64_t leading;
 	union {
