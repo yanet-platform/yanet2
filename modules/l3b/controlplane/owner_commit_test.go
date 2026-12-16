@@ -5,7 +5,9 @@ package l3b_test
 import (
 	"net/netip"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/gopacket/gopacket/layers"
@@ -37,6 +39,49 @@ func Test_L3B_OwnerCommit(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// Test_L3B_OwnerCommit_Pause verifies that a deadline cannot resume a
+// pending insert before takeover and a panic leaves the helper usable.
+func Test_L3B_OwnerCommit_Pause(t *testing.T) {
+	for _, name := range []string{"timeout", "panic"} {
+		t.Run(name, func(t *testing.T) {
+			dataplane := nativeDataplaneWorkers(t, 2)
+			instance := dataplane.Instance()
+			owner, err := agent.Attach(instance, "l3b", 32<<20)
+			require.NoError(t, err)
+			client := netip.MustParseAddr("198.51.100.7")
+			vip := netip.MustParseAddr("192.0.2.20")
+			router := netip.MustParseAddr("203.0.113.9")
+			request, _ := reverseICMPFrames(t, client, vip, router, layers.IPProtocolTCP, 53001, 443)
+			service := ownerCommitPipeline(t, dataplane, owner, sessionConfig(), vip, layers.IPProtocolTCP)
+			require.NoError(t, service.UpdateRing([]uint32{1}))
+			frames := [2][]byte{request, request}
+			samples := [2][]uint64{{1001, 1003}, nil}
+			if name == "panic" {
+				require.PanicsWithValue(t, "paused", func() {
+					dataplane.PausedRoundPair(0, frames, samples, 2, func() { panic("paused") })
+				})
+				// Shutdown also checks the client packet zone balance.
+				count, err := dataplane.PoolCount()
+				require.NoError(t, err)
+				require.Zero(t, count)
+				return
+			}
+
+			generation, err := instance.Pin()
+			require.NoError(t, err)
+			defer generation.Release()
+			results, err := dataplane.PausedRoundPair(0, frames, samples, 2, func() {
+				time.Sleep(2300 * time.Millisecond)
+				_, err := agent.Attach(instance, "l3b", 16<<20)
+				require.NoError(t, err)
+			})
+			require.ErrorIs(t, err, syscall.ETIMEDOUT)
+			require.Zero(t, results)
+			require.Equal(t, [2]uint64{1, uint64(len(request))}, nativeServiceAmounts(t, instance, "pins", "revalidation"))
+		})
 	}
 }
 
