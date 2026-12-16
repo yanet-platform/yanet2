@@ -276,12 +276,23 @@ func (m *mplsLoop) signalChanges(ctx context.Context) error {
 	}
 }
 
+// needsWakeup skips the fallback poll while a pending publication
+// already guarantees a fresh snapshot for all gateways.
+func (m *mplsLoop) needsWakeup() bool {
+	select {
+	case <-m.desired.Loaded():
+		return m.fanOut.Source.Changed()
+	default:
+		return false
+	}
+}
+
 // Runners returns the MPLS change notifier, reconciler and fallback poll.
 func (m *mplsLoop) Runners() []operator.Runner {
 	return []operator.Runner{
 		m.signalChanges,
 		m.reconciler.Run,
-		pollChanges(m.fanOut.Source.Changed, m.Invalidate, m.interval),
+		pollChanges(m.needsWakeup, m.Invalidate, m.interval),
 	}
 }
 

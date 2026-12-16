@@ -941,7 +941,7 @@ func Test_Operator_MPLS_SnapshotAfterSlowPush(t *testing.T) {
 		cfg.NetlinkMonitor.Disabled = true
 		cfg.Readiness.ExpectBird = false
 		cfg.Gateways = []operator.GatewayConfig{gw0, gw1}
-		cfg.Reconcile.Interval = xcfg.MustNonZero(time.Hour)
+		cfg.Reconcile.Interval = xcfg.MustNonZero(7 * operator.RebuildWindow / 2)
 		cfg.Register.Interval = xcfg.MustNonZero(time.Hour)
 		cfg.MPLS = testMPLSSources
 		connection := runMemoryOperator(t, network, cfg)
@@ -967,6 +967,9 @@ func Test_Operator_MPLS_SnapshotAfterSlowPush(t *testing.T) {
 		}
 		require.Len(t, fast.receivedMPLSTables(), 1)
 		require.Empty(t, slow.receivedMPLSTables())
+		// A poll queued during the slow push must not repeat the next snapshot.
+		time.Sleep(operator.RebuildWindow / 2)
+		synctest.Wait()
 		close(hold)
 		settle()
 		for _, gateway := range []*fakeGateway{slow, fast} {
@@ -981,8 +984,7 @@ func Test_Operator_MPLS_SnapshotAfterSlowPush(t *testing.T) {
 }
 
 // Test_NewOperator_MPLSZeroPushTimeoutRefused verifies that an operator
-// publishing MPLS tables is refused when its push timeout is zero, instead
-// of failing every push at once.
+// rejects a zero push timeout at startup when MPLS is enabled.
 func Test_NewOperator_MPLSZeroPushTimeoutRefused(t *testing.T) {
 	cfg := op.DefaultConfig()
 	cfg.NetlinkMonitor.Disabled = true

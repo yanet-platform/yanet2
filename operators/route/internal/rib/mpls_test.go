@@ -584,9 +584,8 @@ func fixedPrefixPaths(t *testing.T, mplsRib *rib.MPLSRIB) []rib.MPLSPath {
 	return paths
 }
 
-// Test_MPLSRIB_Best_ConcurrentReplacement verifies that old snapshots
-// retain both original paths as a writer replaces and withdraws them.
-// A reader must never see half of a batch.
+// Test_MPLSRIB_Best_ConcurrentReplacement verifies that snapshots
+// preserve whole batches across path replacements and withdrawals.
 func Test_MPLSRIB_Best_ConcurrentReplacement(t *testing.T) {
 	table, session := newMPLSRIB()
 	first := mplsRoute("2001:db8:1::/48", "2001:db8::1", 100)

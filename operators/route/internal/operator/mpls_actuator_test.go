@@ -99,9 +99,8 @@ func Test_MPLSActuator_Apply_FailureTriesEveryTable(t *testing.T) {
 	require.Len(t, gateway.receivedMPLSTables(), 2)
 }
 
-// Test_MPLSActuator_Apply_SilentRouteMPLSTimesOut verifies that a table
-// route-mpls does not answer fails the apply once the push timeout passes,
-// ten seconds unless the actuator is given another.
+// Test_MPLSActuator_Apply_SilentRouteMPLSTimesOut verifies that an
+// unanswered push fails at the default or configured deadline.
 func Test_MPLSActuator_Apply_SilentRouteMPLSTimesOut(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
