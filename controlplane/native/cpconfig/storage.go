@@ -26,6 +26,13 @@ const (
 	// storages on either cache line size and must place a counter
 	// identically.
 	counterStaggerUnit = uint64(64)
+	// counterPageTail is the bytes at the end of a page no pool starts
+	// its values in (COUNTER_STORAGE_PAGE_TAIL).
+	//
+	// A worker reaches the counters of an item in a row behind the handle
+	// of the first, the six of each entry of a device from the first of
+	// its pool, and the pages of a pool are separate blocks.
+	counterPageTail = uint64(192)
 	// maxTagCount is the number of tags a counter storage carries
 	// (MAX_TAG_COUNT).
 	maxTagCount = len(layout.CpCounterStorage{}.Tags)
@@ -190,14 +197,22 @@ func newPage(context *layout.MemoryContext, blocks []shm.Ptr[layout.CounterStora
 // repeats every 64 pages, so every process that builds over the same
 // pages has to map them at the same offset within 256 KiB; a zone on
 // huge pages is mapped at a multiple of 2 MiB. The line is a multiple of
-// the pool's counter size, never smaller than the stagger unit: pages
-// are separate blocks, so a counter that began in the last bytes of one
-// would run into whatever follows it.
+// the pool's counter size, never smaller than the stagger unit, and
+// never in the tail of the page: pages are separate blocks, so a counter
+// that began in the last bytes of one would run into whatever follows
+// it, and so would a row of counters read behind one handle. The last
+// slots of the page fold back onto the ones before the tail, which keeps
+// the line a function of the page's number alone.
 func poolLine(first *layout.CounterStoragePage, pool int) uint64 {
 	size := uint64(8 << pool)
 	unit := max(size, counterStaggerUnit)
 	number := uint64(uintptr(unsafe.Pointer(first)) / uintptr(counterPageSize))
-	return number % (counterPageSize / unit) * unit
+	slots := counterPageSize / unit
+	slot := number % slots
+	if folded := counterPageTail / unit; slot >= slots-folded {
+		slot -= folded
+	}
+	return slot * unit
 }
 
 // byteView views a counter value as the byte its handle points at.

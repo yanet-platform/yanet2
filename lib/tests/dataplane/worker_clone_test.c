@@ -141,16 +141,17 @@ test_recirc_drop_counts_full_packet(struct rte_mempool *pool) {
 	}
 	packet_refresh_data_len(packet);
 
+	// The row of the entry's counters, six of two values; the
+	// recirculation drops are the fifth, behind four.
 	struct device_entry_ectx entry = {0};
-	uint64_t counters[2] = {0, 0};
-	entry.counter_packet_recirc_drop =
-		(struct counter_value_handle *)counters;
+	uint64_t counters[12] = {0};
+	entry.counter_packet = (struct counter_value_handle *)counters;
 
 	device_entry_ectx_count_recirc_drop(&entry, packet);
 	worker_packet_free(packet);
 
-	TEST_ASSERT_EQUAL(counters[0], 1, "recirc drop packet count");
-	TEST_ASSERT_EQUAL(counters[1], len, "recirc drop byte count");
+	TEST_ASSERT_EQUAL(counters[8], 1, "recirc drop packet count");
+	TEST_ASSERT_EQUAL(counters[9], len, "recirc drop byte count");
 	return TEST_SUCCESS;
 }
 

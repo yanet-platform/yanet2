@@ -296,7 +296,8 @@ func DeleteDevice(instance *zone.Instance, name string, options ...UpdateOption)
 // cp_device_registry_upsert does.
 //
 // It replaces the device of its type and name, whose counters it
-// continues. The caller holds the instance's configuration lock and the
+// continues, and refuses a device with an entry whose counters stand
+// apart. The caller holds the instance's configuration lock and the
 // device's agent current.
 func (m *build) upsertDevice(device *layout.CpDevice) error {
 	devices := &m.gen.DeviceRegistry.EntityRegistry
@@ -309,11 +310,57 @@ func (m *build) upsertDevice(device *layout.CpDevice) error {
 	if err := linkCounters(&device.CounterRegistry, oldCounters); err != nil {
 		return fmt.Errorf("link counter registry: %w", err)
 	}
+	if err := requireCountersInARow(device); err != nil {
+		return err
+	}
 	if !registry.ReplaceEntity(
 		devices, deviceHash, registry.DeviceKeyHash(deviceType, name),
 		registry.DeviceMatch(deviceType, name), &device.Entity.ConfigItem,
 	) {
 		return fmt.Errorf("replace device in registry: %w", errZoneMemory)
+	}
+	return nil
+}
+
+// requireCountersInARow verifies that the six counters of each entry of a
+// device stand in a row in the registry.
+//
+// Each stands one counter behind the one before it in their pool, as the
+// execution context of the entry reaches all of them from the first; the
+// storage keeps the two rows of a device on one page. A
+// name a link carried keeps the slot it had and a new one takes a slot
+// of its own, so a counter registered under another name by the device
+// this one replaces leaves them apart.
+func requireCountersInARow(device *layout.CpDevice) error {
+	entries := []struct {
+		Direction string
+		Entry     *layout.CpDeviceEntry
+	}{{"input", device.InputPipelines.Get()}, {"output", device.OutputPipelines.Get()}}
+	for _, owned := range entries {
+		entry := owned.Entry
+		if entry == nil {
+			continue
+		}
+		counters := &device.CounterRegistry
+		first := counters.Counter(entry.CounterPacketRx)
+		for idx, id := range []uint64{
+			entry.CounterPacketEntry,
+			entry.CounterPacketTx,
+			entry.CounterPacketDrop,
+			entry.CounterPacketRecircDrop,
+			entry.CounterPacketReschedule,
+		} {
+			counter := counters.Counter(id)
+			if counter.Size != first.Size ||
+				counter.Offset != first.Offset+uint64(idx+1)*first.Size*8 {
+				return fmt.Errorf(
+					"%w: the %s entry of device %q",
+					ErrCountersApart,
+					owned.Direction,
+					shm.String(device.Name[:]),
+				)
+			}
+		}
 	}
 	return nil
 }

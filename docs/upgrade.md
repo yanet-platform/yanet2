@@ -3,6 +3,21 @@
 Manual steps required when upgrading an existing deployment. The packaging
 does not perform these automatically.
 
+## A device entry reaches its counters from one handle
+
+The module ABI version goes from 64 to 65, so the dataplane, the control
+plane and the plugins are upgraded and restarted together, as the section
+on the ready magic below describes. The layout counter stays at `0x0014`.
+
+The six counters of a device entry stand in a row on one page of the
+counter storage of the device, and the worker reaches them from the
+address of the first. The names and the values of the counters do not
+change. The control plane refuses a device whose counters stand apart in
+the registry it continues, naming the entry and the device. That happens
+when the device it replaces registered one of the six under another name:
+delete that device and publish it again, and its counters start over in
+a row.
+
 ## Pipeline contexts change shape and the pending counters become `reschedule`
 
 The module ABI version goes from 61 to 64 and the layout counter of the

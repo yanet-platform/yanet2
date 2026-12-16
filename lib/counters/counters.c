@@ -442,9 +442,12 @@ counter_storage_init(
 // was. The number repeats every 64 pages, so every process that builds
 // over the same pages has to map them at the same offset within 256 KiB;
 // a zone on huge pages is mapped at a multiple of 2 MiB. The offset is a
-// multiple of the pool's counter size, never smaller than a cache line:
-// pages are separate blocks, so a counter that began in the last bytes
-// of one would run into whatever follows it.
+// multiple of the pool's counter size, never smaller than a cache line,
+// and never in the tail of the page: pages are separate blocks, so a
+// counter that began in the last bytes of one would run into whatever
+// follows it, and so would a row of counters read behind one handle. The
+// page's last slots fold back onto the ones before the tail, which keeps
+// the offset a function of the page's number alone.
 static uint64_t
 counter_storage_line_offset(
 	const struct counter_storage_page *first_page, uint64_t pool_idx
@@ -454,7 +457,13 @@ counter_storage_line_offset(
 				? size
 				: COUNTER_STORAGE_LINE_SIZE;
 	uint64_t number = (uintptr_t)first_page / COUNTER_STORAGE_PAGE_SIZE;
-	return number % (COUNTER_STORAGE_PAGE_SIZE / unit) * unit;
+	uint64_t slots = COUNTER_STORAGE_PAGE_SIZE / unit;
+	uint64_t slot = number % slots;
+	uint64_t folded = COUNTER_STORAGE_PAGE_TAIL / unit;
+	if (slot >= slots - folded) {
+		slot -= folded;
+	}
+	return slot * unit;
 }
 
 // Appends a fresh page to a pool's table, at the given block index.

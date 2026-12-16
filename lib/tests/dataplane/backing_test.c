@@ -401,6 +401,37 @@ backing_test_terminal_context(
 	return TEST_SUCCESS;
 }
 
+// The counters of a device entry as a test provides them: the row of six
+// of two values the entry reaches from its one handle.
+//
+// The transmit counter is the third of the row and the drop counter the
+// fourth.
+struct backing_test_entry_counters {
+	uint64_t values[12];
+};
+
+// Gives an entry a row of counters that start at zero.
+static void
+backing_test_bind_counters(
+	struct device_entry_ectx *entry,
+	struct backing_test_entry_counters *counters
+) {
+	memset(counters, 0, sizeof(*counters));
+	entry->counter_packet = (struct counter_value_handle *)counters->values;
+}
+
+// The values of the transmit counter of a row: the third, behind two.
+static uint64_t *
+backing_test_transmit(struct backing_test_entry_counters *counters) {
+	return counters->values + 2 * 2;
+}
+
+// The values of the drop counter of a row: the fourth, behind three.
+static uint64_t *
+backing_test_drop(struct backing_test_entry_counters *counters) {
+	return counters->values + 2 * 3;
+}
+
 // Verifies that the output-entry terminal resolves the whole entry's
 // egress from the entry's device.
 //
@@ -427,11 +458,8 @@ test_terminal_egress_resolves_per_entry(void) {
 	// A port-backed entry: portA is registry slot two, physical zero.
 	struct device_entry_ectx *backed =
 		ADDR_OF(&ADDR_OF(device_ptrs + 2)->output_pipelines);
-	uint64_t backed_drop[2] = {0, 0};
-	backed->counter_packet_drop =
-		(struct counter_value_handle *)backed_drop;
-	uint64_t backed_tx[2] = {0, 0};
-	backed->counter_packet_tx = (struct counter_value_handle *)backed_tx;
+	struct backing_test_entry_counters backed_counters;
+	backing_test_bind_counters(backed, &backed_counters);
 
 	struct packet first, second;
 	memset(&first, 0, sizeof(first));
@@ -443,8 +471,8 @@ test_terminal_egress_resolves_per_entry(void) {
 	packet_front_init(&front);
 	packet_front_output(&front, &first);
 	packet_front_output(&front, &second);
-	backed_tx[0] = 2;
-	backed_tx[1] = 160;
+	backing_test_transmit(&backed_counters)[0] = 2;
+	backing_test_transmit(&backed_counters)[1] = 160;
 
 	worker_entry_terminal_egress(ectx, backed, &front);
 
@@ -481,20 +509,22 @@ test_terminal_egress_resolves_per_entry(void) {
 		"nothing lands in the other port's bucket"
 	);
 	TEST_ASSERT_EQUAL(
-		backed_tx[0], 2, "a full port keeps its transmit accounting"
+		backing_test_transmit(&backed_counters)[0],
+		2,
+		"a full port keeps its transmit accounting"
 	);
-	TEST_ASSERT_EQUAL(backed_drop[0], 0, "a full port drops nothing");
+	TEST_ASSERT_EQUAL(
+		backing_test_drop(&backed_counters)[0],
+		0,
+		"a full port drops nothing"
+	);
 
 	// A port-less entry: userX is registry slot one, no port answers to
 	// its name.
 	struct device_entry_ectx *dangling =
 		ADDR_OF(&ADDR_OF(device_ptrs + 1)->output_pipelines);
-	uint64_t dangling_drop[2] = {0, 0};
-	dangling->counter_packet_drop =
-		(struct counter_value_handle *)dangling_drop;
-	uint64_t dangling_tx[2] = {0, 0};
-	dangling->counter_packet_tx =
-		(struct counter_value_handle *)dangling_tx;
+	struct backing_test_entry_counters dangling_counters;
+	backing_test_bind_counters(dangling, &dangling_counters);
 
 	struct packet third;
 	memset(&third, 0, sizeof(third));
@@ -502,8 +532,8 @@ test_terminal_egress_resolves_per_entry(void) {
 
 	packet_front_init(&front);
 	packet_front_output(&front, &third);
-	dangling_tx[0] = 1;
-	dangling_tx[1] = 40;
+	backing_test_transmit(&dangling_counters)[0] = 1;
+	backing_test_transmit(&dangling_counters)[1] = 40;
 
 	worker_entry_terminal_egress(ectx, dangling, &front);
 
@@ -514,13 +544,17 @@ test_terminal_egress_resolves_per_entry(void) {
 		40, packet_front_drop_bytes(&front), "dropped bytes add up"
 	);
 	TEST_ASSERT_EQUAL(
-		dangling_drop[0], 1, "the entry's drop counter saw the packet"
+		backing_test_drop(&dangling_counters)[0],
+		1,
+		"the entry's drop counter saw the packet"
 	);
 	TEST_ASSERT_EQUAL(
-		dangling_drop[1], 40, "the entry's drop counter saw the bytes"
+		backing_test_drop(&dangling_counters)[1],
+		40,
+		"the entry's drop counter saw the bytes"
 	);
 	TEST_ASSERT_EQUAL(
-		dangling_tx[0],
+		backing_test_transmit(&dangling_counters)[0],
 		0,
 		"the transmit accounting gave the dropped packet back"
 	);
@@ -534,8 +568,8 @@ test_terminal_egress_resolves_per_entry(void) {
 	packet_front_init(&front);
 	packet_front_drop(&front, &earlier);
 	packet_front_output(&front, &third);
-	dangling_tx[0] = 1;
-	dangling_tx[1] = 40;
+	backing_test_transmit(&dangling_counters)[0] = 1;
+	backing_test_transmit(&dangling_counters)[1] = 40;
 
 	worker_entry_terminal_egress(ectx, dangling, &front);
 
@@ -562,19 +596,25 @@ test_terminal_egress_resolves_per_entry(void) {
 		third.next, NULL, "the drop list ends at the finisher"
 	);
 	TEST_ASSERT_EQUAL(
-		dangling_drop[0], 2, "the drop counter counts both finishers"
+		backing_test_drop(&dangling_counters)[0],
+		2,
+		"the drop counter counts both finishers"
 	);
 	TEST_ASSERT_EQUAL(
-		dangling_drop[1],
+		backing_test_drop(&dangling_counters)[1],
 		80,
 		"the drop counter counts both finishers' bytes"
 	);
 	TEST_ASSERT_EQUAL(
-		dangling_tx[0],
+		backing_test_transmit(&dangling_counters)[0],
 		0,
 		"the transmit accounting gave both packets back"
 	);
-	TEST_ASSERT_EQUAL(dangling_tx[1], 0, "the transmit bytes balance");
+	TEST_ASSERT_EQUAL(
+		backing_test_transmit(&dangling_counters)[1],
+		0,
+		"the transmit bytes balance"
+	);
 
 	dataplane_test_fixture_fini(&fixture);
 	return TEST_SUCCESS;
@@ -607,21 +647,15 @@ test_terminal_egress_reports_bucketed_packets(void) {
 	// A port-backed entry: portA is registry slot two, physical zero.
 	struct device_entry_ectx *backed =
 		ADDR_OF(&ADDR_OF(device_ptrs + 2)->output_pipelines);
-	uint64_t backed_counters[4] = {0, 0, 0, 0};
-	backed->counter_packet_drop =
-		(struct counter_value_handle *)backed_counters;
-	backed->counter_packet_tx =
-		(struct counter_value_handle *)(backed_counters + 2);
+	struct backing_test_entry_counters backed_counters;
+	backing_test_bind_counters(backed, &backed_counters);
 
 	// A port-less entry: userX is registry slot one, no port answers to
 	// its name.
 	struct device_entry_ectx *dangling =
 		ADDR_OF(&ADDR_OF(device_ptrs + 1)->output_pipelines);
-	uint64_t dangling_counters[4] = {0, 0, 0, 0};
-	dangling->counter_packet_drop =
-		(struct counter_value_handle *)dangling_counters;
-	dangling->counter_packet_tx =
-		(struct counter_value_handle *)(dangling_counters + 2);
+	struct backing_test_entry_counters dangling_counters;
+	backing_test_bind_counters(dangling, &dangling_counters);
 
 	// An entry that ran on its deadline with nothing to finish.
 	struct packet_front front;

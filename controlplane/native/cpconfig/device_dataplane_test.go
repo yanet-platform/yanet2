@@ -112,6 +112,120 @@ func Test_UpdateDevices_ReplacementCarriesCounters(t *testing.T) {
 	require.Equal(t, uint64(2), counterTotal(t, memory, "probe", deviceTags...), "both workers' values carry over")
 }
 
+// Test_UpdateDevices_RefusesCountersApart verifies that a device replacing
+// one whose entry counters stand apart in the registry it continues is
+// refused, publishing nothing and taking nothing.
+//
+// The replaced device registered the transmit counter of its input entry
+// under another name, so its slot stays with that name and the
+// replacement's transmit counter takes a slot of its own.
+func Test_UpdateDevices_RefusesCountersApart(t *testing.T) {
+	memory := newPublishedFixture(t)
+	replaced := deviceContext(t, memory, "port0").CpDevice.Get()
+	renamed := false
+	for idx := range replaced.CounterRegistry.Count {
+		counter := replaced.CounterRegistry.Counter(idx)
+		if shm.String(counter.Name[:]) == "input_tx" {
+			shm.CopyString(counter.Name[:], "input_tx_old")
+			renamed = true
+		}
+	}
+	require.True(t, renamed, "the device registers the input transmit counter")
+	before := sharedState(memory)
+	device := newPlainDevice(t, memory.owner, "port0", 1)
+
+	err := updateDevices(t, memory, device)
+
+	require.ErrorIs(t, err, cpconfig.ErrCountersApart)
+	requireLeftAsFound(t, before, memory, device)
+}
+
+// parkPage keeps counter pages of the zone taken until one of the given
+// number among sixty-four comes, then gives that page back with two
+// smaller blocks in front of it, so that the next page the zone hands
+// out is it and a request smaller than a page splits a block instead.
+//
+// It fails the test when the zone runs out of memory first.
+func parkPage(t *testing.T, memory *publishedFixture, number uint64) *layout.CounterStoragePage {
+	t.Helper()
+	context := &memory.Instance().Cp.CounterStorageMemoryContext
+	alloc := func(size uintptr) unsafe.Pointer {
+		block := shmalloc.ContextAlloc(context, size)
+		require.NotNil(t, block, "the zone ran out of memory")
+		return block
+	}
+	const guards = 2
+	const guardSize = 2048
+	var parked unsafe.Pointer
+	for parked == nil {
+		page := alloc(uintptr(storagePageSize))
+		if uint64(uintptr(page)/uintptr(storagePageSize))%64 == number {
+			parked = page
+		}
+	}
+	var ahead [guards]unsafe.Pointer
+	for idx := range ahead {
+		ahead[idx] = alloc(guardSize)
+	}
+	shmalloc.ContextFree(context, parked, uintptr(storagePageSize))
+	for _, block := range ahead {
+		shmalloc.ContextFree(context, block, guardSize)
+	}
+	return (*layout.CounterStoragePage)(parked)
+}
+
+// Test_UpdateDevices_KeepsTheCountersOfAnEntryOnOnePage verifies that the
+// six counters of each entry of a device lie in a row on one page of the
+// device's storage, on the two pages where the row would run past the
+// page's end did its pool start at the page's own line.
+//
+// The worker reaches five of them behind the first by a fixed stride,
+// and the pages of a pool are separate blocks: a row that ran from one
+// page into the next would have the worker count into whatever follows
+// the first. The second to last and the last page among sixty-four are
+// parked in front of the zone, and the device published after takes the
+// page for its counters.
+func Test_UpdateDevices_KeepsTheCountersOfAnEntryOnOnePage(t *testing.T) {
+	for _, page := range []uint64{62, 63} {
+		t.Run(fmt.Sprintf("page %d of 64", page), func(t *testing.T) {
+			memory := newFixture(t, nativetest.Config{
+				Devices:     []string{"port0"},
+				DeviceTypes: []string{"plain"},
+			})
+			device, err := cpconfig.NewPlainDevice(memory.owner, cpconfig.DeviceConfig{Name: "port0"})
+			require.NoError(t, err)
+			parked := parkPage(t, memory, page)
+
+			require.NoError(t, updateDevices(t, memory, device))
+
+			storage := deviceContext(t, memory, "port0").CounterStorage.Get()
+			counters := storage.Registry.Get()
+			// The pool of the counters of two values.
+			blocks := registry.Slice(storage.Pools[1].Blocks.Get(), storage.Pools[1].BlockCount)
+			require.Same(t, parked, blocks[0].Get().Pages.Get(), "the counters of the device start on the parked page")
+			handles := registry.Slice(storage.CounterValueHandles.Get(), counters.Count)
+			for _, entry := range []*layout.CpDeviceEntry{device.InputPipelines.Get(), device.OutputPipelines.Get()} {
+				first := uintptr(unsafe.Pointer(handles[entry.CounterPacketRx].Get()))
+				for idx, id := range []uint64{
+					entry.CounterPacketEntry,
+					entry.CounterPacketTx,
+					entry.CounterPacketDrop,
+					entry.CounterPacketRecircDrop,
+					entry.CounterPacketReschedule,
+				} {
+					require.Equal(
+						t,
+						first+16*uintptr(idx+1),
+						uintptr(unsafe.Pointer(handles[id].Get())),
+						"counter %d of an entry is not where its row puts it",
+						idx+1,
+					)
+				}
+			}
+		})
+	}
+}
+
 // Test_NewPlainDevice_AcceptsWeightBound verifies that a pipeline of the
 // largest weight a device entry may sum to is accepted.
 func Test_NewPlainDevice_AcceptsWeightBound(t *testing.T) {

@@ -383,6 +383,26 @@ enum device_entry_schedule_state {
 	device_entry_schedule_home = 1,
 };
 
+// The counters of a device entry, in the order they stand in the counter
+// storage of the device.
+//
+// The execution context of the entry reaches all of them from the first.
+// The control plane keeps them together in the registry of the device
+// and refuses one whose counters stand apart, and a pool of counter
+// values never starts where the two rows of a device would leave their
+// page.
+enum device_entry_counter {
+	device_entry_counter_rx,
+	device_entry_counter_entry,
+	device_entry_counter_tx,
+	device_entry_counter_drop,
+	device_entry_counter_recirc_drop,
+	device_entry_counter_reschedule,
+};
+
+// The values one counter of a device entry takes: packets and bytes.
+#define DEVICE_ENTRY_COUNTER_SIZE 2
+
 struct device_entry_ectx {
 	device_handler handler;
 
@@ -417,19 +437,15 @@ struct device_entry_ectx {
 	// before the context is released to workers; it is zero until then.
 	struct device_ectx *abs_device_ectx;
 
-	// The entry's counters, as absolute addresses for the packet hot
-	// path.
+	// The entry's counters, as one absolute address for the packet hot
+	// path: of the first, the packets the entry received.
 	//
-	// The publishing process derives them from the counter registry
-	// ids of the entry's controlplane counterpart and the device's
-	// counter storage before the context is released to workers; they
-	// are zero until then.
-	struct counter_value_handle *counter_packet_rx;
-	struct counter_value_handle *counter_packet_entry;
-	struct counter_value_handle *counter_packet_tx;
-	struct counter_value_handle *counter_packet_drop;
-	struct counter_value_handle *counter_packet_recirc_drop;
-	struct counter_value_handle *counter_packet_reschedule;
+	// The six stand in a row behind it on one page of the storage, two
+	// values apart, each in its place of the enumeration of the counters.
+	// The publishing process derives the address from the counter
+	// registry id of the first and the device's counter storage before
+	// the context is released to workers; it is zero until then.
+	struct counter_value_handle *counter_packet;
 	uint64_t pipeline_count;
 	uint64_t pipeline_map_size;
 
@@ -525,6 +541,17 @@ struct device_ectx {
 	struct device_entry_ectx *output_pipelines;
 	struct config_gen_ectx *config_gen_ectx;
 };
+
+// One counter of a device entry, by its place in the row the six stand
+// in from the first.
+static inline struct counter_value_handle *
+device_entry_ectx_counter(
+	struct device_entry_ectx *entry_ectx, enum device_entry_counter counter
+) {
+	return (struct counter_value_handle
+			*)((uint64_t *)entry_ectx->counter_packet +
+			   DEVICE_ENTRY_COUNTER_SIZE * (uint64_t)counter);
+}
 
 // The chains of a function context, by relative address: one slot per
 // chain, the count of the context bounding the walk.

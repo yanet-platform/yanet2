@@ -23,6 +23,9 @@ const (
 	// storageLineSize is the narrowest line a pool of counter values
 	// starts its values on, a cache line.
 	storageLineSize = uint64(64)
+	// storagePageTail is the bytes at the end of a page no pool starts
+	// its values in.
+	storagePageTail = uint64(192)
 	// pageFillingCounterCount is the number of one-value counters that
 	// fill a page of counter values exactly.
 	pageFillingCounterCount = int(storagePageSize / 8)
@@ -38,12 +41,18 @@ func oneValueCounters(count int) []string {
 }
 
 // pageLine returns the byte offset a page starts the values of counters
-// of that size at: the page's own number among the lines of a page, a
-// line being a cache line or one counter, whichever is wider.
+// of that size at: the page's own number among the lines of a page
+// before its tail, a line being a cache line or one counter, whichever
+// is wider, the lines of the tail standing in for the ones before it.
 func pageLine(page *layout.CounterStoragePage, size uint64) uint64 {
 	unit := max(size*8, storageLineSize)
 	number := uint64(uintptr(unsafe.Pointer(page)) / uintptr(storagePageSize))
-	return number % (storagePageSize / unit) * unit
+	slots := storagePageSize / unit
+	slot := number % slots
+	if folded := storagePageTail / unit; slot >= slots-folded {
+		slot -= folded
+	}
+	return slot * unit
 }
 
 // publishedStorages yields every counter storage the workers of a

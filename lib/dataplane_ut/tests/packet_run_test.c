@@ -32,15 +32,22 @@ struct packet_run_test_packet {
 };
 
 // The module side of the routing scenarios: a module context under a
-// redirect budget of four and the counter the target entry counts its
-// recirculation drops in.
+// redirect budget of four and the counters of the target entry, a row of
+// six of two values whose recirculation drops are the fifth.
 //
 // The generation and the entry end in a flexible array, so a scenario
 // holds each as an object of its own and this struct carries neither.
 struct packet_run_test_target {
 	struct module_ectx module;
-	uint64_t drop_counter[2];
+	uint64_t counters[12];
 };
+
+// The values of the recirculation drop counter of the target entry: the
+// fifth of its row, behind four counters of two values.
+static const uint64_t *
+packet_run_test_drop_counter(const struct packet_run_test_target *target) {
+	return target->counters + 2 * 4;
+}
 
 // Receives five packets of distinct byte lengths on the input list of an
 // initialised front.
@@ -76,8 +83,7 @@ packet_run_test_target_init(
 	packet_inbox_init(&entry->schedule);
 	rlist_add(&gen->entry_list, &entry->schedule_node);
 	entry->schedule_list = device_entry_schedule_home;
-	entry->counter_packet_recirc_drop =
-		(struct counter_value_handle *)target->drop_counter;
+	entry->counter_packet = (struct counter_value_handle *)target->counters;
 	target->module.packet_recirc_limit = 4;
 	target->module.abs_config_gen_ectx = gen;
 }
@@ -408,7 +414,11 @@ run_packet_run_route_output_test(void) {
 	TEST_ASSERT_EQUAL(
 		0, packet_front_drop_count(&front), "nothing is dropped"
 	);
-	TEST_ASSERT_EQUAL(0, target.drop_counter[0], "no recirculation drop");
+	TEST_ASSERT_EQUAL(
+		0,
+		packet_run_test_drop_counter(&target)[0],
+		"no recirculation drop"
+	);
 	TEST_ASSERT_SUCCESS(
 		packet_run_test_assert_redirected(&target, packets, count),
 		"every packet of the run spent one redirect"
@@ -558,12 +568,12 @@ run_packet_run_route_exhausted_test(void) {
 	);
 	TEST_ASSERT_EQUAL(
 		1,
-		target.drop_counter[0],
+		packet_run_test_drop_counter(&target)[0],
 		"the entry counts the recirculation drop"
 	);
 	TEST_ASSERT_EQUAL(
 		20,
-		target.drop_counter[1],
+		packet_run_test_drop_counter(&target)[1],
 		"with the bytes of the dropped packet"
 	);
 	TEST_ASSERT_EQUAL(
@@ -621,7 +631,11 @@ run_packet_route_output_test(void) {
 	TEST_ASSERT_EQUAL(
 		0, packet_front_drop_count(&front), "nothing is dropped"
 	);
-	TEST_ASSERT_EQUAL(0, target.drop_counter[0], "no recirculation drop");
+	TEST_ASSERT_EQUAL(
+		0,
+		packet_run_test_drop_counter(&target)[0],
+		"no recirculation drop"
+	);
 	TEST_ASSERT_SUCCESS(
 		packet_run_test_assert_redirected(&target, packets, 1),
 		"the packet spent one redirect"
@@ -679,12 +693,12 @@ run_packet_route_input_exhausted_test(void) {
 	);
 	TEST_ASSERT_EQUAL(
 		1,
-		target.drop_counter[0],
+		packet_run_test_drop_counter(&target)[0],
 		"the entry counts the recirculation drop"
 	);
 	TEST_ASSERT_EQUAL(
 		10,
-		target.drop_counter[1],
+		packet_run_test_drop_counter(&target)[1],
 		"with the bytes of the dropped packet"
 	);
 	TEST_ASSERT_EQUAL(

@@ -81,7 +81,9 @@
 // one counter, where the routes to an input entry and the routes to an
 // output entry had one each, and the packet front keeps one tally of
 // them.
-#define YANET_MODULE_ABI_VERSION 64
+// 65: a device entry context reaches its six counters from one handle,
+// the first of the row they stand in, where it kept one handle each.
+#define YANET_MODULE_ABI_VERSION 65
 
 // Symbol name a module .so exports carrying its compiled-against
 // YANET_MODULE_ABI_VERSION, as a uint32_t global.

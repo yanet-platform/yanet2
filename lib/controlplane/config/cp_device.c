@@ -452,8 +452,48 @@ cp_device_registry_name_cmp(
 	return strncmp(device->name, (const char *)data, CP_DEVICE_NAME_LEN);
 }
 
+// Verifies that the six counters of an entry of a device stand in a row
+// in the registry.
+//
+// Each stands one counter behind the one before it in their pool, as the
+// execution context of the entry reaches all of them from the first; the
+// storage keeps the two rows of a device on one page. A
+// name a link carried keeps the slot it had and a new one takes a slot
+// of its own, so a counter registered under another name by the device
+// this one replaces leaves them apart.
+static int
+cp_device_entry_counters_stand_in_a_row(
+	const struct counter_registry *registry,
+	const struct cp_device_entry *entry
+) {
+	const uint64_t counters[] = {
+		entry->counter_packet_rx,
+		entry->counter_packet_entry,
+		entry->counter_packet_tx,
+		entry->counter_packet_drop,
+		entry->counter_packet_recirc_drop,
+		entry->counter_packet_reschedule,
+	};
+
+	const struct counter *first =
+		counter_registry_get(registry, counters[0]);
+	for (uint64_t idx = 1; idx < sizeof(counters) / sizeof(counters[0]);
+	     ++idx) {
+		const struct counter *counter =
+			counter_registry_get(registry, counters[idx]);
+		if (counter->size != first->size ||
+		    counter->offset !=
+			    first->offset +
+				    idx * first->size * sizeof(uint64_t)) {
+			return -1;
+		}
+	}
+
+	return 0;
+}
+
 // Counter continuity of a device upsert: the device's counters continue
-// from the displaced device's.
+// from the displaced device's, and those of each entry stand in a row.
 static int
 cp_device_link_counters(
 	struct cp_device *new_device,
@@ -472,6 +512,28 @@ cp_device_link_counters(
 			new_device->name
 		);
 		return -1;
+	}
+
+	const struct cp_device_entry *entries[] = {
+		ADDR_OF(&new_device->input_pipelines),
+		ADDR_OF(&new_device->output_pipelines),
+	};
+	const char *const directions[] = {"input", "output"};
+	for (uint64_t idx = 0; idx < sizeof(entries) / sizeof(entries[0]);
+	     ++idx) {
+		if (entries[idx] != NULL &&
+		    cp_device_entry_counters_stand_in_a_row(
+			    &new_device->counter_registry, entries[idx]
+		    )) {
+			yanet_error_add(
+				err,
+				"the counters of the %s entry of device "
+				"'%s' stand apart",
+				directions[idx],
+				new_device->name
+			);
+			return -1;
+		}
 	}
 
 	return 0;

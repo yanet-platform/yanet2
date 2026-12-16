@@ -40,6 +40,19 @@
 #define LINED_STORAGE_COUNT 16U
 // The two-value size of the counters a forwarding round writes.
 #define ROUND_COUNTER_SIZE 2U
+// The counters of the two entries of a device: two rows of six.
+#define DEVICE_COUNTER_COUNT 12U
+// The first of the two pages among sixty-four where the second row of a
+// device would run into the next page did its pool start at the page's
+// own line.
+#define LATE_PAGE_NUMBER 62U
+// The pages the scenario of the late page takes at most before the late
+// one, one per number among sixty-four and the splits in between.
+#define LATE_PAGE_SEARCH 256U
+// The size of the blocks a request smaller than a page splits in place
+// of a parked page.
+#define GUARD_SIZE 2048U
+#define GUARD_COUNT 2U
 #define POISONED_ARENA_FILL 0xa5U
 #define ZEROED_ARENA_FILL 0U
 #define TEST_COUNTER_SIZE 64U
@@ -146,15 +159,21 @@ storage_arena_fini(struct storage_arena *arena) {
 // own number among the units of a page.
 //
 // The unit is the pool's counter size when that is larger than a cache
-// line, so no counter straddles two pages.
+// line, so no counter straddles two pages, and the slots in the tail of
+// the page fold back, so no row of counters does either.
 static uint64_t
 page_line(const struct counter_storage_page *page, size_t counter_size) {
 	uint64_t unit = counter_size * sizeof(uint64_t);
 	if (unit < COUNTER_STORAGE_LINE_SIZE) {
 		unit = COUNTER_STORAGE_LINE_SIZE;
 	}
-	return (uintptr_t)page / COUNTER_STORAGE_PAGE_SIZE %
-	       (COUNTER_STORAGE_PAGE_SIZE / unit) * unit;
+	uint64_t slots = COUNTER_STORAGE_PAGE_SIZE / unit;
+	uint64_t slot = (uintptr_t)page / COUNTER_STORAGE_PAGE_SIZE % slots;
+	uint64_t folded = COUNTER_STORAGE_PAGE_TAIL / unit;
+	if (slot >= slots - folded) {
+		slot -= folded;
+	}
+	return slot * unit;
 }
 
 // The first page of the pool counters of a size take.
@@ -502,6 +521,105 @@ run_emptied_registry_takes_no_pages(void) {
 	return TEST_SUCCESS;
 }
 
+// Verifies that the two rows of a device stay on the first page of their
+// pool on the two pages where a row would run into the next page did the
+// pool start at the page's own line.
+//
+// The twelve counters of two values stand two values apart from the
+// first. The page that would follow the first is given back far from it,
+// as the pages of a zone are, so that a row which left its page is seen.
+static int
+run_rows_stay_on_their_first_page_test(void) {
+	for (uint64_t number = LATE_PAGE_NUMBER; number < 64; ++number) {
+		struct registry_fixture fixture;
+		TEST_ASSERT_SUCCESS(
+			registry_fixture_init(
+				&fixture,
+				DEVICE_COUNTER_COUNT,
+				ROUND_COUNTER_SIZE
+			),
+			"failed to initialize registry fixture"
+		);
+		struct storage_arena arena;
+		TEST_ASSERT_SUCCESS(
+			storage_arena_init(&arena), "storage arena init failed"
+		);
+		size_t initial_free_size =
+			block_allocator_free_size(&arena.allocator);
+		struct memory_context *context = &arena.memory_context;
+		size_t page_size = COUNTER_STORAGE_PAGE_SIZE;
+
+		// The first page stands far from the late one.
+		void *far = memory_balloc(context, page_size);
+		TEST_ASSERT_NOT_NULL(far, "the arena ran out of pages");
+		void *taken[LATE_PAGE_SEARCH];
+		size_t taken_count = 0;
+		void *late = NULL;
+		for (size_t idx = 0; idx < LATE_PAGE_SEARCH; ++idx) {
+			void *page = memory_balloc(context, page_size);
+			TEST_ASSERT_NOT_NULL(
+				page, "the arena ran out of pages"
+			);
+			taken[taken_count++] = page;
+			if ((uintptr_t)page / COUNTER_STORAGE_PAGE_SIZE % 64 ==
+			    number) {
+				late = page;
+				break;
+			}
+		}
+		TEST_ASSERT_NOT_NULL(late, "no page of that number came");
+		void *guards[GUARD_COUNT];
+		for (size_t idx = 0; idx < GUARD_COUNT; ++idx) {
+			guards[idx] = memory_balloc(context, GUARD_SIZE);
+			TEST_ASSERT_NOT_NULL(
+				guards[idx], "the arena ran out of memory"
+			);
+		}
+		// The late page goes back in front of the far one, and the
+		// smaller blocks in front of both.
+		memory_bfree(context, far, page_size);
+		memory_bfree(context, late, page_size);
+		for (size_t idx = 0; idx < GUARD_COUNT; ++idx) {
+			memory_bfree(context, guards[idx], GUARD_SIZE);
+		}
+
+		struct counter_storage *storage =
+			counter_storage_spawn(context, NULL, &fixture.registry);
+		TEST_ASSERT_NOT_NULL(storage, "failed to spawn storage");
+		TEST_ASSERT(
+			first_page(
+				storage, uint64_log_up(ROUND_COUNTER_SIZE)
+			) == late,
+			"the storage did not start on the late page"
+		);
+		const uint64_t *first = counter_get_address(0, storage);
+		for (size_t idx = 1; idx < DEVICE_COUNTER_COUNT; ++idx) {
+			TEST_ASSERT_EQUAL(
+				(uintptr_t)counter_get_address(idx, storage),
+				(uintptr_t)first + idx * ROUND_COUNTER_SIZE *
+							   sizeof(uint64_t),
+				"counter %zu does not stand behind the first "
+				"on the page",
+				idx
+			);
+		}
+
+		counter_storage_free(storage);
+		// The late page, the last taken, went back before the spawn.
+		for (size_t idx = 0; idx + 1 < taken_count; ++idx) {
+			memory_bfree(context, taken[idx], page_size);
+		}
+		TEST_ASSERT_EQUAL(
+			block_allocator_free_size(&arena.allocator),
+			initial_free_size,
+			"the storage must return its memory"
+		);
+		storage_arena_fini(&arena);
+		registry_fixture_fini(&fixture);
+	}
+	return TEST_SUCCESS;
+}
+
 // Isolates one sweep so a crash is reported as a test failure.
 static int
 run_oom_scenario(
@@ -807,6 +925,7 @@ main(void) {
 	    zeroed_multi_block_result != TEST_SUCCESS ||
 	    emptied_registry_result != TEST_SUCCESS ||
 	    run_values_start_on_their_page_line_test() != TEST_SUCCESS ||
+	    run_rows_stay_on_their_first_page_test() != TEST_SUCCESS ||
 	    run_line_spills_pool_into_next_page_test() != TEST_SUCCESS ||
 	    run_carried_counter_keeps_its_place_test() != TEST_SUCCESS ||
 	    run_grown_pool_keeps_carried_counters_test() != TEST_SUCCESS) {
