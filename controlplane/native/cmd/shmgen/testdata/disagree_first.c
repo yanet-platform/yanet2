@@ -20,6 +20,12 @@ struct fixture_character {
 	fixture_char value;
 };
 
+struct fixture_bound {
+	uint8_t prefix[1];
+	unsigned : 0;
+	unsigned flag : 2;
+};
+
 int
 main(void) {
 	return 0;

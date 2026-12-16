@@ -18,3 +18,9 @@ typedef signed char fixture_char;
 struct fixture_character {
 	fixture_char value;
 };
+
+struct fixture_bound {
+	uint8_t prefix[2];
+	unsigned : 0;
+	unsigned flag : 2;
+};

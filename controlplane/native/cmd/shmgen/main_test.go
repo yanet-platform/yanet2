@@ -66,7 +66,7 @@ func Test_Shmgen_FailsOnDisagreeingUnits(t *testing.T) {
 		{"disagree_second.c", "disagree_first.c"},
 	} {
 		binary := buildFixtureWithFlags(t, []string{"-fsigned-char"}, order...)
-		for _, root := range []string{"fixture_shared", "fixture_aliased", "fixture_character"} {
+		for _, root := range []string{"fixture_shared", "fixture_aliased", "fixture_character", "fixture_bound"} {
 			t.Run(order[0]+"/"+root, func(t *testing.T) {
 				options := fixtureOptions(t, binary)
 				err := run(options, []string{root})
@@ -78,19 +78,56 @@ func Test_Shmgen_FailsOnDisagreeingUnits(t *testing.T) {
 }
 
 // Test_Shmgen_PreservesBitFieldStorage verifies that both DWARF offset
-// encodings expose all bytes occupied by the named bit-fields.
+// encodings preserve bit-field storage and adjacent array bounds.
 func Test_Shmgen_PreservesBitFieldStorage(t *testing.T) {
-	for _, flag := range []string{"-gdwarf-4", "-gdwarf-5"} {
-		t.Run(flag, func(t *testing.T) {
-			options := fixtureOptions(t, buildFixtureWithFlags(t, []string{flag}, "view.c"))
-			require.NoError(t, run(options, []string{"fixture_bits", "fixture_high_bits"}))
+	for _, tc := range []struct {
+		name  string
+		flags []string
+	}{
+		{"default", nil},
+		{"DWARF 4", []string{"-gdwarf-4"}},
+		{"DWARF 5", []string{"-gdwarf-5"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			options := fixtureOptions(t, buildFixtureWithFlags(t, tc.flags, "view.c"))
+			require.NoError(t, run(options, []string{
+				"fixture_bits", "fixture_high_bits", "fixture_array_bits", "fixture_atomic_bits",
+				"fixture_short_bits", "fixture_offset_bits", "fixture_padded_bits", "fixture_marker_bits",
+			}))
 
 			source, err := os.ReadFile(options.Output)
 			require.NoError(t, err)
-			require.Regexp(t, `Bits1\s+\[2\]byte // bit-fields first, second, last`, string(source))
-			require.Regexp(t, `Bits3\s+\[1\]byte // bit-fields high`, string(source))
+			view := strings.Join(strings.Fields(string(source)), " ")
+			for _, want := range []string{
+				"Bits1 [2]byte // bit-fields first, second, last",
+				"Bits3 [1]byte // bit-fields high",
+				"FixtureArrayBits struct { Wide [2]uint64 Bits16 [1]byte // bit-fields flag Tail byte",
+				"FixtureShortBits struct { Prefix [2]byte Bits2 [1]byte",
+				"FixtureAtomicBits struct { Slots [1]uint32 Bits4 [1]byte",
+				"FixtureOffsetBits struct { Lead uint32 Prefix [2]byte Bits6 [1]byte",
+				"FixturePaddedBitsNestedElement struct { Prefix [2]byte _ [2]byte Bits4 [1]byte",
+				"Bits0 [1]byte // bit-fields flag",
+				"func (m *FixtureMarkerBits) Marker(count int) []uint64 { " +
+					"return unsafe.Slice((*uint64)(unsafe.Add(unsafe.Pointer(m), 0)), count)",
+				"func (m *FixtureMarkerBits) Tail(count int) []byte { " +
+					"return unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(m), 1)), count)",
+			} {
+				require.Contains(t, view, want)
+			}
 		})
 	}
+}
+
+// Test_Shmgen_PreservesOverlappingMarker verifies that a bit-field inside
+// the first element rules out a fixed array even with a declared bound.
+func Test_Shmgen_PreservesOverlappingMarker(t *testing.T) {
+	element := &dwarf.UintType{}
+	element.ByteSize = 4
+	declared := &dwarf.ArrayType{Type: element, Count: 1}
+	field := &dwarf.StructField{ByteOffset: 4, Type: &dwarf.ArrayType{Type: element}}
+	var frontend cFrontend
+	frontend.restoreArray(field, declared, 63)
+	require.NotNil(t, frontend.flexibleArray(field.Type))
 }
 
 // Test_Shmgen_KeepsUnchangedOutput verifies that generating the same

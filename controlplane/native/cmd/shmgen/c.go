@@ -14,6 +14,8 @@ import (
 // say about pointers.
 type cFrontend struct {
 	data                       *dwarf.Data
+	order                      binary.ByteOrder
+	normalized                 map[dwarf.Offset]bool
 	definitions                map[string][]dwarf.Offset
 	enums                      map[string][]*dwarf.EnumType
 	signedEnums                map[*dwarf.EnumType]bool
@@ -31,6 +33,8 @@ type cFrontend struct {
 func newCFrontend(data *dwarf.Data, order binary.ByteOrder, options options) (*cFrontend, error) {
 	m := &cFrontend{
 		data:         data,
+		order:        order,
+		normalized:   map[dwarf.Offset]bool{},
 		externs:      options.Externs,
 		lowered:      map[dwarf.Type]storageType{},
 		declarations: map[string]dwarf.Type{},
@@ -44,14 +48,8 @@ func newCFrontend(data *dwarf.Data, order binary.ByteOrder, options options) (*c
 		enums:       map[string][]*dwarf.EnumType{},
 		signedEnums: map[*dwarf.EnumType]bool{},
 	}
-	// debug/dwarf drops whether a zero bit offset was present. Match the
-	// original member entry to its field while that distinction is known.
-	type parent struct {
-		Offset  dwarf.Offset
-		Members int
-	}
-	var parents []parent
 	reader := data.Reader()
+	depth := 0
 	for {
 		entry, err := reader.Next()
 		if err != nil {
@@ -61,23 +59,14 @@ func newCFrontend(data *dwarf.Data, order binary.ByteOrder, options options) (*c
 			break
 		}
 		if entry.Tag == 0 {
-			if len(parents) == 0 {
+			if depth == 0 {
 				return nil, fmt.Errorf("unexpected end of DWARF children at %#x", entry.Offset)
 			}
-			parents = parents[:len(parents)-1]
+			depth--
 			continue
 		}
-		if entry.Tag == dwarf.TagMember && len(parents) != 0 {
-			owner := &parents[len(parents)-1]
-			if offset, ok := entry.Val(dwarf.AttrBitOffset).(int64); ok {
-				if err := m.normalizeBitOffset(owner.Offset, owner.Members, offset, order); err != nil {
-					return nil, err
-				}
-			}
-			owner.Members++
-		}
 		if entry.Children {
-			parents = append(parents, parent{Offset: entry.Offset})
+			depth++
 		}
 		if entry.Tag == dwarf.TagAtomicType {
 			if err := m.addAtomic(entry); err != nil {
@@ -104,19 +93,84 @@ func newCFrontend(data *dwarf.Data, order binary.ByteOrder, options options) (*c
 	return m, nil
 }
 
+// readType normalizes bit-fields only in records reachable from a requested
+// definition. Unrelated records can contain types Go cannot decode.
+func (m *cFrontend) readType(offset dwarf.Offset) (dwarf.Type, error) {
+	typ, err := m.data.Type(offset)
+	if err != nil || m.normalized[offset] {
+		return typ, err
+	}
+	// Mark the type before following pointers back to the same record.
+	m.normalized[offset] = true
+	reader := m.data.Reader()
+	reader.Seek(offset)
+	entry, err := reader.Next()
+	if err != nil {
+		return nil, err
+	}
+	if entry == nil {
+		return nil, fmt.Errorf("missing DWARF type at %#x", offset)
+	}
+	if record, ok := typ.(*dwarf.StructType); ok && entry.Children {
+		err = m.normalizeMembers(record, reader)
+	} else if target, ok := entry.Val(dwarf.AttrType).(dwarf.Offset); ok {
+		_, err = m.readType(target)
+	}
+	return typ, err
+}
+
+// normalizeMembers matches direct member entries to their cached fields.
+func (m *cFrontend) normalizeMembers(record *dwarf.StructType, reader *dwarf.Reader) error {
+	var previous *dwarf.ArrayType
+	for idx := 0; idx < len(record.Field); {
+		entry, err := reader.Next()
+		if err != nil {
+			return err
+		}
+		if entry == nil || entry.Tag == 0 {
+			return fmt.Errorf("missing DWARF member %d of %s", idx, record)
+		}
+		if entry.Children || entry.Tag != dwarf.TagMember {
+			reader.SkipChildren()
+			continue
+		}
+		field := record.Field[idx]
+		if offset, ok := entry.Val(dwarf.AttrBitOffset).(int64); ok {
+			m.normalizeBitOffset(field, offset)
+		}
+		if field.BitSize > 0 && previous != nil {
+			m.restoreArray(record.Field[idx-1], previous, field.DataBitOffset)
+		}
+		previous = nil
+		if reference, ok := entry.Val(dwarf.AttrType).(dwarf.Offset); ok {
+			declared, err := m.readType(reference)
+			if err != nil {
+				return err
+			}
+			previous, _ = declared.(*dwarf.ArrayType)
+		}
+		idx++
+	}
+	return nil
+}
+
+// restoreArray recovers the declared bound unless the array would overlap
+// the bit-field, as a zero-length marker encoded with one element would.
+//
+// When the bit-field's byte offset is absent or points to the same storage
+// unit, Go's DWARF reader can zero the count on a copy of the array type.
+func (m *cFrontend) restoreArray(field *dwarf.StructField, declared *dwarf.ArrayType, bitOffset int64) {
+	if declared.Count > 0 && m.size(declared) <= bitOffset/8-field.ByteOffset {
+		field.Type = declared
+	}
+}
+
 // normalizeBitOffset converts the legacy offset from the high end of a
 // storage unit to the bit position from the start of the structure.
-func (m *cFrontend) normalizeBitOffset(owner dwarf.Offset, member int, offset int64, order binary.ByteOrder) error {
-	typ, err := m.data.Type(owner)
-	if err != nil {
-		return err
-	}
-	structure, ok := typ.(*dwarf.StructType)
-	if !ok || member >= len(structure.Field) {
-		return fmt.Errorf("invalid bit-field member %d at %#x", member, owner)
-	}
-	field := structure.Field[member]
-	if order == binary.LittleEndian {
+//
+// Only the raw entry distinguishes a zero offset from an absent one.
+func (m *cFrontend) normalizeBitOffset(field *dwarf.StructField, offset int64) {
+	if m.order == binary.LittleEndian {
 		size := field.ByteSize
 		if size == 0 {
 			size = field.Type.Size()
@@ -125,7 +179,6 @@ func (m *cFrontend) normalizeBitOffset(owner dwarf.Offset, member int, offset in
 	}
 	field.DataBitOffset = field.ByteOffset*8 + offset
 	field.ByteOffset, field.BitOffset = 0, 0
-	return nil
 }
 
 // addAtomic records the type an _Atomic qualifier applies to.
@@ -289,7 +342,7 @@ func (m *cFrontend) definition(name string) (*dwarf.StructType, error) {
 	}
 	var first *dwarf.StructType
 	for _, offset := range offsets {
-		typ, err := m.data.Type(offset)
+		typ, err := m.readType(offset)
 		if err != nil {
 			return nil, err
 		}
