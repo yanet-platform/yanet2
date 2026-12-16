@@ -55,16 +55,17 @@ const (
 	// rule counts its hits.
 	seedACL = `{"name":"acl0","fwtable_name_v4":"fw4","fwtable_name_v6":"fw6","rules":[
 		{"devices":[{"name":"vlan100"}],"sources4":["10.0.0.0/8"],"destinations4":["192.0.2.0/24"],
-		 "proto_ranges":[{"from":1536,"to":1791}],"dst_port_ranges":[{"from":443,"to":443}],
+		 "proto_ranges":[{"from":1536,"to":1791}],
+		 "src_port_ranges":[{"from":0,"to":65535}],"dst_port_ranges":[{"from":443,"to":443}],
 		 "actions":[{"kind":"ACTION_KIND_COUNT"},{"kind":"ACTION_KIND_PASS"}],"counter":"https"},
 		{"devices":[{"name":"vlan100"}],"sources4":["10.0.0.0/8"],"destinations4":["0.0.0.0/0"],
-		 "proto_ranges":[{"from":4352,"to":4607}],
+		 "src_port_ranges":[{"from":0,"to":65535}],"dst_port_ranges":[{"from":0,"to":65535}],"proto_ranges":[{"from":4352,"to":4607}],
 		 "actions":[{"kind":"ACTION_KIND_COUNT"},{"kind":"ACTION_KIND_DENY"}],"counter":"udp"},
 		{"devices":[{"name":"vlan100"}],"sources4":["172.16.0.0/12"],"destinations4":["0.0.0.0/0"],
-		 "proto_ranges":[{"from":0,"to":65535}],
+		 "src_port_ranges":[{"from":0,"to":65535}],"dst_port_ranges":[{"from":0,"to":65535}],"proto_ranges":[{"from":0,"to":65535}],
 		 "actions":[{"kind":"ACTION_KIND_COUNT"},{"kind":"ACTION_KIND_CREATE_STATE"},{"kind":"ACTION_KIND_PASS"}],"counter":"outbound"},
 		{"devices":[{"name":"vlan100"}],"sources4":["0.0.0.0/0"],"destinations4":["172.16.0.0/12"],
-		 "proto_ranges":[{"from":0,"to":65535}],
+		 "src_port_ranges":[{"from":0,"to":65535}],"dst_port_ranges":[{"from":0,"to":65535}],"proto_ranges":[{"from":0,"to":65535}],
 		 "actions":[{"kind":"ACTION_KIND_COUNT"},{"kind":"ACTION_KIND_CHECK_STATE"},{"kind":"ACTION_KIND_DENY"}],"counter":"inbound"},
 		{"devices":[{"name":"vlan100"}],
 		 "actions":[{"kind":"ACTION_KIND_COUNT"},{"kind":"ACTION_KIND_DENY"}],"counter":"default"}]}`
