@@ -346,7 +346,14 @@ func compileNet4(
 ) (*classify.Stage, error) {
 	nets := make([]classify.Net4Rule, len(rules))
 	for idx, rule := range rules {
-		nets[idx] = classify.Net4Rule{Prefixes: side(rule), Absent: !members[idx]}
+		prefixes := side(rule)
+		if members[idx] && len(prefixes) == 0 {
+			// A member rule leaving the side absent matches every
+			// address of it: the wildcard is spelled explicitly,
+			// since an empty network set matches nothing.
+			prefixes = []netip.Prefix{netip.PrefixFrom(netip.AddrFrom4([4]byte{}), 0)}
+		}
+		nets[idx] = classify.Net4Rule{Prefixes: prefixes, Absent: !members[idx]}
 	}
 	compiled, err := classify.CompileNet4(nets)
 	if err != nil {
@@ -371,7 +378,14 @@ func compileNet6(
 		if nets[idx].Absent {
 			continue
 		}
-		for _, prefix := range side(rule) {
+		prefixes := side(rule)
+		if len(prefixes) == 0 {
+			// A member rule leaving the side absent matches every
+			// address of it: the wildcard is spelled explicitly,
+			// since an empty network set matches nothing.
+			prefixes = []netip.Prefix{netip.MustParsePrefix("::/0")}
+		}
+		for _, prefix := range prefixes {
 			if !prefix.IsValid() || !prefix.Addr().Is6() {
 				return nil, fmt.Errorf("rule %d: %s is not an IPv6 prefix: %w", idx, prefix, classify.ErrInvalidRule)
 			}
