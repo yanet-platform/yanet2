@@ -370,7 +370,7 @@ func Test_Function_UpdateAndDelete_Concurrent(t *testing.T) {
 
 // Test_Function_Exhaustion_StatusesWithoutAgents verifies that a delete of an
 // absent name reports NotFound in a zone with no room left, while an update
-// or delete the zone has no room for reports ResourceExhausted.
+// the zone has no room for reports ResourceExhausted.
 //
 // Neither publishes anything nor reserves a service agent, and the function
 // published before keeps reading back.
@@ -407,14 +407,6 @@ func Test_Function_Exhaustion_StatusesWithoutAgents(t *testing.T) {
 			},
 			want: codes.ResourceExhausted,
 		},
-		{
-			name: "delete without room",
-			call: func() error {
-				_, err := service.Delete(t.Context(), &ynpb.DeleteFunctionRequest{Id: definition.Id})
-				return err
-			},
-			want: codes.ResourceExhausted,
-		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -427,6 +419,30 @@ func Test_Function_Exhaustion_StatusesWithoutAgents(t *testing.T) {
 			require.Empty(t, cmp.Diff(definition, got.GetFunction(), protocmp.Transform()))
 		})
 	}
+}
+
+// Test_Function_Exhaustion_DeleteWithoutRoomRemovesInPlace verifies that a
+// delete of a function no device runs takes it out of the published
+// generation even with no room left: nothing is built, the generation
+// stays published and the function is gone.
+func Test_Function_Exhaustion_DeleteWithoutRoomRemovesInPlace(t *testing.T) {
+	dataplane := newTopologyDataplane(t)
+	instance := dataplane.Instance()
+	service := builtin.NewFunction(instance, builtin.WithFunctionDelivery(dataplane.Deliver))
+	definition := functionDefinition("kept")
+	_, err := service.Update(t.Context(), &ynpb.UpdateFunctionRequest{Function: definition})
+	require.NoError(t, err)
+	published := instance.Cp.CpConfigGen.Get()
+	restore := nativetest.LeaveOnly(t, &instance.Cp.BlockAllocator)
+	defer restore()
+
+	_, err = service.Delete(t.Context(), &ynpb.DeleteFunctionRequest{Id: definition.Id})
+
+	require.NoError(t, err)
+	require.Same(t, published, instance.Cp.CpConfigGen.Get(), "no generation is built")
+	require.Empty(t, instance.Agents())
+	_, err = service.Get(t.Context(), &ynpb.GetFunctionRequest{Id: definition.Id})
+	require.Equal(t, codes.NotFound, status.Code(err))
 }
 
 // Test_Function_LiveTopology_PreservesForwarding verifies that service-created

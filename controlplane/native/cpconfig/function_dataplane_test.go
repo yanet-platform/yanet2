@@ -534,6 +534,29 @@ func Test_DeleteFunction_PinnedReplacementDeleteRecreate(t *testing.T) {
 	require.Len(t, handlePackets(t, memory, icmpPackets(t, 2)), 2)
 }
 
+// Test_DeleteFunction_CutKeepsTheRunningContexts verifies that deleting
+// a function no device runs takes it out of the published generation as
+// it is: no generation is built, the workers' contexts and the counter
+// values they hold stay, the function leaves the registry and its memory
+// goes back to the zone.
+func Test_DeleteFunction_CutKeepsTheRunningContexts(t *testing.T) {
+	memory := newIdleFunctionFixture(t)
+	published := memory.Instance().Cp.CpConfigGen.Get()
+	roots := registry.Slice(published.ConfigGenEctxs.Get(), published.ConfigGenEctxCount)
+	countAll(memory)
+	before := publishedCounterValues(memory)
+	free := shmalloc.FreeSize(&memory.Instance().Cp.BlockAllocator)
+
+	require.NoError(t, cpconfig.DeleteFunction(memory.Instance(), "idle", memory.deliver()))
+
+	require.Same(t, published, memory.Instance().Cp.CpConfigGen.Get(), "no generation is built")
+	require.Equal(t, roots, registry.Slice(published.ConfigGenEctxs.Get(), published.ConfigGenEctxCount), "the workers' contexts")
+	require.Equal(t, before, publishedCounterValues(memory), "the counter values")
+	require.Nil(t, registry.LookupFunction(&published.FunctionRegistry, "idle"))
+	require.Greater(t, shmalloc.FreeSize(&memory.Instance().Cp.BlockAllocator), free, "the function's memory is freed")
+	require.Len(t, handlePackets(t, memory, icmpPackets(t, 2)), 2)
+}
+
 // idleFunction returns a function no device runs, its one chain running
 // a module the generation does not publish.
 func idleFunction() cpconfig.FunctionConfig {
@@ -551,11 +574,22 @@ func newIdleFunctionFixture(t testing.TB) *publishedFixture {
 	return memory
 }
 
-// Test_DeleteFunction_ExhaustedZoneFreesCandidate verifies that exhaustion
-// releases the candidate and retains the published graph and its references.
+// Test_DeleteFunction_ExhaustedZoneFreesCandidate verifies that deleting
+// an unreached function takes nothing from the zone, and that exhaustion
+// releases the candidate and retains the published graph and its
+// references when a reader pins the generation and the delete builds.
 //
-// Failures cover the generation copy and both workers' contexts.
+// The pinned failures cover the generation copy and both workers'
+// contexts.
 func Test_DeleteFunction_ExhaustedZoneFreesCandidate(t *testing.T) {
+	deleteIdle := func(t *testing.T, memory *publishedFixture) error {
+		t.Helper()
+		instance := memory.Instance()
+		pinned, err := instance.Pin()
+		require.NoError(t, err)
+		defer pinned.Release()
+		return cpconfig.DeleteFunction(instance, "idle", memory.deliver())
+	}
 	t.Run("copy allocation failures", func(t *testing.T) {
 		for prefix := range 1 + 2*len(copiedRegistries) {
 			t.Run(fmt.Sprintf("first %d copy allocations", prefix), func(t *testing.T) {
@@ -564,15 +598,24 @@ func Test_DeleteFunction_ExhaustedZoneFreesCandidate(t *testing.T) {
 				restore := nativetest.LeaveOnly(t, &memory.Instance().Cp.BlockAllocator, requests[:prefix]...)
 				defer restore()
 				before := sharedState(memory)
-				err := cpconfig.DeleteFunction(memory.Instance(), "idle", memory.deliver())
+				err := deleteIdle(t, memory)
 				require.ErrorIs(t, err, shmalloc.ErrNoMemory)
 				requireLeftAsFound[*layout.CpModule](t, before, memory)
 			})
 		}
 	})
 	t.Run("worker context failures", func(t *testing.T) {
-		requireExhaustionLeavesAsFound(t, newIdleFunctionFixture, func(t *testing.T, memory *publishedFixture) error {
-			return cpconfig.DeleteFunction(memory.Instance(), "idle", memory.deliver())
-		}, prefixBudgets(nil, contextTails...), []string{"allocate worker roots", "worker 0", "worker 1"})
+		requireExhaustionLeavesAsFound(t, newIdleFunctionFixture, deleteIdle, prefixBudgets(nil, contextTails...), []string{"allocate worker roots", "worker 0", "worker 1"})
+	})
+	t.Run("unpinned", func(t *testing.T) {
+		memory := newIdleFunctionFixture(t)
+		instance := memory.Instance()
+		published := instance.Cp.CpConfigGen.Get()
+		t.Cleanup(nativetest.LeaveOnly(t, &instance.Cp.BlockAllocator))
+
+		require.NoError(t, cpconfig.DeleteFunction(instance, "idle", memory.deliver()))
+
+		require.Same(t, published, instance.Cp.CpConfigGen.Get(), "no generation is built")
+		require.Nil(t, registry.LookupFunction(&published.FunctionRegistry, "idle"))
 	})
 }
