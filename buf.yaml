@@ -41,6 +41,10 @@ breaking:
       - modules/pdump/controlplane/pdumppb/v1/pdump.proto
     PACKAGE_MESSAGE_NO_DELETE:
       - modules/pdump/controlplane/pdumppb/v1/pdump.proto
+      # FeedRIB replaces single-route updates with batches.
+      - operators/route/operatorpb/v1/route.proto
+    RPC_SAME_REQUEST_TYPE:
+      - operators/route/operatorpb/v1/route.proto
   ignore:
     # TODO: drop once the fossil removal reaches main; the deprecated
     # acl SyncConfig is deleted with its field slots reserved by number
