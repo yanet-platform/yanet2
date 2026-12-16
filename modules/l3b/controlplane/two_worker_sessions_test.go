@@ -150,6 +150,8 @@ func Test_L3B_TwoWorkerSessions(t *testing.T) {
 					t.Fatal("control pause before worker one ran")
 				})
 				require.ErrorIs(t, err, syscall.EPROTO)
+				require.ErrorContains(t, err, "worker 0 used 2 of 3")
+				require.ErrorContains(t, err, "worker 1 used 0 of 0")
 				require.NotErrorIs(t, err, nativetest.ErrRefused)
 				require.Equal(t, []uint64{1, 0}, cursors)
 				count, err := dataplane.PoolCount()
