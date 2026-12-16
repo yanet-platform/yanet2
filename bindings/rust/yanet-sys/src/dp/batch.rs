@@ -810,7 +810,7 @@ impl<'id> Packet<'id> {
         unsafe {
             let mbuf = (*raw).mbuf;
             let data_len = usize::from((*mbuf).data_len);
-            if !(*mbuf).next.is_null() || len > data_len || data_len - len < self.parsed_end() {
+            if (*mbuf).nb_segs > 1 || len > data_len || data_len - len < self.parsed_end() {
                 return Err(ResizeError);
             }
             (*mbuf).data_len -= len as u16;
