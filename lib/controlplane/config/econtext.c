@@ -501,38 +501,45 @@ chain_ectx_free(
 	struct cp_config *cp_config = ADDR_OF(&cp_config_gen->cp_config);
 	struct memory_context *memory_context = &cp_config->ectx_memory_context;
 
-	struct module_ectx **module_ptrs = ADDR_OF(&chain_ectx->module_ptrs);
-	if (module_ptrs != NULL) {
+	struct module_ectx **module_slots = chain_ectx_module_slots(chain_ectx);
+	if (module_slots != NULL) {
 		for (uint64_t idx = 0; idx < chain_ectx->length; ++idx) {
 			struct module_ectx *module_ectx =
-				ADDR_OF(module_ptrs + idx);
+				ADDR_OF(module_slots + idx);
 			if (module_ectx == NULL) {
 				continue;
 			}
 
 			module_ectx_free(cp_config_gen, module_ectx);
 		}
+		// The array exists for several modules only: a chain of one
+		// module keeps the module in the context itself.
+		if (chain_ectx->length > 1) {
+			memory_bfree(
+				memory_context,
+				module_slots,
+				sizeof(struct module_ectx *) *
+					chain_ectx->length
+			);
+		}
 	}
+
+	struct module_ectx **abs_modules = ADDR_OF(&chain_ectx->modules);
+	if (abs_modules != NULL) {
+		memory_bfree(
+			memory_context,
+			abs_modules,
+			sizeof(struct module_ectx *) * chain_ectx->length
+		);
+	}
+
 	struct counter_storage *counter_storage =
 		ADDR_OF(&chain_ectx->counter_storage);
 	if (counter_storage != NULL) {
 		counter_storage_free(counter_storage);
 	}
 
-	if (module_ptrs != NULL) {
-		memory_bfree(
-			memory_context,
-			module_ptrs,
-			sizeof(struct module_ectx *) * chain_ectx->length
-		);
-	}
-
-	memory_bfree(
-		memory_context,
-		chain_ectx,
-		sizeof(struct chain_ectx) +
-			sizeof(struct module_ectx *) * chain_ectx->length
-	);
+	memory_bfree(memory_context, chain_ectx, sizeof(struct chain_ectx));
 }
 
 static struct chain_ectx *
@@ -550,10 +557,9 @@ chain_ectx_create(
 	struct cp_config *cp_config = ADDR_OF(&cp_config_gen->cp_config);
 	struct memory_context *memory_context = &cp_config->ectx_memory_context;
 
-	uint64_t ectx_size = sizeof(struct chain_ectx) +
-			     sizeof(struct module_ectx *) * cp_chain->length;
-	struct chain_ectx *chain_ectx =
-		(struct chain_ectx *)memory_balloc(memory_context, ectx_size);
+	struct chain_ectx *chain_ectx = (struct chain_ectx *)memory_balloc(
+		memory_context, sizeof(struct chain_ectx)
+	);
 	if (chain_ectx == NULL) {
 		yanet_error_add(
 			err,
@@ -562,28 +568,51 @@ chain_ectx_create(
 		return NULL;
 	}
 
-	memset(chain_ectx, 0, ectx_size);
+	memset(chain_ectx, 0, sizeof(struct chain_ectx));
 	SET_OFFSET_OF(&chain_ectx->cp_chain, cp_chain);
 	chain_ectx->length = cp_chain->length;
 
-	struct module_ectx **module_ptrs = (struct module_ectx **)memory_balloc(
-		memory_context, sizeof(struct module_ectx *) * cp_chain->length
-	);
-	if (module_ptrs == NULL && cp_chain->length > 0) {
-		yanet_error_add(
-			err,
-			"failed to allocate memory for the module "
-			"addresses of chain '%s'",
-			cp_chain->name
-		);
-		goto error;
-	}
-	if (cp_chain->length > 0) {
+	// The pointer arrays exist for several modules only: a chain of one
+	// module keeps the module in the context itself.
+	if (cp_chain->length > 1) {
+		struct module_ectx **module_ptrs =
+			(struct module_ectx **)memory_balloc(
+				memory_context,
+				sizeof(struct module_ectx *) * cp_chain->length
+			);
+		if (module_ptrs == NULL) {
+			yanet_error_add(
+				err,
+				"failed to allocate memory for the modules "
+				"of chain '%s'",
+				cp_chain->name
+			);
+			goto error;
+		}
 		memset(module_ptrs,
 		       0,
 		       sizeof(struct module_ectx *) * cp_chain->length);
+		SET_OFFSET_OF(&chain_ectx->module_ptrs, module_ptrs);
+
+		struct module_ectx **abs_modules =
+			(struct module_ectx **)memory_balloc(
+				memory_context,
+				sizeof(struct module_ectx *) * cp_chain->length
+			);
+		if (abs_modules == NULL) {
+			yanet_error_add(
+				err,
+				"failed to allocate memory for the module "
+				"addresses of chain '%s'",
+				cp_chain->name
+			);
+			goto error;
+		}
+		memset(abs_modules,
+		       0,
+		       sizeof(struct module_ectx *) * cp_chain->length);
+		SET_OFFSET_OF(&chain_ectx->modules, abs_modules);
 	}
-	SET_OFFSET_OF(&chain_ectx->module_ptrs, module_ptrs);
 
 	struct cp_device *cp_device = ADDR_OF(&device_ectx->cp_device);
 	struct cp_pipeline *cp_pipeline = ADDR_OF(&pipeline_ectx->cp_pipeline);
@@ -682,7 +711,9 @@ chain_ectx_create(
 			goto error;
 		}
 
-		SET_OFFSET_OF(module_ptrs + idx, module_ectx);
+		SET_OFFSET_OF(
+			chain_ectx_module_slots(chain_ectx) + idx, module_ectx
+		);
 	}
 
 	return chain_ectx;
@@ -958,18 +989,38 @@ pipeline_ectx_free(
 	struct cp_config *cp_config = ADDR_OF(&cp_config_gen->cp_config);
 	struct memory_context *memory_context = &cp_config->ectx_memory_context;
 
-	struct function_ectx **function_ptrs =
-		ADDR_OF(&pipeline_ectx->function_ptrs);
-	if (function_ptrs != NULL) {
+	struct function_ectx **function_slots =
+		pipeline_ectx_function_slots(pipeline_ectx);
+	if (function_slots != NULL) {
 		for (uint64_t idx = 0; idx < pipeline_ectx->length; ++idx) {
 			struct function_ectx *function_ectx =
-				ADDR_OF(function_ptrs + idx);
+				ADDR_OF(function_slots + idx);
 			if (function_ectx == NULL) {
 				continue;
 			}
 
 			function_ectx_free(cp_config_gen, function_ectx);
 		}
+		// The array exists for several functions only: a pipeline of
+		// one function keeps the function in the context itself.
+		if (pipeline_ectx->length > 1) {
+			memory_bfree(
+				memory_context,
+				function_slots,
+				sizeof(struct function_ectx *) *
+					pipeline_ectx->length
+			);
+		}
+	}
+
+	struct function_ectx **abs_functions =
+		ADDR_OF(&pipeline_ectx->functions);
+	if (abs_functions != NULL) {
+		memory_bfree(
+			memory_context,
+			abs_functions,
+			sizeof(struct function_ectx *) * pipeline_ectx->length
+		);
 	}
 
 	struct counter_storage *counter_storage =
@@ -978,18 +1029,9 @@ pipeline_ectx_free(
 		counter_storage_free(counter_storage);
 	}
 
-	if (function_ptrs != NULL) {
-		memory_bfree(
-			memory_context,
-			function_ptrs,
-			sizeof(struct function_ectx *) * pipeline_ectx->length
-		);
-	}
-
-	size_t ectx_size =
-		sizeof(struct pipeline_ectx) +
-		sizeof(struct function_ectx *) * pipeline_ectx->length;
-	memory_bfree(memory_context, pipeline_ectx, ectx_size);
+	memory_bfree(
+		memory_context, pipeline_ectx, sizeof(struct pipeline_ectx)
+	);
 }
 
 static struct pipeline_ectx *
@@ -1005,11 +1047,8 @@ pipeline_ectx_create(
 	struct cp_config *cp_config = ADDR_OF(&cp_config_gen->cp_config);
 	struct memory_context *memory_context = &cp_config->ectx_memory_context;
 
-	size_t ectx_size = sizeof(struct pipeline_ectx) +
-			   sizeof(struct function_ectx *) * cp_pipeline->length;
-
 	struct pipeline_ectx *pipeline_ectx = (struct pipeline_ectx *)
-		memory_balloc(memory_context, ectx_size);
+		memory_balloc(memory_context, sizeof(struct pipeline_ectx));
 	if (pipeline_ectx == NULL) {
 		yanet_error_add(
 			err,
@@ -1018,30 +1057,53 @@ pipeline_ectx_create(
 		);
 		return NULL;
 	}
-	memset(pipeline_ectx, 0, ectx_size);
+	memset(pipeline_ectx, 0, sizeof(struct pipeline_ectx));
 	SET_OFFSET_OF(&pipeline_ectx->cp_pipeline, cp_pipeline);
 	pipeline_ectx->length = cp_pipeline->length;
 
-	struct function_ectx **function_ptrs =
-		(struct function_ectx **)memory_balloc(
-			memory_context,
-			sizeof(struct function_ectx *) * cp_pipeline->length
-		);
-	if (function_ptrs == NULL && cp_pipeline->length > 0) {
-		yanet_error_add(
-			err,
-			"failed to allocate memory for the function "
-			"addresses of pipeline '%s'",
-			cp_pipeline->name
-		);
-		goto error;
-	}
-	if (cp_pipeline->length > 0) {
+	// The pointer arrays exist for several functions only: a pipeline of
+	// one function keeps the function in the context itself.
+	if (cp_pipeline->length > 1) {
+		struct function_ectx **function_ptrs =
+			(struct function_ectx **)memory_balloc(
+				memory_context,
+				sizeof(struct function_ectx *) *
+					cp_pipeline->length
+			);
+		if (function_ptrs == NULL) {
+			yanet_error_add(
+				err,
+				"failed to allocate memory for the functions "
+				"of pipeline '%s'",
+				cp_pipeline->name
+			);
+			goto error;
+		}
 		memset(function_ptrs,
 		       0,
 		       sizeof(struct function_ectx *) * cp_pipeline->length);
+		SET_OFFSET_OF(&pipeline_ectx->function_ptrs, function_ptrs);
+
+		struct function_ectx **abs_functions =
+			(struct function_ectx **)memory_balloc(
+				memory_context,
+				sizeof(struct function_ectx *) *
+					cp_pipeline->length
+			);
+		if (abs_functions == NULL) {
+			yanet_error_add(
+				err,
+				"failed to allocate memory for the function "
+				"addresses of pipeline '%s'",
+				cp_pipeline->name
+			);
+			goto error;
+		}
+		memset(abs_functions,
+		       0,
+		       sizeof(struct function_ectx *) * cp_pipeline->length);
+		SET_OFFSET_OF(&pipeline_ectx->functions, abs_functions);
 	}
-	SET_OFFSET_OF(&pipeline_ectx->function_ptrs, function_ptrs);
 
 	struct cp_device *cp_device = ADDR_OF(&device_ectx->cp_device);
 
@@ -1117,7 +1179,10 @@ pipeline_ectx_create(
 			goto error;
 		}
 
-		SET_OFFSET_OF(function_ptrs + idx, function_ectx);
+		SET_OFFSET_OF(
+			pipeline_ectx_function_slots(pipeline_ectx) + idx,
+			function_ectx
+		);
 	}
 
 	return pipeline_ectx;
@@ -1845,9 +1910,9 @@ link_chain_ectx(
 	struct chain_ectx *chain_ectx,
 	yanet_error **err
 ) {
-	struct module_ectx **module_ptrs = ADDR_OF(&chain_ectx->module_ptrs);
+	struct module_ectx **module_slots = chain_ectx_module_slots(chain_ectx);
 	for (uint64_t idx = 0; idx < chain_ectx->length; ++idx) {
-		struct module_ectx *module_ectx = ADDR_OF(module_ptrs + idx);
+		struct module_ectx *module_ectx = ADDR_OF(module_slots + idx);
 		if (module_ectx == NULL) {
 			continue;
 		}
@@ -1920,11 +1985,11 @@ link_pipeline_ectx(
 	struct pipeline_ectx *pipeline_ectx,
 	yanet_error **err
 ) {
-	struct function_ectx **function_ptrs =
-		ADDR_OF(&pipeline_ectx->function_ptrs);
+	struct function_ectx **function_slots =
+		pipeline_ectx_function_slots(pipeline_ectx);
 	for (uint64_t idx = 0; idx < pipeline_ectx->length; ++idx) {
 		struct function_ectx *function_ectx =
-			ADDR_OF(function_ptrs + idx);
+			ADDR_OF(function_slots + idx);
 		if (function_ectx == NULL) {
 			continue;
 		}

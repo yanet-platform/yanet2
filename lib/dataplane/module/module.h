@@ -83,7 +83,12 @@
 // them.
 // 65: a device entry context reaches its six counters from one handle,
 // the first of the row they stand in, where it kept one handle each.
-#define YANET_MODULE_ABI_VERSION 65
+// 66: a chain context of one module and a pipeline context of one
+// function keep that module and that function in the context itself,
+// where every chain and every pipeline ended in an array of absolute
+// addresses, and what the control plane keeps follows what the worker
+// reads.
+#define YANET_MODULE_ABI_VERSION 66
 
 // Symbol name a module .so exports carrying its compiled-against
 // YANET_MODULE_ABI_VERSION, as a uint32_t global.

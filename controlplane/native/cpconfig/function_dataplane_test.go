@@ -117,20 +117,105 @@ func Test_UpdateFunctions_DataplaneRunsGoFunction(t *testing.T) {
 	require.Equal(t, uint64(2), counterTotal(t, memory, "reschedule", chainTags...), "the chain's storage keeps its values")
 }
 
+// Test_UpdateFunctions_KeepsASingleModuleInline verifies that a chain of
+// one module keeps the module in its context and takes no pointer
+// arrays, and that a chain of several modules takes them.
+//
+// A worker walks the modules by index through either, so the slots name
+// the modules in their order both ways, and the link pass reaches a
+// module kept in its chain: one that names devices gets their entries.
+func Test_UpdateFunctions_KeepsASingleModuleInline(t *testing.T) {
+	memory := newRichFixture(t)
+	input := deviceContext(t, memory, "port0").InputPipelines.Get()
+	pipeline := registry.EntryPipelines(input)[0].Get()
+	function := registry.PipelineFunctions(pipeline)[0].Get()
+	chains := map[string]*layout.ChainEctx{}
+	slots := registry.FunctionChains(function)
+	for idx := range slots {
+		chain := slots[idx].Get()
+		chains[shm.String(chain.CpChain.Get().Name[:])] = chain
+	}
+	moduleNames := func(chain *layout.ChainEctx) []string {
+		var names []string
+		slots := registry.ChainModules(chain)
+		for idx := range slots {
+			module := slots[idx].Get().CpModule.Get()
+			names = append(names, shm.String(module.Name[:]))
+		}
+		return names
+	}
+
+	light, heavy := chains["light"], chains["heavy"]
+	require.NotNil(t, light)
+	require.NotNil(t, heavy)
+
+	require.Equal(t, uint64(1), light.Length)
+	require.Nil(t, light.ModulePtrs.Get(), "a chain of one module takes no pointer array")
+	require.Nil(t, light.Modules.Get(), "a chain of one module takes no array of addresses")
+	require.Same(t, &light.Module, &registry.ChainModules(light)[0], "the single slot stands in for the array")
+	require.Equal(t, []string{"a"}, moduleNames(light))
+
+	require.Equal(t, uint64(2), heavy.Length)
+	require.Nil(t, heavy.Module.Get(), "a chain of several modules keeps none in its context")
+	require.NotNil(t, heavy.ModulePtrs.Get())
+	require.NotNil(t, heavy.Modules.Get())
+	require.Same(t, heavy.ModulePtrs.Get(), &registry.ChainModules(heavy)[0])
+	require.Equal(t, []string{"a", "linked"}, moduleNames(heavy))
+
+	// The module that names devices runs behind a function of one chain,
+	// which the second pipeline of the entry runs.
+	require.NoError(t, updateFunctions(t, memory, cpconfig.FunctionConfig{
+		Name:   "alone",
+		Chains: []cpconfig.FunctionChainConfig{chainOf("alone_chain", 1, "linked")},
+	}))
+	require.NoError(t, updatePipelines(t, memory, cpconfig.PipelineConfig{Name: "dummy", Functions: []string{"alone"}}))
+	var alone *layout.ModuleEctx
+	pipelines := registry.EntryPipelines(deviceContext(t, memory, "port0").InputPipelines.Get())
+	for idx := range pipelines {
+		pipeline := pipelines[idx].Get()
+		if shm.String(pipeline.CpPipeline.Get().Name[:]) != "dummy" {
+			continue
+		}
+		function := registry.PipelineFunctions(pipeline)[0].Get()
+		chain := registry.FunctionChains(function)[0].Get()
+		alone = registry.ChainModules(chain)[0].Get()
+	}
+	require.NotNil(t, alone)
+	require.Equal(t, "linked", shm.String(alone.CpModule.Get().Name[:]))
+	require.Equal(t, uint64(3), alone.DeviceTargetCount, "the devices named, port1 and virt")
+	targets := unsafe.Slice(alone.DeviceTargets.Get(), alone.DeviceTargetCount)
+	require.Same(t, deviceContext(t, memory, "port1").InputPipelines.Get(), targets[1].InputEntry.Get())
+	require.Same(t, deviceContext(t, memory, "virt").OutputPipelines.Get(), targets[2].OutputEntry.Get())
+}
+
 // Test_UpdateFunctions_RefusesMissingModule verifies that a function whose
 // chain runs an unpublished module is refused by the contexts' build,
 // publishing nothing and taking nothing.
+//
+// The chain is refused as the only module and behind a published one, so
+// the free of its context returns a context that took pointer arrays and
+// one that kept its module in itself.
 func Test_UpdateFunctions_RefusesMissingModule(t *testing.T) {
-	memory := newPublishedFixture(t)
-	before := sharedState(memory)
+	for _, tc := range []struct {
+		name    string
+		modules []string
+	}{
+		{"the only module", []string{"absent"}},
+		{"behind a published module", []string{"a", "absent"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			memory := newPublishedFixture(t)
+			before := sharedState(memory)
 
-	err := updateFunctions(t, memory, cpconfig.FunctionConfig{
-		Name:   "drop",
-		Chains: []cpconfig.FunctionChainConfig{chainOf("drop_chain", 1, "absent")},
-	})
+			err := updateFunctions(t, memory, cpconfig.FunctionConfig{
+				Name:   "drop",
+				Chains: []cpconfig.FunctionChainConfig{chainOf("drop_chain", 1, tc.modules...)},
+			})
 
-	require.ErrorIs(t, err, cpconfig.ErrMissingModule)
-	requireLeftAsFound[*layout.CpModule](t, before, memory)
+			require.ErrorIs(t, err, cpconfig.ErrMissingModule)
+			requireLeftAsFound[*layout.CpModule](t, before, memory)
+		})
+	}
 }
 
 // Test_UpdateFunctions_RefusesWeightSumPastBound verifies that a function

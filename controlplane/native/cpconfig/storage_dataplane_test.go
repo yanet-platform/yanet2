@@ -170,8 +170,7 @@ func Test_SpawnStorage_ActiveCountersShareTheirLine(t *testing.T) {
 					)
 					pipelines++
 
-					listed := registry.Slice(pipeline.FunctionPtrs.Get(), pipeline.Length)
-					for function := range registry.Pointees(listed) {
+					for function := range registry.Pointees(registry.PipelineFunctions(pipeline)) {
 						requireOneLine(
 							t,
 							"a function",
@@ -183,8 +182,7 @@ func Test_SpawnStorage_ActiveCountersShareTheirLine(t *testing.T) {
 						functions++
 
 						for chain := range registry.Pointees(registry.FunctionChains(function)) {
-							linked := registry.Slice(chain.ModulePtrs.Get(), chain.Length)
-							for module := range registry.Pointees(linked) {
+							for module := range registry.Pointees(registry.ChainModules(chain)) {
 								requireOneLine(
 									t,
 									"a module",

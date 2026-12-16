@@ -3,6 +3,17 @@
 Manual steps required when upgrading an existing deployment. The packaging
 does not perform these automatically.
 
+## A chain of one module and a pipeline of one function keep it in their context
+
+The module ABI version goes from 65 to 66, so the dataplane, the control
+plane and the plugins are upgraded and restarted together, as the section
+on the ready magic below describes. The layout counter stays at `0x0014`.
+
+The worker reads such a chain within one cache line and such a pipeline
+within two. The same pipelines run as before, and the names and the values
+of the counters do not change, so nothing in a configuration, a query or
+a dashboard has to move.
+
 ## A device entry reaches its counters from one handle
 
 The module ABI version goes from 64 to 65, so the dataplane, the control

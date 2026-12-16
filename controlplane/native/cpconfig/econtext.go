@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"iter"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/internal/registry"
 	"github.com/yanet-platform/yanet2/controlplane/native/internal/teardown"
@@ -369,7 +368,7 @@ func (m *build) pipeline(
 	pipeline *layout.CpPipeline,
 ) (_ *layout.PipelineEctx, err error) {
 	context := &m.cp.EctxMemoryContext
-	built := newNode[layout.PipelineEctx](context, shm.PtrSize*uintptr(pipeline.Length))
+	built := newNode[layout.PipelineEctx](context, 0)
 	if built == nil {
 		return nil, fmt.Errorf("allocate context of pipeline %q: %w", path.Pipeline, errZoneMemory)
 	}
@@ -380,12 +379,19 @@ func (m *build) pipeline(
 	}()
 	built.CpPipeline.Set(pipeline)
 	built.Length = pipeline.Length
-	functions, ok := allocArray[shm.Ptr[layout.FunctionEctx]](context, pipeline.Length, zeroed)
-	if !ok {
-		return nil, fmt.Errorf("allocate functions of pipeline %q: %w", path.Pipeline, errZoneMemory)
-	}
-	if len(functions) > 0 {
+	// The pointer arrays exist for several functions only: a pipeline of
+	// one function keeps the function in its context itself.
+	if pipeline.Length > 1 {
+		functions, ok := allocArray[shm.Ptr[layout.FunctionEctx]](context, pipeline.Length, zeroed)
+		if !ok {
+			return nil, fmt.Errorf("allocate functions of pipeline %q: %w", path.Pipeline, errZoneMemory)
+		}
 		built.FunctionPtrs.Set(&functions[0])
+		absolute, ok := allocArray[shm.Local](context, pipeline.Length, zeroed)
+		if !ok {
+			return nil, fmt.Errorf("allocate function addresses of pipeline %q: %w", path.Pipeline, errZoneMemory)
+		}
+		built.Functions.Set(&absolute[0])
 	}
 	tags := pipelineTags(path.Device, path.Pipeline)
 	if err := m.storageFor(&built.CounterStorage, tags, &pipeline.CounterRegistry); err != nil {
@@ -402,7 +408,7 @@ func (m *build) pipeline(
 		if err != nil {
 			return nil, err
 		}
-		functions[idx].Set(context)
+		registry.PipelineFunctions(built)[idx].Set(context)
 	}
 	return built, nil
 }
@@ -485,7 +491,7 @@ func (m *build) function(
 func (m *build) chain(device *layout.DeviceEctx, path pathNames, chain *layout.CpChain) (_ *layout.ChainEctx, err error) {
 	path.Chain = shm.String(chain.Name[:])
 	context := &m.cp.EctxMemoryContext
-	built := newNode[layout.ChainEctx](context, shm.PtrSize*uintptr(chain.Length))
+	built := newNode[layout.ChainEctx](context, 0)
 	if built == nil {
 		return nil, fmt.Errorf("allocate context of chain %q: %w", path.Chain, errZoneMemory)
 	}
@@ -496,12 +502,19 @@ func (m *build) chain(device *layout.DeviceEctx, path pathNames, chain *layout.C
 	}()
 	built.CpChain.Set(chain)
 	built.Length = chain.Length
-	modules, ok := allocArray[shm.Ptr[layout.ModuleEctx]](context, chain.Length, zeroed)
-	if !ok {
-		return nil, fmt.Errorf("allocate modules of chain %q: %w", path.Chain, errZoneMemory)
-	}
-	if len(modules) > 0 {
+	// The pointer arrays exist for several modules only: a chain of one
+	// module keeps the module in its context itself.
+	if chain.Length > 1 {
+		modules, ok := allocArray[shm.Ptr[layout.ModuleEctx]](context, chain.Length, zeroed)
+		if !ok {
+			return nil, fmt.Errorf("allocate modules of chain %q: %w", path.Chain, errZoneMemory)
+		}
 		built.ModulePtrs.Set(&modules[0])
+		absolute, ok := allocArray[shm.Local](context, chain.Length, zeroed)
+		if !ok {
+			return nil, fmt.Errorf("allocate module addresses of chain %q: %w", path.Chain, errZoneMemory)
+		}
+		built.Modules.Set(&absolute[0])
 	}
 	tags := chainTags(path.Device, path.Pipeline, path.Function, path.Chain)
 	if err := m.storageFor(&built.CounterStorage, tags, &chain.CounterRegistry); err != nil {
@@ -521,7 +534,7 @@ func (m *build) chain(device *layout.DeviceEctx, path pathNames, chain *layout.C
 		if err != nil {
 			return nil, err
 		}
-		modules[idx].Set(context)
+		registry.ChainModules(built)[idx].Set(context)
 	}
 	return built, nil
 }
@@ -648,7 +661,7 @@ func (m *build) objectLinks(built *layout.ModuleEctx, modulePath tagSet, module 
 // It runs once every device context exists.
 func (m *build) linkEntry(devices []shm.Ptr[layout.DeviceEctx], device *layout.DeviceEctx, entry *layout.DeviceEntryEctx) error {
 	for pipeline := range registry.Pointees(registry.EntryPipelines(entry)) {
-		for function := range pointees(pipeline.FunctionPtrs.Get(), pipeline.Length) {
+		for function := range registry.Pointees(registry.PipelineFunctions(pipeline)) {
 			if err := m.linkFunction(devices, device, function); err != nil {
 				return err
 			}
@@ -664,19 +677,13 @@ func (m *build) linkEntry(devices []shm.Ptr[layout.DeviceEctx], device *layout.D
 // nests more than two iterators and their loop bodies stay off the heap.
 func (m *build) linkFunction(devices []shm.Ptr[layout.DeviceEctx], device *layout.DeviceEctx, function *layout.FunctionEctx) error {
 	for chain := range registry.Pointees(registry.FunctionChains(function)) {
-		for module := range pointees(chain.ModulePtrs.Get(), chain.Length) {
+		for module := range registry.Pointees(registry.ChainModules(chain)) {
 			if err := m.linkModule(devices, device, module); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
-}
-
-// pointees yields what a pointer array of that length points to,
-// skipping nil pointers.
-func pointees[T any](first *shm.Ptr[T], count uint64) iter.Seq[*T] {
-	return registry.Pointees(registry.Slice(first, count))
 }
 
 // linkModule resolves a module context's targets: the entries of each

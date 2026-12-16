@@ -92,15 +92,18 @@ func FreeDeviceEntryContext(cp *layout.CpConfig, entry *layout.DeviceEntryEctx) 
 
 // FreePipelineContext frees a pipeline's context and its functions, as
 // pipeline_ectx_free does.
+//
+// A pipeline of one function keeps the function in its context and has no
+// pointer arrays, so the arrays go back only when they exist.
 func FreePipelineContext(cp *layout.CpConfig, pipeline *layout.PipelineEctx) {
 	context := &cp.EctxMemoryContext
-	functions := registry.Slice(pipeline.FunctionPtrs.Get(), pipeline.Length)
-	for function := range registry.Pointees(functions) {
+	for function := range registry.Pointees(registry.PipelineFunctions(pipeline)) {
 		FreeFunctionContext(cp, function)
 	}
 	FreeCounterStorage(pipeline.CounterStorage.Get())
-	shmalloc.FreeArray(context, functions)
-	shmalloc.FreeNode(context, pipeline, shm.PtrSize*uintptr(pipeline.Length))
+	shmalloc.FreeArray(context, registry.Slice(pipeline.FunctionPtrs.Get(), pipeline.Length))
+	shmalloc.FreeArray(context, registry.Slice(pipeline.Functions.Get(), pipeline.Length))
+	shmalloc.FreeNode(context, pipeline, 0)
 }
 
 // FreeFunctionContext frees a function's context and its chains, as
@@ -121,15 +124,18 @@ func FreeFunctionContext(cp *layout.CpConfig, function *layout.FunctionEctx) {
 
 // FreeChainContext frees a chain's context and its modules, as
 // chain_ectx_free does.
+//
+// A chain of one module keeps the module in its context and has no pointer
+// arrays, so the arrays go back only when they exist.
 func FreeChainContext(cp *layout.CpConfig, chain *layout.ChainEctx) {
 	context := &cp.EctxMemoryContext
-	modules := registry.Slice(chain.ModulePtrs.Get(), chain.Length)
-	for module := range registry.Pointees(modules) {
+	for module := range registry.Pointees(registry.ChainModules(chain)) {
 		FreeModuleContext(cp, module)
 	}
 	FreeCounterStorage(chain.CounterStorage.Get())
-	shmalloc.FreeArray(context, modules)
-	shmalloc.FreeNode(context, chain, shm.PtrSize*uintptr(chain.Length))
+	shmalloc.FreeArray(context, registry.Slice(chain.ModulePtrs.Get(), chain.Length))
+	shmalloc.FreeArray(context, registry.Slice(chain.Modules.Get(), chain.Length))
+	shmalloc.FreeNode(context, chain, 0)
 }
 
 // FreeModuleContext frees a module's context, as module_ectx_free does.

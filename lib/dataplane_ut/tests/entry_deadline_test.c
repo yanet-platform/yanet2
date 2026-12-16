@@ -305,9 +305,9 @@ run_entry_deadline_test(struct dataplane_ut *ut) {
 	struct device_entry_ectx *input = device->abs_input_pipelines;
 	struct device_entry_ectx *output = device->abs_output_pipelines;
 	struct module_ectx *probe = input->abs_pipelines[0]
-					    ->functions[0]
+					    ->abs_functions[0]
 					    ->abs_chains[0]
-					    ->modules[0];
+					    ->abs_modules[0];
 
 	TEST_ASSERT(input->deadline_ns == 0, "the input entry is unarmed");
 	TEST_ASSERT(output->deadline_ns == 0, "the output entry is unarmed");

@@ -57,16 +57,30 @@ _Static_assert(
 	"struct object_ectx size changed, bump YANET_MODULE_ABI_VERSION"
 );
 _Static_assert(
-	sizeof(struct pipeline_ectx) == 96,
+	sizeof(struct pipeline_ectx) == 128,
 	"struct pipeline_ectx size changed, bump YANET_MODULE_ABI_VERSION"
+);
+// What the worker reads of a pipeline ends within two cache lines; what
+// follows is the control plane's.
+_Static_assert(
+	offsetof(struct pipeline_ectx, cp_pipeline) <=
+		2 * YANET_CACHE_LINE_SIZE,
+	"the worker's part of struct pipeline_ectx grew past two cache lines"
 );
 _Static_assert(
 	sizeof(struct function_ectx) == 104,
 	"struct function_ectx size changed, bump YANET_MODULE_ABI_VERSION"
 );
 _Static_assert(
-	sizeof(struct chain_ectx) == 80,
+	sizeof(struct chain_ectx) == 112,
 	"struct chain_ectx size changed, bump YANET_MODULE_ABI_VERSION"
+);
+// What the worker reads of a chain of one module ends within one cache
+// line.
+_Static_assert(
+	offsetof(struct chain_ectx, abs_modules) <= YANET_CACHE_LINE_SIZE,
+	"the only module of struct chain_ectx no longer ends within one cache "
+	"line"
 );
 _Static_assert(
 	sizeof(struct device_entry_ectx) == 152,

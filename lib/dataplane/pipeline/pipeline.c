@@ -73,14 +73,24 @@ chain_ectx_process(
 		return;
 	}
 
-	for (uint64_t idx = 0; idx < chain_ectx->length; ++idx) {
-		if (idx > 0) {
-			packet_front_switch(packet_front);
-		}
-
+	// A chain of one module runs it from the context itself, on the line
+	// the counters and the inbox of the chain take.
+	if (chain_ectx->length == 1) {
 		module_ectx_process(
-			dp_worker, chain_ectx->modules[idx], packet_front
+			dp_worker, chain_ectx->abs_module, packet_front
 		);
+	} else {
+		for (uint64_t idx = 0; idx < chain_ectx->length; ++idx) {
+			if (idx > 0) {
+				packet_front_switch(packet_front);
+			}
+
+			module_ectx_process(
+				dp_worker,
+				chain_ectx->abs_modules[idx],
+				packet_front
+			);
+		}
 	}
 
 	// A finished drop list is terminal: splice it straight into the
@@ -238,10 +248,18 @@ pipeline_ectx_process(
 		packet_front_output_bytes(packet_front)
 	);
 
-	for (uint64_t idx = 0; idx < pipeline_ectx->length; ++idx) {
+	if (pipeline_ectx->length == 1) {
 		function_ectx_process(
-			dp_worker, pipeline_ectx->functions[idx], packet_front
+			dp_worker, pipeline_ectx->abs_function, packet_front
 		);
+	} else {
+		for (uint64_t idx = 0; idx < pipeline_ectx->length; ++idx) {
+			function_ectx_process(
+				dp_worker,
+				pipeline_ectx->abs_functions[idx],
+				packet_front
+			);
+		}
 	}
 
 	counter_add_packets_bytes(

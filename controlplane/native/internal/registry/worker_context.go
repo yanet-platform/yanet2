@@ -52,3 +52,21 @@ func FunctionChains(function *layout.FunctionEctx) []shm.Ptr[layout.ChainEctx] {
 	}
 	return Slice(function.ChainPtrs.Get(), function.ChainCount)
 }
+
+// PipelineFunctions returns the slots of a pipeline's functions, as
+// EntryPipelines returns the pipelines of a device entry.
+func PipelineFunctions(pipeline *layout.PipelineEctx) []shm.Ptr[layout.FunctionEctx] {
+	if pipeline.Length == 1 {
+		return Slice(&pipeline.Function, 1)
+	}
+	return Slice(pipeline.FunctionPtrs.Get(), pipeline.Length)
+}
+
+// ChainModules returns the slots of a chain's modules, as EntryPipelines
+// returns the pipelines of a device entry.
+func ChainModules(chain *layout.ChainEctx) []shm.Ptr[layout.ModuleEctx] {
+	if chain.Length == 1 {
+		return Slice(&chain.Module, 1)
+	}
+	return Slice(chain.ModulePtrs.Get(), chain.Length)
+}

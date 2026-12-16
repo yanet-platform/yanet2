@@ -179,12 +179,15 @@ func newWeightedFixture(t testing.TB) *publishedFixture {
 }
 
 // newSplitFixture returns a one-worker dataplane whose device port0 takes
-// input through two pipelines and whose function runs two chains.
+// input through two pipelines, the first running two functions, whose
+// first function runs two chains and whose first chain runs two modules.
 //
-// port0 takes input through drop at weight 2 and dummy at weight 1, and
-// the function drop runs chain heavy (a) at weight 3 and chain light (a)
-// at weight 1. Both parents hash their packets over two children, so
-// their contexts carry pointer arrays. The agent "owner" published them.
+// port0 takes input through drop at weight 2 and dummy at weight 1; drop
+// runs the functions drop and late; drop runs chain heavy (a, then b) at
+// weight 3 and chain light (a) at weight 1, and late runs chain late (a).
+// The entry, the pipeline, the function and the chain heavy each have two
+// children, so their contexts carry pointer arrays. The agent "owner"
+// published them.
 func newSplitFixture(t testing.TB) *publishedFixture {
 	t.Helper()
 	memory := newFixture(t, nativetest.Config{
@@ -192,16 +195,22 @@ func newSplitFixture(t testing.TB) *publishedFixture {
 		Modules:     []string{"blackhole"},
 		DeviceTypes: []string{"plain"},
 	})
-	require.NoError(t, updateModules(t, memory, newBlackhole(t, memory, "a")))
+	require.NoError(t, updateModules(t, memory,
+		newBlackhole(t, memory, "a"),
+		newBlackhole(t, memory, "b"),
+	))
 	require.NoError(t, updateFunctions(t, memory, cpconfig.FunctionConfig{
 		Name: "drop",
 		Chains: []cpconfig.FunctionChainConfig{
-			chainOf("heavy", 3, "a"),
+			chainOf("heavy", 3, "a", "b"),
 			chainOf("light", 1, "a"),
 		},
+	}, cpconfig.FunctionConfig{
+		Name:   "late",
+		Chains: []cpconfig.FunctionChainConfig{chainOf("late", 1, "a")},
 	}))
 	require.NoError(t, updatePipelines(t, memory,
-		cpconfig.PipelineConfig{Name: "drop", Functions: []string{"drop"}},
+		cpconfig.PipelineConfig{Name: "drop", Functions: []string{"drop", "late"}},
 		cpconfig.PipelineConfig{Name: "dummy"},
 	))
 	port0, err := cpconfig.NewPlainDevice(memory.owner, cpconfig.DeviceConfig{
