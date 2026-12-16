@@ -248,55 +248,92 @@ Run from the root of a full checkout: the guest reads `l3b-five-reals`
 files from the mounted tree. In addition to the five-real prerequisites
 above, the guest needs `bird`, `birdc` and Python 3.12+. Keep
 `YANET_QEMU_IMAGE` set to the image prepared above, or leave it unset for
-`tests/functional/yanet-test.qcow2`. Use a fresh session. If `l3b-ha` is
-already in use, replace only the `--session` value throughout this drill.
+`tests/functional/yanet-test.qcow2`. Choose a fresh session name. Keep the
+scenario name `l3b-ha` even if you change the session name.
 
 ```bash
 export YANET_VM_READY_TIMEOUT=300s
-just lab --session l3b-ha scenario run l3b-ha
-just lab --session l3b-ha shell
+session=l3b-ha
+just lab --session "$session" scenario run l3b-ha &&
+  just lab --session "$session" shell
 ```
 
 Two guest BIRD instances exchange the three host prefixes over eBGP on a
 control veth. The `client` namespace imports them with the YANET next hop
-on `kni0`. There is no client default or static VIP route. The scenario
-exercises listener faults, withdraws both families, then restores them.
-In the guest, run the dashboard in the background to keep sending traffic:
+on `kni0`. There is no client default or static VIP route. The automated
+scenario simulates listener faults, withdraws the IPv4 and IPv6 VIP routes,
+then restores them. It writes `traffic.log` in the guest.
+
+In the manual drill, **you** withdraw and announce the routes. Listener
+faults do not change the administrative state, selector weights, or recorded
+health results. Those results expire after one hour. This drill does not
+test Monalive, operator reconciliation, quorum, lease expiry, or automatic
+announcement.
+
+Run one block at a time in the guest. Stop if a command fails.
+Each log watch lasts at most 60 seconds. Press Ctrl+C once **all three
+VIPs** meet the stated condition. The background monitor keeps sending
+requests. If the watch times out, stop the drill and follow the recovery
+instructions below.
+
+**Observe listener faults.** Wait for each VIP's cumulative counts to show
+`Connection refused`, `timed out`, and `HTTP-500`. The HTTP socket timeout
+is one second. `./real.sh start N` clears the fault on real `N` and starts
+any missing listeners.
 
 ```bash
-cd /tmp/yanet/l3b-ha
-./show.sh & dashboard=$!
-./real.sh stop 1
-./real.sh delay 3 2000
-./real.sh error 4 500
-./real.sh restore-all
-./show.sh up
-./export.sh withdraw
-./show.sh down
-./export.sh announce
-./show.sh up
-kill "$dashboard"
-bash smoke.sh
+cd /tmp/yanet/l3b-ha || exit 1
+./show.sh >manual.log 2>&1 & dashboard=$!
+./real.sh stop 1 &&
+  ./real.sh delay 3 2000 &&
+  ./real.sh error 4 500 &&
+  timeout 60s tail -f manual.log
 ```
 
-Wait for each check to pass before continuing. `down` checks that all three
-VIP routes disappear and requests fail with `Network is unreachable`.
-`up` checks the BIRD routes and sends a fresh HTTP request to each VIP.
-If interrupted, run `./real.sh restore-all` and `./export.sh announce`
-in the guest and stop the dashboard if it is still running.
+**Restore listeners and check the baseline.** `up` checks the BIRD peer
+and client kernel routes (`dev kni0`, `proto bird`).
+Each VIP must return a fresh HTTP 200 response with the expected body.
 
-`start N` clears a fault and starts missing listeners. Counts are cumulative
-per VIP, with a one-second HTTP socket timeout. `traffic.log` records the
-latest automated drill. Recovery time runs from observed kernel route loss
-to the first sample with a restored route and new successful response.
-Inspect `ip -n client route` and `ip -n client -6 route` in the guest.
-The host session directory contains `last-report.json` for the scenario run.
-Exit the guest and run `just lab --session l3b-ha down` to stop this VM.
+```bash
+./real.sh restore-all && ./show.sh up
+```
 
-Export is manual. Listener faults do not change admin state, selector weights
-or the one-hour demo health observations. Restore listeners before refreshing
-health with the demo helper above for each VS. Operator reconciliation,
-Monalive, quorum, lease expiry and automatic announcement are pending.
+**Withdraw the routes.** `down` checks that the routes disappear and
+requests fail with `Network is unreachable`. Before announcing again,
+wait for the background monitor to log `peer=False kernel=-` for each VIP.
+
+```bash
+./export.sh withdraw && ./show.sh down && timeout 60s tail -f manual.log
+```
+
+**Announce the routes.** Wait for an `HTTP recovery observed` line for
+each VIP. Recovery time starts when the monitor first detects a missing
+kernel route. It ends at the first sample with a restored route and a new
+successful HTTP response. This includes time spent waiting to announce.
+
+```bash
+./export.sh announce && ./show.sh up && timeout 60s tail -n +1 -f manual.log
+```
+
+**Recover after a timeout or interruption.** Check the monitor with
+`kill -0 "$dashboard"` and inspect `manual.log`. The separate `show.sh up`
+and `show.sh down` checks report `convergence failed` after about 45 seconds.
+Inspect `ip -n client route` and `ip -n client -6 route`.
+Run `./real.sh restore-all`. If health results expired, refresh them for
+each VS with the demo helper above. Run `./export.sh announce && ./show.sh up`
+to verify recovery. Save the log and stop any surviving monitor before
+restarting at **Observe listener faults**.
+
+Stop the monitor with `kill "$dashboard"`. Save any guest logs you need
+before stopping the VM. Rerunning `bash smoke.sh` overwrites `traffic.log`.
+Exit the guest shell. From the same host shell at the checkout root,
+locate the original scenario report and stop the session:
+
+```bash
+root_hash=$(printf '%s' "$(pwd -P)" | sha256sum | cut -c1-12)
+cat "/tmp/yanet2-lab-$(id -u)/$root_hash/$session/last-report.json"
+just lab --session "$session" down
+```
 
 ## Operator baseline
 
