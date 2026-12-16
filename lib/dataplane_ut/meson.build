@@ -35,3 +35,8 @@ lib_dataplane_ut_dep = declare_dependency(
   include_directories: yanet_rootdir,
   dependencies: dependencies,
 )
+
+lib_dataplane_ut_timed_dep = declare_dependency(
+  dependencies: [lib_dataplane_ut_dep],
+  link_args: ['-Wl,--wrap=clock_gettime'],
+)

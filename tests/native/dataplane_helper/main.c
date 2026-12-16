@@ -90,18 +90,17 @@ pause_pair(const struct timespec *deadline) {
 	channel->report.value = 1;
 	publish(&channel->reply_sequence, sequence);
 	sequence++;
-	while (__atomic_load_n(&channel->request_sequence, __ATOMIC_SEQ_CST) !=
-	       sequence) {
-		if (syscall(SYS_futex,
-			    &channel->request_sequence,
-			    FUTEX_WAIT_BITSET,
-			    sequence - 1,
-			    deadline,
-			    NULL,
-			    FUTEX_BITSET_MATCH_ANY) < 0 &&
-		    errno != EAGAIN && errno != EINTR) {
-			return errno;
-		}
+	// Only the client can end the pause. Check the deadline afterward
+	// so a late resume is detected even if it arrived before the wait.
+	await(&channel->request_sequence, sequence);
+	struct timespec now;
+	if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+		return errno;
+	}
+	if (now.tv_sec > deadline->tv_sec ||
+	    (now.tv_sec == deadline->tv_sec && now.tv_nsec >= deadline->tv_nsec
+	    )) {
+		return ETIMEDOUT;
 	}
 	return channel->request.op == dataplane_helper_op_resume_pair ? 0
 								      : EPROTO;
@@ -562,7 +561,8 @@ run(const struct dataplane_helper_request *req,
 		}
 		// A stuck handler cannot safely be cancelled inside a round.
 		// Bound the entire helper operation as well as the gate waits.
-		if (status == 0) {
+		bool parsed_both = status == 0;
+		if (parsed_both) {
 			alarm(10);
 			status = dataplane_ut_run_pair(
 				ut,
@@ -570,25 +570,21 @@ run(const struct dataplane_helper_request *req,
 				lanes,
 				req->flags ? pause_pair : NULL
 			);
-			// Even on timeout the intermediate reply belongs to the
-			// client until it resumes. The watchdog bounds a lost
-			// peer.
-			if (report->value) {
-				await(&channel->request_sequence, sequence);
-				report->value = 0;
-			}
+			report->value = 0;
 			alarm(0);
 		}
 		for (unsigned idx = 0; idx < 2; idx++) {
 			struct dataplane_ut_lane *lane = &lanes[idx];
-			// Setup failure or a cancelled start can leave input
-			// intact.
-			free_list(lane->input);
+			// Only dispatched inputs can still need client
+			// reclamation.
+			bool dispatched = parsed_both && !lane->input.first;
 			reports[idx] = (struct dataplane_helper_report){
+				.status = dispatched ? 0 : -ECANCELED,
 				.value = lane->reads,
 				.output = (uint64_t)lane->result.output.first,
 				.drop = (uint64_t)lane->result.drop.first,
 			};
+			free_list(lane->input);
 		}
 		return status;
 	}

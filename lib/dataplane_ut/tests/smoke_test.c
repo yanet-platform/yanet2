@@ -330,8 +330,10 @@ run_caller_storage_test(void) {
 // the whole list without advancing the worker.
 static int
 run_rx_admission_test(
-	struct dataplane_ut *ut, const uint64_t *iterations, bool timed
+	struct dataplane_ut *ut, struct dp_worker **workers, bool timed
 ) {
+	struct dp_worker *first = ADDR_OF(&workers[0]);
+	const uint64_t *iterations = first->iterations;
 	uint64_t before = *iterations;
 	struct packet_list input;
 	packet_list_init(&input);
@@ -356,7 +358,36 @@ run_rx_admission_test(
 		struct packet *packet = mbuf_to_packet(mbuf);
 		*packet = (struct packet){.mbuf = mbuf};
 		packets[idx] = packet;
-		packet_list_add(&input, packet);
+	}
+	if (timed) {
+		struct dp_worker *second = ADDR_OF(&workers[1]);
+		uint64_t second_before = *second->iterations;
+		const uint64_t script[] = {1, 42};
+		struct dataplane_ut_lane lanes[2] = {
+			{.script = script, .gate = 1},
+			{.script = script, .gate = 1},
+		};
+		for (size_t idx = 0; idx < 2; ++idx) {
+			packet_list_init(&lanes[idx].input);
+			packet_list_add(&lanes[idx].input, packets[idx]);
+		}
+		int rc = dataplane_ut_run_pair(ut, 0, lanes, NULL);
+		TEST_ASSERT_EQUAL(rc, -EINVAL, "paired RX accepted a chain");
+		TEST_ASSERT_EQUAL(*iterations, before, "worker zero advanced");
+		TEST_ASSERT_EQUAL(
+			*second->iterations,
+			second_before,
+			"worker one advanced"
+		);
+		for (size_t idx = 0; idx < 2; ++idx) {
+			TEST_ASSERT(
+				lanes[idx].input.first == packets[idx],
+				"paired refusal consumed input"
+			);
+		}
+	}
+	for (size_t idx = 0; idx < sizeof(verdicts); ++idx) {
+		packet_list_add(&input, packets[idx]);
 	}
 	size_t accepted = dataplane_ut_parse(&input, NULL);
 	TEST_ASSERT_EQUAL(accepted, 0, "accepted a chain without verdicts");
@@ -444,7 +475,9 @@ main(void) {
 	dataplane_ut_free(ut);
 
 	{
-		struct dataplane_ut *ut = dataplane_ut_new(&cfg);
+		struct dataplane_ut_config pair_cfg = cfg;
+		pair_cfg.worker_count = 2;
+		struct dataplane_ut *ut = dataplane_ut_new(&pair_cfg);
 		TEST_ASSERT_NOT_NULL(ut, "dataplane_ut_new returned NULL");
 		shm = dataplane_ut_shm(ut);
 		TEST_ASSERT_NOT_NULL(shm, "dataplane_ut_shm returned NULL");
@@ -471,11 +504,11 @@ main(void) {
 		uint64_t iterations = *dp_worker->iterations;
 
 		TEST_ASSERT_SUCCESS(
-			run_rx_admission_test(ut, dp_worker->iterations, false),
+			run_rx_admission_test(ut, workers, false),
 			"RX admission failed"
 		);
 		TEST_ASSERT_SUCCESS(
-			run_rx_admission_test(ut, dp_worker->iterations, true),
+			run_rx_admission_test(ut, workers, true),
 			"timed RX admission failed"
 		);
 

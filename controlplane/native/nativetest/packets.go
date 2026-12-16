@@ -540,10 +540,9 @@ func (m *Dataplane) PausedRoundPair(device uint16, frames [2][]byte, samples [2]
 	return m.timedRoundPair(device, frames, samples, [2]uint32{gate, 0}, paused)
 }
 
-func (m *Dataplane) timedRoundPair(device uint16, frames [2][]byte, samples [2][]uint64, gate [2]uint32, paused func()) ([2]*RoundResult, error) {
+func (m *Dataplane) timedRoundPair(device uint16, frames [2][]byte, samples [2][]uint64, gate [2]uint32, paused func()) (results [2]*RoundResult, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	var results [2]*RoundResult
 	if err := m.requestError(); err != nil {
 		return results, err
 	}
@@ -583,53 +582,56 @@ func (m *Dataplane) timedRoundPair(device uint16, frames [2][]byte, samples [2][
 	if paused != nil {
 		request.Flags = 1
 	}
-	report, runErr := m.exchangeLocked("paired round", request)
-	if runErr == nil && paused != nil {
-		if report.Value != 1 {
-			runErr = fmt.Errorf("missing pair pause: %w", syscall.EPROTO)
-		} else {
-			report, runErr = m.resumePairLocked(paused)
+	report, err := m.exchangeLocked("paired round", request)
+	completed := false
+	defer func() {
+		if m.failure.Load() != nil {
+			return
 		}
-	}
-	if m.failure.Load() != nil {
-		return results, runErr
-	}
-	var lost []*helperproto.Packet
-	if runErr == nil {
+		if errors.Is(err, syscall.EPROTO) {
+			err = fmt.Errorf(
+				"%w: boot clock reads: worker 0 used %d of %d, worker 1 used %d of %d",
+				err, reports[0].Value, len(samples[0]), reports[1].Value, len(samples[1]),
+			)
+		}
+		var lost []*helperproto.Packet
 		for idx, lane := range reports {
+			if lane.Status != 0 || (err != nil && !m.reclaimLostPackets) {
+				continue
+			}
 			lane.Outstanding = report.Outstanding
 			result, missing := m.resultLocked(lane, true, packets[idx:idx+1], m.reclaimLostPackets)
 			results[idx] = result
 			lost = append(lost, missing...)
 		}
-	}
-	if len(lost) != 0 {
-		err = m.freeLocked(lost)
-	}
-	released, releaseErr := m.exchangeLocked("release pair", helperproto.Request{Op: uint64(helperproto.OpRelease)})
-	if err := errors.Join(runErr, err, releaseErr); err != nil {
-		return [2]*RoundResult{}, err
-	}
-	for _, result := range results {
-		result.OutstandingMbufs = released.Outstanding
-	}
-	return results, nil
-}
-
-// A failed assertion in the callback must not strand the worker or its packets.
-func (m *Dataplane) resumePairLocked(paused func()) (report helperproto.Report, err error) {
-	completed := false
-	defer func() {
-		report, err = m.exchangeLocked("resume pair", helperproto.Request{Op: uint64(helperproto.OpResumePair)})
-		if !completed {
-			if _, releaseErr := m.exchangeLocked("release pair", helperproto.Request{Op: uint64(helperproto.OpRelease)}); releaseErr != nil {
-				m.record(releaseErr)
+		if len(lost) != 0 {
+			err = errors.Join(err, m.freeLocked(lost))
+		}
+		released, releaseErr := m.exchangeLocked("release pair", helperproto.Request{Op: uint64(helperproto.OpRelease)})
+		if err = errors.Join(err, releaseErr); err != nil {
+			results = [2]*RoundResult{}
+			if !completed {
+				m.record(err)
 			}
+			return
+		}
+		for _, result := range results {
+			result.OutstandingMbufs = released.Outstanding
 		}
 	}()
-	paused()
+	if err == nil && paused != nil {
+		if report.Value != 1 {
+			err = fmt.Errorf("missing pair pause: %w", syscall.EPROTO)
+		} else {
+			// Resume before cleanup even if the callback panics or exits.
+			defer func() {
+				report, err = m.exchangeLocked("resume pair", helperproto.Request{Op: uint64(helperproto.OpResumePair)})
+			}()
+			paused()
+		}
+	}
 	completed = true
-	return
+	return results, err
 }
 
 // ParseFrames reports whether the dataplane parser accepts each contiguous

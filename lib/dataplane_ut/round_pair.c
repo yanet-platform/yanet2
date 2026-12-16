@@ -7,6 +7,8 @@
 
 #include "dataplane_ut.inc.h"
 #include "lib/dataplane/config/zone.h"
+#include "lib/dataplane/packet/data.h"
+#include "lib/dataplane/worker/rx_service.h"
 
 struct round_pair {
 	struct dataplane_ut *ut;
@@ -112,6 +114,7 @@ dataplane_ut_run_pair(
 	for (unsigned idx = 0; idx < 2; idx++) {
 		const struct dataplane_ut_lane *lane = &lanes[idx];
 		if (!lane->input.first || lane->input.first->next ||
+		    !worker_rx_admits(packet_to_mbuf(lane->input.first)) ||
 		    !lane->script || lane->gate > lane->script[0]) {
 			return -EINVAL;
 		}

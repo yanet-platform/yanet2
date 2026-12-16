@@ -129,6 +129,29 @@ func Test_Dataplane_Round_DropsThroughPublishedBlackhole(t *testing.T) {
 	require.Equal(t, [][]byte{frame, frame}, result.Drop)
 }
 
+// Test_Dataplane_PairedGateMiss verifies that when worker zero drops without
+// a pipeline, cleanup does not reclaim the unstarted worker's input twice.
+func Test_Dataplane_PairedGateMiss(t *testing.T) {
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{Workers: 2, ReclaimLostPackets: true})
+	frame := udpFrame(t)
+	_, err := dataplane.TimedRoundPair(0, [2][]byte{frame, {1}}, [2][]uint64{{1}}, [2]uint32{1, 0})
+	require.ErrorIs(t, err, nativetest.ErrRefused)
+	require.ErrorIs(t, err, syscall.EINVAL)
+
+	_, err = dataplane.PausedRoundPair(
+		0, [2][]byte{frame, frame}, [2][]uint64{{1}, {2, 3}}, 1,
+		func() { t.Fatal("paused without reaching the gate") },
+	)
+	require.ErrorIs(t, err, syscall.EPROTO)
+	require.ErrorContains(t, err, "worker 0 used 0 of 1")
+	require.ErrorContains(t, err, "worker 1 used 0 of 2")
+
+	result, err := dataplane.Round(1, 0, frame)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{frame}, result.Drop)
+	require.Zero(t, result.OutstandingMbufs)
+}
+
 // The pool element includes the mbuf and is rounded to eight bytes.
 const rxPayload = (int(helperproto.MbufSize)+7)&^7 - int(unsafe.Sizeof(helperproto.RteMbuf{})) - int(helperproto.MbufHeadroom)
 
