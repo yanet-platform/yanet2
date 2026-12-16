@@ -59,37 +59,74 @@ func UpdatePipelines(instance *zone.Instance, pipelines []PipelineConfig, option
 	})
 }
 
-// DeletePipeline publishes a generation without the named pipeline, as
-// cp_config_delete_pipeline does.
+// DeletePipeline removes the named pipeline from the published
+// generation, as cp_config_delete_pipeline does.
 //
-// It returns once every worker runs the generation, with no timeout, as C
-// does. A name its field cannot hold whole is refused before the instance
-// is touched, and a name the published generation does not hold before
-// the copy, so a zone with no room left still reports it as not found. A
-// pipeline a device still runs fails the contexts' build, and nothing is
-// published then.
+// A pipeline no device runs has no execution context, so the workers'
+// contexts stay as they are: with no reader pinning the generation, the
+// pipeline leaves the registry in place and no generation is built. A
+// pinning reader keeps the generation it holds whole, so the delete then
+// publishes one without the pipeline and returns once every worker runs
+// it. A name its field cannot hold whole is refused before the instance
+// is touched, and a name the published generation does not hold, or one
+// a device still runs, before anything is built or removed.
 func DeletePipeline(instance *zone.Instance, name string, options ...UpdateOption) error {
 	if err := checkNames("pipeline", nameField{"name", name, len(layout.CpPipeline{}.Name)}); err != nil {
 		return err
+	}
+	// The same removal serves the copy a publication builds and the
+	// published generation a cut empties.
+	remove := func(gen *layout.CpConfigGen) error {
+		key := registry.FieldKey(name, len(layout.CpPipeline{}.Name))
+		if !registry.Replace(
+			&gen.PipelineRegistry.Registry, pipelineHash, registry.HashName(key),
+			registry.PipelineMatch(key), nil, teardown.FreePipelineItem,
+		) {
+			return fmt.Errorf("failed to delete pipeline %q from registry", name)
+		}
+		return nil
 	}
 	return publish(instance, options, change{
 		Check: func(old *layout.CpConfigGen) error {
 			if registry.LookupPipeline(&old.PipelineRegistry, name) == nil {
 				return fmt.Errorf("pipeline %q: %w", name, ErrNotFound)
 			}
-			return nil
-		},
-		Put: func(m *build) error {
-			key := registry.FieldKey(name, len(layout.CpPipeline{}.Name))
-			if !registry.Replace(
-				&m.gen.PipelineRegistry.Registry, pipelineHash, registry.HashName(key),
-				registry.PipelineMatch(key), nil, teardown.FreePipelineItem,
-			) {
-				return fmt.Errorf("failed to delete pipeline %q from registry", name)
+			if device, ran := deviceRunningPipeline(old, name); ran {
+				return fmt.Errorf("device %q: %w: %s", device, ErrMissingPipeline, name)
 			}
 			return nil
 		},
+		Put: func(m *build) error { return remove(m.gen) },
+		Cut: remove,
 	})
+}
+
+// deviceRunningPipeline returns the name of the first device of the
+// generation with an entry that runs the named pipeline, and reports
+// whether any does.
+//
+// It is the delete's side of the rule the contexts' build applies: a
+// pipeline gets an execution context exactly while an entry of a device
+// of the generation runs it, as every device of the generation builds
+// one. The names compare as the entry's field keeps them, as the entry's
+// context looks the pipeline up. The report is separate from the name,
+// as a device's name may be empty.
+func deviceRunningPipeline(gen *layout.CpConfigGen, name string) (device string, ran bool) {
+	key := registry.FieldKey(name, len(layout.CpPipeline{}.Name))
+	for _, item := range registry.Items(&gen.DeviceRegistry.EntityRegistry.Registry) {
+		d := registry.Container[layout.CpDevice](item, 0)
+		for _, entry := range []*layout.CpDeviceEntry{d.InputPipelines.Get(), d.OutputPipelines.Get()} {
+			if entry == nil {
+				continue
+			}
+			for _, named := range entry.Pipelines(int(entry.PipelineCount)) {
+				if shm.Equal(named.Name[:], key) {
+					return shm.String(d.Name[:]), true
+				}
+			}
+		}
+	}
+	return "", false
 }
 
 // checkPipeline refuses a pipeline whose names its fields cannot hold

@@ -288,9 +288,11 @@ func publish(instance *zone.Instance, options []UpdateOption, update change) err
 // lock, which is held from the observation on: a generation holding only
 // its publication's pin has no reader, and none can take one before the
 // lock is released, into a generation without what the cut took out. A
-// pin dropped meanwhile only makes the observation late. A cut allocates
-// and frees nothing, so the lock is held for it alone. The caller holds
-// the configuration lock.
+// pin dropped meanwhile only makes the observation late. A cut of an
+// object allocates and frees nothing; a cut of a function or a pipeline
+// frees the one its registry's reference was the last, through the
+// allocator that storage lives on, so the lock is held for the removal
+// and its frees alone. The caller holds the configuration lock.
 func unpinned(cp *layout.CpConfig, gen *layout.CpConfigGen, cut func(*layout.CpConfigGen) error) (bool, error) {
 	shm.LockSpin(&cp.GenLock.Locked)
 	defer shm.UnlockSpin(&cp.GenLock.Locked)

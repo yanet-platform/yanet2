@@ -439,6 +439,29 @@ func Test_DeletePipeline_PinnedReplacementDeleteRecreate(t *testing.T) {
 	require.Len(t, handlePackets(t, memory, icmpPackets(t, 2)), 2)
 }
 
+// Test_DeletePipeline_CutKeepsTheRunningContexts verifies that deleting
+// a pipeline no device runs takes it out of the published generation as
+// it is: no generation is built, the workers' contexts and the counter
+// values they hold stay, the pipeline leaves the registry and its memory
+// goes back to the zone.
+func Test_DeletePipeline_CutKeepsTheRunningContexts(t *testing.T) {
+	memory := newIdlePipelineFixture(t)
+	published := memory.Instance().Cp.CpConfigGen.Get()
+	roots := registry.Slice(published.ConfigGenEctxs.Get(), published.ConfigGenEctxCount)
+	countAll(memory)
+	before := publishedCounterValues(memory)
+	free := shmalloc.FreeSize(&memory.Instance().Cp.BlockAllocator)
+
+	require.NoError(t, cpconfig.DeletePipeline(memory.Instance(), "idle", memory.deliver()))
+
+	require.Same(t, published, memory.Instance().Cp.CpConfigGen.Get(), "no generation is built")
+	require.Equal(t, roots, registry.Slice(published.ConfigGenEctxs.Get(), published.ConfigGenEctxCount), "the workers' contexts")
+	require.Equal(t, before, publishedCounterValues(memory), "the counter values")
+	require.Nil(t, registry.LookupPipeline(&published.PipelineRegistry, "idle"))
+	require.Greater(t, shmalloc.FreeSize(&memory.Instance().Cp.BlockAllocator), free, "the pipeline's memory is freed")
+	require.Len(t, handlePackets(t, memory, icmpPackets(t, 2)), 2)
+}
+
 // idlePipeline returns a pipeline no device runs, its first function one
 // the generation does not publish.
 func idlePipeline() cpconfig.PipelineConfig {
@@ -453,11 +476,22 @@ func newIdlePipelineFixture(t testing.TB) *publishedFixture {
 	return memory
 }
 
-// Test_DeletePipeline_ExhaustedZoneFreesCandidate verifies that exhaustion
-// releases the candidate and retains the published graph and its references.
+// Test_DeletePipeline_ExhaustedZoneFreesCandidate verifies that deleting
+// an unreached pipeline takes nothing from the zone, and that exhaustion
+// releases the candidate and retains the published graph and its
+// references when a reader pins the generation and the delete builds.
 //
-// Failures cover the generation copy and both workers' contexts.
+// The pinned failures cover the generation copy and both workers'
+// contexts.
 func Test_DeletePipeline_ExhaustedZoneFreesCandidate(t *testing.T) {
+	deleteIdle := func(t *testing.T, memory *publishedFixture) error {
+		t.Helper()
+		instance := memory.Instance()
+		pinned, err := instance.Pin()
+		require.NoError(t, err)
+		defer pinned.Release()
+		return cpconfig.DeletePipeline(instance, "idle", memory.deliver())
+	}
 	t.Run("copy allocation failures", func(t *testing.T) {
 		for prefix := range 1 + 2*len(copiedRegistries) {
 			t.Run(fmt.Sprintf("first %d copy allocations", prefix), func(t *testing.T) {
@@ -466,15 +500,24 @@ func Test_DeletePipeline_ExhaustedZoneFreesCandidate(t *testing.T) {
 				restore := nativetest.LeaveOnly(t, &memory.Instance().Cp.BlockAllocator, requests[:prefix]...)
 				defer restore()
 				before := sharedState(memory)
-				err := cpconfig.DeletePipeline(memory.Instance(), "idle", memory.deliver())
+				err := deleteIdle(t, memory)
 				require.ErrorIs(t, err, shmalloc.ErrNoMemory)
 				requireLeftAsFound[*layout.CpModule](t, before, memory)
 			})
 		}
 	})
 	t.Run("worker context failures", func(t *testing.T) {
-		requireExhaustionLeavesAsFound(t, newIdlePipelineFixture, func(t *testing.T, memory *publishedFixture) error {
-			return cpconfig.DeletePipeline(memory.Instance(), "idle", memory.deliver())
-		}, prefixBudgets(nil, contextTails...), []string{"allocate worker roots", "worker 0", "worker 1"})
+		requireExhaustionLeavesAsFound(t, newIdlePipelineFixture, deleteIdle, prefixBudgets(nil, contextTails...), []string{"allocate worker roots", "worker 0", "worker 1"})
+	})
+	t.Run("unpinned", func(t *testing.T) {
+		memory := newIdlePipelineFixture(t)
+		instance := memory.Instance()
+		published := instance.Cp.CpConfigGen.Get()
+		t.Cleanup(nativetest.LeaveOnly(t, &instance.Cp.BlockAllocator))
+
+		require.NoError(t, cpconfig.DeletePipeline(instance, "idle", memory.deliver()))
+
+		require.Same(t, published, instance.Cp.CpConfigGen.Get(), "no generation is built")
+		require.Nil(t, registry.LookupPipeline(&published.PipelineRegistry, "idle"))
 	})
 }

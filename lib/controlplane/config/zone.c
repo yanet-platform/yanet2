@@ -11,6 +11,7 @@
 #include "lib/controlplane/config/econtext.h"
 
 #include "cp_device.h"
+#include "cp_function.h"
 #include "cp_module.h"
 #include "cp_object.h"
 #include "cp_pipeline.h"
@@ -314,6 +315,114 @@ cp_config_gen_install(
 	spinlock_unlock(&cp_config->agent_lock);
 
 	return 0;
+}
+
+/*
+ * What the execution contexts of a generation reach: an entry of a device
+ * of the generation runs a pipeline, the pipeline runs a function and the
+ * function's chains run modules. A delete of an entity nothing reaches
+ * removes it from the published generation itself, so the walks below
+ * refuse what the contexts' build refuses. The names compare as their
+ * fields keep them, as the contexts resolve the names they run.
+ */
+
+// The name of the first device of the generation with an entry that runs
+// the pipeline of the name, or NULL.
+static const char *
+config_gen_device_running_pipeline(
+	struct cp_config_gen *config_gen, const char *pipeline_name
+) {
+	char key[CP_PIPELINE_NAME_LEN];
+	strtcpy(key, pipeline_name, sizeof(key));
+
+	uint64_t device_count =
+		cp_device_registry_capacity(&config_gen->device_registry);
+	for (uint64_t device_idx = 0; device_idx < device_count; ++device_idx) {
+		struct cp_device *device =
+			cp_config_gen_get_device(config_gen, device_idx);
+		if (device == NULL) {
+			continue;
+		}
+		struct cp_device_entry *entries[] = {
+			ADDR_OF(&device->input_pipelines),
+			ADDR_OF(&device->output_pipelines)
+		};
+		for (size_t entry_idx = 0; entry_idx < 2; ++entry_idx) {
+			struct cp_device_entry *entry = entries[entry_idx];
+			if (entry == NULL) {
+				continue;
+			}
+			for (uint64_t pipeline_idx = 0;
+			     pipeline_idx < entry->pipeline_count;
+			     ++pipeline_idx) {
+				if (!strncmp(
+					    entry->pipelines[pipeline_idx].name,
+					    key,
+					    CP_PIPELINE_NAME_LEN
+				    )) {
+					return device->name;
+				}
+			}
+		}
+	}
+	return NULL;
+}
+
+// The name of the first pipeline of the generation that a device runs and
+// that runs the function of the name, or NULL.
+static const char *
+config_gen_pipeline_running_function(
+	struct cp_config_gen *config_gen, const char *function_name
+) {
+	char key[CP_FUNCTION_NAME_LEN];
+	strtcpy(key, function_name, sizeof(key));
+
+	uint64_t device_count =
+		cp_device_registry_capacity(&config_gen->device_registry);
+	for (uint64_t device_idx = 0; device_idx < device_count; ++device_idx) {
+		struct cp_device *device =
+			cp_config_gen_get_device(config_gen, device_idx);
+		if (device == NULL) {
+			continue;
+		}
+		struct cp_device_entry *entries[] = {
+			ADDR_OF(&device->input_pipelines),
+			ADDR_OF(&device->output_pipelines)
+		};
+		for (size_t entry_idx = 0; entry_idx < 2; ++entry_idx) {
+			struct cp_device_entry *entry = entries[entry_idx];
+			if (entry == NULL) {
+				continue;
+			}
+			for (uint64_t pipeline_idx = 0;
+			     pipeline_idx < entry->pipeline_count;
+			     ++pipeline_idx) {
+				struct cp_pipeline *pipeline =
+					cp_config_gen_lookup_pipeline(
+						config_gen,
+						entry->pipelines[pipeline_idx]
+							.name
+					);
+				if (pipeline == NULL) {
+					continue;
+				}
+				for (uint64_t function_idx = 0;
+				     function_idx < pipeline->length;
+				     ++function_idx) {
+					if (!strncmp(
+						    pipeline->functions
+							    [function_idx]
+								    .name,
+						    key,
+						    CP_FUNCTION_NAME_LEN
+					    )) {
+						return pipeline->name;
+					}
+				}
+			}
+		}
+	}
+	return NULL;
 }
 
 int
@@ -723,6 +832,57 @@ cp_config_delete_function(
 		goto error_unlock;
 	}
 
+	const char *pipeline_name =
+		config_gen_pipeline_running_function(old_config_gen, name);
+	if (pipeline_name != NULL) {
+		yanet_error_add_kind(
+			err,
+			YANET_ERROR_FAILED_PRECONDITION,
+			"function '%s' not found for pipeline '%s'",
+			name,
+			pipeline_name
+		);
+		goto error_unlock;
+	}
+
+	// A function no device runs — no entry of a device runs a pipeline
+	// of the generation that runs it — has no execution context, so the
+	// workers run nothing its delete changes. While no reader pins the
+	// published generation its registry alone loses the function, and
+	// nothing is built: the registry's reference was the function's and
+	// its chains' last, and the pipelines that still name it hold names
+	// alone.
+	//
+	// A reader names the generation and takes its pin under the
+	// publication lock, which is held from the observation on: a
+	// generation holding only its publication's pin has no reader, and
+	// none takes one before the lock is released, into a generation
+	// without the function. The count is read acquiring, as a reader
+	// drops its pin releasing: the one pin left orders every walk a
+	// reader finished before the removal.
+	spinlock_lock(&cp_config->gen_lock);
+	if (__atomic_load_n(&old_config_gen->refcnt, __ATOMIC_ACQUIRE) == 1) {
+		if (cp_function_registry_delete(
+			    &old_config_gen->function_registry, name
+		    )) {
+			spinlock_unlock(&cp_config->gen_lock);
+			yanet_error_add(
+				err, "failed to delete function from registry"
+			);
+			goto error_unlock;
+		}
+		spinlock_unlock(&cp_config->gen_lock);
+
+		// Every completed hold of the configuration lock sweeps.
+		spinlock_lock(&cp_config->agent_lock);
+		cp_config_reclaim_unused_agents_locked(cp_config);
+		spinlock_unlock(&cp_config->agent_lock);
+		cp_config_unlock(cp_config);
+
+		return 0;
+	}
+	spinlock_unlock(&cp_config->gen_lock);
+
 	struct cp_config_gen *new_config_gen =
 		cp_config_gen_new_from(cp_config, old_config_gen, err);
 	if (new_config_gen == NULL) {
@@ -885,6 +1045,54 @@ cp_config_delete_pipeline(
 		);
 		goto error_unlock;
 	}
+
+	const char *device_name =
+		config_gen_device_running_pipeline(old_config_gen, name);
+	if (device_name != NULL) {
+		yanet_error_add_kind(
+			err,
+			YANET_ERROR_FAILED_PRECONDITION,
+			"pipeline '%s' not found in device entry '%s'",
+			name,
+			device_name
+		);
+		goto error_unlock;
+	}
+
+	// A pipeline no device runs has no execution context, so the workers
+	// run nothing its delete changes. While no reader pins the published
+	// generation its registry alone loses the pipeline, and nothing is
+	// built. The removal frees the pipeline whose last reference goes,
+	// which is the published registry's while no reader pins the
+	// generation.
+	//
+	// A reader names the generation and takes its pin under the
+	// publication lock, which is held from the observation on: a
+	// generation holding only its publication's pin has no reader, and
+	// none takes one before the lock is released, into a generation
+	// without the pipeline. The count is read acquiring, as a reader
+	// drops its pin releasing: the one pin left orders every walk a
+	// reader finished before the removal.
+	spinlock_lock(&cp_config->gen_lock);
+	if (__atomic_load_n(&old_config_gen->refcnt, __ATOMIC_ACQUIRE) == 1) {
+		if (cp_pipeline_registry_delete(
+			    &old_config_gen->pipeline_registry, name
+		    )) {
+			spinlock_unlock(&cp_config->gen_lock);
+			yanet_error_add(err, "failed to delete pipeline");
+			goto error_unlock;
+		}
+		spinlock_unlock(&cp_config->gen_lock);
+
+		// Every completed hold of the configuration lock sweeps.
+		spinlock_lock(&cp_config->agent_lock);
+		cp_config_reclaim_unused_agents_locked(cp_config);
+		spinlock_unlock(&cp_config->agent_lock);
+		cp_config_unlock(cp_config);
+
+		return 0;
+	}
+	spinlock_unlock(&cp_config->gen_lock);
 
 	struct cp_config_gen *new_config_gen =
 		cp_config_gen_new_from(cp_config, old_config_gen, err);

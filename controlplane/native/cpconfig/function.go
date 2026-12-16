@@ -80,37 +80,81 @@ func UpdateFunctions(instance *zone.Instance, functions []FunctionConfig, option
 	})
 }
 
-// DeleteFunction publishes a generation without the named function, as
-// cp_config_delete_function does.
+// DeleteFunction removes the named function from the published
+// generation, as cp_config_delete_function does.
 //
-// It returns once every worker runs the generation, with no timeout, as C
-// does. A name its field cannot hold whole is refused before the instance
-// is touched, and a name the published generation does not hold before
-// the copy, so a zone with no room left still reports it as not found. A
-// function a device still runs fails the contexts' build, and nothing is
-// published then.
+// A function no device runs — no entry of a device runs a pipeline of
+// the generation that runs it — has no execution context, so the
+// workers' contexts stay as they are: with no reader pinning the
+// generation, the function leaves the registry in place and no
+// generation is built. A pinning reader keeps the generation it holds
+// whole, so the delete then publishes one without the function and
+// returns once every worker runs it. A name its field cannot hold whole
+// is refused before the instance is touched, and a name the published
+// generation does not hold, or one a device still runs, before anything
+// is built or removed.
 func DeleteFunction(instance *zone.Instance, name string, options ...UpdateOption) error {
 	if err := checkNames("function", nameField{"name", name, len(layout.CpFunction{}.Name)}); err != nil {
 		return err
+	}
+	// The same removal serves the copy a publication builds and the
+	// published generation a cut empties.
+	remove := func(gen *layout.CpConfigGen) error {
+		key := registry.FieldKey(name, len(layout.CpFunction{}.Name))
+		if !registry.Replace(
+			&gen.FunctionRegistry.Registry, functionHash, registry.HashName(key),
+			registry.FunctionMatch(key), nil, teardown.FreeFunctionItem,
+		) {
+			return fmt.Errorf("failed to delete function %q from registry", name)
+		}
+		return nil
 	}
 	return publish(instance, options, change{
 		Check: func(old *layout.CpConfigGen) error {
 			if registry.LookupFunction(&old.FunctionRegistry, name) == nil {
 				return fmt.Errorf("function %q: %w", name, ErrNotFound)
 			}
-			return nil
-		},
-		Put: func(m *build) error {
-			key := registry.FieldKey(name, len(layout.CpFunction{}.Name))
-			if !registry.Replace(
-				&m.gen.FunctionRegistry.Registry, functionHash, registry.HashName(key),
-				registry.FunctionMatch(key), nil, teardown.FreeFunctionItem,
-			) {
-				return fmt.Errorf("failed to delete function %q from registry", name)
+			if pipeline, ran := pipelineRunningFunction(old, name); ran {
+				return fmt.Errorf("pipeline %q: %w: %s", pipeline, ErrMissingFunction, name)
 			}
 			return nil
 		},
+		Put: func(m *build) error { return remove(m.gen) },
+		Cut: remove,
 	})
+}
+
+// pipelineRunningFunction returns the name of the first pipeline of the
+// generation that a device runs and that runs the named function, and
+// reports whether any does.
+//
+// It is the delete's side of the rule the contexts' build applies: a
+// function gets an execution context exactly while a pipeline a device
+// runs runs it. The names compare as their fields keep them, as the
+// pipeline's context looks the function up. The report is separate from
+// the name, as a pipeline's name may be empty.
+func pipelineRunningFunction(gen *layout.CpConfigGen, name string) (pipeline string, ran bool) {
+	key := registry.FieldKey(name, len(layout.CpFunction{}.Name))
+	for _, item := range registry.Items(&gen.DeviceRegistry.EntityRegistry.Registry) {
+		device := registry.Container[layout.CpDevice](item, 0)
+		for _, entry := range []*layout.CpDeviceEntry{device.InputPipelines.Get(), device.OutputPipelines.Get()} {
+			if entry == nil {
+				continue
+			}
+			for _, named := range entry.Pipelines(int(entry.PipelineCount)) {
+				p := registry.LookupPipeline(&gen.PipelineRegistry, shm.String(named.Name[:]))
+				if p == nil {
+					continue
+				}
+				for _, run := range p.Functions(int(p.Length)) {
+					if shm.Equal(run.Name[:], key) {
+						return shm.String(p.Name[:]), true
+					}
+				}
+			}
+		}
+	}
+	return "", false
 }
 
 // checkFunction refuses a function whose names its fields cannot hold

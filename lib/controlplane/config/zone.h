@@ -126,12 +126,16 @@ struct cp_config {
 	/*
 	 * Publication lock: serialises reading the published generation
 	 * together with gaining its first reference, and serialises the
-	 * pointer swap of a publish, and a delete's removal of objects from
-	 * the published generation itself while it holds no reader's pin,
-	 * against that. Held for a handful of instructions only — never
-	 * across generation builds, worker round-trips or teardown. A
-	 * publish takes the configuration lock first and this one second;
-	 * readers take this one alone.
+	 * pointer swap of a publish, and a delete's removal of what the
+	 * contexts do not reach from the published generation itself while
+	 * it holds no reader's pin, against that. Held for a handful of
+	 * instructions only — never across generation builds, worker
+	 * round-trips or a generation's teardown. A removal frees a
+	 * pipeline or a function whose last reference it takes: the block
+	 * frees of the one allocator the registry's storage lives on,
+	 * ordered after the walk of any reader before its pin drop, and
+	 * alone on the lock. A publish takes the configuration lock first
+	 * and this one second; readers take this one alone.
 	 */
 	struct spinlock gen_lock;
 
@@ -221,6 +225,15 @@ cp_config_update_functions(
 	yanet_error **err
 );
 
+// Removes the function of the name from the published generation.
+//
+// A function no device runs — no entry of a device runs a pipeline of the
+// generation that runs it — has no execution context: with no reader
+// pinning the generation the function leaves the registry as it is and
+// nothing is built, and a pinning reader has one generation published
+// without it. A name the published generation does not hold is refused as
+// not found, and one a device still runs as a failed precondition, and a
+// refusal deletes nothing.
 int
 cp_config_delete_function(
 	struct dp_config *dp_config,
@@ -238,6 +251,14 @@ cp_config_update_pipelines(
 	yanet_error **err
 );
 
+// Removes the pipeline of the name from the published generation.
+//
+// A pipeline no device runs has no execution context: with no reader
+// pinning the generation the pipeline leaves the registry as it is and
+// nothing is built, and a pinning reader has one generation published
+// without it. A name the published generation does not hold is refused as
+// not found, and one a device still runs as a failed precondition, and a
+// refusal deletes nothing.
 int
 cp_config_delete_pipeline(
 	struct dp_config *dp_config,
@@ -378,10 +399,11 @@ cp_config_gen_release(
 // An observation snapshot for tests and diagnostics, read relaxed;
 // nothing may branch on it, because a pin may appear or drain at any
 // moment. Valid only while holding a pin on the generation or the config
-// lock. A delete that takes objects out of the published generation
-// branches on the count, never through this function: under the
-// publication lock it reads the count itself, acquiring, so the walk of
-// a reader that has just dropped its pin ends before the removals.
+// lock. A delete that takes what the contexts do not reach out of the
+// published generation branches on the count, never through this
+// function: under the publication lock it reads the count itself,
+// acquiring, so the walk of a reader that has just dropped its pin ends
+// before the removals.
 static inline uint64_t
 cp_config_gen_pin_count(
 	const struct cp_config *cp_config,
