@@ -76,9 +76,9 @@ func moduleContext(t *testing.T, memory *publishedFixture, moduleType, name stri
 	for device := range registry.Pointees(registry.Slice(root.DevicePtrs.Get(), root.DeviceCount)) {
 		entry := device.InputPipelines.Get()
 		for pipeline := range registry.Pointees(registry.EntryPipelines(entry)) {
-			for function := range registry.Pointees(registry.Slice(pipeline.FunctionPtrs.Get(), pipeline.Length)) {
+			for function := range registry.Pointees(registry.PipelineFunctions(pipeline)) {
 				for chain := range registry.Pointees(registry.FunctionChains(function)) {
-					for module := range registry.Pointees(registry.Slice(chain.ModulePtrs.Get(), chain.Length)) {
+					for module := range registry.Pointees(registry.ChainModules(chain)) {
 						config := module.CpModule.Get()
 						if shm.String(config.Type[:]) == moduleType && shm.String(config.Name[:]) == name {
 							return module

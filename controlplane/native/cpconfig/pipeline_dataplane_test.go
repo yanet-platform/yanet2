@@ -4,13 +4,18 @@ package cpconfig_test
 
 import (
 	"fmt"
+	"net"
+	"net/netip"
 	"slices"
 	"strings"
 	"testing"
 	"unsafe"
 
+	"github.com/gopacket/gopacket"
+	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/require"
 
+	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/internal/registry"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
@@ -18,6 +23,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
+	"github.com/yanet-platform/yanet2/modules/decap/controlplane/decapshm"
 )
 
 // updatePipelines publishes the pipelines, delivering the contexts to
@@ -94,7 +100,7 @@ func Test_UpdatePipelines_DataplaneRunsGoPipelines(t *testing.T) {
 	input := device.InputPipelines.Get()
 	context := registry.EntryPipelines(input)[0].Get()
 	var order []string
-	for function := range registry.Pointees(registry.Slice(context.FunctionPtrs.Get(), context.Length)) {
+	for function := range registry.Pointees(registry.PipelineFunctions(context)) {
 		order = append(order, shm.String(function.CpFunction.Get().Name[:]))
 	}
 	require.Equal(t, []string{"drop", "second"}, order, "port0's input runs the functions in order")
@@ -105,17 +111,76 @@ func Test_UpdatePipelines_DataplaneRunsGoPipelines(t *testing.T) {
 	require.Zero(t, counterTotal(t, memory, "input", secondTags...), "the second function sees no packet")
 }
 
+// Test_UpdatePipelines_KeepsASingleFunctionInline verifies that a
+// pipeline of one function keeps the function in its context and takes
+// no pointer arrays, and that a pipeline of several functions takes them.
+//
+// A worker walks the functions by index through either, so the slots name
+// the functions in their order both ways.
+func Test_UpdatePipelines_KeepsASingleFunctionInline(t *testing.T) {
+	memory := newPublishedFixture(t)
+	inputPipeline := func() *layout.PipelineEctx {
+		input := deviceContext(t, memory, "port0").InputPipelines.Get()
+		return registry.EntryPipelines(input)[0].Get()
+	}
+	functionNames := func(pipeline *layout.PipelineEctx) []string {
+		var names []string
+		slots := registry.PipelineFunctions(pipeline)
+		for idx := range slots {
+			names = append(names, shm.String(slots[idx].Get().CpFunction.Get().Name[:]))
+		}
+		return names
+	}
+
+	inline := inputPipeline()
+	require.Equal(t, uint64(1), inline.Length)
+	require.Nil(t, inline.FunctionPtrs.Get(), "a pipeline of one function takes no pointer array")
+	require.Nil(t, inline.Functions.Get(), "a pipeline of one function takes no array of addresses")
+	require.Same(t, &inline.Function, &registry.PipelineFunctions(inline)[0], "the single slot stands in for the array")
+	require.Equal(t, []string{"drop"}, functionNames(inline))
+
+	require.NoError(t, updateFunctions(t, memory, cpconfig.FunctionConfig{
+		Name:   "second",
+		Chains: []cpconfig.FunctionChainConfig{chainOf("second_chain", 1, "c")},
+	}))
+	require.NoError(t, updatePipelines(t, memory,
+		cpconfig.PipelineConfig{Name: "drop", Functions: []string{"drop", "second"}},
+	))
+
+	several := inputPipeline()
+	require.Equal(t, uint64(2), several.Length)
+	require.Nil(t, several.Function.Get(), "a pipeline of several functions keeps none in its context")
+	require.NotNil(t, several.FunctionPtrs.Get())
+	require.NotNil(t, several.Functions.Get())
+	require.Same(t, several.FunctionPtrs.Get(), &registry.PipelineFunctions(several)[0])
+	require.Equal(t, []string{"drop", "second"}, functionNames(several))
+}
+
 // Test_UpdatePipelines_RefusesMissingFunction verifies that a pipeline
 // running an unpublished function is refused by the contexts' build,
 // publishing nothing and taking nothing.
+//
+// The pipeline is refused as the only function and behind a published
+// one, so the free of its context returns a context that took pointer
+// arrays and one that kept its function in itself.
 func Test_UpdatePipelines_RefusesMissingFunction(t *testing.T) {
-	memory := newPublishedFixture(t)
-	before := sharedState(memory)
+	for _, tc := range []struct {
+		name      string
+		functions []string
+	}{
+		{"the only function", []string{"absent"}},
+		{"behind a published function", []string{"drop", "absent"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			memory := newPublishedFixture(t)
+			before := sharedState(memory)
 
-	err := updatePipelines(t, memory, cpconfig.PipelineConfig{Name: "drop", Functions: []string{"absent"}})
+			err := updatePipelines(t, memory, cpconfig.PipelineConfig{Name: "drop", Functions: tc.functions})
 
-	require.ErrorIs(t, err, cpconfig.ErrMissingFunction)
-	requireLeftAsFound[*layout.CpModule](t, before, memory)
+			require.ErrorIs(t, err, cpconfig.ErrMissingFunction)
+			requireLeftAsFound[*layout.CpModule](t, before, memory)
+		})
+	}
 }
 
 // Test_UpdatePipelines_RefusesRepeatedPipeline verifies that an update
@@ -220,6 +285,84 @@ func Test_UpdatePipelines_DataplaneRunsGoTopology(t *testing.T) {
 	require.Equal(t, received+4, counterTotal(t, memory, "input_rx", deviceTags...))
 	runtimeTags := []zone.CounterTag{{Key: "module_name", Value: "native"}, {Key: "kind", Value: "runtime"}, {Key: "config", Value: "rules"}}
 	require.Zero(t, counterTotal(t, memory, "hits", runtimeTags...), "the runtime registry has a storage")
+}
+
+// Test_UpdatePipelines_DataplaneRunsEveryStageOfSeveral verifies that
+// the dataplane runs every function of a pipeline of several and every
+// module of a chain of several, each behind the one before it.
+//
+// The first function runs a chain of two decap modules and the second a
+// blackhole. The first decap strips the tunnel of the frames that carry
+// one and hands every frame on, so the second receives every frame at
+// its plain length, and the blackhole behind the first function drops
+// every frame.
+func Test_UpdatePipelines_DataplaneRunsEveryStageOfSeveral(t *testing.T) {
+	memory := newFixture(t, nativetest.Config{
+		Devices:     []string{"port0"},
+		Modules:     []string{"blackhole", "decap"},
+		DeviceTypes: []string{"plain"},
+	})
+	strip, err := decapshm.NewConfig(
+		memory.owner, "strip", []netip.Prefix{netip.MustParsePrefix("2001:db8::2/128")},
+	)
+	require.NoError(t, err)
+	count, err := decapshm.NewConfig(memory.owner, "count", nil)
+	require.NoError(t, err)
+	require.NoError(t, updateModules(t, memory, strip, count, newBlackhole(t, memory, "a")))
+	require.NoError(t, updateFunctions(t, memory,
+		cpconfig.FunctionConfig{Name: "pass", Chains: []cpconfig.FunctionChainConfig{{
+			Chain: cpconfig.ChainConfig{Name: "pass_chain", Modules: []cpconfig.ChainModuleConfig{
+				{Type: "decap", Name: "strip"},
+				{Type: "decap", Name: "count"},
+			}},
+			Weight: 1,
+		}}},
+		cpconfig.FunctionConfig{Name: "sink", Chains: []cpconfig.FunctionChainConfig{chainOf("sink_chain", 1, "a")}},
+	))
+	require.NoError(t, updatePipelines(t, memory, cpconfig.PipelineConfig{Name: "stages", Functions: []string{"pass", "sink"}}))
+	device, err := cpconfig.NewPlainDevice(memory.owner, cpconfig.DeviceConfig{
+		Name:  "port0",
+		Input: []cpconfig.DevicePipelineConfig{{Name: "stages", Weight: 1}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, updateDevices(t, memory, device))
+
+	plain := icmpPackets(t, 1)[0]
+	tunnel := xpacket.LayersToPacket(t,
+		&layers.Ethernet{
+			SrcMAC:       net.HardwareAddr{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff},
+			DstMAC:       net.HardwareAddr{0x11, 0x22, 0x33, 0x44, 0x55, 0x66},
+			EthernetType: layers.EthernetTypeIPv6,
+		},
+		&layers.IPv6{
+			Version: 6, HopLimit: 64, NextHeader: layers.IPProtocolIPv4,
+			SrcIP: net.ParseIP("2001:db8::1"), DstIP: net.ParseIP("2001:db8::2"),
+		},
+		gopacket.Payload(plain[14:]),
+	).Data()
+	const each = 3
+	var frames [][]byte
+	for range each {
+		frames = append(frames, plain, tunnel)
+	}
+	require.Len(t, handlePackets(t, memory, frames), 2*each, "the blackhole drops every frame")
+
+	passing := zone.ModulePosition{
+		Device: "port0", Pipeline: "stages", Function: "pass", Chain: "pass_chain", ModuleType: "decap",
+	}
+	stripping := passing
+	stripping.ModuleName = "strip"
+	memory.RequireModuleCounter(
+		t, stripping, "rx", 2*each, uint64(each*(len(plain)+len(tunnel))),
+	)
+	memory.RequireModuleCounter(t, stripping, "tx", 2*each, uint64(2*each*len(plain)))
+	counting := passing
+	counting.ModuleName = "count"
+	memory.RequireModuleCounter(t, counting, "rx", 2*each, uint64(2*each*len(plain)))
+	sink := zone.ModulePosition{
+		Device: "port0", Pipeline: "stages", Function: "sink", Chain: "sink_chain", ModuleType: "blackhole", ModuleName: "a",
+	}
+	memory.RequireModuleCounter(t, sink, "drop", 2*each, uint64(2*each*len(plain)))
 }
 
 // Test_DeletePipeline_InvalidNameBeforeInstance verifies that names the shared

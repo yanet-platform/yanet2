@@ -61,15 +61,17 @@ if native_layout_archs.has_key(host_machine.cpu_family()) and import('fs').is_sa
     'rlist.next',
     'packet_list.first',
     'packet_list.last',
-    'chain_ectx.modules',
-    'pipeline_ectx.functions',
+    'chain_ectx.abs_module',
+    'pipeline_ectx.abs_function',
     'config_gen_ectx.devices',
   ]
   # The pointers to pointers the control plane stores relative while the
   # dataplane fills their elements with absolute addresses.
   native_layout_relatives = [
     'module_ectx.abs_runtime_counter_storages',
+    'chain_ectx.modules',
     'function_ectx.chains',
+    'pipeline_ectx.functions',
     'device_entry_ectx.pipelines',
   ]
   native_layout_roots = [

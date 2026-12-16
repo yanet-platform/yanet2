@@ -1,7 +1,6 @@
 // Per-worker execution-context commit handler: the pass that derives a
-// context's
-// absolute addresses also fills each module's private buffer through
-// its registered hook.
+// context's absolute addresses also fills each module's private buffer
+// through its registered hook.
 //
 // Pins the invocation contract through the real build and delivery
 // paths: a hook runs once per module execution context per assignment
@@ -11,8 +10,12 @@
 // gets its buffer allocated and absolutized but no call.
 //
 // The same delivery pass decides where a parent of one child keeps it:
-// an entry of one pipeline and a function of one chain hold the child in
-// their own context and still walk it as an array of one.
+// an entry of one pipeline, a pipeline of one function and a function of
+// one chain hold the child in their own context and still walk it as an
+// array of one.
+//
+// A generation retired by a device update returns every pointer array
+// its contexts of several children took.
 
 #include <errno.h>
 #include <stdint.h>
@@ -119,14 +122,16 @@ prepare_test_find_module_ectx(
 				if (pipeline_ectx == NULL) {
 					continue;
 				}
-				struct function_ectx **function_ptrs =
-					ADDR_OF(&pipeline_ectx->function_ptrs);
+				struct function_ectx **function_slots =
+					pipeline_ectx_function_slots(
+						pipeline_ectx
+					);
 				for (uint64_t func_idx = 0;
 				     func_idx < pipeline_ectx->length;
 				     ++func_idx) {
 					struct function_ectx *function_ectx =
-						ADDR_OF(function_ptrs + func_idx
-						);
+						ADDR_OF(function_slots +
+							func_idx);
 					if (function_ectx == NULL) {
 						continue;
 					}
@@ -144,10 +149,9 @@ prepare_test_find_module_ectx(
 						if (chain_ectx == NULL) {
 							continue;
 						}
-						struct module_ectx *
-							*module_ptrs = ADDR_OF(
-								&chain_ectx
-									 ->module_ptrs
+						struct module_ectx **module_slots =
+							chain_ectx_module_slots(
+								chain_ectx
 							);
 						for (uint64_t module_idx = 0;
 						     module_idx <
@@ -155,7 +159,7 @@ prepare_test_find_module_ectx(
 						     ++module_idx) {
 							struct module_ectx *
 								module_ectx = ADDR_OF(
-									module_ptrs +
+									module_slots +
 									module_idx
 								);
 							if (module_ectx ==
@@ -190,26 +194,23 @@ prepare_test_find_module_ectx(
 	return NULL;
 }
 
-// Installs a plain device whose input entry runs the named pipeline,
-// driving the same generation swap as production device updates.
+// Installs a plain device whose input entry runs the pipelines, driving
+// the same generation swap as production device updates.
 static int
-prepare_test_install_device(
+prepare_test_install_device_of(
 	struct agent *agent,
 	struct dp_config *dp_config,
 	struct cp_config *cp_config,
 	const char *device_name,
-	const char *pipeline_name,
+	const struct bare_device_pipeline *inputs,
+	uint64_t input_count,
 	yanet_error **err
 ) {
-	struct bare_device_pipeline input = {
-		.name = pipeline_name,
-		.weight = 1,
-	};
 	struct bare_device_config config = {
 		.type = "plain",
 		.name = device_name,
-		.input_pipelines = &input,
-		.input_count = 1,
+		.input_pipelines = inputs,
+		.input_count = input_count,
 	};
 	struct cp_device *dev = bare_device_new(agent, &config, err);
 	if (dev == NULL) {
@@ -228,6 +229,26 @@ prepare_test_install_device(
 		return -1;
 	}
 	return rc;
+}
+
+// Installs a plain device whose input entry runs the named pipeline at
+// weight one.
+static int
+prepare_test_install_device(
+	struct agent *agent,
+	struct dp_config *dp_config,
+	struct cp_config *cp_config,
+	const char *device_name,
+	const char *pipeline_name,
+	yanet_error **err
+) {
+	struct bare_device_pipeline input = {
+		.name = pipeline_name,
+		.weight = 1,
+	};
+	return prepare_test_install_device_of(
+		agent, dp_config, cp_config, device_name, &input, 1, err
+	);
 }
 
 // Shared fixture state: one harness, one agent, one generation built
@@ -361,6 +382,84 @@ prepare_test_setup(struct prepare_test_env *env, struct dataplane_ut *ut) {
 	return TEST_SUCCESS;
 }
 
+// Publishes a function of two chains, one the chain of three modules,
+// and a pipeline of the first function and it.
+//
+// Both stages take pointer arrays, as an entry of the two pipelines
+// does: only the chain of one module keeps its module in its context.
+static int
+prepare_test_publish_wide_stages(
+	struct dp_config *dp_config,
+	struct cp_config *cp_config,
+	yanet_error **err
+) {
+	const char *const triple_types[] = {"dscp", "dscp", "decap"};
+	const char *const triple_names[] = {"hook-a", "hook-b", "no-buffer"};
+	const char *const single_types[] = {"decap"};
+	const char *const single_names[] = {"no-buffer"};
+	struct cp_chain_config *triple =
+		cp_chain_config_create("triple", 3, triple_types, triple_names);
+	struct cp_chain_config *single =
+		cp_chain_config_create("single", 1, single_types, single_names);
+	TEST_ASSERT_NOT_NULL(triple, "chain_config_create failed");
+	TEST_ASSERT_NOT_NULL(single, "chain_config_create failed");
+	struct cp_function_config *wide = cp_function_config_create("wide", 2);
+	TEST_ASSERT_NOT_NULL(wide, "function_config_create failed");
+	TEST_ASSERT_SUCCESS(
+		cp_function_config_set_chain(wide, 0, triple, 1),
+		"set_chain failed"
+	);
+	TEST_ASSERT_SUCCESS(
+		cp_function_config_set_chain(wide, 1, single, 1),
+		"set_chain failed"
+	);
+	struct cp_function_config *funcs[] = {wide};
+	TEST_ASSERT_SUCCESS(
+		cp_config_update_functions(dp_config, cp_config, 1, funcs, err),
+		"update_functions failed: %s",
+		err && *err ? yanet_error_message(*err) : "?"
+	);
+	cp_function_config_free(wide);
+
+	struct cp_pipeline_config *pipe = cp_pipeline_config_create("wide", 2);
+	TEST_ASSERT_NOT_NULL(pipe, "pipeline_config_create failed");
+	TEST_ASSERT_SUCCESS(
+		cp_pipeline_config_set_function(pipe, 0, "func0"),
+		"set_function failed"
+	);
+	TEST_ASSERT_SUCCESS(
+		cp_pipeline_config_set_function(pipe, 1, "wide"),
+		"set_function failed"
+	);
+	struct cp_pipeline_config *pipes[] = {pipe};
+	TEST_ASSERT_SUCCESS(
+		cp_config_update_pipelines(dp_config, cp_config, 1, pipes, err),
+		"update_pipelines failed: %s",
+		err && *err ? yanet_error_message(*err) : "?"
+	);
+	cp_pipeline_config_free(pipe);
+
+	return TEST_SUCCESS;
+}
+
+// Installs a plain device whose input entry runs the pipeline of one
+// function and the wide one, at weight one each.
+static int
+prepare_test_install_wide_device(
+	struct agent *agent,
+	struct dp_config *dp_config,
+	struct cp_config *cp_config,
+	yanet_error **err
+) {
+	struct bare_device_pipeline inputs[] = {
+		{.name = "pipe0", .weight = 1},
+		{.name = "wide", .weight = 1},
+	};
+	return prepare_test_install_device_of(
+		agent, dp_config, cp_config, "dev-wide", inputs, 2, err
+	);
+}
+
 // Verifies that the hook runs once per module execution context on
 // the delivery pass, each call seeing its own context, its module
 // config and the buffer allocated for that context, and that sibling
@@ -480,9 +579,11 @@ run_zero_size_module_no_buffer_test(struct prepare_test_env *env) {
 	return TEST_SUCCESS;
 }
 
-// Verifies that a device entry of one pipeline and a function of one
-// chain keep that child in their own contexts, and that the delivery
-// pass presents it as the array of one that a walk by index reads.
+// Verifies that a device entry of one pipeline, a pipeline of one
+// function and a function of one chain keep that child in their own
+// contexts, and that the delivery pass presents it as the array of one
+// that a walk by index reads; a chain of several modules keeps them in
+// arrays, which the walk by index reads the same way.
 static int
 run_single_child_kept_inline_test(struct prepare_test_env *env) {
 	struct config_gen_ectx *ectx = cp_config_gen_worker_ectx(env->gen, 0);
@@ -541,7 +642,7 @@ run_single_child_kept_inline_test(struct prepare_test_env *env) {
 	TEST_ASSERT_EQUAL(
 		pipeline_ectx->length, 1, "the pipeline runs one function"
 	);
-	struct function_ectx *function_ectx = pipeline_ectx->functions[0];
+	struct function_ectx *function_ectx = pipeline_ectx->abs_functions[0];
 	TEST_ASSERT_EQUAL(
 		function_ectx->chain_count, 1, "the function runs one chain"
 	);
@@ -574,6 +675,62 @@ run_single_child_kept_inline_test(struct prepare_test_env *env) {
 		ADDR_OF(function_ectx_chain_slots(function_ectx)) ==
 			function_ectx->abs_chain,
 		"the builder's walk reaches the chain by relative address"
+	);
+
+	TEST_ASSERT_NULL(
+		ADDR_OF(&pipeline_ectx->function_ptrs),
+		"a pipeline of one function takes no function array"
+	);
+	TEST_ASSERT_NULL(
+		ADDR_OF(&pipeline_ectx->functions),
+		"nor an array of function addresses"
+	);
+	TEST_ASSERT(
+		pipeline_ectx->abs_function ==
+			ADDR_OF(&pipeline_ectx->function),
+		"the function sits in the pipeline context itself, and the "
+		"delivery pass derives its address"
+	);
+	TEST_ASSERT(
+		pipeline_ectx->abs_functions == &pipeline_ectx->abs_function,
+		"the single address stands in for the address array"
+	);
+	TEST_ASSERT(
+		pipeline_ectx->abs_functions[0] == pipeline_ectx->abs_function,
+		"a walk over the functions by index reads the function"
+	);
+	TEST_ASSERT(
+		ADDR_OF(pipeline_ectx_function_slots(pipeline_ectx)) ==
+			pipeline_ectx->abs_function,
+		"the builder's walk reaches the function by relative address"
+	);
+
+	// The chain of the fixture runs three modules, so it keeps them in
+	// arrays, as a chain of several does.
+	struct chain_ectx *chain_ectx = function_ectx->abs_chain;
+	TEST_ASSERT(
+		chain_ectx->length > 1,
+		"the chain of the fixture runs several modules"
+	);
+	struct module_ectx **module_slots = chain_ectx_module_slots(chain_ectx);
+	TEST_ASSERT(
+		module_slots == ADDR_OF(&chain_ectx->module_ptrs),
+		"a chain of several modules reaches them through its array"
+	);
+	TEST_ASSERT(
+		chain_ectx->abs_modules == ADDR_OF(&chain_ectx->modules),
+		"and their addresses through the array of addresses"
+	);
+	for (uint64_t idx = 0; idx < chain_ectx->length; ++idx) {
+		TEST_ASSERT(
+			chain_ectx->abs_modules[idx] ==
+				ADDR_OF(module_slots + idx),
+			"a walk over the modules by index reads each module"
+		);
+	}
+	TEST_ASSERT_NULL(
+		chain_ectx->abs_module,
+		"a chain of several modules keeps none in the context itself"
 	);
 
 	return TEST_SUCCESS;
@@ -636,6 +793,57 @@ run_null_handler_buffer_without_call_test(struct prepare_test_env *env) {
 	return TEST_SUCCESS;
 }
 
+// Verifies that the generation a device update retires returns every
+// pointer array its contexts took: with the device of two pipelines
+// deleted and installed again, the free bytes of the zone stand where
+// they did.
+static int
+run_retired_generation_returns_arrays_test(struct prepare_test_env *env) {
+	yanet_error *err = NULL;
+	TEST_ASSERT_SUCCESS(
+		prepare_test_publish_wide_stages(
+			env->dp_config, env->cp_config, &err
+		),
+		"publishing the wide stages failed"
+	);
+	TEST_ASSERT_SUCCESS(
+		prepare_test_install_wide_device(
+			env->agent, env->dp_config, env->cp_config, &err
+		),
+		"installing the device of two pipelines failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+	struct block_allocator *allocator = &env->cp_config->block_allocator;
+	size_t before = block_allocator_free_size(allocator);
+
+	TEST_ASSERT_SUCCESS(
+		cp_config_delete_device(
+			env->dp_config, env->cp_config, "dev-wide", &err
+		),
+		"deleting the device of two pipelines failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+	TEST_ASSERT(
+		block_allocator_free_size(allocator) > before,
+		"the retired generation returned its contexts"
+	);
+
+	TEST_ASSERT_SUCCESS(
+		prepare_test_install_wide_device(
+			env->agent, env->dp_config, env->cp_config, &err
+		),
+		"installing the device of two pipelines again failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+	TEST_ASSERT(
+		block_allocator_free_size(allocator) == before,
+		"the contexts built again took what the retired ones returned"
+	);
+
+	env->gen = cp_config_current_gen(env->cp_config);
+	return TEST_SUCCESS;
+}
+
 int
 main(void) {
 	log_enable_name("info");
@@ -684,6 +892,8 @@ main(void) {
 		{"single_child_kept_inline", run_single_child_kept_inline_test},
 		{"null_handler_buffer_without_call",
 		 run_null_handler_buffer_without_call_test},
+		{"retired_generation_returns_arrays",
+		 run_retired_generation_returns_arrays_test},
 	};
 
 	size_t total = sizeof(tests) / sizeof(tests[0]);

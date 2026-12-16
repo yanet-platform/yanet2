@@ -215,9 +215,9 @@ zero_weight_probe(struct dataplane_ut *ut, uint64_t chain) {
 		(struct config_gen_ectx *)dataplane_ut_worker_ectx(ut, 0);
 	struct device_ectx *device = config_gen_ectx_get_device(context, 0);
 	return device->abs_input_pipelines->abs_pipelines[0]
-		->functions[0]
+		->abs_functions[0]
 		->abs_chains[chain]
-		->modules[0];
+		->abs_modules[0];
 }
 
 // Verifies that the two calls logged ran in order, each in the context

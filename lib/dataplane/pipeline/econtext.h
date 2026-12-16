@@ -239,27 +239,39 @@ struct chain_ectx {
 	// whole output over on that front, so the inbox stays empty.
 	struct packet_inbox schedule;
 
+	// The chain's only module, as an absolute address for the packet hot
+	// path.
+	//
+	// Set when the chain has exactly one module: the worker runs it
+	// without an array. NULL with any other length.
+	struct module_ectx *abs_module;
+
+	// The chain's modules, as absolute addresses for the packet hot
+	// path.
+	//
+	// With several modules this is the array the publishing process fills
+	// from the relative addresses before the context is released to
+	// workers. With one module it is the address of the single pointer
+	// above, so a walk over the modules by index reads the same either
+	// way.
+	struct module_ectx **abs_modules;
+
 	// What the control plane keeps: the configuration, the counter
-	// storage and the modules by relative address. The builder fills
-	// them, the link pass and the publishing process read them, the
-	// latter to derive the absolute addresses, and the free path releases
-	// what they name.
+	// storage and the modules.
+	//
+	// The builder fills them, the link pass and the publishing process
+	// read them by relative address, the latter to derive the absolute
+	// addresses, and the free path releases what they name. A chain of one
+	// module keeps that module in the context itself and allocates no
+	// arrays. A chain of several keeps the modules in one array by
+	// relative address, and the address of the array of absolute
+	// addresses in the other, which the publishing process fills and the
+	// free path releases.
 	struct cp_chain *cp_chain;
 	struct counter_storage *counter_storage;
-	// Offset pointer to an array of per-slot offset pointers to the
-	// chain's module contexts, mirroring the tail below.
-	//
-	// Owned by the control plane: creation fills it and the free path
-	// walks it, so the relative addresses stay available after the tail
-	// is turned into absolute ones.
+	struct module_ectx *module;
 	struct module_ectx **module_ptrs;
-
-	// Absolute addresses of the chain's module contexts.
-	//
-	// The publishing process copies them from the module address array
-	// before the context is released to workers; they are zero until
-	// then, and the packet hot path loads them directly.
-	struct module_ectx *modules[];
+	struct module_ectx **modules;
 };
 
 struct function_ectx {
@@ -344,27 +356,39 @@ struct pipeline_ectx {
 	// inbox stays empty.
 	struct packet_inbox schedule;
 
+	// The pipeline's only function, as an absolute address for the packet
+	// hot path.
+	//
+	// Set when the pipeline has exactly one function: the worker runs it
+	// without an array. NULL with any other length.
+	struct function_ectx *abs_function;
+
+	// The pipeline's functions, as absolute addresses for the packet hot
+	// path.
+	//
+	// With several functions this is the array the publishing process
+	// fills from the relative addresses before the context is released to
+	// workers. With one function it is the address of the single pointer
+	// above, so a walk over the functions by index reads the same either
+	// way.
+	struct function_ectx **abs_functions;
+
 	// What the control plane keeps: the configuration, the counter
-	// storage and the functions by relative address. The builder fills
-	// them, the link pass and the publishing process read them, the
-	// latter to derive the absolute addresses, and the free path releases
-	// what they name.
+	// storage and the functions.
+	//
+	// The builder fills them, the link pass and the publishing process
+	// read them by relative address, the latter to derive the absolute
+	// addresses, and the free path releases what they name. A pipeline of
+	// one function keeps that function in the context itself and
+	// allocates no arrays. A pipeline of several keeps the functions in
+	// one array by relative address, and the address of the array of
+	// absolute addresses in the other, which the publishing process fills
+	// and the free path releases.
 	struct cp_pipeline *cp_pipeline;
 	struct counter_storage *counter_storage;
-	// Offset pointer to an array of per-slot offset pointers to the
-	// pipeline's functions, mirroring the tail below.
-	//
-	// Owned by the control plane: creation fills it and the free and
-	// link paths walk it, so the relative addresses stay available
-	// after the tail is turned into absolute ones.
+	struct function_ectx *function;
 	struct function_ectx **function_ptrs;
-
-	// Absolute addresses of the pipeline's functions.
-	//
-	// The publishing process copies them from the function address
-	// array before the context is released to workers; they are zero
-	// until then, and the packet hot path loads them directly.
-	struct function_ectx *functions[];
+	struct function_ectx **functions;
 };
 
 enum device_entry_direction {
@@ -551,6 +575,31 @@ device_entry_ectx_counter(
 	return (struct counter_value_handle
 			*)((uint64_t *)entry_ectx->counter_packet +
 			   DEVICE_ENTRY_COUNTER_SIZE * (uint64_t)counter);
+}
+
+// The modules of a chain context, by relative address: one slot per
+// module, the length of the context bounding the walk.
+//
+// A chain of one module keeps that module in the context itself and has
+// no pointer array, so its single field stands in for the array: a walk
+// over the slots by index resolves each module the same way for either
+// length. The slots belong to the control plane.
+static inline struct module_ectx **
+chain_ectx_module_slots(struct chain_ectx *chain_ectx) {
+	if (chain_ectx->length == 1) {
+		return &chain_ectx->module;
+	}
+	return ADDR_OF(&chain_ectx->module_ptrs);
+}
+
+// The functions of a pipeline context, by relative address, as the
+// modules of a chain come by chain_ectx_module_slots.
+static inline struct function_ectx **
+pipeline_ectx_function_slots(struct pipeline_ectx *pipeline_ectx) {
+	if (pipeline_ectx->length == 1) {
+		return &pipeline_ectx->function;
+	}
+	return ADDR_OF(&pipeline_ectx->function_ptrs);
 }
 
 // The chains of a function context, by relative address: one slot per

@@ -186,11 +186,18 @@ chain_ectx_resolve_absolutes(
 		cp_chain->counter_packet_reschedule, counter_storage
 	);
 
-	struct module_ectx **module_ptrs = ADDR_OF(&chain_ectx->module_ptrs);
+	// The array of absolute addresses is the allocated one, or the
+	// single pointer a chain of one module keeps in its context: a walk
+	// over the modules by index reads the same either way.
+	struct module_ectx **module_slots = chain_ectx_module_slots(chain_ectx);
+	if (chain_ectx->length == 1) {
+		chain_ectx->abs_modules = &chain_ectx->abs_module;
+	} else {
+		chain_ectx->abs_modules = ADDR_OF(&chain_ectx->modules);
+	}
 	for (uint64_t idx = 0; idx < chain_ectx->length; ++idx) {
-		struct module_ectx *module_ectx = ADDR_OF(module_ptrs + idx);
-		chain_ectx->modules[idx] = module_ectx;
-		module_ectx_resolve_absolutes(module_ectx);
+		chain_ectx->abs_modules[idx] = ADDR_OF(module_slots + idx);
+		module_ectx_resolve_absolutes(chain_ectx->abs_modules[idx]);
 	}
 }
 
@@ -273,12 +280,22 @@ pipeline_ectx_resolve_absolutes(
 		cp_pipeline->counter_packet_reschedule, counter_storage
 	);
 
-	struct function_ectx **function_ptrs =
-		ADDR_OF(&pipeline_ectx->function_ptrs);
+	// The array of absolute addresses is the allocated one, or the
+	// single pointer a pipeline of one function keeps in its context: a
+	// walk over the functions by index reads the same either way.
+	struct function_ectx **function_slots =
+		pipeline_ectx_function_slots(pipeline_ectx);
+	if (pipeline_ectx->length == 1) {
+		pipeline_ectx->abs_functions = &pipeline_ectx->abs_function;
+	} else {
+		pipeline_ectx->abs_functions =
+			ADDR_OF(&pipeline_ectx->functions);
+	}
 	for (uint64_t idx = 0; idx < pipeline_ectx->length; ++idx) {
-		pipeline_ectx->functions[idx] = ADDR_OF(function_ptrs + idx);
+		pipeline_ectx->abs_functions[idx] =
+			ADDR_OF(function_slots + idx);
 		function_ectx_resolve_absolutes(
-			pipeline_ectx->functions[idx], config_gen_ectx
+			pipeline_ectx->abs_functions[idx], config_gen_ectx
 		);
 	}
 }

@@ -131,12 +131,31 @@ line_test_check_function(
 	     ++chain_idx) {
 		struct chain_ectx *chain_ectx = ADDR_OF(chain_ptrs + chain_idx);
 		TEST_ASSERT_NOT_NULL(chain_ectx, "a chain has no context");
-		struct module_ectx **module_ptrs =
-			ADDR_OF(&chain_ectx->module_ptrs);
+		if (chain_ectx->length == 1) {
+			// The chain of one module keeps it in the context
+			// itself: no array stands in the way of the line the
+			// module is read from.
+			TEST_ASSERT_NULL(
+				ADDR_OF(&chain_ectx->module_ptrs),
+				"a chain of one module takes no module array"
+			);
+			TEST_ASSERT(
+				chain_ectx->abs_module ==
+					ADDR_OF(&chain_ectx->module),
+				"the module sits in the chain context itself"
+			);
+			TEST_ASSERT(
+				chain_ectx->abs_modules ==
+					&chain_ectx->abs_module,
+				"the single address stands in for the array"
+			);
+		}
+		struct module_ectx **module_slots =
+			chain_ectx_module_slots(chain_ectx);
 		for (uint64_t module_idx = 0; module_idx < chain_ectx->length;
 		     ++module_idx) {
 			struct module_ectx *module_ectx =
-				ADDR_OF(module_ptrs + module_idx);
+				ADDR_OF(module_slots + module_idx);
 			TEST_ASSERT_NOT_NULL(
 				module_ectx, "a module has no context"
 			);
@@ -168,12 +187,12 @@ line_test_check_pipeline(
 	);
 	count->pipelines++;
 
-	struct function_ectx **function_ptrs =
-		ADDR_OF(&pipeline_ectx->function_ptrs);
+	struct function_ectx **function_slots =
+		pipeline_ectx_function_slots(pipeline_ectx);
 	for (uint64_t func_idx = 0; func_idx < pipeline_ectx->length;
 	     ++func_idx) {
 		struct function_ectx *function_ectx =
-			ADDR_OF(function_ptrs + func_idx);
+			ADDR_OF(function_slots + func_idx);
 		TEST_ASSERT_NOT_NULL(
 			function_ectx, "a function has no context"
 		);
