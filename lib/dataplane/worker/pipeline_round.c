@@ -65,13 +65,17 @@ worker_entry_terminal_egress(
 	packet_front_drop_output(packet_front);
 
 	counter_add_packets_bytes(
-		entry_ectx->counter_packet_drop, dropped_packets, dropped_bytes
+		device_entry_ectx_counter(
+			entry_ectx, device_entry_counter_drop
+		),
+		dropped_packets,
+		dropped_bytes
 	);
 	// The entry's accounting already counted these packets as handed to
 	// the next stage; a terminal drop means they never reach transmit,
 	// so the transmit side of the accounting gives them back.
 	counter_add_packets_bytes(
-		entry_ectx->counter_packet_tx,
+		device_entry_ectx_counter(entry_ectx, device_entry_counter_tx),
 		-(int64_t)dropped_packets,
 		-(int64_t)dropped_bytes
 	);

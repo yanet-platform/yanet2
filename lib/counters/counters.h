@@ -17,6 +17,14 @@
 // size, and both must place a counter identically.
 #define COUNTER_STORAGE_LINE_SIZE 64
 
+// The bytes at the end of a page no pool starts its values in.
+//
+// A worker reaches the counters of an item in a row behind the handle of
+// the first: the six of each entry of a device from the first of its
+// pool, two rows of 96 bytes. Pages are separate blocks, so the line a
+// pool starts at leaves a row room to end on the page it begins on.
+#define COUNTER_STORAGE_PAGE_TAIL 192
+
 #ifndef CP_MODULE_DATA_NAME_LEN
 #define CP_MODULE_DATA_NAME_LEN 80
 #define CP_PIPELINE_NAME_LEN 80

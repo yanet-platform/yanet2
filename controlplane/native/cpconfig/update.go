@@ -77,6 +77,11 @@ var (
 	// tags of one a worker's contexts already registered; C refuses it
 	// without a kind.
 	ErrStorageRegistered = errors.New("counter storage already registered")
+	// ErrCountersApart marks a device with an entry whose six counters do
+	// not stand in a row in the registry behind their first, where the
+	// execution context of the entry reaches them; C refuses it without
+	// a kind.
+	ErrCountersApart = errors.New("counters of a device entry stand apart")
 )
 
 // Deliver hands a published generation's contexts to the workers of a

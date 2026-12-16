@@ -5,8 +5,9 @@
  *
  * A pipeline weight past the bound is refused by the setter, a weight sum
  * past the bound when the update sizes its contexts, a pipeline the
- * generation does not publish as a failed precondition, and two devices of
- * one name in one update whatever their types.
+ * generation does not publish as a failed precondition, two devices of
+ * one name in one update whatever their types, and a device whose entry
+ * counters stand apart in the registry it continues.
  */
 
 #include "api/agent.h"
@@ -229,6 +230,71 @@ run_update_missing_pipeline_is_failed_precondition_test(struct yanet_shm *shm) {
 	return TEST_SUCCESS;
 }
 
+// A device replacing one whose entry counters stand apart in the registry
+// it continues is refused, and nothing is published.
+//
+// The replaced device registered the transmit counter of its input entry
+// under another name: the link keeps that slot with the name it had, and
+// the transmit counter of the replacement takes a slot of its own.
+static int
+run_update_refuses_counters_apart_test(struct yanet_shm *shm) {
+	yanet_error *err = NULL;
+	struct agent *agent = agent_attach(
+		shm, 0, "device-counters", DEVICE_UPDATE_TEST_MEMORY_LIMIT, &err
+	);
+	TEST_ASSERT_NOT_NULL(agent, "agent_attach failed");
+
+	struct cp_device *first = new_plain_device(agent, "row", NULL, 0);
+	TEST_ASSERT_NOT_NULL(first, "building the device failed");
+	struct cp_device *published[] = {first};
+	TEST_ASSERT_SUCCESS(
+		agent_update_devices(agent, 1, published, &err),
+		"publishing the device failed"
+	);
+
+	bool renamed = false;
+	for (uint64_t idx = 0; idx < first->counter_registry.count; ++idx) {
+		struct counter *counter =
+			counter_registry_get(&first->counter_registry, idx);
+		if (strcmp(counter->name, "input_tx") == 0) {
+			strtcpy(counter->name,
+				"input_tx_old",
+				sizeof(counter->name));
+			renamed = true;
+		}
+	}
+	TEST_ASSERT(renamed, "the device registers the input transmit counter");
+	int64_t before = device_count(agent);
+	TEST_ASSERT(before >= 0, "reading the devices failed");
+
+	struct cp_device *second = new_plain_device(agent, "row", NULL, 0);
+	TEST_ASSERT_NOT_NULL(second, "building the replacement failed");
+	struct cp_device *devices[] = {second};
+	TEST_ASSERT(
+		agent_update_devices(agent, 1, devices, &err) == -1,
+		"a device whose counters stand apart must be refused"
+	);
+	TEST_ASSERT_NOT_NULL(err, "the refusal must carry an error");
+	char *message = yanet_error_format(err);
+	TEST_ASSERT_STR_CONTAINS(
+		message, "stand apart", "the refusal must say what stands apart"
+	);
+	free(message);
+	yanet_error_reset(&err);
+	TEST_ASSERT_EQUAL(
+		device_count(agent),
+		before,
+		"a refused update publishes nothing"
+	);
+
+	TEST_ASSERT_SUCCESS(
+		bare_device_free(second, &err),
+		"the refused device must be dangling"
+	);
+	agent_detach(agent);
+	return TEST_SUCCESS;
+}
+
 // A plain and a vlan device of one name in one update are refused, and the
 // registry keeps the topology's plain device alone.
 static int
@@ -327,6 +393,7 @@ main(void) {
 		run_setter_refuses_weight_past_bound_test,
 		run_update_refuses_weight_sum_past_bound_test,
 		run_update_missing_pipeline_is_failed_precondition_test,
+		run_update_refuses_counters_apart_test,
 		run_update_refuses_same_name_across_types_test,
 	};
 	for (size_t idx = 0; idx < sizeof(scenarios) / sizeof(scenarios[0]);

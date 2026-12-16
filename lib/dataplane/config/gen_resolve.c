@@ -290,23 +290,11 @@ device_entry_ectx_resolve_absolutes(
 	struct counter_storage *counter_storage,
 	struct config_gen_ectx *config_gen_ectx
 ) {
-	entry_ectx->counter_packet_rx = counter_get_value_handle(
+	// The other five stand behind the first on one page, two values
+	// apart: the control plane keeps them so and refused the device
+	// otherwise.
+	entry_ectx->counter_packet = counter_get_value_handle(
 		cp_device_entry->counter_packet_rx, counter_storage
-	);
-	entry_ectx->counter_packet_entry = counter_get_value_handle(
-		cp_device_entry->counter_packet_entry, counter_storage
-	);
-	entry_ectx->counter_packet_tx = counter_get_value_handle(
-		cp_device_entry->counter_packet_tx, counter_storage
-	);
-	entry_ectx->counter_packet_drop = counter_get_value_handle(
-		cp_device_entry->counter_packet_drop, counter_storage
-	);
-	entry_ectx->counter_packet_recirc_drop = counter_get_value_handle(
-		cp_device_entry->counter_packet_recirc_drop, counter_storage
-	);
-	entry_ectx->counter_packet_reschedule = counter_get_value_handle(
-		cp_device_entry->counter_packet_reschedule, counter_storage
 	);
 	entry_ectx->abs_device_ectx = ADDR_OF(&entry_ectx->device_ectx);
 

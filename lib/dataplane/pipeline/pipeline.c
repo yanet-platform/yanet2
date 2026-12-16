@@ -380,7 +380,7 @@ device_ectx_process_entry(
 	struct packet_front *packet_front
 ) {
 	counter_add_packets_bytes(
-		entry_ectx->counter_packet_rx,
+		device_entry_ectx_counter(entry_ectx, device_entry_counter_rx),
 		packet_front_input_count(packet_front),
 		packet_front_input_bytes(packet_front)
 	);
@@ -388,7 +388,9 @@ device_ectx_process_entry(
 	entry_ectx->handler(dp_worker, device_ectx, packet_front);
 
 	counter_add_packets_bytes(
-		entry_ectx->counter_packet_entry,
+		device_entry_ectx_counter(
+			entry_ectx, device_entry_counter_entry
+		),
 		packet_front_output_count(packet_front),
 		packet_front_output_bytes(packet_front)
 	);
@@ -396,17 +398,21 @@ device_ectx_process_entry(
 	device_entry_ectx_dispatch(dp_worker, entry_ectx, packet_front);
 
 	counter_add_packets_bytes(
-		entry_ectx->counter_packet_tx,
+		device_entry_ectx_counter(entry_ectx, device_entry_counter_tx),
 		packet_front_output_count(packet_front),
 		packet_front_output_bytes(packet_front)
 	);
 	counter_add_packets_bytes(
-		entry_ectx->counter_packet_drop,
+		device_entry_ectx_counter(
+			entry_ectx, device_entry_counter_drop
+		),
 		packet_front_drop_count(packet_front),
 		packet_front_drop_bytes(packet_front)
 	);
 	counter_add_packets_bytes(
-		entry_ectx->counter_packet_reschedule,
+		device_entry_ectx_counter(
+			entry_ectx, device_entry_counter_reschedule
+		),
 		packet_front_reschedule_count(packet_front),
 		packet_front_reschedule_bytes(packet_front)
 	);
