@@ -44,43 +44,38 @@ reconcile:
   initial_backoff: 500ms
   max_backoff: 30s
 
-stages:
-  - name: bootstrap
-    pipelines:
+# Pipeline catalogue. A pipeline is applied to a gateway right before the
+# first device that references it; a pipeline no device references is never
+# applied. The operator never deletes pipelines: one left on a gateway by an
+# older config lingers until removed by hand.
+pipelines:
+  - name: main
+    functions:
+      - "fn:decap"
+      - "fn:acl"
+      - "fn:route"
+  - name: bypass
+    functions: []
+
+# Devices, applied one by one in list order; the first failure stops the
+# apply. Each entry carries its kind (plain or vlan) with the subtype
+# fields of that kind, and the operator turns ready only after every
+# device has applied.
+devices:
+  - kind: plain
+    name: virtio_user_kni0
+    input:
       - name: main
-        functions:
-          - "fn:decap"
-          - "fn:acl"
-          - "fn:route"
+        weight: 1
+    output:
       - name: bypass
-        functions: []
-    devices:
-      plain:
-        - name: virtio_user_kni0
-          input:
-            - name: main
-              weight: 1
-          output:
-            - name: bypass
-              weight: 1
-      vlan: []
-  - name: production
-    pipelines:
-      - name: main
-        functions:
-          - "fn:decap"
-          - "fn:acl"
-          - "fn:pdump"
-          - "fn:route"
-      - name: bypass
-        functions: []
-    devices:
-      plain:
-        - name: virtio_user_kni0
-          input:
-            - name: main
-              weight: 1
-          output:
-            - name: bypass
-              weight: 1
-      vlan: []
+        weight: 1
+  # - kind: vlan
+  #   name: virtio_user_kni0.100
+  #   vlan: 100
+  #   input:
+  #     - name: main
+  #       weight: 1
+  #   output:
+  #     - name: bypass
+  #       weight: 1

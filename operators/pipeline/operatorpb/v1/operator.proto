@@ -9,8 +9,8 @@ import "common/commonpb/v1/metric.proto";
 // PipelineOperatorService is the intent surface for pipeline lifecycle
 // management.
 //
-// Intentionally deferred: RPCs (SetTargetStage / Activate / Deactivate) will
-// be added once the YAML-bootstrap workflow proves out.
+// Intentionally deferred: intent RPCs will be added once the YAML-bootstrap
+// workflow proves out.
 service PipelineOperatorService {}
 
 service MetricsService {

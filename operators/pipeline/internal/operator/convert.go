@@ -31,7 +31,7 @@ func plainDeviceToProto(d DeviceConfig) *plainpb.UpdateDevicePlainRequest {
 	}
 }
 
-func vlanDeviceToProto(d VLANDeviceConfig) *vlanpb.UpdateDeviceVlanRequest {
+func vlanDeviceToProto(d DeviceConfig) *vlanpb.UpdateDeviceVlanRequest {
 	return &vlanpb.UpdateDeviceVlanRequest{
 		Name: d.Name,
 		Vlan: d.VLAN,

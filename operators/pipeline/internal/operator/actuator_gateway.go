@@ -18,18 +18,14 @@ import (
 // single gateway actuator and translates them into metrics.
 type GatewayActuatorMetricsObserver interface {
 	OnResourceUpdated(kind string, err error)
-	OnGC(deleted, failed int, err error)
 }
 
-// GatewayActuatorStageObserver learns when a gateway starts applying a
-// stage and how the apply ended.
-type GatewayActuatorStageObserver interface {
-	OnStageApplying(gateway string, stage *StageConfig)
-	OnStageApplied(gateway string, stage *StageConfig, err error)
-}
-
-// GatewayActuator applies a StageConfig to a single Gateway and prunes
-// pipelines that are no longer part of the desired stage.
+// GatewayActuator applies a StateConfig to a single Gateway.
+//
+// Devices are applied one by one in list order, each preceded by the
+// pipelines it references. Pipelines no device references are never
+// applied, and nothing is ever deleted: a pipeline lingers on the Gateway
+// until removed by hand.
 type GatewayActuator struct {
 	name      string
 	conn      *grpc.ClientConn
@@ -38,7 +34,6 @@ type GatewayActuator struct {
 	vlan      vlanpb.DeviceVlanServiceClient
 
 	metrics GatewayActuatorMetricsObserver
-	stages  GatewayActuatorStageObserver
 	log     *zap.Logger
 }
 
@@ -49,8 +44,8 @@ func NewGatewayActuator(
 	options ...GatewayActuatorOption,
 ) (*GatewayActuator, error) {
 	opts := newGatewayActuatorOptions()
-	for _, o := range options {
-		o(opts)
+	for _, option := range options {
+		option(opts)
 	}
 
 	log := opts.Log.With(zap.String("gateway", cfg.Name))
@@ -66,7 +61,6 @@ func NewGatewayActuator(
 		plain:     plainpb.NewDevicePlainServiceClient(conn),
 		vlan:      vlanpb.NewDeviceVlanServiceClient(conn),
 		metrics:   opts.Metrics,
-		stages:    opts.Stages,
 		log:       log,
 	}, nil
 }
@@ -75,131 +69,119 @@ func (m *GatewayActuator) Close() error {
 	return m.conn.Close()
 }
 
-// Apply pushes the stage to the Gateway and best-effort prunes stale
-// pipelines.
+// Apply pushes the state to the Gateway and stops at the first failure.
 //
-// Garbage collection failures are logged as warnings and never propagate.
-// The stage observer hears when the apply starts and how it ended: a
-// failure right away, a success once stale pipelines are pruned.
-func (m *GatewayActuator) Apply(ctx context.Context, stage *StageConfig) error {
-	m.stages.OnStageApplying(m.name, stage)
-	err := m.applyStage(ctx, stage)
-	if err != nil {
-		m.stages.OnStageApplied(m.name, stage, err)
-		return fmt.Errorf("failed to apply stage to gateway %q: %w", m.name, err)
+// Every update is an idempotent full replace, so the caller can retry the
+// whole state after a failure.
+func (m *GatewayActuator) Apply(ctx context.Context, state *StateConfig) error {
+	if err := m.applyState(ctx, state); err != nil {
+		return fmt.Errorf("failed to apply state to gateway %q: %w", m.name, err)
 	}
 
-	m.log.Info("applied stage",
-		zap.String("stage", stage.Name),
-	)
-
-	if err := m.gc(ctx, stage); err != nil {
-		m.log.Warn("garbage collection failed", zap.Error(err))
-	}
-
-	m.stages.OnStageApplied(m.name, stage, nil)
+	m.log.Info("applied state", zap.Int("devices", len(state.Devices)))
 	return nil
 }
 
-// applyStage pushes pipelines and device bindings to the Gateway.
+// applyState walks the device list in order and pushes, per device, the
+// pipelines it references and then the device itself, so a device never
+// binds to a pipeline the Gateway has not accepted yet.
 //
-// Pipelines are updated first so subsequent device bindings can reference
-// them.
-func (m *GatewayActuator) applyStage(ctx context.Context, stage *StageConfig) error {
-	for _, p := range stage.Pipelines {
-		_, err := m.pipelines.Update(
-			ctx,
-			&ynpb.UpdatePipelineRequest{
-				Pipeline: pipelineToProto(p),
-			},
-		)
-		m.metrics.OnResourceUpdated(kindPipeline, err)
-		if err != nil {
-			return fmt.Errorf("update pipeline %q: %w", p.Name, err)
-		}
-
-		m.log.Debug("applied pipeline",
-			zap.String("pipeline", p.Name),
-			zap.Strings("functions", p.Functions),
-		)
+// A pipeline is pushed at most once per round however many devices
+// reference it. The first failure aborts the walk with everything before
+// it left applied on the Gateway.
+func (m *GatewayActuator) applyState(ctx context.Context, state *StateConfig) error {
+	lookup := map[string]PipelineConfig{}
+	for _, pipeline := range state.Pipelines {
+		lookup[pipeline.Name] = pipeline
 	}
 
-	for _, d := range stage.Devices.Plain {
-		_, err := m.plain.UpdateDevice(ctx, plainDeviceToProto(d))
+	applied := map[string]struct{}{}
+	for _, device := range state.Devices {
+		for _, refs := range [][]PipelineRefConfig{device.Input, device.Output} {
+			for _, ref := range refs {
+				if err := m.applyPipeline(ctx, lookup, applied, ref.Name); err != nil {
+					return err
+				}
+			}
+		}
+
+		if err := m.applyDevice(ctx, device); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// applyPipeline pushes the named pipeline unless this round already did.
+//
+// Config validation rejects devices referencing undeclared pipelines, so
+// the lookup miss only guards Apply callers that bypass Validate.
+func (m *GatewayActuator) applyPipeline(
+	ctx context.Context,
+	lookup map[string]PipelineConfig,
+	applied map[string]struct{},
+	name string,
+) error {
+	if _, done := applied[name]; done {
+		return nil
+	}
+
+	pipeline, ok := lookup[name]
+	if !ok {
+		return fmt.Errorf("pipeline %q is not declared", name)
+	}
+
+	_, err := m.pipelines.Update(
+		ctx,
+		&ynpb.UpdatePipelineRequest{
+			Pipeline: pipelineToProto(pipeline),
+		},
+	)
+	m.metrics.OnResourceUpdated(kindPipeline, err)
+	if err != nil {
+		return fmt.Errorf("update pipeline %q: %w", name, err)
+	}
+
+	applied[name] = struct{}{}
+	m.log.Debug("applied pipeline",
+		zap.String("pipeline", name),
+		zap.Strings("functions", pipeline.Functions),
+	)
+	return nil
+}
+
+// applyDevice pushes one device to the device adapter its kind selects.
+func (m *GatewayActuator) applyDevice(ctx context.Context, device DeviceConfig) error {
+	switch device.Kind {
+	case DeviceKindPlain:
+		_, err := m.plain.UpdateDevice(ctx, plainDeviceToProto(device))
 		m.metrics.OnResourceUpdated(kindDevicePlain, err)
 		if err != nil {
-			return fmt.Errorf("update plain device %q: %w", d.Name, err)
+			return fmt.Errorf("update plain device %q: %w", device.Name, err)
 		}
 
 		m.log.Debug("applied plain device",
-			zap.String("device", d.Name),
-			zap.Strings("input", devicePipelineRefStrings(d.Input)),
-			zap.Strings("output", devicePipelineRefStrings(d.Output)),
+			zap.String("device", device.Name),
+			zap.Strings("input", devicePipelineRefStrings(device.Input)),
+			zap.Strings("output", devicePipelineRefStrings(device.Output)),
 		)
-	}
-
-	for _, d := range stage.Devices.VLAN {
-		_, err := m.vlan.UpdateDevice(ctx, vlanDeviceToProto(d))
+	case DeviceKindVlan:
+		_, err := m.vlan.UpdateDevice(ctx, vlanDeviceToProto(device))
 		m.metrics.OnResourceUpdated(kindDeviceVlan, err)
 		if err != nil {
-			return fmt.Errorf("update vlan device %q: %w", d.Name, err)
+			return fmt.Errorf("update vlan device %q: %w", device.Name, err)
 		}
 
 		m.log.Debug("applied vlan device",
-			zap.String("device", d.Name),
-			zap.Uint32("vlan", d.VLAN),
-			zap.Strings("input", devicePipelineRefStrings(d.Input)),
-			zap.Strings("output", devicePipelineRefStrings(d.Output)),
+			zap.String("device", device.Name),
+			zap.Uint32("vlan", device.VLAN),
+			zap.Strings("input", devicePipelineRefStrings(device.Input)),
+			zap.Strings("output", devicePipelineRefStrings(device.Output)),
 		)
+	default:
+		return fmt.Errorf("apply device %q: unknown kind %q", device.Name, device.Kind)
 	}
 
-	return nil
-}
-
-// gc deletes pipelines that exist on the Gateway but are not
-// part of the desired stage.
-//
-// Per-pipeline Delete failures are logged and skipped: pipelines still
-// referenced by a device will fail (PipelineService.Delete refuses while
-// any device references the pipeline), and that is expected behavior the
-// caller should not treat as fatal.
-//
-// Functions are intentionally not GC'd here: they are owned by their own
-// per-function operators (route-operator, acl-operator, ...).
-func (m *GatewayActuator) gc(ctx context.Context, stage *StageConfig) error {
-	desired := make(map[string]struct{}, len(stage.Pipelines))
-	for _, p := range stage.Pipelines {
-		desired[p.Name] = struct{}{}
-	}
-
-	list, err := m.pipelines.List(ctx, &ynpb.ListPipelinesRequest{})
-	if err != nil {
-		m.metrics.OnGC(0, 0, err)
-		return fmt.Errorf("list pipelines: %w", err)
-	}
-
-	deleted, failed := 0, 0
-	for _, id := range list.GetIds() {
-		if _, ok := desired[id.GetName()]; ok {
-			continue
-		}
-
-		req := &ynpb.DeletePipelineRequest{Id: id}
-		if _, err := m.pipelines.Delete(ctx, req); err != nil {
-			failed++
-			m.log.Warn("failed to delete stale pipeline",
-				zap.String("pipeline", id.GetName()),
-				zap.Error(err),
-			)
-			continue
-		}
-
-		deleted++
-		m.log.Info("deleted stale pipeline",
-			zap.String("pipeline", id.GetName()),
-		)
-	}
-
-	m.metrics.OnGC(deleted, failed, nil)
 	return nil
 }
