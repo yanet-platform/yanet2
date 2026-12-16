@@ -32,6 +32,10 @@ const (
 	// defaultReconnectGrace is the default time after a BIRD session ends
 	// before the bird-session reason flips from RECONNECTING to DOWN.
 	defaultReconnectGrace = 15 * time.Second
+
+	// defaultMPLSPushTimeout is how long route-mpls may take to accept one
+	// whole MPLS table.
+	defaultMPLSPushTimeout = 10 * time.Second
 )
 
 const (
@@ -73,6 +77,8 @@ type MPLSConfig struct {
 	SourceV6 netip.Addr `yaml:"source_v6"`
 	// WeightCommunity carries the tunnel weight, 1 when unset.
 	WeightCommunity MPLSWeightCommunityConfig `yaml:"weight_community"`
+	// PushTimeout bounds the push of one table to one gateway.
+	PushTimeout time.Duration `yaml:"push_timeout"`
 }
 
 // MPLSWeightCommunityConfig selects the large community asn:function:weight.
@@ -94,11 +100,14 @@ func (m *MPLSConfig) Enabled() bool {
 	return m.SourceV4.IsValid() || m.SourceV6.IsValid()
 }
 
-// Validate requires both sources, each of its own family, once either is
-// set.
+// Validate requires both tunnel sources and a positive push timeout when
+// MPLS publication is enabled.
 func (m *MPLSConfig) Validate() error {
 	if !m.Enabled() {
 		return nil
+	}
+	if m.PushTimeout <= 0 {
+		return fmt.Errorf("push_timeout %s is not positive", m.PushTimeout)
 	}
 	if !m.SourceV4.Is4() {
 		return fmt.Errorf("source_v4 %q is not an IPv4 address", m.SourceV4)
@@ -203,6 +212,9 @@ func DefaultConfig() *Config {
 		RIBTTL:         DefaultRIBTTL,
 		LinkMap:        map[string]string{},
 		GatewayDevices: map[string][]string{},
+		MPLS: MPLSConfig{
+			PushTimeout: defaultMPLSPushTimeout,
+		},
 		NetlinkMonitor: NetlinkMonitorConfig{
 			TableName:       "kernel",
 			DefaultPriority: 100,

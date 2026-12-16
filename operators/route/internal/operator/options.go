@@ -297,12 +297,14 @@ func WithGatewayActuatorOnFIBBuilt(fn func(module string, stats FIBBuildStats)) 
 
 type mplsActuatorOptions struct {
 	DialOptions []grpc.DialOption
+	PushTimeout time.Duration
 	Log         *zap.Logger
 }
 
 func newMPLSActuatorOptions() *mplsActuatorOptions {
 	return &mplsActuatorOptions{
-		Log: zap.NewNop(),
+		PushTimeout: defaultMPLSPushTimeout,
+		Log:         zap.NewNop(),
 	}
 }
 
@@ -321,6 +323,13 @@ func WithMPLSActuatorLog(log *zap.Logger) MPLSActuatorOption {
 func WithMPLSActuatorDialOptions(dialOptions ...grpc.DialOption) MPLSActuatorOption {
 	return func(o *mplsActuatorOptions) {
 		o.DialOptions = append(o.DialOptions, dialOptions...)
+	}
+}
+
+// WithMPLSActuatorPushTimeout bounds the push of one MPLS table.
+func WithMPLSActuatorPushTimeout(timeout time.Duration) MPLSActuatorOption {
+	return func(o *mplsActuatorOptions) {
+		o.PushTimeout = timeout
 	}
 }
 

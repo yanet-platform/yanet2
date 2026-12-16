@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/yanet-platform/yanet2/operators/route/internal/rib"
 )
@@ -241,8 +242,8 @@ func Test_MPLSRIB_LongestMatch_MarksBest(t *testing.T) {
 	update(t, mplsRib, session, preferred)
 
 	require.Equal(t, []rib.MPLSPath{
-		{Route: stamped(session, preferred)[0], IsBest: true},
-		{Route: stamped(session, backup)[0], IsBest: false},
+		{Route: *stamped(session, preferred)[0], IsBest: true},
+		{Route: *stamped(session, backup)[0], IsBest: false},
 	}, fixedPrefixPaths(t, mplsRib))
 }
 
@@ -350,7 +351,7 @@ func Test_MPLSRIB_Count_MatchesReference(t *testing.T) {
 // walking them, and the tunnels of best published to those prefixes.
 func referenceCount(
 	paths map[referenceKey]rib.Route,
-	best []rib.Route,
+	best []*rib.Route,
 	include func(prefix netip.Prefix) bool,
 ) rib.MPLSCount {
 	count := rib.MPLSCount{Routes: map[rib.RouteSourceID]int{}}
@@ -382,7 +383,7 @@ func Test_MPLSRIB_LongestMatch(t *testing.T) {
 	prefix, paths, ok := mplsRib.LongestMatch(netip.MustParseAddr("10.1.2.3"))
 	require.True(t, ok)
 	require.Equal(t, narrow.Prefix, prefix)
-	require.Equal(t, []rib.MPLSPath{{Route: stamped(session, narrow)[0], IsBest: true}}, paths)
+	require.Equal(t, []rib.MPLSPath{{Route: *stamped(session, narrow)[0], IsBest: true}}, paths)
 
 	_, _, ok = mplsRib.LongestMatch(netip.MustParseAddr("192.0.2.1"))
 	require.False(t, ok)
@@ -455,11 +456,13 @@ func update(t *testing.T, mplsRib *rib.MPLSRIB, session uint64, route rib.Route)
 }
 
 // stamped returns the routes as the RIB holds them for the session.
-func stamped(session uint64, routes ...rib.Route) []rib.Route {
+func stamped(session uint64, routes ...rib.Route) []*rib.Route {
+	stamped := make([]*rib.Route, len(routes))
 	for idx := range routes {
 		routes[idx].SessionID = session
+		stamped[idx] = &routes[idx]
 	}
-	return routes
+	return stamped
 }
 
 // mplsRoute returns an IPv6 MPLS route to the prefix through a nexthop, with
@@ -533,9 +536,9 @@ func referenceBest(paths map[referenceKey]rib.Route) []publishedTunnel {
 		}
 	}
 
-	routes := make([]rib.Route, 0, len(tunnels))
+	routes := make([]*rib.Route, 0, len(tunnels))
 	for _, route := range tunnels {
-		routes = append(routes, route)
+		routes = append(routes, &route)
 	}
 	return publishedTunnels(routes)
 }
@@ -548,7 +551,7 @@ func rankOf(route rib.Route) uint32 {
 
 // publishedTunnels returns the tunnels of the routes sorted by prefix,
 // nexthop and RD.
-func publishedTunnels(routes []rib.Route) []publishedTunnel {
+func publishedTunnels(routes []*rib.Route) []publishedTunnel {
 	tunnels := make([]publishedTunnel, 0, len(routes))
 	for _, route := range routes {
 		tunnels = append(tunnels, publishedTunnel{
@@ -579,4 +582,130 @@ func fixedPrefixPaths(t *testing.T, mplsRib *rib.MPLSRIB) []rib.MPLSPath {
 	require.True(t, ok)
 	require.Equal(t, netip.MustParsePrefix("2001:db8:1::/48"), prefix)
 	return paths
+}
+
+// Test_MPLSRIB_Best_ConcurrentReplacement verifies that old snapshots
+// retain both original paths as a writer replaces and withdraws them.
+// A reader must never see half of a batch.
+func Test_MPLSRIB_Best_ConcurrentReplacement(t *testing.T) {
+	table, session := newMPLSRIB()
+	first := mplsRoute("2001:db8:1::/48", "2001:db8::1", 100)
+	second := mplsRoute("2001:db8:1::/48", "2001:db8::2", 100)
+	second.RD = 2
+	require.True(t, table.Update(session, first, second))
+	original := table.Best()
+	require.Len(t, original, 2)
+
+	var workers errgroup.Group
+	workers.Go(func() error {
+		for idx := range 128 {
+			left, right := first, second
+			left.MplsLabelStack = []uint32{uint32(idx + 200)}
+			right.MplsLabelStack = left.MplsLabelStack
+			table.Update(session, left, right)
+		}
+		return nil
+	})
+	for range 128 {
+		snapshot := table.Best()
+		require.Len(t, snapshot, 2)
+		require.Equal(t, snapshot[0].Label(), snapshot[1].Label())
+	}
+	require.NoError(t, workers.Wait())
+	withdrawn := second
+	withdrawn.ToRemove = true
+	update(t, table, session, withdrawn)
+	require.Len(t, table.Best(), 1)
+	require.Equal(t, stamped(session, first, second), original)
+}
+
+// Benchmark_MPLSRIB_Best measures repeated snapshots of a populated VPN
+// table with two equal-cost tunnels and one backup path per prefix.
+func Benchmark_MPLSRIB_Best(b *testing.B) {
+	table, session := newMPLSRIB()
+	paths := []rib.Route{
+		peerRoute("198.51.100.1", 200, 1),
+		peerRoute("198.51.100.2", 200, 1),
+		peerRoute("198.51.100.3", 100, 1),
+	}
+	const prefixes = 32768
+	for idx := range prefixes {
+		prefix := netip.PrefixFrom(netip.AddrFrom4([4]byte{10, byte(idx >> 8), byte(idx), 0}), 24)
+		for path := range paths {
+			paths[path].Prefix = prefix
+			paths[path].NextHop = paths[path].Peer
+		}
+		table.Update(session, paths...)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if len(table.Best()) != 2*prefixes {
+			b.Fatal("unexpected ECMP size")
+		}
+	}
+}
+
+// Benchmark_MPLSRIB_Import measures inserting 32 paths per prefix.
+func Benchmark_MPLSRIB_Import(b *testing.B) {
+	for _, winners := range []int{1, 8, 32} {
+		b.Run(fmt.Sprintf("winners_%d", winners), func(b *testing.B) {
+			var routes []rib.Route
+			for path := range 32 {
+				for prefix := range 256 {
+					route := weightedRoute(uint64(path+1), 1)
+					route.Prefix = netip.PrefixFrom(netip.AddrFrom4([4]byte{10, byte(prefix), 0, 0}), 24)
+					route.MplsLabelStack = []uint32{uint32(100 + path)}
+					if path < winners {
+						route.Pref = 200
+					}
+					routes = append(routes, route)
+				}
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				table, session := newMPLSRIB()
+				for _, route := range routes {
+					table.Update(session, route)
+				}
+			}
+		})
+	}
+}
+
+// Test_MPLSRIB_IncrementalSelection verifies that moving or demoting a
+// winning path restores hidden alternatives in tunnel order.
+func Test_MPLSRIB_IncrementalSelection(t *testing.T) {
+	table, session := newMPLSRIB()
+	apply := func(route rib.Route, winners ...rib.Route) {
+		t.Helper()
+		require.True(t, table.Update(session, route))
+		require.Equal(t, stamped(session, winners...), table.Best())
+	}
+	first := weightedRoute(2, 1)
+	first.Pref = 100
+	second := weightedRoute(3, 2)
+	second.Pref = 100
+	second.MplsLabelStack = []uint32{50}
+	apply(first, first)
+	apply(second, second, first)
+	snapshot := table.Best()
+
+	backup := weightedRoute(4, 3)
+	apply(backup, second, first)
+	backup.ToRemove = true
+	apply(backup, second, first)
+
+	duplicate := weightedRoute(1, 4)
+	duplicate.Pref = 100
+	apply(duplicate, second, duplicate)
+	apply(first, second, duplicate)
+
+	// A moved representative unmasks the previous winner of its tunnel.
+	duplicate.MplsLabelStack = []uint32{75}
+	apply(duplicate, second, duplicate, first)
+	duplicate.Pref = 200
+	apply(duplicate, duplicate)
+	duplicate.Pref = 50
+	apply(duplicate, second, first)
+	require.Equal(t, stamped(session, second, first), snapshot)
 }

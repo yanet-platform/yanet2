@@ -91,10 +91,8 @@ func Test_ReadinessScopeSpecs_ConfigurationMappings(t *testing.T) {
 		{
 			name: "configured mpls sources add an mpls scope per gateway",
 			configure: func(config *Config) {
-				config.MPLS = MPLSConfig{
-					SourceV4: netip.MustParseAddr("192.0.2.254"),
-					SourceV6: netip.MustParseAddr("2001:db8::fe"),
-				}
+				config.MPLS.SourceV4 = netip.MustParseAddr("192.0.2.254")
+				config.MPLS.SourceV6 = netip.MustParseAddr("2001:db8::fe")
 			},
 			expectedIntervals: map[string]time.Duration{
 				"fib:gw0:route0": 10 * time.Second,

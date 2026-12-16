@@ -31,7 +31,7 @@ func Test_MPLSSource_BuildAndChanged(t *testing.T) {
 	require.NotContains(t, snapshot.Tables, "route0")
 	require.False(t, source.Changed())
 
-	require.True(t, ribRef.Update(session, testMPLSRoute("10.0.0.0/24", "198.51.100.1", 100, 0)))
+	require.True(t, ribRef.Update(session, *testMPLSRoute("10.0.0.0/24", "198.51.100.1", 100, 0)))
 	require.True(t, source.Changed())
 
 	snapshot = source.Build()
@@ -48,7 +48,7 @@ func Test_MPLSSource_ReusesBestUntilChange(t *testing.T) {
 	session := ribRef.NewSession()
 
 	route := testMPLSRoute("10.0.0.0/24", "198.51.100.1", 100, 0)
-	require.True(t, ribRef.Update(session, route))
+	require.True(t, ribRef.Update(session, *route))
 	first := source.Build().Tables["route0"]
 	require.Len(t, first, 1)
 
@@ -56,7 +56,7 @@ func Test_MPLSSource_ReusesBestUntilChange(t *testing.T) {
 	require.Same(t, &first[0], &second[0], "an unchanged MPLS RIB must not select its routes again")
 
 	route.MplsLabelStack = []uint32{200}
-	require.True(t, ribRef.Update(session, route))
+	require.True(t, ribRef.Update(session, *route))
 	third := source.Build().Tables["route0"]
 	require.Len(t, third, 1)
 	require.Equal(t, []uint32{200}, third[0].MplsLabelStack)
@@ -71,11 +71,11 @@ func Test_MPLSSource_EmptiedRIBStaysAsEmptyTable(t *testing.T) {
 	session := ribRef.NewSession()
 
 	route := testMPLSRoute("10.0.0.0/24", "198.51.100.1", 100, 0)
-	require.True(t, ribRef.Update(session, route))
+	require.True(t, ribRef.Update(session, *route))
 	require.Len(t, source.Build().Tables["route0"], 1)
 
 	route.ToRemove = true
-	require.True(t, ribRef.Update(session, route))
+	require.True(t, ribRef.Update(session, *route))
 	snapshot := source.Build()
 	require.Contains(t, snapshot.Tables, "route0")
 	require.Empty(t, snapshot.Tables["route0"])

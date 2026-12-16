@@ -19,17 +19,15 @@ import (
 	"github.com/yanet-platform/yanet2/operators/route/internal/rib"
 )
 
-// mplsPushTimeout bounds the push of one MPLS table.
-const mplsPushTimeout = 10 * time.Second
-
 // MPLSActuator publishes the MPLS tables to one gateway through route-mpls
 // CreateConfig.
 type MPLSActuator struct {
-	name    string
-	conn    *grpc.ClientConn
-	client  routemplspb.RouteMPLSServiceClient
-	sources MPLSConfig
-	log     *zap.Logger
+	name        string
+	conn        *grpc.ClientConn
+	client      routemplspb.RouteMPLSServiceClient
+	sources     MPLSConfig
+	pushTimeout time.Duration
+	log         *zap.Logger
 }
 
 // NewMPLSActuator dials the gateway and returns an actuator that builds
@@ -55,11 +53,12 @@ func NewMPLSActuator(
 	}
 
 	return &MPLSActuator{
-		name:    cfg.Name,
-		conn:    conn,
-		client:  routemplspb.NewRouteMPLSServiceClient(conn),
-		sources: sources,
-		log:     log,
+		name:        cfg.Name,
+		conn:        conn,
+		client:      routemplspb.NewRouteMPLSServiceClient(conn),
+		sources:     sources,
+		pushTimeout: opts.PushTimeout,
+		log:         log,
 	}, nil
 }
 
@@ -100,7 +99,7 @@ type mplsTable struct {
 }
 
 // buildTable refuses a table without rules.
-func (m *MPLSActuator) buildTable(name string, routes []rib.Route) (mplsTable, error) {
+func (m *MPLSActuator) buildTable(name string, routes []*rib.Route) (mplsTable, error) {
 	rules, skipped := BuildMPLSRules(routes, m.sources)
 	if len(skipped) > 0 {
 		m.log.Warn("left MPLS routes with an invalid prefix out of the table",
@@ -122,7 +121,7 @@ func (m *MPLSActuator) buildTable(name string, routes []rib.Route) (mplsTable, e
 }
 
 func (m *MPLSActuator) push(ctx context.Context, table mplsTable) error {
-	ctx, cancel := context.WithTimeout(ctx, mplsPushTimeout)
+	ctx, cancel := context.WithTimeout(ctx, m.pushTimeout)
 	defer cancel()
 
 	_, err := m.client.CreateConfig(ctx, &routemplspb.CreateConfigRequest{
@@ -149,10 +148,13 @@ type mplsGateway struct {
 
 // mplsFanOut applies the MPLS state to every gateway at once.
 type mplsFanOut struct {
+	Source   *MPLSSource
 	gateways []mplsGateway
 }
 
-func (m *mplsFanOut) Apply(ctx context.Context, snapshot MPLSSnapshot) error {
+func (m *mplsFanOut) Apply(ctx context.Context, _ struct{}) error {
+	// Take one snapshot for all gateways after the previous push completes.
+	snapshot := m.Source.Build()
 	errs := make([]error, len(m.gateways))
 
 	var wg errgroup.Group
@@ -180,10 +182,10 @@ func (m *mplsFanOut) Close() error {
 // L3 change never republishes them and their failures never hold the FIBs
 // back.
 type mplsLoop struct {
-	source     *MPLSSource
-	desired    *operator.Rebuilder[MPLSSnapshot]
+	changed    chan struct{}
+	desired    *operator.Latest[struct{}]
 	fanOut     *mplsFanOut
-	reconciler *operator.Reconciler[MPLSSnapshot]
+	reconciler *operator.Reconciler[struct{}]
 	interval   time.Duration
 }
 
@@ -199,6 +201,10 @@ func newMPLSLoop(
 		o(opts)
 	}
 
+	if err := cfg.MPLS.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid MPLS config: %w", err)
+	}
+
 	gateways := make([]mplsGateway, 0, len(cfg.Gateways))
 	for _, gw := range cfg.Gateways {
 		actuator, err := NewMPLSActuator(
@@ -206,6 +212,7 @@ func newMPLSLoop(
 			cfg.MPLS,
 			WithMPLSActuatorLog(opts.Log),
 			WithMPLSActuatorDialOptions(opts.DialOptions...),
+			WithMPLSActuatorPushTimeout(cfg.MPLS.PushTimeout),
 		)
 		if err != nil {
 			for _, gateway := range gateways {
@@ -222,13 +229,11 @@ func newMPLSLoop(
 			},
 		})
 	}
-	fanOut := &mplsFanOut{gateways: gateways}
-
-	source := NewMPLSSource(reader)
-	desired := operator.NewRebuilder(source.Build)
+	fanOut := &mplsFanOut{Source: NewMPLSSource(reader), gateways: gateways}
+	desired := operator.NewLatest[struct{}]()
 	reconciler := operator.NewReconciler(
 		fanOut,
-		desired.Latest(),
+		desired,
 		operator.WithReconcileInterval(reconcileInterval(cfg)),
 		operator.WithReconcileBackoff(
 			cfg.Reconcile.InitialBackoff.Unwrap(),
@@ -238,7 +243,7 @@ func newMPLSLoop(
 	)
 
 	return &mplsLoop{
-		source:     source,
+		changed:    make(chan struct{}, 1),
 		desired:    desired,
 		fanOut:     fanOut,
 		reconciler: reconciler,
@@ -247,16 +252,36 @@ func newMPLSLoop(
 }
 
 func (m *mplsLoop) Invalidate() {
-	m.desired.Invalidate()
+	select {
+	case m.changed <- struct{}{}:
+	default:
+	}
 }
 
-// Runners returns the loop's rebuilder, reconciler and poll of unreported
-// MPLS changes.
+// signalChanges keeps the rebuild window but publishes only wakeups. A slow
+// apply can skip every intermediate version and read the latest best routes.
+func (m *mplsLoop) signalChanges(ctx context.Context) error {
+	for {
+		m.desired.Publish(struct{}{})
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(operator.RebuildWindow):
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-m.changed:
+		}
+	}
+}
+
+// Runners returns the MPLS change notifier, reconciler and fallback poll.
 func (m *mplsLoop) Runners() []operator.Runner {
 	return []operator.Runner{
-		m.desired.Run,
+		m.signalChanges,
 		m.reconciler.Run,
-		pollChanges(m.source.Changed, m.desired.Invalidate, m.interval),
+		pollChanges(m.fanOut.Source.Changed, m.Invalidate, m.interval),
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -167,6 +168,75 @@ func Test_Config_LoadMPLSSources(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tc.enabled, config.MPLS.Enabled())
 			require.Equal(t, tc.community, config.MPLS.WeightCommunity)
+		})
+	}
+}
+
+// Test_Config_LoadMPLSPushTimeout verifies that the MPLS push timeout
+// defaults to ten seconds and must be positive only when MPLS is enabled.
+func Test_Config_LoadMPLSPushTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		mpls    string
+		want    time.Duration
+		message string
+	}{
+		{
+			name: "omitted timeout",
+			mpls: `mpls:
+  source_v4: 192.0.2.254
+  source_v6: "2001:db8::fe"
+`,
+			want: 10 * time.Second,
+		},
+		{
+			name: "configured timeout",
+			mpls: `mpls:
+  source_v4: 192.0.2.254
+  source_v6: "2001:db8::fe"
+  push_timeout: 45s
+`,
+			want: 45 * time.Second,
+		},
+		{
+			name: "zero timeout with MPLS disabled",
+			mpls: `mpls:
+  push_timeout: 0s
+`,
+		},
+		{
+			name: "zero timeout with MPLS enabled",
+			mpls: `mpls:
+  source_v4: 192.0.2.254
+  source_v6: "2001:db8::fe"
+  push_timeout: 0s
+`,
+			message: `failed to parse config file: mpls: push_timeout 0s is not positive`,
+		},
+		{
+			name: "negative timeout",
+			mpls: `mpls:
+  source_v4: 192.0.2.254
+  source_v6: "2001:db8::fe"
+  push_timeout: -1s
+`,
+			message: `failed to parse config file: mpls: push_timeout -1s is not positive`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := `gateways:
+  - name: numa0
+    endpoint: "[::1]:8080"
+` + tc.mpls
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(data), 0o600))
+			config, err := xcfg.LoadConfig[operator.Config](path)
+			if tc.message != "" {
+				require.EqualError(t, err, tc.message)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, config.MPLS.PushTimeout)
 		})
 	}
 }
