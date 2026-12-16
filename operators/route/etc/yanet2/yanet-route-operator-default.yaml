@@ -60,7 +60,7 @@ gateways:
 #     numa0: [kni0, eth0]
 gateway_devices: {}
 
-# MPLS tunnel sources. The operator keeps the VPN routes FeedRIB receives,
+# MPLS tunnel sources. The operator keeps the VPN routes FeedRIBBatch receives,
 # those with a route distinguisher, in one MPLS RIB per config name and
 # publishes each as the whole table of the route-mpls config of that name,
 # on every gateway. A tunnel starts at the source of its nexthop's family.
@@ -117,7 +117,7 @@ static:
 # interface names used by the netlink monitor.
 link_map: {}
 
-# RIB session TTL — stale FeedRIB sessions are garbage-collected
+# RIB session TTL — stale FeedRIBBatch sessions are garbage-collected
 # after this duration once superseded by a newer session id.
 rib_ttl: 5m
 
@@ -133,7 +133,7 @@ netlink_monitor:
 #
 # When enabled, every present module needs BIRD routes and at least one locally
 # resolved BIRD path; surviving static routes cannot substitute. Static neighbours
-# may resolve BIRD nexthops. RIB readiness also requires an active, settled FeedRIB
+# may resolve BIRD nexthops. RIB readiness also requires an active, settled FeedRIBBatch
 # session and nonempty content. Disable expectation for static-only deployments:
 # RIB readiness then follows route presence, and publication keeps the general
 # empty-input and empty-FIB guards without requiring BIRD.

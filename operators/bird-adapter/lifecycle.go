@@ -353,7 +353,7 @@ func (m *AdapterService) onAttemptEnded(imp *lifecycleImport, err error) {
 	// The route operator closes the stream itself only when another writer
 	// of the same RIB has taken the session over, so that ending never
 	// counts as a healthy run.
-	if errors.Is(err, errFeedRIBClosedByServer) {
+	if errors.Is(err, errFeedRIBBatchClosedByServer) {
 		imp.Log.Warn("route operator closed the BIRD import stream, another writer of the same RIB likely superseded it",
 			zap.Error(err),
 		)

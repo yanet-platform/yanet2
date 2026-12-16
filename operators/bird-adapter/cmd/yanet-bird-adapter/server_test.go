@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
@@ -126,6 +127,24 @@ func Test_BIRDConfig_Validate(t *testing.T) {
 				Sockets: validSockets,
 			},
 			wantErr: false,
+		},
+		{
+			name: "negative dump threshold",
+			cfg: BIRDConfig{
+				Name:          "route0",
+				Sockets:       validSockets,
+				DumpThreshold: -1,
+			},
+			wantErr: true,
+		},
+		{
+			name: "negative dump timeout",
+			cfg: BIRDConfig{
+				Name:        "route0",
+				Sockets:     validSockets,
+				DumpTimeout: -time.Second,
+			},
+			wantErr: true,
 		},
 	}
 

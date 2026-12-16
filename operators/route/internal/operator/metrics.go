@@ -83,20 +83,20 @@ func WithNetlinkMonitorMetrics() MetricsOption {
 	}
 }
 
-// OnRIBSessionStart records that a FeedRIB stream session began for the
+// OnRIBSessionStart records that a FeedRIBBatch stream session began for the
 // named module config.
 func (m *Metrics) OnRIBSessionStart(name string, sessionID uint64) {
 	m.ribSessionCounter(m.ribSessionStarts, name).Inc()
 }
 
-// OnRIBSessionEnd records that a FeedRIB stream session ended for the
+// OnRIBSessionEnd records that a FeedRIBBatch stream session ended for the
 // named module config.
 func (m *Metrics) OnRIBSessionEnd(name string, sessionID uint64) {
 	m.ribSessionCounter(m.ribSessionEnds, name).Inc()
 }
 
 // OnRIBUpdate records that a batch of n routes was applied to a RIB
-// through a FeedRIB stream session.
+// through a FeedRIBBatch stream session.
 //
 // Unary route mutations (InsertRoute/DeleteRoute) and static-config
 // seeding also change RIB contents but are not counted here — they are

@@ -20,7 +20,7 @@ import (
 )
 
 // ribReadiness drives the rib readiness scope (and, when BIRD is expected,
-// the bird-session scope) from FeedRIB session signals and a sampling loop.
+// the bird-session scope) from FeedRIBBatch session signals and a sampling loop.
 type ribReadiness interface {
 	OnSessionStart(name string, sessionID uint64)
 	OnUpdate(n int)

@@ -62,7 +62,7 @@ func convertLargeCommunity(community rib.LargeCommunity) *LargeCommunity {
 // sender never reach the RIB.
 func ToRIBRoute(route *Route, toRemove bool) (*rib.Route, error) {
 	if route == nil {
-		return nil, fmt.Errorf("update.Route cannot be nil")
+		return nil, fmt.Errorf("route cannot be nil")
 	}
 	prefix, err := route.GetPrefix().ToPrefix()
 	if err != nil {

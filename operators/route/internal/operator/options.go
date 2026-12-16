@@ -115,7 +115,7 @@ func WithRouteServiceMPLSRIBStore(store *MPLSRIBStore) RouteServiceOption {
 	}
 }
 
-// WithRouteServiceRIBTTL sets the TTL applied to FeedRIB cleanup tasks.
+// WithRouteServiceRIBTTL sets the TTL applied to FeedRIBBatch cleanup tasks.
 func WithRouteServiceRIBTTL(ttl time.Duration) RouteServiceOption {
 	return func(o *routeServiceOptions) {
 		o.RIBTTL = ttl
@@ -155,7 +155,7 @@ func WithRouteServiceLog(log *zap.Logger) RouteServiceOption {
 }
 
 // WithRouteServiceOnRIBSessionStart registers a callback invoked when a new
-// FeedRIB stream session begins for the named config.
+// FeedRIBBatch stream session begins for the named config.
 //
 // The callback receives the config name and the session id assigned by
 // ribRef.NewSession for the new stream.
@@ -176,7 +176,7 @@ func WithRouteServiceOnRIBUpdate(fn func(n int)) RouteServiceOption {
 }
 
 // WithRouteServiceOnRIBSessionEnd registers a callback invoked when a
-// FeedRIB stream session ends for the named config.
+// FeedRIBBatch stream session ends for the named config.
 //
 // The callback receives the config name and the session id that ended, so
 // the callee can discard events from superseded sessions.

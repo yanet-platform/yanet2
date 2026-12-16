@@ -88,6 +88,10 @@ func (m *Update) Validate() error {
 	return nil
 }
 
+func (m *FeedRIBBatchRequest) Validate() error {
+	return commonpb.ValidateModuleName("name", m.GetName())
+}
+
 func validateSourceID(sourceID RouteSourceID) error {
 	if sourceID == RouteSourceID_ROUTE_SOURCE_ID_UNKNOWN {
 		return errors.New("source_id is required")

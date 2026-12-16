@@ -2,7 +2,7 @@
 
 The route operator exposes four readiness dimensions, each as its own scope:
 FIB apply and configured static-path resolution per gateway, neighbour
-observations, the RIB content, and (optionally) the BIRD FeedRIB transport session.
+observations, the RIB content, and (optionally) the BIRD FeedRIBBatch transport session.
 
 - gRPC FQN: `operators.route.operatorpb.v1.ReadinessService`
 - Service implementation: the operator framework (`common/go/operator`)
@@ -17,7 +17,7 @@ observations, the RIB content, and (optionally) the BIRD FeedRIB transport sessi
 | `fib:<gateway>:<module>` | Per-gateway FIB apply and configured static-path resolution. |
 | `neighbours`             | Local neighbour discovery or accepted external snapshots. |
 | `rib`                    | Routing information base content readiness.          |
-| `bird-session`           | BIRD FeedRIB transport liveness (only when `readiness.expect_bird`). |
+| `bird-session`           | BIRD FeedRIBBatch transport liveness (only when `readiness.expect_bird`). |
 
 One `fib` scope per gateway, named `fib:<gateway.name>:<function.module>`.
 `bird-session` is only registered when `readiness.expect_bird` is true
@@ -47,7 +47,7 @@ also contain BIRD route records and at least one BIRD path resolved through a
 neighbour on an allowed device. Surviving static routes cannot satisfy either
 requirement or mask the loss of all local BIRD forwarding. Neighbour provenance
 does not matter: statically supplied neighbours may resolve BIRD nexthops.
-This gate checks route content and local resolution, not FeedRIB session state.
+This gate checks route content and local resolution, not FeedRIBBatch session state.
 Set `readiness.expect_bird: false` for static-only deployments; nonempty static
 forwarding may then publish without BIRD, while all general empty-state guards
 remain active.
@@ -140,7 +140,7 @@ has applied at least one route update and the update rate then stays below
 starts a session, including the heartbeat an adapter sends about a second
 after its stream opens, so a session can be active before its table arrives;
 routes left by an older session never settle it on their own. States depend on
-whether a FeedRIB session is active:
+whether a FeedRIBBatch session is active:
 
 - No session active (cold start before an adapter connects, or after a session
   ended):
@@ -166,7 +166,7 @@ otherwise `STATE_NOT_READY` (`NO_ROUTES`). Session events are ignored.
 
 ### `bird-session`
 
-Reflects BIRD FeedRIB transport liveness. State and reason over the lifecycle:
+Reflects BIRD FeedRIBBatch transport liveness. State and reason over the lifecycle:
 
 - Before the first session: `STATE_DEGRADED`, reason `NO_SESSION` (seeded at
   construction).

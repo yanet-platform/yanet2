@@ -91,6 +91,13 @@ func DefaultServerConfig() *ServerConfig {
 type BIRDConfig struct {
 	Name    string   `yaml:"name"`
 	Sockets []string `yaml:"sockets"`
+	// DumpThreshold is how many routes the import collects before it sends
+	// them and commits them, zero for the import default.
+	DumpThreshold int `yaml:"dump_threshold"`
+	// DumpTimeout is how long the import waits after the first collected
+	// route before it sends and commits fewer routes, zero for the import
+	// default.
+	DumpTimeout time.Duration `yaml:"dump_timeout"`
 }
 
 func (m *BIRDConfig) Default() {
@@ -100,6 +107,8 @@ func (m *BIRDConfig) Default() {
 			"/var/run/bird/yanet-master4.sock",
 			"/var/run/bird/yanet-master6.sock",
 		},
+		DumpThreshold: 10_000,
+		DumpTimeout:   time.Second,
 	}
 }
 
@@ -111,6 +120,12 @@ func (m *BIRDConfig) Validate() error {
 
 	if len(m.Sockets) == 0 {
 		return errors.New("at least one socket must be configured")
+	}
+	if m.DumpThreshold < 0 {
+		return fmt.Errorf("dump_threshold %d must not be negative", m.DumpThreshold)
+	}
+	if m.DumpTimeout < 0 {
+		return fmt.Errorf("dump_timeout %s must not be negative", m.DumpTimeout)
 	}
 
 	return nil
@@ -237,6 +252,12 @@ func runStartupImport(ctx context.Context, log *zap.Logger, svc *birdAdapter.Ada
 
 	importCfg := bird.DefaultConfig()
 	importCfg.Sockets = cfg.Sockets
+	if cfg.DumpThreshold != 0 {
+		importCfg.DumpThreshold = cfg.DumpThreshold
+	}
+	if cfg.DumpTimeout != 0 {
+		importCfg.DumpTimeout = cfg.DumpTimeout
+	}
 
 	params := birdAdapter.ImportParams{
 		Name:     cfg.Name,

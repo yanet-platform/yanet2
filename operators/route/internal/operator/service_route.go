@@ -399,29 +399,147 @@ func (m *RouteService) LookupMPLSRoute(
 	return response, nil
 }
 
-// FeedRIB receives a stream of route updates and applies them to the
-// matching RIB. Session semantics mirror the legacy route-module
-// implementation: a new stream supersedes any prior session for the
-// same RIB and stale routes are cleaned up after RIBTTL.
+type feedMessage struct {
+	Update *operatorpb.FeedRIBBatchRequest
+	Err    error
+}
+
+// feedReader starts reading ahead when the first batch arrives.
+type feedReader struct {
+	stream  operatorpb.RouteService_FeedRIBBatchServer
+	pending chan feedMessage
+	taken   chan struct{}
+	stop    chan struct{}
+}
+
+func (m *feedReader) read() feedMessage {
+	update, err := m.stream.Recv()
+	return feedMessage{Update: update, Err: err}
+}
+
+func (m *feedReader) Next() feedMessage {
+	if m.pending == nil {
+		message := m.read()
+		if message.Err == nil && !message.Update.GetHeartbeat() && len(message.Update.GetUpdates()) > 0 {
+			m.pending = make(chan feedMessage, 1)
+			m.taken = make(chan struct{})
+			m.stop = make(chan struct{})
+			go m.readAhead()
+		}
+		return message
+	}
+
+	message := <-m.pending
+	if message.Err == nil && len(message.Update.GetUpdates()) > 0 {
+		m.taken <- struct{}{}
+	}
+	return message
+}
+
+// readAhead lets a flush wait in the queue while decoding the next batch.
+// A data message must reach the writer before another read can start.
+func (m *feedReader) readAhead() {
+	for {
+		select {
+		case <-m.stop:
+			return
+		default:
+		}
+		message := m.read()
+		select {
+		case m.pending <- message:
+		case <-m.stop:
+			return
+		}
+		if message.Err != nil {
+			return
+		}
+		if len(message.Update.GetUpdates()) > 0 {
+			select {
+			case <-m.taken:
+			case <-m.stop:
+				return
+			}
+		}
+	}
+}
+
+// Close releases a queued reader on early session termination. gRPC
+// cancels any in-flight receive when the handler returns.
+func (m *feedReader) Close() {
+	if m.stop != nil {
+		close(m.stop)
+	}
+}
+
+// FeedRIBBatch overlaps receiving the next batch with applying the current one.
 //
 // A route with a route distinguisher goes to the MPLS RIB of the same name
 // and does not count towards the RIB readiness. A flush reports only the
 // kinds of routes that arrived since the previous one.
-func (m *RouteService) FeedRIB(stream operatorpb.RouteService_FeedRIBServer) error {
+func (m *RouteService) FeedRIBBatch(stream operatorpb.RouteService_FeedRIBBatchServer) error {
+	reader := feedReader{stream: stream}
+	defer reader.Close()
 	var (
-		update        *operatorpb.Update
 		name          string
 		err           error
 		ribRef        *rib.RIB
 		sessionID     uint64
 		mplsRef       *rib.MPLSRIB
 		mplsSessionID uint64
-		// Whether a route of each kind landed since the previous flush.
-		l3Pending   bool
-		mplsPending bool
+		l3Pending     bool
+		mplsPending   bool
 	)
+	// The routes of one message, split by RIB. Their storage is reused for
+	// the next message; the RIBs copy the routes they store.
+	var l3Routes, mplsRoutes []rib.Route
+	// applyRoutes writes the routes of one message with one Update per RIB,
+	// so a batch takes each RIB lock once. Each RIB still sees its routes in
+	// the order they were sent.
+	applyRoutes := func(changes []*operatorpb.FeedRIBBatchRequest_Update) bool {
+		clear(l3Routes)
+		clear(mplsRoutes)
+		l3Routes, mplsRoutes = l3Routes[:0], mplsRoutes[:0]
+		for _, change := range changes {
+			route, err := operatorpb.ToRIBRoute(change.GetRoute(), change.GetIsDelete())
+			if err != nil {
+				// An unconvertible route never reaches Update's fence, so a
+				// superseded stream is closed here and its cleanup scheduled.
+				if !ribRef.IsActive(sessionID) {
+					return false
+				}
+				m.log.Error("failed to convert proto route to RIB route",
+					zap.Uint64("session_id", sessionID),
+					zap.Error(err),
+				)
+				continue
+			}
+			if route.RD != 0 {
+				mplsRoutes = append(mplsRoutes, m.mplsRoute(*route))
+			} else {
+				l3Routes = append(l3Routes, *route)
+			}
+		}
+		if len(mplsRoutes) > 0 {
+			if !mplsRef.Update(mplsSessionID, mplsRoutes...) {
+				return false
+			}
+			mplsPending = true
+		}
+		if len(l3Routes) > 0 {
+			if !ribRef.Update(sessionID, l3Routes...) {
+				return false
+			}
+			l3Pending = true
+			m.onRIBUpdate(len(l3Routes))
+		}
+		return true
+	}
+
 	for {
-		update, err = stream.Recv()
+		message := reader.Next()
+		update := message.Update
+		err = message.Err
 		if err == io.EOF {
 			err = stream.SendAndClose(&operatorpb.UpdateSummary{})
 			break
@@ -437,7 +555,7 @@ func (m *RouteService) FeedRIB(stream operatorpb.RouteService_FeedRIBServer) err
 			ribRef = m.getOrCreateRib(name)
 			mplsRef = m.mplsRIBs.GetOrCreate(name)
 			sessionID, mplsSessionID = m.newSessions(ribRef, mplsRef)
-			m.log.Info("started FeedRIB session",
+			m.log.Info("started FeedRIBBatch session",
 				zap.Uint64("session_id", sessionID),
 				zap.String("name", name),
 			)
@@ -452,71 +570,39 @@ func (m *RouteService) FeedRIB(stream operatorpb.RouteService_FeedRIBServer) err
 			}
 		}
 
-		// A heartbeat only proves the stream alive to its sender and changes
-		// no routes, but a superseded stream ends on it like on a flush.
-		if update.GetHeartbeat() {
-			if !ribRef.IsActive(sessionID) {
+		if !update.GetHeartbeat() && len(update.GetUpdates()) > 0 {
+			if !applyRoutes(update.GetUpdates()) {
 				err = m.terminateFeedRIBSession(stream, name, sessionID)
 				break
 			}
 			continue
 		}
 
-		if update.GetRoute() == nil {
-			// A flush never reaches Update's fence, so a superseded stream is
-			// closed here and its cleanup scheduled.
-			if !ribRef.IsActive(sessionID) {
-				err = m.terminateFeedRIBSession(stream, name, sessionID)
-				break
-			}
-			m.log.Info("flushed routes due to FeedRIB flush event",
-				zap.Uint64("session_id", sessionID),
-				zap.String("name", name),
-				zap.Bool("l3_changed", l3Pending),
-				zap.Bool("mpls_changed", mplsPending),
-			)
-			if l3Pending {
-				m.onChanged()
-			}
-			if mplsPending {
-				m.onMPLSChanged()
-			}
-			l3Pending, mplsPending = false, false
-			continue
-		}
-
-		route, convertErr := operatorpb.ToRIBRoute(update.GetRoute(), update.GetIsDelete())
-		if convertErr != nil {
-			// An unconvertible route never reaches Update's fence, so a
-			// superseded stream is closed here and its cleanup scheduled.
-			if !ribRef.IsActive(sessionID) {
-				err = m.terminateFeedRIBSession(stream, name, sessionID)
-				break
-			}
-			m.log.Error("failed to convert proto route to RIB route",
-				zap.Uint64("session_id", sessionID),
-				zap.Error(convertErr),
-			)
-			continue
-		}
-		if route.RD != 0 {
-			if !mplsRef.Update(mplsSessionID, m.mplsRoute(*route)) {
-				err = m.terminateFeedRIBSession(stream, name, sessionID)
-				break
-			}
-			mplsPending = true
-			continue
-		}
-		if !ribRef.Update(sessionID, *route) {
+		// Heartbeats and flushes bypass the session check on writes.
+		if !ribRef.IsActive(sessionID) {
 			err = m.terminateFeedRIBSession(stream, name, sessionID)
 			break
 		}
-		l3Pending = true
-		m.onRIBUpdate(1)
+		if update.GetHeartbeat() {
+			continue
+		}
+		m.log.Info("flushed FeedRIBBatch routes",
+			zap.Uint64("session_id", sessionID),
+			zap.String("name", name),
+			zap.Bool("l3_changed", l3Pending),
+			zap.Bool("mpls_changed", mplsPending),
+		)
+		if l3Pending {
+			m.onChanged()
+		}
+		if mplsPending {
+			m.onMPLSChanged()
+		}
+		l3Pending, mplsPending = false, false
 	}
 
 	if ribRef != nil {
-		m.log.Info("FeedRIB session ended; scheduling cleanup",
+		m.log.Info("ended RIB session and scheduled cleanup",
 			zap.Uint64("session_id", sessionID),
 			zap.String("name", name),
 			zap.Duration("ttl", m.ribTTL),
@@ -560,11 +646,11 @@ func (m *RouteService) mplsRoute(route rib.Route) rib.Route {
 // non-writing message caught by the advisory liveness check, so any of
 // them ends a superseded stream the same way.
 func (m *RouteService) terminateFeedRIBSession(
-	stream operatorpb.RouteService_FeedRIBServer,
+	stream operatorpb.RouteService_FeedRIBBatchServer,
 	name string,
 	sessionID uint64,
 ) error {
-	m.log.Warn("terminating FeedRIB session superseded by a newer one",
+	m.log.Warn("terminating FeedRIBBatch session superseded by a newer one",
 		zap.Uint64("session_id", sessionID),
 		zap.String("name", name),
 	)
