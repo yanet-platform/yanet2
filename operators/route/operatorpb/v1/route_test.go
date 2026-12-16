@@ -229,6 +229,20 @@ func Test_Update_Validate(t *testing.T) {
 	}
 }
 
+// Test_FeedRIBBatchRequest_Validate verifies that batches, flushes and
+// heartbeats all require a RIB name.
+func Test_FeedRIBBatchRequest_Validate(t *testing.T) {
+	for _, request := range []*operatorpb.FeedRIBBatchRequest{
+		{},
+		{Heartbeat: true},
+		{Updates: []*operatorpb.FeedRIBBatchRequest_Update{{Route: &operatorpb.Route{}}}},
+	} {
+		require.EqualError(t, request.Validate(), "name is required")
+		request.Name = "route0"
+		require.NoError(t, request.Validate())
+	}
+}
+
 // Test_CountMPLSRoutesRequest_Validate verifies that MPLS route counting
 // requires a config name and rejects both family filters together.
 func Test_CountMPLSRoutesRequest_Validate(t *testing.T) {

@@ -25,14 +25,17 @@ service RouteService {
   // the current RIB and pushes it to the dataplane via the route module.
   rpc FlushRoutes(FlushRoutesRequest) returns (FlushRoutesResponse);
 
-  // FeedRIB receives a stream of route updates (typically from BIRD) and
-  // applies them to the operator's RIB. Session semantics match the
-  // legacy route-module FeedRIB.
+  // Deprecated: use FeedRIBBatch. The server returns Unimplemented.
+  rpc FeedRIB(stream Update) returns (UpdateSummary) {
+    option deprecated = true;
+  }
+
+  // FeedRIBBatch applies route updates in order. A new stream supersedes
+  // the previous session for the same RIB.
   //
-  // A route with a non-zero route_distinguisher is a VPN route: it goes to
-  // the MPLS RIB of the same name, which the operator publishes to the
-  // route-mpls module, instead of the L3 RIB.
-  rpc FeedRIB(stream Update) returns (UpdateSummary);
+  // Routes with a non-zero route distinguisher go to the MPLS RIB of
+  // the same name. The operator publishes them to the route-mpls module.
+  rpc FeedRIBBatch(stream FeedRIBBatchRequest) returns (UpdateSummary);
 
   // ListConfigs returns the names of all RIB configs known to the
   // operator.
@@ -181,6 +184,22 @@ message Update {
   // only the name of a heartbeat, ignores its other fields, and ends a
   // stream whose session another stream has superseded.
   bool heartbeat = 4;
+}
+
+// FeedRIBBatchRequest carries a batch, a flush or a heartbeat.
+// The first message selects the RIB for the lifetime of the stream.
+message FeedRIBBatchRequest {
+  // Update announces or withdraws one route.
+  message Update {
+    Route route = 1;
+    bool is_delete = 2;
+  }
+
+  string name = 1;
+  // An empty batch commits previous updates unless this is a heartbeat.
+  repeated Update updates = 2;
+  // A heartbeat checks session liveness and ignores any updates.
+  bool heartbeat = 3;
 }
 
 message UpdateSummary {}

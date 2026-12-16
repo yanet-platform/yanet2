@@ -18,7 +18,7 @@ gRPC server managing BIRD route imports:
 - Connects to `route_operator_endpoint` (route service) to send route updates
 - Manages multiple imports simultaneously
 
-**Note:** `route_operator_endpoint` is the endpoint serving the route operator's RouteService. The adapter can connect to the route operator directly or through the gateway, which proxies by service name. The adapter sends every BIRD route on FeedRIB, VPN routes with their route distinguisher, and the route operator puts those in its MPLS RIB. It publishes the MPLS tables to route-mpls itself, with the tunnel sources of its `mpls` config, so the adapter no longer needs any route-mpls access or MPLS source addresses.
+**Note:** `route_operator_endpoint` is the endpoint serving the route operator's RouteService. The adapter can connect to the route operator directly or through the gateway, which proxies by service name. The adapter sends every BIRD route on FeedRIBBatch, VPN routes with their route distinguisher, and the route operator puts those in its MPLS RIB. It publishes the MPLS tables to route-mpls itself, with the tunnel sources of its `mpls` config, so the adapter no longer needs any route-mpls access or MPLS source addresses.
 
 ### Client ([`client.go`](client.go:1))
 CLI for configuring the server:
@@ -28,7 +28,7 @@ CLI for configuring the server:
 ### Adapter Service ([`service.go`](../../service.go:1))
 Import logic:
 - Reads routes from BIRD via [`bird.Export`](../../internal/bird/export.go:1)
-- Streams updates to route service via [`FeedRIB`](../../../route/internal/operator/service_route.go:332)
+- Streams updates to route service via [`FeedRIBBatch`](../../../route/internal/operator/service_route.go)
 - Automatically reconnects on errors
 - Manages sessions for stale route cleanup
 

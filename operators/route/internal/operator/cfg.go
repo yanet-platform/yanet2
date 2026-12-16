@@ -60,7 +60,7 @@ type Config struct {
 	// A gateway absent from the map or mapped to an empty list owns every
 	// device and receives the full FIB unfiltered.
 	GatewayDevices map[string][]string `yaml:"gateway_devices"`
-	// MPLS configures the tunnels of the VPN routes FeedRIB receives.
+	// MPLS configures the tunnels of the VPN routes FeedRIBBatch receives.
 	MPLS MPLSConfig `yaml:"mpls"`
 }
 

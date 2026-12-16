@@ -51,7 +51,7 @@ func newRIBReadiness(
 }
 
 // birdRIBReadiness drives the "bird-session" and "rib" readiness scopes
-// from the shared FeedRIB callbacks and a single sampling ticker.
+// from the shared FeedRIBBatch callbacks and a single sampling ticker.
 //
 // The "bird-session" scope reflects transport liveness and never reaches
 // NOT_READY. The "rib" scope reflects route-content readiness and gates
@@ -66,7 +66,7 @@ type birdRIBReadiness struct {
 	tracker    *readiness.Tracker
 
 	// counter is the total number of route updates applied in the current
-	// session. Written by OnUpdate on the FeedRIB hot path, read by Run.
+	// session. Written by OnUpdate on the FeedRIBBatch hot path, read by Run.
 	counter atomic.Int64
 
 	// mu guards session/settle fields and the consistency of rib/bird-session
@@ -167,7 +167,7 @@ func (m *birdRIBReadiness) ribSyncingState() readinesspb.State {
 	return readinesspb.State_STATE_NOT_READY
 }
 
-// OnSessionStart is called by FeedRIB after a new BIRD import stream opens
+// OnSessionStart is called by FeedRIBBatch after a new BIRD import stream opens
 // for the given config name.
 //
 // sessionID is the id returned by ribRef.NewSession and is stored so that a
@@ -195,13 +195,13 @@ func (m *birdRIBReadiness) OnSessionStart(name string, sessionID uint64) {
 	)
 }
 
-// OnUpdate is called by FeedRIB after each successfully applied route batch,
+// OnUpdate is called by FeedRIBBatch after each successfully applied route batch,
 // with n equal to the number of routes applied.
 func (m *birdRIBReadiness) OnUpdate(n int) {
 	m.counter.Add(int64(n))
 }
 
-// OnSessionEnd is called by FeedRIB when the stream ends for the given config.
+// OnSessionEnd is called by FeedRIBBatch when the stream ends for the given config.
 //
 // sessionID must match the id passed to the most recent OnSessionStart for
 // name. If it does not, the call is from a superseded stream and is silently
@@ -342,7 +342,7 @@ func (m *birdRIBReadiness) tick(now time.Time, rate float64) {
 // staticRIBReadiness drives only the "rib" readiness scope based on
 // whether the store holds any routes, without any BIRD session awareness.
 //
-// OnSessionStart, OnUpdate, and OnSessionEnd are no-ops: FeedRIB route
+// OnSessionStart, OnUpdate, and OnSessionEnd are no-ops: FeedRIBBatch route
 // updates still get applied by RouteService regardless, but session events
 // carry no meaning for the readiness model when BIRD is not expected.
 // Run evaluates hasRoutes() once on entry and then on every SampleInterval

@@ -3,6 +3,21 @@
 Manual steps required when upgrading an existing deployment. The packaging
 does not perform these automatically.
 
+## The BIRD adapter batches FeedRIB updates
+
+The BIRD adapter now sends each dump through `FeedRIBBatch`. It splits
+the batch before the next route would push the message over 2 MiB and
+sends one flush after the entire dump.
+
+- Stop the BIRD adapter before upgrading the route operator. Start the
+  upgraded adapter once the new operator is running. Roll back both
+  components together. Mixed versions cannot import routes because the
+  new operator returns `Unimplemented` for `FeedRIB` and the old operator
+  lacks `FeedRIBBatch`.
+- For the startup import, `bird.dump_threshold` (10000) sets the number of
+  routes per dump. After `bird.dump_timeout` (1s) from the first route,
+  the adapter sends a partial dump.
+
 ## A chain of one module and a pipeline of one function keep it in their context
 
 The module ABI version goes from 65 to 66, so the dataplane, the control

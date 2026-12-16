@@ -17,6 +17,7 @@ import (
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/encoding"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -46,12 +47,16 @@ func mustNetwork(t *testing.T, s string) *commonpb.IPPrefix {
 // summary sent when the stream reaches its end.
 type feedRIBTestStream struct {
 	grpc.ServerStream
-	updates []*operatorpb.Update
-	index   int
+	updates     []*operatorpb.FeedRIBBatchRequest
+	index       int
+	terminalErr error
 }
 
-func (m *feedRIBTestStream) Recv() (*operatorpb.Update, error) {
+func (m *feedRIBTestStream) Recv() (*operatorpb.FeedRIBBatchRequest, error) {
 	if m.index == len(m.updates) {
+		if m.terminalErr != nil {
+			return nil, m.terminalErr
+		}
 		return nil, io.EOF
 	}
 
@@ -66,17 +71,17 @@ func (m *feedRIBTestStream) SendAndClose(*operatorpb.UpdateSummary) error {
 
 // channelFeedRIBStream serves updates pushed onto a channel, blocking Recv
 // until one arrives or the channel is closed, so a test can interleave two
-// concurrent FeedRIB calls in a controlled order.
+// concurrent FeedRIBBatch calls in a controlled order.
 //
 // recvCount counts completed Recv calls, so a test can assert that an
 // update already sent to the channel was never consumed.
 type channelFeedRIBStream struct {
 	grpc.ServerStream
-	updates   chan *operatorpb.Update
+	updates   chan *operatorpb.FeedRIBBatchRequest
 	recvCount int
 }
 
-func (m *channelFeedRIBStream) Recv() (*operatorpb.Update, error) {
+func (m *channelFeedRIBStream) Recv() (*operatorpb.FeedRIBBatchRequest, error) {
 	update, ok := <-m.updates
 	if !ok {
 		return nil, io.EOF
@@ -219,31 +224,54 @@ func TestLookupRoute_ThreeWay(t *testing.T) {
 	})
 }
 
-// Test_RouteService_FeedRIB_FirstNameOwnsSession verifies that the first
+// Test_RouteService_FeedRIB_Unimplemented verifies that old clients get
+// an explicit error when opening the retired stream.
+func Test_RouteService_FeedRIB_Unimplemented(t *testing.T) {
+	network := memnet.NewNetwork()
+	service := NewRouteService(neigh.NewNeighTable())
+	t.Cleanup(func() { require.NoError(t, service.Close()) })
+	serveFeedRIB(t, network.Listen("route-operator"), service)
+	connection, err := grpc.NewClient("passthrough:///route-operator",
+		grpc.WithContextDialer(network.Dial),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, connection.Close()) })
+	stream, err := operatorpb.NewRouteServiceClient(connection).FeedRIB(t.Context())
+	require.NoError(t, err)
+	_, err = stream.CloseAndRecv()
+	require.Equal(t, codes.Unimplemented, status.Code(err))
+}
+
+// Test_RouteService_FeedRIBBatch_FirstNameOwnsSession verifies that the first
 // update selects the RIB and later names do not redirect the session.
-func Test_RouteService_FeedRIB_FirstNameOwnsSession(t *testing.T) {
+func Test_RouteService_FeedRIBBatch_FirstNameOwnsSession(t *testing.T) {
 	svc := NewRouteService(neigh.NewNeighTable())
 
-	stream := &feedRIBTestStream{updates: []*operatorpb.Update{
+	stream := &feedRIBTestStream{updates: []*operatorpb.FeedRIBBatchRequest{
 		{
 			Name: "route0",
-			Route: &operatorpb.Route{
-				Prefix:  mustNetwork(t, "10.0.0.0/24"),
-				NextHop: commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1")),
-				Peer:    commonpb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
-			},
+			Updates: []*operatorpb.FeedRIBBatchRequest_Update{{
+				Route: &operatorpb.Route{
+					Prefix:  mustNetwork(t, "10.0.0.0/24"),
+					NextHop: commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1")),
+					Peer:    commonpb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
+				},
+			}},
 		},
 		{
 			Name: "other",
-			Route: &operatorpb.Route{
-				Prefix:  mustNetwork(t, "10.1.0.0/24"),
-				NextHop: commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.2")),
-				Peer:    commonpb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.2")),
-			},
+			Updates: []*operatorpb.FeedRIBBatchRequest_Update{{
+				Route: &operatorpb.Route{
+					Prefix:  mustNetwork(t, "10.1.0.0/24"),
+					NextHop: commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.2")),
+					Peer:    commonpb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.2")),
+				},
+			}},
 		},
 	}}
 
-	require.NoError(t, svc.FeedRIB(stream))
+	require.NoError(t, svc.FeedRIBBatch(stream))
 
 	response, err := svc.ShowRoutes(t.Context(), &operatorpb.ShowRoutesRequest{Name: "route0"})
 	require.NoError(t, err)
@@ -252,11 +280,11 @@ func Test_RouteService_FeedRIB_FirstNameOwnsSession(t *testing.T) {
 	require.False(t, ok, "a later update name must not create another session RIB")
 }
 
-// Test_RouteService_FeedRIB_HeartbeatStartsSession verifies that a stream
+// Test_RouteService_FeedRIBBatch_HeartbeatStartsSession verifies that a stream
 // carrying only heartbeats starts its session, so an import whose BIRD
 // table is empty still takes the RIB over, and that the heartbeats
 // themselves report no change.
-func Test_RouteService_FeedRIB_HeartbeatStartsSession(t *testing.T) {
+func Test_RouteService_FeedRIBBatch_HeartbeatStartsSession(t *testing.T) {
 	sessionStarts := 0
 	changes := 0
 	svc := NewRouteService(neigh.NewNeighTable(),
@@ -267,11 +295,11 @@ func Test_RouteService_FeedRIB_HeartbeatStartsSession(t *testing.T) {
 		require.NoError(t, svc.Close())
 	}()
 
-	stream := &feedRIBTestStream{updates: []*operatorpb.Update{
+	stream := &feedRIBTestStream{updates: []*operatorpb.FeedRIBBatchRequest{
 		{Name: "route0", Heartbeat: true},
 		{Name: "route0", Heartbeat: true},
 	}}
-	require.NoError(t, svc.FeedRIB(stream))
+	require.NoError(t, svc.FeedRIBBatch(stream))
 
 	require.Equal(t, 1, sessionStarts)
 	require.Equal(t, 1, changes, "only the end of the stream may report a change")
@@ -279,10 +307,10 @@ func Test_RouteService_FeedRIB_HeartbeatStartsSession(t *testing.T) {
 	require.True(t, ok, "the session must create its RIB")
 }
 
-// Test_RouteService_FeedRIB_NewSessionSweepsOpenPredecessor verifies that a
+// Test_RouteService_FeedRIBBatch_NewSessionSweepsOpenPredecessor verifies that a
 // new session removes, one RIB TTL after it started, the routes of an older
 // session it did not send again, even while the older stream stays open.
-func Test_RouteService_FeedRIB_NewSessionSweepsOpenPredecessor(t *testing.T) {
+func Test_RouteService_FeedRIBBatch_NewSessionSweepsOpenPredecessor(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const ttl = 5 * time.Minute
 		svc := NewRouteService(neigh.NewNeighTable(), WithRouteServiceRIBTTL(ttl))
@@ -292,24 +320,24 @@ func Test_RouteService_FeedRIB_NewSessionSweepsOpenPredecessor(t *testing.T) {
 			Peer:    commonpb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
 			Source:  operatorpb.RouteSourceID_ROUTE_SOURCE_ID_BIRD,
 		}
-		streamA := &channelFeedRIBStream{updates: make(chan *operatorpb.Update)}
-		streamB := &channelFeedRIBStream{updates: make(chan *operatorpb.Update)}
+		streamA := &channelFeedRIBStream{updates: make(chan *operatorpb.FeedRIBBatchRequest)}
+		streamB := &channelFeedRIBStream{updates: make(chan *operatorpb.FeedRIBBatchRequest)}
 		var feeds errgroup.Group
-		feeds.Go(func() error { return svc.FeedRIB(streamA) })
-		feeds.Go(func() error { return svc.FeedRIB(streamB) })
+		feeds.Go(func() error { return svc.FeedRIBBatch(streamA) })
+		feeds.Go(func() error { return svc.FeedRIBBatch(streamB) })
 		routes := func() int {
 			response, err := svc.ShowRoutes(t.Context(), &operatorpb.ShowRoutesRequest{Name: "route0"})
 			require.NoError(t, err)
 			return len(response.GetRoutes())
 		}
 
-		streamA.updates <- &operatorpb.Update{Name: "route0", Route: old}
-		streamA.updates <- &operatorpb.Update{Name: "route0"}
+		streamA.updates <- &operatorpb.FeedRIBBatchRequest{Name: "route0", Updates: []*operatorpb.FeedRIBBatchRequest_Update{{Route: old}}}
+		streamA.updates <- &operatorpb.FeedRIBBatchRequest{Name: "route0"}
 		synctest.Wait()
 		require.Equal(t, 1, routes())
 
 		// A stays open: only the start of B can schedule the sweep.
-		streamB.updates <- &operatorpb.Update{Name: "route0", Heartbeat: true}
+		streamB.updates <- &operatorpb.FeedRIBBatchRequest{Name: "route0", Heartbeat: true}
 		synctest.Wait()
 
 		time.Sleep(ttl - time.Nanosecond)
@@ -326,10 +354,10 @@ func Test_RouteService_FeedRIB_NewSessionSweepsOpenPredecessor(t *testing.T) {
 	})
 }
 
-// Test_RouteService_FeedRIB_HeartbeatChangesNoRoutes verifies that a
+// Test_RouteService_FeedRIBBatch_HeartbeatChangesNoRoutes verifies that a
 // heartbeat inside an active session leaves the RIB alone, even when it
 // carries a route withdrawal, and that the stream keeps reading after it.
-func Test_RouteService_FeedRIB_HeartbeatChangesNoRoutes(t *testing.T) {
+func Test_RouteService_FeedRIBBatch_HeartbeatChangesNoRoutes(t *testing.T) {
 	route := &operatorpb.Route{
 		Prefix:  mustNetwork(t, "10.0.0.0/24"),
 		NextHop: commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1")),
@@ -340,13 +368,13 @@ func Test_RouteService_FeedRIB_HeartbeatChangesNoRoutes(t *testing.T) {
 		WithRouteServiceOnRIBUpdate(func(n int) { updates += n }),
 	)
 
-	stream := &feedRIBTestStream{updates: []*operatorpb.Update{
-		{Name: "route0", Route: route},
+	stream := &feedRIBTestStream{updates: []*operatorpb.FeedRIBBatchRequest{
+		{Name: "route0", Updates: []*operatorpb.FeedRIBBatchRequest_Update{{Route: route}}},
 		{Name: "route0"},
-		{Name: "route0", Heartbeat: true, IsDelete: true, Route: route},
+		{Name: "route0", Heartbeat: true, Updates: []*operatorpb.FeedRIBBatchRequest_Update{{IsDelete: true, Route: route}}},
 		{Name: "route0", Heartbeat: true},
 	}}
-	require.NoError(t, svc.FeedRIB(stream))
+	require.NoError(t, svc.FeedRIBBatch(stream))
 
 	require.Equal(t, len(stream.updates), stream.index,
 		"an active session must read on past its heartbeats",
@@ -357,14 +385,157 @@ func Test_RouteService_FeedRIB_HeartbeatChangesNoRoutes(t *testing.T) {
 	require.Len(t, response.GetRoutes(), 1)
 }
 
-// Test_RouteService_FeedRIB_SupersededSessionUpdateRejected verifies that
+// Test_RouteService_FeedRIBBatch_OrderedChanges verifies that the route changes
+// of a batch are applied in order.
+func Test_RouteService_FeedRIBBatch_OrderedChanges(t *testing.T) {
+	route := func(prefix string) *operatorpb.Route {
+		return &operatorpb.Route{
+			Prefix:  mustNetwork(t, prefix),
+			NextHop: commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1")),
+			Peer:    commonpb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
+		}
+	}
+	cases := []struct {
+		name     string
+		update   *operatorpb.FeedRIBBatchRequest
+		expected []string
+	}{
+		{
+			name: "changes applied in order",
+			update: &operatorpb.FeedRIBBatchRequest{Name: "route0", Updates: []*operatorpb.FeedRIBBatchRequest_Update{
+				{Route: route("10.0.0.0/24")},
+				{Route: route("10.0.1.0/24")},
+				{Route: route("10.0.0.0/24"), IsDelete: true},
+			}},
+			expected: []string{"10.0.1.0/24"},
+		},
+		{
+			name: "announce after withdrawal",
+			update: &operatorpb.FeedRIBBatchRequest{Name: "route0", Updates: []*operatorpb.FeedRIBBatchRequest_Update{
+				{Route: route("10.0.2.0/24"), IsDelete: true},
+				{Route: route("10.0.2.0/24")},
+			}},
+			expected: []string{"10.0.2.0/24"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := NewRouteService(neigh.NewNeighTable())
+			stream := &feedRIBTestStream{updates: []*operatorpb.FeedRIBBatchRequest{tc.update, {Name: "route0"}}}
+			require.NoError(t, svc.FeedRIBBatch(stream))
+
+			response, err := svc.ShowRoutes(t.Context(), &operatorpb.ShowRoutesRequest{Name: "route0"})
+			require.NoError(t, err)
+			var prefixes []string
+			for _, shown := range response.GetRoutes() {
+				prefix, err := shown.GetPrefix().ToPrefix()
+				require.NoError(t, err)
+				prefixes = append(prefixes, prefix.String())
+			}
+			require.Equal(t, tc.expected, prefixes)
+		})
+	}
+}
+
+// Test_RouteService_FeedRIBBatch_ReadAhead verifies that a blocked writer
+// permits exactly one more data batch across the intervening flush.
+func Test_RouteService_FeedRIBBatch_ReadAhead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		resume := make(chan struct{})
+		service := NewRouteService(neigh.NewNeighTable(),
+			WithRouteServiceOnRIBSessionStart(func(string, uint64) { <-resume }),
+		)
+		defer service.Close()
+		stream := &channelFeedRIBStream{updates: make(chan *operatorpb.FeedRIBBatchRequest, 6)}
+		for _, prefix := range []string{"10.0.0.0/24", "10.0.1.0/24", "10.0.2.0/24"} {
+			route := mplsUpdate(t, prefix, "192.0.2.1", 100)
+			stream.updates <- route
+			stream.updates <- &operatorpb.FeedRIBBatchRequest{Name: "route0"}
+		}
+		close(stream.updates)
+		var workers errgroup.Group
+		workers.Go(func() error { return service.FeedRIBBatch(stream) })
+		synctest.Wait()
+		read := stream.recvCount
+		close(resume)
+		require.NoError(t, workers.Wait())
+		require.Equal(t, 3, read)
+		require.Len(t, mplsPrefixes(t, service), 3)
+	})
+}
+
+// Test_RouteService_FeedRIBBatch_ReceiveError verifies that the final
+// receive error follows all earlier changes and flushes.
+func Test_RouteService_FeedRIBBatch_ReceiveError(t *testing.T) {
+	mplsChanges, changesAtSessionEnd := 0, -1
+	service := NewRouteService(neigh.NewNeighTable(),
+		WithRouteServiceOnMPLSChanged(func() { mplsChanges++ }),
+		WithRouteServiceOnRIBSessionEnd(func(string, uint64) {
+			changesAtSessionEnd = mplsChanges
+		}),
+	)
+	defer service.Close()
+	first := mplsUpdate(t, "10.0.0.0/24", "192.0.2.1", 100)
+	second := mplsUpdate(t, "10.0.1.0/24", "192.0.2.1", 200)
+	stream := &feedRIBTestStream{
+		terminalErr: io.ErrUnexpectedEOF,
+		updates: []*operatorpb.FeedRIBBatchRequest{
+			first,
+			{Name: "route0", Heartbeat: true},
+			second,
+			{Name: "route0"},
+		},
+	}
+	require.ErrorIs(t, service.FeedRIBBatch(stream), io.ErrUnexpectedEOF)
+	require.Equal(t, 1, changesAtSessionEnd)
+	require.ElementsMatch(t, []netip.Prefix{
+		netip.MustParsePrefix("10.0.0.0/24"),
+		netip.MustParsePrefix("10.0.1.0/24"),
+	}, mplsPrefixes(t, service))
+}
+
+// Test_RouteService_FeedRIBBatch_SupersededBatch verifies that a queued
+// batch cannot overwrite a newer session or strand the reader.
+func Test_RouteService_FeedRIBBatch_SupersededBatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		resume := make(chan struct{})
+		service := NewRouteService(neigh.NewNeighTable(),
+			WithRouteServiceRIBTTL(time.Hour),
+			WithRouteServiceOnRIBSessionStart(func(_ string, session uint64) {
+				if session == 1 {
+					<-resume
+				}
+			}),
+		)
+		defer service.Close()
+		older := &channelFeedRIBStream{updates: make(chan *operatorpb.FeedRIBBatchRequest, 2)}
+		for range 2 {
+			route := mplsUpdate(t, "10.0.0.0/24", "192.0.2.1", 100)
+			older.updates <- route
+		}
+		var workers errgroup.Group
+		workers.Go(func() error { return service.FeedRIBBatch(older) })
+		synctest.Wait()
+		newer := &feedRIBTestStream{updates: []*operatorpb.FeedRIBBatchRequest{
+			mplsUpdate(t, "10.1.0.0/24", "192.0.2.2", 200),
+		}}
+		err := service.FeedRIBBatch(newer)
+		close(resume)
+		require.NoError(t, err)
+		require.NoError(t, workers.Wait())
+		require.Equal(t, []netip.Prefix{netip.MustParsePrefix("10.1.0.0/24")}, mplsPrefixes(t, service))
+	})
+}
+
+// Test_RouteService_FeedRIBBatch_SupersededSessionUpdateRejected verifies that
 // a superseded stream's late announce or withdraw is rejected.
 //
 // The route keeps the newer stream's attributes; the rejected write is not
 // counted by the update callback, and the stream stops reading and ends
 // cleanly instead of hanging or erroring. A cleanup pass targeting the
 // superseded session afterward still leaves the route in place.
-func Test_RouteService_FeedRIB_SupersededSessionUpdateRejected(t *testing.T) {
+func Test_RouteService_FeedRIBBatch_SupersededSessionUpdateRejected(t *testing.T) {
 	cases := []struct {
 		name     string
 		isDelete bool
@@ -411,14 +582,12 @@ func Test_RouteService_FeedRIB_SupersededSessionUpdateRejected(t *testing.T) {
 					Source:  operatorpb.RouteSourceID_ROUTE_SOURCE_ID_BIRD,
 				}
 
-				// streamA is buffered so the update queued after the rejected
-				// one — which FeedRIB must never read — can be sent without
-				// blocking the test itself.
-				streamA := &channelFeedRIBStream{updates: make(chan *operatorpb.Update, 3)}
-				streamB := &channelFeedRIBStream{updates: make(chan *operatorpb.Update)}
+				// Queue two more batches to check the read-ahead bound.
+				streamA := &channelFeedRIBStream{updates: make(chan *operatorpb.FeedRIBBatchRequest, 4)}
+				streamB := &channelFeedRIBStream{updates: make(chan *operatorpb.FeedRIBBatchRequest)}
 
 				// Closing is idempotent and also runs at cleanup, so a failed
-				// require partway through cannot leave either FeedRIB call
+				// require partway through cannot leave either FeedRIBBatch call
 				// blocked in Recv forever.
 				closeStreamA := sync.OnceFunc(func() { close(streamA.updates) })
 				closeStreamB := sync.OnceFunc(func() { close(streamB.updates) })
@@ -428,8 +597,8 @@ func Test_RouteService_FeedRIB_SupersededSessionUpdateRejected(t *testing.T) {
 				// A and B are waited on independently, since B's stream must
 				// stay open past A's own end for the assertions below.
 				var groupA, groupB errgroup.Group
-				groupA.Go(func() error { return svc.FeedRIB(streamA) })
-				streamA.updates <- &operatorpb.Update{Name: "route0", Route: fromA}
+				groupA.Go(func() error { return svc.FeedRIBBatch(streamA) })
+				streamA.updates <- &operatorpb.FeedRIBBatchRequest{Name: "route0", Updates: []*operatorpb.FeedRIBBatchRequest_Update{{Route: fromA}}}
 
 				sessionA := receiveEvent(t, sessionStarted, "A's session to start")
 				require.Equal(t, uint64(1), sessionA, "setup: A's session must start first")
@@ -437,8 +606,8 @@ func Test_RouteService_FeedRIB_SupersededSessionUpdateRejected(t *testing.T) {
 				// A's route is committed before B can supersede it.
 				receiveEvent(t, routeApplied, "A's route to be applied")
 
-				groupB.Go(func() error { return svc.FeedRIB(streamB) })
-				streamB.updates <- &operatorpb.Update{Name: "route0", Route: fromB}
+				groupB.Go(func() error { return svc.FeedRIBBatch(streamB) })
+				streamB.updates <- &operatorpb.FeedRIBBatchRequest{Name: "route0", Updates: []*operatorpb.FeedRIBBatchRequest_Update{{Route: fromB}}}
 
 				sessionB := receiveEvent(t, sessionStarted, "B's session to start")
 				require.Equal(t, uint64(2), sessionB, "setup: B's session must supersede A's")
@@ -448,18 +617,19 @@ func Test_RouteService_FeedRIB_SupersededSessionUpdateRejected(t *testing.T) {
 
 				// A's session is already superseded by the time this reaches the
 				// service, so this send is rejected by the RIB's own fence.
-				streamA.updates <- &operatorpb.Update{Name: "route0", Route: fromA, IsDelete: tc.isDelete}
-				// Queued after the rejected send; FeedRIB must never read it,
-				// since the rejection ends the stream immediately.
-				streamA.updates <- &operatorpb.Update{Name: "route0", Route: fromA}
+				streamA.updates <- &operatorpb.FeedRIBBatchRequest{Name: "route0", Updates: []*operatorpb.FeedRIBBatchRequest_Update{{Route: fromA, IsDelete: tc.isDelete}}}
+				for range 2 {
+					streamA.updates <- &operatorpb.FeedRIBBatchRequest{Name: "route0", Updates: []*operatorpb.FeedRIBBatchRequest_Update{{Route: fromA}}}
+				}
 				closeStreamA()
-				require.NoError(t, groupA.Wait(), "A's FeedRIB call must end cleanly despite the rejection")
+				require.NoError(t, groupA.Wait(), "A's FeedRIBBatch call must end cleanly despite the rejection")
 
-				require.Equal(t, 2, streamA.recvCount,
-					"A must stop reading once its write is rejected, never reaching the queued update after it")
+				synctest.Wait()
+				require.GreaterOrEqual(t, streamA.recvCount, 2)
+				require.LessOrEqual(t, streamA.recvCount, 3, "at most one batch may be read ahead")
 
 				ribRef, ribExists := svc.getRib("route0")
-				require.True(t, ribExists, "the RIB must already exist after FeedRIB created it")
+				require.True(t, ribExists, "the RIB must already exist after FeedRIBBatch created it")
 				// Run the superseded session's cleanup synchronously, standing
 				// in for the service's own long-TTL scheduled pass so the
 				// outcome below does not depend on winning a background race.
@@ -474,7 +644,7 @@ func Test_RouteService_FeedRIB_SupersededSessionUpdateRejected(t *testing.T) {
 					"the surviving route must keep B's attributes")
 
 				closeStreamB()
-				require.NoError(t, groupB.Wait(), "B's FeedRIB call must end cleanly")
+				require.NoError(t, groupB.Wait(), "B's FeedRIBBatch call must end cleanly")
 
 				require.Equal(t, int64(2), onUpdateCount.Load(),
 					"A's rejected write must not be counted by the update callback")
@@ -483,15 +653,15 @@ func Test_RouteService_FeedRIB_SupersededSessionUpdateRejected(t *testing.T) {
 	}
 }
 
-// Test_RouteService_FeedRIB_SupersededSessionNonWritingUpdateRejected
+// Test_RouteService_FeedRIBBatch_SupersededSessionNonWritingUpdateRejected
 // verifies that a superseded stream's late non-writing message — a flush, a
 // heartbeat or a route the converter rejects — is rejected.
 //
 // The rejection mirrors how a route write is rejected by the fence in
 // Update: the stream ends cleanly without waking the reconcile loop, a
-// further queued update on that stream is never read, and the second
-// stream's own FeedRIB call still ends cleanly too.
-func Test_RouteService_FeedRIB_SupersededSessionNonWritingUpdateRejected(t *testing.T) {
+// further queued update on that stream is never applied, and the second
+// stream's own FeedRIBBatch call still ends cleanly too.
+func Test_RouteService_FeedRIBBatch_SupersededSessionNonWritingUpdateRejected(t *testing.T) {
 	cases := []struct {
 		name          string
 		unconvertible bool
@@ -537,21 +707,19 @@ func Test_RouteService_FeedRIB_SupersededSessionNonWritingUpdateRejected(t *test
 					Source:  operatorpb.RouteSourceID_ROUTE_SOURCE_ID_BIRD,
 				}
 
-				lateUpdate := &operatorpb.Update{Name: "route0", Heartbeat: tc.heartbeat}
+				lateUpdate := &operatorpb.FeedRIBBatchRequest{Name: "route0", Heartbeat: tc.heartbeat}
 				if tc.unconvertible {
 					// NextHop is left unset, which ToRIBRoute rejects.
-					lateUpdate.Route = &operatorpb.Route{
+					lateUpdate.Updates = []*operatorpb.FeedRIBBatchRequest_Update{{Route: &operatorpb.Route{
 						Prefix: mustNetwork(t, "10.0.0.0/24"),
 						Peer:   peer,
 						Source: operatorpb.RouteSourceID_ROUTE_SOURCE_ID_BIRD,
-					}
+					}}}
 				}
 
-				// streamA is buffered so the update queued after the rejected
-				// one — which FeedRIB must never read — can be sent without
-				// blocking the test itself.
-				streamA := &channelFeedRIBStream{updates: make(chan *operatorpb.Update, 3)}
-				streamB := &channelFeedRIBStream{updates: make(chan *operatorpb.Update)}
+				// Queue two more batches to check the read-ahead bound.
+				streamA := &channelFeedRIBStream{updates: make(chan *operatorpb.FeedRIBBatchRequest, 4)}
+				streamB := &channelFeedRIBStream{updates: make(chan *operatorpb.FeedRIBBatchRequest)}
 
 				closeStreamA := sync.OnceFunc(func() { close(streamA.updates) })
 				closeStreamB := sync.OnceFunc(func() { close(streamB.updates) })
@@ -559,16 +727,16 @@ func Test_RouteService_FeedRIB_SupersededSessionNonWritingUpdateRejected(t *test
 				t.Cleanup(closeStreamB)
 
 				var groupA, groupB errgroup.Group
-				groupA.Go(func() error { return svc.FeedRIB(streamA) })
-				streamA.updates <- &operatorpb.Update{Name: "route0", Route: fromA}
+				groupA.Go(func() error { return svc.FeedRIBBatch(streamA) })
+				streamA.updates <- &operatorpb.FeedRIBBatchRequest{Name: "route0", Updates: []*operatorpb.FeedRIBBatchRequest_Update{{Route: fromA}}}
 
 				sessionA := receiveEvent(t, sessionStarted, "A's session to start")
 				require.Equal(t, uint64(1), sessionA, "setup: A's session must start first")
 
 				receiveEvent(t, routeApplied, "A's route to be applied")
 
-				groupB.Go(func() error { return svc.FeedRIB(streamB) })
-				streamB.updates <- &operatorpb.Update{Name: "route0", Route: fromB}
+				groupB.Go(func() error { return svc.FeedRIBBatch(streamB) })
+				streamB.updates <- &operatorpb.FeedRIBBatchRequest{Name: "route0", Updates: []*operatorpb.FeedRIBBatchRequest_Update{{Route: fromB}}}
 
 				sessionB := receiveEvent(t, sessionStarted, "B's session to start")
 				require.Equal(t, uint64(2), sessionB, "setup: B's session must supersede A's")
@@ -583,18 +751,20 @@ func Test_RouteService_FeedRIB_SupersededSessionNonWritingUpdateRejected(t *test
 				// the service, so this send is the late non-writing message
 				// under test.
 				streamA.updates <- lateUpdate
-				// Queued after the rejected send; FeedRIB must never read it.
-				streamA.updates <- &operatorpb.Update{Name: "route0", Route: fromA}
+				for range 2 {
+					streamA.updates <- &operatorpb.FeedRIBBatchRequest{Name: "route0", Updates: []*operatorpb.FeedRIBBatchRequest_Update{{Route: fromA}}}
+				}
 				closeStreamA()
-				require.NoError(t, groupA.Wait(), "A's FeedRIB call must end cleanly despite the rejected message")
+				require.NoError(t, groupA.Wait(), "A's FeedRIBBatch call must end cleanly despite the rejected message")
 
-				require.Equal(t, 2, streamA.recvCount,
-					"A must stop reading once its message is rejected, never reaching the queued update after it")
+				synctest.Wait()
+				require.GreaterOrEqual(t, streamA.recvCount, 2)
+				require.LessOrEqual(t, streamA.recvCount, 3, "at most one batch may be read ahead")
 				require.Equal(t, onChangedBefore+1, onChangedCount.Load(),
 					"A's rejected message must not wake the reconcile loop itself, only its own stream-end epilogue may")
 
 				closeStreamB()
-				require.NoError(t, groupB.Wait(), "B's FeedRIB call must end cleanly")
+				require.NoError(t, groupB.Wait(), "B's FeedRIBBatch call must end cleanly")
 			})
 		})
 	}
@@ -849,12 +1019,12 @@ func TestListConfigs_ConfiguredModule_ReportedOnceBeforeAndAfterRIB(t *testing.T
 	require.Equal(t, []string{"route0", "route1", "route2"}, resp.GetConfigs())
 }
 
-// Test_RouteService_FeedRIB_IdleBirdImportReplaysAfterTransportRestart
+// Test_RouteService_FeedRIBBatch_IdleBirdImportReplaysAfterTransportRestart
 // verifies that an idle BIRD import replays its table into the RIB after the
 // route operator's gRPC server restarts: the replayed route stays, the route
 // withdrawn during the outage leaves exactly one RIB TTL after the old
 // session ended and the bird-session scope returns to READY.
-func Test_RouteService_FeedRIB_IdleBirdImportReplaysAfterTransportRestart(t *testing.T) {
+func Test_RouteService_FeedRIBBatch_IdleBirdImportReplaysAfterTransportRestart(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		kept := netip.MustParsePrefix("2001:db8:1::/48")
 		withdrawn := netip.MustParsePrefix("2001:db8:2::/48")
@@ -1047,21 +1217,23 @@ func birdExportChunk(prefix netip.Prefix) []byte {
 	return update
 }
 
-// mplsUpdate returns a FeedRIB update announcing the prefix through the
+// mplsUpdate returns a FeedRIBBatch update announcing the prefix through the
 // nexthop as a VPN route under RD 1 with one label.
-func mplsUpdate(t *testing.T, prefix string, nexthop string, label uint32) *operatorpb.Update {
+func mplsUpdate(t *testing.T, prefix string, nexthop string, label uint32) *operatorpb.FeedRIBBatchRequest {
 	t.Helper()
 
-	return &operatorpb.Update{
+	return &operatorpb.FeedRIBBatchRequest{
 		Name: "route0",
-		Route: &operatorpb.Route{
-			Prefix:             mustNetwork(t, prefix),
-			NextHop:            commonpb.NewIPAddressFromAddr(netip.MustParseAddr(nexthop)),
-			Peer:               commonpb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
-			RouteDistinguisher: 1,
-			Source:             operatorpb.RouteSourceID_ROUTE_SOURCE_ID_BIRD,
-			MplsLabelStack:     []uint32{label},
-		},
+		Updates: []*operatorpb.FeedRIBBatchRequest_Update{{
+			Route: &operatorpb.Route{
+				Prefix:             mustNetwork(t, prefix),
+				NextHop:            commonpb.NewIPAddressFromAddr(netip.MustParseAddr(nexthop)),
+				Peer:               commonpb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
+				RouteDistinguisher: 1,
+				Source:             operatorpb.RouteSourceID_ROUTE_SOURCE_ID_BIRD,
+				MplsLabelStack:     []uint32{label},
+			},
+		}},
 	}
 }
 
@@ -1079,28 +1251,30 @@ func mplsPrefixes(t *testing.T, svc *RouteService) []netip.Prefix {
 	return prefixes
 }
 
-// Test_RouteService_FeedRIB_VPNRoutesGoToMPLSRIB verifies that a route with
+// Test_RouteService_FeedRIBBatch_VPNRoutesGoToMPLSRIB verifies that a route with
 // a route distinguisher lands in the MPLS RIB of the stream's name, with its
 // label and RD, and stays out of the L3 RIB and its readiness count, while
 // a plain route of the same stream lands in the L3 RIB.
-func Test_RouteService_FeedRIB_VPNRoutesGoToMPLSRIB(t *testing.T) {
+func Test_RouteService_FeedRIBBatch_VPNRoutesGoToMPLSRIB(t *testing.T) {
 	updates := 0
 	svc := NewRouteService(neigh.NewNeighTable(),
 		WithRouteServiceOnRIBUpdate(func(n int) { updates += n }),
 	)
 
-	stream := &feedRIBTestStream{updates: []*operatorpb.Update{
+	stream := &feedRIBTestStream{updates: []*operatorpb.FeedRIBBatchRequest{
 		mplsUpdate(t, "10.0.0.0/24", "192.0.2.1", 100),
 		{
 			Name: "route0",
-			Route: &operatorpb.Route{
-				Prefix:  mustNetwork(t, "10.1.0.0/24"),
-				NextHop: commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.2")),
-				Peer:    commonpb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
-			},
+			Updates: []*operatorpb.FeedRIBBatchRequest_Update{{
+				Route: &operatorpb.Route{
+					Prefix:  mustNetwork(t, "10.1.0.0/24"),
+					NextHop: commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.2")),
+					Peer:    commonpb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
+				},
+			}},
 		},
 	}}
-	require.NoError(t, svc.FeedRIB(stream))
+	require.NoError(t, svc.FeedRIBBatch(stream))
 
 	mplsRib, ok := svc.mplsRIBs.Get("route0")
 	require.True(t, ok)
@@ -1119,49 +1293,51 @@ func Test_RouteService_FeedRIB_VPNRoutesGoToMPLSRIB(t *testing.T) {
 	require.Equal(t, 1, updates, "only the L3 route counts towards the RIB readiness")
 }
 
-// Test_RouteService_FeedRIB_FlushReportsOnlyChangedKind verifies that a
+// Test_RouteService_FeedRIBBatch_FlushReportsOnlyChangedKind verifies that a
 // flush reports an L3 change only after an L3 route and an MPLS change
 // only after a VPN route, while the end of the stream reports both.
-func Test_RouteService_FeedRIB_FlushReportsOnlyChangedKind(t *testing.T) {
-	flush := &operatorpb.Update{Name: "route0"}
-	l3Update := func() *operatorpb.Update {
-		return &operatorpb.Update{
+func Test_RouteService_FeedRIBBatch_FlushReportsOnlyChangedKind(t *testing.T) {
+	flush := &operatorpb.FeedRIBBatchRequest{Name: "route0"}
+	l3Update := func() *operatorpb.FeedRIBBatchRequest {
+		return &operatorpb.FeedRIBBatchRequest{
 			Name: "route0",
-			Route: &operatorpb.Route{
-				Prefix:  mustNetwork(t, "10.1.0.0/24"),
-				NextHop: commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.2")),
-				Peer:    commonpb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
-			},
+			Updates: []*operatorpb.FeedRIBBatchRequest_Update{{
+				Route: &operatorpb.Route{
+					Prefix:  mustNetwork(t, "10.1.0.0/24"),
+					NextHop: commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.2")),
+					Peer:    commonpb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
+				},
+			}},
 		}
 	}
 
 	cases := []struct {
 		name        string
-		updates     []*operatorpb.Update
+		updates     []*operatorpb.FeedRIBBatchRequest
 		l3Changes   int
 		mplsChanges int
 	}{
 		{
 			name:        "bare flush reports nothing before the stream ends",
-			updates:     []*operatorpb.Update{flush},
+			updates:     []*operatorpb.FeedRIBBatchRequest{flush},
 			l3Changes:   1,
 			mplsChanges: 1,
 		},
 		{
 			name:        "L3 batch reports an L3 change only",
-			updates:     []*operatorpb.Update{l3Update(), flush},
+			updates:     []*operatorpb.FeedRIBBatchRequest{l3Update(), flush},
 			l3Changes:   2,
 			mplsChanges: 1,
 		},
 		{
 			name:        "VPN batch reports an MPLS change only",
-			updates:     []*operatorpb.Update{mplsUpdate(t, "10.0.0.0/24", "192.0.2.1", 100), flush},
+			updates:     []*operatorpb.FeedRIBBatchRequest{mplsUpdate(t, "10.0.0.0/24", "192.0.2.1", 100), flush},
 			l3Changes:   1,
 			mplsChanges: 2,
 		},
 		{
 			name: "mixed batch reports both changes",
-			updates: []*operatorpb.Update{
+			updates: []*operatorpb.FeedRIBBatchRequest{
 				l3Update(),
 				mplsUpdate(t, "10.0.0.0/24", "192.0.2.1", 100),
 				flush,
@@ -1171,7 +1347,7 @@ func Test_RouteService_FeedRIB_FlushReportsOnlyChangedKind(t *testing.T) {
 		},
 		{
 			name: "second flush reports only the batch after the first",
-			updates: []*operatorpb.Update{
+			updates: []*operatorpb.FeedRIBBatchRequest{
 				l3Update(),
 				flush,
 				mplsUpdate(t, "10.0.0.0/24", "192.0.2.1", 100),
@@ -1194,39 +1370,39 @@ func Test_RouteService_FeedRIB_FlushReportsOnlyChangedKind(t *testing.T) {
 				require.NoError(t, svc.Close())
 			}()
 
-			require.NoError(t, svc.FeedRIB(&feedRIBTestStream{updates: tc.updates}))
+			require.NoError(t, svc.FeedRIBBatch(&feedRIBTestStream{updates: tc.updates}))
 			require.Equal(t, tc.l3Changes, l3Changes, "L3 changes, the end of the stream included")
 			require.Equal(t, tc.mplsChanges, mplsChanges, "MPLS changes, the end of the stream included")
 		})
 	}
 }
 
-// Test_RouteService_FeedRIB_VPNLabelOutOfRangeWithdraws verifies that a VPN
+// Test_RouteService_FeedRIBBatch_VPNLabelOutOfRangeWithdraws verifies that a VPN
 // route whose label the dataplane cannot carry withdraws the route it
 // replaces instead of entering the MPLS RIB.
-func Test_RouteService_FeedRIB_VPNLabelOutOfRangeWithdraws(t *testing.T) {
+func Test_RouteService_FeedRIBBatch_VPNLabelOutOfRangeWithdraws(t *testing.T) {
 	svc := NewRouteService(neigh.NewNeighTable())
 
-	stream := &feedRIBTestStream{updates: []*operatorpb.Update{
+	stream := &feedRIBTestStream{updates: []*operatorpb.FeedRIBBatchRequest{
 		mplsUpdate(t, "10.0.0.0/24", "192.0.2.1", 100),
 		mplsUpdate(t, "10.0.0.0/24", "192.0.2.1", 1<<20),
 	}}
-	require.NoError(t, svc.FeedRIB(stream))
+	require.NoError(t, svc.FeedRIBBatch(stream))
 
 	require.Empty(t, mplsPrefixes(t, svc))
 }
 
-// Test_RouteService_FeedRIB_SupersededSessionVPNRouteRejected verifies that
+// Test_RouteService_FeedRIBBatch_SupersededSessionVPNRouteRejected verifies that
 // a newer stream supersedes the MPLS session of an older one too, whose next
 // VPN route is refused and ends it, while the newer stream keeps writing.
-func Test_RouteService_FeedRIB_SupersededSessionVPNRouteRejected(t *testing.T) {
+func Test_RouteService_FeedRIBBatch_SupersededSessionVPNRouteRejected(t *testing.T) {
 	svc := NewRouteService(neigh.NewNeighTable(), WithRouteServiceRIBTTL(time.Hour))
 	t.Cleanup(func() { require.NoError(t, svc.Close()) })
 
-	older := &channelFeedRIBStream{updates: make(chan *operatorpb.Update, 2)}
+	older := &channelFeedRIBStream{updates: make(chan *operatorpb.FeedRIBBatchRequest, 2)}
 	var workers errgroup.Group
 	workers.Go(func() error {
-		return svc.FeedRIB(older)
+		return svc.FeedRIBBatch(older)
 	})
 	older.updates <- mplsUpdate(t, "10.0.0.0/24", "192.0.2.1", 100)
 	require.Eventually(t, func() bool {
@@ -1234,12 +1410,13 @@ func Test_RouteService_FeedRIB_SupersededSessionVPNRouteRejected(t *testing.T) {
 		return ok && len(mplsRib.Best()) == 1
 	}, time.Second, time.Millisecond)
 
-	newer := &feedRIBTestStream{updates: []*operatorpb.Update{
+	newer := &feedRIBTestStream{updates: []*operatorpb.FeedRIBBatchRequest{
 		mplsUpdate(t, "10.1.0.0/24", "192.0.2.2", 200),
 	}}
-	require.NoError(t, svc.FeedRIB(newer))
+	require.NoError(t, svc.FeedRIBBatch(newer))
 
 	older.updates <- mplsUpdate(t, "10.2.0.0/24", "192.0.2.3", 300)
+	close(older.updates)
 	require.NoError(t, workers.Wait())
 
 	require.ElementsMatch(t, []netip.Prefix{
@@ -1248,17 +1425,17 @@ func Test_RouteService_FeedRIB_SupersededSessionVPNRouteRejected(t *testing.T) {
 	}, mplsPrefixes(t, svc), "the superseded stream's VPN route must not land")
 }
 
-// Test_RouteService_FeedRIB_EndedSessionVPNRoutesCleanedUp verifies that the
+// Test_RouteService_FeedRIBBatch_EndedSessionVPNRoutesCleanedUp verifies that the
 // VPN routes of a stream go once its session has ended and the TTL passed.
-func Test_RouteService_FeedRIB_EndedSessionVPNRoutesCleanedUp(t *testing.T) {
+func Test_RouteService_FeedRIBBatch_EndedSessionVPNRoutesCleanedUp(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		svc := NewRouteService(neigh.NewNeighTable(), WithRouteServiceRIBTTL(time.Minute))
 		t.Cleanup(func() { require.NoError(t, svc.Close()) })
 
-		stream := &feedRIBTestStream{updates: []*operatorpb.Update{
+		stream := &feedRIBTestStream{updates: []*operatorpb.FeedRIBBatchRequest{
 			mplsUpdate(t, "10.0.0.0/24", "192.0.2.1", 100),
 		}}
-		require.NoError(t, svc.FeedRIB(stream))
+		require.NoError(t, svc.FeedRIBBatch(stream))
 		require.Len(t, mplsPrefixes(t, svc), 1)
 
 		time.Sleep(time.Minute + time.Second)

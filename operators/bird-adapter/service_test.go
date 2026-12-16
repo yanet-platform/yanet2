@@ -103,6 +103,71 @@ func Test_AdapterService_SetupConfig_DialOptionsKeepCredentials(t *testing.T) {
 	})
 }
 
+// Test_AdapterService_Batching verifies that one dump preserves route
+// order in a single update followed by a flush.
+func Test_AdapterService_Batching(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		network := memnet.NewNetwork()
+		serveBIRDExport(t, network.Listen("bird.sock"), func(idx int, connection net.Conn) error {
+			for group := range byte(3) {
+				if _, err := connection.Write(birdRouteChunk(group + 1)); err != nil {
+					return nil
+				}
+			}
+			_, _ = io.Copy(io.Discard, connection)
+			return nil
+		})
+		receiver := &recordingRIBReceiver{Committed: make(chan []*routepb.FeedRIBBatchRequest, 4)}
+		serveRouteService(t, network.Listen(memoryRouteOperator), receiver)
+		request := newImportRequest(t, "bird.sock")
+		request.Config.DumpThreshold = 3
+		startMemoryImport(t, network, request)
+		updates := receiveEvent(t, receiver.Committed)
+		require.Len(t, updates, 2)
+		require.Len(t, updates[0].GetUpdates(), 3)
+		for idx, change := range updates[0].GetUpdates() {
+			prefix, err := change.GetRoute().GetPrefix().ToPrefix()
+			require.NoError(t, err)
+			require.Equal(t, byte(idx+1), prefix.Addr().As16()[5])
+		}
+		require.True(t, isFlush(updates[1]))
+	})
+}
+
+// Test_AdapterService_Batching_SplitsLargeBatch verifies that
+// a dump whose routes would encode past 2 MiB in one update goes in several
+// updates under that size, losing no route.
+func Test_AdapterService_Batching_SplitsLargeBatch(t *testing.T) {
+	const routes = 40_000
+	synctest.Test(t, func(t *testing.T) {
+		network := memnet.NewNetwork()
+		serveBIRDExport(t, network.Listen("bird.sock"), func(idx int, connection net.Conn) error {
+			chunk := birdRouteChunk(1)
+			for range routes {
+				if _, err := connection.Write(chunk); err != nil {
+					return nil
+				}
+			}
+			_, _ = io.Copy(io.Discard, connection)
+			return nil
+		})
+		receiver := &recordingRIBReceiver{Committed: make(chan []*routepb.FeedRIBBatchRequest, 4)}
+		serveRouteService(t, network.Listen(memoryRouteOperator), receiver)
+		request := newImportRequest(t, "bird.sock")
+		request.Config.DumpThreshold = routes
+		startMemoryImport(t, network, request)
+
+		updates := receiveEvent(t, receiver.Committed)
+		received := 0
+		for _, update := range updates[:len(updates)-1] {
+			require.LessOrEqual(t, proto.Size(update), 2<<20)
+			received += len(update.GetUpdates())
+		}
+		require.Greater(t, len(updates), 2, "the dump must span several updates")
+		require.Equal(t, routes, received)
+	})
+}
+
 // Test_AdapterService_IdleImportReplaysAfterGatewayRestart verifies that a quiet
 // import reopens its application stream and replays its RIB after transport loss.
 func Test_AdapterService_IdleImportReplaysAfterGatewayRestart(t *testing.T) {
@@ -118,14 +183,14 @@ func Test_AdapterService_IdleImportReplaysAfterGatewayRestart(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				network := memnet.NewNetwork()
 				serveBIRDExport(t, network.Listen("bird.sock"), quietBIRDExport)
-				receiver := &recordingRIBReceiver{Committed: make(chan []*routepb.Update, 4)}
+				receiver := &recordingRIBReceiver{Committed: make(chan []*routepb.FeedRIBBatchRequest, 4)}
 				server := serveRouteService(t, network.Listen(memoryRouteOperator), receiver)
 				request := newImportRequest(t, "bird.sock")
 				service := startMemoryImport(t, network, request)
 				initial := receiveRIBCommit(t, receiver.Committed)
 				require.Len(t, initial, 2)
-				require.NotNil(t, initial[0].GetRoute())
-				require.Nil(t, initial[1].GetRoute())
+				require.Len(t, initial[0].GetUpdates(), 1)
+				require.True(t, isFlush(initial[1]))
 
 				server.Stop()
 				serveRouteService(t, network.Listen(memoryRouteOperator), receiver)
@@ -158,15 +223,20 @@ func Test_AdapterService_IdleImportReplaysAfterGatewayRestart(t *testing.T) {
 	}
 }
 
-// recordingRIBReceiver is a route operator that reports the updates of
-// every FeedRIB stream on Committed at each flush, heartbeats skipped.
-type recordingRIBReceiver struct {
-	routepb.UnimplementedRouteServiceServer
-	Committed chan []*routepb.Update
+// isFlush identifies a commit on the FeedRIBBatch stream.
+func isFlush(update *routepb.FeedRIBBatchRequest) bool {
+	return !update.GetHeartbeat() && len(update.GetUpdates()) == 0
 }
 
-func (m *recordingRIBReceiver) FeedRIB(stream grpc.ClientStreamingServer[routepb.Update, routepb.UpdateSummary]) error {
-	var updates []*routepb.Update
+// recordingRIBReceiver is a route operator that reports the updates of
+// every FeedRIBBatch stream on Committed at each flush, heartbeats skipped.
+type recordingRIBReceiver struct {
+	routepb.UnimplementedRouteServiceServer
+	Committed chan []*routepb.FeedRIBBatchRequest
+}
+
+func (m *recordingRIBReceiver) FeedRIBBatch(stream grpc.ClientStreamingServer[routepb.FeedRIBBatchRequest, routepb.UpdateSummary]) error {
+	var updates []*routepb.FeedRIBBatchRequest
 	for {
 		update, err := stream.Recv()
 		if err != nil {
@@ -176,7 +246,7 @@ func (m *recordingRIBReceiver) FeedRIB(stream grpc.ClientStreamingServer[routepb
 			continue
 		}
 		updates = append(updates, update)
-		if update.GetRoute() == nil {
+		if isFlush(update) {
 			select {
 			case m.Committed <- updates:
 				updates = nil
@@ -193,13 +263,13 @@ func (m *recordingRIBReceiver) ListConfigs(ctx context.Context, request *routepb
 
 // receiveRIBCommit waits five seconds for application data, not just
 // transport connectivity.
-func receiveRIBCommit(t *testing.T, commits <-chan []*routepb.Update) []*routepb.Update {
+func receiveRIBCommit(t *testing.T, commits <-chan []*routepb.FeedRIBBatchRequest) []*routepb.FeedRIBBatchRequest {
 	t.Helper()
 	select {
 	case updates := <-commits:
 		return updates
 	case <-time.After(5 * time.Second):
-		t.Fatal("no RIB commit: the idle import did not open and populate a new FeedRIB stream")
+		t.Fatal("no RIB commit: the idle import did not open and populate a new FeedRIBBatch stream")
 		return nil
 	}
 }
@@ -249,16 +319,16 @@ func Test_AdapterService_ServerClosedStreamRestarts(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		network := memnet.NewNetwork()
 		serveBIRDExport(t, network.Listen("bird.sock"), quietBIRDExport)
-		commits := make(chan []*routepb.Update, 4)
+		commits := make(chan []*routepb.FeedRIBBatchRequest, 4)
 		recorder := &feedRIBRecorder{Handle: func(idx int, stream feedRIBServerStream) error {
-			var updates []*routepb.Update
+			var updates []*routepb.FeedRIBBatchRequest
 			for {
 				update, err := stream.Recv()
 				if err != nil {
 					return err
 				}
 				updates = append(updates, update)
-				if update.GetRoute() != nil || update.GetHeartbeat() {
+				if !isFlush(update) {
 					continue
 				}
 				if idx == 0 {
@@ -273,8 +343,8 @@ func Test_AdapterService_ServerClosedStreamRestarts(t *testing.T) {
 
 		replayed := receiveRIBCommit(t, commits)
 		require.Len(t, replayed, 2)
-		require.NotNil(t, replayed[0].GetRoute())
-		require.Nil(t, replayed[1].GetRoute())
+		require.Len(t, replayed[0].GetUpdates(), 1)
+		require.True(t, isFlush(replayed[1]))
 	})
 }
 
@@ -499,7 +569,7 @@ func Test_AdapterService_SetupConfig_ReplacementLeavesOneWriter(t *testing.T) {
 				if err != nil {
 					return err
 				}
-				if update.GetRoute() == nil && !update.GetHeartbeat() {
+				if isFlush(update) {
 					commits <- idx
 				}
 			}
@@ -535,7 +605,7 @@ func Test_AdapterService_SetupConfig_FailedReplacementKeepsImport(t *testing.T) 
 				if err != nil {
 					return err
 				}
-				if update.GetRoute() == nil && !update.GetHeartbeat() {
+				if isFlush(update) {
 					commits <- idx
 				}
 			}
@@ -718,7 +788,7 @@ func assertIdleHeartbeats(t *testing.T, dumpTimeout time.Duration, interval time
 				case heartbeats <- receivedUpdate{At: time.Now(), Update: update}:
 				default:
 				}
-			case update.GetRoute() == nil:
+			case isFlush(update):
 				select {
 				case committed <- time.Now():
 				default:
@@ -736,7 +806,7 @@ func assertIdleHeartbeats(t *testing.T, dumpTimeout time.Duration, interval time
 		heartbeat := receiveEvent(t, heartbeats)
 		require.Equal(t, time.Duration(idx+1)*interval, heartbeat.At.Sub(start))
 		require.Equal(t, "bird0", heartbeat.Update.GetName())
-		require.Nil(t, heartbeat.Update.GetRoute())
+		require.Empty(t, heartbeat.Update.GetUpdates())
 	}
 }
 
@@ -747,9 +817,9 @@ func Test_AdapterService_FailedHeartbeatReplaysOnNewStream(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		network := memnet.NewNetwork()
 		serveBIRDExport(t, network.Listen("bird.sock"), quietBIRDExport)
-		commits := make(chan []*routepb.Update, 4)
+		commits := make(chan []*routepb.FeedRIBBatchRequest, 4)
 		recorder := &feedRIBRecorder{Handle: func(idx int, stream feedRIBServerStream) error {
-			var updates []*routepb.Update
+			var updates []*routepb.FeedRIBBatchRequest
 			for {
 				update, err := stream.Recv()
 				if err != nil {
@@ -762,7 +832,7 @@ func Test_AdapterService_FailedHeartbeatReplaysOnNewStream(t *testing.T) {
 					continue
 				}
 				updates = append(updates, update)
-				if update.GetRoute() == nil && idx > 0 {
+				if isFlush(update) && idx > 0 {
 					commits <- updates
 					updates = nil
 				}
@@ -775,15 +845,15 @@ func Test_AdapterService_FailedHeartbeatReplaysOnNewStream(t *testing.T) {
 
 		replayed := receiveEvent(t, commits)
 		require.Len(t, replayed, 2)
-		require.NotNil(t, replayed[0].GetRoute())
-		require.Nil(t, replayed[1].GetRoute())
+		require.Len(t, replayed[0].GetUpdates(), 1)
+		require.True(t, isFlush(replayed[1]))
 	})
 }
 
-// Test_AdapterService_VPNRouteSentOnFeedRIB verifies that a route with a
-// route distinguisher reaches the route operator on the FeedRIB stream like
+// Test_AdapterService_VPNRouteSentOnFeedRIBBatch verifies that a route with a
+// route distinguisher reaches the route operator on the FeedRIBBatch stream like
 // an IP route, carrying its RD so the operator can tell the two apart.
-func Test_AdapterService_VPNRouteSentOnFeedRIB(t *testing.T) {
+func Test_AdapterService_VPNRouteSentOnFeedRIBBatch(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		network := memnet.NewNetwork()
 		// The VPN route is the IP one of group 1 turned into a VPN6 net
@@ -801,19 +871,19 @@ func Test_AdapterService_VPNRouteSentOnFeedRIB(t *testing.T) {
 			return nil
 		})
 
-		receiver := &recordingRIBReceiver{Committed: make(chan []*routepb.Update, 4)}
+		receiver := &recordingRIBReceiver{Committed: make(chan []*routepb.FeedRIBBatchRequest, 4)}
 		serveRouteService(t, network.Listen(memoryRouteOperator), receiver)
 		startMemoryImport(t, network, newImportRequest(t, "bird.sock"))
 
 		distinguishers := map[netip.Prefix]uint64{}
 		for len(distinguishers) < 2 {
 			for _, update := range receiveEvent(t, receiver.Committed) {
-				if update.GetRoute() == nil {
-					continue
+				for _, change := range update.GetUpdates() {
+					route := change.GetRoute()
+					prefix, err := route.GetPrefix().ToPrefix()
+					require.NoError(t, err)
+					distinguishers[prefix] = route.GetRouteDistinguisher()
 				}
-				prefix, err := update.GetRoute().GetPrefix().ToPrefix()
-				require.NoError(t, err)
-				distinguishers[prefix] = update.GetRoute().GetRouteDistinguisher()
 			}
 		}
 		require.NotZero(t, distinguishers[netip.MustParsePrefix("2001:db8:1::/48")])
@@ -850,14 +920,14 @@ func Test_AdapterService_SetupConfig_ChainedReplacementsNeverOverlap(t *testing.
 				if update.GetHeartbeat() {
 					continue
 				}
-				if update.GetRoute() == nil {
+				if isFlush(update) {
 					select {
 					case firstCommitted <- struct{}{}:
 					default:
 					}
 					continue
 				}
-				prefix, err := update.GetRoute().GetPrefix().ToPrefix()
+				prefix, err := update.GetUpdates()[0].GetRoute().GetPrefix().ToPrefix()
 				if err == nil && prefix == thirdPrefix {
 					select {
 					case thirdSent <- struct{}{}:
@@ -931,7 +1001,7 @@ func Test_AdapterService_Close_DuringPendingReplacement(t *testing.T) {
 				if err != nil {
 					return err
 				}
-				if !update.GetHeartbeat() && update.GetRoute() == nil {
+				if isFlush(update) {
 					select {
 					case firstCommitted <- struct{}{}:
 					default:
@@ -1037,9 +1107,9 @@ func (m *blockingLogCore) Unblock() {
 	m.release.Do(func() { close(m.Release) })
 }
 
-type feedRIBServerStream = grpc.ClientStreamingServer[routepb.Update, routepb.UpdateSummary]
+type feedRIBServerStream = grpc.ClientStreamingServer[routepb.FeedRIBBatchRequest, routepb.UpdateSummary]
 
-// feedRIBRecorder numbers every FeedRIB stream it accepts, keeps its context
+// feedRIBRecorder numbers every FeedRIBBatch stream it accepts, keeps its context
 // and serves it with Handle.
 type feedRIBRecorder struct {
 	routepb.UnimplementedRouteServiceServer
@@ -1049,7 +1119,7 @@ type feedRIBRecorder struct {
 	contexts []context.Context
 }
 
-func (m *feedRIBRecorder) FeedRIB(stream feedRIBServerStream) error {
+func (m *feedRIBRecorder) FeedRIBBatch(stream feedRIBServerStream) error {
 	m.mu.Lock()
 	idx := len(m.contexts)
 	m.contexts = append(m.contexts, stream.Context())
@@ -1134,7 +1204,7 @@ func receiveOpened(t *testing.T, opened <-chan int) int {
 	case idx := <-opened:
 		return idx
 	case <-time.After(5 * time.Second):
-		t.Fatal("no FeedRIB stream reported its updates")
+		t.Fatal("no FeedRIBBatch stream reported its updates")
 		return -1
 	}
 }
@@ -1204,7 +1274,7 @@ func birdRouteChunk(group byte) []byte {
 // receivedUpdate is an update a route operator received and when.
 type receivedUpdate struct {
 	At     time.Time
-	Update *routepb.Update
+	Update *routepb.FeedRIBBatchRequest
 }
 
 // memoryRouteOperator is the address the route operator listens on in a
@@ -1253,7 +1323,7 @@ func startMemoryImport(
 	return service
 }
 
-// rejectingRecorder returns a route operator that fails every FeedRIB stream
+// rejectingRecorder returns a route operator that fails every FeedRIBBatch stream
 // at once, reporting the time each one opened on opened while it has room.
 func rejectingRecorder(opened chan<- time.Time) *feedRIBRecorder {
 	return &feedRIBRecorder{Handle: func(idx int, stream feedRIBServerStream) error {
@@ -1295,7 +1365,7 @@ func Test_AdapterService_SetupConfig_QueuedSetupGivesUpAtDeadline(t *testing.T) 
 				if err != nil {
 					return err
 				}
-				if update.GetRoute() == nil && !update.GetHeartbeat() {
+				if isFlush(update) {
 					commits <- idx
 				}
 			}
