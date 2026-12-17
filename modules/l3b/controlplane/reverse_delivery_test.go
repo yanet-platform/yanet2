@@ -252,6 +252,8 @@ func Test_L3B_ReverseICMPRevalidation(t *testing.T) {
 		{"unavailable clock", "unrdup_indeterminate", []uint64{math.MaxUint64}},
 		{"failed refresh", "session_refresh", []uint64{1001, 1002, 1003}},
 		{"OPS suppresses UDP refresh", "", []uint64{1001, 1002, 1003}},
+		{"OPS copies UDP pin", "", []uint64{1001, 1002, 1003}},
+		{"OPS refuses failed copy", "session_copy", []uint64{1001, 1002, 1003}},
 		{"OPS retains TCP refresh", "", []uint64{1001, 1002, 1003}},
 		{"different port", "unrdup_not_owned", []uint64{1001}},
 		{"portless", "", []uint64{1001, 1002, 1003}},
@@ -291,8 +293,15 @@ func Test_L3B_ReverseICMPRevalidation(t *testing.T) {
 				require.NoError(t, service.SetRealServerState(0, false))
 			case "failed refresh":
 				pin.Sequence = math.MaxUint64 - 1
-			case "OPS suppresses UDP refresh", "OPS retains TCP refresh":
+			case "OPS suppresses UDP refresh", "OPS retains TCP refresh", "OPS copies UDP pin", "OPS refuses failed copy":
 				(*layout.L3bVirtualServiceObject)(unsafe.Pointer(service.Object())).VirtualService.Flags |= objectshm.UDPOps
+			}
+			if tc.name == "OPS copies UDP pin" || tc.name == "OPS refuses failed copy" {
+				layer := prependSessionFront(t, table)
+				if tc.reason == "session_copy" {
+					defer atomic.StoreUint32(&layer.KeyCursor, layer.KeyCursor)
+					atomic.StoreUint32(&layer.KeyCursor, layer.IndexSize)
+				}
 			}
 			before := *pin
 			var result *nativetest.RoundResult
@@ -337,7 +346,15 @@ func Test_L3B_ReverseICMPRevalidation(t *testing.T) {
 			require.Empty(t, result.Drop)
 			require.Len(t, result.Output, 1)
 			require.Equal(t, message[14:], result.Output[0][34:])
-			if tc.name != "OPS suppresses UDP refresh" {
+			if tc.name == "OPS copies UDP pin" {
+				layer := table.Table.Head.Load()
+				require.EqualValues(t, 1, layer.KeyCursor)
+				key, copied, err := objectshm.ReadSlot(layer, 0)
+				require.NoError(t, err)
+				require.Equal(t, *(*layout.L3sKey)(statemap.Key(front, 0)), key)
+				require.Equal(t, before, copied)
+				before.Suppressed = 1
+			} else if tc.name != "OPS suppresses UDP refresh" {
 				before.Sequence += 2
 				before.ExpiresAt = 1003 + 12345
 			}
