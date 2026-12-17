@@ -61,6 +61,6 @@ func FreeRegions[T any](ctx *layout.MemoryContext, field *shm.PerWorkerSlice[T])
 }
 
 func regionBlocks[T any](count uint64) blockSizes {
-	size := workerBytes[T](count)
-	return blockSizes{PerWorker: 1, Full: size, Last: size}
+	size := uintptr(LineBytes[T](count))
+	return blockSizes{Row: 1, Full: size, Last: size}
 }

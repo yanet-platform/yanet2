@@ -17,23 +17,26 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
-// The first page holds the owner. The second is one aligned allocator block.
+// The first page holds the owner. The rest is the allocator's arena, one
+// aligned block of a page by default.
 const page = 4096
 
 type owner[T any] struct {
 	Allocator layout.BlockAllocator
 	Context   layout.MemoryContext
 	Field     shm.PerWorker[T]
-	Chunks    shm.PerWorkerChunks[T]
+	Chunks    shm.Chunks[T]
 	Regions   [2]shm.PerWorkerSlice[T]
 	Slice     shm.Slice[T]
+	Records   shm.PerWorker[workerRecord]
 }
 
-// mapOwner returns the owner and the start of its arena in a fresh mapping.
-func mapOwner[T any](t *testing.T, file *os.File) (*owner[T], unsafe.Pointer) {
+// mapOwner returns the owner and the start of its arena of the given size,
+// a power of two from a page, in a fresh mapping.
+func mapOwner[T any](t *testing.T, file *os.File, arena uintptr) (*owner[T], unsafe.Pointer) {
 	t.Helper()
 	require.LessOrEqual(t, unsafe.Sizeof(owner[T]{}), uintptr(page))
-	mapping, err := helperproto.MapStorage(file, 2*page, page)
+	mapping, err := helperproto.MapStorage(file, uint64(page+arena), int(arena))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, mapping.Close()) })
 	return (*owner[T])(unsafe.Pointer(&mapping.Bytes[0])), unsafe.Pointer(&mapping.Bytes[page])
@@ -47,8 +50,8 @@ func checkSlots[T any](t *testing.T, workers uint64, stride uintptr, seed T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, file.Close()) })
 	require.NoError(t, file.Truncate(2*page))
-	writer, arena := mapOwner[T](t, file)
-	reader, other := mapOwner[T](t, file)
+	writer, arena := mapOwner[T](t, file, page)
+	reader, other := mapOwner[T](t, file, page)
 	allocator, ctx := &writer.Allocator, &writer.Context
 	shmalloc.Init(allocator)
 	shmalloc.ContextInit(ctx, "slots", allocator)
@@ -227,4 +230,81 @@ func checkLimits[T any](t *testing.T, stride uint64) {
 			require.Zero(t, ctx.BfreeCount)
 		})
 	}
+}
+
+// Test_BuildSlots_RefusesLinkedSeed verifies that a seed holding a relative
+// pointer, which would point elsewhere from every slot, is refused before
+// any allocation, even inside an array, while a seed of empty descriptors
+// and a zeroed build of the same records still work.
+func Test_BuildSlots_RefusesLinkedSeed(t *testing.T) {
+	writer, reader := workerArena[byte](t)
+	ctx := &writer.Context
+	free := shmalloc.FreeSize(&writer.Allocator)
+
+	err := sdk.BuildSlots(ctx, &writer.Records, 2, linkedRecord())
+	require.ErrorIs(t, err, sdk.ErrInvalidArgument)
+	require.True(t, writer.Records.Slots.IsNil())
+	require.Zero(t, writer.Records.Workers)
+	var pairs shm.PerWorker[[2]workerRecord]
+	require.ErrorIs(t, sdk.BuildSlots(ctx, &pairs, 1, linkedPair()), sdk.ErrInvalidArgument)
+	require.Zero(t, ctx.BallocCount)
+
+	require.NoError(t, sdk.BuildSlots(ctx, &writer.Records, 2, workerRecord{Values: shm.Chunks[chunkElement]{ChunkLen: 3}}))
+	for worker := range uint64(2) {
+		record := reader.Records.Slot(worker)
+		require.True(t, record.Values.Table.IsNil())
+		require.EqualValues(t, 3, record.Values.ChunkLen)
+		require.True(t, record.Keys.Ptr.IsNil())
+	}
+	sdk.FreeSlots(ctx, &writer.Records)
+	require.NoError(t, sdk.BuildZeroedSlots(ctx, &writer.Records, 2))
+	require.EqualValues(t, 2, reader.Records.Workers)
+	sdk.FreeSlots(ctx, &writer.Records)
+	require.Equal(t, free, shmalloc.FreeSize(&writer.Allocator))
+}
+
+// linkedRecord returns a record whose slice is set, as a copy of a built
+// record's would be. A named result keeps the copy out of sight of vet.
+func linkedRecord() (record workerRecord) {
+	record.Keys.Ptr.Set(new(uint64))
+	record.Keys.Len = 1
+	return
+}
+
+// linkedPair returns two records, the second of which holds a chunk table.
+func linkedPair() (pair [2]workerRecord) {
+	pair[1].Values.Table.Set(new(int64))
+	return
+}
+
+// Test_PerWorker_Slot verifies that each worker's slot lies one stride of
+// whole 128-byte lines after the one before, that a zero-sized payload's
+// slots are at the field's address, as Rust opens them, and that no slot
+// lies past the field's workers.
+func Test_PerWorker_Slot(t *testing.T) {
+	t.Run("one line", func(t *testing.T) { checkSlot[[128]byte](t, 128) })
+	t.Run("two lines", func(t *testing.T) { checkSlot[[129]byte](t, 256) })
+	t.Run("record", func(t *testing.T) { checkSlot[workerRecord](t, 128) })
+	t.Run("zero-sized", func(t *testing.T) {
+		var ctx layout.MemoryContext
+		var field shm.PerWorker[struct{}]
+		require.NoError(t, sdk.BuildZeroedSlots(&ctx, &field, 3))
+		require.Equal(t, unsafe.Pointer(&field), unsafe.Pointer(field.Slot(2)))
+		require.Panics(t, func() { field.Slot(3) })
+	})
+}
+
+// checkSlot resolves the slots of a block of three workers.
+func checkSlot[T any](t *testing.T, stride uintptr) {
+	t.Helper()
+	writer, _ := workerArena[T](t)
+	ctx := &writer.Context
+	require.EqualValues(t, stride, sdk.LineBytes[T](1))
+	require.NoError(t, sdk.BuildZeroedSlots(ctx, &writer.Field, 3))
+	start := unsafe.Pointer(writer.Field.Slots.Get())
+	for worker := range uint64(3) {
+		require.Equal(t, unsafe.Add(start, uintptr(worker)*stride), unsafe.Pointer(writer.Field.Slot(worker)))
+	}
+	require.Panics(t, func() { writer.Field.Slot(3) })
+	sdk.FreeSlots(ctx, &writer.Field)
 }

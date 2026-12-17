@@ -1,5 +1,7 @@
 package shm
 
+import "unsafe"
+
 // Go views of the Rust module SDK's generic containers. The generator
 // checks each physical descriptor against its Go layout and takes the
 // element type from the descriptor, even when it stores only offsets.
@@ -13,7 +15,8 @@ type Box[T any] struct {
 	Ptr Ptr[T]
 }
 
-// Slice is Len values of T in one block, the SDK's ShmBox<[T]>.
+// Slice is Len values of T in one block, the SDK's ShmBox<[T]> and the
+// Slice<T> descriptor that a component's record keeps for a borrowed slice.
 type Slice[T any] struct {
 	Ptr Ptr[T]
 	Len uint64
@@ -23,10 +26,30 @@ type Slice[T any] struct {
 // SDK's PerWorker<T>.
 //
 // The slots share one block, the first on a 128-byte line and each the
-// size of T rounded up to whole 128-byte lines from the one before.
+// size of T rounded up to whole 128-byte lines from the one before. A T
+// that is a component's record is one whole record per worker, whose
+// descriptors name storage of that worker's own.
 type PerWorker[T any] struct {
 	Slots   Ptr[T]
 	Workers uint64
+}
+
+// slotLine is the line each slot starts on, which Rust's PerWorker strides by.
+const slotLine = 128
+
+// Slot returns the slot of a worker of a built field, the worker below
+// Workers. A zero-sized T has no block, and its slots are at the field's
+// own address, as Rust opens them.
+func (m *PerWorker[T]) Slot(worker uint64) *T {
+	if worker >= m.Workers {
+		panic("shm: a slot of a worker past the field's workers")
+	}
+	size := unsafe.Sizeof(*new(T))
+	if size == 0 {
+		return (*T)(unsafe.Pointer(m))
+	}
+	stride := (size + slotLine - 1) &^ (slotLine - 1)
+	return (*T)(unsafe.Add(unsafe.Pointer(m.Slots.Get()), uintptr(worker)*stride))
 }
 
 // PerWorkerSlice is the Go view of Rust's PerWorker<[T]>: one contiguous
@@ -54,6 +77,16 @@ type Chunks[T any] struct {
 	Table    Ptr[int64]
 	Len      uint64
 	ChunkLen uint64
+}
+
+// ChunkCount returns the number of blocks, ceil(Len/ChunkLen), from Len and
+// ChunkLen alone, whether the table exists yet or not. A nonzero Len needs a
+// positive ChunkLen.
+func (m *Chunks[T]) ChunkCount() uint64 {
+	if m.Len == 0 {
+		return 0
+	}
+	return 1 + (m.Len-1)/m.ChunkLen
 }
 
 // PerWorkerChunks is the Go view of the per-worker chunk table of earlier

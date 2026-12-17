@@ -41,3 +41,20 @@ func Test_Containers_SDKLayout(t *testing.T) {
 		})
 	}
 }
+
+// Test_Chunks_ChunkCount verifies that the count covers a short last block
+// and that no values take no block, whatever the width.
+func Test_Chunks_ChunkCount(t *testing.T) {
+	for _, tc := range []struct {
+		length, width, want uint64
+	}{
+		{0, 0, 0},
+		{0, 3, 0},
+		{2, 3, 1},
+		{6, 3, 2},
+		{8, 3, 3},
+	} {
+		field := shm.Chunks[byte]{Len: tc.length, ChunkLen: tc.width}
+		require.Equal(t, tc.want, field.ChunkCount(), "%d values by %d", tc.length, tc.width)
+	}
+}

@@ -11,25 +11,26 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
-// Each worker has one row of blocks. Only the last block may be short.
+// A table holds rows of Row blocks: a worker's region each, or a
+// descriptor's chunks in one row. Only the last block of a row may be short.
 type blockSizes struct {
-	PerWorker uint64
-	Full      uintptr
-	Last      uintptr
+	Row  uint64
+	Full uintptr
+	Last uintptr
 }
 
 func (m blockSizes) Size(idx int) uintptr {
-	if m.Last != m.Full && uint64(idx+1)%m.PerWorker == 0 {
+	if m.Last != m.Full && uint64(idx+1)%m.Row == 0 {
 		return m.Last
 	}
 	return m.Full
 }
 
-func (m blockSizes) AllocTable(ctx *layout.MemoryContext, workers uint64) ([]int64, error) {
-	if workers > uint64(shmalloc.MaxSize/shm.PtrSize)/m.PerWorker {
-		return nil, fmt.Errorf("%w: %d workers with %d blocks each exceed one offset table", ErrInvalidArgument, workers, m.PerWorker)
+func (m blockSizes) AllocTable(ctx *layout.MemoryContext, rows uint64) ([]int64, error) {
+	if rows > uint64(shmalloc.MaxSize/shm.PtrSize)/m.Row {
+		return nil, fmt.Errorf("%w: %d rows of %d blocks each exceed one offset table", ErrInvalidArgument, rows, m.Row)
 	}
-	table, ok := shmalloc.AllocArray[int64](ctx, workers*m.PerWorker)
+	table, ok := shmalloc.AllocArray[int64](ctx, rows*m.Row)
 	if !ok {
 		return nil, shmalloc.ErrNoMemory
 	}
