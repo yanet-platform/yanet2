@@ -108,8 +108,8 @@ validate_fragment_params(
 		return -1;
 	}
 
-	// Validate fragment size
-	if (frag_size < 8) {
+	// A non-first final fragment may carry just one to seven bytes.
+	if (frag_size == 0 || (frag_offset == 0 && frag_size < 8)) {
 		LOG_DBG(NAT64, "Fragment too small: %u bytes\n", frag_size);
 		return -1;
 	}
