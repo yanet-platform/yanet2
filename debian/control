@@ -124,7 +124,7 @@ Description: YANET2 generic operator
 Package: yanet2-uprobe
 Architecture: amd64 arm64
 Build-Profiles: <!pkg.yanet2.nouprobe>
-Depends: yanet2-controlplane-dbgsym
+Depends: yanet2-controlplane
  , binutils
  , ${shlibs:Depends}
  , ${misc:Depends}

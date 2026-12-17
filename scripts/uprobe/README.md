@@ -1,11 +1,12 @@
 # yanet-uprobe
 
 `yanet-uprobe` attaches userspace probes to a running YANET2 process without
-a restart. Install `yanet2-uprobe` and the `yanet2-controlplane-dbgsym`
-matching the running CP on Ubuntu 24.04 amd64 or arm64. The dependency is
-unversioned: `setup` matches debug symbols to the target executable by
-build-id, so yanet-uprobe can be upgraded independently of CP. The package
-includes [bpftime v0.9.0](https://github.com/eunomia-bpf/bpftime/tree/v0.9.0).
+a restart. Install `yanet2-uprobe` next to the running CP on Ubuntu 24.04
+amd64 or arm64: it depends on `yanet2-controlplane`, whose executable carries
+its debug symbols. The dependency is unversioned: `setup` matches debug
+symbols to the target executable by build-id, so yanet-uprobe can be upgraded
+independently of CP. The package includes
+[bpftime v0.9.0](https://github.com/eunomia-bpf/bpftime/tree/v0.9.0).
 
 ## cp-lock
 

@@ -3,6 +3,19 @@
 Manual steps required when upgrading an existing deployment. The packaging
 does not perform these automatically.
 
+## Debug symbols ship with services and libraries
+
+New Debian packages include debug information in the installed services and
+libraries. The CLI stays stripped. Stop requesting separate `-dbgsym`
+packages when deploying a new version.
+
+Older `-dbgsym` packages require the exact matching runtime version. Allow
+the package manager to remove them during the upgrade, or remove them first
+if the deployment forbids removals. Removing `yanet2-controlplane-dbgsym`
+removes the installed `yanet2-uprobe` with it, as that package depends on
+it: install `yanet2-uprobe` again after the upgrade. The package now depends
+on `yanet2-controlplane` and reads the symbols embedded in its executable.
+
 ## ACL ICMP type checks
 
 The dataplane reads the ICMP type of a packet only when the ICMP protocol
