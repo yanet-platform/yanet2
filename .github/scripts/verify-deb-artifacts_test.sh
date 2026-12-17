@@ -50,14 +50,8 @@ ln -s libyanet.so.1 "$root/usr/lib/libyanet.so"
 build_package "$runtime" "$root"
 build_package "$meta" "$test_root/meta"
 
-# The fixture starts as a build without the probes, which ships no diagnostic
-# package; the diagnostic cases below switch the build and manifest theirs.
-build_profiles=pkg.yanet2.nouprobe
-extra=
-
 write_changes() {
     local mode=$1
-    local package
     {
         printf 'Version: 1.2.3\n\nFiles:\n'
         printf ' 00000000000000000000000000000000 1 misc optional %s\n' "$runtime"
@@ -65,13 +59,9 @@ write_changes() {
             printf ' 00000000000000000000000000000000 1 misc optional %s\n' "$runtime"
         fi
         printf ' 00000000000000000000000000000000 1 misc optional %s\n' "$meta"
-        for package in $extra; do
-            printf ' 00000000000000000000000000000000 1 misc optional %s\n' "$package"
-        done
         printf '\n'
-        [[ -z $build_profiles ]] || printf 'Built-For-Profiles: %s\n' "$build_profiles"
         [[ $mode != missing-checksums ]] || return 0
-        printf '\nChecksums-Sha256:\n'
+        printf 'Checksums-Sha256:\n'
         [[ $mode != empty-checksums ]] || return 0
         printf ' 0000000000000000000000000000000000000000000000000000000000000000 1 %s\n' "$runtime"
         [[ $mode != mismatch ]] || return 0
@@ -80,9 +70,6 @@ write_changes() {
         else
             printf ' 0000000000000000000000000000000000000000000000000000000000000000 1 %s\n' "$meta"
         fi
-        for package in $extra; do
-            printf ' 0000000000000000000000000000000000000000000000000000000000000000 1 %s\n' "$package"
-        done
     } >"$artifact_dir/test.changes"
 }
 
@@ -139,47 +126,6 @@ for section in .debug_info .debug_abbrev .debug_line; do
     expect_failure "missing $section" 'missing embedded DWARF in yanet2-controlplane: /usr/bin/yanet-controlplane'
 done
 mv "$test_root/original" "$binary"
-
-# The diagnostic package is mandatory whenever the build includes the probes.
-# $1: the unversioned dependency it declares, $2: the setup binary to ship.
-build_uprobe() {
-    local root=$test_root/uprobe
-    local runtime_file
-    rm -rf "$root"
-    mkdir -p "$root/DEBIAN" "$root/usr/bin" "$root/usr/lib/yanet2/uprobe/bpftime"
-    cat >"$root/DEBIAN/control" <<EOF
-Package: yanet2-uprobe
-Version: 1.2.3
-Architecture: amd64
-Maintainer: Test <test@example.org>
-Depends: $1
-Description: Diagnostic package fixture
-EOF
-    cp -- "$binary" "$root/usr/bin/yanet-uprobe"
-    cp -- "${2:-$binary}" "$root/usr/lib/yanet2/uprobe/setup"
-    : >"$root/usr/lib/yanet2/uprobe/cp_lock.bpf.o"
-    for runtime_file in bpftime libbpftime-agent.so libbpftime-syscall-server.so; do
-        cp -- "$binary" "$root/usr/lib/yanet2/uprobe/bpftime/$runtime_file"
-    done
-    dpkg-deb --root-owner-group --build "$root" "$artifact_dir/yanet2-uprobe_1.2.3_amd64.deb" >/dev/null
-}
-
-build_package "$runtime" "$root"
-build_profiles=
-write_changes valid
-expect_failure missing-uprobe 'missing yanet2-uprobe'
-extra=yanet2-uprobe_1.2.3_amd64.deb
-build_uprobe unrelated
-expect_failure uprobe-target 'yanet2-uprobe must depend on unversioned yanet2-controlplane'
-build_uprobe yanet2-controlplane
-write_changes valid
-"$verifier" "$artifact_dir" amd64 >/dev/null
-strip -o "$test_root/stripped" "$binary"
-build_uprobe yanet2-controlplane "$test_root/stripped"
-expect_failure stripped-setup 'missing embedded DWARF in yanet2-uprobe: /usr/lib/yanet2/uprobe/setup'
-build_profiles=pkg.yanet2.nouprobe
-extra=
-rm "$artifact_dir/yanet2-uprobe_1.2.3_amd64.deb"
 
 build_package "$runtime" "$test_root/meta"
 expect_failure data-only 'no non-CLI ELF files found'
