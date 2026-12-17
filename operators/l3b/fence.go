@@ -151,7 +151,7 @@ func (m *process) Claim() (*os.File, error) {
 		lock.Close()
 		return nil, err
 	}
-	m.writers = newWriters(m.config.Managed, m.state.Modules)
+	m.writers = newWriters(m.config.Managed, &m.state)
 	return lock, nil
 }
 
