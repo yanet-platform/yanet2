@@ -39,7 +39,18 @@ const (
 	oldSlicePath = "yanet_shm::rel::ShmSlice"
 	workerPath   = "yanet_sys::dp::worker::"
 	recordPath   = "yanet_sys::dp::"
+	// chunkTablePath is the per-worker chunk table of earlier SDKs, which
+	// kept every worker's chunks in one table that no SDK reads now.
+	chunkTablePath = workerPath + "ChunkTable"
 )
+
+// descriptorPaths holds the paths of the descriptors that become shm.Chunks
+// and shm.Slice: a record's chunks and slice, and an owned slice.
+var descriptorPaths = map[string]bool{
+	recordPath + "chunks::Chunks": true,
+	recordPath + "fields::Slice":  true,
+	ownedPath + "Slice":           true,
+}
 
 // sdkContainers holds the SDK containers by their paths without generic
 // arguments.
@@ -51,10 +62,6 @@ var sdkContainers = map[string]sdkContainer{
 	},
 	workerPath + "Region": {
 		"PerWorkerSlice", []namedContainerField{{"regions", offsetPointer}, {"workers", count}, {"len", count}},
-	},
-	workerPath + "ChunkTable": {
-		"PerWorkerChunks",
-		[]namedContainerField{{"table", offsetPointer}, {"workers", count}, {"len", count}, {"chunk_len", count}},
 	},
 	// The descriptors a component's record keeps for what its fields borrow.
 	// A record's slice has the words of an owned one.
@@ -77,6 +84,10 @@ func (m *rustFrontend) shapedField(typ *dwarf.StructType, info *rustType, family
 		return nil, fmt.Errorf("%w: unexpected layout in %s", errUnsupportedStorage, info.Name)
 	}
 	base, _, _ := strings.Cut(inner.Name, "<")
+	// An external view of the wrapper cannot make the table current either.
+	if base == chunkTablePath {
+		return nil, fmt.Errorf("%w: obsolete %s in %s; rebuild the SDK layout target", errUnsupportedStorage, inner.Name, info.Name)
+	}
 	sdk, ok := sdkContainers[base]
 	if !ok || !strings.HasPrefix(base, family) {
 		return nil, fmt.Errorf("%w: unexpected descriptor %s in %s", errUnsupportedStorage, inner.Name, info.Name)

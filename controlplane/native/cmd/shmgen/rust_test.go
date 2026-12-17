@@ -556,9 +556,9 @@ func Test_Rust_RelativePointerAliases(t *testing.T) {
 
 // Test_Rust_SDKContainers verifies that the SDK's containers become the
 // shm package's containers of their elements, including the element a
-// per-worker slice or chunks field names only in its type, which gets a
-// view of its own, an element holding a container of itself, and the chunks
-// and slice descriptors of a component's record, placed per worker or not.
+// per-worker slice field names only in its type, which gets a view of its
+// own, an element holding a container of itself, and the chunks and slice
+// descriptors of a component's record, placed per worker or not.
 func Test_Rust_SDKContainers(t *testing.T) {
 	options := fixtureOptions(t, buildSDKFixture(t))
 	options.Language = "rust"
@@ -588,15 +588,14 @@ func Test_Rust_SDKContainers(t *testing.T) {
 		`Value\s+shm\.PerWorkerSlice\[\[4\]uint32\]\n`,
 		`Buckets\s+shm\.PerWorkerSlice\[Bucket\]\n`,
 		`type Bucket struct`,
-		`Records\s+shm\.PerWorkerChunks\[Record\]\n`,
 		`Chunked\s+shm\.PerWorker\[shm\.Chunks\[Record\]\]\n`,
 		`type Record struct`,
-		`Pools\s+shm\.PerWorker\[PoolStorageRecord\]\n`,
-		`Pool\s+PoolStorageU64\n`,
+		`Pools\s+shm\.PerWorker\[PoolStorageRecordBudget\]\n`,
+		`Pool\s+PoolStorageU64U32\n`,
 		`Entries\s+shm\.Chunks\[Record\]\n`,
-		`Tail\s+shm\.Slice\[Record\]\n`,
+		`Tail\s+shm\.Slice\[Budget\]\n`,
 		`Entries\s+shm\.Chunks\[uint64\]\n`,
-		`Tail\s+shm\.Slice\[uint64\]\n`,
+		`Tail\s+shm\.Slice\[uint32\]\n`,
 	} {
 		require.Regexp(t, pattern, string(source))
 	}
@@ -622,7 +621,6 @@ func Test_Rust_RejectsSDKStorageOfAnotherRepresentation(t *testing.T) {
 		// A slice still takes 16 bytes with the wrong alignment.
 		{"overaligned box", "aligned_box", "yanet_shm::Group<yanet_shm::rel::owned::ShmBox<[u64]>>"},
 		{"extra box field", "extra_box_field", "yanet_shm::Holder"},
-		{"same-size legacy chunk descriptor", "equal_chunks", "yanet_sys::Workers"},
 		{"stale slot", "stale_slot", "yanet_sys::Workers"},
 		{"stale region", "stale_region", "yanet_sys::Workers"},
 		{"stale chunks", "stale_chunks", "yanet_sys::Workers"},
@@ -646,6 +644,275 @@ func Test_Rust_RejectsSDKStorageOfAnotherRepresentation(t *testing.T) {
 				require.NoFileExists(t, options.Output)
 				require.NoFileExists(t, options.TestOutput)
 			}
+		})
+	}
+}
+
+// Test_Rust_RejectsChunkTable verifies that the per-worker chunk table of
+// earlier SDKs fails generation as obsolete, placed by a worker field or
+// directly, even when an external view covers the field.
+func Test_Rust_RejectsChunkTable(t *testing.T) {
+	for _, tc := range []struct {
+		name, flag string
+		externs    map[string]string
+	}{
+		{"worker field", "stale_table", nil},
+		{"external worker field", "stale_table", map[string]string{workerPath + "PerWorker": "PerWorker"}},
+		{"direct table", "direct_table", nil},
+		{"external direct table", "direct_table", map[string]string{chunkTablePath: "Table"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			options := rustExternOptions(t, buildSDKFixture(t, "--cfg", tc.flag), tc.externs)
+			err := run(options, []string{"yanet_sys::Workers"})
+			require.ErrorIs(t, err, errUnsupportedStorage)
+			require.ErrorContains(t, err, "obsolete "+chunkTablePath+"<")
+			require.ErrorContains(t, err, "rebuild the SDK layout target")
+			require.NoFileExists(t, options.Output)
+			require.NoFileExists(t, options.TestOutput)
+		})
+	}
+}
+
+// slabMirror is the Go package of the fixture's slab component: the generic
+// mirror of its record, one type argument for the element of its chunks.
+const slabMirror = `package mirrors
+
+import "github.com/yanet-platform/yanet2/controlplane/native/shm"
+
+type Header struct{ Len, Free uint32 }
+
+type Storage[E any] struct {
+	Header Header
+	Slots  shm.Chunks[E]
+}
+`
+
+// compileMirrored compiles the test of the views of package holder against
+// a source of package mirrors, returning the test binary.
+func compileMirrored(t *testing.T, options options, mirror string) (string, []byte, error) {
+	t.Helper()
+	const module = "github.com/yanet-platform/yanet2/controlplane/native/cmd/shmgen/testdata/compiled/"
+	root, err := filepath.Abs(filepath.Join("testdata", "compiled"))
+	require.NoError(t, err)
+	directory := t.TempDir()
+	mirrorPath := filepath.Join(directory, "mirrors.go")
+	require.NoError(t, os.WriteFile(mirrorPath, []byte(mirror), 0o600))
+	overlay, err := json.Marshal(map[string]map[string]string{"Replace": {
+		filepath.Join(root, "mirrors", "mirrors.go"):    mirrorPath,
+		filepath.Join(root, "holder", "holder.go"):      options.Output,
+		filepath.Join(root, "holder", "holder_test.go"): options.TestOutput,
+	}})
+	require.NoError(t, err)
+	overlayPath := filepath.Join(directory, "overlay.json")
+	require.NoError(t, os.WriteFile(overlayPath, overlay, 0o600))
+	binary := filepath.Join(directory, "holder.test")
+	output, err := exec.Command("go", "test", "-c", "-vet=off", "-overlay", overlayPath, "-o", binary, module+"holder").CombinedOutput()
+	return binary, output, err
+}
+
+// driftCase changes a mirror's source and names part of the error the
+// generated views then fail to build with.
+type driftCase struct{ name, from, to, want string }
+
+// requireMirror checks that the views of package holder build and pass
+// their layout test against a mirror, and that each drift of the mirror
+// fails a check of the generated views at compile time.
+func requireMirror(t *testing.T, options options, mirror string, drifts []driftCase) {
+	t.Helper()
+	binary, output, err := compileMirrored(t, options, mirror)
+	require.NoError(t, err, string(output))
+	output, err = exec.Command(binary, "-test.v").CombinedOutput()
+	require.NoError(t, err, string(output))
+	require.Contains(t, string(output), "--- PASS: Test_Layout_MatchesDWARF")
+	for _, tc := range drifts {
+		t.Run(tc.name, func(t *testing.T) {
+			drifted := strings.Replace(mirror, tc.from, tc.to, 1)
+			require.NotEqual(t, mirror, drifted)
+			_, output, err := compileMirrored(t, options, drifted)
+			require.Error(t, err, string(output))
+			require.Contains(t, string(output), filepath.Base(options.Output)+":")
+			require.Contains(t, string(output), tc.want)
+		})
+	}
+}
+
+// Test_Rust_GenericViews verifies that every instance of a component's
+// record named by its path takes the generic view its package declares,
+// with the element of its chunks as the type argument and a view of its
+// own, placed per worker and in place. The views build and pass their
+// layout test against a matching mirror, and a mirror that drifts from the
+// record fails a check of the generated views at compile time. An instance
+// named by its full type keeps a non-generic view with a size pin.
+func Test_Rust_GenericViews(t *testing.T) {
+	binary := buildSDKFixture(t)
+	options := rustExternOptions(t, binary, map[string]string{"yanet_sys::slab::SlabStorage": "Storage"})
+	require.NoError(t, run(options, []string{"yanet_sys::Components"}))
+	source, err := os.ReadFile(options.Output)
+	require.NoError(t, err)
+	for _, pattern := range []string{
+		`Flows\s+shm\.PerWorker\[mirrors\.Storage\[SlotA\]\]\n`,
+		`Peers\s+mirrors\.Storage\[SlotB\]\n`,
+		`type SlotA struct`,
+		`type SlotB struct`,
+		`type A struct`,
+		`type B struct`,
+		`_ \[unsafe\.Sizeof\(mirrors\.Storage\[SlotA\]\{\}\) - 32\]struct\{\}`,
+		`_ \[8 - unsafe\.Offsetof\(mirrors\.Storage\[SlotB\]\{\}\.Slots\)\]struct\{\}`,
+		`_ \[unsafe\.Sizeof\(mirrors\.Storage\[SlotA\]\{\}\.Header\) - 8\]struct\{\}`,
+		`var _ = func\(view \*mirrors\.Storage\[SlotB\]\) \*shm\.Chunks\[SlotB\] \{\n\s+return &view\.Slots\n\}`,
+	} {
+		require.Regexp(t, pattern, string(source))
+	}
+	for _, absent := range []string{"type Header", "type SlabStorage", "type Storage"} {
+		require.NotContains(t, string(source), absent)
+	}
+	checks, err := os.ReadFile(options.TestOutput)
+	require.NoError(t, err)
+	require.NotContains(t, string(checks), "mirrors.")
+	requireMirror(t, options, slabMirror, []driftCase{
+		{"moved member", "Header Header\n\tSlots  shm.Chunks[E]", "Slots  shm.Chunks[E]\n\tHeader Header", "unsafe.Offsetof"},
+		{"dropped member", "Header Header\n", "", "Header undefined"},
+		{"member of another size", "Len, Free uint32", "Len uint32", "unsafe.Sizeof(mirrors.Storage[SlotA]{}.Header)"},
+		{"trailing member", "Slots  shm.Chunks[E]\n", "Slots  shm.Chunks[E]\n\tExtra  uint64\n", "unsafe.Sizeof(mirrors.Storage[SlotA]{})"},
+		{"wrong element", "Slots  shm.Chunks[E]", "Slots  shm.Chunks[uint64]", "cannot use &view.Slots"},
+		{"wrong descriptor", "Slots  shm.Chunks[E]", "Slots  shm.Slice[E]\n\t_      uint64", "cannot use &view.Slots"},
+	})
+
+	t.Run("full type name", func(t *testing.T) {
+		options := rustExternOptions(t, binary, map[string]string{
+			"yanet_sys::slab::SlabStorage":               "Storage",
+			"yanet_sys::slab::SlabStorage<yanet_sys::B>": "PeerStorage",
+		})
+		require.NoError(t, run(options, []string{"yanet_sys::Components"}))
+		source, err := os.ReadFile(options.Output)
+		require.NoError(t, err)
+		require.Regexp(t, `Flows\s+shm\.PerWorker\[mirrors\.Storage\[SlotA\]\]\n`, string(source))
+		require.Regexp(t, `Peers\s+mirrors\.PeerStorage\n`, string(source))
+		require.Regexp(t, `_ \[unsafe\.Sizeof\(mirrors\.PeerStorage\{\}\) - 32\]struct\{\}`, string(source))
+		require.NotContains(t, string(source), "mirrors.PeerStorage{}.")
+		require.NotContains(t, string(source), "SlotB")
+	})
+}
+
+// poolMirror is the Go package of the fixture's pool record: the generic
+// mirror of its chunks and slice, one type argument for each element.
+const poolMirror = `package mirrors
+
+import "github.com/yanet-platform/yanet2/controlplane/native/shm"
+
+type Pool[E, F any] struct {
+	Used    uint64
+	Entries shm.Chunks[E]
+	Tail    shm.Slice[F]
+	Limit   uint32
+}
+`
+
+// Test_Rust_GenericViewOfDescriptors verifies that a record with a chunks
+// and a slice descriptor takes one type argument for each, in member order,
+// and that the views check both descriptors of each instance.
+func Test_Rust_GenericViewOfDescriptors(t *testing.T) {
+	options := rustExternOptions(t, buildSDKFixture(t), map[string]string{"yanet_sys::PoolStorage": "Pool"})
+	require.NoError(t, run(options, []string{"yanet_sys::Workers"}))
+	source, err := os.ReadFile(options.Output)
+	require.NoError(t, err)
+	for _, pattern := range []string{
+		`Pools\s+shm\.PerWorker\[mirrors\.Pool\[Record, Budget\]\]\n`,
+		`Pool\s+mirrors\.Pool\[uint64, uint32\]\n`,
+		`var _ = func\(view \*mirrors\.Pool\[Record, Budget\]\) \(\*shm\.Chunks\[Record\], \*shm\.Slice\[Budget\]\) \{\n` +
+			`\s+return &view\.Entries, &view\.Tail\n\}`,
+		`_ \[unsafe\.Sizeof\(mirrors\.Pool\[uint64, uint32\]\{\}\.Tail\) - 16\]struct\{\}`,
+	} {
+		require.Regexp(t, pattern, string(source))
+	}
+	require.NotContains(t, string(source), "type PoolStorage")
+	requireMirror(t, options, poolMirror, []driftCase{
+		{"swapped type parameters", "Entries shm.Chunks[E]\n\tTail    shm.Slice[F]", "Entries shm.Chunks[F]\n\tTail    shm.Slice[E]", "cannot use &view.Entries"},
+		{"slice as chunks", "Tail    shm.Slice[F]", "Tail    shm.Chunks[F]", "cannot use &view.Tail"},
+	})
+}
+
+// Test_Rust_RejectsDeepDescriptor verifies that a descriptor below an
+// external view's direct members, which no type argument of the view
+// reaches, fails generation naming the member, whether a record, an array,
+// an enum's variant or a relative pointer's target holds it. An enum member
+// whose variants hold no descriptor still generates.
+func Test_Rust_RejectsDeepDescriptor(t *testing.T) {
+	for _, cfg := range []string{"deep_descriptor", "deep_array", "deep_variant", "deep_pointer"} {
+		t.Run(cfg, func(t *testing.T) {
+			options := rustExternOptions(t, buildSDKFixture(t, "--cfg", cfg), map[string]string{"yanet_sys::slab::SlabStorage": "Storage"})
+			err := run(options, []string{"yanet_sys::Components"})
+			require.ErrorIs(t, err, errUnsupportedStorage)
+			require.ErrorContains(t, err, "inside its member nested")
+			require.NoFileExists(t, options.Output)
+			require.NoFileExists(t, options.TestOutput)
+		})
+	}
+	t.Run("plain variant", func(t *testing.T) {
+		options := rustExternOptions(t, buildSDKFixture(t, "--cfg", "plain_variant"), map[string]string{"yanet_sys::slab::SlabStorage": "Storage"})
+		require.NoError(t, run(options, []string{"yanet_sys::Components"}))
+		source, err := os.ReadFile(options.Output)
+		require.NoError(t, err)
+		require.Contains(t, string(source), "unsafe.Offsetof(mirrors.Storage[SlotA]{}.Mode)")
+	})
+}
+
+// Test_GenericInstances_Compare verifies that instances of a generic view
+// built apart compare as the same storage, and that one argument or one
+// member apart makes them differ. Two records spelled as one instance must
+// agree on its layout, or the views fail to generate.
+func Test_GenericInstances_Compare(t *testing.T) {
+	instance := func(change func(*externalType)) *externalType {
+		view := &externalType{
+			Size:      32,
+			Alignment: 8,
+			Identity:  "slab::Storage<u64>",
+			Name:      "Storage",
+			Package:   "example.com/slab",
+			Base:      "slab::Storage",
+			Arguments: []storageType{&integerType{Size: 8, Alignment: 8}},
+			Members: []externalMember{
+				{Name: "header", Size: 8},
+				{Name: "slots", Offset: 8, Size: 24, Container: "Chunks"},
+			},
+		}
+		if change != nil {
+			change(view)
+		}
+		return view
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*externalType)
+		same   bool
+	}{
+		{"equal", nil, true},
+		{"argument of another signedness", func(view *externalType) {
+			view.Arguments = []storageType{&integerType{Size: 8, Alignment: 8, Signed: true}}
+		}, false},
+		{"member at another offset", func(view *externalType) { view.Members[1].Offset = 16 }, false},
+		{"member of another container", func(view *externalType) { view.Members[1].Container = "Slice" }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.same, sameStorage(instance(nil), instance(tc.change), map[storagePair]bool{}))
+		})
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*externalType)
+	}{
+		{"size", func(view *externalType) { view.Size = 40 }},
+		{"members", func(view *externalType) { view.Members[0].Size = 4 }},
+	} {
+		t.Run("disagreeing "+tc.name, func(t *testing.T) {
+			views, err := newGoEmitter(&typeGraph{}, "layout", "")
+			require.NoError(t, err)
+			_, err = views.expression(instance(nil))
+			require.NoError(t, err)
+			other := instance(tc.change)
+			other.Identity = "other::Storage<u64>"
+			_, err = views.expression(other)
+			require.ErrorIs(t, err, errDefinitionsDisagree)
 		})
 	}
 }
@@ -756,9 +1023,6 @@ func rustExternOptions(t *testing.T, binary string, externs map[string]string) o
 // the view another package declares, by its full name before its path,
 // and that the views build only against a view of the type's size.
 func Test_Rust_ExternalViews(t *testing.T) {
-	const module = "github.com/yanet-platform/yanet2/controlplane/native/cmd/shmgen/testdata/compiled/"
-	root, err := filepath.Abs(filepath.Join("testdata", "compiled"))
-	require.NoError(t, err)
 	options := rustExternOptions(t, buildRustFixture(t), map[string]string{
 		"rust_fixture::mirror::Table<4>": "Narrow",
 		"rust_fixture::mirror::Table":    "Table",
@@ -780,21 +1044,7 @@ func Test_Rust_ExternalViews(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			directory := t.TempDir()
-			mirrorPath := filepath.Join(directory, "mirrors.go")
-			require.NoError(t, os.WriteFile(mirrorPath, []byte("package mirrors\n"+tc.mirror), 0o600))
-			overlay, err := json.Marshal(map[string]map[string]string{"Replace": {
-				filepath.Join(root, "mirrors", "mirrors.go"):    mirrorPath,
-				filepath.Join(root, "holder", "holder.go"):      options.Output,
-				filepath.Join(root, "holder", "holder_test.go"): options.TestOutput,
-			}})
-			require.NoError(t, err)
-			overlayPath := filepath.Join(directory, "overlay.json")
-			require.NoError(t, os.WriteFile(overlayPath, overlay, 0o600))
-			output, err := exec.Command(
-				"go", "test", "-c", "-vet=off", "-overlay", overlayPath,
-				"-o", filepath.Join(directory, "holder.test"), module+"holder",
-			).CombinedOutput()
+			_, output, err := compileMirrored(t, options, "package mirrors\n"+tc.mirror)
 			if tc.builds {
 				require.NoError(t, err, string(output))
 			} else {

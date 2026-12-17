@@ -1,5 +1,7 @@
 package main
 
+import "slices"
+
 // storageType describes bytes and references, independently of DWARF and Go.
 type storageType interface {
 	Layout() memoryLayout
@@ -104,6 +106,11 @@ type opaqueType struct {
 }
 
 // externalType is a type another package declares the view of.
+//
+// A view of a record whose direct members include chunk or slice
+// descriptors is generic: the elements of the descriptors are its type
+// arguments, and its members are what the generated views check each
+// instance against.
 type externalType struct {
 	memoryLayout
 	typeSymbol
@@ -112,6 +119,25 @@ type externalType struct {
 	// the type it stands for, which comes from another source than the
 	// view.
 	Pinned bool
+	// Base is the path without generic arguments of a type named by it,
+	// whose binder then covers every instance of a generic view.
+	Base string
+	// Arguments are a generic view's type arguments, in member order.
+	Arguments []storageType
+	// Members are a generic view's members by offset, zero-sized ones left
+	// out.
+	Members []externalMember
+}
+
+// externalMember is a member of the record a generic view stands for.
+type externalMember struct {
+	Name         string
+	Offset, Size int64
+	// Container is the shm container of a descriptor, Chunks or Slice,
+	// whose element is the view's type argument of index Argument. It is
+	// empty for another member.
+	Container string
+	Argument  int
 }
 
 // storageField is a member of a record. A flexible member has no bytes of
@@ -256,7 +282,16 @@ func sameStorage(left, right storageType, visited map[storagePair]bool) bool {
 		return ok && left.Count == other.Count && sameStorage(left.Element, other.Element, visited)
 	case *externalType:
 		other, ok := right.(*externalType)
-		return ok && left.Package == other.Package && left.Name == other.Name
+		if !ok || left.Package != other.Package || left.Name != other.Name ||
+			len(left.Arguments) != len(other.Arguments) || !slices.Equal(left.Members, other.Members) {
+			return false
+		}
+		for idx, argument := range left.Arguments {
+			if !sameStorage(argument, other.Arguments[idx], visited) {
+				return false
+			}
+		}
+		return true
 	case *enumType:
 		other, ok := right.(*enumType)
 		if !ok || left.Signed != other.Signed || left.Scoped != other.Scoped || len(left.Values) != len(other.Values) {

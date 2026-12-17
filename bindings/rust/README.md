@@ -225,7 +225,9 @@ or nothing: a failure frees what they took and leaves the descriptor empty.
 releases the owner, `sdk.FreePerWorker(ctx, &body.Flows, release)` calls
 `release` on each worker's record, complete, partial or still zero, then
 frees the slots. A release frees a record's descriptors with `sdk.FreeChunks`
-and `sdk.FreeSlice`, which do nothing for empty ones.
+and `sdk.FreeSlice`, which do nothing for empty ones, and
+[`shmgen -release`](../../controlplane/native/cmd/shmgen/README.md#generated-release)
+generates it.
 
 To size a build before running it, `sdk.ChargeChunks` and `sdk.ChargeSlice`
 return the bytes a descriptor's build takes from the allocator's free lists,
@@ -377,6 +379,11 @@ the target's own crate alone, and runs shmgen on it:
   and tables, `Opaque<cp_object>`) take the C views of
   `controlplane/native/layout` through `-extern`, each pinned to Rust's size
   at compile time;
+- a component's record named by its path through `-extern`, whose direct
+  members include `Chunks<T>`, `Slice<T>` or `ShmBox<[T]>` descriptors,
+  takes the generic Go view its package declares, `pkg.View[E1, ..]` with
+  one type argument per descriptor's element, and each instance's size,
+  members and elements are checked against that view at compile time;
 - the fields of the static named through `-constants` become Go constants of
   their names, integers and `&'static str` alike, which is how a module
   exposes its type names and constants;

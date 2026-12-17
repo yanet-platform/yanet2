@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"debug/dwarf"
 	"debug/elf"
 	"errors"
@@ -458,18 +459,26 @@ func (m *rustFrontend) lower(original dwarf.Type) (storageType, error) {
 		if view, key, ok := m.external(info.Name, base); ok {
 			m.externals[key] = true
 			external = &externalType{memoryLayout: layout, Identity: info.Name, Name: view.Name, Package: view.Package, Pinned: true}
+			if key == base {
+				external.Base = base
+			}
 		}
 		switch base {
 		case boxPath:
 			return m.shapedField(typ, info, ownedPath, external)
 		case workerPath + "PerWorker":
 			return m.shapedField(typ, info, workerPath, external)
-		case "yanet_sys::dp::fields::PerWorker", "yanet_sys::dp::fields::PerWorkerSlice", "yanet_sys::dp::chunks::PerWorkerChunks":
+		case "yanet_sys::dp::fields::PerWorker", "yanet_sys::dp::fields::PerWorkerSlice", "yanet_sys::dp::chunks::PerWorkerChunks", chunkTablePath:
 			// A stale layout binary must not turn a worker field into an ordinary record.
 			return nil, fmt.Errorf("%w: obsolete %s; rebuild the SDK layout target", errUnsupportedStorage, info.Name)
 		}
 		if external != nil {
 			m.lowered[typ] = external
+			if external.Base != "" && typ.Kind == "struct" && !info.Variant {
+				if err := m.instance(external, typ); err != nil {
+					return nil, err
+				}
+			}
 			return external, nil
 		}
 		label := typeSymbol{Identity: info.Name, Description: "Rust " + typ.Kind + " " + info.Name}
@@ -589,6 +598,163 @@ func (m *rustFrontend) lower(original dwarf.Type) (storageType, error) {
 		return scalarStorage(typ), nil
 	default:
 		return nil, fmt.Errorf("%w: Rust DWARF type %T (%s)", errUnsupportedStorage, typ, typ)
+	}
+}
+
+// instance makes the view of a record named by its path generic when the
+// record's direct members include chunk or slice descriptors. Their
+// elements, lowered as ordinary types, become the view's type arguments in
+// member order, and the members the layout the generated views check each
+// instance against. A descriptor below a direct member has no type argument
+// to take, so it fails generation.
+func (m *rustFrontend) instance(view *externalType, typ *dwarf.StructType) error {
+	fields := slices.Clone(typ.Field)
+	slices.SortStableFunc(fields, func(left, right *dwarf.StructField) int {
+		return cmp.Compare(left.ByteOffset, right.ByteOffset)
+	})
+	var members []externalMember
+	for _, field := range fields {
+		if field.Type.Size() == 0 {
+			continue
+		}
+		member := externalMember{Name: field.Name, Offset: field.ByteOffset, Size: field.Type.Size()}
+		if m.types.Descriptor(field.Type) {
+			lowered, err := m.lower(field.Type)
+			if err != nil {
+				return fmt.Errorf("field %s: %w", field.Name, err)
+			}
+			container, ok := lowered.(*containerType)
+			if !ok || container.Name != "Chunks" && container.Name != "Slice" {
+				return fmt.Errorf("%w: %s.%s is no chunk or slice descriptor", errUnsupportedStorage, view.Identity, field.Name)
+			}
+			member.Container, member.Argument = container.Name, len(view.Arguments)
+			view.Arguments = append(view.Arguments, container.Element)
+		} else {
+			held, err := m.types.HoldsDescriptor(field.Type, map[dwarf.Type]bool{})
+			if err != nil {
+				return err
+			}
+			if held {
+				return fmt.Errorf("%w: external view %s holds a chunk or slice descriptor inside its member %s, "+
+					"where no type argument of its view reaches", errUnsupportedStorage, view.Identity, field.Name)
+			}
+		}
+		members = append(members, member)
+	}
+	if len(view.Arguments) != 0 {
+		view.Members = members
+	}
+	return nil
+}
+
+// Descriptor reports whether a type is a chunk or slice descriptor, as it
+// is or in the box of an owned slice.
+func (m *rustTypes) Descriptor(typ dwarf.Type) bool {
+	structure, ok := bare(typ).(*dwarf.StructType)
+	if !ok || m.Metadata[structure] == nil {
+		return false
+	}
+	base, _, _ := strings.Cut(m.Metadata[structure].Name, "<")
+	if descriptorPaths[base] {
+		return true
+	}
+	return base == boxPath && len(structure.Field) == 1 && m.Descriptor(structure.Field[0].Type)
+}
+
+// HoldsDescriptor reports whether a type holds a chunk or slice
+// descriptor: in its fields, its elements, its variants or the targets of
+// its relative pointers.
+func (m *rustTypes) HoldsDescriptor(typ dwarf.Type, visited map[dwarf.Type]bool) (bool, error) {
+	typ = bare(typ)
+	if visited[typ] {
+		return false, nil
+	}
+	visited[typ] = true
+	var parts []dwarf.Type
+	switch value := typ.(type) {
+	case *dwarf.ArrayType:
+		parts = append(parts, value.Type)
+	case *dwarf.StructType:
+		if m.Descriptor(value) {
+			return true, nil
+		}
+		for _, field := range value.Field {
+			parts = append(parts, field.Type)
+		}
+		info := m.Metadata[value]
+		if info == nil {
+			break
+		}
+		if strings.HasPrefix(info.Name, "yanet_shm::rel::RelPtr<") && len(info.Arguments) == 1 {
+			target, err := m.Read(info.Arguments[0])
+			if err != nil {
+				return false, err
+			}
+			parts = append(parts, target)
+		}
+		if info.Variant {
+			payloads, err := m.variantMembers(info)
+			if err != nil {
+				return false, err
+			}
+			parts = append(parts, payloads...)
+		}
+	}
+	for _, part := range parts {
+		if held, err := m.HoldsDescriptor(part, visited); held || err != nil {
+			return held, err
+		}
+	}
+	return false, nil
+}
+
+// variantMembers returns the types of the members of a tagged enum's
+// variants, without reading its tag.
+func (m *rustTypes) variantMembers(info *rustType) ([]dwarf.Type, error) {
+	reader := m.Data.Reader()
+	reader.Seek(info.VariantOffset)
+	part, err := reader.Next()
+	if err != nil || part == nil || !part.Children {
+		return nil, err
+	}
+	var members []dwarf.Type
+	for depth := 1; depth > 0; {
+		entry, err := reader.Next()
+		if err != nil {
+			return nil, err
+		}
+		if entry == nil {
+			return nil, fmt.Errorf("%w: truncated Rust variant part", errMalformedDWARF)
+		}
+		if entry.Tag == 0 {
+			depth--
+			continue
+		}
+		if offset, ok := entry.Val(dwarf.AttrType).(dwarf.Offset); ok && entry.Tag == dwarf.TagMember && depth == 2 {
+			member, err := m.Read(offset)
+			if err != nil {
+				return nil, err
+			}
+			members = append(members, member)
+		}
+		if entry.Children {
+			depth++
+		}
+	}
+	return members, nil
+}
+
+// bare strips the typedefs and qualifiers of a type.
+func bare(typ dwarf.Type) dwarf.Type {
+	for {
+		switch value := typ.(type) {
+		case *dwarf.TypedefType:
+			typ = value.Type
+		case *dwarf.QualType:
+			typ = value.Type
+		default:
+			return typ
+		}
 	}
 }
 

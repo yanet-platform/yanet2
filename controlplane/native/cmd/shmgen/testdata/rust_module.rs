@@ -9,14 +9,29 @@ pub mod opaque {
     pub struct Opaque<T>(T);
 }
 
+#[cfg(shm)]
+pub mod rel {
+    #[repr(C)]
+    pub struct RelPtr<T: ?Sized> {
+        offset: isize,
+        _target: core::marker::PhantomData<T>,
+    }
+}
+
 #[cfg(sys)]
 pub mod bindings {
     #[allow(non_camel_case_types)]
     #[repr(C)]
     pub struct cp_module([u64; 3]);
+    // A wide header leaves room for a real memory context in Go.
     #[allow(non_camel_case_types)]
     #[repr(C)]
+    #[cfg(not(wide_header))]
     pub struct cp_object([u64; 5]);
+    #[allow(non_camel_case_types)]
+    #[repr(C)]
+    #[cfg(wide_header)]
+    pub struct cp_object([u64; 32]);
 }
 
 #[cfg(sys)]
@@ -34,6 +49,43 @@ pub mod dp {
         pub struct ObjectLink<O> {
             index: u64,
             marker: core::marker::PhantomData<fn() -> O>,
+        }
+
+        #[repr(C)]
+        pub struct Slice<T> {
+            ptr: yanet_shm::rel::RelPtr<T>,
+            len: u64,
+        }
+    }
+
+    pub mod chunks {
+        #[repr(C)]
+        pub struct Chunks<T> {
+            table: yanet_shm::rel::RelPtr<isize>,
+            len: u64,
+            chunk_len: u64,
+            _element: core::marker::PhantomData<T>,
+        }
+    }
+
+    pub mod worker {
+        pub trait WorkerShape {
+            type Layout;
+        }
+
+        impl<T> WorkerShape for T {
+            type Layout = Slot<T>;
+        }
+
+        #[repr(C)]
+        pub struct PerWorker<S: ?Sized + WorkerShape> {
+            layout: S::Layout,
+        }
+
+        #[repr(C)]
+        pub struct Slot<T> {
+            slots: yanet_shm::rel::RelPtr<T>,
+            workers: u64,
         }
     }
 
@@ -182,6 +234,34 @@ pub mod layout {
     static DIRECT: Single<Binding<ModuleConfig<ObjectLink<Second>>, ModuleIdentityV1<First>>> =
         Single { first_type: record("direct") };
     static LEFT: SingleObject<State<First>> = SingleObject { left_type: object("first") };
+
+    /// A component's record, which a Go package mirrors generically.
+    pub mod slab {
+        #[repr(C)]
+        pub struct Storage<T> {
+            free: u64,
+            slots: yanet_sys::dp::chunks::Chunks<T>,
+        }
+    }
+    #[repr(C)]
+    struct Peer {
+        address: [u8; 16],
+    }
+    /// A worker's record that owns chunks, a slice and a component.
+    #[repr(C)]
+    struct Flow {
+        order: yanet_sys::dp::chunks::Chunks<u64>,
+        keys: yanet_sys::dp::fields::Slice<u32>,
+        peers: slab::Storage<Peer>,
+        count: u64,
+    }
+    #[repr(C)]
+    struct Fleet {
+        flows: yanet_sys::dp::worker::PerWorker<Flow>,
+        counts: yanet_sys::dp::worker::PerWorker<u64>,
+        slabs: yanet_sys::dp::worker::PerWorker<slab::Storage<u32>>,
+    }
+    static WORKERS: SingleObject<State<First, Fleet>> = SingleObject { left_type: object("fleet") };
     #[repr(C)]
     struct SingleObject<T> {
         left_type: T,
@@ -191,7 +271,7 @@ pub mod layout {
     pub extern "C" fn retain() {
         core::hint::black_box((&GOOD, &DUPLICATE, &ONE, &BARE, &WRONG, &INVALID, &UNKNOWN));
         core::hint::black_box((&OBJECTS, &REPEATED, &CLASH, &WRONG_KIND, &WRONG_ROOT, &UNBOUND));
-        core::hint::black_box((&DIRECT, &LEFT, &PADDED, &RESOURCES));
+        core::hint::black_box((&DIRECT, &LEFT, &PADDED, &RESOURCES, &WORKERS));
     }
 }
 

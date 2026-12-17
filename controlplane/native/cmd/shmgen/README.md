@@ -155,12 +155,32 @@ as it owns storage and leave unbuilt fields zeroed. Never store ownership
 in an ordinary integer.
 
 Inline records and fixed arrays can contain worker slots, regions,
-chunks and `ShmBox<[T]>` with flat elements. The slice element size
-must be nonzero. These allocations must use
-the root's memory context and the exact stored geometry. Elements must
-own nothing, including in inactive enum variants. A slice of object links
-owns the array, not the linked objects. Use manual cleanup for single
-boxes, nested allocations, raw pointers and custom allocation order.
+chunks, slices and `ShmBox<[T]>` with flat elements. The slice element
+size must be nonzero. These allocations must use the root's memory
+context and the exact stored geometry. Elements must own nothing,
+including in inactive enum variants. A slice of object links owns the
+array, not the linked objects. Use manual cleanup for single boxes,
+nested allocations, raw pointers and custom allocation order.
+
+The one element that may own storage is a worker's record: a
+`PerWorker<R>` whose `R` is or holds chunks, slices, bound external views
+or records of them. The release walks each worker's record through
+`sdk.FreePerWorker`, last worker first, then frees the slots. For
+`Flows shm.PerWorker[FlowStorage]`:
+
+```go
+sdk.FreePerWorker(ctx, &m.Body.Flows, func(ctx *layout.MemoryContext, record *FlowStorage) {
+	{
+		var release func(*layout.MemoryContext) = slab.Bind(&record.Peers).Release
+		release(ctx)
+	}
+	sdk.FreeSlice(ctx, &record.Keys)
+	sdk.FreeChunks(ctx, &record.Order)
+})
+```
+
+A `PerWorker` of a record that owns nothing frees its slots with
+`sdk.FreeSlots` alone.
 
 An external view does not imply a release policy. To delegate an entire
 external descriptor, pair its view with an exact Rust type and a Go binder:
@@ -174,6 +194,22 @@ The binder takes the address of the field and returns a value with
 `Release(*layout.MemoryContext)` and no results. It must handle both
 an empty descriptor and a partial build. Its fields are not traversed.
 Unmatched or duplicate bindings are errors.
+
+A [generic view](#generic-views-of-component-records) is bound by its
+path instead, which covers every instance. Its binder is a generic
+function, and Go infers the type arguments from the field:
+
+```sh
+-extern example.com/slab:example_slab::SlabStorage=Storage \
+-bind example.com/slab:example_slab::SlabStorage=Bind
+```
+
+```go
+func Bind[T any](storage *Storage[T]) Binding[T]
+```
+
+The path binds no instance of a non-generic view, which needs the exact
+type.
 
 With `-release`, every `-suffix` needs a mode. Use `,plain` for local
 records and arrays of plain values, or `,release` to supply
@@ -222,6 +258,35 @@ For an external view of an owned block, use the full DWARF name, for
 example `yanet_shm::rel::owned::ShmBox<[u64]>`. Rust code imports the
 re-export `yanet_shm::rel::ShmBox`. A bare DWARF path covers both single
 values and slices, whose descriptors have different sizes.
+
+### Generic views of component records
+
+A component's record, whose direct members include `Chunks<T>`,
+`Slice<T>` or `ShmBox<[T]>` descriptors, takes a generic view when its
+path is external: each instance is `pkg.View[E1, ..]`, one type argument
+per descriptor in member order, the descriptor's element as an ordinary
+generated view. The view mirrors the record's members under the names
+generated views give fields, with each descriptor as `shm.Chunks[E]` or
+`shm.Slice[E]` of a type parameter:
+
+```go
+type Storage[T any] struct {
+	Header Header
+	Slots  shm.Chunks[T]
+}
+```
+
+So `PerWorker<SlabStorage<Flow>>` is `shm.PerWorker[slab.Storage[SlotFlow]]`
+when `SlabStorage<T>` keeps `Chunks<Slot<T>>`. For each instance it uses,
+the main generated file checks at compile time the record's size, each
+member's offset and size, and that each descriptor member has the type
+the record names. A mirror that moves, drops or resizes a member, or
+names another element, does not build. A full type name keeps a
+non-generic view with a size pin.
+
+A descriptor below the direct members of any record named by its path,
+generic or not, has no type argument to take: generation fails, naming
+the member.
 
 ## Out-of-tree example
 
@@ -286,10 +351,11 @@ arguments, would be taken by another type.
   `shm.PerWorkerSlice[T]`. A component's record keeps a `Slice<T>`, which is
   `shm.Slice[T]`, and a `Chunks<T>`, which is `shm.Chunks[T]`, so
   `PerWorker<Chunks<T>>` is `shm.PerWorker[shm.Chunks[T]]`. The per-worker
-  chunk table of earlier SDKs stays `shm.PerWorkerChunks[T]`. A fixed array
-  is one value, so `ShmBox<[T; N]>` is `shm.Box[[N]T]`. The generator checks
-  the box or worker field's single descriptor and uses its DWARF template
-  argument for the element, not the logical shape.
+  chunk table of earlier SDKs, `worker::ChunkTable`, fails generation as
+  obsolete, even under an external view: rebuild the SDK layout target. A
+  fixed array is one value, so `ShmBox<[T; N]>` is `shm.Box[[N]T]`. The
+  generator checks the box or worker field's single descriptor and uses
+  its DWARF template argument for the element, not the logical shape.
   Other SDK types are ordinary concrete structures from DWARF. Raw Rust
   pointers become opaque `shm.Local` words; they are not inferred to be
   relative pointers.

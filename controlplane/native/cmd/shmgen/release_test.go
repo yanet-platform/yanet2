@@ -83,6 +83,7 @@ func Test_Rust_Release(t *testing.T) {
 			input.Binders[table] = externView{Package: "example.com/idx1", Name: "BindTable"}
 		}, "shadows binder package"},
 		{"unreached delegate", func(input options) { input.Binders["other::Table"] = input.Binders[table] }, "other::Table"},
+		{"path delegate of a non-generic view", func(input options) { input.Binders[base] = input.Binders[table] }, "unused -bind for " + base},
 		{"unbound", func(input options) { input.Bindings["absent"] = bindingRequest{Release: true} }, "-release absent"},
 		{"missing mode", func(input options) {
 			input.Bindings["left_type"] = bindingRequest{Root: "Owned", Suffix: "metadata", Release: true}
@@ -191,22 +192,173 @@ func (*metadata) Release(*layout.MemoryContext) error { return nil }`, "cannot u
 	}
 }
 
+// Test_Rust_ReleaseWorkerRecords verifies that the generated release frees
+// a PerWorker of records that own chunks, a slice and a component bound by
+// the path of its generic view, a PerWorker of the component itself, bound
+// by the exact binder of its instance in place of the path's, and a
+// PerWorker of plain values, so the allocator's free size returns to its
+// start.
+func Test_Rust_ReleaseWorkerRecords(t *testing.T) {
+	binary := buildModuleFixture(t, "--cfg", "wide_header")
+	file, err := elf.Open(binary)
+	require.NoError(t, err)
+	defer file.Close()
+	arch := map[elf.Machine]string{elf.EM_X86_64: "amd64", elf.EM_AARCH64: "arm64"}[file.Machine]
+	const component = "yanet_sdk::layout::slab::Storage"
+	opts := fixtureOptions(t, binary)
+	opts.PackageName = "view"
+	opts.ImportPath = "example.com/view"
+	opts.Language = "rust"
+	opts.Constants = []string{"yanet_sdk::layout::WORKERS"}
+	opts.Bindings = map[string]bindingRequest{}
+	require.NoError(t, addBinding(opts.Bindings, "Object", "left_type=FleetObject"))
+	require.NoError(t, addRelease(opts.Bindings, "left_type"))
+	opts.Externs = map[string]externView{
+		objectHeader: {Package: nativeLayout, Name: "CpObject"},
+		component:    {Package: "example.com/slab", Name: "Storage"},
+	}
+	opts.Binders = map[string]externView{}
+	require.NoError(t, addBinder(opts.Binders, "example.com/adapter:"+component+"=Bind"))
+	require.NoError(t, addBinder(opts.Binders, "example.com/adapter:"+component+"<u32>=BindWords"))
+	require.NoError(t, run(opts, nil))
+	view, err := os.ReadFile(opts.Output)
+	require.NoError(t, err)
+	for _, pattern := range []string{
+		`Flows\s+shm\.PerWorker\[Flow\]\n`,
+		`Peers\s+slab\.Storage\[Peer\]\n`,
+		`sdk\.FreeSlots\(ctx, &m\.Body\.Counts\)\n`,
+		`sdk\.FreePerWorker\(ctx, &m\.Body\.Flows, func\(ctx \*layout\.MemoryContext, record \*Flow\) \{\n`,
+		`adapter\.Bind\(&record\.Peers\)\.Release\n`,
+		`sdk\.FreeSlice\(ctx, &record\.Keys\)\n`,
+		`sdk\.FreeChunks\(ctx, &record\.Order\)\n`,
+		`sdk\.FreePerWorker\(ctx, &m\.Body\.Slabs, func\(ctx \*layout\.MemoryContext, record \*slab\.Storage\[uint32\]\) \{\n`,
+		`adapter\.BindWords\(record\)\.Release\n`,
+	} {
+		require.Regexp(t, pattern, string(view))
+	}
+
+	// The header holds a real memory context, which the SDK's builders and
+	// frees take.
+	header := fixtureOptions(t, binary)
+	header.ImportPath = nativeLayout
+	require.NoError(t, os.WriteFile(header.Output, []byte(`package layout
+import (
+	"unsafe"
+
+	native "github.com/yanet-platform/yanet2/controlplane/native/layout"
+)
+type MemoryContext = native.MemoryContext
+type CpObject struct {
+	Entity struct{ MemoryContext MemoryContext }
+	_      [256 - unsafe.Sizeof(MemoryContext{})]byte
+}
+`), 0o600))
+	slab := fixtureOptions(t, binary)
+	slab.PackageName = "slab"
+	slab.ImportPath = "example.com/slab"
+	require.NoError(t, os.WriteFile(slab.Output, []byte(`package slab
+import "github.com/yanet-platform/yanet2/controlplane/native/shm"
+type Storage[E any] struct {
+	Free  uint64
+	Slots shm.Chunks[E]
+}
+`), 0o600))
+	adapter := fixtureOptions(t, binary)
+	adapter.PackageName = "adapter"
+	adapter.ImportPath = "example.com/adapter"
+	require.NoError(t, os.WriteFile(adapter.Output, []byte(`package adapter
+import (
+	"github.com/yanet-platform/yanet2/controlplane/native/cmd/shmgen/testdata/compiled/rust/slab"
+	native "github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
+)
+type binding[E any] struct{ view *slab.Storage[E] }
+func Bind[E any](view *slab.Storage[E]) binding[E] { return binding[E]{view} }
+func BindWords(view *slab.Storage[uint32]) binding[uint32] { return binding[uint32]{view} }
+func (m binding[E]) Release(ctx *native.MemoryContext) { sdk.FreeChunks(ctx, &m.view.Slots) }
+`), 0o600))
+	output, err := runRustViews(t, opts, `
+import (
+	"github.com/yanet-platform/yanet2/controlplane/native/cmd/shmgen/testdata/compiled/rust/slab"
+	native "github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
+	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
+)
+
+func TestWorkerRelease(t *testing.T) {
+	type memory struct {
+		Allocator native.BlockAllocator
+		Object    layout.FleetObject
+		Arena     [1 << 16]byte
+	}
+	m := new(memory)
+	allocator, ctx := &m.Allocator, &m.Object.Header.Entity.MemoryContext
+	shmalloc.Init(allocator)
+	shmalloc.ContextInit(ctx, "fleet", allocator)
+	shmalloc.PutArena(allocator, unsafe.Pointer(&m.Arena[0]), uintptr(len(m.Arena)))
+	start := shmalloc.FreeSize(allocator)
+	body := &m.Object.Body
+	geometry := sdk.ChunkGeometry{Len: 8, ChunkLen: 3}
+	err := sdk.BuildPerWorker(ctx, &body.Flows, 2, func(worker uint64, record *layout.Flow) error {
+		if err := sdk.BuildChunks(ctx, &record.Order, geometry); err != nil {
+			return err
+		}
+		if err := sdk.BuildZeroedSlice(ctx, &record.Keys, 5); err != nil {
+			return err
+		}
+		return sdk.BuildChunks(ctx, &record.Peers.Slots, geometry)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sdk.BuildZeroedSlots(ctx, &body.Counts, 2); err != nil {
+		t.Fatal(err)
+	}
+	err = sdk.BuildPerWorker(ctx, &body.Slabs, 2, func(worker uint64, record *slab.Storage[uint32]) error {
+		return sdk.BuildChunks(ctx, &record.Slots, geometry)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if shmalloc.FreeSize(allocator) == start {
+		t.Fatal("nothing built")
+	}
+	m.Object.ReleaseResources()
+	if got := shmalloc.FreeSize(allocator); got != start {
+		t.Fatalf("free size %d after release, want %d", got, start)
+	}
+	if body.Flows.Workers != 0 || body.Counts.Workers != 0 || body.Slabs.Workers != 0 {
+		t.Fatal("released slots stay installed")
+	}
+}`, arch, header, slab, adapter)
+	require.NoError(t, err, string(output))
+	if arch == runtime.GOARCH {
+		require.Contains(t, string(output), "--- PASS: TestWorkerRelease")
+	}
+}
+
 // Test_Release_RejectsUnclassifiedStorage verifies that a flat container
-// cannot hide another owner, even in an inactive alternative.
+// cannot hide another owner, even in an inactive alternative, and that a
+// worker's record releases only what has an ownership rule.
 func Test_Release_RejectsUnclassifiedStorage(t *testing.T) {
 	child := &containerType{Name: "Slice", Element: &integerType{Size: 8}}
 	row := &recordType{Fields: []storageField{{Name: "row", Type: child}}}
 	variant := &taggedType{Variants: []variant{{Name: "Busy", Body: row}}}
+	boxed := &recordType{Fields: []storageField{{Name: "boxed", Type: &containerType{Name: "Box", Element: &integerType{Size: 8}}}}}
+	unbound := &recordType{Fields: []storageField{{Name: "table", Type: &externalType{Identity: "Unbound", Size: 8}}}}
 	for _, tc := range []struct {
 		name string
 		typ  storageType
 		path string
 	}{
-		{"worker child", &containerType{Name: "PerWorker", Element: child}, "m.Body[]"},
+		{"region child", &containerType{Name: "PerWorkerSlice", Element: child}, "m.Body[]"},
 		{"bound external element", &containerType{Name: "Slice", Element: &externalType{Identity: "Joint", Size: 8}}, "m.Body[]"},
 		{"zero-sized slice element", &containerType{Name: "Slice", Element: &arrayType{Element: &integerType{Size: 1}}}, "zero-sized"},
 		{"nested slice", &containerType{Name: "Slice", Element: row}, "m.Body[].Row"},
-		{"inactive payload", &containerType{Name: "PerWorkerChunks", Element: variant}, "m.Body[].Busy.Row"},
+		{"inactive payload", &containerType{Name: "Chunks", Element: variant}, "m.Body[].Busy.Row"},
+		{"inactive payload of a worker", &containerType{Name: "PerWorker", Element: variant}, "m.Body[].Busy.Row"},
+		{"box in a worker's record", &containerType{Name: "PerWorker", Element: boxed}, "m.Body[].Boxed"},
+		{"unbound view in a worker's record", &containerType{Name: "PerWorker", Element: unbound}, "m.Body[].Table"},
 		{"untyped relative address", &relativePointer{}, "m.Body"},
 		{"opaque union", &opaqueType{}, "m.Body"},
 		{"single box", &containerType{Name: "Box"}, "m.Body"},
@@ -219,9 +371,61 @@ func Test_Release_RejectsUnclassifiedStorage(t *testing.T) {
 				Binders: map[string]externView{"Joint": {Package: "example.com/adapter", Name: "BindJoint"}},
 				Imports: map[string]string{}, Used: map[string]bool{},
 			}
-			_, err := emitter.walk(tc.typ, "m.Body", false, 0)
+			_, err := emitter.walk(tc.typ, place{Code: "m.Body", Path: "m.Body"}, false, 0)
 			require.ErrorIs(t, err, errUnsupportedStorage)
 			require.ErrorContains(t, err, tc.path)
 		})
 	}
+}
+
+// Test_Release_WorkerRecords verifies that a PerWorker of plain values
+// frees its slots alone, and one of a record that owns storage, or of a
+// descriptor, releases each worker's record through sdk.FreePerWorker, with
+// a generic view bound by its path.
+func Test_Release_WorkerRecords(t *testing.T) {
+	element := &integerType{Size: 8}
+	chunks := &containerType{Name: "Chunks", Element: element}
+	view := &externalType{
+		Identity: "adapter::Storage<u64>", Name: "Storage", Package: "example.com/adapter",
+		Base: "adapter::Storage", Arguments: []storageType{element},
+	}
+	record := &recordType{Identity: "Record", Name: "Record", Fields: []storageField{
+		{Name: "order", Type: chunks},
+		{Name: "count", Offset: 24, Type: element},
+		{Name: "rows", Offset: 32, Type: &arrayType{Count: 2, Element: view}},
+	}}
+	for _, tc := range []struct {
+		name string
+		typ  storageType
+		want string
+	}{
+		{"plain values", &containerType{Name: "PerWorker", Element: element}, "sdk.FreeSlots(ctx, &m.Body)\n"},
+		{"descriptors", &containerType{Name: "PerWorker", Element: chunks},
+			"sdk.FreePerWorker(ctx, &m.Body, func(ctx *layout.MemoryContext, record *shm.Chunks[uint64]) {\n" +
+				"sdk.FreeChunks(ctx, record)\n})\n"},
+		{"records", &containerType{Name: "PerWorker", Element: record},
+			"sdk.FreePerWorker(ctx, &m.Body, func(ctx *layout.MemoryContext, record *Record) {\n" +
+				"for idx0 := 1; idx0 >= 0; idx0-- {\n{\n" +
+				"var release func(*layout.MemoryContext) = adapter.Bind(&record.Rows[idx0]).Release\nrelease(ctx)\n}\n}\n" +
+				"sdk.FreeChunks(ctx, &record.Order)\n})\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			views, err := newGoEmitter(&typeGraph{}, "layout", "")
+			require.NoError(t, err)
+			emitter := releaseEmitter{
+				Binders: map[string]externView{view.Base: {Package: "example.com/adapter", Name: "Bind"}},
+				Imports: map[string]string{}, Used: map[string]bool{}, Spell: views.expression,
+			}
+			got, err := emitter.walk(tc.typ, place{Code: "m.Body", Path: "m.Body"}, false, 0)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+	emitter := releaseEmitter{
+		Binders: map[string]externView{view.Base: {Package: "example.com/record", Name: "Bind"}},
+		Imports: map[string]string{}, Used: map[string]bool{},
+	}
+	_, err := emitter.walk(&containerType{Name: "PerWorker", Element: view}, place{Code: "m.Body", Path: "m.Body"}, false, 0)
+	require.ErrorIs(t, err, errExternalPackage)
+	require.ErrorContains(t, err, "shadows binder package example.com/record")
 }

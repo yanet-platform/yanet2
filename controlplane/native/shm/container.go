@@ -88,25 +88,3 @@ func (m *Chunks[T]) ChunkCount() uint64 {
 	}
 	return 1 + (m.Len-1)/m.ChunkLen
 }
-
-// PerWorkerChunks is the Go view of the per-worker chunk table of earlier
-// Rust SDKs, whose PerWorker<Chunks<T>> kept every worker's chunks in one
-// table. The current SDK's PerWorker<Chunks<T>> is a PerWorker of Chunks.
-// Each block holds ChunkLen elements except for a possibly shorter last one.
-//
-// Each worker has one row of offsets, each relative to its own table entry.
-type PerWorkerChunks[T any] struct {
-	Table    Ptr[int64]
-	Workers  uint64
-	Len      uint64
-	ChunkLen uint64
-}
-
-// ChunkCount computes the number of blocks per row from Len and ChunkLen,
-// independently of whether the offset table has been allocated yet.
-func (m *PerWorkerChunks[T]) ChunkCount() uint64 {
-	if m.Len == 0 {
-		return 0
-	}
-	return 1 + (m.Len-1)/m.ChunkLen
-}
