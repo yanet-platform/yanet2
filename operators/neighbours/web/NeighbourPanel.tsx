@@ -125,6 +125,7 @@ const NeighbourPanel: React.FC<NeighbourPanelProps> = ({
 
     const [selectedTable, setSelectedTable] = useState<string[]>([defaultTable]);
     const [nextHop, setNextHop] = useState('');
+    const [ifindex, setIfindex] = useState('');
     const [linkAddr, setLinkAddr] = useState('');
     const [hardwareAddr, setHardwareAddr] = useState('');
     const [device, setDevice] = useState('');
@@ -135,6 +136,7 @@ const NeighbourPanel: React.FC<NeighbourPanelProps> = ({
         if (!open) return;
         setSubmitting(false);
         setSelectedTable([defaultTable]);
+        setIfindex(neighbour?.ifindex?.toString() ?? '');
 
         if (neighbour) {
             setNextHop(neighbour.next_hop ?? '');
@@ -158,6 +160,8 @@ const NeighbourPanel: React.FC<NeighbourPanelProps> = ({
     }, [open, mode]);
 
     const nextHopError = mode === 'add' ? validateNextHop(nextHop) : undefined;
+    const ifindexError = /^\d*$/.test(ifindex) && Number(ifindex) <= 4294967295
+        ? undefined : 'Enter an integer from 0 to 4294967295.';
     const linkAddrError = (mode === 'add' || mode === 'edit') ? validateMAC(linkAddr, { required: true }) : undefined;
     const hardwareAddrError = (mode === 'add' || mode === 'edit') ? validateMAC(hardwareAddr, { required: true }) : undefined;
 
@@ -166,6 +170,7 @@ const NeighbourPanel: React.FC<NeighbourPanelProps> = ({
         (mode === 'edit' || nextHop.trim() !== '') &&
         device.trim() !== '' &&
         !nextHopError &&
+        !ifindexError &&
         !linkAddrError &&
         !hardwareAddrError;
 
@@ -185,6 +190,7 @@ const NeighbourPanel: React.FC<NeighbourPanelProps> = ({
 
             const entry: Neighbour = {
                 next_hop: nextHopWire,
+                ifindex: Number(ifindex),
                 device: device.trim() || undefined,
                 priority: priority.trim() ? Number(priority.trim()) : undefined,
             };
@@ -296,6 +302,8 @@ const NeighbourPanel: React.FC<NeighbourPanelProps> = ({
                                         <dl className="nb-kv">
                                             <dt>Next hop</dt>
                                             <dd><CopyVal value={ip} /></dd>
+                                            <dt>Interface index</dt>
+                                            <dd>{neighbour?.ifindex || 'Unscoped'}</dd>
                                             <dt>Neighbour MAC</dt>
                                             <dd>
                                                 <CopyVal value={neighbourMac} muted={neighbourMac === ZERO_MAC} />
@@ -467,6 +475,14 @@ const NeighbourPanel: React.FC<NeighbourPanelProps> = ({
                                                     <span className="yn-field__hint">Primary key — delete and recreate to change.</span>
                                                 )}
                                             </div>
+                                            <label className="yn-field">
+                                                <span className="yn-field__label">Linux interface index</span>
+                                                <input className={`yn-input yn-input--mono${ifindexError ? ' yn-input--invalid' : ''}`}
+                                                    inputMode="numeric" aria-invalid={!!ifindexError}
+                                                    value={ifindex} placeholder="0 (unscoped)" disabled={mode === 'edit'}
+                                                    onChange={(event) => setIfindex(event.target.value)} />
+                                                {ifindexError && <span className="yn-field__hint yn-field__error">{ifindexError}</span>}
+                                            </label>
                                         </div>
                                     </section>
 

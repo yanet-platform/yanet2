@@ -4,7 +4,7 @@ import { toaster } from '@yanet/core/utils';
 import { stringToIPAddress } from '@yanet/core/utils/netip';
 import { parseIPAddress } from '@yanet/core/utils';
 import type { Route } from '@yanet/core/api/routes';
-import { bestPathReason, routePrefix } from './utils';
+import { bestPathReason, routeNextHop, routePrefix } from './utils';
 import { BestPill, SourceChip } from './cells';
 
 export interface LookupDrawerProps {
@@ -214,8 +214,8 @@ const LookupDrawer: React.FC<LookupDrawerProps> = ({
                                                     <td className="yn-cell-mono yn-cell-strong">
                                                         {routePrefix(r) || '—'}
                                                     </td>
-                                                    <td className="yn-cell-mono yn-cell-muted">
-                                                        {r.next_hop || '—'}
+                                                    <td className="yn-cell-mono yn-cell-muted" style={{ whiteSpace: 'normal', overflowWrap: 'anywhere' }}>
+                                                        {routeNextHop(r) || '—'}
                                                     </td>
                                                     <td className="yn-cell-mono yn-cell-muted">
                                                         {r.peer || '—'}

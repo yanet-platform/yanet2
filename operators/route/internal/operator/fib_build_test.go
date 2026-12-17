@@ -13,6 +13,47 @@ import (
 	"github.com/yanet-platform/yanet2/operators/route/neigh"
 )
 
+// Test_BuildFIB_LinkLocalPeers verifies that equal peer addresses can forward
+// over independent links and a withdrawal removes only its own path.
+func Test_BuildFIB_LinkLocalPeers(t *testing.T) {
+	address := netip.MustParseAddr("fe80::2")
+	prefix := netip.MustParsePrefix("2001:db8::/64")
+	first := neigh.HardwareRoute{Device: "vx1", DestinationMAC: [6]byte{2, 0, 0, 0, 0, 1}}
+	second := neigh.HardwareRoute{Device: "vx2", DestinationMAC: [6]byte{2, 0, 0, 0, 0, 2}}
+	view := rcucache.NewCache(map[neigh.Key]neigh.NeighbourEntry{
+		{Addr: address, Ifindex: 101}: {HardwareRoute: first},
+		{Addr: address, Ifindex: 102}: {HardwareRoute: second},
+	}).View()
+	dump := maptrie.NewMapTrie[netip.Prefix, netip.Addr, rib.RoutesList](1)
+	var paths rib.RoutesList
+	for _, index := range []uint32{102, 101, 103, 0} {
+		paths.Insert(rib.Route{NextHop: address, Peer: address, SourceID: rib.RouteSourceBird, GlobalID: index, Ifindex: index})
+	}
+	dump[64][prefix] = paths
+	fib, stats := BuildFIB(dump, view, neigh.DeviceScope{})
+	require.Equal(t, 1, stats.NeighbourAmbiguous)
+	require.Equal(t, 1, stats.NeighbourNotFound)
+	require.Len(t, fib.Entries, 1)
+	require.ElementsMatch(t, []neigh.HardwareRoute{first, second}, fib.Entries[0].Nexthops)
+	fib, stats = BuildFIB(dump, view, neigh.NewDeviceScope([]string{"vx2"}))
+	require.Equal(t, 1, stats.DeviceExcludedRoutes)
+	require.Equal(t, 1, stats.NeighbourAmbiguous)
+	require.Len(t, fib.Entries, 1)
+	require.Equal(t, []neigh.HardwareRoute{second}, fib.Entries[0].Nexthops)
+	require.True(t, paths.Remove(rib.Route{Peer: address, SourceID: rib.RouteSourceBird, GlobalID: 101}))
+	dump[64][prefix] = paths
+	fib, stats = BuildFIB(dump, view, neigh.DeviceScope{})
+	require.Len(t, fib.Entries, 1)
+	require.Equal(t, []neigh.HardwareRoute{second}, fib.Entries[0].Nexthops)
+	require.Equal(t, 1, stats.NeighbourAmbiguous)
+	paths.Insert(rib.Route{NextHop: address, Peer: address, SourceID: rib.RouteSourceBird, GlobalID: 102, Ifindex: 101})
+	dump[64][prefix] = paths
+	fib, stats = BuildFIB(dump, view, neigh.DeviceScope{})
+	require.Equal(t, 3, stats.TotalRoutes)
+	require.Len(t, fib.Entries, 1)
+	require.Equal(t, []neigh.HardwareRoute{first}, fib.Entries[0].Nexthops)
+}
+
 // mustParseMAC returns an EUI-48 fixture address, rejecting invalid literals.
 func mustParseMAC(t *testing.T, value string) [6]byte {
 	t.Helper()
@@ -31,14 +72,14 @@ func mustParseMAC(t *testing.T, value string) [6]byte {
 // back to a lower-priority route on one of its own devices rather than
 // being starved.
 func Test_BuildFIB_PerGatewayDeviceFilter(t *testing.T) {
-	cache := map[netip.Addr]neigh.NeighbourEntry{}
+	cache := map[neigh.Key]neigh.NeighbourEntry{}
 	routeFor := func(address, sourceMAC, destinationMAC, device string) neigh.HardwareRoute {
 		hardwareRoute := neigh.HardwareRoute{
 			SourceMAC:      mustParseMAC(t, sourceMAC),
 			DestinationMAC: mustParseMAC(t, destinationMAC),
 			Device:         device,
 		}
-		cache[netip.MustParseAddr(address)] = neigh.NeighbourEntry{HardwareRoute: hardwareRoute}
+		cache[neigh.Key{Addr: netip.MustParseAddr(address)}] = neigh.NeighbourEntry{HardwareRoute: hardwareRoute}
 		return hardwareRoute
 	}
 
@@ -107,8 +148,8 @@ func Test_BuildFIB_PerGatewayDeviceFilter(t *testing.T) {
 // Test_BuildFIB_DeviceFilterStarvesPrefix verifies that a prefix with no
 // route on any of the gateway's devices is omitted entirely.
 func Test_BuildFIB_DeviceFilterStarvesPrefix(t *testing.T) {
-	cache := map[netip.Addr]neigh.NeighbourEntry{}
-	cache[netip.MustParseAddr("10.0.0.1")] = neigh.NeighbourEntry{
+	cache := map[neigh.Key]neigh.NeighbourEntry{}
+	cache[neigh.Key{Addr: netip.MustParseAddr("10.0.0.1")}] = neigh.NeighbourEntry{
 		HardwareRoute: neigh.HardwareRoute{
 			SourceMAC:      mustParseMAC(t, "0a:00:00:00:00:01"),
 			DestinationMAC: mustParseMAC(t, "0a:00:00:00:10:00"),
@@ -138,10 +179,10 @@ func Test_BuildFIB_DeviceFilterStarvesPrefix(t *testing.T) {
 // This is the live-best behaviour and fires independently of any device
 // filter, so the device set is left empty here.
 func Test_BuildFIB_FallsBackToLiveRouteWhenBestUnresolvable(t *testing.T) {
-	cache := map[netip.Addr]neigh.NeighbourEntry{}
+	cache := map[neigh.Key]neigh.NeighbourEntry{}
 	// Only the worse route's nexthop is resolvable — the best route's
 	// nexthop has no neighbour entry.
-	cache[netip.MustParseAddr("10.0.0.1")] = neigh.NeighbourEntry{
+	cache[neigh.Key{Addr: netip.MustParseAddr("10.0.0.1")}] = neigh.NeighbourEntry{
 		HardwareRoute: neigh.HardwareRoute{
 			SourceMAC:      mustParseMAC(t, "0a:00:00:00:00:01"),
 			DestinationMAC: mustParseMAC(t, "0a:00:00:00:10:00"),
@@ -178,9 +219,9 @@ func Test_BuildFIB_FallsBackToLiveRouteWhenBestUnresolvable(t *testing.T) {
 // route on an owned device, while a different source on an owned device is
 // kept independently.
 func Test_BuildFIB_MultiSourceWithDeviceFilter(t *testing.T) {
-	cache := map[netip.Addr]neigh.NeighbourEntry{}
+	cache := map[neigh.Key]neigh.NeighbourEntry{}
 	routeFor := func(addr, sourceMAC, destinationMAC, device string) {
-		cache[netip.MustParseAddr(addr)] = neigh.NeighbourEntry{
+		cache[neigh.Key{Addr: netip.MustParseAddr(addr)}] = neigh.NeighbourEntry{
 			HardwareRoute: neigh.HardwareRoute{
 				SourceMAC:      mustParseMAC(t, sourceMAC),
 				DestinationMAC: mustParseMAC(t, destinationMAC),
@@ -230,14 +271,14 @@ func Test_BuildFIB_MultiSourceWithDeviceFilter(t *testing.T) {
 // Test_BuildFIB_MultiPrefix verifies that nexthops remain prefix-local while
 // missing and excluded route counts accumulate across different prefix lengths.
 func Test_BuildFIB_MultiPrefix(t *testing.T) {
-	cache := map[netip.Addr]neigh.NeighbourEntry{}
+	cache := map[neigh.Key]neigh.NeighbourEntry{}
 	routeFor := func(address, sourceMAC, destinationMAC, device string) neigh.HardwareRoute {
 		hardwareRoute := neigh.HardwareRoute{
 			SourceMAC:      mustParseMAC(t, sourceMAC),
 			DestinationMAC: mustParseMAC(t, destinationMAC),
 			Device:         device,
 		}
-		cache[netip.MustParseAddr(address)] = neigh.NeighbourEntry{HardwareRoute: hardwareRoute}
+		cache[neigh.Key{Addr: netip.MustParseAddr(address)}] = neigh.NeighbourEntry{HardwareRoute: hardwareRoute}
 		return hardwareRoute
 	}
 
@@ -294,12 +335,12 @@ func Test_BuildFIB_MixedEligibility(t *testing.T) {
 	worse.DestinationMAC[5] = 4
 	foreign := first
 	foreign.Device = "eth2"
-	cache := rcucache.NewCache(map[netip.Addr]neigh.NeighbourEntry{
-		netip.MustParseAddr("192.0.2.1"): {HardwareRoute: first},
-		netip.MustParseAddr("192.0.2.2"): {HardwareRoute: first},
-		netip.MustParseAddr("192.0.2.3"): {HardwareRoute: second},
-		netip.MustParseAddr("192.0.2.4"): {HardwareRoute: worse},
-		netip.MustParseAddr("192.0.2.5"): {HardwareRoute: foreign},
+	cache := rcucache.NewCache(map[neigh.Key]neigh.NeighbourEntry{
+		{Addr: netip.MustParseAddr("192.0.2.1")}: {HardwareRoute: first},
+		{Addr: netip.MustParseAddr("192.0.2.2")}: {HardwareRoute: first},
+		{Addr: netip.MustParseAddr("192.0.2.3")}: {HardwareRoute: second},
+		{Addr: netip.MustParseAddr("192.0.2.4")}: {HardwareRoute: worse},
+		{Addr: netip.MustParseAddr("192.0.2.5")}: {HardwareRoute: foreign},
 	})
 	list := rib.RoutesList{}
 	for idx, path := range []struct {
@@ -344,7 +385,7 @@ func Test_BuildFIB_MixedEligibility(t *testing.T) {
 // Test_BuildFIB_MissingNeighbourCountsRouteRecords verifies that a shared missing
 // nexthop counts every route record even when the resulting table is empty.
 func Test_BuildFIB_MissingNeighbourCountsRouteRecords(t *testing.T) {
-	cache := rcucache.NewEmptyCache[netip.Addr, neigh.NeighbourEntry]()
+	cache := rcucache.NewEmptyCache[neigh.Key, neigh.NeighbourEntry]()
 	dump := maptrie.NewMapTrie[netip.Prefix, netip.Addr, rib.RoutesList](1)
 	dump[24][netip.MustParsePrefix("10.0.0.0/24")] = rib.RoutesList{
 		Routes: []rib.Route{
@@ -364,9 +405,9 @@ func Test_BuildFIB_MissingNeighbourCountsRouteRecords(t *testing.T) {
 // Test_BuildFIB_DedupsNexthops verifies that nonadjacent routes resolving to the
 // same hardware path produce one nexthop without discarding distinct paths.
 func Test_BuildFIB_DedupsNexthops(t *testing.T) {
-	cache := map[netip.Addr]neigh.NeighbourEntry{}
+	cache := map[neigh.Key]neigh.NeighbourEntry{}
 	routeFor := func(addr, sourceMAC, destinationMAC, device string) {
-		cache[netip.MustParseAddr(addr)] = neigh.NeighbourEntry{
+		cache[neigh.Key{Addr: netip.MustParseAddr(addr)}] = neigh.NeighbourEntry{
 			HardwareRoute: neigh.HardwareRoute{
 				SourceMAC:      mustParseMAC(t, sourceMAC),
 				DestinationMAC: mustParseMAC(t, destinationMAC),

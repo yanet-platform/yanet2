@@ -25,8 +25,7 @@ export interface MergeDebugResult {
 /**
  * Derives shadowed candidates and MAC-conflict info for a merged-view row.
  *
- * Matches candidate entries by next_hop alone — the backend merge map is keyed
- * by next_hop only, so device is not part of the match key. Results are sorted
+ * Only neighbours on the same interface compete. Results are sorted
  * by priority ascending (lower value = higher precedence / wins).
  * Only called when isMergedView is true.
  */
@@ -48,7 +47,7 @@ export const getMergeDebug = (
         const entries = cache.get(tableName) || [];
         for (const entry of entries) {
             const entryIp = entry.next_hop ?? '';
-            if (entryIp !== winnerIp) continue;
+            if (entryIp !== winnerIp || (entry.ifindex ?? 0) !== (winner.ifindex ?? 0)) continue;
 
             const entryMac = entry.link_addr || '';
             const macDiffers =

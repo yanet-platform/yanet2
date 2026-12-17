@@ -14,6 +14,103 @@ import (
 	"github.com/yanet-platform/yanet2/operators/route/operatorpb/v1"
 )
 
+// Test_NeighbourService_ScopedRemoval verifies that an ambiguous legacy batch
+// preserves the entire snapshot and exact deletion leaves the other link.
+func Test_NeighbourService_ScopedRemoval(t *testing.T) {
+	service, _ := newNeighbourFixture(t)
+	first := entryRequest("fe80::2", [6]byte{2, 0, 0, 0, 0, 1}, "vx1").Entries[0]
+	second := entryRequest("fe80::2", [6]byte{2, 0, 0, 0, 0, 2}, "vx2").Entries[0]
+	other := entryRequest("192.0.2.1", [6]byte{2, 0, 0, 0, 0, 3}, "vx3").Entries[0]
+	first.Ifindex, second.Ifindex = 101, 102
+	_, err := service.SwapNeighbours(t.Context(), &operatorpb.SwapNeighboursRequest{
+		Table: "static", Entries: []*operatorpb.NeighbourEntry{first, second, other},
+	})
+	require.NoError(t, err)
+	legacy := &operatorpb.RemoveNeighboursRequest{NextHops: []*commonpb.IPAddress{other.NextHop, first.NextHop}}
+	_, err = service.RemoveNeighbours(t.Context(), legacy)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	list, err := service.List(t.Context(), &operatorpb.ListNeighboursRequest{})
+	require.NoError(t, err)
+	require.Len(t, list.Neighbours, 3)
+	legacy.Keys = []*operatorpb.NeighbourKey{{NextHop: first.NextHop, Ifindex: 101}}
+	_, err = service.RemoveNeighbours(t.Context(), legacy)
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	legacy.NextHops = nil
+	_, err = service.RemoveNeighbours(t.Context(), legacy)
+	require.NoError(t, err)
+	list, err = service.List(t.Context(), &operatorpb.ListNeighboursRequest{})
+	require.NoError(t, err)
+	require.Len(t, list.Neighbours, 2)
+	require.ElementsMatch(t, []uint32{0, 102}, []uint32{list.Neighbours[0].Ifindex, list.Neighbours[1].Ifindex})
+	_, err = service.SwapNeighbours(t.Context(), &operatorpb.SwapNeighboursRequest{Table: "static"})
+	require.NoError(t, err)
+	list, err = service.List(t.Context(), &operatorpb.ListNeighboursRequest{})
+	require.NoError(t, err)
+	require.Empty(t, list.Neighbours)
+}
+
+func Test_NeighbourService_MixedInterfaceRemoval(t *testing.T) {
+	service, _ := newNeighbourFixture(t)
+	for _, address := range []string{"fe80::2", "fe80::3"} {
+		for _, index := range []uint32{101, 102} {
+			request := entryRequest(address, [6]byte{2, 0, 0, 0, 0, byte(index)}, "port")
+			request.Entries[0].Ifindex = index
+			_, err := service.UpdateNeighbours(t.Context(), request)
+			require.NoError(t, err)
+		}
+	}
+	first := netip.MustParseAddr("fe80::2")
+	second := netip.MustParseAddr("fe80::3")
+	_, err := service.RemoveNeighbours(t.Context(), &operatorpb.RemoveNeighboursRequest{
+		Keys: []*operatorpb.NeighbourKey{
+			{NextHop: commonpb.NewIPAddressFromAddr(first), Ifindex: 101},
+			{NextHop: commonpb.NewIPAddressFromAddr(second), Ifindex: 102},
+		},
+	})
+	require.NoError(t, err)
+	list, err := service.List(t.Context(), &operatorpb.ListNeighboursRequest{})
+	require.NoError(t, err)
+	require.Len(t, list.Neighbours, 2)
+	remaining := map[netip.Addr]uint32{}
+	for _, entry := range list.Neighbours {
+		address, err := entry.NextHop.ToAddr()
+		require.NoError(t, err)
+		remaining[address] = entry.Ifindex
+	}
+	require.Equal(t, map[netip.Addr]uint32{first: 102, second: 101}, remaining)
+}
+
+// Test_NeighbourService_ScopedUpdates verifies that editing a scoped neighbour
+// and deleting the unscoped key preserve the other interface.
+func Test_NeighbourService_ScopedUpdates(t *testing.T) {
+	service, _ := newNeighbourFixture(t)
+	for _, index := range []uint32{0, 101, 102} {
+		req := entryRequest("fe80::2", [6]byte{2, 0, 0, 0, 0, byte(index)}, "port")
+		req.Entries[0].Ifindex = index
+		_, err := service.UpdateNeighbours(t.Context(), req)
+		require.NoError(t, err)
+	}
+	edit := entryRequest("fe80::2", [6]byte{2, 0, 0, 0, 0, 42}, "port")
+	edit.Entries[0].Ifindex = 101
+	_, err := service.UpdateNeighbours(t.Context(), edit)
+	require.NoError(t, err)
+	hop := edit.Entries[0].NextHop
+	before, err := service.List(t.Context(), &operatorpb.ListNeighboursRequest{})
+	require.NoError(t, err)
+	require.Len(t, before.Neighbours, 3)
+	_, err = service.RemoveNeighbours(t.Context(), &operatorpb.RemoveNeighboursRequest{
+		Keys: []*operatorpb.NeighbourKey{{NextHop: hop}},
+	})
+	require.NoError(t, err)
+	list, err := service.List(t.Context(), &operatorpb.ListNeighboursRequest{})
+	require.NoError(t, err)
+	got := map[uint32]byte{}
+	for _, entry := range list.Neighbours {
+		got[entry.Ifindex] = entry.LinkAddr.EUI48()[5]
+	}
+	require.Equal(t, map[uint32]byte{101: 42, 102: 102}, got)
+}
+
 // newNeighbourFixture returns a neighbour service over a table whose change
 // hook increments the returned counter.
 func newNeighbourFixture(t *testing.T) (*operator.NeighbourService, *int) {

@@ -212,9 +212,7 @@ const NeighboursPage: React.FC = () => {
 
     const handleDeleteNeighbour = useCallback(async (neighbour: Neighbour): Promise<void> => {
         const table = isMergedView ? (neighbour.source || 'static') : activeTab;
-        const wire = stringToIPAddress(getNeighbourId(neighbour));
-        if (!wire) return;
-        await removeNeighbours(table, [wire]);
+        await removeNeighbours(table, [neighbour]);
         setSelectedIds(new Set());
     }, [isMergedView, activeTab, removeNeighbours]);
 
@@ -233,11 +231,10 @@ const NeighboursPage: React.FC = () => {
 
     const handleBulkRemove = useCallback(async (): Promise<void> => {
         if (isMergedView || !activeTab) return;
-        const wires = Array.from(selectedIds).map((s) => stringToIPAddress(s));
-        await removeNeighbours(activeTab, wires);
+        await removeNeighbours(activeTab, allRows.filter((row) => selectedIds.has(getNeighbourId(row))));
         setSelectedIds(new Set());
         setBulkRemoveOpen(false);
-    }, [isMergedView, activeTab, selectedIds, removeNeighbours]);
+    }, [isMergedView, activeTab, selectedIds, allRows, removeNeighbours]);
 
     const handleCreateTable = useCallback(async (name: string, priority: number): Promise<void> => {
         await createTable(name, priority);
@@ -474,18 +471,15 @@ const NeighboursPage: React.FC = () => {
     const neighbourDynamicCommands = useCallback((q: string): Command[] => {
         if (!parseIPAddress(q.trim()).ok) return [];
         const ip = q.trim();
-        const existing = allRows.find((n) => n.next_hop === ip);
-        if (existing) {
-            const id = getNeighbourId(existing);
-            return [
-                {
-                    id: '__jump_ip',
-                    icon: '⌖',
-                    label: `Jump to ${ip}`,
-                    sub: 'Scroll to this neighbour in the table',
-                    onSelect: () => { handleJumpToRow(id); },
-                },
-            ];
+        const matches = allRows.filter((n) => n.next_hop === ip);
+        if (matches.length) {
+            return matches.map((row) => ({
+                id: `__jump_${getNeighbourId(row)}`,
+                icon: '⌖',
+                label: `Jump to ${getNeighbourId(row)}`,
+                sub: row.device || 'Scroll to this neighbour in the table',
+                onSelect: () => { handleJumpToRow(getNeighbourId(row)); },
+            }));
         }
         if (tables.length === 0) return [];
         return [
@@ -507,9 +501,9 @@ const NeighboursPage: React.FC = () => {
     const neighbourRowAdapter = useMemo((): RowAdapter<Neighbour> => ({
         rows: allRows,
         getId: getNeighbourId,
-        getLabel: (n) => n.next_hop || '—',
+        getLabel: getNeighbourId,
         getSub: (n) => [n.device, n.source, nudStateToName(n.state)].filter(Boolean).join(' · '),
-        searchText: (n) => (n.next_hop ?? '') + ' ' + (n.device || '') + ' ' + (n.source || ''),
+        searchText: (n) => `${getNeighbourId(n)} ${n.device || ''} ${n.source || ''}`,
         onSelect: (id) => handleJumpToRow(id),
         icon: '→',
         max: 7,

@@ -49,6 +49,10 @@ type Operator struct {
 
 // NewOperator constructs an Operator from the supplied configuration.
 func NewOperator(cfg *Config, options ...Option) (*Operator, error) {
+	static, err := resolveStaticZones(cfg.Static)
+	if err != nil {
+		return nil, err
+	}
 	opts := newOptions()
 	for _, o := range options {
 		o(opts)
@@ -183,7 +187,7 @@ func NewOperator(cfg *Config, options ...Option) (*Operator, error) {
 			WithGatewayActuatorLog(log),
 			WithGatewayActuatorFunction(cfg.Function),
 			WithGatewayActuatorDevices(cfg.GatewayDevices[gw.Name]),
-			WithGatewayActuatorStaticRoutes(cfg.Static.Routes),
+			WithGatewayActuatorStaticRoutes(static.Routes),
 			WithGatewayActuatorExpectBird(cfg.Readiness.ExpectBird),
 			WithGatewayActuatorOnFIBBuilt(metrics.Gateway(gw.Name).OnFIBBuilt),
 			WithGatewayActuatorDialOptions(opts.GatewayDialOptions...),
@@ -244,7 +248,7 @@ func NewOperator(cfg *Config, options ...Option) (*Operator, error) {
 		operator.WithReconcile(cfg.Reconcile),
 		operator.WithGateways(cfg.Register, cfg.Gateways...),
 		operator.WithPreRun(func(ctx context.Context) error {
-			return applyStaticSeed(cfg, routeSvc, neighTable)
+			return applyStaticSeed(moduleName, static, routeSvc, neighTable)
 		}),
 		operator.WithWorkers(workers...),
 	)
@@ -346,12 +350,12 @@ func (m *Operator) Run(ctx context.Context) error {
 
 // applyStaticSeed seeds the operator state from the YAML static config.
 func applyStaticSeed(
-	cfg *Config,
+	module string,
+	static StaticConfig,
 	routeSvc *RouteService,
 	neighTable *neigh.NeighTable,
 ) error {
-	module := cfg.Function.Module.Unwrap()
-	for _, route := range cfg.Static.Routes {
+	for _, route := range static.Routes {
 		prefix, err := netip.ParsePrefix(route.Prefix)
 		if err != nil {
 			return fmt.Errorf("failed to parse static route prefix %q: %w", route.Prefix, err)
@@ -363,14 +367,14 @@ func applyStaticSeed(
 		}
 
 		holder := routeSvc.getOrCreateRib(module)
-		if err := holder.AddUnicastRoute(prefix, nexthop, rib.RouteSourceStatic); err != nil {
+		if err := holder.AddScopedUnicastRoute(prefix, nexthop, route.Ifindex, rib.RouteSourceStatic); err != nil {
 			return fmt.Errorf("failed to seed static route %s via %s: %w", prefix, nexthop, err)
 		}
 	}
 
-	if len(cfg.Static.Neighbours) > 0 {
+	if len(static.Neighbours) > 0 {
 		grouped := map[string][]neigh.NeighbourEntry{}
-		for _, n := range cfg.Static.Neighbours {
+		for _, n := range static.Neighbours {
 			table := n.Table
 			if table == "" {
 				table = defaultStaticTable
@@ -393,6 +397,7 @@ func applyStaticSeed(
 
 			grouped[table] = append(grouped[table], neigh.NeighbourEntry{
 				NextHop: addr,
+				Ifindex: n.Ifindex,
 				HardwareRoute: neigh.HardwareRoute{
 					SourceMAC:      hwMAC,
 					DestinationMAC: linkMAC,

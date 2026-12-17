@@ -65,6 +65,8 @@ message NeighbourEntry {
   string source = 6;
   uint32 priority = 7;
   string device = 8;
+  // Linux interface index in the route exporter's namespace, or zero if unspecified.
+  uint32 ifindex = 9;
 }
 
 // CreateNeighbourTableRequest is the request to create a new neighbour
@@ -105,9 +107,17 @@ message UpdateNeighboursRequest {
 
 message UpdateNeighboursResponse {}
 
+message NeighbourKey {
+  common.commonpb.v1.IPAddress next_hop = 1;
+  uint32 ifindex = 2;
+}
+
 message RemoveNeighboursRequest {
   string table = 1;
+  // Legacy selection requires a unique address in the source table.
   repeated common.commonpb.v1.IPAddress next_hops = 2;
+  // Exact keys, including index zero. Mutually exclusive with next_hops.
+  repeated NeighbourKey keys = 3;
 }
 
 message RemoveNeighboursResponse {}

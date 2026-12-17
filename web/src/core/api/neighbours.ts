@@ -7,6 +7,7 @@ export type MACAddress = string;
 export interface Neighbour {
     // commonpb.IPAddress, serialized by the gateway as a bare IP string.
     next_hop?: string;
+    ifindex?: number;
     link_addr?: MACAddress;
     hardware_addr?: MACAddress;
     state?: number; // NeighbourState enum
@@ -49,8 +50,9 @@ export const neighbours = {
         return neighbourService.callWithBody<void>('UpdateNeighbours', { table, entries }, options);
     },
 
-    removeNeighbours: (table: string, nextHops: string[], options?: CallOptions): Promise<void> => {
-        return neighbourService.callWithBody<void>('RemoveNeighbours', { table, next_hops: nextHops }, options);
+    removeNeighbours: (table: string, entries: Neighbour[], options?: CallOptions): Promise<void> => {
+        const keys = entries.map(({ next_hop, ifindex = 0 }) => ({ next_hop, ifindex }));
+        return neighbourService.callWithBody<void>('RemoveNeighbours', { table, keys }, options);
     },
 
     createTable: (name: string, defaultPriority: number, options?: CallOptions): Promise<void> => {

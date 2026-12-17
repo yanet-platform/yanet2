@@ -128,6 +128,20 @@ func TestRemoveUnicastRoute_StaticECMP(t *testing.T) {
 	require.Equal(t, nh2, routes[0].NextHop)
 }
 
+func Test_RemoveUnicastRoute_PreservesScopedSiblings(t *testing.T) {
+	prefix := netip.MustParsePrefix("fd98::/64")
+	address := netip.MustParseAddr("fe80::2")
+	table := newTestRIB(t)
+	for _, index := range []uint32{0, 101, 102} {
+		require.NoError(t, table.AddScopedUnicastRoute(prefix, address, index, RouteSourceStatic))
+	}
+	require.Len(t, routesForPrefix(t, table, prefix), 3)
+	require.NoError(t, table.RemoveUnicastRoute(prefix, address, RouteSourceStatic))
+	remaining := routesForPrefix(t, table, prefix)
+	require.Len(t, remaining, 2)
+	require.ElementsMatch(t, []uint32{101, 102}, []uint32{remaining[0].Ifindex, remaining[1].Ifindex})
+}
+
 // TestRemoveUnicastRoute_StaticSingle verifies that removing the sole static
 // nexthop for a prefix deletes the prefix entry entirely.
 func TestRemoveUnicastRoute_StaticSingle(t *testing.T) {

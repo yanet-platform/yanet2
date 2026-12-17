@@ -306,6 +306,15 @@ describe('getRouteId', () => {
         as_path_len: 2,
     };
 
+    it('sorts equal next hops by numeric interface index', () => {
+        expect(sortComparators.next_hop({ ...base, ifindex: 9 }, { ...base, ifindex: 101 })).toBeLessThan(0);
+    });
+
+    it('distinguishes static paths with the same address on different interfaces', () => {
+        const ids = [0, 101, 102].map(ifindex => getRouteId({ ...base, source: 1, ifindex }));
+        expect(new Set(ids).size).toBe(3);
+    });
+
     it('produces a stable id for a basic route', () => {
         const id = getRouteId(base);
         // Format: prefix_nextHop_peer_rd_source_pref_peerAs_originAs_med_asPathLen

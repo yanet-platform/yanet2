@@ -42,7 +42,7 @@ func Test_RouteSource_Build_IncludesRIBs(t *testing.T) {
 	require.Len(t, paths, 1)
 	require.Equal(t, entry.NextHop, paths[0].NextHop)
 	require.Equal(t, rib.RouteSourceStatic, paths[0].SourceID)
-	resolved, ok := snapshot.Neighbours.Lookup(entry.NextHop)
+	resolved, ok := snapshot.Neighbours.Lookup(neigh.Key{Addr: entry.NextHop})
 	require.True(t, ok)
 	require.Equal(t, entry.HardwareRoute, resolved.HardwareRoute)
 }

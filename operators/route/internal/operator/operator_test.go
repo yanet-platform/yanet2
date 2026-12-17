@@ -33,6 +33,55 @@ import (
 	"github.com/yanet-platform/yanet2/operators/route/operatorpb/v1"
 )
 
+// Test_Operator_ScopedSeeds verifies that startup preserves both static
+// neighbours when their next-hop addresses coincide.
+func Test_Operator_ScopedSeeds(t *testing.T) {
+	loopback, err := net.InterfaceByName("lo")
+	require.NoError(t, err)
+	index := uint32(loopback.Index)
+	synctest.Test(t, func(t *testing.T) {
+		network := memnet.NewNetwork()
+		server, gateway := startMemoryGateway(t, network, "gw0")
+		cfg := op.DefaultConfig()
+		cfg.NetlinkMonitor.Disabled = true
+		cfg.Readiness.ExpectBird = false
+		cfg.Gateways = []operator.GatewayConfig{gateway}
+		cfg.Static.Routes = []op.StaticRouteConfig{
+			{Prefix: "fd99::/64", NexthopAddr: "fe80::2%lo"},
+			{Prefix: "fd99::/64", NexthopAddr: "fe80::2", Ifindex: 102},
+		}
+		cfg.Static.Neighbours = []op.StaticNeighbourConfig{
+			{NextHop: "fe80::2%lo", Ifindex: index, Device: "vx1", LinkAddr: "02:00:00:00:00:01", HardwareAddr: "02:00:00:00:01:01"},
+			{NextHop: "fe80::2%102", Device: "vx2", LinkAddr: "02:00:00:00:00:02", HardwareAddr: "02:00:00:00:01:02"},
+		}
+		client := operatorpb.NewNeighbourServiceClient(runMemoryOperator(t, network, cfg))
+		list, err := client.List(requestContext(t), &operatorpb.ListNeighboursRequest{Table: "static"})
+		require.NoError(t, err)
+		got := map[uint32]byte{}
+		for _, entry := range list.Neighbours {
+			got[entry.Ifindex] = entry.LinkAddr.EUI48()[5]
+		}
+		require.Equal(t, map[uint32]byte{index: 1, 102: 2}, got)
+		settle()
+		fib := server.lastFIBRequest()
+		require.Len(t, fib.GetEntries(), 1)
+		require.Len(t, fib.Entries[0].Nexthops, 2)
+	})
+}
+
+func Test_Operator_RejectsConflictingStaticScopes(t *testing.T) {
+	for _, static := range []op.StaticConfig{
+		{Routes: []op.StaticRouteConfig{{NexthopAddr: "fe80::2%101", Ifindex: 102}}},
+		{Neighbours: []op.StaticNeighbourConfig{{NextHop: "fe80::2%101", Ifindex: 102}}},
+		{Neighbours: []op.StaticNeighbourConfig{{NextHop: "fe80::2%0"}}},
+	} {
+		cfg := op.DefaultConfig()
+		cfg.Static = static
+		_, err := op.NewOperator(cfg)
+		require.ErrorContains(t, err, "ifindex")
+	}
+}
+
 // fakeGateway accepts registrations, holds functions the way the real
 // gateway does, and records every forwarding table pushed to it.
 type fakeGateway struct {

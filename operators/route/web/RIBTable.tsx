@@ -1,6 +1,6 @@
 import React from 'react';
 import type { Route } from '@yanet/core/api/routes';
-import { getRouteId, routePrefix } from './utils';
+import { getRouteId, routeNextHop, routePrefix } from './utils';
 import { BestPill, SourceChip, FamilyBadge, ConflictBadge } from './cells';
 import type { RouteSortableColumn, RouteSortState } from './types';
 import { VirtualTable } from '@yanet/core/components/VirtualTable';
@@ -72,7 +72,7 @@ export const RIBTable: React.FC<RIBTableProps> = ({
             sortKey: 'next_hop',
             renderCell: (route) => (
                 <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    <span className="yn-cell-mono" style={{ fontSize: 12.5, color: 'var(--yn-text-2)' }}>{route.next_hop || '-'}</span>
+                    <span className="yn-cell-mono" title={routeNextHop(route)} style={{ fontSize: 12.5, color: 'var(--yn-text-2)' }}>{routeNextHop(route) || '-'}</span>
                 </div>
             ),
         },

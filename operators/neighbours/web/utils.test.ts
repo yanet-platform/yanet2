@@ -1,7 +1,19 @@
 import { describe, it, expect } from 'vitest';
-import { resolveSubmitTable, validateMAC, validateNextHop, sortComparators } from './utils';
+import { getNeighbourId, resolveSubmitTable, validateMAC, validateNextHop, sortComparators } from './utils';
+import { getMergeDebug } from './mergeDebug';
 import { MERGED_TAB } from './types';
 import type { Neighbour } from '@yanet/core/api/neighbours';
+
+it('distinguishes rows and priority conflicts by interface', () => {
+    const winner = { next_hop: 'fe80::2', ifindex: 101, source: 'static', priority: 10, link_addr: '02:00:00:00:00:01' };
+    const matching = { ...winner, source: 'kernel', priority: 100 };
+    const other = { ...matching, ifindex: 102, link_addr: '02:00:00:00:00:02' };
+    expect(getNeighbourId(winner)).not.toBe(getNeighbourId(other));
+    const cache = new Map([['kernel', [other, matching]]]);
+    const result = getMergeDebug(winner, cache, [{ name: 'kernel' }]);
+    expect(result.shadowed.map(({ entry }) => entry)).toEqual([matching]);
+    expect(result.macConflict).toBe(false);
+});
 
 describe('resolveSubmitTable', () => {
     const makeNeighbour = (source?: string): Neighbour => ({ source });

@@ -128,7 +128,6 @@ zapkey:operators/route/internal/rib/rib.go:RIB.CleanupTask:sessionID:2  # legacy
 zapkey:operators/route/internal/rib/rib.go:RIB.CleanupTask:sessionID:3  # legacy: rename the zap field key to snake_case
 zapkey:operators/route/internal/rib/rib.go:RIB.CleanupTask:sessionID:4  # legacy: rename the zap field key to snake_case
 zapmsg:operators/route/internal/operator/service_route.go:RouteService.FeedRIB:Info:FeedRIB session ended; scheduling cleanup:1  # legacy: lowercase the first letter of the log message
-zapmsg:operators/route/internal/rib/rib.go:RIB.AddUnicastRoute:Info:RIB: added unicast route:1  # legacy: lowercase the first letter of the log message
 zapmsg:operators/route/internal/rib/rib.go:RIB.CleanupTask:Info:RIB: cleanup task cancelled before timeout:1  # legacy: lowercase the first letter of the log message
 zapmsg:operators/route/internal/rib/rib.go:RIB.CleanupTask:Info:RIB: cleanup task completed:1  # legacy: lowercase the first letter of the log message
 zapmsg:operators/route/internal/rib/rib.go:RIB.CleanupTask:Info:RIB: cleanup task interrupted during cleanup:1  # legacy: lowercase the first letter of the log message

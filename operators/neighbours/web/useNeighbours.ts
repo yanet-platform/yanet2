@@ -13,7 +13,7 @@ export interface UseNeighboursResult {
     activeTabRef: React.MutableRefObject<string>;
     addNeighbour: (table: string, entry: Neighbour) => Promise<void>;
     updateNeighbour: (table: string, entry: Neighbour) => Promise<void>;
-    removeNeighbours: (table: string, nextHopWires: (string | undefined)[]) => Promise<void>;
+    removeNeighbours: (table: string, entries: Neighbour[]) => Promise<void>;
     createTable: (name: string, priority: number) => Promise<void>;
     updateTable: (name: string, priority: number) => Promise<void>;
     removeTable: (name: string) => Promise<void>;
@@ -139,11 +139,10 @@ export const useNeighbours = (activeTab: string, paused = false): UseNeighboursR
     }, [reloadAll]);
 
     const removeNeighbours = useCallback(
-        async (table: string, nextHopWires: (string | undefined)[]): Promise<void> => {
-            const wires = nextHopWires.filter((w): w is string => w !== undefined);
+        async (table: string, entries: Neighbour[]): Promise<void> => {
             try {
-                await API.neighbours.removeNeighbours(table, wires);
-                toaster.success('nb-removed', `${wires.length} neighbour(s) removed.`);
+                await API.neighbours.removeNeighbours(table, entries);
+                toaster.success('nb-removed', `${entries.length} neighbour(s) removed.`);
                 await reloadAll();
             } catch (err) {
                 toaster.error('nb-remove-error', 'Failed to remove neighbours', err);

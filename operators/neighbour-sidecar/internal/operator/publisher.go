@@ -129,6 +129,7 @@ func neighbourEntriesToProto(snapshot neigh.NexthopCacheView) []*operatorpb.Neig
 			neighbours,
 			&operatorpb.NeighbourEntry{
 				NextHop:      commonpb.NewIPAddressFromAddr(entry.NextHop),
+				Ifindex:      entry.Ifindex,
 				LinkAddr:     commonpb.NewMACAddressEUI48(entry.HardwareRoute.DestinationMAC),
 				HardwareAddr: commonpb.NewMACAddressEUI48(entry.HardwareRoute.SourceMAC),
 				State:        operatorpb.NeighbourState(entry.State),

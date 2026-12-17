@@ -44,8 +44,7 @@ type Route struct {
 	// re-announcing a prefix reuses the same GlobalID, so it drives the BGP
 	// implicit-replace decision.
 	GlobalID uint32
-	// Ifindex is the egress interface index advertised by BIRD as a u32
-	// route attribute.
+	// Ifindex scopes the next hop to an interface for BIRD and static paths.
 	Ifindex uint32
 	// RD stands for Route Distinguisher, as defined in RFC 4364.
 	//
@@ -119,7 +118,7 @@ func (m *Route) Weight(community WeightCommunity) uint64 {
 // implicit replace: a peer re-announcing a prefix reuses its GlobalID and must
 // replace its previous path (RFC 4271), so BGP ECMP arises across distinct
 // (peer, GlobalID) paths. Static routes are peerless independent entries, so
-// their identity includes the nexthop, allowing multiple static routes for the
+// their identity includes the scoped nexthop, allowing static routes for the
 // same prefix with distinct nexthops to coexist. Static nexthops are compared
 // in normalized (unmapped) form because the API accepts both native IPv4 and
 // IPv4-in-IPv6 encodings.
@@ -128,7 +127,7 @@ func (m Route) IsSameIdentity(other Route) bool {
 		return false
 	}
 	if m.SourceID == RouteSourceStatic {
-		return m.NextHop.Unmap() == other.NextHop.Unmap()
+		return m.Ifindex == other.Ifindex && m.NextHop.Unmap() == other.NextHop.Unmap()
 	}
 	return m.GlobalID == other.GlobalID
 }

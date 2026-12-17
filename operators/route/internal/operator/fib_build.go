@@ -38,7 +38,8 @@ type FIBBuildStats struct {
 	LocalBirdRoutes int
 	// NeighbourNotFound counts route records whose nexthops are absent from
 	// the full neighbour snapshot; their device ownership is unknown.
-	NeighbourNotFound int
+	NeighbourNotFound  int
+	NeighbourAmbiguous int
 	// DeviceExcludedRoutes counts resolved route records on devices outside
 	// the gateway's non-empty device restriction.
 	DeviceExcludedRoutes int
@@ -63,6 +64,7 @@ func BuildFIB(
 	devices neigh.DeviceScope,
 ) (FIB, FIBBuildStats) {
 	var stats FIBBuildStats
+	resolver := neigh.NewResolver(neighbours)
 
 	entries := make([]FIBEntry, 0)
 
@@ -83,7 +85,11 @@ func BuildFIB(
 				if r.SourceID == rib.RouteSourceBird {
 					stats.BirdRoutes++
 				}
-				entry, ok := neighbours.Lookup(r.NextHop.Unmap())
+				entry, ok, ambiguous := resolver.Resolve(r.NextHop, r.Ifindex)
+				if ambiguous {
+					stats.NeighbourAmbiguous++
+					continue
+				}
 				if !ok {
 					stats.NeighbourNotFound++
 					continue
@@ -109,7 +115,7 @@ func BuildFIB(
 
 			nexthops := make([]neigh.HardwareRoute, 0, len(bestRoutes))
 			for _, r := range bestRoutes {
-				entry, _ := neighbours.Lookup(r.NextHop.Unmap())
+				entry, _, _ := resolver.Resolve(r.NextHop, r.Ifindex)
 				nexthops = append(nexthops, entry.HardwareRoute)
 			}
 

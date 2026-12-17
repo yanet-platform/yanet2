@@ -24,13 +24,41 @@ Copy the example `yanet-neighbour-sidecar-default.yaml` to
 `/etc/yanet2/yanet-neighbour-sidecar.yaml` and adjust it for the deployment. Run
 `yanet-neighbour-sidecar -c /etc/yanet2/yanet-neighbour-sidecar.yaml` in the namespace
 to observe. The optional `link_map` maps Linux interface names to dataplane device
-names; unmapped interfaces retain their Linux names. Each namespace must own a
-distinct table. Gateway endpoints may address the route operator directly or proxy
+names without changing Linux interface indices. Unmapped interfaces retain their
+Linux names. Gateway endpoints may address the route operator directly or proxy
 its neighbour service; multiple endpoints are
 alternative transports to the **same** route operator, tried in order.
 
 Set `netlink_monitor.disabled: true` in the receiving route operator when neighbour
 discovery is delegated to the sidecar. Static neighbour tables remain separate.
+
+## Upgrading to interface-aware neighbours
+
+Upgrade every receiving route operator before the sidecar, CLI or web UI.
+Older receivers silently ignore interface indices and exact removal keys.
+Run discovery in BIRD's network namespace. A separate table per publisher
+prevents snapshot replacement across publishers, but cannot distinguish
+identical interface indices from unrelated namespaces.
+
+Before enabling discovery, compare `yanet-cli-operator-neighbour show --table static`
+with `ip neigh` in that namespace. Priority applies only within one
+`(ifindex, IP)` pair. To override a learned neighbour, set the static neighbour's
+`ifindex` to the same Linux index, or remove redundant static seeds.
+
+For static routes (`nexthop_addr`) and neighbours (`next_hop`), the route
+operator accepts `fe80::2%eth0`, `fe80::2%6`, or `fe80::2` with `ifindex: 6`.
+It resolves names once at startup in its own network namespace. Use indices
+from BIRD's namespace when the operator runs elsewhere. A missing interface
+name, `%0`, or a zone conflicting with a nonzero `ifindex` prevents startup.
+Restart after an interface is recreated with a different index and update
+any numeric references. Static paths with the same prefix and next hop but
+different indices coexist. Address-only route insert/delete RPCs target
+unscoped paths; manage scoped routes through the startup configuration.
+
+An unindexed route needs exactly one merged key for its next hop. Even an
+unscoped seed plus one learned key makes it ambiguous and can remove a default
+route from the published FIB. Check `route_operator_fib_ambiguous_nexthops`,
+route readiness and the published FIB after migration.
 
 ## Publication
 

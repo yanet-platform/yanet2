@@ -31,7 +31,8 @@ export const resolveSubmitTable = (
 export { isValidMAC };
 
 /** Returns a stable string key for a neighbour row. */
-export const getNeighbourId = (n: Neighbour): string => n.next_hop ?? '';
+export const getNeighbourId = (n: Neighbour): string =>
+    n.ifindex ? `${n.next_hop}%${n.ifindex}` : n.next_hop ?? '';
 
 /** Type guard for sortable column names. */
 export const isSortableColumn = (value: string): value is SortableColumn =>
@@ -61,7 +62,7 @@ export const validateNextHop = (value: string): string | undefined => {
 /** Sort comparators for each sortable neighbour column. */
 export const sortComparators: Record<SortableColumn, (a: Neighbour, b: Neighbour) => number> = {
     next_hop: (a, b) =>
-        compareNullableStrings(a.next_hop || undefined, b.next_hop || undefined),
+        compareNullableStrings(a.next_hop || undefined, b.next_hop || undefined) || (a.ifindex ?? 0) - (b.ifindex ?? 0),
     link_addr: (a, b) =>
         compareMACAddressValues(
             getMACAddressValue(a.link_addr),

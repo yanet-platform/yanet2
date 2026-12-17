@@ -10,6 +10,7 @@ import (
 // NeighbourEntry stores information about a neighbor with resolved hardware
 // addresses.
 type NeighbourEntry struct {
+	Ifindex uint32
 	// NextHop is the IP address of the next hop.
 	NextHop netip.Addr
 	// HardwareRoute represents a route in the Layer 2 (L2) networking stack.

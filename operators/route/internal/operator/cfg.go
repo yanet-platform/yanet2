@@ -3,7 +3,11 @@ package operator
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
+	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"go.uber.org/zap/zapcore"
@@ -246,6 +250,54 @@ type StaticConfig struct {
 	Neighbours []StaticNeighbourConfig `yaml:"neighbours"`
 }
 
+// Resolve each zone once so seeding and all gateway checks agree on scope.
+func resolveStaticZones(static StaticConfig) (StaticConfig, error) {
+	indices := map[string]uint32{}
+	resolve := func(raw *string, index *uint32) error {
+		if !strings.Contains(*raw, "%") {
+			return nil
+		}
+		address, err := netip.ParseAddr(*raw)
+		if err != nil {
+			return err
+		}
+		zone := address.Zone()
+		ifindex, ok := indices[zone]
+		if !ok {
+			if numeric, err := strconv.ParseUint(zone, 10, 32); err == nil {
+				ifindex = uint32(numeric)
+			} else {
+				link, err := net.InterfaceByName(zone)
+				if err != nil {
+					return fmt.Errorf("resolve zone of %q: %w", *raw, err)
+				}
+				ifindex = uint32(link.Index)
+			}
+			indices[zone] = ifindex
+		}
+		if ifindex == 0 || (*index != 0 && *index != ifindex) {
+			return fmt.Errorf("invalid scope for %q: zone index %d, configured ifindex %d", *raw, ifindex, *index)
+		}
+		*raw, *index = address.WithZone("").String(), ifindex
+		return nil
+	}
+	static.Routes = slices.Clone(static.Routes)
+	for idx := range static.Routes {
+		route := &static.Routes[idx]
+		if err := resolve(&route.NexthopAddr, &route.Ifindex); err != nil {
+			return StaticConfig{}, fmt.Errorf("static route %s: %w", route.Prefix, err)
+		}
+	}
+	static.Neighbours = slices.Clone(static.Neighbours)
+	for idx := range static.Neighbours {
+		entry := &static.Neighbours[idx]
+		if err := resolve(&entry.NextHop, &entry.Ifindex); err != nil {
+			return StaticConfig{}, fmt.Errorf("static neighbour: %w", err)
+		}
+	}
+	return static, nil
+}
+
 // StaticRouteConfig describes a static path seeded into the managed module.
 //
 // Paths with the same canonical exact prefix are alternatives. FIB readiness
@@ -257,11 +309,13 @@ type StaticRouteConfig struct {
 	Prefix string `yaml:"prefix"`
 	// NexthopAddr is the next-hop IP address.
 	NexthopAddr string `yaml:"nexthop_addr"`
+	Ifindex     uint32 `yaml:"ifindex"`
 }
 
 // StaticNeighbourConfig describes a single static neighbour entry to
 // seed.
 type StaticNeighbourConfig struct {
+	Ifindex uint32 `yaml:"ifindex"`
 	// Table is the destination neighbour table name.
 	Table string `yaml:"table"`
 	// NextHop is the next-hop IP address.

@@ -21,6 +21,7 @@ export interface Route {
     prefix?: string;
     // commonpb.IPAddress, serialized by the gateway as a bare IP string.
     next_hop?: string;
+    ifindex?: number;
     peer?: string;
     route_distinguisher?: string | number; // uint64
     peer_as?: number;

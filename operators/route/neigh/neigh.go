@@ -19,10 +19,51 @@ import (
 
 // NexthopCache is a cache of nexthops that is populated via neighbour
 // discovery.
-type NexthopCache = rcucache.Cache[netip.Addr, NeighbourEntry]
+type NexthopCache = rcucache.Cache[Key, NeighbourEntry]
 
 // NexthopCacheView is a read-only view of the nexthop cache.
-type NexthopCacheView = rcucache.CacheView[netip.Addr, NeighbourEntry]
+type NexthopCacheView = rcucache.CacheView[Key, NeighbourEntry]
+
+// Key identifies a neighbour within the route exporter's network namespace.
+type Key struct {
+	Addr    netip.Addr
+	Ifindex uint32
+}
+
+// Resolver indexes a snapshot for exact and address-only route lookups.
+type Resolver struct {
+	view   NexthopCacheView
+	unique map[netip.Addr]Key
+}
+
+func NewResolver(view NexthopCacheView) Resolver {
+	unique := make(map[netip.Addr]Key, view.Len())
+	for key := range view.Iter() {
+		if _, exists := unique[key.Addr]; exists {
+			unique[key.Addr] = Key{}
+		} else {
+			unique[key.Addr] = key
+		}
+	}
+	return Resolver{view: view, unique: unique}
+}
+
+// Resolve reports the selected neighbour, whether it exists and whether
+// an address-only lookup was ambiguous.
+func (m Resolver) Resolve(address netip.Addr, ifindex uint32) (NeighbourEntry, bool, bool) {
+	address = address.Unmap()
+	if ifindex != 0 {
+		if entry, ok := m.view.Lookup(Key{Addr: address, Ifindex: ifindex}); ok {
+			return entry, true, false
+		}
+	}
+	key, exists := m.unique[address]
+	if !exists || !key.Addr.IsValid() || (ifindex != 0 && key.Ifindex != 0) {
+		return NeighbourEntry{}, false, exists && ifindex == 0
+	}
+	entry, ok := m.view.Lookup(key)
+	return entry, ok, false
+}
 
 // FilterByDevices returns a view exposing only the entries whose hardware
 // route egresses through one of the named devices.
@@ -396,7 +437,7 @@ func (m *NeighMonitor) updateNeighbours() error {
 	view := m.source.Cache.View()
 
 	// Create the new cache map with resolved hardware addresses.
-	nexthopCache := map[netip.Addr]NeighbourEntry{}
+	nexthopCache := map[Key]NeighbourEntry{}
 	for _, neigh := range neighs {
 		nexthopAddr, ok := netip.AddrFromSlice(neigh.IP)
 		if !ok {
@@ -447,8 +488,10 @@ func (m *NeighMonitor) updateNeighbours() error {
 		}
 
 		// Create the entry with resolved hardware addresses.
+		key := Key{Addr: nexthopAddr.Unmap(), Ifindex: uint32(neigh.LinkIndex)}
 		entry := NeighbourEntry{
-			NextHop: nexthopAddr,
+			NextHop: key.Addr,
+			Ifindex: key.Ifindex,
 			HardwareRoute: HardwareRoute{
 				SourceMAC:      [6]byte(hardwareAddr),
 				DestinationMAC: [6]byte(neigh.HardwareAddr),
@@ -458,7 +501,7 @@ func (m *NeighMonitor) updateNeighbours() error {
 			State:     NeighbourState(neigh.State),
 		}
 
-		if e, ok := view.Lookup(nexthopAddr); ok {
+		if e, ok := view.Lookup(key); ok {
 			if e.HardwareRoute == entry.HardwareRoute && e.State == entry.State {
 				entry.UpdatedAt = e.UpdatedAt
 			}
@@ -472,7 +515,7 @@ func (m *NeighMonitor) updateNeighbours() error {
 			zap.Stringer("state", entry.State),
 		)
 
-		nexthopCache[nexthopAddr] = entry
+		nexthopCache[key] = entry
 	}
 
 	// Swap the source table and trigger a re-merge of the merged cache.

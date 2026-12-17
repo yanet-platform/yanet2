@@ -14,11 +14,13 @@ import { useRIB } from './useRIB';
 import { RIBTable } from './RIBTable';
 import RouteDrawer from './RouteDrawer';
 import LookupDrawer from './LookupDrawer';
-import { getRouteId, sortComparators, planRouteSubmit, groupByPrefix, filterByFamily, routePrefix } from './utils';
+import { getRouteId, sortComparators, planRouteSubmit, groupByPrefix, filterByFamily, routePrefix, routeNextHop } from './utils';
 import type { RouteSortState, RouteSortableColumn, IPFamily } from './types';
 import { FamilyFilter } from '@yanet/core/components/VirtualTable';
 import '@yanet/core/styles/chrome.scss';
 import './route.scss';
+
+const warnScoped = () => toaster.warning('route-scoped', 'Routes with an interface index are read-only here.');
 
 const RoutePage: React.FC = () => {
     const { configs, configRoutes, selectedIds, loading, refreshing, reload, addLocalConfig, setSelected, cachedConfigs, cachedCounts } = useRIB();
@@ -80,7 +82,7 @@ const RoutePage: React.FC = () => {
         if (q) {
             res = res.filter((r) =>
                 routePrefix(r).toLowerCase().includes(q) ||
-                (r.next_hop ?? '').toLowerCase().includes(q) ||
+                routeNextHop(r).toLowerCase().includes(q) ||
                 (r.peer ?? '').toLowerCase().includes(q)
             );
         }
@@ -124,7 +126,8 @@ const RoutePage: React.FC = () => {
 
     const handleEditRow = useCallback((id: string): void => {
         const route = allRows.find((r) => getRouteId(r) === id) || null;
-        setDrawer({ open: true, mode: 'edit', route });
+        if (route?.ifindex) return warnScoped();
+        if (route) setDrawer({ open: true, mode: 'edit', route });
     }, [allRows]);
 
     useListNavigation({
@@ -214,6 +217,7 @@ const RoutePage: React.FC = () => {
 
     const handleDeleteRowRequest = useCallback((id: string): void => {
         const route = allRows.find((r) => getRouteId(r) === id) || null;
+        if (route?.ifindex) return warnScoped();
         if (route) setRowDeleteConfirm({ open: true, route });
     }, [allRows]);
 
@@ -236,6 +240,10 @@ const RoutePage: React.FC = () => {
 
     const handleBulkDelete = useCallback(async (): Promise<void> => {
         const routes = allRows.filter((r) => currentSelected.has(getRouteId(r)));
+        if (routes.some(route => route.ifindex)) {
+            setBulkDeleteOpen(false);
+            return warnScoped();
+        }
         let skipped = 0;
         let deleted = 0;
         for (const route of routes) {
@@ -376,8 +384,8 @@ const RoutePage: React.FC = () => {
         rows: allRows,
         getId: getRouteId,
         getLabel: (r) => routePrefix(r) || '(no prefix)',
-        getSub: (r) => r.next_hop || '—',
-        searchText: (r) => routePrefix(r) + ' ' + (r.next_hop ?? ''),
+        getSub: (r) => routeNextHop(r) || '—',
+        searchText: (r) => routePrefix(r) + ' ' + routeNextHop(r),
         onSelect: (id) => handleJumpToRow(id),
         icon: '→',
         max: 7,

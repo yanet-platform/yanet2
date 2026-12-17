@@ -43,9 +43,12 @@ export const planRouteSubmit = (
 
 export const ROUTE_SOURCES = ['Unknown', 'Static', 'BIRD'] as const;
 
+export const routeNextHop = (route: Route): string =>
+    route.next_hop && route.ifindex ? `${route.next_hop}%${route.ifindex}` : route.next_hop ?? '';
+
 /** Returns a stable string key for a route row. */
 export const getRouteId = (route: Route): string =>
-    `${routePrefix(route)}_${route.next_hop ?? ''}_${route.peer ?? ''}_${route.route_distinguisher ?? ''}_${route.source ?? 0}_${route.pref ?? 0}_${route.peer_as ?? 0}_${route.origin_as ?? 0}_${route.med ?? 0}_${route.as_path_len ?? 0}`;
+    `${routePrefix(route)}_${routeNextHop(route)}_${route.peer ?? ''}_${route.route_distinguisher ?? ''}_${route.source ?? 0}_${route.pref ?? 0}_${route.peer_as ?? 0}_${route.origin_as ?? 0}_${route.med ?? 0}_${route.as_path_len ?? 0}`;
 
 /** Validates a CIDR prefix string. Returns an error message or undefined when valid. */
 export const validatePrefix = (prefix: string): string | undefined => {
@@ -158,7 +161,7 @@ export const bestPathReason = (cands: Route[]): string => {
 /** Sort comparators for each sortable column. */
 export const sortComparators: Record<RouteSortableColumn, (a: Route, b: Route) => number> = {
     prefix: (a, b) => routePrefix(a).localeCompare(routePrefix(b)),
-    next_hop: (a, b) => (a.next_hop ?? '').localeCompare(b.next_hop ?? ''),
+    next_hop: (a, b) => (a.next_hop ?? '').localeCompare(b.next_hop ?? '') || (a.ifindex ?? 0) - (b.ifindex ?? 0),
     peer: (a, b) => (a.peer ?? '').localeCompare(b.peer ?? ''),
     is_best: (a, b) => (a.is_best ? 1 : 0) - (b.is_best ? 1 : 0),
     pref: (a, b) => (a.pref ?? 0) - (b.pref ?? 0),

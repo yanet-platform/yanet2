@@ -160,6 +160,7 @@ export const NeighbourTable: React.FC<NeighbourTableProps> = ({
                     <div style={{ display: 'flex', alignItems: 'center', gap: 5, overflow: 'hidden', width: '100%' }}>
                         {addr !== '-' && <FamilyBadge address={addr} />}
                         <span className="yn-cell-mono yn-cell-strong" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{addr}</span>
+                        {!!neighbour.ifindex && <span className="yn-cell-mono">%{neighbour.ifindex}</span>}
                     </div>
                 );
             },

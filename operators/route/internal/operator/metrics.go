@@ -230,6 +230,7 @@ type fibGauges struct {
 	// Each gateway counts these records independently, so summing gateways
 	// does not give a unique-neighbour loss count.
 	UnresolvedNexthops metrics.Gauge
+	AmbiguousNexthops  metrics.Gauge
 	// DeviceExcludedRoutes counts resolved route records excluded by the
 	// gateway's device restriction in the last build.
 	DeviceExcludedRoutes metrics.Gauge
@@ -246,6 +247,7 @@ func (m *fibGauges) Store(stats FIBBuildStats) {
 	m.Entries.Store(float64(stats.PrefixesAdded))
 	m.Routes.Store(float64(stats.TotalRoutes))
 	m.UnresolvedNexthops.Store(float64(stats.NeighbourNotFound))
+	m.AmbiguousNexthops.Store(float64(stats.NeighbourAmbiguous))
 	m.DeviceExcludedRoutes.Store(float64(stats.DeviceExcludedRoutes))
 	m.SkippedPrefixes.Store(float64(stats.SkippedPrefixes))
 	m.FilteredRoutes.Store(float64(stats.FilteredRoutes))
@@ -295,6 +297,7 @@ func (m *GatewayMetrics) Collect() []*commonpb.Metric {
 			commonpb.NewMetricGauge("route_operator_fib_entries", g.Entries.Load(), labels...),
 			commonpb.NewMetricGauge("route_operator_fib_routes", g.Routes.Load(), labels...),
 			commonpb.NewMetricGauge("route_operator_fib_unresolved_nexthops", g.UnresolvedNexthops.Load(), labels...),
+			commonpb.NewMetricGauge("route_operator_fib_ambiguous_nexthops", g.AmbiguousNexthops.Load(), labels...),
 			commonpb.NewMetricGauge("route_operator_fib_device_excluded_routes", g.DeviceExcludedRoutes.Load(), labels...),
 			commonpb.NewMetricGauge("route_operator_fib_skipped_prefixes", g.SkippedPrefixes.Load(), labels...),
 			commonpb.NewMetricGauge("route_operator_fib_filtered_routes", g.FilteredRoutes.Load(), labels...),

@@ -27,7 +27,7 @@ use ync::{
 
 use crate::operatorpb::{
     CreateNeighbourTableRequest, ListNeighbourTablesRequest, ListNeighboursRequest,
-    NeighbourEntry as ProtoNeighbourEntry, NeighbourState, NeighbourTableInfo, RemoveNeighbourTableRequest,
+    NeighbourEntry as ProtoNeighbourEntry, NeighbourKey, NeighbourState, NeighbourTableInfo, RemoveNeighbourTableRequest,
     RemoveNeighboursRequest, UpdateNeighbourTableRequest, UpdateNeighboursRequest,
     neighbour_service_client::NeighbourServiceClient, neighbour_service_server::SERVICE_NAME,
 };
@@ -113,6 +113,9 @@ pub struct ShowCmd {
 pub struct AddCmd {
     /// Next-hop IP address.
     pub next_hop: IpAddr,
+    /// Linux interface index in the route exporter's namespace.
+    #[arg(long, default_value_t = 0)]
+    pub ifindex: u32,
     /// MAC address of the next-hop device (neighbour MAC).
     #[arg(long)]
     pub link_addr: MacAddr,
@@ -136,6 +139,9 @@ pub struct RemoveCmd {
     /// Next-hop IP address(es) to remove.
     #[arg(required = true)]
     pub next_hops: Vec<IpAddr>,
+    /// Remove exact keys at this index, including zero for unscoped entries.
+    #[arg(long)]
+    pub ifindex: Option<u32>,
     /// Neighbour table name. Defaults to "static".
     #[arg(long, add = ArgValueCandidates::new(table_candidates))]
     pub table: Option<String>,
@@ -223,7 +229,7 @@ async fn show_neighbours(service: &mut NeighbourService, cmd: ShowCmd) -> Result
                     .as_ref()
                     .and_then(|addr| IpAddr::try_from(addr).ok())
                     .map(|addr| addr.to_canonical());
-                (entry.state, next_hop)
+                (entry.state, next_hop, entry.ifindex)
             });
             print_table_from_entries(entries);
         },
@@ -243,6 +249,7 @@ async fn update_neighbour(service: &mut NeighbourService, cmd: AddCmd) -> Result
             hardware_addr: Some(MacAddress::from(cmd.hardware_addr)),
             priority: cmd.priority.unwrap_or_default(),
             device: cmd.device.clone(),
+            ifindex: cmd.ifindex,
             ..Default::default()
         }],
     };
@@ -267,14 +274,27 @@ async fn update_neighbour(service: &mut NeighbourService, cmd: AddCmd) -> Result
     Ok(())
 }
 
-async fn remove_neighbours(service: &mut NeighbourService, cmd: RemoveCmd) -> Result<(), Error> {
-    let table = cmd.table.clone().unwrap_or_else(|| "static".to_owned());
-
-    let request = RemoveNeighboursRequest {
+fn removal_request(cmd: &RemoveCmd) -> RemoveNeighboursRequest {
+    let mut request = RemoveNeighboursRequest {
         table: cmd.table.clone().unwrap_or_default(),
-        next_hops: cmd.next_hops.iter().copied().map(IpAddress::from).collect(),
+        ..Default::default()
     };
+    for next_hop in cmd.next_hops.iter().copied().map(IpAddress::from) {
+        match cmd.ifindex {
+            Some(ifindex) => request.keys.push(NeighbourKey {
+                next_hop: Some(next_hop),
+                ifindex,
+            }),
+            None => request.next_hops.push(next_hop),
+        }
+    }
 
+    request
+}
+
+async fn remove_neighbours(service: &mut NeighbourService, cmd: RemoveCmd) -> Result<(), Error> {
+    let table = cmd.table.as_deref().unwrap_or("static");
+    let request = removal_request(&cmd);
     service
         .unary_with(
             "remove",
@@ -407,11 +427,12 @@ fn age(updated_at: i64) -> String {
 }
 
 impl Tabled for ProtoNeighbourEntry {
-    const LENGTH: usize = 8;
+    const LENGTH: usize = 9;
 
     fn fields(&self) -> Vec<Cow<'_, str>> {
         vec![
             Cow::Owned(self.next_hop.clone().unwrap_or_default().to_string()),
+            Cow::Owned(self.ifindex.to_string()),
             Cow::Owned(self.link_addr.unwrap_or_default().to_string()),
             Cow::Owned(self.hardware_addr.unwrap_or_default().to_string()),
             Cow::Borrowed(self.device.as_str()),
@@ -425,6 +446,7 @@ impl Tabled for ProtoNeighbourEntry {
     fn headers() -> Vec<Cow<'static, str>> {
         vec![
             Cow::Borrowed("NEXTHOP"),
+            Cow::Borrowed("IFINDEX"),
             Cow::Borrowed("NEIGHBOUR MAC"),
             Cow::Borrowed("INTERFACE MAC"),
             Cow::Borrowed("DEVICE"),
@@ -475,6 +497,25 @@ fn table_candidates() -> Vec<CompletionCandidate> {
 mod test {
     use super::*;
 
+    /// Verifies that an explicit zero removes only the unscoped key.
+    #[test]
+    fn removal_distinguishes_omitted_and_explicit_indices() {
+        let address = "fe80::2".parse::<IpAddr>().unwrap();
+        let legacy = RemoveCmd::parse_from(["remove", "fe80::2"]);
+        let request = removal_request(&legacy);
+        assert_eq!(request.next_hops, [IpAddress::from(address)]);
+        assert!(request.keys.is_empty());
+        for ifindex in [0, 101] {
+            let cmd = RemoveCmd::parse_from(["remove", "fe80::2", "--ifindex", &ifindex.to_string()]);
+            let request = removal_request(&cmd);
+            assert!(request.next_hops.is_empty());
+            assert_eq!(request.keys, [NeighbourKey {
+                next_hop: Some(IpAddress::from(address)),
+                ifindex,
+            }]);
+        }
+    }
+
     /// Pins the JSON shape of a serialized `NeighbourEntry`.
     ///
     /// `next_hop`/`link_addr` need no `serialize_with` override, since
@@ -492,7 +533,7 @@ mod test {
         let json = serde_json::to_string(&entry).unwrap();
 
         assert_eq!(
-            r#"{"next_hop":"192.0.2.1","link_addr":"aa:bb:cc:dd:ee:ff","hardware_addr":null,"state":"REACHABLE","updated_at":0,"source":"","priority":0,"device":""}"#,
+            r#"{"next_hop":"192.0.2.1","link_addr":"aa:bb:cc:dd:ee:ff","hardware_addr":null,"state":"REACHABLE","updated_at":0,"source":"","priority":0,"device":"","ifindex":0}"#,
             json
         );
     }

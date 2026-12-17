@@ -12,6 +12,7 @@ import (
 )
 
 var (
+	ErrAmbiguous = errors.New("ambiguous neighbour address")
 	// ErrSourceExists is reported when creating a source whose name is taken.
 	ErrSourceExists = errors.New("source already exists")
 	// ErrSourceNotFound is reported when no source has the given name.
@@ -93,7 +94,7 @@ func NewNeighTable(options ...TableOption) *NeighTable {
 
 	return &NeighTable{
 		sources:   map[string]*NeighSource{},
-		merged:    rcucache.NewEmptyCache[netip.Addr, NeighbourEntry](),
+		merged:    rcucache.NewEmptyCache[Key, NeighbourEntry](),
 		onChanged: opts.OnChanged,
 	}
 }
@@ -131,7 +132,7 @@ func (m *NeighTable) CreateSource(name string, defaultPriority uint32, builtIn b
 	src := &NeighSource{
 		Name:            name,
 		DefaultPriority: defaultPriority,
-		Cache:           rcucache.NewEmptyCache[netip.Addr, NeighbourEntry](),
+		Cache:           rcucache.NewEmptyCache[Key, NeighbourEntry](),
 		BuiltIn:         builtIn,
 	}
 
@@ -208,10 +209,14 @@ func (m *NeighTable) Add(table string, entries []NeighbourEntry) error {
 
 		next := maps.Collect(src.Cache.View().Iter())
 		for _, entry := range entries {
+			if !entry.NextHop.IsValid() || entry.NextHop.Zone() != "" {
+				return fmt.Errorf("expected a bare neighbour address, got %q; use ifindex for interface scope", entry.NextHop)
+			}
 			if entry.Priority == 0 {
 				entry.Priority = src.DefaultPriority
 			}
-			next[entry.NextHop] = entry
+			entry.NextHop = entry.NextHop.Unmap()
+			next[Key{Addr: entry.NextHop, Ifindex: entry.Ifindex}] = entry
 		}
 		src.Cache.Swap(next)
 		return nil
@@ -221,15 +226,43 @@ func (m *NeighTable) Add(table string, entries []NeighbourEntry) error {
 // Remove deletes entries from the specified source table and triggers
 // a single re-merge.
 func (m *NeighTable) Remove(table string, addrs []netip.Addr) error {
+	return m.remove(table, addrs, nil)
+}
+
+func (m *NeighTable) RemoveKeys(table string, keys []Key) error {
+	return m.remove(table, nil, keys)
+}
+
+func (m *NeighTable) remove(table string, addrs []netip.Addr, keys []Key) error {
 	return m.update(func() error {
 		src, ok := m.sources[table]
 		if !ok {
 			return fmt.Errorf("%w: %q", ErrSourceNotFound, table)
 		}
 
-		next := maps.Collect(src.Cache.View().Iter())
-		for _, addr := range addrs {
-			delete(next, addr)
+		view := src.Cache.View()
+		if len(addrs) != 0 {
+			resolver := NewResolver(view)
+			for _, addr := range addrs {
+				if addr.Zone() != "" {
+					return fmt.Errorf("expected a bare neighbour address, got %q", addr)
+				}
+				entry, found, ambiguous := resolver.Resolve(addr, 0)
+				if ambiguous {
+					return fmt.Errorf("%w: %s", ErrAmbiguous, addr)
+				}
+				if found {
+					keys = append(keys, Key{Addr: addr.Unmap(), Ifindex: entry.Ifindex})
+				}
+			}
+		}
+		next := maps.Collect(view.Iter())
+		for _, key := range keys {
+			if key.Addr.Zone() != "" {
+				return fmt.Errorf("expected a bare neighbour address, got %q", key.Addr)
+			}
+			key.Addr = key.Addr.Unmap()
+			delete(next, key)
 		}
 		src.Cache.Swap(next)
 		return nil
@@ -240,13 +273,13 @@ func (m *NeighTable) Remove(table string, addrs []netip.Addr) error {
 // a re-merge.
 //
 // Entries with zero priority inherit the source's default priority.
-func (m *NeighTable) SwapSource(name string, entries map[netip.Addr]NeighbourEntry) error {
+func (m *NeighTable) SwapSource(name string, entries map[Key]NeighbourEntry) error {
 	return m.SwapSourceContext(context.Background(), name, entries)
 }
 
 // SwapSourceContext replaces a complete observation unless cancelled before
 // its serialized commit begins.
-func (m *NeighTable) SwapSourceContext(ctx context.Context, name string, entries map[netip.Addr]NeighbourEntry) error {
+func (m *NeighTable) SwapSourceContext(ctx context.Context, name string, entries map[Key]NeighbourEntry) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -259,14 +292,19 @@ func (m *NeighTable) SwapSourceContext(ctx context.Context, name string, entries
 			return fmt.Errorf("%w: %q", ErrSourceNotFound, name)
 		}
 
-		for addr, entry := range entries {
+		next := make(map[Key]NeighbourEntry, len(entries))
+		for key, entry := range entries {
+			if !key.Addr.IsValid() || entry.NextHop.Zone() != "" || key.Addr != entry.NextHop.Unmap() || key.Ifindex != entry.Ifindex {
+				return fmt.Errorf("inconsistent neighbour key: %v", key)
+			}
+			entry.NextHop = key.Addr
 			if entry.Priority == 0 {
 				entry.Priority = src.DefaultPriority
-				entries[addr] = entry
 			}
+			next[key] = entry
 		}
 
-		src.Cache.Swap(entries)
+		src.Cache.Swap(next)
 		return nil
 	})
 }
@@ -304,14 +342,14 @@ func (m *NeighTable) updateAndMerge(fn func() error) (bool, error) {
 //
 // Must be called with m.mu held.
 func (m *NeighTable) rebuildMergedCacheLocked() bool {
-	merged := map[netip.Addr]NeighbourEntry{}
+	merged := map[Key]NeighbourEntry{}
 
 	for _, src := range m.sources {
-		for entry := range src.Cache.View().Entries() {
+		for key, entry := range src.Cache.View().Iter() {
 			entry.Source = src.Name
-			existing, ok := merged[entry.NextHop]
+			existing, ok := merged[key]
 			if !ok || entry.Priority < existing.Priority {
-				merged[entry.NextHop] = entry
+				merged[key] = entry
 			}
 		}
 	}
@@ -323,7 +361,7 @@ func (m *NeighTable) rebuildMergedCacheLocked() bool {
 
 // sameHardwareRoutes compares the only projection a forwarding table is
 // built from: which nexthops resolve, and to what hardware route.
-func sameHardwareRoutes(before NexthopCacheView, after map[netip.Addr]NeighbourEntry) bool {
+func sameHardwareRoutes(before NexthopCacheView, after map[Key]NeighbourEntry) bool {
 	if before.Len() != len(after) {
 		return false
 	}

@@ -56,7 +56,13 @@ func NewRIB(options ...Option) *RIB {
 }
 
 func (m *RIB) AddUnicastRoute(prefix netip.Prefix, nexthopAddr netip.Addr, sourceID RouteSourceID) error {
+	return m.AddScopedUnicastRoute(prefix, nexthopAddr, 0, sourceID)
+}
+
+// AddScopedUnicastRoute keeps static paths via different interfaces distinct.
+func (m *RIB) AddScopedUnicastRoute(prefix netip.Prefix, nexthopAddr netip.Addr, ifindex uint32, sourceID RouteSourceID) error {
 	route := Route{
+		Ifindex:   ifindex,
 		Prefix:    prefix,
 		NextHop:   nexthopAddr,
 		Peer:      netip.IPv6Unspecified(),
@@ -84,7 +90,8 @@ func (m *RIB) AddUnicastRoute(prefix netip.Prefix, nexthopAddr netip.Addr, sourc
 	m.mu.Unlock()
 	m.stats.OnChanged()
 
-	m.log.Info("RIB: added unicast route",
+	m.log.Info("added unicast route",
+		zap.Uint32("ifindex", ifindex),
 		zap.Stringer("prefix", prefix),
 		zap.Stringer("nexthop", nexthopAddr),
 	)

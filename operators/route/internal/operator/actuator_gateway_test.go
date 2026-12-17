@@ -43,9 +43,9 @@ func routeSnapshot(routes []rib.Route, devices map[string]string) op.RouteSnapsh
 		list.Routes = append(list.Routes, route)
 		dump[prefix.Bits()][prefix] = list
 	}
-	cache := map[netip.Addr]neigh.NeighbourEntry{}
+	cache := map[neigh.Key]neigh.NeighbourEntry{}
 	for address, device := range devices {
-		cache[netip.MustParseAddr(address).Unmap()] = neigh.NeighbourEntry{
+		cache[neigh.Key{Addr: netip.MustParseAddr(address).Unmap()}] = neigh.NeighbourEntry{
 			HardwareRoute: testHardwareRoute(address, device),
 		}
 	}
@@ -250,6 +250,8 @@ func Test_GatewayActuator_PreflightGatesWholeUpdate(t *testing.T) {
 func Test_GatewayActuator_StaticRequirements(t *testing.T) {
 	configured := []op.StaticRouteConfig{staticPath("10.10.0.0/24", "192.0.2.1")}
 	static := ribPath("10.10.0.0/24", "192.0.2.1", rib.RouteSourceStatic)
+	otherLink := static
+	otherLink.Ifindex = 2
 	lowerPriorityStatic := static
 	lowerPriorityStatic.Pref = 50
 	higherPriorityStatic := ribPath("10.10.0.0/24", "192.0.2.2", rib.RouteSourceStatic)
@@ -260,6 +262,7 @@ func Test_GatewayActuator_StaticRequirements(t *testing.T) {
 		configured []op.StaticRouteConfig
 		routes     []rib.Route
 		neighbours map[string]string
+		scoped     map[neigh.Key]neigh.NeighbourEntry
 		devices    []string
 		module     string
 		pathModule string
@@ -267,6 +270,38 @@ func Test_GatewayActuator_StaticRequirements(t *testing.T) {
 		expected   map[string][]neigh.HardwareRoute
 		expectBird bool
 	}{
+		{
+			name:       "same address on another link cannot satisfy configured scope",
+			configured: []op.StaticRouteConfig{{Prefix: "10.10.0.0/24", NexthopAddr: "192.0.2.1", Ifindex: 1}},
+			routes:     []rib.Route{otherLink},
+			scoped: map[neigh.Key]neigh.NeighbourEntry{
+				{Addr: static.NextHop, Ifindex: 2}: {HardwareRoute: testHardwareRoute("192.0.2.1", "eth0")},
+			},
+			missing:  []string{"10.10.0.0/24"},
+			expected: resolvedPath("10.10.0.0/24", "192.0.2.1", "eth0"),
+		},
+		{
+			name:       "unscoped seed and learned link make an unindexed path ambiguous",
+			configured: configured, routes: []rib.Route{static, fallback},
+			scoped: map[neigh.Key]neigh.NeighbourEntry{
+				{Addr: static.NextHop}:             {HardwareRoute: testHardwareRoute("192.0.2.1", "eth0")},
+				{Addr: static.NextHop, Ifindex: 2}: {HardwareRoute: testHardwareRoute("192.0.2.1", "eth1")},
+				{Addr: fallback.NextHop}:           {HardwareRoute: testHardwareRoute("192.0.2.254", "eth0")},
+			},
+			missing:  []string{"10.10.0.0/24"},
+			expected: resolvedPath("10.20.0.0/24", "192.0.2.254", "eth0"),
+		},
+		{
+			name:       "ambiguous static path cannot satisfy readiness even with only one allowed device",
+			configured: configured, routes: []rib.Route{static, fallback}, devices: []string{"eth0"},
+			scoped: map[neigh.Key]neigh.NeighbourEntry{
+				{Addr: static.NextHop, Ifindex: 1}: {HardwareRoute: testHardwareRoute("192.0.2.1", "eth0")},
+				{Addr: static.NextHop, Ifindex: 2}: {HardwareRoute: testHardwareRoute("192.0.2.1", "eth1")},
+				{Addr: fallback.NextHop}:           {HardwareRoute: testHardwareRoute("192.0.2.254", "eth0")},
+			},
+			missing:  []string{"10.10.0.0/24"},
+			expected: resolvedPath("10.20.0.0/24", "192.0.2.254", "eth0"),
+		},
 		{
 			name:       "expected BIRD forwarding publishes alongside resolved configured static paths",
 			configured: configured, routes: []rib.Route{static, fallback}, expectBird: true,
@@ -434,6 +469,9 @@ func Test_GatewayActuator_StaticRequirements(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, actuator.Close()) })
 			snapshot := routeSnapshot(tc.routes, tc.neighbours)
+			if tc.scoped != nil {
+				snapshot.Neighbours = rcucache.NewCache(tc.scoped).View()
+			}
 			pathModule := module
 			if tc.pathModule != "" {
 				pathModule = tc.pathModule

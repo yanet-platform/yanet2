@@ -32,7 +32,7 @@ type GatewayActuator struct {
 	functionActuator *operator.FunctionActuator
 	devices          neigh.DeviceScope
 	module           string
-	staticRoutes     map[netip.Prefix]map[netip.Addr]struct{}
+	staticRoutes     map[netip.Prefix]map[neigh.Key]struct{}
 	expectBird       bool
 	onFIBBuilt       func(module string, stats FIBBuildStats)
 	log              *zap.Logger
@@ -52,7 +52,7 @@ func NewGatewayActuator(
 	if opts.Function.Name.Unwrap() == "" {
 		return nil, fmt.Errorf("gateway actuator: function is required")
 	}
-	staticRoutes := map[netip.Prefix]map[netip.Addr]struct{}{}
+	staticRoutes := map[netip.Prefix]map[neigh.Key]struct{}{}
 	for _, route := range opts.StaticRoutes {
 		prefix, err := netip.ParsePrefix(route.Prefix)
 		if err != nil {
@@ -64,9 +64,9 @@ func NewGatewayActuator(
 		}
 		prefix = prefix.Masked()
 		if staticRoutes[prefix] == nil {
-			staticRoutes[prefix] = map[netip.Addr]struct{}{}
+			staticRoutes[prefix] = map[neigh.Key]struct{}{}
 		}
-		staticRoutes[prefix][nexthop.Unmap()] = struct{}{}
+		staticRoutes[prefix][neigh.Key{Addr: nexthop.Unmap(), Ifindex: route.Ifindex}] = struct{}{}
 	}
 
 	log := opts.Log.With(zap.String("gateway", cfg.Name))
@@ -148,8 +148,8 @@ func (m *GatewayActuator) Apply(ctx context.Context, snapshot RouteSnapshot) err
 			err = errors.Join(err, fmt.Errorf("gateway %q module %q has no route records", m.name, name))
 		case len(fib.Entries) == 0:
 			err = errors.Join(err, fmt.Errorf(
-				"gateway %q module %q has an empty local FIB: %d routes, %d unresolved nexthops, %d device-excluded routes",
-				m.name, name, stats.TotalRoutes, stats.NeighbourNotFound, stats.DeviceExcludedRoutes,
+				"gateway %q module %q has an empty local FIB: %d routes, %d unresolved nexthops, %d device-excluded routes, %d ambiguous nexthops",
+				m.name, name, stats.TotalRoutes, stats.NeighbourNotFound, stats.DeviceExcludedRoutes, stats.NeighbourAmbiguous,
 			))
 		case m.expectBird && stats.BirdRoutes == 0:
 			err = errors.Join(err, fmt.Errorf("gateway %q module %q has no BIRD route records", m.name, name))
@@ -182,6 +182,7 @@ func (m *GatewayActuator) validateStaticRoutes(snapshot RouteSnapshot) error {
 	}
 
 	dump := snapshot.RIBs[m.module]
+	resolver := neigh.NewResolver(snapshot.Neighbours)
 	var missing []string
 	for prefix, nexthops := range m.staticRoutes {
 		resolved := false
@@ -190,10 +191,10 @@ func (m *GatewayActuator) validateStaticRoutes(snapshot RouteSnapshot) error {
 				continue
 			}
 			nexthop := route.NextHop.Unmap()
-			if _, ok := nexthops[nexthop]; !ok {
+			if _, ok := nexthops[neigh.Key{Addr: nexthop, Ifindex: route.Ifindex}]; !ok {
 				continue
 			}
-			if entry, ok := snapshot.Neighbours.Lookup(nexthop); ok && m.devices.Allows(entry.HardwareRoute.Device) {
+			if entry, ok, _ := resolver.Resolve(nexthop, route.Ifindex); ok && m.devices.Allows(entry.HardwareRoute.Device) {
 				resolved = true
 				break
 			}

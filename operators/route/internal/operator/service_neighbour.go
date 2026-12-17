@@ -80,6 +80,7 @@ func (m *NeighbourService) List(
 			neighbours,
 			&operatorpb.NeighbourEntry{
 				NextHop:      commonpb.NewIPAddressFromAddr(entry.NextHop),
+				Ifindex:      entry.Ifindex,
 				LinkAddr:     commonpb.NewMACAddressEUI48(entry.HardwareRoute.DestinationMAC),
 				HardwareAddr: commonpb.NewMACAddressEUI48(entry.HardwareRoute.SourceMAC),
 				State:        operatorpb.NeighbourState(entry.State),
@@ -180,6 +181,7 @@ func (m *NeighbourService) UpdateNeighbours(
 
 		entries = append(entries, neigh.NeighbourEntry{
 			NextHop: addr,
+			Ifindex: e.GetIfindex(),
 			HardwareRoute: neigh.HardwareRoute{
 				SourceMAC:      e.GetHardwareAddr().EUI48(),
 				DestinationMAC: e.GetLinkAddr().EUI48(),
@@ -220,10 +222,29 @@ func (m *NeighbourService) RemoveNeighbours(
 		addrs = append(addrs, addr)
 	}
 
-	if err := m.neighTable.Remove(table, addrs); err != nil {
+	if len(addrs) != 0 && len(req.GetKeys()) != 0 {
+		return nil, status.Error(codes.InvalidArgument, "keys and next_hops are mutually exclusive")
+	}
+	keys := make([]neigh.Key, 0, len(req.GetKeys()))
+	for _, key := range req.GetKeys() {
+		address, err := key.GetNextHop().ToAddr()
+		if err != nil {
+			return nil, status.Errorf(codes.InvalidArgument, "invalid neighbour key: %v", err)
+		}
+		keys = append(keys, neigh.Key{Addr: address.Unmap(), Ifindex: key.GetIfindex()})
+	}
+	var err error
+	if len(keys) != 0 {
+		err = m.neighTable.RemoveKeys(table, keys)
+	} else {
+		err = m.neighTable.Remove(table, addrs)
+	}
+	if err != nil {
 		code := codes.Internal
 		if errors.Is(err, neigh.ErrSourceNotFound) {
 			code = codes.NotFound
+		} else if errors.Is(err, neigh.ErrAmbiguous) {
+			code = codes.FailedPrecondition
 		}
 		return nil, status.Errorf(code, "failed to remove neighbours: %v", err)
 	}

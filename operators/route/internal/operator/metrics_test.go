@@ -203,6 +203,7 @@ func Test_GatewayMetrics_FIBBuilt(t *testing.T) {
 		PrefixesAdded:        3,
 		FilteredRoutes:       5,
 		DeviceExcludedRoutes: 6,
+		NeighbourAmbiguous:   7,
 	})
 
 	metricList := metrics.Collect()
@@ -219,6 +220,7 @@ func Test_GatewayMetrics_FIBBuilt(t *testing.T) {
 		{name: "skipped prefixes are a gauge", metricName: "route_operator_fib_skipped_prefixes", value: 1},
 		{name: "lower-priority route records are a gauge", metricName: "route_operator_fib_filtered_routes", value: 5},
 		{name: "device-excluded route records are a gauge", metricName: "route_operator_fib_device_excluded_routes", value: 6},
+		{name: "ambiguous nexthops are a gauge", metricName: "route_operator_fib_ambiguous_nexthops", value: 7},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			metric := findMetric(metricList, tc.metricName, labels)
@@ -227,6 +229,10 @@ func Test_GatewayMetrics_FIBBuilt(t *testing.T) {
 			require.Equal(t, tc.value, metric.GetGauge())
 		})
 	}
+	gateway.OnFIBBuilt("route0", FIBBuildStats{})
+	metric := findMetric(metrics.Collect(), "route_operator_fib_ambiguous_nexthops", labels)
+	require.NotNil(t, metric)
+	require.Zero(t, metric.GetGauge())
 }
 
 // Test_GatewayMetrics_FIBClassificationIsolationAndReset verifies that each

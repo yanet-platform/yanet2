@@ -12,6 +12,81 @@ import (
 	"github.com/vishvananda/netlink"
 )
 
+// Test_NeighTable_ScopedPriority verifies that an override affects only its link
+// and that removing the scoped snapshot restores legacy fallback.
+func Test_NeighTable_ScopedPriority(t *testing.T) {
+	addr := netip.MustParseAddr("192.0.2.1")
+	mapped := netip.MustParseAddr("::ffff:192.0.2.1")
+	for _, order := range [][]uint32{{1, 2}, {2, 1}} {
+		table := NewNeighTable()
+		mustCreateSource(t, table, "kernel", 100, true)
+		mustCreateSource(t, table, "static", 10, true)
+		for _, index := range order {
+			require.NoError(t, table.Add("kernel", []NeighbourEntry{{NextHop: mapped, Ifindex: index}}))
+		}
+		require.NoError(t, table.Add("static", []NeighbourEntry{{NextHop: addr, Ifindex: 1}, {NextHop: addr}}))
+		resolver := NewResolver(table.View())
+		for index, source := range map[uint32]string{1: "static", 2: "kernel"} {
+			entry, found, ambiguous := resolver.Resolve(mapped, index)
+			require.True(t, found)
+			require.False(t, ambiguous)
+			require.Equal(t, source, entry.Source)
+			require.Equal(t, addr, entry.NextHop)
+		}
+		_, found, ambiguous := resolver.Resolve(addr, 3)
+		require.False(t, found)
+		require.False(t, ambiguous)
+		require.NoError(t, table.SwapSource("kernel", nil))
+		require.NoError(t, table.RemoveKeys("static", []Key{{Addr: mapped, Ifindex: 1}}))
+		entry, found, ambiguous := NewResolver(table.View()).Resolve(addr, 3)
+		require.True(t, found)
+		require.False(t, ambiguous)
+		require.Zero(t, entry.Ifindex)
+	}
+}
+
+// Test_NeighTable_SnapshotKeys verifies that rejected snapshots leave caller
+// values intact and a sole scoped entry cannot resolve a different link.
+func Test_NeighTable_SnapshotKeys(t *testing.T) {
+	table := NewNeighTable()
+	mustCreateSource(t, table, "publisher", 100, false)
+	require.Error(t, table.Add("publisher", []NeighbourEntry{{}}))
+	zoned := netip.MustParseAddr("fe80::2%eth0")
+	require.Error(t, table.Add("publisher", []NeighbourEntry{{NextHop: zoned, Ifindex: 101}}))
+	require.Error(t, table.SwapSource("publisher", map[Key]NeighbourEntry{
+		{Addr: zoned, Ifindex: 101}: {NextHop: zoned, Ifindex: 101},
+	}))
+	key := Key{Addr: netip.MustParseAddr("192.0.2.1"), Ifindex: 102}
+	entries := map[Key]NeighbourEntry{
+		key: {NextHop: netip.MustParseAddr("::ffff:192.0.2.1"), Ifindex: 102},
+		{}:  {},
+	}
+	require.Error(t, table.SwapSource("publisher", entries))
+	require.Zero(t, entries[key].Priority)
+	delete(entries, Key{})
+	require.NoError(t, table.SwapSource("publisher", entries))
+	require.Zero(t, entries[key].Priority)
+	previous, ok := table.SourceView("publisher")
+	require.True(t, ok)
+	delete(entries, key)
+	retained, ok := previous.Lookup(key)
+	require.True(t, ok)
+	require.Equal(t, uint32(100), retained.Priority)
+	resolver := NewResolver(table.View())
+	entry, found, _ := resolver.Resolve(key.Addr, 0)
+	require.True(t, found)
+	require.Equal(t, key.Addr, entry.NextHop)
+	_, found, ambiguous := resolver.Resolve(key.Addr, 101)
+	require.False(t, found)
+	require.False(t, ambiguous)
+	zonedMapped := netip.MustParseAddr("::ffff:192.0.2.1%eth1")
+	require.Error(t, table.Remove("publisher", []netip.Addr{zonedMapped}))
+	require.Error(t, table.RemoveKeys("publisher", []Key{key, {Addr: zonedMapped, Ifindex: 102}}))
+	require.Equal(t, 1, table.View().Len())
+	require.NoError(t, table.Remove("publisher", []netip.Addr{key.Addr}))
+	require.Zero(t, table.View().Len())
+}
+
 // observedContext delegates cancellation and reports its first error check.
 type observedContext struct {
 	context.Context
@@ -39,7 +114,7 @@ func Test_NeighTable_SwapSourceContext_CancelledWhileWaitingPreservesObservation
 	result := make(chan error, 1)
 	m.mu.Lock()
 	go func() {
-		result <- m.SwapSourceContext(observation, "publisher", map[netip.Addr]NeighbourEntry{})
+		result <- m.SwapSourceContext(observation, "publisher", map[Key]NeighbourEntry{})
 	}()
 	<-observation.Checked
 	cancel()
@@ -47,7 +122,7 @@ func Test_NeighTable_SwapSourceContext_CancelledWhileWaitingPreservesObservation
 	require.ErrorIs(t, <-result, context.Canceled)
 	view, ok := m.SourceView("publisher")
 	require.True(t, ok)
-	actual, ok := view.Lookup(entry.NextHop)
+	actual, ok := view.Lookup(Key{Addr: entry.NextHop})
 	require.True(t, ok, "cancelled replacement must retain the last accepted neighbour")
 	require.Equal(t, entry, actual)
 }
@@ -79,8 +154,8 @@ func TestNeighTableMergeLowestPriorityWins(t *testing.T) {
 	mustCreateSource(t, nt, "static", 10, true)
 
 	// Add an entry with priority 100 to kernel.
-	require.NoError(t, nt.SwapSource("kernel", map[netip.Addr]NeighbourEntry{
-		netip.MustParseAddr("10.0.0.1"): makeEntry("10.0.0.1", [6]byte{0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA}, 100),
+	require.NoError(t, nt.SwapSource("kernel", map[Key]NeighbourEntry{
+		{Addr: netip.MustParseAddr("10.0.0.1")}: makeEntry("10.0.0.1", [6]byte{0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA}, 100),
 	}))
 
 	// Add the same IP with priority 10 to static.
@@ -88,7 +163,7 @@ func TestNeighTableMergeLowestPriorityWins(t *testing.T) {
 
 	// Merged view should pick static (priority 10 < 100).
 	view := nt.View()
-	entry, ok := view.Lookup(netip.MustParseAddr("10.0.0.1"))
+	entry, ok := view.Lookup(Key{Addr: netip.MustParseAddr("10.0.0.1")})
 	require.True(t, ok)
 	require.Equal(t, uint32(10), entry.Priority)
 	require.Equal(t, "static", entry.Source)
@@ -101,12 +176,12 @@ func TestNeighTableMergeHigherPriorityLoses(t *testing.T) {
 	mustCreateSource(t, nt, "kernel", 50, true)
 
 	require.NoError(t, nt.Add("static", []NeighbourEntry{makeEntry("10.0.0.1", [6]byte{0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC}, 200)}))
-	require.NoError(t, nt.SwapSource("kernel", map[netip.Addr]NeighbourEntry{
-		netip.MustParseAddr("10.0.0.1"): makeEntry("10.0.0.1", [6]byte{0xDD, 0xDD, 0xDD, 0xDD, 0xDD, 0xDD}, 50),
+	require.NoError(t, nt.SwapSource("kernel", map[Key]NeighbourEntry{
+		{Addr: netip.MustParseAddr("10.0.0.1")}: makeEntry("10.0.0.1", [6]byte{0xDD, 0xDD, 0xDD, 0xDD, 0xDD, 0xDD}, 50),
 	}))
 
 	view := nt.View()
-	entry, ok := view.Lookup(netip.MustParseAddr("10.0.0.1"))
+	entry, ok := view.Lookup(Key{Addr: netip.MustParseAddr("10.0.0.1")})
 	require.True(t, ok)
 	require.Equal(t, uint32(50), entry.Priority)
 	require.Equal(t, "kernel", entry.Source)
@@ -121,7 +196,7 @@ func TestNeighTableDefaultPriority(t *testing.T) {
 	require.NoError(t, nt.Add("static", []NeighbourEntry{entry}))
 
 	view := nt.View()
-	e, ok := view.Lookup(netip.MustParseAddr("10.0.0.1"))
+	e, ok := view.Lookup(Key{Addr: netip.MustParseAddr("10.0.0.1")})
 	require.True(t, ok)
 	require.Equal(t, uint32(42), e.Priority)
 }
@@ -133,13 +208,13 @@ func TestNeighTableRemoveEntry(t *testing.T) {
 	require.NoError(t, nt.Add("static", []NeighbourEntry{makeEntry("10.0.0.1", [6]byte{0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA}, 10)}))
 
 	view := nt.View()
-	_, ok := view.Lookup(netip.MustParseAddr("10.0.0.1"))
+	_, ok := view.Lookup(Key{Addr: netip.MustParseAddr("10.0.0.1")})
 	require.True(t, ok)
 
 	require.NoError(t, nt.Remove("static", []netip.Addr{netip.MustParseAddr("10.0.0.1")}))
 
 	view = nt.View()
-	_, ok = view.Lookup(netip.MustParseAddr("10.0.0.1"))
+	_, ok = view.Lookup(Key{Addr: netip.MustParseAddr("10.0.0.1")})
 	require.False(t, ok)
 }
 
@@ -150,15 +225,15 @@ func TestNeighTableRemoveEntryFallsBack(t *testing.T) {
 
 	// Both sources have the same IP.
 	require.NoError(t, nt.Add("static", []NeighbourEntry{makeEntry("10.0.0.1", [6]byte{0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA}, 10)}))
-	require.NoError(t, nt.SwapSource("kernel", map[netip.Addr]NeighbourEntry{
-		netip.MustParseAddr("10.0.0.1"): makeEntry("10.0.0.1", [6]byte{0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB}, 100),
+	require.NoError(t, nt.SwapSource("kernel", map[Key]NeighbourEntry{
+		{Addr: netip.MustParseAddr("10.0.0.1")}: makeEntry("10.0.0.1", [6]byte{0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB}, 100),
 	}))
 
 	// Remove from static -> kernel should take over.
 	require.NoError(t, nt.Remove("static", []netip.Addr{netip.MustParseAddr("10.0.0.1")}))
 
 	view := nt.View()
-	entry, ok := view.Lookup(netip.MustParseAddr("10.0.0.1"))
+	entry, ok := view.Lookup(Key{Addr: netip.MustParseAddr("10.0.0.1")})
 	require.True(t, ok)
 	require.Equal(t, "kernel", entry.Source)
 	require.Equal(t, uint32(100), entry.Priority)
@@ -170,22 +245,22 @@ func TestNeighTableSourceView(t *testing.T) {
 	mustCreateSource(t, nt, "static", 10, true)
 
 	require.NoError(t, nt.Add("static", []NeighbourEntry{makeEntry("10.0.0.1", [6]byte{0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA}, 10)}))
-	require.NoError(t, nt.SwapSource("kernel", map[netip.Addr]NeighbourEntry{
-		netip.MustParseAddr("10.0.0.2"): makeEntry("10.0.0.2", [6]byte{0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB}, 100),
+	require.NoError(t, nt.SwapSource("kernel", map[Key]NeighbourEntry{
+		{Addr: netip.MustParseAddr("10.0.0.2")}: makeEntry("10.0.0.2", [6]byte{0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB}, 100),
 	}))
 
 	// Source view for static should only contain 10.0.0.1.
 	sv, ok := nt.SourceView("static")
 	require.True(t, ok)
 	require.Equal(t, 1, sv.Len())
-	_, ok = sv.Lookup(netip.MustParseAddr("10.0.0.1"))
+	_, ok = sv.Lookup(Key{Addr: netip.MustParseAddr("10.0.0.1")})
 	require.True(t, ok)
 
 	// Source view for kernel should only contain 10.0.0.2.
 	sv, ok = nt.SourceView("kernel")
 	require.True(t, ok)
 	require.Equal(t, 1, sv.Len())
-	_, ok = sv.Lookup(netip.MustParseAddr("10.0.0.2"))
+	_, ok = sv.Lookup(Key{Addr: netip.MustParseAddr("10.0.0.2")})
 	require.True(t, ok)
 
 	// Non-existent source returns false.
@@ -230,7 +305,7 @@ func Test_NeighTable_SourceView_KeepsSnapshotAcrossChanges(t *testing.T) {
 
 			require.NoError(t, tc.change(nt))
 
-			require.Equal(t, map[netip.Addr]NeighbourEntry{kept.NextHop: kept}, maps.Collect(view.Iter()))
+			require.Equal(t, map[Key]NeighbourEntry{{Addr: kept.NextHop}: kept}, maps.Collect(view.Iter()))
 		})
 	}
 }
@@ -292,13 +367,13 @@ func TestNeighTableDeleteSourceRemovesEntries(t *testing.T) {
 	require.NoError(t, nt.Add("custom", []NeighbourEntry{makeEntry("10.0.0.1", [6]byte{0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA}, 10)}))
 
 	view := nt.View()
-	_, ok := view.Lookup(netip.MustParseAddr("10.0.0.1"))
+	_, ok := view.Lookup(Key{Addr: netip.MustParseAddr("10.0.0.1")})
 	require.True(t, ok)
 
 	require.NoError(t, nt.DeleteSource("custom"))
 
 	view = nt.View()
-	_, ok = view.Lookup(netip.MustParseAddr("10.0.0.1"))
+	_, ok = view.Lookup(Key{Addr: netip.MustParseAddr("10.0.0.1")})
 	require.False(t, ok)
 }
 
@@ -311,7 +386,7 @@ func TestNeighTableAddToNonExistentSource(t *testing.T) {
 func TestNeighTableSwapSourceNonExistent(t *testing.T) {
 	nt := NewNeighTable()
 
-	require.Error(t, nt.SwapSource("nonexistent", map[netip.Addr]NeighbourEntry{}))
+	require.Error(t, nt.SwapSource("nonexistent", map[Key]NeighbourEntry{}))
 }
 
 func TestNeighTableBatchAdd(t *testing.T) {
@@ -347,7 +422,7 @@ func TestNeighTableBatchRemove(t *testing.T) {
 	view := nt.View()
 	require.Equal(t, 1, view.Len())
 
-	_, ok := view.Lookup(netip.MustParseAddr("10.0.0.2"))
+	_, ok := view.Lookup(Key{Addr: netip.MustParseAddr("10.0.0.2")})
 	require.True(t, ok)
 }
 
@@ -357,9 +432,9 @@ func TestNeighTableListSources(t *testing.T) {
 	mustCreateSource(t, nt, "static", 10, true)
 
 	require.NoError(t, nt.Add("static", []NeighbourEntry{makeEntry("10.0.0.1", [6]byte{0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA}, 10)}))
-	require.NoError(t, nt.SwapSource("kernel", map[netip.Addr]NeighbourEntry{
-		netip.MustParseAddr("10.0.0.2"): makeEntry("10.0.0.2", [6]byte{0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB}, 100),
-		netip.MustParseAddr("10.0.0.3"): makeEntry("10.0.0.3", [6]byte{0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC}, 100),
+	require.NoError(t, nt.SwapSource("kernel", map[Key]NeighbourEntry{
+		{Addr: netip.MustParseAddr("10.0.0.2")}: makeEntry("10.0.0.2", [6]byte{0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB}, 100),
+		{Addr: netip.MustParseAddr("10.0.0.3")}: makeEntry("10.0.0.3", [6]byte{0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC}, 100),
 	}))
 
 	sources := nt.ListSources()
@@ -394,8 +469,8 @@ func Test_NeighTable_OnChanged_FiresOnlyOnHardwareRouteChange(t *testing.T) {
 	// seedKernel fills the kernel source with one reachable nexthop.
 	seedKernel := func(t *testing.T, nt *NeighTable) {
 		t.Helper()
-		require.NoError(t, nt.SwapSource("kernel", map[netip.Addr]NeighbourEntry{
-			nexthop: kernelEntry(macA, NeighbourState(netlink.NUD_REACHABLE)),
+		require.NoError(t, nt.SwapSource("kernel", map[Key]NeighbourEntry{
+			{Addr: nexthop}: kernelEntry(macA, NeighbourState(netlink.NUD_REACHABLE)),
 		}))
 	}
 	// seedStaticOverKernel shadows the kernel nexthop with a static one.
@@ -421,6 +496,22 @@ func Test_NeighTable_OnChanged_FiresOnlyOnHardwareRouteChange(t *testing.T) {
 			wantFired: true,
 		},
 		{
+			name: "same hardware route moves to another interface",
+			setup: func(t *testing.T, nt *NeighTable) {
+				entry := kernelEntry(macA, NeighbourState(netlink.NUD_REACHABLE))
+				entry.Ifindex = 101
+				require.NoError(t, nt.Add("kernel", []NeighbourEntry{entry}))
+			},
+			mutate: func(nt *NeighTable) error {
+				entry := kernelEntry(macA, NeighbourState(netlink.NUD_REACHABLE))
+				entry.Ifindex = 102
+				return nt.SwapSource("kernel", map[Key]NeighbourEntry{
+					{Addr: nexthop, Ifindex: 102}: entry,
+				})
+			},
+			wantFired: true,
+		},
+		{
 			name:  "same entry added again",
 			setup: seedKernel,
 			mutate: func(nt *NeighTable) error {
@@ -432,8 +523,8 @@ func Test_NeighTable_OnChanged_FiresOnlyOnHardwareRouteChange(t *testing.T) {
 			name:  "state-only refresh",
 			setup: seedKernel,
 			mutate: func(nt *NeighTable) error {
-				return nt.SwapSource("kernel", map[netip.Addr]NeighbourEntry{
-					nexthop: kernelEntry(macA, NeighbourState(netlink.NUD_STALE)),
+				return nt.SwapSource("kernel", map[Key]NeighbourEntry{
+					{Addr: nexthop}: kernelEntry(macA, NeighbourState(netlink.NUD_STALE)),
 				})
 			},
 			wantFired: false,
@@ -442,8 +533,8 @@ func Test_NeighTable_OnChanged_FiresOnlyOnHardwareRouteChange(t *testing.T) {
 			name:  "destination mac changes",
 			setup: seedKernel,
 			mutate: func(nt *NeighTable) error {
-				return nt.SwapSource("kernel", map[netip.Addr]NeighbourEntry{
-					nexthop: kernelEntry(macB, NeighbourState(netlink.NUD_REACHABLE)),
+				return nt.SwapSource("kernel", map[Key]NeighbourEntry{
+					{Addr: nexthop}: kernelEntry(macB, NeighbourState(netlink.NUD_REACHABLE)),
 				})
 			},
 			wantFired: true,
@@ -478,7 +569,7 @@ func Test_NeighTable_OnChanged_FiresOnlyOnHardwareRouteChange(t *testing.T) {
 			name:  "shadowed source changes",
 			setup: seedStaticOverKernel,
 			mutate: func(nt *NeighTable) error {
-				return nt.SwapSource("kernel", map[netip.Addr]NeighbourEntry{})
+				return nt.SwapSource("kernel", map[Key]NeighbourEntry{})
 			},
 			wantFired: false,
 		},
