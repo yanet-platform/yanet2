@@ -93,7 +93,8 @@ for release_set in "${release_sets[@]}"; do
         [[ ! -e $destination ]] || fail "artifact filename collision: $(basename "$artifact")"
         cp -- "$artifact" "$destination"
     done < <(
-        find "$artifact_dir/$release_set" -type f \( -name '*.changes' -o -name '*.deb' -o -name '*.ddeb' \) -print0 |
+        # Older tags still ship separate symbols. Only packages go to the release.
+        find "$artifact_dir/$release_set" -type f \( -name '*.deb' -o -name '*.ddeb' \) -print0 |
             sort -z
     )
 done

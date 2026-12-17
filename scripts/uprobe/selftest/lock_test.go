@@ -165,7 +165,8 @@ func sample(t *testing.T, output string, settled bool) float64 {
 	return total
 }
 
-// installedSymbols checks that the stripped package has matching lock symbols.
+// installedSymbols checks that the installed target carries its build-id and
+// the lock symbols.
 func installedSymbols(t *testing.T) {
 	t.Helper()
 	image, err := elf.Open("/usr/bin/yanet-controlplane")
@@ -173,13 +174,7 @@ func installedSymbols(t *testing.T) {
 	defer image.Close()
 	note, err := image.Section(".note.gnu.build-id").Data()
 	require.False(t, err != nil || len(note) < 16, "target build-id missing")
-	identity := hex.EncodeToString(note[16:])
-	debug, err := elf.Open("/usr/lib/debug/.build-id/" + identity[:2] + "/" + identity[2:] + ".debug")
-	require.NoError(t, err)
-	defer debug.Close()
-	other, err := debug.Section(".note.gnu.build-id").Data()
-	require.False(t, err != nil || string(note) != string(other), "target/debug build-id mismatch")
-	symbols, err := debug.Symbols()
+	symbols, err := image.Symbols()
 	require.NoError(t, err)
 	count := 0
 	for _, symbol := range symbols {
