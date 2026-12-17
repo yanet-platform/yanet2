@@ -1,5 +1,12 @@
 #!/bin/bash
 set -euxo pipefail
+
+# Local container builds reuse the host's output directory across versions.
+if compgen -G 'outdeb/*' >/dev/null; then
+    echo 'Move previous artifacts out of outdeb before building' >&2
+    exit 1
+fi
+
 env
 
 # Resolve the debian package version from git.
@@ -89,5 +96,8 @@ fi
 echo y | debuild --preserve-envvar=PATH --preserve-envvar=DEB_BUILD_PROFILES "${debuild_args[@]}" 2>&1 | tee build.log
 
 mkdir -p outdeb
-dcmd cp ../*.changes outdeb/
-./scripts/verify-deb-artifacts.sh outdeb
+dcmd cp "../yanet2_${PKG_VERSION#*:}_$(dpkg --print-architecture).changes" outdeb/
+if compgen -G 'outdeb/*.ddeb' >/dev/null || compgen -G 'outdeb/*-dbgsym_*.deb' >/dev/null; then
+    echo 'Unexpected separate debug package' >&2
+    exit 1
+fi
