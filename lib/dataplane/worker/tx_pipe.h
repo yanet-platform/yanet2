@@ -101,6 +101,18 @@ worker_tx_pipe_push_bulk(
 size_t
 worker_tx_pipe_reclaim(struct worker_tx_pipe *tx_pipe);
 
+struct worker_tx_reclaim_batch {
+	struct rte_mbuf *mbufs[WORKER_TX_BATCH_SIZE];
+	unsigned count;
+};
+
+// Returns the number of packet heads collected from this pipe. The caller
+// starts the batch count at zero and frees the tail after the last pipe.
+size_t
+worker_tx_pipe_collect(
+	struct worker_tx_pipe *tx_pipe, struct worker_tx_reclaim_batch *batch
+);
+
 // True while a pipe holds no mbuf for its consumer yet still has a slot to
 // free. Asked right after a reclaim of the pipe.
 //

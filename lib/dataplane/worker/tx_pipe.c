@@ -224,8 +224,12 @@ worker_pending_mbuf_ready(struct rte_mbuf *mbuf, uint64_t ref_cnt) {
 	return true;
 }
 
-size_t
-worker_tx_pipe_reclaim(struct worker_tx_pipe *tx_pipe) {
+static inline __attribute__((always_inline)) size_t
+worker_tx_pipe_do_reclaim(
+	struct worker_tx_pipe *tx_pipe,
+	struct worker_tx_reclaim_batch *batch,
+	unsigned count
+) {
 	// Reclaim consumed pipe slots (producer free phase).
 	//
 	// A read run that wraps the ring takes a second round trip to free
@@ -251,12 +255,35 @@ worker_tx_pipe_reclaim(struct worker_tx_pipe *tx_pipe) {
 			break;
 		}
 
-		rte_pktmbuf_free(pending->mbuf);
+		if (batch == NULL) {
+			rte_pktmbuf_free(pending->mbuf);
+		} else {
+			batch->mbufs[count++] = pending->mbuf;
+			if (count == WORKER_TX_BATCH_SIZE) {
+				rte_pktmbuf_free_bulk(batch->mbufs, count);
+				count = 0;
+			}
+		}
 		++tx_pipe->pending_start;
 		++released;
 	}
+	if (batch != NULL) {
+		batch->count = count;
+	}
 
 	return released;
+}
+
+size_t
+worker_tx_pipe_reclaim(struct worker_tx_pipe *tx_pipe) {
+	return worker_tx_pipe_do_reclaim(tx_pipe, NULL, 0);
+}
+
+size_t
+worker_tx_pipe_collect(
+	struct worker_tx_pipe *tx_pipe, struct worker_tx_reclaim_batch *batch
+) {
+	return worker_tx_pipe_do_reclaim(tx_pipe, batch, batch->count);
 }
 
 struct worker_tx_pipe_drain_ctx {

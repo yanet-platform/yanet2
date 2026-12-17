@@ -377,6 +377,9 @@ run_reclaim_counts_across_the_pipes_test(struct dataplane_ut_tx_stage *stage) {
 	assert(dataplane_ut_tx_stage_outstanding(stage) == second);
 	assert(dataplane_ut_tx_stage_pool_outstanding(stage) == second);
 
+	// Cross the batch boundary with completions from both pipes.
+	push_first_pipe(stage, WORKER_TX_BATCH_SIZE - 1);
+	dataplane_ut_tx_stage_receive(stage, 0, 0, true);
 	dataplane_ut_tx_stage_receive(stage, 0, 1, true);
 	dataplane_ut_tx_stage_reclaim(stage);
 	assert(dataplane_ut_tx_stage_outstanding(stage) == 0);
