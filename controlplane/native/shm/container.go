@@ -41,7 +41,24 @@ type PerWorkerSlice[T any] struct {
 	Len     uint64
 }
 
-// PerWorkerChunks is the Go view of Rust's PerWorker<Chunks<T>>.
+// Chunks is Len values of T in blocks of their own, the SDK's Chunks<T>
+// descriptor that a component's record keeps for its ChunksMut field. Each
+// block holds ChunkLen values except for a possibly shorter last one.
+//
+// Table points at one relative offset per block, each the distance from its
+// own entry to the block, as a Ptr stores it. A null table holds no values.
+// A non-null table needs a positive ChunkLen and one entry for each of the
+// ceil(Len/ChunkLen) blocks.
+// T is the type of the values, which the table does not hold.
+type Chunks[T any] struct {
+	Table    Ptr[int64]
+	Len      uint64
+	ChunkLen uint64
+}
+
+// PerWorkerChunks is the Go view of the per-worker chunk table of earlier
+// Rust SDKs, whose PerWorker<Chunks<T>> kept every worker's chunks in one
+// table. The current SDK's PerWorker<Chunks<T>> is a PerWorker of Chunks.
 // Each block holds ChunkLen elements except for a possibly shorter last one.
 //
 // Each worker has one row of offsets, each relative to its own table entry.

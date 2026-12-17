@@ -3,18 +3,20 @@
 #![allow(dead_code)]
 
 pub mod dp {
-    #[cfg(any(stale_slot, stale_region))]
     pub mod fields {
+        #[cfg(any(stale_slot, stale_region))]
         use core::marker::PhantomData;
 
         use yanet_shm::rel::RelPtr;
 
+        #[cfg(any(stale_slot, stale_region))]
         #[repr(C)]
         pub struct PerWorker<T> {
             slots: RelPtr<T>,
             workers: u64,
         }
 
+        #[cfg(any(stale_slot, stale_region))]
         #[repr(C)]
         pub struct PerWorkerSlice<T> {
             regions: RelPtr<isize>,
@@ -22,19 +24,40 @@ pub mod dp {
             len: u64,
             _element: PhantomData<fn() -> T>,
         }
+
+        /// The slice descriptor of a component's record.
+        #[repr(C)]
+        pub struct Slice<T> {
+            ptr: RelPtr<T>,
+            len: u64,
+        }
     }
 
-    #[cfg(stale_chunks)]
     pub mod chunks {
         use core::marker::PhantomData;
 
+        use yanet_shm::rel::RelPtr;
+
+        #[cfg(stale_chunks)]
         #[repr(C)]
         pub struct PerWorkerChunks<T> {
-            table: yanet_shm::rel::RelPtr<isize>,
+            table: RelPtr<isize>,
             workers: u64,
             len: u64,
             chunk_len: u64,
             _element: PhantomData<fn() -> T>,
+        }
+
+        /// The chunks descriptor of a component's record.
+        #[repr(C)]
+        pub struct Chunks<T> {
+            table: RelPtr<isize>,
+            #[cfg(not(reordered_chunks))]
+            len: u64,
+            chunk_len: u64,
+            #[cfg(reordered_chunks)]
+            len: u64,
+            _element: PhantomData<T>,
         }
     }
 
@@ -133,6 +156,16 @@ pub struct Record {
     flow: [u32; 3],
 }
 
+/// A component's record, as `derive(Storage)` generates it: a borrowed
+/// value, the descriptors of borrowed chunks and a slice, and a copied value.
+#[repr(C)]
+pub struct PoolStorage<T> {
+    used: u64,
+    entries: dp::chunks::Chunks<T>,
+    tail: dp::fields::Slice<T>,
+    limit: u32,
+}
+
 use dp::worker::{Chunks, PerWorker};
 
 #[repr(C)]
@@ -141,6 +174,9 @@ pub struct Workers {
     fixed: PerWorker<[u64; 8]>,
     buckets: PerWorker<[Bucket]>,
     records: PerWorker<Chunks<Record>>,
+    chunked: PerWorker<dp::chunks::Chunks<Record>>,
+    pools: PerWorker<PoolStorage<Record>>,
+    pool: PoolStorage<u64>,
     nested: Counters,
     slot: Group<PerWorker<u64>>,
     region: Group<PerWorker<[u64]>>,
