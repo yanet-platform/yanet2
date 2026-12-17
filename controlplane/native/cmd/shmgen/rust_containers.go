@@ -38,6 +38,7 @@ const (
 	oldBoxPath   = "yanet_shm::rel::ShmBox"
 	oldSlicePath = "yanet_shm::rel::ShmSlice"
 	workerPath   = "yanet_sys::dp::worker::"
+	recordPath   = "yanet_sys::dp::"
 )
 
 // sdkContainers holds the SDK containers by their paths without generic
@@ -54,6 +55,12 @@ var sdkContainers = map[string]sdkContainer{
 	workerPath + "ChunkTable": {
 		"PerWorkerChunks",
 		[]namedContainerField{{"table", offsetPointer}, {"workers", count}, {"len", count}, {"chunk_len", count}},
+	},
+	// The descriptors a component's record keeps for what its fields borrow.
+	// A record's slice has the words of an owned one.
+	recordPath + "fields::Slice": {"Slice", []namedContainerField{{"ptr", elementPointer}, {"len", count}}},
+	recordPath + "chunks::Chunks": {
+		"Chunks", []namedContainerField{{"table", offsetPointer}, {"len", count}, {"chunk_len", count}},
 	},
 }
 

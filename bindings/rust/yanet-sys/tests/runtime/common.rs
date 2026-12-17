@@ -74,16 +74,15 @@ const GEN_ECTX_COUNT: usize = 3 * size_of::<u64>();
 /// right after the count.
 const GEN_ECTXS: usize = GEN_ECTX_COUNT + size_of::<u64>();
 
-/// Lays out a generation of a context per worker up to the given one, as C
-/// builds one, and returns the given worker's context, so the dataplane
+/// Lays out a generation of a context per worker, as C builds one, and
+/// returns each worker's context, at the worker's index, so the dataplane
 /// shim's lookup finds that worker for a module context of it.
 ///
 /// Every reference is a self-relative offset, as C stores it; a generation
 /// context names its generation from its first word, and the table holds an
 /// entry per worker, at the worker's index.
-fn lay_out_generation(arena: &'static BlockArena, worker: u64) -> usize {
+fn lay_out_generation(arena: &'static BlockArena, count: u64) -> Vec<usize> {
     let alloc = |size: usize| arena.alloc(size).as_ptr().addr();
-    let count = worker + 1;
     let header = alloc(GEN_ECTXS + size_of::<isize>());
     let table = alloc(count as usize * size_of::<isize>());
     let contexts: Vec<usize> = (0..count)
@@ -103,7 +102,7 @@ fn lay_out_generation(arena: &'static BlockArena, worker: u64) -> usize {
             table as isize - (header + GEN_ECTXS) as isize,
         );
     }
-    contexts[worker as usize]
+    contexts
 }
 
 /// The address a self-relative offset at the given address names, null for
@@ -147,6 +146,8 @@ pub struct Ectx<M> {
     /// Address of the execution context, which the entries take as the root
     /// of the mapping.
     ectx: usize,
+    /// Address of the configuration the context commits.
+    cp_module: usize,
     worker: bindings::dp_worker,
     /// The handler the module's descriptor registers.
     handler: bindings::module_handler,
@@ -189,13 +190,13 @@ impl<M: Module> Ectx<M> {
         setup: impl FnOnce(&'static BlockArena, usize, &mut bindings::module_ectx),
     ) -> Self {
         // SAFETY: the caller's contract is the one of the layout.
-        let (ectx, cp_module) = unsafe { Self::lay_out(worker, config, setup) };
+        let ectx = unsafe { Self::lay_out(worker, config, setup) };
         let root = ectx.arena.root();
         let (_, commit) = module_hooks::<M>();
         let commit = commit.expect("a module registers its commit hook");
         // SAFETY: the context lies in the arena, whose root it is, and its
         // configuration is a published one of the module (caller contract).
-        unsafe { commit(root.ptr(ectx.ectx), root.ptr(cp_module)) };
+        unsafe { commit(root.ptr(ectx.ectx), root.ptr(ectx.cp_module)) };
         ectx
     }
 
@@ -212,15 +213,75 @@ impl<M: Module> Ectx<M> {
         setup: impl FnOnce(&'static BlockArena, usize, &mut bindings::module_ectx),
     ) -> Result<Self, ClaimOverlap> {
         // SAFETY: the caller's contract is the one of the layout.
-        let (ectx, cp_module) = unsafe { Self::lay_out(worker, config, setup) };
-        let root = ectx.arena.root();
+        let ectx = unsafe { Self::lay_out(worker, config, setup) };
         // SAFETY: as for the hook in `on_worker`.
-        unsafe { try_commit_module::<M>(root.ptr(ectx.ectx), root.ptr(cp_module)) }?;
+        unsafe { ectx.try_commit() }?;
         Ok(ectx)
     }
 
-    /// The context of a module, not yet committed, and its configuration's
-    /// address, laid out as [`Self::on_worker`] describes.
+    /// Contexts of a module, one per worker of a generation of the given
+    /// number, over one configuration in one arena, each committed by the
+    /// commit the module's hook runs, which returns its refusal of a prepared
+    /// value instead of aborting. `setup` writes the configuration's body, at
+    /// the address it is given, and the blocks it points to, before the first
+    /// commit.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::on_worker`], for every worker of the generation, with
+    /// contexts of no counters, devices or links.
+    pub unsafe fn try_on_workers(
+        count: u64,
+        config: &[u64],
+        setup: impl FnOnce(&'static BlockArena, usize),
+    ) -> Result<Vec<Self>, ClaimOverlap> {
+        let arena = BlockArena::new();
+        // SAFETY: the caller's contract is the one of the configuration.
+        let cp_module = unsafe { lay_out_config::<M>(arena, config) };
+        setup(arena, cp_module + ModuleConfig::<M::Config>::BODY_OFFSET);
+        let generation = lay_out_generation(arena, count);
+        (0..count)
+            .map(|worker| {
+                let context = bindings::module_ectx {
+                    abs_cp_module: arena.root().ptr(cp_module),
+                    ..Default::default()
+                };
+                // SAFETY: a context of the configuration, of no counters,
+                // devices or links (caller contract).
+                let ectx =
+                    unsafe { Self::lay_out_context(arena, cp_module, generation[worker as usize], worker, context) };
+                // SAFETY: as for the hook in `on_worker`.
+                unsafe { ectx.try_commit() }?;
+                Ok(ectx)
+            })
+            .collect()
+    }
+
+    /// The context of the same worker and configuration in a generation that
+    /// follows this context's, laid out in the same arena and not yet
+    /// committed. It keeps this context's counters, devices and links and has
+    /// a prepared buffer of its own.
+    pub fn next_generation(&self) -> Pending<M> {
+        let generation = lay_out_generation(self.arena, self.worker.idx + 1);
+        // SAFETY: the context lies in the arena, committed, and written by
+        // nothing while the copy is read.
+        let context = unsafe { self.arena.root().ptr::<bindings::module_ectx>(self.ectx).read() };
+        // SAFETY: the configuration is this context's, committed for the
+        // worker, and the copy keeps what its commit relied on.
+        let ectx = unsafe {
+            Self::lay_out_context(
+                self.arena,
+                self.cp_module,
+                generation[self.worker.idx as usize],
+                self.worker.idx,
+                context,
+            )
+        };
+        Pending { ectx }
+    }
+
+    /// The context of a module, not yet committed, laid out as
+    /// [`Self::on_worker`] describes.
     ///
     /// # Safety
     ///
@@ -229,48 +290,65 @@ impl<M: Module> Ectx<M> {
         worker: u64,
         config: &[u64],
         setup: impl FnOnce(&'static BlockArena, usize, &mut bindings::module_ectx),
-    ) -> (Self, usize) {
-        const {
-            assert!(
-                align_of::<ModuleConfig<M::Config>>() <= 64,
-                "the configuration is aligned beyond a block of the arena"
-            )
-        };
-        let (handler, _) = module_hooks::<M>();
-        assert!(
-            size_of_val(config) <= size_of::<M::Config>(),
-            "the words exceed the body"
-        );
+    ) -> Self {
         let arena = BlockArena::new();
-        let root = arena.root();
-        let alloc = |size: usize| arena.alloc(size).as_ptr().addr();
-        let cp_module = alloc(size_of::<ModuleConfig<M::Config>>());
-        // SAFETY: inside the configuration block just allocated, whose body
-        // holds the words (size checked above).
-        unsafe {
-            root.ptr::<u64>(cp_module + ModuleConfig::<M::Config>::BODY_OFFSET)
-                .copy_from_nonoverlapping(config.as_ptr(), config.len())
-        };
+        // SAFETY: the caller's contract is the one of the configuration.
+        let cp_module = unsafe { lay_out_config::<M>(arena, config) };
         let mut context = bindings::module_ectx {
-            abs_cp_module: root.ptr(cp_module),
-            abs_config_gen_ectx: root.ptr(lay_out_generation(arena, worker)),
+            abs_cp_module: arena.root().ptr(cp_module),
             ..Default::default()
         };
+        setup(arena, cp_module + ModuleConfig::<M::Config>::BODY_OFFSET, &mut context);
+        let generation = lay_out_generation(arena, worker + 1);
+        // SAFETY: the caller's contract is the one of the context.
+        unsafe { Self::lay_out_context(arena, cp_module, generation[worker as usize], worker, context) }
+    }
+
+    /// The given context of the worker of a generation, with a prepared
+    /// buffer of its own, written to a block of the arena.
+    ///
+    /// # Safety
+    ///
+    /// The context names the configuration at the address, laid out for the
+    /// module, and the generation context is the worker's.
+    unsafe fn lay_out_context(
+        arena: &'static BlockArena,
+        cp_module: usize,
+        generation: usize,
+        worker: u64,
+        mut context: bindings::module_ectx,
+    ) -> Self {
+        let (handler, ..) = module_hooks::<M>();
+        let root = arena.root();
+        let alloc = |size: usize| arena.alloc(size).as_ptr().addr();
+        context.abs_config_gen_ectx = root.ptr(generation);
         if size_of::<M::Prepared<'static>>() != 0 {
             context.abs_module_prepared = root.ptr(alloc(size_of::<M::Prepared<'static>>()));
         }
-        setup(arena, cp_module + ModuleConfig::<M::Config>::BODY_OFFSET, &mut context);
         let ectx = alloc(size_of::<bindings::module_ectx>());
         // SAFETY: the context block was just allocated.
         unsafe { write(arena, ectx, context) };
-        let ectx = Self {
+        Self {
             arena,
             ectx,
+            cp_module,
             worker: bindings::dp_worker { idx: worker, ..Default::default() },
             handler,
             _module: PhantomData,
-        };
-        (ectx, cp_module)
+        }
+    }
+
+    /// Runs the commit the module's hook runs over the context, returning its
+    /// refusal of the prepared value instead of aborting.
+    ///
+    /// # Safety
+    ///
+    /// As for the hook in [`Self::on_worker`].
+    unsafe fn try_commit(&self) -> Result<(), ClaimOverlap> {
+        let root = self.arena.root();
+        // SAFETY: the context lies in the arena, whose root it is, and its
+        // configuration is a published one of the module (caller contract).
+        unsafe { try_commit_module::<M>(root.ptr(self.ectx), root.ptr(self.cp_module)) }
     }
 
     /// The prepared value the commit entry wrote into the context's buffer.
@@ -311,6 +389,63 @@ impl<M: Module> Ectx<M> {
         // SAFETY: the context lies in the arena, whose root it is, committed
         // at construction; the worker, front and packets are live and ours.
         unsafe { handler(&raw mut self.worker, self.arena.root().ptr(self.ectx), &raw mut front) };
+    }
+}
+
+/// Lays out a configuration block of a module whose body starts with the
+/// words, and returns its address.
+///
+/// # Safety
+///
+/// The words, laid out from the start of the configuration body, must form a
+/// valid `M::Config` once the caller has written what they leave to it, with
+/// zeros valid for the rest of it.
+unsafe fn lay_out_config<M>(arena: &'static BlockArena, config: &[u64]) -> usize
+where
+    M: Module,
+{
+    const {
+        assert!(
+            align_of::<ModuleConfig<M::Config>>() <= 64,
+            "the configuration is aligned beyond a block of the arena"
+        )
+    };
+    assert!(
+        size_of_val(config) <= size_of::<M::Config>(),
+        "the words exceed the body"
+    );
+    let cp_module = arena.alloc(size_of::<ModuleConfig<M::Config>>()).as_ptr().addr();
+    // SAFETY: inside the configuration block just allocated, whose body
+    // holds the words (size checked above).
+    unsafe {
+        arena
+            .root()
+            .ptr::<u64>(cp_module + ModuleConfig::<M::Config>::BODY_OFFSET)
+            .copy_from_nonoverlapping(config.as_ptr(), config.len())
+    };
+    cp_module
+}
+
+/// The context of a later generation of a committed one, laid out but not
+/// yet committed. Committing it may run at any time, a handler's call of the
+/// earlier generation included, as a control plane publishes a generation
+/// while workers still run the one before.
+pub struct Pending<M> {
+    ectx: Ectx<M>,
+}
+
+impl<M> Pending<M>
+where
+    M: Module,
+{
+    /// Commits the context by the commit the module's hook runs, which
+    /// returns its refusal of the prepared value instead of aborting.
+    pub fn try_commit(self) -> Result<Ectx<M>, ClaimOverlap> {
+        // SAFETY: the context copies a committed one of the same worker and
+        // configuration. Nothing has changed the configuration's descriptors
+        // and copied values since, only the worker values they lend.
+        unsafe { self.ectx.try_commit() }?;
+        Ok(self.ectx)
     }
 }
 

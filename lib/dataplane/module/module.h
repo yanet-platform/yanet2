@@ -88,7 +88,10 @@
 // where every chain and every pipeline ended in an array of absolute
 // addresses, and what the control plane keeps follows what the worker
 // reads.
-#define YANET_MODULE_ABI_VERSION 66
+// 67: Rust SDK worker state places one whole record per worker, whose
+// chunks keep a table of their own, where every worker's chunks shared
+// one table, and a derived component stores a record without placement.
+#define YANET_MODULE_ABI_VERSION 67
 
 // Symbol name a module .so exports carrying its compiled-against
 // YANET_MODULE_ABI_VERSION, as a uint32_t global.

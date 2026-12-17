@@ -11,9 +11,9 @@ builds, publishes and reads the configurations is the native Go one
 | Crate | Environment | Role |
 |-------|-------------|------|
 | `yanet-shm` | `no_std`, no `alloc` | the provenance root, relative-pointer field types, `Opaque`, `Mutex` with guard-bound access to plain shared state, the slots of an exact-match index and the `HashIndexRef` lookup, `ShmLayout` leaves (the fixed-width integers and their atomics, `isize`, and the IPv4 and IPv6 addresses of `core::net`, whose layout the build checks) |
-| `yanet-sys` | `no_std`, no `alloc` | the C bindings of the SDK, modules mirroring the C tree, one bindgen output (generated into `OUT_DIR`, only here) and one module per C library: `common` (LPM type with its lookup by an array, a `core::net` address of the key's length or a key type of a module, and the exact-match `HashIndex`, whose slots a memory context of its own holds), `counters` (the counter value address), `dp` (bindings of `lib/dataplane`, the `Module` trait, `Cx`/`CommitCx`/`ObjectCommitCx`, `Batch`/`Packet` with the packet operations (allocation, copy, freeing, resizing, parsing, tunnels), counters, devices and object links (`ObjectLink`, resolved through `ModuleCx`), slices of linked objects (`ObjectSlice`, which a prepare step makes over configuration entries naming their link through `AsObjectLink` and a call opens to `ObjectsMut`, each object's configuration and opened value by index, in turn or in two parts), an object's own counters (`ObjectCounter`, resolved by the object's prepare step through `ObjectCommitCx`), counter layouts, which declare whether a counter counts or holds a level (`u64` and `Traffic` counts, a `Gauge` level and `[T; N]` values under one name), and the `BoundCounter` view a call opens to read and add, which also takes from a gauge, picks a value of `[T; N]` by a constant index and binds to a caller's cells through `BoundCounter::new`, per-worker state (`PerWorker<T>` slots and `PerWorker<[T]>` regions, one block per worker, and `PerWorker<Chunks<T>>`, one block per chunk with a possibly shorter final block per worker, addressed by one index, reached only through the `WorkerSlot`, `WorkerSlice` and `WorkerChunks` handles a prepare step makes through `PrepareCx` and the handler opens with `Cx::split`, the chunks to a `ChunksMut`, which gives one value by index or several distinct ones at once through `ChunksMut::get_disjoint_mut` and which `ChunksMut::new` also builds over a caller's values and table, split evenly into chunks; `Open`, what a call opens a prepared value to, with the commit hook's log and panic, which aborts the dataplane, on a value two of whose handles lend one block, found with a fixed buffer of 512 claims on the stack, in one walk and `O(C log C)` for `C` claims up to it, and beyond in `⌈C / 512⌉` passes, each walking every claim; a module's prepare finds its worker through the dp shim's `yanet_sys_dp_module_worker_idx`, an object's reads its context's; no author API names a worker index or count), the `Object` trait, the handler runtime, `export_module!` and `export_object!`); the C shim of the dataplane |
-| `yanet-sdk-derive` | proc macro | `#[derive(ShmLayout)]`: the layout contract check; `#[derive(Open)]`: the prepared twin of a call view; `#[derive(Storage)]`: the same twin plus a worker descriptor and preparation |
-| `yanet-sdk` | `no_std`, `forbid(unsafe_code)` | the module-crate surface: `Module`, `Object`, contexts, batches, field types (`Mutex` and its `MutexGuard`, `HashIndex` with its `HashIndexRef`, `Counter`, `TaggedCounter`, `TaggedCounters` with its prepared `TaggedCountersRef` handle, `ObjectCounter`, `Device`, `PerWorker<T>`, `PerWorker<[T]>` and `PerWorker<Chunks<T>>` with their prepared `WorkerSlot`, `WorkerSlice` and `WorkerChunks` handles, `ChunksMut`, which host tests and benchmarks also build over memory of their own, `ObjectRef`, `ObjectSlice` with its `ObjectsMut` view and `AsObjectLink`, `Open`, `BoundCounter`, also over a caller's cells, ...) and the derives `ShmLayout`, `Open` and `Storage` |
+| `yanet-sys` | `no_std`, no `alloc` | the C bindings of the SDK, modules mirroring the C tree, one bindgen output (generated into `OUT_DIR`, only here) and one module per C library: `common` (LPM type with its lookup by an array, a `core::net` address of the key's length or a key type of a module, and the exact-match `HashIndex`, whose slots a memory context of its own holds), `counters` (the counter value address), `dp` (bindings of `lib/dataplane`, the `Module` trait, `Cx`/`CommitCx`/`ObjectCommitCx`, `Batch`/`Packet` with the packet operations (allocation, copy, freeing, resizing, parsing, tunnels), counters, devices and object links (`ObjectLink`, resolved through `ModuleCx`), slices of linked objects (`ObjectSlice`, which a prepare step makes over configuration entries naming their link through `AsObjectLink` and a call opens to `ObjectsMut`, each object's configuration and opened value by index, in turn or in two parts), an object's own counters (`ObjectCounter`, resolved by the object's prepare step through `ObjectCommitCx`), counter layouts, which declare whether a counter counts or holds a level (`u64` and `Traffic` counts, a `Gauge` level and `[T; N]` values under one name), and the `BoundCounter` view a call opens to read and add, which also takes from a gauge, picks a value of `[T; N]` by a constant index and binds to a caller's cells through `BoundCounter::new`, per-worker state (`PerWorker<T>` slots and `PerWorker<[T]>` regions, one block per worker, and `PerWorker<R>` of a record, one whole record per worker, whose `Chunks<T>` descriptor names one block per chunk, the last possibly shorter, all addressed by one index, and whose `Slice<T>` descriptor names a run of values in a block of its own; state is reached only through a handle a prepare step makes with `PrepareCx`, a `WorkerSlot`, `WorkerSlice` or `WorkerChunks` or a component's prepared value, which the handler opens with `Cx::split`, the chunks to a `ChunksMut`, which gives one value by index or several distinct ones at once through `ChunksMut::get_disjoint_mut` and which `ChunksMut::new` also builds over a caller's values and table, split evenly into chunks, or with unused values between them through `ChunksMut::with_gaps`; the `Storage` trait, which names the record of a field type, `RecordOf`, which spells it, and the `Record` trait, which the wrappers prepare a record by; `Open`, what a call opens a prepared value to, with the commit hook's log and panic, which aborts the dataplane, on a value two of whose handles lend one block, found with a fixed buffer of 512 claims on the stack, in one walk and `O(C log C)` for `C` claims up to it, and beyond in `⌈C / 512⌉` passes, each walking every claim; a module's prepare finds its worker through the dp shim's `yanet_sys_dp_module_worker_idx`, an object's reads its context's; no author API names a worker index or count), the `Object` trait, the handler runtime, `export_module!` and `export_object!`); the C shim of the dataplane |
+| `yanet-sdk-derive` | proc macro | `#[derive(ShmLayout)]`: the layout contract check; `#[derive(Open)]`: the prepared twin of a call view; `#[derive(Storage)]`: the same twin plus the component's placement-free record and its preparation |
+| `yanet-sdk` | `no_std`, `forbid(unsafe_code)` | the module-crate surface: `Module`, `Object`, contexts, batches, field types (`Mutex` and its `MutexGuard`, `HashIndex` with its `HashIndexRef`, `Counter`, `TaggedCounter`, `TaggedCounters` with its prepared `TaggedCountersRef` handle, `ObjectCounter`, `Device`, `PerWorker<T>`, `PerWorker<[T]>` and `PerWorker<Chunks<T>>` with their prepared `WorkerSlot`, `WorkerSlice` and `WorkerChunks` handles, the `Storage` trait of a component's fields with `RecordOf`, the `Record` trait and the `Slice` descriptor of a record, `ChunksMut`, which host tests and benchmarks also build over memory of their own, `ObjectRef`, `ObjectSlice` with its `ObjectsMut` view and `AsObjectLink`, `Open`, `BoundCounter`, also over a caller's cells, ...) and the derives `ShmLayout`, `Open` and `Storage` |
 | `yanet-sdk-fixture-layout` | `std` | the layout target of the fixture modules: an executable that retains their roots, whose DWARF shmgen generates the Go views from |
 | `yanet-sdk-plugin` | `no_std` | a dataplane plugin's runtime: the panic handler (C `abort`), `export_module!` and `export_object!`, so a plugin is a `#![no_std]` cdylib of one line (a module's line lists the object types its plugin carries; an object type that ships without a module is a plugin of its own), built under `--profile plugin` (`panic = "abort"`) |
 | `yanet-sdk-testing` | `std`, dev-only | the block arena (one region, as one mapping) and resolving context of the tests that lay dataplane memory by hand, Miri included |
@@ -103,16 +103,16 @@ bytes. Never infer the body address from the size of `layout.CpObject`.
 
 Choose the shape of one worker's state in Rust. `PerWorker<[T; N]>` is a
 single fixed-size slot, `PerWorker<[T]>` is a runtime-length slice and
-`PerWorker<Chunks<T>>` spans separate allocations. The last two replace
-the old slice and chunk field types. Regenerate views with the matching
-`shmgen`; the Go field types and builder calls stay the same.
+`PerWorker<R>` of a component's record holds one whole record per worker,
+whose `Chunks<T>` span separate allocations. Regenerate views with the
+matching `shmgen`.
 
 ### Worker components
 
-When the descriptor supplies every input, declare the algorithm once:
+When a component's borrows supply every input, declare the algorithm once:
 
 ```rust
-use yanet_sdk::{ChunksMut, Storage};
+use yanet_sdk::{ChunksMut, ShmLayout, Storage};
 
 #[derive(Storage)]
 pub struct Pool<'a, T> {
@@ -120,24 +120,36 @@ pub struct Pool<'a, T> {
     entries: ChunksMut<'a, T>,
     limit: u64,
 }
+
+#[derive(Storage)]
+#[open(bound(T: Copy + ShmLayout))]
+pub struct Pair<'a, T> {
+    left: Pool<'a, T>,
+    right: Pool<'a, T>,
+}
 ```
 
-Use one `PoolStorage<T>` in the shared configuration. Its `used: PerWorker<u64>`
-and `entries: PerWorker<Chunks<T>>` already partition the mutable data by
-worker. A mutable slice would select `PerWorker<[T]>`; an array stays one
-slot. The Go builder chooses capacities and initializes the blocks.
+The derive generates `PoolStorage<T>`, a record of what each field borrows,
+without placement: `used: u64`, `entries: Chunks<T>`, a descriptor of the
+chunks' table, and `limit: u64`. A mutable slice stores a `Slice<T>`
+descriptor, and a nested component its own record, so `PairStorage<T>` holds
+two `PoolStorage<T>`. A parent chooses the placement: a configuration's
+`pairs: PerWorker<PairStorage<u64>>` holds one whole record per worker.
 
-Fields that do not use the call lifetime, such as `limit`, live inline in
-the descriptor, once for all workers. Initialize them directly in Go
-(`pool.Limit = limit`). Preparation copies them from shared memory and
-requires `Copy + ShmLayout`. Each `cx.split()` gets a fresh copy, even
-within the same handler. Changing that copy does not update the descriptor.
+Fields that do not use the loan, such as `limit`, live in the record and are
+copied at preparation, which requires `Copy + ShmLayout`. Each `cx.split()`
+gets a fresh copy, even within the same handler. Changing that copy does not
+update the record.
 
-In a module or object prepare step, `config.pool.prepare(cx)` returns
-`PoolPrepared<'p, T>`. A call opens it as `Pool<'_, T>`. The algorithm can
-also borrow ordinary local memory, even for types that cannot be published.
-Use `#[derive(Open)]` alone on a surrounding view that adds counters,
-links or call parameters. Do not put both derives on one type.
+In a module or object prepare step, `config.pairs.handle(cx)` returns
+`PairPrepared<'p, u64>`, made at the addresses of the worker's record. It reads
+only descriptors and copied values, never the values a worker writes. A call
+opens it as `Pair<'_, u64>`. A record placed without a wrapper has no safe
+handle. The algorithm can also borrow ordinary local memory, even for types
+that cannot be published. Put no bounds on a component's declaration: give
+those of the generated impls in `#[open(bound(..))]`. Use `#[derive(Open)]`
+alone on a surrounding view that adds counters, links or call parameters. Do
+not put both derives on one type.
 
 ### Building worker state
 
@@ -178,27 +190,25 @@ or zero elements the field holds no storage. Keep the field and table fixed
 until `sdk.FreeRegions(ctx, &body.Regions)` on rollback or after the last
 reader releases the owner.
 
-For a Rust `PerWorker<Chunks<T>>`, choose the exact number of elements per
-worker and the nominal number per block independently. For example, eight
-values at width three use blocks of three, three and two values per worker:
-
-```go
-geometry := sdk.ChunkGeometry{Len: 8, ChunkLen: 3}
-if err := sdk.BuildZeroedChunks(ctx, &body.Records, workers, geometry); err != nil {
-    return err
-}
-```
+A record's `Chunks<T>` descriptor names a table of its own, an offset per
+chunk, the number of values and the nominal number per block, so eight values
+at width three use blocks of three, three and two values. Its Go view is
+`shm.Chunks[T]`, and a record's `Slice<T>` is `shm.Slice[T]`. Each worker's
+record must name blocks of its own. The SDK has no Go builder for records
+yet: a control plane writes their descriptors and blocks itself.
+`shm.PerWorkerChunks` and `sdk.BuildZeroedChunks` build the per-worker chunk
+table of earlier SDKs, which the Rust SDK no longer reads.
 
 Use a plain, nonzero-sized element for which zero bytes are valid empty state.
 The allocator must support its Rust alignment. To choose a width from a byte
 budget, use `sdk.MaxChunkLen[T](budget)` for density or
 `sdk.Pow2ChunkLen[T](budget)` for shift-based indexing. The budget limits the
 request rounded up to 128 bytes, not the allocator's potentially larger size
-class. Use the actual stored type, including any slot metadata. Keep the
-descriptor fixed until
-`sdk.FreeChunks(ctx, &body.Records)` on rollback or retirement. For host tests,
-`ChunksMut::with_chunk_len(&mut values, &mut offsets, 3)` borrows the same
-geometry without the shared-memory allocator.
+class. Use the actual stored type, including any slot metadata. For host
+tests, `ChunksMut::with_chunk_len(&mut values, &mut offsets, 3)` borrows the
+same geometry without the shared-memory allocator, and
+`ChunksMut::with_gaps(&mut values, &mut offsets, 3, 1)` leaves one unused value
+between consecutive chunks, as blocks of their own lie apart.
 
 ## Build
 
@@ -320,9 +330,9 @@ the target's own crate alone, and runs shmgen on it:
   more of the path, then a hash, is added only where two types would take one
   name;
 - `RelPtr<T>` becomes `shm.Ptr[T]`, and `ShmBox<T>`, `ShmBox<[T]>`,
-  `PerWorker<T>`, `PerWorker<[T]>` and `PerWorker<Chunks<T>>` the `shm`
-  package's `Box[T]`, `Slice[T]`, `PerWorker[T]`, `PerWorkerSlice[T]` and
-  `PerWorkerChunks[T]`, so a control plane's
+  `PerWorker<T>`, `PerWorker<[T]>` and a record's `Slice<T>` and `Chunks<T>`
+  the `shm` package's `Box[T]`, `Slice[T]`, `PerWorker[T]`,
+  `PerWorkerSlice[T]`, `Slice[T]` and `Chunks[T]`, so a control plane's
   helpers over them are generic; atomics of 32 and 64 bits become
   `sync/atomic` values; the other SDK field types are plain views of their
   members;

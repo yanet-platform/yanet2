@@ -115,6 +115,7 @@ pub mod module;
 pub mod object;
 mod object_slice;
 mod open;
+mod record;
 mod rt;
 mod worker;
 
@@ -122,20 +123,21 @@ pub use attach::{PhysicalPort, Rss};
 pub use batch::{
     Batch, DeviceRef, OuterDscp, Packet, PacketMeta, PacketView, ParseError, ResizeError, TunnelError, Verdict,
 };
-pub use chunks::{ChunksMut, WorkerChunks};
+pub use chunks::{Chunks, ChunksMut, WorkerChunks};
 pub use cx::{
     BoundCounter, BoundTaggedCounters, CommitCx, CounterRef, Cx, ModuleCx, ObjectCommitCx, ObjectRef, PrepareCx,
     TaggedCountersRef,
 };
 pub use fields::{
-    Counter, CounterLayout, Device, Gauge, ObjectCounter, ObjectLink, TaggedCounter, TaggedCounters, Traffic,
+    Counter, CounterLayout, Device, Gauge, ObjectCounter, ObjectLink, Slice, TaggedCounter, TaggedCounters, Traffic,
     WorkerSlice, WorkerSlot,
 };
 pub use module::{Module, ModuleConfig};
 pub use object::{Object, ObjectConfig};
 pub use object_slice::{AsObjectLink, ObjectSlice, ObjectsMut};
 pub use open::{Lend, Open, View};
-pub use worker::{Chunks, PerWorker};
+pub use record::{Record, RecordOf, Storage};
+pub use worker::PerWorker;
 
 /// Items the export macros name; not part of the API.
 #[doc(hidden)]

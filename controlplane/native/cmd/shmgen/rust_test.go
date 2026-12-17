@@ -557,7 +557,8 @@ func Test_Rust_RelativePointerAliases(t *testing.T) {
 // Test_Rust_SDKContainers verifies that the SDK's containers become the
 // shm package's containers of their elements, including the element a
 // per-worker slice or chunks field names only in its type, which gets a
-// view of its own, and an element holding a container of itself.
+// view of its own, an element holding a container of itself, and the chunks
+// and slice descriptors of a component's record, placed per worker or not.
 func Test_Rust_SDKContainers(t *testing.T) {
 	options := fixtureOptions(t, buildSDKFixture(t))
 	options.Language = "rust"
@@ -588,7 +589,14 @@ func Test_Rust_SDKContainers(t *testing.T) {
 		`Buckets\s+shm\.PerWorkerSlice\[Bucket\]\n`,
 		`type Bucket struct`,
 		`Records\s+shm\.PerWorkerChunks\[Record\]\n`,
+		`Chunked\s+shm\.PerWorker\[shm\.Chunks\[Record\]\]\n`,
 		`type Record struct`,
+		`Pools\s+shm\.PerWorker\[PoolStorageRecord\]\n`,
+		`Pool\s+PoolStorageU64\n`,
+		`Entries\s+shm\.Chunks\[Record\]\n`,
+		`Tail\s+shm\.Slice\[Record\]\n`,
+		`Entries\s+shm\.Chunks\[uint64\]\n`,
+		`Tail\s+shm\.Slice\[uint64\]\n`,
 	} {
 		require.Regexp(t, pattern, string(source))
 	}
@@ -618,6 +626,7 @@ func Test_Rust_RejectsSDKStorageOfAnotherRepresentation(t *testing.T) {
 		{"stale slot", "stale_slot", "yanet_sys::Workers"},
 		{"stale region", "stale_region", "yanet_sys::Workers"},
 		{"stale chunks", "stale_chunks", "yanet_sys::Workers"},
+		{"reordered record chunks", "reordered_chunks", "yanet_sys::Workers"},
 		// The slot stays 16 bytes even with the wrong alignment.
 		{"overaligned worker field", "aligned_worker", "yanet_sys::Counters"},
 		{"extra worker field", "extra_worker_field", "yanet_sys::Counters"},

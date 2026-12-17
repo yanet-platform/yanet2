@@ -282,9 +282,12 @@ arguments, would be taken by another type.
   containers become the `shm` package's generic containers of their
   element, each once its words are checked against the container's
   layout: `ShmBox<T>` is `shm.Box[T]`, `ShmBox<[T]>` `shm.Slice[T]`,
-  `PerWorker<T>` `shm.PerWorker[T]`, `PerWorker<[T]>` `shm.PerWorkerSlice[T]`
-  and `PerWorker<Chunks<T>>` `shm.PerWorkerChunks[T]`. A fixed array is one
-  value, so `ShmBox<[T; N]>` is `shm.Box[[N]T]`. The generator checks
+  `PerWorker<T>` `shm.PerWorker[T]` and `PerWorker<[T]>`
+  `shm.PerWorkerSlice[T]`. A component's record keeps a `Slice<T>`, which is
+  `shm.Slice[T]`, and a `Chunks<T>`, which is `shm.Chunks[T]`, so
+  `PerWorker<Chunks<T>>` is `shm.PerWorker[shm.Chunks[T]]`. The per-worker
+  chunk table of earlier SDKs stays `shm.PerWorkerChunks[T]`. A fixed array
+  is one value, so `ShmBox<[T; N]>` is `shm.Box[[N]T]`. The generator checks
   the box or worker field's single descriptor and uses its DWARF template
   argument for the element, not the logical shape.
   Other SDK types are ordinary concrete structures from DWARF. Raw Rust

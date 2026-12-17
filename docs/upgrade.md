@@ -3,6 +3,52 @@
 Manual steps required when upgrading an existing deployment. The packaging
 does not perform these automatically.
 
+## Rust SDK components store placement-free records
+
+The module ABI version goes from 66 to 67, so the dataplane, the control
+plane and the plugins are upgraded and restarted together, as the section
+on the ready magic below describes. The layout counter stays at `0x0014`.
+
+`#[derive(Storage)]` generates a record of what each field borrows, without
+placement, and components nest. A configuration places the record, as
+`PerWorker<PoolStorage<T>>` places one whole record per worker, and a prepare
+step makes its handles with `config.pool.handle(cx)` in place of
+`config.pool.prepare(cx)`. A record stores a borrowed value as it is, a
+borrowed slice as a `Slice<T>` and chunks as a `Chunks<T>` descriptor. The
+derive refuses bounds on a component's declaration, outlives bounds
+included: move them to impls, and those of the generated impls to
+`#[open(bound(..))]`.
+
+`PerWorker<Chunks<T>>` holds one `Chunks<T>` descriptor per worker, each
+naming a table of its own, in place of one table of every worker's chunks.
+Its Go view becomes `shm.PerWorker[shm.Chunks[T]]` in place of
+`shm.PerWorkerChunks[T]`, so `sdk.BuildZeroedChunks` no longer builds it:
+write each worker's descriptor and blocks directly. The field no longer
+reports `len`, `is_empty`, `chunk_count` or `chunk_len`: a handler reads
+`len` and `is_empty` from the opened `ChunksMut`, and a module that needs the
+chunk geometry keeps it in its configuration.
+
+The Go per-worker builders do not handle records yet. `sdk.BuildSlots` must
+not seed a `PerWorker` of a record that holds a `Chunks<T>` or `Slice<T>`
+descriptor, since every worker would get the same descriptors, and
+`sdk.FreeSlots` releases only the slots and leaks the tables and blocks the
+descriptors name. Until those builders land, a control plane writes each
+worker's record by hand. Each worker's descriptors name a table and blocks of
+their own. A `Chunks<T>` table holds `ceil(len / chunk_len)` entries, each
+the offset of its block from the entry itself, and a non-null table needs a
+positive `chunk_len`. Each block starts on a 128-byte line and spans the
+bytes `Chunks::<T>::chunk_block` gives for its values. On rollback or after
+the last reader releases the owner, free each worker's tables and blocks
+before the slots that name them. For the same reason, `shmgen -release`
+refuses a record descriptor inside a `PerWorker` rather than generate a
+release that leaks it.
+
+Rebuild Rust layout targets, regenerate views with the matching `shmgen` and
+rebuild the plugins and control planes of such modules together. Their
+configurations and objects change layout, and a new binary cannot read an
+old one: stop the old processes and recreate shared memory before starting
+the new versions.
+
 ## Debug symbols ship with services and libraries
 
 New Debian packages include debug information in the installed services and
@@ -458,7 +504,6 @@ yanet-cli-dscp update --name dscp0 --prefix 10.0.0.0/24 --prefix 2001:db8::/32 -
 - Scripts that changed part of a config must keep the whole desired
   config and pass it to `update`: after a control-plane restart `show`
   knows nothing of the config the dataplane still runs.
-
 
 ## MPLS tunnels take the address family of their next hop
 

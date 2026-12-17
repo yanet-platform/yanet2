@@ -3,9 +3,15 @@
 
 use core::{cell::Cell, marker::PhantomData, ptr::NonNull};
 
-use yanet_shm::{root::ShmRoot, shm::ShmLayout};
+use yanet_shm::{rel::RelPtr, root::ShmRoot, shm::ShmLayout};
 
-use crate::dp::{PerWorker, cx::PrepareCx, object::Object, open::Open};
+use crate::dp::{
+    PerWorker,
+    cx::PrepareCx,
+    object::Object,
+    open::Open,
+    record::{Record, Storage},
+};
 
 /// Per-worker counter of the module, registered by the control plane as a C
 /// counter of as many values as its layout `T` holds.
@@ -458,18 +464,19 @@ const fn line_start<T>(block: usize) -> usize {
     block
 }
 
-/// A single value per worker. All slots share one block, with each slot on
-/// its own cache lines. The control plane seeds every slot with the same value.
+/// A single value or record per worker. All slots share one block, with each
+/// slot on its own cache lines. The control plane seeds every slot with the
+/// same value, or builds each worker's record with descriptors of its own.
 ///
 /// Use a linked object for state that survives configuration changes. A
 /// replacement configuration starts its own slots from the seed again.
-impl<T> PerWorker<T>
+impl<R> PerWorker<R>
 where
-    T: Copy + ShmLayout,
+    R: Record,
 {
     /// Bytes from one worker's slot to the next: the value rounded up to
     /// whole 128-byte lines.
-    pub const STRIDE: usize = size_of::<T>().next_multiple_of(SLOT_LINE);
+    pub const STRIDE: usize = size_of::<R>().next_multiple_of(SLOT_LINE);
 
     /// Bytes of the slot block of the given number of workers, `None` when
     /// the size overflows.
@@ -483,7 +490,7 @@ where
     #[doc(hidden)]
     #[inline(always)]
     pub const fn first_slot(block: usize) -> usize {
-        line_start::<T>(block)
+        line_start::<R>(block)
     }
 
     /// Number of slots, one per worker.
@@ -500,8 +507,11 @@ where
         self.layout.slots.offset()
     }
 
-    /// A handle on the slot of the prepare context's worker, for its prepared
-    /// value: the only way to a slot, which the handler's call opens.
+    /// The handles on the slot of the prepare context's worker, for its
+    /// prepared value: the only way to a slot, which the handler's call opens.
+    /// A plain value's handle is a [`WorkerSlot`], and a component's record
+    /// prepares to the component's prepared value, made at the slot's address
+    /// without reading the values it lends.
     ///
     /// ```
     /// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, PerWorker, Verdict, WorkerSlot};
@@ -521,6 +531,34 @@ where
     /// }
     /// ```
     ///
+    /// A worker's chunks are a record of their own:
+    ///
+    /// ```
+    /// use yanet_sys::dp::{Batch, Chunks, CommitCx, Cx, Module, PerWorker, Verdict, WorkerChunks};
+    /// struct Mine;
+    /// impl Module for Mine {
+    ///     const NAME: &'static str = "mine";
+    ///     type Config = PerWorker<Chunks<u64>>;
+    ///     type Prepared<'p> = WorkerChunks<'p, u64>;
+    ///     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
+    ///         let (_, mut buckets, _) = cx.split();
+    ///         batch.dispatch(|packet| {
+    ///             let hash = usize::from(packet.data()[0]);
+    ///             if let Some(bucket) = hash
+    ///                 .checked_rem(buckets.len())
+    ///                 .and_then(|idx| buckets.get_mut(idx))
+    ///             {
+    ///                 *bucket += 1;
+    ///             }
+    ///             Verdict::Pass
+    ///         });
+    ///     }
+    ///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> WorkerChunks<'p, u64> {
+    ///         cx.config().handle(cx)
+    ///     }
+    /// }
+    /// ```
+    ///
     /// Only a prepare context makes one:
     ///
     /// ```compile_fail,E0277
@@ -530,29 +568,56 @@ where
     /// }
     /// ```
     #[inline(always)]
-    pub fn handle<'p>(&'p self, cx: &impl PrepareCx<'p>) -> WorkerSlot<'p, T> {
-        WorkerSlot {
-            slot: self.slot_at(cx.graph().root(), cx.prepare_worker()),
-            _brand: PhantomData,
-        }
+    pub fn handle<'p>(&'p self, cx: &impl PrepareCx<'p>) -> R::Prepared<'p> {
+        let slot = self.slot_at(cx.graph().root(), cx.prepare_worker());
+        // SAFETY: attach: per-worker, frozen, reclaim. The slot is the
+        // context's worker's, aligned, with the mapping's provenance, in the
+        // slot block, which the configuration or object holds at least as long
+        // as the context's generation. No other worker reaches it. The build
+        // wrote it whole, its descriptors naming blocks of this record alone,
+        // and froze its descriptors and copied values with the configuration.
+        unsafe { R::prepare(slot.as_ptr(), cx) }
     }
 
     /// The slot of the worker of the given index, one of the dataplane's
     /// workers.
     #[inline(always)]
-    fn slot_at(&self, root: ShmRoot, worker: u64) -> NonNull<T> {
+    fn slot_at(&self, root: ShmRoot, worker: u64) -> NonNull<R> {
         debug_assert!(
             worker < self.layout.workers,
             "a per-worker field without a slot for the worker"
         );
         let field = core::ptr::from_ref(self).addr();
         let first = Self::first_slot(field.wrapping_add_signed(self.layout.slots.offset()));
-        let slot = root.ptr::<T>(first.wrapping_add((worker as usize).wrapping_mul(Self::STRIDE)));
+        let slot = root.ptr::<R>(first.wrapping_add((worker as usize).wrapping_mul(Self::STRIDE)));
         debug_assert!(slot.is_aligned(), "misaligned per-worker slot");
         // SAFETY: attach: per-worker. The field holds a slot for every worker
         // of the dataplane, the prepare step's included, which lies in the
         // slot block, not at address zero.
         unsafe { NonNull::new_unchecked(slot) }
+    }
+}
+
+impl<T> Storage for &mut T {
+    type Record = T;
+}
+
+// SAFETY: preparation makes the handle from the address alone and reads
+// nothing. The handle claims the value, the only memory it lends.
+unsafe impl<T> Record for T
+where
+    T: Copy + ShmLayout,
+{
+    type Prepared<'p> = WorkerSlot<'p, T>;
+
+    #[inline(always)]
+    unsafe fn prepare<'p>(record: *const T, _: &impl PrepareCx<'p>) -> WorkerSlot<'p, T> {
+        WorkerSlot {
+            // SAFETY: a record in the mapping, not at address zero (caller
+            // contract).
+            slot: unsafe { NonNull::new_unchecked(record.cast_mut()) },
+            _brand: PhantomData,
+        }
     }
 }
 
@@ -943,9 +1008,91 @@ unsafe impl<T: Copy + ShmLayout> Open for WorkerSlice<'_, T> {
 
     #[inline(always)]
     fn claims(&self, claim: &mut dyn FnMut(usize, usize)) {
-        claim(self.region.addr().get(), self.len.saturating_mul(size_of::<T>()));
+        if self.len != 0 {
+            claim(self.region.addr().get(), self.len.saturating_mul(size_of::<T>()));
+        }
     }
 }
+
+/// A run of values in one block of their own, the record of a `&mut [T]`
+/// field: a relative pointer to the first value and their number. A null
+/// pointer holds no values, whatever the number says.
+///
+/// A record placed for a worker, as by [`PerWorker`], holds its own
+/// descriptor, so each worker's values are its own. Its handle is a
+/// [`WorkerSlice`], which opens to `&mut [T]`.
+#[repr(C)]
+pub struct Slice<T> {
+    ptr: RelPtr<T>,
+    len: u64,
+}
+
+// SAFETY: a frozen relative pointer and an unsigned count, which accept every
+// bit pattern, with word alignment and no drop. The block belongs to the
+// record, and its values cannot own further storage.
+unsafe impl<T> ShmLayout for Slice<T> where T: Copy + ShmLayout {}
+
+// SAFETY: the descriptor is frozen. Only the worker its record is placed for
+// opens its values, and a call cannot leave that worker's thread. The values
+// can move from the initializing thread to the worker.
+unsafe impl<T> Sync for Slice<T> where T: Copy + ShmLayout + Send {}
+
+// SAFETY: preparation reads the two frozen words of the descriptor through raw
+// pointers and nothing else. The handle claims the values, the only memory it
+// lends.
+unsafe impl<T> Record for Slice<T>
+where
+    T: Copy + ShmLayout,
+{
+    type Prepared<'p> = WorkerSlice<'p, T>;
+
+    #[inline(always)]
+    unsafe fn prepare<'p>(record: *const Self, cx: &impl PrepareCx<'p>) -> WorkerSlice<'p, T> {
+        // SAFETY: the record is aligned and frozen, with the mapping's
+        // provenance (caller contract). The relative pointer is a single
+        // signed word, the size of which `yanet_shm` asserts.
+        let (field, offset, len) = unsafe {
+            let field = &raw const (*record).ptr;
+            (
+                field.addr(),
+                field.cast::<isize>().read(),
+                (&raw const (*record).len).read() as usize,
+            )
+        };
+        if offset == 0 {
+            return WorkerSlice {
+                region: NonNull::dangling(),
+                len: 0,
+                _brand: PhantomData,
+            };
+        }
+        let region = cx.graph().root().ptr::<T>(field.wrapping_add_signed(offset));
+        debug_assert!(region.is_aligned(), "misaligned record slice");
+        WorkerSlice {
+            // SAFETY: a non-null pointer of a published record names its
+            // block, not address zero (attach: per-worker).
+            region: unsafe { NonNull::new_unchecked(region) },
+            len,
+            _brand: PhantomData,
+        }
+    }
+}
+
+impl<T> Storage for &mut [T] {
+    type Record = Slice<T>;
+}
+
+// The control plane writes the words in this order, as for an owned slice.
+// Preparation reads the relative pointer as the signed word it is.
+const _: () = {
+    use core::mem::offset_of;
+
+    assert!(size_of::<Slice<u64>>() == 16);
+    assert!(align_of::<Slice<u64>>() == 8);
+    assert!(offset_of!(Slice<u64>, ptr) == 0);
+    assert!(offset_of!(Slice<u64>, len) == 8);
+    assert!(size_of::<RelPtr<u64>>() == size_of::<isize>());
+};
 
 #[cfg(test)]
 mod tests {

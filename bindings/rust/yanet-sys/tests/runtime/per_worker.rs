@@ -628,6 +628,12 @@ struct Regions {
 // every bit pattern, with no padding and no drop.
 unsafe impl ShmLayout for Regions {}
 
+/// Allocates [`WORKERS`] zeroed region blocks of `len` values.
+fn region_blocks(arena: &'static BlockArena, len: usize) -> [usize; WORKERS] {
+    let size = PerWorker::<[u64]>::region_block(len).expect("region size");
+    core::array::from_fn(|_| arena.alloc(size).as_ptr().addr())
+}
+
 /// Lays out the table and the [`WORKERS`] zeroed regions of `len` values of a
 /// per-worker slice field at an address, and returns the region blocks.
 ///
@@ -636,9 +642,21 @@ unsafe impl ShmLayout for Regions {}
 /// The address is a per-worker slice field in a block of the arena that
 /// nothing references.
 unsafe fn lay_out_regions(arena: &'static BlockArena, field: usize, len: usize) -> [usize; WORKERS] {
+    let blocks = region_blocks(arena, len);
+    // SAFETY: the caller's contract, with blocks of `len` values.
+    unsafe { point_regions(arena, field, len, blocks) };
+    blocks
+}
+
+/// Lays out the table of a per-worker slice field at an address, whose
+/// regions of `len` values are the given blocks.
+///
+/// # Safety
+///
+/// The address is a per-worker slice field in a block of the arena that
+/// nothing references. Each block holds a region of `len` values.
+unsafe fn point_regions(arena: &'static BlockArena, field: usize, len: usize, blocks: [usize; WORKERS]) {
     let table = arena.alloc(WORKERS * size_of::<isize>()).as_ptr().addr();
-    let size = PerWorker::<[u64]>::region_block(len).expect("region size");
-    let blocks = core::array::from_fn(|_| arena.alloc(size).as_ptr().addr());
     // SAFETY: the table holds a word per worker, just allocated, and the
     // field its three words (caller contract).
     unsafe {
@@ -652,7 +670,6 @@ unsafe fn lay_out_regions(arena: &'static BlockArena, field: usize, len: usize) 
             [table as isize - field as isize, WORKERS as isize, len as isize],
         );
     }
-    blocks
 }
 
 /// The values in each region of the blocks.
@@ -819,19 +836,19 @@ fn test_per_worker_slice_handle_of_an_object_is_opened_through_a_link_handle() {
     assert_eq!([vec![0; LEN], counted, vec![0; LEN]], regions(&ectx, blocks.get(), LEN));
 }
 
-/// Configuration of a tracking module: a counter, a slot and a region per
-/// worker, and links to the object it counts in and to the one it drains.
+/// Configuration of a tracking module: a counter, a record of a slot and a
+/// region per worker, and links to the object it counts in and to the one it
+/// drains.
 #[repr(C)]
 struct Tracked {
     hits: Counter,
-    own: OwnStorage<u64>,
+    own: PerWorker<OwnStorage<u64>>,
     active: ObjectLink<Budgets>,
     draining: ObjectLink<Budgets>,
 }
 
-// SAFETY: a counter id, a per-worker field, a per-worker slice field and two
-// link indices, words which accept every bit pattern, with no padding and no
-// drop.
+// SAFETY: a counter id, a per-worker field of records and two link indices,
+// words which accept every bit pattern, with no padding and no drop.
 unsafe impl ShmLayout for Tracked {}
 
 /// Generic worker state nested in a view, with opening bounds inferred by the
@@ -840,6 +857,50 @@ unsafe impl ShmLayout for Tracked {}
 struct Own<'cx, T> {
     seen: &'cx mut T,
     values: &'cx mut [T],
+}
+
+/// Lays out a record of a zeroed slot and a region of [`LEN`] values per
+/// worker for the per-worker field at an address, and returns the slot
+/// block, whose worker slots hold the records, and the region blocks.
+///
+/// # Safety
+///
+/// The address is a per-worker field of records in a block of the arena that
+/// nothing references.
+unsafe fn lay_out_own(arena: &'static BlockArena, field: usize) -> (usize, [usize; WORKERS]) {
+    type Own = PerWorker<OwnStorage<u64>>;
+    let slots = arena
+        .alloc(Own::block_size(WORKERS).expect("block size"))
+        .as_ptr()
+        .addr();
+    let regions = region_blocks(arena, LEN);
+    // SAFETY: the field holds its two words, and each record lies in the slot
+    // block just allocated (caller contract).
+    unsafe {
+        write(arena, field, [slots as isize - field as isize, WORKERS as isize]);
+        for (worker, region) in regions.iter().enumerate() {
+            let values = Own::first_slot(slots) + worker * Own::STRIDE + offset_of!(OwnStorage<u64>, values);
+            write(arena, values, [*region as isize - values as isize, LEN as isize]);
+        }
+    }
+    (slots, regions)
+}
+
+/// The value of each worker's slot of a block of records of the tracking
+/// module.
+fn own_seen<M>(ectx: &Ectx<M>, block: usize) -> [u64; WORKERS]
+where
+    M: Module,
+{
+    type Own = PerWorker<OwnStorage<u64>>;
+    // SAFETY: each slot lies in its record, aligned, and was zeroed by the
+    // arena or written by a handler that has returned.
+    core::array::from_fn(|worker| unsafe {
+        ectx.arena
+            .root()
+            .ptr::<u64>(Own::first_slot(block) + worker * Own::STRIDE + offset_of!(OwnStorage<u64>, seen))
+            .read()
+    })
 }
 
 /// The view of the tracking module: a copied step, its counter, its own
@@ -886,14 +947,14 @@ impl Module for Tracker {
         TrackingPrepared {
             step: 2,
             hits: config.hits.resolve(cx),
-            own: config.own.prepare(cx),
+            own: config.own.handle(cx),
             active: config.active.handle(cx),
             draining: distinct.then(|| config.draining.handle(cx)),
         }
     }
 }
 
-/// The blocks a tracking module counts in: its counter's value, its slot
+/// The blocks a tracking module counts in: its counter's value, its record
 /// block and region blocks, and the slot block of each object it links.
 #[derive(Clone, Copy, Default)]
 struct TrackedBlocks {
@@ -934,19 +995,13 @@ fn lay_out_tracked<R>(
     commit: impl FnOnce(&[u64], &dyn Fn(&'static BlockArena, usize, &mut bindings::module_ectx)) -> R,
 ) -> (R, TrackedBlocks) {
     let blocks = Cell::new(TrackedBlocks::default());
-    let config: &[u64] = &[0, 0, WORKERS as u64, 0, 0, 0, 0, if shared { 0 } else { 1 }];
+    let config: &[u64] = &[0, 0, WORKERS as u64, 0, if shared { 0 } else { 1 }];
     let committed = commit(config, &|arena, body, context| {
-        let seen = arena
-            .alloc(PerWorker::<u64>::block_size(WORKERS).expect("block size"))
-            .as_ptr()
-            .addr();
-        let field = body + offset_of!(Tracked, own.seen);
         // SAFETY: the setup writes the fields of the body it is given and
         // lays out blocks just allocated; each object is committed and linked
         // at the index the configuration names.
         unsafe {
-            write(arena, field, seen as isize - field as isize);
-            let table = lay_out_regions(arena, body + offset_of!(Tracked, own.values), LEN);
+            let (seen, table) = lay_out_own(arena, body + offset_of!(Tracked, own));
             let hits = lay_out_counter(arena, context);
             let (active, active_slots) = budgets::<Budgets>(arena, 1);
             let objects = if shared {
@@ -968,7 +1023,7 @@ fn lay_out_tracked<R>(
 fn tracked(shared: bool) -> (Ectx<Tracker>, TrackedBlocks) {
     lay_out_tracked(shared, |config, setup| {
         // SAFETY: the words are the counter id 0 and the links the setup lays
-        // out, and the setup points the per-worker fields at blocks of every
+        // out, and the setup points the per-worker field at records of every
         // worker; the module redirects no packet.
         unsafe { Ectx::<Tracker>::on_worker(1, config, setup) }
     })
@@ -987,7 +1042,7 @@ fn test_derived_view_opens_its_counter_slot_region_and_linked_objects() {
     // that has returned.
     let hits = unsafe { ectx.arena.root().ptr::<u64>(blocks.hits).read() };
     assert_eq!(3, hits);
-    assert_eq!([0, 6, 0], slots::<u64, _>(&ectx, blocks.seen));
+    assert_eq!([0, 6, 0], own_seen(&ectx, blocks.seen));
     assert_eq!(
         [vec![0; LEN], vec![3, 0, 0, 0, 0], vec![0; LEN]],
         regions(&ectx, blocks.table, LEN)
@@ -1008,12 +1063,25 @@ fn test_derived_view_of_two_links_naming_one_object_keeps_one_handle() {
     assert_eq!([0, 2, 0], slots::<u64, _>(&ectx, blocks.objects[0]));
 }
 
-/// Claims the whole worker component and claims its region a second time.
+/// Configuration of a module whose worker records' regions a per-worker slice
+/// field lends too, as a faulty control plane could lay them out.
+#[repr(C)]
+struct Shadowed {
+    own: PerWorker<OwnStorage<u64>>,
+    values: PerWorker<[u64]>,
+}
+
+// SAFETY: a per-worker field of records and a per-worker slice field, words
+// which accept every bit pattern, with no padding and no drop.
+unsafe impl ShmLayout for Shadowed {}
+
+/// Claims the whole worker component and, through the slice field, its
+/// region a second time.
 struct RepeatedRegion;
 
 impl Module for RepeatedRegion {
     const NAME: &'static str = "repeated_region";
-    type Config = Tracked;
+    type Config = Shadowed;
     type Prepared<'p> = (OwnPrepared<'p, u64>, WorkerSlice<'p, u64>);
 
     fn handle<'id>(_: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
@@ -1021,19 +1089,23 @@ impl Module for RepeatedRegion {
     }
 
     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
-        let own = &cx.config().own;
-        (own.prepare(cx), own.values.handle(cx))
+        let config = cx.config();
+        (config.own.handle(cx), config.values.handle(cx))
     }
 }
 
 #[test]
 fn test_derived_storage_rejects_overlap_of_only_the_region() {
-    let (committed, _) = lay_out_tracked(false, |config, setup| {
-        // SAFETY: the same tracking configuration, without opening any handle.
-        unsafe { Ectx::<RepeatedRegion>::try_on_worker(1, config, setup) }.map(drop)
-    });
+    // SAFETY: the setup lays out both fields, a record and a region for
+    // every worker. The module opens no handle and redirects no packet.
+    let committed = unsafe {
+        Ectx::<RepeatedRegion>::try_on_worker(1, &[], |arena, body, _| {
+            let (.., regions) = lay_out_own(arena, body + offset_of!(Shadowed, own));
+            point_regions(arena, body + offset_of!(Shadowed, values), LEN, regions);
+        })
+    };
 
-    assert_matches!(committed, Err(ClaimOverlap));
+    assert_matches!(committed.map(drop), Err(ClaimOverlap));
 }
 
 /// The view of a module keeping a handle on each object its two links name.
