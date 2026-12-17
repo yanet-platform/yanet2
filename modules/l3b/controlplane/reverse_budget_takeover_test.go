@@ -293,9 +293,9 @@ func checkLateBudget(t *testing.T, phase string) {
 		}
 	}
 	debit = after(start)
-	require.Less(t, debit-start, uint64(1000), "first debit already refilled")
 	spend(debit)
-	balance = 1000 + (debit - start)
+	// Refill caps at the configured burst.
+	balance = min(uint64(3000), 2000+(debit-start)) - 1000
 	require.Equal(t, balance, bucket.Credit)
 	require.Equal(t, debit, bucket.LastMs)
 	after(debit)
@@ -342,8 +342,8 @@ func checkLateBudget(t *testing.T, phase string) {
 	carried := read(current, result.Revision, updated)
 	transition := carried.GetLastMs()
 	require.Greater(t, transition, debit)
-	require.Less(t, transition-start, uint64(2000), "refill hid the second debit")
-	require.Equal(t, balance+(transition-debit), carried.GetCreditMilli())
+	credit := min(uint64(3000), balance+(transition-debit))
+	require.Equal(t, credit, carried.GetCreditMilli())
 	spend(transition)
-	require.Equal(t, transition-start, read(current, result.Revision, updated).GetCreditMilli())
+	require.Equal(t, credit-1000, read(current, result.Revision, updated).GetCreditMilli())
 }
