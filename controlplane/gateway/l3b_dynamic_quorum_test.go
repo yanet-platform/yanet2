@@ -20,6 +20,7 @@ import (
 	op "github.com/yanet-platform/yanet2/operators/l3b"
 )
 
+// The bound real has HTTP and TCP checks; only HTTP supplies quorum weight.
 func checkDynamicQuorum(t *testing.T, ctx context.Context, client pb.L3BServiceClient, permissions string,
 	open func() *pb.HealthContext, probe func(string) *pb.CheckerEvidence, state func(bool) *pb.RealRuntime,
 ) {

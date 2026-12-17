@@ -101,6 +101,8 @@ func bufferRules(service string) []moduleshm.DestinationFilterRule {
 	}}
 }
 
+// publishBufferService pins the ring to one real so the outer IP family
+// and optional GRE header determine the tunnel headroom.
 func publishBufferService(t *testing.T, agent *testAgent, name string, outer4, gre bool) *testService {
 	t.Helper()
 	real := objectshm.RealServer{
