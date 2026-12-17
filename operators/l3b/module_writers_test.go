@@ -94,6 +94,27 @@ func Test_Gateway_L3BRetiredModuleWriter(t *testing.T) {
 	}
 }
 
+// Test_Gateway_L3BPendingRetiredModule verifies that the first restart after
+// a lost create reply removes a module that has lost its last managed VIP.
+func Test_Gateway_L3BPendingRetiredModule(t *testing.T) {
+	fixture := newInventoryGateway(t)
+	config := fixture.config
+	config.Owner = 1
+	fixture.publish("A1", "B1")
+	ctx, cancel := context.WithCancel(fixture.ctx)
+	defer cancel()
+	probe := &creationProbe{L3BServiceClient: fixture.client, name: "test", stop: cancel}
+	require.Error(t, RunInventoryFixture(ctx, config, probe))
+	require.NotNil(t, probe.accepted)
+
+	fixture.publish()
+	config.Managed = map[string]string{}
+	config.Owner++
+	require.NoError(t, RunInventoryFixture(fixture.ctx, config, fixture.client))
+	_, err := fixture.client.GetModuleConfig(fixture.ctx, &pb.GetModuleConfigRequest{Name: "test"})
+	require.Equal(t, codes.NotFound, status.Code(err))
+}
+
 // Test_Gateway_L3BModuleWriters exercises the per-module writer and the independent CP publication check.
 func Test_Gateway_L3BModuleWriters(t *testing.T) {
 	fixture := newInventoryGateway(t)
