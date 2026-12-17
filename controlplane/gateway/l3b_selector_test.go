@@ -52,6 +52,8 @@ func Test_Gateway_L3BPairedGrowth(t *testing.T) {
 	checkPublishedSelector(t, false, true)
 }
 
+// Test_Gateway_L3BWLCGeometry verifies that two-worker weighted sampling
+// builds the expected weights and ring, keeps fallback on refusal, and rejects stale samples.
 func Test_Gateway_L3BWLCGeometry(t *testing.T) {
 	checkPublishedSelector(t, true, false)
 }
@@ -61,6 +63,7 @@ func Test_Gateway_L3BWLCSlotSwitch(t *testing.T) {
 	checkPublishedSelector(t, true, true)
 }
 
+// Two workers share a three-real service across growth or a slot switch.
 func checkPublishedSelector(t *testing.T, checkWLC, checkSwitch bool) {
 	t.Helper()
 	directory := t.TempDir()

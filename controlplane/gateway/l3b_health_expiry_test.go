@@ -40,14 +40,19 @@ func Test_Gateway_L3BHealthExpiry(t *testing.T) {
 	checkGatewayL3BHealth(t, "expiry")
 }
 
+// Test_Gateway_L3BDynamicQuorum verifies that quorum readiness uses the
+// source check's weight and expiry, clears on reopen, and enforces revoked access.
 func Test_Gateway_L3BDynamicQuorum(t *testing.T) {
 	checkGatewayL3BHealth(t, "dynamic")
 }
 
+// Test_Gateway_L3BReadmitVIP verifies that an excluded VIP returns only with
+// live quorum before the admission deadline, even after an edit or lost response.
 func Test_Gateway_L3BReadmitVIP(t *testing.T) {
 	checkGatewayL3BHealth(t, "readmit")
 }
 
+// A single real backs the VIP; only dynamic quorum adds a second checker.
 func checkGatewayL3BHealth(t *testing.T, scenario string) {
 	t.Helper()
 	dynamic := scenario == "dynamic"
@@ -339,6 +344,7 @@ func checkGatewayL3BHealth(t *testing.T, scenario string) {
 	t.Log("replay, heartbeat and expired evidence left admission closed, fresh probe restored forwarding")
 }
 
+// Route IPv4 through the existing L3B module "test" and back out on "port0".
 func healthPipeline(t *testing.T, dataplane *nativetest.Dataplane) {
 	t.Helper()
 	owner, err := agent.Attach(dataplane.Instance(), "topology", uint64(16*datasize.MB))

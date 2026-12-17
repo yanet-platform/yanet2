@@ -25,6 +25,8 @@ type mssDSCPHarness struct {
 	dscp  *layout.CpModule
 }
 
+// newMSSDSCHarness clamps MSS before L3B encapsulates traffic to a single
+// real, then applies the DSCP policy to the outer header.
 func newMSSDSCHarness(t *testing.T, outer4 bool, limit uint16, dscpConfig dscpshm.Config) *mssDSCPHarness {
 	t.Helper()
 	harness := nativetest.NewDataplane(t, nativetest.Config{

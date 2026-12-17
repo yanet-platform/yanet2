@@ -46,6 +46,8 @@ func (m icmpFamily) echo(client, vip string, code byte, payload []byte) []byte {
 	return frame
 }
 
+// icmpPipeline returns the unrdup and L3B pipeline and its TCP and UDP
+// services, in that order, on port 443 of the same VIP.
 func icmpPipeline(t *testing.T, family icmpFamily, state string) (*nativetest.Dataplane, []*testService) {
 	t.Helper()
 	harness := nativetest.NewDataplane(t, nativetest.Config{

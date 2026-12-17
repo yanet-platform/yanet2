@@ -40,6 +40,7 @@ func (m readmitClient) UpdateModuleConfig(ctx context.Context, req *pb.UpdateMod
 	return response, err
 }
 
+// Readmission starts with a live health stream and one session on the VIP.
 func checkGatewayReadmit(t *testing.T, ctx context.Context, client pb.L3BServiceClient, service *pb.VirtualService,
 	stream *pb.HealthContext, probe func(string) *pb.CheckerEvidence, original *pb.SessionPage,
 ) {
