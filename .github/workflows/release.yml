@@ -170,6 +170,4 @@ jobs:
           body_path: release-body.md
           fail_on_unmatched_files: true
           overwrite_files: false
-          files: |
-            outdeb/*.deb
-            outdeb/*.ddeb
+          files: outdeb/*.*deb
