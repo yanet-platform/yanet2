@@ -220,7 +220,10 @@ endif
 # or in an inline function of the base it calls, and nothing can exempt the
 # header types alone. Every C source goes without it, the fuzzing build
 # included, until the headers are read through views aligned to a byte.
-if yanet_sanitizers.contains('undefined')
+#
+# Meson refuses global arguments in a subproject, so a project that builds
+# this one as a subproject with these sanitizers passes the argument itself.
+if yanet_sanitizers.contains('undefined') and not meson.is_subproject()
   add_global_arguments('-fno-sanitize=alignment', language: 'c')
 endif
 
