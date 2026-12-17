@@ -101,16 +101,23 @@ func (m ProcessFixture) New() *process {
 	return &process{config: m.Config, client: m.Client, log: m.Log, beforeCycle: m.BeforeCycle}
 }
 
-func newWriters(managed map[string]string, owned map[string][]byte) map[string]chan struct{} {
+func newWriters(managed map[string]string, state *Checkpoint) map[string]chan struct{} {
 	writers := map[string]chan struct{}{}
-	for _, module := range managed {
-		writers[module] = make(chan struct{}, 1)
-	}
-	// Retired modules still need a writer until inventory removes them.
-	for module := range owned {
+	add := func(module string) {
 		if writers[module] == nil {
 			writers[module] = make(chan struct{}, 1)
 		}
+	}
+	for _, module := range managed {
+		add(module)
+	}
+	// Retired modules still need a writer until inventory removes them.
+	for module := range state.Modules {
+		add(module)
+	}
+	// A lost create reply can restore ownership after the last VIP is gone.
+	if pending := state.CreatePending; pending != nil && pending.Kind == pb.Kind_KIND_MODULE_CONFIG {
+		add(pending.Name)
 	}
 	return writers
 }
