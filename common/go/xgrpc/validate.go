@@ -34,6 +34,14 @@ func ValidateUnaryInterceptor() grpc.UnaryServerInterceptor {
 		info *grpc.UnaryServerInfo,
 		handler grpc.UnaryHandler,
 	) (any, error) {
+		// A service recovering authoritative state may be unable to process any request.
+		if info != nil {
+			if service, ok := info.Server.(interface{ BeforeRequestValidation() error }); ok {
+				if err := service.BeforeRequestValidation(); err != nil {
+					return nil, err
+				}
+			}
+		}
 		if err := validate(req); err != nil {
 			return nil, err
 		}

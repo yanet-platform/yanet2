@@ -70,6 +70,8 @@ enum dataplane_helper_request_op {
 	// built in an mbuf of the pool, or else the list from the first to the
 	// last packet, parsed here unless the flags are nonzero. A frame or a
 	// packet that cannot enter the round refuses it, its packets freed.
+	// An optional value points to CLOCK_BOOTTIME samples in milliseconds,
+	// prefixed by their count. The report returns the number of reads.
 	dataplane_helper_op_round,
 	// Open a round of the worker without polling its entries.
 	dataplane_helper_op_begin_round,
@@ -95,6 +97,16 @@ enum dataplane_helper_request_op {
 	dataplane_helper_op_bench_run,
 	// Free the reserved inputs and any snapshots the batch holds.
 	dataplane_helper_op_bench_release,
+	// Reserve 19 and 20: older helpers freed unstarted inputs without
+	// distinguishing them from dispatched inputs.
+	//
+	// Address holds two single-packet requests for parsing here. Each
+	// flags word selects a clock read and value points to the script.
+	// The outer value points to two reports held until one release.
+	// Nonzero outer flags request a pause after worker 1 completes.
+	// A reply value of one requires a resume request for the final report.
+	dataplane_helper_op_round_pair = 21,
+	dataplane_helper_op_resume_pair,
 };
 
 // A request: its operation, then the arguments the operation reads.
@@ -121,6 +133,7 @@ struct dataplane_helper_frame {
 // The helper's answer to a request.
 struct dataplane_helper_report {
 	// Zero, or the negative errno the request failed with.
+	// A lane reports -ECANCELED if the helper freed its unstarted input.
 	int64_t status;
 	// The parse verdicts accepted, prepare calls copied or nanoseconds
 	// the benchmark rounds took.

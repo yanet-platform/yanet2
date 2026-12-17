@@ -18,10 +18,45 @@ import (
 // fakeValidatable is a message whose Validate() returns a fixed error,
 // standing in for a generated request type in interceptor tests.
 type fakeValidatable struct {
+	err   error
+	calls int
+}
+
+func (m *fakeValidatable) Validate() error {
+	m.calls++
+	return m.err
+}
+
+// recoveringServer refuses requests until recovery finishes.
+type recoveringServer struct {
 	err error
 }
 
-func (m *fakeValidatable) Validate() error { return m.err }
+func (m *recoveringServer) BeforeRequestValidation() error { return m.err }
+
+// Test_ValidateUnaryInterceptor_Recovery verifies that an invalid request
+// reaches validation only after the service recovers.
+func Test_ValidateUnaryInterceptor_Recovery(t *testing.T) {
+	t.Parallel()
+
+	interceptor := xgrpc.ValidateUnaryInterceptor()
+	server := &recoveringServer{err: status.Error(codes.Unavailable, "recovering")}
+	info := &grpc.UnaryServerInfo{Server: server}
+	request := &fakeValidatable{err: errors.New("bad request")}
+	handler := func(ctx context.Context, req any) (any, error) {
+		t.Fatal("invalid request reached the handler")
+		return nil, nil
+	}
+
+	_, err := interceptor(t.Context(), request, info, handler)
+	require.ErrorIs(t, err, server.err)
+	require.Zero(t, request.calls)
+
+	server.err = nil
+	_, err = interceptor(t.Context(), request, info, handler)
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	require.Equal(t, 1, request.calls)
+}
 
 // fakeServerStream is a minimal grpc.ServerStream stub, enough to drive
 // ValidateStreamInterceptor's RecvMsg wrapping without a real connection.

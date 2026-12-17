@@ -45,6 +45,7 @@ type Assignment struct {
 // PacketDescriptor is what the dataplane keeps about a packet beside its
 // bytes, read from its head mbuf before its disposal.
 type PacketDescriptor struct {
+	FlowLabel       uint32
 	NetworkOffset   uint16
 	TransportOffset uint16
 	RecircRemaining uint16

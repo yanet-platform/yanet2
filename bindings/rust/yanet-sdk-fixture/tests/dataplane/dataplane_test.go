@@ -3,6 +3,7 @@
 package dataplane_test
 
 import (
+	"syscall"
 	"testing"
 	"time"
 
@@ -51,6 +52,21 @@ func Test_Fixture_Mode_FatesOfEachPacket(t *testing.T) {
 			require.Equal(t, tc.want, fatesOf(result, frames))
 		})
 	}
+}
+
+// Test_Fixture_PairedGateMiss verifies that only the forgotten first packet
+// needs reclamation when the second worker never starts.
+//
+// Helper shutdown checks the packet zone balance, not just the mbuf pool.
+func Test_Fixture_PairedGateMiss(t *testing.T) {
+	bed := newBed(t)
+	bed.serveBeforeForward(bed.fixtureInstance(fixtureOf(sdkfixture.FixtureModeForget)))
+
+	_, err := bed.harness.PausedRoundPair(
+		0, [2][]byte(arpFrames(2)), [2][]uint64{{1}}, 1,
+		func() { t.Fatal("paused without reaching the gate") },
+	)
+	require.ErrorIs(t, err, syscall.EPROTO)
 }
 
 // Test_Fixture_ForgottenPackets_CountedByTheModuleCounters verifies that the

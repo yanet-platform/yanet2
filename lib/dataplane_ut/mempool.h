@@ -1,6 +1,7 @@
 #pragma once
 
 #include <errno.h>
+#include <pthread.h>
 
 #include <rte_mbuf.h>
 #include <rte_mempool.h>
@@ -39,6 +40,7 @@ struct test_rx_block {
 };
 
 struct test_pool {
+	pthread_mutex_t lock;
 	size_t outstanding;
 	bool poison;
 	struct block_allocator *allocator;
@@ -220,7 +222,9 @@ test_pool_live_remove(struct rte_mempool *mp, void *obj) {
 }
 
 static int
-test_pool_enqueue(struct rte_mempool *mp, void *const *obj_table, unsigned n) {
+test_pool_enqueue_locked(
+	struct rte_mempool *mp, void *const *obj_table, unsigned n
+) {
 	struct test_pool *pool = test_pool_of(mp);
 	for (unsigned idx = 0; idx < n; idx++) {
 		char *ptr = (char *)obj_table[idx] - mp->header_size;
@@ -237,7 +241,7 @@ test_pool_enqueue(struct rte_mempool *mp, void *const *obj_table, unsigned n) {
 }
 
 static int
-test_pool_dequeue(struct rte_mempool *mp, void **obj_table, unsigned n) {
+test_pool_dequeue_locked(struct rte_mempool *mp, void **obj_table, unsigned n) {
 	// Exhaustion is defined by the outstanding count, whatever the heap or
 	// the allocator still holds: refusing here keeps the reported
 	// occupancy consistent with the capacity. An allocator's pool also
@@ -252,7 +256,7 @@ test_pool_dequeue(struct rte_mempool *mp, void **obj_table, unsigned n) {
 		if (pool->stride != 0) {
 			slot = test_rx_take(pool);
 			if (slot == NULL) {
-				test_pool_enqueue(mp, obj_table, idx);
+				test_pool_enqueue_locked(mp, obj_table, idx);
 				return -ENOENT;
 			}
 		} else {
@@ -272,9 +276,32 @@ test_pool_dequeue(struct rte_mempool *mp, void **obj_table, unsigned n) {
 	return 0;
 }
 
+// Both workers share the capacity check, rollback and live-object table.
+static int
+test_pool_enqueue(struct rte_mempool *mp, void *const *objects, unsigned n) {
+	pthread_mutex_t *lock = &test_pool_of(mp)->lock;
+	pthread_mutex_lock(lock);
+	int status = test_pool_enqueue_locked(mp, objects, n);
+	pthread_mutex_unlock(lock);
+	return status;
+}
+
+static int
+test_pool_dequeue(struct rte_mempool *mp, void **objects, unsigned n) {
+	pthread_mutex_t *lock = &test_pool_of(mp)->lock;
+	pthread_mutex_lock(lock);
+	int status = test_pool_dequeue_locked(mp, objects, n);
+	pthread_mutex_unlock(lock);
+	return status;
+}
+
 static unsigned
 test_pool_get_count(const struct rte_mempool *mp) {
-	return mp->size - test_pool_of(mp)->outstanding;
+	struct test_pool *pool = test_pool_of(mp);
+	pthread_mutex_lock(&pool->lock);
+	unsigned count = mp->size - pool->outstanding;
+	pthread_mutex_unlock(&pool->lock);
+	return count;
 }
 
 static const struct rte_mempool_ops test_pool_ops = {
@@ -327,6 +354,10 @@ test_mempool_new(uint32_t size) {
 	mp->private_data_size = private_data_size;
 	mp->pool_data =
 		(char *)mp + sizeof(struct rte_mempool) + private_data_size;
+	if (pthread_mutex_init(&test_pool_of(mp)->lock, NULL)) {
+		free(mp);
+		return NULL;
+	}
 	return mp;
 }
 
@@ -395,6 +426,7 @@ test_mempool_free(struct rte_mempool *mp) {
 		test_pool_enqueue(mp, &live->objects[live->count - 1], 1);
 	}
 	free(live->objects);
+	pthread_mutex_destroy(&live->lock);
 
 	// Do NOT call rte_mempool_free — the test pool is not a real DPDK
 	// pool and has no backing memory to tear down that way.
@@ -404,7 +436,11 @@ test_mempool_free(struct rte_mempool *mp) {
 // Number of mock-pool objects currently dequeued but not yet enqueued back.
 static inline size_t
 test_mempool_outstanding(const struct rte_mempool *mp) {
-	return test_pool_of(mp)->outstanding;
+	struct test_pool *pool = test_pool_of(mp);
+	pthread_mutex_lock(&pool->lock);
+	size_t count = pool->outstanding;
+	pthread_mutex_unlock(&pool->lock);
+	return count;
 }
 
 // Fill newly dequeued objects with a poison pattern for allocator tests.

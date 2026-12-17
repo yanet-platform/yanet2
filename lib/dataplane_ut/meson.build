@@ -1,4 +1,5 @@
 dependencies = [
+  dependency('threads'),
   # The harness loads module plugins.
   dependency('dl'),
   lib_common_dep,
@@ -14,7 +15,9 @@ dependencies = [
 ]
 
 sources = files(
+  'boot_clock.c',
   'dataplane_ut.c',
+  'round_pair.c',
   'stages.c',
   'tx_pipe.c',
   'tx_stage.c',
@@ -31,4 +34,9 @@ lib_dataplane_ut_dep = declare_dependency(
   link_with: [lib_dataplane_ut],
   include_directories: yanet_rootdir,
   dependencies: dependencies,
+)
+
+lib_dataplane_ut_timed_dep = declare_dependency(
+  dependencies: [lib_dataplane_ut_dep],
+  link_args: ['-Wl,--wrap=clock_gettime'],
 )

@@ -287,10 +287,11 @@ func (m *Dataplane) devicesLocked(scratch *arena, ids []uint16, count int) ([]ui
 // round describes a round of packets: the request that runs them, the
 // devices they arrive on and whether their output is copied whole.
 type round struct {
-	Name    string
-	Request helperproto.Request
-	Devices []uint16
-	Whole   bool
+	Name     string
+	Request  helperproto.Request
+	Devices  []uint16
+	Whole    bool
+	BootTime []uint64
 	// Edit changes the packets once parsed, before they run.
 	Edit func([]*helperproto.Packet)
 	// Begin opens a round of the worker first, under the same lock.
@@ -317,6 +318,15 @@ func (m *Dataplane) run(round round, build func(*arena, *helperproto.Request) ([
 	}
 	scratch := m.newArena()
 	request := round.Request
+	if len(round.BootTime) != 0 {
+		samples := scratchArray[uint64](&scratch, len(round.BootTime)+1)
+		if scratch.Err != nil {
+			return nil, scratch.Err
+		}
+		samples[0] = uint64(len(round.BootTime))
+		copy(samples[1:], round.BootTime)
+		request.Value = uint64(sliceAddress(m, samples))
+	}
 	packets, err := build(&scratch, &request)
 	if err == nil && round.Edit != nil {
 		if err = m.admitLocked(&scratch, packets); err == nil {
@@ -347,6 +357,9 @@ func (m *Dataplane) run(round round, build func(*arena, *helperproto.Request) ([
 		return nil, err
 	}
 	result.OutstandingMbufs = release.Outstanding
+	if len(round.BootTime) != 0 && report.Value != uint64(len(round.BootTime)) {
+		return nil, fmt.Errorf("round used %d of %d boot time samples: %w", report.Value, len(round.BootTime), syscall.EPROTO)
+	}
 	return result, nil
 }
 
@@ -391,6 +404,7 @@ func (m *Dataplane) readList(first shm.Local, whole bool, listed map[*helperprot
 		}
 		frames = append(frames, frame)
 		descriptors = append(descriptors, helperproto.PacketDescriptor{
+			FlowLabel:       packet.FlowLabel,
 			NetworkOffset:   packet.NetworkHeader.Offset,
 			TransportOffset: packet.TransportHeader.Offset,
 			RecircRemaining: packet.RecircRemaining,
@@ -443,13 +457,18 @@ func (m *Dataplane) Round(worker int, device uint16, frames ...[]byte) (*RoundRe
 // headroom or tailroom. Empty frames and parse failures also refuse the
 // round. A later valid round can still run.
 func (m *Dataplane) SegmentedRound(worker int, device uint16, frames ...[][]byte) (*RoundResult, error) {
-	return m.segmentedRound(worker, device, nil, nil, frames)
+	return m.segmentedRound(worker, device, nil, nil, frames, false, nil)
+}
+
+// WholeSegmentedRound returns every segment of forwarded and dropped packets.
+func (m *Dataplane) WholeSegmentedRound(worker int, device uint16, frames ...[][]byte) (*RoundResult, error) {
+	return m.segmentedRound(worker, device, nil, nil, frames, true, nil)
 }
 
 // SegmentedRoundWithTailroom leaves each mbuf exactly the specified
 // room to grow. Omitted entries leave zero bytes.
 func (m *Dataplane) SegmentedRoundWithTailroom(worker int, device uint16, tailroom []uint16, frames ...[][]byte) (*RoundResult, error) {
-	return m.segmentedRound(worker, device, tailroom, nil, frames)
+	return m.segmentedRound(worker, device, tailroom, nil, frames, false, nil)
 }
 
 // SegmentedRoundWithHeadroom limits the prepend space of the leading frames.
@@ -457,10 +476,20 @@ func (m *Dataplane) SegmentedRoundWithTailroom(worker int, device uint16, tailro
 // Omitted entries keep their default headroom. A limit larger than the
 // available space or more limits than frames refuses the entire round.
 func (m *Dataplane) SegmentedRoundWithHeadroom(worker int, device uint16, headroom []uint16, frames ...[][]byte) (*RoundResult, error) {
-	return m.segmentedRound(worker, device, nil, headroom, frames)
+	return m.segmentedRound(worker, device, nil, headroom, frames, false, nil)
 }
 
-func (m *Dataplane) segmentedRound(worker int, device uint16, tailroom, limits []uint16, frames [][][]byte) (*RoundResult, error) {
+// TimedSegmentedRound supplies one millisecond value per boot clock read.
+// MaxUint64 simulates an unavailable clock. A read count mismatch returns
+// EPROTO after execution, so the round may already have changed state.
+func (m *Dataplane) TimedSegmentedRound(worker int, device uint16, samples []uint64, headroom []uint16, frames ...[][]byte) (*RoundResult, error) {
+	if len(samples) == 0 {
+		return nil, refused(syscall.EINVAL, "missing boot time samples")
+	}
+	return m.segmentedRound(worker, device, nil, headroom, frames, true, samples)
+}
+
+func (m *Dataplane) segmentedRound(worker int, device uint16, tailroom, limits []uint16, frames [][][]byte, whole bool, samples []uint64) (*RoundResult, error) {
 	if len(tailroom) > len(frames) || len(limits) > len(frames) || slices.ContainsFunc(limits, func(limit uint16) bool { return int(limit) > headroom-packetSize }) {
 		return nil, refused(syscall.EINVAL, "%d tailroom entries and headroom limits %v for %d packets of %d bytes of headroom", len(tailroom), limits, len(frames), headroom-packetSize)
 	}
@@ -472,9 +501,11 @@ func (m *Dataplane) segmentedRound(worker int, device uint16, tailroom, limits [
 		data[idx] = segments[0]
 	}
 	round := round{
-		Name:    "segmented round",
-		Request: helperproto.Request{Op: uint64(helperproto.OpRound), Worker: uint64(worker)},
-		Devices: slices.Repeat([]uint16{device}, len(frames)),
+		Name:     "segmented round",
+		BootTime: samples,
+		Whole:    whole,
+		Request:  helperproto.Request{Op: uint64(helperproto.OpRound), Worker: uint64(worker)},
+		Devices:  slices.Repeat([]uint16{device}, len(frames)),
 	}
 	// A limit moves the parsed frame towards the start of its buffer.
 	if len(limits) != 0 {
@@ -489,6 +520,118 @@ func (m *Dataplane) segmentedRound(worker int, device uint16, tailroom, limits [
 		}
 	}
 	return m.run(round, m.built(data, exact(tailroom)))
+}
+
+// TimedRoundPair runs workers 0 and 1 on independent frames. Both must
+// reach their one-based boot-clock gates before either can resume. A zero
+// second gate instead runs worker 1 entirely during worker 0's pause.
+// Failure after dispatch does not roll back packet effects.
+func (m *Dataplane) TimedRoundPair(device uint16, frames [2][]byte, samples [2][]uint64, gate [2]uint32) ([2]*RoundResult, error) {
+	return m.timedRoundPair(device, frames, samples, gate, nil)
+}
+
+// PausedRoundPair calls paused after worker 1 finishes and before worker 0
+// resumes at its one-based clock gate. The callback must not issue helper
+// requests and must return within the pair's two-second deadline.
+func (m *Dataplane) PausedRoundPair(device uint16, frames [2][]byte, samples [2][]uint64, gate uint32, paused func()) ([2]*RoundResult, error) {
+	if paused == nil {
+		return [2]*RoundResult{}, refused(syscall.EINVAL, "missing pause callback")
+	}
+	return m.timedRoundPair(device, frames, samples, [2]uint32{gate, 0}, paused)
+}
+
+func (m *Dataplane) timedRoundPair(device uint16, frames [2][]byte, samples [2][]uint64, gate [2]uint32, paused func()) (results [2]*RoundResult, err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.requestError(); err != nil {
+		return results, err
+	}
+	if m.workers < 2 || int(device) >= m.devices || gate[0] == 0 {
+		return results, refused(syscall.EINVAL, "invalid paired workers, device or first gate")
+	}
+	scratch := m.newArena()
+	requests := scratchArray[helperproto.Request](&scratch, 2)
+	reports := scratchArray[helperproto.Report](&scratch, 2)
+	for idx, script := range samples {
+		if len(script) > math.MaxUint32 || int(gate[idx]) > len(script) {
+			return results, refused(syscall.EINVAL, "worker %d gate %d with %d samples", idx, gate[idx], len(script))
+		}
+		// Even a zero-read lane must install a non-null clock script.
+		words := scratchArray[uint64](&scratch, len(script)+1)
+		if scratch.Err != nil {
+			return results, scratch.Err
+		}
+		words[0] = uint64(len(script))
+		copy(words[1:], script)
+		requests[idx] = helperproto.Request{Flags: uint64(gate[idx]), Value: uint64(sliceAddress(m, words))}
+	}
+	packets, err := m.buildLocked(frames[:], exact(nil))
+	if err != nil {
+		return results, err
+	}
+	for idx := range packets {
+		requests[idx].Count = 1
+		m.link(&requests[idx], packets[idx:idx+1])
+	}
+	request := helperproto.Request{
+		Op:      uint64(helperproto.OpRoundPair),
+		Device:  uint64(device),
+		Address: uint64(sliceAddress(m, requests)),
+		Value:   uint64(sliceAddress(m, reports)),
+	}
+	if paused != nil {
+		request.Flags = 1
+	}
+	report, err := m.exchangeLocked("paired round", request)
+	completed := false
+	defer func() {
+		if m.failure.Load() != nil {
+			return
+		}
+		if errors.Is(err, syscall.EPROTO) {
+			err = fmt.Errorf(
+				"%w: boot clock reads: worker 0 used %d of %d, worker 1 used %d of %d",
+				err, reports[0].Value, len(samples[0]), reports[1].Value, len(samples[1]),
+			)
+		}
+		var lost []*helperproto.Packet
+		for idx, lane := range reports {
+			if lane.Status != 0 || (err != nil && !m.reclaimLostPackets) {
+				continue
+			}
+			lane.Outstanding = report.Outstanding
+			result, missing := m.resultLocked(lane, true, packets[idx:idx+1], m.reclaimLostPackets)
+			results[idx] = result
+			lost = append(lost, missing...)
+		}
+		if len(lost) != 0 {
+			err = errors.Join(err, m.freeLocked(lost))
+		}
+		released, releaseErr := m.exchangeLocked("release pair", helperproto.Request{Op: uint64(helperproto.OpRelease)})
+		if err = errors.Join(err, releaseErr); err != nil {
+			results = [2]*RoundResult{}
+			if !completed {
+				m.record(err)
+			}
+			return
+		}
+		for _, result := range results {
+			result.OutstandingMbufs = released.Outstanding
+		}
+	}()
+	if err == nil && paused != nil {
+		if report.Value != 1 {
+			err = fmt.Errorf("missing pair pause: %w", syscall.EPROTO)
+		} else {
+			// Resume before cleanup even if the callback panics or exits.
+			defer func() {
+				report, err = m.exchangeLocked("resume pair", helperproto.Request{Op: uint64(helperproto.OpResumePair)})
+			}()
+			paused()
+		}
+	}
+	completed = true
+	return results, err
 }
 
 // ParseFrames reports whether the dataplane parser accepts each contiguous
@@ -589,6 +732,16 @@ func (m *Dataplane) HandlePackets(packets ...gopacket.Packet) (*Result, error) {
 // HandlePacketsOnWorker uses the selected worker and ingress device zero.
 func (m *Dataplane) HandlePacketsOnWorker(worker int, packets ...gopacket.Packet) (*Result, error) {
 	return m.packetRound(worker, nil, packets)
+}
+
+// IndirectRound marks the head as indirect to exercise the pre-write guard.
+func (m *Dataplane) IndirectRound(frame []byte) (*RoundResult, error) {
+	r := round{Name: "indirect head", Request: helperproto.Request{Op: uint64(helperproto.OpRound)}, Whole: true}
+	r.Edit = func(packets []*helperproto.Packet) {
+		mbuf := (*helperproto.RteMbuf)(m.local(packets[0].Mbuf))
+		mbuf.OlFlags |= 1 << 62 // RTE_MBUF_F_INDIRECT
+	}
+	return m.run(r, m.built([][]byte{frame}, alignedBufferSize))
 }
 
 // HandlePacketsWithHashes overrides the hashes of the leading packets in order.
