@@ -55,4 +55,25 @@ override_dh_dwz:
 
 # Keep the symbols for core dumps in the installed services and libraries.
 override_dh_strip:
-	dh_strip -pyanet2-cli --no-automatic-dbgsym
+	dh_strip --package=yanet2-cli --no-automatic-dbgsym
+
+# Check the staged ELF files before compression. Go may use compressed DWARF.
+execute_after_dh_strip: SHELL := /bin/bash
+execute_after_dh_strip:
+	set -eo pipefail; \
+	packages=$$(dh_listpackages --no-package=yanet2-cli); \
+	for pkg in $$packages; do \
+		if [[ -d debian/$$pkg ]]; then find "debian/$$pkg" -type f -print0; fi; \
+	done | ( \
+		found=; \
+		while IFS= read -r -d '' file; do \
+			magic=$$(od -An -N4 -tx1 "$$file"); \
+			[[ $$magic == ' 7f 45 4c 46' ]] || continue; \
+			readelf -WS "$$file" | awk '\
+				sub(/^ *\[[ 0-9]+\] +\.z?debug_/, "") && $$2 == "PROGBITS" && $$5 ~ /[1-9a-f]/ { seen[$$1] = 1 } \
+				END { exit !(seen["info"] && seen["abbrev"] && seen["line"]) }' \
+				|| { echo "Missing embedded DWARF: $$file" >&2; exit 1; }; \
+			found=yes; \
+		done; \
+		[[ $$found ]] || { echo 'No non-CLI ELF files found' >&2; exit 1; }; \
+	)

@@ -26,7 +26,6 @@ on:
     paths:
       - "debian/**"
       - "scripts/build-deb.sh"
-      - "scripts/verify-deb-artifacts.sh"
       - "scripts/gen-shell-completions.sh"
       - "Makefile"
       - "meson_options.txt"
@@ -34,7 +33,6 @@ on:
       - ".github/actions/apt-failover/**"
       - ".github/actions/protoc-plugins/**"
       - ".github/scripts/release-deb-artifacts.sh"
-      - ".github/scripts/verify-deb-artifacts_test.sh"
       - ".github/workflows/build-deb.yml"
       - ".github/actions/rust-toolchain/**"
   schedule:
@@ -53,21 +51,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test-deb-artifacts:
-    name: Test Debian artifact scripts
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Run Debian artifact tests
-        run: |
-          set -euo pipefail
-          bash -n scripts/verify-deb-artifacts.sh \
-            .github/scripts/release-deb-artifacts.sh \
-            .github/scripts/verify-deb-artifacts_test.sh
-          .github/scripts/verify-deb-artifacts_test.sh
-
   build-deb:
     name: Build DEB (${{ matrix.unbtver }}, ${{ matrix.arch }})
     timeout-minutes: 90
@@ -222,9 +205,6 @@ jobs:
             ~/go/pkg/mod
           key: ${{ steps.build-cache.outputs.prefix }}${{ hashFiles('Cargo.lock', 'go.sum') }}-${{ github.run_id }}
 
-      - name: Verify package artifacts
-        run: sudo ./scripts/verify-deb-artifacts.sh outdeb '${{ matrix.arch }}'
-
       - name: Verify runner architecture
         run: |
           set -euo pipefail
@@ -246,14 +226,13 @@ jobs:
             outdeb/*.*deb
 
   verify-release:
-    if: inputs.pkg_version != ''
-    needs: [test-deb-artifacts, build-deb]
+    needs: build-deb
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.source_sha }}
+          ref: ${{ inputs.source_sha || github.sha }}
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event_name == 'workflow_dispatch'
@@ -266,20 +245,24 @@ jobs:
           pattern: debs-*
           path: artifacts
 
+      - uses: ./.github/actions/apt-failover
+
       - name: Install Debian verification tools
         timeout-minutes: 10
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends devscripts
+          sudo apt-get install -y --no-install-recommends debhelper devscripts dctrl-tools
 
       - name: Verify release packages
         env:
           EXPECTED_VERSION: ${{ inputs.pkg_version }}
           INCLUDE_2204: ${{ inputs.include_2204 }}
-          # The source tag defines whether symbols are embedded or split.
-          DEB_ARTIFACT_VERIFIER: ${{ github.workspace }}/scripts/verify-deb-artifacts.sh
         run: |
-          args=(artifacts outdeb --expected-version "$EXPECTED_VERSION")
+          # For untagged builds, require both architectures to agree on the version.
+          if [[ -z $EXPECTED_VERSION ]]; then
+            EXPECTED_VERSION=$(grep-dctrl -n -s Version '' artifacts/debs-24.04-amd64/*.changes)
+          fi
+          args=(artifacts outdeb "$EXPECTED_VERSION")
           if [[ "$INCLUDE_2204" == true ]]; then
             args+=(--include-2204)
           fi
@@ -290,6 +273,7 @@ jobs:
           bash "$helper" "${args[@]}"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.pkg_version != ''
         with:
           name: verified-debs
           overwrite: true
@@ -298,7 +282,7 @@ jobs:
   notify-on-failure:
     name: Notify on nightly packaging failure
     runs-on: ubuntu-latest
-    needs: [test-deb-artifacts, build-deb]
+    needs: [build-deb, verify-release]
     if: failure() && github.event_name == 'schedule'
     env:
       Message: |

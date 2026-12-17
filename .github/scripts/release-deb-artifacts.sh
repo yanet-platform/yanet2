@@ -1,103 +1,63 @@
 #!/bin/bash
 set -euo pipefail
-
 export LC_ALL=C
+shopt -s nullglob
 
 fail() {
-    echo "release Debian artifact validation failed: $*" >&2
+    echo "Debian release: $*" >&2
     exit 1
 }
 
-if [[ $# -lt 2 ]]; then
-    fail "usage: $0 <artifact-directory> <output-directory> [--include-2204] [--expected-version <version>]"
+[[ $# == 3 || ( $# == 4 && $4 == --include-2204 ) ]] ||
+    fail "usage: $0 <artifacts> <output> <version> [--include-2204]"
+artifacts=$(realpath "$1")
+output=$2
+version=${3:?expected release version}
+sets=(debs-24.04-amd64 debs-24.04-arm64)
+if [[ ${4:-} == --include-2204 ]]; then
+    sets=(debs-22.04-amd64 "${sets[@]}")
 fi
+actual=("$artifacts"/debs-*)
+diff -u <(printf '%s\n' "${sets[@]}") <(printf '%s\n' "${actual[@]##*/}") ||
+    fail 'unexpected artifact sets'
 
-artifact_dir=$1
-output_dir=$2
-shift 2
-include_2204=false
-expected_version=
-while (($# > 0)); do
-    case $1 in
-        --include-2204)
-            include_2204=true
-            shift
-            ;;
-        --expected-version)
-            (($# >= 2)) || fail "--expected-version requires a value"
-            [[ -n $2 ]] || fail "--expected-version requires a non-empty value"
-            expected_version=$2
-            shift 2
-            ;;
-        *) fail "unknown option: $1" ;;
-    esac
-done
-[[ -d $artifact_dir ]] || fail "artifact directory does not exist: $artifact_dir"
-artifact_dir=$(cd -- "$artifact_dir" && pwd -P)
+for set in "${sets[@]}"; do
+    dir=$artifacts/$set
+    arch=${set##*-}
+    manifests=("$dir"/*.changes)
+    (( ${#manifests[@]} == 1 )) || fail "expected one .changes in $set"
+    changes=${manifests[0]}
+    # dscverify only reads SHA256 records on lines following a standalone header.
+    grep -q '^Checksums-Sha256:[[:blank:]]*$' "$changes" || fail "missing SHA256 header in $changes"
+    [[ $(grep-dctrl -n -s Version -F Checksums-Sha256 -r . "$changes") == "$version" ]] ||
+        fail "expected version $version and SHA256 checksums in $changes"
 
-script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-verifier=${DEB_ARTIFACT_VERIFIER:-$script_dir/../../scripts/verify-deb-artifacts.sh}
-[[ -x $verifier ]] || fail "verifier is not executable: $verifier"
+    # dscverify skips absent files. Require the exact download before checking hashes.
+    declared=$(dcmd printf '%s\n' "$changes" | sort)
+    diff -u <(printf '%s\n' "$dir"/*) - <<<"$declared" || fail "incomplete or unexpected files in $set"
+    dscverify --nosigcheck "$changes"
 
-expected_sets=(debs-24.04-amd64 debs-24.04-arm64)
-if [[ $include_2204 == true ]]; then
-    expected_sets+=(debs-22.04-amd64)
-fi
-mapfile -t expected_sets < <(printf '%s\n' "${expected_sets[@]}" | sort)
-mapfile -t artifact_sets < <(
-    find "$artifact_dir" -mindepth 1 -maxdepth 1 -type d -name 'debs-*' -printf '%f\n' | sort
-)
-if [[ "${artifact_sets[*]-}" != "${expected_sets[*]}" ]]; then
-    fail "unexpected Debian artifact sets: ${artifact_sets[*]-}; expected: ${expected_sets[*]}"
-fi
-
-artifact_version=
-for artifact_set in "${artifact_sets[@]}"; do
-    case $artifact_set in
-        debs-24.04-amd64 | debs-22.04-amd64)
-            expected_arch=amd64
-            ;;
-        debs-24.04-arm64)
-            expected_arch=arm64
-            ;;
-        *)
-            fail "unsupported Debian artifact set: $artifact_set"
-            ;;
-    esac
-
-    mapfile -t changes_files < <(
-        find "$artifact_dir/$artifact_set" -maxdepth 1 -type f -name '*.changes' -print | sort
-    )
-    ((${#changes_files[@]} == 1)) ||
-        fail "expected exactly one .changes file in $artifact_set"
-    changes_version=$(awk -F': ' '$1 == "Version" { print $2; exit }' "${changes_files[0]}")
-    [[ -n $changes_version ]] || fail "missing Version in ${changes_files[0]}"
-    if [[ -n $expected_version && $changes_version != "$expected_version" ]]; then
-        fail "unexpected release version: $changes_version (expected $expected_version)"
-    fi
-    if [[ -z $artifact_version ]]; then
-        artifact_version=$changes_version
-    elif [[ $changes_version != "$artifact_version" ]]; then
-        fail "mixed release versions: $artifact_version and $changes_version"
-    fi
-
-    echo "Verifying $artifact_set"
-    "$verifier" "$artifact_dir/$artifact_set" "$expected_arch"
+    # The source tag and its build profiles determine which components must exist.
+    profiles=$(grep-dctrl -n -s Built-For-Profiles '' "$changes")
+    expected=$(DEB_HOST_ARCH="$arch" DEB_BUILD_PROFILES="$profiles" dh_listpackages | sort)
+    packages=()
+    for file in "$dir"/*.deb "$dir"/*.ddeb; do
+        id=$(dpkg-deb --show --showformat="\${Package}_\${Version}_\${Architecture}" "$file")
+        name=${id%%_*}
+        [[ $id == "${name}_${version}_${arch}" && ${file##*/} == "$id.${file##*.}" ]] ||
+            fail "unexpected package identity $id in $file"
+        if [[ $name == *-dbgsym ]]; then
+            # Historical tags also ship symbols for the corresponding runtime package.
+            [[ -f $dir/${name%-dbgsym}_${version}_${arch}.deb ]] || fail "orphan symbols: $file"
+            [[ $file != *.ddeb || ! -f $dir/$id.deb ]] || fail "duplicate symbols: $name"
+        else
+            [[ $file == *.deb ]] || fail "unexpected debug archive: $file"
+            packages+=("$name")
+        fi
+    done
+    diff -u <(printf '%s\n' "${packages[@]}" | sort) - <<<"$expected" ||
+        fail "package inventory mismatch in $set"
 done
 
-release_sets=(debs-24.04-amd64 debs-24.04-arm64)
-mkdir -p -- "$output_dir"
-for release_set in "${release_sets[@]}"; do
-    while IFS= read -r -d '' artifact; do
-        destination=$output_dir/$(basename "$artifact")
-        [[ ! -e $destination ]] || fail "artifact filename collision: $(basename "$artifact")"
-        cp -- "$artifact" "$destination"
-    done < <(
-        # Older tags still ship separate symbols. Only packages go to the release.
-        find "$artifact_dir/$release_set" -type f \( -name '*.deb' -o -name '*.ddeb' \) -print0 |
-            sort -z
-    )
-done
-
-echo "Validated ${#artifact_sets[@]} Debian artifact sets at version $artifact_version"
-echo "Flattened ${#release_sets[@]} release artifact sets into $output_dir"
+mkdir -- "$output"
+cp -- "$artifacts"/debs-24.04-*/*.{deb,ddeb} "$output/"
