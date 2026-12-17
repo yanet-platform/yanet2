@@ -234,49 +234,118 @@ pub fn derive_open(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Derives both persistent storage and opening for a worker component.
+/// Derives the record of a component, what each of its fields borrows
+/// without placement, and the component's preparation and opening.
 ///
-/// For `Pool<'a, T>` this generates `PoolStorage<T>` and the same
-/// `PoolPrepared<'p, T>` as `#[derive(Open)]`. Call `prepare` on the
-/// descriptor in a module or object prepare step. Every field belongs to
-/// the descriptor. Use `Open` alone for views with inputs supplied
-/// separately, such as links, counters or call parameters.
+/// For `Pool<'a, T>` this generates the record `PoolStorage<T>` and the same
+/// `PoolPrepared<'p, T>` as `#[derive(Open)]`. The record stores each field by
+/// what it borrows for the loan `'a`: `&'a mut T` a `T`, `&'a mut [T]` a
+/// `Slice<T>` and `ChunksMut<'a, T>` a `Chunks<T>` descriptor. A field that
+/// is a component stores the component's record, `RecordOf<C<'static, ..>>`,
+/// named through the `Storage` trait, so components nest and aliases work. A
+/// field without the loan, such as a limit, stores its value, which
+/// preparation copies: it must be `Copy + ShmLayout`, and each opening gets
+/// its own copy, whose changes do not persist.
 ///
-/// The struct must have named fields and a single call lifetime. A mutable
-/// reference selects a slot (including a fixed array), a mutable slice a
-/// region, and `ChunksMut` a chunk table. Spell out these shapes directly.
-/// Fields independent of the call lifetime are stored inline, once for all
-/// workers. Preparation requires `Copy + ShmLayout` and copies those fields.
-/// Each opening gets its own copy. Changes to it do not persist.
+/// A record has no placement. A parent places it, as a configuration places
+/// `PerWorker<PoolStorage<T>>`, one whole record per worker, whose `handle`
+/// prepares the worker's record to `PoolPrepared<'p, T>`. Preparation reads
+/// only the record's descriptors and copied values, so a later generation
+/// prepares it while an earlier one writes the values it borrows. A record
+/// placed without such a wrapper has no safe handle. Use `Open` alone for
+/// views with inputs supplied separately, such as links, counters or call
+/// parameters.
+///
+/// The struct must have named fields and one lifetime, the loan, and must be
+/// covariant in it. Its declaration takes no bounds but `?Sized`. Bounds go on
+/// impls: the algorithm's on its own, and those of the generated ones in
+/// `#[open(bound(..))]`, as for `Open`, which a component nesting generic
+/// components needs. A field must not name `Self`, and the component must not
+/// implement `Drop`. Component code needs no `unsafe`, and its methods run
+/// over host borrows as they do in a worker.
 ///
 /// ```
 /// #![forbid(unsafe_code)]
-/// use yanet_sdk::{ChunksMut, PrepareCx, ShmLayout, Storage};
+/// use yanet_sdk::{
+///     Batch, ChunksMut, CommitCx, Cx, Module, PerWorker, ShmLayout, Storage, Verdict,
+/// };
+///
+/// #[derive(Clone, Copy, Default, ShmLayout)]
+/// #[repr(C)]
+/// pub struct Header {
+///     len: u64,
+/// }
 ///
 /// #[derive(Storage)]
-/// pub struct Pool<'a, T> {
-///     used: &'a mut u64,
-///     entries: ChunksMut<'a, T>,
+/// pub struct Slab<'a, T> {
+///     header: &'a mut Header,
+///     slots: ChunksMut<'a, T>,
 /// }
 ///
-/// fn prepare<'p, T: Copy + ShmLayout>(
-///     pool: &'p PoolStorage<T>,
-///     cx: &impl PrepareCx<'p>,
-/// ) -> PoolPrepared<'p, T> {
-///     pool.prepare(cx)
+/// impl<T> Slab<'_, T> {
+///     pub fn push(&mut self, value: T) -> Result<(), T> {
+///         let Some(slot) = self.slots.get_mut(self.header.len as usize) else {
+///             return Err(value);
+///         };
+///         *slot = value;
+///         self.header.len += 1;
+///         Ok(())
+///     }
 /// }
 ///
-/// let mut used = 0;
-/// let mut entries = [String::from("first")];
-/// let mut offsets = [0];
-/// let mut pool = Pool {
-///     used: &mut used,
-///     entries: ChunksMut::new(&mut entries, &mut offsets).unwrap(),
+/// #[derive(Storage)]
+/// #[open(bound(T: Copy + ShmLayout))]
+/// pub struct Pair<'a, T> {
+///     left: Slab<'a, T>,
+///     right: Slab<'a, T>,
+///     limit: u32,
+/// }
+///
+/// #[derive(ShmLayout)]
+/// #[repr(C)]
+/// pub struct Config {
+///     pairs: PerWorker<PairStorage<u64>>,
+/// }
+///
+/// struct Mine;
+///
+/// impl Module for Mine {
+///     const NAME: &'static str = "mine";
+///     type Config = Config;
+///     type Prepared<'p> = PairPrepared<'p, u64>;
+///
+///     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
+///         let (_, mut pair, _) = cx.split();
+///         batch.dispatch(|packet| {
+///             let value = u64::from(packet.data()[0]);
+///             let slab = if value < u64::from(pair.limit) {
+///                 &mut pair.left
+///             } else {
+///                 &mut pair.right
+///             };
+///             let _ = slab.push(value);
+///             Verdict::Pass
+///         });
+///     }
+///
+///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> PairPrepared<'p, u64> {
+///         cx.config().pairs.handle(cx)
+///     }
+/// }
+///
+/// // The same component over host memory, with values of the host.
+/// let mut header = Header::default();
+/// let mut values = [String::new(), String::new()];
+/// let mut table = [0];
+/// let mut slab = Slab {
+///     header: &mut header,
+///     slots: ChunksMut::new(&mut values, &mut table).unwrap(),
 /// };
-/// pool.entries.get_mut(0).unwrap().push('!');
-/// assert_eq!("first!", entries[0]);
+/// slab.push(String::from("first")).unwrap();
+/// assert_eq!(1, header.len);
+/// assert_eq!("first", values[0]);
 /// ```
-#[proc_macro_derive(Storage)]
+#[proc_macro_derive(Storage, attributes(object, open))]
 pub fn derive_storage(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     open::expand(&input, open::Derive::Storage)
@@ -288,7 +357,8 @@ pub fn derive_storage(input: TokenStream) -> TokenStream {
 /// refusal produces, and the accepted twin of each.
 #[cfg(doctest)]
 mod doctests {
-    /// A fixed array occupies one slot, not a variable-length region.
+    /// A borrowed fixed array is stored whole, and a borrowed slice by a
+    /// descriptor of its values.
     ///
     /// ```
     /// use yanet_sdk::prelude::*;
@@ -298,21 +368,22 @@ mod doctests {
     ///     pub region: &'a mut [T],
     /// }
     /// fn fields<T, const N: usize>(b: &BufferStorage<T, N>) {
-    ///     let _: &PerWorker<[T; N]> = &b.fixed;
-    ///     let _: &PerWorker<[T]> = &b.region;
+    ///     let _: &[T; N] = &b.fixed;
+    ///     let _: &Slice<T> = &b.region;
     /// }
-    /// assert_eq!(40, size_of::<BufferStorage<u32, 4>>());
+    /// assert_eq!(32, size_of::<BufferStorage<u32, 4>>());
     /// ```
     struct WorkerArrayAndRegion;
 
-    /// The limit is shared. The marker identifies an external key without
-    /// requiring its representation in shared memory.
+    /// The limit is copied. The marker identifies an external key without
+    /// requiring its representation in shared memory. `?Sized` and defaults
+    /// pass through to the record.
     ///
     /// ```
     /// #![forbid(unsafe_code)]
     /// use core::marker::PhantomData;
     ///
-    /// use yanet_sdk::{Open, PrepareCx, ShmLayout, Storage};
+    /// use yanet_sdk::{Open, PerWorker, PrepareCx, ShmLayout, Storage};
     ///
     /// type Identity<K> = PhantomData<fn() -> K>;
     /// #[derive(Storage)]
@@ -325,10 +396,10 @@ mod doctests {
     ///     let _: (&L, &L) = (&b.limit, &p.limit);
     /// }
     /// fn prepare<'p>(
-    ///     b: &'p BudgetStorage<str>,
+    ///     b: &'p PerWorker<BudgetStorage<str>>,
     ///     cx: &impl PrepareCx<'p>,
     /// ) -> BudgetPrepared<'p, str, u64> {
-    ///     b.prepare(cx)
+    ///     b.handle(cx)
     /// }
     /// assert_eq!(0, core::mem::offset_of!(BudgetStorage<str>, limit));
     /// fn shared<T: ShmLayout + Sync>() {}
@@ -339,17 +410,20 @@ mod doctests {
     /// ```
     struct InlineLimitAndKey;
 
-    /// A copyable host-only value cannot come from a descriptor.
+    /// A copyable host-only value cannot be copied from a record, so a
+    /// configuration placing one does not build.
     ///
     /// ```compile_fail,E0277
-    /// use yanet_sdk::{PrepareCx, Storage};
+    /// use yanet_sdk::{PerWorker, ShmLayout, Storage};
     /// #[derive(Storage)]
     /// struct Budget<'a, L> {
     ///     used: &'a mut u64,
     ///     limit: L,
     /// }
-    /// fn prepare<'p>(b: &'p BudgetStorage<bool>, cx: &impl PrepareCx<'p>) {
-    ///     let _ = b.prepare(cx);
+    /// #[derive(ShmLayout)]
+    /// #[repr(C)]
+    /// struct Config {
+    ///     budgets: PerWorker<BudgetStorage<bool>>,
     /// }
     /// ```
     struct InlineHostValueRefused;
@@ -357,19 +431,39 @@ mod doctests {
     /// A shared layout alone does not permit copying an address-relative edge.
     ///
     /// ```compile_fail,E0277
-    /// use yanet_sdk::{PrepareCx, ShmBox, Storage};
+    /// use yanet_sdk::{PerWorker, ShmBox, ShmLayout, Storage};
     /// #[derive(Storage)]
     /// struct Table<'a, T> {
     ///     used: &'a mut u64,
     ///     data: T,
     /// }
-    /// fn prepare<'p>(t: &'p TableStorage<ShmBox<u64>>, cx: &impl PrepareCx<'p>) {
-    ///     let _ = t.prepare(cx);
+    /// #[derive(ShmLayout)]
+    /// #[repr(C)]
+    /// struct Config {
+    ///     tables: PerWorker<TableStorage<ShmBox<u64>>>,
     /// }
     /// ```
     struct InlineOwnerRefused;
 
-    /// A shared borrow does not identify a worker partition.
+    /// Copied values of a shared layout are accepted, the twin of the two
+    /// refusals above.
+    ///
+    /// ```
+    /// use yanet_sdk::{PerWorker, ShmLayout, Storage};
+    /// #[derive(Storage)]
+    /// struct Table<'a, T> {
+    ///     used: &'a mut u64,
+    ///     data: T,
+    /// }
+    /// #[derive(ShmLayout)]
+    /// #[repr(C)]
+    /// struct Config {
+    ///     tables: PerWorker<TableStorage<u32>>,
+    /// }
+    /// ```
+    struct InlineValueAccepted;
+
+    /// A shared borrow stores nothing a worker owns.
     ///
     /// ```compile_fail
     /// use yanet_sdk::Storage;
@@ -380,7 +474,19 @@ mod doctests {
     /// ```
     struct SharedBorrowRefused;
 
-    /// A region cannot contain owning edges, even if they have a shared layout.
+    /// A mutable borrow is accepted, the twin of the refusal above.
+    ///
+    /// ```
+    /// use yanet_sdk::Storage;
+    /// #[derive(Storage)]
+    /// struct Secret<'a> {
+    ///     key: &'a mut u64,
+    /// }
+    /// let _: SecretStorage = SecretStorage { key: 7 };
+    /// ```
+    struct MutableBorrowAccepted;
+
+    /// A slice cannot contain owning edges, even if they have a shared layout.
     ///
     /// ```compile_fail,E0277
     /// use yanet_sdk::{ShmBox, ShmLayout, Storage};
@@ -393,47 +499,261 @@ mod doctests {
     /// ```
     struct WorkerOwnerRefused;
 
-    /// A copyable host value need not have a shared layout.
+    /// A copyable host value need not have a shared layout, and a record of
+    /// it has no handle.
     ///
     /// ```compile_fail,E0599
-    /// use yanet_sdk::{PrepareCx, Storage};
+    /// use yanet_sdk::{PerWorker, PrepareCx, Storage};
     /// #[derive(Storage)]
     /// struct Flag<'a, T> {
     ///     value: &'a mut T,
     /// }
-    /// fn prepare<'p>(flags: &'p FlagStorage<bool>, cx: &impl PrepareCx<'p>) {
-    ///     let _ = flags.prepare(cx);
+    /// fn prepare<'p>(flags: &'p PerWorker<FlagStorage<bool>>, cx: &impl PrepareCx<'p>) {
+    ///     let _ = flags.handle(cx);
     /// }
     /// ```
     struct HostOnlyPreparationRefused;
 
-    /// A caller can name the context explicitly and borrow a non-generic
-    /// descriptor for exactly the preparation lifetime.
+    /// A caller can name the context explicitly and borrow the placement of
+    /// a non-generic record for exactly the preparation lifetime.
     ///
     /// ```
-    /// use yanet_sdk::{PrepareCx, Storage};
+    /// use yanet_sdk::{PerWorker, PrepareCx, Storage};
     /// #[derive(Storage)]
     /// struct Counts<'a> {
     ///     total: &'a mut u64,
     /// }
-    /// fn prepare<'p, P: PrepareCx<'p>>(counts: &'p CountsStorage, cx: &P) -> CountsPrepared<'p> {
-    ///     counts.prepare::<P>(cx)
+    /// fn prepare<'p, P: PrepareCx<'p>>(
+    ///     counts: &'p PerWorker<CountsStorage>,
+    ///     cx: &P,
+    /// ) -> CountsPrepared<'p> {
+    ///     counts.handle(cx)
     /// }
     /// ```
     struct StorageLoanAccepted;
 
-    /// Explicit outlives bounds on macro-provided fields do not force
-    /// a call lifetime or a static payload on the descriptor.
+    /// The borrow of the placement must cover the prepared handles.
+    ///
+    /// ```compile_fail,E0621
+    /// use yanet_sdk::{PerWorker, PrepareCx, Storage};
+    /// #[derive(Storage)]
+    /// struct Counts<'a> {
+    ///     total: &'a mut u64,
+    /// }
+    /// fn escape<'p>(counts: &PerWorker<CountsStorage>, cx: &impl PrepareCx<'p>) -> CountsPrepared<'p> {
+    ///     counts.handle(cx)
+    /// }
+    /// ```
+    struct ShortStorageLoanRefused;
+
+    /// Components nest: a parent stores its children's records, prepares
+    /// them at their own addresses and opens them with it, generic or not,
+    /// without `unsafe`. A record over borrowed host values is a type, though
+    /// no shared memory holds one.
     ///
     /// ```
-    /// use yanet_sdk::{PerWorker, PrepareCx, Storage};
+    /// #![forbid(unsafe_code)]
+    /// use yanet_sdk::{ChunksMut, Open, PerWorker, PrepareCx, RecordOf, ShmLayout, Slice, Storage};
+    ///
+    /// #[derive(Storage)]
+    /// struct Child<'a, T> {
+    ///     slot: &'a mut T,
+    ///     chunks: ChunksMut<'a, T>,
+    /// }
+    ///
+    /// type Alias<'a, T> = Child<'a, T>;
+    ///
+    /// #[derive(Storage)]
+    /// #[open(bound(T: Copy + ShmLayout))]
+    /// struct Parent<'a, T> {
+    ///     first: Child<'a, T>,
+    ///     second: Alias<'a, T>,
+    ///     tail: &'a mut [T],
+    ///     limit: u32,
+    /// }
+    ///
+    /// #[derive(Storage)]
+    /// struct Root<'a> {
+    ///     parent: Parent<'a, u64>,
+    /// }
+    ///
+    /// fn fields<T>(parent: &ParentStorage<T>) {
+    ///     let _: &ChildStorage<T> = &parent.first;
+    ///     let _: &ChildStorage<T> = &parent.second;
+    ///     let _: &Slice<T> = &parent.tail;
+    ///     let _: &u32 = &parent.limit;
+    /// }
+    ///
+    /// fn named(parent: &ParentStorage<u64>) -> &RecordOf<Child<'static, u64>> {
+    ///     &parent.second
+    /// }
+    ///
+    /// fn prepare<'p, T: Copy + ShmLayout>(
+    ///     parents: &'p PerWorker<ParentStorage<T>>,
+    ///     roots: &'p PerWorker<RootStorage>,
+    ///     cx: &impl PrepareCx<'p>,
+    /// ) -> (ParentPrepared<'p, T>, RootPrepared<'p>) {
+    ///     (parents.handle(cx), roots.handle(cx))
+    /// }
+    ///
+    /// fn host<'s>(text: &'s str) -> usize {
+    ///     let record: Option<ParentStorage<&'s str>> = None;
+    ///     record.map_or(text.len(), |record| record.limit as usize)
+    /// }
+    ///
+    /// fn shared<T: ShmLayout + Sync>() {}
+    /// fn opens<T: Open + Send>() {}
+    /// shared::<RootStorage>();
+    /// opens::<RootPrepared<'static>>();
+    /// assert_eq!(2, host("ok"));
+    /// ```
+    struct NestedComponentsAccepted;
+
+    /// A generic parent states the bounds its generic children's records
+    /// need in its own `#[open(bound(..))]`. Without them, the first error
+    /// points at the child's field, the twin of the parent above.
+    ///
+    /// ```compile_fail,E0277
+    /// use yanet_sdk::{ShmLayout, Storage};
+    ///
+    /// #[derive(Storage)]
+    /// #[open(bound(T: Copy + ShmLayout))]
+    /// struct Child<'a, T> {
+    ///     slot: &'a mut T,
+    /// }
+    ///
+    /// #[derive(Storage)]
+    /// struct Parent<'a, T> {
+    ///     child: Child<'a, T>,
+    /// }
+    /// ```
+    struct UnboundedChildRefused;
+
+    /// A field the record cannot store, neither a borrow of the loan, a
+    /// component nor a value without the loan, is refused at the field with
+    /// the SDK's message.
+    ///
+    /// ```compile_fail,E0277
+    /// use core::cell::Cell;
+    ///
+    /// use yanet_sdk::Storage;
+    /// #[derive(Storage)]
+    /// struct Counts<'a> {
+    ///     total: Cell<&'a mut u64>,
+    /// }
+    /// ```
+    struct UnstorableFieldRefused;
+
+    /// The borrow itself is stored, the twin of the refusal above.
+    ///
+    /// ```
+    /// use yanet_sdk::Storage;
+    /// #[derive(Storage)]
+    /// struct Counts<'a> {
+    ///     total: &'a mut u64,
+    /// }
+    /// ```
+    struct StorableFieldAccepted;
+
+    /// A borrow of a component stores nothing: a parent holds the component
+    /// itself.
+    ///
+    /// ```compile_fail
+    /// use yanet_sdk::Storage;
+    /// #[derive(Storage)]
+    /// struct Child<'a> {
+    ///     slot: &'a mut u64,
+    /// }
+    /// #[derive(Storage)]
+    /// struct Parent<'a> {
+    ///     child: &'a mut Child<'a>,
+    /// }
+    /// ```
+    struct ComponentBorrowRefused;
+
+    /// The component held by value is accepted, the twin of the refusal
+    /// above.
+    ///
+    /// ```
+    /// use yanet_sdk::Storage;
+    /// #[derive(Storage)]
+    /// struct Child<'a> {
+    ///     slot: &'a mut u64,
+    /// }
+    /// #[derive(Storage)]
+    /// struct Parent<'a> {
+    ///     child: Child<'a>,
+    /// }
+    /// ```
+    struct ComponentByValueAccepted;
+
+    /// A component links no object: a view linking one derives `Open`.
+    ///
+    /// ```compile_fail
+    /// use yanet_sdk::Storage;
+    /// #[derive(Storage)]
+    /// struct Counts<'a> {
+    ///     total: &'a mut u64,
+    ///     #[object(u64)]
+    ///     linked: &'a u64,
+    /// }
+    /// ```
+    struct ObjectFieldRefused;
+
+    /// A bound in a where clause of the declaration is refused.
+    ///
+    /// ```compile_fail
+    /// use yanet_sdk::{ShmLayout, Storage};
+    /// #[derive(Storage)]
+    /// struct Pool<'a, T>
+    /// where
+    ///     T: Copy + ShmLayout,
+    /// {
+    ///     items: &'a mut [T],
+    /// }
+    /// ```
+    struct WhereBoundRefused;
+
+    /// A bound on a parameter of the declaration is refused.
+    ///
+    /// ```compile_fail
+    /// use yanet_sdk::{ShmLayout, Storage};
+    /// #[derive(Storage)]
+    /// struct Pool<'a, T: Copy + ShmLayout> {
+    ///     items: &'a mut [T],
+    /// }
+    /// ```
+    struct ParamBoundRefused;
+
+    /// An outlives bound is refused too, even one a macro provides with its
+    /// fields.
+    ///
+    /// ```compile_fail
+    /// use yanet_sdk::Storage;
     /// macro_rules! component {
     ///     ($slot:ty, $region:ty) => {
     ///         #[derive(Storage)]
-    ///         struct Pair<'a, T: 'a, U>
-    ///         where
-    ///             U: 'a,
-    ///         {
+    ///         struct Pair<'a, T: 'a, U> {
+    ///             first: $slot,
+    ///             rest: &'a mut $region,
+    ///         }
+    ///     };
+    /// }
+    /// component!(&'a mut T, [U]);
+    /// ```
+    struct OutlivesBoundRefused;
+
+    /// The same component without declaration bounds is accepted, with the
+    /// bounds of its generated impls in `#[open(bound(..))]` and the fields a
+    /// macro provides: the twin of the three refusals above.
+    ///
+    /// ```
+    /// use yanet_sdk::{PerWorker, PrepareCx, ShmLayout, Storage};
+    /// macro_rules! component {
+    ///     ($slot:ty, $region:ty) => {
+    ///         #[derive(Storage)]
+    ///         #[open(bound(T: Copy + ShmLayout, U: Copy + ShmLayout))]
+    ///         struct Pair<'a, T, U> {
     ///             first: $slot,
     ///             rest: &'a mut $region,
     ///         }
@@ -441,31 +761,336 @@ mod doctests {
     /// }
     /// component!(&'a mut T, [U]);
     /// fn fields<T, U>(p: &PairStorage<T, U>) {
-    ///     let _: &PerWorker<T> = &p.first;
-    ///     let _: &PerWorker<[U]> = &p.rest;
+    ///     let _: (&T, &yanet_sdk::Slice<U>) = (&p.first, &p.rest);
     /// }
     /// fn prepare<'p>(
-    ///     p: &'p PairStorage<u32, u64>,
+    ///     p: &'p PerWorker<PairStorage<u32, u64>>,
     ///     cx: &impl PrepareCx<'p>,
     /// ) -> PairPrepared<'p, u32, u64> {
-    ///     p.prepare(cx)
+    ///     p.handle(cx)
     /// }
     /// ```
-    struct WorkerOutlivesAccepted;
+    struct OpenBoundAccepted;
 
-    /// The borrow of the descriptor must cover the prepared handles.
+    /// A where clause relaxing `Sized` alone is accepted, as `?Sized` on the
+    /// parameter is.
+    ///
+    /// ```
+    /// use core::marker::PhantomData;
+    ///
+    /// use yanet_sdk::{PerWorker, PrepareCx, Storage};
+    /// #[derive(Storage)]
+    /// struct Budget<'a, K>
+    /// where
+    ///     K: ?Sized,
+    /// {
+    ///     used: &'a mut u64,
+    ///     key: PhantomData<fn() -> K>,
+    /// }
+    /// fn prepare<'p>(
+    ///     b: &'p PerWorker<BudgetStorage<str>>,
+    ///     cx: &impl PrepareCx<'p>,
+    /// ) -> BudgetPrepared<'p, str> {
+    ///     b.handle(cx)
+    /// }
+    /// ```
+    struct RelaxedWhereAccepted;
+
+    /// Fields of aliases store what the aliased borrows store. A bound of
+    /// `#[open(bound(..))]` naming the loan holds for every loan in the
+    /// record's implementation.
+    ///
+    /// ```
+    /// #![forbid(unsafe_code)]
+    /// use yanet_sdk::{PerWorker, PrepareCx, ShmLayout, Slice, Storage};
+    ///
+    /// type Slot<'a, T> = &'a mut T;
+    /// type Cells<'a, T> = &'a mut [T];
+    ///
+    /// #[derive(Storage)]
+    /// #[open(bound(T: Copy + ShmLayout, Cells<'a, T>: Send))]
+    /// struct Pool<'a, T> {
+    ///     slot: Slot<'a, T>,
+    ///     cells: Cells<'a, T>,
+    /// }
+    ///
+    /// fn fields<T>(pool: &PoolStorage<T>) {
+    ///     let _: (&T, &Slice<T>) = (&pool.slot, &pool.cells);
+    /// }
+    ///
+    /// fn prepare<'p, T: Copy + ShmLayout + Send>(
+    ///     pools: &'p PerWorker<PoolStorage<T>>,
+    ///     cx: &impl PrepareCx<'p>,
+    /// ) -> PoolPrepared<'p, T> {
+    ///     pools.handle(cx)
+    /// }
+    /// ```
+    struct LoanBoundAccepted;
+
+    /// A bound naming the loan quantifies no lifetimes of its own: the
+    /// record's implementation states it for every loan, the twin of the
+    /// component above.
     ///
     /// ```compile_fail
+    /// use yanet_sdk::{ShmLayout, Storage};
+    ///
+    /// type Cells<'a, T> = &'a mut [T];
+    ///
+    /// #[derive(Storage)]
+    /// #[open(bound(T: Copy + ShmLayout, for<'x> Cells<'a, T>: Send))]
+    /// struct Pool<'a, T> {
+    ///     cells: Cells<'a, T>,
+    /// }
+    /// ```
+    struct QuantifiedLoanBoundRefused;
+
+    /// A second lifetime is refused: a record has one loan.
+    ///
+    /// ```compile_fail
+    /// use yanet_sdk::Storage;
+    /// #[derive(Storage)]
+    /// struct Pair<'a, 'b> {
+    ///     first: &'a mut u64,
+    ///     second: &'b mut u64,
+    /// }
+    /// ```
+    struct SecondLifetimeRefused;
+
+    /// Both borrows of the one loan are accepted, the twin of the refusal
+    /// above.
+    ///
+    /// ```
+    /// use yanet_sdk::Storage;
+    /// #[derive(Storage)]
+    /// struct Pair<'a> {
+    ///     first: &'a mut u64,
+    ///     second: &'a mut u64,
+    /// }
+    /// ```
+    struct OneLifetimeAccepted;
+
+    /// `Self` in a field type is refused: in the record it would name the
+    /// record.
+    ///
+    /// ```compile_fail
+    /// use core::marker::PhantomData;
+    ///
+    /// use yanet_sdk::Storage;
+    /// #[derive(Storage)]
+    /// struct Marked<'a> {
+    ///     total: &'a mut u64,
+    ///     marker: PhantomData<fn() -> Self>,
+    /// }
+    /// ```
+    struct SelfFieldRefused;
+
+    /// An explicit type is accepted, the twin of the refusal above.
+    ///
+    /// ```
+    /// use core::marker::PhantomData;
+    ///
+    /// use yanet_sdk::Storage;
+    /// #[derive(Storage)]
+    /// struct Marked<'a> {
+    ///     total: &'a mut u64,
+    ///     marker: PhantomData<fn() -> Marked<'static>>,
+    /// }
+    /// ```
+    struct ExplicitFieldAccepted;
+
+    /// A component implementing `Drop` is refused: a view of an older
+    /// generation never runs code past its call.
+    ///
+    /// ```compile_fail,E0119
+    /// use yanet_sdk::Storage;
+    /// #[derive(Storage)]
+    /// struct Counts<'a> {
+    ///     total: &'a mut u64,
+    /// }
+    /// impl Drop for Counts<'_> {
+    ///     fn drop(&mut self) {
+    ///         *self.total = 0;
+    ///     }
+    /// }
+    /// ```
+    struct ComponentDropRefused;
+
+    /// A method doing the same is accepted, the twin of the refusal above.
+    ///
+    /// ```
+    /// use yanet_sdk::Storage;
+    /// #[derive(Storage)]
+    /// struct Counts<'a> {
+    ///     total: &'a mut u64,
+    /// }
+    /// impl Counts<'_> {
+    ///     fn reset(&mut self) {
+    ///         *self.total = 0;
+    ///     }
+    /// }
+    /// ```
+    struct ResetMethodAccepted;
+
+    /// A live component is not `Clone`, as it borrows its values mutably.
+    ///
+    /// ```compile_fail,E0599
+    /// use yanet_sdk::Storage;
+    /// #[derive(Storage)]
+    /// struct Counts<'a> {
+    ///     total: &'a mut u64,
+    /// }
+    /// fn twice<'a>(counts: Counts<'a>) -> [Counts<'a>; 2] {
+    ///     [counts.clone(), counts]
+    /// }
+    /// ```
+    struct LiveCloneRefused;
+
+    /// Nor is it `Copy`.
+    ///
+    /// ```compile_fail,E0277
+    /// use yanet_sdk::Storage;
+    /// #[derive(Storage)]
+    /// struct Counts<'a> {
+    ///     total: &'a mut u64,
+    /// }
+    /// fn copied<T: Copy>(_: T) {}
+    /// fn copy(counts: Counts<'_>) {
+    ///     copied(counts);
+    /// }
+    /// ```
+    struct LiveCopyRefused;
+
+    /// Moved once, or reborrowed, it is accepted: the twin of the two
+    /// refusals above.
+    ///
+    /// ```
+    /// use yanet_sdk::Storage;
+    /// #[derive(Storage)]
+    /// struct Counts<'a> {
+    ///     total: &'a mut u64,
+    /// }
+    /// fn once(counts: Counts<'_>) -> [Counts<'_>; 1] {
+    ///     [counts]
+    /// }
+    /// fn reborrow<'s>(counts: &'s mut Counts<'_>) -> Counts<'s> {
+    ///     Counts { total: &mut *counts.total }
+    /// }
+    /// ```
+    struct LiveMoveAccepted;
+
+    /// A prepare step makes and keeps a component's handles but cannot open
+    /// them.
+    ///
+    /// ```compile_fail,E0133
+    /// use yanet_sdk::{Open, PerWorker, PrepareCx, Storage};
+    /// #[derive(Storage)]
+    /// struct Counts<'a> {
+    ///     total: &'a mut u64,
+    /// }
+    /// fn early<'p>(counts: &'p PerWorker<CountsStorage>, cx: &impl PrepareCx<'p>) {
+    ///     let mut prepared = counts.handle(cx);
+    ///     *prepared.open().total += 1;
+    /// }
+    /// ```
+    struct OpenDuringPreparationRefused;
+
+    /// It keeps them unopened, the twin of the refusal above.
+    ///
+    /// ```
+    /// use yanet_sdk::{PerWorker, PrepareCx, Storage};
+    /// #[derive(Storage)]
+    /// struct Counts<'a> {
+    ///     total: &'a mut u64,
+    /// }
+    /// fn early<'p>(
+    ///     counts: &'p PerWorker<CountsStorage>,
+    ///     cx: &impl PrepareCx<'p>,
+    /// ) -> CountsPrepared<'p> {
+    ///     counts.handle(cx)
+    /// }
+    /// ```
+    struct HandleDuringPreparationAccepted;
+
+    /// A record is not the component: the algorithm takes the live value.
+    ///
+    /// ```compile_fail,E0308
+    /// use yanet_sdk::Storage;
+    /// #[derive(Storage)]
+    /// struct Counts<'a> {
+    ///     total: &'a mut u64,
+    /// }
+    /// fn bump(counts: &mut Counts<'_>) {
+    ///     *counts.total += 1;
+    /// }
+    /// fn misplaced(record: &mut CountsStorage) {
+    ///     bump(record);
+    /// }
+    /// ```
+    struct RecordAsComponentRefused;
+
+    /// The component borrowing the record's value is accepted, the twin of
+    /// the refusal above.
+    ///
+    /// ```
+    /// use yanet_sdk::Storage;
+    /// #[derive(Storage)]
+    /// struct Counts<'a> {
+    ///     total: &'a mut u64,
+    /// }
+    /// fn bump(counts: &mut Counts<'_>) {
+    ///     *counts.total += 1;
+    /// }
+    /// let mut record = CountsStorage { total: 1 };
+    /// bump(&mut Counts { total: &mut record.total });
+    /// assert_eq!(2, record.total);
+    /// ```
+    struct ComponentOverRecordAccepted;
+
+    /// A record placed without a wrapper has no handle a worker can make.
+    ///
+    /// ```compile_fail,E0599
     /// use yanet_sdk::{PrepareCx, Storage};
     /// #[derive(Storage)]
     /// struct Counts<'a> {
     ///     total: &'a mut u64,
     /// }
-    /// fn escape<'p>(counts: &CountsStorage, cx: &impl PrepareCx<'p>) -> CountsPrepared<'p> {
-    ///     counts.prepare(cx)
+    /// fn unplaced<'p>(counts: &'p CountsStorage, cx: &impl PrepareCx<'p>) {
+    ///     let _ = counts.prepare(cx);
     /// }
     /// ```
-    struct ShortStorageLoanRefused;
+    struct UnplacedRecordRefused;
+
+    /// Nor does calling the trait's function without `unsafe`.
+    ///
+    /// ```compile_fail,E0133
+    /// use yanet_sdk::{PrepareCx, Record, Storage};
+    /// #[derive(Storage)]
+    /// struct Counts<'a> {
+    ///     total: &'a mut u64,
+    /// }
+    /// fn unplaced<'p>(counts: &'p CountsStorage, cx: &impl PrepareCx<'p>) {
+    ///     let _ = Record::prepare(counts, cx);
+    /// }
+    /// ```
+    struct UnplacedRecordPrepareRefused;
+
+    /// A record placed per worker has a handle, the twin of the two refusals
+    /// above.
+    ///
+    /// ```
+    /// use yanet_sdk::{PerWorker, PrepareCx, Storage};
+    /// #[derive(Storage)]
+    /// struct Counts<'a> {
+    ///     total: &'a mut u64,
+    /// }
+    /// fn placed<'p>(
+    ///     counts: &'p PerWorker<CountsStorage>,
+    ///     cx: &impl PrepareCx<'p>,
+    /// ) -> CountsPrepared<'p> {
+    ///     counts.handle(cx)
+    /// }
+    /// ```
+    struct PlacedRecordAccepted;
 
     /// A field that is not shared-memory data, such as `bool`, is refused.
     ///

@@ -1,11 +1,11 @@
 //! Miri reach of per-worker chunks: a handler opens its worker's chunks
-//! through the handle its prepare step made and changes values on both sides
-//! of a chunk boundary, one at a time and two at once, next to other workers'
-//! chunks, and a commit refuses a prepared value whose handles lend one chunk
-//! twice.
+//! through the handle its prepare step made on its worker's record and changes
+//! values on both sides of a chunk boundary, one at a time and two at once,
+//! next to other workers' chunks, and a commit refuses a prepared value whose
+//! handles lend one chunk twice.
 
 use alloc::vec::Vec;
-use core::assert_matches;
+use core::{assert_matches, mem::offset_of};
 
 use yanet_sdk::{Open, Storage};
 use yanet_sdk_testing::BlockArena;
@@ -26,46 +26,57 @@ struct Counts<'cx, T> {
     bias: u64,
 }
 
-/// Lays out a table with independent zeroed blocks of the requested lengths.
+/// The configuration of the modules: a record of counts per worker.
+type Config = PerWorker<CountsStorage<u64>>;
+
+/// Lays out a record of counts per worker, each with its own table of
+/// independent zeroed blocks of the requested lengths and the bias, and
+/// returns each worker's blocks.
 ///
 /// # Safety
 ///
-/// The address is a per-worker chunks field in an unreferenced arena block.
-/// Each row must have at least one block. All but the last must contain
-/// the full positive width, and the last must hold one to that many values.
-unsafe fn lay_out_chunks(arena: &'static BlockArena, field: usize, width: usize, lengths: &[usize]) -> Vec<Vec<usize>> {
-    let chunks = lengths.len();
-    let table = arena.alloc(WORKERS * chunks * size_of::<isize>()).as_ptr().addr();
+/// The address is a per-worker field of count records in an unreferenced
+/// arena block. Each row must have at least one block. All but the last must
+/// contain the full positive width, and the last must hold one to that many
+/// values.
+unsafe fn lay_out_chunks(
+    arena: &'static BlockArena,
+    field: usize,
+    width: usize,
+    lengths: &[usize],
+    bias: u64,
+) -> Vec<Vec<usize>> {
+    let alloc = |size: usize| arena.alloc(size).as_ptr().addr();
+    let slots = alloc(Config::block_size(WORKERS).expect("block size"));
     let blocks: Vec<Vec<usize>> = (0..WORKERS)
         .map(|_| {
             lengths
                 .iter()
-                .map(|&len| {
-                    let size = PerWorker::<Chunks<u64>>::chunk_block(len).expect("chunk size");
-                    arena.alloc(size).as_ptr().addr()
-                })
+                .map(|&len| alloc(Chunks::<u64>::chunk_block(len).expect("chunk size")))
                 .collect()
         })
         .collect();
-    // SAFETY: the table holds a word per chunk of every worker, just
-    // allocated, and the field its four words (caller contract).
+    // SAFETY: the field holds its two words, each record lies in the slot
+    // block, and each table holds a word per chunk, all just allocated
+    // (caller contract).
     unsafe {
+        write(arena, field, [slots as isize - field as isize, WORKERS as isize]);
         for (worker, row) in blocks.iter().enumerate() {
+            let record = Config::first_slot(slots) + worker * Config::STRIDE;
+            let table = alloc(row.len() * size_of::<isize>());
             for (chunk, block) in row.iter().enumerate() {
-                let entry = table + (worker * chunks + chunk) * size_of::<isize>();
+                let entry = table + chunk * size_of::<isize>();
                 write(arena, entry, *block as isize - entry as isize);
             }
+            let values = record + offset_of!(CountsStorage<u64>, values);
+            let len = lengths.iter().sum::<usize>();
+            write(
+                arena,
+                values,
+                [table as isize - values as isize, len as isize, width as isize],
+            );
+            write(arena, record + offset_of!(CountsStorage<u64>, bias), bias);
         }
-        write(
-            arena,
-            field,
-            [
-                table as isize - field as isize,
-                WORKERS as isize,
-                lengths.iter().sum::<usize>() as isize,
-                width as isize,
-            ],
-        );
     }
     blocks
 }
@@ -78,7 +89,7 @@ fn values<M: Module>(ectx: &Ectx<M>, blocks: &[Vec<usize>], lengths: &[usize]) -
             row.iter()
                 .zip(lengths)
                 .map(|(&block, &len)| {
-                    let first = PerWorker::<Chunks<u64>>::first_element(block);
+                    let first = Chunks::<u64>::first_element(block);
                     (0..len)
                         // SAFETY: each value lies in its chunk, aligned, and
                         // was zeroed by the arena or written by a handler that
@@ -97,7 +108,7 @@ struct Tally;
 
 impl Module for Tally {
     const NAME: &'static str = "tally";
-    type Config = CountsStorage<u64>;
+    type Config = Config;
     type Prepared<'p> = CountsPrepared<'p, u64>;
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
@@ -112,19 +123,18 @@ impl Module for Tally {
     }
 
     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
-        cx.config().prepare(cx)
+        cx.config().handle(cx)
     }
 }
 
 #[test]
 fn test_per_worker_chunks_opened_values_change_in_place_across_calls() {
     let mut blocks = Vec::new();
-    // SAFETY: the configuration holds the table for all workers followed
-    // by the bias. The module needs no counters or redirects.
+    // SAFETY: the configuration holds a record for every worker, its table
+    // and its bias. The module needs no counters or redirects.
     let mut ectx = unsafe {
         Ectx::<Tally>::on_worker(1, &[], |arena, body, _| {
-            blocks = lay_out_chunks(arena, body, 3, &ROW);
-            write(arena, body + core::mem::offset_of!(CountsStorage<u64>, bias), 4u64);
+            blocks = lay_out_chunks(arena, body, 3, &ROW, 4);
         })
     };
 
@@ -146,7 +156,7 @@ fn test_per_worker_chunks_handle_claims_each_chunk_of_its_worker() {
     // SAFETY: as above.
     let ectx = unsafe {
         Ectx::<Tally>::on_worker(1, &[], |arena, body, _| {
-            blocks = lay_out_chunks(arena, body, 3, &ROW);
+            blocks = lay_out_chunks(arena, body, 3, &ROW, 0);
         })
     };
 
@@ -156,7 +166,7 @@ fn test_per_worker_chunks_handle_claims_each_chunk_of_its_worker() {
         blocks[1]
             .iter()
             .zip(ROW)
-            .map(|(&block, len)| (PerWorker::<Chunks<u64>>::first_element(block), len * size_of::<u64>()))
+            .map(|(&block, len)| (Chunks::<u64>::first_element(block), len * size_of::<u64>()))
             .collect::<Vec<_>>(),
         claims
     );
@@ -168,7 +178,7 @@ fn test_per_worker_chunks_of_a_power_of_two_length_split_by_shift() {
     // SAFETY: as above, with chunks of four values.
     let mut ectx = unsafe {
         Ectx::<Tally>::on_worker(2, &[], |arena, body, _| {
-            blocks = lay_out_chunks(arena, body, 4, &[4, 4]);
+            blocks = lay_out_chunks(arena, body, 4, &[4, 4], 0);
         })
     };
 
@@ -183,9 +193,21 @@ fn test_per_worker_chunks_of_a_power_of_two_length_split_by_shift() {
 
 #[test]
 fn test_per_worker_chunks_of_no_table_claim_and_give_nothing() {
-    // SAFETY: a null table exposes no blocks to any worker, even with
-    // nonzero length and width. The module needs no counters or redirects.
-    let mut ectx = unsafe { Ectx::<Tally>::on_worker(2, &[0, WORKERS as u64, 9, 3], |_, _, _| {}) };
+    // SAFETY: each worker's record holds a null table, which exposes no
+    // blocks, even with nonzero length and width. The module needs no
+    // counters or redirects.
+    let mut ectx = unsafe {
+        Ectx::<Tally>::on_worker(2, &[], |arena, body, _| {
+            let slots = arena
+                .alloc(Config::block_size(WORKERS).expect("block size"))
+                .as_ptr()
+                .addr();
+            write(arena, body, [slots as isize - body as isize, WORKERS as isize]);
+            for worker in 0..WORKERS {
+                write(arena, Config::first_slot(slots) + worker * Config::STRIDE, [0u64, 9, 3]);
+            }
+        })
+    };
 
     ectx.run(&mut numbered(3));
 
@@ -201,7 +223,7 @@ struct Carry;
 
 impl Module for Carry {
     const NAME: &'static str = "carry";
-    type Config = CountsStorage<u64>;
+    type Config = Config;
     type Prepared<'p> = CountsPrepared<'p, u64>;
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
@@ -217,23 +239,23 @@ impl Module for Carry {
     }
 
     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
-        cx.config().prepare(cx)
+        cx.config().handle(cx)
     }
 }
 
 #[test]
 fn test_per_worker_chunks_only_block_can_be_short() {
     let mut blocks = Vec::new();
-    // SAFETY: the single block contains the three values the field declares.
+    // SAFETY: the single block contains the three values the record declares.
     let mut ectx = unsafe {
         Ectx::<Carry>::on_worker(1, &[], |arena, body, _| {
-            blocks = lay_out_chunks(arena, body, 8, &[3]);
+            blocks = lay_out_chunks(arena, body, 8, &[3], 0);
         })
     };
 
     let mut claims = Vec::new();
     ectx.prepared().claims(&mut |first, bytes| claims.push((first, bytes)));
-    let first = PerWorker::<Chunks<u64>>::first_element(blocks[1][0]);
+    let first = Chunks::<u64>::first_element(blocks[1][0]);
     assert_eq!(vec![(first, 3 * size_of::<u64>())], claims);
 
     // Pairs (0, 1) and (1, 2) succeed. Accepting (2, 3) would increment
@@ -245,11 +267,11 @@ fn test_per_worker_chunks_only_block_can_be_short() {
 #[test]
 fn test_per_worker_chunks_disjoint_values_change_together_within_and_across_chunks() {
     let mut blocks = Vec::new();
-    // SAFETY: each worker has two full blocks of three and a tail of two
-    // in the field at the start of the configuration.
+    // SAFETY: each worker's record has two full blocks of three and a tail
+    // of two, in the field at the start of the configuration.
     let mut ectx = unsafe {
         Ectx::<Carry>::on_worker(1, &[], |arena, body, _| {
-            blocks = lay_out_chunks(arena, body, 3, &ROW);
+            blocks = lay_out_chunks(arena, body, 3, &ROW, 0);
         })
     };
 
@@ -263,13 +285,13 @@ fn test_per_worker_chunks_disjoint_values_change_together_within_and_across_chun
     );
 }
 
-/// Keeps two handles on its worker's chunks, made by resolving one field
-/// twice, and passes every packet.
+/// Keeps two handles on its worker's chunks, made by preparing its worker's
+/// record twice, and passes every packet.
 struct Twice;
 
 impl Module for Twice {
     const NAME: &'static str = "twice";
-    type Config = CountsStorage<u64>;
+    type Config = Config;
     type Prepared<'p> = (CountsPrepared<'p, u64>, CountsPrepared<'p, u64>);
 
     fn handle<'id>(_: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
@@ -277,17 +299,17 @@ impl Module for Twice {
     }
 
     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
-        (cx.config().prepare(cx), cx.config().prepare(cx))
+        (cx.config().handle(cx), cx.config().handle(cx))
     }
 }
 
 #[test]
 fn test_per_worker_chunks_handles_of_one_field_resolved_twice_are_refused() {
-    // SAFETY: the setup lays out the field the configuration starts with,
-    // chunks for every worker; the module redirects no packet.
+    // SAFETY: the setup lays out the field the configuration starts with, a
+    // record of chunks for every worker. The module redirects no packet.
     let committed = unsafe {
         Ectx::<Twice>::try_on_worker(0, &[], |arena, body, _| {
-            lay_out_chunks(arena, body, 3, &ROW);
+            lay_out_chunks(arena, body, 3, &ROW, 0);
         })
     };
 

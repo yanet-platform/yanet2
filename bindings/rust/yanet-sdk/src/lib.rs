@@ -67,15 +67,22 @@
 //! values per worker, each its own block, built from one value repeated over a
 //! length chosen at build time, which the handler opens in place through the
 //! [`WorkerSlice`] handle its prepare step keeps. State too large for one
-//! block, such as a session table, is a `PerWorker<Chunks<T>>` field: chunks of
-//! values per worker, each its own block, which the handler opens through the
-//! [`WorkerChunks`] handle to a [`ChunksMut`] addressing them by one index.
+//! block, such as a session table, is a `PerWorker<Chunks<T>>` field: a
+//! [`Chunks`] descriptor per worker, whose chunks of values are each a block of
+//! their own, which the handler opens through the [`WorkerChunks`] handle to a
+//! [`ChunksMut`] addressing them by one index.
 //!
-//! [`macro@Storage`] derives a component's persistent descriptor, preparation
-//! and opening. Worker slots, slices and chunks stay private to each worker.
-//! Inline values live once in the descriptor and are copied at preparation
-//! and on each [`Cx::split`]. A larger `#[derive(Open)]` view can include
-//! that component alongside counters, links or separately supplied values.
+//! [`macro@Storage`] derives a component's record, what each of its fields
+//! borrows without placement, and its preparation and opening. A borrowed
+//! value is stored as it is, a slice by a [`Slice`] descriptor, chunks by a
+//! [`Chunks`] descriptor and a nested component by its own record, named
+//! through the [`trait@Storage`] trait. A parent places the record, as
+//! `PerWorker<R>` places one whole record per worker, which stays private to
+//! that worker, and its handle prepares the record to the component's
+//! prepared value. Values without the loan live in the record and are copied
+//! at preparation and on each [`Cx::split`]. A larger `#[derive(Open)]` view
+//! can include that component alongside counters, links or separately
+//! supplied values.
 //!
 //! State that outlives the configurations, rebuilt whole on every update, is
 //! an [`Object`]: built the same way, with counters of the object's own,
@@ -164,8 +171,9 @@ pub use yanet_sys::{
         AsObjectLink, Batch, BoundCounter, BoundTaggedCounters, Chunks, ChunksMut, CommitCx, Counter, CounterLayout,
         CounterRef, Cx, Device, DeviceRef, Gauge, Lend, Module, ModuleConfig, ModuleCx, Object, ObjectCommitCx,
         ObjectConfig, ObjectCounter, ObjectLink, ObjectRef, ObjectSlice, ObjectsMut, Open, OuterDscp, Packet,
-        PacketMeta, PacketView, ParseError, PerWorker, PhysicalPort, PrepareCx, ResizeError, Rss, TaggedCounter,
-        TaggedCounters, TaggedCountersRef, Traffic, TunnelError, Verdict, WorkerChunks, WorkerSlice, WorkerSlot,
+        PacketMeta, PacketView, ParseError, PerWorker, PhysicalPort, PrepareCx, Record, RecordOf, ResizeError, Rss,
+        Slice, Storage, TaggedCounter, TaggedCounters, TaggedCountersRef, Traffic, TunnelError, Verdict, WorkerChunks,
+        WorkerSlice, WorkerSlot,
     },
 };
 
@@ -173,7 +181,7 @@ pub use yanet_sys::{
 pub mod prelude {
     pub use crate::{
         Batch, BoundCounter, Chunks, ChunksMut, Counter, CounterRef, Cx, Device, Module, Open, Packet, PerWorker,
-        PrepareCx, ShmBox, ShmLayout, Storage, Traffic, Verdict, WorkerChunks, WorkerSlice, WorkerSlot,
+        PrepareCx, ShmBox, ShmLayout, Slice, Storage, Traffic, Verdict, WorkerChunks, WorkerSlice, WorkerSlot,
     };
 }
 
@@ -181,7 +189,7 @@ pub mod prelude {
 #[doc(hidden)]
 pub mod __private {
     pub use yanet_shm::shm::{MAX_ALIGN, ShmLayout};
-    pub use yanet_sys::dp::{ObjectRef, Open, View};
+    pub use yanet_sys::dp::{ObjectRef, Open, Record, View};
 }
 
 /// Doc tests that pin what a configuration refuses, with the compile error

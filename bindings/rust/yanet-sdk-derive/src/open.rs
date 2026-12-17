@@ -1,10 +1,10 @@
-//! Call views, with or without a persistent worker descriptor.
+//! Call views, with or without the placement-free record of a component.
 
 use proc_macro2::{Span, TokenStream};
-use quote::{format_ident, quote, quote_spanned};
+use quote::{ToTokens, format_ident, quote, quote_spanned};
 use syn::{
-    Data, DeriveInput, Fields, GenericArgument, Generics, Ident, Lifetime, PathArguments, Token, Type, TypeParamBound,
-    WherePredicate,
+    Data, DeriveInput, Fields, GenericArgument, GenericParam, Generics, Ident, Lifetime, PathArguments, Token,
+    TraitBoundModifier, Type, TypeParamBound, WherePredicate,
     parse::Parse,
     spanned::Spanned,
     visit::{self, Visit},
@@ -137,106 +137,142 @@ fn bound_payloads(ty: &Type, sdk: &Ident, generics: &mut Generics) {
     }
 }
 
-/// A complete descriptor supplies every field. A call-only view can also
+/// A component's record supplies every field. A call-only view can also
 /// combine inputs prepared separately.
 pub enum Derive {
     Open,
     Storage,
 }
 
-/// Maps a direct worker borrow to the shape its handle opens.
-fn worker_shape(ty: &Type, call: &Lifetime, sdk: &Ident) -> syn::Result<TokenStream> {
-    let ty = ungroup(ty);
-    let unsupported = || {
+/// Refuses what would put a bound on a component's record or make its
+/// fields mean something else there: a bound on the declaration, other than
+/// `?Sized`, and a bound on the loan.
+///
+/// Bounds belong on implementations, the generated ones included, through
+/// `#[open(bound(..))]`. The record and the prepared twin keep none, so a
+/// generic parent naming the record gets no implied bound.
+fn check_component(generics: &Generics) -> syn::Result<()> {
+    let refused = |spanned: &dyn ToTokens| {
         syn::Error::new_spanned(
-            ty,
-            "Storage borrows must be &'a mut T, &'a mut [T] or ChunksMut<'a, T> with the call lifetime; use Open for other views",
+            spanned,
+            "Storage takes no bounds on the component's declaration but `?Sized`; put them on impls, and those of the derive in #[open(bound(..))]",
         )
     };
-    let (lifetime, payload, shape) = match ty {
-        Type::Reference(reference) if reference.mutability.is_some() => {
-            let payload = ungroup(&reference.elem);
-            (
-                reference.lifetime.as_ref().ok_or_else(unsupported)?,
-                payload,
-                quote!(#payload),
-            )
+    let relaxed = |bound: &TypeParamBound| matches!(bound, TypeParamBound::Trait(bound) if matches!(bound.modifier, TraitBoundModifier::Maybe(..)));
+    for predicate in generics.where_clause.iter().flat_map(|clause| &clause.predicates) {
+        match predicate {
+            WherePredicate::Type(bound) if bound.lifetimes.is_none() && bound.bounds.iter().all(relaxed) => {}
+            predicate => return Err(refused(predicate)),
         }
-        _ if named(ty, "ChunksMut") => {
-            let mut args = arguments(ty);
-            let (Some(GenericArgument::Lifetime(lt)), Some(GenericArgument::Type(payload)), None) =
-                (args.next(), args.next(), args.next())
-            else {
-                return Err(unsupported());
-            };
-            (lt, payload, quote!(#sdk::Chunks<#payload>))
-        }
-        _ => return Err(unsupported()),
-    };
-    if lifetime.ident != call.ident || names(payload, call).found {
-        return Err(unsupported());
     }
-    Ok(shape)
+    for param in &generics.params {
+        match param {
+            GenericParam::Lifetime(lifetime) if !lifetime.bounds.is_empty() => return Err(refused(lifetime)),
+            GenericParam::Type(ty) => {
+                if let Some(bound) = ty.bounds.iter().find(|bound| !relaxed(bound)) {
+                    return Err(refused(bound));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
-/// Outliving the call constrains borrowing, not the persistent descriptor.
+/// The record's type of a field that names the loan, spanned at the field,
+/// so that a field the record cannot store fails there: what a mutable
+/// borrow of the loan borrows, its value or a `Slice` of its values, and
+/// any other type's record, named through `Storage`. The loan becomes
+/// `'static` in the record's types alone.
 ///
-/// Preserve unrelated bounds, including those needed to name a field's
-/// associated type. A trait parameterized by the call has no such spelling
-/// outside the call.
-fn storage_generics(input: &Generics, call: &Lifetime) -> syn::Result<Generics> {
-    let keep = |bound: &TypeParamBound| !matches!(bound, TypeParamBound::Lifetime(lt) if lt.ident == call.ident);
-    let mut layout = input.clone();
-    layout.params = layout.params.into_iter().skip(1).collect();
-    for ty in layout.type_params_mut() {
-        ty.bounds = core::mem::take(&mut ty.bounds).into_iter().filter(keep).collect();
+/// A shared borrow and a mutable borrow of a type that borrows too, such as
+/// a component, store nothing and are refused.
+fn record_field(ty: &Type, call: &Lifetime, sdk: &Ident) -> syn::Result<TokenStream> {
+    let span = ty.span();
+    // The crate's alias at the field, so that an error naming the type
+    // points there rather than at the derive.
+    let sdk = Ident::new(&sdk.to_string(), span);
+    let ty = ungroup(ty);
+    if let Type::Reference(reference) = ty {
+        let loan = reference
+            .lifetime
+            .as_ref()
+            .is_some_and(|lifetime| lifetime.ident == call.ident);
+        let payload = ungroup(&reference.elem);
+        if reference.mutability.is_none() || !loan || names(payload, call).found {
+            return Err(syn::Error::new_spanned(
+                ty,
+                "a component field borrows `&'a mut T`, `&'a mut [T]` or `ChunksMut<'a, T>` for its loan, or is a component; a shared borrow, or a borrow of a component, stores nothing",
+            ));
+        }
+        return Ok(match payload {
+            Type::Slice(slice) => {
+                let element = &slice.elem;
+                quote_spanned!(span=> #sdk::Slice<#element>)
+            }
+            payload => quote_spanned!(span=> #payload),
+        });
     }
-    if let Some(clause) = &mut layout.where_clause {
-        clause.predicates = core::mem::take(&mut clause.predicates)
-            .into_iter()
-            .filter_map(|mut predicate| {
-                match &mut predicate {
-                    WherePredicate::Lifetime(_) => return None,
-                    WherePredicate::Type(ty) => {
-                        ty.bounds = core::mem::take(&mut ty.bounds).into_iter().filter(keep).collect();
-                        if ty.bounds.is_empty() {
-                            return None;
-                        }
-                    }
-                    _ => {}
-                }
-                Some(predicate)
-            })
-            .collect();
+    let mut ty = ty.clone();
+    Rename {
+        from: call,
+        to: &Lifetime::new("'static", span),
     }
-    let mut names = Names {
+    .visit_type_mut(&mut ty);
+    Ok(quote_spanned!(span=> #sdk::RecordOf<#ty>))
+}
+
+/// A predicate of `#[open(bound(..))]` as the record's implementation states
+/// it: for every loan when it names the loan, which that implementation has
+/// not.
+fn record_bound(predicate: &WherePredicate, call: &Lifetime, p: &Lifetime) -> syn::Result<WherePredicate> {
+    let mut found = Names {
         lifetime: call,
         found: false,
         self_type: None,
     };
-    names.visit_generics(&layout);
-    if names.found {
-        return Err(syn::Error::new_spanned(
-            input,
-            "Storage cannot persist a type that depends on the call lifetime",
-        ));
+    found.visit_where_predicate(predicate);
+    if !found.found {
+        return Ok(predicate.clone());
     }
-    Ok(layout)
+    let mut renamed = predicate.clone();
+    Rename { from: call, to: p }.visit_where_predicate_mut(&mut renamed);
+    match renamed {
+        WherePredicate::Type(mut bound) if bound.lifetimes.is_none() => {
+            bound.lifetimes = Some(syn::parse_quote!(for<#p>));
+            Ok(WherePredicate::Type(bound))
+        }
+        _ => Err(syn::Error::new_spanned(
+            predicate,
+            "a bound naming the loan of a Storage component must be a type's bound without its own `for<..>`",
+        )),
+    }
 }
 
 pub fn expand(input: &DeriveInput, derive: Derive) -> syn::Result<TokenStream> {
     let name = &input.ident;
+    let storage = matches!(derive, Derive::Storage);
     let Data::Struct(data) = &input.data else {
         return Err(syn::Error::new(name.span(), "Open can only be derived for a struct"));
     };
     let mut lifetimes = input.generics.lifetimes();
     let (Some(call), None) = (lifetimes.next(), lifetimes.next()) else {
-        return Err(syn::Error::new(
-            input.generics.span(),
-            "Open requires one lifetime: that of the handler's call the view lives for",
-        ));
+        let message = if storage {
+            "Storage requires one lifetime: the loan of what the component borrows"
+        } else {
+            "Open requires one lifetime: that of the handler's call the view lives for"
+        };
+        let span = input
+            .generics
+            .lifetimes()
+            .nth(1)
+            .map_or(input.generics.span(), Spanned::span);
+        return Err(syn::Error::new(span, message));
     };
     let call = &call.lifetime;
+    if storage {
+        check_component(&input.generics)?;
+    }
     let sdk = Ident::new(&format!("__yanet_sdk_open_for_{name}"), Span::mixed_site());
     let private = quote!(#sdk::__private);
     let prepared = format_ident!("{}Prepared", name);
@@ -258,6 +294,7 @@ pub fn expand(input: &DeriveInput, derive: Derive) -> syn::Result<TokenStream> {
         })
         .collect();
     generics.make_where_clause().predicates.extend(outlives);
+    let mut bounds = Vec::new();
     for attr in input.attrs.iter().filter(|attr| attr.path().is_ident("open")) {
         attr.parse_nested_meta(|meta| {
             if !meta.path.is_ident("bound") {
@@ -265,25 +302,38 @@ pub fn expand(input: &DeriveInput, derive: Derive) -> syn::Result<TokenStream> {
             }
             let content;
             syn::parenthesized!(content in meta.input);
-            let mut predicates = content.parse_terminated(WherePredicate::parse, Token![,])?;
-            for predicate in &mut predicates {
-                Rename { from: call, to: &p }.visit_where_predicate_mut(predicate);
-            }
-            generics.make_where_clause().predicates.extend(predicates);
+            bounds.extend(content.parse_terminated(WherePredicate::parse, Token![,])?);
             Ok(())
         })?;
+    }
+    for predicate in &bounds {
+        let mut predicate = predicate.clone();
+        Rename { from: call, to: &p }.visit_where_predicate_mut(&mut predicate);
+        generics.make_where_clause().predicates.push(predicate);
     }
     let mut opened = input.generics.clone();
     Rename { from: call, to: &a }.visit_generics_mut(&mut opened);
     let (_, opened_generics, _) = opened.split_for_impl();
     let (view_impl_generics, view_generics, view_where) = input.generics.split_for_impl();
 
-    if matches!(derive, Derive::Storage) && !matches!(data.fields, Fields::Named(_)) {
+    if storage && !matches!(data.fields, Fields::Named(..)) {
         return Err(syn::Error::new_spanned(&data.fields, "Storage requires named fields"));
     }
-    let mut descriptors = Vec::new();
+    // The record's own parameters: the component's but the loan, with what
+    // its implementation of `Record` requires.
+    let mut record_generics = input.generics.clone();
+    record_generics.params = record_generics.params.into_iter().skip(1).collect();
+    let mut record_bounds = record_generics.clone();
+    if storage {
+        for predicate in &bounds {
+            let predicate = record_bound(predicate, call, &p)?;
+            record_bounds.make_where_clause().predicates.push(predicate);
+        }
+    }
+    let record_ptr = Ident::new("record", Span::mixed_site());
+    let record_cx = Ident::new("cx", Span::mixed_site());
+    let mut record_fields = Vec::new();
     let mut preparations = Vec::new();
-    let mut inline_types = Vec::new();
     let mut stored_fields = Vec::new();
     let mut opens = Vec::new();
     let mut claims = Vec::new();
@@ -336,23 +386,44 @@ pub fn expand(input: &DeriveInput, derive: Derive) -> syn::Result<TokenStream> {
         };
         let field_vis = &field.vis;
         let prefix = field.ident.as_ref().map(|ident| quote!(#ident:));
-        if matches!(derive, Derive::Storage) {
+        if storage {
             if let Some(span) = dependencies.self_type {
                 return Err(syn::Error::new(
                     span,
-                    "Self would refer to the generated descriptor instead of the view; use an explicit field type",
+                    "Self would refer to the generated record instead of the component; use an explicit field type",
                 ));
             }
-            if handle.is_some() || matches!(ungroup(&field.ty), Type::Reference(_)) {
-                let shape = worker_shape(&field.ty, call, &sdk)?;
-                let doc = format!("Worker storage for {viewed}.");
-                descriptors.push(quote!(#[doc = #doc] #field_vis #prefix #sdk::PerWorker<#shape>));
-                preparations.push(quote!(#member: self.#member.handle(cx)));
+            if object.is_some() {
+                return Err(syn::Error::new_spanned(
+                    &field.ty,
+                    "a component stores no object link; use Open for a view that links objects",
+                ));
+            }
+            let field_ty = &field.ty;
+            if dependencies.found {
+                let stored = record_field(field_ty, call, &sdk)?;
+                let doc = format!("What {viewed} borrows.");
+                record_fields.push(quote!(#[doc = #doc] #field_vis #prefix #stored));
+                // At the field, so that an unmet bound of the child's record
+                // points there.
+                preparations.push(
+                    quote_spanned!(span=> #member: #private::Record::prepare(&raw const (*#record_ptr).#member, #record_cx)),
+                );
+                let mut lent = field_ty.clone();
+                Rename {
+                    from: call,
+                    to: &Lifetime::new("'static", span),
+                }
+                .visit_type_mut(&mut lent);
+                bound_payloads(&lent, &sdk, &mut record_bounds);
             } else {
-                let doc = format!("Inline value copied to {viewed}.");
-                descriptors.push(quote!(#[doc = #doc] #field_vis #prefix #ty));
-                preparations.push(quote!(#member: self.#member));
-                inline_types.push(&field.ty);
+                let doc = format!("Copied to {viewed} at preparation.");
+                record_fields.push(quote!(#[doc = #doc] #field_vis #prefix #field_ty));
+                preparations.push(quote!(#member: (&raw const (*#record_ptr).#member).read()));
+                record_bounds
+                    .make_where_clause()
+                    .predicates
+                    .push(syn::parse_quote!(#field_ty: ::core::marker::Copy + #sdk::ShmLayout));
             }
         }
         let (stored, value, about) = match handle {
@@ -380,38 +451,103 @@ pub fn expand(input: &DeriveInput, derive: Derive) -> syn::Result<TokenStream> {
     }
     let (impl_generics, _, where_clause) = generics.split_for_impl();
 
-    let storage = match derive {
-        Derive::Open => None,
-        Derive::Storage => {
-            let layout = format_ident!("{name}Storage");
-            let layout_doc = format!("Persistent worker storage for [`{name}`].");
-            let layout_generics = storage_generics(&input.generics, call)?;
-            let (params, args, layout_where) = layout_generics.split_for_impl();
-            let predicates = where_clause.into_iter().flat_map(|clause| &clause.predicates);
-
-            // Only preparation reads the inline values from shared memory.
-            Some(quote! {
-                #[doc = #layout_doc]
-                #[derive(#sdk::ShmLayout)]
-                #[repr(C)]
-                #vis struct #layout #layout_generics #layout_where {
-                    #(#descriptors,)*
+    let component = storage.then(|| {
+        let record = format_ident!("{}Storage", name);
+        let record_doc = format!(
+            "The record of [`{name}`]: what each of its fields borrows, and the values it copies, without placement. A parent places it, as in a `PerWorker` of it, whose handle prepares it to [`{prepared}`]."
+        );
+        let core = Ident::new(&format!("__yanet_core_open_for_{name}"), Span::mixed_site());
+        let (_, record_args, record_declared) = record_generics.split_for_impl();
+        let (record_impl, _, record_where) = record_bounds.split_for_impl();
+        let record_where = record_where.into_iter().flat_map(|clause| &clause.predicates);
+        let live = |lifetime: &Lifetime| {
+            let mut generics = input.generics.clone();
+            Rename { from: call, to: lifetime }.visit_generics_mut(&mut generics);
+            let (_, args, _) = generics.split_for_impl();
+            quote!(#name #args)
+        };
+        // At the component's name, which the conflict with a `Drop` impl
+        // then points at.
+        let drop_guard =
+            quote_spanned!(name.span()=> impl #view_impl_generics __MustNotImplDrop for #name #view_generics #view_where {});
+        let short = Lifetime::new("'__s", Span::mixed_site());
+        let long = Lifetime::new("'__l", Span::mixed_site());
+        let (live_long, live_short) = (live(&long), live(&short));
+        // A function takes no defaults, and the record's parameters keep
+        // theirs.
+        let identity_params = record_generics.params.iter().cloned().map(|mut param| {
+            match &mut param {
+                GenericParam::Type(ty) => {
+                    ty.eq_token = None;
+                    ty.default = None;
                 }
-
-                impl #params #layout #args #layout_where {
-                    /// Selects this worker's handles and copies the inline values.
-                    #[inline]
-                    #vis fn prepare<#p, __YanetCx: #sdk::PrepareCx<#p>>(&#p self, cx: &__YanetCx) -> #prepared #ty_generics
-                    where
-                        #(#predicates,)*
-                        #(#inline_types: #sdk::ShmLayout,)*
-                    {
-                        #prepared { #(#preparations,)* }
-                    }
+                GenericParam::Const(constant) => {
+                    constant.eq_token = None;
+                    constant.default = None;
                 }
-            })
+                GenericParam::Lifetime(..) => {}
+            }
+            param
+        });
+
+        // Preparation projects each field of the record through the raw
+        // pointer and never references the record, a part of which a worker
+        // of an older generation may still be writing.
+        quote! {
+            #[allow(non_snake_case)]
+            extern crate core as #core;
+
+            #[doc = #record_doc]
+            #[derive(#sdk::ShmLayout)]
+            #[repr(C)]
+            #vis struct #record #record_generics #record_declared {
+                #(#record_fields,)*
+            }
+
+            impl #view_impl_generics #sdk::Storage for #name #view_generics #view_where {
+                type Record = #record #record_args;
+            }
+
+            // SAFETY: each borrowed field prepares by its own record's
+            // implementation at the field's address, which reads only that
+            // record's descriptors and copied values. Each copied field is
+            // read from the record, which nothing writes after publication.
+            // The prepared value claims what every borrowed field lends.
+            unsafe impl #record_impl #private::Record for #record #record_args
+            where
+                #record #record_args: #sdk::ShmLayout,
+                #(#record_where,)*
+            {
+                type Prepared<#p> = #prepared #ty_generics;
+
+                #[inline]
+                unsafe fn prepare<#p>(#record_ptr: *const Self, #record_cx: &impl #sdk::PrepareCx<#p>) -> Self::Prepared<#p> {
+                    // SAFETY: the caller's contract, for each field of the
+                    // record, as it is for the record.
+                    unsafe { #prepared { #(#preparations,)* } }
+                }
+            }
+
+            // A component implementing `Drop` conflicts with this, so an
+            // older generation's view never writes memory past its call.
+            const _: () = {
+                #[allow(dead_code)]
+                trait __MustNotImplDrop {}
+                #[allow(drop_bounds)]
+                impl<__T> __MustNotImplDrop for __T where __T: #core::ops::Drop {}
+                #drop_guard
+            };
+
+            // The component is covariant in its loan, as a view opened for a
+            // call is shortened to the call.
+            const _: () = {
+                #[allow(dead_code)]
+                fn __covariant<#short, #long: #short, #(#identity_params),*>(live: #live_long) -> #live_short {
+                    live
+                }
+            };
         }
-    };
+    });
     let doc = format!(
         "What [`{name}`] opens from: the value a prepare step makes and its context keeps, one field per field of the view."
     );
@@ -430,7 +566,7 @@ pub fn expand(input: &DeriveInput, derive: Derive) -> syn::Result<TokenStream> {
         #[allow(non_snake_case)]
         extern crate yanet_sdk as #sdk;
 
-        #storage
+        #component
 
         #[doc = #doc]
         #vis struct #prepared #stored_impl #body
