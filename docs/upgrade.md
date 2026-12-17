@@ -12,9 +12,7 @@ packages when deploying a new version.
 Older `-dbgsym` packages require the exact matching runtime version. Allow
 the package manager to remove them during the upgrade, or remove them first
 if the deployment forbids removals. Removing `yanet2-controlplane-dbgsym`
-removes the installed `yanet2-uprobe` with it, as that package depends on
-it: install `yanet2-uprobe` again after the upgrade. The package now depends
-on `yanet2-controlplane` and reads the symbols embedded in its executable.
+also removes `yanet2-uprobe`, which this release no longer ships.
 
 ## ACL ICMP type checks
 
