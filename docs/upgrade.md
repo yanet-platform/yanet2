@@ -3,6 +3,17 @@
 Manual steps required when upgrading an existing deployment. The packaging
 does not perform these automatically.
 
+## Debug symbols ship with services and libraries
+
+New Debian packages include debug information in the installed services and
+libraries. The CLI stays stripped. Stop requesting separate `-dbgsym`
+packages when deploying a new version.
+
+Older `-dbgsym` packages require the exact matching runtime version. Allow
+the package manager to remove them during the upgrade, or remove them first
+if the deployment forbids removals. The retired `yanet2-uprobe` package
+also depends on `yanet2-controlplane-dbgsym`.
+
 ## A chain of one module and a pipeline of one function keep it in their context
 
 The module ABI version goes from 65 to 66, so the dataplane, the control

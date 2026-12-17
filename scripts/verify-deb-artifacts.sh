@@ -21,6 +21,7 @@ fi
 
 command -v dscverify >/dev/null 2>&1 || fail "dscverify is required"
 command -v dpkg-deb >/dev/null 2>&1 || fail "dpkg-deb is required"
+command -v readelf >/dev/null 2>&1 || fail "readelf is required"
 
 mapfile -d '' changes_files < <(find "$artifact_dir" -type f -name '*.changes' -print0)
 (( ${#changes_files[@]} == 1 )) || fail "expected exactly one .changes file"
@@ -82,11 +83,12 @@ done
 mapfile -d '' package_files < <(
     find "$artifact_dir" -type f \( -name '*.deb' -o -name '*.ddeb' \) -print0 | sort -z
 )
-(( ${#package_files[@]} > 0 )) || fail "no .deb or .ddeb files found"
+(( ${#package_files[@]} > 0 )) || fail "no .deb files found"
 
 declare -A actual_package
 for package_file_path in "${package_files[@]}"; do
     package_file_name=${package_file_path##*/}
+    [[ $package_file_name != *.ddeb ]] || fail "unexpected debug package: $package_file_name"
     [[ ${declared_package[$package_file_name]+present} == present ]] ||
         fail "unmanifested package file: $package_file_name"
     [[ ${actual_package[$package_file_name]+present} != present ]] ||
@@ -105,11 +107,23 @@ read_field() {
     dpkg-deb --field "$package_file_path" "$field"
 }
 
+# Read section headers only. A release host also checks packages for other
+# architectures, and Go may compress its DWARF sections.
+has_debug_info() {
+    readelf -WS "$1" | awk '
+        sub(/^ *\[[ 0-9]+\] +/, "") && $2 == "PROGBITS" && $5 ~ /[1-9a-f]/ {
+            if ($1 ~ /^\.z?debug_info$/) info = 1
+            if ($1 ~ /^\.z?debug_abbrev$/) abbrev = 1
+            if ($1 ~ /^\.z?debug_line$/) line = 1
+        }
+        END { exit !(info && abbrev && line) }
+    '
+}
+
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+elf_count=0
 declare -A package_file
-declare -A package_version
-runtime_count=0
-dbgsym_count=0
-dbgsym_ddeb_count=0
 artifact_version=
 
 for package_file_name in "${declared_packages[@]}"; do
@@ -131,8 +145,8 @@ for package_file_name in "${declared_packages[@]}"; do
 
     [[ ${package_file[$package_name]+present} != present ]] ||
         fail "duplicate package name: $package_name"
+    [[ $package_name != *-dbgsym ]] || fail "unexpected debug package: $package_name"
     package_file[$package_name]=$package_file_path
-    package_version[$package_name]=$version
 
     if [[ -z $artifact_version ]]; then
         artifact_version=$version
@@ -140,50 +154,21 @@ for package_file_name in "${declared_packages[@]}"; do
         fail "mixed package versions: $artifact_version and $version"
     fi
 
-    if [[ $package_name == *-dbgsym ]]; then
-        dbgsym_count=$((dbgsym_count + 1))
-        if [[ $package_file_path == *.ddeb ]]; then
-            dbgsym_ddeb_count=$((dbgsym_ddeb_count + 1))
-        fi
-    else
-        runtime_count=$((runtime_count + 1))
-    fi
+    [[ $package_name != yanet2-cli ]] || continue
+    dpkg-deb --extract "$package_file_path" "$scratch/root"
+    find "$scratch/root" -type f -print0 >"$scratch/files"
+    while IFS= read -r -d '' member; do
+        magic=$(od -An -N4 -tx1 "$member") || fail "cannot read $package_name: ${member#"$scratch/root"}"
+        [[ $magic == ' 7f 45 4c 46' ]] || continue
+        has_debug_info "$member" ||
+            fail "missing embedded DWARF in $package_name: ${member#"$scratch/root"}"
+        ((++elf_count))
+    done <"$scratch/files"
+    rm -rf "$scratch/root"
 done
 
 [[ $artifact_version == "$changes_version" ]] ||
     fail "package version $artifact_version does not match $changes_file version $changes_version"
-(( runtime_count > 0 )) || fail "no ordinary packages found"
-(( dbgsym_count > 0 )) || fail "no dbgsym packages found"
-(( dbgsym_ddeb_count > 0 )) || fail "no dbgsym .ddeb files found"
+(( elf_count > 0 )) || fail "no non-CLI ELF files found"
 
-mapfile -t package_names < <(printf '%s\n' "${!package_file[@]}" | sort)
-for package_name in "${package_names[@]}"; do
-    [[ $package_name == *-dbgsym ]] || continue
-
-    runtime_name=${package_name%-dbgsym}
-    [[ ${package_file[$runtime_name]+present} == present ]] ||
-        fail "missing runtime package $runtime_name for $package_name"
-
-    if ! depends=$(read_field Depends "${package_file[$package_name]}"); then
-        fail "could not read Depends from ${package_file[$package_name]}"
-    fi
-    expected_dependency="$runtime_name (= ${package_version[$package_name]})"
-    if ! printf '%s\n' "$depends" | awk -F, -v expected="$expected_dependency" '
-        {
-            for (i = 1; i <= NF; i++) {
-                dependency = $i
-                gsub(/^[[:space:]]+|[[:space:]]+$/, "", dependency)
-                if (dependency == expected) {
-                    found = 1
-                }
-            }
-        }
-        END {
-            exit found ? 0 : 1
-        }
-    '; then
-        fail "$package_name must depend on $expected_dependency"
-    fi
-done
-
-echo "Verified $((runtime_count + dbgsym_count)) Debian packages at version $artifact_version"
+echo "Verified ${#package_file[@]} Debian packages at version $artifact_version ($elf_count ELF files)"

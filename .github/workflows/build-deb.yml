@@ -243,8 +243,7 @@ jobs:
           path: |
             outdeb/*.changes
             outdeb/*.buildinfo
-            outdeb/*.deb
-            outdeb/*.ddeb
+            outdeb/*.*deb
 
   verify-release:
     if: inputs.pkg_version != ''
@@ -277,6 +276,8 @@ jobs:
         env:
           EXPECTED_VERSION: ${{ inputs.pkg_version }}
           INCLUDE_2204: ${{ inputs.include_2204 }}
+          # The source tag defines whether symbols are embedded or split.
+          DEB_ARTIFACT_VERIFIER: ${{ github.workspace }}/scripts/verify-deb-artifacts.sh
         run: |
           args=(artifacts outdeb --expected-version "$EXPECTED_VERSION")
           if [[ "$INCLUDE_2204" == true ]]; then
@@ -292,9 +293,7 @@ jobs:
         with:
           name: verified-debs
           overwrite: true
-          path: |
-            outdeb/*.deb
-            outdeb/*.ddeb
+          path: outdeb/*.*deb
 
   notify-on-failure:
     name: Notify on nightly packaging failure
