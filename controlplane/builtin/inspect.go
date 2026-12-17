@@ -88,13 +88,16 @@ func (m *Inspect) dpModules() []*ynpb.DPModuleInfo {
 func (m *Inspect) cpConfigs(generation *zone.Generation) []*ynpb.CPConfigInfo {
 	configs := generation.Modules()
 
-	out := make([]*ynpb.CPConfigInfo, len(configs))
-	for idx, config := range configs {
-		out[idx] = &ynpb.CPConfigInfo{
+	out := make([]*ynpb.CPConfigInfo, 0, len(configs))
+	for _, config := range configs {
+		if module := generation.LookupModule(config.Type, config.Name); module != nil && module.Retired != 0 {
+			continue
+		}
+		out = append(out, &ynpb.CPConfigInfo{
 			Type:       config.Type,
 			Name:       config.Name,
 			Generation: config.Generation,
-		}
+		})
 	}
 
 	return out

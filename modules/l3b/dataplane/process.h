@@ -1355,7 +1355,12 @@ l3b_virtual_service_process(
 	if (!l3b_real_is_ready(virtual_service, real_index, now)) {
 		return L3B_REVALIDATION;
 	}
-	if (!stateless) {
+	bool copy_only = stateless && reverse && pinned == write.older;
+	if (!stateless || copy_only) {
+		if (copy_only) {
+			// Quoted UDP under OPS keeps the original deadline.
+			ttl = pinned->expires_at - now;
+		}
 		if (ttl > UINT64_MAX - now || now + ttl == 0) {
 			return L3B_DEADLINE;
 		}

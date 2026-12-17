@@ -122,7 +122,16 @@ var moduleKinds = map[string]moduleKind{
 			return unrduppb.NewUnrdupServiceClient(connection).ShowConfig(ctx, request)
 		},
 		func(connection grpc.ClientConnInterface, ctx context.Context, request *unrduppb.UpdateConfigRequest) (*unrduppb.UpdateConfigResponse, error) {
-			return unrduppb.NewUnrdupServiceClient(connection).UpdateConfig(ctx, request)
+			client := unrduppb.NewUnrdupServiceClient(connection)
+			current, err := client.ShowConfig(ctx, &unrduppb.ShowConfigRequest{Name: request.Name})
+			if err != nil && status.Code(err) != codes.NotFound {
+				return nil, err
+			}
+			if err == nil && proto.Equal(current.Config, request.Config) {
+				return &unrduppb.UpdateConfigResponse{Revision: current.Revision}, nil
+			}
+			request.ExpectedRevision = current.GetRevision()
+			return client.UpdateConfig(ctx, request)
 		},
 	),
 	"dscp": showUpdate(

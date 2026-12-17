@@ -13,9 +13,11 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/yanet-platform/yanet2/controlplane/builtin"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
+	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	pb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrduppb/v1"
 )
 
@@ -170,6 +172,10 @@ func Test_Unrdup_HistoryRecreation(t *testing.T) {
 	archive := (*layout.UnrdupModuleConfig)(unsafe.Pointer(reader.LookupModule("unrdup", "reverse")))
 	require.NotNil(t, archive)
 	require.EqualValues(t, 1, archive.CpModule.Retired)
+	inspect := builtin.NewInspect(owner.Instance)
+	deleted, err := inspect.Inspect(t.Context(), &ynpb.InspectRequest{})
+	require.NoError(t, err)
+	require.Empty(t, deleted.InstanceInfo.CpConfigs)
 	require.EqualValues(t, 2, archive.RetiredCount)
 	require.NotNil(t, archive.RetiredIds.Get())
 	want := bytes.Join([][]byte{policy.Services[0].Incarnation, policy.Services[1].Incarnation}, nil)
@@ -201,5 +207,9 @@ func Test_Unrdup_HistoryRecreation(t *testing.T) {
 	visible, err := service.ShowConfig(t.Context(), &pb.ShowConfigRequest{Name: "reverse"})
 	require.NoError(t, err)
 	require.Equal(t, accepted.Revision, visible.Revision)
+	recreated, err := inspect.Inspect(t.Context(), &ynpb.InspectRequest{})
+	require.NoError(t, err)
+	require.Len(t, recreated.InstanceInfo.CpConfigs, 1)
+	require.Equal(t, "reverse", recreated.InstanceInfo.CpConfigs[0].Name)
 	require.True(t, proto.Equal(fresh, visible.Config))
 }
