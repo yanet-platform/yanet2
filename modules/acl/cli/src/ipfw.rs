@@ -10,7 +10,7 @@ use filterpb::pb::{FragmentKind, PortRange, ProtoRange, VlanRange};
 use netip::{IpNetwork, fmt::Compact};
 use ync::output::{Paint, Painted};
 
-use crate::aclpb::{ActionKind, Rule};
+use crate::aclpb::{ActionKind, Rule, RuleKind};
 
 /// The colour role of one token of a rule line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,18 +58,28 @@ impl<'a> RuleLine<'a> {
             .iter()
             .position(|action| action.kind == ActionKind::Pass as i32 || action.kind == ActionKind::Deny as i32);
 
-        let src = Side::new(&rule.sources4, &rule.sources6, true, true);
-        let dst = Side::new(&rule.destinations4, &rule.destinations6, true, true);
+        // A rule declaring its kind reads its absent conditions as the
+        // wildcards the service expands them into; an unspecified kind
+        // keeps the inference out of the authored conditions alone.
+        let kind = RuleKind::try_from(rule.kind).unwrap_or(RuleKind::Unspecified);
+        let absent_any = matches!(kind, RuleKind::L3 | RuleKind::L4);
+
+        let src = Side::new(&rule.sources4, &rule.sources6, true, true, absent_any);
+        let dst = Side::new(&rule.destinations4, &rule.destinations6, true, true, absent_any);
         let (src4, src6) = (src.nets().any(|net| net.is_ipv4()), src.nets().any(|net| net.is_ipv6()));
         let (dst4, dst6) = (dst.nets().any(|net| net.is_ipv4()), dst.nets().any(|net| net.is_ipv6()));
 
-        let has4 = src4 && dst4;
-        let has6 = src6 && dst6;
-        let layer2 = !(src4 || src6 || dst4 || dst6);
+        // A family of a declared kind participates when either of its
+        // sides is authored: the service fills the absent partner side
+        // with the wildcard.
+        let has4 = absent_any && (src4 || dst4) || !absent_any && src4 && dst4;
+        let has6 = absent_any && (src6 || dst6) || !absent_any && src6 && dst6;
+        let layer2 = kind == RuleKind::L2 || !(src4 || src6 || dst4 || dst6);
         let fragment = rule.fragment.as_ref().map_or(FragmentKind::Any, |fragment| {
             FragmentKind::try_from(fragment.kind).unwrap_or(FragmentKind::Any)
         });
-        let no_protocols = !protocols_matchable(&rule.proto_ranges);
+        // The protocols a declared kind leaves absent are unrestricted.
+        let no_protocols = !(absent_any && rule.proto_ranges.is_empty()) && !protocols_matchable(&rule.proto_ranges);
         // A fragment rule leaves port matching, so its ports restrict nothing.
         let ports =
             fragment != FragmentKind::Frag && (has_ports(&rule.src_port_ranges) || has_ports(&rule.dst_port_ranges));
@@ -175,11 +185,16 @@ impl Display for RuleLine<'_> {
         }
 
         // A dead rule shows every network, a live one only the families it
-        // matches.
-        let with4 = self.has4 || self.dead;
-        let with6 = self.has6 || self.dead;
-        let src = Side::new(&rule.sources4, &rule.sources6, with4, with6);
-        let dst = Side::new(&rule.destinations4, &rule.destinations6, with4, with6);
+        // matches. A declared-kind rule keeps its absent families out:
+        // they never match, wildcard or not.
+        let absent_any = matches!(
+            RuleKind::try_from(rule.kind).unwrap_or(RuleKind::Unspecified),
+            RuleKind::L3 | RuleKind::L4
+        ) && !self.dead;
+        let with4 = self.has4 || (self.dead && !absent_any);
+        let with6 = self.has6 || (self.dead && !absent_any);
+        let src = Side::new(&rule.sources4, &rule.sources6, with4, with6, absent_any);
+        let dst = Side::new(&rule.destinations4, &rule.destinations6, with4, with6, absent_any);
 
         // A single-family rule open on both sides would read as matching
         // both families, so the family is spelled out.
@@ -190,7 +205,12 @@ impl Display for RuleLine<'_> {
         };
 
         let protocols = Protocols::new(&rule.proto_ranges);
-        let class = protocols.class();
+        // The protocols a declared kind leaves absent are unrestricted.
+        let class = if absent_any && rule.proto_ranges.is_empty() {
+            Class::All
+        } else {
+            protocols.class()
+        };
         match family {
             Some(family) if class == Class::All => out.token(Tone::Plain, family)?,
             _ => protocols.write_slot(class, &mut out)?,
@@ -402,16 +422,26 @@ struct Side<'a> {
     nets6: &'a [IPv6Network],
     with4: bool,
     with6: bool,
+    /// An absent family of a declared-kind rule matches every address
+    /// of it: the service expands the absent partner side into the
+    /// wildcard.
+    absent_any: bool,
 }
 
 impl<'a> Side<'a> {
-    fn new(nets4: &'a [IPv4Network], nets6: &'a [IPv6Network], with4: bool, with6: bool) -> Self {
-        Self { nets4, nets6, with4, with6 }
+    fn new(nets4: &'a [IPv4Network], nets6: &'a [IPv6Network], with4: bool, with6: bool, absent_any: bool) -> Self {
+        Self {
+            nets4,
+            nets6,
+            with4,
+            with6,
+            absent_any,
+        }
     }
 
     /// Returns the networks of the shown families, IPv4 first.
     fn nets(&self) -> impl Iterator<Item = IpNetwork> + Clone + 'a {
-        let Self { nets4, nets6, with4, with6 } = *self;
+        let Self { nets4, nets6, with4, with6, .. } = *self;
 
         nets4
             .iter()
@@ -420,12 +450,14 @@ impl<'a> Side<'a> {
             .chain(nets6.iter().map(net6).filter(move |_| with6))
     }
 
-    /// Returns whether every shown family holds a zero-mask network.
+    /// Returns whether every shown family holds a zero-mask network,
+    /// an absent family of a declared-kind rule included.
     fn is_any(&self) -> bool {
         let full4 = self.nets().any(|net| net.is_ipv4() && net.mask().is_unspecified());
         let full6 = self.nets().any(|net| net.is_ipv6() && net.mask().is_unspecified());
 
-        (!self.with4 || full4) && (!self.with6 || full6)
+        (!self.with4 || full4 || (self.absent_any && self.nets4.is_empty()))
+            && (!self.with6 || full6 || (self.absent_any && self.nets6.is_empty()))
     }
 
     fn write(&self, out: &mut Tokens) -> Result<(), fmt::Error> {

@@ -734,6 +734,44 @@ mod test {
     }
 
     #[test]
+    fn declared_kind_rules_render_their_absent_sides_as_any() {
+        // An L3 rule naming one side only: the absent partner side and
+        // the absent protocols are the wildcards the service expands
+        // them into, so the rendered line stays alive and reads `any`.
+        let yaml = r#"
+rules:
+  - kind: RULE_KIND_L3
+    actions:
+      - kind: ACTION_KIND_PASS
+    sources4:
+      - 10.0.0.0/8
+"#;
+        let config: ACLConfig = serde_yaml::from_str(yaml).expect("a declared kind must parse");
+        let line = format!("{}", RuleLine::new(&config.rules[0], false));
+        assert!(
+            line.contains("from 10.0.0.0/8 to any"),
+            "the absent partner side reads as any: {line}"
+        );
+        assert!(!line.contains("none"), "no dead condition renders: {line}");
+
+        // An unspecified rule naming one side only matches nothing and
+        // keeps rendering the absent side as `none`.
+        let yaml = r#"
+rules:
+  - actions:
+      - kind: ACTION_KIND_PASS
+    sources4:
+      - 10.0.0.0/8
+"#;
+        let config: ACLConfig = serde_yaml::from_str(yaml).expect("an unspecified kind must parse");
+        let line = format!("{}", RuleLine::new(&config.rules[0], false));
+        assert!(
+            line.contains("to none"),
+            "the absent side of an unspecified rule reads as none: {line}"
+        );
+    }
+
+    #[test]
     fn test_rules_yaml_typed_network_lists_parse() {
         let yaml = r#"
 rules:
