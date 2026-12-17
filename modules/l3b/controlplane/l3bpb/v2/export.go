@@ -114,8 +114,8 @@ func EncodeModuleConfigExport(config *ModuleConfig) ([]byte, error) {
 
 // EncodeServiceExport returns the version 1 body for one accepted service.
 func EncodeServiceExport(name string) ([]byte, error) {
-	if name == "" {
-		return nil, errors.New("the service export carries no name")
+	if err := validateName("service export name", name); err != nil {
+		return nil, err
 	}
 	return appendBytes(nil, 1, []byte(name)), nil
 }

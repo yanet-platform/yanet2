@@ -12,20 +12,22 @@ workspace = true
 ync.workspace = true
 commonpb.workspace = true
 filterpb.workspace = true
+tabled = { workspace = true, features = ["derive"] }
 log.workspace = true
 clap.workspace = true
 prost.workspace = true
 tonic.workspace = true
+base64 = "0.23"
 serde = { workspace = true, features = ["derive"] }
 serde_ignored = "0.1"
+serde_json.workspace = true
 serde_yaml.workspace = true
 unsafe-libyaml = "0.2"
-tabled = { workspace = true, features = ["derive"] }
 
 [build-dependencies]
 ync-build.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
+http-body = "1"
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "process", "rt", "time"] }
