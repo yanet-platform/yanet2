@@ -467,7 +467,7 @@ pub struct VirtualServiceDocument {
     pub key: VirtualServiceKeyDocument,
     pub parent: ObjectRefDocument,
     pub reals: Vec<RealDocument>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "document_enum", skip_serializing_if = "Option::is_none")]
     pub scheduler: Option<SchedulerDocument>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ops: Option<bool>,
@@ -483,7 +483,7 @@ pub struct VirtualServiceDocument {
     pub source_override_ipv4: Option<IpAddr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_template_ipv6: Option<TemplateDocument>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "document_enum", skip_serializing_if = "Option::is_none")]
     pub encapsulation: Option<EncapsulationDocument>,
     #[serde(
         default,
@@ -498,7 +498,7 @@ pub struct VirtualServiceDocument {
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
 pub struct VirtualServiceKeyDocument {
     pub vip: IpAddr,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "document_enum", skip_serializing_if = "Option::is_none")]
     pub protocol: Option<TransportDocument>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u32>,
@@ -1234,28 +1234,61 @@ fn ipv6_address(field: &str, bytes: &[u8]) -> Result<IpAddr, String> {
         .map_err(|_| format!("{field} must be 16 bytes, got {}", bytes.len()))
 }
 
-fn transport_document(value: i32) -> Result<TransportDocument, String> {
-    match pb::Transport::try_from(value) {
-        Ok(pb::Transport::Tcp) => Ok(TransportDocument::Tcp),
-        Ok(pb::Transport::Udp) => Ok(TransportDocument::Udp),
-        _ => Err(format!("the accepted export carries transport {value}")),
+fn document_enum<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de> + TryFrom<i32, Error = String>,
+{
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum NameOrNumber<T> {
+        Number(i32),
+        Name(T),
+    }
+
+    match Option::<NameOrNumber<T>>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(NameOrNumber::Name(name)) => Ok(Some(name)),
+        Some(NameOrNumber::Number(value)) => T::try_from(value).map(Some).map_err(serde::de::Error::custom),
     }
 }
 
-fn scheduler_document(value: i32) -> Result<SchedulerDocument, String> {
-    match pb::Scheduler::try_from(value) {
-        Ok(pb::Scheduler::Wrr) => Ok(SchedulerDocument::Wrr),
-        Ok(pb::Scheduler::Hash) => Ok(SchedulerDocument::Hash),
-        Ok(pb::Scheduler::Wlc) => Ok(SchedulerDocument::Wlc),
-        _ => Err(format!("the accepted export carries scheduler {value}")),
+impl TryFrom<i32> for TransportDocument {
+    type Error = String;
+
+    fn try_from(value: i32) -> Result<Self, String> {
+        match pb::Transport::try_from(value) {
+            Ok(pb::Transport::Tcp) => Ok(Self::Tcp),
+            Ok(pb::Transport::Udp) => Ok(Self::Udp),
+            _ => Err(format!("invalid transport {value}")),
+        }
     }
 }
 
-fn encapsulation_document(value: i32) -> Result<EncapsulationDocument, String> {
-    match pb::Encapsulation::try_from(value) {
-        Ok(pb::Encapsulation::Ipip) => Ok(EncapsulationDocument::Ipip),
-        Ok(pb::Encapsulation::Gre) => Ok(EncapsulationDocument::Gre),
-        _ => Err(format!("the accepted export carries encapsulation {value}")),
+impl TryFrom<i32> for SchedulerDocument {
+    type Error = String;
+
+    fn try_from(value: i32) -> Result<Self, String> {
+        match pb::Scheduler::try_from(value) {
+            Ok(pb::Scheduler::Wrr) => Ok(Self::Wrr),
+            Ok(pb::Scheduler::Hash) => Ok(Self::Hash),
+            Ok(pb::Scheduler::Wlc) => Ok(Self::Wlc),
+            _ => Err(format!("invalid scheduler {value}")),
+        }
+    }
+}
+
+impl TryFrom<i32> for EncapsulationDocument {
+    type Error = String;
+
+    fn try_from(value: i32) -> Result<Self, String> {
+        match pb::Encapsulation::try_from(value) {
+            Ok(pb::Encapsulation::Ipip) => Ok(Self::Ipip),
+            Ok(pb::Encapsulation::Gre) => Ok(Self::Gre),
+            _ => Err(format!("invalid encapsulation {value}")),
+        }
     }
 }
 
@@ -1275,7 +1308,7 @@ impl VirtualServiceDocument {
         Ok(Self {
             key: VirtualServiceKeyDocument {
                 vip: ip_address("key.vip", &key.vip)?,
-                protocol: key.protocol.map(transport_document).transpose()?,
+                protocol: key.protocol.map(TransportDocument::try_from).transpose()?,
                 port: key.port,
             },
             parent: ObjectRefDocument {
@@ -1299,7 +1332,7 @@ impl VirtualServiceDocument {
                     })
                 })
                 .collect::<Result<_, String>>()?,
-            scheduler: vs.scheduler.map(scheduler_document).transpose()?,
+            scheduler: vs.scheduler.map(SchedulerDocument::try_from).transpose()?,
             ops: vs.ops,
             wlc_power: vs.wlc_power,
             session_timeouts: TimeoutsDocument {
@@ -1334,7 +1367,7 @@ impl VirtualServiceDocument {
                     })
                 })
                 .transpose()?,
-            encapsulation: vs.encapsulation.map(encapsulation_document).transpose()?,
+            encapsulation: vs.encapsulation.map(EncapsulationDocument::try_from).transpose()?,
             metadata: vs.metadata,
             max_session_slots: vs.max_session_slots,
         })

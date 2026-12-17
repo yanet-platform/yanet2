@@ -203,6 +203,27 @@ fn test_document_enums_use_lowercase_names() {
     assert!(serde_yaml::from_str::<TransportDocument>("sctp").is_err());
 }
 
+#[test]
+fn test_virtual_service_enum_numbers_match_names() {
+    let numeric = FULL_SERVICE
+        .replace("protocol: udp", "protocol: 2")
+        .replace("scheduler: wlc", "scheduler: 3")
+        .replace("encapsulation: gre", "encapsulation: 2");
+    let (named, _) = document::parse::<VirtualServiceDocument>(FULL_SERVICE, true).unwrap();
+    let (numbered, _) = document::parse::<VirtualServiceDocument>(&numeric, true).unwrap();
+    assert_eq!(named.into_message("vs").unwrap(), numbered.into_message("vs").unwrap());
+}
+
+#[test]
+fn test_virtual_service_rejects_invalid_enum_numbers() {
+    for name in [": udp", ": wlc", ": gre"] {
+        for value in ["0", "99", "\"1\"", "1.0", "true"] {
+            let input = FULL_SERVICE.replace(name, &format!(": {value}"));
+            core::assert_matches!(document::parse::<VirtualServiceDocument>(&input, true), Err(_));
+        }
+    }
+}
+
 /// Writable block that exercises every field of the accepted export.
 const FULL_SERVICE: &str = "\
 key:
