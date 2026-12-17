@@ -88,6 +88,19 @@ func poolIndex(size uintptr) int {
 	return bits.Len64(uint64((size<<1)-1)>>MinBits) - 1
 }
 
+// Charge returns the bytes a request of size bytes takes from the free
+// lists, the block of the smallest pool that holds it, which is what
+// FreeSize drops by when Alloc serves it.
+//
+// A zero size, which takes no block, and a size over MaxSize, which no
+// block serves, charge nothing.
+func Charge(size uintptr) uintptr {
+	if size == 0 || size > MaxSize {
+		return 0
+	}
+	return poolSize(poolIndex(size))
+}
+
 // link returns the word a free block links the next free block through.
 func link(block unsafe.Pointer) *shm.Ptr[byte] {
 	return (*shm.Ptr[byte])(block)

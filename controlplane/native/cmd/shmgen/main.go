@@ -22,6 +22,10 @@
 // The other package's own test pins a C view against its definition; a
 // Rust type mirroring a C structure has no definition there, so the
 // generated views pin each external view's size at compile time instead.
+// A Rust record named by its path, whose direct members include chunk,
+// slice or owned slice (ShmBox<[T]>) descriptors, takes a generic view, one
+// type argument per descriptor's element, and the views check each
+// instance's members too.
 //
 // Rust inputs use -language rust and qualified roots such as
 // example::Config=Config. See README.md for layout targets and SDK mappings.
@@ -79,11 +83,11 @@ func main() {
 		func(value string) error { return addRelease(bindings, value) },
 	)
 	binders := map[string]externView{}
-	flag.Func("bind", "PACKAGE:RUST_TYPE=BindFunc release one concrete external descriptor; repeatable",
+	flag.Func("bind", "PACKAGE:RUST_TYPE=BindFunc release one concrete external descriptor, or by its path every instance of a generic view; repeatable",
 		func(value string) error { return addBinder(binders, value) },
 	)
 	externs := map[string]externView{}
-	flag.Func("extern", "PACKAGE:TYPE[=NAME],... types whose views that package declares as NAME; repeatable",
+	flag.Func("extern", "PACKAGE:TYPE[=NAME],... types whose views that package declares as NAME, generic over the elements of a record's chunks, slices and owned slices; repeatable",
 		func(value string) error {
 			return addExterns(externs, value)
 		},
@@ -201,7 +205,8 @@ func addRelease(bindings map[string]bindingRequest, field string) error {
 	return nil
 }
 
-// Unlike an external view, a binder applies only to one concrete type.
+// Unlike an external view, a binder applies only to one concrete type,
+// except that the binder of a generic view's path covers its instances.
 func addBinder(binders map[string]externView, value string) error {
 	path, entry, _ := strings.Cut(value, ":")
 	identity, name, _ := cutTopLevel(entry, '=')

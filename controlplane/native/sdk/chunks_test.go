@@ -4,6 +4,7 @@ package sdk_test
 
 import (
 	"bytes"
+	"errors"
 	"math"
 	"os"
 	"testing"
@@ -41,32 +42,65 @@ func Test_ChunkLen_ByteBudget(t *testing.T) {
 	require.Zero(t, sdk.Pow2ChunkLen[[129]byte](128))
 }
 
+// Test_LineBytes_WholeLines verifies that values take whole lines, that no
+// values or no size take none, and that an overflow saturates.
+func Test_LineBytes_WholeLines(t *testing.T) {
+	require.Zero(t, sdk.LineBytes[[80]byte](0))
+	require.EqualValues(t, 128, sdk.LineBytes[[80]byte](1))
+	require.EqualValues(t, 256, sdk.LineBytes[[80]byte](3))
+	require.EqualValues(t, 384, sdk.LineBytes[[80]byte](4))
+	require.Zero(t, sdk.LineBytes[struct{}](5))
+	require.EqualValues(t, uint64(math.MaxUint64), sdk.LineBytes[uint64](math.MaxUint64))
+	require.EqualValues(t, uint64(math.MaxUint64), sdk.LineBytes[byte](math.MaxUint64))
+}
+
 // chunkElement crosses a size class between a three-element block and a
 // two-element tail, and requires rounding for odd counts.
 type chunkElement [96]byte
 
-// workerArena gives two mappings of the same dirty storage and its owner.
+// workerArena gives two mappings of the same dirty storage and its owner,
+// with an arena of one page.
 func workerArena[T any](t *testing.T) (*owner[T], *owner[T]) {
+	t.Helper()
+	return newArena[T](t, page)
+}
+
+// newArena gives two mappings of the same dirty storage and its owner, with
+// an arena of the given size, a power of two from a page.
+func newArena[T any](t *testing.T, size uintptr) (*owner[T], *owner[T]) {
 	t.Helper()
 	file, err := os.CreateTemp(t.TempDir(), "workers")
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, file.Close()) })
-	require.NoError(t, file.Truncate(2*page))
-	writer, arena := mapOwner[T](t, file)
-	reader, _ := mapOwner[T](t, file)
-	data := unsafe.Slice((*byte)(arena), page)
+	require.NoError(t, file.Truncate(int64(page+size)))
+	writer, arena := mapOwner[T](t, file, size)
+	reader, _ := mapOwner[T](t, file, size)
+	data := unsafe.Slice((*byte)(arena), size)
 	for idx := range data {
 		data[idx] = 0xa5
 	}
 	shmalloc.Init(&writer.Allocator)
 	shmalloc.ContextInit(&writer.Context, "workers", &writer.Allocator)
-	shmalloc.PutArena(&writer.Allocator, arena, page)
+	shmalloc.PutArena(&writer.Allocator, arena, size)
 	return writer, reader
 }
 
-// Test_BuildZeroedChunks_ExactRows verifies that each entry resolves from
-// its own address in both mappings, including each worker's final block.
-func Test_BuildZeroedChunks_ExactRows(t *testing.T) {
+// chunkSpans returns each block of a descriptor, resolved from its own table
+// entry in the mapping of the descriptor, given the bytes of every block.
+func chunkSpans[T any](field *shm.Chunks[T], row []int) [][]byte {
+	offsets := unsafe.Slice(field.Table.Get(), len(row))
+	spans := make([][]byte, len(row))
+	for idx, offset := range offsets {
+		block := unsafe.Add(unsafe.Pointer(&offsets[idx]), offset)
+		spans[idx] = unsafe.Slice((*byte)(block), row[idx])
+	}
+	return spans
+}
+
+// Test_BuildChunks_ExactRow verifies that each entry resolves from its own
+// address in both mappings, including the final block, that every block is
+// zeroed in a dirty arena, and that the charge is what the build takes.
+func Test_BuildChunks_ExactRow(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		length, width uint64
@@ -81,38 +115,31 @@ func Test_BuildZeroedChunks_ExactRows(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			writer, reader := workerArena[chunkElement](t)
 			ctx := &writer.Context
-			const workers = 2
 			free := shmalloc.FreeSize(&writer.Allocator)
 			geometry := sdk.ChunkGeometry{Len: tc.length, ChunkLen: tc.width}
-			require.NoError(t, sdk.BuildZeroedChunks(ctx, &writer.Chunks, workers, geometry))
+			charge, err := sdk.ChargeChunks[chunkElement](geometry)
+			require.NoError(t, err)
+			require.NoError(t, sdk.BuildChunks(ctx, &writer.Chunks, geometry))
 
+			require.EqualValues(t, charge, free-shmalloc.FreeSize(&writer.Allocator))
 			field := &reader.Chunks
-			require.EqualValues(t, workers, field.Workers)
 			require.Equal(t, tc.length, field.Len)
 			require.Equal(t, tc.width, field.ChunkLen)
 			require.EqualValues(t, len(tc.row), field.ChunkCount())
-			count := workers * len(tc.row)
-			offsets := unsafe.Slice(field.Table.Get(), count)
-			other := unsafe.Slice(writer.Chunks.Table.Get(), count)
-			requested := 8 * count
-			for idx, offset := range offsets {
-				size := tc.row[idx%len(tc.row)]
-				requested += size
-				block := unsafe.Add(unsafe.Pointer(&offsets[idx]), offset)
-				require.Zero(t, uintptr(block)%128)
-				data := unsafe.Slice((*byte)(block), size)
-				require.Equal(t, make([]byte, size), data)
+			requested := 8 * len(tc.row)
+			for idx, data := range chunkSpans(field, tc.row) {
+				requested += len(data)
+				require.Zero(t, uintptr(unsafe.Pointer(&data[0]))%128)
+				require.Equal(t, make([]byte, len(data)), data)
 				for pos := range data {
 					data[pos] = byte(idx + 1)
 				}
 			}
-			for idx, offset := range other {
-				block := unsafe.Add(unsafe.Pointer(&other[idx]), offset)
-				size := tc.row[idx%len(tc.row)]
-				require.Equal(t, bytes.Repeat([]byte{byte(idx + 1)}, size), unsafe.Slice((*byte)(block), size))
+			for idx, data := range chunkSpans(&writer.Chunks, tc.row) {
+				require.Equal(t, bytes.Repeat([]byte{byte(idx + 1)}, len(data)), data)
 			}
 			require.EqualValues(t, requested, ctx.BallocSize)
-			require.EqualValues(t, count+1, ctx.BallocCount)
+			require.EqualValues(t, len(tc.row)+1, ctx.BallocCount)
 			sdk.FreeChunks(ctx, &writer.Chunks)
 			sdk.FreeChunks(ctx, &writer.Chunks)
 			require.Zero(t, field.ChunkCount())
@@ -124,20 +151,19 @@ func Test_BuildZeroedChunks_ExactRows(t *testing.T) {
 	}
 }
 
-// Test_BuildZeroedChunks_Rollback verifies that all seven refusal points
-// leave the field empty and preserve an already constructed sibling.
-func Test_BuildZeroedChunks_Rollback(t *testing.T) {
+// Test_BuildChunks_Rollback verifies that all four refusal points leave the
+// descriptor empty and preserve an already constructed sibling.
+func Test_BuildChunks_Rollback(t *testing.T) {
 	writer, _ := workerArena[chunkElement](t)
 	ctx := &writer.Context
 	seed := chunkElement{0: 42}
 	require.NoError(t, sdk.BuildSlots(ctx, &writer.Field, 1, seed))
 	attempts := nativetest.FailEachAllocation(t, &writer.Allocator, func() error {
-		err := sdk.BuildZeroedChunks(ctx, &writer.Chunks, 2, sdk.ChunkGeometry{Len: 8, ChunkLen: 3})
+		err := sdk.BuildChunks(ctx, &writer.Chunks, sdk.ChunkGeometry{Len: 8, ChunkLen: 3})
 		if err == nil {
 			sdk.FreeChunks(ctx, &writer.Chunks)
 		}
 		require.True(t, writer.Chunks.Table.IsNil())
-		require.Zero(t, writer.Chunks.Workers)
 		require.Zero(t, writer.Chunks.Len)
 		require.Zero(t, writer.Chunks.ChunkLen)
 		require.Equal(t, seed, *writer.Field.Slots.Get())
@@ -145,49 +171,57 @@ func Test_BuildZeroedChunks_Rollback(t *testing.T) {
 		require.EqualValues(t, 128, ctx.BallocSize-ctx.BfreeSize)
 		return err
 	})
-	require.Equal(t, 7, attempts)
+	require.Equal(t, 4, attempts)
 	sdk.FreeSlots(ctx, &writer.Field)
 	require.EqualValues(t, page, shmalloc.FreeSize(&writer.Allocator))
 }
 
-// Test_BuildZeroedChunks_Limits verifies that only representable requests
-// reach the empty arena, even if the single tail would fit by itself.
-func Test_BuildZeroedChunks_Limits(t *testing.T) {
+// Test_BuildChunks_Limits verifies that only representable geometries reach
+// the empty arena, even if the single tail would fit by itself, and that
+// their charge refuses what the build refuses.
+func Test_BuildChunks_Limits(t *testing.T) {
 	const entries = uint64(shmalloc.MaxSize / shm.PtrSize)
 	for _, tc := range []struct {
-		name                   string
-		workers, length, width uint64
-		want                   error
+		name          string
+		length, width uint64
+		want          error
 	}{
-		{"no workers", 0, 1, 0, nil},
-		{"no elements", 3, 0, 0, nil},
-		{"zero width", 1, 1, 0, sdk.ErrInvalidArgument},
-		{"exact full block", 1, 1, shmalloc.MaxSize, shmalloc.ErrNoMemory},
-		{"oversized full block", 1, 1, shmalloc.MaxSize + 1, sdk.ErrInvalidArgument},
-		{"exact table", 2, entries - 1, 2, shmalloc.ErrNoMemory},
-		{"one extra entry", 1, entries*2 + 1, 2, sdk.ErrInvalidArgument},
-		{"ceiling addition would wrap", 1, math.MaxUint64, 3, sdk.ErrInvalidArgument},
-		{"worker product would wrap", 1 << 63, 2, 1, sdk.ErrInvalidArgument},
+		{"no elements", 0, 0, nil},
+		{"no elements of a width", 0, 3, nil},
+		{"zero width", 1, 0, sdk.ErrInvalidArgument},
+		{"exact full block", 1, shmalloc.MaxSize, shmalloc.ErrNoMemory},
+		{"oversized full block", 1, shmalloc.MaxSize + 1, sdk.ErrInvalidArgument},
+		{"exact table", entries * 2, 2, shmalloc.ErrNoMemory},
+		{"one extra entry", entries*2 + 1, 2, sdk.ErrInvalidArgument},
+		{"ceiling addition would wrap", math.MaxUint64, 3, sdk.ErrInvalidArgument},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var state owner[byte]
 			shmalloc.Init(&state.Allocator)
 			shmalloc.ContextInit(&state.Context, "limits", &state.Allocator)
 			state.Chunks.Table.Set(new(int64))
+			state.Chunks.Len = 7
 			geometry := sdk.ChunkGeometry{Len: tc.length, ChunkLen: tc.width}
-			err := sdk.BuildZeroedChunks(&state.Context, &state.Chunks, tc.workers, geometry)
+			err := sdk.BuildChunks(&state.Context, &state.Chunks, geometry)
 			require.ErrorIs(t, err, tc.want)
-			if err == nil {
-				require.Equal(t, tc.workers, state.Chunks.Workers)
-			}
 			require.True(t, state.Chunks.Table.IsNil())
 			require.Zero(t, state.Chunks.Len)
 			require.Zero(t, state.Chunks.ChunkLen)
 			sdk.FreeChunks(&state.Context, &state.Chunks)
 			require.Zero(t, state.Context.BallocCount)
+
+			charge, err := sdk.ChargeChunks[byte](geometry)
+			if errors.Is(tc.want, sdk.ErrInvalidArgument) {
+				require.ErrorIs(t, err, sdk.ErrInvalidArgument)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.length != 0, charge != 0)
 		})
 	}
 	var empty owner[struct{}]
-	err := sdk.BuildZeroedChunks(&empty.Context, &empty.Chunks, 1, sdk.ChunkGeometry{Len: 1, ChunkLen: 1})
+	err := sdk.BuildChunks(&empty.Context, &empty.Chunks, sdk.ChunkGeometry{Len: 1, ChunkLen: 1})
+	require.ErrorIs(t, err, sdk.ErrInvalidArgument)
+	_, err = sdk.ChargeChunks[struct{}](sdk.ChunkGeometry{Len: 1, ChunkLen: 1})
 	require.ErrorIs(t, err, sdk.ErrInvalidArgument)
 }

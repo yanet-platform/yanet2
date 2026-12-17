@@ -157,7 +157,9 @@ For a Rust `PerWorker<T>`, call `sdk.BuildSlots(ctx, &body.Workers, workers, see
 from `controlplane/native/sdk` on the fresh field in its final location. Use
 the instance's worker count and a valid initial value of the matching Go type.
 Each worker gets a private copy. The payload must be plain `Copy + ShmLayout + Send`
-data without pointers, relative links or owned storage. A zero-sized payload
+data without pointers, relative links or owned storage, and a seed holding a
+non-null relative pointer, which every worker would copy, is refused with
+`sdk.ErrInvalidArgument` before anything is allocated. A zero-sized payload
 uses no block: Rust opens it at the field's own address. With workers present,
 place that field at an address aligned for the **Rust payload**, not just the
 Go view.
@@ -193,11 +195,48 @@ reader releases the owner.
 A record's `Chunks<T>` descriptor names a table of its own, an offset per
 chunk, the number of values and the nominal number per block, so eight values
 at width three use blocks of three, three and two values. Its Go view is
-`shm.Chunks[T]`, and a record's `Slice<T>` is `shm.Slice[T]`. Each worker's
-record must name blocks of its own. The SDK has no Go builder for records
-yet: a control plane writes their descriptors and blocks itself.
-`shm.PerWorkerChunks` and `sdk.BuildZeroedChunks` build the per-worker chunk
-table of earlier SDKs, which the Rust SDK no longer reads.
+`shm.Chunks[T]`, and a record's `Slice<T>` is `shm.Slice[T]`. For a Rust
+`PerWorker<R>` of a component's record, `sdk.BuildPerWorker` installs the
+zeroed slots and calls a build function for each worker with that worker's
+record in place, so each worker's descriptors name storage of its own. The
+worker index lets it draw keys apart:
+
+```go
+release := func(ctx *layout.MemoryContext, record *view.FlowStorage) {
+	sdk.FreeSlice(ctx, &record.Keys)
+	sdk.FreeChunks(ctx, &record.Order)
+}
+geometry := sdk.ChunkGeometry{Len: capacity, ChunkLen: width}
+err := sdk.BuildPerWorker(ctx, &body.Flows, workers, func(worker uint64, record *view.FlowStorage) error {
+	if err := sdk.BuildChunks(ctx, &record.Order, geometry); err != nil {
+		return err
+	}
+	return sdk.BuildZeroedSlice(ctx, &record.Keys, count)
+})
+if err != nil {
+	sdk.FreePerWorker(ctx, &body.Flows, release)
+	return err
+}
+```
+
+`sdk.BuildChunks` and `sdk.BuildZeroedSlice` build zeroed descriptors, all
+or nothing: a failure frees what they took and leaves the descriptor empty.
+`sdk.BuildPerWorker` never frees. On rollback or after the last reader
+releases the owner, `sdk.FreePerWorker(ctx, &body.Flows, release)` calls
+`release` on each worker's record, complete, partial or still zero, then
+frees the slots. A release frees a record's descriptors with `sdk.FreeChunks`
+and `sdk.FreeSlice`, which do nothing for empty ones, and
+[`shmgen -release`](../../controlplane/native/cmd/shmgen/README.md#generated-release)
+generates it.
+
+To size a build before running it, `sdk.ChargeChunks` and `sdk.ChargeSlice`
+return the bytes a descriptor's build takes from the allocator's free lists,
+which is what `shmalloc.FreeSize` drops by, and
+`sdk.ChargePerWorker[R](workers, record)` adds the slot block to `workers`
+records that charge `record` bytes each. They refuse what the builders
+refuse, and an overflow. `shmalloc.Charge` gives the block one request
+takes, and `sdk.LineBytes[T](count)` the whole 128-byte lines that `count`
+values take in a slot or a block.
 
 Use a plain, nonzero-sized element for which zero bytes are valid empty state.
 The allocator must support its Rust alignment. To choose a width from a byte
@@ -340,6 +379,11 @@ the target's own crate alone, and runs shmgen on it:
   and tables, `Opaque<cp_object>`) take the C views of
   `controlplane/native/layout` through `-extern`, each pinned to Rust's size
   at compile time;
+- a component's record named by its path through `-extern`, whose direct
+  members include `Chunks<T>`, `Slice<T>` or `ShmBox<[T]>` descriptors,
+  takes the generic Go view its package declares, `pkg.View[E1, ..]` with
+  one type argument per descriptor's element, and each instance's size,
+  members and elements are checked against that view at compile time;
 - the fields of the static named through `-constants` become Go constants of
   their names, integers and `&'static str` alike, which is how a module
   exposes its type names and constants;

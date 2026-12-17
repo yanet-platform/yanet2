@@ -60,12 +60,25 @@ type goEmitter struct {
 	methods        []string
 	checks         []check
 	extendedRoots  []*recordType
-	externals      map[string]*externalType
+	// externals holds the external views the views use, by package and
+	// spelling.
+	externals map[string]*externalUse
 	// pins holds the external views whose sizes the views check, by
 	// view and size.
-	pins       map[string]*externalType
+	pins map[string]*externalType
+	// instances holds the instances of generic external views, whose
+	// layouts the views check, by package and spelling.
+	instances  map[string]*externalUse
 	packages   map[string]string
 	usesAtomic bool
+}
+
+// externalUse is an external view as the views spell it: its name and, for
+// a generic view, its type arguments.
+type externalUse struct {
+	Type      *externalType
+	Selector  string
+	Arguments []string
 }
 
 // newGoEmitter names and renders every declaration the roots reach, and
@@ -73,8 +86,8 @@ type goEmitter struct {
 func newGoEmitter(graph *typeGraph, packageName, importPath string) (*goEmitter, error) {
 	m := &goEmitter{
 		graph: graph, names: map[storageType]string{}, identities: map[string]string{}, declarations: map[string]storageType{},
-		views: map[string]*view{}, constants: map[string]string{}, constantNames: map[string]bool{}, externals: map[string]*externalType{},
-		pins: map[string]*externalType{},
+		views: map[string]*view{}, constants: map[string]string{}, constantNames: map[string]bool{}, externals: map[string]*externalUse{},
+		pins: map[string]*externalType{}, instances: map[string]*externalUse{},
 	}
 	for _, root := range graph.Roots {
 		if _, err := m.named(root, ""); err != nil {
@@ -97,7 +110,7 @@ func newGoEmitter(graph *typeGraph, packageName, importPath string) (*goEmitter,
 		}
 	}
 	externs := map[string]string{}
-	release := releaseEmitter{Binders: graph.Binders, Imports: externs, Used: map[string]bool{}}
+	release := releaseEmitter{Binders: graph.Binders, Imports: externs, Used: map[string]bool{}, Spell: m.expression}
 	for _, typ := range graph.Roots {
 		if root, ok := typ.(*recordType); ok && root.Registration != nil {
 			if err := m.emitRegistration(root, externs); err != nil {
@@ -118,7 +131,7 @@ func newGoEmitter(graph *typeGraph, packageName, importPath string) (*goEmitter,
 		}
 	}
 	for key, external := range m.externals {
-		externs[key] = external.Package
+		externs[key] = external.Type.Package
 	}
 	packages, err := packageNames(packageName, importPath, externs)
 	if err != nil {
@@ -244,11 +257,29 @@ func (m *goEmitter) expression(typ storageType) (string, error) {
 		element, err := m.expression(typ.Element)
 		return fmt.Sprintf("[%d]%s", max(typ.Count, 0), element), err
 	case *externalType:
-		m.externals[typ.Package+":"+typ.Name] = typ
-		if typ.Pinned {
+		use := &externalUse{Type: typ, Selector: typ.Name}
+		for _, argument := range typ.Arguments {
+			spelled, err := m.expression(argument)
+			if err != nil {
+				return "", err
+			}
+			use.Arguments = append(use.Arguments, spelled)
+		}
+		if len(use.Arguments) != 0 {
+			use.Selector += "[" + strings.Join(use.Arguments, ", ") + "]"
+		}
+		key := typ.Package + ":" + use.Selector
+		if previous, ok := m.instances[key]; ok && (previous.Type.Size != typ.Size || !slices.Equal(previous.Type.Members, typ.Members)) {
+			return "", fmt.Errorf("%w: %s and %s, both viewed as %s", errDefinitionsDisagree, previous.Type.Identity, typ.Identity, key)
+		}
+		m.externals[key] = use
+		switch {
+		case len(use.Arguments) != 0:
+			m.instances[key] = use
+		case typ.Pinned:
 			m.pins[fmt.Sprintf("%s:%s:%d", typ.Package, typ.Name, typ.Size)] = typ
 		}
-		return typ.Package[strings.LastIndexByte(typ.Package, '/')+1:] + "." + typ.Name, nil
+		return typ.Package[strings.LastIndexByte(typ.Package, '/')+1:] + "." + use.Selector, nil
 	case *recordType, *enumType, *opaqueType, *taggedType:
 		return m.named(typ, "")
 	default:
@@ -633,7 +664,7 @@ func (m *goEmitter) render(packageName, binary, constraint string) ([]byte, erro
 	out.WriteString("var (\n\t_ shm.Local\n\t_ = unsafe.Pointer(nil)\n")
 	for _, key := range sortedKeys(m.externals) {
 		external := m.externals[key]
-		fmt.Fprintf(&out, "\t_ %s.%s\n", m.packages[external.Package], external.Name)
+		fmt.Fprintf(&out, "\t_ %s.%s\n", m.packages[external.Type.Package], external.Selector)
 	}
 	out.WriteString(")\n")
 	if len(m.pins) > 0 {
@@ -647,10 +678,49 @@ func (m *goEmitter) render(packageName, binary, constraint string) ([]byte, erro
 		}
 		out.WriteString(")\n")
 	}
+	if len(m.instances) > 0 {
+		out.WriteString("\n// The instances of generic views of other packages have the layouts of\n" +
+			"// the records they stand for, and their descriptors the elements those\n" +
+			"// records name, or the views do not build.\n")
+		for _, key := range sortedKeys(m.instances) {
+			m.renderInstance(&out, m.instances[key])
+		}
+	}
 	if m.usesAtomic {
 		out.WriteString("\nvar _ atomic.Uint64\n")
 	}
 	return format.Source(out.Bytes())
+}
+
+// renderInstance checks an instance of a generic view at compile time: the
+// size of the record, the offset and size of each member and the container
+// and element of each descriptor. An array length out of range or a result
+// of another type fails the build.
+func (m *goEmitter) renderInstance(out *bytes.Buffer, use *externalUse) {
+	typ := use.Type
+	view := m.packages[typ.Package] + "." + use.Selector
+	pin := func(expression string, want int64) {
+		fmt.Fprintf(out, "\t_ [%s - %d]struct{}\n\t_ [%d - %s]struct{}\n", expression, want, want, expression)
+	}
+	fmt.Fprintf(out, "\n// %s stands for the Rust %s.\nvar (\n", view, typ.Identity)
+	pin(fmt.Sprintf("unsafe.Sizeof(%s{})", view), typ.Size)
+	used := map[string]bool{}
+	var results, addresses []string
+	for _, member := range typ.Members {
+		field := unique(used, viewFieldName(member.Name, member.Offset))
+		pin(fmt.Sprintf("unsafe.Offsetof(%s{}.%s)", view, field), member.Offset)
+		pin(fmt.Sprintf("unsafe.Sizeof(%s{}.%s)", view, field), member.Size)
+		if member.Container != "" {
+			results = append(results, fmt.Sprintf("*shm.%s[%s]", member.Container, use.Arguments[member.Argument]))
+			addresses = append(addresses, "&view."+field)
+		}
+	}
+	out.WriteString(")\n")
+	result := strings.Join(results, ", ")
+	if len(results) > 1 {
+		result = "(" + result + ")"
+	}
+	fmt.Fprintf(out, "var _ = func(view *%s) %s {\n\treturn %s\n}\n", view, result, strings.Join(addresses, ", "))
 }
 
 // Go alone knows the extension's fields. Walk their storage types in the

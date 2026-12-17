@@ -22,26 +22,45 @@ included: move them to impls, and those of the generated impls to
 `PerWorker<Chunks<T>>` holds one `Chunks<T>` descriptor per worker, each
 naming a table of its own, in place of one table of every worker's chunks.
 Its Go view becomes `shm.PerWorker[shm.Chunks[T]]` in place of
-`shm.PerWorkerChunks[T]`, so `sdk.BuildZeroedChunks` no longer builds it:
-write each worker's descriptor and blocks directly. The field no longer
-reports `len`, `is_empty`, `chunk_count` or `chunk_len`: a handler reads
-`len` and `is_empty` from the opened `ChunksMut`, and a module that needs the
-chunk geometry keeps it in its configuration.
+`shm.PerWorkerChunks[T]`, which is gone, and `shmgen` refuses the old
+SDK's `worker::ChunkTable` as obsolete. Build it with `sdk.BuildPerWorker`,
+giving each worker's descriptor its chunks with `sdk.BuildChunks` in place
+of `sdk.BuildZeroedChunks`, and release it with `sdk.FreePerWorker` and the
+`sdk.FreeChunks` of one descriptor in place of that of the table. The field
+no longer reports `len`, `is_empty`, `chunk_count` or `chunk_len`: a handler
+reads `len` and `is_empty` from the opened `ChunksMut`, and a module that
+needs the chunk geometry keeps it in its configuration.
 
-The Go per-worker builders do not handle records yet. `sdk.BuildSlots` must
-not seed a `PerWorker` of a record that holds a `Chunks<T>` or `Slice<T>`
-descriptor, since every worker would get the same descriptors, and
-`sdk.FreeSlots` releases only the slots and leaks the tables and blocks the
-descriptors name. Until those builders land, a control plane writes each
-worker's record by hand. Each worker's descriptors name a table and blocks of
-their own. A `Chunks<T>` table holds `ceil(len / chunk_len)` entries, each
-the offset of its block from the entry itself, and a non-null table needs a
-positive `chunk_len`. Each block starts on a 128-byte line and spans the
-bytes `Chunks::<T>::chunk_block` gives for its values. On rollback or after
-the last reader releases the owner, free each worker's tables and blocks
-before the slots that name them. For the same reason, `shmgen -release`
-refuses a record descriptor inside a `PerWorker` rather than generate a
-release that leaks it.
+Go builds a `PerWorker` of a record that holds a `Chunks<T>` or `Slice<T>`
+descriptor with `sdk.BuildPerWorker`, which installs zeroed slots and calls
+a build function for each worker. It gives the worker's descriptors storage
+of their own with `sdk.BuildChunks` and `sdk.BuildZeroedSlice`, which are all
+or nothing. `sdk.BuildPerWorker` never frees: on rollback or after the last
+reader releases the owner, `sdk.FreePerWorker` releases each worker's record,
+complete, partial or still zero, through a function that frees its
+descriptors with `sdk.FreeChunks` and `sdk.FreeSlice`, then the slots.
+`sdk.ChargePerWorker`, `sdk.ChargeChunks` and `sdk.ChargeSlice` return the
+bytes the builds take from the allocator's free lists, `shmalloc.Charge`
+that of one request and `sdk.LineBytes` the whole 128-byte lines of a slot
+or a block, in place of copies of their rounding. `sdk.BuildSlots` refuses a
+seed holding a non-null relative pointer with `sdk.ErrInvalidArgument`,
+since every worker would get the same descriptors. `sdk.BuildZeroedChunks`
+and the `sdk.FreeChunks` of a per-worker chunk table are gone. `shmgen
+-release` generates that release: it frees a `PerWorker` of a record that
+owns descriptors through `sdk.FreePerWorker`, each worker's chunks with
+`sdk.FreeChunks`, its slices with `sdk.FreeSlice` and its bound views with
+their binders.
+
+A component's record named by its path through `shmgen -extern`, whose
+direct members include `Chunks<T>`, `Slice<T>` or `ShmBox<[T]>`
+descriptors, now takes a generic view, `pkg.View[E1, ..]` with one type
+argument per descriptor's element in member order, in place of one
+non-generic view with a size pin. Declare the view generic, with each
+descriptor as `shm.Chunks[E]` or `shm.Slice[E]` of a type parameter: the
+generated views check each instance's size, members and elements at
+compile time. A `-bind` of the record's path covers every instance through
+a generic binder. Any record named by its path, generic or not, that holds
+a descriptor below its direct members fails generation.
 
 Rebuild Rust layout targets, regenerate views with the matching `shmgen` and
 rebuild the plugins and control planes of such modules together. Their

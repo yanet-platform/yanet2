@@ -152,6 +152,14 @@ func Test_Alloc_RefusesLeavingAllocatorAlone(t *testing.T) {
 	}
 }
 
+// Test_Charge_NoBlock verifies that a request no block serves, whatever
+// the allocator holds, charges nothing.
+func Test_Charge_NoBlock(t *testing.T) {
+	require.Zero(t, shmalloc.Charge(0))
+	require.Zero(t, shmalloc.Charge(shmalloc.MaxSize+1))
+	require.EqualValues(t, shmalloc.MaxSize, shmalloc.Charge(shmalloc.MaxSize))
+}
+
 // newLargestBlockAllocator maps an allocator holding one free block of the
 // largest pool, so a request of any size is served by splitting it, and
 // unmaps it when the test ends.
@@ -201,6 +209,7 @@ func Test_Alloc_TakesSmallestPool(t *testing.T) {
 
 			block := shmalloc.Alloc(allocator, size)
 			require.NotNil(t, block)
+			require.Equal(t, blockFor(size), shmalloc.Charge(size))
 			require.Equal(t, free-blockFor(size), shmalloc.FreeSize(allocator), "free bytes after the allocation")
 
 			shmalloc.Free(allocator, block, size)
