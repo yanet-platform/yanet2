@@ -136,9 +136,10 @@ representation and the protobuf/C consequences.
 L3B v1 also takes session timeouts in milliseconds. Unlike F13–F18, v1 takes
 `tcp`, `tcp_syn`, `tcp_syn_ack`, `tcp_fin`, `udp`, and `other` as `uint32` fields.
 Each omitted or zero field independently uses 60000 ms. There is no inheritance,
-and the v1 API still reports session deadlines in nanoseconds. See the
-[v1 configuration guide](../modules/l3b/cli/README.md#configuration-documents)
-for migration from seconds.
+and the v1 API still reports session deadlines in nanoseconds. When moving
+from a v1 build that used seconds, multiply nonzero `session_timeouts` by
+1000 in configs and clients (`udp: 300` becomes `udp: 300000`). Restart
+both planes together: the shared field layout does not distinguish units.
 
 | ID | Field | Selected semantics |
 | --- | --- | --- |

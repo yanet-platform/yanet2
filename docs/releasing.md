@@ -71,11 +71,20 @@ its tip on `main`. A tag from `main` brings all commits between the branch tip
 and the tag into the release line.
 Automatic branch creation requires a tagged commit that contains this workflow.
 For an older commit, create the release branch manually before pushing the tag.
-If you built a candidate, use its exact commit. For example:
+If you built a candidate, use its exact commit.
+
+Write `release-notes.md` for the changes since the highest release tag
+reachable from that commit. For a backport, compare with the previous
+patch on that line. Under `## Breaking changes`, use the PR descriptions
+to explain what stops working and how to migrate.
+
+The workflow takes the release notes from the annotated tag message.
+A lightweight tag carries no notes. Use `--cleanup=verbatim` to keep
+Markdown headings starting with `#`:
 
 ```bash
 git fetch origin --tags
-git tag vX.Y.Z <release-commit-sha>
+git tag -a --cleanup=verbatim -F release-notes.md vX.Y.Z <release-commit-sha>
 git push origin refs/tags/vX.Y.Z
 ```
 
@@ -98,17 +107,7 @@ Releases made with this workflow list each final image, digest, manifest size
 in bytes, and a `docker pull` command in the GitHub Release description. The
 Release body names the source SHA; it does not generate notes from
 the previous global release, which may belong to another release line.
-The message of an annotated tag opens the description as the release notes.
-Keep Markdown headings in it with `--cleanup=verbatim`, otherwise Git strips
-lines starting with `#`:
-
-```bash
-git tag -a --cleanup=verbatim -F release-notes.md vX.Y.Z <release-commit-sha>
-```
-
-Review [upgrade notes](upgrade.md) before rolling out packages. Versioned
-releases are not created from `release/alpha`, and candidate builds do not
-create Git tags or GitHub prereleases.
+Candidate builds do not create Git tags or GitHub prereleases.
 
 ## Patches and retries
 
@@ -141,3 +140,29 @@ Release assets must also match the rebuilt files by SHA-256; missing assets
 are added on retry. Promotion is not atomic, so consumers should wait for
 the GitHub Release before using a new version. Keep the Git tag fixed at the
 release SHA.
+
+## Upgrading an installation
+
+Read the [release notes](https://github.com/yanet-platform/yanet2/releases)
+for each version on your upgrade path, including the target. Older releases
+also list required steps outside **Breaking changes**. For gaps or untagged
+builds, compare the installed and target revisions and check the intervening
+PRs and the target revision's documentation.
+
+Save the desired configuration before stopping services. Upgrade readers
+before using new fields: older readers may silently ignore them.
+
+When the module ABI, layout or meaning of shared data changes, upgrade the
+dataplane, plugins and all processes using that storage together:
+
+1. Drain traffic. Stop all attached processes, including every control
+   plane using that storage, then stop the dataplane.
+2. Install matching builds, including any external plugins. Never remove
+   or reuse a shared-memory file while a process still maps it.
+3. Start the dataplane first. It recreates the file at `dataplane.storage`
+   (`/dev/hugepages/yanet` in the packaged config). Start the
+   [control plane](arch.md#control-plane-configuration) and operators,
+   reapply configuration and check readiness before restoring traffic.
+
+For rollback, repeat the same sequence with the previous builds and their
+saved configuration.

@@ -53,6 +53,10 @@ transport condition if it matches any listed entry.
 With both lists empty and default fragment handling, the rule matches any IP
 protocol if ports are unrestricted. If either port is restricted, it matches no packets.
 
+ICMP type filters match only ICMPv4 in IPv4 and ICMPv6 in IPv6. To deny
+either protocol in the other IP family, match its protocol number without
+a type filter.
+
 `ShowConfig` returns equivalent `proto_ranges` so existing clients can edit and
 save the rule. Use `proto_ranges` in HTTP JSON requests and in files imported
 by the CLI or web editor.

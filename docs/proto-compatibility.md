@@ -41,7 +41,7 @@ The following versioned package families are covered by the breaking gate.
   (`common/go/operator`), not as proto packages
 - `operators.bird_adapter.adapterpb.v1` (directory `bird-adapter`, package `bird_adapter` — see Exclusions)
 
-The unused pre-v1 `modules.balancer2.controlplane.balancerpb.v1` package and its CLI were intentionally removed. Its breaking-gate exclusion remains for comparisons against revisions that contain it. See [Upgrade notes](upgrade.md#balancer2-scaffold-and-cli-removed).
+The unused pre-v1 `modules.balancer2.controlplane.balancerpb.v1` package and its CLI were intentionally removed. Its breaking-gate exclusion remains for comparisons against revisions that contain it. `l3b` is not a wire-compatible replacement.
 
 ## Package and Layout Conventions
 
@@ -117,7 +117,7 @@ The following entries in `buf.yaml` intentionally deviate from the defaults. Eac
 
 **`breaking.ignore_only`**
 - `FIELD_SAME_NAME` and `FIELD_SAME_JSON_NAME` for `modules/dscp/controlplane/dscppb/v1/dscp.proto` allow the destination fields to become `destination_prefixes4` and `destination_prefixes6`. Their field numbers and types stay unchanged, and the generic operator accepts the old YAML names as aliases. Regenerate API clients for the renamed fields. Other compatibility checks still apply; remove these name exceptions once the rename reaches the comparison base.
-- `RPC_NO_DELETE` and `PACKAGE_MESSAGE_NO_DELETE` for `modules/pdump/controlplane/pdumppb/v1/pdump.proto` allow `PdumpService.ReadDump` and its record messages to be removed on purpose in #3804. A ring is read through its own service instead, `RingService.ReadRecords` of `objects.ring.controlplane.ringpb.v1`, by ring name. No surviving message lost a field. A client that still calls `ReadDump` gets `Unimplemented`; see [Upgrade notes](upgrade.md#ring-records-are-read-through-the-ring-service). Other compatibility checks still apply; remove these two entries once the removal reaches the comparison base.
+- `RPC_NO_DELETE` and `PACKAGE_MESSAGE_NO_DELETE` for `modules/pdump/controlplane/pdumppb/v1/pdump.proto` allow the removal of `PdumpService.ReadDump` and its record messages in #3804. No surviving message lost a field. `ReadDump` returns `Unimplemented`; use [`RingService.ReadRecords`](ring.md#reading-a-ring) with the ring name and grant readers access to `/objects.ring.controlplane.ringpb.v1.RingService/ReadRecords`. Other compatibility checks still apply; remove these two entries once the removal reaches the comparison base.
 
 **`lint.except`** — six identifier-naming rules are disabled globally because enforcing them would require renaming existing wire identifiers, which would itself be a breaking change:
 - `ENUM_VALUE_PREFIX`
