@@ -1,111 +1,134 @@
-# YANET architecture overview
+# YANET architecture
 
-## Configuring the "L3" network function
+The Go control plane publishes configuration through shared memory. The C
+dataplane forwards packets on DPDK workers without calling the control plane.
+If the control plane stops, workers keep using the last published configuration.
 
 ```mermaid
-sequenceDiagram
-    autonumber
-
-    participant BA as Balancer Agent
-    participant GW as Gateway API
-    participant FS as FunctionService
-    participant ACL as CP:ACL
-    participant BL as CP:Balancer
-    participant SM as Shared Memory
-    participant DP as Dataplane
-
-    note over BA: desired state: VIP, pools, ACL policy
-
-    par ACL update
-      BA->>GW: CP:ACL.Update(ACL rules)
-      GW->>ACL: update ACL config
-      ACL->>SM: write ACL config
-    and Balancer update
-      BA->>GW: CP:Balancer.Update(VS/RS)
-      GW->>BL: update balancer config
-      BL->>SM: write balancer config
-    end
-
-    BA->>GW: FunctionService.Update(balancerNF: chains=[ACL->balancer])
-    GW->>FS: update balancerNF function
-    FS->>SM: apply functions (via temporary function agent)
-
-    DP->>SM: request actual configurations
-    SM-->>DP: configurations to apply
-    DP->>DP: apply changes
-
-    DP-->>SM: application statuses (modules/functions)
-    GW->>SM: request statuses
-    SM-->>GW: application statuses
-    GW-->>BA: confirmation and status (success/errors)
-
-    loop Monitoring
-      DP-->>SM: statuses and counters
-      GW->>SM: read statuses/counters
-      SM-->>GW: monitoring data
-      GW-->>BA: summary state of the network function
-    end
+flowchart LR
+    cli[CLI and operators] -->|gRPC| gw[Gateway]
+    web[Web UI] -->|HTTP| gw
+    gw --> services[Control plane services]
+    services --> memory[(Shared memory)]
+    memory -.-> workers[DPDK workers]
+    rx[RX queues] --> workers --> tx[TX queues]
 ```
 
-The exported metric names, types and labels are listed in
-[metrics.md](metrics.md).
+The gateway applies the access policy and dispatches RPCs. It serves
+built-in APIs for functions, pipelines and counters, and routes calls to
+module and device services. [External services](../controlplane/ynpb/v1/gateway.proto)
+renew their registration periodically; in-process services register once.
 
-## System layer pyramid
+## How a route update reaches workers
 
-```text
-                                                   +--------------------------+
-                                                   | Cluster(?)               |
-                  +------------+--------------+----+--------------------------+----+
-                  | CLI        | Web UI       | Network function operators         |
-             +----+------------+--------------+------------------[gRPC ]-----------+----+
-             | Gateway - single entry point to modules' gRPC APIs, proxy                |
-        +----+---------------------------------------------------[gRPC ]----------------+----+
-        | CP - configuration, shmem fill, gRPC API                                           |
-   +----+--------------------------------------------------------[SHMEM]---------------------+----+
-   | Dataplane — modules, network functions, pipelines                                            |
-   +----------------------------------------------------------------------------------------------+
-```
+The [route operator](../operators/route/internal/operator/actuator_gateway.go)
+combines routes and neighbours into a forwarding table (FIB). It sends the
+whole table to the [route service](../modules/route/controlplane/service.go)
+via `UpdateFIB`. The service builds a replacement in shared memory while
+workers keep using the old table.
 
-**Invariants**:
+The unit of publication is a **generation**: the configuration of one
+dataplane instance and a separate execution context for each worker.
 
-- Lower layers continue to work if the upper ones fail (DP processes traffic with the last valid configuration).
-- Upper layers only configure and augment the lower ones, but do not replace them.
+1. The [publisher](../controlplane/native/cpconfig/update.go) copies the
+   current configuration, applies the change and resolves references to
+   build the worker contexts.
+2. The dataplane prepares the candidate. If it refuses, the current
+   generation stays active. Otherwise the publisher installs the candidate.
+3. Each worker takes its context at the [start of a round](../lib/dataplane/worker/round.h).
+   Workers need not switch simultaneously. The publisher waits for every
+   worker to acknowledge the new generation before retiring the old one.
+
+**One RPC can publish several generations.** For example, `UpdateFIB` may
+need to extend the route module's device table first. If publishing the
+new FIB then fails, the old FIB still works with the extended device table.
+
+## How a packet reaches a port
+
+Each [RX queue](queues-and-workers.md) belongs to one worker. The worker
+collects a batch in one round and processes it in the next, using that
+round's generation. Received packets start at the device's **input entry**.
+The device also has an **output entry**. Both run a device handler and
+then [dispatch packets](../lib/dataplane/pipeline/pipeline.c):
+
+- An entry selects a **pipeline** by packet hash and weight.
+- A pipeline runs its **functions** in order.
+- Each function selects a **chain** by packet hash and weight.
+- A chain runs its **modules** in order. A module can pass a packet on,
+  drop it or redirect it to another entry.
+
+At either selection step, at least one choice must have positive weight or
+the packet is dropped. An empty pipeline with positive weight passes packets
+through.
+
+**An input entry cannot transmit.** A packet that reaches its end is dropped.
+To forward traffic, a module must redirect it. In the [forward-route lab](lab.md#operator-baseline),
+the input pipeline includes `fn:route`. Its [route module](../modules/route/dataplane/dataplane.c)
+looks up the destination in the FIB and redirects the packet to the egress
+device's output entry. If the route or device is missing, the module drops
+the packet. `packet_recirc_limit` bounds redirects across both directions.
+
+A packet that finishes the output pipeline needs a backing port and a path
+to a TX queue, either on this worker or through a connection to another.
+
+### When an entry runs
+
+Each worker runs entries from its own ready list. Every entry is due when
+the worker adopts a generation, even without traffic. After that, entries
+run on packets or deadlines. A redirect can queue an entry again in the
+same round. Timers are checked once per round.
+
+Any invocation clears the deadline **before** handlers run, even if a
+packet arrived early. A handler that needs another wakeup must rearm the
+current entry. The earliest requested deadline wins. See the
+[traffic generator](../devices/trafgen/dataplane/dataplane.c) and
+[scheduler tests](../lib/dataplane_ut/tests/entry_deadline_test.c).
 
 ## Control plane configuration
 
-On Debian, `yanet2-controlplane@<name>` reads
-`/etc/yanet2/controlplane.d/<name>.yaml`. Check the
-[packaged example](../controlplane/etc/yanet2/controlplane.d/default.yaml)
-before running `systemctl enable --now yanet2-controlplane@default`.
-Only listed modules and devices start. Set `instance_id` explicitly
-on each one and on the gateway, even for instance 0. Budget the instance's
-`cp_memory` for all their `memory_requirements` plus allocator overhead.
+On Debian, prepare both files before starting either service:
 
-To configure an external module with the generic operator, set
-`configs[].descriptors` to the path of the module's `FileDescriptorSet`
-produced by `protoc --descriptor_set_out`. Use `--include_imports` for
-dependencies not linked into the operator. The operator reads the set at
-startup and uses it in preference to built-in descriptors.
+- `yanet2-dataplane` reads `/etc/yanet2/dataplane.yaml`. Adapt the packaged
+  [dataplane-default.yaml](../etc/yanet2/dataplane.yaml) to your ports and workers.
+- `yanet2-controlplane@<name>` reads `/etc/yanet2/controlplane.d/<name>.yaml`.
+  Only listed module and device services start. As in [default.yaml](../controlplane/etc/yanet2/controlplane.d/default.yaml),
+  set `instance_id` on the gateway and each service, even for instance `0`.
+  Point both top-level and per-service `memory_path` at `dataplane.storage`.
+
+The packaged examples do not fit together unchanged. Increase each instance's
+`cp_memory` or remove unused services. Budget for their combined
+`memory_requirements`, allocator overhead and any old allocations still
+in use when the control plane restarts.
+
+Start the dataplane first. It recreates the shared-memory file, so stop all
+[attached processes](releasing.md#upgrading-an-installation) before restarting it.
+Once the dataplane is running, enable and start the default instance with
+`systemctl enable --now yanet2-controlplane@default`.
+
+For an external module, the generic operator reads `configs[].descriptors`
+at startup. Point it at a `FileDescriptorSet` from `protoc --descriptor_set_out`.
+Include `--include_imports` for dependencies not linked into the operator.
+The supplied descriptors take precedence over built-in ones.
 
 ### Gateway access
 
-To reload file policies in `gateway.auth` with `mode: enabled`, set
-`refresh_interval` on each file identity provider and
-`permissions_refresh_interval` for the permissions file. Each interval is
-independent; zero or omitted means startup only. Replace files by atomic
-rename. A valid empty policy clears that source; a failed reload leaves the
-last policy in effect, possibly delaying revocation indefinitely. Changes
-apply to new calls, not running streams. Group and user permissions update
-separately, so moving a grant between them can briefly deny access.
-With multiple providers, disable an account to block it: deleting it lets
-a later provider match the same name.
+With `gateway.auth.mode: enabled`, set `refresh_interval` per file identity
+provider and `permissions_refresh_interval` for permissions. Each source
+reloads independently. Zero or omitted means startup only. Replace files
+by atomic rename. A valid empty policy clears that source. A failed reload
+keeps the previous policy and can delay revocation indefinitely.
 
-When rotating a client CA, add the new CA to the gateways' X.509 trust
-bundles and wait for every gateway to reload them before replacing client
-certificates. Once clients reconnect with the new certificates, retire
-the old CA and any revocation lists signed only by it together.
+Changes apply to new calls, not running streams. Group and user permissions
+update separately, so moving a grant between them can briefly deny access.
+To block an account, disable it: deleting it can let a later provider
+match the same name.
 
-For a server CA change, add the new CA to client trust bundles first
-(`ca_file` for Go operators, `ca` for the CLI). Restart the operators
-before replacing the gateway certificate. See
-[gateway TLS metrics](metrics.md#gateway-tls-metrics).
+During CA rotation, keep the old CA trusted while adding the new one:
+
+- **Client CA:** add it to the gateways' X.509 trust bundles. Wait for every
+  gateway to reload before replacing client certificates. Confirm that all
+  clients reconnect **with the new certificates** before retiring the old
+  CA and any revocation lists signed only by it.
+- **Server CA:** add it to client trust bundles (`ca_file` for Go operators,
+  `ca` for the CLI) and restart operators before replacing the gateway
+  certificate. See [gateway TLS metrics](metrics.md#gateway-tls-metrics).
