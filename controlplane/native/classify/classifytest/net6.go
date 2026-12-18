@@ -21,7 +21,7 @@ func Net6Matches(rule classify.Net6Rule, key Net6Key) bool {
 	if rule.Absent {
 		return false
 	}
-	return len(rule.Networks) == 0 || slices.ContainsFunc(rule.Networks, func(network classify.Net6Network) bool {
+	return slices.ContainsFunc(rule.Networks, func(network classify.Net6Network) bool {
 		hi, hiMask := halves(network, 0)
 		lo, loMask := halves(network, 8)
 		return key.Hi&hiMask == hi&hiMask && key.Lo&loMask == lo&loMask

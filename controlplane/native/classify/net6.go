@@ -268,10 +268,12 @@ func newHalf(address, mask uint64) (half, bool) {
 	return half{From: address & mask, Bits: uint8(length)}, mask == ^uint64(0)<<(64-length)
 }
 
-// net6RuleIsAny reports whether a rule matches every address, judged as
-// C judges it: without networks or with one without a mask.
+// net6RuleIsAny reports whether a rule matches every address, judged
+// as C judges it: by a network without a mask anywhere in the list. An
+// empty list matches nothing - the whole address domain must be
+// spelled explicitly.
 func net6RuleIsAny(nets []network6) bool {
-	return len(nets) == 0 || slices.ContainsFunc(nets, network6.IsAny)
+	return slices.ContainsFunc(nets, network6.IsAny)
 }
 
 // cutHalves cuts one half of the address space by the halves of the

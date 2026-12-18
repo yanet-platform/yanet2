@@ -24,11 +24,11 @@ func Test_Info_ReportsProjectionRuleCounts(t *testing.T) {
 	info.CompilationTimeNs = 0
 	require.Equal(t, aclshm.ConfigInfo{
 		FilterRuleCountL2:      1,
-		FilterRuleCountIp4:     5,
+		FilterRuleCountIp4:     4,
 		FilterRuleCountIp4Tcp:  3,
 		FilterRuleCountIp4Udp:  2,
 		FilterRuleCountIp4Icmp: 1,
-		FilterRuleCountIp6:     5,
+		FilterRuleCountIp6:     4,
 		FilterRuleCountIp6Tcp:  3,
 		FilterRuleCountIp6Udp:  2,
 		FilterRuleCountIp6Icmp: 1,

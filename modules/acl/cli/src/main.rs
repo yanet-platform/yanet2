@@ -57,6 +57,23 @@ fn deserialize_action_kind<'de, D: Deserializer<'de>>(deserializer: D) -> Result
     Ok(kind as i32)
 }
 
+/// Serializes a rule kind as its declared name, an undeclared number as
+/// the number itself, so one unknown kind cannot hide the rest of a ruleset.
+fn serialize_rule_kind<S: Serializer>(kind: &i32, serializer: S) -> Result<S::Ok, S::Error> {
+    serde_with::declared_name(kind, serializer, aclpb::RuleKind::as_str_name)
+}
+
+/// Deserializes a rule kind from its declared name only: an unspecified
+/// kind keeps the historical inference, so the name is the one spelling
+/// that tells an authored L2 rule from an omitted field.
+fn deserialize_rule_kind<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i32, D::Error> {
+    let name = String::deserialize(deserializer)?;
+    let kind = aclpb::RuleKind::from_str_name(&name)
+        .ok_or_else(|| de::Error::custom(format!("unknown RuleKind name `{name}`")))?;
+
+    Ok(kind as i32)
+}
+
 #[derive(Tabled)]
 struct CounterRow {
     #[tabled(rename = "Counter")]
@@ -714,6 +731,44 @@ mod test {
         let config = serde_yaml::from_str::<ACLConfig>("rules: []\nsync_config: {}\n").unwrap();
 
         assert!(config.rules.is_empty());
+    }
+
+    #[test]
+    fn declared_kind_rules_render_their_absent_sides_as_any() {
+        // An L3 rule naming one side only: the absent partner side and
+        // the absent protocols are the wildcards the service expands
+        // them into, so the rendered line stays alive and reads `any`.
+        let yaml = r#"
+rules:
+  - kind: RULE_KIND_L3
+    actions:
+      - kind: ACTION_KIND_PASS
+    sources4:
+      - 10.0.0.0/8
+"#;
+        let config: ACLConfig = serde_yaml::from_str(yaml).expect("a declared kind must parse");
+        let line = format!("{}", RuleLine::new(&config.rules[0], false));
+        assert!(
+            line.contains("from 10.0.0.0/8 to any"),
+            "the absent partner side reads as any: {line}"
+        );
+        assert!(!line.contains("none"), "no dead condition renders: {line}");
+
+        // An unspecified rule naming one side only matches nothing and
+        // keeps rendering the absent side as `none`.
+        let yaml = r#"
+rules:
+  - actions:
+      - kind: ACTION_KIND_PASS
+    sources4:
+      - 10.0.0.0/8
+"#;
+        let config: ACLConfig = serde_yaml::from_str(yaml).expect("an unspecified kind must parse");
+        let line = format!("{}", RuleLine::new(&config.rules[0], false));
+        assert!(
+            line.contains("to none"),
+            "the absent side of an unspecified rule reads as none: {line}"
+        );
     }
 
     #[test]

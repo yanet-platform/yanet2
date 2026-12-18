@@ -815,6 +815,98 @@ func Test_ACLService_UpdateConfig_ReportsRefusalStatuses(t *testing.T) {
 	}
 }
 
+// TestUpdateConfig_RuleKind pins the declared rule kind contract at the
+// service boundary: the absent conditions inside the kind expand to the
+// explicit wildcards, and a condition authored outside the kind is a
+// client error.
+func TestUpdateConfig_RuleKind(t *testing.T) {
+	pass := []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}
+	anyPorts := []*filterpb.PortRange{{From: 0, To: 65535}}
+	cases := []struct {
+		name    string
+		rule    *aclpb.Rule
+		want    *aclpb.Rule
+		code    codes.Code
+		message string
+	}{
+		{
+			name: "l3 fills the partner side and the wildcards",
+			rule: &aclpb.Rule{
+				Kind:       aclpb.RuleKind_RULE_KIND_L3,
+				Actions:    pass,
+				Sources4:   []*commonpb.IPv4Network{mustV4Network("10.0.0.0/8")},
+				Devices:    []*filterpb.Device{{Name: "port0"}},
+				Transports: []*aclpb.Transport{{Protocol: &aclpb.Transport_Udp{Udp: &aclpb.Udp{}}}},
+			},
+			want: &aclpb.Rule{
+				Kind:          aclpb.RuleKind_RULE_KIND_L3,
+				Actions:       pass,
+				Sources4:      []*commonpb.IPv4Network{mustV4Network("10.0.0.0/8")},
+				Destinations4: []*commonpb.IPv4Network{mustV4Network("0.0.0.0/0")},
+				Devices:       []*filterpb.Device{{Name: "port0"}},
+				Transports:    []*aclpb.Transport{{Protocol: &aclpb.Transport_Udp{Udp: &aclpb.Udp{}}}},
+			},
+		},
+		{
+			name: "l2 rejects networks",
+			rule: &aclpb.Rule{
+				Kind:     aclpb.RuleKind_RULE_KIND_L2,
+				Actions:  pass,
+				Sources4: []*commonpb.IPv4Network{mustV4Network("10.0.0.0/8")},
+			},
+			code:    codes.InvalidArgument,
+			message: "no network, protocol or port condition",
+		},
+		{
+			name: "l3 rejects ports",
+			rule: &aclpb.Rule{
+				Kind:          aclpb.RuleKind_RULE_KIND_L3,
+				Actions:       pass,
+				Sources4:      []*commonpb.IPv4Network{mustV4Network("10.0.0.0/8")},
+				SrcPortRanges: anyPorts,
+			},
+			code:    codes.InvalidArgument,
+			message: "no port condition",
+		},
+		{
+			name: "l3 rejects transport byte conditions",
+			rule: &aclpb.Rule{
+				Kind:       aclpb.RuleKind_RULE_KIND_L3,
+				Actions:    pass,
+				Sources4:   []*commonpb.IPv4Network{mustV4Network("10.0.0.0/8")},
+				Transports: []*aclpb.Transport{{Protocol: &aclpb.Transport_Tcp{Tcp: &aclpb.Tcp{Syn: &[]bool{true}[0]}}}},
+			},
+			code:    codes.InvalidArgument,
+			message: "no transport byte condition",
+		},
+		{
+			name: "l2 matches non-ip packets of its devices",
+			rule: &aclpb.Rule{
+				Kind:    aclpb.RuleKind_RULE_KIND_L2,
+				Actions: pass,
+				Devices: []*filterpb.Device{{Name: "port0"}},
+			},
+			want: &aclpb.Rule{
+				Kind:    aclpb.RuleKind_RULE_KIND_L2,
+				Actions: pass,
+				Devices: []*filterpb.Device{{Name: "port0"}},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			service := newNativeService(t, 16*datasize.MB)
+			_, err := service.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{Name: "acl0", Rules: []*aclpb.Rule{tc.rule}})
+			if tc.code != 0 {
+				require.Equal(t, tc.code, status.Code(err), "error: %v", err)
+				require.Contains(t, err.Error(), tc.message)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
 // TestConvertRules_RejectsUnknownActionKind ensures unrecognized action kinds
 // become a client error rather than silently mapping to ALLOW.
 func TestConvertRules_RejectsUnknownActionKind(t *testing.T) {

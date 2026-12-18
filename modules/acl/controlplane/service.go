@@ -261,7 +261,7 @@ func labeler(fullMethod string, req any) metrics.Labels {
 
 func convertRules(reqRules []*aclpb.Rule) ([]aclshm.ACLRule, error) {
 	rules := make([]aclshm.ACLRule, 0, len(reqRules))
-	for _, reqRule := range reqRules {
+	for idx, reqRule := range reqRules {
 		devices, err := filterpbconv.ToDevices(reqRule.Devices)
 		if err != nil {
 			return nil, err
@@ -315,6 +315,10 @@ func convertRules(reqRules []*aclpb.Rule) ([]aclshm.ACLRule, error) {
 			SrcPortRanges: srcPortRanges,
 			DstPortRanges: dstPortRanges,
 			Fragment:      fragment,
+			Kind:          ruleKind(reqRule.GetKind()),
+		}
+		if err := aclshm.ExpandRuleKind(&rule); err != nil {
+			return nil, status.Errorf(codes.InvalidArgument, "rule %d: %v", idx, err)
 		}
 		rules = append(rules, rule)
 	}

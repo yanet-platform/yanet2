@@ -113,13 +113,9 @@ func plainRange(protoRange filter.ProtoRange) (filter.ProtoRange, bool) {
 // SplitProtoRanges splits the authored protocol ranges of one rule
 // into the derived line intervals.
 func SplitProtoRanges(ranges filter.ProtoRanges) ProtoSplit {
-	split := ProtoSplit{WholeL4: true}
-	if len(ranges) == 0 {
-		// An empty authored set leaves every protocol unconstrained
-		// - the same notion of any the line compilers apply - so the
-		// whole encoded domain is one plain span.
-		split.Plain = filter.ProtoRanges{{From: 0, To: 0xffff}}
-	}
+	// An empty authored set matches nothing: no derived interval is
+	// whole, so the rule resolves through no path.
+	split := ProtoSplit{WholeL4: len(ranges) > 0}
 	for _, r := range ranges {
 		split.IpProto = append(split.IpProto, LineRange{
 			From: uint32(r.From >> 8),
@@ -147,10 +143,11 @@ func SplitProtoRanges(ranges filter.ProtoRanges) ProtoSplit {
 }
 
 // hasFullPorts reports whether the port range set leaves the side
-// unconstrained: an empty set, or a single whole range.
+// unconstrained: a single whole range, spelled explicitly. An empty
+// set matches nothing.
 func hasFullPorts(ranges filter.PortRanges) bool {
-	return len(ranges) == 0 ||
-		(len(ranges) > 0 && ranges[0].From == 0 && ranges[0].To == 65535)
+	return len(ranges) > 0 &&
+		ranges[0].From == 0 && ranges[0].To == 65535
 }
 
 // PathFlags is the family path membership of one ACL rule: the paths
@@ -217,7 +214,14 @@ func splitLegacyTransport(
 // representations. Whole protocols with unrestricted ports use the plain path.
 func constrainPaths(paths PathFlags, allMatchByNumber bool, srcPorts, dstPorts filter.PortRanges, fragment filter.Fragment) PathFlags {
 	fullPorts := hasFullPorts(srcPorts) && hasFullPorts(dstPorts)
-	if fragment == filter.FragmentFrag || (allMatchByNumber && fullPorts) {
+	if fragment == filter.FragmentFrag {
+		// The ports and the transport specific byte are not defined
+		// for a non-initial fragment, so the rule's conditions on
+		// them are ignored rather than required, and the rule
+		// resolves through the plain path outright.
+		return PathFlags{Plain: true}
+	}
+	if allMatchByNumber && fullPorts {
 		return PathFlags{Plain: paths.Plain}
 	}
 

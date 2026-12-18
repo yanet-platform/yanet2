@@ -44,11 +44,25 @@ put16(uint8_t *p, uint32_t g, uint16_t v) {
 // the rule format the compilers never see beyond its getters.
 struct test_rule {
 	struct classifier_rule rule;
+	struct filter_devices devices;
 	struct filter_net6s srcs;
 	struct filter_net6s dsts;
 	struct classify_line_ranges ipproto_ranges;
 	struct filter_port_ranges src_port_ranges;
 	struct filter_port_ranges dst_port_ranges;
+};
+
+// The explicit device set of the zero id: an empty device set matches
+// nothing, and the lookups below resolve through the module device id
+// zero. The explicit whole protocol byte range: an empty interval set
+// matches nothing.
+static struct filter_device test_device_zero = {0};
+static struct filter_devices test_devices_any = {
+	.count = 1, .items = &test_device_zero
+};
+static struct classify_line_range test_ipproto_any = {0, 0xff};
+static const struct classify_line_ranges test_ipprotos_any = {
+	.count = 1, .items = &test_ipproto_any
 };
 
 static inline void
@@ -57,9 +71,7 @@ test_rule_get_devices(
 ) {
 	const struct test_rule *test_rule =
 		container_of(rule, struct test_rule, rule);
-	(void)test_rule;
-	devices->count = 0;
-	devices->items = NULL;
+	*devices = test_rule->devices;
 }
 
 static inline void
@@ -158,6 +170,8 @@ make_rule(
 
 	struct test_rule rule;
 	memset(&rule, 0, sizeof(rule));
+	rule.devices = test_devices_any;
+	rule.ipproto_ranges = test_ipprotos_any;
 	rule.srcs.count = 1;
 	rule.srcs.items = srcs;
 	rule.dsts.count = 1;
