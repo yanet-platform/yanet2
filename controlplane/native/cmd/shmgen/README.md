@@ -172,16 +172,17 @@ or records of them. The release walks each worker's record through
 ```go
 sdk.FreePerWorker(ctx, &m.Body.Flows, func(ctx *layout.MemoryContext, record *FlowStorage) {
 	{
-		var release func(*layout.MemoryContext) = slab.Bind(&record.Peers).Release
-		release(ctx)
+		var release func(*layout.MemoryContext, *layout.CpEntity) = slab.Bind(&record.Peers).Release
+		release(ctx, entity)
 	}
 	_ = sdk.FreeVSlice(ctx, entity, &record.Keys)
 	_ = sdk.FreeVSlice(ctx, entity, &record.Order)
 })
 ```
 
-A release that frees a virtual slice declares `entity := &m.Header.Entity`
-beside `ctx`, and a worker's release closes over it. `sdk.FreeVSlice`
+A release that frees a virtual slice or calls a binder declares
+`entity := &m.Header.Entity` beside `ctx`, and a worker's release closes
+over it. `sdk.FreeVSlice`
 refuses only a multi-extent slice that entity does not link, which the
 release leaves to the slice's other owner.
 
@@ -197,8 +198,10 @@ external descriptor, pair its view with an exact Rust type and a Go binder:
 ```
 
 The binder takes the address of the field and returns a value with
-`Release(*layout.MemoryContext)` and no results. It must handle both
-an empty descriptor and a partial build. Its fields are not traversed.
+`Release(*layout.MemoryContext, *layout.CpEntity)` and no results. The
+entity is the root's own, which a multi-extent `shm.VSlice` the
+descriptor holds needs for `sdk.FreeVSlice`. It must handle both an
+empty descriptor and a partial build. Its fields are not traversed.
 Unmatched or duplicate bindings are errors.
 
 A [generic view](#generic-views-of-component-records) is bound by its
