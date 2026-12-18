@@ -33,10 +33,11 @@ import (
 	_ "github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
 )
 
-// decodeConfig decodes the document over the built-in defaults.
+// decodeConfig uses IPv4 loopback by default so the server needs no IPv6.
 func decodeConfig(t *testing.T, raw string) *operator.Config {
 	t.Helper()
 	cfg := operator.DefaultConfig()
+	cfg.Server.Endpoint = xcfg.MustNonEmptyString("127.0.0.1:0")
 	require.NoError(t, xcfg.Decode([]byte(raw), cfg))
 	return cfg
 }
