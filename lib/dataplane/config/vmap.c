@@ -1,21 +1,17 @@
 #include "vmap.h"
 
 #include <errno.h>
-#include <inttypes.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
-#include <sys/resource.h>
 
 #include "common/container_of.h"
 #include "common/hugepages.h"
 #include "common/memory_address.h"
-#include "common/memory_block.h"
 
 #include "lib/controlplane/config/cp_entity.h"
 #include "lib/controlplane/config/cp_module.h"
@@ -23,11 +19,6 @@
 #include "lib/controlplane/config/registry.h"
 #include "lib/controlplane/config/zone.h"
 #include "lib/dataplane/config/zone.h"
-#include "lib/logging/log.h"
-
-#define DP_VMAP_FALLBACK_MAX_MAP_COUNT UINT64_C(65530)
-#define DP_VMAP_FALLBACK_BASELINE_VMAS UINT64_C(1024)
-#define DP_VMAP_PROCESS_VMA_MARGIN UINT64_C(4096)
 
 // Contiguous virtual base of one mounted multi-extent descriptor.
 struct dp_vmap_binding {
@@ -132,103 +123,6 @@ dp_vmap_in_storage(
 	       len <= zone->storage_size - (start - zone->storage_base);
 }
 
-// Reads the kernel's per-process map limit, or Linux's default when procfs
-// cannot tell.
-static uint64_t
-dp_vmap_read_max_map_count(void) {
-	unsigned long long value = 0;
-	FILE *fp = fopen("/proc/sys/vm/max_map_count", "r");
-	if (fp == NULL) {
-		LOG(WARN,
-		    "dp_vmap: cannot open /proc/sys/vm/max_map_count: %s, "
-		    "using %" PRIu64,
-		    strerror(errno),
-		    DP_VMAP_FALLBACK_MAX_MAP_COUNT);
-		return DP_VMAP_FALLBACK_MAX_MAP_COUNT;
-	}
-	if (fscanf(fp, "%llu", &value) != 1) {
-		value = 0;
-	}
-	fclose(fp);
-	if (value == 0) {
-		LOG(WARN,
-		    "dp_vmap: cannot read /proc/sys/vm/max_map_count, using "
-		    "%" PRIu64,
-		    DP_VMAP_FALLBACK_MAX_MAP_COUNT);
-		return DP_VMAP_FALLBACK_MAX_MAP_COUNT;
-	}
-	return (uint64_t)value;
-}
-
-// Counts the mappings the process holds, or a conservative estimate when
-// procfs cannot tell.
-static uint64_t
-dp_vmap_count_process_maps(void) {
-	FILE *fp = fopen("/proc/self/maps", "r");
-	if (fp == NULL) {
-		LOG(WARN,
-		    "dp_vmap: cannot open /proc/self/maps: %s, assuming "
-		    "%" PRIu64 " mappings",
-		    strerror(errno),
-		    DP_VMAP_FALLBACK_BASELINE_VMAS);
-		return DP_VMAP_FALLBACK_BASELINE_VMAS;
-	}
-	uint64_t count = 0;
-	for (int ch = fgetc(fp); ch != EOF; ch = fgetc(fp)) {
-		count += ch == '\n';
-	}
-	fclose(fp);
-	return count;
-}
-
-// Warns when the address space limit leaves less than twofold blue-green
-// headroom above the linear storage mapping.
-static void
-dp_vmap_check_rlimit_as(size_t storage_size) {
-	struct rlimit rl;
-	if (getrlimit(RLIMIT_AS, &rl) != 0) {
-		LOG(WARN,
-		    "dp_vmap: getrlimit(RLIMIT_AS) failed: %s",
-		    strerror(errno));
-		return;
-	}
-	if (rl.rlim_cur != RLIM_INFINITY &&
-	    storage_size > (size_t)(rl.rlim_cur / 3)) {
-		LOG(WARN,
-		    "dp_vmap: RLIMIT_AS (%llu bytes) may be too small for "
-		    "virtual mapping headroom over %zu-byte storage",
-		    (unsigned long long)rl.rlim_cur,
-		    storage_size);
-	}
-}
-
-// Computes the per-instance budget of multi-extent mappings.
-//
-// The kernel map limit, less the mappings the process holds and a growth
-// margin, is shared by every instance of the process and halved for
-// blue-green replacement. Backing pages beyond the allocator's alignment
-// guarantee disable stitching.
-static uint64_t
-dp_vmap_vma_budget(const struct dp_config *dp_config, uint64_t page_size) {
-	if (page_size > MEMORY_BLOCK_ALLOCATOR_MAX_ALIGN) {
-		LOG(WARN,
-		    "dp_vmap: backing page size %" PRIu64
-		    " exceeds allocator alignment %u, disabling multi-extent "
-		    "stitching",
-		    page_size,
-		    (unsigned)MEMORY_BLOCK_ALLOCATOR_MAX_ALIGN);
-		return 0;
-	}
-	uint64_t instances =
-		dp_config->instance_count > 0 ? dp_config->instance_count : 1;
-	uint64_t reserved =
-		dp_vmap_count_process_maps() + DP_VMAP_PROCESS_VMA_MARGIN;
-	uint64_t max_map_count = dp_vmap_read_max_map_count();
-	uint64_t usable =
-		max_map_count > reserved ? max_map_count - reserved : 0;
-	return usable / (2 * instances);
-}
-
 int
 dp_vmap_attach_storage(
 	struct dp_config *dp_config,
@@ -239,30 +133,20 @@ dp_vmap_attach_storage(
 ) {
 	if (dp_config == NULL || storage_fd < 0 || storage_base == NULL ||
 	    storage_size == 0) {
-		LOG(ERROR, "dp_vmap: invalid storage attachment arguments");
-		return -1;
+		return -EINVAL;
 	}
 	long page_size = file_page_size(storage_fd);
 	if (page_size <= 0 || (page_size & (page_size - 1)) != 0) {
-		LOG(ERROR, "dp_vmap: invalid backing page size %ld", page_size);
-		return -1;
+		return -EINVAL;
 	}
 	if ((uintptr_t)storage_base % (uintptr_t)page_size != 0 ||
 	    storage_file_offset % (uint64_t)page_size != 0) {
-		LOG(ERROR,
-		    "dp_vmap: storage base %p or file offset %" PRIu64
-		    " is not aligned to page size %ld",
-		    storage_base,
-		    storage_file_offset,
-		    page_size);
-		return -1;
+		return -EINVAL;
 	}
-	dp_vmap_check_rlimit_as(storage_size);
 
 	struct dp_vmap_zone *zone = calloc(1, sizeof(*zone));
 	if (zone == NULL) {
-		LOG(ERROR, "dp_vmap: failed to allocate zone state");
-		return -1;
+		return -ENOMEM;
 	}
 	zone->dp_config = dp_config;
 	zone->storage_fd = storage_fd;
@@ -275,33 +159,23 @@ dp_vmap_attach_storage(
 	if (dp_vmap_find_zone(dp_config) != NULL) {
 		pthread_mutex_unlock(&vmap_lock);
 		free(zone);
-		LOG(ERROR,
-		    "dp_vmap: storage already attached for dp_config %p",
-		    (void *)dp_config);
-		return -1;
+		return -EEXIST;
 	}
 	zone->next = vmap_zones;
 	vmap_zones = zone;
 	pthread_mutex_unlock(&vmap_lock);
 
 	dp_config->vmap_page_size = zone->page_size;
-	dp_config->vmap_vma_budget =
-		dp_vmap_vma_budget(dp_config, zone->page_size);
 	return 0;
 }
 
 // Unmaps an entry's whole reservation in one call and frees the entry.
+//
+// A failed unmap only leaks the range, which nothing refers to once the
+// entry is freed.
 static void
 dp_vmap_release(struct dp_vmap_zone *zone, struct dp_vmap_entity *entry) {
-	if (munmap(entry->vbase, entry->reservation_bytes) != 0) {
-		LOG(WARN,
-		    "dp_vmap: munmap(%p, %zu) failed for vmap_id=%" PRIu64
-		    ": %s",
-		    entry->vbase,
-		    entry->reservation_bytes,
-		    entry->vmap_id,
-		    strerror(errno));
-	}
+	munmap(entry->vbase, entry->reservation_bytes);
 	zone->stats.munmap_calls += 1;
 	free(entry);
 }
@@ -381,9 +255,9 @@ dp_vmap_check_extent(
 // reservation needs, with the descriptors packed at page alignment and no
 // guard gaps.
 //
-// The budget trusts the entity's extent count, so the linked extents must
-// sum to it exactly. It also bounds the walk. Returns 0, or the negative
-// errno refusing the generation.
+// The linked extents must sum to the entity's extent count exactly, which
+// also bounds the walk. Returns 0, or the negative errno refusing the
+// generation.
 static int
 dp_vmap_measure(
 	const struct dp_vmap_pass *pass,
@@ -517,13 +391,9 @@ dp_vmap_mount(
 			cursor += extents[idx].bytes;
 		}
 	}
-	if (madvise((void *)vbase, bytes, MADV_DONTDUMP) != 0) {
-		LOG(WARN,
-		    "dp_vmap: madvise(MADV_DONTDUMP) failed for "
-		    "vmap_id=%" PRIu64 ": %s",
-		    info->entity->vmap_id,
-		    strerror(errno));
-	}
+	// Keeps this second view of the extents out of core dumps. A failure
+	// costs only dump size.
+	madvise((void *)vbase, bytes, MADV_DONTDUMP);
 
 	entry->entity = info->entity;
 	entry->vmap_id = info->entity->vmap_id;
@@ -664,52 +534,6 @@ dp_vmap_visit_gen(
 	return 0;
 }
 
-// Refuses a generation whose entities declare more extents than the
-// budget admits, before any of them maps.
-//
-// The budget belongs to the whole generation, so the refusal names no
-// entity. Returns 0, or the negative errno refusing the generation.
-static int
-dp_vmap_check_budget(
-	const struct dp_config *dp_config, struct cp_config_gen *config_gen
-) {
-	const uint64_t budget = dp_config->vmap_vma_budget;
-	uint64_t total = 0;
-	bool overflow = false;
-	struct registry *objects =
-		&config_gen->object_registry.entity_registry.registry;
-	for (uint64_t idx = 0;
-	     ADDR_OF(&objects->items) != NULL && idx < objects->capacity;
-	     ++idx) {
-		struct registry_item *item = registry_get(objects, idx);
-		if (item != NULL) {
-			struct cp_object *object =
-				container_of(item, struct cp_object, entity);
-			uint64_t count = object->entity.vmap_extent_count;
-			overflow = overflow || count > UINT64_MAX - total;
-			total += count;
-		}
-	}
-	struct registry *modules =
-		&config_gen->module_registry.entity_registry.registry;
-	for (uint64_t idx = 0;
-	     ADDR_OF(&modules->items) != NULL && idx < modules->capacity;
-	     ++idx) {
-		struct registry_item *item = registry_get(modules, idx);
-		if (item != NULL) {
-			struct cp_module *module =
-				container_of(item, struct cp_module, entity);
-			uint64_t count = module->entity.vmap_extent_count;
-			overflow = overflow || count > UINT64_MAX - total;
-			total += count;
-		}
-	}
-	if (!overflow && total <= budget) {
-		return 0;
-	}
-	return -ENOSPC;
-}
-
 // Releases the mounts the pass in progress made and marks every other
 // active entry carried again.
 static void
@@ -755,9 +579,6 @@ dp_vmap_sync_gen(
 		entry->fresh = false;
 	}
 	int rc = dp_vmap_visit_gen(&pass, config_gen, dp_vmap_mark);
-	if (rc == 0) {
-		rc = dp_vmap_check_budget(dp_config, config_gen);
-	}
 	if (rc == 0) {
 		rc = dp_vmap_visit_gen(&pass, config_gen, dp_vmap_mount_new);
 	}

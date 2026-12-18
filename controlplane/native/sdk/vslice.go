@@ -252,7 +252,7 @@ func vmapPolicy(entity *layout.CpEntity) (uint64, *layout.CpConfig, bool) {
 		return 0, nil, false
 	}
 	pageSize := dp.VmapPageSize
-	if pageSize == 0 || pageSize&(pageSize-1) != 0 || pageSize > shmalloc.MaxAlign || dp.VmapVmaBudget == 0 {
+	if pageSize == 0 || pageSize&(pageSize-1) != 0 || pageSize > shmalloc.MaxAlign {
 		return 0, nil, false
 	}
 	return pageSize, cp, true

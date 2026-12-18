@@ -2574,78 +2574,6 @@ run_update_repeated_module_refused_test(struct yanet_shm *shm) {
 	return TEST_SUCCESS;
 }
 
-// Verifies that the C publisher returns the dataplane's refusal of a
-// generation over the virtual mapping budget as a failed precondition,
-// leaving the prior generation and the allocator untouched.
-static int
-run_vmap_budget_refused_test(struct yanet_shm *shm) {
-	yanet_error *err = NULL;
-
-	struct agent *agent = agent_attach(
-		shm,
-		0,
-		"cp-object-vmap-budget",
-		CP_OBJECT_GEN_TEST_MEMORY_LIMIT,
-		&err
-	);
-	TEST_ASSERT_NOT_NULL(agent, "agent_attach failed");
-
-	struct dp_config *dp_config = ADDR_OF(&agent->dp_config);
-	struct cp_config *cp_config = ADDR_OF(&agent->cp_config);
-	uint64_t saved_budget = dp_config->vmap_vma_budget;
-	dp_config->vmap_vma_budget = 4;
-
-	struct cp_config_gen *gen_before = cp_config_current_gen(cp_config);
-	size_t cp_free_before =
-		block_allocator_free_size(&cp_config->block_allocator);
-
-	struct cp_object *obj = (struct cp_object *)memory_balloc(
-		&agent->memory_context, sizeof(struct cp_object)
-	);
-	TEST_ASSERT_NOT_NULL(obj, "object allocation failed");
-	TEST_ASSERT_SUCCESS(
-		cp_object_init(obj, agent, "test", "over-budget", &err),
-		"cp_object_init failed"
-	);
-	obj->entity.vmap_extent_count = 5;
-
-	struct cp_object *objects[] = {obj};
-	int rc = agent_update_objects(agent, 1, objects, &err);
-	TEST_ASSERT(rc != 0, "over-budget update must be refused");
-	TEST_ASSERT_NOT_NULL(err, "refused update must report an error");
-	TEST_ASSERT_EQUAL(
-		yanet_error_kind(err),
-		YANET_ERROR_FAILED_PRECONDITION,
-		"expected failed-precondition error kind"
-	);
-	char *text = yanet_error_format(err);
-	TEST_ASSERT(
-		text != NULL &&
-			strstr(text, "dataplane refused generation") != NULL &&
-			strstr(text, strerror(ENOSPC)) != NULL,
-		"the error must carry the dataplane's ENOSPC refusal"
-	);
-	free(text);
-	yanet_error_free(err);
-	err = NULL;
-
-	TEST_ASSERT(
-		cp_config_current_gen(cp_config) == gen_before,
-		"refused update must keep the prior generation active"
-	);
-	TEST_ASSERT_EQUAL(
-		(long)block_allocator_free_size(&cp_config->block_allocator),
-		(long)cp_free_before,
-		"refused update must leak zero control-plane bytes"
-	);
-
-	dp_config->vmap_vma_budget = saved_budget;
-	cp_object_fini(obj);
-	memory_bfree(&agent->memory_context, obj, sizeof(*obj));
-	agent_detach(agent);
-	return TEST_SUCCESS;
-}
-
 int
 main(void) {
 	log_enable_name("debug");
@@ -2753,9 +2681,6 @@ main(void) {
 	}
 	if (res == TEST_SUCCESS) {
 		res = run_update_repeated_module_refused_test(shm);
-	}
-	if (res == TEST_SUCCESS) {
-		res = run_vmap_budget_refused_test(shm);
 	}
 
 	dataplane_ut_free(ut);

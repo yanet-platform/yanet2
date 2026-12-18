@@ -94,7 +94,7 @@ type PrepareError struct {
 	// Gen is the number of the refused generation.
 	Gen uint64
 	// Kind is what refused: "module", "object", or empty for the whole
-	// generation, as a mapping budget refuses it.
+	// generation.
 	Kind string
 	// Type and Name identify the module or the object that refused.
 	Type string

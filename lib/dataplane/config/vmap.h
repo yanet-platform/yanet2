@@ -28,11 +28,12 @@ struct dp_vmap_stats {
 };
 
 // Register the backing shared-memory file for one dataplane instance and
-// publish its virtual mapping page size and mapping budget.
+// publish its virtual mapping page size.
 //
 // The caller retains ownership of the backing file descriptor and keeps it
-// open until after detaching the instance. Returns 0 on success or -1 on
-// validation or allocation failure.
+// open until after detaching the instance. Returns 0, -EINVAL for invalid
+// arguments or storage not aligned to the backing page size, -ENOMEM when
+// out of memory, or -EEXIST when the instance already has storage attached.
 int
 dp_vmap_attach_storage(
 	struct dp_config *dp_config,
@@ -53,18 +54,17 @@ dp_vmap_detach_storage(struct dp_config *dp_config);
 // Mount the multi-extent descriptors of the entities a generation adds, or
 // refuse the generation.
 //
-// Marks the entities the generation retains, refuses a generation whose
-// entities declare more extents than the mapping budget admits before any
-// mapping, then mounts the entities it adds. Mounts are found by entity and
-// mapping identifier, never by descriptor address, so a dropped entity's
-// memory, its descriptors included, may return in a new entity of the same
-// generation. A retained entity keeps its mount and must keep its
-// descriptors and the extent count it declares, which its descriptors must
-// hold exactly. Returns 0, or the negative errno of a refusal, after which
-// none of the pass's mounts is left and the verdict names the entity that
-// refused, unless the budget refused the whole generation. Runs once per
-// generation under the commit lock, before any module commit or worker
-// context preparation, and ends with an acceptance or a refusal.
+// Marks the entities the generation retains, then mounts the entities it
+// adds. Mounts are found by entity and mapping identifier, never by
+// descriptor address, so a dropped entity's memory, its descriptors
+// included, may return in a new entity of the same generation. A retained
+// entity keeps its mount and must keep its descriptors and the extent count
+// it declares, which its descriptors must hold exactly. Returns 0, or the
+// negative errno of a refusal, after which none of the pass's mounts is left
+// and the verdict names the entity that refused. A mapping the kernel
+// refuses, as past its map count limit, refuses with the mapping's errno.
+// Runs once per generation under the commit lock, before any module commit
+// or worker context preparation, and ends with an acceptance or a refusal.
 int
 dp_vmap_sync_gen(
 	struct dp_config *dp_config,

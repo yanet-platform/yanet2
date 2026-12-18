@@ -45,7 +45,7 @@ type vsliceFixture struct {
 
 // newVsliceFixture creates a file-backed synthetic storage image with a live
 // allocator, agent, and entity ready for VSlice tests.
-func newVsliceFixture(t *testing.T, totalBytes int64, pageSize uint64, vmaBudget uint64) *vsliceFixture {
+func newVsliceFixture(t *testing.T, totalBytes int64, pageSize uint64) *vsliceFixture {
 	t.Helper()
 	file, err := os.CreateTemp(t.TempDir(), "vslice-*")
 	require.NoError(t, err)
@@ -83,7 +83,6 @@ func newVsliceFixture(t *testing.T, totalBytes int64, pageSize uint64, vmaBudget
 	dp.StorageSize = uint64(totalBytes)
 	dp.CpConfig.Set(cp)
 	dp.VmapPageSize = pageSize
-	dp.VmapVmaBudget = vmaBudget
 	dp.ReadyMagic = layout.DpConfigReadyMagic
 
 	agentView.DpConfig.Set(dp)
@@ -174,7 +173,7 @@ func hasFileVMAOverlapping(t testing.TB, file *os.File, start, end uintptr) bool
 // allocate nothing and single-extent descriptors stay unlinked from the owning
 // entity and expose linear shared memory with zero mmap calls.
 func Test_BuildZeroedVSlice_EmptyAndSingleExtent(t *testing.T) {
-	fixture := newVsliceFixture(t, 256<<10, 4096, 1024)
+	fixture := newVsliceFixture(t, 256<<10, 4096)
 	freeBefore := shmalloc.FreeSize(fixture.allocator)
 	vmasBefore := countFileVMAs(t, fixture.file)
 
@@ -236,19 +235,18 @@ func Test_BuildZeroedVSlice_SplitPolicy(t *testing.T) {
 	cases := []struct {
 		name        string
 		pageSize    uint64
-		budget      uint64
 		rawBytes    uint64
 		wantExtents []uint64
 		wantCharge  uintptr
 	}{
-		{"split saves a page", page, 1024, 5*page + page/2, []uint64{4 * page, 2 * page}, 6*page + 32},
-		{"split saves nothing", page, 1024, 3*page + page/2, []uint64{3*page + page/2}, 4*page + 16},
-		{"request fits a page", page, 1024, page / 2, []uint64{page / 2}, page/2 + 16},
-		{"dataplane maps no extents", 1 << 30, 0, 5*page + page/2, []uint64{5*page + page/2}, 8*page + 16},
+		{"split saves a page", page, 5*page + page/2, []uint64{4 * page, 2 * page}, 6*page + 32},
+		{"split saves nothing", page, 3*page + page/2, []uint64{3*page + page/2}, 4*page + 16},
+		{"request fits a page", page, page / 2, []uint64{page / 2}, page/2 + 16},
+		{"dataplane maps no extents", 1 << 30, 5*page + page/2, []uint64{5*page + page/2}, 8*page + 16},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			fixture := newVsliceFixture(t, 256<<10, tc.pageSize, tc.budget)
+			fixture := newVsliceFixture(t, 256<<10, tc.pageSize)
 			field := allocVSlice[byte](t, fixture)
 			defer shmalloc.FreeNode(fixture.context, field, 0)
 			freeBefore := shmalloc.FreeSize(fixture.allocator)
@@ -286,7 +284,7 @@ func Test_BuildZeroedVSlice_SplitPolicy(t *testing.T) {
 // contiguously, stay visible in linear shared memory, and leave no leaked
 // mappings after close.
 func Test_BuildZeroedVSlice_MultiExtentAndMapVSlice(t *testing.T) {
-	fixture := newVsliceFixture(t, 256<<10, 4096, 1024)
+	fixture := newVsliceFixture(t, 256<<10, 4096)
 	vmasBefore := countFileVMAs(t, fixture.file)
 
 	field := allocVSlice[element152](t, fixture)
@@ -348,7 +346,7 @@ func Test_BuildZeroedVSlice_MultiExtentAndMapVSlice(t *testing.T) {
 // cycles on rebuild, and that every change to the list gives the entity a
 // fresh mapping identifier.
 func Test_FreeVSlice_UnlinksFromEntityAndAllowsRebuild(t *testing.T) {
-	fixture := newVsliceFixture(t, 256<<10, 4096, 1024)
+	fixture := newVsliceFixture(t, 256<<10, 4096)
 	freeBefore := shmalloc.FreeSize(fixture.allocator)
 
 	first := allocVSlice[element104](t, fixture)
@@ -405,7 +403,7 @@ func Test_BuildZeroedVSlice_Rollback(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			fixture := newVsliceFixture(t, 256<<10, 4096, 1024)
+			fixture := newVsliceFixture(t, 256<<10, 4096)
 			field := allocVSlice[element104](t, fixture)
 			defer shmalloc.FreeNode(fixture.context, field, 0)
 
@@ -446,7 +444,7 @@ func Test_BuildZeroedVSlice_FragmentedPool(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			fixture := newVsliceFixture(t, 128<<10, page, 1024)
+			fixture := newVsliceFixture(t, 128<<10, page)
 			field := allocVSlice[byte](t, fixture)
 			defer shmalloc.FreeNode(fixture.context, field, 0)
 
@@ -498,43 +496,42 @@ func Test_VSlice_ValidationErrors(t *testing.T) {
 	cases := []struct {
 		name     string
 		pageSize uint64
-		budget   uint64
 		call     call
 	}{
-		{"zero-sized element", 4096, 1024, func(t *testing.T, fixture *vsliceFixture, _ *shm.VSlice[byte]) error {
+		{"zero-sized element", 4096, func(t *testing.T, fixture *vsliceFixture, _ *shm.VSlice[byte]) error {
 			var field shm.VSlice[struct{}]
 			return sdk.BuildZeroedVSlice(fixture.context, fixture.entity, &field, 1)
 		}},
-		{"byte length overflow", 4096, 1024, func(t *testing.T, fixture *vsliceFixture, _ *shm.VSlice[byte]) error {
+		{"byte length overflow", 4096, func(t *testing.T, fixture *vsliceFixture, _ *shm.VSlice[byte]) error {
 			var field shm.VSlice[element104]
 			return sdk.BuildZeroedVSlice(fixture.context, fixture.entity, &field, math.MaxUint64)
 		}},
-		{"missing memory context", 4096, 1024, func(t *testing.T, fixture *vsliceFixture, field *shm.VSlice[byte]) error {
+		{"missing memory context", 4096, func(t *testing.T, fixture *vsliceFixture, field *shm.VSlice[byte]) error {
 			return sdk.BuildZeroedVSlice(nil, fixture.entity, field, 1)
 		}},
-		{"missing descriptor", 4096, 1024, func(t *testing.T, fixture *vsliceFixture, _ *shm.VSlice[byte]) error {
+		{"missing descriptor", 4096, func(t *testing.T, fixture *vsliceFixture, _ *shm.VSlice[byte]) error {
 			return sdk.BuildZeroedVSlice[byte](fixture.context, fixture.entity, nil, 1)
 		}},
 		// It must fail before it reserves bookkeeping on the Go heap.
-		{"past one extent table", 4096, 1024, func(t *testing.T, fixture *vsliceFixture, field *shm.VSlice[byte]) error {
+		{"past one extent table", 4096, func(t *testing.T, fixture *vsliceFixture, field *shm.VSlice[byte]) error {
 			return sdk.BuildZeroedVSlice(fixture.context, fixture.entity, field, 1<<63)
 		}},
-		{"past one block on 1 GiB pages", 1 << 30, 0, pastOneBlock(func(fixture *vsliceFixture) *layout.CpEntity {
+		{"past one block on 1 GiB pages", 1 << 30, pastOneBlock(func(fixture *vsliceFixture) *layout.CpEntity {
 			return fixture.entity
 		})},
-		{"past one block without dataplane config", 4096, 1024, pastOneBlock(func(fixture *vsliceFixture) *layout.CpEntity {
+		{"past one block without dataplane config", 4096, pastOneBlock(func(fixture *vsliceFixture) *layout.CpEntity {
 			fixture.agent.DpConfig.Set(nil)
 			return fixture.entity
 		})},
-		{"past one block without entity", 4096, 1024, pastOneBlock(func(*vsliceFixture) *layout.CpEntity {
+		{"past one block without entity", 4096, pastOneBlock(func(*vsliceFixture) *layout.CpEntity {
 			return nil
 		})},
-		{"free without owner", 4096, 1024, freeBy(nil)},
-		{"free by another entity", 4096, 1024, freeBy(&layout.CpEntity{})},
+		{"free without owner", 4096, freeBy(nil)},
+		{"free by another entity", 4096, freeBy(&layout.CpEntity{})},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			fixture := newVsliceFixture(t, 128<<10, tc.pageSize, tc.budget)
+			fixture := newVsliceFixture(t, 128<<10, tc.pageSize)
 			field := allocVSlice[byte](t, fixture)
 			defer shmalloc.FreeNode(fixture.context, field, 0)
 			freeBefore := shmalloc.FreeSize(fixture.allocator)
@@ -551,7 +548,7 @@ func Test_VSlice_ValidationErrors(t *testing.T) {
 // missing instances refuse with ErrInvalidArgument, that a failed mapping
 // returns its system call error, and that neither leaks virtual memory areas.
 func Test_MapVSlice_ErrorsWithoutVMALeak(t *testing.T) {
-	fixture := newVsliceFixture(t, 128<<10, 4096, 1024)
+	fixture := newVsliceFixture(t, 128<<10, 4096)
 	multi := allocVSlice[element104](t, fixture)
 	defer shmalloc.FreeNode(fixture.context, multi, 0)
 	require.NoError(t, sdk.BuildZeroedVSlice(fixture.context, fixture.entity, multi, 100))

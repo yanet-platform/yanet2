@@ -281,7 +281,6 @@ func Test_Instance_MapExtents_StitchesOutOfOrderPages(t *testing.T) {
 	dp.StorageSize = totalSize
 	dp.CpConfig.Set(cp)
 	dp.VmapPageSize = pageSize
-	dp.VmapVmaBudget = 64
 	dp.ReadyMagic = layout.DpConfigReadyMagic
 
 	// Seed pages 4 and 2 with distinct patterns.

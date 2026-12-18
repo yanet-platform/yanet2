@@ -183,7 +183,6 @@ func Test_Vmap_ObjectRoundTrip(t *testing.T) {
 	dataplane, owner := newVmapDataplane(t)
 	instance := dataplane.Instance()
 	require.EqualValues(t, 4096, instance.Dp.VmapPageSize)
-	require.Positive(t, instance.Dp.VmapVmaBudget)
 
 	obj := newVmapProbeObject(t, owner, "straddle-obj")
 	obj.ElemSize = 152
@@ -554,68 +553,4 @@ func Test_Vmap_UnboundDescriptorRefused(t *testing.T) {
 
 	// The descriptor owns no extents for the teardown to free.
 	object.Single = shm.VSlice[byte]{}
-}
-
-// Test_Vmap_BudgetExceededRefusedWithoutLeak verifies that the dataplane
-// refuses a generation exceeding its virtual memory area budget with
-// ENOSPC, naming no entity.
-//
-// The prior generation stays active, no shared memory leaks and the
-// refused generation maps nothing.
-func Test_Vmap_BudgetExceededRefusedWithoutLeak(t *testing.T) {
-	dataplane, owner := newVmapDataplane(t)
-	instance := dataplane.Instance()
-	deliver := cpconfig.WithDelivery(dataplane.Deliver)
-
-	savedBudget := instance.Dp.VmapVmaBudget
-	instance.Dp.VmapVmaBudget = 5
-	defer func() { instance.Dp.VmapVmaBudget = savedBudget }()
-
-	// Seven pages split into three extents each.
-	obj1 := newVmapProbeObject(t, owner, "budget-a")
-	require.NoError(t, sdk.BuildZeroedVSlice(&obj1.Header.Entity.MemoryContext, &obj1.Header.Entity, &obj1.Primary, 7*4096))
-	require.EqualValues(t, 3, obj1.Header.Entity.VmapExtentCount)
-	require.NoError(t, cpconfig.UpdateObjects(instance, []*layout.CpObject{&obj1.Header}, deliver))
-
-	cpFreeBefore := shmalloc.FreeSize(&instance.Cp.BlockAllocator)
-	oldGen := instance.Cp.CpConfigGen.Get()
-
-	obj2 := newVmapProbeObject(t, owner, "budget-b")
-	require.NoError(t, sdk.BuildZeroedVSlice(&obj2.Header.Entity.MemoryContext, &obj2.Header.Entity, &obj2.Primary, 7*4096))
-	require.EqualValues(t, 3, obj2.Header.Entity.VmapExtentCount)
-
-	err := cpconfig.UpdateObjects(instance, []*layout.CpObject{&obj2.Header}, deliver)
-	require.Equal(t, &cpconfig.PrepareError{Gen: oldGen.Gen + 1, Worker: -1, Errno: syscall.ENOSPC}, err)
-	require.ErrorIs(t, err, syscall.ENOSPC)
-	require.ErrorIs(t, err, cpconfig.ErrPrecondition)
-	require.Equal(t, oldGen, instance.Cp.CpConfigGen.Get(), "failed publish must keep prior generation active")
-	require.Equal(t, cpFreeBefore, shmalloc.FreeSize(&instance.Cp.BlockAllocator), "rejected generation must leak zero bytes")
-
-	// The next generation prepares obj1 with the mappings of its own
-	// mount alone: the refused one mapped nothing.
-	publishProbeLink(t, dataplane, owner, "probe-mod", "budget-a")
-	stats := obj1.StatsAtPrepare
-	require.EqualValues(t, 1, stats.MountCount)
-	require.Equal(t, 1+obj1.Header.Entity.VmapExtentCount, stats.MmapCalls)
-	require.Zero(t, stats.MunmapCalls)
-
-	// Under the 1 GiB hugepage policy, with a zero budget, a slice that
-	// would split on 4 KiB pages takes one block and publishes, while the
-	// multi-extent object is still refused.
-	savedPageSize := instance.Dp.VmapPageSize
-	instance.Dp.VmapPageSize = 1 << 30
-	instance.Dp.VmapVmaBudget = 0
-	defer func() { instance.Dp.VmapPageSize = savedPageSize }()
-
-	singleObj := newVmapProbeObject(t, owner, "budget-a")
-	require.NoError(t, sdk.BuildZeroedVSlice(&singleObj.Header.Entity.MemoryContext, &singleObj.Header.Entity, &singleObj.Single, 3*4096))
-	require.EqualValues(t, 1, singleObj.Single.ExtentCount)
-	require.Zero(t, singleObj.Header.Entity.VmapExtentCount)
-	require.NoError(t, cpconfig.UpdateObjects(instance, []*layout.CpObject{&singleObj.Header}, deliver))
-
-	err = cpconfig.UpdateObjects(instance, []*layout.CpObject{&obj2.Header}, deliver)
-	require.ErrorIs(t, err, syscall.ENOSPC)
-
-	freeVmapProbeObject(t, obj2)
-	freeVmapProbeObject(t, obj1)
 }

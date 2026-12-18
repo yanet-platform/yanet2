@@ -63,7 +63,6 @@ dp_storage_init(
 	dp_config->workers = NULL;
 	dp_config->worker_count = 0;
 	dp_config->vmap_page_size = 0;
-	dp_config->vmap_vma_budget = 0;
 
 	struct cp_config *cp_config =
 		(struct cp_config *)((uintptr_t)storage + dp_memory);

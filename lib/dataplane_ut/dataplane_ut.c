@@ -209,30 +209,21 @@ dataplane_ut_new(const struct dataplane_ut_config *cfg) {
 	} else {
 		long page_size = sysconf(_SC_PAGESIZE);
 		if (page_size <= 0) {
-			LOG(ERROR, "dataplane_ut_new: invalid host page size");
 			dataplane_ut_free(ut);
 			return NULL;
 		}
 		size_t page = (size_t)page_size;
 		if (ut->arena_size > SIZE_MAX - page + 1) {
-			LOG(ERROR, "dataplane_ut_new: arena size overflow");
 			dataplane_ut_free(ut);
 			return NULL;
 		}
 		ut->arena_map_size = (ut->arena_size + page - 1) & ~(page - 1);
 		ut->storage_fd = memfd_create("dataplane_ut", MFD_CLOEXEC);
 		if (ut->storage_fd < 0) {
-			LOG(ERROR,
-			    "dataplane_ut_new: memfd_create failed: %s",
-			    strerror(errno));
 			dataplane_ut_free(ut);
 			return NULL;
 		}
 		if (ftruncate(ut->storage_fd, (off_t)ut->arena_map_size) != 0) {
-			LOG(ERROR,
-			    "dataplane_ut_new: ftruncate(%zu) failed: %s",
-			    ut->arena_map_size,
-			    strerror(errno));
 			dataplane_ut_free(ut);
 			return NULL;
 		}
@@ -244,11 +235,6 @@ dataplane_ut_new(const struct dataplane_ut_config *cfg) {
 			     ut->storage_fd,
 			     0);
 		if (mapped == MAP_FAILED) {
-			LOG(ERROR,
-			    "dataplane_ut_new: failed to map %zu-byte arena: "
-			    "%s",
-			    ut->arena_map_size,
-			    strerror(errno));
 			dataplane_ut_free(ut);
 			return NULL;
 		}
@@ -279,7 +265,6 @@ dataplane_ut_new(const struct dataplane_ut_config *cfg) {
 	    dp_vmap_attach_storage(
 		    ut->dp_config, ut->storage_fd, ut->arena, 0, ut->arena_size
 	    ) != 0) {
-		LOG(ERROR, "dataplane_ut_new: dp_vmap_attach_storage failed");
 		dataplane_ut_free(ut);
 		return NULL;
 	}

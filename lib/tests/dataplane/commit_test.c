@@ -898,9 +898,6 @@ test_vmap_reap_waits_for_slowest_worker(void) {
 	return commit_test_vmap_reap_order(true);
 }
 
-// Mapping budget margin the dataplane keeps for the process's own growth.
-#define COMMIT_TEST_VMA_MARGIN 4096ULL
-
 // View the joined module's commit handler resolves for its descriptor, and
 // the status of that resolve.
 static uint8_t *commit_test_joined_view;
@@ -924,7 +921,6 @@ commit_test_resolve_joined(
 // Mounts are found by entity and identifier, so the descriptor resolves to a
 // fresh reservation over its new extents, already when module commit runs,
 // while the retired one keeps the old view for lagging workers until the reap.
-// The instance also shares the process mapping budget with two others.
 static int
 test_vmap_descriptor_joins_new_entity(void) {
 	struct dataplane_test_fixture fixture;
@@ -946,30 +942,10 @@ test_vmap_descriptor_joins_new_entity(void) {
 		NULL, backing_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0
 	);
 	TEST_ASSERT(backing != MAP_FAILED, "mmap backing failed");
-	cfg->instance_count = 3;
 	TEST_ASSERT_SUCCESS(
 		dp_vmap_attach_storage(cfg, fd, backing, 0, backing_size),
 		"dp_vmap_attach_storage failed"
 	);
-
-	// Each instance takes its share of the process map limit, less a growth
-	// margin, halved for blue-green replacement.
-	TEST_ASSERT(cfg->vmap_vma_budget > 0, "budget must be positive");
-	unsigned long long max_map_count = 0;
-	FILE *fp = fopen("/proc/sys/vm/max_map_count", "r");
-	if (fp != NULL) {
-		if (fscanf(fp, "%llu", &max_map_count) != 1) {
-			max_map_count = 0;
-		}
-		fclose(fp);
-	}
-	if (max_map_count > COMMIT_TEST_VMA_MARGIN) {
-		TEST_ASSERT(
-			cfg->vmap_vma_budget * 2 * cfg->instance_count <=
-				max_map_count - COMMIT_TEST_VMA_MARGIN,
-			"instances must share the map limit less the margin"
-		);
-	}
 
 	// Pages 4 and 2 back the dropped entity. Pages 5 and 6 back the new
 	// one.

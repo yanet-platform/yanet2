@@ -789,19 +789,15 @@ dataplane_init(
 			    instance_idx);
 			return -1;
 		}
-		instance->dp_config->instance_idx = instance_idx;
-		instance->dp_config->instance_count = dataplane->instance_count;
-		if (dp_vmap_attach_storage(
-			    instance->dp_config,
-			    dataplane->storage_fd,
-			    (uint8_t *)storage + instance_offset,
-			    (uint64_t)instance_offset,
-			    instance_size
-		    ) != 0) {
-			LOG(ERROR,
-			    "failed to attach vmap storage for instance %u",
-			    instance_idx);
-			return -1;
+		rc = dp_vmap_attach_storage(
+			instance->dp_config,
+			dataplane->storage_fd,
+			(uint8_t *)storage + instance_offset,
+			(uint64_t)instance_offset,
+			instance_size
+		);
+		if (rc != 0) {
+			return rc;
 		}
 		instance->dp_config->packet_recirc_limit =
 			config->packet_recirc_limit;
@@ -822,6 +818,8 @@ dataplane_init(
 				sizeof(ports[idx].device_name));
 		}
 
+		instance->dp_config->instance_idx = instance_idx;
+		instance->dp_config->instance_count = dataplane->instance_count;
 		instance->config_assigner_started = false;
 
 		static const char *default_modules[] = {

@@ -282,15 +282,6 @@ struct dp_config {
 	// Published once backing storage is attached so control-plane builders
 	// know the alignment required for multi-extent virtual mappings.
 	uint64_t vmap_page_size;
-
-	// Conservative per-instance admission bound on active multi-extent
-	// virtual memory areas per generation.
-	//
-	// Computed from the kernel map limit minus baseline process mappings
-	// and a growth margin, partitioned across all instances sharing the
-	// process with twofold replacement headroom, or zero when the backing
-	// page size exceeds the allocator's alignment guarantee.
-	uint64_t vmap_vma_budget;
 };
 
 _Static_assert(
@@ -361,10 +352,10 @@ dp_config_device_rss_queue_count(
 // Prepares a generation for its workers, once per generation, or refuses
 // it.
 //
-// Mounts the virtual mappings of the entities the generation adds within
-// its mapping budget, runs the commit handlers of its new config items and
-// the execution-context commit handlers of every worker's context, then
-// retires the mappings of the entities it drops and records the commit.
+// Mounts the virtual mappings of the entities the generation adds, runs
+// the commit handlers of its new config items and the execution-context
+// commit handlers of every worker's context, then retires the mappings of
+// the entities it drops and records the commit.
 // Returns 0, also for the generation committed last, or the negative
 // errno of a refusal, which the generation's verdict describes. A refusal
 // unmaps this pass's mappings and records nothing, so no worker switches
