@@ -10,8 +10,8 @@
 //! rules of both trees.
 
 use yanet_sdk::{
-    Batch, CommitCx, Counter, Cx, Decode, IpHeader, Join, LineAttr, Module, Net4Attr, Net6Attr, PortAttr, Rules,
-    ShmBox, ShmLayout, Traffic, Verdict, results_min,
+    Batch, CommitCx, Counter, Cx, Decode, IpHeader, Join, LineAttr, Module, Net4Attr, Net6Attr, PortAttr, Refusal,
+    Rules, ShmBox, ShmLayout, Traffic, Verdict, results_min,
 };
 
 /// The protocol and the destination port of a packet, joined.
@@ -87,5 +87,7 @@ impl Module for Assign {
         });
     }
 
-    fn prepare(_: &CommitCx<'_, Self>) {}
+    fn prepare(_: &CommitCx<'_, Self>) -> Result<(), Refusal> {
+        Ok(())
+    }
 }

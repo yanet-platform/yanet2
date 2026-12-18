@@ -1,7 +1,9 @@
 #include "zone.h"
 
 #include <errno.h>
+#include <inttypes.h>
 #include <sched.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -271,17 +273,62 @@ cp_config_gen_release(
 	cp_config_reclaim_unused_agents(cp_config);
 }
 
-// Publishes a fully built configuration generation and retires the one it
-// replaces.
+// Reports the dataplane's refusal of a proposed generation as the
+// generation's verdict describes it.
+static void
+cp_config_gen_report_refusal(
+	const struct cp_config_gen *config_gen, int rc, yanet_error **err
+) {
+	const struct cp_config_gen_verdict *verdict = &config_gen->verdict;
+	if (verdict->kind == CP_CONFIG_GEN_VERDICT_GENERATION) {
+		yanet_error_add_kind(
+			err,
+			YANET_ERROR_FAILED_PRECONDITION,
+			"dataplane refused generation %" PRIu64 ": %s",
+			config_gen->gen,
+			strerror(-rc)
+		);
+		return;
+	}
+	// A refusal before any worker's preparation names no worker.
+	char worker[32] = "";
+	if (verdict->worker >= 0) {
+		snprintf(
+			worker,
+			sizeof(worker),
+			" on worker %" PRId64,
+			verdict->worker
+		);
+	}
+	yanet_error_add_kind(
+		err,
+		YANET_ERROR_FAILED_PRECONDITION,
+		"dataplane refused generation %" PRIu64
+		": %s '%.*s:%.*s'%s: %s",
+		config_gen->gen,
+		verdict->kind == CP_CONFIG_GEN_VERDICT_MODULE ? "module"
+							      : "object",
+		(int)sizeof(verdict->type),
+		verdict->type,
+		(int)sizeof(verdict->name),
+		verdict->name,
+		worker,
+		strerror(-rc)
+	);
+}
+
+// Proposes a fully built configuration generation to the dataplane,
+// publishes it once accepted and retires the one it replaces.
 //
-// Failure is reported only by steps that run before publication, which
-// leaves the configuration in use untouched and the generation being
-// installed unobserved by any worker, so the caller may reclaim it.
-// Success is reported only once every worker has taken the new generation,
-// so the replaced one is executed nowhere and its publication pin may be
-// dropped here — freeing it at once unless an unlocked reader still holds
-// a pin, in which case that reader's later release frees it. Superseded
-// agents are reclaimed by the sweep below in either case.
+// Failure is reported only by steps that run before publication, the
+// dataplane's refusal included, which leaves the configuration in use
+// untouched and the generation being installed unobserved by any worker,
+// so the caller may reclaim it. Success is reported only once every worker
+// has taken the new generation, so the replaced one is executed nowhere
+// and its publication pin may be dropped here — freeing it at once unless
+// an unlocked reader still holds a pin, in which case that reader's later
+// release frees it. Superseded agents are reclaimed by the sweep below in
+// either case.
 static inline int
 cp_config_gen_install(
 	struct dp_config *dp_config,
@@ -302,6 +349,12 @@ cp_config_gen_install(
 
 	SET_OFFSET_OF(&new_config_gen->config_gen_ectxs, new_config_gen_ectxs);
 	new_config_gen->config_gen_ectx_count = worker_count;
+
+	int rc = dp_config_propose_gen(dp_config, new_config_gen);
+	if (rc != 0) {
+		cp_config_gen_report_refusal(new_config_gen, rc, err);
+		return -1;
+	}
 
 	// Swap under the publication lock: a reader either names and pins the
 	// old generation before this, or observes the new one after, so the

@@ -108,6 +108,7 @@ dp_storage_init(
 	// honest.
 	spinlock_init(&cp_config->gen_lock);
 	spinlock_init(&cp_config->agent_lock);
+	cp_config->proposal = NULL;
 
 	SET_OFFSET_OF(&dp_config->cp_config, cp_config);
 	SET_OFFSET_OF(&cp_config->dp_config, dp_config);

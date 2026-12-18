@@ -915,7 +915,7 @@ struct fwstate_module {
 // Link an execution context to its worker's stashes in the linked maps,
 // to the config's read position for that worker and to the counters of
 // its own storage. The position itself is never reset.
-static void
+static int
 fwstate_module_commit_ectx(
 	struct module_ectx *module_ectx, struct cp_module *cp_module
 ) {
@@ -925,7 +925,7 @@ fwstate_module_commit_ectx(
 	);
 	struct fwstate_prepared *prepared = module_ectx->abs_module_prepared;
 	if (prepared == NULL) {
-		return;
+		return 0;
 	}
 
 	// Counter addresses of this context's storage. size=2 counters hold
@@ -983,6 +983,7 @@ fwstate_module_commit_ectx(
 		&prepared->map[1]
 	);
 	prepared->position = has_position ? positions + worker_idx : NULL;
+	return 0;
 }
 
 static void

@@ -7,7 +7,7 @@ use yanet_shm::{opaque::Opaque, shm::ShmLayout};
 
 use crate::{
     bindings,
-    dp::{cx::ObjectCommitCx, open::Open},
+    dp::{cx::ObjectCommitCx, open::Open, refusal::Refusal},
 };
 
 /// A shared object written in Rust: named state that outlives the module
@@ -50,7 +50,7 @@ pub trait Object: Sized + 'static {
     /// `export_object!` checks:
     ///
     /// ```compile_fail,E0080
-    /// use yanet_sys::dp::{Object, ObjectCommitCx};
+    /// use yanet_sys::dp::{Object, ObjectCommitCx, Refusal};
     /// #[repr(align(128))]
     /// struct Wide(u64);
     /// # unsafe impl yanet_sys::dp::Open for Wide {
@@ -63,8 +63,8 @@ pub trait Object: Sized + 'static {
     ///     const TYPE: &'static str = "mine";
     ///     type Config = u64;
     ///     type Prepared<'p> = Wide;
-    ///     fn prepare(_: &ObjectCommitCx<'_, Self>) -> Wide {
-    ///         Wide(0)
+    ///     fn prepare(_: &ObjectCommitCx<'_, Self>) -> Result<Wide, Refusal> {
+    ///         Ok(Wide(0))
     ///     }
     /// }
     /// yanet_sys::export_object!(name = mine, object = Mine);
@@ -73,7 +73,7 @@ pub trait Object: Sized + 'static {
     /// A zero-sized prepared value is never made, so its type must have one:
     ///
     /// ```compile_fail,E0080
-    /// use yanet_sys::dp::{Object, ObjectCommitCx};
+    /// use yanet_sys::dp::{Object, ObjectCommitCx, Refusal};
     /// enum Never {}
     /// # unsafe impl yanet_sys::dp::Open for Never {
     /// #     type Opened<'a> = &'a Self;
@@ -85,7 +85,7 @@ pub trait Object: Sized + 'static {
     ///     const TYPE: &'static str = "mine";
     ///     type Config = u64;
     ///     type Prepared<'p> = Never;
-    ///     fn prepare(_: &ObjectCommitCx<'_, Self>) -> Never {
+    ///     fn prepare(_: &ObjectCommitCx<'_, Self>) -> Result<Never, Refusal> {
     ///         panic!()
     ///     }
     /// }
@@ -95,7 +95,7 @@ pub trait Object: Sized + 'static {
     /// A prepared value within the allocator's alignment is accepted:
     ///
     /// ```
-    /// use yanet_sys::dp::{Object, ObjectCommitCx};
+    /// use yanet_sys::dp::{Object, ObjectCommitCx, Refusal};
     /// #[repr(align(64))]
     /// struct Line(u64);
     /// # unsafe impl yanet_sys::dp::Open for Line {
@@ -108,8 +108,8 @@ pub trait Object: Sized + 'static {
     ///     const TYPE: &'static str = "mine";
     ///     type Config = u64;
     ///     type Prepared<'p> = Line;
-    ///     fn prepare(_: &ObjectCommitCx<'_, Self>) -> Line {
-    ///         Line(0)
+    ///     fn prepare(_: &ObjectCommitCx<'_, Self>) -> Result<Line, Refusal> {
+    ///         Ok(Line(0))
     ///     }
     /// }
     /// yanet_sys::export_object!(name = mine, object = Mine);
@@ -117,13 +117,14 @@ pub trait Object: Sized + 'static {
     type Prepared<'p>: Open + Send;
 
     /// Makes the prepared value from the configuration and the context's
-    /// worker.
+    /// worker, or refuses the generation.
     ///
     /// Runs on the dataplane's assigner thread once per worker context of the
     /// object in a generation, before the module contexts linking it are
     /// prepared. A zero-sized prepared value has no buffer and no commit hook,
-    /// so for it this is not called.
-    fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> Self::Prepared<'p>;
+    /// so for it this is not called. A refusal, or a value whose claims
+    /// overlap, refuses the generation as for a module.
+    fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal>;
 }
 
 /// The root block of an object: the C object header, then the body the

@@ -10,6 +10,7 @@
 // with the client by the parent-death signal the client starts it with.
 
 #include <errno.h>
+#include <limits.h>
 #include <linux/futex.h>
 #include <linux/mman.h>
 #include <sched.h>
@@ -499,18 +500,27 @@ run(const struct dataplane_helper_request *req,
 		ut = dataplane_ut_new(address);
 		return ut == NULL ? -EINVAL : 0;
 	case dataplane_helper_op_deliver:
-		dp_config_wait_for_gen((struct dp_config *)storage, address);
-		return 0;
+		return dp_config_deliver_gen(
+			(struct dp_config *)storage, address
+		);
 	case dataplane_helper_op_reassign:
 		return dataplane_ut_reassign(ut) != 0 ? -ENOENT : 0;
 	case dataplane_helper_op_time:
 		dataplane_ut_set_time_ns(ut, req->value);
 		return 0;
-	case dataplane_helper_op_probe_prepare:
-		status = dataplane_ut_module_prepare_probe(
-			ut, address, req->value, (int)req->flags
-		);
+	case dataplane_helper_op_probe_prepare: {
+		if (req->count > INT_MAX) {
+			return -EINVAL;
+		}
+		struct dataplane_ut_prepare_probe probe = {
+			.prepared_size = req->value,
+			.record = req->flags != 0,
+			.refusal = (int)req->count,
+			.refusing_worker = req->worker,
+		};
+		status = dataplane_ut_module_prepare_probe(ut, address, &probe);
 		return status != 0 ? -ENOENT : 0;
+	}
 	case dataplane_helper_op_prepare_calls:
 		status = dataplane_ut_probe_calls(ut, address, req->count);
 		report->value = (uint64_t)status;

@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include <sys/types.h>
 
@@ -20,6 +21,7 @@
 #include "lib/controlplane/config/cp_module.h"
 #include "lib/controlplane/config/cp_object.h"
 #include "lib/controlplane/config/cp_pipeline.h"
+#include "lib/controlplane/config/defines.h"
 
 #include "lib/controlplane/config/cp_counter.h"
 
@@ -29,6 +31,63 @@ struct dp_config;
 struct cp_config;
 struct cp_config_gen;
 struct config_gen_ectx;
+
+// Stages of the dataplane's verdict on a proposed generation.
+enum cp_config_gen_verdict_state {
+	// The publisher has not proposed the generation.
+	CP_CONFIG_GEN_VERDICT_NONE = 0,
+	// Proposed and not prepared yet.
+	CP_CONFIG_GEN_VERDICT_PENDING = 1,
+	// Prepared for every worker, ready to publish.
+	CP_CONFIG_GEN_VERDICT_ACCEPTED = 2,
+	// Refused, with nothing of it left in the dataplane.
+	CP_CONFIG_GEN_VERDICT_REFUSED = 3,
+};
+
+// What a refusal names: the whole generation, a module or an object.
+enum cp_config_gen_verdict_kind {
+	CP_CONFIG_GEN_VERDICT_GENERATION = 0,
+	CP_CONFIG_GEN_VERDICT_MODULE = 1,
+	CP_CONFIG_GEN_VERDICT_OBJECT = 2,
+};
+
+// The dataplane's verdict on a proposed generation.
+//
+// The publisher resets it to pending before proposing the generation, and
+// the dataplane fills a refusal in, then stores the state last with
+// release ordering. By then the dataplane keeps nothing of a refused
+// generation, so the publisher may free it once it reads the state with
+// acquire ordering.
+struct cp_config_gen_verdict {
+	uint32_t state;
+	// Positive errno of a refusal, zero otherwise.
+	uint32_t error;
+	// Worker whose context refused, or -1 for a refusal before any
+	// worker's preparation.
+	int64_t worker;
+	uint32_t kind;
+	char type[CP_MODULE_TYPE_LEN];
+	char name[CP_MODULE_NAME_LEN];
+};
+
+_Static_assert(
+	CP_MODULE_TYPE_LEN == CP_OBJECT_TYPE_LEN &&
+		CP_MODULE_NAME_LEN == CP_OBJECT_NAME_LEN,
+	"a verdict names modules and objects in the same fields"
+);
+
+// Names the module or object a refusal comes from.
+static inline void
+cp_config_gen_verdict_name(
+	struct cp_config_gen_verdict *verdict,
+	uint32_t kind,
+	const char type[CP_MODULE_TYPE_LEN],
+	const char name[CP_MODULE_NAME_LEN]
+) {
+	verdict->kind = kind;
+	memcpy(verdict->type, type, sizeof(verdict->type));
+	memcpy(verdict->name, name, sizeof(verdict->name));
+}
 
 /*
  * Configuration generation denotes a snapshot of controlplane
@@ -72,6 +131,10 @@ struct cp_config_gen {
 	// the last dropper, which follows it with the generation's own
 	// teardown, or a delete reading the count acquiring.
 	uint64_t refcnt;
+
+	// The dataplane's verdict on the generation as its publisher
+	// proposed it.
+	struct cp_config_gen_verdict verdict;
 };
 
 /*
@@ -169,6 +232,16 @@ struct cp_config {
 	 * memory zone.
 	 */
 	struct cp_agent_registry *agent_registry;
+
+	// Relative pointer to the generation a publisher proposes, NULL when
+	// none waits.
+	//
+	// The publisher stores it with release ordering, holding the config
+	// lock, after resetting the generation's verdict to pending. The
+	// dataplane's assigner takes it out by an exchange with NULL, so it
+	// never reads a generation the publisher freed, and answers through
+	// the generation's verdict.
+	struct cp_config_gen *proposal;
 };
 
 _Static_assert(

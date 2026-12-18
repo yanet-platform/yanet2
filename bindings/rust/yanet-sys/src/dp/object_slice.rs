@@ -54,8 +54,9 @@ impl<O: Object> AsObjectLink<O> for ObjectLink<O> {
 /// It claims each linked object's prepared value and every block that value
 /// lends. A prepared value whose claims overlap is not committed: a slice
 /// whose entries link one object twice, or that shares an object with another
-/// handle of the value, makes the commit hook log it and panic, which aborts
-/// the dataplane. The control plane links an object once per type and name,
+/// handle of the value, refuses the generation with `EINVAL`, which the
+/// publisher reports with the module and the worker. The control plane links
+/// an object once per type and name,
 /// so a producer keeps each object once per slice. A zero-sized prepared
 /// value lends no memory and claims nothing, so a slice over objects without
 /// one may name an object any number of times.
@@ -67,7 +68,7 @@ impl<O: Object> AsObjectLink<O> for ObjectLink<O> {
 /// ```
 /// use yanet_sdk::{
 ///     AsObjectLink, Batch, CommitCx, Counter, Cx, Module, Object, ObjectCommitCx, ObjectLink,
-///     ObjectSlice, ObjectsMut, Open, PerWorker, ShmBox, ShmLayout, Verdict,
+///     ObjectSlice, ObjectsMut, Open, PerWorker, Refusal, ShmBox, ShmLayout, Verdict,
 /// };
 ///
 /// #[derive(ShmLayout)]
@@ -84,8 +85,8 @@ impl<O: Object> AsObjectLink<O> for ObjectLink<O> {
 ///     type Config = TableConfig;
 ///     type Prepared<'p> = yanet_sdk::WorkerSlot<'p, u64>;
 ///
-///     fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> Self::Prepared<'p> {
-///         cx.config().seen.handle(cx)
+///     fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
+///         Ok(cx.config().seen.handle(cx))
 ///     }
 /// }
 ///
@@ -140,10 +141,10 @@ impl<O: Object> AsObjectLink<O> for ObjectLink<O> {
 ///         });
 ///     }
 ///
-///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> ViewPrepared<'p> {
-///         ViewPrepared {
+///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<ViewPrepared<'p>, Refusal> {
+///         Ok(ViewPrepared {
 ///             tables: ObjectSlice::new(&cx.config().entries, cx),
-///         }
+///         })
 ///     }
 /// }
 /// ```

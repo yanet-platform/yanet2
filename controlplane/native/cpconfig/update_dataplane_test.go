@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 	"unsafe"
@@ -722,8 +723,9 @@ func Test_UpdateModules_UpsertFailureFreesCopy(t *testing.T) {
 // Test_UpdateModules_WaitsForEveryWorker verifies that a publication to
 // workers of their own retires the replaced generation only at the end.
 //
-// The replaced generation is pinned, so the publication's reference shows
-// in its count, which must stay until the last worker acknowledges.
+// The test answers the proposal as the dataplane's assigner would. The
+// replaced generation is pinned, so the publication's reference shows in
+// its count, which must stay until the last worker acknowledges.
 func Test_UpdateModules_WaitsForEveryWorker(t *testing.T) {
 	memory := newPublishedFixture(t)
 	instance := memory.Instance()
@@ -741,7 +743,9 @@ func Test_UpdateModules_WaitsForEveryWorker(t *testing.T) {
 		defer close(done)
 		return cpconfig.UpdateModules(instance, []*layout.CpModule{module})
 	})
+	proposal := acceptProposal(t, memory, done, &publication)
 	published := awaitGeneration(t, memory, old, done, &publication)
+	require.Same(t, proposal, published, "the accepted proposal is published")
 
 	workers := unsafe.Slice(instance.Dp.Workers.Get(), instance.Dp.WorkerCount)
 	roots := unsafe.Slice(published.ConfigGenEctxs.Get(), published.ConfigGenEctxCount)
@@ -765,6 +769,127 @@ func Test_UpdateModules_WaitsForEveryWorker(t *testing.T) {
 		t.Fatalf("the publication did not return within %s", publishBound)
 	}
 	require.Equal(t, uint64(1), atomic.LoadUint64(&old.Refcnt))
+}
+
+// Test_UpdateModules_RefusedProposalPublishesNothing verifies that a
+// publication to workers of their own returns the assigner's refusal and
+// publishes nothing.
+//
+// The test refuses the proposal as the dataplane's assigner would, naming
+// a module and a worker. The published generation keeps its reference
+// count, since the refused one replaced nothing.
+func Test_UpdateModules_RefusedProposalPublishesNothing(t *testing.T) {
+	memory := newPublishedFixture(t)
+	instance := memory.Instance()
+	instance.Dp.ExternalWorkerRounds = false
+	t.Cleanup(func() { instance.Dp.ExternalWorkerRounds = true })
+	before := sharedState(memory)
+	refcnt := atomic.LoadUint64(&before.Published.Refcnt)
+	module := newBlackhole(t, memory, "a")
+
+	var publication errgroup.Group
+	done := make(chan struct{})
+	publication.Go(func() error {
+		defer close(done)
+		return cpconfig.UpdateModules(instance, []*layout.CpModule{module})
+	})
+	generation := refuseProposal(t, memory, done, &publication)
+	var err error
+	select {
+	case <-done:
+		err = publication.Wait()
+	case <-time.After(publishBound):
+		// The publication still runs on the dataplane's memory.
+		memory.Abandon()
+		t.Fatalf("the publication did not return within %s", publishBound)
+	}
+
+	require.Equal(t, &cpconfig.PrepareError{
+		Gen:    generation,
+		Kind:   "module",
+		Type:   "blackhole",
+		Name:   "a",
+		Worker: 1,
+		Errno:  syscall.EIO,
+	}, err)
+	requireLeftAsFound(t, before, memory, module)
+	require.Equal(t, refcnt, atomic.LoadUint64(&before.Published.Refcnt), "the published generation's references")
+}
+
+// acceptProposal takes the generation a running publication proposes to
+// workers of their own and accepts it, as the dataplane's assigner does
+// once it prepared every worker's context.
+//
+// The test fails if the publication, which closes done when it returns,
+// returns first or proposes nothing within the bound.
+func acceptProposal(
+	t *testing.T,
+	memory *publishedFixture,
+	done <-chan struct{},
+	publication *errgroup.Group,
+) *layout.CpConfigGen {
+	t.Helper()
+	proposal := takeProposal(t, memory, done, publication)
+	atomic.StoreUint32(&proposal.Verdict.State, layout.CpConfigGenVerdictAccepted)
+	return proposal
+}
+
+// refuseProposal takes the generation a running publication proposes, as
+// acceptProposal does, and refuses it as the module "a" of the blackhole
+// type refusing with EIO on worker 1, and returns its number.
+//
+// The verdict's record is written before its refused state, after which
+// the publication may free the generation.
+func refuseProposal(
+	t *testing.T,
+	memory *publishedFixture,
+	done <-chan struct{},
+	publication *errgroup.Group,
+) uint64 {
+	t.Helper()
+	proposal := takeProposal(t, memory, done, publication)
+	generation := proposal.Gen
+	verdict := &proposal.Verdict
+	verdict.Kind = layout.CpConfigGenVerdictModule
+	copy(verdict.Type[:], "blackhole")
+	copy(verdict.Name[:], "a")
+	verdict.Worker = 1
+	verdict.Error = uint32(syscall.EIO)
+	atomic.StoreUint32(&verdict.State, layout.CpConfigGenVerdictRefused)
+	return generation
+}
+
+// takeProposal takes the generation a running publication proposes to
+// workers of their own out of the proposal slot, as the dataplane's
+// assigner does, leaving its verdict pending.
+//
+// The test fails if the publication, which closes done when it returns,
+// returns first or proposes nothing within the bound.
+func takeProposal(
+	t *testing.T,
+	memory *publishedFixture,
+	done <-chan struct{},
+	publication *errgroup.Group,
+) *layout.CpConfigGen {
+	t.Helper()
+	cp := memory.Instance().Cp
+	deadline := time.Now().Add(publishBound)
+	for {
+		select {
+		case <-done:
+			t.Fatalf("the publication returned before proposing: %v", publication.Wait())
+		default:
+		}
+		if proposal := cp.Proposal.Load(); proposal != nil {
+			cp.Proposal.Store(nil)
+			return proposal
+		}
+		if time.Now().After(deadline) {
+			memory.Abandon()
+			t.Fatalf("no generation was proposed within %s", publishBound)
+		}
+		runtime.Gosched()
+	}
 }
 
 // awaitGeneration returns the generation a running publication publishes

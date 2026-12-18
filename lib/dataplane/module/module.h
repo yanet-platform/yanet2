@@ -91,7 +91,10 @@
 // 67: Rust SDK worker state places one whole record per worker, whose
 // chunks keep a table of their own, where every worker's chunks shared
 // one table, and a derived component stores a record without placement.
-#define YANET_MODULE_ABI_VERSION 67
+// 68: the execution-context commit handlers of modules and objects return
+// zero or a negative errno that refuses the generation, struct cp_config
+// gained the proposal slot and struct cp_config_gen the verdict record.
+#define YANET_MODULE_ABI_VERSION 68
 
 // Symbol name a module .so exports carrying its compiled-against
 // YANET_MODULE_ABI_VERSION, as a uint32_t global.
@@ -123,37 +126,39 @@ typedef void (*module_handler)(
 	struct packet_front *packet_front
 );
 
-// Commit handler: a preparation hook, run exactly once per config
-// item, before any worker can see it.
+// Commit handler: a preparation hook, run once per config item
+// before any worker can see it.
 //
-// Runs inside the dataplane address space, from exactly one thread,
-// when the item first appears in a published generation; a later
-// generation carrying the same item does not run it again. Only
-// generation-invariant derivation — from the item's own content
-// alone, like absolutizing its own internal pointers — may be
-// written. Controlplane-owned relative fields stay authoritative,
-// and anything per-worker or referencing generation-owned memory
-// belongs in the ectx layer instead. The thread holds no
-// control-plane lock in production and is the installer holding the
-// control-plane configuration lock in the harness; taking that lock
-// self-deadlocks.
+// Runs inside the dataplane address space, from exactly one thread, in
+// the commit pass of the first proposed generation carrying the item,
+// before that generation is published. A later generation carrying the
+// same item does not run it again, unless the dataplane refused the
+// generation that ran it. Only
+// generation-invariant derivation — from the item's own content alone,
+// like absolutizing its own internal pointers — may be written, so a
+// second run rewrites the same values. Controlplane-owned relative
+// fields stay authoritative, and anything per-worker or referencing
+// generation-owned memory belongs in the ectx layer instead. The thread
+// holds no control-plane lock in production and is the installer
+// holding the control-plane configuration lock in the harness. Taking
+// that lock self-deadlocks.
 typedef void (*module_commit_handler)(
 	struct dp_config *dp_config, struct cp_module *cp_module
 );
 
-// Execution-context commit handler: a per-worker derivation hook,
-// run once per module
-// execution context per published generation.
+// Execution-context commit handler: a per-worker derivation hook, run
+// once per module execution context of a generation, and its refusal.
 //
-// Runs inside the dataplane address space during the per-worker
-// absolutization pass, which re-derives everything from the
-// authoritative fields, so a repeated pass rewrites the same values.
-// Writes only the module's own private per-context buffer reached
-// through the execution context; the shared module config and the
-// context's authoritative fields are read-only here. Values that vary
-// per worker belong in this hook, generation-invariant ones in the
-// commit handler.
-typedef void (*module_commit_ectx_handler)(
+// Runs inside the dataplane address space when the dataplane prepares the
+// generation, before any worker switches to it. Returns zero, or a
+// negative errno that refuses the whole generation: no worker switches to
+// it, the previous one stays active and its publisher reports the errno
+// with the module and the worker. Writes only the module's own private
+// per-context buffer reached through the execution context. The shared
+// module config and the context's authoritative fields are read-only
+// here. Values that vary per worker belong in this hook, invariant ones
+// in the commit handler.
+typedef int (*module_commit_ectx_handler)(
 	struct module_ectx *module_ectx, struct cp_module *cp_module
 );
 

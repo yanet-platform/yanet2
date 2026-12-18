@@ -210,6 +210,24 @@ enum native_layout_state {
 		PACKET_FLAG_FWSTATE_SYNC_INTERNAL,
 };
 
+// The stages of the dataplane's verdict on a proposed generation and what
+// its refusal names.
+enum native_layout_verdict {
+	native_layout_cp_config_gen_verdict_none = CP_CONFIG_GEN_VERDICT_NONE,
+	native_layout_cp_config_gen_verdict_pending =
+		CP_CONFIG_GEN_VERDICT_PENDING,
+	native_layout_cp_config_gen_verdict_accepted =
+		CP_CONFIG_GEN_VERDICT_ACCEPTED,
+	native_layout_cp_config_gen_verdict_refused =
+		CP_CONFIG_GEN_VERDICT_REFUSED,
+	native_layout_cp_config_gen_verdict_generation =
+		CP_CONFIG_GEN_VERDICT_GENERATION,
+	native_layout_cp_config_gen_verdict_module =
+		CP_CONFIG_GEN_VERDICT_MODULE,
+	native_layout_cp_config_gen_verdict_object =
+		CP_CONFIG_GEN_VERDICT_OBJECT,
+};
+
 // The counter id of an entry that counts nothing, as a route table stores it
 // for an uncounted nexthop.
 enum native_layout_counters {

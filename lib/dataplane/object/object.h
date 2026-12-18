@@ -19,21 +19,20 @@
 struct object_ectx;
 struct cp_object;
 
-// Execution-context commit handler: a per-worker derivation hook,
-// run once per object execution context on every assignment pass of
-// a published generation.
+// Execution-context commit handler: a per-worker derivation hook, run
+// once per object execution context of a generation, and its refusal.
 //
-// Runs inside the dataplane address space during the per-worker
-// absolutization pass, which re-derives everything from the
-// authoritative fields, so a repeated pass rewrites the same values
-// and the hook must stay idempotent. Writes only the object's own
-// private per-context buffer reached through the execution context;
-// the shared object config and the context's authoritative fields
-// are read-only here, and the context names its owning worker, so
-// worker-indexed state is selected through it. Values that vary per
-// worker belong in this hook, generation-invariant ones in a commit
-// handler on the linked module configs.
-typedef void (*object_commit_ectx_handler)(
+// Runs inside the dataplane address space when the dataplane prepares the
+// generation, before the module contexts linking the object and before
+// any worker switches to it. Returns zero, or a negative errno that
+// refuses the whole generation, as a module's hook does. Writes only the
+// object's own private per-context buffer reached through the execution
+// context. The shared object config and the context's authoritative
+// fields are read-only here, and the context names its owning worker,
+// so worker-indexed state is selected through it. Values that vary per
+// worker belong in this hook, invariant ones in a commit handler on the
+// linked module configs.
+typedef int (*object_commit_ectx_handler)(
 	struct object_ectx *object_ectx, struct cp_object *cp_object
 );
 

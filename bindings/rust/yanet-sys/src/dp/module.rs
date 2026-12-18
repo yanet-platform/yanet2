@@ -11,6 +11,7 @@ use crate::{
         batch::Batch,
         cx::{CommitCx, Cx},
         open::Open,
+        refusal::Refusal,
     },
 };
 
@@ -40,7 +41,7 @@ pub trait Module: Sized + 'static {
     ///
     /// ```compile_fail,E0277
     /// use core::marker::PhantomData;
-    /// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, Verdict};
+    /// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, Refusal, Verdict};
     /// struct Local(PhantomData<*const ()>);
     /// # unsafe impl yanet_sys::dp::Open for Local {
     /// #     type Opened<'a> = &'a Self;
@@ -55,8 +56,8 @@ pub trait Module: Sized + 'static {
     ///     fn handle(_: &mut Cx<Self>, batch: &mut Batch) {
     ///         batch.dispatch(|_| Verdict::Pass);
     ///     }
-    ///     fn prepare(_: &CommitCx<'_, Self>) -> Local {
-    ///         Local(PhantomData)
+    ///     fn prepare(_: &CommitCx<'_, Self>) -> Result<Local, Refusal> {
+    ///         Ok(Local(PhantomData))
     ///     }
     /// }
     /// ```
@@ -65,7 +66,7 @@ pub trait Module: Sized + 'static {
     /// allocator guarantees; `export_module!` fails the build otherwise:
     ///
     /// ```compile_fail,E0080
-    /// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, Verdict};
+    /// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, Refusal, Verdict};
     /// #[repr(align(128))]
     /// struct Wide(u64);
     /// # unsafe impl yanet_sys::dp::Open for Wide {
@@ -81,8 +82,8 @@ pub trait Module: Sized + 'static {
     ///     fn handle(_: &mut Cx<Self>, batch: &mut Batch) {
     ///         batch.dispatch(|_| Verdict::Pass);
     ///     }
-    ///     fn prepare(_: &CommitCx<'_, Self>) -> Wide {
-    ///         Wide(0)
+    ///     fn prepare(_: &CommitCx<'_, Self>) -> Result<Wide, Refusal> {
+    ///         Ok(Wide(0))
     ///     }
     /// }
     /// yanet_sys::export_module!(name = mine, module = Mine);
@@ -91,7 +92,7 @@ pub trait Module: Sized + 'static {
     /// A zero-sized prepared value is never made, so its type must have one:
     ///
     /// ```compile_fail,E0080
-    /// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, Verdict};
+    /// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, Refusal, Verdict};
     /// enum Never {}
     /// # unsafe impl yanet_sys::dp::Open for Never {
     /// #     type Opened<'a> = &'a Self;
@@ -106,7 +107,7 @@ pub trait Module: Sized + 'static {
     ///     fn handle(_: &mut Cx<Self>, batch: &mut Batch) {
     ///         batch.dispatch(|_| Verdict::Pass);
     ///     }
-    ///     fn prepare(_: &CommitCx<'_, Self>) -> Never {
+    ///     fn prepare(_: &CommitCx<'_, Self>) -> Result<Never, Refusal> {
     ///         panic!()
     ///     }
     /// }
@@ -116,7 +117,7 @@ pub trait Module: Sized + 'static {
     /// A prepared value within the allocator's alignment is accepted:
     ///
     /// ```
-    /// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, Verdict};
+    /// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, Refusal, Verdict};
     /// #[repr(align(64))]
     /// struct Line(u64);
     /// # unsafe impl yanet_sys::dp::Open for Line {
@@ -132,8 +133,8 @@ pub trait Module: Sized + 'static {
     ///     fn handle(_: &mut Cx<Self>, batch: &mut Batch) {
     ///         batch.dispatch(|_| Verdict::Pass);
     ///     }
-    ///     fn prepare(_: &CommitCx<'_, Self>) -> Line {
-    ///         Line(0)
+    ///     fn prepare(_: &CommitCx<'_, Self>) -> Result<Line, Refusal> {
+    ///         Ok(Line(0))
     ///     }
     /// }
     /// yanet_sys::export_module!(name = mine, module = Mine);
@@ -147,7 +148,7 @@ pub trait Module: Sized + 'static {
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>);
 
     /// Makes the prepared value from the configuration and the context's
-    /// worker.
+    /// worker, or refuses the generation.
     ///
     /// Runs on the dataplane's assigner thread once per worker context of a
     /// generation, before the context reaches its worker, which may still run
@@ -158,11 +159,14 @@ pub trait Module: Sized + 'static {
     /// It resolves what the handler would otherwise resolve per call, as a C
     /// module's commit handler does, and does not reach a worker's memory:
     /// the handles it makes only hold addresses, which only the call opens.
-    /// A value with two handles lending one block, as a field resolved twice
-    /// or two links naming one object make, is not committed: the commit hook
-    /// logs it and panics inside its `extern "C"` frame, so the dataplane
-    /// aborts. A module without a prepared value returns the unit value.
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p>;
+    /// A refusal keeps every worker on the previous generation, and the
+    /// publisher of the refused one reports its errno with the module and the
+    /// worker. A value with two handles lending one block, as a field
+    /// resolved twice or two links naming one object make, is not committed:
+    /// the commit hook refuses the generation with [`Refusal::INVALID`],
+    /// which the publisher reports in the same way. A module without a
+    /// prepared value returns the unit value.
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal>;
 }
 
 /// Module configuration block: the C module header, then the module body.

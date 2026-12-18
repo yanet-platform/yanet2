@@ -57,6 +57,9 @@ config_assigner_thread(void *arg) {
 			dp_config_assign_worker_ectxs(dp_config, published);
 			last_assigned = published;
 		}
+		// A publisher waits for this verdict before it publishes, so
+		// the proposal follows the switch to the generation before it.
+		dp_config_prepare_proposal(dp_config);
 
 		if (__atomic_load_n(&config_assigner_stop, __ATOMIC_ACQUIRE)) {
 			break;

@@ -123,12 +123,14 @@ pub fn derive_shm_layout(input: TokenStream) -> TokenStream {
 /// to, or, for an `Option` of that view, as an optional handle; any other field
 /// as it is, copied at each call. A view of copied values only names the call's
 /// lifetime in a `PhantomData<&'cx ()>` field. The view lends each handle's
-/// memory once: a value two of whose handles lend one block makes the commit
-/// hook log it and panic, which aborts the dataplane.
+/// memory once: a value two of whose handles lend one block refuses the
+/// generation with `EINVAL`, which the publisher reports with the module or
+/// object and the worker.
 ///
 /// ```
 /// use yanet_sdk::{
-///     Batch, BoundCounter, CommitCx, Counter, Cx, Module, Open, PerWorker, ShmLayout, Verdict,
+///     Batch, BoundCounter, CommitCx, Counter, Cx, Module, Open, PerWorker, Refusal, ShmLayout,
+///     Verdict,
 /// };
 ///
 /// #[derive(ShmLayout)]
@@ -166,13 +168,13 @@ pub fn derive_shm_layout(input: TokenStream) -> TokenStream {
 ///         });
 ///     }
 ///
-///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
+///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
 ///         let config = cx.config();
-///         ViewPrepared {
+///         Ok(ViewPrepared {
 ///             limit: config.limit,
 ///             seen: config.seen.handle(cx),
 ///             hits: config.hits.resolve(cx),
-///         }
+///         })
 ///     }
 /// }
 /// ```
@@ -267,7 +269,7 @@ pub fn derive_open(input: TokenStream) -> TokenStream {
 /// ```
 /// #![forbid(unsafe_code)]
 /// use yanet_sdk::{
-///     Batch, ChunksMut, CommitCx, Cx, Module, PerWorker, ShmLayout, Storage, Verdict,
+///     Batch, ChunksMut, CommitCx, Cx, Module, PerWorker, Refusal, ShmLayout, Storage, Verdict,
 /// };
 ///
 /// #[derive(Clone, Copy, Default, ShmLayout)]
@@ -328,8 +330,8 @@ pub fn derive_open(input: TokenStream) -> TokenStream {
 ///         });
 ///     }
 ///
-///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> PairPrepared<'p, u64> {
-///         cx.config().pairs.handle(cx)
+///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<PairPrepared<'p, u64>, Refusal> {
+///         Ok(cx.config().pairs.handle(cx))
 ///     }
 /// }
 ///
@@ -1184,7 +1186,7 @@ mod doctests {
     /// ```
     /// use core::marker::PhantomData;
     ///
-    /// use yanet_sdk::{Batch, CommitCx, Cx, Module, Open, Verdict};
+    /// use yanet_sdk::{Batch, CommitCx, Cx, Module, Open, Refusal, Verdict};
     ///
     /// #[derive(Open)]
     /// struct View<'cx> {
@@ -1210,11 +1212,11 @@ mod doctests {
     ///         });
     ///     }
     ///
-    ///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> ViewPrepared<'p> {
-    ///         ViewPrepared {
+    ///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<ViewPrepared<'p>, Refusal> {
+    ///         Ok(ViewPrepared {
     ///             limit: *cx.config(),
     ///             _call: PhantomData,
-    ///         }
+    ///         })
     ///     }
     /// }
     /// ```

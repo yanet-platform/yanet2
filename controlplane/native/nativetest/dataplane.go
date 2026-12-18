@@ -621,21 +621,25 @@ func (m *Dataplane) allocationMemory() []byte {
 	return m.memory.Bytes[:m.cpEnd]
 }
 
-// Deliver hands a generation this process published to the workers, as
-// the publication of a dataplane without workers of its own does; it is
-// a cpconfig.Deliver.
+// Deliver prepares a generation this process proposes and, once the
+// dataplane accepts it, hands it to the workers, as the proposal to a
+// dataplane without workers of its own does. It is a cpconfig.Deliver.
 //
-// The helper runs the commit handlers and every worker holds its context
-// on return. A failed delivery is kept: the next request returns it and
-// the test fails with it at its end.
-func (m *Dataplane) Deliver(dp *layout.DpConfig, gen *layout.CpConfigGen) {
+// The helper runs the commit handlers, prepares every worker's context
+// and, on acceptance, leaves every worker holding its context. A refusal
+// returns as an error wrapping ErrRefused and its errno, with the workers
+// left as they were. Any other failed delivery is kept as well: the next
+// request returns it and the test fails with it at its end.
+func (m *Dataplane) Deliver(dp *layout.DpConfig, gen *layout.CpConfigGen) error {
 	// The failure is kept before the lock goes, so a cleanup that takes
 	// the lock finds it.
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if err := m.deliverLocked(dp, gen); err != nil {
+	err := m.deliverLocked(dp, gen)
+	if err != nil && !errors.Is(err, ErrRefused) {
 		m.record(err)
 	}
+	return err
 }
 
 // deliverLocked is the delivery for a caller holding the request lock.
@@ -682,9 +686,23 @@ func (m *Dataplane) SetTime(now time.Time) error {
 	return err
 }
 
-// ProbePrepare runs the helper harness's ProbePrepare; a refusal comes
+// PrepareProbe is how ProbePrepare patches a module type's prepare pass.
+type PrepareProbe struct {
+	// PreparedSize is the size of the buffer each context of the type
+	// gets.
+	PreparedSize uint64
+	// Record logs the hook's calls for PrepareCalls.
+	Record bool
+	// Refusal, unless zero, is the errno the hook refuses the generation
+	// with in the contexts of the refusing worker.
+	Refusal syscall.Errno
+	// RefusingWorker is the worker whose contexts refuse.
+	RefusingWorker uint64
+}
+
+// ProbePrepare runs the helper harness's ProbePrepare. A refusal comes
 // back as the helper's error.
-func (m *Dataplane) ProbePrepare(module string, preparedSize uint64, record bool) error {
+func (m *Dataplane) ProbePrepare(module string, probe PrepareProbe) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	scratch := m.newArena()
@@ -692,8 +710,14 @@ func (m *Dataplane) ProbePrepare(module string, preparedSize uint64, record bool
 	if scratch.Err != nil {
 		return scratch.Err
 	}
-	request := helperproto.Request{Op: uint64(helperproto.OpProbePrepare), Address: uint64(name), Value: preparedSize}
-	if record {
+	request := helperproto.Request{
+		Op:      uint64(helperproto.OpProbePrepare),
+		Address: uint64(name),
+		Value:   probe.PreparedSize,
+		Count:   uint64(probe.Refusal),
+		Worker:  probe.RefusingWorker,
+	}
+	if probe.Record {
 		request.Flags = 1
 	}
 	_, err := m.exchangeLocked("probe prepare", request)
