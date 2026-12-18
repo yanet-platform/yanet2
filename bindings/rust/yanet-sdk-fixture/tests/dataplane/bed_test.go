@@ -52,7 +52,7 @@ func newBed(t *testing.T, adjust ...func(*nativetest.Config)) *bed {
 		DPMemory:    uint64(4 * datasize.MB),
 		Workers:     workerCount,
 		Devices:     []string{"port0"},
-		Modules:     []string{"fixture", "tally", "fib", "assign", "hosts", "stash", "sweep"},
+		Modules:     []string{"fixture", "tally", "fib", "assign", "hosts", "stash", "sweep", "replica"},
 		DeviceTypes: []string{"plain"},
 		ObjectTypes: []string{sdkfixture.StateType},
 		PluginDir:   sdkfixture.PluginDir,

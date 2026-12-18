@@ -11,7 +11,8 @@
 //! index. [`State`] is an
 //! object type: state that outlives the configurations, changed by the control
 //! plane and by [`Stash`], which links it, and by [`sweep::Sweep`], which
-//! links a slice of them.
+//! links a slice of them. [`replica::Replica`] keeps each worker's cells and
+//! a table of cells in runs that span several blocks.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -22,6 +23,7 @@
 
 pub mod assign;
 pub mod hosts;
+pub mod replica;
 pub mod sweep;
 
 use core::sync::atomic::{AtomicU64, Ordering};
