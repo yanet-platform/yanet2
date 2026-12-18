@@ -104,7 +104,7 @@ func (m *fakeGateway) snapshot() ([]*ynpb.UpdatePipelineRequest, map[string]*ynp
 func startFakeGateway(t *testing.T) (*fakeGateway, string) {
 	t.Helper()
 	gateway := &fakeGateway{functions: map[string]*ynpb.Function{}}
-	listener, err := net.Listen("tcp", "[::1]:0")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 
 	server := grpc.NewServer()
@@ -121,7 +121,7 @@ func startFakeGateway(t *testing.T) (*fakeGateway, string) {
 // operator's own server can bind it and the test can dial it.
 func freeEndpoint(t *testing.T) string {
 	t.Helper()
-	listener, err := net.Listen("tcp", "[::1]:0")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	endpoint := listener.Addr().String()
 	require.NoError(t, listener.Close())
