@@ -481,9 +481,8 @@ fn sift_down(heap: &mut [(usize, usize)], mut index: usize) {
 /// A prepared value two of whose handles lend one block of worker memory,
 /// which the commit does not write.
 ///
-/// A commit hook returns nothing to the dataplane, so it logs the refusal,
-/// naming the module or the object type, and panics, which aborts the
-/// dataplane.
+/// The commit hook refuses the generation with `EINVAL`, which the publisher
+/// reports with the module or object and the worker.
 #[derive(Debug)]
 pub struct ClaimOverlap;
 

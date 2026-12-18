@@ -16,7 +16,7 @@ use yanet_sys::{
     bindings,
     dp::{
         Batch, CommitCx, CounterRef, Cx, Gauge, Module, Object, ObjectCommitCx, ObjectConfig, ObjectCounter,
-        ObjectLink, ObjectRef, Verdict,
+        ObjectLink, ObjectRef, Refusal, Verdict,
     },
 };
 
@@ -30,8 +30,8 @@ impl Object for Slots {
     type Config = ShmBox<[AtomicU64]>;
     type Prepared<'p> = &'p [AtomicU64];
 
-    fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> &'p [AtomicU64] {
-        cx.config().resolve(cx)
+    fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> Result<&'p [AtomicU64], Refusal> {
+        Ok(cx.config().resolve(cx))
     }
 }
 
@@ -43,7 +43,9 @@ impl Object for Plain {
     type Config = ShmBox<[AtomicU64]>;
     type Prepared<'p> = ();
 
-    fn prepare(_: &ObjectCommitCx<'_, Self>) {}
+    fn prepare(_: &ObjectCommitCx<'_, Self>) -> Result<(), Refusal> {
+        Ok(())
+    }
 }
 
 /// Adds the number of the object's slots, which its prepared value, opened
@@ -65,9 +67,9 @@ impl Module for Linker {
         });
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
         let link = cx.config();
-        (*link.prepared(cx), link.handle(cx))
+        Ok((*link.prepared(cx), link.handle(cx)))
     }
 }
 
@@ -89,10 +91,10 @@ impl Module for PlainLinker {
         });
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
         let link = cx.config();
         let () = *link.prepared(cx);
-        (link.resolve(cx).resolve(cx), link.handle(cx))
+        Ok((link.resolve(cx).resolve(cx), link.handle(cx)))
     }
 }
 
@@ -195,8 +197,8 @@ impl Object for Held {
     type Config = ObjectCounter<Gauge>;
     type Prepared<'p> = CounterRef<'p, Gauge>;
 
-    fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> CounterRef<'p, Gauge> {
-        cx.config().resolve(cx)
+    fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> Result<CounterRef<'p, Gauge>, Refusal> {
+        Ok(cx.config().resolve(cx))
     }
 }
 
@@ -227,8 +229,8 @@ impl Module for Holder {
         });
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> ObjectRef<'p, Held> {
-        cx.config().handle(cx)
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<ObjectRef<'p, Held>, Refusal> {
+        Ok(cx.config().handle(cx))
     }
 }
 

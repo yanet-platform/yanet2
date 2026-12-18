@@ -9,7 +9,7 @@
 //! plugin crate. Nothing outside this module names a hook, and a hook is
 //! handed out only after the export checks pass for its type.
 
-use core::{ffi::CStr, mem::size_of};
+use core::{ffi::c_int, mem::size_of};
 
 use crate::{
     bindings,
@@ -21,6 +21,7 @@ use crate::{
         module::Module,
         object::Object,
         open::{ClaimOverlap, check_claims},
+        refusal::Refusal,
     },
 };
 
@@ -53,10 +54,10 @@ unsafe extern "C" fn handle<M: Module>(
 /// The execution-context commit hook the descriptor of `new_module`
 /// registers.
 ///
-/// A prepared value whose claims overlap is logged with the module's name and
-/// panics here, inside an `extern "C"` frame, which aborts the dataplane, as a
-/// panic in the author's `prepare` does. Nothing else in the runtime aborts: C
-/// logs a broken configuration and skips it.
+/// Returns zero, or the negative errno of the commit's refusal, which refuses
+/// the generation. A panic in the author's `prepare` unwinds into the
+/// `extern "C"` frame, which aborts the dataplane. Nothing else in the runtime
+/// aborts: C logs a broken configuration and skips it.
 ///
 /// # Safety
 ///
@@ -66,20 +67,47 @@ unsafe extern "C" fn handle<M: Module>(
 /// pointer, never derived from a Rust reference, whose provenance covers
 /// every byte of the one contiguous mapping any pointer of the root is used
 /// to access (in a product, C's shared mapping).
-unsafe extern "C" fn commit_ectx<M: Module>(ectx: *mut bindings::module_ectx, cp_module: *mut bindings::cp_module) {
+unsafe extern "C" fn commit_ectx<M: Module>(
+    ectx: *mut bindings::module_ectx,
+    cp_module: *mut bindings::cp_module,
+) -> c_int {
     // SAFETY: the dataplane's arguments of a commit handler of M (caller
     // contract).
-    if let Err(overlap) = unsafe { try_commit_module::<M>(ectx, cp_module) } {
-        log_claim_overlap(c"module", M::NAME);
-        panic!("{overlap}");
+    match unsafe { try_commit_module::<M>(ectx, cp_module) } {
+        Ok(()) => 0,
+        Err(refusal) => refusal.status(),
+    }
+}
+
+/// The refusal of a context's commit, which writes no prepared value.
+#[derive(Debug)]
+pub enum CommitRefusal {
+    /// The author's `prepare` refuses the generation.
+    Prepare(Refusal),
+    /// Two handles of the prepared value lend one block. The hook refuses the
+    /// generation with [`Refusal::INVALID`].
+    Overlap(ClaimOverlap),
+}
+
+impl CommitRefusal {
+    /// The status the commit hook returns to the dataplane: the negative errno
+    /// of the refusal, which the publisher reports with the module or object
+    /// and the worker.
+    fn status(self) -> c_int {
+        let refusal = match self {
+            Self::Prepare(refusal) => refusal,
+            Self::Overlap(..) => Refusal::INVALID,
+        };
+        -c_int::from(refusal.errno().get())
     }
 }
 
 /// The commit of a module context, which the module's commit hook runs:
-/// makes the worker's prepared value, returns the overlap of one whose claims
-/// overlap, and writes any other into the context's buffer.
+/// makes the worker's prepared value and writes it into the context's buffer,
+/// or returns the refusal of `prepare` or the overlap of a value whose claims
+/// overlap, which the hook turns into its status.
 ///
-/// The hook panics on the overlap, which the tests observe here instead.
+/// A refused commit writes nothing.
 ///
 /// # Safety
 ///
@@ -87,7 +115,7 @@ unsafe extern "C" fn commit_ectx<M: Module>(ectx: *mut bindings::module_ectx, cp
 pub unsafe fn try_commit_module<M: Module>(
     ectx: *mut bindings::module_ectx,
     cp_module: *mut bindings::cp_module,
-) -> Result<(), ClaimOverlap> {
+) -> Result<(), CommitRefusal> {
     const { check_module::<M>() };
     if size_of::<M::Prepared<'_>>() == 0 {
         // C allocates no buffer for a module without a prepared size.
@@ -97,8 +125,8 @@ pub unsafe fn try_commit_module<M: Module>(
     // initializes the separate prepared allocation after absolutization.
     let call = unsafe { ModuleCommit::<M>::attach(ectx, cp_module) };
     let cx = CommitCx::new(&call);
-    let prepared = M::prepare(&cx);
-    check_claims(&prepared)?;
+    let prepared = M::prepare(&cx).map_err(CommitRefusal::Prepare)?;
+    check_claims(&prepared).map_err(CommitRefusal::Overlap)?;
     // SAFETY: attach: align. Export checks bound alignment and exclude drop.
     // The raw output remains unborrowed until prepare has produced its value.
     unsafe { call.out.write(prepared) };
@@ -113,7 +141,7 @@ pub unsafe fn try_commit_module<M: Module>(
 /// is instantiated, as one whose name does not fit the C module type field:
 ///
 /// ```compile_fail,E0080
-/// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, Verdict};
+/// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, Refusal, Verdict};
 /// struct Mine;
 /// impl Module for Mine {
 ///     const NAME: &'static str =
@@ -123,7 +151,9 @@ pub unsafe fn try_commit_module<M: Module>(
 ///     fn handle(_: &mut Cx<Self>, batch: &mut Batch) {
 ///         batch.dispatch(|_| Verdict::Pass);
 ///     }
-///     fn prepare(_: &CommitCx<'_, Self>) {}
+///     fn prepare(_: &CommitCx<'_, Self>) -> Result<(), Refusal> {
+///         Ok(())
+///     }
 /// }
 /// let _ = yanet_sys::dp::__private::new_module::<Mine>();
 /// ```
@@ -131,7 +161,7 @@ pub unsafe fn try_commit_module<M: Module>(
 /// A name that fits is accepted:
 ///
 /// ```no_run
-/// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, Verdict};
+/// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, Refusal, Verdict};
 /// struct Mine;
 /// impl Module for Mine {
 ///     const NAME: &'static str = "module_of_a_name_short_enough_to_fit_the_c_module_type_field";
@@ -140,7 +170,9 @@ pub unsafe fn try_commit_module<M: Module>(
 ///     fn handle(_: &mut Cx<Self>, batch: &mut Batch) {
 ///         batch.dispatch(|_| Verdict::Pass);
 ///     }
-///     fn prepare(_: &CommitCx<'_, Self>) {}
+///     fn prepare(_: &CommitCx<'_, Self>) -> Result<(), Refusal> {
+///         Ok(())
+///     }
 /// }
 /// let _ = yanet_sys::dp::__private::new_module::<Mine>();
 /// ```
@@ -169,7 +201,7 @@ pub fn new_module<M: Module>() -> *mut bindings::module {
 /// refuse:
 ///
 /// ```compile_fail,E0080
-/// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, Verdict};
+/// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, Refusal, Verdict};
 /// struct Mine;
 /// impl Module for Mine {
 ///     const NAME: &'static str =
@@ -179,7 +211,9 @@ pub fn new_module<M: Module>() -> *mut bindings::module {
 ///     fn handle(_: &mut Cx<Self>, batch: &mut Batch) {
 ///         batch.dispatch(|_| Verdict::Pass);
 ///     }
-///     fn prepare(_: &CommitCx<'_, Self>) {}
+///     fn prepare(_: &CommitCx<'_, Self>) -> Result<(), Refusal> {
+///         Ok(())
+///     }
 /// }
 /// let _ = yanet_sys::dp::__private::module_hooks::<Mine>();
 /// ```
@@ -191,9 +225,8 @@ pub fn module_hooks<M: Module>() -> (bindings::module_handler, bindings::module_
 /// The object execution-context commit hook the descriptor of `new_object`
 /// registers.
 ///
-/// A prepared value whose claims overlap is logged with the type's name and
-/// panics here, inside an `extern "C"` frame, which aborts the dataplane, as
-/// for a module.
+/// Returns zero, or the negative errno of the commit's refusal, as for a
+/// module.
 ///
 /// # Safety
 ///
@@ -205,30 +238,19 @@ pub fn module_hooks<M: Module>() -> (bindings::module_handler, bindings::module_
 unsafe extern "C" fn commit_object_ectx<O: Object>(
     ectx: *mut bindings::object_ectx,
     cp_object: *mut bindings::cp_object,
-) {
+) -> c_int {
     // SAFETY: the dataplane's arguments of a commit handler of O (caller
     // contract).
-    if let Err(overlap) = unsafe { try_commit_object::<O>(ectx, cp_object) } {
-        log_claim_overlap(c"object type", O::TYPE);
-        panic!("{overlap}");
+    match unsafe { try_commit_object::<O>(ectx, cp_object) } {
+        Ok(()) => 0,
+        Err(refusal) => refusal.status(),
     }
 }
 
-/// Logs through the dataplane's logger that the commit of a context of the
-/// named module or object type refuses its prepared value, before its hook
-/// aborts the dataplane.
-#[cold]
-fn log_claim_overlap(kind: &CStr, name: &str) {
-    // SAFETY: the shim reads the kind up to its terminator and the name's
-    // bytes, both live for the call.
-    unsafe { bindings::yanet_sys_dp_log_claim_overlap(kind.as_ptr(), name.as_ptr().cast(), name.len()) }
-}
-
 /// The commit of an object context, which the object type's commit hook
-/// runs: makes the worker's prepared value, returns the overlap of one whose
-/// claims overlap, and writes any other into the context's buffer.
-///
-/// The hook panics on the overlap, which the tests observe here instead.
+/// runs: makes the worker's prepared value and writes it into the context's
+/// buffer, or returns the refusal of `prepare` or the overlap of a value whose
+/// claims overlap, as for a module.
 ///
 /// # Safety
 ///
@@ -236,7 +258,7 @@ fn log_claim_overlap(kind: &CStr, name: &str) {
 pub unsafe fn try_commit_object<O: Object>(
     ectx: *mut bindings::object_ectx,
     cp_object: *mut bindings::cp_object,
-) -> Result<(), ClaimOverlap> {
+) -> Result<(), CommitRefusal> {
     const { check_object::<O>() };
     if size_of::<O::Prepared<'_>>() == 0 {
         // The descriptor of such a type registers no hook.
@@ -246,8 +268,8 @@ pub unsafe fn try_commit_object<O: Object>(
     // this pass exclusively initializes the separate prepared allocation.
     let call = unsafe { ObjectCommit::<O>::attach(ectx, cp_object) };
     let cx = ObjectCommitCx::new(&call);
-    let prepared = O::prepare(&cx);
-    check_claims(&prepared)?;
+    let prepared = O::prepare(&cx).map_err(CommitRefusal::Prepare)?;
+    check_claims(&prepared).map_err(CommitRefusal::Overlap)?;
     // SAFETY: attach: align. The buffer is exclusive and export-checked.
     unsafe { call.out.write(prepared) };
     Ok(())
@@ -264,14 +286,16 @@ pub unsafe fn try_commit_object<O: Object>(
 /// instantiated, as one whose name does not fit the C object type fields:
 ///
 /// ```compile_fail,E0080
-/// use yanet_sys::dp::{Object, ObjectCommitCx};
+/// use yanet_sys::dp::{Object, ObjectCommitCx, Refusal};
 /// struct Mine;
 /// impl Object for Mine {
 ///     const TYPE: &'static str =
 ///         "state_of_a_name_long_enough_to_overflow_the_eighty_bytes_of_the_c_object_type_field";
 ///     type Config = u64;
 ///     type Prepared<'p> = ();
-///     fn prepare(_: &ObjectCommitCx<'_, Self>) {}
+///     fn prepare(_: &ObjectCommitCx<'_, Self>) -> Result<(), Refusal> {
+///         Ok(())
+///     }
 /// }
 /// let _ = yanet_sys::dp::__private::new_object::<Mine>();
 /// ```
@@ -279,13 +303,15 @@ pub unsafe fn try_commit_object<O: Object>(
 /// A name that fits is accepted:
 ///
 /// ```no_run
-/// use yanet_sys::dp::{Object, ObjectCommitCx};
+/// use yanet_sys::dp::{Object, ObjectCommitCx, Refusal};
 /// struct Mine;
 /// impl Object for Mine {
 ///     const TYPE: &'static str = "state_of_a_name_short_enough_to_fit_the_c_object_type_field";
 ///     type Config = u64;
 ///     type Prepared<'p> = ();
-///     fn prepare(_: &ObjectCommitCx<'_, Self>) {}
+///     fn prepare(_: &ObjectCommitCx<'_, Self>) -> Result<(), Refusal> {
+///         Ok(())
+///     }
 /// }
 /// let _ = yanet_sys::dp::__private::new_object::<Mine>();
 /// ```
@@ -310,14 +336,16 @@ pub fn new_object<O: Object>() -> *mut bindings::object {
 /// refuse:
 ///
 /// ```compile_fail,E0080
-/// use yanet_sys::dp::{Object, ObjectCommitCx};
+/// use yanet_sys::dp::{Object, ObjectCommitCx, Refusal};
 /// struct Mine;
 /// impl Object for Mine {
 ///     const TYPE: &'static str =
 ///         "state_of_a_name_long_enough_to_overflow_the_eighty_bytes_of_the_c_object_type_field";
 ///     type Config = u64;
 ///     type Prepared<'p> = ();
-///     fn prepare(_: &ObjectCommitCx<'_, Self>) {}
+///     fn prepare(_: &ObjectCommitCx<'_, Self>) -> Result<(), Refusal> {
+///         Ok(())
+///     }
 /// }
 /// let _ = yanet_sys::dp::__private::object_hook::<Mine>();
 /// ```
@@ -351,7 +379,7 @@ pub fn object_hook<O: Object>() -> bindings::object_commit_ectx_handler {
 /// assertion, which rustc reports as E0080:
 ///
 /// ```compile_fail,E0080
-/// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, Verdict};
+/// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, Refusal, Verdict};
 /// struct Mine;
 /// impl Module for Mine {
 ///     const NAME: &'static str = "mine";
@@ -360,7 +388,9 @@ pub fn object_hook<O: Object>() -> bindings::object_commit_ectx_handler {
 ///     fn handle(_: &mut Cx<Self>, batch: &mut Batch) {
 ///         batch.dispatch(|_| Verdict::Pass);
 ///     }
-///     fn prepare(_: &CommitCx<'_, Self>) {}
+///     fn prepare(_: &CommitCx<'_, Self>) -> Result<(), Refusal> {
+///         Ok(())
+///     }
 /// }
 /// yanet_sys::export_module!(name = other, module = Mine);
 /// ```
@@ -368,7 +398,7 @@ pub fn object_hook<O: Object>() -> bindings::object_commit_ectx_handler {
 /// Under its declared name, with a `_` in place of each `-`, it is accepted:
 ///
 /// ```
-/// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, Verdict};
+/// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, Refusal, Verdict};
 /// struct RouteMpls;
 /// impl Module for RouteMpls {
 ///     const NAME: &'static str = "route-mpls";
@@ -377,7 +407,9 @@ pub fn object_hook<O: Object>() -> bindings::object_commit_ectx_handler {
 ///     fn handle(_: &mut Cx<Self>, batch: &mut Batch) {
 ///         batch.dispatch(|_| Verdict::Pass);
 ///     }
-///     fn prepare(_: &CommitCx<'_, Self>) {}
+///     fn prepare(_: &CommitCx<'_, Self>) -> Result<(), Refusal> {
+///         Ok(())
+///     }
 /// }
 /// yanet_sys::export_module!(name = route_mpls, module = RouteMpls);
 /// ```
@@ -386,7 +418,7 @@ pub fn object_hook<O: Object>() -> bindings::object_commit_ectx_handler {
 /// type name:
 ///
 /// ```
-/// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, Object, ObjectCommitCx, Verdict};
+/// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, Object, ObjectCommitCx, Refusal, Verdict};
 /// struct Mine;
 /// impl Module for Mine {
 ///     const NAME: &'static str = "mine";
@@ -395,21 +427,27 @@ pub fn object_hook<O: Object>() -> bindings::object_commit_ectx_handler {
 ///     fn handle(_: &mut Cx<Self>, batch: &mut Batch) {
 ///         batch.dispatch(|_| Verdict::Pass);
 ///     }
-///     fn prepare(_: &CommitCx<'_, Self>) {}
+///     fn prepare(_: &CommitCx<'_, Self>) -> Result<(), Refusal> {
+///         Ok(())
+///     }
 /// }
 /// struct Table;
 /// impl Object for Table {
 ///     const TYPE: &'static str = "mine_table";
 ///     type Config = u64;
 ///     type Prepared<'p> = ();
-///     fn prepare(_: &ObjectCommitCx<'_, Self>) {}
+///     fn prepare(_: &ObjectCommitCx<'_, Self>) -> Result<(), Refusal> {
+///         Ok(())
+///     }
 /// }
 /// struct Set;
 /// impl Object for Set {
 ///     const TYPE: &'static str = "mine_set";
 ///     type Config = u64;
 ///     type Prepared<'p> = ();
-///     fn prepare(_: &ObjectCommitCx<'_, Self>) {}
+///     fn prepare(_: &ObjectCommitCx<'_, Self>) -> Result<(), Refusal> {
+///         Ok(())
+///     }
 /// }
 /// yanet_sys::export_module!(
 ///     name = mine,
@@ -422,7 +460,7 @@ pub fn object_hook<O: Object>() -> bindings::object_commit_ectx_handler {
 /// type listed under another name is refused:
 ///
 /// ```compile_fail,E0080
-/// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, Object, ObjectCommitCx, Verdict};
+/// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, Object, ObjectCommitCx, Refusal, Verdict};
 /// struct Mine;
 /// impl Module for Mine {
 ///     const NAME: &'static str = "mine";
@@ -431,14 +469,18 @@ pub fn object_hook<O: Object>() -> bindings::object_commit_ectx_handler {
 ///     fn handle(_: &mut Cx<Self>, batch: &mut Batch) {
 ///         batch.dispatch(|_| Verdict::Pass);
 ///     }
-///     fn prepare(_: &CommitCx<'_, Self>) {}
+///     fn prepare(_: &CommitCx<'_, Self>) -> Result<(), Refusal> {
+///         Ok(())
+///     }
 /// }
 /// struct Table;
 /// impl Object for Table {
 ///     const TYPE: &'static str = "mine_table";
 ///     type Config = u64;
 ///     type Prepared<'p> = ();
-///     fn prepare(_: &ObjectCommitCx<'_, Self>) {}
+///     fn prepare(_: &ObjectCommitCx<'_, Self>) -> Result<(), Refusal> {
+///         Ok(())
+///     }
 /// }
 /// yanet_sys::export_module!(name = mine, module = Mine, objects = [table = Table]);
 /// ```
@@ -492,13 +534,15 @@ macro_rules! export_module {
 /// assertion, which rustc reports as E0080:
 ///
 /// ```compile_fail,E0080
-/// use yanet_sys::dp::{Object, ObjectCommitCx};
+/// use yanet_sys::dp::{Object, ObjectCommitCx, Refusal};
 /// struct Mine;
 /// impl Object for Mine {
 ///     const TYPE: &'static str = "mine";
 ///     type Config = u64;
 ///     type Prepared<'p> = ();
-///     fn prepare(_: &ObjectCommitCx<'_, Self>) {}
+///     fn prepare(_: &ObjectCommitCx<'_, Self>) -> Result<(), Refusal> {
+///         Ok(())
+///     }
 /// }
 /// yanet_sys::export_object!(name = other, object = Mine);
 /// ```
@@ -506,13 +550,15 @@ macro_rules! export_module {
 /// A type name that no identifier spells, as one with a `-`, is refused:
 ///
 /// ```compile_fail,E0080
-/// use yanet_sys::dp::{Object, ObjectCommitCx};
+/// use yanet_sys::dp::{Object, ObjectCommitCx, Refusal};
 /// struct Mine;
 /// impl Object for Mine {
 ///     const TYPE: &'static str = "my-state";
 ///     type Config = u64;
 ///     type Prepared<'p> = ();
-///     fn prepare(_: &ObjectCommitCx<'_, Self>) {}
+///     fn prepare(_: &ObjectCommitCx<'_, Self>) -> Result<(), Refusal> {
+///         Ok(())
+///     }
 /// }
 /// yanet_sys::export_object!(name = my_state, object = Mine);
 /// ```
@@ -521,14 +567,16 @@ macro_rules! export_module {
 /// refused, not truncated:
 ///
 /// ```compile_fail,E0080
-/// use yanet_sys::dp::{Object, ObjectCommitCx};
+/// use yanet_sys::dp::{Object, ObjectCommitCx, Refusal};
 /// struct Mine;
 /// impl Object for Mine {
 ///     const TYPE: &'static str =
 ///         "state_of_a_name_long_enough_to_overflow_the_eighty_bytes_of_the_c_object_type_field";
 ///     type Config = u64;
 ///     type Prepared<'p> = ();
-///     fn prepare(_: &ObjectCommitCx<'_, Self>) {}
+///     fn prepare(_: &ObjectCommitCx<'_, Self>) -> Result<(), Refusal> {
+///         Ok(())
+///     }
 /// }
 /// yanet_sys::export_object!(
 ///     name = state_of_a_name_long_enough_to_overflow_the_eighty_bytes_of_the_c_object_type_field,
@@ -539,13 +587,15 @@ macro_rules! export_module {
 /// Under its type name it is accepted:
 ///
 /// ```
-/// use yanet_sys::dp::{Object, ObjectCommitCx};
+/// use yanet_sys::dp::{Object, ObjectCommitCx, Refusal};
 /// struct Mine;
 /// impl Object for Mine {
 ///     const TYPE: &'static str = "my_state";
 ///     type Config = u64;
 ///     type Prepared<'p> = ();
-///     fn prepare(_: &ObjectCommitCx<'_, Self>) {}
+///     fn prepare(_: &ObjectCommitCx<'_, Self>) -> Result<(), Refusal> {
+///         Ok(())
+///     }
 /// }
 /// yanet_sys::export_object!(name = my_state, object = Mine);
 /// ```

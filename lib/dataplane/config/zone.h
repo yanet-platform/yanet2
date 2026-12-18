@@ -171,7 +171,7 @@ struct dp_worker {
 // hold DP_CONFIG_READY_LAYOUT: bump that counter for a layout change the
 // ABI asserts of plugin_abi_assert.h miss, such as a change to the
 // control-plane zone alone.
-#define DP_CONFIG_READY_LAYOUT 0x0014
+#define DP_CONFIG_READY_LAYOUT 0x0015
 #define DP_CONFIG_READY_MAGIC                                                  \
 	(UINT64_C(0xDEAD10CC) << 32 |                                          \
 	 (uint64_t)(YANET_MODULE_ABI_VERSION) << 16 |                          \
@@ -241,12 +241,12 @@ struct dp_config {
 	// none, otherwise the generation number plus one. Generation
 	// numbers advance monotonically per zone — a superseded
 	// generation is freed only after every worker moved to its
-	// successor — so the record names exactly one generation: the
-	// last whose commit handlers ran. The pointer below names the
-	// same generation; the next pass skips the items it inherits
-	// from it. Both are written and read only under the commit lock,
-	// by one process's assigner threads or harness round driver; no
-	// reader in another process exists.
+	// successor, and a refused one is never recorded — so the record
+	// names exactly one generation: the last the dataplane accepted.
+	// The pointer below names the same generation. The next pass
+	// skips the items it inherits from it. Both are written and read
+	// only under the commit lock, by one process's assigner threads
+	// or harness round driver. No reader in another process exists.
 	uint64_t committed_gen_seq;
 	struct cp_config_gen *committed_gen;
 
@@ -336,23 +336,63 @@ dp_config_device_rss_queue_count(
 	struct dp_config *dp_config, uint32_t device_id
 );
 
-// Run the commit handlers of the generation's new config items once.
+// Prepares a generation for its workers, once per generation, or refuses
+// it.
 //
-// Runs inside the dataplane address space during config deliverance,
-// from exactly one thread per shared config: a process-wide lock plus
-// the per-zone record above make the pass single-writer, so two
-// assigner threads observing the same generation do not both run it.
-// An absent generation commits nothing.
+// Runs the commit handlers of the generation's new config items and the
+// execution-context commit handlers of every worker's context, then
+// records the commit. Returns 0, also for the generation committed last,
+// or the negative errno of a refusal, which the generation's verdict
+// describes. A refusal records nothing, so no worker switches to the
+// generation and the previous one stays committed. Runs inside the
+// dataplane address space, single-writer under a process-wide lock. An
+// absent generation commits nothing.
+int
+dp_config_prepare_gen(
+	struct dp_config *dp_config, struct cp_config_gen *config_gen
+);
+
+// Proposes a built generation to the dataplane and returns its verdict: 0
+// once it is prepared for every worker, or the negative errno of a refusal
+// the generation's verdict describes.
+//
+// The caller holds the control-plane config lock and publishes the
+// generation only on acceptance, or else frees it. A dataplane with
+// workers of its own prepares the generation on its assigner thread, and
+// the call waits for that verdict with no timeout. A harness that runs
+// worker rounds on request delivers the generation here instead.
+int
+dp_config_propose_gen(
+	struct dp_config *dp_config, struct cp_config_gen *config_gen
+);
+
+// Prepares the generation a publisher proposed to the instance, if any,
+// and answers the proposal through its verdict.
+//
+// Runs on the instance's assigner thread.
 void
-dp_config_commit_gen(
+dp_config_prepare_proposal(struct dp_config *dp_config);
+
+// Delivers a proposed generation to a harness that runs worker rounds on
+// request: prepares it and, on acceptance, hands each worker its context,
+// all under the round lock.
+//
+// Answers the proposal through the generation's verdict and returns 0 or
+// the negative errno of the refusal, as a proposal to an assigner does.
+int
+dp_config_deliver_gen(
 	struct dp_config *dp_config, struct cp_config_gen *config_gen
 );
 
 // Deliver each worker of dp_config the execution context built for it in
 // config_gen.
 //
-// A context of NULL is valid and returns the worker to the pre-configuration
-// drop path; it is what generations without per-worker contexts assign.
+// The contexts of a proposed generation are already prepared, so the pass
+// only switches the workers' pointers. A generation published without a
+// proposal, such as the dataplane's bootstrap generation, is prepared here
+// and aborts the dataplane on refusal. A context of NULL is valid and
+// returns the worker to the pre-configuration drop path. It is what
+// generations without per-worker contexts assign.
 void
 dp_config_assign_worker_ectxs(
 	struct dp_config *dp_config, struct cp_config_gen *config_gen

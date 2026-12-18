@@ -494,7 +494,9 @@ run_no_ring_link_captures_nothing_body(
 	struct packet_front *pf
 ) {
 	fx->config->ring_link_idx = PDUMP_RING_LINK_NONE;
-	pdump_test_fixture_commit(fx);
+	TEST_ASSERT_EQUAL(
+		pdump_test_fixture_commit(fx), 0, "the context commit refused"
+	);
 
 	struct packet *packet = pdump_test_build_packet(ut, true, 60);
 	TEST_ASSERT_NOT_NULL(packet, "failed to build a test packet");
@@ -694,7 +696,9 @@ run_rate_exhausted_both_queues_body(
 		);
 	}
 	fx->config->mode = PDUMP_ALL;
-	pdump_test_fixture_commit(fx);
+	TEST_ASSERT_EQUAL(
+		pdump_test_fixture_commit(fx), 0, "the context commit refused"
+	);
 	struct packet *packets[7];
 	for (unsigned idx = 0; idx < 7; ++idx) {
 		struct packet *packet = pdump_test_build_packet(ut, false, 60);
@@ -777,7 +781,11 @@ run_rate_shared_workers_and_independent_configs_body(
 	);
 	struct dp_worker worker = fx->dp_worker;
 	worker.idx = 1;
-	fx->module->commit_ectx_handler(&other, &fx->config->cp_module);
+	TEST_ASSERT_EQUAL(
+		fx->module->commit_ectx_handler(&other, &fx->config->cp_module),
+		0,
+		"the second worker's context commit refused"
+	);
 	struct packet *packet = pdump_test_build_packet(ut, true, 60);
 	TEST_ASSERT_NOT_NULL(packet, "failed to build packet");
 	packet_front_input(pf, packet);
@@ -817,7 +825,11 @@ run_rate_shared_workers_and_independent_configs_body(
 	independent.filter_ins_count = fx->config->filter_ins_count;
 	SET_OFFSET_OF(&independent.rate_bucket, &bucket);
 	other.abs_cp_module = &independent.cp_module;
-	fx->module->commit_ectx_handler(&other, &independent.cp_module);
+	TEST_ASSERT_EQUAL(
+		fx->module->commit_ectx_handler(&other, &independent.cp_module),
+		0,
+		"the independent config's context commit refused"
+	);
 	for (unsigned idx = 0; idx < 32; ++idx) {
 		packet = pdump_test_build_packet(ut, true, 60);
 		TEST_ASSERT_NOT_NULL(packet, "failed to build packet");
@@ -844,8 +856,12 @@ run_rate_unlimited_body(
 ) {
 	pdump_rate_init(&fx->rate_bucket, 1000, fx->dp_worker.current_time);
 	fx->config->rate_bucket = NULL;
-	fx->module->commit_ectx_handler(
-		&fx->module_ectx, &fx->config->cp_module
+	TEST_ASSERT_EQUAL(
+		fx->module->commit_ectx_handler(
+			&fx->module_ectx, &fx->config->cp_module
+		),
+		0,
+		"the context commit refused"
 	);
 	for (unsigned idx = 0; idx < 40; ++idx) {
 		struct packet *packet = pdump_test_build_packet(ut, true, 60);
@@ -1659,7 +1675,10 @@ run_native_code_follows_generations_test(
 	}
 
 	// A context derived after the release runs the filter interpreted.
-	pdump_test_fixture_commit(&first.fx);
+	if (pdump_test_fixture_commit(&first.fx) != 0) {
+		LOG(ERROR, "the context commit refused");
+		rc = TEST_FAILED;
+	}
 	unsigned long interpreted_before = interpreter_calls;
 	for (unsigned idx = 0; rc == TEST_SUCCESS && idx < 4; ++idx) {
 		struct packet *packet =

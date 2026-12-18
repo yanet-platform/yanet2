@@ -327,18 +327,18 @@ pdump_resolve_prepared(
 // Link an execution context to its worker's entry in the linked ring and
 // to the config's filter.
 //
-// The result is stored with one assignment, so a repeated pass over a
-// context a worker already runs rewrites the same bytes and never leaves
-// a half-cleared buffer.
-static void
+// Runs once per context, before any worker switches to its generation,
+// and stores the result with one assignment.
+static int
 pdump_module_commit_ectx(
 	struct module_ectx *module_ectx, struct cp_module *cp_module
 ) {
 	struct pdump_prepared *prepared = module_ectx->abs_module_prepared;
 	if (prepared == NULL) {
-		return;
+		return 0;
 	}
 	*prepared = pdump_resolve_prepared(module_ectx, cp_module);
+	return 0;
 }
 
 struct module *

@@ -462,16 +462,18 @@ pdump_test_fixture_build(
 	SET_OFFSET_OF(&fx->module_ectx.module_prepared, fx->prepared);
 	fx->module_ectx.abs_module_prepared = fx->prepared;
 
-	pdump_test_fixture_commit(fx);
+	TEST_ASSERT_EQUAL(
+		pdump_test_fixture_commit(fx), 0, "the context commit refused"
+	);
 
 	return TEST_SUCCESS;
 }
 
-void
+int
 pdump_test_fixture_commit(struct pdump_test_fixture *fx) {
 	fx->module_ectx.abs_config_gen_ectx =
 		pdump_test_gen_worker_ectx(fx->gen, fx->dp_worker.idx);
-	fx->module->commit_ectx_handler(
+	return fx->module->commit_ectx_handler(
 		&fx->module_ectx, &fx->config->cp_module
 	);
 }

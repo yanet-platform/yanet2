@@ -3,11 +3,11 @@
 // through its registered hook.
 //
 // Pins the invocation contract through the real build and delivery
-// paths: a hook runs once per module execution context per assignment
-// pass, sees its own context, module config and allocated buffer, and
-// repeats on a later pass without error; a module declaring no buffer
-// size gets none allocated; a module declaring a size without a hook
-// gets its buffer allocated and absolutized but no call.
+// paths: a hook runs once per module execution context per generation,
+// sees its own context, module config and allocated buffer, and does not
+// repeat on a later assignment pass. A module declaring no buffer size
+// gets none allocated, and a module declaring a size without a hook gets
+// its buffer allocated and absolutized but no call.
 //
 // The same delivery pass decides where a parent of one child keeps it:
 // an entry of one pipeline, a pipeline of one function and a function of
@@ -54,7 +54,7 @@ static uint64_t prepare_test_call_count;
 
 // Counts hook invocations, capturing the context, module config and
 // derived buffer each call observed.
-static void
+static int
 prepare_test_count(
 	struct module_ectx *module_ectx, struct cp_module *cp_module
 ) {
@@ -67,6 +67,7 @@ prepare_test_count(
 			};
 	}
 	++prepare_test_call_count;
+	return 0;
 }
 
 // Overrides a loaded module's hook and buffer size, standing in for
@@ -524,33 +525,19 @@ run_prepare_hook_invoked_per_ectx_test(struct prepare_test_env *env) {
 	return TEST_SUCCESS;
 }
 
-// Verifies that a repeated assignment pass re-invokes the hook per
-// context without error and re-derives the same buffer address.
+// Verifies that a repeated assignment pass of a prepared generation only
+// switches the workers: the hook runs once per context and generation.
 static int
 run_prepare_repeat_pass_test(struct prepare_test_env *env) {
 	uint64_t before = prepare_test_call_count;
-	struct prepare_test_call first[PREPARE_TEST_MAX_CALLS];
-	memcpy(first, prepare_test_calls, sizeof(first));
 
 	dp_config_assign_worker_ectxs(env->dp_config, env->gen);
 
 	TEST_ASSERT_EQUAL(
 		prepare_test_call_count,
-		before + 2,
-		"a repeated pass must re-invoke the hook per module context"
+		before,
+		"a repeated pass must not re-invoke the hook per module context"
 	);
-	for (uint64_t idx = 0; idx < 2; ++idx) {
-		TEST_ASSERT(
-			prepare_test_calls[before + idx].module_ectx ==
-				first[idx].module_ectx,
-			"a repeated pass must revisit the same contexts"
-		);
-		TEST_ASSERT(
-			prepare_test_calls[before + idx].buffer ==
-				first[idx].buffer,
-			"a repeated pass must re-derive the same buffer address"
-		);
-	}
 
 	return TEST_SUCCESS;
 }

@@ -339,9 +339,12 @@ fwstate_test_config(struct cp_module **cp_module) {
 	SET_OFFSET_OF(&fuzz_gen.config_gen_ectxs, &fuzz_gen_ectx_ptr);
 	fuzz_gen.config_gen_ectx_count = 1;
 	fuzz_params.module_ectx.abs_config_gen_ectx = &fuzz_gen_ectx;
-	fuzz_params.module->commit_ectx_handler(
+	int rc = fuzz_params.module->commit_ectx_handler(
 		&fuzz_params.module_ectx, &config->cp_module
 	);
+	if (rc != 0) {
+		return rc;
+	}
 
 	// Configure sync settings: one multicast emission endpoint and one
 	// listener on the same address, so the wrapper packets are received

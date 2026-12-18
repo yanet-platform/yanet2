@@ -27,7 +27,7 @@
 //!   It calls the commit hook only for an allocated buffer, after deriving the
 //!   context's absolute fields, as the single writer of that buffer. It derives
 //!   the absolute fields of the object contexts a module context links before
-//!   those of the module context (`config_gen_ectx_resolve_counters`,
+//!   those of the module context (`config_gen_ectx_prepare`,
 //!   `lib/dataplane/config/gen_resolve.c`). The worker's index and time do not
 //!   change during a call: C sets the index at startup and the time at the
 //!   start of each round (`worker_round_prepare`,
@@ -48,12 +48,11 @@
 //!   the dataplane's workers, as its producer sizes it from the owner's worker
 //!   count, and a prepare step's worker is one of them. C runs the commit pass
 //!   only over the dataplane's workers, on each worker's context of the
-//!   generation (`dp_config_assign_worker_ectxs`,
-//!   `lib/dataplane/config/zone.c`), so a module's context is one of its
-//!   generation's worker contexts. An object's context records the worker of
-//!   the worker context C builds it for, one per worker of the dataplane
-//!   (`object_ectx_create` and `config_gen_ectxs_create`,
-//!   `lib/controlplane/config/econtext.c`).
+//!   generation (`dp_config_prepare_gen`, `lib/dataplane/config/zone.c`), so a
+//!   module's context is one of its generation's worker contexts. An object's
+//!   context records the worker of the worker context C builds it for, one per
+//!   worker of the dataplane (`object_ectx_create` and
+//!   `config_gen_ectxs_create`, `lib/controlplane/config/econtext.c`).
 //! - **frozen**: configuration bytes are frozen after publish and
 //!   execution-context bytes once the context is released to its worker; C
 //!   writes only `Opaque` bytes and atomics of configurations. Shared mutex
@@ -62,20 +61,20 @@
 //!   through the handle in its prepared value, which only the handler's call
 //!   opens. The commit compares the handles of one prepared value with each
 //!   other and refuses a value two of whose handles lend one block, which
-//!   aborts the dataplane, so no two borrows a call takes through its handles
+//!   refuses the generation, so no two borrows a call takes through its handles
 //!   overlap. That check does not prove that no shared reference the
 //!   configuration or the call's context reaches, such as a shared-memory slice
-//!   or box, covers a slot or region a handle lends. No context reassignment
-//!   overlaps a callback, even an idempotent pass. Prepared output is
-//!   separately allocated, written before publication and never borrowed as an
-//!   initialized value by its own prepare callback.
+//!   or box, covers a slot or region a handle lends. C prepares a context once
+//!   per generation and no context reassignment overlaps a callback. Prepared
+//!   output is separately allocated, written before publication and never
+//!   borrowed as an initialized value by its own prepare callback.
 //! - **publish**: C publishes a generation with a release store, workers load
 //!   it with acquire, and the commit pass (with the prepare step) completes
-//!   before the worker's first handler call of that generation. Besides a
-//!   context without a prepared buffer, C skips the commit hook, logging an
-//!   error, for a context whose generation has no dataplane configuration or
-//!   module slot, which the control plane's validation of the configuration
-//!   excludes.
+//!   before the worker's first handler call of that generation. A generation
+//!   whose commit pass is refused reaches no worker. Besides a context without
+//!   a prepared buffer, C skips the commit hook, logging an error, for a
+//!   context whose generation has no dataplane configuration or module slot,
+//!   which the control plane's validation of the configuration excludes.
 //! - **reclaim**: a generation's blocks are freed only after every worker has
 //!   left it.
 //! - **packet**: a packet a module sees, with its mbuf, is exclusively owned by
@@ -116,6 +115,7 @@ pub mod object;
 mod object_slice;
 mod open;
 mod record;
+mod refusal;
 mod rt;
 mod worker;
 
@@ -137,6 +137,7 @@ pub use object::{Object, ObjectConfig};
 pub use object_slice::{AsObjectLink, ObjectSlice, ObjectsMut};
 pub use open::{Lend, Open, View};
 pub use record::{Record, RecordOf, Storage};
+pub use refusal::Refusal;
 pub use worker::PerWorker;
 
 /// Items the export macros name; not part of the API.
@@ -147,7 +148,8 @@ pub mod __private {
         dp::{
             open::{ClaimOverlap, check_claims_with},
             rt::{
-                ABI_VERSION, module_hooks, new_module, new_object, object_hook, try_commit_module, try_commit_object,
+                ABI_VERSION, CommitRefusal, module_hooks, new_module, new_object, object_hook, try_commit_module,
+                try_commit_object,
             },
         },
     };

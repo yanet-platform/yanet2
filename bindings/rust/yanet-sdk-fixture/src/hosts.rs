@@ -4,7 +4,7 @@
 
 use core::net::Ipv4Addr;
 
-use yanet_sdk::{Batch, CommitCx, Counter, Cx, HashIndex, Module, ShmBox, ShmLayout, Traffic, Verdict};
+use yanet_sdk::{Batch, CommitCx, Counter, Cx, HashIndex, Module, Refusal, ShmBox, ShmLayout, Traffic, Verdict};
 
 /// The configuration of [`Hosts`]: the index of the destination addresses,
 /// each naming its position, and a counter per position.
@@ -46,5 +46,7 @@ impl Module for Hosts {
         });
     }
 
-    fn prepare(_: &CommitCx<'_, Self>) {}
+    fn prepare(_: &CommitCx<'_, Self>) -> Result<(), Refusal> {
+        Ok(())
+    }
 }

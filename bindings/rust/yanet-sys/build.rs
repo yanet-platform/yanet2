@@ -145,6 +145,7 @@ fn generate_bindings(flags: &CFlags, shim_dir: &Path, out: &Path) {
         .allowlist_var("LPM_.*")
         .allowlist_var("CP_OBJECT_TYPE_LEN")
         .allowlist_var("YANET_MODULE_ABI_VERSION")
+        .allowlist_var("EINVAL")
         .allowlist_var("(MODULE|OBJECT)_TYPE_LEN")
         .allowlist_var("MBUF_MAX_SIZE")
         .allowlist_var("RTE_PKTMBUF_HEADROOM")

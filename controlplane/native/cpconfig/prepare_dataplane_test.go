@@ -3,6 +3,7 @@
 package cpconfig_test
 
 import (
+	"syscall"
 	"testing"
 	"unsafe"
 
@@ -21,22 +22,27 @@ import (
 // declare.
 const prepareBufferSize = 64
 
-// newPrepareFixture returns a one-worker dataplane whose blackhole type
-// declares a buffer and a recording hook, to which the agent "owner"
-// published the chain of blackholes hook-a and hook-b and decap no-buffer
-// behind the device port0.
+// recordingProbe declares a buffer and a recording hook that never
+// refuses.
+var recordingProbe = nativetest.PrepareProbe{PreparedSize: prepareBufferSize, Record: true}
+
+// newPrepareFixture returns a dataplane of that many workers whose
+// blackhole type declares a buffer and a recording hook, to which the agent
+// "owner" published the chain of blackholes hook-a and hook-b and decap
+// no-buffer behind the device port0.
 //
 // Decap keeps its own declaration, no buffer and no hook. The modules,
 // the function func0, the pipeline pipe0 and the device go in that order,
 // so only the device's publication runs the hook.
-func newPrepareFixture(t *testing.T) *publishedFixture {
+func newPrepareFixture(t *testing.T, workers int) *publishedFixture {
 	t.Helper()
 	memory := newFixture(t, nativetest.Config{
+		Workers:     workers,
 		Devices:     []string{"port0"},
 		Modules:     []string{"blackhole", "decap"},
 		DeviceTypes: []string{"plain"},
 	})
-	require.NoError(t, memory.ProbePrepare("blackhole", prepareBufferSize, true))
+	require.NoError(t, memory.ProbePrepare("blackhole", recordingProbe))
 	noBuffer, err := decapshm.NewConfig(memory.owner, "no-buffer", nil)
 	require.NoError(t, err)
 	require.NoError(t, updateModules(t, memory, newBlackhole(t, memory, "hook-a"), newBlackhole(t, memory, "hook-b"), noBuffer))
@@ -105,7 +111,7 @@ func prepareCalls(t *testing.T, memory *publishedFixture) []helperproto.PrepareC
 // that context's module and the buffer allocated for it, and that sibling
 // module instances get distinct buffers.
 func Test_Prepare_HookInvokedPerEctx(t *testing.T) {
-	memory := newPrepareFixture(t)
+	memory := newPrepareFixture(t, 1)
 	hookA := moduleContext(t, memory, "blackhole", "hook-a")
 	hookB := moduleContext(t, memory, "blackhole", "hook-b")
 
@@ -128,28 +134,62 @@ func Test_Prepare_HookInvokedPerEctx(t *testing.T) {
 	require.NotEqual(t, calls[0].Buffer, calls[1].Buffer, "sibling module instances do not share a buffer")
 }
 
-// Test_Prepare_RepeatPass verifies that a repeated assignment pass runs
-// the hook per context again, revisiting the same contexts and deriving
-// the same buffers.
+// Test_Prepare_RepeatPass verifies that a repeated assignment pass of a
+// prepared generation only switches the workers and runs no hook.
 func Test_Prepare_RepeatPass(t *testing.T) {
-	memory := newPrepareFixture(t)
+	memory := newPrepareFixture(t, 1)
 	first := prepareCalls(t, memory)
 
 	require.NoError(t, memory.Reassign())
 
-	calls := prepareCalls(t, memory)
-	require.Len(t, calls, len(first)+2, "the repeated pass runs the hook per module context")
-	for idx, call := range calls[len(first):] {
-		require.Equal(t, first[idx].ModuleEctx, call.ModuleEctx, "the repeated pass revisits the same contexts")
-		require.Equal(t, first[idx].Buffer, call.Buffer, "the repeated pass derives the same buffer")
-	}
+	require.Equal(t, first, prepareCalls(t, memory), "the repeated pass runs no hook")
+	requireWorkersRunPublished(t, memory)
+}
+
+// Test_Prepare_RefusalKeepsPublished verifies that a hook refusing on one
+// worker refuses the whole generation.
+//
+// The publisher's error names the module, the worker and the errno. No
+// worker switches, the published generation stays with nothing leaked,
+// and the next update publishes.
+func Test_Prepare_RefusalKeepsPublished(t *testing.T) {
+	memory := newPrepareFixture(t, 2)
+	refusing := recordingProbe
+	refusing.Refusal = syscall.EIO
+	refusing.RefusingWorker = 1
+	require.NoError(t, memory.ProbePrepare("blackhole", refusing))
+	before := sharedState(memory)
+	generation := before.Published.Gen + 1
+	module := newBlackhole(t, memory, "hook-a")
+
+	err := updateModules(t, memory, module)
+
+	var refusal *cpconfig.PrepareError
+	require.ErrorAs(t, err, &refusal)
+	require.Equal(t, &cpconfig.PrepareError{
+		Gen:    generation,
+		Kind:   "module",
+		Type:   "blackhole",
+		Name:   "hook-a",
+		Worker: 1,
+		Errno:  syscall.EIO,
+	}, refusal)
+	require.ErrorIs(t, err, syscall.EIO)
+	require.ErrorIs(t, err, cpconfig.ErrPrecondition)
+	requireLeftAsFound(t, before, memory, module)
+	requireWorkersRunPublished(t, memory)
+
+	require.NoError(t, memory.ProbePrepare("blackhole", recordingProbe))
+	require.NoError(t, updateModules(t, memory, newBlackhole(t, memory, "hook-a")))
+	require.Equal(t, generation, memory.Instance().Cp.CpConfigGen.Get().Gen, "the next update publishes")
+	requireWorkersRunPublished(t, memory)
 }
 
 // Test_Prepare_ZeroSizeModuleNoBuffer verifies that a module declaring no
 // buffer size gets none: its context holds no buffer, and the pass leaves
 // the absolute one empty too.
 func Test_Prepare_ZeroSizeModuleNoBuffer(t *testing.T) {
-	memory := newPrepareFixture(t)
+	memory := newPrepareFixture(t, 1)
 
 	noBuffer := moduleContext(t, memory, "decap", "no-buffer")
 
@@ -165,8 +205,8 @@ func Test_Prepare_ZeroSizeModuleNoBuffer(t *testing.T) {
 // against a hooked context's: the hook's call shows where the helper sees
 // that context's buffer.
 func Test_Prepare_NullHandlerBufferWithoutCall(t *testing.T) {
-	memory := newPrepareFixture(t)
-	require.NoError(t, memory.ProbePrepare("decap", prepareBufferSize, false))
+	memory := newPrepareFixture(t, 1)
+	require.NoError(t, memory.ProbePrepare("decap", nativetest.PrepareProbe{PreparedSize: prepareBufferSize}))
 
 	installPrepareDevice(t, memory, "virt")
 

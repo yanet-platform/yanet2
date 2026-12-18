@@ -5,6 +5,9 @@
 // packet library target.
 #pragma once
 
+// The errno values the refusal of a commit hook carries.
+#include <errno.h>
+
 #include "common/lpm.h"
 #include "lib/classify/classifiers/line.h"
 #include "lib/classify/classifiers/net4.h"

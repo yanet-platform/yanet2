@@ -8,7 +8,7 @@ use core::{
 
 use yanet_sys::{
     bindings,
-    dp::{__private::new_module, Batch, CommitCx, Cx, Module, Verdict},
+    dp::{__private::new_module, Batch, CommitCx, Cx, Module, Refusal, Verdict},
 };
 
 /// A module with a prepared value of eight bytes.
@@ -21,8 +21,8 @@ impl Module for Exported {
     fn handle(_: &mut Cx<'_, Self>, batch: &mut Batch<'_>) {
         batch.dispatch(|_| Verdict::Pass);
     }
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> &'p u64 {
-        cx.config()
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<&'p u64, Refusal> {
+        Ok(cx.config())
     }
 }
 
@@ -39,7 +39,9 @@ impl Module for Longest {
     fn handle(_: &mut Cx<'_, Self>, batch: &mut Batch<'_>) {
         batch.dispatch(|_| Verdict::Pass);
     }
-    fn prepare(_: &CommitCx<'_, Self>) {}
+    fn prepare(_: &CommitCx<'_, Self>) -> Result<(), Refusal> {
+        Ok(())
+    }
 }
 
 unsafe extern "C" {

@@ -9,7 +9,9 @@ use core::{assert_matches, mem::offset_of};
 
 use yanet_sdk::{Open, Storage};
 use yanet_sdk_testing::BlockArena;
-use yanet_sys::dp::{__private::ClaimOverlap, Batch, Chunks, ChunksMut, CommitCx, Cx, Module, PerWorker, Verdict};
+use yanet_sys::dp::{
+    __private::CommitRefusal, Batch, Chunks, ChunksMut, CommitCx, Cx, Module, PerWorker, Refusal, Verdict,
+};
 
 use crate::common::{Ectx, numbered, write};
 
@@ -122,8 +124,8 @@ impl Module for Tally {
         });
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
-        cx.config().handle(cx)
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
+        Ok(cx.config().handle(cx))
     }
 }
 
@@ -238,8 +240,8 @@ impl Module for Carry {
         });
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
-        cx.config().handle(cx)
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
+        Ok(cx.config().handle(cx))
     }
 }
 
@@ -298,8 +300,8 @@ impl Module for Twice {
         batch.dispatch(|_| Verdict::Pass);
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
-        (cx.config().handle(cx), cx.config().handle(cx))
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
+        Ok((cx.config().handle(cx), cx.config().handle(cx)))
     }
 }
 
@@ -313,5 +315,5 @@ fn test_per_worker_chunks_handles_of_one_field_resolved_twice_are_refused() {
         })
     };
 
-    assert_matches!(committed.map(drop), Err(ClaimOverlap));
+    assert_matches!(committed.map(drop), Err(CommitRefusal::Overlap(..)));
 }

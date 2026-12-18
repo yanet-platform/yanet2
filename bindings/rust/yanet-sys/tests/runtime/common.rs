@@ -7,6 +7,7 @@
 use alloc::alloc::{alloc_zeroed, dealloc, handle_alloc_error};
 use core::{
     alloc::Layout,
+    ffi::c_int,
     marker::PhantomData,
     mem::{align_of, size_of, size_of_val},
     ptr::NonNull,
@@ -16,7 +17,7 @@ use yanet_sdk_testing::BlockArena;
 use yanet_sys::{
     bindings,
     dp::{
-        __private::{ClaimOverlap, module_hooks, object_hook, try_commit_module, try_commit_object},
+        __private::{CommitRefusal, module_hooks, object_hook, try_commit_module, try_commit_object},
         Module, ModuleConfig, Object,
     },
 };
@@ -42,16 +43,30 @@ pub unsafe fn write<T>(arena: &'static BlockArena, addr: usize, value: T) {
 /// The context and the configuration must lie in `arena`, laid out for `O`,
 /// the context's prepared buffer allocated when `O` has a prepared value.
 pub unsafe fn commit_object<O: Object>(arena: &'static BlockArena, object_ectx: usize, object: usize) {
-    if let Some(commit) = object_hook::<O>() {
-        let root = arena.root();
-        // SAFETY: the context lies in the arena, whose root it is, laid out
-        // for the type with its buffer (caller contract).
-        unsafe { commit(root.ptr(object_ectx), root.ptr(object)) };
-    }
+    // SAFETY: the caller's contract is the one of the hook's status.
+    let status = unsafe { object_hook_status::<O>(arena, object_ectx, object) };
+    assert_eq!(0, status, "the commit hook refuses the object context");
+}
+
+/// The status the commit hook of an object type returns over the object's
+/// context, as [`commit_object`] runs it: zero, or the negative errno of its
+/// refusal. Zero for a type that registers no hook.
+///
+/// # Safety
+///
+/// As for [`commit_object`].
+pub unsafe fn object_hook_status<O: Object>(arena: &'static BlockArena, object_ectx: usize, object: usize) -> c_int {
+    let Some(commit) = object_hook::<O>() else {
+        return 0;
+    };
+    let root = arena.root();
+    // SAFETY: the context lies in the arena, whose root it is, laid out for
+    // the type with its buffer (caller contract).
+    unsafe { commit(root.ptr(object_ectx), root.ptr(object)) }
 }
 
 /// Runs the commit an object type's hook runs over the object's context,
-/// returning its refusal of the prepared value instead of aborting.
+/// returning its refusal of the prepared value instead of the hook's status.
 ///
 /// # Safety
 ///
@@ -60,7 +75,7 @@ pub unsafe fn try_commit_object_of<O: Object>(
     arena: &'static BlockArena,
     object_ectx: usize,
     object: usize,
-) -> Result<(), ClaimOverlap> {
+) -> Result<(), CommitRefusal> {
     let root = arena.root();
     // SAFETY: as for the hook (caller contract).
     unsafe { try_commit_object::<O>(root.ptr(object_ectx), root.ptr(object)) }
@@ -189,6 +204,24 @@ impl<M: Module> Ectx<M> {
         config: &[u64],
         setup: impl FnOnce(&'static BlockArena, usize, &mut bindings::module_ectx),
     ) -> Self {
+        // SAFETY: the caller's contract is the one of the hook's status.
+        let (ectx, status) = unsafe { Self::hook_status(worker, config, setup) };
+        assert_eq!(0, status, "the commit hook refuses the context");
+        ectx
+    }
+
+    /// Context of a module laid out as [`Self::on_worker`] lays it out, and
+    /// the status the module's commit hook returns for it: zero, or the
+    /// negative errno of its refusal.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::on_worker`].
+    pub unsafe fn hook_status(
+        worker: u64,
+        config: &[u64],
+        setup: impl FnOnce(&'static BlockArena, usize, &mut bindings::module_ectx),
+    ) -> (Self, c_int) {
         // SAFETY: the caller's contract is the one of the layout.
         let ectx = unsafe { Self::lay_out(worker, config, setup) };
         let root = ectx.arena.root();
@@ -196,13 +229,13 @@ impl<M: Module> Ectx<M> {
         let commit = commit.expect("a module registers its commit hook");
         // SAFETY: the context lies in the arena, whose root it is, and its
         // configuration is a published one of the module (caller contract).
-        unsafe { commit(root.ptr(ectx.ectx), root.ptr(ectx.cp_module)) };
-        ectx
+        let status = unsafe { commit(root.ptr(ectx.ectx), root.ptr(ectx.cp_module)) };
+        (ectx, status)
     }
 
     /// Context of a module laid out as [`Self::on_worker`] lays it out, and
     /// committed by the commit the module's hook runs, which returns its
-    /// refusal of the prepared value instead of aborting.
+    /// refusal of the prepared value instead of the hook's status.
     ///
     /// # Safety
     ///
@@ -211,7 +244,7 @@ impl<M: Module> Ectx<M> {
         worker: u64,
         config: &[u64],
         setup: impl FnOnce(&'static BlockArena, usize, &mut bindings::module_ectx),
-    ) -> Result<Self, ClaimOverlap> {
+    ) -> Result<Self, CommitRefusal> {
         // SAFETY: the caller's contract is the one of the layout.
         let ectx = unsafe { Self::lay_out(worker, config, setup) };
         // SAFETY: as for the hook in `on_worker`.
@@ -222,9 +255,9 @@ impl<M: Module> Ectx<M> {
     /// Contexts of a module, one per worker of a generation of the given
     /// number, over one configuration in one arena, each committed by the
     /// commit the module's hook runs, which returns its refusal of a prepared
-    /// value instead of aborting. `setup` writes the configuration's body, at
-    /// the address it is given, and the blocks it points to, before the first
-    /// commit.
+    /// value instead of the hook's status. `setup` writes the configuration's
+    /// body, at the address it is given, and the blocks it points to,
+    /// before the first commit.
     ///
     /// # Safety
     ///
@@ -234,7 +267,7 @@ impl<M: Module> Ectx<M> {
         count: u64,
         config: &[u64],
         setup: impl FnOnce(&'static BlockArena, usize),
-    ) -> Result<Vec<Self>, ClaimOverlap> {
+    ) -> Result<Vec<Self>, CommitRefusal> {
         let arena = BlockArena::new();
         // SAFETY: the caller's contract is the one of the configuration.
         let cp_module = unsafe { lay_out_config::<M>(arena, config) };
@@ -339,12 +372,12 @@ impl<M: Module> Ectx<M> {
     }
 
     /// Runs the commit the module's hook runs over the context, returning its
-    /// refusal of the prepared value instead of aborting.
+    /// refusal of the prepared value instead of the hook's status.
     ///
     /// # Safety
     ///
     /// As for the hook in [`Self::on_worker`].
-    unsafe fn try_commit(&self) -> Result<(), ClaimOverlap> {
+    unsafe fn try_commit(&self) -> Result<(), CommitRefusal> {
         let root = self.arena.root();
         // SAFETY: the context lies in the arena, whose root it is, and its
         // configuration is a published one of the module (caller contract).
@@ -439,8 +472,8 @@ where
     M: Module,
 {
     /// Commits the context by the commit the module's hook runs, which
-    /// returns its refusal of the prepared value instead of aborting.
-    pub fn try_commit(self) -> Result<Ectx<M>, ClaimOverlap> {
+    /// returns its refusal of the prepared value instead of the hook's status.
+    pub fn try_commit(self) -> Result<Ectx<M>, CommitRefusal> {
         // SAFETY: the context copies a committed one of the same worker and
         // configuration. Nothing has changed the configuration's descriptors
         // and copied values since, only the worker values they lend.

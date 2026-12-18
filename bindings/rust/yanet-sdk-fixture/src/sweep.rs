@@ -1,7 +1,8 @@
 //! [`Sweep`], a module over a slice of linked [`State`] objects.
 
 use yanet_sdk::{
-    Batch, CommitCx, Counter, Cx, Module, ObjectLink, ObjectSlice, ObjectsMut, Open, ShmBox, ShmLayout, Verdict,
+    Batch, CommitCx, Counter, Cx, Module, ObjectLink, ObjectSlice, ObjectsMut, Open, Refusal, ShmBox, ShmLayout,
+    Verdict,
 };
 
 use crate::{State, StateView};
@@ -62,9 +63,9 @@ impl Module for Sweep {
         });
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> SweepViewPrepared<'p> {
-        SweepViewPrepared {
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<SweepViewPrepared<'p>, Refusal> {
+        Ok(SweepViewPrepared {
             states: ObjectSlice::new(&cx.config().states, cx),
-        }
+        })
     }
 }

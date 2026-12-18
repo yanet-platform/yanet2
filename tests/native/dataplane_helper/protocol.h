@@ -45,14 +45,17 @@ enum dataplane_helper_request_op {
 	dataplane_helper_op_quit,
 	// Create the harness of the configuration at the address.
 	dataplane_helper_op_start,
-	// Hand the generation at the address to the workers.
+	// Prepare the generation at the address and, once accepted, hand it
+	// to the workers. A refusal is the negative errno status.
 	dataplane_helper_op_deliver,
 	// Run the published generation's assignment pass again.
 	dataplane_helper_op_reassign,
 	// Set the time of the next rounds to the value, in nanoseconds.
 	dataplane_helper_op_time,
 	// Probe the prepare pass of the module type named at the address: a
-	// buffer as long as the value, recorded when the flags are nonzero.
+	// buffer as long as the value, recorded when the flags are nonzero,
+	// refused with the count as a positive errno, unless zero, in the
+	// contexts of the worker.
 	dataplane_helper_op_probe_prepare,
 	// Copy at most the count of recorded prepare calls to the address.
 	dataplane_helper_op_prepare_calls,

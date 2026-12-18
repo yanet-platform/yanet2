@@ -298,7 +298,9 @@ impl CounterLayout for Traffic {
 /// A module raises the level of its worker and lowers it:
 ///
 /// ```
-/// use yanet_sys::dp::{Batch, CommitCx, Counter, CounterRef, Cx, Gauge, Module, Verdict};
+/// use yanet_sys::dp::{
+///     Batch, CommitCx, Counter, CounterRef, Cx, Gauge, Module, Refusal, Verdict,
+/// };
 /// struct Mine;
 /// impl Module for Mine {
 ///     const NAME: &'static str = "mine";
@@ -315,8 +317,8 @@ impl CounterLayout for Traffic {
 ///             Verdict::Pass
 ///         });
 ///     }
-///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> CounterRef<'p, Gauge> {
-///         cx.config().resolve(cx)
+///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<CounterRef<'p, Gauge>, Refusal> {
+///         Ok(cx.config().resolve(cx))
 ///     }
 /// }
 /// ```
@@ -514,7 +516,7 @@ where
     /// without reading the values it lends.
     ///
     /// ```
-    /// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, PerWorker, Verdict, WorkerSlot};
+    /// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, PerWorker, Refusal, Verdict, WorkerSlot};
     /// struct Mine;
     /// impl Module for Mine {
     ///     const NAME: &'static str = "mine";
@@ -525,8 +527,8 @@ where
     ///         *seen += 1;
     ///         batch.dispatch(|_| Verdict::Pass);
     ///     }
-    ///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> WorkerSlot<'p, u64> {
-    ///         cx.config().handle(cx)
+    ///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<WorkerSlot<'p, u64>, Refusal> {
+    ///         Ok(cx.config().handle(cx))
     ///     }
     /// }
     /// ```
@@ -534,7 +536,9 @@ where
     /// A worker's chunks are a record of their own:
     ///
     /// ```
-    /// use yanet_sys::dp::{Batch, Chunks, CommitCx, Cx, Module, PerWorker, Verdict, WorkerChunks};
+    /// use yanet_sys::dp::{
+    ///     Batch, Chunks, CommitCx, Cx, Module, PerWorker, Refusal, Verdict, WorkerChunks,
+    /// };
     /// struct Mine;
     /// impl Module for Mine {
     ///     const NAME: &'static str = "mine";
@@ -553,8 +557,8 @@ where
     ///             Verdict::Pass
     ///         });
     ///     }
-    ///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> WorkerChunks<'p, u64> {
-    ///         cx.config().handle(cx)
+    ///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<WorkerChunks<'p, u64>, Refusal> {
+    ///         Ok(cx.config().handle(cx))
     ///     }
     /// }
     /// ```
@@ -639,7 +643,7 @@ where
 /// The handler opens the handle of its prepared value:
 ///
 /// ```
-/// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, PerWorker, Verdict, WorkerSlot};
+/// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, PerWorker, Refusal, Verdict, WorkerSlot};
 /// struct Mine;
 /// impl Module for Mine {
 ///     const NAME: &'static str = "mine";
@@ -652,8 +656,8 @@ where
 ///             Verdict::Pass
 ///         });
 ///     }
-///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> WorkerSlot<'p, u64> {
-///         cx.config().handle(cx)
+///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<WorkerSlot<'p, u64>, Refusal> {
+///         Ok(cx.config().handle(cx))
 ///     }
 /// }
 /// ```
@@ -677,8 +681,9 @@ where
 /// ```
 ///
 /// Two handles of one slot, which a prepare step makes by resolving one field
-/// twice or one object's field through two links, make the commit hook log it
-/// and panic inside its `extern "C"` frame, so the dataplane aborts.
+/// twice or one object's field through two links, refuse the generation with
+/// `EINVAL`, which the publisher reports with the module or object and the
+/// worker.
 ///
 /// The handle is `Send` for a `Send` value, as the prepared value travels from
 /// the assigner thread to its worker. It has no `Debug`: it holds only an
@@ -817,7 +822,7 @@ where
     /// opens.
     ///
     /// ```
-    /// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, PerWorker, Verdict, WorkerSlice};
+    /// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, PerWorker, Refusal, Verdict, WorkerSlice};
     /// struct Mine;
     /// impl Module for Mine {
     ///     const NAME: &'static str = "mine";
@@ -833,8 +838,8 @@ where
     ///             Verdict::Pass
     ///         });
     ///     }
-    ///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> WorkerSlice<'p, u64> {
-    ///         cx.config().handle(cx)
+    ///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<WorkerSlice<'p, u64>, Refusal> {
+    ///         Ok(cx.config().handle(cx))
     ///     }
     /// }
     /// ```

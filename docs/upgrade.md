@@ -3,6 +3,46 @@
 Manual steps required when upgrading an existing deployment. The packaging
 does not perform these automatically.
 
+## The dataplane can refuse a generation
+
+The module ABI version goes from 67 to 68 and `DP_CONFIG_READY_LAYOUT` goes
+from `0x0014` to `0x0015`. `struct cp_config` gains the `proposal` slot and
+`struct cp_config_gen` the `verdict` record. A publisher proposes each
+generation to the dataplane, which prepares it once on its assigner thread
+and accepts or refuses it before any worker sees it. A refused generation
+reaches no worker and leaves the published one active, with the refused
+generation's contexts released. Upgrade and restart the dataplane, control
+plane, and plugins together, stopping old processes and recreating shared
+memory before starting the new versions.
+
+The execution-context commit handler of a module or object type,
+`module_commit_ectx_handler` and `object_commit_ectx_handler`, now returns
+`int`: zero to accept, or a negative errno that refuses the generation. C
+modules add `return 0;` to their handler. A handler runs once per worker
+context of a generation and does not run again when the dataplane
+reassigns the same generation. The configuration commit handlers of
+modules and devices, `module_commit_handler` and `device_commit_handler`,
+stay infallible. They run in the commit pass of a proposed generation,
+before it is published, and run again for an item when the dataplane
+refused the generation that first carried it.
+
+A Rust `Module::prepare` or `Object::prepare` returns
+`Result<Self::Prepared<'p>, Refusal>`: wrap the prepared value in `Ok`, or
+return `Err(Refusal::new(errno))` to refuse the generation. A prepared value
+two of whose handles lend one block refuses the generation with `EINVAL`
+instead of aborting the dataplane.
+
+The C publisher returns an error naming the generation, the refusing module
+or object type with its name, the worker and the errno. The Go publisher
+returns a `*cpconfig.PrepareError` with the same fields, which wraps the
+errno and `cpconfig.ErrPrecondition`.
+
+`dp_config_commit_gen` is replaced by `dp_config_prepare_gen`, which returns
+zero or a negative errno, and by `dp_config_propose_gen` and
+`dp_config_deliver_gen`. A `cpconfig.Deliver` function of a harness returns
+an error, and `nativetest.Dataplane.ProbePrepare` takes a
+`nativetest.PrepareProbe` that can also refuse on a chosen worker.
+
 ## Rust SDK components store placement-free records
 
 The module ABI version goes from 66 to 67, so the dataplane, the control

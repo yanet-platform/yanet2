@@ -230,7 +230,7 @@ unsafe impl<T: CounterLayout> Open for CounterRef<'_, T> {
     /// The handler opens the handle of its prepared value:
     ///
     /// ```
-    /// use yanet_sys::dp::{Batch, CommitCx, Counter, CounterRef, Cx, Module, Verdict};
+    /// use yanet_sys::dp::{Batch, CommitCx, Counter, CounterRef, Cx, Module, Refusal, Verdict};
     /// struct Mine;
     /// impl Module for Mine {
     ///     const NAME: &'static str = "mine";
@@ -241,8 +241,8 @@ unsafe impl<T: CounterLayout> Open for CounterRef<'_, T> {
     ///         hits += 1;
     ///         batch.dispatch(|_| Verdict::Pass);
     ///     }
-    ///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> CounterRef<'p> {
-    ///         cx.config().resolve(cx)
+    ///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<CounterRef<'p>, Refusal> {
+    ///         Ok(cx.config().resolve(cx))
     ///     }
     /// }
     /// ```
@@ -553,7 +553,9 @@ where
     /// The handler picks a value of a counter of several by its index:
     ///
     /// ```
-    /// use yanet_sys::dp::{Batch, CommitCx, Counter, CounterRef, Cx, Module, Traffic, Verdict};
+    /// use yanet_sys::dp::{
+    ///     Batch, CommitCx, Counter, CounterRef, Cx, Module, Refusal, Traffic, Verdict,
+    /// };
     /// const SHORT: usize = 0;
     /// const LONG: usize = 1;
     /// struct Mine;
@@ -574,8 +576,8 @@ where
     ///             Verdict::Pass
     ///         });
     ///     }
-    ///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> CounterRef<'p, [Traffic; 2]> {
-    ///         cx.config().resolve(cx)
+    ///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<CounterRef<'p, [Traffic; 2]>, Refusal> {
+    ///         Ok(cx.config().resolve(cx))
     ///     }
     /// }
     /// ```
@@ -608,7 +610,7 @@ where
 ///
 /// ```
 /// use yanet_sys::dp::{
-///     Batch, CommitCx, Cx, Module, TaggedCounters, TaggedCountersRef, Traffic, Verdict,
+///     Batch, CommitCx, Cx, Module, Refusal, TaggedCounters, TaggedCountersRef, Traffic, Verdict,
 /// };
 /// struct Mine;
 /// impl Module for Mine {
@@ -623,8 +625,8 @@ where
 ///             Verdict::Pass
 ///         });
 ///     }
-///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> TaggedCountersRef<'p, Traffic> {
-///         cx.config().resolve(cx)
+///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<TaggedCountersRef<'p, Traffic>, Refusal> {
+///         Ok(cx.config().resolve(cx))
 ///     }
 /// }
 /// ```
@@ -1325,14 +1327,14 @@ impl<O: Object> ObjectLink<O> {
     /// reference is refused:
     ///
     /// ```compile_fail
-    /// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, Object, ObjectCommitCx, ObjectLink, Verdict};
+    /// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, Object, ObjectCommitCx, ObjectLink, Refusal, Verdict};
     /// struct Seed;
     /// impl Object for Seed {
     ///     const TYPE: &'static str = "seed";
     ///     type Config = u64;
     ///     type Prepared<'p> = &'p u64;
-    ///     fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> &'p u64 {
-    ///         cx.config()
+    ///     fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> Result<&'p u64, Refusal> {
+    ///         Ok(cx.config())
     ///     }
     /// }
     /// struct Mine;
@@ -1343,8 +1345,8 @@ impl<O: Object> ObjectLink<O> {
     ///     fn handle<'id>(_: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
     ///         batch.dispatch(|_| Verdict::Pass);
     ///     }
-    ///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> &'p &'p u64 {
-    ///         cx.config().prepared(cx)
+    ///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<&'p &'p u64, Refusal> {
+    ///         Ok(cx.config().prepared(cx))
     ///     }
     /// }
     /// ```
@@ -1352,14 +1354,16 @@ impl<O: Object> ObjectLink<O> {
     /// What the value holds, copied out, is kept:
     ///
     /// ```
-    /// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, Object, ObjectCommitCx, ObjectLink, Verdict};
+    /// use yanet_sys::dp::{
+    ///     Batch, CommitCx, Cx, Module, Object, ObjectCommitCx, ObjectLink, Refusal, Verdict,
+    /// };
     /// struct Seed;
     /// impl Object for Seed {
     ///     const TYPE: &'static str = "seed";
     ///     type Config = u64;
     ///     type Prepared<'p> = &'p u64;
-    ///     fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> &'p u64 {
-    ///         cx.config()
+    ///     fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> Result<&'p u64, Refusal> {
+    ///         Ok(cx.config())
     ///     }
     /// }
     /// struct Mine;
@@ -1370,8 +1374,8 @@ impl<O: Object> ObjectLink<O> {
     ///     fn handle<'id>(_: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
     ///         batch.dispatch(|_| Verdict::Pass);
     ///     }
-    ///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> &'p u64 {
-    ///         *cx.config().prepared(cx)
+    ///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<&'p u64, Refusal> {
+    ///         Ok(*cx.config().prepared(cx))
     ///     }
     /// }
     /// ```
@@ -1405,12 +1409,12 @@ impl<O: Object> ObjectLink<O> {
     /// value lends. A module's prepared value whose claims overlap, two
     /// handles of one object, through one link or two naming it, or a handle
     /// of a slot or region the object's value lends, is not committed: the
-    /// commit hook logs it and panics inside its `extern "C"` frame, so the
-    /// dataplane aborts. The handle claims every byte of a prepared value
-    /// that has any, so two handles of one object abort even when its value
-    /// lends no worker memory. A zero-sized prepared value lends no memory
-    /// and claims nothing, so any number of handles of an object without one
-    /// are accepted.
+    /// commit hook refuses the generation with `EINVAL`, which the publisher
+    /// reports with the module and the worker. The handle claims every byte
+    /// of a prepared value that has any, so two handles of one object refuse
+    /// even when its value lends no worker memory. A zero-sized prepared value
+    /// lends no memory and claims nothing, so any number of handles of an
+    /// object without one are accepted.
     ///
     /// The objects a slice of links names are opened by one
     /// [`ObjectSlice`](crate::dp::ObjectSlice) instead.
@@ -1419,11 +1423,11 @@ impl<O: Object> ObjectLink<O> {
     /// [`index`](Self::index), as the control plane links an object once per
     /// type and name. A module that keeps a handle per field keeps the second
     /// only when its index differs from the first's, in an optional field of
-    /// its view, or the commit aborts the dataplane:
+    /// its view, or the commit refuses the generation:
     ///
     /// ```
     /// use yanet_sdk::{
-    ///     Batch, CommitCx, Cx, Module, Object, ObjectCommitCx, ObjectLink, Open, PerWorker,
+    ///     Batch, CommitCx, Cx, Module, Object, ObjectCommitCx, ObjectLink, Open, PerWorker, Refusal,
     ///     ShmLayout, Verdict, WorkerSlot,
     /// };
     ///
@@ -1434,8 +1438,8 @@ impl<O: Object> ObjectLink<O> {
     ///     type Config = PerWorker<u64>;
     ///     type Prepared<'p> = WorkerSlot<'p, u64>;
     ///
-    ///     fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> Self::Prepared<'p> {
-    ///         cx.config().handle(cx)
+    ///     fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
+    ///         Ok(cx.config().handle(cx))
     ///     }
     /// }
     ///
@@ -1472,13 +1476,13 @@ impl<O: Object> ObjectLink<O> {
     ///         });
     ///     }
     ///
-    ///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> ViewPrepared<'p> {
+    ///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<ViewPrepared<'p>, Refusal> {
     ///         let config = cx.config();
     ///         let distinct = config.draining.index() != config.active.index();
-    ///         ViewPrepared {
+    ///         Ok(ViewPrepared {
     ///             active: config.active.handle(cx),
     ///             draining: distinct.then(|| config.draining.handle(cx)),
-    ///         }
+    ///         })
     ///     }
     /// }
     /// ```

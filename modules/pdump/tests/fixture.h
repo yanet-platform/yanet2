@@ -162,12 +162,13 @@ pdump_test_fixture_build(
 	struct pdump_test_fixture *fx
 );
 
-// Run the module's context commit handler for the fixture's worker again.
+// Run the module's context commit handler for the fixture's worker again,
+// returning its status.
 //
 // A test that changes the config's link calls this, as a new generation
 // would. The handler links the filter's native code when the config still
 // has some, and leaves the filter interpreted otherwise.
-void
+int
 pdump_test_fixture_commit(struct pdump_test_fixture *fx);
 
 // Run the module's commit handler for the fixture's config again, as a
