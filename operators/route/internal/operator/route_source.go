@@ -19,7 +19,8 @@ type routeSnapshot interface {
 // to build its FIB.
 type RouteSnapshot struct {
 	// RIBs maps each module config name to its route dump.
-	RIBs map[string]maptrie.MapTrie[netip.Prefix, netip.Addr, rib.RoutesList]
+	RIBs         map[string]maptrie.MapTrie[netip.Prefix, netip.Addr, rib.RoutesList]
+	BirdRemovals map[string]uint64
 	// Neighbours is the neighbour view used to resolve route nexthops.
 	Neighbours neigh.NexthopCacheView
 }
@@ -59,14 +60,15 @@ func (m *RouteSource) Build() RouteSnapshot {
 	// A change time is read before its dump, so a change in between lands
 	// in this build and still counts as a change afterwards.
 	built := make(map[string]time.Time, len(ribs))
+	removals := make(map[string]uint64, len(ribs))
 	dumps := make(map[string]maptrie.MapTrie[netip.Prefix, netip.Addr, rib.RoutesList], len(ribs))
 	for name, ribRef := range ribs {
 		built[name] = ribRef.Stats().ChangedAt
-		dumps[name] = ribRef.DumpRoutes()
+		dumps[name], removals[name] = ribRef.ForwardingSnapshot()
 	}
 	m.setBuilt(built)
 
-	return RouteSnapshot{RIBs: dumps, Neighbours: m.neighTable.View()}
+	return RouteSnapshot{RIBs: dumps, BirdRemovals: removals, Neighbours: m.neighTable.View()}
 }
 
 // Changed reports whether a RIB changed since the last build, reported or

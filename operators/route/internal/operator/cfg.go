@@ -119,7 +119,7 @@ func (m *MPLSConfig) Validate() error {
 // ReadinessConfig controls readiness and BIRD forwarding requirements.
 type ReadinessConfig struct {
 	// ExpectBird requires BIRD connectivity for RIB readiness and local BIRD
-	// forwarding in every present module before FIB or function publication.
+	// forwarding in every present module for a successful apply.
 	//
 	// Static routes cannot satisfy the BIRD forwarding requirement, but static
 	// neighbours may resolve BIRD nexthops. When false, static-only forwarding

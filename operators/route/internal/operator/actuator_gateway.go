@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
@@ -34,8 +35,16 @@ type GatewayActuator struct {
 	module           string
 	staticRoutes     map[netip.Prefix]map[neigh.Key]struct{}
 	expectBird       bool
+	applyMu          sync.Mutex
+	publishedBird    map[string]birdPublication
 	onFIBBuilt       func(module string, stats FIBBuildStats)
 	log              *zap.Logger
+}
+
+type birdPublication struct {
+	Removals      uint64
+	Paths         []birdPath
+	PendingStatic map[netip.Prefix]struct{}
 }
 
 // NewGatewayActuator dials the Gateway endpoint and returns a
@@ -105,6 +114,7 @@ func NewGatewayActuator(
 		module:           fn.Module.Unwrap(),
 		staticRoutes:     staticRoutes,
 		expectBird:       opts.ExpectBird,
+		publishedBird:    map[string]birdPublication{},
 		onFIBBuilt:       opts.OnFIBBuilt,
 		log:              log.With(zap.String("function", fn.Name.Unwrap())),
 	}, nil
@@ -118,13 +128,15 @@ func (m *GatewayActuator) Close() error {
 // Apply validates every local forwarding candidate before publishing any
 // forwarding table or the operator's network function.
 //
-// Empty desired or locally resolved state leaves installed forwarding intact.
-// When BIRD is expected, static routes cannot substitute for local BIRD paths.
+// An actual withdrawal or expiry can retire previously published BIRD paths
+// even when no alternative remains. Missing input alone cannot clear a table.
 // Rejections include missing configured static prefixes for diagnosis.
 // After preflight succeeds, every table and the function are attempted despite
 // RPC failures. Configured static-path resolution gates success after
 // publication.
 func (m *GatewayActuator) Apply(ctx context.Context, snapshot RouteSnapshot) error {
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
 	var err error
 	if snapshot.Neighbours.Len() == 0 {
 		err = errors.Join(err, fmt.Errorf("gateway %q module %q has an empty merged neighbour view", m.name, m.module))
@@ -133,7 +145,11 @@ func (m *GatewayActuator) Apply(ctx context.Context, snapshot RouteSnapshot) err
 		err = errors.Join(err, fmt.Errorf("gateway %q module %q has no RIBs", m.name, m.module))
 	}
 
-	fibs := make([]FIB, 0, len(snapshot.RIBs))
+	type candidate struct {
+		FIB      FIB
+		Withdraw bool
+	}
+	candidates := make([]candidate, 0, len(snapshot.RIBs))
 	for _, name := range slices.Sorted(maps.Keys(snapshot.RIBs)) {
 		if name == "" {
 			err = errors.Join(err, fmt.Errorf("gateway %q FIB is missing module config name", m.name))
@@ -143,35 +159,109 @@ func (m *GatewayActuator) Apply(ctx context.Context, snapshot RouteSnapshot) err
 		fib, stats := BuildFIB(snapshot.RIBs[name], snapshot.Neighbours, m.devices)
 		fib.Name = name
 		m.onFIBBuilt(name, stats)
+		withdraw := len(fib.BirdPaths) == 0 && m.lostBirdPaths(fib, snapshot)
+		protected := len(m.publishedBird[name].Paths) != 0
+		var rejection error
 		switch {
 		case stats.TotalRoutes == 0:
-			err = errors.Join(err, fmt.Errorf("gateway %q module %q has no route records", m.name, name))
+			rejection = fmt.Errorf("gateway %q module %q has no route records", m.name, name)
 		case len(fib.Entries) == 0:
-			err = errors.Join(err, fmt.Errorf(
+			rejection = fmt.Errorf(
 				"gateway %q module %q has an empty local FIB: %d routes, %d unresolved nexthops, %d device-excluded routes, %d ambiguous nexthops",
 				m.name, name, stats.TotalRoutes, stats.NeighbourNotFound, stats.DeviceExcludedRoutes, stats.NeighbourAmbiguous,
-			))
+			)
 		case m.expectBird && stats.BirdRoutes == 0:
-			err = errors.Join(err, fmt.Errorf("gateway %q module %q has no BIRD route records", m.name, name))
-		case m.expectBird && stats.LocalBirdRoutes == 0:
-			err = errors.Join(err, fmt.Errorf(
+			rejection = fmt.Errorf("gateway %q module %q has no BIRD route records", m.name, name)
+		case stats.LocalBirdRoutes == 0 && (m.expectBird || protected && !withdraw):
+			rejection = fmt.Errorf(
 				"gateway %q module %q has no local BIRD forwarding: %d BIRD route records",
 				m.name, name, stats.BirdRoutes,
-			))
+			)
 		}
-		fibs = append(fibs, fib)
-	}
-	if err != nil {
-		return errors.Join(err, m.validateStaticRoutes(snapshot))
+		if rejection != nil {
+			err = errors.Join(err, rejection)
+		}
+		candidates = append(candidates, candidate{
+			FIB:      fib,
+			Withdraw: withdraw,
+		})
 	}
 
-	for _, fib := range fibs {
+	// A rejected update can only retire stale paths. Each failed withdrawal
+	// stays retryable even if a sibling module has already been cleared.
+	rejected := err != nil
+	for _, current := range candidates {
+		if rejected && !current.Withdraw {
+			continue
+		}
+		fib := current.FIB
 		if e := m.pushFIB(ctx, fib); e != nil {
 			err = errors.Join(err, fmt.Errorf("failed to push FIB to gateway %q: %w", m.name, e))
+			continue
+		}
+		if len(fib.BirdPaths) != 0 {
+			m.publishedBird[fib.Name] = birdPublication{Removals: snapshot.BirdRemovals[fib.Name], Paths: fib.BirdPaths}
+			continue
+		}
+		previous, tracked := m.publishedBird[fib.Name]
+		if !tracked {
+			continue
+		}
+		if previous.PendingStatic != nil {
+			maps.DeleteFunc(fib.PendingStatic, func(prefix netip.Prefix, _ struct{}) bool {
+				_, pending := previous.PendingStatic[prefix]
+				return !pending
+			})
+		}
+		if len(fib.PendingStatic) == 0 {
+			delete(m.publishedBird, fib.Name)
+		} else {
+			m.publishedBird[fib.Name] = birdPublication{PendingStatic: fib.PendingStatic}
 		}
 	}
 
-	return errors.Join(err, m.applyFunction(ctx), m.validateStaticRoutes(snapshot))
+	if !rejected {
+		err = errors.Join(err, m.applyFunction(ctx))
+	}
+	return errors.Join(err, m.validateStaticRoutes(snapshot))
+}
+
+// An unrelated withdrawal must not turn a neighbour outage into a flush.
+// A reannouncement retains its identity even when its new next hop is down.
+func (m *GatewayActuator) lostBirdPaths(fib FIB, snapshot RouteSnapshot) bool {
+	previous, ok := m.publishedBird[fib.Name]
+	if !ok {
+		return false
+	}
+	if previous.PendingStatic != nil {
+		for _, prefix := range fib.ResolvedStatic {
+			if _, pending := previous.PendingStatic[prefix]; pending {
+				return true
+			}
+		}
+		return false
+	}
+	if snapshot.BirdRemovals[fib.Name] <= previous.Removals {
+		return false
+	}
+	published := make(map[birdPath]struct{}, len(previous.Paths))
+	for _, path := range previous.Paths {
+		published[path] = struct{}{}
+	}
+	for _, prefixes := range snapshot.RIBs[fib.Name] {
+		for prefix, list := range prefixes {
+			for _, route := range list.Routes {
+				if route.SourceID != rib.RouteSourceBird {
+					continue
+				}
+				path := birdPath{prefix, route.Peer, route.GlobalID}
+				if _, confirmed := published[path]; confirmed {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }
 
 // validateStaticRoutes keeps configured requirements independent of runtime

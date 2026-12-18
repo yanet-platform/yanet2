@@ -267,7 +267,7 @@ func WithGatewayActuatorStaticRoutes(routes []StaticRouteConfig) GatewayActuator
 	}
 }
 
-// WithGatewayActuatorExpectBird controls whether publication requires BIRD
+// WithGatewayActuatorExpectBird controls whether a successful apply requires BIRD
 // routes and local BIRD forwarding in every present module.
 //
 // Omission defaults to false for directly constructed actuators. The full

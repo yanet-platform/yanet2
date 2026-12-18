@@ -386,6 +386,10 @@ func (m *RouteService) UpdateFIB(
 	// success.
 	var publishErr error
 	err := m.configs.Update(name, func(current *configEntry, ok bool) (*configEntry, error) {
+		// A newer withdrawal may have published while this request waited.
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		published, err := m.backend.Published(name)
 		if err != nil && !errors.Is(err, cpconfig.ErrNotFound) {
 			return nil, fmt.Errorf("failed to read the published config %q: %w", name, err)
@@ -500,6 +504,9 @@ func (m *RouteService) UpdateFIB(
 		err = publishErr
 	}
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, status.FromContextError(err).Err()
+		}
 		// A table the build refuses is the request's fault.
 		return nil, crud.PublishError(name, err, routeshm.ErrInvalidTable, ErrTooManyNexthops)
 	}

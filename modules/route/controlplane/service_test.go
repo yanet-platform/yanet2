@@ -1,6 +1,7 @@
 package route_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -65,6 +66,7 @@ func (m *fakeModuleHandle) Free() error {
 
 // fakeFIBHandle is an in-memory implementation of route.FIBHandle.
 type fakeFIBHandle struct {
+	cancelOnFree        context.CancelFunc
 	backend             *fakeBackend
 	name                string
 	routeCount          uint64
@@ -118,6 +120,9 @@ func (m *fakeFIBHandle) Free() error {
 	if m.freeRefusals > 0 {
 		m.freeRefusals--
 		return cpconfig.ErrStillReferenced
+	}
+	if m.cancelOnFree != nil {
+		m.cancelOnFree()
 	}
 	m.freed = true
 	m.freeCount++
@@ -829,6 +834,29 @@ func testFIBEntry(t *testing.T, prefix string, nexthops ...*routepb.FIBNexthop) 
 	require.NoError(t, err)
 
 	return &routepb.FIBEntry{Range: ipRange, Nexthops: nexthops}
+}
+
+func Test_RouteService_UpdateFIB_CanceledRequestCannotReplaceWithdrawal(t *testing.T) {
+	backend := newFakeBackend()
+	service := route.NewRouteService(backend)
+	request := &routepb.UpdateFIBRequest{
+		ModuleName: "cfg",
+		Entries:    []*routepb.FIBEntry{testFIBEntry(t, "10.0.0.0/32", testNexthop("eth1", ""))},
+	}
+	_, err := service.UpdateFIB(t.Context(), request)
+	require.NoError(t, err)
+	first := backend.lastFIBHandle["cfg"]
+	first.freeRefusals = 1
+	_, err = service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{ModuleName: "cfg"})
+	require.NoError(t, err)
+
+	// Deferred reclamation runs under the publication lock before the next build.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	first.cancelOnFree = cancel
+	_, err = service.UpdateFIB(ctx, request)
+	require.Equal(t, codes.Canceled, status.Code(err))
+	require.Len(t, backend.newFIBCalls, 2)
 }
 
 // TestUpdateFIBMaterializesEmptyCounter verifies that a nexthop which leaves

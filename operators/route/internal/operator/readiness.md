@@ -57,8 +57,8 @@ publication, not just readiness reporting. The programmatic `DefaultConfig()`
 and YAML loading default it to `true` when omitted; the shipped example
 explicitly sets `false`. Static-only deployments must set it to `false`.
 
-Rejection performs no FIB or function writes, retaining the last successfully
-installed forwarding and function without rollback. Before a successful whole
+Rejection retains the function and normally retains forwarding, except for
+confirmed BIRD removals described below. Before a successful whole
 apply the FIB scope remains `STATE_NOT_READY`; after success, repeated failures
 keep it `STATE_DEGRADED`, always with `APPLY_FAILED`. Gateways validate their
 local candidates independently, so a gateway with no eligible paths does not
@@ -97,16 +97,30 @@ fallback publication that passes preflight.
 These rejection rules affect only the per-gateway FIB scopes. The independent
 `rib`, `neighbours`, and `bird-session` observation semantics are unchanged.
 
-An intentional total withdrawal has the same rejection behavior as an accidental
-empty snapshot: installed forwarding and the function are retained indefinitely
-while desired input remains invalid. Desired-state mutation RPCs can succeed
-because they accept route/neighbour changes; success does not mean that the
-resulting empty state was installed. Rejected applies keep retrying with backoff
-and reporting `APPLY_FAILED`; they do not time out into a forwarding removal.
-Intentional traffic draining or removal must use the owning pipeline/function
-control plane, not an empty desired route or neighbour snapshot. The independent
-`rib` scope continues to reflect current RIB content, and `neighbours` continues
-to reflect discovery or accepted external observations, not retained forwarding.
+After a gateway publishes a local BIRD path, an explicit BIRD withdrawal or
+session cleanup after `rib_ttl` can remove the last such path. The operator
+then replaces that module's FIB with the remaining eligible routes, even if
+the result is empty. A surviving default route can now carry traffic for the
+withdrawn prefix. No blackhole is inserted. Failed writes retry independently.
+With `expect_bird` enabled the gateway stays degraded until BIRD forwarding
+recovers. The function is not rewritten during a rejected apply.
+
+An empty neighbour snapshot cannot veto a confirmed withdrawal. Loss of a neighbour
+alone, an unknown withdrawal, startup with an empty RIB, or a disconnect
+before expiry cannot authorize a clear. Every previously published BIRD
+identity (prefix, peer and GlobalID) must have left the RIB. A changed
+next hop or interface alone does not count as a withdrawal, even if the
+path now resolves on an excluded device. This protection also applies
+when `expect_bird` is false and static routes remain available.
+
+The operator remembers only acknowledged `UpdateFIB` writes per gateway
+and module, in memory. An RPC error leaves the previous record intact.
+If the first write succeeds but its reply is lost, a withdrawal before
+a successful retry can leave stale forwarding installed. This avoids
+clearing a pre-existing table on the strength of a failed attempt.
+
+Static prefixes unavailable at withdrawal can publish when they resolve,
+even while the gateway remains degraded.
 
 This condition establishes local neighbour-cache resolution only. It adds no
 active probes, stricter MAC or neighbour-state validation, peer-liveness checks,

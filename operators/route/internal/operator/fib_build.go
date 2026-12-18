@@ -23,7 +23,16 @@ type FIB struct {
 	// Name is the module config name this FIB belongs to.
 	Name string
 	// Entries is the list of FIB entries.
-	Entries []FIBEntry
+	Entries        []FIBEntry
+	BirdPaths      []birdPath
+	ResolvedStatic []netip.Prefix
+	PendingStatic  map[netip.Prefix]struct{}
+}
+
+type birdPath struct {
+	Prefix   netip.Prefix
+	Peer     netip.Addr
+	GlobalID uint32
 }
 
 // FIBBuildStats summarises route eligibility and forwarding in one build pass.
@@ -67,6 +76,9 @@ func BuildFIB(
 	resolver := neigh.NewResolver(neighbours)
 
 	entries := make([]FIBEntry, 0)
+	var birdPaths []birdPath
+	var resolvedStatic []netip.Prefix
+	var pendingStatic map[netip.Prefix]struct{}
 
 	// The wire applies entries in list order, each overwriting the addresses
 	// it covers, so emitting least-specific first reproduces longest-prefix-match.
@@ -81,9 +93,12 @@ func BuildFIB(
 			stats.TotalRoutes += len(routesList.Routes)
 
 			local := make([]rib.Route, 0, len(routesList.Routes))
+			hasStatic, localStatic := false, false
 			for _, r := range routesList.Routes {
 				if r.SourceID == rib.RouteSourceBird {
 					stats.BirdRoutes++
+				} else if r.SourceID == rib.RouteSourceStatic {
+					hasStatic = true
 				}
 				entry, ok, ambiguous := resolver.Resolve(r.NextHop, r.Ifindex)
 				if ambiguous {
@@ -101,10 +116,20 @@ func BuildFIB(
 
 				if r.SourceID == rib.RouteSourceBird {
 					stats.LocalBirdRoutes++
+				} else if r.SourceID == rib.RouteSourceStatic {
+					localStatic = true
 				}
 				local = append(local, r)
 			}
 
+			if localStatic {
+				resolvedStatic = append(resolvedStatic, prefix)
+			} else if hasStatic {
+				if pendingStatic == nil {
+					pendingStatic = map[netip.Prefix]struct{}{}
+				}
+				pendingStatic[prefix] = struct{}{}
+			}
 			if len(local) == 0 {
 				continue
 			}
@@ -115,6 +140,9 @@ func BuildFIB(
 
 			nexthops := make([]neigh.HardwareRoute, 0, len(bestRoutes))
 			for _, r := range bestRoutes {
+				if r.SourceID == rib.RouteSourceBird {
+					birdPaths = append(birdPaths, birdPath{prefix, r.Peer, r.GlobalID})
+				}
 				entry, _, _ := resolver.Resolve(r.NextHop, r.Ifindex)
 				nexthops = append(nexthops, entry.HardwareRoute)
 			}
@@ -131,5 +159,5 @@ func BuildFIB(
 		}
 	}
 
-	return FIB{Entries: entries}, stats
+	return FIB{Entries: entries, BirdPaths: birdPaths, ResolvedStatic: resolvedStatic, PendingStatic: pendingStatic}, stats
 }

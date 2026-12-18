@@ -13,9 +13,10 @@ import (
 )
 
 type RIB struct {
-	mu     sync.RWMutex
-	routes maptrie.MapTrie[netip.Prefix, netip.Addr, RoutesList]
-	stats  *RIBStats
+	mu           sync.RWMutex
+	routes       maptrie.MapTrie[netip.Prefix, netip.Addr, RoutesList]
+	stats        *RIBStats
+	birdRemovals uint64
 	// sessionID is the id of the active BIRD import stream: the greatest id
 	// NewSession has handed out, or zero before the first stream.
 	sessionID atomic.Uint64
@@ -133,6 +134,9 @@ func (m *RIB) RemoveUnicastRoute(prefix netip.Prefix, nexthopAddr netip.Addr, so
 	)
 
 	if found > 0 {
+		if sourceID == RouteSourceBird {
+			m.birdRemovals += uint64(found)
+		}
 		m.stats.OnRouteRemoved(found)
 		m.stats.OnChanged()
 		m.log.Info("RIB: removed unicast route",
@@ -153,6 +157,13 @@ func (m *RIB) RemoveUnicastRoute(prefix netip.Prefix, nexthopAddr netip.Addr, so
 }
 
 func (m *RIB) DumpRoutes() maptrie.MapTrie[netip.Prefix, netip.Addr, RoutesList] {
+	dump, _ := m.ForwardingSnapshot()
+	return dump
+}
+
+// ForwardingSnapshot pairs a route dump with its cumulative BIRD removal count.
+// Reading both under one lock keeps a later withdrawal out of this build.
+func (m *RIB) ForwardingSnapshot() (maptrie.MapTrie[netip.Prefix, netip.Addr, RoutesList], uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	// Since `RoutesList` is passed by value, there's no need to create a
@@ -168,7 +179,7 @@ func (m *RIB) DumpRoutes() maptrie.MapTrie[netip.Prefix, netip.Addr, RoutesList]
 		}
 	}
 
-	return dump
+	return dump, m.birdRemovals
 }
 
 func (m *RIB) LongestMatch(addr netip.Addr) (netip.Prefix, RoutesList, bool) {
@@ -219,6 +230,9 @@ func (m *RIB) update(sessionID uint64, routes ...Route) {
 				route.Prefix,
 				func(rl RoutesList) (RoutesList, bool) {
 					if rl.Remove(route) {
+						if route.SourceID == RouteSourceBird {
+							m.birdRemovals++
+						}
 						m.stats.OnRouteRemoved(1)
 					}
 					isEmpty := len(rl.Routes) == 0
@@ -342,6 +356,7 @@ func (m *RIB) CleanupTask(sessionID uint64, quit chan bool, ttl time.Duration) {
 			}
 
 			removedCount += stale
+			m.birdRemovals += uint64(stale)
 			m.stats.OnRouteRemoved(stale)
 
 			if stale == len(rl.Routes) {

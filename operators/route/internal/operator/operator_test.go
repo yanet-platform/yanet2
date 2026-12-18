@@ -91,6 +91,7 @@ type fakeGateway struct {
 	fibs            []*routepb.UpdateFIBRequest
 	functions       map[string]*ynpb.Function
 	fibError        error
+	failFIBModule   string
 	functionError   error
 	functionUpdates int
 	mplsTables      []*routemplspb.CreateConfigRequest
@@ -159,6 +160,9 @@ func (m *fakeGateway) recordFIB(request *routepb.UpdateFIBRequest) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.fibs = append(m.fibs, proto.Clone(request).(*routepb.UpdateFIBRequest))
+	if m.failFIBModule != "" && request.ModuleName != m.failFIBModule {
+		return nil
+	}
 	return m.fibError
 }
 
@@ -977,6 +981,123 @@ func Test_Operator_MPLS_LoopApartFromL3(t *testing.T) {
 		_, err = feed.CloseAndRecv()
 		require.NoError(t, err)
 	})
+}
+
+func Test_Operator_DeleteRouteClearsLastBirdPath(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		network := memnet.NewNetwork()
+		gateway, endpoint := startMemoryGateway(t, network, "gw0")
+		config := op.DefaultConfig()
+		config.NetlinkMonitor.Disabled = true
+		config.Gateways = []operator.GatewayConfig{endpoint}
+		config.Static.Neighbours = []op.StaticNeighbourConfig{{
+			NextHop: "192.0.2.1", Device: "eth0",
+			LinkAddr: "02:00:00:00:00:01", HardwareAddr: "02:00:00:00:01:01",
+		}}
+		client := operatorpb.NewRouteServiceClient(runMemoryOperator(t, network, config))
+		prefix, err := commonpb.NewIPPrefixFromPrefix(netip.MustParsePrefix("10.0.0.0/24"))
+		require.NoError(t, err)
+		nexthops := []*commonpb.IPAddress{commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1"))}
+		_, err = client.InsertRoute(requestContext(t), &operatorpb.InsertRouteRequest{
+			Name: "route0", Prefix: prefix, NexthopAddrs: nexthops,
+			SourceId: operatorpb.RouteSourceID_ROUTE_SOURCE_ID_BIRD, DoFlush: true,
+		}, grpc.WaitForReady(true))
+		require.NoError(t, err)
+		settle()
+		require.Len(t, gateway.lastFIBRequest().GetEntries(), 1)
+
+		_, err = client.DeleteRoute(requestContext(t), &operatorpb.DeleteRouteRequest{
+			Name: "route0", Prefix: prefix, NexthopAddrs: nexthops,
+			SourceId: operatorpb.RouteSourceID_ROUTE_SOURCE_ID_BIRD, DoFlush: true,
+		})
+		require.NoError(t, err)
+		settle()
+		last := gateway.lastFIBRequest()
+		require.NotNil(t, last)
+		require.Empty(t, last.Entries)
+	})
+}
+
+// Test_Operator_LastBirdPath verifies that expiry respects the grace period
+// and a withdrawal publishes only the remaining static paths.
+func Test_Operator_LastBirdPath(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		expire   bool
+		fallback bool
+	}{
+		{name: "withdrawal clears the FIB"},
+		{name: "withdrawal preserves static forwarding", fallback: true},
+		{name: "session expiry clears the FIB", expire: true},
+		{name: "session expiry preserves static forwarding", expire: true, fallback: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				network := memnet.NewNetwork()
+				gateway, endpoint := startMemoryGateway(t, network, "gw0")
+				config := op.DefaultConfig()
+				config.NetlinkMonitor.Disabled = true
+				config.Readiness.ExpectBird = true
+				config.Gateways = []operator.GatewayConfig{endpoint}
+				config.RIBTTL = 10 * time.Second
+				config.Reconcile.Interval = xcfg.MustNonZero(time.Second)
+				config.Static.Neighbours = []op.StaticNeighbourConfig{{
+					NextHop: "fe80::2", Ifindex: 101, Device: "vx1",
+					LinkAddr: "02:00:00:00:00:01", HardwareAddr: "02:00:00:00:01:01",
+				}}
+				if tc.fallback {
+					config.Static.Routes = []op.StaticRouteConfig{staticPath("::/0", "fe80::2")}
+				}
+				connection := runMemoryOperator(t, network, config)
+				feed, err := operatorpb.NewRouteServiceClient(connection).FeedRIB(t.Context())
+				require.NoError(t, err)
+				prefix, err := commonpb.NewIPPrefixFromPrefix(netip.MustParsePrefix("fd98::/64"))
+				require.NoError(t, err)
+				route := &operatorpb.Route{
+					Prefix: prefix, Ifindex: 101,
+					NextHop: commonpb.NewIPAddressFromAddr(netip.MustParseAddr("fe80::2")),
+					Peer:    commonpb.NewIPAddressFromAddr(netip.MustParseAddr("fe80::2")),
+					Source:  operatorpb.RouteSourceID_ROUTE_SOURCE_ID_BIRD,
+				}
+				require.NoError(t, feed.Send(&operatorpb.Update{Name: "route0", Route: route}))
+				require.NoError(t, feed.Send(&operatorpb.Update{Name: "route0"}))
+				time.Sleep(2 * time.Second)
+				settle()
+				expected := 0
+				if tc.fallback {
+					expected = 1
+				}
+				require.Len(t, gateway.lastFIBRequest().GetEntries(), expected+1)
+				if tc.expire {
+					_, err = feed.CloseAndRecv()
+					require.NoError(t, err)
+					time.Sleep(config.RIBTTL - time.Second)
+					synctest.Wait()
+					require.Len(t, gateway.lastFIBRequest().GetEntries(), expected+1)
+					time.Sleep(3 * time.Second)
+				} else {
+					require.NoError(t, feed.Send(&operatorpb.Update{Name: "route0", Route: route, IsDelete: true}))
+					require.NoError(t, feed.Send(&operatorpb.Update{Name: "route0"}))
+				}
+				settle()
+				last := gateway.lastFIBRequest()
+				require.NotNil(t, last)
+				require.Len(t, last.Entries, expected)
+				if tc.fallback {
+					start, end, err := last.Entries[0].Range.ToRange()
+					require.NoError(t, err)
+					require.Equal(t, netip.IPv6Unspecified(), start)
+					require.Equal(t, netip.MustParseAddr("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"), end)
+				}
+				response, err := operatorpb.NewReadinessServiceClient(connection).Ready(requestContext(t), &readinesspb.ReadyRequest{
+					Scopes: []string{"fib:gw0:route0"},
+				})
+				require.NoError(t, err)
+				require.Len(t, response.Scopes, 1)
+				require.Equal(t, readinesspb.State_STATE_DEGRADED, response.Scopes[0].State)
+			})
+		})
+	}
 }
 
 // Test_Operator_MPLS_LastRouteWithdrawnKeepsTable verifies that withdrawing

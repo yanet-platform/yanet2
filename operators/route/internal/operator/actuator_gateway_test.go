@@ -245,6 +245,287 @@ func Test_GatewayActuator_PreflightGatesWholeUpdate(t *testing.T) {
 	}
 }
 
+// Test_GatewayActuator_LastLocalBirdPath verifies that a neighbour outage
+// cannot authorize a withdrawal and a failed clear remains retryable.
+func Test_GatewayActuator_LastLocalBirdPath(t *testing.T) {
+	gateway, endpoint := startFakeGateway(t)
+	actuator, err := op.NewGatewayActuator(
+		operator.GatewayConfig{Name: "gw0", Endpoint: xcfg.MustNonEmptyString(endpoint)},
+		op.WithGatewayActuatorFunction(op.DefaultConfig().Function),
+		op.WithGatewayActuatorDevices([]string{"eth0"}),
+		op.WithGatewayActuatorExpectBird(true),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, actuator.Close()) })
+	local := ribPath("10.0.0.0/24", "192.0.2.1", rib.RouteSourceBird)
+	local.Peer = netip.MustParseAddr("fe80::2")
+	local.GlobalID = 8
+	remote := ribPath("10.1.0.0/24", "192.0.2.2", rib.RouteSourceBird)
+	sibling := local
+	sibling.GlobalID = 9
+	sibling.NextHop = remote.NextHop
+	initial := routeSnapshot([]rib.Route{local, sibling, remote}, map[string]string{"192.0.2.1": "eth0", "192.0.2.2": "eth1"})
+	require.NoError(t, actuator.Apply(requestContext(t), initial))
+
+	outage := routeSnapshot([]rib.Route{local, remote}, map[string]string{"192.0.2.2": "eth1"})
+	outage.BirdRemovals = map[string]uint64{"route0": 1}
+	require.Error(t, actuator.Apply(requestContext(t), outage))
+	reannounced := local
+	reannounced.NextHop = netip.MustParseAddr("192.0.2.3")
+	replacement := routeSnapshot([]rib.Route{reannounced, remote}, map[string]string{"192.0.2.2": "eth1"})
+	replacement.BirdRemovals = outage.BirdRemovals
+	require.Error(t, actuator.Apply(requestContext(t), replacement))
+	remaining := routeSnapshot([]rib.Route{sibling, remote}, map[string]string{"192.0.2.2": "eth1"})
+	require.Error(t, actuator.Apply(requestContext(t), remaining))
+	writes, _ := gateway.receivedWrites()
+	require.Len(t, writes, 1)
+
+	remaining.BirdRemovals = map[string]uint64{"route0": 2}
+	gateway.failWrites(status.Error(codes.Unavailable, "gateway offline"), nil)
+	require.ErrorContains(t, actuator.Apply(requestContext(t), remaining), "gateway offline")
+	gateway.failWrites(nil, nil)
+	require.Error(t, actuator.Apply(requestContext(t), remaining))
+	writes, _ = gateway.receivedWrites()
+	require.Len(t, writes, 3)
+	require.Empty(t, writes[2].Entries)
+	require.Error(t, actuator.Apply(requestContext(t), remaining))
+	writes, _ = gateway.receivedWrites()
+	require.Len(t, writes, 3)
+	initial.BirdRemovals = remaining.BirdRemovals
+	require.NoError(t, actuator.Apply(requestContext(t), initial))
+	requireFIB(t, gateway.lastFIBRequest(), "route0", resolvedPath("10.0.0.0/24", "192.0.2.1", "eth0"))
+
+	initial.Neighbours = neigh.NexthopCacheView{}
+	require.Error(t, actuator.Apply(requestContext(t), initial))
+	writes, _ = gateway.receivedWrites()
+	require.Len(t, writes, 4)
+
+	ecmp := routeSnapshot([]rib.Route{local, sibling, remote}, map[string]string{"192.0.2.1": "eth0", "192.0.2.2": "eth0"})
+	ecmp.BirdRemovals = remaining.BirdRemovals
+	require.NoError(t, actuator.Apply(requestContext(t), ecmp))
+	requireFIB(t, gateway.lastFIBRequest(), "route0", map[string][]neigh.HardwareRoute{
+		"10.0.0.0/24": {testHardwareRoute("192.0.2.1", "eth0"), testHardwareRoute("192.0.2.2", "eth0")},
+		"10.1.0.0/24": {testHardwareRoute("192.0.2.2", "eth0")},
+	})
+	survivor := routeSnapshot([]rib.Route{sibling}, nil)
+	survivor.BirdRemovals = map[string]uint64{"route0": 4}
+	require.Error(t, actuator.Apply(requestContext(t), survivor))
+	survivor.Neighbours = routeSnapshot(nil, map[string]string{"192.0.2.2": "eth1"}).Neighbours
+	require.Error(t, actuator.Apply(requestContext(t), survivor))
+	writes, _ = gateway.receivedWrites()
+	require.Len(t, writes, 5)
+	empty := routeSnapshot(nil, nil)
+	empty.BirdRemovals = map[string]uint64{"route0": 5}
+	require.Error(t, actuator.Apply(requestContext(t), empty))
+	writes, _ = gateway.receivedWrites()
+	require.Len(t, writes, 6)
+	require.Empty(t, writes[5].Entries)
+
+	pair := []rib.Route{local, remote}
+	before := routeSnapshot(pair, map[string]string{"192.0.2.1": "eth0", "192.0.2.2": "eth1"})
+	before.BirdRemovals = empty.BirdRemovals
+	require.NoError(t, actuator.Apply(requestContext(t), before))
+	requireFIB(t, gateway.lastFIBRequest(), "route0", resolvedPath("10.0.0.0/24", "192.0.2.1", "eth0"))
+	after := routeSnapshot(pair, map[string]string{"192.0.2.1": "eth1", "192.0.2.2": "eth0"})
+	after.BirdRemovals = empty.BirdRemovals
+	require.NoError(t, actuator.Apply(requestContext(t), after))
+	requireFIB(t, gateway.lastFIBRequest(), "route0", resolvedPath("10.1.0.0/24", "192.0.2.2", "eth0"))
+	excluded := routeSnapshot([]rib.Route{local}, map[string]string{"192.0.2.1": "eth1"})
+	excluded.BirdRemovals = map[string]uint64{"route0": 6}
+	require.Error(t, actuator.Apply(requestContext(t), excluded))
+	require.Empty(t, gateway.lastFIBRequest().Entries)
+}
+
+func Test_GatewayActuator_StaticFallbackWaitsForMovedPeer(t *testing.T) {
+	gateway, endpoint := startFakeGateway(t)
+	actuator, err := op.NewGatewayActuator(
+		operator.GatewayConfig{Name: "gw0", Endpoint: xcfg.MustNonEmptyString(endpoint)},
+		op.WithGatewayActuatorFunction(op.DefaultConfig().Function),
+		op.WithGatewayActuatorDevices([]string{"eth0"}),
+		op.WithGatewayActuatorExpectBird(false),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, actuator.Close()) })
+	first := ribPath("10.0.0.0/24", "192.0.2.1", rib.RouteSourceBird)
+	first.Peer = netip.MustParseAddr("198.51.100.1")
+	second := first
+	second.Peer = netip.MustParseAddr("198.51.100.2")
+	fallback := ribPath("0.0.0.0/0", "192.0.2.3", rib.RouteSourceStatic)
+	devices := map[string]string{"192.0.2.1": "eth0", "192.0.2.2": "eth1", "192.0.2.3": "eth0"}
+	initial := routeSnapshot([]rib.Route{first, second, fallback}, devices)
+	require.NoError(t, actuator.Apply(requestContext(t), initial))
+	first.NextHop = netip.MustParseAddr("192.0.2.2")
+	moved := routeSnapshot([]rib.Route{first, fallback}, devices)
+	moved.BirdRemovals = map[string]uint64{"route0": 1}
+	require.Error(t, actuator.Apply(requestContext(t), moved))
+	writes, _ := gateway.receivedWrites()
+	require.Len(t, writes, 1)
+
+	other := first
+	other.Peer = netip.MustParseAddr("198.51.100.3")
+	remaining := routeSnapshot([]rib.Route{other, fallback}, devices)
+	remaining.BirdRemovals = map[string]uint64{"route0": 2}
+	require.NoError(t, actuator.Apply(requestContext(t), remaining))
+	requireFIB(t, gateway.lastFIBRequest(), "route0", resolvedPath("0.0.0.0/0", "192.0.2.3", "eth0"))
+}
+
+func Test_GatewayActuator_FailedFirstWriteCannotAuthorizeWithdrawal(t *testing.T) {
+	gateway, endpoint := startFakeGateway(t)
+	actuator, err := op.NewGatewayActuator(
+		operator.GatewayConfig{Name: "gw0", Endpoint: xcfg.MustNonEmptyString(endpoint)},
+		op.WithGatewayActuatorFunction(op.DefaultConfig().Function),
+		op.WithGatewayActuatorExpectBird(true),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, actuator.Close()) })
+	path := ribPath("10.0.0.0/24", "192.0.2.1", rib.RouteSourceBird)
+	announce := routeSnapshot([]rib.Route{path}, map[string]string{"192.0.2.1": "eth0"})
+	gateway.failWrites(status.Error(codes.DeadlineExceeded, "lost reply"), nil)
+	require.ErrorContains(t, actuator.Apply(requestContext(t), announce), "lost reply")
+	gateway.failWrites(nil, nil)
+	empty := routeSnapshot(nil, nil)
+	empty.BirdRemovals = map[string]uint64{"route0": 1}
+	require.Error(t, actuator.Apply(requestContext(t), empty))
+	writes, _ := gateway.receivedWrites()
+	require.Len(t, writes, 1)
+
+	announce.BirdRemovals = empty.BirdRemovals
+	require.NoError(t, actuator.Apply(requestContext(t), announce))
+	empty.BirdRemovals = map[string]uint64{"route0": 2}
+	require.Error(t, actuator.Apply(requestContext(t), empty))
+	writes, _ = gateway.receivedWrites()
+	require.Len(t, writes, 3)
+	require.Empty(t, writes[2].Entries)
+}
+
+func Test_GatewayActuator_FailedReplacementKeepsAcknowledgedPaths(t *testing.T) {
+	gateway, endpoint := startFakeGateway(t)
+	actuator, err := op.NewGatewayActuator(
+		operator.GatewayConfig{Name: "gw0", Endpoint: xcfg.MustNonEmptyString(endpoint)},
+		op.WithGatewayActuatorFunction(op.DefaultConfig().Function),
+		op.WithGatewayActuatorExpectBird(true),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, actuator.Close()) })
+	first := ribPath("10.0.0.0/24", "192.0.2.1", rib.RouteSourceBird)
+	second := ribPath("10.1.0.0/24", "192.0.2.2", rib.RouteSourceBird)
+	fallback := ribPath("0.0.0.0/0", "192.0.2.3", rib.RouteSourceStatic)
+	devices := map[string]string{"192.0.2.1": "eth0", "192.0.2.2": "eth0", "192.0.2.3": "eth0"}
+	require.NoError(t, actuator.Apply(requestContext(t), routeSnapshot([]rib.Route{first, fallback}, devices)))
+	replacement := routeSnapshot([]rib.Route{first, second, fallback}, devices)
+	gateway.failWrites(status.Error(codes.DeadlineExceeded, "lost reply"), nil)
+	require.ErrorContains(t, actuator.Apply(requestContext(t), replacement), "lost reply")
+	gateway.failWrites(nil, nil)
+	acknowledged := routeSnapshot([]rib.Route{first, fallback}, nil)
+	acknowledged.BirdRemovals = map[string]uint64{"route0": 1}
+	require.Error(t, actuator.Apply(requestContext(t), acknowledged))
+	writes, _ := gateway.receivedWrites()
+	require.Len(t, writes, 2)
+
+	withdrawn := routeSnapshot([]rib.Route{second, fallback}, nil)
+	withdrawn.BirdRemovals = map[string]uint64{"route0": 2}
+	require.Error(t, actuator.Apply(requestContext(t), withdrawn))
+	require.Empty(t, gateway.lastFIBRequest().Entries)
+	recovered := routeSnapshot([]rib.Route{fallback}, devices)
+	recovered.BirdRemovals = withdrawn.BirdRemovals
+	require.Error(t, actuator.Apply(requestContext(t), recovered))
+	requireFIB(t, gateway.lastFIBRequest(), "route0", resolvedPath("0.0.0.0/0", "192.0.2.3", "eth0"))
+	require.Error(t, actuator.Apply(requestContext(t), recovered))
+	writes, _ = gateway.receivedWrites()
+	require.Len(t, writes, 4)
+}
+
+func Test_GatewayActuator_StaticRecoveryCannotRearmItself(t *testing.T) {
+	gateway, endpoint := startFakeGateway(t)
+	actuator, err := op.NewGatewayActuator(
+		operator.GatewayConfig{Name: "gw0", Endpoint: xcfg.MustNonEmptyString(endpoint)},
+		op.WithGatewayActuatorFunction(op.DefaultConfig().Function),
+		op.WithGatewayActuatorExpectBird(true),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, actuator.Close()) })
+	bird := ribPath("10.0.0.0/24", "192.0.2.1", rib.RouteSourceBird)
+	first := ribPath("10.1.0.0/24", "192.0.2.1", rib.RouteSourceStatic)
+	second := ribPath("10.2.0.0/24", "192.0.2.2", rib.RouteSourceStatic)
+	devices := map[string]string{"192.0.2.1": "eth0"}
+	require.NoError(t, actuator.Apply(requestContext(t), routeSnapshot([]rib.Route{bird, first, second}, devices)))
+	withdrawn := routeSnapshot([]rib.Route{first, second}, devices)
+	withdrawn.BirdRemovals = map[string]uint64{"route0": 1}
+	require.Error(t, actuator.Apply(requestContext(t), withdrawn))
+	requireFIB(t, gateway.lastFIBRequest(), "route0", resolvedPath("10.1.0.0/24", "192.0.2.1", "eth0"))
+	unknown := ribPath("10.2.0.0/24", "192.0.2.1", rib.RouteSourceUnknown)
+	unrelated := routeSnapshot([]rib.Route{first, second, unknown}, devices)
+	unrelated.BirdRemovals = withdrawn.BirdRemovals
+	require.Error(t, actuator.Apply(requestContext(t), unrelated))
+	requireFIB(t, gateway.lastFIBRequest(), "route0", resolvedPath("10.1.0.0/24", "192.0.2.1", "eth0"))
+	recovered := routeSnapshot([]rib.Route{first, second}, map[string]string{"192.0.2.2": "eth0"})
+	recovered.BirdRemovals = withdrawn.BirdRemovals
+	require.Error(t, actuator.Apply(requestContext(t), recovered))
+	requireFIB(t, gateway.lastFIBRequest(), "route0", resolvedPath("10.2.0.0/24", "192.0.2.2", "eth0"))
+	require.Error(t, actuator.Apply(requestContext(t), withdrawn))
+	writes, _ := gateway.receivedWrites()
+	require.Len(t, writes, 3)
+}
+
+// Test_GatewayActuator_StaticRetryKeepsPendingRecovery verifies that a sibling
+// rejection cannot block a fallback still pending after a static-only retry.
+func Test_GatewayActuator_StaticRetryKeepsPendingRecovery(t *testing.T) {
+	gateway, endpoint := startFakeGateway(t)
+	actuator, err := op.NewGatewayActuator(
+		operator.GatewayConfig{Name: "gw0", Endpoint: xcfg.MustNonEmptyString(endpoint)},
+		op.WithGatewayActuatorFunction(op.DefaultConfig().Function),
+		op.WithGatewayActuatorExpectBird(false),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, actuator.Close()) })
+	bird := ribPath("10.0.0.0/24", "192.0.2.1", rib.RouteSourceBird)
+	first := ribPath("10.1.0.0/24", "192.0.2.1", rib.RouteSourceStatic)
+	second := ribPath("10.2.0.0/24", "192.0.2.2", rib.RouteSourceStatic)
+	devices := map[string]string{"192.0.2.1": "eth0"}
+	require.NoError(t, actuator.Apply(requestContext(t), routeSnapshot([]rib.Route{bird, first, second}, devices)))
+	withdrawn := routeSnapshot([]rib.Route{first, second}, devices)
+	withdrawn.BirdRemovals = map[string]uint64{"route0": 1}
+	require.NoError(t, actuator.Apply(requestContext(t), withdrawn))
+	require.NoError(t, actuator.Apply(requestContext(t), withdrawn))
+	recovered := routeSnapshot([]rib.Route{first, second}, map[string]string{"192.0.2.2": "eth0"})
+	recovered.BirdRemovals = withdrawn.BirdRemovals
+	recovered.RIBs["route1"] = routeSnapshot(nil, nil).RIBs["route0"]
+	require.ErrorContains(t, actuator.Apply(requestContext(t), recovered), "route1")
+	requireFIB(t, gateway.lastFIBRequest(), "route0", resolvedPath("10.2.0.0/24", "192.0.2.2", "eth0"))
+}
+
+func Test_GatewayActuator_RetriesOnlyFailedWithdrawal(t *testing.T) {
+	gateway, endpoint := startFakeGateway(t)
+	actuator, err := op.NewGatewayActuator(
+		operator.GatewayConfig{Name: "gw0", Endpoint: xcfg.MustNonEmptyString(endpoint)},
+		op.WithGatewayActuatorFunction(op.DefaultConfig().Function),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, actuator.Close()) })
+	path := ribPath("10.0.0.0/24", "192.0.2.1", rib.RouteSourceBird)
+	initial := routeSnapshot([]rib.Route{path}, map[string]string{"192.0.2.1": "eth0"})
+	initial.RIBs["route1"] = initial.RIBs["route0"]
+	require.NoError(t, actuator.Apply(requestContext(t), initial))
+
+	empty := routeSnapshot(nil, nil)
+	empty.RIBs["route1"] = empty.RIBs["route0"]
+	empty.BirdRemovals = map[string]uint64{"route0": 1, "route1": 1}
+	gateway.mu.Lock()
+	gateway.failFIBModule = "route1"
+	gateway.mu.Unlock()
+	gateway.failWrites(status.Error(codes.Unavailable, "write failed"), nil)
+	require.ErrorContains(t, actuator.Apply(requestContext(t), empty), "write failed")
+	gateway.failWrites(nil, nil)
+	require.Error(t, actuator.Apply(requestContext(t), empty))
+	require.Error(t, actuator.Apply(requestContext(t), empty))
+	writes, _ := gateway.receivedWrites()
+	require.Len(t, writes, 5)
+	for idx, name := range []string{"route0", "route1", "route1"} {
+		require.Equal(t, name, writes[idx+2].ModuleName)
+		require.Empty(t, writes[idx+2].Entries)
+	}
+}
+
 // Test_GatewayActuator_StaticRequirements verifies that only locally resolvable
 // configured static alternatives satisfy each exact-prefix requirement.
 func Test_GatewayActuator_StaticRequirements(t *testing.T) {

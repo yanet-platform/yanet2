@@ -374,6 +374,11 @@ func Test_BuildFIB_MixedEligibility(t *testing.T) {
 	require.Len(t, fib.Entries, 1)
 	require.Equal(t, prefix, fib.Entries[0].Prefix)
 	require.ElementsMatch(t, []neigh.HardwareRoute{first, second}, fib.Entries[0].Nexthops)
+	require.ElementsMatch(t, []birdPath{
+		{Prefix: prefix, GlobalID: 1},
+		{Prefix: prefix, GlobalID: 2},
+		{Prefix: prefix, GlobalID: 3},
+	}, fib.BirdPaths)
 	require.Equal(t, FIBBuildStats{
 		TotalPrefixes: 1, TotalRoutes: 9, NeighbourNotFound: 2,
 		BirdRoutes: 8, LocalBirdRoutes: 4,
