@@ -27,7 +27,7 @@ YANET is a high-performance modular software router built on DPDK (Data Plane De
 
 ## 🏗️ Architecture
 
-YANET follows a modular architecture with clear separation between control and data planes:
+The [architecture overview](docs/arch.md) follows a route update from the gateway to the workers and a packet from RX to TX.
 
 ### Data Plane (C & DPDK)
 
