@@ -1055,7 +1055,12 @@ impl<'id, M: Module> ModuleCx<'id> for Cx<'id, M> {}
 impl<'c, M: Module> ModuleCx<'c> for CommitCx<'c, M> {}
 
 mod sealed {
-    use crate::dp::{Module, Object, ObjectLink};
+    use core::{ffi::c_void, ptr::NonNull};
+
+    use crate::{
+        bindings,
+        dp::{Module, Object, ObjectLink, Refusal},
+    };
 
     /// Typed links resolved through this module's attached graph.
     pub trait Sealed<'id> {
@@ -1083,6 +1088,17 @@ mod sealed {
     pub trait Prepare {
         /// The worker of the context being committed.
         fn prepare_worker(&self) -> u64;
+
+        /// Where the context's dataplane maps the values of a descriptor of
+        /// several blocks, and the bytes that view spans, or the refusal of
+        /// the generation when it maps none for it.
+        ///
+        /// # Safety
+        ///
+        /// The address holds a descriptor in the mapping, aligned, which the
+        /// control plane built for the context's generation and which does
+        /// not change during the call.
+        unsafe fn vmap_view(&self, desc: *const bindings::shm_vmap_desc) -> Result<(NonNull<c_void>, u64), Refusal>;
     }
 
     impl<M: Module> Prepare for super::CommitCx<'_, M> {
@@ -1090,12 +1106,24 @@ mod sealed {
         fn prepare_worker(&self) -> u64 {
             self.worker()
         }
+
+        #[inline]
+        unsafe fn vmap_view(&self, desc: *const bindings::shm_vmap_desc) -> Result<(NonNull<c_void>, u64), Refusal> {
+            // SAFETY: the caller's contract.
+            unsafe { self.ectx.vmap_view(desc) }
+        }
     }
 
     impl<O: Object> Prepare for super::ObjectCommitCx<'_, O> {
         #[inline(always)]
         fn prepare_worker(&self) -> u64 {
             self.worker()
+        }
+
+        #[inline]
+        unsafe fn vmap_view(&self, desc: *const bindings::shm_vmap_desc) -> Result<(NonNull<c_void>, u64), Refusal> {
+            // SAFETY: the caller's contract.
+            unsafe { self.ectx.vmap_view(desc) }
         }
     }
 }
@@ -1439,7 +1467,7 @@ impl<O: Object> ObjectLink<O> {
     ///     type Prepared<'p> = WorkerSlot<'p, u64>;
     ///
     ///     fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
-    ///         Ok(cx.config().handle(cx))
+    ///         cx.config().handle(cx)
     ///     }
     /// }
     ///

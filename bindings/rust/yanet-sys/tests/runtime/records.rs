@@ -15,11 +15,9 @@ use core::{
 
 use yanet_sdk::{Open, ShmLayout, Storage};
 use yanet_sdk_testing::BlockArena;
-use yanet_sys::dp::{
-    __private::CommitRefusal, Batch, Chunks, ChunksMut, CommitCx, Cx, Module, PerWorker, Refusal, Verdict,
-};
+use yanet_sys::dp::{__private::CommitRefusal, Batch, CommitCx, Cx, Module, PerWorker, Refusal, Verdict};
 
-use crate::common::{Ectx, numbered, write};
+use crate::common::{Ectx, mount, numbered, write, write_vslice};
 
 /// What a log keeps of its values: how many it holds, at its front, and how
 /// many it was offered.
@@ -30,11 +28,11 @@ struct Header {
     offered: u64,
 }
 
-/// An append-only run of values in chunks, whose header counts them.
+/// An append-only run of values, whose header counts them.
 #[derive(Storage)]
 struct Log<'a, T> {
     header: &'a mut Header,
-    values: ChunksMut<'a, T>,
+    values: &'a mut [T],
 }
 
 impl<T> Log<'_, T> {
@@ -101,22 +99,20 @@ where
     }
 }
 
-/// Chunks of three values with one unused value after each but the last:
-/// eight values in three chunks, the last of two.
-const GAPPED: usize = 3 + 1 + 3 + 1 + 2;
+/// Values of each log.
+const LOG: usize = 8;
 
 /// verifies that the methods of a component nesting two components run over
-/// host borrows of owned values, in gapped chunks.
+/// host borrows of owned values.
 #[test]
 fn test_record_host_nesting_runs_over_owned_strings() {
     let mut header = Header::default();
-    let mut values = vec![String::from("-"); GAPPED];
-    let mut table = [0; 3];
+    let mut values = vec![String::from("-"); LOG];
     let mut latest = vec![String::new(); 2];
     let mut parent = Parent {
         log: Log {
             header: &mut header,
-            values: ChunksMut::with_gaps(&mut values, &mut table, 3, 1).expect("three gapped chunks"),
+            values: &mut values,
         },
         ring: Ring { values: &mut latest },
         limit: 7,
@@ -128,24 +124,23 @@ fn test_record_host_nesting_runs_over_owned_strings() {
     assert_eq!(None, parent.log.get(7));
     assert_eq!([true, true, true, true, true, true, true, false, false], *inserted);
     assert_eq!(Header { len: 7, offered: 7 }, header);
-    assert_eq!(["v0", "v1", "v2", "-", "v3", "v4", "v5", "-", "v6", "-"], *values);
+    assert_eq!(["v0", "v1", "v2", "v3", "v4", "v5", "v6", "-"], *values);
     assert_eq!(["v6", "v5"], *latest);
 }
 
 /// verifies that the methods of a component nesting two components run over
 /// host borrows of values that borrow a shorter-lived string, and fill all
-/// eight values of its gapped chunks.
+/// eight values of its log.
 #[test]
 fn test_record_host_nesting_runs_over_short_lived_strs() {
     let text = String::from("a b c d e f g h i");
     let mut header = Header::default();
-    let mut values = [""; GAPPED];
-    let mut table = [0; 3];
+    let mut values = [""; LOG];
     let mut latest = [""; 3];
     let mut parent = Parent {
         log: Log {
             header: &mut header,
-            values: ChunksMut::with_gaps(&mut values, &mut table, 3, 1).expect("three gapped chunks"),
+            values: &mut values,
         },
         ring: Ring { values: &mut latest },
         limit: 9,
@@ -155,7 +150,7 @@ fn test_record_host_nesting_runs_over_short_lived_strs() {
 
     assert_eq!(8, inserted);
     assert_eq!(Header { len: 8, offered: 9 }, header);
-    assert_eq!(["a", "b", "c", "", "d", "e", "f", "", "g", "h"], values);
+    assert_eq!(["a", "b", "c", "d", "e", "f", "g", "h"], values);
     assert_eq!(["g", "h", "f"], latest);
 }
 
@@ -177,61 +172,46 @@ const WORKERS: usize = 2;
 /// Values of each worker's ring.
 const RING: usize = 4;
 
-/// The lengths of each worker's chunks: two full chunks and a short one.
-const CHUNKS: [usize; 3] = [3, 3, 2];
-
 /// The configuration of the modules: a record of the parent per worker.
 type Config = PerWorker<ParentStorage<u64>>;
 
-/// The blocks of one worker's record: the record, its ring's region and its
-/// log's chunks.
+/// The blocks of one worker's record: the record and the blocks of its
+/// ring's and its log's values.
 #[derive(Clone, Debug, Default)]
 struct Blocks {
     record: usize,
     ring: usize,
-    chunks: Vec<usize>,
+    log: usize,
 }
 
 impl Blocks {
-    /// The claims of the record's prepared value: its log's header and chunks
+    /// The claims of the record's prepared value: its log's header and values
     /// and its ring's values, in the order of the fields.
     fn claims(&self) -> Vec<(usize, usize)> {
         let header = self.record + offset_of!(ParentStorage<u64>, log) + offset_of!(LogStorage<u64>, header);
-        let chunks = self
-            .chunks
-            .iter()
-            .zip(CHUNKS)
-            .map(|(&block, len)| (Chunks::<u64>::first_element(block), len * size_of::<u64>()));
-        [(header, size_of::<Header>())]
-            .into_iter()
-            .chain(chunks)
-            .chain([(self.ring, RING * size_of::<u64>())])
-            .collect()
+        vec![
+            (header, size_of::<Header>()),
+            (self.log, LOG * size_of::<u64>()),
+            (self.ring, RING * size_of::<u64>()),
+        ]
     }
 
-    /// The values of the record's log, by chunk.
-    fn log(&self, arena: &'static BlockArena) -> Vec<Vec<u64>> {
-        self.chunks
-            .iter()
-            .zip(CHUNKS)
-            .map(|(&block, len)| {
-                let first = Chunks::<u64>::first_element(block);
-                // SAFETY: each value lies in its chunk, aligned, and was
-                // zeroed by the arena or written by a handler that has
-                // returned.
-                (0..len)
-                    .map(|idx| unsafe { arena.root().ptr::<u64>(first + idx * size_of::<u64>()).read() })
-                    .collect()
-            })
-            .collect()
+    /// The values of the record's log.
+    fn log(&self, arena: &'static BlockArena) -> Vec<u64> {
+        Self::values(arena, self.log, LOG)
     }
 
     /// The values of the record's ring.
     fn ring(&self, arena: &'static BlockArena) -> Vec<u64> {
-        // SAFETY: each value lies in the ring's block, aligned, and was
-        // zeroed by the arena or written by a handler that has returned.
-        (0..RING)
-            .map(|idx| unsafe { arena.root().ptr::<u64>(self.ring + idx * size_of::<u64>()).read() })
+        Self::values(arena, self.ring, RING)
+    }
+
+    /// The values of the block at the address.
+    fn values(arena: &'static BlockArena, block: usize, len: usize) -> Vec<u64> {
+        // SAFETY: each value lies in the block, aligned, and was zeroed by
+        // the arena or written by a handler that has returned.
+        (0..len)
+            .map(|idx| unsafe { arena.root().ptr::<u64>(block + idx * size_of::<u64>()).read() })
             .collect()
     }
 
@@ -245,8 +225,8 @@ impl Blocks {
 }
 
 /// Lays out the per-worker field of parent records at the address: for each
-/// worker a record of a zeroed header, chunks of [`CHUNKS`] values in blocks
-/// of their own, a ring of [`RING`] values and the limit, and returns each
+/// worker a record of a zeroed header, a log of [`LOG`] values in a block of
+/// its own, a ring of [`RING`] values and the limit, and returns each
 /// worker's blocks. `point` may change the descriptors of each worker's
 /// record before the limit is written, given the arena, the record and its
 /// blocks.
@@ -265,29 +245,20 @@ unsafe fn lay_out_parents(
     let alloc = |size: usize| arena.alloc(size).as_ptr().addr();
     let slots = alloc(Config::block_size(WORKERS).expect("block size"));
     // SAFETY: the field holds its two words, and each record lies in the slot
-    // block, each table and region in its own block, all just allocated
-    // (caller contract).
+    // block, each run of values in its own block, all just allocated (caller
+    // contract).
     unsafe {
         write(arena, field, [slots as isize - field as isize, WORKERS as isize]);
         (0..WORKERS)
             .map(|worker| {
                 let record = Config::first_slot(slots) + worker * Config::STRIDE;
-                let table = alloc(CHUNKS.len() * size_of::<isize>());
-                let chunks: Vec<usize> = CHUNKS
-                    .iter()
-                    .map(|&len| alloc(Chunks::<u64>::chunk_block(len).expect("chunk size")))
-                    .collect();
-                for (idx, block) in chunks.iter().enumerate() {
-                    let entry = table + idx * size_of::<isize>();
-                    write(arena, entry, *block as isize - entry as isize);
-                }
+                let log = alloc(LOG * size_of::<u64>());
                 let ring = alloc(RING * size_of::<u64>());
-                let log = record + offset_of!(ParentStorage<u64>, log) + offset_of!(LogStorage<u64>, values);
-                let total = CHUNKS.iter().sum::<usize>();
-                write(arena, log, [table as isize - log as isize, total as isize, 3]);
+                let values = record + offset_of!(ParentStorage<u64>, log) + offset_of!(LogStorage<u64>, values);
+                write_vslice(arena, values, &[(log, LOG * size_of::<u64>())], LOG);
                 let values = record + offset_of!(ParentStorage<u64>, ring) + offset_of!(RingStorage<u64>, values);
-                write(arena, values, [ring as isize - values as isize, RING as isize]);
-                let blocks = Blocks { record, ring, chunks };
+                write_vslice(arena, values, &[(ring, RING * size_of::<u64>())], RING);
+                let blocks = Blocks { record, ring, log };
                 point(arena, record, &blocks);
                 write(arena, record + offset_of!(ParentStorage<u64>, limit), limit);
                 blocks
@@ -314,7 +285,7 @@ impl Module for Keeper {
     }
 
     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
-        Ok(cx.config().handle(cx))
+        cx.config().handle(cx)
     }
 }
 
@@ -337,10 +308,10 @@ fn keepers(
 }
 
 /// verifies that each worker's prepared value claims the header of its own
-/// record, its three chunks, the last one short, and its ring, and that the
-/// two workers' claims are disjoint.
+/// record, its log's values and its ring's, and that the two workers' claims
+/// are disjoint.
 #[test]
-fn test_record_per_worker_claims_its_header_chunks_and_slice_alone() {
+fn test_record_per_worker_claims_its_header_and_values_alone() {
     let (ectxs, blocks) = keepers(8, |_, _, _| {}).expect("disjoint records");
 
     let claims: Vec<Vec<(usize, usize)>> = ectxs
@@ -373,40 +344,44 @@ fn test_record_per_worker_handler_inserts_into_its_own_record() {
     let arena = ectxs[1].arena;
 
     assert_eq!(Header::default(), blocks[0].header(arena));
-    assert_eq!(vec![vec![0; 3], vec![0; 3], vec![0; 2]], blocks[0].log(arena));
+    assert_eq!(vec![0; LOG], blocks[0].log(arena));
     assert_eq!(Header { len: 5, offered: 5 }, blocks[1].header(arena));
-    assert_eq!(vec![vec![1, 2, 3], vec![4, 5, 0], vec![0, 0]], blocks[1].log(arena));
+    assert_eq!(vec![1, 2, 3, 4, 5, 0, 0, 0], blocks[1].log(arena));
 }
 
-/// verifies that a commit refuses a record whose ring lends its first chunk
-/// too, as a faulty control plane could lay it out.
+/// verifies that a commit refuses a record whose ring lends a block of its
+/// log's too, as a faulty control plane could lay it out, although the log
+/// opens through the range the dataplane maps its two blocks into: the log
+/// claims its blocks, not that range.
 #[test]
-fn test_record_per_worker_overlap_of_a_slice_and_a_chunk_is_refused() {
-    let committed = keepers(8, |arena, record, blocks| {
-        let values = record + offset_of!(ParentStorage<u64>, ring) + offset_of!(RingStorage<u64>, values);
-        let first = Chunks::<u64>::first_element(blocks.chunks[0]);
-        // SAFETY: the ring's descriptor in the record, which now names the
-        // first chunk's values, as many as the ring's.
-        unsafe { write(arena, values, [first as isize - values as isize, 3]) };
+fn test_record_per_worker_ring_over_a_block_of_a_mapped_log_is_refused() {
+    let committed = keepers(8, |arena, record, _| {
+        let half = LOG / 2 * size_of::<u64>();
+        let halves = [arena.alloc(half), arena.alloc(half)].map(|block| (block.as_ptr().addr(), half));
+        let log = record + offset_of!(ParentStorage<u64>, log) + offset_of!(LogStorage<u64>, values);
+        let ring = record + offset_of!(ParentStorage<u64>, ring) + offset_of!(RingStorage<u64>, values);
+        // SAFETY: the descriptors in the record, the log's of two blocks
+        // just allocated and the ring's of the second one.
+        unsafe {
+            write_vslice(arena, log, &halves, LOG);
+            write_vslice(arena, ring, &halves[1..], RING);
+        }
+        mount(arena, log, LOG * size_of::<u64>());
     });
 
     assert_matches!(committed.map(drop), Err(CommitRefusal::Overlap(..)));
 }
 
-/// verifies that a record of a null table and a null slice, one of no counts
-/// and the other of some, prepares to a log and a ring of no values, which
-/// claim nothing, and that its handler opens them without touching memory.
+/// verifies that a record of a log in one block and an empty ring prepares
+/// without the dataplane, whose lookup refuses every descriptor here, that
+/// the empty ring claims nothing, and that its handler opens the log in place
+/// and the ring without touching memory.
 #[test]
-fn test_record_per_worker_of_null_descriptors_is_empty() {
+fn test_record_per_worker_of_one_block_and_an_empty_run_opens_in_place() {
     let (mut ectxs, blocks) = keepers(8, |arena, record, _| {
-        let log = record + offset_of!(ParentStorage<u64>, log) + offset_of!(LogStorage<u64>, values);
         let ring = record + offset_of!(ParentStorage<u64>, ring) + offset_of!(RingStorage<u64>, values);
-        // SAFETY: the descriptors in the record, a null table of no values
-        // and a null slice whose count says five.
-        unsafe {
-            write(arena, log, [0u64; 3]);
-            write(arena, ring, [0u64, 5]);
-        }
+        // SAFETY: the ring's descriptor in the record, now of no blocks.
+        unsafe { write_vslice(arena, ring, &[], 0) };
     })
     .expect("disjoint records");
 
@@ -414,13 +389,13 @@ fn test_record_per_worker_of_null_descriptors_is_empty() {
     ectxs[0]
         .prepared()
         .claims(&mut |first, bytes| claims.push((first, bytes)));
-    assert_eq!(blocks[0].claims()[..1], claims);
+    assert_eq!(blocks[0].claims()[..2], claims);
 
     ectxs[0].run(&mut numbered(3));
 
     let arena = ectxs[0].arena;
-    assert_eq!(Header { len: 0, offered: 3 }, blocks[0].header(arena));
-    assert_eq!(vec![vec![0; 3], vec![0; 3], vec![0; 2]], blocks[0].log(arena));
+    assert_eq!(Header { len: 3, offered: 3 }, blocks[0].header(arena));
+    assert_eq!(vec![1, 2, 3, 0, 0, 0, 0, 0], blocks[0].log(arena));
 }
 
 thread_local! {
@@ -451,7 +426,7 @@ impl Module for Midcall {
     }
 
     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
-        Ok(cx.config().handle(cx))
+        cx.config().handle(cx)
     }
 }
 
@@ -478,12 +453,12 @@ fn test_record_next_generation_prepares_while_a_view_is_open_and_rebinds() {
     let mut next = next.take().expect("the call ran the commit").expect("the same claims");
     let arena = next.arena;
     assert_eq!(Header { len: 3, offered: 3 }, blocks[0].header(arena));
-    assert_eq!(vec![vec![1, 2, 3], vec![0; 3], vec![0; 2]], blocks[0].log(arena));
+    assert_eq!(vec![1, 2, 3, 0, 0, 0, 0, 0], blocks[0].log(arena));
     assert_eq!(vec![1, 2, 3, 0], blocks[0].ring(arena));
 
     next.run(&mut numbered(2));
 
     assert_eq!(Header { len: 5, offered: 5 }, blocks[0].header(arena));
-    assert_eq!(vec![vec![1, 2, 3], vec![1, 2, 0], vec![0, 0]], blocks[0].log(arena));
+    assert_eq!(vec![1, 2, 3, 1, 2, 0, 0, 0], blocks[0].log(arena));
     assert_eq!(vec![2, 2, 3, 1], blocks[0].ring(arena));
 }

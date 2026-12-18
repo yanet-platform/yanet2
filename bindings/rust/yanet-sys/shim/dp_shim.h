@@ -11,6 +11,10 @@
 // resolves inside the plugin at load time. A Rust call site still reaches the
 // function through a plugin-local global offset table slot, one extra load per
 // call, because stable rustc emits a non-relaxable GOT-relative reference.
+//
+// The resolution of a multi-extent slice is the one exception: it is the
+// dataplane's own mapping registry, which the shim reaches through a weak
+// reference to the symbol the dataplane exports.
 #pragma once
 
 #include <stddef.h>
@@ -23,11 +27,13 @@
 
 struct module_ectx;
 struct module_device_target;
+struct object_ectx;
 struct dp_worker;
 struct dp_worker_assignment;
 struct packet;
 struct packet_front;
 struct rte_mbuf;
+struct shm_vmap_desc;
 
 // Worker index of a module execution context whose worker is not known.
 #define YANET_SYS_DP_WORKER_IDX_NONE 0xFFFFFFFFFFFFFFFFULL
@@ -84,6 +90,35 @@ yanet_sys_dp_object_new(
 // YANET_SYS_DP_WORKER_IDX_NONE when the context is not among them.
 YANET_SYS_HIDDEN uint64_t
 yanet_sys_dp_module_worker_idx(struct module_ectx *module_ectx);
+
+// dp_vmap_resolve (lib/dataplane/config/vmap.h) in the dataplane of a
+// module context's generation. Returns 0 with the contiguous base of a
+// descriptor's values and the bytes the view spans stored, or with NULL and 0
+// for a NULL or empty descriptor. Otherwise stores NULL and 0 and returns a
+// negative errno.
+//
+// The plugin binds the dataplane's symbol weakly when it is loaded. A host
+// that does not export it, such as a host test of the SDK, refuses every
+// descriptor with -ENOSYS.
+YANET_SYS_HIDDEN int
+yanet_sys_dp_module_vmap_resolve(
+	struct module_ectx *module_ectx,
+	const struct shm_vmap_desc *desc,
+	void **base,
+	uint64_t *bytes
+);
+
+// As yanet_sys_dp_module_vmap_resolve, for an object context.
+//
+// An object context names no generation, so the dataplane is the one the
+// object's agent is attached to, which prepares the object.
+YANET_SYS_HIDDEN int
+yanet_sys_dp_object_vmap_resolve(
+	struct object_ectx *object_ectx,
+	const struct shm_vmap_desc *desc,
+	void **base,
+	uint64_t *bytes
+);
 
 // Direct physical backing of a registry device in the current generation.
 // The slot is UINT16_MAX when no direct backing exists.

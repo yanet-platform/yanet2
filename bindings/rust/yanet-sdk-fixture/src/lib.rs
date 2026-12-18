@@ -326,7 +326,7 @@ impl Module for Tally {
             held: config.held.resolve(cx),
             parity: config.parity.resolve(cx),
             stamp: config.word * 2,
-            seen: config.seen.handle(cx),
+            seen: config.seen.handle(cx)?,
             tagged_held: config.tagged_held.resolve(cx),
             by_id: config.by_id.resolve(cx),
         })
@@ -458,7 +458,7 @@ impl Object for State {
         let config = cx.config();
         Ok(StateViewPrepared {
             seed: config.seed,
-            worker: config.workers.handle(cx),
+            worker: config.workers.handle(cx)?,
             region: config.regions.handle(cx),
             held: config.held.resolve(cx),
         })

@@ -7,9 +7,10 @@
 use alloc::alloc::{alloc_zeroed, dealloc, handle_alloc_error};
 use core::{
     alloc::Layout,
-    ffi::c_int,
+    cell::RefCell,
+    ffi::{c_int, c_void},
     marker::PhantomData,
-    mem::{align_of, size_of, size_of_val},
+    mem::{align_of, offset_of, size_of, size_of_val},
     ptr::NonNull,
 };
 
@@ -31,6 +32,125 @@ use yanet_sys::{
 pub unsafe fn write<T>(arena: &'static BlockArena, addr: usize, value: T) {
     // SAFETY: the caller states that the block holds a `T` at the address.
     unsafe { arena.root().ptr::<T>(addr).write(value) }
+}
+
+/// Lays out a run of values in the blocks, each given by its address and
+/// size in bytes, at the address of a descriptor: the descriptor and its
+/// table of the blocks, as the control plane writes them. No blocks make
+/// the empty run, whatever the length.
+///
+/// # Safety
+///
+/// The address must be a descriptor's in a block of `arena` that nothing
+/// references.
+pub unsafe fn write_vslice(arena: &'static BlockArena, field: usize, blocks: &[(usize, usize)], len: usize) {
+    let extents = field + offset_of!(bindings::shm_vmap_desc, extents);
+    let table = match blocks {
+        [] => extents,
+        blocks => arena
+            .alloc(blocks.len() * size_of::<bindings::shm_vmap_extent>())
+            .as_ptr()
+            .addr(),
+    };
+    let len = if blocks.is_empty() { 0 } else { len };
+    // SAFETY: the descriptor's words at the address (caller contract), and
+    // each block's pair in the table just allocated.
+    unsafe {
+        write(
+            arena,
+            field,
+            [
+                0,
+                table as isize - extents as isize,
+                blocks.len() as isize,
+                len as isize,
+            ],
+        );
+        for (idx, &(block, bytes)) in blocks.iter().enumerate() {
+            let entry = table + idx * size_of::<bindings::shm_vmap_extent>();
+            write(arena, entry, [block as isize - entry as isize, bytes as isize]);
+        }
+    }
+}
+
+thread_local! {
+    /// The ranges the stand-in dataplane maps descriptors of several blocks
+    /// into and their bytes, by the descriptor's address, which [`mount`]
+    /// registers.
+    static MOUNTS: RefCell<Vec<(usize, NonNull<u8>, usize)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Maps the descriptor at the address into a block of the given bytes, which
+/// stands in for the range the dataplane maps its blocks into, and returns
+/// the block.
+///
+/// The block is not an alias of the descriptor's blocks: what a handler
+/// writes through it stays there.
+pub fn mount(arena: &'static BlockArena, desc: usize, bytes: usize) -> usize {
+    let range = arena.alloc(bytes);
+    MOUNTS.with_borrow_mut(|mounts| mounts.push((desc, range, bytes)));
+    range.as_ptr().addr()
+}
+
+/// The dataplane's lookup of the range a descriptor of several blocks is
+/// mapped into, which the shim calls and which a host that runs no dataplane
+/// lacks: the block [`mount`] registered for the descriptor and its bytes, or
+/// `-EINVAL` with null and zero.
+///
+/// # Safety
+///
+/// The base and the bytes are writable.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn dp_vmap_resolve(
+    _: *mut bindings::dp_config,
+    desc: *const bindings::shm_vmap_desc,
+    base: *mut *mut c_void,
+    bytes: *mut u64,
+) -> c_int {
+    let mounted = MOUNTS.with_borrow(|mounts| {
+        mounts
+            .iter()
+            .find(|&&(addr, ..)| addr == desc.addr())
+            .map(|&(.., range, size)| (range.as_ptr().cast(), size as u64))
+    });
+    let (view, size) = mounted.unwrap_or((core::ptr::null_mut(), 0));
+    // SAFETY: the base and the bytes are writable (caller contract).
+    unsafe {
+        base.write(view);
+        bytes.write(size);
+    }
+    match mounted {
+        Some(..) => 0,
+        None => -(bindings::EINVAL as c_int),
+    }
+}
+
+/// The shim's lookup of the range a module context's dataplane maps a
+/// descriptor into, which Miri cannot run as C: the stand-in dataplane's.
+#[cfg(miri)]
+#[unsafe(no_mangle)]
+extern "C" fn yanet_sys_dp_module_vmap_resolve(
+    _: *mut bindings::module_ectx,
+    desc: *const bindings::shm_vmap_desc,
+    base: *mut *mut c_void,
+    bytes: *mut u64,
+) -> c_int {
+    // SAFETY: the runtime passes a writable base and bytes.
+    unsafe { dp_vmap_resolve(core::ptr::null_mut(), desc, base, bytes) }
+}
+
+/// The shim's lookup of the range an object context's dataplane maps a
+/// descriptor into, which Miri cannot run as C: the stand-in dataplane's.
+#[cfg(miri)]
+#[unsafe(no_mangle)]
+extern "C" fn yanet_sys_dp_object_vmap_resolve(
+    _: *mut bindings::object_ectx,
+    desc: *const bindings::shm_vmap_desc,
+    base: *mut *mut c_void,
+    bytes: *mut u64,
+) -> c_int {
+    // SAFETY: the runtime passes a writable base and bytes.
+    unsafe { dp_vmap_resolve(core::ptr::null_mut(), desc, base, bytes) }
 }
 
 /// Runs the commit hook an object type's plugin export registers over the

@@ -23,7 +23,7 @@ use yanet_sys::{
     },
 };
 
-use crate::common::{Ectx, commit_object, numbered, object_hook_status, try_commit_object_of, write};
+use crate::common::{Ectx, commit_object, numbered, object_hook_status, try_commit_object_of, write, write_vslice};
 
 /// Workers the slots are laid out for.
 const WORKERS: usize = 3;
@@ -99,7 +99,7 @@ impl Module for Held {
     }
 
     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
-        Ok(cx.config().seen.handle(cx))
+        cx.config().seen.handle(cx)
     }
 }
 
@@ -138,7 +138,7 @@ impl Module for InPlace {
     }
 
     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
-        Ok(cx.config().seen.handle(cx))
+        cx.config().seen.handle(cx)
     }
 }
 
@@ -185,7 +185,7 @@ impl Module for Mixed {
     }
 
     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
-        Ok(cx.config().seen.handle(cx))
+        cx.config().seen.handle(cx)
     }
 }
 
@@ -216,7 +216,7 @@ impl Object for Budgets {
     type Prepared<'p> = WorkerSlot<'p, u64>;
 
     fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
-        Ok(cx.config().handle(cx))
+        cx.config().handle(cx)
     }
 }
 
@@ -376,7 +376,7 @@ impl Module for LinkHeld {
     }
 
     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
-        Ok(cx.config().resolve(cx).handle(cx))
+        cx.config().resolve(cx).handle(cx)
     }
 }
 
@@ -404,7 +404,7 @@ impl Object for Twice {
     type Prepared<'p> = (WorkerSlot<'p, u64>, WorkerSlot<'p, u64>);
 
     fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
-        Ok((cx.config().handle(cx), cx.config().handle(cx)))
+        Ok((cx.config().handle(cx)?, cx.config().handle(cx)?))
     }
 }
 
@@ -609,7 +609,7 @@ impl Module for Overlap {
     }
 
     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
-        Ok((cx.config().resolve(cx).handle(cx), cx.config().handle(cx)))
+        Ok((cx.config().resolve(cx).handle(cx)?, cx.config().handle(cx)))
     }
 }
 
@@ -895,7 +895,7 @@ unsafe fn lay_out_own(arena: &'static BlockArena, field: usize) -> (usize, [usiz
         write(arena, field, [slots as isize - field as isize, WORKERS as isize]);
         for (worker, region) in regions.iter().enumerate() {
             let values = Own::first_slot(slots) + worker * Own::STRIDE + offset_of!(OwnStorage<u64>, values);
-            write(arena, values, [*region as isize - values as isize, LEN as isize]);
+            write_vslice(arena, values, &[(*region, LEN * size_of::<u64>())], LEN);
         }
     }
     (slots, regions)
@@ -962,7 +962,7 @@ impl Module for Tracker {
         Ok(TrackingPrepared {
             step: 2,
             hits: config.hits.resolve(cx),
-            own: config.own.handle(cx),
+            own: config.own.handle(cx)?,
             active: config.active.handle(cx),
             draining: distinct.then(|| config.draining.handle(cx)),
         })
@@ -1105,7 +1105,7 @@ impl Module for RepeatedRegion {
 
     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
         let config = cx.config();
-        Ok((config.own.handle(cx), config.values.handle(cx)))
+        Ok((config.own.handle(cx)?, config.values.handle(cx)))
     }
 }
 
@@ -1481,7 +1481,7 @@ impl Module for SlotMixer {
         let config = cx.config();
         Ok((
             ObjectSlice::new(&config.budgets, cx),
-            config.extra.resolve(cx).handle(cx),
+            config.extra.resolve(cx).handle(cx)?,
         ))
     }
 }
@@ -1654,7 +1654,7 @@ impl Module for Seeding {
         let config = cx.config();
         Ok(SeedsPrepared {
             seeds: ObjectSlice::new(&config.seeds, cx),
-            total: config.total.handle(cx),
+            total: config.total.handle(cx)?,
         })
     }
 }
