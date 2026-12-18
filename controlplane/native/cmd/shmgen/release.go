@@ -18,8 +18,8 @@ type releaseEmitter struct {
 	// Spell returns the Go type of a storage type, which the release of a
 	// worker's record takes.
 	Spell func(storageType) (string, error)
-	// Entity is set once a release frees a run of values, which takes the
-	// owner's entity the run may be linked to.
+	// Entity is set once a release frees a run of values or calls a
+	// binder, which take the owner's entity a run may be linked to.
 	Entity bool
 }
 
@@ -161,8 +161,12 @@ func (m *releaseEmitter) walk(typ storageType, at place, flat bool, depth int) (
 		}
 		m.Used[key] = true
 		m.Imports["-bind "+key] = binder.Package
+		m.Entity = true
 		// A plain call would silently discard a returned error.
-		return fmt.Sprintf("{\nvar release func(*layout.MemoryContext) = %s.%s(%s).Release\nrelease(ctx)\n}\n", name, binder.Name, at.Address()), nil
+		return fmt.Sprintf(
+			"{\nvar release func(*layout.MemoryContext, *layout.CpEntity) = %s.%s(%s).Release\nrelease(ctx, entity)\n}\n",
+			name, binder.Name, at.Address(),
+		), nil
 	default:
 		return "", fmt.Errorf("%w: %s has no ownership rule for %T", errUnsupportedStorage, at.Path, typ)
 	}
