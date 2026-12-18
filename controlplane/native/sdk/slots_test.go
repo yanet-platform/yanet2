@@ -25,10 +25,36 @@ type owner[T any] struct {
 	Allocator layout.BlockAllocator
 	Context   layout.MemoryContext
 	Field     shm.PerWorker[T]
-	Chunks    shm.Chunks[T]
 	Regions   [2]shm.PerWorkerSlice[T]
 	Slice     shm.Slice[T]
 	Records   shm.PerWorker[workerRecord]
+}
+
+// workerArena gives two mappings of the same dirty storage and its owner,
+// with an arena of one page.
+func workerArena[T any](t *testing.T) (*owner[T], *owner[T]) {
+	t.Helper()
+	return newArena[T](t, page)
+}
+
+// newArena gives two mappings of the same dirty storage and its owner, with
+// an arena of the given size, a power of two from a page.
+func newArena[T any](t *testing.T, size uintptr) (*owner[T], *owner[T]) {
+	t.Helper()
+	file, err := os.CreateTemp(t.TempDir(), "workers")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, file.Close()) })
+	require.NoError(t, file.Truncate(int64(page+size)))
+	writer, arena := mapOwner[T](t, file, size)
+	reader, _ := mapOwner[T](t, file, size)
+	data := unsafe.Slice((*byte)(arena), size)
+	for idx := range data {
+		data[idx] = 0xa5
+	}
+	shmalloc.Init(&writer.Allocator)
+	shmalloc.ContextInit(&writer.Context, "workers", &writer.Allocator)
+	shmalloc.PutArena(&writer.Allocator, arena, size)
+	return writer, reader
 }
 
 // mapOwner returns the owner and the start of its arena of the given size,
@@ -249,12 +275,12 @@ func Test_BuildSlots_RefusesLinkedSeed(t *testing.T) {
 	require.ErrorIs(t, sdk.BuildSlots(ctx, &pairs, 1, linkedPair()), sdk.ErrInvalidArgument)
 	require.Zero(t, ctx.BallocCount)
 
-	require.NoError(t, sdk.BuildSlots(ctx, &writer.Records, 2, workerRecord{Values: shm.Chunks[chunkElement]{ChunkLen: 3}}))
+	require.NoError(t, sdk.BuildSlots(ctx, &writer.Records, 2, workerRecord{Values: shm.VSlice[recordElement]{ElemLen: 3}}))
 	for worker := range uint64(2) {
 		record := reader.Records.Slot(worker)
-		require.True(t, record.Values.Table.IsNil())
-		require.EqualValues(t, 3, record.Values.ChunkLen)
-		require.True(t, record.Keys.Ptr.IsNil())
+		require.True(t, record.Values.Extents.IsNil())
+		require.EqualValues(t, 3, record.Values.ElemLen)
+		require.True(t, record.Keys.Extents.IsNil())
 	}
 	sdk.FreeSlots(ctx, &writer.Records)
 	require.NoError(t, sdk.BuildZeroedSlots(ctx, &writer.Records, 2))
@@ -263,17 +289,18 @@ func Test_BuildSlots_RefusesLinkedSeed(t *testing.T) {
 	require.Equal(t, free, shmalloc.FreeSize(&writer.Allocator))
 }
 
-// linkedRecord returns a record whose slice is set, as a copy of a built
-// record's would be. A named result keeps the copy out of sight of vet.
+// linkedRecord returns a record whose run of keys is set, as a copy of a
+// built record's would be. A named result keeps the copy out of sight of vet.
 func linkedRecord() (record workerRecord) {
-	record.Keys.Ptr.Set(new(uint64))
-	record.Keys.Len = 1
+	record.Keys.Extents.Set(new(shm.VMapExtent))
+	record.Keys.ExtentCount = 1
 	return
 }
 
-// linkedPair returns two records, the second of which holds a chunk table.
+// linkedPair returns two records, the second of which links its values to
+// another descriptor.
 func linkedPair() (pair [2]workerRecord) {
-	pair[1].Values.Table.Set(new(int64))
+	pair[1].Values.Next.Set(new(shm.VSlice[byte]))
 	return
 }
 

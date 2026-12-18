@@ -133,7 +133,7 @@ type externalType struct {
 type externalMember struct {
 	Name         string
 	Offset, Size int64
-	// Container is the shm container of a descriptor, Chunks or Slice,
+	// Container is the shm container of a descriptor, VSlice or Slice,
 	// whose element is the view's type argument of index Argument. It is
 	// empty for another member.
 	Container string
