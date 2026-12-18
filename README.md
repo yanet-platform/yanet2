@@ -153,4 +153,5 @@ YANET2 is licensed under the Apache License, Version 2.0.
 ## 🔗 Additional Resources
 
 - [Documentation](docs/)
+- [Upgrading an installation](docs/releasing.md#upgrading-an-installation)
 - [Contributing Guidelines](CONTRIBUTING.md)

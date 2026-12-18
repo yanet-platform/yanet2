@@ -79,6 +79,7 @@ Default to worktrees in `.claude/worktrees/` (Claude) or `.agent-state/worktrees
 - Subject: `feat|fix|refactor|perf|chore|docs|test|build|ci|style(<scope>)[!]: brief` — scope mandatory (lowercase, comma-separated), brief lowercase, no trailing period, no code-level detail. Enforced by the `commit-msg` hook and CI.
 - No `Co-Authored-By` / `Generated with` footers.
 - PR title = commit subject format. Body: bullets starting with a capital and ending with a period, `Closes #<n>.` when applicable, no `## Summary` header, no test-plan section.
+- Mark breaking changes with `!`. Explain the break and migration in PRs and release notes. No cumulative upgrade log.
 - GitHub via `gh`: reads freely, writes (PRs, comments, issues) only when the task asks.
 
 ## Working with agents
