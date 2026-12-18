@@ -157,10 +157,12 @@ func (m *Storage) findInstances() error {
 	}
 	offset := uintptr(0)
 	for idx := range int(count) {
-		address := unsafe.Add(base, offset)
-		if !m.Contains(address, unsafe.Sizeof(layout.DpConfig{})) {
+		// The offset is checked before it forms a pointer, as a pointer
+		// past the end of the storage is invalid even when unused.
+		if size := uintptr(len(m.data)); offset > size || size-offset < unsafe.Sizeof(layout.DpConfig{}) {
 			return fmt.Errorf("instance %d at offset %d lies outside the storage", idx, offset)
 		}
+		address := unsafe.Add(base, offset)
 		dp := (*layout.DpConfig)(address)
 		if err := checkMagic(idx, atomic.LoadUint64(&dp.ReadyMagic)); err != nil {
 			return err
