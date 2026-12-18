@@ -44,6 +44,10 @@ struct dataplane {
 	uint32_t worker_count;
 
 	struct plugin_registry plugins;
+
+	// Backing shared-memory file descriptor kept open for multi-extent
+	// virtual mapping, or -1 when none is open.
+	int storage_fd;
 };
 
 int

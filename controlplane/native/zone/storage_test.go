@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"unsafe"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
@@ -253,4 +255,73 @@ func Test_Storage_ProducersKeepPlacement(t *testing.T) {
 	require.Zero(t, cp%unsafe.Alignof(layout.CpConfig{}), "control-plane zone misaligned")
 	require.GreaterOrEqual(t, cp, dp+unsafe.Sizeof(layout.DpConfig{}), "zones overlap")
 	require.LessOrEqual(t, cp+unsafe.Sizeof(layout.CpConfig{}), end, "control-plane zone past the instance")
+}
+
+// Test_Instance_MapExtents_StitchesOutOfOrderPages verifies that attaching
+// keeps the backing file descriptor open and stitching discontiguous
+// page-aligned extents produces one coherent view across close.
+func Test_Instance_MapExtents_StitchesOutOfOrderPages(t *testing.T) {
+	const pageSize = 4096
+	const totalSize = 6 * pageSize
+
+	path := filepath.Join(t.TempDir(), "yanet-vmap")
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	require.NoError(t, err)
+	require.NoError(t, file.Truncate(totalSize))
+	raw, err := unix.Mmap(int(file.Fd()), 0, totalSize, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, unix.Munmap(raw))
+		require.NoError(t, file.Close())
+	})
+
+	dp := (*layout.DpConfig)(unsafe.Pointer(&raw[0]))
+	cp := (*layout.CpConfig)(unsafe.Pointer(&raw[pageSize]))
+	dp.InstanceCount = 1
+	dp.StorageSize = totalSize
+	dp.CpConfig.Set(cp)
+	dp.VmapPageSize = pageSize
+	dp.VmapVmaBudget = 64
+	dp.ReadyMagic = layout.DpConfigReadyMagic
+
+	// Seed pages 4 and 2 with distinct patterns.
+	raw[4*pageSize] = 0x11
+	raw[4*pageSize+pageSize-1] = 0x22
+	raw[2*pageSize] = 0x33
+	raw[2*pageSize+pageSize-1] = 0x44
+
+	storage, err := zone.Attach(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, storage.Close()) })
+
+	instance := storage.Instances[0]
+	extents := (*[2]layout.ShmVmapExtent)(unsafe.Pointer(&raw[3*pageSize]))
+	extents[0].Block.Set(&raw[4*pageSize])
+	extents[0].Bytes = pageSize
+	extents[1].Block.Set(&raw[2*pageSize])
+	extents[1].Bytes = pageSize
+
+	// Translate extent pointers inside the attached instance's own mapping.
+	instanceMemory := unsafe.Slice((*byte)(unsafe.Pointer(instance.Dp)), totalSize)
+	instExtents := (*[2]layout.ShmVmapExtent)(unsafe.Pointer(&instanceMemory[3*pageSize]))
+	region, err := instance.MapExtents(instExtents[:])
+	require.NoError(t, err)
+	bytes := region.Bytes()
+	require.Len(t, bytes, 2*pageSize)
+	require.Equal(t, byte(0x11), bytes[0])
+	require.Equal(t, byte(0x22), bytes[pageSize-1])
+	require.Equal(t, byte(0x33), bytes[pageSize])
+	require.Equal(t, byte(0x44), bytes[2*pageSize-1])
+
+	bytes[pageSize-1] = 0xAA
+	bytes[pageSize] = 0xBB
+	require.Equal(t, byte(0xAA), raw[4*pageSize+pageSize-1])
+	require.Equal(t, byte(0xBB), raw[2*pageSize])
+
+	require.NoError(t, region.Close())
+	require.NoError(t, region.Close())
+
+	// Empty extent slice is rejected with EINVAL.
+	_, err = instance.MapExtents(nil)
+	require.ErrorIs(t, err, syscall.EINVAL)
 }

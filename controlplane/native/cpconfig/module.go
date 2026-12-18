@@ -190,6 +190,9 @@ func FiniModule(module *layout.CpModule) {
 	module.Objects.Set(nil)
 	module.ObjectCount = 0
 
+	module.Entity.Vmaps.Set(nil)
+	module.Entity.VmapId = 0
+	module.Entity.VmapExtentCount = 0
 	module.Entity.Agent.Set(nil)
 	shmalloc.ContextFini(context)
 }

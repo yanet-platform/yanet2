@@ -171,7 +171,7 @@ struct dp_worker {
 // hold DP_CONFIG_READY_LAYOUT: bump that counter for a layout change the
 // ABI asserts of plugin_abi_assert.h miss, such as a change to the
 // control-plane zone alone.
-#define DP_CONFIG_READY_LAYOUT 0x0015
+#define DP_CONFIG_READY_LAYOUT 0x0016
 #define DP_CONFIG_READY_MAGIC                                                  \
 	(UINT64_C(0xDEAD10CC) << 32 |                                          \
 	 (uint64_t)(YANET_MODULE_ABI_VERSION) << 16 |                          \
@@ -273,8 +273,30 @@ struct dp_config {
 	// Readers check this with acquire ordering before attaching. Observing
 	// the magic guarantees the instance is fully initialised and that
 	// cp_config is not held, so an attacher will not block on the lock.
+	// Keep this field at its existing offset so older readers report a
+	// version mismatch immediately rather than waiting for readiness.
 	uint64_t ready_magic;
+
+	// Fault granularity of the backing shared-memory file in bytes.
+	//
+	// Published once backing storage is attached so control-plane builders
+	// know the alignment required for multi-extent virtual mappings.
+	uint64_t vmap_page_size;
+
+	// Conservative per-instance admission bound on active multi-extent
+	// virtual memory areas per generation.
+	//
+	// Computed from the kernel map limit minus baseline process mappings
+	// and a growth margin, partitioned across all instances sharing the
+	// process with twofold replacement headroom, or zero when the backing
+	// page size exceeds the allocator's alignment guarantee.
+	uint64_t vmap_vma_budget;
 };
+
+_Static_assert(
+	offsetof(struct dp_config, ready_magic) == 1416,
+	"struct dp_config.ready_magic offset must stay fixed for version checks"
+);
 
 // The harness round lock, reached through its fixed-size storage.
 static inline pthread_mutex_t *
@@ -339,12 +361,14 @@ dp_config_device_rss_queue_count(
 // Prepares a generation for its workers, once per generation, or refuses
 // it.
 //
-// Runs the commit handlers of the generation's new config items and the
-// execution-context commit handlers of every worker's context, then
-// records the commit. Returns 0, also for the generation committed last,
-// or the negative errno of a refusal, which the generation's verdict
-// describes. A refusal records nothing, so no worker switches to the
-// generation and the previous one stays committed. Runs inside the
+// Mounts the virtual mappings of the entities the generation adds within
+// its mapping budget, runs the commit handlers of its new config items and
+// the execution-context commit handlers of every worker's context, then
+// retires the mappings of the entities it drops and records the commit.
+// Returns 0, also for the generation committed last, or the negative
+// errno of a refusal, which the generation's verdict describes. A refusal
+// unmaps this pass's mappings and records nothing, so no worker switches
+// to the generation and the previous one stays committed. Runs inside the
 // dataplane address space, single-writer under a process-wide lock. An
 // absent generation commits nothing.
 int

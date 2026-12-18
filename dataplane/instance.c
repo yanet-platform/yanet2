@@ -9,6 +9,7 @@
 
 #include "common/memory_address.h"
 #include "lib/controlplane/config/zone.h"
+#include "lib/dataplane/config/vmap.h"
 #include "lib/dataplane/config/zone.h"
 #include "lib/logging/log.h"
 
@@ -54,12 +55,17 @@ config_assigner_thread(void *arg) {
 		struct cp_config_gen *published =
 			cp_config_current_gen(cp_config);
 		if (published != last_assigned) {
+			// Reap after observing the new publication so any
+			// retirement whose workers already acknowledged the
+			// prior generation unmaps before the new mounts run.
+			dp_vmap_reap(dp_config);
 			dp_config_assign_worker_ectxs(dp_config, published);
 			last_assigned = published;
 		}
 		// A publisher waits for this verdict before it publishes, so
 		// the proposal follows the switch to the generation before it.
 		dp_config_prepare_proposal(dp_config);
+		dp_vmap_reap(dp_config);
 
 		if (__atomic_load_n(&config_assigner_stop, __ATOMIC_ACQUIRE)) {
 			break;

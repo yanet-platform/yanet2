@@ -94,7 +94,9 @@
 // 68: the execution-context commit handlers of modules and objects return
 // zero or a negative errno that refuses the generation, struct cp_config
 // gained the proposal slot and struct cp_config_gen the verdict record.
-#define YANET_MODULE_ABI_VERSION 68
+// 69: struct cp_entity gained multi-extent virtual mapping metadata, and
+// struct dp_config gained the backing page size and VMA budget.
+#define YANET_MODULE_ABI_VERSION 69
 
 // Symbol name a module .so exports carrying its compiled-against
 // YANET_MODULE_ABI_VERSION, as a uint32_t global.

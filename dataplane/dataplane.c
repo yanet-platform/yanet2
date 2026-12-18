@@ -35,6 +35,7 @@
 #include "lib/dataplane/config/object_loader.h"
 #include "lib/dataplane/config/plugin_loader.h"
 #include "lib/dataplane/config/topology.h"
+#include "lib/dataplane/config/vmap.h"
 #include "lib/dataplane/packet/data.h"
 #include "lib/dataplane/packet/packet.h"
 #include "lib/dataplane/worker/counters.h"
@@ -622,6 +623,7 @@ dataplane_init(
 	struct dataplane_config *config
 ) {
 	void *bin_hndl = dlopen(NULL, RTLD_NOW | RTLD_GLOBAL);
+	dataplane->storage_fd = -1;
 
 	if (config->instance_count > DATAPLANE_MAX_INSTANCES) {
 		LOG(ERROR,
@@ -699,11 +701,12 @@ dataplane_init(
 	}
 
 	long page_size = file_page_size(mem_fd);
-	close(mem_fd);
 	if (page_size <= 0) {
+		close(mem_fd);
 		LOG(ERROR, "failed to get storage page size");
 		return -1;
 	}
+	dataplane->storage_fd = mem_fd;
 
 	assert((uintptr_t)storage % page_size == 0);
 
@@ -786,6 +789,20 @@ dataplane_init(
 			    instance_idx);
 			return -1;
 		}
+		instance->dp_config->instance_idx = instance_idx;
+		instance->dp_config->instance_count = dataplane->instance_count;
+		if (dp_vmap_attach_storage(
+			    instance->dp_config,
+			    dataplane->storage_fd,
+			    (uint8_t *)storage + instance_offset,
+			    (uint64_t)instance_offset,
+			    instance_size
+		    ) != 0) {
+			LOG(ERROR,
+			    "failed to attach vmap storage for instance %u",
+			    instance_idx);
+			return -1;
+		}
 		instance->dp_config->packet_recirc_limit =
 			config->packet_recirc_limit;
 
@@ -805,8 +822,6 @@ dataplane_init(
 				sizeof(ports[idx].device_name));
 		}
 
-		instance->dp_config->instance_idx = instance_idx;
-		instance->dp_config->instance_count = dataplane->instance_count;
 		instance->config_assigner_started = false;
 
 		static const char *default_modules[] = {
@@ -1349,6 +1364,20 @@ dataplane_stop(struct dataplane *dataplane) {
 		dataplane_instance_config_assigner_stop(
 			dataplane->instances + instance_idx
 		);
+	}
+
+	for (uint32_t instance_idx = 0;
+	     instance_idx < dataplane->instance_count;
+	     ++instance_idx) {
+		if (dataplane->instances[instance_idx].dp_config != NULL) {
+			dp_vmap_detach_storage(
+				dataplane->instances[instance_idx].dp_config
+			);
+		}
+	}
+	if (dataplane->storage_fd >= 0) {
+		close(dataplane->storage_fd);
+		dataplane->storage_fd = -1;
 	}
 
 	return 0;
