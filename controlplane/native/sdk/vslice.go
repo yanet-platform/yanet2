@@ -5,6 +5,7 @@ package sdk
 import (
 	"fmt"
 	"math"
+	"math/bits"
 	"slices"
 	"sync/atomic"
 	"unsafe"
@@ -99,6 +100,40 @@ func BuildZeroedVSlice[T any](
 		}
 	}
 	return buildSplitVSlice(ctx, entity, cp, field, rawBytes, elemLen, pageSize)
+}
+
+// ChargeVSlice returns the bytes BuildZeroedVSlice takes from the
+// allocator's free lists for count values of T when every block it asks for
+// is free: the block or extents and the extent table. The page size is the
+// one the entity's dataplane splits slices at, its VmapPageSize, and zero
+// for an entity that maps none. It refuses the counts BuildZeroedVSlice
+// refuses under that page size.
+func ChargeVSlice[T any](count, pageSize uint64) (uint64, error) {
+	if count == 0 {
+		return 0, nil
+	}
+	elementSize := uint64(unsafe.Sizeof(*new(T)))
+	if elementSize == 0 || count > math.MaxUint64/elementSize {
+		return 0, fmt.Errorf("%w: invalid virtual slice of %d elements of %d bytes", ErrInvalidArgument, count, elementSize)
+	}
+	rawBytes := count * elementSize
+	extent := uint64(unsafe.Sizeof(shm.VMapExtent{}))
+	splittable := pageSize != 0 && pageSize&(pageSize-1) == 0 && pageSize <= shmalloc.MaxAlign
+	if !splittable || singleBlockFits(rawBytes, pageSize) {
+		if rawBytes > shmalloc.MaxSize {
+			return 0, fmt.Errorf("%w: %d bytes exceed one block and the dataplane maps no multi-extent slices", ErrInvalidArgument, rawBytes)
+		}
+		return uint64(shmalloc.Charge(uintptr(rawBytes)) + shmalloc.Charge(uintptr(extent))), nil
+	}
+	if rawBytes > math.MaxUint64-(pageSize-1) {
+		return 0, fmt.Errorf("%w: virtual slice byte length overflow", ErrInvalidArgument)
+	}
+	needBytes := alignUp(rawBytes, pageSize)
+	extents := needBytes/shmalloc.MaxSize + uint64(bits.OnesCount64(needBytes%shmalloc.MaxSize))
+	if extents > shmalloc.MaxSize/extent {
+		return 0, fmt.Errorf("%w: %d bytes need more extents than one extent table holds", ErrInvalidArgument, needBytes)
+	}
+	return needBytes + uint64(shmalloc.Charge(uintptr(extents*extent))), nil
 }
 
 // singleBlockFits reports whether one block serves a request at no more

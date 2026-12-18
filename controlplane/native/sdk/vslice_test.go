@@ -224,7 +224,8 @@ func Test_BuildZeroedVSlice_EmptyAndSingleExtent(t *testing.T) {
 // Test_BuildZeroedVSlice_SplitPolicy verifies that a request takes one
 // unlinked block when splitting cannot save a page or the dataplane maps no
 // multi-extent slices, and splits into linked power-of-two extents of whole
-// pages otherwise, charging the allocator exactly its blocks and table.
+// pages otherwise, charging the allocator exactly its blocks and table, as
+// ChargeVSlice predicts.
 func Test_BuildZeroedVSlice_SplitPolicy(t *testing.T) {
 	const page = 4096
 	cases := []struct {
@@ -245,9 +246,12 @@ func Test_BuildZeroedVSlice_SplitPolicy(t *testing.T) {
 			field := allocVSlice[byte](t, fixture)
 			defer shmalloc.FreeNode(fixture.context, field, 0)
 			freeBefore := shmalloc.FreeSize(fixture.allocator)
+			charge, err := sdk.ChargeVSlice[byte](tc.rawBytes, tc.pageSize)
+			require.NoError(t, err)
 
 			require.NoError(t, sdk.BuildZeroedVSlice(fixture.context, fixture.entity, field, tc.rawBytes))
 			require.Equal(t, freeBefore-tc.wantCharge, shmalloc.FreeSize(fixture.allocator))
+			require.EqualValues(t, tc.wantCharge, charge)
 			require.EqualValues(t, len(tc.wantExtents), field.ExtentCount)
 			require.Equal(t, tc.rawBytes, field.ElemLen)
 			extents := unsafe.Slice(field.Extents.Get(), field.ExtentCount)
@@ -452,9 +456,9 @@ func Test_BuildZeroedVSlice_FragmentedPool(t *testing.T) {
 	}
 }
 
-// Test_VSlice_ValidationErrors verifies that unrepresentable builds and a
-// free by an entity that does not link the descriptor fail with
-// ErrInvalidArgument without changing shared memory.
+// Test_VSlice_ValidationErrors verifies that unrepresentable builds, their
+// charges and a free by an entity that does not link the descriptor fail
+// with ErrInvalidArgument without changing shared memory.
 func Test_VSlice_ValidationErrors(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -463,17 +467,25 @@ func Test_VSlice_ValidationErrors(t *testing.T) {
 	}{
 		{"zero-sized element", 4096, func(t *testing.T, fixture *vsliceFixture, _ *shm.VSlice[byte]) error {
 			var field shm.VSlice[struct{}]
+			_, err := sdk.ChargeVSlice[struct{}](1, 4096)
+			require.ErrorIs(t, err, sdk.ErrInvalidArgument)
 			return sdk.BuildZeroedVSlice(fixture.context, fixture.entity, &field, 1)
 		}},
 		{"byte length overflow", 4096, func(t *testing.T, fixture *vsliceFixture, _ *shm.VSlice[byte]) error {
 			var field shm.VSlice[element104]
+			_, err := sdk.ChargeVSlice[element104](math.MaxUint64, 4096)
+			require.ErrorIs(t, err, sdk.ErrInvalidArgument)
 			return sdk.BuildZeroedVSlice(fixture.context, fixture.entity, &field, math.MaxUint64)
 		}},
 		// It must fail before it reserves bookkeeping on the Go heap.
 		{"past one extent table", 4096, func(t *testing.T, fixture *vsliceFixture, field *shm.VSlice[byte]) error {
+			_, err := sdk.ChargeVSlice[byte](1<<63, 4096)
+			require.ErrorIs(t, err, sdk.ErrInvalidArgument)
 			return sdk.BuildZeroedVSlice(fixture.context, fixture.entity, field, 1<<63)
 		}},
 		{"past one block on 1 GiB pages", 1 << 30, func(t *testing.T, fixture *vsliceFixture, field *shm.VSlice[byte]) error {
+			_, err := sdk.ChargeVSlice[byte](shmalloc.MaxSize+1, 1<<30)
+			require.ErrorIs(t, err, sdk.ErrInvalidArgument)
 			return sdk.BuildZeroedVSlice(fixture.context, fixture.entity, field, shmalloc.MaxSize+1)
 		}},
 		{"free by another entity", 4096, func(t *testing.T, fixture *vsliceFixture, field *shm.VSlice[byte]) error {

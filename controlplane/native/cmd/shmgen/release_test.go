@@ -193,7 +193,7 @@ func (*metadata) Release(*layout.MemoryContext) error { return nil }`, "cannot u
 }
 
 // Test_Rust_ReleaseWorkerRecords verifies that the generated release frees
-// a PerWorker of records that own chunks, a slice and a component bound by
+// a PerWorker of records that own two runs and a component bound by
 // the path of its generic view, a PerWorker of the component itself, bound
 // by the exact binder of its instance in place of the path's, and a
 // PerWorker of plain values, so the allocator's free size returns to its
@@ -228,9 +228,10 @@ func Test_Rust_ReleaseWorkerRecords(t *testing.T) {
 		`Peers\s+slab\.Storage\[Peer\]\n`,
 		`sdk\.FreeSlots\(ctx, &m\.Body\.Counts\)\n`,
 		`sdk\.FreePerWorker\(ctx, &m\.Body\.Flows, func\(ctx \*layout\.MemoryContext, record \*Flow\) \{\n`,
+		`entity := &m\.Header\.Entity\n`,
 		`adapter\.Bind\(&record\.Peers\)\.Release\n`,
-		`sdk\.FreeSlice\(ctx, &record\.Keys\)\n`,
-		`sdk\.FreeChunks\(ctx, &record\.Order\)\n`,
+		`_ = sdk\.FreeVSlice\(ctx, entity, &record\.Keys\)\n`,
+		`_ = sdk\.FreeVSlice\(ctx, entity, &record\.Order\)\n`,
 		`sdk\.FreePerWorker\(ctx, &m\.Body\.Slabs, func\(ctx \*layout\.MemoryContext, record \*slab\.Storage\[uint32\]\) \{\n`,
 		`adapter\.BindWords\(record\)\.Release\n`,
 	} {
@@ -249,8 +250,8 @@ import (
 )
 type MemoryContext = native.MemoryContext
 type CpObject struct {
-	Entity struct{ MemoryContext MemoryContext }
-	_      [256 - unsafe.Sizeof(MemoryContext{})]byte
+	Entity native.CpEntity
+	_      [256 - unsafe.Sizeof(native.CpEntity{})]byte
 }
 `), 0o600))
 	slab := fixtureOptions(t, binary)
@@ -260,7 +261,7 @@ type CpObject struct {
 import "github.com/yanet-platform/yanet2/controlplane/native/shm"
 type Storage[E any] struct {
 	Free  uint64
-	Slots shm.Chunks[E]
+	Slots shm.VSlice[E]
 }
 `), 0o600))
 	adapter := fixtureOptions(t, binary)
@@ -275,7 +276,7 @@ import (
 type binding[E any] struct{ view *slab.Storage[E] }
 func Bind[E any](view *slab.Storage[E]) binding[E] { return binding[E]{view} }
 func BindWords(view *slab.Storage[uint32]) binding[uint32] { return binding[uint32]{view} }
-func (m binding[E]) Release(ctx *native.MemoryContext) { sdk.FreeChunks(ctx, &m.view.Slots) }
+func (m binding[E]) Release(ctx *native.MemoryContext) { _ = sdk.FreeVSlice(ctx, nil, &m.view.Slots) }
 `), 0o600))
 	output, err := runRustViews(t, opts, `
 import (
@@ -298,15 +299,16 @@ func TestWorkerRelease(t *testing.T) {
 	shmalloc.PutArena(allocator, unsafe.Pointer(&m.Arena[0]), uintptr(len(m.Arena)))
 	start := shmalloc.FreeSize(allocator)
 	body := &m.Object.Body
-	geometry := sdk.ChunkGeometry{Len: 8, ChunkLen: 3}
+	// The entity has no agent, so every run takes one block.
+	entity := &m.Object.Header.Entity
 	err := sdk.BuildPerWorker(ctx, &body.Flows, 2, func(worker uint64, record *layout.Flow) error {
-		if err := sdk.BuildChunks(ctx, &record.Order, geometry); err != nil {
+		if err := sdk.BuildZeroedVSlice(ctx, entity, &record.Order, 8); err != nil {
 			return err
 		}
-		if err := sdk.BuildZeroedSlice(ctx, &record.Keys, 5); err != nil {
+		if err := sdk.BuildZeroedVSlice(ctx, entity, &record.Keys, 5); err != nil {
 			return err
 		}
-		return sdk.BuildChunks(ctx, &record.Peers.Slots, geometry)
+		return sdk.BuildZeroedVSlice(ctx, entity, &record.Peers.Slots, 8)
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -315,7 +317,7 @@ func TestWorkerRelease(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = sdk.BuildPerWorker(ctx, &body.Slabs, 2, func(worker uint64, record *slab.Storage[uint32]) error {
-		return sdk.BuildChunks(ctx, &record.Slots, geometry)
+		return sdk.BuildZeroedVSlice(ctx, entity, &record.Slots, 8)
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -355,7 +357,7 @@ func Test_Release_RejectsUnclassifiedStorage(t *testing.T) {
 		{"bound external element", &containerType{Name: "Slice", Element: &externalType{Identity: "Joint", Size: 8}}, "m.Body[]"},
 		{"zero-sized slice element", &containerType{Name: "Slice", Element: &arrayType{Element: &integerType{Size: 1}}}, "zero-sized"},
 		{"nested slice", &containerType{Name: "Slice", Element: row}, "m.Body[].Row"},
-		{"inactive payload", &containerType{Name: "Chunks", Element: variant}, "m.Body[].Busy.Row"},
+		{"inactive payload", &containerType{Name: "VSlice", Element: variant}, "m.Body[].Busy.Row"},
 		{"inactive payload of a worker", &containerType{Name: "PerWorker", Element: variant}, "m.Body[].Busy.Row"},
 		{"box in a worker's record", &containerType{Name: "PerWorker", Element: boxed}, "m.Body[].Boxed"},
 		{"unbound view in a worker's record", &containerType{Name: "PerWorker", Element: unbound}, "m.Body[].Table"},
@@ -384,15 +386,15 @@ func Test_Release_RejectsUnclassifiedStorage(t *testing.T) {
 // a generic view bound by its path.
 func Test_Release_WorkerRecords(t *testing.T) {
 	element := &integerType{Size: 8}
-	chunks := &containerType{Name: "Chunks", Element: element}
+	run := &containerType{Name: "VSlice", Element: element}
 	view := &externalType{
 		Identity: "adapter::Storage<u64>", Name: "Storage", Package: "example.com/adapter",
 		Base: "adapter::Storage", Arguments: []storageType{element},
 	}
 	record := &recordType{Identity: "Record", Name: "Record", Fields: []storageField{
-		{Name: "order", Type: chunks},
-		{Name: "count", Offset: 24, Type: element},
-		{Name: "rows", Offset: 32, Type: &arrayType{Count: 2, Element: view}},
+		{Name: "order", Type: run},
+		{Name: "count", Offset: 40, Type: element},
+		{Name: "rows", Offset: 48, Type: &arrayType{Count: 2, Element: view}},
 	}}
 	for _, tc := range []struct {
 		name string
@@ -400,14 +402,14 @@ func Test_Release_WorkerRecords(t *testing.T) {
 		want string
 	}{
 		{"plain values", &containerType{Name: "PerWorker", Element: element}, "sdk.FreeSlots(ctx, &m.Body)\n"},
-		{"descriptors", &containerType{Name: "PerWorker", Element: chunks},
-			"sdk.FreePerWorker(ctx, &m.Body, func(ctx *layout.MemoryContext, record *shm.Chunks[uint64]) {\n" +
-				"sdk.FreeChunks(ctx, record)\n})\n"},
+		{"descriptors", &containerType{Name: "PerWorker", Element: run},
+			"sdk.FreePerWorker(ctx, &m.Body, func(ctx *layout.MemoryContext, record *shm.VSlice[uint64]) {\n" +
+				"_ = sdk.FreeVSlice(ctx, entity, record)\n})\n"},
 		{"records", &containerType{Name: "PerWorker", Element: record},
 			"sdk.FreePerWorker(ctx, &m.Body, func(ctx *layout.MemoryContext, record *Record) {\n" +
 				"for idx0 := 1; idx0 >= 0; idx0-- {\n{\n" +
 				"var release func(*layout.MemoryContext) = adapter.Bind(&record.Rows[idx0]).Release\nrelease(ctx)\n}\n}\n" +
-				"sdk.FreeChunks(ctx, &record.Order)\n})\n"},
+				"_ = sdk.FreeVSlice(ctx, entity, &record.Order)\n})\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			views, err := newGoEmitter(&typeGraph{}, "layout", "")
