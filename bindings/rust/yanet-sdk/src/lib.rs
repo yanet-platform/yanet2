@@ -67,23 +67,23 @@
 //! share, such as a flow table, is a `PerWorker<[T]>` field: a region of
 //! values per worker, each its own block, built from one value repeated over a
 //! length chosen at build time, which the handler opens in place through the
-//! [`WorkerSlice`] handle its prepare step keeps. State too large for one
-//! block, such as a session table, is a `PerWorker<Chunks<T>>` field: a
-//! [`Chunks`] descriptor per worker, whose chunks of values are each a block of
-//! their own, which the handler opens through the [`WorkerChunks`] handle to a
-//! [`ChunksMut`] addressing them by one index.
+//! [`WorkerSlice`] handle its prepare step keeps. State of a length each
+//! worker's build chooses, of any size, such as a session table, is a
+//! `PerWorker<VSlice<T>>` field: a [`VSlice`] descriptor per worker, whose
+//! values lie in one block or in several the dataplane maps into one range,
+//! which the handler opens through the same [`WorkerSlice`] handle, one
+//! address and a length either way.
 //!
 //! [`macro@Storage`] derives a component's record, what each of its fields
 //! borrows without placement, and its preparation and opening. A borrowed
-//! value is stored as it is, a slice by a [`Slice`] descriptor, chunks by a
-//! [`Chunks`] descriptor and a nested component by its own record, named
-//! through the [`trait@Storage`] trait. A parent places the record, as
-//! `PerWorker<R>` places one whole record per worker, which stays private to
-//! that worker, and its handle prepares the record to the component's
-//! prepared value. Values without the loan live in the record and are copied
-//! at preparation and on each [`Cx::split`]. A larger `#[derive(Open)]` view
-//! can include that component alongside counters, links or separately
-//! supplied values.
+//! value is stored as it is, a slice by a [`VSlice`] descriptor and a nested
+//! component by its own record, named through the [`trait@Storage`] trait. A
+//! parent places the record, as `PerWorker<R>` places one whole record per
+//! worker, which stays private to that worker, and its handle prepares the
+//! record to the component's prepared value. Values without the loan live in
+//! the record and are copied at preparation and on each [`Cx::split`]. A larger
+//! `#[derive(Open)]` view can include that component alongside counters, links
+//! or separately supplied values.
 //!
 //! State that outlives the configurations, rebuilt whole on every update, is
 //! an [`Object`]: built the same way, with counters of the object's own,
@@ -169,20 +169,20 @@ pub use yanet_sys::{
         lpm::{Lpm4, Lpm6, LpmKey},
     },
     dp::{
-        AsObjectLink, Batch, BoundCounter, BoundTaggedCounters, Chunks, ChunksMut, CommitCx, Counter, CounterLayout,
-        CounterRef, Cx, Device, DeviceRef, Gauge, Lend, Module, ModuleConfig, ModuleCx, Object, ObjectCommitCx,
-        ObjectConfig, ObjectCounter, ObjectLink, ObjectRef, ObjectSlice, ObjectsMut, Open, OuterDscp, Packet,
-        PacketMeta, PacketView, ParseError, PerWorker, PhysicalPort, PrepareCx, Record, RecordOf, Refusal, ResizeError,
-        Rss, Slice, Storage, TaggedCounter, TaggedCounters, TaggedCountersRef, Traffic, TunnelError, Verdict,
-        WorkerChunks, WorkerSlice, WorkerSlot,
+        AsObjectLink, Batch, BoundCounter, BoundTaggedCounters, CommitCx, Counter, CounterLayout, CounterRef, Cx,
+        Device, DeviceRef, Gauge, Lend, Module, ModuleConfig, ModuleCx, Object, ObjectCommitCx, ObjectConfig,
+        ObjectCounter, ObjectLink, ObjectRef, ObjectSlice, ObjectsMut, Open, OuterDscp, Packet, PacketMeta, PacketView,
+        ParseError, PerWorker, PhysicalPort, PrepareCx, Record, RecordOf, Refusal, ResizeError, Rss, Storage,
+        TaggedCounter, TaggedCounters, TaggedCountersRef, Traffic, TunnelError, VSlice, Verdict, WorkerSlice,
+        WorkerSlot,
     },
 };
 
 /// Everything a module crate usually imports.
 pub mod prelude {
     pub use crate::{
-        Batch, BoundCounter, Chunks, ChunksMut, Counter, CounterRef, Cx, Device, Module, Open, Packet, PerWorker,
-        PrepareCx, Refusal, ShmBox, ShmLayout, Slice, Storage, Traffic, Verdict, WorkerChunks, WorkerSlice, WorkerSlot,
+        Batch, BoundCounter, Counter, CounterRef, Cx, Device, Module, Open, Packet, PerWorker, PrepareCx, Refusal,
+        ShmBox, ShmLayout, Storage, Traffic, VSlice, Verdict, WorkerSlice, WorkerSlot,
     };
 }
 
@@ -241,18 +241,18 @@ mod doctests {
     /// ```
     struct PerWorkerRegionEdgeRefused;
 
-    /// A chunked field must reject owned edges too, even though its table
-    /// stores only offsets.
+    /// A per-worker run of values must reject owned edges too, even though
+    /// its descriptor stores only offsets.
     ///
     /// ```compile_fail,E0277
-    /// use yanet_sdk::{Chunks, PerWorker, ShmBox, ShmLayout};
+    /// use yanet_sdk::{PerWorker, ShmBox, ShmLayout, VSlice};
     /// #[derive(ShmLayout)]
     /// #[repr(C)]
     /// struct Config {
-    ///     edges: PerWorker<Chunks<ShmBox<[u64]>>>,
+    ///     edges: PerWorker<VSlice<ShmBox<[u64]>>>,
     /// }
     /// ```
-    struct PerWorkerChunkEdgeRefused;
+    struct PerWorkerVSliceEdgeRefused;
 
     /// A per-worker region accepts plain values.
     ///
@@ -284,7 +284,7 @@ mod doctests {
     ///     slot: PerWorker<T>,
     ///     fixed: PerWorker<[T; 17]>,
     ///     region: PerWorker<[T]>,
-    ///     chunks: PerWorker<Chunks<T>>,
+    ///     run: PerWorker<VSlice<T>>,
     /// }
     ///
     /// fn stride<T: Copy + ShmLayout>(_: &PerWorker<T>) -> usize {
@@ -294,10 +294,10 @@ mod doctests {
     /// fn prepare<'p>(state: &'p State<u64>, cx: &impl PrepareCx<'p>) {
     ///     let _ = stride(&state.slot);
     ///     let _ = stride(&state.fixed);
-    ///     let _: WorkerSlot<'p, u64> = state.slot.handle(cx);
-    ///     let _: WorkerSlot<'p, [u64; 17]> = state.fixed.handle(cx);
+    ///     let _: Result<WorkerSlot<'p, u64>, Refusal> = state.slot.handle(cx);
+    ///     let _: Result<WorkerSlot<'p, [u64; 17]>, Refusal> = state.fixed.handle(cx);
     ///     let _: WorkerSlice<'p, u64> = state.region.handle(cx);
-    ///     let _: WorkerChunks<'p, u64> = state.chunks.handle(cx);
+    ///     let _: Result<WorkerSlice<'p, u64>, Refusal> = state.run.handle(cx);
     /// }
     ///
     /// assert_eq!(128, PerWorker::<u64>::STRIDE);

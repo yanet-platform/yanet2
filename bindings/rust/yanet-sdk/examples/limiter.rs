@@ -148,7 +148,7 @@ impl Module for Limiter {
         Ok(LimitsPrepared {
             networks: config.networks.resolve(cx),
             budget: config.budget,
-            used: config.used.handle(cx),
+            used: config.used.handle(cx)?,
             passed: config.passed.resolve(cx),
             dropped: config.dropped.resolve(cx),
             sessions: config.sessions.handle(cx),
