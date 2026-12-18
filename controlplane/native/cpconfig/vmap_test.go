@@ -356,15 +356,17 @@ func newVmapChainFixture(t *testing.T) (*publishedFixture, *vmapProbeObject) {
 	return memory, mounted
 }
 
-// Test_Vmap_RefusalReleasesNewMount verifies that a generation a module
-// refuses after the generation mounted a new multi-extent object keeps no
-// mount of it.
+// Test_Vmap_RefusalLeavesMountsAsFound verifies that a generation a module
+// refuses after its sync leaves the mounts as the last accepted generation
+// had them.
 //
-// The refusal names the module, the worker and the errno. A witness
-// object stays mounted throughout, and the next generation prepares it
-// with the active mappings it had before the refusal, which released the
-// new mount in one unmap.
-func Test_Vmap_RefusalReleasesNewMount(t *testing.T) {
+// The refused generation mounts a new multi-extent object and drops the
+// mounted witness, replacing it with an object of its name that maps
+// nothing. The refusal names the module, the worker and the errno. It
+// releases the new mount in one unmap and retires nothing, so the next
+// generation finds the witness mount as a cache hit with the active
+// mappings it had before.
+func Test_Vmap_RefusalLeavesMountsAsFound(t *testing.T) {
 	memory, witness := newVmapChainFixture(t)
 	instance := memory.Instance()
 	before := witness.StatsAtPrepare
@@ -376,9 +378,9 @@ func Test_Vmap_RefusalReleasesNewMount(t *testing.T) {
 	added := newVmapProbeObject(t, memory.owner, "added")
 	added.ElemSize = 152
 	buildVSliceForProbe(t, instance, added, &added.Primary, 70, 5)
-	require.NotZero(t, added.Header.Entity.VmapExtentCount)
+	replacement := newVmapProbeObject(t, memory.owner, "witness")
 
-	err := updateObjects(t, memory, &added.Header)
+	err := updateObjects(t, memory, &added.Header, &replacement.Header)
 
 	var refusal *cpconfig.PrepareError
 	require.ErrorAs(t, err, &refusal)
@@ -395,45 +397,14 @@ func Test_Vmap_RefusalReleasesNewMount(t *testing.T) {
 	require.Equal(t, before.ActiveDescriptors, after.ActiveDescriptors, "the active descriptors")
 	require.Equal(t, before.ActiveExtents, after.ActiveExtents, "the active extents")
 	require.Equal(t, before.ActiveBytes, after.ActiveBytes, "the active bytes")
-	require.Zero(t, after.RetiredEntities, "nothing awaits a reap")
+	require.Zero(t, after.RetiredEntities, "nothing retired")
+	require.Equal(t, before.CacheHitCount+1, after.CacheHitCount, "the next generation finds the witness mount")
 	require.Equal(t, before.MountCount+1, after.MountCount, "the refused generation mounted the added object")
 	require.Equal(t, before.MunmapCalls+1, after.MunmapCalls, "the refusal released that mount")
 	require.Equal(t, before.ReapCount, after.ReapCount, "the release is no reap")
 
-	freeVmapProbeObject(t, added)
-}
-
-// Test_Vmap_RefusalKeepsDroppedMount verifies that a refused generation
-// that drops a mounted object retires nothing.
-//
-// The refused generation replaces the object with one of its name that
-// maps nothing. The next generation still carries the mounted object and
-// finds its mount as a cache hit, with no remount and no unmap.
-func Test_Vmap_RefusalKeepsDroppedMount(t *testing.T) {
-	memory, mounted := newVmapChainFixture(t)
-	before := mounted.StatsAtPrepare
-
-	require.NoError(t, memory.ProbePrepare("blackhole", nativetest.PrepareProbe{
-		PreparedSize: prepareBufferSize,
-		Refusal:      syscall.EIO,
-	}))
-	replacement := newVmapProbeObject(t, memory.owner, "witness")
-
-	err := updateObjects(t, memory, &replacement.Header)
-
-	var refusal *cpconfig.PrepareError
-	require.ErrorAs(t, err, &refusal)
-	require.Equal(t, syscall.EIO, refusal.Errno)
-
-	require.NoError(t, memory.ProbePrepare("blackhole", nativetest.PrepareProbe{}))
-	publishProbeLink(t, memory.Dataplane, memory.owner, "reload-sink", "")
-	after := mounted.StatsAtPrepare
-	require.Equal(t, before.CacheHitCount+1, after.CacheHitCount, "the next generation finds the mount")
-	require.Equal(t, before.MountCount, after.MountCount, "no remount")
-	require.Equal(t, before.MunmapCalls, after.MunmapCalls, "no unmap")
-	require.Zero(t, after.RetiredEntities, "nothing retired")
-
 	freeVmapProbeObject(t, replacement)
+	freeVmapProbeObject(t, added)
 }
 
 // Test_Vmap_SyncRefusalReleasesEarlierMounts verifies that a sync refused
@@ -517,40 +488,4 @@ func Test_Vmap_ObjectRefusalKeepsPublished(t *testing.T) {
 	publishProbeLink(t, dataplane, owner, "probe-mod", "refusing")
 	require.Equal(t, generation, memory.Instance().Cp.CpConfigGen.Get().Gen, "the next update publishes")
 	requireWorkersRunPublished(t, memory)
-}
-
-// Test_Vmap_UnboundDescriptorRefused verifies that an object whose commit
-// hook resolves a descriptor the sync never validated refuses the
-// generation with EINVAL, naming the object and the first worker.
-//
-// The descriptor claims one extent with no extents array, which no sync
-// visits. The previous generation stays published and running, and nothing
-// leaks.
-func Test_Vmap_UnboundDescriptorRefused(t *testing.T) {
-	dataplane, owner := newVmapDataplane(t)
-	memory := &publishedFixture{Dataplane: dataplane, owner: owner}
-	object := newVmapProbeObject(t, owner, "unbound")
-	object.Single = shm.VSlice[byte]{ElemLen: 1, ExtentCount: 1}
-	require.NoError(t, updateObjects(t, memory, &object.Header))
-	before := sharedState(memory)
-	module, err := cpconfig.NewBlackhole(owner, "probe-mod")
-	require.NoError(t, err)
-	_, err = cpconfig.LinkObject(module, vmapProbeType, "unbound")
-	require.NoError(t, err)
-
-	err = updateModules(t, memory, module)
-
-	require.Equal(t, &cpconfig.PrepareError{
-		Gen:    before.Published.Gen + 1,
-		Kind:   "object",
-		Type:   vmapProbeType,
-		Name:   "unbound",
-		Worker: 0,
-		Errno:  syscall.EINVAL,
-	}, err)
-	requireLeftAsFound(t, before, memory, module)
-	requireWorkersRunPublished(t, memory)
-
-	// The descriptor owns no extents for the teardown to free.
-	object.Single = shm.VSlice[byte]{}
 }

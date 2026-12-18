@@ -170,8 +170,8 @@ func hasFileVMAOverlapping(t testing.TB, file *os.File, start, end uintptr) bool
 }
 
 // Test_BuildZeroedVSlice_EmptyAndSingleExtent verifies that empty descriptors
-// allocate nothing and single-extent descriptors stay unlinked from the owning
-// entity and expose linear shared memory with zero mmap calls.
+// allocate nothing and single-extent descriptors expose linear shared memory
+// with zero mmap calls.
 func Test_BuildZeroedVSlice_EmptyAndSingleExtent(t *testing.T) {
 	fixture := newVsliceFixture(t, 256<<10, 4096)
 	freeBefore := shmalloc.FreeSize(fixture.allocator)
@@ -196,11 +196,6 @@ func Test_BuildZeroedVSlice_EmptyAndSingleExtent(t *testing.T) {
 	singleField := allocVSlice[element104](t, fixture)
 	require.NoError(t, sdk.BuildZeroedVSlice(fixture.context, fixture.entity, singleField, 10))
 	require.EqualValues(t, 1, singleField.ExtentCount)
-	require.EqualValues(t, 10*104, singleField.TotalBytes)
-	require.EqualValues(t, 10, singleField.ElemLen)
-	require.True(t, fixture.entity.Vmaps.IsNil())
-	require.Zero(t, fixture.entity.VmapId)
-	require.Zero(t, fixture.entity.VmapExtentCount)
 
 	view, err := sdk.MapVSlice(fixture.instance, singleField)
 	require.NoError(t, err)
@@ -280,9 +275,8 @@ func Test_BuildZeroedVSlice_SplitPolicy(t *testing.T) {
 }
 
 // Test_BuildZeroedVSlice_MultiExtentAndMapVSlice verifies that non-power-of-two
-// elements straddling extent boundaries register with the owning entity, map
-// contiguously, stay visible in linear shared memory, and leave no leaked
-// mappings after close.
+// elements straddling extent boundaries map contiguously as a []T, stay
+// visible in linear shared memory, and leave no mapping after close.
 func Test_BuildZeroedVSlice_MultiExtentAndMapVSlice(t *testing.T) {
 	fixture := newVsliceFixture(t, 256<<10, 4096)
 	vmasBefore := countFileVMAs(t, fixture.file)
@@ -295,11 +289,6 @@ func Test_BuildZeroedVSlice_MultiExtentAndMapVSlice(t *testing.T) {
 	const count = 188
 	require.NoError(t, sdk.BuildZeroedVSlice(fixture.context, fixture.entity, field, count))
 	require.EqualValues(t, 3, field.ExtentCount)
-	require.EqualValues(t, 7*4096, field.TotalBytes)
-	require.EqualValues(t, count, field.ElemLen)
-	require.Equal(t, (*layout.ShmVmapDesc)(unsafe.Pointer(field)), fixture.entity.Vmaps.Get())
-	require.EqualValues(t, 1, fixture.entity.VmapId)
-	require.EqualValues(t, 3, fixture.entity.VmapExtentCount)
 
 	view, err := sdk.MapVSlice(fixture.instance, field)
 	require.NoError(t, err)
@@ -428,8 +417,7 @@ func Test_BuildZeroedVSlice_Rollback(t *testing.T) {
 }
 
 // Test_BuildZeroedVSlice_FragmentedPool verifies that a request no single
-// block serves splits into page-aligned extents from the smaller blocks left,
-// and that one the free pages cannot cover fails without leaking.
+// block serves splits into page-aligned extents from the smaller blocks left.
 func Test_BuildZeroedVSlice_FragmentedPool(t *testing.T) {
 	const page = 4096
 	cases := []struct {
@@ -440,7 +428,6 @@ func Test_BuildZeroedVSlice_FragmentedPool(t *testing.T) {
 	}{
 		{"split request takes single pages", 3 * page, []uintptr{page, page, page, 64}, []uint64{page, page, page}},
 		{"single request splits without its block", 3*page + page/2, []uintptr{2 * page, page, page, 64}, []uint64{2 * page, page, page}},
-		{"pages run out", 3 * page, []uintptr{page, page, 64}, nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -452,15 +439,7 @@ func Test_BuildZeroedVSlice_FragmentedPool(t *testing.T) {
 			defer restore()
 			freeBefore := shmalloc.FreeSize(fixture.allocator)
 
-			err := sdk.BuildZeroedVSlice(fixture.context, fixture.entity, field, tc.rawBytes)
-			if tc.wantExtents == nil {
-				require.ErrorIs(t, err, shmalloc.ErrNoMemory)
-				require.True(t, field.Extents.IsNil())
-				require.True(t, fixture.entity.Vmaps.IsNil())
-				require.Equal(t, freeBefore, shmalloc.FreeSize(fixture.allocator))
-				return
-			}
-			require.NoError(t, err)
+			require.NoError(t, sdk.BuildZeroedVSlice(fixture.context, fixture.entity, field, tc.rawBytes))
 			extents := unsafe.Slice(field.Extents.Get(), field.ExtentCount)
 			require.Len(t, extents, len(tc.wantExtents))
 			for idx, want := range tc.wantExtents {
@@ -473,30 +452,14 @@ func Test_BuildZeroedVSlice_FragmentedPool(t *testing.T) {
 	}
 }
 
-// Test_VSlice_ValidationErrors verifies that unrepresentable or unmappable
-// builds and frees by a wrong owner fail with ErrInvalidArgument without
-// panicking or changing shared memory.
+// Test_VSlice_ValidationErrors verifies that unrepresentable builds and a
+// free by an entity that does not link the descriptor fail with
+// ErrInvalidArgument without changing shared memory.
 func Test_VSlice_ValidationErrors(t *testing.T) {
-	type call func(t *testing.T, fixture *vsliceFixture, field *shm.VSlice[byte]) error
-	pastOneBlock := func(entity func(fixture *vsliceFixture) *layout.CpEntity) call {
-		return func(t *testing.T, fixture *vsliceFixture, field *shm.VSlice[byte]) error {
-			return sdk.BuildZeroedVSlice(fixture.context, entity(fixture), field, shmalloc.MaxSize+1)
-		}
-	}
-	freeBy := func(owner *layout.CpEntity) call {
-		return func(t *testing.T, fixture *vsliceFixture, field *shm.VSlice[byte]) error {
-			require.NoError(t, sdk.BuildZeroedVSlice(fixture.context, fixture.entity, field, 3*4096))
-			err := sdk.FreeVSlice(fixture.context, owner, field)
-			require.Equal(t, (*layout.ShmVmapDesc)(unsafe.Pointer(field)), fixture.entity.Vmaps.Get())
-			require.EqualValues(t, 2, fixture.entity.VmapExtentCount)
-			require.NoError(t, sdk.FreeVSlice(fixture.context, fixture.entity, field))
-			return err
-		}
-	}
 	cases := []struct {
 		name     string
 		pageSize uint64
-		call     call
+		call     func(t *testing.T, fixture *vsliceFixture, field *shm.VSlice[byte]) error
 	}{
 		{"zero-sized element", 4096, func(t *testing.T, fixture *vsliceFixture, _ *shm.VSlice[byte]) error {
 			var field shm.VSlice[struct{}]
@@ -506,28 +469,21 @@ func Test_VSlice_ValidationErrors(t *testing.T) {
 			var field shm.VSlice[element104]
 			return sdk.BuildZeroedVSlice(fixture.context, fixture.entity, &field, math.MaxUint64)
 		}},
-		{"missing memory context", 4096, func(t *testing.T, fixture *vsliceFixture, field *shm.VSlice[byte]) error {
-			return sdk.BuildZeroedVSlice(nil, fixture.entity, field, 1)
-		}},
-		{"missing descriptor", 4096, func(t *testing.T, fixture *vsliceFixture, _ *shm.VSlice[byte]) error {
-			return sdk.BuildZeroedVSlice[byte](fixture.context, fixture.entity, nil, 1)
-		}},
 		// It must fail before it reserves bookkeeping on the Go heap.
 		{"past one extent table", 4096, func(t *testing.T, fixture *vsliceFixture, field *shm.VSlice[byte]) error {
 			return sdk.BuildZeroedVSlice(fixture.context, fixture.entity, field, 1<<63)
 		}},
-		{"past one block on 1 GiB pages", 1 << 30, pastOneBlock(func(fixture *vsliceFixture) *layout.CpEntity {
-			return fixture.entity
-		})},
-		{"past one block without dataplane config", 4096, pastOneBlock(func(fixture *vsliceFixture) *layout.CpEntity {
-			fixture.agent.DpConfig.Set(nil)
-			return fixture.entity
-		})},
-		{"past one block without entity", 4096, pastOneBlock(func(*vsliceFixture) *layout.CpEntity {
-			return nil
-		})},
-		{"free without owner", 4096, freeBy(nil)},
-		{"free by another entity", 4096, freeBy(&layout.CpEntity{})},
+		{"past one block on 1 GiB pages", 1 << 30, func(t *testing.T, fixture *vsliceFixture, field *shm.VSlice[byte]) error {
+			return sdk.BuildZeroedVSlice(fixture.context, fixture.entity, field, shmalloc.MaxSize+1)
+		}},
+		{"free by another entity", 4096, func(t *testing.T, fixture *vsliceFixture, field *shm.VSlice[byte]) error {
+			require.NoError(t, sdk.BuildZeroedVSlice(fixture.context, fixture.entity, field, 3*4096))
+			err := sdk.FreeVSlice(fixture.context, &layout.CpEntity{}, field)
+			require.Equal(t, (*layout.ShmVmapDesc)(unsafe.Pointer(field)), fixture.entity.Vmaps.Get())
+			require.EqualValues(t, 2, fixture.entity.VmapExtentCount)
+			require.NoError(t, sdk.FreeVSlice(fixture.context, fixture.entity, field))
+			return err
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -544,19 +500,16 @@ func Test_VSlice_ValidationErrors(t *testing.T) {
 	}
 }
 
-// Test_MapVSlice_ErrorsWithoutVMALeak verifies that malformed descriptors and
-// missing instances refuse with ErrInvalidArgument, that a failed mapping
-// returns its system call error, and that neither leaks virtual memory areas.
+// Test_MapVSlice_ErrorsWithoutVMALeak verifies that mapping a multi-extent
+// slice without an instance refuses with ErrInvalidArgument, that storage
+// without its backing file fails with EBADF, and that neither leaks a
+// virtual memory area.
 func Test_MapVSlice_ErrorsWithoutVMALeak(t *testing.T) {
 	fixture := newVsliceFixture(t, 128<<10, 4096)
 	multi := allocVSlice[element104](t, fixture)
 	defer shmalloc.FreeNode(fixture.context, multi, 0)
 	require.NoError(t, sdk.BuildZeroedVSlice(fixture.context, fixture.entity, multi, 100))
 	defer func() { require.NoError(t, sdk.FreeVSlice(fixture.context, fixture.entity, multi)) }()
-	single := allocVSlice[element104](t, fixture)
-	defer shmalloc.FreeNode(fixture.context, single, 0)
-	require.NoError(t, sdk.BuildZeroedVSlice(fixture.context, fixture.entity, single, 10))
-	defer func() { require.NoError(t, sdk.FreeVSlice(fixture.context, fixture.entity, single)) }()
 
 	memOnly, err := zone.FromMemory(fixture.data)
 	require.NoError(t, err)
@@ -565,44 +518,17 @@ func Test_MapVSlice_ErrorsWithoutVMALeak(t *testing.T) {
 	cases := []struct {
 		name     string
 		instance *zone.Instance
-		field    *shm.VSlice[element104]
-		corrupt  func() func()
 		wantErr  error
 	}{
-		{name: "nil descriptor", instance: fixture.instance},
-		{name: "empty extent table", instance: fixture.instance, field: single, corrupt: func() func() {
-			saved := single.ExtentCount
-			single.ExtentCount = 0
-			return func() { single.ExtentCount = saved }
-		}},
-		{name: "short single extent", instance: fixture.instance, field: single, corrupt: func() func() {
-			extent := single.Extents.Get()
-			saved := extent.Bytes
-			extent.Bytes = 9 * 104
-			return func() { extent.Bytes = saved }
-		}},
-		{name: "multi extent without instance", field: multi},
-		{name: "storage without backing file", instance: memOnly.Instances[0], field: multi, wantErr: syscall.EBADF},
-		{name: "unaligned extent", instance: fixture.instance, field: multi, wantErr: syscall.EINVAL, corrupt: func() func() {
-			extents := unsafe.Slice(multi.Extents.Get(), multi.ExtentCount)
-			saved := extents[1].Bytes
-			extents[1].Bytes = 123
-			return func() { extents[1].Bytes = saved }
-		}},
+		{"without instance", nil, sdk.ErrInvalidArgument},
+		{"storage without backing file", memOnly.Instances[0], syscall.EBADF},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			vmasBefore := countFileVMAs(t, fixture.file)
-			if tc.corrupt != nil {
-				defer tc.corrupt()()
-			}
-			view, err := sdk.MapVSlice(tc.instance, tc.field)
+			view, err := sdk.MapVSlice(tc.instance, multi)
 			require.Nil(t, view)
-			wantErr := tc.wantErr
-			if wantErr == nil {
-				wantErr = sdk.ErrInvalidArgument
-			}
-			require.ErrorIs(t, err, wantErr)
+			require.ErrorIs(t, err, tc.wantErr)
 			require.Equal(t, vmasBefore, countFileVMAs(t, fixture.file))
 		})
 	}

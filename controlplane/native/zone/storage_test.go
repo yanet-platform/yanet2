@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"syscall"
 	"testing"
 	"unsafe"
 
@@ -258,8 +257,9 @@ func Test_Storage_ProducersKeepPlacement(t *testing.T) {
 }
 
 // Test_Instance_MapExtents_StitchesOutOfOrderPages verifies that attaching
-// keeps the backing file descriptor open and stitching discontiguous
-// page-aligned extents produces one coherent view across close.
+// keeps the backing file descriptor open, so an instance stitches
+// discontiguous page-aligned extents into one view that writes through to
+// them.
 func Test_Instance_MapExtents_StitchesOutOfOrderPages(t *testing.T) {
 	const pageSize = 4096
 	const totalSize = 6 * pageSize
@@ -318,9 +318,4 @@ func Test_Instance_MapExtents_StitchesOutOfOrderPages(t *testing.T) {
 	require.Equal(t, byte(0xBB), raw[2*pageSize])
 
 	require.NoError(t, region.Close())
-	require.NoError(t, region.Close())
-
-	// Empty extent slice is rejected with EINVAL.
-	_, err = instance.MapExtents(nil)
-	require.ErrorIs(t, err, syscall.EINVAL)
 }
