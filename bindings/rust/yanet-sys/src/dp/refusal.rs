@@ -29,12 +29,16 @@ impl Refusal {
 
     /// The positive errno of the refusal.
     pub const fn errno(self) -> NonZeroU16 {
-        self.0
+        match self {
+            Self(errno) => errno,
+        }
     }
 }
 
 impl Display for Refusal {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), fmt::Error> {
-        write!(f, "the generation is refused with errno {}", self.0)
+        match self {
+            Self(errno) => write!(f, "the generation is refused with errno {errno}"),
+        }
     }
 }
