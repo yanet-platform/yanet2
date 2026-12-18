@@ -1,7 +1,5 @@
 #include "tx_stage.h"
 
-#include <rte_mbuf.h>
-
 #include "lib/dataplane/config/zone.h"
 #include "lib/dataplane/packet/data.h"
 
