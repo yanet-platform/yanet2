@@ -155,15 +155,16 @@ as it owns storage and leave unbuilt fields zeroed. Never store ownership
 in an ordinary integer.
 
 Inline records and fixed arrays can contain worker slots, regions,
-chunks, slices and `ShmBox<[T]>` with flat elements. The slice element
+virtual slices and `ShmBox<[T]>` with flat elements. The slice element
 size must be nonzero. These allocations must use the root's memory
-context and the exact stored geometry. Elements must own nothing,
+context and the exact stored geometry, and a multi-extent virtual slice
+the root's entity. Elements must own nothing,
 including in inactive enum variants. A slice of object links owns the
 array, not the linked objects. Use manual cleanup for single boxes,
 nested allocations, raw pointers and custom allocation order.
 
 The one element that may own storage is a worker's record: a
-`PerWorker<R>` whose `R` is or holds chunks, slices, bound external views
+`PerWorker<R>` whose `R` is or holds virtual slices, bound external views
 or records of them. The release walks each worker's record through
 `sdk.FreePerWorker`, last worker first, then frees the slots. For
 `Flows shm.PerWorker[FlowStorage]`:
@@ -174,10 +175,15 @@ sdk.FreePerWorker(ctx, &m.Body.Flows, func(ctx *layout.MemoryContext, record *Fl
 		var release func(*layout.MemoryContext) = slab.Bind(&record.Peers).Release
 		release(ctx)
 	}
-	sdk.FreeSlice(ctx, &record.Keys)
-	sdk.FreeChunks(ctx, &record.Order)
+	_ = sdk.FreeVSlice(ctx, entity, &record.Keys)
+	_ = sdk.FreeVSlice(ctx, entity, &record.Order)
 })
 ```
+
+A release that frees a virtual slice declares `entity := &m.Header.Entity`
+beside `ctx`, and a worker's release closes over it. `sdk.FreeVSlice`
+refuses only a multi-extent slice that entity does not link, which the
+release leaves to the slice's other owner.
 
 A `PerWorker` of a record that owns nothing frees its slots with
 `sdk.FreeSlots` alone.
@@ -261,23 +267,23 @@ values and slices, whose descriptors have different sizes.
 
 ### Generic views of component records
 
-A component's record, whose direct members include `Chunks<T>`,
-`Slice<T>` or `ShmBox<[T]>` descriptors, takes a generic view when its
-path is external: each instance is `pkg.View[E1, ..]`, one type argument
-per descriptor in member order, the descriptor's element as an ordinary
+A component's record, whose direct members include `VSlice<T>` or
+`ShmBox<[T]>` descriptors, takes a generic view when its path is
+external: each instance is `pkg.View[E1, ..]`, one type argument per
+descriptor in member order, the descriptor's element as an ordinary
 generated view. The view mirrors the record's members under the names
-generated views give fields, with each descriptor as `shm.Chunks[E]` or
+generated views give fields, with each descriptor as `shm.VSlice[E]` or
 `shm.Slice[E]` of a type parameter:
 
 ```go
 type Storage[T any] struct {
 	Header Header
-	Slots  shm.Chunks[T]
+	Slots  shm.VSlice[T]
 }
 ```
 
 So `PerWorker<SlabStorage<Flow>>` is `shm.PerWorker[slab.Storage[SlotFlow]]`
-when `SlabStorage<T>` keeps `Chunks<Slot<T>>`. For each instance it uses,
+when `SlabStorage<T>` keeps `VSlice<Slot<T>>`. For each instance it uses,
 the main generated file checks at compile time the record's size, each
 member's offset and size, and that each descriptor member has the type
 the record names. A mirror that moves, drops or resizes a member, or
@@ -348,10 +354,12 @@ arguments, would be taken by another type.
   element, each once its words are checked against the container's
   layout: `ShmBox<T>` is `shm.Box[T]`, `ShmBox<[T]>` `shm.Slice[T]`,
   `PerWorker<T>` `shm.PerWorker[T]` and `PerWorker<[T]>`
-  `shm.PerWorkerSlice[T]`. A component's record keeps a `Slice<T>`, which is
-  `shm.Slice[T]`, and a `Chunks<T>`, which is `shm.Chunks[T]`, so
-  `PerWorker<Chunks<T>>` is `shm.PerWorker[shm.Chunks[T]]`. The per-worker
-  chunk table of earlier SDKs, `worker::ChunkTable`, fails generation as
+  `shm.PerWorkerSlice[T]`. A component's record keeps a `VSlice<T>`, which
+  is `shm.VSlice[T]`, so `PerWorker<VSlice<T>>` is
+  `shm.PerWorker[shm.VSlice[T]]`. The `shm` package declares the
+  descriptor's link and extent table itself, so their targets get no view.
+  The per-worker chunk table of earlier SDKs, `worker::ChunkTable`, and a
+  record's `chunks::Chunks` and `fields::Slice` fail generation as
   obsolete, even under an external view: rebuild the SDK layout target. A
   fixed array is one value, so `ShmBox<[T; N]>` is `shm.Box[[N]T]`. The
   generator checks the box or worker field's single descriptor and uses

@@ -17,7 +17,7 @@ use yanet_sdk_fixture::{
     FIXTURE_MODE_ALLOC_PREPEND, FIXTURE_MODE_CLONE, FIXTURE_MODE_EMIT, FIXTURE_MODE_FORGET, FIXTURE_MODE_FORWARD,
     FIXTURE_MODE_FREE, FIXTURE_MODE_PARITY, FIXTURE_MODE_PASS, FIXTURE_MODE_REENTER, FIXTURE_MODE_RESOLVE,
     FIXTURE_MODE_RESOLVE_INPUT, FIXTURE_MODE_SHUFFLE, FIXTURE_MODE_WORKER, Fib, Fixture, Stash, State, Tally,
-    assign::Assign, hosts::Hosts, sweep::Sweep,
+    assign::Assign, hosts::Hosts, replica::Replica, sweep::Sweep,
 };
 use yanet_sys::bindings::{RTE_PKTMBUF_HEADROOM, packet};
 
@@ -35,6 +35,7 @@ struct ShmRoots {
     hosts: ModuleConfig<<Hosts as Module>::Config>,
     stash: ModuleConfig<<Stash as Module>::Config>,
     sweep: ModuleConfig<<Sweep as Module>::Config>,
+    replica: ModuleConfig<<Replica as Module>::Config>,
     state: ObjectConfig<<State as Object>::Config>,
 }
 
@@ -51,6 +52,7 @@ pub struct Constants {
     hosts_type: ModuleBinding<Hosts>,
     stash_type: ModuleBinding<Stash>,
     sweep_type: ModuleBinding<Sweep>,
+    replica_type: ModuleBinding<Replica>,
     tally_body_offset: usize,
     state_type: ObjectBinding<State>,
     fixture_mode_pass: u64,
@@ -86,6 +88,7 @@ pub static CONSTANTS: Constants = Constants {
     hosts_type: module::<Hosts>(),
     stash_type: module::<Stash>(),
     sweep_type: module::<Sweep>(),
+    replica_type: module::<Replica>(),
     tally_body_offset: ModuleConfig::<<Tally as Module>::Config>::BODY_OFFSET,
     state_type: object::<State>(),
     fixture_mode_pass: FIXTURE_MODE_PASS,

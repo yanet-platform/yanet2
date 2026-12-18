@@ -77,9 +77,11 @@ if sdk_rust_fixtures.enabled()
     '-module', 'hosts_type=HostsModule,HostsHandle',
     '-module', 'stash_type=StashModule,StashHandle',
     '-module', 'sweep_type=SweepModule,SweepHandle',
+    '-module', 'replica_type=ReplicaModule,ReplicaHandle',
     '-object', 'state_type=StateObject,StateHandle',
     '-release', 'tally_type',
     '-release', 'sweep_type',
+    '-release', 'replica_type',
     '-release', 'state_type',
   ]
   rust_sdk_fixture_layout = custom_target(

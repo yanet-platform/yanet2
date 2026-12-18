@@ -181,8 +181,10 @@ fn check_component(generics: &Generics) -> syn::Result<()> {
 fn record_field(ty: &Type, call: &Lifetime, sdk: &Ident) -> syn::Result<TokenStream> {
     let span = ty.span();
     // The crate's alias at the field, so that an error naming the type
-    // points there rather than at the derive.
-    let sdk = Ident::new(&sdk.to_string(), span);
+    // points there rather than at the derive. Its hygiene stays the
+    // derive's, so unused_qualifications does not flag the path when the
+    // module imports VSlice too.
+    let sdk = Ident::new(&sdk.to_string(), Span::mixed_site().located_at(span));
     let ty = ungroup(ty);
     if let Type::Reference(reference) = ty {
         let loan = reference
