@@ -30,8 +30,8 @@ var ErrInvalidArgument = errors.New("invalid SDK argument")
 const workerLine = 128
 
 // LineBytes returns the bytes count values of T take in whole 128-byte
-// lines: a worker's slot for one value, and the block of a chunk or a
-// region of count values. It saturates at math.MaxUint64.
+// lines: a worker's slot for one value, and the block of a region of count
+// values. It saturates at math.MaxUint64.
 func LineBytes[T any](count uint64) uint64 {
 	high, size := bits.Mul64(count, uint64(unsafe.Sizeof(*new(T))))
 	if high != 0 || size > math.MaxUint64-(workerLine-1) {

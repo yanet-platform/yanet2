@@ -9,6 +9,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
 	"github.com/yanet-platform/yanet2/controlplane/native/sdk/sdkfixture"
@@ -22,16 +23,22 @@ const replicaCells = 150
 // replicaWorkers is the workers of a replica bed.
 const replicaWorkers = 2
 
-// newReplica starts a bed of two workers that publishes a replica
-// configuration of the table before a forwarding instance.
-func newReplica(t *testing.T, table []sdkfixture.Cell) (*bed, *sdkfixture.ReplicaHandle) {
+// newReplicaBed starts a bed of two workers.
+func newReplicaBed(t *testing.T) *bed {
 	t.Helper()
-	bed := newBed(t, func(config *nativetest.Config) { config.Workers = replicaWorkers })
-	config, err := sdkfixture.NewReplicaConfig(bed.agent, "replica", table)
-	require.NoError(t, err)
-	bed.freeAtEnd(config)
-	bed.serveBeforeForward(&instance{moduleType: "replica", name: "replica", config: config})
-	return bed, config
+	return newBed(t, func(config *nativetest.Config) { config.Workers = replicaWorkers })
+}
+
+// serveReplica builds a replica configuration of the table over the owner
+// and publishes it before a forwarding instance.
+func (m *bed) serveReplica(owner *agent.Agent, table []sdkfixture.Cell) *sdkfixture.ReplicaHandle {
+	m.t.Helper()
+
+	config, err := sdkfixture.NewReplicaConfig(owner, "replica", table)
+	require.NoError(m.t, err)
+	m.freeAtEnd(config)
+	m.serveBeforeForward(&instance{moduleType: "replica", name: "replica", config: config})
+	return config
 }
 
 // replicaTable returns count cells, each word naming its cell and itself.
@@ -68,10 +75,17 @@ func firstExtentBytes(run *shm.VSlice[sdkfixture.Cell]) uint64 {
 
 // Test_Replica_WorkerCells_HoldEachWorkersWritesAlone verifies that a
 // worker's writes to the cells around the boundary of the two extents of
-// its run, the cell across it included, land in its own run alone.
+// its run, the cell across it included, land in its own run alone, and
+// that freeing the configuration once no generation holds it gives back
+// every byte of its runs.
 func Test_Replica_WorkerCells_HoldEachWorkersWritesAlone(t *testing.T) {
 	table := replicaTable(replicaCells)
-	bed, config := newReplica(t, table)
+	bed := newReplicaBed(t)
+	// An agent of its own, which the forwarding instances and the devices
+	// of the bed leave alone.
+	owner := bed.harness.AttachAgent(t, "replica", uint64(agentMemory))
+	before := owner.FreeSize()
+	config := bed.serveReplica(owner, table)
 	run := &config.Body().Cells.Slot(0).Cells
 	require.EqualValues(t, 2, run.ExtentCount)
 	across := int(firstExtentBytes(run) / uint64(unsafe.Sizeof(sdkfixture.Cell{})))
@@ -93,6 +107,11 @@ func Test_Replica_WorkerCells_HoldEachWorkersWritesAlone(t *testing.T) {
 		}
 		require.Equal(t, want, workerCells(t, bed, config, uint64(worker)), "worker %d", worker)
 	}
+
+	bed.serve([]*instance{bed.forwardInstance()}, nil)
+	retire(t, bed, &instance{moduleType: "replica", name: "replica"})
+	require.NoError(t, config.Free())
+	require.Equal(t, before, owner.FreeSize())
 }
 
 // Test_Replica_Table_EveryWorkerReadsEveryCell verifies that every worker
@@ -100,7 +119,8 @@ func Test_Replica_WorkerCells_HoldEachWorkersWritesAlone(t *testing.T) {
 // cell drops.
 func Test_Replica_Table_EveryWorkerReadsEveryCell(t *testing.T) {
 	table := replicaTable(replicaCells)
-	bed, config := newReplica(t, table)
+	bed := newReplicaBed(t)
+	config := bed.serveReplica(bed.agent, table)
 	require.EqualValues(t, 2, config.Body().Table.ExtentCount)
 	frames := make([][]byte, 0, replicaCells)
 	for cell := range replicaCells {

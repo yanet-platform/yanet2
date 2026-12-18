@@ -39,8 +39,8 @@ type bed struct {
 }
 
 // newBed starts a harness of four workers and the device port0, which knows
-// the modules and the state object type of the fixture, and attaches an agent
-// to it.
+// the modules and the object types of the fixture, and attaches an agent to
+// it.
 //
 // Each adjust may change the harness configuration before it starts. The
 // harness is freed when the test ends, after everything built over the agent.
@@ -52,9 +52,9 @@ func newBed(t *testing.T, adjust ...func(*nativetest.Config)) *bed {
 		DPMemory:    uint64(4 * datasize.MB),
 		Workers:     workerCount,
 		Devices:     []string{"port0"},
-		Modules:     []string{"fixture", "tally", "fib", "assign", "hosts", "stash", "sweep", "replica"},
+		Modules:     []string{"fixture", "tally", "fib", "assign", "hosts", "stash", "sweep", "replica", "peek"},
 		DeviceTypes: []string{"plain"},
-		ObjectTypes: []string{sdkfixture.StateType},
+		ObjectTypes: []string{sdkfixture.StateType, sdkfixture.ShelfType},
 		PluginDir:   sdkfixture.PluginDir,
 		// The fixture forgets packets on purpose and keeps none beyond a round.
 		ReclaimLostPackets: true,
