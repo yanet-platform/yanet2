@@ -17,7 +17,11 @@ use yanet_sdk_fixture::{
     FIXTURE_MODE_ALLOC_PREPEND, FIXTURE_MODE_CLONE, FIXTURE_MODE_EMIT, FIXTURE_MODE_FORGET, FIXTURE_MODE_FORWARD,
     FIXTURE_MODE_FREE, FIXTURE_MODE_PARITY, FIXTURE_MODE_PASS, FIXTURE_MODE_REENTER, FIXTURE_MODE_RESOLVE,
     FIXTURE_MODE_RESOLVE_INPUT, FIXTURE_MODE_SHUFFLE, FIXTURE_MODE_WORKER, Fib, Fixture, Stash, State, Tally,
-    assign::Assign, hosts::Hosts, replica::Replica, sweep::Sweep,
+    assign::Assign,
+    hosts::Hosts,
+    replica::Replica,
+    shelf::{Peek, Shelf},
+    sweep::Sweep,
 };
 use yanet_sys::bindings::{RTE_PKTMBUF_HEADROOM, packet};
 
@@ -36,6 +40,8 @@ struct ShmRoots {
     stash: ModuleConfig<<Stash as Module>::Config>,
     sweep: ModuleConfig<<Sweep as Module>::Config>,
     replica: ModuleConfig<<Replica as Module>::Config>,
+    peek: ModuleConfig<<Peek as Module>::Config>,
+    shelf: ObjectConfig<<Shelf as Object>::Config>,
     state: ObjectConfig<<State as Object>::Config>,
 }
 
@@ -53,8 +59,10 @@ pub struct Constants {
     stash_type: ModuleBinding<Stash>,
     sweep_type: ModuleBinding<Sweep>,
     replica_type: ModuleBinding<Replica>,
+    peek_type: ModuleBinding<Peek>,
     tally_body_offset: usize,
     state_type: ObjectBinding<State>,
+    shelf_type: ObjectBinding<Shelf>,
     fixture_mode_pass: u64,
     fixture_mode_forget: u64,
     fixture_mode_shuffle: u64,
@@ -89,8 +97,10 @@ pub static CONSTANTS: Constants = Constants {
     stash_type: module::<Stash>(),
     sweep_type: module::<Sweep>(),
     replica_type: module::<Replica>(),
+    peek_type: module::<Peek>(),
     tally_body_offset: ModuleConfig::<<Tally as Module>::Config>::BODY_OFFSET,
     state_type: object::<State>(),
+    shelf_type: object::<Shelf>(),
     fixture_mode_pass: FIXTURE_MODE_PASS,
     fixture_mode_forget: FIXTURE_MODE_FORGET,
     fixture_mode_shuffle: FIXTURE_MODE_SHUFFLE,

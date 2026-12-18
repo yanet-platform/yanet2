@@ -151,7 +151,7 @@ where
         }
         let bytes = len
             .checked_mul(size_of::<T>() as u64)
-            .filter(|&bytes| usize::try_from(bytes).is_ok())
+            .filter(|&bytes| isize::try_from(bytes).is_ok())
             .ok_or(Refusal::INVALID)?;
         let (first, spanned, descriptor) = match count {
             0 => return Err(Refusal::INVALID),

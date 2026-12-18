@@ -79,6 +79,9 @@ func Test_Rust_Release(t *testing.T) {
 		{"receiver shadows import", func(input options) {
 			input.Binders[table] = externView{Package: "example.com/m", Name: "BindTable"}
 		}, "shadows binder package"},
+		{"entity shadows import", func(input options) {
+			input.Binders[table] = externView{Package: "example.com/entity", Name: "BindTable"}
+		}, "shadows binder package"},
 		{"loop shadows import", func(input options) {
 			input.Binders[table] = externView{Package: "example.com/idx1", Name: "BindTable"}
 		}, "shadows binder package"},

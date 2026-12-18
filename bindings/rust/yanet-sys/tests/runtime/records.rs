@@ -349,27 +349,44 @@ fn test_record_per_worker_handler_inserts_into_its_own_record() {
     assert_eq!(vec![1, 2, 3, 4, 5, 0, 0, 0], blocks[1].log(arena));
 }
 
-/// verifies that a commit refuses a record whose ring lends a block of its
-/// log's too, as a faulty control plane could lay it out, although the log
-/// opens through the range the dataplane maps its two blocks into: the log
-/// claims its blocks, not that range.
+/// verifies that the log of a record whose two blocks the dataplane maps
+/// into one range claims both blocks in full, not that range, so that a
+/// commit refuses a record whose ring lends one of them too, as a faulty
+/// control plane could lay it out.
 #[test]
 fn test_record_per_worker_ring_over_a_block_of_a_mapped_log_is_refused() {
-    let committed = keepers(8, |arena, record, _| {
-        let half = LOG / 2 * size_of::<u64>();
-        let halves = [arena.alloc(half), arena.alloc(half)].map(|block| (block.as_ptr().addr(), half));
-        let log = record + offset_of!(ParentStorage<u64>, log) + offset_of!(LogStorage<u64>, values);
-        let ring = record + offset_of!(ParentStorage<u64>, ring) + offset_of!(RingStorage<u64>, values);
-        // SAFETY: the descriptors in the record, the log's of two blocks
-        // just allocated and the ring's of the second one.
-        unsafe {
-            write_vslice(arena, log, &halves, LOG);
-            write_vslice(arena, ring, &halves[1..], RING);
-        }
-        mount(arena, log, LOG * size_of::<u64>());
-    });
+    let halves = RefCell::new(Vec::new());
+    let lay_out = |ring_over_log: bool| {
+        keepers(8, |arena, record, _| {
+            let half = LOG / 2 * size_of::<u64>();
+            let blocks = [arena.alloc(half), arena.alloc(half)].map(|block| (block.as_ptr().addr(), half));
+            halves.borrow_mut().push(blocks);
+            let log = record + offset_of!(ParentStorage<u64>, log) + offset_of!(LogStorage<u64>, values);
+            let ring = record + offset_of!(ParentStorage<u64>, ring) + offset_of!(RingStorage<u64>, values);
+            // SAFETY: the descriptors in the record, the log's of two blocks
+            // just allocated and the ring's of the second one.
+            unsafe {
+                write_vslice(arena, log, &blocks, LOG);
+                if ring_over_log {
+                    write_vslice(arena, ring, &blocks[1..], RING);
+                }
+            }
+            mount(arena, log, LOG * size_of::<u64>());
+        })
+    };
 
-    assert_matches!(committed.map(drop), Err(CommitRefusal::Overlap(..)));
+    let (ectxs, blocks) = lay_out(false).expect("disjoint records");
+    let mut claims = Vec::new();
+    ectxs[0]
+        .prepared()
+        .claims(&mut |first, bytes| claims.push((first, bytes)));
+    let [header, .., ring] = blocks[0].claims()[..] else {
+        unreachable!("a header, a log and a ring")
+    };
+    let [first, second] = halves.borrow()[0];
+    assert_eq!(vec![header, first, second, ring], claims);
+
+    assert_matches!(lay_out(true).map(drop), Err(CommitRefusal::Overlap(..)));
 }
 
 /// verifies that a record of a log in one block and an empty ring prepares

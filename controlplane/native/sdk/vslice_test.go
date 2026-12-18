@@ -255,10 +255,13 @@ func Test_BuildZeroedVSlice_SplitPolicy(t *testing.T) {
 		{"split saves nothing", page, 3*page + page/2, []uint64{3*page + page/2}, 4*page + 16},
 		{"request fits a page", page, page / 2, []uint64{page / 2}, page/2 + 16},
 		{"dataplane maps no extents", 1 << 30, 5*page + page/2, []uint64{5*page + page/2}, 8*page + 16},
+		{"two whole blocks", page, 128 << 20, []uint64{64 << 20, 64 << 20}, 128<<20 + 32},
+		{"a whole block and a tail", page, 100 << 20, []uint64{64 << 20, 32 << 20, 4 << 20}, 100<<20 + 64},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			fixture := newVsliceFixture(t, 256<<10, tc.pageSize)
+			// Room for the extents past an arena start of any alignment.
+			fixture := newVsliceFixture(t, 256<<10+int64(tc.wantCharge)+2*shmalloc.MaxAlign, tc.pageSize)
 			field := allocVSlice[byte](t, fixture)
 			defer shmalloc.FreeNode(fixture.context, field, 0)
 			freeBefore := shmalloc.FreeSize(fixture.allocator)

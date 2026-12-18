@@ -335,3 +335,15 @@ func checkSlot[T any](t *testing.T, stride uintptr) {
 	require.Panics(t, func() { writer.Field.Slot(3) })
 	sdk.FreeSlots(ctx, &writer.Field)
 }
+
+// Test_LineBytes_WholeLines verifies that values take whole lines, that no
+// values or no size take none, and that an overflow saturates.
+func Test_LineBytes_WholeLines(t *testing.T) {
+	require.Zero(t, sdk.LineBytes[[80]byte](0))
+	require.EqualValues(t, 128, sdk.LineBytes[[80]byte](1))
+	require.EqualValues(t, 256, sdk.LineBytes[[80]byte](3))
+	require.EqualValues(t, 384, sdk.LineBytes[[80]byte](4))
+	require.Zero(t, sdk.LineBytes[struct{}](5))
+	require.EqualValues(t, uint64(math.MaxUint64), sdk.LineBytes[uint64](math.MaxUint64))
+	require.EqualValues(t, uint64(math.MaxUint64), sdk.LineBytes[byte](math.MaxUint64))
+}
