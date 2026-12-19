@@ -86,7 +86,7 @@ impl<O: Object> AsObjectLink<O> for ObjectLink<O> {
 ///     type Prepared<'p> = yanet_sdk::WorkerSlot<'p, u64>;
 ///
 ///     fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
-///         Ok(cx.config().seen.handle(cx))
+///         cx.config().seen.handle(cx)
 ///     }
 /// }
 ///

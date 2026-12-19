@@ -76,7 +76,7 @@ func Test_PluginDir_RequestedModuleWithoutPlugin_RefusesToStart(t *testing.T) {
 // onlyJoinedPlugin returns an adjust that starts a bed's harness from a
 // directory holding, as the stash module's plugin, the fixture plugin that
 // exports the stash module with the state object type, and asks it for that
-// module alone.
+// module and type alone.
 func onlyJoinedPlugin(t *testing.T) func(*nativetest.Config) {
 	t.Helper()
 
@@ -86,6 +86,7 @@ func onlyJoinedPlugin(t *testing.T) func(*nativetest.Config) {
 	return func(config *nativetest.Config) {
 		config.PluginDir = dir
 		config.Modules = []string{"stash"}
+		config.ObjectTypes = []string{sdkfixture.StateType}
 	}
 }
 

@@ -11,13 +11,13 @@ builds, publishes and reads the configurations is the native Go one
 | Crate | Environment | Role |
 |-------|-------------|------|
 | `yanet-shm` | `no_std`, no `alloc` | the provenance root, relative-pointer field types, `Opaque`, `Mutex` with guard-bound access to plain shared state, the slots of an exact-match index and the `HashIndexRef` lookup, `ShmLayout` leaves (the fixed-width integers and their atomics, `isize`, and the IPv4 and IPv6 addresses of `core::net`, whose layout the build checks) |
-| `yanet-sys` | `no_std`, no `alloc` | the C bindings of the SDK, modules mirroring the C tree, one bindgen output (generated into `OUT_DIR`, only here) and one module per C library: `common` (LPM type with its lookup by an array, a `core::net` address of the key's length or a key type of a module, and the exact-match `HashIndex`, whose slots a memory context of its own holds), `counters` (the counter value address), `dp` (bindings of `lib/dataplane`, the `Module` trait, `Cx`/`CommitCx`/`ObjectCommitCx`, the `Refusal` a prepare step returns to refuse the generation with an errno, `Batch`/`Packet` with the packet operations (allocation, copy, freeing, resizing, parsing, tunnels), counters, devices and object links (`ObjectLink`, resolved through `ModuleCx`), slices of linked objects (`ObjectSlice`, which a prepare step makes over configuration entries naming their link through `AsObjectLink` and a call opens to `ObjectsMut`, each object's configuration and opened value by index, in turn or in two parts), an object's own counters (`ObjectCounter`, resolved by the object's prepare step through `ObjectCommitCx`), counter layouts, which declare whether a counter counts or holds a level (`u64` and `Traffic` counts, a `Gauge` level and `[T; N]` values under one name), and the `BoundCounter` view a call opens to read and add, which also takes from a gauge, picks a value of `[T; N]` by a constant index and binds to a caller's cells through `BoundCounter::new`, per-worker state (`PerWorker<T>` slots and `PerWorker<[T]>` regions, one block per worker, and `PerWorker<R>` of a record, one whole record per worker, whose `Chunks<T>` descriptor names one block per chunk, the last possibly shorter, all addressed by one index, and whose `Slice<T>` descriptor names a run of values in a block of its own; state is reached only through a handle a prepare step makes with `PrepareCx`, a `WorkerSlot`, `WorkerSlice` or `WorkerChunks` or a component's prepared value, which the handler opens with `Cx::split`, the chunks to a `ChunksMut`, which gives one value by index or several distinct ones at once through `ChunksMut::get_disjoint_mut` and which `ChunksMut::new` also builds over a caller's values and table, split evenly into chunks, or with unused values between them through `ChunksMut::with_gaps`; the `Storage` trait, which names the record of a field type, `RecordOf`, which spells it, and the `Record` trait, which the wrappers prepare a record by; `Open`, what a call opens a prepared value to, with the commit hook's refusal of the generation with `EINVAL`, which the publisher reports with the module or object and the worker, on a value two of whose handles lend one block, found with a fixed buffer of 512 claims on the stack, in one walk and `O(C log C)` for `C` claims up to it, and beyond in `⌈C / 512⌉` passes, each walking every claim; a module's prepare finds its worker through the dp shim's `yanet_sys_dp_module_worker_idx`, an object's reads its context's; no author API names a worker index or count), the `Object` trait, the handler runtime, `export_module!` and `export_object!`); the C shim of the dataplane |
+| `yanet-sys` | `no_std`, no `alloc` | the C bindings of the SDK, modules mirroring the C tree, one bindgen output (generated into `OUT_DIR`, only here) and one module per C library: `common` (LPM type with its lookup by an array, a `core::net` address of the key's length or a key type of a module, and the exact-match `HashIndex`, whose slots a memory context of its own holds), `counters` (the counter value address), `dp` (bindings of `lib/dataplane`, the `Module` trait, `Cx`/`CommitCx`/`ObjectCommitCx`, the `Refusal` a prepare step returns to refuse the generation with an errno, `Batch`/`Packet` with the packet operations (allocation, copy, freeing, resizing, parsing, tunnels), counters, devices and object links (`ObjectLink`, resolved through `ModuleCx`), slices of linked objects (`ObjectSlice`, which a prepare step makes over configuration entries naming their link through `AsObjectLink` and a call opens to `ObjectsMut`, each object's configuration and opened value by index, in turn or in two parts), an object's own counters (`ObjectCounter`, resolved by the object's prepare step through `ObjectCommitCx`), counter layouts, which declare whether a counter counts or holds a level (`u64` and `Traffic` counts, a `Gauge` level and `[T; N]` values under one name), and the `BoundCounter` view a call opens to read and add, which also takes from a gauge, picks a value of `[T; N]` by a constant index and binds to a caller's cells through `BoundCounter::new`, per-worker state (`PerWorker<T>` slots and `PerWorker<[T]>` regions, one block per worker, and `PerWorker<R>` of a record, one whole record per worker, whose `VSlice<T>` descriptor, the dataplane's `shm_vmap_desc`, names a run of values in one block or in several extents the dataplane maps into one range, which a prepare step resolves through the dp shim's `dp_vmap_resolve` wrappers and refuses with `EINVAL` when the extents do not hold the values; state is reached only through a handle a prepare step makes with `PrepareCx`, a `WorkerSlot`, `WorkerSlice` or a component's prepared value, which the handler opens with `Cx::split`, a run to a plain `&mut [T]`, whose claims are its blocks' linear ranges; a configuration's `VSlice<T>` resolves to `&[T]`; the `Storage` trait, which names the record of a field type, `RecordOf`, which spells it, and the `Record` trait, which the wrappers prepare a record by; `Open`, what a call opens a prepared value to, with the commit hook's refusal of the generation with `EINVAL`, which the publisher reports with the module or object and the worker, on a value two of whose handles lend one block, found with a fixed buffer of 512 claims on the stack, in one walk and `O(C log C)` for `C` claims up to it, and beyond in `⌈C / 512⌉` passes, each walking every claim; a module's prepare finds its worker through the dp shim's `yanet_sys_dp_module_worker_idx`, an object's reads its context's; no author API names a worker index or count), the `Object` trait, the handler runtime, `export_module!` and `export_object!`); the C shim of the dataplane |
 | `yanet-sdk-derive` | proc macro | `#[derive(ShmLayout)]`: the layout contract check; `#[derive(Open)]`: the prepared twin of a call view; `#[derive(Storage)]`: the same twin plus the component's placement-free record and its preparation |
-| `yanet-sdk` | `no_std`, `forbid(unsafe_code)` | the module-crate surface: `Module`, `Object`, contexts, batches, field types (`Mutex` and its `MutexGuard`, `HashIndex` with its `HashIndexRef`, `Counter`, `TaggedCounter`, `TaggedCounters` with its prepared `TaggedCountersRef` handle, `ObjectCounter`, `Device`, `PerWorker<T>`, `PerWorker<[T]>` and `PerWorker<Chunks<T>>` with their prepared `WorkerSlot`, `WorkerSlice` and `WorkerChunks` handles, the `Storage` trait of a component's fields with `RecordOf`, the `Record` trait and the `Slice` descriptor of a record, `ChunksMut`, which host tests and benchmarks also build over memory of their own, `ObjectRef`, `ObjectSlice` with its `ObjectsMut` view and `AsObjectLink`, `Open`, `BoundCounter`, also over a caller's cells, ...) and the derives `ShmLayout`, `Open` and `Storage` |
+| `yanet-sdk` | `no_std`, `forbid(unsafe_code)` | the module-crate surface: `Module`, `Object`, contexts, batches, field types (`Mutex` and its `MutexGuard`, `HashIndex` with its `HashIndexRef`, `Counter`, `TaggedCounter`, `TaggedCounters` with its prepared `TaggedCountersRef` handle, `ObjectCounter`, `Device`, `PerWorker<T>`, `PerWorker<[T]>` and `PerWorker<VSlice<T>>` with their prepared `WorkerSlot` and `WorkerSlice` handles, the `Storage` trait of a component's fields with `RecordOf`, the `Record` trait and the `VSlice` descriptor of a record's or a configuration's slice, `ObjectRef`, `ObjectSlice` with its `ObjectsMut` view and `AsObjectLink`, `Open`, `BoundCounter`, also over a caller's cells, ...) and the derives `ShmLayout`, `Open` and `Storage` |
 | `yanet-sdk-fixture-layout` | `std` | the layout target of the fixture modules: an executable that retains their roots, whose DWARF shmgen generates the Go views from |
 | `yanet-sdk-plugin` | `no_std` | a dataplane plugin's runtime: the panic handler (C `abort`), `export_module!` and `export_object!`, so a plugin is a `#![no_std]` cdylib of one line (a module's line lists the object types its plugin carries; an object type that ships without a module is a plugin of its own), built under `--profile plugin` (`panic = "abort"`) |
 | `yanet-sdk-testing` | `std`, dev-only | the block arena (one region, as one mapping) and resolving context of the tests that lay dataplane memory by hand, Miri included |
-| `yanet-sdk-fixture` | library `no_std`, `forbid(unsafe_code)` | minimal modules, `Fixture` (a test program whose mode word selects what it does with a batch), `Tally` (a prepared value and counters, those of tagged registries included, by id among them), `Fib` (forwards by a route FIB of two C LPM tables), `Assign` (classify), `Hosts` (counts by an exact-match `HashIndex`), `Stash` (writes a linked `State`) and `Sweep` (writes a slice of linked `State`s, past the claims the commit's check keeps at once), and the object type `State` (atomic slots and their prepared seed, and a counter of its own that `Stash` keeps as a gauge), with no Rust tests: its Go tests are in `tests/dataplane`; their plugins `lib{fixture,tally,fib,assign,hosts,fixture_state,stash,sweep}_dp.so` and `libstash_state_plugin.so` (`Stash` with `State`, named outside the loader's pattern) are examples of one line over `yanet-sdk-plugin`, built on request (`--features plugin`, `--profile plugin`) |
+| `yanet-sdk-fixture` | library `no_std`, `forbid(unsafe_code)` | minimal modules, `Fixture` (a test program whose mode word selects what it does with a batch), `Tally` (a prepared value and counters, those of tagged registries included, by id among them), `Fib` (forwards by a route FIB of two C LPM tables), `Assign` (classify), `Hosts` (counts by an exact-match `HashIndex`), `Stash` (writes a linked `State`), `Sweep` (writes a slice of linked `State`s, past the claims the commit's check keeps at once), `Replica` (adds the cells of a configuration's `VSlice` table to each worker's own run of 152-byte cells, both spanning several extents) and `Peek` (compares packets with the cells of a linked `Shelf`), and the object types `State` (atomic slots and their prepared seed, and a counter of its own that `Stash` keeps as a gauge) and `Shelf` (cells in a `VSlice` spanning several extents, which its prepare step resolves), with no Rust tests: its Go tests are in `tests/dataplane`; their plugins `lib{fixture,tally,fib,assign,hosts,fixture_state,stash,sweep,replica,peek}_dp.so` and `libstash_state_plugin.so` (`Stash` with `State`, named outside the loader's pattern) are examples of one line over `yanet-sdk-plugin`, built on request (`--features plugin`, `--profile plugin`) |
 | `yanet-packet` | `no_std` | packet header views, extractable to its own repository |
 
 ## Building modules and linked objects
@@ -104,7 +104,7 @@ bytes. Never infer the body address from the size of `layout.CpObject`.
 Choose the shape of one worker's state in Rust. `PerWorker<[T; N]>` is a
 single fixed-size slot, `PerWorker<[T]>` is a runtime-length slice and
 `PerWorker<R>` of a component's record holds one whole record per worker,
-whose `Chunks<T>` span separate allocations. Regenerate views with the
+whose `VSlice<T>` runs may span several blocks. Regenerate views with the
 matching `shmgen`.
 
 ### Worker components
@@ -112,12 +112,12 @@ matching `shmgen`.
 When a component's borrows supply every input, declare the algorithm once:
 
 ```rust
-use yanet_sdk::{ChunksMut, ShmLayout, Storage};
+use yanet_sdk::{ShmLayout, Storage};
 
 #[derive(Storage)]
 pub struct Pool<'a, T> {
     used: &'a mut u64,
-    entries: ChunksMut<'a, T>,
+    entries: &'a mut [T],
     limit: u64,
 }
 
@@ -130,10 +130,13 @@ pub struct Pair<'a, T> {
 ```
 
 The derive generates `PoolStorage<T>`, a record of what each field borrows,
-without placement: `used: u64`, `entries: Chunks<T>`, a descriptor of the
-chunks' table, and `limit: u64`. A mutable slice stores a `Slice<T>`
-descriptor, and a nested component its own record, so `PairStorage<T>` holds
-two `PoolStorage<T>`. A parent chooses the placement: a configuration's
+without placement: `used: u64`, `entries: VSlice<T>`, a descriptor of the
+values' extents, and `limit: u64`. A nested component stores its own record,
+so `PairStorage<T>` holds two `PoolStorage<T>`. The values of a `VSlice<T>`
+lie in one block, or in several that the dataplane maps into one contiguous
+range, so the handler indexes a plain slice either way. A configuration or
+object field may be a `VSlice<T>` too, which a prepare step resolves to
+`&'p [T]`. A parent chooses the placement: a configuration's
 `pairs: PerWorker<PairStorage<u64>>` holds one whole record per worker.
 
 Fields that do not use the loan, such as `limit`, live in the record and are
@@ -141,9 +144,11 @@ copied at preparation, which requires `Copy + ShmLayout`. Each `cx.split()`
 gets a fresh copy, even within the same handler. Changing that copy does not
 update the record.
 
-In a module or object prepare step, `config.pairs.handle(cx)` returns
+In a module or object prepare step, `config.pairs.handle(cx)?` returns
 `PairPrepared<'p, u64>`, made at the addresses of the worker's record. It reads
-only descriptors and copied values, never the values a worker writes. A call
+only descriptors and copied values, never the values a worker writes. It
+refuses the generation with `EINVAL` when a descriptor's extents do not hold
+its values or the dataplane does not map them. A call
 opens it as `Pair<'_, u64>`. A record placed without a wrapper has no safe
 handle. The algorithm can also borrow ordinary local memory, even for types
 that cannot be published. Put no bounds on a component's declaration: give
@@ -171,7 +176,7 @@ zero does not guarantee. For either builder, on rollback or after the last
 reader releases the owner, call `sdk.FreeSlots(ctx, &body.Workers)` with
 the same memory context.
 
-Import `PerWorker` and `Chunks` from `yanet_sdk` or its prelude. Low-level
+Import `PerWorker` and `VSlice` from `yanet_sdk` or its prelude. Low-level
 callers use `yanet_sys::dp`, not `yanet_sys::dp::fields`. Rebuild the layout
 target and plugins together before generating views.
 
@@ -192,26 +197,25 @@ or zero elements the field holds no storage. Keep the field and table fixed
 until `sdk.FreeRegions(ctx, &body.Regions)` on rollback or after the last
 reader releases the owner.
 
-A record's `Chunks<T>` descriptor names a table of its own, an offset per
-chunk, the number of values and the nominal number per block, so eight values
-at width three use blocks of three, three and two values. Its Go view is
-`shm.Chunks[T]`, and a record's `Slice<T>` is `shm.Slice[T]`. For a Rust
-`PerWorker<R>` of a component's record, `sdk.BuildPerWorker` installs the
-zeroed slots and calls a build function for each worker with that worker's
-record in place, so each worker's descriptors name storage of its own. The
-worker index lets it draw keys apart:
+A record's `VSlice<T>` is the dataplane's `struct shm_vmap_desc`: an extent
+table of its own, the bytes the extents hold and the number of values. Its
+Go view is `shm.VSlice[T]`. For a Rust `PerWorker<R>` of a component's
+record, `sdk.BuildPerWorker` installs the zeroed slots and calls a build
+function for each worker with that worker's record in place, so each
+worker's descriptors name storage of their own. The worker index lets it
+draw keys apart:
 
 ```go
+entity := &config.Header.Entity
 release := func(ctx *layout.MemoryContext, record *view.FlowStorage) {
-	sdk.FreeSlice(ctx, &record.Keys)
-	sdk.FreeChunks(ctx, &record.Order)
+	_ = sdk.FreeVSlice(ctx, entity, &record.Keys)
+	_ = sdk.FreeVSlice(ctx, entity, &record.Order)
 }
-geometry := sdk.ChunkGeometry{Len: capacity, ChunkLen: width}
 err := sdk.BuildPerWorker(ctx, &body.Flows, workers, func(worker uint64, record *view.FlowStorage) error {
-	if err := sdk.BuildChunks(ctx, &record.Order, geometry); err != nil {
+	if err := sdk.BuildZeroedVSlice(ctx, entity, &record.Order, capacity); err != nil {
 		return err
 	}
-	return sdk.BuildZeroedSlice(ctx, &record.Keys, count)
+	return sdk.BuildZeroedVSlice(ctx, entity, &record.Keys, count)
 })
 if err != nil {
 	sdk.FreePerWorker(ctx, &body.Flows, release)
@@ -219,35 +223,33 @@ if err != nil {
 }
 ```
 
-`sdk.BuildChunks` and `sdk.BuildZeroedSlice` build zeroed descriptors, all
-or nothing: a failure frees what they took and leaves the descriptor empty.
-`sdk.BuildPerWorker` never frees. On rollback or after the last reader
-releases the owner, `sdk.FreePerWorker(ctx, &body.Flows, release)` calls
-`release` on each worker's record, complete, partial or still zero, then
-frees the slots. A release frees a record's descriptors with `sdk.FreeChunks`
-and `sdk.FreeSlice`, which do nothing for empty ones, and
+`sdk.BuildZeroedVSlice` builds a zeroed descriptor, all or nothing: a
+failure frees what it took and leaves the descriptor empty. A run that
+fits a backing page, or that page-aligned extents would serve with no
+fewer pages, takes one block. Any other run splits into power-of-two
+extents of whole pages, which the descriptor links onto the owning
+module's or object's entity, so the dataplane maps them into one range.
+`sdk.MapVSlice` opens a Go slice over the same values to fill or read
+them. `sdk.BuildPerWorker` never frees. On rollback or after the last
+reader releases the owner, `sdk.FreePerWorker(ctx, &body.Flows, release)`
+calls `release` on each worker's record, complete, partial or still zero,
+then frees the slots. A release frees a record's descriptors with
+`sdk.FreeVSlice`, which does nothing for empty ones, and
 [`shmgen -release`](../../controlplane/native/cmd/shmgen/README.md#generated-release)
 generates it.
 
-To size a build before running it, `sdk.ChargeChunks` and `sdk.ChargeSlice`
-return the bytes a descriptor's build takes from the allocator's free lists,
-which is what `shmalloc.FreeSize` drops by, and
-`sdk.ChargePerWorker[R](workers, record)` adds the slot block to `workers`
-records that charge `record` bytes each. They refuse what the builders
-refuse, and an overflow. `shmalloc.Charge` gives the block one request
-takes, and `sdk.LineBytes[T](count)` the whole 128-byte lines that `count`
-values take in a slot or a block.
+To size a build before running it, `sdk.ChargeVSlice[T](count, pageSize)`
+returns the bytes a descriptor's build takes from the allocator's free
+lists, which is what `shmalloc.FreeSize` drops by, under the dataplane's
+`VmapPageSize`, and `sdk.ChargePerWorker[R](workers, record)` adds the slot
+block to `workers` records that charge `record` bytes each. They refuse
+what the builders refuse, and an overflow. `shmalloc.Charge` gives the
+block one request takes, and `sdk.LineBytes[T](count)` the whole 128-byte
+lines that `count` values take in a slot or a block.
 
 Use a plain, nonzero-sized element for which zero bytes are valid empty state.
-The allocator must support its Rust alignment. To choose a width from a byte
-budget, use `sdk.MaxChunkLen[T](budget)` for density or
-`sdk.Pow2ChunkLen[T](budget)` for shift-based indexing. The budget limits the
-request rounded up to 128 bytes, not the allocator's potentially larger size
-class. Use the actual stored type, including any slot metadata. For host
-tests, `ChunksMut::with_chunk_len(&mut values, &mut offsets, 3)` borrows the
-same geometry without the shared-memory allocator, and
-`ChunksMut::with_gaps(&mut values, &mut offsets, 3, 1)` leaves one unused value
-between consecutive chunks, as blocks of their own lie apart.
+The allocator must support its Rust alignment. Host tests of a component
+borrow plain slices of the host.
 
 ## Build
 
@@ -317,7 +319,7 @@ layouts, and agent attach, publication, counters and memory accounting of
 `controlplane/native`. The harness only runs the dataplane.
 
 Meson builds what they need, through cargo, only when its option is on: the
-directory of the plugins `lib{fixture,tally,fib,assign,hosts,fixture_state,stash,sweep}_dp.so`,
+directory of the plugins `lib{fixture,tally,fib,assign,hosts,fixture_state,stash,sweep,replica,peek}_dp.so`,
 which holds nothing else the loader picks up: `libstash_state_plugin.so`, the
 stash module with the state type in one plugin, is named outside its pattern,
 and a test links it into a directory of its own; and, with `make native-layout`,
@@ -368,9 +370,9 @@ the target's own crate alone, and runs shmgen on it:
   more of the path, then a hash, is added only where two types would take one
   name;
 - `RelPtr<T>` becomes `shm.Ptr[T]`, and `ShmBox<T>`, `ShmBox<[T]>`,
-  `PerWorker<T>`, `PerWorker<[T]>` and a record's `Slice<T>` and `Chunks<T>`
-  the `shm` package's `Box[T]`, `Slice[T]`, `PerWorker[T]`,
-  `PerWorkerSlice[T]`, `Slice[T]` and `Chunks[T]`, so a control plane's
+  `PerWorker<T>`, `PerWorker<[T]>` and `VSlice<T>` the `shm` package's
+  `Box[T]`, `Slice[T]`, `PerWorker[T]`, `PerWorkerSlice[T]` and
+  `VSlice[T]`, so a control plane's
   helpers over them are generic; atomics of 32 and 64 bits become
   `sync/atomic` values; the other SDK field types are plain views of their
   members;
@@ -379,7 +381,7 @@ the target's own crate alone, and runs shmgen on it:
   `controlplane/native/layout` through `-extern`, each pinned to Rust's size
   at compile time;
 - a component's record named by its path through `-extern`, whose direct
-  members include `Chunks<T>`, `Slice<T>` or `ShmBox<[T]>` descriptors,
+  members include `VSlice<T>` or `ShmBox<[T]>` descriptors,
   takes the generic Go view its package declares, `pkg.View[E1, ..]` with
   one type argument per descriptor's element, and each instance's size,
   members and elements are checked against that view at compile time;

@@ -89,7 +89,7 @@ func Test_Join_ZeroStagesJoinAsEmpty(t *testing.T) {
 	require.Zero(t, joint.MaxValue(), "the joint's largest class")
 
 	require.False(t, memory.Context.FirstChild.IsNil())
-	classify.BindJoint(table).Release(&memory.Context)
+	classify.BindJoint(table).Release(&memory.Context, nil)
 	require.True(t, table.MemoryContext.IsNil())
 	require.True(t, memory.Context.FirstChild.IsNil())
 	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator))

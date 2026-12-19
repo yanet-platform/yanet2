@@ -63,28 +63,3 @@ type PerWorkerSlice[T any] struct {
 	Workers uint64
 	Len     uint64
 }
-
-// Chunks is Len values of T in blocks of their own, the SDK's Chunks<T>
-// descriptor that a component's record keeps for its ChunksMut field. Each
-// block holds ChunkLen values except for a possibly shorter last one.
-//
-// Table points at one relative offset per block, each the distance from its
-// own entry to the block, as a Ptr stores it. A null table holds no values.
-// A non-null table needs a positive ChunkLen and one entry for each of the
-// ceil(Len/ChunkLen) blocks.
-// T is the type of the values, which the table does not hold.
-type Chunks[T any] struct {
-	Table    Ptr[int64]
-	Len      uint64
-	ChunkLen uint64
-}
-
-// ChunkCount returns the number of blocks, ceil(Len/ChunkLen), from Len and
-// ChunkLen alone, whether the table exists yet or not. A nonzero Len needs a
-// positive ChunkLen.
-func (m *Chunks[T]) ChunkCount() uint64 {
-	if m.Len == 0 {
-		return 0
-	}
-	return 1 + (m.Len-1)/m.ChunkLen
-}

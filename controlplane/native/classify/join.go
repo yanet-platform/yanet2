@@ -54,8 +54,9 @@ func BindJoint(table *layout.ValueTable) Joint {
 	return Joint{table: table}
 }
 
-// Release uses the table's own context rather than its parent's.
-func (m Joint) Release(_ *layout.MemoryContext) {
+// Release uses the table's own context rather than its parent's, and no
+// entity, since a join links no virtual slice.
+func (m Joint) Release(_ *layout.MemoryContext, _ *layout.CpEntity) {
 	FreeJoin(m.table)
 }
 

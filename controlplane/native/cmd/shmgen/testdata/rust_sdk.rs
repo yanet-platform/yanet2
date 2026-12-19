@@ -7,6 +7,7 @@ pub mod dp {
         #[cfg(any(stale_slot, stale_region))]
         use core::marker::PhantomData;
 
+        #[cfg(any(stale_slot, stale_region, stale_record_slice))]
         use yanet_shm::rel::RelPtr;
 
         #[cfg(any(stale_slot, stale_region))]
@@ -25,7 +26,8 @@ pub mod dp {
             _element: PhantomData<fn() -> T>,
         }
 
-        /// The slice descriptor of a component's record.
+        /// The slice descriptor of a component's record in earlier SDKs.
+        #[cfg(stale_record_slice)]
         #[repr(C)]
         pub struct Slice<T> {
             ptr: RelPtr<T>,
@@ -33,6 +35,7 @@ pub mod dp {
         }
     }
 
+    #[cfg(any(stale_chunks, stale_record_chunks))]
     pub mod chunks {
         use core::marker::PhantomData;
 
@@ -48,15 +51,43 @@ pub mod dp {
             _element: PhantomData<fn() -> T>,
         }
 
-        /// The chunks descriptor of a component's record.
+        /// The chunks descriptor of a component's record in earlier SDKs.
+        #[cfg(stale_record_chunks)]
         #[repr(C)]
         pub struct Chunks<T> {
             table: RelPtr<isize>,
-            #[cfg(not(reordered_chunks))]
             len: u64,
             chunk_len: u64,
-            #[cfg(reordered_chunks)]
-            len: u64,
+            _element: PhantomData<T>,
+        }
+    }
+
+    pub mod vslice {
+        use core::marker::PhantomData;
+
+        use yanet_shm::rel::RelPtr;
+
+        /// One block of a run of values.
+        #[repr(C)]
+        pub struct VMapExtent {
+            block: RelPtr<u8>,
+            bytes: u64,
+        }
+
+        /// The descriptor of a component's record for a borrowed slice.
+        #[repr(C)]
+        pub struct VSlice<T> {
+            next: RelPtr<VSlice<u8>>,
+            #[cfg(not(untyped_extents))]
+            extents: RelPtr<VMapExtent>,
+            #[cfg(untyped_extents)]
+            extents: RelPtr<isize>,
+            #[cfg(not(reordered_vslice))]
+            extent_count: u64,
+            total_bytes: u64,
+            #[cfg(reordered_vslice)]
+            extent_count: u64,
+            elem_len: u64,
             _element: PhantomData<T>,
         }
     }
@@ -141,9 +172,9 @@ pub mod dp {
 }
 
 /// A component's record as `derive(Storage)` generates it, a borrowed
-/// header and chunks, which the component's Go package mirrors.
+/// header and run of values, which the component's Go package mirrors.
 pub mod slab {
-    use crate::dp::chunks::Chunks;
+    use crate::dp::vslice::VSlice;
 
     #[repr(C)]
     pub struct Header {
@@ -160,14 +191,14 @@ pub mod slab {
     /// A member that holds a descriptor below the record's own members.
     #[repr(C)]
     pub struct Nested<T> {
-        inner: Chunks<T>,
+        inner: VSlice<T>,
     }
 
     /// An enum whose variant holds a descriptor.
     #[repr(C, u8)]
     pub enum Choice<T> {
         Empty,
-        Full { chunks: Chunks<T> },
+        Full { values: VSlice<T> },
     }
 
     /// An enum that holds no descriptor.
@@ -180,15 +211,15 @@ pub mod slab {
     #[repr(C)]
     pub struct SlabStorage<T> {
         header: Header,
-        slots: Chunks<Slot<T>>,
+        slots: VSlice<Slot<T>>,
         #[cfg(deep_descriptor)]
         nested: Nested<T>,
         #[cfg(deep_array)]
-        nested: [Chunks<T>; 2],
+        nested: [VSlice<T>; 2],
         #[cfg(deep_variant)]
         nested: Choice<T>,
         #[cfg(deep_pointer)]
-        nested: yanet_shm::rel::RelPtr<Chunks<T>>,
+        nested: yanet_shm::rel::RelPtr<VSlice<T>>,
         #[cfg(plain_variant)]
         mode: Mode,
     }
@@ -224,20 +255,20 @@ pub struct Bucket {
     keys: [u32; 4],
 }
 
-/// A value of one worker's chunks, which only the field's type names.
+/// A value of one worker's run, which only the field's type names.
 #[repr(C)]
 pub struct Record {
     flow: [u32; 3],
 }
 
 /// A component's record, as `derive(Storage)` generates it: a borrowed
-/// value, the descriptors of borrowed chunks and a slice, and a copied value.
-/// The two descriptors have elements of their own.
+/// value, the descriptors of two borrowed slices, and a copied value. The
+/// two descriptors have elements of their own.
 #[repr(C)]
 pub struct PoolStorage<T, U> {
     used: u64,
-    entries: dp::chunks::Chunks<T>,
-    tail: dp::fields::Slice<U>,
+    entries: dp::vslice::VSlice<T>,
+    tail: dp::vslice::VSlice<U>,
     limit: u32,
 }
 
@@ -254,7 +285,7 @@ pub struct Workers {
     records: PerWorker<Chunks<Record>>,
     #[cfg(direct_table)]
     table: dp::worker::ChunkTable<Record>,
-    chunked: PerWorker<dp::chunks::Chunks<Record>>,
+    runs: PerWorker<dp::vslice::VSlice<Record>>,
     pools: PerWorker<PoolStorage<Record, Budget>>,
     pool: PoolStorage<u64, u32>,
     nested: Counters,
@@ -270,6 +301,10 @@ pub struct Workers {
     stale: dp::fields::PerWorkerSlice<Bucket>,
     #[cfg(stale_chunks)]
     stale: dp::chunks::PerWorkerChunks<Record>,
+    #[cfg(stale_record_chunks)]
+    stale: dp::chunks::Chunks<Record>,
+    #[cfg(stale_record_slice)]
+    stale: dp::fields::Slice<Record>,
 }
 
 #[repr(C)]

@@ -11,7 +11,9 @@
 //! index. [`State`] is an
 //! object type: state that outlives the configurations, changed by the control
 //! plane and by [`Stash`], which links it, and by [`sweep::Sweep`], which
-//! links a slice of them.
+//! links a slice of them. [`replica::Replica`] keeps each worker's cells and
+//! a table of cells in runs that span several blocks. [`shelf::Shelf`] is an
+//! object type of such cells, which [`shelf::Peek`] reads through its link.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -22,6 +24,8 @@
 
 pub mod assign;
 pub mod hosts;
+pub mod replica;
+pub mod shelf;
 pub mod sweep;
 
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -326,7 +330,7 @@ impl Module for Tally {
             held: config.held.resolve(cx),
             parity: config.parity.resolve(cx),
             stamp: config.word * 2,
-            seen: config.seen.handle(cx),
+            seen: config.seen.handle(cx)?,
             tagged_held: config.tagged_held.resolve(cx),
             by_id: config.by_id.resolve(cx),
         })
@@ -458,7 +462,7 @@ impl Object for State {
         let config = cx.config();
         Ok(StateViewPrepared {
             seed: config.seed,
-            worker: config.workers.handle(cx),
+            worker: config.workers.handle(cx)?,
             region: config.regions.handle(cx),
             held: config.held.resolve(cx),
         })

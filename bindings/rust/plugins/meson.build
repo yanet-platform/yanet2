@@ -16,6 +16,8 @@ rust_sdk_fixture_plugin_names = [
   'libfixture_state_dp.so',
   'libstash_dp.so',
   'libsweep_dp.so',
+  'libreplica_dp.so',
+  'libpeek_dp.so',
   'libstash_state_plugin.so',
 ]
 rust_sdk_fixture_plugins = custom_target(

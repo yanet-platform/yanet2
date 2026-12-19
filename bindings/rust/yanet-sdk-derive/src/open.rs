@@ -124,15 +124,6 @@ fn bound_payloads(ty: &Type, sdk: &Ident, generics: &mut Generics) {
                 bound_payloads(ty, sdk, generics);
             }
         }
-        // Chunks of worker values, which bind their values as a region does.
-        Type::Path(_) if named(ty, "ChunksMut") => {
-            for payload in type_arguments(ty) {
-                generics
-                    .make_where_clause()
-                    .predicates
-                    .push(syn::parse_quote!(#payload: ::core::marker::Copy + #sdk::ShmLayout));
-            }
-        }
         _ => {}
     }
 }
@@ -181,7 +172,7 @@ fn check_component(generics: &Generics) -> syn::Result<()> {
 
 /// The record's type of a field that names the loan, spanned at the field,
 /// so that a field the record cannot store fails there: what a mutable
-/// borrow of the loan borrows, its value or a `Slice` of its values, and
+/// borrow of the loan borrows, its value or a `VSlice` of its values, and
 /// any other type's record, named through `Storage`. The loan becomes
 /// `'static` in the record's types alone.
 ///
@@ -190,8 +181,10 @@ fn check_component(generics: &Generics) -> syn::Result<()> {
 fn record_field(ty: &Type, call: &Lifetime, sdk: &Ident) -> syn::Result<TokenStream> {
     let span = ty.span();
     // The crate's alias at the field, so that an error naming the type
-    // points there rather than at the derive.
-    let sdk = Ident::new(&sdk.to_string(), span);
+    // points there rather than at the derive. Its hygiene stays the
+    // derive's, so unused_qualifications does not flag the path when the
+    // module imports VSlice too.
+    let sdk = Ident::new(&sdk.to_string(), Span::mixed_site().located_at(span));
     let ty = ungroup(ty);
     if let Type::Reference(reference) = ty {
         let loan = reference
@@ -202,13 +195,13 @@ fn record_field(ty: &Type, call: &Lifetime, sdk: &Ident) -> syn::Result<TokenStr
         if reference.mutability.is_none() || !loan || names(payload, call).found {
             return Err(syn::Error::new_spanned(
                 ty,
-                "a component field borrows `&'a mut T`, `&'a mut [T]` or `ChunksMut<'a, T>` for its loan, or is a component; a shared borrow, or a borrow of a component, stores nothing",
+                "a component field borrows `&'a mut T` or `&'a mut [T]` for its loan, or is a component; a shared borrow, or a borrow of a component, stores nothing",
             ));
         }
         return Ok(match payload {
             Type::Slice(slice) => {
                 let element = &slice.elem;
-                quote_spanned!(span=> #sdk::Slice<#element>)
+                quote_spanned!(span=> #sdk::VSlice<#element>)
             }
             payload => quote_spanned!(span=> #payload),
         });
@@ -407,7 +400,7 @@ pub fn expand(input: &DeriveInput, derive: Derive) -> syn::Result<TokenStream> {
                 // At the field, so that an unmet bound of the child's record
                 // points there.
                 preparations.push(
-                    quote_spanned!(span=> #member: #private::Record::prepare(&raw const (*#record_ptr).#member, #record_cx)),
+                    quote_spanned!(span=> #member: #private::Record::prepare(&raw const (*#record_ptr).#member, #record_cx)?),
                 );
                 let mut lent = field_ty.clone();
                 Rename {
@@ -521,10 +514,13 @@ pub fn expand(input: &DeriveInput, derive: Derive) -> syn::Result<TokenStream> {
                 type Prepared<#p> = #prepared #ty_generics;
 
                 #[inline]
-                unsafe fn prepare<#p>(#record_ptr: *const Self, #record_cx: &impl #sdk::PrepareCx<#p>) -> Self::Prepared<#p> {
+                unsafe fn prepare<#p>(
+                    #record_ptr: *const Self,
+                    #record_cx: &impl #sdk::PrepareCx<#p>,
+                ) -> ::core::result::Result<Self::Prepared<#p>, #sdk::Refusal> {
                     // SAFETY: the caller's contract, for each field of the
                     // record, as it is for the record.
-                    unsafe { #prepared { #(#preparations,)* } }
+                    ::core::result::Result::Ok(unsafe { #prepared { #(#preparations,)* } })
                 }
             }
 

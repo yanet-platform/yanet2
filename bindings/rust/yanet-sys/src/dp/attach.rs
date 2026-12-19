@@ -4,7 +4,7 @@
 //! structures. A shared execution context freezes its own bytes, not the
 //! separately allocated buffers and scheduling state its raw pointers address.
 
-use core::{marker::PhantomData, mem::size_of, ptr::NonNull, slice};
+use core::{ffi::c_void, marker::PhantomData, mem::size_of, ptr::NonNull, slice};
 
 use yanet_shm::{resolve::Graph, root::ShmRoot};
 
@@ -15,6 +15,7 @@ use crate::{
         fields::{Counter, CounterLayout, ObjectCounter, ObjectLink, TaggedCounter},
         module::{Module, ModuleConfig},
         object::{Object, ObjectConfig},
+        refusal::Refusal,
     },
 };
 
@@ -243,6 +244,26 @@ impl ModuleEctx {
         (&raw const *ectx).cast_mut()
     }
 
+    /// Where the dataplane of the context's generation maps the values of a
+    /// descriptor of several blocks, or `EINVAL` when it maps none for it or
+    /// the host has no dataplane.
+    ///
+    /// # Safety
+    ///
+    /// The address holds a descriptor in the mapping, aligned, which the
+    /// control plane built for the context's generation and which does not
+    /// change during the call.
+    #[inline]
+    pub unsafe fn vmap_base(&self, desc: *const bindings::shm_vmap_desc) -> Result<NonNull<c_void>, Refusal> {
+        let mut base = core::ptr::null_mut();
+        // SAFETY: the context is the one being committed, frozen with its
+        // absolute fields derived (attach: call, frozen). The descriptor is
+        // frozen in the mapping (caller contract), and the shim writes only
+        // the local base.
+        let rc = unsafe { bindings::yanet_sys_dp_module_vmap_resolve(self.as_ptr(), desc, &raw mut base) };
+        NonNull::new(base).filter(|_| rc == 0).ok_or(Refusal::INVALID)
+    }
+
     #[inline(always)]
     pub fn recirc_limit(&self) -> u16 {
         let Self(ectx) = self;
@@ -411,6 +432,28 @@ impl ObjectEctx {
     pub fn worker(&self) -> u64 {
         let Self(ectx) = self;
         ectx.worker_idx
+    }
+
+    /// Where the dataplane the object's agent is attached to maps the values
+    /// of a descriptor of several blocks, or `EINVAL` when it maps none for
+    /// it or the host has no dataplane.
+    ///
+    /// # Safety
+    ///
+    /// The address holds a descriptor in the mapping, aligned, which the
+    /// control plane built for the object and which does not change during
+    /// the call.
+    #[inline]
+    pub unsafe fn vmap_base(&self, desc: *const bindings::shm_vmap_desc) -> Result<NonNull<c_void>, Refusal> {
+        let Self(ectx) = self;
+        let mut base = core::ptr::null_mut();
+        // SAFETY: the context is the one being committed, frozen with its
+        // absolute fields derived (attach: call, frozen). The descriptor is
+        // frozen in the mapping (caller contract), and the shim writes only
+        // the local base.
+        let rc =
+            unsafe { bindings::yanet_sys_dp_object_vmap_resolve((&raw const *ectx).cast_mut(), desc, &raw mut base) };
+        NonNull::new(base).filter(|_| rc == 0).ok_or(Refusal::INVALID)
     }
 
     /// The body of the object's configuration.
