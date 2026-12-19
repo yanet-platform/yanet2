@@ -10,7 +10,7 @@ import (
 // MPLSSnapshot is the desired MPLS state.
 type MPLSSnapshot struct {
 	// Tables maps each route-mpls config name to its whole table.
-	Tables map[string][]rib.Route
+	Tables map[string][]*rib.Route
 }
 
 type mplsRIBReader interface {
@@ -38,7 +38,7 @@ func NewMPLSSource(reader mplsRIBReader) *MPLSSource {
 // them and never modify them.
 type mplsBuild struct {
 	ChangedAt time.Time
-	Routes    []rib.Route
+	Routes    []*rib.Route
 }
 
 // Build returns the current desired MPLS state.
@@ -47,7 +47,7 @@ func (m *MPLSSource) Build() MPLSSnapshot {
 	previous := m.lastBuilt()
 
 	built := make(map[string]mplsBuild, len(ribs))
-	tables := make(map[string][]rib.Route, len(ribs))
+	tables := make(map[string][]*rib.Route, len(ribs))
 	for name, ribRef := range ribs {
 		build := mplsBuild{ChangedAt: ribRef.ChangedAt()}
 		if last, ok := previous[name]; ok && last.ChangedAt.Equal(build.ChangedAt) {

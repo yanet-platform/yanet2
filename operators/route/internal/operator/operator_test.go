@@ -930,6 +930,73 @@ func Test_Operator_MPLS_LoopApartFromL3(t *testing.T) {
 	})
 }
 
+// Test_Operator_MPLS_SnapshotAfterSlowPush verifies that both gateways
+// receive the latest snapshot once a slow push completes.
+func Test_Operator_MPLS_SnapshotAfterSlowPush(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		network := memnet.NewNetwork()
+		slow, gw0 := startMemoryGateway(t, network, "gw0")
+		fast, gw1 := startMemoryGateway(t, network, "gw1")
+		cfg := op.DefaultConfig()
+		cfg.NetlinkMonitor.Disabled = true
+		cfg.Readiness.ExpectBird = false
+		cfg.Gateways = []operator.GatewayConfig{gw0, gw1}
+		cfg.Reconcile.Interval = xcfg.MustNonZero(7 * operator.RebuildWindow / 2)
+		cfg.Register.Interval = xcfg.MustNonZero(time.Hour)
+		cfg.MPLS = testMPLSSources
+		connection := runMemoryOperator(t, network, cfg)
+		feed, err := operatorpb.NewRouteServiceClient(connection).FeedRIB(t.Context())
+		require.NoError(t, err)
+		hold := slow.holdMPLSWrites()
+		for _, prefix := range []string{"10.0.0.0/24", "10.0.1.0/24", "10.0.2.0/24"} {
+			ip, err := commonpb.NewIPPrefixFromPrefix(netip.MustParsePrefix(prefix))
+			require.NoError(t, err)
+			require.NoError(t, feed.Send(&operatorpb.Update{
+				Name: "route0",
+				Route: &operatorpb.Route{
+					Prefix:             ip,
+					NextHop:            commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1")),
+					Peer:               commonpb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
+					RouteDistinguisher: 1,
+					Source:             operatorpb.RouteSourceID_ROUTE_SOURCE_ID_BIRD,
+					MplsLabelStack:     []uint32{100},
+				},
+			}))
+			require.NoError(t, feed.Send(&operatorpb.Update{Name: "route0"}))
+			settle()
+		}
+		require.Len(t, fast.receivedMPLSTables(), 1)
+		require.Empty(t, slow.receivedMPLSTables())
+		// A poll queued during the slow push must not repeat the next snapshot.
+		time.Sleep(operator.RebuildWindow / 2)
+		synctest.Wait()
+		close(hold)
+		settle()
+		for _, gateway := range []*fakeGateway{slow, fast} {
+			tables := gateway.receivedMPLSTables()
+			require.Len(t, tables, 2)
+			require.Len(t, tables[0].GetRules(), 1)
+			require.Len(t, tables[1].GetRules(), 3)
+		}
+		_, err = feed.CloseAndRecv()
+		require.NoError(t, err)
+	})
+}
+
+// Test_NewOperator_MPLSZeroPushTimeoutRefused verifies that an operator
+// rejects a zero push timeout at startup when MPLS is enabled.
+func Test_NewOperator_MPLSZeroPushTimeoutRefused(t *testing.T) {
+	cfg := op.DefaultConfig()
+	cfg.NetlinkMonitor.Disabled = true
+	cfg.Gateways = []operator.GatewayConfig{{Name: "gw0", Endpoint: xcfg.MustNonEmptyString("[::1]:1")}}
+	cfg.MPLS = testMPLSSources
+	cfg.MPLS.PushTimeout = 0
+
+	runnable, err := op.NewOperator(cfg)
+	require.EqualError(t, err, "invalid MPLS config: push_timeout 0s is not positive")
+	require.Nil(t, runnable)
+}
+
 // Test_Operator_MPLS_LastRouteWithdrawnKeepsTable verifies that withdrawing
 // the last VPN route publishes no empty table and degrades the MPLS scope.
 func Test_Operator_MPLS_LastRouteWithdrawnKeepsTable(t *testing.T) {

@@ -38,7 +38,7 @@ func Test_MPLSActuator_Apply_PushesEveryTableWhole(t *testing.T) {
 	gateway, endpoint := startFakeGateway(t)
 	actuator := newTestMPLSActuator(t, endpoint)
 
-	snapshot := op.MPLSSnapshot{Tables: map[string][]rib.Route{
+	snapshot := op.MPLSSnapshot{Tables: map[string][]*rib.Route{
 		"mpls1": {testMPLSRoute("10.1.0.0/24", "198.51.100.1", 100, 0)},
 		"mpls0": {
 			testMPLSRoute("10.0.0.0/24", "198.51.100.1", 100, 0),
@@ -64,7 +64,7 @@ func Test_MPLSActuator_Apply_EmptyTableRefused(t *testing.T) {
 	gateway, endpoint := startFakeGateway(t)
 	actuator := newTestMPLSActuator(t, endpoint)
 
-	snapshot := op.MPLSSnapshot{Tables: map[string][]rib.Route{
+	snapshot := op.MPLSSnapshot{Tables: map[string][]*rib.Route{
 		"mpls0": {testMPLSRoute("10.0.0.0/24", "198.51.100.1", 100, 0)},
 		"mpls1": nil,
 	}}
@@ -90,7 +90,7 @@ func Test_MPLSActuator_Apply_FailureTriesEveryTable(t *testing.T) {
 	gateway.failMPLSWrites(status.Error(codes.Unavailable, "route-mpls rejected"))
 	actuator := newTestMPLSActuator(t, endpoint)
 
-	snapshot := op.MPLSSnapshot{Tables: map[string][]rib.Route{
+	snapshot := op.MPLSSnapshot{Tables: map[string][]*rib.Route{
 		"mpls0": {testMPLSRoute("10.0.0.0/24", "198.51.100.1", 100, 0)},
 		"mpls1": {testMPLSRoute("10.1.0.0/24", "198.51.100.1", 100, 0)},
 	}}
@@ -99,26 +99,46 @@ func Test_MPLSActuator_Apply_FailureTriesEveryTable(t *testing.T) {
 	require.Len(t, gateway.receivedMPLSTables(), 2)
 }
 
-// Test_MPLSActuator_Apply_SilentRouteMPLSTimesOut verifies that a table
-// route-mpls does not answer fails the apply once the push timeout passes.
+// Test_MPLSActuator_Apply_SilentRouteMPLSTimesOut verifies that an
+// unanswered push fails at the default or configured deadline.
 func Test_MPLSActuator_Apply_SilentRouteMPLSTimesOut(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		network := memnet.NewNetwork()
-		gateway, gatewayConfig := startMemoryGateway(t, network, "gw0")
-		hold := gateway.holdMPLSWrites()
-		t.Cleanup(func() { close(hold) })
-		actuator := newTestMPLSActuator(t, gatewayConfig.Endpoint.Unwrap(),
-			op.WithMPLSActuatorDialOptions(grpc.WithContextDialer(network.Dial)),
-		)
+	for _, tc := range []struct {
+		name    string
+		options []op.MPLSActuatorOption
+		want    time.Duration
+	}{
+		{
+			name: "default timeout",
+			want: 10 * time.Second,
+		},
+		{
+			name:    "configured timeout",
+			options: []op.MPLSActuatorOption{op.WithMPLSActuatorPushTimeout(45 * time.Second)},
+			want:    45 * time.Second,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				network := memnet.NewNetwork()
+				gateway, gatewayConfig := startMemoryGateway(t, network, "gw0")
+				hold := gateway.holdMPLSWrites()
+				t.Cleanup(func() { close(hold) })
+				options := append(
+					[]op.MPLSActuatorOption{op.WithMPLSActuatorDialOptions(grpc.WithContextDialer(network.Dial))},
+					tc.options...,
+				)
+				actuator := newTestMPLSActuator(t, gatewayConfig.Endpoint.Unwrap(), options...)
 
-		snapshot := op.MPLSSnapshot{Tables: map[string][]rib.Route{
-			"mpls0": {testMPLSRoute("10.0.0.0/24", "198.51.100.1", 100, 0)},
-		}}
-		start := time.Now()
-		err := actuator.Apply(t.Context(), snapshot)
-		require.Equal(t, codes.DeadlineExceeded, status.Code(err))
-		require.Equal(t, 10*time.Second, time.Since(start))
-	})
+				snapshot := op.MPLSSnapshot{Tables: map[string][]*rib.Route{
+					"mpls0": {testMPLSRoute("10.0.0.0/24", "198.51.100.1", 100, 0)},
+				}}
+				start := time.Now()
+				err := actuator.Apply(t.Context(), snapshot)
+				require.Equal(t, codes.DeadlineExceeded, status.Code(err))
+				require.Equal(t, tc.want, time.Since(start))
+			})
+		})
+	}
 }
 
 // Test_MPLSActuator_New_RequiresSources verifies that an MPLS actuator

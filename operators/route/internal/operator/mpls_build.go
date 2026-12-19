@@ -14,11 +14,11 @@ import (
 // A tunnel starts at the source of its nexthop's family, not the prefix's.
 // BIRD hands over an IPv4 nexthop as an IPv4-mapped address. The rules carry
 // no counter name.
-func BuildMPLSRules(routes []rib.Route, sources MPLSConfig) ([]*routemplspb.Rule, []error) {
+func BuildMPLSRules(routes []*rib.Route, sources MPLSConfig) ([]*routemplspb.Rule, []error) {
 	rules := make([]*routemplspb.Rule, 0, len(routes))
 	var skipped []error
 	for idx := range routes {
-		rule, err := mplsRule(&routes[idx], sources)
+		rule, err := mplsRule(routes[idx], sources)
 		if err != nil {
 			skipped = append(skipped, err)
 			continue
