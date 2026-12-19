@@ -836,11 +836,12 @@ func Test_Rust_GenericViewOfDescriptors(t *testing.T) {
 	})
 }
 
-// Test_Rust_RejectsDeepDescriptor verifies that a descriptor below an
-// external view's direct members, which no type argument of the view
-// reaches, fails generation naming the member, whether a record, an array,
-// an enum's variant or a relative pointer's target holds it. An enum member
-// whose variants hold no descriptor still generates.
+// Test_Rust_RejectsDeepDescriptor verifies that a descriptor below a
+// generic external view's direct members, which no type argument of the
+// view reaches, fails generation naming the member, whether a record, an
+// array, an enum's variant or a relative pointer's target holds it. An
+// enum member whose variants hold no descriptor still generates, and so
+// does a non-generic record that holds one, whose view is its own.
 func Test_Rust_RejectsDeepDescriptor(t *testing.T) {
 	for _, cfg := range []string{"deep_descriptor", "deep_array", "deep_variant", "deep_pointer"} {
 		t.Run(cfg, func(t *testing.T) {
@@ -852,6 +853,17 @@ func Test_Rust_RejectsDeepDescriptor(t *testing.T) {
 			require.NoFileExists(t, options.TestOutput)
 		})
 	}
+	t.Run("non-generic record", func(t *testing.T) {
+		options := rustExternOptions(t, buildSDKFixture(t, "--cfg", "nested_mirror"), map[string]string{
+			"yanet_sys::slab::SlabStorage": "Storage",
+			"yanet_sys::Classifier":        "Classifier",
+		})
+		require.NoError(t, run(options, []string{"yanet_sys::Components"}))
+		source, err := os.ReadFile(options.Output)
+		require.NoError(t, err)
+		require.Regexp(t, `Classifier\s+mirrors\.Classifier\n`, string(source))
+		require.Regexp(t, `_ \[unsafe\.Sizeof\(mirrors\.Classifier\{\}\) - 32\]struct\{\}`, string(source))
+	})
 	t.Run("plain variant", func(t *testing.T) {
 		options := rustExternOptions(t, buildSDKFixture(t, "--cfg", "plain_variant"), map[string]string{"yanet_sys::slab::SlabStorage": "Storage"})
 		require.NoError(t, run(options, []string{"yanet_sys::Components"}))

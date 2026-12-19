@@ -52,31 +52,22 @@ func checkRanges[R lpmRange](ranges []R) error {
 // buildLpm builds the prefix tree of the ranges, inserted in order, so
 // that the later one wins on an overlap, as the SDK builds an LPM field.
 //
-// No ranges leave the tree zeroed, holding no memory context. A failure
-// frees what the tree took and leaves it zeroed.
-func buildLpm[R lpmRange](tree *layout.Lpm, parent *layout.MemoryContext, ranges []R) error {
+// The ranges are inserted before anything is allocated, and the tree's
+// context is a child of the entity's and its pages a virtual slice of the
+// entity. No ranges leave the tree zeroed,
+// holding no memory context. A failure frees what the tree took and
+// leaves it zeroed.
+func buildLpm[R lpmRange](tree *layout.Lpm, entity *layout.CpEntity, ranges []R) error {
 	*tree = layout.Lpm{}
 	if len(ranges) == 0 {
 		return nil
 	}
-	err := lpm.Init(tree, parent, "lpm")
-	for _, item := range ranges {
-		if err != nil {
-			break
-		}
+	builder := lpm.NewBuilder()
+	for idx, item := range ranges {
 		from, to, value := item.Bounds()
-		err = lpm.Insert(tree, from, to, value)
+		if err := builder.Insert(from, to, value); err != nil {
+			return fmt.Errorf("range %d: %w", idx, err)
+		}
 	}
-	if err != nil {
-		lpm.Free(tree)
-		*tree = layout.Lpm{}
-	}
-	return err
-}
-
-// freeLpm frees a prefix tree buildLpm built; a zeroed one holds nothing.
-func freeLpm(tree *layout.Lpm) {
-	if tree.Pages.Get() != nil {
-		lpm.Free(tree)
-	}
+	return builder.Build(tree, entity, "lpm")
 }

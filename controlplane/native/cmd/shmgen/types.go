@@ -119,8 +119,8 @@ type externalType struct {
 	// the type it stands for, which comes from another source than the
 	// view.
 	Pinned bool
-	// Base is the path without generic arguments of a type named by it,
-	// whose binder then covers every instance of a generic view.
+	// Base is the path without generic arguments of a generic type named
+	// by it, whose binder then covers every instance of a generic view.
 	Base string
 	// Arguments are a generic view's type arguments, in member order.
 	Arguments []storageType

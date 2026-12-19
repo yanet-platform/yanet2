@@ -27,6 +27,11 @@
 //! }
 //! ```
 //!
+//! A prefix table, an [`Lpm4`] or [`Lpm6`] field, resolves once a generation
+//! in the module's prepare step to the [`LpmRef`] its handler looks keys up
+//! through, as a classifier tree prepares to its [`RulesRef`] or
+//! [`DecodeRef`].
+//!
 //! An exact-match table is a [`HashIndex`] field: the position each key names
 //! in an array of the author's. The handler looks keys up through the
 //! [`HashIndexRef`] it resolves for its batch:
@@ -163,10 +168,13 @@ pub use yanet_shm::{
     shm::ShmLayout,
 };
 pub use yanet_sys::{
-    classify::{BURST, Decode, Join, LineAttr, Net4Attr, Net6Attr, Node, PortAttr, Rule, Rules, results_min},
+    classify::{
+        BURST, Decode, DecodeRef, Join, JoinRef, LineAttr, Net4Attr, Net4Ref, Net6Attr, Net6Ref, Node, NodeRef,
+        PortAttr, Rule, Rules, RulesRef, results_min,
+    },
     common::{
         index::HashIndex,
-        lpm::{Lpm4, Lpm6, LpmKey},
+        lpm::{Lpm4, Lpm6, LpmKey, LpmRef},
     },
     dp::{
         AsObjectLink, Batch, BoundCounter, BoundTaggedCounters, CommitCx, Counter, CounterLayout, CounterRef, Cx,

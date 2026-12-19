@@ -7,17 +7,34 @@
 //! so a copy at the same page alignment reads as the original. Its head
 //! carries the keys of each tree and the first rule each key matches, which
 //! the Go test computes by a first-match scan of the rules.
+//!
+//! A module's commit prepares the trees before timing, as the dataplane
+//! commits a module context: over a configuration of the copy's trees and a
+//! context laid out after the copy, in the same allocation.
 
 extern crate alloc;
 
-use alloc::alloc::{alloc, handle_alloc_error};
-use core::{alloc::Layout, hint::black_box, mem::size_of, ptr::NonNull, time::Duration};
+use alloc::alloc::{alloc_zeroed, handle_alloc_error};
+use core::{
+    alloc::Layout,
+    hint::black_box,
+    mem::{offset_of, size_of},
+    ptr::{self, NonNull},
+    time::Duration,
+};
 use std::{env, fs};
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use yanet_sdk_testing::View;
-use yanet_shm::{rel::ShmBox, root::ShmRoot};
-use yanet_sys::classify::{Decode, Join, LineAttr, Net4Attr, Net6Attr, Node, PortAttr, Rule, Rules};
+use yanet_shm::{rel::ShmBox, root::ShmRoot, shm::ShmLayout};
+use yanet_sys::{
+    bindings,
+    classify::{
+        Decode, DecodeRef, Join, JoinRef, LineAttr, Net4Attr, Net4Ref, Net6Attr, Net6Ref, NodeRef, PortAttr, Rule,
+        Rules, RulesRef,
+    },
+    dp::{__private::try_commit_module, Batch, CommitCx, Cx, Lend, Module, ModuleConfig, Refusal, Verdict},
+};
 
 /// The environment variable that names the file of the trees.
 const TREES: &str = "YANET_CLASSIFY_LOOKUP_TREES";
@@ -30,6 +47,10 @@ const PAGE: usize = 4096;
 /// The keys each tree is looked up at: one burst.
 const KEYS: usize = 32;
 
+/// The alignment of each part laid out after the copy: a cache line, which
+/// bounds the alignment of every part.
+const LINE: usize = 64;
+
 /// The protocol and the destination port joined.
 type Transport = Join<LineAttr, PortAttr>;
 
@@ -41,6 +62,13 @@ type Tree6 = Rules<Join<Net6Attr, Net6Attr>, Transport>;
 
 /// The tree of the rules of either family, by protocol and port only.
 type TreeAny = Decode<Transport>;
+
+/// The transport as the lookups read it.
+type TransportRef<'p> = JoinRef<'p, &'p LineAttr, &'p PortAttr>;
+
+/// A family's tree as the lookups read it, of the classifiers of its
+/// networks.
+type FamilyRef<'p, N> = RulesRef<'p, JoinRef<'p, N, N>, TransportRef<'p>>;
 
 /// Source and destination addresses paired with protocol and port.
 type RuleKey<A> = ((A, A), (u8, u16));
@@ -90,13 +118,60 @@ struct Head {
     want_any: [i32; KEYS],
 }
 
-/// A page-aligned copy of the block the file holds, leaked: its root and its
-/// head.
+/// The configuration of the bench's module: the trees of the copy.
+#[repr(C)]
+struct Trees {
+    v4: ShmBox<Tree4>,
+    v6: ShmBox<Tree6>,
+    any: ShmBox<TreeAny>,
+}
+
+// SAFETY: a `#[repr(C)]` struct of three offset words without padding, which
+// accept every pattern and need no drop, aligned to 8.
+unsafe impl ShmLayout for Trees {}
+
+/// The trees as the lookups read them, which the module's commit prepares.
+struct Prepared<'p> {
+    v4: FamilyRef<'p, Net4Ref<'p>>,
+    v6: FamilyRef<'p, Net6Ref<'p>>,
+    any: DecodeRef<'p, TransportRef<'p>>,
+}
+
+/// The module whose commit prepares the trees, as a module's prepare step
+/// does.
+struct Lookup;
+
+impl Module for Lookup {
+    const NAME: &'static str = "lookup";
+    type Config = Trees;
+    type Prepared<'p> = Lend<Prepared<'p>>;
+
+    fn handle<'id>(_: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
+        batch.dispatch(|_| Verdict::Pass);
+    }
+
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Lend<Prepared<'p>>, Refusal> {
+        let trees = cx.config();
+        Ok(Lend(Prepared {
+            v4: trees.v4.resolve(cx).prepare(cx)?,
+            v6: trees.v6.resolve(cx).prepare(cx)?,
+            any: trees.any.resolve(cx).prepare(cx)?,
+        }))
+    }
+}
+
+/// A page-aligned copy of the block the file holds, leaked: its root, its
+/// head and its trees as the module's commit prepared them.
+///
+/// The configuration, the context and its prepared buffer lie after the copy,
+/// in the same allocation, so the commit resolves the trees through the root
+/// of the whole of it.
 ///
 /// # Panics
 ///
-/// When the file cannot be read or holds no head of this layout.
-fn load() -> (ShmRoot, &'static Head) {
+/// When the file cannot be read, holds no head of this layout or the commit
+/// refuses the trees.
+fn load() -> (ShmRoot, &'static Head, &'static Prepared<'static>) {
     let path = env::var_os(TREES)
         .unwrap_or_else(|| panic!("{TREES} names no file of trees; run `make bench-classify` at the repository root"));
     let bytes = fs::read(&path).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
@@ -106,13 +181,19 @@ fn load() -> (ShmRoot, &'static Head) {
         path.display(),
         bytes.len()
     );
-    let layout = Layout::from_size_align(bytes.len(), PAGE).expect("block layout");
+    let config = bytes.len().next_multiple_of(LINE);
+    let ectx = (config + size_of::<ModuleConfig<Trees>>()).next_multiple_of(LINE);
+    let prepared = (ectx + size_of::<bindings::module_ectx>()).next_multiple_of(LINE);
+    let layout = Layout::from_size_align(prepared + size_of::<Lend<Prepared<'static>>>(), PAGE).expect("block layout");
     // SAFETY: the layout has a non-zero size, at least that of the head.
-    let base = NonNull::new(unsafe { alloc(layout) }).unwrap_or_else(|| handle_alloc_error(layout));
-    // SAFETY: the copy fills the fresh allocation, which is never freed.
+    let base = NonNull::new(unsafe { alloc_zeroed(layout) }).unwrap_or_else(|| handle_alloc_error(layout));
+    // SAFETY: the copy fills the start of the fresh allocation, which is
+    // never freed.
     unsafe { base.copy_from_nonoverlapping(NonNull::from(bytes.as_slice()).cast(), bytes.len()) };
+    let root = ShmRoot::from_mapping(base);
     // SAFETY: the allocation is aligned for the head, holds its bytes, every
-    // pattern of which its fields accept, and is never written again.
+    // pattern of which its fields accept, and its head is never written
+    // again.
     let head = unsafe { base.cast::<Head>().as_ref() };
     assert_eq!(
         size_of::<Head>() as u64,
@@ -120,7 +201,44 @@ fn load() -> (ShmRoot, &'static Head) {
         "{}: the head is of another layout; rebuild it with `make bench-classify`",
         path.display()
     );
-    (ShmRoot::from_mapping(base), head)
+    // SAFETY: the root covers the whole allocation, whose trees the Go
+    // builder completed and nothing writes again.
+    let view = unsafe { View::new(root) };
+    let body = config + ModuleConfig::<Trees>::BODY_OFFSET;
+    let edges = [
+        (offset_of!(Trees, v4), ptr::from_ref(head.v4.resolve(&view)).addr()),
+        (offset_of!(Trees, v6), ptr::from_ref(head.v6.resolve(&view)).addr()),
+        (offset_of!(Trees, any), ptr::from_ref(head.any.resolve(&view)).addr()),
+    ];
+    // SAFETY: each box of the zeroed configuration body after the copy takes
+    // the offset of the tree the head's box holds, and the context, written
+    // after it, names the configuration and its prepared buffer.
+    unsafe {
+        for (field, tree) in edges {
+            let slot = root.ptr::<isize>(base.as_ptr().addr() + body + field);
+            slot.write(tree as isize - slot.addr() as isize);
+        }
+        root.ptr::<bindings::module_ectx>(base.as_ptr().addr() + ectx)
+            .write(bindings::module_ectx {
+                abs_cp_module: root.ptr(base.as_ptr().addr() + config),
+                abs_module_prepared: root.ptr(base.as_ptr().addr() + prepared),
+                ..Default::default()
+            });
+    }
+    // SAFETY: the context and its configuration lie in the allocation, whose
+    // root the context's address carries, frozen for the rest of the run,
+    // and the prepared buffer is the context's own.
+    unsafe {
+        try_commit_module::<Lookup>(
+            root.ptr(base.as_ptr().addr() + ectx),
+            root.ptr(base.as_ptr().addr() + config),
+        )
+    }
+    .unwrap_or_else(|refusal| panic!("the commit refuses the trees: {refusal:?}"));
+    // SAFETY: the commit wrote the prepared trees into the buffer, which
+    // nothing writes again.
+    let Lend(trees) = unsafe { &*root.ptr::<Lend<Prepared<'static>>>(base.as_ptr().addr() + prepared) };
+    (root, head, trees)
 }
 
 /// The indices of the first rules the Go test's first-match scan found,
@@ -169,11 +287,11 @@ fn measure_pairs<'g, N>(
     criterion: &mut Criterion,
     name: &str,
     view: &View<'g>,
-    tree: &'g Rules<Join<N, N>, Transport>,
+    tree: &FamilyRef<'g, N>,
     keys: &[RuleKey<N::Key>],
     want: &[i32],
 ) where
-    N: Node,
+    N: NodeRef<'g>,
 {
     let positions = (0..keys.len()).rev().collect::<Vec<_>>();
     let addresses = |&i: &usize| keys[i].0;
@@ -213,11 +331,11 @@ fn measure_pairs<'g, N>(
 }
 
 fn lookup(criterion: &mut Criterion) {
-    let (root, head) = load();
+    let (root, head, trees) = load();
     // SAFETY: the root covers the whole leaked copy of the block, whose
     // trees the Go builder completed and nothing writes again.
     let view = unsafe { View::new(root) };
-    let (tree4, tree6, decode) = (head.v4.resolve(&view), head.v6.resolve(&view), head.any.resolve(&view));
+    let (tree4, tree6, decode) = (&trees.v4, &trees.v6, &trees.any);
     let keys4 = head
         .keys4
         .iter()

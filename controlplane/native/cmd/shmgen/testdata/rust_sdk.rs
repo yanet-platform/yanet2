@@ -235,11 +235,21 @@ pub struct B {
     address: [u8; 16],
 }
 
+/// A mirror of a C struct that keeps a run below its own members, as the
+/// SDK's classifier of an address keeps the pages of its prefix table.
+#[cfg(nested_mirror)]
+#[repr(C)]
+pub struct Classifier {
+    table: slab::Nested<u32>,
+}
+
 /// A slab placed per worker and in place.
 #[repr(C)]
 pub struct Components {
     flows: PerWorker<slab::SlabStorage<A>>,
     peers: slab::SlabStorage<B>,
+    #[cfg(nested_mirror)]
+    classifier: Classifier,
 }
 
 /// A value of one worker's slot.
