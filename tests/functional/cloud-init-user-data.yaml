@@ -40,6 +40,10 @@ network:
 
 packages:
   - qemu-guest-agent
+  - curl
+  - iproute2
+  - iptables
+  - openssl
   - jq
   - make
   - python3-pyelftools
