@@ -81,6 +81,8 @@ if native_layout_archs.has_key(host_machine.cpu_family()) and import('fs').is_sa
     'agent',
     'cp_module',
     'dp_worker',
+    'shm_vmap_extent',
+    'shm_vmap_desc',
     'lpm',
     'vline',
     'value_table',

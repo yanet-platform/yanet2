@@ -9,6 +9,7 @@
 #include "lib/fwstate/types.h"
 #include "common/cache.h"
 #include "common/lpm.h"
+#include "common/shm_vmap.h"
 #include "common/token_bucket.h"
 #include "common/value.h"
 #include "devices/trafgen/dataplane/config.h"

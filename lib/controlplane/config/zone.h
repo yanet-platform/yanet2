@@ -233,6 +233,10 @@ struct cp_config {
 	 */
 	struct cp_agent_registry *agent_registry;
 
+	// Monotonic counter issuing non-zero identifiers for multi-extent
+	// entity mappings.
+	uint64_t next_vmap_id;
+
 	// Relative pointer to the generation a publisher proposes, NULL when
 	// none waits.
 	//

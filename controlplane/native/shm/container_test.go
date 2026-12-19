@@ -29,6 +29,15 @@ func Test_Containers_SDKLayout(t *testing.T) {
 		{"chunks table", unsafe.Offsetof(shm.Chunks[[3]byte]{}.Table), 0},
 		{"chunks length", unsafe.Offsetof(shm.Chunks[[3]byte]{}.Len), 8},
 		{"chunks width", unsafe.Offsetof(shm.Chunks[[3]byte]{}.ChunkLen), 16},
+		{"vmap extent size", unsafe.Sizeof(shm.VMapExtent{}), 16},
+		{"vmap extent block", unsafe.Offsetof(shm.VMapExtent{}.Block), 0},
+		{"vmap extent bytes", unsafe.Offsetof(shm.VMapExtent{}.Bytes), 8},
+		{"vslice size", unsafe.Sizeof(shm.VSlice[[3]byte]{}), 40},
+		{"vslice next", unsafe.Offsetof(shm.VSlice[[3]byte]{}.Next), 0},
+		{"vslice extents", unsafe.Offsetof(shm.VSlice[[3]byte]{}.Extents), 8},
+		{"vslice extent count", unsafe.Offsetof(shm.VSlice[[3]byte]{}.ExtentCount), 16},
+		{"vslice total bytes", unsafe.Offsetof(shm.VSlice[[3]byte]{}.TotalBytes), 24},
+		{"vslice elem len", unsafe.Offsetof(shm.VSlice[[3]byte]{}.ElemLen), 32},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

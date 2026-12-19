@@ -2,6 +2,7 @@
 
 #include "common/container_of.h"
 #include "common/memory.h"
+#include "common/shm_vmap.h"
 
 #include "lib/controlplane/config/registry.h"
 
@@ -26,6 +27,14 @@ struct cp_entity {
 
 	// Memory context for the entity's own allocations.
 	struct memory_context memory_context;
+
+	// Intrusive list of multi-extent descriptors owned by this entity.
+	struct shm_vmap_desc *vmaps;
+	// Monotonic non-zero identifier assigned when multi-extent storage is
+	// attached, preventing address-reuse collisions after retirement.
+	uint64_t vmap_id;
+	// Total virtual memory areas required by multi-extent descriptors.
+	uint64_t vmap_extent_count;
 };
 
 // Recover the embedded base of any item an entity registry hands out.

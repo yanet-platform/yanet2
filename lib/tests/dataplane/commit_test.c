@@ -6,18 +6,24 @@
 // re-run handlers, a replaced or newly inserted item must), the
 // silent skip of handlers never registered and of out-of-range slot
 // indices, that the harness deliverance path runs the handlers during
-// its in-place delivery, and that the delivery wait completes once a
-// real worker holds the delivered context.
+// its in-place delivery, that the delivery wait completes once a
+// real worker holds the delivered context, and that a mapping error
+// refuses the generation.
 
+#include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "common/exp_array.h"
 #include "common/memory.h"
 #include "common/memory_address.h"
+#include "common/shm_vmap.h"
 #include "common/test_assert.h"
 
 #include "lib/controlplane/config/cp_device.h"
@@ -25,6 +31,7 @@
 #include "lib/controlplane/config/registry.h"
 #include "lib/controlplane/config/registry_sanitize.h"
 #include "lib/controlplane/config/zone.h"
+#include "lib/dataplane/config/vmap.h"
 #include "lib/dataplane/config/zone.h"
 #include "lib/dataplane/pipeline/econtext.h"
 #include "lib/logging/log.h"
@@ -675,6 +682,456 @@ test_wait_completes_on_real_worker(void) {
 	return TEST_SUCCESS;
 }
 
+// Checks whether any mapping in procfs backed by the given file descriptor
+// overlaps the half-open virtual address range.
+static int
+commit_test_has_fd_vma(int fd, const void *start, size_t len) {
+	struct stat st;
+	if (fstat(fd, &st) != 0) {
+		return -1;
+	}
+	FILE *fp = fopen("/proc/self/maps", "r");
+	if (fp == NULL) {
+		return -1;
+	}
+	uintptr_t range_start = (uintptr_t)start;
+	uintptr_t range_end = range_start + len;
+	int found = 0;
+	char line[512];
+	while (fgets(line, sizeof(line), fp) != NULL) {
+		unsigned long long vma_start = 0;
+		unsigned long long vma_end = 0;
+		unsigned long long offset = 0;
+		unsigned long long inode = 0;
+		char perms[8];
+		char dev[32];
+		if (sscanf(line,
+			   "%llx-%llx %7s %llx %31s %llu",
+			   &vma_start,
+			   &vma_end,
+			   perms,
+			   &offset,
+			   dev,
+			   &inode) != 6) {
+			continue;
+		}
+		if (inode == (unsigned long long)st.st_ino &&
+		    (uintptr_t)vma_start < range_end &&
+		    range_start < (uintptr_t)vma_end) {
+			found = 1;
+			break;
+		}
+	}
+	fclose(fp);
+	return found;
+}
+
+// Verifies one worker acknowledgement order for deferred virtual-mapping
+// reaping, checking that the mapping stays live and readable while either
+// worker lags and disappears completely once both workers catch up.
+static int
+commit_test_vmap_reap_order(bool worker0_first) {
+	struct dataplane_test_fixture fixture;
+	TEST_ASSERT_SUCCESS(
+		dataplane_test_fixture_init(&fixture, "commit_test", 1),
+		"fixture init failed"
+	);
+	struct dp_config *cfg = &fixture.dp_config;
+
+	long raw_page = sysconf(_SC_PAGESIZE);
+	TEST_ASSERT(raw_page > 0, "invalid host page size");
+	const size_t page = (size_t)raw_page;
+	const size_t backing_size = 8 * page;
+
+	int fd = memfd_create("commit_test_vmap", MFD_CLOEXEC);
+	TEST_ASSERT(fd >= 0, "memfd_create failed");
+	TEST_ASSERT_SUCCESS(ftruncate(fd, (off_t)backing_size), "ftruncate");
+
+	uint8_t *backing = mmap(
+		NULL, backing_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0
+	);
+	TEST_ASSERT(backing != MAP_FAILED, "mmap backing failed");
+
+	TEST_ASSERT_SUCCESS(
+		dp_vmap_attach_storage(cfg, fd, backing, 0, backing_size),
+		"dp_vmap_attach_storage failed"
+	);
+
+	// Seed pages 4 and 2 out of order so stitched reads prove MMU aliasing.
+	backing[4 * page] = 0x11;
+	backing[4 * page + page - 1] = 0x22;
+	backing[2 * page] = 0x33;
+	backing[2 * page + page - 1] = 0x44;
+
+	struct shm_vmap_extent *extents =
+		(struct shm_vmap_extent *)(backing + page);
+	SET_OFFSET_OF(&extents[0].block, backing + 4 * page);
+	extents[0].bytes = page;
+	SET_OFFSET_OF(&extents[1].block, backing + 2 * page);
+	extents[1].bytes = page;
+
+	struct shm_vmap_desc *desc =
+		(struct shm_vmap_desc *)(backing + 3 * page);
+	memset(desc, 0, sizeof(*desc));
+	SET_OFFSET_OF(&desc->extents, extents);
+	desc->extent_count = 2;
+	desc->total_bytes = 2 * page;
+	desc->elem_len = 2 * page;
+
+	struct cp_config_gen gen1;
+	struct cp_module cp_module;
+	TEST_ASSERT_SUCCESS(
+		commit_test_gen_init(cfg, &gen1, 1), "gen1 init failed"
+	);
+	TEST_ASSERT_SUCCESS(
+		commit_test_add_module(cfg, &gen1, &cp_module, NULL),
+		"add module failed"
+	);
+	SET_OFFSET_OF(&cp_module.entity.vmaps, desc);
+	cp_module.entity.vmap_id = 1;
+	cp_module.entity.vmap_extent_count = 2;
+
+	// Wire two real workers both running generation 1.
+	struct dp_worker w0;
+	struct dp_worker w1;
+	memset(&w0, 0, sizeof(w0));
+	memset(&w1, 0, sizeof(w1));
+	w0.gen = 1;
+	w1.gen = 1;
+	struct dp_worker **workers = (struct dp_worker **)memory_balloc(
+		&cfg->memory_context, 2 * sizeof(struct dp_worker *)
+	);
+	TEST_ASSERT_NOT_NULL(workers, "worker array alloc failed");
+	SET_OFFSET_OF(&workers[0], &w0);
+	SET_OFFSET_OF(&workers[1], &w1);
+	SET_OFFSET_OF(&cfg->workers, workers);
+	cfg->worker_count = 2;
+
+	dp_config_prepare_gen(cfg, &gen1);
+	void *resolved = NULL;
+	TEST_ASSERT_EQUAL(
+		dp_vmap_resolve(cfg, desc, &resolved),
+		0,
+		"dp_vmap_resolve failed"
+	);
+	uint8_t *view = resolved;
+	TEST_ASSERT_NOT_NULL(view, "dp_vmap_resolve returned NULL");
+
+	// Drop the module in generation 2 so its reservation enters retirement.
+	struct cp_config_gen gen2;
+	TEST_ASSERT_SUCCESS(
+		commit_test_gen_init(cfg, &gen2, 2), "gen2 init failed"
+	);
+	dp_config_prepare_gen(cfg, &gen2);
+
+	// Advance only one worker and confirm the old view remains mapped and
+	// readable while the other worker still lags at generation 1.
+	struct dp_worker *first = worker0_first ? &w0 : &w1;
+	struct dp_worker *second = worker0_first ? &w1 : &w0;
+	__atomic_store_n(&first->gen, 2, __ATOMIC_RELEASE);
+	dp_vmap_reap(cfg);
+	struct dp_vmap_stats stats;
+	TEST_ASSERT_SUCCESS(dp_vmap_stats(cfg, &stats), "stats failed");
+	TEST_ASSERT_EQUAL(
+		stats.retired_entities,
+		1,
+		"reap must wait while either worker lags at gen 1"
+	);
+	TEST_ASSERT_EQUAL(
+		stats.munmap_calls, 0, "must not unmap before min(worker->gen)"
+	);
+	TEST_ASSERT_EQUAL(
+		commit_test_has_fd_vma(fd, view, 2 * page),
+		1,
+		"retired reservation must stay mapped while a worker lags"
+	);
+	TEST_ASSERT_EQUAL(view[0], 0x11, "lagging read extent 0 start");
+	TEST_ASSERT_EQUAL(view[page - 1], 0x22, "lagging read extent 0 end");
+	TEST_ASSERT_EQUAL(view[page], 0x33, "lagging read extent 1 start");
+	TEST_ASSERT_EQUAL(
+		view[2 * page - 1], 0x44, "lagging read extent 1 end"
+	);
+
+	// Once the lagging worker catches up, reap releases the reservation in
+	// one unmap and the entire virtual range vanishes from /proc/self/maps.
+	__atomic_store_n(&second->gen, 2, __ATOMIC_RELEASE);
+	dp_vmap_reap(cfg);
+	TEST_ASSERT_SUCCESS(dp_vmap_stats(cfg, &stats), "stats failed");
+	TEST_ASSERT_EQUAL(stats.retired_entities, 0, "expected 0 retired");
+	TEST_ASSERT_EQUAL(stats.munmap_calls, 1, "expected 1 batched munmap");
+	TEST_ASSERT_EQUAL(stats.reap_count, 1, "expected 1 reap");
+	TEST_ASSERT_EQUAL(
+		commit_test_has_fd_vma(fd, view, 2 * page),
+		0,
+		"entire reservation must disappear from /proc/self/maps after "
+		"reap"
+	);
+
+	dp_vmap_detach_storage(cfg);
+	munmap(backing, backing_size);
+	close(fd);
+	dataplane_test_fixture_fini(&fixture);
+	return TEST_SUCCESS;
+}
+
+// Verifies that retirement reaping with real workers waits until every worker
+// acknowledges the retirement generation across both acknowledgement orders.
+static int
+test_vmap_reap_waits_for_slowest_worker(void) {
+	if (commit_test_vmap_reap_order(false) != TEST_SUCCESS) {
+		return TEST_FAILED;
+	}
+	return commit_test_vmap_reap_order(true);
+}
+
+// View the joined module's commit handler resolves for its descriptor, and
+// the status of that resolve.
+static uint8_t *commit_test_joined_view;
+static int commit_test_joined_rc;
+
+static void
+commit_test_resolve_joined(
+	struct dp_config *dp_config, struct cp_module *cp_module
+) {
+	void *resolved = NULL;
+	commit_test_joined_rc = dp_vmap_resolve(
+		dp_config, ADDR_OF(&cp_module->entity.vmaps), &resolved
+	);
+	commit_test_joined_view = resolved;
+}
+
+// Verifies that the descriptor of an entity the next generation drops can
+// join a new entity of that generation, as on a handover or when an in-place
+// delete frees memory the next generation reuses.
+//
+// Mounts are found by entity and identifier, so the descriptor resolves to a
+// fresh reservation over its new extents, already when module commit runs,
+// while the retired one keeps the old view for lagging workers.
+static int
+test_vmap_descriptor_joins_new_entity(void) {
+	struct dataplane_test_fixture fixture;
+	TEST_ASSERT_SUCCESS(
+		dataplane_test_fixture_init(&fixture, "commit_test_join", 1),
+		"fixture init failed"
+	);
+	struct dp_config *cfg = &fixture.dp_config;
+
+	long raw_page = sysconf(_SC_PAGESIZE);
+	TEST_ASSERT(raw_page > 0, "invalid host page size");
+	const size_t page = (size_t)raw_page;
+	const size_t backing_size = 8 * page;
+
+	int fd = memfd_create("commit_test_vmap_join", MFD_CLOEXEC);
+	TEST_ASSERT(fd >= 0, "memfd_create failed");
+	TEST_ASSERT_SUCCESS(ftruncate(fd, (off_t)backing_size), "ftruncate");
+	uint8_t *backing = mmap(
+		NULL, backing_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0
+	);
+	TEST_ASSERT(backing != MAP_FAILED, "mmap backing failed");
+	TEST_ASSERT_SUCCESS(
+		dp_vmap_attach_storage(cfg, fd, backing, 0, backing_size),
+		"dp_vmap_attach_storage failed"
+	);
+
+	// Pages 4 and 2 back the dropped entity. Pages 5 and 6 back the new
+	// one.
+	backing[4 * page] = 0x11;
+	backing[2 * page] = 0x33;
+	backing[5 * page] = 0x55;
+	backing[5 * page + page - 1] = 0x66;
+	backing[6 * page] = 0x77;
+	backing[6 * page + page - 1] = 0x88;
+
+	struct shm_vmap_extent *extents =
+		(struct shm_vmap_extent *)(backing + page);
+	SET_OFFSET_OF(&extents[0].block, backing + 4 * page);
+	extents[0].bytes = page;
+	SET_OFFSET_OF(&extents[1].block, backing + 2 * page);
+	extents[1].bytes = page;
+
+	struct shm_vmap_desc *desc =
+		(struct shm_vmap_desc *)(backing + 3 * page);
+	memset(desc, 0, sizeof(*desc));
+	SET_OFFSET_OF(&desc->extents, extents);
+	desc->extent_count = 2;
+	desc->total_bytes = 2 * page;
+	desc->elem_len = 2 * page;
+
+	struct cp_config_gen gen1;
+	struct cp_module dropped;
+	TEST_ASSERT_SUCCESS(
+		commit_test_gen_init(cfg, &gen1, 1), "gen1 init failed"
+	);
+	TEST_ASSERT_SUCCESS(
+		commit_test_add_module(cfg, &gen1, &dropped, NULL),
+		"add dropped module failed"
+	);
+	SET_OFFSET_OF(&dropped.entity.vmaps, desc);
+	dropped.entity.vmap_id = 1;
+	dropped.entity.vmap_extent_count = 2;
+
+	dp_config_prepare_gen(cfg, &gen1);
+	void *resolved = NULL;
+	TEST_ASSERT_EQUAL(
+		dp_vmap_resolve(cfg, desc, &resolved),
+		0,
+		"old view resolve failed"
+	);
+	uint8_t *old_view = resolved;
+	TEST_ASSERT_NOT_NULL(old_view, "old view NULL");
+	TEST_ASSERT_EQUAL(old_view[0], 0x11, "old view extent 0 start");
+	TEST_ASSERT_EQUAL(old_view[page], 0x33, "old view extent 1 start");
+
+	// Generation 2 drops the entity and links its descriptor, now pointing
+	// at other pages, onto a new entity.
+	SET_OFFSET_OF(&extents[0].block, backing + 5 * page);
+	SET_OFFSET_OF(&extents[1].block, backing + 6 * page);
+	struct cp_config_gen gen2;
+	struct cp_module joined;
+	TEST_ASSERT_SUCCESS(
+		commit_test_gen_init(cfg, &gen2, 2), "gen2 init failed"
+	);
+	TEST_ASSERT_SUCCESS(
+		commit_test_add_module(
+			cfg, &gen2, &joined, commit_test_resolve_joined
+		),
+		"add joined module failed"
+	);
+	SET_OFFSET_OF(&joined.entity.vmaps, desc);
+	joined.entity.vmap_id = 2;
+	joined.entity.vmap_extent_count = 2;
+
+	dp_config_prepare_gen(cfg, &gen2);
+
+	struct dp_vmap_stats stats;
+	TEST_ASSERT_SUCCESS(dp_vmap_stats(cfg, &stats), "stats failed");
+	TEST_ASSERT_EQUAL(stats.active_entities, 1, "expected 1 active");
+	TEST_ASSERT_EQUAL(stats.retired_entities, 1, "expected 1 retired");
+	TEST_ASSERT_EQUAL(stats.mount_count, 2, "new entity must mount");
+	TEST_ASSERT_EQUAL(stats.munmap_calls, 0, "reap has not run yet");
+
+	TEST_ASSERT_EQUAL(
+		dp_vmap_resolve(cfg, desc, &resolved),
+		0,
+		"new view resolve failed"
+	);
+	uint8_t *new_view = resolved;
+	TEST_ASSERT_NOT_NULL(new_view, "new view NULL");
+	TEST_ASSERT(
+		new_view != old_view,
+		"new entity must not reuse the retired reservation"
+	);
+	TEST_ASSERT_EQUAL(new_view[0], 0x55, "new view extent 0 start");
+	TEST_ASSERT_EQUAL(new_view[page - 1], 0x66, "new view extent 0 end");
+	TEST_ASSERT_EQUAL(new_view[page], 0x77, "new view extent 1 start");
+	TEST_ASSERT_EQUAL(
+		new_view[2 * page - 1], 0x88, "new view extent 1 end"
+	);
+	TEST_ASSERT_EQUAL(
+		commit_test_joined_rc, 0, "module commit resolve failed"
+	);
+	TEST_ASSERT(
+		commit_test_joined_view == new_view,
+		"module commit must resolve the new mount"
+	);
+	TEST_ASSERT_EQUAL(old_view[0], 0x11, "retired view keeps old pages");
+	TEST_ASSERT_EQUAL(old_view[page], 0x33, "retired view keeps old pages");
+
+	dp_vmap_detach_storage(cfg);
+	munmap(backing, backing_size);
+	close(fd);
+	dataplane_test_fixture_fini(&fixture);
+	return TEST_SUCCESS;
+}
+
+// Verifies that an actual extent mapping error refuses the generation.
+//
+// Closing the backing descriptor after attachment makes the extent mapping
+// fail with EBADF after reservation. The refusal names the module, leaves
+// no mount behind and records no commit.
+static int
+test_vmap_mmap_failure_refuses_with_errno(void) {
+	struct dataplane_test_fixture fixture;
+	TEST_ASSERT_SUCCESS(
+		dataplane_test_fixture_init(&fixture, "commit_test", 1),
+		"fixture init failed"
+	);
+	struct dp_config *cfg = &fixture.dp_config;
+	long raw_page = sysconf(_SC_PAGESIZE);
+	TEST_ASSERT(raw_page > 0, "invalid host page size");
+	const size_t page = (size_t)raw_page;
+	const size_t backing_size = 6 * page;
+	int fd = memfd_create("commit_test_vmap_ebadf", MFD_CLOEXEC);
+	TEST_ASSERT(fd >= 0, "memfd_create failed");
+	TEST_ASSERT_SUCCESS(ftruncate(fd, (off_t)backing_size), "ftruncate");
+	uint8_t *backing = mmap(
+		NULL, backing_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0
+	);
+	TEST_ASSERT(backing != MAP_FAILED, "mmap backing failed");
+	TEST_ASSERT_SUCCESS(
+		dp_vmap_attach_storage(cfg, fd, backing, 0, backing_size),
+		"dp_vmap_attach_storage failed"
+	);
+
+	struct shm_vmap_extent *extents =
+		(struct shm_vmap_extent *)(backing + page);
+	SET_OFFSET_OF(&extents[0].block, backing + 4 * page);
+	extents[0].bytes = page;
+	SET_OFFSET_OF(&extents[1].block, backing + 2 * page);
+	extents[1].bytes = page;
+
+	struct shm_vmap_desc *desc =
+		(struct shm_vmap_desc *)(backing + 3 * page);
+	memset(desc, 0, sizeof(*desc));
+	SET_OFFSET_OF(&desc->extents, extents);
+	desc->extent_count = 2;
+	desc->total_bytes = 2 * page;
+	desc->elem_len = 2 * page;
+
+	struct cp_config_gen gen1;
+	struct cp_module cp_module;
+	TEST_ASSERT_SUCCESS(
+		commit_test_gen_init(cfg, &gen1, 1), "gen1 init failed"
+	);
+	TEST_ASSERT_SUCCESS(
+		commit_test_add_module(cfg, &gen1, &cp_module, NULL),
+		"add module failed"
+	);
+	SET_OFFSET_OF(&cp_module.entity.vmaps, desc);
+	cp_module.entity.vmap_id = 1;
+	cp_module.entity.vmap_extent_count = 2;
+
+	// Close the backing descriptor so extent mapping fails with EBADF.
+	close(fd);
+	TEST_ASSERT_EQUAL(
+		dp_config_prepare_gen(cfg, &gen1),
+		-EBADF,
+		"the mapping error must refuse the generation with its errno"
+	);
+	TEST_ASSERT_EQUAL(
+		gen1.verdict.kind,
+		CP_CONFIG_GEN_VERDICT_MODULE,
+		"the refusal must name the module"
+	);
+	TEST_ASSERT(
+		strcmp(gen1.verdict.type, "test") == 0 &&
+			strcmp(gen1.verdict.name, "m0") == 0,
+		"the refusal must name the module type and name"
+	);
+	TEST_ASSERT_EQUAL(
+		cfg->committed_gen_seq, 0, "a refusal must record no commit"
+	);
+	struct dp_vmap_stats stats;
+	TEST_ASSERT_SUCCESS(dp_vmap_stats(cfg, &stats), "stats failed");
+	TEST_ASSERT_EQUAL(stats.active_entities, 0, "no mount may stay");
+	TEST_ASSERT_EQUAL(stats.mount_count, 0, "no mount may be counted");
+
+	dp_vmap_detach_storage(cfg);
+	munmap(backing, backing_size);
+	dataplane_test_fixture_fini(&fixture);
+	return TEST_SUCCESS;
+}
+
 int
 main(void) {
 	log_enable_name("info");
@@ -695,6 +1152,12 @@ main(void) {
 		 test_external_round_delivery_runs_handlers},
 		{"wait_completes_on_real_worker",
 		 test_wait_completes_on_real_worker},
+		{"vmap_reap_waits_for_slowest_worker",
+		 test_vmap_reap_waits_for_slowest_worker},
+		{"vmap_descriptor_joins_new_entity",
+		 test_vmap_descriptor_joins_new_entity},
+		{"vmap_mmap_failure_refuses_with_errno",
+		 test_vmap_mmap_failure_refuses_with_errno},
 	};
 
 	size_t total = sizeof(tests) / sizeof(tests[0]);

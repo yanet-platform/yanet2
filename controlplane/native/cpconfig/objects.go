@@ -51,6 +51,9 @@ func InitObject(object *layout.CpObject, owner *agent.Agent, objectType, name st
 func FiniObject(object *layout.CpObject) {
 	teardown.FiniCounterRegistry(&object.LinkCounterRegistry)
 	teardown.FiniCounterRegistry(&object.CounterRegistry)
+	object.Entity.Vmaps.Set(nil)
+	object.Entity.VmapId = 0
+	object.Entity.VmapExtentCount = 0
 	object.Entity.Agent.Set(nil)
 	shmalloc.ContextFini(&object.Entity.MemoryContext)
 }
@@ -66,6 +69,9 @@ func FiniObjects(objects []*layout.CpObject) {
 	for idx, object := range objects {
 		teardown.FiniCounterRegistry(&object.LinkCounterRegistry)
 		teardown.FiniCounterRegistry(&object.CounterRegistry)
+		object.Entity.Vmaps.Set(nil)
+		object.Entity.VmapId = 0
+		object.Entity.VmapExtentCount = 0
 		object.Entity.Agent.Set(nil)
 		contexts[idx] = &object.Entity.MemoryContext
 	}

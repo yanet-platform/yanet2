@@ -5,7 +5,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "common/buildinfo.h"
 #include "common/memory.h"
@@ -22,6 +24,7 @@
 #include "lib/dataplane/config/object_loader.h"
 #include "lib/dataplane/config/plugin_loader.h"
 #include "lib/dataplane/config/topology.h"
+#include "lib/dataplane/config/vmap.h"
 #include "lib/dataplane/config/zone.h"
 #include "lib/dataplane/module/packet_front.h"
 #include "lib/dataplane/packet/data.h"
@@ -195,6 +198,7 @@ dataplane_ut_new(const struct dataplane_ut_config *cfg) {
 		    "dataplane_ut_new: failed to allocate harness struct");
 		return NULL;
 	}
+	ut->storage_fd = -1;
 
 	// Allocate the shared arena unless the caller owns it. calloc zeros
 	// the struct so every pointer field is NULL until explicitly set —
@@ -203,21 +207,39 @@ dataplane_ut_new(const struct dataplane_ut_config *cfg) {
 	if (cfg->storage != NULL) {
 		ut->arena = cfg->storage;
 	} else {
-		// aligned_alloc takes only a multiple of the alignment, so odd
-		// zone sizes round the allocation up; the arena keeps its own
-		// size.
-		ut->arena =
-			aligned_alloc(64, (ut->arena_size + 63) & ~(size_t)63);
-		if (ut->arena == NULL) {
-			LOG(ERROR,
-			    "dataplane_ut_new: failed to allocate %zu-byte "
-			    "arena",
-			    ut->arena_size);
+		long page_size = sysconf(_SC_PAGESIZE);
+		if (page_size <= 0) {
 			dataplane_ut_free(ut);
 			return NULL;
 		}
+		size_t page = (size_t)page_size;
+		if (ut->arena_size > SIZE_MAX - page + 1) {
+			dataplane_ut_free(ut);
+			return NULL;
+		}
+		ut->arena_map_size = (ut->arena_size + page - 1) & ~(page - 1);
+		ut->storage_fd = memfd_create("dataplane_ut", MFD_CLOEXEC);
+		if (ut->storage_fd < 0) {
+			dataplane_ut_free(ut);
+			return NULL;
+		}
+		if (ftruncate(ut->storage_fd, (off_t)ut->arena_map_size) != 0) {
+			dataplane_ut_free(ut);
+			return NULL;
+		}
+		void *mapped =
+			mmap(NULL,
+			     ut->arena_map_size,
+			     PROT_READ | PROT_WRITE,
+			     MAP_SHARED,
+			     ut->storage_fd,
+			     0);
+		if (mapped == MAP_FAILED) {
+			dataplane_ut_free(ut);
+			return NULL;
+		}
+		ut->arena = mapped;
 		ut->owns_arena = true;
-		memset(ut->arena, 0, ut->arena_size);
 	}
 	ut->shm.base = ut->arena;
 	ut->shm.size = ut->arena_size;
@@ -239,6 +261,14 @@ dataplane_ut_new(const struct dataplane_ut_config *cfg) {
 
 	// Set instance_count — dp_storage_init leaves it at zero.
 	ut->dp_config->instance_count = 1;
+	if (ut->storage_fd >= 0 &&
+	    dp_vmap_attach_storage(
+		    ut->dp_config, ut->storage_fd, ut->arena, 0, ut->arena_size
+	    ) != 0) {
+		dataplane_ut_free(ut);
+		return NULL;
+	}
+
 	ut->dp_config->packet_recirc_limit =
 		cfg->packet_recirc_limit == 0 ? PACKET_RECIRC_LIMIT_DEFAULT
 					      : cfg->packet_recirc_limit;
@@ -590,6 +620,7 @@ dataplane_ut_free(struct dataplane_ut *ut) {
 	free(ut->stage_rounds);
 
 	if (ut->dp_config != NULL) {
+		dp_vmap_detach_storage(ut->dp_config);
 		dataplane_ut_probe_log_drop(ut->dp_config);
 	}
 
@@ -606,10 +637,14 @@ dataplane_ut_free(struct dataplane_ut *ut) {
 		memory_context_fini(&ut->dp_config->memory_context);
 	}
 
-	if (ut->owns_arena) {
-		free(ut->arena);
+	if (ut->owns_arena && ut->arena != NULL) {
+		munmap(ut->arena, ut->arena_map_size);
 	}
 	ut->arena = NULL;
+	if (ut->storage_fd >= 0) {
+		close(ut->storage_fd);
+		ut->storage_fd = -1;
+	}
 
 	dp_unload_plugins(&ut->plugins);
 

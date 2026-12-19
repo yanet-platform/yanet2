@@ -13,6 +13,7 @@
 #include "lib/controlplane/config/registry.h"
 #include "lib/controlplane/config/zone.h"
 #include "lib/dataplane/config/gen_resolve.h"
+#include "lib/dataplane/config/vmap.h"
 #include "lib/logging/log.h"
 
 struct dp_config *
@@ -258,15 +259,22 @@ dp_config_prepare_gen(
 	memset(verdict->type, 0, sizeof(verdict->type));
 	memset(verdict->name, 0, sizeof(verdict->name));
 
-	dp_config_commit_gen_modules(dp_config, config_gen, prev_gen);
-	dp_config_commit_gen_devices(dp_config, config_gen, prev_gen);
-	int rc = dp_config_prepare_workers(dp_config, config_gen);
+	int rc = dp_vmap_sync_gen(dp_config, config_gen, verdict);
+	if (rc == 0) {
+		dp_config_commit_gen_modules(dp_config, config_gen, prev_gen);
+		dp_config_commit_gen_devices(dp_config, config_gen, prev_gen);
+		rc = dp_config_prepare_workers(dp_config, config_gen);
+		if (rc != 0) {
+			dp_vmap_refuse_gen(dp_config);
+		}
+	}
 	if (rc != 0) {
 		verdict->error = (uint32_t)(rc < 0 ? -rc : rc);
 		pthread_mutex_unlock(&commit_lock);
 		return -(int)verdict->error;
 	}
 
+	dp_vmap_accept_gen(dp_config, config_gen);
 	// Plain store: the record is touched only under this lock, by
 	// this process's assigner threads or harness round driver. No
 	// reader in another process exists.
@@ -334,6 +342,7 @@ dp_config_prepare_proposal(struct dp_config *dp_config) {
 	    CP_CONFIG_GEN_VERDICT_PENDING) {
 		return;
 	}
+	dp_vmap_reap(dp_config);
 	dp_config_answer(dp_config, proposal);
 }
 
@@ -374,6 +383,7 @@ dp_config_deliver_gen(
 	if (rc == 0) {
 		dp_config_switch_worker_ectxs(dp_config, config_gen);
 	}
+	dp_vmap_reap(dp_config);
 	pthread_mutex_unlock(round_lock);
 	return rc;
 }
@@ -430,6 +440,7 @@ dp_config_wait_for_gen(
 			dp_config_external_round_lock(dp_config);
 		pthread_mutex_lock(round_lock);
 		dp_config_assign_worker_ectxs(dp_config, config_gen);
+		dp_vmap_reap(dp_config);
 		pthread_mutex_unlock(round_lock);
 		return;
 	}

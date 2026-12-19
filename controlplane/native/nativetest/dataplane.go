@@ -191,6 +191,7 @@ type Dataplane struct {
 	exited chan struct{}
 	waiter errgroup.Group
 	memory *helperproto.StorageMapping
+	file   *os.File
 	// helperBase is the address the helper maps the storage at.
 	helperBase uint64
 	// cpStart and cpEnd are the storage offsets of the control-plane
@@ -300,7 +301,7 @@ func StartDataplane(t testing.TB, config Config) (*Dataplane, error) {
 	}
 
 	m := &Dataplane{
-		exited: make(chan struct{}), cpStart: config.DPMemory, cpEnd: cpEnd, workers: config.Workers,
+		exited: make(chan struct{}), file: file, cpStart: config.DPMemory, cpEnd: cpEnd, workers: config.Workers,
 		devices: max(len(config.Devices), 1), reclaimLostPackets: config.ReclaimLostPackets,
 	}
 	m.atCleanup = func(clean func(testing.TB)) { t.Cleanup(func() { clean(t) }) }
@@ -313,12 +314,9 @@ func StartDataplane(t testing.TB, config Config) (*Dataplane, error) {
 	}
 
 	config.PluginDir = pluginDir
-	// The helper holds the storage from here on; it ends before the
-	// storage is unmapped.
-	err = file.Close()
-	if err == nil {
-		err = m.initialize(&config)
-	}
+	// Keep the storage file open until unmap so callers can create temporary
+	// multi-extent views over shared memory.
+	err = m.initialize(&config)
 	if err != nil {
 		failure := m.ended(errors.Join(err, m.stop()))
 		return nil, errors.Join(failure, m.unmap())
@@ -360,7 +358,7 @@ func (m *Dataplane) initialize(options *Config) error {
 		}
 		return err
 	}
-	storage, err := zone.FromMemory(m.memory.Bytes[:m.cpEnd])
+	storage, err := zone.FromMemoryWithFile(m.memory.Bytes[:m.cpEnd], m.file)
 	if err != nil {
 		return fmt.Errorf("read the dataplane storage: %w", err)
 	}
@@ -1008,6 +1006,10 @@ func (m *Dataplane) unmap() error {
 	if m.memory != nil {
 		err = errors.Join(err, m.memory.Close())
 		m.memory = nil
+	}
+	if m.file != nil {
+		err = errors.Join(err, m.file.Close())
+		m.file = nil
 	}
 	return err
 }

@@ -11,7 +11,7 @@ subdir('pipeline')
 # library in turn needs the controlplane one.
 lib_dp_zone = static_library(
   'dp_zone',
-  files('config/gen_resolve.c', 'config/zone.c'),
+  files('config/gen_resolve.c', 'config/vmap.c', 'config/zone.c'),
   dependencies: [lib_logging_dep],
   install: false,
 )
