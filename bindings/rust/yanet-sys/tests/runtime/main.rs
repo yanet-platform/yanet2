@@ -13,6 +13,7 @@ extern crate alloc;
 mod common;
 mod handler;
 mod link;
+mod lpm;
 mod per_worker;
 mod records;
 mod tagged;

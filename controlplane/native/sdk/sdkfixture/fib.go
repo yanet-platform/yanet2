@@ -7,6 +7,7 @@ import (
 
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/lpm"
 	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
 )
 
@@ -107,10 +108,10 @@ func buildFib(config *FibModule, fib Fib) error {
 		return fmt.Errorf("route indexes: %w", err)
 	}
 	copy(indexes, fib.Indexes)
-	if err := buildLpm(&body.LpmV6, context, fib.V6); err != nil {
+	if err := buildLpm(&body.LpmV6, context, &module.Entity, fib.V6); err != nil {
 		return fmt.Errorf("IPv6 ranges: %w", err)
 	}
-	if err := buildLpm(&body.LpmV4, context, fib.V4); err != nil {
+	if err := buildLpm(&body.LpmV4, context, &module.Entity, fib.V4); err != nil {
 		return fmt.Errorf("IPv4 ranges: %w", err)
 	}
 	return nil
@@ -118,10 +119,11 @@ func buildFib(config *FibModule, fib Fib) error {
 
 // ReleaseResources frees both prefix tables and their route lists.
 func (m *FibModule) ReleaseResources() {
-	context := &m.Header.Entity.MemoryContext
+	entity := &m.Header.Entity
+	context := &entity.MemoryContext
 	body := &m.Body
-	freeLpm(&body.LpmV6)
-	freeLpm(&body.LpmV4)
+	lpm.Free(&body.LpmV6, entity)
+	lpm.Free(&body.LpmV4, entity)
 	sdk.FreeSlice(context, &body.Routes)
 	sdk.FreeSlice(context, &body.RouteLists)
 	sdk.FreeSlice(context, &body.RouteIndexes)

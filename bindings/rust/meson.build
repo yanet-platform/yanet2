@@ -52,11 +52,13 @@ if sdk_rust_fixtures.enabled()
   # gets full debug info, and its dependencies are the plugins'. The Rust
   # types that mirror C structures take the C views, which the views pin to
   # their DWARF sizes, so views written against C layouts of other sizes
-  # fail to compile.
+  # fail to compile. An LPM is named by each of its instances: by its path
+  # alone the pages it holds would make its view generic.
   rust_sdk_fixture_layout_dir = meson.project_source_root() / 'controlplane/native/sdk/sdkfixture'
   rust_sdk_fixture_layout_binary = rust_target_dir / rust_triple / 'plugin/yanet-sdk-fixture-layout'
   rust_sdk_fixture_layout_externs = [
-    'yanet_sys::common::lpm::Lpm=Lpm',
+    'yanet_sys::common::lpm::Lpm<4>=Lpm',
+    'yanet_sys::common::lpm::Lpm<16>=Lpm',
     'yanet_sys::classify::Net4Attr=ClassifyAttrNet4',
     'yanet_sys::classify::Net6Attr=ClassifyAttrNet6',
     'yanet_sys::classify::PortAttr=ClassifyAttrPort',
