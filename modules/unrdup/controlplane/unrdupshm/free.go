@@ -41,7 +41,7 @@ func destroy(config *layout.UnrdupModuleConfig) {
 	context := &config.CpModule.Entity.MemoryContext
 
 	if classifier := config.Classifier4.Get(); classifier != nil {
-		classify.FreeNet4(&classifier.SrcAttr)
+		classify.FreeNet4(&classifier.SrcAttr, &config.CpModule.Entity)
 		freeEndpointTables(&classifier.PortAttr, &classifier.RootJoint, &classifier.RuleMap)
 		shmalloc.ContextFree(context, unsafe.Pointer(classifier), classifier4Size)
 		config.Classifier4.Set(nil)
@@ -51,7 +51,7 @@ func destroy(config *layout.UnrdupModuleConfig) {
 	config.Endpoint4Count = 0
 
 	if classifier := config.Classifier6.Get(); classifier != nil {
-		classify.FreeNet6(&classifier.SrcAttr)
+		classify.FreeNet6(&classifier.SrcAttr, &config.CpModule.Entity)
 		freeEndpointTables(&classifier.PortAttr, &classifier.RootJoint, &classifier.RuleMap)
 		shmalloc.ContextFree(context, unsafe.Pointer(classifier), classifier6Size)
 		config.Classifier6.Set(nil)

@@ -4,156 +4,113 @@
 // shared memory, for the dataplane's lookup to read.
 //
 // A tree maps ranges of big-endian keys to values through pages of 256
-// slots, one page per key byte; a slot holds a value or its child page.
-// The pages and their chunk directory are laid out as the lpm struct of
-// common/lpm.h, which the dataplane's lookups read.
+// slots, one page per key byte. A slot holds a value or the index of its
+// child page, counted from the root. A Builder grows a tree in Go memory,
+// and its build copies the pages into one virtual slice of the entity that
+// owns the tree, sized once, laid out as the lpm struct of common/lpm.h,
+// which the dataplane's lookups read.
 package lpm
 
 import (
 	"bytes"
 	"fmt"
-	"math/bits"
 	"net/netip"
 	"unsafe"
 
 	"github.com/yanet-platform/xnetip"
 
-	"github.com/yanet-platform/yanet2/controlplane/native/internal/registry"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
 const (
-	// chunkSize is the number of pages allocated together
-	// (LPM_CHUNK_SIZE).
-	chunkSize = 16
 	// valueFlag marks a slot holding a value rather than a child page
 	// (LPM_VALUE_FLAG).
 	valueFlag = 1
 	// maxKeySize is the longest key in bytes, that of an IPv6 address
 	// (LPM_KEY_SIZE_MAX).
 	maxKeySize = 16
+	// maxValue is the largest value a tree maps.
+	maxValue = InvalidValue - 1
+	// maxPages is the most pages a tree indexes: a child's slot keeps its
+	// index shifted past the flag in 32 bits.
+	maxPages = 1 << 31
+	// chunkPages is the number of pages a builder takes from the Go heap
+	// at a time.
+	chunkPages = 64
 )
 
-// InvalidValue is the value of a key no insert maps (LPM_VALUE_INVALID).
-const InvalidValue uint32 = 0xffffffff
+// InvalidValue is the value of a key no insert maps (LPM_VALUE_INVALID):
+// a slot of all ones read past its flag.
+const InvalidValue uint32 = 0x7fffffff
 
-// errTreeMemory reports that the memory of a tree's context ran out.
-var errTreeMemory = fmt.Errorf("prefix tree memory: %w", shmalloc.ErrNoMemory)
+// pageSize is the size of a page in bytes.
+const pageSize = uint64(unsafe.Sizeof(layout.LpmPage{}))
 
-// slotValue views a slot as the tagged value C reads through the union.
-func slotValue(slot *layout.LpmValue) *uint64 {
-	return (*uint64)(unsafe.Pointer(slot))
+// pageSlice views the page descriptor of a tree as the virtual slice of
+// pages it holds.
+func pageSlice(tree *layout.Lpm) *shm.VSlice[layout.LpmPage] {
+	return (*shm.VSlice[layout.LpmPage])(unsafe.Pointer(&tree.Pages))
 }
 
-// slotPage views a slot as the relative pointer to its child page.
-func slotPage(slot *layout.LpmValue) *shm.Ptr[layout.LpmPage] {
-	return (*shm.Ptr[layout.LpmPage])(unsafe.Pointer(slot))
-}
-
-// chunkCapacity returns the number of entries the chunk directory holds
-// for a chunk count.
+// Builder is a tree in Go memory, which grows a page at a time with the
+// inserts and is built into shared memory once at its final size.
 //
-// The directory grows to the next power of two; the capacity follows
-// from the page count alone, so growth and free agree on its size.
-func chunkCapacity(chunkCount uint64) uint64 {
-	if chunkCount == 0 {
-		return 0
-	}
-	return 1 << bits.Len64(chunkCount-1)
+// Its pages sit in chunks that never move, so a page keeps its address
+// while the tree grows.
+type Builder struct {
+	chunks []*[chunkPages]layout.LpmPage
+	count  uint64
 }
 
-// page returns the page of that index, as lpm_page does.
-func page(tree *layout.Lpm, index uint64) *layout.LpmPage {
-	directory := registry.Slice(tree.Pages.Get(), index/chunkSize+1)
-	chunk := registry.Slice(directory[index/chunkSize].Get(), chunkSize)
-	return &chunk[index%chunkSize]
+// NewBuilder returns the builder of an empty tree: a root page whose
+// slots map no value.
+func NewBuilder() *Builder {
+	m := &Builder{}
+	_, root, _ := m.newPage()
+	fill(root, ^uint32(0))
+	return m
 }
 
-// newPage appends a page to the tree.
+// page returns the page of that index.
+func (m *Builder) page(index uint64) *layout.LpmPage {
+	return &m.chunks[index/chunkPages][index%chunkPages]
+}
+
+// newPage appends a page to the tree and returns its index and the page,
+// for the caller to fill.
 //
-// The first page of a chunk allocates the chunk, after growing a full
-// chunk directory; a failure frees what the call allocated. A slot given
-// turns from a value into the new page, which takes that value in every
-// slot so the broader range is kept; without one the page holds invalid
-// values only.
-func newPage(tree *layout.Lpm, slot *layout.LpmValue) error {
-	if tree.PageCount%chunkSize == 0 {
-		oldChunkCount := tree.PageCount / chunkSize
-		oldCapacity := chunkCapacity(oldChunkCount)
-		grow := oldChunkCount == oldCapacity
-		newCapacity := chunkCapacity(oldChunkCount + 1)
-
-		context := &tree.MemoryContext
-		oldPages := registry.Slice(tree.Pages.Get(), oldCapacity)
-		pages := oldPages
-		if grow {
-			var ok bool
-			if pages, ok = shmalloc.AllocArray[shm.Ptr[layout.LpmPage]](context, newCapacity); !ok {
-				return errTreeMemory
-			}
-		}
-
-		chunk, ok := shmalloc.AllocArray[layout.LpmPage](context, chunkSize)
-		if !ok {
-			if grow {
-				shmalloc.FreeArray(context, pages)
-			}
-			return errTreeMemory
-		}
-
-		pages[oldChunkCount].Set(&chunk[0])
-
-		if grow {
-			for idx := range oldChunkCount {
-				pages[idx].Set(oldPages[idx].Get())
-			}
-			tree.Pages.Set(&pages[0])
-			shmalloc.FreeArray(context, oldPages)
-		}
+// A tree that indexes no more pages is refused.
+func (m *Builder) newPage() (uint64, *layout.LpmPage, error) {
+	index := m.count
+	if index == maxPages {
+		return 0, nil, fmt.Errorf("prefix tree of %d pages indexes no more", index)
 	}
-	fresh := page(tree, tree.PageCount)
-	tree.PageCount++
-
-	if slot != nil {
-		fill(fresh, *slotValue(slot))
-		slotPage(slot).Set(page(tree, tree.PageCount-1))
-		return nil
+	if index%chunkPages == 0 {
+		m.chunks = append(m.chunks, new([chunkPages]layout.LpmPage))
 	}
-	fill(fresh, ^uint64(0))
-	return nil
+	m.count++
+	return index, m.page(index), nil
 }
 
 // fill writes the value into every slot of a page.
 //
 // It copies a run of slots, built on the stack, across the page, so the
 // page is written in whole vector stores and never read.
-func fill(fresh *layout.LpmPage, value uint64) {
-	var run [32]layout.LpmValue
+func fill(fresh *layout.LpmPage, value uint32) {
+	var run [64]uint32
 	for idx := range run {
-		*slotValue(&run[idx]) = value
+		run[idx] = value
 	}
 	for done := 0; done < len(fresh.Values); done += len(run) {
 		copy(fresh.Values[done:], run[:])
 	}
 }
 
-// Init prepares an empty tree of one page whose memory context is a
-// child of the parent context.
-//
-// A failure leaves the tree's context linked under the parent and holding
-// nothing, for the free to unlink.
-func Init(tree *layout.Lpm, parent *layout.MemoryContext, name string) error {
-	shmalloc.ContextInitFrom(&tree.MemoryContext, parent, name)
-	tree.Pages.Set(nil)
-	tree.PageCount = 0
-	return newPage(tree, nil)
-}
-
 // insertRange is a range insert as every page of its walk reads it.
 type insertRange struct {
-	Tree *layout.Lpm
 	From []byte
 	To   []byte
 	// FromLen is the length of the start up to its last nonzero byte,
@@ -162,7 +119,7 @@ type insertRange struct {
 	// ToLen is the length of the end up to its last byte other than
 	// 0xff, 0 if none.
 	ToLen int
-	Leaf  uint64
+	Leaf  uint32
 }
 
 // insertPage writes the value into the slots of one page the range
@@ -174,7 +131,7 @@ type insertRange struct {
 // in part. Such a slot splits its leaf into a page of the old value and
 // the walk goes down; any other leaf takes the value. An existing child
 // page is always walked and never collapsed, so the tree only grows.
-func insertPage(insert *insertRange, current *layout.LpmPage, hop int, onFrom, onTo bool) error {
+func (m *Builder) insertPage(insert *insertRange, current *layout.LpmPage, hop int, onFrom, onTo bool) error {
 	first, last := 0x00, 0xff
 	if onFrom {
 		first = int(insert.From[hop])
@@ -189,19 +146,24 @@ func insertPage(insert *insertRange, current *layout.LpmPage, hop int, onFrom, o
 		keyFrom := onFrom && key == first
 		keyTo := onTo && key == last
 
-		if *slotValue(slot)&valueFlag != 0 {
+		if leaf := *slot; leaf&valueFlag != 0 {
 			partial := !lastHop &&
 				((keyFrom && insert.FromLen > hop+1) || (keyTo && insert.ToLen > hop+1))
 			if !partial {
-				*slotValue(slot) = insert.Leaf
+				*slot = insert.Leaf
 				continue
 			}
-			if err := newPage(insert.Tree, slot); err != nil {
+			index, child, err := m.newPage()
+			if err != nil {
 				return err
 			}
+			// The new page takes the old value in every slot, so the
+			// broader range is kept.
+			fill(child, leaf)
+			*slot = uint32(index) << 1
 		}
 
-		if err := insertPage(insert, slotPage(slot).Get(), hop+1, keyFrom, keyTo); err != nil {
+		if err := m.insertPage(insert, m.page(uint64(*slot>>1)), hop+1, keyFrom, keyTo); err != nil {
 			return err
 		}
 	}
@@ -212,23 +174,25 @@ func insertPage(insert *insertRange, current *layout.LpmPage, hop int, onFrom, o
 // included, to the value.
 //
 // Both keys are as long as every key of the tree; keys of no or differing
-// sizes, or longer than 16 bytes, are refused before the tree is touched.
-// A start past the end maps nothing. A later insert overwrites the keys it
-// covers. A failure leaves a tree the lookup and the free still read, with
-// part of the range mapped.
-func Insert(tree *layout.Lpm, from, to []byte, value uint32) error {
+// sizes, or longer than 16 bytes, and a value above 0x7ffffffe are refused
+// before the tree is touched. A start past the end maps nothing. A later
+// insert overwrites the keys it covers. A tree that indexes no more pages
+// fails with part of the range mapped.
+func (m *Builder) Insert(from, to []byte, value uint32) error {
 	if len(from) == 0 || len(from) > maxKeySize || len(from) != len(to) {
 		return fmt.Errorf("prefix tree keys must be of one size from 1 to %d bytes", maxKeySize)
+	}
+	if value > maxValue {
+		return fmt.Errorf("prefix tree value %#x is above %#x", value, maxValue)
 	}
 	if bytes.Compare(from, to) > 0 {
 		return nil
 	}
 
 	insert := &insertRange{
-		Tree: tree,
 		From: from,
 		To:   to,
-		Leaf: uint64(value)<<1 | valueFlag,
+		Leaf: value<<1 | valueFlag,
 	}
 	for length := len(from); length > 0; length-- {
 		if insert.FromLen == 0 && from[length-1] != 0x00 {
@@ -238,7 +202,7 @@ func Insert(tree *layout.Lpm, from, to []byte, value uint32) error {
 			insert.ToLen = length
 		}
 	}
-	return insertPage(insert, page(tree, 0), 0, true, true)
+	return m.insertPage(insert, m.page(0), 0, true, true)
 }
 
 // InsertPrefix maps every address of a prefix's network, host bits
@@ -248,10 +212,55 @@ func Insert(tree *layout.Lpm, from, to []byte, value uint32) error {
 // other, an IPv4-mapped one included. An invalid prefix, the zero one
 // included, is refused before the tree is touched; otherwise it fails as
 // the insert of the network's first through last address does.
-func InsertPrefix(tree *layout.Lpm, prefix netip.Prefix, value uint32) error {
+func (m *Builder) InsertPrefix(prefix netip.Prefix, value uint32) error {
 	network, ok := xnetip.NetworkFromPrefix(prefix)
 	if !ok {
 		return fmt.Errorf("invalid prefix %s", prefix)
 	}
-	return Insert(tree, network.Addr().AsSlice(), network.LastAddr().AsSlice(), value)
+	return m.Insert(network.Addr().AsSlice(), network.LastAddr().AsSlice(), value)
+}
+
+// Build writes the tree into shared memory: its memory context a child of
+// the parent named name, and its pages one virtual slice from that
+// context, of as many pages as the builder holds.
+//
+// The slice is the entity's, which owns the tree: it splits into extents
+// as the entity's dataplane maps them, and without an entity it takes one
+// block. A failure returns every byte it took and leaves the tree zeroed,
+// its context unlinked. The builder stays as it was.
+func (m *Builder) Build(tree *layout.Lpm, parent *layout.MemoryContext, entity *layout.CpEntity, name string) error {
+	*tree = layout.Lpm{}
+	shmalloc.ContextInitFrom(&tree.MemoryContext, parent, name)
+	slice := pageSlice(tree)
+	if err := sdk.BuildZeroedVSlice(&tree.MemoryContext, entity, slice, m.count); err != nil {
+		shmalloc.ContextFini(&tree.MemoryContext)
+		return fmt.Errorf("prefix tree %q of %d pages: %w", name, m.count, err)
+	}
+	at := uint64(0)
+	extents := extentsOf(slice)
+	for idx := range extents {
+		extent := &extents[idx]
+		count := min(extent.Bytes/pageSize, m.count-at)
+		m.copyPages(unsafe.Slice((*layout.LpmPage)(unsafe.Pointer(extent.Block.Get())), count), at)
+		at += count
+	}
+	return nil
+}
+
+// copyPages copies the pages from an index on into the destination, as
+// many as it holds.
+func (m *Builder) copyPages(destination []layout.LpmPage, from uint64) {
+	for len(destination) > 0 {
+		done := copy(destination, m.chunks[from/chunkPages][from%chunkPages:])
+		destination = destination[done:]
+		from += uint64(done)
+	}
+}
+
+// extentsOf returns the extents of a built slice.
+func extentsOf(slice *shm.VSlice[layout.LpmPage]) []shm.VMapExtent {
+	if slice.ExtentCount == 0 {
+		return nil
+	}
+	return unsafe.Slice(slice.Extents.Get(), slice.ExtentCount)
 }

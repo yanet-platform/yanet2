@@ -304,14 +304,14 @@ func buildNet4(config *layout.ForwardModuleConfig, set *ruleset, core *classify.
 	if err != nil {
 		return err
 	}
-	if err := src.Commit(&classifier.SrcAttr, context, "ip4:net4_src"); err != nil {
+	if err := src.Commit(&classifier.SrcAttr, context, &config.CpModule.Entity, "ip4:net4_src"); err != nil {
 		return err
 	}
 	dst, err := classify.CompileNet4(set.Net4s(set.Has4, func(item *rule) []netip.Prefix { return item.Dst4 }))
 	if err != nil {
 		return err
 	}
-	if err := dst.Commit(&classifier.DstAttr, context, "ip4:net4_dst"); err != nil {
+	if err := dst.Commit(&classifier.DstAttr, context, &config.CpModule.Entity, "ip4:net4_dst"); err != nil {
 		return err
 	}
 	nets, err := src.Stage().Join(dst.Stage(), &classifier.Joint, context, "ip4:nets_joint")
@@ -331,14 +331,14 @@ func buildNet6(config *layout.ForwardModuleConfig, set *ruleset, core *classify.
 	classifier := &config.ClassifierNet6
 	src, err := classify.CompileNet6(
 		set.Net6s(set.Has6, func(item *rule) []classify.Net6Network { return item.Src6 }),
-		&classifier.SrcAttr, context, "ip6:net6_src",
+		&classifier.SrcAttr, context, &config.CpModule.Entity, "ip6:net6_src",
 	)
 	if err != nil {
 		return err
 	}
 	dst, err := classify.CompileNet6(
 		set.Net6s(set.Has6, func(item *rule) []classify.Net6Network { return item.Dst6 }),
-		&classifier.DstAttr, context, "ip6:net6_dst",
+		&classifier.DstAttr, context, &config.CpModule.Entity, "ip6:net6_dst",
 	)
 	if err != nil {
 		return err

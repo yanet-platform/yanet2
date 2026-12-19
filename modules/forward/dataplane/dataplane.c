@@ -10,6 +10,7 @@
 #include "lib/controlplane/config/econtext.h"
 #include "lib/dataplane/pipeline/schedule.h"
 
+#include "lib/dataplane/config/vmap_lpm.h"
 #include "lib/dataplane/config/zone.h"
 #include "lib/dataplane/module/module.h"
 #include "lib/dataplane/module/packet_front.h"
@@ -193,6 +194,7 @@ forward_handle_packets(
 		if (family4.count != 0) {
 			fwd_classify_net4(
 				&forward_config->classifier_net4,
+				prepared,
 				(const struct packet **)family4.packets,
 				family4.net_classes,
 				family4.count
@@ -207,6 +209,7 @@ forward_handle_packets(
 		if (family6.count != 0) {
 			fwd_classify_net6(
 				&forward_config->classifier_net6,
+				prepared,
 				(const struct packet **)family6.packets,
 				family6.net_classes,
 				family6.count
@@ -251,14 +254,15 @@ struct forward_module {
 };
 
 /*
- * Resolves the core classes of the context into its private buffer: one
- * class per VLAN id, so the handler reads the core class of a packet
- * with a single load.
+ * Resolves the roots of the network trees and the core classes of the
+ * context into its private buffer: one class per VLAN id, so the handler
+ * reads the core class of a packet with a single load.
  *
  * The device class is one for the whole context, so the VLAN line and
  * the device joint of the core classifier fold into that line here. A
  * module that was never updated holds no classifier to resolve, and its
- * table stays zeroed.
+ * table stays zeroed. A tree that does not resolve refuses the generation
+ * with its errno.
  */
 static int
 forward_module_commit_ectx(
@@ -275,6 +279,35 @@ forward_module_commit_ectx(
 	struct forward_module_config *config = container_of(
 		cp_module, struct forward_module_config, cp_module
 	);
+	const struct cp_entity *entity = &cp_module->entity;
+	int rc = classify_net4_resolve(
+		entity, &config->classifier_net4.src_attr, &prepared->src4
+	);
+	if (rc == 0) {
+		rc = classify_net4_resolve(
+			entity,
+			&config->classifier_net4.dst_attr,
+			&prepared->dst4
+		);
+	}
+	if (rc == 0) {
+		rc = classify_net6_resolve(
+			entity,
+			&config->classifier_net6.src_attr,
+			&prepared->src6
+		);
+	}
+	if (rc == 0) {
+		rc = classify_net6_resolve(
+			entity,
+			&config->classifier_net6.dst_attr,
+			&prepared->dst6
+		);
+	}
+	if (rc != 0) {
+		return rc;
+	}
+
 	const struct fwd_classifier_core *core = &config->classifier_core;
 	if (ADDR_OF(&core->joint.values) == NULL) {
 		return 0;

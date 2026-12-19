@@ -107,7 +107,7 @@ func requireNet6MatchesReference(t *testing.T, block []byte, rules []classify.Ne
 	t.Helper()
 	memory := layOut(block)
 	attr := alloc[layout.ClassifyAttrNet6](memory)
-	nets, err := classify.CompileNet6(rules, attr, &memory.Context, "net6")
+	nets, err := classify.CompileNet6(rules, attr, &memory.Context, nil, "net6")
 	require.NoError(t, err)
 
 	classes := classifytest.ReadNet6(attr)
@@ -177,7 +177,7 @@ func Test_CompileNet6_RefusesMaskHalvesThatAreNotPrefixes(t *testing.T) {
 			attr := alloc[layout.ClassifyAttrNet6](memory)
 			free := shmalloc.FreeSize(&memory.Allocator)
 
-			_, err := classify.CompileNet6(rules, attr, &memory.Context, "net6")
+			_, err := classify.CompileNet6(rules, attr, &memory.Context, nil, "net6")
 			require.ErrorIs(t, err, classify.ErrInvalidRule)
 			requireZeroed(t, attr, "the attribute")
 			require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
@@ -190,11 +190,18 @@ func Test_CompileNet6_RefusesMaskHalvesThatAreNotPrefixes(t *testing.T) {
 // leaves the attribute zeroed and gives the allocator back every byte it
 // took.
 func Test_CompileNet6_ExhaustedLeavesAttributeZeroed(t *testing.T) {
+	host := net6Network(0x2001_0db8_0000_0000, 64, 1, 64)
+	rules := []classify.Net6Rule{{Networks: []classify.Net6Network{host}}}
+	compiled := layOut(make([]byte, memorySize))
+	compiledAttr := alloc[layout.ClassifyAttrNet6](compiled)
+	_, err := classify.CompileNet6(rules, compiledAttr, &compiled.Context, nil, "net6")
+	require.NoError(t, err)
 	context := unsafe.Sizeof(layout.MemoryContext{})
-	chunk := unsafe.Sizeof(layout.LpmPage{}) * 16
 	// A host splits the row of its high half into the classes on both
 	// sides of it and its own: one row of two cells.
 	cells := 2 * unsafe.Sizeof(uint32(0))
+	hi := uintptr(compiledAttr.Hi.Pages.TotalBytes)
+	extent := unsafe.Sizeof(layout.ShmVmapExtent{})
 	cases := []struct {
 		name string
 		// kept are the requests the allocator's free blocks serve.
@@ -204,10 +211,8 @@ func Test_CompileNet6_ExhaustedLeavesAttributeZeroed(t *testing.T) {
 		{name: "no room for the table's row array", kept: []uintptr{context}},
 		{name: "no room for a table row", kept: []uintptr{context, shm.PtrSize}},
 		{name: "no room for the high half's tree", kept: []uintptr{context, shm.PtrSize, cells}},
-		{name: "no room for the low half's tree", kept: []uintptr{context, shm.PtrSize, cells, shm.PtrSize, chunk}},
+		{name: "no room for the low half's tree", kept: []uintptr{context, shm.PtrSize, cells, hi, extent}},
 	}
-	host := net6Network(0x2001_0db8_0000_0000, 64, 1, 64)
-	rules := []classify.Net6Rule{{Networks: []classify.Net6Network{host}}}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			memory := layOut(make([]byte, memorySize))
@@ -215,7 +220,7 @@ func Test_CompileNet6_ExhaustedLeavesAttributeZeroed(t *testing.T) {
 			nativetest.LeaveOnly(t, &memory.Allocator, tc.kept...)
 			free := shmalloc.FreeSize(&memory.Allocator)
 
-			_, err := classify.CompileNet6(rules, attr, &memory.Context, "net6")
+			_, err := classify.CompileNet6(rules, attr, &memory.Context, nil, "net6")
 			require.ErrorIs(t, err, shmalloc.ErrNoMemory)
 			requireZeroed(t, attr, "the attribute")
 			require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
@@ -275,7 +280,7 @@ func commitNet6Filter(t *testing.T, rules []classify.Net6Rule) func(destination 
 	memory := layOut(make([]byte, memorySize))
 	filter := alloc[net6Filter](memory)
 	free := shmalloc.FreeSize(&memory.Allocator)
-	nets, err := classify.CompileNet6(rules, &filter.Dst, &memory.Context, "test_net6_dst")
+	nets, err := classify.CompileNet6(rules, &filter.Dst, &memory.Context, nil, "test_net6_dst")
 	require.NoError(t, err)
 	members := make([]bool, len(rules))
 	for rule := range members {
@@ -284,7 +289,7 @@ func commitNet6Filter(t *testing.T, rules []classify.Net6Rule) func(destination 
 	require.NoError(t, nets.Stage().Decode(members, &filter.RuleMap, &memory.Context, "rule_map"))
 	t.Cleanup(func() {
 		classify.FreeDecode(&filter.RuleMap)
-		classify.FreeNet6(&filter.Dst)
+		classify.FreeNet6(&filter.Dst, nil)
 		require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
 	})
 
@@ -372,9 +377,9 @@ func Test_CompileNet6_SrcDst(t *testing.T) {
 	memory := layOut(make([]byte, memorySize))
 	filter := alloc[net6PairFilter](memory)
 	free := shmalloc.FreeSize(&memory.Allocator)
-	source, err := classify.CompileNet6(sourceRules, &filter.Src, &memory.Context, "test_net6_src")
+	source, err := classify.CompileNet6(sourceRules, &filter.Src, &memory.Context, nil, "test_net6_src")
 	require.NoError(t, err)
-	destination, err := classify.CompileNet6(destinationRules, &filter.Dst, &memory.Context, "test_net6_dst")
+	destination, err := classify.CompileNet6(destinationRules, &filter.Dst, &memory.Context, nil, "test_net6_dst")
 	require.NoError(t, err)
 	pair, err := source.Stage().Join(destination.Stage(), &filter.Joint, &memory.Context, "joint")
 	require.NoError(t, err)
@@ -392,8 +397,8 @@ func Test_CompileNet6_SrcDst(t *testing.T) {
 
 	classify.FreeDecode(&filter.RuleMap)
 	classify.FreeJoin(&filter.Joint)
-	classify.FreeNet6(&filter.Src)
-	classify.FreeNet6(&filter.Dst)
+	classify.FreeNet6(&filter.Src, nil)
+	classify.FreeNet6(&filter.Dst, nil)
 	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
 }
 
@@ -411,7 +416,7 @@ func Test_CompileNet6_FailedCompileZeroesAttr(t *testing.T) {
 	nativetest.LeaveOnly(t, &memory.Allocator)
 	free := shmalloc.FreeSize(&memory.Allocator)
 
-	_, err := classify.CompileNet6(rules, attr, &memory.Context, "failed_compile")
+	_, err := classify.CompileNet6(rules, attr, &memory.Context, nil, "failed_compile")
 	require.ErrorIs(t, err, shmalloc.ErrNoMemory)
 	requireZeroed(t, attr, "the attribute")
 	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")

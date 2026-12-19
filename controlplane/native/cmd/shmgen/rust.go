@@ -459,7 +459,9 @@ func (m *rustFrontend) lower(original dwarf.Type) (storageType, error) {
 		if view, key, ok := m.external(info.Name, base); ok {
 			m.externals[key] = true
 			external = &externalType{memoryLayout: layout, Identity: info.Name, Name: view.Name, Package: view.Package, Pinned: true}
-			if key == base {
+			// A type of no generic arguments has one instance, which its
+			// path names as its full name does.
+			if key == base && info.Name != base {
 				external.Base = base
 			}
 		}
@@ -601,8 +603,8 @@ func (m *rustFrontend) lower(original dwarf.Type) (storageType, error) {
 	}
 }
 
-// instance makes the view of a record named by its path generic when the
-// record's direct members include slice descriptors. Their
+// instance makes the view of a generic record named by its path generic
+// when the record's direct members include slice descriptors. Their
 // elements, lowered as ordinary types, become the view's type arguments in
 // member order, and the members the layout the generated views check each
 // instance against. A descriptor below a direct member has no type argument

@@ -119,7 +119,6 @@ fn generate_bindings(flags: &CFlags, shim_dir: &Path, out: &Path) {
         .layout_tests(true)
         .allowlist_type("lpm")
         .allowlist_type("lpm_page")
-        .allowlist_type("lpm_value")
         .allowlist_type("counter_storage")
         .allowlist_type("cp_module")
         .allowlist_type("cp_object")

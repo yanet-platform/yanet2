@@ -13,10 +13,13 @@
 #define MIRROR_MODE_IN 1
 #define MIRROR_MODE_OUT 2
 
-// Per-worker anchor of the execution-context commit that binds the
-// device mapping into the classifiers.
+// The roots of the network trees a worker's lookups walk from, resolved
+// once per generation by the execution-context commit.
 struct mirror_prepared {
-	uint64_t anchor;
+	struct classify_net4_root src4;
+	struct classify_net4_root dst4;
+	struct classify_net6_roots src6;
+	struct classify_net6_roots dst6;
 };
 
 struct mirror_target {

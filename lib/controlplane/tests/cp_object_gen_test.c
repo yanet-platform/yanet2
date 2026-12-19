@@ -40,7 +40,7 @@
 // from the other tests' no-op agent_detach cycles.
 #define CP_MODULE_LINK_TEST_MEMORY_LIMIT (256u * 1024u)
 // The module-object-link integration test builds a full
-// device-pipeline-function-chain-module ectx tree plus a decap module
+// device-pipeline-function-chain-module ectx tree plus a blackhole module
 // and an object.
 #define MODULE_OBJECT_LINK_TEST_MEMORY_LIMIT (2u * 1024u * 1024u)
 // The overlong-name test publishes the same device-pipeline-function-chain-
@@ -419,7 +419,7 @@ test_cp_object_gen_ectx_counter_storage(struct yanet_shm *shm) {
 	);
 
 	struct cp_module *holder =
-		bare_module_new(agent, "decap", "holder", &err);
+		bare_module_new(agent, "blackhole", "holder", &err);
 	TEST_ASSERT_NOT_NULL(
 		holder,
 		"building the module linking the object failed: %s",
@@ -509,7 +509,7 @@ test_cp_object_gen_ectx_counter_storage(struct yanet_shm *shm) {
 	free(found);
 
 	TEST_ASSERT_SUCCESS(
-		agent_delete_module(agent, "decap", "holder", &err),
+		agent_delete_module(agent, "blackhole", "holder", &err),
 		"delete_module(holder) failed: %s",
 		err ? yanet_error_message(err) : "?"
 	);
@@ -946,7 +946,7 @@ install_device_with_pipeline(
 	return rc;
 }
 
-// A decap module linked to an installed object produces a per-worker link
+// A blackhole module linked to an installed object produces a per-worker link
 // execution context whose spawned counter storage carries the object's link
 // counters and is reachable through the tag-indexed registry under tags
 // inherited from both the module's path and the linked object.
@@ -991,10 +991,10 @@ test_module_object_link_ectx(struct yanet_shm *shm) {
 		err ? yanet_error_message(err) : "?"
 	);
 
-	// Create the decap module and link the object to it before install.
+	// Create the blackhole module and link the object to it before install.
 	struct cp_module *module =
-		bare_module_new(agent, "decap", "decap0", &err);
-	TEST_ASSERT_NOT_NULL(module, "building the decap module failed");
+		bare_module_new(agent, "blackhole", "blackhole0", &err);
+	TEST_ASSERT_NOT_NULL(module, "building the blackhole module failed");
 	uint64_t link_idx;
 	TEST_ASSERT_SUCCESS(
 		cp_module_link_object(
@@ -1017,8 +1017,8 @@ test_module_object_link_ectx(struct yanet_shm *shm) {
 	// Install the function, pipeline, then the device. The device install
 	// triggers the full ectx build where the module's object link is
 	// resolved and the link counter storage is spawned and registered.
-	const char *const chain_types[] = {"decap"};
-	const char *const chain_names[] = {"decap0"};
+	const char *const chain_types[] = {"blackhole"};
+	const char *const chain_names[] = {"blackhole0"};
 	struct cp_chain_config *chain_cfg =
 		cp_chain_config_create("chain0", 1, chain_types, chain_names);
 	TEST_ASSERT_NOT_NULL(chain_cfg, "chain_config_create failed");
@@ -1071,8 +1071,8 @@ test_module_object_link_ectx(struct yanet_shm *shm) {
 	TEST_ASSERT_NOT_NULL(ectx, "worker 0 execution context must exist");
 
 	struct counter_tag tags[] = {
-		{.key = "module_type", .value = "decap"},
-		{.key = "module_name", .value = "decap0"},
+		{.key = "module_type", .value = "blackhole"},
+		{.key = "module_name", .value = "blackhole0"},
 		{.key = "object_type", .value = "test"},
 		{.key = "object_name", .value = "linked"}
 	};
@@ -1132,9 +1132,9 @@ publish_linkable_object(
 	return object;
 }
 
-// Installs a decap module of the name linking the test objects of the names,
-// on a chain, function, pipeline and device of the same name, so the workers
-// build its link contexts.
+// Installs a blackhole module of the name linking the test objects of the
+// names, on a chain, function, pipeline and device of the same name, so the
+// workers build its link contexts.
 static int
 install_linking_module(
 	struct agent *agent,
@@ -1146,8 +1146,9 @@ install_linking_module(
 	struct dp_config *dp_config = agent_dp_config(agent);
 	struct cp_config *cp_config = ADDR_OF(&agent->cp_config);
 
-	struct cp_module *module = bare_module_new(agent, "decap", name, &err);
-	TEST_ASSERT_NOT_NULL(module, "building the decap module failed");
+	struct cp_module *module =
+		bare_module_new(agent, "blackhole", name, &err);
+	TEST_ASSERT_NOT_NULL(module, "building the blackhole module failed");
 	for (uint64_t idx = 0; idx < object_count; ++idx) {
 		uint64_t link_idx;
 		TEST_ASSERT_SUCCESS(
@@ -1170,7 +1171,7 @@ install_linking_module(
 		err ? yanet_error_message(err) : "?"
 	);
 
-	const char *const chain_types[] = {"decap"};
+	const char *const chain_types[] = {"blackhole"};
 	const char *const chain_names[] = {name};
 	struct cp_chain_config *chain_cfg =
 		cp_chain_config_create(name, 1, chain_types, chain_names);
@@ -1386,11 +1387,11 @@ test_module_object_link_missing_fails(struct yanet_shm *shm) {
 	struct dp_config *dp_config = agent_dp_config(agent);
 	struct cp_config *cp_config = ADDR_OF(&agent->cp_config);
 
-	// Create the decap module linking to an object that was never
+	// Create the blackhole module linking to an object that was never
 	// installed.
 	struct cp_module *module =
-		bare_module_new(agent, "decap", "decap-missing", &err);
-	TEST_ASSERT_NOT_NULL(module, "building the decap module failed");
+		bare_module_new(agent, "blackhole", "blackhole-missing", &err);
+	TEST_ASSERT_NOT_NULL(module, "building the blackhole module failed");
 	uint64_t link_idx;
 	TEST_ASSERT_SUCCESS(
 		cp_module_link_object(
@@ -1409,7 +1410,7 @@ test_module_object_link_missing_fails(struct yanet_shm *shm) {
 	TEST_ASSERT_STR_CONTAINS(
 		yanet_error_message(err),
 		"linked object 'test:nonexistent' not found for module "
-		"'decap:decap-missing'",
+		"'blackhole:blackhole-missing'",
 		"the failure must name the missing object and the linking "
 		"module"
 	);
@@ -1421,7 +1422,7 @@ test_module_object_link_missing_fails(struct yanet_shm *shm) {
 	struct cp_config_gen *config_gen = cp_config_current_gen(cp_config);
 	TEST_ASSERT_NULL(
 		cp_config_gen_lookup_module(
-			config_gen, "decap", "decap-missing"
+			config_gen, "blackhole", "blackhole-missing"
 		),
 		"a module from a rejected update must not be published"
 	);
@@ -1469,8 +1470,8 @@ test_delete_overlong_linked_object_refused(struct yanet_shm *shm) {
 	);
 
 	struct cp_module *module =
-		bare_module_new(agent, "decap", "decap-overlong", &err);
-	TEST_ASSERT_NOT_NULL(module, "building the decap module failed");
+		bare_module_new(agent, "blackhole", "blackhole-overlong", &err);
+	TEST_ASSERT_NOT_NULL(module, "building the blackhole module failed");
 	uint64_t link_idx;
 	TEST_ASSERT_SUCCESS(
 		cp_module_link_object(module, "test", name, &link_idx, &err),
@@ -1496,7 +1497,7 @@ test_delete_overlong_linked_object_refused(struct yanet_shm *shm) {
 	);
 	TEST_ASSERT_STR_CONTAINS(
 		yanet_error_message(err),
-		"is linked by module 'decap:decap-overlong'",
+		"is linked by module 'blackhole:blackhole-overlong'",
 		"the refusal must name the linking module"
 	);
 	yanet_error_free(err);
@@ -1543,10 +1544,10 @@ run_overlong_names_found_and_deleted_test(struct yanet_shm *shm) {
 	// Publish the tree bottom up; every level names the one below it by
 	// its overlong name.
 	struct cp_module *module =
-		bare_module_new(agent, "decap", module_name, &err);
+		bare_module_new(agent, "blackhole", module_name, &err);
 	TEST_ASSERT_NOT_NULL(
 		module,
-		"building the decap module failed: %s",
+		"building the blackhole module failed: %s",
 		err ? yanet_error_message(err) : "?"
 	);
 	struct cp_module *modules[] = {module};
@@ -1558,7 +1559,7 @@ run_overlong_names_found_and_deleted_test(struct yanet_shm *shm) {
 		err ? yanet_error_message(err) : "?"
 	);
 
-	const char *const chain_types[] = {"decap"};
+	const char *const chain_types[] = {"blackhole"};
 	const char *const chain_names[] = {module_name};
 	struct cp_chain_config *chain_cfg = cp_chain_config_create(
 		"overlong-chain", 1, chain_types, chain_names
@@ -1613,7 +1614,7 @@ run_overlong_names_found_and_deleted_test(struct yanet_shm *shm) {
 
 	struct cp_config_gen *gen = cp_config_current_gen(cp_config);
 	TEST_ASSERT(
-		cp_config_gen_lookup_module(gen, "decap", module_name) ==
+		cp_config_gen_lookup_module(gen, "blackhole", module_name) ==
 			module,
 		"the module must be found by its overlong name"
 	);
@@ -1655,7 +1656,7 @@ run_overlong_names_found_and_deleted_test(struct yanet_shm *shm) {
 		err ? yanet_error_message(err) : "?"
 	);
 	TEST_ASSERT_SUCCESS(
-		agent_delete_module(agent, "decap", module_name, &err),
+		agent_delete_module(agent, "blackhole", module_name, &err),
 		"delete_module failed: %s",
 		err ? yanet_error_message(err) : "?"
 	);
@@ -1667,7 +1668,7 @@ run_overlong_names_found_and_deleted_test(struct yanet_shm *shm) {
 
 	gen = cp_config_current_gen(cp_config);
 	TEST_ASSERT_NULL(
-		cp_config_gen_lookup_module(gen, "decap", module_name),
+		cp_config_gen_lookup_module(gen, "blackhole", module_name),
 		"a deleted module must not be found"
 	);
 	TEST_ASSERT_NULL(
@@ -2182,9 +2183,10 @@ run_delete_objects_refused_whole_test(struct yanet_shm *shm) {
 		publish_test_object(agent, long_linked),
 		"publishing the long linked object failed"
 	);
-	struct cp_module *module =
-		bare_module_new(agent, "decap", "decap-delete-batch", &err);
-	TEST_ASSERT_NOT_NULL(module, "building the decap module failed");
+	struct cp_module *module = bare_module_new(
+		agent, "blackhole", "blackhole-delete-batch", &err
+	);
+	TEST_ASSERT_NOT_NULL(module, "building the blackhole module failed");
 	uint64_t link_idx;
 	TEST_ASSERT_SUCCESS(
 		cp_module_link_object(
@@ -2336,9 +2338,10 @@ run_delete_objects_beside_link_test(struct yanet_shm *shm) {
 			publish_test_object(agent, "beside-linked") != NULL,
 		"publishing the objects failed"
 	);
-	struct cp_module *module =
-		bare_module_new(agent, "decap", "decap-beside-link", &err);
-	TEST_ASSERT_NOT_NULL(module, "building the decap module failed");
+	struct cp_module *module = bare_module_new(
+		agent, "blackhole", "blackhole-beside-link", &err
+	);
+	TEST_ASSERT_NOT_NULL(module, "building the blackhole module failed");
 	uint64_t link_idx;
 	TEST_ASSERT_SUCCESS(
 		cp_module_link_object(
@@ -2508,7 +2511,7 @@ run_update_repeated_module_refused_test(struct yanet_shm *shm) {
 		for (size_t idx = 0; idx < REPEATED_COUNT; ++idx) {
 			modules[idx] = bare_module_new(
 				agent,
-				"decap",
+				"blackhole",
 				repeated_cases[test].names[idx],
 				&err
 			);
@@ -2534,7 +2537,8 @@ run_update_repeated_module_refused_test(struct yanet_shm *shm) {
 		);
 		TEST_ASSERT_NOT_NULL(
 			strstr(yanet_error_message(err),
-			       "module 'decap:rep-a' appears more than once in "
+			       "module 'blackhole:rep-a' appears more than "
+			       "once in "
 			       "one update"),
 			"%s: the refusal's text: %s",
 			name,
@@ -2551,7 +2555,9 @@ run_update_repeated_module_refused_test(struct yanet_shm *shm) {
 			name
 		);
 		TEST_ASSERT_NULL(
-			cp_config_gen_lookup_module(current, "decap", "rep-b"),
+			cp_config_gen_lookup_module(
+				current, "blackhole", "rep-b"
+			),
 			"%s: no module of the update is published",
 			name
 		);
@@ -2588,7 +2594,7 @@ main(void) {
 	const char *port_names[] = {
 		"01:00.0", full_port_name, overlong_port_name
 	};
-	const char *mods_to_load[] = {"decap"};
+	const char *mods_to_load[] = {"blackhole"};
 	const char *devs_to_load[] = {"plain"};
 	const char *objs_to_load[] = {"test"};
 

@@ -5,6 +5,8 @@ fuzzing_targets += {
     'deps': [
       lib_packet_dp_dep,
       lib_l3b_dp_dep,
+      # The module resolves its trees through the generation zone.
+      lib_dp_zone_dep,
     ],
   }
 }

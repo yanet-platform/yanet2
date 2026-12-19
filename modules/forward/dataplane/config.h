@@ -27,8 +27,8 @@ struct forward_target {
 };
 
 /*
- * The core classes of one execution context by VLAN id, resolved by the
- * execution-context commit.
+ * The core classes of one execution context by VLAN id and the roots of
+ * the network trees, resolved by the execution-context commit.
  *
  * The device class never varies inside a context, so the VLAN line and
  * the device joint of the core classifier fold into one line there, and
@@ -36,6 +36,10 @@ struct forward_target {
  */
 struct forward_prepared {
 	uint32_t core_by_vlan[FORWARD_VLAN_COUNT];
+	struct classify_net4_root src4;
+	struct classify_net4_root dst4;
+	struct classify_net6_roots src6;
+	struct classify_net6_roots dst6;
 };
 
 /*

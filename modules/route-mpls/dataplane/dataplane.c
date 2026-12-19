@@ -12,6 +12,7 @@
 
 #include "lib/logging/log.h"
 
+#include "lib/dataplane/config/vmap_lpm.h"
 #include "lib/dataplane/config/zone.h"
 
 #include "lib/dataplane/module/module.h"
@@ -24,6 +25,13 @@
 
 struct route_module {
 	struct module module;
+};
+
+// The roots of the destination trees a worker's lookups walk from,
+// resolved once per generation into the context's private buffer.
+struct route_mpls_prepared {
+	struct classify_net4_root dst4;
+	struct classify_net6_roots dst6;
 };
 
 static void
@@ -69,11 +77,22 @@ route_mpls_handle_packets(
 		}
 	}
 
+	const struct route_mpls_prepared *prepared =
+		(const struct route_mpls_prepared *)
+			module_ectx->abs_module_prepared;
 	route_mpls_classify_ip4(
-		&module_config->classifier_ip4, ip4_packets, ip4_result, ip4_idx
+		&module_config->classifier_ip4,
+		&prepared->dst4,
+		ip4_packets,
+		ip4_result,
+		ip4_idx
 	);
 	route_mpls_classify_ip6(
-		&module_config->classifier_ip6, ip6_packets, ip6_result, ip6_idx
+		&module_config->classifier_ip6,
+		&prepared->dst6,
+		ip6_packets,
+		ip6_result,
+		ip6_idx
 	);
 
 	ip4_idx = 0;
@@ -174,6 +193,32 @@ route_mpls_handle_packets(
 	}
 }
 
+// Resolves the roots of the destination trees into the context's private
+// buffer, or refuses the generation with the errno of the first tree that
+// does not resolve.
+static int
+route_mpls_module_commit_ectx(
+	struct module_ectx *module_ectx, struct cp_module *cp_module
+) {
+	struct route_mpls_module_config *config = container_of(
+		cp_module, struct route_mpls_module_config, cp_module
+	);
+	struct route_mpls_prepared *prepared = module_ectx->abs_module_prepared;
+	int rc = classify_net4_resolve(
+		&cp_module->entity,
+		&config->classifier_ip4.dst_attr,
+		&prepared->dst4
+	);
+	if (rc != 0) {
+		return rc;
+	}
+	return classify_net6_resolve(
+		&cp_module->entity,
+		&config->classifier_ip6.dst_attr,
+		&prepared->dst6
+	);
+}
+
 static void
 route_mpls_module_commit(
 	struct dp_config *dp_config, struct cp_module *cp_module
@@ -204,6 +249,8 @@ new_module_route_mpls() {
 	);
 	module->module.handler = route_mpls_handle_packets;
 	module->module.commit_handler = route_mpls_module_commit;
+	module->module.commit_ectx_handler = route_mpls_module_commit_ectx;
+	module->module.prepared_size = sizeof(struct route_mpls_prepared);
 
 	return &module->module;
 }

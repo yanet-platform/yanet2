@@ -607,14 +607,14 @@ func buildIP4(config *layout.AclModuleConfig, set *ruleset) (*classify.Stage, er
 	if err != nil {
 		return nil, err
 	}
-	if err := src.Commit(&classifier.Net4SrcAttr, context, "ip4:net4_src"); err != nil {
+	if err := src.Commit(&classifier.Net4SrcAttr, context, &config.CpModule.Entity, "ip4:net4_src"); err != nil {
 		return nil, err
 	}
 	dst, err := classify.CompileNet4(set.Net4s(set.Has4.Members, func(item *rule) []netip.Prefix { return item.Dst4 }))
 	if err != nil {
 		return nil, err
 	}
-	if err := dst.Commit(&classifier.Net4DstAttr, context, "ip4:net4_dst"); err != nil {
+	if err := dst.Commit(&classifier.Net4DstAttr, context, &config.CpModule.Entity, "ip4:net4_dst"); err != nil {
 		return nil, err
 	}
 	return buildCore(context, set, device.Stage(), src.Stage(), dst.Stage(), coreTables{
@@ -646,14 +646,14 @@ func buildIP6(config *layout.AclModuleConfig, set *ruleset) (*classify.Stage, er
 	}
 	src, err := classify.CompileNet6(
 		set.Net6s(set.Has6.Members, func(item *rule) []classify.Net6Network { return item.Src6 }),
-		&classifier.Net6SrcAttr, context, "ip6:net6_src",
+		&classifier.Net6SrcAttr, context, &config.CpModule.Entity, "ip6:net6_src",
 	)
 	if err != nil {
 		return nil, err
 	}
 	dst, err := classify.CompileNet6(
 		set.Net6s(set.Has6.Members, func(item *rule) []classify.Net6Network { return item.Dst6 }),
-		&classifier.Net6DstAttr, context, "ip6:net6_dst",
+		&classifier.Net6DstAttr, context, &config.CpModule.Entity, "ip6:net6_dst",
 	)
 	if err != nil {
 		return nil, err

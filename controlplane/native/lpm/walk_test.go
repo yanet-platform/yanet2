@@ -13,7 +13,6 @@ import (
 
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/lpm"
-	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 )
 
 // stretch is a run of keys a walk visited with one value, its keys
@@ -26,18 +25,32 @@ type stretch struct {
 
 // lookup returns the value a tree maps a key to, read as the dataplane's
 // lookup reads it: down the pages, a key byte each, to the first slot
-// holding a value.
+// holding a value, each child at its index from the root.
+//
+// A test's tree is built without an owning entity, so its pages lie in one
+// block.
 func lookup(tree *layout.Lpm, key []byte) uint32 {
-	current := tree.Pages.Get().Get()
-	var slot uint64
+	base := unsafe.Pointer(tree.Pages.Extents.Get().Block.Get())
+	current := (*layout.LpmPage)(base)
+	var slot uint32
 	for _, keyByte := range key {
-		slot = *(*uint64)(unsafe.Pointer(&current.Values[keyByte]))
+		slot = current.Values[keyByte]
 		if slot&1 != 0 {
 			break
 		}
-		current = (*shm.Ptr[layout.LpmPage])(unsafe.Pointer(&current.Values[keyByte])).Get()
+		current = (*layout.LpmPage)(unsafe.Add(base, uintptr(slot)*unsafe.Sizeof(layout.LpmPage{})/2))
 	}
-	return uint32(slot >> 1)
+	return slot >> 1
+}
+
+// walk returns the stretches a walk of a tree visits, their keys copied
+// out of the walk.
+func walk(tree *layout.Lpm, keySize int) []stretch {
+	var stretches []stretch
+	lpm.Walk(tree, keySize, func(from, to []byte, value uint32) {
+		stretches = append(stretches, stretch{From: bytes.Clone(from), To: bytes.Clone(to), Value: value})
+	})
+	return stretches
 }
 
 // nextKey returns the key after the given one, or false past the last
@@ -58,14 +71,14 @@ func nextKey(key []byte) ([]byte, bool) {
 //
 // Three in four key bytes are page edges or their neighbours, so the
 // ranges nest, overlap and meet. At least half the values reach the top
-// bit; an insert of the whole key space may come first, and one in eight
-// inserts swaps its ends, so it starts past its end unless both are one
-// key.
+// bit of the 31 a slot keeps. An insert of the whole key space may come
+// first, and one in eight inserts swaps its ends, so it starts past its
+// end unless both are one key.
 func drawTree(t *rapid.T) (int, []keyRange) {
 	keySize := rapid.SampledFrom([]int{1, 2, 3, 4, 8, 16}).Draw(t, "key size")
 	edge := rapid.SampledFrom([]byte{0x00, 0x01, 0x7f, 0x80, 0xfe, 0xff})
 	key := rapid.SliceOfN(rapid.OneOf(edge, edge, edge, rapid.Byte()), keySize, keySize)
-	value := rapid.OneOf(rapid.Uint32(), rapid.Uint32Min(1<<31))
+	value := rapid.OneOf(rapid.Uint32Max(lpm.InvalidValue-1), rapid.Uint32Range(1<<30, lpm.InvalidValue-1))
 	insert := rapid.Custom(func(t *rapid.T) keyRange {
 		from, to := key.Draw(t, "from"), key.Draw(t, "to")
 		if bytes.Compare(from, to) > 0 {
@@ -99,16 +112,8 @@ func requireWalkMatches(t interface {
 	Helper()
 }, ranges []keyRange, keySize int, valueOf func(tree *layout.Lpm, key []byte) uint32) {
 	t.Helper()
-	memory := newTreeMemory()
-	require.NoError(t, lpm.Init(&memory.Tree, &memory.Context, "tree"))
-	for _, insert := range ranges {
-		require.NoError(t, lpm.Insert(&memory.Tree, insert.From, insert.To, insert.Value))
-	}
-
-	var stretches []stretch
-	lpm.Walk(&memory.Tree, keySize, func(from, to []byte, value uint32) {
-		stretches = append(stretches, stretch{From: bytes.Clone(from), To: bytes.Clone(to), Value: value})
-	})
+	tree := buildTree(t, ranges)
+	stretches := walk(tree, keySize)
 
 	next, more := make([]byte, keySize), true
 	for _, visited := range stretches {
@@ -133,13 +138,13 @@ func requireWalkMatches(t interface {
 		idx, _ := slices.BinarySearchFunc(stretches, key, func(visited stretch, key []byte) int {
 			return bytes.Compare(visited.To, key)
 		})
-		require.Equal(t, valueOf(&memory.Tree, key), stretches[idx].Value, "the value of key %x", key)
+		require.Equal(t, valueOf(tree, key), stretches[idx].Value, "the value of key %x", key)
 	}
 }
 
 // Test_Walk_Trees verifies that walking an empty tree, nested IPv4 and
-// IPv6 prefixes and a tree that grew its chunk directory visits every key
-// once, in order, with its lookup value.
+// IPv6 prefixes and a tree of more than one chunk of the builder's pages
+// visits every key once, in order, with its lookup value.
 func Test_Walk_Trees(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -159,13 +164,23 @@ func Test_Walk_Trees(t *testing.T) {
 			prefixRange("::1/128", 3),
 			prefixRange("fe80::/10", 4),
 		}},
-		{name: "chunk directory grown", keySize: 4, ranges: chunkedRanges(40)},
+		{name: "pages past a builder chunk", keySize: 4, ranges: spreadRanges(40)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			requireWalkMatches(t, tc.ranges, tc.keySize, lookup)
 		})
 	}
+}
+
+// Test_Walk_ZeroedTreeMapsNothing verifies that a tree no build wrote
+// walks as one stretch of unmapped keys.
+func Test_Walk_ZeroedTreeMapsNothing(t *testing.T) {
+	require.Equal(t, []stretch{{
+		From:  make([]byte, 16),
+		To:    bytes.Repeat([]byte{0xff}, 16),
+		Value: lpm.InvalidValue,
+	}}, walk(&layout.Lpm{}, 16))
 }
 
 // Test_Walk_RandomTrees verifies that walking random trees of keys from 1
@@ -175,16 +190,6 @@ func Test_Walk_RandomTrees(t *testing.T) {
 		keySize, ranges := drawTree(t)
 		requireWalkMatches(t, ranges, keySize, lookup)
 	})
-}
-
-// buildTree returns a tree built from the inserts, in their order.
-func buildTree(t require.TestingT, ranges []keyRange) *layout.Lpm {
-	memory := newTreeMemory()
-	require.NoError(t, lpm.Init(&memory.Tree, &memory.Context, "tree"))
-	for _, insert := range ranges {
-		require.NoError(t, lpm.Insert(&memory.Tree, insert.From, insert.To, insert.Value))
-	}
-	return &memory.Tree
 }
 
 // collectRanges returns the runs Ranges visits, their keys copied out.

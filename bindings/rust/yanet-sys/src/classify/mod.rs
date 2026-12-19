@@ -7,10 +7,16 @@
 //! last classes to the first rule they match. Every classifier, joint, rule
 //! table and rule map is a C object the control plane writes, its type here a
 //! mirror of its C struct, and each node of the tree holds the classifiers
-//! whose classes it reads. The dataplane looks a packet's fields up, for one
-//! packet or a burst of them, through Rust ports of the C lookups over those
-//! layouts, as the LPM's is: no call into C. Classes never leave the tree.
-//! Table indices are checked in debug builds.
+//! whose classes it reads.
+//!
+//! A module's prepare step makes the tree ready once a generation
+//! ([`Rules::prepare`], [`Decode::prepare`]): it resolves the pages of every
+//! prefix table and follows every edge of the tree once, into a prepared tree
+//! of the same shape ([`RulesRef`], [`DecodeRef`]). The handler looks a
+//! packet's fields up through it, for one packet or a burst of them, with
+//! Rust ports of the C lookups over those layouts, as the LPM's is: no call
+//! into C. The tables of the joints resolve at each lookup. Classes never
+//! leave the tree. Table indices are checked in debug builds.
 //!
 //! A rule is known by its index in the ruleset. The first match is the rule
 //! of the lowest index, so the order of the ruleset is the precedence.
@@ -27,8 +33,11 @@ use yanet_shm::{
     shm::{MAX_ALIGN, ShmLayout},
 };
 
-pub use self::tree::{BURST, Decode, Join, Node, Rules};
-use crate::{bindings, common::lpm::Lpm};
+pub use self::tree::{BURST, Decode, DecodeRef, Join, JoinRef, Node, NodeRef, Rules, RulesRef};
+use crate::{
+    bindings,
+    common::lpm::{Lpm, LpmRef},
+};
 
 mod tree;
 
@@ -174,6 +183,12 @@ pub struct Net4Attr {
     lpm: Lpm<4>,
 }
 
+/// The classifier of an IPv4 address as the handler's calls read it, which
+/// [`Node::prepare`] makes: its table resolved.
+pub struct Net4Ref<'p> {
+    lpm: LpmRef<'p, 4>,
+}
+
 /// The classifier of an IPv6 address: a longest-prefix match of each half,
 /// and a table of the regions the low half splits.
 ///
@@ -184,6 +199,29 @@ pub struct Net6Attr {
     hi: Lpm<8>,
     lo: Lpm<8>,
     comb: Table,
+}
+
+/// The classifier of an IPv6 address as the handler's calls read it, which
+/// [`Node::prepare`] makes: the tables of both halves resolved.
+pub struct Net6Ref<'p> {
+    hi: LpmRef<'p, 8>,
+    lo: LpmRef<'p, 8>,
+    comb: &'p Table,
+}
+
+impl<'p> Net6Ref<'p> {
+    /// The class of an address: the value of its high half, or for a marked
+    /// one the table's value at that row and at the class of the low half.
+    #[inline(always)]
+    fn class(&self, cx: &impl Resolve<'p>, addr: &[u8; 16]) -> u32 {
+        let (hi, lo) = halves(addr);
+        let value = lpm_value(&self.hi, hi);
+        if value & ROW_MARK == 0 {
+            return value;
+        }
+        let column = lpm_value(&self.lo, lo);
+        self.comb.get(cx, value & !ROW_MARK, column)
+    }
 }
 
 /// The classifier of a port.
@@ -321,8 +359,8 @@ const ROW_MARK: u32 = bindings::FILTER_NET6_ROW_MARK;
 /// The value an LPM of a classifier holds for a key, as C reads it: the
 /// invalid value where no range covers the key, which a compile never leaves.
 #[inline(always)]
-fn lpm_value<'g, const K: usize>(lpm: &'g Lpm<K>, cx: &impl Resolve<'g>, key: &[u8; K]) -> u32 {
-    lpm.lookup(cx, key).unwrap_or(bindings::LPM_VALUE_INVALID)
+fn lpm_value<const K: usize>(lpm: &LpmRef<'_, K>, key: &[u8; K]) -> u32 {
+    lpm.lookup(key).unwrap_or(bindings::LPM_VALUE_INVALID)
 }
 
 /// The high and the low half of an IPv6 address.
@@ -331,21 +369,6 @@ fn halves(addr: &[u8; 16]) -> (&[u8; 8], &[u8; 8]) {
     let (hi, lo) = addr.split_at(8);
     // Each half is eight bytes long.
     (hi.try_into().unwrap(), lo.try_into().unwrap())
-}
-
-impl Net6Attr {
-    /// The class of an address: the value of its high half, or for a marked
-    /// one the table's value at that row and at the class of the low half.
-    #[inline(always)]
-    fn class<'g>(&'g self, cx: &impl Resolve<'g>, addr: &[u8; 16]) -> u32 {
-        let (hi, lo) = halves(addr);
-        let value = lpm_value(&self.hi, cx, hi);
-        if value & ROW_MARK == 0 {
-            return value;
-        }
-        let column = lpm_value(&self.lo, cx, lo);
-        self.comb.get(cx, value & !ROW_MARK, column)
-    }
 }
 
 /// Keeps in each rule the first match of it and the rule of another decoding
@@ -370,8 +393,11 @@ mod tests {
 
     use yanet_sdk_testing::{BlockArena, View};
 
-    use super::{Line, Net6Attr, ROW_MARK, Rule, Table};
-    use crate::bindings;
+    use super::{Line, Net6Ref, ROW_MARK, Rule, Table};
+    use crate::{
+        bindings,
+        common::lpm::tests::{leaves, table as lpm},
+    };
 
     /// Writes a value at an address of a block of the arena.
     pub fn put<T>(arena: &'static BlockArena, addr: usize, value: T) {
@@ -432,45 +458,28 @@ mod tests {
         lay_rows(arena, table + offset_of!(bindings::value_table, values), rows);
     }
 
-    /// Lays an LPM out at an address as the control plane builds it, of one
-    /// page of leaves: a key maps to the value of its first byte.
-    pub fn lay_lpm(arena: &'static BlockArena, lpm: usize, value: impl Fn(u8) -> u32) {
-        let page = block(arena, 256 * size_of::<u64>());
-        for byte in 0..=u8::MAX {
-            // A leaf stores its value as the control plane's builder does.
-            let leaf = (u64::from(value(byte)) << 1) | u64::from(bindings::LPM_VALUE_FLAG);
-            put(arena, page + usize::from(byte) * size_of::<u64>(), leaf);
-        }
-        let directory = block(arena, size_of::<isize>());
-        point(arena, directory, page);
-        point(arena, lpm + offset_of!(bindings::lpm, pages), directory);
-        put(arena, lpm + offset_of!(bindings::lpm, page_count), 1usize);
-    }
-
     /// verifies that an IPv6 classifier takes the class of an address from
     /// its high half, and for a marked high half from its table, at the row
     /// the mark names and the column of the low half's class.
     #[test]
-    fn test_net6_attr_class_takes_a_marked_row_from_the_table() {
-        type C = bindings::classify_attr_net6;
+    fn test_net6_ref_class_takes_a_marked_row_from_the_table() {
         let arena = BlockArena::new();
-        let attr = block(arena, size_of::<Net6Attr>());
+        let comb = block(arena, size_of::<Table>());
+        lay_table(arena, comb, &[&[30, 31, 32], &[40, 41, 42]]);
         // High halves from 0x20 are of the second row, the others of class 7.
-        lay_lpm(arena, attr + offset_of!(C, hi), |byte| {
-            if byte == 0x20 { ROW_MARK | 1 } else { 7 }
-        });
+        let hi = [leaves(|byte| if byte == 0x20 { ROW_MARK | 1 } else { 7 })];
         // Low halves from 0 are of column 0, from 1 of column 2, the others
         // of column 1.
-        lay_lpm(arena, attr + offset_of!(C, lo), |byte| match byte {
+        let lo = [leaves(|byte| match byte {
             0 => 0,
             1 => 2,
             _ => 1,
-        });
-        lay_table(arena, attr + offset_of!(C, comb), &[&[30, 31, 32], &[40, 41, 42]]);
+        })];
 
-        // SAFETY: laid out as the C structs the lookups read, and frozen for
-        // the test.
-        let (view, attr) = unsafe { (View::new(arena.root()), &*arena.root().ptr::<Net6Attr>(attr)) };
+        // SAFETY: the table is laid out as the C struct the lookups read,
+        // and frozen for the test.
+        let (view, comb) = unsafe { (View::new(arena.root()), &*arena.root().ptr::<Table>(comb)) };
+        let attr = Net6Ref { hi: lpm(&hi), lo: lpm(&lo), comb };
         let addr = |hi: u8, lo: u8| {
             let mut addr = [0; 16];
             (addr[0], addr[8]) = (hi, lo);
@@ -566,27 +575,18 @@ mod tests {
 
     #[test]
     fn test_net6_unmarked_class_does_not_resolve_absent_combination() {
-        type C = bindings::classify_attr_net6;
         let arena = BlockArena::new();
-        let addr = block(arena, size_of::<Net6Attr>());
-        lay_lpm(arena, addr + offset_of!(C, hi), |_| 7);
-        lay_lpm(arena, addr + offset_of!(C, lo), |_| 0);
+        let comb = block(arena, size_of::<Table>());
         // C may leave stale dimensions after freeing unused combination rows.
-        put(
-            arena,
-            addr + offset_of!(C, comb) + offset_of!(bindings::value_table, v_dim),
-            3u32,
-        );
-        put(
-            arena,
-            addr + offset_of!(C, comb) + offset_of!(bindings::value_table, h_dim),
-            5u32,
-        );
+        put(arena, comb + offset_of!(bindings::value_table, v_dim), 3u32);
+        put(arena, comb + offset_of!(bindings::value_table, h_dim), 5u32);
+        let (hi, lo) = ([leaves(|_| 7)], [leaves(|_| 0)]);
         // SAFETY: the high-half classifier covers all keys. Its unmarked
-        // classes never access the absent low-half or combination storage.
+        // classes never access the absent combination storage.
         let view = unsafe { View::new(arena.root()) };
-        // SAFETY: the initialized mirrored classifier is frozen in the arena.
-        let attr = unsafe { &*arena.root().ptr::<Net6Attr>(addr) };
+        // SAFETY: the initialized mirrored table is frozen in the arena.
+        let comb = unsafe { &*arena.root().ptr::<Table>(comb) };
+        let attr = Net6Ref { hi: lpm(&hi), lo: lpm(&lo), comb };
         assert_eq!(7, attr.class(&view, &[0; 16]));
     }
 }

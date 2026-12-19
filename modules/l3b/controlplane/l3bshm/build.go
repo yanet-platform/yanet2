@@ -108,11 +108,11 @@ func Free(module *layout.CpModule) error {
 
 func destroy(config *layout.ModuleConfig) {
 	context := &config.CpModule.Entity.MemoryContext
-	classify.FreeNet4(&config.ClassifierIp4.DstAttr)
+	classify.FreeNet4(&config.ClassifierIp4.DstAttr, &config.CpModule.Entity)
 	classify.FreePort(&config.ClassifierIp4.ProtoAttr)
 	classify.FreeJoin(&config.ClassifierIp4.RootJoint)
 	classify.FreeDecode(&config.ClassifierIp4.RuleMap)
-	classify.FreeNet6(&config.ClassifierIp6.DstAttr)
+	classify.FreeNet6(&config.ClassifierIp6.DstAttr, &config.CpModule.Entity)
 	classify.FreePort(&config.ClassifierIp6.ProtoAttr)
 	classify.FreeJoin(&config.ClassifierIp6.RootJoint)
 	classify.FreeDecode(&config.ClassifierIp6.RuleMap)
@@ -155,7 +155,7 @@ func buildDestination(config *layout.ModuleConfig, rules []DestinationFilterRule
 			if err != nil {
 				return err
 			}
-			if err := compiled.Commit(&config.ClassifierIp4.DstAttr, context, "ip4:net4_dst"); err != nil {
+			if err := compiled.Commit(&config.ClassifierIp4.DstAttr, context, &config.CpModule.Entity, "ip4:net4_dst"); err != nil {
 				return err
 			}
 			stage = compiled.Stage()
@@ -168,7 +168,7 @@ func buildDestination(config *layout.ModuleConfig, rules []DestinationFilterRule
 					networks[idx].Networks = append(networks[idx].Networks, classify.Net6Network{Addr: network.Network().Addr().As16(), Mask: network.Network().Mask().As16()})
 				}
 			}
-			compiled, err := classify.CompileNet6(networks, &config.ClassifierIp6.DstAttr, context, "ip6:net6_dst")
+			compiled, err := classify.CompileNet6(networks, &config.ClassifierIp6.DstAttr, context, &config.CpModule.Entity, "ip6:net6_dst")
 			if err != nil {
 				return err
 			}

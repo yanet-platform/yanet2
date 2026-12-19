@@ -256,12 +256,16 @@ Rust types that mirror C structures (the SDK's `Lpm`, classifier attributes
 and tables, `Opaque<cp_object>` headers) take the C views another package
 declares, through `-extern PACKAGE:RUST_PATH=GoName,...`. A full type name
 (`yanet_shm::opaque::Opaque<yanet_sys::bindings::cp_object>`) is matched
-before a path without generic arguments (`yanet_sys::common::lpm::Lpm`),
-which stands for every instance. A Rust type takes no Go name from its
-path, so each needs one. The views pin each external view's size to the
-DWARF size at compile time, so a view of another size never builds; Rust
-asserts its mirrors against bindgen on its side. Sizes and body offsets are
-generated for the complete allocations.
+before a path without generic arguments, which stands for every instance.
+The path of a type of no generic arguments (`yanet_sys::classify::Net4Attr`)
+names its one instance, as its full name does. The SDK's `Lpm` keeps its
+pages in a `VSlice`, so each instance takes its own name
+(`yanet_sys::common::lpm::Lpm<4>`): by its path it would take a
+[generic view](#generic-views-of-component-records). A Rust type takes no
+Go name from its path, so each needs one. The views pin each external
+view's size to the DWARF size at compile time, so a view of another size
+never builds; Rust asserts its mirrors against bindgen on its side. Sizes
+and body offsets are generated for the complete allocations.
 
 For an external view of an owned block, use the full DWARF name, for
 example `yanet_shm::rel::owned::ShmBox<[u64]>`. Rust code imports the
@@ -270,7 +274,7 @@ values and slices, whose descriptors have different sizes.
 
 ### Generic views of component records
 
-A component's record, whose direct members include `VSlice<T>` or
+A generic component record, whose direct members include `VSlice<T>` or
 `ShmBox<[T]>` descriptors, takes a generic view when its path is
 external: each instance is `pkg.View[E1, ..]`, one type argument per
 descriptor in member order, the descriptor's element as an ordinary
@@ -293,9 +297,10 @@ the record names. A mirror that moves, drops or resizes a member, or
 names another element, does not build. A full type name keeps a
 non-generic view with a size pin.
 
-A descriptor below the direct members of any record named by its path,
-generic or not, has no type argument to take: generation fails, naming
-the member.
+A descriptor below the direct members of any generic record named by its
+path has no type argument to take: generation fails, naming the member. A
+record of no generic arguments has one instance, so its view is never
+generic, whatever descriptors it holds, and the views pin its size.
 
 ## Out-of-tree example
 

@@ -67,8 +67,8 @@ func destroy(config *layout.AclModuleConfig) {
 
 	core4 := &config.ClassifierCore4
 	classify.FreeDevice(&core4.DevAttr)
-	classify.FreeNet4(&core4.Net4SrcAttr)
-	classify.FreeNet4(&core4.Net4DstAttr)
+	classify.FreeNet4(&core4.Net4SrcAttr, &config.CpModule.Entity)
+	classify.FreeNet4(&core4.Net4DstAttr, &config.CpModule.Entity)
 	classify.FreeLine(&core4.IpprotoAttr)
 	classify.FreeJoin(&core4.NetsJoint)
 	classify.FreeJoin(&core4.MidJoint)
@@ -81,8 +81,8 @@ func destroy(config *layout.AclModuleConfig) {
 
 	core6 := &config.ClassifierCore6
 	classify.FreeDevice(&core6.DevAttr)
-	classify.FreeNet6(&core6.Net6SrcAttr)
-	classify.FreeNet6(&core6.Net6DstAttr)
+	classify.FreeNet6(&core6.Net6SrcAttr, &config.CpModule.Entity)
+	classify.FreeNet6(&core6.Net6DstAttr, &config.CpModule.Entity)
 	classify.FreeLine(&core6.IpprotoAttr)
 	classify.FreeJoin(&core6.NetsJoint)
 	classify.FreeJoin(&core6.MidJoint)
