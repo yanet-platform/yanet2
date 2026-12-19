@@ -70,6 +70,10 @@ func NewConfig(owner *agent.Agent, name string, config Config) (_ *layout.CpModu
 	if err := checkConfig(&config); err != nil {
 		return nil, fmt.Errorf("dscp module %q: %w", name, err)
 	}
+	trees, err := insertPrefixes(&config)
+	if err != nil {
+		return nil, fmt.Errorf("dscp module %q: %w", name, err)
+	}
 
 	context := &owner.Agent.MemoryContext
 	built := (*layout.DscpModuleConfig)(shmalloc.ContextAlloc(context, configSize))
@@ -91,11 +95,14 @@ func NewConfig(owner *agent.Agent, name string, config Config) (_ *layout.CpModu
 		}
 	}()
 
-	if err := initTrees(built); err != nil {
-		return nil, fmt.Errorf("init dscp module %q: %w", name, err)
-	}
-	if err := insertPrefixes(built, &config); err != nil {
+	if err := buildTrees(built, trees); err != nil {
 		return nil, fmt.Errorf("dscp module %q: %w", name, err)
+	}
+	if len(config.SourcePrefixes4) != 0 || len(config.SourcePrefixes6) != 0 {
+		built.HasSourcePrefixes = 1
+	}
+	if len(config.DestinationPrefixes4) != 0 || len(config.DestinationPrefixes6) != 0 {
+		built.HasDestinationPrefixes = 1
 	}
 	built.Dscp = layout.DscpConfig{Flag: config.Flag, Mark: config.Mark}
 	return &built.CpModule, nil
@@ -130,11 +137,37 @@ func checkConfig(config *Config) error {
 	return nil
 }
 
-// initTrees prepares the four empty prefix trees under the module's
-// memory context, in the dataplane's order and names.
-func initTrees(config *layout.DscpModuleConfig) error {
-	context := &config.CpModule.Entity.MemoryContext
-	trees := []struct {
+// insertPrefixes maps the addresses of every prefix to a match in Go
+// memory, in the tree of its direction and family: source before
+// destination and IPv4 before IPv6.
+func insertPrefixes(config *Config) ([4]*lpm.Builder, error) {
+	lists := [4]struct {
+		Name     string
+		Prefixes []netip.Prefix
+	}{
+		{"source", config.SourcePrefixes4},
+		{"source", config.SourcePrefixes6},
+		{"destination", config.DestinationPrefixes4},
+		{"destination", config.DestinationPrefixes6},
+	}
+	var trees [4]*lpm.Builder
+	for idx, list := range lists {
+		trees[idx] = lpm.NewBuilder()
+		for _, prefix := range list.Prefixes {
+			if err := trees[idx].InsertPrefix(prefix, 1); err != nil {
+				return trees, fmt.Errorf("add %s prefix %s: %w", list.Name, prefix, err)
+			}
+		}
+	}
+	return trees, nil
+}
+
+// buildTrees builds the four prefix trees under the module's memory
+// context, in the dataplane's order and names, their pages virtual slices
+// of the module.
+func buildTrees(config *layout.DscpModuleConfig, trees [4]*lpm.Builder) error {
+	entity := &config.CpModule.Entity
+	built := [4]struct {
 		Tree *layout.Lpm
 		Name string
 	}{
@@ -143,35 +176,9 @@ func initTrees(config *layout.DscpModuleConfig) error {
 		{&config.DestinationLpmV4, "destination_lpm_v4"},
 		{&config.DestinationLpmV6, "destination_lpm_v6"},
 	}
-	for _, tree := range trees {
-		if err := lpm.Init(tree.Tree, context, tree.Name); err != nil {
-			return fmt.Errorf("init %s: %w", tree.Name, err)
-		}
-	}
-	return nil
-}
-
-// insertPrefixes maps the addresses of every prefix to a match in the
-// tree of its direction and family, source before destination and IPv4
-// before IPv6, and marks each direction a prefix populates.
-func insertPrefixes(config *layout.DscpModuleConfig, prefixes *Config) error {
-	lists := []struct {
-		Name      string
-		Tree      *layout.Lpm
-		Populated *uint8
-		Prefixes  []netip.Prefix
-	}{
-		{"source", &config.SourceLpmV4, &config.HasSourcePrefixes, prefixes.SourcePrefixes4},
-		{"source", &config.SourceLpmV6, &config.HasSourcePrefixes, prefixes.SourcePrefixes6},
-		{"destination", &config.DestinationLpmV4, &config.HasDestinationPrefixes, prefixes.DestinationPrefixes4},
-		{"destination", &config.DestinationLpmV6, &config.HasDestinationPrefixes, prefixes.DestinationPrefixes6},
-	}
-	for _, list := range lists {
-		for _, prefix := range list.Prefixes {
-			if err := lpm.InsertPrefix(list.Tree, prefix, 1); err != nil {
-				return fmt.Errorf("add %s prefix %s: %w", list.Name, prefix, err)
-			}
-			*list.Populated = 1
+	for idx, tree := range built {
+		if err := trees[idx].Build(tree.Tree, &entity.MemoryContext, entity, tree.Name); err != nil {
+			return err
 		}
 	}
 	return nil

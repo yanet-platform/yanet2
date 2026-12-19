@@ -85,6 +85,7 @@ route_mpls_packet_get_net6_dst_batch(
 static inline void
 route_mpls_classify_ip4(
 	const struct route_mpls_classifier_ip4 *cls,
+	const struct classify_net4_root *dst,
 	const struct packet **packets,
 	uint32_t *results,
 	uint32_t packet_count
@@ -102,7 +103,7 @@ route_mpls_classify_ip4(
 		route_mpls_packet_get_net4_dst_batch(
 			packets + off, addrs4, count
 		);
-		classify_net4_lookup(&cls->dst_attr, addrs4, nets, count);
+		classify_net4_lookup(dst, addrs4, nets, count);
 		classify_resolve(&cls->rule_map, nets, results + off, count);
 	}
 }
@@ -111,6 +112,7 @@ route_mpls_classify_ip4(
 static inline void
 route_mpls_classify_ip6(
 	const struct route_mpls_classifier_ip6 *cls,
+	const struct classify_net6_roots *dst,
 	const struct packet **packets,
 	uint32_t *results,
 	uint32_t packet_count
@@ -128,7 +130,7 @@ route_mpls_classify_ip6(
 		route_mpls_packet_get_net6_dst_batch(
 			packets + off, addrs6[0], count
 		);
-		classify_net6_lookup(&cls->dst_attr, addrs6[0], nets, count);
+		classify_net6_lookup(dst, addrs6[0], nets, count);
 		classify_resolve(&cls->rule_map, nets, results + off, count);
 	}
 }

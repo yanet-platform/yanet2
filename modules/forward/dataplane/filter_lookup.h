@@ -128,6 +128,7 @@ fwd_packet_net6_dst(const void *keys, uint32_t idx) {
 static inline void
 fwd_classify_net4(
 	const struct fwd_classifier_net4 *cls,
+	const struct forward_prepared *prepared,
 	const struct packet **packets,
 	uint32_t *classes,
 	uint32_t packet_count
@@ -136,10 +137,10 @@ fwd_classify_net4(
 	uint32_t dst[FORWARD_HANDLE_MAX_BATCH];
 
 	classify_net4_lookup_by(
-		&cls->src_attr, fwd_packet_net4_src, packets, src, packet_count
+		&prepared->src4, fwd_packet_net4_src, packets, src, packet_count
 	);
 	classify_net4_lookup_by(
-		&cls->dst_attr, fwd_packet_net4_dst, packets, dst, packet_count
+		&prepared->dst4, fwd_packet_net4_dst, packets, dst, packet_count
 	);
 
 	classify_joint_lookup(&cls->joint, src, dst, classes, packet_count);
@@ -148,6 +149,7 @@ fwd_classify_net4(
 static inline void
 fwd_classify_net6(
 	const struct fwd_classifier_net6 *cls,
+	const struct forward_prepared *prepared,
 	const struct packet **packets,
 	uint32_t *classes,
 	uint32_t packet_count
@@ -156,10 +158,10 @@ fwd_classify_net6(
 	uint32_t dst[FORWARD_HANDLE_MAX_BATCH];
 
 	classify_net6_lookup_by(
-		&cls->src_attr, fwd_packet_net6_src, packets, src, packet_count
+		&prepared->src6, fwd_packet_net6_src, packets, src, packet_count
 	);
 	classify_net6_lookup_by(
-		&cls->dst_attr, fwd_packet_net6_dst, packets, dst, packet_count
+		&prepared->dst6, fwd_packet_net6_dst, packets, dst, packet_count
 	);
 
 	classify_joint_lookup(&cls->joint, src, dst, classes, packet_count);

@@ -277,7 +277,7 @@ func buildIP4(config *layout.RouteMplsModuleConfig, rules []Rule) error {
 	if err != nil {
 		return err
 	}
-	if err := dst.Commit(&classifier.DstAttr, context, "ip4:net4_dst"); err != nil {
+	if err := dst.Commit(&classifier.DstAttr, context, &config.CpModule.Entity, "ip4:net4_dst"); err != nil {
 		return err
 	}
 	return dst.Stage().Decode(members, &classifier.RuleMap, context, "ip4:rules")
@@ -301,7 +301,7 @@ func buildIP6(config *layout.RouteMplsModuleConfig, rules []Rule) error {
 		}
 		net6s[idx] = classify.Net6Rule{Networks: networks, Absent: !members[idx]}
 	}
-	dst, err := classify.CompileNet6(net6s, &classifier.DstAttr, context, "ip6:net6_dst")
+	dst, err := classify.CompileNet6(net6s, &classifier.DstAttr, context, &config.CpModule.Entity, "ip6:net6_dst")
 	if err != nil {
 		return err
 	}

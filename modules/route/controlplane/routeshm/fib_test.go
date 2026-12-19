@@ -229,7 +229,7 @@ func Test_NewFIB_WritesRoutesAndListsInEntryOrder(t *testing.T) {
 }
 
 // Test_NewFIB_HoldsNothingWithoutEntries verifies that an empty table
-// holds its two trees and no array.
+// holds its two trees of a root page each and no array.
 func Test_NewFIB_HoldsNothingWithoutEntries(t *testing.T) {
 	fib := &newTable(t, newOwner(4*datasize.MB)).Fib
 
@@ -239,8 +239,8 @@ func Test_NewFIB_HoldsNothingWithoutEntries(t *testing.T) {
 	require.True(t, fib.RouteLists.IsNil())
 	require.Zero(t, fib.RouteIndexCount)
 	require.True(t, fib.RouteIndexes.IsNil())
-	require.EqualValues(t, 1, fib.LpmV4.PageCount)
-	require.EqualValues(t, 1, fib.LpmV6.PageCount)
+	require.EqualValues(t, 1, fib.LpmV4.Pages.ElemLen)
+	require.EqualValues(t, 1, fib.LpmV6.Pages.ElemLen)
 }
 
 // contextNames returns the sorted names of a memory context's children.
@@ -279,10 +279,10 @@ func exhaustingEntries() []routeshm.Entry {
 // failing at any of its allocations fails as exhausted and leaves no
 // trace.
 //
-// The steps run through the object's block, both trees' directories and
-// chunks, the link counters, the growths of the three arrays and the
-// pages the inserts split. The agent gets back every byte, its memory
-// contexts unlinked and its hold returned.
+// The steps run through the object's block, the link counters, the
+// growths of the three arrays and both trees' pages and extent tables.
+// The agent gets back every byte, its memory contexts unlinked and its
+// hold returned.
 func Test_NewFIB_ExhaustedAgentFreesEverything(t *testing.T) {
 	owner := newOwner(4 * datasize.MB)
 	entries := exhaustingEntries()
@@ -298,27 +298,25 @@ func Test_NewFIB_ExhaustedAgentFreesEverything(t *testing.T) {
 	})
 }
 
-// lpmChunkPages is the count of pages a tree allocates together
-// (LPM_CHUNK_SIZE).
-const lpmChunkPages = 16
-
 // Test_NewFIB_ExhaustedTreeFreesEverything verifies that a table build
 // whose first tree, or whose second tree after the first, cannot get its
-// page chunk fails as exhausted and gives back every byte, the first
-// tree's freed once.
+// pages or their extent table fails as exhausted and gives back every
+// byte, the first tree's freed once.
 //
-// The agent keeps blocks for the object and the trees' requests before
-// the failing chunk only.
+// An empty table's trees hold a root page each. The agent keeps blocks
+// for the object and the trees' requests before the failing one only.
 func Test_NewFIB_ExhaustedTreeFreesEverything(t *testing.T) {
 	object := unsafe.Sizeof(layout.RouteFibObject{})
-	directory := unsafe.Sizeof(shm.Ptr[layout.LpmPage]{})
-	chunk := lpmChunkPages * unsafe.Sizeof(layout.LpmPage{})
+	page := unsafe.Sizeof(layout.LpmPage{})
+	extent := unsafe.Sizeof(layout.ShmVmapExtent{})
 	cases := []struct {
 		name string
 		kept []uintptr
 	}{
-		{name: "first tree's chunk", kept: []uintptr{object, directory}},
-		{name: "second tree's chunk", kept: []uintptr{object, directory, chunk, directory}},
+		{name: "first tree's pages", kept: []uintptr{object}},
+		{name: "first tree's extent table", kept: []uintptr{object, page}},
+		{name: "second tree's pages", kept: []uintptr{object, page, extent}},
+		{name: "second tree's extent table", kept: []uintptr{object, page, extent, page}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -384,6 +382,51 @@ func Test_FreeFIB_RefusedWhilePublishedThenFreed(t *testing.T) {
 	require.ErrorIs(t, routeshm.FreeFIB(object), cpconfig.ErrStillReferenced)
 
 	require.NoError(t, cpconfig.DeleteObject(instance, "route_fib", "route0", dataplane.deliver()))
+	require.NoError(t, routeshm.FreeFIB(object))
+	require.Equal(t, free, shmalloc.FreeSize(&dataplane.owner.Agent.BlockAllocator), "the agent's free bytes")
+}
+
+// Test_FreeFIB_SplitTreesGiveBackEveryByte verifies that a published
+// table whose trees split into several extents reads back the entries it
+// was built of, and that its free after its delete gives the agent back
+// every byte.
+//
+// The dataplane maps slices at 4 KiB, so trees of some 40 pages split.
+// Each prefix takes a page of its own below a distinct parent.
+func Test_FreeFIB_SplitTreesGiveBackEveryByte(t *testing.T) {
+	dataplane := newRouteDataplane(t)
+	instance := dataplane.Instance()
+	free := shmalloc.FreeSize(&dataplane.owner.Agent.BlockAllocator)
+	var entries []routeshm.Entry
+	var want []routeshm.FIBEntry
+	for idx := range 40 {
+		entries = append(entries, prefixEntry(fmt.Sprintf("10.%d.0.0/25", idx), hop(1, "port0", "")))
+		from, to := fmt.Sprintf("10.%d.0.0", idx), fmt.Sprintf("10.%d.0.127", idx)
+		want = append(want, fibEntry(routeshm.AddressFamilyIPv4, from, to, fibHop(1, "port0", "")))
+	}
+	for idx := range 40 {
+		entries = append(entries, prefixEntry(fmt.Sprintf("2001:db8:%x::/56", idx), hop(1, "port0", "")))
+		from := fmt.Sprintf("2001:db8:%x::", idx)
+		to := fmt.Sprintf("2001:db8:%x:ff:ffff:ffff:ffff:ffff", idx)
+		want = append(want, fibEntry(routeshm.AddressFamilyIPv6, from, to, fibHop(1, "port0", "")))
+	}
+	module, table, err := routeshm.NewModule(dataplane.owner, "route0", []string{"port0"})
+	require.NoError(t, err)
+	object, err := routeshm.NewFIB(dataplane.owner, "route0", table, slices.Values(entries))
+	require.NoError(t, err)
+	fib := &fibObjectOf(object).Fib
+	require.Greater(t, fib.LpmV4.Pages.ExtentCount, uint64(1), "IPv4 tree extents")
+	require.Greater(t, fib.LpmV6.Pages.ExtentCount, uint64(1), "IPv6 tree extents")
+	require.NoError(t, cpconfig.UpdateObjects(instance, []*layout.CpObject{object}, dataplane.deliver()))
+	require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{module}, dataplane.deliver()))
+
+	read, err := routeshm.Entries(instance, "route0")
+	require.NoError(t, err)
+	require.Equal(t, want, read)
+
+	require.NoError(t, cpconfig.DeleteModule(instance, "route", "route0", dataplane.deliver()))
+	require.NoError(t, cpconfig.DeleteObject(instance, "route_fib", "route0", dataplane.deliver()))
+	require.NoError(t, routeshm.FreeModule(module))
 	require.NoError(t, routeshm.FreeFIB(object))
 	require.Equal(t, free, shmalloc.FreeSize(&dataplane.owner.Agent.BlockAllocator), "the agent's free bytes")
 }

@@ -4,6 +4,7 @@
 
 #include <string.h>
 
+#include "lib/dataplane/config/vmap_lpm.h"
 #include "lib/dataplane/module/module.h"
 #include "lib/dataplane/module/packet_front.h"
 #include "lib/dataplane/packet/data.h"
@@ -18,8 +19,15 @@ struct decap_module {
 	struct module module;
 };
 
+// The roots of the module's trees a worker's lookups walk from, resolved
+// once per generation into the context's private buffer.
+struct decap_prepared {
+	const struct lpm_page *prefixes4;
+	const struct lpm_page *prefixes6;
+};
+
 static int
-decap_handle_v4(const struct lpm *lpm, struct packet *packet) {
+decap_handle_v4(const struct lpm_page *root, struct packet *packet) {
 	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
 
 	struct rte_ipv4_hdr *ipv4_hdr = rte_pktmbuf_mtod_offset(
@@ -29,7 +37,7 @@ decap_handle_v4(const struct lpm *lpm, struct packet *packet) {
 		return -1; // Fragmented packet
 	}
 
-	if (lpm_lookup(lpm, 4, (uint8_t *)&ipv4_hdr->dst_addr) !=
+	if (lpm4_lookup(root, (uint8_t *)&ipv4_hdr->dst_addr) !=
 	    LPM_VALUE_INVALID) {
 		return packet_decap(packet);
 	}
@@ -38,7 +46,7 @@ decap_handle_v4(const struct lpm *lpm, struct packet *packet) {
 }
 
 static int
-decap_handle_v6(const struct lpm *lpm, struct packet *packet) {
+decap_handle_v6(const struct lpm_page *root, struct packet *packet) {
 	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
 
 	struct rte_ipv6_hdr *ipv6_hdr = rte_pktmbuf_mtod_offset(
@@ -48,7 +56,7 @@ decap_handle_v6(const struct lpm *lpm, struct packet *packet) {
 		return -1; // Fragmented packet
 	}
 
-	if (lpm_lookup(lpm, 16, (uint8_t *)&ipv6_hdr->dst_addr) !=
+	if (lpm_lookup(root, 16, (uint8_t *)&ipv6_hdr->dst_addr) !=
 	    LPM_VALUE_INVALID) {
 		packet->flow_label =
 			rte_be_to_cpu_32(ipv6_hdr->vtc_flow) & 0x000FFFFF;
@@ -65,25 +73,18 @@ decap_handle_packets(
 	struct packet_front *packet_front
 ) {
 	(void)dp_worker;
-	struct decap_module_config *decap_config = container_of(
-		module_ectx->abs_cp_module,
-		struct decap_module_config,
-		cp_module
-	);
+	const struct decap_prepared *roots =
+		(const struct decap_prepared *)module_ectx->abs_module_prepared;
 
 	struct packet *packet;
 	while ((packet = packet_list_pop(&packet_front->input)) != NULL) {
 		int result = 0;
 		if (packet->network_header.type ==
 		    rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4)) {
-			result = decap_handle_v4(
-				&decap_config->prefixes4, packet
-			);
+			result = decap_handle_v4(roots->prefixes4, packet);
 		} else if (packet->network_header.type ==
 			   rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6)) {
-			result = decap_handle_v6(
-				&decap_config->prefixes6, packet
-			);
+			result = decap_handle_v6(roots->prefixes6, packet);
 		}
 		if (result) {
 			packet_front_drop(packet_front, packet);
@@ -91,6 +92,28 @@ decap_handle_packets(
 			packet_front_output(packet_front, packet);
 		}
 	}
+}
+
+// Resolves the roots of the module's trees into the context's private
+// buffer, or refuses the generation with the errno of the first tree that
+// does not resolve.
+static int
+decap_module_commit_ectx(
+	struct module_ectx *module_ectx, struct cp_module *cp_module
+) {
+	struct decap_module_config *config =
+		container_of(cp_module, struct decap_module_config, cp_module);
+	struct decap_prepared *roots =
+		(struct decap_prepared *)module_ectx->abs_module_prepared;
+	int rc = lpm_resolve(
+		&cp_module->entity, &config->prefixes4, &roots->prefixes4
+	);
+	if (rc != 0) {
+		return rc;
+	}
+	return lpm_resolve(
+		&cp_module->entity, &config->prefixes6, &roots->prefixes6
+	);
 }
 
 static void
@@ -118,6 +141,8 @@ new_module_decap() {
 	);
 	module->module.handler = decap_handle_packets;
 	module->module.commit_handler = decap_module_commit;
+	module->module.commit_ectx_handler = decap_module_commit_ectx;
+	module->module.prepared_size = sizeof(struct decap_prepared);
 
 	return &module->module;
 }

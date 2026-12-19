@@ -320,14 +320,14 @@ func buildIP4(config *layout.MirrorModuleConfig, set *ruleset) error {
 	if err != nil {
 		return err
 	}
-	if err := src.Commit(&classifier.Net4SrcAttr, context, "ip4:net4_src"); err != nil {
+	if err := src.Commit(&classifier.Net4SrcAttr, context, &config.CpModule.Entity, "ip4:net4_src"); err != nil {
 		return err
 	}
 	dst, err := classify.CompileNet4(set.Net4s(set.Has4, func(item *rule) []netip.Prefix { return item.Dst4 }))
 	if err != nil {
 		return err
 	}
-	if err := dst.Commit(&classifier.Net4DstAttr, context, "ip4:net4_dst"); err != nil {
+	if err := dst.Commit(&classifier.Net4DstAttr, context, &config.CpModule.Entity, "ip4:net4_dst"); err != nil {
 		return err
 	}
 	nets, err := src.Stage().Join(dst.Stage(), &classifier.NetsJoint, context, "ip4:nets_joint")
@@ -354,14 +354,14 @@ func buildIP6(config *layout.MirrorModuleConfig, set *ruleset) error {
 	}
 	src, err := classify.CompileNet6(
 		set.Net6s(set.Has6, func(item *rule) []classify.Net6Network { return item.Src6 }),
-		&classifier.Net6SrcAttr, context, "ip6:net6_src",
+		&classifier.Net6SrcAttr, context, &config.CpModule.Entity, "ip6:net6_src",
 	)
 	if err != nil {
 		return err
 	}
 	dst, err := classify.CompileNet6(
 		set.Net6s(set.Has6, func(item *rule) []classify.Net6Network { return item.Dst6 }),
-		&classifier.Net6DstAttr, context, "ip6:net6_dst",
+		&classifier.Net6DstAttr, context, &config.CpModule.Entity, "ip6:net6_dst",
 	)
 	if err != nil {
 		return err

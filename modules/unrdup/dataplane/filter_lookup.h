@@ -97,7 +97,9 @@ unrdup_lookup_port_src(
 // Resolves the endpoint serving the IPv4 source and port of a packet.
 static inline uint32_t
 unrdup_classify_ip4(
-	const struct unrdup_classifier_ip4 *cls, const struct packet *packet
+	const struct unrdup_classifier_ip4 *cls,
+	const struct classify_net4_root *src,
+	const struct packet *packet
 ) {
 	const struct packet *packets[1] = {packet};
 	uint32_t nets[1];
@@ -105,7 +107,7 @@ unrdup_classify_ip4(
 	uint32_t result[1];
 
 	nets[0] = classify_net4_lookup_addr(
-		&cls->src_attr,
+		src,
 		unrdup_packet_header_bytes(
 			packet,
 			offsetof(struct rte_ipv4_hdr, src_addr),
@@ -124,7 +126,9 @@ unrdup_classify_ip4(
 // Resolves the endpoint serving the IPv6 source and port of a packet.
 static inline uint32_t
 unrdup_classify_ip6(
-	const struct unrdup_classifier_ip6 *cls, const struct packet *packet
+	const struct unrdup_classifier_ip6 *cls,
+	const struct classify_net6_roots *src,
+	const struct packet *packet
 ) {
 	const struct packet *packets[1] = {packet};
 	uint32_t nets[1];
@@ -132,7 +136,7 @@ unrdup_classify_ip6(
 	uint32_t result[1];
 
 	nets[0] = classify_net6_lookup_addr(
-		&cls->src_attr,
+		src,
 		unrdup_packet_header_bytes(
 			packet,
 			offsetof(struct rte_ipv6_hdr, src_addr),

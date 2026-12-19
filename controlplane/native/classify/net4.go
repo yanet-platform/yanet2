@@ -266,24 +266,24 @@ func cutIntervals[K uint32 | uint64](count int, bounds func(idx int) (K, K)) int
 
 // Commit writes the attribute into shared memory: a prefix tree of every
 // address's class, its memory context a child of context titled for the
+// attribute and its pages a virtual slice of the entity that owns the
 // attribute.
 //
 // A failure frees the tree and leaves the attribute zeroed.
-func (m *Net4) Commit(attr *layout.ClassifyAttrNet4, context *layout.MemoryContext, name string) error {
-	if err := insertStretches(&attr.Lpm, context, leafName(name, "lpm"), m.starts, m.values); err != nil {
-		FreeNet4(attr)
+func (m *Net4) Commit(attr *layout.ClassifyAttrNet4, context *layout.MemoryContext, entity *layout.CpEntity, name string) error {
+	if err := buildStretches(&attr.Lpm, context, entity, leafName(name, "lpm"), m.starts, m.values); err != nil {
+		FreeNet4(attr, entity)
 		return err
 	}
 	return nil
 }
 
-// insertStretches builds a prefix tree in a child memory context of the
-// parent named name, mapping the keys from every start up to the next to
-// that start's value; a key is the big-endian bytes of a K.
-func insertStretches[K uint32 | uint64](tree *layout.Lpm, parent *layout.MemoryContext, name string, starts []K, values []uint32) error {
-	if err := lpm.Init(tree, parent, name); err != nil {
-		return err
-	}
+// buildStretches builds a prefix tree in a child memory context of the
+// parent named name, its pages a virtual slice of the entity, mapping the
+// keys from every start up to the next to that start's value. A key is
+// the big-endian bytes of a K.
+func buildStretches[K uint32 | uint64](tree *layout.Lpm, parent *layout.MemoryContext, entity *layout.CpEntity, name string, starts []K, values []uint32) error {
+	builder := lpm.NewBuilder()
 	size := int(unsafe.Sizeof(K(0)))
 	var from, to [8]byte
 	for idx, start := range starts {
@@ -294,16 +294,16 @@ func insertStretches[K uint32 | uint64](tree *layout.Lpm, parent *layout.MemoryC
 		// The key's bytes lead the buffers.
 		binary.BigEndian.PutUint64(from[:], uint64(start)<<(64-8*size))
 		binary.BigEndian.PutUint64(to[:], uint64(end)<<(64-8*size))
-		if err := lpm.Insert(tree, from[:size], to[:size], values[idx]); err != nil {
+		if err := builder.Insert(from[:size], to[:size], values[idx]); err != nil {
 			return err
 		}
 	}
-	return nil
+	return builder.Build(tree, parent, entity, name)
 }
 
 // FreeNet4 releases what a commit wrote into an IPv4 network attribute
-// and zeroes it. It is safe on a zeroed attribute.
-func FreeNet4(attr *layout.ClassifyAttrNet4) {
-	lpm.Free(&attr.Lpm)
+// of the entity and zeroes it. It is safe on a zeroed attribute.
+func FreeNet4(attr *layout.ClassifyAttrNet4, entity *layout.CpEntity) {
+	lpm.Free(&attr.Lpm, entity)
 	*attr = layout.ClassifyAttrNet4{}
 }

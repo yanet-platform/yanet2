@@ -31,7 +31,7 @@ var recordingProbe = nativetest.PrepareProbe{PreparedSize: prepareBufferSize, Re
 // "owner" published the chain of blackholes hook-a and hook-b and decap
 // no-buffer behind the device port0.
 //
-// Decap keeps its own declaration, no buffer and no hook. The modules,
+// Decap is probed to declare nothing, no buffer and no hook. The modules,
 // the function func0, the pipeline pipe0 and the device go in that order,
 // so only the device's publication runs the hook.
 func newPrepareFixture(t *testing.T, workers int) *publishedFixture {
@@ -43,6 +43,7 @@ func newPrepareFixture(t *testing.T, workers int) *publishedFixture {
 		DeviceTypes: []string{"plain"},
 	})
 	require.NoError(t, memory.ProbePrepare("blackhole", recordingProbe))
+	require.NoError(t, memory.ProbePrepare("decap", nativetest.PrepareProbe{}))
 	noBuffer, err := decapshm.NewConfig(memory.owner, "no-buffer", nil)
 	require.NoError(t, err)
 	require.NoError(t, updateModules(t, memory, newBlackhole(t, memory, "hook-a"), newBlackhole(t, memory, "hook-b"), noBuffer))

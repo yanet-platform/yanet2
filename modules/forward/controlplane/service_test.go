@@ -446,7 +446,7 @@ func newNativeService(t *testing.T, agentMemory datasize.ByteSize) *forward.Forw
 // invalid argument, exhausted agent memory exhausted resources, and none of
 // them publishes the configuration.
 func Test_ForwardService_UpdateConfig_ReportsRefusalStatuses(t *testing.T) {
-	counted := make([]*forwardpb.Rule, 4096)
+	counted := make([]*forwardpb.Rule, 8192)
 	for idx := range counted {
 		counted[idx] = &forwardpb.Rule{Action: &forwardpb.Action{Target: "port0", Counter: fmt.Sprintf("counter-%d", idx)}}
 	}

@@ -8,6 +8,7 @@
 #include "common/container_of.h"
 #include "common/strutils.h"
 #include "lib/controlplane/config/econtext.h"
+#include "lib/dataplane/config/vmap_lpm.h"
 #include "lib/dataplane/module/module.h"
 #include "lib/dataplane/module/packet_front.h"
 #include "lib/dataplane/object/object.h"
@@ -18,6 +19,13 @@
 #include "dataplane.h"
 #include "filter_lookup.h"
 #include "process.h"
+
+// The roots of the destination trees a worker's lookups walk from, resolved
+// once per generation into the context's private buffer.
+struct l3b_prepared {
+	struct classify_net4_root dst4;
+	struct classify_net6_roots dst6;
+};
 
 // Only TCP, UDP and complete Echo requests enter classification.
 //
@@ -90,8 +98,12 @@ l3b_handle_packets(
 	//
 	// With no destination rules, TCP/UDP traffic remains unmatched.
 	if (config->destination_filter_rule_count > 0) {
+		const struct l3b_prepared *prepared =
+			(const struct l3b_prepared *)
+				module_ectx->abs_module_prepared;
 		l3b_classify_destination_ip4(
 			&config->classifier_ip4,
+			&prepared->dst4,
 			(const struct packet **)ip4_packets,
 			ip4_result,
 			ip4_idx
@@ -99,6 +111,7 @@ l3b_handle_packets(
 
 		l3b_classify_destination_ip6(
 			&config->classifier_ip6,
+			&prepared->dst6,
 			(const struct packet **)ip6_packets,
 			ip6_result,
 			ip6_idx
@@ -168,9 +181,10 @@ l3b_handle_packets(
 				ADDR_OF(&config->rule_link_counter_ids);
 			uint64_t link_idx = rule_object_links[rule_index];
 
+			const struct l3b_virtual_service_prepared *roots = NULL;
 			struct virtual_service *virtual_service =
 				l3b_module_ectx_virtual_service(
-					module_ectx, link_idx
+					module_ectx, link_idx, &roots
 				);
 			if (virtual_service == NULL) {
 				packet_front_drop(packet_front, packet);
@@ -199,6 +213,7 @@ l3b_handle_packets(
 			int result = l3b_virtual_service_process(
 				dp_worker,
 				virtual_service,
+				roots,
 				packet,
 				link_packets,
 				service_counters
@@ -214,8 +229,35 @@ l3b_handle_packets(
 	}
 }
 
-// Deliverance-time commit hook; l3b keeps no per-generation derived state,
-// so the handler is empty — registering it keeps the slot defined.
+// Resolves the roots of the destination trees into the context's private
+// buffer, or refuses the generation with the errno of the first tree that
+// does not resolve. Classifiers no rule was installed in stay zeroed and
+// resolve to no roots.
+static int
+l3b_module_commit_ectx(
+	struct module_ectx *module_ectx, struct cp_module *cp_module
+) {
+	struct module_config *config =
+		container_of(cp_module, struct module_config, cp_module);
+	struct l3b_prepared *prepared = module_ectx->abs_module_prepared;
+	int rc = classify_net4_resolve(
+		&cp_module->entity,
+		&config->classifier_ip4.dst_attr,
+		&prepared->dst4
+	);
+	if (rc != 0) {
+		return rc;
+	}
+	return classify_net6_resolve(
+		&cp_module->entity,
+		&config->classifier_ip6.dst_attr,
+		&prepared->dst6
+	);
+}
+
+// Deliverance-time commit hook. The module keeps no per-generation state
+// in it, so the handler is empty, and registering it keeps the slot
+// defined.
 static void
 l3b_module_commit(struct dp_config *dp_config, struct cp_module *cp_module) {
 	(void)dp_config;
@@ -238,6 +280,8 @@ new_module_l3b() {
 	snprintf(module->name, sizeof(module->name), "%s", "l3b");
 	module->handler = l3b_handle_packets;
 	module->commit_handler = l3b_module_commit;
+	module->commit_ectx_handler = l3b_module_commit_ectx;
+	module->prepared_size = sizeof(struct l3b_prepared);
 
 	return module;
 }
@@ -251,9 +295,44 @@ l3b_object(const char *name) {
 	return object;
 }
 
+// Resolves the roots of a virtual service's source trees into the object's
+// per-context buffer, or refuses the generation with the errno of the first
+// tree that does not resolve. A service without source rules keeps zeroed
+// classifiers, which resolve to no roots.
+static int
+l3b_virtual_service_commit_ectx(
+	struct object_ectx *object_ectx, struct cp_object *cp_object
+) {
+	struct l3b_virtual_service_object *object = container_of(
+		cp_object, struct l3b_virtual_service_object, cp_object
+	);
+	const struct virtual_service *service = &object->virtual_service;
+	struct l3b_virtual_service_prepared *roots =
+		object_ectx->abs_object_prepared;
+	int rc = classify_net4_resolve(
+		&cp_object->entity,
+		&service->classifier_ip4.src_attr,
+		&roots->src4
+	);
+	if (rc != 0) {
+		return rc;
+	}
+	return classify_net6_resolve(
+		&cp_object->entity,
+		&service->classifier_ip6.src_attr,
+		&roots->src6
+	);
+}
+
 struct object *
 new_object_l3b_virtual_service(void) {
-	return l3b_object(L3B_VIRTUAL_SERVICE_OBJECT_TYPE);
+	struct object *object = l3b_object(L3B_VIRTUAL_SERVICE_OBJECT_TYPE);
+	if (object != NULL) {
+		object->commit_ectx_handler = l3b_virtual_service_commit_ectx;
+		object->prepared_size =
+			sizeof(struct l3b_virtual_service_prepared);
+	}
+	return object;
 }
 
 struct object *

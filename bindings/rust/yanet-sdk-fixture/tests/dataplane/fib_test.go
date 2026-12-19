@@ -41,8 +41,8 @@ func prefix6(prefix string, value uint32) sdkfixture.Range6 {
 // and twelve IPv6 /64 prefixes under a /32.
 //
 // The ranges are in insertion order, the broad before the narrow, as the later
-// insert wins on an overlap. The twelve /64 prefixes are enough for the IPv6
-// table to need more pages than its first chunk holds.
+// insert wins on an overlap. Each of the twelve /64 prefixes takes pages of
+// its own below the /32, so the IPv6 lookups walk pages far from the root.
 func fibInput() sdkfixture.Fib {
 	v6 := []sdkfixture.Range6{prefix6("2001:db8::/32", 0)}
 	for subnet := 1; subnet <= 12; subnet++ {
@@ -302,10 +302,10 @@ func Test_Fib_UnroutedDestination_IsDropped(t *testing.T) {
 	}
 }
 
-// Test_Fib_IPv6Subnets_BeyondTheFirstPageChunk_RouteToTheirList verifies that
-// every one of twelve /64 prefixes, enough for the table to grow past its first
-// chunk of pages, selects its own list under the /32 that holds them.
-func Test_Fib_IPv6Subnets_BeyondTheFirstPageChunk_RouteToTheirList(t *testing.T) {
+// Test_Fib_IPv6Subnets_OnPagesOfTheirOwn_RouteToTheirList verifies that every
+// one of twelve /64 prefixes, each on pages of its own below the /32 that holds
+// them, selects its own list under it.
+func Test_Fib_IPv6Subnets_OnPagesOfTheirOwn_RouteToTheirList(t *testing.T) {
 	bed := newFibBed(t)
 
 	for subnet := 1; subnet <= 12; subnet++ {
@@ -500,8 +500,8 @@ func Test_Fib_Build_NoRoomForBlocksOrHeader_ReturnsMemoryToBaseline(t *testing.T
 // capacity.
 //
 // A buddy allocator fails monotonically with its capacity, so a sweep up in
-// steps well below a page chunk crosses each failure point in turn: the first
-// table, its growth, and the second table after the first was written.
+// steps smaller than a table's pages crosses each failure point in turn: the
+// first table, then the second table after the first was written.
 func Test_Fib_Build_CMemoryRunsOut_ReturnsMemoryToBaseline(t *testing.T) {
 	bed := newBed(t, func(config *nativetest.Config) {
 		config.CPMemory = uint64(256 * datasize.MB)

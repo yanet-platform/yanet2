@@ -99,7 +99,13 @@
 // 70: a Rust SDK record stores a borrowed slice as a struct shm_vmap_desc,
 // where it kept a pointer and a length or a chunk table, and a Rust plugin
 // resolves one of several extents through dp_vmap_resolve.
-#define YANET_MODULE_ABI_VERSION 70
+// 71: struct lpm keeps its 1 KiB pages of 4-byte slots in a struct
+// shm_vmap_desc, linked by page index, where it kept a chunk directory of
+// 2 KiB pages of 8-byte self-relative slots, and its values shrank to 31
+// bits. Every prefix lookup takes the tree's root, which the module or
+// object resolves at commit through a commit handler and keeps in its
+// prepared state.
+#define YANET_MODULE_ABI_VERSION 71
 
 // Symbol name a module .so exports carrying its compiled-against
 // YANET_MODULE_ABI_VERSION, as a uint32_t global.
