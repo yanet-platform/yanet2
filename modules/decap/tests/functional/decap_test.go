@@ -35,14 +35,14 @@ const (
 )
 
 // setupDecapHarness attaches a native agent with the default redirect limit.
-func setupDecapHarness(t *testing.T) (*nativetest.Dataplane, *agent.Agent, decap.Backend) {
+func setupDecapHarness(t testing.TB) (*nativetest.Dataplane, *agent.Agent, decap.Backend) {
 	t.Helper()
 	return setupDecapHarnessWithLimit(t, 0)
 }
 
 // setupDecapHarnessWithLimit starts a single worker with the requested limit.
 func setupDecapHarnessWithLimit(
-	t *testing.T,
+	t testing.TB,
 	packetRecircLimit uint16,
 ) (*nativetest.Dataplane, *agent.Agent, decap.Backend) {
 	t.Helper()
@@ -63,7 +63,7 @@ func setupDecapHarnessWithLimit(
 }
 
 // newBackend publishes decap configurations and delivers them to the worker.
-func newBackend(t *testing.T, harness *nativetest.Dataplane, owner *agent.Agent) decap.Backend {
+func newBackend(t testing.TB, harness *nativetest.Dataplane, owner *agent.Agent) decap.Backend {
 	t.Helper()
 	return decap.NewBackend(owner, cpconfig.WithDelivery(harness.Deliver))
 }
@@ -75,7 +75,7 @@ func newForwardBackend(t testing.TB, harness *nativetest.Dataplane, owner *agent
 }
 
 // updatePlainDevice publishes the single port's input and output pipelines.
-func updatePlainDevice(t *testing.T, harness *nativetest.Dataplane, owner *agent.Agent, config cpconfig.DeviceConfig) {
+func updatePlainDevice(t testing.TB, harness *nativetest.Dataplane, owner *agent.Agent, config cpconfig.DeviceConfig) {
 	t.Helper()
 	device, err := cpconfig.NewPlainDevice(owner, config)
 	require.NoError(t, err)
@@ -110,7 +110,7 @@ func deviceCounterValues(t *testing.T, harness *nativetest.Dataplane) map[string
 }
 
 // wireDecapPipeline connects the published decap configuration to the output sink.
-func wireDecapPipeline(t *testing.T, harness *nativetest.Dataplane, owner *agent.Agent, configName string) {
+func wireDecapPipeline(t testing.TB, harness *nativetest.Dataplane, owner *agent.Agent, configName string) {
 	t.Helper()
 
 	sinkName := configName + "-sink"
@@ -187,7 +187,7 @@ func prefixSets(prefixes []netip.Prefix) decap.PrefixSets {
 
 // applyDecapConfig publishes the prefixes and connects their packet path.
 func applyDecapConfig(
-	t *testing.T,
+	t testing.TB,
 	harness *nativetest.Dataplane,
 	backend decap.Backend,
 	owner *agent.Agent,

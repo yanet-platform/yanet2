@@ -470,8 +470,8 @@ mod tests {
         lay_line(arena, tree, &[10, 11, 12, 13, 14, Rule::NONE.0]);
         point(arena, tree + offset_of!(Tree, input), join);
 
-        // SAFETY: laid out as C lays it out and the control plane links it,
-        // and frozen for the test.
+        // SAFETY: laid out and linked as the control plane builds it, and
+        // frozen for the test.
         let (view, tree) = unsafe { (View::new(arena.root()), &*arena.root().ptr::<Tree>(tree)) };
         let expected = keys().map(|(left, right)| match left % 3 * 2 + right % 2 {
             5 => Rule::NONE,
@@ -504,8 +504,8 @@ mod tests {
         point(arena, tree + offset_of!(Tree, left), left);
         point(arena, tree + offset_of!(Tree, right), right);
 
-        // SAFETY: laid out as C lays it out and the control plane links it,
-        // and frozen for the test.
+        // SAFETY: laid out and linked as the control plane builds it, and
+        // frozen for the test.
         let (view, tree) = unsafe { (View::new(arena.root()), &*arena.root().ptr::<Tree>(tree)) };
         let rows = [[Rule(5), Rule::NONE], [Rule(2), Rule(4)]];
         let expected = keys().map(|(left, right)| rows[[1, 0, 1][usize::from(left % 3)]][usize::from(right % 2)]);

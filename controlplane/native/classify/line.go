@@ -15,8 +15,7 @@ type LineRange struct {
 	To   uint32
 }
 
-// foldLineRange folds an interval into a list's hash, as the line
-// compile's hash does.
+// foldLineRange folds an interval into a list's hash.
 func foldLineRange(hash uint32, item LineRange) uint32 {
 	return (hash*31+item.From)*31 + item.To
 }
@@ -45,8 +44,7 @@ func (m *Line) Stage() *Stage {
 }
 
 // CompileLine compiles the line attribute of a ruleset over a domain of
-// size points, to the classes and the stage CLASSIFY_LINE_COMPILE
-// produces. An empty domain is refused.
+// size points to its classes and its stage. An empty domain is refused.
 func CompileLine(rules []LineRule, size uint32) (*Line, error) {
 	if size == 0 {
 		return nil, fmt.Errorf("line domain of no points: %w", ErrInvalidRule)
@@ -92,14 +90,13 @@ func CompileLine(rules []LineRule, size uint32) (*Line, error) {
 }
 
 // lineRuleIsAny reports whether a rule matches the whole domain, judged
-// as C judges it: by its first interval alone.
+// by its first interval alone.
 func lineRuleIsAny(ranges []LineRange, size uint32) bool {
 	return len(ranges) == 0 || (ranges[0].From == 0 && ranges[0].To >= size-1)
 }
 
-// Commit writes the line into a line attribute in shared memory as C's
-// commit leaves it: a value line in a child memory context of context
-// titled for the attribute.
+// Commit writes the line into a line attribute in shared memory: a value
+// line in a child memory context of context titled for the attribute.
 //
 // A failure leaves the attribute zeroed.
 func (m *Line) Commit(attr *layout.ClassifyAttrLine, context *layout.MemoryContext, name string) error {
@@ -113,7 +110,7 @@ func (m *Line) Commit(attr *layout.ClassifyAttrLine, context *layout.MemoryConte
 }
 
 // FreeLine releases what a commit wrote into a line attribute and zeroes
-// it, as classify_attr_line_free does; it is safe on a zeroed attribute.
+// it. It is safe on a zeroed attribute.
 func FreeLine(attr *layout.ClassifyAttrLine) {
 	freeVline(&attr.Line)
 	*attr = layout.ClassifyAttrLine{}

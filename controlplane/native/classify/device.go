@@ -36,16 +36,14 @@ func (m *Device) Stage() *Stage {
 	return &stage
 }
 
-// foldDevice folds a device identifier into a list's hash, as the
-// device compile's hash does.
+// foldDevice folds a device identifier into a list's hash.
 func foldDevice(hash, id uint32) uint32 {
 	return hash*31 + id
 }
 
-// CompileDevice compiles the device attribute of a ruleset to the
-// classes and the stage CLASSIFY_DEVICE_COMPILE produces: the domain
-// spans the identifiers up to the largest a present rule names, one its
-// value line cannot hold refused.
+// CompileDevice compiles the device attribute of a ruleset to its classes
+// and its stage: the domain spans the identifiers up to the largest a
+// present rule names, one its value line cannot hold refused.
 func CompileDevice(rules []DeviceRule) (*Device, error) {
 	var maxID uint32
 	for idx, rule := range rules {
@@ -96,9 +94,9 @@ func CompileDevice(rules []DeviceRule) (*Device, error) {
 	return &Device{values: values, stage: stage}, nil
 }
 
-// Commit writes the attribute into shared memory as C's commit leaves
-// it: a value line of every identifier's class in a child memory context
-// of context titled for the attribute.
+// Commit writes the attribute into shared memory: a value line of every
+// identifier's class in a child memory context of context titled for the
+// attribute.
 //
 // A failure leaves the attribute zeroed.
 func (m *Device) Commit(attr *layout.ClassifyAttrDevice, context *layout.MemoryContext, name string) error {
@@ -112,8 +110,7 @@ func (m *Device) Commit(attr *layout.ClassifyAttrDevice, context *layout.MemoryC
 }
 
 // FreeDevice releases what a commit wrote into a device attribute and
-// zeroes it, as classify_attr_device_free does; it is safe on a zeroed
-// attribute.
+// zeroes it. It is safe on a zeroed attribute.
 func FreeDevice(attr *layout.ClassifyAttrDevice) {
 	freeVline(&attr.Line)
 	*attr = layout.ClassifyAttrDevice{}

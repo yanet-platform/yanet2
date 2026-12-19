@@ -75,14 +75,14 @@ func quotePayload(length int) gopacket.Payload {
 // quotedV4 returns the IPv4 datagram of the protocol from the source to the
 // destination, its transport header followed by the payload, with the lengths
 // and checksums its sender gives the whole of it.
-func quotedV4(t *testing.T, protocol layers.IPProtocol, source, destination [4]byte, payload int) []byte {
+func quotedV4(t testing.TB, protocol layers.IPProtocol, source, destination [4]byte, payload int) []byte {
 	t.Helper()
 	return packet4(t, protocol, source, destination, append(quoteTransport(protocol), quotePayload(payload))...)
 }
 
 // quotedV6 is quotedV4 over IPv6, behind the fragment header when it is not
 // nil.
-func quotedV6(t *testing.T, protocol layers.IPProtocol, source, destination [16]byte, fragment *layers.IPv6Fragment, payload int) []byte {
+func quotedV6(t testing.TB, protocol layers.IPProtocol, source, destination [16]byte, fragment *layers.IPv6Fragment, payload int) []byte {
 	t.Helper()
 	stack := []gopacket.SerializableLayer{}
 	nextHeader := protocol
@@ -117,7 +117,7 @@ func datagram4(t *testing.T, protocol layers.IPProtocol, source, destination [4]
 // datagram6 returns in a frame the IPv6 datagram of the protocol from the
 // source to the destination carrying the upper layers, behind the fragment
 // header when it is not nil.
-func datagram6(t *testing.T, protocol layers.IPProtocol, source, destination [16]byte, fragment *layers.IPv6Fragment, upper ...gopacket.SerializableLayer) []byte {
+func datagram6(t testing.TB, protocol layers.IPProtocol, source, destination [16]byte, fragment *layers.IPv6Fragment, upper ...gopacket.SerializableLayer) []byte {
 	t.Helper()
 	stack := []gopacket.SerializableLayer{}
 	nextHeader := protocol
@@ -145,7 +145,7 @@ var (
 // overIPv4 returns the error of the type and code on its way over IPv4,
 // quoting the packet behind the four bytes rest puts after the checksum: the
 // unused ones, the MTU or the pointer.
-func (m errorDirection) overIPv4(t *testing.T, icmpType, icmpCode uint8, rest, quoted []byte) []byte {
+func (m errorDirection) overIPv4(t testing.TB, icmpType, icmpCode uint8, rest, quoted []byte) []byte {
 	t.Helper()
 	source, destination := quoteHost4, nat64EmbeddedOuterIPv4
 	if m.fromIPv4 {
@@ -160,7 +160,7 @@ func (m errorDirection) overIPv4(t *testing.T, icmpType, icmpCode uint8, rest, q
 
 // overIPv6 is overIPv4 over IPv6, the IPv4 host being the synthesized address
 // of its own; the four bytes are unused when rest is nil.
-func (m errorDirection) overIPv6(t *testing.T, icmpType, icmpCode uint8, rest, quoted []byte) []byte {
+func (m errorDirection) overIPv6(t testing.TB, icmpType, icmpCode uint8, rest, quoted []byte) []byte {
 	t.Helper()
 	source, destination := quoteHost6, quoteOuter6
 	if m.fromIPv4 {
@@ -177,13 +177,13 @@ func (m errorDirection) overIPv6(t *testing.T, icmpType, icmpCode uint8, rest, q
 
 // timeExceededOverIPv4 returns the Time Exceeded error on its way over IPv4
 // quoting the packet.
-func (m errorDirection) timeExceededOverIPv4(t *testing.T, quoted []byte) []byte {
+func (m errorDirection) timeExceededOverIPv4(t testing.TB, quoted []byte) []byte {
 	t.Helper()
 	return m.overIPv4(t, layers.ICMPv4TypeTimeExceeded, layers.ICMPv4CodeTTLExceeded, nil, quoted)
 }
 
 // timeExceededOverIPv6 is timeExceededOverIPv4 over IPv6.
-func (m errorDirection) timeExceededOverIPv6(t *testing.T, quoted []byte) []byte {
+func (m errorDirection) timeExceededOverIPv6(t testing.TB, quoted []byte) []byte {
 	t.Helper()
 	return m.overIPv6(t, layers.ICMPv6TypeTimeExceeded, layers.ICMPv6CodeHopLimitExceeded, nil, quoted)
 }

@@ -432,12 +432,12 @@ mod tests {
         lay_rows(arena, table + offset_of!(bindings::value_table, values), rows);
     }
 
-    /// Lays an LPM out at an address as C does, of one page of leaves: a key
-    /// maps to the value of its first byte.
+    /// Lays an LPM out at an address as the control plane builds it, of one
+    /// page of leaves: a key maps to the value of its first byte.
     pub fn lay_lpm(arena: &'static BlockArena, lpm: usize, value: impl Fn(u8) -> u32) {
         let page = block(arena, 256 * size_of::<u64>());
         for byte in 0..=u8::MAX {
-            // A leaf stores its value as the C insert does.
+            // A leaf stores its value as the control plane's builder does.
             let leaf = (u64::from(value(byte)) << 1) | u64::from(bindings::LPM_VALUE_FLAG);
             put(arena, page + usize::from(byte) * size_of::<u64>(), leaf);
         }
@@ -468,7 +468,8 @@ mod tests {
         });
         lay_table(arena, attr + offset_of!(C, comb), &[&[30, 31, 32], &[40, 41, 42]]);
 
-        // SAFETY: laid out as C lays it out, and frozen for the test.
+        // SAFETY: laid out as the C structs the lookups read, and frozen for
+        // the test.
         let (view, attr) = unsafe { (View::new(arena.root()), &*arena.root().ptr::<Net6Attr>(attr)) };
         let addr = |hi: u8, lo: u8| {
             let mut addr = [0; 16];

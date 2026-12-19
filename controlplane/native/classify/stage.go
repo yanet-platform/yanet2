@@ -79,7 +79,7 @@ func (m *stageBuilder) Reach(value uint32) {
 
 // newStage builds the stage of a compile whose regions hold count
 // distinct values: forGroup reaches every region value a group matches,
-// repeats allowed, in the order the C registry collects them.
+// repeats allowed, in the order the compile collects them.
 func newStage(ruleGroups []uint32, groupCount int, count uint32, forGroup func(group uint32, builder *stageBuilder)) Stage {
 	starts := make([]uint32, groupCount+1)
 	builder := &stageBuilder{Seen: make([]uint32, count)}

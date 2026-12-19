@@ -8,9 +8,8 @@ import "github.com/yanet-platform/yanet2/controlplane/native/layout"
 // (MEMORY_CONTEXT_NAME_SIZE).
 const nameSize = len(layout.MemoryContext{}.Name)
 
-// leafName titles one artifact of a named compile as classify_leaf_name
-// does: the name, a colon and the leaf, the name cut with a dot marker
-// so that the leaf always fits.
+// leafName titles one artifact of a named compile: the name, a colon and
+// the leaf, the name cut with a dot marker so that the leaf always fits.
 func leafName(name, leaf string) string {
 	nameMax := max(nameSize-len(leaf)-2, 1)
 	cut := name

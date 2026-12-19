@@ -5,11 +5,11 @@ package classify
 import "slices"
 
 // groupRules returns the group of every rule, numbering the distinct item
-// lists in the order they first appear, as C does, and the first rule of
-// every group; an absent rule has no group.
+// lists in the order they first appear, and the first rule of every
+// group. An absent rule has no group.
 //
-// A list hashes as the C compiles hash it: its length, then every item
-// folded in by the attribute's own function.
+// A list hashes as its length, then every item folded in by the
+// attribute's own function.
 func groupRules[S comparable](count int, rule func(idx int) ([]S, bool), foldItem func(hash uint32, item S) uint32) ([]uint32, []uint32) {
 	index := newHashIndex()
 	groups := make([]uint32, count)

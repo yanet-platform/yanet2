@@ -2,9 +2,9 @@
 
 package classify
 
-// hashIndex finds numbered items by their hashes, as C's join index
-// does: an open addressing table of item numbers plus one, zero marking
-// a free slot, probed linearly from the hash and kept at most half full.
+// hashIndex finds numbered items by their hashes: an open addressing
+// table of item numbers plus one, zero marking a free slot, probed
+// linearly from the hash and kept at most half full.
 //
 // The caller keeps the items and tells equal ones apart. Items under one
 // hash lie on its probe path in the order they were added, so a lookup

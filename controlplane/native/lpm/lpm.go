@@ -5,9 +5,8 @@
 //
 // A tree maps ranges of big-endian keys to values through pages of 256
 // slots, one page per key byte; a slot holds a value or its child page.
-// The pages, their chunk directory and the order the tree grows in are
-// C's, so a tree built here holds the bytes C builds from the same
-// inserts.
+// The pages and their chunk directory are laid out as the lpm struct of
+// common/lpm.h, which the dataplane's lookups read.
 package lpm
 
 import (
@@ -32,8 +31,7 @@ const (
 	// valueFlag marks a slot holding a value rather than a child page
 	// (LPM_VALUE_FLAG).
 	valueFlag = 1
-	// maxKeySize is the longest key, in bytes, C's iterator holds: it keeps
-	// keys and its stack of pages in arrays of that size
+	// maxKeySize is the longest key in bytes, that of an IPv6 address
 	// (LPM_KEY_SIZE_MAX).
 	maxKeySize = 16
 )
@@ -55,7 +53,7 @@ func slotPage(slot *layout.LpmValue) *shm.Ptr[layout.LpmPage] {
 }
 
 // chunkCapacity returns the number of entries the chunk directory holds
-// for a chunk count, as lpm_chunk_capacity does.
+// for a chunk count.
 //
 // The directory grows to the next power of two; the capacity follows
 // from the page count alone, so growth and free agree on its size.
@@ -73,7 +71,7 @@ func page(tree *layout.Lpm, index uint64) *layout.LpmPage {
 	return &chunk[index%chunkSize]
 }
 
-// newPage appends a page to the tree, as lpm_new_page does.
+// newPage appends a page to the tree.
 //
 // The first page of a chunk allocates the chunk, after growing a full
 // chunk directory; a failure frees what the call allocated. A slot given
@@ -142,7 +140,7 @@ func fill(fresh *layout.LpmPage, value uint64) {
 }
 
 // Init prepares an empty tree of one page whose memory context is a
-// child of the parent context, as lpm_init does.
+// child of the parent context.
 //
 // A failure leaves the tree's context linked under the parent and holding
 // nothing, for the free to unlink.
@@ -168,7 +166,7 @@ type insertRange struct {
 }
 
 // insertPage writes the value into the slots of one page the range
-// covers, in key order, as lpm_insert_page does.
+// covers, in key order.
 //
 // The flags tell whether the key prefix leading to the page equals the
 // prefix of the range start and of the range end: only then does the page
@@ -211,7 +209,7 @@ func insertPage(insert *insertRange, current *layout.LpmPage, hop int, onFrom, o
 }
 
 // Insert maps the big-endian keys from the start through the end, both
-// included, to the value, as lpm_insert does.
+// included, to the value.
 //
 // Both keys are as long as every key of the tree; keys of no or differing
 // sizes, or longer than 16 bytes, are refused before the tree is touched.

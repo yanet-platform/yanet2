@@ -91,21 +91,20 @@ func (m network6) IsAny() bool {
 	return m.Hi.Bits == 0 && m.Lo.Bits == 0
 }
 
-// CompileNet6 compiles the IPv6 network attribute of a ruleset to the
-// lookups and the stage classify_net6_compile produces.
+// CompileNet6 compiles the IPv6 network attribute of a ruleset to its
+// lookups and its stage.
 //
-// The compile commits in the same call, as C's does. Where C builds the
-// table of the split high stretches in its compile scratch and moves it
-// in at commit, this one writes it straight into the attribute; then a
-// prefix tree of each half follows, each in a child memory context of
-// context titled for the attribute. The compile zeroes the attribute
-// first, whatever it held; a failure frees what the compile wrote and
-// leaves it zeroed, a success leaves it to the free.
+// The compile commits in the same call. It writes the table of the split
+// high stretches straight into the attribute, then a prefix tree of each
+// half follows, each in a child memory context of context titled for the
+// attribute. The compile zeroes the attribute first, whatever it held. A
+// failure frees what the compile wrote and leaves it zeroed, and a success
+// leaves it to the free.
 //
-// Each half of the address space is cut into classes as the IPv4 one is;
-// a network covers a run of high intervals by a run of low ones. A region
-// is the set of networks covering a cell of the two, found by the sweep
-// over the high half C runs and numbered in the order it writes them.
+// Each half of the address space is cut into classes as the IPv4 one is,
+// and a network covers a run of high intervals by a run of low ones. A
+// region is the set of networks covering a cell of the two, found by a
+// sweep over the high half and numbered in the order it writes them.
 func CompileNet6(rules []Net6Rule, attr *layout.ClassifyAttrNet6, context *layout.MemoryContext, name string) (*Net6, error) {
 	*attr = layout.ClassifyAttrNet6{}
 	compiled, err := compileNet6(rules, attr, context, name)
@@ -268,8 +267,8 @@ func newHalf(address, mask uint64) (half, bool) {
 	return half{From: address & mask, Bits: uint8(length)}, mask == ^uint64(0)<<(64-length)
 }
 
-// net6RuleIsAny reports whether a rule matches every address, judged as
-// C judges it: without networks or with one without a mask.
+// net6RuleIsAny reports whether a rule matches every address: it has no
+// networks or one without a mask.
 func net6RuleIsAny(nets []network6) bool {
 	return len(nets) == 0 || slices.ContainsFunc(nets, network6.IsAny)
 }
@@ -340,8 +339,7 @@ type net6Class struct {
 }
 
 // net6Sweep walks the high intervals of the networks, nested ones
-// inside, keeping the class of every low class, as
-// filter_net6_sweep_rows does.
+// inside, keeping the class of every low class.
 //
 // Class 0 is the empty set. While no entered network has a partial low
 // half every low class shares the uniform class; otherwise the vector
@@ -542,8 +540,8 @@ func (m *net6Sweep) region(class uint32) uint32 {
 
 // writeRow writes the regions of a split row into its cells. A row with
 // few low intervals under the levels from the vector one writes the
-// uniform region over every cell, then the regions under those levels;
-// the order numbers the regions as C numbers them.
+// uniform region over every cell, then the regions under those levels,
+// and the order numbers the regions.
 func (m *net6Sweep) writeRow(cells []uint32) {
 	if uint64(m.Moved)*8 >= uint64(m.Columns) {
 		for column := range cells {
@@ -624,8 +622,8 @@ func (m *net6Sweep) SweepRows(rows, hiClasses []uint32, table [][]uint32) error 
 }
 
 // NetRegions lists the regions of the classes holding each of count
-// networks, in the order of the classes, as filter_net6_sweep_assign
-// does; a network without a mask lists none.
+// networks, in the order of the classes. A network without a mask lists
+// none.
 func (m *net6Sweep) NetRegions(count int) lists {
 	visit := func(each func(net, region uint32)) {
 		for first := 1; first < len(m.Classes); first++ {
@@ -657,8 +655,7 @@ func (m *net6Sweep) NetRegions(count int) lists {
 }
 
 // FreeNet6 releases what a compile wrote into an IPv6 network attribute
-// and zeroes it, as classify_attr_net6_free does; it is safe on a zeroed
-// attribute.
+// and zeroes it. It is safe on a zeroed attribute.
 func FreeNet6(attr *layout.ClassifyAttrNet6) {
 	lpm.Free(&attr.Hi)
 	lpm.Free(&attr.Lo)

@@ -42,7 +42,7 @@ func walkPage(current *layout.LpmPage, hop int, from, to []byte, visit func(from
 }
 
 // Ranges calls visit with every maximal run of keys the tree maps to one
-// value, in ascending key order, as lpm_iter does over the whole key space.
+// value, in ascending key order, over the whole key space.
 //
 // A run goes on across page boundaries for as long as neighbouring keys
 // keep its value, and keys no insert mapped are skipped, so two runs of a

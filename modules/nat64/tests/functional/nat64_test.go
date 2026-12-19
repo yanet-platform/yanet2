@@ -36,7 +36,7 @@ const (
 
 var nat64Prefix96 = netip.MustParsePrefix("2001:db8::/96")
 
-func setupNAT64Harness(t *testing.T) (*nativetest.Dataplane, *nat64.NAT64Service) {
+func setupNAT64Harness(t testing.TB) (*nativetest.Dataplane, *nat64.NAT64Service) {
 	t.Helper()
 
 	h, agent := newNAT64Harness(t)
@@ -49,13 +49,13 @@ func setupNAT64Harness(t *testing.T) (*nativetest.Dataplane, *nat64.NAT64Service
 // newNAT64Harness returns a one-worker harness of port0 with an agent
 // attached and nothing published, the translator, the forward sink and the
 // modules given loaded.
-func newNAT64Harness(t *testing.T, modules ...string) (*nativetest.Dataplane, *nativeagent.Agent) {
+func newNAT64Harness(t testing.TB, modules ...string) (*nativetest.Dataplane, *nativeagent.Agent) {
 	t.Helper()
 	return newNAT64HarnessWithWorkers(t, 1, modules...)
 }
 
 // newNAT64HarnessWithWorkers is newNAT64Harness with so many workers.
-func newNAT64HarnessWithWorkers(t *testing.T, workers uint64, modules ...string) (*nativetest.Dataplane, *nativeagent.Agent) {
+func newNAT64HarnessWithWorkers(t testing.TB, workers uint64, modules ...string) (*nativetest.Dataplane, *nativeagent.Agent) {
 	t.Helper()
 
 	h := nativetest.NewDataplane(t, nativetest.Config{
@@ -74,13 +74,13 @@ func newNAT64HarnessWithWorkers(t *testing.T, workers uint64, modules ...string)
 
 // newNAT64Backend returns a nat64 backend publishing natively through the
 // agent, delivering each generation to the harness's workers.
-func newNAT64Backend(t *testing.T, harness *nativetest.Dataplane, agent *nativeagent.Agent) nat64.Backend {
+func newNAT64Backend(t testing.TB, harness *nativetest.Dataplane, agent *nativeagent.Agent) nat64.Backend {
 	t.Helper()
 	return nat64.NewBackend(agent, cpconfig.WithDelivery(harness.Deliver))
 }
 
 // The stages given run between the translator and the sink.
-func wireNAT64Pipeline(t *testing.T, h *nativetest.Dataplane, agent *nativeagent.Agent, name string, stages ...cpconfig.ChainModuleConfig) {
+func wireNAT64Pipeline(t testing.TB, h *nativetest.Dataplane, agent *nativeagent.Agent, name string, stages ...cpconfig.ChainModuleConfig) {
 	t.Helper()
 
 	sinkName := name + "-sink"
@@ -93,7 +93,7 @@ func wireNAT64Pipeline(t *testing.T, h *nativetest.Dataplane, agent *nativeagent
 
 // nat64Config returns a config of the test /96 prefix and the given
 // mappings into it, every other field left to its default.
-func nat64Config(t *testing.T, mappings ...*nat64pb.Mapping) *nat64pb.Config {
+func nat64Config(t testing.TB, mappings ...*nat64pb.Mapping) *nat64pb.Config {
 	t.Helper()
 
 	prefix, err := commonpb.NewIPv6PrefixFromPrefix(nat64Prefix96)
@@ -115,7 +115,7 @@ func nat64Mapping(ip4, ip6 string) *nat64pb.Mapping {
 }
 
 // mustUpdateConfig replaces the whole named config with the given one.
-func mustUpdateConfig(t *testing.T, svc *nat64.NAT64Service, name string, config *nat64pb.Config) {
+func mustUpdateConfig(t testing.TB, svc *nat64.NAT64Service, name string, config *nat64pb.Config) {
 	t.Helper()
 
 	_, err := svc.UpdateConfig(t.Context(), &nat64pb.UpdateConfigRequest{
@@ -1578,7 +1578,7 @@ func quotedData() gopacket.Payload {
 // serialize returns the bytes of the layers with their lengths and
 // checksums computed, those of the transport layers against the
 // pseudo-header of a network layer leading them.
-func serialize(t *testing.T, stack ...gopacket.SerializableLayer) []byte {
+func serialize(t testing.TB, stack ...gopacket.SerializableLayer) []byte {
 	t.Helper()
 	return serializeWith(t, gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}, stack)
 }
@@ -1591,7 +1591,7 @@ func serializeAsSet(t *testing.T, stack ...gopacket.SerializableLayer) []byte {
 }
 
 // serializeWith serializes the layers with the options.
-func serializeWith(t *testing.T, options gopacket.SerializeOptions, stack []gopacket.SerializableLayer) []byte {
+func serializeWith(t testing.TB, options gopacket.SerializeOptions, stack []gopacket.SerializableLayer) []byte {
 	t.Helper()
 	if network, ok := stack[0].(gopacket.NetworkLayer); ok {
 		withChecksums(t, network, stack[1:])
@@ -1621,7 +1621,7 @@ func ipv6(nextHeader layers.IPProtocol, source, destination [16]byte) *layers.IP
 
 // withChecksums points the checksum of every upper layer that covers a
 // pseudo-header at the network header.
-func withChecksums(t *testing.T, network gopacket.NetworkLayer, upper []gopacket.SerializableLayer) {
+func withChecksums(t testing.TB, network gopacket.NetworkLayer, upper []gopacket.SerializableLayer) {
 	t.Helper()
 	type pseudoHeaderChecksum interface {
 		SetNetworkLayerForChecksum(gopacket.NetworkLayer) error
@@ -1635,13 +1635,13 @@ func withChecksums(t *testing.T, network gopacket.NetworkLayer, upper []gopacket
 
 // packet4 returns an IPv4 packet of the protocol between the addresses
 // carrying the upper layers, as an ICMP error quotes it.
-func packet4(t *testing.T, protocol layers.IPProtocol, source, destination [4]byte, upper ...gopacket.SerializableLayer) []byte {
+func packet4(t testing.TB, protocol layers.IPProtocol, source, destination [4]byte, upper ...gopacket.SerializableLayer) []byte {
 	t.Helper()
 	return serialize(t, append([]gopacket.SerializableLayer{ipv4(protocol, source, destination)}, upper...)...)
 }
 
 // packet6 is packet4 over IPv6.
-func packet6(t *testing.T, nextHeader layers.IPProtocol, source, destination [16]byte, upper ...gopacket.SerializableLayer) []byte {
+func packet6(t testing.TB, nextHeader layers.IPProtocol, source, destination [16]byte, upper ...gopacket.SerializableLayer) []byte {
 	t.Helper()
 	return serialize(t, append([]gopacket.SerializableLayer{ipv6(nextHeader, source, destination)}, upper...)...)
 }
@@ -1649,19 +1649,19 @@ func packet6(t *testing.T, nextHeader layers.IPProtocol, source, destination [16
 // ethernetFrame returns the packet in a broadcast frame of the ether type
 // from 02:00:00:00:00:00, without the padding gopacket gives a short frame,
 // so a translated frame compares whole.
-func ethernetFrame(t *testing.T, etherType layers.EthernetType, packet []byte) []byte {
+func ethernetFrame(t testing.TB, etherType layers.EthernetType, packet []byte) []byte {
 	t.Helper()
 	return serialize(t, ethernet(etherType), gopacket.Payload(packet))[:14+len(packet)]
 }
 
 // frame4 returns packet4 in a frame.
-func frame4(t *testing.T, protocol layers.IPProtocol, source, destination [4]byte, upper ...gopacket.SerializableLayer) []byte {
+func frame4(t testing.TB, protocol layers.IPProtocol, source, destination [4]byte, upper ...gopacket.SerializableLayer) []byte {
 	t.Helper()
 	return ethernetFrame(t, layers.EthernetTypeIPv4, packet4(t, protocol, source, destination, upper...))
 }
 
 // frame6 returns packet6 in a frame.
-func frame6(t *testing.T, nextHeader layers.IPProtocol, source, destination [16]byte, upper ...gopacket.SerializableLayer) []byte {
+func frame6(t testing.TB, nextHeader layers.IPProtocol, source, destination [16]byte, upper ...gopacket.SerializableLayer) []byte {
 	t.Helper()
 	return ethernetFrame(t, layers.EthernetTypeIPv6, packet6(t, nextHeader, source, destination, upper...))
 }

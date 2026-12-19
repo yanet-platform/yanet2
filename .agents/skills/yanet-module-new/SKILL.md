@@ -51,11 +51,9 @@ modules/<name>/
     Cargo.toml
     build.rs
     src/
-  fuzzing/
-    <name>.c
-    meson.build
   tests/functional/
     <name>_test.go
+    fuzz_test.go
 ```
 
 ## Dataplane
@@ -121,7 +119,7 @@ static void
 
 ## Fuzzing
 
-`modules/<name>/fuzzing/meson.build` adds the target to `fuzzing_targets`, as `modules/dscp/fuzzing/meson.build` does.
+`tests/functional/fuzz_test.go` holds `Fuzz<Name>`, as `modules/dscp/tests/functional/fuzz_test.go` does. It builds the configuration once with the package's harness helpers, seeds frames from `nativetest.FuzzSeeds` and sends each fuzzed frame through `FuzzRound`. The seeds run as an ordinary test, and the nightly fuzz workflow finds the target by its name.
 
 ## Tests
 
@@ -146,7 +144,6 @@ A module is wired in these places; a miss in any of them builds green and ships 
 | CLI package | `usr/bin/yanet-cli-<name>` in `debian/yanet2-cli.install` |
 | Go build packages | `./modules/<name>/controlplane/...` in `NATIVE_PACKAGES`, root `Makefile` |
 | Go test packages | `./modules/<name>/tests/functional/...` in `NATIVE_TEST_PACKAGES`, root `Makefile` |
-| Fuzz target | `fuzzing_targets` in `modules/<name>/fuzzing/meson.build` |
 | Source tracking | `!/modules/<name>/` in the root `.gitignore` |
 
 ## Verify
@@ -156,7 +153,7 @@ From the repository root:
 ```sh
 make build
 make test
-make fuzz MODULE=<name>
+go test ./modules/<name>/tests/functional -run '^$' -fuzz '^Fuzz<Name>$' -fuzztime 60s
 make gate
 ```
 

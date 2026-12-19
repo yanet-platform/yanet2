@@ -10,7 +10,7 @@ import (
 )
 
 // Decode writes the rule map of the stage into a value line in shared
-// memory, as classify_decode does.
+// memory.
 //
 // Every value of the stage maps to the first member rule whose group
 // reaches it, or to InvalidRule. The line takes a child memory context
@@ -30,9 +30,8 @@ func (m *Stage) Decode(members []bool, line *layout.Vline, context *layout.Memor
 }
 
 // DecodeJoint decodes the rule map of the stage into the cells of its
-// joint in place, as classify_decode_joint does: a lookup of the joint
-// yields the rule directly, and a filter over it needs no line of its
-// own.
+// joint in place: a lookup of the joint yields the rule directly, and a
+// filter over it needs no line of its own.
 //
 // Every cell takes the rule of the class it holds: the first member rule
 // whose group reaches that class, or InvalidRule. The joint must be the

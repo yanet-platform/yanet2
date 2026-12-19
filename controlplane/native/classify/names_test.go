@@ -16,8 +16,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
-// The attribute views of the two rules lib/classify's context_names.c
-// composes.
+// The attribute views of the two rules the composition of names holds.
 var (
 	namesVlanRules = []classify.LineRule{
 		{Ranges: []classify.LineRange{{From: 10, To: 10}}},
@@ -78,9 +77,8 @@ type namesArtefacts struct {
 
 // composeNames commits the compiles, joints and decodes of the two rules
 // under one root context, with the family scoped entry names the modules
-// pass, as context_names.c builds its composition, and returns the
-// memory, the artefacts carved from it and the allocator's free bytes
-// before the commits.
+// pass, and returns the memory, the artefacts carved from it and the
+// allocator's free bytes before the commits.
 func composeNames(t *testing.T) (*testMemory, *namesArtefacts, uintptr) {
 	t.Helper()
 	memory := layOut(make([]byte, memorySize))
@@ -185,10 +183,9 @@ func Test_LeafName_LongEntryNameCutsBeforeTheLeaf(t *testing.T) {
 // the root titled with its entry name and artefact leaf, a decode with
 // its entry name alone.
 //
-// C also leaves a registry child per compile and join; the native ones
-// keep their stages in the Go heap, so the artefacts are the root's
-// only children. The destination networks split no row, so they leave
-// no table.
+// The stages stay in the Go heap, so the artefacts are the root's only
+// children. The destination networks split no row, so they leave no
+// table.
 func Test_LeafName_AttributeChildrenAreLeafNamed(t *testing.T) {
 	memory, _, _ := composeNames(t)
 

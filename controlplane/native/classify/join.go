@@ -9,24 +9,23 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 )
 
-// joinClassLimit is the count of classes a join stops at, as C's class
-// index stops growing there.
+// joinClassLimit is the count of classes a join stops at.
 const joinClassLimit = 1 << 30
 
-// errJoinClasses reports a join whose cells hold more classes than C
-// numbers.
+// errJoinClasses reports a join whose cells hold more classes than the
+// limit.
 var errJoinClasses = fmt.Errorf("the join makes %d classes or more: %w", joinClassLimit, ErrInvalidRule)
 
 // Join joins the stage, its region values the rows, with the right
 // one, its values the columns, into a value table of the class of every
-// cell, as classify_join does, and returns the joint.
+// cell, and returns the joint.
 //
 // A rule with a group on both sides belongs to the pair of its groups,
 // pairs numbered by first appearance. A cell's class is the set of pairs
 // covering it, numbered by first appearance in row-major order, and the
 // joint lists every pair's classes ascending. The table takes a child
-// memory context of context titled for the join; a failure frees it and
-// leaves it zeroed, as C does.
+// memory context of context titled for the join. A failure frees it and
+// leaves it zeroed.
 func (m *Stage) Join(right *Stage, table *layout.ValueTable, context *layout.MemoryContext, name string) (*Stage, error) {
 	if len(m.ruleGroups) != len(right.ruleGroups) {
 		return nil, fmt.Errorf("the stages group %d and %d rules: %w", len(m.ruleGroups), len(right.ruleGroups), ErrInvalidRule)
@@ -97,13 +96,13 @@ func pairRules(left, right []uint32) ([]uint32, []groupPair) {
 	return ruleGroups, pairs
 }
 
-// mergeHash hashes two numbers, as merge_group_pair_hash does.
+// mergeHash hashes two numbers.
 func mergeHash(left, right uint32) uint32 {
 	return (left*2654435761 ^ right*2246822519) * 3266489917
 }
 
-// pairHash hashes a pair, as join_pair_hash does; a set of pairs hashes
-// as the xor of its pairs' hashes.
+// pairHash hashes a pair. A set of pairs hashes as the xor of its pairs'
+// hashes.
 func pairHash(pair uint32) uint32 {
 	hash := pair + 1
 	hash ^= hash >> 16
@@ -253,7 +252,7 @@ type rowClass struct {
 	Class uint32
 }
 
-// joiner paints the cells of a join row by row, as C's join does.
+// joiner paints the cells of a join row by row.
 //
 // With a' the small indicator of a side, a flipped side is a = 1 + a'
 // over GF(2), so the pairs covering a cell are S = K + R(v) + C(h) +
@@ -538,7 +537,7 @@ func (m *joiner) pairsOf(out []uint32, class uint32) []uint32 {
 }
 
 // Stage returns the joint stage: the pair of every rule and the classes
-// of every pair, ascending, as join_collect lists them.
+// of every pair, ascending.
 func (m *joiner) Stage(ruleGroups []uint32) *Stage {
 	pairCount := uint32(len(m.Rows))
 	starts := make([]uint32, pairCount+1)

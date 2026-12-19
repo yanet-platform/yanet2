@@ -19,15 +19,15 @@ var errRuleTableMemory = fmt.Errorf("rule table memory: %w", shmalloc.ErrNoMemor
 
 // JoinRules joins the stage, its region values the rows, with the right
 // one, its values the columns, into a rule table of the first member
-// rule of every cell, as classify_join_rules does.
+// rule of every cell.
 //
 // A member rule with a group on both sides belongs to the pair of its
 // groups, pairs numbered by first appearance. A cell takes the first
 // rule of the pairs covering it, or InvalidRule. Equal rows are stored
 // once, numbered by first appearance, and the class map gives every row
 // its stored one. The table takes a child memory context of context
-// named name, its map a child of that titled classes; a failure frees
-// the table and leaves it zeroed, as C does.
+// named name, its map a child of that titled classes. A failure frees
+// the table and leaves it zeroed.
 //
 // Every distinct row goes into the table's memory as the join finds it;
 // the row array and the class map follow once every row is in.
@@ -70,7 +70,7 @@ func (m *Stage) JoinRules(right *Stage, members []bool, table *layout.RuleTable,
 // row of every value of the stage.
 //
 // A row no member pair covers is stored the first time it appears,
-// without looking for an equal one, as C stores it. A failure returns
+// without looking for an equal one. A failure returns
 // the rows stored so far for the caller to free.
 func (m *Stage) ruleRows(right *Stage, members []bool, context *layout.MemoryContext) ([][]uint32, []uint32, error) {
 	memberGroups := make([]uint32, len(m.ruleGroups))
@@ -112,8 +112,8 @@ func (m *Stage) ruleRows(right *Stage, members []bool, context *layout.MemoryCon
 			classMap[value] = uncovered
 			continue
 		}
-		// A row hashes as C hashes it: the xor of the hashes of its
-		// painted cells, each by its column and its rule.
+		// A row hashes as the xor of the hashes of its painted cells,
+		// each by its column and its rule.
 		hash := uint32(0)
 		for _, pair := range pairsOfValue {
 			// The cells of a right group painted in this row already hold
@@ -164,8 +164,7 @@ func valueBytes(values []uint32) []byte {
 }
 
 // commitRuleTable hands the stored rows and the class map to a rule
-// table as classify_join_rules publishes them: the row array first, the
-// map once every row is in.
+// table: the row array first, the map once every row is in.
 //
 // A failure leaves what it wrote for the caller to free.
 func commitRuleTable(table *layout.RuleTable, rows [][]uint32, classMap []uint32) error {

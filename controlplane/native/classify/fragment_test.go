@@ -205,9 +205,9 @@ func commitPlainFilter(t *testing.T, protocols []classify.LineRange, fragments [
 // protocol rules resolves fragments and whole packets through the rule
 // their constraints let match first.
 //
-// It translates the scenarios of the C library's fragment test: a
-// protocol-zero deny rule before an any-protocol allow rule, and a deny
-// rule for TCP fragments before the same allow rule.
+// The scenarios are a protocol-zero deny rule before an any-protocol
+// allow rule, and a deny rule for TCP fragments before the same allow
+// rule.
 func Test_CompileFragment_PlainFilterScenarios(t *testing.T) {
 	type probe struct {
 		protocol uint32

@@ -177,6 +177,21 @@ func Test_Dataplane_Round_RXBoundaries(t *testing.T) {
 	require.Zero(t, result.OutstandingMbufs)
 }
 
+// Test_Dataplane_FuzzRound_SkipsOversizedFrame verifies that a fuzzed
+// frame no RX mbuf holds skips its input instead of failing it, and that
+// the next frame runs as before.
+func Test_Dataplane_FuzzRound_SkipsOversizedFrame(t *testing.T) {
+	dataplane, _ := blackholeDataplane(t)
+	skipped := false
+	t.Run("oversized", func(t *testing.T) {
+		defer func() { skipped = t.Skipped() }()
+		dataplane.FuzzRound(t, 0, 0, make([]byte, rxPayload+1))
+	})
+	require.True(t, skipped)
+
+	dataplane.FuzzRound(t, 0, 0, udpFrame(t))
+}
+
 // Test_Dataplane_MeasureRounds_AdmissionRetry verifies that failed batches
 // leave the helper ready for mixed standard and jumbo frames.
 func Test_Dataplane_MeasureRounds_AdmissionRetry(t *testing.T) {
