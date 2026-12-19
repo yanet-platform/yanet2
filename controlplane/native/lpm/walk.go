@@ -48,9 +48,9 @@ func (m *pages) page(index uint64) *layout.LpmPage {
 	return &m.extents[extent][index-m.starts[extent]]
 }
 
-// Walk calls visit with every stretch of keys the tree maps to one
-// value, in ascending key order, one per run of neighbouring slots of a
-// page that hold one value.
+// Walk calls visit with every stretch of keys the tree of root page 0
+// maps to one value, in ascending key order, one per run of neighbouring
+// slots of a page that hold one value.
 //
 // The first and last key of a stretch come as slices of keySize bytes,
 // valid only during the call; keySize is the size of the tree's keys.

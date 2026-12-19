@@ -105,3 +105,33 @@ fn test_lookup_past_the_pages_finds_nothing() {
     let lpm = table::<4>(&pages);
     assert_eq!([Some(5), None, None, None], KEYS.each_ref().map(|key| lpm.lookup(key)));
 }
+
+/// verifies that a lookup from each root of a forest walks only that root's
+/// tree, its children counted from the first page.
+#[test]
+fn test_lookup_from_each_root_walks_its_own_tree() {
+    let [first, second, third] = three_pages();
+    let mut root = [u32::MAX; 256];
+    root[10] = child(4);
+    let pages = [first, second, third, root, leaves(|_| 7)];
+    let lpm = table::<4>(&pages);
+
+    let from_first = KEYS.each_ref().map(|key| lpm.lookup_from(0, key));
+    let from_second = KEYS.each_ref().map(|key| lpm.lookup_from(3, key));
+
+    assert_eq!([Some(5), Some(9), None, None], from_first);
+    assert_eq!(from_first, KEYS.each_ref().map(|key| lpm.lookup(key)));
+    assert_eq!([Some(7), Some(7), None, Some(7)], from_second);
+}
+
+/// verifies that a lookup from a root past the pages finds nothing, as does
+/// every root of a table of no pages.
+#[test]
+fn test_lookup_from_a_root_past_the_pages_finds_nothing() {
+    let pages = three_pages();
+    let lpm = table::<4>(&pages);
+    let empty = table::<4>(&[]);
+
+    assert_eq!([None; 4], KEYS.each_ref().map(|key| lpm.lookup_from(3, key)));
+    assert_eq!([None; 4], KEYS.each_ref().map(|key| empty.lookup_from(0, key)));
+}

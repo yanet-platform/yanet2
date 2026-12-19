@@ -5,6 +5,10 @@
 //! link. Its pages are a [`VSlice`], which a prepare step resolves once a
 //! generation to the [`LpmRef`] the handler looks keys up through. The lookup
 //! is a Rust port of the C one over the pages the control plane builds.
+//!
+//! The table's tree starts at its first page. The pages may hold a forest:
+//! further trees, each from a root page of its own, which
+//! [`LpmRef::lookup_from`] walks from the root the control plane names.
 
 use core::{
     borrow::Borrow,
@@ -26,8 +30,8 @@ use crate::{
 /// One LPM trie page: 256 slots indexed by a key byte.
 ///
 /// A slot with the flag holds a value shifted past it. One without holds the
-/// index of its child page shifted past it, counted from the first page, the
-/// root.
+/// index of its child page shifted past it, counted from the first page,
+/// whichever root the walk started from.
 type Page = [u32; 256];
 
 /// The flag of a slot that holds a value.
@@ -137,7 +141,7 @@ pub struct LpmRef<'p, const K: usize> {
     pages: &'p [Page],
 }
 
-impl<const K: usize> LpmRef<'_, K> {
+impl<'p, const K: usize> LpmRef<'p, K> {
     /// Looks a big-endian key up, bit for bit like the C `lpm_lookup`, and
     /// finds `None` when no inserted range covers it.
     ///
@@ -150,8 +154,30 @@ impl<const K: usize> LpmRef<'_, K> {
     #[doc(alias = "lpm_lookup")]
     #[inline(always)]
     pub fn lookup(&self, key: impl LpmKey<K>) -> Option<u32> {
+        let page = self.pages.first()?;
+        self.walk(page, key)
+    }
+
+    /// Looks a key up as [`lookup`](Self::lookup) does, in the tree of a
+    /// root page the control plane built in the same pages.
+    ///
+    /// A forest keeps several trees in one table, each from its own root,
+    /// and their children count from the first page, so only the start of
+    /// the walk differs. A root past the pages finds `None`, as does every
+    /// root of a table of no pages.
+    #[inline(always)]
+    pub fn lookup_from(&self, root: u32, key: impl LpmKey<K>) -> Option<u32> {
+        let Some(page) = self.pages.get(root as usize) else {
+            cold_path();
+            return None;
+        };
+        self.walk(page, key)
+    }
+
+    /// Walks the key from the page, its root, to the value of its leaf.
+    #[inline(always)]
+    fn walk(&self, mut page: &'p Page, key: impl LpmKey<K>) -> Option<u32> {
         const { assert!(K >= 1 && K <= 16, "LPM keys are 1 to 16 bytes") };
-        let mut page = self.pages.first()?;
         let mut slot = u32::MAX;
         let octets = key.into_octets();
         for (hop, &byte) in octets.borrow().iter().enumerate() {

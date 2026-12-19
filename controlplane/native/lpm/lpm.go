@@ -5,16 +5,21 @@
 //
 // A tree maps ranges of big-endian keys to values through pages of 256
 // slots, one page per key byte. A slot holds a value or the index of its
-// child page, counted from the root. A Builder grows a tree in Go memory,
-// and its build copies the pages into one virtual slice of the entity that
-// owns the tree, sized once, laid out as the lpm struct of common/lpm.h,
-// which the dataplane's lookups read.
+// child page, counted from the first page. A Builder grows a tree in Go
+// memory, and its build copies the pages into one virtual slice of the
+// entity that owns the tree, sized once, laid out as the lpm struct of
+// common/lpm.h, which the dataplane's lookups read.
+//
+// The tree starts at page 0, its root. A builder may hold further roots,
+// each the start of a tree of its own over the same pages, so one slice
+// holds a forest of trees that a reader looks up from the root it names.
 package lpm
 
 import (
 	"bytes"
 	"fmt"
 	"net/netip"
+	"slices"
 	"unsafe"
 
 	"github.com/yanet-platform/xnetip"
@@ -63,15 +68,32 @@ func pageSlice(tree *layout.Lpm) *shm.VSlice[layout.LpmPage] {
 type Builder struct {
 	chunks []*[chunkPages]layout.LpmPage
 	count  uint64
+	// roots holds the index of every root page in ascending order, page 0
+	// first.
+	roots []uint32
 }
 
 // NewBuilder returns the builder of an empty tree: a root page whose
 // slots map no value.
 func NewBuilder() *Builder {
 	m := &Builder{}
-	_, root, _ := m.newPage()
-	fill(root, ^uint32(0))
+	_, _ = m.NewRoot()
 	return m
+}
+
+// NewRoot appends a root page whose slots map no value and returns its
+// index, the root of a further tree that inserts into it build and that
+// a lookup from it reads.
+//
+// A tree that indexes no more pages is refused.
+func (m *Builder) NewRoot() (uint32, error) {
+	index, root, err := m.newPage()
+	if err != nil {
+		return 0, err
+	}
+	fill(root, ^uint32(0))
+	m.roots = append(m.roots, uint32(index))
+	return uint32(index), nil
 }
 
 // page returns the page of that index.
@@ -171,7 +193,7 @@ func (m *Builder) insertPage(insert *insertRange, current *layout.LpmPage, hop i
 }
 
 // Insert maps the big-endian keys from the start through the end, both
-// included, to the value.
+// included, to the value, in the tree of root page 0.
 //
 // Both keys are as long as every key of the tree; keys of no or differing
 // sizes, or longer than 16 bytes, and a value above 0x7ffffffe are refused
@@ -179,11 +201,25 @@ func (m *Builder) insertPage(insert *insertRange, current *layout.LpmPage, hop i
 // insert overwrites the keys it covers. A tree that indexes no more pages
 // fails with part of the range mapped.
 func (m *Builder) Insert(from, to []byte, value uint32) error {
+	return m.InsertInto(0, from, to, value)
+}
+
+// InsertInto maps the keys as Insert does, in the tree of the root, which
+// NewBuilder or NewRoot returned.
+//
+// Every tree of a forest takes keys of one size, as its reader looks
+// each one up with keys of the slice's size. A root no builder returned
+// is refused before the tree is touched, as are the keys and values
+// Insert refuses.
+func (m *Builder) InsertInto(root uint32, from, to []byte, value uint32) error {
 	if len(from) == 0 || len(from) > maxKeySize || len(from) != len(to) {
 		return fmt.Errorf("prefix tree keys must be of one size from 1 to %d bytes", maxKeySize)
 	}
 	if value > maxValue {
 		return fmt.Errorf("prefix tree value %#x is above %#x", value, maxValue)
+	}
+	if _, ok := slices.BinarySearch(m.roots, root); !ok {
+		return fmt.Errorf("prefix tree page %d is not a root", root)
 	}
 	if bytes.Compare(from, to) > 0 {
 		return nil
@@ -202,7 +238,7 @@ func (m *Builder) Insert(from, to []byte, value uint32) error {
 			insert.ToLen = length
 		}
 	}
-	return m.insertPage(insert, m.page(0), 0, true, true)
+	return m.insertPage(insert, m.page(uint64(root)), 0, true, true)
 }
 
 // InsertPrefix maps every address of a prefix's network, host bits
@@ -222,7 +258,9 @@ func (m *Builder) InsertPrefix(prefix netip.Prefix, value uint32) error {
 
 // Build writes the tree into shared memory: its memory context a child of
 // the entity's named name, and its pages one virtual slice from that
-// context, of as many pages as the builder holds.
+// context, of as many pages as the builder holds. Every root keeps its
+// index there, so a reader looks each tree up from the root the builder
+// returned.
 //
 // The entity owns the tree and its slice, which splits into extents as the
 // entity's dataplane maps them. An entity without an agent, as in tests,

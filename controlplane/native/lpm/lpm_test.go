@@ -262,6 +262,18 @@ func Test_Free_ReturnsEveryByte(t *testing.T) {
 	require.True(t, memory.Entity.MemoryContext.FirstChild.IsNil(), "the tree's memory context is unlinked")
 }
 
+// referenceValue returns the value of the last insert covering a key, or
+// C's invalid value if none does.
+func referenceValue(ranges []keyRange, key []byte) uint32 {
+	value := lpm.InvalidValue
+	for _, insert := range ranges {
+		if bytes.Compare(insert.From, key) <= 0 && bytes.Compare(key, insert.To) <= 0 {
+			value = insert.Value
+		}
+	}
+	return value
+}
+
 // Test_Insert_MatchesReference verifies that a tree maps every key to the
 // value of the last insert covering it, and keys no insert covers to C's
 // invalid value.
@@ -269,13 +281,103 @@ func Test_Insert_MatchesReference(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		keySize, ranges := drawTree(t)
 		requireWalkMatches(t, ranges, keySize, func(_ *layout.Lpm, key []byte) uint32 {
-			value := lpm.InvalidValue
-			for _, insert := range ranges {
-				if bytes.Compare(insert.From, key) <= 0 && bytes.Compare(key, insert.To) <= 0 {
-					value = insert.Value
-				}
-			}
-			return value
+			return referenceValue(ranges, key)
 		})
 	})
+}
+
+// Test_InsertInto_KeepsTreesApart verifies that the roots of one builder,
+// their inserts interleaved and their ranges overlapping, each map every
+// key to the value of the last insert of its own tree covering it.
+//
+// Each further root comes after the trees before it took child pages, as
+// each tree's first insert is one key, so a root's page differs from its
+// ordinal. A tree's value changes only at a range's start and past its
+// end, so checking every tree at the zero key and at those keys of all
+// trees covers every key and finds any value one tree takes from another.
+func Test_InsertInto_KeepsTreesApart(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		keySize := rapid.SampledFrom([]int{2, 4, 16}).Draw(t, "key size")
+		// More than two trees of 16-byte keys outgrow the test's memory.
+		most := 4
+		if keySize == 16 {
+			most = 2
+		}
+		trees := make([][]keyRange, rapid.IntRange(2, most).Draw(t, "trees"))
+		for tree := range trees {
+			label := fmt.Sprintf("tree %d ", tree)
+			key := rapid.SliceOfN(rapid.Byte(), keySize, keySize).Draw(t, label+"first key")
+			first := keyRange{From: key, To: key, Value: rapid.Uint32Max(lpm.InvalidValue-1).Draw(t, label+"first value")}
+			trees[tree] = append([]keyRange{first}, drawRanges(t, keySize, label)...)
+		}
+		builder := lpm.NewBuilder()
+		roots := []uint32{0}
+		// Round r inserts the (r - n)th range of the tree of root n, and
+		// a further root follows each round until every tree has one.
+		for round := 0; ; round++ {
+			inserted := false
+			for tree, root := range roots {
+				if at := round - tree; at < len(trees[tree]) {
+					insert := trees[tree][at]
+					require.NoError(t, builder.InsertInto(root, insert.From, insert.To, insert.Value))
+					inserted = true
+				}
+			}
+			if len(roots) < len(trees) {
+				root, err := builder.NewRoot()
+				require.NoError(t, err)
+				require.Greater(t, root, uint32(len(roots)), "the page of root %d after the child pages of the trees before it", len(roots))
+				roots = append(roots, root)
+				continue
+			}
+			if !inserted {
+				break
+			}
+		}
+		memory := newTreeMemory()
+		require.NoError(t, builder.Build(&memory.Tree, &memory.Entity, "forest"))
+		t.Cleanup(func() { lpm.Free(&memory.Tree, &memory.Entity) })
+
+		keys := [][]byte{make([]byte, keySize)}
+		for _, ranges := range trees {
+			for _, insert := range ranges {
+				keys = append(keys, insert.From)
+				if past, ok := nextKey(insert.To); ok {
+					keys = append(keys, past)
+				}
+			}
+		}
+		for tree, root := range roots {
+			for _, key := range keys {
+				require.Equal(t, referenceValue(trees[tree], key), lookupFrom(&memory.Tree, root, key), "the value of key %x from root %d", key, root)
+			}
+		}
+	})
+}
+
+// Test_InsertInto_RefusesPagesThatAreNotRoots verifies that an insert into
+// a child page or a page past the pages is refused by name before the tree
+// is touched.
+func Test_InsertInto_RefusesPagesThatAreNotRoots(t *testing.T) {
+	ranges := []keyRange{prefixRange("10.1.2.0/24", 1)}
+	want := walk(buildTree(t, ranges), 4)
+	cases := []struct {
+		name string
+		root uint32
+	}{
+		{name: "child page", root: 1},
+		{name: "page past the pages", root: 3},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			builder := newBuilder(t, ranges)
+			err := builder.InsertInto(tc.root, []byte{10, 0, 0, 0}, []byte{10, 255, 255, 255}, 2)
+			require.ErrorContains(t, err, fmt.Sprintf("page %d", tc.root))
+
+			memory := newTreeMemory()
+			require.NoError(t, builder.Build(&memory.Tree, &memory.Entity, "tree"))
+			require.Equal(t, want, walk(&memory.Tree, 4))
+			require.Equal(t, uint64(3), memory.Tree.Pages.ElemLen, "the pages of the tree")
+		})
+	}
 }

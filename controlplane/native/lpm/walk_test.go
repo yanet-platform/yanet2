@@ -23,15 +23,22 @@ type stretch struct {
 	Value uint32
 }
 
-// lookup returns the value a tree maps a key to, read as the dataplane's
-// lookup reads it: down the pages, a key byte each, to the first slot
-// holding a value, each child at its index from the root.
+// lookup returns the value the tree of root page 0 maps a key to, as
+// lookupFrom reads it.
+func lookup(tree *layout.Lpm, key []byte) uint32 {
+	return lookupFrom(tree, 0, key)
+}
+
+// lookupFrom returns the value the tree of a root maps a key to, read as
+// the dataplane's lookup reads it: from the root down the pages, a key
+// byte each, to the first slot holding a value, each child at its index
+// from the first page.
 //
 // A test's tree is built without an owning entity, so its pages lie in one
 // block.
-func lookup(tree *layout.Lpm, key []byte) uint32 {
+func lookupFrom(tree *layout.Lpm, root uint32, key []byte) uint32 {
 	base := unsafe.Pointer(tree.Pages.Extents.Get().Block.Get())
-	current := (*layout.LpmPage)(base)
+	current := (*layout.LpmPage)(unsafe.Add(base, uintptr(root)*unsafe.Sizeof(layout.LpmPage{})))
 	var slot uint32
 	for _, keyByte := range key {
 		slot = current.Values[keyByte]
@@ -76,6 +83,12 @@ func nextKey(key []byte) ([]byte, bool) {
 // end unless both are one key.
 func drawTree(t *rapid.T) (int, []keyRange) {
 	keySize := rapid.SampledFrom([]int{1, 2, 3, 4, 8, 16}).Draw(t, "key size")
+	return keySize, drawRanges(t, keySize, "")
+}
+
+// drawRanges draws the inserts of a tree over keys of the size, as
+// drawTree does, their labels prefixed with the tree's.
+func drawRanges(t *rapid.T, keySize int, tree string) []keyRange {
 	edge := rapid.SampledFrom([]byte{0x00, 0x01, 0x7f, 0x80, 0xfe, 0xff})
 	key := rapid.SliceOfN(rapid.OneOf(edge, edge, edge, rapid.Byte()), keySize, keySize)
 	value := rapid.OneOf(rapid.Uint32Max(lpm.InvalidValue-1), rapid.Uint32Range(1<<30, lpm.InvalidValue-1))
@@ -91,12 +104,12 @@ func drawTree(t *rapid.T) (int, []keyRange) {
 	})
 
 	var ranges []keyRange
-	if rapid.Bool().Draw(t, "whole key space first") {
+	if rapid.Bool().Draw(t, tree+"whole key space first") {
 		whole := keyRange{From: make([]byte, keySize), To: bytes.Repeat([]byte{0xff}, keySize)}
-		whole.Value = value.Draw(t, "whole key space value")
+		whole.Value = value.Draw(t, tree+"whole key space value")
 		ranges = append(ranges, whole)
 	}
-	return keySize, append(ranges, rapid.SliceOfN(insert, 1, 6).Draw(t, "inserts")...)
+	return append(ranges, rapid.SliceOfN(insert, 1, 6).Draw(t, tree+"inserts")...)
 }
 
 // requireWalkMatches asserts that the walk of a tree built from the
