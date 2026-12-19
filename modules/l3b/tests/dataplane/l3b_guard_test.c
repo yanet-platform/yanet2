@@ -25,6 +25,7 @@
 #include "lib/utils/packet.h"
 
 #include "modules/l3b/dataplane/process.h"
+#include "modules/l3b/dataplane/set_mss.h"
 
 #define DEFAULT_HEADROOM 128
 #define DEFAULT_TAILROOM 128
@@ -280,7 +281,11 @@ test_fix_mss_options_beyond_frame(void) {
 	uint8_t snapshot[30];
 	memcpy(snapshot, tcp_bytes, sizeof(snapshot));
 
-	l3b_fix_mss(&p);
+	TEST_ASSERT_EQUAL(
+		set_mss_tcp(p.mbuf, p.transport_header.offset, 30, 1220),
+		MSS_MALFORMED,
+		"invalid header length"
+	);
 
 	TEST_ASSERT(
 		memcmp(tcp_bytes, snapshot, sizeof(snapshot)) == 0,
@@ -308,16 +313,24 @@ test_fix_mss_still_clamps_in_frame_options(void) {
 	tcp->data_off = (uint8_t)((20 + sizeof(opts)) / 4 << 4);
 	memcpy(tcp_bytes + 20, opts, sizeof(opts));
 
-	l3b_fix_mss(&p);
+	TEST_ASSERT_EQUAL(set_mss_packet(&p, 1220), MSS_OK, "IPv4 bypass");
+	TEST_ASSERT_EQUAL(tcp_bytes[22], 0xE1, "IPv4 unchanged");
+	rte_mbuf_refcnt_set(p.mbuf, 2);
+	TEST_ASSERT_EQUAL(
+		set_mss_tcp(p.mbuf, p.transport_header.offset, 24, 1220),
+		MSS_BUFFER,
+		"shared buffer"
+	);
+	TEST_ASSERT_EQUAL(tcp_bytes[22], 0xE1, "shared unchanged");
+	rte_mbuf_refcnt_set(p.mbuf, 1);
+	TEST_ASSERT_EQUAL(
+		set_mss_tcp(p.mbuf, p.transport_header.offset, 24, 1220),
+		MSS_OK,
+		"valid header"
+	);
 
-	TEST_ASSERT_EQUAL(
-		tcp_bytes[20 + 2],
-		(L3B_FIX_MSS_SIZE >> 8) & 0xFF,
-		"MSS high byte"
-	);
-	TEST_ASSERT_EQUAL(
-		tcp_bytes[20 + 3], L3B_FIX_MSS_SIZE & 0xFF, "MSS low byte"
-	);
+	TEST_ASSERT_EQUAL(tcp_bytes[20 + 2], 1220 >> 8, "MSS high byte");
+	TEST_ASSERT_EQUAL(tcp_bytes[20 + 3], 1220 & 0xFF, "MSS low byte");
 	free_packet(&p);
 	return TEST_SUCCESS;
 }

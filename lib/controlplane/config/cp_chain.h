@@ -9,7 +9,7 @@
 #include "lib/errors/errors.h"
 
 struct cp_chain_module {
-	char type[80];
+	char type[CP_MODULE_TYPE_LEN];
 	char name[CP_MODULE_NAME_LEN];
 };
 
@@ -30,8 +30,8 @@ struct cp_chain {
  * This is not a module config but module identifier config
  */
 struct cp_chain_module_config {
-	char type[80];
-	char name[80];
+	char type[CP_MODULE_TYPE_LEN];
+	char name[CP_MODULE_NAME_LEN];
 };
 
 struct cp_chain_config {

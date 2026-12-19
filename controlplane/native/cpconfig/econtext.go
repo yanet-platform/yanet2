@@ -42,6 +42,7 @@ func (m *build) contexts(workerCount uint64) (*shm.Ptr[layout.ConfigGenEctx], er
 	if !ok {
 		return nil, fmt.Errorf("allocate worker roots: %w", errZoneMemory)
 	}
+	m.modulePositions = map[*layout.CounterRegistry][]uint64{}
 	for worker := range roots {
 		m.worker = uint64(worker)
 		root, err := m.root()
@@ -54,6 +55,7 @@ func (m *build) contexts(workerCount uint64) (*shm.Ptr[layout.ConfigGenEctx], er
 		}
 		roots[worker].Set(root)
 	}
+	m.finishPositions(roots)
 	return &roots[0], nil
 }
 
@@ -524,7 +526,7 @@ func (m *build) chain(device *layout.DeviceEctx, path pathNames, chain *layout.C
 	for idx, named := range chain.Modules(int(chain.Length)) {
 		moduleType, moduleName := shm.String(named.Type[:]), shm.String(named.Name[:])
 		module := registry.LookupModule(&m.gen.ModuleRegistry, moduleType, moduleName)
-		if module == nil {
+		if module == nil || module.Retired != 0 {
 			return nil, fmt.Errorf(
 				"%w: module %s:%s in chain %q of function %q in pipeline %q",
 				ErrMissingModule, moduleType, moduleName, path.Chain, path.Function, path.Pipeline,
@@ -574,9 +576,11 @@ func (m *build) module(
 	}
 
 	modulePath := modulePathTags(path.Device, path.Pipeline, path.Function, path.Chain, moduleType, moduleName)
-	if err := m.storageFor(&built.CounterStorage, moduleTags(modulePath), &module.CounterRegistry); err != nil {
+	tags := moduleTags(modulePath)
+	if err := m.storageFor(&built.CounterStorage, tags, &module.CounterRegistry); err != nil {
 		return nil, err
 	}
+	m.trackPosition(built, tags)
 	if err := m.runtimeStorages(built, modulePath, module); err != nil {
 		return nil, fmt.Errorf("module %s:%s: %w", moduleType, moduleName, err)
 	}

@@ -1,6 +1,7 @@
 package unrdup_test
 
 import (
+	"context"
 	"net/netip"
 	"testing"
 
@@ -10,37 +11,39 @@ import (
 
 	"github.com/yanet-platform/xnetip"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
-	"github.com/yanet-platform/yanet2/controlplane/crud"
-	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	unrdup "github.com/yanet-platform/yanet2/modules/unrdup/controlplane"
 	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrduppb/v1"
 	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupshm"
 )
 
-// fakeHandle is a shared-memory handle whose release always succeeds.
-type fakeHandle struct{}
-
-func (m *fakeHandle) Free() error {
-	return nil
-}
+func identity(value byte) []byte { result := make([]byte, 32); result[0] = value; return result }
 
 // fakeBackend counts updates and records the sources and services of the
 // last published config; it finds nothing to delete in the dataplane.
 type fakeBackend struct {
+	stored   *unrdup.ModuleConfig
 	calls    int
 	sources  []xnetip.Network
 	services []unrdupshm.Service
 }
 
-func (m *fakeBackend) Update(name string, payload *unrdup.ModuleConfig) (crud.Handle, error) {
+func (m *fakeBackend) Apply(_ context.Context, name string, payload *unrdup.ModuleConfig, _ []byte, _ [][]byte) ([]byte, error) {
+	if payload == nil {
+		return nil, status.Error(codes.NotFound, name)
+	}
+	m.stored = payload
 	m.calls++
 	m.sources = payload.Sources()
 	m.services = payload.Services
-	return &fakeHandle{}, nil
+	return identity(7), nil
 }
 
-func (m *fakeBackend) Delete(name string) error {
-	return cpconfig.ErrNotFound
+func (m *fakeBackend) List() ([]string, error) { return nil, nil }
+func (m *fakeBackend) Show(name string) (*unrduppb.ShowConfigResponse, error) {
+	if m.stored == nil {
+		return nil, status.Error(codes.NotFound, name)
+	}
+	return &unrduppb.ShowConfigResponse{Name: name, Config: m.stored.ToProto(), Revision: identity(7)}, nil
 }
 
 // ipAddr returns the address message for valid address text.
@@ -63,13 +66,14 @@ func ipv6Net(network string) *commonpb.IPv6Network {
 func validConfig() *unrduppb.Config {
 	return &unrduppb.Config{
 		SourceV4: ipv4Net("10.0.0.1/32"),
-		SourceV6: ipv6Net("2001:db8:a::/96"),
+		SourceV6: ipv6Net("2001:db8:a::/128"),
 		Services: []*unrduppb.Service{
 			{
-				Vip:   ipAddr("192.0.2.1"),
-				Peers: []*commonpb.IPAddress{ipAddr("10.0.0.10")},
+				Vip:    ipAddr("192.0.2.1"),
+				Peers:  &unrduppb.AddressList{Members: []*commonpb.IPAddress{ipAddr("10.0.0.10")}},
+				Locals: &unrduppb.AddressList{}, Ingress: "port0", Incarnation: identity(1), ModuleIncarnation: identity(2), FanoutRate: 1, FanoutBurst: 2,
 				Endpoints: []*unrduppb.Endpoint{
-					{Port: 443, Protocol: unrduppb.Protocol_PROTOCOL_TCP},
+					{Port: 443, Protocol: unrduppb.Protocol_PROTOCOL_TCP, VsIncarnation: identity(3)},
 				},
 			},
 		},
@@ -96,7 +100,7 @@ func Test_UnrdupService_UpdateConfig_PublishesConvertedConfig(t *testing.T) {
 	stored := backend.services[0]
 	require.Equal(t, netip.MustParseAddr("192.0.2.1"), stored.VIP)
 	require.Equal(t, []netip.Addr{netip.MustParseAddr("10.0.0.10")}, stored.Peers)
-	require.Equal(t, []unrdupshm.Endpoint{{Port: 443, Proto: 6}}, stored.Endpoints)
+	require.Equal(t, []unrdupshm.Endpoint{{Port: 443, Proto: 6, VSIncarnation: [32]byte{3}}}, stored.Endpoints)
 }
 
 // Test_UnrdupService_UpdateConfig_OneSourceFamily verifies that a config
@@ -146,8 +150,9 @@ func Test_UnrdupService_UpdateConfig_BothTransportsOnOnePort(t *testing.T) {
 	config.Services[0].Endpoints = append(
 		config.Services[0].Endpoints,
 		&unrduppb.Endpoint{
-			Port:     443,
-			Protocol: unrduppb.Protocol_PROTOCOL_UDP,
+			VsIncarnation: identity(4),
+			Port:          443,
+			Protocol:      unrduppb.Protocol_PROTOCOL_UDP,
 		},
 	)
 
@@ -171,16 +176,9 @@ func Test_UnrdupService_UpdateConfig_RejectsInvalidConfig(t *testing.T) {
 		{
 			name: "same vip and port in two services",
 			request: withConfig(func(config *unrduppb.Config) {
-				second := &unrduppb.Service{
-					Vip:   ipAddr("192.0.2.1"),
-					Peers: []*commonpb.IPAddress{ipAddr("10.0.0.11")},
-					Endpoints: []*unrduppb.Endpoint{
-						{
-							Port:     443,
-							Protocol: unrduppb.Protocol_PROTOCOL_UDP,
-						},
-					},
-				}
+				second := validConfig().Services[0]
+				second.Incarnation = identity(5)
+				second.Endpoints[0].Protocol = unrduppb.Protocol_PROTOCOL_UDP
 				config.Services = append(config.Services, second)
 			}),
 		},
@@ -191,29 +189,24 @@ func Test_UnrdupService_UpdateConfig_RejectsInvalidConfig(t *testing.T) {
 			}),
 		},
 		{
-			name: "peer listed twice",
+			name: "invalid peer also listed as local",
 			request: withConfig(func(config *unrduppb.Config) {
-				config.Services[0].Peers = []*commonpb.IPAddress{
-					ipAddr("10.0.0.10"),
-					ipAddr("10.0.0.10"),
-				}
+				config.Services[0].Peers.Members = []*commonpb.IPAddress{ipAddr("0.1.2.3")}
+				config.Services[0].Locals = config.Services[0].Peers
 			}),
 		},
 		{
 			name: "peer address unspecified",
 			request: withConfig(func(config *unrduppb.Config) {
-				config.Services[0].Peers = []*commonpb.IPAddress{
+				config.Services[0].Peers.Members = []*commonpb.IPAddress{
 					ipAddr("0.0.0.0"),
 				}
 			}),
 		},
 		{
-			name: "peer of a family with no source",
+			name: "unusable source for dormant family",
 			request: withConfig(func(config *unrduppb.Config) {
-				config.SourceV6 = nil
-				config.Services[0].Peers = []*commonpb.IPAddress{
-					ipAddr("2001:db8:b::11"),
-				}
+				config.SourceV6 = ipv6Net("ff02::1/128")
 			}),
 		},
 		{
@@ -257,13 +250,9 @@ func Test_UnrdupService_UpdateConfig_RejectsInvalidConfig(t *testing.T) {
 		{
 			name: "endpoint served twice",
 			request: withConfig(func(config *unrduppb.Config) {
-				config.Services = append(config.Services, &unrduppb.Service{
-					Vip:   ipAddr("192.0.2.1"),
-					Peers: []*commonpb.IPAddress{ipAddr("10.0.0.11")},
-					Endpoints: []*unrduppb.Endpoint{
-						{Port: 443, Protocol: unrduppb.Protocol_PROTOCOL_TCP},
-					},
-				})
+				second := validConfig().Services[0]
+				second.Incarnation = identity(6)
+				config.Services = append(config.Services, second)
 			}),
 		},
 	}
@@ -317,12 +306,12 @@ func Test_UnrdupService_ShowConfig_RendersPublishedConfig(t *testing.T) {
 	require.Equal(t, xnetip.MustParseNetwork4("10.0.0.1/32"), sourceV4)
 	sourceV6, err := config.GetSourceV6().ToNetwork6()
 	require.NoError(t, err)
-	require.Equal(t, xnetip.MustParseNetwork6("2001:db8:a::/96"), sourceV6)
+	require.Equal(t, xnetip.MustParseNetwork6("2001:db8:a::/128"), sourceV6)
 	require.Len(t, config.GetServices(), 1)
 
 	stored := config.GetServices()[0]
 	require.Equal(t, ipAddr("192.0.2.1").GetAddr(), stored.GetVip().GetAddr())
-	require.Len(t, stored.GetPeers(), 1)
+	require.Len(t, stored.GetPeers().Members, 1)
 	require.Equal(t, uint32(443), stored.GetEndpoints()[0].GetPort())
 	require.Equal(
 		t,
@@ -360,7 +349,8 @@ func Test_UnrdupService_DeleteConfig_MissingConfig(t *testing.T) {
 	service := unrdup.NewUnrdupService(&fakeBackend{})
 
 	response, err := service.DeleteConfig(t.Context(), &unrduppb.DeleteConfigRequest{
-		Name: "unrdup0",
+		ExpectedRevision: identity(7),
+		Name:             "unrdup0",
 	})
 	require.Nil(t, response)
 	require.Equal(t, codes.NotFound, status.Code(err))

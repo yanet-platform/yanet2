@@ -41,7 +41,7 @@ dp_worker_ectx_and_gen_observed(
 	struct dp_worker *worker, struct config_gen_ectx *expected, uint64_t gen
 ) {
 	return ATOMIC_ADDR_OF(&worker->config_gen_ectx) == expected &&
-	       __atomic_load_n(&worker->gen, __ATOMIC_ACQUIRE) >= gen;
+	       __atomic_load_n(&worker->gen, __ATOMIC_ACQUIRE) == gen;
 }
 
 // Fixed sleep of the waits once their yield phase is exhausted.
@@ -228,9 +228,11 @@ dp_config_prepare_workers(
 	return 0;
 }
 
-int
-dp_config_prepare_gen(
-	struct dp_config *dp_config, struct cp_config_gen *config_gen
+static int
+prepare_generation(
+	struct dp_config *dp_config,
+	struct cp_config_gen *config_gen,
+	bool commit
 ) {
 	if (config_gen == NULL) {
 		return 0;
@@ -240,9 +242,15 @@ dp_config_prepare_gen(
 	const uint64_t gen_seq = config_gen->gen + 1;
 
 	pthread_mutex_lock(&commit_lock);
-	if (dp_config->committed_gen_seq == gen_seq) {
+	if (dp_config->committed_gen_seq == gen_seq &&
+	    ADDR_OF(&dp_config->committed_gen) == config_gen) {
 		pthread_mutex_unlock(&commit_lock);
 		return 0;
+	}
+	struct cp_config_gen_verdict *verdict = &config_gen->verdict;
+	if (commit && __atomic_load_n(&verdict->state, __ATOMIC_ACQUIRE) ==
+			      CP_CONFIG_GEN_VERDICT_ACCEPTED) {
+		goto record;
 	}
 
 	// The previous generation is released only after every worker
@@ -251,7 +259,6 @@ dp_config_prepare_gen(
 
 	// The state stays as the publisher set it: only the answer to a
 	// proposal stores it.
-	struct cp_config_gen_verdict *verdict = &config_gen->verdict;
 	verdict->error = 0;
 	verdict->worker = -1;
 	verdict->kind = CP_CONFIG_GEN_VERDICT_GENERATION;
@@ -267,6 +274,13 @@ dp_config_prepare_gen(
 		return -(int)verdict->error;
 	}
 
+	// A late control-plane check can still reject the prepared proposal.
+	// Only assignment may retain its address beyond the verdict.
+	if (!commit) {
+		pthread_mutex_unlock(&commit_lock);
+		return 0;
+	}
+record:
 	// Plain store: the record is touched only under this lock, by
 	// this process's assigner threads or harness round driver. No
 	// reader in another process exists.
@@ -276,15 +290,24 @@ dp_config_prepare_gen(
 	return 0;
 }
 
+int
+dp_config_prepare_gen(
+	struct dp_config *dp_config, struct cp_config_gen *config_gen
+) {
+	return prepare_generation(dp_config, config_gen, true);
+}
+
 // Prepares a proposed generation and answers the proposal.
 //
 // The state goes last, with release ordering: once the publisher reads
 // it, the dataplane keeps nothing of a refused generation.
 static int
 dp_config_answer(
-	struct dp_config *dp_config, struct cp_config_gen *config_gen
+	struct dp_config *dp_config,
+	struct cp_config_gen *config_gen,
+	bool commit
 ) {
-	int rc = dp_config_prepare_gen(dp_config, config_gen);
+	int rc = prepare_generation(dp_config, config_gen, commit);
 	__atomic_store_n(
 		&config_gen->verdict.state,
 		rc == 0 ? CP_CONFIG_GEN_VERDICT_ACCEPTED
@@ -334,7 +357,7 @@ dp_config_prepare_proposal(struct dp_config *dp_config) {
 	    CP_CONFIG_GEN_VERDICT_PENDING) {
 		return;
 	}
-	dp_config_answer(dp_config, proposal);
+	dp_config_answer(dp_config, proposal, false);
 }
 
 // Switches each worker to its context of a prepared generation.
@@ -370,7 +393,7 @@ dp_config_deliver_gen(
 ) {
 	pthread_mutex_t *round_lock = dp_config_external_round_lock(dp_config);
 	pthread_mutex_lock(round_lock);
-	int rc = dp_config_answer(dp_config, config_gen);
+	int rc = dp_config_answer(dp_config, config_gen, true);
 	if (rc == 0) {
 		dp_config_switch_worker_ectxs(dp_config, config_gen);
 	}

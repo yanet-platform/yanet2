@@ -1,6 +1,8 @@
 // Script boot time for one synchronous round linked with --wrap=clock_gettime.
 
 #include <errno.h>
+#include <stdlib.h>
+#include <string.h>
 #include <time.h>
 
 #include "dataplane_ut.inc.h"
@@ -23,6 +25,14 @@ __wrap_clock_gettime(clockid_t clock, struct timespec *instant) {
 	}
 	const uint64_t *samples = script->samples;
 	uint64_t reads = ++script->reads;
+	if (!samples) {
+		// Block briefly within the round so even a single CPU can run
+		// a concurrent writer between bursts of real clock reads.
+		if (reads % 32 == 0) {
+			nanosleep(&(struct timespec){.tv_nsec = 1}, NULL);
+		}
+		return __real_clock_gettime(clock, instant);
+	}
 	if (reads == script->gate) {
 		script->on_gate();
 	}
@@ -47,7 +57,9 @@ dataplane_ut_run_timed(
 	uint64_t *reads
 ) {
 	struct dataplane_ut_clock timer = {.samples = script};
-	dataplane_ut_set_clock(script ? &timer : NULL);
+	const char *mode = getenv("YANET_DATAPLANE_UT_YIELD_ON_CLOCK");
+	bool yield = mode && strcmp(mode, "1") == 0;
+	dataplane_ut_set_clock(script || yield ? &timer : NULL);
 	int status =
 		dataplane_ut_run(ut, worker_idx, device_ids, input, result);
 	dataplane_ut_set_clock(NULL);

@@ -39,6 +39,8 @@ func configOf(module *layout.CpModule) *layout.UnrdupModuleConfig {
 // configuration whose build failed part way takes the same walk.
 func destroy(config *layout.UnrdupModuleConfig) {
 	context := &config.CpModule.Entity.MemoryContext
+	shmalloc.ContextFree(context, unsafe.Pointer(config.AcceptedExport.Get()), uintptr(config.ExportSize))
+	shmalloc.ContextFree(context, unsafe.Pointer(config.RetiredIds.Get()), uintptr(config.RetiredCount)*32)
 
 	if classifier := config.Classifier4.Get(); classifier != nil {
 		classify.FreeNet4(&classifier.SrcAttr)
@@ -63,6 +65,7 @@ func destroy(config *layout.UnrdupModuleConfig) {
 	if services := config.Services.Get(); services != nil {
 		built := unsafe.Slice(services, config.ServiceCount)
 		for idx := range built {
+			shmalloc.ContextFree(context, unsafe.Pointer(built[idx].Locals.Get()), peerSize*uintptr(built[idx].LocalCount))
 			shmalloc.ContextFree(context, unsafe.Pointer(built[idx].Peers.Get()), peerSize*uintptr(built[idx].PeerCount))
 		}
 		shmalloc.ContextFree(context, unsafe.Pointer(services), serviceSize*uintptr(config.ServiceCount))

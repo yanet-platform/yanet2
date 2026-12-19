@@ -624,12 +624,11 @@ func (m *Dataplane) allocationMemory() []byte {
 	return m.memory.Bytes[:m.cpEnd]
 }
 
-// Deliver prepares a generation this process proposes and, once the
-// dataplane accepts it, hands it to the workers, as the proposal to a
-// dataplane without workers of its own does. It is a cpconfig.Deliver.
+// Deliver prepares a pending proposal or switches workers to a published
+// generation. It is a cpconfig.Deliver.
 //
 // The helper runs the commit handlers, prepares every worker's context
-// and, on acceptance, leaves every worker holding its context. A refusal
+// and, on publication, leaves every worker holding its context. A refusal
 // returns as an error wrapping ErrRefused and its errno, with the workers
 // left as they were. Any other failed delivery is kept as well: the next
 // request returns it and the test fails with it at its end.

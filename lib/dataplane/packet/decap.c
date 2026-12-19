@@ -1,6 +1,7 @@
 #include <netinet/in.h>
 #include <rte_ether.h>
 #include <rte_gre.h>
+#include <rte_ip.h>
 #include <rte_tcp.h>
 #include <rte_udp.h>
 
@@ -75,6 +76,18 @@ packet_decap(struct packet *packet) {
 	uint16_t next_transport = packet->transport_header.type;
 	uint16_t next_offset = packet->transport_header.offset;
 	uint16_t next_ether_type = packet->network_header.type;
+	uint32_t flow_label = packet->flow_label;
+	if (next_ether_type == rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6)) {
+		uint16_t offset = packet->network_header.offset;
+		if (packet_data_len(packet) <
+		    offset + sizeof(struct rte_ipv6_hdr)) {
+			return -1;
+		}
+		const struct rte_ipv6_hdr *outer = rte_pktmbuf_mtod_offset(
+			packet->mbuf, const struct rte_ipv6_hdr *, offset
+		);
+		flow_label = rte_be_to_cpu_32(outer->vtc_flow) & 0x000FFFFF;
+	}
 
 	if (next_transport == IPPROTO_GRE) {
 		if (packet_skip_gre(packet, &next_transport, &next_offset)) {
@@ -146,6 +159,7 @@ packet_decap(struct packet *packet) {
 	// And transport_header meta
 	packet->transport_header.type = next_transport;
 	packet->transport_header.offset = next_offset - tun_hdrs_size;
+	packet->flow_label = flow_label;
 
 	return 0;
 }

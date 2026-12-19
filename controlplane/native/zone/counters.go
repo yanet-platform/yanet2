@@ -314,7 +314,11 @@ func readCounter(group *CounterGroup, index map[string]int, handles []shm.Ptr[by
 	values := make([]uint64, size)
 	if size != 0 && handles != nil {
 		if first := handles[nameIdx].Get(); first != nil {
-			copy(values, unsafe.Slice((*uint64)(unsafe.Pointer(first)), size))
+			// A pin keeps the storage alive, but a new owner can clear a retired slot.
+			words := unsafe.Slice((*uint64)(unsafe.Pointer(first)), size)
+			for idx := range words {
+				values[idx] = atomic.LoadUint64(&words[idx])
+			}
 		}
 	}
 	group.Counters[counter].Values[worker] = values

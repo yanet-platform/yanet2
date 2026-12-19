@@ -86,7 +86,7 @@ func Test_CountersByTagsRequest_Validate(t *testing.T) {
 					Value: strings.Repeat("v", ynpb.MaxCounterTagValueLen),
 				}},
 			},
-			message: "tags[0]: value must be shorter than 80 bytes",
+			message: "tags[0]: value must be shorter than 256 bytes",
 		},
 		{
 			name: "valid tag at usable limits",
@@ -143,7 +143,7 @@ func Test_CounterTag_Validate(t *testing.T) {
 			tag: &ynpb.CounterTag{
 				Value: strings.Repeat("v", ynpb.MaxCounterTagValueLen),
 			},
-			message: "value must be shorter than 80 bytes",
+			message: "value must be shorter than 256 bytes",
 		},
 	}
 

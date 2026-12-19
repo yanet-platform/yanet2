@@ -203,10 +203,6 @@ func TestCountersByTagsRejectsBadQuery(t *testing.T) {
 	}
 }
 
-// tagFieldLen mirrors the fixed size of the C counter_tag key and value
-// fields.
-const tagFieldLen = 80
-
 // A tag the fixed-size C fields cannot carry fails the call instead of
 // being silently truncated into a predicate for a different tag set.
 func TestCountersByTagsRejectsBadTag(t *testing.T) {
@@ -218,13 +214,13 @@ func TestCountersByTagsRejectsBadTag(t *testing.T) {
 	}{
 		{
 			name: "over-long key",
-			tag:  zone.CounterTag{Key: strings.Repeat("k", tagFieldLen)},
+			tag:  zone.CounterTag{Key: strings.Repeat("k", len(layout.CounterTag{}.Key))},
 		},
 		{
 			name: "over-long value",
 			tag: zone.CounterTag{
 				Key:   "device",
-				Value: strings.Repeat("v", tagFieldLen),
+				Value: strings.Repeat("v", len(layout.CounterTag{}.Value)),
 			},
 		},
 		{

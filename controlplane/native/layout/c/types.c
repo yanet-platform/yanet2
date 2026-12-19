@@ -98,7 +98,6 @@ enum native_layout_modules {
 	native_layout_l3b_ip6 = ip_family_ip6,
 	native_layout_l3b_real_disabled = real_state_disabled,
 	native_layout_l3b_real_enabled = real_state_enabled,
-	native_layout_l3b_flag_fix_mss = L3B_FLAG_FIX_MSS,
 	native_layout_l3b_flag_pure_l3 = L3B_FLAG_PURE_L3,
 	native_layout_l3b_dscp_mark_never = L3B_DSCP_MARK_NEVER,
 	native_layout_l3b_dscp_mark = L3B_DSCP_MARK,
@@ -151,6 +150,8 @@ enum native_layout_modules {
 // can take, so its geometry and statuses come as values instead.
 enum native_layout_state {
 	native_layout_l3s_index_size = L3S_INDEX_SIZE,
+	native_layout_l3b_flag_udp_ops = L3B_FLAG_UDP_OPS,
+	native_layout_l3b_flag_gre = L3B_FLAG_GRE,
 	native_layout_l3s_extra_buckets = L3S_EXTRA_BUCKETS,
 	native_layout_fwmap_promote_value_keep_old =
 		FWMAP_PROMOTE_VALUE_KEEP_OLD,
@@ -233,6 +234,8 @@ enum native_layout_verdict {
 enum native_layout_counters {
 	native_layout_counter_invalid = COUNTER_INVALID,
 	native_layout_counter_name_chunk_len = COUNTER_NAME_CHUNK_LEN,
+	native_layout_counter_managed_pair = COUNTER_FLAG_MANAGED_PAIR,
+	native_layout_counter_managed_words = COUNTER_MANAGED_WORDS,
 };
 
 int

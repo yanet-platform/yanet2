@@ -127,6 +127,9 @@ struct module_ectx {
 	// size. Opaque to the control plane; filled by the module's
 	// execution-context commit handler during the absolutization pass.
 	void *abs_module_prepared;
+	// Adjacent placement in this worker's chain, valid during packet
+	// handling.
+	struct module_ectx *abs_next;
 
 	// What the control plane keeps: the addresses of everything above by
 	// relative address, and the address of the array of absolute storage
@@ -694,6 +697,8 @@ struct config_gen_ectx {
 	// links stays empty.
 	uint64_t object_count;
 	struct object_ectx **objects;
+	// One-based index into this generation's objects. Zero means idle.
+	uint64_t pending_object;
 
 	// Per-worker scratch front reused across worker rounds.
 	//

@@ -31,7 +31,8 @@ type nativeAttachment struct {
 //
 // A failed attach releases the mapping. A bus fault requires a process
 // restart against the new arena.
-func attachNative(cfg agent.AttachConfig, name string, deadline time.Time, log *zap.Logger) (*nativeAttachment, error) {
+func attachNative(cfg agent.AttachConfig, name string, opts *options) (*nativeAttachment, error) {
+	log := opts.Log
 	path := cfg.MemoryPath.Unwrap()
 	instanceID := cfg.InstanceID.Unwrap()
 	log.Debug("mapping shared memory",
@@ -40,7 +41,7 @@ func attachNative(cfg agent.AttachConfig, name string, deadline time.Time, log *
 		zap.Stringer("size", cfg.MemoryRequirements),
 	)
 
-	storage, err := attachReady(path, deadline, log)
+	storage, err := attachReady(path, opts.ReadyDeadline, log)
 	if err != nil {
 		return nil, fmt.Errorf("failed to attach to shared memory %q: %w", path, err)
 	}
@@ -50,7 +51,7 @@ func attachNative(cfg agent.AttachConfig, name string, deadline time.Time, log *
 			storage.Close(),
 		)
 	}
-	owner, err := agent.Attach(storage.Instances[instanceID], name, uint64(cfg.MemoryRequirements.Unwrap()))
+	owner, err := agent.AttachGuarded(storage.Instances[instanceID], name, uint64(cfg.MemoryRequirements.Unwrap()), opts.CheckGeneration, opts.RegistrationGuard)
 	if err != nil {
 		return nil, errors.Join(
 			fmt.Errorf("failed to attach agent to shared memory: %w", err),

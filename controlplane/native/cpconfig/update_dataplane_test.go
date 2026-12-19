@@ -1039,6 +1039,93 @@ func Test_UpdateModules_GenerationCheckRefusalFreesCopy(t *testing.T) {
 	requireLeftAsFound(t, before, memory, module)
 }
 
+// Test_UpdateModules_DeliveryFailure verifies that only preparation can
+// abort publication and a failed switch keeps the old worker roots alive.
+func Test_UpdateModules_DeliveryFailure(t *testing.T) {
+	for _, phase := range []string{"prepare", "switch"} {
+		t.Run(phase, func(t *testing.T) {
+			memory := newPublishedFixture(t)
+			instance := memory.Instance()
+			before := sharedState(memory)
+			failure := errors.New("delivery failed")
+			deliver := cpconfig.WithDelivery(func(dp *layout.DpConfig, gen *layout.CpConfigGen) error {
+				if gen.Verdict.State == layout.CpConfigGenVerdictPending {
+					require.NoError(t, memory.Deliver(dp, gen))
+					require.EqualValues(t, layout.CpConfigGenVerdictAccepted, gen.Verdict.State)
+					if phase == "switch" {
+						return nil
+					}
+				}
+				return failure
+			})
+			err := cpconfig.UpdateModules(instance, nil, deliver)
+			require.Nil(t, instance.Cp.Proposal.Load())
+			require.Same(t, before.Published, instance.Dp.CommittedGen.Get())
+			if phase == "prepare" {
+				require.ErrorIs(t, err, failure)
+				requireLeftAsFound[*layout.CpModule](t, before, memory)
+				requireWorkersRunPublished(t, memory)
+				return
+			}
+			require.NoError(t, err)
+			installed := instance.Cp.CpConfigGen.Load()
+			require.Equal(t, before.Published.Gen+1, installed.Gen)
+			require.EqualValues(t, 1, before.Published.Refcnt)
+			workers := unsafe.Slice(instance.Dp.Workers.Get(), instance.Dp.WorkerCount)
+			for idx := range workers {
+				require.Same(t, before.Roots[idx], workers[idx].Get().ConfigGenEctx.Load())
+			}
+		})
+	}
+}
+
+// Test_UpdateModules_InstallReservations verifies that even partial reservations
+// unwind before delivery and that a failed reservation cannot publish.
+func Test_UpdateModules_InstallReservations(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fail string
+		want string
+	}{
+		{"check refused", "c", "c"},
+		{"second reservation refused", "b", "cabBA"},
+		{"published before release", "", "cabipBAd"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			memory := newPublishedFixture(t)
+			before := sharedState(memory)
+			module := newBlackhole(t, memory, "late")
+			refused := errors.New("reservation refused")
+			trace := make([]byte, 0, 8)
+			step := func(event byte) error {
+				trace = append(trace, event)
+				if tc.fail == string(event) {
+					return refused
+				}
+				return nil
+			}
+			err := cpconfig.UpdateModules(memory.Instance(), []*layout.CpModule{module},
+				cpconfig.WithInstallReservation(func() error { return step('a') }, func() { step('A') }),
+				cpconfig.WithInstallReservation(func() error { return step('b') }, func() { step('B') }),
+				cpconfig.WithInstallCheck(func() error { return step('c') }),
+				cpconfig.WithInstall(func() { step('i') }),
+				cpconfig.WithPublished(func() { step('p') }),
+				cpconfig.WithDelivery(memory.BeforeSwitch(func(*layout.DpConfig, *layout.CpConfigGen) { step('d') })),
+			)
+			require.Equal(t, tc.want, string(trace))
+			if tc.fail != "" {
+				require.ErrorIs(t, err, refused)
+				requireLeftAsFound(t, before, memory, module)
+				requireWorkersRunPublished(t, memory)
+				require.Same(t, before.Published, memory.Instance().Dp.CommittedGen.Get())
+				return
+			}
+			require.NoError(t, err)
+			requireWorkersRunPublished(t, memory)
+		})
+	}
+}
+
 // newBlackhole returns a blackhole configuration of the name with extra
 // own counters of one value each.
 func newBlackhole(t testing.TB, memory *publishedFixture, name string, extra ...string) *layout.CpModule {

@@ -23,6 +23,8 @@ enum packet_flag {
 	// A sync packet emitted by a local fwstate; a downstream fwstate
 	// passes it through instead of applying it as external sync.
 	PACKET_FLAG_FWSTATE_SYNC_INTERNAL,
+	// The adjacent stage has synchronously completed this packet.
+	PACKET_FLAG_NEXT_COMPLETE,
 };
 
 struct rte_mbuf;

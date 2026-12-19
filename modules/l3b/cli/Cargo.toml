@@ -10,9 +10,6 @@ workspace = true
 
 [dependencies]
 ync.workspace = true
-commonpb.workspace = true
-filterpb.workspace = true
-tabled = { workspace = true, features = ["derive"] }
 log.workspace = true
 clap.workspace = true
 prost.workspace = true
