@@ -836,6 +836,31 @@ func Test_Rust_GenericViewOfDescriptors(t *testing.T) {
 	})
 }
 
+// Test_Rust_GenericViewOfOwnRun verifies that a record of no generic
+// arguments named by its path takes a generic view over the run among its
+// own members, its element the type argument, and that the views check the
+// run's element.
+func Test_Rust_GenericViewOfOwnRun(t *testing.T) {
+	options := rustExternOptions(t, buildSDKFixture(t, "--cfg", "own_run"), map[string]string{
+		"yanet_sys::slab::SlabStorage": "Storage",
+		"yanet_sys::WheelStorage":      "Wheel",
+	})
+	require.NoError(t, run(options, []string{"yanet_sys::Components"}))
+	source, err := os.ReadFile(options.Output)
+	require.NoError(t, err)
+	require.Regexp(t, `Wheel\s+mirrors\.Wheel\[Budget\]\n`, string(source))
+	require.Regexp(t, `type Budget struct`, string(source))
+	wheel := slabMirror + `
+type Wheel[E any] struct {
+	Head  uint64
+	Nodes shm.VSlice[E]
+}
+`
+	requireMirror(t, options, wheel, []driftCase{
+		{"wrong element", "Nodes shm.VSlice[E]", "Nodes shm.VSlice[uint32]", "cannot use &view.Nodes"},
+	})
+}
+
 // Test_Rust_RejectsDeepDescriptor verifies that a descriptor below a
 // generic external view's direct members, which no type argument of the
 // view reaches, fails generation naming the member, whether a record, an

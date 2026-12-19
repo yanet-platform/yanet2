@@ -460,8 +460,10 @@ func (m *rustFrontend) lower(original dwarf.Type) (storageType, error) {
 			m.externals[key] = true
 			external = &externalType{memoryLayout: layout, Identity: info.Name, Name: view.Name, Package: view.Package, Pinned: true}
 			// A type of no generic arguments has one instance, which its
-			// path names as its full name does.
-			if key == base && info.Name != base {
+			// path names as its full name does. Its view is still generic
+			// over descriptors among its own members, whose elements the
+			// consumer's views spell.
+			if key == base && (info.Name != base || m.types.OwnsDescriptor(typ)) {
 				external.Base = base
 			}
 		}
@@ -647,6 +649,14 @@ func (m *rustFrontend) instance(view *externalType, typ *dwarf.StructType) error
 		view.Members = members
 	}
 	return nil
+}
+
+// OwnsDescriptor reports whether a direct member of a record is a slice
+// descriptor.
+func (m *rustTypes) OwnsDescriptor(typ *dwarf.StructType) bool {
+	return slices.ContainsFunc(typ.Field, func(field *dwarf.StructField) bool {
+		return m.Descriptor(field.Type)
+	})
 }
 
 // Descriptor reports whether a type is a slice descriptor, a record's run of

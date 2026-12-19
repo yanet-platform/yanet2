@@ -243,6 +243,15 @@ pub struct Classifier {
     table: slab::Nested<u32>,
 }
 
+/// A component's record of no generic arguments, whose own member is a run
+/// of an element its crate fixes.
+#[cfg(own_run)]
+#[repr(C)]
+pub struct WheelStorage {
+    head: u64,
+    nodes: dp::vslice::VSlice<Budget>,
+}
+
 /// A slab placed per worker and in place.
 #[repr(C)]
 pub struct Components {
@@ -250,6 +259,8 @@ pub struct Components {
     peers: slab::SlabStorage<B>,
     #[cfg(nested_mirror)]
     classifier: Classifier,
+    #[cfg(own_run)]
+    wheel: WheelStorage,
 }
 
 /// A value of one worker's slot.
