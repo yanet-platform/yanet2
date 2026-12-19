@@ -26,7 +26,7 @@ func requireJoinMatchesReference(t *testing.T, left, right *classify.Stage) {
 	t.Helper()
 	memory := layOut(make([]byte, memorySize))
 	table := alloc[layout.ValueTable](memory)
-	joint, err := left.Join(right, table, &memory.Context, "joint")
+	joint, err := left.Join(right, table, &memory.Entity.MemoryContext, "joint")
 	require.NoError(t, err)
 
 	want := joinReference(left, right)
@@ -49,9 +49,9 @@ func Test_Join_MatchesReference(t *testing.T) {
 			require.NoError(t, err)
 			memory := layOut(make([]byte, memorySize))
 			attr := alloc[layout.ClassifyAttrNet6](memory)
-			nets, err := classify.CompileNet6(randomNet6Rules(seed, count), attr, &memory.Context, "net6")
+			nets, err := classify.CompileNet6(randomNet6Rules(seed, count), attr, &memory.Entity, "net6")
 			require.NoError(t, err)
-			defer classify.FreeNet6(attr)
+			defer classify.FreeNet6(attr, &memory.Entity)
 			requireJoinMatchesReference(t, lines.Stage(), devices.Stage())
 			requireJoinMatchesReference(t, devices.Stage(), nets.Stage())
 		})
@@ -70,7 +70,7 @@ func Test_Join_RefusesStagesOfOtherRuleCounts(t *testing.T) {
 	table := alloc[layout.ValueTable](memory)
 	free := shmalloc.FreeSize(&memory.Allocator)
 
-	_, err = left.Stage().Join(right.Stage(), table, &memory.Context, "joint")
+	_, err = left.Stage().Join(right.Stage(), table, &memory.Entity.MemoryContext, "joint")
 	require.ErrorIs(t, err, classify.ErrInvalidRule)
 	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
 }
@@ -81,17 +81,17 @@ func Test_Join_ZeroStagesJoinAsEmpty(t *testing.T) {
 	memory := layOut(make([]byte, memorySize))
 	table := alloc[layout.ValueTable](memory)
 	free := shmalloc.FreeSize(&memory.Allocator)
-	joint, err := (&classify.Stage{}).Join(&classify.Stage{}, table, &memory.Context, "joint")
+	joint, err := (&classify.Stage{}).Join(&classify.Stage{}, table, &memory.Entity.MemoryContext, "joint")
 	require.NoError(t, err)
 
 	require.Equal(t, [][]uint32{{0}}, classifytest.Table(table), "the table")
 	require.Zero(t, joint.GroupCount(), "the joint's pairs")
 	require.Zero(t, joint.MaxValue(), "the joint's largest class")
 
-	require.False(t, memory.Context.FirstChild.IsNil())
-	classify.BindJoint(table).Release(&memory.Context, nil)
+	require.False(t, memory.Entity.MemoryContext.FirstChild.IsNil())
+	classify.BindJoint(table).Release(&memory.Entity.MemoryContext, &memory.Entity)
 	require.True(t, table.MemoryContext.IsNil())
-	require.True(t, memory.Context.FirstChild.IsNil())
+	require.True(t, memory.Entity.MemoryContext.FirstChild.IsNil())
 	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator))
 }
 
@@ -190,11 +190,11 @@ func Test_Join_ExhaustedLeavesTableZeroed(t *testing.T) {
 			nativetest.LeaveOnly(t, &memory.Allocator, tc.kept...)
 			free := shmalloc.FreeSize(&memory.Allocator)
 
-			_, err := left.Stage().Join(right.Stage(), table, &memory.Context, "joint")
+			_, err := left.Stage().Join(right.Stage(), table, &memory.Entity.MemoryContext, "joint")
 			require.ErrorIs(t, err, shmalloc.ErrNoMemory)
 			requireZeroed(t, table, "the table")
 			require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
-			require.True(t, memory.Context.FirstChild.IsNil(), "the table's memory context is unlinked")
+			require.True(t, memory.Entity.MemoryContext.FirstChild.IsNil(), "the table's memory context is unlinked")
 		})
 	}
 }
@@ -283,7 +283,7 @@ func Test_Join_ScratchDoesNotGrowWithPairsSharingLeftGroup(t *testing.T) {
 		var before, after runtime.MemStats
 		runtime.GC()
 		runtime.ReadMemStats(&before)
-		_, err := left.Stage().Join(right.Stage(), table, &memory.Context, "joint")
+		_, err := left.Stage().Join(right.Stage(), table, &memory.Entity.MemoryContext, "joint")
 		runtime.ReadMemStats(&after)
 		require.NoError(t, err)
 		return after.TotalAlloc - before.TotalAlloc

@@ -12,6 +12,7 @@
 #include "lib/controlplane/config/econtext.h"
 #include "lib/dataplane/pipeline/schedule.h"
 
+#include "lib/dataplane/config/vmap_lpm.h"
 #include "lib/dataplane/config/zone.h"
 
 #include "lib/dataplane/module/module.h"
@@ -49,7 +50,7 @@ route_count_packet(
 
 static uint32_t
 route_handle_v4(
-	const struct route_fib *fib,
+	const struct route_fib_prepared *roots,
 	struct packet *packet,
 	enum route_drop_reason *drop_reason
 ) {
@@ -76,12 +77,12 @@ route_handle_v4(
 
 	// Past the TTL check a miss is the only remaining way to fail.
 	*drop_reason = ROUTE_DROP_NO_ROUTE;
-	return lpm_lookup(&fib->lpm_v4, 4, (uint8_t *)&header->dst_addr);
+	return lpm4_lookup(roots->lpm_v4, (uint8_t *)&header->dst_addr);
 }
 
 static uint32_t
 route_handle_v6(
-	const struct route_fib *fib,
+	const struct route_fib_prepared *roots,
 	struct packet *packet,
 	enum route_drop_reason *drop_reason
 ) {
@@ -98,7 +99,7 @@ route_handle_v6(
 
 	// Past the hop limit check a miss is the only remaining way to fail.
 	*drop_reason = ROUTE_DROP_NO_ROUTE;
-	return lpm_lookup(&fib->lpm_v6, 16, header->dst_addr.a);
+	return lpm_lookup(roots->lpm_v6, 16, header->dst_addr.a);
 }
 
 static void
@@ -184,6 +185,9 @@ route_handle_packets(
 		cp_object
 	);
 	const struct route_fib *fib = &fib_object->fib;
+	const struct route_fib_prepared *roots =
+		(const struct route_fib_prepared *)
+			link->abs_object_ectx->abs_object_prepared;
 	struct counter_storage *routes_storage = link->abs_counter_storage;
 
 	struct packet *packet;
@@ -197,12 +201,12 @@ route_handle_packets(
 		if (packet->network_header.type ==
 		    rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4)) {
 			route_list_id =
-				route_handle_v4(fib, packet, &drop_reason);
+				route_handle_v4(roots, packet, &drop_reason);
 			counters = &route_config->counters_v4;
 		} else if (packet->network_header.type ==
 			   rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6)) {
 			route_list_id =
-				route_handle_v6(fib, packet, &drop_reason);
+				route_handle_v6(roots, packet, &drop_reason);
 			counters = &route_config->counters_v6;
 		} else {
 			route_count_packet(
@@ -289,6 +293,28 @@ route_module_commit(struct dp_config *dp_config, struct cp_module *cp_module) {
 	(void)cp_module;
 }
 
+// Resolves the roots of a FIB's trees into the object's per-context
+// buffer, or refuses the generation with the errno of the first tree that
+// does not resolve.
+static int
+route_fib_commit_ectx(
+	struct object_ectx *object_ectx, struct cp_object *cp_object
+) {
+	struct route_fib_object *fib_object =
+		container_of(cp_object, struct route_fib_object, cp_object);
+	struct route_fib_prepared *roots =
+		(struct route_fib_prepared *)object_ectx->abs_object_prepared;
+	int rc = lpm_resolve(
+		&cp_object->entity, &fib_object->fib.lpm_v6, &roots->lpm_v6
+	);
+	if (rc != 0) {
+		return rc;
+	}
+	return lpm_resolve(
+		&cp_object->entity, &fib_object->fib.lpm_v4, &roots->lpm_v4
+	);
+}
+
 // The object factory shares the module factory's translation unit.
 //
 // An executable that loads the module links only its dataplane library
@@ -305,6 +331,8 @@ new_object_route_fib() {
 	snprintf(
 		object->name, sizeof(object->name), "%s", ROUTE_FIB_OBJECT_TYPE
 	);
+	object->commit_ectx_handler = route_fib_commit_ectx;
+	object->prepared_size = sizeof(struct route_fib_prepared);
 
 	return object;
 }

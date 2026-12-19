@@ -3,25 +3,23 @@
 package lpm
 
 import (
-	"github.com/yanet-platform/yanet2/controlplane/native/internal/registry"
+	"fmt"
+
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
-// Free returns the pages of a tree and its chunk directory and unlinks
-// its memory context.
+// Free returns the pages of a tree, unlinks a slice of several extents
+// from the entity that owns the tree and unlinks the tree's memory
+// context, which leaves the tree zeroed.
 //
-// The page count and the directory pointer are left as they are; only
-// the memory context is zeroed.
-func Free(tree *layout.Lpm) {
-	context := &tree.MemoryContext
-	if pages := tree.Pages.Get(); pages != nil {
-		chunkCount := (tree.PageCount + chunkSize - 1) / chunkSize
-		directory := registry.Slice(pages, chunkCapacity(chunkCount))
-		for idx := range chunkCount {
-			shmalloc.FreeArray(context, registry.Slice(directory[idx].Get(), chunkSize))
-		}
-		shmalloc.FreeArray(context, directory)
+// It is safe on a zeroed tree. A slice of several extents must be freed
+// with the entity that links it, or Free panics with the refusal, as a
+// misuse of the allocator does.
+func Free(tree *layout.Lpm, entity *layout.CpEntity) {
+	if err := sdk.FreeVSlice(&tree.MemoryContext, entity, pageSlice(tree)); err != nil {
+		panic(fmt.Errorf("lpm: free a tree: %w", err))
 	}
-	shmalloc.ContextFini(context)
+	shmalloc.ContextFini(&tree.MemoryContext)
 }

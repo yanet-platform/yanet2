@@ -52,8 +52,8 @@ func destroy(config *layout.MirrorModuleConfig) {
 	ip4 := &config.ClassifierIp4
 	classify.FreeDevice(&ip4.DevAttr)
 	classify.FreeLine(&ip4.VlanAttr)
-	classify.FreeNet4(&ip4.Net4SrcAttr)
-	classify.FreeNet4(&ip4.Net4DstAttr)
+	classify.FreeNet4(&ip4.Net4SrcAttr, &config.CpModule.Entity)
+	classify.FreeNet4(&ip4.Net4DstAttr, &config.CpModule.Entity)
 	classify.FreeJoin(&ip4.DevVlanJoint)
 	classify.FreeJoin(&ip4.NetsJoint)
 	classify.FreeJoin(&ip4.RootJoint)
@@ -62,8 +62,8 @@ func destroy(config *layout.MirrorModuleConfig) {
 	ip6 := &config.ClassifierIp6
 	classify.FreeDevice(&ip6.DevAttr)
 	classify.FreeLine(&ip6.VlanAttr)
-	classify.FreeNet6(&ip6.Net6SrcAttr)
-	classify.FreeNet6(&ip6.Net6DstAttr)
+	classify.FreeNet6(&ip6.Net6SrcAttr, &config.CpModule.Entity)
+	classify.FreeNet6(&ip6.Net6DstAttr, &config.CpModule.Entity)
 	classify.FreeJoin(&ip6.DevVlanJoint)
 	classify.FreeJoin(&ip6.NetsJoint)
 	classify.FreeJoin(&ip6.RootJoint)

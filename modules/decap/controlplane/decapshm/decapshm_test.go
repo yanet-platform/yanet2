@@ -23,8 +23,7 @@ import (
 )
 
 // manyPrefixes returns count /25 prefixes over distinct second octets,
-// each splitting two pages off the ipv4 tree, so 40 of them outgrow five
-// page chunks.
+// each splitting two pages off the ipv4 tree.
 func manyPrefixes(count int) []netip.Prefix {
 	prefixes := make([]netip.Prefix, 0, count)
 	for idx := range count {
@@ -115,61 +114,23 @@ func Test_NewConfig_RefusesInvalidInput(t *testing.T) {
 	}
 }
 
-// Test_AddPrefix_RefusesInvalidPrefix verifies that a prefix naming no
-// network is refused before the configuration is touched.
-//
-// The module heads no configuration, so any write to its trees would
-// fault.
-func Test_AddPrefix_RefusesInvalidPrefix(t *testing.T) {
-	cases := []struct {
-		name   string
-		prefix netip.Prefix
-	}{
-		{name: "zero prefix"},
-		{name: "prefix longer than its address", prefix: netip.PrefixFrom(netip.MustParseAddr("10.0.0.0"), 33)},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			require.ErrorIs(t, decapshm.AddPrefix(&layout.CpModule{}, tc.prefix), decapshm.ErrInvalidPrefix)
-		})
-	}
-}
-
 // Test_NewConfig_ExhaustionFreesEverything verifies that a decap build
-// the agent's memory runs out for fails as exhausted where it ran out,
-// gives the agent back every byte, unlinks its memory contexts and
-// returns its hold on the agent.
+// the agent's memory runs out for at any of its allocations fails as
+// exhausted, gives the agent back every byte, unlinks its memory contexts
+// and returns its hold on the agent.
 func Test_NewConfig_ExhaustionFreesEverything(t *testing.T) {
-	chunk := unsafe.Sizeof(layout.LpmPage{}) * 16
-	cases := []struct {
-		name string
-		// Each case leaves the agent free blocks for only some requests
-		// and names the step of the build that runs out.
-		kept  []uintptr
-		place string
-	}{
-		{name: "no room for the configuration", place: "allocate decap module"},
-		{name: "no room for the module counters", kept: []uintptr{unsafe.Sizeof(layout.DecapModuleConfig{})}, place: "register"},
-		{name: "no room for the ipv4 tree", kept: []uintptr{chunk}, place: "init ipv4 prefix tree"},
-		{name: "no room for the ipv6 tree", kept: []uintptr{2 * chunk}, place: "init ipv6 prefix tree"},
-		{name: "no room for the prefixes", kept: []uintptr{4 * chunk}, place: "add prefix"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			owner := newOwner()
-			allocator := &owner.Agent.BlockAllocator
-			nativetest.LeaveOnly(t, allocator, tc.kept...)
-			free := shmalloc.FreeSize(allocator)
+	owner := newOwner()
+	prefixes := append(manyPrefixes(40), netip.MustParsePrefix("2001:db8::/32"))
 
-			_, err := decapshm.NewConfig(owner, "d", manyPrefixes(40))
-
-			require.ErrorIs(t, err, shmalloc.ErrNoMemory)
-			require.ErrorContains(t, err, tc.place)
-			require.Equal(t, free, shmalloc.FreeSize(allocator), "the agent's free bytes")
-			require.True(t, owner.Agent.MemoryContext.FirstChild.IsNil(), "the agent's memory contexts")
-			require.Zero(t, owner.Agent.LoadedEntityCount, "the agent's holds")
-		})
-	}
+	nativetest.FailEachAllocation(t, &owner.Agent.BlockAllocator, func() error {
+		module, err := decapshm.NewConfig(owner, "d", prefixes)
+		if err == nil {
+			err = decapshm.FreeConfig(module)
+		}
+		require.True(t, owner.Agent.MemoryContext.FirstChild.IsNil(), "the agent's memory contexts")
+		require.Zero(t, owner.Agent.LoadedEntityCount, "the agent's holds")
+		return err
+	})
 }
 
 // Test_FreeConfig_ReturnsEveryByte verifies that freeing a decap

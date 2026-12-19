@@ -61,7 +61,7 @@ func fragmentProperty(t *rapid.T) {
 	attr := alloc[layout.ClassifyAttrIpfrag](memory)
 	fragments, err := classify.CompileFragment(rules)
 	require.NoError(t, err)
-	require.NoError(t, fragments.Commit(attr, &memory.Context, "ipfrag"))
+	require.NoError(t, fragments.Commit(attr, &memory.Entity.MemoryContext, "ipfrag"))
 
 	err = checkStage(
 		fragments.Stage(),
@@ -103,10 +103,10 @@ func Test_FragmentCommit_ExhaustedLeavesAttributeZeroed(t *testing.T) {
 			nativetest.LeaveOnly(t, &memory.Allocator, tc.kept...)
 			free := shmalloc.FreeSize(&memory.Allocator)
 
-			require.ErrorIs(t, fragments.Commit(attr, &memory.Context, "ipfrag"), shmalloc.ErrNoMemory)
+			require.ErrorIs(t, fragments.Commit(attr, &memory.Entity.MemoryContext, "ipfrag"), shmalloc.ErrNoMemory)
 			requireZeroed(t, attr, "the attribute")
 			require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
-			require.True(t, memory.Context.FirstChild.IsNil(), "the table's memory context is unlinked")
+			require.True(t, memory.Entity.MemoryContext.FirstChild.IsNil(), "the table's memory context is unlinked")
 		})
 	}
 }
@@ -120,12 +120,12 @@ func Test_FreeFragment_ReturnsEveryByte(t *testing.T) {
 	free := shmalloc.FreeSize(&memory.Allocator)
 	fragments, err := classify.CompileFragment([]classify.FragmentRule{{Fragment: classify.FragmentNone}})
 	require.NoError(t, err)
-	require.NoError(t, fragments.Commit(attr, &memory.Context, "ipfrag"))
+	require.NoError(t, fragments.Commit(attr, &memory.Entity.MemoryContext, "ipfrag"))
 
 	classify.FreeFragment(attr)
 	requireZeroed(t, attr, "the attribute")
 	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
-	require.True(t, memory.Context.FirstChild.IsNil(), "the table's memory context is unlinked")
+	require.True(t, memory.Entity.MemoryContext.FirstChild.IsNil(), "the table's memory context is unlinked")
 }
 
 // plainFilter is what the fragment scenarios commit: the core of any
@@ -152,7 +152,8 @@ func commitPlainFilter(t *testing.T, protocols []classify.LineRange, fragments [
 	t.Helper()
 	memory := layOut(make([]byte, memorySize))
 	filter := alloc[plainFilter](memory)
-	context := &memory.Context
+	entity := &memory.Entity
+	context := &entity.MemoryContext
 	any4 := []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}
 	devices := make([]classify.DeviceRule, len(protocols))
 	nets := make([]classify.Net4Rule, len(protocols))
@@ -171,10 +172,10 @@ func commitPlainFilter(t *testing.T, protocols []classify.LineRange, fragments [
 	require.NoError(t, device.Commit(&filter.Device, context, "fragment_device"))
 	source, err := classify.CompileNet4(nets)
 	require.NoError(t, err)
-	require.NoError(t, source.Commit(&filter.Source, context, "fragment_net4_src"))
+	require.NoError(t, source.Commit(&filter.Source, entity, "fragment_net4_src"))
 	destination, err := classify.CompileNet4(nets)
 	require.NoError(t, err)
-	require.NoError(t, destination.Commit(&filter.Destination, context, "fragment_net4_dst"))
+	require.NoError(t, destination.Commit(&filter.Destination, entity, "fragment_net4_dst"))
 	netsStage, err := source.Stage().Join(destination.Stage(), &filter.Nets, context, "nets_joint")
 	require.NoError(t, err)
 	mid, err := device.Stage().Join(netsStage, &filter.Mid, context, "mid_joint")

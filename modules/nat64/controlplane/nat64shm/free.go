@@ -38,10 +38,11 @@ func configOf(module *layout.CpModule) *layout.Nat64ModuleConfig {
 // Every free is safe on a part left zeroed, so a configuration whose build
 // failed part way takes the same walk.
 func destroy(config *layout.Nat64ModuleConfig) {
-	context := &config.CpModule.Entity.MemoryContext
-	lpm.Free(&config.Mappings.V4ToV6)
-	lpm.Free(&config.Mappings.V6ToV4)
-	lpm.Free(&config.Prefixes.V6Prefixes)
+	entity := &config.CpModule.Entity
+	context := &entity.MemoryContext
+	lpm.Free(&config.Mappings.V4ToV6, entity)
+	lpm.Free(&config.Mappings.V6ToV4, entity)
+	lpm.Free(&config.Prefixes.V6Prefixes, entity)
 	shmalloc.FreeExpArray(context, config.Mappings.List.Get(), config.Mappings.Count)
 	shmalloc.FreeExpArray(context, config.Prefixes.Prefixes.Get(), config.Prefixes.Count)
 

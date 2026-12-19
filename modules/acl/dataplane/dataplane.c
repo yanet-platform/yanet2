@@ -9,6 +9,7 @@
 
 #include "dataplane/worker.h"
 #include "lib/controlplane/config/econtext.h"
+#include "lib/dataplane/config/vmap_lpm.h"
 #include "lib/dataplane/module/module.h"
 #include "lib/dataplane/module/packet_front.h"
 #include "lib/dataplane/packet/packet.h"
@@ -170,9 +171,7 @@ acl_handle_packets(
 		// way.
 		if (ip4.count != 0) {
 			acl_classify_core4(
-				&acl_config->classifier_core4,
-				prepared->mid4_row,
-				&ip4
+				&acl_config->classifier_core4, prepared, &ip4
 			);
 			acl_classify_plain(
 				&acl_config->classifier_plain4,
@@ -210,9 +209,7 @@ acl_handle_packets(
 
 		if (ip6.count != 0) {
 			acl_classify_core6(
-				&acl_config->classifier_core6,
-				prepared->mid6_row,
-				&ip6
+				&acl_config->classifier_core6, prepared, &ip6
 			);
 			acl_classify_plain(
 				&acl_config->classifier_plain6,
@@ -400,9 +397,11 @@ acl_handle_packets(
 }
 
 // Fill the execution context's prepared buffer for the worker that runs
-// the context: the counters, the state table links and the classes that
-// hold for every packet of the context. An unknown worker links no
-// stash, so no sync record is written on that context.
+// the context: the counters, the state table links, the classes that hold
+// for every packet of the context and the roots of the network trees. An
+// unknown worker links no stash, so no sync record is written on that
+// context. A tree that does not resolve refuses the generation with its
+// errno.
 static int
 acl_module_commit_ectx(
 	struct module_ectx *module_ectx, struct cp_module *cp_module
@@ -525,7 +524,35 @@ acl_module_commit_ectx(
 			fragment
 		);
 	}
-	return 0;
+
+	const struct cp_entity *entity = &cp_module->entity;
+	int rc = classify_net4_resolve(
+		entity,
+		&acl_config->classifier_core4.net4_src_attr,
+		&prepared->src4
+	);
+	if (rc == 0) {
+		rc = classify_net4_resolve(
+			entity,
+			&acl_config->classifier_core4.net4_dst_attr,
+			&prepared->dst4
+		);
+	}
+	if (rc == 0) {
+		rc = classify_net6_resolve(
+			entity,
+			&acl_config->classifier_core6.net6_src_attr,
+			&prepared->src6
+		);
+	}
+	if (rc == 0) {
+		rc = classify_net6_resolve(
+			entity,
+			&acl_config->classifier_core6.net6_dst_attr,
+			&prepared->dst6
+		);
+	}
+	return rc;
 }
 
 static void

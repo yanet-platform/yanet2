@@ -319,7 +319,7 @@ func buildFamily4(config *layout.UnrdupModuleConfig, rules []endpointRule) error
 	if err != nil {
 		return err
 	}
-	if err := net.Commit(&classifier.SrcAttr, context, "ip4:net4_src"); err != nil {
+	if err := net.Commit(&classifier.SrcAttr, &config.CpModule.Entity, "ip4:net4_src"); err != nil {
 		return err
 	}
 	return joinPorts(context, net.Stage(), rules, endpointTables{
@@ -357,7 +357,7 @@ func buildFamily6(config *layout.UnrdupModuleConfig, rules []endpointRule) error
 	for idx := range rules {
 		nets[idx] = classify.Net6Rule{Networks: []classify.Net6Network{{Addr: rules[idx].VIP.As16(), Mask: full}}}
 	}
-	net, err := classify.CompileNet6(nets, &classifier.SrcAttr, context, "ip6:net6_src")
+	net, err := classify.CompileNet6(nets, &classifier.SrcAttr, &config.CpModule.Entity, "ip6:net6_src")
 	if err != nil {
 		return err
 	}

@@ -618,11 +618,14 @@ l3b_counter_add(
  *
  * Walks the per-worker object link at link_idx to the linked object's
  * execution context and returns the service embedded in the l3b_virtual_service
- * object, or NULL when the link is missing or unresolved.
+ * object and the roots of its context, or NULL when the link is missing or
+ * unresolved.
  */
 static inline struct virtual_service *
 l3b_module_ectx_virtual_service(
-	struct module_ectx *module_ectx, uint64_t link_idx
+	struct module_ectx *module_ectx,
+	uint64_t link_idx,
+	const struct l3b_virtual_service_prepared **roots
 ) {
 	struct module_object_link_ectx *link =
 		object_link_get_address(module_ectx, link_idx);
@@ -643,6 +646,8 @@ l3b_module_ectx_virtual_service(
 	struct l3b_virtual_service_object *object = container_of(
 		cp_object, struct l3b_virtual_service_object, cp_object
 	);
+	*roots = (const struct l3b_virtual_service_prepared *)
+			 object_ectx->abs_object_prepared;
 	return &object->virtual_service;
 }
 
@@ -1114,6 +1119,7 @@ static inline int
 l3b_virtual_service_process(
 	struct dp_worker *dp_worker,
 	struct virtual_service *virtual_service,
+	const struct l3b_virtual_service_prepared *roots,
 	struct packet *packet,
 	const uint64_t *link_packets,
 	struct counter_storage *counters
@@ -1136,7 +1142,7 @@ l3b_virtual_service_process(
 		return 0;
 	}
 
-	if (!l3b_source_filter_matches(virtual_service, packet)) {
+	if (!l3b_source_filter_matches(virtual_service, roots, packet)) {
 		l3b_counter_add(
 			counters,
 			virtual_service->counter_filter_rejected,

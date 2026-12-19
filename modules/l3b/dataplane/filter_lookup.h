@@ -211,6 +211,7 @@ l3b_lookup_port_dst(
 static inline void
 l3b_classify_destination_ip4(
 	const struct l3b_destination_classifier_ip4 *cls,
+	const struct classify_net4_root *dst,
 	const struct packet **packets,
 	uint32_t *results,
 	uint32_t packet_count
@@ -227,7 +228,7 @@ l3b_classify_destination_ip4(
 		const struct packet **batch = packets + off;
 
 		l3b_packet_get_net4_dst_batch(batch, addrs4, count);
-		classify_net4_lookup(&cls->dst_attr, addrs4, nets, count);
+		classify_net4_lookup(dst, addrs4, nets, count);
 
 		l3b_lookup_proto(&cls->proto_attr, batch, protos, count);
 
@@ -246,6 +247,7 @@ l3b_classify_destination_ip4(
 static inline void
 l3b_classify_destination_ip6(
 	const struct l3b_destination_classifier_ip6 *cls,
+	const struct classify_net6_roots *dst,
 	const struct packet **packets,
 	uint32_t *results,
 	uint32_t packet_count
@@ -262,7 +264,7 @@ l3b_classify_destination_ip6(
 		const struct packet **batch = packets + off;
 
 		l3b_packet_get_net6_dst_batch(batch, addrs6[0], count);
-		classify_net6_lookup(&cls->dst_attr, addrs6[0], nets, count);
+		classify_net6_lookup(dst, addrs6[0], nets, count);
 
 		l3b_lookup_proto(&cls->proto_attr, batch, protos, count);
 
@@ -287,6 +289,7 @@ l3b_classify_destination_ip6(
 static inline bool
 l3b_source_filter_matches(
 	const struct virtual_service *virtual_service,
+	const struct l3b_virtual_service_prepared *roots,
 	const struct packet *packet
 ) {
 	if (virtual_service->source_filter_rule_count == 0) {
@@ -304,7 +307,7 @@ l3b_source_filter_matches(
 			&virtual_service->classifier_ip4;
 
 		nets[0] = classify_net4_lookup_addr(
-			&cls->src_attr,
+			&roots->src4,
 			l3b_packet_header_bytes(
 				packet,
 				offsetof(struct rte_ipv4_hdr, src_addr),
@@ -325,7 +328,7 @@ l3b_source_filter_matches(
 			&virtual_service->classifier_ip6;
 
 		nets[0] = classify_net6_lookup_addr(
-			&cls->src_attr,
+			&roots->src6,
 			l3b_packet_header_bytes(
 				packet,
 				offsetof(struct rte_ipv6_hdr, src_addr),

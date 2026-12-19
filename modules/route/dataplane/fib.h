@@ -53,6 +53,13 @@ struct route_fib {
 	uint64_t *route_indexes;
 };
 
+// The roots of a FIB's trees a worker's lookups walk from, resolved once
+// per generation into the object's per-context buffer.
+struct route_fib_prepared {
+	const struct lpm_page *lpm_v6;
+	const struct lpm_page *lpm_v4;
+};
+
 // A FIB published as a shared object, registered under its type and name
 // and reachable from a linking module's execution context.
 //

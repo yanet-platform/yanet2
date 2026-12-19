@@ -142,7 +142,7 @@ func NewVirtualService(owner *agent.Agent, name string, config VirtualServiceCon
 		value.RealRing.ServerIndexes.Set(&indexes[0])
 	}
 	if len(config.SourceFilterRules) != 0 {
-		if err := buildSource(value, context, config.SourceFilterRules); err != nil {
+		if err := buildSource(value, &object.CpObject.Entity, config.SourceFilterRules); err != nil {
 			return nil, err
 		}
 		value.SourceFilterRuleCount = uint32(len(config.SourceFilterRules))
@@ -176,11 +176,11 @@ func (m *VirtualService) destroy() {
 	object := m.object
 	value := &object.VirtualService
 	context := &object.CpObject.Entity.MemoryContext
-	classify.FreeNet4(&value.ClassifierIp4.SrcAttr)
+	classify.FreeNet4(&value.ClassifierIp4.SrcAttr, &object.CpObject.Entity)
 	classify.FreePort(&value.ClassifierIp4.PortAttr)
 	classify.FreeJoin(&value.ClassifierIp4.RootJoint)
 	classify.FreeDecode(&value.ClassifierIp4.RuleMap)
-	classify.FreeNet6(&value.ClassifierIp6.SrcAttr)
+	classify.FreeNet6(&value.ClassifierIp6.SrcAttr, &object.CpObject.Entity)
 	classify.FreePort(&value.ClassifierIp6.PortAttr)
 	classify.FreeJoin(&value.ClassifierIp6.RootJoint)
 	classify.FreeDecode(&value.ClassifierIp6.RuleMap)

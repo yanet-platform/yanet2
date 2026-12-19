@@ -209,6 +209,7 @@ mirror_classify_vlan(
 static inline void
 mirror_classify_ip4(
 	const struct mirror_classifier_ip4 *cls,
+	const struct mirror_prepared *prepared,
 	uint32_t module_device_id,
 	const struct packet **packets,
 	uint32_t *results,
@@ -235,12 +236,8 @@ mirror_classify_ip4(
 		mirror_packet_get_net4_batch(
 			batch, src_addrs, dst_addrs, count
 		);
-		classify_net4_lookup(
-			&cls->net4_src_attr, src_addrs, n4s, count
-		);
-		classify_net4_lookup(
-			&cls->net4_dst_attr, dst_addrs, n4d, count
-		);
+		classify_net4_lookup(&prepared->src4, src_addrs, n4s, count);
+		classify_net4_lookup(&prepared->dst4, dst_addrs, n4d, count);
 
 		// The joint stages chain in place through the class arrays:
 		// every join consumes the partial classes of its two sides
@@ -261,6 +258,7 @@ mirror_classify_ip4(
 static inline void
 mirror_classify_ip6(
 	const struct mirror_classifier_ip6 *cls,
+	const struct mirror_prepared *prepared,
 	uint32_t module_device_id,
 	const struct packet **packets,
 	uint32_t *results,
@@ -287,12 +285,8 @@ mirror_classify_ip6(
 		mirror_packet_get_net6_batch(
 			batch, src_addrs[0], dst_addrs[0], count
 		);
-		classify_net6_lookup(
-			&cls->net6_src_attr, src_addrs[0], n6s, count
-		);
-		classify_net6_lookup(
-			&cls->net6_dst_attr, dst_addrs[0], n6d, count
-		);
+		classify_net6_lookup(&prepared->src6, src_addrs[0], n6s, count);
+		classify_net6_lookup(&prepared->dst6, dst_addrs[0], n6d, count);
 
 		// The joint stages chain in place through the class arrays:
 		// every join consumes the partial classes of its two sides

@@ -96,7 +96,8 @@ func (m network6) IsAny() bool {
 //
 // The compile commits in the same call. It writes the table of the split
 // high stretches straight into the attribute, then a prefix tree of each
-// half follows, each in a child memory context of context titled for the
+// half follows, each in a child memory context of the entity's titled for
+// the attribute, its pages a virtual slice of the entity, which owns the
 // attribute. The compile zeroes the attribute first, whatever it held. A
 // failure frees what the compile wrote and leaves it zeroed, and a success
 // leaves it to the free.
@@ -105,18 +106,18 @@ func (m network6) IsAny() bool {
 // and a network covers a run of high intervals by a run of low ones. A
 // region is the set of networks covering a cell of the two, found by a
 // sweep over the high half and numbered in the order it writes them.
-func CompileNet6(rules []Net6Rule, attr *layout.ClassifyAttrNet6, context *layout.MemoryContext, name string) (*Net6, error) {
+func CompileNet6(rules []Net6Rule, attr *layout.ClassifyAttrNet6, entity *layout.CpEntity, name string) (*Net6, error) {
 	*attr = layout.ClassifyAttrNet6{}
-	compiled, err := compileNet6(rules, attr, context, name)
+	compiled, err := compileNet6(rules, attr, entity, name)
 	if err != nil {
-		FreeNet6(attr)
+		FreeNet6(attr, entity)
 		return nil, err
 	}
 	return compiled, nil
 }
 
 // compileNet6 compiles the attribute into it.
-func compileNet6(rules []Net6Rule, attr *layout.ClassifyAttrNet6, context *layout.MemoryContext, name string) (*Net6, error) {
+func compileNet6(rules []Net6Rule, attr *layout.ClassifyAttrNet6, entity *layout.CpEntity, name string) (*Net6, error) {
 	nets, starts, err := normalizeNet6Rules(rules)
 	if err != nil {
 		return nil, err
@@ -152,7 +153,7 @@ func compileNet6(rules []Net6Rule, attr *layout.ClassifyAttrNet6, context *layou
 	split := sweep.MarkSplit(rows, hi.Classes)
 	var table [][]uint32
 	if split > 0 {
-		table, err = initValueTable(&attr.Comb, context, leafName(name, "comb"), split, sweep.Columns)
+		table, err = initValueTable(&attr.Comb, &entity.MemoryContext, leafName(name, "comb"), split, sweep.Columns)
 		if err != nil {
 			return nil, err
 		}
@@ -221,10 +222,10 @@ func compileNet6(rules []Net6Rule, attr *layout.ClassifyAttrNet6, context *layou
 			loValues = append(loValues, lo.Classes[idx])
 		}
 	}
-	if err := insertStretches(&attr.Hi, context, leafName(name, "hi"), hiStarts, hiValues); err != nil {
+	if err := buildStretches(&attr.Hi, entity, leafName(name, "hi"), hiStarts, hiValues); err != nil {
 		return nil, err
 	}
-	if err := insertStretches(&attr.Lo, context, leafName(name, "lo"), loStarts, loValues); err != nil {
+	if err := buildStretches(&attr.Lo, entity, leafName(name, "lo"), loStarts, loValues); err != nil {
 		return nil, err
 	}
 	return &Net6{stage: stage}, nil
@@ -655,10 +656,10 @@ func (m *net6Sweep) NetRegions(count int) lists {
 }
 
 // FreeNet6 releases what a compile wrote into an IPv6 network attribute
-// and zeroes it. It is safe on a zeroed attribute.
-func FreeNet6(attr *layout.ClassifyAttrNet6) {
-	lpm.Free(&attr.Hi)
-	lpm.Free(&attr.Lo)
+// of the entity and zeroes it. It is safe on a zeroed attribute.
+func FreeNet6(attr *layout.ClassifyAttrNet6, entity *layout.CpEntity) {
+	lpm.Free(&attr.Hi, entity)
+	lpm.Free(&attr.Lo, entity)
 	freeValueTable(&attr.Comb)
 	*attr = layout.ClassifyAttrNet6{}
 }

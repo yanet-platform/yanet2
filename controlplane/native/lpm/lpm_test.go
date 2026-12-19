@@ -16,7 +16,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/lpm"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
-	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
@@ -34,10 +33,10 @@ func prefixRange(prefix string, value uint32) keyRange {
 	return keyRange{From: network.Addr().AsSlice(), To: network.LastAddr().AsSlice(), Value: value}
 }
 
-// chunkedRanges returns count /25 ranges over distinct second octets,
-// each splitting two pages off the tree, so 40 of them outgrow five page
-// chunks and grow the chunk directory three times.
-func chunkedRanges(count int) []keyRange {
+// spreadRanges returns count /25 ranges over distinct second octets, each
+// splitting two pages off the tree, so 40 of them span more than one chunk
+// of the builder's pages.
+func spreadRanges(count int) []keyRange {
 	ranges := make([]keyRange, 0, count)
 	for idx := range count {
 		ranges = append(ranges, prefixRange(fmt.Sprintf("10.%d.%d.128/25", idx, idx%7), uint32(idx)))
@@ -46,29 +45,65 @@ func chunkedRanges(count int) []keyRange {
 }
 
 // treeMemory is what the memory of a test's tree holds before its arena.
+// Its entity has no agent, so it keeps a tree's slice in one block.
 type treeMemory struct {
 	Allocator layout.BlockAllocator
-	Context   layout.MemoryContext
+	Entity    layout.CpEntity
 	Tree      layout.Lpm
 }
 
-// newTreeMemory returns an allocator over a 1 MiB arena, a root memory
-// context allocating from it and room for a tree, all in one block of Go
-// memory that the relative pointers stay within.
+// newTreeMemory returns an allocator over a 1 MiB arena, an entity whose
+// root memory context allocates from it and room for a tree, all in one
+// block of Go memory that the relative pointers stay within.
 func newTreeMemory() *treeMemory {
 	backing := make([]byte, 1<<20)
 	memory := (*treeMemory)(unsafe.Pointer(&backing[0]))
 	arena := unsafe.Sizeof(*memory)
 	shmalloc.Init(&memory.Allocator)
 	shmalloc.PutArena(&memory.Allocator, unsafe.Pointer(&backing[arena]), uintptr(len(backing))-arena)
-	shmalloc.ContextInit(&memory.Context, "owner", &memory.Allocator)
+	shmalloc.ContextInit(&memory.Entity.MemoryContext, "owner", &memory.Allocator)
 	return memory
+}
+
+// newBuilder returns the builder of a tree of the inserts, in their order.
+func newBuilder(t require.TestingT, ranges []keyRange) *lpm.Builder {
+	builder := lpm.NewBuilder()
+	for _, insert := range ranges {
+		require.NoError(t, builder.Insert(insert.From, insert.To, insert.Value))
+	}
+	return builder
+}
+
+// buildTree returns a tree of the inserts, in their order, built into
+// the memory of a test without an owning entity, so in one block.
+func buildTree(t require.TestingT, ranges []keyRange) *layout.Lpm {
+	memory := newTreeMemory()
+	require.NoError(t, newBuilder(t, ranges).Build(&memory.Tree, &memory.Entity, "tree"))
+	return &memory.Tree
+}
+
+// requireZeroed asserts that every byte of a tree is zero.
+func requireZeroed(t *testing.T, tree *layout.Lpm) {
+	t.Helper()
+	size := unsafe.Sizeof(*tree)
+	require.Equal(t, make([]byte, size), unsafe.Slice((*byte)(unsafe.Pointer(tree)), size), "the tree's bytes")
+}
+
+// requireEmpty asserts that a builder maps no key: its tree walks as one
+// unmapped stretch.
+func requireEmpty(t *testing.T, builder *lpm.Builder, keySize int) {
+	t.Helper()
+	memory := newTreeMemory()
+	require.NoError(t, builder.Build(&memory.Tree, &memory.Entity, "tree"))
+	require.Equal(t, []stretch{{
+		From:  make([]byte, keySize),
+		To:    bytes.Repeat([]byte{0xff}, keySize),
+		Value: lpm.InvalidValue,
+	}}, walk(&memory.Tree, keySize))
 }
 
 // Test_Insert_RefusesKeySizes verifies that keys of no or differing sizes,
 // or longer than 16 bytes, are refused before the tree is touched.
-//
-// The tree has no pages, so any read of one would fault.
 func Test_Insert_RefusesKeySizes(t *testing.T) {
 	cases := []struct {
 		name string
@@ -81,7 +116,29 @@ func Test_Insert_RefusesKeySizes(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Error(t, lpm.Insert(&layout.Lpm{}, tc.from, tc.to, 1))
+			builder := lpm.NewBuilder()
+			require.Error(t, builder.Insert(tc.from, tc.to, 1))
+			requireEmpty(t, builder, 1)
+		})
+	}
+}
+
+// Test_Insert_RefusesValues verifies that a value a slot cannot keep, the
+// invalid value and above, is refused by name before the tree is touched.
+func Test_Insert_RefusesValues(t *testing.T) {
+	cases := []struct {
+		name  string
+		value uint32
+	}{
+		{name: "invalid value", value: lpm.InvalidValue},
+		{name: "largest value", value: ^uint32(0)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			builder := lpm.NewBuilder()
+			err := builder.Insert([]byte{10, 0, 0, 0}, []byte{10, 255, 255, 255}, tc.value)
+			require.ErrorContains(t, err, fmt.Sprintf("%#x", tc.value))
+			requireEmpty(t, builder, 4)
 		})
 	}
 }
@@ -124,11 +181,11 @@ func Test_InsertPrefix_MapsNetwork(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			builder := lpm.NewBuilder()
+			require.NoError(t, builder.InsertPrefix(netip.MustParsePrefix(tc.prefix), 7))
 			memory := newTreeMemory()
-			require.NoError(t, lpm.Init(&memory.Tree, &memory.Context, "tree"))
-			t.Cleanup(func() { lpm.Free(&memory.Tree) })
-
-			require.NoError(t, lpm.InsertPrefix(&memory.Tree, netip.MustParsePrefix(tc.prefix), 7))
+			require.NoError(t, builder.Build(&memory.Tree, &memory.Entity, "tree"))
+			t.Cleanup(func() { lpm.Free(&memory.Tree, &memory.Entity) })
 
 			require.Equal(t, lpm.InvalidValue, lookup(&memory.Tree, tc.before), "the address before the network")
 			require.Equal(t, uint32(7), lookup(&memory.Tree, tc.first), "the network's first address")
@@ -140,8 +197,6 @@ func Test_InsertPrefix_MapsNetwork(t *testing.T) {
 
 // Test_InsertPrefix_RefusesInvalidPrefix verifies that an invalid prefix
 // is refused before the tree is touched.
-//
-// The tree has no pages, so any write to it would fault.
 func Test_InsertPrefix_RefusesInvalidPrefix(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -152,25 +207,28 @@ func Test_InsertPrefix_RefusesInvalidPrefix(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Error(t, lpm.InsertPrefix(&layout.Lpm{}, tc.prefix, 1))
+			builder := lpm.NewBuilder()
+			require.Error(t, builder.InsertPrefix(tc.prefix, 1))
+			requireEmpty(t, builder, 4)
 		})
 	}
 }
 
-// Test_InitAndInsert_ExhaustionLeavesFreeableTree verifies that a tree
-// whose memory runs out while it is initialised or inserted into fails
-// as exhausted and leaves a tree whose free gives the allocator back every
-// byte and unlinks the tree's memory context.
-func Test_InitAndInsert_ExhaustionLeavesFreeableTree(t *testing.T) {
-	chunk := unsafe.Sizeof(layout.LpmPage{}) * 16
+// Test_Build_ExhaustionLeavesZeroedTree verifies that a build whose
+// memory runs out for the pages or for their extent table fails as
+// exhausted, gives the allocator back every byte and leaves the tree
+// zeroed, its memory context unlinked.
+func Test_Build_ExhaustionLeavesZeroedTree(t *testing.T) {
+	ranges := []keyRange{prefixRange("10.1.0.0/16", 1), prefixRange("10.2.3.0/24", 2)}
+	builder := newBuilder(t, ranges)
+	pages := uintptr(buildTree(t, ranges).Pages.ElemLen) * unsafe.Sizeof(layout.LpmPage{})
 	cases := []struct {
 		name string
 		// kept are the requests the allocator's free blocks serve.
 		kept []uintptr
 	}{
-		{name: "no room for the chunk directory"},
-		{name: "no room for the first chunk", kept: []uintptr{shm.PtrSize}},
-		{name: "no room for a second chunk", kept: []uintptr{shm.PtrSize, chunk, 2 * shm.PtrSize}},
+		{name: "no room for the pages"},
+		{name: "no room for the extent table", kept: []uintptr{pages}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -178,20 +236,30 @@ func Test_InitAndInsert_ExhaustionLeavesFreeableTree(t *testing.T) {
 			nativetest.LeaveOnly(t, &memory.Allocator, tc.kept...)
 			free := shmalloc.FreeSize(&memory.Allocator)
 
-			err := lpm.Init(&memory.Tree, &memory.Context, "tree")
-			for _, insert := range chunkedRanges(40) {
-				if err != nil {
-					break
-				}
-				err = lpm.Insert(&memory.Tree, insert.From, insert.To, insert.Value)
-			}
+			err := builder.Build(&memory.Tree, &memory.Entity, "tree")
 			require.ErrorIs(t, err, shmalloc.ErrNoMemory)
-			lpm.Free(&memory.Tree)
 
 			require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
-			require.True(t, memory.Context.FirstChild.IsNil(), "the tree's memory context is unlinked")
+			requireZeroed(t, &memory.Tree)
+			require.True(t, memory.Entity.MemoryContext.FirstChild.IsNil(), "the tree's memory context is unlinked")
 		})
 	}
+}
+
+// Test_Free_ReturnsEveryByte verifies that freeing a built tree gives the
+// allocator back every byte the build took and leaves the tree zeroed,
+// its memory context unlinked.
+func Test_Free_ReturnsEveryByte(t *testing.T) {
+	memory := newTreeMemory()
+	free := shmalloc.FreeSize(&memory.Allocator)
+	builder := newBuilder(t, []keyRange{prefixRange("10.1.0.0/16", 1), prefixRange("2.3.4.0/24", 2)})
+	require.NoError(t, builder.Build(&memory.Tree, &memory.Entity, "tree"))
+
+	lpm.Free(&memory.Tree, &memory.Entity)
+
+	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
+	requireZeroed(t, &memory.Tree)
+	require.True(t, memory.Entity.MemoryContext.FirstChild.IsNil(), "the tree's memory context is unlinked")
 }
 
 // Test_Insert_MatchesReference verifies that a tree maps every key to the

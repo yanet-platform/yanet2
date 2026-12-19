@@ -194,3 +194,10 @@ struct l3b_virtual_service_object {
 	struct cp_object cp_object;
 	struct virtual_service virtual_service;
 };
+
+// The roots of a virtual service's source trees a worker's lookups walk
+// from, resolved once per generation into the object's per-context buffer.
+struct l3b_virtual_service_prepared {
+	struct classify_net4_root src4;
+	struct classify_net6_roots src6;
+};

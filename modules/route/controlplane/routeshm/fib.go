@@ -99,23 +99,19 @@ func NewFIB(owner *agent.Agent, name string, devices []string, entries iter.Seq[
 	return &object.CpObject, nil
 }
 
-// fillTable initialises an object's prefix trees and walks the entries
-// once, appending routes and lists and mapping ranges in entry order.
+// fillTable walks the entries once, appending routes and lists and
+// mapping ranges in entry order into prefix trees in Go memory, then
+// builds the object's trees at their final size.
 //
 // A new hardware route registers its counter and is appended, a new set
 // of routes is appended as a list of its members in ascending order, and
-// the range maps to its list over earlier ones; an entry without nexthops
+// the range maps to its list over earlier ones. An entry without nexthops
 // maps nothing. Routes and lists are numbered in the order the entries
 // first name them. A failure leaves what it built for the destroy.
 func fillTable(object *layout.RouteFibObject, devices []string, entries iter.Seq[Entry]) error {
-	context := &object.CpObject.Entity.MemoryContext
+	entity := &object.CpObject.Entity
 	fib := &object.Fib
-	if err := lpm.Init(&fib.LpmV4, context, "lpm_v4"); err != nil {
-		return fmt.Errorf("init the ipv4 tree: %w", err)
-	}
-	if err := lpm.Init(&fib.LpmV6, context, "lpm_v6"); err != nil {
-		return fmt.Errorf("init the ipv6 tree: %w", err)
-	}
+	tree4, tree6 := lpm.NewBuilder(), lpm.NewBuilder()
 
 	deviceIndex := make(map[string]uint64, len(devices))
 	for idx, device := range devices {
@@ -165,18 +161,21 @@ func fillTable(object *layout.RouteFibObject, devices []string, entries iter.Seq
 			list = uint32(len(listIndex))
 			listIndex[key] = list
 		}
-		tree, from, to := &fib.LpmV6, fromKey[:], toKey[:]
+		tree, from, to := tree6, fromKey[:], toKey[:]
 		if entry.Start.Is4() {
 			start, end := entry.Start.As4(), entry.End.As4()
-			tree, from, to = &fib.LpmV4, start[:], end[:]
+			tree, from, to = tree4, start[:], end[:]
 		} else {
 			fromKey, toKey = entry.Start.As16(), entry.End.As16()
 		}
-		if err := lpm.Insert(tree, from, to, list); err != nil {
+		if err := tree.Insert(from, to, list); err != nil {
 			return fmt.Errorf("insert range [%s, %s]: %w", entry.Start, entry.End, err)
 		}
 	}
-	return nil
+	if err := tree4.Build(&fib.LpmV4, entity, "lpm_v4"); err != nil {
+		return err
+	}
+	return tree6.Build(&fib.LpmV6, entity, "lpm_v6")
 }
 
 // checkRange checks that a range's ends are addresses of one family, the
@@ -289,8 +288,8 @@ func destroyFIB(object *layout.RouteFibObject) {
 	shmalloc.FreeExpArray(context, fib.Routes.Get(), fib.RouteCount)
 	shmalloc.FreeExpArray(context, fib.RouteLists.Get(), fib.RouteListCount)
 	shmalloc.FreeExpArray(context, fib.RouteIndexes.Get(), fib.RouteIndexCount)
-	lpm.Free(&fib.LpmV6)
-	lpm.Free(&fib.LpmV4)
+	lpm.Free(&fib.LpmV6, &object.CpObject.Entity)
+	lpm.Free(&fib.LpmV4, &object.CpObject.Entity)
 
 	owner := object.CpObject.Entity.Agent.Get()
 	cpconfig.FiniObject(&object.CpObject)

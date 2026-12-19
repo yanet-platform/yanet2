@@ -36,7 +36,7 @@ func Test_Decode_MapsEveryValueToTheFirstMemberRule(t *testing.T) {
 			}
 			memory := layOut(make([]byte, memorySize))
 			line := alloc[layout.Vline](memory)
-			require.NoError(t, stage.Decode(members, line, &memory.Context, "rules"))
+			require.NoError(t, stage.Decode(members, line, &memory.Entity.MemoryContext, "rules"))
 
 			ruleMap := classifytest.Values(line)
 			require.Len(t, ruleMap, int(stage.MaxValue())+1)
@@ -64,7 +64,7 @@ func Test_Decode_RefusesMembersOfOtherRuleCount(t *testing.T) {
 	line := alloc[layout.Vline](memory)
 	free := shmalloc.FreeSize(&memory.Allocator)
 
-	err = devices.Stage().Decode(make([]bool, 3), line, &memory.Context, "rules")
+	err = devices.Stage().Decode(make([]bool, 3), line, &memory.Entity.MemoryContext, "rules")
 	require.ErrorIs(t, err, classify.ErrInvalidRule)
 	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
 }
@@ -90,11 +90,11 @@ func Test_Decode_ExhaustedLeavesLineZeroed(t *testing.T) {
 			nativetest.LeaveOnly(t, &memory.Allocator, tc.kept...)
 			free := shmalloc.FreeSize(&memory.Allocator)
 
-			err := devices.Stage().Decode(make([]bool, 8), line, &memory.Context, "rules")
+			err := devices.Stage().Decode(make([]bool, 8), line, &memory.Entity.MemoryContext, "rules")
 			require.ErrorIs(t, err, shmalloc.ErrNoMemory)
 			requireZeroed(t, line, "the line")
 			require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
-			require.True(t, memory.Context.FirstChild.IsNil(), "the line's memory context is unlinked")
+			require.True(t, memory.Entity.MemoryContext.FirstChild.IsNil(), "the line's memory context is unlinked")
 		})
 	}
 }
@@ -126,11 +126,11 @@ func Test_DecodeJoint_YieldsWhatTheDecodeLineYields(t *testing.T) {
 			}
 			memory := layOut(make([]byte, memorySize))
 			holder := alloc[decodedPair](memory)
-			byLine, err := left.Stage().Join(right.Stage(), &holder.Decoded, &memory.Context, "by_line")
+			byLine, err := left.Stage().Join(right.Stage(), &holder.Decoded, &memory.Entity.MemoryContext, "by_line")
 			require.NoError(t, err)
-			inPlace, err := left.Stage().Join(right.Stage(), &holder.InPlace, &memory.Context, "in_place")
+			inPlace, err := left.Stage().Join(right.Stage(), &holder.InPlace, &memory.Entity.MemoryContext, "in_place")
 			require.NoError(t, err)
-			require.NoError(t, byLine.Decode(members, &holder.Line, &memory.Context, "rules"))
+			require.NoError(t, byLine.Decode(members, &holder.Line, &memory.Entity.MemoryContext, "rules"))
 			classes := classifytest.Table(&holder.InPlace)
 			for row := range classes {
 				classes[row] = slices.Clone(classes[row])
@@ -160,7 +160,7 @@ func Test_DecodeJoint_RefusesMembersOfOtherRuleCount(t *testing.T) {
 	require.NoError(t, err)
 	memory := layOut(make([]byte, memorySize))
 	holder := alloc[decodedPair](memory)
-	stage, err := left.Stage().Join(right.Stage(), &holder.InPlace, &memory.Context, "joint")
+	stage, err := left.Stage().Join(right.Stage(), &holder.InPlace, &memory.Entity.MemoryContext, "joint")
 	require.NoError(t, err)
 	classes := classifytest.Table(&holder.InPlace)
 	for row := range classes {
@@ -185,7 +185,7 @@ func Test_DecodeJoint_RefusesTheJointOfAnotherStage(t *testing.T) {
 	require.NoError(t, err)
 	memory := layOut(make([]byte, memorySize))
 	holder := alloc[decodedPair](memory)
-	_, err = lines.Stage().Join(other.Stage(), &holder.InPlace, &memory.Context, "joint")
+	_, err = lines.Stage().Join(other.Stage(), &holder.InPlace, &memory.Entity.MemoryContext, "joint")
 	require.NoError(t, err)
 	classes := classifytest.Table(&holder.InPlace)
 	largest := slices.Max(slices.Concat(classes...))
@@ -279,7 +279,8 @@ func commitForwardShaped(t *testing.T, rules []forwardRule, memory *testMemory) 
 		destinationRules[idx] = classify.Net6Rule{Networks: rule.Destinations, Absent: !ip6[idx]}
 	}
 	holder := alloc[forwardShaped](memory)
-	context := &memory.Context
+	entity := &memory.Entity
+	context := &entity.MemoryContext
 
 	devices, err := classify.CompileDevice(deviceRules)
 	require.NoError(t, err)
@@ -290,9 +291,9 @@ func commitForwardShaped(t *testing.T, rules []forwardRule, memory *testMemory) 
 	core, err := devices.Stage().Join(vlans.Stage(), &holder.Core, context, "l2:joint")
 	require.NoError(t, err)
 
-	sources, err := classify.CompileNet6(sourceRules, &holder.Source, context, "ip6:net6_src")
+	sources, err := classify.CompileNet6(sourceRules, &holder.Source, entity, "ip6:net6_src")
 	require.NoError(t, err)
-	destinations, err := classify.CompileNet6(destinationRules, &holder.Destination, context, "ip6:net6_dst")
+	destinations, err := classify.CompileNet6(destinationRules, &holder.Destination, entity, "ip6:net6_dst")
 	require.NoError(t, err)
 	nets, err := sources.Stage().Join(destinations.Stage(), &holder.Nets, context, "ip6:nets_joint")
 	require.NoError(t, err)
@@ -391,7 +392,7 @@ func Test_Decode_ForwardShapedResolvesFirstMatch(t *testing.T) {
 			rules := randomForwardRules(seed, 24)
 			memory := layOut(make([]byte, memorySize))
 			holder, stage := commitForwardShaped(t, rules, memory)
-			require.NoError(t, stage.Decode(forwardIP6(rules), &holder.IP6Rules, &memory.Context, "ip6:rules"))
+			require.NoError(t, stage.Decode(forwardIP6(rules), &holder.IP6Rules, &memory.Entity.MemoryContext, "ip6:rules"))
 
 			deviceClasses := classifytest.Values(&holder.Device.Line)
 			vlanClasses := classifytest.Values(&holder.Vlan.Line)
@@ -486,14 +487,15 @@ func commitCoreShaped(t *testing.T, memory *testMemory, rules []coreRule, ip6, p
 		destinationPorts[idx] = classify.PortRule{Ranges: []classify.PortRange{rule.DestinationPort}, Absent: !flat && !ports[idx]}
 	}
 	holder := alloc[coreShaped](memory)
-	context := &memory.Context
+	entity := &memory.Entity
+	context := &entity.MemoryContext
 
 	device, err := classify.CompileDevice(devices)
 	require.NoError(t, err)
 	require.NoError(t, device.Commit(&holder.Device, context, "test_device"))
-	source, err := classify.CompileNet6(sources, &holder.Source, context, "test_net6_src")
+	source, err := classify.CompileNet6(sources, &holder.Source, entity, "test_net6_src")
 	require.NoError(t, err)
-	destination, err := classify.CompileNet6(destinations, &holder.Destination, context, "test_net6_dst")
+	destination, err := classify.CompileNet6(destinations, &holder.Destination, entity, "test_net6_dst")
 	require.NoError(t, err)
 	nets, err := source.Stage().Join(destination.Stage(), &holder.NetsJoint, context, "nets_joint")
 	require.NoError(t, err)
@@ -624,10 +626,10 @@ func Test_Decode_CoreComposedAgreesWithFlat(t *testing.T) {
 		classify.FreePort(&holder.SourcePort)
 		classify.FreePort(&holder.DestinationPort)
 		classify.FreeLine(&holder.Protocol)
-		classify.FreeNet6(&holder.Source)
-		classify.FreeNet6(&holder.Destination)
+		classify.FreeNet6(&holder.Source, &memory.Entity)
+		classify.FreeNet6(&holder.Destination, &memory.Entity)
 		classify.FreeDevice(&holder.Device)
-		shmalloc.ContextFree(&memory.Context, unsafe.Pointer(holder), unsafe.Sizeof(*holder))
+		shmalloc.ContextFree(&memory.Entity.MemoryContext, unsafe.Pointer(holder), unsafe.Sizeof(*holder))
 	}
 	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
 }

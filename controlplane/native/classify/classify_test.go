@@ -13,13 +13,14 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
-// testMemory is an allocator, its root memory context and the attributes
-// a compile commits, laid out at the start of a block of memory whose
-// rest is the allocator's arena, so every relative pointer stays inside
-// it.
+// testMemory is an allocator, an entity without an agent whose memory
+// context is the root one and the attributes a compile commits, laid out
+// at the start of a block of memory whose rest is the allocator's arena,
+// so every relative pointer stays inside it. The entity owns the slices a
+// commit builds and keeps each in one block.
 type testMemory struct {
 	Allocator layout.BlockAllocator
-	Context   layout.MemoryContext
+	Entity    layout.CpEntity
 	Line      layout.ClassifyAttrLine
 	Net4      layout.ClassifyAttrNet4
 	// OtherLine and OtherNet4 hold a second attribute of each kind, for
@@ -36,7 +37,7 @@ func layOut(block []byte) *testMemory {
 	arena := unsafe.Sizeof(*memory)
 	shmalloc.Init(&memory.Allocator)
 	shmalloc.PutArena(&memory.Allocator, unsafe.Pointer(&block[arena]), uintptr(len(block))-arena)
-	shmalloc.ContextInit(&memory.Context, "root", &memory.Allocator)
+	shmalloc.ContextInit(&memory.Entity.MemoryContext, "root", &memory.Allocator)
 	return memory
 }
 
@@ -57,7 +58,7 @@ func mapMemory(t testing.TB, size int) *testMemory {
 // pointers a commit writes into it stay inside the block.
 func alloc[T any](memory *testMemory) *T {
 	size := unsafe.Sizeof(*new(T))
-	block := shmalloc.ContextAlloc(&memory.Context, size)
+	block := shmalloc.ContextAlloc(&memory.Entity.MemoryContext, size)
 	clear(unsafe.Slice((*byte)(block), size))
 	return (*T)(block)
 }

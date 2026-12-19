@@ -87,7 +87,7 @@ func requireLineMatchesReference(t *testing.T, rules []classify.LineRule, size u
 	memory := layOut(make([]byte, memorySize))
 	line, err := classify.CompileLine(rules, size)
 	require.NoError(t, err)
-	require.NoError(t, line.Commit(&memory.Line, &memory.Context, "line"))
+	require.NoError(t, line.Commit(&memory.Line, &memory.Entity.MemoryContext, "line"))
 
 	classes := classifytest.Values(&memory.Line.Line)
 	require.Len(t, classes, int(size))
@@ -141,10 +141,10 @@ func Test_LineCommit_ExhaustedLeavesAttributeZeroed(t *testing.T) {
 			nativetest.LeaveOnly(t, &memory.Allocator, tc.kept...)
 			free := shmalloc.FreeSize(&memory.Allocator)
 
-			require.ErrorIs(t, line.Commit(&memory.Line, &memory.Context, "line"), shmalloc.ErrNoMemory)
+			require.ErrorIs(t, line.Commit(&memory.Line, &memory.Entity.MemoryContext, "line"), shmalloc.ErrNoMemory)
 			requireZeroed(t, &memory.Line, "the attribute")
 			require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
-			require.True(t, memory.Context.FirstChild.IsNil(), "the line's memory context is unlinked")
+			require.True(t, memory.Entity.MemoryContext.FirstChild.IsNil(), "the line's memory context is unlinked")
 		})
 	}
 }
@@ -157,12 +157,12 @@ func Test_FreeLine_ReturnsEveryByte(t *testing.T) {
 	free := shmalloc.FreeSize(&memory.Allocator)
 	line, err := classify.CompileLine(randomLineRules(1, 16, 0x10000), 0x10000)
 	require.NoError(t, err)
-	require.NoError(t, line.Commit(&memory.Line, &memory.Context, "line"))
+	require.NoError(t, line.Commit(&memory.Line, &memory.Entity.MemoryContext, "line"))
 
 	classify.FreeLine(&memory.Line)
 	requireZeroed(t, &memory.Line, "the attribute")
 	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
-	require.True(t, memory.Context.FirstChild.IsNil(), "the line's memory context is unlinked")
+	require.True(t, memory.Entity.MemoryContext.FirstChild.IsNil(), "the line's memory context is unlinked")
 }
 
 // Test_CompileLine_RefusesEmptyDomain verifies that a line over a domain

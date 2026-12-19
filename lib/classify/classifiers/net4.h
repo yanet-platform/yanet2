@@ -17,12 +17,20 @@ struct classify_attr_net4 {
 	struct lpm lpm;
 };
 
+/*
+ * The root page of the classifier's tree, which a commit resolves once for
+ * every lookup of its generation.
+ */
+struct classify_net4_root {
+	const struct lpm_page *lpm;
+};
+
 // Resolves the class of one address, one big-endian word.
 static inline uint32_t
 classify_net4_lookup_addr(
-	const struct classify_attr_net4 *attr, const uint8_t *addr
+	const struct classify_net4_root *root, const uint8_t *addr
 ) {
-	return lpm4_lookup(&attr->lpm, addr);
+	return lpm4_lookup(root->lpm, addr);
 }
 
 // The key getter of addresses laid out one after another, one
@@ -38,7 +46,7 @@ classify_net4_addr_at(const void *keys, uint32_t idx) {
  */
 static inline void
 classify_net4_lookup_by(
-	const struct classify_attr_net4 *attr,
+	const struct classify_net4_root *root,
 	classify_key_get get_key,
 	const void *keys,
 	uint32_t *results,
@@ -46,7 +54,7 @@ classify_net4_lookup_by(
 ) {
 	for (uint32_t idx = 0; idx < count; ++idx) {
 		results[idx] =
-			classify_net4_lookup_addr(attr, get_key(keys, idx));
+			classify_net4_lookup_addr(root, get_key(keys, idx));
 	}
 }
 
@@ -54,12 +62,12 @@ classify_net4_lookup_by(
 // big-endian word per address, one after another.
 static inline void
 classify_net4_lookup(
-	const struct classify_attr_net4 *attr,
+	const struct classify_net4_root *root,
 	const uint32_t *addrs,
 	uint32_t *results,
 	uint32_t count
 ) {
 	classify_net4_lookup_by(
-		attr, classify_net4_addr_at, addrs, results, count
+		root, classify_net4_addr_at, addrs, results, count
 	);
 }

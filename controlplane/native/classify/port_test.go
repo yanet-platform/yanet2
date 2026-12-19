@@ -70,7 +70,7 @@ func checkPortMatchesReference(t *rapid.T, rules []classify.PortRule) {
 	memory := layOut(make([]byte, portMemorySize))
 	attr := alloc[layout.ClassifyAttrPort](memory)
 	ports := classify.CompilePort(rules)
-	require.NoError(t, ports.Commit(attr, &memory.Context, "port"))
+	require.NoError(t, ports.Commit(attr, &memory.Entity.MemoryContext, "port"))
 
 	classes := classifytest.Values(&attr.Line)
 	require.Len(t, classes, classify.PortDomain)
@@ -135,10 +135,10 @@ func Test_PortCommit_ExhaustedLeavesAttributeZeroed(t *testing.T) {
 			nativetest.LeaveOnly(t, &memory.Allocator, tc.kept...)
 			free := shmalloc.FreeSize(&memory.Allocator)
 
-			require.ErrorIs(t, ports.Commit(attr, &memory.Context, "port"), shmalloc.ErrNoMemory)
+			require.ErrorIs(t, ports.Commit(attr, &memory.Entity.MemoryContext, "port"), shmalloc.ErrNoMemory)
 			requireZeroed(t, attr, "the attribute")
 			require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
-			require.True(t, memory.Context.FirstChild.IsNil(), "the line's memory context is unlinked")
+			require.True(t, memory.Entity.MemoryContext.FirstChild.IsNil(), "the line's memory context is unlinked")
 		})
 	}
 }
@@ -151,10 +151,10 @@ func Test_FreePort_ReturnsEveryByte(t *testing.T) {
 	attr := alloc[layout.ClassifyAttrPort](memory)
 	free := shmalloc.FreeSize(&memory.Allocator)
 	ports := classify.CompilePort([]classify.PortRule{{Ranges: []classify.PortRange{{From: 1000, To: 2000}}}, {}})
-	require.NoError(t, ports.Commit(attr, &memory.Context, "port"))
+	require.NoError(t, ports.Commit(attr, &memory.Entity.MemoryContext, "port"))
 
 	classify.FreePort(attr)
 	requireZeroed(t, attr, "the attribute")
 	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
-	require.True(t, memory.Context.FirstChild.IsNil(), "the line's memory context is unlinked")
+	require.True(t, memory.Entity.MemoryContext.FirstChild.IsNil(), "the line's memory context is unlinked")
 }
