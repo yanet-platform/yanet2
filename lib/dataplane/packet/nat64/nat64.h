@@ -141,12 +141,17 @@ nat64_stats_malformed(const struct nat64_ctx *ctx) {
  * @param ctx Translation context
  * @param packet Packet with parsed network/transport header offsets
  * @param src_ip4 IPv4 source address in network byte order
+ * @param quoted_dst IPv4 destination of the quoted packet, in network byte
+ * order. Required for ICMP errors and ignored for other packets.
  *
  * @return 0 on success, -1 on translation failure (packet must be dropped)
  */
 int
 nat64_translate_v6_to_v4(
-	const struct nat64_ctx *ctx, struct packet *packet, uint32_t src_ip4
+	const struct nat64_ctx *ctx,
+	struct packet *packet,
+	uint32_t src_ip4,
+	const uint32_t *quoted_dst
 );
 
 /**

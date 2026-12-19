@@ -281,8 +281,7 @@ nat64_retype_transport(struct packet *packet, uint8_t next_header) {
  * @param ctx Translation context
  * @param packet Pointer to the packet structure containing the ICMPv6 header
  * @param new_ipv4_header Pointer to the new IPv4 header being constructed
- * @param prefix NAT64 prefix used for address translation
- * @param ip4 Pointer to IPv4 address for translation
+ * @param quoted_dst IPv4 destination of the packet quoted by an error
  *
  * @return 0 on successful translation, -1 on failure (unsupported message type,
  *         invalid format, or other error conditions)
@@ -294,7 +293,7 @@ icmp_v6_to_v4(
 	const struct nat64_ctx *ctx,
 	struct packet *packet,
 	struct rte_ipv4_hdr *new_ipv4_header,
-	uint8_t *ip4
+	const uint32_t *quoted_dst
 ) {
 	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
 	if (!mbuf) {
@@ -957,6 +956,10 @@ icmp_v6_to_v4(
 		// TODO: check prefix?
 		rte_memcpy(&src_addr, &ipv6_payload_header->src_addr.a[12], 4);
 
+		if (quoted_dst == NULL) {
+			return -1;
+		}
+
 		// A quote is translated like the packet it comes from
 		// (RFC7915 5.3), checksum included
 		//
@@ -1014,11 +1017,7 @@ icmp_v6_to_v4(
 			ipv6_payload_header->hop_limits;
 		new_ipv4_payload_header->next_proto_id = next_header;
 
-		rte_memcpy(
-			&new_ipv4_payload_header->dst_addr,
-			ip4,
-			sizeof(uint32_t)
-		);
+		new_ipv4_payload_header->dst_addr = *quoted_dst;
 		new_ipv4_payload_header->src_addr = src_addr;
 
 		// Calculate the IPv4 header checksum
@@ -2844,7 +2843,10 @@ icmp_v4_to_v6(
 
 int
 nat64_translate_v6_to_v4(
-	const struct nat64_ctx *ctx, struct packet *packet, uint32_t src_ip4
+	const struct nat64_ctx *ctx,
+	struct packet *packet,
+	uint32_t src_ip4,
+	const uint32_t *quoted_dst
 ) {
 	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
 	if (!mbuf) {
@@ -3009,12 +3011,8 @@ nat64_translate_v6_to_v4(
 		}
 		new_ipv4_header->next_proto_id = IPPROTO_ICMP;
 
-		int result = icmp_v6_to_v4(
-			ctx,
-			packet,
-			new_ipv4_header,
-			(uint8_t *)&new_ipv4_header->src_addr
-		);
+		int result =
+			icmp_v6_to_v4(ctx, packet, new_ipv4_header, quoted_dst);
 		if (result) {
 			LOG_DBG(NAT64,
 				"ICMP translation failed, dropping packet\n");
