@@ -64,37 +64,37 @@ func NewGRPCServer(
 	}, serviceNames
 }
 
-// Run serves until the supplied context is cancelled.
+// Run serves until cancellation or a serving failure, then stops the server.
 //
-// On cancellation it performs a graceful stop and drains Serve's return value.
+// It joins active handlers and serving before returning the original serving error.
 func (m *GRPCServer) Run(ctx context.Context, listener net.Listener) error {
-	serveErr := make(chan error, 1)
+	serveDone := make(chan struct{})
+	var serveErr error
 	go func() {
+		defer close(serveDone)
 		m.log.Info("exposing gRPC server",
 			zap.Stringer("addr", listener.Addr()),
 		)
-		serveErr <- m.server.Serve(listener)
+		serveErr = m.server.Serve(listener)
 	}()
 
 	select {
 	case <-ctx.Done():
-		m.log.Info("stopping gRPC server", zap.Stringer("addr", listener.Addr()))
-		defer m.log.Info("stopped gRPC server", zap.Stringer("addr", listener.Addr()))
-
-		xgrpc.StopGracefully(m.server, xgrpc.GracefulStopTimeout, func() {
-			m.log.Warn("graceful stop timed out, forcing shutdown",
-				zap.Duration("grace_period", xgrpc.GracefulStopTimeout),
-			)
-		})
-		// Drain Serve's return value.
-		if err := <-serveErr; err != nil {
-			return fmt.Errorf("failed to serve gRPC: %w", err)
-		}
-		return nil
-	case err := <-serveErr:
-		if err != nil {
-			return fmt.Errorf("failed to serve gRPC: %w", err)
-		}
-		return nil
+	case <-serveDone:
 	}
+
+	m.log.Info("stopping gRPC server", zap.Stringer("addr", listener.Addr()))
+	defer m.log.Info("stopped gRPC server", zap.Stringer("addr", listener.Addr()))
+
+	xgrpc.StopGracefully(m.server, xgrpc.GracefulStopTimeout, func() {
+		m.log.Warn("graceful stop timed out, forcing shutdown",
+			zap.Duration("grace_period", xgrpc.GracefulStopTimeout),
+		)
+	},
+	)
+	<-serveDone
+	if serveErr != nil {
+		return fmt.Errorf("failed to serve gRPC: %w", serveErr)
+	}
+	return nil
 }
