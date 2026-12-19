@@ -58,10 +58,9 @@ func (m *FragmentAttr) Stage() *Stage {
 	return &stage
 }
 
-// CompileFragment compiles the fragment attribute of a ruleset to the
-// classes and the stage CLASSIFY_IPFRAG_COMPILE produces: rules group by
-// their constraint, numbered by first appearance. A constraint outside
-// the enumeration is refused.
+// CompileFragment compiles the fragment attribute of a ruleset to its
+// classes and its stage: rules group by their constraint, numbered by
+// first appearance. A constraint outside the enumeration is refused.
 func CompileFragment(rules []FragmentRule) (*FragmentAttr, error) {
 	groups := make([]uint32, len(rules))
 	groupOf := [...]uint32{InvalidGroup, InvalidGroup, InvalidGroup}
@@ -105,9 +104,9 @@ func CompileFragment(rules []FragmentRule) (*FragmentAttr, error) {
 	return &FragmentAttr{values: values, stage: stage}, nil
 }
 
-// Commit writes the attribute into shared memory as C's commit leaves
-// it: a value table of one row of both regions' classes in a child
-// memory context of context titled for the attribute.
+// Commit writes the attribute into shared memory: a value table of one
+// row of both regions' classes in a child memory context of context
+// titled for the attribute.
 //
 // A failure leaves the attribute zeroed.
 func (m *FragmentAttr) Commit(attr *layout.ClassifyAttrIpfrag, context *layout.MemoryContext, name string) error {
@@ -121,8 +120,7 @@ func (m *FragmentAttr) Commit(attr *layout.ClassifyAttrIpfrag, context *layout.M
 }
 
 // FreeFragment releases what a commit wrote into a fragment attribute
-// and zeroes it, as classify_attr_ipfrag_free does; it is safe on a
-// zeroed attribute.
+// and zeroes it. It is safe on a zeroed attribute.
 func FreeFragment(attr *layout.ClassifyAttrIpfrag) {
 	freeValueTable(&attr.ValueTable)
 	*attr = layout.ClassifyAttrIpfrag{}

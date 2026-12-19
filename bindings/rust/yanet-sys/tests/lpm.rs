@@ -1,6 +1,6 @@
 //! LPM lookup over the block arena, under Miri.
 //!
-//! The LPM is laid out by hand as the C insert lays it out.
+//! The LPM is laid out by hand as the control plane lays it out.
 
 use core::{
     mem::{offset_of, size_of},
@@ -45,7 +45,7 @@ impl LpmAt {
     }
 }
 
-/// Lays an LPM out at an address as the C insert lays it out.
+/// Lays an LPM out at an address as the control plane lays it out.
 ///
 /// One directory entry, one chunk, three pages in use. Keys that start with
 /// bytes 10, 0 map to 5 on page 1, keys that start with 10, 1 reach page 2,
@@ -77,8 +77,8 @@ fn fill_lpm(arena: &'static BlockArena, lpm: usize) -> LpmAt {
 fn hand_built<const K: usize>(arena: &'static BlockArena) -> (View<'static>, &'static Lpm<K>) {
     let addr = arena.alloc(size_of::<Lpm<K>>()).as_ptr().addr();
     fill_lpm(arena, addr);
-    // SAFETY: the LPM is laid out as C lays it out and stays frozen for the
-    // test.
+    // SAFETY: the LPM is laid out as the control plane lays it out and stays
+    // frozen for the test.
     unsafe { (View::new(arena.root()), &*arena.root().ptr::<Lpm<K>>(addr)) }
 }
 

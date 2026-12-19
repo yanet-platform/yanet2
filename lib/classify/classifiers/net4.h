@@ -2,34 +2,20 @@
 
 #include "common/lpm.h"
 #include "common/network.h"
-#include "common/value.h"
 
 #include "lib/classify/classify.h"
 
 #include <stdint.h>
-#include <string.h>
 
 /*
  * IPv4 network classifier: the longest prefix match over the address.
  *
- * The struct is embedded by value in a consumer classifier; the match
- * dies with the consumer through the free below.
+ * The struct is embedded by value in a consumer classifier, and the match
+ * dies with the consumer.
  */
 struct classify_attr_net4 {
 	struct lpm lpm;
 };
-
-// Releases the internals of an embedded IPv4 network classifier and
-// zeroes it, so a destroy path is idempotent.
-static inline void
-classify_attr_net4_free(
-	struct memory_context *memory_context, struct classify_attr_net4 *attr
-) {
-	(void)memory_context;
-
-	lpm_free(&attr->lpm);
-	memset(attr, 0, sizeof(*attr));
-}
 
 // Resolves the class of one address, one big-endian word.
 static inline uint32_t

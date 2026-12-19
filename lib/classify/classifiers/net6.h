@@ -7,7 +7,6 @@
 #include "lib/classify/classify.h"
 
 #include <stdint.h>
-#include <string.h>
 
 // Marks a high half region whose row needs the two dimensional lookup:
 // the high half trie value carries the final result class directly for
@@ -22,8 +21,8 @@
  * their join table.
  *
  * It holds bi-contiguous networks only: each 64 bit half of a mask is a
- * prefix of its own. The struct is embedded by value in a consumer classifier;
- * the halves and the table die with the consumer through the free below.
+ * prefix of its own. The struct is embedded by value in a consumer classifier,
+ * and the halves and the table die with the consumer.
  */
 struct classify_attr_net6 {
 	// The high half trie value is the final result class, or the dense
@@ -33,20 +32,6 @@ struct classify_attr_net6 {
 	struct lpm lo;
 	struct value_table comb;
 };
-
-// Releases the internals of an embedded IPv6 network classifier and
-// zeroes it, so a destroy path is idempotent.
-static inline void
-classify_attr_net6_free(
-	struct memory_context *memory_context, struct classify_attr_net6 *attr
-) {
-	(void)memory_context;
-
-	lpm_free(&attr->hi);
-	lpm_free(&attr->lo);
-	value_table_free(&attr->comb);
-	memset(attr, 0, sizeof(*attr));
-}
 
 /*
  * The root page of each half and the rows of the join table: what stays

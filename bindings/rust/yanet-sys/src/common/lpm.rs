@@ -75,9 +75,9 @@ impl<const K: usize> Lpm<K> {
     /// value of the last visited slot is returned shifted past the flag, as C
     /// does when the key ends on an intermediate node.
     ///
-    /// Values keep the C semantics: the C insert stores a value shifted past
-    /// the flag in a 64-bit slot, so every 32-bit value reads back whole,
-    /// except the invalid mark, which reads as `None`.
+    /// Values keep the C semantics: the control plane stores a value shifted
+    /// past the flag in a 64-bit slot, so every 32-bit value reads back
+    /// whole, except the invalid mark, which reads as `None`.
     #[doc(alias = "lpm_lookup")]
     #[inline(always)]
     pub fn lookup<'g>(&'g self, cx: &impl Resolve<'g>, key: impl LpmKey<K>) -> Option<u32> {

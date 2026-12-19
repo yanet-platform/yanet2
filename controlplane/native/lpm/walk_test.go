@@ -198,7 +198,7 @@ func collectRanges(tree *layout.Lpm, keySize int) []keyRange {
 
 // Test_Ranges_Trees verifies that the runs of a tree merge equal values
 // across page boundaries and split at unmapped gaps and at nested inserts
-// of another value, as lpm_iter yields them.
+// of another value.
 func Test_Ranges_Trees(t *testing.T) {
 	cases := []struct {
 		name    string

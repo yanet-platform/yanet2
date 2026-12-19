@@ -9,7 +9,7 @@ import (
 )
 
 // Free returns the pages of a tree and its chunk directory and unlinks
-// its memory context, as lpm_free does.
+// its memory context.
 //
 // The page count and the directory pointer are left as they are; only
 // the memory context is zeroed.

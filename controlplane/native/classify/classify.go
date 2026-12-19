@@ -1,21 +1,17 @@
 //go:build linux && (amd64 || arm64)
 
 // Package classify compiles the attributes of a ruleset into the
-// classifier tables the dataplane reads, as lib/classify does, without
-// cgo.
+// classifier tables the dataplane reads, without cgo.
 //
 // Only the artefacts a consumer embeds in its configuration go to shared
-// memory, in C's structures and under C's memory-context names, so C's
-// lookups read them and C's frees release them. The groups of equal
-// rules, the region refinement and the stage a join consumes live in the
-// Go heap; C keeps them in shared memory, the stage until its caller
-// frees it. Classes are numbered as C numbers them, so every key maps to
-// C's class; the bytes of the tables need not match C's.
+// memory, in C's structures and under named memory contexts, so C's
+// lookups read them. The groups of equal rules, the region refinement and
+// the stage a join consumes live in the Go heap.
 //
-// A compile refuses input C cannot take, or that would panic in Go, before
-// it allocates anything, but for the IPv6 class limit the sweep meets; a
-// compile or a commit that fails once it wrote shared memory frees what it
-// took and leaves its artefact zeroed, as C's error paths do.
+// A compile refuses input the tables cannot hold, or that would panic in
+// Go, before it allocates anything, but for the IPv6 class limit the sweep
+// meets. A compile or a commit that fails once it wrote shared memory frees
+// what it took and leaves its artefact zeroed.
 package classify
 
 import "errors"

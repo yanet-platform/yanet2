@@ -18,8 +18,7 @@ type PortRange struct {
 	To   uint16
 }
 
-// foldPortRange folds an interval into a list's hash, as the port
-// compile's hash does.
+// foldPortRange folds an interval into a list's hash.
 func foldPortRange(hash uint32, item PortRange) uint32 {
 	return (hash*31+uint32(item.From))*31 + uint32(item.To)
 }
@@ -49,12 +48,11 @@ func (m *Port) Stage() *Stage {
 	return &stage
 }
 
-// CompilePort compiles the port attribute of a ruleset to the classes
-// and the stage CLASSIFY_U16_RANGES_COMPILE produces.
+// CompilePort compiles the port attribute of a ruleset to its classes and
+// its stage.
 //
-// C cuts every interval into aligned blocks and refines the regions
-// those leave; a port's class depends only on the groups covering it, so
-// the domain is cut here only where an interval starts or ends.
+// A port's class depends only on the groups covering it, so the domain is
+// cut only where an interval starts or ends.
 func CompilePort(rules []PortRule) *Port {
 	groups, firsts := groupRules(len(rules), func(idx int) ([]PortRange, bool) {
 		return rules[idx].Ranges, rules[idx].Absent
@@ -122,14 +120,14 @@ func CompilePort(rules []PortRule) *Port {
 }
 
 // portRuleIsAny reports whether a rule matches the whole domain, judged
-// as C judges it: by its first interval alone.
+// by its first interval alone.
 func portRuleIsAny(ranges []PortRange) bool {
 	return len(ranges) == 0 || (ranges[0].From == 0 && ranges[0].To == PortDomain-1)
 }
 
-// Commit writes the attribute into shared memory as C's commit leaves
-// it: a value line of every port's class in a child memory context of
-// context titled for the attribute.
+// Commit writes the attribute into shared memory: a value line of every
+// port's class in a child memory context of context titled for the
+// attribute.
 //
 // A failure leaves the attribute zeroed.
 func (m *Port) Commit(attr *layout.ClassifyAttrPort, context *layout.MemoryContext, name string) error {
@@ -152,7 +150,7 @@ func (m *Port) Commit(attr *layout.ClassifyAttrPort, context *layout.MemoryConte
 }
 
 // FreePort releases what a commit wrote into a port attribute and zeroes
-// it, as classify_attr_port_free does; it is safe on a zeroed attribute.
+// it. It is safe on a zeroed attribute.
 func FreePort(attr *layout.ClassifyAttrPort) {
 	freeVline(&attr.Line)
 	*attr = layout.ClassifyAttrPort{}

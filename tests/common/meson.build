@@ -18,22 +18,6 @@ numutils_test = executable(
 )
 test('numutils', numutils_test, suite: ['common'])
 
-lpm_test = executable(
-  'lpm_test',
-  ['lpm_test.c',],
-  c_args: yanet_test_c_args,
-  dependencies: lib_common_dep,
-)
-test('lpm', lpm_test, suite: ['common'])
-
-radix_test = executable(
-  'radix_test',
-  ['radix_test.c',],
-  c_args: yanet_test_c_args,
-  dependencies: lib_common_dep,
-)
-test('radix', radix_test, suite: ['common'])
-
 table_test = executable(
   'table_test',
   ['value_table.c'],
@@ -41,14 +25,6 @@ table_test = executable(
   dependencies: lib_common_dep
 )
 test('value_table', table_test, suite: ['common'])
-
-registry_rebase_test = executable(
-  'registry_rebase_test',
-  ['registry_rebase_test.c'],
-  c_args: yanet_test_c_args,
-  dependencies: dependencies,
-)
-test('registry_rebase', registry_rebase_test, suite: ['common'])
 
 balloc_test = executable(
   'balloc_test',
@@ -157,11 +133,3 @@ ring_bench = executable(
   include_directories: yanet_rootdir,
 )
 benchmark('ring_bench', ring_bench, timeout: 300)
-
-# Register the LPM fuzzing target: the range insert against its lookups.
-fuzzing_targets += {
-  'lpm': {
-    'source': files('lpm_fuzz.c'),
-    'deps': [lib_common_dep],
-  }
-}

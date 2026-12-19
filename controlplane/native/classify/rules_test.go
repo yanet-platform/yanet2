@@ -153,7 +153,7 @@ func Test_FreeRuleTable_ReturnsEveryByte(t *testing.T) {
 
 // Test_JoinRules_TitlesTableWithEntryName verifies that a rule table
 // titles its memory context with the plain entry name and its class map
-// with the classes leaf under it, as classify_join_rules names them.
+// with the classes leaf under it.
 func Test_JoinRules_TitlesTableWithEntryName(t *testing.T) {
 	left, right := splitLines(t, 2, 2, nil, nil)
 	memory := layOut(make([]byte, memorySize))
@@ -199,9 +199,6 @@ func classifyLine(t *testing.T, line *classify.Line) []uint32 {
 // table holds the first rule of the projection covering it, a rule
 // outside the projection never winning, and that equal rows and the
 // uncovered one are stored once.
-//
-// It is the first-match projection scenario of the C library's join
-// test.
 func Test_JoinRules_FirstMatchProjection(t *testing.T) {
 	point := func(from, to uint32) classify.LineRule {
 		return classify.LineRule{Ranges: []classify.LineRange{{From: from, To: to}}}
@@ -229,8 +226,6 @@ func Test_JoinRules_FirstMatchProjection(t *testing.T) {
 
 // Test_JoinRules_DuplicateRowsFit verifies that the equal rows of a wide
 // rule table are stored once.
-//
-// It is the duplicate rows scenario of the C library's join test.
 func Test_JoinRules_DuplicateRowsFit(t *testing.T) {
 	left, right := splitLines(t, 8192, 257, nil, nil)
 	members := make([]bool, 1+8192+257)
@@ -245,8 +240,6 @@ func Test_JoinRules_DuplicateRowsFit(t *testing.T) {
 // Test_JoinRules_UncoveredClasses verifies that a projection covering
 // one class of a large space stores one row shared by every uncovered
 // class.
-//
-// It is the uncovered classes scenario of the C library's join test.
 func Test_JoinRules_UncoveredClasses(t *testing.T) {
 	left, right := splitLines(t, 4096, 257, []classify.LineRange{{From: 0, To: 0}}, nil)
 	members := make([]bool, 1+4096+257)
@@ -263,8 +256,6 @@ func Test_JoinRules_UncoveredClasses(t *testing.T) {
 // Test_JoinRules_FailedJoinCleanup verifies that a rule table a small
 // memory cannot hold fails as exhausted, leaves the table zeroed and the
 // memory as it found it, so the same memory serves a smaller join next.
-//
-// It is the failed join cleanup scenario of the C library's join test.
 func Test_JoinRules_FailedJoinCleanup(t *testing.T) {
 	left, big := splitLines(t, 64, 16384, nil, nil)
 	smallLeft, small := splitLines(t, 64, 256, nil, nil)
@@ -302,9 +293,6 @@ type zeroClassFilter struct {
 // Test_JoinRules_ZeroClassConsumers verifies that class zero of a joint
 // resolves to the right rule through the joint's decode, a rule table
 // and a later join, whether the first cell is covered or not.
-//
-// It is the zero class consumers scenario of the C library's join test;
-// the coverage map and the compact join it also checks are not ported.
 func Test_JoinRules_ZeroClassConsumers(t *testing.T) {
 	invalid := classify.InvalidRule
 	point := func(at uint32) classify.LineRule {

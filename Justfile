@@ -53,7 +53,7 @@ lab *ARGS:
 
 # Build fuzzing targets and optionally run a fuzzer
 # Usage: just fuzz [MODULE]
-# Example: just fuzz dscp
+# Example: just fuzz l3b
 fuzz MODULE="":
     @make fuzz MODULE={{ MODULE }}
 

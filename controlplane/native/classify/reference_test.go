@@ -125,8 +125,7 @@ func checkStage[K any](stage *classify.Stage, keys []K, classOf func(key K) uint
 //
 // Rows are numbered by first appearance of their cells, except that the
 // rows no member rule reaches share one numbered anew where the first of
-// them appears, as classify_join_rules stores it without looking for an
-// equal one.
+// them appears, stored without looking for an equal one.
 func ruleTableReference(left, right *classify.Stage, members []bool) ([][]uint32, []uint32) {
 	leftGroups, rightGroups := left.RuleGroups(), right.RuleGroups()
 	leftReaches, rightReaches := reaches(left), reaches(right)

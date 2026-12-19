@@ -48,7 +48,7 @@ const requireSpan = (entry: FIBEntry): bigint => {
 };
 
 /**
- * Order entries so that lpm_insert's last-write-wins overlap resolution
+ * Order entries so that the prefix tree's last-write-wins overlap resolution
  * reproduces longest-prefix-match: broadest ranges are inserted first,
  * narrowest last, so a more specific row always overrides a broader one it
  * overlaps. The sort is stable, so non-overlapping entries of equal span

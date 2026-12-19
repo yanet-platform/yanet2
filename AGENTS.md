@@ -48,7 +48,8 @@ modules/<name>/
   controlplane/  <name>pb/ protos, <name>shm/ (native cgo-free builder), mod.go (BuiltInModule, New(opts)), backend.go (publish path), service.go (+_test), cfg.go
   dataplane/     config.h (shm config struct), dataplane.c/h (entry; hot paths are static inline in headers)
   cli/           Rust crate (build.rs runs ync-build)
-  tests/  fuzzing/  [internal/]
+  tests/         functional/ (nativetest packet tests, fuzz_test.go)
+  [internal/]
 ```
 
 Active modules: `route, acl, l3b, blackhole, forward, decap, nat64, fwstate, dscp, pdump, route-mpls, mirror, unrdup`. L3B object builders live under `objects/l3b/controlplane/`; their layouts and type registration live in `modules/l3b/dataplane/`. Dataplane symbols are exported via meson `--require-defined=new_module_<name>`.

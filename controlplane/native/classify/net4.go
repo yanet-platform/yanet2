@@ -61,12 +61,12 @@ func foldNetwork(hash uint32, item network) uint32 {
 	return hash
 }
 
-// CompileNet4 compiles the IPv4 network attribute of a ruleset to the
-// lookups and the stage classify_net4_compile produces.
+// CompileNet4 compiles the IPv4 network attribute of a ruleset to its
+// lookups and its stage.
 //
 // The address space is cut into the elementary intervals of the networks
-// and refined as C refines its classes, so every address gets C's class;
-// neighbouring intervals of one class share a stretch of the tree.
+// and refined into classes, and neighbouring intervals of one class share
+// a stretch of the tree.
 func CompileNet4(rules []Net4Rule) (*Net4, error) {
 	nets, starts, err := normalizeNet4Rules(rules)
 	if err != nil {
@@ -177,8 +177,8 @@ func normalizeNet4Rules(rules []Net4Rule) ([]network, []int, error) {
 	return nets, starts, nil
 }
 
-// net4RuleIsAny reports whether a rule matches every address, judged as
-// C judges it: by its first network alone.
+// net4RuleIsAny reports whether a rule matches every address, judged by
+// its first network alone.
 func net4RuleIsAny(nets []network) bool {
 	return len(nets) == 0 || nets[0].Bits == 0
 }
@@ -187,9 +187,9 @@ func net4RuleIsAny(nets []network) bool {
 // first key, and the intervals every network covers.
 type intervals[K uint32 | uint64] struct {
 	Starts []K
-	// Classes holds the class of every interval, numbered as
-	// range_collector_collect numbers them: the innermost network over
-	// the interval, its parts on both sides of a nested one alike.
+	// Classes holds the class of every interval, numbered by the
+	// innermost network over the interval, its parts on both sides of a
+	// nested one alike.
 	Classes    []uint32
 	ClassCount uint32
 	Spans      []intervalSpan
@@ -202,8 +202,8 @@ type intervalSpan struct {
 }
 
 // cutIntervals cuts a key space at the bounds of count distinct networks
-// sorted by first key, then length, as range_collector_collect cuts it;
-// bounds returns a network's first and last key.
+// sorted by first key, then length. The bounds callback returns a
+// network's first and last key.
 //
 // A stack holds the networks containing the walk position, innermost on
 // top, with the class the top emits; a network ending where the one
@@ -264,11 +264,11 @@ func cutIntervals[K uint32 | uint64](count int, bounds func(idx int) (K, K)) int
 	return cut
 }
 
-// Commit writes the attribute into shared memory as C's commit leaves
-// it: a prefix tree of every address's class, its memory context a child
-// of context titled for the attribute.
+// Commit writes the attribute into shared memory: a prefix tree of every
+// address's class, its memory context a child of context titled for the
+// attribute.
 //
-// A failure frees the tree and leaves the attribute zeroed, as C does.
+// A failure frees the tree and leaves the attribute zeroed.
 func (m *Net4) Commit(attr *layout.ClassifyAttrNet4, context *layout.MemoryContext, name string) error {
 	if err := insertStretches(&attr.Lpm, context, leafName(name, "lpm"), m.starts, m.values); err != nil {
 		FreeNet4(attr)
@@ -302,8 +302,7 @@ func insertStretches[K uint32 | uint64](tree *layout.Lpm, parent *layout.MemoryC
 }
 
 // FreeNet4 releases what a commit wrote into an IPv4 network attribute
-// and zeroes it, as classify_attr_net4_free does; it is safe on a zeroed
-// attribute.
+// and zeroes it. It is safe on a zeroed attribute.
 func FreeNet4(attr *layout.ClassifyAttrNet4) {
 	lpm.Free(&attr.Lpm)
 	*attr = layout.ClassifyAttrNet4{}
