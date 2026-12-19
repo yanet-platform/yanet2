@@ -4,7 +4,7 @@
 # versions the workflows pin. Jobs reference it by digest, so a rebuild
 # changes nothing until a follow-up change pins the new digest.
 
-FROM ubuntu:noble@sha256:fe81560990fae86dc4743202b2cb4d3df98d0bcf949173cecef15ce1127ef852 AS ci
+FROM ubuntu:noble@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391 AS ci
 
 LABEL org.opencontainers.image.source=https://github.com/yanet-platform/yanet2
 
