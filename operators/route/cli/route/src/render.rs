@@ -232,6 +232,8 @@ pub struct MplsRouteEntry {
     pub next_hop: String,
     #[tabled(rename = "Labels")]
     pub labels: String,
+    #[tabled(rename = "Tunnel Source")]
+    pub tunnel_source: String,
     #[tabled(rename = "Weight")]
     pub weight: u64,
     #[tabled(rename = "RD")]
@@ -246,6 +248,8 @@ pub struct MplsRouteEntry {
     pub med: u32,
     #[tabled(rename = "Global ID")]
     pub global_id: u32,
+    #[tabled(rename = "Counter")]
+    pub counter: String,
 }
 
 impl From<operatorpb::MplsRoute> for MplsRouteEntry {
@@ -262,11 +266,19 @@ impl From<operatorpb::MplsRoute> for MplsRouteEntry {
             .map(|label| label.to_string())
             .collect::<Vec<_>>()
             .join(" ");
+        let (tunnel_source, counter) = match route.tunnel {
+            Some(tunnel) => (
+                tunnel.source.as_ref().map(|a| a.to_string()).unwrap_or_default(),
+                tunnel.counter,
+            ),
+            None => Default::default(),
+        };
 
         Self {
             prefix: Prefix(prefix, route.is_best, 1),
             next_hop: route.next_hop.as_ref().map(|a| a.to_string()).unwrap_or_default(),
             labels,
+            tunnel_source,
             weight,
             route_distinguisher: route.route_distinguisher,
             peer: route.peer.as_ref().map(|a| a.to_string()).unwrap_or_default(),
@@ -274,6 +286,7 @@ impl From<operatorpb::MplsRoute> for MplsRouteEntry {
             pref: route.pref,
             med: route.med,
             global_id: route.global_id,
+            counter,
         }
     }
 }
@@ -490,6 +503,24 @@ mod test {
         assert_eq!("100 200", entry.labels);
         assert_eq!(7, entry.route_distinguisher);
         assert_eq!(5, entry.weight);
+    }
+
+    #[test]
+    fn test_mpls_route_entry_shows_rule_tunnel() {
+        let entry = MplsRouteEntry::from(operatorpb::MplsRoute {
+            route: Some(operatorpb::Route {
+                tunnel: Some(operatorpb::MplsTunnel {
+                    source: Some("192.0.2.254".parse::<IpAddr>().unwrap().into()),
+                    weight: 3,
+                    counter: "tunnel0".to_string(),
+                }),
+                ..Default::default()
+            }),
+            weight: 3,
+        });
+
+        assert_eq!("192.0.2.254", entry.tunnel_source);
+        assert_eq!("tunnel0", entry.counter);
     }
 
     #[test]

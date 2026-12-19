@@ -78,8 +78,18 @@ type Route struct {
 	// MplsLabelStack is the MPLS label stack, outermost label first, empty
 	// for plain L3 routes.
 	MplsLabelStack []uint32
+	// Tunnel is set only on a manual MPLS rule.
+	Tunnel *MPLSTunnel
 	// ToRemove signals whether the route has been withdrawn from the routing table.
 	ToRemove bool
+}
+
+// MPLSTunnel is what a manual MPLS rule sets itself instead of taking it
+// from the operator config and the BGP attributes.
+type MPLSTunnel struct {
+	Source  netip.Addr
+	Weight  uint64
+	Counter string
 }
 
 // Label returns the route's outermost MPLS label, or zero when it carries
@@ -98,8 +108,13 @@ type WeightCommunity struct {
 	LocalDataPart1      uint32
 }
 
-// Weight returns the last part of the first selected large community, or 1.
+// Weight returns the ECMP weight of the route: the tunnel weight of a
+// manual MPLS rule, else the last part of the first selected large
+// community, or 1.
 func (m *Route) Weight(community WeightCommunity) uint64 {
+	if m.Tunnel != nil {
+		return m.Tunnel.Weight
+	}
 	if community.GlobalAdministrator == 0 {
 		return 1
 	}

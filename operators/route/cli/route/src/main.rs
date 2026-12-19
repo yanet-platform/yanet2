@@ -20,9 +20,9 @@ use ync::{
 };
 
 use crate::operatorpb::{
-    CountMplsRoutesRequest, DeleteRouteRequest, FlushRoutesRequest, InsertRouteRequest, ListConfigsRequest,
-    LookupMplsRouteRequest, LookupRouteRequest, RouteSourceId, ShowRoutesRequest,
-    route_service_client::RouteServiceClient, route_service_server::SERVICE_NAME,
+    CountMplsRoutesRequest, DeleteMplsRouteRequest, DeleteRouteRequest, FlushRoutesRequest, InsertMplsRouteRequest,
+    InsertRouteRequest, ListConfigsRequest, LookupMplsRouteRequest, LookupRouteRequest, RouteSourceId,
+    ShowRoutesRequest, route_service_client::RouteServiceClient, route_service_server::SERVICE_NAME,
 };
 
 mod render;
@@ -66,7 +66,7 @@ pub enum ModeCmd {
     Remove(RouteRemoveCmd),
     /// Flush RIB to FIB for a configuration.
     Flush(RouteFlushCmd),
-    /// Read the MPLS RIB.
+    /// Manage the MPLS RIB.
     #[command(subcommand, flatten_help = true)]
     Mpls(MplsCmd),
 }
@@ -92,6 +92,10 @@ pub enum MplsCmd {
     Count(MplsCountCmd),
     /// Perform MPLS RIB route lookup.
     Lookup(MplsLookupCmd),
+    /// Update a route in a config.
+    Update(MplsUpdateCmd),
+    /// Withdraw a route from a config.
+    Withdraw(MplsWithdrawCmd),
 }
 
 impl MplsCmd {
@@ -99,6 +103,8 @@ impl MplsCmd {
         match self {
             Self::Count(..) => "mpls-count",
             Self::Lookup(..) => "mpls-lookup",
+            Self::Update(..) => "mpls-update",
+            Self::Withdraw(..) => "mpls-withdraw",
         }
     }
 }
@@ -123,6 +129,47 @@ pub struct MplsLookupCmd {
     /// Configuration name.
     #[arg(long = "name", short = 'n', add = ArgValueCandidates::new(config_candidates))]
     pub name: String,
+}
+
+#[derive(Debug, Clone, Parser)]
+pub struct MplsUpdateCmd {
+    /// Route config name.
+    #[arg(long = "name", short = 'n', add = ArgValueCandidates::new(config_candidates))]
+    pub config_name: String,
+    /// Route prefix.
+    #[arg(long = "prefix", short = 'p')]
+    pub prefix: Contiguous<IpNetwork>,
+    /// The IP address of the tunnel destination.
+    #[arg(long = "dst")]
+    pub dst_addr: IpAddr,
+    /// The MPLS Label to encapsulate packets into.
+    #[arg(long = "label", value_parser = clap::value_parser!(u32).range(0..=1_048_575))]
+    pub mpls_label: u32,
+    /// The IP address of the tunnel source.
+    #[arg(long = "src")]
+    pub src_addr: IpAddr,
+    /// The ECMP weight, at least 1.
+    #[arg(long = "weight", value_parser = clap::value_parser!(u64).range(1..))]
+    pub weight: u64,
+    /// Nexthop counter name.
+    #[arg(long = "counter")]
+    pub counter: String,
+}
+
+#[derive(Debug, Clone, Parser)]
+pub struct MplsWithdrawCmd {
+    /// Route config name.
+    #[arg(long = "name", short = 'n', add = ArgValueCandidates::new(config_candidates))]
+    pub config_name: String,
+    /// Route prefix.
+    #[arg(long = "prefix", short = 'p')]
+    pub prefix: Contiguous<IpNetwork>,
+    /// The IP address of the tunnel destination.
+    #[arg(long = "dst")]
+    pub dst_addr: IpAddr,
+    /// The MPLS Label to encapsulate packets into.
+    #[arg(long = "label", value_parser = clap::value_parser!(u32).range(0..=1_048_575))]
+    pub mpls_label: u32,
 }
 
 #[derive(Debug, Clone, Parser)]
@@ -235,6 +282,8 @@ async fn run(cmd: Cmd) -> Result<(), Error> {
         ModeCmd::Flush(c) => flush_routes(&mut service, c).await,
         ModeCmd::Mpls(MplsCmd::Count(c)) => count_mpls_routes(&mut service, c).await,
         ModeCmd::Mpls(MplsCmd::Lookup(c)) => lookup_mpls_route(&mut service, c).await,
+        ModeCmd::Mpls(MplsCmd::Update(c)) => update_mpls_route(&mut service, c).await,
+        ModeCmd::Mpls(MplsCmd::Withdraw(c)) => withdraw_mpls_route(&mut service, c).await,
     }
 }
 
@@ -437,6 +486,57 @@ async fn lookup_mpls_route(service: &mut RouteService, cmd: MplsLookupCmd) -> Re
     output::data(
         || &response.routes,
         || render::lookup_mpls_route(&response.routes, cmd.addr),
+    );
+
+    Ok(())
+}
+
+async fn update_mpls_route(service: &mut RouteService, cmd: MplsUpdateCmd) -> Result<(), Error> {
+    let request = InsertMplsRouteRequest {
+        name: cmd.config_name.clone(),
+        prefix: Some(IpPrefix::from(cmd.prefix)),
+        destination: Some(cmd.dst_addr.into()),
+        label: cmd.mpls_label,
+        source: Some(cmd.src_addr.into()),
+        weight: cmd.weight,
+        counter: cmd.counter,
+        do_flush: true,
+    };
+
+    service
+        .unary("mpls-update", request, async |client, request| {
+            client.insert_mpls_route(request).await
+        })
+        .await?;
+
+    output::success(
+        "mpls-update",
+        format_args!("Updated route in config '{}'.", cmd.config_name),
+    );
+
+    Ok(())
+}
+
+async fn withdraw_mpls_route(service: &mut RouteService, cmd: MplsWithdrawCmd) -> Result<(), Error> {
+    let request = DeleteMplsRouteRequest {
+        name: cmd.config_name.clone(),
+        prefix: Some(IpPrefix::from(cmd.prefix)),
+        destination: Some(cmd.dst_addr.into()),
+        label: cmd.mpls_label,
+        do_flush: true,
+    };
+
+    // NotFound names either the config or the rule, so the server's message
+    // is kept.
+    service
+        .unary("mpls-withdraw", request, async |client, request| {
+            client.delete_mpls_route(request).await
+        })
+        .await?;
+
+    output::success(
+        "mpls-withdraw",
+        format_args!("Withdrew route from config '{}'.", cmd.config_name),
     );
 
     Ok(())

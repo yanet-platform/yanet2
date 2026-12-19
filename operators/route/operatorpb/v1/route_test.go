@@ -1,6 +1,8 @@
 package operatorpb_test
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -269,6 +271,138 @@ func Test_LookupMPLSRouteRequest_Validate(t *testing.T) {
 	}{
 		{name: "empty name", request: &operatorpb.LookupMPLSRouteRequest{}, message: "name is required"},
 		{name: "name set without address", request: &operatorpb.LookupMPLSRouteRequest{Name: "route0"}},
+		{name: "nil request", request: nil, message: "name is required"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.request.Validate()
+			if tc.message == "" {
+				require.NoError(t, err)
+			} else {
+				require.EqualError(t, err, tc.message)
+			}
+		})
+	}
+}
+
+// Test_InsertMPLSRouteRequest_Validate verifies the required tunnel fields,
+// the 20-bit label, a positive weight and the counter name limits.
+func Test_InsertMPLSRouteRequest_Validate(t *testing.T) {
+	valid := func() *operatorpb.InsertMPLSRouteRequest {
+		return &operatorpb.InsertMPLSRouteRequest{
+			Name:        "route0",
+			Prefix:      &commonpb.IPPrefix{},
+			Destination: &commonpb.IPAddress{},
+			Label:       1048575,
+			Source:      &commonpb.IPAddress{},
+			Weight:      1,
+			Counter:     "tunnel0",
+		}
+	}
+
+	cases := []struct {
+		name    string
+		modify  func(request *operatorpb.InsertMPLSRouteRequest)
+		message string
+	}{
+		{name: "label at maximum", modify: func(*operatorpb.InsertMPLSRouteRequest) {}},
+		{
+			name:    "empty name",
+			modify:  func(request *operatorpb.InsertMPLSRouteRequest) { request.Name = "" },
+			message: "name is required",
+		},
+		{
+			name:    "missing prefix",
+			modify:  func(request *operatorpb.InsertMPLSRouteRequest) { request.Prefix = nil },
+			message: "prefix is required",
+		},
+		{
+			name:    "missing destination",
+			modify:  func(request *operatorpb.InsertMPLSRouteRequest) { request.Destination = nil },
+			message: "destination is required",
+		},
+		{
+			name:    "missing source",
+			modify:  func(request *operatorpb.InsertMPLSRouteRequest) { request.Source = nil },
+			message: "source is required",
+		},
+		{
+			name:    "label above maximum",
+			modify:  func(request *operatorpb.InsertMPLSRouteRequest) { request.Label = 1048576 },
+			message: "label 1048576 must be in range 0..1048575",
+		},
+		{
+			name:    "zero weight",
+			modify:  func(request *operatorpb.InsertMPLSRouteRequest) { request.Weight = 0 },
+			message: "weight must be positive",
+		},
+		{name: "empty counter", modify: func(request *operatorpb.InsertMPLSRouteRequest) { request.Counter = "" }},
+		{
+			name:    "counter with NUL",
+			modify:  func(request *operatorpb.InsertMPLSRouteRequest) { request.Counter = "a\x00b" },
+			message: "counter must not contain NUL",
+		},
+		{
+			name: "overlong counter",
+			modify: func(request *operatorpb.InsertMPLSRouteRequest) {
+				request.Counter = strings.Repeat("c", commonpb.MaxCounterNameLen)
+			},
+			message: fmt.Sprintf("counter must be shorter than %d bytes", commonpb.MaxCounterNameLen),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			request := valid()
+			tc.modify(request)
+
+			err := request.Validate()
+			if tc.message == "" {
+				require.NoError(t, err)
+			} else {
+				require.EqualError(t, err, tc.message)
+			}
+		})
+	}
+}
+
+// Test_DeleteMPLSRouteRequest_Validate verifies the required tunnel fields
+// and the 20-bit label.
+func Test_DeleteMPLSRouteRequest_Validate(t *testing.T) {
+	cases := []struct {
+		name    string
+		request *operatorpb.DeleteMPLSRouteRequest
+		message string
+	}{
+		{
+			name: "tunnel set",
+			request: &operatorpb.DeleteMPLSRouteRequest{
+				Name:        "route0",
+				Prefix:      &commonpb.IPPrefix{},
+				Destination: &commonpb.IPAddress{},
+			},
+		},
+		{
+			name:    "missing prefix",
+			request: &operatorpb.DeleteMPLSRouteRequest{Name: "route0", Destination: &commonpb.IPAddress{}},
+			message: "prefix is required",
+		},
+		{
+			name:    "missing destination",
+			request: &operatorpb.DeleteMPLSRouteRequest{Name: "route0", Prefix: &commonpb.IPPrefix{}},
+			message: "destination is required",
+		},
+		{
+			name: "label above maximum",
+			request: &operatorpb.DeleteMPLSRouteRequest{
+				Name:        "route0",
+				Prefix:      &commonpb.IPPrefix{},
+				Destination: &commonpb.IPAddress{},
+				Label:       1048576,
+			},
+			message: "label 1048576 must be in range 0..1048575",
+		},
 		{name: "nil request", request: nil, message: "name is required"},
 	}
 
