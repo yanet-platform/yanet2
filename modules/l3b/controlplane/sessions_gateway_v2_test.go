@@ -28,12 +28,12 @@ import (
 
 func sessionGateway(t *testing.T) (*nativetest.Dataplane, pb.L3BServiceClient) {
 	t.Helper()
-	dataplane, client, _ := sessionGatewayWithPublisher(t)
+	dataplane, client, _, _ := sessionGatewayWithPublisher(t)
 	return dataplane, client
 }
 
 // sessionGatewayWithPublisher exposes the same owner for scans with a controlled cancellation point.
-func sessionGatewayWithPublisher(t *testing.T) (*nativetest.Dataplane, pb.L3BServiceClient, *l3b.ModulePublisher) {
+func sessionGatewayWithPublisher(t *testing.T, assignments ...l3b.HealthAssignment) (*nativetest.Dataplane, pb.L3BServiceClient, *l3b.ModulePublisher, string) {
 	t.Helper()
 	directory := t.TempDir()
 	t.Setenv(nativetest.KeepEnv, directory)
@@ -48,14 +48,15 @@ func sessionGatewayWithPublisher(t *testing.T) (*nativetest.Dataplane, pb.L3BSer
 	factory := func(owner *agent.Agent, options ...cpconfig.UpdateOption) l3b.BackendV2 {
 		require.NoError(t, dataplane.UseAllocatorMapping(owner.Instance))
 		require.NoError(t, cpconfig.UpdateModules(owner.Instance, nil, options...))
-		publisher = l3b.NewModulePublisher(owner, options...)
+		publisher, err = l3b.NewHealthPublisher(owner, assignments, options...)
+		require.NoError(t, err)
 		return publisher
 	}
 	connection := startConfiguredGateway(t, config, pb.L3BService_ServiceDesc.ServiceName,
 		l3b.WithV2Backend(factory), l3b.WithUpdateOptions(cpconfig.WithDelivery(dataplane.Deliver)),
 	)
 	require.NotNil(t, publisher)
-	return dataplane, pb.NewL3BServiceClient(connection), publisher
+	return dataplane, pb.NewL3BServiceClient(connection), publisher, connection.Target()
 }
 
 // A contended copy checks for cancellation before rereading the same slot.
@@ -71,7 +72,7 @@ func (m slotRetryContext) Done() <-chan struct{} {
 
 // Test_L3BModule_ListSessionsThroughGateway reads the published table across a VS replacement.
 func Test_L3BModule_ListSessionsThroughGateway(t *testing.T) {
-	dataplane, client, publisher := sessionGatewayWithPublisher(t)
+	dataplane, client, publisher, _ := sessionGatewayWithPublisher(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	prepare := func(kind pb.Kind, name string) []byte {

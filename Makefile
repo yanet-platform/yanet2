@@ -58,6 +58,7 @@ CLI_MODULES := \
 	fwstatemap \
 	mirror \
 	l3b \
+	balancer \
 	route \
 	route-mpls \
 	forward \

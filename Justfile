@@ -163,6 +163,10 @@ _ccache_setup *OPTIONS:
 dtest: dtest-ccache-probe
     @just _docker_run -it "python3 scripts/test-meson-ccache.py && { test ! -f build/build.ninja || python3 scripts/check-meson-ccache.py build; } && just setup false && python3 scripts/check-meson-ccache.py build && make build && make test GO_TEST_PACKAGES="
 
+# Check the L3B binary against the gateway in the native build.
+dtest-l3b-cli:
+    @just _docker_run -q "make proto-go && CARGO_HOME=\$PWD/build/cargo-home cargo test --locked -p yanet-cli-l3b && export YANET_L3B_CLI=\$PWD/target/debug/yanet-cli-l3b && make test GO_TEST_PACKAGES='./modules/l3b/controlplane ./lab'"
+
 # Run clang-tidy in Docker
 dtidy *FILES:
     @just _docker_run -q "just tidy {{ FILES }}"

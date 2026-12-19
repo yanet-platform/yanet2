@@ -175,8 +175,8 @@ still uses flow hashing.
 
 ```bash
 curl --noproxy '*' -fsS --max-time 5 http://198.51.100.10:18080/
-yanet-cli-l3b v2 vs status --name l3b-demo
-yanet-cli-l3b v2 vs list-sessions --name l3b-demo
+yanet-cli-l3b vs status l3b-demo
+yanet-cli-l3b vs list-sessions l3b-demo
 demo=/tmp/yanet/l3b-demo/demo.py
 python3 "$demo" snapshot l3b-demo
 python3 "$demo" disable l3b-demo 192.0.2.11
@@ -187,7 +187,7 @@ python3 "$demo" weights l3b-demo-v6-wrr \
 ```
 
 The helper reads the current accepted token and real incarnation before each
-`v2 vs set-real-state` or `v2 vs set-real-weight`. The IPv6 VIPs use `hash`
+`real apply-state` or `real apply-weight`. The IPv6 VIPs use `hash`
 (::10) and `wrr` (::11).
 V2 has no zero hash mask. Both VIPs can reach multiple reals across fresh flows.
 
@@ -204,8 +204,8 @@ forwarded packet counts before and after the requests:
 
 ```bash
 for service in l3b-demo-v6-hash l3b-demo-v6-wrr; do
-    yanet-cli-l3b v2 vs status --name "$service"
-    yanet-cli-l3b v2 vs list-sessions --name "$service"
+    yanet-cli-l3b vs status "$service"
+    yanet-cli-l3b vs list-sessions "$service"
     python3 /tmp/yanet/l3b-demo/demo.py snapshot "$service"
 done
 ```

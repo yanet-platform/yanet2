@@ -1,47 +1,35 @@
+use std::process::ExitCode;
+
 use clap::Parser;
-use ync::{GlobalArgs, errors::Error};
+use ync::{
+    GlobalArgs,
+    errors::Error,
+    output::{self, CommonFormat},
+};
 
-mod document;
-mod v2;
-
-#[cfg(test)]
-mod v2_test;
-
-#[cfg(test)]
-use {http_body as _, serde_json as _, tempfile as _, tokio as _};
-
-#[allow(clippy::std_instead_of_core, non_snake_case)]
-pub mod l3bpb_v2 {
-    tonic::include_proto!("modules.l3b.controlplane.l3bpb.v2");
-}
-
-// YAML null and the quoted name "null" have distinct meanings.
-fn deserialize_required_string<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
-    document::scalar::<D, Option<String>>(deserializer)?
-        .ok_or_else(|| serde::de::Error::custom("a required string must not be null; quote it for that name"))
-}
+use yanet_cli_l3b::v2;
 
 /// Manage L3B services, virtual services and module configurations.
 #[derive(Debug, Clone, Parser)]
-#[command(version = ync::version(), about, flatten_help = true)]
+#[command(version = ync::version(), about, after_help = "Examples:\n  yanet-cli-l3b vs list\n  yanet-cli-l3b vs status dns-udp\n  yanet-cli-l3b real disable dns-udp 203.0.113.1")]
 struct Cmd {
-    #[clap(subcommand)]
-    mode: ModeCmd,
+    #[command(flatten)]
+    mode: v2::V2Cmd,
     #[command(flatten)]
     globals: GlobalArgs,
 }
 
-#[derive(Debug, Clone, Parser)]
-enum ModeCmd {
-    /// Manage L3B resources through the v2 API.
-    V2(v2::V2Cmd),
-}
-
-fn main() -> std::process::ExitCode {
+fn main() -> ExitCode {
     ync::entrypoint(|cmd: &Cmd| cmd.globals.options(), run)
 }
 
-async fn run(cmd: Cmd) -> Result<(), Error> {
-    let ModeCmd::V2(command) = cmd.mode;
-    v2::run(&cmd.globals.connection, command).await
+async fn run(cmd: Cmd) -> Result<ExitCode, Error> {
+    match v2::run(&cmd.globals.connection, cmd.mode).await {
+        Ok(()) => Ok(ExitCode::SUCCESS),
+        Err(err) if matches!(cmd.globals.format, CommonFormat::Json) => {
+            eprintln!("{}", output::json_failure(&err));
+            Ok(ExitCode::from(u8::try_from(err.exit_code()).expect("CLI exit code")))
+        }
+        Err(err) => Err(err),
+    }
 }

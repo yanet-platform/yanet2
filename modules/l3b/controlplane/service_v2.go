@@ -284,3 +284,11 @@ func (m *ServiceV2) GetHealthOutcome(
 ) (*l3bpb.GetHealthOutcomeResponse, error) {
 	return m.backend.GetHealthOutcome(ctx, request)
 }
+
+func (m *ServiceV2) StageReal(ctx context.Context, request *l3bpb.StageRealRequest) (*l3bpb.StageRealResponse, error) {
+	return m.backend.StageReal(ctx, request)
+}
+
+func (m *ServiceV2) FlushReals(ctx context.Context, request *l3bpb.FlushRealsRequest) (*l3bpb.FlushRealsResponse, error) {
+	return m.backend.FlushReals(ctx, request)
+}

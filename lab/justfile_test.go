@@ -76,17 +76,17 @@ from unittest.mock import patch
 
 bindings = []
 def run(argv):
-    binary, version, action, subcommand, *args = argv
-    assert binary.endswith('/yanet-cli-l3b') and version == 'v2'
+    binary, action, subcommand, *args = argv
+    assert binary.endswith('/yanet-cli-l3b')
     if action == 'prepare-create':
         return json.dumps({'permit': args[0] + '==', 'valid_for_ms': 1, 'planned_incarnation': f'id-{args[0]}='})
-    name = args[args.index('--name') + 1]
+    name = args[0]
     if subcommand == 'create':
         assert args[args.index('--permit') + 1] == name + '=='
     if '--file' in args:
         with open(args[args.index('--file') + 1]) as f:
             data = json.load(f)
-        if subcommand == 'set-real-state':
+        if subcommand == 'apply-state':
             assert args[args.index('--expected-token') + 1] == 'fresh=='
             assert data['targets'] == [{'real': {'destination': '192.0.2.15', 'incarnation': 'fifth='}, 'enabled': False}]
         elif action == 'vs':

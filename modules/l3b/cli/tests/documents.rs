@@ -93,7 +93,7 @@ async fn test_document_commands_reject_before_mutation_rpc() {
                         .env_clear()
                         .env("YANET_CONFIG", &config)
                         .args(["--endpoint", &endpoint, "--auth", "none", "--format", "json"])
-                        .args(["v2", kind, command, identity, "AA==", "--name", "test", "--file"])
+                        .args([kind, command, identity, "AA==", "test", "--file"])
                         .arg(&file)
                         .kill_on_drop(true)
                         .output(),
@@ -112,7 +112,7 @@ async fn test_document_commands_reject_before_mutation_rpc() {
                     assert!(!stderr.contains("secret-value"), "{stderr}");
                     assert!(!String::from_utf8_lossy(&output.stdout).contains("secret-value"));
                 }
-                let output: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                let output: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
                 let error = &output["error"];
                 if index == cases.len() - 1 {
                     assert_eq!("PermissionDenied", error["code"], "{error}");
@@ -154,8 +154,8 @@ async fn test_invalid_documents_are_rejected_offline() {
                 Command::new(env!("CARGO_BIN_EXE_yanet-cli-l3b"))
                     .env_clear()
                     .env("YANET_CONFIG", directory.path().join("missing-cli-config"))
-                    .args(["--endpoint", &endpoint, "--format", "json", "v2", kind, "create"])
-                    .args(["--name", "test", "--permit", "AA==", "--file"])
+                    .args(["--endpoint", &endpoint, "--format", "json", kind, "create"])
+                    .args(["test", "--permit", "AA==", "--file"])
                     .arg(&file)
                     .kill_on_drop(true)
                     .output(),
@@ -169,7 +169,7 @@ async fn test_invalid_documents_are_rejected_offline() {
                 "{}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            let result: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
             assert_eq!("invalid_argument", result["error"]["kind"]);
             assert!(result["error"]["message"].as_str().unwrap().contains("document.yaml"));
         }

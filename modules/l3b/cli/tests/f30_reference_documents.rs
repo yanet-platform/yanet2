@@ -222,7 +222,6 @@ async fn run(config: &std::path::Path, endpoint: &str, args: &[&str]) -> std::pr
             .env_clear()
             .env("YANET_CONFIG", config)
             .args(["--endpoint", endpoint, "--auth", "none", "--format", "human"])
-            .args(["v2"])
             .args(args)
             .kill_on_drop(true)
             .output(),
@@ -254,7 +253,7 @@ async fn serve_and_run(message: Vec<u8>, args: &[&str]) -> std::process::Output 
 #[tokio::test]
 async fn test_large_response_reaches_the_local_export_limit() {
     let message = response(1, &page_bytes(&vec![0; 5 << 20], 1));
-    let output = serve_and_run(message, &["vs", "get", "--name", "vs0"]).await;
+    let output = serve_and_run(message, &["vs", "get", "vs0"]).await;
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success());
     assert!(stderr.contains("5242880") && stderr.contains("4194304"), "{stderr}");
@@ -263,7 +262,7 @@ async fn test_large_response_reaches_the_local_export_limit() {
 #[tokio::test]
 async fn test_the_reference_vs_export_reads_back_through_the_binary() {
     announce_binary();
-    let output = serve_and_run(response(1, &page(VS_EXPORT, 1)), &["vs", "get", "--name", "vs0"]).await;
+    let output = serve_and_run(response(1, &page(VS_EXPORT, 1)), &["vs", "get", "vs0"]).await;
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(Some(0), output.status.code(), "{stderr}");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -289,7 +288,7 @@ async fn test_the_reference_module_config_export_reads_back_through_the_binary()
     announce_binary();
     let output = serve_and_run(
         response(1, &page(MODULE_CONFIG_EXPORT, 1)),
-        &["module-config", "get", "--name", "mc0"],
+        &["module-config", "get", "mc0"],
     )
     .await;
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -309,7 +308,7 @@ async fn test_the_reference_service_export_reads_back_through_the_binary() {
     announce_binary();
     let output = serve_and_run(
         response(17, &page(SERVICE_EXPORT, 1)),
-        &["service", "get", "--name", "svc0"],
+        &["service", "get", "svc0"],
     )
     .await;
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -325,7 +324,7 @@ async fn test_an_unknown_chunk_version_is_refused_before_any_output() {
     announce_binary();
     // The body is unchanged; only the version moves. The client must refuse it
     // rather than decode the bytes under the rules of another version.
-    let output = serve_and_run(response(1, &page(VS_EXPORT, 2)), &["vs", "get", "--name", "vs0"]).await;
+    let output = serve_and_run(response(1, &page(VS_EXPORT, 2)), &["vs", "get", "vs0"]).await;
     assert_ne!(Some(0), output.status.code(), "the page was accepted");
     assert!(
         output.stdout.is_empty(),
@@ -344,7 +343,7 @@ async fn test_an_unknown_administrative_state_is_not_rendered_as_disabled() {
     announce_binary();
     let output = serve_and_run(
         response(1, &page(VS_EXPORT_UNKNOWN_ADMIN, 1)),
-        &["vs", "get", "--name", "vs0"],
+        &["vs", "get", "vs0"],
     )
     .await;
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -373,7 +372,7 @@ async fn test_two_real_states_of_one_identity_are_refused() {
         &real_state((&[198, 51, 100, 7], Some(8081)), &[0xB1, 0xB2, 0xB3], 300, Some(false)),
     ));
 
-    let output = serve_and_run(response(1, &page_bytes(&body, 1)), &["vs", "get", "--name", "vs0"]).await;
+    let output = serve_and_run(response(1, &page_bytes(&body, 1)), &["vs", "get", "vs0"]).await;
     assert_ne!(Some(0), output.status.code(), "the ambiguous export was accepted");
     assert!(
         output.stdout.is_empty(),
@@ -396,7 +395,7 @@ async fn test_a_real_state_out_of_order_is_refused_before_any_output() {
         real_state((&[198, 51, 100, 7], Some(8081)), &[0xB1, 0xB2, 0xB3], 200, Some(false)),
         real_state((&[192, 0, 2, 20], Some(8080)), &[0xA1, 0xA2], 100, Some(true)),
     ]);
-    let output = serve_and_run(response(1, &page_bytes(&body, 1)), &["vs", "get", "--name", "vs0"]).await;
+    let output = serve_and_run(response(1, &page_bytes(&body, 1)), &["vs", "get", "vs0"]).await;
     assert_ne!(Some(0), output.status.code(), "an unordered export was accepted");
     assert!(
         output.stdout.is_empty(),
@@ -423,7 +422,7 @@ async fn test_the_incarnation_is_ordered_by_length_before_value() {
 
     let refused = serve_and_run(
         response(1, &page_bytes(&vs_export(&[long.clone(), short.clone()]), 1)),
-        &["vs", "get", "--name", "vs0"],
+        &["vs", "get", "vs0"],
     )
     .await;
     assert_ne!(
@@ -452,7 +451,7 @@ async fn test_the_incarnation_is_ordered_by_length_before_value() {
 
     let accepted = serve_and_run(
         response(1, &page_bytes(&vs_export(&[short, long]), 1)),
-        &["vs", "get", "--name", "vs0"],
+        &["vs", "get", "vs0"],
     )
     .await;
     let stderr = String::from_utf8_lossy(&accepted.stderr);
@@ -498,7 +497,7 @@ async fn test_key_fields_are_compared_in_the_fixed_precedence() {
     ] {
         let accepted = serve_and_run(
             response(1, &page_bytes(&vs_export(&[first.clone(), second.clone()]), 1)),
-            &["vs", "get", "--name", "vs0"],
+            &["vs", "get", "vs0"],
         )
         .await;
         let stderr = String::from_utf8_lossy(&accepted.stderr);
@@ -506,7 +505,7 @@ async fn test_key_fields_are_compared_in_the_fixed_precedence() {
 
         let refused = serve_and_run(
             response(1, &page_bytes(&vs_export(&[second.clone(), first.clone()]), 1)),
-            &["vs", "get", "--name", "vs0"],
+            &["vs", "get", "vs0"],
         )
         .await;
         assert_ne!(Some(0), refused.status.code(), "the reverse of {label} was accepted");
@@ -529,7 +528,7 @@ async fn test_an_absent_port_is_ordered_before_a_present_one() {
 
     let refused = serve_and_run(
         response(1, &page_bytes(&vs_export(&[present.clone(), absent.clone()]), 1)),
-        &["vs", "get", "--name", "vs0"],
+        &["vs", "get", "vs0"],
     )
     .await;
     assert_ne!(
@@ -549,7 +548,7 @@ async fn test_an_absent_port_is_ordered_before_a_present_one() {
     let first = real_state((&[192, 0, 2, 20], None), &[0x01], 100, Some(true));
     let refused = serve_and_run(
         response(1, &page_bytes(&vs_export(&[second, first]), 1)),
-        &["vs", "get", "--name", "vs0"],
+        &["vs", "get", "vs0"],
     )
     .await;
     assert_ne!(
@@ -569,7 +568,7 @@ async fn test_an_absent_port_is_ordered_before_a_present_one() {
 
     let accepted = serve_and_run(
         response(1, &page_bytes(&vs_export(&[absent, present]), 1)),
-        &["vs", "get", "--name", "vs0"],
+        &["vs", "get", "vs0"],
     )
     .await;
     let stderr = String::from_utf8_lossy(&accepted.stderr);
@@ -605,7 +604,7 @@ async fn test_the_address_is_ordered_by_length_before_bytes() {
 
     let refused = serve_and_run(
         response(1, &page_bytes(&vs_export(&[ipv6.clone(), ipv4.clone()]), 1)),
-        &["vs", "get", "--name", "vs0"],
+        &["vs", "get", "vs0"],
     )
     .await;
     assert_ne!(
@@ -623,7 +622,7 @@ async fn test_the_address_is_ordered_by_length_before_bytes() {
 
     let accepted = serve_and_run(
         response(1, &page_bytes(&vs_export(&[ipv4, ipv6]), 1)),
-        &["vs", "get", "--name", "vs0"],
+        &["vs", "get", "vs0"],
     )
     .await;
     let stderr = String::from_utf8_lossy(&accepted.stderr);
@@ -647,7 +646,7 @@ async fn test_present_ports_are_ordered_by_value() {
 
     let refused = serve_and_run(
         response(1, &page_bytes(&vs_export(&[high.clone(), low.clone()]), 1)),
-        &["vs", "get", "--name", "vs0"],
+        &["vs", "get", "vs0"],
     )
     .await;
     assert_ne!(Some(0), refused.status.code(), "descending ports were accepted");
@@ -661,7 +660,7 @@ async fn test_present_ports_are_ordered_by_value() {
 
     let accepted = serve_and_run(
         response(1, &page_bytes(&vs_export(&[low, high]), 1)),
-        &["vs", "get", "--name", "vs0"],
+        &["vs", "get", "vs0"],
     )
     .await;
     let stderr = String::from_utf8_lossy(&accepted.stderr);
@@ -685,7 +684,7 @@ async fn test_a_present_port_zero_is_not_the_absent_port() {
 
     let refused = serve_and_run(
         response(1, &page_bytes(&vs_export(&[zero.clone(), absent.clone()]), 1)),
-        &["vs", "get", "--name", "vs0"],
+        &["vs", "get", "vs0"],
     )
     .await;
     assert_ne!(
@@ -703,7 +702,7 @@ async fn test_a_present_port_zero_is_not_the_absent_port() {
 
     let accepted = serve_and_run(
         response(1, &page_bytes(&vs_export(&[absent, zero]), 1)),
-        &["vs", "get", "--name", "vs0"],
+        &["vs", "get", "vs0"],
     )
     .await;
     let stderr = String::from_utf8_lossy(&accepted.stderr);
@@ -732,7 +731,7 @@ async fn test_equal_length_addresses_are_ordered_by_bytes() {
 
     let refused = serve_and_run(
         response(1, &page_bytes(&vs_export(&[high.clone(), low.clone()]), 1)),
-        &["vs", "get", "--name", "vs0"],
+        &["vs", "get", "vs0"],
     )
     .await;
     assert_ne!(
@@ -750,7 +749,7 @@ async fn test_equal_length_addresses_are_ordered_by_bytes() {
 
     let accepted = serve_and_run(
         response(1, &page_bytes(&vs_export(&[low, high]), 1)),
-        &["vs", "get", "--name", "vs0"],
+        &["vs", "get", "vs0"],
     )
     .await;
     let stderr = String::from_utf8_lossy(&accepted.stderr);

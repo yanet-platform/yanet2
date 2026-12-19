@@ -1200,3 +1200,31 @@ func (m *GetHealthOutcomeRequest) Validate() error {
 	}
 	return m.GetContext().Validate()
 }
+
+// Validate checks the binding, version and legacy override.
+func (m *StageRealRequest) Validate() error {
+	if err := validateUnknown("stage_real", m); err != nil {
+		return err
+	}
+	if err := validateName("module", m.GetModule()); err != nil {
+		return err
+	}
+	if err := validateName("name", m.GetName()); err != nil {
+		return err
+	}
+	if err := validateIdentity("expected_token", m.GetExpectedToken()); err != nil {
+		return err
+	}
+	if err := m.GetTarget().Validate(); err != nil {
+		return err
+	}
+	if m.Weight != nil && !m.Target.GetEnabled() {
+		return errors.New("disabled real cannot have a weight override")
+	}
+	return validateWeight("weight", m.Weight)
+}
+
+// Validate rejects unsupported flush options.
+func (m *FlushRealsRequest) Validate() error {
+	return validateUnknown("flush_reals", m)
+}

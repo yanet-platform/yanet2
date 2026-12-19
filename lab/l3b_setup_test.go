@@ -28,9 +28,9 @@ def ident(tag):
     return base64.b64encode((tag.encode() + b'\x00' * 32)[:32]).decode()
 
 def fake_l3b(argv, **kwargs):
-    action = argv[2]
+    action = argv[1]
     if action == 'prepare-create':
-        tag = {'service': 'svc', 'virtual-service': 'vs', 'module-config': 'mod'}[argv[3]]
+        tag = {'service': 'svc', 'virtual-service': 'vs', 'module-config': 'mod'}[argv[2]]
         return json.dumps({'permit': tag + '==', 'valid_for_ms': 1000, 'planned_incarnation': ident(tag)}).encode()
     if action in ('service', 'vs', 'module-config'):
         if 'status' in argv:
@@ -50,7 +50,7 @@ def check_permanent(wait):
 def check_wait(setup, wait):
     assert setup.EXPECTED.read_text() == ident('mod')
     stale = json.dumps({'object': {'incarnation': ident('old')}, 'adoption': 1}).encode()
-    replies = [subprocess.CalledProcessError(4, 'cli', b'unavailable'), stale, fake_l3b(['cli','v2','module-config','status'])]
+    replies = [subprocess.CalledProcessError(4, 'cli', b'unavailable'), stale, fake_l3b(['cli','module-config','status'])]
     with patch('subprocess.check_output', side_effect=replies) as calls, patch('time.sleep'), patch('time.monotonic', side_effect=[0,1,2,3]):
         wait('l3b-lab')
         assert calls.call_count == 3

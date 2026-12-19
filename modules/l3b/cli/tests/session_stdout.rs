@@ -403,12 +403,17 @@ async fn json_reply(response: Vec<u8>, args: &[&str], success: bool) -> serde_js
         result = run_v2(&config, &endpoint, args, "json") => result,
     };
     assert_eq!(success, output.status.success(), "{output:?}");
-    serde_json::from_slice(&output.stdout).unwrap()
+    if success {
+        serde_json::from_slice(&output.stdout).unwrap()
+    } else {
+        assert!(output.stdout.is_empty());
+        serde_json::from_slice(&output.stderr).unwrap()
+    }
 }
 
 #[tokio::test]
 async fn test_json_status_suppresses_unobserved_fields() {
-    let args = ["vs", "status", "--name", "vs0", "--incarnation", "BA=="];
+    let args = ["vs", "status", "vs0", "--incarnation", "BA=="];
     for response in [phase_status_page(1), token_status_page(1)] {
         let data = json_reply(response, &args, true).await;
         let state = data["vs_state"].as_object().unwrap();
@@ -433,8 +438,22 @@ async fn test_json_status_suppresses_unobserved_fields() {
 }
 
 #[tokio::test]
+async fn test_automatic_create_keeps_resolution_id_on_invalid_reply() {
+    // The same reply grants the permit but cannot be decoded as a creation receipt.
+    let grant = [&[10, 1, 2, 16, 1, 26, 32][..], &[1; 32]].concat();
+    let failure = json_reply(grant, &["service", "create", "dns"], false).await;
+    assert!(
+        failure["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--resolve-incarnation AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="),
+        "{failure}"
+    );
+}
+
+#[tokio::test]
 async fn test_malformed_receipt_is_data_loss() {
-    let args = ["service", "create", "--name", "dns", "--permit", "AQ=="];
+    let args = ["service", "create", "dns", "--permit", "AQ=="];
     for response in [vec![], vec![138, 1, 3, 10, 1, 1]] {
         let data = json_reply(response, &args, false).await;
         assert_eq!(false, data["ok"]);
@@ -473,7 +492,7 @@ async fn test_lab_reads_return_structured_identities() {
             closed,
             vec!["prepare-create", "service", "dns", "--resolve-incarnation", planned],
         ),
-        (publication, vec!["module-config", "status", "--name", "dns"]),
+        (publication, vec!["module-config", "status", "dns"]),
     ] {
         let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let endpoint = format!("grpc://{}", incoming.local_addr().unwrap());
@@ -1015,9 +1034,10 @@ async fn test_a_refused_page_carries_no_page_data_in_json() {
     let run = async {
         // Unpinned: this page carries no token, so it is refused.
         let output = run(&["status"], &config, &endpoint, "json", &[]).await;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(!output.status.success(), "{stdout}");
-        assert!(stdout.contains("\"ok\":false"), "{stdout}");
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{stderr}");
+        assert!(stderr.contains("\"ok\":false"), "{stderr}");
         // The envelope must not carry the page's keys. The names alone would
         // also match error prose, so the keys are matched with their quotes.
         for page_field in [
@@ -1027,11 +1047,11 @@ async fn test_a_refused_page_carries_no_page_data_in_json() {
             "\"back_slots\":",
             "\"readiness\":",
         ] {
-            assert!(!stdout.contains(page_field), "{page_field} leaked: {stdout}");
+            assert!(!stderr.contains(page_field), "{page_field} leaked: {stderr}");
         }
         // The page's own values would identify it just as well as its keys.
         for page_value in ["BA==", "BQ=="] {
-            assert!(!stdout.contains(page_value), "{page_value} leaked: {stdout}");
+            assert!(!stderr.contains(page_value), "{page_value} leaked: {stderr}");
         }
     };
 
@@ -1110,7 +1130,7 @@ async fn test_a_truncated_json_page_keeps_its_cursor() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(stdout.contains("\"client\""), "no rows on stdout: {stdout}");
         assert!(stderr.contains("--cursor="), "the JSON mode lost the cursor: {stderr}");
-        assert!(stderr.contains("--name=vs0"), "{stderr}");
+        assert!(stderr.contains("-- vs0"), "{stderr}");
     };
 
     tokio::select! {
@@ -1146,7 +1166,7 @@ async fn test_a_truncated_status_page_keeps_its_cursor() {
         // The pin of the page travels with the hint, so the rerun addresses the
         // same deleted incarnation rather than the current one.
         assert!(stderr.contains("--incarnation="), "{stderr}");
-        assert!(stderr.contains("--name=vs0"), "{stderr}");
+        assert!(stderr.contains("-- vs0"), "{stderr}");
     };
 
     tokio::select! {
@@ -1227,7 +1247,7 @@ async fn run_list(config: &std::path::Path, endpoint: &str, extra: &[&str]) -> s
             .env_clear()
             .env("YANET_CONFIG", config)
             .args(["--endpoint", endpoint, "--auth", "none", "--format", "human"])
-            .args(["v2", "vs", "list"])
+            .args(["vs", "list"])
             .args(extra)
             .kill_on_drop(true)
             .output(),
@@ -1257,7 +1277,6 @@ async fn run_v2(config: &std::path::Path, endpoint: &str, args: &[&str], format:
             .env_clear()
             .env("YANET_CONFIG", config)
             .args(["--endpoint", endpoint, "--auth", "none", "--format", format])
-            .arg("v2")
             .args(args)
             .kill_on_drop(true)
             .output(),
@@ -1281,9 +1300,9 @@ async fn run(
             .env_clear()
             .env("YANET_CONFIG", config)
             .args(["--endpoint", endpoint, "--auth", "none", "--format", format])
-            .args(["v2", "vs"])
+            .args(["vs"])
             .args(surface)
-            .args(["--name", "vs0"])
+            .args(["vs0"])
             .args(extra)
             .kill_on_drop(true)
             .output(),
@@ -1329,14 +1348,13 @@ async fn test_every_operation_reaches_its_own_rpc() {
     let cases: [(&[&str], &str); 22] = [
         (&["prepare-create", "virtual-service", "vs0"], "PrepareCreate"),
         (
-            &["vs", "create", "--name", "vs0", "--file", &vs, "--permit", "AQ=="],
+            &["vs", "create", "vs0", "--file", &vs, "--permit", "AQ=="],
             "CreateVirtualService",
         ),
         (
             &[
                 "vs",
                 "update",
-                "--name",
                 "vs0",
                 "--file",
                 &vs,
@@ -1346,17 +1364,16 @@ async fn test_every_operation_reaches_its_own_rpc() {
             "UpdateVirtualService",
         ),
         (
-            &["vs", "delete", "--name", "vs0", "--expected-token", "AQ=="],
+            &["vs", "delete", "vs0", "--expected-token", "AQ=="],
             "DeleteVirtualService",
         ),
         (&["vs", "list"], "ListVirtualServices"),
-        (&["vs", "get", "--name", "vs0"], "GetVirtualService"),
-        (&["vs", "status", "--name", "vs0"], "GetVirtualServiceStatus"),
+        (&["vs", "get", "vs0"], "GetVirtualService"),
+        (&["vs", "status", "vs0"], "GetVirtualServiceStatus"),
         (
             &[
                 "vs",
                 "resize-sessions",
-                "--name",
                 "vs0",
                 "--expected-token",
                 "AQ==",
@@ -1365,12 +1382,11 @@ async fn test_every_operation_reaches_its_own_rpc() {
             ],
             "ResizeVirtualServiceSessions",
         ),
-        (&["vs", "list-sessions", "--name", "vs0"], "ListSessions"),
+        (&["vs", "list-sessions", "vs0"], "ListSessions"),
         (
             &[
-                "vs",
-                "set-real-state",
-                "--name",
+                "real",
+                "apply-state",
                 "vs0",
                 "--expected-token",
                 "AQ==",
@@ -1381,9 +1397,8 @@ async fn test_every_operation_reaches_its_own_rpc() {
         ),
         (
             &[
-                "vs",
-                "set-real-weight",
-                "--name",
+                "real",
+                "apply-weight",
                 "vs0",
                 "--expected-token",
                 "AQ==",
@@ -1396,7 +1411,6 @@ async fn test_every_operation_reaches_its_own_rpc() {
             &[
                 "module-config",
                 "create",
-                "--name",
                 "mc0",
                 "--file",
                 &bindings,
@@ -1409,7 +1423,6 @@ async fn test_every_operation_reaches_its_own_rpc() {
             &[
                 "module-config",
                 "update",
-                "--name",
                 "mc0",
                 "--file",
                 &bindings,
@@ -1419,23 +1432,23 @@ async fn test_every_operation_reaches_its_own_rpc() {
             "UpdateModuleConfig",
         ),
         (
-            &["module-config", "delete", "--name", "mc0", "--expected-token", "AQ=="],
+            &["module-config", "delete", "mc0", "--expected-token", "AQ=="],
             "DeleteModuleConfig",
         ),
         (&["module-config", "list"], "ListModuleConfigs"),
-        (&["module-config", "get", "--name", "mc0"], "GetModuleConfig"),
-        (&["module-config", "status", "--name", "mc0"], "GetModuleConfigStatus"),
+        (&["module-config", "get", "mc0"], "GetModuleConfig"),
+        (&["module-config", "status", "mc0"], "GetModuleConfigStatus"),
         (
-            &["service", "create", "--name", "svc0", "--permit", "AQ=="],
+            &["service", "create", "svc0", "--permit", "AQ=="],
             "CreateService",
         ),
         (
-            &["service", "delete", "--name", "svc0", "--expected-token", "AQ=="],
+            &["service", "delete", "svc0", "--expected-token", "AQ=="],
             "DeleteService",
         ),
         (&["service", "list"], "ListServices"),
-        (&["service", "get", "--name", "svc0"], "GetService"),
-        (&["service", "status", "--name", "svc0"], "GetServiceStatus"),
+        (&["service", "get", "svc0"], "GetService"),
+        (&["service", "status", "svc0"], "GetServiceStatus"),
     ];
 
     let run = async {

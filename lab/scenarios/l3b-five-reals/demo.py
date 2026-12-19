@@ -24,7 +24,7 @@ def cli(*args, document=None):
             f.flush()
             args += ('--file', f.name)
         try:
-            output = subprocess.check_output(['/tmp/yanet/cli/yanet-cli-l3b', 'v2', *args, '--format', 'json'])
+            output = subprocess.check_output(['/tmp/yanet/cli/yanet-cli-l3b', *args, '--format', 'json'])
         except subprocess.CalledProcessError as error:
             raise SystemExit(error.output.decode()) from error
         return json.loads(output)
@@ -33,7 +33,7 @@ def cli(*args, document=None):
 def create(kind, name, document=None):
     permit = cli('prepare-create', kind, name)
     command = 'vs' if kind == 'virtual-service' else kind
-    cli(command, 'create', '--name', name, '--permit', permit['permit'], document=document)
+    cli(command, 'create', name, '--permit', permit['permit'], document=document)
     return {'name': name, 'incarnation': permit['planned_incarnation']}
 
 
@@ -103,7 +103,7 @@ def state(name, destination, enabled):
     page = status(name)
     row = next(row for row in page['reals'] if address(row) == destination)
     real = dict(destination=destination, incarnation=row['real']['incarnation'])
-    cli('vs', 'set-real-state', '--name', name, '--expected-token', page['accepted_token'],
+    cli('real', 'apply-state', name, '--expected-token', page['accepted_token'],
         document=dict(targets=[dict(real=real, enabled=enabled)]))
 
 
@@ -117,7 +117,7 @@ def weights(name, *assignments):
             real=dict(destination=destination, incarnation=row['real']['incarnation']),
             weight=int(value),
         ))
-    cli('vs', 'set-real-weight', '--name', name, '--expected-token', page['accepted_token'],
+    cli('real', 'apply-weight', name, '--expected-token', page['accepted_token'],
         document=dict(targets=targets))
 
 

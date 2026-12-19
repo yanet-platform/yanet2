@@ -34,6 +34,11 @@ service L3bService {
   // ListModuleConfigs pages through the module configuration names.
   rpc ListModuleConfigs(ListModuleConfigsRequest) returns (ListModuleConfigsResponse);
 
+  // StageReal queues a YANET1 change until FlushReals.
+  rpc StageReal(StageRealRequest) returns (StageRealResponse);
+  // FlushReals publishes staged changes, one accepted version per virtual service.
+  rpc FlushReals(FlushRealsRequest) returns (FlushRealsResponse);
+
   // UpdateRealServerState enables or disables reals of a virtual service.
   rpc UpdateRealServerState(UpdateRealServerStateRequest) returns (UpdateRealServerStateResponse);
 
@@ -838,3 +843,21 @@ message GetHealthOutcomeRequest {
 message GetHealthOutcomeResponse {
   HealthOutcome outcome = 1;
 }
+
+// StageRealRequest pins the virtual service selected by the legacy module and VIP.
+message StageRealRequest {
+  string module = 1;
+  string name = 2;
+  bytes expected_token = 3;
+  SetState target = 4;
+  optional uint32 weight = 5;
+}
+
+// StageRealResponse acknowledges staging, not publication.
+message StageRealResponse {}
+
+// FlushRealsRequest applies the publisher's pending changes.
+message FlushRealsRequest {}
+
+// FlushRealsResponse confirms that the pending queue is empty.
+message FlushRealsResponse {}

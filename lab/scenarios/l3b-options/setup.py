@@ -19,7 +19,7 @@ def cli(*args, document=None):
             json.dump(document, f)
             f.flush()
             args += ('--file', f.name)
-        command = [CLI, 'v2', *args, '--format', 'json']
+        command = [CLI, *args, '--format', 'json']
         try:
             output = subprocess.check_output(command)
         except subprocess.CalledProcessError as error:
@@ -32,7 +32,7 @@ def cli(*args, document=None):
 def create(kind, name, document=None):
     permit = cli('prepare-create', kind, name)
     command = 'vs' if kind == 'virtual-service' else kind
-    cli(command, 'create', '--name', name, '--permit', permit['permit'], document=document)
+    cli(command, 'create', name, '--permit', permit['permit'], document=document)
     return {'name': name, 'incarnation': permit['planned_incarnation']}
 
 
@@ -43,7 +43,7 @@ def wait_adopted(name):
     deadline = time.monotonic() + 15
     last = None
     while time.monotonic() < deadline:
-        last = cli('module-config', 'status', '--name', name)
+        last = cli('module-config', 'status', name)
         if last.get('adoption') == 1 and last['object']['incarnation'] == expected:
             return
         time.sleep(0.1)

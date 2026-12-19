@@ -91,7 +91,7 @@ fi
 printf 'New connection with all reals enabled -> %s\n' "$response"
 
 show_service | jq -e '.enabled == [true, true, true, true, true]' >/dev/null
-"$cli/yanet-cli-l3b" v2 vs list-sessions --name "$service" --format json |
+"$cli/yanet-cli-l3b" vs list-sessions "$service" --format json |
     jq -se '([.[].real] | unique | length == 5) or error("expected sessions for five reals")' >/dev/null
 counters | jq -e '[to_entries[] | select(.key | startswith("192.0.2.")) | .value] |
     length == 5 and all(.[]; . > 0)' >/dev/null

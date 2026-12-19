@@ -19,23 +19,16 @@ use ync::{
     output,
 };
 
+pub mod legacy;
+
 use crate::{document, l3bpb_v2 as pb};
 
-/// Second generation of the l3b control protocol.
 #[derive(Debug, Clone, Parser)]
 pub struct V2Cmd {
     #[clap(subcommand)]
     pub command: Surface,
 }
 
-/// Top level of the v2 command surface.
-///
-/// The published surface is grouped by object, not by operation: `vs` and
-/// `module-config` each carry `create`, `update`, `delete`, `list`, `get` and
-/// `status`, `service` carries the same without `update`, and the real-server
-/// operations live under `vs` because they change one virtual service. A flat
-/// alias is not offered, so a script cannot silently keep working with an
-/// operation that moved.
 #[derive(Debug, Clone, Parser)]
 pub enum Surface {
     /// Request a create permit or resolve an earlier creation attempt.
@@ -43,12 +36,49 @@ pub enum Surface {
     /// Virtual services.
     #[clap(subcommand)]
     Vs(VsSurface),
+    /// List, enable, disable or reweight real servers.
+    #[clap(subcommand)]
+    Real(RealSurface),
     /// Services.
     #[clap(subcommand)]
     Service(ServiceSurface),
     /// Module configurations.
     #[clap(subcommand)]
     ModuleConfig(ModuleConfigSurface),
+}
+
+#[derive(Debug, Clone, Parser)]
+pub enum RealSurface {
+    /// Show admin state, health, effective state and weights.
+    List(VirtualServiceStatusCmd),
+    /// Allow a real to receive traffic when healthy.
+    Enable(Target),
+    /// Stop assigning new connections to a real.
+    Disable(Target),
+    /// Set a real's configured weight.
+    SetWeight {
+        #[command(flatten)]
+        target: Target,
+        weight: u32,
+    },
+    /// Apply a YAML batch of state changes.
+    ApplyState(StateCmd),
+    /// Apply a YAML batch of weights.
+    ApplyWeight(WeightCmd),
+}
+
+#[derive(Debug, Clone, Parser)]
+pub struct Target {
+    /// Virtual service name.
+    name: String,
+    /// Real destination address.
+    address: IpAddr,
+    /// Disambiguate reals at the same address.
+    #[arg(long)]
+    port: Option<u16>,
+    /// Require the version observed by a previous read.
+    #[arg(long)]
+    expected_token: Option<String>,
 }
 
 /// Operations on one virtual service.
@@ -66,10 +96,6 @@ pub enum VsSurface {
     Get(ReadCmd),
     /// Report the runtime state of a virtual service.
     Status(VirtualServiceStatusCmd),
-    /// Enable or disable reals of a virtual service.
-    SetRealState(StateCmd),
-    /// Set the configured weights of reals of a virtual service.
-    SetRealWeight(WeightCmd),
     /// Grow the session capacity of a virtual service.
     ResizeSessions(ResizeSessionsCmd),
     /// Page through the logical sessions of a virtual service.
@@ -114,6 +140,7 @@ pub enum ModuleConfigSurface {
 /// groups are flattened before dispatch.
 #[derive(Debug, Clone)]
 enum Operation {
+    ChangeReal(Target, Change),
     PrepareCreate(PrepareCreateCmd),
     CreateVirtualService(CreateVirtualServiceCmd),
     UpdateVirtualService(UpdateVirtualServiceCmd),
@@ -138,11 +165,20 @@ enum Operation {
     GetServiceStatus(ServiceStatusCmd),
 }
 
+#[derive(Debug, Clone)]
+enum Change {
+    State(bool),
+    Weight(u32),
+}
+
 impl Surface {
     /// The action name used in status messages and permission records.
     pub fn action_name(&self) -> &'static str {
         match self {
             Self::PrepareCreate(..) => "prepare-create",
+            Self::Real(RealSurface::List(_)) => "get-virtual-service-status",
+            Self::Real(RealSurface::SetWeight { .. } | RealSurface::ApplyWeight(_)) => "update-real-server-weight",
+            Self::Real(_) => "update-real-server-state",
             Self::Vs(cmd) => cmd.action(),
             Self::Service(cmd) => cmd.action(),
             Self::ModuleConfig(cmd) => cmd.action(),
@@ -152,6 +188,14 @@ impl Surface {
     fn operation(self) -> Operation {
         match self {
             Self::PrepareCreate(cmd) => Operation::PrepareCreate(cmd),
+            Self::Real(cmd) => match cmd {
+                RealSurface::List(cmd) => Operation::GetVirtualServiceStatus(cmd),
+                RealSurface::Enable(target) => Operation::ChangeReal(target, Change::State(true)),
+                RealSurface::Disable(target) => Operation::ChangeReal(target, Change::State(false)),
+                RealSurface::SetWeight { target, weight } => Operation::ChangeReal(target, Change::Weight(weight)),
+                RealSurface::ApplyState(cmd) => Operation::UpdateRealServerState(cmd),
+                RealSurface::ApplyWeight(cmd) => Operation::UpdateRealServerWeight(cmd),
+            },
             Self::Vs(cmd) => match cmd {
                 VsSurface::Create(cmd) => Operation::CreateVirtualService(cmd),
                 VsSurface::Update(cmd) => Operation::UpdateVirtualService(cmd),
@@ -159,8 +203,6 @@ impl Surface {
                 VsSurface::List(cmd) => Operation::ListVirtualServices(cmd),
                 VsSurface::Get(cmd) => Operation::GetVirtualService(cmd),
                 VsSurface::Status(cmd) => Operation::GetVirtualServiceStatus(cmd),
-                VsSurface::SetRealState(cmd) => Operation::UpdateRealServerState(cmd),
-                VsSurface::SetRealWeight(cmd) => Operation::UpdateRealServerWeight(cmd),
                 VsSurface::ResizeSessions(cmd) => Operation::ResizeVirtualServiceSessions(cmd),
                 VsSurface::ListSessions(cmd) => Operation::ListSessions(cmd),
             },
@@ -192,8 +234,6 @@ impl VsSurface {
             Self::List(..) => "list-virtual-services",
             Self::Get(..) => "get-virtual-service",
             Self::Status(..) => "get-virtual-service-status",
-            Self::SetRealState(..) => "update-real-server-state",
-            Self::SetRealWeight(..) => "update-real-server-weight",
             Self::ResizeSessions(..) => "resize-virtual-service-sessions",
             Self::ListSessions(..) => "list-sessions",
         }
@@ -258,14 +298,13 @@ pub struct PrepareCreateCmd {
 #[derive(Debug, Clone, Parser)]
 pub struct CreateVirtualServiceCmd {
     /// Virtual service name.
-    #[arg(long, short = 'n')]
     pub name: String,
     /// YAML document with the writable block of the service.
     #[arg(long, value_name = "PATH")]
     pub file: std::path::PathBuf,
-    /// Permit issued by `prepare-create`, base64 encoded.
+    /// Use a pre-issued permit instead of preparing automatically.
     #[arg(long)]
-    pub permit: String,
+    pub permit: Option<String>,
     /// Initial session capacity; omit to let the profile decide.
     #[arg(long)]
     pub initial_session_slots: Option<u32>,
@@ -274,7 +313,6 @@ pub struct CreateVirtualServiceCmd {
 #[derive(Debug, Clone, Parser)]
 pub struct UpdateVirtualServiceCmd {
     /// Virtual service name.
-    #[arg(long, short = 'n')]
     pub name: String,
     /// YAML document with the writable block of the service.
     #[arg(long, value_name = "PATH")]
@@ -287,7 +325,6 @@ pub struct UpdateVirtualServiceCmd {
 #[derive(Debug, Clone, Parser)]
 pub struct TokenNameCmd {
     /// Object name.
-    #[arg(long, short = 'n')]
     pub name: String,
     /// Accepted token of the version being deleted, base64 encoded.
     #[arg(long)]
@@ -296,6 +333,9 @@ pub struct TokenNameCmd {
 
 #[derive(Debug, Clone, Parser)]
 pub struct ListVirtualServicesCmd {
+    /// Scan all pages and show only services known not to be serving.
+    #[arg(long)]
+    pub unready: bool,
     /// Parent service name; the filter needs both this and the incarnation.
     #[arg(long, requires = "parent_incarnation")]
     pub parent: Option<String>,
@@ -324,7 +364,6 @@ pub struct ListCmd {
 #[derive(Debug, Clone, Parser)]
 pub struct ReadCmd {
     /// Object name.
-    #[arg(long, short = 'n')]
     pub name: String,
     /// Limit the assembled export to this many bytes.
     #[arg(long, default_value_t = DEFAULT_EXPORT_BYTES, value_parser = clap::value_parser!(u32).range(1..))]
@@ -334,7 +373,6 @@ pub struct ReadCmd {
 #[derive(Debug, Clone, Parser)]
 pub struct VirtualServiceStatusCmd {
     /// Virtual service name.
-    #[arg(long, short = 'n')]
     pub name: String,
     /// Continuation from a previous run, base64 encoded.
     #[arg(long)]
@@ -350,7 +388,6 @@ pub struct VirtualServiceStatusCmd {
 #[derive(Debug, Clone, Parser)]
 pub struct ResizeSessionsCmd {
     /// Virtual service name.
-    #[arg(long, short = 'n')]
     pub name: String,
     /// Accepted token of the version being changed, base64 encoded.
     #[arg(long)]
@@ -363,7 +400,6 @@ pub struct ResizeSessionsCmd {
 #[derive(Debug, Clone, Parser)]
 pub struct SessionsCmd {
     /// Virtual service name.
-    #[arg(long, short = 'n')]
     pub name: String,
     /// Continuation from a previous run, base64 encoded.
     #[arg(long)]
@@ -376,20 +412,18 @@ pub struct SessionsCmd {
 #[derive(Debug, Clone, Parser)]
 pub struct CreateModuleConfigCmd {
     /// Module configuration name.
-    #[arg(long, short = 'n')]
     pub name: String,
     /// YAML document with the bindings of the configuration.
     #[arg(long, value_name = "PATH")]
     pub file: std::path::PathBuf,
-    /// Permit issued by `prepare-create`, base64 encoded.
+    /// Use a pre-issued permit instead of preparing automatically.
     #[arg(long)]
-    pub permit: String,
+    pub permit: Option<String>,
 }
 
 #[derive(Debug, Clone, Parser)]
 pub struct UpdateModuleConfigCmd {
     /// Module configuration name.
-    #[arg(long, short = 'n')]
     pub name: String,
     /// YAML document with the bindings of the configuration.
     #[arg(long, value_name = "PATH")]
@@ -402,7 +436,6 @@ pub struct UpdateModuleConfigCmd {
 #[derive(Debug, Clone, Parser)]
 pub struct ModuleConfigStatusCmd {
     /// Module configuration name.
-    #[arg(long, short = 'n')]
     pub name: String,
     /// Continuation from a previous run, base64 encoded.
     #[arg(long)]
@@ -415,7 +448,6 @@ pub struct ModuleConfigStatusCmd {
 #[derive(Debug, Clone, Parser)]
 pub struct StateCmd {
     /// Virtual service name.
-    #[arg(long, short = 'n')]
     pub name: String,
     /// Accepted token of the version being changed, base64 encoded.
     #[arg(long)]
@@ -428,7 +460,6 @@ pub struct StateCmd {
 #[derive(Debug, Clone, Parser)]
 pub struct WeightCmd {
     /// Virtual service name.
-    #[arg(long, short = 'n')]
     pub name: String,
     /// Accepted token of the version being changed, base64 encoded.
     #[arg(long)]
@@ -441,17 +472,15 @@ pub struct WeightCmd {
 #[derive(Debug, Clone, Parser)]
 pub struct CreateServiceCmd {
     /// Service name.
-    #[arg(long, short = 'n')]
     pub name: String,
-    /// Permit issued by `prepare-create`, base64 encoded.
+    /// Use a pre-issued permit instead of preparing automatically.
     #[arg(long)]
-    pub permit: String,
+    pub permit: Option<String>,
 }
 
 #[derive(Debug, Clone, Parser)]
 pub struct ServiceStatusCmd {
     /// Service name.
-    #[arg(long, short = 'n')]
     pub name: String,
     /// Continuation from a previous run, base64 encoded.
     #[arg(long)]
@@ -1482,7 +1511,98 @@ pub struct V2Service {
     service: Service<L3bServiceClient<LayeredChannel>>,
 }
 
+fn finish_create(
+    action: &'static str,
+    result: Result<Option<pb::AcceptedVersion>, tonic::Status>,
+    planned: Option<String>,
+) -> Result<(), tonic::Status> {
+    result
+        .and_then(|receipt| {
+            if let Some(id) = &planned
+                && receipt.as_ref().is_some_and(|v| encode_bytes(&v.incarnation) != *id)
+            {
+                return Err(tonic::Status::data_loss("unexpected creation identity"));
+            }
+            accepted(action, receipt)
+        })
+        .map_err(|err| {
+            if let Some(id) = planned {
+                return tonic::Status::new(
+                    err.code(),
+                    format!("{}; resolve with --resolve-incarnation {id}", err.message()),
+                );
+            }
+            err
+        })
+}
+
+fn grant(response: pb::PrepareCreateResponse) -> Result<Permit, String> {
+    if !(1..=256).contains(&response.permit.len())
+        || response.valid_for_ms == 0
+        || response.planned_incarnation.len() != 32
+        || !response.resolved_incarnation.is_empty()
+        || response.current_incarnation.is_some()
+    {
+        return Err("invalid create permit response".into());
+    }
+    Ok(Permit {
+        permit: encode_bytes(&response.permit),
+        valid_for_ms: response.valid_for_ms,
+        planned_incarnation: encode_bytes(&response.planned_incarnation),
+    })
+}
+
 impl V2Service {
+    async fn module_snapshot(&mut self, action: &'static str, name: &str, limit: u32) -> Result<SnapshotChain, Error> {
+        let mut chain = SnapshotChain::with_limit(limit);
+        loop {
+            let request = pb::GetModuleConfigRequest {
+                name: name.to_owned(),
+                cursor: chain.next_cursor().to_vec(),
+            };
+            log::trace!("get module config request: {request:?}");
+            let page = self
+                .service
+                .client()
+                .get_module_config(request)
+                .await
+                .map_err(self.service.status(action))?
+                .into_inner()
+                .page
+                .ok_or_else(|| self.invalid(action, "the response has no page".to_owned()))?;
+            if !chain.push(page).map_err(|err| self.invalid(action, err))? {
+                break;
+            }
+        }
+
+        Ok(chain)
+    }
+
+    async fn vs_snapshot(&mut self, action: &'static str, name: &str, limit: u32) -> Result<SnapshotChain, Error> {
+        let mut chain = SnapshotChain::with_limit(limit);
+        loop {
+            let request = pb::GetVirtualServiceRequest {
+                name: name.to_owned(),
+                cursor: chain.next_cursor().to_vec(),
+            };
+            log::trace!("get virtual service request: {request:?}");
+            let page = self
+                .service
+                .client()
+                .get_virtual_service(request)
+                .await
+                .map_err(self.service.status(action))?
+                .into_inner()
+                .page
+                .ok_or_else(|| self.invalid(action, "the response has no page".to_owned()))?;
+            if !chain.push(page).map_err(|err| self.invalid(action, err))? {
+                break;
+            }
+        }
+
+        Ok(chain)
+    }
+
     async fn new(connection: &ConnectionArgs, action: &'static str) -> Result<Self, Error> {
         let service = Service::connect_for(connection, action, SERVICE_NAME, |channel| {
             L3bServiceClient::new(channel)
@@ -1493,6 +1613,104 @@ impl V2Service {
         })
         .await?;
         Ok(Self { service })
+    }
+
+    async fn permit(
+        &mut self,
+        action: &'static str,
+        kind: pb::Kind,
+        name: &str,
+        permit: Option<String>,
+    ) -> Result<(Vec<u8>, Option<String>), Error> {
+        if let Some(value) = permit {
+            return request_identity("permit", &value)
+                .map(|permit| (permit, None))
+                .map_err(|err| self.invalid(action, err));
+        }
+        let response = self
+            .service
+            .client()
+            .prepare_create(pb::PrepareCreateRequest {
+                kind: Some(kind as i32),
+                name: name.into(),
+                resolve_incarnation: None,
+            })
+            .await
+            .map_err(self.service.status(action))?
+            .into_inner();
+        let permit = grant(response).map_err(|err| self.invalid(action, err))?;
+        Ok((
+            decode_bytes("permit", &permit.permit).map_err(|err| self.invalid(action, err))?,
+            Some(permit.planned_incarnation),
+        ))
+    }
+
+    async fn resolve_real(&mut self, action: &'static str, target: &Target) -> Result<(pb::RealRef, Vec<u8>), Error> {
+        let mut request = pb::GetVirtualServiceStatusRequest {
+            name: target.name.clone(),
+            ..Default::default()
+        };
+        let mut token = None;
+        let mut found = None;
+        let mut seen = std::collections::HashSet::new();
+        let address = octets(target.address);
+        loop {
+            let page = self
+                .service
+                .client()
+                .get_virtual_service_status(request.clone())
+                .await
+                .map_err(self.service.status(action))?
+                .into_inner()
+                .page
+                .ok_or_else(|| self.invalid(action, "missing status page".into()))?;
+            let object = page_object(
+                page.vs.as_ref(),
+                &target.name,
+                request.incarnation.as_deref(),
+                "virtual service status",
+            )
+            .map_err(|err| self.invalid(action, err))?;
+            request.incarnation = Some(object.incarnation.clone());
+            page_identity("accepted token", &page.accepted_token, "virtual service status")
+                .map_err(|err| self.invalid(action, err))?;
+            if token.as_ref().is_some_and(|previous| previous != &page.accepted_token) {
+                return Err(self.service.status(action)(tonic::Status::aborted(
+                    "virtual service changed during lookup",
+                )));
+            }
+            token = Some(page.accepted_token);
+            for row in page.reals {
+                let real = row.real.ok_or_else(|| self.invalid(action, "missing real".into()))?;
+                let key = real
+                    .key
+                    .as_ref()
+                    .ok_or_else(|| self.invalid(action, "missing real key".into()))?;
+                if key.destination_address == address && target.port.is_none_or(|port| key.port == Some(port.into())) {
+                    page_identity("incarnation", &real.incarnation, "real").map_err(|err| self.invalid(action, err))?;
+                    if found.replace(real).is_some() {
+                        return Err(self.invalid(action, "ambiguous real address; specify --port".into()));
+                    }
+                }
+            }
+            let end = page
+                .end
+                .ok_or_else(|| self.invalid(action, "missing page end".into()))?;
+            continuation(end.complete, &end.next_cursor, "status").map_err(|err| self.invalid(action, err))?;
+            if end.complete {
+                break;
+            }
+            if !seen.insert(end.next_cursor.clone()) {
+                return Err(self.invalid(action, "repeated status cursor".into()));
+            }
+            request.cursor = end.next_cursor;
+        }
+        let real = found.ok_or_else(|| self.service.status(action)(tonic::Status::not_found("real not found")))?;
+        let expected = match &target.expected_token {
+            Some(value) => request_identity("expected-token", value).map_err(|err| self.invalid(action, err))?,
+            None => token.expect("at least one status page"),
+        };
+        Ok((real, expected))
     }
 
     fn invalid(&self, action: &'static str, message: String) -> Error {
@@ -1509,6 +1727,7 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
         Error::invalid_argument(action, label, message)
     };
 
+    let real_list = matches!(cmd.command, Surface::Real(RealSurface::List(_)));
     match cmd.command.operation() {
         Operation::PrepareCreate(cmd) => {
             let planned = cmd
@@ -1558,19 +1777,7 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
                     },
                 );
             } else {
-                if !(1..=256).contains(&response.permit.len())
-                    || response.valid_for_ms == 0
-                    || response.planned_incarnation.len() != 32
-                    || !response.resolved_incarnation.is_empty()
-                    || response.current_incarnation.is_some()
-                {
-                    return Err(service.invalid(action, "invalid create permit response".into()));
-                }
-                let grant = Permit {
-                    permit: encode_bytes(&response.permit),
-                    valid_for_ms: response.valid_for_ms,
-                    planned_incarnation: encode_bytes(&response.planned_incarnation),
-                };
+                let grant = grant(response).map_err(invalid)?;
                 output::data(
                     || &grant,
                     || {
@@ -1585,24 +1792,26 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
         Operation::CreateVirtualService(cmd) => {
             let document = read_document::<VirtualServiceDocument>(&cmd.file).map_err(invalid)?;
             let mut service = connect.await?;
+            let (permit, planned) = service
+                .permit(action, pb::Kind::VirtualService, &cmd.name, cmd.permit)
+                .await?;
             let request = pb::CreateVirtualServiceRequest {
                 vs: Some(
                     document
                         .into_message(&cmd.name)
                         .map_err(|err| service.invalid(action, err))?,
                 ),
-                permit: decode_bytes("permit", &cmd.permit).map_err(|err| service.invalid(action, err))?,
+                permit,
                 initial_session_slots: cmd.initial_session_slots,
             };
             log::trace!("create virtual service request: {request:?}");
-            let response = service
+            let result = service
                 .service
                 .client()
                 .create_virtual_service(request)
                 .await
-                .map_err(service.service.status(action))?
-                .into_inner();
-            accepted(action, response.accepted).map_err(service.service.status(action))?;
+                .map(|response| response.into_inner().accepted);
+            finish_create(action, result, planned).map_err(service.service.status(action))?;
         }
         Operation::UpdateVirtualService(cmd) => {
             let document = read_document::<VirtualServiceDocument>(&cmd.file).map_err(invalid)?;
@@ -1644,43 +1853,62 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
         }
         Operation::ListVirtualServices(cmd) => {
             let mut service = connect.await?;
-            let request = list_virtual_services_request(&cmd).map_err(|err| service.invalid(action, err))?;
-            // The hint repeats the filter the request carries, so it is read
-            // from the request rather than derived from the flags again.
-            let parent = request.parent.clone();
-            log::trace!("list virtual services request: {request:?}");
-            let response = service
-                .service
-                .client()
-                .list_virtual_services(request)
-                .await
-                .map_err(service.service.status(action))?
-                .into_inner();
-            inventory(response.page, parent.as_ref()).map_err(|err| service.invalid(action, err))?;
+            let mut request = list_virtual_services_request(&cmd).map_err(invalid)?;
+            let mut seen = std::collections::HashSet::new();
+            loop {
+                let response = service
+                    .service
+                    .client()
+                    .list_virtual_services(request.clone())
+                    .await
+                    .map_err(service.service.status(action))?
+                    .into_inner();
+                if !cmd.unready {
+                    inventory(response.page, request.parent.as_ref()).map_err(invalid)?;
+                    break;
+                }
+                let mut page = response.page.ok_or_else(|| invalid("missing inventory".into()))?;
+                continuation(page.complete, &page.next_cursor, "object").map_err(invalid)?;
+                inventory_rows(&page).map_err(invalid)?;
+                let complete = page.complete;
+                request.cursor = core::mem::take(&mut page.next_cursor);
+                page.complete = true;
+                for member in core::mem::take(&mut page.members) {
+                    let status = service
+                        .service
+                        .client()
+                        .get_virtual_service_status(pb::GetVirtualServiceStatusRequest {
+                            name: member.name.clone(),
+                            incarnation: Some(member.incarnation.clone()),
+                            limit: 1,
+                            cursor: vec![],
+                        })
+                        .await
+                        .map_err(service.service.status(action))?
+                        .into_inner()
+                        .page
+                        .ok_or_else(|| invalid("missing status".into()))?;
+                    page_object(status.vs.as_ref(), &member.name, Some(&member.incarnation), "status")
+                        .map_err(invalid)?;
+                    page_identity("accepted token", &status.accepted_token, "status").map_err(invalid)?;
+                    if serving(&status, false) == Some(false) {
+                        page.members.push(member);
+                    }
+                }
+                inventory(Some(page), request.parent.as_ref()).map_err(invalid)?;
+                if complete {
+                    break;
+                }
+                if !seen.insert(request.cursor.clone()) {
+                    return Err(invalid("repeated inventory cursor".into()));
+                }
+            }
         }
         Operation::GetVirtualService(cmd) => {
             let mut service = connect.await?;
-            let mut chain = SnapshotChain::with_limit(cmd.config_max_export_bytes);
-            loop {
-                let request = pb::GetVirtualServiceRequest {
-                    name: cmd.name.clone(),
-                    cursor: chain.next_cursor().to_vec(),
-                };
-                log::trace!("get virtual service request: {request:?}");
-                let page = service
-                    .service
-                    .client()
-                    .get_virtual_service(request)
-                    .await
-                    .map_err(service.service.status(action))?
-                    .into_inner()
-                    .page
-                    .ok_or_else(|| service.invalid(action, "the response has no page".to_owned()))?;
-                if !chain.push(page).map_err(|err| service.invalid(action, err))? {
-                    break;
-                }
-            }
-
+            let chain = service
+                .vs_snapshot(action, &cmd.name, cmd.config_max_export_bytes)
+                .await?;
             let export: VsExport = chain
                 .finish("the virtual service export")
                 .map_err(|err| service.invalid(action, err))?;
@@ -1743,7 +1971,7 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
                 .await
                 .map_err(service.service.status(action))?
                 .into_inner();
-            virtual_service_status(response.page, &cmd.name, incarnation.as_deref())
+            render_status(response.page, &cmd.name, incarnation.as_deref(), real_list)
                 .map_err(|err| service.invalid(action, err))?;
         }
         Operation::ResizeVirtualServiceSessions(cmd) => {
@@ -1780,23 +2008,25 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
         Operation::CreateModuleConfig(cmd) => {
             let document = read_document::<ModuleConfigDocument>(&cmd.file).map_err(invalid)?;
             let mut service = connect.await?;
+            let (permit, planned) = service
+                .permit(action, pb::Kind::ModuleConfig, &cmd.name, cmd.permit)
+                .await?;
             let request = pb::CreateModuleConfigRequest {
                 config: Some(
                     document
                         .into_message(&cmd.name)
                         .map_err(|err| service.invalid(action, err))?,
                 ),
-                permit: decode_bytes("permit", &cmd.permit).map_err(|err| service.invalid(action, err))?,
+                permit,
             };
             log::trace!("create module config request: {request:?}");
-            let response = service
+            let result = service
                 .service
                 .client()
                 .create_module_config(request)
                 .await
-                .map_err(service.service.status(action))?
-                .into_inner();
-            accepted(action, response.accepted).map_err(service.service.status(action))?;
+                .map(|response| response.into_inner().accepted);
+            finish_create(action, result, planned).map_err(service.service.status(action))?;
         }
         Operation::UpdateModuleConfig(cmd) => {
             let document = read_document::<ModuleConfigDocument>(&cmd.file).map_err(invalid)?;
@@ -1853,27 +2083,9 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
         }
         Operation::GetModuleConfig(cmd) => {
             let mut service = connect.await?;
-            let mut chain = SnapshotChain::with_limit(cmd.config_max_export_bytes);
-            loop {
-                let request = pb::GetModuleConfigRequest {
-                    name: cmd.name.clone(),
-                    cursor: chain.next_cursor().to_vec(),
-                };
-                log::trace!("get module config request: {request:?}");
-                let page = service
-                    .service
-                    .client()
-                    .get_module_config(request)
-                    .await
-                    .map_err(service.service.status(action))?
-                    .into_inner()
-                    .page
-                    .ok_or_else(|| service.invalid(action, "the response has no page".to_owned()))?;
-                if !chain.push(page).map_err(|err| service.invalid(action, err))? {
-                    break;
-                }
-            }
-
+            let chain = service
+                .module_snapshot(action, &cmd.name, cmd.config_max_export_bytes)
+                .await?;
             let export: ModuleConfigExport = chain
                 .finish("the module configuration export")
                 .map_err(|err| service.invalid(action, err))?;
@@ -1909,6 +2121,43 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
                 .map_err(service.service.status(action))?
                 .into_inner();
             publication_status(response.page, &cmd.name).map_err(|err| service.invalid(action, err))?;
+        }
+        Operation::ChangeReal(target, change) => {
+            let mut service = connect.await?;
+            let (real, expected_token) = service.resolve_real(action, &target).await?;
+            let name = target.name;
+            let real = Some(real);
+            let receipt = match change {
+                Change::State(enabled) => {
+                    service
+                        .service
+                        .client()
+                        .update_real_server_state(pb::UpdateRealServerStateRequest {
+                            name,
+                            expected_token,
+                            targets: vec![pb::SetState { real, enabled: Some(enabled) }],
+                        })
+                        .await
+                        .map_err(service.service.status(action))?
+                        .into_inner()
+                        .accepted
+                }
+                Change::Weight(weight) => {
+                    service
+                        .service
+                        .client()
+                        .update_real_server_weight(pb::UpdateRealServerWeightRequest {
+                            name,
+                            expected_token,
+                            targets: vec![pb::SetWeight { real, weight: Some(weight) }],
+                        })
+                        .await
+                        .map_err(service.service.status(action))?
+                        .into_inner()
+                        .accepted
+                }
+            };
+            accepted(action, receipt).map_err(service.service.status(action))?;
         }
         Operation::UpdateRealServerState(cmd) => {
             let document = read_document::<StateTargetsDocument>(&cmd.file).map_err(invalid)?;
@@ -1972,19 +2221,16 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
         }
         Operation::CreateService(cmd) => {
             let mut service = connect.await?;
-            let request = pb::CreateServiceRequest {
-                name: cmd.name.clone(),
-                permit: decode_bytes("permit", &cmd.permit).map_err(|err| service.invalid(action, err))?,
-            };
+            let (permit, planned) = service.permit(action, pb::Kind::Service, &cmd.name, cmd.permit).await?;
+            let request = pb::CreateServiceRequest { name: cmd.name.clone(), permit };
             log::trace!("create service request: {request:?}");
-            let response = service
+            let result = service
                 .service
                 .client()
                 .create_service(request)
                 .await
-                .map_err(service.service.status(action))?
-                .into_inner();
-            accepted(action, response.accepted).map_err(service.service.status(action))?;
+                .map(|response| response.into_inner().accepted);
+            finish_create(action, result, planned).map_err(service.service.status(action))?;
         }
         Operation::DeleteService(cmd) => {
             let mut service = connect.await?;
@@ -2299,7 +2545,7 @@ pub(crate) fn sessions(page: Option<pb::SessionPage>, requested: &str) -> Result
 /// The service name is required by the rerun as much as the cursor is, so the
 /// hint names both.
 pub(crate) fn session_hint(cursor: &str, requested: &str) -> String {
-    format!("{} --name={requested}", list_hint("session", cursor))
+    format!("{} -- {requested}", list_hint("session", cursor))
 }
 
 /// Checks that a page can be continued as it claims and returns its canonical
@@ -2508,7 +2754,7 @@ pub(crate) fn status_hint(cursor: &str, name: &str, incarnation: Option<&[u8]>) 
     let pin = incarnation.map_or_else(String::new, |incarnation| {
         format!(" --incarnation={}", encode_bytes(incarnation))
     });
-    format!("more available: rerun with --cursor={cursor} --name={name}{pin}")
+    format!("more available: rerun with --cursor={cursor}{pin} -- {name}")
 }
 
 /// Renders a session port, keeping a portless session apart from port zero.
@@ -2680,8 +2926,21 @@ fn transport_name(protocol: i32) -> &'static str {
     }
 }
 
+fn serving(page: &pb::VsStatusPage, retained: bool) -> Option<bool> {
+    page.vs_state
+        .as_ref()
+        .filter(|_| !retained)?
+        .readiness
+        .iter()
+        .find(|group| {
+            group.scope() == pb::ReadinessScope::Serving && group.availability() == pb::Availability::Available
+        })?
+        .ready
+}
+
 fn status_json(page: &pb::VsStatusPage, retained: bool) -> serde_json::Value {
     let mut data = serde_json::to_value(page).expect("status fields are JSON-compatible");
+    data["ready"] = serde_json::json!(serving(page, retained));
     if let Some(state) = data["vs_state"].as_object_mut() {
         if retained {
             state.retain(|field, _| field == "cleanup");
@@ -2695,10 +2954,20 @@ fn status_json(page: &pb::VsStatusPage, retained: bool) -> serde_json::Value {
     data
 }
 
+#[cfg(test)]
 pub(crate) fn virtual_service_status(
     page: Option<pb::VsStatusPage>,
     requested: &str,
     requested_incarnation: Option<&[u8]>,
+) -> Result<(), String> {
+    render_status(page, requested, requested_incarnation, false)
+}
+
+fn render_status(
+    page: Option<pb::VsStatusPage>,
+    requested: &str,
+    requested_incarnation: Option<&[u8]>,
+    real_list: bool,
 ) -> Result<(), String> {
     let Some(page) = page else {
         return Err("the virtual service status response carries no page".to_owned());
@@ -2776,6 +3045,48 @@ pub(crate) fn virtual_service_status(
     output::data(
         || status_json(&page, retained),
         || {
+            if real_list {
+                println!("REAL\tPORT\tADMIN\tHEALTH DATA\tELIGIBLE\tEFFECTIVE\tWEIGHT");
+                for item in &page.reals {
+                    let key = item
+                        .real
+                        .as_ref()
+                        .and_then(|r| r.key.as_ref())
+                        .expect("validated real key");
+                    println!(
+                        "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                        address_text(&key.destination_address),
+                        port_text(key.port),
+                        if item.admin_enabled { "enabled" } else { "disabled" },
+                        availability_name(item.health),
+                        observed(item.health_eligible),
+                        observed(item.effective_enabled),
+                        item.configured_weight
+                    );
+                }
+                return;
+            }
+            let ready = serving(&page, retained);
+            println!("{requested} ready={}", observed(ready));
+            if ready == Some(false)
+                && let Some(state) = &page.vs_state
+            {
+                for group in &state.readiness {
+                    if group.scope() != pb::ReadinessScope::Serving
+                        && group.ready == Some(false)
+                        && group.availability() == pb::Availability::Available
+                    {
+                        println!(
+                            "  not ready: {}",
+                            group
+                                .scope()
+                                .as_str_name()
+                                .trim_start_matches("READINESS_SCOPE_")
+                                .to_lowercase()
+                        );
+                    }
+                }
+            }
             let mut details = counter_text(&page.groups);
             if let Some(state) = page.vs_state.as_ref().filter(|_| !retained) {
                 write!(details, "\npublication={}", encode_bytes(&state.publication)).unwrap();

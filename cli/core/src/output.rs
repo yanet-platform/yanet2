@@ -167,6 +167,32 @@ impl Output for HumanOutput {
 /// JSON output backend.
 pub struct JsonOutput;
 
+/// Serialize a failure for commands that reserve stdout for data.
+pub fn json_failure(err: &Error) -> String {
+    let Error(err) = err;
+    let fallback_code = match err.kind {
+        ErrorKind::ServiceUnregistered => "NotFound",
+        ErrorKind::NotFound => "NotFound",
+        ErrorKind::InvalidArgument => "InvalidArgument",
+        ErrorKind::Auth => "Unauthenticated",
+        ErrorKind::Unavailable => "Unavailable",
+        ErrorKind::Rpc => "Unknown",
+        ErrorKind::Connection => "Connection",
+    };
+    let obj = ErrorJson {
+        ok: false,
+        action: &err.action,
+        error: ErrorDetailJson {
+            code: err.raw_code.as_deref().unwrap_or(fallback_code),
+            kind: err.kind.as_str(),
+            message: &err.message,
+            endpoint: err.endpoint.as_deref(),
+            service: err.service.as_deref(),
+        },
+    };
+    serde_json::to_string(&obj).expect("ErrorJson serialization must not fail")
+}
+
 impl Output for JsonOutput {
     fn success(&self, action: &str, message: Arguments) {
         let message_string = format!("{message}");
@@ -181,31 +207,7 @@ impl Output for JsonOutput {
     }
 
     fn failure(&self, err: &Error) {
-        let Error(err) = err;
-        let fallback_code = match err.kind {
-            ErrorKind::ServiceUnregistered => "NotFound",
-            ErrorKind::NotFound => "NotFound",
-            ErrorKind::InvalidArgument => "InvalidArgument",
-            ErrorKind::Auth => "Unauthenticated",
-            ErrorKind::Unavailable => "Unavailable",
-            ErrorKind::Rpc => "Unknown",
-            ErrorKind::Connection => "Connection",
-        };
-        let obj = ErrorJson {
-            ok: false,
-            action: &err.action,
-            error: ErrorDetailJson {
-                code: err.raw_code.as_deref().unwrap_or(fallback_code),
-                kind: err.kind.as_str(),
-                message: &err.message,
-                endpoint: err.endpoint.as_deref(),
-                service: err.service.as_deref(),
-            },
-        };
-
-        let json = serde_json::to_string(&obj).expect("ErrorJson serialization must not fail");
-
-        println!("{json}");
+        println!("{}", json_failure(err));
     }
 
     fn data<'a>(&self, payload: &dyn Fn() -> Box<dyn ErasedSerialize + 'a>, _render: Box<dyn FnOnce() + 'a>) {

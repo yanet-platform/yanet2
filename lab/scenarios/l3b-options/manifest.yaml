@@ -24,7 +24,7 @@ steps:
     argv: [python3, /tmp/yanet/config/l3b-options-setup.py, wait]
     timeout: 30s
   - name: inspect-l3b
-    argv: [/tmp/yanet/cli/yanet-cli-l3b, v2, module-config, status, --name, l3b-lab]
+    argv: [/tmp/yanet/cli/yanet-cli-l3b, module-config, status, l3b-lab]
 probes:
   # Positive control without an option: the admitted echo request gets an Echo Reply from the bound VIP, then the route hop applies.
   - name: plain-echo-replies

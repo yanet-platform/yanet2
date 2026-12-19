@@ -87,11 +87,7 @@ func ReconcileRealStates(
 			}
 			continue
 		}
-		weight := uint32(1)
-		if member.InitialWeight != nil {
-			weight = member.GetInitialWeight()
-		}
-		result[idx] = l3bpb.AcceptedRealState{AdminEnabled: new(false), ConfiguredWeight: weight}
+		result[idx] = l3bpb.AcceptedRealState{AdminEnabled: new(false), ConfiguredWeight: initialWeight(member)}
 	}
 	if err := checkRealReservation(next.GetScheduler(), result); err != nil {
 		return nil, err
@@ -115,6 +111,13 @@ func ReconcileRealStates(
 	return result, nil
 }
 
+func initialWeight(member *l3bpb.Real) uint32 {
+	if member.InitialWeight != nil {
+		return member.GetInitialWeight()
+	}
+	return 1
+}
+
 func (m RealUpdateBase) apply(name string, token []byte, states []*l3bpb.SetState, weights []*l3bpb.SetWeight) ([]byte, error) {
 	service, slots, reals, err := l3bpb.DecodeVirtualServiceExport(m.Export)
 	if err != nil || len(m.Token) == 0 || len(m.Token) > 256 ||
@@ -127,7 +130,8 @@ func (m RealUpdateBase) apply(name string, token []byte, states []*l3bpb.SetStat
 		return nil, err
 	}
 	for _, member := range service.GetReals().GetMembers() {
-		if byKey[endpoint(member.GetKey())] == nil {
+		real := byKey[endpoint(member.GetKey())]
+		if real == nil {
 			return nil, status.Error(codes.Unavailable, "accepted membership differs from real state")
 		}
 	}
@@ -137,10 +141,10 @@ func (m RealUpdateBase) apply(name string, token []byte, states []*l3bpb.SetStat
 	// Only the freshly decoded copy is edited. Resolve in request order.
 	for idx := range len(states) + len(weights) {
 		var target *l3bpb.RealRef
-		if states != nil {
+		if idx < len(states) {
 			target = states[idx].GetReal()
 		} else {
-			target = weights[idx].GetReal()
+			target = weights[idx-len(states)].GetReal()
 		}
 		real := byKey[endpoint(target.GetKey())]
 		if real == nil {
@@ -149,10 +153,10 @@ func (m RealUpdateBase) apply(name string, token []byte, states []*l3bpb.SetStat
 		if !bytes.Equal(real.Real.GetIncarnation(), target.GetIncarnation()) {
 			return nil, status.Errorf(codes.Aborted, "targets[%d]: stale real incarnation", idx)
 		}
-		if states != nil {
+		if idx < len(states) {
 			real.AdminEnabled = new(states[idx].GetEnabled())
 		} else {
-			real.ConfiguredWeight = weights[idx].GetWeight()
+			real.ConfiguredWeight = weights[idx-len(states)].GetWeight()
 		}
 	}
 	if err := checkRealReservation(service.GetScheduler(), reals); err != nil {

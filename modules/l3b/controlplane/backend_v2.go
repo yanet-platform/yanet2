@@ -33,6 +33,8 @@ type BackendV2 interface {
 	GetModuleConfigStatus(ctx context.Context, request *l3bpb.GetModuleConfigStatusRequest) (*l3bpb.GetModuleConfigStatusResponse, error)
 	DeleteModuleConfig(ctx context.Context, request *l3bpb.DeleteModuleConfigRequest) (*l3bpb.DeleteModuleConfigResponse, error)
 
+	StageReal(ctx context.Context, request *l3bpb.StageRealRequest) (*l3bpb.StageRealResponse, error)
+	FlushReals(ctx context.Context, request *l3bpb.FlushRealsRequest) (*l3bpb.FlushRealsResponse, error)
 	UpdateRealServerState(ctx context.Context, request *l3bpb.UpdateRealServerStateRequest) (*l3bpb.UpdateRealServerStateResponse, error)
 	UpdateRealServerWeight(ctx context.Context, request *l3bpb.UpdateRealServerWeightRequest) (*l3bpb.UpdateRealServerWeightResponse, error)
 	ResizeVirtualServiceSessions(ctx context.Context, request *l3bpb.ResizeVirtualServiceSessionsRequest) (*l3bpb.ResizeVirtualServiceSessionsResponse, error)

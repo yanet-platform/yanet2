@@ -51,6 +51,7 @@ type ModulePublisher struct {
 	policy         operationPolicy
 	owner          *agent.Agent
 	options        []cpconfig.UpdateOption
+	staged         map[string]map[endpointKey]*pb.StageRealRequest
 	permits        map[string]modulePermit
 	permitOrigin   time.Time
 	inventories    map[inventoryScope]*nameInventory

@@ -621,21 +621,20 @@ fn test_v2_surface_groups_operations_under_their_object() {
     use clap::Parser;
 
     let cases: &[(&[&str], &str)] = &[
-        (&["v2", "prepare-create", "virtual-service", "vs-a"], "prepare-create"),
+        (&["l3b", "prepare-create", "virtual-service", "vs-a"], "prepare-create"),
         (
             &[
-                "v2", "vs", "create", "--name", "vs-a", "--file", "f.yaml", "--permit", "AA==",
+                "l3b", "vs", "create", "vs-a", "--file", "f.yaml", "--permit", "AA==",
             ],
             "create-virtual-service",
         ),
-        (&["v2", "vs", "get", "--name", "vs-a"], "get-virtual-service"),
-        (&["v2", "vs", "status", "--name", "vs-a"], "get-virtual-service-status"),
+        (&["l3b", "vs", "get", "vs-a"], "get-virtual-service"),
+        (&["l3b", "vs", "status", "vs-a"], "get-virtual-service-status"),
         (
             &[
-                "v2",
-                "vs",
-                "set-real-state",
-                "--name",
+                "l3b",
+                "real",
+                "apply-state",
                 "vs-a",
                 "--expected-token",
                 "AA==",
@@ -646,10 +645,9 @@ fn test_v2_surface_groups_operations_under_their_object() {
         ),
         (
             &[
-                "v2",
-                "vs",
-                "set-real-weight",
-                "--name",
+                "l3b",
+                "real",
+                "apply-weight",
                 "vs-a",
                 "--expected-token",
                 "AA==",
@@ -660,10 +658,9 @@ fn test_v2_surface_groups_operations_under_their_object() {
         ),
         (
             &[
-                "v2",
+                "l3b",
                 "vs",
                 "resize-sessions",
-                "--name",
                 "vs-a",
                 "--expected-token",
                 "AA==",
@@ -672,13 +669,13 @@ fn test_v2_surface_groups_operations_under_their_object() {
             ],
             "resize-virtual-service-sessions",
         ),
-        (&["v2", "vs", "list-sessions", "--name", "vs-a"], "list-sessions"),
-        (&["v2", "service", "get", "--name", "svc"], "get-service"),
-        (&["v2", "service", "status", "--name", "svc"], "get-service-status"),
-        (&["v2", "module-config", "list"], "list-module-configs"),
-        (&["v2", "module-config", "get", "--name", "cfg"], "get-module-config"),
+        (&["l3b", "vs", "list-sessions", "vs-a"], "list-sessions"),
+        (&["l3b", "service", "get", "svc"], "get-service"),
+        (&["l3b", "service", "status", "svc"], "get-service-status"),
+        (&["l3b", "module-config", "list"], "list-module-configs"),
+        (&["l3b", "module-config", "get", "cfg"], "get-module-config"),
         (
-            &["v2", "module-config", "status", "--name", "cfg"],
+            &["l3b", "module-config", "status", "cfg"],
             "get-module-config-status",
         ),
     ];
@@ -689,9 +686,9 @@ fn test_v2_surface_groups_operations_under_their_object() {
     }
 
     let refused: &[&[&str]] = &[
-        &["v2", "get-virtual-service", "--name", "vs-a"],
-        &["v2", "list-sessions", "--name", "vs-a"],
-        &["v2", "prepare-create", "--kind", "virtual-service", "--name", "vs-a"],
+        &["l3b", "get-virtual-service", "vs-a"],
+        &["l3b", "list-sessions", "vs-a"],
+        &["l3b", "prepare-create", "--kind", "virtual-service", "vs-a"],
     ];
     for argv in refused {
         assert!(V2Cmd::try_parse_from(*argv).is_err(), "{argv:?} was accepted");
@@ -704,17 +701,17 @@ fn test_list_services_filter_pairs_its_two_flags() {
 
     // O05: the filter is optional, but when it is present both F40 identity
     // fields are required, and clap is the only place that rule lives.
-    let unfiltered = V2Cmd::try_parse_from(["v2", "vs", "list"]).expect("an unfiltered list");
+    let unfiltered = V2Cmd::try_parse_from(["l3b", "vs", "list"]).expect("an unfiltered list");
     assert_eq!(unfiltered.command.action_name(), "list-virtual-services");
 
     for argv in [
-        ["v2", "vs", "list", "--parent", "svc"],
-        ["v2", "vs", "list", "--parent-incarnation", "AA=="],
+        ["l3b", "vs", "list", "--parent", "svc"],
+        ["l3b", "vs", "list", "--parent-incarnation", "AA=="],
     ] {
         assert!(V2Cmd::try_parse_from(argv).is_err(), "{argv:?} was accepted");
     }
 
-    let filtered = V2Cmd::try_parse_from(["v2", "vs", "list", "--parent", "svc", "--parent-incarnation", "AA=="])
+    let filtered = V2Cmd::try_parse_from(["l3b", "vs", "list", "--parent", "svc", "--parent-incarnation", "AA=="])
         .expect("a fully specified filter");
     assert_eq!(filtered.command.action_name(), "list-virtual-services");
 }
@@ -789,7 +786,7 @@ fn test_pagination_refuses_an_unusable_continuation() {
     )
     .unwrap()
     .expect("an incomplete status page continues");
-    assert_eq!(hint, "more available: rerun with --cursor=AQI= --name=vs0");
+    assert_eq!(hint, "more available: rerun with --cursor=AQI= -- vs0");
 
     let error = status_continuation(
         &pb::PageEnd {
@@ -819,17 +816,17 @@ fn test_status_hint_keeps_the_name_and_the_pin() {
     // the pin the same command answers about the current incarnation instead.
     let unpinned = status_hint("abc", "vs0", None);
     assert!(unpinned.contains("--cursor=abc"), "{unpinned}");
-    assert!(unpinned.contains("--name=vs0"), "{unpinned}");
+    assert!(unpinned.contains("-- vs0"), "{unpinned}");
     assert!(!unpinned.contains("--incarnation"), "{unpinned}");
 
     let pinned = status_hint("abc", "vs0", Some(&[7]));
-    assert!(pinned.contains("--name=vs0"), "{pinned}");
+    assert!(pinned.contains("-- vs0"), "{pinned}");
     assert!(pinned.contains("--incarnation=Bw=="), "{pinned}");
 
     // F01 allows a name that starts with `-`, so the value is glued to the flag
     // instead of being read as another flag.
     let hyphen = status_hint("abc", "-web", None);
-    assert!(hyphen.contains("--name=-web"), "{hyphen}");
+    assert!(hyphen.contains("-- -web"), "{hyphen}");
 }
 
 #[test]
@@ -1006,6 +1003,7 @@ fn test_a_response_without_a_page_is_an_error() {
 
 fn list_cmd(parent: Option<&str>, incarnation: Option<&str>) -> ListVirtualServicesCmd {
     ListVirtualServicesCmd {
+        unready: false,
         parent: parent.map(str::to_owned),
         parent_incarnation: incarnation.map(str::to_owned),
         cursor: None,
@@ -1494,11 +1492,11 @@ fn test_renderers_accept_a_page_for_the_requested_object() {
 fn test_session_hint_names_the_service_it_continues() {
     let hint = session_hint("abc", "vs0");
     assert!(hint.contains("--cursor=abc"), "{hint}");
-    assert!(hint.contains("--name=vs0"), "{hint}");
+    assert!(hint.contains("-- vs0"), "{hint}");
 
     // A hyphen-leading F01 name stays one value for the rerun.
     let hyphen = session_hint("abc", "-web");
-    assert!(hyphen.contains("--name=-web"), "{hyphen}");
+    assert!(hyphen.contains("-- -web"), "{hyphen}");
 }
 
 /// One record that carries every identity F33 requires.
@@ -2336,6 +2334,7 @@ fn test_the_inventory_requests_carry_the_requested_limit() {
     assert_eq!(list_module_configs_request(&cmd).unwrap().limit, 500);
 
     let virtual_services = ListVirtualServicesCmd {
+        unready: false,
         parent: None,
         parent_incarnation: None,
         cursor: None,
