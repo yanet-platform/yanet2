@@ -20,7 +20,8 @@ type Config struct {
 	Gateways  []operator.GatewayConfig  `yaml:"gateways"`
 	Register  operator.RegisterConfig   `yaml:"register"`
 	Reconcile operator.ReconcileConfig  `yaml:"reconcile"`
-	Stages    []StageConfig             `yaml:"stages"`
+	Pipelines []PipelineConfig          `yaml:"pipelines"`
+	Devices   []DeviceConfig            `yaml:"devices"`
 }
 
 func (m *Config) Default() {
@@ -44,14 +45,56 @@ func (m *Config) Validate() error {
 		return errors.New("at least one gateway must be configured")
 	}
 
-	// Stages move on once every gateway applied them, telling the gateways
-	// apart by name.
 	gatewayNames := map[string]struct{}{}
 	for idx, gw := range m.Gateways {
 		if _, dup := gatewayNames[gw.Name]; dup {
 			return fmt.Errorf("duplicate gateway name %q at index %d", gw.Name, idx)
 		}
 		gatewayNames[gw.Name] = struct{}{}
+	}
+
+	pipelineNames := map[string]struct{}{}
+	for idx, pipeline := range m.Pipelines {
+		if _, dup := pipelineNames[pipeline.Name]; dup {
+			return fmt.Errorf("duplicate pipeline name %q at index %d", pipeline.Name, idx)
+		}
+		pipelineNames[pipeline.Name] = struct{}{}
+	}
+
+	deviceNames := map[string]struct{}{}
+	for idx, device := range m.Devices {
+		if err := validateDevice(device, pipelineNames); err != nil {
+			return fmt.Errorf("device at index %d: %w", idx, err)
+		}
+		if _, dup := deviceNames[device.Name]; dup {
+			return fmt.Errorf("duplicate device name %q at index %d", device.Name, idx)
+		}
+		deviceNames[device.Name] = struct{}{}
+	}
+
+	return nil
+}
+
+// validateDevice checks one device entry: a known kind, the subtype
+// constraints of that kind, and pipeline refs that resolve to a declared
+// pipeline, because only declared pipelines are ever applied.
+func validateDevice(device DeviceConfig, pipelineNames map[string]struct{}) error {
+	switch device.Kind {
+	case DeviceKindPlain:
+	case DeviceKindVlan:
+		if device.VLAN > maxVlanID {
+			return fmt.Errorf("vlan %d must be in range 0..%d", device.VLAN, maxVlanID)
+		}
+	default:
+		return fmt.Errorf("unknown kind %q", device.Kind)
+	}
+
+	for _, refs := range [][]PipelineRefConfig{device.Input, device.Output} {
+		for _, ref := range refs {
+			if _, ok := pipelineNames[ref.Name]; !ok {
+				return fmt.Errorf("references undeclared pipeline %q", ref.Name)
+			}
+		}
 	}
 
 	return nil

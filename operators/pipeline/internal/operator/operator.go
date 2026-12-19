@@ -15,14 +15,18 @@ import (
 // Operator is the pipeline operator's thin wrapper around the generic
 // operator framework.
 type Operator struct {
-	app *operator.Operator[*StageConfig]
+	app *operator.Operator[*StateConfig]
 }
 
 // NewOperator constructs a pipeline operator from the supplied config.
+//
+// The devices and pipelines of the config become one desired state the
+// framework keeps applied on every gateway; a gateway turns ready once its
+// whole device list has applied.
 func NewOperator(cfg *Config, options ...Option) (*Operator, error) {
 	opts := newOptions()
-	for _, o := range options {
-		o(opts)
+	for _, option := range options {
+		option(opts)
 	}
 
 	log := opts.Log
@@ -40,22 +44,13 @@ func NewOperator(cfg *Config, options ...Option) (*Operator, error) {
 		readiness.WithLog(log.With(zap.String("operator", "pipeline"))),
 	)
 
-	gatewayNames := make([]string, len(cfg.Gateways))
-	for idx := range cfg.Gateways {
-		gatewayNames[idx] = cfg.Gateways[idx].Name
-	}
-	source := NewStageQueueSource(
-		gatewayNames,
-		WithStageQueueMetrics(metrics),
-		WithStageQueueLog(log),
-	)
+	desired := operator.NewLatest[*StateConfig]()
 
-	gateways := make([]operator.Target[*StageConfig], 0, len(cfg.Gateways))
+	gateways := make([]operator.Target[*StateConfig], 0, len(cfg.Gateways))
 	for idx, gw := range cfg.Gateways {
 		actuator, err := NewGatewayActuator(
 			gw,
 			WithGatewayActuatorMetrics(gatewayMetrics[idx]),
-			WithGatewayActuatorStageObserver(source),
 			WithGatewayActuatorLog(log),
 		)
 		if err != nil {
@@ -65,14 +60,17 @@ func NewOperator(cfg *Config, options ...Option) (*Operator, error) {
 			return nil, fmt.Errorf("failed to construct gateway actuator %q: %w", gw.Name, err)
 		}
 
-		gateways = append(gateways, operator.Target[*StageConfig]{
+		gateways = append(gateways, operator.Target[*StateConfig]{
 			Name:     gw.Name,
 			Actuator: actuator,
 			Scope:    pipelineScope(gw.Name),
 		})
 	}
 
-	stages := cfg.Stages
+	state := &StateConfig{
+		Pipelines: cfg.Pipelines,
+		Devices:   cfg.Devices,
+	}
 	services := []operator.ServiceRegistrar{
 		func(s *grpc.Server) string {
 			operatorpb.RegisterPipelineOperatorServiceServer(s, service)
@@ -82,23 +80,21 @@ func NewOperator(cfg *Config, options ...Option) (*Operator, error) {
 
 	app := operator.NewOperator(
 		gateways,
-		source.Latest(),
+		desired,
 		operator.WithGRPCServer(cfg.Server, services...),
 		operator.WithReadiness("pipeline", tracker),
 		operator.WithMetrics(operator.MetricsConfig{Name: "pipeline", Prefix: "pipeline_operator"}, metrics),
 		operator.WithReconcile(cfg.Reconcile),
 		operator.WithGateways(cfg.Register, cfg.Gateways...),
 		operator.WithPreRun(func(ctx context.Context) error {
-			if len(stages) == 0 {
+			// A config without devices has nothing to apply: nothing is
+			// published, the reconciler idles and the readiness scopes
+			// keep their idle contract.
+			if len(state.Devices) == 0 {
 				return nil
 			}
 
-			queue := make([]*StageConfig, len(stages))
-			for idx := range stages {
-				queue[idx] = &stages[idx]
-			}
-			source.SetStages(queue)
-
+			desired.Publish(state)
 			return nil
 		}),
 		operator.WithLog(log),
@@ -119,16 +115,16 @@ func (m *Operator) Run(ctx context.Context) error {
 	return m.app.Run(ctx)
 }
 
-// pipelineScope names the readiness scope of the stages on a gateway.
+// pipelineScope names the readiness scope of the devices on a gateway.
 func pipelineScope(gateway string) string {
 	return "pipeline:" + gateway
 }
 
-// readinessScopeSpecs uses the reconcile cadence for gateways with stages.
-// Gateways without stages have no freshness contract because they stay idle.
+// readinessScopeSpecs uses the reconcile cadence for gateways with devices.
+// Gateways without devices have no freshness contract because they stay idle.
 func readinessScopeSpecs(cfg *Config) []readiness.ScopeSpec {
 	freshness := cfg.Reconcile.Interval.Unwrap()
-	if len(cfg.Stages) == 0 {
+	if len(cfg.Devices) == 0 {
 		freshness = 0
 	}
 	specs := make([]readiness.ScopeSpec, len(cfg.Gateways))

@@ -446,17 +446,13 @@ server: {endpoint: "[::1]:50001"}
 gateways: [{name: numa0, endpoint: "[::1]:8080"}]
 register: {interval: 1s}
 reconcile: {interval: 1s, initial_backoff: 100ms, max_backoff: 1s}
-stages:
-  - name: default
-    pipelines:
-      - {name: bootstrap, functions: ["fn:forward"]}
-      - {name: test, functions: ["fn:forward", "fn:decap", "fn:lab", "fn:route"]}
-      - {name: dummy, functions: []}
-    devices:
-      plain:
-        - {name: "01:00.0", input: [{name: test, weight: 1}], output: [{name: dummy, weight: 1}]}
-        - {name: virtio_user_kni0, input: [{name: bootstrap, weight: 1}], output: [{name: dummy, weight: 1}]}
-      vlan: []
+pipelines:
+  - {name: bootstrap, functions: ["fn:forward"]}
+  - {name: test, functions: ["fn:forward", "fn:decap", "fn:lab", "fn:route"]}
+  - {name: dummy, functions: []}
+devices:
+  - {kind: plain, name: "01:00.0", input: [{name: test, weight: 1}], output: [{name: dummy, weight: 1}]}
+  - {kind: plain, name: virtio_user_kni0, input: [{name: bootstrap, weight: 1}], output: [{name: dummy, weight: 1}]}
 `,
 	"/tmp/yanet/config/operators/bird-adapter.yaml": "logging: {level: info}\nlisten_addr: 127.0.0.1:50051\nroute_operator_endpoint: \"[::1]:50002\"\n",
 	"/tmp/yanet/config/operators/bird.conf": `router id 127.0.0.1;

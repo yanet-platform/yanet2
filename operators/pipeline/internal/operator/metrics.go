@@ -15,41 +15,20 @@ const (
 // Metrics is the pipeline operator's own observability sink; the reconcile
 // and gateway apply families come from the operator framework.
 type Metrics struct {
-	stageAdvance metrics.Counter
-	queueDepth   metrics.Gauge
-
 	gateways []*GatewayMetrics
 }
 
-// NewMetrics combines the queue metrics with those of every gateway.
+// NewMetrics combines the metrics of every gateway.
 func NewMetrics(gateways []*GatewayMetrics) *Metrics {
 	return &Metrics{
 		gateways: gateways,
 	}
 }
 
-func (m *Metrics) OnStageAdvanced() {
-	m.stageAdvance.Inc()
-}
-
-func (m *Metrics) OnQueueChanged(depth int) {
-	m.queueDepth.Store(float64(depth))
-}
-
 func (m *Metrics) Collect() []*commonpb.Metric {
 	out := []*commonpb.Metric{}
-
-	out = append(out, commonpb.NewMetricCounter(
-		"pipeline_operator_stage_advance_total",
-		m.stageAdvance.Load(),
-	))
-	out = append(out, commonpb.NewMetricGauge(
-		"pipeline_operator_queue_depth",
-		m.queueDepth.Load(),
-	))
-
-	for _, g := range m.gateways {
-		out = append(out, g.Collect()...)
+	for _, gateway := range m.gateways {
+		out = append(out, gateway.Collect()...)
 	}
 
 	return out
@@ -62,11 +41,6 @@ type GatewayMetrics struct {
 
 	resourceUpdate       map[string]*metrics.Counter
 	resourceUpdateErrors map[string]*metrics.Counter
-
-	gcRuns         metrics.Counter
-	gcErrors       metrics.Counter
-	gcDeleted      metrics.Counter
-	gcDeleteErrors metrics.Counter
 }
 
 func NewGatewayMetrics(name string) *GatewayMetrics {
@@ -74,9 +48,9 @@ func NewGatewayMetrics(name string) *GatewayMetrics {
 
 	resourceUpdate := make(map[string]*metrics.Counter, len(kinds))
 	resourceUpdateErrors := make(map[string]*metrics.Counter, len(kinds))
-	for _, k := range kinds {
-		resourceUpdate[k] = &metrics.Counter{}
-		resourceUpdateErrors[k] = &metrics.Counter{}
+	for _, kind := range kinds {
+		resourceUpdate[kind] = &metrics.Counter{}
+		resourceUpdateErrors[kind] = &metrics.Counter{}
 	}
 
 	return &GatewayMetrics{
@@ -87,63 +61,35 @@ func NewGatewayMetrics(name string) *GatewayMetrics {
 }
 
 func (m *GatewayMetrics) OnResourceUpdated(kind string, err error) {
-	if c, ok := m.resourceUpdate[kind]; ok {
-		c.Inc()
+	if counter, ok := m.resourceUpdate[kind]; ok {
+		counter.Inc()
 	}
 
 	if err != nil {
-		if c, ok := m.resourceUpdateErrors[kind]; ok {
-			c.Inc()
+		if counter, ok := m.resourceUpdateErrors[kind]; ok {
+			counter.Inc()
 		}
 	}
 }
 
-// OnGC records the outcome of one garbage-collection pass.
-func (m *GatewayMetrics) OnGC(deleted, failed int, err error) {
-	m.gcRuns.Inc()
-	if err != nil || failed > 0 {
-		m.gcErrors.Inc()
-	}
-	if deleted > 0 {
-		m.gcDeleted.Add(uint64(deleted))
-	}
-	if failed > 0 {
-		m.gcDeleteErrors.Add(uint64(failed))
-	}
-}
-
 func (m *GatewayMetrics) Collect() []*commonpb.Metric {
-	gw := commonpb.NewLabel("gateway", m.name)
+	gateway := commonpb.NewLabel("gateway", m.name)
 	out := []*commonpb.Metric{}
 
-	for kind, c := range m.resourceUpdate {
+	for kind, counter := range m.resourceUpdate {
 		out = append(out, commonpb.NewMetricCounter(
 			"pipeline_operator_resource_update_total",
-			c.Load(),
-			gw, commonpb.NewLabel("kind", kind),
+			counter.Load(),
+			gateway, commonpb.NewLabel("kind", kind),
 		))
 	}
-	for kind, c := range m.resourceUpdateErrors {
+	for kind, counter := range m.resourceUpdateErrors {
 		out = append(out, commonpb.NewMetricCounter(
 			"pipeline_operator_resource_update_errors_total",
-			c.Load(),
-			gw, commonpb.NewLabel("kind", kind),
+			counter.Load(),
+			gateway, commonpb.NewLabel("kind", kind),
 		))
 	}
 
-	out = append(out,
-		commonpb.NewMetricCounter("pipeline_operator_gc_runs_total", m.gcRuns.Load(), gw),
-		commonpb.NewMetricCounter("pipeline_operator_gc_errors_total", m.gcErrors.Load(), gw),
-		commonpb.NewMetricCounter(
-			"pipeline_operator_gc_pipelines_deleted_total",
-			m.gcDeleted.Load(),
-			gw,
-		),
-		commonpb.NewMetricCounter(
-			"pipeline_operator_gc_pipelines_delete_errors_total",
-			m.gcDeleteErrors.Load(),
-			gw,
-		),
-	)
 	return out
 }
