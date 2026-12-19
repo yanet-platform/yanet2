@@ -219,6 +219,9 @@ type Dataplane struct {
 	// later request returns it and the test fails with it at its end. It
 	// is read without the lock, which a request in flight may hold.
 	failure atomic.Pointer[error]
+	// fuzzSpoiled marks a pool a fuzzed frame left an mbuf out of, or a
+	// round that ended without a verdict, so later fuzzed frames skip.
+	fuzzSpoiled atomic.Bool
 }
 
 // output is the error output of a running helper.

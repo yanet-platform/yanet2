@@ -39,7 +39,7 @@ const (
 // topology. The first device in the list serves as the primary ingress port.
 // Cleanup is wired via t.Cleanup in LIFO order.
 func setupMirrorHarness(
-	t *testing.T,
+	t testing.TB,
 	devices []string,
 ) (*nativetest.Dataplane, *nativeagent.Agent, mirror.Backend) {
 	return setupMirrorHarnessWithLimit(t, devices, 0)
@@ -47,7 +47,7 @@ func setupMirrorHarness(
 
 // Builds a mirror harness with an explicit packet-lineage redirect limit.
 func setupMirrorHarnessWithLimit(
-	t *testing.T,
+	t testing.TB,
 	devices []string,
 	packetRecircLimit uint16,
 ) (*nativetest.Dataplane, *nativeagent.Agent, mirror.Backend) {
@@ -75,7 +75,7 @@ func setupMirrorHarnessWithLimit(
 // after calling applyRules, because the mirror module config must exist in
 // shared memory before UpdatePlainDevices resolves chain module references.
 func applyRules(
-	t *testing.T,
+	t testing.TB,
 	backend mirror.Backend,
 	name string,
 	rules []mirrorshm.MirrorRule,

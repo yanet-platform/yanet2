@@ -82,7 +82,7 @@ func setupHarnessForVIP(
 // setupServices returns a harness whose pipeline runs unrdup over the given
 // sources and services, then a sink forwarding every packet back out.
 func setupServices(
-	t *testing.T,
+	t testing.TB,
 	sources []xnetip.Network,
 	services []unrdupshm.Service,
 	withDecap ...bool,
@@ -106,7 +106,7 @@ func setupServices(
 
 // newHarness returns a one-worker harness of port0 with an agent attached
 // and nothing published.
-func newHarness(t *testing.T, withDecap ...bool) (*nativetest.Dataplane, *nativeagent.Agent) {
+func newHarness(t testing.TB, withDecap ...bool) (*nativetest.Dataplane, *nativeagent.Agent) {
 	t.Helper()
 
 	modules := []string{"unrdup", "forward"}
@@ -129,7 +129,7 @@ func newHarness(t *testing.T, withDecap ...bool) (*nativetest.Dataplane, *native
 
 // newBackend returns an unrdup backend publishing natively through the
 // agent, delivering each generation to the harness's workers.
-func newBackend(t *testing.T, harness *nativetest.Dataplane, agent *nativeagent.Agent) unrdup.Backend {
+func newBackend(t testing.TB, harness *nativetest.Dataplane, agent *nativeagent.Agent) unrdup.Backend {
 	t.Helper()
 	return unrdup.NewBackend(agent, cpconfig.WithDelivery(harness.Deliver))
 }
@@ -151,7 +151,7 @@ func moduleConfig(sources []xnetip.Network, services []unrdupshm.Service) *unrdu
 // publishServices publishes the configuration of the sources and services
 // under the test's name through the backend.
 func publishServices(
-	t *testing.T,
+	t testing.TB,
 	backend unrdup.Backend,
 	sources []xnetip.Network,
 	services []unrdupshm.Service,
@@ -179,7 +179,7 @@ func mustNetwork(prefix netip.Prefix) xnetip.Network {
 	return network
 }
 
-func wirePipeline(t *testing.T, harness *nativetest.Dataplane, agent *nativeagent.Agent, withDecap ...bool) {
+func wirePipeline(t testing.TB, harness *nativetest.Dataplane, agent *nativeagent.Agent, withDecap ...bool) {
 	t.Helper()
 
 	sinkName := configName + "-sink"
@@ -198,7 +198,7 @@ func wirePipeline(t *testing.T, harness *nativetest.Dataplane, agent *nativeagen
 	harness.WireInput(t, agent, deviceName, configName, chainModules)
 }
 
-func icmpError(t *testing.T, srcIP net.IP, port layers.TCPPort) gopacket.Packet {
+func icmpError(t testing.TB, srcIP net.IP, port layers.TCPPort) gopacket.Packet {
 	t.Helper()
 
 	offendingIP := &layers.IPv4{
@@ -239,7 +239,9 @@ func icmpError(t *testing.T, srcIP net.IP, port layers.TCPPort) gopacket.Packet 
 		),
 	}
 
-	return xpacket.LayersToPacket(t, eth, ip, icmp, gopacket.Payload(offending))
+	packet, err := xpacket.LayersToPacketChecked(eth, ip, icmp, gopacket.Payload(offending))
+	require.NoError(t, err)
+	return packet
 }
 
 func packetFromBytes(raw []byte) gopacket.Packet {

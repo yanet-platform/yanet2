@@ -46,7 +46,7 @@ const (
 // topology. The first device in the list serves as the primary ingress port.
 // Cleanup is wired via t.Cleanup in LIFO order.
 func setupForwardHarness(
-	t *testing.T,
+	t testing.TB,
 	devices []string,
 ) (*nativetest.Dataplane, *nativeagent.Agent, forward.Backend) {
 	return setupForwardHarnessWithLimit(t, devices, 0)
@@ -54,7 +54,7 @@ func setupForwardHarness(
 
 // Builds a forward harness with an explicit packet-lineage redirect limit.
 func setupForwardHarnessWithLimit(
-	t *testing.T,
+	t testing.TB,
 	devices []string,
 	packetRecircLimit uint16,
 ) (*nativetest.Dataplane, *nativeagent.Agent, forward.Backend) {
@@ -82,7 +82,7 @@ func setupForwardHarnessWithLimit(
 // after calling applyRules, because the forward module config must exist in
 // shared memory before UpdatePlainDevices resolves chain module references.
 func applyRules(
-	t *testing.T,
+	t testing.TB,
 	backend forward.Backend,
 	name string,
 	rules []forwardshm.ForwardRule,
