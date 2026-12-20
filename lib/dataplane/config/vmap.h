@@ -54,14 +54,15 @@ dp_vmap_detach_storage(struct dp_config *dp_config);
 // Mount the multi-extent descriptors of the entities a generation adds, or
 // refuse the generation.
 //
-// Marks the entities the generation retains, then mounts the entities it
-// adds. Mounts are found by entity and mapping identifier, never by
-// descriptor address, so a dropped entity's memory, its descriptors
-// included, may return in a new entity of the same generation. A retained
-// entity keeps its mount and must keep its descriptors and the extent count
-// it declares, which its descriptors must hold exactly. Returns 0, or the
-// negative errno of a refusal, after which none of the pass's mounts is left
-// and the verdict names the entity that refused. A mapping the kernel
+// Carries the mounts of the entities the generation retains and mounts the
+// entities it adds, in one walk of its objects and then its modules. Mounts
+// are found by entity and mapping identifier, never by descriptor address,
+// so a dropped entity's memory, its descriptors included, may return in a
+// new entity of the same generation. A retained entity keeps its mount and
+// must keep its descriptors and the extent count it declares, which its
+// descriptors must hold exactly. Returns 0, or the negative errno of a
+// refusal, after which none of the pass's mounts is left and the verdict
+// names the first entity of the walk that refused. A mapping the kernel
 // refuses, as past its map count limit, refuses with the mapping's errno.
 // Runs once per generation under the commit lock, before any module commit
 // or worker context preparation, and ends with an acceptance or a refusal.

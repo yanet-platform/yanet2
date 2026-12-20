@@ -26,6 +26,25 @@ struct dp_vmap_binding {
 	void *vbase;
 };
 
+// Which generations an entry's mount serves.
+//
+// Outside a pass every entry is current or retired.
+enum dp_vmap_entity_state {
+	// Serves the accepted generation and, during a pass, the generation
+	// in preparation too.
+	DP_VMAP_ENTITY_CURRENT,
+	// Serves only the accepted generation: the pass in progress has not
+	// met the entity. Acceptance retires it and refusal makes it current
+	// again.
+	DP_VMAP_ENTITY_OLD,
+	// Serves only the generation in preparation, whose refusal releases
+	// it.
+	DP_VMAP_ENTITY_NEW,
+	// Serves no generation and stays mapped until every worker has moved
+	// past the generation that dropped it.
+	DP_VMAP_ENTITY_RETIRED,
+};
+
 // One entity's virtual reservation and the bindings carved out of it.
 //
 // The entry keeps all it needs in process memory and never dereferences
@@ -40,15 +59,7 @@ struct dp_vmap_entity {
 	void *vbase;
 	size_t reservation_bytes;
 	uint64_t extent_count;
-	// Whether the generation of the pass in progress carries the entity.
-	//
-	// Outside a pass every active entry is carried by the generation the
-	// dataplane accepted last, since acceptance retires the others.
-	bool carried;
-	// Whether the pass in progress mounted the entry, which its refusal
-	// releases.
-	bool fresh;
-	bool retired;
+	enum dp_vmap_entity_state state;
 	uint64_t retired_at_gen;
 	uint64_t desc_count;
 	struct dp_vmap_binding bindings[];
@@ -180,6 +191,17 @@ dp_vmap_release(struct dp_vmap_zone *zone, struct dp_vmap_entity *entry) {
 	free(entry);
 }
 
+// Takes an entry that stops serving any generation out of the active counts.
+static void
+dp_vmap_deactivate(
+	struct dp_vmap_zone *zone, const struct dp_vmap_entity *entry
+) {
+	zone->stats.active_entities -= 1;
+	zone->stats.active_descriptors -= entry->desc_count;
+	zone->stats.active_extents -= entry->extent_count;
+	zone->stats.active_bytes -= entry->reservation_bytes;
+}
+
 void
 dp_vmap_detach_storage(struct dp_config *dp_config) {
 	pthread_mutex_lock(&vmap_lock);
@@ -213,7 +235,8 @@ static struct dp_vmap_entity *
 dp_vmap_find(const struct dp_vmap_zone *zone, const struct cp_entity *entity) {
 	for (struct dp_vmap_entity *entry = zone->entities; entry != NULL;
 	     entry = entry->next) {
-		if (!entry->retired && entry->entity == entity &&
+		if (entry->state != DP_VMAP_ENTITY_RETIRED &&
+		    entry->entity == entity &&
 		    entry->vmap_id == entity->vmap_id) {
 			return entry;
 		}
@@ -400,8 +423,7 @@ dp_vmap_mount(
 	entry->vbase = (void *)vbase;
 	entry->reservation_bytes = bytes;
 	entry->extent_count = extent_count;
-	entry->carried = true;
-	entry->fresh = true;
+	entry->state = DP_VMAP_ENTITY_NEW;
 	entry->desc_count = desc_count;
 	entry->next = zone->entities;
 	zone->entities = entry;
@@ -415,19 +437,17 @@ dp_vmap_mount(
 	return 0;
 }
 
-// Marks a retained entity as carried by the generation.
+// Makes the mount of an entity the generation retains current.
 //
 // A retained entity keeps the descriptors and extent count it was mounted
 // with, since its mount is reused without remapping. Returns 0, or the
 // negative errno refusing the generation.
 static int
-dp_vmap_mark(
-	const struct dp_vmap_pass *pass, const struct dp_vmap_entity_info *info
+dp_vmap_carry(
+	const struct dp_vmap_pass *pass,
+	const struct dp_vmap_entity_info *info,
+	struct dp_vmap_entity *entry
 ) {
-	struct dp_vmap_entity *entry = dp_vmap_find(pass->zone, info->entity);
-	if (entry == NULL) {
-		return 0;
-	}
 	const struct shm_vmap_desc *desc = ADDR_OF(&info->entity->vmaps);
 	uint64_t idx = 0;
 	while (desc != NULL && idx < entry->desc_count &&
@@ -439,32 +459,16 @@ dp_vmap_mark(
 	    info->entity->vmap_extent_count != entry->extent_count) {
 		return dp_vmap_refuse(pass, info, EINVAL);
 	}
-	entry->carried = true;
+	entry->state = DP_VMAP_ENTITY_CURRENT;
 	pass->zone->stats.cache_hit_count += 1;
 	return 0;
 }
 
-// Mounts an entity the generation adds.
+// Carries the mount of an entity that links multi-extent descriptors into
+// the generation, mounting the entity when the generation adds it.
 static int
-dp_vmap_mount_new(
+dp_vmap_sync_entity(
 	const struct dp_vmap_pass *pass, const struct dp_vmap_entity_info *info
-) {
-	if (dp_vmap_find(pass->zone, info->entity) != NULL) {
-		return 0;
-	}
-	return dp_vmap_mount(pass, info);
-}
-
-typedef int (*dp_vmap_visit)(
-	const struct dp_vmap_pass *pass, const struct dp_vmap_entity_info *info
-);
-
-// Hands an entity that links multi-extent descriptors to a sync pass.
-static int
-dp_vmap_visit_entity(
-	const struct dp_vmap_pass *pass,
-	const struct dp_vmap_entity_info *info,
-	dp_vmap_visit visit
 ) {
 	if (ADDR_OF(&info->entity->vmaps) == NULL) {
 		return 0;
@@ -475,16 +479,18 @@ dp_vmap_visit_entity(
 	if (info->entity->vmap_id == 0) {
 		return dp_vmap_refuse(pass, info, EINVAL);
 	}
-	return visit(pass, info);
+	struct dp_vmap_entity *entry = dp_vmap_find(pass->zone, info->entity);
+	if (entry == NULL) {
+		return dp_vmap_mount(pass, info);
+	}
+	return dp_vmap_carry(pass, info, entry);
 }
 
-// Runs a sync pass over every object and module of a generation, stopping
-// at the first refusal.
+// Syncs every object and module of a generation in registry order,
+// stopping at the first refusal.
 static int
 dp_vmap_visit_gen(
-	const struct dp_vmap_pass *pass,
-	struct cp_config_gen *config_gen,
-	dp_vmap_visit visit
+	const struct dp_vmap_pass *pass, struct cp_config_gen *config_gen
 ) {
 	struct registry *objects =
 		&config_gen->object_registry.entity_registry.registry;
@@ -503,7 +509,7 @@ dp_vmap_visit_gen(
 			.name = object->name,
 			.entity = &object->entity,
 		};
-		int rc = dp_vmap_visit_entity(pass, &info, visit);
+		int rc = dp_vmap_sync_entity(pass, &info);
 		if (rc != 0) {
 			return rc;
 		}
@@ -526,7 +532,7 @@ dp_vmap_visit_gen(
 			.name = module->name,
 			.entity = &module->entity,
 		};
-		int rc = dp_vmap_visit_entity(pass, &info, visit);
+		int rc = dp_vmap_sync_entity(pass, &info);
 		if (rc != 0) {
 			return rc;
 		}
@@ -534,23 +540,22 @@ dp_vmap_visit_gen(
 	return 0;
 }
 
-// Releases the mounts the pass in progress made and marks every other
-// active entry carried again.
+// Releases the mounts the pass in progress made and makes the mounts of
+// the accepted generation current again.
 static void
 dp_vmap_unwind(struct dp_vmap_zone *zone) {
 	struct dp_vmap_entity **link = &zone->entities;
 	while (*link != NULL) {
 		struct dp_vmap_entity *entry = *link;
-		if (!entry->fresh) {
-			entry->carried = !entry->retired;
+		if (entry->state != DP_VMAP_ENTITY_NEW) {
+			if (entry->state == DP_VMAP_ENTITY_OLD) {
+				entry->state = DP_VMAP_ENTITY_CURRENT;
+			}
 			link = &entry->next;
 			continue;
 		}
 		*link = entry->next;
-		zone->stats.active_entities -= 1;
-		zone->stats.active_descriptors -= entry->desc_count;
-		zone->stats.active_extents -= entry->extent_count;
-		zone->stats.active_bytes -= entry->reservation_bytes;
+		dp_vmap_deactivate(zone, entry);
 		dp_vmap_release(zone, entry);
 	}
 }
@@ -571,17 +576,16 @@ dp_vmap_sync_gen(
 	// Mounts are found by entity and identifier, never by descriptor
 	// address, and a lookup binds a descriptor to an entity the
 	// generation carries. So the mounts of entities the generation drops
-	// may stay active until the generation is accepted.
+	// may stay active until the generation is accepted, and a pass that
+	// meets each entity once both carries and mounts.
 	for (struct dp_vmap_entity *entry = zone ? zone->entities : NULL;
 	     entry != NULL;
 	     entry = entry->next) {
-		entry->carried = false;
-		entry->fresh = false;
+		if (entry->state != DP_VMAP_ENTITY_RETIRED) {
+			entry->state = DP_VMAP_ENTITY_OLD;
+		}
 	}
-	int rc = dp_vmap_visit_gen(&pass, config_gen, dp_vmap_mark);
-	if (rc == 0) {
-		rc = dp_vmap_visit_gen(&pass, config_gen, dp_vmap_mount_new);
-	}
+	int rc = dp_vmap_visit_gen(&pass, config_gen);
 	if (rc != 0 && zone != NULL) {
 		dp_vmap_unwind(zone);
 	}
@@ -611,16 +615,15 @@ dp_vmap_accept_gen(
 	for (struct dp_vmap_entity *entry = zone ? zone->entities : NULL;
 	     entry != NULL;
 	     entry = entry->next) {
-		entry->fresh = false;
-		if (entry->retired || entry->carried) {
+		if (entry->state == DP_VMAP_ENTITY_NEW) {
+			entry->state = DP_VMAP_ENTITY_CURRENT;
+		}
+		if (entry->state != DP_VMAP_ENTITY_OLD) {
 			continue;
 		}
-		entry->retired = true;
+		entry->state = DP_VMAP_ENTITY_RETIRED;
 		entry->retired_at_gen = config_gen->gen;
-		zone->stats.active_entities -= 1;
-		zone->stats.active_descriptors -= entry->desc_count;
-		zone->stats.active_extents -= entry->extent_count;
-		zone->stats.active_bytes -= entry->reservation_bytes;
+		dp_vmap_deactivate(zone, entry);
 		zone->stats.retired_entities += 1;
 	}
 	if (zone != NULL) {
@@ -656,8 +659,9 @@ dp_vmap_resolve(
 	for (struct dp_vmap_entity *entry = zone ? zone->entities : NULL;
 	     entry != NULL && vbase == NULL;
 	     entry = entry->next) {
-		for (uint64_t idx = 0; !entry->retired && entry->carried &&
-				       idx < entry->desc_count;
+		const bool serves = entry->state == DP_VMAP_ENTITY_CURRENT ||
+				    entry->state == DP_VMAP_ENTITY_NEW;
+		for (uint64_t idx = 0; serves && idx < entry->desc_count;
 		     ++idx) {
 			if (entry->bindings[idx].desc == desc) {
 				vbase = entry->bindings[idx].vbase;
@@ -719,7 +723,8 @@ dp_vmap_reap(struct dp_config *dp_config) {
 	struct dp_vmap_entity **link = &zone->entities;
 	while (*link != NULL) {
 		struct dp_vmap_entity *entry = *link;
-		if (!entry->retired || entry->retired_at_gen > quiescent_gen) {
+		if (entry->state != DP_VMAP_ENTITY_RETIRED ||
+		    entry->retired_at_gen > quiescent_gen) {
 			link = &entry->next;
 			continue;
 		}
