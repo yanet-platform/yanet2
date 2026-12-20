@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"unsafe"
 
+	"golang.org/x/sync/semaphore"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -42,6 +43,7 @@ type observationReceipt struct {
 }
 
 type healthStream struct {
+	writer                     *semaphore.Weighted
 	Sources                    map[endpointKey]string
 	ID, VS, Revision, Domain   string
 	Lease                      uint32
@@ -70,8 +72,12 @@ func configureHealth(assignments []HealthAssignment) (map[string]*healthStream, 
 			return nil, fmt.Errorf("invalid or duplicate L3B health assignment %q", assignment.ID)
 		}
 		seen[assignment.ID] = true
-		stream := &healthStream{ID: assignment.ID, VS: assignment.VS, Revision: assignment.Revision, Domain: domain, Lease: assignment.LeaseMs, Checks: map[checkerKey]checkerState{}}
-		stream.Sources = map[endpointKey]string{}
+		stream := &healthStream{
+			writer: semaphore.NewWeighted(1),
+			ID:     assignment.ID, VS: assignment.VS, Revision: assignment.Revision,
+			Domain: domain, Lease: assignment.LeaseMs,
+			Checks: map[checkerKey]checkerState{}, Sources: map[endpointKey]string{},
+		}
 		for _, check := range assignment.Checks {
 			address, err := netip.ParseAddr(check.Address)
 			key := &pb.RealKey{DestinationAddress: address.AsSlice()}
@@ -213,6 +219,46 @@ func (m *ModulePublisher) assignment(id []byte) (*healthStream, error) {
 	return nil, status.Error(codes.PermissionDenied, "unknown health assignment")
 }
 
+// Stream replacements share the assignment's writer.
+func (m *healthStream) AcquireWriter(ctx context.Context) error {
+	return m.writer.Acquire(ctx, 1)
+}
+
+func (m *healthStream) ReleaseWriter() { m.writer.Release(1) }
+
+// Receipt lookups take only state and see the last committed sequence.
+func (m *ModulePublisher) admitHealth(ctx context.Context, id []byte, query bool) (*healthStream, error) {
+	var stream *healthStream
+	var lookupErr error
+	err := m.admit(ctx, func(wait context.Context) error {
+		if err := m.state.Acquire(wait, 1); err != nil {
+			return err
+		}
+		stream, lookupErr = m.assignment(id)
+		if lookupErr != nil {
+			m.state.Release(1)
+			return nil
+		}
+		if query {
+			return nil
+		}
+		m.state.Release(1)
+		if err := stream.AcquireWriter(wait); err != nil {
+			return err
+		}
+		if err := m.state.Acquire(wait, 1); err != nil {
+			stream.ReleaseWriter()
+			return err
+		}
+		stream = m.health[stream.VS]
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return stream, lookupErr
+}
+
 func (m *ModulePublisher) healthSnapshot(generation *zone.Generation, stream *healthStream, activation []byte) (*pb.SnapshotPage, []pb.AcceptedRealState, uint64, error) {
 	view, record, err := m.virtualView(generation, stream.VS)
 	if err != nil {
@@ -239,42 +285,66 @@ func (m *ModulePublisher) OpenHealthStream(ctx context.Context, request *pb.Open
 	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
-	if err := m.acquire(ctx); err != nil {
-		return nil, err
-	}
-	defer m.mu.Release(1)
-	stream, err := m.assignment(request.GetAssignmentId())
+	stream, err := m.admitHealth(ctx, request.GetAssignmentId(), false)
 	if err != nil {
 		return nil, err
 	}
-	generation, err := m.pin(true)
-	if err != nil {
-		return nil, err
-	}
-	defer m.finishWrite(generation)
-	page, _, now, err := m.healthSnapshot(generation, stream, request.GetActivationId())
-	if err != nil {
-		return nil, err
-	}
+	defer stream.ReleaseWriter()
+	defer m.state.Release(1)
 	next := *stream
 	next.Stream, next.Activation = newIdentity(), bytes.Clone(request.GetActivationId())
-	next.Sequence, next.Opened, next.Deadline, next.Gap = 0, now, now+uint64(stream.Lease), false
-	next.Receipts = map[uint64]observationReceipt{}
-	next.Checks = maps.Clone(stream.Checks)
-	for key, check := range next.Checks {
-		next.Checks[key] = checkerState{Timeout: check.Timeout, Retries: check.Retries, MaxAge: check.MaxAge}
-	}
-	if _, err = m.publishHealth(ctx, generation, page, &next); err != nil {
+	next.Sequence, next.Gap = 0, false
+	_, err = m.publishHealth(ctx, &next, func() error {
+		next.Receipts = map[uint64]observationReceipt{}
+		next.Checks = maps.Clone(stream.Checks)
+		for key, check := range next.Checks {
+			next.Checks[key] = checkerState{Timeout: check.Timeout, Retries: check.Retries, MaxAge: check.MaxAge}
+		}
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
 	return &pb.OpenHealthStreamResponse{StreamId: bytes.Clone(next.Stream), ValidForMs: next.Lease}, nil
 }
 
-func (m *ModulePublisher) publishHealth(ctx context.Context, generation *zone.Generation, page *pb.SnapshotPage, next *healthStream) ([]byte, error) {
+func (m *ModulePublisher) publishHealth(ctx context.Context, next *healthStream, prepare func() error) ([]byte, error) {
+	// The stream is admitted. Wait for the previous switch without holding
+	// state, then build against the current generation, not a stale export.
+	m.state.Release(1)
+	err := func() error {
+		defer func() { _ = m.state.Acquire(context.Background(), 1) }()
+		if err := prepare(); err != nil {
+			return err
+		}
+		if err := m.writer.Acquire(ctx, 1); err != nil {
+			return status.FromContextError(err).Err()
+		}
+		return nil
+	}()
+	if err != nil {
+		return nil, err
+	}
+	defer m.writer.Release(1)
+	generation, err := m.pin(true)
+	if err != nil {
+		return nil, err
+	}
+	defer m.finishWrite(generation)
+	page, _, now, err := m.healthSnapshot(generation, next, next.Activation)
+	if err != nil {
+		return nil, err
+	}
+	if next.Sequence == 0 {
+		next.Opened = now
+	} else if now >= next.Deadline {
+		return nil, status.Error(codes.FailedPrecondition, "fresh observation stream required")
+	}
+	next.Deadline = now + uint64(next.Lease)
 	if generation.Gen.Gen == math.MaxUint64 {
 		return nil, status.Error(codes.ResourceExhausted, "generation exhausted")
 	}
-	_, err := m.publishRecord(ctx, generation, pb.Kind_KIND_VIRTUAL_SERVICE, next.VS, page.GetAccepted().GetIncarnation(), page.GetChunk(), nil, next, nil, nil)
+	_, err = m.publishRecord(ctx, generation, pb.Kind_KIND_VIRTUAL_SERVICE, next.VS, page.GetAccepted().GetIncarnation(), page.GetChunk(), nil, next, nil, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -292,29 +362,26 @@ func (m *ModulePublisher) submitHealth(ctx context.Context, input healthInput) (
 	if err := m.validateRequest(input); err != nil {
 		return nil, err
 	}
-	if err := m.acquire(ctx); err != nil {
-		return nil, err
-	}
-	defer m.mu.Release(1)
 	header := input.GetContext()
-	stream, err := m.assignment(header.GetAssignmentId())
+	_, query := input.(*pb.GetHealthOutcomeRequest)
+	stream, err := m.admitHealth(ctx, header.GetAssignmentId(), query)
 	if err != nil {
 		return nil, err
 	}
+	if !query {
+		defer stream.ReleaseWriter()
+	}
+	defer m.state.Release(1)
 	if !bytes.Equal(header.GetStreamId(), stream.Stream) || !bytes.Equal(header.GetActivationId(), stream.Activation) || string(header.GetConfigRevision()) != stream.Revision {
 		return nil, status.Error(codes.Aborted, "stale observation context")
 	}
-	_, query := input.(*pb.GetHealthOutcomeRequest)
-	generation, err := m.pin(!query)
+	generation, err := m.pinPublished(false)
 	if err != nil {
 		return nil, err
 	}
-	if query {
-		defer generation.Release()
-	} else {
-		defer m.finishWrite(generation)
-	}
 	page, states, now, err := m.healthSnapshot(generation, stream, header.GetActivationId())
+	incarnation := page.GetAccepted().GetIncarnation()
+	generation.Release()
 	if err != nil {
 		return nil, err
 	}
@@ -361,11 +428,10 @@ func (m *ModulePublisher) submitHealth(ctx context.Context, input healthInput) (
 		}
 	}
 	next := *stream
-	if err := next.Observe(checks, page.GetAccepted().GetIncarnation(), states, now); err != nil {
-		return nil, err
-	}
-	next.Sequence, next.Deadline = sequence, now+uint64(next.Lease)
-	publication, err := m.publishHealth(ctx, generation, page, &next)
+	next.Sequence = sequence
+	publication, err := m.publishHealth(ctx, &next, func() error {
+		return next.Observe(checks, incarnation, states, now)
+	})
 	if err != nil {
 		return nil, err
 	}

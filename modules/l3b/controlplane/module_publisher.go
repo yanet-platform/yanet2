@@ -46,7 +46,12 @@ type modulePermit struct {
 // ModulePublisher serializes L3B updates on one native attachment.
 type ModulePublisher struct {
 	pb.UnimplementedL3BServiceServer
-	mu             *semaphore.Weighted
+	// Publication takes writer then state. WLC releases state for status
+	// reads and health admission while workers switch generations.
+	writer         *semaphore.Weighted
+	state          *semaphore.Weighted
+	publishingView *virtualView
+	publishingWLC  *adaptiveState
 	admissionWait  time.Duration
 	policy         operationPolicy
 	owner          *agent.Agent
@@ -96,7 +101,7 @@ func newPublisher(owner *agent.Agent, health map[string]*healthStream, options [
 		cleanupPages: map[*layout.CpObject]*pb.VsStatusPage{},
 		selectors:    map[string]*wlc.Selector{}, adaptive: map[string]*adaptiveState{},
 		cursorKey: newIdentity(), cursorSigner: ed25519.NewKeyFromSeed(newIdentity()), sessionDefault: uint32(layout.L3sIndexSize),
-		mu: semaphore.NewWeighted(1), admissionWait: 100 * time.Millisecond, policy: defaults,
+		writer: semaphore.NewWeighted(1), state: semaphore.NewWeighted(1), admissionWait: 100 * time.Millisecond, policy: defaults,
 	}}
 }
 
@@ -120,9 +125,40 @@ func (m *ModulePublisher) validateRequest(request interface{ Validate() error })
 
 // Let an RPC survive a short maintenance pass without waiting indefinitely for a writer.
 func (m *ModulePublisher) acquire(ctx context.Context) error {
+	return m.admit(ctx, m.lock)
+}
+
+func (m *ModulePublisher) lock(ctx context.Context) error {
+	if err := m.writer.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	if err := m.state.Acquire(ctx, 1); err != nil {
+		m.writer.Release(1)
+		return err
+	}
+	return nil
+}
+
+func (m *ModulePublisher) tryAcquire() bool {
+	if !m.writer.TryAcquire(1) {
+		return false
+	}
+	if !m.state.TryAcquire(1) {
+		m.writer.Release(1)
+		return false
+	}
+	return true
+}
+
+func (m *ModulePublisher) release() {
+	m.state.Release(1)
+	m.writer.Release(1)
+}
+
+func (m *ModulePublisher) admit(ctx context.Context, lock func(context.Context) error) error {
 	wait, cancel := context.WithTimeout(ctx, m.admissionWait)
 	defer cancel()
-	if err := m.mu.Acquire(wait, 1); err != nil {
+	if err := lock(wait); err != nil {
 		if ctx.Err() != nil {
 			return status.FromContextError(ctx.Err()).Err()
 		}
@@ -349,7 +385,7 @@ func (m *ModulePublisher) PrepareCreate(ctx context.Context, request *pb.Prepare
 	if err := m.acquire(ctx); err != nil {
 		return nil, err
 	}
-	defer m.mu.Release(1)
+	defer m.release()
 	if request.ResolveIncarnation != nil {
 		return m.resolveCreation(kind, name, request.ResolveIncarnation)
 	}
@@ -394,7 +430,7 @@ func (m *ModulePublisher) CreateModuleConfig(ctx context.Context, request *pb.Cr
 	if err := m.acquire(ctx); err != nil {
 		return nil, err
 	}
-	defer m.mu.Release(1)
+	defer m.release()
 	generation, err := m.pin(true)
 	if err != nil {
 		return nil, err
@@ -635,7 +671,7 @@ func (m *ModulePublisher) UpdateModuleConfig(ctx context.Context, request *pb.Up
 	if err := m.acquire(ctx); err != nil {
 		return nil, err
 	}
-	defer m.mu.Release(1)
+	defer m.release()
 	generation, err := m.pin(true)
 	if err != nil {
 		return nil, err

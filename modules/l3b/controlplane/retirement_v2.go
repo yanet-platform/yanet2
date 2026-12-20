@@ -32,10 +32,10 @@ func (m *ModulePublisher) RetirementSettled() bool {
 // ReclaimSessions detaches expired backs in a single worker round. Pins on
 // earlier generations postpone the actual free until a later pass.
 func (m *ModulePublisher) ReclaimSessions(ctx context.Context) error {
-	if !m.mu.TryAcquire(1) {
+	if !m.tryAcquire() {
 		return status.Error(codes.Unavailable, "module publisher busy")
 	}
-	defer m.mu.Release(1)
+	defer m.release()
 	generation, err := m.pin(true)
 	if err != nil {
 		return err

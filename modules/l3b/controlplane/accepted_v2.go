@@ -151,7 +151,7 @@ func (m *ModulePublisher) listAccepted(ctx context.Context, kind pb.Kind, parent
 	if err := m.acquire(ctx); err != nil {
 		return nil, err
 	}
-	defer m.mu.Release(1)
+	defer m.release()
 	generation, err := m.pinCurrent()
 	if err != nil {
 		return nil, err
@@ -280,7 +280,7 @@ func (m *ModulePublisher) deleteAccepted(ctx context.Context, kind pb.Kind, name
 	if err := m.acquire(ctx); err != nil {
 		return err
 	}
-	defer m.mu.Release(1)
+	defer m.release()
 	generation, err := m.pin(true)
 	if err != nil {
 		return err
@@ -733,11 +733,11 @@ func (m *ModulePublisher) publishRecord(ctx context.Context, generation *zone.Ge
 		previous := m.selectors[name]
 		if attempt != nil {
 			// Health may supersede this sample while its private ring is built.
-			m.mu.Release(1)
+			m.release()
 		}
 		indexes, selector, buildErr = configureSelector(previous, service, identities, weights, storage)
 		if attempt != nil {
-			_ = m.mu.Acquire(context.Background(), 1)
+			_ = m.lock(context.Background())
 			if m.adaptive[name] != attempt.Prior() || m.selectors[name] != previous || attempt.Check() != nil {
 				return nil, errIncomplete
 			}
@@ -773,8 +773,22 @@ func (m *ModulePublisher) publishRecord(ctx context.Context, generation *zone.Ge
 	if view != nil {
 		view.Bind(record)
 	}
+	if selector != nil {
+		adaptive.Bind(selector, nextPublicationID(m.owner.Instance.Dp.InstanceIdx, generation.Gen), record)
+	}
 	objects = append(objects, &record.CpObject)
-	if err := cpconfig.UpdateObjects(m.owner.Instance, objects, options...); err != nil {
+	err = func() error {
+		if sample != nil {
+			m.publishingView, m.publishingWLC = view, adaptive
+			m.state.Release(1)
+			defer func() {
+				_ = m.state.Acquire(context.Background(), 1)
+				m.publishingView, m.publishingWLC = nil, nil
+			}()
+		}
+		return cpconfig.UpdateObjects(m.owner.Instance, objects, options...)
+	}()
+	if err != nil {
 		if kind == pb.Kind_KIND_SERVICE {
 			shmalloc.FreeArray(storage, data)
 		}
@@ -786,7 +800,6 @@ func (m *ModulePublisher) publishRecord(ctx context.Context, generation *zone.Ge
 	}
 	if selector != nil {
 		m.selectors[name] = selector
-		adaptive.Bind(selector, nextPublicationID(m.owner.Instance.Dp.InstanceIdx, generation.Gen), record)
 		m.adaptive[name] = adaptive
 	} else if kind == pb.Kind_KIND_VIRTUAL_SERVICE {
 		delete(m.selectors, name)
@@ -803,7 +816,7 @@ func (m *ModulePublisher) CreateService(ctx context.Context, request *pb.CreateS
 	if err := m.acquire(ctx); err != nil {
 		return nil, err
 	}
-	defer m.mu.Release(1)
+	defer m.release()
 	generation, err := m.pin(true)
 	if err != nil {
 		return nil, err
@@ -833,7 +846,7 @@ func (m *ModulePublisher) CreateVirtualService(ctx context.Context, request *pb.
 	if err := m.acquire(ctx); err != nil {
 		return nil, err
 	}
-	defer m.mu.Release(1)
+	defer m.release()
 	generation, err := m.pin(true)
 	if err != nil {
 		return nil, err
@@ -1077,7 +1090,7 @@ func (m *ModulePublisher) updateVirtual(ctx context.Context, name string, apply 
 	if err := m.acquire(ctx); err != nil {
 		return nil, err
 	}
-	defer m.mu.Release(1)
+	defer m.release()
 	generation, err := m.pin(true)
 	if err != nil {
 		return nil, err

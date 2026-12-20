@@ -282,10 +282,10 @@ func (m *ModulePublisher) GetVirtualServiceStatus(ctx context.Context, request *
 	if err != nil {
 		return nil, err
 	}
-	if err := m.acquire(ctx); err != nil {
+	if err := m.admit(ctx, func(wait context.Context) error { return m.state.Acquire(wait, 1) }); err != nil {
 		return nil, err
 	}
-	defer m.mu.Release(1)
+	defer m.state.Release(1)
 	// A current generation does not pin retired tables across takeover.
 	retained := request.Incarnation != nil && len(request.Cursor) == 0 && len(m.cleanupPages) != 0
 	generation, err := m.pinPublished(retained)
@@ -393,7 +393,12 @@ func (m *ModulePublisher) GetVirtualServiceStatus(ctx context.Context, request *
 	}
 	// Input expiry invalidates readiness before the published ring changes.
 	published := m.adaptive[name]
-	if !published.Matches(object, m.selectors[name]) {
+	if view == m.publishingView {
+		published = m.publishingWLC
+		if !published.MatchesRecord(object) {
+			published = nil
+		}
+	} else if !published.Matches(object, m.selectors[name]) {
 		published = nil
 	}
 	result := published

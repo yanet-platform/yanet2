@@ -81,6 +81,10 @@ func (m *ModulePublisher) virtualView(generation *zone.Generation, name string) 
 		return nil, nil, status.Error(codes.NotFound, name)
 	}
 	record := (*layout.L3bVirtualServiceObject)(unsafe.Pointer(object))
+	// Pinning chooses the projection on either side of the WLC commit.
+	if m.publishingView.MatchesRecord(record) {
+		view = m.publishingView
+	}
 	if !view.MatchesRecord(record) {
 		return nil, nil, status.Error(codes.Unavailable, "virtual service projection unavailable")
 	}

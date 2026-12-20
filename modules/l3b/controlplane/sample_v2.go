@@ -35,7 +35,11 @@ type adaptiveState struct {
 
 // UpdateRing advances a non-wrapping sequence even for an equal replacement.
 func (m *adaptiveState) Matches(record *layout.L3bVirtualServiceObject, selector *wlc.Selector) bool {
-	if m == nil || m.record != record || selector == nil || m.selector != selector {
+	return m.MatchesRecord(record) && m.selector == selector
+}
+
+func (m *adaptiveState) MatchesRecord(record *layout.L3bVirtualServiceObject) bool {
+	if m == nil || m.record != record || m.selector == nil {
 		return false
 	}
 	ring := &record.VirtualService.RealRing
@@ -278,10 +282,10 @@ func (m *sampleContext) CollectSample(ctx context.Context, ticket uint64) ([]big
 // RecomputeWLC samples only active WLC services. External rounds must run
 // concurrently with this call, including on workers without input packets.
 func (m *ModulePublisher) RecomputeWLC(ctx context.Context) error {
-	if !m.mu.TryAcquire(1) {
+	if !m.tryAcquire() {
 		return errIncomplete
 	}
-	defer m.mu.Release(1)
+	defer m.release()
 	generation, err := m.pinCurrent()
 	if err != nil {
 		return err
@@ -352,10 +356,10 @@ func (m *ModulePublisher) recompute(ctx context.Context, name string) error {
 	}
 	// Sampling excludes other issuers until the result is adjudicated.
 	ticket := (m.serial + 1) << 2
-	m.mu.Release(1)
+	m.release()
 	counts, sampleErr := attempt.CollectSample(ctx, ticket)
 	// Restore exclusion before releasing the pinned generation and retired objects.
-	_ = m.mu.Acquire(context.Background(), 1)
+	_ = m.lock(context.Background())
 	// A busy preflight issues nothing. Even a partial dispatch consumes a serial.
 	busy := errors.Is(sampleErr, errSampleBusy)
 	if !busy {
@@ -399,16 +403,20 @@ func (m *ModulePublisher) recompute(ctx context.Context, name string) error {
 		return err
 	}
 	next, unchanged := prior.ValidSample(result, attempt.Cohort())
-	prior.BeginActivation()
 	if unchanged {
-		return m.confirm(ctx, attempt, name, next)
+		err = m.confirm(ctx, attempt, name, next)
+	} else {
+		err = publish(next)
 	}
-	return publish(next)
+	if err != nil && m.adaptive[name] == prior {
+		prior.ActivationFailed()
+	}
+	return err
 }
 
 func (m *adaptiveState) Record() *layout.L3bVirtualServiceObject { return m.record }
 
-func (m *adaptiveState) RingCurrent() bool { return m.Matches(m.record, m.selector) }
+func (m *adaptiveState) RingCurrent() bool { return m.MatchesRecord(m.record) }
 
 func (m *adaptiveState) HasInput(input [32]byte) bool { return m.input == input }
 
@@ -446,7 +454,7 @@ func (m adaptiveState) InvalidSample() (*adaptiveState, bool) {
 	return &m, fallback
 }
 
-func (m *adaptiveState) BeginActivation() { m.invalid, m.activationFailed = 0, true }
+func (m *adaptiveState) ActivationFailed() { m.invalid, m.activationFailed = 0, true }
 
 func (m *adaptiveState) FallbackFailed() { m.invalid, m.activationFailed = 3, true }
 
