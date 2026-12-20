@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
@@ -58,7 +59,19 @@ func checkWLCTables(t *testing.T, workers int, neighbor pb.Scheduler) {
 			Checks: []l3b.HealthCheck{{Address: "192.0.2.1", ID: "probe", Retries: new(uint8(0)), MaxAgeMs: 30000}},
 		})
 	}
-	publisher, err := l3b.NewHealthPublisher(owner, assignments, delivery)
+	var reject func() error
+	check := cpconfig.WithGenerationCheck(func(_, _ *layout.CpConfigGen) error {
+		if reject != nil {
+			return reject()
+		}
+		return nil
+	})
+	var observe func()
+	publisher, err := l3b.NewHealthPublisher(owner, assignments, check, cpconfig.WithDelivery(dataplane.BeforeSwitch(func(*layout.DpConfig, *layout.CpConfigGen) {
+		if observe != nil {
+			observe()
+		}
+	})))
 	require.NoError(t, err)
 	permit := func(kind pb.Kind, name string) []byte {
 		t.Helper()
@@ -70,6 +83,7 @@ func checkWLCTables(t *testing.T, workers int, neighbor pb.Scheduler) {
 	require.NoError(t, err)
 
 	var bindings []*pb.ObjectRef
+	var first, heartbeat *pb.HealthContext
 	for idx, name := range names {
 		scheduler := neighbor
 		if idx == 0 {
@@ -101,10 +115,16 @@ func checkWLCTables(t *testing.T, workers int, neighbor pb.Scheduler) {
 		open := &pb.OpenHealthStreamRequest{AssignmentId: []byte(name), ActivationId: initial.Page.VsState.HealthActivationId}
 		stream, err := publisher.OpenHealthStream(ctx, open)
 		require.NoError(t, err)
+		header := &pb.HealthContext{AssignmentId: open.AssignmentId, ActivationId: open.ActivationId, StreamId: stream.StreamId, Seq: 1, ConfigRevision: []byte("revision")}
+		if name == "neighbor" {
+			first = header
+			heartbeat = proto.CloneOf(header)
+			heartbeat.Seq++
+		}
 		now, err := objectshm.MonotonicMillis()
 		require.NoError(t, err)
 		_, err = publisher.SubmitHealthView(ctx, &pb.SubmitHealthViewRequest{
-			Context: &pb.HealthContext{AssignmentId: open.AssignmentId, ActivationId: open.ActivationId, StreamId: stream.StreamId, Seq: 1, ConfigRevision: []byte("revision")},
+			Context: header,
 			Checks:  []*pb.CheckerEvidence{{Vs: ref, Real: real, CheckerId: []byte("probe"), ProbeId: []byte("first"), Success: new(true), ProbeStartedMs: now, ProbeCompletedMs: now}},
 		})
 		require.NoError(t, err)
@@ -154,7 +174,117 @@ func checkWLCTables(t *testing.T, workers int, neighbor pb.Scheduler) {
 		}
 	}
 	// Establish adaptive weights before testing an equal-weight confirmation.
+	var pending *pb.VsStatusPage
+	request := &pb.GetVirtualServiceStatusRequest{Name: "target"}
+	beforeSample, err := publisher.GetVirtualServiceStatus(ctx, request)
+	require.NoError(t, err)
+	require.Len(t, beforeSample.Page.Reals, 1)
+	var beforeNeighbor, firstNeighbor *pb.VsStatusPage
+	neighborRequest := &pb.GetVirtualServiceStatusRequest{Name: "neighbor"}
+	if neighbor == pb.Scheduler_SCHEDULER_WLC {
+		response, err := publisher.GetVirtualServiceStatus(ctx, neighborRequest)
+		require.NoError(t, err)
+		beforeNeighbor = response.Page
+	}
+	if neighbor != pb.Scheduler_SCHEDULER_WLC {
+		reject = func() error {
+			current, err := publisher.GetVirtualServiceStatus(ctx, request)
+			if assert.NoError(t, err) {
+				assert.Equal(t, beforeSample.Page.VsState.Publication, current.Page.VsState.Publication)
+				assert.False(t, current.Page.VsState.Wlc.GetApplicable())
+				if assert.Len(t, current.Page.Reals, 1) {
+					assert.Equal(t, beforeSample.Page.Reals[0].SelectorWeight, current.Page.Reals[0].SelectorWeight)
+				}
+			}
+			_, err = publisher.PrepareCreate(ctx, &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_SERVICE.Enum(), Name: "blocked"})
+			assert.Equal(t, codes.Unavailable, status.Code(err))
+			return status.Error(codes.Aborted, "reject sample")
+		}
+		require.ErrorContains(t, sample(), "reject sample")
+		reject = nil
+		current, err := publisher.GetVirtualServiceStatus(ctx, request)
+		require.NoError(t, err)
+		require.Equal(t, beforeSample.Page.VsState.Publication, current.Page.VsState.Publication)
+	}
+	observe = func() {
+		module, err := publisher.GetModuleConfigStatus(ctx, &pb.GetModuleConfigStatusRequest{Name: "test"})
+		assert.NoError(t, err)
+		assert.Equal(t, pb.Adoption_ADOPTION_PENDING, module.GetPage().GetAdoption())
+		if beforeNeighbor != nil {
+			response, err := publisher.GetVirtualServiceStatus(ctx, neighborRequest)
+			if assert.NoError(t, err) && assert.Len(t, response.Page.Reals, 1) {
+				page := response.Page
+				assert.Equal(t, module.GetPage().GetTargetPublication(), page.VsState.Publication)
+				if firstNeighbor == nil {
+					firstNeighbor = page
+					assert.True(t, page.VsState.Wlc.GetApplicable())
+					assert.Equal(t, page.VsState.Publication, page.VsState.Wlc.ResultPublication)
+				} else {
+					assert.NotEqual(t, firstNeighbor.VsState.Publication, page.VsState.Publication)
+					assert.True(t, proto.Equal(firstNeighbor.VsState.Wlc, page.VsState.Wlc))
+					assert.Equal(t, firstNeighbor.Reals[0].SelectorWeight, page.Reals[0].SelectorWeight)
+				}
+			}
+		}
+		current, err := publisher.GetVirtualServiceStatus(ctx, request)
+		if assert.NoError(t, err) {
+			assert.Equal(t, module.GetPage().GetTargetPublication(), current.Page.VsState.Publication)
+			if current.Page.VsState.Wlc.GetApplicable() {
+				assert.Nil(t, pending)
+				pending = current.Page
+			} else {
+				assert.Equal(t, beforeSample.Page.VsState.Wlc.ResultPublication, current.Page.VsState.Wlc.ResultPublication)
+			}
+		}
+	}
 	require.NoError(t, sample())
+	observe = nil
+	require.NotNil(t, pending)
+	require.Equal(t, pb.Adoption_ADOPTION_PENDING, pending.VsState.Wlc.Adoption)
+	require.Equal(t, pending.VsState.Publication, pending.VsState.Wlc.ResultPublication)
+	require.True(t, pending.VsState.Wlc.GetApplicable())
+	require.Len(t, pending.Reals, 1)
+	require.Positive(t, pending.Reals[0].GetSelectorWeight())
+	adopted, err := publisher.GetVirtualServiceStatus(ctx, request)
+	require.NoError(t, err)
+	require.Equal(t, pb.Adoption_ADOPTION_ADOPTED, adopted.Page.VsState.Wlc.Adoption)
+	require.Equal(t, pending.VsState.Publication, adopted.Page.VsState.Publication)
+	require.NotEmpty(t, pending.VsState.Wlc.SampleId)
+	require.NotEmpty(t, pending.VsState.Wlc.InputPublication)
+	require.Equal(t, beforeSample.Page.VsState.Wlc.InputPublication, pending.VsState.Wlc.InputPublication)
+	if beforeNeighbor != nil {
+		require.NotNil(t, firstNeighbor)
+		require.NotEqual(t, firstNeighbor.VsState.Publication, pending.VsState.Publication)
+		require.NotEmpty(t, firstNeighbor.VsState.Wlc.InputPublication)
+		require.Equal(t, beforeNeighbor.VsState.Wlc.InputPublication, firstNeighbor.VsState.Wlc.InputPublication)
+		service, err := publisher.GetServiceStatus(ctx, &pb.GetServiceStatusRequest{Name: "parent"})
+		require.NoError(t, err)
+		require.NotEmpty(t, service.Page.Cohort)
+		require.Equal(t, service.Page.Cohort, firstNeighbor.VsState.Wlc.Cohort)
+		require.Equal(t, service.Page.Cohort, pending.VsState.Wlc.Cohort)
+	}
+	require.Equal(t, pending.VsState.Wlc.Cohort, adopted.Page.VsState.Wlc.Cohort)
+	require.Equal(t, pending.VsState.Wlc.SampleId, adopted.Page.VsState.Wlc.SampleId)
+	require.Len(t, adopted.Page.Reals, 1)
+	require.Equal(t, pending.Reals[0].SelectorWeight, adopted.Page.Reals[0].SelectorWeight)
+	checkReady := func(page *pb.VsStatusPage, ready bool) {
+		t.Helper()
+		groups := map[pb.ReadinessScope]*bool{}
+		for _, group := range page.VsState.Readiness {
+			require.Equal(t, pb.Availability_AVAILABILITY_AVAILABLE, group.Availability)
+			require.Equal(t, page.VsState.Publication, group.Provenance)
+			require.NotContains(t, groups, group.Scope)
+			groups[group.Scope] = group.Ready
+		}
+		require.Len(t, groups, 5)
+		require.Equal(t, new(true), groups[pb.ReadinessScope_READINESS_SCOPE_SELECTION])
+		require.Equal(t, new(true), groups[pb.ReadinessScope_READINESS_SCOPE_SESSION])
+		require.Equal(t, &ready, groups[pb.ReadinessScope_READINESS_SCOPE_PUBLICATION])
+		require.Equal(t, &ready, groups[pb.ReadinessScope_READINESS_SCOPE_WLC])
+		require.Equal(t, &ready, groups[pb.ReadinessScope_READINESS_SCOPE_SERVING])
+	}
+	checkReady(pending, false)
+	checkReady(adopted.Page, true)
 	generation, err := instance.Pin()
 	require.NoError(t, err)
 	defer generation.Release()
@@ -292,4 +422,43 @@ func checkWLCTables(t *testing.T, workers int, neighbor pb.Scheduler) {
 	require.Greater(t, atomic.LoadUint64(&slot.Ticket), before)
 	require.EqualValues(t, 1, slot.Valid)
 	require.Equal(t, 1, seen())
+
+	// Hold the switch past the admission budget of the other service.
+	_, err = publisher.UpdateRealServerState(ctx, &pb.UpdateRealServerStateRequest{
+		Name: names[0], ExpectedToken: adopted.Page.AcceptedToken,
+		Targets: []*pb.SetState{{Real: adopted.Page.Reals[0].Real, Enabled: new(false)}},
+	})
+	require.NoError(t, err)
+	wait, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	finished := make(chan struct{})
+	var response *pb.HeartbeatHealthResponse
+	var heartbeatErr error
+	observe = func() {
+		observe = nil
+		go func() {
+			defer close(finished)
+			response, heartbeatErr = publisher.HeartbeatHealth(wait, &pb.HeartbeatHealthRequest{Context: heartbeat})
+		}()
+		select {
+		case <-finished:
+			t.Errorf("neighbor heartbeat returned before worker switch: %v", heartbeatErr)
+		case <-time.After(200 * time.Millisecond):
+		}
+		_, err := publisher.GetHealthOutcome(wait, &pb.GetHealthOutcomeRequest{Context: first})
+		assert.NoError(t, err)
+		_, err = publisher.GetHealthOutcome(wait, &pb.GetHealthOutcomeRequest{Context: heartbeat})
+		assert.Equal(t, codes.Unavailable, status.Code(err))
+	}
+	require.NoError(t, sample())
+	select {
+	case <-finished:
+		require.NoError(t, heartbeatErr)
+	case <-wait.Done():
+		t.Fatal(wait.Err())
+	}
+	receipt, err := publisher.GetHealthOutcome(ctx, &pb.GetHealthOutcomeRequest{Context: heartbeat})
+	require.NoError(t, err)
+	require.NotEmpty(t, response.Outcome.TargetPublication)
+	require.Equal(t, response.Outcome.TargetPublication, receipt.Outcome.TargetPublication)
 }
