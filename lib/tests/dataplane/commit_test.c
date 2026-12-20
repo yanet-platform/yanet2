@@ -776,7 +776,6 @@ commit_test_vmap_reap_order(bool worker0_first) {
 	memset(desc, 0, sizeof(*desc));
 	SET_OFFSET_OF(&desc->extents, extents);
 	desc->extent_count = 2;
-	desc->total_bytes = 2 * page;
 	desc->elem_len = 2 * page;
 
 	struct cp_config_gen gen1;
@@ -810,8 +809,9 @@ commit_test_vmap_reap_order(bool worker0_first) {
 
 	dp_config_prepare_gen(cfg, &gen1);
 	void *resolved = NULL;
+	uint64_t resolved_bytes = 0;
 	TEST_ASSERT_EQUAL(
-		dp_vmap_resolve(cfg, desc, &resolved),
+		dp_vmap_resolve(cfg, desc, &resolved, &resolved_bytes),
 		0,
 		"dp_vmap_resolve failed"
 	);
@@ -895,8 +895,12 @@ commit_test_resolve_joined(
 	struct dp_config *dp_config, struct cp_module *cp_module
 ) {
 	void *resolved = NULL;
+	uint64_t resolved_bytes = 0;
 	commit_test_joined_rc = dp_vmap_resolve(
-		dp_config, ADDR_OF(&cp_module->entity.vmaps), &resolved
+		dp_config,
+		ADDR_OF(&cp_module->entity.vmaps),
+		&resolved,
+		&resolved_bytes
 	);
 	commit_test_joined_view = resolved;
 }
@@ -955,7 +959,6 @@ test_vmap_descriptor_joins_new_entity(void) {
 	memset(desc, 0, sizeof(*desc));
 	SET_OFFSET_OF(&desc->extents, extents);
 	desc->extent_count = 2;
-	desc->total_bytes = 2 * page;
 	desc->elem_len = 2 * page;
 
 	struct cp_config_gen gen1;
@@ -973,8 +976,9 @@ test_vmap_descriptor_joins_new_entity(void) {
 
 	dp_config_prepare_gen(cfg, &gen1);
 	void *resolved = NULL;
+	uint64_t resolved_bytes = 0;
 	TEST_ASSERT_EQUAL(
-		dp_vmap_resolve(cfg, desc, &resolved),
+		dp_vmap_resolve(cfg, desc, &resolved, &resolved_bytes),
 		0,
 		"old view resolve failed"
 	);
@@ -1012,7 +1016,7 @@ test_vmap_descriptor_joins_new_entity(void) {
 	TEST_ASSERT_EQUAL(stats.munmap_calls, 0, "reap has not run yet");
 
 	TEST_ASSERT_EQUAL(
-		dp_vmap_resolve(cfg, desc, &resolved),
+		dp_vmap_resolve(cfg, desc, &resolved, &resolved_bytes),
 		0,
 		"new view resolve failed"
 	);
@@ -1089,7 +1093,6 @@ test_vmap_mmap_failure_refuses_with_errno(void) {
 	memset(desc, 0, sizeof(*desc));
 	SET_OFFSET_OF(&desc->extents, extents);
 	desc->extent_count = 2;
-	desc->total_bytes = 2 * page;
 	desc->elem_len = 2 * page;
 
 	struct cp_config_gen gen1;

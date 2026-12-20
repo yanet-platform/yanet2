@@ -20,10 +20,13 @@
 #include "lib/controlplane/config/zone.h"
 #include "lib/dataplane/config/zone.h"
 
-// Contiguous virtual base of one mounted multi-extent descriptor.
+// Contiguous virtual view of one mounted multi-extent descriptor.
+//
+// The view spans the sum of the descriptor's extents.
 struct dp_vmap_binding {
 	const struct shm_vmap_desc *desc;
 	void *vbase;
+	uint64_t bytes;
 };
 
 // Which generations an entry's mount serves.
@@ -279,8 +282,8 @@ dp_vmap_check_extent(
 // guard gaps.
 //
 // The linked extents must sum to the entity's extent count exactly, which
-// also bounds the walk. Returns 0, or the negative errno refusing the
-// generation.
+// also bounds the walk. Their bytes, summed without overflow, size the
+// reservation. Returns 0, or the negative errno refusing the generation.
 static int
 dp_vmap_measure(
 	const struct dp_vmap_pass *pass,
@@ -309,26 +312,17 @@ dp_vmap_measure(
 		    )) {
 			return dp_vmap_refuse(pass, info, EINVAL);
 		}
-		if (desc->total_bytes >
-		    SIZE_MAX - zone->page_size - reservation) {
-			return dp_vmap_refuse(pass, info, EINVAL);
-		}
-		uint64_t bytes = 0;
 		for (uint64_t idx = 0; idx < desc->extent_count; ++idx) {
 			int rc =
 				dp_vmap_check_extent(pass, info, &extents[idx]);
 			if (rc != 0) {
 				return rc;
 			}
-			if (extents[idx].bytes > desc->total_bytes - bytes) {
+			if (extents[idx].bytes > SIZE_MAX - reservation) {
 				return dp_vmap_refuse(pass, info, EINVAL);
 			}
-			bytes += extents[idx].bytes;
+			reservation += (size_t)extents[idx].bytes;
 		}
-		if (bytes != desc->total_bytes) {
-			return dp_vmap_refuse(pass, info, EINVAL);
-		}
-		reservation += (size_t)bytes;
 		extent_count += desc->extent_count;
 		*desc_count += 1;
 	}
@@ -412,8 +406,9 @@ dp_vmap_mount(
 	for (const struct shm_vmap_desc *desc = ADDR_OF(&info->entity->vmaps);
 	     desc != NULL;
 	     desc = ADDR_OF(&desc->next), ++desc_idx) {
-		entry->bindings[desc_idx].desc = desc;
-		entry->bindings[desc_idx].vbase = (void *)cursor;
+		struct dp_vmap_binding *binding = &entry->bindings[desc_idx];
+		binding->desc = desc;
+		binding->vbase = (void *)cursor;
 		const struct shm_vmap_extent *extents = ADDR_OF(&desc->extents);
 		for (uint64_t idx = 0; idx < desc->extent_count;) {
 			size_t run_bytes = 0;
@@ -441,6 +436,7 @@ dp_vmap_mount(
 			cursor += run_bytes;
 			mmap_calls += 1;
 		}
+		binding->bytes = cursor - (uintptr_t)binding->vbase;
 	}
 	// Keeps this second view of the extents out of core dumps. A failure
 	// costs only dump size.
@@ -664,9 +660,11 @@ int
 dp_vmap_resolve(
 	struct dp_config *dp_config,
 	const struct shm_vmap_desc *desc,
-	void **base
+	void **base,
+	uint64_t *bytes
 ) {
 	*base = NULL;
+	*bytes = 0;
 	if (desc == NULL || desc->elem_len == 0) {
 		return 0;
 	}
@@ -676,33 +674,35 @@ dp_vmap_resolve(
 			return -EINVAL;
 		}
 		*base = ADDR_OF(&extents[0].block);
+		*bytes = extents[0].bytes;
 		return 0;
 	}
 
 	// Only an entity the generation carries binds the descriptor: one the
 	// generation drops may have handed it over or freed it for reuse.
-	void *vbase = NULL;
+	struct dp_vmap_binding found = {0};
 	pthread_mutex_lock(&vmap_lock);
 	struct dp_vmap_zone *zone = dp_vmap_find_zone(dp_config);
 	for (struct dp_vmap_entity *entry = zone ? zone->entities : NULL;
-	     entry != NULL && vbase == NULL;
+	     entry != NULL && found.vbase == NULL;
 	     entry = entry->next) {
 		const bool serves = entry->state == DP_VMAP_ENTITY_CURRENT ||
 				    entry->state == DP_VMAP_ENTITY_NEW;
 		for (uint64_t idx = 0; serves && idx < entry->desc_count;
 		     ++idx) {
 			if (entry->bindings[idx].desc == desc) {
-				vbase = entry->bindings[idx].vbase;
+				found = entry->bindings[idx];
 				break;
 			}
 		}
 	}
 	pthread_mutex_unlock(&vmap_lock);
 
-	if (vbase == NULL) {
+	if (found.vbase == NULL) {
 		return -EINVAL;
 	}
-	*base = vbase;
+	*base = found.vbase;
+	*bytes = found.bytes;
 	return 0;
 }
 

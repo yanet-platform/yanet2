@@ -92,20 +92,25 @@ dp_vmap_accept_gen(
 	struct dp_config *dp_config, struct cp_config_gen *config_gen
 );
 
-// Resolve a shared-memory virtual slice descriptor to a contiguous pointer in
-// the dataplane address space.
+// Resolve a shared-memory virtual slice descriptor to a contiguous view in
+// the dataplane address space and the bytes the view spans.
 //
-// Stores NULL for a NULL or empty descriptor, the linear shared-memory
-// address for a single-extent descriptor, and the pre-mounted contiguous
-// virtual base for a multi-extent descriptor, which binds to an entity the
-// synced generation carries. Returns 0, or -EINVAL with NULL stored for a
-// single-extent descriptor without extents or a multi-extent descriptor no
-// carried entity binds. A commit handler refuses the generation with it.
+// Stores NULL and 0 for a NULL or empty descriptor, the linear shared-memory
+// address and its extent's bytes for a single-extent descriptor, and the
+// pre-mounted contiguous virtual base and the sum of its extents for a
+// multi-extent descriptor, which binds to an entity the synced generation
+// carries. A reader bounds the elements it reads by those bytes. The mount
+// checked every extent of a multi-extent view against the storage, while a
+// single extent's address and bytes are taken as written. Returns 0,
+// or -EINVAL with NULL and 0 stored for a single-extent descriptor without
+// extents or a multi-extent descriptor no carried entity binds. A commit
+// handler refuses the generation with it.
 int
 dp_vmap_resolve(
 	struct dp_config *dp_config,
 	const struct shm_vmap_desc *desc,
-	void **base
+	void **base,
+	uint64_t *bytes
 );
 
 // Release retired virtual reservations once every worker has moved past their

@@ -93,7 +93,7 @@ func BuildZeroedVSlice[T any](
 	}
 	if !splittable || singleBlockFits(rawBytes, pageSize) {
 		if block := shmalloc.ContextAlloc(ctx, uintptr(rawBytes)); block != nil {
-			return fillVSlice(ctx, field, []extentBlock{{block, rawBytes}}, rawBytes, elemLen)
+			return fillVSlice(ctx, field, []extentBlock{{block, rawBytes}}, elemLen)
 		}
 		if !splittable || rawBytes <= pageSize {
 			return shmalloc.ErrNoMemory
@@ -142,7 +142,6 @@ func fillVSlice[T any](
 	ctx *layout.MemoryContext,
 	field *shm.VSlice[T],
 	blocks []extentBlock,
-	totalBytes uint64,
 	elemLen uint64,
 ) error {
 	extents, ok := shmalloc.AllocArray[shm.VMapExtent](ctx, uint64(len(blocks)))
@@ -157,7 +156,6 @@ func fillVSlice[T any](
 	}
 	field.Extents.Set(&extents[0])
 	field.ExtentCount = uint64(len(blocks))
-	field.TotalBytes = totalBytes
 	field.ElemLen = elemLen
 	return nil
 }
@@ -224,7 +222,7 @@ func buildSplitVSlice[T any](
 	slices.SortFunc(blocks, func(a, b extentBlock) int {
 		return cmp.Compare(uintptr(a.Pointer), uintptr(b.Pointer))
 	})
-	if err := fillVSlice(ctx, field, blocks, needBytes, elemLen); err != nil {
+	if err := fillVSlice(ctx, field, blocks, elemLen); err != nil {
 		return err
 	}
 
@@ -380,14 +378,8 @@ func MapVSlice[T any](instance *zone.Instance, field *shm.VSlice[T]) (*MappedVSl
 		)
 	}
 	needBytes := field.ElemLen * elementSize
-	if needBytes > field.TotalBytes || field.ExtentCount == 0 || field.Extents.IsNil() {
-		return nil, fmt.Errorf(
-			"%w: descriptor of %d extents and %d bytes holds no %d-byte slice",
-			ErrInvalidArgument,
-			field.ExtentCount,
-			field.TotalBytes,
-			needBytes,
-		)
+	if field.ExtentCount == 0 || field.Extents.IsNil() {
+		return nil, fmt.Errorf("%w: descriptor without extents holds no %d-byte slice", ErrInvalidArgument, needBytes)
 	}
 
 	if field.ExtentCount == 1 {

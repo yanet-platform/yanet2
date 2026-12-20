@@ -27,7 +27,7 @@ const (
 	// vmapProbeWorkers matches VMAP_PROBE_WORKERS in vmap_probe.h.
 	vmapProbeWorkers = 2
 	// vmapProbeObjectSize is the size vmap_probe.h asserts for its object.
-	vmapProbeObjectSize = 1296
+	vmapProbeObjectSize = 1280
 )
 
 // vmapProbeStats mirrors C struct dp_vmap_stats (80 bytes).
@@ -64,6 +64,8 @@ type vmapProbeObject struct {
 	SecondaryVbase       uint64
 	SingleVbase          uint64
 	SingleExpectedLinear uint64
+	PrimaryBytes         uint64
+	SingleBytes          uint64
 	EmptyWasNull         uint64
 	PrimaryMismatches    uint64
 	SecondaryMismatches  uint64
@@ -174,11 +176,21 @@ func buildVSliceForProbe(
 // linear shared-memory extents without remapping.
 func readLinearVSlice(field *shm.VSlice[byte]) []byte {
 	extents := unsafe.Slice(field.Extents.Get(), field.ExtentCount)
-	out := make([]byte, 0, field.TotalBytes)
+	out := make([]byte, 0, vsliceBytes(field))
 	for idx := range extents {
 		out = append(out, unsafe.Slice(extents[idx].Block.Get(), extents[idx].Bytes)...)
 	}
 	return out
+}
+
+// vsliceBytes sums the bytes of a descriptor's extents.
+func vsliceBytes(field *shm.VSlice[byte]) uint64 {
+	extents := unsafe.Slice(field.Extents.Get(), field.ExtentCount)
+	var total uint64
+	for idx := range extents {
+		total += extents[idx].Bytes
+	}
+	return total
 }
 
 // extentRuns counts the runs of a descriptor's extents that follow each other
@@ -204,8 +216,9 @@ func extentRuns(field *shm.VSlice[byte]) uint64 {
 // single-extent and empty slices resolve to linear memory and NULL without
 // any mapping.
 //
-// The fresh pool leaves some extents adjacent in the backing file, and each
-// such run maps with one call.
+// Each resolved view reports the bytes of its extents. The fresh pool leaves
+// some extents adjacent in the backing file, and each such run maps with one
+// call.
 func Test_Vmap_ObjectRoundTrip(t *testing.T) {
 	dataplane, owner := newVmapDataplane(t)
 	instance := dataplane.Instance()
@@ -244,18 +257,23 @@ func Test_Vmap_ObjectRoundTrip(t *testing.T) {
 	require.NotZero(t, obj.PrimaryVbase[0])
 	require.Equal(t, obj.PrimaryVbase[0], obj.PrimaryVbase[1], "every worker resolves the one mount")
 
+	primaryBytes := vsliceBytes(&obj.Primary)
+	secondaryBytes := vsliceBytes(&obj.Secondary)
+	require.Equal(t, primaryBytes, obj.PrimaryBytes, "the mounted view spans the extents")
+	require.Equal(t, obj.Single.Extents.Get().Bytes, obj.SingleBytes, "the linear view spans the one extent")
+
 	// Both multi-extent descriptors share one reservation with no guard gap.
 	primaryVbase := obj.PrimaryVbase[0]
-	packedAdjacent := obj.SecondaryVbase+obj.Secondary.TotalBytes == primaryVbase ||
-		primaryVbase+obj.Primary.TotalBytes == obj.SecondaryVbase
+	packedAdjacent := obj.SecondaryVbase+secondaryBytes == primaryVbase ||
+		primaryVbase+primaryBytes == obj.SecondaryVbase
 	require.True(
 		t,
 		packedAdjacent,
 		"descriptors must pack tightly in one reservation (primary=%#x+%d, secondary=%#x+%d)",
 		primaryVbase,
-		obj.Primary.TotalBytes,
+		primaryBytes,
 		obj.SecondaryVbase,
-		obj.Secondary.TotalBytes,
+		secondaryBytes,
 	)
 
 	// The dataplane's write-back is visible in linear shared memory across
@@ -277,7 +295,7 @@ func Test_Vmap_ObjectRoundTrip(t *testing.T) {
 	require.Zero(t, stats.RetiredEntities)
 	require.EqualValues(t, 2, stats.ActiveDescriptors)
 	require.Equal(t, entity.VmapExtentCount, stats.ActiveExtents)
-	require.Equal(t, obj.Primary.TotalBytes+obj.Secondary.TotalBytes, stats.ActiveBytes)
+	require.Equal(t, primaryBytes+secondaryBytes, stats.ActiveBytes)
 	require.EqualValues(t, 1, stats.MountCount)
 	require.Equal(t, 1+runs, stats.MmapCalls)
 	require.Zero(t, stats.MunmapCalls)

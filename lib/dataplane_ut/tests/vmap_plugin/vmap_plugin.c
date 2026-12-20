@@ -1,9 +1,10 @@
 // Dataplane fixture plugin exercising dp_vmap across the plugin boundary.
 //
 // Exports an object type named vmap_probe so nativetest can verify
-// multi-extent mounting, straddling reads and writes, tight packing, one
-// mount shared by all workers, self-relative pointers within a slice, reload
-// cache hits, batched retirement, and recycled-address remounts.
+// multi-extent mounting, straddling reads and writes, tight packing, the
+// bytes each view spans, one mount shared by all workers, self-relative
+// pointers within a slice, reload cache hits, batched retirement, and
+// recycled-address remounts.
 
 #include <errno.h>
 #include <stdint.h>
@@ -72,6 +73,29 @@ vmap_probe_follow_pointer(uint8_t *view, uint64_t view_bytes, uint64_t *value) {
 	return 0;
 }
 
+// Resolves a descriptor of elements of the given size and stores the bytes
+// its view spans.
+//
+// Returns the resolve's refusal, or -EINVAL when the elements overrun the
+// view.
+static int
+vmap_probe_resolve(
+	struct dp_config *dp_config,
+	const struct shm_vmap_desc *desc,
+	uint64_t elem_size,
+	void **base,
+	uint64_t *bytes
+) {
+	int rc = dp_vmap_resolve(dp_config, desc, base, bytes);
+	if (rc != 0) {
+		return rc;
+	}
+	if (elem_size != 0 && desc->elem_len > *bytes / elem_size) {
+		return -EINVAL;
+	}
+	return 0;
+}
+
 static int
 vmap_probe_object_commit_ectx(
 	struct object_ectx *object_ectx, struct cp_object *cp_object
@@ -79,22 +103,47 @@ vmap_probe_object_commit_ectx(
 	struct vmap_probe_object *obj = (struct vmap_probe_object *)cp_object;
 	struct agent *agent = ADDR_OF(&cp_object->entity.agent);
 	struct dp_config *dp_config = ADDR_OF(&agent->dp_config);
+	const uint64_t elem_size = obj->elem_size;
 
-	// A descriptor the sync left unbound refuses before anything is
-	// written.
+	// A descriptor the sync left unbound, or whose elements overrun its
+	// view, refuses before anything is written.
 	void *primary = NULL;
 	void *secondary = NULL;
 	void *single = NULL;
 	void *empty_desc = NULL;
-	int rc = dp_vmap_resolve(dp_config, &obj->primary, &primary);
+	uint64_t primary_bytes = 0;
+	uint64_t secondary_bytes = 0;
+	uint64_t single_bytes = 0;
+	uint64_t empty_bytes = 0;
+	int rc = vmap_probe_resolve(
+		dp_config, &obj->primary, elem_size, &primary, &primary_bytes
+	);
 	if (rc == 0) {
-		rc = dp_vmap_resolve(dp_config, &obj->secondary, &secondary);
+		rc = vmap_probe_resolve(
+			dp_config,
+			&obj->secondary,
+			elem_size,
+			&secondary,
+			&secondary_bytes
+		);
 	}
 	if (rc == 0) {
-		rc = dp_vmap_resolve(dp_config, &obj->single, &single);
+		rc = vmap_probe_resolve(
+			dp_config,
+			&obj->single,
+			elem_size,
+			&single,
+			&single_bytes
+		);
 	}
 	if (rc == 0) {
-		rc = dp_vmap_resolve(dp_config, &obj->empty_desc, &empty_desc);
+		rc = vmap_probe_resolve(
+			dp_config,
+			&obj->empty_desc,
+			elem_size,
+			&empty_desc,
+			&empty_bytes
+		);
 	}
 	if (rc != 0) {
 		return rc;
@@ -125,7 +174,9 @@ vmap_probe_object_commit_ectx(
 
 	obj->secondary_vbase = (uintptr_t)secondary;
 	obj->single_vbase = (uintptr_t)single;
-	obj->empty_was_null = (empty_desc == NULL) ? 1 : 0;
+	obj->primary_bytes = primary_bytes;
+	obj->single_bytes = single_bytes;
+	obj->empty_was_null = (empty_desc == NULL && empty_bytes == 0) ? 1 : 0;
 
 	if (obj->single.extent_count == 1) {
 		struct shm_vmap_extent *extents = ADDR_OF(&obj->single.extents);
@@ -137,9 +188,7 @@ vmap_probe_object_commit_ectx(
 
 	if (obj->follow_pointer != 0) {
 		rc = vmap_probe_follow_pointer(
-			(uint8_t *)primary,
-			obj->primary.elem_len * obj->elem_size,
-			&obj->pointed_value
+			(uint8_t *)primary, primary_bytes, &obj->pointed_value
 		);
 		if (rc != 0) {
 			return rc;

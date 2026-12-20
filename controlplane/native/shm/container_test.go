@@ -32,12 +32,11 @@ func Test_Containers_SDKLayout(t *testing.T) {
 		{"vmap extent size", unsafe.Sizeof(shm.VMapExtent{}), 16},
 		{"vmap extent block", unsafe.Offsetof(shm.VMapExtent{}.Block), 0},
 		{"vmap extent bytes", unsafe.Offsetof(shm.VMapExtent{}.Bytes), 8},
-		{"vslice size", unsafe.Sizeof(shm.VSlice[[3]byte]{}), 40},
+		{"vslice size", unsafe.Sizeof(shm.VSlice[[3]byte]{}), 32},
 		{"vslice next", unsafe.Offsetof(shm.VSlice[[3]byte]{}.Next), 0},
 		{"vslice extents", unsafe.Offsetof(shm.VSlice[[3]byte]{}.Extents), 8},
 		{"vslice extent count", unsafe.Offsetof(shm.VSlice[[3]byte]{}.ExtentCount), 16},
-		{"vslice total bytes", unsafe.Offsetof(shm.VSlice[[3]byte]{}.TotalBytes), 24},
-		{"vslice elem len", unsafe.Offsetof(shm.VSlice[[3]byte]{}.ElemLen), 32},
+		{"vslice elem len", unsafe.Offsetof(shm.VSlice[[3]byte]{}.ElemLen), 24},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -181,7 +181,6 @@ func Test_BuildZeroedVSlice_EmptyAndSingleExtent(t *testing.T) {
 	require.NoError(t, sdk.BuildZeroedVSlice(fixture.context, fixture.entity, emptyField, 0))
 	require.True(t, emptyField.Extents.IsNil())
 	require.Zero(t, emptyField.ExtentCount)
-	require.Zero(t, emptyField.TotalBytes)
 	require.Zero(t, emptyField.ElemLen)
 	require.True(t, fixture.entity.Vmaps.IsNil())
 	require.Zero(t, fixture.entity.VmapId)
@@ -210,7 +209,7 @@ func Test_BuildZeroedVSlice_EmptyAndSingleExtent(t *testing.T) {
 	require.NoError(t, view.Close())
 	require.NoError(t, view.Close())
 
-	raw := unsafe.Slice(singleField.Extents.Get().Block.Get(), singleField.TotalBytes)
+	raw := unsafe.Slice(singleField.Extents.Get().Block.Get(), singleField.Extents.Get().Bytes)
 	require.Equal(t, byte(0xAB), raw[7*104+55])
 
 	require.NoError(t, sdk.FreeVSlice(fixture.context, fixture.entity, singleField))
@@ -268,11 +267,6 @@ func Test_BuildZeroedVSlice_SplitPolicy(t *testing.T) {
 			require.EqualValues(t, len(tc.wantExtents), field.ExtentCount)
 			require.Equal(t, tc.rawBytes, field.ElemLen)
 			requireExtents(t, field, tc.wantExtents)
-			var total uint64
-			for _, want := range tc.wantExtents {
-				total += want
-			}
-			require.Equal(t, total, field.TotalBytes)
 
 			if len(tc.wantExtents) > 1 {
 				require.Equal(t, (*layout.ShmVmapDesc)(unsafe.Pointer(field)), fixture.entity.Vmaps.Get())
@@ -311,8 +305,13 @@ func Test_BuildZeroedVSlice_MultiExtentAndMapVSlice(t *testing.T) {
 	items := view.Slice()
 	require.Len(t, items, count)
 
+	extents := unsafe.Slice(field.Extents.Get(), field.ExtentCount)
+	var mappedBytes uint64
+	for idx := range extents {
+		mappedBytes += extents[idx].Bytes
+	}
 	mappedStart := uintptr(unsafe.Pointer(&items[0]))
-	mappedEnd := mappedStart + uintptr(field.TotalBytes)
+	mappedEnd := mappedStart + uintptr(mappedBytes)
 	require.True(t, hasFileVMAOverlapping(t, fixture.file, mappedStart, mappedEnd))
 
 	for idx := range items {
@@ -329,8 +328,7 @@ func Test_BuildZeroedVSlice_MultiExtentAndMapVSlice(t *testing.T) {
 
 	// Reconstruct the linear bytes extent-by-extent and confirm exact identity
 	// across every straddling 152-byte element.
-	extents := unsafe.Slice(field.Extents.Get(), field.ExtentCount)
-	linear := make([]byte, 0, field.TotalBytes)
+	linear := make([]byte, 0, mappedBytes)
 	for idx := range extents {
 		require.Zero(t, extents[idx].Bytes%4096)
 		linear = append(linear, unsafe.Slice(extents[idx].Block.Get(), extents[idx].Bytes)...)
@@ -420,7 +418,6 @@ func Test_BuildZeroedVSlice_Rollback(t *testing.T) {
 				}
 				require.True(t, field.Extents.IsNil())
 				require.Zero(t, field.ExtentCount)
-				require.Zero(t, field.TotalBytes)
 				require.Zero(t, field.ElemLen)
 				require.True(t, fixture.entity.Vmaps.IsNil())
 				require.Zero(t, fixture.entity.VmapId)

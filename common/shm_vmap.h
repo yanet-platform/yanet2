@@ -44,12 +44,11 @@ struct shm_vmap_desc {
 	struct shm_vmap_desc *next;
 	struct shm_vmap_extent *extents;
 	uint64_t extent_count;
-	uint64_t total_bytes;
 	uint64_t elem_len;
 };
 
 _Static_assert(
-	sizeof(struct shm_vmap_desc) == 40, "struct shm_vmap_desc size mismatch"
+	sizeof(struct shm_vmap_desc) == 32, "struct shm_vmap_desc size mismatch"
 );
 _Static_assert(
 	offsetof(struct shm_vmap_desc, next) == 0,
@@ -64,10 +63,6 @@ _Static_assert(
 	"struct shm_vmap_desc.extent_count offset mismatch"
 );
 _Static_assert(
-	offsetof(struct shm_vmap_desc, total_bytes) == 24,
-	"struct shm_vmap_desc.total_bytes offset mismatch"
-);
-_Static_assert(
-	offsetof(struct shm_vmap_desc, elem_len) == 32,
+	offsetof(struct shm_vmap_desc, elem_len) == 24,
 	"struct shm_vmap_desc.elem_len offset mismatch"
 );

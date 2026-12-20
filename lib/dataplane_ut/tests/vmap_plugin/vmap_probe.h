@@ -58,6 +58,9 @@ struct vmap_probe_object {
 	uint64_t secondary_vbase;
 	uint64_t single_vbase;
 	uint64_t single_expected_linear;
+	// Bytes the primary and single views span, as the resolve reports them.
+	uint64_t primary_bytes;
+	uint64_t single_bytes;
 	uint64_t empty_was_null;
 	uint64_t primary_mismatches;
 	uint64_t secondary_mismatches;
@@ -76,6 +79,6 @@ _Static_assert(
 );
 // The control-plane tests mirror this layout and check the same size.
 _Static_assert(
-	sizeof(struct vmap_probe_object) == 1296,
+	sizeof(struct vmap_probe_object) == 1280,
 	"struct vmap_probe_object size mismatch"
 );

@@ -24,6 +24,5 @@ type VSlice[T any] struct {
 	Next        Ptr[VSlice[byte]]
 	Extents     Ptr[VMapExtent]
 	ExtentCount uint64
-	TotalBytes  uint64
 	ElemLen     uint64
 }
