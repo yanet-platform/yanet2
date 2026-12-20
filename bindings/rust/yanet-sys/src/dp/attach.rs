@@ -634,7 +634,7 @@ mod tests {
     use yanet_sdk_testing::BlockArena;
 
     use super::*;
-    use crate::dp::ObjectCommitCx;
+    use crate::dp::{ObjectCommitCx, Refusal};
 
     struct Linked;
 
@@ -643,7 +643,9 @@ mod tests {
         type Config = u64;
         type Prepared<'p> = ();
 
-        fn prepare(_: &ObjectCommitCx<'_, Self>) {}
+        fn prepare(_: &ObjectCommitCx<'_, Self>) -> Result<(), Refusal> {
+            Ok(())
+        }
     }
 
     /// Debug checks reject corrupt C link metadata before following the table.

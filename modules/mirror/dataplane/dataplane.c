@@ -181,12 +181,13 @@ struct mirror_module {
 	struct module module;
 };
 
-static void
+static int
 mirror_module_commit_ectx(
 	struct module_ectx *module_ectx, struct cp_module *cp_module
 ) {
 	(void)module_ectx;
 	(void)cp_module;
+	return 0;
 }
 
 static void

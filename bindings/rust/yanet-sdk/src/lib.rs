@@ -59,7 +59,8 @@
 //! the module's view: a struct of the call's lifetime, `#[derive(Open)]`,
 //! whose `&'cx mut` fields are the worker's memory and whose other fields are
 //! read or copied. A prepared value two of whose handles lend one block
-//! makes the commit hook log it and panic, which aborts the dataplane. The
+//! refuses the generation with `EINVAL`, which the publisher reports with the
+//! module or object and the worker. The
 //! slots live as long as the configuration: one rebuilt on an update starts
 //! them again from that value; an object's slots outlive the modules linking
 //! it. State too large for one block of [`PerWorker`] slots, which all workers
@@ -97,7 +98,7 @@
 //! use core::sync::atomic::{AtomicU64, Ordering};
 //!
 //! use yanet_sdk::{
-//!     Cx, Module, Object, ObjectCommitCx, ObjectLink, ObjectRef, Open, ShmBox, ShmLayout,
+//!     Cx, Module, Object, ObjectCommitCx, ObjectLink, ObjectRef, Open, Refusal, ShmBox, ShmLayout,
 //! };
 //!
 //! #[derive(ShmLayout)]
@@ -118,8 +119,8 @@
 //!     type Config = StateConfig;
 //!     type Prepared<'p> = StateViewPrepared<'p>;
 //!
-//!     fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> StateViewPrepared<'p> {
-//!         StateViewPrepared { slots: cx.config().slots.resolve(cx) }
+//!     fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> Result<StateViewPrepared<'p>, Refusal> {
+//!         Ok(StateViewPrepared { slots: cx.config().slots.resolve(cx) })
 //!     }
 //! }
 //!
@@ -171,9 +172,9 @@ pub use yanet_sys::{
         AsObjectLink, Batch, BoundCounter, BoundTaggedCounters, Chunks, ChunksMut, CommitCx, Counter, CounterLayout,
         CounterRef, Cx, Device, DeviceRef, Gauge, Lend, Module, ModuleConfig, ModuleCx, Object, ObjectCommitCx,
         ObjectConfig, ObjectCounter, ObjectLink, ObjectRef, ObjectSlice, ObjectsMut, Open, OuterDscp, Packet,
-        PacketMeta, PacketView, ParseError, PerWorker, PhysicalPort, PrepareCx, Record, RecordOf, ResizeError, Rss,
-        Slice, Storage, TaggedCounter, TaggedCounters, TaggedCountersRef, Traffic, TunnelError, Verdict, WorkerChunks,
-        WorkerSlice, WorkerSlot,
+        PacketMeta, PacketView, ParseError, PerWorker, PhysicalPort, PrepareCx, Record, RecordOf, Refusal, ResizeError,
+        Rss, Slice, Storage, TaggedCounter, TaggedCounters, TaggedCountersRef, Traffic, TunnelError, Verdict,
+        WorkerChunks, WorkerSlice, WorkerSlot,
     },
 };
 
@@ -181,7 +182,7 @@ pub use yanet_sys::{
 pub mod prelude {
     pub use crate::{
         Batch, BoundCounter, Chunks, ChunksMut, Counter, CounterRef, Cx, Device, Module, Open, Packet, PerWorker,
-        PrepareCx, ShmBox, ShmLayout, Slice, Storage, Traffic, Verdict, WorkerChunks, WorkerSlice, WorkerSlot,
+        PrepareCx, Refusal, ShmBox, ShmLayout, Slice, Storage, Traffic, Verdict, WorkerChunks, WorkerSlice, WorkerSlot,
     };
 }
 

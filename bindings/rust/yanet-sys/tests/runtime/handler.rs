@@ -4,15 +4,17 @@
 
 use core::{
     cell::Cell,
+    ffi::c_int,
     mem::{offset_of, size_of},
+    num::NonZeroU16,
 };
 
 use yanet_shm::{rel::RelPtr, shm::ShmLayout};
 use yanet_sys::{
     bindings,
     dp::{
-        Batch, CommitCx, Counter, CounterRef, Cx, Device, Module, TaggedCounter, TaggedCounters, TaggedCountersRef,
-        Traffic, Verdict,
+        Batch, CommitCx, Counter, CounterRef, Cx, Device, Module, Refusal, TaggedCounter, TaggedCounters,
+        TaggedCountersRef, Traffic, Verdict,
     },
 };
 
@@ -130,16 +132,16 @@ impl Module for Reach {
         });
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
         let config = cx.config();
-        (
+        Ok((
             config.counter.resolve(cx),
             config.pair.resolve(cx),
             config.pair.resolve(cx),
             config.tagged.resolve(cx),
             config.by_id.resolve(cx),
             config.pairs.resolve(cx),
-        )
+        ))
     }
 }
 
@@ -231,7 +233,9 @@ impl Module for WorkerValues {
         batch.pass_all();
     }
 
-    fn prepare(_: &CommitCx<'_, Self>) {}
+    fn prepare(_: &CommitCx<'_, Self>) -> Result<(), Refusal> {
+        Ok(())
+    }
 }
 
 #[test]
@@ -249,4 +253,39 @@ fn test_worker_values_belong_to_each_callback() {
             assert_eq!((worker, now, 7), SEEN.with(Cell::get));
         }
     }
+}
+
+/// Refuses every generation with the errno its configuration names, and would
+/// otherwise prepare a handle on that configuration.
+struct Refusing;
+
+impl Module for Refusing {
+    const NAME: &'static str = "refusing";
+    type Config = u64;
+    type Prepared<'p> = Option<&'p u64>;
+
+    fn handle<'id>(_: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
+        batch.pass_all();
+    }
+
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
+        match u16::try_from(*cx.config()).ok().and_then(NonZeroU16::new) {
+            Some(errno) => Err(Refusal::new(errno)),
+            None => Ok(Some(cx.config())),
+        }
+    }
+}
+
+/// The commit hook of a module whose `prepare` refuses returns the negative
+/// errno to C and writes nothing into the context's buffer.
+#[test]
+fn test_refusing_prepare_returns_its_errno_and_writes_nothing() {
+    const EIO: u64 = 5;
+
+    // SAFETY: the one word is the whole configuration. This module uses no
+    // storage, links, pool or routing generation.
+    let (ectx, status) = unsafe { Ectx::<Refusing>::hook_status(0, &[EIO], |_, _, _| {}) };
+
+    assert_eq!(-(EIO as c_int), status);
+    assert_eq!(None, *ectx.prepared());
 }

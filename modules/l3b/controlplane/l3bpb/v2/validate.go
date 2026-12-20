@@ -11,8 +11,8 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// maxNameLength matches the current native registry's name storage.
-const maxNameLength = 79
+// maxNameLength bounds the public name in a v2 catalogue row.
+const maxNameLength = 255
 
 // maxIdentityLength bounds tokens, incarnations and other
 // opaque identities at the published 256-byte width.
@@ -29,10 +29,6 @@ const maxRealWeight = 16777215
 
 // maxCursorLength is the published cursor budget.
 const maxCursorLength = 1024
-
-// maxPageRecords is the largest accepted page of any read RPC: the published
-// ListSessions maximum, which the list RPCs also use.
-const maxPageRecords = 1000
 
 // validateUnknown rejects a message that carries fields the reader does not
 // know.
@@ -54,7 +50,7 @@ func ValidateObjectName(name string) error {
 	return validateName("name", name)
 }
 
-// validateName checks the name grammar and the current storage limit.
+// validateName checks the v2 public name grammar.
 func validateName(field, name string) error {
 	if name == "" {
 		return errors.New(field + " is required")
@@ -216,14 +212,6 @@ func validateCursor(cursor []byte) error {
 	return nil
 }
 
-// validatePageLimit checks a page size against the published maximum.
-func validatePageLimit(limit uint32) error {
-	if limit > maxPageRecords {
-		return fmt.Errorf("limit must be at most %d", maxPageRecords)
-	}
-	return nil
-}
-
 // maxSessionSlots is the published session-size domain ceiling (2^30).
 //
 // The publisher rounds a smaller accepted target upward; a value above this
@@ -363,6 +351,53 @@ func (m *Ipv6SourceTemplate) Validate() error {
 	return nil
 }
 
+// IPv6Source resolves the fixed bytes and the first client byte for an
+// already structurally valid policy. The splice can end at the address edge.
+func IPv6Source(base []byte, template *Ipv6SourceTemplate) ([16]byte, int) {
+	var address [16]byte
+	copy(address[:], base)
+	// The default splice starts at byte eight. A template moves the splice
+	// past its prefix and keeps the base suffix through prefix length 80.
+	start := 8
+	if template != nil {
+		prefix := uint32(128)
+		if template.PrefixLength != nil {
+			prefix = template.GetPrefixLength()
+		}
+		start = int((prefix + 7) / 8)
+		if prefix <= 80 {
+			copy(address[:14], template.GetAddress())
+		} else {
+			copy(address[:], template.GetAddress())
+		}
+	}
+	return address, start
+}
+
+// validateIPv6Source checks every possible four-byte client contribution.
+func validateIPv6Source(base []byte, template *Ipv6SourceTemplate) error {
+	address, start := IPv6Source(base, template)
+	if start == 0 || address[0] == 0xff {
+		return errors.New("ipv6 tunnel source can be multicast")
+	}
+	// Each spliced byte is independent. A forbidden prefix is reachable
+	// exactly when every fixed byte in that prefix matches.
+	end := min(start+4, len(address))
+	clear(address[start:end])
+	if address == [16]byte{} {
+		return errors.New("ipv6 tunnel source can be unspecified")
+	}
+	for _, idx := range []int{10, 11} {
+		if start <= idx && idx < end {
+			address[idx] = 0xff
+		}
+	}
+	if isMappedIPv6(address[:]) {
+		return errors.New("ipv6 tunnel source can be IPv4-mapped")
+	}
+	return nil
+}
+
 // Validate checks the writable real server.
 func (m *Real) Validate() error {
 	if err := validateUnknown("real", m); err != nil {
@@ -437,8 +472,8 @@ func (m *SessionTimeouts) Validate() error {
 
 // Validate checks the virtual service writable block.
 //
-// Source fields are checked for shape. Before publication the caller must
-// validate the generated sources for each configured outer address family.
+// Dormant sources still require valid structure. With IPv6 members, every
+// possible client contribution must produce an admissible IPv6 source.
 func (m *VirtualService) Validate() error {
 	if err := validateUnknown("vs", m); err != nil {
 		return err
@@ -507,10 +542,37 @@ func (m *VirtualService) Validate() error {
 	if m.SourceOverrideIpv4 != nil && len(m.GetSourceOverrideIpv4()) != 4 {
 		return errors.New("source_override_ipv4 must be 4 bytes")
 	}
+	for _, member := range m.GetReals().GetMembers() {
+		if len(member.GetKey().GetDestinationAddress()) != 4 {
+			continue
+		}
+		field, source := "source_base_ipv4", m.GetSourceBaseIpv4()
+		if m.SourceOverrideIpv4 != nil {
+			field, source = "source_override_ipv4", m.GetSourceOverrideIpv4()
+		}
+		// An omitted base selects 0.0.0.0.
+		if source == nil || source[0] == 0 || (source[0] >= 224 && source[0] <= 239) ||
+			bytes.Equal(source, []byte{255, 255, 255, 255}) {
+			return fmt.Errorf("%s must not be in 0.0.0.0/8 or 224.0.0.0/4 or equal 255.255.255.255", field)
+		}
+		break
+	}
 	if m.GetSourceTemplateIpv6() != nil {
 		if err := m.GetSourceTemplateIpv6().Validate(); err != nil {
 			return fmt.Errorf("source_template_ipv6: %w", err)
 		}
+	}
+	for _, member := range m.GetReals().GetMembers() {
+		if len(member.GetKey().GetDestinationAddress()) != 16 {
+			continue
+		}
+		if err := validateIPv6Source(m.GetSourceBaseIpv6(), m.GetSourceTemplateIpv6()); err != nil {
+			if m.GetSourceTemplateIpv6() != nil {
+				return fmt.Errorf("source_template_ipv6: %w", err)
+			}
+			return fmt.Errorf("source_base_ipv6: %w", err)
+		}
+		break
 	}
 	if m.MaxSessionSlots != nil {
 		if err := validateSessionCeiling(
@@ -653,9 +715,6 @@ func (m *SessionPage) Validate() error {
 	if err := validateCursor(m.GetNextCursor()); err != nil {
 		return err
 	}
-	if len(m.GetRecords()) > maxPageRecords {
-		return fmt.Errorf("records must contain at most %d entries", maxPageRecords)
-	}
 	var front, back []byte
 	for idx, record := range m.GetRecords() {
 		if err := record.Validate(); err != nil {
@@ -696,6 +755,9 @@ func (m *PrepareCreateRequest) Validate() error {
 		Kind_KIND_MODULE_CONFIG:
 	default:
 		return errors.New("kind must name a creatable object class")
+	}
+	if m.ResolveIncarnation != nil && len(m.ResolveIncarnation) != 32 {
+		return errors.New("resolve_incarnation must contain a planned identity of 32 bytes")
 	}
 	return nil
 }
@@ -772,10 +834,7 @@ func (m *ListVirtualServicesRequest) Validate() error {
 			return fmt.Errorf("parent: %w", err)
 		}
 	}
-	if err := validateCursor(m.GetCursor()); err != nil {
-		return err
-	}
-	return validatePageLimit(m.GetLimit())
+	return validateCursor(m.GetCursor())
 }
 
 // Validate checks the create request and its permit.
@@ -797,6 +856,11 @@ func (m *UpdateModuleConfigRequest) Validate() error {
 	if err := validateUnknown("update_module_config", m); err != nil {
 		return err
 	}
+	if m.GetExpectedPublication() != nil || m.AdmitBeforeMs != nil {
+		if len(m.GetExpectedPublication()) != 32 || m.GetAdmitBeforeMs() == 0 {
+			return errors.New("admission requires publication and deadline")
+		}
+	}
 	if m.GetConfig() == nil {
 		return errors.New("config is required")
 	}
@@ -811,10 +875,7 @@ func (m *ListModuleConfigsRequest) Validate() error {
 	if err := validateUnknown("list_module_configs", m); err != nil {
 		return err
 	}
-	if err := validateCursor(m.GetCursor()); err != nil {
-		return err
-	}
-	return validatePageLimit(m.GetLimit())
+	return validateCursor(m.GetCursor())
 }
 
 // Validate checks the state change request and its targets.
@@ -892,10 +953,7 @@ func (m *ListSessionsRequest) Validate() error {
 	if err := validateName("name", m.GetName()); err != nil {
 		return err
 	}
-	if err := validateCursor(m.GetCursor()); err != nil {
-		return err
-	}
-	return validatePageLimit(m.GetLimit())
+	return validateCursor(m.GetCursor())
 }
 
 // Validate checks the object name and the page cursor.
@@ -948,10 +1006,7 @@ func (m *GetVirtualServiceStatusRequest) Validate() error {
 	if err := validateCursor(m.GetCursor()); err != nil {
 		return err
 	}
-	if err := validateOptionalIdentity("incarnation", m.Incarnation); err != nil {
-		return err
-	}
-	return validatePageLimit(m.GetLimit())
+	return validateOptionalIdentity("incarnation", m.Incarnation)
 }
 
 // Validate checks the status query and its cursor.
@@ -962,10 +1017,7 @@ func (m *GetModuleConfigStatusRequest) Validate() error {
 	if err := validateName("name", m.GetName()); err != nil {
 		return err
 	}
-	if err := validateCursor(m.GetCursor()); err != nil {
-		return err
-	}
-	return validatePageLimit(m.GetLimit())
+	return validateCursor(m.GetCursor())
 }
 
 // Validate checks the create request and its permit.
@@ -995,10 +1047,7 @@ func (m *ListServicesRequest) Validate() error {
 	if err := validateUnknown("list_services", m); err != nil {
 		return err
 	}
-	if err := validateCursor(m.GetCursor()); err != nil {
-		return err
-	}
-	return validatePageLimit(m.GetLimit())
+	return validateCursor(m.GetCursor())
 }
 
 // Validate checks the object name and the page cursor.
@@ -1020,10 +1069,7 @@ func (m *GetServiceStatusRequest) Validate() error {
 	if err := validateName("name", m.GetName()); err != nil {
 		return err
 	}
-	if err := validateCursor(m.GetCursor()); err != nil {
-		return err
-	}
-	return validatePageLimit(m.GetLimit())
+	return validateCursor(m.GetCursor())
 }
 
 // Validate checks the health context identity and its sequence.

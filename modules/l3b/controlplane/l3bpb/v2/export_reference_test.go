@@ -12,14 +12,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 	"strings"
 	"testing"
 
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 )
 
 // Reference bodies, from the F30 format's reference-bytes.json.
@@ -35,17 +34,7 @@ const (
 )
 
 //go:fix inline
-func stringPtr(value string) *string {
-	return new(value)
-}
-
-//go:fix inline
 func uint32Ptr(value uint32) *uint32 {
-	return new(value)
-}
-
-//go:fix inline
-func boolPtr(value bool) *bool {
 	return new(value)
 }
 
@@ -85,13 +74,6 @@ func moduleConfig() *l3bpb.ModuleConfig {
 			{Name: "vs0", Incarnation: []byte{0x01}},
 			{Name: "vs1", Incarnation: []byte{0x02, 0x02}},
 		}},
-	}
-}
-
-func ipv4Network(address, mask [4]byte) *commonpb.IPv4Network {
-	return &commonpb.IPv4Network{
-		Addr: commonpb.NewIPv4Address(address),
-		Mask: commonpb.NewIPv4Address(mask),
 	}
 }
 
@@ -517,6 +499,32 @@ func Test_ServiceExport_RejectsMissingName(t *testing.T) {
 	_, err := l3bpb.EncodeServiceExport("")
 	if err == nil {
 		t.Fatal("the encoder accepted a service export without a name")
+	}
+}
+
+func Test_ServiceExport_PreservesFullName(t *testing.T) {
+	for _, suffix := range []string{"A", "a", "."} {
+		name := strings.Repeat("x", 254) + suffix
+		body, err := l3bpb.EncodeServiceExport(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := l3bpb.DecodeServiceExport(body)
+		if err != nil || got != name {
+			t.Fatalf("round trip of %q returned %q, error %v", name, got, err)
+		}
+	}
+}
+
+func Test_ServiceExport_RejectsInvalidPublicNames(t *testing.T) {
+	for _, name := range []string{strings.Repeat("a", 256), "svc/name", "svc\x00", "é"} {
+		if _, err := l3bpb.EncodeServiceExport(name); err == nil {
+			t.Errorf("encoded invalid service name %q", name)
+		}
+		body := protowire.AppendString(protowire.AppendTag(nil, 1, protowire.BytesType), name)
+		if _, err := l3bpb.DecodeServiceExport(body); err == nil {
+			t.Errorf("decoded invalid service name %q", name)
+		}
 	}
 }
 

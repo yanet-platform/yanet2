@@ -23,8 +23,15 @@ module_ectx_dp_config(struct module_ectx *module_ectx) {
 	return ADDR_OF(&cp_config_gen->dp_config);
 }
 
-static void
-module_ectx_resolve_absolutes(struct module_ectx *module_ectx) {
+// Derives a module context's absolute addresses and fills its private
+// per-context buffer through the module type's registered hook.
+//
+// Returns 0, or the negative errno of the hook's refusal, which names the
+// module in the verdict.
+static int
+module_ectx_resolve_absolutes(
+	struct module_ectx *module_ectx, struct cp_config_gen_verdict *verdict
+) {
 	struct cp_module *cp_module = ADDR_OF(&module_ectx->cp_module);
 	struct counter_storage *counter_storage =
 		ADDR_OF(&module_ectx->counter_storage);
@@ -88,13 +95,12 @@ module_ectx_resolve_absolutes(struct module_ectx *module_ectx) {
 	module_ectx->abs_module_prepared =
 		ADDR_OF(&module_ectx->module_prepared);
 	if (module_ectx->abs_module_prepared == NULL) {
-		return;
+		return 0;
 	}
 
-	// Filling the private buffer joins the derivations above: the
-	// single-writer pass re-derives from authoritative fields, so a
-	// repeated pass rewrites the same values. The skips are defensive
-	// only — the slot index is validated when the config is built.
+	// Filling the private buffer joins the derivations above in the
+	// single-writer pass. The skips are defensive only — the slot index
+	// is validated when the config is built.
 	struct dp_config *dp_config = module_ectx_dp_config(module_ectx);
 	if (dp_config == NULL) {
 		LOG(ERROR,
@@ -102,7 +108,7 @@ module_ectx_resolve_absolutes(struct module_ectx *module_ectx) {
 		    "config",
 		    cp_module->type,
 		    cp_module->name);
-		return;
+		return 0;
 	}
 	if (cp_module->dp_module_idx >= dp_config->module_count) {
 		LOG(ERROR,
@@ -110,24 +116,39 @@ module_ectx_resolve_absolutes(struct module_ectx *module_ectx) {
 		    "module",
 		    cp_module->type,
 		    cp_module->name);
-		return;
+		return 0;
 	}
 	struct dp_module *dp_module =
 		ADDR_OF(&dp_config->dp_modules) + cp_module->dp_module_idx;
-	if (dp_module->commit_ectx_handler != NULL) {
-		dp_module->commit_ectx_handler(module_ectx, cp_module);
+	if (dp_module->commit_ectx_handler == NULL) {
+		return 0;
 	}
+	int rc = dp_module->commit_ectx_handler(module_ectx, cp_module);
+	if (rc != 0) {
+		cp_config_gen_verdict_name(
+			verdict,
+			CP_CONFIG_GEN_VERDICT_MODULE,
+			cp_module->type,
+			cp_module->name
+		);
+	}
+	return rc;
 }
 
 // Derive an object context's absolute addresses and fill its private
 // per-context buffer through the object type's registered hook, the
-// object twin of the module pass above. The dataplane config is reached
-// through the owning generation instead of a back reference: unlike a
-// module context, an object context is never dereferenced from the
-// packet hot path to find its config.
-static void
+// object twin of the module pass above.
+//
+// The dataplane config is reached through the owning generation instead
+// of a back reference: unlike a module context, an object context is
+// never dereferenced from the packet hot path to find its config. Returns
+// 0, or the negative errno of the hook's refusal, which names the object
+// in the verdict.
+static int
 object_ectx_resolve_absolutes(
-	struct object_ectx *object_ectx, struct config_gen_ectx *config_gen_ectx
+	struct object_ectx *object_ectx,
+	struct config_gen_ectx *config_gen_ectx,
+	struct cp_config_gen_verdict *verdict
 ) {
 	struct cp_object *cp_object = ADDR_OF(&object_ectx->cp_object);
 	object_ectx->abs_cp_object = cp_object;
@@ -137,13 +158,12 @@ object_ectx_resolve_absolutes(
 	object_ectx->abs_object_prepared =
 		ADDR_OF(&object_ectx->object_prepared);
 	if (object_ectx->abs_object_prepared == NULL) {
-		return;
+		return 0;
 	}
 
-	// Filling the private buffer joins the derivations above: the
-	// single-writer pass re-derives from authoritative fields, so a
-	// repeated pass rewrites the same values. The skips are defensive
-	// only — the slot index is validated when the config is built.
+	// Filling the private buffer joins the derivations above in the
+	// single-writer pass. The skips are defensive only — the slot index
+	// is validated when the config is built.
 	struct cp_config_gen *cp_config_gen =
 		ADDR_OF(&config_gen_ectx->cp_config_gen);
 	struct dp_config *dp_config = ADDR_OF(&cp_config_gen->dp_config);
@@ -153,7 +173,7 @@ object_ectx_resolve_absolutes(
 		    "config",
 		    cp_object->type,
 		    cp_object->name);
-		return;
+		return 0;
 	}
 	if (cp_object->dp_object_idx >= dp_config->object_count) {
 		LOG(ERROR,
@@ -161,18 +181,30 @@ object_ectx_resolve_absolutes(
 		    "object",
 		    cp_object->type,
 		    cp_object->name);
-		return;
+		return 0;
 	}
 	struct dp_object *dp_object =
 		ADDR_OF(&dp_config->dp_objects) + cp_object->dp_object_idx;
-	if (dp_object->commit_ectx_handler != NULL) {
-		dp_object->commit_ectx_handler(object_ectx, cp_object);
+	if (dp_object->commit_ectx_handler == NULL) {
+		return 0;
 	}
+	int rc = dp_object->commit_ectx_handler(object_ectx, cp_object);
+	if (rc != 0) {
+		cp_config_gen_verdict_name(
+			verdict,
+			CP_CONFIG_GEN_VERDICT_OBJECT,
+			cp_object->type,
+			cp_object->name
+		);
+	}
+	return rc;
 }
 
-static void
+static int
 chain_ectx_resolve_absolutes(
-	struct chain_ectx *chain_ectx, struct config_gen_ectx *config_gen_ectx
+	struct chain_ectx *chain_ectx,
+	struct config_gen_ectx *config_gen_ectx,
+	struct cp_config_gen_verdict *verdict
 ) {
 	struct cp_chain *cp_chain = ADDR_OF(&chain_ectx->cp_chain);
 	struct counter_storage *counter_storage =
@@ -197,14 +229,21 @@ chain_ectx_resolve_absolutes(
 	}
 	for (uint64_t idx = 0; idx < chain_ectx->length; ++idx) {
 		chain_ectx->abs_modules[idx] = ADDR_OF(module_slots + idx);
-		module_ectx_resolve_absolutes(chain_ectx->abs_modules[idx]);
+		int rc = module_ectx_resolve_absolutes(
+			chain_ectx->abs_modules[idx], verdict
+		);
+		if (rc != 0) {
+			return rc;
+		}
 	}
+	return 0;
 }
 
-static void
+static int
 function_ectx_resolve_absolutes(
 	struct function_ectx *function_ectx,
-	struct config_gen_ectx *config_gen_ectx
+	struct config_gen_ectx *config_gen_ectx,
+	struct cp_config_gen_verdict *verdict
 ) {
 	struct cp_function *cp_function = ADDR_OF(&function_ectx->cp_function);
 	struct counter_storage *counter_storage =
@@ -235,9 +274,12 @@ function_ectx_resolve_absolutes(
 	}
 	for (uint64_t idx = 0; idx < function_ectx->chain_count; ++idx) {
 		function_ectx->abs_chains[idx] = ADDR_OF(chain_slots + idx);
-		chain_ectx_resolve_absolutes(
-			function_ectx->abs_chains[idx], config_gen_ectx
+		int rc = chain_ectx_resolve_absolutes(
+			function_ectx->abs_chains[idx], config_gen_ectx, verdict
 		);
+		if (rc != 0) {
+			return rc;
+		}
 	}
 
 	// Recode the chain map to absolute addresses in place.
@@ -256,12 +298,14 @@ function_ectx_resolve_absolutes(
 			++pos;
 		}
 	}
+	return 0;
 }
 
-static void
+static int
 pipeline_ectx_resolve_absolutes(
 	struct pipeline_ectx *pipeline_ectx,
-	struct config_gen_ectx *config_gen_ectx
+	struct config_gen_ectx *config_gen_ectx,
+	struct cp_config_gen_verdict *verdict
 ) {
 	struct cp_pipeline *cp_pipeline = ADDR_OF(&pipeline_ectx->cp_pipeline);
 	struct counter_storage *counter_storage =
@@ -294,18 +338,25 @@ pipeline_ectx_resolve_absolutes(
 	for (uint64_t idx = 0; idx < pipeline_ectx->length; ++idx) {
 		pipeline_ectx->abs_functions[idx] =
 			ADDR_OF(function_slots + idx);
-		function_ectx_resolve_absolutes(
-			pipeline_ectx->abs_functions[idx], config_gen_ectx
+		int rc = function_ectx_resolve_absolutes(
+			pipeline_ectx->abs_functions[idx],
+			config_gen_ectx,
+			verdict
 		);
+		if (rc != 0) {
+			return rc;
+		}
 	}
+	return 0;
 }
 
-static void
+static int
 device_entry_ectx_resolve_absolutes(
 	struct device_entry_ectx *entry_ectx,
 	struct cp_device_entry *cp_device_entry,
 	struct counter_storage *counter_storage,
-	struct config_gen_ectx *config_gen_ectx
+	struct config_gen_ectx *config_gen_ectx,
+	struct cp_config_gen_verdict *verdict
 ) {
 	// The other five stand behind the first on one page, two values
 	// apart: the control plane keeps them so and refused the device
@@ -327,9 +378,12 @@ device_entry_ectx_resolve_absolutes(
 	}
 	for (uint64_t idx = 0; idx < entry_ectx->pipeline_count; ++idx) {
 		entry_ectx->abs_pipelines[idx] = ADDR_OF(pipeline_slots + idx);
-		pipeline_ectx_resolve_absolutes(
-			entry_ectx->abs_pipelines[idx], config_gen_ectx
+		int rc = pipeline_ectx_resolve_absolutes(
+			entry_ectx->abs_pipelines[idx], config_gen_ectx, verdict
 		);
+		if (rc != 0) {
+			return rc;
+		}
 	}
 
 	// Recode the pipeline map to absolute addresses in place.
@@ -348,17 +402,26 @@ device_entry_ectx_resolve_absolutes(
 			++pos;
 		}
 	}
+	return 0;
 }
 
-void
-config_gen_ectx_resolve_counters(struct config_gen_ectx *config_gen_ectx) {
+int
+config_gen_ectx_prepare(
+	struct config_gen_ectx *config_gen_ectx,
+	struct cp_config_gen_verdict *verdict
+) {
 	struct object_ectx **objects = ADDR_OF(&config_gen_ectx->objects);
 	for (uint64_t idx = 0; idx < config_gen_ectx->object_count; ++idx) {
 		struct object_ectx *object_ectx = ADDR_OF(objects + idx);
 		if (object_ectx == NULL) {
 			continue;
 		}
-		object_ectx_resolve_absolutes(object_ectx, config_gen_ectx);
+		int rc = object_ectx_resolve_absolutes(
+			object_ectx, config_gen_ectx, verdict
+		);
+		if (rc != 0) {
+			return rc;
+		}
 	}
 
 	struct device_ectx **device_ptrs =
@@ -385,24 +448,33 @@ config_gen_ectx_resolve_counters(struct config_gen_ectx *config_gen_ectx) {
 			ADDR_OF(&device_ectx->input_pipelines);
 		device_ectx->abs_input_pipelines = input;
 		if (input != NULL) {
-			device_entry_ectx_resolve_absolutes(
+			int rc = device_entry_ectx_resolve_absolutes(
 				input,
 				ADDR_OF(&cp_device->input_pipelines),
 				counter_storage,
-				config_gen_ectx
+				config_gen_ectx,
+				verdict
 			);
+			if (rc != 0) {
+				return rc;
+			}
 		}
 
 		struct device_entry_ectx *output =
 			ADDR_OF(&device_ectx->output_pipelines);
 		device_ectx->abs_output_pipelines = output;
 		if (output != NULL) {
-			device_entry_ectx_resolve_absolutes(
+			int rc = device_entry_ectx_resolve_absolutes(
 				output,
 				ADDR_OF(&cp_device->output_pipelines),
 				counter_storage,
-				config_gen_ectx
+				config_gen_ectx,
+				verdict
 			);
+			if (rc != 0) {
+				return rc;
+			}
 		}
 	}
+	return 0;
 }

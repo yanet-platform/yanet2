@@ -45,7 +45,17 @@ struct dataplane_ut_probe_entry {
 	void *buffer;
 };
 
-// The prepare probe's log of its hook's calls.
+// A module type the prepare probe patched, and how its hook answers.
+struct dataplane_ut_probe_patch {
+	struct dp_config *dp_config;
+	uint64_t module_idx;
+	struct dataplane_ut_prepare_probe probe;
+};
+
+// The module types the probe can patch at once across the process.
+#define DATAPLANE_UT_PROBE_PATCHES 16
+
+// The prepare probe's log of its hook's calls and its patches.
 //
 // The hook gets no harness, so the log is the process's: each call names
 // the dataplane it came from, and a harness reads and drops only its own.
@@ -55,6 +65,8 @@ static struct {
 	struct dataplane_ut_probe_entry calls[DATAPLANE_UT_PROBE_LOG_SIZE];
 	size_t count;
 	bool lost;
+	struct dataplane_ut_probe_patch patches[DATAPLANE_UT_PROBE_PATCHES];
+	size_t patch_count;
 } dataplane_ut_probe_log = {.lock = PTHREAD_MUTEX_INITIALIZER};
 
 // Logs a call of the prepare probe's hook in a module context.
@@ -71,18 +83,56 @@ dataplane_ut_probe_record(struct dataplane_ut_probe_entry call) {
 	pthread_mutex_unlock(&dataplane_ut_probe_log.lock);
 }
 
-// Logs a call of the prepare pass: the context, its configuration and the
-// buffer the pass derived for it.
-static void
-dataplane_ut_prepare_record(
+// The worker a module context belongs to, or UINT64_MAX for none.
+static uint64_t
+dataplane_ut_module_worker(struct module_ectx *module_ectx) {
+	struct config_gen_ectx *own = module_ectx->abs_config_gen_ectx;
+	struct cp_config_gen *config_gen =
+		own != NULL ? ADDR_OF(&own->cp_config_gen) : NULL;
+	for (uint64_t idx = 0;
+	     config_gen != NULL && idx < config_gen->config_gen_ectx_count;
+	     ++idx) {
+		if (cp_config_gen_worker_ectx(config_gen, idx) == own) {
+			return idx;
+		}
+	}
+	return UINT64_MAX;
+}
+
+// Answers the prepare pass in a context of a patched module type: logs the
+// call when the patch records, with the context, its configuration and the
+// buffer the pass derived for it, and refuses in the patch's worker.
+static int
+dataplane_ut_prepare_hook(
 	struct module_ectx *module_ectx, struct cp_module *cp_module
 ) {
-	dataplane_ut_probe_record((struct dataplane_ut_probe_entry){
-		.dp_config = module_ectx_dp_config(module_ectx),
-		.module_ectx = module_ectx,
-		.cp_module = cp_module,
-		.buffer = module_ectx->abs_module_prepared,
-	});
+	struct dp_config *dp_config = module_ectx_dp_config(module_ectx);
+	struct dataplane_ut_prepare_probe probe = {0};
+	pthread_mutex_lock(&dataplane_ut_probe_log.lock);
+	for (size_t idx = 0; idx < dataplane_ut_probe_log.patch_count; ++idx) {
+		struct dataplane_ut_probe_patch *patch =
+			dataplane_ut_probe_log.patches + idx;
+		if (patch->dp_config == dp_config &&
+		    patch->module_idx == cp_module->dp_module_idx) {
+			probe = patch->probe;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&dataplane_ut_probe_log.lock);
+
+	if (probe.record) {
+		dataplane_ut_probe_record((struct dataplane_ut_probe_entry){
+			.dp_config = dp_config,
+			.module_ectx = module_ectx,
+			.cp_module = cp_module,
+			.buffer = module_ectx->abs_module_prepared,
+		});
+	}
+	if (probe.refusal != 0 &&
+	    dataplane_ut_module_worker(module_ectx) == probe.refusing_worker) {
+		return -probe.refusal;
+	}
+	return 0;
 }
 
 // Drops the logged calls of a harness's dataplane, so a later harness
@@ -102,6 +152,15 @@ dataplane_ut_probe_log_drop(struct dp_config *dp_config) {
 	if (kept == 0) {
 		dataplane_ut_probe_log.lost = false;
 	}
+	kept = 0;
+	for (size_t idx = 0; idx < dataplane_ut_probe_log.patch_count; ++idx) {
+		if (dataplane_ut_probe_log.patches[idx].dp_config !=
+		    dp_config) {
+			dataplane_ut_probe_log.patches[kept++] =
+				dataplane_ut_probe_log.patches[idx];
+		}
+	}
+	dataplane_ut_probe_log.patch_count = kept;
 	pthread_mutex_unlock(&dataplane_ut_probe_log.lock);
 }
 
@@ -723,17 +782,50 @@ int
 dataplane_ut_module_prepare_probe(
 	struct dataplane_ut *ut,
 	const char *module,
-	uint64_t prepared_size,
-	int record
+	const struct dataplane_ut_prepare_probe *probe
 ) {
 	uint64_t idx;
 	if (dp_config_lookup_module(ut->dp_config, module, &idx) != 0) {
 		return -1;
 	}
+	const bool hooked = probe->record || probe->refusal != 0;
+	int rc = 0;
+	pthread_mutex_lock(&dataplane_ut_probe_log.lock);
+	struct dataplane_ut_probe_patch *patch = NULL;
+	for (size_t pos = 0; pos < dataplane_ut_probe_log.patch_count; ++pos) {
+		struct dataplane_ut_probe_patch *entry =
+			dataplane_ut_probe_log.patches + pos;
+		if (entry->dp_config == ut->dp_config &&
+		    entry->module_idx == idx) {
+			patch = entry;
+			break;
+		}
+	}
+	if (patch == NULL && hooked) {
+		if (dataplane_ut_probe_log.patch_count ==
+		    DATAPLANE_UT_PROBE_PATCHES) {
+			rc = -1;
+		} else {
+			patch = dataplane_ut_probe_log.patches +
+				dataplane_ut_probe_log.patch_count++;
+		}
+	}
+	if (patch != NULL) {
+		*patch = (struct dataplane_ut_probe_patch){
+			.dp_config = ut->dp_config,
+			.module_idx = idx,
+			.probe = *probe,
+		};
+	}
+	pthread_mutex_unlock(&dataplane_ut_probe_log.lock);
+	if (rc != 0) {
+		return rc;
+	}
+
 	struct dp_module *dp_modules = ADDR_OF(&ut->dp_config->dp_modules);
-	dp_modules[idx].prepared_size = prepared_size;
+	dp_modules[idx].prepared_size = probe->prepared_size;
 	dp_modules[idx].commit_ectx_handler =
-		record ? dataplane_ut_prepare_record : NULL;
+		hooked ? dataplane_ut_prepare_hook : NULL;
 	return 0;
 }
 

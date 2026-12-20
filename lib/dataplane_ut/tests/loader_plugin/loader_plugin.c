@@ -8,12 +8,13 @@
 
 #include "loader_probe.h"
 
-__attribute__((visibility("default"))) void
+__attribute__((visibility("default"))) int
 loader_probe_plugin_hook(
 	struct object_ectx *object_ectx, struct cp_object *cp_object
 ) {
 	(void)object_ectx;
 	(void)cp_object;
+	return 0;
 }
 
 __attribute__((visibility("default"))) struct object *

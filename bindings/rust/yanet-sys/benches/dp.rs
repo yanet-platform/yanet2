@@ -41,8 +41,8 @@ use yanet_sys::{
     dp::{
         __private::check_claims_with, Batch, BoundCounter, BoundTaggedCounters, CommitCx, Counter, CounterLayout,
         CounterRef, Cx, Gauge, Module, Object, ObjectCommitCx, ObjectConfig, ObjectCounter, ObjectLink, ObjectRef,
-        ObjectSlice, Open, PerWorker, TaggedCounter, TaggedCounters, TaggedCountersRef, Traffic, Verdict, WorkerSlice,
-        WorkerSlot,
+        ObjectSlice, Open, PerWorker, Refusal, TaggedCounter, TaggedCounters, TaggedCountersRef, Traffic, Verdict,
+        WorkerSlice, WorkerSlot,
     },
 };
 
@@ -197,13 +197,13 @@ impl Object for State {
     type Config = StateConfig;
     type Prepared<'p> = StatePrepared<'p>;
 
-    fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> StatePrepared<'p> {
+    fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> Result<StatePrepared<'p>, Refusal> {
         let config = cx.config();
-        StatePrepared {
+        Ok(StatePrepared {
             slot: config.workers.handle(cx),
             region: config.regions.handle(cx),
             gauge: config.gauge.resolve(cx),
-        }
+        })
     }
 }
 
@@ -340,8 +340,8 @@ impl Module for PassOnly {
         batch.dispatch(|_| Verdict::Pass);
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Handles<'p> {
-        Handles::new(cx)
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Handles<'p>, Refusal> {
+        Ok(Handles::new(cx))
     }
 }
 
@@ -357,8 +357,8 @@ impl Module for PassAll {
         batch.pass_all();
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Handles<'p> {
-        Handles::new(cx)
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Handles<'p>, Refusal> {
+        Ok(Handles::new(cx))
     }
 }
 
@@ -377,8 +377,8 @@ impl Module for WorkerRead {
         });
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Handles<'p> {
-        Handles::new(cx)
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Handles<'p>, Refusal> {
+        Ok(Handles::new(cx))
     }
 }
 
@@ -399,8 +399,8 @@ impl Module for TrafficOpenedBefore {
         });
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Handles<'p> {
-        Handles::new(cx)
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Handles<'p>, Refusal> {
+        Ok(Handles::new(cx))
     }
 }
 
@@ -420,8 +420,8 @@ impl Module for TrafficSplitPerPacket {
         });
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Handles<'p> {
-        Handles::new(cx)
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Handles<'p>, Refusal> {
+        Ok(Handles::new(cx))
     }
 }
 
@@ -442,8 +442,8 @@ impl Module for TrafficByValue {
         });
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Handles<'p> {
-        Handles::new(cx)
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Handles<'p>, Refusal> {
+        Ok(Handles::new(cx))
     }
 }
 
@@ -465,8 +465,8 @@ impl Module for ByIdOpenedBefore {
         });
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Handles<'p> {
-        Handles::new(cx)
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Handles<'p>, Refusal> {
+        Ok(Handles::new(cx))
     }
 }
 
@@ -487,8 +487,8 @@ impl Module for ByIdSplitPerPacket {
         });
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Handles<'p> {
-        Handles::new(cx)
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Handles<'p>, Refusal> {
+        Ok(Handles::new(cx))
     }
 }
 
@@ -508,8 +508,8 @@ impl Module for SlotSplitPerPacket {
         });
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Handles<'p> {
-        Handles::new(cx)
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Handles<'p>, Refusal> {
+        Ok(Handles::new(cx))
     }
 }
 
@@ -531,8 +531,8 @@ impl Module for SlotOpenedBefore {
         });
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Handles<'p> {
-        Handles::new(cx)
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Handles<'p>, Refusal> {
+        Ok(Handles::new(cx))
     }
 }
 
@@ -556,8 +556,8 @@ impl Module for RegionSplitPerPacket {
         });
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Handles<'p> {
-        Handles::new(cx)
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Handles<'p>, Refusal> {
+        Ok(Handles::new(cx))
     }
 }
 
@@ -582,8 +582,8 @@ impl Module for RegionOpenedBefore {
         });
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Handles<'p> {
-        Handles::new(cx)
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Handles<'p>, Refusal> {
+        Ok(Handles::new(cx))
     }
 }
 
@@ -646,8 +646,8 @@ impl Module for Tally {
         });
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Handles<'p> {
-        Handles::new(cx)
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Handles<'p>, Refusal> {
+        Ok(Handles::new(cx))
     }
 }
 
@@ -685,8 +685,8 @@ impl Module for Stash {
         });
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Handles<'p> {
-        Handles::new(cx)
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Handles<'p>, Refusal> {
+        Ok(Handles::new(cx))
     }
 }
 
@@ -724,8 +724,8 @@ impl Module for GetMutPerPacket {
         });
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> ObjectSlice<'p, State> {
-        ObjectSlice::new(&cx.config().states, cx)
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<ObjectSlice<'p, State>, Refusal> {
+        Ok(ObjectSlice::new(&cx.config().states, cx))
     }
 }
 

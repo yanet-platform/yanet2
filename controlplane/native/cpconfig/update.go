@@ -8,6 +8,7 @@ import (
 	"os"
 	"runtime"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
@@ -84,9 +85,75 @@ var (
 	ErrCountersApart = errors.New("counters of a device entry stand apart")
 )
 
-// Deliver hands a published generation's contexts to the workers of a
-// dataplane that runs worker rounds on request, under its round lock.
-type Deliver func(dp *layout.DpConfig, gen *layout.CpConfigGen)
+// PrepareError is the dataplane's refusal of a generation an update or a
+// delete proposed. Nothing is published and the generation in use stays.
+//
+// It unwraps to the refusal's errno and to ErrPrecondition, as C refuses
+// it as a failed precondition.
+type PrepareError struct {
+	// Gen is the number of the refused generation.
+	Gen uint64
+	// Kind is what refused: "module", "object", or empty for the whole
+	// generation.
+	Kind string
+	// Type and Name identify the module or the object that refused.
+	Type string
+	Name string
+	// Worker is the worker whose context refused, or -1 for a refusal
+	// before any worker's preparation.
+	Worker int
+	// Errno is the refusal's errno.
+	Errno syscall.Errno
+}
+
+// newPrepareError reads the dataplane's verdict on a refused generation.
+func newPrepareError(gen *layout.CpConfigGen) *PrepareError {
+	verdict := &gen.Verdict
+	refusal := &PrepareError{
+		Gen:    gen.Gen,
+		Worker: int(verdict.Worker),
+		Errno:  syscall.Errno(verdict.Error),
+	}
+	switch verdict.Kind {
+	case layout.CpConfigGenVerdictModule:
+		refusal.Kind = "module"
+	case layout.CpConfigGenVerdictObject:
+		refusal.Kind = "object"
+	}
+	if refusal.Kind != "" {
+		refusal.Type = shm.String(verdict.Type[:])
+		refusal.Name = shm.String(verdict.Name[:])
+	}
+	return refusal
+}
+
+func (m *PrepareError) Error() string {
+	if m.Kind == "" {
+		return fmt.Sprintf("dataplane refused generation %d: %v", m.Gen, m.Errno)
+	}
+	if m.Worker < 0 {
+		return fmt.Sprintf("dataplane refused generation %d: %s %s:%s: %v", m.Gen, m.Kind, m.Type, m.Name, m.Errno)
+	}
+	return fmt.Sprintf(
+		"dataplane refused generation %d: %s %s:%s on worker %d: %v",
+		m.Gen,
+		m.Kind,
+		m.Type,
+		m.Name,
+		m.Worker,
+		m.Errno,
+	)
+}
+
+func (m *PrepareError) Unwrap() []error { return []error{m.Errno, ErrPrecondition} }
+
+// Deliver proposes a built generation to a dataplane that runs worker
+// rounds on request: under its round lock it prepares the generation and,
+// once accepted, hands each worker its context.
+//
+// It answers through the generation's verdict and returns an error for a
+// refusal or a failed delivery.
+type Deliver func(dp *layout.DpConfig, gen *layout.CpConfigGen) error
 
 // UpdateOption configures an update or a delete.
 type UpdateOption func(*updateOptions)
@@ -96,12 +163,14 @@ type updateOptions struct {
 	GenerationCheck GenerationCheck
 }
 
-// WithDelivery hands the workers' contexts to a dataplane that runs
-// worker rounds on request, as C's publication does for it.
+// WithDelivery proposes generations to a dataplane that runs worker
+// rounds on request and hands the workers' contexts to it, as C's
+// publication does for it.
 //
 // Such a dataplane, an in-process harness, has no assigner of its own to
-// deliver them, and Go cannot run its commit handlers, so an update to it
-// needs this option. A dataplane with workers of its own ignores it.
+// prepare and deliver them, and Go cannot run its commit handlers, so an
+// update to it needs this option. A dataplane with workers of its own
+// ignores it.
 func WithDelivery(deliver Deliver) UpdateOption {
 	return func(m *updateOptions) {
 		m.Deliver = deliver
@@ -277,8 +346,7 @@ func publish(instance *zone.Instance, options []UpdateOption, update change) err
 	// C: a displaced owner whose hold was its last reference drains here,
 	// and the sweep after the install reclaims it at once.
 	releaseOwners(owners)
-	install(cp, dp, m.gen, old, opts.Deliver)
-	return nil
+	return install(cp, dp, m.gen, old, opts.Deliver)
 }
 
 // unpinned runs a cut on the published generation when no reader pins
@@ -419,19 +487,71 @@ func releaseOwners(owners []*layout.Agent) {
 	}
 }
 
-// install publishes a built generation, returns once every worker runs
-// it and retires the one it replaces, as cp_config_gen_install does.
-func install(cp *layout.CpConfig, dp *layout.DpConfig, gen, old *layout.CpConfigGen, deliver Deliver) {
+// install proposes a built generation to the dataplane, publishes it once
+// accepted, returns once every worker runs it and retires the one it
+// replaces, as cp_config_gen_install does.
+//
+// A refused generation, or one a delivery leaves unanswered, is freed and
+// nothing is published. An accepted one is published even when its
+// delivery reports an error, since the dataplane runs it.
+func install(cp *layout.CpConfig, dp *layout.DpConfig, gen, old *layout.CpConfigGen, deliver Deliver) error {
+	if err := propose(cp, dp, gen, deliver); err != nil {
+		teardown.FreeGeneration(cp, gen)
+		return err
+	}
+
 	shm.LockSpin(&cp.GenLock.Locked)
 	cp.CpConfigGen.Store(gen)
 	shm.UnlockSpin(&cp.GenLock.Locked)
 
-	if dp.ExternalWorkerRounds {
-		deliver(dp, gen)
-	} else {
+	if !dp.ExternalWorkerRounds {
 		waitForWorkers(dp, gen)
 	}
 	retire(cp, old)
+	return nil
+}
+
+// propose hands a built generation to the dataplane and returns its
+// verdict, as dp_config_propose_gen does.
+//
+// The verdict goes back to pending before the proposal, which a dataplane
+// with workers of its own takes from the proposal slot and answers on its
+// assigner thread. The wait for it yields first, then sleeps a
+// millisecond between checks, with no timeout. A harness is delivered the
+// generation instead, which prepares it and hands it to the workers.
+func propose(cp *layout.CpConfig, dp *layout.DpConfig, gen *layout.CpConfigGen, deliver Deliver) error {
+	gen.Verdict = layout.CpConfigGenVerdict{Worker: -1}
+	atomic.StoreUint32(&gen.Verdict.State, layout.CpConfigGenVerdictPending)
+	if dp.ExternalWorkerRounds {
+		err := deliver(dp, gen)
+		switch atomic.LoadUint32(&gen.Verdict.State) {
+		case layout.CpConfigGenVerdictAccepted:
+			// The harness runs the generation, and its delivery records
+			// any failure of the exchange that follows.
+			return nil
+		case layout.CpConfigGenVerdictRefused:
+			return newPrepareError(gen)
+		}
+		if err == nil {
+			err = fmt.Errorf("the delivery left generation %d unanswered", gen.Gen)
+		}
+		return err
+	}
+
+	cp.Proposal.Store(gen)
+	for attempt := 0; ; attempt++ {
+		switch atomic.LoadUint32(&gen.Verdict.State) {
+		case layout.CpConfigGenVerdictAccepted:
+			return nil
+		case layout.CpConfigGenVerdictRefused:
+			return newPrepareError(gen)
+		}
+		if attempt < 1024 {
+			runtime.Gosched()
+			continue
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 // retire drops the publication's reference to a replaced generation and

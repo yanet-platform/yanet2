@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -160,20 +161,33 @@ struct dataplane_ut_probe_call {
 // The calls the probe's log holds; a call past them is lost.
 #define DATAPLANE_UT_PROBE_LOG_SIZE 64
 
+// How the prepare probe patches a module type.
+struct dataplane_ut_prepare_probe {
+	// Size of the buffer each context of the type gets.
+	uint64_t prepared_size;
+	// Whether the hook logs its calls.
+	bool record;
+	// Positive errno the hook refuses with in the contexts of the
+	// refusing worker, or zero for none.
+	int refusal;
+	uint64_t refusing_worker;
+};
+
 // Probe the per-context prepare pass of a loaded module type.
 //
 // Overrides the prepared buffer size and the execution-context commit hook
-// the type's constructor declared: the hook becomes a recording one, or
-// none when record is zero. The generations published from then on give
-// each context of the type a buffer of the size, and every call of the
-// recording hook is logged for the reader below. Returns 0, or -1 when the
-// dataplane loaded no module type of the name.
+// the type's constructor declared: the hook becomes the probe's, or none
+// when it neither records nor refuses. The generations prepared from then
+// on give each context of the type a buffer of the size, every call of a
+// recording hook is logged for the reader below, and a refusing hook
+// refuses the generation in the contexts of its worker. Returns 0, or -1
+// when the dataplane loaded no module type of the name or the process
+// holds too many patches.
 int
 dataplane_ut_module_prepare_probe(
 	struct dataplane_ut *ut,
 	const char *module,
-	uint64_t prepared_size,
-	int record
+	const struct dataplane_ut_prepare_probe *probe
 );
 
 // Copy the logged calls of the prepare probe in this harness, in call

@@ -28,7 +28,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use yanet_sdk::{
     Batch, BoundCounter, BoundTaggedCounters, CommitCx, Counter, Cx, Device, Gauge, Lpm4, Lpm6, Module, Mutex, Object,
-    ObjectCommitCx, ObjectCounter, ObjectLink, ObjectRef, Open, PerWorker, ShmBox, ShmLayout, TaggedCounter,
+    ObjectCommitCx, ObjectCounter, ObjectLink, ObjectRef, Open, PerWorker, Refusal, ShmBox, ShmLayout, TaggedCounter,
     TaggedCounters, Traffic, Verdict,
 };
 
@@ -219,7 +219,9 @@ impl Module for Fixture {
         }
     }
 
-    fn prepare(_: &CommitCx<'_, Self>) {}
+    fn prepare(_: &CommitCx<'_, Self>) -> Result<(), Refusal> {
+        Ok(())
+    }
 }
 
 /// The configuration of [`Tally`]: a word the commit derives from, three
@@ -318,16 +320,16 @@ impl Module for Tally {
         });
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> StampPrepared<'p> {
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<StampPrepared<'p>, Refusal> {
         let config = cx.config();
-        StampPrepared {
+        Ok(StampPrepared {
             held: config.held.resolve(cx),
             parity: config.parity.resolve(cx),
             stamp: config.word * 2,
             seen: config.seen.handle(cx),
             tagged_held: config.tagged_held.resolve(cx),
             by_id: config.by_id.resolve(cx),
-        }
+        })
     }
 }
 
@@ -401,7 +403,9 @@ impl Module for Fib {
         });
     }
 
-    fn prepare(_: &CommitCx<'_, Self>) {}
+    fn prepare(_: &CommitCx<'_, Self>) -> Result<(), Refusal> {
+        Ok(())
+    }
 }
 
 /// The entries of the route index that the destination of an IPv4 or IPv6
@@ -450,14 +454,14 @@ impl Object for State {
     type Config = StateConfig;
     type Prepared<'p> = StateViewPrepared<'p>;
 
-    fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> StateViewPrepared<'p> {
+    fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> Result<StateViewPrepared<'p>, Refusal> {
         let config = cx.config();
-        StateViewPrepared {
+        Ok(StateViewPrepared {
             seed: config.seed,
             worker: config.workers.handle(cx),
             region: config.regions.handle(cx),
             held: config.held.resolve(cx),
-        }
+        })
     }
 }
 
@@ -528,7 +532,7 @@ impl Module for Stash {
         });
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> ObjectRef<'p, State> {
-        cx.config().state.handle(cx)
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<ObjectRef<'p, State>, Refusal> {
+        Ok(cx.config().state.handle(cx))
     }
 }

@@ -394,9 +394,12 @@ forward_test_config(struct cp_module **cp_module, yanet_error **err) {
 	memset(prepared, 0, sizeof(*prepared));
 	SET_OFFSET_OF(&fuzz_params.module_ectx.module_prepared, prepared);
 	fuzz_params.module_ectx.abs_module_prepared = prepared;
-	fuzz_params.module->commit_ectx_handler(
-		&fuzz_params.module_ectx, &config->cp_module
-	);
+	if (fuzz_params.module->commit_ectx_handler(
+		    &fuzz_params.module_ectx, &config->cp_module
+	    ) != 0) {
+		memory_bfree(&fuzz_params.mctx, prepared, sizeof(*prepared));
+		goto fail;
+	}
 
 	*cp_module = (struct cp_module *)config;
 	return 0;

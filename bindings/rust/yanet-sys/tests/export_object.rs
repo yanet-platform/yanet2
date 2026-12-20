@@ -9,7 +9,7 @@ use core::ffi::{CStr, c_void};
 
 use yanet_sys::{
     bindings,
-    dp::{__private::new_object, Object, ObjectCommitCx},
+    dp::{__private::new_object, Object, ObjectCommitCx, Refusal},
 };
 
 /// An object type of one word, with no prepared value.
@@ -20,7 +20,9 @@ impl Object for Exported {
     type Config = u64;
     type Prepared<'p> = ();
 
-    fn prepare(_: &ObjectCommitCx<'_, Self>) {}
+    fn prepare(_: &ObjectCommitCx<'_, Self>) -> Result<(), Refusal> {
+        Ok(())
+    }
 }
 
 /// An object type of one word, with a prepared value of two words.
@@ -31,8 +33,8 @@ impl Object for Prepared {
     type Config = u64;
     type Prepared<'p> = (&'p u64, &'p u64);
 
-    fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> (&'p u64, &'p u64) {
-        (cx.config(), cx.config())
+    fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> Result<(&'p u64, &'p u64), Refusal> {
+        Ok((cx.config(), cx.config()))
     }
 }
 
@@ -45,7 +47,9 @@ impl Object for Longest {
     type Config = u64;
     type Prepared<'p> = ();
 
-    fn prepare(_: &ObjectCommitCx<'_, Self>) {}
+    fn prepare(_: &ObjectCommitCx<'_, Self>) -> Result<(), Refusal> {
+        Ok(())
+    }
 }
 
 yanet_sys::export_object!(name = exported_state, object = Exported);

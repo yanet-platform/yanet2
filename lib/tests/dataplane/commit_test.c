@@ -238,7 +238,7 @@ test_commit_runs_once_per_gen(void) {
 	commit_test_module_runs = 0;
 	commit_test_device_runs = 0;
 
-	dp_config_commit_gen(cfg, &gen);
+	dp_config_prepare_gen(cfg, &gen);
 	TEST_ASSERT_EQUAL(
 		commit_test_module_runs,
 		1,
@@ -250,7 +250,7 @@ test_commit_runs_once_per_gen(void) {
 		"device handler must run once on first commit"
 	);
 
-	dp_config_commit_gen(cfg, &gen);
+	dp_config_prepare_gen(cfg, &gen);
 	TEST_ASSERT_EQUAL(
 		commit_test_module_runs,
 		1,
@@ -283,7 +283,7 @@ test_commit_runs_once_per_gen(void) {
 		"carry device failed"
 	);
 	commit_test_check(&next_gen);
-	dp_config_commit_gen(cfg, &next_gen);
+	dp_config_prepare_gen(cfg, &next_gen);
 	TEST_ASSERT_EQUAL(
 		commit_test_module_runs,
 		1,
@@ -335,7 +335,7 @@ test_commit_runs_for_new_items_only(void) {
 	commit_test_module_runs = 0;
 	commit_test_device_runs = 0;
 
-	dp_config_commit_gen(cfg, &first_gen);
+	dp_config_prepare_gen(cfg, &first_gen);
 	TEST_ASSERT_EQUAL(commit_test_module_runs, 1, "first module must run");
 	TEST_ASSERT_EQUAL(commit_test_device_runs, 1, "first device must run");
 
@@ -363,7 +363,7 @@ test_commit_runs_for_new_items_only(void) {
 		),
 		"add device failed"
 	);
-	dp_config_commit_gen(cfg, &replaced_gen);
+	dp_config_prepare_gen(cfg, &replaced_gen);
 	TEST_ASSERT_EQUAL(
 		commit_test_module_runs,
 		2,
@@ -416,7 +416,7 @@ test_commit_runs_for_new_items_only(void) {
 		),
 		"add device failed"
 	);
-	dp_config_commit_gen(cfg, &inserted_gen);
+	dp_config_prepare_gen(cfg, &inserted_gen);
 	TEST_ASSERT_EQUAL(
 		commit_test_module_runs,
 		3,
@@ -458,7 +458,7 @@ test_null_handlers_skipped(void) {
 		"add device failed"
 	);
 
-	dp_config_commit_gen(cfg, &gen);
+	dp_config_prepare_gen(cfg, &gen);
 
 	dataplane_test_fixture_fini(&fixture);
 	return TEST_SUCCESS;
@@ -500,7 +500,7 @@ test_out_of_range_indices_skip(void) {
 	commit_test_module_runs = 0;
 	commit_test_device_runs = 0;
 
-	dp_config_commit_gen(cfg, &gen);
+	dp_config_prepare_gen(cfg, &gen);
 	TEST_ASSERT_EQUAL(
 		commit_test_module_runs,
 		0,
@@ -532,7 +532,7 @@ test_out_of_range_indices_skip(void) {
 		),
 		"add device failed"
 	);
-	dp_config_commit_gen(cfg, &next_gen);
+	dp_config_prepare_gen(cfg, &next_gen);
 	TEST_ASSERT_EQUAL(
 		commit_test_module_runs,
 		1,
@@ -558,7 +558,9 @@ test_null_gen_commits_nothing(void) {
 	);
 	struct dp_config *cfg = &fixture.dp_config;
 
-	dp_config_commit_gen(cfg, NULL);
+	TEST_ASSERT_SUCCESS(
+		dp_config_prepare_gen(cfg, NULL), "absent generation refused"
+	);
 
 	dataplane_test_fixture_fini(&fixture);
 	return TEST_SUCCESS;
@@ -593,7 +595,9 @@ test_external_round_delivery_runs_handlers(void) {
 
 	commit_test_module_runs = 0;
 
-	dp_config_wait_for_gen(cfg, &gen);
+	TEST_ASSERT_SUCCESS(
+		dp_config_deliver_gen(cfg, &gen), "harness delivery refused"
+	);
 	TEST_ASSERT_EQUAL(
 		commit_test_module_runs,
 		1,
@@ -635,7 +639,7 @@ test_wait_completes_on_real_worker(void) {
 		),
 		"add module failed"
 	);
-	dp_config_commit_gen(cfg, &gen);
+	dp_config_prepare_gen(cfg, &gen);
 
 	// Leave the worker in the state the assigner and the worker
 	// itself produce after a delivery: it holds the generation's

@@ -6,7 +6,7 @@
 //! one object each or a slice of linked objects.
 
 use alloc::{vec, vec::Vec};
-use core::{assert_matches, cell::Cell, marker::PhantomData, mem::offset_of};
+use core::{assert_matches, cell::Cell, ffi::c_int, marker::PhantomData, mem::offset_of};
 
 use yanet_sdk::{Open, Storage};
 use yanet_sdk_testing::BlockArena;
@@ -17,13 +17,13 @@ use yanet_shm::{
 use yanet_sys::{
     bindings,
     dp::{
-        __private::ClaimOverlap, AsObjectLink, Batch, BoundCounter, CommitCx, Counter, Cx, Module, Object,
-        ObjectCommitCx, ObjectConfig, ObjectLink, ObjectRef, ObjectSlice, ObjectsMut, PerWorker, Verdict, WorkerSlice,
-        WorkerSlot,
+        __private::CommitRefusal, AsObjectLink, Batch, BoundCounter, CommitCx, Counter, Cx, Module, Object,
+        ObjectCommitCx, ObjectConfig, ObjectLink, ObjectRef, ObjectSlice, ObjectsMut, PerWorker, Refusal, Verdict,
+        WorkerSlice, WorkerSlot,
     },
 };
 
-use crate::common::{Ectx, commit_object, numbered, try_commit_object_of, write};
+use crate::common::{Ectx, commit_object, numbered, object_hook_status, try_commit_object_of, write};
 
 /// Workers the slots are laid out for.
 const WORKERS: usize = 3;
@@ -98,8 +98,8 @@ impl Module for Held {
         });
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
-        cx.config().seen.handle(cx)
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
+        Ok(cx.config().seen.handle(cx))
     }
 }
 
@@ -137,8 +137,8 @@ impl Module for InPlace {
         });
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
-        cx.config().seen.handle(cx)
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
+        Ok(cx.config().seen.handle(cx))
     }
 }
 
@@ -184,8 +184,8 @@ impl Module for Mixed {
         });
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
-        cx.config().seen.handle(cx)
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
+        Ok(cx.config().seen.handle(cx))
     }
 }
 
@@ -215,8 +215,8 @@ impl Object for Budgets {
     type Config = PerWorker<u64>;
     type Prepared<'p> = WorkerSlot<'p, u64>;
 
-    fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> Self::Prepared<'p> {
-        cx.config().handle(cx)
+    fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
+        Ok(cx.config().handle(cx))
     }
 }
 
@@ -238,8 +238,8 @@ impl Module for Linked {
         });
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
-        cx.config().handle(cx)
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
+        Ok(cx.config().handle(cx))
     }
 }
 
@@ -375,8 +375,8 @@ impl Module for LinkHeld {
         });
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
-        cx.config().resolve(cx).handle(cx)
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
+        Ok(cx.config().resolve(cx).handle(cx))
     }
 }
 
@@ -403,8 +403,8 @@ impl Object for Twice {
     type Config = PerWorker<u64>;
     type Prepared<'p> = (WorkerSlot<'p, u64>, WorkerSlot<'p, u64>);
 
-    fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> Self::Prepared<'p> {
-        (cx.config().handle(cx), cx.config().handle(cx))
+    fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
+        Ok((cx.config().handle(cx), cx.config().handle(cx)))
     }
 }
 
@@ -421,7 +421,22 @@ fn test_per_worker_handles_of_one_field_resolved_twice_are_refused() {
         try_commit_object_of::<Twice>(arena, object_ectx, object)
     };
 
-    assert_matches!(committed, Err(ClaimOverlap));
+    assert_matches!(committed, Err(CommitRefusal::Overlap(..)));
+}
+
+/// verifies that the commit hook refuses the generation with `EINVAL` over a
+/// prepared value whose handles overlap.
+#[test]
+fn test_commit_hook_refuses_an_overlap_with_einval() {
+    let arena = BlockArena::new();
+
+    // SAFETY: as for the commit above, through the type's hook.
+    let status = unsafe {
+        let (object_ectx, object, _) = lay_out_budgets::<Twice>(arena, 1);
+        object_hook_status::<Twice>(arena, object_ectx, object)
+    };
+
+    assert_eq!(-(bindings::EINVAL as c_int), status);
 }
 
 /// Configuration of a module linking two objects of per-worker budgets.
@@ -447,15 +462,15 @@ impl Module for Pairing {
         batch.dispatch(|_| Verdict::Pass);
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
-        (cx.config().first.handle(cx), cx.config().second.handle(cx))
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
+        Ok((cx.config().first.handle(cx), cx.config().second.handle(cx)))
     }
 }
 
 /// The commit of a module's handles on the objects its two link fields name:
 /// one object, through the one link index both fields share, as the control
 /// plane links an object once per type and name, or two objects of their own.
-fn commit_pairing(shared: bool) -> Result<(), ClaimOverlap> {
+fn commit_pairing(shared: bool) -> Result<(), CommitRefusal> {
     let config: &[u64] = if shared { &[0, 0] } else { &[0, 1] };
     // SAFETY: the configuration names links 0 and, unless shared, 1, which the
     // setup lays out to objects of the budgets type; the module redirects no
@@ -478,7 +493,7 @@ fn commit_pairing(shared: bool) -> Result<(), ClaimOverlap> {
 /// link fields naming it.
 #[test]
 fn test_per_worker_handles_of_one_object_through_two_link_fields_are_refused() {
-    assert_matches!(commit_pairing(true), Err(ClaimOverlap));
+    assert_matches!(commit_pairing(true), Err(CommitRefusal::Overlap(..)));
 }
 
 /// verifies that a commit accepts a module's handles on two objects of one
@@ -497,8 +512,8 @@ impl Object for Seed {
     type Config = u64;
     type Prepared<'p> = &'p u64;
 
-    fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> Self::Prepared<'p> {
-        cx.config()
+    fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
+        Ok(cx.config())
     }
 }
 
@@ -525,8 +540,8 @@ impl Module for SeedPairing {
         batch.dispatch(|_| Verdict::Pass);
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
-        (cx.config().first.handle(cx), cx.config().second.handle(cx))
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
+        Ok((cx.config().first.handle(cx), cx.config().second.handle(cx)))
     }
 }
 
@@ -576,7 +591,7 @@ fn test_per_worker_handles_of_one_plain_object_through_two_link_fields_are_refus
     }
     .map(drop);
 
-    assert_matches!(committed, Err(ClaimOverlap));
+    assert_matches!(committed, Err(CommitRefusal::Overlap(..)));
 }
 
 /// Keeps a handle on its worker's slot of the linked object and one on the
@@ -593,8 +608,8 @@ impl Module for Overlap {
         batch.dispatch(|_| Verdict::Pass);
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
-        (cx.config().resolve(cx).handle(cx), cx.config().handle(cx))
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
+        Ok((cx.config().resolve(cx).handle(cx), cx.config().handle(cx)))
     }
 }
 
@@ -612,7 +627,7 @@ fn test_per_worker_handle_overlapping_a_linked_objects_handle_is_refused() {
     }
     .map(drop);
 
-    assert_matches!(committed, Err(ClaimOverlap));
+    assert_matches!(committed, Err(CommitRefusal::Overlap(..)));
 }
 
 /// Values in a worker's region.
@@ -711,8 +726,8 @@ impl Module for Spread {
         });
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
-        cx.config().table.handle(cx)
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
+        Ok(cx.config().table.handle(cx))
     }
 }
 
@@ -759,8 +774,8 @@ impl Object for Flows {
     type Config = Regions;
     type Prepared<'p> = WorkerSlice<'p, u64>;
 
-    fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> Self::Prepared<'p> {
-        cx.config().table.handle(cx)
+    fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
+        Ok(cx.config().table.handle(cx))
     }
 }
 
@@ -782,8 +797,8 @@ impl Module for LinkedFlows {
         });
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
-        cx.config().handle(cx)
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
+        Ok(cx.config().handle(cx))
     }
 }
 
@@ -941,16 +956,16 @@ impl Module for Tracker {
         });
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> TrackingPrepared<'p> {
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<TrackingPrepared<'p>, Refusal> {
         let config = cx.config();
         let distinct = config.draining.index() != config.active.index();
-        TrackingPrepared {
+        Ok(TrackingPrepared {
             step: 2,
             hits: config.hits.resolve(cx),
             own: config.own.handle(cx),
             active: config.active.handle(cx),
             draining: distinct.then(|| config.draining.handle(cx)),
-        }
+        })
     }
 }
 
@@ -1088,9 +1103,9 @@ impl Module for RepeatedRegion {
         batch.dispatch(|_| Verdict::Pass);
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
         let config = cx.config();
-        (config.own.handle(cx), config.values.handle(cx))
+        Ok((config.own.handle(cx), config.values.handle(cx)))
     }
 }
 
@@ -1105,7 +1120,7 @@ fn test_derived_storage_rejects_overlap_of_only_the_region() {
         })
     };
 
-    assert_matches!(committed.map(drop), Err(ClaimOverlap));
+    assert_matches!(committed.map(drop), Err(CommitRefusal::Overlap(..)));
 }
 
 /// The view of a module keeping a handle on each object its two links name.
@@ -1135,12 +1150,12 @@ impl Module for BothKept {
         });
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> BothPrepared<'p> {
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<BothPrepared<'p>, Refusal> {
         let config = cx.config();
-        BothPrepared {
+        Ok(BothPrepared {
             active: config.active.handle(cx),
             draining: config.draining.handle(cx),
-        }
+        })
     }
 }
 
@@ -1153,7 +1168,7 @@ fn test_derived_view_of_two_handles_on_one_object_is_refused() {
         unsafe { Ectx::<BothKept>::try_on_worker(1, config, setup) }.map(drop)
     });
 
-    assert_matches!(committed, Err(ClaimOverlap));
+    assert_matches!(committed, Err(CommitRefusal::Overlap(..)));
 }
 
 /// verifies that a commit accepts a derived view's handles on two objects of
@@ -1245,7 +1260,7 @@ fn commit_fleet<M: Module>(
     words: &[u64],
     len: usize,
     objects: usize,
-) -> Result<(Ectx<M>, Vec<usize>), ClaimOverlap> {
+) -> Result<(Ectx<M>, Vec<usize>), CommitRefusal> {
     let blocks = Cell::new(Vec::new());
     // SAFETY: the setup points the slice at the entries, each of which names
     // a committed object it lays out, as any other link of the words does;
@@ -1261,7 +1276,7 @@ fn commit_fleet<M: Module>(
 
 /// The commit of a module of type `M` over a slice of the links, of as many
 /// objects as the highest link names.
-fn commit_links<M: Module>(links: &[u64]) -> Result<(Ectx<M>, Vec<usize>), ClaimOverlap> {
+fn commit_links<M: Module>(links: &[u64]) -> Result<(Ectx<M>, Vec<usize>), CommitRefusal> {
     let objects = links.iter().max().map_or(0, |&max| max as usize + 1);
     commit_fleet::<M>(&[0, 0], links, links.len(), objects)
 }
@@ -1297,10 +1312,10 @@ impl Module for Picker {
         });
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> PickedPrepared<'p> {
-        PickedPrepared {
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<PickedPrepared<'p>, Refusal> {
+        Ok(PickedPrepared {
             budgets: ObjectSlice::new(&cx.config().budgets, cx),
-        }
+        })
     }
 }
 
@@ -1320,7 +1335,10 @@ fn test_object_slice_opens_the_object_of_each_entry_by_index() {
 /// twice.
 #[test]
 fn test_object_slice_of_one_object_linked_twice_is_refused() {
-    assert_matches!(commit_links::<Picker>(&[0, 1, 0]).map(drop), Err(ClaimOverlap));
+    assert_matches!(
+        commit_links::<Picker>(&[0, 1, 0]).map(drop),
+        Err(CommitRefusal::Overlap(..))
+    );
 }
 
 /// verifies that a slice of no entries commits, claims nothing and opens to
@@ -1362,10 +1380,10 @@ impl Module for Sweeper {
         batch.dispatch(|_| Verdict::Pass);
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> PickedPrepared<'p> {
-        PickedPrepared {
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<PickedPrepared<'p>, Refusal> {
+        Ok(PickedPrepared {
             budgets: ObjectSlice::new(&cx.config().budgets, cx),
-        }
+        })
     }
 }
 
@@ -1416,15 +1434,15 @@ impl Module for Mixer {
         });
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
         let config = cx.config();
-        (ObjectSlice::new(&config.budgets, cx), config.extra.handle(cx))
+        Ok((ObjectSlice::new(&config.budgets, cx), config.extra.handle(cx)))
     }
 }
 
 /// The commit of a mixing module over a slice of links 0 and 1 and an extra
 /// link, over objects 0 to 2, and their slot blocks.
-fn commit_mixer(extra: u64) -> Result<(Ectx<Mixer>, Vec<usize>), ClaimOverlap> {
+fn commit_mixer(extra: u64) -> Result<(Ectx<Mixer>, Vec<usize>), CommitRefusal> {
     commit_fleet::<Mixer>(&[0, 0, extra], &[0, 1], 2, 3)
 }
 
@@ -1443,7 +1461,7 @@ fn test_object_slice_next_to_a_handle_on_another_object_is_accepted() {
 /// objects.
 #[test]
 fn test_object_slice_sharing_an_object_with_another_handle_is_refused() {
-    assert_matches!(commit_mixer(1).map(drop), Err(ClaimOverlap));
+    assert_matches!(commit_mixer(1).map(drop), Err(CommitRefusal::Overlap(..)));
 }
 
 /// Keeps a slice of objects and a handle of its own on the extra object's
@@ -1459,18 +1477,18 @@ impl Module for SlotMixer {
         batch.dispatch(|_| Verdict::Pass);
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
         let config = cx.config();
-        (
+        Ok((
             ObjectSlice::new(&config.budgets, cx),
             config.extra.resolve(cx).handle(cx),
-        )
+        ))
     }
 }
 
 /// The commit of a module keeping a slice of links 0 and 1 and a slot handle
 /// of the object of the extra link, over objects 0 to 2.
-fn commit_slot_mixer(extra: u64) -> Result<(), ClaimOverlap> {
+fn commit_slot_mixer(extra: u64) -> Result<(), CommitRefusal> {
     commit_fleet::<SlotMixer>(&[0, 0, extra], &[0, 1], 2, 3).map(drop)
 }
 
@@ -1478,7 +1496,7 @@ fn commit_slot_mixer(extra: u64) -> Result<(), ClaimOverlap> {
 /// of its slice, which that object's prepared value lends.
 #[test]
 fn test_object_slice_next_to_a_handle_on_a_sliced_objects_slot_is_refused() {
-    assert_matches!(commit_slot_mixer(1), Err(ClaimOverlap));
+    assert_matches!(commit_slot_mixer(1), Err(CommitRefusal::Overlap(..)));
 }
 
 /// verifies that a commit accepts a module's handle on the slot of an object
@@ -1533,19 +1551,19 @@ impl Module for Parting {
         });
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> PartsPrepared<'p> {
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<PartsPrepared<'p>, Refusal> {
         let config = cx.config();
-        PartsPrepared {
+        Ok(PartsPrepared {
             all: (!config.all.is_empty()).then(|| ObjectSlice::new(&config.all, cx)),
             weighted: [ObjectSlice::new(&config.weighted, cx)],
-        }
+        })
     }
 }
 
 /// The commit of a parting module whose first slice links objects 0 and 1
 /// and whose second links, weighed 5 and 7, objects 2 and the given one, and
 /// the slot blocks of objects 0 to 3.
-fn commit_parting(last: u64) -> Result<(Ectx<Parting>, Vec<usize>), ClaimOverlap> {
+fn commit_parting(last: u64) -> Result<(Ectx<Parting>, Vec<usize>), CommitRefusal> {
     let blocks = Cell::new(Vec::new());
     // SAFETY: the setup points both slices at entries naming the committed
     // objects it lays out; the module redirects no packet.
@@ -1577,7 +1595,7 @@ fn test_object_slice_in_an_option_and_an_array_of_a_derived_view() {
 /// object.
 #[test]
 fn test_object_slices_sharing_an_object_are_refused() {
-    assert_matches!(commit_parting(1).map(drop), Err(ClaimOverlap));
+    assert_matches!(commit_parting(1).map(drop), Err(CommitRefusal::Overlap(..)));
 }
 
 /// An object of a seed, without a prepared value.
@@ -1588,7 +1606,9 @@ impl Object for Seedless {
     type Config = u64;
     type Prepared<'p> = ();
 
-    fn prepare(_: &ObjectCommitCx<'_, Self>) {}
+    fn prepare(_: &ObjectCommitCx<'_, Self>) -> Result<(), Refusal> {
+        Ok(())
+    }
 }
 
 /// Configuration of a module linking a slice of objects without a prepared
@@ -1630,12 +1650,12 @@ impl Module for Seeding {
         batch.dispatch(|_| Verdict::Pass);
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> SeedsPrepared<'p> {
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<SeedsPrepared<'p>, Refusal> {
         let config = cx.config();
-        SeedsPrepared {
+        Ok(SeedsPrepared {
             seeds: ObjectSlice::new(&config.seeds, cx),
             total: config.total.handle(cx),
-        }
+        })
     }
 }
 
@@ -1748,8 +1768,8 @@ impl<E: AsObjectLink<Budgets> + ShmLayout + Sync + 'static> Module for Entries<E
         batch.dispatch(|_| Verdict::Pass);
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
-        ObjectSlice::new(&cx.config().budgets, cx)
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
+        Ok(ObjectSlice::new(&cx.config().budgets, cx))
     }
 }
 

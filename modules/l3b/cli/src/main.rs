@@ -19,13 +19,27 @@ use ync::{
 };
 
 mod document;
+mod v2;
+
+#[cfg(test)]
+mod v2_test;
+
+#[cfg(test)]
+use {http_body as _, serde_json as _, tempfile as _, tokio as _};
+
+#[allow(clippy::std_instead_of_core, non_snake_case)]
+pub mod l3bpb_v2 {
+    tonic::include_proto!("modules.l3b.controlplane.l3bpb.v2");
+}
+
+// YAML null and the quoted name "null" have distinct meanings.
+fn deserialize_required_string<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    document::scalar::<D, Option<String>>(deserializer)?
+        .ok_or_else(|| serde::de::Error::custom("a required string must not be null; quote it for that name"))
+}
 
 #[cfg(test)]
 mod test;
-
-// These dependencies are exercised by the public-command integration tests.
-#[cfg(test)]
-use {serde_json as _, tokio as _};
 
 #[allow(clippy::std_instead_of_core, non_snake_case)]
 pub mod l3bpb {
@@ -52,6 +66,8 @@ pub struct Cmd {
 
 #[derive(Debug, Clone, Parser)]
 pub enum ModeCmd {
+    /// Manage L3B resources through the v2 API.
+    V2(v2::V2Cmd),
     /// Create a named virtual service.
     CreateService(ServiceCmd),
     /// Replace a named virtual service.
@@ -81,6 +97,7 @@ pub enum ModeCmd {
 impl ModeCmd {
     fn action(&self) -> &'static str {
         match self {
+            Self::V2(..) => "v2",
             Self::CreateService(..) => "create-service",
             Self::UpdateService(..) => "update-service",
             Self::DeleteService(..) => "delete-service",
@@ -578,6 +595,9 @@ fn main() -> std::process::ExitCode {
 }
 
 async fn run(cmd: Cmd) -> Result<(), Error> {
+    if let ModeCmd::V2(command) = cmd.mode {
+        return v2::run(&cmd.connection, command).await;
+    }
     let action = cmd.mode.action();
     match &cmd.mode {
         ModeCmd::ValidateService(validation) => {
@@ -617,7 +637,7 @@ async fn run(cmd: Cmd) -> Result<(), Error> {
         ModeCmd::UpdateRealServerWeight(cmd) => service.update_real_server_weight(cmd).await,
         ModeCmd::ListSessions(cmd) => service.list_sessions(cmd).await,
         ModeCmd::ShowService(cmd) => service.show_service(cmd).await,
-        ModeCmd::ValidateService(..) | ModeCmd::ValidateModuleConfig(..) => unreachable!(),
+        ModeCmd::V2(..) | ModeCmd::ValidateService(..) | ModeCmd::ValidateModuleConfig(..) => unreachable!(),
     }
 }
 

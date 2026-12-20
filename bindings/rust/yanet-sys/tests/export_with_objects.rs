@@ -6,7 +6,7 @@ use core::ffi::{CStr, c_void};
 
 use yanet_sys::{
     bindings,
-    dp::{Batch, CommitCx, Cx, Module, Object, ObjectCommitCx, Verdict},
+    dp::{Batch, CommitCx, Cx, Module, Object, ObjectCommitCx, Refusal, Verdict},
 };
 
 /// A module with no prepared value, which carries both object types below.
@@ -19,7 +19,9 @@ impl Module for Carrier {
     fn handle(_: &mut Cx<'_, Self>, batch: &mut Batch<'_>) {
         batch.dispatch(|_| Verdict::Pass);
     }
-    fn prepare(_: &CommitCx<'_, Self>) {}
+    fn prepare(_: &CommitCx<'_, Self>) -> Result<(), Refusal> {
+        Ok(())
+    }
 }
 
 /// An object type of one word, with no prepared value.
@@ -30,7 +32,9 @@ impl Object for Table {
     type Config = u64;
     type Prepared<'p> = ();
 
-    fn prepare(_: &ObjectCommitCx<'_, Self>) {}
+    fn prepare(_: &ObjectCommitCx<'_, Self>) -> Result<(), Refusal> {
+        Ok(())
+    }
 }
 
 /// An object type of one word, with a prepared value of two words.
@@ -41,8 +45,8 @@ impl Object for Set {
     type Config = u64;
     type Prepared<'p> = (&'p u64, &'p u64);
 
-    fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> (&'p u64, &'p u64) {
-        (cx.config(), cx.config())
+    fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> Result<(&'p u64, &'p u64), Refusal> {
+        Ok((cx.config(), cx.config()))
     }
 }
 

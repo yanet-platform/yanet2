@@ -156,8 +156,9 @@ const _: () = {
 ///
 /// The handle is `Send` for `Send` values, as the prepared value travels from
 /// the assigner thread to its worker. It claims every chunk, so a prepared
-/// value of two handles lending one chunk makes the commit hook log it and
-/// panic, which aborts the dataplane.
+/// value of two handles lending one chunk refuses the generation with
+/// `EINVAL`, which the publisher reports with the module or object and the
+/// worker.
 ///
 /// It has no shared-memory layout, so it is never a configuration field,
 /// which would outlive the blocks it points into:

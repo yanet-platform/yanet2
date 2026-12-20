@@ -403,7 +403,7 @@ acl_handle_packets(
 // the context: the counters, the state table links and the classes that
 // hold for every packet of the context. An unknown worker links no
 // stash, so no sync record is written on that context.
-static void
+static int
 acl_module_commit_ectx(
 	struct module_ectx *module_ectx, struct cp_module *cp_module
 ) {
@@ -415,7 +415,7 @@ acl_module_commit_ectx(
 	// state: no state table, no rule counter handle array.
 	struct acl_prepared *prepared = module_ectx->abs_module_prepared;
 	if (prepared == NULL) {
-		return;
+		return 0;
 	}
 
 	struct counter_storage *counter_storage =
@@ -525,6 +525,7 @@ acl_module_commit_ectx(
 			fragment
 		);
 	}
+	return 0;
 }
 
 static void

@@ -6,7 +6,7 @@ use core::mem::{offset_of, size_of};
 use yanet_shm::{rel::RelPtr, shm::ShmLayout};
 use yanet_sys::{
     bindings,
-    dp::{Batch, CommitCx, Cx, Module, TaggedCounters, TaggedCountersRef, Traffic, Verdict},
+    dp::{Batch, CommitCx, Cx, Module, Refusal, TaggedCounters, TaggedCountersRef, Traffic, Verdict},
 };
 
 use crate::common::{Ectx, numbered, write};
@@ -42,8 +42,8 @@ impl Module for Tally {
         });
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
-        cx.config().by_id.resolve(cx)
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
+        Ok(cx.config().by_id.resolve(cx))
     }
 }
 

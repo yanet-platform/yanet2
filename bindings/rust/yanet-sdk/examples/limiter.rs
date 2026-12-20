@@ -14,7 +14,7 @@ use core::net::Ipv4Addr;
 
 use yanet_sdk::{
     Batch, BoundCounter, CommitCx, Counter, Cx, Module, Object, ObjectCommitCx, ObjectCounter, ObjectLink, Open,
-    PerWorker, ShmBox, ShmLayout, Traffic, Verdict,
+    PerWorker, Refusal, ShmBox, ShmLayout, Traffic, Verdict,
 };
 
 /// A destination network, as the control plane writes it.
@@ -78,13 +78,13 @@ impl Object for SessionTable {
     type Config = SessionsConfig;
     type Prepared<'p> = SessionsPrepared<'p>;
 
-    fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> SessionsPrepared<'p> {
+    fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> Result<SessionsPrepared<'p>, Refusal> {
         let config = cx.config();
-        SessionsPrepared {
+        Ok(SessionsPrepared {
             ttl: config.ttl,
             last_used: config.last_used.handle(cx),
             started: config.started.resolve(cx),
-        }
+        })
     }
 }
 
@@ -143,16 +143,16 @@ impl Module for Limiter {
     type Config = Config;
     type Prepared<'p> = LimitsPrepared<'p>;
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> LimitsPrepared<'p> {
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<LimitsPrepared<'p>, Refusal> {
         let config = cx.config();
-        LimitsPrepared {
+        Ok(LimitsPrepared {
             networks: config.networks.resolve(cx),
             budget: config.budget,
             used: config.used.handle(cx),
             passed: config.passed.resolve(cx),
             dropped: config.dropped.resolve(cx),
             sessions: config.sessions.handle(cx),
-        }
+        })
     }
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {

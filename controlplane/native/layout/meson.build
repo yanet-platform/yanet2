@@ -142,8 +142,9 @@ if native_layout_archs.has_key(host_machine.cpu_family()) and import('fs').is_sa
   ]
   # The enumerations of c/types.c that carry the values a native attach
   # expects, the block allocator's geometry, the module configurations'
-  # values, those of the state maps and fwstate and the id of no counter.
-  native_layout_constants = ['native_layout_u64', 'native_layout_u32', 'native_layout_allocator', 'native_layout_modules', 'native_layout_state', 'native_layout_counters']
+  # values, those of the state maps and fwstate, the id of no counter and
+  # the dataplane's verdict on a proposed generation.
+  native_layout_constants = ['native_layout_u64', 'native_layout_u32', 'native_layout_allocator', 'native_layout_modules', 'native_layout_state', 'native_layout_counters', 'native_layout_verdict']
   native_layout_dir = meson.current_source_dir()
 
   native_layout_helperproto_types = executable(

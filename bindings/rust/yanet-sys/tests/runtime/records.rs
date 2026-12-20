@@ -15,7 +15,9 @@ use core::{
 
 use yanet_sdk::{Open, ShmLayout, Storage};
 use yanet_sdk_testing::BlockArena;
-use yanet_sys::dp::{__private::ClaimOverlap, Batch, Chunks, ChunksMut, CommitCx, Cx, Module, PerWorker, Verdict};
+use yanet_sys::dp::{
+    __private::CommitRefusal, Batch, Chunks, ChunksMut, CommitCx, Cx, Module, PerWorker, Refusal, Verdict,
+};
 
 use crate::common::{Ectx, numbered, write};
 
@@ -311,8 +313,8 @@ impl Module for Keeper {
         });
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
-        cx.config().handle(cx)
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
+        Ok(cx.config().handle(cx))
     }
 }
 
@@ -321,7 +323,7 @@ impl Module for Keeper {
 fn keepers(
     limit: u64,
     point: impl Fn(&'static BlockArena, usize, &Blocks),
-) -> Result<(Vec<Ectx<Keeper>>, Vec<Blocks>), ClaimOverlap> {
+) -> Result<(Vec<Ectx<Keeper>>, Vec<Blocks>), CommitRefusal> {
     let mut blocks = Vec::new();
     // SAFETY: the setup lays out the field the configuration starts with, a
     // record for every worker, which `point` keeps valid. The module needs no
@@ -388,7 +390,7 @@ fn test_record_per_worker_overlap_of_a_slice_and_a_chunk_is_refused() {
         unsafe { write(arena, values, [first as isize - values as isize, 3]) };
     });
 
-    assert_matches!(committed.map(drop), Err(ClaimOverlap));
+    assert_matches!(committed.map(drop), Err(CommitRefusal::Overlap(..)));
 }
 
 /// verifies that a record of a null table and a null slice, one of no counts
@@ -448,8 +450,8 @@ impl Module for Midcall {
         });
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
-        cx.config().handle(cx)
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Self::Prepared<'p>, Refusal> {
+        Ok(cx.config().handle(cx))
     }
 }
 

@@ -260,7 +260,7 @@ struct forward_module {
  * module that was never updated holds no classifier to resolve, and its
  * table stays zeroed.
  */
-static void
+static int
 forward_module_commit_ectx(
 	struct module_ectx *module_ectx, struct cp_module *cp_module
 ) {
@@ -269,7 +269,7 @@ forward_module_commit_ectx(
 	// one.
 	struct forward_prepared *prepared = module_ectx->abs_module_prepared;
 	if (prepared == NULL) {
-		return;
+		return 0;
 	}
 
 	struct forward_module_config *config = container_of(
@@ -277,7 +277,7 @@ forward_module_commit_ectx(
 	);
 	const struct fwd_classifier_core *core = &config->classifier_core;
 	if (ADDR_OF(&core->joint.values) == NULL) {
-		return;
+		return 0;
 	}
 
 	const uint32_t dev_class = fwd_lookup_device(
@@ -290,6 +290,7 @@ forward_module_commit_ectx(
 			fwd_lookup_vlan(&core->vlan_attr, vlan)
 		);
 	}
+	return 0;
 }
 
 static void
