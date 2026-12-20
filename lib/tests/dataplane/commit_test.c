@@ -11,6 +11,7 @@
 // refuses the generation.
 
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1046,9 +1047,10 @@ test_vmap_descriptor_joins_new_entity(void) {
 
 // Verifies that an actual extent mapping error refuses the generation.
 //
-// Closing the backing descriptor after attachment makes the extent mapping
-// fail with EBADF after reservation. The refusal names the module, leaves
-// no mount behind and records no commit.
+// Sealing the backing file against new writable mappings after attachment
+// lets the reservation succeed and makes the first extent mapping fail with
+// EPERM. The refusal names the module, leaves no mount behind and records
+// no commit.
 static int
 test_vmap_mmap_failure_refuses_with_errno(void) {
 	struct dataplane_test_fixture fixture;
@@ -1061,7 +1063,9 @@ test_vmap_mmap_failure_refuses_with_errno(void) {
 	TEST_ASSERT(raw_page > 0, "invalid host page size");
 	const size_t page = (size_t)raw_page;
 	const size_t backing_size = 6 * page;
-	int fd = memfd_create("commit_test_vmap_ebadf", MFD_CLOEXEC);
+	int fd = memfd_create(
+		"commit_test_vmap_sealed", MFD_CLOEXEC | MFD_ALLOW_SEALING
+	);
 	TEST_ASSERT(fd >= 0, "memfd_create failed");
 	TEST_ASSERT_SUCCESS(ftruncate(fd, (off_t)backing_size), "ftruncate");
 	uint8_t *backing = mmap(
@@ -1101,11 +1105,13 @@ test_vmap_mmap_failure_refuses_with_errno(void) {
 	cp_module.entity.vmap_id = 1;
 	cp_module.entity.vmap_extent_count = 2;
 
-	// Close the backing descriptor so extent mapping fails with EBADF.
-	close(fd);
+	// Seal the backing file so extent mapping fails with EPERM.
+	TEST_ASSERT_SUCCESS(
+		fcntl(fd, F_ADD_SEALS, F_SEAL_FUTURE_WRITE), "seal failed"
+	);
 	TEST_ASSERT_EQUAL(
 		dp_config_prepare_gen(cfg, &gen1),
-		-EBADF,
+		-EPERM,
 		"the mapping error must refuse the generation with its errno"
 	);
 	TEST_ASSERT_EQUAL(
@@ -1128,6 +1134,7 @@ test_vmap_mmap_failure_refuses_with_errno(void) {
 
 	dp_vmap_detach_storage(cfg);
 	munmap(backing, backing_size);
+	close(fd);
 	dataplane_test_fixture_fini(&fixture);
 	return TEST_SUCCESS;
 }

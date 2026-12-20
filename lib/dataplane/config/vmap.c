@@ -363,28 +363,22 @@ dp_vmap_mount(
 		return dp_vmap_refuse(pass, info, ENOMEM);
 	}
 
-	// Over-reserve one page to align the base, then trim the slack.
-	const size_t page = (size_t)zone->page_size;
-	void *raw =
+	// Reserve through the backing file, whose page size the kernel aligns
+	// a mapping to. No reservation is charged to the huge page pool, and
+	// the extents replace the whole range, so the reserve never faults.
+	void *reserve =
 		mmap(NULL,
-		     bytes + page,
+		     bytes,
 		     PROT_NONE,
-		     MAP_PRIVATE | MAP_ANONYMOUS,
-		     -1,
-		     0);
-	if (raw == MAP_FAILED) {
+		     MAP_PRIVATE | MAP_NORESERVE,
+		     zone->storage_fd,
+		     (off_t)zone->storage_file_offset);
+	if (reserve == MAP_FAILED) {
 		int err = errno;
 		free(entry);
 		return dp_vmap_refuse(pass, info, err);
 	}
-	uintptr_t vbase = ((uintptr_t)raw + page - 1) & ~(uintptr_t)(page - 1);
-	size_t leading = (size_t)(vbase - (uintptr_t)raw);
-	if (leading > 0) {
-		munmap(raw, leading);
-	}
-	if (page - leading > 0) {
-		munmap((void *)(vbase + bytes), page - leading);
-	}
+	const uintptr_t vbase = (uintptr_t)reserve;
 
 	// Map each extent over its slice of the reservation in list order.
 	uintptr_t cursor = vbase;

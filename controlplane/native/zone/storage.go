@@ -211,6 +211,7 @@ func (m *Instance) MapExtents(extents []layout.ShmVmapExtent) (*MappedRegion, er
 
 	base := uintptr(unsafe.Pointer(&m.memory[0]))
 	var totalBytes uint64
+	var reserveOffset int64
 	for idx := range extents {
 		block := unsafe.Pointer(extents[idx].Block.Get())
 		size := extents[idx].Bytes
@@ -228,38 +229,33 @@ func (m *Instance) MapExtents(extents []layout.ShmVmapExtent) (*MappedRegion, er
 		if size > math.MaxUint64-totalBytes {
 			return nil, syscall.EINVAL
 		}
+		if idx == 0 {
+			reserveOffset = int64(fileOffset)
+		}
 		totalBytes += size
 	}
-	if totalBytes == 0 || pageSize > uint64(math.MaxInt) || totalBytes > uint64(math.MaxInt)-pageSize {
+	if totalBytes > uint64(math.MaxInt) {
 		return nil, syscall.EINVAL
 	}
 
-	reserveLength := uintptr(totalBytes + pageSize)
-	raw, err := unix.MmapPtr(
-		-1,
-		0,
+	// Reserve through the backing file, whose page size the kernel aligns a
+	// mapping to. No reservation is charged to the huge page pool, and the
+	// extents replace the whole range, so the reserve never faults.
+	fd := int(m.file.Fd())
+	reserve, err := unix.MmapPtr(
+		fd,
+		reserveOffset,
 		nil,
-		reserveLength,
+		uintptr(totalBytes),
 		unix.PROT_NONE,
-		unix.MAP_PRIVATE|unix.MAP_ANON,
+		unix.MAP_PRIVATE|unix.MAP_NORESERVE,
 	)
 	if err != nil {
+		runtime.KeepAlive(m.file)
 		return nil, err
 	}
-	rawAddress := uintptr(raw)
-	alignedAddress := (rawAddress + uintptr(pageSize) - 1) &^ (uintptr(pageSize) - 1)
-	leading := alignedAddress - rawAddress
-	trailing := reserveLength - leading - uintptr(totalBytes)
-	alignedPointer := unsafe.Add(raw, leading)
-	if leading > 0 {
-		_ = unix.MunmapPtr(raw, leading)
-	}
-	if trailing > 0 {
-		_ = unix.MunmapPtr(unsafe.Add(alignedPointer, uintptr(totalBytes)), trailing)
-	}
 
-	mapped := unsafe.Slice((*byte)(alignedPointer), totalBytes)
-	fd := int(m.file.Fd())
+	mapped := unsafe.Slice((*byte)(reserve), totalBytes)
 	var cursor uintptr
 	for idx := range extents {
 		block := unsafe.Pointer(extents[idx].Block.Get())
@@ -268,13 +264,13 @@ func (m *Instance) MapExtents(extents []layout.ShmVmapExtent) (*MappedRegion, er
 		_, err := unix.MmapPtr(
 			fd,
 			fileOffset,
-			unsafe.Add(alignedPointer, cursor),
+			unsafe.Add(reserve, cursor),
 			size,
 			unix.PROT_READ|unix.PROT_WRITE,
 			unix.MAP_SHARED|unix.MAP_FIXED|unix.MAP_POPULATE,
 		)
 		if err != nil {
-			_ = unix.MunmapPtr(alignedPointer, uintptr(totalBytes))
+			_ = unix.MunmapPtr(reserve, uintptr(totalBytes))
 			runtime.KeepAlive(m.file)
 			return nil, err
 		}
