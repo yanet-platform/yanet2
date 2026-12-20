@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
-	op "github.com/yanet-platform/yanet2/operators/l3b"
 	"github.com/yanet-platform/yanet2/tests/functional/framework"
 )
 
@@ -176,17 +175,29 @@ func checkL3BOperatorProcess(t *testing.T, machine *framework.TestFramework, dir
 func checkInventoryOwners(t *testing.T, machine *framework.TestFramework, dir, receiver string, owners []uint64) {
 	t.Helper()
 	const operator = "m09-operator"
-	journal := func() ([]op.RouteCommand, error) {
+	type WithdrawalID struct {
+		VIP    string
+		Owner  uint64
+		Serial uint64
+	}
+	type RouteCommand struct {
+		WithdrawalID
+		Action string
+		Ready  uint64
+		Until  time.Duration
+	}
+
+	journal := func() ([]RouteCommand, error) {
 		text, err := machine.ExecuteCommandWithTimeout("cat "+dir+"/commands.jsonl", 2*time.Second)
 		if err != nil {
 			return nil, err
 		}
-		var commands []op.RouteCommand
+		var commands []RouteCommand
 		for line := range strings.SplitSeq(strings.TrimSpace(text), "\n") {
 			if line == "" {
 				continue
 			}
-			var cmd op.RouteCommand
+			var cmd RouteCommand
 			if err := json.Unmarshal([]byte(line), &cmd); err != nil {
 				return nil, err
 			}
@@ -194,7 +205,7 @@ func checkInventoryOwners(t *testing.T, machine *framework.TestFramework, dir, r
 		}
 		return commands, nil
 	}
-	waitFor := func(id op.WithdrawalID, action string, timeout time.Duration) {
+	waitFor := func(id WithdrawalID, action string, timeout time.Duration) {
 		t.Helper()
 		require.Eventually(t, func() bool {
 			all, err := journal()
@@ -209,10 +220,10 @@ func checkInventoryOwners(t *testing.T, machine *framework.TestFramework, dir, r
 			return false
 		}, timeout, 100*time.Millisecond, "waiting for %s %+v", action, id)
 	}
-	var before []op.RouteCommand
+	var before []RouteCommand
 	for _, owner := range owners {
-		id := op.WithdrawalID{VIP: l3bVirtualIP + "/32", Owner: owner, Serial: 1}
-		other := op.WithdrawalID{VIP: "2001:db8:1::10/128", Owner: owner, Serial: 1}
+		id := WithdrawalID{VIP: l3bVirtualIP + "/32", Owner: owner, Serial: 1}
+		other := WithdrawalID{VIP: "2001:db8:1::10/128", Owner: owner, Serial: 1}
 		if owner == 3 {
 			publishInventory(t, machine, dir, 5, true)
 		}
@@ -282,14 +293,14 @@ func checkInventoryOwners(t *testing.T, machine *framework.TestFramework, dir, r
 			require.Equal(t, before, all[:len(before)])
 		}
 		if owner == 2 {
-			require.ElementsMatch(t, []op.RouteCommand{
+			require.ElementsMatch(t, []RouteCommand{
 				{WithdrawalID: id, Action: "withdraw"},
 				{WithdrawalID: id, Action: "withdraw"},
 				{WithdrawalID: other, Action: "withdraw"},
 			}, all[len(before):len(before)+3], "both VIPs must wait for the startup retry")
 		}
-		for _, current := range []op.WithdrawalID{id, other} {
-			var log []op.RouteCommand
+		for _, current := range []WithdrawalID{id, other} {
+			var log []RouteCommand
 			for _, command := range all[len(before):] {
 				require.Equal(t, owner, command.Owner)
 				require.Contains(t, []string{id.VIP, other.VIP}, command.VIP)
@@ -304,7 +315,7 @@ func checkInventoryOwners(t *testing.T, machine *framework.TestFramework, dir, r
 			var sequence uint64
 			for range cycles {
 				require.GreaterOrEqual(t, len(log), 4)
-				require.Equal(t, op.RouteCommand{WithdrawalID: current, Action: "withdraw"}, log[0])
+				require.Equal(t, RouteCommand{WithdrawalID: current, Action: "withdraw"}, log[0])
 				if cycles == 3 && current.Serial <= 2 {
 					require.Equal(t, log[0], log[1], "missing or foreign ACK must retry the same withdrawal")
 					log = log[1:]
@@ -326,7 +337,7 @@ func checkInventoryOwners(t *testing.T, machine *framework.TestFramework, dir, r
 				require.GreaterOrEqual(t, count, 2, "expected announce followed by renew for %+v", current)
 				current.Serial++
 			}
-			require.Equal(t, []op.RouteCommand{{WithdrawalID: current, Action: "withdraw"}}, log)
+			require.Equal(t, []RouteCommand{{WithdrawalID: current, Action: "withdraw"}}, log)
 		}
 		before = all
 	}
