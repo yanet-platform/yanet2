@@ -1,5 +1,5 @@
 """One bounded web interaction, executed in the guest by the lab dev server."""
-from contextlib import redirect_stderr
+from contextlib import ExitStack, redirect_stderr
 import fcntl
 import io
 import json
@@ -7,6 +7,18 @@ import sys
 
 import demo
 import live
+
+
+def probe(service, listener, index, fail):
+    # Each health view replaces all five observations. Reapply the other failures for this check only.
+    with ExitStack() as cleanup:
+        for row in demo.status(service)['reals']:
+            real = demo.REALS.index(demo.address(row)) + 1
+            reject = fail if real == index else row.get('health_eligible') is False
+            if reject:
+                live.fence('-I', listener, real)
+                cleanup.callback(live.fence, '-D', listener, real)
+        demo.health(service, allow_refused=True)
 
 
 def run(scheduler, action, index, weight):
@@ -25,13 +37,8 @@ def run(scheduler, action, index, weight):
                 if not row.get('admin_enabled'):
                     demo.state(service, demo.address(row), True)
             demo.health(service)
-    elif action == 'fail':
-        # Keep the failed observation, not a firewall rule, between requests.
-        live.fence('-I', listener, index)
-        try:
-            demo.health(service, allow_refused=True)
-        finally:
-            live.fence('-D', listener, index)
+    elif action in ('fail', 'restore'):
+        probe(service, listener, index, action == 'fail')
     elif action == 'check':
         demo.health(service)
     elif action != 'sample':

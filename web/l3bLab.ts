@@ -21,7 +21,7 @@ export const l3bLab = (session: string): Plugin => ({
                 }
                 const { scheduler, action, index, weight } = JSON.parse(body);
                 if (!['hash', 'wrr', 'wlc'].includes(scheduler)
-                    || !['sample', 'reset', 'equal', 'weighted', 'weight', 'enable', 'drain', 'check', 'fail'].includes(action)
+                    || !['sample', 'reset', 'equal', 'weighted', 'weight', 'enable', 'drain', 'check', 'fail', 'restore'].includes(action)
                     || !Number.isInteger(index) || index < 1 || index > 5
                     || !Number.isInteger(weight) || weight < 1 || weight > 100) throw Error();
                 if (busy) {
