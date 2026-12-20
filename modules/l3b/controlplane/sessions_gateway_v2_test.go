@@ -35,6 +35,11 @@ func sessionGateway(t *testing.T) (*nativetest.Dataplane, pb.L3BServiceClient) {
 // sessionGatewayWithPublisher exposes the same owner for scans with a controlled cancellation point.
 func sessionGatewayWithPublisher(t *testing.T, assignments ...l3b.HealthAssignment) (*nativetest.Dataplane, pb.L3BServiceClient, *l3b.ModulePublisher, string) {
 	t.Helper()
+	return sessionGatewayWithBackend(t, nil, assignments...)
+}
+
+func sessionGatewayWithBackend(t *testing.T, wrap func(l3b.BackendV2) l3b.BackendV2, assignments ...l3b.HealthAssignment) (*nativetest.Dataplane, pb.L3BServiceClient, *l3b.ModulePublisher, string) {
+	t.Helper()
 	directory := t.TempDir()
 	t.Setenv(nativetest.KeepEnv, directory)
 	dataplane := nativeDataplane(t)
@@ -50,6 +55,9 @@ func sessionGatewayWithPublisher(t *testing.T, assignments ...l3b.HealthAssignme
 		require.NoError(t, cpconfig.UpdateModules(owner.Instance, nil, options...))
 		publisher, err = l3b.NewHealthPublisher(owner, assignments, options...)
 		require.NoError(t, err)
+		if wrap != nil {
+			return wrap(publisher)
+		}
 		return publisher
 	}
 	connection := startConfiguredGateway(t, config, pb.L3BService_ServiceDesc.ServiceName,

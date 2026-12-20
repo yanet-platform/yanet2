@@ -274,6 +274,21 @@ func Test_L3BModule_Policy(t *testing.T) {
 	damaged[len(damaged)-1] ^= 1
 	refused(next, service.Name, damaged, codes.InvalidArgument)
 	require.Equal(t, body, read(next))
+	_, _, states, err := pb.DecodeVirtualServiceExport(body)
+	require.NoError(t, err)
+	currentVS, err := next.GetVirtualService(ctx, &pb.GetVirtualServiceRequest{Name: service.Name})
+	require.NoError(t, err)
+	stage := &pb.StageRealRequest{
+		Module: "edge", ModuleIncarnation: module.Accepted.Incarnation,
+		Name: service.Name, ExpectedToken: currentVS.Page.Accepted.Token,
+		Target: &pb.SetState{Real: states[0].Real, Enabled: new(true)},
+		Weight: new(uint32(128)),
+	}
+	_, err = next.StageReal(ctx, stage)
+	require.Equal(t, codes.ResourceExhausted, status.Code(err), "%v", err)
+	_, err = next.FlushReals(ctx, &pb.FlushRealsRequest{})
+	require.NoError(t, err)
+	require.Equal(t, body, read(next))
 	after, err := next.GetServiceStatus(ctx, query)
 	require.NoError(t, err)
 	require.NotEqual(t, before.Page.AcceptedToken, after.Page.AcceptedToken)

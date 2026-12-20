@@ -1215,6 +1215,9 @@ func (m *StageRealRequest) Validate() error {
 	if err := validateIdentity("expected_token", m.GetExpectedToken()); err != nil {
 		return err
 	}
+	if err := validateIdentity("module_incarnation", m.GetModuleIncarnation()); err != nil {
+		return err
+	}
 	if err := m.GetTarget().Validate(); err != nil {
 		return err
 	}

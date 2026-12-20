@@ -77,7 +77,7 @@ func (m *ModulePublisher) acceptedPage(generation *zone.Generation, kind pb.Kind
 		stored, err = pb.DecodeServiceExport(body)
 	} else {
 		var service *pb.VirtualService
-		service, _, _, err = pb.DecodeVirtualServiceExport(body)
+		service, _, _, err = pb.DecodeRetainedVirtualService(body)
 		stored = service.GetName()
 	}
 	if err != nil || name != stored {
@@ -85,6 +85,18 @@ func (m *ModulePublisher) acceptedPage(generation *zone.Generation, kind pb.Kind
 	}
 	page.Chunk = body
 	return page, nil
+}
+
+func (m *ModulePublisher) publicSnapshot(kind pb.Kind, name string, cursor []byte, page *pb.SnapshotPage) (*pb.SnapshotPage, error) {
+	if kind == pb.Kind_KIND_VIRTUAL_SERVICE {
+		body, err := pb.PublicVirtualServiceExport(page.Chunk)
+		if err != nil {
+			return nil, status.Error(codes.Unavailable, "invalid retained virtual service")
+		}
+		page.Chunk = body
+		page.TotalBytes = uint64(len(body))
+	}
+	return m.snapshot(kind, name, cursor, page)
 }
 
 func (m *ModulePublisher) readAccepted(kind pb.Kind, name string, cursor []byte) (*pb.SnapshotPage, error) {
@@ -104,7 +116,7 @@ func (m *ModulePublisher) readAccepted(kind pb.Kind, name string, cursor []byte)
 		if err != nil {
 			return nil, err
 		}
-		return m.snapshot(kind, name, cursor, page)
+		return m.publicSnapshot(kind, name, cursor, page)
 	}
 	page, err := m.pinnedExport(generation, kind, name)
 	if status.Code(err) == codes.NotFound {
@@ -113,7 +125,7 @@ func (m *ModulePublisher) readAccepted(kind pb.Kind, name string, cursor []byte)
 	if err != nil {
 		return nil, err
 	}
-	page, err = m.snapshot(kind, name, cursor, page)
+	page, err = m.publicSnapshot(kind, name, cursor, page)
 	if err != nil {
 		return nil, err
 	}
@@ -229,7 +241,7 @@ func (m *ModulePublisher) recoverMembers(generation *zone.Generation, kind pb.Ki
 			var service *pb.VirtualService
 			var slots uint32
 			var states []pb.AcceptedRealState
-			service, slots, states, err = pb.DecodeVirtualServiceExport(body)
+			service, slots, states, err = pb.DecodeRetainedVirtualService(body)
 			name = service.GetName()
 			parent = service.GetParent()
 			if err == nil {
@@ -295,7 +307,7 @@ func (m *ModulePublisher) deleteAccepted(ctx context.Context, kind pb.Kind, name
 		page, err = m.acceptedPage(generation, kind, name)
 		accepted = page.GetAccepted()
 		if err == nil && kind == pb.Kind_KIND_VIRTUAL_SERVICE {
-			service, _, _, decodeErr := pb.DecodeVirtualServiceExport(page.Chunk)
+			service, _, _, decodeErr := pb.DecodeRetainedVirtualService(page.Chunk)
 			if decodeErr != nil {
 				return publicationError(decodeErr)
 			}
@@ -596,7 +608,7 @@ func (m *ModulePublisher) publishRecord(ctx context.Context, generation *zone.Ge
 			}
 		}()
 	} else {
-		service, slots, states, decodeErr := pb.DecodeVirtualServiceExport(body)
+		service, slots, states, decodeErr := pb.DecodeRetainedVirtualService(body)
 		if decodeErr != nil || service.GetName() != name || service.Validate() != nil {
 			return nil, status.Error(codes.Unavailable, "invalid working descriptor")
 		}
@@ -867,7 +879,7 @@ func (m *ModulePublisher) CreateVirtualService(ctx context.Context, request *pb.
 		if record == nil || record.AcceptedExport.Get() == nil {
 			return nil, status.Error(codes.Unavailable, "incomplete selector inventory")
 		}
-		current, _, _, err := pb.DecodeVirtualServiceExport(unsafe.Slice(record.AcceptedExport.Get(), record.ExportSize))
+		current, _, _, err := pb.DecodeRetainedVirtualService(unsafe.Slice(record.AcceptedExport.Get(), record.ExportSize))
 		if err != nil || acceptedKey(pb.Kind_KIND_VIRTUAL_SERVICE, current.GetName()) != entry.Name {
 			return nil, status.Error(codes.Unavailable, "invalid selector inventory")
 		}
@@ -897,7 +909,7 @@ func (m *ModulePublisher) CreateVirtualService(ctx context.Context, request *pb.
 	if err != nil {
 		return nil, err
 	}
-	body, err := pb.EncodeVirtualServiceExport(service, slots, reals)
+	body, err := pb.EncodeRetainedVirtualService(service, slots, reals)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
@@ -923,7 +935,7 @@ func (m *ModulePublisher) ResizeVirtualServiceSessions(ctx context.Context, requ
 		if !bytes.Equal(base.Token, request.GetExpectedToken()) {
 			return nil, status.Error(codes.Aborted, "stale session resize token")
 		}
-		service, slots, states, err := pb.DecodeVirtualServiceExport(base.Export)
+		service, slots, states, err := pb.DecodeRetainedVirtualService(base.Export)
 		if err != nil {
 			return nil, publicationError(err)
 		}
@@ -938,7 +950,7 @@ func (m *ModulePublisher) ResizeVirtualServiceSessions(ctx context.Context, requ
 		if capacity > service.GetMaxSessionSlots() {
 			return nil, status.Error(codes.FailedPrecondition, "session capacity exceeds ceiling")
 		}
-		return pb.EncodeVirtualServiceExport(service, capacity, states)
+		return pb.EncodeRetainedVirtualService(service, capacity, states)
 	})
 	if err != nil {
 		return nil, err
@@ -1010,7 +1022,7 @@ func normalizeForComparison(service *pb.VirtualService) {
 }
 
 func (m *ModulePublisher) replaceVirtualService(base RealUpdateBase, request *pb.UpdateVirtualServiceRequest) ([]byte, error) {
-	current, slots, states, err := pb.DecodeVirtualServiceExport(base.Export)
+	current, slots, states, err := pb.DecodeRetainedVirtualService(base.Export)
 	if err != nil {
 		return nil, status.Error(codes.Unavailable, "invalid accepted service")
 	}
@@ -1054,7 +1066,7 @@ func (m *ModulePublisher) replaceVirtualService(base RealUpdateBase, request *pb
 	if proto.Equal(comparison, current) {
 		return nil, nil
 	}
-	body, err := pb.EncodeVirtualServiceExport(next, slots, updated)
+	body, err := pb.EncodeRetainedVirtualService(next, slots, updated)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}

@@ -51,6 +51,7 @@ type ModulePublisher struct {
 	policy         operationPolicy
 	owner          *agent.Agent
 	options        []cpconfig.UpdateOption
+	stagedBytes    int
 	staged         map[string]map[endpointKey]*pb.StageRealRequest
 	permits        map[string]modulePermit
 	permitOrigin   time.Time
@@ -439,7 +440,7 @@ func (m *ModulePublisher) resolveBindings(generation *zone.Generation, bindings 
 		if !bytes.Equal(incarnations[name], target.GetIncarnation()) {
 			break
 		}
-		service, _, _, err := pb.DecodeVirtualServiceExport(page.GetChunk())
+		service, _, _, err := pb.DecodeRetainedVirtualService(page.GetChunk())
 		if err != nil || service.Validate() != nil {
 			return nil, nil, status.Error(codes.Unavailable, "invalid linked service")
 		}
@@ -584,7 +585,7 @@ func retainedModule(generation *zone.Generation, name string) (*pb.ModuleConfig,
 		if linked.AcceptedExport.Get() == nil || linked.Incarnation == [32]byte{} {
 			return nil, nil, status.Error(codes.Unavailable, "incomplete linked service")
 		}
-		service, _, _, err := pb.DecodeVirtualServiceExport(unsafe.Slice(linked.AcceptedExport.Get(), linked.ExportSize))
+		service, _, _, err := pb.DecodeRetainedVirtualService(unsafe.Slice(linked.AcceptedExport.Get(), linked.ExportSize))
 		if err != nil || acceptedKey(pb.Kind_KIND_VIRTUAL_SERVICE, service.GetName()) != key {
 			return nil, nil, status.Error(codes.Unavailable, "inconsistent module link")
 		}

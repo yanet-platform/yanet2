@@ -30,12 +30,12 @@ enum Command {
     Announce,
     /// List live sessions matching MODULE [VIP [PROTO [VPORT [RIP [RPORT]]]]].
     State {
-        #[arg(num_args=1..=6)]
+        #[arg(required=true, num_args=1..=6)]
         filters: Vec<String>,
     },
     /// List services matching MODULE [VIP [PROTO [VPORT]]].
     Service {
-        #[arg(num_args=1..=4)]
+        #[arg(required=true, num_args=1..=4)]
         filters: Vec<String>,
     },
     /// List MODULE [VIP PROTO VPORT RIP RPORT], enable/disable a real or flush changes.
@@ -43,7 +43,7 @@ enum Command {
         after_help = "real enable MODULE VIP PROTO VPORT RIP RPORT [WEIGHT]\nreal disable MODULE VIP PROTO VPORT RIP RPORT\nreal flush"
     )]
     Real {
-        #[arg(num_args=1..=8)]
+        #[arg(required=true, num_args=1..=8)]
         args: Vec<String>,
     },
 }
@@ -212,7 +212,7 @@ async fn execute(cmd: Cmd) -> Result<(), Error> {
                 .page
                 .ok_or_else(|| client.invalid(action, "missing inventory".into()))?;
             inventory_rows(&page).map_err(|e| client.invalid(action, e))?;
-            modules.extend(page.members.into_iter().map(|m| m.name));
+            modules.extend(page.members.into_iter().map(|m| (m.name, Some(m.incarnation))));
             continuation(page.complete, &page.next_cursor, "inventory").map_err(|e| client.invalid(action, e))?;
             if page.complete {
                 break;
@@ -223,17 +223,24 @@ async fn execute(cmd: Cmd) -> Result<(), Error> {
             request.cursor = page.next_cursor;
         }
     } else {
-        modules.push(args[0].clone())
+        modules.push((args[0].clone(), None))
     }
-    let need_connections = change.is_none()
-        && (env::var("YANET_FORMAT").as_deref() == Ok("json")
-            || env::var("YANET_FORMAT_COLUMNS").map_or(true, |v| v.split(',').any(|c| c == "connections")));
+    let json = matches!(cmd.globals.format, ync::output::CommonFormat::Json)
+        || env::var("YANET_FORMAT").as_deref() == Ok("json");
+    let columns = env::var("YANET_FORMAT_COLUMNS").ok();
+    let wants = |name| change.is_none() && (json || columns.as_ref().is_none_or(|v| v.split(',').any(|c| c == name)));
+    let need_connections = wants("connections");
+    let need_traffic = wants("packets") || wants("bytes");
     let mut rows = vec![];
     let mut staged = None;
     let port = |v: Option<u32>| v.map_or_else(|| "n/s".to_owned(), |p| p.to_string());
     modules.sort();
-    for module in modules {
+    for (module, expected) in modules {
         let chain = client.module_snapshot(action, &module, DEFAULT_EXPORT_BYTES).await?;
+        let module_version = chain
+            .accepted()
+            .filter(|v| expected.as_ref().is_none_or(|id| id == &v.incarnation))
+            .ok_or_else(|| client.invalid(action, "stale module inventory".into()))?;
         let export: ModuleConfigExport = chain.finish("module").map_err(|e| client.invalid(action, e))?;
         let bindings = export
             .config
@@ -337,7 +344,7 @@ async fn execute(cmd: Cmd) -> Result<(), Error> {
             } else {
                 Connections::default()
             };
-            let totals = if change.is_none() {
+            let totals = if need_traffic {
                 traffic(&mut client, &binding, &accepted.token, real).await?
             } else {
                 Traffic::new()
@@ -365,6 +372,7 @@ async fn execute(cmd: Cmd) -> Result<(), Error> {
                         return Err(client.invalid(action, "ambiguous balancer key".into()));
                     }
                     staged = Some(pb::StageRealRequest {
+                        module_incarnation: module_version.incarnation.clone(),
                         module: module.clone(),
                         name: binding.name.clone(),
                         expected_token: accepted.token.clone(),
@@ -438,7 +446,27 @@ async fn execute(cmd: Cmd) -> Result<(), Error> {
                 rows.dedup();
             }
         }
-        render(header, &rows);
+        if !json && let Some(i) = header.iter().position(|name| *name == "version") {
+            for row in &mut rows {
+                let version = &mut row[i];
+                if version.chars().any(char::is_control) {
+                    let mut escaped = String::new();
+                    for ch in version.chars() {
+                        if ch.is_control() {
+                            escaped.extend(ch.escape_default());
+                        } else {
+                            escaped.push(ch);
+                        }
+                    }
+                    *version = escaped;
+                }
+            }
+        }
+        let keys = env::var("YANET_FORMAT_KEYS").unwrap_or_default();
+        if json && keys.split_terminator(',').count() > 128 {
+            return Err(client.invalid(action, "YANET_FORMAT_KEYS exceeds 128 levels".into()));
+        }
+        render(header, &rows, json, &keys);
     }
     Ok(())
 }
@@ -526,7 +554,7 @@ async fn traffic(client: &mut V2Service, binding: &pb::ObjectRef, token: &[u8], 
         if request.cursor.is_empty() {
             if let Some(group) = groups.next().filter(|g| g.semantic_id == b"vs")
                 && group.availability() == pb::Availability::Available
-                && let Some(value) = group.values.into_iter().find(|v| v.metric == "incoming")
+                && let Some(value) = group.values.into_iter().find(|v| v.metric == "forwarded")
             {
                 totals.insert(binding.incarnation.clone(), value);
             }
@@ -571,9 +599,8 @@ fn tail(value: Option<&pb::CounterValue>, connections: u64, version: &str) -> Ve
     ]
 }
 
-fn render(header: &[&str], rows: &[Vec<String>]) {
-    if env::var("YANET_FORMAT").as_deref() == Ok("json") {
-        let names = env::var("YANET_FORMAT_KEYS").unwrap_or_default();
+fn render(header: &[&str], rows: &[Vec<String>], json: bool, names: &str) {
+    if json {
         let mut seen = HashSet::new();
         let keys: Vec<_> = names
             .split_terminator(',')

@@ -12,13 +12,17 @@ use base64::{
 use clap::{Parser, ValueEnum};
 use pb::{l3b_service_client::L3bServiceClient, l3b_service_server::SERVICE_NAME};
 use prost::Message;
+use tabled::builder::Builder;
 use tonic::codec::CompressionEncoding;
 use ync::{
     client::{ConnectionArgs, LayeredChannel, Service},
+    display,
     errors::Error,
+    metrics::format_number,
     output,
 };
 
+mod human;
 pub mod legacy;
 
 use crate::{document, l3bpb_v2 as pb};
@@ -76,6 +80,9 @@ pub struct Target {
     /// Disambiguate reals at the same address.
     #[arg(long)]
     port: Option<u16>,
+    /// Match only the real with an absent port.
+    #[arg(long, conflicts_with = "port")]
+    no_port: bool,
     /// Require the version observed by a previous read.
     #[arg(long)]
     expected_token: Option<String>,
@@ -797,9 +804,10 @@ fn real_ref(document: RealRefDocument) -> Result<pb::RealRef, String> {
 }
 
 fn object_ref(document: ObjectRefDocument) -> Result<pb::ObjectRef, String> {
+    request_name("name", &document.name)?;
     Ok(pb::ObjectRef {
         name: document.name,
-        incarnation: decode_bytes("incarnation", &document.incarnation)?,
+        incarnation: request_identity("incarnation", &document.incarnation)?,
     })
 }
 
@@ -1514,26 +1522,16 @@ pub struct V2Service {
 fn finish_create(
     action: &'static str,
     result: Result<Option<pb::AcceptedVersion>, tonic::Status>,
-    planned: Option<String>,
+    planned: Option<&str>,
 ) -> Result<(), tonic::Status> {
-    result
-        .and_then(|receipt| {
-            if let Some(id) = &planned
-                && receipt.as_ref().is_some_and(|v| encode_bytes(&v.incarnation) != *id)
-            {
-                return Err(tonic::Status::data_loss("unexpected creation identity"));
-            }
-            accepted(action, receipt)
-        })
-        .map_err(|err| {
-            if let Some(id) = planned {
-                return tonic::Status::new(
-                    err.code(),
-                    format!("{}; resolve with --resolve-incarnation {id}", err.message()),
-                );
-            }
-            err
-        })
+    result.and_then(|receipt| {
+        if let Some(id) = planned
+            && receipt.as_ref().is_some_and(|v| encode_bytes(&v.incarnation) != id)
+        {
+            return Err(tonic::Status::data_loss("unexpected creation identity"));
+        }
+        accepted(action, receipt)
+    })
 }
 
 fn grant(response: pb::PrepareCreateResponse) -> Result<Permit, String> {
@@ -1686,10 +1684,13 @@ impl V2Service {
                     .key
                     .as_ref()
                     .ok_or_else(|| self.invalid(action, "missing real key".into()))?;
-                if key.destination_address == address && target.port.is_none_or(|port| key.port == Some(port.into())) {
+                if key.destination_address == address
+                    && (!target.no_port || key.port.is_none())
+                    && target.port.is_none_or(|port| key.port == Some(port.into()))
+                {
                     page_identity("incarnation", &real.incarnation, "real").map_err(|err| self.invalid(action, err))?;
                     if found.replace(real).is_some() {
-                        return Err(self.invalid(action, "ambiguous real address; specify --port".into()));
+                        return Err(self.invalid(action, "ambiguous real address; specify --port or --no-port".into()));
                     }
                 }
             }
@@ -1719,7 +1720,7 @@ impl V2Service {
 }
 
 /// Runs one v2 command.
-pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
+pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd, recovery: &mut Option<String>) -> Result<(), Error> {
     let action = cmd.command.action_name();
     let connect = V2Service::new(connection, action);
     let invalid = |message: String| {
@@ -1792,15 +1793,14 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
         Operation::CreateVirtualService(cmd) => {
             let document = read_document::<VirtualServiceDocument>(&cmd.file).map_err(invalid)?;
             let mut service = connect.await?;
+            let vs = document
+                .into_message(&cmd.name)
+                .map_err(|err| service.invalid(action, err))?;
             let (permit, planned) = service
                 .permit(action, pb::Kind::VirtualService, &cmd.name, cmd.permit)
                 .await?;
             let request = pb::CreateVirtualServiceRequest {
-                vs: Some(
-                    document
-                        .into_message(&cmd.name)
-                        .map_err(|err| service.invalid(action, err))?,
-                ),
+                vs: Some(vs),
                 permit,
                 initial_session_slots: cmd.initial_session_slots,
             };
@@ -1811,7 +1811,10 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
                 .create_virtual_service(request)
                 .await
                 .map(|response| response.into_inner().accepted);
-            finish_create(action, result, planned).map_err(service.service.status(action))?;
+            finish_create(action, result, planned.as_deref()).map_err(|err| {
+                *recovery = planned;
+                service.service.status(action)(err)
+            })?;
         }
         Operation::UpdateVirtualService(cmd) => {
             let document = read_document::<VirtualServiceDocument>(&cmd.file).map_err(invalid)?;
@@ -1854,6 +1857,8 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
         Operation::ListVirtualServices(cmd) => {
             let mut service = connect.await?;
             let mut request = list_virtual_services_request(&cmd).map_err(invalid)?;
+            let mut table = Builder::new();
+            let mut unready = inventory_output(&mut table);
             let mut seen = std::collections::HashSet::new();
             loop {
                 let response = service
@@ -1895,8 +1900,12 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
                         page.members.push(member);
                     }
                 }
-                inventory(Some(page), request.parent.as_ref()).map_err(invalid)?;
+                for row in inventory_rows(&page).map_err(invalid)? {
+                    unready.push(&row);
+                }
                 if complete {
+                    unready.finish(format_args!("no unready virtual services"));
+                    print_rows(table);
                     break;
                 }
                 if !seen.insert(request.cursor.clone()) {
@@ -2008,17 +2017,13 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
         Operation::CreateModuleConfig(cmd) => {
             let document = read_document::<ModuleConfigDocument>(&cmd.file).map_err(invalid)?;
             let mut service = connect.await?;
+            let config = document
+                .into_message(&cmd.name)
+                .map_err(|err| service.invalid(action, err))?;
             let (permit, planned) = service
                 .permit(action, pb::Kind::ModuleConfig, &cmd.name, cmd.permit)
                 .await?;
-            let request = pb::CreateModuleConfigRequest {
-                config: Some(
-                    document
-                        .into_message(&cmd.name)
-                        .map_err(|err| service.invalid(action, err))?,
-                ),
-                permit,
-            };
+            let request = pb::CreateModuleConfigRequest { config: Some(config), permit };
             log::trace!("create module config request: {request:?}");
             let result = service
                 .service
@@ -2026,7 +2031,10 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
                 .create_module_config(request)
                 .await
                 .map(|response| response.into_inner().accepted);
-            finish_create(action, result, planned).map_err(service.service.status(action))?;
+            finish_create(action, result, planned.as_deref()).map_err(|err| {
+                *recovery = planned;
+                service.service.status(action)(err)
+            })?;
         }
         Operation::UpdateModuleConfig(cmd) => {
             let document = read_document::<ModuleConfigDocument>(&cmd.file).map_err(invalid)?;
@@ -2230,7 +2238,10 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
                 .create_service(request)
                 .await
                 .map(|response| response.into_inner().accepted);
-            finish_create(action, result, planned).map_err(service.service.status(action))?;
+            finish_create(action, result, planned.as_deref()).map_err(|err| {
+                *recovery = planned;
+                service.service.status(action)(err)
+            })?;
         }
         Operation::DeleteService(cmd) => {
             let mut service = connect.await?;
@@ -2338,20 +2349,18 @@ pub fn accepted(action: &'static str, accepted: Option<pb::AcceptedVersion>) -> 
     for (field, bytes) in [("incarnation", &accepted.incarnation), ("token", &accepted.token)] {
         page_identity(field, bytes, "mutation").map_err(|err| uncertain(&err))?;
     }
-    output::success(
-        action,
-        format_args!(
-            "accepted incarnation={} token={}",
-            encode_bytes(&accepted.incarnation),
-            encode_bytes(&accepted.token)
-        ),
+    let incarnation = encode_bytes(&accepted.incarnation);
+    let token = encode_bytes(&accepted.token);
+    output::data(
+        || serde_json::json!({"ok":true, "action":action,"incarnation":incarnation,"token":token}),
+        || output::success(action, format_args!("accepted incarnation={incarnation} token={token}")),
     );
     Ok(())
 }
 
 #[derive(serde::Serialize)]
-pub(crate) struct InventoryRow<'a> {
-    pub(crate) name: &'a str,
+pub(crate) struct InventoryRow {
+    pub(crate) name: String,
     pub(crate) incarnation: String,
 }
 
@@ -2366,6 +2375,26 @@ fn continuation_hint(hint: &str) {
     eprintln!("    hint: {}", output::dim(hint));
 }
 
+fn inventory_output(table: &mut Builder) -> output::Rows<'_, InventoryRow> {
+    let verbose = log::log_enabled!(log::Level::Debug);
+    output::rows(
+        || {},
+        move |row: &InventoryRow| {
+            let count = if verbose { 2 } else { 1 };
+            if table.count_records() == 0 {
+                table.push_record(["Name", "Incarnation"].into_iter().take(count));
+            }
+            table.push_record([&row.name, &row.incarnation].into_iter().take(count));
+        },
+    )
+}
+
+fn print_rows(table: Builder) {
+    if table.count_records() > 0 {
+        display::print_table(table.build());
+    }
+}
+
 pub(crate) fn inventory(page: Option<pb::InventoryPage>, parent: Option<&pb::ObjectRef>) -> Result<(), String> {
     let Some(page) = page else {
         return Err("the object inventory response carries no page".to_owned());
@@ -2374,14 +2403,13 @@ pub(crate) fn inventory(page: Option<pb::InventoryPage>, parent: Option<&pb::Obj
     // Every member is checked before the first row is written, so a page with
     // one unusable identity is refused instead of half-shown.
     let members = inventory_rows(&page)?;
-    let mut rows = output::rows(
-        || println!("NAME\tINCARNATION"),
-        |row: &InventoryRow| println!("{}\t{}", row.name, row.incarnation),
-    );
+    let mut table = Builder::new();
+    let mut rows = inventory_output(&mut table);
     for row in &members {
         rows.push(row);
     }
     rows.finish(format_args!("no objects"));
+    print_rows(table);
     if let Some(cursor) = continuation {
         continuation_hint(&inventory_hint(&cursor, parent));
     }
@@ -2470,7 +2498,7 @@ pub(crate) fn name_identity(name: &str, what: &str) -> Result<(), String> {
 ///
 /// It runs as a pre-pass: the caller prints only after every member passed, so
 /// an unusable identity cannot reach the table as a blank column.
-pub(crate) fn inventory_rows(page: &pb::InventoryPage) -> Result<Vec<InventoryRow<'_>>, String> {
+pub(crate) fn inventory_rows(page: &pb::InventoryPage) -> Result<Vec<InventoryRow>, String> {
     page.members
         .iter()
         .enumerate()
@@ -2483,7 +2511,7 @@ pub(crate) fn inventory_rows(page: &pb::InventoryPage) -> Result<Vec<InventoryRo
                 "inventory",
             )?;
             Ok(InventoryRow {
-                name: &member.name,
+                name: member.name.clone(),
                 incarnation: encode_bytes(&member.incarnation),
             })
         })
@@ -2514,14 +2542,44 @@ pub(crate) fn sessions(page: Option<pb::SessionPage>, requested: &str) -> Result
         #[serde(flatten)]
         record: &'a SessionRow,
     }
+    let mut table = Builder::new();
+    let verbose = log::log_enabled!(log::Level::Debug);
     let mut rows = output::rows(
-        || {
-            eprintln!("{clock}");
-            println!(
-                "PROTOCOL\tCLIENT\tCLIENT_PORT\tVIP\tVIP_PORT\tREAL\tEXPIRES_AT_MS\tREAL_PORT\tREAL_INCARNATION\tLAYER_ID\tLAYER_ROLE"
-            );
+        || {},
+        |line: &SessionLine<'_>| {
+            let row = line.record;
+            if verbose {
+                if table.count_records() == 0 {
+                    eprintln!("{clock}");
+                    table.push_record([
+                        "Protocol",
+                        "Client",
+                        "Port",
+                        "VIP",
+                        "Port",
+                        "Real",
+                        "Expires (ms)",
+                        "Real port",
+                        "Real incarnation",
+                        "Layer ID",
+                        "Layer",
+                    ]);
+                }
+                table.push_record(session_row_text(row).split('\t'));
+            } else {
+                if table.count_records() == 0 {
+                    table.push_record(["Protocol", "Client", "VIP", "Real", "Layer", "TTL (ms)"]);
+                }
+                table.push_record([
+                    row.protocol.to_owned(),
+                    human::endpoint(&row.client, row.client_port),
+                    human::endpoint(&row.vip, row.vip_port),
+                    human::endpoint(&row.real, row.real_port),
+                    row.layer_role.to_owned(),
+                    format_number(row.expires_at_ms.saturating_sub(line.now_ms)),
+                ]);
+            }
         },
-        |line: &SessionLine<'_>| println!("{}", session_row_text(line.record)),
     );
     for record in &records {
         rows.push(&SessionLine {
@@ -2533,7 +2591,8 @@ pub(crate) fn sessions(page: Option<pb::SessionPage>, requested: &str) -> Result
             record,
         });
     }
-    rows.finish(format_args!("no sessions; {clock}"));
+    rows.finish(format_args!("no sessions"));
+    print_rows(table);
     if let Some(cursor) = continuation {
         continuation_hint(&session_hint(&cursor, requested));
     }
@@ -3046,46 +3105,12 @@ fn render_status(
         || status_json(&page, retained),
         || {
             if real_list {
-                println!("REAL\tPORT\tADMIN\tHEALTH DATA\tELIGIBLE\tEFFECTIVE\tWEIGHT");
-                for item in &page.reals {
-                    let key = item
-                        .real
-                        .as_ref()
-                        .and_then(|r| r.key.as_ref())
-                        .expect("validated real key");
-                    println!(
-                        "{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                        address_text(&key.destination_address),
-                        port_text(key.port),
-                        if item.admin_enabled { "enabled" } else { "disabled" },
-                        availability_name(item.health),
-                        observed(item.health_eligible),
-                        observed(item.effective_enabled),
-                        item.configured_weight
-                    );
-                }
+                human::reals(&page.reals);
                 return;
             }
-            let ready = serving(&page, retained);
-            println!("{requested} ready={}", observed(ready));
-            if ready == Some(false)
-                && let Some(state) = &page.vs_state
-            {
-                for group in &state.readiness {
-                    if group.scope() != pb::ReadinessScope::Serving
-                        && group.ready == Some(false)
-                        && group.availability() == pb::Availability::Available
-                    {
-                        println!(
-                            "  not ready: {}",
-                            group
-                                .scope()
-                                .as_str_name()
-                                .trim_start_matches("READINESS_SCOPE_")
-                                .to_lowercase()
-                        );
-                    }
-                }
+            human::status(&page, requested, &parent.name, retained);
+            if !log::log_enabled!(log::Level::Debug) {
+                return;
             }
             let mut details = counter_text(&page.groups);
             if let Some(state) = page.vs_state.as_ref().filter(|_| !retained) {
@@ -3179,6 +3204,10 @@ pub(crate) fn publication_status(page: Option<pb::PublicationStatusPage>, reques
     output::data(
         || &page,
         || {
+            human::publication(&page, &object.name);
+            if !log::log_enabled!(log::Level::Debug) {
+                return;
+            }
             let mut details = counter_text(&page.groups);
             for worker in &page.workers {
                 write!(

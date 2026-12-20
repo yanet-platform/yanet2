@@ -62,6 +62,11 @@ func nativeWorkerConfig(workers int) nativetest.Config {
 // "port0" device. The module configuration is published first.
 func nativePipeline(t *testing.T, dataplane *nativetest.Dataplane, before ...cpconfig.ChainModuleConfig) {
 	t.Helper()
+	namedPipeline(t, dataplane, "test", before...)
+}
+
+func namedPipeline(t *testing.T, dataplane *nativetest.Dataplane, module string, before ...cpconfig.ChainModuleConfig) {
+	t.Helper()
 	owner, err := agent.Attach(dataplane.Instance(), "topology", uint64(16*datasize.MB))
 	require.NoError(t, err)
 	options := []cpconfig.UpdateOption{cpconfig.WithDelivery(dataplane.Deliver)}
@@ -71,7 +76,7 @@ func nativePipeline(t *testing.T, dataplane *nativetest.Dataplane, before ...cpc
 	})
 	require.NoError(t, err)
 	require.NoError(t, cpconfig.UpdateModules(owner.Instance, []*layout.CpModule{sink}, options...))
-	modules := append(before, cpconfig.ChainModuleConfig{Type: "l3b", Name: "test"}, cpconfig.ChainModuleConfig{Type: "forward", Name: "sink"})
+	modules := append(before, cpconfig.ChainModuleConfig{Type: "l3b", Name: module}, cpconfig.ChainModuleConfig{Type: "forward", Name: "sink"})
 	require.NoError(t, cpconfig.UpdateFunctions(owner.Instance, []cpconfig.FunctionConfig{{Name: "test", Chains: []cpconfig.FunctionChainConfig{{Chain: cpconfig.ChainConfig{Name: "test", Modules: modules}, Weight: 1}}}}, options...))
 	require.NoError(t, cpconfig.UpdatePipelines(owner.Instance, []cpconfig.PipelineConfig{{Name: "test", Functions: []string{"test"}}, {Name: "out"}}, options...))
 	device, err := cpconfig.NewPlainDevice(owner, cpconfig.DeviceConfig{Name: "port0", Input: []cpconfig.DevicePipelineConfig{{Name: "test", Weight: 1}}, Output: []cpconfig.DevicePipelineConfig{{Name: "out", Weight: 1}}})

@@ -9,6 +9,27 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// PublicVirtualServiceExport skips the private native weights before paging.
+//
+// A retained record with overrides starts with a length-delimited field 4.
+// The public v1 body always starts with the descriptor (field 1).
+func PublicVirtualServiceExport(body []byte) ([]byte, error) {
+	_, public, err := splitVirtualServiceExport(body)
+	return public, err
+}
+
+func splitVirtualServiceExport(body []byte) ([]byte, []byte, error) {
+	number, wire, n := protowire.ConsumeTag(body)
+	if number != 4 || wire != protowire.BytesType {
+		return nil, body, nil
+	}
+	weights, size := protowire.ConsumeBytes(body[n:])
+	if size < 0 {
+		return nil, nil, errors.New("invalid native weight prefix")
+	}
+	return weights, body[n+size:], nil
+}
+
 // DecodeVirtualServiceExport reads one version 1 body written by
 // EncodeVirtualServiceExport.
 //
@@ -25,7 +46,19 @@ import (
 func DecodeVirtualServiceExport(
 	body []byte,
 ) (*VirtualService, uint32, []AcceptedRealState, error) {
+	if number, _, _ := protowire.ConsumeTag(body); number == 4 {
+		return nil, 0, nil, errors.New("private weights in public export")
+	}
+	return DecodeRetainedVirtualService(body)
+}
+
+// DecodeRetainedVirtualService reads the publisher record including any overrides.
+func DecodeRetainedVirtualService(body []byte) (*VirtualService, uint32, []AcceptedRealState, error) {
 	original := body
+	weights, body, err := splitVirtualServiceExport(body)
+	if err != nil {
+		return nil, 0, nil, err
+	}
 	var (
 		descriptor  *VirtualService
 		actualSlots uint32
@@ -100,13 +133,26 @@ func DecodeVirtualServiceExport(
 	if descriptor == nil {
 		return nil, 0, nil, errors.New("the export carries no descriptor")
 	}
+	for len(weights) > 0 {
+		idx, n := protowire.ConsumeVarint(weights)
+		if n < 0 || idx >= uint64(len(reals)) {
+			return nil, 0, nil, errors.New("invalid native weight index")
+		}
+		weights = weights[n:]
+		value, n := protowire.ConsumeVarint(weights)
+		if n < 0 || value > 16777215 {
+			return nil, 0, nil, errors.New("invalid native weight")
+		}
+		reals[idx].NativeWeight = new(uint32(value))
+		weights = weights[n:]
+	}
 	// The body has to be exactly the canonical encoding of what it decodes to. This
 	// is the one proof, and it covers the whole message tree: re-encoding omits a
 	// field this build does not know at any depth (the descriptor's key, parent,
 	// session timeouts and source template included), and it writes a single value
 	// once, in ascending order, with defaults absent and diagnostics in their
 	// canonical order. Any of those differences in the original bytes is refused.
-	canonical, err := EncodeVirtualServiceExport(descriptor, actualSlots, reals)
+	canonical, err := EncodeRetainedVirtualService(descriptor, actualSlots, reals)
 	if err != nil {
 		return nil, 0, nil, err
 	}

@@ -23,7 +23,7 @@ func (m RealUpdateBase) ApplyState(request *l3bpb.UpdateRealServerStateRequest) 
 	if err := request.Validate(); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	return m.apply(request.GetName(), request.GetExpectedToken(), request.GetTargets(), nil)
+	return applyRealUpdates(m, request.GetName(), request.GetExpectedToken(), request.GetTargets(), nil)
 }
 
 // ApplyWeight returns one replacement export, or nil for a valid no-op.
@@ -31,7 +31,7 @@ func (m RealUpdateBase) ApplyWeight(request *l3bpb.UpdateRealServerWeightRequest
 	if err := request.Validate(); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	return m.apply(request.GetName(), request.GetExpectedToken(), nil, request.GetTargets())
+	return applyRealUpdates(m, request.GetName(), request.GetExpectedToken(), nil, request.GetTargets())
 }
 
 type endpointKey struct {
@@ -84,6 +84,7 @@ func ReconcileRealStates(
 				Real:             proto.CloneOf(previous.Real),
 				AdminEnabled:     new(*previous.AdminEnabled),
 				ConfiguredWeight: previous.ConfiguredWeight,
+				NativeWeight:     previous.NativeWeight,
 			}
 			continue
 		}
@@ -118,9 +119,9 @@ func initialWeight(member *l3bpb.Real) uint32 {
 	return 1
 }
 
-func (m RealUpdateBase) apply(name string, token []byte, states []*l3bpb.SetState, weights []*l3bpb.SetWeight) ([]byte, error) {
-	service, slots, reals, err := l3bpb.DecodeVirtualServiceExport(m.Export)
-	if err != nil || len(m.Token) == 0 || len(m.Token) > 256 ||
+func applyRealUpdates(base RealUpdateBase, name string, token []byte, states []*l3bpb.SetState, weights []*l3bpb.SetWeight) ([]byte, error) {
+	service, slots, reals, err := l3bpb.DecodeRetainedVirtualService(base.Export)
+	if err != nil || len(base.Token) == 0 || len(base.Token) > 256 ||
 		service.GetName() != name || service.Validate() != nil ||
 		len(service.GetReals().GetMembers()) != len(reals) {
 		return nil, status.Error(codes.Unavailable, "inconsistent accepted virtual service")
@@ -135,7 +136,7 @@ func (m RealUpdateBase) apply(name string, token []byte, states []*l3bpb.SetStat
 			return nil, status.Error(codes.Unavailable, "accepted membership differs from real state")
 		}
 	}
-	if !bytes.Equal(token, m.Token) {
+	if !bytes.Equal(token, base.Token) {
 		return nil, status.Error(codes.Aborted, "stale virtual service token")
 	}
 	// Only the freshly decoded copy is edited. Resolve in request order.
@@ -156,17 +157,30 @@ func (m RealUpdateBase) apply(name string, token []byte, states []*l3bpb.SetStat
 		if idx < len(states) {
 			real.AdminEnabled = new(states[idx].GetEnabled())
 		} else {
-			real.ConfiguredWeight = weights[idx-len(states)].GetWeight()
+			weight := weights[idx-len(states)]
+			if len(states) == 0 {
+				real.NativeWeight = nil
+				real.ConfiguredWeight = weight.GetWeight()
+			} else {
+				if real.NativeWeight != nil {
+					real.ConfiguredWeight = *real.NativeWeight
+					real.NativeWeight = nil
+				}
+				if weight.Weight != nil && weight.GetWeight() != real.ConfiguredWeight {
+					real.NativeWeight = new(real.ConfiguredWeight)
+					real.ConfiguredWeight = weight.GetWeight()
+				}
+			}
 		}
 	}
 	if err := checkRealReservation(service.GetScheduler(), reals); err != nil {
 		return nil, err
 	}
-	candidate, err := l3bpb.EncodeVirtualServiceExport(service, slots, reals)
+	candidate, err := l3bpb.EncodeRetainedVirtualService(service, slots, reals)
 	if err != nil {
 		return nil, status.Error(codes.Unavailable, "cannot encode virtual service")
 	}
-	if bytes.Equal(candidate, m.Export) {
+	if bytes.Equal(candidate, base.Export) {
 		return nil, nil
 	}
 	return candidate, nil

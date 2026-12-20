@@ -2832,6 +2832,7 @@ dependencies = [
  "serde_ignored",
  "serde_json",
  "serde_yaml",
+ "tabled",
  "tempfile",
  "tokio",
  "tonic",

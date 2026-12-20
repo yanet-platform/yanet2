@@ -30,23 +30,25 @@ func (m *ModulePublisher) StageReal(ctx context.Context, request *pb.StageRealRe
 	defer generation.Release()
 	name := request.Name
 	key := endpoint(request.Target.Real.Key)
-	if _, _, err := m.stagedCandidate(generation, name, map[endpointKey]*pb.StageRealRequest{key: request}); err != nil {
+	batch := maps.Clone(m.staged[name])
+	if batch == nil {
+		batch = map[endpointKey]*pb.StageRealRequest{}
+	}
+	old := batch[key]
+	batch[key] = request
+	if _, _, err := m.stagedCandidate(generation, name, batch); err != nil {
 		return nil, err
 	}
+	size := m.stagedBytes + proto.Size(request) - proto.Size(old)
+	if size > m.policy.ExportBytes {
+		return nil, status.Error(codes.ResourceExhausted, "pending real changes exceed export byte budget")
+	}
 	if m.staged == nil {
-		m.staged = make(map[string]map[endpointKey]*pb.StageRealRequest)
-	}
-	if m.staged[name] == nil {
-		if len(m.staged) >= m.policy.MaxBindings {
-			return nil, status.Error(codes.ResourceExhausted, "too many staged virtual services")
-		}
-		m.staged[name] = make(map[endpointKey]*pb.StageRealRequest)
-	}
-	batch := m.staged[name]
-	if batch[key] == nil && len(batch) >= m.policy.MaxBindings {
-		return nil, status.Error(codes.ResourceExhausted, "too many staged reals")
+		m.staged = map[string]map[endpointKey]*pb.StageRealRequest{}
 	}
 	batch[key] = proto.CloneOf(request)
+	m.staged[name] = batch
+	m.stagedBytes = size
 	return &pb.StageRealResponse{}, nil
 }
 
@@ -60,15 +62,18 @@ func (m *ModulePublisher) FlushReals(ctx context.Context, request *pb.FlushReals
 		return nil, err
 	}
 	defer m.mu.Release(1)
-	for _, name := range slices.Sorted(maps.Keys(m.staged)) {
+	for idx, name := range slices.Sorted(maps.Keys(m.staged)) {
 		err := m.flushVirtual(ctx, name)
-		if err != nil {
-			if status.Code(err) == codes.Aborted || status.Code(err) == codes.NotFound {
-				delete(m.staged, name)
+		code := status.Code(err)
+		if err == nil || code == codes.Aborted || code == codes.NotFound {
+			for _, change := range m.staged[name] {
+				m.stagedBytes -= proto.Size(change)
 			}
-			return nil, err
+			delete(m.staged, name)
 		}
-		delete(m.staged, name)
+		if err != nil {
+			return nil, status.Errorf(code, "flush stopped at VS %q after %d completed: %s", name, idx, status.Convert(err).Message())
+		}
 	}
 	return &pb.FlushRealsResponse{}, nil
 }
@@ -94,47 +99,37 @@ func (m *ModulePublisher) stagedCandidate(generation *zone.Generation, name stri
 	}
 	version := page.GetAccepted()
 	base := RealUpdateBase{Token: version.Token, Export: page.GetChunk()}
-	service, _, _, err := pb.DecodeVirtualServiceExport(base.Export)
-	if err != nil {
-		return nil, nil, status.Error(codes.Unavailable, "cannot decode virtual service")
-	}
-	defaults := make(map[endpointKey]uint32, len(batch))
-	for _, member := range service.GetReals().GetMembers() {
-		key := endpoint(member.GetKey())
-		if batch[key] != nil {
-			defaults[key] = initialWeight(member)
-		}
-	}
 	states := make([]*pb.SetState, 0, len(batch))
 	weights := make([]*pb.SetWeight, 0, len(batch))
-	checked := map[string]bool{}
-	for key, change := range batch {
+	checked := map[string][]byte{}
+	for _, change := range batch {
 		if !bytes.Equal(change.ExpectedToken, base.Token) {
 			return nil, nil, status.Error(codes.Aborted, "stale virtual service token")
 		}
-		if !checked[change.Module] {
-			config, _, err := m.moduleSnapshot(generation, change.Module)
+		if checked[change.Module] == nil {
+			config, module, err := m.moduleSnapshot(generation, change.Module)
 			if err != nil {
 				return nil, nil, err
 			}
 			for _, binding := range config.GetBindings().GetMembers() {
 				if binding.Name == name && bytes.Equal(binding.Incarnation, version.Incarnation) {
-					checked[change.Module] = true
+					checked[change.Module] = module.Incarnation
 					break
 				}
 			}
-			if !checked[change.Module] {
+			if checked[change.Module] == nil {
 				return nil, nil, status.Error(codes.Aborted, "module binding changed")
 			}
 		}
-		states = append(states, change.Target)
-		// A YANET1 weight override lasts only until the next state command.
-		weight := defaults[key]
-		if change.Weight != nil {
-			weight = *change.Weight
+		if !bytes.Equal(checked[change.Module], change.ModuleIncarnation) {
+			return nil, nil, status.Error(codes.Aborted, "module incarnation changed")
 		}
-		weights = append(weights, &pb.SetWeight{Real: change.Target.Real, Weight: &weight})
+		states = append(states, change.Target)
+		weights = append(weights, &pb.SetWeight{Real: change.Target.Real, Weight: change.Weight})
 	}
-	body, err := base.apply(name, base.Token, states, weights)
+	body, err := applyRealUpdates(base, name, base.Token, states, weights)
+	if len(body) > m.policy.ExportBytes {
+		return nil, nil, status.Error(codes.ResourceExhausted, "accepted export budget exceeded")
+	}
 	return version.Incarnation, body, err
 }

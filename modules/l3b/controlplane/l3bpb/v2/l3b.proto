@@ -851,6 +851,7 @@ message StageRealRequest {
   bytes expected_token = 3;
   SetState target = 4;
   optional uint32 weight = 5;
+  bytes module_incarnation = 6;
 }
 
 // StageRealResponse acknowledges staging, not publication.

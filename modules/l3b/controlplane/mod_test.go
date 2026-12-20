@@ -239,12 +239,14 @@ func startConfiguredGateway(t *testing.T, config *l3b.Config, serviceName string
 	)
 	require.NoError(t, err)
 	ownedByGateway = true
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	lifetime, cancel := context.WithCancel(t.Context())
+	ctx, stop := context.WithTimeout(lifetime, 10*time.Second)
+	defer stop()
 	var group errgroup.Group
 	joined := make(chan struct{})
 	group.Go(func() error {
 		defer close(joined)
-		return proxy.Run(ctx)
+		return proxy.Run(lifetime)
 	})
 	t.Cleanup(func() {
 		cancel()

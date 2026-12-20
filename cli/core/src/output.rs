@@ -168,7 +168,7 @@ impl Output for HumanOutput {
 pub struct JsonOutput;
 
 /// Serialize a failure for commands that reserve stdout for data.
-pub fn json_failure(err: &Error) -> String {
+pub fn json_failure(err: &Error) -> serde_json::Value {
     let Error(err) = err;
     let fallback_code = match err.kind {
         ErrorKind::ServiceUnregistered => "NotFound",
@@ -190,7 +190,7 @@ pub fn json_failure(err: &Error) -> String {
             service: err.service.as_deref(),
         },
     };
-    serde_json::to_string(&obj).expect("ErrorJson serialization must not fail")
+    serde_json::to_value(&obj).expect("ErrorJson serialization must not fail")
 }
 
 impl Output for JsonOutput {

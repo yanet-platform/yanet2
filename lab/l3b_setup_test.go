@@ -39,7 +39,7 @@ def fake_l3b(argv, **kwargs):
     raise AssertionError(argv)
 
 def check_permanent(wait):
-    with patch('subprocess.check_output', side_effect=[subprocess.CalledProcessError(1, 'cli', b'invalid')]):
+    with patch('subprocess.check_output', side_effect=[subprocess.CalledProcessError(1, 'cli', b'invalid', stderr=b'invalid')]):
         try:
             wait('lab')
         except SystemExit as error:
@@ -50,10 +50,18 @@ def check_permanent(wait):
 def check_wait(setup, wait):
     assert setup.EXPECTED.read_text() == ident('mod')
     stale = json.dumps({'object': {'incarnation': ident('old')}, 'adoption': 1}).encode()
-    replies = [subprocess.CalledProcessError(4, 'cli', b'unavailable'), stale, fake_l3b(['cli','module-config','status'])]
+    replies = [subprocess.CalledProcessError(4, 'cli', b'', stderr=b'{"error":{"code":"Unavailable"}}'), stale, fake_l3b(['cli','module-config','status'])]
     with patch('subprocess.check_output', side_effect=replies) as calls, patch('time.sleep'), patch('time.monotonic', side_effect=[0,1,2,3]):
         wait('l3b-lab')
         assert calls.call_count == 3
+        assert calls.call_args.kwargs['stderr'] == subprocess.PIPE
+    with patch('subprocess.check_output', side_effect=replies[0]), patch('time.sleep'), patch('time.monotonic', side_effect=[0,1,16]):
+        try:
+            wait('l3b-lab')
+        except SystemExit as error:
+            assert 'Unavailable' in str(error)
+        else:
+            raise AssertionError('ignored adoption timeout')
     check_permanent(wait)
 
 with patch.dict('sys.modules', demo=load('scenarios/l3b-five-reals/demo.py', 'demo')):

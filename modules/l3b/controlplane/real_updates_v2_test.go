@@ -35,6 +35,25 @@ func realUpdateFixture(t *testing.T, scheduler l3bpb.Scheduler) (l3b.RealUpdateB
 	return l3b.RealUpdateBase{Token: []byte("current"), Export: body}, first, second
 }
 
+func Test_RetainedVirtualService_Override(t *testing.T) {
+	base, _, _ := realUpdateFixture(t, l3bpb.Scheduler_SCHEDULER_HASH)
+	service, slots, states, err := l3bpb.DecodeVirtualServiceExport(base.Export)
+	require.NoError(t, err)
+	states[0].NativeWeight = new(uint32(0))
+	states[0], states[1] = states[1], states[0]
+	record, err := l3bpb.EncodeRetainedVirtualService(service, slots, states)
+	require.NoError(t, err)
+	_, _, restored, err := l3bpb.DecodeRetainedVirtualService(record)
+	require.NoError(t, err)
+	require.Equal(t, new(uint32(0)), restored[0].NativeWeight)
+	require.Nil(t, restored[1].NativeWeight)
+	public, err := l3bpb.EncodeVirtualServiceExport(service, slots, restored)
+	require.NoError(t, err)
+	require.Equal(t, base.Export, public)
+	_, _, _, err = l3bpb.DecodeVirtualServiceExport(record)
+	require.Error(t, err)
+}
+
 // Test_ReconcileRealStates_Continuity verifies that changing order and initial
 // weights preserves manual settings, while readdition starts a new lifetime.
 func Test_ReconcileRealStates_Continuity(t *testing.T) {

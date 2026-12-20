@@ -363,6 +363,9 @@ cli-build:
 # It builds package yanet-cli-<module>, or, for a private module CLI that is
 # not a workspace member, builds its standalone manifest directly with the
 # repo's target/ directory so the binary still lands in $(RELEASE_DIR).
+cli/balancer:
+	CARGO_TARGET_DIR=$(abspath $(TARGET_DIR)) $(CARGO) build --release --package yanet-cli-l3b --bin yanet-cli-balancer
+
 cli/%:
 	CARGO_TARGET_DIR=$(abspath $(TARGET_DIR)) $(CARGO) build --release $(if $(filter $*,$(EXTRA_CLI_MODULES)),--manifest-path modules/$*/cli/Cargo.toml,--package yanet-cli-$*)
 

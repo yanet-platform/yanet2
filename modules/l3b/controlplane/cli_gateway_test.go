@@ -20,6 +20,8 @@ import (
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/statemap"
@@ -28,25 +30,98 @@ import (
 	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
 )
 
+type cliGatewayBackend struct{ l3b.BackendV2 }
+
+func (m cliGatewayBackend) CreateService(ctx context.Context, req *pb.CreateServiceRequest) (*pb.CreateServiceResponse, error) {
+	resp, err := m.BackendV2.CreateService(ctx, req)
+	if err == nil && req.Name == "lost" {
+		return nil, status.Error(codes.Unavailable, "reply lost after acceptance")
+	}
+	return resp, err
+}
+
+func (m cliGatewayBackend) GetVirtualServiceStatus(ctx context.Context, req *pb.GetVirtualServiceStatusRequest) (*pb.GetVirtualServiceStatusResponse, error) {
+	if req.Name == "vs" && req.Limit == 0 {
+		req.Limit = 1
+	}
+	return m.BackendV2.GetVirtualServiceStatus(ctx, req)
+}
+
+type readinessPages struct{ l3b.BackendV2 }
+
+func (m readinessPages) ListVirtualServices(_ context.Context, req *pb.ListVirtualServicesRequest) (*pb.ListVirtualServicesResponse, error) {
+	page := &pb.InventoryPage{}
+	switch string(req.Cursor) {
+	case "":
+		page.Members = []*pb.ObjectRef{{Name: "failed", Incarnation: []byte{1}}, {Name: "ready", Incarnation: []byte{2}}}
+		page.NextCursor = []byte("second")
+	case "second":
+		page.Members = []*pb.ObjectRef{{Name: "unknown", Incarnation: []byte{3}}, {Name: "down", Incarnation: []byte{4}}}
+		page.Complete = true
+	default:
+		return nil, status.Error(codes.InvalidArgument, "unexpected cursor")
+	}
+	return &pb.ListVirtualServicesResponse{Page: page}, nil
+}
+
+func (m readinessPages) GetVirtualServiceStatus(_ context.Context, req *pb.GetVirtualServiceStatusRequest) (*pb.GetVirtualServiceStatusResponse, error) {
+	group := &pb.ReadinessGroup{Scope: pb.ReadinessScope_READINESS_SCOPE_SERVING, Availability: pb.Availability_AVAILABILITY_AVAILABLE, Ready: new(req.Name == "ready")}
+	if req.Name == "unknown" {
+		group.Availability = pb.Availability_AVAILABILITY_UNAVAILABLE
+	}
+	return &pb.GetVirtualServiceStatusResponse{Page: &pb.VsStatusPage{
+		Vs: &pb.ObjectRef{Name: req.Name, Incarnation: req.Incarnation}, AcceptedToken: []byte{1},
+		VsState: &pb.VsRuntime{Readiness: []*pb.ReadinessGroup{group}},
+	}}, nil
+}
+
+func Test_L3BModule_UnreadyPages(t *testing.T) {
+	binary := os.Getenv("YANET_L3B_CLI")
+	if binary == "" {
+		t.Skip("run just dtest-l3b-cli to build the client")
+	}
+	_, _, _, endpoint := sessionGatewayWithBackend(t, func(b l3b.BackendV2) l3b.BackendV2 { return readinessPages{b} })
+	cmd := exec.CommandContext(t.Context(), binary, "--endpoint", "grpc://"+endpoint, "--auth", "none", "--format", "json", "vs", "list", "--unready")
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
+	var names []string
+	for line := range bytes.Lines(out) {
+		var row struct{ Name string }
+		require.NoError(t, json.Unmarshal(line, &row))
+		names = append(names, row.Name)
+	}
+	require.Equal(t, []string{"failed", "down"}, names)
+}
+
 func Test_L3BModule_CLIThroughGateway(t *testing.T) {
 	binary := os.Getenv("YANET_L3B_CLI")
 	if binary == "" {
 		t.Skip("run just dtest-l3b-cli to build the client")
 	}
-	dataplane, client, _, endpoint := sessionGatewayWithPublisher(t)
+	dataplane, client, _, endpoint := sessionGatewayWithBackend(t, func(b l3b.BackendV2) l3b.BackendV2 {
+		return cliGatewayBackend{b}
+	})
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	run := func(code int, args ...string) []byte {
 		t.Helper()
 		var stdout, stderr bytes.Buffer
-		cmd := exec.CommandContext(ctx, binary, append([]string{"--endpoint", "grpc://" + endpoint, "--auth", "none", "--format", "json"}, args...)...)
+		flags := []string{"--endpoint", "grpc://" + endpoint, "--auth", "none"}
+		if filepath.Base(binary) != "yanet-cli-balancer" {
+			flags = append(flags, "--format", "json")
+		}
+		cmd := exec.CommandContext(ctx, binary, append(flags, args...)...)
 		cmd.Stdout, cmd.Stderr = &stdout, &stderr
 		err := cmd.Run()
 		require.NotNil(t, cmd.ProcessState, "%v", err)
 		require.Equal(t, code, cmd.ProcessState.ExitCode(), "%v: %s %s", args, stdout.String(), stderr.String())
 		if code != 0 {
 			require.Empty(t, stdout.String())
-			require.True(t, json.Valid(stderr.Bytes()), stderr.String())
+			if filepath.Base(binary) != "yanet-cli-balancer" {
+				require.True(t, json.Valid(stderr.Bytes()), stderr.String())
+			} else {
+				require.NotEmpty(t, stderr.String())
+			}
 			return stderr.Bytes()
 		}
 		require.Empty(t, stderr.String())
@@ -55,7 +130,35 @@ func Test_L3BModule_CLIThroughGateway(t *testing.T) {
 	require.Empty(t, run(0, "vs", "list"))
 	require.Empty(t, run(0, "vs", "list", "--unready"))
 	require.Contains(t, string(run(3, "vs", "status", "missing")), `"code":"NotFound"`)
-	require.True(t, json.Valid(run(0, "service", "create", "parent")))
+	resolve := func(id string) string {
+		t.Helper()
+		var result struct {
+			Current string `json:"current_incarnation"`
+		}
+		require.NoError(t, json.Unmarshal(run(0, "prepare-create", "service", "lost", "--resolve-incarnation", id), &result))
+		return result.Current
+	}
+	var competitor struct {
+		Planned string `json:"planned_incarnation"`
+	}
+	require.NoError(t, json.Unmarshal(run(0, "prepare-create", "service", "lost"), &competitor))
+	var failure struct {
+		Error struct {
+			Planned string `json:"planned_incarnation"`
+		} `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal(run(4, "service", "create", "lost"), &failure))
+	require.NotEmpty(t, failure.Error.Planned)
+	require.Equal(t, failure.Error.Planned, resolve(failure.Error.Planned))
+	require.NotEqual(t, competitor.Planned, failure.Error.Planned)
+	require.Equal(t, failure.Error.Planned, resolve(competitor.Planned))
+	var receipt struct {
+		Incarnation string `json:"incarnation"`
+		Token       string `json:"token"`
+	}
+	require.NoError(t, json.Unmarshal(run(0, "service", "create", "parent"), &receipt))
+	require.NotEmpty(t, receipt.Token)
+	require.NotEmpty(t, receipt.Incarnation)
 	parent, err := client.GetService(ctx, &pb.GetServiceRequest{Name: "parent"})
 	require.NoError(t, err)
 	fixture, _, _ := realUpdateFixture(t, pb.Scheduler_SCHEDULER_HASH)
@@ -71,15 +174,28 @@ func Test_L3BModule_CLIThroughGateway(t *testing.T) {
 		Token string `json:"accepted_token"`
 		Ready *bool  `json:"ready"`
 	}
-	require.NoError(t, json.Unmarshal(run(0, "vs", "status", "vs"), &page))
+	require.NoError(t, json.Unmarshal(run(0, "vs", "status", "vs", "--limit", "2"), &page))
 	require.NotEmpty(t, page.Token)
 	require.NotNil(t, page.Ready)
 	require.False(t, *page.Ready)
 	require.Contains(t, string(run(0, "vs", "list", "--unready")), `"name":"vs"`)
-	run(1, "real", "enable", "vs", "192.0.2.1")
+	require.Contains(t, string(run(1, "real", "enable", "vs", "192.0.2.1")), "ambiguous real address")
 	require.True(t, json.Valid(run(0, "real", "enable", "vs", "192.0.2.1", "--port", "0", "--expected-token", page.Token)))
 	require.Contains(t, string(run(1, "real", "disable", "vs", "192.0.2.1", "--port", "0", "--expected-token", page.Token)), `"code":"Aborted"`)
-	require.Contains(t, string(run(0, "real", "list", "vs")), `"admin_enabled":true`)
+	require.Contains(t, string(run(0, "real", "list", "vs", "--limit", "2")), `"admin_enabled":true`)
+	run(0, "real", "set-weight", "vs", "192.0.2.1", "17", "--port", "0")
+	run(0, "real", "enable", "vs", "192.0.2.1", "--no-port")
+	var realList struct {
+		Reals []*pb.RealRuntime `json:"reals"`
+	}
+	require.NoError(t, json.Unmarshal(run(0, "real", "list", "vs", "--limit", "2"), &realList))
+	require.Len(t, realList.Reals, 2)
+	weights := map[bool]uint32{}
+	for _, row := range realList.Reals {
+		require.True(t, row.AdminEnabled)
+		weights[row.Real.Key.Port != nil] = row.ConfiguredWeight
+	}
+	require.Equal(t, map[bool]uint32{false: 1, true: 17}, weights)
 	service.Name = "http"
 	service.Metadata = new("Kukarekuuu")
 	service.Key = &pb.VsKey{Vip: []byte{10, 0, 0, 3}, Protocol: pb.Transport_TRANSPORT_TCP.Enum(), Port: new(uint32(80))}
@@ -94,7 +210,8 @@ func Test_L3BModule_CLIThroughGateway(t *testing.T) {
 	require.NoError(t, err)
 	grant, err = client.PrepareCreate(ctx, &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_MODULE_CONFIG.Enum(), Name: "balancer0"})
 	require.NoError(t, err)
-	_, err = client.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequest{Config: &pb.ModuleConfig{Name: "balancer0", Bindings: &pb.BindingList{Members: []*pb.ObjectRef{{Name: service.Name, Incarnation: created.Accepted.Incarnation}}}}, Permit: grant.Permit})
+	config := &pb.ModuleConfig{Name: "balancer0", Bindings: &pb.BindingList{Members: []*pb.ObjectRef{{Name: service.Name, Incarnation: created.Accepted.Incarnation}}}}
+	module, err := client.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequest{Config: config, Permit: grant.Permit})
 	require.NoError(t, err)
 
 	snapshot, err := client.GetVirtualService(ctx, &pb.GetVirtualServiceRequest{Name: service.Name})
@@ -111,21 +228,22 @@ func Test_L3BModule_CLIThroughGateway(t *testing.T) {
 		front := table.Table.Head.Load()
 		now, err := objectshm.MonotonicMillis()
 		require.NoError(t, err)
-		for i, state := range states {
-			key := layout.L3sKey{Family: 4, Transport: 6, PortsPresent: 1, SrcAddr: [16]byte{10, 0, 0, byte(i + 1)}}
+		for idx, state := range states {
+			key := layout.L3sKey{Family: 4, Transport: 6, PortsPresent: 1, SrcAddr: [16]byte{10, 0, 0, byte(idx + 1)}}
 			copy(key.DstAddr[:], service.Key.Vip)
 			value := layout.L3sValue{Family: 6, PortPresent: 1, Port: 80, Sequence: 2, ExpiresAt: now + 60_000}
 			copy(value.Destination[:], state.Real.Key.DestinationAddress)
 			copy(value.Incarnation[:], state.Real.Incarnation)
-			if i == 1 {
+			if idx == 1 {
 				value.Incarnation[0] ^= 1
 			}
-			*(*layout.L3sKey)(statemap.Key(front, uint32(i))) = key
-			*(*layout.L3sValue)(statemap.Value(front, uint32(i))) = value
+			*(*layout.L3sKey)(statemap.Key(front, uint32(idx))) = key
+			*(*layout.L3sValue)(statemap.Value(front, uint32(idx))) = value
 		}
 		front.KeyCursor = uint32(len(states))
 	}()
 
+	native := binary
 	binary = filepath.Join(filepath.Dir(binary), "yanet-cli-balancer")
 	t.Setenv("YANET_FORMAT", "json")
 	t.Setenv("YANET_FORMAT_KEYS", "module,real_ip")
@@ -133,18 +251,28 @@ func Test_L3BModule_CLIThroughGateway(t *testing.T) {
 		t.Helper()
 		return string(run(0, strings.Fields(command)...))
 	}
+	for _, verb := range []string{"service", "state", "real"} {
+		run(2, verb)
+	}
+	run(1, "real", "enable", "balancer0", "10.0.0.3", "tcp", "80", "2000::1", "81")
 	summary := legacy("service any")
 	require.Contains(t, summary, `"connections": "2"`)
 	require.Contains(t, summary, `"version": "Kukarekuuu"`)
 	require.Contains(t, summary, `"virtual_ip": "10.0.0.3"`)
 	require.JSONEq(t, `{"balancer0":{"":[{"services":"1","reals_enabled":"0","reals":"2","connections":"2","next_module":"n/s"}]}}`, legacy(""))
 	require.JSONEq(t, "null", legacy("announce"))
+	t.Setenv("YANET_FORMAT_KEYS", strings.Repeat("module,", 129))
+	run(1, "real", "any")
+	t.Setenv("YANET_FORMAT_KEYS", "module,module,unknown")
+	require.JSONEq(t, `{"balancer0":{"":{"":[{"services":"1","reals_enabled":"0","reals":"2","connections":"2","next_module":"n/s"}]}}}`, legacy(""))
+	t.Setenv("YANET_FORMAT_KEYS", "module,real_ip")
 	before := legacy("real any")
 	require.Equal(t, 2, strings.Count(before, `"version": "Kukarekuuu"`))
 	require.Contains(t, before, `"connections": "1"`)
 	require.Contains(t, before, `"connections": "0"`)
 	require.Contains(t, before, `"enabled": "false"`)
 	require.Empty(t, legacy("real enable balancer0 10.0.0.3 tcp 80 2000::1 80"))
+	require.Empty(t, legacy("real enable balancer0 10.0.0.3 tcp 80 2000::2 80 7"))
 	require.Empty(t, legacy("real enable balancer0 10.0.0.3 tcp 80 2000::2 80 9"))
 	require.Equal(t, before, legacy("real any"))
 	require.Empty(t, legacy("real flush"))
@@ -155,9 +283,28 @@ func Test_L3BModule_CLIThroughGateway(t *testing.T) {
 	require.Empty(t, legacy("real disable balancer0 10.0.0.3 tcp 80 2000::2 80"))
 	require.Empty(t, legacy("real flush"))
 	require.NotContains(t, legacy("real any"), `"weight": "9"`)
+	require.Equal(t, 2, strings.Count(legacy("real any"), `"weight": "1"`))
+	binary = native
+	run(0, "real", "set-weight", "http", "2000::2", "17", "--port", "80")
+	binary = filepath.Join(filepath.Dir(native), "yanet-cli-balancer")
+	legacy("real enable balancer0 10.0.0.3 tcp 80 2000::2 80 9")
+	legacy("real flush")
+	require.Contains(t, legacy("real any"), `"weight": "9"`)
+	legacy("real disable balancer0 10.0.0.3 tcp 80 2000::2 80")
+	legacy("real flush")
+	require.Contains(t, legacy("real any"), `"weight": "17"`)
+	legacy("real enable balancer0 10.0.0.3 tcp 80 2000::2 80 9")
+	legacy("real flush")
+	binary = native
+	run(0, "real", "set-weight", "http", "2000::2", "23", "--port", "80")
+	binary = filepath.Join(filepath.Dir(native), "yanet-cli-balancer")
+	legacy("real disable balancer0 10.0.0.3 tcp 80 2000::2 80")
+	legacy("real flush")
+	require.Contains(t, legacy("real any"), `"weight": "23"`)
 	t.Setenv("YANET_FORMAT", "")
 	t.Setenv("YANET_FORMAT_COLUMNS", "real_ip,enabled")
 	require.Equal(t, "real_ip  enabled\n-------  -------\n2000::1  true\n2000::2  false\n", legacy("real any"))
+	require.JSONEq(t, `{"balancer0":{"":[{"announces":"10.0.0.3/32"}]}}`, legacy("--format json announce"))
 	t.Setenv("YANET_FORMAT_COLUMNS", "module,services,reals_enabled,reals,connections,next_module")
 	require.Equal(t, `module     services  reals_enabled  reals  connections  next_module
 ---------  --------  -------------  -----  -----------  -----------
@@ -183,6 +330,48 @@ balancer0  10.0.0.3    tcp    0             2000::1  80         10.0.0.1   0
 balancer0  10.0.0.3    tcp    0             2000::2  80         10.0.0.2   0
 `, string(output))
 
+	t.Setenv("YANET_FORMAT_COLUMNS", "real_ip,enabled,weight")
+	legacy("real enable balancer0 10.0.0.3 tcp 80 2000::1 80 150")
+	run(1, strings.Fields("real enable balancer0 10.0.0.3 tcp 80 2000::2 80 150")...)
+	legacy("real flush")
+	require.Contains(t, legacy("real any"), "true     150")
+	legacy("real disable balancer0 10.0.0.3 tcp 80 2000::1 80")
+	legacy("real enable balancer0 10.0.0.3 tcp 80 2000::2 80 150")
+	legacy("real flush")
+	require.Contains(t, legacy("real any"), "2000::2  true     150")
+	legacy("real disable balancer0 10.0.0.3 tcp 80 2000::2 80")
+	detached, err := client.UpdateModuleConfig(ctx, &pb.UpdateModuleConfigRequest{Config: &pb.ModuleConfig{Name: "balancer0", Bindings: &pb.BindingList{}}, ExpectedToken: module.Accepted.Token})
+	require.NoError(t, err)
+	require.Contains(t, string(run(1, "real", "flush")), "module binding changed")
+	rebound, err := client.UpdateModuleConfig(ctx, &pb.UpdateModuleConfigRequest{Config: config, ExpectedToken: detached.Accepted.Token})
+	require.NoError(t, err)
+	legacy("real disable balancer0 10.0.0.3 tcp 80 2000::2 80")
+	_, err = client.DeleteModuleConfig(ctx, &pb.DeleteModuleConfigRequest{Name: "balancer0", ExpectedToken: rebound.Accepted.Token})
+	require.NoError(t, err)
+	grant, err = client.PrepareCreate(ctx, &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_MODULE_CONFIG.Enum(), Name: "balancer0"})
+	require.NoError(t, err)
+	module, err = client.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequest{Config: config, Permit: grant.Permit})
+	require.NoError(t, err)
+	require.Contains(t, string(run(1, "real", "flush")), "module incarnation changed")
+	require.Contains(t, legacy("real any"), "2000::2  true     150")
+	legacy("real disable balancer0 10.0.0.3 tcp 80 2000::2 80")
+	_, err = client.DeleteModuleConfig(ctx, &pb.DeleteModuleConfigRequest{Name: "balancer0", ExpectedToken: module.Accepted.Token})
+	require.NoError(t, err)
+	current, err := client.GetVirtualService(ctx, &pb.GetVirtualServiceRequest{Name: service.Name})
+	require.NoError(t, err)
+	_, err = client.DeleteVirtualService(ctx, &pb.DeleteVirtualServiceRequest{Name: service.Name, ExpectedToken: current.Page.Accepted.Token})
+	require.NoError(t, err)
+	grant, err = client.PrepareCreate(ctx, &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_VIRTUAL_SERVICE.Enum(), Name: service.Name})
+	require.NoError(t, err)
+	replacement, err := client.CreateVirtualService(ctx, &pb.CreateVirtualServiceRequest{Vs: service, Permit: grant.Permit, InitialSessionSlots: new(uint32(64))})
+	require.NoError(t, err)
+	require.NotEqual(t, created.Accepted.Incarnation, replacement.Accepted.Incarnation)
+	require.Contains(t, string(run(1, "real", "flush")), "stale virtual service token")
+	legacy("real flush")
+	current, err = client.GetVirtualService(ctx, &pb.GetVirtualServiceRequest{Name: service.Name})
+	require.NoError(t, err)
+	require.Equal(t, replacement.Accepted.Token, current.Page.Accepted.Token)
+
 }
 
 // Test_L3BModule_BalancerFlushTraffic verifies that one flush admits TCP and UDP
@@ -195,6 +384,15 @@ func Test_L3BModule_BalancerFlushTraffic(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
+	for _, adaptive := range []bool{false, true} {
+		t.Run(fmt.Sprintf("wlc_ops=%t", adaptive), func(t *testing.T) {
+			checkBalancerTraffic(t, ctx, binary, adaptive)
+		})
+	}
+}
+
+func checkBalancerTraffic(t *testing.T, ctx context.Context, binary string, adaptive bool) {
+	t.Helper()
 	domain, err := objectshm.ClockDomain()
 	require.NoError(t, err)
 	cases := []struct {
@@ -226,13 +424,24 @@ func Test_L3BModule_BalancerFlushTraffic(t *testing.T) {
 	parent, err := client.CreateService(ctx, &pb.CreateServiceRequest{Name: "parent", Permit: permit(pb.Kind_KIND_SERVICE, "parent")})
 	require.NoError(t, err)
 	bindings := &pb.BindingList{}
+	var tcp *pb.VirtualService
 	for _, tc := range cases {
 		service := &pb.VirtualService{Name: tc.name, Parent: &pb.ObjectRef{Name: "parent", Incarnation: parent.Accepted.Incarnation},
 			Key:      &pb.VsKey{Vip: []byte{10, 0, 0, 3}, Protocol: tc.transport.Enum(), Port: new(uint32(80))},
 			Metadata: tc.metadata, Scheduler: pb.Scheduler_SCHEDULER_HASH.Enum(), SourceBaseIpv6: netip.MustParseAddr("2001:db8::1").AsSlice(),
 			MaxSessionSlots: new(uint32(1024)), Reals: &pb.RealList{}}
+		if adaptive {
+			if tc.name == "tcp" {
+				service.Scheduler = pb.Scheduler_SCHEDULER_WLC.Enum()
+			} else {
+				service.Ops = new(true)
+			}
+		}
 		for _, address := range tc.addresses {
 			service.Reals.Members = append(service.Reals.Members, &pb.Real{Key: &pb.RealKey{DestinationAddress: netip.MustParseAddr(address).AsSlice(), Port: new(uint32(80))}, InitialWeight: new(uint32(1))})
+		}
+		if tc.name == "tcp" {
+			tcp = service
 		}
 		created, err := client.CreateVirtualService(ctx, &pb.CreateVirtualServiceRequest{Vs: service, Permit: permit(pb.Kind_KIND_VIRTUAL_SERVICE, tc.name), InitialSessionSlots: new(uint32(64))})
 		require.NoError(t, err)
@@ -253,7 +462,7 @@ func Test_L3BModule_BalancerFlushTraffic(t *testing.T) {
 		_, err = client.SubmitHealthView(ctx, view)
 		require.NoError(t, err)
 	}
-	_, err = client.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequest{Config: &pb.ModuleConfig{Name: "test", Bindings: bindings}, Permit: permit(pb.Kind_KIND_MODULE_CONFIG, "test")})
+	module, err := client.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequest{Config: &pb.ModuleConfig{Name: "test", Bindings: bindings}, Permit: permit(pb.Kind_KIND_MODULE_CONFIG, "test")})
 	require.NoError(t, err)
 	nativePipeline(t, dataplane)
 	t.Setenv("YANET_FORMAT", "json")
@@ -297,15 +506,22 @@ func Test_L3BModule_BalancerFlushTraffic(t *testing.T) {
 		require.Contains(t, tc.addresses, destination)
 		require.Equal(t, destination, outerDestination(result.Output[1]))
 		sessions := balancer("state test 10.0.0.3 " + tc.name + " 80 " + destination + " 80")
-		require.Len(t, sessions, 1)
-		require.Equal(t, "12345", sessions[0]["client_port"])
-		require.Equal(t, "10.0.0.1", sessions[0]["client_ip"])
+		connections := "1"
+		if adaptive && tc.name == "udp" {
+			connections = "0"
+			require.Empty(t, sessions)
+		} else {
+			require.Len(t, sessions, 1)
+			require.Equal(t, "12345", sessions[0]["client_port"])
+			require.Equal(t, "10.0.0.1", sessions[0]["client_ip"])
+		}
 		require.Empty(t, balancer("state test 10.0.0.3 "+tc.name+" 80 "+destination+" 81"))
 		services := balancer("service test 10.0.0.3 " + tc.name + " 80")
 		require.Len(t, services, 1)
 		require.Equal(t, tc.version, services[0]["version"])
-		require.Equal(t, "1", services[0]["connections"])
-		require.Equal(t, "3", services[0]["packets"])
+		require.Equal(t, connections, services[0]["connections"])
+		require.Equal(t, "2", services[0]["packets"])
+		require.Equal(t, fmt.Sprint(len(result.Output[0])+len(result.Output[1])), services[0]["bytes"])
 		reals := balancer("real test 10.0.0.3 " + tc.name + " 80")
 		require.Len(t, reals, 2)
 		require.ElementsMatch(t, tc.addresses, []string{reals[0]["real_ip"], reals[1]["real_ip"]})
@@ -313,7 +529,7 @@ func Test_L3BModule_BalancerFlushTraffic(t *testing.T) {
 			require.Equal(t, "true", real["enabled"])
 			require.Equal(t, tc.version, real["version"])
 			if real["real_ip"] == destination {
-				require.Equal(t, "1", real["connections"])
+				require.Equal(t, connections, real["connections"])
 				require.Equal(t, "2", real["packets"])
 				require.Equal(t, fmt.Sprint(len(result.Output[0])+len(result.Output[1])), real["bytes"])
 			} else {
@@ -322,6 +538,23 @@ func Test_L3BModule_BalancerFlushTraffic(t *testing.T) {
 			}
 		}
 
+		if adaptive && tc.name == "tcp" {
+			require.Equal(t, "wlc", services[0]["scheduler"])
+			snapshot, err := client.GetVirtualService(ctx, &pb.GetVirtualServiceRequest{Name: tc.name})
+			require.NoError(t, err)
+			vs, _, _, err := pb.DecodeVirtualServiceExport(snapshot.Page.Chunk)
+			require.NoError(t, err)
+			vs.Metadata = new("reloaded")
+			_, err = client.UpdateVirtualService(ctx, &pb.UpdateVirtualServiceRequest{Vs: vs, ExpectedToken: snapshot.Page.Accepted.Token})
+			require.NoError(t, err)
+			services[0]["version"] = "reloaded"
+			for _, row := range reals {
+				row["version"] = "reloaded"
+			}
+			require.Equal(t, services, balancer("service test 10.0.0.3 tcp 80"))
+			require.Equal(t, reals, balancer("real test 10.0.0.3 tcp 80"))
+			require.Equal(t, sessions, balancer("state test 10.0.0.3 tcp 80"))
+		}
 		output, err := exec.CommandContext(ctx, binary, "--endpoint", "grpc://"+endpoint, "--auth", "none", "real", "disable", tc.name, destination, "--port", "80").CombinedOutput()
 		require.NoError(t, err, string(output))
 		fresh := nativeFrame(t, false, tc.protocol, "10.0.0.1", "10.0.0.3", 12346, 80)
@@ -331,11 +564,71 @@ func Test_L3BModule_BalancerFlushTraffic(t *testing.T) {
 		next := outerDestination(result.Output[0])
 		require.Contains(t, tc.addresses, next)
 		require.NotEqual(t, destination, next)
+		if adaptive && tc.name == "tcp" {
+			rows := balancer("service test 10.0.0.3 tcp 80")
+			require.Len(t, rows, 1)
+			require.Equal(t, "2", rows[0]["connections"])
+			require.Equal(t, "3", rows[0]["packets"])
+		}
+
+		if !adaptive && tc.name == "tcp" {
+			packet := gopacket.NewPacket(frame, layers.LayerTypeEthernet, gopacket.Default)
+			transport := packet.TransportLayer().(*layers.TCP)
+			transport.SYN = true
+			require.NoError(t, transport.SetNetworkLayerForChecksum(packet.NetworkLayer()))
+			syn := gopacket.NewSerializeBuffer()
+			require.NoError(t, gopacket.SerializePacket(syn, gopacket.SerializeOptions{ComputeChecksums: true, FixLengths: true}, packet))
+			for _, want := range []string{next, destination} {
+				if want == destination {
+					balancer("real enable test 10.0.0.3 tcp 80 " + destination + " 80")
+					balancer("real flush")
+				}
+				batch, err := dataplane.Round(0, 0, syn.Bytes())
+				require.NoError(t, err)
+				require.Len(t, batch.Output, 1)
+				require.Equal(t, want, outerDestination(batch.Output[0]))
+				rows := balancer("state test 10.0.0.3 tcp 80 " + want + " 80")
+				var ports []string
+				for _, row := range rows {
+					ports = append(ports, row["client_port"])
+				}
+				require.Contains(t, ports, "12345")
+			}
+		}
+	}
+	if adaptive {
+		return
+	}
+	detached, err := client.UpdateModuleConfig(ctx, &pb.UpdateModuleConfigRequest{
+		Config: &pb.ModuleConfig{Name: "test", Bindings: &pb.BindingList{Members: bindings.Members[1:]}}, ExpectedToken: module.Accepted.Token,
+	})
+	require.NoError(t, err)
+	current, err := client.GetVirtualService(ctx, &pb.GetVirtualServiceRequest{Name: "tcp"})
+	require.NoError(t, err)
+	_, err = client.DeleteVirtualService(ctx, &pb.DeleteVirtualServiceRequest{Name: "tcp", ExpectedToken: current.Page.Accepted.Token})
+	require.NoError(t, err)
+	recreated, err := client.CreateVirtualService(ctx, &pb.CreateVirtualServiceRequest{
+		Vs: tcp, Permit: permit(pb.Kind_KIND_VIRTUAL_SERVICE, "tcp"), InitialSessionSlots: new(uint32(64)),
+	})
+	require.NoError(t, err)
+	bindings.Members[0].Incarnation = recreated.Accepted.Incarnation
+	_, err = client.UpdateModuleConfig(ctx, &pb.UpdateModuleConfigRequest{
+		Config: &pb.ModuleConfig{Name: "test", Bindings: bindings}, ExpectedToken: detached.Accepted.Token,
+	})
+	require.NoError(t, err)
+	for command, count := range map[string]int{"service": 1, "real": 2} {
+		rows := balancer(command + " test 10.0.0.3 tcp 80")
+		require.Len(t, rows, count)
+		for _, row := range rows {
+			require.Equal(t, "0", row["connections"])
+			require.Equal(t, "0", row["packets"])
+			require.Equal(t, "0", row["bytes"])
+		}
 	}
 }
 
 // balancerTables publishes the supplied services under one parent and runs the legacy text CLI.
-func balancerTables(t *testing.T, services []*pb.VirtualService) (func(string) string, func(int, string)) {
+func balancerTables(t *testing.T, services []*pb.VirtualService) (func(string) string, func(int, string), func(string) string) {
 	t.Helper()
 	binary := os.Getenv("YANET_L3B_CLI")
 	if binary == "" {
@@ -363,26 +656,43 @@ func balancerTables(t *testing.T, services []*pb.VirtualService) (func(string) s
 	}
 	_, err = client.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequest{Config: &pb.ModuleConfig{Name: "balancer0", Bindings: bindings}, Permit: permit(pb.Kind_KIND_MODULE_CONFIG, "balancer0")})
 	require.NoError(t, err)
-	table := func(command string) string {
+	t.Setenv("YANET_FORMAT_COLUMNS", "")
+	require.NoError(t, os.Unsetenv("YANET_FORMAT_COLUMNS"))
+	run := func(command string, success bool) string {
 		t.Helper()
 		args := append([]string{"--endpoint", "grpc://" + endpoint, "--auth", "none"}, strings.Fields(command)...)
-		cmd := exec.CommandContext(ctx, filepath.Join(filepath.Dir(binary), "yanet-cli-balancer"), args...)
+		program := filepath.Join(filepath.Dir(binary), "yanet-cli-balancer")
+		if os.Getenv("YANET1_UNITS") != "" {
+			program = filepath.Join(filepath.Dir(binary), "yanet-cli")
+			args = append([]string{"balancer"}, args...)
+		}
+		cmd := exec.CommandContext(ctx, program, args...)
 		for _, entry := range os.Environ() {
 			if !strings.HasPrefix(entry, "YANET_FORMAT") || strings.HasPrefix(entry, "YANET_FORMAT_COLUMNS=") {
 				cmd.Env = append(cmd.Env, entry)
 			}
 		}
-		output, err := cmd.CombinedOutput()
-		require.NoError(t, err, string(output))
-		return string(output)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		output, err := cmd.Output()
+		if success {
+			require.NoError(t, err, stderr.String())
+			require.Empty(t, stderr.String())
+			return string(output)
+		}
+		require.Error(t, err)
+		require.Empty(t, output)
+		return stderr.String()
 	}
+	table := func(command string) string { t.Helper(); return run(command, true) }
+	fail := func(command string) string { t.Helper(); return run(command, false) }
 	return table, func(idx int, version string) {
 		t.Helper()
 		services[idx].Metadata = new(version)
 		updated, err := client.UpdateVirtualService(ctx, &pb.UpdateVirtualServiceRequest{Vs: services[idx], ExpectedToken: tokens[idx]})
 		require.NoError(t, err)
 		tokens[idx] = updated.Accepted.Token
-	}
+	}, fail
 }
 
 // Test_L3BModule_BalancerVersions verifies that a metadata update changes both tables,
@@ -400,7 +710,7 @@ func Test_L3BModule_BalancerVersions(t *testing.T) {
 		}
 		services = append(services, service)
 	}
-	table, update := balancerTables(t, services)
+	table, update, fail := balancerTables(t, services)
 	require.Equal(t, `module     virtual_ip  proto  virtual_port  scheduler  connections  packets  bytes  version
 ---------  ----------  -----  ------------  ---------  -----------  -------  -----  ----------
 balancer0  10.49.0.1   tcp    80            hash       0            0        0      10
@@ -439,6 +749,19 @@ balancer0  10.49.0.3   tcp    80            hash       2002:49::2  80         fa
 balancer0  10.49.0.4   tcp    80            hash       2003:49::1  80         false    1       0            0        0      n/s
 balancer0  10.49.0.4   tcp    80            hash       2003:49::2  80         false    1       0            0        0      n/s
 `, table("real any"))
+	update(1, "a\nb")
+	require.Contains(t, table("service any"), `a\nb`)
+	for idx := 1; idx <= 3; idx++ {
+		table(fmt.Sprintf("real enable balancer0 10.49.0.%d tcp 80 200%d:49::1 80", idx, idx-1))
+	}
+	update(1, "changed")
+	require.Contains(t, fail("real enable balancer0 10.49.0.2 tcp 80 2001:49::2 80"), "stale")
+	require.Contains(t, fail("real flush"), `VS "vs3" after 1 completed`)
+	require.Contains(t, table("real any 10.49.0.3"), "true")
+	require.NotContains(t, table("real any 10.49.0.1"), "true")
+	table("real flush")
+	require.Contains(t, table("real any 10.49.0.1"), "true")
+	require.NotContains(t, table("real any 10.49.0.2"), "true")
 }
 
 // Test_L3BModule_BalancerPureL3 verifies that absent ports and explicit zero survive
@@ -468,7 +791,7 @@ func Test_L3BModule_BalancerPureL3(t *testing.T) {
 		}
 		services = append(services, service)
 	}
-	table, _ := balancerTables(t, services)
+	table, _, _ := balancerTables(t, services)
 	for _, command := range []string{
 		"real enable balancer0 10.0.0.16 tcp any 100.0.0.1 any",
 		"real enable balancer0 10.0.0.16 udp 0 100.0.0.1 0",
@@ -533,7 +856,7 @@ func Test_L3BModule_BalancerVIPFilters(t *testing.T) {
 		}
 		services = append(services, service)
 	}
-	table, _ := balancerTables(t, services)
+	table, _, _ := balancerTables(t, services)
 	for _, command := range []string{
 		"real enable balancer0 10.0.0.20 tcp 80 101.0.0.1 80",
 		"real enable balancer0 10.0.0.20 udp 80 101.0.0.1 80",

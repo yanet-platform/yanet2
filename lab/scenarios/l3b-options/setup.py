@@ -21,11 +21,11 @@ def cli(*args, document=None):
             args += ('--file', f.name)
         command = [CLI, *args, '--format', 'json']
         try:
-            output = subprocess.check_output(command)
+            output = subprocess.check_output(command, stderr=subprocess.PIPE)
         except subprocess.CalledProcessError as error:
             if args[:2] == ('module-config', 'status') and error.returncode == 4:
-                return {'error': error.output.decode()}
-            raise SystemExit(error.output.decode()) from error
+                return json.loads(error.stderr)
+            raise SystemExit(error.stderr.decode()) from error
         return json.loads(output)
 
 

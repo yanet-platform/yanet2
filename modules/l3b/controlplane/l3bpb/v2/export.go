@@ -43,6 +43,8 @@ type AcceptedRealState struct {
 	Real *RealRef
 	// ConfiguredWeight is the weight the accepted configuration holds.
 	ConfiguredWeight uint32
+	// NativeWeight is retained only while a legacy override is active.
+	NativeWeight *uint32
 	// AdminEnabled is the administrative state the accepted configuration
 	// recorded. A nil value means it recorded none, and the field is then absent:
 	// "not recorded" and "disabled" are different facts and must not share an
@@ -60,6 +62,15 @@ type AcceptedRealState struct {
 // included: the write path sends that list back in order, so re-ordering it here
 // would change the accepted document rather than normalise it.
 func EncodeVirtualServiceExport(vs *VirtualService, actualSlots uint32, reals []AcceptedRealState) ([]byte, error) {
+	record, err := EncodeRetainedVirtualService(vs, actualSlots, reals)
+	if err != nil {
+		return nil, err
+	}
+	return PublicVirtualServiceExport(record)
+}
+
+// EncodeRetainedVirtualService prefixes the public body with any saved native weights.
+func EncodeRetainedVirtualService(vs *VirtualService, actualSlots uint32, reals []AcceptedRealState) ([]byte, error) {
 	if vs == nil {
 		return nil, errors.New("the virtual service export carries no descriptor")
 	}
@@ -74,7 +85,7 @@ func EncodeVirtualServiceExport(vs *VirtualService, actualSlots uint32, reals []
 		if err != nil {
 			return nil, fmt.Errorf("real_state[%d]: %w", idx, err)
 		}
-		states = append(states, encodedReal{Ref: ref, Body: raw})
+		states = append(states, encodedReal{Ref: ref, Body: raw, NativeWeight: real.NativeWeight})
 	}
 	sort.SliceStable(states, func(i, j int) bool {
 		return compareRealRefs(states[i].Ref, states[j].Ref) < 0
@@ -85,7 +96,20 @@ func EncodeVirtualServiceExport(vs *VirtualService, actualSlots uint32, reals []
 		}
 	}
 
-	body := appendBytes(nil, 1, rawDescriptor)
+	var weights, body []byte
+	for idx, state := range states {
+		if state.NativeWeight != nil {
+			if *state.NativeWeight > 16777215 {
+				return nil, errors.New("invalid native weight")
+			}
+			weights = protowire.AppendVarint(weights, uint64(idx))
+			weights = protowire.AppendVarint(weights, uint64(*state.NativeWeight))
+		}
+	}
+	if len(weights) != 0 {
+		body = appendBytes(body, 4, weights)
+	}
+	body = appendBytes(body, 1, rawDescriptor)
 	if actualSlots != 0 {
 		body = appendVarint(body, 2, uint64(actualSlots))
 	}
@@ -122,8 +146,9 @@ func EncodeServiceExport(name string) ([]byte, error) {
 
 // encodedReal is one accepted real with the identity it is ordered by.
 type encodedReal struct {
-	Ref  *RealRef
-	Body []byte
+	Ref          *RealRef
+	Body         []byte
+	NativeWeight *uint32
 }
 
 // encodeAcceptedReal writes one AcceptedReal.

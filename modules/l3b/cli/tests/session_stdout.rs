@@ -442,6 +442,10 @@ async fn test_automatic_create_keeps_resolution_id_on_invalid_reply() {
     // The same reply grants the permit but cannot be decoded as a creation receipt.
     let grant = [&[10, 1, 2, 16, 1, 26, 32][..], &[1; 32]].concat();
     let failure = json_reply(grant, &["service", "create", "dns"], false).await;
+    assert_eq!(
+        failure["error"]["planned_incarnation"],
+        "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+    );
     assert!(
         failure["error"]["message"]
             .as_str()
@@ -508,7 +512,11 @@ async fn test_lab_reads_return_structured_identities() {
                 assert_eq!(1, data["adoption"]);
                 let human = run_v2(&config, &endpoint, &args, "human").await;
                 assert!(human.status.success() && human.stderr.is_empty(), "{human:?}");
-                assert!(String::from_utf8_lossy(&human.stdout).contains("target_publication=Aw=="));
+                let summary = String::from_utf8_lossy(&human.stdout);
+                assert!(summary.contains("adopted") && !summary.contains("Aw=="), "{summary}");
+                let detail = run_v2(&config, &endpoint, &["-v", "module-config", "status", "dns"], "human").await;
+                assert!(detail.status.success(), "{detail:?}");
+                assert!(String::from_utf8_lossy(&detail.stdout).contains("target_publication=Aw=="));
             } else if args.contains(&"--resolve-incarnation") {
                 assert_eq!(planned, data["resolved_incarnation"]);
                 assert_eq!(Some(&serde_json::Value::Null), data.get("current_incarnation"));
@@ -558,6 +566,13 @@ async fn test_refused_session_page_writes_nothing_to_stdout() {
             !control.stdout.is_empty(),
             "the control page printed nothing, so the stand-in is not answering"
         );
+
+        let sessions = String::from_utf8_lossy(&control.stdout);
+        assert!(
+            sessions.contains("10.0.0.1:1000") && sessions.contains("10.0.0.200:8080"),
+            "{sessions}"
+        );
+        assert!(sessions.split_whitespace().any(|field| field == "41"), "{sessions}");
 
         let refused = run_cli(&config, &bad_endpoint).await;
         assert_ne!(Some(0), refused.status.code(), "the page was accepted");
@@ -663,6 +678,44 @@ fn live_status_page() -> Vec<u8> {
     .encode_to_vec()
 }
 
+/// Verifies that a failed serving check names only observed blockers.
+#[tokio::test]
+async fn test_status_explains_failed_readiness() {
+    use prost::Message as _;
+    use yanet_cli_l3b::l3bpb_v2 as pb;
+
+    let mut reply = pb::GetVirtualServiceStatusResponse::decode(live_status_page().as_slice()).unwrap();
+    let page = reply.page.as_mut().unwrap();
+    page.vs_state.as_mut().unwrap().readiness = [
+        (pb::ReadinessScope::Serving, pb::Availability::Available),
+        (pb::ReadinessScope::Selection, pb::Availability::Available),
+        (pb::ReadinessScope::Session, pb::Availability::Unavailable),
+    ]
+    .into_iter()
+    .map(|(scope, availability)| pb::ReadinessGroup {
+        scope: scope.into(),
+        availability: availability.into(),
+        ready: Some(false),
+        ..Default::default()
+    })
+    .collect();
+    page.groups.push(pb::CounterGroup {
+        semantic_id: b"vs".to_vec(),
+        availability: pb::Availability::Available.into(),
+        values: vec![pb::CounterValue {
+            metric: "forwarded".into(),
+            packets: Some(12345),
+            bytes: None,
+        }],
+        ..Default::default()
+    });
+    let (report, code) = status_report(reply.encode_to_vec(), &[]).await;
+    assert_eq!(code, Some(0), "{report}");
+    assert!(report.contains("not ready") && report.contains("selection"), "{report}");
+    assert!(!report.contains("session") && !report.contains("BQ=="), "{report}");
+    assert!(report.contains("12,345"), "{report}");
+}
+
 #[tokio::test]
 async fn test_a_live_status_page_keeps_its_runtime_observations() {
     let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -676,6 +729,16 @@ async fn test_a_live_status_page_keeps_its_runtime_observations() {
     fs::write(&config, "{}").unwrap();
 
     let run = async {
+        let human = run_v2(&config, &endpoint, &["vs", "status", "vs0"], "human").await;
+        assert!(human.status.success(), "{human:?}");
+        let summary = String::from_utf8_lossy(&human.stdout);
+        assert!(summary.contains("readiness unknown"), "{summary}");
+        assert!(!summary.contains("BQ==") && !summary.contains("//4="), "{summary}");
+        let reals = run_v2(&config, &endpoint, &["real", "list", "vs0"], "human").await;
+        assert!(reals.status.success(), "{reals:?}");
+        let table = String::from_utf8_lossy(&reals.stdout);
+        assert!(table.contains("192.0.2.1") && !table.contains("//4="), "{table}");
+
         // The pin is what would blank a retained-work page; this one states no
         // phase, so the slot counts it carries stay observations.
         let output = run(&["status"], &config, &endpoint, "json", &["--incarnation", "BA=="]).await;
@@ -1192,7 +1255,7 @@ async fn status_report(page: Vec<u8>, extra: &[&str]) -> (String, Option<i32>) {
     let config = directory.path().join("cli.yaml");
     fs::write(&config, "{}").unwrap();
 
-    let run = async { run_cli_args(&config, &endpoint, extra).await };
+    let run = async { run(&["status"], &config, &endpoint, "human", extra).await };
     tokio::select! {
         result = server => panic!("the stand-in stopped: {result:?}"),
         output = run => {
@@ -1207,7 +1270,7 @@ async fn test_the_contexts_are_reported_separately_through_the_binary() {
     // O16 requires the page to distinguish the VS incarnation and the parent
     // incarnation. The two byte values differ here, so printing one in the
     // other's field fails.
-    let (report, code) = status_report(distinct_contexts_status_page(), &[]).await;
+    let (report, code) = status_report(distinct_contexts_status_page(), &["-v"]).await;
     assert_eq!(Some(0), code, "{report}");
     for expected in [
         "accepted_token=BQ==",
@@ -1222,14 +1285,14 @@ async fn test_the_contexts_are_reported_separately_through_the_binary() {
 async fn test_every_pending_phase_is_named_through_the_binary() {
     // Section 6: the surface tells expiry, reader-safety and reclamation apart.
     for (phase, name) in [(1u32, "expiry"), (2, "reader-safety"), (3, "reclamation")] {
-        let (report, code) = status_report(phase_status_page(phase), &["--incarnation", "BA=="]).await;
+        let (report, code) = status_report(phase_status_page(phase), &["-v", "--incarnation", "BA=="]).await;
         assert_eq!(Some(0), code, "{name}: {report}");
         assert!(report.contains(&format!("cleanup_phase={name}")), "{name}: {report}");
         assert!(report.contains("retained_bytes=0"), "{name}: {report}");
         // The phase is a property of the group, not of the request pin: a page
         // that carries a token is accepted without a pin, names the same phase,
         // and keeps its live runtime observations.
-        let (unpinned, code) = status_report(token_status_page(phase), &[]).await;
+        let (unpinned, code) = status_report(token_status_page(phase), &["-v"]).await;
         assert_eq!(Some(0), code, "{name}: {unpinned}");
         assert!(
             unpinned.contains(&format!("cleanup_phase={name}")),
@@ -1259,7 +1322,7 @@ async fn run_list(config: &std::path::Path, endpoint: &str, extra: &[&str]) -> s
 
 /// Runs `v2 vs status` for `vs0`, with the extra flags of the case.
 async fn run_cli_args(config: &std::path::Path, endpoint: &str, extra: &[&str]) -> std::process::Output {
-    run(&["status"], config, endpoint, "human", extra).await
+    run(&["status", "-v"], config, endpoint, "human", extra).await
 }
 
 /// The binary under test: the one cargo built, unless the caller points at an
@@ -1352,15 +1415,7 @@ async fn test_every_operation_reaches_its_own_rpc() {
             "CreateVirtualService",
         ),
         (
-            &[
-                "vs",
-                "update",
-                "vs0",
-                "--file",
-                &vs,
-                "--expected-token",
-                "AQ==",
-            ],
+            &["vs", "update", "vs0", "--file", &vs, "--expected-token", "AQ=="],
             "UpdateVirtualService",
         ),
         (
@@ -1438,10 +1493,7 @@ async fn test_every_operation_reaches_its_own_rpc() {
         (&["module-config", "list"], "ListModuleConfigs"),
         (&["module-config", "get", "mc0"], "GetModuleConfig"),
         (&["module-config", "status", "mc0"], "GetModuleConfigStatus"),
-        (
-            &["service", "create", "svc0", "--permit", "AQ=="],
-            "CreateService",
-        ),
+        (&["service", "create", "svc0", "--permit", "AQ=="], "CreateService"),
         (
             &["service", "delete", "svc0", "--expected-token", "AQ=="],
             "DeleteService",
