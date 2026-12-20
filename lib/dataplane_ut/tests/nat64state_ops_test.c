@@ -2,14 +2,14 @@
  * Behavior of the stateful-NAT64 session value ops, the lifetime
  * selector, and a full-width TTL sharing its word with flags.
  *
- * The session identity survives refreshes and promotions, its latches until
- * a client SYN reopens a session the client closed or a reset parked. A refresh
- * built before a reopening leaves the entry alone, a non-older SYN's read-back
- * aside; one made on finding no entry merges as its own once stamped at or
- * after the entry began; one that is not the newest packet undoes nothing and
- * extends no deadline, an older answer or a late restart aside. A session ages
- * on its lifetime's timeout, a zero knob its default; a closed or parked one,
- * an older answer included, or a packet resetting no timer, on the time left.
+ * A session's identity survives refreshes and promotions, its latches and TCP
+ * flags until a client SYN reopens one the client closed or a reset parked. A
+ * refresh built before a reopening leaves the entry alone, a non-older SYN's
+ * read-back aside; one made on finding no entry merges as its own once stamped
+ * at or after the entry began; one not the newest undoes nothing and extends no
+ * deadline, an older answer or a late restart aside. A session ages on its
+ * lifetime's timeout, a zero knob its default; a closed or parked one, an older
+ * answer included, or a packet resetting no timer, on the time left.
  */
 
 #include "common/test_assert.h"
@@ -19,6 +19,14 @@
 #include "lib/logging/log.h"
 
 #include <string.h>
+
+// The flags of a TCP segment, in the order RFC 9293 lays its header out.
+#define TCP_FIN 0x01u
+#define TCP_SYN 0x02u
+#define TCP_RST 0x04u
+#define TCP_PSH 0x08u
+#define TCP_ACK 0x10u
+#define TCP_ECE 0x40u
 
 // A session value created and last refreshed at the same instant, with
 // the given pool allocation, a TTL of 42 and every session flag clear.
@@ -39,6 +47,17 @@ static struct nat64state_value
 refresh_of(const struct nat64state_value *stored, uint64_t now) {
 	struct nat64state_value v = session_value(now, 0, 0);
 	v.created_at = stored->created_at;
+	return v;
+}
+
+// A session the remote answered at 100: the client opened it with a SYN
+// and the remote answered with a SYN and an ACK.
+static struct nat64state_value
+answered_session(void) {
+	struct nat64state_value v = session_value(100, 0x01020304, 40000);
+	v.tcp_established = true;
+	v.lan_flags = TCP_SYN;
+	v.wan_flags = TCP_SYN | TCP_ACK;
 	return v;
 }
 
@@ -956,12 +975,14 @@ run_stray_client_syn_leaves_the_time_and_ttl_test(void) {
 	return TEST_SUCCESS;
 }
 
-// Verifies that a TTL of full width and the per-packet flags share one
-// word without touching each other, in an update as in a promotion.
+// Verifies that a TTL of full width shares one word with the per-packet flags
+// and the latches without touching them, in an update as in a promotion.
 //
 // The entry is read back after each refresh with the TTL the refresh
 // carried, narrower or wider than the stored one, and with the flags a
-// refresh sets and the one after it clears.
+// refresh sets and the one after it clears. The latches sit in the same
+// word and the flags of the two directions in the bytes after it: a
+// refresh setting every one of them leaves the TTL whole.
 static int
 run_full_width_ttl_test(void) {
 	const uint64_t widest = 0xffffffffffffull;
@@ -978,6 +999,7 @@ run_full_width_ttl_test(void) {
 	reopened.reopening = true;
 	reopened.found_over = true;
 	reopened.first_fin = true;
+	reopened.lan_flags = 0xffu;
 	fwmap_update_value_nat64state(&slot, &reopened, false, sizeof(slot));
 	TEST_ASSERT(
 		slot.last_ttl == widest,
@@ -986,6 +1008,10 @@ run_full_width_ttl_test(void) {
 	TEST_ASSERT(
 		slot.reopening && slot.found_over && slot.first_fin,
 		"a refresh must set its per-packet flags over the TTL"
+	);
+	TEST_ASSERT(
+		slot.lan_flags == 0xffu && slot.wan_flags == 0,
+		"a refresh must set the flags of its direction over the TTL"
 	);
 
 	struct nat64state_value reopened_slot = slot;
@@ -996,8 +1022,33 @@ run_full_width_ttl_test(void) {
 		"a plain refresh must clear the per-packet flags alone"
 	);
 	TEST_ASSERT(
+		slot.lan_flags == 0xffu && slot.wan_flags == 0,
+		"a plain refresh must keep the flags stored"
+	);
+	TEST_ASSERT(
 		slot.last_ttl == 42,
 		"a narrower TTL of a refresh must replace the stored one"
+	);
+
+	// The remote's answer carries every latch and every flag of its
+	// direction under the widest TTL.
+	struct nat64state_value answer = refresh_of(&slot, 350);
+	answer.last_ttl = widest;
+	answer.tcp_established = true;
+	answer.lan_closed = true;
+	answer.reset = true;
+	answer.wan_flags = 0xffu;
+	struct nat64state_value answered_slot = slot;
+	fwmap_update_value_nat64state(&slot, &answer, false, sizeof(slot));
+	TEST_ASSERT(
+		slot.last_ttl == widest && slot.tcp_established &&
+			slot.lan_closed && !slot.wan_closed && slot.reset,
+		"a refresh must set its latches over the TTL"
+	);
+	TEST_ASSERT(
+		slot.lan_flags == 0xffu && slot.wan_flags == 0xffu,
+		"a refresh must keep the flags of the other direction and add "
+		"its own"
 	);
 
 	// The stale layer is the entry as each refresh found it.
@@ -1013,6 +1064,10 @@ run_full_width_ttl_test(void) {
 		promoted.reopening && promoted.found_over && promoted.first_fin,
 		"a promotion must take the per-packet flags of its refresh"
 	);
+	TEST_ASSERT(
+		promoted.lan_flags == 0xffu && promoted.wan_flags == 0,
+		"a promotion must take the flags of its refresh"
+	);
 	fwmap_promote_value_nat64state(
 		&promoted, &data, &reopened_slot, sizeof(promoted)
 	);
@@ -1025,6 +1080,592 @@ run_full_width_ttl_test(void) {
 			!promoted.first_fin,
 		"a promotion must not carry the per-packet flags of the stale "
 		"layer"
+	);
+	TEST_ASSERT(
+		promoted.lan_flags == 0xffu && promoted.wan_flags == 0,
+		"a promotion must keep the flags of the stale layer"
+	);
+	fwmap_promote_value_nat64state(
+		&promoted, &answer, &answered_slot, sizeof(promoted)
+	);
+	TEST_ASSERT(
+		promoted.last_ttl == widest && promoted.tcp_established &&
+			promoted.lan_closed && promoted.reset,
+		"a promotion must set the latches of its refresh over the TTL"
+	);
+	TEST_ASSERT(
+		promoted.lan_flags == 0xffu && promoted.wan_flags == 0xffu,
+		"a promotion must join the flags of the stale layer with those "
+		"of its refresh"
+	);
+	return TEST_SUCCESS;
+}
+
+// Verifies that the TCP flags of a segment join the byte of its own
+// direction alone and stay there, in an update as in a promotion.
+static int
+run_segment_flags_accumulate_per_direction_test(void) {
+	// A session the client opened with a SYN: its byte holds that alone.
+	struct nat64state_value entry = session_value(100, 0x01020304, 40000);
+	entry.lan_flags = TCP_SYN;
+
+	// The remote's answer carries its own flags and none of the client's.
+	struct nat64state_value answer = refresh_of(&entry, 110);
+	answer.tcp_established = true;
+	answer.wan_flags = TCP_SYN | TCP_ACK;
+	fwmap_update_value_nat64state(&entry, &answer, false, sizeof(entry));
+	TEST_ASSERT(
+		entry.wan_flags == (TCP_SYN | TCP_ACK),
+		"the remote's segment must be kept in the remote's byte"
+	);
+	TEST_ASSERT(
+		entry.lan_flags == TCP_SYN,
+		"the remote's segment must leave the client's byte alone"
+	);
+
+	// A segment of each direction adds its flags to its own byte: the
+	// client's data and FIN, then the remote's FIN.
+	struct nat64state_value client_data = refresh_of(&entry, 120);
+	client_data.lan_flags = TCP_ACK | TCP_PSH;
+	fwmap_update_value_nat64state(
+		&entry, &client_data, false, sizeof(entry)
+	);
+	struct nat64state_value lan_fin = refresh_of(&entry, 130);
+	lan_fin.lan_closed = true;
+	lan_fin.lan_flags = TCP_ACK | TCP_FIN;
+	fwmap_update_value_nat64state(&entry, &lan_fin, false, sizeof(entry));
+	TEST_ASSERT(
+		entry.lan_flags == (TCP_SYN | TCP_ACK | TCP_PSH | TCP_FIN),
+		"the client's segments must add their flags to the client's "
+		"byte"
+	);
+	TEST_ASSERT(
+		entry.wan_flags == (TCP_SYN | TCP_ACK),
+		"the client's segments must leave the remote's byte alone"
+	);
+	struct nat64state_value wan_fin = refresh_of(&entry, 140);
+	wan_fin.wan_closed = true;
+	wan_fin.wan_flags = TCP_ACK | TCP_FIN;
+	fwmap_update_value_nat64state(&entry, &wan_fin, false, sizeof(entry));
+	TEST_ASSERT(
+		entry.wan_flags == (TCP_SYN | TCP_ACK | TCP_FIN),
+		"the remote's FIN must add its flags to the remote's byte"
+	);
+	TEST_ASSERT(
+		entry.lan_flags == (TCP_SYN | TCP_ACK | TCP_PSH | TCP_FIN),
+		"the remote's FIN must leave the client's byte alone"
+	);
+
+	// The same segment merged again changes nothing, and a client segment
+	// of before the last one, merged again after it, as well.
+	struct nat64state_value again = entry;
+	fwmap_update_value_nat64state(&again, &wan_fin, false, sizeof(again));
+	fwmap_update_value_nat64state(
+		&again, &client_data, false, sizeof(again)
+	);
+	TEST_ASSERT(
+		memcmp(&again, &entry, sizeof(again)) == 0,
+		"a segment merged twice must add its flags once"
+	);
+
+	// A refresh that carries no flags, as one of another protocol does,
+	// moves neither byte.
+	struct nat64state_value other = refresh_of(&entry, 150);
+	fwmap_update_value_nat64state(&entry, &other, false, sizeof(entry));
+	TEST_ASSERT(
+		entry.lan_flags == (TCP_SYN | TCP_ACK | TCP_PSH | TCP_FIN) &&
+			entry.wan_flags == (TCP_SYN | TCP_ACK | TCP_FIN),
+		"a refresh carrying no flags must leave both bytes alone"
+	);
+
+	// A promotion joins the bytes of the stale layer and of its refresh
+	// the same way, whichever direction each of them brings.
+	struct nat64state_value stale = session_value(100, 0x01020304, 40000);
+	stale.lan_flags = TCP_SYN;
+	struct nat64state_value late_answer = refresh_of(&stale, 300);
+	late_answer.tcp_established = true;
+	late_answer.wan_flags = TCP_SYN | TCP_ACK;
+	struct nat64state_value promoted;
+	fwmap_promote_value_nat64state(
+		&promoted, &late_answer, &stale, sizeof(promoted)
+	);
+	TEST_ASSERT(
+		promoted.lan_flags == TCP_SYN &&
+			promoted.wan_flags == (TCP_SYN | TCP_ACK),
+		"a promotion must join the stale layer's client byte with the "
+		"remote flags its refresh brings"
+	);
+
+	struct nat64state_value answered = stale;
+	answered.tcp_established = true;
+	answered.wan_flags = TCP_SYN | TCP_ACK;
+	answered.updated_at = 110;
+	struct nat64state_value late_data = refresh_of(&answered, 300);
+	late_data.lan_flags = TCP_ACK | TCP_PSH;
+	fwmap_promote_value_nat64state(
+		&promoted, &late_data, &answered, sizeof(promoted)
+	);
+	TEST_ASSERT(
+		promoted.lan_flags == (TCP_SYN | TCP_ACK | TCP_PSH) &&
+			promoted.wan_flags == (TCP_SYN | TCP_ACK),
+		"a promotion must join the stale layer's remote byte with the "
+		"client flags its refresh brings"
+	);
+
+	// A refresh repeating the flags of the stale layer adds nothing.
+	struct nat64state_value repeated = refresh_of(&answered, 300);
+	repeated.lan_flags = TCP_SYN;
+	repeated.wan_flags = TCP_SYN | TCP_ACK;
+	fwmap_promote_value_nat64state(
+		&promoted, &repeated, &answered, sizeof(promoted)
+	);
+	TEST_ASSERT(
+		promoted.lan_flags == TCP_SYN &&
+			promoted.wan_flags == (TCP_SYN | TCP_ACK),
+		"a promotion must add nothing of a refresh repeating the flags "
+		"of the stale layer"
+	);
+	return TEST_SUCCESS;
+}
+
+// Verifies that a client SYN restarting a session starts its flags over
+// in an update as in a promotion, a SYN landing late alike.
+//
+// The connection it opens holds the SYN's flags alone and nothing of the
+// remote: the session closed, a reset parked, the SYN carrying a reset, the
+// SYN landing late, and late on a parking a later packet already ended.
+static int
+run_restarting_syn_starts_the_flags_over_test(void) {
+	// A closed session both ends of which sent more than a SYN.
+	struct nat64state_value shut = answered_session();
+	shut.lan_closed = true;
+	shut.wan_closed = true;
+	shut.lan_flags |= TCP_ACK | TCP_FIN;
+	shut.wan_flags |= TCP_FIN;
+
+	// The SYN of the new connection, carrying its packet's flags alone.
+	struct nat64state_value syn = refresh_of(&shut, 110);
+	syn.reopening = true;
+	syn.lan_flags = TCP_SYN | TCP_ECE;
+
+	struct nat64state_value restarted = shut;
+	fwmap_update_value_nat64state(
+		&restarted, &syn, false, sizeof(restarted)
+	);
+	TEST_ASSERT(
+		restarted.lan_flags == (TCP_SYN | TCP_ECE),
+		"a restarting client SYN must leave its own flags alone in the "
+		"client's byte"
+	);
+	TEST_ASSERT(
+		restarted.wan_flags == 0,
+		"a restarting client SYN must start the remote's byte empty"
+	);
+
+	struct nat64state_value promoted;
+	fwmap_promote_value_nat64state(
+		&promoted, &syn, &shut, sizeof(promoted)
+	);
+	TEST_ASSERT(
+		promoted.lan_flags == (TCP_SYN | TCP_ECE) &&
+			promoted.wan_flags == 0,
+		"a restarting client SYN must start the flags over in a "
+		"promotion"
+	);
+
+	// The SYN's own reset restarts a session the remote alone closed:
+	// the new connection holds the SYN's flags as well.
+	struct nat64state_value remote_half = answered_session();
+	remote_half.wan_closed = true;
+	remote_half.lan_flags |= TCP_ACK;
+	struct nat64state_value rst_syn = refresh_of(&remote_half, 120);
+	rst_syn.reopening = true;
+	rst_syn.reset = true;
+	rst_syn.lan_flags = TCP_SYN | TCP_RST | TCP_ECE;
+	struct nat64state_value rst_restarted = remote_half;
+	fwmap_update_value_nat64state(
+		&rst_restarted, &rst_syn, false, sizeof(rst_restarted)
+	);
+	fwmap_promote_value_nat64state(
+		&promoted, &rst_syn, &remote_half, sizeof(promoted)
+	);
+	TEST_ASSERT(
+		rst_restarted.lan_flags == (TCP_SYN | TCP_RST | TCP_ECE) &&
+			rst_restarted.wan_flags == 0 &&
+			promoted.lan_flags == (TCP_SYN | TCP_RST | TCP_ECE) &&
+			promoted.wan_flags == 0,
+		"a client SYN whose own reset restarts the session must start "
+		"the flags over, in an update and in a promotion"
+	);
+
+	// A stored reset parked the session, no end having closed: a client
+	// SYN found it over and starts the connection over with its own flags.
+	struct nat64state_value parked = answered_session();
+	parked.reset = true;
+	parked.lan_flags |= TCP_ACK;
+	parked.wan_flags |= TCP_ACK | TCP_PSH;
+	struct nat64state_value parked_syn = refresh_of(&parked, 120);
+	parked_syn.reopening = true;
+	parked_syn.found_over = true;
+	parked_syn.lan_flags = TCP_SYN | TCP_ECE;
+	struct nat64state_value parked_restarted = parked;
+	fwmap_update_value_nat64state(
+		&parked_restarted, &parked_syn, false, sizeof(parked_restarted)
+	);
+	fwmap_promote_value_nat64state(
+		&promoted, &parked_syn, &parked, sizeof(promoted)
+	);
+	TEST_ASSERT(
+		parked_restarted.lan_flags == (TCP_SYN | TCP_ECE) &&
+			parked_restarted.wan_flags == 0 &&
+			promoted.lan_flags == (TCP_SYN | TCP_ECE) &&
+			promoted.wan_flags == 0,
+		"a client SYN that found a session a reset parked must "
+		"start the flags over, in an update and in a promotion"
+	);
+
+	// The same SYN read the session before the reset landed, and carries
+	// no mark: the entry tells, and the connection starts over as well.
+	struct nat64state_value unmarked = parked_syn;
+	unmarked.found_over = false;
+	struct nat64state_value unmarked_merged = parked;
+	fwmap_update_value_nat64state(
+		&unmarked_merged, &unmarked, false, sizeof(unmarked_merged)
+	);
+	fwmap_promote_value_nat64state(
+		&promoted, &unmarked, &parked, sizeof(promoted)
+	);
+	TEST_ASSERT(
+		unmarked_merged.lan_flags == (TCP_SYN | TCP_ECE) &&
+			unmarked_merged.wan_flags == 0 &&
+			promoted.lan_flags == (TCP_SYN | TCP_ECE) &&
+			promoted.wan_flags == 0,
+		"a client SYN that read a session before a reset parked it "
+		"must start the flags over, in an update and in a promotion"
+	);
+
+	// A plain packet read the closed session and commits first; the SYN
+	// that found it over lands after it.
+	struct nat64state_value plain = refresh_of(&shut, 120);
+	plain.lan_flags = TCP_ACK | TCP_PSH;
+	struct nat64state_value later = shut;
+	fwmap_update_value_nat64state(&later, &plain, false, sizeof(later));
+	TEST_ASSERT(
+		later.wan_flags != 0,
+		"the packet committing first must leave the remote's byte set"
+	);
+	struct nat64state_value late = syn;
+	late.found_over = true;
+	struct nat64state_value merged = later;
+	fwmap_update_value_nat64state(&merged, &late, false, sizeof(merged));
+	fwmap_promote_value_nat64state(
+		&promoted, &late, &later, sizeof(promoted)
+	);
+	TEST_ASSERT(
+		merged.lan_flags == (TCP_SYN | TCP_ECE) &&
+			merged.wan_flags == 0 &&
+			promoted.lan_flags == (TCP_SYN | TCP_ECE) &&
+			promoted.wan_flags == 0,
+		"a client SYN that found the session over must start the flags "
+		"over where it lands late, in an update and in a promotion"
+	);
+
+	// The SYN found a parking, and a packet of that connection ended it
+	// before the SYN landed: the mark alone restarts, with the SYN's flags.
+	struct nat64state_value ender = refresh_of(&parked, 125);
+	ender.lan_flags = TCP_ACK | TCP_PSH;
+	struct nat64state_value ended = parked;
+	fwmap_update_value_nat64state(&ended, &ender, false, sizeof(ended));
+	TEST_ASSERT(
+		!ended.reset && ended.wan_flags != 0,
+		"the packet committing first must end the parking and keep the "
+		"remote's byte"
+	);
+	struct nat64state_value late_marked = refresh_of(&parked, 120);
+	late_marked.reopening = true;
+	late_marked.found_over = true;
+	late_marked.lan_flags = TCP_SYN | TCP_ECE;
+	struct nat64state_value late_merged = ended;
+	fwmap_update_value_nat64state(
+		&late_merged, &late_marked, false, sizeof(late_merged)
+	);
+	fwmap_promote_value_nat64state(
+		&promoted, &late_marked, &ended, sizeof(promoted)
+	);
+	TEST_ASSERT(
+		late_merged.lan_flags == (TCP_SYN | TCP_ECE) &&
+			late_merged.wan_flags == 0 &&
+			promoted.lan_flags == (TCP_SYN | TCP_ECE) &&
+			promoted.wan_flags == 0,
+		"a client SYN that found a parking a packet ended before it "
+		"landed must start the flags over, in an update and in a "
+		"promotion"
+	);
+	return TEST_SUCCESS;
+}
+
+// Whether both merges of a refresh into a stored entry leave these flags,
+// the update and the promotion alike.
+static bool
+merges_leave_flags(
+	const struct nat64state_value *stored,
+	const struct nat64state_value *refresh,
+	uint8_t lan,
+	uint8_t wan
+) {
+	struct nat64state_value updated = *stored;
+	fwmap_update_value_nat64state(
+		&updated, refresh, false, sizeof(updated)
+	);
+	struct nat64state_value promoted;
+	fwmap_promote_value_nat64state(
+		&promoted, refresh, stored, sizeof(promoted)
+	);
+	return updated.lan_flags == lan && updated.wan_flags == wan &&
+	       promoted.lan_flags == lan && promoted.wan_flags == wan;
+}
+
+// Verifies that every restart starts the flags over, by whichever trigger
+// and over whatever state of the entry the SYN read.
+//
+// A client SYN restarts a session the client closed, one a stored reset
+// parked, or any session when the SYN carries a reset or found it over. It
+// lands as the newest packet, or late where it carries the mark, a later
+// packet having refreshed the entry first. Each of the sixteen states of
+// the entry meets each of the four such SYNs, in both merges. A SYN with
+// nothing to restart on adds no flag.
+static int
+run_every_restart_starts_the_flags_over_test(void) {
+	for (unsigned state = 0; state < 16; state++) {
+		struct nat64state_value stored =
+			session_value(100, 0x01020304, 40000);
+		stored.lan_closed = state & 1;
+		stored.wan_closed = (state >> 1) & 1;
+		stored.tcp_established = (state >> 2) & 1;
+		stored.reset = (state >> 3) & 1;
+		// Both bytes are set, to show a restart drops them.
+		stored.lan_flags = TCP_SYN | TCP_ACK;
+		stored.wan_flags = TCP_SYN | TCP_ACK | TCP_PSH;
+
+		// A later packet of the connection refreshed the entry first:
+		// a SYN stamped before it lands late.
+		//
+		// The packet carries a reset as the entry does, so that a
+		// parking lasts to meet the SYN.
+		struct nat64state_value plain = refresh_of(&stored, 110);
+		plain.lan_flags = TCP_ACK | TCP_PSH;
+		plain.reset = stored.reset;
+		struct nat64state_value later = stored;
+		fwmap_update_value_nat64state(
+			&later, &plain, false, sizeof(later)
+		);
+
+		for (unsigned kind = 0; kind < 4; kind++) {
+			struct nat64state_value syn = refresh_of(&stored, 120);
+			syn.reopening = true;
+			syn.reset = kind & 1;
+			syn.found_over = (kind >> 1) & 1;
+			syn.lan_flags = TCP_SYN | TCP_ECE;
+
+			// The newest packet: the entry and the SYN decide.
+			bool restarts = stored.lan_closed || syn.reset ||
+					syn.found_over ||
+					nat64state_reset_parks(
+						stored.tcp_established,
+						stored.lan_closed,
+						stored.wan_closed,
+						stored.reset
+					);
+			const char *rule;
+			if (restarts) {
+				rule = "a restart must start the flags over";
+			} else {
+				rule = "a SYN with nothing to restart on "
+				       "must add none";
+			}
+			TEST_ASSERT(
+				merges_leave_flags(
+					&stored,
+					&syn,
+					restarts ? syn.lan_flags
+						 : stored.lan_flags,
+					restarts ? 0 : stored.wan_flags
+				),
+				"state %u, SYN %u, the newest packet: %s, "
+				"in an update and in a promotion",
+				state,
+				kind,
+				rule
+			);
+
+			// Landing late, the mark alone restarts.
+			struct nat64state_value late = syn;
+			late.updated_at = 100;
+			if (syn.found_over) {
+				rule = "the flags must start over on the mark";
+			} else {
+				rule = "a SYN without the mark must add none";
+			}
+			TEST_ASSERT(
+				merges_leave_flags(
+					&later,
+					&late,
+					syn.found_over ? syn.lan_flags
+						       : later.lan_flags,
+					syn.found_over ? 0 : later.wan_flags
+				),
+				"state %u, SYN %u, landing late: %s, in an "
+				"update and in a promotion",
+				state,
+				kind,
+				rule
+			);
+		}
+	}
+	return TEST_SUCCESS;
+}
+
+// Verifies what adds nothing to the flags: a client SYN on a session that
+// goes on, and a refresh of a connection that ended.
+//
+// So does the twin of a client SYN carrying a reset, at the stamp of the one
+// that made the session. An older segment of the connection stored still
+// adds its flags, as its latches count. An update and a promotion agree.
+static int
+run_live_syn_and_other_connection_add_no_flags_test(void) {
+	// A session the remote answered goes on: a client SYN is one of its
+	// packets, bringing no latch of its own and no flag either.
+	struct nat64state_value live = answered_session();
+	struct nat64state_value syn = refresh_of(&live, 110);
+	syn.reopening = true;
+	syn.lan_flags = TCP_SYN | TCP_ECE;
+	struct nat64state_value merged = live;
+	fwmap_update_value_nat64state(&merged, &syn, false, sizeof(merged));
+	struct nat64state_value promoted;
+	fwmap_promote_value_nat64state(
+		&promoted, &syn, &live, sizeof(promoted)
+	);
+	TEST_ASSERT(
+		merged.lan_flags == TCP_SYN &&
+			merged.wan_flags == (TCP_SYN | TCP_ACK) &&
+			promoted.lan_flags == TCP_SYN &&
+			promoted.wan_flags == (TCP_SYN | TCP_ACK),
+		"a client SYN on a session that goes on must add no flag, in "
+		"an update and in a promotion"
+	);
+
+	// A later packet refreshed the session first: an older client SYN
+	// brings no flag of its own here as well.
+	struct nat64state_value data = refresh_of(&live, 120);
+	data.lan_flags = TCP_ACK | TCP_PSH;
+	struct nat64state_value newer = live;
+	fwmap_update_value_nat64state(&newer, &data, false, sizeof(newer));
+	struct nat64state_value older_syn = syn;
+	struct nat64state_value kept = newer;
+	fwmap_update_value_nat64state(&kept, &older_syn, false, sizeof(kept));
+	fwmap_promote_value_nat64state(
+		&promoted, &older_syn, &newer, sizeof(promoted)
+	);
+	TEST_ASSERT(
+		kept.lan_flags == (TCP_SYN | TCP_ACK | TCP_PSH) &&
+			kept.wan_flags == (TCP_SYN | TCP_ACK) &&
+			promoted.lan_flags == (TCP_SYN | TCP_ACK | TCP_PSH) &&
+			promoted.wan_flags == (TCP_SYN | TCP_ACK),
+		"an older client SYN must add no flag, in an update and in a "
+		"promotion"
+	);
+
+	// The twin of a client SYN carrying a reset, at its own stamp, starts
+	// nothing over: the session is the one the first made.
+	struct nat64state_value first = session_value(200, 0x01020304, 40000);
+	first.reopening = true;
+	first.reset = true;
+	first.lan_flags = TCP_SYN | TCP_RST;
+	struct nat64state_value slot;
+	fwmap_update_value_nat64state(&slot, &first, true, sizeof(slot));
+	TEST_ASSERT(
+		slot.lan_flags == (TCP_SYN | TCP_RST) && slot.wan_flags == 0,
+		"a first client SYN carrying a reset must store its flags"
+	);
+	struct nat64state_value twin = first;
+	twin.lan_flags = TCP_SYN | TCP_RST | TCP_ECE;
+	struct nat64state_value twinned = slot;
+	fwmap_update_value_nat64state(&twinned, &twin, false, sizeof(twinned));
+	fwmap_promote_value_nat64state(
+		&promoted, &twin, &slot, sizeof(promoted)
+	);
+	TEST_ASSERT(
+		twinned.lan_flags == (TCP_SYN | TCP_RST) &&
+			twinned.wan_flags == 0 &&
+			promoted.lan_flags == (TCP_SYN | TCP_RST) &&
+			promoted.wan_flags == 0,
+		"the twin of a client SYN carrying a reset must add no flag, "
+		"in an update and in a promotion"
+	);
+
+	// An older packet that opens nothing adds the flags it carries, in
+	// either byte, as its latches count.
+	struct nat64state_value older_data = refresh_of(&live, 105);
+	older_data.lan_flags = TCP_ECE;
+	older_data.wan_flags = TCP_RST;
+	struct nat64state_value counted = newer;
+	fwmap_update_value_nat64state(
+		&counted, &older_data, false, sizeof(counted)
+	);
+	fwmap_promote_value_nat64state(
+		&promoted, &older_data, &newer, sizeof(promoted)
+	);
+	TEST_ASSERT(
+		counted.lan_flags == (TCP_SYN | TCP_ACK | TCP_PSH | TCP_ECE) &&
+			counted.wan_flags == (TCP_SYN | TCP_ACK | TCP_RST) &&
+			promoted.lan_flags ==
+				(TCP_SYN | TCP_ACK | TCP_PSH | TCP_ECE) &&
+			promoted.wan_flags == (TCP_SYN | TCP_ACK | TCP_RST),
+		"an older segment of the connection stored must add its flags, "
+		"in an update and in a promotion"
+	);
+
+	// One repeating flags the session holds adds nothing either.
+	struct nat64state_value older_repeat = refresh_of(&live, 106);
+	older_repeat.lan_flags = TCP_SYN;
+	older_repeat.wan_flags = TCP_ACK;
+	struct nat64state_value unchanged = counted;
+	fwmap_update_value_nat64state(
+		&unchanged, &older_repeat, false, sizeof(unchanged)
+	);
+	fwmap_promote_value_nat64state(
+		&promoted, &older_repeat, &counted, sizeof(promoted)
+	);
+	TEST_ASSERT(
+		memcmp(&unchanged, &counted, sizeof(unchanged)) == 0 &&
+			memcmp(&promoted, &counted, sizeof(promoted)) == 0,
+		"an older segment repeating the flags stored must add nothing, "
+		"in an update and in a promotion"
+	);
+
+	// A refresh of the connection before speaks for one that ended: it
+	// adds nothing, whichever flags it carries.
+	struct nat64state_value current = session_value(200, 0x01020304, 40000);
+	current.lan_flags = TCP_SYN;
+	current.wan_flags = TCP_SYN | TCP_ACK;
+	struct nat64state_value before = refresh_of(&current, 300);
+	before.created_at = 100;
+	before.lan_flags = TCP_ACK | TCP_FIN;
+	before.wan_flags = TCP_FIN;
+	struct nat64state_value unmoved = current;
+	fwmap_update_value_nat64state(
+		&unmoved, &before, false, sizeof(unmoved)
+	);
+	fwmap_promote_value_nat64state(
+		&promoted, &before, &current, sizeof(promoted)
+	);
+	TEST_ASSERT(
+		unmoved.lan_flags == TCP_SYN &&
+			unmoved.wan_flags == (TCP_SYN | TCP_ACK) &&
+			promoted.lan_flags == TCP_SYN &&
+			promoted.wan_flags == (TCP_SYN | TCP_ACK),
+		"a refresh of a connection that ended must add no flag, in an "
+		"update and in a promotion"
 	);
 	return TEST_SUCCESS;
 }
@@ -4500,6 +5141,8 @@ run_first_write_copies_test(void) {
 	fresh.cli_port = 50000;
 	fresh.lan_closed = true;
 	fresh.reset = true;
+	fresh.lan_flags = TCP_SYN | TCP_ECE;
+	fresh.wan_flags = TCP_SYN | TCP_ACK;
 
 	fwmap_update_value_nat64state(&slot, &fresh, true, sizeof(slot));
 
@@ -4516,6 +5159,11 @@ run_first_write_copies_test(void) {
 	TEST_ASSERT(slot.lan_closed, "first write must copy the lan close");
 	TEST_ASSERT(slot.reset, "first write must copy the reset");
 	TEST_ASSERT(
+		slot.lan_flags == (TCP_SYN | TCP_ECE) &&
+			slot.wan_flags == (TCP_SYN | TCP_ACK),
+		"first write must copy the flags of both directions"
+	);
+	TEST_ASSERT(
 		!slot.wan_closed,
 		"first write must copy the wan close left clear"
 	);
@@ -4530,10 +5178,18 @@ run_first_write_copies_test(void) {
 	syn.reopening = true;
 	syn.tcp_established = true;
 	syn.wan_closed = true;
+	// Its flags are its packet's alone: the client's byte, and nothing
+	// of the remote.
+	syn.lan_flags = TCP_SYN | TCP_ECE;
+	syn.wan_flags = 0;
 	fwmap_update_value_nat64state(&slot, &syn, true, sizeof(slot));
 	TEST_ASSERT(slot.reopening, "first write must copy the reopening");
 	TEST_ASSERT(
 		slot.reset, "first write must copy the reset a SYN carries"
+	);
+	TEST_ASSERT(
+		slot.lan_flags == (TCP_SYN | TCP_ECE) && slot.wan_flags == 0,
+		"a first write must keep the flags a client SYN carries"
 	);
 	TEST_ASSERT(
 		!slot.lan_closed,
@@ -4546,6 +5202,18 @@ run_first_write_copies_test(void) {
 	TEST_ASSERT(
 		!slot.tcp_established,
 		"a first write must drop the establishment a client SYN brings"
+	);
+
+	// A SYN without a reset opens almost any session: its flags are its
+	// packet's alone as well.
+	struct nat64state_value plain_syn = refresh_of(&fresh, 20);
+	plain_syn.reopening = true;
+	plain_syn.lan_flags = TCP_SYN;
+	fwmap_update_value_nat64state(&slot, &plain_syn, true, sizeof(slot));
+	TEST_ASSERT(
+		!slot.reset && slot.lan_flags == TCP_SYN && slot.wan_flags == 0,
+		"a first write must keep the flags of a client SYN carrying no "
+		"reset"
 	);
 
 	// A refresh built from a read of a closing session lands after the
@@ -4666,6 +5334,18 @@ main(void) {
 	}
 	if (res == TEST_SUCCESS) {
 		res = run_full_width_ttl_test();
+	}
+	if (res == TEST_SUCCESS) {
+		res = run_segment_flags_accumulate_per_direction_test();
+	}
+	if (res == TEST_SUCCESS) {
+		res = run_restarting_syn_starts_the_flags_over_test();
+	}
+	if (res == TEST_SUCCESS) {
+		res = run_every_restart_starts_the_flags_over_test();
+	}
+	if (res == TEST_SUCCESS) {
+		res = run_live_syn_and_other_connection_add_no_flags_test();
 	}
 	if (res == TEST_SUCCESS) {
 		res = run_refresh_keeps_identity_test();
