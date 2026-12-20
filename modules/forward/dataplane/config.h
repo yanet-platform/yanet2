@@ -27,7 +27,8 @@ struct forward_target {
 
 /*
  * The core class of every VLAN id for the device class of one execution
- * context and the roots of the network trees, resolved by the
+ * context, the roots of the network trees and the rows of the joints,
+ * resolved by the
  * execution-context commit.
  *
  * The device class never varies inside a context, so the commit selects
@@ -40,6 +41,10 @@ struct forward_prepared {
 	struct classify_net4_root dst4;
 	struct classify_net6_roots src6;
 	struct classify_net6_roots dst6;
+	struct value_rows nets4_joint;
+	struct value_rows nets6_joint;
+	struct value_rows root4_joint;
+	struct value_rows root6_joint;
 };
 
 /*

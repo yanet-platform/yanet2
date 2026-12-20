@@ -178,11 +178,11 @@ func (m *VirtualService) destroy() {
 	context := &object.CpObject.Entity.MemoryContext
 	classify.FreeNet4(&value.ClassifierIp4.SrcAttr, &object.CpObject.Entity)
 	classify.FreePort(&value.ClassifierIp4.PortAttr)
-	classify.FreeJoin(&value.ClassifierIp4.RootJoint)
+	classify.FreeJoin(&value.ClassifierIp4.RootJoint, &object.CpObject.Entity)
 	classify.FreeDecode(&value.ClassifierIp4.RuleMap)
 	classify.FreeNet6(&value.ClassifierIp6.SrcAttr, &object.CpObject.Entity)
 	classify.FreePort(&value.ClassifierIp6.PortAttr)
-	classify.FreeJoin(&value.ClassifierIp6.RootJoint)
+	classify.FreeJoin(&value.ClassifierIp6.RootJoint, &object.CpObject.Entity)
 	classify.FreeDecode(&value.ClassifierIp6.RuleMap)
 	if pointer := value.RealServers.Get(); pointer != nil {
 		shmalloc.FreeArray(context, unsafe.Slice(pointer, value.RealServerCount))

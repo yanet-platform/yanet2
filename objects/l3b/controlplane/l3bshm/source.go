@@ -65,7 +65,7 @@ func buildSource(value *layout.VirtualService, entity *layout.CpEntity, rules []
 		if err := compiled.Commit(port, context, familyName+":port"); err != nil {
 			return err
 		}
-		joined, err := stage.Join(compiled.Stage(), joint, context, familyName+":root_joint")
+		joined, err := stage.Join(compiled.Stage(), joint, entity, familyName+":root_joint")
 		if err != nil {
 			return err
 		}

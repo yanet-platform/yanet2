@@ -30,7 +30,7 @@ func drawJointStage(t *rapid.T, label string, count int) *classify.Stage {
 	fragments, err := classify.CompileFragment(rapid.SliceOfN(fragmentRule, count, count).Draw(t, label+" fragments"))
 	require.NoError(t, err)
 	memory := layOut(make([]byte, portMemorySize))
-	joint, err := ports.Stage().Join(fragments.Stage(), alloc[layout.ValueTable](memory), &memory.Entity.MemoryContext, "joint")
+	joint, err := ports.Stage().Join(fragments.Stage(), alloc[layout.ValueTable](memory), &memory.Entity, "joint")
 	require.NoError(t, err)
 	return joint
 }
@@ -316,14 +316,15 @@ func Test_JoinRules_ZeroClassConsumers(t *testing.T) {
 			require.NoError(t, err)
 			memory := layOut(make([]byte, memorySize))
 			filter := alloc[zeroClassFilter](memory)
-			context := &memory.Entity.MemoryContext
+			entity := &memory.Entity
+			context := &entity.MemoryContext
 			members := slices.Repeat([]bool{true}, 2)
 
-			joined, err := a.Stage().Join(b.Stage(), &filter.First, context, "first")
+			joined, err := a.Stage().Join(b.Stage(), &filter.First, entity, "first")
 			require.NoError(t, err)
 			require.NoError(t, joined.Decode(members, &filter.Decoder, context, "decode"))
 			require.NoError(t, joined.JoinRules(a.Stage(), members, &filter.RuleTable, context, "rules"))
-			final, err := joined.Join(a.Stage(), &filter.Final, context, "final")
+			final, err := joined.Join(a.Stage(), &filter.Final, entity, "final")
 			require.NoError(t, err)
 			require.NoError(t, final.Decode(members, &filter.FinalRules, context, "final-decode"))
 
@@ -470,7 +471,7 @@ func commitRatelimitShaped(t require.TestingT, memory *testMemory, ruleset ratel
 		require.NoError(t, protocol.Commit(protocolAttr, context, "ratelimit:proto"+family))
 		port := classify.CompilePort(ports)
 		require.NoError(t, port.Commit(portAttr, context, "ratelimit:port"+family))
-		joint, err := protocol.Stage().Join(port.Stage(), table, context, "ratelimit:transport"+family)
+		joint, err := protocol.Stage().Join(port.Stage(), table, entity, "ratelimit:transport"+family)
 		require.NoError(t, err)
 		return joint
 	}
@@ -485,7 +486,7 @@ func commitRatelimitShaped(t require.TestingT, memory *testMemory, ruleset ratel
 	destination4, err := classify.CompileNet4(ruleset.Destination4)
 	require.NoError(t, err)
 	require.NoError(t, destination4.Commit(&holder.Destination4, entity, "ratelimit:dst4"))
-	nets4, err := source4.Stage().Join(destination4.Stage(), &holder.Nets4, context, "ratelimit:nets4")
+	nets4, err := source4.Stage().Join(destination4.Stage(), &holder.Nets4, entity, "ratelimit:nets4")
 	require.NoError(t, err)
 	transport4 := transport(ruleset.Protocol4, ruleset.Port4, &holder.Protocol4, &holder.Port4, &holder.Transport4, "4")
 	require.NoError(t, nets4.JoinRules(transport4, members4, &holder.Rules4, context, "ratelimit:rules4"))
@@ -494,7 +495,7 @@ func commitRatelimitShaped(t require.TestingT, memory *testMemory, ruleset ratel
 	require.NoError(t, err)
 	destination6, err := classify.CompileNet6(ruleset.Destination6, &holder.Destination6, entity, "ratelimit:dst6")
 	require.NoError(t, err)
-	nets6, err := source6.Stage().Join(destination6.Stage(), &holder.Nets6, context, "ratelimit:nets6")
+	nets6, err := source6.Stage().Join(destination6.Stage(), &holder.Nets6, entity, "ratelimit:nets6")
 	require.NoError(t, err)
 	transport6 := transport(ruleset.Protocol6, ruleset.Port6, &holder.Protocol6, &holder.Port6, &holder.Transport6, "6")
 	require.NoError(t, nets6.JoinRules(transport6, members6, &holder.Rules6, context, "ratelimit:rules6"))
@@ -507,7 +508,7 @@ func freeRatelimitShaped(memory *testMemory, holder *ratelimitShaped) {
 	classify.FreeRuleTable(&holder.Rules4)
 	classify.FreeRuleTable(&holder.Rules6)
 	for _, table := range []*layout.ValueTable{&holder.Nets4, &holder.Transport4, &holder.Nets6, &holder.Transport6} {
-		classify.FreeJoin(table)
+		classify.FreeJoin(table, &memory.Entity)
 	}
 	classify.FreeNet4(&holder.Source4, &memory.Entity)
 	classify.FreeNet4(&holder.Destination4, &memory.Entity)
@@ -725,14 +726,14 @@ func commitACLShaped(t require.TestingT, memory *testMemory, ruleset aclRuleset)
 	destination, err := classify.CompileNet4(ruleset.Destinations)
 	require.NoError(t, err)
 	require.NoError(t, destination.Commit(&holder.Destination, entity, "ip4:net4_dst"))
-	nets, err := source.Stage().Join(destination.Stage(), &holder.Nets, context, "ip4:nets_joint")
+	nets, err := source.Stage().Join(destination.Stage(), &holder.Nets, entity, "ip4:nets_joint")
 	require.NoError(t, err)
-	mid, err := device.Stage().Join(nets, &holder.Mid, context, "ip4:mid_joint")
+	mid, err := device.Stage().Join(nets, &holder.Mid, entity, "ip4:mid_joint")
 	require.NoError(t, err)
 	protocol, err := classify.CompileLine(ruleset.Protocols, 0x100)
 	require.NoError(t, err)
 	require.NoError(t, protocol.Commit(&holder.Protocol, context, "ip4:ipproto"))
-	core, err := mid.Join(protocol.Stage(), &holder.Core, context, "ip4:proto_joint")
+	core, err := mid.Join(protocol.Stage(), &holder.Core, entity, "ip4:proto_joint")
 	require.NoError(t, err)
 
 	plain := make([]bool, len(ruleset.PortScoped))
@@ -741,8 +742,8 @@ func commitACLShaped(t require.TestingT, memory *testMemory, ruleset aclRuleset)
 	}
 	fragment, err := classify.CompileFragment(ruleset.Fragments)
 	require.NoError(t, err)
-	require.NoError(t, fragment.Commit(&holder.Fragment, context, "ip4:ipfrag"))
-	root, err := core.Join(fragment.Stage(), &holder.Root, context, "ip4:root_joint")
+	require.NoError(t, fragment.Commit(&holder.Fragment, entity, "ip4:ipfrag"))
+	root, err := core.Join(fragment.Stage(), &holder.Root, entity, "ip4:root_joint")
 	require.NoError(t, err)
 	require.NoError(t, root.Decode(plain, &holder.PlainRules, context, "ip4:rules"))
 
@@ -750,7 +751,7 @@ func commitACLShaped(t require.TestingT, memory *testMemory, ruleset aclRuleset)
 	require.NoError(t, sourcePort.Commit(&holder.SourcePort, context, "ip4:src_port"))
 	destinationPort := classify.CompilePort(ruleset.DestinationPorts)
 	require.NoError(t, destinationPort.Commit(&holder.DestinationPort, context, "ip4:dst_port"))
-	ports, err := sourcePort.Stage().Join(destinationPort.Stage(), &holder.Ports, context, "ip4:ports_joint")
+	ports, err := sourcePort.Stage().Join(destinationPort.Stage(), &holder.Ports, entity, "ip4:ports_joint")
 	require.NoError(t, err)
 	require.NoError(t, core.JoinRules(ports, ruleset.PortScoped, &holder.PortRules, context, "ip4:udp_root_joint"))
 	return holder
@@ -761,13 +762,13 @@ func freeACLShaped(memory *testMemory, holder *aclShaped) {
 	classify.FreeRuleTable(&holder.PortRules)
 	classify.FreeDecode(&holder.PlainRules)
 	for _, table := range []*layout.ValueTable{&holder.Nets, &holder.Mid, &holder.Core, &holder.Root, &holder.Ports} {
-		classify.FreeJoin(table)
+		classify.FreeJoin(table, &memory.Entity)
 	}
 	classify.FreeDevice(&holder.Device)
 	classify.FreeNet4(&holder.Source, &memory.Entity)
 	classify.FreeNet4(&holder.Destination, &memory.Entity)
 	classify.FreeLine(&holder.Protocol)
-	classify.FreeFragment(&holder.Fragment)
+	classify.FreeFragment(&holder.Fragment, &memory.Entity)
 	classify.FreePort(&holder.SourcePort)
 	classify.FreePort(&holder.DestinationPort)
 	shmalloc.ContextFree(&memory.Entity.MemoryContext, unsafe.Pointer(holder), unsafe.Sizeof(*holder))

@@ -1,7 +1,6 @@
 #include "common/memory.h"
 #include "common/memory_block.h"
 #include "common/test_assert.h"
-#include "common/value.h"
 #include "lib/logging/log.h"
 
 #include <stddef.h>
@@ -419,58 +418,6 @@ test_stress_init_fini_cycle(void) {
 	}
 
 	memory_context_fini(&root);
-	return 0;
-}
-
-// Verifies that a value_table gets its own named child node under its parent
-// and that the node, and every byte it used, is gone once the table is
-// freed.
-static int
-test_value_table_child_context(void) {
-	uint8_t *arena = malloc(RAW_ALLOC_SZ);
-	TEST_ASSERT(arena != NULL, "failed to allocate arena");
-
-	struct block_allocator ba;
-	TEST_ASSERT(
-		block_allocator_init(&ba) == 0, "block_allocator_init failed"
-	);
-	block_allocator_put_arena(&ba, arena, RAW_ALLOC_SZ);
-
-	struct memory_context root;
-	TEST_ASSERT(
-		memory_context_init(&root, "root", &ba) == 0, "root init failed"
-	);
-
-	size_t balloc_before = root.balloc_size;
-	size_t bfree_before = root.bfree_size;
-
-	struct value_table table;
-	TEST_ASSERT(
-		value_table_init(&table, &root, "vt", 4, 4) == 0,
-		"value_table_init failed"
-	);
-
-	TEST_ASSERT(
-		helper_count_children(&root) == 1,
-		"root must have exactly 1 child after value_table_init"
-	);
-	struct memory_context *child = ADDR_OF(&root.first_child);
-	TEST_ASSERT(strcmp(child->name, "vt") == 0, "child must be named 'vt'");
-
-	value_table_free(&table);
-
-	TEST_ASSERT(
-		helper_count_children(&root) == 0,
-		"root must have 0 children after value_table_free"
-	);
-	TEST_ASSERT(
-		root.balloc_size - root.bfree_size ==
-			balloc_before - bfree_before,
-		"root's live byte count must return to its pre-init value"
-	);
-
-	memory_context_fini(&root);
-	free(arena);
 	return 0;
 }
 
@@ -953,10 +900,6 @@ main(void) {
 	if (test_fini_many_finalises_repeated_context_once() != 0) {
 		LOG(ERROR,
 		    "test_fini_many_finalises_repeated_context_once() failed");
-		return -1;
-	}
-	if (test_value_table_child_context() != 0) {
-		LOG(ERROR, "test_value_table_child_context failed");
 		return -1;
 	}
 

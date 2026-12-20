@@ -114,12 +114,21 @@ func Values(line *layout.Vline) []uint32 {
 }
 
 // Table returns the rows of a committed value table, as the dataplane
-// reads them.
+// reads them: its cells row after row across the extents of its slice.
 func Table(table *layout.ValueTable) [][]uint32 {
-	chunks := unsafe.Slice(table.Values.Get(), table.VDim)
+	cells := make([]uint32, 0, uint64(table.VDim)*uint64(table.HDim))
+	if count := table.Values.ExtentCount; count != 0 {
+		extents := unsafe.Slice(table.Values.Extents.Get(), count)
+		for idx := range extents {
+			extent := &extents[idx]
+			block := unsafe.Slice((*uint32)(unsafe.Pointer(extent.Block.Get())), extent.Bytes/4)
+			cells = append(cells, block[:min(len(block), cap(cells)-len(cells))]...)
+		}
+	}
 	rows := make([][]uint32, table.VDim)
 	for row := range rows {
-		rows[row] = unsafe.Slice(chunks[row].Get(), table.HDim)
+		at := row * int(table.HDim)
+		rows[row] = cells[at : at+int(table.HDim)]
 	}
 	return rows
 }

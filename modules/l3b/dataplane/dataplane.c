@@ -20,12 +20,20 @@
 #include "filter_lookup.h"
 #include "process.h"
 
-// The roots of the destination trees a worker's lookups walk from, resolved
-// once per generation into the context's private buffer.
+// The roots of the destination trees a worker's lookups walk from and the
+// rows of the root joints they read, resolved once per generation into the
+// context's private buffer.
 struct l3b_prepared {
 	struct classify_net4_root dst4;
 	struct classify_net6_roots dst6;
+	struct value_rows_pair root_joints;
 };
+
+// Every worker's context holds one, so it keeps to a 64-byte block.
+_Static_assert(
+	sizeof(struct l3b_prepared) <= 64,
+	"the l3b prepared buffer must fit a 64-byte block"
+);
 
 // Only TCP, UDP and complete Echo requests enter classification.
 //
@@ -101,9 +109,14 @@ l3b_handle_packets(
 		const struct l3b_prepared *prepared =
 			(const struct l3b_prepared *)
 				module_ectx->abs_module_prepared;
+		const struct value_rows root4_joint =
+			value_rows_pair_ip4(&prepared->root_joints);
+		const struct value_rows root6_joint =
+			value_rows_pair_ip6(&prepared->root_joints);
 		l3b_classify_destination_ip4(
 			&config->classifier_ip4,
 			&prepared->dst4,
+			&root4_joint,
 			(const struct packet **)ip4_packets,
 			ip4_result,
 			ip4_idx
@@ -112,6 +125,7 @@ l3b_handle_packets(
 		l3b_classify_destination_ip6(
 			&config->classifier_ip6,
 			&prepared->dst6,
+			&root6_joint,
 			(const struct packet **)ip6_packets,
 			ip6_result,
 			ip6_idx
@@ -229,10 +243,10 @@ l3b_handle_packets(
 	}
 }
 
-// Resolves the roots of the destination trees into the context's private
-// buffer, or refuses the generation with the errno of the first tree that
-// does not resolve. Classifiers no rule was installed in stay zeroed and
-// resolve to no roots.
+// Resolves the roots of the destination trees and the rows of the root
+// joints into the context's private buffer, or refuses the generation with
+// the errno of the first tree or table that does not resolve. Classifiers no
+// rule was installed in stay zeroed and resolve to no roots and no rows.
 static int
 l3b_module_commit_ectx(
 	struct module_ectx *module_ectx, struct cp_module *cp_module
@@ -240,18 +254,30 @@ l3b_module_commit_ectx(
 	struct module_config *config =
 		container_of(cp_module, struct module_config, cp_module);
 	struct l3b_prepared *prepared = module_ectx->abs_module_prepared;
-	int rc = classify_net4_resolve(
-		&cp_module->entity,
-		&config->classifier_ip4.dst_attr,
-		&prepared->dst4
+	const struct cp_entity *entity = &cp_module->entity;
+	struct value_rows root4_joint;
+	int rc = value_rows_resolve(
+		entity, &config->classifier_ip4.root_joint, &root4_joint
+	);
+	if (rc != 0) {
+		return rc;
+	}
+	struct value_rows root6_joint;
+	rc = value_rows_resolve(
+		entity, &config->classifier_ip6.root_joint, &root6_joint
+	);
+	if (rc != 0) {
+		return rc;
+	}
+	prepared->root_joints = value_rows_pair_of(root4_joint, root6_joint);
+	rc = classify_net4_resolve(
+		entity, &config->classifier_ip4.dst_attr, &prepared->dst4
 	);
 	if (rc != 0) {
 		return rc;
 	}
 	return classify_net6_resolve(
-		&cp_module->entity,
-		&config->classifier_ip6.dst_attr,
-		&prepared->dst6
+		entity, &config->classifier_ip6.dst_attr, &prepared->dst6
 	);
 }
 
@@ -295,10 +321,11 @@ l3b_object(const char *name) {
 	return object;
 }
 
-// Resolves the roots of a virtual service's source trees into the object's
-// per-context buffer, or refuses the generation with the errno of the first
-// tree that does not resolve. A service without source rules keeps zeroed
-// classifiers, which resolve to no roots.
+// Resolves the roots of a virtual service's source trees and the rows of its
+// root joints into the object's per-context buffer, or refuses the
+// generation with the errno of the first tree or table that does not
+// resolve. A service without source rules keeps zeroed classifiers, which
+// resolve to no roots and no rows.
 static int
 l3b_virtual_service_commit_ectx(
 	struct object_ectx *object_ectx, struct cp_object *cp_object
@@ -309,18 +336,30 @@ l3b_virtual_service_commit_ectx(
 	const struct virtual_service *service = &object->virtual_service;
 	struct l3b_virtual_service_prepared *roots =
 		object_ectx->abs_object_prepared;
-	int rc = classify_net4_resolve(
-		&cp_object->entity,
-		&service->classifier_ip4.src_attr,
-		&roots->src4
+	const struct cp_entity *entity = &cp_object->entity;
+	struct value_rows root4_joint;
+	int rc = value_rows_resolve(
+		entity, &service->classifier_ip4.root_joint, &root4_joint
+	);
+	if (rc != 0) {
+		return rc;
+	}
+	struct value_rows root6_joint;
+	rc = value_rows_resolve(
+		entity, &service->classifier_ip6.root_joint, &root6_joint
+	);
+	if (rc != 0) {
+		return rc;
+	}
+	roots->root_joints = value_rows_pair_of(root4_joint, root6_joint);
+	rc = classify_net4_resolve(
+		entity, &service->classifier_ip4.src_attr, &roots->src4
 	);
 	if (rc != 0) {
 		return rc;
 	}
 	return classify_net6_resolve(
-		&cp_object->entity,
-		&service->classifier_ip6.src_attr,
-		&roots->src6
+		entity, &service->classifier_ip6.src_attr, &roots->src6
 	);
 }
 

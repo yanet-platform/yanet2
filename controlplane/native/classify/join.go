@@ -24,23 +24,26 @@ var errJoinClasses = fmt.Errorf("the join makes %d classes or more: %w", joinCla
 // pairs numbered by first appearance. A cell's class is the set of pairs
 // covering it, numbered by first appearance in row-major order, and the
 // joint lists every pair's classes ascending. The table takes a child
-// memory context of context titled for the join. A failure frees it and
-// leaves it zeroed.
-func (m *Stage) Join(right *Stage, table *layout.ValueTable, context *layout.MemoryContext, name string) (*Stage, error) {
+// memory context of the entity's titled for the join, and its cells a
+// virtual slice of the entity, which owns the table. An entity without an
+// agent, as in tests, keeps the cells in one block. A failure frees the
+// table and leaves it zeroed.
+func (m *Stage) Join(right *Stage, table *layout.ValueTable, entity *layout.CpEntity, name string) (*Stage, error) {
 	if len(m.ruleGroups) != len(right.ruleGroups) {
 		return nil, fmt.Errorf("the stages group %d and %d rules: %w", len(m.ruleGroups), len(right.ruleGroups), ErrInvalidRule)
 	}
 	ruleGroups, pairs := pairRules(m.ruleGroups, right.ruleGroups)
 	joiner := m.newJoiner(right, pairs)
-	rows, err := initValueTable(table, context, leafName(name, "table"), joiner.VDim, joiner.HDim)
+	rows, err := initValueTable(table, entity, leafName(name, "table"), joiner.VDim, joiner.HDim)
 	if err != nil {
 		*table = layout.ValueTable{}
 		return nil, err
 	}
 	if err := joiner.Paint(rows); err != nil {
-		FreeJoin(table)
+		FreeJoin(table, entity)
 		return nil, err
 	}
+	commitValueTable(table, rows)
 	return joiner.Stage(ruleGroups), nil
 }
 
@@ -54,16 +57,16 @@ func BindJoint(table *layout.ValueTable) Joint {
 	return Joint{table: table}
 }
 
-// Release uses the table's own context rather than its parent's, and no
-// entity, since a join links no virtual slice.
-func (m Joint) Release(_ *layout.MemoryContext, _ *layout.CpEntity) {
-	FreeJoin(m.table)
+// Release uses the table's own context rather than its parent's, and the
+// entity that owns the table's virtual slice.
+func (m Joint) Release(_ *layout.MemoryContext, entity *layout.CpEntity) {
+	FreeJoin(m.table, entity)
 }
 
-// FreeJoin releases the value table a join wrote and zeroes it, as
-// value_table_free does; it is safe on a zeroed table.
-func FreeJoin(table *layout.ValueTable) {
-	freeValueTable(table)
+// FreeJoin releases the value table a join wrote into a virtual slice of
+// the entity and zeroes it. It is safe on a zeroed table.
+func FreeJoin(table *layout.ValueTable, entity *layout.CpEntity) {
+	freeValueTable(table, entity)
 	*table = layout.ValueTable{}
 }
 

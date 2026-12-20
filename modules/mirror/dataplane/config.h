@@ -13,13 +13,27 @@
 #define MIRROR_MODE_IN 1
 #define MIRROR_MODE_OUT 2
 
-// The roots of the network trees a worker's lookups walk from, resolved
-// once per generation by the execution-context commit.
+// The rows of the joints one family's packets read: of the device joint
+// only the row of the context's device class.
+struct mirror_family_rows {
+	const uint32_t *dev_vlan_row;
+	struct value_rows nets_joint;
+	struct value_rows root_joint;
+};
+
+// The roots of the network trees a worker's lookups walk from and the rows
+// of the joints they read, resolved once per generation by the
+// execution-context commit. The device class is one for the whole context,
+// so of each joint of the device attribute the commit keeps only the row
+// of that class.
 struct mirror_prepared {
 	struct classify_net4_root src4;
 	struct classify_net4_root dst4;
 	struct classify_net6_roots src6;
 	struct classify_net6_roots dst6;
+	const uint32_t *vlan_row;
+	struct mirror_family_rows rows4;
+	struct mirror_family_rows rows6;
 };
 
 struct mirror_target {

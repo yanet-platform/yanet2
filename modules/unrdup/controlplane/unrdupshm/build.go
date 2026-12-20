@@ -322,7 +322,7 @@ func buildFamily4(config *layout.UnrdupModuleConfig, rules []endpointRule) error
 	if err := net.Commit(&classifier.SrcAttr, &config.CpModule.Entity, "ip4:net4_src"); err != nil {
 		return err
 	}
-	return joinPorts(context, net.Stage(), rules, endpointTables{
+	return joinPorts(context, &config.CpModule.Entity, net.Stage(), rules, endpointTables{
 		Prefix:    "ip4",
 		PortAttr:  &classifier.PortAttr,
 		RootJoint: &classifier.RootJoint,
@@ -361,7 +361,7 @@ func buildFamily6(config *layout.UnrdupModuleConfig, rules []endpointRule) error
 	if err != nil {
 		return err
 	}
-	return joinPorts(context, net.Stage(), rules, endpointTables{
+	return joinPorts(context, &config.CpModule.Entity, net.Stage(), rules, endpointTables{
 		Prefix:    "ip6",
 		PortAttr:  &classifier.PortAttr,
 		RootJoint: &classifier.RootJoint,
@@ -379,8 +379,9 @@ type endpointTables struct {
 }
 
 // joinPorts compiles the port attribute of the rules, joins the VIP stage
-// with it and decodes the joint into the rule map.
-func joinPorts(context *layout.MemoryContext, vips *classify.Stage, rules []endpointRule, tables endpointTables) error {
+// with it into a table of the entity and decodes the joint into the rule
+// map.
+func joinPorts(context *layout.MemoryContext, entity *layout.CpEntity, vips *classify.Stage, rules []endpointRule, tables endpointTables) error {
 	ports := make([]classify.PortRule, len(rules))
 	members := make([]bool, len(rules))
 	for idx := range rules {
@@ -391,7 +392,7 @@ func joinPorts(context *layout.MemoryContext, vips *classify.Stage, rules []endp
 	if err := port.Commit(tables.PortAttr, context, tables.Prefix+":port_src"); err != nil {
 		return err
 	}
-	joint, err := vips.Join(port.Stage(), tables.RootJoint, context, tables.Prefix+":root_joint")
+	joint, err := vips.Join(port.Stage(), tables.RootJoint, entity, tables.Prefix+":root_joint")
 	if err != nil {
 		return err
 	}

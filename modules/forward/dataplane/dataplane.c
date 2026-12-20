@@ -41,13 +41,14 @@ struct forward_family {
  */
 static inline void
 forward_merge_family(
-	const struct value_table *root_joint,
+	const struct value_rows *root_joint,
 	const struct forward_family *family,
 	uint32_t *actions
 ) {
+	const struct value_rows rows = *root_joint;
 	for (uint32_t idx = 0; idx < family->count; ++idx) {
-		const uint32_t rule = value_table_get(
-			root_joint,
+		const uint32_t rule = value_rows_get(
+			&rows,
 			family->core_classes[idx],
 			family->net_classes[idx]
 		);
@@ -193,31 +194,25 @@ forward_handle_packets(
 
 		if (family4.count != 0) {
 			fwd_classify_net4(
-				&forward_config->classifier_net4,
 				prepared,
 				(const struct packet **)family4.packets,
 				family4.net_classes,
 				family4.count
 			);
 			forward_merge_family(
-				&forward_config->filter_ip4.root_joint,
-				&family4,
-				actions
+				&prepared->root4_joint, &family4, actions
 			);
 		}
 
 		if (family6.count != 0) {
 			fwd_classify_net6(
-				&forward_config->classifier_net6,
 				prepared,
 				(const struct packet **)family6.packets,
 				family6.net_classes,
 				family6.count
 			);
 			forward_merge_family(
-				&forward_config->filter_ip6.root_joint,
-				&family6,
-				actions
+				&prepared->root6_joint, &family6, actions
 			);
 		}
 
@@ -254,15 +249,16 @@ struct forward_module {
 };
 
 /*
- * Resolves the roots of the network trees and the core classes of the
- * context into its private buffer: the row of the core joint of its device
- * class, one class per VLAN id, so the handler reads the core class of a
- * packet with a single load.
+ * Resolves the roots of the network trees, the rows of the joints and the
+ * core classes of the context into its private buffer: the row of the core
+ * joint of its device class, one class per VLAN id, so the handler reads
+ * the core class of a packet with a single load.
  *
  * The device class is one for the whole context, so the commit reads it
  * once and keeps its row. A module that was never updated holds no
  * classifier to resolve and keeps no row, as its trees keep no roots. A
- * tree that does not resolve refuses the generation with its errno.
+ * tree or table that does not resolve refuses the generation with its
+ * errno.
  */
 static int
 forward_module_commit_ectx(
@@ -309,8 +305,26 @@ forward_module_commit_ectx(
 	}
 
 	const struct fwd_classifier_core *core = &config->classifier_core;
-	uint32_t **rows = ADDR_OF(&core->joint.values);
-	if (rows == NULL) {
+	struct value_rows core_joint;
+	const struct {
+		const struct value_table *table;
+		struct value_rows *rows;
+	} joints[] = {
+		{&config->classifier_net4.joint, &prepared->nets4_joint},
+		{&config->classifier_net6.joint, &prepared->nets6_joint},
+		{&config->filter_ip4.root_joint, &prepared->root4_joint},
+		{&config->filter_ip6.root_joint, &prepared->root6_joint},
+		{&core->joint, &core_joint},
+	};
+	for (size_t idx = 0; idx < sizeof(joints) / sizeof(joints[0]); ++idx) {
+		rc = value_rows_resolve(
+			entity, joints[idx].table, joints[idx].rows
+		);
+		if (rc != 0) {
+			return rc;
+		}
+	}
+	if (core_joint.base == NULL) {
 		prepared->core_by_vlan = NULL;
 		return 0;
 	}
@@ -318,7 +332,7 @@ forward_module_commit_ectx(
 	const uint32_t dev_class = fwd_lookup_device(
 		&core->dev_attr, module_ectx->module_device_id
 	);
-	prepared->core_by_vlan = ADDR_OF_NONNULL(rows + dev_class);
+	prepared->core_by_vlan = value_rows_row(&core_joint, dev_class);
 	return 0;
 }
 

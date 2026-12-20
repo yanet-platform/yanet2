@@ -46,22 +46,22 @@ func destroy(config *layout.ForwardModuleConfig) {
 
 	classify.FreeDecode(&config.FilterVlan.RuleMap)
 
-	classify.FreeJoin(&config.FilterIp4.RootJoint)
-	classify.FreeJoin(&config.FilterIp6.RootJoint)
+	classify.FreeJoin(&config.FilterIp4.RootJoint, &config.CpModule.Entity)
+	classify.FreeJoin(&config.FilterIp6.RootJoint, &config.CpModule.Entity)
 
 	core := &config.ClassifierCore
 	classify.FreeDevice(&core.DevAttr)
-	classify.FreeJoin(&core.Joint)
+	classify.FreeJoin(&core.Joint, &config.CpModule.Entity)
 
 	net4 := &config.ClassifierNet4
 	classify.FreeNet4(&net4.SrcAttr, &config.CpModule.Entity)
 	classify.FreeNet4(&net4.DstAttr, &config.CpModule.Entity)
-	classify.FreeJoin(&net4.Joint)
+	classify.FreeJoin(&net4.Joint, &config.CpModule.Entity)
 
 	net6 := &config.ClassifierNet6
 	classify.FreeNet6(&net6.SrcAttr, &config.CpModule.Entity)
 	classify.FreeNet6(&net6.DstAttr, &config.CpModule.Entity)
-	classify.FreeJoin(&net6.Joint)
+	classify.FreeJoin(&net6.Joint, &config.CpModule.Entity)
 
 	owner := config.CpModule.Entity.Agent.Get()
 	cpconfig.FiniModule(&config.CpModule)

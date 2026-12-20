@@ -177,13 +177,12 @@ mirror_packet_get_net6_batch(
 static inline void
 mirror_classify_vlan(
 	const struct mirror_classifier_vlan *cls,
-	uint32_t module_device_id,
+	const struct mirror_prepared *prepared,
 	const struct packet **packets,
 	uint32_t *results,
 	uint32_t packet_count
 ) {
-	uint32_t dev_class =
-		mirror_lookup_device(&cls->dev_attr, module_device_id);
+	const uint32_t *vlan_row = prepared->vlan_row;
 	uint32_t dev[MIRROR_CLASSIFY_MAX_BATCH];
 	uint32_t vlan[MIRROR_CLASSIFY_MAX_BATCH];
 
@@ -198,10 +197,9 @@ mirror_classify_vlan(
 
 		// The joint chains in place through the device array, so the
 		// joined classes need no frame of their own. The device side
-		// is the context constant, so the join takes it directly.
-		classify_joint_lookup_const(
-			&cls->joint, dev_class, vlan, dev, count
-		);
+		// is the context constant, so the join reads the row of its
+		// class, which the commit kept.
+		classify_row_lookup(vlan_row, vlan, dev, count);
 		classify_resolve(&cls->rule_map, dev, results + off, count);
 	}
 }
@@ -210,13 +208,10 @@ static inline void
 mirror_classify_ip4(
 	const struct mirror_classifier_ip4 *cls,
 	const struct mirror_prepared *prepared,
-	uint32_t module_device_id,
 	const struct packet **packets,
 	uint32_t *results,
 	uint32_t packet_count
 ) {
-	uint32_t dev_class =
-		mirror_lookup_device(&cls->dev_attr, module_device_id);
 	uint32_t dev[MIRROR_CLASSIFY_MAX_BATCH];
 	uint32_t vlan[MIRROR_CLASSIFY_MAX_BATCH];
 	uint32_t n4s[MIRROR_CLASSIFY_MAX_BATCH];
@@ -244,13 +239,12 @@ mirror_classify_ip4(
 		// and leaves its own in the array of its left side, so the
 		// three stages need no frame of their own. The device side
 		// of the first join is the context constant, so the join
-		// takes it directly and the device array carries only its
-		// result onward.
-		classify_joint_lookup_const(
-			&cls->dev_vlan_joint, dev_class, vlan, dev, count
-		);
-		classify_joint_lookup(&cls->nets_joint, n4s, n4d, n4s, count);
-		classify_joint_lookup(&cls->root_joint, dev, n4s, dev, count);
+		// reads the row of its class, which the commit kept, and the
+		// device array carries only its result onward.
+		const struct mirror_family_rows *rows = &prepared->rows4;
+		classify_row_lookup(rows->dev_vlan_row, vlan, dev, count);
+		classify_joint_lookup(&rows->nets_joint, n4s, n4d, n4s, count);
+		classify_joint_lookup(&rows->root_joint, dev, n4s, dev, count);
 		classify_resolve(&cls->rule_map, dev, results + off, count);
 	}
 }
@@ -259,13 +253,10 @@ static inline void
 mirror_classify_ip6(
 	const struct mirror_classifier_ip6 *cls,
 	const struct mirror_prepared *prepared,
-	uint32_t module_device_id,
 	const struct packet **packets,
 	uint32_t *results,
 	uint32_t packet_count
 ) {
-	uint32_t dev_class =
-		mirror_lookup_device(&cls->dev_attr, module_device_id);
 	uint32_t dev[MIRROR_CLASSIFY_MAX_BATCH];
 	uint32_t vlan[MIRROR_CLASSIFY_MAX_BATCH];
 	uint32_t n6s[MIRROR_CLASSIFY_MAX_BATCH];
@@ -293,13 +284,12 @@ mirror_classify_ip6(
 		// and leaves its own in the array of its left side, so the
 		// three stages need no frame of their own. The device side
 		// of the first join is the context constant, so the join
-		// takes it directly and the device array carries only its
-		// result onward.
-		classify_joint_lookup_const(
-			&cls->dev_vlan_joint, dev_class, vlan, dev, count
-		);
-		classify_joint_lookup(&cls->nets_joint, n6s, n6d, n6s, count);
-		classify_joint_lookup(&cls->root_joint, dev, n6s, dev, count);
+		// reads the row of its class, which the commit kept, and the
+		// device array carries only its result onward.
+		const struct mirror_family_rows *rows = &prepared->rows6;
+		classify_row_lookup(rows->dev_vlan_row, vlan, dev, count);
+		classify_joint_lookup(&rows->nets_joint, n6s, n6d, n6s, count);
+		classify_joint_lookup(&rows->root_joint, dev, n6s, dev, count);
 		classify_resolve(&cls->rule_map, dev, results + off, count);
 	}
 }

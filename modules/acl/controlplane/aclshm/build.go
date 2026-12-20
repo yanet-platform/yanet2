@@ -617,7 +617,7 @@ func buildIP4(config *layout.AclModuleConfig, set *ruleset) (*classify.Stage, er
 	if err := dst.Commit(&classifier.Net4DstAttr, &config.CpModule.Entity, "ip4:net4_dst"); err != nil {
 		return nil, err
 	}
-	return buildCore(context, set, device.Stage(), src.Stage(), dst.Stage(), coreTables{
+	return buildCore(context, &config.CpModule.Entity, set, device.Stage(), src.Stage(), dst.Stage(), coreTables{
 		Prefix:     "ip4",
 		Members:    set.Has4.Members,
 		IPProto:    &classifier.IpprotoAttr,
@@ -658,7 +658,7 @@ func buildIP6(config *layout.AclModuleConfig, set *ruleset) (*classify.Stage, er
 	if err != nil {
 		return nil, err
 	}
-	return buildCore(context, set, device.Stage(), src.Stage(), dst.Stage(), coreTables{
+	return buildCore(context, &config.CpModule.Entity, set, device.Stage(), src.Stage(), dst.Stage(), coreTables{
 		Prefix:     "ip6",
 		Members:    set.Has6.Members,
 		IPProto:    &classifier.IpprotoAttr,
@@ -695,12 +695,13 @@ type coreTables struct {
 // rules' whole byte protocols join onto it, the fragment attribute of the
 // plain rules onto that into the plain filter's root, which is decoded in
 // place over the plain rules, so a lookup of the root yields the rule.
-func buildCore(context *layout.MemoryContext, set *ruleset, device, src, dst *classify.Stage, tables coreTables) (*classify.Stage, error) {
-	nets, err := src.Join(dst, tables.Nets, context, tables.Prefix+":nets_joint")
+// The joints' cells are virtual slices of the entity.
+func buildCore(context *layout.MemoryContext, entity *layout.CpEntity, set *ruleset, device, src, dst *classify.Stage, tables coreTables) (*classify.Stage, error) {
+	nets, err := src.Join(dst, tables.Nets, entity, tables.Prefix+":nets_joint")
 	if err != nil {
 		return nil, err
 	}
-	mid, err := device.Join(nets, tables.Mid, context, tables.Prefix+":mid_joint")
+	mid, err := device.Join(nets, tables.Mid, entity, tables.Prefix+":mid_joint")
 	if err != nil {
 		return nil, err
 	}
@@ -711,7 +712,7 @@ func buildCore(context *layout.MemoryContext, set *ruleset, device, src, dst *cl
 	if err := ipproto.Commit(tables.IPProto, context, tables.Prefix+":ipproto"); err != nil {
 		return nil, err
 	}
-	core, err := mid.Join(ipproto.Stage(), tables.Proto, context, tables.Prefix+":proto_joint")
+	core, err := mid.Join(ipproto.Stage(), tables.Proto, entity, tables.Prefix+":proto_joint")
 	if err != nil {
 		return nil, err
 	}
@@ -723,7 +724,7 @@ func buildCore(context *layout.MemoryContext, set *ruleset, device, src, dst *cl
 	if err := plainProto.Commit(tables.PlainProto, context, tables.Prefix+":plain_ipproto"); err != nil {
 		return nil, err
 	}
-	plainMid, err := core.Join(plainProto.Stage(), tables.PlainMid, context, tables.Prefix+":plain_proto_joint")
+	plainMid, err := core.Join(plainProto.Stage(), tables.PlainMid, entity, tables.Prefix+":plain_proto_joint")
 	if err != nil {
 		return nil, err
 	}
@@ -731,10 +732,10 @@ func buildCore(context *layout.MemoryContext, set *ruleset, device, src, dst *cl
 	if err != nil {
 		return nil, err
 	}
-	if err := fragment.Commit(tables.Fragment, context, tables.Prefix+":ipfrag"); err != nil {
+	if err := fragment.Commit(tables.Fragment, entity, tables.Prefix+":ipfrag"); err != nil {
 		return nil, err
 	}
-	root, err := plainMid.Join(fragment.Stage(), tables.Root, context, tables.Prefix+":root_joint")
+	root, err := plainMid.Join(fragment.Stage(), tables.Root, entity, tables.Prefix+":root_joint")
 	if err != nil {
 		return nil, err
 	}
@@ -816,7 +817,7 @@ func buildPaths(module *layout.CpModule, set *ruleset, core *classify.Stage, tab
 	if err := dst.Commit(&tables.Ports.DstAttr, context, name("dst_port")); err != nil {
 		return err
 	}
-	ports, err := src.Stage().Join(dst.Stage(), &tables.Ports.Joint, context, name("ports_joint"))
+	ports, err := src.Stage().Join(dst.Stage(), &tables.Ports.Joint, &module.Entity, name("ports_joint"))
 	if err != nil {
 		return err
 	}
@@ -833,7 +834,7 @@ func buildPaths(module *layout.CpModule, set *ruleset, core *classify.Stage, tab
 	if err := flags.Commit(&tables.TCP.FlagsAttr, context, name("tcp_flags")); err != nil {
 		return err
 	}
-	tcpMid, err := ports.Join(flags.Stage(), &tables.TCP.FlagsJoint, context, name("flags_joint"))
+	tcpMid, err := ports.Join(flags.Stage(), &tables.TCP.FlagsJoint, &module.Entity, name("flags_joint"))
 	if err != nil {
 		return err
 	}

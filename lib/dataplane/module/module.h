@@ -105,7 +105,12 @@
 // bits. Every prefix lookup takes the tree's root, which the module or
 // object resolves at commit through a commit handler and keeps in its
 // prepared state.
-#define YANET_MODULE_ABI_VERSION 71
+// 72: struct value_table keeps its v_dim * h_dim cells row after row in a
+// struct shm_vmap_desc, where it kept an array of row pointers to one block
+// per row, and grew from 24 to 56 bytes. Every join reads the table's
+// struct value_rows, which the module or object resolves at commit through
+// value_rows_resolve and keeps in its prepared state.
+#define YANET_MODULE_ABI_VERSION 72
 
 // Symbol name a module .so exports carrying its compiled-against
 // YANET_MODULE_ABI_VERSION, as a uint32_t global.

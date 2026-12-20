@@ -175,8 +175,7 @@ acl_handle_packets(
 			);
 			acl_classify_plain(
 				&acl_config->classifier_plain4,
-				&acl_config->filter_ip4.plain_proto_joint,
-				&acl_config->filter_ip4.root_joint,
+				&prepared->rows4,
 				prepared->frag4_classes,
 				&ip4,
 				rules
@@ -184,6 +183,7 @@ acl_handle_packets(
 			acl_classify_tcp(
 				&acl_config->classifier_ports4,
 				&acl_config->classifier_tcp4,
+				&prepared->rows4,
 				&acl_config->filter_ip4_tcp.root_joint,
 				&acl_config->filter_ip4_tcp.vac_joint,
 				&ip4,
@@ -192,6 +192,7 @@ acl_handle_packets(
 			);
 			acl_classify_udp(
 				&acl_config->classifier_ports4,
+				&prepared->rows4,
 				&acl_config->filter_ip4_udp.root_joint,
 				&acl_config->filter_ip4_udp.vac_rule_map,
 				&ip4,
@@ -213,8 +214,7 @@ acl_handle_packets(
 			);
 			acl_classify_plain(
 				&acl_config->classifier_plain6,
-				&acl_config->filter_ip6.plain_proto_joint,
-				&acl_config->filter_ip6.root_joint,
+				&prepared->rows6,
 				prepared->frag6_classes,
 				&ip6,
 				rules
@@ -222,6 +222,7 @@ acl_handle_packets(
 			acl_classify_tcp(
 				&acl_config->classifier_ports6,
 				&acl_config->classifier_tcp6,
+				&prepared->rows6,
 				&acl_config->filter_ip6_tcp.root_joint,
 				&acl_config->filter_ip6_tcp.vac_joint,
 				&ip6,
@@ -230,6 +231,7 @@ acl_handle_packets(
 			);
 			acl_classify_udp(
 				&acl_config->classifier_ports6,
+				&prepared->rows6,
 				&acl_config->filter_ip6_udp.root_joint,
 				&acl_config->filter_ip6_udp.vac_rule_map,
 				&ip6,
@@ -398,10 +400,10 @@ acl_handle_packets(
 
 // Fill the execution context's prepared buffer for the worker that runs
 // the context: the counters, the state table links, the classes that hold
-// for every packet of the context and the roots of the network trees. An
-// unknown worker links no stash, so no sync record is written on that
-// context. A tree that does not resolve refuses the generation with its
-// errno.
+// for every packet of the context, the rows of the joints and the roots of
+// the network trees. An unknown worker links no stash, so no sync record is
+// written on that context. A table or tree that does not resolve refuses
+// the generation with its errno.
 static int
 acl_module_commit_ectx(
 	struct module_ectx *module_ectx, struct cp_module *cp_module
@@ -486,6 +488,55 @@ acl_module_commit_ectx(
 	fwstate_map_v4_object_link(fw4object, worker_idx, &prepared->fw4);
 	fwstate_map_v6_object_link(fw6object, worker_idx, &prepared->fw6);
 
+	// The joints resolve into the rows their lookups read. A table that
+	// does not resolve refuses the generation with its errno.
+	const struct cp_entity *entity = &cp_module->entity;
+	struct value_rows mid4;
+	struct value_rows mid6;
+	struct value_rows frag4;
+	struct value_rows frag6;
+	const struct {
+		const struct value_table *table;
+		struct value_rows *rows;
+	} joints[] = {
+		{&acl_config->classifier_core4.nets_joint,
+		 &prepared->rows4.nets_joint},
+		{&acl_config->classifier_core4.proto_joint,
+		 &prepared->rows4.proto_joint},
+		{&acl_config->filter_ip4.plain_proto_joint,
+		 &prepared->rows4.plain_proto_joint},
+		{&acl_config->filter_ip4.root_joint, &prepared->rows4.root_joint
+		},
+		{&acl_config->classifier_ports4.joint,
+		 &prepared->rows4.ports_joint},
+		{&acl_config->classifier_tcp4.flags_joint,
+		 &prepared->rows4.flags_joint},
+		{&acl_config->classifier_core6.nets_joint,
+		 &prepared->rows6.nets_joint},
+		{&acl_config->classifier_core6.proto_joint,
+		 &prepared->rows6.proto_joint},
+		{&acl_config->filter_ip6.plain_proto_joint,
+		 &prepared->rows6.plain_proto_joint},
+		{&acl_config->filter_ip6.root_joint, &prepared->rows6.root_joint
+		},
+		{&acl_config->classifier_ports6.joint,
+		 &prepared->rows6.ports_joint},
+		{&acl_config->classifier_tcp6.flags_joint,
+		 &prepared->rows6.flags_joint},
+		{&acl_config->classifier_core4.mid_joint, &mid4},
+		{&acl_config->classifier_core6.mid_joint, &mid6},
+		{&acl_config->classifier_frag4.frag_attr.value_table, &frag4},
+		{&acl_config->classifier_frag6.frag_attr.value_table, &frag6},
+	};
+	for (size_t idx = 0; idx < sizeof(joints) / sizeof(joints[0]); ++idx) {
+		int rc = value_rows_resolve(
+			entity, joints[idx].table, joints[idx].rows
+		);
+		if (rc != 0) {
+			return rc;
+		}
+	}
+
 	// The device attribute is one class for the whole context, so the
 	// filters read everything that resolves from it alone once here:
 	// the rule of the rules without networks, the row of the middle
@@ -498,34 +549,25 @@ acl_module_commit_ectx(
 			&acl_config->classifier_l2.dev_attr, device_id
 		)
 	);
-	prepared->mid4_row = value_table_get_ptr(
-		&acl_config->classifier_core4.mid_joint,
+	prepared->mid4_row = value_rows_row(
+		&mid4,
 		acl_lookup_device(
 			&acl_config->classifier_core4.dev_attr, device_id
-		),
-		0
+		)
 	);
-	prepared->mid6_row = value_table_get_ptr(
-		&acl_config->classifier_core6.mid_joint,
+	prepared->mid6_row = value_rows_row(
+		&mid6,
 		acl_lookup_device(
 			&acl_config->classifier_core6.dev_attr, device_id
-		),
-		0
+		)
 	);
 	for (uint32_t fragment = 0; fragment < 2; ++fragment) {
-		prepared->frag4_classes[fragment] = value_table_get(
-			&acl_config->classifier_frag4.frag_attr.value_table,
-			0,
-			fragment
-		);
-		prepared->frag6_classes[fragment] = value_table_get(
-			&acl_config->classifier_frag6.frag_attr.value_table,
-			0,
-			fragment
-		);
+		prepared->frag4_classes[fragment] =
+			value_rows_get(&frag4, 0, fragment);
+		prepared->frag6_classes[fragment] =
+			value_rows_get(&frag6, 0, fragment);
 	}
 
-	const struct cp_entity *entity = &cp_module->entity;
 	int rc = classify_net4_resolve(
 		entity,
 		&acl_config->classifier_core4.net4_src_attr,

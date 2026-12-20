@@ -110,11 +110,11 @@ func destroy(config *layout.ModuleConfig) {
 	context := &config.CpModule.Entity.MemoryContext
 	classify.FreeNet4(&config.ClassifierIp4.DstAttr, &config.CpModule.Entity)
 	classify.FreePort(&config.ClassifierIp4.ProtoAttr)
-	classify.FreeJoin(&config.ClassifierIp4.RootJoint)
+	classify.FreeJoin(&config.ClassifierIp4.RootJoint, &config.CpModule.Entity)
 	classify.FreeDecode(&config.ClassifierIp4.RuleMap)
 	classify.FreeNet6(&config.ClassifierIp6.DstAttr, &config.CpModule.Entity)
 	classify.FreePort(&config.ClassifierIp6.ProtoAttr)
-	classify.FreeJoin(&config.ClassifierIp6.RootJoint)
+	classify.FreeJoin(&config.ClassifierIp6.RootJoint, &config.CpModule.Entity)
 	classify.FreeDecode(&config.ClassifierIp6.RuleMap)
 	if pointer := config.RuleObjectLinks.Get(); pointer != nil {
 		shmalloc.FreeArray(context, unsafe.Slice(pointer, config.DestinationFilterRuleCount))
@@ -185,7 +185,7 @@ func buildDestination(config *layout.ModuleConfig, rules []DestinationFilterRule
 		if err := compiled.Commit(port, context, familyName+":ipproto"); err != nil {
 			return err
 		}
-		joined, err := stage.Join(compiled.Stage(), joint, context, familyName+":root_joint")
+		joined, err := stage.Join(compiled.Stage(), joint, &config.CpModule.Entity, familyName+":root_joint")
 		if err != nil {
 			return err
 		}

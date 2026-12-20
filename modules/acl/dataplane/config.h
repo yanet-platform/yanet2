@@ -38,6 +38,19 @@ struct acl_target {
 };
 
 /*
+ * The rows of the joints one family's packets read, resolved from their
+ * slices once per module execution context.
+ */
+struct acl_family_rows {
+	struct value_rows nets_joint;
+	struct value_rows proto_joint;
+	struct value_rows plain_proto_joint;
+	struct value_rows root_joint;
+	struct value_rows ports_joint;
+	struct value_rows flags_joint;
+};
+
+/*
  * Per-worker values for the packet hot path, derived once per module
  * execution context by the module's execution-context commit handler.
  *
@@ -83,6 +96,9 @@ struct acl_prepared {
 	struct classify_net4_root dst4;
 	struct classify_net6_roots src6;
 	struct classify_net6_roots dst6;
+	// The rows of each family's joints.
+	struct acl_family_rows rows4;
+	struct acl_family_rows rows6;
 };
 
 /*

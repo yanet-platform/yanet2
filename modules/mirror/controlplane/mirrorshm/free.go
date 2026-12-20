@@ -46,7 +46,7 @@ func destroy(config *layout.MirrorModuleConfig) {
 	vlan := &config.ClassifierVlan
 	classify.FreeDevice(&vlan.DevAttr)
 	classify.FreeLine(&vlan.VlanAttr)
-	classify.FreeJoin(&vlan.Joint)
+	classify.FreeJoin(&vlan.Joint, &config.CpModule.Entity)
 	classify.FreeDecode(&vlan.RuleMap)
 
 	ip4 := &config.ClassifierIp4
@@ -54,9 +54,9 @@ func destroy(config *layout.MirrorModuleConfig) {
 	classify.FreeLine(&ip4.VlanAttr)
 	classify.FreeNet4(&ip4.Net4SrcAttr, &config.CpModule.Entity)
 	classify.FreeNet4(&ip4.Net4DstAttr, &config.CpModule.Entity)
-	classify.FreeJoin(&ip4.DevVlanJoint)
-	classify.FreeJoin(&ip4.NetsJoint)
-	classify.FreeJoin(&ip4.RootJoint)
+	classify.FreeJoin(&ip4.DevVlanJoint, &config.CpModule.Entity)
+	classify.FreeJoin(&ip4.NetsJoint, &config.CpModule.Entity)
+	classify.FreeJoin(&ip4.RootJoint, &config.CpModule.Entity)
 	classify.FreeDecode(&ip4.RuleMap)
 
 	ip6 := &config.ClassifierIp6
@@ -64,9 +64,9 @@ func destroy(config *layout.MirrorModuleConfig) {
 	classify.FreeLine(&ip6.VlanAttr)
 	classify.FreeNet6(&ip6.Net6SrcAttr, &config.CpModule.Entity)
 	classify.FreeNet6(&ip6.Net6DstAttr, &config.CpModule.Entity)
-	classify.FreeJoin(&ip6.DevVlanJoint)
-	classify.FreeJoin(&ip6.NetsJoint)
-	classify.FreeJoin(&ip6.RootJoint)
+	classify.FreeJoin(&ip6.DevVlanJoint, &config.CpModule.Entity)
+	classify.FreeJoin(&ip6.NetsJoint, &config.CpModule.Entity)
+	classify.FreeJoin(&ip6.RootJoint, &config.CpModule.Entity)
 	classify.FreeDecode(&ip6.RuleMap)
 
 	owner := config.CpModule.Entity.Agent.Get()

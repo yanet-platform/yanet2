@@ -17,7 +17,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/classify/classifytest"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
-	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
@@ -200,24 +199,35 @@ func Test_CompileNet6_ExhaustedLeavesAttributeZeroed(t *testing.T) {
 	// A host splits the row of its high half into the classes on both
 	// sides of it and its own: one row of two cells.
 	cells := 2 * unsafe.Sizeof(uint32(0))
-	hi := uintptr(compiledAttr.Hi.Pages.ElemLen) * unsafe.Sizeof(layout.LpmPage{})
 	extent := unsafe.Sizeof(layout.ShmVmapExtent{})
+	hi := uintptr(compiledAttr.Hi.Pages.ElemLen) * unsafe.Sizeof(layout.LpmPage{})
+	lo := uintptr(compiledAttr.Lo.Pages.ElemLen) * unsafe.Sizeof(layout.LpmPage{})
+	// The requests of the compile in order: the table's context, its cells
+	// and their extent, then each half's pages and their extent.
+	requests := []uintptr{context, cells, extent, hi, extent, lo, extent}
+	// The compile takes exactly these blocks, so each case below fails at
+	// the request it names.
+	exact := layOut(make([]byte, memorySize))
+	exactAttr := alloc[layout.ClassifyAttrNet6](exact)
+	nativetest.LeaveOnly(t, &exact.Allocator, requests...)
+	_, err = classify.CompileNet6(rules, exactAttr, &exact.Entity, "net6")
+	require.NoError(t, err, "the compile with every request kept")
+	require.Zero(t, shmalloc.FreeSize(&exact.Allocator), "the blocks the compile left")
 	cases := []struct {
 		name string
-		// kept are the requests the allocator's free blocks serve.
-		kept []uintptr
+		// failed is the index of the request the allocator refuses.
+		failed int
 	}{
-		{name: "no room for the table's memory context"},
-		{name: "no room for the table's row array", kept: []uintptr{context}},
-		{name: "no room for a table row", kept: []uintptr{context, shm.PtrSize}},
-		{name: "no room for the high half's tree", kept: []uintptr{context, shm.PtrSize, cells}},
-		{name: "no room for the low half's tree", kept: []uintptr{context, shm.PtrSize, cells, hi, extent}},
+		{name: "no room for the table's memory context", failed: 0},
+		{name: "no room for the table's cells", failed: 1},
+		{name: "no room for the high half's tree", failed: 3},
+		{name: "no room for the low half's tree", failed: 5},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			memory := layOut(make([]byte, memorySize))
 			attr := alloc[layout.ClassifyAttrNet6](memory)
-			nativetest.LeaveOnly(t, &memory.Allocator, tc.kept...)
+			nativetest.LeaveOnly(t, &memory.Allocator, requests[:tc.failed]...)
 			free := shmalloc.FreeSize(&memory.Allocator)
 
 			_, err := classify.CompileNet6(rules, attr, &memory.Entity, "net6")
@@ -381,7 +391,7 @@ func Test_CompileNet6_SrcDst(t *testing.T) {
 	require.NoError(t, err)
 	destination, err := classify.CompileNet6(destinationRules, &filter.Dst, &memory.Entity, "test_net6_dst")
 	require.NoError(t, err)
-	pair, err := source.Stage().Join(destination.Stage(), &filter.Joint, &memory.Entity.MemoryContext, "joint")
+	pair, err := source.Stage().Join(destination.Stage(), &filter.Joint, &memory.Entity, "joint")
 	require.NoError(t, err)
 	require.NoError(t, pair.Decode([]bool{true, true, true}, &filter.RuleMap, &memory.Entity.MemoryContext, "rule_map"))
 
@@ -396,7 +406,7 @@ func Test_CompileNet6_SrcDst(t *testing.T) {
 	require.Equal(t, classify.InvalidRule, classifyBoth("cc00::", "2200::"))
 
 	classify.FreeDecode(&filter.RuleMap)
-	classify.FreeJoin(&filter.Joint)
+	classify.FreeJoin(&filter.Joint, &memory.Entity)
 	classify.FreeNet6(&filter.Src, &memory.Entity)
 	classify.FreeNet6(&filter.Dst, &memory.Entity)
 	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")

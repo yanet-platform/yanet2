@@ -269,8 +269,8 @@ type devVlan struct {
 }
 
 // buildDevVlan builds a projection's device and vlan attributes and joins
-// them, returning the joint's stage.
-func buildDevVlan(context *layout.MemoryContext, set *ruleset, tables devVlan) (*classify.Stage, error) {
+// them into a table of the entity, returning the joint's stage.
+func buildDevVlan(context *layout.MemoryContext, entity *layout.CpEntity, set *ruleset, tables devVlan) (*classify.Stage, error) {
 	device, err := classify.CompileDevice(set.Devices(tables.Members))
 	if err != nil {
 		return nil, err
@@ -285,7 +285,7 @@ func buildDevVlan(context *layout.MemoryContext, set *ruleset, tables devVlan) (
 	if err := vlan.Commit(tables.VlanAttr, context, tables.Prefix+":vlan"); err != nil {
 		return nil, err
 	}
-	return device.Stage().Join(vlan.Stage(), tables.Table, context, tables.Prefix+":"+tables.Joint)
+	return device.Stage().Join(vlan.Stage(), tables.Table, entity, tables.Prefix+":"+tables.Joint)
 }
 
 // buildL2 builds the l2 classifier: the device and vlan attributes over
@@ -293,7 +293,7 @@ func buildDevVlan(context *layout.MemoryContext, set *ruleset, tables devVlan) (
 func buildL2(config *layout.MirrorModuleConfig, set *ruleset) error {
 	context := &config.CpModule.Entity.MemoryContext
 	classifier := &config.ClassifierVlan
-	l2, err := buildDevVlan(context, set, devVlan{
+	l2, err := buildDevVlan(context, &config.CpModule.Entity, set, devVlan{
 		Prefix: "l2", Joint: "joint", Members: set.L2,
 		DevAttr: &classifier.DevAttr, VlanAttr: &classifier.VlanAttr, Table: &classifier.Joint,
 	})
@@ -309,7 +309,7 @@ func buildL2(config *layout.MirrorModuleConfig, set *ruleset) error {
 func buildIP4(config *layout.MirrorModuleConfig, set *ruleset) error {
 	context := &config.CpModule.Entity.MemoryContext
 	classifier := &config.ClassifierIp4
-	devices, err := buildDevVlan(context, set, devVlan{
+	devices, err := buildDevVlan(context, &config.CpModule.Entity, set, devVlan{
 		Prefix: "ip4", Joint: "dev_vlan_joint", Members: set.Has4,
 		DevAttr: &classifier.DevAttr, VlanAttr: &classifier.VlanAttr, Table: &classifier.DevVlanJoint,
 	})
@@ -330,11 +330,11 @@ func buildIP4(config *layout.MirrorModuleConfig, set *ruleset) error {
 	if err := dst.Commit(&classifier.Net4DstAttr, &config.CpModule.Entity, "ip4:net4_dst"); err != nil {
 		return err
 	}
-	nets, err := src.Stage().Join(dst.Stage(), &classifier.NetsJoint, context, "ip4:nets_joint")
+	nets, err := src.Stage().Join(dst.Stage(), &classifier.NetsJoint, &config.CpModule.Entity, "ip4:nets_joint")
 	if err != nil {
 		return err
 	}
-	root, err := devices.Join(nets, &classifier.RootJoint, context, "ip4:root_joint")
+	root, err := devices.Join(nets, &classifier.RootJoint, &config.CpModule.Entity, "ip4:root_joint")
 	if err != nil {
 		return err
 	}
@@ -345,7 +345,7 @@ func buildIP4(config *layout.MirrorModuleConfig, set *ruleset) error {
 func buildIP6(config *layout.MirrorModuleConfig, set *ruleset) error {
 	context := &config.CpModule.Entity.MemoryContext
 	classifier := &config.ClassifierIp6
-	devices, err := buildDevVlan(context, set, devVlan{
+	devices, err := buildDevVlan(context, &config.CpModule.Entity, set, devVlan{
 		Prefix: "ip6", Joint: "dev_vlan_joint", Members: set.Has6,
 		DevAttr: &classifier.DevAttr, VlanAttr: &classifier.VlanAttr, Table: &classifier.DevVlanJoint,
 	})
@@ -366,11 +366,11 @@ func buildIP6(config *layout.MirrorModuleConfig, set *ruleset) error {
 	if err != nil {
 		return err
 	}
-	nets, err := src.Stage().Join(dst.Stage(), &classifier.NetsJoint, context, "ip6:nets_joint")
+	nets, err := src.Stage().Join(dst.Stage(), &classifier.NetsJoint, &config.CpModule.Entity, "ip6:nets_joint")
 	if err != nil {
 		return err
 	}
-	root, err := devices.Join(nets, &classifier.RootJoint, context, "ip6:root_joint")
+	root, err := devices.Join(nets, &classifier.RootJoint, &config.CpModule.Entity, "ip6:root_joint")
 	if err != nil {
 		return err
 	}

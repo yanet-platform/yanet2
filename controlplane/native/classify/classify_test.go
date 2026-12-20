@@ -17,7 +17,8 @@ import (
 // context is the root one and the attributes a compile commits, laid out
 // at the start of a block of memory whose rest is the allocator's arena,
 // so every relative pointer stays inside it. The entity owns the slices a
-// commit builds and keeps each in one block.
+// commit builds and keeps each in one block, unless SplitAt gives it an
+// agent.
 type testMemory struct {
 	Allocator layout.BlockAllocator
 	Entity    layout.CpEntity
@@ -27,6 +28,21 @@ type testMemory struct {
 	// several compiles committed under the one root context.
 	OtherLine layout.ClassifyAttrLine
 	OtherNet4 layout.ClassifyAttrNet4
+	// Agent, Dataplane and Controlplane are what SplitAt links the entity
+	// to.
+	Agent        layout.Agent
+	Dataplane    layout.DpConfig
+	Controlplane layout.CpConfig
+}
+
+// SplitAt gives the memory's entity an agent whose dataplane maps slices
+// at pageSize, so a commit splits a slice past one page into extents of
+// whole pages, as it does for a module's entity.
+func (m *testMemory) SplitAt(pageSize uint64) {
+	m.Dataplane.VmapPageSize = pageSize
+	m.Agent.DpConfig.Set(&m.Dataplane)
+	m.Agent.CpConfig.Set(&m.Controlplane)
+	m.Entity.Agent.Set(&m.Agent)
 }
 
 // layOut lays out a memory at the start of the block, its root context

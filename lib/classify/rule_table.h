@@ -6,9 +6,9 @@
  * distinct row as one compact class, and hands out the map from the
  * original left class space to the compact class list.
  *
- * The value_table stays the mutable chunked table of the compile
- * stages; this one is written once by the final join and only read
- * afterwards, so the duplicate left classes - the distinctions
+ * A value_table holds a cell for every pair of classes. This one holds
+ * only the distinct rows. The final join writes it once and it is only
+ * read afterwards, so the duplicate left classes - the distinctions
  * shadowed by earlier rules - cost nothing but a map slot.
  */
 

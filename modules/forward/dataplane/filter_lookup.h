@@ -114,13 +114,12 @@ fwd_packet_net6_dst(const void *keys, uint32_t idx) {
  * leaves with their getters into the dispatcher body and no per
  * attribute indirect dispatch remains.
  *
- * The network pair of every family is joined through the joint of the
- * classifier; the caller combines the pair classes with the core
- * classes through the family root joint.
+ * The network pair of every family is joined through the rows of the
+ * classifier's joint, which the commit resolved. The caller combines the
+ * pair classes with the core classes through the family root joint.
  */
 static inline void
 fwd_classify_net4(
-	const struct fwd_classifier_net4 *cls,
 	const struct forward_prepared *prepared,
 	const struct packet **packets,
 	uint32_t *classes,
@@ -136,12 +135,13 @@ fwd_classify_net4(
 		&prepared->dst4, fwd_packet_net4_dst, packets, dst, packet_count
 	);
 
-	classify_joint_lookup(&cls->joint, src, dst, classes, packet_count);
+	classify_joint_lookup(
+		&prepared->nets4_joint, src, dst, classes, packet_count
+	);
 }
 
 static inline void
 fwd_classify_net6(
-	const struct fwd_classifier_net6 *cls,
 	const struct forward_prepared *prepared,
 	const struct packet **packets,
 	uint32_t *classes,
@@ -157,5 +157,7 @@ fwd_classify_net6(
 		&prepared->dst6, fwd_packet_net6_dst, packets, dst, packet_count
 	);
 
-	classify_joint_lookup(&cls->joint, src, dst, classes, packet_count);
+	classify_joint_lookup(
+		&prepared->nets6_joint, src, dst, classes, packet_count
+	);
 }

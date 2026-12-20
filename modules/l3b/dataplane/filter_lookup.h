@@ -212,6 +212,7 @@ static inline void
 l3b_classify_destination_ip4(
 	const struct l3b_destination_classifier_ip4 *cls,
 	const struct classify_net4_root *dst,
+	const struct value_rows *root_joint,
 	const struct packet **packets,
 	uint32_t *results,
 	uint32_t packet_count
@@ -233,7 +234,7 @@ l3b_classify_destination_ip4(
 		l3b_lookup_proto(&cls->proto_attr, batch, protos, count);
 
 		classify_combine(
-			&cls->root_joint,
+			root_joint,
 			&cls->rule_map,
 			nets,
 			protos,
@@ -248,6 +249,7 @@ static inline void
 l3b_classify_destination_ip6(
 	const struct l3b_destination_classifier_ip6 *cls,
 	const struct classify_net6_roots *dst,
+	const struct value_rows *root_joint,
 	const struct packet **packets,
 	uint32_t *results,
 	uint32_t packet_count
@@ -269,7 +271,7 @@ l3b_classify_destination_ip6(
 		l3b_lookup_proto(&cls->proto_attr, batch, protos, count);
 
 		classify_combine(
-			&cls->root_joint,
+			root_joint,
 			&cls->rule_map,
 			nets,
 			protos,
@@ -317,8 +319,10 @@ l3b_source_filter_matches(
 
 		l3b_lookup_port_dst(&cls->port_attr, packets, ports, 1);
 
+		const struct value_rows root_joint =
+			value_rows_pair_ip4(&roots->root_joints);
 		classify_combine(
-			&cls->root_joint, &cls->rule_map, nets, ports, result, 1
+			&root_joint, &cls->rule_map, nets, ports, result, 1
 		);
 		return result[0] != CLASSIFY_RULE_INVALID;
 	}
@@ -338,8 +342,10 @@ l3b_source_filter_matches(
 
 		l3b_lookup_port_dst(&cls->port_attr, packets, ports, 1);
 
+		const struct value_rows root_joint =
+			value_rows_pair_ip6(&roots->root_joints);
 		classify_combine(
-			&cls->root_joint, &cls->rule_map, nets, ports, result, 1
+			&root_joint, &cls->rule_map, nets, ports, result, 1
 		);
 		return result[0] != CLASSIFY_RULE_INVALID;
 	}

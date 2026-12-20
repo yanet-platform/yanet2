@@ -5,7 +5,6 @@ package classify
 import (
 	"fmt"
 
-	"github.com/yanet-platform/yanet2/controlplane/native/internal/registry"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 )
 
@@ -37,25 +36,23 @@ func (m *Stage) Decode(members []bool, line *layout.Vline, context *layout.Memor
 // whose group reaches that class, or InvalidRule. The joint must be the
 // table of this stage, so every cell holds a class of it; one holding a
 // value beyond them is refused as invalid and left as it was. The decode
-// takes no shared memory.
+// rewrites the cells of every extent in place and takes no shared memory.
 func (m *Stage) DecodeJoint(members []bool, joint *layout.ValueTable) error {
 	rules, err := m.ruleMap(members)
 	if err != nil {
 		return err
 	}
-	chunks := registry.Slice(joint.Values.Get(), uint64(joint.VDim))
-	rows := make([][]uint32, len(chunks))
-	for idx := range chunks {
-		rows[idx] = registry.Slice(chunks[idx].Get(), uint64(joint.HDim))
-		for _, class := range rows[idx] {
+	extents := tableExtents(joint)
+	for _, cells := range extents {
+		for _, class := range cells {
 			if class >= uint32(len(rules)) {
 				return fmt.Errorf("joint class %d of %d classes: %w", class, len(rules), ErrInvalidRule)
 			}
 		}
 	}
-	for _, row := range rows {
-		for idx, class := range row {
-			row[idx] = rules[class]
+	for _, cells := range extents {
+		for idx, class := range cells {
+			cells[idx] = rules[class]
 		}
 	}
 	return nil

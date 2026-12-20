@@ -25,15 +25,18 @@
  */
 static inline void
 classify_joint_lookup(
-	const struct value_table *joint,
+	const struct value_rows *joint,
 	const uint32_t *left_classes,
 	const uint32_t *right_classes,
 	uint32_t *classes,
 	uint32_t count
 ) {
+	// The rows are copied, so the stores into the classes cannot reload
+	// them.
+	const struct value_rows rows = *joint;
 	for (uint32_t idx = 0; idx < count; ++idx) {
-		classes[idx] = value_table_get(
-			joint, left_classes[idx], right_classes[idx]
+		classes[idx] = value_rows_get(
+			&rows, left_classes[idx], right_classes[idx]
 		);
 	}
 }
@@ -57,23 +60,22 @@ classify_rule_table_lookup(
 
 /*
  * Joins one constant class of a classifier field with the classes of
- * another through one value table.
+ * another through the row of a value table that holds that class.
  *
  * Some attributes resolve once for a whole execution context — the
  * device attribute of a module, for one — so one side of the join is a
- * single class for the entire batch.
+ * single class for the entire batch, and its commit keeps that class's
+ * row.
  */
 static inline void
-classify_joint_lookup_const(
-	const struct value_table *joint,
-	uint32_t left_class,
+classify_row_lookup(
+	const uint32_t *row,
 	const uint32_t *right_classes,
 	uint32_t *classes,
 	uint32_t count
 ) {
 	for (uint32_t idx = 0; idx < count; ++idx) {
-		classes[idx] =
-			value_table_get(joint, left_class, right_classes[idx]);
+		classes[idx] = row[right_classes[idx]];
 	}
 }
 
@@ -87,16 +89,17 @@ classify_joint_lookup_const(
  */
 static inline void
 classify_combine(
-	const struct value_table *root_joint,
+	const struct value_rows *root_joint,
 	const struct vline *rule_map,
 	const uint32_t *left_classes,
 	const uint32_t *right_classes,
 	uint32_t *results,
 	uint32_t count
 ) {
+	const struct value_rows rows = *root_joint;
 	for (uint32_t idx = 0; idx < count; ++idx) {
-		uint32_t cls = value_table_get(
-			root_joint, left_classes[idx], right_classes[idx]
+		uint32_t cls = value_rows_get(
+			&rows, left_classes[idx], right_classes[idx]
 		);
 		results[idx] = vline_get((struct vline *)rule_map, cls);
 	}
