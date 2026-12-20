@@ -88,8 +88,17 @@ func checkPublishedSelector(t *testing.T, checkWLC, checkSwitch bool) {
 	config.MemoryPath = xcfg.MustNonEmptyString(files[0])
 	config.InstanceID = xcfg.NewRequired(uint32(0))
 	config.Health = []l3b.HealthAssignment{assignment}
-	delivery := cpconfig.WithDelivery(dataplane.Deliver)
 	var publisher *l3b.ModulePublisher
+	var observe atomic.Bool
+	var during *pb.VsStatusPage
+	var readErr error
+	capture := func() {
+		if observe.Swap(false) {
+			response, err := publisher.GetVirtualServiceStatus(t.Context(), &pb.GetVirtualServiceStatusRequest{Name: assignment.VS})
+			during, readErr = response.GetPage(), err
+		}
+	}
+	delivery := cpconfig.WithDelivery(dataplane.BeforeSwitch(func(*layout.DpConfig, *layout.CpConfigGen) { capture() }))
 	factory := func(owner *agent.Agent, options ...cpconfig.UpdateOption) l3b.BackendV2 {
 		var err error
 		publisher, err = l3b.NewHealthPublisher(owner, config.Health, options...)
@@ -99,6 +108,7 @@ func checkPublishedSelector(t *testing.T, checkWLC, checkSwitch bool) {
 	var refuse atomic.Bool
 	gate := cpconfig.WithGenerationCheck(func(_, _ *layout.CpConfigGen) error {
 		if refuse.Swap(false) {
+			capture()
 			return errors.New("test refusal of WLC activation")
 		}
 		return nil
@@ -859,14 +869,33 @@ func checkPublishedSelector(t *testing.T, checkWLC, checkSwitch bool) {
 			}
 			return read()
 		}
+		observeSample := func(scenario int) *pb.VsStatusPage {
+			t.Helper()
+			observe.Store(true)
+			after := sample(scenario)
+			require.False(t, observe.Load())
+			require.NoError(t, readErr)
+			require.Len(t, during.GetReals(), 3)
+			if scenario != refusedActivation {
+				require.Equal(t, pb.Adoption_ADOPTION_PENDING, during.VsState.Wlc.Adoption)
+				require.Equal(t, after.VsState.Publication, during.VsState.Publication)
+				require.Equal(t, after.VsState.Wlc.Freshness, during.VsState.Wlc.Freshness)
+				require.Equal(t, after.VsState.Wlc.Applicable, during.VsState.Wlc.Applicable)
+				for idx := range after.Reals {
+					require.Equal(t, after.Reals[idx].SelectorWeight, during.Reals[idx].SelectorWeight)
+				}
+			}
+			return after
+		}
 		before := read()
 		require.Equal(t, pb.WlcFreshness_WLC_FRESHNESS_FALLBACK, before.VsState.Wlc.Freshness)
+		require.EqualValues(t, 2, before.Reals[0].GetSelectorWeight())
 		fallbackRing := activeRing()
 		refuse.Store(true)
 		refused := sample(refusedActivation)
 		require.Equal(t, fallbackRing, activeRing())
 		require.True(t, proto.Equal(before, refused))
-		fresh := sample(complete)
+		fresh := observeSample(complete)
 		require.NotEqual(t, before.VsState.Publication, fresh.VsState.Publication)
 		require.Equal(t, pb.WlcFreshness_WLC_FRESHNESS_FRESH, fresh.VsState.Wlc.Freshness)
 		published, err := client.GetServiceStatus(ctx, &pb.GetServiceStatusRequest{Name: "parent", Limit: 1})
@@ -1039,7 +1068,7 @@ func checkPublishedSelector(t *testing.T, checkWLC, checkSwitch bool) {
 			require.Equal(t, pb.WlcFreshness_WLC_FRESHNESS_DEGRADED, degraded.VsState.Wlc.Freshness)
 			require.Equal(t, confirmed.VsState.Publication, degraded.VsState.Publication)
 		}
-		fallback := sample(missingWorker)
+		fallback := observeSample(missingWorker)
 		require.Equal(t, pb.WlcFreshness_WLC_FRESHNESS_FALLBACK, fallback.VsState.Wlc.Freshness)
 		require.EqualValues(t, 2, fallback.Reals[0].GetSelectorWeight())
 		require.Equal(t, pb.WlcFreshness_WLC_FRESHNESS_FRESH, sample(complete).VsState.Wlc.Freshness)
@@ -1202,7 +1231,10 @@ func checkPublishedSelector(t *testing.T, checkWLC, checkSwitch bool) {
 			checkReady(active, true)
 			ring := activeRing()
 			refuse.Store(true)
-			failed := sample(refusedActivation)
+			failed := observeSample(refusedActivation)
+			require.True(t, proto.Equal(active.VsState.Wlc, during.VsState.Wlc))
+			require.Equal(t, active.VsState.Publication, during.VsState.Publication)
+			checkReady(during, true)
 			require.Equal(t, ring, activeRing())
 			require.Equal(t, active.VsState.Publication, failed.VsState.Publication)
 			prior, retained := active.VsState.Wlc, failed.VsState.Wlc
@@ -1211,6 +1243,7 @@ func checkPublishedSelector(t *testing.T, checkWLC, checkSwitch bool) {
 			require.Equal(t, prior.SampleId, retained.SampleId)
 			require.Equal(t, prior.ConfirmationId, retained.ConfirmationId)
 			for idx := range active.Reals {
+				require.Equal(t, active.Reals[idx].SelectorWeight, during.Reals[idx].SelectorWeight)
 				require.Equal(t, active.Reals[idx].SelectorWeight, failed.Reals[idx].SelectorWeight)
 			}
 			t.Logf("refused serial %d with counts %v retained the active ring and sample", lastSerial, expectedCounts)

@@ -9,8 +9,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -21,7 +19,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/yanet-platform/yanet2/common/go/testutils/tlscert"
-	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 	"github.com/yanet-platform/yanet2/tests/functional/framework"
 )
 
@@ -67,18 +64,13 @@ func l3bControlplaneConfig(t *testing.T, permitMS, tcpMS int) string {
 // l3bTrafficConfig grants observation calls to the local TLS fixture only.
 func l3bTrafficConfig(t *testing.T, machine *framework.TestFramework) string {
 	t.Helper()
-	program := filepath.Join(t.TempDir(), "traffic")
-	build := exec.CommandContext(t.Context(), "go", "test", "-c", "-o", program, "./testdata/l3bv2")
-	build.Env = append(os.Environ(), "CGO_ENABLED=0", "GOARCH=amd64", "GOOS=linux")
-	output, err := build.CombinedOutput()
-	require.NoError(t, err, string(output))
 	ca := tlscert.NewCA(t)
 	server := ca.IssueServer(t, "127.0.0.1")
 	client := ca.IssueClient(t, "checker")
 	// The snapshot restores the guest wall clock before the fixture CA existed.
-	_, err = machine.ExecuteCommand(fmt.Sprintf("date -u -s @%d", time.Now().Unix()))
+	_, err := machine.ExecuteCommand(fmt.Sprintf("date -u -s @%d", time.Now().Unix()))
 	require.NoError(t, err)
-	for name, path := range map[string]string{"traffic": program, "ca.pem": ca.BundleFile(), "server.pem": server.CertFile, "server.key": server.KeyFile, "client.pem": client.CertFile, "client.key": client.KeyFile} {
+	for name, path := range map[string]string{"ca.pem": ca.BundleFile(), "server.pem": server.CertFile, "server.key": server.KeyFile, "client.pem": client.CertFile, "client.key": client.KeyFile} {
 		data, err := os.ReadFile(path)
 		require.NoError(t, err)
 		require.NoError(t, machine.CreateConfigFile(name, string(data)))
@@ -88,7 +80,7 @@ func l3bTrafficConfig(t *testing.T, machine *framework.TestFramework) string {
   groups:
     - name: observers
       permissions:
-        - "/`+pb.L3BService_ServiceDesc.ServiceName+`/*"
+        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/*"
         - "/modules.unrdup.controlplane.unrduppb.v1.UnrdupService/*"
         - "/controlplane.ynpb.v1.CountersService/ByTags"
   users:
@@ -442,7 +434,7 @@ func testL3B(testFramework *framework.TestFramework) {
     src_port_ranges: [{from: 0, to: 65535}]
     dst_port_ranges: [{from: 0, to: 65535}]
 `))
-		_, err := testFramework.ExecuteCommand("install -m 700 /mnt/config/traffic /run/traffic")
+		_, err := testFramework.ExecuteCommand("install -m 700 /mnt/build/tests/functional/l3b-functional-guest /run/traffic")
 		require.NoError(t, err)
 		inventoryDirectory = bootstrapInventory(t, testFramework, func() {
 			trafficStep(t, testFramework, "create")

@@ -58,7 +58,7 @@ func TestRouteReceiver(t *testing.T) {
 					_ = conn.Close()
 				}
 			}()
-			require.NoError(t, conn.SetDeadline(time.Now().Add(2*time.Second)))
+			require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
 			decoder := json.NewDecoder(io.LimitReader(conn, 4096))
 			decoder.DisallowUnknownFields()
 			var cmd op.RouteCommand
@@ -92,6 +92,7 @@ func TestRouteReceiver(t *testing.T) {
 				require.Equal(t, "renew", cmd.Action)
 				renewals++
 				if renewals == 2 {
+					require.NoError(t, held.SetWriteDeadline(time.Now().Add(2*time.Second)))
 					require.NoError(t, json.NewEncoder(held).Encode(cmd.WithdrawalID))
 					require.NoError(t, held.Close())
 					held = nil
@@ -110,6 +111,7 @@ func TestRouteReceiver(t *testing.T) {
 				if cmd.Owner == 3 && cmd.VIP == delayed.VIP && cmd.Serial == 2 {
 					return // Lose the final reply after committing the withdrawal.
 				}
+				require.NoError(t, conn.SetWriteDeadline(time.Now().Add(2*time.Second)))
 				if err := json.NewEncoder(conn).Encode(cmd.WithdrawalID); err != nil {
 					t.Logf("withdrawal applied, reply lost: %v", err)
 				}
