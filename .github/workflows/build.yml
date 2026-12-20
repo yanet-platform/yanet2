@@ -309,6 +309,8 @@ jobs:
         build/dataplane/yanet-dataplane
         build/controlplane/yanet-controlplane
         build/controlplane/libyanet_pdump_bpf.so.1
+        build/tests/functional/l3b-functional-guest
+        build/tests/functional/l3b-supervisor
         build/operators/route/yanet-route-operator
         build/operators/generic/yanet-generic-operator
         build/operators/pipeline/yanet-pipeline-operator
@@ -347,11 +349,6 @@ jobs:
           mapfile -t targets < <(sed -n 's#^build/##p' <<<"$FUNCTIONAL_BINARIES")
           ninja -C build "${targets[@]}"
 
-      - name: Bundle generated Go sources for the QEMU tests
-        run: |
-          find common controlplane devices modules objects operators -name '*.pb.go' -print0 |
-            tar -czf build/functional-go.tar.gz controlplane/native/layout/layout_amd64.go --null -T -
-
       - name: Check functional test binaries
         run: |
           set -euo pipefail
@@ -369,9 +366,7 @@ jobs:
         with:
           name: yanet2-binaries
           if-no-files-found: error
-          path: |
-            ${{ env.FUNCTIONAL_BINARIES }}
-            build/functional-go.tar.gz
+          path: ${{ env.FUNCTIONAL_BINARIES }}
 
   build-cli:
     runs-on: ubuntu-24.04
@@ -631,10 +626,6 @@ jobs:
         with:
           name: yanet2-cli
           path: target/release
-
-      - name: Restore generated Go sources
-        if: matrix.suite == 'functional'
-        run: tar -xzf build/functional-go.tar.gz
 
       - name: Restore executable bits
         run: chmod +x build/dataplane/yanet-dataplane build/controlplane/yanet-controlplane build/operators/*/yanet-* target/release/yanet-cli*

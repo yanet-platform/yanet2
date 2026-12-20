@@ -1,9 +1,6 @@
 package functional
 
 import (
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -13,28 +10,13 @@ import (
 )
 
 func Test_L3B_V2Module(t *testing.T) {
-	binary := filepath.Join(t.TempDir(), "guest")
-	build := exec.CommandContext(t.Context(), "go", "test", "-c", "-o", binary, "./testdata/l3bv2")
-	build.Env = append(os.Environ(), "CGO_ENABLED=0", "GOARCH=amd64", "GOOS=linux")
-	output, err := build.CombinedOutput()
-	require.NoError(t, err, string(output))
-	data, err := os.ReadFile(binary)
-	require.NoError(t, err)
-	supervisor := filepath.Join(t.TempDir(), "l3b-supervisor")
-	compile := exec.CommandContext(t.Context(), "go", "build", "-o", supervisor, "../../../modules/l3b/cmd/l3b-supervisor")
-	compile.Env = build.Env
-	output, err = compile.CombinedOutput()
-	require.NoError(t, err, string(output))
-	program, err := os.ReadFile(supervisor)
-	require.NoError(t, err)
 	withBootedVM(t, func(machine *framework.TestFramework) {
 		machine.Run("Publish_via_Gateway", func(machine *framework.TestFramework, t *testing.T) {
 			config := l3bControlplaneConfig(t)
 			machine.AdoptRunningConfig(framework.DataplaneConfig(framework.DataplaneOptions{PacketRecircLimit: testPacketRecircLimit}), config)
 			require.NoError(t, machine.RestartYANET())
 			require.NoError(t, machine.WaitForDatapathReady(15*time.Second))
-			require.NoError(t, machine.CreateConfigFile("guest-v2", string(data)))
-			result, err := machine.ExecuteCommandWithTimeout("install -m 700 /mnt/config/guest-v2 /run/guest-v2 && /run/guest-v2 -test.v", time.Minute)
+			result, err := machine.ExecuteCommandWithTimeout("install -m 700 /mnt/build/tests/functional/l3b-functional-guest /run/guest-v2 && /run/guest-v2 -test.v", time.Minute)
 			require.NoError(t, err, result)
 			require.Contains(t, result, "--- PASS: Test_Gateway_ModulePublication")
 			t.Log(result)
@@ -54,8 +36,7 @@ func Test_L3B_V2Module(t *testing.T) {
 			require.NoError(t, err, result)
 			require.Contains(t, result, "--- PASS: Test_Gateway_ModulePublication")
 			t.Log(result)
-			require.NoError(t, machine.CreateConfigFile("supervisor-v2", string(program)))
-			_, err = machine.ExecuteCommand("install -m 700 /mnt/config/supervisor-v2 /run/l3b-supervisor")
+			_, err = machine.ExecuteCommand("install -m 700 /mnt/build/tests/functional/l3b-supervisor /run/l3b-supervisor")
 			require.NoError(t, err)
 			require.NoError(t, machine.StopGuestService("yanet-controlplane"))
 			require.NoError(t, machine.StopGuestService("yanet-dataplane"))
