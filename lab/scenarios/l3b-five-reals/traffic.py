@@ -7,7 +7,7 @@ import socket
 import sys
 import time
 
-from demo import VIPS
+from demo import ALL_VIPS
 
 REQUEST = b"GET / HTTP/1.0\r\nHost: vip\r\n\r\n"
 
@@ -44,7 +44,7 @@ async def measure(host, port, count, concurrency, timeout):
     address = (host, port, 0, 0) if ipv6 else (host, port)
     loop = asyncio.get_running_loop()
     counts = {f"real-{index}": 0 for index in range(1, 6)}
-    listeners = {vip: listener for vip, _, listener in VIPS.values()}
+    listeners = {vip: listener for vip, _, listener in ALL_VIPS.values()}
     endpoints = [listeners[host]] if host in listeners else listeners.values()
     expected = {
         f"{name} ({endpoint}:{18080 + index})\n".encode(): name
@@ -84,12 +84,12 @@ async def measure(host, port, count, concurrency, timeout):
     elapsed = time.monotonic() - start
     if done != count or sum(counts.values()) + errors != done:
         raise RuntimeError("inconsistent completed request count")
-    print(json.dumps(dict(
+    return dict(
         counts=[counts[f"real-{index}"] for index in range(1, 6)],
         total=done,
         errors=errors,
         elapsed=round(elapsed, 2),
-    )))
+    )
 
 
 def main():
@@ -101,7 +101,7 @@ def main():
     timeout = float(sys.argv[5]) if len(sys.argv) > 5 else 5.0
     if not 1 <= port <= 65535 or count <= 0 or concurrency <= 0 or not math.isfinite(timeout) or timeout <= 0:
         raise SystemExit("expected a valid port, positive count and concurrency, and finite positive timeout")
-    asyncio.run(measure(host, port, count, concurrency, timeout))
+    print(json.dumps(asyncio.run(measure(host, port, count, concurrency, timeout))))
 
 
 if __name__ == "__main__":

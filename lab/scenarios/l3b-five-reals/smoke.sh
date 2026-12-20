@@ -50,6 +50,10 @@ for index in {0..4}; do
     change_state "$index"
 done
 
+# Check before the remaining CLI calls consume the session TTL under emulation.
+"$cli/yanet-cli-l3b" v2 vs list-sessions --name "$service" --format json |
+    jq -se '([.[].real] | unique | length == 5) or error("expected sessions for five reals")' >/dev/null
+
 # An empty ring cannot pass the disable check by hashing to another real.
 show_service | jq -e '.enabled == [false, false, false, false, false]' >/dev/null
 before=$(counters | jq -er .ring_empty)
@@ -91,8 +95,6 @@ fi
 printf 'New connection with all reals enabled -> %s\n' "$response"
 
 show_service | jq -e '.enabled == [true, true, true, true, true]' >/dev/null
-"$cli/yanet-cli-l3b" v2 vs list-sessions --name "$service" --format json |
-    jq -se '([.[].real] | unique | length == 5) or error("expected sessions for five reals")' >/dev/null
 counters | jq -e '[to_entries[] | select(.key | startswith("192.0.2.")) | .value] |
     length == 5 and all(.[]; . > 0)' >/dev/null
 printf 'All five reals enabled. Sessions and counters observed for all five.\n'
@@ -153,3 +155,4 @@ check_ipv6() {
 
 check_ipv6 l3b-demo-v6-hash 2001:db8:10::10 2001:db8:20::1 0 2
 check_ipv6 l3b-demo-v6-wrr 2001:db8:10::11 2001:db8:20::2 1 2
+check_ipv6 l3b-demo-v6-wlc 2001:db8:10::12 2001:db8:20::3 2 2
