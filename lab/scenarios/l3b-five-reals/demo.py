@@ -14,6 +14,7 @@ VIPS = {
     'l3b-demo-v6-hash': ('2001:db8:10::10', 'hash', '[2001:db8:20::1]'),
     'l3b-demo-v6-wrr': ('2001:db8:10::11', 'wrr', '[2001:db8:20::2]'),
 }
+ALL_VIPS = {**VIPS, 'l3b-demo-v6-wlc': ('2001:db8:10::12', 'wlc', '[2001:db8:20::3]')}
 REALS = [f'192.0.2.{i}' for i in range(11, 16)]
 
 
@@ -65,7 +66,7 @@ def now():
     return time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000000
 
 
-def health(name):
+def health(name, *, allow_refused=False):
     page = status(name)
     header = dict(assignment_id=encoded(name), activation_id=page['vs_state']['health_activation_id'])
     stream = rpc('OpenHealthStream', **header)
@@ -73,29 +74,37 @@ def health(name):
     checks = []
     for row in page['reals']:
         index = REALS.index(address(row)) + 1
-        endpoint = f'{VIPS[name][2]}:{18080 + index}'
+        endpoint = f'{ALL_VIPS[name][2]}:{18080 + index}'
         started = now()
-        answer = subprocess.check_output(['ip', 'netns', 'exec', 'l3b-reals', 'curl', '--noproxy', '*',
-                                          '-gfsS', '--max-time', '5', f'http://{endpoint}/'], text=True)
-        if answer.strip() != f'real-{index} ({endpoint})':
-            raise ValueError(answer)
+        try:
+            answer = subprocess.check_output(['ip', 'netns', 'exec', 'l3b-reals', 'curl', '--noproxy', '*',
+                                              '-gfsS', '--max-time', '5', f'http://{endpoint}/'],
+                                             text=True, stderr=subprocess.PIPE)
+        except subprocess.CalledProcessError as error:
+            if not allow_refused or error.returncode != 7:
+                raise
+            success = False
+        else:
+            if answer.strip() != f'real-{index} ({endpoint})':
+                raise ValueError(answer)
+            success = True
         checks.append(dict(vs=page['vs'], real=row['real'], checker_id=encoded('http'),
                            probe_id=encoded(f'{started}-{index}'), probe_started_ms=started,
-                           probe_completed_ms=now(), success=True))
+                           probe_completed_ms=now(), success=success))
     rpc('SubmitHealthView', context=header, checks=checks)
 
 
-def publish():
+def publish(vips=VIPS):
     parent = create('service', 'l3b-demo')
     bindings = []
-    for name, (vip, scheduler, _) in VIPS.items():
+    for name, (vip, scheduler, _) in vips.items():
         document = dict(parent=parent, key=dict(vip=vip, protocol='tcp', port=18080),
                         scheduler=scheduler, source_base_ipv4='192.0.2.1', encapsulation='ipip',
                         session_timeouts=dict(tcp=120000, tcp_time_wait=120000),
                         reals=[dict(destination=ip, initial_weight=1) for ip in REALS])
         bindings.append(create('virtual-service', name, document))
     create('module-config', 'l3b-demo', dict(bindings=bindings))
-    for name in VIPS:
+    for name in vips:
         health(name)
 
 
@@ -145,7 +154,7 @@ def snapshot(name):
 if __name__ == '__main__':
     command, *args = sys.argv[1:]
     if command == 'publish':
-        publish()
+        publish(ALL_VIPS if args == ['--wlc'] else VIPS)
     elif command == 'snapshot':
         snapshot(*args)
     elif command == 'health':

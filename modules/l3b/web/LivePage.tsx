@@ -1,0 +1,186 @@
+import { useEffect, useRef, useState } from 'react';
+import { createService } from '@yanet/core/api/client';
+import { useGateways } from '@yanet/core/gateways';
+import './live.scss';
+
+const lab = createService('l3b-lab');
+const modes = {
+    wrr: 'Weighted round robin',
+    hash: 'Flow hash',
+    wlc: 'Weighted least connections',
+};
+type Scheduler = keyof typeof modes;
+interface Command {
+    scheduler: Scheduler;
+    action: 'sample' | 'weight' | 'weighted' | 'equal' | 'reset' | 'enable' | 'drain' | 'fail' | 'check';
+    index?: number;
+    weight?: number;
+}
+interface Batch {
+    vip: string;
+    counts: number[];
+    total: number;
+    elapsed: number;
+    errors: number;
+    freshness?: number;
+    reals: {
+        ip: string;
+        packets: string;
+        weight: number;
+        selector: number | null;
+        admin: boolean;
+        health: boolean | null;
+        enabled: boolean | null;
+    }[];
+}
+
+const LivePage = () => {
+    const { activeGateway } = useGateways();
+    const available = import.meta.env.DEV && import.meta.env.VITE_L3B_LAB && !activeGateway?.baseUrl;
+    const root = useRef<HTMLDivElement>(null);
+    const pending = useRef<Command | null>(null);
+    const [mode, setMode] = useState<Scheduler>('wrr');
+    const [history, setHistory] = useState<Batch[]>([]);
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState('');
+    const [paused, setPaused] = useState(false);
+
+    useEffect(() => {
+        if (!available) return;
+        let scheduler: Scheduler = 'wrr';
+        setMode(scheduler);
+        setBusy(false);
+        setHistory([]);
+        pending.current = null;
+        let stopped = false;
+        let timer: number;
+        const poll = async () => {
+            const command = pending.current;
+            pending.current = null;
+            if (command) scheduler = command.scheduler;
+            try {
+                const batch = await lab.callWithBody<Batch>('Exchange', {
+                    scheduler, action: 'sample', index: 1, weight: 1, ...command,
+                });
+                if (stopped) return;
+                setMode(scheduler);
+                setError('');
+                setHistory(previous => command ? [batch] : [...previous.slice(-19), batch]);
+            } catch (reason) {
+                if (stopped) return;
+                setMode(scheduler);
+                setError(String(reason));
+                setHistory([]);
+            }
+            if (command) setBusy(false);
+            timer = window.setTimeout(poll, pending.current ? 0 : 500);
+        };
+        timer = window.setTimeout(poll, 0);
+        return () => {
+            stopped = true;
+            window.clearTimeout(timer);
+        };
+    }, [available]);
+
+    if (!available) return <p>Open the local gateway in a VITE_L3B_LAB dev session.</p>;
+    const send = (action: Command['action'], index = 1, weight = 1, scheduler = mode) => {
+        pending.current = { scheduler, action, index, weight };
+        setBusy(true);
+    };
+    const batch = history[history.length - 1];
+    const total = history.reduce((n, b) => n + b.total - b.errors, 0);
+    const errors = history.reduce((n, b) => n + b.errors, 0);
+    const colors = ['#68ebc9', '#77b8ff', '#ba9bff', '#ffb46d', '#fb93bb'];
+    const shares = colors.map((_, i) => history.reduce((n, b) => n + b.counts[i], 0) / (total || 1));
+    const rate = batch?.elapsed ? Math.round(batch.total / batch.elapsed) : '—';
+
+    return <div ref={root} className={`l3-live ${paused ? 'is-paused' : ''}`}>
+        <div className="l3-stage">
+            <header>
+                <div><small>YANET₂　 /　 QEMU LAB</small><h1>L3 Balancer</h1></div>
+                <div className="l3-switch">
+                    {(Object.keys(modes) as Scheduler[]).map(key =>
+                        <button key={key} aria-pressed={mode === key} disabled={busy}
+                            onClick={() => send('sample', 1, 1, key)}>{key.toUpperCase()}</button>)}
+                </div>
+                <button onClick={() => setPaused(!paused)}>{paused ? 'Animate' : 'Pause motion'}</button>
+                <button onClick={() => document.fullscreenElement ? document.exitFullscreen() : root.current?.requestFullscreen()}>
+                    Fullscreen
+                </button>
+            </header>
+            <div className="l3-strip">
+                <div><small>LAST BURST</small><b>{rate} <span>req/s</span></b></div>
+                <div><small>HTTP 200</small><b>{total.toLocaleString()}</b></div>
+                <div><small>ERRORS</small><b>{errors}</b></div>
+                <div><small>ELIGIBLE</small><b>{batch ? batch.reals.filter(r => r.enabled).length : '—'} / 5</b></div>
+                <div role="status">{busy ? 'Applying…' : error ? 'Disconnected' : batch ? '● Live' : 'Connecting…'}</div>
+            </div>
+            {error && <p role="alert">{error}</p>}
+            {batch && <fieldset disabled={busy}>
+                <div className="l3-controls">
+                    <strong>{modes[mode]}</strong>
+                    <button onClick={() => send('equal')}>Equal weights</button>
+                    <button onClick={() => send('weighted')}>10 : 5 : 3 : 1 : 1</button>
+                    <button onClick={() => send('check')}>Recheck all</button>
+                    <button onClick={() => send('reset')}>Reset VIP</button>
+                </div>
+                <div className="l3-map">
+                    <small>CLIENT　 /　 TCP + HTTP</small>
+                    <svg className="l3-inlet" viewBox="0 0 12 30" aria-hidden="true">
+                        <path d="M6 0V30" stroke="#68ebc9" strokeWidth="2" opacity=".3"/>
+                        {batch.total > 0 && <path d="M6 0V30" className="l3-flow" stroke="#68ebc9"
+                            pathLength="100" strokeDasharray="9 41" strokeWidth="4"/>}
+                    </svg>
+                    <div className="l3-vip">{mode.toUpperCase()} · [{batch.vip}]:18080
+                        {mode === 'wlc' && <span> · Sample: {['Unknown', 'Fresh', 'Degraded', 'Fallback'][batch.freshness ?? 0]}</span>}
+                    </div>
+                    <svg viewBox="0 0 1000 124" preserveAspectRatio="none" aria-hidden="true">
+                        {shares.map((share, i) => {
+                            const path = `M500 0 C500 72 ${100 + i * 200} 48 ${100 + i * 200} 124`;
+                            return <g key={i} stroke={colors[i]} fill="none">
+                                <path d={path} opacity=".35" strokeWidth={1 + 12 * share}/>
+                                {batch.counts[i] > 0 && <path d={path} className="l3-flow" pathLength="100"
+                                    strokeWidth="3" strokeDasharray={`1 ${100 / Math.ceil(12 * share) - 1}`}/>}
+                            </g>;
+                        })}
+                    </svg>
+                </div>
+                <div className="l3-cards">
+                    {batch.reals.map((real, i) => <section key={real.ip} className={real.enabled ? '' : 'l3-unavailable'} style={{ borderColor: real.enabled ? colors[i] : '#ed7178' }}>
+                        <strong>real-{i + 1}</strong>
+                        <small className={real.enabled ? '' : 'l3-down'}>
+                            {!real.admin ? 'DRAIN' : real.health === false ? 'DOWN' : real.enabled ? 'UP' : 'WAIT'}
+                        </small>
+                        <div>{real.ip}</div>
+                        <b style={{ color: colors[i] }}>{total ? `${(100 * shares[i]).toFixed(1)}%` : '—'}</b>
+                        <svg viewBox="0 0 100 32" preserveAspectRatio="none" aria-label="Share by burst">
+                            {history.map((b, j) => {
+                                const height = 32 * b.counts[i] / (b.total - b.errors || 1);
+                                return <rect key={j} x={5 * (20 - history.length + j)} y={32 - height}
+                                    width="4" height={height} rx="1" fill={colors[i]}/>;
+                            })}
+                        </svg>
+                        <div>{real.packets} forwarded</div>
+                        <div>HTTP {real.health == null ? '?' : real.health ? 'up' : 'down'} · Admin {real.admin ? 'on' : 'off'}</div>
+                        <label>Weight <input type="number" min="1" max="100" required
+                            key={`${mode}-${real.weight}`} defaultValue={real.weight} aria-label={`Weight real-${i + 1}`}
+                            onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur(); }}
+                            onBlur={e => {
+                                const input = e.currentTarget;
+                                if (!input.validity.valid) input.value = String(real.weight);
+                                else if (input.valueAsNumber !== real.weight) send('weight', i + 1, input.valueAsNumber);
+                            }}/> → {real.selector ?? '—'}</label>
+                        <button onClick={() => send(real.admin ? 'drain' : 'enable', i + 1)}>{real.admin ? 'Drain' : 'Enable'}</button>
+                        <button title="Restore rechecks every listener for this VIP" onClick={() => send(real.health === false ? 'check' : 'fail', i + 1)}>
+                            {real.health === false ? 'Restore' : 'Fail probe'}
+                        </button>
+                    </section>)}
+                </div>
+            </fieldset>}
+            <footer>HTTP shares · last {history.length} bursts　 /　 Forwarded packets · dataplane counters　 /　 Weight → selector
+                <br/>Fail probe rejects one direct HTTP check. Recheck all refreshes health for this VIP.</footer>
+        </div>
+    </div>;
+};
+
+export default LivePage;

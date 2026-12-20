@@ -8,6 +8,7 @@ boot:
   controlplane_filter: boot.sh
 files:
   - {source: demo.py, destination: /tmp/yanet/l3b-demo/demo.py}
+  - {source: live.py, destination: /tmp/yanet/l3b-demo/live.py}
   - {source: routes.yaml, destination: /tmp/yanet/l3b-demo/routes.yaml}
   - {source: setup.sh, destination: /tmp/yanet/l3b-demo/setup.sh}
   - {source: real.py, destination: /tmp/yanet/l3b-demo/real.py}
@@ -17,9 +18,9 @@ files:
 steps:
   - name: start-real-servers
     argv: [bash, /tmp/yanet/l3b-demo/setup.sh]
-    timeout: 2m
+    timeout: 4m
   - name: publish-vips
-    argv: [python3, /tmp/yanet/l3b-demo/demo.py, publish]
+    argv: [python3, /tmp/yanet/l3b-demo/demo.py, publish, --wlc]
     timeout: 2m
   - name: configure-routes
     argv: [/tmp/yanet/cli/yanet-cli-route, fib, update, --name, l3b-demo, /tmp/yanet/l3b-demo/routes.yaml]
@@ -37,4 +38,4 @@ steps:
     argv: [/tmp/yanet/cli/yanet-cli-device-plain, update, --name=virtio_user_kni1, --input, 'l3b-return:1', --output, 'dummy:1']
   - name: verify-requests-through-vip
     argv: [bash, /tmp/yanet/l3b-demo/smoke.sh]
-    timeout: 6m
+    timeout: 9m
