@@ -11,17 +11,19 @@
 //!
 //! A module's prepare step makes the tree ready once a generation
 //! ([`Rules::prepare`], [`Decode::prepare`]): it resolves the pages of every
-//! prefix table and follows every edge of the tree once, into a prepared tree
-//! of the same shape ([`RulesRef`], [`DecodeRef`]). The handler looks a
-//! packet's fields up through it, for one packet or a burst of them, with
-//! Rust ports of the C lookups over those layouts, as the LPM's is: no call
-//! into C. The tables of the joints resolve at each lookup. Classes never
-//! leave the tree. Table indices are checked in debug builds.
+//! prefix table and the cells of every value table, and follows every edge of
+//! the tree once, into a prepared tree of the same shape ([`RulesRef`],
+//! [`DecodeRef`]). The handler looks a packet's fields up through it, for one
+//! packet or a burst of them, with Rust ports of the C lookups over those
+//! layouts, as the LPM's is: no call into C. The rule tables resolve at each
+//! lookup. Classes never leave the tree. Table indices are checked in debug
+//! builds.
 //!
 //! A rule is known by its index in the ruleset. The first match is the rule
 //! of the lowest index, so the order of the ruleset is the precedence.
 
 use core::{
+    hint::cold_path,
     mem::{align_of, offset_of, size_of},
     ptr,
 };
@@ -37,6 +39,7 @@ pub use self::tree::{BURST, Decode, DecodeRef, Join, JoinRef, Node, NodeRef, Rul
 use crate::{
     bindings,
     common::lpm::{Lpm, LpmRef},
+    dp::{PrepareCx, Refusal, VSlice},
 };
 
 mod tree;
@@ -82,19 +85,68 @@ struct Line {
     values: RelPtr<u32>,
 }
 
-/// The rows of C's `struct value_table` and `struct rule_table`: a directory
-/// of offset slots, one per row, each to the block of the row's values.
+/// The rows of C's `struct rule_table`: a directory of offset slots, one per
+/// row, each to the block of the row's values.
 #[repr(transparent)]
 struct Rows(RelPtr<RelPtr<u32>>);
 
 /// C's `struct value_table`: a value for each pair of one of its rows and one
-/// of its columns.
+/// of its columns, the cells row after row in one block or in several, which
+/// the dataplane maps into one range.
 #[repr(C)]
 struct Table {
     _memory_context: ContextSlot,
     v_dim: u32,
     h_dim: u32,
-    values: Rows,
+    values: VSlice<u32>,
+}
+
+impl Table {
+    /// The table as the handler's calls read it: its cells at the address
+    /// the dataplane maps them to, and the length of its rows.
+    ///
+    /// A zeroed table resolves to one of no cells. Refuses the generation
+    /// with `EINVAL` for cells whose blocks do not hold them, which the
+    /// dataplane does not map or which are not the table's dimensions'.
+    #[inline]
+    fn resolve<'p>(&'p self, cx: &impl PrepareCx<'p>) -> Result<TableRef<'p>, Refusal> {
+        let cells = self.values.resolve(cx)?;
+        if cells.len() as u64 != u64::from(self.v_dim) * u64::from(self.h_dim) {
+            return Err(Refusal::INVALID);
+        }
+        Ok(TableRef {
+            cells,
+            v_dim: self.v_dim,
+            h_dim: self.h_dim,
+        })
+    }
+}
+
+/// A value table as the handler's calls read it, which [`Table::resolve`]
+/// makes: its cells row after row and its dimensions.
+#[derive(Clone, Copy)]
+struct TableRef<'p> {
+    cells: &'p [u32],
+    v_dim: u32,
+    h_dim: u32,
+}
+
+impl TableRef<'_> {
+    /// The cell of a row and a column, as C's `value_rows_get` reads it.
+    ///
+    /// A cell past the cells, which the control plane never builds, reads
+    /// all ones.
+    #[inline(always)]
+    fn get(&self, row: u32, column: u32) -> u32 {
+        debug_assert!(row < self.v_dim, "index {row} outside a table of {}", self.v_dim);
+        debug_assert!(column < self.h_dim, "index {column} outside a table of {}", self.h_dim);
+        let index = row as usize * self.h_dim as usize + column as usize;
+        let Some(&cell) = self.cells.get(index) else {
+            cold_path();
+            return u32::MAX;
+        };
+        cell
+    }
 }
 
 const _: () = {
@@ -117,14 +169,14 @@ const _: () = {
     assert!(offset_of!(Table, h_dim) == offset_of!(C, h_dim));
     assert!(offset_of!(Table, values) == offset_of!(C, values));
     // The fields leave no padding.
-    assert!(size_of::<Table>() == size_of::<ContextSlot>() + 2 * size_of::<u32>() + size_of::<Rows>());
+    assert!(size_of::<Table>() == size_of::<ContextSlot>() + 2 * size_of::<u32>() + size_of::<VSlice<u32>>());
 };
 
 // The mirrored fields keep the C types, not only their places.
 const _: fn(&bindings::vline) -> (*mut bindings::memory_context, u32, *mut u32) =
     |line| (line.memory_context, line.size, line.values);
-const _: fn(&bindings::value_table) -> (*mut bindings::memory_context, u32, u32, *mut *mut u32) =
-    |table| (table.memory_context, table.v_dim, table.h_dim, table.values);
+const _: fn(&bindings::value_table) -> (*mut bindings::memory_context, u32, u32, &bindings::shm_vmap_desc) =
+    |table| (table.memory_context, table.v_dim, table.h_dim, &table.values);
 
 // TCB: C-built classifier geometry and classes supplied by the sealed tree.
 //
@@ -167,15 +219,6 @@ impl Rows {
     }
 }
 
-impl Table {
-    #[inline(always)]
-    fn get<'g>(&'g self, cx: &impl Resolve<'g>, row: u32, column: u32) -> u32 {
-        debug_assert!(row < self.v_dim, "index {row} outside a table of {}", self.v_dim);
-        debug_assert!(column < self.h_dim, "index {column} outside a table of {}", self.h_dim);
-        self.values.get(cx, row, column)
-    }
-}
-
 /// The classifier of an IPv4 address: the longest-prefix match of the
 /// address, whose value is its class.
 #[repr(C)]
@@ -202,25 +245,26 @@ pub struct Net6Attr {
 }
 
 /// The classifier of an IPv6 address as the handler's calls read it, which
-/// [`Node::prepare`] makes: the tables of both halves resolved.
+/// [`Node::prepare`] makes: the tables of both halves and the cells of the
+/// table of regions resolved.
 pub struct Net6Ref<'p> {
     hi: LpmRef<'p, 8>,
     lo: LpmRef<'p, 8>,
-    comb: &'p Table,
+    comb: TableRef<'p>,
 }
 
-impl<'p> Net6Ref<'p> {
+impl Net6Ref<'_> {
     /// The class of an address: the value of its high half, or for a marked
     /// one the table's value at that row and at the class of the low half.
     #[inline(always)]
-    fn class(&self, cx: &impl Resolve<'p>, addr: &[u8; 16]) -> u32 {
+    fn class(&self, addr: &[u8; 16]) -> u32 {
         let (hi, lo) = halves(addr);
         let value = lpm_value(&self.hi, hi);
         if value & ROW_MARK == 0 {
             return value;
         }
         let column = lpm_value(&self.lo, lo);
-        self.comb.get(cx, value & !ROW_MARK, column)
+        self.comb.get(value & !ROW_MARK, column)
     }
 }
 
@@ -334,10 +378,10 @@ macro_rules! classifiers {
         // SAFETY: a `#[repr(C)]` mirror of the C struct, of its size and
         // alignment, the alignment within the shared-memory bound, whose
         // fields lie at the C offsets and leave no padding (asserted with the
-        // types). Every field is an integer, an offset slot, an LPM or a
-        // mirror of those, so every pattern is valid; once the configuration
-        // is published C rewrites only the memory contexts the LPMs embed,
-        // which are opaque. Dropping is a no-op.
+        // types). Every field is an integer, an offset slot, an LPM, a slice
+        // descriptor or a mirror of those, so every pattern is valid. Once
+        // the configuration is published C rewrites only the memory contexts
+        // the LPMs embed, which are opaque. Dropping is a no-op.
         unsafe impl ShmLayout for $name {}
     )*};
 }
@@ -393,7 +437,7 @@ mod tests {
 
     use yanet_sdk_testing::{BlockArena, View};
 
-    use super::{Line, Net6Ref, ROW_MARK, Rule, Table};
+    use super::{Line, Net6Ref, ROW_MARK, Rule, TableRef};
     use crate::{
         bindings,
         common::lpm::tests::{leaves, table as lpm},
@@ -429,7 +473,8 @@ mod tests {
     }
 
     /// Lays rows of values out behind the slot at an address as C lays out a
-    /// table's: a directory with a slot per row, each to a block of the row.
+    /// rule table's: a directory with a slot per row, each to a block of the
+    /// row.
     pub fn lay_rows(arena: &'static BlockArena, slot: usize, rows: &[&[u32]]) {
         let directory = block(arena, rows.len() * size_of::<isize>());
         for (idx, row) in rows.iter().enumerate() {
@@ -442,30 +487,11 @@ mod tests {
         point(arena, slot, directory);
     }
 
-    /// Lays a table of the rows, all of one length, out at an address as C
-    /// does.
-    pub fn lay_table(arena: &'static BlockArena, table: usize, rows: &[&[u32]]) {
-        put(
-            arena,
-            table + offset_of!(bindings::value_table, v_dim),
-            rows.len() as u32,
-        );
-        put(
-            arena,
-            table + offset_of!(bindings::value_table, h_dim),
-            rows[0].len() as u32,
-        );
-        lay_rows(arena, table + offset_of!(bindings::value_table, values), rows);
-    }
-
     /// verifies that an IPv6 classifier takes the class of an address from
     /// its high half, and for a marked high half from its table, at the row
     /// the mark names and the column of the low half's class.
     #[test]
     fn test_net6_ref_class_takes_a_marked_row_from_the_table() {
-        let arena = BlockArena::new();
-        let comb = block(arena, size_of::<Table>());
-        lay_table(arena, comb, &[&[30, 31, 32], &[40, 41, 42]]);
         // High halves from 0x20 are of the second row, the others of class 7.
         let hi = [leaves(|byte| if byte == 0x20 { ROW_MARK | 1 } else { 7 })];
         // Low halves from 0 are of column 0, from 1 of column 2, the others
@@ -476,16 +502,21 @@ mod tests {
             _ => 1,
         })];
 
-        // SAFETY: the table is laid out as the C struct the lookups read,
-        // and frozen for the test.
-        let (view, comb) = unsafe { (View::new(arena.root()), &*arena.root().ptr::<Table>(comb)) };
-        let attr = Net6Ref { hi: lpm(&hi), lo: lpm(&lo), comb };
+        let attr = Net6Ref {
+            hi: lpm(&hi),
+            lo: lpm(&lo),
+            comb: TableRef {
+                cells: &[30, 31, 32, 40, 41, 42],
+                v_dim: 2,
+                h_dim: 3,
+            },
+        };
         let addr = |hi: u8, lo: u8| {
             let mut addr = [0; 16];
             (addr[0], addr[8]) = (hi, lo);
             addr
         };
-        let classes = [addr(0x21, 1), addr(0x20, 0), addr(0x20, 5), addr(0x20, 1)].map(|addr| attr.class(&view, &addr));
+        let classes = [addr(0x21, 1), addr(0x20, 0), addr(0x20, 5), addr(0x20, 1)].map(|addr| attr.class(&addr));
         assert_eq!([7, 40, 41, 42], classes);
     }
 
@@ -509,17 +540,12 @@ mod tests {
         (view, line)
     }
 
-    /// A frozen rectangular table, two rows of three words each.
-    fn table() -> (View<'static>, &'static Table) {
-        let arena = BlockArena::new();
-        let addr = block(arena, size_of::<Table>());
-        lay_table(arena, addr, &[&[7, 8, 9], &[10, 11, u32::MAX]]);
-        // SAFETY: the initialized table graph is frozen in this leaked arena.
-        let view = unsafe { View::new(arena.root()) };
-        // SAFETY: the aligned block holds the initialized mirrored table.
-        let table = unsafe { &*arena.root().ptr::<Table>(addr) };
-        (view, table)
-    }
+    /// A rectangular table, two rows of three words each.
+    const TABLE: TableRef<'static> = TableRef {
+        cells: &[7, 8, 9, 10, 11, 12],
+        v_dim: 2,
+        h_dim: 3,
+    };
 
     #[test]
     fn test_line_reads_first_and_last_word() {
@@ -529,11 +555,10 @@ mod tests {
     }
 
     #[test]
-    fn test_table_reads_relative_rows_and_last_column() {
-        let (view, table) = table();
-        assert_eq!(7, table.get(&view, 0, 0));
-        assert_eq!(10, table.get(&view, 1, 0));
-        assert_eq!(u32::MAX, table.get(&view, 1, 2));
+    fn test_table_reads_rows_and_last_column() {
+        assert_eq!(7, TABLE.get(0, 0));
+        assert_eq!(10, TABLE.get(1, 0));
+        assert_eq!(12, TABLE.get(1, 2));
     }
 
     #[test]
@@ -561,32 +586,24 @@ mod tests {
     #[cfg(debug_assertions)]
     #[should_panic(expected = "index 2 outside a table of 2")]
     fn test_table_rejects_row_at_height() {
-        let (view, table) = table();
-        table.get(&view, 2, 0);
+        TABLE.get(2, 0);
     }
 
     #[test]
     #[cfg(debug_assertions)]
     #[should_panic(expected = "index 3 outside a table of 3")]
     fn test_table_rejects_column_at_width() {
-        let (view, table) = table();
-        table.get(&view, 1, 3);
+        TABLE.get(1, 3);
     }
 
+    /// verifies that an unmarked class of an IPv6 classifier does not read
+    /// its table, which a classifier that splits no high half leaves zeroed.
     #[test]
-    fn test_net6_unmarked_class_does_not_resolve_absent_combination() {
-        let arena = BlockArena::new();
-        let comb = block(arena, size_of::<Table>());
-        // C may leave stale dimensions after freeing unused combination rows.
-        put(arena, comb + offset_of!(bindings::value_table, v_dim), 3u32);
-        put(arena, comb + offset_of!(bindings::value_table, h_dim), 5u32);
+    fn test_net6_unmarked_class_does_not_read_a_zeroed_table() {
         let (hi, lo) = ([leaves(|_| 7)], [leaves(|_| 0)]);
-        // SAFETY: the high-half classifier covers all keys. Its unmarked
-        // classes never access the absent combination storage.
-        let view = unsafe { View::new(arena.root()) };
-        // SAFETY: the initialized mirrored table is frozen in the arena.
-        let comb = unsafe { &*arena.root().ptr::<Table>(comb) };
+        // A zeroed table resolves to no cells and rows of no length.
+        let comb = TableRef { cells: &[], v_dim: 0, h_dim: 0 };
         let attr = Net6Ref { hi: lpm(&hi), lo: lpm(&lo), comb };
-        assert_eq!(7, attr.class(&view, &[0; 16]));
+        assert_eq!(7, attr.class(&[0; 16]));
     }
 }
