@@ -168,13 +168,12 @@ struct nat64state_value {
 	 * entry holds the deciding packet's value; nothing reads it there.
 	 */
 	uint64_t first_fin : 1;
-	uint64_t _pad0 : 13;
 	/** Whether the TCP session is established: once set, stays set
 	 * until a client SYN starts a new connection on the tuple.
 	 *
 	 * It is to be set when the remote's SYN answers the session (RFC
 	 * 6146 3.5.2.2), and on no other packet. */
-	bool tcp_established;
+	uint64_t tcp_established : 1;
 	/** Whether each end has closed its half of the TCP session, the
 	 * client's and the remote's: one entry holds both halves.
 	 *
@@ -186,8 +185,8 @@ struct nat64state_value {
 	 * after that do not extend it; until then a half-closed session keeps
 	 * the lifetime it had, since the open half may still carry data (RFC
 	 * 6146 3.5.2.2). */
-	bool lan_closed;
-	bool wan_closed;
+	uint64_t lan_closed : 1;
+	uint64_t wan_closed : 1;
 	/** Whether the refresh carries a reset: it parks a session on the
 	 * transitory timeout, a half-closed answered session excepted
 	 *
@@ -199,7 +198,21 @@ struct nat64state_value {
 	 * connection with its own reset state; any other older refresh, or one
 	 * built before a reopening, leaves it.
 	 */
-	bool reset;
+	uint64_t reset : 1;
+	uint64_t _pad0 : 9;
+	/** TCP flags every segment the client sent on the connection carried,
+	 * ORed together
+	 *
+	 * A refresh carries those of its own packet alone, in the byte of the
+	 * direction it came from; a merge takes them as it takes the refresh's
+	 * latches, and a client SYN restarting the session starts them over as
+	 * well. A packet of another protocol carries none. */
+	uint8_t lan_flags;
+	/** TCP flags every segment the remote sent on the connection carried,
+	 * kept as the client's */
+	uint8_t wan_flags;
+	/** Spare: a refresh carries it zero */
+	uint16_t _pad1;
 	/** Pool IPv4 address (network order) of the lan-side allocation */
 	uint32_t ip4;
 	/** Pool port (host order) of the lan-side allocation */
@@ -217,7 +230,8 @@ struct nat64state_value {
 // a cache line never straddles two of them.
 //
 // A field that does not fit goes into the spare bits of the TTL word, as
-// the per-packet flags do.
+// the per-packet flags, the latches and the reset do, or into the spare
+// bytes after the TCP flags.
 _Static_assert(
 	sizeof(struct nat64state_value) == 64,
 	"a session value must stay in one 64-byte block"

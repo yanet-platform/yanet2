@@ -230,7 +230,9 @@ fwmap_key_equal_nat64state_wan(const void *a, const void *b, size_t size) {
 // session left with) is chosen once at flow creation and must survive
 // every later refresh: a refresh carries the mapping it read from the
 // table, but a racing first packet on another worker may have installed
-// a different one — the older copy in the slot wins.
+// a different one — the older copy in the slot wins. The TCP flags of a
+// segment join the byte of its direction as the segment's latches merge,
+// and a client SYN restarting a session starts both bytes over.
 
 // In-layer update for a nat64state session entry.
 //
@@ -340,6 +342,15 @@ fwmap_update_value_nat64state(
 				(!restarts && old.lan_closed);
 		d->wan_closed = (!syn && d->wan_closed) ||
 				(!restarts && old.wan_closed);
+		// The flags follow the latches: the refresh's own join the
+		// entry's, a client SYN's excepted.
+		//
+		// The SYN brings none in the client's byte. A restart keeps the
+		// SYN's alone, as the copy of the refresh above holds them.
+		if (!restarts) {
+			d->lan_flags = old.lan_flags | (syn ? 0 : d->lan_flags);
+			d->wan_flags = old.wan_flags | d->wan_flags;
+		}
 		if (restarts) {
 			uint64_t prev =
 				s->found_over ? s->created_at : old.created_at;
@@ -369,7 +380,7 @@ fwmap_update_value_nat64state(
 		return;
 	}
 	// A refresh of another connection leaves the connection stored alone;
-	// any other older refresh merges its latches only.
+	// any other older refresh merges its latches and flags only.
 	//
 	// A packet sent before cannot end what a later one began: such an older
 	// refresh undoes no reset and no reopening. Its latches still count,
@@ -384,10 +395,19 @@ fwmap_update_value_nat64state(
 			(!d->reopening && d->lan_closed) || old.lan_closed;
 		d->wan_closed =
 			(!d->reopening && d->wan_closed) || old.wan_closed;
+		// Its flags are none of the connection either, an older
+		// segment's counting as its latches do.
+		d->lan_flags =
+			old.lan_flags | (d->reopening ? 0 : d->lan_flags);
+		d->wan_flags = old.wan_flags | d->wan_flags;
 	} else {
 		d->tcp_established = old.tcp_established;
 		d->lan_closed = old.lan_closed;
 		d->wan_closed = old.wan_closed;
+		// A refresh of another connection brings no flags, as no
+		// latches.
+		d->lan_flags = old.lan_flags;
+		d->wan_flags = old.wan_flags;
 	}
 	d->reset = old.reset;
 	d->reopening = old.reopening;
@@ -454,9 +474,9 @@ fwmap_promote_value_nat64state(
 	// finding no entry, merges as in an update: its newest packet merges
 	// the latches, and a client SYN restarts a session the client closed
 	// or a reset parked — late too where it found it over. Any other older
-	// refresh adds its latches alone, none of a client SYN's own; one built
-	// before a restart leaves the stale layer's connection, time, and TTL
-	// alone, the SYN that made it aside when not older.
+	// refresh adds its latches and flags alone, none of a client SYN's own;
+	// one built before a restart leaves the stale layer's connection, time,
+	// and TTL alone, the SYN that made it aside when not older.
 	d->created_at = old_v->created_at;
 	bool same = new_v->created_at >= old_v->created_at;
 	bool older = new_v->updated_at < old_v->updated_at;
@@ -490,6 +510,16 @@ fwmap_promote_value_nat64state(
 				(!restarts && old_v->lan_closed);
 		d->wan_closed = (!syn && new_v->wan_closed) ||
 				(!restarts && old_v->wan_closed);
+		// The flags follow the latches as in an update: the refresh's
+		// own join the stale layer's, a client SYN's excepted.
+		//
+		// A restart keeps the SYN's alone, as the copy of the refresh
+		// above holds them.
+		if (!restarts) {
+			d->lan_flags =
+				old_v->lan_flags | (syn ? 0 : d->lan_flags);
+			d->wan_flags = old_v->wan_flags | d->wan_flags;
+		}
 		if (restarts) {
 			uint64_t prev = new_v->found_over ? new_v->created_at
 							  : old_v->created_at;
@@ -528,10 +558,18 @@ fwmap_promote_value_nat64state(
 				old_v->lan_closed;
 		d->wan_closed = (!new_v->reopening && new_v->wan_closed) ||
 				old_v->wan_closed;
+		// Its flags are none of the connection either, as in an update.
+		d->lan_flags =
+			old_v->lan_flags | (d->reopening ? 0 : d->lan_flags);
+		d->wan_flags = old_v->wan_flags | d->wan_flags;
 	} else {
 		d->tcp_established = old_v->tcp_established;
 		d->lan_closed = old_v->lan_closed;
 		d->wan_closed = old_v->wan_closed;
+		// A refresh of another connection brings no flags, as in an
+		// update.
+		d->lan_flags = old_v->lan_flags;
+		d->wan_flags = old_v->wan_flags;
 	}
 	d->reset = old_v->reset;
 	d->reopening = old_v->reopening;
