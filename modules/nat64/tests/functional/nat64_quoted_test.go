@@ -1097,22 +1097,25 @@ func Test_NAT64_TranslatesAWholeDatagramBehindAFragmentHeader(t *testing.T) {
 	}
 }
 
-// Test_NAT64_TranslatesAnIPv4MiddleFragment verifies that an IPv4 fragment
-// other than the first is translated under a Fragment Header keeping its
-// offset, identification and payload, its transport header never being read.
-func Test_NAT64_TranslatesAnIPv4MiddleFragment(t *testing.T) {
+// Test_NAT64_TranslatesFinalFragments verifies that the final bytes of a
+// datagram keep their offset, identification and contents in either family.
+func Test_NAT64_TranslatesFinalFragments(t *testing.T) {
 	harness, _ := setupNAT64EmbeddedHarness(t)
-	payload := gopacket.Payload(bytes.Repeat([]byte{0x42}, 8))
-	header := ipv4(layers.IPProtocolUDP, nat64EmbeddedOuterIPv4, quoteHost4)
-	header.Id, header.FragOffset = fragmentIdentification, 185
-	fragment := ethernetFrame(t, layers.EthernetTypeIPv4, serialize(t, header, payload))
-
-	requireTranslated(t, harness, fragment,
-		datagram6(t, layers.IPProtocolUDP, quoteOuter6, quoteHost6,
-			&layers.IPv6Fragment{NextHeader: layers.IPProtocolUDP, FragmentOffset: 185, Identification: fragmentIdentification},
-			payload,
-		),
-	)
+	fragment4 := func(source, destination [4]byte, payload gopacket.Payload) []byte {
+		header := ipv4(layers.IPProtocolUDP, source, destination)
+		header.Id, header.FragOffset = fragmentIdentification, 185
+		return ethernetFrame(t, layers.EthernetTypeIPv4, serialize(t, header, payload))
+	}
+	fragment6 := &layers.IPv6Fragment{NextHeader: layers.IPProtocolUDP, FragmentOffset: 185, Identification: fragmentIdentification}
+	for size := 1; size <= 8; size++ {
+		payload := gopacket.Payload("abcdefgh")[:size]
+		requireTranslated(t, harness,
+			fragment4(nat64EmbeddedOuterIPv4, quoteHost4, payload),
+			datagram6(t, layers.IPProtocolUDP, quoteOuter6, quoteHost6, fragment6, payload))
+		requireTranslated(t, harness,
+			datagram6(t, layers.IPProtocolUDP, quoteHost6, quoteOuter6, fragment6, payload),
+			fragment4(quoteHost4, nat64EmbeddedOuterIPv4, payload))
+	}
 }
 
 // Test_NAT64_DropsTheOptionsOfAnIPv4Packet verifies that the options of an

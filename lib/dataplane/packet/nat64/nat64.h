@@ -157,14 +157,13 @@ nat64_translate_v6_to_v4(
  * translates the transport header (including embedded packets inside ICMP
  * errors) and recalculates checksums.
  *
- * The source IPv6 address of the translation is @p ip6 and the destination
- * is the IPv4-mapped @p prefix form of the IPv4 destination: how they are
- * chosen is the caller's policy.
+ * The translated source address is @p prefix followed by the IPv4 source
+ * address. The translated destination address is @p ip6.
  *
  * @param ctx Translation context
  * @param packet Packet with parsed network/transport header offsets
- * @param prefix 12-byte IPv6 prefix for the IPv4-mapped destination
- * @param ip6 IPv6 source address (16 bytes)
+ * @param prefix 12-byte IPv6 prefix for the translated source
+ * @param ip6 IPv6 destination address (16 bytes)
  *
  * @return 0 on success, -1 on translation failure (packet must be dropped)
  */
