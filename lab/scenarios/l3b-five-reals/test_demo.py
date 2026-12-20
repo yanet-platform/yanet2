@@ -16,6 +16,7 @@ from unittest.mock import patch
 import demo
 import live
 import traffic
+import web
 
 
 HERE = Path(__file__).resolve().parent
@@ -35,6 +36,30 @@ class Live(unittest.TestCase):
             self.assertEqual(rpc.call_count, 1)
             demo.health(live.SERVICE, allow_refused=True)
             self.assertIs(rpc.call_args.kwargs['checks'][0]['success'], False)
+
+    def test_web_probe_preserves_other_failures(self):
+        rows = [dict(ip=ip, health_eligible=True) for ip in reversed(demo.REALS)]
+        blocked = set()
+
+        def fence(action, listener, index):
+            ip = demo.REALS[index - 1]
+            if action == '-I':
+                blocked.add(ip)
+            else:
+                blocked.remove(ip)
+
+        def health(service, *, allow_refused):
+            for row in rows:
+                row['health_eligible'] = row['ip'] not in blocked
+
+        first, third = demo.REALS[0], demo.REALS[2]
+        with patch.object(demo, 'status', return_value=dict(reals=rows)), \
+                patch.object(demo, 'address', side_effect=lambda row: row['ip']), \
+                patch.object(live, 'fence', side_effect=fence), patch.object(demo, 'health', side_effect=health):
+            for index, fail, expected in [(1, True, {first}), (3, True, {first, third}), (1, False, {third})]:
+                web.probe(live.SERVICE, live.LISTENER, index, fail)
+                self.assertFalse(blocked)
+                self.assertEqual({row['ip'] for row in rows if not row['health_eligible']}, expected)
 
     def test_interrupt_during_failure_restores_listener_admin_and_weights(self):
         initial = [dict(configured_weight=i, admin_enabled=False) for i in range(1, 6)]

@@ -12,7 +12,7 @@ const modes = {
 type Scheduler = keyof typeof modes;
 interface Command {
     scheduler: Scheduler;
-    action: 'sample' | 'weight' | 'weighted' | 'equal' | 'reset' | 'enable' | 'drain' | 'fail' | 'check';
+    action: 'sample' | 'weight' | 'weighted' | 'equal' | 'reset' | 'enable' | 'drain' | 'fail' | 'restore' | 'check';
     index?: number;
     weight?: number;
 }
@@ -171,14 +171,14 @@ const LivePage = () => {
                                 else if (input.valueAsNumber !== real.weight) send('weight', i + 1, input.valueAsNumber);
                             }}/> → {real.selector ?? '—'}</label>
                         <button onClick={() => send(real.admin ? 'drain' : 'enable', i + 1)}>{real.admin ? 'Drain' : 'Enable'}</button>
-                        <button title="Restore rechecks every listener for this VIP" onClick={() => send(real.health === false ? 'check' : 'fail', i + 1)}>
+                        <button onClick={() => send(real.health === false ? 'restore' : 'fail', i + 1)}>
                             {real.health === false ? 'Restore' : 'Fail probe'}
                         </button>
                     </section>)}
                 </div>
             </fieldset>}
             <footer>HTTP shares · last {history.length} bursts　 /　 Forwarded packets · dataplane counters　 /　 Weight → selector
-                <br/>Fail probe rejects one direct HTTP check. Recheck all refreshes health for this VIP.</footer>
+                <br/>Fail probe and Restore affect one real. Recheck all clears simulated failures for this VIP.</footer>
         </div>
     </div>;
 };

@@ -169,9 +169,9 @@ dataplane counters. Changing a setting starts a new window. WLC uses active
 sessions, so short requests may leave its selector weights unchanged.
 
 Change a weight with Enter or blur. **Drain** disables a real for new flows.
-**Fail probe** temporarily rejects a listener during the HTTP check, then
-removes the rule. The failed observation stays until the next health check.
-**Restore** and **Recheck all** probe all five reals on the selected VIP.
+**Fail probe** and **Restore** change one real at a time. Each check temporarily
+blocks the listeners marked down on this VIP and then removes the rules.
+**Recheck all** probes all five listeners without blocking any of them.
 **Pause motion** stops animation only. Closing the page stops new bursts
 but keeps the settings. Use **Reset VIP** on each changed VIP to restore
 equal weights, enable all reals and refresh health.
