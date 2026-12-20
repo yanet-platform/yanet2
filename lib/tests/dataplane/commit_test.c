@@ -1048,9 +1048,9 @@ test_vmap_descriptor_joins_new_entity(void) {
 // Verifies that an actual extent mapping error refuses the generation.
 //
 // Sealing the backing file against new writable mappings after attachment
-// lets the reservation succeed and makes the first extent mapping fail with
-// EPERM. The refusal names the module, leaves no mount behind and records
-// no commit.
+// lets the reservation succeed and makes the mapping of the two extents,
+// adjacent pages that form one run, fail with EPERM. The refusal names the
+// module, leaves no mount behind and records no commit.
 static int
 test_vmap_mmap_failure_refuses_with_errno(void) {
 	struct dataplane_test_fixture fixture;
@@ -1081,7 +1081,7 @@ test_vmap_mmap_failure_refuses_with_errno(void) {
 		(struct shm_vmap_extent *)(backing + page);
 	SET_OFFSET_OF(&extents[0].block, backing + 4 * page);
 	extents[0].bytes = page;
-	SET_OFFSET_OF(&extents[1].block, backing + 2 * page);
+	SET_OFFSET_OF(&extents[1].block, backing + 5 * page);
 	extents[1].bytes = page;
 
 	struct shm_vmap_desc *desc =
@@ -1131,6 +1131,9 @@ test_vmap_mmap_failure_refuses_with_errno(void) {
 	TEST_ASSERT_SUCCESS(dp_vmap_stats(cfg, &stats), "stats failed");
 	TEST_ASSERT_EQUAL(stats.active_entities, 0, "no mount may stay");
 	TEST_ASSERT_EQUAL(stats.mount_count, 0, "no mount may be counted");
+	TEST_ASSERT_EQUAL(
+		stats.mmap_calls, 0, "a refused mount must count no calls"
+	);
 
 	dp_vmap_detach_storage(cfg);
 	munmap(backing, backing_size);

@@ -29,13 +29,17 @@ _Static_assert(
 // Shared-memory descriptor for a virtually contiguous buffer over zero, one, or
 // several discontiguous backing blocks.
 //
-// Both pointer fields store self-relative shared-memory offsets. An empty
-// descriptor keeps no extents. A single-extent one stays unlinked from its
-// owning entity and resolves to linear shared memory without remapping. A
-// multi-extent one links into its owning entity, and the dataplane reads it
-// through a virtual alias mounted at other addresses than its extents.
-// Elements therefore hold no relative pointers, raw pointers or owned handles.
-// Such data belongs in a single-block slice, whose one block keeps it valid.
+// Both pointer fields store self-relative offsets. An empty descriptor keeps
+// no extents. A single-extent one stays unlinked from its owning entity and
+// resolves to linear shared memory. A multi-extent one links into the entity,
+// and the dataplane reads it through a view mounted away from its extents.
+// A self-relative pointer resolves only in a view that keeps its distance to
+// its target. Every contiguous view lays a descriptor's extents back to back
+// in list order, which keeps the distances within the descriptor, and linear
+// memory keeps them only inside one block. Elements therefore hold no
+// pointers or owned handles, except a self-relative pointer into the same
+// descriptor written through a contiguous view. Other such data belongs in a
+// single-block slice, whose one block keeps it valid.
 struct shm_vmap_desc {
 	struct shm_vmap_desc *next;
 	struct shm_vmap_extent *extents;

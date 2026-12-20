@@ -24,6 +24,10 @@ const (
 	vmapProbePluginDir = "lib/dataplane_ut/tests/vmap_plugin"
 	vmapProbeType      = "vmap_probe"
 	vmapProbeXORMask   = 0x5A
+	// vmapProbeWorkers matches VMAP_PROBE_WORKERS in vmap_probe.h.
+	vmapProbeWorkers = 2
+	// vmapProbeObjectSize is the size vmap_probe.h asserts for its object.
+	vmapProbeObjectSize = 1296
 )
 
 // vmapProbeStats mirrors C struct dp_vmap_stats (80 bytes).
@@ -53,9 +57,10 @@ type vmapProbeObject struct {
 	WriteBack      uint64
 	Refusal        syscall.Errno
 	RefusingWorker uint64
+	FollowPointer  uint64
 	PrepareCnt     uint64
 
-	PrimaryVbase         uint64
+	PrimaryVbase         [vmapProbeWorkers]uint64
 	SecondaryVbase       uint64
 	SingleVbase          uint64
 	SingleExpectedLinear uint64
@@ -64,6 +69,7 @@ type vmapProbeObject struct {
 	SecondaryMismatches  uint64
 	SingleMismatches     uint64
 	WroteBack            uint64
+	PointedValue         uint64
 	StatsAtPrepare       vmapProbeStats
 }
 
@@ -77,7 +83,7 @@ func vmapProbeByte(seed, elemIdx, byteIdx uint64) byte {
 func newVmapDataplane(t *testing.T) (*nativetest.Dataplane, *agent.Agent) {
 	t.Helper()
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
-		Workers:     2,
+		Workers:     vmapProbeWorkers,
 		Modules:     []string{"blackhole"},
 		ObjectTypes: []string{vmapProbeType},
 		PluginDir:   vmapProbePluginDir,
@@ -91,6 +97,7 @@ func newVmapDataplane(t *testing.T) (*nativetest.Dataplane, *agent.Agent) {
 // agent's shared memory.
 func newVmapProbeObject(t *testing.T, owner *agent.Agent, name string) *vmapProbeObject {
 	t.Helper()
+	require.EqualValues(t, vmapProbeObjectSize, unsafe.Sizeof(vmapProbeObject{}), "the mirror must match the C probe")
 	object := shmalloc.AllocNode[vmapProbeObject](&owner.Agent.MemoryContext, 0)
 	require.NotNil(t, object)
 	*object = vmapProbeObject{}
@@ -174,11 +181,31 @@ func readLinearVSlice(field *shm.VSlice[byte]) []byte {
 	return out
 }
 
+// extentRuns counts the runs of a descriptor's extents that follow each other
+// in shared memory, and so in the backing file the storage maps whole.
+func extentRuns(field *shm.VSlice[byte]) uint64 {
+	extents := unsafe.Slice(field.Extents.Get(), field.ExtentCount)
+	var runs uint64
+	var end uintptr
+	for idx := range extents {
+		start := uintptr(unsafe.Pointer(extents[idx].Block.Get()))
+		if idx == 0 || start != end {
+			runs++
+		}
+		end = start + uintptr(extents[idx].Bytes)
+	}
+	return runs
+}
+
 // Test_Vmap_ObjectRoundTrip verifies that an object's multi-extent slices of
 // 152-byte elements straddling extent boundaries pack tightly in one
-// dataplane reservation, read identically across boundaries and write back
-// visibly to linear shared memory, while its single-extent and empty slices
-// resolve to linear memory and NULL without any mapping.
+// dataplane reservation that every worker shares, read identically across
+// boundaries and write back visibly to linear shared memory, while its
+// single-extent and empty slices resolve to linear memory and NULL without
+// any mapping.
+//
+// The fresh pool leaves some extents adjacent in the backing file, and each
+// such run maps with one call.
 func Test_Vmap_ObjectRoundTrip(t *testing.T) {
 	dataplane, owner := newVmapDataplane(t)
 	instance := dataplane.Instance()
@@ -214,15 +241,18 @@ func Test_Vmap_ObjectRoundTrip(t *testing.T) {
 	require.Zero(t, obj.SecondaryMismatches)
 	require.Zero(t, obj.SingleMismatches)
 	require.EqualValues(t, 1, obj.WroteBack)
+	require.NotZero(t, obj.PrimaryVbase[0])
+	require.Equal(t, obj.PrimaryVbase[0], obj.PrimaryVbase[1], "every worker resolves the one mount")
 
 	// Both multi-extent descriptors share one reservation with no guard gap.
-	packedAdjacent := obj.SecondaryVbase+obj.Secondary.TotalBytes == obj.PrimaryVbase ||
-		obj.PrimaryVbase+obj.Primary.TotalBytes == obj.SecondaryVbase
+	primaryVbase := obj.PrimaryVbase[0]
+	packedAdjacent := obj.SecondaryVbase+obj.Secondary.TotalBytes == primaryVbase ||
+		primaryVbase+obj.Primary.TotalBytes == obj.SecondaryVbase
 	require.True(
 		t,
 		packedAdjacent,
 		"descriptors must pack tightly in one reservation (primary=%#x+%d, secondary=%#x+%d)",
-		obj.PrimaryVbase,
+		primaryVbase,
 		obj.Primary.TotalBytes,
 		obj.SecondaryVbase,
 		obj.Secondary.TotalBytes,
@@ -238,8 +268,10 @@ func Test_Vmap_ObjectRoundTrip(t *testing.T) {
 		}
 	}
 
-	// One reservation plus one mapping per extent: the single and empty
-	// slices map nothing.
+	// One reservation plus one mapping per run of extents adjacent in the
+	// backing file: the single and empty slices map nothing.
+	runs := extentRuns(&obj.Primary) + extentRuns(&obj.Secondary)
+	require.Less(t, runs, entity.VmapExtentCount, "the fresh pool leaves adjacent extents")
 	stats := obj.StatsAtPrepare
 	require.EqualValues(t, 1, stats.ActiveEntities)
 	require.Zero(t, stats.RetiredEntities)
@@ -247,8 +279,65 @@ func Test_Vmap_ObjectRoundTrip(t *testing.T) {
 	require.Equal(t, entity.VmapExtentCount, stats.ActiveExtents)
 	require.Equal(t, obj.Primary.TotalBytes+obj.Secondary.TotalBytes, stats.ActiveBytes)
 	require.EqualValues(t, 1, stats.MountCount)
-	require.Equal(t, 1+entity.VmapExtentCount, stats.MmapCalls)
+	require.Equal(t, 1+runs, stats.MmapCalls)
 	require.Zero(t, stats.MunmapCalls)
+}
+
+// Test_Vmap_CrossBlockPointerResolves verifies that a self-relative pointer
+// written through a scoped view, from the first extent of a slice to a cell
+// in its last one, leads the dataplane's view of the slice to the cell.
+//
+// The slice takes three free pages kept apart by allocated ones, so no
+// extent follows another in the backing file and the pointer's distance
+// holds only in a contiguous view. The dataplane then maps each extent with
+// its own call.
+func Test_Vmap_CrossBlockPointerResolves(t *testing.T) {
+	dataplane, owner := newVmapDataplane(t)
+	instance := dataplane.Instance()
+	require.EqualValues(t, 4096, instance.Dp.VmapPageSize)
+	object := newVmapProbeObject(t, owner, "pointer-obj")
+	object.ElemSize = 1
+	object.FollowPointer = 1
+	entity := &object.Header.Entity
+
+	// Three pages split into page extents when the pool keeps no larger
+	// block. Every other page of six stays allocated as a gap, and one small
+	// block is left for the extent table.
+	allocator := &owner.Agent.BlockAllocator
+	pages := make([]unsafe.Pointer, 6)
+	for idx := range pages {
+		pages[idx] = shmalloc.Alloc(allocator, 4096)
+		require.NotNil(t, pages[idx])
+	}
+	restore := nativetest.LeaveOnly(t, allocator, 64)
+	for idx := len(pages) - 2; idx >= 0; idx -= 2 {
+		shmalloc.Free(allocator, pages[idx], 4096)
+	}
+	err := sdk.BuildZeroedVSlice(&entity.MemoryContext, entity, &object.Primary, 3*4096)
+	restore()
+	for idx := 1; idx < len(pages); idx += 2 {
+		shmalloc.Free(allocator, pages[idx], 4096)
+	}
+	require.NoError(t, err)
+	extents := unsafe.Slice(object.Primary.Extents.Get(), object.Primary.ExtentCount)
+	require.Len(t, extents, 3)
+	require.EqualValues(t, len(extents), extentRuns(&object.Primary), "no two extents adjacent")
+
+	const value = uint64(0x0123456789abcdef)
+	cell := object.Primary.ElemLen - extents[2].Bytes/2
+	view, err := sdk.MapVSlice(instance, &object.Primary)
+	require.NoError(t, err)
+	bytes := view.Slice()
+	target := (*uint64)(unsafe.Pointer(&bytes[cell]))
+	*target = value
+	(*shm.Ptr[uint64])(unsafe.Pointer(&bytes[0])).Set(target)
+	require.NoError(t, view.Close())
+
+	require.NoError(t, cpconfig.UpdateObjects(instance, []*layout.CpObject{&object.Header}, cpconfig.WithDelivery(dataplane.Deliver)))
+	publishProbeLink(t, dataplane, owner, "probe-mod", "pointer-obj")
+
+	require.Equal(t, value, object.PointedValue)
+	require.Equal(t, 1+entity.VmapExtentCount, object.StatsAtPrepare.MmapCalls, "each extent maps with its own call")
 }
 
 // Test_Vmap_ReloadRetirementAndAddressReuse verifies that a reload retaining
@@ -277,7 +366,7 @@ func Test_Vmap_ReloadRetirementAndAddressReuse(t *testing.T) {
 	require.EqualValues(t, 1, statsG1.ActiveEntities)
 	require.EqualValues(t, 2, statsG1.ActiveDescriptors)
 	require.EqualValues(t, 1, statsG1.MountCount)
-	require.Equal(t, 1+obj1.Header.Entity.VmapExtentCount, statsG1.MmapCalls)
+	require.Equal(t, 1+extentRuns(&obj1.Primary)+extentRuns(&obj1.Secondary), statsG1.MmapCalls)
 	require.Zero(t, statsG1.MunmapCalls)
 	require.Zero(t, obj1.PrimaryMismatches)
 	require.Zero(t, obj1.SecondaryMismatches)
@@ -330,7 +419,7 @@ func Test_Vmap_ReloadRetirementAndAddressReuse(t *testing.T) {
 func newVmapChainFixture(t *testing.T) (*publishedFixture, *vmapProbeObject) {
 	t.Helper()
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
-		Workers:     2,
+		Workers:     vmapProbeWorkers,
 		Devices:     []string{"port0"},
 		Modules:     []string{"blackhole"},
 		DeviceTypes: []string{"plain"},

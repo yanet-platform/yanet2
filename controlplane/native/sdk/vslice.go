@@ -3,6 +3,7 @@
 package sdk
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"slices"
@@ -166,6 +167,9 @@ func fillVSlice[T any](
 //
 // Each extent takes the largest block that fits the rest of the request,
 // falling back to smaller blocks down to one page when larger ones run out.
+// The extents are listed in address order, so blocks that follow one another
+// in shared memory map with one call. Any order of the fresh zeroed blocks
+// makes a valid view, since every extent spans whole pages.
 func buildSplitVSlice[T any](
 	ctx *layout.MemoryContext,
 	entity *layout.CpEntity,
@@ -217,6 +221,9 @@ func buildSplitVSlice[T any](
 		blocks = append(blocks, extentBlock{block, size})
 		remaining -= size
 	}
+	slices.SortFunc(blocks, func(a, b extentBlock) int {
+		return cmp.Compare(uintptr(a.Pointer), uintptr(b.Pointer))
+	})
 	if err := fillVSlice(ctx, field, blocks, needBytes, elemLen); err != nil {
 		return err
 	}
@@ -347,7 +354,10 @@ func FreeVSlice[T any](ctx *layout.MemoryContext, entity *layout.CpEntity, field
 // descriptors return a direct view over linear shared memory whose close is a
 // no-op. Multi-extent descriptors create a temporary shared mapping through
 // the dataplane instance's backing storage file, which closing the view
-// releases. Elements follow the payload rule of the virtual slice descriptor.
+// releases. Elements follow the payload rule of the virtual slice
+// descriptor. A self-relative pointer written through the view into the same
+// slice resolves in the dataplane's view too. One into any other memory is
+// not guaranteed to.
 //
 // A descriptor or instance that cannot describe the slice refuses with
 // ErrInvalidArgument. A failed mapping returns the system call error. Neither

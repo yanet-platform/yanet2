@@ -221,6 +221,23 @@ func Test_BuildZeroedVSlice_EmptyAndSingleExtent(t *testing.T) {
 	require.Equal(t, freeBefore, shmalloc.FreeSize(fixture.allocator))
 }
 
+// requireExtents checks that a descriptor lists extents of the wanted sizes,
+// in any order of sizes, by ascending address.
+func requireExtents(t *testing.T, field *shm.VSlice[byte], want []uint64) {
+	t.Helper()
+	extents := unsafe.Slice(field.Extents.Get(), field.ExtentCount)
+	require.Len(t, extents, len(want))
+	sizes := make([]uint64, len(extents))
+	for idx := range extents {
+		sizes[idx] = extents[idx].Bytes
+		if idx > 0 {
+			previous := uintptr(unsafe.Pointer(extents[idx-1].Block.Get()))
+			require.Less(t, previous, uintptr(unsafe.Pointer(extents[idx].Block.Get())), "extent %d", idx)
+		}
+	}
+	require.ElementsMatch(t, want, sizes)
+}
+
 // Test_BuildZeroedVSlice_SplitPolicy verifies that a request takes one
 // unlinked block when splitting cannot save a page or the dataplane maps no
 // multi-extent slices, and splits into linked power-of-two extents of whole
@@ -250,10 +267,9 @@ func Test_BuildZeroedVSlice_SplitPolicy(t *testing.T) {
 			require.Equal(t, freeBefore-tc.wantCharge, shmalloc.FreeSize(fixture.allocator))
 			require.EqualValues(t, len(tc.wantExtents), field.ExtentCount)
 			require.Equal(t, tc.rawBytes, field.ElemLen)
-			extents := unsafe.Slice(field.Extents.Get(), field.ExtentCount)
+			requireExtents(t, field, tc.wantExtents)
 			var total uint64
-			for idx, want := range tc.wantExtents {
-				require.Equal(t, want, extents[idx].Bytes, "extent %d", idx)
+			for _, want := range tc.wantExtents {
 				total += want
 			}
 			require.Equal(t, total, field.TotalBytes)
@@ -440,11 +456,7 @@ func Test_BuildZeroedVSlice_FragmentedPool(t *testing.T) {
 			freeBefore := shmalloc.FreeSize(fixture.allocator)
 
 			require.NoError(t, sdk.BuildZeroedVSlice(fixture.context, fixture.entity, field, tc.rawBytes))
-			extents := unsafe.Slice(field.Extents.Get(), field.ExtentCount)
-			require.Len(t, extents, len(tc.wantExtents))
-			for idx, want := range tc.wantExtents {
-				require.Equal(t, want, extents[idx].Bytes, "extent %d", idx)
-			}
+			requireExtents(t, field, tc.wantExtents)
 			require.EqualValues(t, len(tc.wantExtents), fixture.entity.VmapExtentCount)
 			require.NoError(t, sdk.FreeVSlice(fixture.context, fixture.entity, field))
 			require.Equal(t, freeBefore, shmalloc.FreeSize(fixture.allocator))

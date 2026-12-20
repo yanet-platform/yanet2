@@ -259,63 +259,68 @@ func Test_Storage_ProducersKeepPlacement(t *testing.T) {
 // Test_Instance_MapExtents_StitchesOutOfOrderPages verifies that attaching
 // keeps the backing file descriptor open, so an instance stitches
 // discontiguous page-aligned extents into one view that writes through to
-// them.
+// them, in list order whether or not neighbours share one mapping.
 func Test_Instance_MapExtents_StitchesOutOfOrderPages(t *testing.T) {
 	const pageSize = 4096
-	const totalSize = 6 * pageSize
+	const totalSize = 8 * pageSize
+	cases := []struct {
+		name  string
+		pages []int
+	}{
+		{"pages apart", []int{4, 2}},
+		{"a run then a page apart", []int{2, 3, 5}},
+		{"adjacent pages listed backwards", []int{3, 2}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "yanet-vmap")
+			file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+			require.NoError(t, err)
+			require.NoError(t, file.Truncate(totalSize))
+			raw, err := unix.Mmap(int(file.Fd()), 0, totalSize, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				require.NoError(t, unix.Munmap(raw))
+				require.NoError(t, file.Close())
+			})
 
-	path := filepath.Join(t.TempDir(), "yanet-vmap")
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
-	require.NoError(t, err)
-	require.NoError(t, file.Truncate(totalSize))
-	raw, err := unix.Mmap(int(file.Fd()), 0, totalSize, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		require.NoError(t, unix.Munmap(raw))
-		require.NoError(t, file.Close())
-	})
+			dp := (*layout.DpConfig)(unsafe.Pointer(&raw[0]))
+			cp := (*layout.CpConfig)(unsafe.Pointer(&raw[pageSize]))
+			dp.InstanceCount = 1
+			dp.StorageSize = totalSize
+			dp.CpConfig.Set(cp)
+			dp.VmapPageSize = pageSize
+			dp.ReadyMagic = layout.DpConfigReadyMagic
 
-	dp := (*layout.DpConfig)(unsafe.Pointer(&raw[0]))
-	cp := (*layout.CpConfig)(unsafe.Pointer(&raw[pageSize]))
-	dp.InstanceCount = 1
-	dp.StorageSize = totalSize
-	dp.CpConfig.Set(cp)
-	dp.VmapPageSize = pageSize
-	dp.ReadyMagic = layout.DpConfigReadyMagic
+			// Mark the first and last byte of every data page with its index.
+			for page := 2; page < 7; page++ {
+				raw[page*pageSize] = byte(0x10 * page)
+				raw[page*pageSize+pageSize-1] = byte(0x10*page + 1)
+			}
 
-	// Seed pages 4 and 2 with distinct patterns.
-	raw[4*pageSize] = 0x11
-	raw[4*pageSize+pageSize-1] = 0x22
-	raw[2*pageSize] = 0x33
-	raw[2*pageSize+pageSize-1] = 0x44
+			storage, err := zone.Attach(path)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, storage.Close()) })
 
-	storage, err := zone.Attach(path)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, storage.Close()) })
-
-	instance := storage.Instances[0]
-	extents := (*[2]layout.ShmVmapExtent)(unsafe.Pointer(&raw[3*pageSize]))
-	extents[0].Block.Set(&raw[4*pageSize])
-	extents[0].Bytes = pageSize
-	extents[1].Block.Set(&raw[2*pageSize])
-	extents[1].Bytes = pageSize
-
-	// Translate extent pointers inside the attached instance's own mapping.
-	instanceMemory := unsafe.Slice((*byte)(unsafe.Pointer(instance.Dp)), totalSize)
-	instExtents := (*[2]layout.ShmVmapExtent)(unsafe.Pointer(&instanceMemory[3*pageSize]))
-	region, err := instance.MapExtents(instExtents[:])
-	require.NoError(t, err)
-	bytes := region.Bytes()
-	require.Len(t, bytes, 2*pageSize)
-	require.Equal(t, byte(0x11), bytes[0])
-	require.Equal(t, byte(0x22), bytes[pageSize-1])
-	require.Equal(t, byte(0x33), bytes[pageSize])
-	require.Equal(t, byte(0x44), bytes[2*pageSize-1])
-
-	bytes[pageSize-1] = 0xAA
-	bytes[pageSize] = 0xBB
-	require.Equal(t, byte(0xAA), raw[4*pageSize+pageSize-1])
-	require.Equal(t, byte(0xBB), raw[2*pageSize])
-
-	require.NoError(t, region.Close())
+			// Point the extents inside the attached instance's own mapping.
+			instance := storage.Instances[0]
+			memory := unsafe.Slice((*byte)(unsafe.Pointer(instance.Dp)), totalSize)
+			extents := unsafe.Slice((*layout.ShmVmapExtent)(unsafe.Pointer(&memory[7*pageSize])), len(tc.pages))
+			for idx, page := range tc.pages {
+				extents[idx].Block.Set(&memory[page*pageSize])
+				extents[idx].Bytes = pageSize
+			}
+			region, err := instance.MapExtents(extents)
+			require.NoError(t, err)
+			bytes := region.Bytes()
+			require.Len(t, bytes, len(tc.pages)*pageSize)
+			for idx, page := range tc.pages {
+				require.Equal(t, byte(0x10*page), bytes[idx*pageSize], "extent %d", idx)
+				require.Equal(t, byte(0x10*page+1), bytes[idx*pageSize+pageSize-1], "extent %d", idx)
+				bytes[idx*pageSize+7] = byte(0xA0 + idx)
+				require.Equal(t, byte(0xA0+idx), raw[page*pageSize+7], "extent %d", idx)
+			}
+			require.NoError(t, region.Close())
+		})
+	}
 }

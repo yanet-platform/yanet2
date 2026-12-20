@@ -191,11 +191,20 @@ func (m *Storage) Close() error {
 	return err
 }
 
+// extentRun is a run of extents that follow each other in the backing file,
+// which one mapping covers.
+type extentRun struct {
+	FileOffset int64
+	Bytes      uint64
+}
+
 // MapExtents stitches discontiguous page-aligned shared-memory extents from
 // the instance's backing file into one temporary contiguous virtual mapping.
 //
-// The caller must close the returned region before discarding it. Failures
-// return the underlying system call error without leaking virtual memory areas.
+// Extents that follow each other in the backing file share one mapping. The
+// caller must close the returned region before discarding it. Failures
+// return the underlying system call error without leaking virtual memory
+// areas.
 func (m *Instance) MapExtents(extents []layout.ShmVmapExtent) (*MappedRegion, error) {
 	if len(extents) == 0 {
 		return nil, syscall.EINVAL
@@ -211,7 +220,7 @@ func (m *Instance) MapExtents(extents []layout.ShmVmapExtent) (*MappedRegion, er
 
 	base := uintptr(unsafe.Pointer(&m.memory[0]))
 	var totalBytes uint64
-	var reserveOffset int64
+	runs := make([]extentRun, 0, len(extents))
 	for idx := range extents {
 		block := unsafe.Pointer(extents[idx].Block.Get())
 		size := extents[idx].Bytes
@@ -229,10 +238,12 @@ func (m *Instance) MapExtents(extents []layout.ShmVmapExtent) (*MappedRegion, er
 		if size > math.MaxUint64-totalBytes {
 			return nil, syscall.EINVAL
 		}
-		if idx == 0 {
-			reserveOffset = int64(fileOffset)
-		}
 		totalBytes += size
+		if last := len(runs) - 1; last >= 0 && uint64(runs[last].FileOffset)+runs[last].Bytes == fileOffset {
+			runs[last].Bytes += size
+			continue
+		}
+		runs = append(runs, extentRun{FileOffset: int64(fileOffset), Bytes: size})
 	}
 	if totalBytes > uint64(math.MaxInt) {
 		return nil, syscall.EINVAL
@@ -244,7 +255,7 @@ func (m *Instance) MapExtents(extents []layout.ShmVmapExtent) (*MappedRegion, er
 	fd := int(m.file.Fd())
 	reserve, err := unix.MmapPtr(
 		fd,
-		reserveOffset,
+		runs[0].FileOffset,
 		nil,
 		uintptr(totalBytes),
 		unix.PROT_NONE,
@@ -257,15 +268,12 @@ func (m *Instance) MapExtents(extents []layout.ShmVmapExtent) (*MappedRegion, er
 
 	mapped := unsafe.Slice((*byte)(reserve), totalBytes)
 	var cursor uintptr
-	for idx := range extents {
-		block := unsafe.Pointer(extents[idx].Block.Get())
-		size := uintptr(extents[idx].Bytes)
-		fileOffset := int64(m.fileOffset + uint64(uintptr(block)-base))
+	for _, run := range runs {
 		_, err := unix.MmapPtr(
 			fd,
-			fileOffset,
+			run.FileOffset,
 			unsafe.Add(reserve, cursor),
-			size,
+			uintptr(run.Bytes),
 			unix.PROT_READ|unix.PROT_WRITE,
 			unix.MAP_SHARED|unix.MAP_FIXED|unix.MAP_POPULATE,
 		)
@@ -274,7 +282,7 @@ func (m *Instance) MapExtents(extents []layout.ShmVmapExtent) (*MappedRegion, er
 			runtime.KeepAlive(m.file)
 			return nil, err
 		}
-		cursor += size
+		cursor += uintptr(run.Bytes)
 	}
 	_ = unix.Madvise(mapped, unix.MADV_DONTDUMP)
 	runtime.KeepAlive(m.file)

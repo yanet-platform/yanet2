@@ -1,11 +1,14 @@
 // Dataplane fixture plugin exercising dp_vmap across the plugin boundary.
 //
 // Exports an object type named vmap_probe so nativetest can verify
-// multi-extent mounting, straddling reads and writes, tight packing, reload
+// multi-extent mounting, straddling reads and writes, tight packing, one
+// mount shared by all workers, self-relative pointers within a slice, reload
 // cache hits, batched retirement, and recycled-address remounts.
 
+#include <errno.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "common/memory_address.h"
 #include "common/strutils.h"
@@ -51,6 +54,24 @@ vmap_probe_xor_buffer(uint8_t *bytes, uint64_t total_bytes) {
 	}
 }
 
+// Reads the value that the self-relative pointer starting a view leads to.
+//
+// Returns 0, or -ERANGE without reading when the pointer leaves the view.
+static int
+vmap_probe_follow_pointer(uint8_t *view, uint64_t view_bytes, uint64_t *value) {
+	if (view == NULL || view_bytes < sizeof(*value)) {
+		return -ERANGE;
+	}
+	uint64_t **slot = (uint64_t **)view;
+	const uintptr_t start = (uintptr_t)view;
+	const uintptr_t target = (uintptr_t)ADDR_OF(slot);
+	if (target < start || target - start > view_bytes - sizeof(*value)) {
+		return -ERANGE;
+	}
+	memcpy(value, (const void *)target, sizeof(*value));
+	return 0;
+}
+
 static int
 vmap_probe_object_commit_ectx(
 	struct object_ectx *object_ectx, struct cp_object *cp_object
@@ -94,11 +115,14 @@ vmap_probe_object_commit_ectx(
 	    object_ectx->worker_idx == obj->refusing_worker) {
 		return -(int)obj->refusal;
 	}
+	if (object_ectx->worker_idx < VMAP_PROBE_WORKERS) {
+		obj->primary_vbase[object_ectx->worker_idx] =
+			(uintptr_t)primary;
+	}
 	if (object_ectx->worker_idx != 0) {
 		return 0;
 	}
 
-	obj->primary_vbase = (uintptr_t)primary;
 	obj->secondary_vbase = (uintptr_t)secondary;
 	obj->single_vbase = (uintptr_t)single;
 	obj->empty_was_null = (empty_desc == NULL) ? 1 : 0;
@@ -109,6 +133,17 @@ vmap_probe_object_commit_ectx(
 			(uintptr_t)ADDR_OF(&extents[0].block);
 	} else {
 		obj->single_expected_linear = 0;
+	}
+
+	if (obj->follow_pointer != 0) {
+		rc = vmap_probe_follow_pointer(
+			(uint8_t *)primary,
+			obj->primary.elem_len * obj->elem_size,
+			&obj->pointed_value
+		);
+		if (rc != 0) {
+			return rc;
+		}
 	}
 
 	if (obj->wrote_back == 0) {

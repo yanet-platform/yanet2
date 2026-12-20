@@ -339,6 +339,30 @@ dp_vmap_measure(
 	return 0;
 }
 
+// Returns how many extents, from the first, follow one another in the
+// backing file, storing the bytes of that run.
+//
+// A run takes one mapping and so one memory area, as huge page backing
+// never merges adjacent mappings.
+static uint64_t
+dp_vmap_run(
+	const struct dp_vmap_zone *zone,
+	const struct shm_vmap_extent *extents,
+	uint64_t extent_count,
+	size_t *run_bytes
+) {
+	const uint64_t start = dp_vmap_file_offset(zone, &extents[0]);
+	size_t bytes = extents[0].bytes;
+	uint64_t idx = 1;
+	while (idx < extent_count &&
+	       dp_vmap_file_offset(zone, &extents[idx]) == start + bytes) {
+		bytes += extents[idx].bytes;
+		++idx;
+	}
+	*run_bytes = bytes;
+	return idx;
+}
+
 // Mounts an entity's multi-extent descriptors into one fresh reservation
 // packed tightly at the backing page size.
 //
@@ -380,21 +404,30 @@ dp_vmap_mount(
 	}
 	const uintptr_t vbase = (uintptr_t)reserve;
 
-	// Map each extent over its slice of the reservation in list order.
+	// Map each run of a descriptor's extents over its slice of the
+	// reservation in list order.
 	uintptr_t cursor = vbase;
 	uint64_t desc_idx = 0;
+	uint64_t mmap_calls = 1;
 	for (const struct shm_vmap_desc *desc = ADDR_OF(&info->entity->vmaps);
 	     desc != NULL;
 	     desc = ADDR_OF(&desc->next), ++desc_idx) {
 		entry->bindings[desc_idx].desc = desc;
 		entry->bindings[desc_idx].vbase = (void *)cursor;
 		const struct shm_vmap_extent *extents = ADDR_OF(&desc->extents);
-		for (uint64_t idx = 0; idx < desc->extent_count; ++idx) {
+		for (uint64_t idx = 0; idx < desc->extent_count;) {
+			size_t run_bytes = 0;
 			off_t offset =
 				(off_t)dp_vmap_file_offset(zone, &extents[idx]);
+			idx += dp_vmap_run(
+				zone,
+				&extents[idx],
+				desc->extent_count - idx,
+				&run_bytes
+			);
 			void *mapped =
 				mmap((void *)cursor,
-				     extents[idx].bytes,
+				     run_bytes,
 				     PROT_READ | PROT_WRITE,
 				     MAP_SHARED | MAP_FIXED | MAP_POPULATE,
 				     zone->storage_fd,
@@ -405,7 +438,8 @@ dp_vmap_mount(
 				free(entry);
 				return dp_vmap_refuse(pass, info, err);
 			}
-			cursor += extents[idx].bytes;
+			cursor += run_bytes;
+			mmap_calls += 1;
 		}
 	}
 	// Keeps this second view of the extents out of core dumps. A failure
@@ -427,7 +461,7 @@ dp_vmap_mount(
 	zone->stats.active_extents += extent_count;
 	zone->stats.active_bytes += bytes;
 	zone->stats.mount_count += 1;
-	zone->stats.mmap_calls += 1 + extent_count;
+	zone->stats.mmap_calls += mmap_calls;
 	return 0;
 }
 

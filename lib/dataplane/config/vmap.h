@@ -13,7 +13,9 @@ struct dp_config;
 //
 // Active counts reflect currently live mounted entities. Mount, hit, mmap,
 // munmap, and reap counts increase monotonically over the lifetime of the
-// attached storage mapping.
+// attached storage mapping. A completed mount counts one mapping call for
+// its reservation and one for each run of a descriptor's extents that follow
+// each other in the backing file. A refused mount counts none.
 struct dp_vmap_stats {
 	uint64_t active_entities;
 	uint64_t retired_entities;

@@ -9,6 +9,8 @@
 
 #define VMAP_PROBE_NAME "vmap_probe"
 #define VMAP_PROBE_XOR_MASK UINT8_C(0x5A)
+// Workers whose primary base the probe records, as many as the tests start.
+#define VMAP_PROBE_WORKERS 2
 
 // Deterministic test byte for one element index and inner byte offset.
 //
@@ -47,9 +49,12 @@ struct vmap_probe_object {
 	// A nonzero errno the commit hook refuses with on the refusing worker.
 	uint64_t refusal;
 	uint64_t refusing_worker;
+	// Nonzero to follow the self-relative pointer that starts the primary
+	// view and record the value it leads to.
+	uint64_t follow_pointer;
 
 	uint64_t prepare_calls;
-	uint64_t primary_vbase;
+	uint64_t primary_vbase[VMAP_PROBE_WORKERS];
 	uint64_t secondary_vbase;
 	uint64_t single_vbase;
 	uint64_t single_expected_linear;
@@ -58,6 +63,7 @@ struct vmap_probe_object {
 	uint64_t secondary_mismatches;
 	uint64_t single_mismatches;
 	uint64_t wrote_back;
+	uint64_t pointed_value;
 	struct dp_vmap_stats stats_at_prepare;
 };
 
@@ -67,4 +73,9 @@ _Static_assert(
 );
 _Static_assert(
 	sizeof(struct dp_vmap_stats) == 80, "struct dp_vmap_stats size mismatch"
+);
+// The control-plane tests mirror this layout and check the same size.
+_Static_assert(
+	sizeof(struct vmap_probe_object) == 1296,
+	"struct vmap_probe_object size mismatch"
 );
