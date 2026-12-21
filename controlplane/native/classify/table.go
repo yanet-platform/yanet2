@@ -55,19 +55,16 @@ func freeVline(line *layout.Vline) {
 	line.MemoryContext.Set(nil)
 }
 
-// valueSlice views the cell descriptor of a table as the virtual slice of
+// cellSlice views a cell descriptor of a table as the virtual slice of
 // cells it holds.
-func valueSlice(table *layout.ValueTable) *shm.VSlice[uint32] {
-	return (*shm.VSlice[uint32])(unsafe.Pointer(&table.Values))
+func cellSlice(desc *layout.ShmVmapDesc) *shm.VSlice[uint32] {
+	return (*shm.VSlice[uint32])(unsafe.Pointer(desc))
 }
 
 // initValueTable allocates a table of vDim rows of hDim values in a child
 // memory context of the entity's named name: its cells one virtual slice
-// of the entity, row after row. It returns the rows for the caller to
-// write every value of, then to pass to commitValueTable. A row inside
-// one extent is that extent's cells, written in place. A row that crosses
-// into the next extent is a row on the Go heap, which the commit copies
-// in, so the heap holds at most one row per extent bound.
+// of the entity, row after row. It returns the rows of sliceRows for the
+// caller to write every value of, then to pass to commitSliceRows.
 //
 // An entity without an agent keeps the slice in one block. A failure frees
 // what the call allocated.
@@ -82,13 +79,22 @@ func initValueTable(table *layout.ValueTable, entity *layout.CpEntity, name stri
 	table.VDim = vDim
 	table.HDim = hDim
 
-	cells := uint64(vDim) * uint64(hDim)
-	if err := sdk.BuildZeroedVSlice(context, entity, valueSlice(table), cells); err != nil {
+	slice := cellSlice(&table.Values)
+	if err := sdk.BuildZeroedVSlice(context, entity, slice, uint64(vDim)*uint64(hDim)); err != nil {
 		freeValueTable(table, entity)
 		return nil, fmt.Errorf("value table %q of %d by %d: %w", name, vDim, hDim, err)
 	}
+	return sliceRows(slice, vDim, hDim), nil
+}
+
+// sliceRows returns the vDim rows of hDim cells a slice holds, in order,
+// for the caller to write every value of, then to pass to commitSliceRows.
+// A row inside one extent is that extent's cells, written in place. A row
+// that crosses into the next extent is a row on the Go heap, which the
+// commit copies in, so the heap holds at most one row per extent bound.
+func sliceRows(slice *shm.VSlice[uint32], vDim, hDim uint32) [][]uint32 {
 	rows := make([][]uint32, vDim)
-	cursor := cellCursor{Extents: tableExtents(table)}
+	cursor := cellCursor{Extents: sliceExtents(slice)}
 	for row := range rows {
 		run := cursor.Next(int(hDim))
 		if len(run) == int(hDim) {
@@ -100,13 +106,13 @@ func initValueTable(table *layout.ValueTable, entity *layout.CpEntity, name stri
 		}
 		rows[row] = make([]uint32, hDim)
 	}
-	return rows, nil
+	return rows
 }
 
-// commitValueTable copies the rows initValueTable staged on the Go heap
-// into the cells of the table, across every extent bound each crosses.
-func commitValueTable(table *layout.ValueTable, rows [][]uint32) {
-	cursor := cellCursor{Extents: tableExtents(table)}
+// commitSliceRows copies the rows sliceRows staged on the Go heap into the
+// cells of the slice, across every extent bound each crosses.
+func commitSliceRows(slice *shm.VSlice[uint32], rows [][]uint32) {
+	cursor := cellCursor{Extents: sliceExtents(slice)}
 	for _, row := range rows {
 		for len(row) > 0 {
 			run := cursor.Next(len(row))
@@ -118,7 +124,7 @@ func commitValueTable(table *layout.ValueTable, rows [][]uint32) {
 	}
 }
 
-// cellCursor walks the cells of a table's extents in order.
+// cellCursor walks the cells of a slice's extents in order.
 type cellCursor struct {
 	// Extents holds the cells of the extents after the current one.
 	Extents [][]uint32
@@ -142,16 +148,15 @@ func (m *cellCursor) Next(count int) []uint32 {
 	return run
 }
 
-// tableExtents returns the cells of each extent of a table, in order, the
-// last one cut at the table's cells.
-func tableExtents(table *layout.ValueTable) [][]uint32 {
-	slice := valueSlice(table)
+// sliceExtents returns the cells of each extent of a slice, in order, the
+// last one cut at the slice's cells.
+func sliceExtents(slice *shm.VSlice[uint32]) [][]uint32 {
 	if slice.ExtentCount == 0 {
 		return nil
 	}
 	extents := unsafe.Slice(slice.Extents.Get(), slice.ExtentCount)
 	out := make([][]uint32, len(extents))
-	rest := uint64(table.VDim) * uint64(table.HDim)
+	rest := slice.ElemLen
 	for idx := range extents {
 		count := min(extents[idx].Bytes/uint64(unsafe.Sizeof(uint32(0))), rest)
 		out[idx] = unsafe.Slice((*uint32)(unsafe.Pointer(extents[idx].Block.Get())), count)
@@ -163,19 +168,26 @@ func tableExtents(table *layout.ValueTable) [][]uint32 {
 // freeValueTable releases a table's cells and its memory context, and
 // unlinks a slice of several extents from the entity that owns the table.
 // It is safe on a zeroed table.
+func freeValueTable(table *layout.ValueTable, entity *layout.CpEntity) {
+	freeTable(&table.MemoryContext, cellSlice(&table.Values), entity, "value table")
+}
+
+// freeTable releases the cells of a table and then its memory context in
+// the slot, and unlinks a slice of several extents from the entity that
+// owns the table. It is safe on the nil context of a zeroed table.
 //
 // A slice of several extents must be freed with the entity that links it,
 // or the free panics with the refusal, as a misuse of the allocator does.
-func freeValueTable(table *layout.ValueTable, entity *layout.CpEntity) {
-	context := table.MemoryContext.Get()
+func freeTable(slot *shm.Ptr[layout.MemoryContext], cells *shm.VSlice[uint32], entity *layout.CpEntity, kind string) {
+	context := slot.Get()
 	if context == nil {
 		return
 	}
-	if err := sdk.FreeVSlice(context, entity, valueSlice(table)); err != nil {
-		panic(fmt.Errorf("classify: free a value table: %w", err))
+	if err := sdk.FreeVSlice(context, entity, cells); err != nil {
+		panic(fmt.Errorf("classify: free a %s: %w", kind, err))
 	}
 	parent := context.Parent.Get()
 	shmalloc.ContextFini(context)
 	shmalloc.FreeNode(parent, context, 0)
-	table.MemoryContext.Set(nil)
+	slot.Set(nil)
 }

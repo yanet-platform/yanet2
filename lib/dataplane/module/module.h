@@ -112,7 +112,12 @@
 // value_rows_resolve and keeps in its prepared state.
 // 73: context-owned item references, paired release hooks and instance
 // acknowledgement.
-#define YANET_MODULE_ABI_VERSION 73
+// 74: struct rule_table keeps its class_count * h_dim cells row after row in
+// a struct shm_vmap_desc, where it kept an array of row pointers to one
+// block per row, and grew from 56 to 80 bytes. Every rule lookup reads the
+// table's struct rule_rows, which the module resolves at commit through
+// rule_rows_resolve and keeps in its prepared state.
+#define YANET_MODULE_ABI_VERSION 74
 
 // Symbol name a module .so exports carrying its compiled-against
 // YANET_MODULE_ABI_VERSION, as a uint32_t global.

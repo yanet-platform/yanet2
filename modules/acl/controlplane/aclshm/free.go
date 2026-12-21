@@ -50,19 +50,19 @@ func destroy(config *layout.AclModuleConfig) {
 
 	classify.FreeJoin(&config.FilterIp4.RootJoint, entity)
 	classify.FreeJoin(&config.FilterIp4.PlainProtoJoint, entity)
-	classify.FreeRuleTable(&config.FilterIp4Tcp.RootJoint)
-	classify.FreeRuleTable(&config.FilterIp4Tcp.VacJoint)
-	classify.FreeRuleTable(&config.FilterIp4Udp.RootJoint)
+	classify.FreeRuleTable(&config.FilterIp4Tcp.RootJoint, entity)
+	classify.FreeRuleTable(&config.FilterIp4Tcp.VacJoint, entity)
+	classify.FreeRuleTable(&config.FilterIp4Udp.RootJoint, entity)
 	classify.FreeDecode(&config.FilterIp4Udp.VacRuleMap)
-	classify.FreeRuleTable(&config.FilterIp4Icmp.RootJoint)
+	classify.FreeRuleTable(&config.FilterIp4Icmp.RootJoint, entity)
 
 	classify.FreeJoin(&config.FilterIp6.RootJoint, entity)
 	classify.FreeJoin(&config.FilterIp6.PlainProtoJoint, entity)
-	classify.FreeRuleTable(&config.FilterIp6Tcp.RootJoint)
-	classify.FreeRuleTable(&config.FilterIp6Tcp.VacJoint)
-	classify.FreeRuleTable(&config.FilterIp6Udp.RootJoint)
+	classify.FreeRuleTable(&config.FilterIp6Tcp.RootJoint, entity)
+	classify.FreeRuleTable(&config.FilterIp6Tcp.VacJoint, entity)
+	classify.FreeRuleTable(&config.FilterIp6Udp.RootJoint, entity)
 	classify.FreeDecode(&config.FilterIp6Udp.VacRuleMap)
-	classify.FreeRuleTable(&config.FilterIp6Icmp.RootJoint)
+	classify.FreeRuleTable(&config.FilterIp6Icmp.RootJoint, entity)
 
 	classify.FreeDevice(&config.ClassifierL2.DevAttr)
 

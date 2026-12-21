@@ -58,21 +58,32 @@ func Test_Join_MatchesReference(t *testing.T) {
 	}
 }
 
-// Test_Join_SplitTableMatchesReference verifies that a join whose cells
-// split into extents, with rows crossing their bounds, equals the join
-// built cell by cell.
-//
-// Each of 300 rules takes a point of its own on a line, so the join of
-// the line with itself holds 301 by 301 cells, 89 pages of 4 KiB. They
-// split into extents of 64, 16, 8 and 1 pages, and the rows of 1204
-// bytes divide no page, so a row crosses every bound.
-func Test_Join_SplitTableMatchesReference(t *testing.T) {
-	rules := make([]classify.LineRule, 300)
+// pointLineRules is the count of rules of pointLine.
+const pointLineRules = 300
+
+// pointLine compiles a line of 0x200 points whose rules each take a point
+// of their own, so it has a class for each of their points and one for the
+// points no rule takes.
+func pointLine(t *testing.T) *classify.Line {
+	t.Helper()
+	rules := make([]classify.LineRule, pointLineRules)
 	for idx := range rules {
 		rules[idx] = classify.LineRule{Ranges: []classify.LineRange{{From: uint32(idx), To: uint32(idx)}}}
 	}
 	line, err := classify.CompileLine(rules, 0x200)
 	require.NoError(t, err)
+	return line
+}
+
+// Test_Join_SplitTableMatchesReference verifies that a join whose cells
+// split into extents, with rows crossing their bounds, equals the join
+// built cell by cell.
+//
+// The join of the line of pointLine with itself holds 301 by 301 cells,
+// 89 pages of 4 KiB. They split into extents of 64, 16, 8 and 1 pages,
+// and the rows of 1204 bytes divide no page, so a row crosses every bound.
+func Test_Join_SplitTableMatchesReference(t *testing.T) {
+	line := pointLine(t)
 	memory := layOut(make([]byte, memorySize))
 	memory.SplitAt(4096)
 

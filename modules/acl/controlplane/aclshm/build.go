@@ -823,7 +823,7 @@ func buildPaths(module *layout.CpModule, set *ruleset, core *classify.Stage, tab
 	}
 
 	*tables.UDPCount = set.UDP.Count
-	if err := core.JoinRules(ports, set.UDP.Members, tables.UDPRoot, context, name("udp_root_joint")); err != nil {
+	if err := core.JoinRules(ports, set.UDP.Members, tables.UDPRoot, &module.Entity, name("udp_root_joint")); err != nil {
 		return err
 	}
 
@@ -839,7 +839,7 @@ func buildPaths(module *layout.CpModule, set *ruleset, core *classify.Stage, tab
 		return err
 	}
 	*tables.TCPCount = set.TCP.Count
-	if err := core.JoinRules(tcpMid, set.TCP.Members, tables.TCPRoot, context, name("tcp_root_joint")); err != nil {
+	if err := core.JoinRules(tcpMid, set.TCP.Members, tables.TCPRoot, &module.Entity, name("tcp_root_joint")); err != nil {
 		return err
 	}
 
@@ -851,12 +851,12 @@ func buildPaths(module *layout.CpModule, set *ruleset, core *classify.Stage, tab
 		return err
 	}
 	*tables.ICMPCount = set.ICMP.Count
-	if err := core.JoinRules(types.Stage(), set.ICMP.Members, tables.ICMPRoot, context, name("icmp_root_joint")); err != nil {
+	if err := core.JoinRules(types.Stage(), set.ICMP.Members, tables.ICMPRoot, &module.Entity, name("icmp_root_joint")); err != nil {
 		return err
 	}
 
 	if set.TCPVacuous.Count > 0 {
-		if err := core.JoinRules(flags.Stage(), set.TCPVacuous.Members, tables.TCPVac, context, name("tcp_vac_joint")); err != nil {
+		if err := core.JoinRules(flags.Stage(), set.TCPVacuous.Members, tables.TCPVac, &module.Entity, name("tcp_vac_joint")); err != nil {
 			return err
 		}
 	}

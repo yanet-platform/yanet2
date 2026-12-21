@@ -18,7 +18,8 @@ use core::{
 use yanet_shm::{rel::ShmBox, resolve::Resolve, shm::ShmLayout};
 
 use super::{
-    Joint, LineAttr, Net4Attr, Net4Ref, Net6Attr, Net6Ref, PortAttr, Rule, RuleMap, RuleTable, TableRef, lpm_value,
+    Joint, LineAttr, Net4Attr, Net4Ref, Net6Attr, Net6Ref, PortAttr, Rule, RuleMap, RuleTable, RuleTableRef, TableRef,
+    lpm_value,
 };
 use crate::dp::{PrepareCx, Refusal};
 
@@ -247,17 +248,18 @@ where
 {
     /// The tree as the handler's calls read it, made once a generation by
     /// the context's prepare step: every node of it prepared, the pages of
-    /// its prefix tables and the cells of its value tables resolved.
+    /// its prefix tables and the cells of its value tables and of its rule
+    /// table resolved.
     ///
-    /// Refuses the generation with `EINVAL` for a prefix or value table whose
-    /// blocks do not hold it or which the dataplane does not map.
+    /// Refuses the generation with `EINVAL` for a prefix, value or rule table
+    /// whose blocks do not hold it or which the dataplane does not map.
     #[inline]
     pub fn prepare<'p>(
         &'p self,
         cx: &impl PrepareCx<'p>,
     ) -> Result<RulesRef<'p, L::Prepared<'p>, R::Prepared<'p>>, Refusal> {
         Ok(RulesRef {
-            table: &self.table,
+            table: self.table.resolve(cx)?,
             left: self.left.resolve(cx).prepare(cx)?,
             right: self.right.resolve(cx).prepare(cx)?,
         })
@@ -265,10 +267,10 @@ where
 }
 
 /// The first rule each pair of classes of two classifiers matches, as the
-/// handler's calls read it: the rule table and its prepared inputs, which
-/// [`Rules::prepare`] makes.
+/// handler's calls read it: the rule table resolved and its prepared inputs,
+/// which [`Rules::prepare`] makes.
 pub struct RulesRef<'p, L, R> {
-    table: &'p RuleTable,
+    table: RuleTableRef<'p>,
     left: L,
     right: R,
 }
@@ -361,28 +363,6 @@ where
                 write(item, self.pair(cx, first, second));
             }
         }
-    }
-}
-
-impl RuleTable {
-    #[inline(always)]
-    fn rule<'g>(&'g self, cx: &impl Resolve<'g>, left: u32, right: u32) -> Rule {
-        // Keep the map lookup in the row argument to preserve optimized
-        // evaluation order.
-        Rule(self.rows.get(
-            cx,
-            {
-                let row = self.class_map.get(cx, left);
-                debug_assert!(
-                    row < self.class_count,
-                    "index {row} outside a table of {}",
-                    self.class_count
-                );
-                debug_assert!(right < self.h_dim, "index {right} outside a table of {}", self.h_dim);
-                row
-            },
-            right,
-        ))
     }
 }
 
@@ -568,8 +548,8 @@ mod tests {
     use crate::{
         bindings,
         classify::{
-            LineAttr, Rule, RuleMap, RuleTable, TableRef,
-            tests::{block, lay_line, lay_rows, put},
+            LineAttr, Rule, RuleMap, RuleTableRef, TableRef,
+            tests::{block, lay_line, line},
         },
     };
 
@@ -640,24 +620,26 @@ mod tests {
     /// the left byte maps to.
     #[test]
     fn test_rules_tree_reads_the_row_of_the_left_class() {
-        type C = bindings::rule_table;
         let arena = BlockArena::new();
         let (left, right) = (
             line_attr(arena, |byte| u32::from(byte) % 3),
             line_attr(arena, |byte| u32::from(byte) % 2),
         );
-        let table = block(arena, size_of::<RuleTable>());
-        put(arena, table + offset_of!(C, v_dim), 3u32);
-        put(arena, table + offset_of!(C, h_dim), 2u32);
-        lay_line(arena, table + offset_of!(C, class_map), &[1, 0, 1]);
-        lay_rows(arena, table + offset_of!(C, rows), &[&[5, Rule::NONE.0], &[2, 4]]);
-        put(arena, table + offset_of!(C, class_count), 2u32);
+        let class_map = block(arena, size_of::<bindings::vline>());
+        lay_line(arena, class_map, &[1, 0, 1]);
 
         // SAFETY: laid out as the control plane builds it, and frozen for
         // the test.
         let view = unsafe { View::new(arena.root()) };
         let tree = RulesRef {
-            table: node(arena, table),
+            table: RuleTableRef {
+                class_map: node(arena, class_map),
+                rows: TableRef {
+                    cells: &[5, Rule::NONE.0, 2, 4],
+                    v_dim: 2,
+                    h_dim: 2,
+                },
+            },
             left: node::<LineAttr>(arena, left),
             right: node::<LineAttr>(arena, right),
         };
@@ -673,19 +655,15 @@ mod tests {
     #[cfg(debug_assertions)]
     #[should_panic(expected = "index 2 outside a table of 2")]
     fn test_rule_table_rejects_column_at_width() {
-        type C = bindings::rule_table;
-        let arena = BlockArena::new();
-        let addr = block(arena, size_of::<RuleTable>());
-        put(arena, addr + offset_of!(C, v_dim), 3u32);
-        put(arena, addr + offset_of!(C, h_dim), 2u32);
-        lay_line(arena, addr + offset_of!(C, class_map), &[1, 0, 1]);
-        lay_rows(arena, addr + offset_of!(C, rows), &[&[7, 8], &[9, 10]]);
-        put(arena, addr + offset_of!(C, class_count), 2u32);
-        // SAFETY: this initialized rule table has consistent compact geometry
-        // and remains frozen. Only the private accessor's column is invalid.
-        let view = unsafe { View::new(arena.root()) };
-        // SAFETY: the aligned block holds the initialized mirrored rule table.
-        let table = unsafe { &*arena.root().ptr::<RuleTable>(addr) };
+        let (view, class_map) = line(&[1, 0, 1]);
+        let table = RuleTableRef {
+            class_map,
+            rows: TableRef {
+                cells: &[7, 8, 9, 10],
+                v_dim: 2,
+                h_dim: 2,
+            },
+        };
         table.rule(&view, 0, 2);
     }
 }

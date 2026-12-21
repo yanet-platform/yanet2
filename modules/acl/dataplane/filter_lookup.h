@@ -575,8 +575,6 @@ acl_classify_tcp(
 	const struct acl_classifier_ports *ports,
 	const struct acl_classifier_tcp *tcp,
 	const struct acl_family_rows *rows,
-	const struct rule_table *root_joint,
-	const struct rule_table *vac_joint,
 	const struct acl_family_batch *family,
 	struct acl_path_batch *paths,
 	uint32_t *rules
@@ -615,14 +613,18 @@ acl_classify_tcp(
 		count
 	);
 	classify_rule_table_lookup(
-		root_joint, paths->core, paths->left, paths->rule, count
+		&rows->tcp_root_joint,
+		paths->core,
+		paths->left,
+		paths->rule,
+		count
 	);
-	if (vac_joint->v_dim != 0) {
+	if (rows->tcp_vac_joint.rows.base != NULL) {
 		// The core classes joined with the flags classes alone;
 		// the flags classes are of no further use and carry the
 		// result.
 		classify_rule_table_lookup(
-			vac_joint,
+			&rows->tcp_vac_joint,
 			paths->core,
 			paths->right,
 			paths->right,
@@ -637,7 +639,6 @@ static inline void
 acl_classify_udp(
 	const struct acl_classifier_ports *ports,
 	const struct acl_family_rows *rows,
-	const struct rule_table *root_joint,
 	const struct vline *vac_rule_map,
 	const struct acl_family_batch *family,
 	struct acl_path_batch *paths,
@@ -665,7 +666,11 @@ acl_classify_udp(
 		count
 	);
 	classify_rule_table_lookup(
-		root_joint, paths->core, paths->left, paths->rule, count
+		&rows->udp_root_joint,
+		paths->core,
+		paths->left,
+		paths->rule,
+		count
 	);
 	if (vac_rule_map->size != 0) {
 		classify_resolve(
@@ -679,7 +684,7 @@ acl_classify_udp(
 static inline void
 acl_classify_icmp(
 	const struct acl_classifier_icmp *icmp,
-	const struct rule_table *root_joint,
+	const struct acl_family_rows *rows,
 	const struct acl_family_batch *family,
 	struct acl_path_batch *paths,
 	uint32_t *rules
@@ -694,7 +699,11 @@ acl_classify_icmp(
 		&icmp->type_attr, paths->packets, paths->left, count
 	);
 	classify_rule_table_lookup(
-		root_joint, paths->core, paths->left, paths->rule, count
+		&rows->icmp_root_joint,
+		paths->core,
+		paths->left,
+		paths->rule,
+		count
 	);
 	acl_path_batch_merge(paths, rules);
 }

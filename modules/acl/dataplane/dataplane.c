@@ -184,8 +184,6 @@ acl_handle_packets(
 				&acl_config->classifier_ports4,
 				&acl_config->classifier_tcp4,
 				&prepared->rows4,
-				&acl_config->filter_ip4_tcp.root_joint,
-				&acl_config->filter_ip4_tcp.vac_joint,
 				&ip4,
 				&paths,
 				rules
@@ -193,7 +191,6 @@ acl_handle_packets(
 			acl_classify_udp(
 				&acl_config->classifier_ports4,
 				&prepared->rows4,
-				&acl_config->filter_ip4_udp.root_joint,
 				&acl_config->filter_ip4_udp.vac_rule_map,
 				&ip4,
 				&paths,
@@ -201,7 +198,7 @@ acl_handle_packets(
 			);
 			acl_classify_icmp(
 				&acl_config->classifier_icmp4,
-				&acl_config->filter_ip4_icmp.root_joint,
+				&prepared->rows4,
 				&ip4,
 				&paths,
 				rules
@@ -223,8 +220,6 @@ acl_handle_packets(
 				&acl_config->classifier_ports6,
 				&acl_config->classifier_tcp6,
 				&prepared->rows6,
-				&acl_config->filter_ip6_tcp.root_joint,
-				&acl_config->filter_ip6_tcp.vac_joint,
 				&ip6,
 				&paths,
 				rules
@@ -232,7 +227,6 @@ acl_handle_packets(
 			acl_classify_udp(
 				&acl_config->classifier_ports6,
 				&prepared->rows6,
-				&acl_config->filter_ip6_udp.root_joint,
 				&acl_config->filter_ip6_udp.vac_rule_map,
 				&ip6,
 				&paths,
@@ -240,7 +234,7 @@ acl_handle_packets(
 			);
 			acl_classify_icmp(
 				&acl_config->classifier_icmp6,
-				&acl_config->filter_ip6_icmp.root_joint,
+				&prepared->rows6,
 				&ip6,
 				&paths,
 				rules
@@ -531,6 +525,39 @@ acl_module_commit_ectx(
 	for (size_t idx = 0; idx < sizeof(joints) / sizeof(joints[0]); ++idx) {
 		int rc = value_rows_resolve(
 			entity, joints[idx].table, joints[idx].rows
+		);
+		if (rc != 0) {
+			return rc;
+		}
+	}
+	// The rule tables resolve the same way. The TCP vacuous joint of a
+	// ruleset without vacuous port rules is zeroed and resolves to no
+	// base, which its lookup gate tests.
+	const struct {
+		const struct rule_table *table;
+		struct rule_rows *rows;
+	} rule_tables[] = {
+		{&acl_config->filter_ip4_tcp.root_joint,
+		 &prepared->rows4.tcp_root_joint},
+		{&acl_config->filter_ip4_tcp.vac_joint,
+		 &prepared->rows4.tcp_vac_joint},
+		{&acl_config->filter_ip4_udp.root_joint,
+		 &prepared->rows4.udp_root_joint},
+		{&acl_config->filter_ip4_icmp.root_joint,
+		 &prepared->rows4.icmp_root_joint},
+		{&acl_config->filter_ip6_tcp.root_joint,
+		 &prepared->rows6.tcp_root_joint},
+		{&acl_config->filter_ip6_tcp.vac_joint,
+		 &prepared->rows6.tcp_vac_joint},
+		{&acl_config->filter_ip6_udp.root_joint,
+		 &prepared->rows6.udp_root_joint},
+		{&acl_config->filter_ip6_icmp.root_joint,
+		 &prepared->rows6.icmp_root_joint},
+	};
+	for (size_t idx = 0; idx < sizeof(rule_tables) / sizeof(rule_tables[0]);
+	     ++idx) {
+		int rc = rule_rows_resolve(
+			entity, rule_tables[idx].table, rule_tables[idx].rows
 		);
 		if (rc != 0) {
 			return rc;

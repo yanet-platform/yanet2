@@ -1,8 +1,8 @@
 #pragma once
 
 /*
- * Resolution of prefix trees, value tables and network classifiers for the
- * commit handlers of their owning modules and objects.
+ * Resolution of prefix trees, value tables, rule tables and network
+ * classifiers for the commit handlers of their owning modules and objects.
  *
  * A tree's pages and a table's cells lie in a virtual slice of the entity
  * that owns it, which the dataplane maps before it commits a generation. A
@@ -16,6 +16,7 @@
 
 #include "lib/classify/classifiers/net4.h"
 #include "lib/classify/classifiers/net6.h"
+#include "lib/classify/rule_table.h"
 #include "lib/controlplane/agent/agent.h"
 #include "lib/controlplane/config/cp_entity.h"
 #include "lib/dataplane/config/vmap.h"
@@ -52,6 +53,40 @@ lpm_resolve(
 }
 
 /*
+ * Resolves the cells of a table its entity owns, row_count rows of h_dim
+ * cells in one virtual slice, into the base of its cells and the length of
+ * its rows.
+ *
+ * A zeroed slice resolves to no base. Returns zero, or the negative errno
+ * that refuses the generation: the resolve's, or -EINVAL with no base when
+ * the slice's cells are not the rows' or overrun the view.
+ */
+static inline int
+table_rows_resolve(
+	const struct cp_entity *entity,
+	const struct shm_vmap_desc *cells,
+	uint32_t row_count,
+	uint32_t h_dim,
+	struct value_rows *rows
+) {
+	struct agent *agent = ADDR_OF(&entity->agent);
+	void *base = NULL;
+	uint64_t bytes = 0;
+	int rc = dp_vmap_resolve(
+		ADDR_OF(&agent->dp_config), cells, &base, &bytes
+	);
+	const uint64_t count = (uint64_t)row_count * h_dim;
+	if (rc == 0 &&
+	    (cells->elem_len != count || count > bytes / sizeof(uint32_t))) {
+		rc = -EINVAL;
+		base = NULL;
+	}
+	rows->base = (const uint32_t *)base;
+	rows->h_dim = h_dim;
+	return rc;
+}
+
+/*
  * Resolves the rows of a value table its entity owns into the base of its
  * cells and the length of its rows.
  *
@@ -66,21 +101,34 @@ value_rows_resolve(
 	const struct value_table *table,
 	struct value_rows *rows
 ) {
-	struct agent *agent = ADDR_OF(&entity->agent);
-	void *base = NULL;
-	uint64_t bytes = 0;
-	int rc = dp_vmap_resolve(
-		ADDR_OF(&agent->dp_config), &table->values, &base, &bytes
+	return table_rows_resolve(
+		entity, &table->values, table->v_dim, table->h_dim, rows
 	);
-	const uint64_t cells = (uint64_t)table->v_dim * table->h_dim;
-	if (rc == 0 && (table->values.elem_len != cells ||
-			cells > bytes / sizeof(uint32_t))) {
-		rc = -EINVAL;
-		base = NULL;
-	}
-	rows->base = (const uint32_t *)base;
-	rows->h_dim = table->h_dim;
-	return rc;
+}
+
+/*
+ * Resolves a rule table its entity owns into its class map and the base
+ * and the length of its rows, a row for each compact class.
+ *
+ * A zeroed table resolves to no classes and no base, which a reader must
+ * not read. Returns zero, or the negative errno that refuses the
+ * generation: the resolve's, or -EINVAL with no base when the table's
+ * cells are not its rows' or overrun the view.
+ */
+static inline int
+rule_rows_resolve(
+	const struct cp_entity *entity,
+	const struct rule_table *table,
+	struct rule_rows *rows
+) {
+	rows->classes = ADDR_OF(&table->class_map.values);
+	return table_rows_resolve(
+		entity,
+		&table->rows,
+		table->class_count,
+		table->h_dim,
+		&rows->rows
+	);
 }
 
 // Resolves the root of an IPv4 classifier its entity owns, as the tree's.

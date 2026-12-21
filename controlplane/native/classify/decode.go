@@ -42,7 +42,7 @@ func (m *Stage) DecodeJoint(members []bool, joint *layout.ValueTable) error {
 	if err != nil {
 		return err
 	}
-	extents := tableExtents(joint)
+	extents := sliceExtents(cellSlice(&joint.Values))
 	for _, cells := range extents {
 		for _, class := range cells {
 			if class >= uint32(len(rules)) {

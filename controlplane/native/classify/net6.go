@@ -202,7 +202,7 @@ func compileNet6(rules []Net6Rule, attr *layout.ClassifyAttrNet6, entity *layout
 			cells[column] = regionValues[region]
 		}
 	}
-	commitValueTable(&attr.Comb, table)
+	commitSliceRows(cellSlice(&attr.Comb.Values), table)
 	// A high stretch maps to its class, or the row mark and its row of the
 	// table; a low stretch to its column.
 	var hiStarts, loStarts []uint64
