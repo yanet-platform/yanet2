@@ -93,10 +93,10 @@ var (
 type PrepareError struct {
 	// Gen is the number of the refused generation.
 	Gen uint64
-	// Kind is what refused: "module", "object", or empty for the whole
+	// Kind is what refused: "module", "device", "object", or empty for the whole
 	// generation.
 	Kind string
-	// Type and Name identify the module or the object that refused.
+	// Type and Name identify the configuration item that refused.
 	Type string
 	Name string
 	// Worker is the worker whose context refused, or -1 for a refusal
@@ -119,6 +119,8 @@ func newPrepareError(gen *layout.CpConfigGen) *PrepareError {
 		refusal.Kind = "module"
 	case layout.CpConfigGenVerdictObject:
 		refusal.Kind = "object"
+	case layout.CpConfigGenVerdictDevice:
+		refusal.Kind = "device"
 	}
 	if refusal.Kind != "" {
 		refusal.Type = shm.String(verdict.Type[:])
@@ -487,26 +489,18 @@ func releaseOwners(owners []*layout.Agent) {
 	}
 }
 
-// install proposes a built generation to the dataplane, publishes it once
-// accepted, returns once every worker runs it and retires the one it
-// replaces, as cp_config_gen_install does.
+// install retires the prior generation after the dataplane has published
+// the submission and released the superseded contexts.
 //
-// A refused generation, or one a delivery leaves unanswered, is freed and
-// nothing is published. An accepted one is published even when its
-// delivery reports an error, since the dataplane runs it.
+// Refusal unwinds the candidate before its shared memory can be freed.
+// The synchronous harness may report a transport error after successful
+// delivery, so its recorded verdict takes precedence.
 func install(cp *layout.CpConfig, dp *layout.DpConfig, gen, old *layout.CpConfigGen, deliver Deliver) error {
 	if err := propose(cp, dp, gen, deliver); err != nil {
 		teardown.FreeGeneration(cp, gen)
 		return err
 	}
 
-	shm.LockSpin(&cp.GenLock.Locked)
-	cp.CpConfigGen.Store(gen)
-	shm.UnlockSpin(&cp.GenLock.Locked)
-
-	if !dp.ExternalWorkerRounds {
-		waitForWorkers(dp, gen)
-	}
 	retire(cp, old)
 	return nil
 }
@@ -540,10 +534,10 @@ func propose(cp *layout.CpConfig, dp *layout.DpConfig, gen *layout.CpConfigGen, 
 
 	cp.Proposal.Store(gen)
 	for attempt := 0; ; attempt++ {
-		switch atomic.LoadUint32(&gen.Verdict.State) {
-		case layout.CpConfigGenVerdictAccepted:
+		if atomic.LoadUint64(&dp.CompletedGen) == gen.Gen {
 			return nil
-		case layout.CpConfigGenVerdictRefused:
+		}
+		if atomic.LoadUint32(&gen.Verdict.State) == layout.CpConfigGenVerdictRefused {
 			return newPrepareError(gen)
 		}
 		if attempt < 1024 {
@@ -563,28 +557,5 @@ func propose(cp *layout.CpConfig, dp *layout.DpConfig, gen *layout.CpConfigGen, 
 func retire(cp *layout.CpConfig, old *layout.CpConfigGen) {
 	if atomic.AddUint64(&old.Refcnt, ^uint64(0)) == 0 {
 		teardown.FreeGeneration(cp, old)
-	}
-}
-
-// waitForWorkers returns once every worker took its context of the
-// generation and acknowledged it, as dp_config_wait_for_gen waits.
-//
-// It yields first, then sleeps a millisecond between checks.
-func waitForWorkers(dp *layout.DpConfig, gen *layout.CpConfigGen) {
-	workers := registry.Slice(dp.Workers.Get(), dp.WorkerCount)
-	roots := registry.Slice(gen.ConfigGenEctxs.Get(), gen.ConfigGenEctxCount)
-	for idx := range workers {
-		worker := workers[idx].Get()
-		expected := roots[idx].Get()
-		for attempt := 0; ; attempt++ {
-			if worker.ConfigGenEctx.Load() == expected && atomic.LoadUint64(&worker.Gen) >= gen.Gen {
-				break
-			}
-			if attempt < 1024 {
-				runtime.Gosched()
-				continue
-			}
-			time.Sleep(time.Millisecond)
-		}
 	}
 }

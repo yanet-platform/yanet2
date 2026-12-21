@@ -51,6 +51,7 @@ dp_storage_init(
 
 	// Nothing is committed into a fresh zone; the record starts at
 	// none.
+	dp_config->completed_gen = 0;
 	dp_config->committed_gen_seq = 0;
 	dp_config->committed_gen = NULL;
 

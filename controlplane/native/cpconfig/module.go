@@ -191,6 +191,7 @@ func FiniModule(module *layout.CpModule) {
 	module.ObjectCount = 0
 
 	module.Entity.Vmaps.Set(nil)
+	module.Entity.DpRefcnt = 0
 	module.Entity.VmapId = 0
 	module.Entity.VmapExtentCount = 0
 	module.Entity.Agent.Set(nil)

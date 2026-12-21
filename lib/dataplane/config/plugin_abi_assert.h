@@ -20,15 +20,15 @@
 #include "lib/dataplane/pipeline/econtext.h"
 
 _Static_assert(
-	sizeof(struct module) == 112,
+	sizeof(struct module) == 128,
 	"struct module size changed, bump YANET_MODULE_ABI_VERSION"
 );
 _Static_assert(
-	sizeof(struct device) == 104,
+	sizeof(struct device) == 128,
 	"struct device size changed, bump YANET_MODULE_ABI_VERSION"
 );
 _Static_assert(
-	sizeof(struct dp_config) == 1432,
+	sizeof(struct dp_config) == 1440,
 	"struct dp_config size changed, bump YANET_MODULE_ABI_VERSION"
 );
 _Static_assert(
@@ -40,11 +40,11 @@ _Static_assert(
 	"struct packet_front size changed, bump YANET_MODULE_ABI_VERSION"
 );
 _Static_assert(
-	sizeof(struct cp_module) == 720,
+	sizeof(struct cp_module) == 728,
 	"struct cp_module size changed, bump YANET_MODULE_ABI_VERSION"
 );
 _Static_assert(
-	sizeof(struct module_ectx) == 192,
+	sizeof(struct module_ectx) == 200,
 	"struct module_ectx size changed, bump YANET_MODULE_ABI_VERSION"
 );
 _Static_assert(
@@ -53,7 +53,7 @@ _Static_assert(
 	"YANET_MODULE_ABI_VERSION"
 );
 _Static_assert(
-	sizeof(struct object_ectx) == 56,
+	sizeof(struct object_ectx) == 64,
 	"struct object_ectx size changed, bump YANET_MODULE_ABI_VERSION"
 );
 _Static_assert(
@@ -96,11 +96,11 @@ _Static_assert(
 	"lines"
 );
 _Static_assert(
-	sizeof(struct device_ectx) == 80,
+	sizeof(struct device_ectx) == 88,
 	"struct device_ectx size changed, bump YANET_MODULE_ABI_VERSION"
 );
 _Static_assert(
-	sizeof(struct config_gen_ectx) == 296,
+	sizeof(struct config_gen_ectx) == 320,
 	"struct config_gen_ectx size changed, bump YANET_MODULE_ABI_VERSION"
 );
 _Static_assert(

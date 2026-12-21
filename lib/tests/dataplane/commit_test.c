@@ -1,15 +1,7 @@
-// Generation commit pass: module and device commit handlers run
-// exactly once per config item as a preparation hook.
-//
-// Pins the once-per-item semantics (a repeated pass on an already
-// committed generation or an item carried over unchanged must not
-// re-run handlers, a replaced or newly inserted item must), the
-// silent skip of handlers never registered and of out-of-range slot
-// indices, that the harness deliverance path runs the handlers during
-// its in-place delivery, that the delivery wait completes once a
-// real worker holds the delivered context, and that a mapping error
-// refuses the generation.
+// Context ownership, rollback and worker acknowledgements during generation
+// changes.
 
+#include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -46,22 +38,29 @@
 static uint64_t commit_test_module_runs;
 static uint64_t commit_test_device_runs;
 
-static void
+static int
 commit_test_module_count(
 	struct dp_config *dp_config, struct cp_module *cp_module
 ) {
 	(void)dp_config;
 	(void)cp_module;
 	commit_test_module_runs += 1;
+	return 0;
 }
 
-static void
+static bool refuse_device;
+
+static int
 commit_test_device_count(
 	struct dp_config *dp_config, struct cp_device *cp_device
 ) {
 	(void)dp_config;
 	(void)cp_device;
+	if (refuse_device) {
+		return -EPERM;
+	}
 	commit_test_device_runs += 1;
+	return 0;
 }
 
 // Check both of a generation's registries after a mutation.
@@ -86,6 +85,7 @@ commit_test_gen_init(
 ) {
 	memset(gen, 0, sizeof(*gen));
 	gen->gen = gen_number;
+	SET_OFFSET_OF(&gen->dp_config, cfg);
 
 	if (registry_init(
 		    &cfg->memory_context,
@@ -145,7 +145,7 @@ commit_test_add_module(
 
 	struct dp_module *dp_module =
 		ADDR_OF(&cfg->dp_modules) + cp_module->dp_module_idx;
-	dp_module->commit_handler = commit_handler;
+	*dp_module = (struct dp_module){.commit_handler = commit_handler};
 
 	int ret = registry_insert(
 		&gen->module_registry.entity_registry.registry,
@@ -184,7 +184,7 @@ commit_test_add_device(
 
 	struct dp_device *dp_device =
 		ADDR_OF(&cfg->dp_devices) + cp_device->dp_device_idx;
-	dp_device->commit_handler = commit_handler;
+	*dp_device = (struct dp_device){.commit_handler = commit_handler};
 
 	int ret = registry_insert(
 		&gen->device_registry.entity_registry.registry,
@@ -206,357 +206,422 @@ commit_test_wire_worker(struct dp_config *cfg, struct dp_worker *worker) {
 	);
 	TEST_ASSERT_NOT_NULL(workers, "worker array alloc failed");
 	SET_OFFSET_OF(workers, worker);
-	SET_OFFSET_OF(&cfg->workers, workers);
+	SET_OFFSET_OF(&cfg->workers, &workers[0]);
 	cfg->worker_count = 1;
 
 	return TEST_SUCCESS;
 }
 
-// Verifies that the commit pass runs each module and device handler
-// exactly once per item: neither a second pass on the same generation
-// nor a successor generation carrying the same items re-invokes it.
+// One path through the inline, single-child representation. Every counter
+// id is zero, so all stages can share a single handle.
 static int
-test_commit_runs_once_per_gen(void) {
+commit_test_context(
+	struct dp_config *dp,
+	struct cp_config_gen *gen,
+	struct cp_module *module,
+	struct cp_device *device
+) {
+	struct memory_context *memory = &dp->memory_context;
+	size_t size =
+		sizeof(struct config_gen_ectx) + sizeof(struct device_ectx *);
+	struct config_gen_ectx *root = memory_balloc(memory, size);
+	TEST_ASSERT_NOT_NULL(root, "root");
+	memset(root, 0, size);
+	root->gen = gen->gen;
+	SET_OFFSET_OF(&root->cp_config_gen, gen);
+	struct config_gen_ectx **roots = memory_balloc(memory, sizeof(*roots));
+	TEST_ASSERT_NOT_NULL(roots, "roots");
+	SET_OFFSET_OF(roots, root);
+	SET_OFFSET_OF(&gen->config_gen_ectxs, roots);
+	gen->config_gen_ectx_count = 1;
+
+	struct test_path {
+		struct device_ectx *slot;
+		struct device_ectx device;
+		struct module_ectx module;
+		struct pipeline_ectx pipeline;
+		struct chain_ectx chain;
+		struct counter_storage counters;
+		struct counter_value_handle *handle;
+	};
+	struct test_path *path = memory_balloc(memory, sizeof(*path));
+	TEST_ASSERT_NOT_NULL(path, "path");
+	memset(path, 0, sizeof(*path));
+	struct cp_pipeline *pipeline_config =
+		memory_balloc(memory, sizeof(*pipeline_config));
+	TEST_ASSERT_NOT_NULL(pipeline_config, "pipeline config");
+	memset(pipeline_config, 0, sizeof(*pipeline_config));
+	struct cp_chain *chain_config =
+		memory_balloc(memory, sizeof(*chain_config));
+	TEST_ASSERT_NOT_NULL(chain_config, "chain config");
+	memset(chain_config, 0, sizeof(*chain_config));
+	struct cp_device_entry *input = memory_balloc(
+		memory, sizeof(*input) + sizeof(struct cp_device_pipeline)
+	);
+	struct cp_function *function = memory_balloc(
+		memory, sizeof(*function) + sizeof(struct cp_function_chain)
+	);
+	struct device_entry_ectx *entry = memory_balloc(
+		memory, sizeof(*entry) + sizeof(struct pipeline_ectx *)
+	);
+	struct function_ectx *fn = memory_balloc(
+		memory, sizeof(*fn) + sizeof(struct chain_ectx *)
+	);
+	TEST_ASSERT(input && function && entry && fn, "path allocation");
+	memset(input, 0, sizeof(*input) + sizeof(struct cp_device_pipeline));
+	memset(function, 0, sizeof(*function) + sizeof(struct cp_function_chain)
+	);
+	memset(entry, 0, sizeof(*entry) + sizeof(struct pipeline_ectx *));
+	memset(fn, 0, sizeof(*fn) + sizeof(struct chain_ectx *));
+	if (ADDR_OF(&device->input_pipelines) == NULL) {
+		input->pipelines[0].weight = 1;
+		SET_OFFSET_OF(&device->input_pipelines, input);
+	}
+	function->chains[0].weight = 1;
+	root->device_count = 1;
+	SET_OFFSET_OF(&root->device_ptrs, &path->slot);
+	SET_OFFSET_OF(&path->slot, &path->device);
+	SET_OFFSET_OF(&path->device.cp_device, device);
+	SET_OFFSET_OF(&path->device.input_pipelines, entry);
+	SET_OFFSET_OF(&entry->device_ectx, &path->device);
+	entry->pipeline_count = 1;
+	SET_OFFSET_OF(&entry->pipeline, &path->pipeline);
+	path->pipeline.length = 1;
+	SET_OFFSET_OF(&path->pipeline.cp_pipeline, pipeline_config);
+	SET_OFFSET_OF(&path->pipeline.function, fn);
+	fn->chain_count = 1;
+	SET_OFFSET_OF(&fn->cp_function, function);
+	SET_OFFSET_OF(&fn->chain, &path->chain);
+	path->chain.length = 1;
+	SET_OFFSET_OF(&path->chain.cp_chain, chain_config);
+	SET_OFFSET_OF(&path->chain.module, &path->module);
+	SET_OFFSET_OF(&path->module.cp_module, module);
+	SET_OFFSET_OF(&path->module.config_gen_ectx, root);
+	SET_OFFSET_OF(&path->counters.counter_value_handles, &path->handle);
+	SET_OFFSET_OF(&path->device.counter_storage, &path->counters);
+	SET_OFFSET_OF(&path->pipeline.counter_storage, &path->counters);
+	SET_OFFSET_OF(&fn->counter_storage, &path->counters);
+	SET_OFFSET_OF(&path->chain.counter_storage, &path->counters);
+	SET_OFFSET_OF(&path->module.counter_storage, &path->counters);
+	return 0;
+}
+
+static uint64_t item_releases;
+static uint64_t context_releases;
+static bool refuse_context;
+static int
+count_context(struct module_ectx *ctx, struct cp_module *item) {
+	(void)ctx;
+	(void)item;
+	return refuse_context ? -EIO : 0;
+}
+static void
+release_context(struct module_ectx *ctx, struct cp_module *item) {
+	(void)ctx;
+	assert(item->entity.dp_refcnt > 0);
+	++context_releases;
+}
+static void
+release_item(struct dp_config *dp, struct cp_module *item) {
+	(void)dp;
+	assert(item->entity.dp_refcnt == 0);
+	++item_releases;
+}
+
+// An inactive registry item acquires nothing. Overlapping contexts
+// share a commit, and a failed acquisition preserves the live references.
+static int
+test_context_lifecycle(void) {
 	struct dataplane_test_fixture fixture;
 	TEST_ASSERT_SUCCESS(
 		dataplane_test_fixture_init(&fixture, "commit_test", 1),
-		"fixture init failed"
+		"fixture init"
 	);
-	struct dp_config *cfg = &fixture.dp_config;
-
-	struct cp_config_gen gen;
-	struct cp_module cp_module;
-	struct cp_device cp_device;
-	TEST_ASSERT_SUCCESS(
-		commit_test_gen_init(cfg, &gen, 7), "gen init failed"
-	);
+	struct dp_config *dp = &fixture.dp_config;
+	dp->external_worker_rounds = true;
+	pthread_mutex_init(dp_config_external_round_lock(dp), NULL);
+	struct dp_worker worker;
+	TEST_ASSERT_SUCCESS(commit_test_wire_worker(dp, &worker), "worker");
+	struct cp_config_gen unused, first, next, replaced;
+	struct cp_module module, replacement;
+	struct cp_device device;
+	TEST_ASSERT_SUCCESS(commit_test_gen_init(dp, &unused, 1), "unused");
 	TEST_ASSERT_SUCCESS(
 		commit_test_add_module(
-			cfg, &gen, &cp_module, commit_test_module_count
+			dp, &unused, &module, commit_test_module_count
 		),
-		"add module failed"
+		"module"
 	);
 	TEST_ASSERT_SUCCESS(
 		commit_test_add_device(
-			cfg, &gen, &cp_device, commit_test_device_count
+			dp, &unused, &device, commit_test_device_count
 		),
-		"add device failed"
+		"device"
 	);
-
-	commit_test_module_runs = 0;
-	commit_test_device_runs = 0;
-
-	dp_config_prepare_gen(cfg, &gen);
-	TEST_ASSERT_EQUAL(
-		commit_test_module_runs,
-		1,
-		"module handler must run once on first commit"
-	);
-	TEST_ASSERT_EQUAL(
-		commit_test_device_runs,
-		1,
-		"device handler must run once on first commit"
-	);
-
-	dp_config_prepare_gen(cfg, &gen);
-	TEST_ASSERT_EQUAL(
-		commit_test_module_runs,
-		1,
-		"a committed generation must not re-run the module handler"
-	);
-	TEST_ASSERT_EQUAL(
-		commit_test_device_runs,
-		1,
-		"a committed generation must not re-run the device handler"
-	);
-
-	struct cp_config_gen next_gen;
+	struct dp_module *ops = ADDR_OF(&dp->dp_modules) + module.dp_module_idx;
+	ops->commit_ectx_handler = count_context;
+	ops->release_ectx_handler = release_context;
+	ops->release_handler = release_item;
+	commit_test_module_runs = commit_test_device_runs = item_releases =
+		context_releases = 0;
 	TEST_ASSERT_SUCCESS(
-		commit_test_gen_init(cfg, &next_gen, 8), "gen init failed"
+		dp_config_deliver_gen(dp, &unused), "unused delivery"
+	);
+	TEST_ASSERT_EQUAL(commit_test_module_runs, 0, "unused module");
+	TEST_ASSERT_EQUAL(commit_test_device_runs, 0, "unused device");
+	TEST_ASSERT_SUCCESS(commit_test_gen_init(dp, &first, 2), "first");
+	TEST_ASSERT_SUCCESS(
+		commit_test_context(dp, &first, &module, &device),
+		"first context"
+	);
+	refuse_device = true;
+	TEST_ASSERT_EQUAL(
+		dp_config_deliver_gen(dp, &first), -EPERM, "device refusal"
+	);
+	refuse_device = false;
+	TEST_ASSERT_EQUAL(
+		device.entity.dp_refcnt, 0, "refused device retained"
+	);
+	TEST_ASSERT_EQUAL(
+		commit_test_module_runs, 0, "module ran after refusal"
+	);
+	TEST_ASSERT_EQUAL(
+		dp->completed_gen, 1, "device refusal advanced completion"
+	);
+	TEST_ASSERT_SUCCESS(dp_config_deliver_gen(dp, &first), "activation");
+	dp_config_wait_for_gen(dp, &first);
+	TEST_ASSERT_EQUAL(module.entity.dp_refcnt, 1, "repeat pass");
+	TEST_ASSERT_SUCCESS(commit_test_gen_init(dp, &next, 3), "next");
+	TEST_ASSERT_SUCCESS(
+		commit_test_context(dp, &next, &module, &device), "next context"
+	);
+	refuse_context = true;
+	TEST_ASSERT_EQUAL(dp_config_deliver_gen(dp, &next), -EIO, "refusal");
+	TEST_ASSERT_EQUAL(dp->completed_gen, 2, "refusal advanced completion");
+	TEST_ASSERT_EQUAL(module.entity.dp_refcnt, 1, "retained module");
+	TEST_ASSERT_EQUAL(device.entity.dp_refcnt, 1, "device rollback");
+	TEST_ASSERT_EQUAL(context_releases, 0, "failed hook got a release");
+	TEST_ASSERT_EQUAL(item_releases, 0, "refusal released live item");
+	refuse_context = false;
+	TEST_ASSERT_SUCCESS(dp_config_deliver_gen(dp, &next), "retry");
+	TEST_ASSERT_EQUAL(
+		commit_test_module_runs, 1, "retained module recommitted"
+	);
+	TEST_ASSERT_EQUAL(
+		commit_test_device_runs, 1, "retained device recommitted"
+	);
+	TEST_ASSERT_EQUAL(context_releases, 1, "old context release");
+	TEST_ASSERT_SUCCESS(
+		commit_test_gen_init(dp, &replaced, 4), "replacement"
 	);
 	TEST_ASSERT_SUCCESS(
-		registry_insert(
-			&next_gen.module_registry.entity_registry.registry,
-			NULL,
-			&cp_module.entity.config_item
+		commit_test_add_module(
+			dp, &replaced, &replacement, commit_test_module_count
 		),
-		"carry module failed"
+		"replace module"
 	);
 	TEST_ASSERT_SUCCESS(
-		registry_insert(
-			&next_gen.device_registry.entity_registry.registry,
-			NULL,
-			&cp_device.entity.config_item
-		),
-		"carry device failed"
+		commit_test_context(dp, &replaced, &replacement, &device),
+		"replacement context"
 	);
-	commit_test_check(&next_gen);
-	dp_config_prepare_gen(cfg, &next_gen);
+	TEST_ASSERT_SUCCESS(dp_config_deliver_gen(dp, &replaced), "replace");
+	TEST_ASSERT_EQUAL(commit_test_module_runs, 2, "replacement commit");
+	TEST_ASSERT_EQUAL(context_releases, 2, "replacement context release");
+	TEST_ASSERT_EQUAL(item_releases, 1, "dropped module release");
 	TEST_ASSERT_EQUAL(
-		commit_test_module_runs,
-		1,
-		"an item carried over unchanged must not re-run the module "
-		"handler"
+		module.entity.dp_refcnt, 0, "dropped module retained"
 	);
-	TEST_ASSERT_EQUAL(
-		commit_test_device_runs,
-		1,
-		"an item carried over unchanged must not re-run the device "
-		"handler"
-	);
-
+	TEST_ASSERT_EQUAL(replacement.entity.dp_refcnt, 1, "new reference");
+	dp_config_release_active(dp);
+	dp_config_release_active(dp);
+	TEST_ASSERT_EQUAL(replacement.entity.dp_refcnt, 0, "shutdown module");
+	TEST_ASSERT_EQUAL(device.entity.dp_refcnt, 0, "shutdown device");
+	pthread_mutex_destroy(dp_config_external_round_lock(dp));
 	dataplane_test_fixture_fini(&fixture);
 	return TEST_SUCCESS;
 }
 
-// Verifies that an item replaced by a new one at the same index and an
-// item inserted into a previously empty slot run their handlers, while
-// the item carried over beside them does not.
+static int object_commits;
+static int object_context_releases;
+static int object_releases;
+static int reject_worker;
+static bool hold_cleanup;
+static bool in_cleanup;
+
 static int
-test_commit_runs_for_new_items_only(void) {
-	struct dataplane_test_fixture fixture;
-	TEST_ASSERT_SUCCESS(
-		dataplane_test_fixture_init(&fixture, "commit_test", 1),
-		"fixture init failed"
-	);
-	struct dp_config *cfg = &fixture.dp_config;
-
-	struct cp_config_gen first_gen;
-	struct cp_module first_module;
-	struct cp_device first_device;
-	TEST_ASSERT_SUCCESS(
-		commit_test_gen_init(cfg, &first_gen, 1), "gen init failed"
-	);
-	TEST_ASSERT_SUCCESS(
-		commit_test_add_module(
-			cfg, &first_gen, &first_module, commit_test_module_count
-		),
-		"add module failed"
-	);
-	TEST_ASSERT_SUCCESS(
-		commit_test_add_device(
-			cfg, &first_gen, &first_device, commit_test_device_count
-		),
-		"add device failed"
-	);
-
-	commit_test_module_runs = 0;
-	commit_test_device_runs = 0;
-
-	dp_config_prepare_gen(cfg, &first_gen);
-	TEST_ASSERT_EQUAL(commit_test_module_runs, 1, "first module must run");
-	TEST_ASSERT_EQUAL(commit_test_device_runs, 1, "first device must run");
-
-	struct cp_config_gen replaced_gen;
-	struct cp_module replaced_module;
-	struct cp_device replaced_device;
-	TEST_ASSERT_SUCCESS(
-		commit_test_gen_init(cfg, &replaced_gen, 2), "gen init failed"
-	);
-	TEST_ASSERT_SUCCESS(
-		commit_test_add_module(
-			cfg,
-			&replaced_gen,
-			&replaced_module,
-			commit_test_module_count
-		),
-		"add module failed"
-	);
-	TEST_ASSERT_SUCCESS(
-		commit_test_add_device(
-			cfg,
-			&replaced_gen,
-			&replaced_device,
-			commit_test_device_count
-		),
-		"add device failed"
-	);
-	dp_config_prepare_gen(cfg, &replaced_gen);
-	TEST_ASSERT_EQUAL(
-		commit_test_module_runs,
-		2,
-		"a module replaced at the same index must run its handler"
-	);
-	TEST_ASSERT_EQUAL(
-		commit_test_device_runs,
-		2,
-		"a device replaced at the same index must run its handler"
-	);
-
-	struct cp_config_gen inserted_gen;
-	struct cp_module inserted_module;
-	struct cp_device inserted_device;
-	TEST_ASSERT_SUCCESS(
-		commit_test_gen_init(cfg, &inserted_gen, 3), "gen init failed"
-	);
-	TEST_ASSERT_SUCCESS(
-		registry_insert(
-			&inserted_gen.module_registry.entity_registry.registry,
-			NULL,
-			&replaced_module.entity.config_item
-		),
-		"carry module failed"
-	);
-	TEST_ASSERT_SUCCESS(
-		registry_insert(
-			&inserted_gen.device_registry.entity_registry.registry,
-			NULL,
-			&replaced_device.entity.config_item
-		),
-		"carry device failed"
-	);
-	commit_test_check(&inserted_gen);
-	TEST_ASSERT_SUCCESS(
-		commit_test_add_module(
-			cfg,
-			&inserted_gen,
-			&inserted_module,
-			commit_test_module_count
-		),
-		"add module failed"
-	);
-	TEST_ASSERT_SUCCESS(
-		commit_test_add_device(
-			cfg,
-			&inserted_gen,
-			&inserted_device,
-			commit_test_device_count
-		),
-		"add device failed"
-	);
-	dp_config_prepare_gen(cfg, &inserted_gen);
-	TEST_ASSERT_EQUAL(
-		commit_test_module_runs,
-		3,
-		"only the inserted module may run its handler"
-	);
-	TEST_ASSERT_EQUAL(
-		commit_test_device_runs,
-		3,
-		"only the inserted device may run its handler"
-	);
-
-	dataplane_test_fixture_fini(&fixture);
-	return TEST_SUCCESS;
+acquire_object(struct dp_config *dp, struct cp_object *item) {
+	(void)dp;
+	(void)item;
+	++object_commits;
+	return 0;
 }
 
-// Verifies that modules and devices which registered no commit handler
-// are skipped without disturbing the pass.
 static int
-test_null_handlers_skipped(void) {
-	struct dataplane_test_fixture fixture;
-	TEST_ASSERT_SUCCESS(
-		dataplane_test_fixture_init(&fixture, "commit_test", 1),
-		"fixture init failed"
-	);
-	struct dp_config *cfg = &fixture.dp_config;
-
-	struct cp_config_gen gen;
-	struct cp_module cp_module;
-	struct cp_device cp_device;
-	TEST_ASSERT_SUCCESS(
-		commit_test_gen_init(cfg, &gen, 1), "gen init failed"
-	);
-	TEST_ASSERT_SUCCESS(
-		commit_test_add_module(cfg, &gen, &cp_module, NULL),
-		"add module failed"
-	);
-	TEST_ASSERT_SUCCESS(
-		commit_test_add_device(cfg, &gen, &cp_device, NULL),
-		"add device failed"
-	);
-
-	dp_config_prepare_gen(cfg, &gen);
-
-	dataplane_test_fixture_fini(&fixture);
-	return TEST_SUCCESS;
+acquire_object_context(struct object_ectx *ctx, struct cp_object *item) {
+	(void)item;
+	return ctx->worker_idx == (uint64_t)reject_worker ? -EIO : 0;
 }
 
-// Verifies that an item whose slot index points past the loaded array
-// is skipped defensively while the valid items' handlers still run,
-// and that the skipped generation commit does not re-run them.
+static void
+drop_object_context(struct object_ectx *ctx, struct cp_object *item) {
+	(void)ctx;
+	(void)item;
+	++object_context_releases;
+}
+
+static void
+drop_object(struct dp_config *dp, struct cp_object *item) {
+	(void)dp;
+	(void)item;
+	++object_releases;
+	if (__atomic_load_n(&hold_cleanup, __ATOMIC_ACQUIRE)) {
+		__atomic_store_n(&in_cleanup, true, __ATOMIC_RELEASE);
+		while (__atomic_load_n(&hold_cleanup, __ATOMIC_ACQUIRE)) {
+			sched_yield();
+		}
+	}
+}
+
+static void *
+assign_once(void *arg) {
+	dp_config_prepare_proposal(arg);
+	return NULL;
+}
+
+// A worker can lag behind publication and cleanup can lag behind the last
+// worker. Neither interval allows the control plane to reclaim storage.
 static int
-test_out_of_range_indices_skip(void) {
+test_instance_completion(void) {
 	struct dataplane_test_fixture fixture;
 	TEST_ASSERT_SUCCESS(
-		dataplane_test_fixture_init(&fixture, "commit_test", 1),
-		"fixture init failed"
+		dataplane_test_fixture_init(&fixture, "instance", 1),
+		"fixture init"
 	);
-	struct dp_config *cfg = &fixture.dp_config;
-
-	struct cp_config_gen gen;
-	struct cp_module cp_module;
-	struct cp_device cp_device;
-	TEST_ASSERT_SUCCESS(
-		commit_test_gen_init(cfg, &gen, 2), "gen init failed"
-	);
-	TEST_ASSERT_SUCCESS(
-		commit_test_add_module(
-			cfg, &gen, &cp_module, commit_test_module_count
-		),
-		"add module failed"
-	);
-	TEST_ASSERT_SUCCESS(
-		commit_test_add_device(
-			cfg, &gen, &cp_device, commit_test_device_count
-		),
-		"add device failed"
-	);
-	cp_module.dp_module_idx = cfg->module_count;
-	cp_device.dp_device_idx = cfg->device_count;
-
-	commit_test_module_runs = 0;
-	commit_test_device_runs = 0;
-
-	dp_config_prepare_gen(cfg, &gen);
+	struct dp_config *dp = &fixture.dp_config;
+	struct cp_config cp = {0};
+	SET_OFFSET_OF(&dp->cp_config, &cp);
+	struct dp_object ops = {
+		.commit_handler = acquire_object,
+		.commit_ectx_handler = acquire_object_context,
+		.release_ectx_handler = drop_object_context,
+		.release_handler = drop_object,
+	};
+	SET_OFFSET_OF(&dp->dp_objects, &ops);
+	dp->object_count = 1;
+	struct cp_config_gen active, next;
+	TEST_ASSERT_SUCCESS(commit_test_gen_init(dp, &active, 1), "active");
+	TEST_ASSERT_SUCCESS(commit_test_gen_init(dp, &next, 2), "successor");
+	struct dp_worker worker[2] = {0};
+	struct dp_worker *workers[2];
+	struct cp_object object = {0};
+	struct object_ectx contexts[2] = {0};
+	struct object_ectx *objects[2];
+	struct config_gen_ectx *old_roots[2], *new_roots[2];
+	SET_OFFSET_OF(&active.config_gen_ectxs, &old_roots[0]);
+	SET_OFFSET_OF(&next.config_gen_ectxs, &new_roots[0]);
+	SET_OFFSET_OF(&dp->workers, &workers[0]);
+	active.config_gen_ectx_count = next.config_gen_ectx_count =
+		dp->worker_count = 2;
+	for (uint64_t idx = 0; idx < 2; ++idx) {
+		struct config_gen_ectx *old =
+			memory_balloc(&dp->memory_context, sizeof(*old));
+		struct config_gen_ectx *fresh =
+			memory_balloc(&dp->memory_context, sizeof(*fresh));
+		TEST_ASSERT(old && fresh, "context allocation");
+		memset(old, 0, sizeof(*old));
+		memset(fresh, 0, sizeof(*fresh));
+		old->gen = active.gen;
+		fresh->gen = next.gen;
+		SET_OFFSET_OF(&old->cp_config_gen, &active);
+		SET_OFFSET_OF(&fresh->cp_config_gen, &next);
+		SET_OFFSET_OF(old_roots + idx, old);
+		SET_OFFSET_OF(new_roots + idx, fresh);
+		SET_OFFSET_OF(workers + idx, worker + idx);
+		contexts[idx].worker_idx = idx;
+		SET_OFFSET_OF(&contexts[idx].cp_object, &object);
+		SET_OFFSET_OF(objects + idx, contexts + idx);
+		SET_OFFSET_OF(&old->objects, objects + idx);
+		old->object_count = 1;
+		worker[idx].gen = active.gen;
+	}
+	reject_worker = 1;
 	TEST_ASSERT_EQUAL(
-		commit_test_module_runs,
-		0,
-		"no handler may run for an out-of-range index"
+		dp_config_prepare_gen(dp, &active),
+		-EIO,
+		"second worker refused"
+	);
+	TEST_ASSERT_EQUAL(active.verdict.worker, 1, "refusing worker");
+	TEST_ASSERT_EQUAL(
+		object.entity.dp_refcnt, 0, "partial worker rollback"
 	);
 	TEST_ASSERT_EQUAL(
-		commit_test_device_runs,
-		0,
-		"no handler may run for an out-of-range index"
+		object_context_releases, 1, "only the completed worker unwinds"
 	);
-
-	// The skip is defensive only: a successor generation with valid
-	// items commits and runs the handlers.
-	struct cp_config_gen next_gen;
-	struct cp_module next_module;
-	struct cp_device next_device;
-	TEST_ASSERT_SUCCESS(
-		commit_test_gen_init(cfg, &next_gen, 3), "gen init failed"
-	);
-	TEST_ASSERT_SUCCESS(
-		commit_test_add_module(
-			cfg, &next_gen, &next_module, commit_test_module_count
-		),
-		"add module failed"
-	);
-	TEST_ASSERT_SUCCESS(
-		commit_test_add_device(
-			cfg, &next_gen, &next_device, commit_test_device_count
-		),
-		"add device failed"
-	);
-	dp_config_prepare_gen(cfg, &next_gen);
 	TEST_ASSERT_EQUAL(
-		commit_test_module_runs,
+		object_releases, 1, "rollback releases the item once"
+	);
+	reject_worker = -1;
+	dp_config_assign_worker_ectxs(dp, &active);
+	TEST_ASSERT_EQUAL(
+		object_commits, 2, "retry shares one commit across workers"
+	);
+	TEST_ASSERT_EQUAL(
+		object.entity.dp_refcnt, 2, "one reference per worker"
+	);
+	cp_config_publish_gen(&cp, &active);
+	dp->completed_gen = active.gen;
+	next.verdict.state = CP_CONFIG_GEN_VERDICT_PENDING;
+	ATOMIC_SET_OFFSET_OF(&cp.proposal, &next);
+	hold_cleanup = true;
+	pthread_t thread;
+	alarm(10);
+	TEST_ASSERT_SUCCESS(
+		pthread_create(&thread, NULL, assign_once, dp), "start assigner"
+	);
+	for (uint64_t idx = 0; idx < 2; ++idx) {
+		while (ATOMIC_ADDR_OF(&worker[idx].config_gen_ectx) !=
+		       ADDR_OF(new_roots + idx)) {
+			sched_yield();
+		}
+		TEST_ASSERT(
+			cp_config_current_gen(&cp) == &next,
+			"publication precedes assignment"
+		);
+		TEST_ASSERT_EQUAL(
+			__atomic_load_n(&dp->completed_gen, __ATOMIC_ACQUIRE),
+			1,
+			"early completion"
+		);
+		TEST_ASSERT(
+			!__atomic_load_n(&in_cleanup, __ATOMIC_ACQUIRE),
+			"premature release"
+		);
+		__atomic_store_n(&worker[idx].gen, next.gen, __ATOMIC_RELEASE);
+	}
+	while (!__atomic_load_n(&in_cleanup, __ATOMIC_ACQUIRE)) {
+		sched_yield();
+	}
+	TEST_ASSERT_EQUAL(
+		__atomic_load_n(&dp->completed_gen, __ATOMIC_ACQUIRE),
 		1,
-		"the counting handler must run once for the successor"
+		"completion inside release"
+	);
+	__atomic_store_n(&hold_cleanup, false, __ATOMIC_RELEASE);
+	pthread_join(thread, NULL);
+	alarm(0);
+	TEST_ASSERT_EQUAL(dp->completed_gen, 2, "missing completion");
+	TEST_ASSERT_EQUAL(object.entity.dp_refcnt, 0, "object retained");
+	TEST_ASSERT_EQUAL(
+		object_context_releases, 3, "missing context release"
 	);
 	TEST_ASSERT_EQUAL(
-		commit_test_device_runs,
-		1,
-		"the counting device handler must run once for the successor"
+		object_releases, 2, "last reference releases the item"
 	);
-
+	dp_config_release_active(dp);
 	dataplane_test_fixture_fini(&fixture);
 	return TEST_SUCCESS;
 }
 
-// Verifies that an absent generation commits nothing.
 static int
 test_null_gen_commits_nothing(void) {
 	struct dataplane_test_fixture fixture;
@@ -574,59 +639,6 @@ test_null_gen_commits_nothing(void) {
 	return TEST_SUCCESS;
 }
 
-// Verifies that the harness deliverance path runs the commit handlers
-// during its in-place delivery under the round lock, exactly once per
-// generation.
-static int
-test_external_round_delivery_runs_handlers(void) {
-	struct dataplane_test_fixture fixture;
-	TEST_ASSERT_SUCCESS(
-		dataplane_test_fixture_init(&fixture, "commit_test", 1),
-		"fixture init failed"
-	);
-	struct dp_config *cfg = &fixture.dp_config;
-
-	pthread_mutex_init(dp_config_external_round_lock(cfg), NULL);
-	cfg->external_worker_rounds = true;
-
-	struct cp_config_gen gen;
-	struct cp_module cp_module;
-	TEST_ASSERT_SUCCESS(
-		commit_test_gen_init(cfg, &gen, 11), "gen init failed"
-	);
-	TEST_ASSERT_SUCCESS(
-		commit_test_add_module(
-			cfg, &gen, &cp_module, commit_test_module_count
-		),
-		"add module failed"
-	);
-
-	commit_test_module_runs = 0;
-
-	TEST_ASSERT_SUCCESS(
-		dp_config_deliver_gen(cfg, &gen), "harness delivery refused"
-	);
-	TEST_ASSERT_EQUAL(
-		commit_test_module_runs,
-		1,
-		"the commit pass must run inside the harness delivery"
-	);
-	dp_config_wait_for_gen(cfg, &gen);
-	TEST_ASSERT_EQUAL(
-		commit_test_module_runs,
-		1,
-		"the committed generation must not re-run the handler"
-	);
-
-	pthread_mutex_destroy(dp_config_external_round_lock(cfg));
-	dataplane_test_fixture_fini(&fixture);
-	return TEST_SUCCESS;
-}
-
-// Verifies that the delivery wait completes once a real worker holds
-// the generation's context and has acknowledged it — the observation
-// walks the worker array and the generation's own context array
-// rather than an empty loop.
 static int
 test_wait_completes_on_real_worker(void) {
 	struct dataplane_test_fixture fixture;
@@ -804,7 +816,7 @@ commit_test_vmap_reap_order(bool worker0_first) {
 	TEST_ASSERT_NOT_NULL(workers, "worker array alloc failed");
 	SET_OFFSET_OF(&workers[0], &w0);
 	SET_OFFSET_OF(&workers[1], &w1);
-	SET_OFFSET_OF(&cfg->workers, workers);
+	SET_OFFSET_OF(&cfg->workers, &workers[0]);
 	cfg->worker_count = 2;
 
 	dp_config_prepare_gen(cfg, &gen1);
@@ -890,7 +902,7 @@ test_vmap_reap_waits_for_slowest_worker(void) {
 static uint8_t *commit_test_joined_view;
 static int commit_test_joined_rc;
 
-static void
+static int
 commit_test_resolve_joined(
 	struct dp_config *dp_config, struct cp_module *cp_module
 ) {
@@ -903,6 +915,7 @@ commit_test_resolve_joined(
 		&resolved_bytes
 	);
 	commit_test_joined_view = resolved;
+	return 0;
 }
 
 // Verifies that the descriptor of an entity the next generation drops can
@@ -1005,6 +1018,15 @@ test_vmap_descriptor_joins_new_entity(void) {
 	SET_OFFSET_OF(&joined.entity.vmaps, desc);
 	joined.entity.vmap_id = 2;
 	joined.entity.vmap_extent_count = 2;
+	struct cp_device device;
+	TEST_ASSERT_SUCCESS(
+		commit_test_add_device(cfg, &gen2, &device, NULL), "device"
+	);
+	TEST_ASSERT_SUCCESS(
+		commit_test_context(cfg, &gen2, &joined, &device),
+		"joined context"
+	);
+	cfg->worker_count = 1;
 
 	dp_config_prepare_gen(cfg, &gen2);
 
@@ -1155,14 +1177,10 @@ main(void) {
 		const char *name;
 		int (*fn)(void);
 	} tests[] = {
-		{"commit_runs_once_per_gen", test_commit_runs_once_per_gen},
-		{"commit_runs_for_new_items_only",
-		 test_commit_runs_for_new_items_only},
-		{"null_handlers_skipped", test_null_handlers_skipped},
-		{"out_of_range_indices_skip", test_out_of_range_indices_skip},
+		{"context_lifecycle", test_context_lifecycle},
+		{"instance_completion", test_instance_completion},
 		{"null_gen_commits_nothing", test_null_gen_commits_nothing},
-		{"external_round_delivery_runs_handlers",
-		 test_external_round_delivery_runs_handlers},
+
 		{"wait_completes_on_real_worker",
 		 test_wait_completes_on_real_worker},
 		{"vmap_reap_waits_for_slowest_worker",

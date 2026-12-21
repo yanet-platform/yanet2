@@ -281,15 +281,6 @@ l3b_module_commit_ectx(
 	);
 }
 
-// Deliverance-time commit hook. The module keeps no per-generation state
-// in it, so the handler is empty, and registering it keeps the slot
-// defined.
-static void
-l3b_module_commit(struct dp_config *dp_config, struct cp_module *cp_module) {
-	(void)dp_config;
-	(void)cp_module;
-}
-
 struct module *
 new_module_l3b() {
 	struct module *module = (struct module *)malloc(sizeof(*module));
@@ -305,7 +296,6 @@ new_module_l3b() {
 
 	snprintf(module->name, sizeof(module->name), "%s", "l3b");
 	module->handler = l3b_handle_packets;
-	module->commit_handler = l3b_module_commit;
 	module->commit_ectx_handler = l3b_module_commit_ectx;
 	module->prepared_size = sizeof(struct l3b_prepared);
 

@@ -52,6 +52,7 @@ func FiniObject(object *layout.CpObject) {
 	teardown.FiniCounterRegistry(&object.LinkCounterRegistry)
 	teardown.FiniCounterRegistry(&object.CounterRegistry)
 	object.Entity.Vmaps.Set(nil)
+	object.Entity.DpRefcnt = 0
 	object.Entity.VmapId = 0
 	object.Entity.VmapExtentCount = 0
 	object.Entity.Agent.Set(nil)
@@ -70,6 +71,7 @@ func FiniObjects(objects []*layout.CpObject) {
 		teardown.FiniCounterRegistry(&object.LinkCounterRegistry)
 		teardown.FiniCounterRegistry(&object.CounterRegistry)
 		object.Entity.Vmaps.Set(nil)
+		object.Entity.DpRefcnt = 0
 		object.Entity.VmapId = 0
 		object.Entity.VmapExtentCount = 0
 		object.Entity.Agent.Set(nil)

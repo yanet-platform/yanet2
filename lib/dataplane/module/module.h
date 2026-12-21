@@ -110,7 +110,9 @@
 // per row, and grew from 24 to 56 bytes. Every join reads the table's
 // struct value_rows, which the module or object resolves at commit through
 // value_rows_resolve and keeps in its prepared state.
-#define YANET_MODULE_ABI_VERSION 72
+// 73: context-owned item references, paired release hooks and instance
+// acknowledgement.
+#define YANET_MODULE_ABI_VERSION 73
 
 // Symbol name a module .so exports carrying its compiled-against
 // YANET_MODULE_ABI_VERSION, as a uint32_t global.
@@ -142,47 +144,27 @@ typedef void (*module_handler)(
 	struct packet_front *packet_front
 );
 
-// Commit handler: a preparation hook, run once per config item
-// before any worker can see it.
+// The first context acquires the item. The last releases it after its
+// context cleanup, including during refusal and shutdown.
 //
-// Runs inside the dataplane address space, from exactly one thread, in
-// the commit pass of the first proposed generation carrying the item,
-// before that generation is published. A later generation carrying the
-// same item does not run it again, unless the dataplane refused the
-// generation that ran it. Only
-// generation-invariant derivation — from the item's own content alone,
-// like absolutizing its own internal pointers — may be written, so a
-// second run rewrites the same values. Controlplane-owned relative
-// fields stay authoritative, and anything per-worker or referencing
-// generation-owned memory belongs in the ectx layer instead. The thread
-// holds no control-plane lock in production and is the installer
-// holding the control-plane configuration lock in the harness. Taking
-// that lock self-deadlocks.
-typedef void (*module_commit_handler)(
-	struct dp_config *dp_config, struct cp_module *cp_module
-);
+// A commit returns zero or a negative errno and cleans up its own failure.
+// Item state must be independent of the generation and worker. Hooks run
+// on the dataplane side and must never acquire the configuration lock.
+typedef int (*module_commit_handler)(struct dp_config *, struct cp_module *);
+typedef void (*module_release_handler)(struct dp_config *, struct cp_module *);
 
-// Execution-context commit handler: a per-worker derivation hook, run
-// once per module execution context of a generation, and its refusal.
-//
-// Runs inside the dataplane address space when the dataplane prepares the
-// generation, before any worker switches to it. Returns zero, or a
-// negative errno that refuses the whole generation: no worker switches to
-// it, the previous one stays active and its publisher reports the errno
-// with the module and the worker. Writes only the module's own private
-// per-context buffer reached through the execution context. The shared
-// module config and the context's authoritative fields are read-only
-// here. Values that vary per worker belong in this hook, invariant ones
-// in the commit handler.
-typedef int (*module_commit_ectx_handler)(
-	struct module_ectx *module_ectx, struct cp_module *cp_module
-);
+// Each successful context commit is paired with cleanup before the item
+// reference is dropped. A failing hook cleans up its own partial work.
+typedef int (*module_commit_ectx_handler)(struct module_ectx *, struct cp_module *);
+typedef void (*module_release_ectx_handler)(struct module_ectx *, struct cp_module *);
 
 struct module {
 	char name[MODULE_TYPE_LEN];
 	module_handler handler;
 	module_commit_handler commit_handler;
+	module_release_handler release_handler;
 	module_commit_ectx_handler commit_ectx_handler;
+	module_release_ectx_handler release_ectx_handler;
 	// Size of the module's private per-context buffer, zero when the
 	// module needs none. The control plane allocates a zeroed buffer
 	// of this size for every module execution context it builds.

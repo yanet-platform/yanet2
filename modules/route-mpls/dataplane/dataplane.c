@@ -219,14 +219,6 @@ route_mpls_module_commit_ectx(
 	);
 }
 
-static void
-route_mpls_module_commit(
-	struct dp_config *dp_config, struct cp_module *cp_module
-) {
-	(void)dp_config;
-	(void)cp_module;
-}
-
 struct module *
 new_module_route_mpls() {
 	struct route_module *module =
@@ -248,7 +240,6 @@ new_module_route_mpls() {
 		"route-mpls"
 	);
 	module->module.handler = route_mpls_handle_packets;
-	module->module.commit_handler = route_mpls_module_commit;
 	module->module.commit_ectx_handler = route_mpls_module_commit_ectx;
 	module->module.prepared_size = sizeof(struct route_mpls_prepared);
 

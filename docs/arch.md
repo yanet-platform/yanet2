@@ -33,11 +33,31 @@ dataplane instance and a separate execution context for each worker.
 1. The [publisher](../controlplane/native/cpconfig/update.go) copies the
    current configuration, applies the change and resolves references to
    build the worker contexts.
-2. The dataplane prepares the candidate. If it refuses, the current
-   generation stays active. Otherwise the publisher installs the candidate.
-3. Each worker takes its context at the [start of a round](../lib/dataplane/worker/round.h).
-   Workers need not switch simultaneously. The publisher waits for every
-   worker to acknowledge the new generation before retiring the old one.
+2. The [instance assigner](../lib/dataplane/config/zone.c) takes the
+   submission. For each worker it prepares objects, then devices, then
+   modules. Each execution context holds one dataplane reference to its
+   configuration item, even if it has no private buffer. The first
+   reference commits the item. On refusal the assigner unwinds successful
+   acquisitions in reverse order and leaves the published generation intact.
+3. The assigner publishes the candidate and assigns its contexts. Each
+   worker adopts its context at the [start of a round](../lib/dataplane/worker/round.h).
+   After every worker acknowledges, the assigner releases the old contexts
+   in reverse order. The last reference releases the item. A harness
+   serializes delivery with packet rounds under its round lock.
+4. The assigner advances the instance completion counter after cleanup.
+   Only then can the publisher drop the old generation's publication pin.
+   Independent reader pins may still keep its shared memory alive.
+
+The item hooks own resources across overlapping generations. A context
+hook owns one worker placement. A failed hook cleans up its own partial
+work. Hooks cannot take the control-plane configuration lock because the
+publisher holds it while waiting. An unlinked object has no context, so
+in-place deletion needs no extra dataplane handshake. Virtual mappings
+still follow their separate generation-wide synchronization protocol.
+
+This changes the plugin ABI from 72 to 73 and the shared-memory ready
+layout from `0x0018` to `0x0019`. Rebuild plugins and both planes, stop
+old processes and recreate shared memory before restarting them together.
 
 **One RPC can publish several generations.** For example, `UpdateFIB` may
 need to extend the route module's device table first. If publishing the

@@ -23,7 +23,9 @@ struct dp_module {
 	char name[80];
 	module_handler handler;
 	module_commit_handler commit_handler;
+	module_release_handler release_handler;
 	module_commit_ectx_handler commit_ectx_handler;
+	module_release_ectx_handler release_ectx_handler;
 	// Size of the module's private per-context buffer, zero when the
 	// module needs none; mirrors the loaded module's declaration.
 	uint64_t prepared_size;
@@ -34,6 +36,9 @@ struct dp_device {
 	device_handler input_handler;
 	device_handler output_handler;
 	device_commit_handler commit_handler;
+	device_release_handler release_handler;
+	device_commit_ectx_handler commit_ectx_handler;
+	device_release_ectx_handler release_ectx_handler;
 };
 
 /*
@@ -45,7 +50,10 @@ struct dp_device {
  */
 struct dp_object {
 	char name[OBJECT_TYPE_LEN];
+	object_commit_handler commit_handler;
+	object_release_handler release_handler;
 	object_commit_ectx_handler commit_ectx_handler;
+	object_release_ectx_handler release_ectx_handler;
 	// Size of the object's private per-context buffer, zero when the
 	// object needs none; mirrors the loaded object's declaration.
 	uint64_t prepared_size;
@@ -171,7 +179,7 @@ struct dp_worker {
 // hold DP_CONFIG_READY_LAYOUT: bump that counter for a layout change the
 // ABI asserts of plugin_abi_assert.h miss, such as a change to the
 // control-plane zone alone.
-#define DP_CONFIG_READY_LAYOUT 0x0018
+#define DP_CONFIG_READY_LAYOUT 0x0019
 #define DP_CONFIG_READY_MAGIC                                                  \
 	(UINT64_C(0xDEAD10CC) << 32 |                                          \
 	 (uint64_t)(YANET_MODULE_ABI_VERSION) << 16 |                          \
@@ -237,16 +245,8 @@ struct dp_config {
 	// Commit-pass bookkeeping, mutated only under the process-wide
 	// commit lock shared by every commit pass.
 	//
-	// The record stores the encoded generation sequence: 0 means
-	// none, otherwise the generation number plus one. Generation
-	// numbers advance monotonically per zone — a superseded
-	// generation is freed only after every worker moved to its
-	// successor, and a refused one is never recorded — so the record
-	// names exactly one generation: the last the dataplane accepted.
-	// The pointer below names the same generation. The next pass
-	// skips the items it inherits from it. Both are written and read
-	// only under the commit lock, by one process's assigner threads
-	// or harness round driver. No reader in another process exists.
+	// The assigner or synchronous harness owns the active contexts.
+	// The sequence is the generation plus one so zero means no commit.
 	uint64_t committed_gen_seq;
 	struct cp_config_gen *committed_gen;
 
@@ -282,6 +282,8 @@ struct dp_config {
 	// Published once backing storage is attached so control-plane builders
 	// know the alignment required for multi-extent virtual mappings.
 	uint64_t vmap_page_size;
+	// The assigner has released every older context before this advances.
+	uint64_t completed_gen;
 };
 
 _Static_assert(
@@ -349,12 +351,16 @@ dp_config_device_rss_queue_count(
 	struct dp_config *dp_config, uint32_t device_id
 );
 
+// Release remaining contexts after stopping all rounds and the assigner.
+void
+dp_config_release_active(struct dp_config *);
+
 // Prepares a generation for its workers, once per generation, or refuses
 // it.
 //
 // Mounts the virtual mappings of the entities the generation adds, runs
-// the commit handlers of its new config items and the execution-context
-// commit handlers of every worker's context, then retires the mappings of
+// acquires each worker's contexts and commits items on first use,
+// then retires the mappings of
 // the entities it drops and records the commit.
 // Returns 0, also for the generation committed last, or the negative
 // errno of a refusal, which the generation's verdict describes. A refusal
@@ -368,11 +374,11 @@ dp_config_prepare_gen(
 );
 
 // Proposes a built generation to the dataplane and returns its verdict: 0
-// once it is prepared for every worker, or the negative errno of a refusal
-// the generation's verdict describes.
+// once publication and old context cleanup finish, or the negative errno of a
+// refusal the generation's verdict describes.
 //
-// The caller holds the control-plane config lock and publishes the
-// generation only on acceptance, or else frees it. A dataplane with
+// The caller holds the control-plane config lock. The dataplane publishes
+// on acceptance. The caller frees a refused generation. A dataplane with
 // workers of its own prepares the generation on its assigner thread, and
 // the call waits for that verdict with no timeout. A harness that runs
 // worker rounds on request delivers the generation here instead.

@@ -720,13 +720,13 @@ func Test_UpdateModules_UpsertFailureFreesCopy(t *testing.T) {
 	}
 }
 
-// Test_UpdateModules_WaitsForEveryWorker verifies that a publication to
-// workers of their own retires the replaced generation only at the end.
+// Test_UpdateModules_WaitsForInstanceCompletion verifies that the publisher
+// retains the old generation until the instance acknowledges the new one.
 //
-// The test answers the proposal as the dataplane's assigner would. The
-// replaced generation is pinned, so the publication's reference shows in
-// its count, which must stay until the last worker acknowledges.
-func Test_UpdateModules_WaitsForEveryWorker(t *testing.T) {
+// The helper delivers the proposal while the test acknowledges each worker.
+// A pin keeps the old generation alive so its reference count shows when
+// the publisher drops its reference.
+func Test_UpdateModules_WaitsForInstanceCompletion(t *testing.T) {
 	memory := newPublishedFixture(t)
 	instance := memory.Instance()
 	instance.Dp.ExternalWorkerRounds = false
@@ -743,7 +743,15 @@ func Test_UpdateModules_WaitsForEveryWorker(t *testing.T) {
 		defer close(done)
 		return cpconfig.UpdateModules(instance, []*layout.CpModule{module})
 	})
-	proposal := acceptProposal(t, memory, done, &publication)
+	proposal := takeProposal(t, memory, done, &publication)
+	// A failed assertion can leave the helper waiting for a worker.
+	defer func() {
+		if t.Failed() {
+			memory.Abandon()
+		}
+	}()
+	var delivery errgroup.Group
+	delivery.Go(func() error { return memory.Deliver(instance.Dp, proposal) })
 	published := awaitGeneration(t, memory, old, done, &publication)
 	require.Same(t, proposal, published, "the accepted proposal is published")
 
@@ -757,15 +765,17 @@ func Test_UpdateModules_WaitsForEveryWorker(t *testing.T) {
 		default:
 		}
 		worker := workers[idx].Get()
-		worker.ConfigGenEctx.Store(roots[idx].Get())
+		require.Eventually(t, func() bool {
+			return worker.ConfigGenEctx.Load() == roots[idx].Get()
+		}, publishBound, time.Millisecond, "worker %d was not assigned", idx)
 		atomic.StoreUint64(&worker.Gen, published.Gen)
 	}
 	select {
 	case <-done:
 		require.NoError(t, publication.Wait())
+		require.Equal(t, proposal.Gen, atomic.LoadUint64(&instance.Dp.CompletedGen))
+		require.NoError(t, delivery.Wait())
 	case <-time.After(publishBound):
-		// The publication still runs on the dataplane's memory.
-		memory.Abandon()
 		t.Fatalf("the publication did not return within %s", publishBound)
 	}
 	require.Equal(t, uint64(1), atomic.LoadUint64(&old.Refcnt))
@@ -816,26 +826,7 @@ func Test_UpdateModules_RefusedProposalPublishesNothing(t *testing.T) {
 	require.Equal(t, refcnt, atomic.LoadUint64(&before.Published.Refcnt), "the published generation's references")
 }
 
-// acceptProposal takes the generation a running publication proposes to
-// workers of their own and accepts it, as the dataplane's assigner does
-// once it prepared every worker's context.
-//
-// The test fails if the publication, which closes done when it returns,
-// returns first or proposes nothing within the bound.
-func acceptProposal(
-	t *testing.T,
-	memory *publishedFixture,
-	done <-chan struct{},
-	publication *errgroup.Group,
-) *layout.CpConfigGen {
-	t.Helper()
-	proposal := takeProposal(t, memory, done, publication)
-	atomic.StoreUint32(&proposal.Verdict.State, layout.CpConfigGenVerdictAccepted)
-	return proposal
-}
-
-// refuseProposal takes the generation a running publication proposes, as
-// acceptProposal does, and refuses it as the module "a" of the blackhole
+// refuseProposal takes the pending proposal and refuses it as the blackhole
 // type refusing with EIO on worker 1, and returns its number.
 //
 // The verdict's record is written before its refused state, after which

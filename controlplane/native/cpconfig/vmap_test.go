@@ -27,7 +27,7 @@ const (
 	// vmapProbeWorkers matches VMAP_PROBE_WORKERS in vmap_probe.h.
 	vmapProbeWorkers = 2
 	// vmapProbeObjectSize is the size vmap_probe.h asserts for its object.
-	vmapProbeObjectSize = 1280
+	vmapProbeObjectSize = 1288
 )
 
 // vmapProbeStats mirrors C struct dp_vmap_stats (80 bytes).

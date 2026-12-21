@@ -1577,10 +1577,7 @@ run_rejected_program_stays_interpreted_test(
 	return rc;
 }
 
-// The code stays while a generation carries the config, and through a
-// generation that merely stops carrying it; the next commit of a pdump
-// config releases it, and a context derived afterwards runs the filter
-// interpreted, by the same verdicts.
+// The last context release drops the code even before another filter commits.
 static int
 run_native_code_follows_generations_test(
 	struct dataplane_ut *ut,
@@ -1650,17 +1647,16 @@ run_native_code_follows_generations_test(
 		}
 	}
 
-	// A generation without the config frees nothing by itself.
+	// Retiring the standalone context also releases its native filter.
 	if (rc == TEST_SUCCESS) {
 		pdump_test_fixture_retire(&first.fx);
-		if (pdump_filter_code_find(first.fx.config) != code) {
-			LOG(ERROR,
-			    "the native code must stay until a later commit");
+		if (pdump_filter_code_find(first.fx.config) != NULL) {
+			LOG(ERROR, "the native code survived release");
 			rc = TEST_FAILED;
 		}
 	}
 
-	// The next pdump commit finds the config in no generation.
+	// Another filter may reuse the slot.
 	if (rc == TEST_SUCCESS) {
 		rc = build_fixture(
 			ut, module, gen, "lifetime-c", "ip6", &third
@@ -1668,9 +1664,7 @@ run_native_code_follows_generations_test(
 	}
 	if (rc == TEST_SUCCESS &&
 	    pdump_filter_code_find(first.fx.config) != NULL) {
-		LOG(ERROR,
-		    "a later commit must release the native code of a config "
-		    "no generation carries");
+		LOG(ERROR, "a new commit restored a released filter");
 		rc = TEST_FAILED;
 	}
 
@@ -1792,6 +1786,7 @@ run_filter_code_is_the_configs_own_test(
 		module, dp_config, &config, "recycled", other, other_count
 	);
 	pdump_filter_code replaced = pdump_filter_code_find(&config);
+	module->release_handler(dp_config, &config.cp_module);
 
 	free(other);
 	destroy_fixture(&holder);
@@ -1814,8 +1809,7 @@ run_filter_code_is_the_configs_own_test(
 //
 // No test leaves code behind, so the holder's config and all but one of
 // the configs committed here fill the dataplane. The filter past the bound
-// stays interpreted until a commit of a later pass releases the code of
-// configs no generation carries.
+// stays interpreted until another filter releases its slot.
 static int
 run_filter_code_is_bounded_test(
 	struct dataplane_ut *ut,
@@ -1860,21 +1854,19 @@ run_filter_code_is_bounded_test(
 	size_t last = PDUMP_FILTER_CODE_MAX - 1;
 	bool refused = pdump_filter_code_find(&held[last]) == NULL;
 
-	// A commit of a later pass.
-	int installed = dataplane_ut_install_empty_pipeline(ut, "bounded-pass");
+	// Release one filter and retry the one that found the table full.
+	module->release_handler(dp_config, &held[0].cp_module);
 	module->commit_handler(dp_config, &held[last].cp_module);
 	bool compiled = pdump_filter_code_find(&held[last]) != NULL;
 	bool released = pdump_filter_code_find(&held[0]) == NULL;
 	bool kept = pdump_filter_code_find(holder.fx.config) != NULL;
 
+	for (size_t idx = 1; idx < PDUMP_FILTER_CODE_MAX; ++idx) {
+		module->release_handler(dp_config, &held[idx].cp_module);
+	}
 	free(held);
 	destroy_fixture(&holder);
 
-	TEST_ASSERT_EQUAL(
-		(long)installed,
-		0L,
-		"failed to publish the generation of a later pass"
-	);
 	TEST_ASSERT_EQUAL(
 		(long)granted,
 		(long)PDUMP_FILTER_CODE_MAX - 1,
@@ -1884,8 +1876,7 @@ run_filter_code_is_bounded_test(
 	TEST_ASSERT(refused, "the next filter stays interpreted");
 	TEST_ASSERT(
 		released,
-		"a later commit releases the code of a config no generation "
-		"carries"
+		"the released slot must no longer hold the first filter"
 	);
 	TEST_ASSERT(
 		compiled,

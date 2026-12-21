@@ -1368,6 +1368,9 @@ dataplane_stop(struct dataplane *dataplane) {
 	     instance_idx < dataplane->instance_count;
 	     ++instance_idx) {
 		if (dataplane->instances[instance_idx].dp_config != NULL) {
+			dp_config_release_active(
+				dataplane->instances[instance_idx].dp_config
+			);
 			dp_vmap_detach_storage(
 				dataplane->instances[instance_idx].dp_config
 			);

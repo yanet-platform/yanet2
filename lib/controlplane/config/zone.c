@@ -306,8 +306,9 @@ cp_config_gen_report_refusal(
 		"dataplane refused generation %" PRIu64
 		": %s '%.*s:%.*s'%s: %s",
 		config_gen->gen,
-		verdict->kind == CP_CONFIG_GEN_VERDICT_MODULE ? "module"
-							      : "object",
+		verdict->kind == CP_CONFIG_GEN_VERDICT_MODULE	? "module"
+		: verdict->kind == CP_CONFIG_GEN_VERDICT_DEVICE ? "device"
+								: "object",
 		(int)sizeof(verdict->type),
 		verdict->type,
 		(int)sizeof(verdict->name),
@@ -317,8 +318,7 @@ cp_config_gen_report_refusal(
 	);
 }
 
-// Proposes a fully built configuration generation to the dataplane,
-// publishes it once accepted and retires the one it replaces.
+// Retire the old generation only after dataplane publication and cleanup.
 //
 // Failure is reported only by steps that run before publication, the
 // dataplane's refusal included, which leaves the configuration in use
@@ -355,12 +355,6 @@ cp_config_gen_install(
 		cp_config_gen_report_refusal(new_config_gen, rc, err);
 		return -1;
 	}
-
-	// Swap under the publication lock: a reader either names and pins the
-	// old generation before this, or observes the new one after, so the
-	// old generation's pin count can only shrink from here on.
-	cp_config_publish_gen(cp_config, new_config_gen);
-	dp_config_wait_for_gen(dp_config, new_config_gen);
 
 	cp_config_gen_release(cp_config, old_config_gen);
 	spinlock_lock(&cp_config->agent_lock);

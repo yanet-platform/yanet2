@@ -257,14 +257,22 @@ struct pdump_module {
 // Compile the config's filter to native code for its execution contexts.
 //
 // The code embeds the address of a DPDK function, so every dataplane
-// compiles its own when the config first appears in a generation it
-// delivers.
-static void
+// compiles its own when the first context needs the filter.
+static int
 pdump_module_commit(struct dp_config *dp_config, struct cp_module *cp_module) {
 	struct pdump_module_config *config =
 		container_of(cp_module, struct pdump_module_config, cp_module);
 
 	pdump_filter_code_compile(dp_config, config);
+	return 0;
+}
+
+static void
+pdump_module_release(struct dp_config *dp_config, struct cp_module *cp_module) {
+	pdump_filter_code_release(
+		dp_config,
+		container_of(cp_module, struct pdump_module_config, cp_module)
+	);
 }
 
 // Resolve an execution context's worker entry in the linked ring and the
@@ -360,6 +368,7 @@ new_module_pdump() {
 	);
 	module->module.handler = pdump_handle_packets;
 	module->module.commit_handler = pdump_module_commit;
+	module->module.release_handler = pdump_module_release;
 	module->module.commit_ectx_handler = pdump_module_commit_ectx;
 	module->module.prepared_size = sizeof(struct pdump_prepared);
 
