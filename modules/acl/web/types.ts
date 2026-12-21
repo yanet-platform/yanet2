@@ -1,6 +1,6 @@
-import type { Rule, ActionKind, RuleKind } from '@yanet/core/api/acl';
+import type { Rule, ActionKind, RuleKind, Fragment } from '@yanet/core/api/acl';
 
-export type { Rule, ActionKind, RuleKind };
+export type { Rule, ActionKind, RuleKind, Fragment };
 
 /** Display item produced by rulesToNgItems — one per rule in the draft. */
 export interface RuleItem {
@@ -20,6 +20,8 @@ export interface RuleItem {
 export interface RuleDraft {
     /** The declared kind of the edited rule, carried through the edit. */
     kind: RuleKind | undefined;
+    /** The fragment condition of the edited rule, carried through the edit. */
+    fragment: Fragment | undefined;
     /**
      * The edited rule was loaded with an empty port side: a side the
      * edit leaves blank stays empty - matches nothing - instead of
@@ -40,6 +42,7 @@ export interface RuleDraft {
 
 export const emptyDraft = (): RuleDraft => ({
     kind: undefined,
+    fragment: undefined,
     loadedEmptyPorts: false,
     sourceCidrs: ['0.0.0.0/0', '::/0'],
     dstCidrs: ['0.0.0.0/0', '::/0'],

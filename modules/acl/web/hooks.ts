@@ -1,5 +1,5 @@
 import type { Rule, PortRange, VlanRange, ProtoRange, Action } from '@yanet/core/api/acl';
-import { ActionKind, ABSENT_ANY_KINDS } from '@yanet/core/api/acl';
+import { ActionKind, ABSENT_ANY_KINDS, isFragmentFrag } from '@yanet/core/api/acl';
 import { formatRange } from '@yanet/core/utils';
 import type { RuleDraft, RuleItem } from './types';
 import { parseRangesRaw, parseProtoRangesRaw, partitionCidrsToTyped } from './parseHelpers';
@@ -102,8 +102,11 @@ export const expandRule = (rule: Rule): {
     const isDeadProto = !isL2 && !absentAny && (rule.proto_ranges?.length ?? 0) === 0;
     // isDeadPorts: an IP rule of an unspecified kind with an empty port side matches no
     // traffic — every path of it resolves through the ports or requires the unrestricted
-    // ones, and only a declared kind spells the absent side the wildcard.
-    const isDeadPorts = !isL2 && !absentAny &&
+    // ones, and only a declared kind spells the absent side the wildcard. A fragment
+    // rule resolves through the plain path outright: its ports are not defined for a
+    // non-initial fragment and never restrict it.
+    const isFrag = isFragmentFrag(rule.fragment);
+    const isDeadPorts = !isL2 && !absentAny && !isFrag &&
         ((rule.src_port_ranges?.length ?? 0) === 0 || (rule.dst_port_ranges?.length ?? 0) === 0);
     const isDead = isDeadIp || isDeadProto || isDeadPorts;
 
@@ -112,9 +115,11 @@ export const expandRule = (rule: Rule): {
         isEmptySrc: sourceCidrs.length === 0,
         dstCidrs,
         srcPortRanges,
-        isAnySrcPort: coversAllPorts(rule.src_port_ranges ?? []) || (absentAny && (rule.src_port_ranges ?? []).length === 0),
+        isAnySrcPort: coversAllPorts(rule.src_port_ranges ?? []) ||
+            ((absentAny || isFrag) && (rule.src_port_ranges ?? []).length === 0),
         dstPortRanges,
-        isAnyDstPort: coversAllPorts(rule.dst_port_ranges ?? []) || (absentAny && (rule.dst_port_ranges ?? []).length === 0),
+        isAnyDstPort: coversAllPorts(rule.dst_port_ranges ?? []) ||
+            ((absentAny || isFrag) && (rule.dst_port_ranges ?? []).length === 0),
         protoRanges,
         isAnyProto: coversAllProtos(rule.proto_ranges ?? []) || (absentAny && (rule.proto_ranges ?? []).length === 0),
         vlanRanges,
@@ -227,6 +232,7 @@ export const draftToRule = (draft: RuleDraft): Rule => {
     };
     return {
         kind: draft.kind,
+        fragment: draft.fragment,
         actions,
         counter: draft.counter || undefined,
         devices: draft.deviceNames.map(name => ({ name })),
@@ -246,6 +252,7 @@ export const ruleToDraft = (rule: Rule): RuleDraft => {
     const expanded = expandRule(rule);
     return {
         kind: rule.kind,
+        fragment: rule.fragment,
         loadedEmptyPorts:
             (rule.src_port_ranges?.length ?? 0) === 0 || (rule.dst_port_ranges?.length ?? 0) === 0,
         sourceCidrs: [...expanded.sourceCidrs],

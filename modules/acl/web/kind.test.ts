@@ -100,6 +100,27 @@ describe('expandRule reads the declared kind', () => {
         expect(expandRule({ ...emptyPorts, kind: 'RULE_KIND_L3' }).isAnySrcPort).toBe(true);
     });
 
+    it('a fragment rule with an empty port side stays alive: its ports never restrict it', () => {
+        const frag: Rule = {
+            sources4: ['10.0.0.0/8'],
+            destinations4: ['192.0.2.0/24'],
+            proto_ranges: [{ from: 0, to: 65535 }],
+            fragment: { kind: 2 },
+        };
+        const expanded = expandRule(frag);
+        expect(expanded.isDead).toBe(false);
+        expect(expanded.isDeadPorts).toBe(false);
+        expect(expanded.isAnySrcPort).toBe(true);
+
+        const byName = expandRule({ ...frag, fragment: { kind: 'FRAGMENT_KIND_FRAG' } });
+        expect(byName.isDeadPorts).toBe(false);
+    });
+
+    it('the fragment condition of an edited rule carries through the drawer', () => {
+        const draft = ruleToDraft({ fragment: { kind: 2 } });
+        expect(draftToRule(draft).fragment).toEqual({ kind: 2 });
+    });
+
     it('a declared kind with absent protocols reads them as any', () => {
         const expanded = expandRule({ kind: 'RULE_KIND_L4', sources4: ['10.0.0.0/8'] });
         expect(expanded.isAnyProto).toBe(true);

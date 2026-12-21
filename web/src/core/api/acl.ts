@@ -39,6 +39,18 @@ export interface Action {
     kind?: ActionKind;
 }
 
+/**
+ * Fragment condition of a rule. The kind travels as the proto enum,
+ * a number or its declared name depending on the gateway encoding.
+ */
+export interface Fragment {
+    kind?: number | string;
+}
+
+/** Reports whether the fragment condition matches non-initial fragments. */
+export const isFragmentFrag = (fragment?: Fragment): boolean =>
+    fragment?.kind === 2 || fragment?.kind === 'FRAGMENT_KIND_FRAG';
+
 /** Declared rule kind: the network layers a rule speaks about. */
 export type RuleKind =
     | 'RULE_KIND_UNSPECIFIED'
@@ -51,6 +63,7 @@ export const ABSENT_ANY_KINDS: ReadonlySet<RuleKind> = new Set(['RULE_KIND_L3', 
 
 export interface Rule {
     kind?: RuleKind;
+    fragment?: Fragment;
     actions?: Action[];
     counter?: string;
     devices?: Device[];

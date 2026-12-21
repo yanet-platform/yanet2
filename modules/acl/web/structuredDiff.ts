@@ -10,6 +10,7 @@ const fmtAction = (a: Action): string => String(a.kind ?? 0);
 /** Field names that participate in equality comparison. */
 type RuleField =
     | 'kind'
+    | 'fragment'
     | 'actions'
     | 'counter'
     | 'srcs'
@@ -23,6 +24,7 @@ type RuleField =
 /** Human-readable labels for display in the diff UI. */
 export const RULE_FIELD_LABELS: Record<RuleField, string> = {
     kind: 'Kind',
+    fragment: 'Fragment',
     actions: 'Actions',
     counter: 'Counter',
     srcs: 'Sources',
@@ -36,6 +38,7 @@ export const RULE_FIELD_LABELS: Record<RuleField, string> = {
 
 const RULE_FIELDS: RuleField[] = [
     'kind',
+    'fragment',
     'actions',
     'counter',
     'srcs',
@@ -52,6 +55,8 @@ const fieldValues = (rule: Rule, field: RuleField): string[] => {
     switch (field) {
         case 'kind':
             return [rule.kind ?? ''];
+        case 'fragment':
+            return [String(rule.fragment?.kind ?? '')];
         case 'actions':
             return (rule.actions ?? []).map(fmtAction);
         case 'counter':

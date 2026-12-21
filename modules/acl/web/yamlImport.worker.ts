@@ -21,6 +21,7 @@ interface YamlAction {
 /** Raw shape of a rule entry in the YAML schema. */
 interface YamlRule {
     kind?: unknown;
+    fragment?: unknown;
     srcs?: unknown;
     dsts?: unknown;
     sources4?: unknown;
@@ -117,12 +118,19 @@ const convertRow = (r: unknown): Rule => {
         ? row.kind as RuleKind
         : undefined;
 
+    // The fragment condition travels as its object form.
+    const fragmentRaw = (r as YamlRule).fragment;
+    const fragment = fragmentRaw && typeof fragmentRaw === 'object' && 'kind' in fragmentRaw
+        ? fragmentRaw as Rule['fragment']
+        : undefined;
+
     // A port side the entry leaves out stays empty: an empty range
     // list matches nothing, and the file keeps saying exactly that.
     // The blank-field wildcard is the drawer's authoring default
     // alone - activating a dead rule is an edit, not an import.
     return {
         kind,
+        fragment,
         sources4: sources.v4,
         sources6: sources.v6,
         destinations4: destinations.v4,
