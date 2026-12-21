@@ -3,6 +3,7 @@ package aclshm
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/yanet-platform/xnetip"
 
@@ -64,23 +65,15 @@ func transportByteConstrained(transports []*aclpb.Transport) bool {
 // a protocol without a byte - UDP - exports as its zero subtype pin,
 // the point its packets resolve at.
 func l3TransportByteConstrained(ranges filter.ProtoRanges) bool {
-	has := func(span filter.ProtoRange) bool {
-		for _, r := range ranges {
-			if r == span {
-				return true
-			}
-		}
-		return false
-	}
 	for _, r := range ranges {
 		lo, hi := r.From&0xff, r.To&0xff
 		base := r.From & 0xff00
 		switch {
 		case lo == 0 && hi == 0xff:
 			// a whole transport byte span
-		case lo == 0 && hi == 0x7f && has(filter.ProtoRange{From: base | 0x80, To: base | 0xff}):
+		case lo == 0 && hi == 0x7f && slices.Contains(ranges, filter.ProtoRange{From: base | 0x80, To: base | 0xff}):
 			// the low half of the split whole byte span
-		case lo == 0x80 && hi == 0xff && has(filter.ProtoRange{From: base, To: base | 0x7f}):
+		case lo == 0x80 && hi == 0xff && slices.Contains(ranges, filter.ProtoRange{From: base, To: base | 0x7f}):
 			// the high half of the split whole byte span
 		case r.From == r.To && lo == 0 && uint8(base>>8) != ipProtoTCP &&
 			uint8(base>>8) != ipProtoICMPv4 && uint8(base>>8) != ipProtoICMPv6:
