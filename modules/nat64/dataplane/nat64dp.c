@@ -12,6 +12,7 @@
  */
 
 /* System headers */
+#include <netinet/icmp6.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -30,6 +31,7 @@
 #include "lib/dataplane/module/module.h"
 #include "lib/dataplane/module/packet_front.h"
 #include "lib/dataplane/packet/data.h"
+#include "lib/dataplane/packet/icmp.h"
 #include "lib/dataplane/packet/nat64/nat64.h"
 #include "lib/dataplane/packet/nat64/nat64_log.h"
 #include "lib/dataplane/packet/packet.h"
@@ -53,7 +55,7 @@
  * @note The function assumes the IPv6 address is in network byte order
  */
 static struct ip4to6 *
-find_ip6to4(struct nat64_module_config *config, uint8_t *ip6) {
+find_ip6to4(const struct nat64_module_config *config, const uint8_t *ip6) {
 	if (!config || !ip6) {
 		return NULL;
 	}
@@ -70,6 +72,38 @@ find_ip6to4(struct nat64_module_config *config, uint8_t *ip6) {
 	}
 
 	return &ADDR_OF(&config->mappings.list)[index];
+}
+
+static const uint32_t *
+find_quoted_dst(
+	const struct nat64_module_config *config,
+	struct packet *packet,
+	const struct rte_ipv6_hdr *ip
+) {
+	if (packet->transport_header.type != IPPROTO_ICMPV6) {
+		return NULL;
+	}
+
+	size_t offset = packet->transport_header.offset;
+	size_t quote_end =
+		offset + sizeof(struct yanet_icmp6_hdr) + sizeof(*ip);
+	size_t ip_end = packet->network_header.offset + sizeof(*ip) +
+			rte_be_to_cpu_16(ip->payload_len);
+	if (quote_end > ip_end || quote_end > packet_data_len(packet)) {
+		return NULL;
+	}
+
+	const struct yanet_icmp6_hdr *icmp = rte_pktmbuf_mtod_offset(
+		packet_to_mbuf(packet), const struct yanet_icmp6_hdr *, offset
+	);
+	const struct rte_ipv6_hdr *quote = (const void *)(icmp + 1);
+	if ((icmp->icmp6_type & ICMP6_INFOMSG_MASK) ||
+	    rte_ipv6_check_version(quote) != 0) {
+		return NULL;
+	}
+
+	const struct ip4to6 *mapping = find_ip6to4(config, quote->dst_addr.a);
+	return mapping ? &mapping->ip4 : NULL;
 }
 
 /**
@@ -246,7 +280,11 @@ nat64_handle_v6(
 			: 2
 	);
 	struct nat64_ctx ctx = nat64_ctx_from_config(nat64_config, prepared);
-	return nat64_translate_v6_to_v4(&ctx, packet, new_src_addr->ip4);
+	const uint32_t *quoted_dst =
+		find_quoted_dst(nat64_config, packet, ipv6_header);
+	return nat64_translate_v6_to_v4(
+		&ctx, packet, new_src_addr->ip4, quoted_dst
+	);
 }
 
 /**

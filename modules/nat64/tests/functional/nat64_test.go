@@ -806,8 +806,8 @@ func TestNAT64_ICMPv6PacketTooBigToICMPv4FragNeeded(t *testing.T) {
 		Version:    6,
 		HopLimit:   32,
 		NextHeader: layers.IPProtocolUDP,
-		SrcIP:      net.ParseIP("2001:db8::30"),
-		DstIP:      net.ParseIP("2001:db8::198.51.100.2"),
+		SrcIP:      net.ParseIP("2001:db8::198.51.100.2"),
+		DstIP:      net.ParseIP("2001:db8::30"),
 	}
 	innerUDP := layers.UDP{SrcPort: 2233, DstPort: 3344}
 	require.NoError(t, innerUDP.SetNetworkLayerForChecksum(&innerIP6))
@@ -885,8 +885,8 @@ func TestNAT64_ICMPv6PacketTooBigMTUFloor(t *testing.T) {
 				Version:    6,
 				HopLimit:   32,
 				NextHeader: layers.IPProtocolUDP,
-				SrcIP:      net.ParseIP("2001:db8::30"),
-				DstIP:      net.ParseIP("2001:db8::198.51.100.2"),
+				SrcIP:      net.ParseIP("2001:db8::198.51.100.2"),
+				DstIP:      net.ParseIP("2001:db8::30"),
 			}
 			innerUDP := layers.UDP{SrcPort: 2233, DstPort: 3344}
 			require.NoError(t, innerUDP.SetNetworkLayerForChecksum(&innerIP6))
@@ -2620,6 +2620,8 @@ func Test_NAT64_TranslatesFragmentationNeededQuotingATruncatedDatagram(t *testin
 // translated as far as it was quoted: the quoted header declares the whole
 // datagram and the UDP checksum is the one of all of it.
 func Test_NAT64_TranslatesPacketTooBigQuotingTheStartOfAUDPDatagram(t *testing.T) {
+	// The router sending the error and the server in its quote have distinct mappings.
+	server := nat64EmbeddedMappings[1]
 	for _, tc := range []struct {
 		name    string
 		payload int // payload bytes of the datagram quoted
@@ -2630,10 +2632,10 @@ func Test_NAT64_TranslatesPacketTooBigQuotingTheStartOfAUDPDatagram(t *testing.T
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			harness, _ := setupNAT64EmbeddedHarness(t)
-			whole6 := quotedV6(t, layers.IPProtocolUDP, quoteOuter6, quoteHost6, nil, tc.payload)
+			whole6 := quotedV6(t, layers.IPProtocolUDP, quoteOuter6, server.IPv6.As16(), nil, tc.payload)
 			// A datagram longer than 1260 bytes is quoted with the
 			// don't-fragment flag its translation carries.
-			header := ipv4(layers.IPProtocolUDP, nat64EmbeddedOuterIPv4, quoteHost4)
+			header := ipv4(layers.IPProtocolUDP, nat64EmbeddedOuterIPv4, server.IPv4.As4())
 			if tc.payload+8+20 > dontFragmentAbove {
 				header.Flags = layers.IPv4DontFragment
 			}
