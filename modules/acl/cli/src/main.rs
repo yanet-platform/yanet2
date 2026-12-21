@@ -821,7 +821,7 @@ rules:
         // A declared l4 rule leaving the protocols absent and
         // restricting a port stays alive: the absent protocols are the
         // whole encoded domain, TCP and UDP included.
-        let portOnly = r#"
+        let port_only = r#"
 rules:
   - kind: RULE_KIND_L4
     actions:
@@ -834,7 +834,7 @@ rules:
       - from: 443
         to: 443
 "#;
-        let config: ACLConfig = serde_yaml::from_str(portOnly).expect("a declared kind must parse");
+        let config: ACLConfig = serde_yaml::from_str(port_only).expect("a declared kind must parse");
         let text = format!("{}", RuleLine::new(&config.rules[0], false));
         assert!(
             !text.contains("none"),
