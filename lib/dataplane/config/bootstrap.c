@@ -62,6 +62,7 @@ dp_storage_init(
 
 	dp_config->workers = NULL;
 	dp_config->worker_count = 0;
+	dp_config->vmap_page_size = 0;
 
 	struct cp_config *cp_config =
 		(struct cp_config *)((uintptr_t)storage + dp_memory);
@@ -108,6 +109,7 @@ dp_storage_init(
 	// honest.
 	spinlock_init(&cp_config->gen_lock);
 	spinlock_init(&cp_config->agent_lock);
+	cp_config->next_vmap_id = 0;
 	cp_config->proposal = NULL;
 
 	SET_OFFSET_OF(&dp_config->cp_config, cp_config);

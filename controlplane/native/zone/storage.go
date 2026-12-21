@@ -24,10 +24,14 @@ package zone
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
+	"runtime"
 	"sync/atomic"
 	"syscall"
 	"unsafe"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 )
@@ -52,8 +56,11 @@ var ErrVersionMismatch = errors.New("dataplane shared memory version differs")
 // Storage is the storage file of one dataplane mapped into this process.
 type Storage struct {
 	data []byte
+	file *os.File
 	// borrowed marks memory this package did not map.
 	borrowed bool
+	// ownsFile marks a backing file descriptor opened on attach.
+	ownsFile bool
 	// Instances holds the dataplane instances, one per NUMA node.
 	Instances []*Instance
 }
@@ -65,26 +72,61 @@ type Instance struct {
 	Dp    *layout.DpConfig
 	Cp    *layout.CpConfig
 	// memory is the instance's whole storage extent.
-	memory            []byte
+	memory []byte
+	// file is the backing storage file, or nil for memory-only fixtures.
+	file *os.File
+	// fileOffset is the byte offset of the instance inside the backing file.
+	fileOffset        uint64
 	counterSelections counterSelectionCache
 }
 
-// Attach maps the storage file at path and finds its ready instances.
+// MappedRegion holds a temporary contiguous virtual mapping over discontiguous
+// shared-memory extents in this process.
+//
+// Nothing derived from the mapped bytes may be used after closing the region.
+type MappedRegion struct {
+	data []byte
+}
+
+// Bytes returns the contiguous byte slice covering the mapped extents.
+func (m *MappedRegion) Bytes() []byte {
+	return m.data
+}
+
+// Close unmaps the temporary virtual reservation.
+//
+// Repeated calls do nothing.
+func (m *MappedRegion) Close() error {
+	data := m.data
+	m.data = nil
+	if len(data) == 0 {
+		return nil
+	}
+	return unix.MunmapPtr(unsafe.Pointer(&data[0]), uintptr(len(data)))
+}
+
+// Attach maps the storage file at the given path and finds its ready
+// instances.
+//
+// The backing file descriptor stays open until the storage is closed so callers
+// can map multi-extent buffers on demand.
 func Attach(path string) (*Storage, error) {
 	file, err := os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
 		return nil, err
 	}
-	defer file.Close()
 	info, err := file.Stat()
 	if err != nil {
+		_ = file.Close()
 		return nil, err
 	}
 	// The dataplane creates the file before sizing and initializing it.
 	if info.Size() == 0 {
+		_ = file.Close()
 		return nil, fmt.Errorf("%w: %s is empty", ErrNotReady, path)
 	}
 	if info.Size() < int64(unsafe.Sizeof(layout.DpConfig{})) {
+		_ = file.Close()
 		return nil, fmt.Errorf("%s: %d bytes cannot hold a dataplane zone", path, info.Size())
 	}
 	data, err := syscall.Mmap(
@@ -92,9 +134,10 @@ func Attach(path string) (*Storage, error) {
 		syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED,
 	)
 	if err != nil {
+		_ = file.Close()
 		return nil, &os.PathError{Op: "map", Path: path, Err: err}
 	}
-	m := &Storage{data: data}
+	m := &Storage{data: data, file: file, ownsFile: true}
 	if err := m.findInstances(); err != nil {
 		_ = m.Close()
 		return nil, err
@@ -106,26 +149,144 @@ func Attach(path string) (*Storage, error) {
 // such as the arena of an in-process dataplane. The caller keeps the
 // memory alive and owns it; Close leaves it alone.
 func FromMemory(data []byte) (*Storage, error) {
+	return FromMemoryWithFile(data, nil)
+}
+
+// FromMemoryWithFile reads storage already in this process's memory together
+// with its backing file descriptor.
+//
+// The caller retains ownership of both the memory and the file descriptor.
+// Closing the returned storage leaves both untouched.
+func FromMemoryWithFile(data []byte, file *os.File) (*Storage, error) {
 	if uintptr(len(data)) < unsafe.Sizeof(layout.DpConfig{}) {
 		return nil, fmt.Errorf("%d bytes cannot hold a dataplane zone", len(data))
 	}
-	m := &Storage{data: data, borrowed: true}
+	m := &Storage{data: data, file: file, borrowed: true}
 	if err := m.findInstances(); err != nil {
 		return nil, err
 	}
 	return m, nil
 }
 
-// Close unmaps the storage; nothing read from it may be used afterwards.
-// A second call does nothing.
+// Close unmaps owned storage and closes any backing file descriptor opened on
+// attach.
+//
+// Nothing read from the storage may be used afterwards. Repeated calls do
+// nothing.
 func (m *Storage) Close() error {
 	m.Instances = nil
 	data := m.data
 	m.data = nil
-	if m.borrowed || data == nil {
-		return nil
+	file := m.file
+	m.file = nil
+	ownsFile := m.ownsFile
+	m.ownsFile = false
+	var err error
+	if !m.borrowed && data != nil {
+		err = errors.Join(err, syscall.Munmap(data))
 	}
-	return syscall.Munmap(data)
+	if ownsFile && file != nil {
+		err = errors.Join(err, file.Close())
+	}
+	return err
+}
+
+// extentRun is a run of extents that follow each other in the backing file,
+// which one mapping covers.
+type extentRun struct {
+	FileOffset int64
+	Bytes      uint64
+}
+
+// MapExtents stitches discontiguous page-aligned shared-memory extents from
+// the instance's backing file into one temporary contiguous virtual mapping.
+//
+// Extents that follow each other in the backing file share one mapping. The
+// caller must close the returned region before discarding it. Failures
+// return the underlying system call error without leaking virtual memory
+// areas.
+func (m *Instance) MapExtents(extents []layout.ShmVmapExtent) (*MappedRegion, error) {
+	if len(extents) == 0 {
+		return nil, syscall.EINVAL
+	}
+	if m.file == nil {
+		return nil, syscall.EBADF
+	}
+	pageSize := m.Dp.VmapPageSize
+	hostPage := uint64(os.Getpagesize())
+	if pageSize == 0 || pageSize&(pageSize-1) != 0 || pageSize < hostPage {
+		return nil, syscall.EINVAL
+	}
+
+	base := uintptr(unsafe.Pointer(&m.memory[0]))
+	var totalBytes uint64
+	runs := make([]extentRun, 0, len(extents))
+	for idx := range extents {
+		block := unsafe.Pointer(extents[idx].Block.Get())
+		size := extents[idx].Bytes
+		if block == nil || size == 0 || size%pageSize != 0 || !contains(m.memory, block, uintptr(size)) {
+			return nil, syscall.EINVAL
+		}
+		relativeOffset := uint64(uintptr(block) - base)
+		if relativeOffset > math.MaxUint64-m.fileOffset {
+			return nil, syscall.EINVAL
+		}
+		fileOffset := m.fileOffset + relativeOffset
+		if fileOffset%pageSize != 0 || fileOffset > math.MaxInt64 {
+			return nil, syscall.EINVAL
+		}
+		if size > math.MaxUint64-totalBytes {
+			return nil, syscall.EINVAL
+		}
+		totalBytes += size
+		if last := len(runs) - 1; last >= 0 && uint64(runs[last].FileOffset)+runs[last].Bytes == fileOffset {
+			runs[last].Bytes += size
+			continue
+		}
+		runs = append(runs, extentRun{FileOffset: int64(fileOffset), Bytes: size})
+	}
+	if totalBytes > uint64(math.MaxInt) {
+		return nil, syscall.EINVAL
+	}
+
+	// Reserve through the backing file, whose page size the kernel aligns a
+	// mapping to. No reservation is charged to the huge page pool, and the
+	// extents replace the whole range, so the reserve never faults.
+	fd := int(m.file.Fd())
+	reserve, err := unix.MmapPtr(
+		fd,
+		runs[0].FileOffset,
+		nil,
+		uintptr(totalBytes),
+		unix.PROT_NONE,
+		unix.MAP_PRIVATE|unix.MAP_NORESERVE,
+	)
+	if err != nil {
+		runtime.KeepAlive(m.file)
+		return nil, err
+	}
+
+	mapped := unsafe.Slice((*byte)(reserve), totalBytes)
+	var cursor uintptr
+	for _, run := range runs {
+		_, err := unix.MmapPtr(
+			fd,
+			run.FileOffset,
+			unsafe.Add(reserve, cursor),
+			uintptr(run.Bytes),
+			unix.PROT_READ|unix.PROT_WRITE,
+			unix.MAP_SHARED|unix.MAP_FIXED|unix.MAP_POPULATE,
+		)
+		if err != nil {
+			_ = unix.MunmapPtr(reserve, uintptr(totalBytes))
+			runtime.KeepAlive(m.file)
+			return nil, err
+		}
+		cursor += uintptr(run.Bytes)
+	}
+	_ = unix.Madvise(mapped, unix.MADV_DONTDUMP)
+	runtime.KeepAlive(m.file)
+	return &MappedRegion{data: mapped}, nil
 }
 
 // Contains reports whether size bytes at address lie inside the mapping.
@@ -190,10 +351,12 @@ func (m *Storage) findInstances() error {
 			return fmt.Errorf("instance %d: control-plane zone outside the instance", idx)
 		}
 		m.Instances = append(m.Instances, &Instance{
-			Index:  idx,
-			Dp:     dp,
-			Cp:     cp,
-			memory: memory,
+			Index:      idx,
+			Dp:         dp,
+			Cp:         cp,
+			memory:     memory,
+			file:       m.file,
+			fileOffset: uint64(offset),
 		})
 		offset += uintptr(dp.StorageSize)
 	}

@@ -54,7 +54,7 @@ modules/<name>/
 
 Active modules: `route, acl, l3b, blackhole, forward, decap, nat64, fwstate, dscp, pdump, route-mpls, mirror, unrdup`. L3B object builders live under `objects/l3b/controlplane/`; their layouts and type registration live in `modules/l3b/dataplane/`. Dataplane symbols are exported via meson `--require-defined=new_module_<name>`.
 
-Shared-memory pattern: `modulebase.NewNativeBase` agent → `<name>shm.NewConfig` builds the config without cgo → `cpconfig.UpdateModules` publishes it; the dataplane reads it atomically. Exported Go APIs whose arguments index C arrays (device IDs, queue/worker indices) validate the range in Go.
+Shared-memory pattern: `modulebase.NewNativeBase` agent → `<name>shm.NewConfig` builds the config without cgo → `cpconfig.UpdateModules` publishes it; the dataplane reads it atomically. Exported Go APIs whose arguments index C arrays (device IDs, queue/worker indices) validate the range in Go. Multi-extent `shm.VSlice` elements hold no pointers, except self-relative ones into the same slice written through `sdk.MapVSlice`.
 
 Rust CLI: a CLI is registered in THREE places that move together — root `Cargo.toml` members, root `Makefile` (`CLI_CORE_MODULES` / `CLI_MODULES`), `debian/yanet2-cli.install`; a miss in the last two builds green and is never installed. Private CLIs are standalone workspaces.
 

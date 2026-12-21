@@ -54,6 +54,10 @@ struct dataplane_ut_stage_round {
 struct dataplane_ut {
 	void *arena;
 	size_t arena_size;
+	size_t arena_map_size;
+	// Backing memfd owned by the harness when storage is self-allocated,
+	// or -1 when the caller supplied storage.
+	int storage_fd;
 	// Whether the harness allocated the arena and frees it, rather than
 	// its caller owning it.
 	bool owns_arena;

@@ -21,6 +21,7 @@ if yanet_go_binaries and native_layout_enabled
     build_by_default: true,
   )
   native_test_deps += native_dataplane_helper
-  # The client's own tests load the harness loader test's plugin.
+  # The client's own tests load the harness loader and vmap probe plugins.
   native_test_deps += loader_probe_plugin
+  native_test_deps += vmap_probe_plugin
 endif

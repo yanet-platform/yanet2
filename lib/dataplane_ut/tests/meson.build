@@ -117,6 +117,7 @@ foreach fixture, cases : worker_tx_cases
 endforeach
 
 subdir('loader_plugin')
+subdir('vmap_plugin')
 
 loader_test = executable(
   'loader_test',

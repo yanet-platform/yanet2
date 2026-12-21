@@ -27,6 +27,7 @@
 #include "common/memory_address.h"
 #include "common/memory_block.h"
 #include "lib/controlplane/config/zone.h"
+#include "lib/dataplane/config/vmap.h"
 #include "lib/dataplane/config/zone.h"
 #include "lib/dataplane/packet/data.h"
 #include "lib/dataplane/worker/counters.h"
@@ -498,7 +499,21 @@ run(const struct dataplane_helper_request *req,
 		}
 		scratch = address;
 		ut = dataplane_ut_new(address);
-		return ut == NULL ? -EINVAL : 0;
+		if (ut == NULL) {
+			return -EINVAL;
+		}
+		if (dp_vmap_attach_storage(
+			    ut->dp_config,
+			    dataplane_helper_storage_FD,
+			    storage,
+			    0,
+			    ut->dp_config->storage_size
+		    ) != 0) {
+			dataplane_ut_free(ut);
+			ut = NULL;
+			return -EINVAL;
+		}
+		return 0;
 	case dataplane_helper_op_deliver:
 		return dp_config_deliver_gen(
 			(struct dp_config *)storage, address
@@ -668,9 +683,9 @@ main(void) {
 	uint8_t *storage = map_storage(size);
 	if (storage == NULL) {
 		perror("dataplane helper: map the storage");
+		close(dataplane_helper_storage_FD);
 		return 1;
 	}
-	close(dataplane_helper_storage_FD);
 	channel = (void *)(storage + ((size - sizeof(*channel)) & ~(size_t)63));
 	if ((size_t)((uint8_t *)channel - storage) >=
 	    DATAPLANE_HELPER_BATCH_MEMORY) {
@@ -745,9 +760,11 @@ main(void) {
 		int64_t status = report->status;
 		publish(&channel->reply_sequence, sequence);
 		if (start && status != 0) {
+			close(dataplane_helper_storage_FD);
 			return 1;
 		}
 		if (req.op == dataplane_helper_op_quit) {
+			close(dataplane_helper_storage_FD);
 			return 0;
 		}
 	}
