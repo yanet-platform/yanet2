@@ -142,6 +142,18 @@ pub struct LpmRef<'p, const K: usize> {
 }
 
 impl<'p, const K: usize> LpmRef<'p, K> {
+    /// Reports whether the table holds no page, as a zeroed one that no
+    /// build wrote resolves.
+    ///
+    /// Every key of such a table finds `None`, so a module whose control
+    /// plane builds a tree only when it has ranges to insert can skip its
+    /// lookups. A built tree holds at least its root page, even with no
+    /// range inserted.
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.pages.is_empty()
+    }
+
     /// Looks a big-endian key up, bit for bit like the C `lpm_lookup`, and
     /// finds `None` when no inserted range covers it.
     ///

@@ -47,6 +47,18 @@ fn three_pages() -> [Page; 3] {
 /// The keys of the tests: both leaves and both misses.
 const KEYS: [[u8; 4]; 4] = [[10, 0, 7, 7], [10, 1, 3, 4], [11, 0, 0, 0], [10, 2, 0, 0]];
 
+/// verifies that only a table of no pages is empty, while a root page
+/// that maps no value is not.
+#[test]
+fn test_is_empty_only_without_pages() {
+    let root = [[u32::MAX; 256]];
+    let pages = three_pages();
+
+    assert!(table::<4>(&[]).is_empty());
+    assert!(!table::<4>(&root).is_empty());
+    assert!(!table::<4>(&pages).is_empty());
+}
+
 /// verifies that the lookup walks the pages to the leaf of each key, or to
 /// none.
 #[test]
