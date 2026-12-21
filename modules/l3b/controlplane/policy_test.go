@@ -13,8 +13,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
-	"github.com/yanet-platform/yanet2/controlplane/native/agent"
-	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
@@ -85,16 +83,7 @@ func Test_L3BModule_Policy(t *testing.T) {
 		CreatePermitLifetimeMs: new(uint32(30000)),
 		SessionTimeouts:        &l3b.TCPTimeoutConfig{TCP: new(uint32(7)), Syn: new(uint32(0)), TimeWait: new(uint32(99))},
 	}
-	var publisher *l3b.ModulePublisher
-	factory := func(owner *agent.Agent, options ...cpconfig.UpdateOption) l3b.BackendV2 {
-		require.NoError(t, dataplane.UseAllocatorMapping(owner.Instance))
-		require.NoError(t, cpconfig.UpdateModules(owner.Instance, nil, options...))
-		publisher = l3b.NewModulePublisher(owner, options...)
-		return publisher
-	}
-	connection := startConfiguredGateway(t, config, pb.L3BService_ServiceDesc.ServiceName,
-		l3b.WithV2Backend(factory), l3b.WithUpdateOptions(cpconfig.WithDelivery(dataplane.Deliver)),
-	)
+	connection, publisher := startConfiguredGateway(t, config, dataplane)
 	client := pb.NewL3BServiceClient(connection)
 	ctx := t.Context()
 	permit := func(kind pb.Kind, name string) []byte {
@@ -267,7 +256,7 @@ func Test_L3BModule_Policy(t *testing.T) {
 	before, err := client.GetServiceStatus(ctx, query)
 	require.NoError(t, err)
 	require.NotEmpty(t, before.Page.Cohort)
-	successor := startConfiguredGateway(t, config, pb.L3BService_ServiceDesc.ServiceName)
+	successor, _ := startConfiguredGateway(t, config, nil)
 	next := pb.NewL3BServiceClient(successor)
 	refused(next, service.Name, continuation, codes.Aborted)
 	damaged := append([]byte(nil), continuation...)

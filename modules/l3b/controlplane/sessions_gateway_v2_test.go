@@ -16,8 +16,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
-	"github.com/yanet-platform/yanet2/controlplane/native/agent"
-	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/statemap"
@@ -44,16 +42,7 @@ func sessionGatewayWithPublisher(t *testing.T) (*nativetest.Dataplane, pb.L3BSer
 	config := l3b.DefaultConfig()
 	config.MemoryPath = xcfg.MustNonEmptyString(files[0])
 	config.InstanceID = xcfg.NewRequired(uint32(0))
-	var publisher *l3b.ModulePublisher
-	factory := func(owner *agent.Agent, options ...cpconfig.UpdateOption) l3b.BackendV2 {
-		require.NoError(t, dataplane.UseAllocatorMapping(owner.Instance))
-		require.NoError(t, cpconfig.UpdateModules(owner.Instance, nil, options...))
-		publisher = l3b.NewModulePublisher(owner, options...)
-		return publisher
-	}
-	connection := startConfiguredGateway(t, config, pb.L3BService_ServiceDesc.ServiceName,
-		l3b.WithV2Backend(factory), l3b.WithUpdateOptions(cpconfig.WithDelivery(dataplane.Deliver)),
-	)
+	connection, publisher := startConfiguredGateway(t, config, dataplane)
 	require.NotNil(t, publisher)
 	return dataplane, pb.NewL3BServiceClient(connection), publisher
 }

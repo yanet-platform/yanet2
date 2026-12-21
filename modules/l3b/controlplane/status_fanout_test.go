@@ -56,18 +56,13 @@ func measureStatusFanout(t *testing.T, count int, peer string, budget *uint32) {
 	config.Policy.ListMaxScanSteps = new(uint32(1))
 	config.Policy.StatusMaxCounterCells = budget
 	config.Policy.ReadMaxResponseBytes = new(uint32(4096))
-	var publisher *l3b.ModulePublisher
-	factory := func(owner *agent.Agent, options ...cpconfig.UpdateOption) l3b.BackendV2 {
-		require.NoError(t, dataplane.UseAllocatorMapping(owner.Instance))
-		require.NoError(t, cpconfig.UpdateModules(owner.Instance, nil, options...))
-		publisher = l3b.NewModulePublisher(owner, options...)
-		return publisher
-	}
 	delivery := cpconfig.WithDelivery(dataplane.Deliver)
-	module, err := l3b.NewL3BModule(config, l3b.WithV2Backend(factory), l3b.WithUpdateOptions(delivery))
+	module, err := l3b.NewL3BModule(config, l3b.WithUpdateOptions(delivery))
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, module.Close()) })
-	instance := dataplane.Instance()
+	dataplane.BindModule(t, module)
+	instance := module.NativeAgent().Instance
+	require.NoError(t, cpconfig.UpdateModules(instance, nil, delivery))
+	publisher := module.Publisher()
 	for _, name := range []string{target, peer} {
 		grant, err := publisher.PrepareCreate(ctx, &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_MODULE_CONFIG.Enum(), Name: name})
 		require.NoError(t, err)

@@ -45,7 +45,7 @@ func Test_L3BModule_SetMSSWire(t *testing.T) {
 	require.NoError(t, err)
 	err = cpconfig.UpdateModules(owner.Instance, []*layout.CpModule{module, sink}, cpconfig.WithDelivery(dataplane.Deliver))
 	if err != nil {
-		require.NoError(t, l3bshm.FreeSetMSS(module))
+		require.NoError(t, l3bshm.FreeSetMSS(owner.Instance, module))
 		t.Fatal(err)
 	}
 	dataplane.WireInput(t, owner, "port0", "test", []cpconfig.ChainModuleConfig{

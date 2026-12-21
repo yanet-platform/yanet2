@@ -11,8 +11,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
-	"github.com/yanet-platform/yanet2/controlplane/native/agent"
-	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
@@ -48,14 +46,7 @@ func checkStatusCellBudget(t *testing.T, budget uint32) {
 	config.InstanceID = xcfg.NewRequired(uint32(0))
 	config.MemoryRequirements = xcfg.MustNonZero(32 * datasize.MB)
 	config.Policy.StatusMaxCounterCells = &budget
-	factory := func(owner *agent.Agent, options ...cpconfig.UpdateOption) l3b.BackendV2 {
-		require.NoError(t, dataplane.UseAllocatorMapping(owner.Instance))
-		require.NoError(t, cpconfig.UpdateModules(owner.Instance, nil, options...))
-		return l3b.NewModulePublisher(owner, options...)
-	}
-	connection := startConfiguredGateway(t, config, pb.L3BService_ServiceDesc.ServiceName,
-		l3b.WithV2Backend(factory), l3b.WithUpdateOptions(cpconfig.WithDelivery(dataplane.Deliver)),
-	)
+	connection, _ := startConfiguredGateway(t, config, dataplane)
 	client := pb.NewL3BServiceClient(connection)
 	permit := func(kind pb.Kind, name string) []byte {
 		t.Helper()

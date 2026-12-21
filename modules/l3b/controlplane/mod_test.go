@@ -231,6 +231,79 @@ func monitoredPublisherOwner(t *testing.T, workers int) (*nativetest.Dataplane, 
 	return dataplane, file, owner
 }
 
+// Test_ModulePublisher_RetryRejectedObjects verifies that a failed rollback
+// leaves neither the virtual service nor its session table in the arena.
+func Test_ModulePublisher_RetryRejectedObjects(t *testing.T) {
+	dataplane, file, owner := monitoredPublisherOwner(t, 1)
+	instance := owner.Instance
+	unbind, err := dataplane.BindAllocatorMapping(instance)
+	require.NoError(t, err)
+	defer unbind()
+	delivery := cpconfig.WithDelivery(dataplane.Deliver)
+	require.NoError(t, cpconfig.UpdateModules(instance, nil, delivery))
+	var refuse bool
+	publisher := l3b.NewModulePublisher(owner, delivery, cpconfig.WithGenerationCheck(func(_, _ *layout.CpConfigGen) error {
+		if !refuse {
+			return nil
+		}
+		// The longer lock makes ownership ambiguous until rollback finishes.
+		lock := unix.Flock_t{Type: unix.F_WRLCK, Start: 1, Len: 2}
+		require.NoError(t, unix.FcntlFlock(file.Fd(), unix.F_OFD_SETLK, &lock))
+		return zone.ErrNotReady
+	}))
+	ctx := t.Context()
+	prepare := func(kind l3bpbv2.Kind) []byte {
+		t.Helper()
+		grant, err := publisher.PrepareCreate(ctx, &l3bpbv2.PrepareCreateRequest{Kind: kind.Enum(), Name: "candidate"})
+		require.NoError(t, err)
+		return grant.Permit
+	}
+	create := &l3bpbv2.CreateServiceRequest{Name: "candidate", Permit: prepare(l3bpbv2.Kind_KIND_SERVICE)}
+	generation := instance.Cp.CpConfigGen.Load()
+	held := shm.LockPid(&instance.Cp.ConfigLock, int32(os.Getpid()))
+	defer held.Unlock()
+	wait, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := publisher.CreateService(wait, create)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.Equal(t, codes.DeadlineExceeded, status.Code(err))
+	case <-time.After(5 * time.Second):
+		held.Unlock()
+		<-done
+		t.Fatal("canceled publication kept waiting for ConfigLock")
+	}
+	require.Same(t, generation, instance.Cp.CpConfigGen.Load())
+	held.Unlock()
+	parent, err := publisher.CreateService(ctx, create)
+	require.NoError(t, err)
+	service := identityFixture()
+	service.Name = "candidate"
+	service.Parent = &l3bpbv2.ObjectRef{Name: "candidate", Incarnation: parent.Accepted.Incarnation}
+	grant := prepare(l3bpbv2.Kind_KIND_VIRTUAL_SERVICE)
+	free := owner.FreeSize()
+	refuse = true
+	_, err = publisher.CreateVirtualService(ctx, &l3bpbv2.CreateVirtualServiceRequest{
+		Vs: service, Permit: grant, InitialSessionSlots: new(uint32(64)),
+	})
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	require.False(t, instance.DataplaneAlive())
+	require.Less(t, owner.FreeSize(), free)
+
+	lock := unix.Flock_t{Type: unix.F_UNLCK, Start: 2, Len: 1}
+	require.NoError(t, unix.FcntlFlock(file.Fd(), unix.F_OFD_SETLK, &lock))
+	require.True(t, instance.DataplaneAlive())
+	_, err = publisher.CreateService(ctx, create)
+	require.Equal(t, codes.AlreadyExists, status.Code(err))
+	require.Equal(t, free, owner.FreeSize())
+	_, err = publisher.GetVirtualService(ctx, &l3bpbv2.GetVirtualServiceRequest{Name: "candidate"})
+	require.Equal(t, codes.NotFound, status.Code(err))
+}
+
 // Test_ModulePublisher_ExitDuringCleanup loses the dataplane while freeing
 // an unpublished candidate under a contended agent lock.
 func Test_ModulePublisher_ExitDuringCleanup(t *testing.T) {

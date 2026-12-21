@@ -33,14 +33,21 @@ func Test_L3BModule_SetMSSConfig(t *testing.T) {
 	files, err := filepath.Glob(filepath.Join(directory, "*"))
 	require.NoError(t, err)
 	require.Len(t, files, 1)
-	start := func(entries string, options ...l3b.Option) (*l3b.L3BModule, error) {
+	attach := func(entries string, options ...l3b.Option) (*l3b.Attachment, error) {
 		config := l3b.DefaultConfig()
 		if err := xcfg.Decode([]byte("instance_id: 0\nset_mss: ["+entries+"]"), config); err != nil {
 			return nil, err
 		}
 		config.MemoryPath = xcfg.MustNonEmptyString(files[0])
 		config.MemoryRequirements = xcfg.MustNonZero(16 * datasize.MB)
-		module, err := l3b.NewL3BModule(config, options...)
+		return l3b.Attach(config, options...)
+	}
+	start := func(entries string, options ...l3b.Option) (*l3b.L3BModule, error) {
+		attachment, err := attach(entries, options...)
+		if err != nil {
+			return nil, err
+		}
+		module, err := attachment.Start()
 		if module != nil {
 			t.Cleanup(func() { require.NoError(t, module.Close()) })
 		}
@@ -50,24 +57,54 @@ func Test_L3BModule_SetMSSConfig(t *testing.T) {
 	// Replace the writer after registration but before a no-op installation.
 	rejectSuperseded := func(entries string) {
 		t.Helper()
-		before := dataplane.Instance().Cp.CpConfigGen.Load()
-		module, err := start(entries, l3b.WithV2Backend(func(owner *agent.Agent, options ...cpconfig.UpdateOption) l3b.BackendV2 {
-			backend := l3b.NewModulePublisher(owner, options...)
-			_, err := agent.Attach(dataplane.Instance(), "l3b", 16<<20)
-			require.NoError(t, err)
-			return backend
-		}))
+		instance := dataplane.Instance()
+		before := instance.Cp.CpConfigGen.Load()
+		previous, err := agent.Attach(instance, "l3b", 16<<20)
+		require.NoError(t, err)
+		attachment, err := attach(entries)
+		require.NoError(t, err)
+		alias := *attachment
+		defer alias.Close()
+		shm.LockSpin(&instance.Cp.AgentLock.Locked)
+		current := agent.IsCurrent(instance.Cp, previous)
+		shm.UnlockSpin(&instance.Cp.AgentLock.Locked)
+		require.False(t, current)
+		dataplane.AttachAgent(t, "l3b", 16<<20)
+		module, err := attachment.Start()
+		if module != nil {
+			require.NoError(t, module.Close())
+		}
 		require.Nil(t, module)
 		require.ErrorContains(t, err, cpconfig.ErrSupersededOwner.Error())
+		_, err = alias.Start()
+		require.ErrorContains(t, err, "already consumed")
 		require.Same(t, before, dataplane.Instance().Cp.CpConfigGen.Load())
 	}
 	rejectSuperseded("")
-	factory := func(owner *agent.Agent, options ...cpconfig.UpdateOption) l3b.BackendV2 {
-		require.NoError(t, dataplane.UseAllocatorMapping(owner.Instance))
-		return l3b.NewModulePublisher(owner, options...)
-	}
-	first, err := start(accepted, l3b.WithV2Backend(factory), l3b.WithUpdateOptions(cpconfig.WithDelivery(dataplane.Deliver)))
+	original := dataplane.Instance()
+	incumbent, err := agent.Attach(original, "l3b", 16<<20)
 	require.NoError(t, err)
+	failed, err := start(accepted)
+	require.ErrorIs(t, err, cpconfig.ErrNeedsDelivery)
+	require.Nil(t, failed)
+	require.Same(t, original, dataplane.Instance())
+	shm.LockSpin(&original.Cp.AgentLock.Locked)
+	stillCurrent := agent.IsCurrent(original.Cp, incumbent)
+	shm.UnlockSpin(&original.Cp.AgentLock.Locked)
+	require.True(t, stillCurrent)
+	deliver := cpconfig.WithDelivery(func(_ *layout.DpConfig, generation *layout.CpConfigGen) error {
+		local := original.Cp.Proposal.Load()
+		if local == nil {
+			local = original.Cp.CpConfigGen.Load()
+		}
+		require.Equal(t, generation.Gen, local.Gen)
+		return dataplane.Deliver(original.Dp, local)
+	})
+	first, err := start(accepted, l3b.WithUpdateOptions(deliver))
+	require.NoError(t, err)
+	unbind, err := dataplane.BindAllocatorMapping(first.NativeAgent().Instance)
+	require.NoError(t, err)
+	t.Cleanup(unbind)
 	instance := dataplane.Instance()
 	other, err := agent.Attach(instance, "other", 16<<20)
 	require.NoError(t, err)
@@ -145,4 +182,20 @@ func Test_L3BModule_SetMSSConfig(t *testing.T) {
 	_, err = start(accepted)
 	require.NoError(t, err)
 	check()
+
+	// A takeover during the switch must reject startup without freeing the committed step.
+	switchOwner := cpconfig.WithDelivery(func(_ *layout.DpConfig, _ *layout.CpConfigGen) error {
+		if proposal := instance.Cp.Proposal.Load(); proposal != nil {
+			return dataplane.Deliver(instance.Dp, proposal)
+		}
+		dataplane.AttachAgent(t, "l3b", 16<<20)
+		return dataplane.Deliver(instance.Dp, instance.Cp.CpConfigGen.Load())
+	})
+	module, err := start(accepted+", {name: e}", l3b.WithUpdateOptions(switchOwner))
+	require.ErrorIs(t, err, cpconfig.ErrSupersededOwner)
+	require.Nil(t, module)
+	committed, err := instance.Pin()
+	require.NoError(t, err)
+	defer committed.Release()
+	require.NotNil(t, committed.LookupModule("set_mss", "e"))
 }
