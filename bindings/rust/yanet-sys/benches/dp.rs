@@ -200,7 +200,7 @@ impl Object for State {
     fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> Result<StatePrepared<'p>, Refusal> {
         let config = cx.config();
         Ok(StatePrepared {
-            slot: config.workers.handle(cx),
+            slot: config.workers.handle(cx)?,
             region: config.regions.handle(cx),
             gauge: config.gauge.resolve(cx),
         })

@@ -15,8 +15,8 @@ import (
 // record of R for each of the instance's workers, the Rust PerWorker<R> of a
 // component's record. It installs the zeroed slots, then calls build for each
 // worker in turn with that worker's record in place. build gives the
-// record's descriptors storage of the worker's own, as BuildChunks and
-// BuildZeroedSlice do, and the worker index lets it draw keys apart.
+// record's descriptors storage of the worker's own, as BuildZeroedVSlice
+// does, and the worker index lets it draw keys apart.
 //
 // The all-zero record must be a valid empty one. A zero-sized record has no
 // slot block, and its slots are at the field's own address.
@@ -58,9 +58,9 @@ func ChargePerWorker[R any](workers, record uint64) (uint64, error) {
 // FreePerWorker releases what each worker's record owns through release,
 // the last worker first, then the slots, and resets the field. It handles an
 // empty field, a partial build, whose records not yet built are zero, and a
-// complete one, and release must handle such records too, as FreeChunks and
-// FreeSlice handle their descriptors. The owner must first ensure no worker
-// can still access the field.
+// complete one, and release must handle such records too, as FreeVSlice
+// handles its descriptors. The owner must first ensure no worker can still
+// access the field.
 func FreePerWorker[R any](ctx *layout.MemoryContext, field *shm.PerWorker[R], release func(*layout.MemoryContext, *R)) {
 	if !field.Slots.IsNil() {
 		for worker := field.Workers; worker > 0; worker-- {

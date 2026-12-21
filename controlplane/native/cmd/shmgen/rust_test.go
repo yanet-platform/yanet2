@@ -557,8 +557,8 @@ func Test_Rust_RelativePointerAliases(t *testing.T) {
 // Test_Rust_SDKContainers verifies that the SDK's containers become the
 // shm package's containers of their elements, including the element a
 // per-worker slice field names only in its type, which gets a view of its
-// own, an element holding a container of itself, and the chunks and slice
-// descriptors of a component's record, placed per worker or not.
+// own, an element holding a container of itself, and the run descriptors of
+// a component's record, placed per worker or not.
 func Test_Rust_SDKContainers(t *testing.T) {
 	options := fixtureOptions(t, buildSDKFixture(t))
 	options.Language = "rust"
@@ -588,18 +588,19 @@ func Test_Rust_SDKContainers(t *testing.T) {
 		`Value\s+shm\.PerWorkerSlice\[\[4\]uint32\]\n`,
 		`Buckets\s+shm\.PerWorkerSlice\[Bucket\]\n`,
 		`type Bucket struct`,
-		`Chunked\s+shm\.PerWorker\[shm\.Chunks\[Record\]\]\n`,
+		`Runs\s+shm\.PerWorker\[shm\.VSlice\[Record\]\]\n`,
 		`type Record struct`,
 		`Pools\s+shm\.PerWorker\[PoolStorageRecordBudget\]\n`,
 		`Pool\s+PoolStorageU64U32\n`,
-		`Entries\s+shm\.Chunks\[Record\]\n`,
-		`Tail\s+shm\.Slice\[Budget\]\n`,
-		`Entries\s+shm\.Chunks\[uint64\]\n`,
-		`Tail\s+shm\.Slice\[uint32\]\n`,
+		`Entries\s+shm\.VSlice\[Record\]\n`,
+		`Tail\s+shm\.VSlice\[Budget\]\n`,
+		`Entries\s+shm\.VSlice\[uint64\]\n`,
+		`Tail\s+shm\.VSlice\[uint32\]\n`,
 	} {
 		require.Regexp(t, pattern, string(source))
 	}
 	require.NotContains(t, string(source), "type ShmBox")
+	require.NotContains(t, string(source), "type VMapExtent")
 	runRustViewChecks(t, options, "")
 }
 
@@ -624,7 +625,10 @@ func Test_Rust_RejectsSDKStorageOfAnotherRepresentation(t *testing.T) {
 		{"stale slot", "stale_slot", "yanet_sys::Workers"},
 		{"stale region", "stale_region", "yanet_sys::Workers"},
 		{"stale chunks", "stale_chunks", "yanet_sys::Workers"},
-		{"reordered record chunks", "reordered_chunks", "yanet_sys::Workers"},
+		{"stale record chunks", "stale_record_chunks", "yanet_sys::Workers"},
+		{"stale record slice", "stale_record_slice", "yanet_sys::Workers"},
+		{"reordered run descriptor", "reordered_vslice", "yanet_sys::Workers"},
+		{"untyped extent table", "untyped_extents", "yanet_sys::Workers"},
 		// The slot stays 16 bytes even with the wrong alignment.
 		{"overaligned worker field", "aligned_worker", "yanet_sys::Counters"},
 		{"extra worker field", "extra_worker_field", "yanet_sys::Counters"},
@@ -674,7 +678,7 @@ func Test_Rust_RejectsChunkTable(t *testing.T) {
 }
 
 // slabMirror is the Go package of the fixture's slab component: the generic
-// mirror of its record, one type argument for the element of its chunks.
+// mirror of its record, one type argument for the element of its run.
 const slabMirror = `package mirrors
 
 import "github.com/yanet-platform/yanet2/controlplane/native/shm"
@@ -683,7 +687,7 @@ type Header struct{ Len, Free uint32 }
 
 type Storage[E any] struct {
 	Header Header
-	Slots  shm.Chunks[E]
+	Slots  shm.VSlice[E]
 }
 `
 
@@ -738,7 +742,7 @@ func requireMirror(t *testing.T, options options, mirror string, drifts []driftC
 
 // Test_Rust_GenericViews verifies that every instance of a component's
 // record named by its path takes the generic view its package declares,
-// with the element of its chunks as the type argument and a view of its
+// with the element of its run as the type argument and a view of its
 // own, placed per worker and in place. The views build and pass their
 // layout test against a matching mirror, and a mirror that drifts from the
 // record fails a check of the generated views at compile time. An instance
@@ -756,10 +760,10 @@ func Test_Rust_GenericViews(t *testing.T) {
 		`type SlotB struct`,
 		`type A struct`,
 		`type B struct`,
-		`_ \[unsafe\.Sizeof\(mirrors\.Storage\[SlotA\]\{\}\) - 32\]struct\{\}`,
+		`_ \[unsafe\.Sizeof\(mirrors\.Storage\[SlotA\]\{\}\) - 40\]struct\{\}`,
 		`_ \[8 - unsafe\.Offsetof\(mirrors\.Storage\[SlotB\]\{\}\.Slots\)\]struct\{\}`,
 		`_ \[unsafe\.Sizeof\(mirrors\.Storage\[SlotA\]\{\}\.Header\) - 8\]struct\{\}`,
-		`var _ = func\(view \*mirrors\.Storage\[SlotB\]\) \*shm\.Chunks\[SlotB\] \{\n\s+return &view\.Slots\n\}`,
+		`var _ = func\(view \*mirrors\.Storage\[SlotB\]\) \*shm\.VSlice\[SlotB\] \{\n\s+return &view\.Slots\n\}`,
 	} {
 		require.Regexp(t, pattern, string(source))
 	}
@@ -770,12 +774,12 @@ func Test_Rust_GenericViews(t *testing.T) {
 	require.NoError(t, err)
 	require.NotContains(t, string(checks), "mirrors.")
 	requireMirror(t, options, slabMirror, []driftCase{
-		{"moved member", "Header Header\n\tSlots  shm.Chunks[E]", "Slots  shm.Chunks[E]\n\tHeader Header", "unsafe.Offsetof"},
+		{"moved member", "Header Header\n\tSlots  shm.VSlice[E]", "Slots  shm.VSlice[E]\n\tHeader Header", "unsafe.Offsetof"},
 		{"dropped member", "Header Header\n", "", "Header undefined"},
 		{"member of another size", "Len, Free uint32", "Len uint32", "unsafe.Sizeof(mirrors.Storage[SlotA]{}.Header)"},
-		{"trailing member", "Slots  shm.Chunks[E]\n", "Slots  shm.Chunks[E]\n\tExtra  uint64\n", "unsafe.Sizeof(mirrors.Storage[SlotA]{})"},
-		{"wrong element", "Slots  shm.Chunks[E]", "Slots  shm.Chunks[uint64]", "cannot use &view.Slots"},
-		{"wrong descriptor", "Slots  shm.Chunks[E]", "Slots  shm.Slice[E]\n\t_      uint64", "cannot use &view.Slots"},
+		{"trailing member", "Slots  shm.VSlice[E]\n", "Slots  shm.VSlice[E]\n\tExtra  uint64\n", "unsafe.Sizeof(mirrors.Storage[SlotA]{})"},
+		{"wrong element", "Slots  shm.VSlice[E]", "Slots  shm.VSlice[uint64]", "cannot use &view.Slots"},
+		{"wrong descriptor", "Slots  shm.VSlice[E]", "Slots  shm.Slice[E]\n\t_      [2]uint64", "cannot use &view.Slots"},
 	})
 
 	t.Run("full type name", func(t *testing.T) {
@@ -788,29 +792,29 @@ func Test_Rust_GenericViews(t *testing.T) {
 		require.NoError(t, err)
 		require.Regexp(t, `Flows\s+shm\.PerWorker\[mirrors\.Storage\[SlotA\]\]\n`, string(source))
 		require.Regexp(t, `Peers\s+mirrors\.PeerStorage\n`, string(source))
-		require.Regexp(t, `_ \[unsafe\.Sizeof\(mirrors\.PeerStorage\{\}\) - 32\]struct\{\}`, string(source))
+		require.Regexp(t, `_ \[unsafe\.Sizeof\(mirrors\.PeerStorage\{\}\) - 40\]struct\{\}`, string(source))
 		require.NotContains(t, string(source), "mirrors.PeerStorage{}.")
 		require.NotContains(t, string(source), "SlotB")
 	})
 }
 
 // poolMirror is the Go package of the fixture's pool record: the generic
-// mirror of its chunks and slice, one type argument for each element.
+// mirror of its two runs, one type argument for each element.
 const poolMirror = `package mirrors
 
 import "github.com/yanet-platform/yanet2/controlplane/native/shm"
 
 type Pool[E, F any] struct {
 	Used    uint64
-	Entries shm.Chunks[E]
-	Tail    shm.Slice[F]
+	Entries shm.VSlice[E]
+	Tail    shm.VSlice[F]
 	Limit   uint32
 }
 `
 
-// Test_Rust_GenericViewOfDescriptors verifies that a record with a chunks
-// and a slice descriptor takes one type argument for each, in member order,
-// and that the views check both descriptors of each instance.
+// Test_Rust_GenericViewOfDescriptors verifies that a record with two run
+// descriptors takes one type argument for each, in member order, and that
+// the views check both descriptors of each instance.
 func Test_Rust_GenericViewOfDescriptors(t *testing.T) {
 	options := rustExternOptions(t, buildSDKFixture(t), map[string]string{"yanet_sys::PoolStorage": "Pool"})
 	require.NoError(t, run(options, []string{"yanet_sys::Workers"}))
@@ -819,16 +823,16 @@ func Test_Rust_GenericViewOfDescriptors(t *testing.T) {
 	for _, pattern := range []string{
 		`Pools\s+shm\.PerWorker\[mirrors\.Pool\[Record, Budget\]\]\n`,
 		`Pool\s+mirrors\.Pool\[uint64, uint32\]\n`,
-		`var _ = func\(view \*mirrors\.Pool\[Record, Budget\]\) \(\*shm\.Chunks\[Record\], \*shm\.Slice\[Budget\]\) \{\n` +
+		`var _ = func\(view \*mirrors\.Pool\[Record, Budget\]\) \(\*shm\.VSlice\[Record\], \*shm\.VSlice\[Budget\]\) \{\n` +
 			`\s+return &view\.Entries, &view\.Tail\n\}`,
-		`_ \[unsafe\.Sizeof\(mirrors\.Pool\[uint64, uint32\]\{\}\.Tail\) - 16\]struct\{\}`,
+		`_ \[unsafe\.Sizeof\(mirrors\.Pool\[uint64, uint32\]\{\}\.Tail\) - 32\]struct\{\}`,
 	} {
 		require.Regexp(t, pattern, string(source))
 	}
 	require.NotContains(t, string(source), "type PoolStorage")
 	requireMirror(t, options, poolMirror, []driftCase{
-		{"swapped type parameters", "Entries shm.Chunks[E]\n\tTail    shm.Slice[F]", "Entries shm.Chunks[F]\n\tTail    shm.Slice[E]", "cannot use &view.Entries"},
-		{"slice as chunks", "Tail    shm.Slice[F]", "Tail    shm.Chunks[F]", "cannot use &view.Tail"},
+		{"swapped type parameters", "Entries shm.VSlice[E]\n\tTail    shm.VSlice[F]", "Entries shm.VSlice[F]\n\tTail    shm.VSlice[E]", "cannot use &view.Entries"},
+		{"owned slice as a run", "Tail    shm.VSlice[F]", "Tail    shm.Slice[F]\n\t_       [2]uint64", "cannot use &view.Tail"},
 	})
 }
 
@@ -864,7 +868,7 @@ func Test_Rust_RejectsDeepDescriptor(t *testing.T) {
 func Test_GenericInstances_Compare(t *testing.T) {
 	instance := func(change func(*externalType)) *externalType {
 		view := &externalType{
-			Size:      32,
+			Size:      40,
 			Alignment: 8,
 			Identity:  "slab::Storage<u64>",
 			Name:      "Storage",
@@ -873,7 +877,7 @@ func Test_GenericInstances_Compare(t *testing.T) {
 			Arguments: []storageType{&integerType{Size: 8, Alignment: 8}},
 			Members: []externalMember{
 				{Name: "header", Size: 8},
-				{Name: "slots", Offset: 8, Size: 24, Container: "Chunks"},
+				{Name: "slots", Offset: 8, Size: 32, Container: "VSlice"},
 			},
 		}
 		if change != nil {
@@ -901,7 +905,7 @@ func Test_GenericInstances_Compare(t *testing.T) {
 		name   string
 		change func(*externalType)
 	}{
-		{"size", func(view *externalType) { view.Size = 40 }},
+		{"size", func(view *externalType) { view.Size = 48 }},
 		{"members", func(view *externalType) { view.Members[0].Size = 4 }},
 	} {
 		t.Run("disagreeing "+tc.name, func(t *testing.T) {

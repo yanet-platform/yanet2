@@ -3,28 +3,26 @@
 
 use yanet_shm::shm::ShmLayout;
 
-use crate::dp::{cx::PrepareCx, open::Open};
+use crate::dp::{cx::PrepareCx, open::Open, refusal::Refusal};
 
 /// A type a component's field holds, which names the record that stores
 /// what it borrows.
 ///
 /// `#[derive(Storage)]` implements it for a component, as `#[derive(Debug)]`
 /// implements `Debug`, and generates the record beside it. The SDK implements
-/// it for the borrows a component field may hold: `&mut T` stores `T`,
-/// `&mut [T]` a [`Slice`] and [`ChunksMut`] a [`Chunks`] descriptor. A
-/// parent's record names the record of each field through it, so renamed
-/// imports and type aliases work as field types.
+/// it for the borrows a component field may hold: `&mut T` stores `T` and
+/// `&mut [T]` a [`VSlice`] descriptor, of any size. A parent's record names
+/// the record of each field through it, so renamed imports and type aliases
+/// work as field types.
 ///
 /// It only names a layout and has no bounds. What opens the record is
 /// [`Record`].
 ///
-/// [`Chunks`]: crate::dp::Chunks
-/// [`ChunksMut`]: crate::dp::ChunksMut
-/// [`Slice`]: crate::dp::Slice
+/// [`VSlice`]: crate::dp::VSlice
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a field a record can store",
     label = "neither a borrow of the loan nor a component",
-    note = "a component field borrows `&'a mut T`, `&'a mut [T]` or `ChunksMut<'a, T>`, is a component that derives `Storage`, or holds a value without the loan, copied at preparation"
+    note = "a component field borrows `&'a mut T` or `&'a mut [T]`, is a component that derives `Storage`, or holds a value without the loan, copied at preparation"
 )]
 pub trait Storage {
     /// The record that stores what the type borrows.
@@ -37,11 +35,11 @@ pub type RecordOf<L> = <L as Storage>::Record;
 
 /// A record a worker's prepare step makes the handles of, as placed by an SDK
 /// wrapper such as [`PerWorker`]: a plain value, which opens to the value
-/// itself, a [`Slice`] or [`Chunks`] descriptor, or the record of a
-/// component, which opens to the component.
+/// itself, a [`VSlice`] descriptor, which opens to its values, or the record
+/// of a component, which opens to the component.
 ///
 /// The SDK implements it for every `Copy + ShmLayout` value, which prepares a
-/// [`WorkerSlot`] on it, and for its descriptors. `#[derive(Storage)]`
+/// [`WorkerSlot`] on it, and for its descriptor. `#[derive(Storage)]`
 /// implements it for the records it generates, which prepare each field at
 /// its own address. A module crate implements it in no other way.
 ///
@@ -50,8 +48,8 @@ pub type RecordOf<L> = <L as Storage>::Record;
 /// can open:
 ///
 /// ```compile_fail,E0599
-/// # use yanet_sys::dp::{Chunks, CommitCx, Module};
-/// fn unwrapped<'p, M: Module<Config = Chunks<u64>>>(cx: &CommitCx<'p, M>) {
+/// # use yanet_sys::dp::{CommitCx, Module, VSlice};
+/// fn unwrapped<'p, M: Module<Config = VSlice<u64>>>(cx: &CommitCx<'p, M>) {
 ///     let _ = cx.config().prepare(cx);
 /// }
 /// ```
@@ -59,8 +57,8 @@ pub type RecordOf<L> = <L as Storage>::Record;
 /// Nor does a call of the trait's function without `unsafe`:
 ///
 /// ```compile_fail,E0133
-/// # use yanet_sys::dp::{Chunks, CommitCx, Module, Record};
-/// fn unwrapped<'p, M: Module<Config = Chunks<u64>>>(cx: &CommitCx<'p, M>) {
+/// # use yanet_sys::dp::{CommitCx, Module, Record, VSlice};
+/// fn unwrapped<'p, M: Module<Config = VSlice<u64>>>(cx: &CommitCx<'p, M>) {
 ///     let _ = Record::prepare(cx.config(), cx);
 /// }
 /// ```
@@ -68,10 +66,10 @@ pub type RecordOf<L> = <L as Storage>::Record;
 /// The wrapper makes it:
 ///
 /// ```
-/// # use yanet_sys::dp::{Chunks, CommitCx, Module, PerWorker, WorkerChunks};
-/// fn wrapped<'p, M: Module<Config = PerWorker<Chunks<u64>>>>(
+/// # use yanet_sys::dp::{CommitCx, Module, PerWorker, Refusal, VSlice, WorkerSlice};
+/// fn wrapped<'p, M: Module<Config = PerWorker<VSlice<u64>>>>(
 ///     cx: &CommitCx<'p, M>,
-/// ) -> WorkerChunks<'p, u64> {
+/// ) -> Result<WorkerSlice<'p, u64>, Refusal> {
 ///     cx.config().handle(cx)
 /// }
 /// ```
@@ -81,19 +79,20 @@ pub type RecordOf<L> = <L as Storage>::Record;
 /// [`Record::prepare`] reads only the record's descriptors and copied
 /// values, through raw pointers, and never forms a reference to the record or
 /// to a value it borrows. What it returns claims every block of worker memory
-/// its [`Open::open`] lends, the record's borrowed values included, and
-/// borrows nothing beyond them, its counters and itself.
+/// its [`Open::open`] lends, the record's borrowed values included, by the
+/// block's linear address even when it opens a range the dataplane maps the
+/// block into. It borrows nothing beyond them, its counters and itself.
 ///
-/// [`Chunks`]: crate::dp::Chunks
 /// [`PerWorker`]: crate::dp::PerWorker
-/// [`Slice`]: crate::dp::Slice
+/// [`VSlice`]: crate::dp::VSlice
 /// [`WorkerSlot`]: crate::dp::WorkerSlot
 pub unsafe trait Record: ShmLayout {
     /// What a worker's prepare step makes of the record and the call opens.
     type Prepared<'p>: Open;
 
     /// Makes the handles of the record at the address for the context's
-    /// worker.
+    /// worker, or refuses the generation when a descriptor of the record
+    /// does not hold its values or the dataplane does not map them.
     ///
     /// # Safety
     ///
@@ -104,5 +103,5 @@ pub unsafe trait Record: ShmLayout {
     /// blocks its descriptors name. Its descriptors and copied values were
     /// written by its producer before publication and do not change while
     /// `'p` lasts.
-    unsafe fn prepare<'p>(record: *const Self, cx: &impl PrepareCx<'p>) -> Self::Prepared<'p>;
+    unsafe fn prepare<'p>(record: *const Self, cx: &impl PrepareCx<'p>) -> Result<Self::Prepared<'p>, Refusal>;
 }

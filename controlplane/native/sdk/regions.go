@@ -26,7 +26,7 @@ func BuildRegions[T any](ctx *layout.MemoryContext, field *shm.PerWorkerSlice[T]
 		field.Workers = workers
 		return nil
 	}
-	if count > MaxChunkLen[T](shmalloc.MaxSize) {
+	if count > maxRegionLen[T]() {
 		return fmt.Errorf("%w: invalid region of %d elements of %d bytes", ErrInvalidArgument, count, unsafe.Sizeof(seed))
 	}
 	blocks := regionBlocks[T](count)
@@ -58,6 +58,16 @@ func FreeRegions[T any](ctx *layout.MemoryContext, field *shm.PerWorkerSlice[T])
 		regionBlocks[T](field.Len).Free(ctx, table, len(table))
 	}
 	*field = shm.PerWorkerSlice[T]{}
+}
+
+// maxRegionLen returns the most elements whose region, rounded to worker
+// lines, fits one block, or zero when the element has no size.
+func maxRegionLen[T any]() uint64 {
+	size := uint64(unsafe.Sizeof(*new(T)))
+	if size == 0 {
+		return 0
+	}
+	return (shmalloc.MaxSize &^ (workerLine - 1)) / size
 }
 
 func regionBlocks[T any](count uint64) blockSizes {

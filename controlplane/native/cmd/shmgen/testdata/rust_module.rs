@@ -51,19 +51,21 @@ pub mod dp {
             marker: core::marker::PhantomData<fn() -> O>,
         }
 
-        #[repr(C)]
-        pub struct Slice<T> {
-            ptr: yanet_shm::rel::RelPtr<T>,
-            len: u64,
-        }
     }
 
-    pub mod chunks {
+    pub mod vslice {
         #[repr(C)]
-        pub struct Chunks<T> {
-            table: yanet_shm::rel::RelPtr<isize>,
-            len: u64,
-            chunk_len: u64,
+        pub struct VMapExtent {
+            block: yanet_shm::rel::RelPtr<u8>,
+            bytes: u64,
+        }
+
+        #[repr(C)]
+        pub struct VSlice<T> {
+            next: yanet_shm::rel::RelPtr<VSlice<u8>>,
+            extents: yanet_shm::rel::RelPtr<VMapExtent>,
+            extent_count: u64,
+            elem_len: u64,
             _element: core::marker::PhantomData<T>,
         }
     }
@@ -240,18 +242,18 @@ pub mod layout {
         #[repr(C)]
         pub struct Storage<T> {
             free: u64,
-            slots: yanet_sys::dp::chunks::Chunks<T>,
+            slots: yanet_sys::dp::vslice::VSlice<T>,
         }
     }
     #[repr(C)]
     struct Peer {
         address: [u8; 16],
     }
-    /// A worker's record that owns chunks, a slice and a component.
+    /// A worker's record that owns two runs of values and a component.
     #[repr(C)]
     struct Flow {
-        order: yanet_sys::dp::chunks::Chunks<u64>,
-        keys: yanet_sys::dp::fields::Slice<u32>,
+        order: yanet_sys::dp::vslice::VSlice<u64>,
+        keys: yanet_sys::dp::vslice::VSlice<u32>,
         peers: slab::Storage<Peer>,
         count: u64,
     }

@@ -16,6 +16,12 @@ const (
 	offsetPointer
 	// count is an unsigned word.
 	count
+	// linkPointer is a relative pointer from a descriptor to the next one
+	// its owner links, which only the dataplane follows.
+	linkPointer
+	// extentPointer is a relative pointer to a descriptor's table of
+	// extents, which only the SDK's builders and the dataplane follow.
+	extentPointer
 )
 
 // sdkContainer is a generic storage type of the SDK that the shared-memory
@@ -39,17 +45,21 @@ const (
 	oldSlicePath = "yanet_shm::rel::ShmSlice"
 	workerPath   = "yanet_sys::dp::worker::"
 	recordPath   = "yanet_sys::dp::"
+	vslicePath   = recordPath + "vslice::VSlice"
 	// chunkTablePath is the per-worker chunk table of earlier SDKs, which
 	// kept every worker's chunks in one table that no SDK reads now.
 	chunkTablePath = workerPath + "ChunkTable"
+	// oldChunksPath and oldRecordSlicePath are the descriptors earlier SDKs
+	// kept in a component's record, which a VSlice replaces.
+	oldChunksPath      = recordPath + "chunks::Chunks"
+	oldRecordSlicePath = recordPath + "fields::Slice"
 )
 
-// descriptorPaths holds the paths of the descriptors that become shm.Chunks
-// and shm.Slice: a record's chunks and slice, and an owned slice.
+// descriptorPaths holds the paths of the descriptors that become shm.VSlice
+// and shm.Slice: a record's run of values and an owned slice.
 var descriptorPaths = map[string]bool{
-	recordPath + "chunks::Chunks": true,
-	recordPath + "fields::Slice":  true,
-	ownedPath + "Slice":           true,
+	vslicePath:          true,
+	ownedPath + "Slice": true,
 }
 
 // sdkContainers holds the SDK containers by their paths without generic
@@ -63,12 +73,12 @@ var sdkContainers = map[string]sdkContainer{
 	workerPath + "Region": {
 		"PerWorkerSlice", []namedContainerField{{"regions", offsetPointer}, {"workers", count}, {"len", count}},
 	},
-	// The descriptors a component's record keeps for what its fields borrow.
-	// A record's slice has the words of an owned one.
-	recordPath + "fields::Slice": {"Slice", []namedContainerField{{"ptr", elementPointer}, {"len", count}}},
-	recordPath + "chunks::Chunks": {
-		"Chunks", []namedContainerField{{"table", offsetPointer}, {"len", count}, {"chunk_len", count}},
-	},
+	// The descriptor a component's record keeps for a borrowed slice, the
+	// words of the dataplane's shm_vmap_desc.
+	vslicePath: {"VSlice", []namedContainerField{
+		{"next", linkPointer}, {"extents", extentPointer},
+		{"extent_count", count}, {"elem_len", count},
+	}},
 }
 
 // shapedField follows the wrapper's concrete descriptor. The logical
@@ -161,6 +171,8 @@ func (m *rustFrontend) checkContainer(typ *dwarf.StructType, info *rustType, sdk
 	pointers := map[containerField]string{
 		elementPointer: "yanet_shm::rel::RelPtr<" + argument + ">",
 		offsetPointer:  "yanet_shm::rel::RelPtr<isize>",
+		linkPointer:    "yanet_shm::rel::RelPtr<" + vslicePath + "<u8>>",
+		extentPointer:  "yanet_shm::rel::RelPtr<" + recordPath + "vslice::VMapExtent>",
 	}
 	idx := 0
 	for _, field := range typ.Field {
@@ -184,7 +196,9 @@ func (m *rustFrontend) checkContainer(typ *dwarf.StructType, info *rustType, sdk
 		if !ok || identity == nil || identity.Name != pointers[kind] {
 			return fmt.Errorf("%w: unexpected pointer in %s.%s", errUnsupportedStorage, info.Name, field.Name)
 		}
-		if external {
+		// The shm container declares the link and the extent table itself,
+		// so their targets stay unlowered.
+		if external || kind == linkPointer || kind == extentPointer {
 			if err := checkRelativePointer(pointer, identity); err != nil {
 				return err
 			}

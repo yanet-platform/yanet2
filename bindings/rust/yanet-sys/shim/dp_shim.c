@@ -5,7 +5,9 @@
 #include "lib/dataplane/config/plugin_abi_assert.h" // IWYU pragma: keep
 
 #include "common/memory_address.h"
+#include "lib/controlplane/agent/agent.h"
 #include "lib/controlplane/config/zone.h"
+#include "lib/dataplane/config/vmap.h"
 #include "lib/dataplane/config/zone.h"
 #include "lib/dataplane/module/packet_front.h"
 #include "lib/dataplane/packet/data.h"
@@ -15,8 +17,13 @@
 #include "lib/dataplane/pipeline/econtext.h"
 #include "lib/dataplane/pipeline/schedule.h"
 
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+
+// The dataplane exports its mapping registry to the plugins it loads. A host
+// that does not, such as a host test, leaves the reference null.
+#pragma weak dp_vmap_resolve
 
 // Copies the name into a zeroed field, one byte short of the field at most,
 // so the field keeps its terminator and the zeros after it.
@@ -81,6 +88,58 @@ yanet_sys_dp_module_worker_idx(struct module_ectx *module_ectx) {
 		}
 	}
 	return YANET_SYS_DP_WORKER_IDX_NONE;
+}
+
+// dp_vmap_resolve in the given dataplane, which may be NULL for a context
+// that names none, or -ENOSYS with NULL and 0 stored when the host does not
+// export it.
+static int
+yanet_sys_dp_vmap_resolve(
+	struct dp_config *dp_config,
+	const struct shm_vmap_desc *desc,
+	void **base,
+	uint64_t *bytes
+) {
+	*base = NULL;
+	*bytes = 0;
+	if (dp_vmap_resolve == NULL) {
+		return -ENOSYS;
+	}
+	return dp_vmap_resolve(dp_config, desc, base, bytes);
+}
+
+int
+yanet_sys_dp_module_vmap_resolve(
+	struct module_ectx *module_ectx,
+	const struct shm_vmap_desc *desc,
+	void **base,
+	uint64_t *bytes
+) {
+	struct dp_config *dp_config = NULL;
+	struct config_gen_ectx *own = module_ectx->abs_config_gen_ectx;
+	struct cp_config_gen *config_gen =
+		own != NULL ? ADDR_OF(&own->cp_config_gen) : NULL;
+	if (config_gen != NULL) {
+		dp_config = ADDR_OF(&config_gen->dp_config);
+	}
+	return yanet_sys_dp_vmap_resolve(dp_config, desc, base, bytes);
+}
+
+int
+yanet_sys_dp_object_vmap_resolve(
+	struct object_ectx *object_ectx,
+	const struct shm_vmap_desc *desc,
+	void **base,
+	uint64_t *bytes
+) {
+	struct dp_config *dp_config = NULL;
+	struct cp_object *cp_object = object_ectx->abs_cp_object;
+	struct agent *agent =
+		cp_object != NULL ? ADDR_OF(&cp_object->entity.agent) : NULL;
+	if (agent != NULL) {
+		dp_config = ADDR_OF(&agent->dp_config);
+	}
+	return yanet_sys_dp_vmap_resolve(dp_config, desc, base, bytes);
 }
 
 struct yanet_sys_dp_port_view

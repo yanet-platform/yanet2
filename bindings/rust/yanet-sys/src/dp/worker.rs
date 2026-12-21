@@ -15,17 +15,15 @@ use crate::dp::record::Record;
 /// worker. Only the handler's call can open it, and its borrow ends before the
 /// next call.
 ///
-/// [`Chunks<T>`] and [`Slice<T>`] are records as well, so
-/// `PerWorker<Chunks<T>>` and `PerWorker<Slice<T>>` place one descriptor per
-/// worker, which names a table and blocks, or a run of values, of that worker's
-/// own. `PerWorker<[T]>` stays the region form, one table of every worker's
+/// [`VSlice<T>`] is a record as well, so `PerWorker<VSlice<T>>` places one
+/// descriptor per worker, which names a run of values of that worker's own,
+/// in one block or in many the dataplane maps into one range.
+/// `PerWorker<[T]>` stays the region form, one table of every worker's
 /// regions of one length. Use it for runs of one length that one block per
-/// worker holds, `PerWorker<Slice<T>>` for runs whose length and placement each
-/// worker's descriptor gives, and `PerWorker<Chunks<T>>` for state too large
-/// for one block.
+/// worker holds, and `PerWorker<VSlice<T>>` for runs whose length and
+/// placement each worker's descriptor gives, of any size.
 ///
-/// [`Chunks<T>`]: crate::dp::Chunks
-/// [`Slice<T>`]: crate::dp::Slice
+/// [`VSlice<T>`]: crate::dp::VSlice
 #[repr(C)]
 pub struct PerWorker<S: ?Sized + WorkerShape> {
     pub(super) layout: S::Layout,

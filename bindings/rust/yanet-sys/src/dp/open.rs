@@ -8,7 +8,8 @@ use core::{
 
 use crate::dp::{
     cx::{BoundCounter, BoundTaggedCounters, CounterRef, TaggedCountersRef},
-    fields::{CounterLayout, WorkerSlice, WorkerSlot},
+    fields::{CounterLayout, WorkerSlot},
+    vslice::WorkerSlice,
 };
 
 /// A prepared value, or a part of one, that the handler opens for its call
@@ -56,6 +57,9 @@ pub unsafe trait Open {
     /// Reports each block of worker memory the value lends exclusively, by
     /// address and size in bytes.
     ///
+    /// A block is reported at its address in the linear mapping, also when
+    /// the value opens it through a range the dataplane maps it into, so two
+    /// values that reach one block through distinct ranges still overlap.
     /// Every call reports the same blocks, in any order: the commit walks the
     /// claims of a value that lends many blocks more than once.
     #[doc(hidden)]
@@ -249,10 +253,8 @@ unsafe impl<T> Open for Lend<T> {
 /// A type a handler's call works with, which names the prepared value that
 /// opens to it: what `#[derive(Open)]` stores for a field of a view.
 ///
-/// A worker's slot, `&mut T`, is stored as a [`WorkerSlot`], its region,
-/// `&mut [T]`, as a [`WorkerSlice`], its chunks,
-/// [`ChunksMut`](crate::dp::ChunksMut), as a
-/// [`WorkerChunks`](crate::dp::WorkerChunks), a bound counter as its handle,
+/// A worker's slot, `&mut T`, is stored as a [`WorkerSlot`], its values,
+/// `&mut [T]`, as a [`WorkerSlice`], a bound counter as its handle,
 /// the objects a slice of links names, [`ObjectsMut`](crate::dp::ObjectsMut),
 /// as an [`ObjectSlice`](crate::dp::ObjectSlice), a lent value,
 /// `Lend<&T>`, as the [`Lend`] that keeps it, a shared reference and

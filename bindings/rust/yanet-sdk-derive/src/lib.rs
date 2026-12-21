@@ -114,8 +114,8 @@ pub fn derive_shm_layout(input: TokenStream) -> TokenStream {
 /// Generates `<Name>Prepared`, which the prepare step makes and the context
 /// keeps, and what `Cx::split` opens it to. Each field is kept as its type
 /// says: a field naming the call's lifetime by what opens to it, `&'cx mut T`
-/// as the worker's slot, `&'cx mut [T]` as its region, `ChunksMut<'cx, T>` as
-/// the handle of its chunks, a bound counter as the counter's handle,
+/// as the worker's slot, `&'cx mut [T]` as the handle of its values, a bound
+/// counter as the counter's handle,
 /// `ObjectsMut<'cx, O, E>` as the `ObjectSlice` of the objects a slice of links
 /// names, `Lend<&'cx T>` as the `Lend<T>` that keeps the value, `&'cx T` as
 /// itself, and `Option`, an array or another view part by part; a field marked
@@ -172,7 +172,7 @@ pub fn derive_shm_layout(input: TokenStream) -> TokenStream {
 ///         let config = cx.config();
 ///         Ok(ViewPrepared {
 ///             limit: config.limit,
-///             seen: config.seen.handle(cx),
+///             seen: config.seen.handle(cx)?,
 ///             hits: config.hits.resolve(cx),
 ///         })
 ///     }
@@ -182,7 +182,7 @@ pub fn derive_shm_layout(input: TokenStream) -> TokenStream {
 /// A domain type of the module's own, generic or not, mixing values and
 /// worker state, is a view of its own, nested in another. The view and its
 /// prepared type need no added trait bounds on their declarations. Mutable
-/// reference, slice and chunk payloads require `Copy + ShmLayout`, inferred
+/// reference and slice payloads require `Copy + ShmLayout`, inferred
 /// recursively through `Option`, arrays and tuples. Shared references impose no
 /// `Copy` requirement on their referents. Copied fields require `Copy`. These
 /// bounds apply only to the generated `Open` implementation.
@@ -241,8 +241,9 @@ pub fn derive_open(input: TokenStream) -> TokenStream {
 ///
 /// For `Pool<'a, T>` this generates the record `PoolStorage<T>` and the same
 /// `PoolPrepared<'p, T>` as `#[derive(Open)]`. The record stores each field by
-/// what it borrows for the loan `'a`: `&'a mut T` a `T`, `&'a mut [T]` a
-/// `Slice<T>` and `ChunksMut<'a, T>` a `Chunks<T>` descriptor. A field that
+/// what it borrows for the loan `'a`: `&'a mut T` a `T` and `&'a mut [T]` a
+/// `VSlice<T>` descriptor, whose values lie in one block or in several the
+/// dataplane maps into one range. A field that
 /// is a component stores the component's record, `RecordOf<C<'static, ..>>`,
 /// named through the `Storage` trait, so components nest and aliases work. A
 /// field without the loan, such as a limit, stores its value, which
@@ -253,7 +254,9 @@ pub fn derive_open(input: TokenStream) -> TokenStream {
 /// `PerWorker<PoolStorage<T>>`, one whole record per worker, whose `handle`
 /// prepares the worker's record to `PoolPrepared<'p, T>`. Preparation reads
 /// only the record's descriptors and copied values, so a later generation
-/// prepares it while an earlier one writes the values it borrows. A record
+/// prepares it while an earlier one writes the values it borrows. It refuses
+/// the generation with `EINVAL` when a descriptor's blocks do not hold its
+/// values or the dataplane does not map them. A record
 /// placed without such a wrapper has no safe handle. Use `Open` alone for
 /// views with inputs supplied separately, such as links, counters or call
 /// parameters.
@@ -268,9 +271,7 @@ pub fn derive_open(input: TokenStream) -> TokenStream {
 ///
 /// ```
 /// #![forbid(unsafe_code)]
-/// use yanet_sdk::{
-///     Batch, ChunksMut, CommitCx, Cx, Module, PerWorker, Refusal, ShmLayout, Storage, Verdict,
-/// };
+/// use yanet_sdk::{Batch, CommitCx, Cx, Module, PerWorker, Refusal, ShmLayout, Storage, Verdict};
 ///
 /// #[derive(Clone, Copy, Default, ShmLayout)]
 /// #[repr(C)]
@@ -281,7 +282,7 @@ pub fn derive_open(input: TokenStream) -> TokenStream {
 /// #[derive(Storage)]
 /// pub struct Slab<'a, T> {
 ///     header: &'a mut Header,
-///     slots: ChunksMut<'a, T>,
+///     slots: &'a mut [T],
 /// }
 ///
 /// impl<T> Slab<'_, T> {
@@ -331,17 +332,16 @@ pub fn derive_open(input: TokenStream) -> TokenStream {
 ///     }
 ///
 ///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<PairPrepared<'p, u64>, Refusal> {
-///         Ok(cx.config().pairs.handle(cx))
+///         cx.config().pairs.handle(cx)
 ///     }
 /// }
 ///
 /// // The same component over host memory, with values of the host.
 /// let mut header = Header::default();
 /// let mut values = [String::new(), String::new()];
-/// let mut table = [0];
 /// let mut slab = Slab {
 ///     header: &mut header,
-///     slots: ChunksMut::new(&mut values, &mut table).unwrap(),
+///     slots: &mut values,
 /// };
 /// slab.push(String::from("first")).unwrap();
 /// assert_eq!(1, header.len);
@@ -371,9 +371,9 @@ mod doctests {
     /// }
     /// fn fields<T, const N: usize>(b: &BufferStorage<T, N>) {
     ///     let _: &[T; N] = &b.fixed;
-    ///     let _: &Slice<T> = &b.region;
+    ///     let _: &VSlice<T> = &b.region;
     /// }
-    /// assert_eq!(32, size_of::<BufferStorage<u32, 4>>());
+    /// assert_eq!(48, size_of::<BufferStorage<u32, 4>>());
     /// ```
     struct WorkerArrayAndRegion;
 
@@ -385,7 +385,7 @@ mod doctests {
     /// #![forbid(unsafe_code)]
     /// use core::marker::PhantomData;
     ///
-    /// use yanet_sdk::{Open, PerWorker, PrepareCx, ShmLayout, Storage};
+    /// use yanet_sdk::{Open, PerWorker, PrepareCx, Refusal, ShmLayout, Storage};
     ///
     /// type Identity<K> = PhantomData<fn() -> K>;
     /// #[derive(Storage)]
@@ -400,7 +400,7 @@ mod doctests {
     /// fn prepare<'p>(
     ///     b: &'p PerWorker<BudgetStorage<str>>,
     ///     cx: &impl PrepareCx<'p>,
-    /// ) -> BudgetPrepared<'p, str, u64> {
+    /// ) -> Result<BudgetPrepared<'p, str, u64>, Refusal> {
     ///     b.handle(cx)
     /// }
     /// assert_eq!(0, core::mem::offset_of!(BudgetStorage<str>, limit));
@@ -520,7 +520,7 @@ mod doctests {
     /// a non-generic record for exactly the preparation lifetime.
     ///
     /// ```
-    /// use yanet_sdk::{PerWorker, PrepareCx, Storage};
+    /// use yanet_sdk::{PerWorker, PrepareCx, Refusal, Storage};
     /// #[derive(Storage)]
     /// struct Counts<'a> {
     ///     total: &'a mut u64,
@@ -528,7 +528,7 @@ mod doctests {
     /// fn prepare<'p, P: PrepareCx<'p>>(
     ///     counts: &'p PerWorker<CountsStorage>,
     ///     cx: &P,
-    /// ) -> CountsPrepared<'p> {
+    /// ) -> Result<CountsPrepared<'p>, Refusal> {
     ///     counts.handle(cx)
     /// }
     /// ```
@@ -537,12 +537,15 @@ mod doctests {
     /// The borrow of the placement must cover the prepared handles.
     ///
     /// ```compile_fail,E0621
-    /// use yanet_sdk::{PerWorker, PrepareCx, Storage};
+    /// use yanet_sdk::{PerWorker, PrepareCx, Refusal, Storage};
     /// #[derive(Storage)]
     /// struct Counts<'a> {
     ///     total: &'a mut u64,
     /// }
-    /// fn escape<'p>(counts: &PerWorker<CountsStorage>, cx: &impl PrepareCx<'p>) -> CountsPrepared<'p> {
+    /// fn escape<'p>(
+    ///     counts: &PerWorker<CountsStorage>,
+    ///     cx: &impl PrepareCx<'p>,
+    /// ) -> Result<CountsPrepared<'p>, Refusal> {
     ///     counts.handle(cx)
     /// }
     /// ```
@@ -555,12 +558,12 @@ mod doctests {
     ///
     /// ```
     /// #![forbid(unsafe_code)]
-    /// use yanet_sdk::{ChunksMut, Open, PerWorker, PrepareCx, RecordOf, ShmLayout, Slice, Storage};
+    /// use yanet_sdk::{Open, PerWorker, PrepareCx, RecordOf, Refusal, ShmLayout, Storage, VSlice};
     ///
     /// #[derive(Storage)]
     /// struct Child<'a, T> {
     ///     slot: &'a mut T,
-    ///     chunks: ChunksMut<'a, T>,
+    ///     values: &'a mut [T],
     /// }
     ///
     /// type Alias<'a, T> = Child<'a, T>;
@@ -582,7 +585,7 @@ mod doctests {
     /// fn fields<T>(parent: &ParentStorage<T>) {
     ///     let _: &ChildStorage<T> = &parent.first;
     ///     let _: &ChildStorage<T> = &parent.second;
-    ///     let _: &Slice<T> = &parent.tail;
+    ///     let _: &VSlice<T> = &parent.tail;
     ///     let _: &u32 = &parent.limit;
     /// }
     ///
@@ -594,8 +597,8 @@ mod doctests {
     ///     parents: &'p PerWorker<ParentStorage<T>>,
     ///     roots: &'p PerWorker<RootStorage>,
     ///     cx: &impl PrepareCx<'p>,
-    /// ) -> (ParentPrepared<'p, T>, RootPrepared<'p>) {
-    ///     (parents.handle(cx), roots.handle(cx))
+    /// ) -> Result<(ParentPrepared<'p, T>, RootPrepared<'p>), Refusal> {
+    ///     Ok((parents.handle(cx)?, roots.handle(cx)?))
     /// }
     ///
     /// fn host<'s>(text: &'s str) -> usize {
@@ -750,7 +753,7 @@ mod doctests {
     /// macro provides: the twin of the three refusals above.
     ///
     /// ```
-    /// use yanet_sdk::{PerWorker, PrepareCx, ShmLayout, Storage};
+    /// use yanet_sdk::{PerWorker, PrepareCx, Refusal, ShmLayout, Storage};
     /// macro_rules! component {
     ///     ($slot:ty, $region:ty) => {
     ///         #[derive(Storage)]
@@ -763,12 +766,12 @@ mod doctests {
     /// }
     /// component!(&'a mut T, [U]);
     /// fn fields<T, U>(p: &PairStorage<T, U>) {
-    ///     let _: (&T, &yanet_sdk::Slice<U>) = (&p.first, &p.rest);
+    ///     let _: (&T, &yanet_sdk::VSlice<U>) = (&p.first, &p.rest);
     /// }
     /// fn prepare<'p>(
     ///     p: &'p PerWorker<PairStorage<u32, u64>>,
     ///     cx: &impl PrepareCx<'p>,
-    /// ) -> PairPrepared<'p, u32, u64> {
+    /// ) -> Result<PairPrepared<'p, u32, u64>, Refusal> {
     ///     p.handle(cx)
     /// }
     /// ```
@@ -780,7 +783,7 @@ mod doctests {
     /// ```
     /// use core::marker::PhantomData;
     ///
-    /// use yanet_sdk::{PerWorker, PrepareCx, Storage};
+    /// use yanet_sdk::{PerWorker, PrepareCx, Refusal, Storage};
     /// #[derive(Storage)]
     /// struct Budget<'a, K>
     /// where
@@ -792,7 +795,7 @@ mod doctests {
     /// fn prepare<'p>(
     ///     b: &'p PerWorker<BudgetStorage<str>>,
     ///     cx: &impl PrepareCx<'p>,
-    /// ) -> BudgetPrepared<'p, str> {
+    /// ) -> Result<BudgetPrepared<'p, str>, Refusal> {
     ///     b.handle(cx)
     /// }
     /// ```
@@ -804,7 +807,7 @@ mod doctests {
     ///
     /// ```
     /// #![forbid(unsafe_code)]
-    /// use yanet_sdk::{PerWorker, PrepareCx, ShmLayout, Slice, Storage};
+    /// use yanet_sdk::{PerWorker, PrepareCx, Refusal, ShmLayout, Storage, VSlice};
     ///
     /// type Slot<'a, T> = &'a mut T;
     /// type Cells<'a, T> = &'a mut [T];
@@ -817,13 +820,13 @@ mod doctests {
     /// }
     ///
     /// fn fields<T>(pool: &PoolStorage<T>) {
-    ///     let _: (&T, &Slice<T>) = (&pool.slot, &pool.cells);
+    ///     let _: (&T, &VSlice<T>) = (&pool.slot, &pool.cells);
     /// }
     ///
     /// fn prepare<'p, T: Copy + ShmLayout + Send>(
     ///     pools: &'p PerWorker<PoolStorage<T>>,
     ///     cx: &impl PrepareCx<'p>,
-    /// ) -> PoolPrepared<'p, T> {
+    /// ) -> Result<PoolPrepared<'p, T>, Refusal> {
     ///     pools.handle(cx)
     /// }
     /// ```
@@ -990,7 +993,9 @@ mod doctests {
     ///     total: &'a mut u64,
     /// }
     /// fn early<'p>(counts: &'p PerWorker<CountsStorage>, cx: &impl PrepareCx<'p>) {
-    ///     let mut prepared = counts.handle(cx);
+    ///     let Ok(mut prepared) = counts.handle(cx) else {
+    ///         return;
+    ///     };
     ///     *prepared.open().total += 1;
     /// }
     /// ```
@@ -999,7 +1004,7 @@ mod doctests {
     /// It keeps them unopened, the twin of the refusal above.
     ///
     /// ```
-    /// use yanet_sdk::{PerWorker, PrepareCx, Storage};
+    /// use yanet_sdk::{PerWorker, PrepareCx, Refusal, Storage};
     /// #[derive(Storage)]
     /// struct Counts<'a> {
     ///     total: &'a mut u64,
@@ -1007,7 +1012,7 @@ mod doctests {
     /// fn early<'p>(
     ///     counts: &'p PerWorker<CountsStorage>,
     ///     cx: &impl PrepareCx<'p>,
-    /// ) -> CountsPrepared<'p> {
+    /// ) -> Result<CountsPrepared<'p>, Refusal> {
     ///     counts.handle(cx)
     /// }
     /// ```
@@ -1080,7 +1085,7 @@ mod doctests {
     /// above.
     ///
     /// ```
-    /// use yanet_sdk::{PerWorker, PrepareCx, Storage};
+    /// use yanet_sdk::{PerWorker, PrepareCx, Refusal, Storage};
     /// #[derive(Storage)]
     /// struct Counts<'a> {
     ///     total: &'a mut u64,
@@ -1088,7 +1093,7 @@ mod doctests {
     /// fn placed<'p>(
     ///     counts: &'p PerWorker<CountsStorage>,
     ///     cx: &impl PrepareCx<'p>,
-    /// ) -> CountsPrepared<'p> {
+    /// ) -> Result<CountsPrepared<'p>, Refusal> {
     ///     counts.handle(cx)
     /// }
     /// ```
@@ -1223,17 +1228,18 @@ mod doctests {
     struct CopiedValuesViewAccepted;
 
     /// Mutable payload requirements belong to `Open`, not to either generic
-    /// declaration. Fixed arrays remain slots alongside slices and chunks.
+    /// declaration. Fixed arrays remain slots alongside slices, of a region
+    /// or of a run of values in any number of blocks.
     ///
     /// ```
-    /// use yanet_sdk::{Chunks, ChunksMut, Open, PerWorker, PrepareCx, ShmLayout};
+    /// use yanet_sdk::{Open, PerWorker, PrepareCx, Refusal, ShmLayout, VSlice};
     ///
     /// #[derive(Open)]
     /// struct View<'cx, T> {
     ///     slot: &'cx mut T,
     ///     fixed: &'cx mut [T; 8],
     ///     slice: &'cx mut [T],
-    ///     chunks: ChunksMut<'cx, T>,
+    ///     run: &'cx mut [T],
     /// }
     ///
     /// fn declarations<T>() {
@@ -1245,15 +1251,15 @@ mod doctests {
     ///     slot: &'p PerWorker<T>,
     ///     fixed: &'p PerWorker<[T; 8]>,
     ///     slice: &'p PerWorker<[T]>,
-    ///     chunks: &'p PerWorker<Chunks<T>>,
+    ///     run: &'p PerWorker<VSlice<T>>,
     ///     cx: &impl PrepareCx<'p>,
-    /// ) -> ViewPrepared<'p, T> {
-    ///     ViewPrepared {
-    ///         slot: slot.handle(cx),
-    ///         fixed: fixed.handle(cx),
+    /// ) -> Result<ViewPrepared<'p, T>, Refusal> {
+    ///     Ok(ViewPrepared {
+    ///         slot: slot.handle(cx)?,
+    ///         fixed: fixed.handle(cx)?,
     ///         slice: slice.handle(cx),
-    ///         chunks: chunks.handle(cx),
-    ///     }
+    ///         run: run.handle(cx)?,
+    ///     })
     /// }
     ///
     /// fn is_open<P: Open>() {}
@@ -1406,7 +1412,7 @@ mod doctests {
     /// preparation, with payload bounds only on the preparing function.
     ///
     /// ```
-    /// use yanet_sdk::{Open, PerWorker, PrepareCx, ShmLayout};
+    /// use yanet_sdk::{Open, PerWorker, PrepareCx, Refusal, ShmLayout};
     ///
     /// #[derive(Open)]
     /// struct View<'cx, T>(&'cx mut T, &'cx mut [T]);
@@ -1420,8 +1426,8 @@ mod doctests {
     ///     slot: &'p PerWorker<T>,
     ///     slice: &'p PerWorker<[T]>,
     ///     cx: &impl PrepareCx<'p>,
-    /// ) -> ViewPrepared<'p, T> {
-    ///     ViewPrepared(slot.handle(cx), slice.handle(cx))
+    /// ) -> Result<ViewPrepared<'p, T>, Refusal> {
+    ///     Ok(ViewPrepared(slot.handle(cx)?, slice.handle(cx)))
     /// }
     ///
     /// fn is_open<P: Open>() {}

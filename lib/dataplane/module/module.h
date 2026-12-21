@@ -96,7 +96,10 @@
 // gained the proposal slot and struct cp_config_gen the verdict record.
 // 69: struct cp_entity gained multi-extent virtual mapping metadata, and
 // struct dp_config gained the backing page size.
-#define YANET_MODULE_ABI_VERSION 69
+// 70: a Rust SDK record stores a borrowed slice as a struct shm_vmap_desc,
+// where it kept a pointer and a length or a chunk table, and a Rust plugin
+// resolves one of several extents through dp_vmap_resolve.
+#define YANET_MODULE_ABI_VERSION 70
 
 // Symbol name a module .so exports carrying its compiled-against
 // YANET_MODULE_ABI_VERSION, as a uint32_t global.

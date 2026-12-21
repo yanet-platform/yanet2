@@ -3,7 +3,7 @@
 
 use core::{cell::Cell, marker::PhantomData, ptr::NonNull};
 
-use yanet_shm::{rel::RelPtr, root::ShmRoot, shm::ShmLayout};
+use yanet_shm::{root::ShmRoot, shm::ShmLayout};
 
 use crate::dp::{
     PerWorker,
@@ -11,6 +11,8 @@ use crate::dp::{
     object::Object,
     open::Open,
     record::{Record, Storage},
+    refusal::Refusal,
+    vslice::WorkerSlice,
 };
 
 /// Per-worker counter of the module, registered by the control plane as a C
@@ -515,6 +517,10 @@ where
     /// prepares to the component's prepared value, made at the slot's address
     /// without reading the values it lends.
     ///
+    /// Refuses the generation when the record does, as a record of a run of
+    /// values does when its descriptor's blocks do not hold them or the
+    /// dataplane does not map them.
+    ///
     /// ```
     /// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, PerWorker, Refusal, Verdict, WorkerSlot};
     /// struct Mine;
@@ -528,37 +534,34 @@ where
     ///         batch.dispatch(|_| Verdict::Pass);
     ///     }
     ///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<WorkerSlot<'p, u64>, Refusal> {
-    ///         Ok(cx.config().handle(cx))
+    ///         cx.config().handle(cx)
     ///     }
     /// }
     /// ```
     ///
-    /// A worker's chunks are a record of their own:
+    /// A worker's run of values is a record of its own, of any size:
     ///
     /// ```
     /// use yanet_sys::dp::{
-    ///     Batch, Chunks, CommitCx, Cx, Module, PerWorker, Refusal, Verdict, WorkerChunks,
+    ///     Batch, CommitCx, Cx, Module, PerWorker, Refusal, VSlice, Verdict, WorkerSlice,
     /// };
     /// struct Mine;
     /// impl Module for Mine {
     ///     const NAME: &'static str = "mine";
-    ///     type Config = PerWorker<Chunks<u64>>;
-    ///     type Prepared<'p> = WorkerChunks<'p, u64>;
+    ///     type Config = PerWorker<VSlice<u64>>;
+    ///     type Prepared<'p> = WorkerSlice<'p, u64>;
     ///     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
-    ///         let (_, mut buckets, _) = cx.split();
+    ///         let (_, buckets, _) = cx.split();
     ///         batch.dispatch(|packet| {
     ///             let hash = usize::from(packet.data()[0]);
-    ///             if let Some(bucket) = hash
-    ///                 .checked_rem(buckets.len())
-    ///                 .and_then(|idx| buckets.get_mut(idx))
-    ///             {
+    ///             if let Some(bucket) = hash.checked_rem(buckets.len()).map(|idx| &mut buckets[idx]) {
     ///                 *bucket += 1;
     ///             }
     ///             Verdict::Pass
     ///         });
     ///     }
-    ///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<WorkerChunks<'p, u64>, Refusal> {
-    ///         Ok(cx.config().handle(cx))
+    ///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<WorkerSlice<'p, u64>, Refusal> {
+    ///         cx.config().handle(cx)
     ///     }
     /// }
     /// ```
@@ -572,7 +575,7 @@ where
     /// }
     /// ```
     #[inline(always)]
-    pub fn handle<'p>(&'p self, cx: &impl PrepareCx<'p>) -> R::Prepared<'p> {
+    pub fn handle<'p>(&'p self, cx: &impl PrepareCx<'p>) -> Result<R::Prepared<'p>, Refusal> {
         let slot = self.slot_at(cx.graph().root(), cx.prepare_worker());
         // SAFETY: attach: per-worker, frozen, reclaim. The slot is the
         // context's worker's, aligned, with the mapping's provenance, in the
@@ -615,13 +618,13 @@ where
     type Prepared<'p> = WorkerSlot<'p, T>;
 
     #[inline(always)]
-    unsafe fn prepare<'p>(record: *const T, _: &impl PrepareCx<'p>) -> WorkerSlot<'p, T> {
-        WorkerSlot {
+    unsafe fn prepare<'p>(record: *const T, _: &impl PrepareCx<'p>) -> Result<WorkerSlot<'p, T>, Refusal> {
+        Ok(WorkerSlot {
             // SAFETY: a record in the mapping, not at address zero (caller
             // contract).
             slot: unsafe { NonNull::new_unchecked(record.cast_mut()) },
             _brand: PhantomData,
-        }
+        })
     }
 }
 
@@ -636,7 +639,9 @@ where
 /// ```compile_fail,E0133
 /// # use yanet_sys::dp::{CommitCx, Module, Open, PerWorker};
 /// fn early<'p, M: Module<Config = PerWorker<u64>>>(cx: &CommitCx<'p, M>) {
-///     *cx.config().handle(cx).open() += 1;
+///     if let Ok(mut seen) = cx.config().handle(cx) {
+///         *seen.open() += 1;
+///     }
 /// }
 /// ```
 ///
@@ -657,7 +662,7 @@ where
 ///         });
 ///     }
 ///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<WorkerSlot<'p, u64>, Refusal> {
-///         Ok(cx.config().handle(cx))
+///         cx.config().handle(cx)
 ///     }
 /// }
 /// ```
@@ -854,11 +859,13 @@ where
     /// ```
     #[inline(always)]
     pub fn handle<'p>(&'p self, cx: &impl PrepareCx<'p>) -> WorkerSlice<'p, T> {
-        WorkerSlice {
-            region: self.region_at(cx.graph().root(), cx.prepare_worker()),
-            len: self.len(),
-            _brand: PhantomData,
-        }
+        let region = self.region_at(cx.graph().root(), cx.prepare_worker());
+        // SAFETY: attach: per-worker, frozen, reclaim. The region is the
+        // context's worker's, as many values as the field's length, aligned,
+        // written whole by the build in a block of its own, which the
+        // configuration or object holds at least as long as the context's
+        // generation. A field without a table has a dangling region of none.
+        unsafe { WorkerSlice::region(region, self.len()) }
     }
 
     /// The first value of the region of the worker of the given index, one
@@ -887,217 +894,6 @@ where
         unsafe { NonNull::new_unchecked(region) }
     }
 }
-
-/// The region of one worker of a `PerWorker<[T]>`, made by that worker's
-/// prepare step and kept in its prepared value; the handler's call opens it to
-/// the region itself, `&mut [T]`, with [`Cx::split`](crate::dp::Cx::split), and
-/// changes it in place. There is no copy of the whole region in or out.
-///
-/// A prepare step makes and stores the handle but cannot open it, as for a
-/// [`WorkerSlot`]:
-///
-/// ```compile_fail,E0133
-/// # use yanet_sys::dp::{CommitCx, Module, Open, PerWorker};
-/// fn early<'p, M: Module<Config = PerWorker<[u64]>>>(cx: &CommitCx<'p, M>) {
-///     cx.config().handle(cx).open()[0] = 1;
-/// }
-/// ```
-///
-/// Neither `Copy` nor `Clone`, as the one way to its region:
-///
-/// ```compile_fail,E0382
-/// # use yanet_sys::dp::WorkerSlice;
-/// fn twice(table: WorkerSlice<'_, u64>) -> [WorkerSlice<'_, u64>; 2] {
-///     [table, table]
-/// }
-/// ```
-///
-/// Moved once, it is accepted:
-///
-/// ```
-/// # use yanet_sys::dp::WorkerSlice;
-/// fn once(table: WorkerSlice<'_, u64>) -> [WorkerSlice<'_, u64>; 1] {
-///     [table]
-/// }
-/// ```
-///
-/// The handle is `Send` for `Send` values, as the prepared value travels from
-/// the assigner thread to its worker, and not `Sync`:
-///
-/// ```compile_fail,E0277
-/// # use yanet_sys::dp::WorkerSlice;
-/// fn shared<T: Sync>() {}
-/// shared::<WorkerSlice<'static, u64>>();
-/// ```
-///
-/// The handle of a value tied to its thread is not `Send`, so that value never
-/// moves to the worker:
-///
-/// ```compile_fail,E0277
-/// # use core::marker::PhantomData;
-/// # use yanet_shm::shm::ShmLayout;
-/// # use yanet_sys::dp::WorkerSlice;
-/// #[derive(Clone, Copy)]
-/// #[repr(C)]
-/// struct Local(u64, PhantomData<*const ()>);
-/// // SAFETY: a plain word with no padding and no drop.
-/// unsafe impl ShmLayout for Local {}
-/// fn moves<T: Send>() {}
-/// moves::<WorkerSlice<'static, Local>>();
-/// ```
-///
-/// It has no shared-memory layout, so it is never a configuration field,
-/// which would outlive the block it points into:
-///
-/// ```compile_fail,E0277
-/// # use yanet_shm::shm::ShmLayout;
-/// # use yanet_sys::dp::WorkerSlice;
-/// fn layout<T: ShmLayout>() {}
-/// layout::<WorkerSlice<'static, u64>>();
-/// ```
-///
-/// The field it comes from has one:
-///
-/// ```
-/// # use yanet_shm::shm::ShmLayout;
-/// # use yanet_sys::dp::PerWorker;
-/// fn layout<T: ShmLayout>() {}
-/// layout::<PerWorker<[u64]>>();
-/// ```
-pub struct WorkerSlice<'p, T> {
-    region: NonNull<T>,
-    len: usize,
-    // Invariant brand of the context that made the handle.
-    _brand: PhantomData<fn(&'p ()) -> &'p ()>,
-}
-
-// SAFETY: the handle is an address and a length and touches nothing by
-// itself; only the call opens it, on the handle's worker; the values it
-// reaches are `Send`, as they move to that worker's thread.
-unsafe impl<T: Copy + ShmLayout + Send> Send for WorkerSlice<'_, T> {}
-
-impl<T: Copy + ShmLayout> WorkerSlice<'_, T> {
-    /// Number of values in the region.
-    #[inline(always)]
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    /// Whether the region is empty.
-    #[inline(always)]
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-}
-
-// SAFETY: it claims its region, the only memory it lends.
-unsafe impl<T: Copy + ShmLayout> Open for WorkerSlice<'_, T> {
-    type Opened<'a>
-        = &'a mut [T]
-    where
-        Self: 'a;
-
-    #[inline(always)]
-    unsafe fn open(&mut self) -> &mut [T] {
-        // SAFETY: a prepare step made the handle for its context's worker, so
-        // the region is the call's worker's: as many values as the handle's
-        // length, aligned for `T`, written whole by the build, in a block the
-        // configuration or object holds at least as long as the call's
-        // generation (attach: reclaim), and touched by no other thread
-        // (attach: frozen); an empty region is a dangling, aligned address of
-        // no values. The borrow is unique while it lives, as for a slot: the
-        // handle claims the region, which the caller's contract gives the
-        // borrow alone. The borrow ends within the call.
-        unsafe { core::slice::from_raw_parts_mut(self.region.as_ptr(), self.len) }
-    }
-
-    #[inline(always)]
-    fn claims(&self, claim: &mut dyn FnMut(usize, usize)) {
-        if self.len != 0 {
-            claim(self.region.addr().get(), self.len.saturating_mul(size_of::<T>()));
-        }
-    }
-}
-
-/// A run of values in one block of their own, the record of a `&mut [T]`
-/// field: a relative pointer to the first value and their number. A null
-/// pointer holds no values, whatever the number says.
-///
-/// A record placed for a worker, as by [`PerWorker`], holds its own
-/// descriptor, so each worker's values are its own. Its handle is a
-/// [`WorkerSlice`], which opens to `&mut [T]`.
-#[repr(C)]
-pub struct Slice<T> {
-    ptr: RelPtr<T>,
-    len: u64,
-}
-
-// SAFETY: a frozen relative pointer and an unsigned count, which accept every
-// bit pattern, with word alignment and no drop. The block belongs to the
-// record, and its values cannot own further storage.
-unsafe impl<T> ShmLayout for Slice<T> where T: Copy + ShmLayout {}
-
-// SAFETY: the descriptor is frozen. Only the worker its record is placed for
-// opens its values, and a call cannot leave that worker's thread. The values
-// can move from the initializing thread to the worker.
-unsafe impl<T> Sync for Slice<T> where T: Copy + ShmLayout + Send {}
-
-// SAFETY: preparation reads the two frozen words of the descriptor through raw
-// pointers and nothing else. The handle claims the values, the only memory it
-// lends.
-unsafe impl<T> Record for Slice<T>
-where
-    T: Copy + ShmLayout,
-{
-    type Prepared<'p> = WorkerSlice<'p, T>;
-
-    #[inline(always)]
-    unsafe fn prepare<'p>(record: *const Self, cx: &impl PrepareCx<'p>) -> WorkerSlice<'p, T> {
-        // SAFETY: the record is aligned and frozen, with the mapping's
-        // provenance (caller contract). The relative pointer is a single
-        // signed word, the size of which `yanet_shm` asserts.
-        let (field, offset, len) = unsafe {
-            let field = &raw const (*record).ptr;
-            (
-                field.addr(),
-                field.cast::<isize>().read(),
-                (&raw const (*record).len).read() as usize,
-            )
-        };
-        if offset == 0 {
-            return WorkerSlice {
-                region: NonNull::dangling(),
-                len: 0,
-                _brand: PhantomData,
-            };
-        }
-        let region = cx.graph().root().ptr::<T>(field.wrapping_add_signed(offset));
-        debug_assert!(region.is_aligned(), "misaligned record slice");
-        WorkerSlice {
-            // SAFETY: a non-null pointer of a published record names its
-            // block, not address zero (attach: per-worker).
-            region: unsafe { NonNull::new_unchecked(region) },
-            len,
-            _brand: PhantomData,
-        }
-    }
-}
-
-impl<T> Storage for &mut [T] {
-    type Record = Slice<T>;
-}
-
-// The control plane writes the words in this order, as for an owned slice.
-// Preparation reads the relative pointer as the signed word it is.
-const _: () = {
-    use core::mem::offset_of;
-
-    assert!(size_of::<Slice<u64>>() == 16);
-    assert!(align_of::<Slice<u64>>() == 8);
-    assert!(offset_of!(Slice<u64>, ptr) == 0);
-    assert!(offset_of!(Slice<u64>, len) == 8);
-    assert!(size_of::<RelPtr<u64>>() == size_of::<isize>());
-};
 
 #[cfg(test)]
 mod tests {

@@ -452,7 +452,7 @@ func (m *rustFrontend) lower(original dwarf.Type) (storageType, error) {
 		layout.Alignment = info.Align
 		base, _, _ := strings.Cut(info.Name, "<")
 		// An external view cannot make an obsolete SDK layout current.
-		if base == oldSlicePath || base == oldBoxPath {
+		if base == oldSlicePath || base == oldBoxPath || base == oldChunksPath || base == oldRecordSlicePath {
 			return nil, fmt.Errorf("%w: obsolete %s; rebuild the SDK layout target", errUnsupportedStorage, info.Name)
 		}
 		var external *externalType
@@ -602,7 +602,7 @@ func (m *rustFrontend) lower(original dwarf.Type) (storageType, error) {
 }
 
 // instance makes the view of a record named by its path generic when the
-// record's direct members include chunk or slice descriptors. Their
+// record's direct members include slice descriptors. Their
 // elements, lowered as ordinary types, become the view's type arguments in
 // member order, and the members the layout the generated views check each
 // instance against. A descriptor below a direct member has no type argument
@@ -624,8 +624,8 @@ func (m *rustFrontend) instance(view *externalType, typ *dwarf.StructType) error
 				return fmt.Errorf("field %s: %w", field.Name, err)
 			}
 			container, ok := lowered.(*containerType)
-			if !ok || container.Name != "Chunks" && container.Name != "Slice" {
-				return fmt.Errorf("%w: %s.%s is no chunk or slice descriptor", errUnsupportedStorage, view.Identity, field.Name)
+			if !ok || container.Name != "VSlice" && container.Name != "Slice" {
+				return fmt.Errorf("%w: %s.%s is no slice descriptor", errUnsupportedStorage, view.Identity, field.Name)
 			}
 			member.Container, member.Argument = container.Name, len(view.Arguments)
 			view.Arguments = append(view.Arguments, container.Element)
@@ -635,7 +635,7 @@ func (m *rustFrontend) instance(view *externalType, typ *dwarf.StructType) error
 				return err
 			}
 			if held {
-				return fmt.Errorf("%w: external view %s holds a chunk or slice descriptor inside its member %s, "+
+				return fmt.Errorf("%w: external view %s holds a slice descriptor inside its member %s, "+
 					"where no type argument of its view reaches", errUnsupportedStorage, view.Identity, field.Name)
 			}
 		}
@@ -647,8 +647,8 @@ func (m *rustFrontend) instance(view *externalType, typ *dwarf.StructType) error
 	return nil
 }
 
-// Descriptor reports whether a type is a chunk or slice descriptor, as it
-// is or in the box of an owned slice.
+// Descriptor reports whether a type is a slice descriptor, a record's run of
+// values or the box of an owned slice.
 func (m *rustTypes) Descriptor(typ dwarf.Type) bool {
 	structure, ok := bare(typ).(*dwarf.StructType)
 	if !ok || m.Metadata[structure] == nil {
@@ -661,9 +661,9 @@ func (m *rustTypes) Descriptor(typ dwarf.Type) bool {
 	return base == boxPath && len(structure.Field) == 1 && m.Descriptor(structure.Field[0].Type)
 }
 
-// HoldsDescriptor reports whether a type holds a chunk or slice
-// descriptor: in its fields, its elements, its variants or the targets of
-// its relative pointers.
+// HoldsDescriptor reports whether a type holds a slice descriptor: in its
+// fields, its elements, its variants or the targets of its relative
+// pointers.
 func (m *rustTypes) HoldsDescriptor(typ dwarf.Type, visited map[dwarf.Type]bool) (bool, error) {
 	typ = bare(typ)
 	if visited[typ] {
