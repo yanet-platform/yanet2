@@ -16,6 +16,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/lpm"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
@@ -62,6 +63,35 @@ func newTreeMemory() *treeMemory {
 	shmalloc.Init(&memory.Allocator)
 	shmalloc.PutArena(&memory.Allocator, unsafe.Pointer(&backing[arena]), uintptr(len(backing))-arena)
 	shmalloc.ContextInit(&memory.Entity.MemoryContext, "owner", &memory.Allocator)
+	return memory
+}
+
+// mappedTreeMemory is what the memory of a test's tree holds before its
+// arena when its entity's agent serves a dataplane that maps slices.
+type mappedTreeMemory struct {
+	Dp     layout.DpConfig
+	Cp     layout.CpConfig
+	Agent  layout.Agent
+	Entity layout.CpEntity
+	Tree   layout.Lpm
+}
+
+// newMappedTreeMemory returns an agent over a 1 MiB arena whose dataplane
+// maps slices at the page size, an entity of the agent and room for a
+// tree, all in one block of Go memory that the relative pointers stay
+// within.
+func newMappedTreeMemory(pageSize uint64) *mappedTreeMemory {
+	backing := make([]byte, 1<<20)
+	memory := (*mappedTreeMemory)(unsafe.Pointer(&backing[0]))
+	arena := unsafe.Sizeof(*memory)
+	memory.Dp.VmapPageSize = pageSize
+	memory.Agent.DpConfig.Set(&memory.Dp)
+	memory.Agent.CpConfig.Set(&memory.Cp)
+	shmalloc.Init(&memory.Agent.BlockAllocator)
+	shmalloc.PutArena(&memory.Agent.BlockAllocator, unsafe.Pointer(&backing[arena]), uintptr(len(backing))-arena)
+	shmalloc.ContextInit(&memory.Agent.MemoryContext, "agent", &memory.Agent.BlockAllocator)
+	memory.Entity.Agent.Set(&memory.Agent)
+	shmalloc.ContextInitFrom(&memory.Entity.MemoryContext, &memory.Agent.MemoryContext, "owner")
 	return memory
 }
 
@@ -284,6 +314,43 @@ func Test_Build_ExhaustionLeavesZeroedTree(t *testing.T) {
 			require.ErrorIs(t, err, shmalloc.ErrNoMemory)
 
 			require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
+			requireZeroed(t, &memory.Tree)
+			require.True(t, memory.Entity.MemoryContext.FirstChild.IsNil(), "the tree's memory context is unlinked")
+		})
+	}
+}
+
+// Test_Build_RefusesTreePastOneBlockOnGigabytePages verifies that a tree
+// of more pages than the largest block holds is refused as an invalid
+// argument when its dataplane maps slices at 1 GiB, where a slice cannot
+// split, and that the refusal takes no byte and leaves the tree zeroed.
+//
+// On 2 MiB pages the same tree splits, so its build runs out of the test's
+// arena instead.
+func Test_Build_RefusesTreePastOneBlockOnGigabytePages(t *testing.T) {
+	builder := lpm.NewBuilder()
+	// Page 0 and these roots take one page past the largest block.
+	for range shmalloc.MaxSize / unsafe.Sizeof(layout.LpmPage{}) {
+		_, err := builder.NewRoot()
+		require.NoError(t, err)
+	}
+	cases := []struct {
+		name     string
+		pageSize uint64
+		want     error
+	}{
+		{name: "1 GiB pages", pageSize: 1 << 30, want: sdk.ErrInvalidArgument},
+		{name: "2 MiB pages", pageSize: 2 << 20, want: shmalloc.ErrNoMemory},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			memory := newMappedTreeMemory(tc.pageSize)
+			free := shmalloc.FreeSize(&memory.Agent.BlockAllocator)
+
+			err := builder.Build(&memory.Tree, &memory.Entity, "tree")
+
+			require.ErrorIs(t, err, tc.want)
+			require.Equal(t, free, shmalloc.FreeSize(&memory.Agent.BlockAllocator), "the allocator's free bytes")
 			requireZeroed(t, &memory.Tree)
 			require.True(t, memory.Entity.MemoryContext.FirstChild.IsNil(), "the tree's memory context is unlinked")
 		})

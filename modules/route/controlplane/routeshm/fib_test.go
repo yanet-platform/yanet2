@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"unsafe"
 
@@ -386,35 +387,48 @@ func Test_FreeFIB_RefusedWhilePublishedThenFreed(t *testing.T) {
 	require.Equal(t, free, shmalloc.FreeSize(&dataplane.owner.Agent.BlockAllocator), "the agent's free bytes")
 }
 
-// Test_FreeFIB_SplitTreesGiveBackEveryByte verifies that a published
-// table whose trees split into several extents reads back the entries it
-// was built of, and that its free after its delete gives the agent back
-// every byte.
+// splitTable returns the entries of a table whose trees each hold two and a
+// half of the pages a dataplane maps slices at, and the entries a read of
+// the table gives back.
 //
-// The dataplane maps slices at 4 KiB, so trees of some 40 pages split.
-// Each prefix takes a page of its own below a distinct parent.
-func Test_FreeFIB_SplitTreesGiveBackEveryByte(t *testing.T) {
-	dataplane := newRouteDataplane(t)
-	instance := dataplane.Instance()
-	free := shmalloc.FreeSize(&dataplane.owner.Agent.BlockAllocator)
+// The extents of such a tree take three of those pages where one block
+// would take four, so it splits for any base page size up to 64 KiB. A /25
+// of a distinct second octet takes two tree pages below two shared ones,
+// and a /56 of a distinct sixth byte one below six.
+func splitTable(pageSize uint64) (int, []routeshm.Entry, []routeshm.FIBEntry) {
+	pages := int(5 * pageSize / 2 / uint64(unsafe.Sizeof(layout.LpmPage{})))
 	var entries []routeshm.Entry
 	var want []routeshm.FIBEntry
-	for idx := range 40 {
+	for idx := range (pages - 2) / 2 {
 		entries = append(entries, prefixEntry(fmt.Sprintf("10.%d.0.0/25", idx), hop(1, "port0", "")))
 		from, to := fmt.Sprintf("10.%d.0.0", idx), fmt.Sprintf("10.%d.0.127", idx)
 		want = append(want, fibEntry(routeshm.AddressFamilyIPv4, from, to, fibHop(1, "port0", "")))
 	}
-	for idx := range 40 {
+	for idx := range pages - 6 {
 		entries = append(entries, prefixEntry(fmt.Sprintf("2001:db8:%x::/56", idx), hop(1, "port0", "")))
 		from := fmt.Sprintf("2001:db8:%x::", idx)
 		to := fmt.Sprintf("2001:db8:%x:ff:ffff:ffff:ffff:ffff", idx)
 		want = append(want, fibEntry(routeshm.AddressFamilyIPv6, from, to, fibHop(1, "port0", "")))
 	}
+	return pages, entries, want
+}
+
+// Test_FreeFIB_SplitTreesGiveBackEveryByte verifies that a published
+// table whose trees split into several extents reads back the entries it
+// was built of, and that its free after its delete gives the agent back
+// every byte.
+func Test_FreeFIB_SplitTreesGiveBackEveryByte(t *testing.T) {
+	dataplane := newRouteDataplane(t)
+	instance := dataplane.Instance()
+	free := shmalloc.FreeSize(&dataplane.owner.Agent.BlockAllocator)
+	pages, entries, want := splitTable(instance.Dp.VmapPageSize)
 	module, table, err := routeshm.NewModule(dataplane.owner, "route0", []string{"port0"})
 	require.NoError(t, err)
 	object, err := routeshm.NewFIB(dataplane.owner, "route0", table, slices.Values(entries))
 	require.NoError(t, err)
 	fib := &fibObjectOf(object).Fib
+	require.EqualValues(t, pages, fib.LpmV4.Pages.ElemLen, "IPv4 tree pages")
+	require.EqualValues(t, pages, fib.LpmV6.Pages.ElemLen, "IPv6 tree pages")
 	require.Greater(t, fib.LpmV4.Pages.ExtentCount, uint64(1), "IPv4 tree extents")
 	require.Greater(t, fib.LpmV6.Pages.ExtentCount, uint64(1), "IPv6 tree extents")
 	require.NoError(t, cpconfig.UpdateObjects(instance, []*layout.CpObject{object}, dataplane.deliver()))
@@ -429,6 +443,81 @@ func Test_FreeFIB_SplitTreesGiveBackEveryByte(t *testing.T) {
 	require.NoError(t, routeshm.FreeModule(module))
 	require.NoError(t, routeshm.FreeFIB(object))
 	require.Equal(t, free, shmalloc.FreeSize(&dataplane.owner.Agent.BlockAllocator), "the agent's free bytes")
+}
+
+// viewPages returns how many tree pages the extents of a tree hold, the
+// view its resolve bounds the tree's page count by.
+func viewPages(pages *layout.ShmVmapDesc) uint64 {
+	var bytes uint64
+	extents := unsafe.Slice(pages.Extents.Get(), pages.ExtentCount)
+	for idx := range extents {
+		bytes += extents[idx].Bytes
+	}
+	return bytes / uint64(unsafe.Sizeof(layout.LpmPage{}))
+}
+
+// Test_UpdateObjects_RefusesTreePastItsView verifies that a table whose
+// tree counts a page more than its extents hold refuses the generation
+// with EINVAL, naming the table, and that the table it would replace stays
+// published.
+//
+// No build writes such a tree, so each case raises the count once the
+// table is built: of a tree in one block, and of one split into extents.
+func Test_UpdateObjects_RefusesTreePastItsView(t *testing.T) {
+	cases := []struct {
+		name    string
+		entries func(pageSize uint64) []routeshm.Entry
+		tree    func(fib *layout.RouteFib) *layout.Lpm
+	}{
+		{
+			name: "ipv4 tree in one block",
+			entries: func(uint64) []routeshm.Entry {
+				return []routeshm.Entry{prefixEntry("10.0.0.0/8", hop(1, "port0", ""))}
+			},
+			tree: func(fib *layout.RouteFib) *layout.Lpm { return &fib.LpmV4 },
+		},
+		{
+			name: "ipv6 tree in several extents",
+			entries: func(pageSize uint64) []routeshm.Entry {
+				_, entries, _ := splitTable(pageSize)
+				return entries
+			},
+			tree: func(fib *layout.RouteFib) *layout.Lpm { return &fib.LpmV6 },
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dataplane := newRouteDataplane(t)
+			instance := dataplane.Instance()
+			entries := tc.entries(instance.Dp.VmapPageSize)
+			module, table, err := routeshm.NewModule(dataplane.owner, "route0", []string{"port0"})
+			require.NoError(t, err)
+			published, err := routeshm.NewFIB(dataplane.owner, "route0", table, slices.Values(entries))
+			require.NoError(t, err)
+			require.NoError(t, cpconfig.UpdateObjects(instance, []*layout.CpObject{published}, dataplane.deliver()))
+			require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{module}, dataplane.deliver()))
+			object, err := routeshm.NewFIB(dataplane.owner, "route0", table, slices.Values(entries))
+			require.NoError(t, err)
+			pages := &tc.tree(&fibObjectOf(object).Fib).Pages
+			built := pages.ElemLen
+			pages.ElemLen = viewPages(pages) + 1
+
+			err = cpconfig.UpdateObjects(instance, []*layout.CpObject{object}, dataplane.deliver())
+
+			var refusal *cpconfig.PrepareError
+			require.ErrorAs(t, err, &refusal)
+			require.Equal(t, "object", refusal.Kind)
+			require.Equal(t, "route_fib", refusal.Type)
+			require.Equal(t, "route0", refusal.Name)
+			require.Equal(t, syscall.EINVAL, refusal.Errno)
+			generation, err := instance.Pin()
+			require.NoError(t, err)
+			defer generation.Release()
+			require.Same(t, published, generation.LookupObject("route_fib", "route0"), "the published table")
+			pages.ElemLen = built
+			require.NoError(t, routeshm.FreeFIB(object))
+		})
+	}
 }
 
 // Test_MaxCounterNameLen_MatchesC verifies that the longest counter name a

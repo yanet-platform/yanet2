@@ -339,9 +339,21 @@ func setupFullView(tb testing.TB) *fullViewState {
 	}
 }
 
-// fullViewTrees returns the page descriptors of the published table's
-// IPv4 and IPv6 trees.
-func fullViewTrees(t *testing.T, h *nativetest.Dataplane) (*layout.ShmVmapDesc, *layout.ShmVmapDesc) {
+// treeShape is how many pages a tree holds and how many extents they lie
+// in.
+type treeShape struct {
+	Pages   uint64
+	Extents uint64
+}
+
+// shapeOf returns the shape of a tree's pages.
+func shapeOf(pages *layout.ShmVmapDesc) treeShape {
+	return treeShape{Pages: pages.ElemLen, Extents: pages.ExtentCount}
+}
+
+// fullViewTrees returns the shapes of the published table's IPv4 and IPv6
+// trees, read while the generation holding them is pinned.
+func fullViewTrees(t *testing.T, h *nativetest.Dataplane) (treeShape, treeShape) {
 	t.Helper()
 
 	generation, err := h.Instance().Pin()
@@ -351,7 +363,7 @@ func fullViewTrees(t *testing.T, h *nativetest.Dataplane) (*layout.ShmVmapDesc, 
 	require.NotNil(t, object)
 	offset := unsafe.Offsetof(layout.RouteFibObject{}.CpObject)
 	fib := &(*layout.RouteFibObject)(unsafe.Add(unsafe.Pointer(object), -int(offset))).Fib
-	return &fib.LpmV4.Pages, &fib.LpmV6.Pages
+	return shapeOf(&fib.LpmV4.Pages), shapeOf(&fib.LpmV6.Pages)
 }
 
 // Test_RouteFullView verifies that a full view builds each tree as a slice
@@ -364,11 +376,11 @@ func fullViewTrees(t *testing.T, h *nativetest.Dataplane) (*layout.ShmVmapDesc, 
 func Test_RouteFullView(t *testing.T) {
 	state := setupFullView(t)
 
-	pages4, pages6 := fullViewTrees(t, state.harness)
-	t.Logf("full view ipv4 tree: %d pages in %d extents", pages4.ElemLen, pages4.ExtentCount)
-	t.Logf("full view ipv6 tree: %d pages in %d extents", pages6.ElemLen, pages6.ExtentCount)
-	require.Greater(t, pages4.ExtentCount, uint64(1), "IPv4 tree extents")
-	require.Greater(t, pages6.ExtentCount, uint64(1), "IPv6 tree extents")
+	tree4, tree6 := fullViewTrees(t, state.harness)
+	t.Logf("full view ipv4 tree: %d pages in %d extents", tree4.Pages, tree4.Extents)
+	t.Logf("full view ipv6 tree: %d pages in %d extents", tree6.Pages, tree6.Extents)
+	require.Greater(t, tree4.Extents, uint64(1), "IPv4 tree extents")
+	require.Greater(t, tree6.Extents, uint64(1), "IPv6 tree extents")
 
 	families := []struct {
 		name      string
