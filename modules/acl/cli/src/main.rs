@@ -769,6 +769,54 @@ rules:
             line.contains("to none"),
             "the absent side of an unspecified rule reads as none: {line}"
         );
+
+        // An unspecified ip rule leaving a port side empty matches
+        // nothing: the empty side renders `none` and the rule reads
+        // dead, while the declared kind keeps the wildcard reading.
+        let unspecified = r#"
+rules:
+  - actions:
+      - kind: ACTION_KIND_PASS
+    sources4:
+      - 10.0.0.0/8
+    destinations4:
+      - 192.0.2.0/24
+    proto_ranges:
+      - from: 1536
+        to: 1791
+    dst_port_ranges:
+      - from: 443
+        to: 443
+"#;
+        let config: ACLConfig = serde_yaml::from_str(unspecified).expect("an unspecified kind must parse");
+        let text = format!("{}", RuleLine::new(&config.rules[0], false));
+        assert!(
+            text.contains(" from 10.0.0.0/8 none "),
+            "the empty port side of an unspecified rule reads as none: {text}"
+        );
+
+        let declared = r#"
+rules:
+  - kind: RULE_KIND_L4
+    actions:
+      - kind: ACTION_KIND_PASS
+    sources4:
+      - 10.0.0.0/8
+    destinations4:
+      - 192.0.2.0/24
+    proto_ranges:
+      - from: 1536
+        to: 1791
+    dst_port_ranges:
+      - from: 443
+        to: 443
+"#;
+        let config: ACLConfig = serde_yaml::from_str(declared).expect("a declared kind must parse");
+        let text = format!("{}", RuleLine::new(&config.rules[0], false));
+        assert!(
+            !text.contains("none"),
+            "the absent port side of a declared rule is the wildcard: {text}"
+        );
     }
 
     #[test]

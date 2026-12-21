@@ -47,6 +47,9 @@ pub struct RuleLine<'a> {
     has4: bool,
     has6: bool,
     layer2: bool,
+    /// A port side the rule leaves empty while its protocols resolve
+    /// through the ports: the side matches nothing and renders `none`.
+    portless: bool,
     /// The rule matches no packet and is dimmed as a whole.
     dead: bool,
 }
@@ -84,7 +87,17 @@ impl<'a> RuleLine<'a> {
         let ports =
             fragment != FragmentKind::Frag && (has_ports(&rule.src_port_ranges) || has_ports(&rule.dst_port_ranges));
         let no_vlans = !rule.vlan_ranges.is_empty() && rule.vlan_ranges.iter().all(|r| r.from > r.to);
+        // An empty port side matches nothing: every path of an ip rule
+        // resolves through it or requires the unrestricted ports, so
+        // the rule is dead unless its declared kind spells the absent
+        // side the wildcard. The fragment rules and the rules without
+        // networks never read the ports.
+        let portless = !absent_any
+            && !layer2
+            && fragment != FragmentKind::Frag
+            && (rule.src_port_ranges.is_empty() || rule.dst_port_ranges.is_empty());
         let dead = no_vlans
+            || portless
             || (!layer2 && (!(has4 || has6) || no_protocols || (ports && !protocols_with_ports(&rule.proto_ranges))));
 
         Self {
@@ -92,6 +105,7 @@ impl<'a> RuleLine<'a> {
             colored,
             terminal,
             fragment,
+            portless,
             has4,
             has6,
             layer2,
@@ -226,10 +240,10 @@ impl Display for RuleLine<'_> {
 
         out.token(Tone::Keyword, "from")?;
         src.write(&mut out)?;
-        write_ports(&mut out, &rule.src_port_ranges, ports)?;
+        write_ports(&mut out, &rule.src_port_ranges, ports, self.portless)?;
         out.token(Tone::Keyword, "to")?;
         dst.write(&mut out)?;
-        write_ports(&mut out, &rule.dst_port_ranges, ports)?;
+        write_ports(&mut out, &rule.dst_port_ranges, ports, self.portless)?;
         self.write_devices(&mut out)?;
         write_vlans(&mut out, &rule.vlan_ranges)?;
         match self.fragment {
@@ -328,7 +342,13 @@ fn has_ports(ranges: &[PortRange]) -> bool {
 
 /// Writes port ranges, nothing when the first one covers every port, which
 /// is how the dataplane leaves a rule out of port matching.
-fn write_ports(out: &mut Tokens, ranges: &[PortRange], tone: Tone) -> Result<(), fmt::Error> {
+fn write_ports(out: &mut Tokens, ranges: &[PortRange], tone: Tone, portless: bool) -> Result<(), fmt::Error> {
+    if ranges.is_empty() {
+        if portless {
+            out.token(Tone::Keyword, "none")?;
+        }
+        return Ok(());
+    }
     if !has_ports(ranges) {
         return Ok(());
     }
