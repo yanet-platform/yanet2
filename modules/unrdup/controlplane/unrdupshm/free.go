@@ -42,7 +42,7 @@ func destroy(config *layout.UnrdupModuleConfig) {
 
 	if classifier := config.Classifier4.Get(); classifier != nil {
 		classify.FreeNet4(&classifier.SrcAttr, &config.CpModule.Entity)
-		freeEndpointTables(&classifier.PortAttr, &classifier.RootJoint, &classifier.RuleMap)
+		freeEndpointTables(&classifier.PortAttr, &classifier.RootJoint, &classifier.RuleMap, &config.CpModule.Entity)
 		shmalloc.ContextFree(context, unsafe.Pointer(classifier), classifier4Size)
 		config.Classifier4.Set(nil)
 	}
@@ -52,7 +52,7 @@ func destroy(config *layout.UnrdupModuleConfig) {
 
 	if classifier := config.Classifier6.Get(); classifier != nil {
 		classify.FreeNet6(&classifier.SrcAttr, &config.CpModule.Entity)
-		freeEndpointTables(&classifier.PortAttr, &classifier.RootJoint, &classifier.RuleMap)
+		freeEndpointTables(&classifier.PortAttr, &classifier.RootJoint, &classifier.RuleMap, &config.CpModule.Entity)
 		shmalloc.ContextFree(context, unsafe.Pointer(classifier), classifier6Size)
 		config.Classifier6.Set(nil)
 	}
@@ -76,9 +76,9 @@ func destroy(config *layout.UnrdupModuleConfig) {
 }
 
 // freeEndpointTables frees the port attribute, the joint and the rule map
-// of a family's classifier.
-func freeEndpointTables(port *layout.ClassifyAttrPort, joint *layout.ValueTable, ruleMap *layout.Vline) {
+// of a family's classifier, whose joint is a table of the entity.
+func freeEndpointTables(port *layout.ClassifyAttrPort, joint *layout.ValueTable, ruleMap *layout.Vline, entity *layout.CpEntity) {
 	classify.FreePort(port)
-	classify.FreeJoin(joint)
+	classify.FreeJoin(joint, entity)
 	classify.FreeDecode(ruleMap)
 }

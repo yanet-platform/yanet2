@@ -40,6 +40,7 @@ func configOf(module *layout.CpModule) *layout.AclModuleConfig {
 // the same walk.
 func destroy(config *layout.AclModuleConfig) {
 	context := &config.CpModule.Entity.MemoryContext
+	entity := &config.CpModule.Entity
 	if targets := config.Targets.Get(); targets != nil {
 		shmalloc.ContextFree(context, unsafe.Pointer(targets), targetSize*uintptr(config.TargetCount))
 		config.Targets.Set(nil)
@@ -47,16 +48,16 @@ func destroy(config *layout.AclModuleConfig) {
 
 	classify.FreeDecode(&config.FilterL2.RuleMap)
 
-	classify.FreeJoin(&config.FilterIp4.RootJoint)
-	classify.FreeJoin(&config.FilterIp4.PlainProtoJoint)
+	classify.FreeJoin(&config.FilterIp4.RootJoint, entity)
+	classify.FreeJoin(&config.FilterIp4.PlainProtoJoint, entity)
 	classify.FreeRuleTable(&config.FilterIp4Tcp.RootJoint)
 	classify.FreeRuleTable(&config.FilterIp4Tcp.VacJoint)
 	classify.FreeRuleTable(&config.FilterIp4Udp.RootJoint)
 	classify.FreeDecode(&config.FilterIp4Udp.VacRuleMap)
 	classify.FreeRuleTable(&config.FilterIp4Icmp.RootJoint)
 
-	classify.FreeJoin(&config.FilterIp6.RootJoint)
-	classify.FreeJoin(&config.FilterIp6.PlainProtoJoint)
+	classify.FreeJoin(&config.FilterIp6.RootJoint, entity)
+	classify.FreeJoin(&config.FilterIp6.PlainProtoJoint, entity)
 	classify.FreeRuleTable(&config.FilterIp6Tcp.RootJoint)
 	classify.FreeRuleTable(&config.FilterIp6Tcp.VacJoint)
 	classify.FreeRuleTable(&config.FilterIp6Udp.RootJoint)
@@ -67,30 +68,30 @@ func destroy(config *layout.AclModuleConfig) {
 
 	core4 := &config.ClassifierCore4
 	classify.FreeDevice(&core4.DevAttr)
-	classify.FreeNet4(&core4.Net4SrcAttr, &config.CpModule.Entity)
-	classify.FreeNet4(&core4.Net4DstAttr, &config.CpModule.Entity)
+	classify.FreeNet4(&core4.Net4SrcAttr, entity)
+	classify.FreeNet4(&core4.Net4DstAttr, entity)
 	classify.FreeLine(&core4.IpprotoAttr)
-	classify.FreeJoin(&core4.NetsJoint)
-	classify.FreeJoin(&core4.MidJoint)
-	classify.FreeJoin(&core4.ProtoJoint)
-	classify.FreeFragment(&config.ClassifierFrag4.FragAttr)
+	classify.FreeJoin(&core4.NetsJoint, entity)
+	classify.FreeJoin(&core4.MidJoint, entity)
+	classify.FreeJoin(&core4.ProtoJoint, entity)
+	classify.FreeFragment(&config.ClassifierFrag4.FragAttr, entity)
 	classify.FreeLine(&config.ClassifierPlain4.IpprotoAttr)
-	freePorts(&config.ClassifierPorts4)
-	freeTCP(&config.ClassifierTcp4)
+	freePorts(&config.ClassifierPorts4, entity)
+	freeTCP(&config.ClassifierTcp4, entity)
 	classify.FreeLine(&config.ClassifierIcmp4.TypeAttr)
 
 	core6 := &config.ClassifierCore6
 	classify.FreeDevice(&core6.DevAttr)
-	classify.FreeNet6(&core6.Net6SrcAttr, &config.CpModule.Entity)
-	classify.FreeNet6(&core6.Net6DstAttr, &config.CpModule.Entity)
+	classify.FreeNet6(&core6.Net6SrcAttr, entity)
+	classify.FreeNet6(&core6.Net6DstAttr, entity)
 	classify.FreeLine(&core6.IpprotoAttr)
-	classify.FreeJoin(&core6.NetsJoint)
-	classify.FreeJoin(&core6.MidJoint)
-	classify.FreeJoin(&core6.ProtoJoint)
-	classify.FreeFragment(&config.ClassifierFrag6.FragAttr)
+	classify.FreeJoin(&core6.NetsJoint, entity)
+	classify.FreeJoin(&core6.MidJoint, entity)
+	classify.FreeJoin(&core6.ProtoJoint, entity)
+	classify.FreeFragment(&config.ClassifierFrag6.FragAttr, entity)
 	classify.FreeLine(&config.ClassifierPlain6.IpprotoAttr)
-	freePorts(&config.ClassifierPorts6)
-	freeTCP(&config.ClassifierTcp6)
+	freePorts(&config.ClassifierPorts6, entity)
+	freeTCP(&config.ClassifierTcp6, entity)
 	classify.FreeLine(&config.ClassifierIcmp6.TypeAttr)
 
 	owner := config.CpModule.Entity.Agent.Get()
@@ -98,15 +99,17 @@ func destroy(config *layout.AclModuleConfig) {
 	shmalloc.ContextFree(&owner.MemoryContext, unsafe.Pointer(config), configSize)
 }
 
-// freePorts frees a family's ports pair.
-func freePorts(ports *layout.AclClassifierPorts) {
+// freePorts frees a family's ports pair, its joint a virtual slice of the
+// entity.
+func freePorts(ports *layout.AclClassifierPorts, entity *layout.CpEntity) {
 	classify.FreePort(&ports.SrcAttr)
 	classify.FreePort(&ports.DstAttr)
-	classify.FreeJoin(&ports.Joint)
+	classify.FreeJoin(&ports.Joint, entity)
 }
 
-// freeTCP frees a family's TCP flags leaf and its joint.
-func freeTCP(tcp *layout.AclClassifierTcp) {
+// freeTCP frees a family's TCP flags leaf and its joint, a virtual slice of
+// the entity.
+func freeTCP(tcp *layout.AclClassifierTcp, entity *layout.CpEntity) {
 	classify.FreeLine(&tcp.FlagsAttr)
-	classify.FreeJoin(&tcp.FlagsJoint)
+	classify.FreeJoin(&tcp.FlagsJoint, entity)
 }

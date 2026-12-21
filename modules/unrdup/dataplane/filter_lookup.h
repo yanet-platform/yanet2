@@ -99,6 +99,7 @@ static inline uint32_t
 unrdup_classify_ip4(
 	const struct unrdup_classifier_ip4 *cls,
 	const struct classify_net4_root *src,
+	const struct value_rows *root_joint,
 	const struct packet *packet
 ) {
 	const struct packet *packets[1] = {packet};
@@ -117,9 +118,7 @@ unrdup_classify_ip4(
 
 	unrdup_lookup_port_src(&cls->port_attr, packets, ports, 1);
 
-	classify_combine(
-		&cls->root_joint, &cls->rule_map, nets, ports, result, 1
-	);
+	classify_combine(root_joint, &cls->rule_map, nets, ports, result, 1);
 	return result[0];
 }
 
@@ -128,6 +127,7 @@ static inline uint32_t
 unrdup_classify_ip6(
 	const struct unrdup_classifier_ip6 *cls,
 	const struct classify_net6_roots *src,
+	const struct value_rows *root_joint,
 	const struct packet *packet
 ) {
 	const struct packet *packets[1] = {packet};
@@ -146,8 +146,6 @@ unrdup_classify_ip6(
 
 	unrdup_lookup_port_src(&cls->port_attr, packets, ports, 1);
 
-	classify_combine(
-		&cls->root_joint, &cls->rule_map, nets, ports, result, 1
-	);
+	classify_combine(root_joint, &cls->rule_map, nets, ports, result, 1);
 	return result[0];
 }

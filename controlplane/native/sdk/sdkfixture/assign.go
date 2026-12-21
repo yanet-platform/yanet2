@@ -195,10 +195,10 @@ func buildAssign(config *AssignModule, rules []AssignRule) error {
 // the memory of the entity's context, as NewAssignConfig does: those of
 // IPv4, IPv6 and either family, the actions left to the caller.
 //
-// An entity without an agent keeps every prefix tree in one block of its
-// context. Rules are refused as NewAssignConfig refuses them, before
-// anything is allocated. Nodes are allocated parent first, so a failure
-// leaves what the build took reachable from the body.
+// An entity without an agent keeps every prefix tree and value table in
+// one block of its context. Rules are refused as NewAssignConfig refuses
+// them, before anything is allocated. Nodes are allocated parent first, so
+// a failure leaves what the build took reachable from the body.
 func BuildAssignClassifiers(entity *layout.CpEntity, body *AssignConfig, rules []AssignRule) error {
 	for idx, rule := range rules {
 		if err := checkAssignRule(rule); err != nil {
@@ -210,7 +210,7 @@ func BuildAssignClassifiers(entity *layout.CpEntity, body *AssignConfig, rules [
 
 // buildClassifiers builds the classifiers of IPv4, IPv6 and either family
 // of rules already checked in the entity's context, their prefix trees
-// virtual slices of the entity.
+// and value tables virtual slices of the entity.
 func buildClassifiers(entity *layout.CpEntity, body *AssignConfig, rules []AssignRule) error {
 	if err := buildFamily(entity, &body.V4, assignV4, rules, membersOf(rules, AssignIPv4)); err != nil {
 		return err
@@ -218,7 +218,7 @@ func buildClassifiers(entity *layout.CpEntity, body *AssignConfig, rules []Assig
 	if err := buildFamily(entity, &body.V6, assignV6, rules, membersOf(rules, AssignIPv6)); err != nil {
 		return err
 	}
-	return buildAny(&entity.MemoryContext, &body.Any, rules, membersOf(rules, AssignAny))
+	return buildAny(entity, &body.Any, rules, membersOf(rules, AssignAny))
 }
 
 // membersOf marks the rules of the family.
@@ -268,11 +268,11 @@ func buildFamily[N, R, J any](
 	if err != nil {
 		return err
 	}
-	transportStage, err := buildTransport(context, ports, shape.Prefix, rules, members)
+	transportStage, err := buildTransport(entity, ports, shape.Prefix, rules, members)
 	if err != nil {
 		return err
 	}
-	netsStage, err := srcStage.Join(dstStage, nets.Table, context, shape.Prefix+" nets")
+	netsStage, err := srcStage.Join(dstStage, nets.Table, entity, shape.Prefix+" nets")
 	if err != nil {
 		return err
 	}
@@ -281,8 +281,9 @@ func buildFamily[N, R, J any](
 
 // buildAny builds the classifier of the rules of either family into the
 // box: the protocol and the port joined and decoded into the first
-// member rule of every class.
-func buildAny(context *layout.MemoryContext, box *shm.Box[DecodeJoinLineAttrPortAttr], rules []AssignRule, members []bool) error {
+// member rule of every class, all in the entity's context.
+func buildAny(entity *layout.CpEntity, box *shm.Box[DecodeJoinLineAttrPortAttr], rules []AssignRule, members []bool) error {
+	context := &entity.MemoryContext
 	node, err := newNode(context, box)
 	if err != nil {
 		return err
@@ -291,7 +292,7 @@ func buildAny(context *layout.MemoryContext, box *shm.Box[DecodeJoinLineAttrPort
 	if err != nil {
 		return err
 	}
-	stage, err := buildTransport(context, input, "assign any", rules, members)
+	stage, err := buildTransport(entity, input, "assign any", rules, members)
 	if err != nil {
 		return err
 	}
@@ -299,9 +300,10 @@ func buildAny(context *layout.MemoryContext, box *shm.Box[DecodeJoinLineAttrPort
 }
 
 // buildTransport compiles the protocols and the ports of the member
-// rules into the joint's inputs and joins them.
+// rules into the joint's inputs in the entity's context and joins them
+// into a table of the entity.
 func buildTransport(
-	context *layout.MemoryContext,
+	entity *layout.CpEntity,
 	node joint[layout.ClassifyAttrLine, layout.ClassifyAttrPort],
 	prefix string,
 	rules []AssignRule,
@@ -317,6 +319,7 @@ func buildTransport(
 	if err != nil {
 		return nil, err
 	}
+	context := &entity.MemoryContext
 	if err := line.Commit(node.Left.Ptr.Get(), context, prefix+" proto"); err != nil {
 		return nil, err
 	}
@@ -324,7 +327,7 @@ func buildTransport(
 	if err := port.Commit(node.Right.Ptr.Get(), context, prefix+" port"); err != nil {
 		return nil, err
 	}
-	return line.Stage().Join(port.Stage(), node.Table, context, prefix+" transport")
+	return line.Stage().Join(port.Stage(), node.Table, entity, prefix+" transport")
 }
 
 // compileNet4 compiles one side's IPv4 networks of the member rules into
@@ -419,13 +422,13 @@ func (m *AssignModule) ReleaseResources() {
 	freeFamily(entity, &body.V6, assignV6)
 	freeBox(context, &body.Any, func(node *DecodeJoinLineAttrPortAttr) {
 		classify.FreeDecode(&node.Map)
-		freeTransport(context, &node.Input)
+		freeTransport(entity, &node.Input)
 	})
 	sdk.FreeSlice(context, &body.Actions)
 }
 
 // freeFamily frees a family's classifier the box holds in the entity's
-// context, its prefix trees virtual slices of the entity.
+// context, its prefix trees and value tables virtual slices of the entity.
 func freeFamily[N, R, J any](entity *layout.CpEntity, box *shm.Box[R], shape family[N, R, J]) {
 	context := &entity.MemoryContext
 	free := func(attr *N) {
@@ -434,24 +437,26 @@ func freeFamily[N, R, J any](entity *layout.CpEntity, box *shm.Box[R], shape fam
 	freeBox(context, box, func(node *R) {
 		parts := shape.Rules(node)
 		classify.FreeRuleTable(parts.Table)
-		freeTransport(context, parts.Transport)
+		freeTransport(entity, parts.Transport)
 		freeBox(context, parts.Nets, func(nets *J) {
-			freeJoin(context, shape.Nets(nets), free, free)
+			freeJoin(entity, shape.Nets(nets), free, free)
 		})
 	})
 }
 
 // freeTransport frees the joint of the protocol and the port the box
-// holds.
-func freeTransport(context *layout.MemoryContext, box *shm.Box[transport]) {
-	freeBox(context, box, func(node *transport) {
-		freeJoin(context, transportJoint(node), classify.FreeLine, classify.FreePort)
+// holds in the entity's context, a table of the entity.
+func freeTransport(entity *layout.CpEntity, box *shm.Box[transport]) {
+	freeBox(&entity.MemoryContext, box, func(node *transport) {
+		freeJoin(entity, transportJoint(node), classify.FreeLine, classify.FreePort)
 	})
 }
 
-// freeJoin frees a joint's table, then its right input and its left one.
-func freeJoin[L, R any](context *layout.MemoryContext, node joint[L, R], freeLeft func(*L), freeRight func(*R)) {
-	classify.BindJoint(node.Table).Release(context, nil)
+// freeJoin frees a joint's table of the entity, then its right input and
+// its left one, from the entity's context.
+func freeJoin[L, R any](entity *layout.CpEntity, node joint[L, R], freeLeft func(*L), freeRight func(*R)) {
+	context := &entity.MemoryContext
+	classify.BindJoint(node.Table).Release(context, entity)
 	freeBox(context, node.Right, freeRight)
 	freeBox(context, node.Left, freeLeft)
 }

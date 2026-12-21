@@ -153,7 +153,7 @@ func compileNet6(rules []Net6Rule, attr *layout.ClassifyAttrNet6, entity *layout
 	split := sweep.MarkSplit(rows, hi.Classes)
 	var table [][]uint32
 	if split > 0 {
-		table, err = initValueTable(&attr.Comb, &entity.MemoryContext, leafName(name, "comb"), split, sweep.Columns)
+		table, err = initValueTable(&attr.Comb, entity, leafName(name, "comb"), split, sweep.Columns)
 		if err != nil {
 			return nil, err
 		}
@@ -202,6 +202,7 @@ func compileNet6(rules []Net6Rule, attr *layout.ClassifyAttrNet6, entity *layout
 			cells[column] = regionValues[region]
 		}
 	}
+	commitValueTable(&attr.Comb, table)
 	// A high stretch maps to its class, or the row mark and its row of the
 	// table; a low stretch to its column.
 	var hiStarts, loStarts []uint64
@@ -660,6 +661,6 @@ func (m *net6Sweep) NetRegions(count int) lists {
 func FreeNet6(attr *layout.ClassifyAttrNet6, entity *layout.CpEntity) {
 	lpm.Free(&attr.Hi, entity)
 	lpm.Free(&attr.Lo, entity)
-	freeValueTable(&attr.Comb)
+	freeValueTable(&attr.Comb, entity)
 	*attr = layout.ClassifyAttrNet6{}
 }

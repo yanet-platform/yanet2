@@ -15,18 +15,17 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/classify/classifytest"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
-	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
-// requireJoinMatchesReference joins two stages and requires the table
-// committed and the joint stage, its rule pairs and the order of every
-// pair's classes included, to equal the join built cell by cell.
-func requireJoinMatchesReference(t *testing.T, left, right *classify.Stage) {
+// requireJoinMatchesReference joins two stages into a table of the
+// memory's entity and requires the table committed and the joint stage,
+// its rule pairs and the order of every pair's classes included, to equal
+// the join built cell by cell. It returns the table.
+func requireJoinMatchesReference(t *testing.T, memory *testMemory, left, right *classify.Stage) *layout.ValueTable {
 	t.Helper()
-	memory := layOut(make([]byte, memorySize))
 	table := alloc[layout.ValueTable](memory)
-	joint, err := left.Join(right, table, &memory.Entity.MemoryContext, "joint")
+	joint, err := left.Join(right, table, &memory.Entity, "joint")
 	require.NoError(t, err)
 
 	want := joinReference(left, right)
@@ -34,6 +33,7 @@ func requireJoinMatchesReference(t *testing.T, left, right *classify.Stage) {
 	require.Equal(t, want.RuleGroups, joint.RuleGroups(), "the pair of every rule")
 	require.Equal(t, want.Groups, stageGroups(joint), "the classes of every pair")
 	require.Equal(t, want.MaxValue, joint.MaxValue(), "the largest class")
+	return table
 }
 
 // Test_Join_MatchesReference verifies that a join of the stages of
@@ -52,10 +52,32 @@ func Test_Join_MatchesReference(t *testing.T) {
 			nets, err := classify.CompileNet6(randomNet6Rules(seed, count), attr, &memory.Entity, "net6")
 			require.NoError(t, err)
 			defer classify.FreeNet6(attr, &memory.Entity)
-			requireJoinMatchesReference(t, lines.Stage(), devices.Stage())
-			requireJoinMatchesReference(t, devices.Stage(), nets.Stage())
+			requireJoinMatchesReference(t, layOut(make([]byte, memorySize)), lines.Stage(), devices.Stage())
+			requireJoinMatchesReference(t, layOut(make([]byte, memorySize)), devices.Stage(), nets.Stage())
 		})
 	}
+}
+
+// Test_Join_SplitTableMatchesReference verifies that a join whose cells
+// split into extents, with rows crossing their bounds, equals the join
+// built cell by cell.
+//
+// Each of 300 rules takes a point of its own on a line, so the join of
+// the line with itself holds 301 by 301 cells, 89 pages of 4 KiB. They
+// split into extents of 64, 16, 8 and 1 pages, and the rows of 1204
+// bytes divide no page, so a row crosses every bound.
+func Test_Join_SplitTableMatchesReference(t *testing.T) {
+	rules := make([]classify.LineRule, 300)
+	for idx := range rules {
+		rules[idx] = classify.LineRule{Ranges: []classify.LineRange{{From: uint32(idx), To: uint32(idx)}}}
+	}
+	line, err := classify.CompileLine(rules, 0x200)
+	require.NoError(t, err)
+	memory := layOut(make([]byte, memorySize))
+	memory.SplitAt(4096)
+
+	table := requireJoinMatchesReference(t, memory, line.Stage(), line.Stage())
+	require.EqualValues(t, 4, table.Values.ExtentCount, "the extents of the table")
 }
 
 // Test_Join_RefusesStagesOfOtherRuleCounts verifies that stages grouping
@@ -70,7 +92,7 @@ func Test_Join_RefusesStagesOfOtherRuleCounts(t *testing.T) {
 	table := alloc[layout.ValueTable](memory)
 	free := shmalloc.FreeSize(&memory.Allocator)
 
-	_, err = left.Stage().Join(right.Stage(), table, &memory.Entity.MemoryContext, "joint")
+	_, err = left.Stage().Join(right.Stage(), table, &memory.Entity, "joint")
 	require.ErrorIs(t, err, classify.ErrInvalidRule)
 	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
 }
@@ -81,7 +103,7 @@ func Test_Join_ZeroStagesJoinAsEmpty(t *testing.T) {
 	memory := layOut(make([]byte, memorySize))
 	table := alloc[layout.ValueTable](memory)
 	free := shmalloc.FreeSize(&memory.Allocator)
-	joint, err := (&classify.Stage{}).Join(&classify.Stage{}, table, &memory.Entity.MemoryContext, "joint")
+	joint, err := (&classify.Stage{}).Join(&classify.Stage{}, table, &memory.Entity, "joint")
 	require.NoError(t, err)
 
 	require.Equal(t, [][]uint32{{0}}, classifytest.Table(table), "the table")
@@ -138,7 +160,7 @@ func Test_Join_TellsHashAlikePairSetsApart(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			requireJoinMatchesReference(t, tc.left.Stage(), tc.right.Stage())
+			requireJoinMatchesReference(t, layOut(make([]byte, memorySize)), tc.left.Stage(), tc.right.Stage())
 		})
 	}
 }
@@ -180,8 +202,7 @@ func Test_Join_ExhaustedLeavesTableZeroed(t *testing.T) {
 		kept []uintptr
 	}{
 		{name: "no room for the memory context"},
-		{name: "no room for the row array", kept: []uintptr{context}},
-		{name: "no room for a row", kept: []uintptr{context, 3 * shm.PtrSize}},
+		{name: "no room for the cells", kept: []uintptr{context}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -190,7 +211,7 @@ func Test_Join_ExhaustedLeavesTableZeroed(t *testing.T) {
 			nativetest.LeaveOnly(t, &memory.Allocator, tc.kept...)
 			free := shmalloc.FreeSize(&memory.Allocator)
 
-			_, err := left.Stage().Join(right.Stage(), table, &memory.Entity.MemoryContext, "joint")
+			_, err := left.Stage().Join(right.Stage(), table, &memory.Entity, "joint")
 			require.ErrorIs(t, err, shmalloc.ErrNoMemory)
 			requireZeroed(t, table, "the table")
 			require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
@@ -238,7 +259,7 @@ func FuzzJoin(f *testing.F) {
 		require.NoError(t, err)
 		right, err := classify.CompileDevice(rightRules)
 		require.NoError(t, err)
-		requireJoinMatchesReference(t, left.Stage(), right.Stage())
+		requireJoinMatchesReference(t, layOut(make([]byte, memorySize)), left.Stage(), right.Stage())
 	})
 }
 
@@ -283,7 +304,7 @@ func Test_Join_ScratchDoesNotGrowWithPairsSharingLeftGroup(t *testing.T) {
 		var before, after runtime.MemStats
 		runtime.GC()
 		runtime.ReadMemStats(&before)
-		_, err := left.Stage().Join(right.Stage(), table, &memory.Entity.MemoryContext, "joint")
+		_, err := left.Stage().Join(right.Stage(), table, &memory.Entity, "joint")
 		runtime.ReadMemStats(&after)
 		require.NoError(t, err)
 		return after.TotalAlloc - before.TotalAlloc

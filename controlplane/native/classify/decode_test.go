@@ -126,9 +126,9 @@ func Test_DecodeJoint_YieldsWhatTheDecodeLineYields(t *testing.T) {
 			}
 			memory := layOut(make([]byte, memorySize))
 			holder := alloc[decodedPair](memory)
-			byLine, err := left.Stage().Join(right.Stage(), &holder.Decoded, &memory.Entity.MemoryContext, "by_line")
+			byLine, err := left.Stage().Join(right.Stage(), &holder.Decoded, &memory.Entity, "by_line")
 			require.NoError(t, err)
-			inPlace, err := left.Stage().Join(right.Stage(), &holder.InPlace, &memory.Entity.MemoryContext, "in_place")
+			inPlace, err := left.Stage().Join(right.Stage(), &holder.InPlace, &memory.Entity, "in_place")
 			require.NoError(t, err)
 			require.NoError(t, byLine.Decode(members, &holder.Line, &memory.Entity.MemoryContext, "rules"))
 			classes := classifytest.Table(&holder.InPlace)
@@ -160,7 +160,7 @@ func Test_DecodeJoint_RefusesMembersOfOtherRuleCount(t *testing.T) {
 	require.NoError(t, err)
 	memory := layOut(make([]byte, memorySize))
 	holder := alloc[decodedPair](memory)
-	stage, err := left.Stage().Join(right.Stage(), &holder.InPlace, &memory.Entity.MemoryContext, "joint")
+	stage, err := left.Stage().Join(right.Stage(), &holder.InPlace, &memory.Entity, "joint")
 	require.NoError(t, err)
 	classes := classifytest.Table(&holder.InPlace)
 	for row := range classes {
@@ -185,7 +185,7 @@ func Test_DecodeJoint_RefusesTheJointOfAnotherStage(t *testing.T) {
 	require.NoError(t, err)
 	memory := layOut(make([]byte, memorySize))
 	holder := alloc[decodedPair](memory)
-	_, err = lines.Stage().Join(other.Stage(), &holder.InPlace, &memory.Entity.MemoryContext, "joint")
+	_, err = lines.Stage().Join(other.Stage(), &holder.InPlace, &memory.Entity, "joint")
 	require.NoError(t, err)
 	classes := classifytest.Table(&holder.InPlace)
 	largest := slices.Max(slices.Concat(classes...))
@@ -288,16 +288,16 @@ func commitForwardShaped(t *testing.T, rules []forwardRule, memory *testMemory) 
 	vlans, err := classify.CompileLine(vlanRules, 0x1000)
 	require.NoError(t, err)
 	require.NoError(t, vlans.Commit(&holder.Vlan, context, "l2:vlan"))
-	core, err := devices.Stage().Join(vlans.Stage(), &holder.Core, context, "l2:joint")
+	core, err := devices.Stage().Join(vlans.Stage(), &holder.Core, entity, "l2:joint")
 	require.NoError(t, err)
 
 	sources, err := classify.CompileNet6(sourceRules, &holder.Source, entity, "ip6:net6_src")
 	require.NoError(t, err)
 	destinations, err := classify.CompileNet6(destinationRules, &holder.Destination, entity, "ip6:net6_dst")
 	require.NoError(t, err)
-	nets, err := sources.Stage().Join(destinations.Stage(), &holder.Nets, context, "ip6:nets_joint")
+	nets, err := sources.Stage().Join(destinations.Stage(), &holder.Nets, entity, "ip6:nets_joint")
 	require.NoError(t, err)
-	root, err := core.Join(nets, &holder.Root, context, "ip6:root_joint")
+	root, err := core.Join(nets, &holder.Root, entity, "ip6:root_joint")
 	require.NoError(t, err)
 
 	require.NoError(t, core.Decode(l2, &holder.L2Rules, context, "l2:rules"))
@@ -497,14 +497,14 @@ func commitCoreShaped(t *testing.T, memory *testMemory, rules []coreRule, ip6, p
 	require.NoError(t, err)
 	destination, err := classify.CompileNet6(destinations, &holder.Destination, entity, "test_net6_dst")
 	require.NoError(t, err)
-	nets, err := source.Stage().Join(destination.Stage(), &holder.NetsJoint, context, "nets_joint")
+	nets, err := source.Stage().Join(destination.Stage(), &holder.NetsJoint, entity, "nets_joint")
 	require.NoError(t, err)
-	mid, err := device.Stage().Join(nets, &holder.MidJoint, context, "mid_joint")
+	mid, err := device.Stage().Join(nets, &holder.MidJoint, entity, "mid_joint")
 	require.NoError(t, err)
 	protocol, err := classify.CompileLine(protocols, 0x100)
 	require.NoError(t, err)
 	require.NoError(t, protocol.Commit(&holder.Protocol, context, "test_ipproto"))
-	coreStage, err := mid.Join(protocol.Stage(), &holder.ProtoJoint, context, "proto_joint")
+	coreStage, err := mid.Join(protocol.Stage(), &holder.ProtoJoint, entity, "proto_joint")
 	require.NoError(t, err)
 	require.NoError(t, coreStage.Decode(ip6, &holder.IP6RuleMap, context, "rule_map"))
 
@@ -516,13 +516,13 @@ func commitCoreShaped(t *testing.T, memory *testMemory, rules []coreRule, ip6, p
 	if flat {
 		portsJoint = "ports_joint"
 	}
-	portStage, err := sourcePort.Stage().Join(destinationPort.Stage(), &holder.PortsJoint, context, portsJoint)
+	portStage, err := sourcePort.Stage().Join(destinationPort.Stage(), &holder.PortsJoint, entity, portsJoint)
 	require.NoError(t, err)
 	if !flat {
 		require.NoError(t, coreStage.JoinRules(portStage, ports, &holder.RootRules, context, "root_joint"))
 		return holder
 	}
-	root, err := coreStage.Join(portStage, &holder.RootJoint, context, "family_joint")
+	root, err := coreStage.Join(portStage, &holder.RootJoint, entity, "family_joint")
 	require.NoError(t, err)
 	require.NoError(t, root.Decode(ports, &holder.PortRuleMap, context, "rule_map"))
 	return holder
@@ -621,7 +621,7 @@ func Test_Decode_CoreComposedAgreesWithFlat(t *testing.T) {
 		classify.FreeDecode(&holder.PortRuleMap)
 		classify.FreeDecode(&holder.IP6RuleMap)
 		for _, table := range []*layout.ValueTable{&holder.RootJoint, &holder.PortsJoint, &holder.ProtoJoint, &holder.MidJoint, &holder.NetsJoint} {
-			classify.FreeJoin(table)
+			classify.FreeJoin(table, &memory.Entity)
 		}
 		classify.FreePort(&holder.SourcePort)
 		classify.FreePort(&holder.DestinationPort)

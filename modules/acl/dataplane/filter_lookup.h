@@ -385,6 +385,7 @@ acl_classify_core4(
 ) {
 	uint32_t count = batch->count;
 	const uint32_t *mid_row = prepared->mid4_row;
+	const struct value_rows proto_joint = prepared->rows4.proto_joint;
 
 	classify_net4_lookup_by(
 		&prepared->src4,
@@ -410,14 +411,18 @@ acl_classify_core4(
 	// batch. The destination classes are of no further use once the pair
 	// is joined: the protocol classes take their place.
 	classify_joint_lookup(
-		&cls->nets_joint, batch->left, batch->right, batch->left, count
+		&prepared->rows4.nets_joint,
+		batch->left,
+		batch->right,
+		batch->left,
+		count
 	);
 	acl_lookup_ipproto(
 		&cls->ipproto_attr, batch->packets, batch->right, count
 	);
 	for (uint32_t idx = 0; idx < count; ++idx) {
-		batch->core[idx] = value_table_get(
-			&cls->proto_joint,
+		batch->core[idx] = value_rows_get(
+			&proto_joint,
 			mid_row[batch->left[idx]],
 			batch->right[idx]
 		);
@@ -432,6 +437,7 @@ acl_classify_core6(
 ) {
 	uint32_t count = batch->count;
 	const uint32_t *mid_row = prepared->mid6_row;
+	const struct value_rows proto_joint = prepared->rows6.proto_joint;
 
 	classify_net6_lookup_by(
 		&prepared->src6,
@@ -451,14 +457,18 @@ acl_classify_core6(
 	// the protocol classes taking the place of the destination classes
 	// once the pair is joined.
 	classify_joint_lookup(
-		&cls->nets_joint, batch->left, batch->right, batch->left, count
+		&prepared->rows6.nets_joint,
+		batch->left,
+		batch->right,
+		batch->left,
+		count
 	);
 	acl_lookup_ipproto(
 		&cls->ipproto_attr, batch->packets, batch->right, count
 	);
 	for (uint32_t idx = 0; idx < count; ++idx) {
-		batch->core[idx] = value_table_get(
-			&cls->proto_joint,
+		batch->core[idx] = value_rows_get(
+			&proto_joint,
 			mid_row[batch->left[idx]],
 			batch->right[idx]
 		);
@@ -476,8 +486,7 @@ acl_classify_core6(
 static inline void
 acl_classify_plain(
 	const struct acl_classifier_plain *cls,
-	const struct value_table *plain_proto_joint,
-	const struct value_table *root_joint,
+	const struct acl_family_rows *rows,
 	const uint32_t *frag_classes,
 	struct acl_family_batch *batch,
 	uint32_t *rules
@@ -488,13 +497,18 @@ acl_classify_plain(
 		&cls->ipproto_attr, batch->packets, batch->left, count
 	);
 	classify_joint_lookup(
-		plain_proto_joint, batch->core, batch->left, batch->left, count
+		&rows->plain_proto_joint,
+		batch->core,
+		batch->left,
+		batch->left,
+		count
 	);
+	const struct value_rows root_joint = rows->root_joint;
 	for (uint32_t idx = 0; idx < count; ++idx) {
 		const struct packet *packet = batch->packets[idx];
 		uint32_t fragment = packet->fragment_offset > 0 ? 1 : 0;
-		rules[batch->at[idx]] = value_table_get(
-			root_joint, batch->left[idx], frag_classes[fragment]
+		rules[batch->at[idx]] = value_rows_get(
+			&root_joint, batch->left[idx], frag_classes[fragment]
 		);
 	}
 }
@@ -560,6 +574,7 @@ static inline void
 acl_classify_tcp(
 	const struct acl_classifier_ports *ports,
 	const struct acl_classifier_tcp *tcp,
+	const struct acl_family_rows *rows,
 	const struct rule_table *root_joint,
 	const struct rule_table *vac_joint,
 	const struct acl_family_batch *family,
@@ -581,7 +596,11 @@ acl_classify_tcp(
 		count
 	);
 	classify_joint_lookup(
-		&ports->joint, paths->left, paths->right, paths->left, count
+		&rows->ports_joint,
+		paths->left,
+		paths->right,
+		paths->left,
+		count
 	);
 	acl_lookup_tcp_flags(
 		&tcp->flags_attr, paths->packets, paths->right, count
@@ -589,7 +608,11 @@ acl_classify_tcp(
 	// The flags classes join onto the ports classes, which carry the
 	// result onward.
 	classify_joint_lookup(
-		&tcp->flags_joint, paths->left, paths->right, paths->left, count
+		&rows->flags_joint,
+		paths->left,
+		paths->right,
+		paths->left,
+		count
 	);
 	classify_rule_table_lookup(
 		root_joint, paths->core, paths->left, paths->rule, count
@@ -613,6 +636,7 @@ acl_classify_tcp(
 static inline void
 acl_classify_udp(
 	const struct acl_classifier_ports *ports,
+	const struct acl_family_rows *rows,
 	const struct rule_table *root_joint,
 	const struct vline *vac_rule_map,
 	const struct acl_family_batch *family,
@@ -634,7 +658,11 @@ acl_classify_udp(
 		count
 	);
 	classify_joint_lookup(
-		&ports->joint, paths->left, paths->right, paths->left, count
+		&rows->ports_joint,
+		paths->left,
+		paths->right,
+		paths->left,
+		count
 	);
 	classify_rule_table_lookup(
 		root_joint, paths->core, paths->left, paths->rule, count

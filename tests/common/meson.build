@@ -26,14 +26,6 @@ lpm_test = executable(
 )
 test('lpm', lpm_test, suite: ['common'])
 
-table_test = executable(
-  'table_test',
-  ['value_table.c'],
-  c_args: yanet_test_c_args,
-  dependencies: lib_common_dep
-)
-test('value_table', table_test, suite: ['common'])
-
 balloc_test = executable(
   'balloc_test',
   ['balloc_test.c'],

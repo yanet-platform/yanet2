@@ -196,8 +196,17 @@ struct l3b_virtual_service_object {
 };
 
 // The roots of a virtual service's source trees a worker's lookups walk
-// from, resolved once per generation into the object's per-context buffer.
+// from and the rows of the root joints they read, resolved once per
+// generation into the object's per-context buffer.
 struct l3b_virtual_service_prepared {
 	struct classify_net4_root src4;
 	struct classify_net6_roots src6;
+	struct value_rows_pair root_joints;
 };
+
+// Every worker's context of every linked service holds one, so it keeps to
+// a 64-byte block.
+_Static_assert(
+	sizeof(struct l3b_virtual_service_prepared) <= 64,
+	"the virtual service prepared buffer must fit a 64-byte block"
+);

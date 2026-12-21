@@ -41,7 +41,7 @@ struct classify_attr_net6 {
 struct classify_net6_roots {
 	const struct lpm_page *hi;
 	const struct lpm_page *lo;
-	uint32_t **comb_rows;
+	struct value_rows comb;
 };
 
 /*
@@ -61,10 +61,7 @@ classify_net6_lookup_addr(
 		return hi;
 	}
 	uint32_t lo = lpm8_lookup(roots->lo, addr + 8);
-	uint32_t *row = ADDR_OF_NONNULL(
-		roots->comb_rows + (hi & ~FILTER_NET6_ROW_MARK)
-	);
-	return row[lo];
+	return value_rows_get(&roots->comb, hi & ~FILTER_NET6_ROW_MARK, lo);
 }
 
 // The key getter of whole IPv6 addresses laid out one after another.
@@ -85,9 +82,12 @@ classify_net6_lookup_by(
 	uint32_t *results,
 	uint32_t count
 ) {
+	// The roots are copied, so the stores into the results cannot reload
+	// the rows of the join table.
+	const struct classify_net6_roots local = *roots;
 	for (uint32_t idx = 0; idx < count; ++idx) {
 		results[idx] =
-			classify_net6_lookup_addr(roots, get_key(keys, idx));
+			classify_net6_lookup_addr(&local, get_key(keys, idx));
 	}
 }
 

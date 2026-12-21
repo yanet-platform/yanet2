@@ -17,7 +17,9 @@ use core::{
 
 use yanet_shm::{rel::ShmBox, resolve::Resolve, shm::ShmLayout};
 
-use super::{Joint, LineAttr, Net4Attr, Net4Ref, Net6Attr, Net6Ref, PortAttr, Rule, RuleMap, RuleTable, lpm_value};
+use super::{
+    Joint, LineAttr, Net4Attr, Net4Ref, Net6Attr, Net6Ref, PortAttr, Rule, RuleMap, RuleTable, TableRef, lpm_value,
+};
 use crate::dp::{PrepareCx, Refusal};
 
 /// A classifier of a tree: an attribute, or a joint of two classifiers.
@@ -49,11 +51,11 @@ pub trait Node: ShmLayout + sealed::Sealed {
         Self: 'p;
 
     /// The node as the handler's calls read it, made once a generation by
-    /// the context's prepare step: the pages of its prefix tables resolved
-    /// and its inputs prepared in turn.
+    /// the context's prepare step: the pages of its prefix tables and the
+    /// cells of its value tables resolved and its inputs prepared in turn.
     ///
-    /// Refuses the generation with `EINVAL` for a prefix table whose blocks
-    /// do not hold its pages or which the dataplane does not map.
+    /// Refuses the generation with `EINVAL` for a prefix or value table whose
+    /// blocks do not hold it or which the dataplane does not map.
     fn prepare<'p>(&'p self, cx: &impl PrepareCx<'p>) -> Result<Self::Prepared<'p>, Refusal>;
 }
 
@@ -110,7 +112,7 @@ impl Node for Net6Attr {
         Ok(Net6Ref {
             hi: self.hi.resolve(cx)?,
             lo: self.lo.resolve(cx)?,
-            comb: &self.comb,
+            comb: self.comb.resolve(cx)?,
         })
     }
 }
@@ -119,8 +121,8 @@ impl<'p> NodeRef<'p> for Net6Ref<'p> {
     type Key = [u8; 16];
 
     #[inline(always)]
-    fn class(&self, cx: &impl Resolve<'p>, addr: [u8; 16]) -> u32 {
-        Net6Ref::class(self, cx, &addr)
+    fn class(&self, _: &impl Resolve<'p>, addr: [u8; 16]) -> u32 {
+        Net6Ref::class(self, &addr)
     }
 }
 
@@ -182,28 +184,28 @@ where
 
     #[inline]
     fn prepare<'p>(&'p self, cx: &impl PrepareCx<'p>) -> Result<Self::Prepared<'p>, Refusal> {
+        let Joint { table } = &self.table;
         Ok(JoinRef {
-            table: &self.table,
+            table: table.resolve(cx)?,
             left: self.left.resolve(cx).prepare(cx)?,
             right: self.right.resolve(cx).prepare(cx)?,
         })
     }
 }
 
-/// The joint of two classifiers of a prepared tree: the joint's table and its
-/// prepared inputs.
+/// The joint of two classifiers of a prepared tree: the cells of the joint's
+/// table and its prepared inputs.
 pub struct JoinRef<'p, L, R> {
-    table: &'p Joint,
+    table: TableRef<'p>,
     left: L,
     right: R,
 }
 
-impl<'p, L, R> JoinRef<'p, L, R> {
+impl<L, R> JoinRef<'_, L, R> {
     /// The class of a pair of classes of the inputs.
     #[inline(always)]
-    fn pair(&self, cx: &impl Resolve<'p>, left: u32, right: u32) -> u32 {
-        let Joint { table } = self.table;
-        table.get(cx, left, right)
+    fn pair(&self, left: u32, right: u32) -> u32 {
+        self.table.get(left, right)
     }
 }
 
@@ -217,7 +219,7 @@ where
     #[inline(always)]
     fn class(&self, cx: &impl Resolve<'p>, (left, right): Self::Key) -> u32 {
         let (left, right) = (self.left.class(cx, left), self.right.class(cx, right));
-        self.pair(cx, left, right)
+        self.pair(left, right)
     }
 
     #[inline(always)]
@@ -225,7 +227,7 @@ where
         let (mut left, mut right) = ([0; BURST], [0; BURST]);
         sides(&self.left, &self.right, cx, items, &key, &mut left, &mut right);
         for ((class, &left), &right) in classes.iter_mut().zip(&left).zip(&right) {
-            *class = self.pair(cx, left, right);
+            *class = self.pair(left, right);
         }
     }
 }
@@ -245,10 +247,10 @@ where
 {
     /// The tree as the handler's calls read it, made once a generation by
     /// the context's prepare step: every node of it prepared, the pages of
-    /// its prefix tables resolved.
+    /// its prefix tables and the cells of its value tables resolved.
     ///
-    /// Refuses the generation with `EINVAL` for a prefix table whose blocks
-    /// do not hold its pages or which the dataplane does not map.
+    /// Refuses the generation with `EINVAL` for a prefix or value table whose
+    /// blocks do not hold it or which the dataplane does not map.
     #[inline]
     pub fn prepare<'p>(
         &'p self,
@@ -354,8 +356,8 @@ where
             }
             for (&(x, y), item) in classes.iter().zip(chunk) {
                 let (u, v) = right_key(item);
-                let first = left.pair(cx, x, y);
-                let second = right.pair(cx, right.left.class(cx, u), right.right.class(cx, v));
+                let first = left.pair(x, y);
+                let second = right.pair(right.left.class(cx, u), right.right.class(cx, v));
                 write(item, self.pair(cx, first, second));
             }
         }
@@ -405,8 +407,8 @@ where
     /// The tree as the handler's calls read it, made once a generation by
     /// the context's prepare step, as [`Rules::prepare`] makes one.
     ///
-    /// Refuses the generation with `EINVAL` for a prefix table whose blocks
-    /// do not hold its pages or which the dataplane does not map.
+    /// Refuses the generation with `EINVAL` for a prefix or value table whose
+    /// blocks do not hold it or which the dataplane does not map.
     #[inline]
     pub fn prepare<'p>(&'p self, cx: &impl PrepareCx<'p>) -> Result<DecodeRef<'p, N::Prepared<'p>>, Refusal> {
         Ok(DecodeRef {
@@ -566,7 +568,7 @@ mod tests {
     use crate::{
         bindings,
         classify::{
-            Joint, LineAttr, Rule, RuleMap, RuleTable,
+            LineAttr, Rule, RuleMap, RuleTable, TableRef,
             tests::{block, lay_line, lay_rows, put},
         },
     };
@@ -603,14 +605,11 @@ mod tests {
             line_attr(arena, |byte| u32::from(byte) % 2),
         );
         // The joint class of a pair is its row times two plus its column.
-        let joint = block(arena, size_of::<Joint>());
-        put(arena, joint + offset_of!(bindings::value_table, v_dim), 3u32);
-        put(arena, joint + offset_of!(bindings::value_table, h_dim), 2u32);
-        lay_rows(
-            arena,
-            joint + offset_of!(bindings::value_table, values),
-            &[&[0, 1], &[2, 3], &[4, 5]],
-        );
+        let joint = TableRef {
+            cells: &[0, 1, 2, 3, 4, 5],
+            v_dim: 3,
+            h_dim: 2,
+        };
         // The last joint class matches no rule.
         let map = block(arena, size_of::<RuleMap>());
         lay_line(arena, map, &[10, 11, 12, 13, 14, Rule::NONE.0]);
@@ -621,7 +620,7 @@ mod tests {
         let tree = DecodeRef {
             map: node(arena, map),
             input: JoinRef {
-                table: node(arena, joint),
+                table: joint,
                 left: node::<LineAttr>(arena, left),
                 right: node::<LineAttr>(arena, right),
             },

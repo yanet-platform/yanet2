@@ -105,23 +105,24 @@ func CompileFragment(rules []FragmentRule) (*FragmentAttr, error) {
 }
 
 // Commit writes the attribute into shared memory: a value table of one
-// row of both regions' classes in a child memory context of context
-// titled for the attribute.
+// row of both regions' classes in a child memory context of the entity's
+// titled for the attribute, its cells a virtual slice of the entity.
 //
 // A failure leaves the attribute zeroed.
-func (m *FragmentAttr) Commit(attr *layout.ClassifyAttrIpfrag, context *layout.MemoryContext, name string) error {
-	rows, err := initValueTable(&attr.ValueTable, context, leafName(name, "table"), 1, fragmentRegions)
+func (m *FragmentAttr) Commit(attr *layout.ClassifyAttrIpfrag, entity *layout.CpEntity, name string) error {
+	rows, err := initValueTable(&attr.ValueTable, entity, leafName(name, "table"), 1, fragmentRegions)
 	if err != nil {
 		*attr = layout.ClassifyAttrIpfrag{}
 		return err
 	}
 	copy(rows[0], m.values[:])
+	commitValueTable(&attr.ValueTable, rows)
 	return nil
 }
 
-// FreeFragment releases what a commit wrote into a fragment attribute
-// and zeroes it. It is safe on a zeroed attribute.
-func FreeFragment(attr *layout.ClassifyAttrIpfrag) {
-	freeValueTable(&attr.ValueTable)
+// FreeFragment releases what a commit wrote into a fragment attribute of
+// the entity and zeroes it. It is safe on a zeroed attribute.
+func FreeFragment(attr *layout.ClassifyAttrIpfrag, entity *layout.CpEntity) {
+	freeValueTable(&attr.ValueTable, entity)
 	*attr = layout.ClassifyAttrIpfrag{}
 }

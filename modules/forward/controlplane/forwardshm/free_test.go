@@ -3,12 +3,16 @@
 package forwardshm_test
 
 import (
+	"fmt"
+	"math"
 	"net/netip"
 	"testing"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
+	"github.com/yanet-platform/xnetip"
 
+	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
@@ -45,6 +49,42 @@ func Test_FreeConfig_RefusesHeldConfig(t *testing.T) {
 	require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{module}, dataplane.deliver()))
 
 	require.ErrorIs(t, forwardshm.FreeConfig(module), cpconfig.ErrStillReferenced)
+
+	require.NoError(t, cpconfig.DeleteModule(instance, "forward", "forward0", dataplane.deliver()))
+	require.NoError(t, forwardshm.FreeConfig(module))
+	require.Equal(t, free, shmalloc.FreeSize(&dataplane.owner.Agent.BlockAllocator), "the agent's free bytes")
+}
+
+// Test_FreeConfig_SplitTablesGiveBackEveryByte verifies that a published
+// configuration whose value tables split into several extents frees after
+// its delete, giving its agent back every byte.
+//
+// Each rule takes a VLAN and an IPv6 network pair of its own, so the IPv6
+// network and root joints hold a row and a column more than the rules.
+// The rules are the square root of the page the dataplane maps slices at,
+// 64 for 4 KiB, so the cells of each joint take five pages, which split
+// into four and one rather than take a block of eight.
+func Test_FreeConfig_SplitTablesGiveBackEveryByte(t *testing.T) {
+	dataplane := newForwardDataplane(t)
+	instance := dataplane.Instance()
+	free := shmalloc.FreeSize(&dataplane.owner.Agent.BlockAllocator)
+	rules := make([]forwardshm.ForwardRule, int(math.Sqrt(float64(instance.Dp.VmapPageSize))))
+	for idx := range rules {
+		rules[idx] = forwardshm.ForwardRule{
+			Target:     "port0",
+			Mode:       forwardshm.ModeNone,
+			Counter:    "split",
+			VlanRanges: filter.VlanRanges{{From: uint16(idx), To: uint16(idx)}},
+			Src6s:      []xnetip.BiContiguous{xnetip.MustParseBiContiguous(fmt.Sprintf("2001:db8:%x::/48", idx))},
+			Dst6s:      []xnetip.BiContiguous{xnetip.MustParseBiContiguous(fmt.Sprintf("2001:db9:%x::/48", idx))},
+		}
+	}
+	module, err := forwardshm.NewConfig(dataplane.owner, "forward0", rules)
+	require.NoError(t, err)
+	config := configOf(module)
+	require.Greater(t, config.ClassifierNet6.Joint.Values.ExtentCount, uint64(1), "IPv6 network joint extents")
+	require.Greater(t, config.FilterIp6.RootJoint.Values.ExtentCount, uint64(1), "IPv6 root joint extents")
+	require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{module}, dataplane.deliver()))
 
 	require.NoError(t, cpconfig.DeleteModule(instance, "forward", "forward0", dataplane.deliver()))
 	require.NoError(t, forwardshm.FreeConfig(module))
