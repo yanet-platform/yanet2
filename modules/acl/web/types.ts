@@ -1,6 +1,6 @@
-import type { Rule, ActionKind } from '@yanet/core/api/acl';
+import type { Rule, ActionKind, RuleKind } from '@yanet/core/api/acl';
 
-export type { Rule, ActionKind };
+export type { Rule, ActionKind, RuleKind };
 
 /** Display item produced by rulesToNgItems — one per rule in the draft. */
 export interface RuleItem {
@@ -18,6 +18,8 @@ export interface RuleItem {
 
 /** Mutable draft state for the rule drawer form. */
 export interface RuleDraft {
+    /** The declared kind of the edited rule, carried through the edit. */
+    kind: RuleKind | undefined;
     sourceCidrs: string[];
     dstCidrs: string[];
     srcPortRaw: string;
@@ -30,6 +32,7 @@ export interface RuleDraft {
 }
 
 export const emptyDraft = (): RuleDraft => ({
+    kind: undefined,
     sourceCidrs: ['0.0.0.0/0', '::/0'],
     dstCidrs: ['0.0.0.0/0', '::/0'],
     srcPortRaw: '',

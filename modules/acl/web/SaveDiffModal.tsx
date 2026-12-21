@@ -32,6 +32,7 @@ export const rulesToYamlObjects = (rules: Rule[]): Array<Record<string, unknown>
         }));
 
         const entry: Record<string, unknown> = {};
+        if (r.kind) entry['kind'] = r.kind;
         const sources4 = r.sources4 ?? [];
         const sources6 = r.sources6 ?? [];
         const destinations4 = r.destinations4 ?? [];

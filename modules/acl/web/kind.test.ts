@@ -1,0 +1,87 @@
+import { describe, it, expect } from 'vitest';
+import { draftToRule, ruleToDraft, expandRule } from './hooks';
+import { emptyDraft } from './types';
+import type { Rule } from '@yanet/core/api/acl';
+
+describe('draftToRule spells blank port sides as the explicit wildcard', () => {
+    it('fills both blank port sides with the whole port domain', () => {
+        const draft = emptyDraft();
+        draft.actions = [];
+        const rule = draftToRule(draft);
+
+        expect(rule.src_port_ranges).toEqual([{ from: 0, to: 65535 }]);
+        expect(rule.dst_port_ranges).toEqual([{ from: 0, to: 65535 }]);
+    });
+
+    it('keeps authored port ranges as authored', () => {
+        const draft = emptyDraft();
+        draft.srcPortRaw = '53';
+        const rule = draftToRule(draft);
+
+        expect(rule.src_port_ranges).toEqual([{ from: 53, to: 53 }]);
+        expect(rule.dst_port_ranges).toEqual([{ from: 0, to: 65535 }]);
+    });
+
+    it('keeps the blank sides out of the kinds whose ports must stay absent', () => {
+        const l3 = emptyDraft();
+        l3.kind = 'RULE_KIND_L3';
+        expect(draftToRule(l3).src_port_ranges).toEqual([]);
+
+        const l2 = emptyDraft();
+        l2.kind = 'RULE_KIND_L2';
+        expect(draftToRule(l2).dst_port_ranges).toEqual([]);
+    });
+
+    it('carries the declared kind of the edited rule through', () => {
+        const draft = emptyDraft();
+        draft.kind = 'RULE_KIND_L4';
+        expect(draftToRule(draft).kind).toBe('RULE_KIND_L4');
+    });
+});
+
+describe('ruleToDraft carries the declared kind', () => {
+    it('round-trips the kind of a declared rule', () => {
+        const rule: Rule = { kind: 'RULE_KIND_L3' };
+        expect(ruleToDraft(rule).kind).toBe('RULE_KIND_L3');
+        expect(ruleToDraft({}).kind).toBeUndefined();
+    });
+});
+
+describe('expandRule reads the declared kind', () => {
+    const oneSided: Rule = {
+        sources4: ['10.0.0.0/8'],
+        proto_ranges: [{ from: 1536, to: 1791 }],
+        src_port_ranges: [{ from: 0, to: 65535 }],
+        dst_port_ranges: [{ from: 443, to: 443 }],
+    };
+
+    it('a declared kind keeps a one-sided family rule alive', () => {
+        const expanded = expandRule({ ...oneSided, kind: 'RULE_KIND_L4' });
+        expect(expanded.isDead).toBe(false);
+        expect(expanded.isDeadIp).toBe(false);
+        expect(expanded.isAnyDstPort).toBe(false);
+    });
+
+    it('an unspecified kind reads the one-sided rule as dead', () => {
+        const expanded = expandRule(oneSided);
+        expect(expanded.isDead).toBe(true);
+        expect(expanded.isDeadIp).toBe(true);
+    });
+
+    it('an unspecified kind with an empty port side is dead, a declared kind is not', () => {
+        const emptyPorts: Rule = {
+            sources4: ['10.0.0.0/8'],
+            destinations4: ['192.0.2.0/24'],
+            proto_ranges: [{ from: 0, to: 65535 }],
+        };
+        expect(expandRule(emptyPorts).isDeadPorts).toBe(true);
+        expect(expandRule({ ...emptyPorts, kind: 'RULE_KIND_L3' }).isDead).toBe(false);
+        expect(expandRule({ ...emptyPorts, kind: 'RULE_KIND_L3' }).isAnySrcPort).toBe(true);
+    });
+
+    it('a declared l2 rule is layer two regardless of its conditions', () => {
+        const expanded = expandRule({ kind: 'RULE_KIND_L2' });
+        expect(expanded.isL2).toBe(true);
+        expect(expanded.isDead).toBe(false);
+    });
+});

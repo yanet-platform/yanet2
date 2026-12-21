@@ -39,7 +39,18 @@ export interface Action {
     kind?: ActionKind;
 }
 
+/** Declared rule kind: the network layers a rule speaks about. */
+export type RuleKind =
+    | 'RULE_KIND_UNSPECIFIED'
+    | 'RULE_KIND_L2'
+    | 'RULE_KIND_L3'
+    | 'RULE_KIND_L4';
+
+/** The kinds whose absent conditions are the wildcards the service expands. */
+export const ABSENT_ANY_KINDS: ReadonlySet<RuleKind> = new Set(['RULE_KIND_L3', 'RULE_KIND_L4']);
+
 export interface Rule {
+    kind?: RuleKind;
     actions?: Action[];
     counter?: string;
     devices?: Device[];
