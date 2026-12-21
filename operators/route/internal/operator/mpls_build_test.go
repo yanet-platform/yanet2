@@ -57,7 +57,7 @@ func Test_BuildMPLSRules_TunnelFamilyFollowsNexthop(t *testing.T) {
 	prefix, err := v4.GetPrefix().ToPrefix()
 	require.NoError(t, err)
 	require.Equal(t, netip.MustParsePrefix("10.0.0.0/24"), prefix)
-	require.Empty(t, v4.GetNexthop().GetCounter(), "MPLS rules carry no counter name")
+	require.Empty(t, v4.GetNexthop().GetCounter(), "BGP routes carry no counter name")
 	destination, err := v4.GetNexthop().GetDestinationIp().ToAddr()
 	require.NoError(t, err)
 	require.Equal(t, netip.MustParseAddr("198.51.100.1"), destination)
@@ -71,6 +71,28 @@ func Test_BuildMPLSRules_TunnelFamilyFollowsNexthop(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, testMPLSSources.SourceV6, source)
 	require.Equal(t, uint64(1), v6.GetNexthop().GetWeight(), "a route without a weight community weighs 1")
+}
+
+// Test_BuildMPLSRules_RuleTunnel verifies that a manual rule publishes
+// its own source, weight and counter instead of the configured source.
+func Test_BuildMPLSRules_RuleTunnel(t *testing.T) {
+	route := testMPLSRoute("10.0.0.0/24", "198.51.100.1", 100, 0)
+	route.Tunnel = &rib.MPLSTunnel{
+		Source:  netip.MustParseAddr("203.0.113.7"),
+		Weight:  1 << 40,
+		Counter: "tunnel0",
+	}
+
+	rules, skipped := op.BuildMPLSRules([]rib.Route{route}, testMPLSSources)
+	require.Empty(t, skipped)
+	require.Len(t, rules, 1)
+
+	nexthop := rules[0].GetNexthop()
+	source, err := nexthop.GetSourceIp().ToAddr()
+	require.NoError(t, err)
+	require.Equal(t, netip.MustParseAddr("203.0.113.7"), source)
+	require.Equal(t, uint64(1<<40), nexthop.GetWeight())
+	require.Equal(t, "tunnel0", nexthop.GetCounter())
 }
 
 // Test_BuildMPLSRules_TunnelFamily verifies that a tunnel's destination and

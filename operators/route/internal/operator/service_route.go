@@ -399,6 +399,106 @@ func (m *RouteService) LookupMPLSRoute(
 	return response, nil
 }
 
+// InsertMPLSRoute records a manual rule in the named MPLS RIB.
+//
+// Only a config the operator manages takes manual rules, and its RIB is
+// created when missing. Any other name is NotFound even when a feed session
+// has created its RIB, so a mistyped name cannot publish a new config.
+func (m *RouteService) InsertMPLSRoute(
+	ctx context.Context,
+	req *operatorpb.InsertMPLSRouteRequest,
+) (*operatorpb.InsertMPLSRouteResponse, error) {
+	route, err := manualMPLSRule(req.GetPrefix(), req.GetDestination(), req.GetLabel())
+	if err != nil {
+		return nil, err
+	}
+	source, err := req.GetSource().ToAddr()
+	if err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid source (bytes=%x): %v", req.GetSource().GetAddr(), err)
+	}
+	if source.Unmap().Is4() != route.NextHop.Unmap().Is4() {
+		return nil, status.Errorf(codes.InvalidArgument,
+			"source %s and destination %s must be of one address family", source, route.NextHop)
+	}
+	route.Tunnel = &rib.MPLSTunnel{
+		Source:  source.Unmap(),
+		Weight:  req.GetWeight(),
+		Counter: req.GetCounter(),
+	}
+
+	name := req.GetName()
+	if !m.isConfigured(name) {
+		return nil, status.Errorf(codes.NotFound, "config %q not found", name)
+	}
+
+	m.mplsRIBs.GetOrCreate(name).UpdateRule(route)
+
+	// Without a flush the MPLS loop publishes the change on its next poll.
+	if req.GetDoFlush() {
+		m.onMPLSChanged()
+	}
+
+	return &operatorpb.InsertMPLSRouteResponse{}, nil
+}
+
+// DeleteMPLSRoute withdraws a manual rule from the named MPLS RIB.
+//
+// A name the operator does not manage and a rule the RIB does not hold are
+// both NotFound, each with its own message.
+func (m *RouteService) DeleteMPLSRoute(
+	ctx context.Context,
+	req *operatorpb.DeleteMPLSRouteRequest,
+) (*operatorpb.DeleteMPLSRouteResponse, error) {
+	route, err := manualMPLSRule(req.GetPrefix(), req.GetDestination(), req.GetLabel())
+	if err != nil {
+		return nil, err
+	}
+	route.ToRemove = true
+
+	name := req.GetName()
+	if !m.isConfigured(name) {
+		return nil, status.Errorf(codes.NotFound, "config %q not found", name)
+	}
+	holder, ok := m.mplsRIBs.Get(name)
+	if !ok || !holder.UpdateRule(route) {
+		return nil, status.Errorf(codes.NotFound,
+			"rule %s via %s label %d not found in config %q",
+			route.Prefix, route.NextHop, route.Label(), name,
+		)
+	}
+
+	// Without a flush the MPLS loop publishes the change on its next poll.
+	if req.GetDoFlush() {
+		m.onMPLSChanged()
+	}
+
+	return &operatorpb.DeleteMPLSRouteResponse{}, nil
+}
+
+// manualMPLSRule decodes the tunnel of a manual MPLS rule.
+func manualMPLSRule(
+	wirePrefix *commonpb.IPPrefix,
+	wireDestination *commonpb.IPAddress,
+	label uint32,
+) (rib.Route, error) {
+	prefix, err := wirePrefix.ToPrefix()
+	if err != nil {
+		return rib.Route{}, status.Errorf(codes.InvalidArgument, "invalid prefix: %v", err)
+	}
+	destination, err := wireDestination.ToAddr()
+	if err != nil {
+		return rib.Route{}, status.Errorf(codes.InvalidArgument, "invalid destination (bytes=%x): %v", wireDestination.GetAddr(), err)
+	}
+
+	return rib.Route{
+		Prefix:         prefix,
+		NextHop:        destination,
+		SourceID:       rib.RouteSourceStatic,
+		MplsLabelStack: []uint32{label},
+		UpdatedAt:      time.Now(),
+	}, nil
+}
+
 // FeedRIB receives a stream of route updates and applies them to the
 // matching RIB. Session semantics mirror the legacy route-module
 // implementation: a new stream supersedes any prior session for the

@@ -278,8 +278,8 @@ func Test_MPLSRIB_Count(t *testing.T) {
 }
 
 // Test_MPLSRIB_Count_MatchesReference verifies that after random sequences
-// of announcements, withdraws and a session cleanup the count of each family
-// equals one taken over the surviving paths.
+// of announcements, withdraws, manual rule changes and a session cleanup the
+// count of each family equals one taken over the surviving paths and rules.
 //
 // The RIB keeps its count up to date on every change instead of walking the
 // table, so a change it misses or counts twice shows up here.
@@ -306,6 +306,22 @@ func Test_MPLSRIB_Count_MatchesReference(t *testing.T) {
 			prefix := prefixes[random.IntN(len(prefixes))]
 			nexthop := nexthops[random.IntN(len(nexthops))]
 			label := uint32(random.IntN(2) + 100)
+
+			// A rule is keyed by its tunnel. Its zero RD never collides
+			// with the RD of a BGP path here.
+			if random.IntN(4) == 0 {
+				rule := manualRule(prefix, nexthop, label, uint64(random.IntN(3)+1))
+				rule.ToRemove = random.IntN(3) == 0
+				key := referenceKey{prefix: rule.Prefix, peer: rule.NextHop, globalID: label}
+				if rule.ToRemove {
+					delete(paths, key)
+				} else {
+					paths[key] = rule
+				}
+				mplsRib.UpdateRule(rule)
+				continue
+			}
+
 			route := mplsRoute(prefix, nexthop, label)
 			route.Peer = netip.MustParseAddr(peers[random.IntN(len(peers))])
 			route.RD = uint64(random.IntN(2) + 1)
@@ -326,6 +342,10 @@ func Test_MPLSRIB_Count_MatchesReference(t *testing.T) {
 		if random.IntN(2) == 0 {
 			next := mplsRib.NewSession()
 			for key, route := range paths {
+				// Rules outlive the session.
+				if route.Tunnel != nil {
+					continue
+				}
 				if random.IntN(2) == 0 {
 					delete(paths, key)
 					continue
@@ -579,4 +599,139 @@ func fixedPrefixPaths(t *testing.T, mplsRib *rib.MPLSRIB) []rib.MPLSPath {
 	require.True(t, ok)
 	require.Equal(t, netip.MustParsePrefix("2001:db8:1::/48"), prefix)
 	return paths
+}
+
+// Test_MPLSRIB_UpdateRule_KeyedByTunnel verifies that rules are keyed by
+// destination and label: distinct tunnels add up, a known one is replaced,
+// a withdraw removes only its own and reports a rule it does not find.
+func Test_MPLSRIB_UpdateRule_KeyedByTunnel(t *testing.T) {
+	mplsRib := rib.NewMPLSRIB()
+	first := manualRule("10.0.0.0/24", "192.0.2.1", 100, 1)
+	second := manualRule("10.0.0.0/24", "192.0.2.1", 200, 1)
+
+	mplsRib.UpdateRule(first)
+	mplsRib.UpdateRule(second)
+	require.Equal(t, []rib.Route{first, second}, mplsRib.Best())
+
+	reweighted := manualRule("10.0.0.0/24", "192.0.2.1", 100, 5)
+	mplsRib.UpdateRule(reweighted)
+	require.Equal(t, []rib.Route{reweighted, second}, mplsRib.Best())
+
+	withdrawn := manualRule("10.0.0.0/24", "192.0.2.1", 100, 0)
+	withdrawn.ToRemove = true
+	require.True(t, mplsRib.UpdateRule(withdrawn))
+	require.Equal(t, []rib.Route{second}, mplsRib.Best())
+
+	require.False(t, mplsRib.UpdateRule(withdrawn), "the rule is already gone")
+	missing := manualRule("10.0.1.0/24", "192.0.2.1", 200, 0)
+	missing.ToRemove = true
+	require.False(t, mplsRib.UpdateRule(missing), "the prefix holds no rule")
+	require.Equal(t, []rib.Route{second}, mplsRib.Best())
+}
+
+// Test_MPLSRIB_UpdateRule_ChangedAt verifies that only a published change,
+// a new counter included, moves the change time.
+func Test_MPLSRIB_UpdateRule_ChangedAt(t *testing.T) {
+	mplsRib := rib.NewMPLSRIB()
+	mplsRib.UpdateRule(manualRule("10.0.0.0/24", "192.0.2.1", 100, 1))
+	changedAt := mplsRib.ChangedAt()
+	require.False(t, changedAt.IsZero())
+
+	unknown := manualRule("10.0.0.0/24", "192.0.2.9", 100, 0)
+	unknown.ToRemove = true
+	mplsRib.UpdateRule(unknown)
+	require.Equal(t, changedAt, mplsRib.ChangedAt())
+
+	recounted := manualRule("10.0.0.0/24", "192.0.2.1", 100, 1)
+	recounted.Tunnel.Counter = "renamed"
+	mplsRib.UpdateRule(recounted)
+	require.NotEqual(t, changedAt, mplsRib.ChangedAt(), "a new counter is published")
+}
+
+// Test_MPLSRIB_Best_RulesExtendBGP verifies that a prefix publishes its best
+// BGP paths together with its rules.
+func Test_MPLSRIB_Best_RulesExtendBGP(t *testing.T) {
+	mplsRib, session := newMPLSRIB()
+	rule := manualRule("2001:db8:1::/48", "2001:db8::9", 300, 1)
+	preferred := peerRoute("198.51.100.1", 200, 1)
+	preferred.SourceID = rib.RouteSourceBird
+	backup := peerRoute("198.51.100.2", 100, 1)
+	backup.SourceID = rib.RouteSourceBird
+	backup.MplsLabelStack = []uint32{101}
+
+	mplsRib.UpdateRule(rule)
+	update(t, mplsRib, session, preferred)
+	update(t, mplsRib, session, backup)
+
+	require.Equal(t, append(stamped(session, preferred), rule), mplsRib.Best())
+}
+
+// Test_MPLSRIB_Best_RuleReplacesBGPTunnel verifies that a tunnel shared with
+// BGP is published once, as the rule sets it.
+func Test_MPLSRIB_Best_RuleReplacesBGPTunnel(t *testing.T) {
+	mplsRib, session := newMPLSRIB()
+	bgp := weightedRoute(1, 3)
+	bgp.SourceID = rib.RouteSourceBird
+	rule := manualRule("2001:db8:1::/48", "2001:db8::1", 100, 7)
+
+	update(t, mplsRib, session, bgp)
+	mplsRib.UpdateRule(rule)
+
+	require.Equal(t, []rib.Route{rule}, mplsRib.Best())
+}
+
+// Test_MPLSRIB_Best_RulesInterleaveBGPTunnels verifies that rules added in
+// any order are published in tunnel order among the BGP tunnels, each
+// replacing the BGP tunnel it shares.
+func Test_MPLSRIB_Best_RulesInterleaveBGPTunnels(t *testing.T) {
+	mplsRib, session := newMPLSRIB()
+	first := mplsRoute("2001:db8:1::/48", "2001:db8::1", 100)
+	first.RD = 1
+	third := mplsRoute("2001:db8:1::/48", "2001:db8::3", 100)
+	third.RD = 2
+	second := manualRule("2001:db8:1::/48", "2001:db8::2", 100, 1)
+	replaced := manualRule("2001:db8:1::/48", "2001:db8::3", 100, 1)
+	fourth := manualRule("2001:db8:1::/48", "2001:db8::4", 100, 1)
+
+	update(t, mplsRib, session, third)
+	update(t, mplsRib, session, first)
+	mplsRib.UpdateRule(fourth)
+	mplsRib.UpdateRule(replaced)
+	mplsRib.UpdateRule(second)
+
+	require.Equal(t, []rib.Route{stamped(session, first)[0], second, replaced, fourth}, mplsRib.Best())
+}
+
+// Test_MPLSRIB_CleanupTask_KeepsRules verifies that cleanup leaves the rules.
+func Test_MPLSRIB_CleanupTask_KeepsRules(t *testing.T) {
+	mplsRib, session := newMPLSRIB()
+	rule := manualRule("10.0.0.0/24", "192.0.2.1", 100, 1)
+	mplsRib.UpdateRule(rule)
+	update(t, mplsRib, session, mplsRoute("2001:db8:1::/48", "2001:db8::1", 100))
+
+	mplsRib.CleanupTask(session, make(chan bool), 0)
+
+	require.Equal(t, []rib.Route{rule}, mplsRib.Best())
+}
+
+// manualRule returns a manual MPLS rule as the RIB stores it, its tunnel
+// starting at a fixed source of the destination's family.
+func manualRule(prefix string, nexthop string, label uint32, weight uint64) rib.Route {
+	destination := netip.MustParseAddr(nexthop)
+	source := netip.MustParseAddr("2001:db8::fe")
+	if destination.Is4() {
+		source = netip.MustParseAddr("192.0.2.254")
+	}
+
+	return rib.Route{
+		Prefix:         netip.MustParsePrefix(prefix),
+		NextHop:        destination,
+		SourceID:       rib.RouteSourceStatic,
+		MplsLabelStack: []uint32{label},
+		Tunnel: &rib.MPLSTunnel{
+			Source:  source,
+			Weight:  weight,
+			Counter: "tunnel0",
+		},
+	}
 }

@@ -1317,8 +1317,9 @@ func feedMPLSPaths(t *testing.T, svc *RouteService, paths ...rib.Route) {
 }
 
 // Test_RouteService_MPLSRoutes_UnknownConfig verifies that a missing MPLS RIB
-// is NotFound for an unknown name and empty for the configured one, and that
-// a read creates no RIB.
+// is NotFound for an unknown name and empty for the configured one, that a
+// delete is NotFound under both, and that an insert creates the RIB of the
+// configured name only.
 func Test_RouteService_MPLSRoutes_UnknownConfig(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -1345,8 +1346,23 @@ func Test_RouteService_MPLSRoutes_UnknownConfig(t *testing.T) {
 			require.Equal(t, tc.expected, status.Code(err))
 			require.Empty(t, lookup.GetRoutes())
 
+			_, err = svc.DeleteMPLSRoute(ctx, &operatorpb.DeleteMPLSRouteRequest{
+				Name:        tc.config,
+				Prefix:      mustNetwork(t, "10.0.0.0/24"),
+				Destination: commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1")),
+			})
+			require.Equal(t, codes.NotFound, status.Code(err), "a delete finds no rule under either name")
+
 			_, ok := svc.mplsRIBs.Get(tc.config)
-			require.False(t, ok, "a read must not create the MPLS RIB")
+			require.False(t, ok, "a read or delete must not create the MPLS RIB")
+
+			insert := insertMPLSRequest(t, "10.0.0.0/24", "192.0.2.1", 100)
+			insert.Name = tc.config
+			_, err = svc.InsertMPLSRoute(ctx, insert)
+			require.Equal(t, tc.expected, status.Code(err))
+
+			_, ok = svc.mplsRIBs.Get(tc.config)
+			require.Equal(t, tc.expected == codes.OK, ok, "only a managed config gets an MPLS RIB")
 		})
 	}
 }
@@ -1469,4 +1485,259 @@ func Test_RouteService_LookupMPLSRoute_Weight(t *testing.T) {
 			require.Equal(t, tc.expected, response.GetRoutes()[0].GetWeight())
 		})
 	}
+}
+
+// insertMPLSRequest inserts a manual rule of route0 with weight one and no
+// flush, its tunnel starting at a fixed source of the destination's family.
+func insertMPLSRequest(t *testing.T, prefix string, destination string, label uint32) *operatorpb.InsertMPLSRouteRequest {
+	t.Helper()
+
+	destinationAddr := netip.MustParseAddr(destination)
+	source := netip.MustParseAddr("2001:db8::fe")
+	if destinationAddr.Is4() {
+		source = netip.MustParseAddr("192.0.2.254")
+	}
+
+	return &operatorpb.InsertMPLSRouteRequest{
+		Name:        "route0",
+		Prefix:      mustNetwork(t, prefix),
+		Destination: commonpb.NewIPAddressFromAddr(destinationAddr),
+		Label:       label,
+		Source:      commonpb.NewIPAddressFromAddr(source),
+		Weight:      1,
+		Counter:     "tunnel0",
+	}
+}
+
+// Test_RouteService_InsertMPLSRoute_LooksUpRule verifies that an inserted
+// rule is looked up as a published static route with its tunnel source,
+// weight and counter, and stays out of the L3 RIB.
+func Test_RouteService_InsertMPLSRoute_LooksUpRule(t *testing.T) {
+	svc := NewRouteService(neigh.NewNeighTable(), WithRouteServiceConfiguredModules("route0"))
+	request := insertMPLSRequest(t, "10.0.0.0/24", "192.0.2.1", 100)
+	request.Weight = 5
+
+	_, err := svc.InsertMPLSRoute(t.Context(), request)
+	require.NoError(t, err)
+
+	response, err := svc.LookupMPLSRoute(t.Context(), &operatorpb.LookupMPLSRouteRequest{
+		Name:   "route0",
+		IpAddr: commonpb.NewIPAddressFromAddr(netip.MustParseAddr("10.0.0.1")),
+	})
+	require.NoError(t, err)
+	prefix, err := response.GetPrefix().ToPrefix()
+	require.NoError(t, err)
+	require.Equal(t, netip.MustParsePrefix("10.0.0.0/24"), prefix)
+	require.Len(t, response.GetRoutes(), 1)
+	require.Equal(t, uint64(5), response.GetRoutes()[0].GetWeight(), "the rule weight is published")
+	route := response.GetRoutes()[0].GetRoute()
+	nexthop, err := route.GetNextHop().ToAddr()
+	require.NoError(t, err)
+	require.Equal(t, netip.MustParseAddr("192.0.2.1"), nexthop)
+	require.Equal(t, []uint32{100}, route.GetMplsLabelStack())
+	require.Equal(t, operatorpb.RouteSourceID_ROUTE_SOURCE_ID_STATIC, route.GetSource())
+	require.True(t, route.GetIsBest())
+	require.Equal(t, uint64(5), route.GetTunnel().GetWeight())
+	require.Equal(t, "tunnel0", route.GetTunnel().GetCounter())
+	source, err := route.GetTunnel().GetSource().ToAddr()
+	require.NoError(t, err)
+	require.Equal(t, netip.MustParseAddr("192.0.2.254"), source)
+
+	_, ok := svc.ribs.Get("route0")
+	require.False(t, ok, "the MPLS rule must not create an L3 RIB")
+}
+
+// Test_RouteService_InsertMPLSRoute_HostBitsAreMasked verifies that host bits
+// of an inserted MPLS prefix never reach the MPLS RIB.
+func Test_RouteService_InsertMPLSRoute_HostBitsAreMasked(t *testing.T) {
+	svc := NewRouteService(neigh.NewNeighTable(), WithRouteServiceConfiguredModules("route0"))
+	request := insertMPLSRequest(t, "10.0.0.0/24", "192.0.2.1", 100)
+	request.Prefix = &commonpb.IPPrefix{Prefix: &commonpb.IPPrefix_V4{V4: &commonpb.IPv4Prefix{
+		Addr:      &commonpb.IPv4Address{Addr: 0x0a000005},
+		PrefixLen: 24,
+	}}}
+
+	_, err := svc.InsertMPLSRoute(t.Context(), request)
+	require.NoError(t, err)
+
+	require.Equal(t, []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24")}, mplsPrefixes(t, svc))
+}
+
+// Test_RouteService_InsertMPLSRoute_InvalidTunnel verifies that an insert
+// with a bad tunnel address is rejected without creating an MPLS RIB.
+func Test_RouteService_InsertMPLSRoute_InvalidTunnel(t *testing.T) {
+	cases := []struct {
+		name   string
+		modify func(request *operatorpb.InsertMPLSRouteRequest)
+	}{
+		{
+			name:   "undecodable destination",
+			modify: func(request *operatorpb.InsertMPLSRouteRequest) { request.Destination = &commonpb.IPAddress{} },
+		},
+		{
+			name:   "undecodable source",
+			modify: func(request *operatorpb.InsertMPLSRouteRequest) { request.Source = &commonpb.IPAddress{} },
+		},
+		{
+			name: "source of another family",
+			modify: func(request *operatorpb.InsertMPLSRouteRequest) {
+				request.Source = commonpb.NewIPAddressFromAddr(netip.MustParseAddr("2001:db8::fe"))
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := NewRouteService(neigh.NewNeighTable(), WithRouteServiceConfiguredModules("route0"))
+			request := insertMPLSRequest(t, "10.0.0.0/24", "192.0.2.1", 100)
+			tc.modify(request)
+
+			response, err := svc.InsertMPLSRoute(t.Context(), request)
+			require.Nil(t, response)
+			require.Equal(t, codes.InvalidArgument, status.Code(err))
+
+			_, ok := svc.mplsRIBs.Get("route0")
+			require.False(t, ok)
+		})
+	}
+}
+
+// Test_RouteService_MPLSRoute_FlushWakesOnlyMPLSLoop verifies that only a
+// flush wakes the MPLS loop, and never the L3 one.
+func Test_RouteService_MPLSRoute_FlushWakesOnlyMPLSLoop(t *testing.T) {
+	cases := []struct {
+		name     string
+		doFlush  bool
+		expected int
+	}{
+		{name: "without flush", doFlush: false, expected: 0},
+		{name: "with flush", doFlush: true, expected: 2},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			l3Changes := 0
+			mplsChanges := 0
+			svc := NewRouteService(neigh.NewNeighTable(),
+				WithRouteServiceConfiguredModules("route0"),
+				WithRouteServiceOnChanged(func() { l3Changes++ }),
+				WithRouteServiceOnMPLSChanged(func() { mplsChanges++ }),
+			)
+
+			insert := insertMPLSRequest(t, "10.0.0.0/24", "192.0.2.1", 100)
+			insert.DoFlush = tc.doFlush
+			_, err := svc.InsertMPLSRoute(t.Context(), insert)
+			require.NoError(t, err)
+
+			_, err = svc.DeleteMPLSRoute(t.Context(), &operatorpb.DeleteMPLSRouteRequest{
+				Name:        "route0",
+				Prefix:      insert.GetPrefix(),
+				Destination: insert.GetDestination(),
+				Label:       100,
+				DoFlush:     tc.doFlush,
+			})
+			require.NoError(t, err)
+
+			require.Equal(t, tc.expected, mplsChanges)
+			require.Zero(t, l3Changes)
+		})
+	}
+}
+
+// Test_RouteService_DeleteMPLSRoute_WithdrawsOnlyItsTunnel verifies that a
+// delete keeps the other tunnels of the prefix.
+func Test_RouteService_DeleteMPLSRoute_WithdrawsOnlyItsTunnel(t *testing.T) {
+	svc := NewRouteService(neigh.NewNeighTable(), WithRouteServiceConfiguredModules("route0"))
+	_, err := svc.InsertMPLSRoute(t.Context(), insertMPLSRequest(t, "10.0.0.0/24", "192.0.2.1", 100))
+	require.NoError(t, err)
+	_, err = svc.InsertMPLSRoute(t.Context(), insertMPLSRequest(t, "10.0.0.0/24", "192.0.2.1", 200))
+	require.NoError(t, err)
+
+	_, err = svc.DeleteMPLSRoute(t.Context(), &operatorpb.DeleteMPLSRouteRequest{
+		Name:        "route0",
+		Prefix:      mustNetwork(t, "10.0.0.0/24"),
+		Destination: commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1")),
+		Label:       100,
+	})
+	require.NoError(t, err)
+
+	mplsRib, ok := svc.mplsRIBs.Get("route0")
+	require.True(t, ok)
+	best := mplsRib.Best()
+	require.Len(t, best, 1)
+	require.Equal(t, uint32(200), best[0].Label())
+}
+
+// Test_RouteService_DeleteMPLSRoute_MissingRule verifies that a delete of a
+// rule the RIB does not hold is NotFound and keeps the other rules.
+func Test_RouteService_DeleteMPLSRoute_MissingRule(t *testing.T) {
+	svc := NewRouteService(neigh.NewNeighTable(), WithRouteServiceConfiguredModules("route0"))
+	_, err := svc.InsertMPLSRoute(t.Context(), insertMPLSRequest(t, "10.0.0.0/24", "192.0.2.1", 100))
+	require.NoError(t, err)
+
+	cases := []struct {
+		name        string
+		prefix      string
+		destination string
+		label       uint32
+	}{
+		{name: "other label", prefix: "10.0.0.0/24", destination: "192.0.2.1", label: 200},
+		{name: "other destination", prefix: "10.0.0.0/24", destination: "192.0.2.2", label: 100},
+		{name: "other prefix", prefix: "10.0.1.0/24", destination: "192.0.2.1", label: 100},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := svc.DeleteMPLSRoute(t.Context(), &operatorpb.DeleteMPLSRouteRequest{
+				Name:        "route0",
+				Prefix:      mustNetwork(t, tc.prefix),
+				Destination: commonpb.NewIPAddressFromAddr(netip.MustParseAddr(tc.destination)),
+				Label:       tc.label,
+			})
+			require.Equal(t, codes.NotFound, status.Code(err))
+
+			mplsRib, ok := svc.mplsRIBs.Get("route0")
+			require.True(t, ok)
+			require.Len(t, mplsRib.Best(), 1)
+		})
+	}
+}
+
+// Test_RouteService_InsertMPLSRoute_FedUnmanagedConfig verifies that an
+// insert into an unmanaged name is NotFound even after a feed session has
+// created its MPLS RIB.
+func Test_RouteService_InsertMPLSRoute_FedUnmanagedConfig(t *testing.T) {
+	svc := NewRouteService(neigh.NewNeighTable(), WithRouteServiceConfiguredModules("route0"))
+	holder := svc.mplsRIBs.GetOrCreate("other")
+
+	insert := insertMPLSRequest(t, "10.0.0.0/24", "192.0.2.1", 100)
+	insert.Name = "other"
+	_, err := svc.InsertMPLSRoute(t.Context(), insert)
+	require.Equal(t, codes.NotFound, status.Code(err))
+	require.Empty(t, holder.Best())
+}
+
+// Test_RouteService_FeedRIB_EndedSessionKeepsMPLSRules verifies that an
+// ended feed session withdraws its VPN routes and keeps the manual rules.
+func Test_RouteService_FeedRIB_EndedSessionKeepsMPLSRules(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		svc := NewRouteService(neigh.NewNeighTable(),
+			WithRouteServiceRIBTTL(time.Minute),
+			WithRouteServiceConfiguredModules("route0"),
+		)
+		t.Cleanup(func() { require.NoError(t, svc.Close()) })
+
+		_, err := svc.InsertMPLSRoute(t.Context(), insertMPLSRequest(t, "10.1.0.0/24", "192.0.2.2", 200))
+		require.NoError(t, err)
+		stream := &feedRIBTestStream{updates: []*operatorpb.Update{
+			mplsUpdate(t, "10.0.0.0/24", "192.0.2.1", 100),
+		}}
+		require.NoError(t, svc.FeedRIB(stream))
+		require.Len(t, mplsPrefixes(t, svc), 2)
+
+		time.Sleep(time.Minute + time.Second)
+		synctest.Wait()
+
+		require.Equal(t, []netip.Prefix{netip.MustParsePrefix("10.1.0.0/24")}, mplsPrefixes(t, svc))
+	})
 }
