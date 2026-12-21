@@ -30,9 +30,9 @@ struct cp_entity {
 
 	// Intrusive list of multi-extent descriptors owned by this entity.
 	struct shm_vmap_desc *vmaps;
-	// Monotonic non-zero identifier assigned when multi-extent storage is
-	// attached, preventing address-reuse collisions after retirement.
-	uint64_t vmap_id;
+	// Process-local reservation shared by every active context of this
+	// item.
+	struct dp_vmap_entity *abs_vmap;
 	// Total virtual memory areas required by multi-extent descriptors.
 	uint64_t vmap_extent_count;
 	// Owned by the instance assigner. Each acquired execution context

@@ -75,10 +75,10 @@ _Static_assert(
 	"vmap_probe_object must embed cp_object at offset zero"
 );
 _Static_assert(
-	sizeof(struct dp_vmap_stats) == 80, "struct dp_vmap_stats size mismatch"
+	sizeof(struct dp_vmap_stats) == 56, "struct dp_vmap_stats size mismatch"
 );
 // The control-plane tests mirror this layout and check the same size.
 _Static_assert(
-	sizeof(struct vmap_probe_object) == 1288,
+	sizeof(struct vmap_probe_object) == 1264,
 	"struct vmap_probe_object size mismatch"
 );

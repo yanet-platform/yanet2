@@ -52,11 +52,16 @@ The item hooks own resources across overlapping generations. A context
 hook owns one worker placement. A failed hook cleans up its own partial
 work. Hooks cannot take the control-plane configuration lock because the
 publisher holds it while waiting. An unlinked object has no context, so
-in-place deletion needs no extra dataplane handshake. Virtual mappings
-still follow their separate generation-wide synchronization protocol.
+in-place deletion needs no extra dataplane handshake.
 
-This changes the plugin ABI from 72 to 73 and the shared-memory ready
-layout from `0x0018` to `0x0019`. Rebuild plugins and both planes, stop
+The first context mounts the item's multi-extent slices before the item
+commit hook runs. Every worker resolves views from that same reservation.
+The last context runs the item release hook before unmapping the reservation.
+If the commit hook refuses, the dataplane unmaps the new reservation directly.
+An item with no execution contexts holds no mapping.
+
+This changes the plugin ABI from 74 to 75 and the shared-memory ready
+layout from `0x001a` to `0x001b`. Rebuild plugins and both planes, stop
 old processes and recreate shared memory before restarting them together.
 
 **One RPC can publish several generations.** For example, `UpdateFIB` may

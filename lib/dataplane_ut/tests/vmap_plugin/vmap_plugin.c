@@ -3,7 +3,7 @@
 // Exports an object type named vmap_probe so nativetest can verify
 // multi-extent mounting, straddling reads and writes, tight packing, the
 // bytes each view spans, one mount shared by all workers, self-relative
-// pointers within a slice, reload cache hits, batched retirement, and
+// pointers within a slice, mount reuse, batched release, and
 // recycled-address remounts.
 
 #include <errno.h>
@@ -80,13 +80,13 @@ vmap_probe_follow_pointer(uint8_t *view, uint64_t view_bytes, uint64_t *value) {
 // view.
 static int
 vmap_probe_resolve(
-	struct dp_config *dp_config,
+	const struct cp_entity *entity,
 	const struct shm_vmap_desc *desc,
 	uint64_t elem_size,
 	void **base,
 	uint64_t *bytes
 ) {
-	int rc = dp_vmap_resolve(dp_config, desc, base, bytes);
+	int rc = dp_vmap_resolve(entity, desc, base, bytes);
 	if (rc != 0) {
 		return rc;
 	}
@@ -105,7 +105,7 @@ vmap_probe_object_commit_ectx(
 	struct dp_config *dp_config = ADDR_OF(&agent->dp_config);
 	const uint64_t elem_size = obj->elem_size;
 
-	// A descriptor the sync left unbound, or whose elements overrun its
+	// A descriptor the object does not own, or whose elements overrun its
 	// view, refuses before anything is written.
 	void *primary = NULL;
 	void *secondary = NULL;
@@ -116,11 +116,15 @@ vmap_probe_object_commit_ectx(
 	uint64_t single_bytes = 0;
 	uint64_t empty_bytes = 0;
 	int rc = vmap_probe_resolve(
-		dp_config, &obj->primary, elem_size, &primary, &primary_bytes
+		&cp_object->entity,
+		&obj->primary,
+		elem_size,
+		&primary,
+		&primary_bytes
 	);
 	if (rc == 0) {
 		rc = vmap_probe_resolve(
-			dp_config,
+			&cp_object->entity,
 			&obj->secondary,
 			elem_size,
 			&secondary,
@@ -129,7 +133,7 @@ vmap_probe_object_commit_ectx(
 	}
 	if (rc == 0) {
 		rc = vmap_probe_resolve(
-			dp_config,
+			&cp_object->entity,
 			&obj->single,
 			elem_size,
 			&single,
@@ -138,7 +142,7 @@ vmap_probe_object_commit_ectx(
 	}
 	if (rc == 0) {
 		rc = vmap_probe_resolve(
-			dp_config,
+			&cp_object->entity,
 			&obj->empty_desc,
 			elem_size,
 			&empty_desc,

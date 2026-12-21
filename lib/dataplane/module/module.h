@@ -117,7 +117,8 @@
 // block per row, and grew from 56 to 80 bytes. Every rule lookup reads the
 // table's struct rule_rows, which the module resolves at commit through
 // rule_rows_resolve and keeps in its prepared state.
-#define YANET_MODULE_ABI_VERSION 74
+// 75: multi-extent views resolve through their owning configuration item.
+#define YANET_MODULE_ABI_VERSION 75
 
 // Symbol name a module .so exports carrying its compiled-against
 // YANET_MODULE_ABI_VERSION, as a uint32_t global.

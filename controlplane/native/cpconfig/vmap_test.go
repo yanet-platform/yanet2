@@ -27,21 +27,18 @@ const (
 	// vmapProbeWorkers matches VMAP_PROBE_WORKERS in vmap_probe.h.
 	vmapProbeWorkers = 2
 	// vmapProbeObjectSize is the size vmap_probe.h asserts for its object.
-	vmapProbeObjectSize = 1288
+	vmapProbeObjectSize = 1264
 )
 
-// vmapProbeStats mirrors C struct dp_vmap_stats (80 bytes).
+// vmapProbeStats mirrors C struct dp_vmap_stats (56 bytes).
 type vmapProbeStats struct {
 	ActiveEntities    uint64
-	RetiredEntities   uint64
 	ActiveDescriptors uint64
 	ActiveExtents     uint64
 	ActiveBytes       uint64
 	MountCount        uint64
-	CacheHitCount     uint64
 	MmapCalls         uint64
 	MunmapCalls       uint64
-	ReapCount         uint64
 }
 
 // vmapProbeObject mirrors C struct vmap_probe_object in vmap_probe.h.
@@ -241,7 +238,6 @@ func Test_Vmap_ObjectRoundTrip(t *testing.T) {
 	require.EqualValues(t, 2, obj.Secondary.ExtentCount)
 	require.EqualValues(t, 1, obj.Single.ExtentCount)
 	require.EqualValues(t, 5, entity.VmapExtentCount)
-	require.NotZero(t, entity.VmapId)
 
 	require.NoError(t, cpconfig.UpdateObjects(instance, []*layout.CpObject{&obj.Header}, cpconfig.WithDelivery(dataplane.Deliver)))
 	publishProbeLink(t, dataplane, owner, "probe-mod", "straddle-obj")
@@ -292,7 +288,6 @@ func Test_Vmap_ObjectRoundTrip(t *testing.T) {
 	require.Less(t, runs, entity.VmapExtentCount, "the fresh pool leaves adjacent extents")
 	stats := obj.StatsAtPrepare
 	require.EqualValues(t, 1, stats.ActiveEntities)
-	require.Zero(t, stats.RetiredEntities)
 	require.EqualValues(t, 2, stats.ActiveDescriptors)
 	require.Equal(t, entity.VmapExtentCount, stats.ActiveExtents)
 	require.Equal(t, primaryBytes+secondaryBytes, stats.ActiveBytes)
@@ -358,11 +353,8 @@ func Test_Vmap_CrossBlockPointerResolves(t *testing.T) {
 	require.Equal(t, 1+entity.VmapExtentCount, object.StatsAtPrepare.MmapCalls, "each extent maps with its own call")
 }
 
-// Test_Vmap_ReloadRetirementAndAddressReuse verifies that a reload retaining
-// an entity performs no remapping, and that an entity deleted in place, whose
-// address a new entity takes before any generation drops it, retires when
-// the next generation mounts the replacement and releases its reservation in
-// one unmap.
+// Test_Vmap_ReloadRetirementAndAddressReuse checks that a retained item
+// keeps its mount and unlinking frees it before in-place address reuse.
 func Test_Vmap_ReloadRetirementAndAddressReuse(t *testing.T) {
 	dataplane, owner := newVmapDataplane(t)
 	instance := dataplane.Instance()
@@ -375,8 +367,6 @@ func Test_Vmap_ReloadRetirementAndAddressReuse(t *testing.T) {
 	buildVSliceForProbe(t, instance, obj1, &obj1.Primary, 100, obj1.Seed)
 	buildVSliceForProbe(t, instance, obj1, &obj1.Secondary, 80, obj1.Seed+1)
 	firstAddress := unsafe.Pointer(obj1)
-	firstVmapID := obj1.Header.Entity.VmapId
-	require.NotZero(t, firstVmapID)
 
 	require.NoError(t, cpconfig.UpdateObjects(instance, []*layout.CpObject{&obj1.Header}, deliver))
 	publishProbeLink(t, dataplane, owner, "probe-mod", "lifecycle-obj")
@@ -395,7 +385,6 @@ func Test_Vmap_ReloadRetirementAndAddressReuse(t *testing.T) {
 	require.Equal(t, statsG1.MountCount, statsG2.MountCount, "retained entity must not remount")
 	require.Equal(t, statsG1.MmapCalls, statsG2.MmapCalls, "retained entity must perform zero new mmap calls")
 	require.Equal(t, statsG1.MunmapCalls, statsG2.MunmapCalls, "retained entity must perform zero munmap calls")
-	require.Equal(t, statsG1.CacheHitCount+1, statsG2.CacheHitCount)
 
 	// G3 unlinks the object, whose delete then cuts it out of the
 	// published generation in place. The dataplane sees no generation
@@ -406,7 +395,7 @@ func Test_Vmap_ReloadRetirementAndAddressReuse(t *testing.T) {
 	require.Equal(t, published, instance.Cp.CpConfigGen.Get(), "delete must cut in place")
 
 	// G4 frees the object so the allocator recycles its address and its
-	// descriptors' addresses for a replacement with a fresh identifier.
+	// descriptors' addresses for a replacement at the same address.
 	freeVmapProbeObject(t, obj1)
 	obj2 := newVmapProbeObject(t, owner, "lifecycle-obj")
 	require.Equal(t, firstAddress, unsafe.Pointer(obj2), "allocator must recycle freed object address for ABA check")
@@ -414,16 +403,13 @@ func Test_Vmap_ReloadRetirementAndAddressReuse(t *testing.T) {
 	obj2.Seed = 41
 	buildVSliceForProbe(t, instance, obj2, &obj2.Primary, 70, obj2.Seed)
 	buildVSliceForProbe(t, instance, obj2, &obj2.Secondary, 55, obj2.Seed+1)
-	require.Greater(t, obj2.Header.Entity.VmapId, firstVmapID)
 
 	require.NoError(t, cpconfig.UpdateObjects(instance, []*layout.CpObject{&obj2.Header}, deliver))
 	publishProbeLink(t, dataplane, owner, "probe-mod", "lifecycle-obj")
 	statsG4 := obj2.StatsAtPrepare
 	require.EqualValues(t, 1, statsG4.ActiveEntities)
-	require.Zero(t, statsG4.RetiredEntities)
 	require.EqualValues(t, 2, statsG4.MountCount)
 	require.EqualValues(t, 1, statsG4.MunmapCalls, "retiring entity with two fields must release in one munmap")
-	require.EqualValues(t, 1, statsG4.ReapCount)
 	require.Zero(t, obj2.PrimaryMismatches)
 	require.Zero(t, obj2.SecondaryMismatches)
 }
@@ -463,16 +449,8 @@ func newVmapChainFixture(t *testing.T) (*publishedFixture, *vmapProbeObject) {
 	return memory, mounted
 }
 
-// Test_Vmap_RefusalLeavesMountsAsFound verifies that a generation a module
-// refuses after its sync leaves the mounts as the last accepted generation
-// had them.
-//
-// The refused generation mounts a new multi-extent object and drops the
-// mounted witness, replacing it with an object of its name that maps
-// nothing. The refusal names the module, the worker and the errno. It
-// releases the new mount in one unmap and retires nothing, so the next
-// generation finds the witness mount as a cache hit with the active
-// mappings it had before.
+// Test_Vmap_RefusalLeavesMountsAsFound checks that a module refusal
+// unmaps a replacement and preserves the published object's view.
 func Test_Vmap_RefusalLeavesMountsAsFound(t *testing.T) {
 	memory, witness := newVmapChainFixture(t)
 	instance := memory.Instance()
@@ -482,12 +460,10 @@ func Test_Vmap_RefusalLeavesMountsAsFound(t *testing.T) {
 		PreparedSize: prepareBufferSize,
 		Refusal:      syscall.EIO,
 	}))
-	added := newVmapProbeObject(t, memory.owner, "added")
-	added.ElemSize = 152
-	buildVSliceForProbe(t, instance, added, &added.Primary, 70, 5)
 	replacement := newVmapProbeObject(t, memory.owner, "witness")
-
-	err := updateObjects(t, memory, &added.Header, &replacement.Header)
+	replacement.ElemSize = 152
+	buildVSliceForProbe(t, instance, replacement, &replacement.Primary, 70, 5)
+	err := updateObjects(t, memory, &replacement.Header)
 
 	var refusal *cpconfig.PrepareError
 	require.ErrorAs(t, err, &refusal)
@@ -504,28 +480,18 @@ func Test_Vmap_RefusalLeavesMountsAsFound(t *testing.T) {
 	require.Equal(t, before.ActiveDescriptors, after.ActiveDescriptors, "the active descriptors")
 	require.Equal(t, before.ActiveExtents, after.ActiveExtents, "the active extents")
 	require.Equal(t, before.ActiveBytes, after.ActiveBytes, "the active bytes")
-	require.Zero(t, after.RetiredEntities, "nothing retired")
-	require.Equal(t, before.CacheHitCount+1, after.CacheHitCount, "the next generation finds the witness mount")
 	require.Equal(t, before.MountCount+1, after.MountCount, "the refused generation mounted the added object")
 	require.Equal(t, before.MunmapCalls+1, after.MunmapCalls, "the refusal released that mount")
-	require.Equal(t, before.ReapCount, after.ReapCount, "the release is no reap")
 
 	freeVmapProbeObject(t, replacement)
-	freeVmapProbeObject(t, added)
 }
 
-// Test_Vmap_SyncRefusalReleasesEarlierMounts verifies that a sync refused
-// by an object's broken descriptor releases the mount it made for an
-// object before it, and names the broken object with no worker.
-//
-// One update adds both objects. The broken one declares an extent more
-// than its descriptors link. A witness object's next prepare shows the
-// active mappings unchanged, with the released mount's map and unmap.
-func Test_Vmap_SyncRefusalReleasesEarlierMounts(t *testing.T) {
+// Test_Vmap_MountRefusalReleasesEarlierMounts checks that a broken
+// descriptor unwinds the earlier object's mount and permits a retry.
+func Test_Vmap_MountRefusalReleasesEarlierMounts(t *testing.T) {
 	memory, witness := newVmapChainFixture(t)
 	instance := memory.Instance()
 	before := witness.StatsAtPrepare
-	generation := instance.Cp.CpConfigGen.Get().Gen + 1
 	valid := newVmapProbeObject(t, memory.owner, "valid")
 	valid.ElemSize = 152
 	buildVSliceForProbe(t, instance, valid, &valid.Primary, 70, 5)
@@ -534,14 +500,23 @@ func Test_Vmap_SyncRefusalReleasesEarlierMounts(t *testing.T) {
 	buildVSliceForProbe(t, instance, broken, &broken.Primary, 70, 7)
 	broken.Header.Entity.VmapExtentCount++
 
-	err := updateObjects(t, memory, &valid.Header, &broken.Header)
-
+	require.NoError(t, updateObjects(t, memory, &valid.Header, &broken.Header))
+	require.Zero(t, valid.Header.Entity.AbsVmap)
+	require.Zero(t, broken.Header.Entity.AbsVmap)
+	module, err := cpconfig.NewBlackhole(memory.owner, "probe-mod")
+	require.NoError(t, err)
+	for _, name := range []string{"valid", "broken"} {
+		_, err = cpconfig.LinkObject(module, vmapProbeType, name)
+		require.NoError(t, err)
+	}
+	generation := instance.Cp.CpConfigGen.Get().Gen + 1
+	err = updateModules(t, memory, module)
 	require.Equal(t, &cpconfig.PrepareError{
 		Gen:    generation,
 		Kind:   "object",
 		Type:   vmapProbeType,
 		Name:   "broken",
-		Worker: -1,
+		Worker: 0,
 		Errno:  syscall.EINVAL,
 	}, err)
 	publishProbeLink(t, memory.Dataplane, memory.owner, "reload-sink", "")
@@ -550,12 +525,14 @@ func Test_Vmap_SyncRefusalReleasesEarlierMounts(t *testing.T) {
 	require.Equal(t, before.ActiveDescriptors, after.ActiveDescriptors, "the active descriptors")
 	require.Equal(t, before.ActiveExtents, after.ActiveExtents, "the active extents")
 	require.Equal(t, before.ActiveBytes, after.ActiveBytes, "the active bytes")
-	require.Equal(t, before.MountCount+1, after.MountCount, "the refused sync mounted the valid object")
+	require.Equal(t, before.MountCount+1, after.MountCount, "the refused update mounted the valid object")
 	require.Equal(t, before.MunmapCalls+1, after.MunmapCalls, "the refusal released that mount")
 
 	broken.Header.Entity.VmapExtentCount--
-	freeVmapProbeObject(t, broken)
-	freeVmapProbeObject(t, valid)
+	require.NoError(t, updateModules(t, memory, module))
+	require.NotZero(t, valid.Header.Entity.AbsVmap)
+	require.NotZero(t, broken.Header.Entity.AbsVmap)
+	requireWorkersRunPublished(t, memory)
 }
 
 // Test_Vmap_ObjectRefusalKeepsPublished verifies that an object's commit

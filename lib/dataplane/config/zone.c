@@ -9,7 +9,6 @@
 
 #include "lib/controlplane/config/zone.h"
 #include "lib/dataplane/config/gen_resolve.h"
-#include "lib/dataplane/config/vmap.h"
 #include "lib/logging/log.h"
 
 struct dp_config *
@@ -175,20 +174,13 @@ dp_config_prepare_gen(
 	memset(verdict->type, 0, sizeof(verdict->type));
 	memset(verdict->name, 0, sizeof(verdict->name));
 
-	int rc = dp_vmap_sync_gen(dp_config, config_gen, verdict);
-	if (rc == 0) {
-		rc = dp_config_prepare_workers(dp_config, config_gen);
-		if (rc != 0) {
-			dp_vmap_refuse_gen(dp_config);
-		}
-	}
+	int rc = dp_config_prepare_workers(dp_config, config_gen);
 	if (rc != 0) {
 		verdict->error = (uint32_t)(rc < 0 ? -rc : rc);
 		pthread_mutex_unlock(&commit_lock);
 		return -(int)verdict->error;
 	}
 
-	dp_vmap_accept_gen(dp_config, config_gen);
 	// Plain store: the record is touched only under this lock, by
 	// this process's assigner threads or harness round driver. No
 	// reader in another process exists.
@@ -226,7 +218,6 @@ dp_config_answer(struct dp_config *dp, struct cp_config_gen *gen) {
 	if (previous != NULL && previous != gen) {
 		release_workers(dp, previous, dp->worker_count);
 	}
-	dp_vmap_reap(dp);
 	// The synchronous harness observes the verdict on return. Production
 	// publishers wait for the instance acknowledgement on success.
 	__atomic_store_n(
@@ -278,7 +269,6 @@ dp_config_prepare_proposal(struct dp_config *dp_config) {
 	    CP_CONFIG_GEN_VERDICT_PENDING) {
 		return;
 	}
-	dp_vmap_reap(dp_config);
 	dp_config_answer(dp_config, proposal);
 }
 
@@ -378,7 +368,6 @@ dp_config_wait_for_gen(
 		if (dp_config->committed_gen_seq <= config_gen->gen + 1) {
 			dp_config_assign_worker_ectxs(dp_config, config_gen);
 		}
-		dp_vmap_reap(dp_config);
 		pthread_mutex_unlock(round_lock);
 		return;
 	}

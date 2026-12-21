@@ -183,7 +183,6 @@ func Test_BuildZeroedVSlice_EmptyAndSingleExtent(t *testing.T) {
 	require.Zero(t, emptyField.ExtentCount)
 	require.Zero(t, emptyField.ElemLen)
 	require.True(t, fixture.entity.Vmaps.IsNil())
-	require.Zero(t, fixture.entity.VmapId)
 	require.Zero(t, fixture.entity.VmapExtentCount)
 
 	emptyView, err := sdk.MapVSlice(fixture.instance, emptyField)
@@ -277,11 +276,9 @@ func Test_BuildZeroedVSlice_SplitPolicy(t *testing.T) {
 
 			if len(tc.wantExtents) > 1 {
 				require.Equal(t, (*layout.ShmVmapDesc)(unsafe.Pointer(field)), fixture.entity.Vmaps.Get())
-				require.EqualValues(t, 1, fixture.entity.VmapId)
 				require.EqualValues(t, len(tc.wantExtents), fixture.entity.VmapExtentCount)
 			} else {
 				require.True(t, fixture.entity.Vmaps.IsNil())
-				require.Zero(t, fixture.entity.VmapId)
 				require.Zero(t, fixture.entity.VmapExtentCount)
 			}
 
@@ -353,8 +350,7 @@ func Test_BuildZeroedVSlice_MultiExtentAndMapVSlice(t *testing.T) {
 // Test_FreeVSlice_UnlinksFromEntityAndAllowsRebuild verifies that freeing a
 // multi-extent slice before publication removes it from the owning entity's
 // descriptor list and extent count without truncating siblings or causing
-// cycles on rebuild, and that every change to the list gives the entity a
-// fresh mapping identifier.
+// cycles on rebuild.
 func Test_FreeVSlice_UnlinksFromEntityAndAllowsRebuild(t *testing.T) {
 	fixture := newVsliceFixture(t, 256<<10, 4096)
 	freeBefore := shmalloc.FreeSize(fixture.allocator)
@@ -368,11 +364,9 @@ func Test_FreeVSlice_UnlinksFromEntityAndAllowsRebuild(t *testing.T) {
 	require.EqualValues(t, 2, second.ExtentCount)
 	require.Equal(t, first.ExtentCount+second.ExtentCount, fixture.entity.VmapExtentCount)
 	require.Equal(t, (*layout.ShmVmapDesc)(unsafe.Pointer(second)), fixture.entity.Vmaps.Get())
-	require.EqualValues(t, 2, fixture.entity.VmapId)
 
 	// Free the non-head descriptor and confirm the head sibling stays linked.
 	require.NoError(t, sdk.FreeVSlice(fixture.context, fixture.entity, first))
-	require.EqualValues(t, 3, fixture.entity.VmapId)
 	require.True(t, first.Extents.IsNil())
 	require.Equal(t, second.ExtentCount, fixture.entity.VmapExtentCount)
 	require.Equal(t, (*layout.ShmVmapDesc)(unsafe.Pointer(second)), fixture.entity.Vmaps.Get())
@@ -385,13 +379,11 @@ func Test_FreeVSlice_UnlinksFromEntityAndAllowsRebuild(t *testing.T) {
 	require.Equal(t, (*layout.ShmVmapDesc)(unsafe.Pointer(first)), head)
 	require.Equal(t, (*layout.ShmVmapDesc)(unsafe.Pointer(second)), head.Next.Get())
 	require.True(t, head.Next.Get().Next.IsNil())
-	require.EqualValues(t, 4, fixture.entity.VmapId)
 
 	// Freeing both descriptors clears all entity virtual mapping bookkeeping.
 	require.NoError(t, sdk.FreeVSlice(fixture.context, fixture.entity, first))
 	require.NoError(t, sdk.FreeVSlice(fixture.context, fixture.entity, second))
 	require.True(t, fixture.entity.Vmaps.IsNil())
-	require.Zero(t, fixture.entity.VmapId)
 	require.Zero(t, fixture.entity.VmapExtentCount)
 
 	shmalloc.FreeNode(fixture.context, second, 0)
@@ -427,7 +419,6 @@ func Test_BuildZeroedVSlice_Rollback(t *testing.T) {
 				require.Zero(t, field.ExtentCount)
 				require.Zero(t, field.ElemLen)
 				require.True(t, fixture.entity.Vmaps.IsNil())
-				require.Zero(t, fixture.entity.VmapId)
 				require.Zero(t, fixture.entity.VmapExtentCount)
 				return err
 			})

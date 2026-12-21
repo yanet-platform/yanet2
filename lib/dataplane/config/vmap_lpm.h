@@ -38,12 +38,9 @@ lpm_resolve(
 	const struct lpm *lpm,
 	const struct lpm_page **base
 ) {
-	struct agent *agent = ADDR_OF(&entity->agent);
 	void *view = NULL;
 	uint64_t bytes = 0;
-	int rc = dp_vmap_resolve(
-		ADDR_OF(&agent->dp_config), &lpm->pages, &view, &bytes
-	);
+	int rc = dp_vmap_resolve(entity, &lpm->pages, &view, &bytes);
 	if (rc == 0 && lpm->pages.elem_len > bytes / sizeof(struct lpm_page)) {
 		rc = -EINVAL;
 		view = NULL;
@@ -69,12 +66,9 @@ table_rows_resolve(
 	uint32_t h_dim,
 	struct value_rows *rows
 ) {
-	struct agent *agent = ADDR_OF(&entity->agent);
 	void *base = NULL;
 	uint64_t bytes = 0;
-	int rc = dp_vmap_resolve(
-		ADDR_OF(&agent->dp_config), cells, &base, &bytes
-	);
+	int rc = dp_vmap_resolve(entity, cells, &base, &bytes);
 	const uint64_t count = (uint64_t)row_count * h_dim;
 	if (rc == 0 &&
 	    (cells->elem_len != count || count > bytes / sizeof(uint32_t))) {
