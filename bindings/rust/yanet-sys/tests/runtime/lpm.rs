@@ -67,12 +67,13 @@ fn test_table_resolves_to_its_mapped_pages() {
 }
 
 /// verifies that a table no build wrote, which stays zeroed, resolves to
-/// no pages and finds nothing.
+/// an empty table of no pages that finds nothing.
 #[test]
 fn test_zeroed_table_finds_nothing() {
     // SAFETY: the zeroed table is a valid one of no pages.
     let ectx = unsafe { Ectx::<Routes>::new(&[], |_, _, _| {}) };
 
     let routes = routes(&ectx);
+    assert!(routes.is_empty());
     assert_eq!([None, None], [[0; 4], [0xff; 4]].map(|key| routes.lookup(key)));
 }
