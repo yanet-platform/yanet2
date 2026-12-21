@@ -9,18 +9,18 @@
 
 /**
  * @file nat64state.h
- * @brief Session keys and values of the stateful NAT64 map objects
- * (nat64state_lan_map, nat64state_wan_map).
+ * @brief Session keys and values of the stateful NAT64 map object
+ * (`nat64state_map`).
  *
  * The lan table is keyed by the original IPv6 flow and answers "which pool
  * identity does this client flow translate to". The wan table is keyed by
  * the translated IPv4 flow and answers "which IPv6 client does this return
- * packet belong to". Both live in fwstate map objects and expire through
- * the same layer-sweep machinery as firewall state.
+ * packet belong to". Both live in the map object and expire through the
+ * same layer-sweep machinery as firewall state.
  *
- * A map object holds the tables of exactly one module instance: two
- * instances never share one, so the keys need no instance discriminator.
- * The wan key already carries the instance's pool address besides.
+ * A map object holds the tables of one module instance only, so the keys
+ * need no instance discriminator; the wan key carries the pool address
+ * too. The contract of a session map is recorded in `docs/nat64state.md`.
  */
 
 /**
