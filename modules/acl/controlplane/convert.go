@@ -45,9 +45,13 @@ func toCACLKind(action *aclpb.Action) (uint32, error) {
 	}
 }
 
-// ruleKind maps the proto rule kind enum to the builder kind.
+// ruleKind maps the proto rule kind enum to the builder kind. An
+// unknown number travels on, so the kind validation rejects it
+// instead of reading it as the historical inference.
 func ruleKind(kind aclpb.RuleKind) aclshm.RuleKind {
 	switch kind {
+	case aclpb.RuleKind_RULE_KIND_UNSPECIFIED:
+		return aclshm.RuleKindUnspecified
 	case aclpb.RuleKind_RULE_KIND_L2:
 		return aclshm.RuleKindL2
 	case aclpb.RuleKind_RULE_KIND_L3:
@@ -55,6 +59,6 @@ func ruleKind(kind aclpb.RuleKind) aclshm.RuleKind {
 	case aclpb.RuleKind_RULE_KIND_L4:
 		return aclshm.RuleKindL4
 	default:
-		return aclshm.RuleKindUnspecified
+		return aclshm.RuleKind(kind)
 	}
 }

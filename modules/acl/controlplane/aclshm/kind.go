@@ -54,6 +54,44 @@ func transportByteConstrained(transports []*aclpb.Transport) bool {
 	return false
 }
 
+// l3TransportByteConstrained reports whether the authored protocol
+// ranges of an l3 rule restrict the transport specific byte of a
+// protocol that carries one - TCP, ICMP or ICMPv6.
+//
+// The whole byte spans leave it alone, and so do the forms the
+// ShowConfig conversion of a typed transport emits: an unconstrained
+// byte protocol exports as two adjacent ranges covering the byte, and
+// a protocol without a byte - UDP - exports as its zero subtype pin,
+// the point its packets resolve at.
+func l3TransportByteConstrained(ranges filter.ProtoRanges) bool {
+	has := func(span filter.ProtoRange) bool {
+		for _, r := range ranges {
+			if r == span {
+				return true
+			}
+		}
+		return false
+	}
+	for _, r := range ranges {
+		lo, hi := r.From&0xff, r.To&0xff
+		base := r.From & 0xff00
+		switch {
+		case lo == 0 && hi == 0xff:
+			// a whole transport byte span
+		case lo == 0 && hi == 0x7f && has(filter.ProtoRange{From: base | 0x80, To: base | 0xff}):
+			// the low half of the split whole byte span
+		case lo == 0x80 && hi == 0xff && has(filter.ProtoRange{From: base, To: base | 0x7f}):
+			// the high half of the split whole byte span
+		case r.From == r.To && lo == 0 && uint8(base>>8) != ipProtoTCP &&
+			uint8(base>>8) != ipProtoICMPv4 && uint8(base>>8) != ipProtoICMPv6:
+			// the zero subtype pin of a protocol without a byte
+		default:
+			return true
+		}
+	}
+	return false
+}
+
 // ExpandRuleKind validates a rule against its declared kind and spells
 // the absent conditions inside the kind out as the explicit wildcards
 // the compile expects: a family of the rule participates when either
@@ -92,12 +130,10 @@ func ExpandRuleKind(rule *ACLRule) error {
 			if len(rule.SrcPortRanges) > 0 || len(rule.DstPortRanges) > 0 {
 				return errors.New("an l3 rule carries no port condition")
 			}
-			for _, r := range rule.ProtoRanges {
-				if r.From&0xff != 0 || r.To&0xff != 0xff {
-					return errors.New(
-						"an l3 rule carries no transport byte condition",
-					)
-				}
+			if l3TransportByteConstrained(rule.ProtoRanges) {
+				return errors.New(
+					"an l3 rule carries no transport byte condition",
+				)
 			}
 			if transportByteConstrained(rule.Transports) {
 				return errors.New(

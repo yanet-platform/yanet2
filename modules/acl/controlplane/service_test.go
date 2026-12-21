@@ -880,6 +880,15 @@ func TestUpdateConfig_RuleKind(t *testing.T) {
 			message: "no transport byte condition",
 		},
 		{
+			name: "an unknown kind number is a client error",
+			rule: &aclpb.Rule{
+				Kind:    aclpb.RuleKind(99),
+				Actions: pass,
+			},
+			code:    codes.InvalidArgument,
+			message: "unknown rule kind",
+		},
+		{
 			name: "l2 matches non-ip packets of its devices",
 			rule: &aclpb.Rule{
 				Kind:    aclpb.RuleKind_RULE_KIND_L2,
@@ -903,6 +912,16 @@ func TestUpdateConfig_RuleKind(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
+
+			// The shown form of the rule - the legacy ranges the
+			// typed transports convert into - reapplies: an edited
+			// export of a valid rule stays valid.
+			if tc.want != nil {
+				shown, err := service.ShowConfig(t.Context(), &aclpb.ShowConfigRequest{Name: "acl0"})
+				require.NoError(t, err)
+				_, err = service.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{Name: "acl0", Rules: shown.Rules})
+				require.NoError(t, err, "the shown form of a valid rule reapplies")
+			}
 		})
 	}
 }

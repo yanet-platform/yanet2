@@ -121,6 +121,62 @@ func TestExpandRuleKind(t *testing.T) {
 			},
 		},
 		{
+			name: "l3 keeps the exported whole byte split of a typed transport",
+			rule: aclshm.ACLRule{
+				Kind:  aclshm.RuleKindL3,
+				Src4s: []xnetip.Contiguous[xnetip.Network4]{mustContiguous4("10.0.0.0/8")},
+				ProtoRanges: filter.ProtoRanges{
+					{From: 6 << 8, To: 6<<8 | 0x7f},
+					{From: 6<<8 | 0x80, To: 6<<8 | 0xff},
+				},
+			},
+			want: aclshm.ACLRule{
+				Kind:  aclshm.RuleKindL3,
+				Src4s: []xnetip.Contiguous[xnetip.Network4]{mustContiguous4("10.0.0.0/8")},
+				Dst4s: []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+				ProtoRanges: filter.ProtoRanges{
+					{From: 6 << 8, To: 6<<8 | 0x7f},
+					{From: 6<<8 | 0x80, To: 6<<8 | 0xff},
+				},
+				SrcPortRanges: anyPorts,
+				DstPortRanges: anyPorts,
+			},
+		},
+		{
+			name: "l3 keeps the exported zero subtype pin of udp",
+			rule: aclshm.ACLRule{
+				Kind:        aclshm.RuleKindL3,
+				Src4s:       []xnetip.Contiguous[xnetip.Network4]{mustContiguous4("10.0.0.0/8")},
+				ProtoRanges: filter.ProtoRanges{{From: 17 << 8, To: 17 << 8}},
+			},
+			want: aclshm.ACLRule{
+				Kind:          aclshm.RuleKindL3,
+				Src4s:         []xnetip.Contiguous[xnetip.Network4]{mustContiguous4("10.0.0.0/8")},
+				Dst4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+				ProtoRanges:   filter.ProtoRanges{{From: 17 << 8, To: 17 << 8}},
+				SrcPortRanges: anyPorts,
+				DstPortRanges: anyPorts,
+			},
+		},
+		{
+			name: "l3 rejects a zero subtype pin of a byte protocol",
+			rule: aclshm.ACLRule{
+				Kind:        aclshm.RuleKindL3,
+				Src4s:       []xnetip.Contiguous[xnetip.Network4]{mustContiguous4("10.0.0.0/8")},
+				ProtoRanges: filter.ProtoRanges{{From: 6 << 8, To: 6 << 8}},
+			},
+			wantErr: "no transport byte condition",
+		},
+		{
+			name: "l3 rejects a half span without its partner",
+			rule: aclshm.ACLRule{
+				Kind:        aclshm.RuleKindL3,
+				Src4s:       []xnetip.Contiguous[xnetip.Network4]{mustContiguous4("10.0.0.0/8")},
+				ProtoRanges: filter.ProtoRanges{{From: 6 << 8, To: 6<<8 | 0x7f}},
+			},
+			wantErr: "no transport byte condition",
+		},
+		{
 			name: "l3 rejects ports",
 			rule: aclshm.ACLRule{
 				Kind:          aclshm.RuleKindL3,
