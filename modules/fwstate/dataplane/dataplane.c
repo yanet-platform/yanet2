@@ -986,14 +986,6 @@ fwstate_module_commit_ectx(
 	return 0;
 }
 
-static void
-fwstate_module_commit(
-	struct dp_config *dp_config, struct cp_module *cp_module
-) {
-	(void)dp_config;
-	(void)cp_module;
-}
-
 struct module *
 new_module_fwstate() {
 	struct fwstate_module *module =
@@ -1015,7 +1007,6 @@ new_module_fwstate() {
 		FWSTATE_MODULE_NAME
 	);
 	module->module.handler = fwstate_handle_packets;
-	module->module.commit_handler = fwstate_module_commit;
 	module->module.commit_ectx_handler = fwstate_module_commit_ectx;
 	module->module.prepared_size = sizeof(struct fwstate_prepared);
 

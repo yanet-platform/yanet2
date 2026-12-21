@@ -287,12 +287,6 @@ route_handle_packets(
 	}
 }
 
-static void
-route_module_commit(struct dp_config *dp_config, struct cp_module *cp_module) {
-	(void)dp_config;
-	(void)cp_module;
-}
-
 // Resolves the roots of a FIB's trees into the object's per-context
 // buffer, or refuses the generation with the errno of the first tree that
 // does not resolve.
@@ -355,7 +349,6 @@ new_module_route() {
 		module->module.name, sizeof(module->module.name), "%s", "route"
 	);
 	module->module.handler = route_handle_packets;
-	module->module.commit_handler = route_module_commit;
 
 	return &module->module;
 }

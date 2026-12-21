@@ -620,6 +620,7 @@ dataplane_ut_free(struct dataplane_ut *ut) {
 	free(ut->stage_rounds);
 
 	if (ut->dp_config != NULL) {
+		dp_config_release_active(ut->dp_config);
 		dp_vmap_detach_storage(ut->dp_config);
 		dataplane_ut_probe_log_drop(ut->dp_config);
 	}

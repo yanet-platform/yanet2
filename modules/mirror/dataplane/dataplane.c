@@ -267,12 +267,6 @@ mirror_module_commit_ectx(
 	return rc;
 }
 
-static void
-mirror_module_commit(struct dp_config *dp_config, struct cp_module *cp_module) {
-	(void)dp_config;
-	(void)cp_module;
-}
-
 struct module *
 new_module_mirror() {
 	struct mirror_module *module =
@@ -291,7 +285,6 @@ new_module_mirror() {
 		module->module.name, sizeof(module->module.name), "%s", "mirror"
 	);
 	module->module.handler = mirror_handle_packets;
-	module->module.commit_handler = mirror_module_commit;
 	module->module.commit_ectx_handler = mirror_module_commit_ectx;
 	module->module.prepared_size = sizeof(struct mirror_prepared);
 

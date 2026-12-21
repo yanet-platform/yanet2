@@ -1,10 +1,12 @@
 #include "gen_resolve.h"
 
+#include <assert.h>
+#include <errno.h>
+
 #include "lib/dataplane/pipeline/econtext.h"
 
 #include "lib/controlplane/config/zone.h"
 #include "lib/dataplane/config/zone.h"
-#include "lib/logging/log.h"
 
 struct dp_config *
 module_ectx_dp_config(struct module_ectx *module_ectx) {
@@ -21,6 +23,188 @@ module_ectx_dp_config(struct module_ectx *module_ectx) {
 	}
 
 	return ADDR_OF(&cp_config_gen->dp_config);
+}
+
+static void
+module_put(
+	struct dp_config *dp, struct dp_module *ops, struct cp_module *item
+) {
+	assert(item->entity.dp_refcnt != 0);
+	if (--item->entity.dp_refcnt == 0 && ops->release_handler != NULL) {
+		ops->release_handler(dp, item);
+	}
+}
+
+static int
+module_acquire(
+	struct dp_config *dp,
+	struct config_gen_ectx *root,
+	struct module_ectx *ctx,
+	struct cp_config_gen_verdict *verdict
+) {
+	struct cp_module *item = ctx->abs_cp_module;
+	int rc = -EINVAL;
+	if (dp == NULL || item->dp_module_idx >= dp->module_count) {
+		goto refuse;
+	}
+	struct dp_module *ops = ADDR_OF(&dp->dp_modules) + item->dp_module_idx;
+	if (item->entity.dp_refcnt == 0 && ops->commit_handler != NULL) {
+		rc = ops->commit_handler(dp, item);
+		if (rc != 0) {
+			goto refuse;
+		}
+	}
+	++item->entity.dp_refcnt;
+	if (ops->commit_ectx_handler != NULL) {
+		rc = ops->commit_ectx_handler(ctx, item);
+		if (rc != 0) {
+			module_put(dp, ops, item);
+			goto refuse;
+		}
+	}
+	ctx->previous_committed = root->committed_modules;
+	root->committed_modules = ctx;
+	return 0;
+refuse:
+	cp_config_gen_verdict_name(
+		verdict, CP_CONFIG_GEN_VERDICT_MODULE, item->type, item->name
+	);
+	return rc;
+}
+
+static void
+device_put(
+	struct dp_config *dp, struct dp_device *ops, struct cp_device *item
+) {
+	assert(item->entity.dp_refcnt != 0);
+	if (--item->entity.dp_refcnt == 0 && ops->release_handler != NULL) {
+		ops->release_handler(dp, item);
+	}
+}
+
+static int
+device_acquire(
+	struct dp_config *dp,
+	struct config_gen_ectx *root,
+	struct device_ectx *ctx,
+	struct cp_config_gen_verdict *verdict
+) {
+	struct cp_device *item = ctx->abs_cp_device;
+	int rc = -EINVAL;
+	if (item->dp_device_idx >= dp->device_count) {
+		goto refuse;
+	}
+	struct dp_device *ops = ADDR_OF(&dp->dp_devices) + item->dp_device_idx;
+	if (item->entity.dp_refcnt == 0 && ops->commit_handler != NULL) {
+		rc = ops->commit_handler(dp, item);
+		if (rc != 0) {
+			goto refuse;
+		}
+	}
+	++item->entity.dp_refcnt;
+	if (ops->commit_ectx_handler != NULL) {
+		rc = ops->commit_ectx_handler(ctx, item);
+		if (rc != 0) {
+			device_put(dp, ops, item);
+			goto refuse;
+		}
+	}
+	ctx->previous_committed = root->committed_devices;
+	root->committed_devices = ctx;
+	return 0;
+refuse:
+	cp_config_gen_verdict_name(
+		verdict, CP_CONFIG_GEN_VERDICT_DEVICE, item->type, item->name
+	);
+	return rc;
+}
+
+static void
+object_put(
+	struct dp_config *dp, struct dp_object *ops, struct cp_object *item
+) {
+	assert(item->entity.dp_refcnt != 0);
+	if (--item->entity.dp_refcnt == 0 && ops->release_handler != NULL) {
+		ops->release_handler(dp, item);
+	}
+}
+
+static int
+object_acquire(
+	struct dp_config *dp,
+	struct config_gen_ectx *root,
+	struct object_ectx *ctx,
+	struct cp_config_gen_verdict *verdict
+) {
+	struct cp_object *item = ctx->abs_cp_object;
+	int rc = -EINVAL;
+	if (item->dp_object_idx >= dp->object_count) {
+		goto refuse;
+	}
+	struct dp_object *ops = ADDR_OF(&dp->dp_objects) + item->dp_object_idx;
+	if (item->entity.dp_refcnt == 0 && ops->commit_handler != NULL) {
+		rc = ops->commit_handler(dp, item);
+		if (rc != 0) {
+			goto refuse;
+		}
+	}
+	++item->entity.dp_refcnt;
+	if (ops->commit_ectx_handler != NULL) {
+		rc = ops->commit_ectx_handler(ctx, item);
+		if (rc != 0) {
+			object_put(dp, ops, item);
+			goto refuse;
+		}
+	}
+	ctx->previous_committed = root->committed_objects;
+	root->committed_objects = ctx;
+	return 0;
+refuse:
+	cp_config_gen_verdict_name(
+		verdict, CP_CONFIG_GEN_VERDICT_OBJECT, item->type, item->name
+	);
+	return rc;
+}
+
+// The three lists also describe the exact prefix to unwind on refusal.
+void
+config_gen_ectx_release(struct dp_config *dp, struct config_gen_ectx *root) {
+
+	while (root->committed_modules != NULL) {
+		struct module_ectx *ctx = root->committed_modules;
+		root->committed_modules = ctx->previous_committed;
+		struct cp_module *item = ctx->abs_cp_module;
+		struct dp_module *ops =
+			ADDR_OF(&dp->dp_modules) + item->dp_module_idx;
+		if (ops->release_ectx_handler != NULL) {
+			ops->release_ectx_handler(ctx, item);
+		}
+		module_put(dp, ops, item);
+	}
+
+	while (root->committed_devices != NULL) {
+		struct device_ectx *ctx = root->committed_devices;
+		root->committed_devices = ctx->previous_committed;
+		struct cp_device *item = ctx->abs_cp_device;
+		struct dp_device *ops =
+			ADDR_OF(&dp->dp_devices) + item->dp_device_idx;
+		if (ops->release_ectx_handler != NULL) {
+			ops->release_ectx_handler(ctx, item);
+		}
+		device_put(dp, ops, item);
+	}
+
+	while (root->committed_objects != NULL) {
+		struct object_ectx *ctx = root->committed_objects;
+		root->committed_objects = ctx->previous_committed;
+		struct cp_object *item = ctx->abs_cp_object;
+		struct dp_object *ops =
+			ADDR_OF(&dp->dp_objects) + item->dp_object_idx;
+		if (ops->release_ectx_handler != NULL) {
+			ops->release_ectx_handler(ctx, item);
+		}
+		object_put(dp, ops, item);
+	}
 }
 
 // Derives a module context's absolute addresses and fills its private
@@ -94,45 +278,12 @@ module_ectx_resolve_absolutes(
 
 	module_ectx->abs_module_prepared =
 		ADDR_OF(&module_ectx->module_prepared);
-	if (module_ectx->abs_module_prepared == NULL) {
-		return 0;
-	}
-
-	// Filling the private buffer joins the derivations above in the
-	// single-writer pass. The skips are defensive only — the slot index
-	// is validated when the config is built.
-	struct dp_config *dp_config = module_ectx_dp_config(module_ectx);
-	if (dp_config == NULL) {
-		LOG(ERROR,
-		    "module context commit skipped for '%s:%s': no dataplane "
-		    "config",
-		    cp_module->type,
-		    cp_module->name);
-		return 0;
-	}
-	if (cp_module->dp_module_idx >= dp_config->module_count) {
-		LOG(ERROR,
-		    "module context commit skipped for '%s:%s': no dataplane "
-		    "module",
-		    cp_module->type,
-		    cp_module->name);
-		return 0;
-	}
-	struct dp_module *dp_module =
-		ADDR_OF(&dp_config->dp_modules) + cp_module->dp_module_idx;
-	if (dp_module->commit_ectx_handler == NULL) {
-		return 0;
-	}
-	int rc = dp_module->commit_ectx_handler(module_ectx, cp_module);
-	if (rc != 0) {
-		cp_config_gen_verdict_name(
-			verdict,
-			CP_CONFIG_GEN_VERDICT_MODULE,
-			cp_module->type,
-			cp_module->name
-		);
-	}
-	return rc;
+	return module_acquire(
+		module_ectx_dp_config(module_ectx),
+		module_ectx->abs_config_gen_ectx,
+		module_ectx,
+		verdict
+	);
 }
 
 // Derive an object context's absolute addresses and fill its private
@@ -146,6 +297,7 @@ module_ectx_resolve_absolutes(
 // in the verdict.
 static int
 object_ectx_resolve_absolutes(
+	struct dp_config *dp,
 	struct object_ectx *object_ectx,
 	struct config_gen_ectx *config_gen_ectx,
 	struct cp_config_gen_verdict *verdict
@@ -157,47 +309,7 @@ object_ectx_resolve_absolutes(
 
 	object_ectx->abs_object_prepared =
 		ADDR_OF(&object_ectx->object_prepared);
-	if (object_ectx->abs_object_prepared == NULL) {
-		return 0;
-	}
-
-	// Filling the private buffer joins the derivations above in the
-	// single-writer pass. The skips are defensive only — the slot index
-	// is validated when the config is built.
-	struct cp_config_gen *cp_config_gen =
-		ADDR_OF(&config_gen_ectx->cp_config_gen);
-	struct dp_config *dp_config = ADDR_OF(&cp_config_gen->dp_config);
-	if (dp_config == NULL) {
-		LOG(ERROR,
-		    "object context commit skipped for '%s:%s': no dataplane "
-		    "config",
-		    cp_object->type,
-		    cp_object->name);
-		return 0;
-	}
-	if (cp_object->dp_object_idx >= dp_config->object_count) {
-		LOG(ERROR,
-		    "object context commit skipped for '%s:%s': no dataplane "
-		    "object",
-		    cp_object->type,
-		    cp_object->name);
-		return 0;
-	}
-	struct dp_object *dp_object =
-		ADDR_OF(&dp_config->dp_objects) + cp_object->dp_object_idx;
-	if (dp_object->commit_ectx_handler == NULL) {
-		return 0;
-	}
-	int rc = dp_object->commit_ectx_handler(object_ectx, cp_object);
-	if (rc != 0) {
-		cp_config_gen_verdict_name(
-			verdict,
-			CP_CONFIG_GEN_VERDICT_OBJECT,
-			cp_object->type,
-			cp_object->name
-		);
-	}
-	return rc;
+	return object_acquire(dp, config_gen_ectx, object_ectx, verdict);
 }
 
 static int
@@ -410,6 +522,14 @@ config_gen_ectx_prepare(
 	struct config_gen_ectx *config_gen_ectx,
 	struct cp_config_gen_verdict *verdict
 ) {
+	struct cp_config_gen *gen = ADDR_OF(&config_gen_ectx->cp_config_gen);
+	config_gen_ectx->committed_modules = NULL;
+	config_gen_ectx->committed_devices = NULL;
+	config_gen_ectx->committed_objects = NULL;
+	if (gen == NULL || ADDR_OF(&gen->dp_config) == NULL) {
+		return -EINVAL;
+	}
+	struct dp_config *dp = ADDR_OF(&gen->dp_config);
 	struct object_ectx **objects = ADDR_OF(&config_gen_ectx->objects);
 	for (uint64_t idx = 0; idx < config_gen_ectx->object_count; ++idx) {
 		struct object_ectx *object_ectx = ADDR_OF(objects + idx);
@@ -417,7 +537,7 @@ config_gen_ectx_prepare(
 			continue;
 		}
 		int rc = object_ectx_resolve_absolutes(
-			object_ectx, config_gen_ectx, verdict
+			dp, object_ectx, config_gen_ectx, verdict
 		);
 		if (rc != 0) {
 			return rc;
@@ -441,12 +561,30 @@ config_gen_ectx_prepare(
 		struct cp_device *cp_device = ADDR_OF(&device_ectx->cp_device);
 		device_ectx->abs_cp_device = cp_device;
 		device_ectx->abs_config_gen_ectx = config_gen_ectx;
+
+		device_ectx->abs_input_pipelines =
+			ADDR_OF(&device_ectx->input_pipelines);
+		device_ectx->abs_output_pipelines =
+			ADDR_OF(&device_ectx->output_pipelines);
+		int rc = device_acquire(
+			dp, config_gen_ectx, device_ectx, verdict
+		);
+		if (rc != 0) {
+			return rc;
+		}
+	}
+	// A module can target a device later in the table.
+	for (uint64_t idx = 0; idx < config_gen_ectx->device_count; ++idx) {
+		struct device_ectx *device_ectx = config_gen_ectx->devices[idx];
+		if (device_ectx == NULL) {
+			continue;
+		}
+		struct cp_device *cp_device = device_ectx->abs_cp_device;
 		struct counter_storage *counter_storage =
 			ADDR_OF(&device_ectx->counter_storage);
 
 		struct device_entry_ectx *input =
 			ADDR_OF(&device_ectx->input_pipelines);
-		device_ectx->abs_input_pipelines = input;
 		if (input != NULL) {
 			int rc = device_entry_ectx_resolve_absolutes(
 				input,
@@ -462,7 +600,6 @@ config_gen_ectx_prepare(
 
 		struct device_entry_ectx *output =
 			ADDR_OF(&device_ectx->output_pipelines);
-		device_ectx->abs_output_pipelines = output;
 		if (output != NULL) {
 			int rc = device_entry_ectx_resolve_absolutes(
 				output,

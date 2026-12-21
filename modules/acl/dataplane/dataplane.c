@@ -597,7 +597,7 @@ acl_module_commit_ectx(
 	return rc;
 }
 
-static void
+static int
 acl_module_commit(struct dp_config *dp_config, struct cp_module *cp_module) {
 	(void)dp_config;
 
@@ -605,6 +605,7 @@ acl_module_commit(struct dp_config *dp_config, struct cp_module *cp_module) {
 		container_of(cp_module, struct acl_module_config, cp_module);
 
 	acl_config->abs_targets = ADDR_OF(&acl_config->targets);
+	return 0;
 }
 
 struct module *

@@ -227,6 +227,8 @@ enum native_layout_verdict {
 		CP_CONFIG_GEN_VERDICT_MODULE,
 	native_layout_cp_config_gen_verdict_object =
 		CP_CONFIG_GEN_VERDICT_OBJECT,
+	native_layout_cp_config_gen_verdict_device =
+		CP_CONFIG_GEN_VERDICT_DEVICE,
 };
 
 // The counter id of an entry that counts nothing, as a route table stores it

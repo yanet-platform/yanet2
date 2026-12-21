@@ -35,6 +35,9 @@ struct cp_entity {
 	uint64_t vmap_id;
 	// Total virtual memory areas required by multi-extent descriptors.
 	uint64_t vmap_extent_count;
+	// Owned by the instance assigner. Each acquired execution context
+	// holds one reference until rollback, retirement or shutdown.
+	uint64_t dp_refcnt;
 };
 
 // Recover the embedded base of any item an entity registry hands out.

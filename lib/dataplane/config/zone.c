@@ -7,10 +7,6 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "common/container_of.h"
-#include "lib/controlplane/config/cp_device.h"
-#include "lib/controlplane/config/cp_module.h"
-#include "lib/controlplane/config/registry.h"
 #include "lib/controlplane/config/zone.h"
 #include "lib/dataplane/config/gen_resolve.h"
 #include "lib/dataplane/config/vmap.h"
@@ -80,12 +76,15 @@ dp_config_wait_for_worker_ectx(
 //
 // Backs off as the worker wait does, without ever giving up.
 static uint32_t
-dp_config_wait_for_verdict(const struct cp_config_gen_verdict *verdict) {
+dp_config_wait_for_verdict(struct dp_config *dp, struct cp_config_gen *gen) {
 	for (unsigned iters = 0;; ++iters) {
-		uint32_t state =
-			__atomic_load_n(&verdict->state, __ATOMIC_ACQUIRE);
-		if (state != CP_CONFIG_GEN_VERDICT_PENDING) {
-			return state;
+		if (__atomic_load_n(&dp->completed_gen, __ATOMIC_ACQUIRE) ==
+		    gen->gen) {
+			return CP_CONFIG_GEN_VERDICT_ACCEPTED;
+		}
+		if (__atomic_load_n(&gen->verdict.state, __ATOMIC_ACQUIRE) ==
+		    CP_CONFIG_GEN_VERDICT_REFUSED) {
+			return CP_CONFIG_GEN_VERDICT_REFUSED;
 		}
 		if (iters < DP_CONFIG_GEN_ACK_YIELD_ITERS) {
 			sched_yield();
@@ -103,107 +102,27 @@ dp_config_wait_for_verdict(const struct cp_config_gen_verdict *verdict) {
 // outcome and skip — the single-writer guarantee the handlers rely on.
 static pthread_mutex_t commit_lock = PTHREAD_MUTEX_INITIALIZER;
 
-// Runs the module commit handlers of a generation.
-//
-// Modules are visited in registry order; an item whose dataplane
-// slot index falls outside the loaded array is skipped with an error
-// logged. That path is unreachable in practice — the indices are
-// validated when the config is built — so the skip is purely
-// defensive. An item the previous generation carries at the same
-// index was already committed and is skipped.
+// Includes the partially committed worker when a hook refused.
 static void
-dp_config_commit_gen_modules(
-	struct dp_config *dp_config,
-	struct cp_config_gen *config_gen,
-	struct cp_config_gen *prev_gen
+release_workers(
+	struct dp_config *dp, struct cp_config_gen *gen, uint64_t count
 ) {
-	struct cp_module_registry *module_registry =
-		&config_gen->module_registry;
-	struct dp_module *dp_modules = ADDR_OF(&dp_config->dp_modules);
-
-	for (uint64_t idx = 0;
-	     idx < module_registry->entity_registry.registry.capacity;
-	     ++idx) {
-		struct registry_item *item = registry_get(
-			&module_registry->entity_registry.registry, idx
-		);
-		if (item == NULL) {
-			continue;
-		}
-		if (prev_gen != NULL &&
-		    idx < prev_gen->module_registry.entity_registry.registry
-				    .capacity &&
-		    registry_get(
-			    &prev_gen->module_registry.entity_registry.registry,
-			    idx
-		    ) == item) {
-			continue;
-		}
-		struct cp_module *cp_module =
-			container_of(item, struct cp_module, entity);
-		if (cp_module->dp_module_idx >= dp_config->module_count) {
-			LOG(ERROR,
-			    "commit skipped for module '%s:%s': no dataplane "
-			    "module",
-			    cp_module->type,
-			    cp_module->name);
-			continue;
-		}
-		struct dp_module *dp_module =
-			dp_modules + cp_module->dp_module_idx;
-		if (dp_module->commit_handler != NULL) {
-			dp_module->commit_handler(dp_config, cp_module);
+	while (count != 0) {
+		struct config_gen_ectx *root =
+			cp_config_gen_worker_ectx(gen, --count);
+		if (root != NULL) {
+			config_gen_ectx_release(dp, root);
 		}
 	}
 }
 
-// Runs the device commit handlers of a generation, after every module
-// handler; devices are visited in registry order, with the same
-// defensive skip of an out-of-range slot index and the same skip of an
-// already committed item as the module pass.
-static void
-dp_config_commit_gen_devices(
-	struct dp_config *dp_config,
-	struct cp_config_gen *config_gen,
-	struct cp_config_gen *prev_gen
-) {
-	struct cp_device_registry *device_registry =
-		&config_gen->device_registry;
-	struct dp_device *dp_devices = ADDR_OF(&dp_config->dp_devices);
-
-	for (uint64_t idx = 0;
-	     idx < device_registry->entity_registry.registry.capacity;
-	     ++idx) {
-		struct registry_item *item = registry_get(
-			&device_registry->entity_registry.registry, idx
-		);
-		if (item == NULL) {
-			continue;
-		}
-		if (prev_gen != NULL &&
-		    idx < prev_gen->device_registry.entity_registry.registry
-				    .capacity &&
-		    registry_get(
-			    &prev_gen->device_registry.entity_registry.registry,
-			    idx
-		    ) == item) {
-			continue;
-		}
-		struct cp_device *cp_device =
-			container_of(item, struct cp_device, entity);
-		if (cp_device->dp_device_idx >= dp_config->device_count) {
-			LOG(ERROR,
-			    "commit skipped for device '%s:%s': no dataplane "
-			    "device",
-			    cp_device->type,
-			    cp_device->name);
-			continue;
-		}
-		struct dp_device *dp_device =
-			dp_devices + cp_device->dp_device_idx;
-		if (dp_device->commit_handler != NULL) {
-			dp_device->commit_handler(dp_config, cp_device);
-		}
+void
+dp_config_release_active(struct dp_config *dp) {
+	struct cp_config_gen *active = ADDR_OF(&dp->committed_gen);
+	if (active != NULL) {
+		release_workers(dp, active, dp->worker_count);
+		SET_OFFSET_OF(&dp->committed_gen, NULL);
+		dp->committed_gen_seq = 0;
 	}
 }
 
@@ -223,6 +142,7 @@ dp_config_prepare_workers(
 		int rc = config_gen_ectx_prepare(ectx, &config_gen->verdict);
 		if (rc != 0) {
 			config_gen->verdict.worker = (int64_t)idx;
+			release_workers(dp_config, config_gen, idx + 1);
 			return rc;
 		}
 	}
@@ -246,10 +166,6 @@ dp_config_prepare_gen(
 		return 0;
 	}
 
-	// The previous generation is released only after every worker
-	// acknowledged this one, which happens after this pass.
-	struct cp_config_gen *prev_gen = ADDR_OF(&dp_config->committed_gen);
-
 	// The state stays as the publisher set it: only the answer to a
 	// proposal stores it.
 	struct cp_config_gen_verdict *verdict = &config_gen->verdict;
@@ -261,8 +177,6 @@ dp_config_prepare_gen(
 
 	int rc = dp_vmap_sync_gen(dp_config, config_gen, verdict);
 	if (rc == 0) {
-		dp_config_commit_gen_modules(dp_config, config_gen, prev_gen);
-		dp_config_commit_gen_devices(dp_config, config_gen, prev_gen);
 		rc = dp_config_prepare_workers(dp_config, config_gen);
 		if (rc != 0) {
 			dp_vmap_refuse_gen(dp_config);
@@ -284,22 +198,44 @@ dp_config_prepare_gen(
 	return 0;
 }
 
-// Prepares a proposed generation and answers the proposal.
-//
-// The state goes last, with release ordering: once the publisher reads
-// it, the dataplane keeps nothing of a refused generation.
+static void
+dp_config_switch_worker_ectxs(struct dp_config *, struct cp_config_gen *);
+
+// Only preparation can refuse. Once workers see the new contexts, the
+// publisher must keep both generations alive through the last release.
 static int
-dp_config_answer(
-	struct dp_config *dp_config, struct cp_config_gen *config_gen
-) {
-	int rc = dp_config_prepare_gen(dp_config, config_gen);
+dp_config_answer(struct dp_config *dp, struct cp_config_gen *gen) {
+	struct cp_config_gen *previous = ADDR_OF(&dp->committed_gen);
+	int rc = dp_config_prepare_gen(dp, gen);
+	if (rc != 0) {
+		__atomic_store_n(
+			&gen->verdict.state,
+			CP_CONFIG_GEN_VERDICT_REFUSED,
+			__ATOMIC_RELEASE
+		);
+		return rc;
+	}
+	struct cp_config *cp = ADDR_OF(&dp->cp_config);
+	if (cp != NULL) {
+		cp_config_publish_gen(cp, gen);
+	}
+	dp_config_switch_worker_ectxs(dp, gen);
+	if (!dp->external_worker_rounds) {
+		dp_config_wait_for_gen(dp, gen);
+	}
+	if (previous != NULL && previous != gen) {
+		release_workers(dp, previous, dp->worker_count);
+	}
+	dp_vmap_reap(dp);
+	// The synchronous harness observes the verdict on return. Production
+	// publishers wait for the instance acknowledgement on success.
 	__atomic_store_n(
-		&config_gen->verdict.state,
-		rc == 0 ? CP_CONFIG_GEN_VERDICT_ACCEPTED
-			: CP_CONFIG_GEN_VERDICT_REFUSED,
+		&gen->verdict.state,
+		CP_CONFIG_GEN_VERDICT_ACCEPTED,
 		__ATOMIC_RELEASE
 	);
-	return rc;
+	__atomic_store_n(&dp->completed_gen, gen->gen, __ATOMIC_RELEASE);
+	return 0;
 }
 
 int
@@ -318,7 +254,7 @@ dp_config_propose_gen(
 	// generation to the assigner's exchange.
 	struct cp_config *cp_config = ADDR_OF(&dp_config->cp_config);
 	ATOMIC_SET_OFFSET_OF(&cp_config->proposal, config_gen);
-	if (dp_config_wait_for_verdict(verdict) ==
+	if (dp_config_wait_for_verdict(dp_config, config_gen) ==
 	    CP_CONFIG_GEN_VERDICT_ACCEPTED) {
 		return 0;
 	}
@@ -380,10 +316,6 @@ dp_config_deliver_gen(
 	pthread_mutex_t *round_lock = dp_config_external_round_lock(dp_config);
 	pthread_mutex_lock(round_lock);
 	int rc = dp_config_answer(dp_config, config_gen);
-	if (rc == 0) {
-		dp_config_switch_worker_ectxs(dp_config, config_gen);
-	}
-	dp_vmap_reap(dp_config);
 	pthread_mutex_unlock(round_lock);
 	return rc;
 }
@@ -403,6 +335,8 @@ dp_config_assign_worker_ectxs(
 			verdict->kind == CP_CONFIG_GEN_VERDICT_MODULE ? "module"
 			: verdict->kind == CP_CONFIG_GEN_VERDICT_OBJECT
 				? "object"
+			: verdict->kind == CP_CONFIG_GEN_VERDICT_DEVICE
+				? "device"
 				: "generation";
 		LOG(ERROR,
 		    "generation %" PRIu64
@@ -439,7 +373,11 @@ dp_config_wait_for_gen(
 		pthread_mutex_t *round_lock =
 			dp_config_external_round_lock(dp_config);
 		pthread_mutex_lock(round_lock);
-		dp_config_assign_worker_ectxs(dp_config, config_gen);
+		// A pinned reassign request may have lost the round lock to
+		// a newer submission. Never reactivate its retired contexts.
+		if (dp_config->committed_gen_seq <= config_gen->gen + 1) {
+			dp_config_assign_worker_ectxs(dp_config, config_gen);
+		}
 		dp_vmap_reap(dp_config);
 		pthread_mutex_unlock(round_lock);
 		return;

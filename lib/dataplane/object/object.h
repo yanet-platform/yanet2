@@ -19,26 +19,28 @@
 struct object_ectx;
 struct cp_object;
 
-// Execution-context commit handler: a per-worker derivation hook, run
-// once per object execution context of a generation, and its refusal.
+struct dp_config;
+
+// The first context acquires the item. The last releases it after its
+// context cleanup, including during refusal and shutdown.
 //
-// Runs inside the dataplane address space when the dataplane prepares the
-// generation, before the module contexts linking the object and before
-// any worker switches to it. Returns zero, or a negative errno that
-// refuses the whole generation, as a module's hook does. Writes only the
-// object's own private per-context buffer reached through the execution
-// context. The shared object config and the context's authoritative
-// fields are read-only here, and the context names its owning worker,
-// so worker-indexed state is selected through it. Values that vary per
-// worker belong in this hook, invariant ones in a commit handler on the
-// linked module configs.
-typedef int (*object_commit_ectx_handler)(
-	struct object_ectx *object_ectx, struct cp_object *cp_object
-);
+// A commit returns zero or a negative errno and cleans up its own failure.
+// Item state must be independent of the generation and worker. Hooks run
+// on the dataplane side and must never acquire the configuration lock.
+typedef int (*object_commit_handler)(struct dp_config *, struct cp_object *);
+typedef void (*object_release_handler)(struct dp_config *, struct cp_object *);
+
+// Each successful context commit is paired with cleanup before the item
+// reference is dropped. A failing hook cleans up its own partial work.
+typedef int (*object_commit_ectx_handler)(struct object_ectx *, struct cp_object *);
+typedef void (*object_release_ectx_handler)(struct object_ectx *, struct cp_object *);
 
 struct object {
 	char name[OBJECT_TYPE_LEN];
+	object_commit_handler commit_handler;
+	object_release_handler release_handler;
 	object_commit_ectx_handler commit_ectx_handler;
+	object_release_ectx_handler release_ectx_handler;
 	// Size of the object's private per-context buffer, zero when the
 	// object needs none. The control plane allocates a zeroed buffer
 	// of this size for every object execution context it builds.

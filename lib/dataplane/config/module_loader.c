@@ -74,6 +74,8 @@ dp_load_module(
 	strtcpy(dp_module->name, module->name, sizeof(dp_module->name));
 	dp_module->handler = module->handler;
 	dp_module->commit_handler = module->commit_handler;
+	dp_module->release_handler = module->release_handler;
+	dp_module->release_ectx_handler = module->release_ectx_handler;
 	dp_module->commit_ectx_handler = module->commit_ectx_handler;
 	dp_module->prepared_size = module->prepared_size;
 
@@ -119,6 +121,9 @@ dp_load_device(struct dp_config *dp_config, void *bin_hndl, const char *name) {
 	dp_device->input_handler = device->input_handler;
 	dp_device->output_handler = device->output_handler;
 	dp_device->commit_handler = device->commit_handler;
+	dp_device->release_handler = device->release_handler;
+	dp_device->commit_ectx_handler = device->commit_ectx_handler;
+	dp_device->release_ectx_handler = device->release_ectx_handler;
 
 	SET_OFFSET_OF(&dp_config->dp_devices, dp_devices);
 

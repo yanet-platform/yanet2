@@ -36,19 +36,21 @@ struct config_gen_ectx;
 enum cp_config_gen_verdict_state {
 	// The publisher has not proposed the generation.
 	CP_CONFIG_GEN_VERDICT_NONE = 0,
-	// Proposed and not prepared yet.
+	// Submitted and awaiting completion.
 	CP_CONFIG_GEN_VERDICT_PENDING = 1,
-	// Prepared for every worker, ready to publish.
+	// Published, with the old contexts released.
 	CP_CONFIG_GEN_VERDICT_ACCEPTED = 2,
 	// Refused, with nothing of it left in the dataplane.
 	CP_CONFIG_GEN_VERDICT_REFUSED = 3,
 };
 
-// What a refusal names: the whole generation, a module or an object.
+// What a refusal names: the whole generation or an individual configuration
+// item.
 enum cp_config_gen_verdict_kind {
 	CP_CONFIG_GEN_VERDICT_GENERATION = 0,
 	CP_CONFIG_GEN_VERDICT_MODULE = 1,
 	CP_CONFIG_GEN_VERDICT_OBJECT = 2,
+	CP_CONFIG_GEN_VERDICT_DEVICE = 3,
 };
 
 // The dataplane's verdict on a proposed generation.
@@ -72,11 +74,13 @@ struct cp_config_gen_verdict {
 
 _Static_assert(
 	CP_MODULE_TYPE_LEN == CP_OBJECT_TYPE_LEN &&
-		CP_MODULE_NAME_LEN == CP_OBJECT_NAME_LEN,
-	"a verdict names modules and objects in the same fields"
+		CP_MODULE_NAME_LEN == CP_OBJECT_NAME_LEN &&
+		CP_MODULE_TYPE_LEN == CP_DEVICE_TYPE_LEN &&
+		CP_MODULE_NAME_LEN == CP_DEVICE_NAME_LEN,
+	"all item kinds must fit the verdict"
 );
 
-// Names the module or object a refusal comes from.
+// Names the configuration item responsible for a refusal.
 static inline void
 cp_config_gen_verdict_name(
 	struct cp_config_gen_verdict *verdict,
@@ -420,7 +424,8 @@ cp_config_current_gen(struct cp_config *cp_config) {
 
 // Make a freshly built generation the published one.
 //
-// The caller must hold the config lock; the swap itself runs under the
+// The publisher holds the config lock throughout delivery. The dataplane
+// swaps the pointer under the
 // publication lock so it cannot interleave with a reader naming the old
 // generation, and the release store pairs with the acquire loads so the
 // generation's contents are fully written before any reader can see it.

@@ -20,11 +20,7 @@
 
 // One held filter.
 struct pdump_filter_slot {
-	// The instance whose commit compiled the filter and, as that instance
-	// counts them, the generation it had committed last when it did:
-	// every slot compiled by one commit pass shares it.
 	struct dp_config *dp_config;
-	uint64_t committed_gen_seq;
 	// The config the code belongs to; execution contexts name it to find
 	// the code.
 	const struct pdump_module_config *config;
@@ -57,26 +53,6 @@ slot_holds_filter(
 		      (size_t)config->filter_ins_count * sizeof(*ins)) == 0;
 }
 
-// Whether the generation the instance's workers run still carries the
-// module.
-static bool
-workers_still_run_config(
-	const struct dp_config *dp_config, const struct cp_module *module
-) {
-	struct cp_config_gen *committed = ADDR_OF(&dp_config->committed_gen);
-	if (committed == NULL) {
-		return false;
-	}
-	size_t size = cp_module_registry_size(&committed->module_registry);
-	for (size_t idx = 0; idx < size; ++idx) {
-		if (cp_module_registry_get(&committed->module_registry, idx) ==
-		    module) {
-			return true;
-		}
-	}
-	return false;
-}
-
 // The slot holding the code compiled for the config's address, or NULL.
 static struct pdump_filter_slot *
 slot_of(const struct pdump_module_config *config) {
@@ -105,32 +81,16 @@ release_slot(struct pdump_filter_slot *slot) {
 	slot->program = NULL;
 }
 
-// Release the code no worker of the instance can run anymore.
-//
-// A worker runs only contexts of the generation its instance committed
-// last, so the code of a config is unreferenced once that generation and
-// the pass being committed both lack the config; a pass keeps its own
-// work, as the new configs of one generation are committed one after
-// another. Only the slots of the committing instance are examined, and
-// only through it: another instance releases its own at its next commit,
-// and the instance of a test harness already freed is never read again.
-static void
-release_unused_slots(const struct dp_config *dp_config) {
-	for (uint64_t idx = 0; idx < PDUMP_FILTER_CODE_MAX; ++idx) {
-		struct pdump_filter_slot *slot = &slots[idx];
-		if (slot->program == NULL || slot->dp_config != dp_config) {
-			continue;
-		}
-		if (slot->committed_gen_seq == dp_config->committed_gen_seq) {
-			continue;
-		}
-		if (workers_still_run_config(
-			    dp_config, &slot->config->cp_module
-		    )) {
-			continue;
-		}
+void
+pdump_filter_code_release(
+	struct dp_config *dp, const struct pdump_module_config *config
+) {
+	pthread_mutex_lock(&slot_lock);
+	struct pdump_filter_slot *slot = slot_of(config);
+	if (slot != NULL && slot->dp_config == dp) {
 		release_slot(slot);
 	}
+	pthread_mutex_unlock(&slot_lock);
 }
 
 #ifdef RTE_ARCH_X86_64
@@ -182,8 +142,6 @@ load_program(const struct pdump_module_config *config) {
 
 static void
 compile_held(struct dp_config *dp_config, struct pdump_module_config *config) {
-	release_unused_slots(dp_config);
-
 	// The address may still name an earlier config: one with the same
 	// filter is already compiled, one with another is replaced. No worker
 	// runs the earlier one: the control plane recycles a config's memory
@@ -221,7 +179,6 @@ compile_held(struct dp_config *dp_config, struct pdump_module_config *config) {
 	release_slot(slot);
 	*slot = (struct pdump_filter_slot){
 		.dp_config = dp_config,
-		.committed_gen_seq = dp_config->committed_gen_seq,
 		.config = config,
 		.program = program,
 	};

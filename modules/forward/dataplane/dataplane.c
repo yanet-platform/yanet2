@@ -336,14 +336,6 @@ forward_module_commit_ectx(
 	return 0;
 }
 
-static void
-forward_module_commit(
-	struct dp_config *dp_config, struct cp_module *cp_module
-) {
-	(void)dp_config;
-	(void)cp_module;
-}
-
 struct module *
 new_module_forward() {
 	struct forward_module *module =
@@ -365,7 +357,6 @@ new_module_forward() {
 		"forward"
 	);
 	module->module.handler = forward_handle_packets;
-	module->module.commit_handler = forward_module_commit;
 	module->module.commit_ectx_handler = forward_module_commit_ectx;
 	module->module.prepared_size = sizeof(struct forward_prepared);
 

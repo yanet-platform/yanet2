@@ -425,8 +425,8 @@ pdump_test_fixture_build(
 		"failed to lay out counters"
 	);
 
-	// Publish the config: the generation's commit compiles its filter to
-	// native code, as every dataplane does for a config it delivers.
+	// This fixture prepares a standalone context outside the device tree.
+	// Publishing its unused configuration alone acquires no filter.
 	struct cp_module *cp_module = &fx->config->cp_module;
 	TEST_ASSERT_SUCCESS(
 		agent_update_modules(fx->agent, 1, &cp_module, &err),
@@ -434,6 +434,7 @@ pdump_test_fixture_build(
 		err ? yanet_error_message(err) : "?"
 	);
 	fx->published = true;
+	pdump_test_fixture_module_commit(fx);
 
 	fx->module_ectx.abs_counter_storage = counter_storage_spawn(
 		&fx->agent->memory_context,
@@ -496,6 +497,9 @@ pdump_test_fixture_retire(struct pdump_test_fixture *fx) {
 		return;
 	}
 	fx->published = false;
+	fx->module->release_handler(
+		pdump_test_fixture_dp_config(fx), &fx->config->cp_module
+	);
 	yanet_error *err = NULL;
 	int rc = agent_delete_module(
 		fx->agent, "pdump", fx->config->cp_module.name, &err
@@ -509,23 +513,6 @@ pdump_test_fixture_retire(struct pdump_test_fixture *fx) {
 	yanet_error_free(err);
 }
 
-// Release the native code the dataplane holds for the fixture's instance.
-//
-// The retirement of the config just published a generation, a later pass
-// than any that compiled what the instance holds, and the commit of a
-// config without a filter sweeps the code of every config no generation
-// carries: the configs of fixtures still built keep theirs.
-static void
-release_native_code(const struct pdump_test_fixture *fx) {
-	struct pdump_module_config config = {0};
-	strtcpy(config.cp_module.type, "pdump", sizeof(config.cp_module.type));
-	strtcpy(config.cp_module.name, "release", sizeof(config.cp_module.name)
-	);
-	fx->module->commit_handler(
-		pdump_test_fixture_dp_config(fx), &config.cp_module
-	);
-}
-
 void
 pdump_test_fixture_destroy(struct pdump_test_fixture *fx) {
 	free(fx->prepared);
@@ -533,12 +520,8 @@ pdump_test_fixture_destroy(struct pdump_test_fixture *fx) {
 		counter_storage_free(fx->module_ectx.abs_counter_storage);
 	}
 	if (fx->config != NULL) {
-		bool published = fx->published;
 		pdump_test_fixture_retire(fx);
 		config_free(fx->config);
-		if (published) {
-			release_native_code(fx);
-		}
 	}
 	if (fx->ring_object != NULL) {
 		pdump_test_ring_free(fx);

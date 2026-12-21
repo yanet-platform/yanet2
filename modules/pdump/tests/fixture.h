@@ -108,10 +108,8 @@ pdump_test_gen_worker_ectx(struct pdump_test_gen *gen, uint64_t worker_idx);
 // config published through a generation, and a hand-linked module context
 // resolving to the two.
 //
-// The generation is real, so the filter's native code comes and goes the
-// way it does in the dataplane. The execution context stands in for what a
-// pipeline's build wires up for a published generation, since no pipeline
-// places the module.
+// The fixture commits the filter explicitly because its standalone
+// execution context belongs to no pipeline.
 struct pdump_test_fixture {
 	struct agent *agent;
 	struct cp_object *ring_object;
@@ -171,8 +169,7 @@ pdump_test_fixture_build(
 int
 pdump_test_fixture_commit(struct pdump_test_fixture *fx);
 
-// Run the module's commit handler for the fixture's config again, as a
-// generation does when the config moves to another registry slot.
+// Compile the filter for the standalone context.
 void
 pdump_test_fixture_module_commit(struct pdump_test_fixture *fx);
 
@@ -183,10 +180,8 @@ pdump_test_fixture_dp_config(const struct pdump_test_fixture *fx);
 // Publish a generation without the fixture's config, as removing the
 // capture does.
 //
-// The config's memory and its context stay. The native code of its filter
-// stays too, until a later commit of another pdump config of this dataplane
-// finds the config in no generation: the context must not run before
-// pdump_test_fixture_commit linked the filter again. Idempotent.
+// Release the native filter while keeping the configuration and context
+// storage. Refresh the context before running it again.
 void
 pdump_test_fixture_retire(struct pdump_test_fixture *fx);
 

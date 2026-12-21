@@ -20,6 +20,7 @@ cp_entity_init(struct cp_entity *self, struct agent *agent, const char *name) {
 	);
 
 	SET_OFFSET_OF(&self->vmaps, NULL);
+	self->dp_refcnt = 0;
 	self->vmap_id = 0;
 	self->vmap_extent_count = 0;
 }
@@ -27,6 +28,7 @@ cp_entity_init(struct cp_entity *self, struct agent *agent, const char *name) {
 void
 cp_entity_fini(struct cp_entity *self) {
 	SET_OFFSET_OF(&self->vmaps, NULL);
+	self->dp_refcnt = 0;
 	self->vmap_id = 0;
 	self->vmap_extent_count = 0;
 

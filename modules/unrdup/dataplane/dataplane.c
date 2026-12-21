@@ -1340,12 +1340,6 @@ unrdup_module_commit_ectx(
 	return 0;
 }
 
-static void
-unrdup_module_commit(struct dp_config *dp_config, struct cp_module *cp_module) {
-	(void)dp_config;
-	(void)cp_module;
-}
-
 struct module *
 new_module_unrdup() {
 	struct unrdup_module *module =
@@ -1364,7 +1358,6 @@ new_module_unrdup() {
 		module->module.name, sizeof(module->module.name), "%s", "unrdup"
 	);
 	module->module.handler = unrdup_handle_packets;
-	module->module.commit_handler = unrdup_module_commit;
 	module->module.commit_ectx_handler = unrdup_module_commit_ectx;
 	module->module.prepared_size = sizeof(struct unrdup_prepared);
 

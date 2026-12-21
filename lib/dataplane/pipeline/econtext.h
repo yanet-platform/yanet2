@@ -141,6 +141,7 @@ struct module_ectx {
 	struct module_device_target *device_targets;
 	struct module_object_link_ectx *object_links;
 	void *module_prepared;
+	struct module_ectx *previous_committed;
 };
 
 // Per-worker, per-link state for a module's link to a cp_object.
@@ -564,6 +565,7 @@ struct device_ectx {
 	struct device_entry_ectx *input_pipelines;
 	struct device_entry_ectx *output_pipelines;
 	struct config_gen_ectx *config_gen_ectx;
+	struct device_ectx *previous_committed;
 };
 
 // One counter of a device entry, by its place in the row the six stand
@@ -670,6 +672,7 @@ struct object_ectx {
 	// selects its slot through it; objects have no generation back
 	// reference to recover the index from, unlike module contexts.
 	uint64_t worker_idx;
+	struct object_ectx *previous_committed;
 };
 
 struct config_gen_ectx {
@@ -792,6 +795,10 @@ struct config_gen_ectx {
 	// before the context is released to workers; it is zero until
 	// then.
 	struct packet_list *abs_tx_buckets;
+	// Only successful acquisitions join these reverse-order release lists.
+	struct module_ectx *committed_modules;
+	struct device_ectx *committed_devices;
+	struct object_ectx *committed_objects;
 	// The generation's devices, as absolute addresses for the packet
 	// hot path.
 	//
