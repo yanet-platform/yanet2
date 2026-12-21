@@ -6,8 +6,8 @@
  * where values marked with the special flag.
  *
  * The control plane builds every tree in shared memory as one array of
- * pages, and the dataplane only reads it, from the first page that its
- * commit resolves.
+ * pages, and the dataplane only reads it, from the base of the pages that
+ * its commit resolves.
  */
 
 #include <stddef.h>
@@ -29,7 +29,7 @@
  *
  * A slot with the flag holds a value shifted past it. One without holds the
  * index of its child page shifted past it, counted from the first page of
- * the tree, its root.
+ * the slice, whichever root leads to it.
  */
 struct lpm_page {
 	uint32_t values[256];
@@ -37,7 +37,7 @@ struct lpm_page {
 
 /*
  * A tree: its pages in one virtual slice of its owning entity, page 0 the
- * root.
+ * root. Further roots may start trees of their own in the same pages.
  *
  * The pages link by index alone, so a slice of several extents reads at
  * the base its mapping resolves to. A zeroed tree holds no page.
@@ -48,15 +48,22 @@ struct lpm {
 };
 
 /*
- * Resolves the value of a key from the root page of its tree.
+ * Resolves the value of a key in the tree of a root page.
  *
- * Each hop is one load from the root: a child's slot keeps its index
- * shifted past the flag, so half a page times the slot is the child's
- * offset.
+ * The pages may hold a forest: further trees in the same slice, each from
+ * a root page of its own, which the control plane names by its index. A
+ * child's slot keeps its index from the base shifted past the flag,
+ * whichever root the walk starts from, so each hop is one load from the
+ * base: half a page times the slot is the child's offset.
  */
 static inline uint32_t
-lpm_lookup(const struct lpm_page *root, uint8_t key_size, const uint8_t *key) {
-	const struct lpm_page *page = root;
+lpm_lookup_from(
+	const struct lpm_page *base,
+	uint32_t root,
+	uint8_t key_size,
+	const uint8_t *key
+) {
+	const struct lpm_page *page = base + root;
 	uint32_t slot = 0;
 
 	for (uint8_t hop = 0; hop < key_size; ++hop) {
@@ -64,19 +71,25 @@ lpm_lookup(const struct lpm_page *root, uint8_t key_size, const uint8_t *key) {
 		if (slot & LPM_VALUE_FLAG) {
 			break;
 		}
-		page = (const struct lpm_page *)((uintptr_t)root +
+		page = (const struct lpm_page *)((uintptr_t)base +
 						 slot * (sizeof(*page) / 2));
 	}
 
 	return LPM_VALUE_GET(slot);
 }
 
+// Resolves the value of a key in the tree of the first page.
 static inline uint32_t
-lpm8_lookup(const struct lpm_page *root, const uint8_t *key) {
-	return lpm_lookup(root, 8, key);
+lpm_lookup(const struct lpm_page *base, uint8_t key_size, const uint8_t *key) {
+	return lpm_lookup_from(base, 0, key_size, key);
 }
 
 static inline uint32_t
-lpm4_lookup(const struct lpm_page *root, const uint8_t *key) {
-	return lpm_lookup(root, 4, key);
+lpm8_lookup(const struct lpm_page *base, const uint8_t *key) {
+	return lpm_lookup(base, 8, key);
+}
+
+static inline uint32_t
+lpm4_lookup(const struct lpm_page *base, const uint8_t *key) {
+	return lpm_lookup(base, 4, key);
 }

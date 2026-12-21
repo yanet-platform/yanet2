@@ -22,29 +22,31 @@
 #include <errno.h>
 
 /*
- * Resolves the root page of a tree its entity owns.
+ * Resolves the first page of a tree its entity owns: the root of its first
+ * tree and the base every lookup counts child pages from, a further root's
+ * included.
  *
- * A zeroed tree resolves to no root, which a reader must not walk. Returns
+ * A zeroed tree resolves to no base, which a reader must not walk. Returns
  * zero, or the negative errno that refuses the generation: the resolve's,
- * or -EINVAL with no root when the tree's pages overrun the view.
+ * or -EINVAL with no base when the tree's pages overrun the view.
  */
 static inline int
 lpm_resolve(
 	const struct cp_entity *entity,
 	const struct lpm *lpm,
-	const struct lpm_page **root
+	const struct lpm_page **base
 ) {
 	struct agent *agent = ADDR_OF(&entity->agent);
-	void *base = NULL;
+	void *view = NULL;
 	uint64_t bytes = 0;
 	int rc = dp_vmap_resolve(
-		ADDR_OF(&agent->dp_config), &lpm->pages, &base, &bytes
+		ADDR_OF(&agent->dp_config), &lpm->pages, &view, &bytes
 	);
 	if (rc == 0 && lpm->pages.elem_len > bytes / sizeof(struct lpm_page)) {
 		rc = -EINVAL;
-		base = NULL;
+		view = NULL;
 	}
-	*root = (const struct lpm_page *)base;
+	*base = (const struct lpm_page *)view;
 	return rc;
 }
 
