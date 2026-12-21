@@ -123,6 +123,50 @@ func Test_Insert_RefusesKeySizes(t *testing.T) {
 	}
 }
 
+// Test_InsertInto_RefusesKeysOfAnotherSize verifies that keys of another
+// size than the first insert's are refused before any tree of the builder
+// is touched.
+//
+// A shorter key sharing its first byte with a longer one would reach the
+// child page the longer key split, past its own last byte.
+func Test_InsertInto_RefusesKeysOfAnotherSize(t *testing.T) {
+	first := keyRange{From: []byte{10, 0}, To: []byte{10, 127}, Value: 1}
+	want := walk(buildTree(t, []keyRange{first}), 2)
+	cases := []struct {
+		name string
+		// further adds a root for the refused insert.
+		further bool
+		from    []byte
+		to      []byte
+	}{
+		{name: "shorter key sharing the first byte", from: []byte{10}, to: []byte{10}},
+		{name: "longer key", from: []byte{10, 0, 0}, to: []byte{10, 255, 255}},
+		{name: "key of another size in a further tree", further: true, from: []byte{10}, to: []byte{11}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			builder := newBuilder(t, []keyRange{first})
+			root := uint32(0)
+			if tc.further {
+				var err error
+				root, err = builder.NewRoot()
+				require.NoError(t, err)
+			}
+
+			err := builder.InsertInto(root, tc.from, tc.to, 2)
+			require.ErrorContains(t, err, fmt.Sprintf("are 2 bytes, not %d", len(tc.from)))
+
+			memory := newTreeMemory()
+			require.NoError(t, builder.Build(&memory.Tree, &memory.Entity, "tree"))
+			require.Equal(t, want, walk(&memory.Tree, 2))
+			if tc.further {
+				require.Equal(t, lpm.InvalidValue, lookupFrom(&memory.Tree, root, []byte{10, 0}), "the further tree's first key")
+				require.Equal(t, lpm.InvalidValue, lookupFrom(&memory.Tree, root, []byte{11, 255}), "the further tree's last key")
+			}
+		})
+	}
+}
+
 // Test_Insert_RefusesValues verifies that a value a slot cannot keep, the
 // invalid value and above, is refused by name before the tree is touched.
 func Test_Insert_RefusesValues(t *testing.T) {

@@ -71,6 +71,9 @@ type Builder struct {
 	// roots holds the index of every root page in ascending order, page 0
 	// first.
 	roots []uint32
+	// keySize is the size of every key of the builder's trees, which its
+	// first insert fixes, or 0 before it.
+	keySize int
 }
 
 // NewBuilder returns the builder of an empty tree: a root page whose
@@ -195,11 +198,12 @@ func (m *Builder) insertPage(insert *insertRange, current *layout.LpmPage, hop i
 // Insert maps the big-endian keys from the start through the end, both
 // included, to the value, in the tree of root page 0.
 //
-// Both keys are as long as every key of the tree; keys of no or differing
-// sizes, or longer than 16 bytes, and a value above 0x7ffffffe are refused
-// before the tree is touched. A start past the end maps nothing. A later
-// insert overwrites the keys it covers. A tree that indexes no more pages
-// fails with part of the range mapped.
+// Both keys are as long as every key of the tree, which the first insert
+// fixes. Keys of no or differing sizes, longer than 16 bytes or of another
+// size than the tree's, and a value above 0x7ffffffe, are refused before the
+// tree is touched. A start past the end maps nothing. A later insert
+// overwrites the keys it covers. A tree that indexes no more pages fails
+// with part of the range mapped.
 func (m *Builder) Insert(from, to []byte, value uint32) error {
 	return m.InsertInto(0, from, to, value)
 }
@@ -208,12 +212,15 @@ func (m *Builder) Insert(from, to []byte, value uint32) error {
 // NewBuilder or NewRoot returned.
 //
 // Every tree of a forest takes keys of one size, as its reader looks
-// each one up with keys of the slice's size. A root no builder returned
-// is refused before the tree is touched, as are the keys and values
-// Insert refuses.
+// each one up with keys of the slice's size, so the first insert into any
+// of them fixes the size for all. A root no builder returned is refused
+// before the tree is touched, as are the keys and values Insert refuses.
 func (m *Builder) InsertInto(root uint32, from, to []byte, value uint32) error {
 	if len(from) == 0 || len(from) > maxKeySize || len(from) != len(to) {
 		return fmt.Errorf("prefix tree keys must be of one size from 1 to %d bytes", maxKeySize)
+	}
+	if m.keySize != 0 && len(from) != m.keySize {
+		return fmt.Errorf("prefix tree keys are %d bytes, not %d", m.keySize, len(from))
 	}
 	if value > maxValue {
 		return fmt.Errorf("prefix tree value %#x is above %#x", value, maxValue)
@@ -221,6 +228,7 @@ func (m *Builder) InsertInto(root uint32, from, to []byte, value uint32) error {
 	if _, ok := slices.BinarySearch(m.roots, root); !ok {
 		return fmt.Errorf("prefix tree page %d is not a root", root)
 	}
+	m.keySize = len(from)
 	if bytes.Compare(from, to) > 0 {
 		return nil
 	}
