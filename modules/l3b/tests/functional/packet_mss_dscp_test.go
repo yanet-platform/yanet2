@@ -40,7 +40,7 @@ func newMSSDSCHarness(t *testing.T, outer4 bool, limit uint16, dscpConfig dscpsh
 
 	clamp, err := moduleshm.NewSetMSS(agent.Native, "clamp", limit)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = moduleshm.FreeSetMSS(clamp) })
+	t.Cleanup(func() { _ = moduleshm.FreeSetMSS(agent.Native.Instance, clamp) })
 
 	l3bModule, err := newTestModule(agent, "test")
 	require.NoError(t, err)

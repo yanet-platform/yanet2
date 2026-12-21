@@ -99,12 +99,6 @@ func checkPublishedSelector(t *testing.T, checkWLC, checkSwitch bool) {
 		}
 	}
 	delivery := cpconfig.WithDelivery(dataplane.BeforeSwitch(func(*layout.DpConfig, *layout.CpConfigGen) { capture() }))
-	factory := func(owner *agent.Agent, options ...cpconfig.UpdateOption) l3b.BackendV2 {
-		var err error
-		publisher, err = l3b.NewHealthPublisher(owner, config.Health, options...)
-		require.NoError(t, err)
-		return publisher
-	}
 	var refuse atomic.Bool
 	gate := cpconfig.WithGenerationCheck(func(_, _ *layout.CpConfigGen) error {
 		if refuse.Swap(false) {
@@ -113,14 +107,15 @@ func checkPublishedSelector(t *testing.T, checkWLC, checkSwitch bool) {
 		}
 		return nil
 	})
-	module, err := l3b.NewL3BModule(config, l3b.WithV2Backend(factory), l3b.WithUpdateOptions(delivery, gate))
+	module, err := l3b.NewL3BModule(config, l3b.WithUpdateOptions(delivery, gate))
 	require.NoError(t, err)
-	require.NoError(t, dataplane.UseAllocatorMapping(module.NativeAgent().Instance))
+	dataplane.BindModule(t, module)
+	publisher = module.Publisher()
 	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), nil, delivery))
 	authority := tlscert.NewCA(t)
 	settings := gateway.DefaultConfig()
 	settings.Auth = newX509AuthConfig(t, authority)
-	address := startX509Gateway(t, authority, settings, gateway.WithService(module))
+	address := startX509Gateway(t, authority, settings, gateway.WithService(struct{ gateway.Service }{module}))
 	connection, err := grpc.NewClient(address, grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{RootCAs: authority.Pool(), MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{authority.IssueClient(t, "route-operator").Certificate}})))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, connection.Close()) })

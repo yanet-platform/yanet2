@@ -63,13 +63,15 @@ func Test_Gateway_L3BOffPageReadiness(t *testing.T) {
 		delivery := cpconfig.WithDelivery(dataplane.Deliver)
 		module, err := l3b.NewL3BModule(config, l3b.WithUpdateOptions(delivery))
 		require.NoError(t, err)
+		var service gateway.Service = module
 		if initial {
-			require.NoError(t, dataplane.UseAllocatorMapping(module.NativeAgent().Instance))
+			dataplane.BindModule(t, module)
+			service = struct{ gateway.Service }{module}
 			require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), nil, delivery))
 		}
 		settings := gateway.DefaultConfig()
 		settings.Auth = newX509AuthConfig(t, authority)
-		address := startX509Gateway(t, authority, settings, gateway.WithService(module))
+		address := startX509Gateway(t, authority, settings, gateway.WithService(service))
 		connection, err := grpc.NewClient(address, grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{
 			RootCAs: authority.Pool(), Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS12,
 		})))

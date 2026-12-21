@@ -20,7 +20,6 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/testutils/tlscert"
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	"github.com/yanet-platform/yanet2/controlplane/gateway"
-	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
@@ -49,15 +48,17 @@ func Test_Gateway_L3BRecoveryPrecedence(t *testing.T) {
 	config.MemoryPath = xcfg.MustNonEmptyString(files[0])
 	config.MemoryRequirements = xcfg.MustNonZero(16 * datasize.MB)
 	config.InstanceID = xcfg.NewRequired(uint32(0))
-	var publisher *l3b.ModulePublisher
-	factory := func(owner *agent.Agent, options ...cpconfig.UpdateOption) l3b.BackendV2 {
-		require.NoError(t, dataplane.UseAllocatorMapping(owner.Instance))
-		require.NoError(t, cpconfig.UpdateModules(owner.Instance, nil, options...))
-		original := l3b.NewModulePublisher(owner, options...)
-		grant, err := original.PrepareCreate(ctx, &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_SERVICE.Enum(), Name: "parent"})
-		require.NoError(t, err)
-		_, err = original.CreateService(ctx, &pb.CreateServiceRequest{Name: "parent", Permit: grant.Permit})
-		require.NoError(t, err)
+	module, err := l3b.NewL3BModule(config, l3b.WithUpdateOptions(cpconfig.WithDelivery(dataplane.Deliver)))
+	require.NoError(t, err)
+	dataplane.BindModule(t, module)
+	owner := module.NativeAgent()
+	require.NoError(t, cpconfig.UpdateModules(owner.Instance, nil, cpconfig.WithDelivery(dataplane.Deliver)))
+	original := module.Publisher()
+	grant, err := original.PrepareCreate(ctx, &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_SERVICE.Enum(), Name: "parent"})
+	require.NoError(t, err)
+	_, err = original.CreateService(ctx, &pb.CreateServiceRequest{Name: "parent", Permit: grant.Permit})
+	require.NoError(t, err)
+	publisher := func() *l3b.ModulePublisher {
 		// Only the recovery pass sees the incomplete identity. Restore it before serving.
 		generation, err := owner.Instance.Pin()
 		require.NoError(t, err)
@@ -69,15 +70,18 @@ func Test_Gateway_L3BRecoveryPrecedence(t *testing.T) {
 		saved := record.Incarnation
 		defer func() { record.Incarnation = saved }()
 		record.Incarnation = [32]byte{}
-		publisher = l3b.NewModulePublisher(owner, options...)
-		return publisher
-	}
-	module, err := l3b.NewL3BModule(config, l3b.WithV2Backend(factory), l3b.WithUpdateOptions(cpconfig.WithDelivery(dataplane.Deliver)))
+		rejected, err := l3b.NewL3BModule(config)
+		require.Equal(t, codes.Unavailable, status.Code(err))
+		require.ErrorContains(t, err, "incomplete inventory")
+		require.Nil(t, rejected)
+		return l3b.NewModulePublisher(owner, cpconfig.WithDelivery(dataplane.Deliver))
+	}()
+	_, err = original.PrepareCreate(ctx, &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_SERVICE.Enum(), Name: "after-rejection"})
 	require.NoError(t, err)
 	authority := tlscert.NewCA(t)
 	settings := gateway.DefaultConfig()
 	settings.Auth = newX509AuthConfig(t, authority)
-	address := startX509Gateway(t, authority, settings, gateway.WithService(module))
+	address := startX509Gateway(t, authority, settings, gateway.WithService(recoveryService{l3b.NewServiceV2(publisher)}))
 	connection, err := grpc.NewClient(address, grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{
 		RootCAs:      authority.Pool(),
 		MinVersion:   tls.VersionTLS12,
@@ -106,3 +110,7 @@ func Test_Gateway_L3BRecoveryPrecedence(t *testing.T) {
 		})
 	}
 }
+
+type recoveryService struct{ *l3b.ServiceV2 }
+
+func (recoveryService) Endpoint() string { return "" }

@@ -93,7 +93,7 @@ func checkGatewayL3BHealth(t *testing.T, scenario string) {
 	delivery := cpconfig.WithDelivery(dataplane.Deliver)
 	module, err := l3b.NewL3BModule(config, l3b.WithUpdateOptions(delivery))
 	require.NoError(t, err)
-	require.NoError(t, dataplane.UseAllocatorMapping(module.NativeAgent().Instance))
+	dataplane.BindModule(t, module)
 	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), nil, delivery))
 	authority := tlscert.NewCA(t)
 	settings := gateway.DefaultConfig()
@@ -101,7 +101,7 @@ func checkGatewayL3BHealth(t *testing.T, scenario string) {
 	if dynamic {
 		settings.Auth.PermissionsRefreshInterval = 5 * time.Millisecond
 	}
-	address := startX509Gateway(t, authority, settings, gateway.WithService(module))
+	address := startX509Gateway(t, authority, settings, gateway.WithService(struct{ gateway.Service }{module}))
 	connection, err := grpc.NewClient(address, grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{
 		RootCAs: authority.Pool(), MinVersion: tls.VersionTLS12,
 		Certificates: []tls.Certificate{authority.IssueClient(t, "route-operator").Certificate},

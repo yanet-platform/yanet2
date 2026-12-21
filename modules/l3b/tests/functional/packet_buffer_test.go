@@ -522,7 +522,7 @@ func Test_L3b_EncapBuffer_SetMSSRefusal(t *testing.T) {
 	agent := attachTestAgent(t, harness, "l3b-buffer-mss", l3bMemSize)
 	clamp, err := moduleshm.NewSetMSS(agent.Native, "clamp", 1220)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = moduleshm.FreeSetMSS(clamp) })
+	t.Cleanup(func() { _ = moduleshm.FreeSetMSS(agent.Native.Instance, clamp) })
 	balancer, err := newTestModule(agent, "test")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = balancer.Free() })
