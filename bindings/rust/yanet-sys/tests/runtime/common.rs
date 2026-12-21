@@ -102,7 +102,7 @@ pub fn mount(arena: &'static BlockArena, desc: usize, bytes: usize) -> usize {
 /// The base and the bytes are writable.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn dp_vmap_resolve(
-    _: *mut bindings::dp_config,
+    _: *const bindings::cp_entity,
     desc: *const bindings::shm_vmap_desc,
     base: *mut *mut c_void,
     bytes: *mut u64,

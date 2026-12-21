@@ -13,7 +13,7 @@
 // call, because stable rustc emits a non-relaxable GOT-relative reference.
 //
 // The resolution of a multi-extent slice is the one exception: it is the
-// dataplane's own mapping registry, which the shim reaches through a weak
+// dataplane's view resolver, which the shim reaches through a weak
 // reference to the symbol the dataplane exports.
 #pragma once
 
@@ -91,8 +91,8 @@ yanet_sys_dp_object_new(
 YANET_SYS_HIDDEN uint64_t
 yanet_sys_dp_module_worker_idx(struct module_ectx *module_ectx);
 
-// dp_vmap_resolve (lib/dataplane/config/vmap.h) in the dataplane of a
-// module context's generation. Returns 0 with the contiguous base of a
+// dp_vmap_resolve (lib/dataplane/config/vmap.h) for the owning
+// module. Returns 0 with the contiguous base of a
 // descriptor's values and the bytes the view spans stored, or with NULL and 0
 // for a NULL or empty descriptor. Otherwise stores NULL and 0 and returns a
 // negative errno.
@@ -109,9 +109,6 @@ yanet_sys_dp_module_vmap_resolve(
 );
 
 // As yanet_sys_dp_module_vmap_resolve, for an object context.
-//
-// An object context names no generation, so the dataplane is the one the
-// object's agent is attached to, which prepares the object.
 YANET_SYS_HIDDEN int
 yanet_sys_dp_object_vmap_resolve(
 	struct object_ectx *object_ectx,

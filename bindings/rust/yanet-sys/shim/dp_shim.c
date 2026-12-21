@@ -21,7 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-// The dataplane exports its mapping registry to the plugins it loads. A host
+// The dataplane exports its view resolver to the plugins it loads. A host
 // that does not, such as a host test, leaves the reference null.
 #pragma weak dp_vmap_resolve
 
@@ -90,12 +90,9 @@ yanet_sys_dp_module_worker_idx(struct module_ectx *module_ectx) {
 	return YANET_SYS_DP_WORKER_IDX_NONE;
 }
 
-// dp_vmap_resolve in the given dataplane, which may be NULL for a context
-// that names none, or -ENOSYS with NULL and 0 stored when the host does not
-// export it.
 static int
 yanet_sys_dp_vmap_resolve(
-	struct dp_config *dp_config,
+	const struct cp_entity *entity,
 	const struct shm_vmap_desc *desc,
 	void **base,
 	uint64_t *bytes
@@ -105,7 +102,7 @@ yanet_sys_dp_vmap_resolve(
 	if (dp_vmap_resolve == NULL) {
 		return -ENOSYS;
 	}
-	return dp_vmap_resolve(dp_config, desc, base, bytes);
+	return dp_vmap_resolve(entity, desc, base, bytes);
 }
 
 int
@@ -115,14 +112,10 @@ yanet_sys_dp_module_vmap_resolve(
 	void **base,
 	uint64_t *bytes
 ) {
-	struct dp_config *dp_config = NULL;
-	struct config_gen_ectx *own = module_ectx->abs_config_gen_ectx;
-	struct cp_config_gen *config_gen =
-		own != NULL ? ADDR_OF(&own->cp_config_gen) : NULL;
-	if (config_gen != NULL) {
-		dp_config = ADDR_OF(&config_gen->dp_config);
-	}
-	return yanet_sys_dp_vmap_resolve(dp_config, desc, base, bytes);
+	struct cp_module *item = module_ectx->abs_cp_module;
+	return yanet_sys_dp_vmap_resolve(
+		item ? &item->entity : NULL, desc, base, bytes
+	);
 }
 
 int
@@ -132,14 +125,10 @@ yanet_sys_dp_object_vmap_resolve(
 	void **base,
 	uint64_t *bytes
 ) {
-	struct dp_config *dp_config = NULL;
-	struct cp_object *cp_object = object_ectx->abs_cp_object;
-	struct agent *agent =
-		cp_object != NULL ? ADDR_OF(&cp_object->entity.agent) : NULL;
-	if (agent != NULL) {
-		dp_config = ADDR_OF(&agent->dp_config);
-	}
-	return yanet_sys_dp_vmap_resolve(dp_config, desc, base, bytes);
+	struct cp_object *item = object_ectx->abs_cp_object;
+	return yanet_sys_dp_vmap_resolve(
+		item ? &item->entity : NULL, desc, base, bytes
+	);
 }
 
 struct yanet_sys_dp_port_view

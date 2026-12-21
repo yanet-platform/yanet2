@@ -53,7 +53,7 @@ func FiniObject(object *layout.CpObject) {
 	teardown.FiniCounterRegistry(&object.CounterRegistry)
 	object.Entity.Vmaps.Set(nil)
 	object.Entity.DpRefcnt = 0
-	object.Entity.VmapId = 0
+	object.Entity.AbsVmap = 0
 	object.Entity.VmapExtentCount = 0
 	object.Entity.Agent.Set(nil)
 	shmalloc.ContextFini(&object.Entity.MemoryContext)
@@ -72,7 +72,7 @@ func FiniObjects(objects []*layout.CpObject) {
 		teardown.FiniCounterRegistry(&object.CounterRegistry)
 		object.Entity.Vmaps.Set(nil)
 		object.Entity.DpRefcnt = 0
-		object.Entity.VmapId = 0
+		object.Entity.AbsVmap = 0
 		object.Entity.VmapExtentCount = 0
 		object.Entity.Agent.Set(nil)
 		contexts[idx] = &object.Entity.MemoryContext

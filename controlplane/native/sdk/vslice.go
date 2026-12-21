@@ -8,7 +8,6 @@ import (
 	"math"
 	"math/bits"
 	"slices"
-	"sync/atomic"
 	"unsafe"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
@@ -53,7 +52,7 @@ func (m *MappedVSlice[T]) Close() error {
 // descriptor then stays unlinked from the owning entity and the dataplane
 // never remaps it. Any other request, or one whose block no free memory
 // serves, splits greedily into power-of-two extents of whole pages, links
-// onto the entity and gives the entity a fresh mapping identifier. Splitting
+// onto the owning entity for the lifetime of the slice. Splitting
 // follows the mapping policy the dataplane publishes to the entity's agent,
 // so an entity without one takes only requests that fit a single block.
 // Elements follow the payload rule of the virtual slice descriptor. A failed
@@ -84,7 +83,7 @@ func BuildZeroedVSlice[T any](
 	}
 	rawBytes := elemLen * elementSize
 
-	pageSize, cp, splittable := vmapPolicy(entity)
+	pageSize, splittable := vmapPolicy(entity)
 	if !splittable && rawBytes > shmalloc.MaxSize {
 		return fmt.Errorf(
 			"%w: %d bytes exceed one block and the dataplane maps no multi-extent slices",
@@ -100,7 +99,7 @@ func BuildZeroedVSlice[T any](
 			return shmalloc.ErrNoMemory
 		}
 	}
-	return buildSplitVSlice(ctx, entity, cp, field, rawBytes, elemLen, pageSize)
+	return buildSplitVSlice(ctx, entity, field, rawBytes, elemLen, pageSize)
 }
 
 // ChargeVSlice returns the bytes BuildZeroedVSlice takes from the
@@ -206,7 +205,6 @@ func fillVSlice[T any](
 func buildSplitVSlice[T any](
 	ctx *layout.MemoryContext,
 	entity *layout.CpEntity,
-	cp *layout.CpConfig,
 	field *shm.VSlice[T],
 	rawBytes uint64,
 	elemLen uint64,
@@ -268,44 +266,39 @@ func buildSplitVSlice[T any](
 		descriptor.Next.Set(entity.Vmaps.Get())
 		entity.Vmaps.Set(descriptor)
 		entity.VmapExtentCount += uint64(len(blocks))
-		entity.VmapId = atomic.AddUint64(&cp.NextVmapId, 1)
 	}
 	return nil
 }
 
-// vmapPolicy returns the page size multi-extent slices split at and the
-// control-plane zone issuing their entity identifiers.
+// vmapPolicy returns the backing page size for split slices.
 //
 // It reports false when the entity's agent publishes no dataplane policy or
 // the dataplane maps no multi-extent slices, as with backing pages beyond
 // the allocator's alignment guarantee.
-func vmapPolicy(entity *layout.CpEntity) (uint64, *layout.CpConfig, bool) {
+func vmapPolicy(entity *layout.CpEntity) (uint64, bool) {
 	if entity == nil {
-		return 0, nil, false
+		return 0, false
 	}
 	owner := entity.Agent.Get()
 	if owner == nil {
-		return 0, nil, false
+		return 0, false
 	}
-	dp, cp := owner.DpConfig.Get(), owner.CpConfig.Get()
-	if dp == nil || cp == nil {
-		return 0, nil, false
+	dp := owner.DpConfig.Get()
+	if dp == nil {
+		return 0, false
 	}
 	pageSize := dp.VmapPageSize
 	if pageSize == 0 || pageSize&(pageSize-1) != 0 || pageSize > shmalloc.MaxAlign {
-		return 0, nil, false
+		return 0, false
 	}
-	return pageSize, cp, true
+	return pageSize, true
 }
 
 // unlinkVmapDescriptor removes a descriptor from its owning entity's list and
 // extent count, so an unpublished entity stays publishable after freeing one
 // of its slices.
 //
-// An entity left with other descriptors takes a fresh mapping identifier,
-// since the dataplane reuses a mount only for the exact descriptor set its
-// identifier names. An entity left with none drops its identifier. Reports
-// whether the descriptor was found and removed.
+// Reports whether the descriptor was found and removed.
 func unlinkVmapDescriptor(entity *layout.CpEntity, target *layout.ShmVmapDesc, extentCount uint64) bool {
 	if entity == nil || target == nil {
 		return false
@@ -317,37 +310,18 @@ func unlinkVmapDescriptor(entity *layout.CpEntity, target *layout.ShmVmapDesc, e
 			continue
 		}
 		next := curr.Next.Get()
-		var cp *layout.CpConfig
-		if next != nil || prev != nil {
-			if cp = vmapCounter(entity); cp == nil {
-				return false
-			}
-		}
 		if prev == nil {
 			entity.Vmaps.Set(next)
 		} else {
 			prev.Next.Set(next)
 		}
 		entity.VmapExtentCount -= min(extentCount, entity.VmapExtentCount)
-		if cp == nil {
-			entity.VmapId = 0
+		if entity.Vmaps.IsNil() {
 			entity.VmapExtentCount = 0
-		} else {
-			entity.VmapId = atomic.AddUint64(&cp.NextVmapId, 1)
 		}
 		return true
 	}
 	return false
-}
-
-// vmapCounter returns the control-plane zone issuing the entity's mapping
-// identifiers, or nil when the entity has no attached agent.
-func vmapCounter(entity *layout.CpEntity) *layout.CpConfig {
-	owner := entity.Agent.Get()
-	if owner == nil {
-		return nil
-	}
-	return owner.CpConfig.Get()
 }
 
 // FreeVSlice returns every backing block and the extent table to the
@@ -356,8 +330,7 @@ func vmapCounter(entity *layout.CpEntity) *layout.CpConfig {
 //
 // Empty and single-extent descriptors are handled without requiring an owner,
 // and repeated calls do nothing. A multi-extent descriptor requires the entity
-// that links it, and an entity keeping other descriptors also requires its
-// agent to issue a fresh mapping identifier. Otherwise the free refuses with
+// that links it. Otherwise the free refuses with
 // ErrInvalidArgument without modifying the descriptor or freeing storage. The
 // caller must ensure no dataplane worker can still access the slice.
 func FreeVSlice[T any](ctx *layout.MemoryContext, entity *layout.CpEntity, field *shm.VSlice[T]) error {

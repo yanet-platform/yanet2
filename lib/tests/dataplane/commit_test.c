@@ -1,3 +1,4 @@
+#include "lib/dataplane/config/gen_resolve.h"
 // Context ownership, rollback and worker acknowledgements during generation
 // changes.
 
@@ -739,11 +740,9 @@ commit_test_has_fd_vma(int fd, const void *start, size_t len) {
 	return found;
 }
 
-// Verifies one worker acknowledgement order for deferred virtual-mapping
-// reaping, checking that the mapping stays live and readable while either
-// worker lags and disappears completely once both workers catch up.
+// A shared mapping stays readable until both workers leave the generation.
 static int
-commit_test_vmap_reap_order(bool worker0_first) {
+commit_test_vmap_release_order(bool worker0_first) {
 	struct dataplane_test_fixture fixture;
 	TEST_ASSERT_SUCCESS(
 		dataplane_test_fixture_init(&fixture, "commit_test", 1),
@@ -800,7 +799,6 @@ commit_test_vmap_reap_order(bool worker0_first) {
 		"add module failed"
 	);
 	SET_OFFSET_OF(&cp_module.entity.vmaps, desc);
-	cp_module.entity.vmap_id = 1;
 	cp_module.entity.vmap_extent_count = 2;
 
 	// Wire two real workers both running generation 1.
@@ -819,36 +817,67 @@ commit_test_vmap_reap_order(bool worker0_first) {
 	SET_OFFSET_OF(&cfg->workers, &workers[0]);
 	cfg->worker_count = 2;
 
-	dp_config_prepare_gen(cfg, &gen1);
+	struct cp_config cp = {0};
+	SET_OFFSET_OF(&cfg->cp_config, &cp);
+	struct cp_device device;
+	TEST_ASSERT_SUCCESS(
+		commit_test_add_device(cfg, &gen1, &device, NULL), "device"
+	);
+	struct config_gen_ectx *roots[2];
+	for (int i = 0; i < 2; i++) {
+		TEST_ASSERT_SUCCESS(
+			commit_test_context(cfg, &gen1, &cp_module, &device),
+			"context"
+		);
+		SET_OFFSET_OF(&roots[i], cp_config_gen_worker_ectx(&gen1, 0));
+	}
+	SET_OFFSET_OF(&gen1.config_gen_ectxs, &roots[0]);
+	gen1.config_gen_ectx_count = 2;
+	dp_config_assign_worker_ectxs(cfg, &gen1);
+	TEST_ASSERT_EQUAL(
+		cp_module.entity.dp_refcnt,
+		2,
+		"both workers acquired the module"
+	);
 	void *resolved = NULL;
 	uint64_t resolved_bytes = 0;
 	TEST_ASSERT_EQUAL(
-		dp_vmap_resolve(cfg, desc, &resolved, &resolved_bytes),
+		dp_vmap_resolve(
+			&cp_module.entity, desc, &resolved, &resolved_bytes
+		),
 		0,
 		"dp_vmap_resolve failed"
 	);
 	uint8_t *view = resolved;
 	TEST_ASSERT_NOT_NULL(view, "dp_vmap_resolve returned NULL");
 
-	// Drop the module in generation 2 so its reservation enters retirement.
+	// Drop the module in generation 2 and hold back worker
+	// acknowledgements.
 	struct cp_config_gen gen2;
 	TEST_ASSERT_SUCCESS(
 		commit_test_gen_init(cfg, &gen2, 2), "gen2 init failed"
 	);
-	dp_config_prepare_gen(cfg, &gen2);
+	gen2.verdict.state = CP_CONFIG_GEN_VERDICT_PENDING;
+	ATOMIC_SET_OFFSET_OF(&cp.proposal, &gen2);
+	pthread_t thread;
+	alarm(10);
+	TEST_ASSERT_SUCCESS(
+		pthread_create(&thread, NULL, assign_once, cfg), "assign"
+	);
+	while (ATOMIC_ADDR_OF(&w0.config_gen_ectx) != NULL ||
+	       ATOMIC_ADDR_OF(&w1.config_gen_ectx) != NULL) {
+		sched_yield();
+	}
 
 	// Advance only one worker and confirm the old view remains mapped and
 	// readable while the other worker still lags at generation 1.
 	struct dp_worker *first = worker0_first ? &w0 : &w1;
 	struct dp_worker *second = worker0_first ? &w1 : &w0;
 	__atomic_store_n(&first->gen, 2, __ATOMIC_RELEASE);
-	dp_vmap_reap(cfg);
 	struct dp_vmap_stats stats;
 	TEST_ASSERT_SUCCESS(dp_vmap_stats(cfg, &stats), "stats failed");
 	TEST_ASSERT_EQUAL(
-		stats.retired_entities,
-		1,
-		"reap must wait while either worker lags at gen 1"
+		stats.active_entities, 1, "release must wait for both workers"
 	);
 	TEST_ASSERT_EQUAL(
 		stats.munmap_calls, 0, "must not unmap before min(worker->gen)"
@@ -865,19 +894,21 @@ commit_test_vmap_reap_order(bool worker0_first) {
 		view[2 * page - 1], 0x44, "lagging read extent 1 end"
 	);
 
-	// Once the lagging worker catches up, reap releases the reservation in
-	// one unmap and the entire virtual range vanishes from /proc/self/maps.
 	__atomic_store_n(&second->gen, 2, __ATOMIC_RELEASE);
-	dp_vmap_reap(cfg);
+	TEST_ASSERT_SUCCESS(pthread_join(thread, NULL), "join");
+	alarm(0);
+	dp_config_release_active(cfg);
 	TEST_ASSERT_SUCCESS(dp_vmap_stats(cfg, &stats), "stats failed");
-	TEST_ASSERT_EQUAL(stats.retired_entities, 0, "expected 0 retired");
+	TEST_ASSERT_EQUAL(
+		stats.active_entities, 0, "expected no active mounts"
+	);
 	TEST_ASSERT_EQUAL(stats.munmap_calls, 1, "expected 1 batched munmap");
-	TEST_ASSERT_EQUAL(stats.reap_count, 1, "expected 1 reap");
+	TEST_ASSERT_EQUAL(stats.mount_count, 1, "one shared mount");
 	TEST_ASSERT_EQUAL(
 		commit_test_has_fd_vma(fd, view, 2 * page),
 		0,
 		"entire reservation must disappear from /proc/self/maps after "
-		"reap"
+		"release"
 	);
 
 	dp_vmap_detach_storage(cfg);
@@ -887,14 +918,14 @@ commit_test_vmap_reap_order(bool worker0_first) {
 	return TEST_SUCCESS;
 }
 
-// Verifies that retirement reaping with real workers waits until every worker
+// Verifies that mapping release waits until every worker
 // acknowledges the retirement generation across both acknowledgement orders.
 static int
-test_vmap_reap_waits_for_slowest_worker(void) {
-	if (commit_test_vmap_reap_order(false) != TEST_SUCCESS) {
+test_vmap_release_waits_for_slowest_worker(void) {
+	if (commit_test_vmap_release_order(false) != TEST_SUCCESS) {
 		return TEST_FAILED;
 	}
-	return commit_test_vmap_reap_order(true);
+	return commit_test_vmap_release_order(true);
 }
 
 // View the joined module's commit handler resolves for its descriptor, and
@@ -908,8 +939,9 @@ commit_test_resolve_joined(
 ) {
 	void *resolved = NULL;
 	uint64_t resolved_bytes = 0;
+	(void)dp_config;
 	commit_test_joined_rc = dp_vmap_resolve(
-		dp_config,
+		&cp_module->entity,
 		ADDR_OF(&cp_module->entity.vmaps),
 		&resolved,
 		&resolved_bytes
@@ -922,7 +954,7 @@ commit_test_resolve_joined(
 // join a new entity of that generation, as on a handover or when an in-place
 // delete frees memory the next generation reuses.
 //
-// Mounts are found by entity and identifier, so the descriptor resolves to a
+// Mounts belong to each entity, so the descriptor resolves to a
 // fresh reservation over its new extents, already when module commit runs,
 // while the retired one keeps the old view for lagging workers.
 static int
@@ -984,14 +1016,26 @@ test_vmap_descriptor_joins_new_entity(void) {
 		"add dropped module failed"
 	);
 	SET_OFFSET_OF(&dropped.entity.vmaps, desc);
-	dropped.entity.vmap_id = 1;
 	dropped.entity.vmap_extent_count = 2;
 
-	dp_config_prepare_gen(cfg, &gen1);
+	struct cp_device device;
+	TEST_ASSERT_SUCCESS(
+		commit_test_add_device(cfg, &gen1, &device, NULL), "device"
+	);
+	TEST_ASSERT_SUCCESS(
+		commit_test_context(cfg, &gen1, &dropped, &device),
+		"original context"
+	);
+	cfg->worker_count = 1;
+	TEST_ASSERT_SUCCESS(
+		dp_config_prepare_gen(cfg, &gen1), "original mount"
+	);
 	void *resolved = NULL;
 	uint64_t resolved_bytes = 0;
 	TEST_ASSERT_EQUAL(
-		dp_vmap_resolve(cfg, desc, &resolved, &resolved_bytes),
+		dp_vmap_resolve(
+			&dropped.entity, desc, &resolved, &resolved_bytes
+		),
 		0,
 		"old view resolve failed"
 	);
@@ -1016,29 +1060,23 @@ test_vmap_descriptor_joins_new_entity(void) {
 		"add joined module failed"
 	);
 	SET_OFFSET_OF(&joined.entity.vmaps, desc);
-	joined.entity.vmap_id = 2;
 	joined.entity.vmap_extent_count = 2;
-	struct cp_device device;
-	TEST_ASSERT_SUCCESS(
-		commit_test_add_device(cfg, &gen2, &device, NULL), "device"
-	);
 	TEST_ASSERT_SUCCESS(
 		commit_test_context(cfg, &gen2, &joined, &device),
 		"joined context"
 	);
-	cfg->worker_count = 1;
-
-	dp_config_prepare_gen(cfg, &gen2);
+	TEST_ASSERT_SUCCESS(dp_config_prepare_gen(cfg, &gen2), "joined mount");
 
 	struct dp_vmap_stats stats;
 	TEST_ASSERT_SUCCESS(dp_vmap_stats(cfg, &stats), "stats failed");
-	TEST_ASSERT_EQUAL(stats.active_entities, 1, "expected 1 active");
-	TEST_ASSERT_EQUAL(stats.retired_entities, 1, "expected 1 retired");
+	TEST_ASSERT_EQUAL(stats.active_entities, 2, "both reservations live");
 	TEST_ASSERT_EQUAL(stats.mount_count, 2, "new entity must mount");
-	TEST_ASSERT_EQUAL(stats.munmap_calls, 0, "reap has not run yet");
+	TEST_ASSERT_EQUAL(stats.munmap_calls, 0, "old context still held");
 
 	TEST_ASSERT_EQUAL(
-		dp_vmap_resolve(cfg, desc, &resolved, &resolved_bytes),
+		dp_vmap_resolve(
+			&joined.entity, desc, &resolved, &resolved_bytes
+		),
 		0,
 		"new view resolve failed"
 	);
@@ -1064,6 +1102,18 @@ test_vmap_descriptor_joins_new_entity(void) {
 	TEST_ASSERT_EQUAL(old_view[0], 0x11, "retired view keeps old pages");
 	TEST_ASSERT_EQUAL(old_view[page], 0x33, "retired view keeps old pages");
 
+	config_gen_ectx_release(cfg, cp_config_gen_worker_ectx(&gen1, 0));
+	TEST_ASSERT_SUCCESS(
+		dp_vmap_resolve(
+			&joined.entity, desc, &resolved, &resolved_bytes
+		),
+		"replacement after release"
+	);
+	TEST_ASSERT(resolved == new_view, "old release changed replacement");
+	dp_config_release_active(cfg);
+	dp_config_release_active(cfg);
+	TEST_ASSERT_SUCCESS(dp_vmap_stats(cfg, &stats), "shutdown stats");
+	TEST_ASSERT_EQUAL(stats.munmap_calls, 2, "one unmap per owner");
 	dp_vmap_detach_storage(cfg);
 	munmap(backing, backing_size);
 	close(fd);
@@ -1127,8 +1177,16 @@ test_vmap_mmap_failure_refuses_with_errno(void) {
 		"add module failed"
 	);
 	SET_OFFSET_OF(&cp_module.entity.vmaps, desc);
-	cp_module.entity.vmap_id = 1;
 	cp_module.entity.vmap_extent_count = 2;
+
+	struct cp_device device;
+	TEST_ASSERT_SUCCESS(
+		commit_test_add_device(cfg, &gen1, &device, NULL), "device"
+	);
+	TEST_ASSERT_SUCCESS(
+		commit_test_context(cfg, &gen1, &cp_module, &device), "context"
+	);
+	cfg->worker_count = 1;
 
 	// Seal the backing file so extent mapping fails with EPERM.
 	TEST_ASSERT_SUCCESS(
@@ -1183,8 +1241,8 @@ main(void) {
 
 		{"wait_completes_on_real_worker",
 		 test_wait_completes_on_real_worker},
-		{"vmap_reap_waits_for_slowest_worker",
-		 test_vmap_reap_waits_for_slowest_worker},
+		{"vmap_release_waits_for_slowest_worker",
+		 test_vmap_release_waits_for_slowest_worker},
 		{"vmap_descriptor_joins_new_entity",
 		 test_vmap_descriptor_joins_new_entity},
 		{"vmap_mmap_failure_refuses_with_errno",

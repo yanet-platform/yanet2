@@ -6,6 +6,7 @@
 #include "lib/dataplane/pipeline/econtext.h"
 
 #include "lib/controlplane/config/zone.h"
+#include "lib/dataplane/config/vmap.h"
 #include "lib/dataplane/config/zone.h"
 
 struct dp_config *
@@ -30,8 +31,11 @@ module_put(
 	struct dp_config *dp, struct dp_module *ops, struct cp_module *item
 ) {
 	assert(item->entity.dp_refcnt != 0);
-	if (--item->entity.dp_refcnt == 0 && ops->release_handler != NULL) {
-		ops->release_handler(dp, item);
+	if (--item->entity.dp_refcnt == 0) {
+		if (ops->release_handler != NULL) {
+			ops->release_handler(dp, item);
+		}
+		dp_vmap_release(dp, &item->entity);
 	}
 }
 
@@ -48,10 +52,17 @@ module_acquire(
 		goto refuse;
 	}
 	struct dp_module *ops = ADDR_OF(&dp->dp_modules) + item->dp_module_idx;
-	if (item->entity.dp_refcnt == 0 && ops->commit_handler != NULL) {
-		rc = ops->commit_handler(dp, item);
+	if (item->entity.dp_refcnt == 0) {
+		rc = dp_vmap_mount(dp, &item->entity);
 		if (rc != 0) {
 			goto refuse;
+		}
+		if (ops->commit_handler != NULL) {
+			rc = ops->commit_handler(dp, item);
+			if (rc != 0) {
+				dp_vmap_release(dp, &item->entity);
+				goto refuse;
+			}
 		}
 	}
 	++item->entity.dp_refcnt;
@@ -77,8 +88,11 @@ device_put(
 	struct dp_config *dp, struct dp_device *ops, struct cp_device *item
 ) {
 	assert(item->entity.dp_refcnt != 0);
-	if (--item->entity.dp_refcnt == 0 && ops->release_handler != NULL) {
-		ops->release_handler(dp, item);
+	if (--item->entity.dp_refcnt == 0) {
+		if (ops->release_handler != NULL) {
+			ops->release_handler(dp, item);
+		}
+		dp_vmap_release(dp, &item->entity);
 	}
 }
 
@@ -95,10 +109,17 @@ device_acquire(
 		goto refuse;
 	}
 	struct dp_device *ops = ADDR_OF(&dp->dp_devices) + item->dp_device_idx;
-	if (item->entity.dp_refcnt == 0 && ops->commit_handler != NULL) {
-		rc = ops->commit_handler(dp, item);
+	if (item->entity.dp_refcnt == 0) {
+		rc = dp_vmap_mount(dp, &item->entity);
 		if (rc != 0) {
 			goto refuse;
+		}
+		if (ops->commit_handler != NULL) {
+			rc = ops->commit_handler(dp, item);
+			if (rc != 0) {
+				dp_vmap_release(dp, &item->entity);
+				goto refuse;
+			}
 		}
 	}
 	++item->entity.dp_refcnt;
@@ -124,8 +145,11 @@ object_put(
 	struct dp_config *dp, struct dp_object *ops, struct cp_object *item
 ) {
 	assert(item->entity.dp_refcnt != 0);
-	if (--item->entity.dp_refcnt == 0 && ops->release_handler != NULL) {
-		ops->release_handler(dp, item);
+	if (--item->entity.dp_refcnt == 0) {
+		if (ops->release_handler != NULL) {
+			ops->release_handler(dp, item);
+		}
+		dp_vmap_release(dp, &item->entity);
 	}
 }
 
@@ -142,10 +166,17 @@ object_acquire(
 		goto refuse;
 	}
 	struct dp_object *ops = ADDR_OF(&dp->dp_objects) + item->dp_object_idx;
-	if (item->entity.dp_refcnt == 0 && ops->commit_handler != NULL) {
-		rc = ops->commit_handler(dp, item);
+	if (item->entity.dp_refcnt == 0) {
+		rc = dp_vmap_mount(dp, &item->entity);
 		if (rc != 0) {
 			goto refuse;
+		}
+		if (ops->commit_handler != NULL) {
+			rc = ops->commit_handler(dp, item);
+			if (rc != 0) {
+				dp_vmap_release(dp, &item->entity);
+				goto refuse;
+			}
 		}
 	}
 	++item->entity.dp_refcnt;

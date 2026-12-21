@@ -192,7 +192,7 @@ func FiniModule(module *layout.CpModule) {
 
 	module.Entity.Vmaps.Set(nil)
 	module.Entity.DpRefcnt = 0
-	module.Entity.VmapId = 0
+	module.Entity.AbsVmap = 0
 	module.Entity.VmapExtentCount = 0
 	module.Entity.Agent.Set(nil)
 	shmalloc.ContextFini(context)
