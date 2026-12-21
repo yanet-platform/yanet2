@@ -50,7 +50,7 @@ func TestLabRecipePreservesArguments(t *testing.T) {
 
 // Test_FiveReals_Walkthrough verifies that incomplete measurements fail the demo.
 func Test_FiveReals_Walkthrough(t *testing.T) {
-	for _, tool := range []string{"python3", "bash", "jq"} {
+	for _, tool := range []string{"python3", "bash"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Skipf("%s is not installed", tool)
 		}

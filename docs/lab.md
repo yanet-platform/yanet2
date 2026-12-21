@@ -132,7 +132,7 @@ route FIB) is still applied after the custom boot.
   adds a plain echo answered by L3B and a remaining-LSRR echo dropped at the
   first admission.
 - `l3b-five-reals` starts live IPv4 and IPv6 HTTP VIPs backed by five reals and
-  compares hash and weighted round-robin scheduling on IPv6.
+  compares HASH, WRR and WLC scheduling on IPv6.
 - `l3b-ha` tests manual BIRD withdrawal and recovery with continuous HTTP.
 
 Run `reset` between unrelated experiments. Scenario execution is fail-fast and
@@ -149,9 +149,58 @@ just lab --session l3b-demo scenario run l3b-five-reals
 just lab --session l3b-demo shell
 ```
 
+#### Live dashboard in YANET2 Web
+
+After the scenario passes, start Vite from the repository root on the host
+(with dependencies installed by `npm ci`). Use the session from the command above:
+
+```bash
+VITE_L3B_LAB=l3b-demo npm run dev -w web
+```
+
+Open http://127.0.0.1:3000/modules/l3b-live with the local gateway selected.
+For a remote host, forward the port over SSH. The dev server calls `just lab exec`
+against this checkout. Open only one dashboard and stop the terminal demo first.
+
+Switch between HASH, WRR and WLC. Each has its own IPv6 VIP and state.
+The page sends bursts of 40 new HTTP connections. Lines and charts show
+observed responses over up to 20 bursts; forwarded packets are cumulative
+dataplane counters. Changing a setting starts a new window. WLC uses active
+sessions, so short requests may leave its selector weights unchanged.
+
+Change a weight with Enter or blur. **Drain** disables a real for new flows.
+**Fail probe** and **Restore** change one real at a time. Each check temporarily
+blocks the listeners marked down on this VIP and then removes the rules.
+**Recheck all** probes all five listeners without blocking any of them.
+**Pause motion** stops animation only. Closing the page stops new bursts
+but keeps the settings. Use **Reset VIP** on each changed VIP to restore
+equal weights, enable all reals and refresh health.
+
+#### Terminal walkthrough
+
+For an interactive demo, run this in the guest shell (80×24 or larger):
+
+```bash
+python3 /tmp/yanet/l3b-demo/live.py
+```
+
+Press **2** to change IPv6 WRR weights from equal shares to 10:5:3:1:1.
+Watch real-1 take about half the new connections. Press **3** to drain it
+(CHECK UP, ADMIN OFF), then **4** to enable it but reject TCP connections
+to its WRR listener (CHECK DOWN, ADMIN ON). **5** removes the isolation,
+checks the listeners and enables real-1. **1** only equalizes weights;
+**r** also restores real-1. Each phase counts fresh HTTP responses through
+the VIP and checks the responder identity. Health comes from direct probes
+at startup, isolation and recovery, not from operator quorum.
+
+Press **q** to restore the previous weights and real-1 admin setting.
+Use a dedicated session: the demo replaces the health stream and temporarily
+adds an ip6tables rule inside the guest. If cleanup is interrupted, run
+`just lab --session l3b-demo reset` on the host before rerunning the scenario.
+
 For a one-command walkthrough of the live service, distribution bars, weight
 tuning, a drain drill, and IPv4 hash vs IPv6 WRR comparison, run this in the
-guest shell. Each run refreshes health on all three VIPs, enables the five
+guest shell. Each run refreshes health on the original three VIPs, enables the five
 reals and sets equal weights before tuning. Success requires all three
 selectors to return to equal weights with every real live. You can repeat
 the walkthrough without rebooting.
@@ -188,11 +237,11 @@ python3 "$demo" weights l3b-demo-v6-wrr \
 
 The helper reads the current accepted token and real incarnation before each
 `v2 vs set-real-state` or `v2 vs set-real-weight`. The IPv6 VIPs use `hash`
-(::10) and `wrr` (::11).
-V2 has no zero hash mask. Both VIPs can reach multiple reals across fresh flows.
+(::10), `wrr` (::11) and `wlc` (::12).
+V2 has no zero hash mask. All three IPv6 VIPs can reach multiple reals across fresh flows.
 
 ```bash
-for vip in 2001:db8:10::10 2001:db8:10::11; do
+for vip in 2001:db8:10::10 2001:db8:10::11 2001:db8:10::12; do
     for request in {1..10}; do
         curl --noproxy '*' -gfsS --max-time 5 "http://[$vip]:18080/"
     done
@@ -203,7 +252,7 @@ Each `curl` opens a new connection. Compare the answering reals and their
 forwarded packet counts before and after the requests:
 
 ```bash
-for service in l3b-demo-v6-hash l3b-demo-v6-wrr; do
+for service in l3b-demo-v6-hash l3b-demo-v6-wrr l3b-demo-v6-wlc; do
     yanet-cli-l3b v2 vs status --name "$service"
     yanet-cli-l3b v2 vs list-sessions --name "$service"
     python3 /tmp/yanet/l3b-demo/demo.py snapshot "$service"
@@ -217,9 +266,9 @@ expires after one hour. Recheck a VIP with `python3 /tmp/yanet/l3b-demo/demo.py 
 
 The host does not have a route to the VIPs. To run one request without an
 interactive shell, use `just lab --session l3b-demo exec -- curl` with the
-same arguments. The reals listen on `127.0.0.1`, `2001:db8:20::1`, and
-`2001:db8:20::2` on ports `18081`–`18085` in the guest's `l3b-reals` namespace.
-The two IPv6 VIPs use distinct listener addresses so a client can reuse
+same arguments. The reals listen on `127.0.0.1`, `2001:db8:20::1`,
+`2001:db8:20::2`, and `2001:db8:20::3` on ports `18081`–`18085` in the guest's `l3b-reals` namespace.
+The three IPv6 VIPs use distinct listener addresses so a client can reuse
 its source port. L3B sends IPv6
 traffic inside IPv4 (protocol 41) to the same IPv4 real endpoints. Linux SIT
 decapsulates it there, and guest-local DNAT maps each tunnel to its listener.
