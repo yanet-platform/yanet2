@@ -11,13 +11,12 @@
 //!
 //! A module's prepare step makes the tree ready once a generation
 //! ([`Rules::prepare`], [`Decode::prepare`]): it resolves the pages of every
-//! prefix table and the cells of every value table, and follows every edge of
-//! the tree once, into a prepared tree of the same shape ([`RulesRef`],
-//! [`DecodeRef`]). The handler looks a packet's fields up through it, for one
-//! packet or a burst of them, with Rust ports of the C lookups over those
-//! layouts, as the LPM's is: no call into C. The rule tables resolve at each
-//! lookup. Classes never leave the tree. Table indices are checked in debug
-//! builds.
+//! prefix table and the cells of every value table and rule table, and follows
+//! every edge of the tree once, into a prepared tree of the same shape
+//! ([`RulesRef`], [`DecodeRef`]). The handler looks a packet's fields up
+//! through it, for one packet or a burst of them, with Rust ports of the C
+//! lookups over those layouts, as the LPM's is: no call into C. Classes never
+//! leave the tree. Table indices are checked in debug builds.
 //!
 //! A rule is known by its index in the ruleset. The first match is the rule
 //! of the lowest index, so the order of the ruleset is the precedence.
@@ -85,20 +84,39 @@ struct Line {
     values: RelPtr<u32>,
 }
 
-/// The rows of C's `struct rule_table`: a directory of offset slots, one per
-/// row, each to the block of the row's values.
+/// The cells of a table, the `struct shm_vmap_desc` of C's `value_table`
+/// and `rule_table`: its rows one after another in one block or in several,
+/// which the dataplane maps into one range.
 #[repr(transparent)]
-struct Rows(RelPtr<RelPtr<u32>>);
+struct Cells(VSlice<u32>);
+
+impl Cells {
+    /// The `v_dim` rows of `h_dim` cells as the handler's calls read them, at
+    /// the address the dataplane maps them to.
+    ///
+    /// A zeroed slice resolves to no cells. Refuses the generation with
+    /// `EINVAL` for cells whose blocks do not hold them, which the dataplane
+    /// does not map or which are not the rows'.
+    #[inline]
+    fn resolve<'p>(&'p self, cx: &impl PrepareCx<'p>, v_dim: u32, h_dim: u32) -> Result<TableRef<'p>, Refusal> {
+        let cells = match self {
+            Self(slice) => slice.resolve(cx)?,
+        };
+        if cells.len() as u64 != u64::from(v_dim) * u64::from(h_dim) {
+            return Err(Refusal::INVALID);
+        }
+        Ok(TableRef { cells, v_dim, h_dim })
+    }
+}
 
 /// C's `struct value_table`: a value for each pair of one of its rows and one
-/// of its columns, the cells row after row in one block or in several, which
-/// the dataplane maps into one range.
+/// of its columns.
 #[repr(C)]
 struct Table {
     _memory_context: ContextSlot,
     v_dim: u32,
     h_dim: u32,
-    values: VSlice<u32>,
+    values: Cells,
 }
 
 impl Table {
@@ -110,19 +128,11 @@ impl Table {
     /// dataplane does not map or which are not the table's dimensions'.
     #[inline]
     fn resolve<'p>(&'p self, cx: &impl PrepareCx<'p>) -> Result<TableRef<'p>, Refusal> {
-        let cells = self.values.resolve(cx)?;
-        if cells.len() as u64 != u64::from(self.v_dim) * u64::from(self.h_dim) {
-            return Err(Refusal::INVALID);
-        }
-        Ok(TableRef {
-            cells,
-            v_dim: self.v_dim,
-            h_dim: self.h_dim,
-        })
+        self.values.resolve(cx, self.v_dim, self.h_dim)
     }
 }
 
-/// A value table as the handler's calls read it, which [`Table::resolve`]
+/// A table of cells as the handler's calls read it, which [`Cells::resolve`]
 /// makes: its cells row after row and its dimensions.
 #[derive(Clone, Copy)]
 struct TableRef<'p> {
@@ -169,7 +179,7 @@ const _: () = {
     assert!(offset_of!(Table, h_dim) == offset_of!(C, h_dim));
     assert!(offset_of!(Table, values) == offset_of!(C, values));
     // The fields leave no padding.
-    assert!(size_of::<Table>() == size_of::<ContextSlot>() + 2 * size_of::<u32>() + size_of::<VSlice<u32>>());
+    assert!(size_of::<Table>() == size_of::<ContextSlot>() + 2 * size_of::<u32>() + size_of::<Cells>());
 };
 
 // The mirrored fields keep the C types, not only their places.
@@ -194,26 +204,6 @@ impl Line {
         // SAFETY: the line's built length covers every class its node emits,
         // checked above in debug builds.
         let word = unsafe { values.add(index as usize) };
-        // SAFETY: the selected word is initialized and frozen for the call.
-        unsafe { word.read() }
-    }
-}
-
-impl Rows {
-    #[inline(always)]
-    fn get<'g>(&'g self, cx: &impl Resolve<'g>, row: u32, column: u32) -> u32 {
-        let Self(directory) = self;
-        let root = cx.graph().root();
-        let slots: *const isize = root.rel(ptr::from_ref(directory).addr(), directory.offset());
-        // SAFETY: the C-built directory spans every row its owner can select.
-        // The owner checks its row bound in debug builds.
-        let slot = unsafe { slots.add(row as usize) };
-        // SAFETY: the frozen slot holds initialized relative-offset bits.
-        let offset = unsafe { slot.read() };
-        let values: *const u32 = root.rel(slot.addr(), offset);
-        // SAFETY: each built row spans every column its owner can select.
-        // The owner checks its column bound in debug builds.
-        let word = unsafe { values.add(column as usize) };
         // SAFETY: the selected word is initialized and frozen for the call.
         unsafe { word.read() }
     }
@@ -300,10 +290,45 @@ pub struct RuleTable {
     /// The row of the rules of each left class, which the left classes of one
     /// first-match row share.
     class_map: Line,
-    rows: Rows,
+    /// The `class_count` rows of `h_dim` rules.
+    rows: Cells,
     class_count: u32,
     /// The padding of the C layout after the count of the rows.
     _pad: u32,
+}
+
+impl RuleTable {
+    /// The table as the handler's calls read it: its class map, and its rows
+    /// at the address the dataplane maps them to.
+    ///
+    /// Refuses the generation with `EINVAL` for rows whose blocks do not hold
+    /// them, which the dataplane does not map or which are not the table's
+    /// `class_count` rows of `h_dim` rules.
+    #[inline]
+    fn resolve<'p>(&'p self, cx: &impl PrepareCx<'p>) -> Result<RuleTableRef<'p>, Refusal> {
+        Ok(RuleTableRef {
+            class_map: &self.class_map,
+            rows: self.rows.resolve(cx, self.class_count, self.h_dim)?,
+        })
+    }
+}
+
+/// A rule table as the handler's calls read it, which [`RuleTable::resolve`]
+/// makes: its class map and its rows, a row for each class the map yields.
+#[derive(Clone, Copy)]
+struct RuleTableRef<'p> {
+    class_map: &'p Line,
+    rows: TableRef<'p>,
+}
+
+impl<'p> RuleTableRef<'p> {
+    /// The first rule of a left class and a right class, as C's
+    /// `rule_rows_get` reads it: the right class's cell of the row the class
+    /// map yields for the left class.
+    #[inline(always)]
+    fn rule(&self, cx: &impl Resolve<'p>, left: u32, right: u32) -> Rule {
+        Rule(self.rows.get(self.class_map.get(cx, left), right))
+    }
 }
 
 /// The first rule each class of a stage matches, C's `struct vline`: the map
@@ -332,7 +357,7 @@ const _: () = {
     assert!(size_of::<Net6Attr>() == 2 * size_of::<Lpm<8>>() + size_of::<Table>());
     assert!(
         size_of::<RuleTable>()
-            == size_of::<ContextSlot>() + 4 * size_of::<u32>() + size_of::<Line>() + size_of::<Rows>()
+            == size_of::<ContextSlot>() + 4 * size_of::<u32>() + size_of::<Line>() + size_of::<Cells>()
     );
 };
 
@@ -350,7 +375,7 @@ const _: fn(
     u32,
     u32,
     &bindings::vline,
-    *mut *mut u32,
+    &bindings::shm_vmap_desc,
     u32,
 ) = |table| {
     (
@@ -358,7 +383,7 @@ const _: fn(
         table.v_dim,
         table.h_dim,
         &table.class_map,
-        table.rows,
+        &table.rows,
         table.class_count,
     )
 };
@@ -472,21 +497,6 @@ mod tests {
         point(arena, line + offset_of!(bindings::vline, values), values_at);
     }
 
-    /// Lays rows of values out behind the slot at an address as C lays out a
-    /// rule table's: a directory with a slot per row, each to a block of the
-    /// row.
-    pub fn lay_rows(arena: &'static BlockArena, slot: usize, rows: &[&[u32]]) {
-        let directory = block(arena, rows.len() * size_of::<isize>());
-        for (idx, row) in rows.iter().enumerate() {
-            let row_at = block(arena, size_of_val(*row));
-            for (column, &value) in row.iter().enumerate() {
-                put(arena, row_at + column * size_of::<u32>(), value);
-            }
-            point(arena, directory + idx * size_of::<isize>(), row_at);
-        }
-        point(arena, slot, directory);
-    }
-
     /// verifies that an IPv6 classifier takes the class of an address from
     /// its high half, and for a marked high half from its table, at the row
     /// the mark names and the column of the low half's class.
@@ -529,7 +539,7 @@ mod tests {
     }
 
     /// A frozen line of the supplied words in one leaked arena.
-    fn line(values: &[u32]) -> (View<'static>, &'static Line) {
+    pub fn line(values: &[u32]) -> (View<'static>, &'static Line) {
         let arena = BlockArena::new();
         let addr = block(arena, size_of::<Line>());
         lay_line(arena, addr, values);
