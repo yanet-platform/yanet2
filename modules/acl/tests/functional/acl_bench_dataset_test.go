@@ -287,6 +287,10 @@ func generateDatasetRules(count int) []aclshm.ACLRule {
 		}
 	}
 
+	// anyPorts is the explicit whole port domain of an unrestricted side:
+	// an empty side matches nothing.
+	var anyPorts = filter.PortRanges{{From: 0, To: 65535}}
+
 	rules := make([]aclshm.ACLRule, 0, count+1)
 	for idx := range count {
 		rule := aclshm.ACLRule{
@@ -294,6 +298,11 @@ func generateDatasetRules(count int) []aclshm.ACLRule {
 			Actions:     action(),
 			ProtoRanges: []filter.ProtoRange{proto()},
 		}
+
+		// The source port side is unrestricted: the wildcard is
+		// spelled explicitly, since an empty set matches nothing and
+		// the dataset must keep exercising its matched paths.
+		rule.SrcPortRanges = anyPorts
 
 		switch pick := r.IntN(1000); {
 		case pick < 2:
@@ -331,10 +340,13 @@ func generateDatasetRules(count int) []aclshm.ACLRule {
 			{Kind: uint32(aclshm.ActionCount)},
 			{Kind: uint32(aclshm.ActionDeny)},
 		},
-		Src4s: []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		Dst4s: []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		Src6s: []xnetip.BiContiguous{filter.UnspecifiedIPv6},
-		Dst6s: []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+		Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+		Dst4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+		Src6s:         []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+		Dst6s:         []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+		ProtoRanges:   filter.ProtoRanges{{From: 0, To: 0xffff}},
+		SrcPortRanges: filter.PortRanges{{From: 0, To: 65535}},
+		DstPortRanges: filter.PortRanges{{From: 0, To: 65535}},
 	})
 	return rules
 }

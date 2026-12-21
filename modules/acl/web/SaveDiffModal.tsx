@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { Dialog, Text } from '@gravity-ui/uikit';
 import type { Rule } from '@yanet/core/api/acl';
-import { ActionKind } from '@yanet/core/api/acl';
+import { ActionKind, RULE_KIND_NAMES, FRAGMENT_KIND_NAMES } from '@yanet/core/api/acl';
 import { dumpYamlDoc } from '@yanet/core/utils';
 
 // TODO(acl): structured diff disabled until the per-card layout is reworked.
@@ -32,8 +32,10 @@ export const rulesToYamlObjects = (rules: Rule[]): Array<Record<string, unknown>
         }));
 
         const entry: Record<string, unknown> = {};
-        if (r.kind) entry['kind'] = r.kind;
-        if (r.fragment) entry['fragment'] = r.fragment;
+        if (r.kind) entry['kind'] = RULE_KIND_NAMES[r.kind] ?? r.kind;
+        if (r.fragment && r.fragment.kind !== undefined) {
+            entry['fragment'] = { kind: FRAGMENT_KIND_NAMES[r.fragment.kind] ?? r.fragment.kind };
+        }
         const sources4 = r.sources4 ?? [];
         const sources6 = r.sources6 ?? [];
         const destinations4 = r.destinations4 ?? [];

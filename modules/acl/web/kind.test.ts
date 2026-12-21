@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { draftToRule, ruleToDraft, expandRule } from './hooks';
 import { emptyDraft } from './types';
 import type { Rule } from '@yanet/core/api/acl';
+import { RuleKind, FragmentKind } from '@yanet/core/api/acl';
 
 describe('draftToRule spells blank port sides as the explicit wildcard', () => {
     it('fills both blank port sides with the whole port domain', () => {
@@ -24,25 +25,25 @@ describe('draftToRule spells blank port sides as the explicit wildcard', () => {
 
     it('keeps the blank sides out of the kinds whose ports must stay absent', () => {
         const l3 = emptyDraft();
-        l3.kind = 'RULE_KIND_L3';
+        l3.kind = RuleKind.RULE_KIND_L3;
         expect(draftToRule(l3).src_port_ranges).toEqual([]);
 
         const l2 = emptyDraft();
-        l2.kind = 'RULE_KIND_L2';
+        l2.kind = RuleKind.RULE_KIND_L2;
         expect(draftToRule(l2).dst_port_ranges).toEqual([]);
     });
 
     it('carries the declared kind of the edited rule through', () => {
         const draft = emptyDraft();
-        draft.kind = 'RULE_KIND_L4';
-        expect(draftToRule(draft).kind).toBe('RULE_KIND_L4');
+        draft.kind = RuleKind.RULE_KIND_L4;
+        expect(draftToRule(draft).kind).toBe(RuleKind.RULE_KIND_L4);
     });
 });
 
 describe('ruleToDraft carries the declared kind', () => {
     it('round-trips the kind of a declared rule', () => {
-        const rule: Rule = { kind: 'RULE_KIND_L3' };
-        expect(ruleToDraft(rule).kind).toBe('RULE_KIND_L3');
+        const rule: Rule = { kind: RuleKind.RULE_KIND_L3 };
+        expect(ruleToDraft(rule).kind).toBe(RuleKind.RULE_KIND_L3);
         expect(ruleToDraft({}).kind).toBeUndefined();
     });
 });
@@ -77,7 +78,7 @@ describe('expandRule reads the declared kind', () => {
     };
 
     it('a declared kind keeps a one-sided family rule alive', () => {
-        const expanded = expandRule({ ...oneSided, kind: 'RULE_KIND_L4' });
+        const expanded = expandRule({ ...oneSided, kind: RuleKind.RULE_KIND_L4 });
         expect(expanded.isDead).toBe(false);
         expect(expanded.isDeadIp).toBe(false);
         expect(expanded.isAnyDstPort).toBe(false);
@@ -96,8 +97,8 @@ describe('expandRule reads the declared kind', () => {
             proto_ranges: [{ from: 0, to: 65535 }],
         };
         expect(expandRule(emptyPorts).isDeadPorts).toBe(true);
-        expect(expandRule({ ...emptyPorts, kind: 'RULE_KIND_L3' }).isDead).toBe(false);
-        expect(expandRule({ ...emptyPorts, kind: 'RULE_KIND_L3' }).isAnySrcPort).toBe(true);
+        expect(expandRule({ ...emptyPorts, kind: RuleKind.RULE_KIND_L3 }).isDead).toBe(false);
+        expect(expandRule({ ...emptyPorts, kind: RuleKind.RULE_KIND_L3 }).isAnySrcPort).toBe(true);
     });
 
     it('a fragment rule with an empty port side stays alive: its ports never restrict it', () => {
@@ -105,29 +106,29 @@ describe('expandRule reads the declared kind', () => {
             sources4: ['10.0.0.0/8'],
             destinations4: ['192.0.2.0/24'],
             proto_ranges: [{ from: 0, to: 65535 }],
-            fragment: { kind: 2 },
+            fragment: { kind: FragmentKind.FRAGMENT_KIND_FRAG },
         };
         const expanded = expandRule(frag);
         expect(expanded.isDead).toBe(false);
         expect(expanded.isDeadPorts).toBe(false);
         expect(expanded.isAnySrcPort).toBe(true);
 
-        const byName = expandRule({ ...frag, fragment: { kind: 'FRAGMENT_KIND_FRAG' } });
-        expect(byName.isDeadPorts).toBe(false);
+        const wholeByte = expandRule({ ...frag, fragment: { kind: 2 } });
+        expect(wholeByte.isDeadPorts).toBe(false);
     });
 
     it('the fragment condition of an edited rule carries through the drawer', () => {
-        const draft = ruleToDraft({ fragment: { kind: 2 } });
-        expect(draftToRule(draft).fragment).toEqual({ kind: 2 });
+        const draft = ruleToDraft({ fragment: { kind: FragmentKind.FRAGMENT_KIND_FRAG } });
+        expect(draftToRule(draft).fragment).toEqual({ kind: FragmentKind.FRAGMENT_KIND_FRAG });
     });
 
     it('a declared kind with absent protocols reads them as any', () => {
-        const expanded = expandRule({ kind: 'RULE_KIND_L4', sources4: ['10.0.0.0/8'] });
+        const expanded = expandRule({ kind: RuleKind.RULE_KIND_L4, sources4: ['10.0.0.0/8'] });
         expect(expanded.isAnyProto).toBe(true);
     });
 
     it('a declared l2 rule is layer two regardless of its conditions', () => {
-        const expanded = expandRule({ kind: 'RULE_KIND_L2' });
+        const expanded = expandRule({ kind: RuleKind.RULE_KIND_L2 });
         expect(expanded.isL2).toBe(true);
         expect(expanded.isDead).toBe(false);
     });

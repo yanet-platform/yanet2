@@ -260,12 +260,22 @@ func benchmarkRules(count int) []aclshm.ACLRule {
 			Dst6s:       servers6,
 			ProtoRanges: protocol(protoTCP),
 		}
+		// The unrestricted sides are spelled explicitly: an empty
+		// condition set matches nothing and the benchmark must keep
+		// exercising its claimed matched paths.
+		rule.SrcPortRanges = anyPorts
 		if idx%2 == 0 {
 			rule.DstPortRanges = filter.PortRanges{{From: uint16(1000 + idx), To: uint16(1000 + idx)}}
+		} else {
+			rule.DstPortRanges = anyPorts
 		}
 		rules = append(rules, rule)
 	}
-	return append(rules, aclshm.ACLRule{Actions: deny, Counter: "rest", Src4s: any4, Dst4s: any4, Src6s: any6, Dst6s: any6})
+	return append(rules, aclshm.ACLRule{
+		Actions: deny, Counter: "rest",
+		Src4s: any4, Dst4s: any4, Src6s: any6, Dst6s: any6,
+		ProtoRanges: anyProtos, SrcPortRanges: anyPorts, DstPortRanges: anyPorts,
+	})
 }
 
 // Benchmark_NewConfig measures building an ACL configuration of 1,024

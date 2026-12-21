@@ -409,11 +409,10 @@ func (m *rule) SetTransport(source *ACLRule) PathFlags {
 		// The transport byte is not defined for a non-initial
 		// fragment, so the byte conditions of the rule are ignored:
 		// the plain spans are the whole byte spans of the authored
-		// protocols, the whole encoded domain when no protocol is
-		// authored at all.
-		if len(m.IPProto) == 0 {
-			m.IPProto = []classify.LineRange{{From: 0, To: 0xff}}
-		}
+		// protocols alone. The protocols stay as authored - the
+		// protocol of a fragment is defined - and an empty set
+		// matches nothing, the wildcard coming only from the declared
+		// kinds the expansion fills.
 		m.PlainIPProto = wholeByteSpans(m.IPProto)
 	}
 	if flags.ICMP {
@@ -458,10 +457,8 @@ func (m *rule) setTypedTransport(source *ACLRule) PathFlags {
 	if source.Fragment == filter.FragmentFrag {
 		// The transport byte is not defined for a non-initial
 		// fragment: the plain spans are the whole byte spans of the
-		// authored protocols, as in the legacy spelling.
-		if len(m.IPProto) == 0 {
-			m.IPProto = []classify.LineRange{{From: 0, To: 0xff}}
-		}
+		// authored protocols alone, as in the legacy spelling - the
+		// empty protocol set stays empty and matches nothing.
 		m.PlainIPProto = wholeByteSpans(m.IPProto)
 	}
 	paths := PathFlags{

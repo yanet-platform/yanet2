@@ -54,7 +54,7 @@ const RULE_FIELDS: RuleField[] = [
 const fieldValues = (rule: Rule, field: RuleField): string[] => {
     switch (field) {
         case 'kind':
-            return [rule.kind ?? ''];
+            return [String(rule.kind ?? 0)];
         case 'fragment':
             return [String(rule.fragment?.kind ?? '')];
         case 'actions':

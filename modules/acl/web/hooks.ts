@@ -1,5 +1,5 @@
 import type { Rule, PortRange, VlanRange, ProtoRange, Action } from '@yanet/core/api/acl';
-import { ActionKind, ABSENT_ANY_KINDS, isFragmentFrag } from '@yanet/core/api/acl';
+import { ActionKind, ABSENT_ANY_KINDS, isFragmentFrag, RuleKind } from '@yanet/core/api/acl';
 import { formatRange } from '@yanet/core/utils';
 import type { RuleDraft, RuleItem } from './types';
 import { parseRangesRaw, parseProtoRangesRaw, partitionCidrsToTyped } from './parseHelpers';
@@ -90,10 +90,10 @@ export const expandRule = (rule: Rule): {
     // A declared kind fills the absent conditions of the rule with the
     // wildcards: a family participates when either of its sides is
     // authored, and the absent protocols and ports are unrestricted.
-    const absentAny = ABSENT_ANY_KINDS.has(rule.kind ?? 'RULE_KIND_UNSPECIFIED');
+    const absentAny = ABSENT_ANY_KINDS.has(rule.kind ?? RuleKind.RULE_KIND_UNSPECIFIED);
     const hasIP4 = absentAny ? v4SrcCount > 0 || v4DstCount > 0 : v4SrcCount > 0 && v4DstCount > 0;
     const hasIP6 = absentAny ? v6SrcCount > 0 || v6DstCount > 0 : v6SrcCount > 0 && v6DstCount > 0;
-    const isL2 = rule.kind === 'RULE_KIND_L2' ||
+    const isL2 = rule.kind === RuleKind.RULE_KIND_L2 ||
         (v4SrcCount === 0 && v4DstCount === 0 && v6SrcCount === 0 && v6DstCount === 0);
     // isDeadIp: asymmetric src/dst IP families — no single family is matched on both sides.
     const isDeadIp = !hasIP4 && !hasIP6 && !isL2;
@@ -223,7 +223,7 @@ export const draftToRule = (draft: RuleDraft): Rule => {
     const sources = partitionCidrsToTyped(draft.sourceCidrs);
     const destinations = partitionCidrsToTyped(draft.dstCidrs);
     const blankPort = (): PortRange[] =>
-        draft.kind === 'RULE_KIND_L2' || draft.kind === 'RULE_KIND_L3' || draft.loadedEmptyPorts
+        draft.kind === RuleKind.RULE_KIND_L2 || draft.kind === RuleKind.RULE_KIND_L3 || draft.loadedEmptyPorts
             ? []
             : [{ from: 0, to: 65535 }];
     const portRanges = (raw: string): PortRange[] => {

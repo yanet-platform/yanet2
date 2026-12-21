@@ -9,8 +9,8 @@
  */
 
 import yaml from 'js-yaml';
-import { ActionKind } from '@yanet/core/api/acl';
-import type { Rule, RuleKind } from '@yanet/core/api/acl';
+import { ActionKind, RULE_KIND_FROM_NAME, FRAGMENT_KIND_FROM_NAME } from '@yanet/core/api/acl';
+import type { Rule } from '@yanet/core/api/acl';
 import { partitionCidrsToTyped } from './parseHelpers';
 
 /** Raw shape of an action entry in the YAML schema. */
@@ -36,14 +36,6 @@ interface YamlRule {
     counter?: unknown;
     actions?: unknown;
 }
-
-/** The declared rule kinds the YAML schema names. */
-const RULE_KINDS: ReadonlySet<RuleKind> = new Set([
-    'RULE_KIND_UNSPECIFIED',
-    'RULE_KIND_L2',
-    'RULE_KIND_L3',
-    'RULE_KIND_L4',
-]);
 
 const ACTION_KIND_FROM_STRING: Record<string, ActionKind> = {
     ACTION_KIND_PASS: ActionKind.ACTION_KIND_PASS,
@@ -112,16 +104,18 @@ const convertRow = (r: unknown): Rule => {
         })
         .filter((a): a is { kind: ActionKind } => a !== null);
 
-    // The declared rule kind travels by its name; an unknown or absent
-    // one keeps the historical inference.
-    const kind = typeof row.kind === 'string' && RULE_KINDS.has(row.kind as RuleKind)
-        ? row.kind as RuleKind
-        : undefined;
+    // The declared rule kind travels by its name, the number the wire
+    // carries; an unknown or absent one keeps the historical inference.
+    const kind = typeof row.kind === 'string' ? RULE_KIND_FROM_NAME[row.kind] : undefined;
 
-    // The fragment condition travels as its object form.
+    // The fragment condition travels by its kind's declared name.
     const fragmentRaw = (r as YamlRule).fragment;
-    const fragment = fragmentRaw && typeof fragmentRaw === 'object' && 'kind' in fragmentRaw
-        ? fragmentRaw as Rule['fragment']
+    const fragmentName = fragmentRaw && typeof fragmentRaw === 'object' &&
+        typeof (fragmentRaw as { kind?: unknown }).kind === 'string'
+        ? (fragmentRaw as { kind: string }).kind
+        : undefined;
+    const fragment = fragmentName !== undefined && FRAGMENT_KIND_FROM_NAME[fragmentName] !== undefined
+        ? { kind: FRAGMENT_KIND_FROM_NAME[fragmentName] }
         : undefined;
 
     // A port side the entry leaves out stays empty: an empty range
