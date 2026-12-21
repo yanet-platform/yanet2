@@ -87,13 +87,13 @@ func (m *ModulePublisher) acceptedPage(generation *zone.Generation, kind pb.Kind
 	return page, nil
 }
 
-func (m *ModulePublisher) readAccepted(kind pb.Kind, name string, cursor []byte) (*pb.SnapshotPage, error) {
+func (m *ModulePublisher) readAccepted(ctx context.Context, kind pb.Kind, name string, cursor []byte) (*pb.SnapshotPage, error) {
 	// The committed export precedes worker adoption and cannot establish readiness.
-	generation, err := m.pinPublished(false)
+	generation, err := m.pinPublished(ctx, false)
 	if err != nil {
 		return nil, err
 	}
-	defer generation.Release()
+	defer generation.ReleaseContext(ctx)
 	cursor, err = m.openCursor(snapshotCursor, kind, cursor, positionSize)
 	if err != nil {
 		return nil, err
@@ -125,7 +125,7 @@ func (m *ModulePublisher) GetService(ctx context.Context, request *pb.GetService
 	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
-	page, err := m.readAccepted(pb.Kind_KIND_SERVICE, request.GetName(), request.GetCursor())
+	page, err := m.readAccepted(ctx, pb.Kind_KIND_SERVICE, request.GetName(), request.GetCursor())
 	if err != nil {
 		return nil, err
 	}
@@ -136,7 +136,7 @@ func (m *ModulePublisher) GetVirtualService(ctx context.Context, request *pb.Get
 	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
-	page, err := m.readAccepted(pb.Kind_KIND_VIRTUAL_SERVICE, request.GetName(), request.GetCursor())
+	page, err := m.readAccepted(ctx, pb.Kind_KIND_VIRTUAL_SERVICE, request.GetName(), request.GetCursor())
 	if err != nil {
 		return nil, err
 	}
@@ -152,11 +152,11 @@ func (m *ModulePublisher) listAccepted(ctx context.Context, kind pb.Kind, parent
 		return nil, err
 	}
 	defer m.release()
-	generation, err := m.pinCurrent()
+	generation, err := m.pin(ctx, false)
 	if err != nil {
 		return nil, err
 	}
-	defer generation.Release()
+	defer generation.ReleaseContext(ctx)
 	cursor, err = m.openCursor(inventoryCursor, kind, cursor, positionSize)
 	if err != nil {
 		return nil, err
@@ -281,11 +281,11 @@ func (m *ModulePublisher) deleteAccepted(ctx context.Context, kind pb.Kind, name
 		return err
 	}
 	defer m.release()
-	generation, err := m.pin(true)
+	generation, err := m.pin(ctx, true)
 	if err != nil {
 		return err
 	}
-	defer m.finishWrite(generation)
+	defer m.finishWrite(ctx, generation)
 	var accepted *pb.AcceptedVersion
 	var parent *pb.ObjectRef
 	if kind == pb.Kind_KIND_MODULE_CONFIG {
@@ -472,7 +472,7 @@ func (m *ModulePublisher) publicationOptions(ctx context.Context, generation *zo
 		}
 		return ctx.Err()
 	})
-	return append(slices.Clip(m.options), check, cpconfig.WithCurrentWriter(m.owner), install)
+	return append(slices.Clip(m.options), check, cpconfig.WithLockContext(ctx), cpconfig.WithCurrentWriter(m.owner), install)
 }
 
 func (m *ModulePublisher) groupRecord(key string) (*layout.L3bVirtualServiceObject, error) {
@@ -650,7 +650,11 @@ func (m *ModulePublisher) publishRecord(ctx context.Context, generation *zone.Ge
 			}
 			defer func() {
 				if err != nil {
-					if release := table.Free(); release != nil {
+					if release := table.FreeContext(ctx); release != nil {
+						m.retireObject(table.Object())
+						if ctx.Err() != nil {
+							return
+						}
 						err = status.Errorf(codes.Unavailable, "%v; release table: %v", err, release)
 					}
 				}
@@ -665,7 +669,11 @@ func (m *ModulePublisher) publishRecord(ctx context.Context, generation *zone.Ge
 		}
 		defer func() {
 			if err != nil {
-				if release := working.Free(); release != nil {
+				if release := working.FreeContext(ctx); release != nil {
+					m.retireObject(working.Object())
+					if ctx.Err() != nil {
+						return
+					}
 					err = status.Errorf(codes.Unavailable, "%v; release service: %v", err, release)
 				}
 			}
@@ -738,8 +746,11 @@ func (m *ModulePublisher) publishRecord(ctx context.Context, generation *zone.Ge
 		indexes, selector, buildErr = configureSelector(previous, service, identities, weights, storage)
 		if attempt != nil {
 			_ = m.lock(context.Background())
-			if m.adaptive[name] != attempt.Prior() || m.selectors[name] != previous || attempt.Check() != nil {
+			if m.adaptive[name] != attempt.Prior() || m.selectors[name] != previous {
 				return nil, errIncomplete
+			}
+			if err := attempt.Check(ctx); err != nil {
+				return nil, err
 			}
 		}
 		if buildErr != nil {
@@ -817,11 +828,11 @@ func (m *ModulePublisher) CreateService(ctx context.Context, request *pb.CreateS
 		return nil, err
 	}
 	defer m.release()
-	generation, err := m.pin(true)
+	generation, err := m.pin(ctx, true)
 	if err != nil {
 		return nil, err
 	}
-	defer m.finishWrite(generation)
+	defer m.finishWrite(ctx, generation)
 	name := request.GetName()
 	if err := m.checkCreate(generation, pb.Kind_KIND_SERVICE, name, request.GetPermit()); err != nil {
 		return nil, err
@@ -847,11 +858,11 @@ func (m *ModulePublisher) CreateVirtualService(ctx context.Context, request *pb.
 		return nil, err
 	}
 	defer m.release()
-	generation, err := m.pin(true)
+	generation, err := m.pin(ctx, true)
 	if err != nil {
 		return nil, err
 	}
-	defer m.finishWrite(generation)
+	defer m.finishWrite(ctx, generation)
 	name := request.GetVs().GetName()
 	if err := m.checkCreate(generation, pb.Kind_KIND_VIRTUAL_SERVICE, name, request.GetPermit()); err != nil {
 		return nil, err
@@ -1091,11 +1102,11 @@ func (m *ModulePublisher) updateVirtual(ctx context.Context, name string, apply 
 		return nil, err
 	}
 	defer m.release()
-	generation, err := m.pin(true)
+	generation, err := m.pin(ctx, true)
 	if err != nil {
 		return nil, err
 	}
-	defer m.finishWrite(generation)
+	defer m.finishWrite(ctx, generation)
 	page, err := m.acceptedPage(generation, pb.Kind_KIND_VIRTUAL_SERVICE, name)
 	if err != nil {
 		return nil, err

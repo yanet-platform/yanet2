@@ -9,6 +9,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
 // NewSetMSS builds an independent pipeline step without touching any VS.
@@ -42,13 +43,13 @@ func NewSetMSS(owner *agent.Agent, name string, limit uint16) (*layout.CpModule,
 }
 
 // FreeSetMSS releases a candidate only after its last generation retires.
-func FreeSetMSS(module *layout.CpModule) error {
-	if err := cpconfig.TryDestroyModule(module); err != nil {
+func FreeSetMSS(instance *zone.Instance, module *layout.CpModule) error {
+	if err := cpconfig.TryDestroyEntity(instance, &module.Entity); err != nil {
 		return err
 	}
 	owner := module.Entity.Agent.Get()
 	cpconfig.FiniModule(module)
 	shmalloc.ContextFree(&owner.MemoryContext, unsafe.Pointer(module), unsafe.Sizeof(layout.SetMssConfig{}))
-	cpconfig.DestroyReleased(owner)
+	cpconfig.DestroyReleasedIn(instance, owner)
 	return nil
 }

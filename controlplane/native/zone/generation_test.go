@@ -3,12 +3,14 @@
 package zone_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/c2h5oh/datasize"
@@ -118,6 +120,35 @@ func Test_Generation_Release_FreesGenerationRetiredWhilePinned(t *testing.T) {
 	require.Nil(t, pinned.Gen)
 	require.Zero(t, superseded(t, instance, "restarting"), "the release reclaims the agent only the retired generation held")
 	require.Equal(t, zoneFree(unpinned.Instance()), zoneFree(instance), "the zone's free bytes")
+}
+
+// Test_Generation_ReleaseContext defers a blocked sweep after cancellation
+// without keeping the retired generation or its configurations pinned.
+func Test_Generation_ReleaseContext(t *testing.T) {
+	dataplane := newGenerationDataplane(t)
+	instance := dataplane.Instance()
+	pin := restartAndRepublish(t, dataplane, true)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	lock := &instance.Cp.AgentLock.Locked
+	shm.LockSpin(lock)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pin.ReleaseContext(ctx)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Error("release waited for a contended sweep")
+	}
+	shm.UnlockSpin(lock)
+	<-done
+	require.Nil(t, pin.Gen)
+	require.Equal(t, 1, superseded(t, instance, "restarting"))
+	_, err := agent.Attach(instance, "next", 1<<20)
+	require.NoError(t, err)
+	require.Zero(t, superseded(t, instance, "restarting"))
 }
 
 // publishDropPipeline publishes a function whose chain runs a blackhole

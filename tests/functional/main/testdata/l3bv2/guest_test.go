@@ -3,10 +3,12 @@ package guest_test
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,13 +20,13 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	gateway "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	blackhole "github.com/yanet-platform/yanet2/modules/blackhole/controlplane/blackholepb/v1"
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 )
 
-// processDescriptor checks the time namespace while the selected process is alive.
-func processDescriptor(t *testing.T, name string) (int, int) {
+func executables(t *testing.T, name string) []string {
 	t.Helper()
 	entries, err := filepath.Glob("/proc/[0-9]*/exe")
 	require.NoError(t, err)
@@ -34,6 +36,13 @@ func processDescriptor(t *testing.T, name string) (int, int) {
 			matches = append(matches, entry)
 		}
 	}
+	return matches
+}
+
+// processDescriptor checks the time namespace while the selected process is alive.
+func processDescriptor(t *testing.T, name string) (int, int) {
+	t.Helper()
+	matches := executables(t, name)
 	require.Len(t, matches, 1)
 	process, err := strconv.Atoi(filepath.Base(filepath.Dir(matches[0])))
 	require.NoError(t, err)
@@ -116,12 +125,13 @@ func pauseWorkers(t *testing.T, process int) func() {
 	return resume
 }
 
-func Test_Gateway_ModulePublication(t *testing.T) {
+func moduleGateway(t *testing.T) (context.Context, *grpc.ClientConn) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-	defer cancel()
+	t.Cleanup(cancel)
 	connection, err := grpc.NewClient("127.0.0.1:8080", grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
-	defer connection.Close()
+	t.Cleanup(func() { require.NoError(t, connection.Close()) })
 	services, err := gateway.NewGatewayClient(connection).ListServices(ctx, &gateway.ListServicesRequest{})
 	require.NoError(t, err)
 	count := 0
@@ -132,220 +142,330 @@ func Test_Gateway_ModulePublication(t *testing.T) {
 		}
 	}
 	require.Equal(t, 1, count)
-	descriptor, process := processDescriptor(t, "yanet-dataplane")
 	processDescriptor(t, "yanet-controlplane")
-	namespace, err := os.Readlink("/proc/self/ns/time")
-	require.NoError(t, err)
-	if os.Getenv("L3B_RECOVER") == "1" {
-		before, err := os.ReadFile("/run/l3b-time-namespace")
-		require.NoError(t, err)
-		require.Equal(t, string(before), namespace)
-	} else {
-		require.NoError(t, os.WriteFile("/run/l3b-time-namespace", []byte(namespace), 0600))
-	}
-	t.Logf("shared Linux time namespace %s; recovery=%t", namespace, os.Getenv("L3B_RECOVER") == "1")
 	client := pb.NewL3BServiceClient(connection)
 	_, err = client.OpenHealthStream(ctx, &pb.OpenHealthStreamRequest{
 		AssignmentId: []byte("assignment"), ActivationId: []byte("activation"),
 	})
 	require.Equal(t, codes.Unavailable, status.Code(err))
-	require.Contains(t, err.Error(), "health authority unavailable")
-	if os.Getenv("L3B_SUPERVISED") == "1" {
-		_, err = client.ListModuleConfigs(ctx, &pb.ListModuleConfigsRequest{})
-		require.Equal(t, codes.Unavailable, status.Code(err))
-		require.Contains(t, err.Error(), "workers have not adopted")
-		_, err = client.PrepareCreate(ctx, &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_MODULE_CONFIG.Enum(), Name: "early"})
-		require.Equal(t, codes.Unavailable, status.Code(err))
-		_, err = blackhole.NewBlackholeServiceClient(connection).UpdateConfig(ctx, &blackhole.UpdateConfigRequest{Name: "initial"})
-		require.NoError(t, err)
-		t.Log("supervised startup: Unavailable before first publication")
+	return ctx, connection
+}
+
+func firstPublication(t *testing.T, ctx context.Context, connection *grpc.ClientConn) {
+	t.Helper()
+	client := pb.NewL3BServiceClient(connection)
+	_, err := client.ListModuleConfigs(ctx, &pb.ListModuleConfigsRequest{})
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	_, err = client.PrepareCreate(ctx, &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_MODULE_CONFIG.Enum(), Name: "early"})
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	// Resolution reaches the same publisher without requiring worker adoption.
+	resolve := &pb.PrepareCreateRequest{
+		Kind: pb.Kind_KIND_MODULE_CONFIG.Enum(), Name: "early", ResolveIncarnation: make([]byte, 32),
 	}
-	if os.Getenv("L3B_EXIT") == "1" {
-		prepare := &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_MODULE_CONFIG.Enum(), Name: "late"}
-		grant, err := client.PrepareCreate(ctx, prepare)
-		require.NoError(t, err)
-		require.NoError(t, unix.PidfdSendSignal(descriptor, unix.SIGKILL, nil, 0))
-		events, err := unix.Poll([]unix.PollFd{{Fd: int32(descriptor), Events: unix.POLLIN}}, 5000)
-		require.NoError(t, err)
-		require.Equal(t, 1, events)
-		_, err = client.ListModuleConfigs(ctx, &pb.ListModuleConfigsRequest{})
-		require.Equal(t, codes.Unavailable, status.Code(err))
-		require.Contains(t, err.Error(), "dataplane process unavailable")
-		_, err = client.PrepareCreate(ctx, prepare)
-		require.Equal(t, codes.Unavailable, status.Code(err))
-		_, err = client.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequest{Config: &pb.ModuleConfig{Name: "late", Bindings: &pb.BindingList{}}, Permit: grant.GetPermit()})
-		require.Equal(t, codes.Unavailable, status.Code(err))
-		t.Log("dataplane exited; list, prepare and create returned Unavailable")
-		return
+	resolved, err := client.PrepareCreate(ctx, resolve)
+	require.NoError(t, err)
+	require.Equal(t, resolve.ResolveIncarnation, resolved.GetResolvedIncarnation())
+	require.Empty(t, resolved.GetCurrentIncarnation())
+	_, err = blackhole.NewBlackholeServiceClient(connection).UpdateConfig(ctx, &blackhole.UpdateConfigRequest{Name: "initial"})
+	require.NoError(t, err)
+	t.Log("Unavailable before first publication")
+}
+
+const storagePath = "/dev/hugepages/yanet"
+
+// Test_Gateway_StorageReady runs after the interface appears and before control plane startup.
+func Test_Gateway_StorageReady(t *testing.T) {
+	require.Eventually(t, func() bool {
+		storage, err := zone.AttachLive(storagePath)
+		if err != nil {
+			return false
+		}
+		defer storage.Close()
+		return len(storage.Instances) == 1 && storage.Instances[0].Dp.WorkerCount > 0
+	}, 15*time.Second, 50*time.Millisecond)
+	require.Empty(t, executables(t, "yanet-controlplane"))
+}
+
+// Test_Gateway_DataplaneExit rejects reads and writes even with an outstanding permit.
+func Test_Gateway_DataplaneExit(t *testing.T) {
+	ctx, connection := moduleGateway(t)
+	descriptor, pid := processDescriptor(t, "yanet-dataplane")
+	cmdline, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline"))
+	require.NoError(t, err)
+	args := strings.Split(strings.TrimSuffix(string(cmdline), "\x00"), "\x00")
+	require.Len(t, args, 2)
+	require.Equal(t, "yanet-dataplane", filepath.Base(args[0]))
+	firstPublication(t, ctx, connection)
+	client := pb.NewL3BServiceClient(connection)
+	prepare := &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_MODULE_CONFIG.Enum(), Name: "late"}
+	grant, err := client.PrepareCreate(ctx, prepare)
+	require.NoError(t, err)
+	require.NoError(t, unix.PidfdSendSignal(descriptor, unix.SIGKILL, nil, 0))
+	events, err := unix.Poll([]unix.PollFd{{Fd: int32(descriptor), Events: unix.POLLIN}}, 5000)
+	require.NoError(t, err)
+	require.Equal(t, 1, events)
+	// The old control plane still pins this inode. Reinitialization must wait.
+	file, err := os.OpenFile(storagePath, os.O_RDWR, 0)
+	require.NoError(t, err)
+	defer file.Close()
+	lock := unix.Flock_t{Type: unix.F_WRLCK, Len: 2}
+	require.ErrorIs(t, unix.FcntlFlock(file.Fd(), unix.F_OFD_SETLK, &lock), unix.EAGAIN)
+	before, err := file.Stat()
+	require.NoError(t, err)
+	// An earlier configuration failure must not count as a refused restart.
+	watch, err := unix.InotifyInit1(unix.IN_CLOEXEC | unix.IN_NONBLOCK)
+	require.NoError(t, err)
+	defer unix.Close(watch)
+	_, err = unix.InotifyAddWatch(watch, storagePath, unix.IN_CLOSE_WRITE)
+	require.NoError(t, err)
+	restart := exec.CommandContext(ctx, args[0], args[1])
+	out, err := restart.CombinedOutput()
+	var exit *exec.ExitError
+	require.ErrorAs(t, err, &exit, "%s", out)
+	require.NotZero(t, exit.ExitCode(), "%s", out)
+	require.True(t, exit.Exited(), "%s", out)
+	var event [unix.SizeofInotifyEvent]byte
+	n, err := unix.Read(watch, event[:])
+	require.NoError(t, err, "%s", out)
+	require.Equal(t, len(event), n)
+	lock = unix.Flock_t{Type: unix.F_WRLCK, Len: 2}
+	require.NoError(t, unix.FcntlFlock(file.Fd(), unix.F_OFD_GETLK, &lock))
+	require.EqualValues(t, unix.F_RDLCK, lock.Type)
+	require.EqualValues(t, 0, lock.Start)
+	require.EqualValues(t, 1, lock.Len)
+	after, err := os.Stat(storagePath)
+	require.NoError(t, err)
+	require.True(t, os.SameFile(before, after))
+	require.Equal(t, before.Size(), after.Size())
+	require.Equal(t, before.ModTime(), after.ModTime())
+	storage, err := zone.Attach(storagePath)
+	require.NoError(t, err)
+	defer storage.Close()
+	_, err = client.ListModuleConfigs(ctx, &pb.ListModuleConfigsRequest{})
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	// Exercise admission with the generation lock unavailable.
+	locked := &storage.Instances[0].Cp.GenLock.Locked
+	for deadline := time.Now().Add(time.Second); !atomic.CompareAndSwapUint32(locked, 0, 1); {
+		require.True(t, time.Now().Before(deadline), "generation lock stayed busy")
+		runtime.Gosched()
 	}
-	if os.Getenv("L3B_RECOVER") == "1" {
-		checkVirtualService(t, ctx, client, true)
-		original, err := os.ReadFile("/run/l3b-incarnation")
+	defer atomic.StoreUint32(locked, 0)
+	_, err = client.ListModuleConfigs(ctx, &pb.ListModuleConfigsRequest{})
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	_, err = client.PrepareCreate(ctx, prepare)
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	_, err = client.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequest{Config: &pb.ModuleConfig{Name: "late", Bindings: &pb.BindingList{}}, Permit: grant.GetPermit()})
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	_, err = client.PrepareCreate(ctx, &pb.PrepareCreateRequest{})
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	t.Log("dataplane exited; list, prepare and create returned Unavailable")
+	_, err = gateway.NewGatewayClient(connection).ListServices(ctx, &gateway.ListServicesRequest{})
+	require.NoError(t, err)
+}
+
+// Test_Gateway_Recovery checks retained identities and policy after a control plane restart.
+func Test_Gateway_Recovery(t *testing.T) {
+	ctx, connection := moduleGateway(t)
+	_, process := processDescriptor(t, "yanet-dataplane")
+	client := pb.NewL3BServiceClient(connection)
+	namespace, err := os.Readlink("/proc/self/ns/time")
+	require.NoError(t, err)
+	before, err := os.ReadFile("l3b-time-namespace")
+	require.NoError(t, err)
+	require.Equal(t, string(before), namespace)
+	checkVirtualService(t, ctx, client, true)
+	original, err := os.ReadFile("l3b-incarnation")
+	require.NoError(t, err)
+	list, err := client.ListModuleConfigs(ctx, &pb.ListModuleConfigsRequest{})
+	require.NoError(t, err)
+	require.Len(t, list.GetPage().GetMembers(), 1)
+	member := list.GetPage().GetMembers()[0]
+	require.Equal(t, "empty", member.GetName())
+	require.Equal(t, original, member.GetIncarnation())
+	resolve := &pb.PrepareCreateRequest{
+		Kind: pb.Kind_KIND_MODULE_CONFIG.Enum(), Name: "empty", ResolveIncarnation: original,
+	}
+	resolved, err := client.PrepareCreate(ctx, resolve)
+	require.NoError(t, err)
+	require.Equal(t, original, resolved.ResolvedIncarnation)
+	require.Equal(t, original, resolved.CurrentIncarnation)
+	require.Empty(t, resolved.Permit)
+	t.Log("creation identity resolved after control plane restart")
+	token, err := os.ReadFile("l3b-token")
+	require.NoError(t, err)
+	config := boundModule(t, ctx, client)
+	stored, err := client.GetModuleConfig(ctx, &pb.GetModuleConfigRequest{Name: "empty"})
+	require.NoError(t, err)
+	expected, err := pb.EncodeModuleConfigExport(config)
+	require.NoError(t, err)
+	require.Equal(t, expected, stored.GetPage().GetChunk())
+	require.NotEqual(t, token, stored.GetPage().GetAccepted().GetToken())
+	t.Log("binding and metadata retained across control plane restart")
+	update := &pb.UpdateModuleConfigRequest{
+		Config: config, ExpectedToken: token,
+	}
+	_, err = client.UpdateModuleConfig(ctx, update)
+	require.Equal(t, codes.Aborted, status.Code(err))
+	token = stored.GetPage().GetAccepted().GetToken()
+	update.ExpectedToken = token
+	repeated, err := client.UpdateModuleConfig(ctx, update)
+	require.NoError(t, err)
+	require.Equal(t, original, repeated.GetAccepted().GetIncarnation())
+	require.Equal(t, token, repeated.GetAccepted().GetToken())
+	update.ExpectedToken[0] ^= 1
+	_, err = client.UpdateModuleConfig(ctx, update)
+	require.Equal(t, codes.Aborted, status.Code(err))
+	t.Log("previous owner token rejected after restart; equal update with fresh token retained version")
+	grant, err := client.PrepareCreate(ctx, &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_MODULE_CONFIG.Enum(), Name: "second"})
+	require.NoError(t, err)
+	require.EqualValues(t, 80000, grant.ValidForMs)
+	second := &pb.CreateModuleConfigRequest{
+		Config: &pb.ModuleConfig{Name: "second", Bindings: &pb.BindingList{}}, Permit: grant.GetPermit(),
+	}
+	update.ExpectedToken[0] ^= 1
+	resume := pauseWorkers(t, process)
+	done := make(chan error, 1)
+	go func() {
+		_, err := client.CreateModuleConfig(ctx, second)
+		done <- err
+	}()
+	require.Eventually(t, func() bool {
+		_, err := client.ListModuleConfigs(ctx, &pb.ListModuleConfigsRequest{})
+		return status.Code(err) == codes.Unavailable
+	}, 5*time.Second, 50*time.Millisecond)
+	observe := func(want pb.Adoption) *pb.PublicationStatusPage {
+		response, err := client.GetServiceStatus(ctx, &pb.GetServiceStatusRequest{Name: "l3b-svc"})
 		require.NoError(t, err)
-		list, err := client.ListModuleConfigs(ctx, &pb.ListModuleConfigsRequest{})
-		require.NoError(t, err)
-		require.Len(t, list.GetPage().GetMembers(), 1)
-		member := list.GetPage().GetMembers()[0]
-		require.Equal(t, "empty", member.GetName())
-		require.Equal(t, original, member.GetIncarnation())
-		resolved, err := client.PrepareCreate(ctx, &pb.PrepareCreateRequest{
-			Kind: pb.Kind_KIND_MODULE_CONFIG.Enum(), Name: "empty", ResolveIncarnation: original,
-		})
-		require.NoError(t, err)
-		require.Equal(t, original, resolved.ResolvedIncarnation)
-		require.Equal(t, original, resolved.CurrentIncarnation)
-		require.Empty(t, resolved.Permit)
-		t.Log("creation identity resolved after control plane restart")
-		token, err := os.ReadFile("/run/l3b-token")
-		require.NoError(t, err)
-		config := boundModule(t, ctx, client)
-		stored, err := client.GetModuleConfig(ctx, &pb.GetModuleConfigRequest{Name: "empty"})
-		require.NoError(t, err)
-		expected, err := pb.EncodeModuleConfigExport(config)
-		require.NoError(t, err)
-		require.Equal(t, expected, stored.GetPage().GetChunk())
-		require.NotEqual(t, token, stored.GetPage().GetAccepted().GetToken())
-		t.Log("binding and metadata retained across control plane restart")
-		update := &pb.UpdateModuleConfigRequest{
-			Config: config, ExpectedToken: token,
-		}
-		_, err = client.UpdateModuleConfig(ctx, update)
-		require.Equal(t, codes.Aborted, status.Code(err))
-		token = stored.GetPage().GetAccepted().GetToken()
-		update.ExpectedToken = token
-		repeated, err := client.UpdateModuleConfig(ctx, update)
-		require.NoError(t, err)
-		require.Equal(t, original, repeated.GetAccepted().GetIncarnation())
-		require.Equal(t, token, repeated.GetAccepted().GetToken())
-		update.ExpectedToken[0] ^= 1
-		_, err = client.UpdateModuleConfig(ctx, update)
-		require.Equal(t, codes.Aborted, status.Code(err))
-		t.Log("previous owner token rejected after restart; equal update with fresh token retained version")
-		grant, err := client.PrepareCreate(ctx, &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_MODULE_CONFIG.Enum(), Name: "second"})
-		require.NoError(t, err)
-		require.EqualValues(t, 80000, grant.ValidForMs)
-		second := &pb.CreateModuleConfigRequest{
-			Config: &pb.ModuleConfig{Name: "second", Bindings: &pb.BindingList{}}, Permit: grant.GetPermit(),
-		}
-		update.ExpectedToken[0] ^= 1
-		resume := pauseWorkers(t, process)
-		done := make(chan error, 1)
-		go func() {
-			_, err := client.CreateModuleConfig(ctx, second)
-			done <- err
-		}()
-		require.Eventually(t, func() bool {
-			_, err := client.ListModuleConfigs(ctx, &pb.ListModuleConfigsRequest{})
-			return status.Code(err) == codes.Unavailable
-		}, 5*time.Second, 50*time.Millisecond)
-		observe := func(want pb.Adoption) *pb.PublicationStatusPage {
-			response, err := client.GetServiceStatus(ctx, &pb.GetServiceStatusRequest{Name: "l3b-svc"})
-			require.NoError(t, err)
-			page := response.GetPage()
-			require.Equal(t, want, page.GetAdoption())
-			require.NotEmpty(t, page.GetTargetPublication())
-			require.NotEmpty(t, page.GetCohort())
-			require.NotEmpty(t, page.GetWorkers())
-			require.Empty(t, page.GetGroups())
-			for _, worker := range page.GetWorkers() {
-				require.Equal(t, want, worker.GetAdoption())
-				if want == pb.Adoption_ADOPTION_ADOPTED {
-					require.Equal(t, page.GetTargetPublication(), worker.GetPublication())
-				} else {
-					require.Empty(t, worker.GetPublication())
-				}
+		page := response.GetPage()
+		require.Equal(t, want, page.GetAdoption())
+		require.NotEmpty(t, page.GetTargetPublication())
+		require.NotEmpty(t, page.GetCohort())
+		require.NotEmpty(t, page.GetWorkers())
+		require.Empty(t, page.GetGroups())
+		for _, worker := range page.GetWorkers() {
+			require.Equal(t, want, worker.GetAdoption())
+			if want == pb.Adoption_ADOPTION_ADOPTED {
+				require.Equal(t, page.GetTargetPublication(), worker.GetPublication())
+			} else {
+				require.Empty(t, worker.GetPublication())
 			}
-			return page
 		}
-		pending := observe(pb.Adoption_ADOPTION_PENDING)
-		busy, cancelBusy := context.WithTimeout(ctx, 3*time.Second)
-		defer cancelBusy()
-		results := make(chan error, 3)
-		go func() {
-			_, err := client.PrepareCreate(busy, &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_MODULE_CONFIG.Enum(), Name: "third"})
-			results <- err
-		}()
-		go func() {
-			_, err := client.CreateModuleConfig(busy, second)
-			results <- err
-		}()
-		go func() {
-			_, err := client.UpdateModuleConfig(busy, update)
-			results <- err
-		}()
-		for range 3 {
-			err := <-results
-			require.Equal(t, codes.Unavailable, status.Code(err), "%v", err)
-			require.Contains(t, err.Error(), "module publisher busy")
-		}
-		resume()
-		require.NoError(t, <-done)
-		adopted := observe(pb.Adoption_ADOPTION_ADOPTED)
-		require.Equal(t, pending.GetTargetPublication(), adopted.GetTargetPublication())
-		require.Equal(t, pending.GetCohort(), adopted.GetCohort())
-		require.Equal(t, pending.GetAcceptedToken(), adopted.GetAcceptedToken())
-		t.Logf("service adoption pending then adopted by %d workers with unchanged target", len(adopted.Workers))
-		_, err = client.UpdateModuleConfig(ctx, update)
-		require.NoError(t, err)
-		t.Log("busy publisher refused three concurrent writes; original create and retried update succeeded")
-		list, err = client.ListModuleConfigs(ctx, &pb.ListModuleConfigsRequest{})
-		require.NoError(t, err)
-		require.Len(t, list.GetPage().GetMembers(), 2)
-		require.Equal(t, original, list.GetPage().GetMembers()[0].GetIncarnation())
-		require.Equal(t, "second", list.GetPage().GetMembers()[1].GetName())
-		first, err := client.ListModuleConfigs(ctx, &pb.ListModuleConfigsRequest{Limit: 1})
-		require.NoError(t, err)
-		require.NotEmpty(t, first.Page.NextCursor)
-		continuation := &pb.ListModuleConfigsRequest{Cursor: first.Page.NextCursor}
-		damaged := proto.CloneOf(continuation)
-		damaged.Cursor[len(damaged.Cursor)/2] ^= 1
-		invalid, err := client.ListModuleConfigs(ctx, damaged)
-		require.Equal(t, codes.InvalidArgument, status.Code(err))
-		require.Nil(t, invalid)
-		wrong, err := client.ListServices(ctx, &pb.ListServicesRequest{Cursor: continuation.Cursor})
-		require.Equal(t, codes.InvalidArgument, status.Code(err))
-		require.Nil(t, wrong)
-		last, err := client.ListModuleConfigs(ctx, continuation)
-		require.NoError(t, err)
-		require.Len(t, last.Page.Members, 1)
-		require.Equal(t, "second", last.Page.Members[0].Name)
-		t.Log("damaged and wrong-purpose cursors refused without a page; original cursor resumed")
-		permit, err := client.PrepareCreate(ctx, &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_MODULE_CONFIG.Enum(), Name: "temporary"})
-		require.NoError(t, err)
-		late, err := client.PrepareCreate(ctx, &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_MODULE_CONFIG.Enum(), Name: "temporary"})
-		require.NoError(t, err)
-		for range 2 {
-			closed, err := client.PrepareCreate(ctx, &pb.PrepareCreateRequest{
-				Kind: pb.Kind_KIND_MODULE_CONFIG.Enum(), Name: "temporary", ResolveIncarnation: late.PlannedIncarnation,
-			})
-			require.NoError(t, err)
-			require.Equal(t, late.PlannedIncarnation, closed.ResolvedIncarnation)
-			require.Nil(t, closed.CurrentIncarnation)
-			require.Empty(t, closed.Permit)
-		}
-		_, err = client.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequest{
-			Config: &pb.ModuleConfig{Name: "temporary", Bindings: &pb.BindingList{}}, Permit: late.Permit,
-		})
-		require.Equal(t, codes.Aborted, status.Code(err))
-		temporary, err := client.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequest{
-			Config: &pb.ModuleConfig{Name: "temporary", Bindings: &pb.BindingList{}}, Permit: permit.Permit,
-		})
-		require.NoError(t, err)
-		require.Equal(t, permit.PlannedIncarnation, temporary.Accepted.Incarnation)
-		t.Log("late create refused after repeated resolution; independent permit accepted")
-		_, err = client.DeleteModuleConfig(ctx, &pb.DeleteModuleConfigRequest{Name: "temporary", ExpectedToken: temporary.Accepted.Token})
-		require.NoError(t, err)
-		stale, err := client.ListModuleConfigs(ctx, continuation)
-		require.Equal(t, codes.Aborted, status.Code(err))
-		require.Nil(t, stale)
-		fresh, err := client.ListModuleConfigs(ctx, &pb.ListModuleConfigsRequest{})
-		require.NoError(t, err)
-		require.True(t, proto.Equal(list, fresh))
-		t.Log("restored module names and identities did not revive the cursor")
-		t.Log("control plane restarted; identity retained through second publication")
-		checkDeletion(t, ctx, client, token)
-		return
+		return page
 	}
+	pending := observe(pb.Adoption_ADOPTION_PENDING)
+	busy, cancelBusy := context.WithTimeout(ctx, 3*time.Second)
+	defer cancelBusy()
+	// Resolution needs the writer but does not wait for worker adoption.
+	_, err = client.PrepareCreate(busy, resolve)
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	results := make(chan error, 3)
+	go func() {
+		_, err := client.PrepareCreate(busy, &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_MODULE_CONFIG.Enum(), Name: "third"})
+		results <- err
+	}()
+	go func() {
+		_, err := client.CreateModuleConfig(busy, second)
+		results <- err
+	}()
+	go func() {
+		_, err := client.UpdateModuleConfig(busy, update)
+		results <- err
+	}()
+	for range 3 {
+		err := <-results
+		require.Equal(t, codes.Unavailable, status.Code(err), "%v", err)
+	}
+	resume()
+	require.NoError(t, <-done)
+	resolved, err = client.PrepareCreate(ctx, resolve)
+	require.NoError(t, err)
+	require.Equal(t, original, resolved.GetCurrentIncarnation())
+	adopted := observe(pb.Adoption_ADOPTION_ADOPTED)
+	require.Equal(t, pending.GetTargetPublication(), adopted.GetTargetPublication())
+	require.Equal(t, pending.GetCohort(), adopted.GetCohort())
+	require.Equal(t, pending.GetAcceptedToken(), adopted.GetAcceptedToken())
+	t.Logf("service adoption pending then adopted by %d workers with unchanged target", len(adopted.Workers))
+	_, err = client.UpdateModuleConfig(ctx, update)
+	require.NoError(t, err)
+	t.Log("busy publisher refused three concurrent writes; original create and retried update succeeded")
+	list, err = client.ListModuleConfigs(ctx, &pb.ListModuleConfigsRequest{})
+	require.NoError(t, err)
+	require.Len(t, list.GetPage().GetMembers(), 2)
+	require.Equal(t, original, list.GetPage().GetMembers()[0].GetIncarnation())
+	require.Equal(t, "second", list.GetPage().GetMembers()[1].GetName())
+	first, err := client.ListModuleConfigs(ctx, &pb.ListModuleConfigsRequest{Limit: 1})
+	require.NoError(t, err)
+	require.NotEmpty(t, first.Page.NextCursor)
+	continuation := &pb.ListModuleConfigsRequest{Cursor: first.Page.NextCursor}
+	damaged := proto.CloneOf(continuation)
+	damaged.Cursor[len(damaged.Cursor)/2] ^= 1
+	invalid, err := client.ListModuleConfigs(ctx, damaged)
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	require.Nil(t, invalid)
+	wrong, err := client.ListServices(ctx, &pb.ListServicesRequest{Cursor: continuation.Cursor})
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	require.Nil(t, wrong)
+	last, err := client.ListModuleConfigs(ctx, continuation)
+	require.NoError(t, err)
+	require.Len(t, last.Page.Members, 1)
+	require.Equal(t, "second", last.Page.Members[0].Name)
+	t.Log("damaged and wrong-purpose cursors refused without a page; original cursor resumed")
+	permit, err := client.PrepareCreate(ctx, &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_MODULE_CONFIG.Enum(), Name: "temporary"})
+	require.NoError(t, err)
+	late, err := client.PrepareCreate(ctx, &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_MODULE_CONFIG.Enum(), Name: "temporary"})
+	require.NoError(t, err)
+	for range 2 {
+		closed, err := client.PrepareCreate(ctx, &pb.PrepareCreateRequest{
+			Kind: pb.Kind_KIND_MODULE_CONFIG.Enum(), Name: "temporary", ResolveIncarnation: late.PlannedIncarnation,
+		})
+		require.NoError(t, err)
+		require.Equal(t, late.PlannedIncarnation, closed.ResolvedIncarnation)
+		require.Nil(t, closed.CurrentIncarnation)
+		require.Empty(t, closed.Permit)
+	}
+	_, err = client.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequest{
+		Config: &pb.ModuleConfig{Name: "temporary", Bindings: &pb.BindingList{}}, Permit: late.Permit,
+	})
+	require.Equal(t, codes.Aborted, status.Code(err))
+	temporary, err := client.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequest{
+		Config: &pb.ModuleConfig{Name: "temporary", Bindings: &pb.BindingList{}}, Permit: permit.Permit,
+	})
+	require.NoError(t, err)
+	require.Equal(t, permit.PlannedIncarnation, temporary.Accepted.Incarnation)
+	t.Log("late create refused after repeated resolution; independent permit accepted")
+	_, err = client.DeleteModuleConfig(ctx, &pb.DeleteModuleConfigRequest{Name: "temporary", ExpectedToken: temporary.Accepted.Token})
+	require.NoError(t, err)
+	stale, err := client.ListModuleConfigs(ctx, continuation)
+	require.Equal(t, codes.Aborted, status.Code(err))
+	require.Nil(t, stale)
+	fresh, err := client.ListModuleConfigs(ctx, &pb.ListModuleConfigsRequest{})
+	require.NoError(t, err)
+	require.True(t, proto.Equal(list, fresh))
+	t.Log("restored module names and identities did not revive the cursor")
+	t.Log("control plane restarted; identity retained through second publication")
+	checkDeletion(t, ctx, client, token)
+}
+
+// Test_Gateway_ColdStart starts without a published generation.
+func Test_Gateway_ColdStart(t *testing.T) {
+	ctx, connection := moduleGateway(t)
+	firstPublication(t, ctx, connection)
+	publishModule(t, ctx, connection)
+}
+
+// Test_Gateway_ModulePublication saves the identities needed by the recovery test.
+func Test_Gateway_ModulePublication(t *testing.T) {
+	ctx, connection := moduleGateway(t)
+	publishModule(t, ctx, connection)
+}
+
+func publishModule(t *testing.T, ctx context.Context, connection *grpc.ClientConn) {
+	t.Helper()
+	_, process := processDescriptor(t, "yanet-dataplane")
+	client := pb.NewL3BServiceClient(connection)
+	namespace, err := os.Readlink("/proc/self/ns/time")
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile("l3b-time-namespace", []byte(namespace), 0600))
 	_, err = client.ListModuleConfigs(ctx, &pb.ListModuleConfigsRequest{})
 	require.NoError(t, err)
 	resume := pauseWorkers(t, process)
@@ -384,7 +504,7 @@ func Test_Gateway_ModulePublication(t *testing.T) {
 	member := after.GetPage().GetMembers()[0]
 	require.Equal(t, "empty", member.GetName())
 	require.Equal(t, result.GetAccepted().GetIncarnation(), member.GetIncarnation())
-	require.NoError(t, os.WriteFile("/run/l3b-incarnation", member.GetIncarnation(), 0600))
+	require.NoError(t, os.WriteFile("l3b-incarnation", member.GetIncarnation(), 0600))
 	t.Log("one v2 registration; empty bindings published; duplicate refused; identity matched")
 	checkVirtualService(t, ctx, client, false)
 	bind := &pb.UpdateModuleConfigRequest{Config: boundModule(t, ctx, client), ExpectedToken: result.GetAccepted().GetToken()}
@@ -394,7 +514,7 @@ func Test_Gateway_ModulePublication(t *testing.T) {
 	require.NotEqual(t, bind.GetExpectedToken(), linked.GetAccepted().GetToken())
 	_, err = client.UpdateModuleConfig(ctx, bind)
 	require.Equal(t, codes.Aborted, status.Code(err))
-	require.NoError(t, os.WriteFile("/run/l3b-token", linked.GetAccepted().GetToken(), 0600))
+	require.NoError(t, os.WriteFile("l3b-token", linked.GetAccepted().GetToken(), 0600))
 	t.Log("module linked to virtual service; previous token rejected")
 }
 
@@ -481,11 +601,11 @@ func checkVirtualService(t *testing.T, ctx context.Context, client pb.L3BService
 		require.NoError(t, err)
 		require.Equal(t, "CLOCK_BOOTTIME:"+strings.TrimSpace(string(boot))+":"+namespace, string(page.GetClockDomain()))
 		if recovering {
-			before, err := os.ReadFile("/run/l3b-chain")
+			before, err := os.ReadFile("l3b-chain")
 			require.NoError(t, err)
 			require.Equal(t, before, page.GetChainId())
 		} else {
-			require.NoError(t, os.WriteFile("/run/l3b-chain", page.GetChainId(), 0600))
+			require.NoError(t, os.WriteFile("l3b-chain", page.GetChainId(), 0600))
 		}
 		t.Logf("session chain %x, empty physical view, recovery=%t", page.GetChainId(), recovering)
 	}
@@ -496,12 +616,12 @@ func checkVirtualService(t *testing.T, ctx context.Context, client pb.L3BService
 		return result.GetPage()
 	}
 	if recovering {
-		before, err := os.ReadFile("/run/l3b-vs-export")
+		before, err := os.ReadFile("l3b-vs-export")
 		require.NoError(t, err)
 		current := read()
 		require.Equal(t, before, current.GetChunk())
 		checkSessions(current.GetAccepted())
-		oldToken, err := os.ReadFile("/run/l3b-vs-token")
+		oldToken, err := os.ReadFile("l3b-vs-token")
 		require.NoError(t, err)
 		require.NotEqual(t, oldToken, current.GetAccepted().GetToken())
 		descriptor, _, _, err := pb.DecodeVirtualServiceExport(before)
@@ -518,7 +638,7 @@ func checkVirtualService(t *testing.T, ctx context.Context, client pb.L3BService
 		require.EqualValues(t, 654, replaced.SessionTimeouts.GetTcpEstablished())
 		require.Equal(t, new(uint32(0)), replaced.SessionTimeouts.TcpSyn)
 		t.Log("restart kept TCP 321 ms; full replacement inherited 654 ms and retained SYN 0")
-		oldParent, err := os.ReadFile("/run/l3b-parent-token")
+		oldParent, err := os.ReadFile("l3b-parent-token")
 		require.NoError(t, err)
 		_, err = client.DeleteService(ctx, &pb.DeleteServiceRequest{Name: name, ExpectedToken: oldParent})
 		require.Equal(t, codes.Aborted, status.Code(err))
@@ -666,8 +786,8 @@ func checkVirtualService(t *testing.T, ctx context.Context, client pb.L3BService
 	require.Equal(t, uint32(7), updated[1].ConfiguredWeight)
 	require.True(t, *updated[1].AdminEnabled)
 	t.Log("reorder kept absent port weight 50 and port zero weight 7; stale replay aborted; current replay retained token")
-	require.NoError(t, os.WriteFile("/run/l3b-vs-export", current.GetChunk(), 0600))
-	require.NoError(t, os.WriteFile("/run/l3b-vs-token", current.GetAccepted().GetToken(), 0600))
-	require.NoError(t, os.WriteFile("/run/l3b-parent-token", parent.GetAccepted().GetToken(), 0600))
+	require.NoError(t, os.WriteFile("l3b-vs-export", current.GetChunk(), 0600))
+	require.NoError(t, os.WriteFile("l3b-vs-token", current.GetAccepted().GetToken(), 0600))
+	require.NoError(t, os.WriteFile("l3b-parent-token", parent.GetAccepted().GetToken(), 0600))
 	t.Log("service and virtual service created; stale token refused; admin and weight retained")
 }

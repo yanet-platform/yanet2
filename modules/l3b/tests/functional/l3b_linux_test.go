@@ -489,7 +489,7 @@ func Test_L3bModuleConfig_UpdateProtectsLinkedServiceLookup(t *testing.T) {
 				require.Equal(t, links[0], links[2], "rules naming one service share its link")
 				require.NotEqual(t, links[0], links[1])
 			}
-			require.NoError(t, moduleshm.Free(module))
+			require.NoError(t, moduleshm.Free(agent.Native.Instance, module))
 			require.NoError(t, agent.DeleteObject(objectshm.VirtualServiceObjectType, "other"))
 		})
 	}
@@ -520,7 +520,7 @@ func Test_L3bModuleConfig_UpdateDuringOtherAgentPublication(t *testing.T) {
 			config := (*layout.ModuleConfig)(unsafe.Pointer(module))
 			ids := unsafe.Slice(config.RuleLinkCounterIds.Get(), 2)
 			lost := ids[0] == layout.CounterInvalid || ids[0] != ids[1]
-			err = moduleshm.Free(module)
+			err = moduleshm.Free(updatingAgent.Native.Instance, module)
 			if lost {
 				return fmt.Errorf("a rule lost the counter of the published service: %v", ids)
 			}

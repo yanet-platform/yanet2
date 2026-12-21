@@ -4,6 +4,7 @@ package l3bshm
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"fmt"
 	"math"
@@ -25,8 +26,9 @@ import (
 // The caller serializes mutations and destruction and keeps the table alive
 // until both dataplane generations and Go readers have released this service.
 type VirtualService struct {
-	object *layout.L3bVirtualServiceObject
-	table  *SessionTable
+	instance *zone.Instance
+	object   *layout.L3bVirtualServiceObject
+	table    *SessionTable
 }
 
 // NewVirtualService builds the service without publishing either object.
@@ -60,7 +62,7 @@ func NewReplacement(owner *agent.Agent, generation *zone.Generation, name string
 	if object.VirtualService.SessionTable.Get() != shared {
 		return nil, fmt.Errorf("inconsistent session table for %q", name)
 	}
-	return buildVirtualService(owner, name, config, &SessionTable{object: shared})
+	return buildVirtualService(owner, name, config, &SessionTable{instance: owner.Instance, object: shared})
 }
 
 // RealErrors is the real-scoped prefix of enum l3b_outcome after forwarded.
@@ -107,7 +109,7 @@ func buildVirtualService(owner *agent.Agent, name string, config VirtualServiceC
 		shmalloc.ContextFree(&owner.Agent.MemoryContext, unsafe.Pointer(object), unsafe.Sizeof(*object))
 		return nil, err
 	}
-	m := &VirtualService{object: object, table: table}
+	m := &VirtualService{instance: owner.Instance, object: object, table: table}
 	defer func() {
 		if err != nil {
 			m.destroy()
@@ -238,14 +240,14 @@ func (m *VirtualService) Object() *layout.CpObject {
 //
 // The publisher holds the allocating agent and serializes destruction.
 // A service borrows its table, which must be retired separately.
-func FreeRetired(object *layout.CpObject) error {
+func FreeRetired(ctx context.Context, instance *zone.Instance, object *layout.CpObject) error {
 	switch shm.String(object.Type[:]) {
 	case VirtualServiceObjectType:
-		service := VirtualService{object: (*layout.L3bVirtualServiceObject)(unsafe.Pointer(object))}
-		return service.Free()
+		service := VirtualService{instance: instance, object: (*layout.L3bVirtualServiceObject)(unsafe.Pointer(object))}
+		return service.FreeContext(ctx)
 	case SessionTableObjectType:
-		table := SessionTable{object: (*layout.L3bSessionTableObject)(unsafe.Pointer(object))}
-		return table.Free()
+		table := SessionTable{instance: instance, object: (*layout.L3bSessionTableObject)(unsafe.Pointer(object))}
+		return table.FreeContext(ctx)
 	default:
 		return fmt.Errorf("unexpected L3B object type %q", shm.String(object.Type[:]))
 	}
@@ -253,15 +255,20 @@ func FreeRetired(object *layout.CpObject) error {
 
 // Free preserves the handle when a generation still references the service.
 func (m *VirtualService) Free() error {
+	return m.FreeContext(context.Background())
+}
+
+// FreeContext keeps the handle for retry if the caller stops waiting.
+func (m *VirtualService) FreeContext(ctx context.Context) error {
 	if m.object == nil {
 		return nil
 	}
-	if err := cpconfig.TryDestroyObject(&m.object.CpObject); err != nil {
+	if err := cpconfig.TryDestroyEntityContext(ctx, m.instance, &m.object.CpObject.Entity); err != nil {
 		return err
 	}
 	owner := m.object.CpObject.Entity.Agent.Get()
 	m.destroy()
-	cpconfig.DestroyReleased(owner)
+	cpconfig.DestroyReleasedContext(ctx, m.instance, owner)
 	return nil
 }
 

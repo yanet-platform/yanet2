@@ -70,6 +70,20 @@ Monalive restart starts health-disabled until fresh trusted results are accepted
 Checker-configuration provenance and CP ownership of expiry/effective publication
 remain unchanged. This selects no new configuration transport or message schema.
 
+### Restarting the dataplane
+
+Stop the control plane and other users of the shared mapping before restarting
+the dataplane, even after a crash. Start the dataplane first, then the control
+plane. A control-plane-only restart can reuse a running dataplane.
+Registration fences the previous writer. If startup fails after registration,
+correct the error and restart the control plane. The previous writer cannot
+resume publication.
+
+Upgrade or roll back both binaries together with all mappings closed. The new
+control plane requires a storage lock that older dataplanes do not hold. An
+older dataplane can truncate the file despite a live mapping. Never unlink
+the storage file to bypass a lock.
+
 ### Desired snapshot delivery
 
 Desired snapshots contain the full managed inventory.

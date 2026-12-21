@@ -41,7 +41,7 @@ func attachNative(cfg agent.AttachConfig, name string, opts *options) (*nativeAt
 		zap.Stringer("size", cfg.MemoryRequirements),
 	)
 
-	storage, err := attachReady(path, opts.ReadyDeadline, log)
+	storage, err := attachReady(path, opts, log)
 	if err != nil {
 		return nil, fmt.Errorf("failed to attach to shared memory %q: %w", path, err)
 	}
@@ -51,7 +51,14 @@ func attachNative(cfg agent.AttachConfig, name string, opts *options) (*nativeAt
 			storage.Close(),
 		)
 	}
-	owner, err := agent.AttachGuarded(storage.Instances[instanceID], name, uint64(cfg.MemoryRequirements.Unwrap()), opts.CheckGeneration, opts.RegistrationGuard)
+	instance := storage.Instances[instanceID]
+	guard := opts.RegistrationGuard
+	if opts.CheckGeneration != nil {
+		guard = func() bool {
+			return instance.DataplaneAlive() && (opts.RegistrationGuard == nil || opts.RegistrationGuard())
+		}
+	}
+	owner, err := agent.AttachGuarded(instance, name, uint64(cfg.MemoryRequirements.Unwrap()), opts.CheckGeneration, guard)
 	if err != nil {
 		return nil, errors.Join(
 			fmt.Errorf("failed to attach agent to shared memory: %w", err),
@@ -63,7 +70,12 @@ func attachNative(cfg agent.AttachConfig, name string, opts *options) (*nativeAt
 
 // attachReady waits for an empty file to be sized and for all instances
 // to publish readiness. Other errors fail immediately.
-func attachReady(path string, deadline time.Time, log *zap.Logger) (*zone.Storage, error) {
+func attachReady(path string, opts *options, log *zap.Logger) (*zone.Storage, error) {
+	attach := zone.Attach
+	if opts.CheckGeneration != nil {
+		attach = zone.AttachLive
+	}
+	deadline := opts.ReadyDeadline
 	if deadline.IsZero() {
 		deadline = time.Now().Add(readyTimeout)
 	}
@@ -80,7 +92,7 @@ func attachReady(path string, deadline time.Time, log *zap.Logger) (*zone.Storag
 	var storage *zone.Storage
 	var attachErr error
 	waitErr := retry.RunContext(ctx, func() error {
-		storage, attachErr = zone.Attach(path)
+		storage, attachErr = attach(path)
 		if errors.Is(attachErr, zone.ErrNotReady) {
 			return attachErr
 		}

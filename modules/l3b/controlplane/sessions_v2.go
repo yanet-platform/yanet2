@@ -141,11 +141,11 @@ func (m *ModulePublisher) ListSessions(ctx context.Context, request *pb.ListSess
 	if err != nil {
 		return nil, err
 	}
-	generation, err := m.pinCurrent()
+	generation, err := m.pin(ctx, false)
 	if err != nil {
 		return nil, err
 	}
-	defer generation.Release()
+	defer generation.ReleaseContext(ctx)
 	cursor, err := m.openCursor(sessionCursor, pb.Kind_KIND_VIRTUAL_SERVICE, request.GetCursor(), sessionCursorBody)
 	if err != nil {
 		return nil, err

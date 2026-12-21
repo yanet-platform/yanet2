@@ -23,7 +23,7 @@ import (
 // recordingBackend serves single overridden calls. An unexpected call reaches
 // the nil embedded interface and fails the test by panicking.
 type recordingBackend struct {
-	l3b.BackendV2
+	l3bpb.L3BServiceServer
 
 	sessions  *l3bpb.ListSessionsRequest
 	response  *l3bpb.ListSessionsResponse
@@ -34,7 +34,7 @@ type recordingBackend struct {
 }
 
 type permitRecorder struct {
-	l3b.BackendV2
+	l3bpb.UnimplementedL3BServiceServer
 	Names chan string
 }
 

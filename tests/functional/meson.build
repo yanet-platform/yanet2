@@ -12,17 +12,4 @@ if yanet_go_binaries and native_layout_enabled and host_machine.cpu_family() == 
     build_always_stale: true,
     depends: go_proto_targets,
   )
-
-  custom_target(
-    'l3b-supervisor',
-    output: 'l3b-supervisor',
-    command: [
-      go, 'build', '-buildvcs=false', '-o', '@OUTPUT@',
-      meson.project_source_root() / 'modules/l3b/cmd/l3b-supervisor',
-    ],
-    env: l3b_guest_env,
-    build_by_default: true,
-    build_always_stale: true,
-    depends: go_proto_targets,
-  )
 endif

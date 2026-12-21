@@ -4,6 +4,7 @@
 package l3bshm
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"net/netip"
@@ -17,6 +18,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
 )
 
@@ -32,7 +34,12 @@ type DestinationFilterRule struct {
 }
 
 // NewConfig constructs an immutable module with borrowed named service links.
-func NewConfig(owner *agent.Agent, name string, rules []DestinationFilterRule) (_ *layout.CpModule, err error) {
+func NewConfig(owner *agent.Agent, name string, rules []DestinationFilterRule) (*layout.CpModule, error) {
+	return NewConfigContext(context.Background(), owner, name, rules)
+}
+
+// NewConfigContext permits cancellation while pinning the service counters.
+func NewConfigContext(ctx context.Context, owner *agent.Agent, name string, rules []DestinationFilterRule) (_ *layout.CpModule, err error) {
 	if err := cpconfig.CheckModuleNames("l3b", name); err != nil {
 		return nil, err
 	}
@@ -81,7 +88,7 @@ func NewConfig(owner *agent.Agent, name string, rules []DestinationFilterRule) (
 			return nil, shmalloc.ErrNoMemory
 		}
 		config.RuleLinkCounterIds.Set(&counters[0])
-		generation, err := owner.Instance.Pin()
+		generation, err := owner.Instance.PinContext(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -91,7 +98,7 @@ func NewConfig(owner *agent.Agent, name string, rules []DestinationFilterRule) (
 				counters[idx] = cpconfig.LookupCounter(&object.LinkCounterRegistry, "packets")
 			}
 		}
-		generation.Release()
+		generation.ReleaseContext(ctx)
 		if err := buildDestination(config, rules); err != nil {
 			return nil, err
 		}
@@ -101,16 +108,21 @@ func NewConfig(owner *agent.Agent, name string, rules []DestinationFilterRule) (
 }
 
 // Free preserves ownership while a published generation references the module.
-func Free(module *layout.CpModule) error {
+func Free(instance *zone.Instance, module *layout.CpModule) error {
+	return FreeContext(context.Background(), instance, module)
+}
+
+// FreeContext leaves the module for a later sweep if the caller stops waiting.
+func FreeContext(ctx context.Context, instance *zone.Instance, module *layout.CpModule) error {
 	if module == nil {
 		return nil
 	}
-	if err := cpconfig.TryDestroyModule(module); err != nil {
+	if err := cpconfig.TryDestroyEntityContext(ctx, instance, &module.Entity); err != nil {
 		return err
 	}
 	owner := module.Entity.Agent.Get()
 	destroy((*layout.ModuleConfig)(unsafe.Pointer(module)))
-	cpconfig.DestroyReleased(owner)
+	cpconfig.DestroyReleasedContext(ctx, instance, owner)
 	return nil
 }
 

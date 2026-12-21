@@ -1,6 +1,7 @@
 package l3b
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -61,7 +62,8 @@ func mssLimits(steps []MSSStep) (mssSettings, error) {
 }
 
 // A restart must not silently change a step already serving traffic.
-func (m mssSettings) Check(generation *zone.Generation) error {
+func (m mssSettings) Check(generation *zone.Generation, options []cpconfig.UpdateOption) error {
+	missing := len(m)
 	for _, entry := range generation.Modules() {
 		if entry.Type != "set_mss" {
 			continue
@@ -74,11 +76,17 @@ func (m mssSettings) Check(generation *zone.Generation) error {
 		if !wanted || entry.Agent != "l3b" || module == nil || (*layout.SetMssConfig)(unsafe.Pointer(module)).Limit != limit {
 			return fmt.Errorf("set_mss %q conflicts with accepted configuration", entry.Name)
 		}
+		missing--
+	}
+	if missing > 0 && generation.Gen != nil {
+		if dp := generation.Gen.DpConfig.Get(); dp != nil && dp.ExternalWorkerRounds && !cpconfig.HasDelivery(options) {
+			return cpconfig.ErrNeedsDelivery
+		}
 	}
 	return nil
 }
 
-// Without a publication, startup has no commit check to catch a concurrent takeover.
+// A writer can lose ownership while the workers acknowledge the publication.
 func checkStartupOwner(owner *agent.Agent) error {
 	control := owner.Instance.Cp
 	deadline := time.Now().Add(250 * time.Millisecond)
@@ -89,6 +97,9 @@ func checkStartupOwner(owner *agent.Agent) error {
 		time.Sleep(time.Millisecond)
 	}
 	defer shm.UnlockSpin(&control.AgentLock.Locked)
+	if !owner.Instance.DataplaneAlive() {
+		return zone.ErrNotReady
+	}
 	if !agent.IsCurrent(control, owner) {
 		return cpconfig.ErrSupersededOwner
 	}
@@ -97,22 +108,22 @@ func checkStartupOwner(owner *agent.Agent) error {
 
 func (m mssSettings) Install(owner *agent.Agent, options []cpconfig.UpdateOption) (err error) {
 	if len(m) == 0 {
-		return checkStartupOwner(owner)
+		return nil
 	}
-	generation, err := pinOwner(owner, true)
+	generation, err := pinOwner(context.Background(), owner, true)
 	if err != nil {
 		return err
 	}
-	defer cpconfig.DestroyReleased(owner.Agent)
+	defer cpconfig.DestroyReleasedIn(owner.Instance, owner.Agent)
 	defer generation.Release()
-	if err := m.Check(generation); err != nil {
+	if err := m.Check(generation, options); err != nil {
 		return err
 	}
 	var candidates []*layout.CpModule
 	defer func() {
 		if err != nil {
 			for _, module := range candidates {
-				err = errors.Join(err, l3bshm.FreeSetMSS(module))
+				err = errors.Join(err, l3bshm.FreeSetMSS(owner.Instance, module))
 			}
 		}
 	}()
@@ -127,7 +138,7 @@ func (m mssSettings) Install(owner *agent.Agent, options []cpconfig.UpdateOption
 		candidates = append(candidates, module)
 	}
 	if len(candidates) == 0 {
-		return checkStartupOwner(owner)
+		return nil
 	}
 	check := cpconfig.WithGenerationCheck(func(old, _ *layout.CpConfigGen) error {
 		if old != generation.Gen {

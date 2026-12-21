@@ -107,9 +107,8 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 	options := cpconfig.WithDelivery(dataplane.Deliver)
 	module, err := l3b.NewL3BModule(config, l3b.WithUpdateOptions(options))
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, module.Close()) })
+	dataplane.BindModule(t, module)
 	require.NotSame(t, originalInstance.Dp, module.NativeAgent().Instance.Dp)
-	require.NoError(t, dataplane.UseAllocatorMapping(module.NativeAgent().Instance))
 	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), nil, options))
 
 	listener := bufconn.Listen(1 << 20)

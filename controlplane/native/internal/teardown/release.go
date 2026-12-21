@@ -18,13 +18,15 @@ import (
 // superseded agents the free left unreferenced: a retired generation is
 // published nowhere, so no later holder may come to do it. The caller
 // holds neither the agent lock nor an allocator lock.
-func ReleaseGeneration(cp *layout.CpConfig, gen *layout.CpConfigGen) {
+func ReleaseGeneration(cp *layout.CpConfig, gen *layout.CpConfigGen, lock func(*uint32) bool) {
 	if atomic.AddUint64(&gen.Refcnt, ^uint64(0)) != 0 {
 		return
 	}
 	FreeGeneration(cp, gen)
 
-	shm.LockSpin(&cp.AgentLock.Locked)
+	if !lock(&cp.AgentLock.Locked) {
+		return
+	}
 	defer shm.UnlockSpin(&cp.AgentLock.Locked)
 	SweepAgentsLocked(cp)
 }

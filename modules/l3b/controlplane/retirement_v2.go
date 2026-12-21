@@ -2,7 +2,7 @@ package l3b
 
 import (
 	"context"
-	"os"
+	"errors"
 	"sync/atomic"
 	"unsafe"
 
@@ -36,11 +36,11 @@ func (m *ModulePublisher) ReclaimSessions(ctx context.Context) error {
 		return status.Error(codes.Unavailable, "module publisher busy")
 	}
 	defer m.release()
-	generation, err := m.pin(true)
+	generation, err := m.pin(ctx, true)
 	if err != nil {
 		return err
 	}
-	defer m.finishWrite(generation)
+	defer m.finishWrite(ctx, generation)
 	// An adoption stamp may predate a recovered head in the same generation.
 	config := m.owner.Instance.Dp
 	workers := unsafe.Slice(config.Workers.Get(), config.WorkerCount)
@@ -54,9 +54,13 @@ func (m *ModulePublisher) ReclaimSessions(ctx context.Context) error {
 			// Startup settled any mismatched head. A second interruption
 			// may have left only part of the roster with a request.
 			control := m.owner.Instance.Cp
-			shm.LockSpin(&control.AgentLock.Locked)
+			if !m.owner.Instance.LockContext(ctx, &control.AgentLock.Locked) {
+				return publicationError(errors.Join(ctx.Err(), zone.ErrNotReady))
+			}
 			defer shm.UnlockSpin(&control.AgentLock.Locked)
-			shm.LockSpin(&control.GenLock.Locked)
+			if !m.owner.Instance.LockContext(ctx, &control.GenLock.Locked) {
+				return publicationError(errors.Join(ctx.Err(), zone.ErrNotReady))
+			}
 			defer shm.UnlockSpin(&control.GenLock.Locked)
 			if !agent.IsCurrent(control, m.owner) || control.CpConfigGen.Load() != generation.Gen {
 				return status.Error(codes.Unavailable, "session growth lost authority")
@@ -86,7 +90,12 @@ func (m *ModulePublisher) ReclaimSessions(ctx context.Context) error {
 			return status.Error(codes.Unavailable, "missing session layer")
 		}
 		if table.Table.Stale.Load() != nil {
-			m.releaseDetached(generation, table)
+			if err := m.releaseDetached(ctx, generation, table); err != nil {
+				return publicationError(err)
+			}
+			if err := ctx.Err(); err != nil {
+				return status.FromContextError(err).Err()
+			}
 			continue
 		}
 		// Only sample the watermark after all former front writers have drained.
@@ -125,18 +134,27 @@ func (m *ModulePublisher) ReclaimSessions(ctx context.Context) error {
 	return nil
 }
 
-func (m *ModulePublisher) releaseDetached(generation *zone.Generation, table *layout.L3bSessionTableObject) {
+func (m *ModulePublisher) releaseDetached(ctx context.Context, generation *zone.Generation, table *layout.L3bSessionTableObject) error {
 	control := m.owner.Instance.Cp
-	lock := shm.LockPid(&control.ConfigLock, int32(os.Getpid()))
+	lock := m.owner.Instance.LockConfig(ctx)
+	if lock == nil {
+		return errors.Join(ctx.Err(), zone.ErrNotReady)
+	}
 	defer lock.Unlock()
-	shm.LockSpin(&control.AgentLock.Locked)
+	if !m.owner.Instance.LockContext(ctx, &control.AgentLock.Locked) {
+		return errors.Join(ctx.Err(), zone.ErrNotReady)
+	}
 	current := agent.IsCurrent(control, m.owner) && control.CpConfigGen.Load() == generation.Gen
 	// Each live generation holds one registry reference. The only remaining
 	// generation was installed after detachment, so none of its pins saw back.
 	stale := table.Table.Stale.Load()
-	if !current || stale == nil || table.Table.Head.Load().Next.Load() != nil || atomic.LoadUint64(&table.CpObject.Entity.ConfigItem.Refcnt) != 1 {
+	if !current {
 		shm.UnlockSpin(&control.AgentLock.Locked)
-		return
+		return zone.ErrNotReady
+	}
+	if stale == nil || table.Table.Head.Load().Next.Load() != nil || atomic.LoadUint64(&table.CpObject.Entity.ConfigItem.Refcnt) != 1 {
+		shm.UnlockSpin(&control.AgentLock.Locked)
+		return nil
 	}
 	// Claim the allocation once, before a successor can attach. ConfigLock
 	// prevents another growth from committing before FreeLayer completes.
@@ -145,4 +163,5 @@ func (m *ModulePublisher) releaseDetached(generation *zone.Generation, table *la
 	statemap.FreeLayer(&table.CpObject.Entity.MemoryContext, stale)
 	table.Table.Stale.Store(nil)
 	atomic.StoreUint32(&table.Retirement, objectshm.LayerLive)
+	return nil
 }

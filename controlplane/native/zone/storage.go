@@ -29,6 +29,8 @@ import (
 	"syscall"
 	"unsafe"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 )
 
@@ -52,6 +54,7 @@ var ErrVersionMismatch = errors.New("dataplane shared memory version differs")
 // Storage is the storage file of one dataplane mapped into this process.
 type Storage struct {
 	data []byte
+	file *os.File
 	// borrowed marks memory this package did not map.
 	borrowed bool
 	// Instances holds the dataplane instances, one per NUMA node.
@@ -61,9 +64,11 @@ type Storage struct {
 // Instance is one dataplane instance: its dataplane zone and the
 // control-plane zone that follows it.
 type Instance struct {
-	Index int
-	Dp    *layout.DpConfig
-	Cp    *layout.CpConfig
+	Index         int
+	file          *os.File
+	nativeWorkers bool
+	Dp            *layout.DpConfig
+	Cp            *layout.CpConfig
 	// memory is the instance's whole storage extent.
 	memory            []byte
 	counterSelections counterSelectionCache
@@ -71,11 +76,35 @@ type Instance struct {
 
 // Attach maps the storage file at path and finds its ready instances.
 func Attach(path string) (*Storage, error) {
+	return attach(path, false)
+}
+
+// AttachLive binds native workers to the process holding their storage lock.
+func AttachLive(path string) (*Storage, error) {
+	return attach(path, true)
+}
+
+func attach(path string, live bool) (*Storage, error) {
 	file, err := os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
 		return nil, err
 	}
-	defer file.Close()
+	defer func() {
+		if file != nil {
+			_ = file.Close()
+		}
+	}()
+	if live {
+		// dataplane_init must own both bytes before it may truncate the
+		// inode. Hold a shared lock on the first until after unmapping.
+		lock := unix.Flock_t{Type: unix.F_RDLCK, Len: 1}
+		if err := unix.FcntlFlock(file.Fd(), unix.F_OFD_SETLK, &lock); err != nil {
+			if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EACCES) {
+				return nil, ErrNotReady
+			}
+			return nil, fmt.Errorf("pin dataplane storage: %w", err)
+		}
+	}
 	info, err := file.Stat()
 	if err != nil {
 		return nil, err
@@ -95,11 +124,56 @@ func Attach(path string) (*Storage, error) {
 		return nil, &os.PathError{Op: "map", Path: path, Err: err}
 	}
 	m := &Storage{data: data}
+	if live {
+		m.file = file
+		file = nil
+	}
 	if err := m.findInstances(); err != nil {
 		_ = m.Close()
 		return nil, err
 	}
+	if live {
+		for _, instance := range m.Instances {
+			if !instance.DataplaneAlive() {
+				return nil, errors.Join(ErrNotReady, m.Close())
+			}
+		}
+	}
 	return m, nil
+}
+
+// MonitorsDataplane reports whether publication requires a verified owner.
+func (m *Instance) MonitorsDataplane() bool {
+	return m != nil && m.nativeWorkers && m.file != nil
+}
+
+// DataplaneAlive checks the open-file-description lock held by the
+// dataplane mapping. A new dataplane cannot take over while attached.
+func (m *Instance) DataplaneAlive() bool {
+	if !m.nativeWorkers {
+		return true
+	}
+	if m.file == nil {
+		return false
+	}
+	lock, err := m.ownerLock()
+	return err == nil && lock.Type == unix.F_WRLCK && lock.Pid == -1 && lock.Start == 1 && lock.Len == 1
+}
+
+// DataplaneExited permits abandoning a pending proposal only after confirmed
+// loss of the mapping. A failed query or an unmonitored attach proves nothing.
+func (m *Instance) DataplaneExited() bool {
+	if !m.MonitorsDataplane() {
+		return false
+	}
+	lock, err := m.ownerLock()
+	return err == nil && lock.Type == unix.F_UNLCK
+}
+
+func (m *Instance) ownerLock() (unix.Flock_t, error) {
+	lock := unix.Flock_t{Type: unix.F_WRLCK, Start: 1, Len: 1}
+	err := unix.FcntlFlock(m.file.Fd(), unix.F_OFD_GETLK, &lock)
+	return lock, err
 }
 
 // FromMemory reads a storage that is already in this process's memory,
@@ -125,7 +199,11 @@ func (m *Storage) Close() error {
 	if m.borrowed || data == nil {
 		return nil
 	}
-	return syscall.Munmap(data)
+	err := syscall.Munmap(data)
+	if m.file != nil {
+		err = errors.Join(err, m.file.Close())
+	}
+	return err
 }
 
 // Contains reports whether size bytes at address lie inside the mapping.
@@ -190,10 +268,12 @@ func (m *Storage) findInstances() error {
 			return fmt.Errorf("instance %d: control-plane zone outside the instance", idx)
 		}
 		m.Instances = append(m.Instances, &Instance{
-			Index:  idx,
-			Dp:     dp,
-			Cp:     cp,
-			memory: memory,
+			Index:         idx,
+			file:          m.file,
+			nativeWorkers: dp.WorkerCount != 0 && !dp.ExternalWorkerRounds,
+			Dp:            dp,
+			Cp:            cp,
+			memory:        memory,
 		})
 		offset += uintptr(dp.StorageSize)
 	}

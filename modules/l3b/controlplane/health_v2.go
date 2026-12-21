@@ -290,48 +290,37 @@ func (m *ModulePublisher) OpenHealthStream(ctx context.Context, request *pb.Open
 		return nil, err
 	}
 	defer stream.ReleaseWriter()
-	defer m.state.Release(1)
 	next := *stream
+	m.state.Release(1)
 	next.Stream, next.Activation = newIdentity(), bytes.Clone(request.GetActivationId())
 	next.Sequence, next.Gap = 0, false
-	_, err = m.publishHealth(ctx, &next, func() error {
-		next.Receipts = map[uint64]observationReceipt{}
-		next.Checks = maps.Clone(stream.Checks)
-		for key, check := range next.Checks {
-			next.Checks[key] = checkerState{Timeout: check.Timeout, Retries: check.Retries, MaxAge: check.MaxAge}
-		}
-		return nil
-	})
+	next.Receipts = map[uint64]observationReceipt{}
+	reset := make(map[checkerKey]checkerState, len(next.Checks))
+	for key, check := range next.Checks {
+		reset[key] = checkerState{Timeout: check.Timeout, Retries: check.Retries, MaxAge: check.MaxAge}
+	}
+	next.Checks = reset
+	if err := m.lock(ctx); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+	defer m.release()
+	_, err = m.publishHealth(ctx, &next, nil)
 	if err != nil {
 		return nil, err
 	}
 	return &pb.OpenHealthStreamResponse{StreamId: bytes.Clone(next.Stream), ValidForMs: next.Lease}, nil
 }
 
-func (m *ModulePublisher) publishHealth(ctx context.Context, next *healthStream, prepare func() error) ([]byte, error) {
-	// The stream is admitted. Wait for the previous switch without holding
-	// state, then build against the current generation, not a stale export.
-	m.state.Release(1)
-	err := func() error {
-		defer func() { _ = m.state.Acquire(context.Background(), 1) }()
-		if err := prepare(); err != nil {
-			return err
-		}
-		if err := m.writer.Acquire(ctx, 1); err != nil {
-			return status.FromContextError(err).Err()
-		}
-		return nil
-	}()
+func (m *ModulePublisher) publishHealth(ctx context.Context, next *healthStream, checks []*pb.CheckerEvidence) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+	generation, err := m.pin(ctx, true)
 	if err != nil {
 		return nil, err
 	}
-	defer m.writer.Release(1)
-	generation, err := m.pin(true)
-	if err != nil {
-		return nil, err
-	}
-	defer m.finishWrite(generation)
-	page, _, now, err := m.healthSnapshot(generation, next, next.Activation)
+	defer m.finishWrite(ctx, generation)
+	page, states, now, err := m.healthSnapshot(generation, next, next.Activation)
 	if err != nil {
 		return nil, err
 	}
@@ -339,6 +328,8 @@ func (m *ModulePublisher) publishHealth(ctx context.Context, next *healthStream,
 		next.Opened = now
 	} else if now >= next.Deadline {
 		return nil, status.Error(codes.FailedPrecondition, "fresh observation stream required")
+	} else if err := next.Observe(checks, page.GetAccepted().GetIncarnation(), states, now); err != nil {
+		return nil, err
 	}
 	next.Deadline = now + uint64(next.Lease)
 	if generation.Gen.Gen == math.MaxUint64 {
@@ -371,17 +362,21 @@ func (m *ModulePublisher) submitHealth(ctx context.Context, input healthInput) (
 	if !query {
 		defer stream.ReleaseWriter()
 	}
-	defer m.state.Release(1)
+	stateHeld := true
+	defer func() {
+		if stateHeld {
+			m.state.Release(1)
+		}
+	}()
 	if !bytes.Equal(header.GetStreamId(), stream.Stream) || !bytes.Equal(header.GetActivationId(), stream.Activation) || string(header.GetConfigRevision()) != stream.Revision {
 		return nil, status.Error(codes.Aborted, "stale observation context")
 	}
-	generation, err := m.pinPublished(false)
+	generation, err := m.pinPublished(ctx, false)
 	if err != nil {
 		return nil, err
 	}
-	page, states, now, err := m.healthSnapshot(generation, stream, header.GetActivationId())
-	incarnation := page.GetAccepted().GetIncarnation()
-	generation.Release()
+	_, _, now, err := m.healthSnapshot(generation, stream, header.GetActivationId())
+	generation.ReleaseContext(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -427,11 +422,22 @@ func (m *ModulePublisher) submitHealth(ctx context.Context, input healthInput) (
 			return nil, status.Error(codes.InvalidArgument, "empty checker delta")
 		}
 	}
+	// Waiting for the writer must not make a future probe valid.
+	for _, check := range checks {
+		if check.GetProbeCompletedMs() > now {
+			return nil, status.Error(codes.InvalidArgument, "probe completed after admission")
+		}
+	}
 	next := *stream
 	next.Sequence = sequence
-	publication, err := m.publishHealth(ctx, &next, func() error {
-		return next.Observe(checks, incarnation, states, now)
-	})
+	// Wait for the previous switch without blocking receipt and status reads.
+	stateHeld = false
+	m.state.Release(1)
+	if err := m.lock(ctx); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+	defer m.release()
+	publication, err := m.publishHealth(ctx, &next, checks)
 	if err != nil {
 		return nil, err
 	}

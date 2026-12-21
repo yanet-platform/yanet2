@@ -1,6 +1,7 @@
 package l3b
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -143,7 +144,7 @@ func sampleIndex(generation *layout.CpConfigGen, record *layout.L3bVirtualServic
 	return index
 }
 
-func (m *sampleContext) Capture(owner *agent.Agent, generation *layout.CpConfigGen, prior *adaptiveState, frontSize uint32) error {
+func (m *sampleContext) Capture(ctx context.Context, owner *agent.Agent, generation *layout.CpConfigGen, prior *adaptiveState, frontSize uint32) error {
 	dp := owner.Instance.Dp
 	table := prior.Record().VirtualService.SessionTable.Get()
 	if table == nil || table.WorkerCount == 0 || uint64(table.WorkerCount) != dp.WorkerCount ||
@@ -175,7 +176,7 @@ func (m *sampleContext) Capture(owner *agent.Agent, generation *layout.CpConfigG
 		return errIncomplete
 	}
 	m.cohort = cohort.Sum(nil)
-	return m.Check()
+	return m.Check(ctx)
 }
 
 // Both confirmation and installation call this with AgentLock then GenLock held.
@@ -203,11 +204,15 @@ func (m *sampleContext) CheckLocked() error {
 	return nil
 }
 
-func (m *sampleContext) Check() error {
+func (m *sampleContext) Check(ctx context.Context) error {
 	control := m.owner.Instance.Cp
-	shm.LockSpin(&control.AgentLock.Locked)
+	if !m.owner.Instance.LockContext(ctx, &control.AgentLock.Locked) {
+		return cmp.Or(ctx.Err(), errIncomplete)
+	}
 	defer shm.UnlockSpin(&control.AgentLock.Locked)
-	shm.LockSpin(&control.GenLock.Locked)
+	if !m.owner.Instance.LockContext(ctx, &control.GenLock.Locked) {
+		return cmp.Or(ctx.Err(), errIncomplete)
+	}
 	defer shm.UnlockSpin(&control.GenLock.Locked)
 	return m.CheckLocked()
 }
@@ -263,7 +268,7 @@ func (m *sampleContext) CollectSample(ctx context.Context, ticket uint64) ([]big
 					}
 				}
 			case <-poll.C:
-				if gen.CpConfig.Get().CpConfigGen.Load() != gen {
+				if gen.CpConfig.Get().CpConfigGen.Load() != gen || !m.owner.Instance.DataplaneAlive() {
 					return nil, errIncomplete
 				}
 			}
@@ -286,11 +291,11 @@ func (m *ModulePublisher) RecomputeWLC(ctx context.Context) error {
 		return errIncomplete
 	}
 	defer m.release()
-	generation, err := m.pinCurrent()
+	generation, err := m.pin(ctx, false)
 	if err != nil {
 		return err
 	}
-	generation.Release()
+	generation.ReleaseContext(ctx)
 	if m.sampling {
 		return errIncomplete
 	}
@@ -314,11 +319,11 @@ func (m *ModulePublisher) RecomputeWLC(ctx context.Context) error {
 }
 
 func (m *ModulePublisher) recompute(ctx context.Context, name string) error {
-	generation, err := m.pin(true)
+	generation, err := m.pin(ctx, true)
 	if err != nil {
 		return err
 	}
-	defer m.finishWrite(generation)
+	defer m.finishWrite(ctx, generation)
 	gen := generation.Gen
 	view, record, err := m.virtualView(generation, name)
 	if err != nil {
@@ -347,7 +352,7 @@ func (m *ModulePublisher) recompute(ctx context.Context, name string) error {
 	}
 	slots, _ := view.Geometry()
 	attempt = new(sampleContext)
-	err = attempt.Capture(m.owner, gen, prior, slots)
+	err = attempt.Capture(ctx, m.owner, gen, prior, slots)
 	if err != nil {
 		return err
 	}
@@ -365,8 +370,11 @@ func (m *ModulePublisher) recompute(ctx context.Context, name string) error {
 	if !busy {
 		m.serial++
 	}
-	if m.adaptive[name] != prior || !prior.Matches(record, m.selectors[name]) || attempt.Check() != nil {
+	if m.adaptive[name] != prior || !prior.Matches(record, m.selectors[name]) {
 		return errIncomplete
+	}
+	if err := attempt.Check(ctx); err != nil {
+		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -399,7 +407,7 @@ func (m *ModulePublisher) recompute(ctx context.Context, name string) error {
 	}
 	// Adjudication resets the streak once, even if installation fails. The
 	// prior observation and committed builder stay in place until success.
-	if err := attempt.Check(); err != nil {
+	if err := attempt.Check(ctx); err != nil {
 		return err
 	}
 	next, unchanged := prior.ValidSample(result, attempt.Cohort())
@@ -489,9 +497,13 @@ func sameWeights(active map[string]uint32, calculated []wlc.Weight) bool {
 
 func (m *ModulePublisher) confirm(ctx context.Context, attempt *sampleContext, name string, next *adaptiveState) error {
 	control := m.owner.Instance.Cp
-	shm.LockSpin(&control.AgentLock.Locked)
+	if !m.owner.Instance.LockContext(ctx, &control.AgentLock.Locked) {
+		return cmp.Or(ctx.Err(), errIncomplete)
+	}
 	defer shm.UnlockSpin(&control.AgentLock.Locked)
-	shm.LockSpin(&control.GenLock.Locked)
+	if !m.owner.Instance.LockContext(ctx, &control.GenLock.Locked) {
+		return cmp.Or(ctx.Err(), errIncomplete)
+	}
 	defer shm.UnlockSpin(&control.GenLock.Locked)
 	if attempt.CheckLocked() != nil || !next.Matches(m.adaptive[name].Record(), m.selectors[name]) {
 		return errIncomplete

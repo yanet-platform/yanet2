@@ -10,7 +10,6 @@ import (
 	"maps"
 	"math"
 	"net/netip"
-	"os"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -20,7 +19,6 @@ import (
 	"github.com/yanet-platform/xnetip"
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"golang.org/x/sync/semaphore"
-	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -60,7 +58,7 @@ type ModulePublisher struct {
 	permitOrigin   time.Time
 	inventories    map[inventoryScope]*nameInventory
 	views          map[string]*virtualView
-	recoveryFailed atomic.Bool
+	unavailable    atomic.Bool
 	pendingGrowth  string
 	cursorKey      []byte
 	cursorSigner   ed25519.PrivateKey
@@ -77,37 +75,37 @@ type ModulePublisher struct {
 }
 
 // NewModulePublisher starts a new permit domain on a matching native layout.
+//
+// For native workers, attach the owner through zone.AttachLive.
 func NewModulePublisher(owner *agent.Agent, options ...cpconfig.UpdateOption) *ModulePublisher {
-	return newPublisher(owner, nil, options).Recover()
+	m := newPublisher(owner, nil, options)
+	return m.recover()
 }
 
-// Only a pending publisher can bind an owner or recover its inventory.
-type pendingPublisher struct{ *ModulePublisher }
-
-func (m pendingPublisher) Recover() *ModulePublisher {
+func (m *ModulePublisher) recover() *ModulePublisher {
 	if err := m.recoverInventories(); err != nil {
-		m.recoveryFailed.Store(true)
+		m.unavailable.Store(true)
 	} else if err := m.FinishGrowth(); err != nil {
-		m.recoveryFailed.Store(true)
+		m.unavailable.Store(true)
 	}
-	return m.ModulePublisher
+	return m
 }
 
-func newPublisher(owner *agent.Agent, health map[string]*healthStream, options []cpconfig.UpdateOption) pendingPublisher {
+func newPublisher(owner *agent.Agent, health map[string]*healthStream, options []cpconfig.UpdateOption) *ModulePublisher {
 	defaults, _ := (PolicyConfig{}).Resolve()
-	return pendingPublisher{&ModulePublisher{
+	return &ModulePublisher{
 		owner: owner, health: health, options: options,
 		permits: map[string]modulePermit{}, permitOrigin: time.Now(),
 		cleanupPages: map[*layout.CpObject]*pb.VsStatusPage{},
 		selectors:    map[string]*wlc.Selector{}, adaptive: map[string]*adaptiveState{},
 		cursorKey: newIdentity(), cursorSigner: ed25519.NewKeyFromSeed(newIdentity()), sessionDefault: uint32(layout.L3sIndexSize),
 		writer: semaphore.NewWeighted(1), state: semaphore.NewWeighted(1), admissionWait: 100 * time.Millisecond, policy: defaults,
-	}}
+	}
 }
 
 // Recovery failure takes precedence over request validation and lookup.
 func (m *ModulePublisher) RecoveryError() error {
-	if m.recoveryFailed.Load() {
+	if m.unavailable.Load() {
 		return status.Error(codes.Unavailable, "accepted inventory unavailable")
 	}
 	return nil
@@ -168,12 +166,15 @@ func (m *ModulePublisher) admit(ctx context.Context, lock func(context.Context) 
 }
 
 // NewHealthPublisher binds the attachment to its trusted observation sources.
+//
+// For native workers, attach the owner through zone.AttachLive.
 func NewHealthPublisher(owner *agent.Agent, assignments []HealthAssignment, options ...cpconfig.UpdateOption) (*ModulePublisher, error) {
 	health, err := configureHealth(assignments)
 	if err != nil {
 		return nil, err
 	}
-	return newPublisher(owner, health, options).Recover(), nil
+	m := newPublisher(owner, health, options)
+	return m.recover(), nil
 }
 
 // Bind client tokens to this owner without rewriting the accepted objects.
@@ -221,54 +222,55 @@ func workerAdopted(config *layout.DpConfig, worker *layout.DpWorker, expected *l
 		(config.ExternalWorkerRounds || atomic.LoadUint64(&worker.Gen) == generation.Gen)
 }
 
-func (m *ModulePublisher) pinCurrent() (*zone.Generation, error) {
-	return m.pin(false)
-}
-
-func (m *ModulePublisher) pinPublished(writing bool) (*zone.Generation, error) {
+func (m *ModulePublisher) pinPublished(ctx context.Context, writing bool) (*zone.Generation, error) {
 	if err := m.RecoveryError(); err != nil {
 		return nil, err
 	}
-	if descriptor, supervised := os.LookupEnv("YANET_L3B_DATAPLANE_PIDFD"); supervised {
-		if descriptor != "3" || unix.PidfdSendSignal(3, 0, nil, 0) != nil {
-			return nil, status.Error(codes.Unavailable, "dataplane process unavailable")
-		}
-		if events, err := unix.Poll([]unix.PollFd{{Fd: 3, Events: unix.POLLIN}}, 0); err != nil || events != 0 {
-			return nil, status.Error(codes.Unavailable, "dataplane process unavailable")
-		}
-	}
-	return pinOwner(m.owner, writing)
+	return pinOwner(ctx, m.owner, writing)
 }
 
 // Keep the allocator alive through candidate cleanup on supersession.
-func pinOwner(owner *agent.Agent, writing bool) (*zone.Generation, error) {
-	generation, err := owner.Instance.Pin()
+func pinOwner(ctx context.Context, owner *agent.Agent, writing bool) (*zone.Generation, error) {
+	instance := owner.Instance
+	if !instance.DataplaneAlive() {
+		return nil, status.Error(codes.Unavailable, "dataplane process unavailable")
+	}
+	generation, err := instance.PinContext(ctx)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, status.FromContextError(ctx.Err()).Err()
+		}
 		return nil, status.Error(codes.Unavailable, err.Error())
 	}
-	control := owner.Instance.Cp
-	shm.LockSpin(&control.AgentLock.Locked)
+	control := instance.Cp
+	if !instance.LockContext(ctx, &control.AgentLock.Locked) {
+		generation.ReleaseContext(ctx)
+		if ctx.Err() != nil {
+			return nil, status.FromContextError(ctx.Err()).Err()
+		}
+		return nil, status.Error(codes.Unavailable, "dataplane process unavailable")
+	}
 	current := agent.IsCurrent(control, owner)
 	if current && writing {
 		atomic.AddUint64(&owner.Agent.LoadedEntityCount, 1)
 	}
 	shm.UnlockSpin(&control.AgentLock.Locked)
 	if !current {
-		generation.Release()
+		generation.ReleaseContext(ctx)
 		return nil, status.Error(codes.Unavailable, cpconfig.ErrSupersededOwner.Error())
 	}
 	return generation, nil
 }
 
-func (m *ModulePublisher) pin(writing bool) (*zone.Generation, error) {
-	generation, err := m.pinPublished(writing)
+func (m *ModulePublisher) pin(ctx context.Context, writing bool) (*zone.Generation, error) {
+	generation, err := m.pinPublished(ctx, writing)
 	if err != nil {
 		return nil, err
 	}
 	if workerAdoption(m.owner.Instance.Dp, generation.Gen, nil) != pb.Adoption_ADOPTION_ADOPTED {
-		generation.Release()
+		generation.ReleaseContext(ctx)
 		if writing {
-			cpconfig.DestroyReleased(m.owner.Agent)
+			cpconfig.DestroyReleasedContext(ctx, m.owner.Instance, m.owner.Agent)
 		}
 		return nil, status.Error(codes.Unavailable, "workers have not adopted the published generation")
 	}
@@ -289,14 +291,17 @@ func (m *ModulePublisher) retireObject(object *layout.CpObject) {
 	}
 }
 
-func (m *ModulePublisher) finishWrite(generation *zone.Generation) {
-	generation.Release()
-	defer cpconfig.DestroyReleased(m.owner.Agent)
+func (m *ModulePublisher) finishWrite(ctx context.Context, generation *zone.Generation) {
+	generation.ReleaseContext(ctx)
+	defer cpconfig.DestroyReleasedContext(ctx, m.owner.Instance, m.owner.Agent)
+	if ctx.Err() != nil {
+		return
+	}
 	m.retired = slices.DeleteFunc(m.retired, func(module *layout.CpModule) bool {
-		return l3bshm.Free(module) == nil
+		return l3bshm.FreeContext(ctx, m.owner.Instance, module) == nil
 	})
 	m.retiredObjects = slices.DeleteFunc(m.retiredObjects, func(object *layout.CpObject) bool {
-		if objectshm.FreeRetired(object) != nil {
+		if objectshm.FreeRetired(ctx, m.owner.Instance, object) != nil {
 			return false
 		}
 		delete(m.cleanupPages, object)
@@ -304,12 +309,12 @@ func (m *ModulePublisher) finishWrite(generation *zone.Generation) {
 	})
 }
 
-func (m *ModulePublisher) exists(kind pb.Kind, name string) (bool, error) {
-	generation, err := m.pinCurrent()
+func (m *ModulePublisher) exists(ctx context.Context, kind pb.Kind, name string) (bool, error) {
+	generation, err := m.pin(ctx, false)
 	if err != nil {
 		return false, err
 	}
-	defer generation.Release()
+	defer generation.ReleaseContext(ctx)
 	if kind != pb.Kind_KIND_MODULE_CONFIG {
 		return generation.LookupObject(acceptedType, acceptedKey(kind, name)) != nil, nil
 	}
@@ -338,12 +343,12 @@ func (m *ModulePublisher) checkExpiry(expires uint64) error {
 
 // Resolution shares writer ordering with creation. A queued create loses its
 // grant; an already accepted create is visible in the pinned generation.
-func (m *ModulePublisher) resolveCreation(kind pb.Kind, name string, planned []byte) (*pb.PrepareCreateResponse, error) {
-	generation, err := m.pinPublished(false)
+func (m *ModulePublisher) resolveCreation(ctx context.Context, kind pb.Kind, name string, planned []byte) (*pb.PrepareCreateResponse, error) {
+	generation, err := m.pinPublished(ctx, false)
 	if err != nil {
 		return nil, err
 	}
-	defer generation.Release()
+	defer generation.ReleaseContext(ctx)
 	response := &pb.PrepareCreateResponse{ResolvedIncarnation: bytes.Clone(planned)}
 	if kind == pb.Kind_KIND_MODULE_CONFIG {
 		record, err := moduleRecord(generation, name)
@@ -387,9 +392,9 @@ func (m *ModulePublisher) PrepareCreate(ctx context.Context, request *pb.Prepare
 	}
 	defer m.release()
 	if request.ResolveIncarnation != nil {
-		return m.resolveCreation(kind, name, request.ResolveIncarnation)
+		return m.resolveCreation(ctx, kind, name, request.ResolveIncarnation)
 	}
-	exists, err := m.exists(kind, name)
+	exists, err := m.exists(ctx, kind, name)
 	if err != nil {
 		return nil, err
 	}
@@ -431,11 +436,11 @@ func (m *ModulePublisher) CreateModuleConfig(ctx context.Context, request *pb.Cr
 		return nil, err
 	}
 	defer m.release()
-	generation, err := m.pin(true)
+	generation, err := m.pin(ctx, true)
 	if err != nil {
 		return nil, err
 	}
-	defer m.finishWrite(generation)
+	defer m.finishWrite(ctx, generation)
 	if err := m.checkCreate(generation, pb.Kind_KIND_MODULE_CONFIG, name, request.GetPermit()); err != nil {
 		return nil, err
 	}
@@ -527,9 +532,9 @@ func (m *ModulePublisher) publishModule(ctx context.Context, generation *zone.Ge
 		return nil, status.FromContextError(err).Err()
 	}
 	name := config.GetName()
-	module, err := l3bshm.NewConfig(m.owner, name, rules)
+	module, err := l3bshm.NewConfigContext(ctx, m.owner, name, rules)
 	if err != nil {
-		return nil, status.Error(codes.ResourceExhausted, err.Error())
+		return nil, publicationError(err)
 	}
 	record := (*layout.ModuleConfig)(unsafe.Pointer(module))
 	copy(record.Incarnation[:], incarnation)
@@ -563,7 +568,11 @@ func (m *ModulePublisher) publishModule(ctx context.Context, generation *zone.Ge
 		options = append(options, cpconfig.WithInstallCheck(func() error { return admissionFresh(deadline) }))
 	}
 	if err := cpconfig.UpdateModules(m.owner.Instance, []*layout.CpModule{module}, options...); err != nil {
-		if cleanup := l3bshm.Free(module); cleanup != nil {
+		if cleanup := l3bshm.FreeContext(ctx, m.owner.Instance, module); cleanup != nil {
+			m.retireModule(module)
+			if ctx.Err() != nil {
+				return nil, publicationError(err)
+			}
 			return nil, status.Errorf(codes.Unavailable, "publish: %v; release: %v", err, cleanup)
 		}
 		return nil, publicationError(err)
@@ -633,11 +642,11 @@ func (m *ModulePublisher) GetModuleConfig(ctx context.Context, request *pb.GetMo
 	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
-	generation, err := m.pinPublished(false)
+	generation, err := m.pinPublished(ctx, false)
 	if err != nil {
 		return nil, err
 	}
-	defer generation.Release()
+	defer generation.ReleaseContext(ctx)
 	cursor, err := m.openCursor(snapshotCursor, pb.Kind_KIND_MODULE_CONFIG, request.GetCursor(), positionSize)
 	if err != nil {
 		return nil, err
@@ -672,11 +681,11 @@ func (m *ModulePublisher) UpdateModuleConfig(ctx context.Context, request *pb.Up
 		return nil, err
 	}
 	defer m.release()
-	generation, err := m.pin(true)
+	generation, err := m.pin(ctx, true)
 	if err != nil {
 		return nil, err
 	}
-	defer m.finishWrite(generation)
+	defer m.finishWrite(ctx, generation)
 	current, accepted, err := m.moduleSnapshot(generation, config.GetName())
 	if err != nil {
 		return nil, err
@@ -798,7 +807,7 @@ type nameInventory struct {
 
 // Rebuild the owner's derived name indexes once, before serving any RPC.
 func (m *ModulePublisher) recoverInventories() error {
-	generation, err := m.pinPublished(false)
+	generation, err := m.pinPublished(context.Background(), false)
 	if err != nil {
 		return err
 	}
@@ -830,11 +839,11 @@ func (m *ModulePublisher) FinishGrowth() error {
 	if key == "" {
 		return nil
 	}
-	generation, err := m.pinPublished(true)
+	generation, err := m.pinPublished(context.Background(), false)
 	if err != nil {
 		return err
 	}
-	defer m.finishWrite(generation)
+	defer generation.Release()
 	if err := m.IndexGeneration(generation); err != nil {
 		return err
 	}
@@ -858,14 +867,19 @@ func (m *ModulePublisher) FinishGrowth() error {
 			return changed
 		}
 	}
-	shm.LockSpin(&control.AgentLock.Locked)
+	if !m.owner.Instance.LockWhileAlive(&control.AgentLock.Locked) {
+		return changed
+	}
 	defer shm.UnlockSpin(&control.AgentLock.Locked)
 	if !agent.IsCurrent(control, m.owner) {
 		return changed
 	}
-	shm.LockSpin(&control.GenLock.Locked)
+	if !m.owner.Instance.LockWhileAlive(&control.GenLock.Locked) {
+		return changed
+	}
 	defer shm.UnlockSpin(&control.GenLock.Locked)
-	if control.CpConfigGen.Load() != generation.Gen || back == nil || front.Next.Load() != back ||
+	if control.CpConfigGen.Load() != generation.Gen ||
+		back == nil || front.Next.Load() != back ||
 		table.Table.Head.Load() != back || back.Next.Load() != nil || table.Table.Stale.Load() != nil {
 		return changed
 	}
@@ -945,7 +959,7 @@ func (m *ModulePublisher) changeMembership(kind pb.Kind, parent *pb.ObjectRef, n
 		}
 		position, found := slices.BinarySearchFunc(index.Members, name, func(member *pb.ObjectRef, target string) int { return strings.Compare(member.Name, target) })
 		if found != (incarnation == nil) {
-			m.recoveryFailed.Store(true)
+			m.unavailable.Store(true)
 			return
 		}
 		if found {

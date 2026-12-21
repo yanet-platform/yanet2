@@ -6,71 +6,59 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
 	"github.com/yanet-platform/yanet2/tests/functional/framework"
 )
 
+// Test_L3B_V2Module exercises publication, recovery and dataplane loss through the Gateway.
 func Test_L3B_V2Module(t *testing.T) {
 	withBootedVM(t, func(machine *framework.TestFramework) {
 		machine.Run("Publish_via_Gateway", func(machine *framework.TestFramework, t *testing.T) {
-			config := l3bControlplaneConfig(t)
-			machine.AdoptRunningConfig(framework.DataplaneConfig(framework.DataplaneOptions{PacketRecircLimit: testPacketRecircLimit}), config)
+			dataplane := framework.DataplaneConfig(framework.DataplaneOptions{PacketRecircLimit: testPacketRecircLimit})
+			config := l3bControlplaneConfig(t, 90000, 321)
+			machine.AdoptRunningConfig(dataplane, config)
 			require.NoError(t, machine.RestartYANET())
 			require.NoError(t, machine.WaitForDatapathReady(15*time.Second))
-			result, err := machine.ExecuteCommandWithTimeout("install -m 700 /mnt/build/tests/functional/l3b-functional-guest /run/guest-v2 && /run/guest-v2 -test.v", time.Minute)
-			require.NoError(t, err, result)
-			require.Contains(t, result, "--- PASS: Test_Gateway_ModulePublication")
-			t.Log(result)
-			require.NoError(t, machine.StopGuestService("yanet-controlplane"))
 			paths := machine.Paths
-			recovery := strings.Replace(config, "tcp: 321", "tcp: 654", 1)
-			recovery = strings.Replace(recovery, "create_permit_lifetime_ms: 90000", "create_permit_lifetime_ms: 80000", 1)
-			require.NoError(t, machine.CreateConfigFile("recovery-v2.yaml", recovery))
+			shared := framework.DefaultGuestPaths()
+			dir, err := machine.ExecuteCommand("mktemp -d /run/l3b.XXXXXXXX")
+			require.NoError(t, err)
+			dir = strings.TrimSpace(dir)
+			require.Regexp(t, "^/run/l3b[.][a-zA-Z0-9]{8}$", dir)
+			output, err := machine.ExecuteCommand("install -m 700 " + shared.BuildDir + "/tests/functional/l3b-functional-guest " + dir + "/guest")
+			require.NoError(t, err, output)
+			// A Go test binary exits successfully even when its filter matches nothing.
+			tests, err := machine.ExecuteCommand(dir + "/guest -test.list '^Test_Gateway_'")
+			require.NoError(t, err)
+			run := func(name string) error {
+				t.Helper()
+				test := "Test_Gateway_" + name
+				require.Contains(t, strings.Fields(tests), test)
+				result, err := machine.ExecuteCommandWithTimeout("cd "+dir+" && ./guest -test.run '^"+test+"$' -test.v", time.Minute)
+				t.Log(result)
+				return err
+			}
+			require.NoError(t, run("ModulePublication"))
+			require.NoError(t, machine.StopGuestService("yanet-controlplane"))
+			require.NoError(t, machine.CreateConfigFile("recovery-v2.yaml", l3bControlplaneConfig(t, 80000, 654)))
 			require.NoError(t, machine.StartGuestService("yanet-controlplane",
-				paths.BuildDir+"/controlplane/yanet-controlplane", "-c", "/mnt/config/recovery-v2.yaml",
+				paths.BuildDir+"/controlplane/yanet-controlplane", "-c", shared.ConfigDir+"/recovery-v2.yaml",
 			))
 			require.Eventually(t, func() bool {
 				_, err := machine.ExecuteCommand(paths.CLI("yanet-cli-ready") + " controlplane --endpoint grpc://127.0.0.1:8080 --format json")
 				return err == nil
 			}, 45*time.Second, time.Second)
-			result, err = machine.ExecuteCommandWithTimeout("L3B_RECOVER=1 /run/guest-v2 -test.v", time.Minute)
-			require.NoError(t, err, result)
-			require.Contains(t, result, "--- PASS: Test_Gateway_ModulePublication")
-			t.Log(result)
-			_, err = machine.ExecuteCommand("install -m 700 /mnt/build/tests/functional/l3b-supervisor /run/l3b-supervisor")
-			require.NoError(t, err)
-			require.NoError(t, machine.StopGuestService("yanet-controlplane"))
-			require.NoError(t, machine.StopGuestService("yanet-dataplane"))
-			for attempt := range 2 {
-				require.NoError(t, machine.StartGuestService("l3b-supervisor", "/run/l3b-supervisor", "publisher-v2",
-					paths.BuildDir+"/dataplane/yanet-dataplane", paths.ConfigDir+"/dataplane.yaml",
-					paths.BuildDir+"/controlplane/yanet-controlplane", paths.ConfigDir+"/controlplane.yaml",
-				))
-				func() {
-					defer func() { require.NoError(t, machine.StopGuestService("l3b-supervisor")) }()
-					log := paths.LogDir + "/l3b-supervisor.log"
-					defer func() {
-						if t.Failed() {
-							tail, _ := machine.ExecuteCommand("tail -20 " + log)
-							t.Log(tail)
-						}
-					}()
-					require.Eventually(t, func() bool {
-						_, err := machine.ExecuteCommand(paths.CLI("yanet-cli-ready") + " controlplane --endpoint grpc://127.0.0.1:8080 --format json")
-						return err == nil
-					}, 55*time.Second, time.Second)
-					order, err := machine.ExecuteCommand("grep 'l3b-supervisor:' " + log)
-					require.NoError(t, err)
-					require.Contains(t, order, "l3b-supervisor: dataplane ready\nl3b-supervisor: control plane started")
-					t.Log(order)
-					command := "L3B_SUPERVISED=1 /run/guest-v2 -test.v"
-					if attempt == 0 {
-						command = "L3B_EXIT=1 " + command
-					}
-					result, err := machine.ExecuteCommandWithTimeout(command, time.Minute)
-					require.NoError(t, err, result)
-					require.Contains(t, result, "--- PASS: Test_Gateway_ModulePublication")
-					t.Log(result)
-				}()
+			require.NoError(t, run("Recovery"))
+
+			// StartYANET leaves the first publication to the guest, unlike RestartYANET.
+			for _, name := range []string{"DataplaneExit", "ColdStart"} {
+				probed := false
+				require.NoError(t, machine.StartYANETWithProbe(dataplane, config, func() error {
+					probed = true
+					return run("StorageReady")
+				}))
+				require.True(t, probed)
+				require.NoError(t, run(name))
 			}
 		})
 	})

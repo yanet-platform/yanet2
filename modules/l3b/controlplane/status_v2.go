@@ -101,7 +101,7 @@ func (m *ModulePublisher) GetServiceStatus(
 	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
-	page, err := m.publicationStatus(pb.Kind_KIND_SERVICE, request.GetName(), request.GetCursor(), request.GetLimit())
+	page, err := m.publicationStatus(ctx, pb.Kind_KIND_SERVICE, request.GetName(), request.GetCursor(), request.GetLimit())
 	if err != nil {
 		return nil, err
 	}
@@ -113,14 +113,14 @@ func (m *ModulePublisher) GetModuleConfigStatus(ctx context.Context, request *pb
 	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
-	page, err := m.publicationStatus(pb.Kind_KIND_MODULE_CONFIG, request.GetName(), request.GetCursor(), request.GetLimit())
+	page, err := m.publicationStatus(ctx, pb.Kind_KIND_MODULE_CONFIG, request.GetName(), request.GetCursor(), request.GetLimit())
 	if err != nil {
 		return nil, err
 	}
 	return &pb.GetModuleConfigStatusResponse{Page: page}, nil
 }
 
-func (m *ModulePublisher) publicationStatus(kind pb.Kind, name string, cursor []byte, requested uint32) (*pb.PublicationStatusPage, error) {
+func (m *ModulePublisher) publicationStatus(ctx context.Context, kind pb.Kind, name string, cursor []byte, requested uint32) (*pb.PublicationStatusPage, error) {
 	limit, err := m.policy.Records(requested)
 	if err != nil {
 		return nil, err
@@ -129,11 +129,11 @@ func (m *ModulePublisher) publicationStatus(kind pb.Kind, name string, cursor []
 	if err != nil {
 		return nil, err
 	}
-	generation, err := m.pinPublished(false)
+	generation, err := m.pinPublished(ctx, false)
 	if err != nil {
 		return nil, err
 	}
-	defer generation.Release()
+	defer generation.ReleaseContext(ctx)
 	if generation.Gen == nil {
 		return nil, status.Error(codes.Unavailable, "no published generation")
 	}
@@ -288,14 +288,14 @@ func (m *ModulePublisher) GetVirtualServiceStatus(ctx context.Context, request *
 	defer m.state.Release(1)
 	// A current generation does not pin retired tables across takeover.
 	retained := request.Incarnation != nil && len(request.Cursor) == 0 && len(m.cleanupPages) != 0
-	generation, err := m.pinPublished(retained)
+	generation, err := m.pinPublished(ctx, retained)
 	if err != nil {
 		return nil, err
 	}
 	if retained {
-		defer cpconfig.DestroyReleased(m.owner.Agent)
+		defer cpconfig.DestroyReleasedContext(ctx, m.owner.Instance, m.owner.Agent)
 	}
-	defer generation.Release()
+	defer generation.ReleaseContext(ctx)
 	name := request.GetName()
 	if retained {
 		for table, saved := range m.cleanupPages {

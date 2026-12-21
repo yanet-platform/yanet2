@@ -11,7 +11,6 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/yanet-platform/yanet2/controlplane/modulebase"
-	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/statemap"
@@ -24,8 +23,6 @@ type Option func(*moduleOptions)
 type moduleOptions struct {
 	Base          []modulebase.Option
 	UpdateOptions []cpconfig.UpdateOption
-	NewV2Backend  func(*agent.Agent, ...cpconfig.UpdateOption) BackendV2
-	Err           error
 }
 
 // WithLog sets the logger for the L3B module.
@@ -51,32 +48,47 @@ func WithUpdateOptions(updates ...cpconfig.UpdateOption) Option {
 	}
 }
 
-// WithV2Backend constructs the sole v2 writer on the module's own attachment.
-func WithV2Backend(factory func(*agent.Agent, ...cpconfig.UpdateOption) BackendV2) Option {
-	return func(options *moduleOptions) {
-		if factory == nil {
-			options.Err = errors.New("l3b v2 requires a backend factory")
-			return
-		}
-		options.NewV2Backend = factory
-	}
-}
-
 // L3BModule exposes one generation of the L3B API.
 type L3BModule struct {
 	*modulebase.Base
-	stopMaintenance func()
+	publisher *ModulePublisher
+	stop      func()
 }
+
+// Publisher borrows the native writer serving this module's RPCs.
+// The caller must finish all direct calls before Close.
+func (m *L3BModule) Publisher() *ModulePublisher { return m.publisher }
 
 // Close joins maintenance before the native mapping is released.
 func (m *L3BModule) Close() error {
-	if m.stopMaintenance != nil {
-		m.stopMaintenance()
-	}
+	m.stop()
 	return m.Base.Close()
 }
 
 func NewL3BModule(config *Config, options ...Option) (*L3BModule, error) {
+	attachment, err := Attach(config, options...)
+	if err != nil {
+		return nil, err
+	}
+	return attachment.Start()
+}
+
+// Attachment owns a registered writer until Start or Close consumes it.
+// Neither operation may race with the other.
+type Attachment struct {
+	*moduleStartup
+}
+
+type moduleStartup struct {
+	base      *modulebase.Base
+	publisher *ModulePublisher
+	steps     mssSettings
+	interval  time.Duration
+}
+
+// Attach checks retained state and takes over the writer before startup
+// publishes any missing steps or exposes the service.
+func Attach(config *Config, options ...Option) (*Attachment, error) {
 	steps, err := mssLimits(config.SetMSS)
 	if err != nil {
 		return nil, err
@@ -96,87 +108,100 @@ func NewL3BModule(config *Config, options ...Option) (*L3BModule, error) {
 	for _, option := range options {
 		option(opts)
 	}
-	if opts.Err != nil {
-		return nil, opts.Err
+	if wait := config.Policy.AdmissionWaitMs; wait != nil && *wait == 0 {
+		return nil, errors.New("admission_wait_ms must be positive")
 	}
-	prepared := newPublisher(nil, nil, nil)
-	if opts.NewV2Backend == nil {
-		if wait := config.Policy.AdmissionWaitMs; wait != nil && *wait == 0 {
-			return nil, errors.New("admission_wait_ms must be positive")
-		}
-		initial, ceiling := uint32(layout.L3sIndexSize), uint32(0)
-		if slots := config.Policy.SessionDefaultSlots; slots != nil {
-			initial = *slots
-		}
-		if initial == 0 || initial > statemap.MaxIndexSize {
-			return nil, errors.New("invalid L3B session_default_slots")
-		}
-		if slots := config.Policy.MaxSessionSlots; slots != nil {
-			ceiling = *slots
-			if ceiling < max(16, uint32(1)<<bits.Len32(initial-1)) || ceiling > statemap.MaxIndexSize {
-				return nil, errors.New("invalid L3B deployment ceiling")
-			}
-		}
-		health, err := configureHealth(config.Health)
-		if err != nil {
-			return nil, err
-		}
-		opts.NewV2Backend = prepared.Factory(health, config.Policy.AdmissionWaitMs, initial, ceiling)
+	initial, ceiling := uint32(layout.L3sIndexSize), uint32(0)
+	if slots := config.Policy.SessionDefaultSlots; slots != nil {
+		initial = *slots
 	}
+	if initial == 0 || initial > statemap.MaxIndexSize {
+		return nil, errors.New("invalid L3B session_default_slots")
+	}
+	if slots := config.Policy.MaxSessionSlots; slots != nil {
+		ceiling = *slots
+		if ceiling < max(16, uint32(1)<<bits.Len32(initial-1)) || ceiling > statemap.MaxIndexSize {
+			return nil, errors.New("invalid L3B deployment ceiling")
+		}
+	}
+	health, err := configureHealth(config.Health)
+	if err != nil {
+		return nil, err
+	}
+	m := newPublisher(nil, health, opts.UpdateOptions)
+	if wait := config.Policy.AdmissionWaitMs; wait != nil {
+		m.admissionWait = time.Duration(*wait) * time.Millisecond
+	}
+	m.sessionDefault, m.sessionCeiling = initial, ceiling
 	// The native attachment rechecks the pinned generation before takeover.
 	opts.Base = append(opts.Base, modulebase.WithAttachCheck(func(generation *zone.Generation) error {
-		if err := steps.Check(generation); err != nil {
+		if err := steps.Check(generation, m.options); err != nil {
 			return err
 		}
 		if err := policy.CheckRetainedPolicy(generation); err != nil {
 			return err
 		}
-		return prepared.IndexGeneration(generation)
-	}, prepared.RetirementSettled))
+		return m.IndexGeneration(generation)
+	}, m.RetirementSettled))
 	base, err := modulebase.NewNativeBase(config.AttachConfig, "l3b", config.Endpoint.Unwrap(), opts.Base...)
 	if err != nil {
 		return nil, err
 	}
-	backend := opts.NewV2Backend(base.NativeAgent(), opts.UpdateOptions...)
-	if backend == nil {
-		return nil, errors.Join(errors.New("l3b v2 requires a backend"), base.Close())
+	m.owner = base.NativeAgent()
+	m.policy = policy
+	return &Attachment{&moduleStartup{base: base, publisher: m, steps: steps, interval: interval}}, nil
+}
+
+// Close abandons startup and releases the mapping.
+func (m *Attachment) Close() error {
+	if base := m.takeBase(); base != nil {
+		return base.Close()
 	}
-	if publisher, ok := backend.(*ModulePublisher); ok {
-		if err := publisher.FinishGrowth(); err != nil {
-			return nil, errors.Join(err, base.Close())
-		}
+	return nil
+}
+
+func (m *Attachment) takeBase() *modulebase.Base {
+	if m.moduleStartup == nil {
+		return nil
 	}
-	if err := steps.Install(base.NativeAgent(), opts.UpdateOptions); err != nil {
+	base := m.base
+	m.base = nil
+	return base
+}
+
+// Start hands the mapping to the service on success and releases it on failure.
+func (m *Attachment) Start() (*L3BModule, error) {
+	base := m.takeBase()
+	if base == nil {
+		return nil, errors.New("L3B attachment already consumed")
+	}
+	return startModule(m.publisher, base, m.steps, m.interval)
+}
+
+func startModule(m *ModulePublisher, base *modulebase.Base, steps mssSettings, interval time.Duration) (*L3BModule, error) {
+	if err := m.FinishGrowth(); err != nil {
 		return nil, errors.Join(err, base.Close())
 	}
-	if publisher, ok := backend.(*ModulePublisher); ok {
-		publisher.SetPolicy(policy)
+	if err := steps.Install(m.owner, m.options); err != nil {
+		return nil, errors.Join(err, base.Close())
 	}
-	service := NewServiceV2(backend)
+	if err := checkStartupOwner(m.owner); err != nil {
+		return nil, errors.Join(err, base.Close())
+	}
+	service := NewServiceV2(m)
 	base.AddService(service.ServicesNames()[0], service.RegisterService)
 	var stopMaintenance func()
-	if publisher, ok := backend.(*ModulePublisher); ok && !base.NativeAgent().Instance.Dp.ExternalWorkerRounds {
-		stopMaintenance = startMaintenance(base, publisher, interval)
+	if !m.owner.Instance.Dp.ExternalWorkerRounds {
+		stopMaintenance = startMaintenance(base, m, interval)
 	}
-	return &L3BModule{Base: base, stopMaintenance: stopMaintenance}, nil
-}
-
-func (m *pendingPublisher) Factory(health map[string]*healthStream, wait *uint32, initial, ceiling uint32) func(*agent.Agent, ...cpconfig.UpdateOption) BackendV2 {
-	m.health = health
-	return func(owner *agent.Agent, updates ...cpconfig.UpdateOption) BackendV2 {
-		if m.owner != nil {
-			return nil
+	stop := func() {
+		if stopMaintenance != nil {
+			stopMaintenance()
 		}
-		m.owner, m.options = owner, updates
-		if wait != nil {
-			m.admissionWait = time.Duration(*wait) * time.Millisecond
-		}
-		m.sessionDefault, m.sessionCeiling = initial, ceiling
-		return m.ModulePublisher
+		m.unavailable.Store(true)
 	}
+	return &L3BModule{Base: base, publisher: m, stop: stop}, nil
 }
-
-func (m *ModulePublisher) SetPolicy(policy operationPolicy) { m.policy = policy }
 
 func startMaintenance(base *modulebase.Base, publisher *ModulePublisher, interval time.Duration) func() {
 	ctx, stop := context.WithCancel(context.Background())

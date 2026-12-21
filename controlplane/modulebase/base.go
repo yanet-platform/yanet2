@@ -54,7 +54,8 @@ func WithReadyDeadline(deadline time.Time) Option {
 	}
 }
 
-// WithAttachCheck rejects incompatible retained state before replacing the agent.
+// WithAttachCheck validates retained state and rechecks the live dataplane
+// owner before replacing the agent.
 func WithAttachCheck(check func(*zone.Generation) error, guard func() bool) Option {
 	return func(o *options) { o.CheckGeneration, o.RegistrationGuard = check, guard }
 }

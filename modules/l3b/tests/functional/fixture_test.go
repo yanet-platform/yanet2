@@ -78,7 +78,7 @@ func (m *testModule) Update(rules []moduleshm.DestinationFilterRule) error {
 		return err
 	}
 	if err := m.Free(); err != nil {
-		_ = moduleshm.Free(module)
+		_ = moduleshm.Free(m.Owner.Native.Instance, module)
 		return err
 	}
 	m.Config = module
@@ -91,7 +91,7 @@ func (m *testModule) Free() error {
 	if m.Config == nil {
 		return nil
 	}
-	if err := moduleshm.Free(m.Config); err != nil {
+	if err := moduleshm.Free(m.Owner.Native.Instance, m.Config); err != nil {
 		return err
 	}
 	m.Config = nil

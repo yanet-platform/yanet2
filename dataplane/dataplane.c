@@ -615,14 +615,21 @@ dataplane_create_workers(
 	return 0;
 }
 
+static int
+init_instances(
+	struct dataplane *dataplane,
+	const char *binary,
+	struct dataplane_config *config,
+	void *storage,
+	long page_size
+);
+
 int
 dataplane_init(
 	struct dataplane *dataplane,
 	const char *binary,
 	struct dataplane_config *config
 ) {
-	void *bin_hndl = dlopen(NULL, RTLD_NOW | RTLD_GLOBAL);
-
 	if (config->instance_count > DATAPLANE_MAX_INSTANCES) {
 		LOG(ERROR,
 		    "instance count %u exceeds maximum %u",
@@ -649,7 +656,7 @@ dataplane_init(
 
 	// FIXME: handle errors
 	int mem_fd = open(
-		config->storage, O_CREAT | O_TRUNC | O_RDWR, S_IRUSR | S_IWUSR
+		config->storage, O_CREAT | O_CLOEXEC | O_RDWR, S_IRUSR | S_IWUSR
 	);
 	if (mem_fd < 0) {
 		LOG(ERROR,
@@ -659,7 +666,24 @@ dataplane_init(
 		return -1;
 	}
 
-	if (ftruncate(mem_fd, storage_size)) {
+	// Byte zero excludes live mappings during initialization. Byte one
+	// belongs to this open file description for the life of the mapping.
+	struct flock owner = {.l_type = F_WRLCK, .l_len = 2};
+	// A readiness probe may briefly pin the inode between open and lock.
+	for (int retry = 0; fcntl(mem_fd, F_OFD_SETLK, &owner) == -1; ++retry) {
+		if (retry < 50 && (errno == EAGAIN || errno == EACCES)) {
+			usleep(1000);
+			continue;
+		}
+		LOG(ERROR,
+		    "failed to lock storage %s: %s",
+		    config->storage,
+		    strerror(errno));
+		close(mem_fd);
+		return -1;
+	}
+
+	if (ftruncate(mem_fd, 0) || ftruncate(mem_fd, storage_size)) {
 		close(mem_fd);
 		LOG(ERROR,
 		    "failed to truncate storage at %s to %ld bytes: %s",
@@ -699,12 +723,43 @@ dataplane_init(
 	}
 
 	long page_size = file_page_size(mem_fd);
-	close(mem_fd);
+	int rc = -1;
 	if (page_size <= 0) {
 		LOG(ERROR, "failed to get storage page size");
-		return -1;
+	} else if (madvise(storage, storage_size, MADV_DONTFORK) != 0) {
+		// An inherited mapping would keep the owner lock after exit.
+		LOG(ERROR,
+		    "failed to exclude storage from fork: %s",
+		    strerror(errno));
+	} else {
+		rc = init_instances(
+			dataplane, binary, config, storage, page_size
+		);
 	}
+	owner.l_type = F_UNLCK;
+	owner.l_len = 1;
+	if (rc == 0 && fcntl(mem_fd, F_OFD_SETLK, &owner) == -1) {
+		LOG(ERROR,
+		    "failed to publish storage owner: %s",
+		    strerror(errno));
+		rc = -1;
+	}
+	if (rc != 0) {
+		munmap(storage, storage_size);
+	}
+	close(mem_fd);
+	return rc;
+}
 
+static int
+init_instances(
+	struct dataplane *dataplane,
+	const char *binary,
+	struct dataplane_config *config,
+	void *storage,
+	long page_size
+) {
+	void *bin_hndl = dlopen(NULL, RTLD_NOW | RTLD_GLOBAL);
 	assert((uintptr_t)storage % page_size == 0);
 
 	// Load external module plugins (.so shared libraries).

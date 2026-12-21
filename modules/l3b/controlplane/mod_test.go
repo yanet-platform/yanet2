@@ -2,7 +2,6 @@ package l3b_test
 
 import (
 	"context"
-	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
@@ -13,97 +12,379 @@ import (
 	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
-	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sys/unix"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
+	readinesspb "github.com/yanet-platform/yanet2/common/readinesspb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/gateway"
+	"github.com/yanet-platform/yanet2/controlplane/modulebase"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/shm"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
 	l3bpbv2 "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
+	"github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bshm"
 )
-
-// Test_NewL3BModule_MissingMemoryFile verifies that attachment failure reports
-// the configured shared-memory path without returning a module.
-func Test_NewL3BModule_MissingMemoryFile(t *testing.T) {
-	memoryPath := filepath.Join(t.TempDir(), "missing-shared-memory")
-	config := l3b.DefaultConfig()
-	config.InstanceID = xcfg.NewRequired(uint32(0))
-	config.MemoryPath = xcfg.MustNonEmptyString(memoryPath)
-
-	module, err := l3b.NewL3BModule(config)
-	if module != nil {
-		t.Cleanup(func() { require.NoError(t, module.Close()) })
-	}
-	require.Nil(t, module)
-	require.ErrorIs(t, err, fs.ErrNotExist)
-	require.ErrorContains(t, err, memoryPath)
-}
 
 // Test_L3BModule_NontrafficAdmission verifies that direct construction exposes
 // exactly one service through the Gateway and releases its mapping on shutdown.
 func Test_L3BModule_NontrafficAdmission(t *testing.T) {
-	connection := startGateway(t, l3bpbv2.L3BService_ServiceDesc.ServiceName)
+	connection, _ := startConfiguredGateway(t, gatewayConfig(t), nil)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	client := l3bpbv2.NewL3BServiceClient(connection)
-	_, err := client.ListModuleConfigs(ctx, &l3bpbv2.ListModuleConfigsRequest{})
+	response, err := client.ListModuleConfigs(ctx, &l3bpbv2.ListModuleConfigsRequest{})
+	require.Nil(t, response)
 	require.Equal(t, codes.Unavailable, status.Code(err))
+	// A transport failure would also reject a request exceeding the page budget.
+	_, err = client.ListModuleConfigs(ctx, &l3bpbv2.ListModuleConfigsRequest{Limit: ^uint32(0)})
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
 }
 
 // Test_L3BModule_V2ThroughGateway verifies that one attached writer receives
 // validated requests and the delivery options selected by the caller.
 func Test_L3BModule_V2ThroughGateway(t *testing.T) {
-	backend := &permitRecorder{Names: make(chan string, 2)}
-	var calls int
-	factory := func(owner *agent.Agent, updates ...cpconfig.UpdateOption) l3b.BackendV2 {
-		calls++
-		require.NotNil(t, owner.Instance)
-		require.Len(t, updates, 1)
-		return backend
-	}
-	connection := startGateway(t, l3bpbv2.L3BService_ServiceDesc.ServiceName,
-		l3b.WithV2Backend(factory), l3b.WithUpdateOptions(cpconfig.WithDelivery(nil)),
-	)
-	require.Equal(t, 1, calls)
+	directory := t.TempDir()
+	t.Setenv(nativetest.KeepEnv, directory)
+	dataplane := nativeDataplane(t)
+	files, err := filepath.Glob(filepath.Join(directory, "*"))
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	config := l3b.DefaultConfig()
+	config.MemoryPath = xcfg.MustNonEmptyString(files[0])
+	config.InstanceID = xcfg.NewRequired(uint32(0))
+	connection, _ := startConfiguredGateway(t, config, dataplane)
+	// A second binding must fail before it displaces the serving writer.
+	duplicate, err := dataplane.BindAllocatorMapping(dataplane.Instance())
+	require.Error(t, err)
+	require.Nil(t, duplicate)
+	restart := *config
+	restart.MemoryRequirements = xcfg.MustNonZero(16 * datasize.MB)
+	restart.SetMSS = []l3b.MSSStep{{Name: "missing"}}
+	failed, err := l3b.NewL3BModule(&restart)
+	require.ErrorIs(t, err, cpconfig.ErrNeedsDelivery)
+	require.Nil(t, failed)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	client := l3bpbv2.NewL3BServiceClient(connection)
 	request := &l3bpbv2.PrepareCreateRequest{Kind: l3bpbv2.Kind_KIND_SERVICE.Enum(), Name: "Svc.test."}
-	_, err := client.PrepareCreate(ctx, request)
+	grant, err := client.PrepareCreate(ctx, request)
 	require.NoError(t, err)
-	require.Len(t, backend.Names, 1)
-	require.Equal(t, request.Name, <-backend.Names)
+	require.NotEmpty(t, grant.GetPermit())
+	_, err = client.CreateService(ctx, &l3bpbv2.CreateServiceRequest{Name: request.Name, Permit: grant.GetPermit()})
+	require.NoError(t, err)
 	request.Name = "bad/name"
 	_, err = client.PrepareCreate(ctx, request)
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
-	require.Empty(t, backend.Names)
 	_, err = client.OpenHealthStream(ctx, &l3bpbv2.OpenHealthStreamRequest{
 		AssignmentId: []byte("assignment"),
 	})
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
 }
 
-// Test_L3BModule_V2RequiresBackend verifies that failed initialization never
-// exposes a v1 writer instead.
-func Test_L3BModule_V2RequiresBackend(t *testing.T) {
-	module, err := l3b.NewL3BModule(l3b.DefaultConfig(), l3b.WithV2Backend(nil))
-	require.ErrorContains(t, err, "requires a backend")
-	require.Nil(t, module)
+func nativeOwnerConfig(t *testing.T) *l3b.Config {
+	t.Helper()
 	config := gatewayConfig(t)
-	factory := func(*agent.Agent, ...cpconfig.UpdateOption) l3b.BackendV2 { return nil }
-	module, err = l3b.NewL3BModule(config, l3b.WithV2Backend(factory))
-	require.ErrorContains(t, err, "requires a backend")
+	storage, err := zone.Attach(config.MemoryPath.Unwrap())
+	require.NoError(t, err)
+	storage.Instances[0].Dp.WorkerCount = 1
+	require.NoError(t, storage.Close())
+	return config
+}
+
+// Test_L3BModule_RequiresStorageOwner rejects a worker mapping with no live dataplane.
+func Test_L3BModule_RequiresStorageOwner(t *testing.T) {
+	config := nativeOwnerConfig(t)
+	module, err := l3b.NewL3BModule(config, l3b.WithReadyDeadline(time.Now().Add(100*time.Millisecond)))
 	require.Nil(t, module)
+	require.ErrorIs(t, err, zone.ErrNotReady)
+
+	path := config.MemoryPath.Unwrap()
+	owner, err := os.OpenFile(path, os.O_RDWR, 0)
+	require.NoError(t, err)
+	defer owner.Close()
+	lock := unix.Flock_t{Type: unix.F_WRLCK, Start: 1, Len: 1}
+	require.NoError(t, unix.FcntlFlock(owner.Fd(), unix.F_SETLK, &lock))
+	stale, err := zone.AttachLive(path)
+	require.ErrorIs(t, err, zone.ErrNotReady)
+	require.Nil(t, stale)
+	lock = unix.Flock_t{Type: unix.F_WRLCK, Len: 2}
+	require.NoError(t, unix.FcntlFlock(owner.Fd(), unix.F_OFD_SETLK, &lock))
+	_, err = zone.AttachLive(path)
+	require.ErrorIs(t, err, zone.ErrNotReady)
+	lock.Type, lock.Len = unix.F_UNLCK, 1
+	require.NoError(t, unix.FcntlFlock(owner.Fd(), unix.F_OFD_SETLK, &lock))
+	unbound, err := zone.Attach(path)
+	require.NoError(t, err)
+	require.False(t, unbound.Instances[0].DataplaneAlive())
+	configLock := unbound.Instances[0].LockConfig(t.Context())
+	require.NotNil(t, configLock)
+	configLock.Unlock()
+	unchecked, err := agent.Attach(unbound.Instances[0], "unbound", 1<<20)
+	require.NoError(t, err)
+	result, err := l3b.NewModulePublisher(unchecked).PrepareCreate(t.Context(), &l3bpbv2.PrepareCreateRequest{
+		Kind: l3bpbv2.Kind_KIND_MODULE_CONFIG.Enum(), Name: "late", ResolveIncarnation: make([]byte, 32),
+	})
+	require.Nil(t, result)
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	require.NoError(t, unbound.Close())
+	live, err := zone.AttachLive(path)
+	require.NoError(t, err)
+	defer live.Close()
+	require.True(t, live.Instances[0].DataplaneAlive())
+	instance := live.Instances[0]
+	previous, err := agent.Attach(instance, "l3b", 1<<20)
+	require.NoError(t, err)
+	lock.Start = 1
+	base, err := modulebase.NewNativeBase(config.AttachConfig, "l3b", config.Endpoint.Unwrap(),
+		modulebase.WithAttachCheck(func(*zone.Generation) error {
+			return unix.FcntlFlock(owner.Fd(), unix.F_OFD_SETLK, &lock)
+		}, nil))
+	if base != nil {
+		require.NoError(t, base.Close())
+	}
+	require.ErrorIs(t, err, unix.EBUSY)
+	shm.LockSpin(&instance.Cp.AgentLock.Locked)
+	current := agent.IsCurrent(instance.Cp, previous)
+	shm.UnlockSpin(&instance.Cp.AgentLock.Locked)
+	require.True(t, current)
+	require.False(t, live.Instances[0].DataplaneAlive())
+	require.True(t, instance.DataplaneExited())
+	generation, err := instance.TryPin()
+	require.ErrorIs(t, err, zone.ErrNotReady)
+	require.Nil(t, generation)
+	require.Zero(t, atomic.LoadUint32(&instance.Cp.GenLock.Locked))
+
+	// Restart must not truncate an inode still mapped by the old publisher.
+	lock = unix.Flock_t{Type: unix.F_WRLCK, Len: 2}
+	require.ErrorIs(t, unix.FcntlFlock(owner.Fd(), unix.F_OFD_SETLK, &lock), unix.EAGAIN)
+	require.NoError(t, live.Close())
+	require.NoError(t, unix.FcntlFlock(owner.Fd(), unix.F_OFD_SETLK, &lock))
+}
+
+func Test_L3BModule_OwnerExitAfterRegistrationRejectsStartup(t *testing.T) {
+	config := nativeOwnerConfig(t)
+	path := config.MemoryPath.Unwrap()
+	file, err := os.OpenFile(path, os.O_RDWR, 0)
+	require.NoError(t, err)
+	defer file.Close()
+	lock := unix.Flock_t{Type: unix.F_WRLCK, Start: 1, Len: 1}
+	require.NoError(t, unix.FcntlFlock(file.Fd(), unix.F_OFD_SETLK, &lock))
+	live, err := zone.AttachLive(path)
+	require.NoError(t, err)
+	defer live.Close()
+	instance := live.Instances[0]
+	previous, err := agent.Attach(instance, "l3b", 1<<20)
+	require.NoError(t, err)
+	attachment, err := l3b.Attach(config)
+	require.NoError(t, err)
+	defer attachment.Close()
+	shm.LockSpin(&instance.Cp.AgentLock.Locked)
+	current := agent.IsCurrent(instance.Cp, previous)
+	shm.UnlockSpin(&instance.Cp.AgentLock.Locked)
+	require.False(t, current)
+	lock.Type = unix.F_UNLCK
+	require.NoError(t, unix.FcntlFlock(file.Fd(), unix.F_OFD_SETLK, &lock))
+	module, err := attachment.Start()
+	if module != nil {
+		require.NoError(t, module.Close())
+	}
+	require.Nil(t, module)
+	require.ErrorIs(t, err, zone.ErrNotReady)
+	require.NoError(t, live.Close())
+	lock = unix.Flock_t{Type: unix.F_WRLCK, Len: 2}
+	require.NoError(t, unix.FcntlFlock(file.Fd(), unix.F_OFD_SETLK, &lock))
+}
+
+func monitoredPublisherOwner(t *testing.T, workers int) (*nativetest.Dataplane, *os.File, *agent.Agent) {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv(nativetest.KeepEnv, dir)
+	dataplane := nativeDataplaneWorkers(t, workers)
+	files, err := filepath.Glob(filepath.Join(dir, "*"))
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	file, err := os.OpenFile(files[0], os.O_RDWR, 0)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = file.Close() })
+	lock := unix.Flock_t{Type: unix.F_WRLCK, Start: 1, Len: 1}
+	require.NoError(t, unix.FcntlFlock(file.Fd(), unix.F_OFD_SETLK, &lock))
+	dp := dataplane.Instance().Dp
+	dp.ExternalWorkerRounds = false
+	defer func() { dp.ExternalWorkerRounds = true }()
+	live, err := zone.AttachLive(files[0])
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, live.Close()) })
+	instance := live.Instances[0]
+	owner, err := agent.Attach(instance, "l3b", 16<<20)
+	require.NoError(t, err)
+	return dataplane, file, owner
+}
+
+// Test_ModulePublisher_ExitDuringCleanup loses the dataplane while freeing
+// an unpublished candidate under a contended agent lock.
+func Test_ModulePublisher_ExitDuringCleanup(t *testing.T) {
+	_, file, owner := monitoredPublisherOwner(t, 1)
+	instance := owner.Instance
+	candidate, err := l3bshm.NewConfig(owner, "rejected", nil)
+	require.NoError(t, err)
+	locked := &instance.Cp.AgentLock.Locked
+	shm.LockSpin(locked)
+	var group errgroup.Group
+	done := make(chan struct{})
+	group.Go(func() error {
+		defer close(done)
+		return l3bshm.Free(instance, candidate)
+	})
+	deadline := time.Now().Add(5 * time.Second)
+	for atomic.LoadInt32(&instance.Cp.ConfigLock) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	waiting := atomic.LoadInt32(&instance.Cp.ConfigLock) == int32(os.Getpid())
+	err = file.Close()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Error("cleanup waited for the dead dataplane's agent lock")
+	}
+	shm.UnlockSpin(locked)
+	freeErr := group.Wait()
+	require.NoError(t, err)
+	require.True(t, waiting)
+	require.ErrorIs(t, freeErr, zone.ErrNotReady)
+	require.Zero(t, atomic.LoadInt32(&instance.Cp.ConfigLock))
+}
+
+// Test_ModulePublisher_CancelDuringCleanup verifies that cancellation leaves
+// a rejected module available for a later reclamation attempt.
+func Test_ModulePublisher_CancelDuringCleanup(t *testing.T) {
+	_, _, owner := monitoredPublisherOwner(t, 1)
+	instance := owner.Instance
+	candidate, err := l3bshm.NewConfig(owner, "rejected", nil)
+	require.NoError(t, err)
+	lock := shm.LockPid(&instance.Cp.ConfigLock, int32(os.Getpid()))
+	defer lock.Unlock()
+	for _, mapping := range []*zone.Instance{instance, nil} {
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		done := make(chan error, 1)
+		go func() { done <- l3bshm.FreeContext(ctx, mapping, candidate) }()
+		select {
+		case err := <-done:
+			cancel()
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+		case <-time.After(5 * time.Second):
+			cancel()
+			lock.Unlock()
+			<-done
+			t.Fatal("cleanup did not release the writer on cancellation")
+		}
+	}
+	lock.Unlock()
+	require.NoError(t, l3bshm.Free(instance, candidate))
+}
+
+// Test_ModulePublisher_ExitDuringPin loses the owner while a request waits
+// for the agent lock after pinning the published generation.
+func Test_ModulePublisher_ExitDuringPin(t *testing.T) {
+	t.Run("agent", func(t *testing.T) { checkExitDuringPin(t, false, false) })
+	t.Run("generation", func(t *testing.T) { checkExitDuringPin(t, true, false) })
+	t.Run("cancel", func(t *testing.T) { checkExitDuringPin(t, false, true) })
+}
+
+func checkExitDuringPin(t *testing.T, blockGeneration, cancelRequest bool) {
+	t.Helper()
+	path := nativeOwnerConfig(t).MemoryPath.Unwrap()
+	file, err := os.OpenFile(path, os.O_RDWR, 0)
+	require.NoError(t, err)
+	defer file.Close()
+	lock := unix.Flock_t{Type: unix.F_WRLCK, Start: 1, Len: 1}
+	require.NoError(t, unix.FcntlFlock(file.Fd(), unix.F_OFD_SETLK, &lock))
+	live, err := zone.AttachLive(path)
+	require.NoError(t, err)
+	defer live.Close()
+	instance := live.Instances[0]
+	owner, err := agent.Attach(instance, "l3b", 1<<20)
+	require.NoError(t, err)
+	publisher := l3b.NewModulePublisher(owner)
+	request := &l3bpbv2.PrepareCreateRequest{
+		Kind: l3bpbv2.Kind_KIND_MODULE_CONFIG.Enum(), Name: "late", ResolveIncarnation: make([]byte, 32),
+	}
+	_, err = publisher.PrepareCreate(t.Context(), request)
+	require.NoError(t, err)
+	gen := instance.Cp.CpConfigGen.Load()
+	refs := atomic.LoadUint64(&gen.Refcnt)
+	locked := &instance.Cp.AgentLock.Locked
+	if blockGeneration {
+		locked = &instance.Cp.GenLock.Locked
+	}
+	require.True(t, atomic.CompareAndSwapUint32(locked, 0, 1))
+	requestCtx, stop := context.WithCancel(t.Context())
+	defer stop()
+	var result *l3bpbv2.PrepareCreateResponse
+	var group errgroup.Group
+	done := make(chan struct{})
+	group.Go(func() error {
+		defer close(done)
+		var err error
+		result, err = publisher.PrepareCreate(requestCtx, request)
+		return err
+	})
+	deadline := time.Now().Add(5 * time.Second)
+	waiting := false
+	for time.Now().Before(deadline) {
+		if blockGeneration {
+			// Only the pending resolution holds state. Without contention a
+			// publisher with no assignments immediately returns Unavailable.
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+			_, err := publisher.OpenHealthStream(ctx, &l3bpbv2.OpenHealthStreamRequest{
+				AssignmentId: []byte("probe"), ActivationId: []byte("epoch"),
+			})
+			cancel()
+			waiting = status.Code(err) == codes.DeadlineExceeded
+		} else {
+			waiting = atomic.LoadUint64(&gen.Refcnt) == refs+1
+		}
+		if waiting {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	pinned := atomic.LoadUint64(&gen.Refcnt)
+	want := codes.Unavailable
+	if cancelRequest {
+		stop()
+		want = codes.Canceled
+	} else {
+		err = file.Close()
+	}
+	select {
+	case <-done:
+		require.Equal(t, uint32(1), atomic.LoadUint32(locked))
+	case <-time.After(5 * time.Second):
+		t.Error("request still waiting for the shared lock")
+	}
+	atomic.StoreUint32(locked, 0)
+	requestErr := group.Wait()
+	require.NoError(t, err)
+	require.True(t, waiting)
+	if blockGeneration {
+		require.Equal(t, refs, pinned)
+	} else {
+		require.Equal(t, refs+1, pinned)
+	}
+	require.Equal(t, want, status.Code(requestErr))
+	require.Nil(t, result)
+	require.Equal(t, refs, atomic.LoadUint64(&gen.Refcnt))
 }
 
 // Test_L3BModule_NativeV2ThroughGateway verifies that an equal replay keeps
@@ -126,14 +407,7 @@ func Test_L3BModule_NativeV2ThroughGateway(t *testing.T) {
 	delivery := cpconfig.WithDelivery(dataplane.BeforeSwitch(func(*layout.DpConfig, *layout.CpConfigGen) {
 		deliveries.Add(1)
 	}))
-	factory := func(owner *agent.Agent, options ...cpconfig.UpdateOption) l3b.BackendV2 {
-		require.NoError(t, dataplane.UseAllocatorMapping(owner.Instance))
-		require.NoError(t, cpconfig.UpdateModules(owner.Instance, nil, cpconfig.WithDelivery(dataplane.Deliver)))
-		return l3b.NewModulePublisher(owner, options...)
-	}
-	connection := startConfiguredGateway(t, config, l3bpbv2.L3BService_ServiceDesc.ServiceName,
-		l3b.WithV2Backend(factory), l3b.WithUpdateOptions(check, delivery),
-	)
+	connection, _ := startConfiguredGateway(t, config, dataplane, check, delivery)
 	client := l3bpbv2.NewL3BServiceClient(connection)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -195,23 +469,28 @@ func gatewayConfig(t *testing.T) *l3b.Config {
 	return config
 }
 
-// startGateway serves one API generation on a loopback listener.
-func startGateway(t *testing.T, serviceName string, options ...l3b.Option) *grpc.ClientConn {
+func startConfiguredGateway(t *testing.T, config *l3b.Config, dataplane *nativetest.Dataplane, updates ...cpconfig.UpdateOption) (*grpc.ClientConn, *l3b.ModulePublisher) {
 	t.Helper()
-	return startConfiguredGateway(t, gatewayConfig(t), serviceName, options...)
-}
-
-func startConfiguredGateway(t *testing.T, config *l3b.Config, serviceName string, options ...l3b.Option) *grpc.ClientConn {
-	t.Helper()
-	module, err := l3b.NewL3BModule(config, options...)
+	serviceName := l3bpbv2.L3BService_ServiceDesc.ServiceName
+	if dataplane != nil && len(updates) == 0 {
+		updates = []cpconfig.UpdateOption{cpconfig.WithDelivery(dataplane.Deliver)}
+	}
+	module, err := l3b.NewL3BModule(config, l3b.WithUpdateOptions(updates...))
 	require.NoError(t, err)
-	ownedByGateway := false
-	t.Cleanup(func() {
-		if !ownedByGateway {
-			require.NoError(t, module.Close())
-		}
-	})
-
+	var service gateway.Service = module
+	var handedOff bool
+	if dataplane == nil {
+		t.Cleanup(func() {
+			if !handedOff {
+				require.NoError(t, module.Close())
+			}
+		})
+	} else {
+		service = struct{ gateway.Service }{module}
+		dataplane.BindModule(t, module)
+		instance := module.NativeAgent().Instance
+		require.NoError(t, cpconfig.UpdateModules(instance, nil, cpconfig.WithDelivery(dataplane.Deliver)))
+	}
 	require.Equal(t, "l3b", module.Name())
 	require.Equal(t, []string{serviceName}, module.ServicesNames())
 	server := grpc.NewServer()
@@ -223,22 +502,12 @@ func startConfiguredGateway(t *testing.T, config *l3b.Config, serviceName string
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = listener.Close() })
-	ready := make(chan struct{}, 1)
 	core, logs := observer.New(zap.InfoLevel)
-	log := zap.New(core, zap.Hooks(func(entry zapcore.Entry) error {
-		if entry.Message == "all built-in modules ready" {
-			select {
-			case ready <- struct{}{}:
-			default:
-			}
-		}
-		return nil
-	}))
 	proxy, err := gateway.NewGateway(gateway.DefaultConfig(),
-		gateway.WithListener(listener), gateway.WithService(module), gateway.WithLog(log),
+		gateway.WithListener(listener), gateway.WithService(service), gateway.WithLog(zap.New(core)),
 	)
 	require.NoError(t, err)
-	ownedByGateway = true
+	handedOff = true
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	var group errgroup.Group
 	joined := make(chan struct{})
@@ -258,17 +527,24 @@ func startConfiguredGateway(t *testing.T, config *l3b.Config, serviceName string
 			t.Fatal("gateway did not join before shared-memory cleanup")
 		}
 	})
-	select {
-	case <-ready:
-	case <-ctx.Done():
-		t.Fatal("gateway did not become ready")
-	}
 
 	connection, err := grpc.NewClient(listener.Addr().String(),
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, connection.Close()) })
+	watchCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	stream, err := ynpb.NewReadinessServiceClient(connection).Watch(watchCtx, &readinesspb.ReadyRequest{}, grpc.WaitForReady(true))
+	require.NoError(t, err)
+	for {
+		response, err := stream.Recv()
+		require.NoError(t, err)
+		require.Len(t, response.Scopes, 1)
+		if response.Scopes[0].State == readinesspb.State_STATE_READY {
+			break
+		}
+	}
 	discovery, err := ynpb.NewGatewayClient(connection).ListServices(ctx,
 		&ynpb.ListServicesRequest{}, grpc.WaitForReady(true),
 	)
@@ -284,7 +560,19 @@ func startConfiguredGateway(t *testing.T, config *l3b.Config, serviceName string
 	require.Equal(t, 1, logs.FilterMessage("registered service in registry").
 		FilterField(zap.String("service", serviceName)).Len())
 
-	return connection
+	return connection, module.Publisher()
+}
+
+// Test_L3BModule_ClosedPublisher rejects calls before touching unmapped storage.
+func Test_L3BModule_ClosedPublisher(t *testing.T) {
+	module, err := l3b.NewL3BModule(gatewayConfig(t))
+	require.NoError(t, err)
+	publisher := module.Publisher()
+	require.NoError(t, module.Close())
+	_, err = publisher.PrepareCreate(t.Context(), &l3bpbv2.PrepareCreateRequest{
+		Kind: l3bpbv2.Kind_KIND_SERVICE.Enum(), Name: "late",
+	})
+	require.Equal(t, codes.Unavailable, status.Code(err))
 }
 
 // Test_L3BModule_NontrafficConstructorErrors verifies that a failed attachment
@@ -308,6 +596,7 @@ func Test_L3BModule_NontrafficConstructorErrors(t *testing.T) {
 			require.Error(t, err)
 			if tc == "missing memory file" {
 				require.ErrorIs(t, err, os.ErrNotExist)
+				require.ErrorContains(t, err, config.MemoryPath.Unwrap())
 			} else {
 				require.ErrorContains(t, err, "instance 1")
 			}
