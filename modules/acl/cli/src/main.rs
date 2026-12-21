@@ -817,6 +817,26 @@ rules:
             !text.contains("none"),
             "the absent port side of a declared rule is the wildcard: {text}"
         );
+
+        // A declared rule authoring the source of one family and the
+        // destination of the other participates in both: the implicit
+        // wildcard partners render, instead of an unmatchable mix.
+        let mixed = r#"
+rules:
+  - kind: RULE_KIND_L3
+    actions:
+      - kind: ACTION_KIND_PASS
+    sources4:
+      - 10.0.0.0/8
+    destinations6:
+      - 2001:db8::/32
+"#;
+        let config: ACLConfig = serde_yaml::from_str(mixed).expect("a declared kind must parse");
+        let text = format!("{}", RuleLine::new(&config.rules[0], false));
+        assert!(
+            text.contains("from 10.0.0.0/8,::/0 to 2001:db8::/32,0.0.0.0/0"),
+            "the implicit wildcard partners of both families render: {text}"
+        );
     }
 
     #[test]

@@ -480,13 +480,32 @@ impl<'a> Side<'a> {
             && (!self.with6 || full6 || (self.absent_any && self.nets6.is_empty()))
     }
 
+    /// Returns the wildcard networks of the families the declared kind
+    /// of the rule fills in: a family shown with no authored network
+    /// is the absent partner side the service expands into the whole
+    /// address domain.
+    fn implicit_wildcards(&self) -> impl Iterator<Item = IpNetwork> + Clone + '_ {
+        let any4 = self.absent_any && self.with4 && self.nets4.is_empty();
+        let any6 = self.absent_any && self.with6 && self.nets6.is_empty();
+
+        [
+            any4.then(|| IpNetwork::V4(netip::Ipv4Network::new(Ipv4Addr::UNSPECIFIED, Ipv4Addr::UNSPECIFIED))),
+            any6.then(|| IpNetwork::V6(netip::Ipv6Network::new(Ipv6Addr::UNSPECIFIED, Ipv6Addr::UNSPECIFIED))),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
     fn write(&self, out: &mut Tokens) -> Result<(), fmt::Error> {
         if self.is_any() {
             out.token(Tone::Keyword, "any")
-        } else if self.nets().next().is_none() {
+        } else if self.nets().next().is_none() && self.implicit_wildcards().next().is_none() {
             out.token(Tone::Keyword, "none")
         } else {
-            let list = out.list(self.nets().map(Compact), Tone::Plain);
+            let list = out.list(
+                self.nets().map(Compact).chain(self.implicit_wildcards().map(Compact)),
+                Tone::Plain,
+            );
             out.token(Tone::Plain, list)
         }
     }
