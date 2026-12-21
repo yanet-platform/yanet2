@@ -3,7 +3,6 @@
 #include "common/value.h"
 
 #include "lib/classify/classifiers/device.h"
-#include "lib/classify/classifiers/line.h"
 #include "lib/classify/classifiers/net4.h"
 #include "lib/classify/classifiers/net6.h"
 
@@ -27,15 +26,16 @@ struct forward_target {
 };
 
 /*
- * The core classes of one execution context by VLAN id and the roots of
- * the network trees, resolved by the execution-context commit.
+ * The core class of every VLAN id for the device class of one execution
+ * context and the roots of the network trees, resolved by the
+ * execution-context commit.
  *
- * The device class never varies inside a context, so the VLAN line and
- * the device joint of the core classifier fold into one line there, and
- * the core class of a packet is a single load.
+ * The device class never varies inside a context, so the commit selects
+ * the row of the core joint that holds it, and the core class of a packet
+ * is a single load from that row.
  */
 struct forward_prepared {
-	uint32_t core_by_vlan[FORWARD_VLAN_COUNT];
+	const uint32_t *core_by_vlan;
 	struct classify_net4_root src4;
 	struct classify_net4_root dst4;
 	struct classify_net6_roots src6;
@@ -43,17 +43,18 @@ struct forward_prepared {
 };
 
 /*
- * Shared core classifier: the device and vlan attributes joined once
- * over the union of the family projections; the family filters and the
- * l2 filter reference its classes.
+ * Shared core classifier: the device attribute joined once with the VLAN
+ * ids over the union of the family projections; the family filters and
+ * the l2 filter reference its classes.
  *
- * The attributes and the joint are embedded by value and released by
- * the config destroy through the typed attribute frees.
+ * The joint keeps a row of FORWARD_VLAN_COUNT core classes for every device
+ * class, a column per VLAN id, so a context reads its row with no lookup
+ * of the VLAN classes. The attribute and the joint are embedded by value
+ * and released by the config destroy through the typed attribute frees.
  */
 struct fwd_classifier_core {
 	struct classify_attr_device dev_attr;
-	struct classify_attr_line vlan_attr;
-	struct value_table joint; // device classes joined with vlan classes
+	struct value_table joint; // device classes joined with vlan ids
 };
 
 struct fwd_classifier_net4 {

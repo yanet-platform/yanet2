@@ -135,6 +135,7 @@ forward_handle_packets(
 	// execution-context commit.
 	const struct forward_prepared *prepared =
 		module_ectx->abs_module_prepared;
+	const uint32_t *core_by_vlan = prepared->core_by_vlan;
 
 	// The scratch holds one fixed batch of the input front.
 	//
@@ -163,8 +164,7 @@ forward_handle_packets(
 		for (uint32_t idx = 0; idx < count; ++idx) {
 			struct packet *packet = packets[idx];
 
-			const uint32_t core_class =
-				prepared->core_by_vlan[packet->vlan];
+			const uint32_t core_class = core_by_vlan[packet->vlan];
 			actions[idx] = vline_get(
 				&forward_config->filter_vlan.rule_map,
 				core_class
@@ -255,14 +255,14 @@ struct forward_module {
 
 /*
  * Resolves the roots of the network trees and the core classes of the
- * context into its private buffer: one class per VLAN id, so the handler
- * reads the core class of a packet with a single load.
+ * context into its private buffer: the row of the core joint of its device
+ * class, one class per VLAN id, so the handler reads the core class of a
+ * packet with a single load.
  *
- * The device class is one for the whole context, so the VLAN line and
- * the device joint of the core classifier fold into that line here. A
- * module that was never updated holds no classifier to resolve, and its
- * table stays zeroed. A tree that does not resolve refuses the generation
- * with its errno.
+ * The device class is one for the whole context, so the commit reads it
+ * once and keeps its row. A module that was never updated holds no
+ * classifier to resolve and keeps no row, as its trees keep no roots. A
+ * tree that does not resolve refuses the generation with its errno.
  */
 static int
 forward_module_commit_ectx(
@@ -309,20 +309,16 @@ forward_module_commit_ectx(
 	}
 
 	const struct fwd_classifier_core *core = &config->classifier_core;
-	if (ADDR_OF(&core->joint.values) == NULL) {
+	uint32_t **rows = ADDR_OF(&core->joint.values);
+	if (rows == NULL) {
+		prepared->core_by_vlan = NULL;
 		return 0;
 	}
 
 	const uint32_t dev_class = fwd_lookup_device(
 		&core->dev_attr, module_ectx->module_device_id
 	);
-	for (uint32_t vlan = 0; vlan < FORWARD_VLAN_COUNT; ++vlan) {
-		prepared->core_by_vlan[vlan] = value_table_get(
-			&core->joint,
-			dev_class,
-			fwd_lookup_vlan(&core->vlan_attr, vlan)
-		);
-	}
+	prepared->core_by_vlan = ADDR_OF_NONNULL(rows + dev_class);
 	return 0;
 }
 

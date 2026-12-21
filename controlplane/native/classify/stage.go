@@ -91,3 +91,34 @@ func newStage(ruleGroups []uint32, groupCount int, count uint32, forGroup func(g
 	starts[groupCount] = uint32(len(builder.Values))
 	return Stage{ruleGroups: ruleGroups, values: builder.Values, starts: starts, maxValue: builder.MaxValue}
 }
+
+// newPointStage builds the stage over the points of a domain from the stage
+// of its region values and the region value of every point: a group
+// reaches every point of the values it reaches, and the largest value is
+// the last point whether a group reaches it or not.
+func newPointStage(regions *Stage, values []uint32) Stage {
+	size := uint32(len(values))
+	groupCount := regions.GroupCount()
+	// A region value no group reaches may lie above the stage's values.
+	reached := make([]bool, slices.Max(values)+1)
+	builder := &stageBuilder{Seen: make([]uint32, size)}
+	starts := make([]uint32, groupCount+1)
+	for group := range groupCount {
+		starts[group] = uint32(len(builder.Values))
+		builder.Group = group
+		groupValues := regions.Group(group)
+		for _, value := range groupValues {
+			reached[value] = true
+		}
+		for point, value := range values {
+			if reached[value] {
+				builder.Reach(uint32(point))
+			}
+		}
+		for _, value := range groupValues {
+			reached[value] = false
+		}
+	}
+	starts[groupCount] = uint32(len(builder.Values))
+	return Stage{ruleGroups: regions.RuleGroups(), values: builder.Values, starts: starts, maxValue: size - 1}
+}

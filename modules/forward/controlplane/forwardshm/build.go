@@ -266,10 +266,14 @@ func (m *ruleset) Net6s(members []bool, side func(*rule) []classify.Net6Network)
 	return out
 }
 
-// buildCore builds the shared core classifier, the device and vlan
-// attributes over the rules of any projection joined into the core
-// classes, and returns the core's stage the l2 decode and the family
-// root joints read.
+// buildCore builds the shared core classifier, the device attribute over
+// the rules of any projection joined with their VLAN ids into the core
+// classes, and returns the core's stage the l2 decode and the family root
+// joints read.
+//
+// The join takes a column per VLAN id rather than per VLAN class, so the
+// row of a device class holds the core class of every id, which the
+// dataplane keeps per execution context with no VLAN line.
 func buildCore(config *layout.ForwardModuleConfig, set *ruleset) (*classify.Stage, error) {
 	context := &config.CpModule.Entity.MemoryContext
 	classifier := &config.ClassifierCore
@@ -284,10 +288,7 @@ func buildCore(config *layout.ForwardModuleConfig, set *ruleset) (*classify.Stag
 	if err != nil {
 		return nil, err
 	}
-	if err := vlan.Commit(&classifier.VlanAttr, context, "l2:vlan"); err != nil {
-		return nil, err
-	}
-	return device.Stage().Join(vlan.Stage(), &classifier.Joint, context, "l2:joint")
+	return device.Stage().Join(vlan.PointStage(), &classifier.Joint, context, "l2:joint")
 }
 
 // buildNet4 builds the IPv4 network pair over the IPv4 rules, joins it

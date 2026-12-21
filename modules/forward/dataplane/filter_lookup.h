@@ -22,7 +22,6 @@
 #include "common/value.h"
 
 #include "lib/classify/classifiers/device.h"
-#include "lib/classify/classifiers/line.h"
 #include "lib/classify/classifiers/net4.h"
 #include "lib/classify/classifiers/net6.h"
 #include "lib/classify/classify.h"
@@ -47,12 +46,6 @@ fwd_lookup_device(
 		device_id = 0;
 	}
 	return vline_get((struct vline *)&attr->line, device_id);
-}
-
-// The VLAN class of one id.
-static inline uint32_t
-fwd_lookup_vlan(const struct classify_attr_line *attr, uint32_t vlan_id) {
-	return vline_get((struct vline *)&attr->line, vlan_id);
 }
 
 /*

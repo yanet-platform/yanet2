@@ -51,7 +51,6 @@ func destroy(config *layout.ForwardModuleConfig) {
 
 	core := &config.ClassifierCore
 	classify.FreeDevice(&core.DevAttr)
-	classify.FreeLine(&core.VlanAttr)
 	classify.FreeJoin(&core.Joint)
 
 	net4 := &config.ClassifierNet4
