@@ -96,9 +96,10 @@ impl<'a> RuleLine<'a> {
             && !layer2
             && fragment != FragmentKind::Frag
             && (rule.src_port_ranges.is_empty() || rule.dst_port_ranges.is_empty());
-        let dead = no_vlans
-            || portless
-            || (!layer2 && (!(has4 || has6) || no_protocols || (ports && !protocols_with_ports(&rule.proto_ranges))));
+        // The protocols a declared kind leaves absent are the whole
+        // encoded domain, TCP and UDP included.
+        let port_protocols = protocols_with_ports(&rule.proto_ranges) || (absent_any && rule.proto_ranges.is_empty());
+        let dead = no_vlans || portless || (!layer2 && (!(has4 || has6) || no_protocols || (ports && !port_protocols)));
 
         Self {
             rule,

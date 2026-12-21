@@ -47,6 +47,27 @@ describe('ruleToDraft carries the declared kind', () => {
     });
 });
 
+describe('the drawer preserves a loaded empty port side', () => {
+    it('keeps the empty side empty through an edit, instead of activating the rule', () => {
+        const dead: Rule = {
+            sources4: ['10.0.0.0/8'],
+            destinations4: ['192.0.2.0/24'],
+            proto_ranges: [{ from: 1536, to: 1791 }],
+            src_port_ranges: [],
+        };
+        const draft = ruleToDraft(dead);
+        draft.counter = 'renamed';
+        const saved = draftToRule(draft);
+        expect(saved.src_port_ranges).toEqual([]);
+        expect(expandRule(saved).isDeadPorts).toBe(true);
+    });
+
+    it('a new draft still spells a blank side as the wildcard', () => {
+        const draft = emptyDraft();
+        expect(draftToRule(draft).src_port_ranges).toEqual([{ from: 0, to: 65535 }]);
+    });
+});
+
 describe('expandRule reads the declared kind', () => {
     const oneSided: Rule = {
         sources4: ['10.0.0.0/8'],
@@ -77,6 +98,11 @@ describe('expandRule reads the declared kind', () => {
         expect(expandRule(emptyPorts).isDeadPorts).toBe(true);
         expect(expandRule({ ...emptyPorts, kind: 'RULE_KIND_L3' }).isDead).toBe(false);
         expect(expandRule({ ...emptyPorts, kind: 'RULE_KIND_L3' }).isAnySrcPort).toBe(true);
+    });
+
+    it('a declared kind with absent protocols reads them as any', () => {
+        const expanded = expandRule({ kind: 'RULE_KIND_L4', sources4: ['10.0.0.0/8'] });
+        expect(expanded.isAnyProto).toBe(true);
     });
 
     it('a declared l2 rule is layer two regardless of its conditions', () => {

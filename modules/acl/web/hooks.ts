@@ -116,7 +116,7 @@ export const expandRule = (rule: Rule): {
         dstPortRanges,
         isAnyDstPort: coversAllPorts(rule.dst_port_ranges ?? []) || (absentAny && (rule.dst_port_ranges ?? []).length === 0),
         protoRanges,
-        isAnyProto: coversAllProtos(rule.proto_ranges ?? []),
+        isAnyProto: coversAllProtos(rule.proto_ranges ?? []) || (absentAny && (rule.proto_ranges ?? []).length === 0),
         vlanRanges,
         isAnyVlan: coversAllVlans(rule.vlan_ranges ?? []),
         deviceNames,
@@ -218,7 +218,9 @@ export const draftToRule = (draft: RuleDraft): Rule => {
     const sources = partitionCidrsToTyped(draft.sourceCidrs);
     const destinations = partitionCidrsToTyped(draft.dstCidrs);
     const blankPort = (): PortRange[] =>
-        draft.kind === 'RULE_KIND_L2' || draft.kind === 'RULE_KIND_L3' ? [] : [{ from: 0, to: 65535 }];
+        draft.kind === 'RULE_KIND_L2' || draft.kind === 'RULE_KIND_L3' || draft.loadedEmptyPorts
+            ? []
+            : [{ from: 0, to: 65535 }];
     const portRanges = (raw: string): PortRange[] => {
         const ranges = parseRangesRaw(raw);
         return ranges.length > 0 ? ranges : blankPort();
@@ -244,6 +246,8 @@ export const ruleToDraft = (rule: Rule): RuleDraft => {
     const expanded = expandRule(rule);
     return {
         kind: rule.kind,
+        loadedEmptyPorts:
+            (rule.src_port_ranges?.length ?? 0) === 0 || (rule.dst_port_ranges?.length ?? 0) === 0,
         sourceCidrs: [...expanded.sourceCidrs],
         dstCidrs: [...expanded.dstCidrs],
         srcPortRaw: expanded.srcPortRanges.join(', '),

@@ -818,6 +818,30 @@ rules:
             "the absent port side of a declared rule is the wildcard: {text}"
         );
 
+        // A declared l4 rule leaving the protocols absent and
+        // restricting a port stays alive: the absent protocols are the
+        // whole encoded domain, TCP and UDP included.
+        let portOnly = r#"
+rules:
+  - kind: RULE_KIND_L4
+    actions:
+      - kind: ACTION_KIND_PASS
+    sources4:
+      - 10.0.0.0/8
+    destinations4:
+      - 192.0.2.0/24
+    dst_port_ranges:
+      - from: 443
+        to: 443
+"#;
+        let config: ACLConfig = serde_yaml::from_str(portOnly).expect("a declared kind must parse");
+        let text = format!("{}", RuleLine::new(&config.rules[0], false));
+        assert!(
+            !text.contains("none"),
+            "the absent protocols of a declared rule are the wildcard: {text}"
+        );
+        assert!(text.contains("443"), "the authored port renders: {text}");
+
         // A declared rule authoring the source of one family and the
         // destination of the other participates in both: the implicit
         // wildcard partners render, instead of an unmatchable mix.

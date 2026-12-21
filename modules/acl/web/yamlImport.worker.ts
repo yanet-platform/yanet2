@@ -10,7 +10,7 @@
 
 import yaml from 'js-yaml';
 import { ActionKind } from '@yanet/core/api/acl';
-import type { Rule, RuleKind, PortRange } from '@yanet/core/api/acl';
+import type { Rule, RuleKind } from '@yanet/core/api/acl';
 import { partitionCidrsToTyped } from './parseHelpers';
 
 /** Raw shape of an action entry in the YAML schema. */
@@ -117,22 +117,18 @@ const convertRow = (r: unknown): Rule => {
         ? row.kind as RuleKind
         : undefined;
 
-    // A port side the entry leaves out is the explicit whole port
-    // domain, as the drawer spells a blank side: an empty range list
-    // matches nothing, and only the kinds whose port conditions must
-    // stay absent keep the blank out of the rule.
-    const blankPort = (): PortRange[] =>
-        kind === 'RULE_KIND_L2' || kind === 'RULE_KIND_L3' ? [] : [{ from: 0, to: 65535 }];
-    const portRanges = (ranges: PortRange[]): PortRange[] => (ranges.length > 0 ? ranges : blankPort());
-
+    // A port side the entry leaves out stays empty: an empty range
+    // list matches nothing, and the file keeps saying exactly that.
+    // The blank-field wildcard is the drawer's authoring default
+    // alone - activating a dead rule is an edit, not an import.
     return {
         kind,
         sources4: sources.v4,
         sources6: sources.v6,
         destinations4: destinations.v4,
         destinations6: destinations.v6,
-        src_port_ranges: portRanges(src_port_ranges),
-        dst_port_ranges: portRanges(dst_port_ranges),
+        src_port_ranges,
+        dst_port_ranges,
         proto_ranges,
         vlan_ranges,
         devices,
