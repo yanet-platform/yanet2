@@ -93,14 +93,10 @@ worker_tx_flush_all(struct worker_tx_table *table, struct packet_list *failed) {
 	}
 }
 
-void
-worker_tx_reclaim(struct worker_tx_table *table) {
-	// With nothing outstanding and no pipe owing a free, the walk would
-	// free and release nothing.
-	if (table->outstanding == 0 && table->unfreed == 0) {
-		return;
-	}
-
+static inline __attribute__((always_inline)) uint32_t
+worker_tx_reclaim_walk(
+	struct worker_tx_table *table, struct worker_tx_reclaim_batch *batch
+) {
 	uint32_t unfreed = 0;
 	for (uint32_t conn_idx = 0; conn_idx < table->device_count;
 	     ++conn_idx) {
@@ -112,11 +108,40 @@ worker_tx_reclaim(struct worker_tx_table *table) {
 			struct worker_tx_pipe *tx_pipe =
 				connection->pipes + pipe_idx;
 
-			table->outstanding -= worker_tx_pipe_reclaim(tx_pipe);
+			size_t released =
+				batch != NULL
+					? worker_tx_pipe_collect(tx_pipe, batch)
+					: worker_tx_pipe_reclaim(tx_pipe);
+			table->outstanding -= released;
 			if (worker_tx_pipe_owed_free(tx_pipe)) {
 				++unfreed;
 			}
 		}
 	}
-	table->unfreed = unfreed;
+	return unfreed;
+}
+
+// Keep the batch off the stack when at most one packet can be released.
+static __attribute__((noinline)) uint32_t
+worker_tx_reclaim_bulk(struct worker_tx_table *table) {
+	struct worker_tx_reclaim_batch batch;
+	batch.count = 0;
+	uint32_t unfreed = worker_tx_reclaim_walk(table, &batch);
+	if (batch.count != 0) {
+		rte_pktmbuf_free_bulk(batch.mbufs, batch.count);
+	}
+	return unfreed;
+}
+
+void
+worker_tx_reclaim(struct worker_tx_table *table) {
+	// With nothing outstanding and no pipe owing a free, the walk would
+	// free and release nothing.
+	if (table->outstanding == 0 && table->unfreed == 0) {
+		return;
+	}
+
+	table->unfreed = table->outstanding > 1
+				 ? worker_tx_reclaim_bulk(table)
+				 : worker_tx_reclaim_walk(table, NULL);
 }
