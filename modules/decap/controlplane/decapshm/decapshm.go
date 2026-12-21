@@ -33,17 +33,22 @@ var ErrInvalidPrefix = errors.New("invalid prefix")
 // NewConfig builds a decap configuration in the agent's memory whose
 // module decapsulates packets with an outer destination in a prefix.
 //
-// It builds empty prefix trees and adds each prefix. A name its field cannot
-// hold whole and a prefix naming no network are refused before allocation.
-// A failure frees what the build took and unlinks its memory contexts; an
-// exhausted agent fails with the allocator's out-of-memory error.
+// It maps every prefix in Go memory first and then builds each family's
+// prefix tree at its final size. A name its field cannot hold whole and a
+// prefix naming no network are refused before allocation. A failure frees
+// what the build took and unlinks its memory contexts. An exhausted agent
+// fails with the allocator's out-of-memory error.
 func NewConfig(owner *agent.Agent, name string, prefixes []netip.Prefix) (*layout.CpModule, error) {
 	if err := cpconfig.CheckModuleNames(moduleType, name); err != nil {
 		return nil, err
 	}
+	trees := [2]*lpm.Builder{lpm.NewBuilder(), lpm.NewBuilder()}
 	for idx, prefix := range prefixes {
 		if !prefix.IsValid() {
 			return nil, fmt.Errorf("%w %d of decap module %q: %s", ErrInvalidPrefix, idx, name, prefix)
+		}
+		if err := addPrefix(trees, prefix); err != nil {
+			return nil, fmt.Errorf("add prefix %s to decap module %q: %w", prefix, name, err)
 		}
 	}
 
@@ -51,28 +56,11 @@ func NewConfig(owner *agent.Agent, name string, prefixes []netip.Prefix) (*layou
 	if err != nil {
 		return nil, err
 	}
-	for _, prefix := range prefixes {
-		if err := addPrefix(config, prefix); err != nil {
-			err = fmt.Errorf("add prefix %s to decap module %q: %w", prefix, name, err)
-			return nil, errors.Join(err, FreeConfig(&config.CpModule))
-		}
+	if err := buildData(config, trees); err != nil {
+		err = fmt.Errorf("build decap module %q: %w", name, err)
+		return nil, errors.Join(err, FreeConfig(&config.CpModule))
 	}
 	return &config.CpModule, nil
-}
-
-// AddPrefix maps the addresses of a prefix to decapsulation in a decap
-// configuration no generation publishes yet, in the tree of the prefix's
-// family.
-//
-// A prefix naming no network is refused before the configuration is
-// touched. An exhausted agent fails with the allocator's out-of-memory
-// error and leaves a configuration its free still frees, with part of
-// the prefix mapped.
-func AddPrefix(module *layout.CpModule, prefix netip.Prefix) error {
-	if !prefix.IsValid() {
-		return fmt.Errorf("%w: %s", ErrInvalidPrefix, prefix)
-	}
-	return addPrefix(configOf(module), prefix)
 }
 
 // FreeConfig frees a decap configuration no generation holds.
@@ -96,25 +84,20 @@ func configOf(module *layout.CpModule) *layout.DecapModuleConfig {
 	return (*layout.DecapModuleConfig)(unsafe.Add(unsafe.Pointer(module), -int(offset)))
 }
 
-// newConfig allocates a decap configuration with empty prefix trees in
+// newConfig allocates a decap configuration with zeroed prefix trees in
 // the agent's memory.
 //
-// A header that cannot be prepared returns the block; trees that cannot
-// be prepared finalise the header and return the block.
+// A header that cannot be prepared returns the block.
 func newConfig(owner *agent.Agent, name string) (*layout.DecapModuleConfig, error) {
 	context := &owner.Agent.MemoryContext
 	config := (*layout.DecapModuleConfig)(shmalloc.ContextAlloc(context, configSize))
 	if config == nil {
 		return nil, fmt.Errorf("allocate decap module %q: %w", name, shmalloc.ErrNoMemory)
 	}
+	*config = layout.DecapModuleConfig{}
 	if err := cpconfig.InitModule(&config.CpModule, owner, moduleType, name); err != nil {
 		shmalloc.ContextFree(context, unsafe.Pointer(config), configSize)
 		return nil, err
-	}
-	if err := initData(config, &config.CpModule.Entity.MemoryContext); err != nil {
-		cpconfig.FiniModule(&config.CpModule)
-		shmalloc.ContextFree(context, unsafe.Pointer(config), configSize)
-		return nil, fmt.Errorf("init decap module %q: %w", name, err)
 	}
 	return config, nil
 }
@@ -122,44 +105,37 @@ func newConfig(owner *agent.Agent, name string) (*layout.DecapModuleConfig, erro
 // destroy frees a decap configuration's prefix trees, its header and its
 // block.
 func destroy(config *layout.DecapModuleConfig) {
-	finiData(config)
-	owner := config.CpModule.Entity.Agent.Get()
+	entity := &config.CpModule.Entity
+	lpm.Free(&config.Prefixes4, entity)
+	lpm.Free(&config.Prefixes6, entity)
+	owner := entity.Agent.Get()
 	cpconfig.FiniModule(&config.CpModule)
 	shmalloc.ContextFree(&owner.MemoryContext, unsafe.Pointer(config), configSize)
 }
 
-// initData prepares the two empty prefix trees under the module's memory
-// context.
+// buildData builds the IPv4 and the IPv6 prefix tree under the module's
+// memory context, its pages virtual slices of the module.
 //
-// The first tree is freed when the second fails.
-func initData(config *layout.DecapModuleConfig, context *layout.MemoryContext) error {
-	if err := lpm.Init(&config.Prefixes4, context, "prefixes4"); err != nil {
-		return fmt.Errorf("init ipv4 prefix tree: %w", err)
+// A failure leaves the trees to the free.
+func buildData(config *layout.DecapModuleConfig, trees [2]*lpm.Builder) error {
+	entity := &config.CpModule.Entity
+	if err := trees[0].Build(&config.Prefixes4, entity, "prefixes4"); err != nil {
+		return err
 	}
-	if err := lpm.Init(&config.Prefixes6, context, "prefixes6"); err != nil {
-		lpm.Free(&config.Prefixes4)
-		return fmt.Errorf("init ipv6 prefix tree: %w", err)
-	}
-	return nil
-}
-
-// finiData frees both prefix trees.
-func finiData(config *layout.DecapModuleConfig) {
-	lpm.Free(&config.Prefixes4)
-	lpm.Free(&config.Prefixes6)
+	return trees[1].Build(&config.Prefixes6, entity, "prefixes6")
 }
 
 // addPrefix maps the addresses of a valid prefix to decapsulation in the
-// tree of its family.
+// tree of its family, the IPv4 one first.
 //
 // The range starts at the prefix's address as written, host bits
 // included, and ends at the last address of its network.
-func addPrefix(config *layout.DecapModuleConfig, prefix netip.Prefix) error {
+func addPrefix(trees [2]*lpm.Builder, prefix netip.Prefix) error {
 	network, _ := xnetip.NetworkFromPrefix(prefix)
 	from := prefix.Addr().AsSlice()
 	to := network.LastAddr().AsSlice()
 	if prefix.Addr().Is4() {
-		return lpm.Insert(&config.Prefixes4, from, to, 1)
+		return trees[0].Insert(from, to, 1)
 	}
-	return lpm.Insert(&config.Prefixes6, from, to, 1)
+	return trees[1].Insert(from, to, 1)
 }

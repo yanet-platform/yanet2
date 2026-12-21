@@ -87,45 +87,45 @@ func composeNames(t *testing.T) (*testMemory, *namesArtefacts, uintptr) {
 
 	devices, err := classify.CompileDevice(namesDeviceRules)
 	require.NoError(t, err)
-	require.NoError(t, devices.Commit(&artefacts.Device, &memory.Context, "l2:device"))
+	require.NoError(t, devices.Commit(&artefacts.Device, &memory.Entity.MemoryContext, "l2:device"))
 	source, err := classify.CompileNet4(namesNet4SrcRules)
 	require.NoError(t, err)
-	require.NoError(t, source.Commit(&memory.Net4, &memory.Context, "ip4:net4_src"))
+	require.NoError(t, source.Commit(&memory.Net4, &memory.Entity, "ip4:net4_src"))
 	destination, err := classify.CompileNet4(namesNet4DstRules)
 	require.NoError(t, err)
-	require.NoError(t, destination.Commit(&memory.OtherNet4, &memory.Context, "ip4:net4_dst"))
-	nets4, err := source.Stage().Join(destination.Stage(), &artefacts.Nets4, &memory.Context, "ip4:nets_joint")
+	require.NoError(t, destination.Commit(&memory.OtherNet4, &memory.Entity, "ip4:net4_dst"))
+	nets4, err := source.Stage().Join(destination.Stage(), &artefacts.Nets4, &memory.Entity.MemoryContext, "ip4:nets_joint")
 	require.NoError(t, err)
-	mid4, err := devices.Stage().Join(nets4, &artefacts.Mid4, &memory.Context, "ip4:mid_joint")
+	mid4, err := devices.Stage().Join(nets4, &artefacts.Mid4, &memory.Entity.MemoryContext, "ip4:mid_joint")
 	require.NoError(t, err)
 	protocol, err := classify.CompileLine(namesIPProtoRules, 0x100)
 	require.NoError(t, err)
-	require.NoError(t, protocol.Commit(&memory.Line, &memory.Context, "ip4:ipproto"))
-	proto4, err := mid4.Join(protocol.Stage(), &artefacts.Proto4, &memory.Context, "ip4:proto_joint")
+	require.NoError(t, protocol.Commit(&memory.Line, &memory.Entity.MemoryContext, "ip4:ipproto"))
+	proto4, err := mid4.Join(protocol.Stage(), &artefacts.Proto4, &memory.Entity.MemoryContext, "ip4:proto_joint")
 	require.NoError(t, err)
 	fragment, err := classify.CompileFragment(namesFragmentRules)
 	require.NoError(t, err)
-	require.NoError(t, fragment.Commit(&artefacts.Fragment, &memory.Context, "ip4:ipfrag"))
-	root4, err := proto4.Join(fragment.Stage(), &artefacts.Root4, &memory.Context, "ip4:root_joint")
+	require.NoError(t, fragment.Commit(&artefacts.Fragment, &memory.Entity.MemoryContext, "ip4:ipfrag"))
+	root4, err := proto4.Join(fragment.Stage(), &artefacts.Root4, &memory.Entity.MemoryContext, "ip4:root_joint")
 	require.NoError(t, err)
-	require.NoError(t, root4.Decode([]bool{true, true}, &artefacts.RuleMap4, &memory.Context, "ip4:rules"))
+	require.NoError(t, root4.Decode([]bool{true, true}, &artefacts.RuleMap4, &memory.Entity.MemoryContext, "ip4:rules"))
 
-	source6, err := classify.CompileNet6(namesNet6SrcRules, &artefacts.Net6Src, &memory.Context, "ip6:net6_src")
+	source6, err := classify.CompileNet6(namesNet6SrcRules, &artefacts.Net6Src, &memory.Entity, "ip6:net6_src")
 	require.NoError(t, err)
-	destination6, err := classify.CompileNet6(namesNet6DstRules, &artefacts.Net6Dst, &memory.Context, "ip6:net6_dst")
+	destination6, err := classify.CompileNet6(namesNet6DstRules, &artefacts.Net6Dst, &memory.Entity, "ip6:net6_dst")
 	require.NoError(t, err)
-	nets6, err := source6.Stage().Join(destination6.Stage(), &artefacts.Nets6, &memory.Context, "ip6:nets_joint")
+	nets6, err := source6.Stage().Join(destination6.Stage(), &artefacts.Nets6, &memory.Entity.MemoryContext, "ip6:nets_joint")
 	require.NoError(t, err)
-	require.NoError(t, nets6.Decode([]bool{true, true}, &artefacts.RuleMap6, &memory.Context, "ip6:rules"))
+	require.NoError(t, nets6.Decode([]bool{true, true}, &artefacts.RuleMap6, &memory.Entity.MemoryContext, "ip6:rules"))
 
 	vlan, err := classify.CompileLine(namesVlanRules, 4096)
 	require.NoError(t, err)
-	require.NoError(t, vlan.Commit(&memory.OtherLine, &memory.Context, "l2:vlan"))
+	require.NoError(t, vlan.Commit(&memory.OtherLine, &memory.Entity.MemoryContext, "l2:vlan"))
 	srcPort := classify.CompilePort(namesSrcPortRules)
-	require.NoError(t, srcPort.Commit(&artefacts.SrcPort, &memory.Context, "l4:src_port"))
+	require.NoError(t, srcPort.Commit(&artefacts.SrcPort, &memory.Entity.MemoryContext, "l4:src_port"))
 	dstPort := classify.CompilePort(namesDstPortRules)
-	require.NoError(t, dstPort.Commit(&artefacts.DstPort, &memory.Context, "l4:dst_port"))
-	_, err = srcPort.Stage().Join(dstPort.Stage(), &artefacts.Ports, &memory.Context, "l4:ports_joint")
+	require.NoError(t, dstPort.Commit(&artefacts.DstPort, &memory.Entity.MemoryContext, "l4:dst_port"))
+	_, err = srcPort.Stage().Join(dstPort.Stage(), &artefacts.Ports, &memory.Entity.MemoryContext, "l4:ports_joint")
 	require.NoError(t, err)
 	return memory, artefacts, free
 }
@@ -133,7 +133,7 @@ func composeNames(t *testing.T) (*testMemory, *namesArtefacts, uintptr) {
 // rootChildren returns the names of the root context's children.
 func rootChildren(memory *testMemory) []string {
 	var names []string
-	for child := memory.Context.FirstChild.Get(); child != nil; child = child.NextSibling.Get() {
+	for child := memory.Entity.MemoryContext.FirstChild.Get(); child != nil; child = child.NextSibling.Get() {
 		names = append(names, shm.String(child.Name[:]))
 	}
 	return names
@@ -155,7 +155,7 @@ func Test_LeafName_NoSiblingNameCollision(t *testing.T) {
 			walk(child)
 		}
 	}
-	walk(&memory.Context)
+	walk(&memory.Entity.MemoryContext)
 }
 
 // Test_LeafName_LongEntryNameCutsBeforeTheLeaf verifies that an entry
@@ -168,10 +168,10 @@ func Test_LeafName_LongEntryNameCutsBeforeTheLeaf(t *testing.T) {
 
 	nets, err := classify.CompileNet4(nil)
 	require.NoError(t, err)
-	require.NoError(t, nets.Commit(&memory.Net4, &memory.Context, entry))
+	require.NoError(t, nets.Commit(&memory.Net4, &memory.Entity, entry))
 	line, err := classify.CompileLine(nil, 0x100)
 	require.NoError(t, err)
-	require.NoError(t, line.Commit(&memory.Line, &memory.Context, entry))
+	require.NoError(t, line.Commit(&memory.Line, &memory.Entity.MemoryContext, entry))
 
 	// A cut title fills the 63 characters a name holds.
 	require.Equal(t, strings.Repeat("x", 55)+"...:line", shm.String(memory.Line.Line.MemoryContext.Get().Name[:]))
@@ -240,8 +240,8 @@ func Test_LeafName_TeardownLeavesNothingBehind(t *testing.T) {
 	classify.FreePort(&artefacts.DstPort)
 	classify.FreeDecode(&artefacts.RuleMap6)
 	classify.FreeJoin(&artefacts.Nets6)
-	classify.FreeNet6(&artefacts.Net6Dst)
-	classify.FreeNet6(&artefacts.Net6Src)
+	classify.FreeNet6(&artefacts.Net6Dst, &memory.Entity)
+	classify.FreeNet6(&artefacts.Net6Src, &memory.Entity)
 	classify.FreeDecode(&artefacts.RuleMap4)
 	classify.FreeJoin(&artefacts.Root4)
 	classify.FreeFragment(&artefacts.Fragment)
@@ -249,12 +249,12 @@ func Test_LeafName_TeardownLeavesNothingBehind(t *testing.T) {
 	classify.FreeJoin(&artefacts.Mid4)
 	classify.FreeJoin(&artefacts.Nets4)
 	classify.FreeDevice(&artefacts.Device)
-	shmalloc.ContextFree(&memory.Context, unsafe.Pointer(artefacts), unsafe.Sizeof(*artefacts))
+	shmalloc.ContextFree(&memory.Entity.MemoryContext, unsafe.Pointer(artefacts), unsafe.Sizeof(*artefacts))
 	classify.FreeLine(&memory.OtherLine)
 	classify.FreeLine(&memory.Line)
-	classify.FreeNet4(&memory.OtherNet4)
-	classify.FreeNet4(&memory.Net4)
+	classify.FreeNet4(&memory.OtherNet4, &memory.Entity)
+	classify.FreeNet4(&memory.Net4, &memory.Entity)
 
-	require.True(t, memory.Context.FirstChild.IsNil(), "the root context has no children")
+	require.True(t, memory.Entity.MemoryContext.FirstChild.IsNil(), "the root context has no children")
 	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
 }

@@ -210,7 +210,7 @@ func newNativeService(t *testing.T, agentMemory datasize.ByteSize) *mirror.Mirro
 // invalid argument, exhausted agent memory exhausted resources, and none of
 // them publishes the configuration.
 func Test_MirrorService_UpdateConfig_ReportsRefusalStatuses(t *testing.T) {
-	counted := make([]*mirrorpb.Rule, 4096)
+	counted := make([]*mirrorpb.Rule, 8192)
 	for idx := range counted {
 		counted[idx] = &mirrorpb.Rule{Action: &mirrorpb.Action{Target: "port0", Counter: fmt.Sprintf("counter-%d", idx)}}
 	}

@@ -15,6 +15,7 @@ import (
 
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
+	"github.com/yanet-platform/yanet2/controlplane/native/classify/classifytest"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
@@ -323,11 +324,24 @@ func Test_NewConfig_NamesMemoryContexts(t *testing.T) {
 	config := newConfig(t, newOwner(), mixedRules())
 
 	want := []string{
-		"l2:device:line", "l2:vlan:line", "l2:joint:table", "l2:rules",
+		"l2:device:line", "l2:joint:table", "l2:rules",
 		"ip4:net4_src:lpm", "ip4:net4_dst:lpm", "ip4:nets_joint:table", "ip4:root_joint:table",
 		"ip6:net6_src:hi", "ip6:net6_src:lo", "ip6:net6_dst:hi", "ip6:net6_dst:lo",
 		"ip6:nets_joint:table", "ip6:root_joint:table",
 	}
 	slices.Sort(want)
 	require.Equal(t, want, contextNames(&config.CpModule.Entity.MemoryContext))
+}
+
+// Test_NewConfig_CoreJointHoldsEveryVlanID verifies that the core joint
+// keeps a row for every device class and a column for every VLAN id, so
+// the row an execution context keeps covers any id a packet carries.
+//
+// The only VLAN range of the rules ends far below the last id.
+func Test_NewConfig_CoreJointHoldsEveryVlanID(t *testing.T) {
+	config := newConfig(t, newOwner(), mixedRules())
+	core := &config.ClassifierCore
+
+	require.EqualValues(t, 4096, core.Joint.HDim, "the columns of the core joint")
+	require.EqualValues(t, slices.Max(classifytest.Values(&core.DevAttr.Line))+1, core.Joint.VDim, "the rows of the core joint")
 }

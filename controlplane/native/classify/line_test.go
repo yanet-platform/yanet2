@@ -87,7 +87,7 @@ func requireLineMatchesReference(t *testing.T, rules []classify.LineRule, size u
 	memory := layOut(make([]byte, memorySize))
 	line, err := classify.CompileLine(rules, size)
 	require.NoError(t, err)
-	require.NoError(t, line.Commit(&memory.Line, &memory.Context, "line"))
+	require.NoError(t, line.Commit(&memory.Line, &memory.Entity.MemoryContext, "line"))
 
 	classes := classifytest.Values(&memory.Line.Line)
 	require.Len(t, classes, int(size))
@@ -121,6 +121,45 @@ func Test_CompileLine_MatchesReference(t *testing.T) {
 	})
 }
 
+// Test_LinePointStage_MatchesReference verifies that the point stage of a
+// line reaches, at both ends of every elementary interval, exactly the
+// rules matching the point, and that its values span the whole domain.
+//
+// No group reaches the last point of the narrow rulesets, so the stage's
+// span cannot come from the groups.
+func Test_LinePointStage_MatchesReference(t *testing.T) {
+	cases := []struct {
+		name  string
+		rules []classify.LineRule
+		size  uint32
+	}{
+		{name: "random rules over vlans", rules: randomLineRules(3, 9, 0x1000), size: 0x1000},
+		{name: "random rules over a byte", rules: randomLineRules(5, 15, 0x100), size: 0x100},
+		{
+			name:  "rules ending before the last point",
+			rules: []classify.LineRule{{Ranges: []classify.LineRange{{From: 100, To: 199}}}, {Absent: true}},
+			size:  0x1000,
+		},
+		{name: "no rule present", rules: []classify.LineRule{{Absent: true}}, size: 0x1000},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			line, err := classify.CompileLine(tc.rules, tc.size)
+			require.NoError(t, err)
+
+			stage := line.PointStage()
+			require.Equal(t, tc.size-1, stage.MaxValue())
+			err = checkStage(
+				stage,
+				lineKeys(tc.rules, tc.size),
+				func(point uint32) uint32 { return point },
+				func(rule int, point uint32) bool { return classifytest.LineMatches(tc.rules[rule], point) },
+			)
+			require.NoError(t, err)
+		})
+	}
+}
+
 // Test_LineCommit_ExhaustedLeavesAttributeZeroed verifies that a line
 // commit refused any of its allocations fails as exhausted, leaves the
 // attribute zeroed and gives the allocator back every byte it took.
@@ -141,10 +180,10 @@ func Test_LineCommit_ExhaustedLeavesAttributeZeroed(t *testing.T) {
 			nativetest.LeaveOnly(t, &memory.Allocator, tc.kept...)
 			free := shmalloc.FreeSize(&memory.Allocator)
 
-			require.ErrorIs(t, line.Commit(&memory.Line, &memory.Context, "line"), shmalloc.ErrNoMemory)
+			require.ErrorIs(t, line.Commit(&memory.Line, &memory.Entity.MemoryContext, "line"), shmalloc.ErrNoMemory)
 			requireZeroed(t, &memory.Line, "the attribute")
 			require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
-			require.True(t, memory.Context.FirstChild.IsNil(), "the line's memory context is unlinked")
+			require.True(t, memory.Entity.MemoryContext.FirstChild.IsNil(), "the line's memory context is unlinked")
 		})
 	}
 }
@@ -157,12 +196,12 @@ func Test_FreeLine_ReturnsEveryByte(t *testing.T) {
 	free := shmalloc.FreeSize(&memory.Allocator)
 	line, err := classify.CompileLine(randomLineRules(1, 16, 0x10000), 0x10000)
 	require.NoError(t, err)
-	require.NoError(t, line.Commit(&memory.Line, &memory.Context, "line"))
+	require.NoError(t, line.Commit(&memory.Line, &memory.Entity.MemoryContext, "line"))
 
 	classify.FreeLine(&memory.Line)
 	requireZeroed(t, &memory.Line, "the attribute")
 	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
-	require.True(t, memory.Context.FirstChild.IsNil(), "the line's memory context is unlinked")
+	require.True(t, memory.Entity.MemoryContext.FirstChild.IsNil(), "the line's memory context is unlinked")
 }
 
 // Test_CompileLine_RefusesEmptyDomain verifies that a line over a domain

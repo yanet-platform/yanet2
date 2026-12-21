@@ -163,7 +163,15 @@ func Test_Entries_OutOfRangeReadsEmpty(t *testing.T) {
 	routes[0].CounterId = 5
 	indexes := sliceOf(fib.RouteIndexes.Get(), fib.RouteIndexCount)
 	indexes[len(indexes)-1] = fib.RouteCount
-	require.NoError(t, lpm.Insert(&fib.LpmV4, []byte{192, 0, 2, 0}, []byte{192, 0, 2, 255}, 7))
+	// The IPv4 tree is rebuilt with a range mapped to a list past the
+	// table's.
+	tree := lpm.NewBuilder()
+	for list, prefix := range []string{"10.0.0.0/24", "10.0.1.0/24", "10.0.2.0/24"} {
+		require.NoError(t, tree.InsertPrefix(netip.MustParsePrefix(prefix), uint32(list)))
+	}
+	require.NoError(t, tree.InsertPrefix(netip.MustParsePrefix("192.0.2.0/24"), 7))
+	lpm.Free(&fib.LpmV4, &object.Entity)
+	require.NoError(t, tree.Build(&fib.LpmV4, &object.Entity, "lpm_v4"))
 	require.NoError(t, cpconfig.UpdateObjects(instance, []*layout.CpObject{object}, dataplane.deliver()))
 	require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{module}, dataplane.deliver()))
 

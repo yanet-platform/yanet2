@@ -43,6 +43,19 @@ func (m *Line) Stage() *Stage {
 	return &stage
 }
 
+// PointStage returns the stage of the line over the points of its domain
+// rather than their classes: a group reaches every point of the classes it
+// reaches, and the largest value is the last point whether a group reaches
+// it or not.
+//
+// A join with it takes a column per point, so a row of the joint reads the
+// class of every point with no lookup of the line, which the dataplane need
+// not hold.
+func (m *Line) PointStage() *Stage {
+	stage := newPointStage(&m.stage, m.values)
+	return &stage
+}
+
 // CompileLine compiles the line attribute of a ruleset over a domain of
 // size points to its classes and its stage. An empty domain is refused.
 func CompileLine(rules []LineRule, size uint32) (*Line, error) {

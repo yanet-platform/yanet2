@@ -18,6 +18,14 @@ numutils_test = executable(
 )
 test('numutils', numutils_test, suite: ['common'])
 
+lpm_test = executable(
+  'lpm_test',
+  ['lpm_test.c'],
+  c_args: yanet_test_c_args,
+  dependencies: lib_common_dep,
+)
+test('lpm', lpm_test, suite: ['common'])
+
 table_test = executable(
   'table_test',
   ['value_table.c'],

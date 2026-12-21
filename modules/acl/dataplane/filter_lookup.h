@@ -380,20 +380,21 @@ acl_lookup_ports(
 static inline void
 acl_classify_core4(
 	const struct acl_classifier_core4 *cls,
-	const uint32_t *mid_row,
+	const struct acl_prepared *prepared,
 	struct acl_family_batch *batch
 ) {
 	uint32_t count = batch->count;
+	const uint32_t *mid_row = prepared->mid4_row;
 
 	classify_net4_lookup_by(
-		&cls->net4_src_attr,
+		&prepared->src4,
 		acl_packet_net4_src,
 		batch->packets,
 		batch->left,
 		count
 	);
 	classify_net4_lookup_by(
-		&cls->net4_dst_attr,
+		&prepared->dst4,
 		acl_packet_net4_dst,
 		batch->packets,
 		batch->right,
@@ -426,20 +427,21 @@ acl_classify_core4(
 static inline void
 acl_classify_core6(
 	const struct acl_classifier_core6 *cls,
-	const uint32_t *mid_row,
+	const struct acl_prepared *prepared,
 	struct acl_family_batch *batch
 ) {
 	uint32_t count = batch->count;
+	const uint32_t *mid_row = prepared->mid6_row;
 
 	classify_net6_lookup_by(
-		&cls->net6_src_attr,
+		&prepared->src6,
 		acl_packet_net6_src,
 		batch->packets,
 		batch->left,
 		count
 	);
 	classify_net6_lookup_by(
-		&cls->net6_dst_attr,
+		&prepared->dst6,
 		acl_packet_net6_dst,
 		batch->packets,
 		batch->right,

@@ -31,9 +31,9 @@ pub mod sweep;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use yanet_sdk::{
-    Batch, BoundCounter, BoundTaggedCounters, CommitCx, Counter, Cx, Device, Gauge, Lpm4, Lpm6, Module, Mutex, Object,
-    ObjectCommitCx, ObjectCounter, ObjectLink, ObjectRef, Open, PerWorker, Refusal, ShmBox, ShmLayout, TaggedCounter,
-    TaggedCounters, Traffic, Verdict,
+    Batch, BoundCounter, BoundTaggedCounters, CommitCx, Counter, Cx, Device, Gauge, Lend, Lpm4, Lpm6, LpmRef, Module,
+    Mutex, Object, ObjectCommitCx, ObjectCounter, ObjectLink, ObjectRef, Open, PerWorker, Refusal, ShmBox, ShmLayout,
+    TaggedCounter, TaggedCounters, Traffic, Verdict,
 };
 
 // What the fixture module does with a batch, as values of its mode word. The
@@ -373,6 +373,13 @@ pub struct RouteFib {
     pub route_indexes: ShmBox<[u64]>,
 }
 
+/// The prefix tables of a [`RouteFib`] as the handler's calls read them,
+/// which the prepare step of [`Fib`] resolves.
+pub struct FibTables<'p> {
+    pub v6: LpmRef<'p, 16>,
+    pub v4: LpmRef<'p, 4>,
+}
+
 /// Forwards an untagged Ethernet frame by its destination address: counts it
 /// on every route of the selected list, addresses it from the first route and
 /// redirects it to that route's device. Drops what has no route, another
@@ -382,12 +389,12 @@ pub struct Fib;
 impl Module for Fib {
     const NAME: &'static str = "fib";
     type Config = RouteFib;
-    type Prepared<'p> = ();
+    type Prepared<'p> = Lend<FibTables<'p>>;
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
-        let fib = cx.config();
+        let (fib, Lend(tables), cx) = cx.split();
         batch.dispatch(|packet| {
-            let Some(indexes) = route_indexes(cx, fib, packet.data()) else {
+            let Some(indexes) = route_indexes(cx, fib, tables, packet.data()) else {
                 return Verdict::Drop;
             };
             let table = fib.routes.resolve(cx);
@@ -407,22 +414,31 @@ impl Module for Fib {
         });
     }
 
-    fn prepare(_: &CommitCx<'_, Self>) -> Result<(), Refusal> {
-        Ok(())
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Lend<FibTables<'p>>, Refusal> {
+        let fib = cx.config();
+        Ok(Lend(FibTables {
+            v6: fib.lpm_v6.resolve(cx)?,
+            v4: fib.lpm_v4.resolve(cx)?,
+        }))
     }
 }
 
 /// The entries of the route index that the destination of an IPv4 or IPv6
 /// frame selects.
-fn route_indexes<'id>(cx: &Cx<'id, Fib>, fib: &'id RouteFib, frame: &[u8]) -> Option<&'id [u64]> {
+fn route_indexes<'id>(
+    cx: &Cx<'id, Fib>,
+    fib: &'id RouteFib,
+    tables: &FibTables<'_>,
+    frame: &[u8],
+) -> Option<&'id [u64]> {
     let list = match frame.get(12..14)? {
         [0x08, 0x00] => {
             let dst: &[u8; 4] = frame.get(30..)?.first_chunk()?;
-            fib.lpm_v4.lookup(cx, dst)?
+            tables.v4.lookup(dst)?
         }
         [0x86, 0xdd] => {
             let dst: &[u8; 16] = frame.get(38..)?.first_chunk()?;
-            fib.lpm_v6.lookup(cx, dst)?
+            tables.v6.lookup(dst)?
         }
         _ => return None,
     };

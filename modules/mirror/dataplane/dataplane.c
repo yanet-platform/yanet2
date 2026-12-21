@@ -8,6 +8,7 @@
 #include "lib/controlplane/config/econtext.h"
 #include "lib/dataplane/pipeline/schedule.h"
 
+#include "lib/dataplane/config/vmap_lpm.h"
 #include "lib/dataplane/config/zone.h"
 #include "lib/dataplane/module/module.h"
 #include "lib/dataplane/module/packet_front.h"
@@ -92,8 +93,12 @@ mirror_handle_packets(
 		vlan_idx
 	);
 
+	const struct mirror_prepared *prepared =
+		(const struct mirror_prepared *)
+			module_ectx->abs_module_prepared;
 	mirror_classify_ip4(
 		&mirror_config->classifier_ip4,
+		prepared,
 		module_ectx->module_device_id,
 		(const struct packet **)ip4_packets,
 		ip4_result,
@@ -102,6 +107,7 @@ mirror_handle_packets(
 
 	mirror_classify_ip6(
 		&mirror_config->classifier_ip6,
+		prepared,
 		module_ectx->module_device_id,
 		(const struct packet **)ip6_packets,
 		ip6_result,
@@ -181,13 +187,42 @@ struct mirror_module {
 	struct module module;
 };
 
+// Resolves the roots of the network trees into the context's private
+// buffer, or refuses the generation with the errno of the first tree that
+// does not resolve.
 static int
 mirror_module_commit_ectx(
 	struct module_ectx *module_ectx, struct cp_module *cp_module
 ) {
-	(void)module_ectx;
-	(void)cp_module;
-	return 0;
+	struct mirror_module_config *config =
+		container_of(cp_module, struct mirror_module_config, cp_module);
+	struct mirror_prepared *prepared = module_ectx->abs_module_prepared;
+	const struct cp_entity *entity = &cp_module->entity;
+	int rc = classify_net4_resolve(
+		entity, &config->classifier_ip4.net4_src_attr, &prepared->src4
+	);
+	if (rc == 0) {
+		rc = classify_net4_resolve(
+			entity,
+			&config->classifier_ip4.net4_dst_attr,
+			&prepared->dst4
+		);
+	}
+	if (rc == 0) {
+		rc = classify_net6_resolve(
+			entity,
+			&config->classifier_ip6.net6_src_attr,
+			&prepared->src6
+		);
+	}
+	if (rc == 0) {
+		rc = classify_net6_resolve(
+			entity,
+			&config->classifier_ip6.net6_dst_attr,
+			&prepared->dst6
+		);
+	}
+	return rc;
 }
 
 static void

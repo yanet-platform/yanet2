@@ -30,7 +30,7 @@ func drawJointStage(t *rapid.T, label string, count int) *classify.Stage {
 	fragments, err := classify.CompileFragment(rapid.SliceOfN(fragmentRule, count, count).Draw(t, label+" fragments"))
 	require.NoError(t, err)
 	memory := layOut(make([]byte, portMemorySize))
-	joint, err := ports.Stage().Join(fragments.Stage(), alloc[layout.ValueTable](memory), &memory.Context, "joint")
+	joint, err := ports.Stage().Join(fragments.Stage(), alloc[layout.ValueTable](memory), &memory.Entity.MemoryContext, "joint")
 	require.NoError(t, err)
 	return joint
 }
@@ -41,7 +41,7 @@ func drawJointStage(t *rapid.T, label string, count int) *classify.Stage {
 func checkRuleTableMatchesReference(t *rapid.T, left, right *classify.Stage, members []bool) {
 	memory := layOut(make([]byte, memorySize))
 	table := alloc[layout.RuleTable](memory)
-	require.NoError(t, left.JoinRules(right, members, table, &memory.Context, "rules"))
+	require.NoError(t, left.JoinRules(right, members, table, &memory.Entity.MemoryContext, "rules"))
 
 	cells, classMap := ruleTableReference(left, right, members)
 	require.Equal(t, cells, classifytest.RuleTable(table), "the cells")
@@ -93,7 +93,7 @@ func Test_JoinRules_RefusesOtherRuleCounts(t *testing.T) {
 			table := alloc[layout.RuleTable](memory)
 			free := shmalloc.FreeSize(&memory.Allocator)
 
-			err := three.JoinRules(tc.right, tc.members, table, &memory.Context, "rules")
+			err := three.JoinRules(tc.right, tc.members, table, &memory.Entity.MemoryContext, "rules")
 			require.ErrorIs(t, err, classify.ErrInvalidRule)
 			require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
 		})
@@ -127,11 +127,11 @@ func Test_JoinRules_ExhaustedLeavesTableZeroed(t *testing.T) {
 			nativetest.LeaveOnly(t, &memory.Allocator, tc.kept...)
 			free := shmalloc.FreeSize(&memory.Allocator)
 
-			err := left.Stage().JoinRules(right.Stage(), members, table, &memory.Context, "rules")
+			err := left.Stage().JoinRules(right.Stage(), members, table, &memory.Entity.MemoryContext, "rules")
 			require.ErrorIs(t, err, shmalloc.ErrNoMemory)
 			requireZeroed(t, table, "the table")
 			require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
-			require.True(t, memory.Context.FirstChild.IsNil(), "the table's memory context is unlinked")
+			require.True(t, memory.Entity.MemoryContext.FirstChild.IsNil(), "the table's memory context is unlinked")
 		})
 	}
 }
@@ -143,12 +143,12 @@ func Test_FreeRuleTable_ReturnsEveryByte(t *testing.T) {
 	memory := layOut(make([]byte, memorySize))
 	table := alloc[layout.RuleTable](memory)
 	free := shmalloc.FreeSize(&memory.Allocator)
-	require.NoError(t, left.Stage().JoinRules(right.Stage(), slices.Repeat([]bool{true}, 1+4+6), table, &memory.Context, "rules"))
+	require.NoError(t, left.Stage().JoinRules(right.Stage(), slices.Repeat([]bool{true}, 1+4+6), table, &memory.Entity.MemoryContext, "rules"))
 
 	classify.FreeRuleTable(table)
 	requireZeroed(t, table, "the table")
 	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
-	require.True(t, memory.Context.FirstChild.IsNil(), "the table's memory context is unlinked")
+	require.True(t, memory.Entity.MemoryContext.FirstChild.IsNil(), "the table's memory context is unlinked")
 }
 
 // Test_JoinRules_TitlesTableWithEntryName verifies that a rule table
@@ -158,7 +158,7 @@ func Test_JoinRules_TitlesTableWithEntryName(t *testing.T) {
 	left, right := splitLines(t, 2, 2, nil, nil)
 	memory := layOut(make([]byte, memorySize))
 	table := alloc[layout.RuleTable](memory)
-	require.NoError(t, left.Stage().JoinRules(right.Stage(), slices.Repeat([]bool{true}, 1+2+2), table, &memory.Context, "ip4:udp_root_joint"))
+	require.NoError(t, left.Stage().JoinRules(right.Stage(), slices.Repeat([]bool{true}, 1+2+2), table, &memory.Entity.MemoryContext, "ip4:udp_root_joint"))
 
 	require.Equal(t, []string{"ip4:udp_root_joint"}, rootChildren(memory))
 	require.Equal(t, "classes", shm.String(table.ClassMap.MemoryContext.Get().Name[:]))
@@ -173,7 +173,7 @@ func commitLineRuleTable(t *testing.T, size int, left, right *classify.Line, mem
 	memory := layOut(make([]byte, size))
 	table := alloc[layout.RuleTable](memory)
 	free := shmalloc.FreeSize(&memory.Allocator)
-	require.NoError(t, left.Stage().JoinRules(right.Stage(), members, table, &memory.Context, "join"))
+	require.NoError(t, left.Stage().JoinRules(right.Stage(), members, table, &memory.Entity.MemoryContext, "join"))
 	t.Cleanup(func() {
 		classify.FreeRuleTable(table)
 		require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
@@ -191,7 +191,7 @@ func commitLineRuleTable(t *testing.T, size int, left, right *classify.Line, mem
 func classifyLine(t *testing.T, line *classify.Line) []uint32 {
 	t.Helper()
 	memory := layOut(make([]byte, memorySize))
-	require.NoError(t, line.Commit(&memory.Line, &memory.Context, "line"))
+	require.NoError(t, line.Commit(&memory.Line, &memory.Entity.MemoryContext, "line"))
 	return classifytest.Values(&memory.Line.Line)
 }
 
@@ -268,12 +268,12 @@ func Test_JoinRules_FailedJoinCleanup(t *testing.T) {
 		return members
 	}
 
-	err := left.Stage().JoinRules(big.Stage(), members(1+64+16384), table, &memory.Context, "join")
+	err := left.Stage().JoinRules(big.Stage(), members(1+64+16384), table, &memory.Entity.MemoryContext, "join")
 	require.ErrorIs(t, err, shmalloc.ErrNoMemory)
 	requireZeroed(t, table, "the table")
 	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes after the failure")
 
-	require.NoError(t, smallLeft.Stage().JoinRules(small.Stage(), members(1+64+256), table, &memory.Context, "retry"))
+	require.NoError(t, smallLeft.Stage().JoinRules(small.Stage(), members(1+64+256), table, &memory.Entity.MemoryContext, "retry"))
 	require.Equal(t, uint32(1), table.ClassCount, "the retried table's stored rows")
 	classify.FreeRuleTable(table)
 	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes after the retry")
@@ -316,7 +316,7 @@ func Test_JoinRules_ZeroClassConsumers(t *testing.T) {
 			require.NoError(t, err)
 			memory := layOut(make([]byte, memorySize))
 			filter := alloc[zeroClassFilter](memory)
-			context := &memory.Context
+			context := &memory.Entity.MemoryContext
 			members := slices.Repeat([]bool{true}, 2)
 
 			joined, err := a.Stage().Join(b.Stage(), &filter.First, context, "first")
@@ -462,7 +462,8 @@ type ratelimitShaped struct {
 // and commits the classifier into a holder carved from the memory.
 func commitRatelimitShaped(t require.TestingT, memory *testMemory, ruleset ratelimitRuleset) *ratelimitShaped {
 	holder := alloc[ratelimitShaped](memory)
-	context := &memory.Context
+	entity := &memory.Entity
+	context := &entity.MemoryContext
 	transport := func(protocols []classify.LineRule, ports []classify.PortRule, protocolAttr *layout.ClassifyAttrLine, portAttr *layout.ClassifyAttrPort, table *layout.ValueTable, family string) *classify.Stage {
 		protocol, err := classify.CompileLine(protocols, 0x100)
 		require.NoError(t, err)
@@ -480,18 +481,18 @@ func commitRatelimitShaped(t require.TestingT, memory *testMemory, ruleset ratel
 
 	source4, err := classify.CompileNet4(ruleset.Source4)
 	require.NoError(t, err)
-	require.NoError(t, source4.Commit(&holder.Source4, context, "ratelimit:src4"))
+	require.NoError(t, source4.Commit(&holder.Source4, entity, "ratelimit:src4"))
 	destination4, err := classify.CompileNet4(ruleset.Destination4)
 	require.NoError(t, err)
-	require.NoError(t, destination4.Commit(&holder.Destination4, context, "ratelimit:dst4"))
+	require.NoError(t, destination4.Commit(&holder.Destination4, entity, "ratelimit:dst4"))
 	nets4, err := source4.Stage().Join(destination4.Stage(), &holder.Nets4, context, "ratelimit:nets4")
 	require.NoError(t, err)
 	transport4 := transport(ruleset.Protocol4, ruleset.Port4, &holder.Protocol4, &holder.Port4, &holder.Transport4, "4")
 	require.NoError(t, nets4.JoinRules(transport4, members4, &holder.Rules4, context, "ratelimit:rules4"))
 
-	source6, err := classify.CompileNet6(ruleset.Source6, &holder.Source6, context, "ratelimit:src6")
+	source6, err := classify.CompileNet6(ruleset.Source6, &holder.Source6, entity, "ratelimit:src6")
 	require.NoError(t, err)
-	destination6, err := classify.CompileNet6(ruleset.Destination6, &holder.Destination6, context, "ratelimit:dst6")
+	destination6, err := classify.CompileNet6(ruleset.Destination6, &holder.Destination6, entity, "ratelimit:dst6")
 	require.NoError(t, err)
 	nets6, err := source6.Stage().Join(destination6.Stage(), &holder.Nets6, context, "ratelimit:nets6")
 	require.NoError(t, err)
@@ -508,15 +509,15 @@ func freeRatelimitShaped(memory *testMemory, holder *ratelimitShaped) {
 	for _, table := range []*layout.ValueTable{&holder.Nets4, &holder.Transport4, &holder.Nets6, &holder.Transport6} {
 		classify.FreeJoin(table)
 	}
-	classify.FreeNet4(&holder.Source4)
-	classify.FreeNet4(&holder.Destination4)
-	classify.FreeNet6(&holder.Source6)
-	classify.FreeNet6(&holder.Destination6)
+	classify.FreeNet4(&holder.Source4, &memory.Entity)
+	classify.FreeNet4(&holder.Destination4, &memory.Entity)
+	classify.FreeNet6(&holder.Source6, &memory.Entity)
+	classify.FreeNet6(&holder.Destination6, &memory.Entity)
 	classify.FreeLine(&holder.Protocol4)
 	classify.FreeLine(&holder.Protocol6)
 	classify.FreePort(&holder.Port4)
 	classify.FreePort(&holder.Port6)
-	shmalloc.ContextFree(&memory.Context, unsafe.Pointer(holder), unsafe.Sizeof(*holder))
+	shmalloc.ContextFree(&memory.Entity.MemoryContext, unsafe.Pointer(holder), unsafe.Sizeof(*holder))
 }
 
 // ratelimitPacket is what a ratelimit-shaped classifier reads of a packet
@@ -712,17 +713,18 @@ type aclShaped struct {
 // memory.
 func commitACLShaped(t require.TestingT, memory *testMemory, ruleset aclRuleset) *aclShaped {
 	holder := alloc[aclShaped](memory)
-	context := &memory.Context
+	entity := &memory.Entity
+	context := &entity.MemoryContext
 
 	device, err := classify.CompileDevice(ruleset.Devices)
 	require.NoError(t, err)
 	require.NoError(t, device.Commit(&holder.Device, context, "ip4:device"))
 	source, err := classify.CompileNet4(ruleset.Sources)
 	require.NoError(t, err)
-	require.NoError(t, source.Commit(&holder.Source, context, "ip4:net4_src"))
+	require.NoError(t, source.Commit(&holder.Source, entity, "ip4:net4_src"))
 	destination, err := classify.CompileNet4(ruleset.Destinations)
 	require.NoError(t, err)
-	require.NoError(t, destination.Commit(&holder.Destination, context, "ip4:net4_dst"))
+	require.NoError(t, destination.Commit(&holder.Destination, entity, "ip4:net4_dst"))
 	nets, err := source.Stage().Join(destination.Stage(), &holder.Nets, context, "ip4:nets_joint")
 	require.NoError(t, err)
 	mid, err := device.Stage().Join(nets, &holder.Mid, context, "ip4:mid_joint")
@@ -762,13 +764,13 @@ func freeACLShaped(memory *testMemory, holder *aclShaped) {
 		classify.FreeJoin(table)
 	}
 	classify.FreeDevice(&holder.Device)
-	classify.FreeNet4(&holder.Source)
-	classify.FreeNet4(&holder.Destination)
+	classify.FreeNet4(&holder.Source, &memory.Entity)
+	classify.FreeNet4(&holder.Destination, &memory.Entity)
 	classify.FreeLine(&holder.Protocol)
 	classify.FreeFragment(&holder.Fragment)
 	classify.FreePort(&holder.SourcePort)
 	classify.FreePort(&holder.DestinationPort)
-	shmalloc.ContextFree(&memory.Context, unsafe.Pointer(holder), unsafe.Sizeof(*holder))
+	shmalloc.ContextFree(&memory.Entity.MemoryContext, unsafe.Pointer(holder), unsafe.Sizeof(*holder))
 }
 
 // aclPacket is what an ACL-shaped classifier reads of an IPv4 packet.

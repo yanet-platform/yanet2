@@ -16,7 +16,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/classify/classifytest"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
-	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
@@ -77,7 +76,7 @@ func requireNet4MatchesReference(t *testing.T, rules []classify.Net4Rule) *class
 	memory := layOut(make([]byte, memorySize))
 	nets, err := classify.CompileNet4(rules)
 	require.NoError(t, err)
-	require.NoError(t, nets.Commit(&memory.Net4, &memory.Context, "net4"))
+	require.NoError(t, nets.Commit(&memory.Net4, &memory.Entity, "net4"))
 
 	classes := classifytest.ReadNet4(&memory.Net4)
 	err = checkStage(
@@ -139,10 +138,10 @@ func Test_CompileNet4_RefusesOtherThanIPv4(t *testing.T) {
 	}
 }
 
-// chunkedNet4Rules returns 40 rules of a /25 each over distinct second
-// octets, each splitting two pages off the tree, so the tree outgrows its
-// first chunk of pages and grows its chunk directory.
-func chunkedNet4Rules() []classify.Net4Rule {
+// spreadNet4Rules returns 40 rules of a /25 each over distinct second
+// octets, each splitting two pages off the tree, so the tree spans pages
+// of more than one block of the smallest size.
+func spreadNet4Rules() []classify.Net4Rule {
 	rules := make([]classify.Net4Rule, 40)
 	for idx := range rules {
 		prefix := netip.MustParsePrefix(fmt.Sprintf("10.%d.%d.128/25", idx, idx%7))
@@ -152,33 +151,33 @@ func chunkedNet4Rules() []classify.Net4Rule {
 }
 
 // Test_Net4Commit_ExhaustedLeavesAttributeZeroed verifies that an IPv4
-// network commit refused any of its tree's allocations fails as exhausted,
-// leaves the attribute zeroed and gives the allocator back every byte it
-// took.
+// network commit refused its tree's pages or their extent table fails as
+// exhausted, leaves the attribute zeroed and gives the allocator back every
+// byte it took.
 func Test_Net4Commit_ExhaustedLeavesAttributeZeroed(t *testing.T) {
-	chunk := unsafe.Sizeof(layout.LpmPage{}) * 16
+	nets, err := classify.CompileNet4(spreadNet4Rules())
+	require.NoError(t, err)
+	committed := layOut(make([]byte, memorySize))
+	require.NoError(t, nets.Commit(&committed.Net4, &committed.Entity, "net4"))
+	pages := uintptr(committed.Net4.Lpm.Pages.ElemLen) * unsafe.Sizeof(layout.LpmPage{})
 	cases := []struct {
 		name string
 		// kept are the requests the allocator's free blocks serve.
 		kept []uintptr
 	}{
-		{name: "no room for the chunk directory"},
-		{name: "no room for the first chunk", kept: []uintptr{shm.PtrSize}},
-		{name: "no room for the grown chunk directory", kept: []uintptr{shm.PtrSize, chunk}},
-		{name: "no room for a second chunk", kept: []uintptr{shm.PtrSize, chunk, 2 * shm.PtrSize}},
+		{name: "no room for the tree's pages"},
+		{name: "no room for the tree's extent table", kept: []uintptr{pages}},
 	}
-	nets, err := classify.CompileNet4(chunkedNet4Rules())
-	require.NoError(t, err)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			memory := layOut(make([]byte, memorySize))
 			nativetest.LeaveOnly(t, &memory.Allocator, tc.kept...)
 			free := shmalloc.FreeSize(&memory.Allocator)
 
-			require.ErrorIs(t, nets.Commit(&memory.Net4, &memory.Context, "net4"), shmalloc.ErrNoMemory)
+			require.ErrorIs(t, nets.Commit(&memory.Net4, &memory.Entity, "net4"), shmalloc.ErrNoMemory)
 			requireZeroed(t, &memory.Net4, "the attribute")
 			require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
-			require.True(t, memory.Context.FirstChild.IsNil(), "the tree's memory context is unlinked")
+			require.True(t, memory.Entity.MemoryContext.FirstChild.IsNil(), "the tree's memory context is unlinked")
 		})
 	}
 }
@@ -189,14 +188,14 @@ func Test_Net4Commit_ExhaustedLeavesAttributeZeroed(t *testing.T) {
 func Test_FreeNet4_ReturnsEveryByte(t *testing.T) {
 	memory := layOut(make([]byte, memorySize))
 	free := shmalloc.FreeSize(&memory.Allocator)
-	nets, err := classify.CompileNet4(chunkedNet4Rules())
+	nets, err := classify.CompileNet4(spreadNet4Rules())
 	require.NoError(t, err)
-	require.NoError(t, nets.Commit(&memory.Net4, &memory.Context, "net4"))
+	require.NoError(t, nets.Commit(&memory.Net4, &memory.Entity, "net4"))
 
-	classify.FreeNet4(&memory.Net4)
+	classify.FreeNet4(&memory.Net4, &memory.Entity)
 	requireZeroed(t, &memory.Net4, "the attribute")
 	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
-	require.True(t, memory.Context.FirstChild.IsNil(), "the tree's memory context is unlinked")
+	require.True(t, memory.Entity.MemoryContext.FirstChild.IsNil(), "the tree's memory context is unlinked")
 }
 
 // FuzzCompileNet4 verifies that any IPv4 network ruleset compiles to

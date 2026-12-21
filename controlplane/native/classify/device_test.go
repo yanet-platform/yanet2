@@ -51,7 +51,7 @@ func requireDeviceMatchesReference(t *testing.T, rules []classify.DeviceRule) {
 	attr := alloc[layout.ClassifyAttrDevice](memory)
 	devices, err := classify.CompileDevice(rules)
 	require.NoError(t, err)
-	require.NoError(t, devices.Commit(attr, &memory.Context, "device"))
+	require.NoError(t, devices.Commit(attr, &memory.Entity.MemoryContext, "device"))
 
 	classes := classifytest.Values(&attr.Line)
 	ids := make([]uint32, len(classes))
@@ -118,10 +118,10 @@ func Test_DeviceCommit_ExhaustedLeavesAttributeZeroed(t *testing.T) {
 			nativetest.LeaveOnly(t, &memory.Allocator, tc.kept...)
 			free := shmalloc.FreeSize(&memory.Allocator)
 
-			require.ErrorIs(t, devices.Commit(attr, &memory.Context, "device"), shmalloc.ErrNoMemory)
+			require.ErrorIs(t, devices.Commit(attr, &memory.Entity.MemoryContext, "device"), shmalloc.ErrNoMemory)
 			requireZeroed(t, attr, "the attribute")
 			require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
-			require.True(t, memory.Context.FirstChild.IsNil(), "the line's memory context is unlinked")
+			require.True(t, memory.Entity.MemoryContext.FirstChild.IsNil(), "the line's memory context is unlinked")
 		})
 	}
 }

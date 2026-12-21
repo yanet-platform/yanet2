@@ -78,6 +78,11 @@ struct acl_prepared {
 	// fragment first.
 	uint32_t frag4_classes[2];
 	uint32_t frag6_classes[2];
+	// The roots of each family core's network trees.
+	struct classify_net4_root src4;
+	struct classify_net4_root dst4;
+	struct classify_net6_roots src6;
+	struct classify_net6_roots dst6;
 };
 
 /*

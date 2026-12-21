@@ -262,11 +262,11 @@ struct prepare_test_env {
 	struct cp_config_gen *gen;
 };
 
-// Builds the chain [dscp:hook-a, dscp:hook-b, decap:no-buffer]
+// Builds the chain [dscp:hook-a, dscp:hook-b, blackhole:no-buffer]
 // and installs it behind device dev0. The dscp dataplane slot is
 // patched to the counting hook with a declared buffer size before the
 // install, so the ectx build and the delivery pass run the real
-// allocation and hook paths; decap keeps its zero declared size.
+// allocation and hook paths; blackhole keeps its zero declared size.
 static int
 prepare_test_setup(struct prepare_test_env *env, struct dataplane_ut *ut) {
 	memset(env, 0, sizeof(*env));
@@ -311,10 +311,10 @@ prepare_test_setup(struct prepare_test_env *env, struct dataplane_ut *ut) {
 		err ? yanet_error_message(err) : "?"
 	);
 	struct cp_module *no_buffer =
-		bare_module_new(env->agent, "decap", "no-buffer", &err);
+		bare_module_new(env->agent, "blackhole", "no-buffer", &err);
 	TEST_ASSERT_NOT_NULL(
 		no_buffer,
-		"decap module 'no-buffer' failed: %s",
+		"blackhole module 'no-buffer' failed: %s",
 		err ? yanet_error_message(err) : "?"
 	);
 	struct cp_module *modules[] = {hook_a, hook_b, no_buffer};
@@ -326,7 +326,7 @@ prepare_test_setup(struct prepare_test_env *env, struct dataplane_ut *ut) {
 		err ? yanet_error_message(err) : "?"
 	);
 
-	const char *const chain_types[] = {"dscp", "dscp", "decap"};
+	const char *const chain_types[] = {"dscp", "dscp", "blackhole"};
 	const char *const chain_names[] = {"hook-a", "hook-b", "no-buffer"};
 	struct cp_chain_config *chain_cfg =
 		cp_chain_config_create("chain0", 3, chain_types, chain_names);
@@ -394,9 +394,9 @@ prepare_test_publish_wide_stages(
 	struct cp_config *cp_config,
 	yanet_error **err
 ) {
-	const char *const triple_types[] = {"dscp", "dscp", "decap"};
+	const char *const triple_types[] = {"dscp", "dscp", "blackhole"};
 	const char *const triple_names[] = {"hook-a", "hook-b", "no-buffer"};
-	const char *const single_types[] = {"decap"};
+	const char *const single_types[] = {"blackhole"};
 	const char *const single_names[] = {"no-buffer"};
 	struct cp_chain_config *triple =
 		cp_chain_config_create("triple", 3, triple_types, triple_names);
@@ -549,7 +549,7 @@ static int
 run_zero_size_module_no_buffer_test(struct prepare_test_env *env) {
 	struct config_gen_ectx *ectx = cp_config_gen_worker_ectx(env->gen, 0);
 	struct module_ectx *no_buffer_ectx =
-		prepare_test_find_module_ectx(ectx, "decap", "no-buffer");
+		prepare_test_find_module_ectx(ectx, "blackhole", "no-buffer");
 	TEST_ASSERT_NOT_NULL(
 		no_buffer_ectx, "module context of 'no-buffer' must exist"
 	);
@@ -730,9 +730,12 @@ static int
 run_null_handler_buffer_without_call_test(struct prepare_test_env *env) {
 	TEST_ASSERT_SUCCESS(
 		prepare_test_patch_module(
-			env->dp_config, "decap", NULL, PREPARE_TEST_BUFFER_SIZE
+			env->dp_config,
+			"blackhole",
+			NULL,
+			PREPARE_TEST_BUFFER_SIZE
 		),
-		"patching the decap slot failed"
+		"patching the blackhole slot failed"
 	);
 
 	yanet_error *err = NULL;
@@ -752,7 +755,7 @@ run_null_handler_buffer_without_call_test(struct prepare_test_env *env) {
 	struct cp_config_gen *gen = cp_config_current_gen(env->cp_config);
 	struct config_gen_ectx *ectx = cp_config_gen_worker_ectx(gen, 0);
 	struct module_ectx *no_buffer_ectx =
-		prepare_test_find_module_ectx(ectx, "decap", "no-buffer");
+		prepare_test_find_module_ectx(ectx, "blackhole", "no-buffer");
 	TEST_ASSERT_NOT_NULL(
 		no_buffer_ectx,
 		"module context of 'no-buffer' must exist in the new generation"
@@ -768,10 +771,12 @@ run_null_handler_buffer_without_call_test(struct prepare_test_env *env) {
 		"the pass must absolutize the buffer without a hook"
 	);
 
-	struct cp_module *decap_cp_module = ADDR_OF(&no_buffer_ectx->cp_module);
+	struct cp_module *blackhole_cp_module =
+		ADDR_OF(&no_buffer_ectx->cp_module);
 	for (uint64_t idx = 0; idx < prepare_test_call_count; ++idx) {
 		TEST_ASSERT(
-			prepare_test_calls[idx].cp_module != decap_cp_module,
+			prepare_test_calls[idx].cp_module !=
+				blackhole_cp_module,
 			"no hook call may be recorded for a module without one"
 		);
 	}
@@ -836,7 +841,7 @@ main(void) {
 	log_enable_name("info");
 
 	const char *port_names[] = {"01:00.0"};
-	const char *mods_to_load[] = {"dscp", "decap"};
+	const char *mods_to_load[] = {"dscp", "blackhole"};
 	const char *devs_to_load[] = {"plain"};
 
 	struct dataplane_ut_config cfg = {

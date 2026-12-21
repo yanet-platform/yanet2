@@ -122,11 +122,12 @@ type lookupTrees struct {
 }
 
 // lookupMemory is the block of the bench: the head at its start, then the
-// allocator and the root context whose arena is the rest of the block.
+// allocator and an entity without an agent, whose root context's arena is
+// the rest of the block, so every prefix tree takes one block.
 type lookupMemory struct {
 	Trees     lookupTrees
 	Allocator layout.BlockAllocator
-	Context   layout.MemoryContext
+	Entity    layout.CpEntity
 }
 
 // lookupRules returns the rules of the bench: eight IPv4 rules of
@@ -220,12 +221,12 @@ func Test_BuildAssignClassifiers_LookupBenchTrees(t *testing.T) {
 	arena := unsafe.Sizeof(*memory)
 	shmalloc.Init(&memory.Allocator)
 	shmalloc.PutArena(&memory.Allocator, unsafe.Pointer(&block[arena]), uintptr(len(block))-arena)
-	shmalloc.ContextInit(&memory.Context, "lookup bench", &memory.Allocator)
+	shmalloc.ContextInit(&memory.Entity.MemoryContext, "lookup bench", &memory.Allocator)
 
 	rules := lookupRules()
 	trees := &memory.Trees
 	trees.Size = uint64(unsafe.Sizeof(*trees))
-	require.NoError(t, sdkfixture.BuildAssignClassifiers(&memory.Context, &trees.Classifiers, rules))
+	require.NoError(t, sdkfixture.BuildAssignClassifiers(&memory.Entity, &trees.Classifiers, rules))
 
 	protos, ports := lookupEdges(rules)
 	dst4 := netip.MustParseAddr("172.17.0.1")

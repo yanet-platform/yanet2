@@ -49,8 +49,7 @@ func fullConfig() dscpshm.Config {
 }
 
 // manyPrefixes returns count /25 prefixes over distinct second octets,
-// each splitting two pages off an ipv4 tree, so 40 of them outgrow the
-// tree's first page chunk.
+// each splitting two pages off an ipv4 tree.
 func manyPrefixes(count int) []netip.Prefix {
 	out := make([]netip.Prefix, 0, count)
 	for idx := range count {
@@ -188,9 +187,8 @@ func Test_NewConfig_RefusesInvalidRequest(t *testing.T) {
 // Test_NewConfig_ExhaustionFreesEverything verifies that a build failing
 // at any of its allocations fails as exhausted and leaves no trace.
 //
-// The ipv4 source prefixes outgrow a page chunk of their tree. The agent
-// gets back every byte, its memory contexts unlinked and its hold
-// returned.
+// The ipv4 source prefixes split many pages off their tree. The agent gets
+// back every byte, its memory contexts unlinked and its hold returned.
 func Test_NewConfig_ExhaustionFreesEverything(t *testing.T) {
 	owner := newOwner()
 	config := fullConfig()
@@ -290,22 +288,6 @@ func Test_NewConfig_MapsPrefixesToTrees(t *testing.T) {
 			})
 		})
 	}
-}
-
-// Test_NewConfig_MapsPrefixesPastPageChunk verifies that prefixes
-// outgrowing a tree's first page chunk are all matched.
-func Test_NewConfig_MapsPrefixesPastPageChunk(t *testing.T) {
-	var want []string
-	for _, prefix := range manyPrefixes(40) {
-		last := prefix.Addr().As4()
-		last[3] = 0xff
-		want = append(want, prefix.Addr().String()+"-"+netip.AddrFrom4(last).String())
-	}
-
-	config := newConfig(t, dscpshm.Config{SourcePrefixes4: manyPrefixes(40)})
-
-	require.Greater(t, config.SourceLpmV4.PageCount, uint64(16), "the source ipv4 tree's pages")
-	require.Equal(t, want, matched(&config.SourceLpmV4, 4))
 }
 
 // Test_NewConfig_MarksPopulatedDirections verifies that a direction is

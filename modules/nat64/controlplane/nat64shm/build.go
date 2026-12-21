@@ -59,7 +59,8 @@ type Mapping struct {
 }
 
 // NewConfig builds a nat64 configuration in the agent's memory: the
-// prefixes, then the mappings, each grown into its array and its trees.
+// prefixes, then the mappings, each grown into its array and mapped in
+// Go memory into its trees, then the trees at their final size.
 //
 // A module name its field cannot hold whole is refused as an invalid name,
 // a prefix not of 12 bytes, a mapping of no IPv4 address, of no IPv6 or an
@@ -73,6 +74,10 @@ func NewConfig(owner *agent.Agent, name string, config Config) (_ *layout.CpModu
 		return nil, err
 	}
 	if err := checkConfig(&config); err != nil {
+		return nil, fmt.Errorf("nat64 module %q: %w", name, err)
+	}
+	trees, err := insertTrees(&config)
+	if err != nil {
 		return nil, fmt.Errorf("nat64 module %q: %w", name, err)
 	}
 
@@ -96,20 +101,6 @@ func NewConfig(owner *agent.Agent, name string, config Config) (_ *layout.CpModu
 		}
 	}()
 
-	moduleContext := &module.CpModule.Entity.MemoryContext
-	trees := []struct {
-		Tree *layout.Lpm
-		Name string
-	}{
-		{&module.Mappings.V4ToV6, "v4_to_v6"},
-		{&module.Mappings.V6ToV4, "v6_to_v4"},
-		{&module.Prefixes.V6Prefixes, "v6_prefixes"},
-	}
-	for _, tree := range trees {
-		if err := lpm.Init(tree.Tree, moduleContext, tree.Name); err != nil {
-			return nil, fmt.Errorf("nat64 module %q: init the %s tree: %w", name, tree.Name, err)
-		}
-	}
 	for idx, prefix := range config.Prefixes {
 		if err := addPrefix(module, prefix); err != nil {
 			return nil, fmt.Errorf("nat64 module %q: add prefix %d: %w", name, idx, err)
@@ -119,6 +110,9 @@ func NewConfig(owner *agent.Agent, name string, config Config) (_ *layout.CpModu
 		if err := addMapping(module, &config.Mappings[idx]); err != nil {
 			return nil, fmt.Errorf("nat64 module %q: add mapping %d: %w", name, idx, err)
 		}
+	}
+	if err := trees.Build(module); err != nil {
+		return nil, fmt.Errorf("nat64 module %q: %w", name, err)
 	}
 	module.Prefixes.DropUnknownPrefix = config.DropUnknownPrefix
 	module.Mappings.DropUnknownMapping = config.DropUnknownMapping
@@ -158,8 +152,64 @@ func checkConfig(config *Config) error {
 	return nil
 }
 
-// addPrefix appends a 12-byte network to the prefixes and maps it to its
-// index in the prefix tree.
+// nat64Trees are the three prefix trees of a nat64 configuration mapped
+// in Go memory.
+type nat64Trees struct {
+	// V4ToV6 maps an IPv4 address to the index of its mapping.
+	V4ToV6 *lpm.Builder
+	// V6ToV4 maps an IPv6 address to the index of its mapping.
+	V6ToV4 *lpm.Builder
+	// V6Prefixes maps a 12-byte network to the index of its prefix.
+	V6Prefixes *lpm.Builder
+}
+
+// insertTrees maps every prefix to its index and every mapping's
+// addresses to its index, the IPv6 one first, in Go memory.
+func insertTrees(config *Config) (*nat64Trees, error) {
+	trees := &nat64Trees{
+		V4ToV6:     lpm.NewBuilder(),
+		V6ToV4:     lpm.NewBuilder(),
+		V6Prefixes: lpm.NewBuilder(),
+	}
+	for idx, prefix := range config.Prefixes {
+		if err := trees.V6Prefixes.Insert(prefix, prefix, uint32(idx)); err != nil {
+			return nil, fmt.Errorf("add prefix %d: %w", idx, err)
+		}
+	}
+	for idx := range config.Mappings {
+		ip4, ip6 := config.Mappings[idx].IPv4.As4(), config.Mappings[idx].IPv6.As16()
+		if err := trees.V6ToV4.Insert(ip6[:], ip6[:], uint32(idx)); err != nil {
+			return nil, fmt.Errorf("add mapping %d: %w", idx, err)
+		}
+		if err := trees.V4ToV6.Insert(ip4[:], ip4[:], uint32(idx)); err != nil {
+			return nil, fmt.Errorf("add mapping %d: %w", idx, err)
+		}
+	}
+	return trees, nil
+}
+
+// Build builds the three trees under the module's memory context, in the
+// dataplane's order and names, their pages virtual slices of the module.
+func (m *nat64Trees) Build(config *layout.Nat64ModuleConfig) error {
+	entity := &config.CpModule.Entity
+	trees := []struct {
+		Builder *lpm.Builder
+		Tree    *layout.Lpm
+		Name    string
+	}{
+		{m.V4ToV6, &config.Mappings.V4ToV6, "v4_to_v6"},
+		{m.V6ToV4, &config.Mappings.V6ToV4, "v6_to_v4"},
+		{m.V6Prefixes, &config.Prefixes.V6Prefixes, "v6_prefixes"},
+	}
+	for _, tree := range trees {
+		if err := tree.Builder.Build(tree.Tree, entity, tree.Name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// addPrefix appends a 12-byte network to the prefixes.
 func addPrefix(config *layout.Nat64ModuleConfig, prefix []byte) error {
 	prefixes := config.Prefixes.Prefixes.Get()
 	if !shmalloc.ExpandArray(&config.CpModule.Entity.MemoryContext, &prefixes, &config.Prefixes.Count) {
@@ -169,11 +219,10 @@ func addPrefix(config *layout.Nat64ModuleConfig, prefix []byte) error {
 	index := config.Prefixes.Count - 1
 	entry := &unsafe.Slice(prefixes, config.Prefixes.Count)[index]
 	*entry = layout.Nat64Prefix{Prefix: [prefixSize]byte(prefix)}
-	return lpm.Insert(&config.Prefixes.V6Prefixes, prefix, prefix, uint32(index))
+	return nil
 }
 
-// addMapping appends a mapping and maps each of its addresses to its index
-// in the tree of its family, the IPv6 one first.
+// addMapping appends a mapping.
 func addMapping(config *layout.Nat64ModuleConfig, mapping *Mapping) error {
 	list := config.Mappings.List.Get()
 	if !shmalloc.ExpandArray(&config.CpModule.Entity.MemoryContext, &list, &config.Mappings.Count) {
@@ -188,8 +237,5 @@ func addMapping(config *layout.Nat64ModuleConfig, mapping *Mapping) error {
 		Ip6:         ip6,
 		PrefixIndex: uint64(mapping.PrefixIndex),
 	}
-	if err := lpm.Insert(&config.Mappings.V6ToV4, ip6[:], ip6[:], uint32(index)); err != nil {
-		return err
-	}
-	return lpm.Insert(&config.Mappings.V4ToV6, ip4[:], ip4[:], uint32(index))
+	return nil
 }

@@ -74,7 +74,8 @@ type rulesNode[J any] struct {
 
 // family is a family's classifier as the builds see it: the parts of its
 // rules node R and its networks' joint J of attributes N, the compile of
-// one side's networks and the free of an attribute.
+// one side's networks and the free of an attribute, whose prefix trees
+// are virtual slices of the entity.
 type family[N, R, J any] struct {
 	Prefix  string
 	Rules   func(node *R) rulesNode[J]
@@ -84,10 +85,10 @@ type family[N, R, J any] struct {
 		rules []AssignRule,
 		members []bool,
 		side func(AssignRule) []netip.Prefix,
-		context *layout.MemoryContext,
+		entity *layout.CpEntity,
 		name string,
 	) (*classify.Stage, error)
-	Free func(attr *N)
+	Free func(attr *N, entity *layout.CpEntity)
 }
 
 // assignV4 and assignV6 are the classifiers of the IPv4 and the IPv6
@@ -167,9 +168,10 @@ func checkAssignRule(rule AssignRule) error {
 
 // buildAssign builds the body: the classifiers, then the actions.
 func buildAssign(config *AssignModule, rules []AssignRule) error {
-	context := &config.Header.Entity.MemoryContext
+	entity := &config.Header.Entity
+	context := &entity.MemoryContext
 	body := &config.Body
-	if err := buildClassifiers(context, body, rules); err != nil {
+	if err := buildClassifiers(entity, body, rules); err != nil {
 		return err
 	}
 	actions, err := newSlice(context, &body.Actions, uint64(len(rules)))
@@ -190,31 +192,33 @@ func buildAssign(config *AssignModule, rules []AssignRule) error {
 }
 
 // BuildAssignClassifiers builds the classifiers of an assign body from
-// the context's memory, as NewAssignConfig does: those of IPv4, IPv6 and
-// either family, the actions left to the caller.
+// the memory of the entity's context, as NewAssignConfig does: those of
+// IPv4, IPv6 and either family, the actions left to the caller.
 //
-// Rules are refused as NewAssignConfig refuses them, before anything is
-// allocated. Nodes are allocated parent first, so a failure leaves what
-// the build took reachable from the body.
-func BuildAssignClassifiers(context *layout.MemoryContext, body *AssignConfig, rules []AssignRule) error {
+// An entity without an agent keeps every prefix tree in one block of its
+// context. Rules are refused as NewAssignConfig refuses them, before
+// anything is allocated. Nodes are allocated parent first, so a failure
+// leaves what the build took reachable from the body.
+func BuildAssignClassifiers(entity *layout.CpEntity, body *AssignConfig, rules []AssignRule) error {
 	for idx, rule := range rules {
 		if err := checkAssignRule(rule); err != nil {
 			return fmt.Errorf("rule %d: %w", idx, err)
 		}
 	}
-	return buildClassifiers(context, body, rules)
+	return buildClassifiers(entity, body, rules)
 }
 
 // buildClassifiers builds the classifiers of IPv4, IPv6 and either family
-// of rules already checked.
-func buildClassifiers(context *layout.MemoryContext, body *AssignConfig, rules []AssignRule) error {
-	if err := buildFamily(context, &body.V4, assignV4, rules, membersOf(rules, AssignIPv4)); err != nil {
+// of rules already checked in the entity's context, their prefix trees
+// virtual slices of the entity.
+func buildClassifiers(entity *layout.CpEntity, body *AssignConfig, rules []AssignRule) error {
+	if err := buildFamily(entity, &body.V4, assignV4, rules, membersOf(rules, AssignIPv4)); err != nil {
 		return err
 	}
-	if err := buildFamily(context, &body.V6, assignV6, rules, membersOf(rules, AssignIPv6)); err != nil {
+	if err := buildFamily(entity, &body.V6, assignV6, rules, membersOf(rules, AssignIPv6)); err != nil {
 		return err
 	}
-	return buildAny(context, &body.Any, rules, membersOf(rules, AssignAny))
+	return buildAny(&entity.MemoryContext, &body.Any, rules, membersOf(rules, AssignAny))
 }
 
 // membersOf marks the rules of the family.
@@ -234,12 +238,13 @@ func membersOf(rules []AssignRule, family AssignFamily) []bool {
 // The compile of the networks reads one side of each rule, the source or
 // the destination, picked by its side argument.
 func buildFamily[N, R, J any](
-	context *layout.MemoryContext,
+	entity *layout.CpEntity,
 	box *shm.Box[R],
 	shape family[N, R, J],
 	rules []AssignRule,
 	members []bool,
 ) error {
+	context := &entity.MemoryContext
 	node, err := newNode(context, box)
 	if err != nil {
 		return err
@@ -254,12 +259,12 @@ func buildFamily[N, R, J any](
 		return err
 	}
 	src := func(rule AssignRule) []netip.Prefix { return rule.Src }
-	srcStage, err := shape.Compile(nets.Left.Ptr.Get(), rules, members, src, context, shape.Prefix+" src")
+	srcStage, err := shape.Compile(nets.Left.Ptr.Get(), rules, members, src, entity, shape.Prefix+" src")
 	if err != nil {
 		return err
 	}
 	dst := func(rule AssignRule) []netip.Prefix { return rule.Dst }
-	dstStage, err := shape.Compile(nets.Right.Ptr.Get(), rules, members, dst, context, shape.Prefix+" dst")
+	dstStage, err := shape.Compile(nets.Right.Ptr.Get(), rules, members, dst, entity, shape.Prefix+" dst")
 	if err != nil {
 		return err
 	}
@@ -323,13 +328,13 @@ func buildTransport(
 }
 
 // compileNet4 compiles one side's IPv4 networks of the member rules into
-// the attribute; the compile refuses a network of another family.
+// the attribute. The compile refuses a network of another family.
 func compileNet4(
 	attr *layout.ClassifyAttrNet4,
 	rules []AssignRule,
 	members []bool,
 	side func(AssignRule) []netip.Prefix,
-	context *layout.MemoryContext,
+	entity *layout.CpEntity,
 	name string,
 ) (*classify.Stage, error) {
 	nets := make([]classify.Net4Rule, len(rules))
@@ -340,7 +345,7 @@ func compileNet4(
 	if err != nil {
 		return nil, err
 	}
-	return compiled.Stage(), compiled.Commit(attr, context, name)
+	return compiled.Stage(), compiled.Commit(attr, entity, name)
 }
 
 // compileNet6 compiles one side's IPv6 networks of the member rules into
@@ -350,7 +355,7 @@ func compileNet6(
 	rules []AssignRule,
 	members []bool,
 	side func(AssignRule) []netip.Prefix,
-	context *layout.MemoryContext,
+	entity *layout.CpEntity,
 	name string,
 ) (*classify.Stage, error) {
 	nets := make([]classify.Net6Rule, len(rules))
@@ -369,7 +374,7 @@ func compileNet6(
 			})
 		}
 	}
-	compiled, err := classify.CompileNet6(nets, attr, context, name)
+	compiled, err := classify.CompileNet6(nets, attr, entity, name)
 	if err != nil {
 		return nil, err
 	}
@@ -407,10 +412,11 @@ func newNode[T any](context *layout.MemoryContext, box *shm.Box[T]) (*T, error) 
 
 // ReleaseResources frees the classifiers and their actions.
 func (m *AssignModule) ReleaseResources() {
-	context := &m.Header.Entity.MemoryContext
+	entity := &m.Header.Entity
+	context := &entity.MemoryContext
 	body := &m.Body
-	freeFamily(context, &body.V4, assignV4)
-	freeFamily(context, &body.V6, assignV6)
+	freeFamily(entity, &body.V4, assignV4)
+	freeFamily(entity, &body.V6, assignV6)
 	freeBox(context, &body.Any, func(node *DecodeJoinLineAttrPortAttr) {
 		classify.FreeDecode(&node.Map)
 		freeTransport(context, &node.Input)
@@ -418,14 +424,19 @@ func (m *AssignModule) ReleaseResources() {
 	sdk.FreeSlice(context, &body.Actions)
 }
 
-// freeFamily frees a family's classifier the box holds.
-func freeFamily[N, R, J any](context *layout.MemoryContext, box *shm.Box[R], shape family[N, R, J]) {
+// freeFamily frees a family's classifier the box holds in the entity's
+// context, its prefix trees virtual slices of the entity.
+func freeFamily[N, R, J any](entity *layout.CpEntity, box *shm.Box[R], shape family[N, R, J]) {
+	context := &entity.MemoryContext
+	free := func(attr *N) {
+		shape.Free(attr, entity)
+	}
 	freeBox(context, box, func(node *R) {
 		parts := shape.Rules(node)
 		classify.FreeRuleTable(parts.Table)
 		freeTransport(context, parts.Transport)
 		freeBox(context, parts.Nets, func(nets *J) {
-			freeJoin(context, shape.Nets(nets), shape.Free, shape.Free)
+			freeJoin(context, shape.Nets(nets), free, free)
 		})
 	})
 }

@@ -7,6 +7,7 @@ import (
 
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/lpm"
 	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
 )
 
@@ -66,7 +67,7 @@ func buildFixture(config *FixtureModule, fixture Fixture) error {
 	if err != nil {
 		return fmt.Errorf("device: %w", err)
 	}
-	if err := buildLpm(&body.Routes, context, fixture.Routes); err != nil {
+	if err := buildLpm(&body.Routes, &config.Header.Entity, fixture.Routes); err != nil {
 		return fmt.Errorf("routes: %w", err)
 	}
 	return nil
@@ -74,6 +75,6 @@ func buildFixture(config *FixtureModule, fixture Fixture) error {
 
 // ReleaseResources frees the route table and weights.
 func (m *FixtureModule) ReleaseResources() {
-	freeLpm(&m.Body.Routes)
+	lpm.Free(&m.Body.Routes, &m.Header.Entity)
 	sdk.FreeSlice(&m.Header.Entity.MemoryContext, &m.Body.Weights)
 }

@@ -7,7 +7,8 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 )
 
-func buildSource(value *layout.VirtualService, context *layout.MemoryContext, rules []SourceFilterRule) error {
+func buildSource(value *layout.VirtualService, entity *layout.CpEntity, rules []SourceFilterRule) error {
+	context := &entity.MemoryContext
 	for _, family := range []bool{true, false} {
 		members := make([]bool, len(rules))
 		ports := make([]classify.PortRule, len(rules))
@@ -34,7 +35,7 @@ func buildSource(value *layout.VirtualService, context *layout.MemoryContext, ru
 			if err != nil {
 				return err
 			}
-			if err := compiled.Commit(&value.ClassifierIp4.SrcAttr, context, "ip4:net4_src"); err != nil {
+			if err := compiled.Commit(&value.ClassifierIp4.SrcAttr, entity, "ip4:net4_src"); err != nil {
 				return err
 			}
 			stage = compiled.Stage()
@@ -47,7 +48,7 @@ func buildSource(value *layout.VirtualService, context *layout.MemoryContext, ru
 					networks[idx].Networks = append(networks[idx].Networks, classify.Net6Network{Addr: network.Network().Addr().As16(), Mask: network.Network().Mask().As16()})
 				}
 			}
-			compiled, err := classify.CompileNet6(networks, &value.ClassifierIp6.SrcAttr, context, "ip6:net6_src")
+			compiled, err := classify.CompileNet6(networks, &value.ClassifierIp6.SrcAttr, entity, "ip6:net6_src")
 			if err != nil {
 				return err
 			}
