@@ -114,21 +114,27 @@ func Values(line *layout.Vline) []uint32 {
 }
 
 // Table returns the rows of a committed value table, as the dataplane
-// reads them: its cells row after row across the extents of its slice.
+// reads them.
 func Table(table *layout.ValueTable) [][]uint32 {
-	cells := make([]uint32, 0, uint64(table.VDim)*uint64(table.HDim))
-	if count := table.Values.ExtentCount; count != 0 {
-		extents := unsafe.Slice(table.Values.Extents.Get(), count)
+	return sliceRows(&table.Values, table.VDim, table.HDim)
+}
+
+// sliceRows returns the vDim rows of hDim cells a slice holds, as the
+// dataplane reads them: its cells row after row across its extents.
+func sliceRows(slice *layout.ShmVmapDesc, vDim, hDim uint32) [][]uint32 {
+	cells := make([]uint32, 0, uint64(vDim)*uint64(hDim))
+	if count := slice.ExtentCount; count != 0 {
+		extents := unsafe.Slice(slice.Extents.Get(), count)
 		for idx := range extents {
 			extent := &extents[idx]
 			block := unsafe.Slice((*uint32)(unsafe.Pointer(extent.Block.Get())), extent.Bytes/4)
 			cells = append(cells, block[:min(len(block), cap(cells)-len(cells))]...)
 		}
 	}
-	rows := make([][]uint32, table.VDim)
+	rows := make([][]uint32, vDim)
 	for row := range rows {
-		at := row * int(table.HDim)
-		rows[row] = cells[at : at+int(table.HDim)]
+		at := row * int(hDim)
+		rows[row] = cells[at : at+int(hDim)]
 	}
 	return rows
 }

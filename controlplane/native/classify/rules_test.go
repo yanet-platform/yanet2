@@ -35,18 +35,19 @@ func drawJointStage(t *rapid.T, label string, count int) *classify.Stage {
 	return joint
 }
 
-// checkRuleTableMatchesReference joins two stages into a rule table and
-// requires every cell to hold the first member rule reaching it, and
-// every row to be stored as the reference numbers it.
-func checkRuleTableMatchesReference(t *rapid.T, left, right *classify.Stage, members []bool) {
-	memory := layOut(make([]byte, memorySize))
+// requireRuleTableMatchesReference joins two stages into a rule table of
+// the memory's entity and requires every cell to hold the first member
+// rule reaching it, and every row to be stored as the reference numbers
+// it. It returns the table.
+func requireRuleTableMatchesReference(t require.TestingT, memory *testMemory, left, right *classify.Stage, members []bool) *layout.RuleTable {
 	table := alloc[layout.RuleTable](memory)
-	require.NoError(t, left.JoinRules(right, members, table, &memory.Entity.MemoryContext, "rules"))
+	require.NoError(t, left.JoinRules(right, members, table, &memory.Entity, "rules"))
 
 	cells, classMap := ruleTableReference(left, right, members)
 	require.Equal(t, cells, classifytest.RuleTable(table), "the cells")
 	require.Equal(t, classMap, classifytest.Values(&table.ClassMap), "the stored row of every left value")
 	require.Equal(t, slices.Max(classMap)+1, table.ClassCount, "the stored rows")
+	return table
 }
 
 // ruleTableProperty is the property that the rule table of any two
@@ -57,7 +58,7 @@ func ruleTableProperty(t *rapid.T) {
 	left := drawJointStage(t, "left", count)
 	right := drawJointStage(t, "right", count)
 	members := rapid.SliceOfN(rapid.Bool(), count, count).Draw(t, "members")
-	checkRuleTableMatchesReference(t, left, right, members)
+	requireRuleTableMatchesReference(t, layOut(make([]byte, memorySize)), left, right, members)
 }
 
 // Test_JoinRules_MatchesReference verifies that every cell of the rule
@@ -71,6 +72,23 @@ func Test_JoinRules_MatchesReference(t *testing.T) {
 // draws.
 func FuzzJoinRules(f *testing.F) {
 	f.Fuzz(rapid.MakeFuzz(ruleTableProperty))
+}
+
+// Test_JoinRules_SplitTableMatchesReference verifies that a rule table
+// whose stored rows split into extents, with rows crossing their bounds,
+// holds the first member rule of every cell.
+//
+// The rule table of the line of pointLine with itself stores a row of 301
+// cells for each of its 300 points and one for the points no rule covers,
+// 89 pages of 4 KiB. They split into extents of 64, 16, 8 and 1 pages, and
+// the rows of 1204 bytes divide no page, so a row crosses every bound.
+func Test_JoinRules_SplitTableMatchesReference(t *testing.T) {
+	line := pointLine(t)
+	memory := layOut(make([]byte, memorySize))
+	memory.SplitAt(4096)
+
+	table := requireRuleTableMatchesReference(t, memory, line.Stage(), line.Stage(), slices.Repeat([]bool{true}, pointLineRules))
+	require.EqualValues(t, 4, table.Rows.ExtentCount, "the extents of the stored rows")
 }
 
 // Test_JoinRules_RefusesOtherRuleCounts verifies that stages or members
@@ -93,7 +111,7 @@ func Test_JoinRules_RefusesOtherRuleCounts(t *testing.T) {
 			table := alloc[layout.RuleTable](memory)
 			free := shmalloc.FreeSize(&memory.Allocator)
 
-			err := three.JoinRules(tc.right, tc.members, table, &memory.Entity.MemoryContext, "rules")
+			err := three.JoinRules(tc.right, tc.members, table, &memory.Entity, "rules")
 			require.ErrorIs(t, err, classify.ErrInvalidRule)
 			require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
 		})
@@ -109,16 +127,17 @@ func Test_JoinRules_ExhaustedLeavesTableZeroed(t *testing.T) {
 	left, right := splitLines(t, 3, 5, nil, nil)
 	members := slices.Repeat([]bool{true}, 1+3+5)
 	context := unsafe.Sizeof(layout.MemoryContext{})
+	// The stored row takes a block and an extent table of one extent.
+	rows := []uintptr{5 * 4, unsafe.Sizeof(shm.VMapExtent{})}
 	cases := []struct {
 		name string
 		// kept are the requests the allocator's free blocks serve.
 		kept []uintptr
 	}{
 		{name: "no room for the memory context"},
-		{name: "no room for a row", kept: []uintptr{context}},
-		{name: "no room for the row array", kept: []uintptr{context, 5 * 4}},
-		{name: "no room for the class map's memory context", kept: []uintptr{context, 5 * 4, shm.PtrSize}},
-		{name: "no room for the class map", kept: []uintptr{context, 5 * 4, shm.PtrSize, context}},
+		{name: "no room for the stored rows", kept: []uintptr{context}},
+		{name: "no room for the class map's memory context", kept: append([]uintptr{context}, rows...)},
+		{name: "no room for the class map", kept: append(append([]uintptr{context}, rows...), context)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -127,7 +146,7 @@ func Test_JoinRules_ExhaustedLeavesTableZeroed(t *testing.T) {
 			nativetest.LeaveOnly(t, &memory.Allocator, tc.kept...)
 			free := shmalloc.FreeSize(&memory.Allocator)
 
-			err := left.Stage().JoinRules(right.Stage(), members, table, &memory.Entity.MemoryContext, "rules")
+			err := left.Stage().JoinRules(right.Stage(), members, table, &memory.Entity, "rules")
 			require.ErrorIs(t, err, shmalloc.ErrNoMemory)
 			requireZeroed(t, table, "the table")
 			require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
@@ -137,15 +156,18 @@ func Test_JoinRules_ExhaustedLeavesTableZeroed(t *testing.T) {
 }
 
 // Test_FreeRuleTable_ReturnsEveryByte verifies that freeing a rule table
-// zeroes it and gives the allocator back every byte the join took.
+// whose stored rows split into extents zeroes it and gives the allocator
+// back every byte the join took.
 func Test_FreeRuleTable_ReturnsEveryByte(t *testing.T) {
-	left, right := splitLines(t, 4, 6, []classify.LineRange{{From: 1, To: 2}}, nil)
+	line := pointLine(t)
 	memory := layOut(make([]byte, memorySize))
+	memory.SplitAt(4096)
 	table := alloc[layout.RuleTable](memory)
 	free := shmalloc.FreeSize(&memory.Allocator)
-	require.NoError(t, left.Stage().JoinRules(right.Stage(), slices.Repeat([]bool{true}, 1+4+6), table, &memory.Entity.MemoryContext, "rules"))
+	require.NoError(t, line.Stage().JoinRules(line.Stage(), slices.Repeat([]bool{true}, pointLineRules), table, &memory.Entity, "rules"))
+	require.Greater(t, table.Rows.ExtentCount, uint64(1), "the extents of the stored rows")
 
-	classify.FreeRuleTable(table)
+	classify.FreeRuleTable(table, &memory.Entity)
 	requireZeroed(t, table, "the table")
 	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
 	require.True(t, memory.Entity.MemoryContext.FirstChild.IsNil(), "the table's memory context is unlinked")
@@ -158,7 +180,7 @@ func Test_JoinRules_TitlesTableWithEntryName(t *testing.T) {
 	left, right := splitLines(t, 2, 2, nil, nil)
 	memory := layOut(make([]byte, memorySize))
 	table := alloc[layout.RuleTable](memory)
-	require.NoError(t, left.Stage().JoinRules(right.Stage(), slices.Repeat([]bool{true}, 1+2+2), table, &memory.Entity.MemoryContext, "ip4:udp_root_joint"))
+	require.NoError(t, left.Stage().JoinRules(right.Stage(), slices.Repeat([]bool{true}, 1+2+2), table, &memory.Entity, "ip4:udp_root_joint"))
 
 	require.Equal(t, []string{"ip4:udp_root_joint"}, rootChildren(memory))
 	require.Equal(t, "classes", shm.String(table.ClassMap.MemoryContext.Get().Name[:]))
@@ -173,9 +195,9 @@ func commitLineRuleTable(t *testing.T, size int, left, right *classify.Line, mem
 	memory := layOut(make([]byte, size))
 	table := alloc[layout.RuleTable](memory)
 	free := shmalloc.FreeSize(&memory.Allocator)
-	require.NoError(t, left.Stage().JoinRules(right.Stage(), members, table, &memory.Entity.MemoryContext, "join"))
+	require.NoError(t, left.Stage().JoinRules(right.Stage(), members, table, &memory.Entity, "join"))
 	t.Cleanup(func() {
-		classify.FreeRuleTable(table)
+		classify.FreeRuleTable(table, &memory.Entity)
 		require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
 	})
 
@@ -268,14 +290,14 @@ func Test_JoinRules_FailedJoinCleanup(t *testing.T) {
 		return members
 	}
 
-	err := left.Stage().JoinRules(big.Stage(), members(1+64+16384), table, &memory.Entity.MemoryContext, "join")
+	err := left.Stage().JoinRules(big.Stage(), members(1+64+16384), table, &memory.Entity, "join")
 	require.ErrorIs(t, err, shmalloc.ErrNoMemory)
 	requireZeroed(t, table, "the table")
 	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes after the failure")
 
-	require.NoError(t, smallLeft.Stage().JoinRules(small.Stage(), members(1+64+256), table, &memory.Entity.MemoryContext, "retry"))
+	require.NoError(t, smallLeft.Stage().JoinRules(small.Stage(), members(1+64+256), table, &memory.Entity, "retry"))
 	require.Equal(t, uint32(1), table.ClassCount, "the retried table's stored rows")
-	classify.FreeRuleTable(table)
+	classify.FreeRuleTable(table, &memory.Entity)
 	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes after the retry")
 }
 
@@ -323,7 +345,7 @@ func Test_JoinRules_ZeroClassConsumers(t *testing.T) {
 			joined, err := a.Stage().Join(b.Stage(), &filter.First, entity, "first")
 			require.NoError(t, err)
 			require.NoError(t, joined.Decode(members, &filter.Decoder, context, "decode"))
-			require.NoError(t, joined.JoinRules(a.Stage(), members, &filter.RuleTable, context, "rules"))
+			require.NoError(t, joined.JoinRules(a.Stage(), members, &filter.RuleTable, entity, "rules"))
 			final, err := joined.Join(a.Stage(), &filter.Final, entity, "final")
 			require.NoError(t, err)
 			require.NoError(t, final.Decode(members, &filter.FinalRules, context, "final-decode"))
@@ -489,7 +511,7 @@ func commitRatelimitShaped(t require.TestingT, memory *testMemory, ruleset ratel
 	nets4, err := source4.Stage().Join(destination4.Stage(), &holder.Nets4, entity, "ratelimit:nets4")
 	require.NoError(t, err)
 	transport4 := transport(ruleset.Protocol4, ruleset.Port4, &holder.Protocol4, &holder.Port4, &holder.Transport4, "4")
-	require.NoError(t, nets4.JoinRules(transport4, members4, &holder.Rules4, context, "ratelimit:rules4"))
+	require.NoError(t, nets4.JoinRules(transport4, members4, &holder.Rules4, entity, "ratelimit:rules4"))
 
 	source6, err := classify.CompileNet6(ruleset.Source6, &holder.Source6, entity, "ratelimit:src6")
 	require.NoError(t, err)
@@ -498,15 +520,15 @@ func commitRatelimitShaped(t require.TestingT, memory *testMemory, ruleset ratel
 	nets6, err := source6.Stage().Join(destination6.Stage(), &holder.Nets6, entity, "ratelimit:nets6")
 	require.NoError(t, err)
 	transport6 := transport(ruleset.Protocol6, ruleset.Port6, &holder.Protocol6, &holder.Port6, &holder.Transport6, "6")
-	require.NoError(t, nets6.JoinRules(transport6, members6, &holder.Rules6, context, "ratelimit:rules6"))
+	require.NoError(t, nets6.JoinRules(transport6, members6, &holder.Rules6, entity, "ratelimit:rules6"))
 	return holder
 }
 
 // freeRatelimitShaped frees a committed ratelimit-shaped classifier and
 // its holder.
 func freeRatelimitShaped(memory *testMemory, holder *ratelimitShaped) {
-	classify.FreeRuleTable(&holder.Rules4)
-	classify.FreeRuleTable(&holder.Rules6)
+	classify.FreeRuleTable(&holder.Rules4, &memory.Entity)
+	classify.FreeRuleTable(&holder.Rules6, &memory.Entity)
 	for _, table := range []*layout.ValueTable{&holder.Nets4, &holder.Transport4, &holder.Nets6, &holder.Transport6} {
 		classify.FreeJoin(table, &memory.Entity)
 	}
@@ -753,13 +775,13 @@ func commitACLShaped(t require.TestingT, memory *testMemory, ruleset aclRuleset)
 	require.NoError(t, destinationPort.Commit(&holder.DestinationPort, context, "ip4:dst_port"))
 	ports, err := sourcePort.Stage().Join(destinationPort.Stage(), &holder.Ports, entity, "ip4:ports_joint")
 	require.NoError(t, err)
-	require.NoError(t, core.JoinRules(ports, ruleset.PortScoped, &holder.PortRules, context, "ip4:udp_root_joint"))
+	require.NoError(t, core.JoinRules(ports, ruleset.PortScoped, &holder.PortRules, entity, "ip4:udp_root_joint"))
 	return holder
 }
 
 // freeACLShaped frees a committed ACL-shaped classifier and its holder.
 func freeACLShaped(memory *testMemory, holder *aclShaped) {
-	classify.FreeRuleTable(&holder.PortRules)
+	classify.FreeRuleTable(&holder.PortRules, &memory.Entity)
 	classify.FreeDecode(&holder.PlainRules)
 	for _, table := range []*layout.ValueTable{&holder.Nets, &holder.Mid, &holder.Core, &holder.Root, &holder.Ports} {
 		classify.FreeJoin(table, &memory.Entity)

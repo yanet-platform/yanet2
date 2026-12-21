@@ -42,18 +42,21 @@ classify_joint_lookup(
 }
 
 // Resolves the first-match rule indices out of an immutable joint of
-// rule rows: one directory read and one row read per packet.
+// rule rows: one class map read and one cell read per packet.
 static inline void
 classify_rule_table_lookup(
-	const struct rule_table *joint,
+	const struct rule_rows *joint,
 	const uint32_t *left_classes,
 	const uint32_t *right_classes,
 	uint32_t *rules,
 	uint32_t count
 ) {
+	// The rows are copied, so the stores into the rules cannot reload
+	// them.
+	const struct rule_rows rows = *joint;
 	for (uint32_t idx = 0; idx < count; ++idx) {
-		rules[idx] = rule_table_get(
-			joint, left_classes[idx], right_classes[idx]
+		rules[idx] = rule_rows_get(
+			&rows, left_classes[idx], right_classes[idx]
 		);
 	}
 }

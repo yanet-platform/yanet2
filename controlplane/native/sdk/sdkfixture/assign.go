@@ -276,7 +276,7 @@ func buildFamily[N, R, J any](
 	if err != nil {
 		return err
 	}
-	return netsStage.JoinRules(transportStage, members, parts.Table, context, shape.Prefix+" rules")
+	return netsStage.JoinRules(transportStage, members, parts.Table, entity, shape.Prefix+" rules")
 }
 
 // buildAny builds the classifier of the rules of either family into the
@@ -436,7 +436,7 @@ func freeFamily[N, R, J any](entity *layout.CpEntity, box *shm.Box[R], shape fam
 	}
 	freeBox(context, box, func(node *R) {
 		parts := shape.Rules(node)
-		classify.FreeRuleTable(parts.Table)
+		classify.FreeRuleTable(parts.Table, entity)
 		freeTransport(entity, parts.Transport)
 		freeBox(context, parts.Nets, func(nets *J) {
 			freeJoin(entity, shape.Nets(nets), free, free)

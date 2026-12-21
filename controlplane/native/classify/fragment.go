@@ -116,7 +116,7 @@ func (m *FragmentAttr) Commit(attr *layout.ClassifyAttrIpfrag, entity *layout.Cp
 		return err
 	}
 	copy(rows[0], m.values[:])
-	commitValueTable(&attr.ValueTable, rows)
+	commitSliceRows(cellSlice(&attr.ValueTable.Values), rows)
 	return nil
 }
 

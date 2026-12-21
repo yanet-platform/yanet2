@@ -519,7 +519,7 @@ func commitCoreShaped(t *testing.T, memory *testMemory, rules []coreRule, ip6, p
 	portStage, err := sourcePort.Stage().Join(destinationPort.Stage(), &holder.PortsJoint, entity, portsJoint)
 	require.NoError(t, err)
 	if !flat {
-		require.NoError(t, coreStage.JoinRules(portStage, ports, &holder.RootRules, context, "root_joint"))
+		require.NoError(t, coreStage.JoinRules(portStage, ports, &holder.RootRules, entity, "root_joint"))
 		return holder
 	}
 	root, err := coreStage.Join(portStage, &holder.RootJoint, entity, "family_joint")
@@ -617,7 +617,7 @@ func Test_Decode_CoreComposedAgreesWithFlat(t *testing.T) {
 	}
 
 	for _, holder := range []*coreShaped{composed, flat} {
-		classify.FreeRuleTable(&holder.RootRules)
+		classify.FreeRuleTable(&holder.RootRules, &memory.Entity)
 		classify.FreeDecode(&holder.PortRuleMap)
 		classify.FreeDecode(&holder.IP6RuleMap)
 		for _, table := range []*layout.ValueTable{&holder.RootJoint, &holder.PortsJoint, &holder.ProtoJoint, &holder.MidJoint, &holder.NetsJoint} {

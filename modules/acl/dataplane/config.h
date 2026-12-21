@@ -38,8 +38,8 @@ struct acl_target {
 };
 
 /*
- * The rows of the joints one family's packets read, resolved from their
- * slices once per module execution context.
+ * The rows of the joints and the rule tables one family's packets read,
+ * resolved from their slices once per module execution context.
  */
 struct acl_family_rows {
 	struct value_rows nets_joint;
@@ -48,6 +48,12 @@ struct acl_family_rows {
 	struct value_rows root_joint;
 	struct value_rows ports_joint;
 	struct value_rows flags_joint;
+	struct rule_rows tcp_root_joint;
+	// No base for a ruleset without vacuous port rules, whose table is
+	// left zeroed.
+	struct rule_rows tcp_vac_joint;
+	struct rule_rows udp_root_joint;
+	struct rule_rows icmp_root_joint;
 };
 
 /*
