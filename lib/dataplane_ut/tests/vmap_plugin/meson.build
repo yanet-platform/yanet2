@@ -1,6 +1,6 @@
 # The vmap probe plugin: exports a vmap_probe object type so nativetest
-# verifies dp_vmap mounting, resolution, reload retention, and batched
-# retirement across the plugin boundary.
+# verifies slice mounting, reload retention and retirement across the plugin
+# boundary.
 vmap_probe_plugin = shared_module(
   'vmap_probe_dp',
   ['vmap_plugin.c'] + lib_module_abi_export_sources,

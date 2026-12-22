@@ -495,7 +495,7 @@ func acting(name string, kinds ...uint32) aclshm.ACLRule {
 	for _, kind := range kinds {
 		actions = append(actions, aclshm.ACLAction{Kind: kind})
 	}
-	return aclshm.ACLRule{Kind: aclshm.RuleKindL2, VlanRanges: filter.VlanRanges{{To: 4095}}, Actions: actions, Counter: name}
+	return aclshm.ACLRule{Kind: aclshm.RuleKindL2, Actions: actions, Counter: name}
 }
 
 // allow returns a rule counting and then allowing every packet it

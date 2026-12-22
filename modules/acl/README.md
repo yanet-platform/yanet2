@@ -44,12 +44,12 @@ three kinds. A condition outside the declared layers rejects the update.
 
 | Kind | Conditions |
 | --- | --- |
-| `RULE_KIND_L2` | Device and VLAN, including IP and non-IP packets |
+| `RULE_KIND_L2` | Device, including IP and non-IP packets |
 | `RULE_KIND_L3` | L2 plus a complete IPv4 or IPv6 source and destination pair |
 | `RULE_KIND_L4` | L3 plus protocol alternatives, their header conditions and the fragment selector |
 
 An empty set matches nothing. Only an empty device list matches every
-device. Use VLANs `0–4095` for all VLANs, `0.0.0.0/0` or `::/0` for every
+device. Use `0.0.0.0/0` or `::/0` for every
 address in one family, and ports `0–65535` for all ports. Families are
 independent. An IPv4 source and an IPv6 destination alone match nothing.
 
@@ -59,7 +59,6 @@ This example accepts TCP traffic to port 443 from one IPv4 subnet.
 rules:
   - kind: RULE_KIND_L4
     actions: [{kind: ACTION_KIND_PASS}]
-    vlan_ranges: [{from: 0, to: 4095}]
     sources4: [10.0.0.0/8]
     destinations4: [0.0.0.0/0]
     proto_ranges: [{from: 1536, to: 1791}]
@@ -68,9 +67,8 @@ rules:
 ```
 
 Before upgrading, declare the kind of every ACL rule and replace intended
-wildcards with explicit ranges. Forward and Mirror also require explicit
-VLAN coverage. Rebuild the dataplane, modules and control plane together
-and restart them with fresh shared memory for ABI 76.
+wildcards with explicit ranges. Select a device such as `kni0.802` to match
+traffic on that interface.
 
 ### Transport conditions
 

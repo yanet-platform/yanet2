@@ -48,8 +48,6 @@
  *
  * @param config Pointer to the NAT64 module configuration containing mapping
  * tables. Must not be NULL.
- * @param prepared Pointer to the module's state of the execution context
- * holding the roots of the tables. Must not be NULL.
  * @param ip6 Pointer to the IPv6 address to look up (16 bytes). Must not be
  * NULL.
  *
@@ -58,17 +56,14 @@
  * @note The function assumes the IPv6 address is in network byte order
  */
 static struct ip4to6 *
-find_ip6to4(
-	const struct nat64_module_config *config,
-	const struct nat64_prepared *prepared,
-	const uint8_t *ip6
-) {
+find_ip6to4(const struct nat64_module_config *config, const uint8_t *ip6) {
 	if (!config || !ip6) {
 		return NULL;
 	}
 
 	// Search for a match in the LPM table
-	uint32_t index = lpm_lookup(prepared->v6_to_v4, 16, ip6);
+	uint32_t index =
+		lpm_lookup(lpm_root(&config->mappings.v6_to_v4), 16, ip6);
 	if (index == LPM_VALUE_INVALID) {
 		return NULL;
 	}
@@ -84,7 +79,6 @@ find_ip6to4(
 static const uint32_t *
 find_quoted_dst(
 	const struct nat64_module_config *config,
-	const struct nat64_prepared *prepared,
 	struct packet *packet,
 	const struct rte_ipv6_hdr *ip
 ) {
@@ -110,8 +104,7 @@ find_quoted_dst(
 		return NULL;
 	}
 
-	const struct ip4to6 *mapping =
-		find_ip6to4(config, prepared, quote->dst_addr.a);
+	const struct ip4to6 *mapping = find_ip6to4(config, quote->dst_addr.a);
 	return mapping ? &mapping->ip4 : NULL;
 }
 
@@ -124,8 +117,6 @@ find_quoted_dst(
  *
  * @param config Pointer to the NAT64 module configuration containing mapping
  * tables. Must not be NULL.
- * @param prepared Pointer to the module's state of the execution context
- * holding the roots of the tables. Must not be NULL.
  * @param ip4 Pointer to the source IPv4 address to look up (4 bytes).
  *            Must not be NULL and must point to a valid IPv4 address.
  *
@@ -141,17 +132,15 @@ find_quoted_dst(
  * @note The function assumes the IPv4 address is in network byte order
  */
 static struct ip4to6 *
-find_ip4to6(
-	struct nat64_module_config *config,
-	const struct nat64_prepared *prepared,
-	uint32_t *ip4
-) {
+find_ip4to6(struct nat64_module_config *config, uint32_t *ip4) {
 	if (!config || !ip4) {
 		return NULL;
 	}
 
 	// Search for a match in the LPM table
-	uint32_t index = lpm4_lookup(prepared->v4_to_v6, (uint8_t *)ip4);
+	uint32_t index = lpm4_lookup(
+		lpm_root(&config->mappings.v4_to_v6), (uint8_t *)ip4
+	);
 	if (index == LPM_VALUE_INVALID) {
 		return NULL;
 	}
@@ -249,16 +238,15 @@ nat64_handle_v6(
 		return -1;
 	}
 
-	struct ip4to6 *new_src_addr = find_ip6to4(
-		nat64_config, prepared, (uint8_t *)&ipv6_header->src_addr
-	);
+	struct ip4to6 *new_src_addr =
+		find_ip6to4(nat64_config, (uint8_t *)&ipv6_header->src_addr);
 	if (NULL == new_src_addr) {
 		LOG_DBG(NAT64,
 			"not found mapping for " IPv6_BYTES_FMT "\n",
 			IPv6_BYTES(ipv6_header->src_addr.a));
 		if (nat64_config->prefixes.drop_unknown_prefix) {
 			uint32_t prefix_index = lpm_lookup(
-				prepared->v6_prefixes,
+				lpm_root(&nat64_config->prefixes.v6_prefixes),
 				12,
 				(uint8_t *)&ipv6_header->src_addr
 			);
@@ -296,7 +284,7 @@ nat64_handle_v6(
 	);
 	struct nat64_ctx ctx = nat64_ctx_from_config(nat64_config, prepared);
 	const uint32_t *quoted_dst =
-		find_quoted_dst(nat64_config, prepared, packet, ipv6_header);
+		find_quoted_dst(nat64_config, packet, ipv6_header);
 	return nat64_translate_v6_to_v4(
 		&ctx, packet, new_src_addr->ip4, quoted_dst
 	);
@@ -337,7 +325,7 @@ nat64_handle_v4(
 	LOG_DBG(NAT64, "Processing IPv4 packet\n");
 
 	uint32_t addr4 = ipv4_header->dst_addr;
-	struct ip4to6 *entry = find_ip4to6(nat64_config, prepared, &addr4);
+	struct ip4to6 *entry = find_ip4to6(nat64_config, &addr4);
 	if (!entry) {
 		LOG_DBG(NAT64,
 			"Failed to find IPv6 mapping for IPv4 "
@@ -425,37 +413,22 @@ nat64_handle_packets(
 	}
 }
 
-// Resolves the roots of the module's trees into the context's state, or
-// refuses the generation with the errno of the first tree that does not
-// resolve.
+// Refuses the generation when a tree of the module does not hold its pages.
 static int
-nat64_module_commit_ectx(
-	struct module_ectx *module_ectx, struct cp_module *cp_module
-) {
+nat64_module_commit(struct dp_config *dp_config, struct cp_module *cp_module) {
+	(void)dp_config;
+
 	struct nat64_module_config *config =
 		container_of(cp_module, struct nat64_module_config, cp_module);
-	struct nat64_prepared *prepared = module_ectx->abs_module_prepared;
-	int rc = lpm_resolve(
-		&cp_module->entity,
-		&config->mappings.v4_to_v6,
-		&prepared->v4_to_v6
-	);
+	int rc = lpm_check(&config->mappings.v4_to_v6);
 	if (rc != 0) {
 		return rc;
 	}
-	rc = lpm_resolve(
-		&cp_module->entity,
-		&config->mappings.v6_to_v4,
-		&prepared->v6_to_v4
-	);
+	rc = lpm_check(&config->mappings.v6_to_v4);
 	if (rc != 0) {
 		return rc;
 	}
-	return lpm_resolve(
-		&cp_module->entity,
-		&config->prefixes.v6_prefixes,
-		&prepared->v6_prefixes
-	);
+	return lpm_check(&config->prefixes.v6_prefixes);
 }
 
 struct module *
@@ -477,7 +450,7 @@ new_module_nat64() {
 		module->module.name, sizeof(module->module.name), "%s", "nat64"
 	);
 	module->module.handler = nat64_handle_packets;
-	module->module.commit_ectx_handler = nat64_module_commit_ectx;
+	module->module.commit_handler = nat64_module_commit;
 	module->module.prepared_size = sizeof(struct nat64_prepared);
 
 	return &module->module;

@@ -28,6 +28,7 @@
 
 #include "lib/classify/query.h"
 
+#include "lib/dataplane/config/vmap_lpm.h"
 #include "lib/dataplane/packet/data.h"
 #include "lib/dataplane/packet/packet.h"
 
@@ -97,18 +98,17 @@ unrdup_lookup_port_src(
 // Resolves the endpoint serving the IPv4 source and port of a packet.
 static inline uint32_t
 unrdup_classify_ip4(
-	const struct unrdup_classifier_ip4 *cls,
-	const struct classify_net4_root *src,
-	const struct value_rows *root_joint,
-	const struct packet *packet
+	const struct unrdup_classifier_ip4 *cls, const struct packet *packet
 ) {
 	const struct packet *packets[1] = {packet};
 	uint32_t nets[1];
 	uint32_t ports[1];
 	uint32_t result[1];
 
+	const struct classify_net4_root src =
+		classify_net4_root_of(&cls->src_attr);
 	nets[0] = classify_net4_lookup_addr(
-		src,
+		&src,
 		unrdup_packet_header_bytes(
 			packet,
 			offsetof(struct rte_ipv4_hdr, src_addr),
@@ -118,25 +118,25 @@ unrdup_classify_ip4(
 
 	unrdup_lookup_port_src(&cls->port_attr, packets, ports, 1);
 
-	classify_combine(root_joint, &cls->rule_map, nets, ports, result, 1);
+	const struct value_rows root_joint = value_table_rows(&cls->root_joint);
+	classify_combine(&root_joint, &cls->rule_map, nets, ports, result, 1);
 	return result[0];
 }
 
 // Resolves the endpoint serving the IPv6 source and port of a packet.
 static inline uint32_t
 unrdup_classify_ip6(
-	const struct unrdup_classifier_ip6 *cls,
-	const struct classify_net6_roots *src,
-	const struct value_rows *root_joint,
-	const struct packet *packet
+	const struct unrdup_classifier_ip6 *cls, const struct packet *packet
 ) {
 	const struct packet *packets[1] = {packet};
 	uint32_t nets[1];
 	uint32_t ports[1];
 	uint32_t result[1];
 
+	const struct classify_net6_roots src =
+		classify_net6_roots_of(&cls->src_attr);
 	nets[0] = classify_net6_lookup_addr(
-		src,
+		&src,
 		unrdup_packet_header_bytes(
 			packet,
 			offsetof(struct rte_ipv6_hdr, src_addr),
@@ -146,6 +146,7 @@ unrdup_classify_ip6(
 
 	unrdup_lookup_port_src(&cls->port_attr, packets, ports, 1);
 
-	classify_combine(root_joint, &cls->rule_map, nets, ports, result, 1);
+	const struct value_rows root_joint = value_table_rows(&cls->root_joint);
+	classify_combine(&root_joint, &cls->rule_map, nets, ports, result, 1);
 	return result[0];
 }

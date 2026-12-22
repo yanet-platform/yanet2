@@ -113,10 +113,8 @@ acl_handle_packets(
 	 * filter resolves for them, the batches of the two address families
 	 * and the batch of the protocol path in progress.
 	 */
-	struct vline *vlans = &acl_config->classifier_l2.vlan_attr.line;
 	struct packet *packets[ACL_HANDLE_MAX_BATCH];
 	uint32_t rules[ACL_HANDLE_MAX_BATCH];
-	uint32_t links[ACL_HANDLE_MAX_BATCH];
 	uint8_t family_of[ACL_HANDLE_MAX_BATCH];
 	struct acl_family_batch ip4;
 	struct acl_family_batch ip6;
@@ -135,8 +133,6 @@ acl_handle_packets(
 		for (uint32_t idx = 0; idx < count; ++idx) {
 			packet = packets[idx];
 			rules[idx] = CLASSIFY_RULE_INVALID;
-			uint32_t vlan = vline_get(vlans, packet->vlan);
-			links[idx] = prepared->vlan_row[vlan];
 
 			// The ICMP protocol of the family of the packet: its
 			// ICMP path reads that protocol's type alone.
@@ -175,10 +171,7 @@ acl_handle_packets(
 		// way.
 		if (ip4.count != 0) {
 			acl_classify_core4(
-				&acl_config->classifier_core4,
-				prepared,
-				links,
-				&ip4
+				&acl_config->classifier_core4, prepared, &ip4
 			);
 			acl_classify_plain(
 				&acl_config->classifier_plain4,
@@ -214,10 +207,7 @@ acl_handle_packets(
 
 		if (ip6.count != 0) {
 			acl_classify_core6(
-				&acl_config->classifier_core6,
-				prepared,
-				links,
-				&ip6
+				&acl_config->classifier_core6, prepared, &ip6
 			);
 			acl_classify_plain(
 				&acl_config->classifier_plain6,
@@ -255,13 +245,18 @@ acl_handle_packets(
 			packet = packets[idx];
 			struct acl_target *target = NULL;
 
-			// Preserve first-match order across L2 and IP rules.
+			// The action resolves to the first matching rule across
+			// the l2 filter and the family filters of the packet.
+			//
+			// A rule without networks matches every packet of its
+			// devices regardless of the protocol family, so its
+			// rule is one for the whole context. Every family
+			// filter left the first rule of its own projection in
+			// the slot of the packet, so the first match is the
+			// smallest of them.
 			uint32_t action = rules[idx];
-			uint32_t l2 = vline_get(
-				&acl_config->filter_l2.rule_map, links[idx]
-			);
-			if (l2 < action) {
-				action = l2;
+			if (prepared->l2_rule < action) {
+				action = prepared->l2_rule;
 			}
 
 			if (action != CLASSIFY_RULE_INVALID) {
@@ -401,8 +396,8 @@ acl_handle_packets(
 // the context: the counters, the state table links, the classes that hold
 // for every packet of the context, the rows of the joints and the roots of
 // the network trees. An unknown worker links no stash, so no sync record is
-// written on that context. A table or tree that does not resolve refuses
-// the generation with its errno.
+// written on that context. The module's commit has checked every table and
+// tree by then, so none can refuse the context.
 static int
 acl_module_commit_ectx(
 	struct module_ectx *module_ectx, struct cp_module *cp_module
@@ -487,99 +482,86 @@ acl_module_commit_ectx(
 	fwstate_map_v4_object_link(fw4object, worker_idx, &prepared->fw4);
 	fwstate_map_v6_object_link(fw6object, worker_idx, &prepared->fw6);
 
-	// The joints resolve into the rows their lookups read. A table that
-	// does not resolve refuses the generation with its errno.
-	const struct cp_entity *entity = &cp_module->entity;
-	struct value_rows l2_joint;
-	struct value_rows frag4;
-	struct value_rows frag6;
-	const struct {
-		const struct value_table *table;
-		struct value_rows *rows;
-	} joints[] = {
-		{&acl_config->classifier_l2.joint, &l2_joint},
-		{&acl_config->classifier_core4.nets_joint,
-		 &prepared->rows4.nets_joint},
-		{&acl_config->classifier_core4.mid_joint,
-		 &prepared->rows4.mid_joint},
-		{&acl_config->classifier_core4.proto_joint,
-		 &prepared->rows4.proto_joint},
-		{&acl_config->filter_ip4.plain_proto_joint,
-		 &prepared->rows4.plain_proto_joint},
-		{&acl_config->filter_ip4.root_joint, &prepared->rows4.root_joint
-		},
-		{&acl_config->classifier_ports4.joint,
-		 &prepared->rows4.ports_joint},
-		{&acl_config->classifier_tcp4.flags_joint,
-		 &prepared->rows4.flags_joint},
-		{&acl_config->classifier_core6.nets_joint,
-		 &prepared->rows6.nets_joint},
-		{&acl_config->classifier_core6.mid_joint,
-		 &prepared->rows6.mid_joint},
-		{&acl_config->classifier_core6.proto_joint,
-		 &prepared->rows6.proto_joint},
-		{&acl_config->filter_ip6.plain_proto_joint,
-		 &prepared->rows6.plain_proto_joint},
-		{&acl_config->filter_ip6.root_joint, &prepared->rows6.root_joint
-		},
-		{&acl_config->classifier_ports6.joint,
-		 &prepared->rows6.ports_joint},
-		{&acl_config->classifier_tcp6.flags_joint,
-		 &prepared->rows6.flags_joint},
-		{&acl_config->classifier_frag4.frag_attr.value_table, &frag4},
-		{&acl_config->classifier_frag6.frag_attr.value_table, &frag6},
+	const struct acl_classifier_core4 *core4 =
+		&acl_config->classifier_core4;
+	const struct acl_classifier_core6 *core6 =
+		&acl_config->classifier_core6;
+	const struct acl_filter_ip4 *filter4 = &acl_config->filter_ip4;
+	const struct acl_filter_ip6 *filter6 = &acl_config->filter_ip6;
+	// The TCP vacuous joint of a ruleset without vacuous port rules is
+	// zeroed and has no base, which its lookup gate tests.
+	prepared->rows4 = (struct acl_family_rows){
+		.nets_joint = value_table_rows(&core4->nets_joint),
+		.proto_joint = value_table_rows(&core4->proto_joint),
+		.plain_proto_joint =
+			value_table_rows(&filter4->plain_proto_joint),
+		.root_joint = value_table_rows(&filter4->root_joint),
+		.ports_joint =
+			value_table_rows(&acl_config->classifier_ports4.joint),
+		.flags_joint = value_table_rows(
+			&acl_config->classifier_tcp4.flags_joint
+		),
+		.tcp_root_joint =
+			rule_table_rows(&acl_config->filter_ip4_tcp.root_joint),
+		.tcp_vac_joint =
+			rule_table_rows(&acl_config->filter_ip4_tcp.vac_joint),
+		.udp_root_joint =
+			rule_table_rows(&acl_config->filter_ip4_udp.root_joint),
+		.icmp_root_joint =
+			rule_table_rows(&acl_config->filter_ip4_icmp.root_joint
+			),
 	};
-	for (size_t idx = 0; idx < sizeof(joints) / sizeof(joints[0]); ++idx) {
-		int rc = value_rows_resolve(
-			entity, joints[idx].table, joints[idx].rows
-		);
-		if (rc != 0) {
-			return rc;
-		}
-	}
-	// The rule tables resolve the same way. The TCP vacuous joint of a
-	// ruleset without vacuous port rules is zeroed and resolves to no
-	// base, which its lookup gate tests.
-	const struct {
-		const struct rule_table *table;
-		struct rule_rows *rows;
-	} rule_tables[] = {
-		{&acl_config->filter_ip4_tcp.root_joint,
-		 &prepared->rows4.tcp_root_joint},
-		{&acl_config->filter_ip4_tcp.vac_joint,
-		 &prepared->rows4.tcp_vac_joint},
-		{&acl_config->filter_ip4_udp.root_joint,
-		 &prepared->rows4.udp_root_joint},
-		{&acl_config->filter_ip4_icmp.root_joint,
-		 &prepared->rows4.icmp_root_joint},
-		{&acl_config->filter_ip6_tcp.root_joint,
-		 &prepared->rows6.tcp_root_joint},
-		{&acl_config->filter_ip6_tcp.vac_joint,
-		 &prepared->rows6.tcp_vac_joint},
-		{&acl_config->filter_ip6_udp.root_joint,
-		 &prepared->rows6.udp_root_joint},
-		{&acl_config->filter_ip6_icmp.root_joint,
-		 &prepared->rows6.icmp_root_joint},
+	prepared->rows6 = (struct acl_family_rows){
+		.nets_joint = value_table_rows(&core6->nets_joint),
+		.proto_joint = value_table_rows(&core6->proto_joint),
+		.plain_proto_joint =
+			value_table_rows(&filter6->plain_proto_joint),
+		.root_joint = value_table_rows(&filter6->root_joint),
+		.ports_joint =
+			value_table_rows(&acl_config->classifier_ports6.joint),
+		.flags_joint = value_table_rows(
+			&acl_config->classifier_tcp6.flags_joint
+		),
+		.tcp_root_joint =
+			rule_table_rows(&acl_config->filter_ip6_tcp.root_joint),
+		.tcp_vac_joint =
+			rule_table_rows(&acl_config->filter_ip6_tcp.vac_joint),
+		.udp_root_joint =
+			rule_table_rows(&acl_config->filter_ip6_udp.root_joint),
+		.icmp_root_joint =
+			rule_table_rows(&acl_config->filter_ip6_icmp.root_joint
+			),
 	};
-	for (size_t idx = 0; idx < sizeof(rule_tables) / sizeof(rule_tables[0]);
-	     ++idx) {
-		int rc = rule_rows_resolve(
-			entity, rule_tables[idx].table, rule_tables[idx].rows
-		);
-		if (rc != 0) {
-			return rc;
-		}
-	}
+	prepared->src4 = classify_net4_root_of(&core4->net4_src_attr);
+	prepared->dst4 = classify_net4_root_of(&core4->net4_dst_attr);
+	prepared->src6 = classify_net6_roots_of(&core6->net6_src_attr);
+	prepared->dst6 = classify_net6_roots_of(&core6->net6_dst_attr);
 
-	// The device attribute of the shared l2 classifier is one class for
-	// the whole context, and its joint row holds the link of every VLAN
-	// class into the middle joints of the family cores.
+	// The device attribute is one class for the whole context, so the
+	// filters read everything that follows from it alone once here:
+	// the rule of the rules without networks, the row of the middle
+	// joint of each family core, and the fragment classes of each
+	// family, which no attribute of the context varies.
 	uint32_t device_id = module_ectx->module_device_id;
-	prepared->vlan_row = value_rows_row(
-		&l2_joint,
+	prepared->l2_rule = vline_get(
+		(struct vline *)&acl_config->filter_l2.rule_map,
 		acl_lookup_device(
 			&acl_config->classifier_l2.dev_attr, device_id
 		)
+	);
+	const struct value_rows mid4 = value_table_rows(&core4->mid_joint);
+	const struct value_rows mid6 = value_table_rows(&core6->mid_joint);
+	prepared->mid4_row = value_rows_row(
+		&mid4, acl_lookup_device(&core4->dev_attr, device_id)
+	);
+	prepared->mid6_row = value_rows_row(
+		&mid6, acl_lookup_device(&core6->dev_attr, device_id)
+	);
+	const struct value_rows frag4 = value_table_rows(
+		&acl_config->classifier_frag4.frag_attr.value_table
+	);
+	const struct value_rows frag6 = value_table_rows(
+		&acl_config->classifier_frag6.frag_attr.value_table
 	);
 	for (uint32_t fragment = 0; fragment < 2; ++fragment) {
 		prepared->frag4_classes[fragment] =
@@ -588,33 +570,67 @@ acl_module_commit_ectx(
 			value_rows_get(&frag6, 0, fragment);
 	}
 
-	int rc = classify_net4_resolve(
-		entity,
-		&acl_config->classifier_core4.net4_src_attr,
-		&prepared->src4
-	);
-	if (rc == 0) {
-		rc = classify_net4_resolve(
-			entity,
-			&acl_config->classifier_core4.net4_dst_attr,
-			&prepared->dst4
-		);
+	return 0;
+}
+
+// Refuses the generation when a table or a tree of the module does not hold
+// its elements.
+static int
+acl_module_check(const struct acl_module_config *config) {
+	const struct value_table *joints[] = {
+		&config->classifier_core4.nets_joint,
+		&config->classifier_core4.proto_joint,
+		&config->classifier_core4.mid_joint,
+		&config->classifier_frag4.frag_attr.value_table,
+		&config->classifier_ports4.joint,
+		&config->classifier_tcp4.flags_joint,
+		&config->filter_ip4.plain_proto_joint,
+		&config->filter_ip4.root_joint,
+		&config->classifier_core6.nets_joint,
+		&config->classifier_core6.proto_joint,
+		&config->classifier_core6.mid_joint,
+		&config->classifier_frag6.frag_attr.value_table,
+		&config->classifier_ports6.joint,
+		&config->classifier_tcp6.flags_joint,
+		&config->filter_ip6.plain_proto_joint,
+		&config->filter_ip6.root_joint,
+	};
+	for (size_t idx = 0; idx < sizeof(joints) / sizeof(joints[0]); ++idx) {
+		int rc = value_table_check(joints[idx]);
+		if (rc != 0) {
+			return rc;
+		}
 	}
-	if (rc == 0) {
-		rc = classify_net6_resolve(
-			entity,
-			&acl_config->classifier_core6.net6_src_attr,
-			&prepared->src6
-		);
+	const struct rule_table *rule_tables[] = {
+		&config->filter_ip4_tcp.root_joint,
+		&config->filter_ip4_tcp.vac_joint,
+		&config->filter_ip4_udp.root_joint,
+		&config->filter_ip4_icmp.root_joint,
+		&config->filter_ip6_tcp.root_joint,
+		&config->filter_ip6_tcp.vac_joint,
+		&config->filter_ip6_udp.root_joint,
+		&config->filter_ip6_icmp.root_joint,
+	};
+	for (size_t idx = 0; idx < sizeof(rule_tables) / sizeof(rule_tables[0]);
+	     ++idx) {
+		int rc = rule_table_check(rule_tables[idx]);
+		if (rc != 0) {
+			return rc;
+		}
 	}
-	if (rc == 0) {
-		rc = classify_net6_resolve(
-			entity,
-			&acl_config->classifier_core6.net6_dst_attr,
-			&prepared->dst6
-		);
+	int rc = classify_net4_check(&config->classifier_core4.net4_src_attr);
+	if (rc != 0) {
+		return rc;
 	}
-	return rc;
+	rc = classify_net4_check(&config->classifier_core4.net4_dst_attr);
+	if (rc != 0) {
+		return rc;
+	}
+	rc = classify_net6_check(&config->classifier_core6.net6_src_attr);
+	if (rc != 0) {
+		return rc;
+	}
+	return classify_net6_check(&config->classifier_core6.net6_dst_attr);
 }
 
 static int
@@ -625,7 +641,7 @@ acl_module_commit(struct dp_config *dp_config, struct cp_module *cp_module) {
 		container_of(cp_module, struct acl_module_config, cp_module);
 
 	acl_config->abs_targets = ADDR_OF(&acl_config->targets);
-	return 0;
+	return acl_module_check(acl_config);
 }
 
 struct module *

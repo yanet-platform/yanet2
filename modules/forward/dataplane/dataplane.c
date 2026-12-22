@@ -132,7 +132,7 @@ forward_handle_packets(
 		cp_module
 	);
 
-	// The core classes by VLAN id were resolved for this context by the
+	// The core classes by VLAN id were kept for this context by the
 	// execution-context commit.
 	const struct forward_prepared *prepared =
 		module_ectx->abs_module_prepared;
@@ -249,16 +249,16 @@ struct forward_module {
 };
 
 /*
- * Resolves the roots of the network trees, the rows of the joints and the
- * core classes of the context into its private buffer: the row of the core
- * joint of its device class, one class per VLAN id, so the handler reads
- * the core class of a packet with a single load.
+ * Fills the context's private buffer: the roots of the network trees, the
+ * rows of the joints and the core classes of the context. The latter are the
+ * row of the core joint of its device class, one class per VLAN id, so the
+ * handler reads the core class of a packet with a single load.
  *
  * The device class is one for the whole context, so the commit reads it
  * once and keeps its row. A module that was never updated holds no
- * classifier to resolve and keeps no row, as its trees keep no roots. A
- * tree or table that does not resolve refuses the generation with its
- * errno.
+ * classifier and keeps no row, as its trees keep no roots. The module's
+ * commit has checked every tree and table by then, so none can refuse the
+ * context.
  */
 static int
 forward_module_commit_ectx(
@@ -275,55 +275,21 @@ forward_module_commit_ectx(
 	struct forward_module_config *config = container_of(
 		cp_module, struct forward_module_config, cp_module
 	);
-	const struct cp_entity *entity = &cp_module->entity;
-	int rc = classify_net4_resolve(
-		entity, &config->classifier_net4.src_attr, &prepared->src4
-	);
-	if (rc == 0) {
-		rc = classify_net4_resolve(
-			entity,
-			&config->classifier_net4.dst_attr,
-			&prepared->dst4
-		);
-	}
-	if (rc == 0) {
-		rc = classify_net6_resolve(
-			entity,
-			&config->classifier_net6.src_attr,
-			&prepared->src6
-		);
-	}
-	if (rc == 0) {
-		rc = classify_net6_resolve(
-			entity,
-			&config->classifier_net6.dst_attr,
-			&prepared->dst6
-		);
-	}
-	if (rc != 0) {
-		return rc;
-	}
+	const struct fwd_classifier_net4 *net4 = &config->classifier_net4;
+	const struct fwd_classifier_net6 *net6 = &config->classifier_net6;
+	prepared->src4 = classify_net4_root_of(&net4->src_attr);
+	prepared->dst4 = classify_net4_root_of(&net4->dst_attr);
+	prepared->src6 = classify_net6_roots_of(&net6->src_attr);
+	prepared->dst6 = classify_net6_roots_of(&net6->dst_attr);
+	prepared->nets4_joint = value_table_rows(&net4->joint);
+	prepared->nets6_joint = value_table_rows(&net6->joint);
+	prepared->root4_joint =
+		value_table_rows(&config->filter_ip4.root_joint);
+	prepared->root6_joint =
+		value_table_rows(&config->filter_ip6.root_joint);
 
 	const struct fwd_classifier_core *core = &config->classifier_core;
-	struct value_rows core_joint;
-	const struct {
-		const struct value_table *table;
-		struct value_rows *rows;
-	} joints[] = {
-		{&config->classifier_net4.joint, &prepared->nets4_joint},
-		{&config->classifier_net6.joint, &prepared->nets6_joint},
-		{&config->filter_ip4.root_joint, &prepared->root4_joint},
-		{&config->filter_ip6.root_joint, &prepared->root6_joint},
-		{&core->joint, &core_joint},
-	};
-	for (size_t idx = 0; idx < sizeof(joints) / sizeof(joints[0]); ++idx) {
-		rc = value_rows_resolve(
-			entity, joints[idx].table, joints[idx].rows
-		);
-		if (rc != 0) {
-			return rc;
-		}
-	}
+	const struct value_rows core_joint = value_table_rows(&core->joint);
 	if (core_joint.base == NULL) {
 		prepared->core_by_vlan = NULL;
 		return 0;
@@ -334,6 +300,45 @@ forward_module_commit_ectx(
 	);
 	prepared->core_by_vlan = value_rows_row(&core_joint, dev_class);
 	return 0;
+}
+
+// Refuses the generation when a table or a tree of the module does not hold
+// its elements.
+static int
+forward_module_commit(
+	struct dp_config *dp_config, struct cp_module *cp_module
+) {
+	(void)dp_config;
+
+	const struct forward_module_config *config = container_of(
+		cp_module, struct forward_module_config, cp_module
+	);
+	const struct value_table *joints[] = {
+		&config->classifier_core.joint,
+		&config->classifier_net4.joint,
+		&config->classifier_net6.joint,
+		&config->filter_ip4.root_joint,
+		&config->filter_ip6.root_joint,
+	};
+	for (size_t idx = 0; idx < sizeof(joints) / sizeof(joints[0]); ++idx) {
+		int rc = value_table_check(joints[idx]);
+		if (rc != 0) {
+			return rc;
+		}
+	}
+	int rc = classify_net4_check(&config->classifier_net4.src_attr);
+	if (rc != 0) {
+		return rc;
+	}
+	rc = classify_net4_check(&config->classifier_net4.dst_attr);
+	if (rc != 0) {
+		return rc;
+	}
+	rc = classify_net6_check(&config->classifier_net6.src_attr);
+	if (rc != 0) {
+		return rc;
+	}
+	return classify_net6_check(&config->classifier_net6.dst_attr);
 }
 
 struct module *
@@ -357,6 +362,7 @@ new_module_forward() {
 		"forward"
 	);
 	module->module.handler = forward_handle_packets;
+	module->module.commit_handler = forward_module_commit;
 	module->module.commit_ectx_handler = forward_module_commit_ectx;
 	module->module.prepared_size = sizeof(struct forward_prepared);
 

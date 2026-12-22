@@ -77,61 +77,53 @@ var anyProtos = filter.ProtoRanges{{From: 0, To: 0xffff}}
 // shared between rules. Each rule counts the packets it matches.
 func mixedRules() []aclshm.ACLRule {
 	return []aclshm.ACLRule{
-		{Kind: aclshm.RuleKindL2, VlanRanges: filter.VlanRanges{{To: 4095}}, Actions: counted(aclshm.ActionAllow), Counter: "l2", Devices: filter.Devices{{Name: "port1"}}},
+		{Kind: aclshm.RuleKindL2, Actions: counted(aclshm.ActionAllow), Counter: "l2", Devices: filter.Devices{{Name: "port1"}}},
 		{
-			Kind:       aclshm.RuleKindL4,
-			VlanRanges: filter.VlanRanges{{To: 4095}},
-			Actions:    counted(aclshm.ActionAllow), Counter: "web", Devices: filter.Devices{{Name: "port0"}},
+			Kind:    aclshm.RuleKindL4,
+			Actions: counted(aclshm.ActionAllow), Counter: "web", Devices: filter.Devices{{Name: "port0"}},
 			Src4s: clients4, Dst4s: servers4, ProtoRanges: protocol(protoTCP),
 			SrcPortRanges: anyPorts,
 			DstPortRanges: filter.PortRanges{{From: 80, To: 80}},
 		},
 		{
-			Kind:       aclshm.RuleKindL4,
-			VlanRanges: filter.VlanRanges{{To: 4095}},
-			Actions:    counted(aclshm.ActionAllow), Src4s: any4, Dst4s: resolver4,
+			Kind:    aclshm.RuleKindL4,
+			Actions: counted(aclshm.ActionAllow), Src4s: any4, Dst4s: resolver4,
 			ProtoRanges:   append(protocol(protoUDP), filter.NewProtoRange(protoTCP, filter.ExactSubtype(0x02))),
 			SrcPortRanges: anyPorts, DstPortRanges: anyPorts,
 		},
 		{
-			Kind:       aclshm.RuleKindL4,
-			VlanRanges: filter.VlanRanges{{To: 4095}},
-			Actions:    counted(aclshm.ActionAllow), Counter: "web", Src4s: any4, Dst4s: servers4,
+			Kind:    aclshm.RuleKindL4,
+			Actions: counted(aclshm.ActionAllow), Counter: "web", Src4s: any4, Dst4s: servers4,
 			ProtoRanges:   filter.ProtoRanges{filter.NewProtoRange(protoICMPv4, filter.ExactSubtype(8))},
 			SrcPortRanges: anyPorts, DstPortRanges: anyPorts,
 		},
 		{
-			Kind:       aclshm.RuleKindL4,
-			VlanRanges: filter.VlanRanges{{To: 4095}},
-			Actions:    counted(aclshm.ActionDeny), Devices: filter.Devices{{Name: "port0"}, {Name: "port2"}},
+			Kind:    aclshm.RuleKindL4,
+			Actions: counted(aclshm.ActionDeny), Devices: filter.Devices{{Name: "port0"}, {Name: "port2"}},
 			Src6s: clients6, Dst6s: servers6,
 			ProtoRanges:   filter.ProtoRanges{filter.NewProtoRange(protoTCP, filter.ExactSubtype(0x02))},
 			SrcPortRanges: anyPorts, DstPortRanges: anyPorts,
 		},
 		{
-			Kind:       aclshm.RuleKindL4,
-			VlanRanges: filter.VlanRanges{{To: 4095}},
-			Actions:    counted(aclshm.ActionAllow), Counter: "dns6", Src6s: any6, Dst6s: servers6, ProtoRanges: protocol(protoUDP),
+			Kind:    aclshm.RuleKindL4,
+			Actions: counted(aclshm.ActionAllow), Counter: "dns6", Src6s: any6, Dst6s: servers6, ProtoRanges: protocol(protoUDP),
 			SrcPortRanges: filter.PortRanges{{From: 53, To: 53}}, DstPortRanges: anyPorts,
 		},
 		{
-			Kind:       aclshm.RuleKindL4,
-			VlanRanges: filter.VlanRanges{{To: 4095}},
-			Actions:    counted(aclshm.ActionAllow), Counter: "tunnels", Src4s: clients4, Dst4s: servers4,
+			Kind:    aclshm.RuleKindL4,
+			Actions: counted(aclshm.ActionAllow), Counter: "tunnels", Src4s: clients4, Dst4s: servers4,
 			Src6s: clients6, Dst6s: servers6, ProtoRanges: protocol(protoGRE),
 			SrcPortRanges: anyPorts, DstPortRanges: anyPorts,
 		},
 		{
-			Kind:       aclshm.RuleKindL4,
-			VlanRanges: filter.VlanRanges{{To: 4095}},
-			Actions:    counted(aclshm.ActionDeny), Counter: "fragments",
+			Kind:    aclshm.RuleKindL4,
+			Actions: counted(aclshm.ActionDeny), Counter: "fragments",
 			Src4s: any4, Dst4s: any4, ProtoRanges: anyProtos,
 			Fragment: filter.FragmentFrag,
 		},
 		{
-			Kind:       aclshm.RuleKindL4,
-			VlanRanges: filter.VlanRanges{{To: 4095}},
-			Actions:    counted(aclshm.ActionDeny), Counter: "rest",
+			Kind:    aclshm.RuleKindL4,
+			Actions: counted(aclshm.ActionDeny), Counter: "rest",
 			Src4s: any4, Dst4s: any4, Src6s: any6, Dst6s: any6,
 			ProtoRanges: anyProtos, SrcPortRanges: anyPorts, DstPortRanges: anyPorts,
 		},
@@ -200,43 +192,42 @@ func Test_NewConfig_RefusesInvalidRequest(t *testing.T) {
 		{name: "module name with a NUL byte", config: "acl\x000", want: cpconfig.ErrInvalidName},
 		{
 			name: "more actions than a target holds",
-			rule: aclshm.ACLRule{Kind: aclshm.RuleKindL2, VlanRanges: filter.VlanRanges{{To: 4095}}, Actions: slices.Repeat([]aclshm.ACLAction{{Kind: aclshm.ActionCount}}, 9)},
+			rule: aclshm.ACLRule{Kind: aclshm.RuleKindL2, Actions: slices.Repeat([]aclshm.ACLAction{{Kind: aclshm.ActionCount}}, 9)},
 			want: aclshm.ErrInvalidRule,
 		},
 		{
 			name: "unknown action kind",
-			rule: aclshm.ACLRule{Kind: aclshm.RuleKindL2, VlanRanges: filter.VlanRanges{{To: 4095}}, Actions: []aclshm.ACLAction{{Kind: aclshm.ActionLog + 1}}},
+			rule: aclshm.ACLRule{Kind: aclshm.RuleKindL2, Actions: []aclshm.ACLAction{{Kind: aclshm.ActionLog + 1}}},
 			want: aclshm.ErrInvalidRule,
 		},
 		{
 			name: "IP protocol number exceeds one byte",
-			rule: aclshm.ACLRule{Kind: aclshm.RuleKindL4, VlanRanges: filter.VlanRanges{{To: 4095}}, Src4s: any4, Transports: []*aclpb.Transport{{Protocol: &aclpb.Transport_IpProtocol{IpProtocol: 256}}}},
+			rule: aclshm.ACLRule{Kind: aclshm.RuleKindL4, Src4s: any4, Transports: []*aclpb.Transport{{Protocol: &aclpb.Transport_IpProtocol{IpProtocol: 256}}}},
 			want: aclshm.ErrInvalidRule,
 		},
 		{
 			name: "legacy ranges and typed transports on the same IP rule",
 			rule: aclshm.ACLRule{
-				Kind:       aclshm.RuleKindL4,
-				VlanRanges: filter.VlanRanges{{To: 4095}},
-				Src4s:      any4, Dst4s: any4, ProtoRanges: protocol(protoUDP),
+				Kind:  aclshm.RuleKindL4,
+				Src4s: any4, Dst4s: any4, ProtoRanges: protocol(protoUDP),
 				Transports: []*aclpb.Transport{{Protocol: &aclpb.Transport_Udp{Udp: &aclpb.Udp{}}}},
 			},
 			want: aclshm.ErrInvalidRule,
 		},
 		{
 			name: "typed transport on an L2 rule",
-			rule: aclshm.ACLRule{Kind: aclshm.RuleKindL2, VlanRanges: filter.VlanRanges{{To: 4095}}, Transports: []*aclpb.Transport{{Protocol: &aclpb.Transport_Udp{Udp: &aclpb.Udp{}}}}},
+			rule: aclshm.ACLRule{Kind: aclshm.RuleKindL2, Transports: []*aclpb.Transport{{Protocol: &aclpb.Transport_Udp{Udp: &aclpb.Udp{}}}}},
 			want: aclshm.ErrInvalidRule,
 		},
-		{name: "counter name too long", rule: aclshm.ACLRule{Kind: aclshm.RuleKindL2, VlanRanges: filter.VlanRanges{{To: 4095}}, Actions: allow, Counter: long}, want: cpconfig.ErrInvalidName},
-		{name: "counter name with a NUL byte", rule: aclshm.ACLRule{Kind: aclshm.RuleKindL2, VlanRanges: filter.VlanRanges{{To: 4095}}, Actions: allow, Counter: "a\x00b"}, want: cpconfig.ErrInvalidName},
+		{name: "counter name too long", rule: aclshm.ACLRule{Kind: aclshm.RuleKindL2, Actions: allow, Counter: long}, want: cpconfig.ErrInvalidName},
+		{name: "counter name with a NUL byte", rule: aclshm.ACLRule{Kind: aclshm.RuleKindL2, Actions: allow, Counter: "a\x00b"}, want: cpconfig.ErrInvalidName},
 		{
 			name: "device name too long",
-			rule: aclshm.ACLRule{Kind: aclshm.RuleKindL2, VlanRanges: filter.VlanRanges{{To: 4095}}, Actions: allow, Devices: filter.Devices{{Name: long[:filter.MaxDeviceNameLen]}}},
+			rule: aclshm.ACLRule{Kind: aclshm.RuleKindL2, Actions: allow, Devices: filter.Devices{{Name: long[:filter.MaxDeviceNameLen]}}},
 			want: cpconfig.ErrInvalidName,
 		},
-		{name: "ipv4 map name too long", rule: aclshm.ACLRule{Kind: aclshm.RuleKindL2, VlanRanges: filter.VlanRanges{{To: 4095}}, Actions: allow}, fw4: long, want: cpconfig.ErrInvalidName},
-		{name: "ipv6 map name too long", rule: aclshm.ACLRule{Kind: aclshm.RuleKindL2, VlanRanges: filter.VlanRanges{{To: 4095}}, Actions: allow}, fw6: long, want: cpconfig.ErrInvalidName},
+		{name: "ipv4 map name too long", rule: aclshm.ACLRule{Kind: aclshm.RuleKindL2, Actions: allow}, fw4: long, want: cpconfig.ErrInvalidName},
+		{name: "ipv6 map name too long", rule: aclshm.ACLRule{Kind: aclshm.RuleKindL2, Actions: allow}, fw6: long, want: cpconfig.ErrInvalidName},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -347,7 +338,7 @@ func Test_NewConfig_MapsActions(t *testing.T) {
 		{Kind: aclshm.ActionLog}, {Kind: aclshm.ActionCount}, {Kind: aclshm.ActionCheckState},
 		{Kind: aclshm.ActionCreateState}, {Kind: aclshm.ActionDeny}, {Kind: aclshm.ActionAllow},
 	}
-	config := newConfig(t, newOwner(), []aclshm.ACLRule{{Kind: aclshm.RuleKindL2, VlanRanges: filter.VlanRanges{{To: 4095}}, Actions: kinds}, {Kind: aclshm.RuleKindL2, VlanRanges: filter.VlanRanges{{To: 4095}}, Actions: deny}}, "", "")
+	config := newConfig(t, newOwner(), []aclshm.ACLRule{{Kind: aclshm.RuleKindL2, Actions: kinds}, {Kind: aclshm.RuleKindL2, Actions: deny}}, "", "")
 
 	targets := unsafe.Slice(config.Targets.Get(), config.TargetCount)
 	require.Len(t, targets, 2)
@@ -448,10 +439,10 @@ func contextNames(context *layout.MemoryContext) []string {
 func Test_NewConfig_NamesMemoryContexts(t *testing.T) {
 	config := newConfig(t, newOwner(), mixedRules(), "", "")
 
-	want := []string{"l2:device:line", "l2:vlan:line", "l2:joint:table", "l2:rules"}
+	want := []string{"l2:device:line", "l2:rules"}
 	for _, family := range []string{"ip4", "ip6"} {
 		for _, role := range []string{
-			"ipproto:line", "nets_joint:table", "mid_joint:table", "proto_joint:table",
+			"device:line", "ipproto:line", "nets_joint:table", "mid_joint:table", "proto_joint:table",
 			"plain_ipproto:line", "plain_proto_joint:table", "ipfrag:table", "root_joint:table",
 			"src_port:line", "dst_port:line", "ports_joint:table", "udp_root_joint",
 			"tcp_flags:line", "flags_joint:table", "tcp_root_joint", "icmp_type:line", "icmp_root_joint",
@@ -471,10 +462,9 @@ func Test_NewConfig_NamesMemoryContexts(t *testing.T) {
 func Test_ACLModuleConfig_OverlongCounterReturnsErrorAndAllowsRetry(t *testing.T) {
 	owner := nativetest.NewModuleAgent("acl", 8<<20)
 	rule := aclshm.ACLRule{
-		Kind:       aclshm.RuleKindL2,
-		VlanRanges: filter.VlanRanges{{To: 4095}},
-		Actions:    []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
-		Counter:    strings.Repeat("a", 128),
+		Kind:    aclshm.RuleKindL2,
+		Actions: []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
+		Counter: strings.Repeat("a", 128),
 	}
 
 	for range 20 {
@@ -499,10 +489,9 @@ func Test_ACLModuleConfig_CounterAllocationFailureAllowsRetry(t *testing.T) {
 	rules := make([]aclshm.ACLRule, 65536)
 	for idx := range rules {
 		rules[idx] = aclshm.ACLRule{
-			Kind:       aclshm.RuleKindL2,
-			VlanRanges: filter.VlanRanges{{To: 4095}},
-			Actions:    []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
-			Counter:    fmt.Sprintf("counter-%d", idx),
+			Kind:    aclshm.RuleKindL2,
+			Actions: []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
+			Counter: fmt.Sprintf("counter-%d", idx),
 		}
 	}
 
@@ -562,7 +551,6 @@ func catchAllRuleset() []aclshm.ACLRule {
 		port := uint16(1024 + idx)
 		rules = append(rules, aclshm.ACLRule{
 			Kind:          aclshm.RuleKindL4,
-			VlanRanges:    filter.VlanRanges{{To: 4095}},
 			Devices:       devices,
 			Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionDeny}},
 			ProtoRanges:   catchAllProto(idx),
@@ -578,7 +566,6 @@ func catchAllRuleset() []aclshm.ACLRule {
 		)
 		rules = append(rules, aclshm.ACLRule{
 			Kind:          aclshm.RuleKindL4,
-			VlanRanges:    filter.VlanRanges{{To: 4095}},
 			Devices:       devices,
 			Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 			ProtoRanges:   catchAllProto(idx),

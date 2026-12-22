@@ -20,6 +20,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/sdk/sdkfixture"
+	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
@@ -106,13 +107,18 @@ type lookupTransport struct {
 }
 
 // lookupTrees is the head of the block the Rust lookup bench reads: its
-// own size, the classifiers, and the keys of each classifier with the
-// index of the first rule each key matches, -1 for none.
+// own size, the classifiers, the first of their slices, and the keys of
+// each classifier with the index of the first rule each key matches, -1
+// for none.
+//
+// The other slices follow the first on the entity's list. No dataplane
+// mounts the entity, so the bench gives each its address.
 //
 // The bench mirrors it field for field and checks the size.
 type lookupTrees struct {
 	Size        uint64
 	Classifiers sdkfixture.AssignConfig
+	Slices      shm.Ptr[layout.ShmVmapDesc]
 	Keys4       [lookupKeys]lookupKey4
 	Want4       [lookupKeys]int32
 	Keys6       [lookupKeys]lookupKey6
@@ -228,6 +234,7 @@ func Test_BuildAssignClassifiers_LookupBenchTrees(t *testing.T) {
 	trees := &memory.Trees
 	trees.Size = uint64(unsafe.Sizeof(*trees))
 	require.NoError(t, sdkfixture.BuildAssignClassifiers(&memory.Entity, &trees.Classifiers, rules))
+	trees.Slices.Set(memory.Entity.Vmaps.First.Get())
 
 	protos, ports := lookupEdges(rules)
 	dst4 := netip.MustParseAddr("172.17.0.1")

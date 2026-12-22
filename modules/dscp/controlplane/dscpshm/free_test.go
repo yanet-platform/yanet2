@@ -56,3 +56,19 @@ func Test_FreeConfig_RefusesHeldConfig(t *testing.T) {
 	require.NoError(t, dscpshm.FreeConfig(module))
 	require.Equal(t, free, shmalloc.FreeSize(&owner.Agent.BlockAllocator), "the agent's free bytes")
 }
+
+// Test_UpdateModules_RefusesSlicePastItsExtents verifies that the dataplane
+// refuses a configuration when any one of its trees
+// is longer than its extents hold.
+func Test_UpdateModules_RefusesSlicePastItsExtents(t *testing.T) {
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{
+		Devices:     []string{"port0"},
+		Modules:     []string{"dscp"},
+		DeviceTypes: []string{"plain"},
+	})
+	owner := dataplane.AttachAgent(t, "owner", uint64(8*datasize.MB))
+	module, err := dscpshm.NewConfig(owner, "dscp0", fullConfig())
+	require.NoError(t, err)
+
+	dataplane.RequireModuleSliceChecks(t, owner, module, 4)
+}

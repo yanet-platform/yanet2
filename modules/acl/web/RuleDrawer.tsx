@@ -147,7 +147,7 @@ const RuleDrawer = React.forwardRef<RuleDrawerHandle, RuleDrawerProps>(({
                 {draftClassification?.isL2 && !draftClassification.isDead && (
                     <span
                         className="acl-rule-badge acl-rule-badge--l2"
-                        title="No IP filter — matches L2 frames per VLAN/device"
+                        title="No IP filter — matches L2 frames per device"
                     >
                         L2
                     </span>
@@ -172,7 +172,7 @@ const RuleDrawer = React.forwardRef<RuleDrawerHandle, RuleDrawerProps>(({
                 <select className="yn-input" value={draft.kind ?? 0}
                     onChange={event => updateField('kind', Number(event.target.value) as RuleKind)}>
                     <option value={0} disabled>Select a rule kind</option>
-                    <option value={RuleKind.RULE_KIND_L2}>L2 · Device and VLAN</option>
+                    <option value={RuleKind.RULE_KIND_L2}>L2 · Device</option>
                     <option value={RuleKind.RULE_KIND_L3}>L3 · Add IP address pairs</option>
                     <option value={RuleKind.RULE_KIND_L4}>L4 · Add transport conditions</option>
                 </select>
@@ -406,18 +406,6 @@ const RuleDrawer = React.forwardRef<RuleDrawerHandle, RuleDrawerProps>(({
             <section className="yn-section">
                 <div className="yn-section-h">Match — L2 / device</div>
                 <div className="yn-section__body">
-                    <div className="yn-field">
-                        <label className="yn-field__label">VLAN ranges</label>
-                        <input
-                            className="yn-input yn-input--mono"
-                            placeholder="0-4095"
-                            value={draft.vlanRaw}
-                            onChange={e => updateField('vlanRaw', e.target.value)}
-                        />
-                        <span className="yn-field__hint">
-                            Single <code>100</code>, range <code>100-200</code>, list <code>100, 200, 300-400</code>. Empty = no match. Use 0-4095 for all VLANs.
-                        </span>
-                    </div>
                     <div className="yn-field">
                         <label className="yn-field__label">
                             Devices

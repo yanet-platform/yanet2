@@ -472,6 +472,114 @@ config_gen_pipeline_running_function(
 	return NULL;
 }
 
+// Where a generation runs a module: the chain reaching it with the names
+// of its function and its pipeline.
+struct config_gen_module_site {
+	struct cp_chain *chain;
+	const char *function;
+	const char *pipeline;
+};
+
+// The first place a device of the generation runs the module of the type
+// and name through, or the all-zero site: an entry of the device runs
+// the pipeline, the pipeline runs the function and the function's chain
+// runs the module.
+static struct config_gen_module_site
+config_gen_chain_running_module(
+	struct cp_config_gen *config_gen,
+	const char *module_type,
+	const char *module_name
+) {
+	char type_key[CP_MODULE_TYPE_LEN];
+	strtcpy(type_key, module_type, sizeof(type_key));
+	char name_key[CP_MODULE_NAME_LEN];
+	strtcpy(name_key, module_name, sizeof(name_key));
+
+	uint64_t device_count =
+		cp_device_registry_capacity(&config_gen->device_registry);
+	for (uint64_t device_idx = 0; device_idx < device_count; ++device_idx) {
+		struct cp_device *device =
+			cp_config_gen_get_device(config_gen, device_idx);
+		if (device == NULL) {
+			continue;
+		}
+		struct cp_device_entry *entries[] = {
+			ADDR_OF(&device->input_pipelines),
+			ADDR_OF(&device->output_pipelines)
+		};
+		for (size_t entry_idx = 0; entry_idx < 2; ++entry_idx) {
+			struct cp_device_entry *entry = entries[entry_idx];
+			if (entry == NULL) {
+				continue;
+			}
+			for (uint64_t pipeline_idx = 0;
+			     pipeline_idx < entry->pipeline_count;
+			     ++pipeline_idx) {
+				struct cp_pipeline *pipeline =
+					cp_config_gen_lookup_pipeline(
+						config_gen,
+						entry->pipelines[pipeline_idx]
+							.name
+					);
+				if (pipeline == NULL) {
+					continue;
+				}
+				for (uint64_t function_idx = 0;
+				     function_idx < pipeline->length;
+				     ++function_idx) {
+					struct cp_function *function =
+						cp_config_gen_lookup_function(
+							config_gen,
+							pipeline->functions
+								[function_idx]
+									.name
+						);
+					if (function == NULL) {
+						continue;
+					}
+					for (uint64_t chain_idx = 0;
+					     chain_idx < function->chain_count;
+					     ++chain_idx) {
+						struct cp_chain *chain = ADDR_OF(
+							&function->chains
+								 [chain_idx]
+									 .cp_chain
+						);
+						for (uint64_t module_idx = 0;
+						     module_idx < chain->length;
+						     ++module_idx) {
+							if (!strncmp(
+								    chain->modules[module_idx]
+									    .type,
+								    type_key,
+								    CP_MODULE_TYPE_LEN
+							    ) &&
+							    !strncmp(
+								    chain->modules[module_idx]
+									    .name,
+								    name_key,
+								    CP_MODULE_NAME_LEN
+							    )) {
+								return (struct
+									config_gen_module_site
+								){
+									.chain =
+										chain,
+									.function =
+										function->name,
+									.pipeline =
+										pipeline->name,
+								};
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return (struct config_gen_module_site){0};
+}
+
 int
 cp_config_delete_module(
 	struct dp_config *dp_config,
@@ -483,6 +591,84 @@ cp_config_delete_module(
 	cp_config_lock(cp_config);
 
 	struct cp_config_gen *old_config_gen = cp_config_current_gen(cp_config);
+
+	struct cp_module *module = cp_config_gen_lookup_module(
+		old_config_gen, module_type, module_name
+	);
+	if (module == NULL) {
+		yanet_error_add_kind(
+			err,
+			YANET_ERROR_NOT_FOUND,
+			"module '%s:%s' not found",
+			module_type,
+			module_name
+		);
+		goto error_unlock;
+	}
+
+	struct config_gen_module_site site = config_gen_chain_running_module(
+		old_config_gen, module_type, module_name
+	);
+	if (site.chain != NULL) {
+		yanet_error_add_kind(
+			err,
+			YANET_ERROR_FAILED_PRECONDITION,
+			"module '%s:%s' not found in chain '%s' of function "
+			"'%s' in pipeline '%s'",
+			module_type,
+			module_name,
+			site.chain->name,
+			site.function,
+			site.pipeline
+		);
+		goto error_unlock;
+	}
+
+	// A module no chain runs and that links no object leaves the workers'
+	// contexts exact: its own it has none, and the objects of the
+	// generation's registry keep the contexts its links would leave
+	// behind in the trees of the generation its registry slot leaves,
+	// built for whichever module links them, reached or not. Such a
+	// linking module, and a reader pinning the generation, publish a
+	// generation without it instead. The removal frees nothing: the
+	// module stays allocated for its owner to free, which the registry's
+	// reference going lets.
+	//
+	// A reader names the generation and takes its pin under the
+	// publication lock, which is held from the observation on: a
+	// generation holding only its publication's pin has no reader, and
+	// none takes one before the lock is released, into a generation
+	// without the module. The count is read acquiring, as a reader drops
+	// its pin releasing: the one pin left orders every walk a reader
+	// finished before the removal.
+	spinlock_lock(&cp_config->gen_lock);
+	if (module->object_count == 0 &&
+	    __atomic_load_n(&old_config_gen->refcnt, __ATOMIC_ACQUIRE) == 1) {
+		if (cp_module_registry_delete(
+			    &old_config_gen->module_registry,
+			    module_type,
+			    module_name
+		    )) {
+			spinlock_unlock(&cp_config->gen_lock);
+			yanet_error_add(
+				err,
+				"failed to delete module '%s:%s'",
+				module_type,
+				module_name
+			);
+			goto error_unlock;
+		}
+		spinlock_unlock(&cp_config->gen_lock);
+
+		// Every completed hold of the configuration lock sweeps.
+		spinlock_lock(&cp_config->agent_lock);
+		cp_config_reclaim_unused_agents_locked(cp_config);
+		spinlock_unlock(&cp_config->agent_lock);
+		cp_config_unlock(cp_config);
+
+		return 0;
+	}
+	spinlock_unlock(&cp_config->gen_lock);
 
 	struct cp_config_gen *new_config_gen =
 		cp_config_gen_new_from(cp_config, old_config_gen, err);

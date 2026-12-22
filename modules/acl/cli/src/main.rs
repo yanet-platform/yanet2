@@ -756,7 +756,6 @@ rules:
     actions: [{kind: ACTION_KIND_PASS}]
     sources4: [10.0.0.0/8]
     destinations4: [0.0.0.0/0]
-    vlan_ranges: [{from: 0, to: 4095}]
     fragment: {kind: 2}
     proto_ranges: [{from: 4353, to: 4353}]
 "#;
@@ -770,30 +769,30 @@ rules:
     }
 
     /// Verifies that L3 needs a complete address pair, L4 also needs
-    /// protocols and both kinds require explicit VLAN coverage.
+    /// protocols and L2 can match all devices.
     #[test]
     fn test_declared_layers_preserve_empty_conditions() {
         let yaml = r#"
 rules:
   - kind: RULE_KIND_L3
     sources4: [10.0.0.0/8]
-    vlan_ranges: [{from: 0, to: 4095}]
   - kind: RULE_KIND_L3
     sources4: [10.0.0.0/8]
     destinations4: [0.0.0.0/0]
-    vlan_ranges: [{from: 0, to: 4095}]
   - kind: RULE_KIND_L4
     sources4: [10.0.0.0/8]
     destinations4: [0.0.0.0/0]
-    vlan_ranges: [{from: 0, to: 4095}]
   - kind: RULE_KIND_L2
+  - kind: RULE_KIND_L2
+    devices: [{name: kni0.802}]
 "#;
         let config: ACLConfig = serde_yaml::from_str(yaml).unwrap();
         let line = |idx: usize| RuleLine::new(&config.rules[idx], false).to_string();
         assert!(line(0).contains("to none"));
         assert!(line(1).contains("ip from 10.0.0.0/8 to any"));
         assert!(line(2).contains("none from"));
-        assert!(line(3).contains("vlan none"));
+        assert!(line(3).contains("layer2"));
+        assert!(line(4).contains("layer2 via kni0.802"));
     }
 
     #[test]

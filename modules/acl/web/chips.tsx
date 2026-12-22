@@ -98,20 +98,6 @@ export const PortRangeChip: React.FC<PortRangeChipProps> = ({ rangeStr }) => {
     );
 };
 
-interface VlanRangeChipProps {
-    rangeStr: string;
-}
-
-/** Renders a single VLAN range chip. */
-export const VlanRangeChip: React.FC<VlanRangeChipProps> = ({ rangeStr }) => {
-    const label = collapseRange(rangeStr);
-    return (
-        <span className="acl-chip acl-chip--vlan" title={rangeStr}>
-            {label}
-        </span>
-    );
-};
-
 interface IpNetChipProps {
     cidr: string;
 }

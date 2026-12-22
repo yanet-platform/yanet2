@@ -31,7 +31,6 @@ rules:
         to: 65535
     sources4:
       - 192.0.2.0/255.255.255.0
-    vlan_ranges: [{from: 0, to: 4095}]
 
   # Check state for return traffic
   - kind: RULE_KIND_L4
@@ -52,7 +51,6 @@ rules:
         to: 80
     sources4:
       - 192.0.3.0/255.255.255.0
-    vlan_ranges: [{from: 0, to: 4095}]
 
   # Create state for outgoing UDP to port 80
   - kind: RULE_KIND_L4
@@ -73,7 +71,6 @@ rules:
         to: 65535
     sources4:
       - 192.0.2.0/255.255.255.0
-    vlan_ranges: [{from: 0, to: 4095}]
 
   # Check state for return UDP traffic
   - kind: RULE_KIND_L4
@@ -94,7 +91,6 @@ rules:
         to: 80
     sources4:
       - 192.0.3.0/255.255.255.0
-    vlan_ranges: [{from: 0, to: 4095}]
 
   # === IPv6 ===
 
@@ -117,7 +113,6 @@ rules:
         to: 65535
     sources6:
       - "2001:db8:1::/ffff:ffff:ffff::"
-    vlan_ranges: [{from: 0, to: 4095}]
 
   # Check state for return TCPv6 traffic
   - kind: RULE_KIND_L4
@@ -138,7 +133,6 @@ rules:
         to: 80
     sources6:
       - "2001:db8:2::/ffff:ffff:ffff::"
-    vlan_ranges: [{from: 0, to: 4095}]
 
   # === FWState sync frames ===
 
@@ -162,6 +156,3 @@ rules:
         to: 9999
     sources6:
       - "::/::0"
-    vlan_ranges:
-      - from: 0
-        to: 4095

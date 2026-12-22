@@ -110,7 +110,6 @@ func publishMatchAllACL(t *testing.T, harness *nativetest.Dataplane, backend acl
 
 	rule := aclshm.ACLRule{
 		Kind:          aclshm.RuleKindL4,
-		VlanRanges:    filter.VlanRanges{{To: 4095}},
 		Actions:       []aclshm.ACLAction{{Kind: action}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},

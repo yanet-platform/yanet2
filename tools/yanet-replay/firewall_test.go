@@ -54,20 +54,20 @@ const (
 	// so 0x0600..0x06ff is any TCP and 0x1100..0x11ff any UDP. Every
 	// rule counts its hits.
 	seedACL = `{"name":"acl0","fwtable_name_v4":"fw4","fwtable_name_v6":"fw6","rules":[
-		{"kind":"RULE_KIND_L4","vlan_ranges":[{"from":0,"to":4095}],"devices":[{"name":"vlan100"}],"sources4":["10.0.0.0/8"],"destinations4":["192.0.2.0/24"],
+		{"kind":"RULE_KIND_L4","devices":[{"name":"vlan100"}],"sources4":["10.0.0.0/8"],"destinations4":["192.0.2.0/24"],
 		 "proto_ranges":[{"from":1536,"to":1791}],
 		 "src_port_ranges":[{"from":0,"to":65535}],"dst_port_ranges":[{"from":443,"to":443}],
 		 "actions":[{"kind":"ACTION_KIND_COUNT"},{"kind":"ACTION_KIND_PASS"}],"counter":"https"},
-		{"kind":"RULE_KIND_L4","vlan_ranges":[{"from":0,"to":4095}],"devices":[{"name":"vlan100"}],"sources4":["10.0.0.0/8"],"destinations4":["0.0.0.0/0"],
+		{"kind":"RULE_KIND_L4","devices":[{"name":"vlan100"}],"sources4":["10.0.0.0/8"],"destinations4":["0.0.0.0/0"],
 		 "src_port_ranges":[{"from":0,"to":65535}],"dst_port_ranges":[{"from":0,"to":65535}],"proto_ranges":[{"from":4352,"to":4607}],
 		 "actions":[{"kind":"ACTION_KIND_COUNT"},{"kind":"ACTION_KIND_DENY"}],"counter":"udp"},
-		{"kind":"RULE_KIND_L4","vlan_ranges":[{"from":0,"to":4095}],"devices":[{"name":"vlan100"}],"sources4":["172.16.0.0/12"],"destinations4":["0.0.0.0/0"],
+		{"kind":"RULE_KIND_L4","devices":[{"name":"vlan100"}],"sources4":["172.16.0.0/12"],"destinations4":["0.0.0.0/0"],
 		 "src_port_ranges":[{"from":0,"to":65535}],"dst_port_ranges":[{"from":0,"to":65535}],"proto_ranges":[{"from":0,"to":65535}],
 		 "actions":[{"kind":"ACTION_KIND_COUNT"},{"kind":"ACTION_KIND_CREATE_STATE"},{"kind":"ACTION_KIND_PASS"}],"counter":"outbound"},
-		{"kind":"RULE_KIND_L4","vlan_ranges":[{"from":0,"to":4095}],"devices":[{"name":"vlan100"}],"sources4":["0.0.0.0/0"],"destinations4":["172.16.0.0/12"],
+		{"kind":"RULE_KIND_L4","devices":[{"name":"vlan100"}],"sources4":["0.0.0.0/0"],"destinations4":["172.16.0.0/12"],
 		 "src_port_ranges":[{"from":0,"to":65535}],"dst_port_ranges":[{"from":0,"to":65535}],"proto_ranges":[{"from":0,"to":65535}],
 		 "actions":[{"kind":"ACTION_KIND_COUNT"},{"kind":"ACTION_KIND_CHECK_STATE"},{"kind":"ACTION_KIND_DENY"}],"counter":"inbound"},
-		{"kind":"RULE_KIND_L2","vlan_ranges":[{"from":0,"to":4095}],"devices":[{"name":"vlan100"}],
+		{"kind":"RULE_KIND_L2","devices":[{"name":"vlan100"}],
 		 "actions":[{"kind":"ACTION_KIND_COUNT"},{"kind":"ACTION_KIND_DENY"}],"counter":"default"}]}`
 	seedRoute = `{"module_name":"route0","entries":[
 		{"range":{"start":"0.0.0.0","end":"255.255.255.255"},

@@ -115,7 +115,7 @@ fwd_packet_net6_dst(const void *keys, uint32_t idx) {
  * attribute indirect dispatch remains.
  *
  * The network pair of every family is joined through the rows of the
- * classifier's joint, which the commit resolved. The caller combines the
+ * classifier's joint, which the commit prepared. The caller combines the
  * pair classes with the core classes through the family root joint.
  */
 static inline void

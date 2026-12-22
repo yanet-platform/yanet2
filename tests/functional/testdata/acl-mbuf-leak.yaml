@@ -17,7 +17,6 @@ rules:
         to: 65535
     sources4:
       - 192.0.2.30/255.255.255.255
-    vlan_ranges: [{from: 0, to: 4095}]
 
   - kind: RULE_KIND_L4
     actions:
@@ -38,7 +37,6 @@ rules:
         to: 65535
     sources4:
       - 192.0.2.40/255.255.255.255
-    vlan_ranges: [{from: 0, to: 4095}]
 
   - kind: RULE_KIND_L4
     actions:
@@ -58,4 +56,3 @@ rules:
         to: 65535
     sources4:
       - 192.0.2.50/255.255.255.255
-    vlan_ranges: [{from: 0, to: 4095}]

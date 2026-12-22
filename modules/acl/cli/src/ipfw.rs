@@ -6,7 +6,7 @@ use core::{
 };
 
 use commonpb::pb::{IPv4Network, IPv6Network};
-use filterpb::pb::{FragmentKind, PortRange, ProtoRange, VlanRange};
+use filterpb::pb::{FragmentKind, PortRange, ProtoRange};
 use netip::{IpNetwork, fmt::Compact};
 use ync::output::{Paint, Painted};
 
@@ -72,8 +72,7 @@ impl<'a> RuleLine<'a> {
             && fragment != FragmentKind::Frag
             && protocols_with_ports(&rule.proto_ranges)
             && (rule.src_port_ranges.is_empty() || rule.dst_port_ranges.is_empty());
-        let dead = rule.vlan_ranges.iter().all(|r| r.from > r.to)
-            || kind == RuleKind::Unspecified
+        let dead = kind == RuleKind::Unspecified
             || (!layer2 && !(has4 || has6))
             || (kind == RuleKind::L4 && !protocols_matchable(&rule.proto_ranges, fragment, portless));
 
@@ -171,7 +170,6 @@ impl Display for RuleLine<'_> {
         if self.layer2 {
             out.token(Tone::Keyword, "layer2")?;
             self.write_devices(&mut out)?;
-            write_vlans(&mut out, &rule.vlan_ranges)?;
             return self.write_options(&mut out);
         }
 
@@ -213,7 +211,6 @@ impl Display for RuleLine<'_> {
         dst.write(&mut out)?;
         write_ports(&mut out, &rule.dst_port_ranges, ports, self.portless)?;
         self.write_devices(&mut out)?;
-        write_vlans(&mut out, &rule.vlan_ranges)?;
         match self.fragment {
             FragmentKind::Frag => out.token(Tone::Plain, "frag")?,
             FragmentKind::None => {
@@ -329,21 +326,6 @@ fn write_ports(out: &mut Tokens, ranges: &[PortRange], tone: Tone, portless: boo
 
     let list = out.list(ranges.iter().map(|r| Range(r.from, r.to)), tone);
     out.token(tone, list)
-}
-
-/// Writes VLAN ranges, nothing when they cover every VLAN.
-fn write_vlans(out: &mut Tokens, ranges: &[VlanRange]) -> Result<(), fmt::Error> {
-    if ranges.is_empty() {
-        out.token(Tone::Keyword, "vlan")?;
-        return out.token(Tone::Keyword, "none");
-    }
-    if ranges.iter().any(|r| r.from == 0 && r.to >= 4095) {
-        return Ok(());
-    }
-
-    out.token(Tone::Keyword, "vlan")?;
-    let list = out.list(ranges.iter().map(|r| Range(r.from, r.to)), Tone::Plain);
-    out.token(Tone::Plain, list)
 }
 
 /// Items written comma-separated.

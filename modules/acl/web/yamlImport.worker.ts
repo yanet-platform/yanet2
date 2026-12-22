@@ -31,7 +31,6 @@ interface YamlRule {
     src_port_ranges?: unknown;
     dst_port_ranges?: unknown;
     proto_ranges?: unknown;
-    vlan_ranges?: unknown;
     devices?: unknown;
     counter?: unknown;
     actions?: unknown;
@@ -95,7 +94,6 @@ const convertRow = (r: unknown): Rule => {
     const src_port_ranges = rangesFromObjects(row.src_port_ranges);
     const dst_port_ranges = rangesFromObjects(row.dst_port_ranges);
     const proto_ranges = rangesFromObjects(row.proto_ranges);
-    const vlan_ranges = rangesFromObjects(row.vlan_ranges);
 
     const devicesRaw = Array.isArray(row.devices) ? row.devices as unknown[] : [];
     const devices = devicesRaw
@@ -145,7 +143,6 @@ const convertRow = (r: unknown): Rule => {
         src_port_ranges,
         dst_port_ranges,
         proto_ranges,
-        vlan_ranges,
         devices,
         counter,
         actions,

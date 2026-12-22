@@ -245,6 +245,21 @@ func Test_UpdateModules_RefusesMissingFwstateMap(t *testing.T) {
 	require.ErrorIs(t, err, cpconfig.ErrMissingObject)
 }
 
+// Test_UpdateModules_RefusesSlicePastItsExtents verifies that the dataplane
+// refuses a configuration when any one of its tables and trees
+// is longer than its extents hold.
+func Test_UpdateModules_RefusesSlicePastItsExtents(t *testing.T) {
+	dataplane := newACLDataplane(t)
+	// Only IPv6 networks longer than 64 bits fill the table that joins the
+	// halves of an address.
+	host6 := []xnetip.BiContiguous{xnetip.MustParseBiContiguous("2001:db8:1::1/128")}
+	rules := append(mixedRules(), aclshm.ACLRule{Kind: aclshm.RuleKindL3, Actions: counted(aclshm.ActionAllow), Src6s: host6, Dst6s: host6})
+	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "")
+	require.NoError(t, err)
+
+	dataplane.RequireModuleSliceChecks(t, dataplane.owner, module, 32)
+}
+
 // benchmarkRules returns that many rules over distinct IPv4 and IPv6
 // networks, half of them restricting a destination port, ending with a
 // catch-all.
@@ -253,7 +268,6 @@ func benchmarkRules(count int) []aclshm.ACLRule {
 	for idx := range count - 1 {
 		rule := aclshm.ACLRule{
 			Kind:        aclshm.RuleKindL4,
-			VlanRanges:  filter.VlanRanges{{To: 4095}},
 			Actions:     allow,
 			Counter:     fmt.Sprintf("rule%d", idx%64),
 			Src4s:       []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4(fmt.Sprintf("10.%d.%d.0/24", idx/256%256, idx%256))},
@@ -274,9 +288,8 @@ func benchmarkRules(count int) []aclshm.ACLRule {
 		rules = append(rules, rule)
 	}
 	return append(rules, aclshm.ACLRule{
-		Kind:       aclshm.RuleKindL4,
-		VlanRanges: filter.VlanRanges{{To: 4095}},
-		Actions:    deny, Counter: "rest",
+		Kind:    aclshm.RuleKindL4,
+		Actions: deny, Counter: "rest",
 		Src4s: any4, Dst4s: any4, Src6s: any6, Dst6s: any6,
 		ProtoRanges: anyProtos, SrcPortRanges: anyPorts, DstPortRanges: anyPorts,
 	})
@@ -324,22 +337,18 @@ func Benchmark_UpdateModules(b *testing.B) {
 }
 
 // Test_NewConfig_ExplicitLayers verifies that empty sets cannot win a
-// first match and that every layer observes the VLAN of each packet.
+// first match across L2, L3 and L4 rules.
 func Test_NewConfig_ExplicitLayers(t *testing.T) {
 	dataplane := newACLDataplane(t)
-	all := filter.VlanRanges{{To: 4095}}
-	vlan := func(id uint16) filter.VlanRanges { return filter.VlanRanges{{From: id, To: id}} }
 	rules := []aclshm.ACLRule{
-		{Kind: aclshm.RuleKindL2, Counter: "empty vlan"},
-		{Kind: aclshm.RuleKindL3, Counter: "empty family", VlanRanges: all},
-		{Kind: aclshm.RuleKindL3, Counter: "crossed", VlanRanges: all, Src4s: any4, Dst6s: any6},
-		{Kind: aclshm.RuleKindL4, Counter: "empty protocol", VlanRanges: all, Src4s: any4, Dst4s: any4, SrcPortRanges: anyPorts, DstPortRanges: anyPorts},
-		{Kind: aclshm.RuleKindL4, Counter: "empty ports", VlanRanges: all, Src4s: any4, Dst4s: any4, ProtoRanges: protocol(protoUDP), DstPortRanges: anyPorts},
-		{Kind: aclshm.RuleKindL2, Counter: "link", VlanRanges: vlan(10)},
-		{Kind: aclshm.RuleKindL3, Counter: "network", VlanRanges: vlan(20), Src4s: any4, Dst4s: any4, Src6s: any6, Dst6s: any6},
-		{Kind: aclshm.RuleKindL4, Counter: "udp", VlanRanges: vlan(30), Src4s: any4, Dst4s: any4, ProtoRanges: protocol(protoUDP), SrcPortRanges: anyPorts, DstPortRanges: anyPorts},
-		{Kind: aclshm.RuleKindL4, Counter: "gre", VlanRanges: all, Src4s: any4, Dst4s: any4, ProtoRanges: append(protocol(protoUDP), protocol(47)...)},
-		{Kind: aclshm.RuleKindL2, Counter: "fallback", VlanRanges: all},
+		{Kind: aclshm.RuleKindL3, Counter: "empty family"},
+		{Kind: aclshm.RuleKindL3, Counter: "crossed", Src4s: any4, Dst6s: any6},
+		{Kind: aclshm.RuleKindL4, Counter: "empty protocol", Src4s: any4, Dst4s: any4, SrcPortRanges: anyPorts, DstPortRanges: anyPorts},
+		{Kind: aclshm.RuleKindL4, Counter: "empty ports", Src4s: any4, Dst4s: any4, ProtoRanges: protocol(protoUDP), DstPortRanges: anyPorts},
+		{Kind: aclshm.RuleKindL4, Counter: "udp", Src4s: any4, Dst4s: any4, ProtoRanges: protocol(protoUDP), SrcPortRanges: anyPorts, DstPortRanges: anyPorts},
+		{Kind: aclshm.RuleKindL4, Counter: "gre", Src4s: any4, Dst4s: any4, ProtoRanges: append(protocol(protoUDP), protocol(47)...)},
+		{Kind: aclshm.RuleKindL3, Counter: "network", Src6s: any6, Dst6s: any6},
+		{Kind: aclshm.RuleKindL2, Counter: "fallback"},
 	}
 	for idx := range rules {
 		rules[idx].Actions = counted(aclshm.ActionAllow)
@@ -352,18 +361,15 @@ func Test_NewConfig_ExplicitLayers(t *testing.T) {
 	udp6 := udpFrame(t, ipv6("2001:db8::1", "2001:db8::2", layers.IPProtocolUDP), 100, 200)
 	gre := payloadFrame(t, ipv4("10.1.1.1", "192.0.2.1", layers.IPProtocolGRE))
 	for _, tc := range []struct {
-		id      byte
 		frame   []byte
 		counter string
 	}{
-		{10, udp, "link"}, {20, udp, "network"}, {20, udp6, "network"}, {30, udp, "udp"}, {31, udp, "fallback"}, {31, gre, "gre"},
+		{udp, "udp"}, {udp6, "network"}, {gre, "gre"},
+		{tcpFrame(t, ipv4("10.1.1.1", "192.0.2.1", layers.IPProtocolTCP), 100, 200, true), "fallback"},
 	} {
-		t.Run(fmt.Sprintf("%s-%d", tc.counter, tc.id), func(t *testing.T) {
-			tagged := append([]byte{}, tc.frame[:12]...)
-			tagged = append(tagged, 0x81, 0, 0, tc.id)
-			tagged = append(tagged, tc.frame[12:]...)
+		t.Run(tc.counter, func(t *testing.T) {
 			before := dataplane.ruleCount(t, tc.counter)
-			_, err := dataplane.Round(0, 0, tagged)
+			_, err := dataplane.Round(0, 0, tc.frame)
 			require.NoError(t, err)
 			require.Equal(t, before+1, dataplane.ruleCount(t, tc.counter))
 		})

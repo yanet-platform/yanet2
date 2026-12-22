@@ -558,32 +558,32 @@ func TestUpdateConfigCounter(t *testing.T) {
 		{
 			name: "single rule with counter",
 			rules: []*aclpb.Rule{
-				{Kind: aclpb.RuleKind_RULE_KIND_L2, VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Counter: "counterA"},
+				{Kind: aclpb.RuleKind_RULE_KIND_L2, Counter: "counterA"},
 			},
 			wantCnts: []string{"counterA"},
 		},
 		{
 			name: "multiple rules preserve order and values",
 			rules: []*aclpb.Rule{
-				{Kind: aclpb.RuleKind_RULE_KIND_L2, VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Counter: "first"},
-				{Kind: aclpb.RuleKind_RULE_KIND_L2, VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Counter: "second"},
-				{Kind: aclpb.RuleKind_RULE_KIND_L2, VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Counter: "third"},
+				{Kind: aclpb.RuleKind_RULE_KIND_L2, Counter: "first"},
+				{Kind: aclpb.RuleKind_RULE_KIND_L2, Counter: "second"},
+				{Kind: aclpb.RuleKind_RULE_KIND_L2, Counter: "third"},
 			},
 			wantCnts: []string{"first", "second", "third"},
 		},
 		{
 			name: "empty counter is preserved as empty",
 			rules: []*aclpb.Rule{
-				{Kind: aclpb.RuleKind_RULE_KIND_L2, VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Counter: ""},
+				{Kind: aclpb.RuleKind_RULE_KIND_L2, Counter: ""},
 			},
 			wantCnts: []string{""},
 		},
 		{
 			name: "mixed empty and non-empty counters",
 			rules: []*aclpb.Rule{
-				{Kind: aclpb.RuleKind_RULE_KIND_L2, VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Counter: "named"},
-				{Kind: aclpb.RuleKind_RULE_KIND_L2, VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Counter: ""},
-				{Kind: aclpb.RuleKind_RULE_KIND_L2, VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Counter: "also-named"},
+				{Kind: aclpb.RuleKind_RULE_KIND_L2, Counter: "named"},
+				{Kind: aclpb.RuleKind_RULE_KIND_L2, Counter: ""},
+				{Kind: aclpb.RuleKind_RULE_KIND_L2, Counter: "also-named"},
 			},
 			wantCnts: []string{"named", "", "also-named"},
 		},
@@ -618,7 +618,7 @@ func TestUpdateConfig_Idempotency(t *testing.T) {
 
 	req := &aclpb.UpdateConfigRequest{
 		Name:  "acl0",
-		Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_DENY}}}},
+		Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_DENY}}}},
 	}
 
 	_, err := svc.UpdateConfig(t.Context(), req)
@@ -644,7 +644,7 @@ func TestUpdateConfig_Idempotency(t *testing.T) {
 func TestUpdateConfigClassifiesUpdateError(t *testing.T) {
 	request := &aclpb.UpdateConfigRequest{
 		Name:          "acl0",
-		Rules:         []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_CHECK_STATE}}}},
+		Rules:         []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_CHECK_STATE}}}},
 		FwtableNameV4: "missing-map",
 		FwtableNameV6: "missing-map6",
 	}
@@ -683,7 +683,7 @@ func TestUpdateConfig_ErrorPropagation(t *testing.T) {
 	svc := newTestService(b)
 
 	// Pre-populate a config so we can verify it is unchanged after the error.
-	initialRules := []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}}}
+	initialRules := []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}}}
 	_, err := svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{
 		Name:  "acl0",
 		Rules: initialRules,
@@ -699,7 +699,7 @@ func TestUpdateConfig_ErrorPropagation(t *testing.T) {
 
 	_, err = svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{
 		Name:  "acl0",
-		Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_DENY}}}},
+		Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_DENY}}}},
 	})
 	require.Error(t, err)
 	s, ok := status.FromError(err)
@@ -742,7 +742,7 @@ func Test_ACLService_UpdateConfig_ReportsRefusalStatuses(t *testing.T) {
 	pass := []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}
 	counted := make([]*aclpb.Rule, 65536)
 	for idx := range counted {
-		counted[idx] = &aclpb.Rule{Kind: aclpb.RuleKind_RULE_KIND_L2, VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Actions: pass, Counter: fmt.Sprintf("counter-%d", idx)}
+		counted[idx] = &aclpb.Rule{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: pass, Counter: fmt.Sprintf("counter-%d", idx)}
 	}
 
 	cases := []struct {
@@ -757,8 +757,8 @@ func Test_ACLService_UpdateConfig_ReportsRefusalStatuses(t *testing.T) {
 			request: &aclpb.UpdateConfigRequest{
 				Name: "acl0",
 				Rules: []*aclpb.Rule{{
-					Kind:       aclpb.RuleKind_RULE_KIND_L2,
-					VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Actions: []*aclpb.Action{
+					Kind: aclpb.RuleKind_RULE_KIND_L2,
+					Actions: []*aclpb.Action{
 						{Kind: aclpb.ActionKind_ACTION_KIND_COUNT}, {Kind: aclpb.ActionKind_ACTION_KIND_COUNT},
 						{Kind: aclpb.ActionKind_ACTION_KIND_COUNT}, {Kind: aclpb.ActionKind_ACTION_KIND_COUNT},
 						{Kind: aclpb.ActionKind_ACTION_KIND_COUNT}, {Kind: aclpb.ActionKind_ACTION_KIND_COUNT},
@@ -773,7 +773,7 @@ func Test_ACLService_UpdateConfig_ReportsRefusalStatuses(t *testing.T) {
 			agentMemory: 16 * datasize.MB,
 			request: &aclpb.UpdateConfigRequest{
 				Name:  "acl0",
-				Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Actions: pass, Counter: strings.Repeat("c", 128)}},
+				Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: pass, Counter: strings.Repeat("c", 128)}},
 			},
 			code: codes.InvalidArgument,
 		},
@@ -782,7 +782,7 @@ func Test_ACLService_UpdateConfig_ReportsRefusalStatuses(t *testing.T) {
 			agentMemory: 16 * datasize.MB,
 			request: &aclpb.UpdateConfigRequest{
 				Name:  "acl0",
-				Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Actions: pass, Devices: []*filterpb.Device{{Name: strings.Repeat("d", 80)}}}},
+				Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: pass, Devices: []*filterpb.Device{{Name: strings.Repeat("d", 80)}}}},
 			},
 			code: codes.InvalidArgument,
 		},
@@ -797,7 +797,7 @@ func Test_ACLService_UpdateConfig_ReportsRefusalStatuses(t *testing.T) {
 			agentMemory: 16 * datasize.MB,
 			request: &aclpb.UpdateConfigRequest{
 				Name:          "acl0",
-				Rules:         []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_CHECK_STATE}}}},
+				Rules:         []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_CHECK_STATE}}}},
 				FwtableNameV4: "no-such-map",
 			},
 			code: codes.FailedPrecondition,
@@ -926,7 +926,7 @@ func TestConvertRules_RejectsUnknownActionKind(t *testing.T) {
 	svc := newTestService(newFakeBackend())
 	_, err := svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{
 		Name:  "acl0",
-		Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind(999)}}}},
+		Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind(999)}}}},
 	})
 	require.Error(t, err)
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
@@ -960,7 +960,6 @@ func TestUpdateConfig_TypedNetworkLists(t *testing.T) {
 		Name: "acl0",
 		Rules: []*aclpb.Rule{{
 			Kind:          aclpb.RuleKind_RULE_KIND_L4,
-			VlanRanges:    []*filterpb.VlanRange{{To: 4095}},
 			Actions:       []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}},
 			Sources4:      []*commonpb.IPv4Network{source4},
 			Sources6:      []*commonpb.IPv6Network{source6},
@@ -991,19 +990,17 @@ func TestUpdateConfig_RejectsTypedOutOfClassMasks(t *testing.T) {
 		{
 			name: "non-contiguous IPv4",
 			rule: &aclpb.Rule{
-				Kind:       aclpb.RuleKind_RULE_KIND_L4,
-				VlanRanges: []*filterpb.VlanRange{{To: 4095}},
-				Actions:    []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}},
-				Sources4:   []*commonpb.IPv4Network{mustV4Network("192.0.2.0/255.0.255.0")},
+				Kind:     aclpb.RuleKind_RULE_KIND_L4,
+				Actions:  []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}},
+				Sources4: []*commonpb.IPv4Network{mustV4Network("192.0.2.0/255.0.255.0")},
 			},
 		},
 		{
 			name: "IPv6 hole inside a half",
 			rule: &aclpb.Rule{
-				Kind:       aclpb.RuleKind_RULE_KIND_L4,
-				VlanRanges: []*filterpb.VlanRange{{To: 4095}},
-				Actions:    []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}},
-				Sources6:   []*commonpb.IPv6Network{mustV6Network("2001:db8::/ffff:0:ffff::")},
+				Kind:     aclpb.RuleKind_RULE_KIND_L4,
+				Actions:  []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}},
+				Sources6: []*commonpb.IPv6Network{mustV6Network("2001:db8::/ffff:0:ffff::")},
 			},
 		},
 	}
@@ -1045,7 +1042,7 @@ func TestDeleteConfig_LiveNameTombstones(t *testing.T) {
 	name := "acl0"
 	_, err := svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{
 		Name:  name,
-		Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}}},
+		Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}}},
 	})
 	require.NoError(t, err)
 
@@ -1085,7 +1082,7 @@ func TestDeleteConfig_Refused(t *testing.T) {
 
 			_, err := svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{
 				Name:  "acl0",
-				Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}}},
+				Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}}},
 			})
 			require.NoError(t, err)
 
@@ -1110,7 +1107,7 @@ func TestDeleteConfig_WaitsBehindInFlightCreate(t *testing.T) {
 	svc := newTestService(backend)
 
 	name := "new-config"
-	rules := []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}}}
+	rules := []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}}}
 
 	entered, release := backend.blockCompile(name)
 	t.Cleanup(release)
@@ -1174,7 +1171,7 @@ func TestUpdateConfig_ResurrectsThroughTombstone(t *testing.T) {
 	svc := newTestService(backend)
 
 	name := "acl0"
-	firstRules := []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}}}
+	firstRules := []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}}}
 	_, err := svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{Name: name, Rules: firstRules})
 	require.NoError(t, err)
 
@@ -1184,7 +1181,7 @@ func TestUpdateConfig_ResurrectsThroughTombstone(t *testing.T) {
 	_, err = svc.ShowConfig(t.Context(), &aclpb.ShowConfigRequest{Name: name})
 	require.Equal(t, codes.NotFound, status.Code(err), "a deleted name must read back as not found")
 
-	newRules := []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_DENY}}}}
+	newRules := []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_DENY}}}}
 	_, err = svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{Name: name, Rules: newRules})
 	require.NoError(t, err)
 
@@ -1219,7 +1216,7 @@ func TestUpdateConfig_ConcurrentRace(t *testing.T) {
 			name := "acl0"
 			_, _ = svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{
 				Name:  name,
-				Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_DENY}}}},
+				Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_DENY}}}},
 			})
 			_, _ = svc.ShowConfig(t.Context(), &aclpb.ShowConfigRequest{Name: name})
 			_, _ = svc.ListConfigs(t.Context(), &aclpb.ListConfigsRequest{})
@@ -1240,7 +1237,7 @@ func TestMetrics_DoesNotWaitForUpdateConfig(t *testing.T) {
 
 	_, err := svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{
 		Name:  "acl0",
-		Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}}},
+		Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}}},
 	})
 	require.NoError(t, err)
 
@@ -1264,8 +1261,7 @@ func TestMetrics_DoesNotWaitForUpdateConfig(t *testing.T) {
 		_, updateErr := svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{
 			Name: "acl0",
 			Rules: []*aclpb.Rule{{
-				Kind:       aclpb.RuleKind_RULE_KIND_L2,
-				VlanRanges: []*filterpb.VlanRange{{To: 4095}},
+				Kind: aclpb.RuleKind_RULE_KIND_L2,
 				Actions: []*aclpb.Action{{
 					Kind: aclpb.ActionKind_ACTION_KIND_DENY,
 				}},
@@ -1314,7 +1310,7 @@ func TestMetricsSnapshotTracksConfigLifecycle(t *testing.T) {
 
 	_, err := svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{
 		Name:  "acl0",
-		Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_DENY}}}},
+		Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_DENY}}}},
 	})
 	require.NoError(t, err)
 
@@ -1394,7 +1390,7 @@ func TestMetricsSnapshotOrderingSurvivesConcurrentBarrage(t *testing.T) {
 	svc := newTestService(backend)
 
 	names := []string{"a", "b", "c", "d"}
-	rules := []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}}}
+	rules := []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}}}
 
 	var wg errgroup.Group
 	for round := range 60 {
@@ -1442,7 +1438,7 @@ func TestUpdateConfig_CompilesInParallel(t *testing.T) {
 	backend := newCompileBlockingBackend()
 	svc := newTestService(backend)
 
-	rules := []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}}}
+	rules := []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}}}
 
 	enteredA, releaseA := backend.blockCompile("a")
 	enteredB, releaseB := backend.blockCompile("b")
@@ -1490,11 +1486,11 @@ func TestShowAndListConfigs_DoNotWaitForCompile(t *testing.T) {
 	backend := newCompileBlockingBackend()
 	svc := newTestService(backend)
 
-	initialRules := []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}}}
+	initialRules := []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}}}
 	_, err := svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{Name: "a", Rules: initialRules})
 	require.NoError(t, err)
 
-	newRules := []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_DENY}}}}
+	newRules := []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_DENY}}}}
 	entered, release := backend.blockCompile("a")
 	t.Cleanup(release)
 
@@ -1559,8 +1555,8 @@ func TestUpdateConfig_SameNameSerializes(t *testing.T) {
 	backend := newCompileBlockingBackend()
 	svc := newTestService(backend)
 
-	rulesA := []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}}}
-	rulesB := []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_DENY}}}}
+	rulesA := []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}}}
+	rulesB := []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_DENY}}}}
 
 	enteredFirst, releaseFirst := backend.blockCompile("a")
 
@@ -1627,7 +1623,7 @@ func TestUpdateAndDeleteConfig_NoDoubleFree(t *testing.T) {
 	name := "a"
 	_, err := svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{
 		Name:  name,
-		Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}}},
+		Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}}},
 	})
 	require.NoError(t, err)
 
@@ -1637,7 +1633,7 @@ func TestUpdateAndDeleteConfig_NoDoubleFree(t *testing.T) {
 			if idx%2 == 0 {
 				_, _ = svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{
 					Name:  name,
-					Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_DENY}}}},
+					Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_DENY}}}},
 				})
 			} else {
 				_, _ = svc.DeleteConfig(t.Context(), &aclpb.DeleteConfigRequest{Name: name})
@@ -1711,7 +1707,7 @@ func Test_ACLService_TransportRoundTrip(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			rule := &aclpb.Rule{Kind: aclpb.RuleKind_RULE_KIND_L4, VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Sources4: network4, Destinations4: network4, Counter: "before", Transports: tc.transports}
+			rule := &aclpb.Rule{Kind: aclpb.RuleKind_RULE_KIND_L4, Sources4: network4, Destinations4: network4, Counter: "before", Transports: tc.transports}
 			start := len(backend.CreatedHandles())
 			update(t, rule)
 			shown := readRules(t)
@@ -1728,8 +1724,8 @@ func Test_ACLService_TransportRoundTrip(t *testing.T) {
 			require.Len(t, after, 1)
 			require.Empty(t, before[0].ProtoRanges)
 			require.True(t, proto.Equal(
-				&aclpb.Rule{Kind: aclpb.RuleKind_RULE_KIND_L4, VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Transports: tc.transports},
-				&aclpb.Rule{Kind: aclpb.RuleKind_RULE_KIND_L4, VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Transports: before[0].Transports},
+				&aclpb.Rule{Kind: aclpb.RuleKind_RULE_KIND_L4, Transports: tc.transports},
+				&aclpb.Rule{Kind: aclpb.RuleKind_RULE_KIND_L4, Transports: before[0].Transports},
 			))
 			require.Empty(t, after[0].Transports)
 			savedRanges := after[0].ProtoRanges
@@ -1747,7 +1743,7 @@ func Test_ACLService_TransportRoundTrip(t *testing.T) {
 	}
 
 	t.Run("equivalent updates keep the published configuration", func(t *testing.T) {
-		rule := &aclpb.Rule{Kind: aclpb.RuleKind_RULE_KIND_L4, VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Sources4: network4, Destinations4: network4, Transports: []*aclpb.Transport{ack, rst}}
+		rule := &aclpb.Rule{Kind: aclpb.RuleKind_RULE_KIND_L4, Sources4: network4, Destinations4: network4, Transports: []*aclpb.Transport{ack, rst}}
 		update(t, rule)
 		published := backend.PublishCalls()
 
@@ -1761,8 +1757,8 @@ func Test_ACLService_TransportRoundTrip(t *testing.T) {
 
 	t.Run("mixed formats preserve previous config", func(t *testing.T) {
 		legacy := &aclpb.UpdateConfigRequest{Name: name, Rules: []*aclpb.Rule{
-			{Kind: aclpb.RuleKind_RULE_KIND_L4, VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Sources4: network4, Destinations4: network4},
-			{Kind: aclpb.RuleKind_RULE_KIND_L4, VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Sources4: network4, Destinations4: network4, ProtoRanges: []*filterpb.ProtoRange{{From: 4353, To: 4354}}},
+			{Kind: aclpb.RuleKind_RULE_KIND_L4, Sources4: network4, Destinations4: network4},
+			{Kind: aclpb.RuleKind_RULE_KIND_L4, Sources4: network4, Destinations4: network4, ProtoRanges: []*filterpb.ProtoRange{{From: 4353, To: 4354}}},
 		}}
 		update(t, legacy.Rules...)
 		mixed := proto.CloneOf(legacy)

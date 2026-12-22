@@ -27,7 +27,6 @@ export interface RuleDraft {
     srcPortRaw: string;
     dstPortRaw: string;
     protoRaw: string;
-    vlanRaw: string;
     deviceNames: string[];
     counter: string;
     actions: ActionKind[];
@@ -41,7 +40,6 @@ export const emptyDraft = (): RuleDraft => ({
     srcPortRaw: '0-65535',
     dstPortRaw: '0-65535',
     protoRaw: '0-65535',
-    vlanRaw: '0-4095',
     deviceNames: [],
     counter: '',
     actions: [],

@@ -54,19 +54,27 @@ work. Hooks cannot take the control-plane configuration lock because the
 publisher holds it while waiting. An unlinked object has no context, so
 in-place deletion needs no extra dataplane handshake.
 
-The first context mounts the item's multi-extent slices before the item
-commit hook runs. Every worker resolves views from that same reservation.
-The last context runs the item release hook before unmapping the reservation.
-If the commit hook refuses, the dataplane unmaps the new reservation directly.
-An item with no execution contexts holds no mapping.
+The first context mounts the item before the item commit hook runs. The mount
+maps the item's multi-extent slices into one reservation and writes each
+slice's address into its descriptor. The address of a slice of one block is
+that of the block, which takes no mapping. Every worker of every generation
+that shares the item reads the address from the descriptor. The last context
+runs the item release hook, then the dataplane clears the addresses and unmaps
+the reservation. If the commit hook refuses, the dataplane does the same
+directly. An item with no execution contexts has no addresses and holds no
+mapping.
 
-An item keeps the list of its multi-extent slices. The control plane builds
+An address is of the dataplane process, so the control plane never follows it.
+The item commit hook checks that a slice holds the elements that its readers
+index. An execution context then reads the address without another check.
+
+An item keeps the list of its non-empty slices. The control plane builds
 a slice from a build context, a Go value that pairs a memory context of the
 item with that list. A slice's back link takes it off the list, so freeing it
 names only the memory context.
 
-This changes the plugin ABI from 75 to 76 and the shared-memory ready
-layout from `0x001b` to `0x001c`. Rebuild plugins and both planes, stop
+This changes the plugin ABI from 76 to 77 and the shared-memory ready
+layout from `0x001c` to `0x001d`. Rebuild plugins and both planes, stop
 old processes and recreate shared memory before restarting them together.
 
 **One RPC can publish several generations.** For example, `UpdateFIB` may

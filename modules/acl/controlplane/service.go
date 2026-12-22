@@ -302,12 +302,7 @@ func convertRules(reqRules []*aclpb.Rule) ([]aclshm.ACLRule, error) {
 		if err != nil {
 			return nil, err
 		}
-		vlans, err := filterpbconv.ToVlanRanges(reqRule.VlanRanges)
-		if err != nil {
-			return nil, err
-		}
 		rule := aclshm.ACLRule{
-			VlanRanges:    vlans,
 			Actions:       actions,
 			Counter:       reqRule.GetCounter(),
 			Devices:       devices,

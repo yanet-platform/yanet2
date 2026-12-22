@@ -28,10 +28,10 @@ struct cp_entity {
 	// Memory context for the entity's own allocations.
 	struct memory_context memory_context;
 
-	// Multi-extent slices of this entity.
+	// Non-empty slices of this entity.
 	struct shm_vmap_list vmaps;
-	// Process-local reservation shared by every active context of this
-	// item.
+	// Process-local reservation of the multi-extent slices, shared by
+	// every active context of this item. Null when no slice needs one.
 	struct dp_vmap_entity *abs_vmap;
 	// Owned by the instance assigner. Each acquired execution context
 	// holds one reference until rollback, retirement or shutdown.

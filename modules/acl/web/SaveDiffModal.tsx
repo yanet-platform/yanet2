@@ -25,7 +25,6 @@ export const rulesToYamlObjects = (rules: Rule[]): Array<Record<string, unknown>
         const src_port_ranges = (r.src_port_ranges ?? []).map(fmtRange);
         const dst_port_ranges = (r.dst_port_ranges ?? []).map(fmtRange);
         const proto_ranges = (r.proto_ranges ?? []).map(fmtRange);
-        const vlan_ranges = (r.vlan_ranges ?? []).map(fmtRange);
         const devices = (r.devices ?? []).map(d => ({ name: d.name ?? '' })).filter(d => d.name !== '');
         const actions = (r.actions ?? []).map(a => ({
             kind: ACTION_KIND_YAML_NAMES[a.kind ?? ActionKind.ACTION_KIND_PASS] ?? 'ACTION_KIND_PASS',
@@ -47,7 +46,6 @@ export const rulesToYamlObjects = (rules: Rule[]): Array<Record<string, unknown>
         if (src_port_ranges.length > 0) entry['src_port_ranges'] = src_port_ranges;
         if (dst_port_ranges.length > 0) entry['dst_port_ranges'] = dst_port_ranges;
         if (proto_ranges.length > 0) entry['proto_ranges'] = proto_ranges;
-        if (vlan_ranges.length > 0) entry['vlan_ranges'] = vlan_ranges;
         if (devices.length > 0) entry['devices'] = devices;
         if (r.counter) entry['counter'] = r.counter;
         entry['actions'] = actions;

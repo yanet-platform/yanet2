@@ -109,13 +109,6 @@
         border-color: var(--yn-line-2);
     }
 
-    // VLAN chips — subtle amber.
-    &--vlan {
-        background: color-mix(in srgb, var(--g-color-base-warning-light) 50%, transparent);
-        color: var(--g-color-text-warning);
-        border-color: color-mix(in srgb, var(--g-color-base-warning-medium) 40%, transparent);
-    }
-
     // Device chips — muted mono style.
     &--device {
         background: var(--yn-bg-2);

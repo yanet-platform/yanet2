@@ -34,8 +34,7 @@ type ACLRule struct {
 	// Counter is the counter name for traffic accounting.
 	Counter string
 	// Devices is the device match set.
-	Devices    filter.Devices
-	VlanRanges filter.VlanRanges
+	Devices filter.Devices
 	// Src4s is the contiguous IPv4 source match set.
 	Src4s []xnetip.Contiguous[xnetip.Network4]
 	// Dst4s is the contiguous IPv4 destination match set.

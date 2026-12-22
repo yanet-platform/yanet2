@@ -64,17 +64,15 @@ func newStateDataplane(t *testing.T) *stateDataplane {
 	anyPorts := filter.PortRanges{{From: 0, To: 65535}}
 	acl, err := aclshm.NewConfig(owner, "acl0", []aclshm.ACLRule{
 		{
-			Kind:       aclshm.RuleKindL4,
-			VlanRanges: filter.VlanRanges{{To: 4095}},
-			Actions:    []aclshm.ACLAction{{Kind: aclshm.ActionCreateState}, {Kind: aclshm.ActionAllow}},
-			Src4s:      host("10.0.0.1"), Dst4s: host("10.0.0.2"), ProtoRanges: udp,
+			Kind:    aclshm.RuleKindL4,
+			Actions: []aclshm.ACLAction{{Kind: aclshm.ActionCreateState}, {Kind: aclshm.ActionAllow}},
+			Src4s:   host("10.0.0.1"), Dst4s: host("10.0.0.2"), ProtoRanges: udp,
 			SrcPortRanges: anyPorts, DstPortRanges: anyPorts,
 		},
 		{
-			Kind:       aclshm.RuleKindL4,
-			VlanRanges: filter.VlanRanges{{To: 4095}},
-			Actions:    []aclshm.ACLAction{{Kind: aclshm.ActionCheckState}, {Kind: aclshm.ActionDeny}},
-			Src4s:      host("10.0.0.2"), Dst4s: host("10.0.0.1"), ProtoRanges: udp,
+			Kind:    aclshm.RuleKindL4,
+			Actions: []aclshm.ACLAction{{Kind: aclshm.ActionCheckState}, {Kind: aclshm.ActionDeny}},
+			Src4s:   host("10.0.0.2"), Dst4s: host("10.0.0.1"), ProtoRanges: udp,
 			SrcPortRanges: anyPorts, DstPortRanges: anyPorts,
 		},
 	}, "fw4", "")

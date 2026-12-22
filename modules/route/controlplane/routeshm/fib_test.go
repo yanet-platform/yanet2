@@ -451,7 +451,7 @@ func pageExtents(tree *layout.Lpm) []shm.VMapExtent {
 }
 
 // viewPages returns how many tree pages the extents of a tree hold, the
-// view its resolve bounds the tree's page count by.
+// view the table's commit bounds the tree's page count by.
 func viewPages(tree *layout.Lpm) uint64 {
 	var bytes uint64
 	extents := pageExtents(tree)

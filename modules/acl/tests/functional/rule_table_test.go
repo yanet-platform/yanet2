@@ -46,7 +46,6 @@ func wideRule(idx int) aclshm.ACLRule {
 		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionCount}, {Kind: aclshm.ActionAllow}},
 		Counter:       wideCounter(idx),
 		Devices:       filter.Devices{{Name: "port0"}},
-		VlanRanges:    filter.VlanRanges{{To: 4095}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4(wideSource(idx) + "/255.255.255.0")},
 		Dst4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Src6s:         []xnetip.BiContiguous{},

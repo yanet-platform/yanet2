@@ -518,8 +518,8 @@ where
     /// without reading the values it lends.
     ///
     /// Refuses the generation when the record does, as a record of a run of
-    /// values does when its descriptor's blocks do not hold them or the
-    /// dataplane does not map them.
+    /// values does when its descriptor's blocks do not hold them or
+    /// they have no address.
     ///
     /// ```
     /// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, PerWorker, Refusal, Verdict, WorkerSlot};

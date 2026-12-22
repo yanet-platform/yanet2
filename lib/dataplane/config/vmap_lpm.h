@@ -1,13 +1,18 @@
 #pragma once
 
 /*
- * Resolution of prefix trees, value tables, rule tables and network
- * classifiers for the commit handlers of their owning modules and objects.
+ * Readers of prefix trees, value tables, rule tables and network classifiers
+ * for the modules and objects that own them.
  *
  * A tree's pages and a table's cells lie in a virtual slice of the entity
- * that owns it, which the dataplane maps before it commits a generation. A
- * handler resolves each tree and table once per worker and generation into
- * its prepared buffer, and every lookup reads from the base it keeps.
+ * that owns it. The mount of the entity gives the slice one address, the same
+ * for every worker and every generation that holds the entity. The commit
+ * handler of the owner checks each tree and table once. A handler then reads
+ * the address from the slice, so the readers here cannot fail.
+ *
+ * An owner may instead keep a copy per execution context, to read all its
+ * addresses from one cache line. The resolves here check and store in one
+ * call for it.
  */
 
 #include "common/lpm.h"
@@ -17,77 +22,138 @@
 #include "lib/classify/classifiers/net4.h"
 #include "lib/classify/classifiers/net6.h"
 #include "lib/classify/rule_table.h"
-#include "lib/controlplane/agent/agent.h"
-#include "lib/controlplane/config/cp_entity.h"
 #include "lib/dataplane/config/vmap.h"
 
 #include <errno.h>
 
 /*
- * Resolves the first page of a tree its entity owns: the root of its first
- * tree and the base every lookup counts child pages from, a further root's
- * included.
+ * Returns the first page of a tree: the root of its first tree and the base
+ * every lookup counts child pages from, a further root's included.
  *
- * A zeroed tree resolves to no base, which a reader must not walk. Returns
- * zero, or the negative errno that refuses the generation: the resolve's,
- * or -EINVAL with no base when the tree's pages overrun the view.
+ * A zeroed tree has no root, which a reader must not walk.
  */
-static inline int
-lpm_resolve(
-	const struct cp_entity *entity,
-	const struct lpm *lpm,
-	const struct lpm_page **base
-) {
-	void *view = NULL;
-	uint64_t bytes = 0;
-	int rc = dp_vmap_resolve(entity, &lpm->pages, &view, &bytes);
-	if (rc == 0 && lpm->pages.elem_len > bytes / sizeof(struct lpm_page)) {
-		rc = -EINVAL;
-		view = NULL;
-	}
-	*base = (const struct lpm_page *)view;
-	return rc;
+static inline const struct lpm_page *
+lpm_root(const struct lpm *lpm) {
+	return (const struct lpm_page *)lpm->pages.abs_view;
 }
 
 /*
- * Resolves the cells of a table its entity owns, row_count rows of h_dim
- * cells in one virtual slice, into the base of its cells and the length of
- * its rows.
+ * Returns the rows of a value table.
  *
- * A zeroed slice resolves to no base. Returns zero, or the negative errno
- * that refuses the generation: the resolve's, or -EINVAL with no base when
- * the slice's cells are not the rows' or overrun the view.
+ * A zeroed table has no base, which a reader must not read.
  */
-static inline int
-table_rows_resolve(
-	const struct cp_entity *entity,
-	const struct shm_vmap_desc *cells,
-	uint32_t row_count,
-	uint32_t h_dim,
-	struct value_rows *rows
-) {
-	void *base = NULL;
-	uint64_t bytes = 0;
-	int rc = dp_vmap_resolve(entity, cells, &base, &bytes);
-	const uint64_t count = (uint64_t)row_count * h_dim;
-	if (rc == 0 &&
-	    (cells->elem_len != count || count > bytes / sizeof(uint32_t))) {
-		rc = -EINVAL;
-		base = NULL;
-	}
-	rows->base = (const uint32_t *)base;
-	rows->h_dim = h_dim;
-	return rc;
+static inline struct value_rows
+value_table_rows(const struct value_table *table) {
+	return (struct value_rows){
+		.base = (const uint32_t *)table->values.abs_view,
+		.h_dim = table->h_dim,
+	};
 }
 
 /*
- * Resolves the rows of a value table its entity owns into the base of its
- * cells and the length of its rows.
+ * Returns the class map and the rows of a rule table, a row for each compact
+ * class.
  *
- * A zeroed table resolves to no base, which a reader must not read. Returns
- * zero, or the negative errno that refuses the generation: the resolve's,
- * or -EINVAL with no base when the table's cells are not its dimensions'
- * or overrun the view.
+ * A zeroed table has no classes and no base, which a reader must not read.
+ */
+static inline struct rule_rows
+rule_table_rows(const struct rule_table *table) {
+	return (struct rule_rows){
+		.classes = ADDR_OF(&table->class_map.values),
+		.rows =
+			{
+				.base = (const uint32_t *)table->rows.abs_view,
+				.h_dim = table->h_dim,
+			},
+	};
+}
+
+// Returns the root of an IPv4 classifier.
+static inline struct classify_net4_root
+classify_net4_root_of(const struct classify_attr_net4 *attr) {
+	return (struct classify_net4_root){.lpm = lpm_root(&attr->lpm)};
+}
+
+// Returns the root of each half of an IPv6 classifier and the rows of its
+// join table.
+static inline struct classify_net6_roots
+classify_net6_roots_of(const struct classify_attr_net6 *attr) {
+	return (struct classify_net6_roots){
+		.hi = lpm_root(&attr->hi),
+		.lo = lpm_root(&attr->lo),
+		.comb = value_table_rows(&attr->comb),
+	};
+}
+
+/*
+ * Checks the pages of a tree. A zeroed tree passes.
+ *
+ * Returns zero, or -EINVAL to refuse the generation when the pages have no
+ * address or overrun the slice's extents.
+ */
+static inline int
+lpm_check(const struct lpm *lpm) {
+	return dp_vmap_check(&lpm->pages, sizeof(struct lpm_page));
+}
+
+/*
+ * Checks the cells of a table of row_count rows of h_dim cells. A zeroed
+ * table passes.
+ *
+ * Returns zero, or -EINVAL to refuse the generation when the cells are not
+ * the rows', have no address or overrun the slice's extents.
+ */
+static inline int
+table_cells_check(
+	const struct shm_vmap_desc *cells, uint32_t row_count, uint32_t h_dim
+) {
+	if (cells->elem_len != (uint64_t)row_count * h_dim) {
+		return -EINVAL;
+	}
+	return dp_vmap_check(cells, sizeof(uint32_t));
+}
+
+// Checks the cells of a value table, as of any table.
+static inline int
+value_table_check(const struct value_table *table) {
+	return table_cells_check(&table->values, table->v_dim, table->h_dim);
+}
+
+// Checks the cells of a rule table, as of any table.
+static inline int
+rule_table_check(const struct rule_table *table) {
+	return table_cells_check(
+		&table->rows, table->class_count, table->h_dim
+	);
+}
+
+// Checks the tree of an IPv4 classifier.
+static inline int
+classify_net4_check(const struct classify_attr_net4 *attr) {
+	return lpm_check(&attr->lpm);
+}
+
+// Checks the tree of each half of an IPv6 classifier and its join table.
+static inline int
+classify_net6_check(const struct classify_attr_net6 *attr) {
+	int rc = lpm_check(&attr->hi);
+	if (rc != 0) {
+		return rc;
+	}
+	rc = lpm_check(&attr->lo);
+	if (rc != 0) {
+		return rc;
+	}
+	return value_table_check(&attr->comb);
+}
+
+/*
+ * Checks a value table and stores its rows, for an owner that keeps them in
+ * the prepared buffer of each execution context.
+ *
+ * The entity is the table's owner, which holds it mounted. A zeroed table
+ * stores no base, which a reader must not read. Returns zero, or -EINVAL to
+ * refuse the generation, with no base, as value_table_check does.
  */
 static inline int
 value_rows_resolve(
@@ -95,63 +161,38 @@ value_rows_resolve(
 	const struct value_table *table,
 	struct value_rows *rows
 ) {
-	return table_rows_resolve(
-		entity, &table->values, table->v_dim, table->h_dim, rows
-	);
+	(void)entity;
+	int rc = value_table_check(table);
+	*rows = rc == 0 ? value_table_rows(table) : (struct value_rows){0};
+	return rc;
 }
 
-/*
- * Resolves a rule table its entity owns into its class map and the base
- * and the length of its rows, a row for each compact class.
- *
- * A zeroed table resolves to no classes and no base, which a reader must
- * not read. Returns zero, or the negative errno that refuses the
- * generation: the resolve's, or -EINVAL with no base when the table's
- * cells are not its rows' or overrun the view.
- */
-static inline int
-rule_rows_resolve(
-	const struct cp_entity *entity,
-	const struct rule_table *table,
-	struct rule_rows *rows
-) {
-	rows->classes = ADDR_OF(&table->class_map.values);
-	return table_rows_resolve(
-		entity,
-		&table->rows,
-		table->class_count,
-		table->h_dim,
-		&rows->rows
-	);
-}
-
-// Resolves the root of an IPv4 classifier its entity owns, as the tree's.
+// Checks an IPv4 classifier and stores its root, as value_rows_resolve does
+// the rows of a table.
 static inline int
 classify_net4_resolve(
 	const struct cp_entity *entity,
 	const struct classify_attr_net4 *attr,
 	struct classify_net4_root *root
 ) {
-	return lpm_resolve(entity, &attr->lpm, &root->lpm);
+	(void)entity;
+	int rc = classify_net4_check(attr);
+	*root = rc == 0 ? classify_net4_root_of(attr)
+			: (struct classify_net4_root){0};
+	return rc;
 }
 
-/*
- * Resolves the roots of an IPv6 classifier its entity owns: the root of
- * each half and the rows of its join table.
- */
+// Checks an IPv6 classifier and stores the root of each half and the rows of
+// its join table, as value_rows_resolve does the rows of a table.
 static inline int
 classify_net6_resolve(
 	const struct cp_entity *entity,
 	const struct classify_attr_net6 *attr,
 	struct classify_net6_roots *roots
 ) {
-	int rc = value_rows_resolve(entity, &attr->comb, &roots->comb);
-	if (rc != 0) {
-		return rc;
-	}
-	rc = lpm_resolve(entity, &attr->hi, &roots->hi);
-	if (rc != 0) {
-		return rc;
-	}
-	return lpm_resolve(entity, &attr->lo, &roots->lo);
+	(void)entity;
+	int rc = classify_net6_check(attr);
+	*roots = rc == 0 ? classify_net6_roots_of(attr)
+			 : (struct classify_net6_roots){0};
+	return rc;
 }

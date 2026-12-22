@@ -15,7 +15,6 @@
 #     src_port_ranges: [{from: N, to: M}]       # Source port ranges
 #     sources4: [string]                        # IPv4 source addresses (address/mask or CIDR)
 #     sources6: [string]                        # IPv6 source addresses (address/mask or CIDR)
-#     vlan_ranges: [{from: N, to: M}]           # VLAN ranges (0-4095)
 
 rules:
   # ===== BASIC ALLOW/DENY RULES =====
@@ -41,7 +40,6 @@ rules:
         to: 65535
     sources4:
       - 192.0.2.2/255.255.255.255
-    vlan_ranges: [{from: 0, to: 4095}]
 
   # Deny UDP 192.0.2.99 -> 192.0.3.1 port 600
   # 2
@@ -63,7 +61,6 @@ rules:
         to: 65535
     sources4:
       - 192.0.2.99/255.255.255.255
-    vlan_ranges: [{from: 0, to: 4095}]
 
   # ===== PROTOCOL-SPECIFIC RULES =====
   # Allow TCP SYN (setup flag)
@@ -213,7 +210,6 @@ rules:
         to: 65535
     sources4:
       - 192.0.2.2/255.255.255.255
-    vlan_ranges: [{from: 0, to: 4095}]
 
   # Deny TCP RST
   # 4
@@ -302,7 +298,6 @@ rules:
       - 0.0.0.0/0.0.0.0
     sources6:
       - "::/::"
-    vlan_ranges: [{from: 0, to: 4095}]
 
   # Allow ICMP Echo
   # 5
@@ -325,7 +320,6 @@ rules:
         to: 65535
     sources4:
       - 192.0.2.2/255.255.255.255
-    vlan_ranges: [{from: 0, to: 4095}]
 
   # ===== SUBNET VALIDATION =====
   # Allow subnet 192.0.2.0/24
@@ -349,7 +343,6 @@ rules:
         to: 65535
     sources4:
       - 192.0.2.0/255.255.255.0
-    vlan_ranges: [{from: 0, to: 4095}]
 
   # Deny subnet 192.0.99.0/24
   # 7
@@ -374,7 +367,6 @@ rules:
         to: 65535
     sources4:
       - 192.0.99.0/255.255.255.0
-    vlan_ranges: [{from: 0, to: 4095}]
 
   # ===== IPv6 RULES =====
   # Allow TCPv6
@@ -398,7 +390,6 @@ rules:
         to: 65535
     sources6:
       - 2001:db8::1/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
-    vlan_ranges: [{from: 0, to: 4095}]
 
   # Allow ICMPv6 Echo
   # 9
@@ -423,7 +414,6 @@ rules:
         to: 65535
     sources6:
       - 2001:db8::1/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
-    vlan_ranges: [{from: 0, to: 4095}]
 
   # Deny UDPv6
   # 10
@@ -446,7 +436,6 @@ rules:
         to: 65535
     sources6:
       - 2001:db8::99/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
-    vlan_ranges: [{from: 0, to: 4095}]
 
   # ===== OVERLAPPING RULES =====
   # Rule pyramid (ordered from most specific to most general)
@@ -472,7 +461,6 @@ rules:
         to: 65535
     sources4:
       - 192.0.2.0/255.255.255.254
-    vlan_ranges: [{from: 0, to: 4095}]
 
   # 12
   # add deny udp from 192.0.2.0/28 to any
@@ -496,7 +484,6 @@ rules:
         to: 65535
     sources4:
       - 192.0.2.0/255.255.255.240
-    vlan_ranges: [{from: 0, to: 4095}]
 
   # 13
   # add pass udp from 192.0.2.0/24 to any
@@ -520,7 +507,6 @@ rules:
         to: 65535
     sources4:
       - 192.0.2.0/255.255.255.0
-    vlan_ranges: [{from: 0, to: 4095}]
 
   # 14
   # add deny udp from 192.0.0.0/16 to any
@@ -544,7 +530,6 @@ rules:
         to: 65535
     sources4:
       - 192.0.0.0/255.255.0.0
-    vlan_ranges: [{from: 0, to: 4095}]
 # # ===== DEFAULT DENY =====
 #   - action: Deny
 #     counter: ""
@@ -564,4 +549,3 @@ rules:
 #       - 0.0.0.0/0.0.0.0
 #     sources6:
 #       - '::/0'
-#     vlan_ranges: [{from: 0, to: 4095}]

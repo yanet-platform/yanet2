@@ -54,3 +54,19 @@ func Test_FreeConfig_RefusesHeldConfig(t *testing.T) {
 	require.NoError(t, unrdupshm.FreeConfig(module))
 	require.Equal(t, free, shmalloc.FreeSize(&owner.Agent.BlockAllocator), "the agent's free bytes")
 }
+
+// Test_UpdateModules_RefusesSlicePastItsExtents verifies that the dataplane
+// refuses a configuration when any one of its tables and trees
+// is longer than its extents hold.
+func Test_UpdateModules_RefusesSlicePastItsExtents(t *testing.T) {
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{
+		Devices:     []string{"port0"},
+		Modules:     []string{"unrdup"},
+		DeviceTypes: []string{"plain"},
+	})
+	owner := dataplane.AttachAgent(t, "owner", uint64(8*datasize.MB))
+	module, err := unrdupshm.NewConfig(owner, "unrdup0", source4, source6, mixedServices())
+	require.NoError(t, err)
+
+	dataplane.RequireModuleSliceChecks(t, owner, module, 6)
+}

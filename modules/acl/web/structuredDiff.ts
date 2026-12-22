@@ -18,7 +18,6 @@ type RuleField =
     | 'src_port_ranges'
     | 'dst_port_ranges'
     | 'proto_ranges'
-    | 'vlan_ranges'
     | 'devices';
 
 /** Human-readable labels for display in the diff UI. */
@@ -32,7 +31,6 @@ export const RULE_FIELD_LABELS: Record<RuleField, string> = {
     src_port_ranges: 'Src ports',
     dst_port_ranges: 'Dst ports',
     proto_ranges: 'Protocols',
-    vlan_ranges: 'VLANs',
     devices: 'Devices',
 };
 
@@ -46,7 +44,6 @@ const RULE_FIELDS: RuleField[] = [
     'src_port_ranges',
     'dst_port_ranges',
     'proto_ranges',
-    'vlan_ranges',
     'devices',
 ];
 
@@ -71,8 +68,6 @@ const fieldValues = (rule: Rule, field: RuleField): string[] => {
             return (rule.dst_port_ranges ?? []).map(fmtRange);
         case 'proto_ranges':
             return (rule.proto_ranges ?? []).map(fmtRange);
-        case 'vlan_ranges':
-            return (rule.vlan_ranges ?? []).map(fmtRange);
         case 'devices':
             return (rule.devices ?? []).map(d => d.name ?? '').filter(Boolean);
     }

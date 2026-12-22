@@ -22,10 +22,9 @@ struct mirror_family_rows {
 };
 
 // The roots of the network trees a worker's lookups walk from and the rows
-// of the joints they read, resolved once per generation by the
-// execution-context commit. The device class is one for the whole context,
-// so of each joint of the device attribute the commit keeps only the row
-// of that class.
+// of the joints they read, filled by the execution-context commit. The device
+// class is one for the whole context, so of each joint of the device attribute
+// the commit keeps only the row of that class.
 struct mirror_prepared {
 	struct classify_net4_root src4;
 	struct classify_net4_root dst4;

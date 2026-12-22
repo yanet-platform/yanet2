@@ -1,4 +1,4 @@
-import type { Rule, PortRange, VlanRange, ProtoRange, Action } from '@yanet/core/api/acl';
+import type { Rule, PortRange, ProtoRange, Action } from '@yanet/core/api/acl';
 import { ActionKind, isFragmentFrag, RuleKind } from '@yanet/core/api/acl';
 import { formatRange } from '@yanet/core/utils';
 import type { RuleDraft, RuleItem } from './types';
@@ -26,12 +26,6 @@ const coversAllProtos = (ranges: ProtoRange[]): boolean => {
     return ranges.some(r => (r.from ?? 0) === 0 && (r.to ?? 0) >= 65535);
 };
 
-/** Returns true when VLAN ranges cover the full 0-4095 domain. */
-const coversAllVlans = (ranges: VlanRange[]): boolean => {
-    if (ranges.length === 0) return false;
-    return ranges.some(r => (r.from ?? 0) === 0 && (r.to ?? 0) >= 4095);
-};
-
 /**
  * Expand a Rule into its fully-formatted display shape.
  *
@@ -49,11 +43,8 @@ export const expandRule = (rule: Rule): {
     isAnyDstPort: boolean;
     protoRanges: string[];
     isAnyProto: boolean;
-    vlanRanges: string[];
-    isAnyVlan: boolean;
     deviceNames: string[];
     isL2: boolean;
-    isDeadVlan: boolean;
     isDeadIp: boolean;
     isDeadProto: boolean;
     isDeadPorts: boolean;
@@ -70,12 +61,10 @@ export const expandRule = (rule: Rule): {
     const srcPortRanges = (rule.src_port_ranges ?? []).map(formatRange);
     const dstPortRanges = (rule.dst_port_ranges ?? []).map(formatRange);
     const protoRanges = (rule.proto_ranges ?? []).map(formatRange);
-    const vlanRanges = (rule.vlan_ranges ?? []).map(formatRange);
     const deviceNames = (rule.devices ?? []).map(d => d.name ?? '').filter(Boolean);
 
     const isL2 = rule.kind === RuleKind.RULE_KIND_L2;
     const isL4 = rule.kind === RuleKind.RULE_KIND_L4;
-    const isDeadVlan = vlanRanges.length === 0;
     const isDeadIp = !isL2 && !(sources4.length && destinations4.length) &&
         !(sources6.length && destinations6.length);
     const isFrag = isFragmentFrag(rule.fragment);
@@ -98,7 +87,7 @@ export const expandRule = (rule: Rule): {
     }
     const isDeadProto = isL4 && !hasOther && !hasPorts;
     const isDeadPorts = isL4 && !hasOther && hasPorts && missingPorts;
-    const isDead = isDeadVlan || isDeadIp || isDeadProto || isDeadPorts || !rule.kind;
+    const isDead = isDeadIp || isDeadProto || isDeadPorts || !rule.kind;
 
     return {
         sourceCidrs,
@@ -112,11 +101,8 @@ export const expandRule = (rule: Rule): {
             ((!hasPorts || !isL4) && (rule.dst_port_ranges ?? []).length === 0),
         protoRanges,
         isAnyProto: coversAllProtos(rule.proto_ranges ?? []) || !isL4,
-        vlanRanges,
-        isAnyVlan: coversAllVlans(rule.vlan_ranges ?? []),
         deviceNames,
         isL2,
-        isDeadVlan,
         isDeadIp,
         isDeadProto,
         isDeadPorts,
@@ -126,7 +112,6 @@ export const expandRule = (rule: Rule): {
 
 /** Explain the first empty condition preventing a match. */
 export const deadReasonText = (expanded: ReturnType<typeof expandRule>): string => {
-    if (expanded.isDeadVlan) return 'VLAN filter is empty — rule matches no packets';
     const { isDeadIp, isDeadProto } = expanded;
     if (isDeadIp && isDeadProto) {
         return "IP sources/destinations don't match and protocol filter is empty — rule matches no packets";
@@ -223,7 +208,6 @@ export const draftToRule = (draft: RuleDraft): Rule => {
         actions,
         counter: draft.counter || undefined,
         devices: draft.deviceNames.map(name => ({ name })),
-        vlan_ranges: parseRangesRaw(draft.vlanRaw),
         sources4: ip ? sources.v4 : [],
         sources6: ip ? sources.v6 : [],
         destinations4: ip ? destinations.v4 : [],
@@ -245,7 +229,6 @@ export const ruleToDraft = (rule: Rule): RuleDraft => {
         srcPortRaw: expanded.srcPortRanges.join(', '),
         dstPortRaw: expanded.dstPortRanges.join(', '),
         protoRaw: (rule.proto_ranges ?? []).map(protoRangeToStr).join(', '),
-        vlanRaw: expanded.vlanRanges.join(', '),
         deviceNames: [...expanded.deviceNames],
         counter: rule.counter ?? '',
         actions: (rule.actions ?? []).map(a => normalizeActionKind(a.kind)),

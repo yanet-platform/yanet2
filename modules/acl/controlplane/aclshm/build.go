@@ -216,18 +216,17 @@ func compileRules(config *layout.AclModuleConfig, rules []ACLRule, fw4MapName, f
 
 	set := newRuleset(rules, devices)
 	start := time.Now()
-	links, err := buildL2(config, set)
-	if err != nil {
+	if err := buildL2(config, set); err != nil {
 		return fmt.Errorf("init filter_l2: %w", err)
 	}
-	core4, err := buildIP4(config, set, links)
+	core4, err := buildIP4(config, set)
 	if err != nil {
 		return fmt.Errorf("init filter_ip4: %w", err)
 	}
 	if err := buildPaths(module, set, core4, paths4(config)); err != nil {
 		return fmt.Errorf("init the ip4 paths: %w", err)
 	}
-	core6, err := buildIP6(config, set, links)
+	core6, err := buildIP6(config, set)
 	if err != nil {
 		return fmt.Errorf("init filter_ip6: %w", err)
 	}
@@ -340,7 +339,6 @@ func (m *projection) Set(idx int, member bool) {
 // rule is one rule as the classifier attributes read it.
 type rule struct {
 	Devices            []uint32
-	Vlans              []classify.LineRange
 	Src4, Dst4         []netip.Prefix
 	Src6, Dst6         []classify.Net6Network
 	IPProto            []classify.LineRange
@@ -367,9 +365,6 @@ func newRuleset(rules []ACLRule, devices [][]uint32) *ruleset {
 		source := &rules[idx]
 		converted := &set.Rules[idx]
 		converted.Devices = devices[idx]
-		for _, span := range source.VlanRanges {
-			converted.Vlans = append(converted.Vlans, classify.LineRange{From: uint32(span.From), To: uint32(span.To)})
-		}
 		for _, network := range source.Src4s {
 			converted.Src4 = append(converted.Src4, network.Prefix())
 		}
@@ -575,42 +570,33 @@ func (m *ruleset) Fragments(members []bool) []classify.FragmentRule {
 	return out
 }
 
-// buildL2 joins devices and VLANs once for all rule kinds. Only L2 rules
-// can resolve directly from this stage.
-func buildL2(config *layout.AclModuleConfig, set *ruleset) (*classify.Stage, error) {
+// buildL2 builds the l2 classifier and filter: the device attribute over
+// the rules without networks, decoded straight into the rule map.
+func buildL2(config *layout.AclModuleConfig, set *ruleset) error {
 	context := &config.CpModule.Entity.MemoryContext
-	classifier := &config.ClassifierL2
-	members := make([]bool, len(set.Rules))
-	for idx := range members {
-		members[idx] = set.L2.Members[idx] || set.Has4.Members[idx] || set.Has6.Members[idx]
-	}
-	device, err := classify.CompileDevice(set.Devices(members))
+	device, err := classify.CompileDevice(set.Devices(set.L2.Members))
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if err := device.Commit(&classifier.DevAttr, context, "l2:device"); err != nil {
-		return nil, err
-	}
-	vlan, err := classify.CompileLine(set.Lines(members, func(item *rule) []classify.LineRange { return item.Vlans }), 4096)
-	if err != nil {
-		return nil, err
-	}
-	if err := vlan.Commit(&classifier.VlanAttr, context, "l2:vlan"); err != nil {
-		return nil, err
-	}
-	links, err := device.Stage().Join(vlan.Stage(), &classifier.Joint, &config.CpModule.Entity, "l2:joint")
-	if err != nil {
-		return nil, err
+	if err := device.Commit(&config.ClassifierL2.DevAttr, context, "l2:device"); err != nil {
+		return err
 	}
 	config.FilterRuleCountL2 = set.L2.Count
-	return links, links.Decode(set.L2.Members, &config.FilterL2.RuleMap, context, "l2:rules")
+	return device.Stage().Decode(set.L2.Members, &config.FilterL2.RuleMap, context, "l2:rules")
 }
 
 // buildIP4 builds the IPv4 core classifier and the plain IPv4 filter, and
 // returns the core's stage the paths join onto.
-func buildIP4(config *layout.AclModuleConfig, set *ruleset, links *classify.Stage) (*classify.Stage, error) {
+func buildIP4(config *layout.AclModuleConfig, set *ruleset) (*classify.Stage, error) {
 	context := &config.CpModule.Entity.MemoryContext
 	classifier := &config.ClassifierCore4
+	device, err := classify.CompileDevice(set.Devices(set.Has4.Members))
+	if err != nil {
+		return nil, err
+	}
+	if err := device.Commit(&classifier.DevAttr, context, "ip4:device"); err != nil {
+		return nil, err
+	}
 	src, err := classify.CompileNet4(set.Net4s(set.Has4.Members, func(item *rule) []netip.Prefix { return item.Src4 }))
 	if err != nil {
 		return nil, err
@@ -625,7 +611,7 @@ func buildIP4(config *layout.AclModuleConfig, set *ruleset, links *classify.Stag
 	if err := dst.Commit(&classifier.Net4DstAttr, &config.CpModule.Entity, "ip4:net4_dst"); err != nil {
 		return nil, err
 	}
-	return buildCore(context, &config.CpModule.Entity, set, links, src.Stage(), dst.Stage(), coreTables{
+	return buildCore(context, &config.CpModule.Entity, set, device.Stage(), src.Stage(), dst.Stage(), coreTables{
 		Prefix:     "ip4",
 		Members:    set.Has4.Members,
 		IPProto:    &classifier.IpprotoAttr,
@@ -642,9 +628,16 @@ func buildIP4(config *layout.AclModuleConfig, set *ruleset, links *classify.Stag
 
 // buildIP6 builds the IPv6 core classifier and the plain IPv6 filter, and
 // returns the core's stage the paths join onto.
-func buildIP6(config *layout.AclModuleConfig, set *ruleset, links *classify.Stage) (*classify.Stage, error) {
+func buildIP6(config *layout.AclModuleConfig, set *ruleset) (*classify.Stage, error) {
 	context := &config.CpModule.Entity.MemoryContext
 	classifier := &config.ClassifierCore6
+	device, err := classify.CompileDevice(set.Devices(set.Has6.Members))
+	if err != nil {
+		return nil, err
+	}
+	if err := device.Commit(&classifier.DevAttr, context, "ip6:device"); err != nil {
+		return nil, err
+	}
 	src, err := classify.CompileNet6(
 		set.Net6s(set.Has6.Members, func(item *rule) []classify.Net6Network { return item.Src6 }),
 		&classifier.Net6SrcAttr, &config.CpModule.Entity, "ip6:net6_src",
@@ -659,7 +652,7 @@ func buildIP6(config *layout.AclModuleConfig, set *ruleset, links *classify.Stag
 	if err != nil {
 		return nil, err
 	}
-	return buildCore(context, &config.CpModule.Entity, set, links, src.Stage(), dst.Stage(), coreTables{
+	return buildCore(context, &config.CpModule.Entity, set, device.Stage(), src.Stage(), dst.Stage(), coreTables{
 		Prefix:     "ip6",
 		Members:    set.Has6.Members,
 		IPProto:    &classifier.IpprotoAttr,
@@ -696,14 +689,13 @@ type coreTables struct {
 // rules' whole byte protocols join onto it, the fragment attribute of the
 // plain rules onto that into the plain filter's root, which is decoded in
 // place over the plain rules, so a lookup of the root yields the rule.
-// The joints' cells are virtual slices of the entity, and the middle
-// join takes the shared device and VLAN stage of every rule kind.
-func buildCore(context *layout.MemoryContext, entity *layout.CpEntity, set *ruleset, links, src, dst *classify.Stage, tables coreTables) (*classify.Stage, error) {
+// The joints' cells are virtual slices of the entity.
+func buildCore(context *layout.MemoryContext, entity *layout.CpEntity, set *ruleset, device, src, dst *classify.Stage, tables coreTables) (*classify.Stage, error) {
 	nets, err := src.Join(dst, tables.Nets, entity, tables.Prefix+":nets_joint")
 	if err != nil {
 		return nil, err
 	}
-	mid, err := links.Join(nets, tables.Mid, entity, tables.Prefix+":mid_joint")
+	mid, err := device.Join(nets, tables.Mid, entity, tables.Prefix+":mid_joint")
 	if err != nil {
 		return nil, err
 	}

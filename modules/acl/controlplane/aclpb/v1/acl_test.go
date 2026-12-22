@@ -189,13 +189,12 @@ func Test_UpdateConfigRequest_Validate(t *testing.T) {
 			},
 		},
 		{
-			name: "L3 accepts an explicit VLAN range",
+			name: "L3 accepts a complete IPv4 pair",
 			request: &aclpb.UpdateConfigRequest{
 				Name: "acl0",
 				Rules: []*aclpb.Rule{{
 					Kind: aclpb.RuleKind_RULE_KIND_L3, Sources4: []*commonpb.IPv4Network{{}},
 					Destinations4: []*commonpb.IPv4Network{{}},
-					VlanRanges:    []*filterpb.VlanRange{{From: 0, To: 4095}},
 				}},
 			},
 		},

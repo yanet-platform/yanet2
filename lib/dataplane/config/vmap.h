@@ -1,29 +1,14 @@
 #pragma once
 
+#include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
 
+#include "common/memory_address.h"
 #include "common/shm_vmap.h"
 
 struct cp_entity;
 struct dp_config;
-
-// Process-local virtual mapping counters for one dataplane instance.
-//
-// Active counts reflect currently live mounted entities. Mount, mmap,
-// and munmap counts increase monotonically over the lifetime of the
-// attached storage mapping. A completed mount counts one mapping call for
-// its reservation and one for each run of a descriptor's extents that follow
-// each other in the backing file. A refused mount counts none.
-struct dp_vmap_stats {
-	uint64_t active_entities;
-	uint64_t active_descriptors;
-	uint64_t active_extents;
-	uint64_t active_bytes;
-	uint64_t mount_count;
-	uint64_t mmap_calls;
-	uint64_t munmap_calls;
-};
 
 // Register the backing shared-memory file for one dataplane instance and
 // publish its virtual mapping page size.
@@ -46,29 +31,40 @@ dp_vmap_attach_storage(
 void
 dp_vmap_detach_storage(struct dp_config *dp_config);
 
-// Mount all multi-extent descriptors before the first item commit.
-// On error no reservation survives and the negative errno refuses the item.
+// Give every slice of an item its address, before the first item commit.
+//
+// A slice of one block is read where it lies and takes no system call. The
+// others share one reservation, for which the instance needs attached
+// storage. On error every address is null, no reservation survives and the
+// negative errno refuses the item.
 int
 dp_vmap_mount(struct dp_config *dp, struct cp_entity *entity);
 
-// Unmap the whole reservation after the last item release.
-void
-dp_vmap_release(struct dp_config *dp, struct cp_entity *entity);
-
-// Resolve an empty or single-extent view directly. A multi-extent view
-// must belong to the acquired entity. Its base stays valid until release.
-// Returns -EINVAL with a null base and zero bytes for an unbound view.
-int
-dp_vmap_resolve(
-	const struct cp_entity *entity,
-	const struct shm_vmap_desc *desc,
-	void **base,
-	uint64_t *bytes
-);
-
-// Snapshot process-local virtual mapping counters for one dataplane instance.
+// Take the addresses back and unmap the whole reservation, after the last
+// item release.
 //
-// Returns 0 on success, or -1 (zeroing the output) when no backing storage is
-// attached for the instance.
-int
-dp_vmap_stats(struct dp_config *dp_config, struct dp_vmap_stats *out);
+// It walks the item's slices in shared memory, which the control plane frees
+// only once no execution context holds the item.
+void
+dp_vmap_release(struct cp_entity *entity);
+
+// Check that a slice of a mounted item holds its elements, of the given size.
+//
+// An empty slice passes. Returns -EINVAL for elements that overrun the
+// extents, and for a slice without an address, which its item does not list.
+static inline int
+dp_vmap_check(const struct shm_vmap_desc *desc, uint64_t elem_size) {
+	if (desc->elem_len == 0) {
+		return 0;
+	}
+	if (desc->abs_view == NULL) {
+		return -EINVAL;
+	}
+	// The mount gives an address only after it checked the extent table.
+	const struct shm_vmap_extent *extents = ADDR_OF(&desc->extents);
+	uint64_t bytes = 0;
+	for (uint64_t idx = 0; idx < extents[0].extent_count; ++idx) {
+		bytes += extents[idx].bytes;
+	}
+	return desc->elem_len <= bytes / elem_size ? 0 : -EINVAL;
+}

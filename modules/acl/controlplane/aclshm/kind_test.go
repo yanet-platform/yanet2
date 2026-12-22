@@ -21,7 +21,7 @@ func Test_ACLRule_ValidateKind(t *testing.T) {
 	}{
 		{"kind is required", aclshm.ACLRule{}, true},
 		{"unknown kind", aclshm.ACLRule{Kind: 99}, true},
-		{"empty VLAN", aclshm.ACLRule{Kind: aclshm.RuleKindL2}, false},
+		{"L2 without devices", aclshm.ACLRule{Kind: aclshm.RuleKindL2}, false},
 		{"network on L2", aclshm.ACLRule{Kind: aclshm.RuleKindL2, Src4s: src}, true},
 		{"one side on L3", aclshm.ACLRule{Kind: aclshm.RuleKindL3, Src4s: src}, false},
 		{"protocol on L3", aclshm.ACLRule{Kind: aclshm.RuleKindL3, ProtoRanges: filter.ProtoRanges{{From: 0, To: 65535}}}, true},

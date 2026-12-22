@@ -63,8 +63,6 @@ pub mod dp {
     }
 
     pub mod vslice {
-        use core::marker::PhantomData;
-
         use yanet_shm::rel::RelPtr;
 
         /// One block of a run of values.
@@ -91,7 +89,10 @@ pub mod dp {
             extents: RelPtr<isize>,
             #[cfg(not(reordered_vslice))]
             elem_len: u64,
-            _element: PhantomData<T>,
+            #[cfg(not(relative_view))]
+            abs_view: *mut T,
+            #[cfg(relative_view)]
+            abs_view: RelPtr<T>,
         }
     }
 

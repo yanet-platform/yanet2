@@ -3,8 +3,8 @@ import { createService, type CallOptions } from './client';
 // Types matching aclpb/acl.proto and filterpb/filter.proto exactly.
 // No Action.counter, no keep_state, no MapConfig, no DUMP kind.
 
-import type { VlanRange, Device, ListConfigsResponse } from './shared';
-export type { VlanRange, Device, ListConfigsResponse };
+import type { Device, ListConfigsResponse } from './shared';
+export type { Device, ListConfigsResponse };
 
 export interface PortRange {
     from?: number;
@@ -99,7 +99,6 @@ export interface Rule {
     actions?: Action[];
     counter?: string;
     devices?: Device[];
-    vlan_ranges?: VlanRange[];
     // Family-typed network lists (commonpb.IPv4Network and
     // commonpb.IPv6Network), serialized by the gateway as bare network
     // strings.

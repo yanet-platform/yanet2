@@ -129,8 +129,7 @@ func seedV4State(
 // reverse direction has state in the linked fwtable.
 func checkStateDeny4Rule() aclshm.ACLRule {
 	return aclshm.ACLRule{
-		Kind:       aclshm.RuleKindL4,
-		VlanRanges: filter.VlanRanges{{To: 4095}},
+		Kind: aclshm.RuleKindL4,
 		Actions: []aclshm.ACLAction{
 			{Kind: aclshm.ActionCheckState},
 			{Kind: aclshm.ActionDeny},

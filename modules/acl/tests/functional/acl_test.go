@@ -240,7 +240,6 @@ func requireModuleCounterBytes(
 func allow4Rule(src4, dst4 []xnetip.Contiguous[xnetip.Network4], protos filter.ProtoRanges) aclshm.ACLRule {
 	return aclshm.ACLRule{
 		Kind:          aclshm.RuleKindL4,
-		VlanRanges:    filter.VlanRanges{{To: 4095}},
 		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         src4,
@@ -267,7 +266,6 @@ func deny4Rule(src4, dst4 []xnetip.Contiguous[xnetip.Network4], protos filter.Pr
 func allow6Rule(src6, dst6 []xnetip.BiContiguous, protos filter.ProtoRanges) aclshm.ACLRule {
 	return aclshm.ACLRule{
 		Kind:          aclshm.RuleKindL4,
-		VlanRanges:    filter.VlanRanges{{To: 4095}},
 		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{},
@@ -325,10 +323,9 @@ func TestACL_NoMatch_Drop(t *testing.T) {
 func Test_ACLService_UpdateConfig_ConcurrentCompiles(t *testing.T) {
 	udpRules := func(kind aclpb.ActionKind) []*aclpb.Rule {
 		return []*aclpb.Rule{{
-			Kind:       aclpb.RuleKind_RULE_KIND_L4,
-			VlanRanges: []*filterpb.VlanRange{{To: 4095}},
-			Actions:    []*aclpb.Action{{Kind: kind}},
-			Devices:    []*filterpb.Device{{Name: "port0"}},
+			Kind:    aclpb.RuleKind_RULE_KIND_L4,
+			Actions: []*aclpb.Action{{Kind: kind}},
+			Devices: []*filterpb.Device{{Name: "port0"}},
 			// 0.0.0.0/0.0.0.0: the explicit zero address and zero mask match all.
 			Sources4:      []*commonpb.IPv4Network{{Addr: &commonpb.IPv4Address{}, Mask: &commonpb.IPv4Address{}}},
 			Destinations4: []*commonpb.IPv4Network{{Addr: &commonpb.IPv4Address{}, Mask: &commonpb.IPv4Address{}}},
@@ -435,7 +432,6 @@ func Test_ACLService_UpdateConfig_ConcurrentCompiles(t *testing.T) {
 func TestACL_TCP_SYNFlag(t *testing.T) {
 	rules := []aclshm.ACLRule{{
 		Kind:          aclshm.RuleKindL4,
-		VlanRanges:    filter.VlanRanges{{To: 4095}},
 		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -583,7 +579,6 @@ func TestACL_PortRange_UDP(t *testing.T) {
 
 	rules := []aclshm.ACLRule{{
 		Kind:          aclshm.RuleKindL4,
-		VlanRanges:    filter.VlanRanges{{To: 4095}},
 		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -645,7 +640,6 @@ func TestACL_PortRange_BatchResultsAdvance(t *testing.T) {
 
 		rules := []aclshm.ACLRule{{
 			Kind:          aclshm.RuleKindL4,
-			VlanRanges:    filter.VlanRanges{{To: 4095}},
 			Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 			Devices:       filter.Devices{{Name: "port0"}},
 			Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -691,7 +685,6 @@ func TestACL_PortRange_BatchResultsAdvance(t *testing.T) {
 
 		rules := []aclshm.ACLRule{{
 			Kind:          aclshm.RuleKindL4,
-			VlanRanges:    filter.VlanRanges{{To: 4095}},
 			Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 			Devices:       filter.Devices{{Name: "port0"}},
 			Src4s:         []xnetip.Contiguous[xnetip.Network4]{},
@@ -835,7 +828,6 @@ func Test_ACL_PortPaths_GeneratedTrafficAndReplacement(t *testing.T) {
 				}
 				base := aclshm.ACLRule{
 					Kind:          aclshm.RuleKindL4,
-					VlanRanges:    filter.VlanRanges{{To: 4095}},
 					Devices:       filter.Devices{{Name: "port0"}},
 					SrcPortRanges: allPorts,
 					ProtoRanges:   udpProto,
@@ -910,7 +902,6 @@ func TestACL_TCP_IPv4(t *testing.T) {
 
 	rules := []aclshm.ACLRule{{
 		Kind:          aclshm.RuleKindL4,
-		VlanRanges:    filter.VlanRanges{{To: 4095}},
 		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -996,7 +987,6 @@ func TestACL_IPv6_TCP(t *testing.T) {
 
 	rules := []aclshm.ACLRule{{
 		Kind:          aclshm.RuleKindL4,
-		VlanRanges:    filter.VlanRanges{{To: 4095}},
 		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{},
@@ -1294,10 +1284,10 @@ func TestACL_Overlapping_RulePriority(t *testing.T) {
 }
 
 // TestACL_NonIP_Drop verifies that a non-IP packet (ARP) is dropped and
-// increments acl_no_match when no vlan/L2-only rule matches.
+// increments acl_no_match when no L2-only rule matches.
 //
 // An ARP packet has no IP header, so neither the ip4 nor ip6 branch is taken.
-// With no matching vlan rule (the vlan filter result is FILTER_RULE_INVALID),
+// With no matching L2 rule (the L2 filter result is FILTER_RULE_INVALID),
 // target stays NULL and the packet is counted as no_match and dropped.
 func TestACL_NonIP_Drop(t *testing.T) {
 	eth := layers.Ethernet{
@@ -1318,8 +1308,8 @@ func TestACL_NonIP_Drop(t *testing.T) {
 	}
 	pkt := xpacket.LayersToPacket(t, &eth, &arp)
 
-	// The rule only matches UDP IPv4 — it is invisible to the vlan filter for
-	// the ARP packet, so the vlan filter returns FILTER_RULE_INVALID.
+	// The rule only matches UDP IPv4 — it is invisible to the L2 filter for
+	// the ARP packet, so the L2 filter returns FILTER_RULE_INVALID.
 	rules := []aclshm.ACLRule{
 		allow4Rule(
 			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -1365,7 +1355,6 @@ func TestACL_Counters(t *testing.T) {
 		// Rule: COUNT (size 2: packets+bytes) then ALLOW.
 		rules := []aclshm.ACLRule{{
 			Kind:          aclshm.RuleKindL4,
-			VlanRanges:    filter.VlanRanges{{To: 4095}},
 			Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionCount}, {Kind: aclshm.ActionAllow}},
 			Counter:       "acl_http",
 			Devices:       filter.Devices{{Name: "port0"}},
@@ -1415,7 +1404,6 @@ func TestACL_Counters(t *testing.T) {
 		rules := []aclshm.ACLRule{
 			{
 				Kind:          aclshm.RuleKindL4,
-				VlanRanges:    filter.VlanRanges{{To: 4095}},
 				Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionCount}, {Kind: aclshm.ActionAllow}},
 				Counter:       "http",
 				Devices:       filter.Devices{{Name: "port0"}},
@@ -1429,7 +1417,6 @@ func TestACL_Counters(t *testing.T) {
 			},
 			{
 				Kind:          aclshm.RuleKindL4,
-				VlanRanges:    filter.VlanRanges{{To: 4095}},
 				Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionCount}, {Kind: aclshm.ActionAllow}},
 				Counter:       "dns",
 				Devices:       filter.Devices{{Name: "port0"}},
@@ -1497,8 +1484,7 @@ func TestACL_Counters(t *testing.T) {
 		// GetRulesCounters serves the per-rule counters of a config applied
 		// through the service, while Metrics reports no per-rule counters.
 		pbRules := []*aclpb.Rule{{
-			Kind:       aclpb.RuleKind_RULE_KIND_L4,
-			VlanRanges: []*filterpb.VlanRange{{To: 4095}},
+			Kind: aclpb.RuleKind_RULE_KIND_L4,
 			Actions: []*aclpb.Action{
 				{Kind: aclpb.ActionKind_ACTION_KIND_COUNT},
 				{Kind: aclpb.ActionKind_ACTION_KIND_PASS},
@@ -1657,9 +1643,8 @@ func TestACL_Counters(t *testing.T) {
 		// the name "rule 0" (0-based index).  Verifies the synthetic name is
 		// observable from the harness.
 		rules := []aclshm.ACLRule{{
-			Kind:       aclshm.RuleKindL4,
-			VlanRanges: filter.VlanRanges{{To: 4095}},
-			Actions:    []aclshm.ACLAction{{Kind: aclshm.ActionCount}, {Kind: aclshm.ActionAllow}},
+			Kind:    aclshm.RuleKindL4,
+			Actions: []aclshm.ACLAction{{Kind: aclshm.ActionCount}, {Kind: aclshm.ActionAllow}},
 			// Counter intentionally left empty — C layer synthesises "rule 0".
 			Devices:       filter.Devices{{Name: "port0"}},
 			Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -1709,7 +1694,6 @@ func TestACL_Counters(t *testing.T) {
 		// because ACTION_COUNT is what increments it at packet-processing time.
 		rules := []aclshm.ACLRule{{
 			Kind:          aclshm.RuleKindL4,
-			VlanRanges:    filter.VlanRanges{{To: 4095}},
 			Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 			Counter:       "unused",
 			Devices:       filter.Devices{{Name: "port0"}},
@@ -1844,7 +1828,6 @@ func TestACL_Log_AllowPasses(t *testing.T) {
 
 	rules := []aclshm.ACLRule{{
 		Kind:          aclshm.RuleKindL4,
-		VlanRanges:    filter.VlanRanges{{To: 4095}},
 		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionLog}, {Kind: aclshm.ActionAllow}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -1894,7 +1877,6 @@ func TestACL_NoTerminatingAction_Drop(t *testing.T) {
 
 	rules := []aclshm.ACLRule{{
 		Kind:          aclshm.RuleKindL4,
-		VlanRanges:    filter.VlanRanges{{To: 4095}},
 		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionCount}},
 		Counter:       "acl_count_only",
 		Devices:       filter.Devices{{Name: "port0"}},
@@ -1955,7 +1937,6 @@ func TestACL_IPv4Fragment_FirstFragment(t *testing.T) {
 
 	rules := []aclshm.ACLRule{{
 		Kind:          aclshm.RuleKindL4,
-		VlanRanges:    filter.VlanRanges{{To: 4095}},
 		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -2010,7 +1991,6 @@ func TestACL_IPv4Fragment_LaterFragment_PortRule(t *testing.T) {
 
 	rules := []aclshm.ACLRule{{
 		Kind:          aclshm.RuleKindL4,
-		VlanRanges:    filter.VlanRanges{{To: 4095}},
 		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -2116,7 +2096,6 @@ func TestACL_IPv6Fragment_FirstFragment(t *testing.T) {
 
 	rules := []aclshm.ACLRule{{
 		Kind:          aclshm.RuleKindL4,
-		VlanRanges:    filter.VlanRanges{{To: 4095}},
 		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{},
@@ -2174,7 +2153,6 @@ func TestACL_IPv6Fragment_LaterFragment(t *testing.T) {
 
 	rules := []aclshm.ACLRule{{
 		Kind:          aclshm.RuleKindL4,
-		VlanRanges:    filter.VlanRanges{{To: 4095}},
 		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{},
@@ -2236,7 +2214,6 @@ func rawIPv4Frame(
 func TestACL_Fragment_ProtoRuleDeclaredProtocol(t *testing.T) {
 	rules := []aclshm.ACLRule{{
 		Kind:          aclshm.RuleKindL4,
-		VlanRanges:    filter.VlanRanges{{To: 4095}},
 		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},

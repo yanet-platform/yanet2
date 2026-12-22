@@ -6,16 +6,14 @@ import { RuleKind, FragmentKind } from '@yanet/core/api/acl';
 
 const ip: Rule = {
     kind: RuleKind.RULE_KIND_L4,
-    vlan_ranges: [{ from: 0, to: 4095 }],
     sources4: ['10.0.0.0/8'],
     destinations4: ['0.0.0.0/0'],
 };
 
 describe('explicit ACL conditions', () => {
-    it('requires VLANs even for L2 and accepts an empty device list', () => {
+    it('L2 accepts an empty device list', () => {
         const rule = { kind: RuleKind.RULE_KIND_L2 };
-        expect(expandRule(rule).isDead).toBe(true);
-        expect(expandRule({ ...rule, vlan_ranges: ip.vlan_ranges }).isDead).toBe(false);
+        expect(expandRule(rule).isDead).toBe(false);
     });
 
     it.each([RuleKind.RULE_KIND_L3, RuleKind.RULE_KIND_L4])(

@@ -150,6 +150,22 @@ func Test_FreeConfig_ReturnsEveryByte(t *testing.T) {
 	require.Zero(t, owner.Agent.LoadedEntityCount, "the agent's holds")
 }
 
+// Test_UpdateModules_RefusesSlicePastItsExtents verifies that the dataplane
+// refuses a configuration when any one of its trees
+// is longer than its extents hold.
+func Test_UpdateModules_RefusesSlicePastItsExtents(t *testing.T) {
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{
+		Devices:     []string{"port0"},
+		Modules:     []string{"decap"},
+		DeviceTypes: []string{"plain"},
+	})
+	owner := dataplane.AttachAgent(t, "owner", uint64(8*datasize.MB))
+	module, err := decapshm.NewConfig(owner, "decap0", append(manyPrefixes(4), netip.MustParsePrefix("2001:db8::/32")))
+	require.NoError(t, err)
+
+	dataplane.RequireModuleSliceChecks(t, owner, module, 2)
+}
+
 // Benchmark_NewConfig measures building a decap configuration of 256
 // prefixes; each build is freed outside the measurement.
 func Benchmark_NewConfig(b *testing.B) {

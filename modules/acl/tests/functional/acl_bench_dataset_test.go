@@ -75,7 +75,6 @@ type datasetRule struct {
 	Devices []struct {
 		Name string `json:"name"`
 	} `json:"devices"`
-	VlanRanges    []datasetRange `json:"vlan_ranges"`
 	Srcs          []string       `json:"srcs"`
 	Dsts          []string       `json:"dsts"`
 	ProtoRanges   []datasetRange `json:"proto_ranges"`
@@ -141,9 +140,6 @@ func convertDatasetRule(t testing.TB, raw datasetRule) aclshm.ACLRule {
 		rule.Kind = aclshm.RuleKindL4
 	default:
 		t.Fatalf("invalid ACL rule kind %q", raw.Kind)
-	}
-	for _, span := range raw.VlanRanges {
-		rule.VlanRanges = append(rule.VlanRanges, filter.VlanRange{From: span.From, To: span.To})
 	}
 	for _, action := range raw.Actions {
 		rule.Actions = append(
@@ -313,7 +309,6 @@ func generateDatasetRules(count int) []aclshm.ACLRule {
 	for idx := range count {
 		rule := aclshm.ACLRule{
 			Kind:        aclshm.RuleKindL4,
-			VlanRanges:  filter.VlanRanges{{To: 4095}},
 			Counter:     fmt.Sprintf("dataset_%d", idx),
 			Actions:     action(),
 			ProtoRanges: []filter.ProtoRange{proto()},
@@ -355,9 +350,8 @@ func generateDatasetRules(count int) []aclshm.ACLRule {
 	}
 
 	rules = append(rules, aclshm.ACLRule{
-		Kind:       aclshm.RuleKindL4,
-		VlanRanges: filter.VlanRanges{{To: 4095}},
-		Counter:    "dataset_catch_all",
+		Kind:    aclshm.RuleKindL4,
+		Counter: "dataset_catch_all",
 		Actions: []aclshm.ACLAction{
 			{Kind: uint32(aclshm.ActionCount)},
 			{Kind: uint32(aclshm.ActionDeny)},

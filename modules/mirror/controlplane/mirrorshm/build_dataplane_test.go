@@ -239,6 +239,21 @@ func Test_NewConfig_DataplaneMirrorsByRules(t *testing.T) {
 	}
 }
 
+// Test_UpdateModules_RefusesSlicePastItsExtents verifies that the dataplane
+// refuses a configuration when any one of its tables and trees
+// is longer than its extents hold.
+func Test_UpdateModules_RefusesSlicePastItsExtents(t *testing.T) {
+	dataplane := newMirrorDataplane(t)
+	// Only IPv6 networks longer than 64 bits fill the table that joins the
+	// halves of an address.
+	host6 := []xnetip.BiContiguous{xnetip.MustParseBiContiguous("2001:db8:1::1/128")}
+	rules := append(mixedRules(), mirrorshm.MirrorRule{Target: "port1", Mode: mirrorshm.ModeOut, Counter: "host6", Src6s: host6, Dst6s: host6})
+	module, err := mirrorshm.NewConfig(dataplane.owner, "mirror0", rules)
+	require.NoError(t, err)
+
+	dataplane.RequireModuleSliceChecks(t, dataplane.owner, module, 15)
+}
+
 // benchmarkRules returns that many rules over distinct IPv4 and IPv6
 // networks and VLAN ranges, a quarter of them l2 rules of a device,
 // ending with a catch-all.

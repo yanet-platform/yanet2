@@ -244,6 +244,56 @@ func ModuleCounterRegistry(module *layout.CpModule, tag string) (*layout.Counter
 	return &entry.Registry, count, nil
 }
 
+// chainRunningModule returns the name of the first chain of a function of
+// a pipeline that an entry of a device of the generation runs and that
+// runs the named module, with its function's and pipeline's names, and
+// reports whether any does.
+//
+// It is the delete's side of the rule the contexts' build applies: a
+// module gets an execution context exactly while a chain of a function of
+// a pipeline a device runs names it, as every device of the generation
+// builds its entries. The names compare as the chain's fields keep them,
+// as the chain's context looks the module up. The report is separate
+// from the names, as a chain's, a function's or a pipeline's name may be
+// empty.
+func chainRunningModule(gen *layout.CpConfigGen, moduleType, name string) (chain, function, pipeline string, ran bool) {
+	typeKey := registry.FieldKey(moduleType, len(layout.CpChainModule{}.Type))
+	nameKey := registry.FieldKey(name, len(layout.CpChainModule{}.Name))
+	for _, item := range registry.Items(&gen.DeviceRegistry.EntityRegistry.Registry) {
+		device := registry.Container[layout.CpDevice](item, 0)
+		for _, entry := range []*layout.CpDeviceEntry{device.InputPipelines.Get(), device.OutputPipelines.Get()} {
+			if entry == nil {
+				continue
+			}
+			for _, named := range entry.Pipelines(int(entry.PipelineCount)) {
+				runPipeline := registry.LookupPipeline(&gen.PipelineRegistry, shm.String(named.Name[:]))
+				if runPipeline == nil {
+					continue
+				}
+				for _, run := range runPipeline.Functions(int(runPipeline.Length)) {
+					fn := registry.LookupFunction(&gen.FunctionRegistry, shm.String(run.Name[:]))
+					if fn == nil {
+						continue
+					}
+					// The chains are indexed, not copied by range: a
+					// chain handle is self-relative, so it resolves only
+					// from the function's own array.
+					chains := fn.Chains(int(fn.ChainCount))
+					for idx := range chains {
+						cpChain := chains[idx].CpChain.Get()
+						for _, chained := range cpChain.Modules(int(cpChain.Length)) {
+							if shm.Equal(chained.Type[:], typeKey) && shm.Equal(chained.Name[:], nameKey) {
+								return shm.String(cpChain.Name[:]), shm.String(fn.Name[:]), shm.String(runPipeline.Name[:]), true
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return "", "", "", false
+}
+
 // lookupDataplaneModule returns the index of the dataplane's module type
 // of that name.
 func lookupDataplaneModule(dp *layout.DpConfig, name string) (uint64, bool) {

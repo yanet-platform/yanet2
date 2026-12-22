@@ -39,13 +39,10 @@ struct acl_target {
 
 /*
  * The rows of the joints and the rule tables one family's packets read,
- * resolved from their slices once per module execution context.
+ * at the addresses their slices are mounted at.
  */
 struct acl_family_rows {
 	struct value_rows nets_joint;
-	// The middle joint resolves through the per-packet link of the
-	// shared device and VLAN class, so its rows are read whole.
-	struct value_rows mid_joint;
 	struct value_rows proto_joint;
 	struct value_rows plain_proto_joint;
 	struct value_rows root_joint;
@@ -88,8 +85,14 @@ struct acl_prepared {
 	struct fwstate_map_link fw4;
 	struct fwstate_map_link fw6;
 
-	// The device is constant within the context. VLAN varies per packet.
-	const uint32_t *vlan_row;
+	// The rule of the rules without networks, the same for every packet
+	// of the context; invalid when none of them matches its device.
+	uint32_t l2_rule;
+	// The row of each family's middle joint for the device class of the
+	// context: the network pair classes resolve through it into the
+	// middle classes.
+	const uint32_t *mid4_row;
+	const uint32_t *mid6_row;
 	// The fragment classes of each family, of a packet that is no later
 	// fragment first.
 	uint32_t frag4_classes[2];
@@ -123,11 +126,13 @@ struct acl_classifier_plain {
 	struct classify_attr_line ipproto_attr;
 };
 
-// The device and VLAN class is shared by all three rule kinds.
+/*
+ * L2 classifier of the rules without networks: the device attribute
+ * alone, so a network-less rule matches every packet of its devices
+ * regardless of the protocol family.
+ */
 struct acl_classifier_l2 {
 	struct classify_attr_device dev_attr;
-	struct classify_attr_line vlan_attr;
-	struct value_table joint;
 };
 
 /*
@@ -157,7 +162,7 @@ struct acl_classifier_icmp {
 /*
  * Family core classifier over the union of every projection of the
  * family: four attributes joined in the pairwise order - the network
- * pair first, the device and VLAN class joining them, then the
+ * pair first, the device attribute joining their classes, then the
  * protocol attribute closing the root - so the region-heavy network
  * cross happens between the compact sides instead of against a
  * subtree already carrying the small attributes.
@@ -167,6 +172,7 @@ struct acl_classifier_icmp {
  * path implies the transport header the path attribute reads.
  */
 struct acl_classifier_core4 {
+	struct classify_attr_device dev_attr;
 	struct classify_attr_net4 net4_src_attr;
 	struct classify_attr_net4 net4_dst_attr;
 	struct classify_attr_line ipproto_attr;
@@ -176,6 +182,7 @@ struct acl_classifier_core4 {
 };
 
 struct acl_classifier_core6 {
+	struct classify_attr_device dev_attr;
 	struct classify_attr_net6 net6_src_attr;
 	struct classify_attr_net6 net6_dst_attr;
 	struct classify_attr_line ipproto_attr;
@@ -185,7 +192,7 @@ struct acl_classifier_core6 {
 };
 
 /*
- * Final filters: the L2 filter decodes device and VLAN classes. The family
+ * Final filters: the l2 filter decodes the device classes, the family
  * root joints are decoded in place and carry the first-match rule
  * indices of the plain projection directly, and protocol-path joints
  * carry original first-match rule indices.
@@ -330,3 +337,8 @@ struct acl_module_config {
 	uint64_t sync_sent_counter_id;
 	uint64_t sync_overflow_counter_id;
 };
+
+_Static_assert(
+	sizeof(struct acl_module_config) == 4088,
+	"the configuration changed size: pin the new one, at most 4096 bytes"
+);

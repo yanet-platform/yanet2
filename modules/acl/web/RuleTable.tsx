@@ -7,7 +7,6 @@ import {
     AnyChip,
     IpNetChip,
     PortRangeChip,
-    VlanRangeChip,
     ProtoChip,
     ActionChain,
     ChipList,
@@ -23,7 +22,6 @@ const COLUMN_WIDTHS = {
     src_ports: 130,
     dst_ports: 130,
     protos: 150,
-    vlans: 110,
     devices: 130,
     counter: 140,
     actions: 190,
@@ -216,24 +214,6 @@ const RuleTable: React.FC<RuleTableProps> = ({
             },
         },
         {
-            key: 'vlans',
-            header: 'VLANs',
-            gridTrack: `${COLUMN_WIDTHS.vlans}px`,
-            renderCell: (item) => {
-                const expanded = expandRuleItem(item.rule);
-                if (expanded.isDeadVlan) return <span className="yn-cell-muted">none</span>;
-                return expanded.isAnyVlan
-                    ? <AnyChip>any</AnyChip>
-                    : <ChipList
-                        items={expanded.vlanRanges}
-                        renderChip={(r, idx) => <VlanRangeChip key={idx} rangeStr={r} />}
-                        label="VLAN ranges"
-                        inline={2}
-                        summarizeAt={4}
-                    />;
-            },
-        },
-        {
             key: 'devices',
             header: 'Devices',
             gridTrack: `${COLUMN_WIDTHS.devices}px`,
@@ -325,7 +305,7 @@ const RuleTable: React.FC<RuleTableProps> = ({
                     return (
                         <span
                             className="acl-rule-badge acl-rule-badge--l2"
-                            title="No IP filter — matches L2 frames per VLAN/device"
+                            title="No IP filter — matches L2 frames per device"
                         >
                             L2
                         </span>

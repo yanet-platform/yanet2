@@ -600,7 +600,6 @@ func aclPortRules() []aclshm.ACLRule {
 	return []aclshm.ACLRule{
 		{
 			Kind:          aclshm.RuleKindL4,
-			VlanRanges:    filter.VlanRanges{{To: 4095}},
 			Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 			Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			Dst4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -612,7 +611,6 @@ func aclPortRules() []aclshm.ACLRule {
 		},
 		{
 			Kind:          aclshm.RuleKindL4,
-			VlanRanges:    filter.VlanRanges{{To: 4095}},
 			Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionDeny}},
 			Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			Dst4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},

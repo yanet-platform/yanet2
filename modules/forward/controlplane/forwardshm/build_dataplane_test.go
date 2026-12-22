@@ -5,6 +5,7 @@ package forwardshm_test
 import (
 	"fmt"
 	"net"
+	"syscall"
 	"testing"
 
 	"github.com/c2h5oh/datasize"
@@ -230,6 +231,41 @@ func Test_NewConfig_DataplaneForwardsByRules(t *testing.T) {
 			require.Equal(t, entries, dataplane.entryCounts(t), "the device entries")
 		})
 	}
+}
+
+// Test_UpdateModules_RefusesTableOfOtherDimensions verifies that a
+// configuration with a table whose cells differ from its dimensions is
+// refused with EINVAL, naming the module, and that the configuration it would
+// replace forwards on.
+//
+// No build writes such a table, so the test takes the last cell off a built
+// one, whose other cells its storage still holds.
+func Test_UpdateModules_RefusesTableOfOtherDimensions(t *testing.T) {
+	dataplane := newForwardDataplane(t)
+	instance := dataplane.Instance()
+	published, err := forwardshm.NewConfig(dataplane.owner, "forward0", mixedRules())
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{published}, dataplane.deliver()))
+	dataplane.publishTopology(t)
+	module, err := forwardshm.NewConfig(dataplane.owner, "forward0", mixedRules())
+	require.NoError(t, err)
+	cells := &configOf(module).ClassifierNet4.Joint.Values
+	cells.ElemLen--
+
+	err = cpconfig.UpdateModules(instance, []*layout.CpModule{module}, dataplane.deliver())
+
+	var refusal *cpconfig.PrepareError
+	require.ErrorAs(t, err, &refusal)
+	require.Equal(t, "module", refusal.Kind)
+	require.Equal(t, "forward", refusal.Type)
+	require.Equal(t, "forward0", refusal.Name)
+	require.Equal(t, syscall.EINVAL, refusal.Errno)
+	require.Zero(t, cells.AbsView, "a refused table has no address")
+	_, err = dataplane.Round(0, 0, udp4(t, "10.1.1.1", "192.0.2.10"))
+	require.NoError(t, err)
+	require.EqualValues(t, 1, dataplane.ruleCounts(t)["web"], "the published rules run on")
+	cells.ElemLen++
+	require.NoError(t, forwardshm.FreeConfig(module))
 }
 
 // benchmarkRules returns that many rules over distinct IPv4 and IPv6

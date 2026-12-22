@@ -35,7 +35,7 @@ module_put(
 		if (ops->release_handler != NULL) {
 			ops->release_handler(dp, item);
 		}
-		dp_vmap_release(dp, &item->entity);
+		dp_vmap_release(&item->entity);
 	}
 }
 
@@ -60,7 +60,7 @@ module_acquire(
 		if (ops->commit_handler != NULL) {
 			rc = ops->commit_handler(dp, item);
 			if (rc != 0) {
-				dp_vmap_release(dp, &item->entity);
+				dp_vmap_release(&item->entity);
 				goto refuse;
 			}
 		}
@@ -92,7 +92,7 @@ device_put(
 		if (ops->release_handler != NULL) {
 			ops->release_handler(dp, item);
 		}
-		dp_vmap_release(dp, &item->entity);
+		dp_vmap_release(&item->entity);
 	}
 }
 
@@ -117,7 +117,7 @@ device_acquire(
 		if (ops->commit_handler != NULL) {
 			rc = ops->commit_handler(dp, item);
 			if (rc != 0) {
-				dp_vmap_release(dp, &item->entity);
+				dp_vmap_release(&item->entity);
 				goto refuse;
 			}
 		}
@@ -149,7 +149,7 @@ object_put(
 		if (ops->release_handler != NULL) {
 			ops->release_handler(dp, item);
 		}
-		dp_vmap_release(dp, &item->entity);
+		dp_vmap_release(&item->entity);
 	}
 }
 
@@ -174,7 +174,7 @@ object_acquire(
 		if (ops->commit_handler != NULL) {
 			rc = ops->commit_handler(dp, item);
 			if (rc != 0) {
-				dp_vmap_release(dp, &item->entity);
+				dp_vmap_release(&item->entity);
 				goto refuse;
 			}
 		}
