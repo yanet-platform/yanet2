@@ -581,8 +581,15 @@ cp_config_gen_lookup_object_index(
 
 /*
  * Delete module with specified type and name.
- * Method does not free memory of the module.
- * Returns error if module is beeing used by some pipeline.
+ *
+ * A module no chain of a pipeline a device runs names and that links no
+ * object leaves the workers' contexts exact, so while no reader pins the
+ * published generation its registry alone loses the module and no
+ * generation is built; a linking module and a pinning reader have one
+ * published without the module instead. The method does not free memory
+ * of the module in either case: the module stays allocated for its owner
+ * to free once no generation holds it. Returns error if the module is
+ * not found or is still run by a chain of a device-run pipeline.
  */
 int
 cp_config_delete_module(

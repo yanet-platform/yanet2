@@ -236,28 +236,57 @@ func UpdateModules(instance *zone.Instance, modules []*layout.CpModule, options 
 	})
 }
 
-// DeleteModule publishes a generation without the module configuration
-// of a type and name, as cp_config_delete_module does.
+// DeleteModule removes the module configuration of a type and name from
+// the published generation, as cp_config_delete_module does.
 //
-// It returns once every worker runs the generation. A type or name its
-// field cannot hold whole is refused before the instance is touched. A
-// module the published generation does not hold is refused as not found
-// after the copy, which is freed, and one a chain still runs fails the
-// contexts' build; neither publishes anything.
+// A module no chain of a device-run pipeline runs and that links no
+// object leaves the workers' contexts exact, so with no reader pinning
+// the generation the module leaves its registry in place and no
+// generation is built. One that links objects, a pinning reader keeping
+// the generation it holds whole, or a generation check asked, publishes
+// a generation without the module instead, and the call returns once
+// every worker runs it. A type or name its field cannot hold whole is
+// refused before the instance is touched. A module the published
+// generation does not hold is refused as not found, and one a chain of a
+// device-run pipeline still runs as missing, before anything is built or
+// removed.
 func DeleteModule(instance *zone.Instance, moduleType, name string, options ...UpdateOption) error {
 	if err := CheckModuleNames(moduleType, name); err != nil {
 		return err
 	}
+	// The same removal serves the copy a publication builds and the
+	// published generation a cut empties.
+	remove := func(gen *layout.CpConfigGen) error {
+		if !registry.ReplaceEntity(
+			&gen.ModuleRegistry.EntityRegistry, moduleHash, registry.ModuleKeyHash(moduleType, name),
+			registry.ModuleMatch(moduleType, name), nil,
+		) {
+			return fmt.Errorf("delete module %s:%s from registry", moduleType, name)
+		}
+		return nil
+	}
 	return publish(instance, options, change{
-		Put: func(m *build) error {
-			if !registry.ReplaceEntity(
-				&m.gen.ModuleRegistry.EntityRegistry, moduleHash, registry.ModuleKeyHash(moduleType, name),
-				registry.ModuleMatch(moduleType, name), nil,
-			) {
-				return fmt.Errorf("delete module %s:%s: %w", moduleType, name, ErrNotFound)
+		Check: func(old *layout.CpConfigGen) error {
+			if registry.LookupModule(&old.ModuleRegistry, moduleType, name) == nil {
+				return fmt.Errorf("module %s:%s: %w", moduleType, name, ErrNotFound)
+			}
+			if chain, function, pipeline, ran := chainRunningModule(old, moduleType, name); ran {
+				return fmt.Errorf(
+					"%w: module %s:%s in chain %q of function %q in pipeline %q",
+					ErrMissingModule, moduleType, name, chain, function, pipeline,
+				)
 			}
 			return nil
 		},
+		Cuttable: func(old *layout.CpConfigGen) bool {
+			// The published trees hold a context for every object a
+			// module of the registry links, whichever device reached the
+			// module, so a module that links any leaves them pointing
+			// past a registry its slot left.
+			return registry.LookupModule(&old.ModuleRegistry, moduleType, name).ObjectCount == 0
+		},
+		Put: func(m *build) error { return remove(m.gen) },
+		Cut: remove,
 	})
 }
 
@@ -276,6 +305,20 @@ type change struct {
 	Check func(old *layout.CpConfigGen) error
 	// Put puts the change into the copy of the published generation.
 	Put func(m *build) error
+	// Cuttable gates the cut on the contexts the published generation
+	// built, and only a delete gives one: it reports whether cutting
+	// leaves them exact, and a false answer falls back to a generation
+	// published without the change.
+	//
+	// It runs after Check accepted the change, so the configurations it
+	// looks up are published, and before anything is built. The workers'
+	// contexts are built once per publication and frozen after it, so a
+	// cut may not take out what justified a context at the build. A
+	// module delete gives one: a module that links objects leaves their
+	// contexts behind in the trees of the generation its registry slot
+	// leaves, built for its links whichever device reached it, so a
+	// linking module publishes a generation instead.
+	Cuttable func(old *layout.CpConfigGen) bool
 	// Cut takes the change out of the published generation itself, in
 	// place of a generation published without it.
 	//
@@ -326,7 +369,8 @@ func publish(instance *zone.Instance, options []UpdateOption, update change) err
 			return err
 		}
 	}
-	if update.Cut != nil && opts.GenerationCheck == nil {
+	if update.Cut != nil && opts.GenerationCheck == nil &&
+		(update.Cuttable == nil || update.Cuttable(old)) {
 		cut, err := unpinned(cp, old, update.Cut)
 		if cut || err != nil {
 			return err
@@ -359,10 +403,10 @@ func publish(instance *zone.Instance, options []UpdateOption, update change) err
 // its publication's pin has no reader, and none can take one before the
 // lock is released, into a generation without what the cut took out. A
 // pin dropped meanwhile only makes the observation late. A cut of an
-// object allocates and frees nothing; a cut of a function or a pipeline
-// frees the one its registry's reference was the last, through the
-// allocator that storage lives on, so the lock is held for the removal
-// and its frees alone. The caller holds the configuration lock.
+// object or a module allocates and frees nothing; a cut of a function or
+// a pipeline frees the one its registry's reference was the last, through
+// the allocator that storage lives on, so the lock is held for the
+// removal and its frees alone. The caller holds the configuration lock.
 func unpinned(cp *layout.CpConfig, gen *layout.CpConfigGen, cut func(*layout.CpConfigGen) error) (bool, error) {
 	shm.LockSpin(&cp.GenLock.Locked)
 	defer shm.UnlockSpin(&cp.GenLock.Locked)
