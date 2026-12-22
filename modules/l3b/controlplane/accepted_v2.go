@@ -185,7 +185,7 @@ func (m *ModulePublisher) listAccepted(ctx context.Context, kind pb.Kind, parent
 			return nil, status.Error(codes.Aborted, "stale service filter")
 		}
 	}
-	return m.inventory(kind, parent, cursor, records)
+	return m.inventory(ctx, generation, kind, parent, cursor, records)
 }
 
 func validSessionLayers(table *layout.L3bSessionTableObject, front *layout.Fwmap, workers uint64, slots uint32) bool {
@@ -424,6 +424,9 @@ func (m *ModulePublisher) ListServices(ctx context.Context, request *pb.ListServ
 	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
+	if request.GetModule() != nil || len(request.GetInclude()) != 0 {
+		return nil, status.Error(codes.Unimplemented, "scoped module or projected inventory unavailable")
+	}
 	page, err := m.listAccepted(ctx, pb.Kind_KIND_SERVICE, nil, request.GetCursor(), request.GetLimit())
 	if err != nil {
 		return nil, err
@@ -435,6 +438,9 @@ func (m *ModulePublisher) ListServices(ctx context.Context, request *pb.ListServ
 func (m *ModulePublisher) ListVirtualServices(ctx context.Context, request *pb.ListVirtualServicesRequest) (*pb.ListVirtualServicesResponse, error) {
 	if err := m.validateRequest(request); err != nil {
 		return nil, err
+	}
+	if request.GetModule() != nil || len(request.GetInclude()) != 0 {
+		return nil, status.Error(codes.Unimplemented, "scoped module or projected inventory unavailable")
 	}
 	page, err := m.listAccepted(ctx, pb.Kind_KIND_VIRTUAL_SERVICE, request.GetParent(), request.GetCursor(), request.GetLimit())
 	if err != nil {

@@ -672,6 +672,7 @@ pub(crate) fn list_virtual_services_request(
         cursor: cursor(&cmd.cursor)?,
         limit: cmd.limit,
         parent: parent_filter(cmd.parent.as_deref(), cmd.parent_incarnation.as_deref())?,
+        ..Default::default()
     })
 }
 
@@ -680,6 +681,7 @@ pub(crate) fn list_services_request(cmd: &ListCmd) -> Result<pb::ListServicesReq
     Ok(pb::ListServicesRequest {
         cursor: cursor(&cmd.cursor)?,
         limit: cmd.limit,
+        ..Default::default()
     })
 }
 
@@ -688,6 +690,7 @@ pub(crate) fn list_module_configs_request(cmd: &ListCmd) -> Result<pb::ListModul
     Ok(pb::ListModuleConfigsRequest {
         cursor: cursor(&cmd.cursor)?,
         limit: cmd.limit,
+        ..Default::default()
     })
 }
 
@@ -1857,8 +1860,7 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd, recovery: &mut Option<
         Operation::ListVirtualServices(cmd) => {
             let mut service = connect.await?;
             let mut request = list_virtual_services_request(&cmd).map_err(invalid)?;
-            let mut table = Builder::new();
-            let mut unready = inventory_output(&mut table);
+            let mut unready = Vec::new();
             let mut seen = std::collections::HashSet::new();
             loop {
                 let response = service
@@ -1869,16 +1871,13 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd, recovery: &mut Option<
                     .map_err(service.service.status(action))?
                     .into_inner();
                 if !cmd.unready {
-                    inventory(response.page, request.parent.as_ref()).map_err(invalid)?;
+                    inventory(response.page, pb::Kind::VirtualService, request.parent.as_ref(), &request.cursor).map_err(invalid)?;
                     break;
                 }
-                let mut page = response.page.ok_or_else(|| invalid("missing inventory".into()))?;
-                continuation(page.complete, &page.next_cursor, "object").map_err(invalid)?;
-                inventory_rows(&page).map_err(invalid)?;
-                let complete = page.complete;
-                request.cursor = core::mem::take(&mut page.next_cursor);
-                page.complete = true;
-                for member in core::mem::take(&mut page.members) {
+                let page = response.page.ok_or_else(|| invalid("missing inventory".into()))?;
+                let end = inventory_end(&page, pb::Kind::VirtualService, request.parent.as_ref(), &request.cursor).map_err(invalid)?;
+                let rows = inventory_rows(&page).map_err(invalid)?;
+                for (member, row) in page.members.into_iter().zip(rows) {
                     let status = service
                         .service
                         .client()
@@ -1896,18 +1895,29 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd, recovery: &mut Option<
                     page_object(status.vs.as_ref(), &member.name, Some(&member.incarnation), "status")
                         .map_err(invalid)?;
                     page_identity("accepted token", &status.accepted_token, "status").map_err(invalid)?;
+                    if status.accepted_token != member.accepted_token {
+                        return Err(invalid("status revision differs from inventory".into()));
+                    }
+                    if status.parent != member.service {
+                        return Err(invalid("status parent differs from inventory".into()));
+                    }
+                    let end = status.end.as_ref().ok_or_else(|| invalid("missing status page end".into()))?;
+                    continuation(end.complete, &end.next_cursor, "status").map_err(invalid)?;
                     if serving(&status, false) == Some(false) {
-                        page.members.push(member);
+                        unready.push(row);
                     }
                 }
-                for row in inventory_rows(&page).map_err(invalid)? {
-                    unready.push(&row);
-                }
-                if complete {
-                    unready.finish(format_args!("no unready virtual services"));
+                if end.complete {
+                    let mut table = Builder::new();
+                    let mut rows = inventory_output(&mut table);
+                    for row in &unready {
+                        rows.push(row);
+                    }
+                    rows.finish(format_args!("no unready virtual services"));
                     print_rows(table);
                     break;
                 }
+                request.cursor = end.next_cursor;
                 if !seen.insert(request.cursor.clone()) {
                     return Err(invalid("repeated inventory cursor".into()));
                 }
@@ -2008,11 +2018,11 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd, recovery: &mut Option<
             let response = service
                 .service
                 .client()
-                .list_sessions(request)
+                .list_sessions(request.clone())
                 .await
                 .map_err(service.service.status(action))?
                 .into_inner();
-            sessions(response.page, &cmd.name).map_err(|err| service.invalid(action, err))?;
+            sessions(response.page, &cmd.name, &request.cursor).map_err(|err| service.invalid(action, err))?;
         }
         Operation::CreateModuleConfig(cmd) => {
             let document = read_document::<ModuleConfigDocument>(&cmd.file).map_err(invalid)?;
@@ -2083,11 +2093,11 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd, recovery: &mut Option<
             let response = service
                 .service
                 .client()
-                .list_module_configs(request)
+                .list_module_configs(request.clone())
                 .await
                 .map_err(service.service.status(action))?
                 .into_inner();
-            inventory(response.page, None).map_err(|err| service.invalid(action, err))?;
+            inventory(response.page, pb::Kind::ModuleConfig, None, &request.cursor).map_err(|err| service.invalid(action, err))?;
         }
         Operation::GetModuleConfig(cmd) => {
             let mut service = connect.await?;
@@ -2266,11 +2276,11 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd, recovery: &mut Option<
             let response = service
                 .service
                 .client()
-                .list_services(request)
+                .list_services(request.clone())
                 .await
                 .map_err(service.service.status(action))?
                 .into_inner();
-            inventory(response.page, None).map_err(|err| service.invalid(action, err))?;
+            inventory(response.page, pb::Kind::Service, None, &request.cursor).map_err(|err| service.invalid(action, err))?;
         }
         Operation::GetService(cmd) => {
             let mut service = connect.await?;
@@ -2395,11 +2405,54 @@ fn print_rows(table: Builder) {
     }
 }
 
-pub(crate) fn inventory(page: Option<pb::InventoryPage>, parent: Option<&pb::ObjectRef>) -> Result<(), String> {
+fn inventory_end(
+    page: &pb::InventoryPage,
+    kind: pb::Kind,
+    parent: Option<&pb::ObjectRef>,
+    cursor: &[u8],
+) -> Result<pb::PageEnd, String> {
+    let scope = page.scope.as_ref().ok_or("missing inventory scope")?;
+    if scope.service.as_ref() != parent || scope.module.is_some() || scope.vs.is_some() {
+        return Err("wrong inventory scope".into());
+    }
+    for row in &page.members {
+        if let Some(module) = &row.module {
+            if kind == pb::Kind::ModuleConfig {
+                return Err("unexpected inventory module".into());
+            }
+            name_identity(&module.name, "inventory module")?;
+            page_identity("module incarnation", &module.incarnation, "inventory")?;
+        }
+        if kind == pb::Kind::VirtualService {
+            let service = row.service.as_ref().ok_or("missing inventory parent")?;
+            name_identity(&service.name, "inventory parent")?;
+            page_identity("parent incarnation", &service.incarnation, "inventory")?;
+            if parent.is_some_and(|expected| service != expected) {
+                return Err("wrong inventory parent".into());
+            }
+        } else if row.service.is_some() {
+            return Err("unexpected inventory parent".into());
+        }
+    }
+    let end = page.end.clone().ok_or("missing inventory end")?;
+    continuation(end.complete, &end.next_cursor, "object")?;
+    if !end.complete && end.next_cursor == cursor {
+        return Err("repeated inventory cursor".into());
+    }
+    Ok(end)
+}
+
+pub(crate) fn inventory(
+    page: Option<pb::InventoryPage>,
+    kind: pb::Kind,
+    parent: Option<&pb::ObjectRef>,
+    cursor: &[u8],
+) -> Result<(), String> {
     let Some(page) = page else {
         return Err("the object inventory response carries no page".to_owned());
     };
-    let continuation = continuation(page.complete, &page.next_cursor, "object")?;
+    let end = inventory_end(&page, kind, parent, cursor)?;
+    let continuation = continuation(end.complete, &end.next_cursor, "object")?;
     // Every member is checked before the first row is written, so a page with
     // one unusable identity is refused instead of half-shown.
     let members = inventory_rows(&page)?;
@@ -2423,6 +2476,7 @@ pub(crate) fn sessions_request(cmd: &SessionsCmd) -> Result<pb::ListSessionsRequ
         name: cmd.name.clone(),
         cursor: cursor(&cmd.cursor)?,
         limit: cmd.limit,
+        ..Default::default()
     })
 }
 
@@ -2510,6 +2564,7 @@ pub(crate) fn inventory_rows(page: &pb::InventoryPage) -> Result<Vec<InventoryRo
                 &member.incarnation,
                 "inventory",
             )?;
+            page_identity("accepted token", &member.accepted_token, "inventory")?;
             Ok(InventoryRow {
                 name: member.name.clone(),
                 incarnation: encode_bytes(&member.incarnation),
@@ -2518,16 +2573,45 @@ pub(crate) fn inventory_rows(page: &pb::InventoryPage) -> Result<Vec<InventoryRo
         .collect()
 }
 
-pub(crate) fn sessions(page: Option<pb::SessionPage>, requested: &str) -> Result<(), String> {
+fn session_batch(
+    page: pb::SessionPage,
+    requested: &str,
+    cursor: &[u8],
+) -> Result<(pb::SessionBatch, pb::PageEnd), String> {
+    let [batch]: [_; 1] = page.batches.try_into().map_err(|_| "expected one session batch")?;
+    session_page_identity(&batch, requested)?;
+    if page.scan_budget == 0
+        || batch.examined_slots > page.scan_budget
+        || batch.records.len() > batch.examined_slots as usize
+    {
+        return Err("invalid session scan counts".into());
+    }
+    session_records(&batch)?;
+    let scope = page.scope.ok_or("missing session scope")?;
+    if scope.vs != batch.vs || scope.service.is_some() || scope.module.is_some() {
+        return Err("wrong session scope".into());
+    }
+    let end = page.end.ok_or("missing session end")?;
+    continuation(end.complete, &end.next_cursor, "session")?;
+    if !end.complete && end.next_cursor == cursor {
+        return Err("repeated session cursor".into());
+    }
+    Ok((batch, end))
+}
+
+pub(crate) fn sessions(page: Option<pb::SessionPage>, requested: &str, cursor: &[u8]) -> Result<(), String> {
     let Some(page) = page else {
         return Err("the session response carries no page".to_owned());
     };
-    session_page_identity(&page, requested)?;
-    let continuation = continuation(page.complete, &page.next_cursor, "session")?;
+    let (page, end) = session_batch(page, requested, cursor)?;
+    let continuation = continuation(end.complete, &end.next_cursor, "session")?;
     // Every record is checked before the first row is written, so a page with
     // one unusable record is refused instead of half-shown.
-    let records = session_rows(&page)?;
-    let clock = session_clock(&page);
+    let records: Vec<_> = page.records.iter().map(session_row).collect();
+    let verbose = log::log_enabled!(log::Level::Debug);
+    if verbose {
+        eprintln!("{}", session_clock(&page));
+    }
     let vs = page.vs.as_ref().ok_or("missing session VS")?;
     let vs_incarnation = encode_bytes(&vs.incarnation);
     let chain_id = encode_bytes(&page.chain_id);
@@ -2543,14 +2627,12 @@ pub(crate) fn sessions(page: Option<pb::SessionPage>, requested: &str) -> Result
         record: &'a SessionRow,
     }
     let mut table = Builder::new();
-    let verbose = log::log_enabled!(log::Level::Debug);
     let mut rows = output::rows(
         || {},
         |line: &SessionLine<'_>| {
             let row = line.record;
             if verbose {
                 if table.count_records() == 0 {
-                    eprintln!("{clock}");
                     table.push_record([
                         "Protocol",
                         "Client",
@@ -2586,7 +2668,7 @@ pub(crate) fn sessions(page: Option<pb::SessionPage>, requested: &str) -> Result
             vs: &vs.name,
             vs_incarnation: &vs_incarnation,
             chain_id: &chain_id,
-            now_ms: page.now_ms,
+            now_ms: page.now_ms.expect("validated session clock"),
             clock_domain: &clock_domain,
             record,
         });
@@ -2611,6 +2693,9 @@ pub(crate) fn session_hint(cursor: &str, requested: &str) -> String {
 /// next cursor. It runs before anything is printed, so an inconsistent page is
 /// refused rather than half-shown.
 pub(crate) fn continuation(complete: bool, next_cursor: &[u8], page: &str) -> Result<Option<String>, String> {
+    if next_cursor.len() > MAX_CURSOR_BYTES {
+        return Err(format!("{page} continuation exceeds {MAX_CURSOR_BYTES} bytes"));
+    }
     match (complete, next_cursor.is_empty()) {
         (true, true) => Ok(None),
         (true, false) => Err(format!("a complete {page} page still carries a continuation")),
@@ -2664,8 +2749,33 @@ fn page_identity(name: &str, value: &[u8], page: &str) -> Result<(), String> {
 
 /// Checks the identity of a session page: the requested virtual service and
 /// incarnation, and the page's own chain and clock domains.
-pub(crate) fn session_page_identity(page: &pb::SessionPage, requested: &str) -> Result<(), String> {
-    page_object(page.vs.as_ref(), requested, None, "session")?;
+pub(crate) fn session_page_identity(page: &pb::SessionBatch, requested: &str) -> Result<(), String> {
+    let vs = page_object(page.vs.as_ref(), requested, None, "session")?;
+    let service = page.service.as_ref().ok_or("missing session service")?;
+    for object in std::iter::once(service).chain(page.module.as_ref()) {
+        name_identity(&object.name, "session")?;
+        page_identity("object incarnation", &object.incarnation, "session")?;
+    }
+    let accepted = page.accepted.as_ref().ok_or("missing accepted version")?;
+    if accepted.incarnation != vs.incarnation {
+        return Err("wrong accepted incarnation".into());
+    }
+    page_identity("accepted token", &accepted.token, "session")?;
+    let observations = page.observations.as_ref().ok_or("missing session observations")?;
+    page_identity("generation", &observations.generation, "session")?;
+    observations.observed_at_ms.ok_or("missing session observed_at_ms")?;
+    for gap in &observations.unavailable {
+        if gap.projection == 0 || pb::Include::try_from(gap.projection).is_err() || gap.reason.is_empty() {
+            return Err("invalid session observation gap".into());
+        }
+    }
+    page_identity("front layer identity", &page.front_layer_id, "session")?;
+    if let Some(back) = &page.back_layer_id {
+        page_identity("back layer identity", back, "session")?;
+        if back == &page.front_layer_id {
+            return Err("front and back share one layer identity".into());
+        }
+    }
     page_identity("chain identity", &page.chain_id, "session")?;
     page_identity("clock domain", &page.clock_domain, "session")?;
     Ok(())
@@ -2840,28 +2950,32 @@ pub(crate) fn session_row_text(row: &SessionRow) -> String {
 }
 
 /// Renders the page clock of a session page: the reading and its domain.
-pub(crate) fn session_clock(page: &pb::SessionPage) -> String {
+pub(crate) fn session_clock(page: &pb::SessionBatch) -> String {
     format!(
         "now_ms={} clock_domain={}",
-        page.now_ms,
+        page.now_ms.expect("validated session clock"),
         encode_bytes(&page.clock_domain)
     )
 }
 
-/// Builds the rows of a session page, refusing a page whose records do not
-/// carry the identities F33 requires.
-///
-/// It runs as a pre-pass: the caller prints only after every record passed, so
-/// a page with one bad record produces no rows at all.
-pub(crate) fn session_rows(page: &pb::SessionPage) -> Result<Vec<SessionRow>, String> {
-    page.records
-        .iter()
-        .enumerate()
-        .map(|(index, record)| {
-            session_record_identity(record, index + 1)?;
-            Ok(session_row(record))
-        })
-        .collect()
+/// Validate the whole batch before either caller consumes its first record.
+pub(crate) fn session_records(batch: &pb::SessionBatch) -> Result<&[pb::SessionRecord], String> {
+    let now = batch.now_ms.ok_or("missing session observation time")?;
+    for (index, record) in batch.records.iter().enumerate() {
+        session_record_identity(record, index + 1)?;
+        if record.created_at_ms.is_some_and(|created| created > now) || record.expires_at_ms <= now {
+            return Err(format!("record {} is not live at observation time", index + 1));
+        }
+        let layer = if record.layer_role == pb::LayerRole::Front as i32 {
+            Some(&batch.front_layer_id)
+        } else {
+            batch.back_layer_id.as_ref()
+        };
+        if layer != Some(&record.layer_id) {
+            return Err(format!("record {} has conflicting layer identity", index + 1));
+        }
+    }
+    Ok(&batch.records)
 }
 
 /// Checks one record against the finite types F33 requires: the flow key and
@@ -2878,6 +2992,12 @@ pub(crate) fn session_record_identity(record: &pb::SessionRecord, number: usize)
     match pb::Transport::try_from(key.protocol) {
         Ok(pb::Transport::Tcp) | Ok(pb::Transport::Udp) => {}
         _ => return Err(format!("record {number} carries no TCP or UDP transport")),
+    }
+    if let Some(class) = record.tcp_class
+        && (key.protocol != pb::Transport::Tcp as i32
+            || !matches!(pb::TcpClass::try_from(class), Ok(pb::TcpClass::Syn | pb::TcpClass::Established | pb::TcpClass::TimeWait)))
+    {
+        return Err(format!("record {number} carries an invalid TCP class"));
     }
     address_identity(&key.client, &format!("record {number}"), "client address")?;
     address_identity(&key.vip, &format!("record {number}"), "virtual address")?;
@@ -3152,11 +3272,11 @@ fn render_status(
                     address_text(&key.destination_address),
                     port_text(key.port),
                     encode_bytes(&real.incarnation),
-                    item.admin_enabled,
+                    observed(item.admin_enabled),
                     availability_name(item.health),
                     observed(item.health_eligible),
                     observed(item.effective_enabled),
-                    item.configured_weight,
+                    observed(item.configured_weight),
                     observed(item.selector_weight),
                     encode_bytes(&item.publication),
                     observed(item.deadline_ms)

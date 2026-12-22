@@ -67,12 +67,12 @@ func Test_L3BModule_ServiceLifecycleThroughGateway(t *testing.T) {
 	require.NoError(t, err)
 	vs.Parent = &pb.ObjectRef{Name: name, Incarnation: parent.Incarnation}
 	vs.MaxSessionSlots = new(uint32(1024))
-	list := func() []*pb.ObjectRef {
+	list := func() []*pb.InventoryRow {
 		t.Helper()
 		result, err := client.ListVirtualServices(ctx, &pb.ListVirtualServicesRequest{Parent: vs.Parent, Limit: 1})
 		require.NoError(t, err)
-		require.True(t, result.GetPage().GetComplete())
-		require.Empty(t, result.Page.NextCursor)
+		require.True(t, result.GetPage().GetEnd().GetComplete())
+		require.Empty(t, result.Page.End.NextCursor)
 		return result.Page.Members
 	}
 	require.Empty(t, list())

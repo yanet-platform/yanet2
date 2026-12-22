@@ -295,8 +295,8 @@ func Test_Gateway_ModulePublication(t *testing.T) {
 		require.Equal(t, "second", list.GetPage().GetMembers()[1].GetName())
 		first, err := client.ListModuleConfigs(ctx, &pb.ListModuleConfigsRequest{Limit: 1})
 		require.NoError(t, err)
-		require.NotEmpty(t, first.Page.NextCursor)
-		continuation := &pb.ListModuleConfigsRequest{Cursor: first.Page.NextCursor}
+		require.NotEmpty(t, first.Page.End.NextCursor)
+		continuation := &pb.ListModuleConfigsRequest{Cursor: first.Page.End.NextCursor}
 		damaged := proto.CloneOf(continuation)
 		damaged.Cursor[len(damaged.Cursor)/2] ^= 1
 		invalid, err := client.ListModuleConfigs(ctx, damaged)
@@ -365,7 +365,7 @@ func Test_Gateway_ModulePublication(t *testing.T) {
 	require.NoError(t, <-done)
 	before, err := client.ListModuleConfigs(ctx, &pb.ListModuleConfigsRequest{})
 	require.NoError(t, err)
-	require.True(t, before.GetPage().GetComplete())
+	require.True(t, before.GetPage().GetEnd().GetComplete())
 	require.Empty(t, before.GetPage().GetMembers())
 	checkModuleNames(t, ctx, client)
 	grant, err := client.PrepareCreate(ctx, &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_MODULE_CONFIG.Enum(), Name: "empty"})
@@ -472,22 +472,22 @@ func checkVirtualService(t *testing.T, ctx context.Context, client pb.L3BService
 		require.NoError(t, err)
 		page := result.GetPage()
 		require.NoError(t, page.Validate())
-		require.True(t, page.GetComplete())
-		require.Empty(t, page.GetRecords())
-		require.Equal(t, version.GetIncarnation(), page.GetVs().GetIncarnation())
+		require.True(t, page.GetEnd().GetComplete())
+		require.Empty(t, page.Batches[0].GetRecords())
+		require.Equal(t, version.GetIncarnation(), page.Batches[0].GetVs().GetIncarnation())
 		namespace, err := os.Readlink("/proc/self/ns/time")
 		require.NoError(t, err)
 		boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
 		require.NoError(t, err)
-		require.Equal(t, "CLOCK_BOOTTIME:"+strings.TrimSpace(string(boot))+":"+namespace, string(page.GetClockDomain()))
+		require.Equal(t, "CLOCK_BOOTTIME:"+strings.TrimSpace(string(boot))+":"+namespace, string(page.Batches[0].GetClockDomain()))
 		if recovering {
 			before, err := os.ReadFile("/run/l3b-chain")
 			require.NoError(t, err)
-			require.Equal(t, before, page.GetChainId())
+			require.Equal(t, before, page.Batches[0].GetChainId())
 		} else {
-			require.NoError(t, os.WriteFile("/run/l3b-chain", page.GetChainId(), 0600))
+			require.NoError(t, os.WriteFile("/run/l3b-chain", page.Batches[0].GetChainId(), 0600))
 		}
-		t.Logf("session chain %x, empty physical view, recovery=%t", page.GetChainId(), recovering)
+		t.Logf("session chain %x, empty physical view, recovery=%t", page.Batches[0].GetChainId(), recovering)
 	}
 	read := func() *pb.SnapshotPage {
 		result, err := client.GetVirtualService(ctx, &pb.GetVirtualServiceRequest{Name: name})

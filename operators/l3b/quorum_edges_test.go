@@ -29,7 +29,7 @@ func (m quorumRead) GetVirtualServiceStatus(ctx context.Context, req *pb.GetVirt
 	i := m.virtual - 1
 	row := r.Page.Reals[0]
 	row.HealthEligible = &m.healthy[i]
-	row.AdminEnabled = m.selection
+	row.AdminEnabled = new(m.selection)
 	row.EffectiveEnabled = new(m.selection && m.healthy[i])
 	row.SelectorWeight = new(uint32(0))
 	if row.GetEffectiveEnabled() {

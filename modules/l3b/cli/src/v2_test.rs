@@ -14,7 +14,7 @@ use super::v2::{
     list_virtual_services_request, module_config_status_request, name_identity, page_object, parent_filter, port_text,
     publication_status, read_document, request_identity, request_name, retained_cleanup, runtime_text,
     service_status_request, session_clock, session_hint, session_page_identity, session_record_identity, session_row,
-    session_row_text, session_rows, sessions, sessions_request, status_continuation, status_hint,
+    session_row_text, session_records, sessions, sessions_request, status_continuation, status_hint,
     virtual_service_status, virtual_service_status_request,
 };
 use crate::{document, l3bpb_v2 as pb};
@@ -734,6 +734,8 @@ fn test_write_input_rejects_a_read_only_field() {
 #[test]
 fn test_pagination_refuses_an_unusable_continuation() {
     assert_eq!(continuation(true, b"", "session"), Ok(None));
+    assert!(continuation(false, &[1; 1024], "object").is_ok());
+    assert!(continuation(false, &[1; 1025], "status").is_err());
 
     let error = continuation(true, b"cursor", "session").unwrap_err();
     assert!(error.contains("complete session page still carries"), "{error}");
@@ -935,15 +937,15 @@ fn test_sessions_keep_absent_ports_apart_from_zero() {
 
 #[test]
 fn test_sessions_report_the_page_clock() {
-    let page = pb::SessionPage {
-        now_ms: 1_234_567_890,
+    let page = pb::SessionBatch {
+        now_ms: Some(1_234_567_890),
         clock_domain: vec![0xde, 0xad],
         ..Default::default()
     };
     assert_eq!(session_clock(&page), "now_ms=1234567890 clock_domain=3q0=");
 
     // An empty domain is still canonical base64, not a missing field.
-    let page = pb::SessionPage { now_ms: 0, ..Default::default() };
+    let page = pb::SessionBatch { now_ms: Some(0), ..Default::default() };
     assert_eq!(session_clock(&page), "now_ms=0 clock_domain=");
 }
 
@@ -991,8 +993,8 @@ fn test_an_explicitly_empty_cursor_is_refused() {
 fn test_a_response_without_a_page_is_an_error() {
     // `output::empty` is suppressed off a terminal and under `--format json`,
     // so a missing page would otherwise exit zero with nothing on any channel.
-    assert!(inventory(None, None).unwrap_err().contains("carries no page"));
-    assert!(sessions(None, "vs0").unwrap_err().contains("carries no page"));
+    assert!(inventory(None, pb::Kind::Service, None, &[]).unwrap_err().contains("carries no page"));
+    assert!(sessions(None, "vs0", &[]).unwrap_err().contains("carries no page"));
     assert!(
         virtual_service_status(None, "vs0", None)
             .unwrap_err()
@@ -1282,41 +1284,58 @@ fn test_page_identity_is_checked_before_rendering() {
     };
     assert_eq!(page_object(Some(&longest), "vs0", None, "session"), Ok(&longest));
 
-    let page = pb::SessionPage {
-        vs: Some(vs),
-        chain_id: vec![2],
-        clock_domain: vec![3],
-        ..Default::default()
-    };
+    let page = valid_batch(vs);
     assert_eq!(session_page_identity(&page, "vs0"), Ok(()));
 
-    let no_chain = pb::SessionPage { chain_id: Vec::new(), ..page.clone() };
+    let mut invalid = page.clone();
+    invalid.observations = None;
+    assert!(session_page_identity(&invalid, "vs0").is_err());
+    for (generation, observed_at_ms) in [(vec![], Some(0)), (vec![1; 257], Some(0)), (vec![1], None)] {
+        invalid.observations = Some(pb::Observations { generation, observed_at_ms, ..Default::default() });
+        assert!(session_page_identity(&invalid, "vs0").is_err());
+    }
+
+    for (projection, reason, valid) in [(6, "offline", true), (0, "offline", false), (99, "offline", false), (6, "", false)] {
+        let mut batch = page.clone();
+        batch.observations.as_mut().unwrap().unavailable.push(pb::ObservationGap {
+            projection,
+            reason: reason.into(),
+            field: String::new(),
+        });
+        assert_eq!(session_page_identity(&batch, "vs0").is_ok(), valid);
+    }
+
+    let mut stale = page.clone();
+    stale.accepted.as_mut().unwrap().incarnation = vec![99];
+    assert!(session_page_identity(&stale, "vs0").is_err());
+
+    let no_chain = pb::SessionBatch { chain_id: Vec::new(), ..page.clone() };
     let error = session_page_identity(&no_chain, "vs0").unwrap_err();
     assert!(error.contains("empty chain identity"), "{error}");
-    let long_chain = pb::SessionPage {
+    let long_chain = pb::SessionBatch {
         chain_id: vec![7; 257],
         ..page.clone()
     };
     let error = session_page_identity(&long_chain, "vs0").unwrap_err();
     assert!(error.contains("257 bytes"), "{error}");
-    let no_clock = pb::SessionPage {
+    let no_clock = pb::SessionBatch {
         clock_domain: Vec::new(),
         ..page.clone()
     };
     let error = session_page_identity(&no_clock, "vs0").unwrap_err();
     assert!(error.contains("empty clock domain"), "{error}");
 
-    let longest_chain = pb::SessionPage {
+    let longest_chain = pb::SessionBatch {
         chain_id: vec![7; 256],
         ..page.clone()
     };
     assert_eq!(session_page_identity(&longest_chain, "vs0"), Ok(()));
-    let longest_clock = pb::SessionPage {
+    let longest_clock = pb::SessionBatch {
         clock_domain: vec![7; 256],
         ..page.clone()
     };
     assert_eq!(session_page_identity(&longest_clock, "vs0"), Ok(()));
-    let long_clock = pb::SessionPage { clock_domain: vec![7; 257], ..page };
+    let long_clock = pb::SessionBatch { clock_domain: vec![7; 257], ..page };
     let error = session_page_identity(&long_clock, "vs0").unwrap_err();
     assert!(error.contains("257 bytes"), "{error}");
 }
@@ -1331,13 +1350,13 @@ fn test_renderers_refuse_a_page_for_another_object() {
         incarnation: vec![1],
     };
     let page = pb::SessionPage {
-        vs: Some(reference.clone()),
-        chain_id: vec![2],
-        clock_domain: vec![3],
-        complete: true,
+        batches: vec![valid_batch(reference.clone())],
+        scan_budget: 1,
+        scope: Some(pb::ListScope { vs: Some(reference.clone()), ..Default::default() }),
+        end: Some(pb::PageEnd { complete: true, ..Default::default() }),
         ..Default::default()
     };
-    let error = sessions(Some(page), "vs1").unwrap_err();
+    let error = sessions(Some(page), "vs1", &[]).unwrap_err();
     assert!(error.contains("names another object than vs1"), "{error}");
 
     let status = pb::VsStatusPage {
@@ -1382,18 +1401,60 @@ fn test_inventory_rows_refuse_a_member_without_an_identity() {
     // with a blank identity is refused instead of printed as a blank column.
     let page = pb::InventoryPage {
         members: vec![
-            pb::ObjectRef {
+            pb::InventoryRow {
                 name: "vs0".to_owned(),
                 incarnation: vec![1],
+                accepted_token: vec![3],
+                ..Default::default()
             },
-            pb::ObjectRef {
+            pb::InventoryRow {
                 name: "vs1".to_owned(),
                 incarnation: vec![2],
+                accepted_token: vec![3],
+                ..Default::default()
             },
         ],
-        complete: true,
-        next_cursor: Vec::new(),
+        ..Default::default()
     };
+    let mut incomplete = page.clone();
+    incomplete.scope = Some(pb::ListScope::default());
+    incomplete.end = Some(pb::PageEnd { complete: false, next_cursor: vec![9] });
+    for kind in [pb::Kind::Service, pb::Kind::ModuleConfig] {
+        let error = inventory(Some(incomplete.clone()), kind, None, &[9]).unwrap_err();
+        assert!(error.contains("repeated inventory cursor"), "{error}");
+    }
+    let parent = pb::ObjectRef { name: "parent".into(), incarnation: vec![1] };
+    let mut scoped = incomplete.clone();
+    scoped.members[1].service = Some(parent.clone());
+    for kind in [pb::Kind::Service, pb::Kind::ModuleConfig] {
+        let error = inventory(Some(scoped.clone()), kind, None, &[]).unwrap_err();
+        assert!(error.contains("unexpected inventory parent"), "{error}");
+    }
+    scoped.members[1].service = None;
+    scoped.members[1].module = Some(parent.clone());
+    let error = inventory(Some(scoped.clone()), pb::Kind::ModuleConfig, None, &[]).unwrap_err();
+    assert!(error.contains("unexpected inventory module"), "{error}");
+    for kind in [pb::Kind::Service, pb::Kind::VirtualService] {
+        if kind == pb::Kind::VirtualService {
+            for member in &mut scoped.members {
+                member.service = Some(parent.clone());
+            }
+        }
+        let error = inventory(Some(scoped.clone()), kind, None, &[9]).unwrap_err();
+        assert!(error.contains("repeated inventory cursor"), "{error}");
+        let mut malformed = scoped.clone();
+        let module = malformed.members[1].module.as_mut().unwrap();
+        module.incarnation.clear();
+        let error = inventory(Some(malformed.clone()), kind, None, &[]).unwrap_err();
+        assert!(error.contains("empty module incarnation"), "{error}");
+        malformed.members[1].module = Some(pb::ObjectRef { name: String::new(), incarnation: vec![1] });
+        let error = inventory(Some(malformed), kind, None, &[]).unwrap_err();
+        assert!(error.contains("empty name"), "{error}");
+    }
+    incomplete.members[0].service = None;
+    let error = inventory(Some(incomplete), pb::Kind::VirtualService, None, &[]).unwrap_err();
+    assert!(error.contains("missing inventory parent"), "{error}");
+
     let rows = inventory_rows(&page).expect("both members are usable");
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[1].name, "vs1");
@@ -1440,13 +1501,14 @@ fn test_renderers_accept_a_page_for_the_requested_object() {
     assert_eq!(
         sessions(
             Some(pb::SessionPage {
-                vs: Some(reference.clone()),
-                chain_id: vec![2],
-                clock_domain: vec![3],
-                complete: true,
+                batches: vec![valid_batch(reference.clone())],
+                scan_budget: 1,
+                scope: Some(pb::ListScope { vs: Some(reference.clone()), ..Default::default() }),
+                end: Some(pb::PageEnd { complete: true, ..Default::default() }),
                 ..Default::default()
             }),
-            "vs0"
+            "vs0",
+            &[],
         ),
         Ok(())
     );
@@ -1499,6 +1561,24 @@ fn test_session_hint_names_the_service_it_continues() {
     assert!(hyphen.contains("-- -web"), "{hyphen}");
 }
 
+fn valid_batch(vs: pb::ObjectRef) -> pb::SessionBatch {
+    pb::SessionBatch {
+        accepted: Some(pb::AcceptedVersion { incarnation: vs.incarnation.clone(), token: vec![5] }),
+        observations: Some(pb::Observations {
+            generation: vec![6],
+            observed_at_ms: Some(0),
+            ..Default::default()
+        }),
+        vs: Some(vs),
+        service: Some(pb::ObjectRef { name: "parent".into(), incarnation: vec![4] }),
+        now_ms: Some(0),
+        front_layer_id: vec![1],
+        chain_id: vec![2],
+        clock_domain: vec![3],
+        ..Default::default()
+    }
+}
+
 /// One record that carries every identity F33 requires.
 fn valid_record(index: u8) -> pb::SessionRecord {
     pb::SessionRecord {
@@ -1519,6 +1599,7 @@ fn valid_record(index: u8) -> pb::SessionRecord {
         expires_at_ms: 42,
         layer_id: vec![1],
         layer_role: pb::LayerRole::Front as i32,
+        ..Default::default()
     }
 }
 
@@ -1646,25 +1727,48 @@ fn test_session_record_requires_its_identities() {
 }
 
 #[test]
-fn test_session_rows_refuse_a_page_whose_second_record_is_bad() {
+fn test_session_records_refuse_a_page_whose_second_record_is_bad() {
     // The gate is a pre-pass: a page is either fully usable or not rendered at
     // all, so one bad record refuses the whole page.
-    let page = pb::SessionPage {
+    let page = pb::SessionBatch {
         vs: Some(pb::ObjectRef {
             name: "vs0".to_owned(),
             incarnation: vec![1],
         }),
         chain_id: vec![2],
         clock_domain: vec![3],
-        complete: true,
+        now_ms: Some(0),
+        front_layer_id: vec![1],
         records: vec![valid_record(1), valid_record(2)],
         ..Default::default()
     };
-    assert_eq!(session_rows(&page).unwrap().len(), 2);
+    assert_eq!(session_records(&page).unwrap().len(), 2);
+
+    let mut timed = page.clone();
+    timed.now_ms = Some(41);
+    timed.records[1].created_at_ms = Some(41);
+    timed.records[1].tcp_class = Some(pb::TcpClass::Established as i32);
+    assert!(session_records(&timed).is_ok());
+    timed.now_ms = Some(40);
+    assert!(session_records(&timed).is_err());
+    timed.now_ms = Some(42);
+    assert!(session_records(&timed).is_err());
+    timed.now_ms = Some(41);
+    timed.records[1].key.as_mut().unwrap().protocol = pb::Transport::Udp as i32;
+    assert!(session_records(&timed).is_err());
+    timed.records[1].key.as_mut().unwrap().protocol = pb::Transport::Tcp as i32;
+    for class in [0, 99] {
+        timed.records[1].tcp_class = Some(class);
+        assert!(session_records(&timed).is_err());
+    }
+
+    let mut wrong_layer = page.clone();
+    wrong_layer.records[1].layer_id = vec![2];
+    assert!(session_records(&wrong_layer).is_err());
 
     let mut bad_second = page.clone();
     bad_second.records[1].layer_id = Vec::new();
-    let Err(error) = session_rows(&bad_second) else {
+    let Err(error) = session_records(&bad_second) else {
         panic!("a page with a bad second record was accepted");
     };
     assert!(error.contains("record 2"), "{error}");
@@ -1673,7 +1777,7 @@ fn test_session_rows_refuse_a_page_whose_second_record_is_bad() {
     // The first record being bad is refused too, and names itself.
     let mut bad_first = page;
     bad_first.records[0].real = None;
-    let Err(error) = session_rows(&bad_first) else {
+    let Err(error) = session_records(&bad_first) else {
         panic!("a page with a bad first record was accepted");
     };
     assert!(error.contains("record 1"), "{error}");

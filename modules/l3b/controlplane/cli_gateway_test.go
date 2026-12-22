@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
@@ -30,9 +31,35 @@ import (
 	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
 )
 
-type cliGatewayBackend struct{ l3b.BackendV2 }
+type cliGatewayBackend struct {
+	l3b.BackendV2
+	changeToken  atomic.Bool
+	changeParent atomic.Bool
+	mutations    atomic.Int32
+	runtimeReads atomic.Int32
+}
 
-func (m cliGatewayBackend) CreateService(ctx context.Context, req *pb.CreateServiceRequest) (*pb.CreateServiceResponse, error) {
+func (m *cliGatewayBackend) UpdateRealServerState(ctx context.Context, req *pb.UpdateRealServerStateRequest) (*pb.UpdateRealServerStateResponse, error) {
+	m.mutations.Add(1)
+	return m.BackendV2.UpdateRealServerState(ctx, req)
+}
+
+func (m *cliGatewayBackend) ListSessions(ctx context.Context, req *pb.ListSessionsRequest) (*pb.ListSessionsResponse, error) {
+	m.runtimeReads.Add(1)
+	if m.changeParent.Load() {
+		req.Limit = 1
+	}
+	reply, err := m.BackendV2.ListSessions(ctx, req)
+	if err == nil && m.changeParent.Load() && len(req.Cursor) != 0 {
+		reply.Page.Batches[0].Service.Incarnation = []byte("changed")
+	}
+	if err == nil && m.changeToken.Load() {
+		reply.Page.Batches[0].Accepted.Token = []byte("changed")
+	}
+	return reply, err
+}
+
+func (m *cliGatewayBackend) CreateService(ctx context.Context, req *pb.CreateServiceRequest) (*pb.CreateServiceResponse, error) {
 	resp, err := m.BackendV2.CreateService(ctx, req)
 	if err == nil && req.Name == "lost" {
 		return nil, status.Error(codes.Unavailable, "reply lost after acceptance")
@@ -40,38 +67,66 @@ func (m cliGatewayBackend) CreateService(ctx context.Context, req *pb.CreateServ
 	return resp, err
 }
 
-func (m cliGatewayBackend) GetVirtualServiceStatus(ctx context.Context, req *pb.GetVirtualServiceStatusRequest) (*pb.GetVirtualServiceStatusResponse, error) {
+func (m *cliGatewayBackend) GetVirtualServiceStatus(ctx context.Context, req *pb.GetVirtualServiceStatusRequest) (*pb.GetVirtualServiceStatusResponse, error) {
 	if req.Name == "vs" && req.Limit == 0 {
 		req.Limit = 1
 	}
-	return m.BackendV2.GetVirtualServiceStatus(ctx, req)
+	m.runtimeReads.Add(1)
+	reply, err := m.BackendV2.GetVirtualServiceStatus(ctx, req)
+	if err == nil && len(req.Cursor) != 0 && m.changeToken.Load() {
+		reply.Page.AcceptedToken = []byte("changed")
+	}
+	return reply, err
 }
 
-type readinessPages struct{ l3b.BackendV2 }
+type readinessPages struct {
+	l3b.BackendV2
+	readyParent atomic.Pointer[pb.ObjectRef]
+	readyEnd    atomic.Pointer[pb.PageEnd]
+}
 
-func (m readinessPages) ListVirtualServices(_ context.Context, req *pb.ListVirtualServicesRequest) (*pb.ListVirtualServicesResponse, error) {
-	page := &pb.InventoryPage{}
+func (m *readinessPages) ListVirtualServices(_ context.Context, req *pb.ListVirtualServicesRequest) (*pb.ListVirtualServicesResponse, error) {
+	page := &pb.InventoryPage{End: &pb.PageEnd{}, Scope: &pb.ListScope{Service: req.Parent}}
 	switch string(req.Cursor) {
 	case "":
-		page.Members = []*pb.ObjectRef{{Name: "failed", Incarnation: []byte{1}}, {Name: "ready", Incarnation: []byte{2}}}
-		page.NextCursor = []byte("second")
+		page.Members = []*pb.InventoryRow{{Name: "failed", Incarnation: []byte{1}}, {Name: "ready", Incarnation: []byte{2}}}
+		if req.Limit == 1 {
+			page.Members = page.Members[:1]
+		}
+		page.End.NextCursor = []byte("second")
 	case "second":
-		page.Members = []*pb.ObjectRef{{Name: "unknown", Incarnation: []byte{3}}, {Name: "down", Incarnation: []byte{4}}}
-		page.Complete = true
+		if req.Limit == 1 {
+			return nil, status.Error(codes.Unavailable, "second page failed")
+		}
+		page.Members = []*pb.InventoryRow{{Name: "unknown", Incarnation: []byte{3}}, {Name: "down", Incarnation: []byte{4}}}
+		page.End.Complete = true
 	default:
 		return nil, status.Error(codes.InvalidArgument, "unexpected cursor")
+	}
+	for _, row := range page.Members {
+		row.AcceptedToken = []byte{1}
+		if req.Limit == 2 {
+			row.AcceptedToken = []byte{2}
+		}
+		row.Service = &pb.ObjectRef{Name: "parent", Incarnation: []byte{1}}
 	}
 	return &pb.ListVirtualServicesResponse{Page: page}, nil
 }
 
-func (m readinessPages) GetVirtualServiceStatus(_ context.Context, req *pb.GetVirtualServiceStatusRequest) (*pb.GetVirtualServiceStatusResponse, error) {
+func (m *readinessPages) GetVirtualServiceStatus(_ context.Context, req *pb.GetVirtualServiceStatusRequest) (*pb.GetVirtualServiceStatusResponse, error) {
 	group := &pb.ReadinessGroup{Scope: pb.ReadinessScope_READINESS_SCOPE_SERVING, Availability: pb.Availability_AVAILABILITY_AVAILABLE, Ready: new(req.Name == "ready")}
+	parent := &pb.ObjectRef{Name: "parent", Incarnation: []byte{1}}
+	end := &pb.PageEnd{Complete: true}
+	if req.Name == "ready" {
+		parent = m.readyParent.Load()
+		end = m.readyEnd.Load()
+	}
 	if req.Name == "unknown" {
 		group.Availability = pb.Availability_AVAILABILITY_UNAVAILABLE
 	}
 	return &pb.GetVirtualServiceStatusResponse{Page: &pb.VsStatusPage{
 		Vs: &pb.ObjectRef{Name: req.Name, Incarnation: req.Incarnation}, AcceptedToken: []byte{1},
-		VsState: &pb.VsRuntime{Readiness: []*pb.ReadinessGroup{group}},
+		Parent: parent, End: end, VsState: &pb.VsRuntime{Readiness: []*pb.ReadinessGroup{group}},
 	}}, nil
 }
 
@@ -80,7 +135,13 @@ func Test_L3BModule_UnreadyPages(t *testing.T) {
 	if binary == "" {
 		t.Skip("run just dtest-l3b-cli to build the client")
 	}
-	_, _, _, endpoint := sessionGatewayWithBackend(t, func(b l3b.BackendV2) l3b.BackendV2 { return readinessPages{b} })
+	pages := &readinessPages{}
+	pages.readyEnd.Store(&pb.PageEnd{NextCursor: []byte("more")})
+	pages.readyParent.Store(&pb.ObjectRef{Name: "parent", Incarnation: []byte{1}})
+	_, _, _, endpoint := sessionGatewayWithBackend(t, l3b.PolicyConfig{}, func(b l3b.BackendV2) l3b.BackendV2 {
+		pages.BackendV2 = b
+		return pages
+	})
 	cmd := exec.CommandContext(t.Context(), binary, "--endpoint", "grpc://"+endpoint, "--auth", "none", "--format", "json", "vs", "list", "--unready")
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, string(out))
@@ -91,6 +152,32 @@ func Test_L3BModule_UnreadyPages(t *testing.T) {
 		names = append(names, row.Name)
 	}
 	require.Equal(t, []string{"failed", "down"}, names)
+	failed := exec.CommandContext(t.Context(), binary, append(cmd.Args[1:], "--limit", "1")...)
+	out, err = failed.Output()
+	var exit *exec.ExitError
+	require.ErrorAs(t, err, &exit)
+	require.Contains(t, string(exit.Stderr), `"code":"Unavailable"`)
+	require.Empty(t, out)
+	stale := exec.CommandContext(t.Context(), binary, append(cmd.Args[1:], "--limit", "2")...)
+	out, err = stale.Output()
+	require.ErrorAs(t, err, &exit)
+	require.Contains(t, string(exit.Stderr), "status revision differs from inventory")
+	require.Empty(t, out)
+	for _, end := range []*pb.PageEnd{nil, {}, {Complete: true, NextCursor: []byte("more")}, {NextCursor: make([]byte, 1025)}} {
+		pages.readyEnd.Store(end)
+		out, err = exec.CommandContext(t.Context(), binary, cmd.Args[1:]...).Output()
+		require.ErrorAs(t, err, &exit)
+		require.Contains(t, string(exit.Stderr), "status")
+		require.Empty(t, out)
+	}
+	pages.readyEnd.Store(&pb.PageEnd{Complete: true})
+	for _, parent := range []*pb.ObjectRef{nil, {Name: "parent", Incarnation: []byte{2}}, {Name: "other", Incarnation: []byte{1}}} {
+		pages.readyParent.Store(parent)
+		out, err = exec.CommandContext(t.Context(), binary, cmd.Args[1:]...).Output()
+		require.ErrorAs(t, err, &exit)
+		require.Contains(t, string(exit.Stderr), "status parent differs from inventory")
+		require.Empty(t, out)
+	}
 }
 
 func Test_L3BModule_CLIThroughGateway(t *testing.T) {
@@ -98,8 +185,10 @@ func Test_L3BModule_CLIThroughGateway(t *testing.T) {
 	if binary == "" {
 		t.Skip("run just dtest-l3b-cli to build the client")
 	}
-	dataplane, client, _, endpoint := sessionGatewayWithBackend(t, func(b l3b.BackendV2) l3b.BackendV2 {
-		return cliGatewayBackend{b}
+	backend := &cliGatewayBackend{}
+	dataplane, client, _, endpoint := sessionGatewayWithBackend(t, l3b.PolicyConfig{}, func(b l3b.BackendV2) l3b.BackendV2 {
+		backend.BackendV2 = b
+		return backend
 	})
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -130,6 +219,7 @@ func Test_L3BModule_CLIThroughGateway(t *testing.T) {
 	require.Empty(t, run(0, "vs", "list"))
 	require.Empty(t, run(0, "vs", "list", "--unready"))
 	require.Contains(t, string(run(3, "vs", "status", "missing")), `"code":"NotFound"`)
+	require.Contains(t, string(run(3, "-vv", "vs", "status", "missing")), `"code":"NotFound"`)
 	resolve := func(id string) string {
 		t.Helper()
 		var result struct {
@@ -180,6 +270,10 @@ func Test_L3BModule_CLIThroughGateway(t *testing.T) {
 	require.False(t, *page.Ready)
 	require.Contains(t, string(run(0, "vs", "list", "--unready")), `"name":"vs"`)
 	require.Contains(t, string(run(1, "real", "enable", "vs", "192.0.2.1")), "ambiguous real address")
+	backend.changeToken.Store(true)
+	require.Contains(t, string(run(1, "real", "enable", "vs", "192.0.2.1", "--no-port")), `"code":"Aborted"`)
+	require.Zero(t, backend.mutations.Load())
+	backend.changeToken.Store(false)
 	require.True(t, json.Valid(run(0, "real", "enable", "vs", "192.0.2.1", "--port", "0", "--expected-token", page.Token)))
 	require.Contains(t, string(run(1, "real", "disable", "vs", "192.0.2.1", "--port", "0", "--expected-token", page.Token)), `"code":"Aborted"`)
 	require.Contains(t, string(run(0, "real", "list", "vs", "--limit", "2")), `"admin_enabled":true`)
@@ -192,13 +286,14 @@ func Test_L3BModule_CLIThroughGateway(t *testing.T) {
 	require.Len(t, realList.Reals, 2)
 	weights := map[bool]uint32{}
 	for _, row := range realList.Reals {
-		require.True(t, row.AdminEnabled)
-		weights[row.Real.Key.Port != nil] = row.ConfiguredWeight
+		require.Equal(t, new(true), row.AdminEnabled)
+		require.NotNil(t, row.ConfiguredWeight)
+		weights[row.Real.Key.Port != nil] = *row.ConfiguredWeight
 	}
 	require.Equal(t, map[bool]uint32{false: 1, true: 17}, weights)
 	service.Name = "http"
 	service.Metadata = new("Kukarekuuu")
-	service.Key = &pb.VsKey{Vip: []byte{10, 0, 0, 3}, Protocol: pb.Transport_TRANSPORT_TCP.Enum(), Port: new(uint32(80))}
+	service.Key = &pb.VsKey{Vip: []byte{10, 0, 0, 3}, Protocol: pb.Transport_TRANSPORT_TCP.Enum(), Port: new(uint32(0))}
 	service.SourceBaseIpv6 = netip.MustParseAddr("2001:db8::1").AsSlice()
 	service.Reals.Members = nil
 	for _, ip := range []string{"2000::1", "2000::2"} {
@@ -254,7 +349,20 @@ func Test_L3BModule_CLIThroughGateway(t *testing.T) {
 	for _, verb := range []string{"service", "state", "real"} {
 		run(2, verb)
 	}
-	run(1, "real", "enable", "balancer0", "10.0.0.3", "tcp", "80", "2000::1", "81")
+	run(1, "real", "enable", "balancer0", "10.0.0.3", "tcp", "0", "2000::1", "81")
+	backend.runtimeReads.Store(0)
+	for _, command := range []string{"state balancer0 10.0.0.3 udp", "state balancer0 10.0.0.3 tcp 80", "real balancer0 10.0.0.3 tcp 0 2000::3"} {
+		require.JSONEq(t, "null", legacy(command))
+		require.Zero(t, backend.runtimeReads.Load(), command)
+	}
+	backend.changeToken.Store(true)
+	require.Contains(t, string(run(1, "service", "any")), "virtual service changed during session scan")
+	backend.changeToken.Store(false)
+	backend.changeParent.Store(true)
+	for _, command := range []string{"", "service any", "state balancer0"} {
+		require.Contains(t, string(run(1, strings.Fields(command)...)), "virtual service changed during session scan")
+	}
+	backend.changeParent.Store(false)
 	summary := legacy("service any")
 	require.Contains(t, summary, `"connections": "2"`)
 	require.Contains(t, summary, `"version": "Kukarekuuu"`)
@@ -271,34 +379,34 @@ func Test_L3BModule_CLIThroughGateway(t *testing.T) {
 	require.Contains(t, before, `"connections": "1"`)
 	require.Contains(t, before, `"connections": "0"`)
 	require.Contains(t, before, `"enabled": "false"`)
-	require.Empty(t, legacy("real enable balancer0 10.0.0.3 tcp 80 2000::1 80"))
-	require.Empty(t, legacy("real enable balancer0 10.0.0.3 tcp 80 2000::2 80 7"))
-	require.Empty(t, legacy("real enable balancer0 10.0.0.3 tcp 80 2000::2 80 9"))
+	require.Empty(t, legacy("real enable balancer0 10.0.0.3 tcp 0 2000::1 80"))
+	require.Empty(t, legacy("real enable balancer0 10.0.0.3 tcp 0 2000::2 80 7"))
+	require.Empty(t, legacy("real enable balancer0 10.0.0.3 tcp 0 2000::2 80 9"))
 	require.Equal(t, before, legacy("real any"))
 	require.Empty(t, legacy("real flush"))
 	require.JSONEq(t, `{"balancer0":{"":[{"announces":"10.0.0.3/32"}]}}`, legacy("announce"))
 	after := legacy("real any")
 	require.Equal(t, 2, strings.Count(after, `"enabled": "true"`))
 	require.Contains(t, after, `"weight": "9"`)
-	require.Empty(t, legacy("real disable balancer0 10.0.0.3 tcp 80 2000::2 80"))
+	require.Empty(t, legacy("real disable balancer0 10.0.0.3 tcp 0 2000::2 80"))
 	require.Empty(t, legacy("real flush"))
 	require.NotContains(t, legacy("real any"), `"weight": "9"`)
 	require.Equal(t, 2, strings.Count(legacy("real any"), `"weight": "1"`))
 	binary = native
 	run(0, "real", "set-weight", "http", "2000::2", "17", "--port", "80")
 	binary = filepath.Join(filepath.Dir(native), "yanet-cli-balancer")
-	legacy("real enable balancer0 10.0.0.3 tcp 80 2000::2 80 9")
+	legacy("real enable balancer0 10.0.0.3 tcp 0 2000::2 80 9")
 	legacy("real flush")
 	require.Contains(t, legacy("real any"), `"weight": "9"`)
-	legacy("real disable balancer0 10.0.0.3 tcp 80 2000::2 80")
+	legacy("real disable balancer0 10.0.0.3 tcp 0 2000::2 80")
 	legacy("real flush")
 	require.Contains(t, legacy("real any"), `"weight": "17"`)
-	legacy("real enable balancer0 10.0.0.3 tcp 80 2000::2 80 9")
+	legacy("real enable balancer0 10.0.0.3 tcp 0 2000::2 80 9")
 	legacy("real flush")
 	binary = native
 	run(0, "real", "set-weight", "http", "2000::2", "23", "--port", "80")
 	binary = filepath.Join(filepath.Dir(native), "yanet-cli-balancer")
-	legacy("real disable balancer0 10.0.0.3 tcp 80 2000::2 80")
+	legacy("real disable balancer0 10.0.0.3 tcp 0 2000::2 80")
 	legacy("real flush")
 	require.Contains(t, legacy("real any"), `"weight": "23"`)
 	t.Setenv("YANET_FORMAT", "")
@@ -331,21 +439,21 @@ balancer0  10.0.0.3    tcp    0             2000::2  80         10.0.0.2   0
 `, string(output))
 
 	t.Setenv("YANET_FORMAT_COLUMNS", "real_ip,enabled,weight")
-	legacy("real enable balancer0 10.0.0.3 tcp 80 2000::1 80 150")
-	run(1, strings.Fields("real enable balancer0 10.0.0.3 tcp 80 2000::2 80 150")...)
+	legacy("real enable balancer0 10.0.0.3 tcp 0 2000::1 80 150")
+	run(1, strings.Fields("real enable balancer0 10.0.0.3 tcp 0 2000::2 80 150")...)
 	legacy("real flush")
 	require.Contains(t, legacy("real any"), "true     150")
-	legacy("real disable balancer0 10.0.0.3 tcp 80 2000::1 80")
-	legacy("real enable balancer0 10.0.0.3 tcp 80 2000::2 80 150")
+	legacy("real disable balancer0 10.0.0.3 tcp 0 2000::1 80")
+	legacy("real enable balancer0 10.0.0.3 tcp 0 2000::2 80 150")
 	legacy("real flush")
 	require.Contains(t, legacy("real any"), "2000::2  true     150")
-	legacy("real disable balancer0 10.0.0.3 tcp 80 2000::2 80")
+	legacy("real disable balancer0 10.0.0.3 tcp 0 2000::2 80")
 	detached, err := client.UpdateModuleConfig(ctx, &pb.UpdateModuleConfigRequest{Config: &pb.ModuleConfig{Name: "balancer0", Bindings: &pb.BindingList{}}, ExpectedToken: module.Accepted.Token})
 	require.NoError(t, err)
 	require.Contains(t, string(run(1, "real", "flush")), "module binding changed")
 	rebound, err := client.UpdateModuleConfig(ctx, &pb.UpdateModuleConfigRequest{Config: config, ExpectedToken: detached.Accepted.Token})
 	require.NoError(t, err)
-	legacy("real disable balancer0 10.0.0.3 tcp 80 2000::2 80")
+	legacy("real disable balancer0 10.0.0.3 tcp 0 2000::2 80")
 	_, err = client.DeleteModuleConfig(ctx, &pb.DeleteModuleConfigRequest{Name: "balancer0", ExpectedToken: rebound.Accepted.Token})
 	require.NoError(t, err)
 	grant, err = client.PrepareCreate(ctx, &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_MODULE_CONFIG.Enum(), Name: "balancer0"})
@@ -354,7 +462,7 @@ balancer0  10.0.0.3    tcp    0             2000::2  80         10.0.0.2   0
 	require.NoError(t, err)
 	require.Contains(t, string(run(1, "real", "flush")), "module incarnation changed")
 	require.Contains(t, legacy("real any"), "2000::2  true     150")
-	legacy("real disable balancer0 10.0.0.3 tcp 80 2000::2 80")
+	legacy("real disable balancer0 10.0.0.3 tcp 0 2000::2 80")
 	_, err = client.DeleteModuleConfig(ctx, &pb.DeleteModuleConfigRequest{Name: "balancer0", ExpectedToken: module.Accepted.Token})
 	require.NoError(t, err)
 	current, err := client.GetVirtualService(ctx, &pb.GetVirtualServiceRequest{Name: service.Name})
@@ -663,7 +771,7 @@ func balancerTables(t *testing.T, services []*pb.VirtualService) (func(string) s
 		args := append([]string{"--endpoint", "grpc://" + endpoint, "--auth", "none"}, strings.Fields(command)...)
 		program := filepath.Join(filepath.Dir(binary), "yanet-cli-balancer")
 		if os.Getenv("YANET1_UNITS") != "" {
-			program = filepath.Join(filepath.Dir(binary), "yanet-cli")
+			program = replayDispatcher(t)
 			args = append([]string{"balancer"}, args...)
 		}
 		cmd := exec.CommandContext(ctx, program, args...)

@@ -197,6 +197,12 @@ async fn execute(cmd: Cmd) -> Result<(), Error> {
         args.get(index)
             .is_none_or(|arg| arg == value || (arg == "any" && (change.is_none() || value == "n/s")))
     };
+    let json = matches!(cmd.globals.format, ync::output::CommonFormat::Json)
+        || env::var("YANET_FORMAT").as_deref() == Ok("json");
+    let keys = env::var("YANET_FORMAT_KEYS").unwrap_or_default();
+    if change.is_none() && json && keys.split_terminator(',').count() > 128 {
+        return Err(client.invalid(action, "YANET_FORMAT_KEYS exceeds 128 levels".into()));
+    }
     let mut modules = vec![];
     if args[0] == "any" {
         let mut request = pb::ListModuleConfigsRequest::default();
@@ -211,22 +217,21 @@ async fn execute(cmd: Cmd) -> Result<(), Error> {
                 .into_inner()
                 .page
                 .ok_or_else(|| client.invalid(action, "missing inventory".into()))?;
+            let end = super::inventory_end(&page, pb::Kind::ModuleConfig, None, &request.cursor).map_err(|e| client.invalid(action, e))?;
             inventory_rows(&page).map_err(|e| client.invalid(action, e))?;
             modules.extend(page.members.into_iter().map(|m| (m.name, Some(m.incarnation))));
-            continuation(page.complete, &page.next_cursor, "inventory").map_err(|e| client.invalid(action, e))?;
-            if page.complete {
+
+            if end.complete {
                 break;
             }
-            if !seen.insert(page.next_cursor.clone()) {
+            if !seen.insert(end.next_cursor.clone()) {
                 return Err(client.invalid(action, "repeated inventory cursor".into()));
             }
-            request.cursor = page.next_cursor;
+            request.cursor = end.next_cursor;
         }
     } else {
         modules.push((args[0].clone(), None))
     }
-    let json = matches!(cmd.globals.format, ync::output::CommonFormat::Json)
-        || env::var("YANET_FORMAT").as_deref() == Ok("json");
     let columns = env::var("YANET_FORMAT_COLUMNS").ok();
     let wants = |name| change.is_none() && (json || columns.as_ref().is_none_or(|v| v.split(',').any(|c| c == name)));
     let need_connections = wants("connections");
@@ -257,7 +262,7 @@ async fn execute(cmd: Cmd) -> Result<(), Error> {
                 .accepted()
                 .filter(|v| v.incarnation == binding.incarnation)
                 .ok_or_else(|| client.invalid(action, "stale module binding".into()))?;
-            let export: VsExport = chain.finish("vs").map_err(|e| client.invalid(action, e))?;
+            let mut export: VsExport = chain.finish("vs").map_err(|e| client.invalid(action, e))?;
             let vs = export
                 .vs
                 .filter(|v| v.name == binding.name)
@@ -282,16 +287,39 @@ async fn execute(cmd: Cmd) -> Result<(), Error> {
                     reals += export.real_state.len();
                     enabled += active;
                     if need_connections {
-                        sessions += connections(&mut client, &binding, |_| {}).await?.total;
+                        sessions += connections(&mut client, &binding, vs.parent.as_ref(), &accepted.token, |_| {})
+                            .await?
+                            .total;
                     }
                 }
                 continue;
             }
+            let proto = match key.protocol() {
+                pb::Transport::Tcp => "tcp",
+                pb::Transport::Udp => "udp",
+                _ => "n/s",
+            };
+            let scheduler = match vs.scheduler() {
+                pb::Scheduler::Wrr => "wrr",
+                pb::Scheduler::Wlc => "wlc",
+                pb::Scheduler::Hash => "hash",
+                _ => "n/s",
+            };
+            let base = vec![
+                module.clone(),
+                address_text(&key.vip),
+                proto.into(),
+                port(key.port),
+                scheduler.into(),
+            ];
             if view == View::State {
-                if !matches(1, &address_text(&key.vip)) {
+                if !matches(1, &base[1])
+                    || (key.protocol.is_some() && !matches(2, &base[2]))
+                    || (key.port.is_some() && !matches(3, &base[3]))
+                {
                     continue;
                 }
-                connections(&mut client, &binding, |record| {
+                connections(&mut client, &binding, vs.parent.as_ref(), &accepted.token, |record| {
                     let flow = record.key.as_ref().expect("validated session key");
                     let target = record
                         .real
@@ -317,30 +345,26 @@ async fn execute(cmd: Cmd) -> Result<(), Error> {
                 .await?;
                 continue;
             }
-            let proto = match key.protocol() {
-                pb::Transport::Tcp => "tcp",
-                pb::Transport::Udp => "udp",
-                _ => "n/s",
-            };
-            let scheduler = match vs.scheduler() {
-                pb::Scheduler::Wrr => "wrr",
-                pb::Scheduler::Wlc => "wlc",
-                pb::Scheduler::Hash => "hash",
-                _ => "n/s",
-            };
-            let base = vec![
-                module.clone(),
-                address_text(&key.vip),
-                proto.into(),
-                port(key.port),
-                scheduler.into(),
-            ];
             if !(1..=3).all(|i| matches(i, &base[i])) {
                 continue;
             }
+            if real {
+                check_real_state(&export.real_state).map_err(|e| client.invalid(action, e))?;
+                export.real_state.retain(|state| {
+                    let key = state
+                        .real
+                        .as_ref()
+                        .and_then(|r| r.key.as_ref())
+                        .expect("validated real key");
+                    matches(4, &address_text(&key.destination_address)) && matches(5, &port(key.port))
+                });
+                if export.real_state.is_empty() {
+                    continue;
+                }
+            }
             let version = vs.metadata.as_deref().unwrap_or("n/s");
             let counts = if need_connections {
-                connections(&mut client, &binding, |_| {}).await?
+                connections(&mut client, &binding, vs.parent.as_ref(), &accepted.token, |_| {}).await?
             } else {
                 Connections::default()
             };
@@ -353,7 +377,6 @@ async fn execute(cmd: Cmd) -> Result<(), Error> {
                 rows.push([base, tail(totals.get(&binding.incarnation), counts.total, version)].concat());
                 continue;
             }
-            check_real_state(&export.real_state).map_err(|e| client.invalid(action, e))?;
             for state in export.real_state {
                 let target = state
                     .real
@@ -364,9 +387,6 @@ async fn execute(cmd: Cmd) -> Result<(), Error> {
                     .ok_or_else(|| client.invalid(action, "missing real key".into()))?;
                 let ip = address_text(&key.destination_address);
                 let rp = port(key.port);
-                if !matches(4, &ip) || !matches(5, &rp) {
-                    continue;
-                }
                 if let Some((enabled, weight)) = change {
                     if staged.is_some() {
                         return Err(client.invalid(action, "ambiguous balancer key".into()));
@@ -462,10 +482,6 @@ async fn execute(cmd: Cmd) -> Result<(), Error> {
                 }
             }
         }
-        let keys = env::var("YANET_FORMAT_KEYS").unwrap_or_default();
-        if json && keys.split_terminator(',').count() > 128 {
-            return Err(client.invalid(action, "YANET_FORMAT_KEYS exceeds 128 levels".into()));
-        }
         render(header, &rows, json, &keys);
     }
     Ok(())
@@ -480,6 +496,8 @@ struct Connections {
 async fn connections(
     client: &mut V2Service,
     binding: &pb::ObjectRef,
+    parent: Option<&pb::ObjectRef>,
+    token: &[u8],
     mut visit: impl FnMut(&pb::SessionRecord),
 ) -> Result<Connections, Error> {
     let action = "list-sessions";
@@ -500,28 +518,32 @@ async fn connections(
             .into_inner()
             .page
             .ok_or_else(|| client.invalid(action, "missing session page".into()))?;
-        super::session_page_identity(&page, &binding.name).map_err(|e| client.invalid(action, e))?;
+        let (page, end) = super::session_batch(page, &binding.name, &request.cursor).map_err(|e| client.invalid(action, e))?;
+        if page.service.as_ref() != parent || page.accepted.as_ref().is_none_or(|accepted| accepted.token != token) {
+            return Err(client.service.status(action)(tonic::Status::aborted(
+                "virtual service changed during session scan",
+            )));
+        }
         let current = (page.chain_id, page.clock_domain);
         if page.vs.as_ref() != Some(binding) || context.get_or_insert(current.clone()) != &current {
             return Err(client.service.status(action)(tonic::Status::aborted(
                 "session table changed during scan",
             )));
         }
-        for (i, record) in page.records.into_iter().enumerate() {
-            super::session_record_identity(&record, i + 1).map_err(|e| client.invalid(action, e))?;
+        for record in page.records {
             visit(&record);
             let real = record.real.expect("validated session real");
             counts.total += 1;
             *counts.by_real.entry(real.incarnation).or_default() += 1;
         }
-        continuation(page.complete, &page.next_cursor, "sessions").map_err(|e| client.invalid(action, e))?;
-        if page.complete {
+
+        if end.complete {
             return Ok(counts);
         }
-        if !seen.insert(page.next_cursor.clone()) {
+        if !seen.insert(end.next_cursor.clone()) {
             return Err(client.invalid(action, "repeated session cursor".into()));
         }
-        request.cursor = page.next_cursor;
+        request.cursor = end.next_cursor;
     }
 }
 type Traffic = HashMap<Vec<u8>, pb::CounterValue>;

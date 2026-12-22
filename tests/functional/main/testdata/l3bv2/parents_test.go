@@ -49,7 +49,7 @@ func checkOperatorParents(t *testing.T, ctx context.Context, client pb.L3BServic
 		parent := &pb.ObjectRef{Name: name, Incarnation: page.Accepted.Incarnation}
 		members, err := client.ListVirtualServices(ctx, &pb.ListVirtualServicesRequest{Parent: parent, Limit: 3})
 		require.NoError(t, err)
-		require.True(t, members.GetPage().GetComplete())
+		require.True(t, members.GetPage().GetEnd().GetComplete())
 		if name == live {
 			require.Len(t, members.Page.Members, 2)
 			require.Equal(t, live, members.Page.Members[0].Name)

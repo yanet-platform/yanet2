@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -137,6 +138,9 @@ func (m *ModulePublisher) ListSessions(ctx context.Context, request *pb.ListSess
 	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
+	if request.GetScope() != nil || request.GetAll() || len(request.GetInclude()) != 0 || request.GetScanLimit() != 0 {
+		return nil, status.Error(codes.Unimplemented, "extended session scan unavailable")
+	}
 	limit, err := m.policy.Records(request.GetLimit())
 	if err != nil {
 		return nil, err
@@ -151,7 +155,7 @@ func (m *ModulePublisher) ListSessions(ctx context.Context, request *pb.ListSess
 		return nil, err
 	}
 	name := request.GetName()
-	accepted, err := m.acceptedPage(generation, pb.Kind_KIND_VIRTUAL_SERVICE, name)
+	accepted, err := m.pinnedExport(generation, pb.Kind_KIND_VIRTUAL_SERVICE, name)
 	if err != nil {
 		if len(request.GetCursor()) != 0 && status.Code(err) == codes.NotFound {
 			return nil, status.Error(codes.Aborted, "session owner deleted")
@@ -177,44 +181,58 @@ func (m *ModulePublisher) ListSessions(ctx context.Context, request *pb.ListSess
 	if err != nil {
 		return nil, status.Error(codes.Unavailable, err.Error())
 	}
-	page := &pb.SessionPage{Vs: ref, ClockDomain: []byte(domain), NowMs: now}
+	service, _, _, err := pb.DecodeRetainedVirtualService(accepted.Chunk)
+	if err != nil || service.GetName() != name {
+		return nil, status.Error(codes.Unavailable, "invalid session owner")
+	}
+	batch := &pb.SessionBatch{
+		Vs: ref, Service: proto.CloneOf(service.Parent), Accepted: accepted.Accepted,
+		ChainId: scan.chain, ClockDomain: []byte(domain), NowMs: &now,
+		FrontLayerId: scan.ids[0], BackLayerId: scan.ids[1],
+		Observations: &pb.Observations{
+			Generation:   publicationID(m.owner.Instance.Dp.InstanceIdx, generation.Gen),
+			ObservedAtMs: new(uint64(time.Now().UnixMilli())),
+		},
+	}
+	page := &pb.SessionPage{Batches: []*pb.SessionBatch{batch}, Scope: &pb.ListScope{Vs: ref}, End: &pb.PageEnd{}, ScanBudget: uint32(m.policy.ScanSteps)}
 	if err := scan.ReadPage(ctx, &table.Table, page, m.policy, limit); err != nil {
 		return nil, err
 	}
-	if !page.Complete {
-		page.NextCursor = m.signCursor(sessionCursor, pb.Kind_KIND_VIRTUAL_SERVICE, scan.CursorBody())
+	if !page.End.Complete {
+		page.End.NextCursor = m.signCursor(sessionCursor, pb.Kind_KIND_VIRTUAL_SERVICE, scan.CursorBody())
 	}
 	return &pb.ListSessionsResponse{Page: page}, nil
 }
 
 func (m *sessionScan) ReadPage(ctx context.Context, table *layout.Fwtable, page *pb.SessionPage, policy operationPolicy, limit int) error {
-	page.ChainId = m.chain
+	batch := page.Batches[0]
 	end := m.end[0] + m.end[1]
-	remaining := policy.ResponseBytes - proto.Size(page) - cursorOverhead - sessionCursorBody - 16
-	for steps := 0; steps < policy.ScanSteps && m.position < end && len(page.Records) < limit; steps++ {
+	remaining := policy.ResponseBytes - proto.Size(page) - cursorOverhead - sessionCursorBody - 32
+	for steps := 0; steps < policy.ScanSteps && m.position < end && len(batch.Records) < limit; steps++ {
 		if err := ctx.Err(); err != nil {
 			return status.FromContextError(err).Err()
 		}
-		row, err := m.record(ctx, page.NowMs)
+		batch.ExaminedSlots++
+		row, err := m.record(ctx, batch.GetNowMs())
 		if err != nil {
 			return err
 		}
 		if row != nil {
 			size := protowire.SizeTag(5) + protowire.SizeBytes(proto.Size(row))
 			if size > remaining {
-				if len(page.Records) == 0 {
+				if len(batch.Records) == 0 {
 					return status.Error(codes.ResourceExhausted, "session exceeds page budget")
 				}
 				break
 			}
 			remaining -= size
-			page.Records = append(page.Records, row)
+			batch.Records = append(batch.Records, row)
 		}
 		m.position++
 	}
 	if table.Head.Load() != m.layers[0] || m.layers[0].Next.Load() != m.layers[1] {
 		return status.Error(codes.Aborted, "session chain changed")
 	}
-	page.Complete = m.position == end
+	page.End.Complete = m.position == end
 	return nil
 }

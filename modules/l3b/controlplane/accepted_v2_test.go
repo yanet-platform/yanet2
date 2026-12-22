@@ -585,7 +585,7 @@ func Test_ModulePublisher_InventoryContinuation(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, first.GetPage().GetMembers(), 1)
 	require.Equal(t, "Service", first.GetPage().GetMembers()[0].GetName())
-	cursor := first.GetPage().GetNextCursor()
+	cursor := first.GetPage().GetEnd().GetNextCursor()
 	require.NotEmpty(t, cursor)
 	_, err = publisher.ListModuleConfigs(ctx, &pb.ListModuleConfigsRequest{Cursor: cursor})
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
@@ -597,7 +597,7 @@ func Test_ModulePublisher_InventoryContinuation(t *testing.T) {
 	}
 	second, err := publisher.ListServices(ctx, &pb.ListServicesRequest{Cursor: cursor})
 	require.NoError(t, err)
-	require.True(t, second.GetPage().GetComplete())
+	require.True(t, second.GetPage().GetEnd().GetComplete())
 	require.Len(t, second.GetPage().GetMembers(), 1)
 	require.Equal(t, "service", second.GetPage().GetMembers()[0].GetName())
 	create("another")
@@ -671,13 +671,16 @@ func Test_ModulePublisher_InventoryByParent(t *testing.T) {
 			InitialSessionSlots: new(uint32(64)),
 		}
 	}
-	members := map[string]*pb.ObjectRef{}
+	members := map[string]*pb.InventoryRow{}
 	create := func(candidate *pb.CreateVirtualServiceRequest) []byte {
 		t.Helper()
 		created, err := publisher.CreateVirtualService(ctx, candidate)
 		require.NoError(t, err)
 		name := candidate.Vs.Name
-		members[name] = &pb.ObjectRef{Name: name, Incarnation: created.Accepted.Incarnation}
+		members[name] = &pb.InventoryRow{
+			Name: name, Incarnation: created.Accepted.Incarnation,
+			Service: proto.CloneOf(candidate.Vs.Parent), AcceptedToken: created.Accepted.Token,
+		}
 		return created.Accepted.Token
 	}
 	create(request(right, "b", 2))
@@ -691,13 +694,14 @@ func Test_ModulePublisher_InventoryByParent(t *testing.T) {
 		require.NoError(t, err)
 		got := response.GetPage()
 		require.NotNil(t, got)
+		require.True(t, proto.Equal(&pb.ListScope{Service: group}, got.Scope))
 		require.Len(t, got.Members, len(names))
 		for idx, name := range names {
-			require.True(t, proto.Equal(members[name], got.Members[idx]), "want %s, got %v", name, got.Members[idx])
+			require.True(t, proto.Equal(members[name], got.Members[idx]), "want %v, got %v", members[name], got.Members[idx])
 		}
-		require.Equal(t, limit == 0, got.Complete)
-		require.Equal(t, got.Complete, len(got.NextCursor) == 0)
-		return got.NextCursor
+		require.Equal(t, limit == 0, got.End.Complete)
+		require.Equal(t, got.End.Complete, len(got.End.NextCursor) == 0)
+		return got.End.NextCursor
 	}
 	reject := func(group *pb.ObjectRef, cursor []byte, code codes.Code) {
 		t.Helper()
@@ -723,6 +727,7 @@ func Test_ModulePublisher_InventoryByParent(t *testing.T) {
 	updated, err := publisher.UpdateVirtualService(ctx, &pb.UpdateVirtualServiceRequest{Vs: first.Vs, ExpectedToken: token})
 	require.NoError(t, err)
 	require.NotEqual(t, token, updated.Accepted.Token)
+	members[first.Vs.Name].AcceptedToken = updated.Accepted.Token
 	page(left, leftCursor, 0, "a")
 	page(nil, all, 0, "B", "a", "b")
 
@@ -767,6 +772,7 @@ func Test_ModulePublisher_InventoryByParent(t *testing.T) {
 	check = nil
 	_, err = publisher.DeleteVirtualService(ctx, remove)
 	require.NoError(t, err)
+	delete(members, remove.Name)
 	for _, stale := range [][]byte{leftCursor, withChild} {
 		reject(left, stale, codes.Aborted)
 	}
@@ -785,6 +791,12 @@ func Test_ModulePublisher_InventoryByParent(t *testing.T) {
 	reject(nil, all, codes.Aborted)
 	reject(left, leftCursor, codes.Aborted)
 	reject(right, rightCursor, codes.Aborted)
+	for name, member := range members {
+		current, err := publisher.GetVirtualService(ctx, &pb.GetVirtualServiceRequest{Name: name})
+		require.NoError(t, err)
+		require.NotEqual(t, member.AcceptedToken, current.Page.Accepted.Token)
+		member.AcceptedToken = current.Page.Accepted.Token
+	}
 	page(nil, nil, 0, "A", "B", "a", "b")
 	page(left, nil, 0, "A", "a")
 	page(right, nil, 0, "B", "b")

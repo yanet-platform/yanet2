@@ -7,6 +7,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 )
@@ -153,13 +154,13 @@ func (m *ServiceV2) ListSessions(
 	if err := page.Validate(); err != nil {
 		return nil, status.Errorf(codes.Unavailable, "invalid session page: %v", err)
 	}
-	if page.GetVs().GetName() != request.GetName() {
+	if len(page.Batches) != 1 || page.Batches[0].GetVs().GetName() != request.GetName() || !proto.Equal(page.GetScope(), &l3bpb.ListScope{Vs: page.Batches[0].GetVs()}) {
 		return nil, status.Error(codes.Unavailable, "session page has the wrong VS")
 	}
-	if limit := request.GetLimit(); limit != 0 && uint32(len(page.GetRecords())) > limit {
+	if limit := request.GetLimit(); limit != 0 && uint32(len(page.Batches[0].GetRecords())) > limit {
 		return nil, status.Error(codes.Unavailable, "session page exceeds requested limit")
 	}
-	if !page.GetComplete() && bytes.Equal(page.GetNextCursor(), request.GetCursor()) {
+	if !page.End.GetComplete() && bytes.Equal(page.End.GetNextCursor(), request.GetCursor()) {
 		return nil, status.Error(codes.Unavailable, "session page did not advance")
 	}
 	return response, nil

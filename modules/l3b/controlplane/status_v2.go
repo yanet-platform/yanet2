@@ -480,7 +480,7 @@ func (m *virtualView) RealStatus(idx int, now uint64, publication []byte, result
 	if enabled {
 		weight = state.ConfiguredWeight
 	}
-	row := &pb.RealRuntime{Real: proto.CloneOf(state.Real), AdminEnabled: *state.AdminEnabled, Health: pb.Availability_AVAILABILITY_AVAILABLE, HealthEligible: &healthy, EffectiveEnabled: &enabled, ConfiguredWeight: state.ConfiguredWeight, SelectorWeight: &weight, Publication: publication}
+	row := &pb.RealRuntime{Real: proto.CloneOf(state.Real), AdminEnabled: new(*state.AdminEnabled), Health: pb.Availability_AVAILABILITY_AVAILABLE, HealthEligible: &healthy, EffectiveEnabled: &enabled, ConfiguredWeight: new(state.ConfiguredWeight), SelectorWeight: &weight, Publication: publication}
 	if m.scheduler == pb.Scheduler_SCHEDULER_WLC {
 		if result == nil {
 			row.SelectorWeight = nil

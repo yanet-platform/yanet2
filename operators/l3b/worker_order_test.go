@@ -109,8 +109,8 @@ func Test_Gateway_L3BWorkerOrder(t *testing.T) {
 	}
 	sessions, err := client.ListSessions(ctx, &pb.ListSessionsRequest{Name: ref.Name})
 	require.NoError(t, err)
-	require.Len(t, sessions.Page.Records, len(pins))
-	for _, record := range sessions.Page.Records {
+	require.Len(t, sessions.Page.Batches[0].Records, len(pins))
+	for _, record := range sessions.Page.Batches[0].Records {
 		port := uint16(record.Key.GetClientPort())
 		require.Contains(t, pins, port)
 		require.True(t, proto.Equal(states[pins[port]-1].Real, record.Real))
@@ -169,9 +169,9 @@ func Test_Gateway_L3BWorkerOrder(t *testing.T) {
 	require.Equal(t, byte(2), packet(0, 12003))
 	sessions, err = client.ListSessions(ctx, &pb.ListSessionsRequest{Name: ref.Name})
 	require.NoError(t, err)
-	require.True(t, sessions.Page.Complete)
+	require.True(t, sessions.Page.End.Complete)
 	front := map[uint32]*pb.RealRef{12001: fresh[0].Real, 12003: fresh[1].Real}
-	for _, record := range sessions.Page.Records {
+	for _, record := range sessions.Page.Batches[0].Records {
 		if record.LayerRole == pb.LayerRole_LAYER_ROLE_FRONT {
 			port := record.Key.GetClientPort()
 			require.True(t, proto.Equal(front[port], record.Real))

@@ -40,13 +40,15 @@ func (m *parentRemovalClient) ListVirtualServices(_ context.Context, req *pb.Lis
 	require.Equal(m.t, "parent", req.GetParent().GetName())
 	require.Equal(m.t, m.version.Incarnation, req.Parent.Incarnation)
 	m.listed = true
-	page := &pb.InventoryPage{Complete: true}
+	page := &pb.InventoryPage{End: &pb.PageEnd{Complete: true}, Scope: &pb.ListScope{Service: req.Parent}}
 	switch m.fault {
 	case "unlinked child":
-		page.Members = []*pb.ObjectRef{{Name: "vs", Incarnation: []byte("child")}}
+		page.Members = []*pb.InventoryRow{{Name: "vs", Incarnation: []byte("child")}}
+	case "wrong parent":
+		page.Scope.Service = &pb.ObjectRef{Name: req.Parent.Name, Incarnation: []byte("other")}
 	case "partial membership":
-		page.Complete = false
-		page.NextCursor = []byte("more")
+		page.End.Complete = false
+		page.End.NextCursor = []byte("more")
 	case "membership unavailable":
 		return nil, status.Error(codes.Unavailable, "O05 unavailable")
 	}
@@ -73,7 +75,7 @@ func TestDeleteEmptyOwnedService(t *testing.T) {
 	for _, fault := range []string{
 		"empty", "still desired", "partial snapshot", "unowned", "old version", "same version different contents",
 		"owner changed", "A-B-A", "same name recreated", "stale token", "changed during O22", "unlinked child",
-		"partial membership", "membership unavailable", "concurrent enrollment", "CAS conflict", "lost reply",
+		"wrong parent", "partial membership", "membership unavailable", "concurrent enrollment", "CAS conflict", "lost reply",
 	} {
 		t.Run(fault, func(t *testing.T) {
 			decision := op.ServiceRemoval{

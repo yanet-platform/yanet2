@@ -684,6 +684,9 @@ func (m *ModulePublisher) ListModuleConfigs(ctx context.Context, request *pb.Lis
 	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
+	if request.GetModule() != nil || len(request.GetInclude()) != 0 {
+		return nil, status.Error(codes.Unimplemented, "scoped module or projected inventory unavailable")
+	}
 	page, err := m.listAccepted(ctx, pb.Kind_KIND_MODULE_CONFIG, nil, request.GetCursor(), request.GetLimit())
 	if err != nil {
 		return nil, err
@@ -927,7 +930,7 @@ func (m *ModulePublisher) changeMembership(kind pb.Kind, parent *pb.ObjectRef, n
 	}
 }
 
-func (m *ModulePublisher) inventory(kind pb.Kind, parent *pb.ObjectRef, cursor []byte, limit int) (*pb.InventoryPage, error) {
+func (m *ModulePublisher) inventory(ctx context.Context, generation *zone.Generation, kind pb.Kind, parent *pb.ObjectRef, cursor []byte, limit int) (*pb.InventoryPage, error) {
 	var members []*pb.ObjectRef
 	var revision []byte
 	if index := m.inventories[inventoryScope{kind: kind, parent: string(parent.GetIncarnation())}]; index != nil {
@@ -937,21 +940,62 @@ func (m *ModulePublisher) inventory(kind pb.Kind, parent *pb.ObjectRef, cursor [
 	if err != nil {
 		return nil, err
 	}
+	page := &pb.InventoryPage{End: &pb.PageEnd{}, Scope: &pb.ListScope{Service: proto.CloneOf(parent)}}
 	end := start
-	remaining := m.policy.ResponseBytes - cursorOverhead - positionSize - 16
+	remaining := m.policy.ResponseBytes - proto.Size(page) - cursorOverhead - positionSize - 16
 	for end < len(members) && end-start < min(limit, m.policy.ScanSteps) {
-		remaining -= proto.Size(members[end]) + 6
+		if err := ctx.Err(); err != nil {
+			return nil, status.FromContextError(err).Err()
+		}
+		member := members[end]
+		row := &pb.InventoryRow{Name: member.Name, Incarnation: bytes.Clone(member.Incarnation)}
+		var version *pb.AcceptedVersion
+		if kind == pb.Kind_KIND_MODULE_CONFIG {
+			record, err := moduleRecord(generation, member.Name)
+			if err != nil {
+				return nil, err
+			}
+			version = m.version(record.Incarnation[:], record.MutationToken[:])
+		} else {
+			export, err := m.pinnedExport(generation, kind, member.Name)
+			if err != nil {
+				return nil, err
+			}
+			version = export.Accepted
+			if kind == pb.Kind_KIND_SERVICE {
+				name, err := pb.DecodeServiceExport(export.Chunk)
+				if err != nil || name != member.Name {
+					return nil, status.Error(codes.Unavailable, "accepted export identity mismatch")
+				}
+			} else {
+				view := m.views[member.Name]
+				object := generation.LookupObject(acceptedType, acceptedKey(kind, member.Name))
+				if !view.MatchesRecord((*layout.L3bVirtualServiceObject)(unsafe.Pointer(object))) {
+					return nil, status.Error(codes.Unavailable, "virtual service projection unavailable")
+				}
+				row.Service = proto.CloneOf(view.parent)
+				if parent != nil && !proto.Equal(parent, row.Service) {
+					return nil, status.Error(codes.Aborted, "inventory parent changed")
+				}
+			}
+		}
+		if !bytes.Equal(version.Incarnation, member.Incarnation) {
+			return nil, status.Error(codes.Aborted, "inventory identity changed")
+		}
+		row.AcceptedToken = version.Token
+		remaining -= proto.Size(row) + 6
 		if remaining < 0 {
+			if end == start {
+				return nil, status.Error(codes.ResourceExhausted, "inventory row exceeds page budget")
+			}
 			break
 		}
+		page.Members = append(page.Members, row)
 		end++
 	}
-	page := &pb.InventoryPage{Complete: end == len(members)}
-	for _, member := range members[start:end] {
-		page.Members = append(page.Members, proto.CloneOf(member))
-	}
-	if !page.Complete {
-		page.NextCursor = m.positionCursor(inventoryCursor, kind, revision, end)
+	page.End.Complete = end == len(members)
+	if !page.End.Complete {
+		page.End.NextCursor = m.positionCursor(inventoryCursor, kind, revision, end)
 	}
 	return page, nil
 }

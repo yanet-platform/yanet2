@@ -183,7 +183,8 @@ func (m ServingVS) ReadReals(ctx context.Context, client pb.L3BServiceClient, pu
 		}
 		for _, real := range p.Reals {
 			id := string(real.GetReal().GetIncarnation())
-			if remaining[id] == nil || !proto.Equal(remaining[id], real.Real) || !bytes.Equal(real.Publication, publication) {
+			if remaining[id] == nil || !proto.Equal(remaining[id], real.Real) || !bytes.Equal(real.Publication, publication) ||
+				real.AdminEnabled == nil || real.ConfiguredWeight == nil {
 				return nil, errIncomplete
 			}
 			delete(remaining, id)
@@ -192,7 +193,7 @@ func (m ServingVS) ReadReals(ctx context.Context, client pb.L3BServiceClient, pu
 					return nil, err
 				}
 			}
-			if real.Health == pb.Availability_AVAILABILITY_AVAILABLE && real.AdminEnabled && real.GetHealthEligible() &&
+			if real.Health == pb.Availability_AVAILABILITY_AVAILABLE && *real.AdminEnabled && real.GetHealthEligible() &&
 				real.GetEffectiveEnabled() && real.GetSelectorWeight() > 0 {
 				until = max(until, real.GetDeadlineMs())
 			}

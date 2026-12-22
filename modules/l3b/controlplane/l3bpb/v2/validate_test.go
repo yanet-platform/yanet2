@@ -2,6 +2,7 @@ package l3bpb_test
 
 import (
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -1034,6 +1035,10 @@ func Test_Validate_RequestsImplementValidator(t *testing.T) {
 		Validate() error
 	}
 	requests := []validator{
+		&l3bpb.GetTransactionContextRequest{},
+		&l3bpb.CommitTransactionRequest{},
+		&l3bpb.GetTransactionRequest{},
+		&l3bpb.ListRealsRequest{},
 		&l3bpb.PrepareCreateRequest{},
 		&l3bpb.CreateVirtualServiceRequest{},
 		&l3bpb.UpdateVirtualServiceRequest{},
@@ -1062,7 +1067,7 @@ func Test_Validate_RequestsImplementValidator(t *testing.T) {
 		&l3bpb.HeartbeatHealthRequest{},
 		&l3bpb.GetHealthOutcomeRequest{},
 	}
-	require.Len(t, requests, 27)
+	require.Len(t, requests, 31)
 }
 
 // Test_Validate_RealDestination_DestSet verifies that a real outside DestSet is
@@ -1126,4 +1131,365 @@ func Test_Validate_UpdateRealServer_StructuralPrecedesToken(t *testing.T) {
 
 	weight := &l3bpb.UpdateRealServerWeightRequest{Name: "vs-1"}
 	require.ErrorContains(t, weight.Validate(), "targets must not be empty")
+}
+
+// Test_Validate_ListScope verifies that incomplete pins and conflicting
+// selectors cannot turn a scoped query into an unrestricted scan.
+func Test_Validate_ListScope(t *testing.T) {
+	bad := &l3bpb.ObjectRef{Name: "missing-incarnation"}
+	scope := &l3bpb.ListScope{Service: validVirtualService().Parent}
+	for _, tc := range []struct {
+		name    string
+		request interface{ Validate() error }
+	}{
+		{"module missing pin", &l3bpb.ListModuleConfigsRequest{Module: bad}},
+		{"service missing module pin", &l3bpb.ListServicesRequest{Module: bad}},
+		{"VS missing module pin", &l3bpb.ListVirtualServicesRequest{Module: bad}},
+		{"real missing VS pin", &l3bpb.ListRealsRequest{Scope: &l3bpb.ListScope{Vs: bad}}},
+		{"session missing Service pin", &l3bpb.ListSessionsRequest{Scope: &l3bpb.ListScope{Service: bad}}},
+		{"empty hierarchy", &l3bpb.ListSessionsRequest{Scope: &l3bpb.ListScope{}}},
+		{"all with parent", &l3bpb.ListSessionsRequest{All: true, Scope: scope}},
+		{"named scan with scope", &l3bpb.ListSessionsRequest{Name: "vs", Scope: scope}},
+		{"unknown projection", &l3bpb.ListServicesRequest{Include: []l3bpb.Include{99}}},
+		{"duplicate projection", &l3bpb.ListRealsRequest{Include: []l3bpb.Include{l3bpb.Include_INCLUDE_RUNTIME, l3bpb.Include_INCLUDE_RUNTIME}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) { require.Error(t, tc.request.Validate()) })
+	}
+	require.NoError(t, (&l3bpb.ListSessionsRequest{Scope: scope}).Validate())
+	require.NoError(t, (&l3bpb.ListSessionsRequest{All: true}).Validate())
+}
+
+// Test_Validate_CommitTransaction verifies that zero survives the wire
+// and cannot be mistaken for an omitted weight or applied without a revision.
+func Test_Validate_CommitTransaction(t *testing.T) {
+	weight := &l3bpb.SetWeight{
+		Real:   &l3bpb.RealRef{Key: &l3bpb.RealKey{DestinationAddress: []byte{192, 0, 2, 1}}, Incarnation: []byte("real")},
+		Weight: proto.Uint32(0),
+	}
+	change := &l3bpb.TransactionChange{
+		Target:    &l3bpb.TransactionTarget{Kind: l3bpb.Kind_KIND_VIRTUAL_SERVICE, Name: "vs"},
+		Expected:  &l3bpb.AcceptedVersion{Incarnation: []byte("vs"), Token: []byte("revision")},
+		Operation: &l3bpb.TransactionChange_SetPermanentWeight{SetPermanentWeight: weight},
+	}
+	request := &l3bpb.CommitTransactionRequest{TransactionId: []byte("attempt"), ServerEpoch: []byte("epoch"), ExpiresAtMs: 1, Changes: []*l3bpb.TransactionChange{change}}
+	wire, err := proto.Marshal(request)
+	require.NoError(t, err)
+	var decoded l3bpb.CommitTransactionRequest
+	require.NoError(t, proto.Unmarshal(wire, &decoded))
+	require.NoError(t, decoded.Validate())
+	require.True(t, proto.Equal(request, &decoded))
+	other := proto.CloneOf(change)
+	request.Changes = append(request.Changes, other)
+	require.ErrorContains(t, request.Validate(), "duplicate")
+	other.Operation = &l3bpb.TransactionChange_SetAdmin{SetAdmin: &l3bpb.SetState{Real: weight.Real, Enabled: proto.Bool(false)}}
+	require.NoError(t, request.Validate())
+	other.Expected.Token = []byte("later")
+	require.ErrorContains(t, request.Validate(), "original accepted version")
+	other.Expected = change.Expected
+	resize := &l3bpb.TransactionChange_ResizeSlots{ResizeSlots: 1 << 30}
+	growth := proto.CloneOf(change)
+	growth.Operation = resize
+	request.Changes = []*l3bpb.TransactionChange{growth}
+	require.NoError(t, request.Validate())
+	resize.ResizeSlots = 0
+	require.ErrorContains(t, request.Validate(), "resize_slots must be non-zero")
+	resize.ResizeSlots = (1 << 30) + 1
+	require.ErrorContains(t, request.Validate(), "resize_slots must be at most")
+	resize.ResizeSlots = 64
+	request.Changes = []*l3bpb.TransactionChange{growth, proto.CloneOf(growth)}
+	require.ErrorContains(t, request.Validate(), "duplicate resize")
+	remove := proto.CloneOf(change)
+	remove.Operation = &l3bpb.TransactionChange_RemoveReal{RemoveReal: weight.Real}
+	deletion := proto.CloneOf(change)
+	deletion.Operation = &l3bpb.TransactionChange_Delete{Delete: &l3bpb.DeleteObject{}}
+	for _, conflict := range []*l3bpb.TransactionChange{remove, deletion} {
+		for _, edit := range []*l3bpb.TransactionChange{change, other} {
+			request.Changes = []*l3bpb.TransactionChange{edit, conflict}
+			require.ErrorContains(t, request.Validate(), "conflicting")
+			request.Changes = []*l3bpb.TransactionChange{conflict, edit}
+			require.ErrorContains(t, request.Validate(), "conflicting")
+		}
+	}
+	other.Operation = &l3bpb.TransactionChange_Delete{Delete: &l3bpb.DeleteObject{}}
+	request.Changes = []*l3bpb.TransactionChange{other, proto.CloneOf(other)}
+	require.ErrorContains(t, request.Validate(), "duplicate")
+	request.Changes = []*l3bpb.TransactionChange{change}
+	weight.Weight = nil
+	require.Error(t, request.Validate())
+	weight.Weight = proto.Uint32(0)
+	change.Expected.Token = nil
+	require.Error(t, request.Validate())
+}
+
+// Test_Validate_GetTransaction verifies that a lost reply requires both
+// attempt identifiers and that missing evidence is not a retained rejection.
+func Test_Validate_GetTransaction(t *testing.T) {
+	lookup := &l3bpb.GetTransactionRequest{TransactionId: []byte("attempt"), ServerEpoch: []byte("epoch")}
+	require.NoError(t, lookup.Validate())
+	require.ErrorContains(t, (&l3bpb.GetTransactionRequest{ServerEpoch: lookup.ServerEpoch}).Validate(), "transaction_id")
+	require.ErrorContains(t, (&l3bpb.GetTransactionRequest{TransactionId: lookup.TransactionId}).Validate(), "server_epoch")
+
+	outcome := &l3bpb.TransactionOutcome{TransactionId: lookup.TransactionId, ServerEpoch: lookup.ServerEpoch}
+	outcome.Result = &l3bpb.TransactionOutcome_Rejected{Rejected: &l3bpb.TransactionError{
+		Reason: l3bpb.TransactionReason_TRANSACTION_REASON_STALE_REVISION,
+	}}
+	require.Equal(t, l3bpb.TransactionReason_TRANSACTION_REASON_STALE_REVISION, outcome.GetRejected().GetReason())
+	require.Nil(t, outcome.GetUnavailable())
+
+	outcome.Result = &l3bpb.TransactionOutcome_Unavailable{Unavailable: &l3bpb.TransactionError{
+		Reason: l3bpb.TransactionReason_TRANSACTION_REASON_OUTCOME_UNAVAILABLE,
+	}}
+	require.Equal(t, l3bpb.TransactionReason_TRANSACTION_REASON_OUTCOME_UNAVAILABLE, outcome.GetUnavailable().GetReason())
+	require.Nil(t, outcome.GetRejected())
+}
+
+// Test_Validate_CommitTransaction_PlannedService verifies that a module can
+// pin a new Service in the same batch, but recreation needs a fresh identity.
+func Test_Validate_CommitTransaction_PlannedService(t *testing.T) {
+	grant := &l3bpb.CreationGrant{Permit: []byte("permit"), PlannedIncarnation: []byte("planned"), ExpiresAtMs: 2}
+	create := &l3bpb.CreateObject{
+		Grant: grant,
+		Descriptor_: &l3bpb.ObjectDescriptor{Value: &l3bpb.ObjectDescriptor_Service{Service: &l3bpb.ServiceDescriptor{
+			PolicyRef:      &l3bpb.ObjectRef{Name: "policy", Incarnation: []byte("policy-id")},
+			PolicyRevision: []byte("revision"),
+		}}},
+	}
+	service := &l3bpb.TransactionChange{
+		Target:    &l3bpb.TransactionTarget{Kind: l3bpb.Kind_KIND_SERVICE, Name: "service"},
+		Operation: &l3bpb.TransactionChange_Create{Create: create},
+	}
+	link := &l3bpb.ObjectRef{Name: service.Target.Name, Incarnation: grant.PlannedIncarnation}
+	module := &l3bpb.TransactionChange{
+		Target:   &l3bpb.TransactionTarget{Kind: l3bpb.Kind_KIND_MODULE_CONFIG, Name: "module"},
+		Expected: &l3bpb.AcceptedVersion{Incarnation: []byte("module-id"), Token: []byte("module-revision")},
+		Operation: &l3bpb.TransactionChange_Replace{Replace: &l3bpb.ObjectDescriptor{
+			Value: &l3bpb.ObjectDescriptor_Module{Module: &l3bpb.ModuleDescriptor{Services: []*l3bpb.ObjectRef{link}}},
+		}},
+	}
+	request := &l3bpb.CommitTransactionRequest{
+		TransactionId: []byte("attempt"), ServerEpoch: []byte("epoch"), ExpiresAtMs: 1,
+		Changes: []*l3bpb.TransactionChange{service, module},
+	}
+	require.NoError(t, request.Validate())
+	service.Operation = (*l3bpb.TransactionChange_Create)(nil)
+	require.Error(t, request.Validate())
+	service.Operation = &l3bpb.TransactionChange_Create{Create: create}
+	value := create.Descriptor_.Value
+	create.Descriptor_.Value = (*l3bpb.ObjectDescriptor_Service)(nil)
+	require.Error(t, request.Validate())
+	create.Descriptor_.Value = value
+	require.NoError(t, request.Validate())
+
+	descriptor := module.GetReplace().GetModule()
+	descriptor.Metadata = proto.String(strings.Repeat("x", 257))
+	require.ErrorContains(t, request.Validate(), "metadata")
+	descriptor.Metadata = nil
+	link.Incarnation = nil
+	require.ErrorContains(t, request.Validate(), "incarnation")
+	link.Incarnation = grant.PlannedIncarnation
+
+	service.Operation = &l3bpb.TransactionChange_Recreate{Recreate: create}
+	service.Expected = &l3bpb.AcceptedVersion{Incarnation: []byte("original"), Token: []byte("service-revision")}
+	require.NoError(t, request.Validate())
+	service.Expected.Incarnation = grant.PlannedIncarnation
+	require.ErrorContains(t, request.Validate(), "fresh creation grant")
+}
+
+func Test_Validate_CommitTransaction_InitialState(t *testing.T) {
+	config := validVirtualService()
+	config.SourceBaseIpv4 = []byte{192, 0, 2, 1}
+	key := &l3bpb.RealKey{DestinationAddress: []byte{192, 0, 2, 2}}
+	config.Reals.Members = []*l3bpb.Real{{Key: key, InitialWeight: proto.Uint32(1)}}
+	state := &l3bpb.InitialRealState{Key: proto.CloneOf(key), Enabled: proto.Bool(false)}
+	vs := &l3bpb.VirtualServiceDescriptor{Config: config, InitialStates: []*l3bpb.InitialRealState{state}}
+	create := &l3bpb.CreateObject{
+		Grant:       &l3bpb.CreationGrant{Permit: []byte("permit"), PlannedIncarnation: []byte("new"), ExpiresAtMs: 2},
+		Descriptor_: &l3bpb.ObjectDescriptor{Value: &l3bpb.ObjectDescriptor_Vs{Vs: vs}},
+	}
+	change := &l3bpb.TransactionChange{
+		Target:    &l3bpb.TransactionTarget{Kind: l3bpb.Kind_KIND_VIRTUAL_SERVICE, Name: config.Name},
+		Operation: &l3bpb.TransactionChange_Create{Create: create},
+	}
+	wire, err := proto.Marshal(change)
+	require.NoError(t, err)
+	var decoded l3bpb.TransactionChange
+	require.NoError(t, proto.Unmarshal(wire, &decoded))
+	require.NoError(t, decoded.Validate())
+	require.True(t, proto.Equal(change, &decoded))
+	for _, wrapper := range []proto.Message{create, create.Grant, vs} {
+		wrapper.ProtoReflect().SetUnknown([]byte{0x78, 1})
+		require.ErrorContains(t, change.Validate(), "unknown fields")
+		wrapper.ProtoReflect().SetUnknown(nil)
+	}
+	config.MaxSessionSlots = proto.Uint32(16)
+	vs.InitialSessionSlots = proto.Uint32(17)
+	require.ErrorContains(t, change.Validate(), "rounded initial_session_slots")
+	vs.InitialSessionSlots = nil
+	config.MaxSessionSlots = nil
+	real := &l3bpb.RealRef{Key: proto.CloneOf(key), Incarnation: []byte("real")}
+	weight := &l3bpb.SetWeight{Real: real, Weight: proto.Uint32(0)}
+	admin := &l3bpb.SetState{Real: real, Enabled: proto.Bool(false)}
+	vs.PermanentWeights = []*l3bpb.SetWeight{weight}
+	require.ErrorContains(t, change.Validate(), "existing real")
+	vs.PermanentWeights = nil
+	vs.AdministrativeStates = []*l3bpb.SetState{admin}
+	require.ErrorContains(t, change.Validate(), "existing real")
+	vs.AdministrativeStates = nil
+	vs.RecreateReals = []*l3bpb.RealRef{real}
+	require.ErrorContains(t, change.Validate(), "existing real")
+	vs.RecreateReals = nil
+	state.Key.Port = proto.Uint32(0)
+	require.Error(t, change.Validate())
+	state.Key.Port = nil
+	vs.InitialStates = append(vs.InitialStates, state)
+	require.ErrorContains(t, change.Validate(), "duplicate")
+	vs.InitialStates = vs.InitialStates[:1]
+	change.Expected = &l3bpb.AcceptedVersion{Incarnation: []byte("old"), Token: []byte("rev")}
+	change.Operation = &l3bpb.TransactionChange_Replace{Replace: create.Descriptor_}
+	require.NoError(t, change.Validate())
+	vs.AdministrativeStates = []*l3bpb.SetState{admin}
+	require.ErrorContains(t, change.Validate(), "initial_states")
+	vs.AdministrativeStates = nil
+	vs.RecreateReals = []*l3bpb.RealRef{real}
+	require.ErrorContains(t, change.Validate(), "initial_states")
+	vs.InitialStates = nil
+	require.NoError(t, change.Validate())
+	vs.RecreateReals = append(vs.RecreateReals, real)
+	require.ErrorContains(t, change.Validate(), "duplicate")
+	vs.RecreateReals = vs.RecreateReals[:1]
+	real.Incarnation = nil
+	require.ErrorContains(t, change.Validate(), "incarnation")
+	real.Incarnation = []byte("real")
+	vs.PermanentWeights = []*l3bpb.SetWeight{weight}
+	require.ErrorContains(t, change.Validate(), "conflicting")
+	vs.PermanentWeights = nil
+	real.Key.Port = proto.Uint32(0)
+	require.ErrorContains(t, change.Validate(), "absent from replacement")
+	vs.RecreateReals = nil
+	vs.AdministrativeStates = []*l3bpb.SetState{admin}
+	require.ErrorContains(t, change.Validate(), "absent from replacement")
+	vs.PermanentWeights = []*l3bpb.SetWeight{weight}
+	require.ErrorContains(t, change.Validate(), "weight edit")
+	real.Key.Port = nil
+	require.NoError(t, change.Validate())
+	change.Operation = &l3bpb.TransactionChange_Recreate{Recreate: create}
+	require.ErrorContains(t, change.Validate(), "existing real")
+	vs.PermanentWeights, vs.AdministrativeStates = nil, nil
+	vs.RecreateReals = []*l3bpb.RealRef{real}
+	require.ErrorContains(t, change.Validate(), "existing real")
+	vs.RecreateReals = nil
+	config.MaxSessionSlots = proto.Uint32(16)
+	vs.InitialSessionSlots = proto.Uint32(17)
+	require.ErrorContains(t, change.Validate(), "rounded initial_session_slots")
+}
+
+func Test_Validate_GetTransactionContext_Probes(t *testing.T) {
+	probe := &l3bpb.TransactionProbe{Target: &l3bpb.TransactionTarget{Kind: l3bpb.Kind_KIND_SERVICE, Name: "service"}}
+	request := &l3bpb.GetTransactionContextRequest{Probes: []*l3bpb.TransactionProbe{probe}}
+	require.NoError(t, request.Validate())
+	request.Probes = append(request.Probes, proto.CloneOf(probe))
+	require.ErrorContains(t, request.Validate(), "duplicate target")
+	request.Probes = request.Probes[:1]
+	probe.ResolveIncarnation = []byte{}
+	wire, err := proto.Marshal(request)
+	require.NoError(t, err)
+	var decoded l3bpb.GetTransactionContextRequest
+	require.NoError(t, proto.Unmarshal(wire, &decoded))
+	require.ErrorContains(t, decoded.Validate(), "resolve_incarnation")
+	probe.ResolveIncarnation = []byte("planned")
+	require.NoError(t, request.Validate())
+	probe.RecreateFrom = &l3bpb.AcceptedVersion{Incarnation: []byte("original"), Token: []byte("revision")}
+	require.ErrorContains(t, request.Validate(), "cannot resolve and recreate")
+	probe.ResolveIncarnation = nil
+	require.NoError(t, request.Validate())
+}
+
+func Test_Validate_CommitTransaction_RealReferences(t *testing.T) {
+	config := validVirtualService()
+	config.SourceBaseIpv4 = []byte{192, 0, 2, 1}
+	key := &l3bpb.RealKey{DestinationAddress: []byte{192, 0, 2, 2}}
+	config.Reals.Members = []*l3bpb.Real{{Key: key, InitialWeight: proto.Uint32(1)}}
+	vs := &l3bpb.VirtualServiceDescriptor{Config: config}
+	replace := &l3bpb.TransactionChange{
+		Target:    &l3bpb.TransactionTarget{Kind: l3bpb.Kind_KIND_VIRTUAL_SERVICE, Name: config.Name},
+		Expected:  &l3bpb.AcceptedVersion{Incarnation: []byte("vs"), Token: []byte("revision")},
+		Operation: &l3bpb.TransactionChange_Replace{Replace: &l3bpb.ObjectDescriptor{Value: &l3bpb.ObjectDescriptor_Vs{Vs: vs}}},
+	}
+	real := &l3bpb.RealRef{Key: proto.CloneOf(key), Incarnation: []byte("original")}
+	weight := &l3bpb.SetWeight{Real: real, Weight: proto.Uint32(0)}
+	state := &l3bpb.SetState{Real: proto.CloneOf(real), Enabled: proto.Bool(false)}
+	setWeight, setState := proto.CloneOf(replace), proto.CloneOf(replace)
+	setWeight.Operation = &l3bpb.TransactionChange_SetPermanentWeight{SetPermanentWeight: weight}
+	setState.Operation = &l3bpb.TransactionChange_SetAdmin{SetAdmin: state}
+	check := func(a, b *l3bpb.TransactionChange, want string) {
+		t.Helper()
+		for _, changes := range [][]*l3bpb.TransactionChange{{a, b}, {b, a}} {
+			req := &l3bpb.CommitTransactionRequest{TransactionId: []byte("tx"), ServerEpoch: []byte("epoch"), ExpiresAtMs: 1, Changes: changes}
+			if want == "" {
+				require.NoError(t, req.Validate())
+			} else {
+				require.ErrorContains(t, req.Validate(), want)
+			}
+		}
+	}
+	resize := proto.CloneOf(replace)
+	resize.Operation = &l3bpb.TransactionChange_ResizeSlots{ResizeSlots: 64}
+	check(replace, resize, "")
+	config.MaxSessionSlots = proto.Uint32(64)
+	check(replace, resize, "")
+	config.MaxSessionSlots = proto.Uint32(32)
+	check(replace, resize, "exceeds replacement max_session_slots")
+	resize.Target.Name = "other"
+	check(replace, resize, "")
+	config.MaxSessionSlots = nil
+	remove, add := proto.CloneOf(replace), proto.CloneOf(replace)
+	remove.Operation = &l3bpb.TransactionChange_RemoveReal{RemoveReal: real}
+	add.Operation = &l3bpb.TransactionChange_AddReal{AddReal: &l3bpb.AddReal{Real: proto.CloneOf(config.Reals.Members[0])}}
+	check(replace, add, "entire real collection")
+	check(replace, remove, "entire real collection")
+	check(replace, setWeight, "")
+	vs.InitialStates = []*l3bpb.InitialRealState{{Key: key, Enabled: proto.Bool(true)}}
+	check(replace, setState, "conflicting")
+	check(replace, setWeight, "conflicting")
+	vs.InitialStates = nil
+	vs.RecreateReals = []*l3bpb.RealRef{real}
+	check(replace, setState, "conflicting")
+	check(replace, setWeight, "conflicting")
+	newKey := proto.CloneOf(key)
+	newKey.Port = proto.Uint32(0)
+	config.Reals.Members = append(config.Reals.Members, &l3bpb.Real{Key: newKey, InitialWeight: proto.Uint32(1)})
+	vs.InitialStates = []*l3bpb.InitialRealState{{Key: newKey, Enabled: proto.Bool(true)}}
+	require.NoError(t, replace.Validate())
+	config.Reals.Members = config.Reals.Members[:1]
+	vs.InitialStates, vs.RecreateReals = nil, nil
+	check(remove, remove, "duplicate")
+	check(add, add, "duplicate")
+	check(add, setState, "conflicting")
+	check(remove, setWeight, "conflicting")
+	req := &l3bpb.CommitTransactionRequest{TransactionId: []byte("tx"), ServerEpoch: []byte("epoch"), ExpiresAtMs: 1}
+	req.Changes = []*l3bpb.TransactionChange{add, remove}
+	require.ErrorContains(t, req.Validate(), "conflicting")
+	req.Changes = []*l3bpb.TransactionChange{remove, add}
+	require.NoError(t, req.Validate())
+	add.GetAddReal().AdminEnabled = proto.Bool(false)
+	require.NoError(t, req.Validate())
+	add.GetAddReal().AdminEnabled = proto.Bool(true)
+	require.ErrorContains(t, req.Validate(), "disabled")
+	add.GetAddReal().Real.Key.Port = proto.Uint32(0)
+	require.NoError(t, req.Validate())
+	check(replace, add, "entire real collection")
+	check(setWeight, setState, "")
+	state.Real.Incarnation = []byte("different")
+	check(setWeight, setState, "real incarnation")
+	vs.PermanentWeights = []*l3bpb.SetWeight{weight}
+	check(replace, setState, "real incarnation")
+	vs.AdministrativeStates = []*l3bpb.SetState{state}
+	require.ErrorContains(t, replace.Validate(), "real incarnation")
+	vs.AdministrativeStates = nil
+	state.Real.Incarnation = real.Incarnation
+	check(replace, setState, "")
+	vs.PermanentWeights = nil
+	key.Port = proto.Uint32(0)
+	check(replace, setState, "absent from replacement")
+	check(replace, setWeight, "absent from replacement")
 }

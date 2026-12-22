@@ -10,6 +10,18 @@ option go_package = "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l
 // Object names carry incarnations, mutations require explicit expectations,
 // and reads return bounded pages.
 service L3bService {
+  // GetTransactionContext returns submission bounds and optional creation or ownership evidence.
+  rpc GetTransactionContext(GetTransactionContextRequest) returns (GetTransactionContextResponse);
+
+  // CommitTransaction submits one conditional batch in the selected instance.
+  rpc CommitTransaction(CommitTransactionRequest) returns (TransactionOutcome);
+
+  // GetTransaction looks up the original attempt without repeating publication.
+  rpc GetTransaction(GetTransactionRequest) returns (TransactionOutcome);
+
+  // ListReals returns endpoints with their owning VS identities and revisions.
+  rpc ListReals(ListRealsRequest) returns (ListRealsResponse);
+
   // PrepareCreate issues a permit for a create that does not exist yet.
   rpc PrepareCreate(PrepareCreateRequest) returns (PrepareCreateResponse);
 
@@ -49,7 +61,7 @@ service L3bService {
   // GetVirtualService pages through the accepted export of a virtual service.
   rpc GetVirtualService(GetVirtualServiceRequest) returns (GetVirtualServiceResponse);
 
-  // ListSessions pages through the logical sessions of a virtual service.
+  // ListSessions pages through live sessions in hierarchy order.
   rpc ListSessions(ListSessionsRequest) returns (ListSessionsResponse);
 
   // GetModuleConfig pages through the accepted export of a module
@@ -319,11 +331,133 @@ message SnapshotPage {
   bytes next_cursor = 7;
 }
 
-// InventoryPage is one bounded page of object names.
+// An empty projection requests identities and revisions only. Cursors
+// bind the query and hierarchy identities; zero limit selects server bounds.
+enum Include {
+  INCLUDE_UNSPECIFIED = 0;
+  INCLUDE_CONFIGURATION = 1;
+  INCLUDE_READINESS = 2;
+  INCLUDE_ANNOUNCEMENT = 3;
+  INCLUDE_RUNTIME = 4;
+  INCLUDE_SESSIONS = 5;
+  INCLUDE_TRAFFIC = 6;
+}
+
+message ListScope {
+  ObjectRef module = 1;
+  ObjectRef service = 2;
+  ObjectRef vs = 3;
+}
+
+enum PolicyState {
+  POLICY_STATE_UNSPECIFIED = 0;
+  POLICY_STATE_PENDING = 1;
+  POLICY_STATE_READY = 2;
+  POLICY_STATE_DENY_ALL = 3;
+  POLICY_STATE_ERROR = 4;
+  POLICY_STATE_UNKNOWN = 5;
+}
+
+enum AnnouncementAction {
+  ANNOUNCEMENT_ACTION_UNSPECIFIED = 0;
+  ANNOUNCEMENT_ACTION_ANNOUNCE = 1;
+  ANNOUNCEMENT_ACTION_RENEW = 2;
+  ANNOUNCEMENT_ACTION_WITHDRAW = 3;
+}
+
+message VipObservation {
+  bytes vip = 1;
+  optional bool ready = 2;
+  repeated string readiness_reasons = 3;
+  optional bool announced = 4;
+  AnnouncementAction handoff = 5;
+  optional uint64 handoff_at_ms = 6;
+  string announcement_unavailable_reason = 7;
+}
+
+message ObservationGap {
+  Include projection = 1;
+  string reason = 2;
+  // An empty path supplies the projection-wide fallback. A field-specific
+  // reason takes precedence.
+  //
+  // Use bare proto names for direct Observations fields (packets). For nested
+  // or sibling fields, use dotted proto paths from the containing row or batch:
+  // runtime.selector_weight and runtime.scheduler_eligible on RealRow, or
+  // observations.runtime.publication within Observations. Use zero-based
+  // indices for individual repeated entries (records[0].bytes).
+  string field = 3;
+}
+
+// Absent values are not zero. Times are Unix milliseconds. Traffic counts
+// forwarded packets and bytes after encapsulation, separately from drops.
+message Observations {
+  bytes generation = 1;
+  optional uint64 observed_at_ms = 2;
+  repeated ObservationGap unavailable = 3;
+  optional uint64 sessions = 4;
+  optional uint64 packets = 5;
+  optional uint64 bytes = 6;
+  optional uint64 drops = 7;
+  optional uint32 services = 8;
+  optional uint32 virtual_services = 9;
+  optional uint32 reals = 10;
+  optional uint32 active_reals = 11;
+  optional uint32 vips = 12;
+  optional uint32 ready_vips = 13;
+  optional uint32 announced_vips = 14;
+  repeated VipObservation vip_status = 15;
+  PolicyState policy = 16;
+  VsRuntime runtime = 17;
+  Adoption adoption = 18;
+  optional uint32 enabled_reals = 19;
+  optional uint32 healthy_reals = 20;
+}
+
+message InventoryRow {
+  string name = 1;
+  bytes incarnation = 2;
+  bytes accepted_token = 3;
+  ObjectRef module = 4;
+  ObjectRef service = 5;
+  ObjectDescriptor configuration = 6;
+  Observations observations = 7;
+}
+
 message InventoryPage {
-  repeated ObjectRef members = 1;
-  bool complete = 2;
-  bytes next_cursor = 3;
+  repeated InventoryRow members = 1;
+  PageEnd end = 2;
+  ListScope scope = 3;
+}
+
+message RealRow {
+  ListScope hierarchy = 1;
+  AcceptedVersion accepted_vs = 2;
+  RealRef real = 3;
+  Real configuration = 4;
+  RealRuntime runtime = 5;
+  Observations observations = 6;
+  VsKey vs_key = 7;
+}
+
+message ListRealsRequest {
+  ListScope scope = 1;
+  repeated Include include = 2;
+  uint32 limit = 3;
+  bytes cursor = 4;
+}
+
+message ListRealsResponse {
+  repeated RealRow rows = 1;
+  PageEnd end = 2;
+  ListScope scope = 3;
+}
+
+enum TcpClass {
+  TCP_CLASS_UNSPECIFIED = 0;
+  TCP_CLASS_SYN = 1;
+  TCP_CLASS_ESTABLISHED = 2;
+  TCP_CLASS_TIME_WAIT = 3;
 }
 
 // SessionKey is the logical identity of one session.
@@ -345,20 +479,41 @@ message SessionRecord {
   uint64 expires_at_ms = 19;
   bytes layer_id = 20;
   LayerRole layer_role = 21;
+  optional uint64 created_at_ms = 22;
+  optional TcpClass tcp_class = 23;
+  optional uint64 packets = 24;
+  optional uint64 bytes = 25;
 }
 
-// SessionPage is one bounded page of logical sessions.
-message SessionPage {
+// Clock readings, creation and expiry share one monotonic domain.
+// Layer identities remain present on sparse scans without records.
+message SessionBatch {
   ObjectRef vs = 1;
   bytes chain_id = 2;
   bytes clock_domain = 3;
-  uint64 now_ms = 4;
+  optional uint64 now_ms = 4;
   repeated SessionRecord records = 5;
-  bool complete = 6;
-  bytes next_cursor = 7;
+  bytes front_layer_id = 6;
+  optional bytes back_layer_id = 7;
+  uint32 examined_slots = 8;
+  ObjectRef service = 9;
+  ObjectRef module = 10;
+  AcceptedVersion accepted = 11;
+  // Even empty scans carry generation and Unix observed_at_ms. Unlike
+  // now_ms, this timestamp must not be used to calculate session expiry.
+  Observations observations = 12;
 }
 
-// PageEnd closes a status page.
+// A live scan bounds slots independently of rows. An empty incomplete page
+// still requires continuation. Batches can span virtual services.
+message SessionPage {
+  repeated SessionBatch batches = 1;
+  PageEnd end = 2;
+  ListScope scope = 3;
+  uint32 scan_budget = 4;
+}
+
+// Complete pages have no cursor. Incomplete pages must advance.
 message PageEnd {
   bool complete = 1;
   bytes next_cursor = 2;
@@ -441,15 +596,18 @@ message QuorumObservation {
 // RealRuntime is the runtime state of one real server.
 message RealRuntime {
   RealRef real = 1;
-  bool admin_enabled = 2;
+  optional bool admin_enabled = 2;
   Availability health = 3;
   optional bool health_eligible = 4;
   optional bool effective_enabled = 5;
-  uint32 configured_weight = 6;
+  optional uint32 configured_weight = 6;
   optional uint32 selector_weight = 7;
   bytes publication = 8;
   optional uint64 deadline_ms = 9;
   QuorumObservation quorum = 10;
+  optional uint32 permanent_weight = 11;
+  optional uint32 temporary_weight = 12;
+  optional bool scheduler_eligible = 13;
 }
 
 // VsRuntime is the runtime state of one virtual service.
@@ -526,11 +684,13 @@ message DeleteVirtualServiceRequest {
 // DeleteVirtualServiceResponse is empty on success.
 message DeleteVirtualServiceResponse {}
 
-// ListVirtualServicesRequest pages through the children of one parent.
+// ListVirtualServicesRequest intersects the optional Service and module pins.
 message ListVirtualServicesRequest {
   bytes cursor = 1;
   uint32 limit = 2;
   ObjectRef parent = 3;
+  ObjectRef module = 4;
+  repeated Include include = 5;
 }
 
 // ListVirtualServicesResponse returns one inventory page.
@@ -565,11 +725,13 @@ message UpdateModuleConfigResponse {
   AcceptedVersion accepted = 17;
 }
 
-// ListModuleConfigsRequest pages through the module configuration names.
+// ListModuleConfigsRequest selects all modules or one pinned module.
 message ListModuleConfigsRequest {
   reserved 1 to 16;
   bytes cursor = 17;
   uint32 limit = 18;
+  ObjectRef module = 19;
+  repeated Include include = 20;
 }
 
 // ListModuleConfigsResponse returns one inventory page.
@@ -620,13 +782,19 @@ message GetVirtualServiceResponse {
   SnapshotPage page = 1;
 }
 
-// ListSessionsRequest pages through the sessions of a virtual service.
+// ListSessionsRequest selects a named VS, a pinned hierarchy or all sessions.
 message ListSessionsRequest {
   reserved 1 to 16;
   reserved "service";
   string name = 17;
   bytes cursor = 18;
   uint32 limit = 19;
+  // Select one VS by name or a hierarchy scope. Explicit all is required
+  // for an unrestricted scan. Zero scan limit selects the server budget.
+  ListScope scope = 20;
+  bool all = 21;
+  repeated Include include = 22;
+  uint32 scan_limit = 23;
 }
 
 // ListSessionsResponse returns one session page.
@@ -721,11 +889,13 @@ message DeleteServiceResponse {
   reserved "deleted";
 }
 
-// ListServicesRequest pages through the service names.
+// ListServicesRequest optionally restricts Services to one pinned module.
 message ListServicesRequest {
   reserved 1 to 16;
   bytes cursor = 17;
   uint32 limit = 18;
+  ObjectRef module = 19;
+  repeated Include include = 20;
 }
 
 // ListServicesResponse returns one inventory page.
@@ -862,3 +1032,215 @@ message FlushRealsRequest {}
 
 // FlushRealsResponse confirms that the pending queue is empty.
 message FlushRealsResponse {}
+
+// All transaction RPCs use the selected instance. Identities, epochs and
+// tokens are opaque and nonempty. Absolute times use server Unix milliseconds.
+message TransactionTarget {
+  Kind kind = 1;
+  string name = 2;
+}
+
+// Omit the incarnation to plan creation without reserving the name.
+// Resolve only the original attempted identity; never adopt a namesake.
+message TransactionProbe {
+  TransactionTarget target = 1;
+  optional bytes resolve_incarnation = 2;
+  // A recreate plans a new identity while the old version still exists.
+  AcceptedVersion recreate_from = 3;
+}
+
+message GetTransactionContextRequest {
+  repeated TransactionProbe probes = 1;
+}
+
+message CreationGrant {
+  bytes permit = 1;
+  bytes planned_incarnation = 2;
+  uint64 expires_at_ms = 3;
+}
+
+message OwnershipResolution {
+  bytes resolved_incarnation = 1;
+  optional bytes current_incarnation = 2;
+}
+
+message ProbeResult {
+  TransactionTarget target = 1;
+  oneof result {
+    CreationGrant grant = 2;
+    OwnershipResolution ownership = 3;
+    TransactionError error = 4;
+  }
+}
+
+// One result per distinct probe. Defaults are 64 MiB each for the entire
+// unary request and deduplication store, with ten minutes of retention.
+message GetTransactionContextResponse {
+  bytes server_epoch = 1;
+  uint64 server_time_ms = 2;
+  uint64 latest_expiry_ms = 3;
+  uint64 max_request_bytes = 4;
+  uint64 deduplication_bytes = 5;
+  uint64 retention_ms = 6;
+  repeated ProbeResult results = 7;
+}
+
+// The L3B operator owns this reference. ACL publication must match both
+// the pinned Service and policy revision before traffic can be admitted.
+message ServiceDescriptor {
+  ObjectRef policy_ref = 1;
+  bytes policy_revision = 2;
+}
+
+// Ordered, unique, exclusive Service links. An empty list detaches all.
+message ModuleDescriptor {
+  repeated ObjectRef services = 1;
+  optional string metadata = 2;
+}
+
+// A new real has no incarnation yet. Require an explicit boolean and
+// match the full endpoint key, including port presence.
+message InitialRealState {
+  RealKey key = 1;
+  optional bool enabled = 2;
+}
+
+// Require parent identity and an explicit real collection. Initial slots
+// apply only on creation. Surviving keys retain state and permanent weights
+// unless explicitly edited under their original real identities. Replacement
+// defines the entire collection and excludes add_real and remove_real.
+message VirtualServiceDescriptor {
+  VirtualService config = 1;
+  optional uint32 initial_session_slots = 2;
+  repeated SetWeight permanent_weights = 3;
+  repeated SetState administrative_states = 4;
+  // At most once per new member. On replace the publisher must verify
+  // that the full key was absent from the original revision.
+  repeated InitialRealState initial_states = 5;
+  // Replace only. The publisher must match each original RealRef and
+  // create a fresh disabled incarnation for its full key in config.
+  // Neither list permits other edits to the same key.
+  repeated RealRef recreate_reals = 6;
+}
+
+message ObjectDescriptor {
+  oneof value {
+    ServiceDescriptor service = 1;
+    ModuleDescriptor module = 2;
+    VirtualServiceDescriptor vs = 3;
+  }
+}
+
+message CreateObject {
+  CreationGrant grant = 1;
+  ObjectDescriptor descriptor = 2;
+}
+
+message AddReal {
+  Real real = 1;
+  optional bool admin_enabled = 2;
+}
+
+// Payload kind must match the target. Require the original accepted version
+// for every operation except create. Recreate needs a fresh grant and carries
+// no bindings forward. Real edits and growth target the owning VS.
+// Removing the original RealRef then adding the same full key (including
+// port presence) creates a new disabled incarnation. Omit admin_enabled or
+// set it to false. No other edit may target that key in this transaction.
+message TransactionChange {
+  TransactionTarget target = 1;
+  AcceptedVersion expected = 2;
+  oneof operation {
+    CreateObject create = 3;
+    ObjectDescriptor replace = 4;
+    DeleteObject delete = 5;
+    CreateObject recreate = 6;
+    AddReal add_real = 7;
+    RealRef remove_real = 8;
+    SetState set_admin = 9;
+    SetWeight set_permanent_weight = 10;
+    uint32 resize_slots = 11;
+  }
+}
+
+message DeleteObject {}
+
+// Submit once as an ordered, nonempty atomic batch. Reject duplicate or
+// conflicting edits. Persist all fields before sending; an identical retry
+// within the original epoch and expiry cannot publish twice.
+message CommitTransactionRequest {
+  bytes transaction_id = 1;
+  bytes server_epoch = 2;
+  uint64 expires_at_ms = 3;
+  repeated TransactionChange changes = 4;
+}
+
+message GetTransactionRequest {
+  bytes transaction_id = 1;
+  bytes server_epoch = 2;
+}
+
+enum TransactionReason {
+  TRANSACTION_REASON_UNSPECIFIED = 0;
+  TRANSACTION_REASON_INVALID_CONFIGURATION = 1;
+  TRANSACTION_REASON_TARGET_ABSENT = 2;
+  TRANSACTION_REASON_NAME_OCCUPIED = 3;
+  TRANSACTION_REASON_STALE_IDENTITY = 4;
+  TRANSACTION_REASON_STALE_REVISION = 5;
+  TRANSACTION_REASON_WRONG_OWNER = 6;
+  TRANSACTION_REASON_TRANSACTION_BUSY = 7;
+  TRANSACTION_REASON_REQUEST_TOO_LARGE = 8;
+  TRANSACTION_REASON_DEDUPLICATION_FULL = 9;
+  TRANSACTION_REASON_EXPIRED = 10;
+  TRANSACTION_REASON_EPOCH_CHANGED = 11;
+  TRANSACTION_REASON_ID_REUSE = 12;
+  TRANSACTION_REASON_OUTCOME_UNAVAILABLE = 13;
+  TRANSACTION_REASON_INVALID_PERMIT = 14;
+}
+
+message FieldViolation {
+  string field = 1;
+  string description = 2;
+}
+
+message TransactionError {
+  TransactionReason reason = 1;
+  TransactionTarget target = 2;
+  RealRef real = 3;
+  repeated FieldViolation violations = 4;
+  AcceptedVersion expected = 5;
+  AcceptedVersion actual = 6;
+  optional uint32 change_index = 7;
+  ObjectRef owner = 8;
+}
+
+message TargetResult {
+  TransactionTarget target = 1;
+  oneof result {
+    AcceptedVersion accepted = 2;
+    bytes deleted_incarnation = 3;
+  }
+}
+
+// Publication confirms acceptance, not worker adoption.
+message TransactionReceipt {
+  bytes published_generation = 1;
+  repeated TargetResult targets = 2;
+}
+
+message TransactionPending {}
+
+// Only a pre-acceptance busy refusal allows automatic delayed retry.
+// Refusal concerns this submission alone. After reply loss look up the
+// original ID and epoch. Unavailable evidence never proves rejection.
+message TransactionOutcome {
+  bytes transaction_id = 1;
+  bytes server_epoch = 2;
+  oneof result {
+    TransactionPending pending = 3;
+    TransactionReceipt applied = 4;
+    TransactionError rejected = 5;
+    TransactionError refused_before_acceptance = 6;
+    TransactionError unavailable = 7;
+  }
+}

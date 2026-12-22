@@ -63,8 +63,8 @@ func Test_L3B_Traffic(t *testing.T) {
 		result, err := client.ListSessions(ctx, &pb.ListSessionsRequest{Name: "tcp6"})
 		require.NoError(t, err)
 		require.NoError(t, result.Page.Validate())
-		require.True(t, result.Page.Complete)
-		require.Empty(t, result.Page.Records)
+		require.True(t, result.Page.End.Complete)
+		require.Empty(t, result.Page.Batches[0].Records)
 		t.Log("malformed MSS tail: no TCP6 session")
 		return
 	case "parents-before", "parents-created", "parents-removed":
@@ -251,9 +251,9 @@ func Test_L3B_Traffic(t *testing.T) {
 					require.Equal(t, codes.Unavailable, status.Code(err), "%v", err)
 				} else {
 					require.NoError(t, result.Page.Validate())
-					require.True(t, result.Page.Complete)
-					require.LessOrEqual(t, len(result.Page.Records), count)
-					if len(result.Page.Records) == count {
+					require.True(t, result.Page.End.Complete)
+					require.LessOrEqual(t, len(result.Page.Batches[0].Records), count)
+					if len(result.Page.Batches[0].Records) == count {
 						return result.Page
 					}
 				}
@@ -304,23 +304,23 @@ func Test_L3B_Traffic(t *testing.T) {
 			}
 			// The original UDP key also has a copy in the previous layer.
 			before := pins(3)
-			for _, row := range before.Records[:2] {
+			for _, row := range before.Batches[0].Records[:2] {
 				require.Equal(t, pb.LayerRole_LAYER_ROLE_FRONT, row.LayerRole)
 				require.True(t, proto.Equal(real, row.Real))
 			}
-			require.Equal(t, pb.LayerRole_LAYER_ROLE_BACK, before.Records[2].LayerRole)
+			require.Equal(t, pb.LayerRole_LAYER_ROLE_BACK, before.Batches[0].Records[2].LayerRole)
 			if !paired {
 				data, err := os.ReadFile("/run/l3b-removed")
 				require.NoError(t, err)
 				var previous pb.SessionPage
 				require.NoError(t, proto.Unmarshal(data, &previous))
-				require.Equal(t, previous.ChainId, before.ChainId)
-				require.True(t, proto.Equal(previous.Records[2], before.Records[2]))
-				for idx, row := range before.Records[:2] {
-					old := previous.Records[idx]
+				require.Equal(t, previous.Batches[0].ChainId, before.Batches[0].ChainId)
+				require.True(t, proto.Equal(previous.Batches[0].Records[2], before.Batches[0].Records[2]))
+				for idx, row := range before.Batches[0].Records[:2] {
+					old := previous.Batches[0].Records[idx]
 					require.True(t, proto.Equal(old.Key, row.Key))
 					require.Equal(t, old.LayerId, row.LayerId)
-					require.Greater(t, old.ExpiresAtMs, before.NowMs)
+					require.Greater(t, old.ExpiresAtMs, before.Batches[0].GetNowMs())
 					require.NotEqual(t, old.Real.Incarnation, row.Real.Incarnation)
 				}
 				t.Log("both live UDP flows moved to the survivor; back unchanged")
@@ -345,11 +345,11 @@ func Test_L3B_Traffic(t *testing.T) {
 				require.Empty(t, current.Page.VsState.HealthActivationId)
 			}
 			after := pins(3)
-			require.Equal(t, before.ChainId, after.ChainId)
-			for idx, row := range after.Records {
-				require.True(t, proto.Equal(before.Records[idx].Real, row.Real))
-				require.True(t, proto.Equal(before.Records[idx].Key, row.Key))
-				require.Equal(t, before.Records[idx].LayerId, row.LayerId)
+			require.Equal(t, before.Batches[0].ChainId, after.Batches[0].ChainId)
+			for idx, row := range after.Batches[0].Records {
+				require.True(t, proto.Equal(before.Batches[0].Records[idx].Real, row.Real))
+				require.True(t, proto.Equal(before.Batches[0].Records[idx].Key, row.Key))
+				require.Equal(t, before.Batches[0].Records[idx].LayerId, row.LayerId)
 			}
 			last := waitForTraffic(end)
 			if paired {
@@ -372,19 +372,19 @@ func Test_L3B_Traffic(t *testing.T) {
 		require.NoError(t, err)
 		end := incoming()
 		after := pins(4)
-		require.NotEqual(t, before.ChainId, after.ChainId)
-		for idx, previous := range before.Records {
-			back := after.Records[idx+2]
+		require.NotEqual(t, before.Batches[0].ChainId, after.Batches[0].ChainId)
+		for idx, previous := range before.Batches[0].Records {
+			back := after.Batches[0].Records[idx+2]
 			require.Equal(t, pb.LayerRole_LAYER_ROLE_BACK, back.LayerRole)
 			require.Equal(t, previous.LayerId, back.LayerId)
 			require.True(t, proto.Equal(previous.Key, back.Key))
 			require.True(t, proto.Equal(real, back.Real))
 			require.GreaterOrEqual(t, back.ExpiresAtMs, previous.ExpiresAtMs)
-			position := slices.IndexFunc(after.Records[:2], func(row *pb.SessionRecord) bool {
+			position := slices.IndexFunc(after.Batches[0].Records[:2], func(row *pb.SessionRecord) bool {
 				return proto.Equal(row.Key, back.Key)
 			})
 			require.NotEqual(t, -1, position, "no front copy for %v", back.Key)
-			front := after.Records[position]
+			front := after.Batches[0].Records[position]
 			require.Equal(t, pb.LayerRole_LAYER_ROLE_FRONT, front.LayerRole)
 			require.NotEqual(t, back.LayerId, front.LayerId)
 			require.True(t, proto.Equal(back.Real, front.Real))
@@ -637,9 +637,9 @@ func Test_L3B_Traffic(t *testing.T) {
 	require.NoError(t, err)
 	page := result.GetPage()
 	require.NoError(t, page.Validate())
-	require.True(t, page.GetComplete())
+	require.True(t, page.GetEnd().GetComplete())
 	if step == "empty" {
-		require.Empty(t, page.Records)
+		require.Empty(t, page.Batches[0].Records)
 		return
 	}
 	if step == "resize" || step == "recover" || step == "repin" || step == "both-unchanged" {
@@ -655,13 +655,13 @@ func Test_L3B_Traffic(t *testing.T) {
 		require.Greater(t, back.ExpiresAtMs, now, "back expired before %s", step)
 		t.Logf("%s: back still live for %d ms", step, back.ExpiresAtMs-now)
 		if step == "resize" {
-			require.Len(t, page.Records, 1)
-			require.True(t, proto.Equal(&back, page.Records[0]))
+			require.Len(t, page.Batches[0].Records, 1)
+			require.True(t, proto.Equal(&back, page.Batches[0].Records[0]))
 			return
 		}
-		require.Len(t, page.Records, 2)
-		require.True(t, proto.Equal(&back, page.Records[1]))
-		front := page.Records[0]
+		require.Len(t, page.Batches[0].Records, 2)
+		require.True(t, proto.Equal(&back, page.Batches[0].Records[1]))
+		front := page.Batches[0].Records[0]
 		require.Equal(t, pb.LayerRole_LAYER_ROLE_FRONT, front.LayerRole)
 		require.True(t, proto.Equal(back.Key, front.Key))
 		require.True(t, proto.Equal(back.Real, front.Real))
@@ -682,8 +682,8 @@ func Test_L3B_Traffic(t *testing.T) {
 		require.Equal(t, prior, encoded)
 		return
 	}
-	require.Len(t, page.Records, 1)
-	row := page.Records[0]
+	require.Len(t, page.Batches[0].Records, 1)
+	row := page.Batches[0].Records[0]
 	require.True(t, proto.Equal(real, row.Real))
 	require.Equal(t, []byte{10, 0, 0, 1}, row.Key.Client)
 	require.Equal(t, []byte{198, 51, 100, 10}, row.Key.Vip)

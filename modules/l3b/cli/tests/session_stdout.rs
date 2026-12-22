@@ -199,21 +199,55 @@ struct SessionRecord {
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
-struct SessionPage {
+struct AcceptedVersion {
+    #[prost(bytes = "vec", tag = "1")]
+    incarnation: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    token: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct SessionBatch {
     #[prost(message, optional, tag = "1")]
     vs: Option<ObjectRef>,
     #[prost(bytes = "vec", tag = "2")]
     chain_id: Vec<u8>,
     #[prost(bytes = "vec", tag = "3")]
     clock_domain: Vec<u8>,
-    #[prost(uint64, tag = "4")]
-    now_ms: u64,
+    #[prost(uint64, optional, tag = "4")]
+    now_ms: Option<u64>,
     #[prost(message, repeated, tag = "5")]
     records: Vec<SessionRecord>,
-    #[prost(bool, tag = "6")]
-    complete: bool,
-    #[prost(bytes = "vec", tag = "7")]
-    next_cursor: Vec<u8>,
+    #[prost(bytes = "vec", tag = "6")]
+    front_layer_id: Vec<u8>,
+    #[prost(uint32, tag = "8")]
+    examined_slots: u32,
+    #[prost(message, optional, tag = "9")]
+    service: Option<ObjectRef>,
+    #[prost(message, optional, tag = "11")]
+    accepted: Option<AcceptedVersion>,
+    #[prost(message, optional, tag = "12")]
+    observations: Option<yanet_cli_l3b::l3bpb_v2::Observations>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct ListScope {
+    #[prost(message, optional, tag = "2")]
+    service: Option<ObjectRef>,
+    #[prost(message, optional, tag = "3")]
+    vs: Option<ObjectRef>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct SessionPage {
+    #[prost(message, repeated, tag = "1")]
+    batches: Vec<SessionBatch>,
+    #[prost(message, optional, tag = "2")]
+    end: Option<PageEnd>,
+    #[prost(message, optional, tag = "3")]
+    scope: Option<ListScope>,
+    #[prost(uint32, tag = "4")]
+    scan_budget: u32,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -239,11 +273,23 @@ struct ListVirtualServicesResponse {
 #[derive(Clone, PartialEq, prost::Message)]
 struct InventoryPage {
     #[prost(message, repeated, tag = "1")]
-    members: Vec<ObjectRef>,
-    #[prost(bool, tag = "2")]
-    complete: bool,
+    members: Vec<InventoryRow>,
+    #[prost(message, optional, tag = "2")]
+    end: Option<PageEnd>,
+    #[prost(message, optional, tag = "3")]
+    scope: Option<ListScope>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct InventoryRow {
+    #[prost(string, tag = "1")]
+    name: String,
+    #[prost(bytes = "vec", tag = "2")]
+    incarnation: Vec<u8>,
     #[prost(bytes = "vec", tag = "3")]
-    next_cursor: Vec<u8>,
+    accepted_token: Vec<u8>,
+    #[prost(message, optional, tag = "5")]
+    service: Option<ObjectRef>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -331,18 +377,28 @@ fn page(name: &str, records: Vec<SessionRecord>) -> Vec<u8> {
 fn page_of(name: &str, records: Vec<SessionRecord>, complete: bool, next_cursor: Vec<u8>) -> Vec<u8> {
     use prost::Message as _;
 
+    let vs = Some(ObjectRef { name: name.to_owned(), incarnation: vec![1] });
     ListSessionsResponse {
         page: Some(SessionPage {
-            vs: Some(ObjectRef {
-                name: name.to_owned(),
-                incarnation: vec![1],
-            }),
-            chain_id: vec![2],
-            clock_domain: vec![3],
-            now_ms: 1,
-            records,
-            complete,
-            next_cursor,
+            batches: vec![SessionBatch {
+                vs: vs.clone(),
+                chain_id: vec![2],
+                clock_domain: vec![3],
+                now_ms: Some(1),
+                front_layer_id: vec![1],
+                examined_slots: records.len() as u32,
+                service: Some(ObjectRef { name: "parent".into(), incarnation: vec![4] }),
+                accepted: Some(AcceptedVersion { incarnation: vec![1], token: vec![5] }),
+                observations: Some(yanet_cli_l3b::l3bpb_v2::Observations {
+                    generation: vec![6],
+                    observed_at_ms: Some(0),
+                    ..Default::default()
+                }),
+                records,
+            }],
+            end: Some(PageEnd { complete, next_cursor }),
+            scope: Some(ListScope { vs, service: None }),
+            scan_budget: 64,
         }),
     }
     .encode_to_vec()
@@ -413,7 +469,20 @@ async fn json_reply(response: Vec<u8>, args: &[&str], success: bool) -> serde_js
 
 #[tokio::test]
 async fn test_json_status_suppresses_unobserved_fields() {
+    use prost::Message as _;
+    use yanet_cli_l3b::l3bpb_v2 as pb;
+
     let args = ["vs", "status", "vs0", "--incarnation", "BA=="];
+    let mut reply = pb::GetVirtualServiceStatusResponse::decode(live_status_page().as_slice()).unwrap();
+    let data = json_reply(reply.encode_to_vec(), &args, true).await;
+    assert!(data["reals"][0]["admin_enabled"].is_null());
+    assert!(data["reals"][0]["configured_weight"].is_null());
+    let row = &mut reply.page.as_mut().unwrap().reals[0];
+    row.admin_enabled = Some(false);
+    row.configured_weight = Some(0);
+    let data = json_reply(reply.encode_to_vec(), &args, true).await;
+    assert_eq!(false, data["reals"][0]["admin_enabled"]);
+    assert_eq!(0, data["reals"][0]["configured_weight"]);
     for response in [phase_status_page(1), token_status_page(1)] {
         let data = json_reply(response, &args, true).await;
         let state = data["vs_state"].as_object().unwrap();
@@ -528,6 +597,58 @@ async fn test_lab_reads_return_structured_identities() {
         tokio::select! {
             result = server => panic!("server stopped: {result:?}"),
             () = run => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_session_evidence_before_output() {
+    use prost::Message as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("cli.yaml");
+    fs::write(&config, "{}").unwrap();
+    let original = page_of("vs0", vec![record(vec![1])], false, vec![7]);
+    let cases = [
+        (Some(0), 1, 1, vec![7], ""),
+        (None, 1, 1, vec![7], "missing session observation time"),
+        (Some(1), 0, 1, vec![7], "invalid session scan counts"),
+        (Some(1), 1, 2, vec![7], "invalid session scan counts"),
+        (Some(1), 1, 0, vec![7], "invalid session scan counts"),
+        (Some(1), 1, 1, vec![8], "repeated session cursor"),
+        (Some(1), 1, 1, vec![7; 1025], "continuation exceeds"),
+    ]
+    .into_iter()
+    .map(|(now, budget, examined, cursor, error)| {
+        let mut response = ListSessionsResponse::decode(original.as_slice()).unwrap();
+        let page = response.page.as_mut().unwrap();
+        page.batches[0].now_ms = now;
+        page.batches[0].examined_slots = examined;
+        page.scan_budget = budget;
+        page.end.as_mut().unwrap().next_cursor = cursor;
+        (response, error)
+    });
+    let mut empty = ListSessionsResponse::decode(page_of("vs0", vec![], false, vec![7]).as_slice()).unwrap();
+    empty.page.as_mut().unwrap().batches[0].observations = None;
+    for (response, error) in cases.chain([(empty, "missing session observations")]) {
+        let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let endpoint = format!("grpc://{}", incoming.local_addr().unwrap());
+        let server = Server::builder()
+            .add_service(Page(Arc::new(response.encode_to_vec())))
+            .serve_with_incoming(incoming);
+        let output = tokio::select! {
+            result = server => panic!("the stand-in stopped: {result:?}"),
+            result = run(&["list-sessions"], &config, &endpoint, "json", &["--cursor=CA=="]) => result,
+        };
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if error.is_empty() {
+            assert!(output.status.success(), "{stderr}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("\"now_ms\":0"));
+        } else {
+            assert!(!output.status.success(), "{error}");
+            assert!(output.stdout.is_empty(), "{error}");
+            assert!(stderr.contains(error), "{stderr}");
+            assert!(!stderr.contains("--cursor="), "{stderr}");
         }
     }
 }
@@ -690,6 +811,7 @@ async fn test_status_explains_failed_readiness() {
         (pb::ReadinessScope::Serving, pb::Availability::Available),
         (pb::ReadinessScope::Selection, pb::Availability::Available),
         (pb::ReadinessScope::Session, pb::Availability::Unavailable),
+        (pb::ReadinessScope::Publication, pb::Availability::Unavailable),
     ]
     .into_iter()
     .map(|(scope, availability)| pb::ReadinessGroup {
@@ -713,6 +835,11 @@ async fn test_status_explains_failed_readiness() {
     assert_eq!(code, Some(0), "{report}");
     assert!(report.contains("not ready") && report.contains("selection"), "{report}");
     assert!(!report.contains("session") && !report.contains("BQ=="), "{report}");
+    assert!(
+        report.contains("Publication") && report.contains("unavailable"),
+        "{report}"
+    );
+    assert!(!report.contains("selection, publication"), "{report}");
     assert!(report.contains("12,345"), "{report}");
 }
 
@@ -1036,22 +1163,31 @@ async fn test_a_filtered_inventory_keeps_its_filter_in_the_hint() {
 
     // The hint is the only place a script learns how to continue, so a dropped
     // filter would silently continue a different inventory.
-    let page = ListVirtualServicesResponse {
+    let service = Some(ObjectRef { name: "parent".to_owned(), incarnation: vec![5] });
+    let mut page = ListVirtualServicesResponse {
         page: Some(InventoryPage {
-            members: vec![ObjectRef {
+            members: vec![InventoryRow {
                 name: "vs0".to_owned(),
                 incarnation: vec![4],
+                accepted_token: vec![1],
+                service: service.clone(),
             }],
-            complete: false,
-            next_cursor: vec![9],
+            end: Some(PageEnd { complete: false, next_cursor: vec![9] }),
+            scope: Some(ListScope { service, vs: None }),
         }),
-    }
-    .encode_to_vec();
+    };
+    let valid = page.encode_to_vec();
+    page.page.as_mut().unwrap().members[0].service.as_mut().unwrap().incarnation = vec![6];
+    let wrong = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let wrong_endpoint = format!("grpc://{}", wrong.local_addr().unwrap());
+    let wrong_server = Server::builder()
+        .add_service(Page(Arc::new(page.encode_to_vec())))
+        .serve_with_incoming(wrong);
 
     let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let endpoint = format!("grpc://{}", incoming.local_addr().unwrap());
     let server = Server::builder()
-        .add_service(Page(Arc::new(page)))
+        .add_service(Page(Arc::new(valid)))
         .serve_with_incoming(incoming);
 
     let directory = tempfile::tempdir().unwrap();
@@ -1071,9 +1207,27 @@ async fn test_a_filtered_inventory_keeps_its_filter_in_the_hint() {
         assert!(stdout.contains("vs0"), "{stdout}");
         assert!(stderr.contains("--cursor=CQ=="), "{stderr}");
         assert!(stderr.contains("--parent=parent --parent-incarnation=BQ=="), "{stderr}");
+
+        for unready in [false, true] {
+            let mut args = vec!["--parent", "parent", "--parent-incarnation", "BQ=="];
+            if unready {
+                args.push("--unready");
+            }
+            let refused = run_list(&config, &wrong_endpoint, &args).await;
+            assert!(!refused.status.success());
+            assert!(refused.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&refused.stderr).contains("wrong inventory parent"));
+
+            args.push("--cursor=CQ==");
+            let repeated = run_list(&config, &endpoint, &args).await;
+            assert!(!repeated.status.success());
+            assert!(repeated.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&repeated.stderr).contains("repeated inventory cursor"));
+        }
     };
 
     tokio::select! {
+        result = wrong_server => panic!("the wrong-parent stand-in stopped: {result:?}"),
         result = server => panic!("the stand-in stopped: {result:?}"),
         () = run => {}
     }
@@ -1169,6 +1323,28 @@ async fn test_deleted_incarnation_status_renders_through_the_binary() {
         result = server => panic!("the stand-in stopped: {result:?}"),
         () = run => {}
     }
+}
+
+#[tokio::test]
+async fn test_empty_verbose_session_page_reports_clock_and_cursor() {
+    let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let endpoint = format!("grpc://{}", incoming.local_addr().unwrap());
+    let server = Server::builder()
+        .add_service(Page(Arc::new(page_of("vs0", vec![], false, vec![7]))))
+        .serve_with_incoming(incoming);
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("cli.yaml");
+    fs::write(&config, "{}").unwrap();
+    let output = tokio::select! {
+        result = server => panic!("server stopped: {result:?}"),
+        result = run(&["list-sessions", "-v"], &config, &endpoint, "human", &[]) => result,
+    };
+    assert!(output.status.success() && output.stdout.is_empty(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("now_ms=1 clock_domain=Aw==") && stderr.contains("--cursor="),
+        "{stderr}"
+    );
 }
 
 /// A truncated page must still hand its cursor to a JSON consumer: the rows go

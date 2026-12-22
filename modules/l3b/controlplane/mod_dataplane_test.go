@@ -219,14 +219,14 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 		packet := gopacket.NewPacket(result.Output[0], layers.LayerTypeEthernet, gopacket.Default)
 		require.Equal(t, family.real, packet.NetworkLayer().NetworkFlow().Dst().String())
 		page := read(nil, 1)
-		require.Len(t, page.Records, 1)
-		require.EqualValues(t, 12345, page.Records[0].Key.GetClientPort())
-		require.Equal(t, netip.MustParseAddr(family.real).AsSlice(), page.Records[0].Real.Key.DestinationAddress)
-		require.GreaterOrEqual(t, page.Records[0].ExpiresAtMs, started+60000)
-		require.LessOrEqual(t, page.Records[0].ExpiresAtMs, page.NowMs+60000)
+		require.Len(t, page.Batches[0].Records, 1)
+		require.EqualValues(t, 12345, page.Batches[0].Records[0].Key.GetClientPort())
+		require.Equal(t, netip.MustParseAddr(family.real).AsSlice(), page.Batches[0].Records[0].Real.Key.DestinationAddress)
+		require.GreaterOrEqual(t, page.Batches[0].Records[0].ExpiresAtMs, started+60000)
+		require.LessOrEqual(t, page.Batches[0].Records[0].ExpiresAtMs, page.Batches[0].GetNowMs()+60000)
 		counts := nativeServiceCounts(t, instance, objectName)
 		require.EqualValues(t, 1, counts["incoming"])
-		realCounter := fmt.Sprintf("real/%x", page.Records[0].Real.Incarnation)
+		realCounter := fmt.Sprintf("real/%x", page.Batches[0].Records[0].Real.Incarnation)
 		require.EqualValues(t, 1, counts[realCounter])
 		observed, err := client.GetVirtualServiceStatus(ctx, &pb.GetVirtualServiceStatusRequest{Name: family.name})
 		require.NoError(t, err)
@@ -260,8 +260,8 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 			counts = moved
 		}
 		unchanged := read(nil, 10)
-		require.Len(t, unchanged.Records, 1)
-		require.True(t, proto.Equal(page.Records[0], unchanged.Records[0]))
+		require.Len(t, unchanged.Batches[0].Records, 1)
+		require.True(t, proto.Equal(page.Batches[0].Records[0], unchanged.Batches[0].Records[0]))
 		syn := nativeFrame(t, ipv6, layers.IPProtocolTCP, source, destination, 54321, 80)
 		result, err = dataplane.Round(1, 0, syn)
 		require.NoError(t, err)
@@ -284,7 +284,7 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 		descriptor, _, _, err := pb.DecodeVirtualServiceExport(current.Page.Chunk)
 		require.NoError(t, err)
 		require.EqualValues(t, 1024, descriptor.GetMaxSessionSlots())
-		weighted, err := client.UpdateRealServerWeight(ctx, &pb.UpdateRealServerWeightRequest{Name: family.name, ExpectedToken: current.Page.Accepted.Token, Targets: []*pb.SetWeight{{Real: page.Records[0].Real, Weight: new(uint32(0))}}})
+		weighted, err := client.UpdateRealServerWeight(ctx, &pb.UpdateRealServerWeightRequest{Name: family.name, ExpectedToken: current.Page.Accepted.Token, Targets: []*pb.SetWeight{{Real: page.Batches[0].Records[0].Real, Weight: new(uint32(0))}}})
 		require.NoError(t, err)
 		sent := map[string][2]uint64{}
 		traffic := []string{"forwarded", "incoming", realCounter, realCounter + "/incoming"}
@@ -312,10 +312,10 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 		}
 
 		first := read(nil, 1)
-		require.Len(t, first.Records, 1)
-		require.NotEmpty(t, first.NextCursor)
-		previous := read(first.NextCursor, 1)
-		require.Len(t, previous.Records, 1)
+		require.Len(t, first.Batches[0].Records, 1)
+		require.NotEmpty(t, first.End.NextCursor)
+		previous := read(first.End.NextCursor, 1)
+		require.Len(t, previous.Batches[0].Records, 1)
 		descriptor.Metadata = new("updated")
 		descriptor.SessionTimeouts = &pb.SessionTimeouts{
 			Tcp:            new(uint32(9000)),
@@ -325,38 +325,38 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 		}
 		replaced, err := client.UpdateVirtualService(ctx, &pb.UpdateVirtualServiceRequest{Vs: descriptor, ExpectedToken: weighted.GetAccepted().GetToken()})
 		require.NoError(t, err)
-		second := read(first.NextCursor, 1)
-		require.True(t, second.Complete)
-		require.Len(t, second.Records, 1)
-		require.EqualValues(t, 54321, second.Records[0].Key.GetClientPort())
-		require.Equal(t, previous.Records[0].ExpiresAtMs, second.Records[0].ExpiresAtMs)
+		second := read(first.End.NextCursor, 1)
+		require.True(t, second.End.Complete)
+		require.Len(t, second.Batches[0].Records, 1)
+		require.EqualValues(t, 54321, second.Batches[0].Records[0].Key.GetClientPort())
+		require.Equal(t, previous.Batches[0].Records[0].ExpiresAtMs, second.Batches[0].Records[0].ExpiresAtMs)
 		require.Equal(t, counts, nativeServiceCounts(t, instance, objectName))
 		grown, err := client.ResizeVirtualServiceSessions(ctx, &pb.ResizeVirtualServiceSessionsRequest{Name: family.name, ExpectedToken: replaced.GetAccepted().GetToken(), NewSlots: new(uint32(65))})
 		require.NoError(t, err)
 		require.NotEqual(t, replaced.GetAccepted().GetToken(), grown.GetAccepted().GetToken())
-		_, err = client.ListSessions(ctx, &pb.ListSessionsRequest{Name: family.name, Cursor: first.NextCursor})
+		_, err = client.ListSessions(ctx, &pb.ListSessionsRequest{Name: family.name, Cursor: first.End.NextCursor})
 		require.Equal(t, codes.Aborted, status.Code(err))
 		back := read(nil, 10)
-		require.Len(t, back.Records, 2)
-		require.Equal(t, pb.LayerRole_LAYER_ROLE_BACK, back.Records[0].LayerRole)
-		require.Equal(t, first.Records[0].LayerId, back.Records[0].LayerId)
+		require.Len(t, back.Batches[0].Records, 2)
+		require.Equal(t, pb.LayerRole_LAYER_ROLE_BACK, back.Batches[0].Records[0].LayerRole)
+		require.Equal(t, first.Batches[0].Records[0].LayerId, back.Batches[0].Records[0].LayerId)
 		result, err = dataplane.Round(0, 0, admitted)
 		require.NoError(t, err)
 		require.Empty(t, result.Drop)
 		require.Len(t, result.Output, 1)
 
 		promoted := read(nil, 10)
-		require.Len(t, promoted.Records, 3)
-		require.Equal(t, pb.LayerRole_LAYER_ROLE_FRONT, promoted.Records[0].LayerRole)
-		require.True(t, proto.Equal(first.Records[0].Real, promoted.Records[0].Real))
-		require.True(t, proto.Equal(back.Records[0], promoted.Records[1]))
+		require.Len(t, promoted.Batches[0].Records, 3)
+		require.Equal(t, pb.LayerRole_LAYER_ROLE_FRONT, promoted.Batches[0].Records[0].LayerRole)
+		require.True(t, proto.Equal(first.Batches[0].Records[0].Real, promoted.Batches[0].Records[0].Real))
+		require.True(t, proto.Equal(back.Batches[0].Records[0], promoted.Batches[0].Records[1]))
 		_, err = client.DeleteVirtualService(ctx, &pb.DeleteVirtualServiceRequest{Name: family.name, ExpectedToken: grown.GetAccepted().GetToken()})
 		require.Equal(t, codes.FailedPrecondition, status.Code(err))
 
 		_, err = client.UpdateRealServerWeight(ctx, &pb.UpdateRealServerWeightRequest{
 			Name:          family.name,
 			ExpectedToken: grown.GetAccepted().GetToken(),
-			Targets:       []*pb.SetWeight{{Real: page.Records[0].Real, Weight: new(uint32(1))}},
+			Targets:       []*pb.SetWeight{{Real: page.Batches[0].Records[0].Real, Weight: new(uint32(1))}},
 		})
 		require.NoError(t, err)
 		// A separate flow keeps the earlier physical front and back copies out of the comparison.
@@ -364,10 +364,10 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 		deadline := func() uint64 {
 			t.Helper()
 			snapshot := read(nil, 10)
-			require.True(t, snapshot.Complete)
-			for _, record := range snapshot.Records {
+			require.True(t, snapshot.End.Complete)
+			for _, record := range snapshot.Batches[0].Records {
 				if record.Key.GetClientPort() == clientPort {
-					require.Greater(t, record.ExpiresAtMs, snapshot.NowMs)
+					require.Greater(t, record.ExpiresAtMs, snapshot.Batches[0].GetNowMs())
 					return record.ExpiresAtMs
 				}
 			}

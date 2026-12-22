@@ -24,6 +24,9 @@ fn main() -> ExitCode {
 }
 
 async fn run(cmd: Cmd) -> Result<ExitCode, Error> {
+    if matches!(cmd.globals.format, CommonFormat::Json) {
+        log::set_max_level(log::LevelFilter::Off);
+    }
     let mut recovery = None;
     match v2::run(&cmd.globals.connection, cmd.mode, &mut recovery).await {
         Ok(()) => Ok(ExitCode::SUCCESS),

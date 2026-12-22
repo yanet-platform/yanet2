@@ -191,10 +191,10 @@ func checkPublishedSelector(t *testing.T, checkWLC, checkSwitch bool) {
 		require.Equal(t, activation, status.VsState.HealthActivationId)
 		for idx, row := range status.Reals {
 			require.True(t, proto.Equal(refs[idx], row.Real))
-			require.True(t, row.AdminEnabled)
+			require.Equal(t, new(true), row.AdminEnabled)
 			require.True(t, row.GetHealthEligible())
 			require.Equal(t, now+uint64(assignment.Checks[idx].MaxAgeMs), row.GetDeadlineMs())
-			require.Equal(t, weights[idx], row.ConfiguredWeight)
+			require.Equal(t, new(weights[idx]), row.ConfiguredWeight)
 		}
 		generation, err := dataplane.Instance().Pin()
 		require.NoError(t, err)
@@ -280,8 +280,8 @@ func checkPublishedSelector(t *testing.T, checkWLC, checkSwitch bool) {
 		t.Helper()
 		result, err := client.ListSessions(ctx, &pb.ListSessionsRequest{Name: ref.Name})
 		require.NoError(t, err)
-		require.True(t, result.GetPage().GetComplete())
-		return result.GetPage().GetRecords()
+		require.True(t, result.GetPage().GetEnd().GetComplete())
+		return result.GetPage().Batches[0].GetRecords()
 	}
 	old := list()
 	require.Len(t, old, 3)
@@ -442,7 +442,7 @@ func checkPublishedSelector(t *testing.T, checkWLC, checkSwitch bool) {
 		beforeRestart := list()
 		startedPage, err := client.ListSessions(ctx, &pb.ListSessionsRequest{Name: ref.Name, Limit: 1})
 		require.NoError(t, err)
-		require.NotEmpty(t, startedPage.Page.NextCursor)
+		require.NotEmpty(t, startedPage.Page.End.NextCursor)
 		// Reopen health on the successor so it publishes its own working selector.
 		owner, err := agent.Attach(instance, "l3b", 16<<20)
 		require.NoError(t, err)
@@ -458,7 +458,7 @@ func checkPublishedSelector(t *testing.T, checkWLC, checkSwitch bool) {
 		})
 		require.NoError(t, err)
 		require.NotEqual(t, token, current.Page.AcceptedToken)
-		stale, err := successor.ListSessions(ctx, &pb.ListSessionsRequest{Name: ref.Name, Cursor: startedPage.Page.NextCursor})
+		stale, err := successor.ListSessions(ctx, &pb.ListSessionsRequest{Name: ref.Name, Cursor: startedPage.Page.End.NextCursor})
 		require.Equal(t, codes.Aborted, status.Code(err))
 		require.Nil(t, stale)
 		fresh := current.Page.VsState.HealthActivationId
@@ -497,14 +497,14 @@ func checkPublishedSelector(t *testing.T, checkWLC, checkSwitch bool) {
 			response, err := successor.ListSessions(ctx, &pb.ListSessionsRequest{Name: ref.Name, Cursor: cursor, Limit: limit})
 			require.NoError(t, err)
 			require.NoError(t, response.Page.Validate())
-			require.True(t, proto.Equal(ref, response.Page.Vs))
+			require.True(t, proto.Equal(ref, response.Page.Batches[0].Vs))
 			return response.Page
 		}
 		physical := func() []*pb.SessionRecord {
 			t.Helper()
 			page := readPage(nil, 0)
-			require.True(t, page.Complete)
-			return page.Records
+			require.True(t, page.End.Complete)
+			return page.Batches[0].Records
 		}
 		require.True(t, slices.EqualFunc(beforeRestart, physical(), func(left, right *pb.SessionRecord) bool {
 			return proto.Equal(left, right)
@@ -624,25 +624,25 @@ func checkPublishedSelector(t *testing.T, checkWLC, checkSwitch bool) {
 		require.Same(t, front, table.Table.Head.Load().Next.Load())
 		// The continuation must skip later front inserts even at the layer boundary.
 		firstPage := readPage(nil, 1)
-		require.Len(t, firstPage.Records, 1)
-		require.True(t, proto.Equal(demoted[0], firstPage.Records[0]))
-		require.NotEmpty(t, firstPage.NextCursor)
+		require.Len(t, firstPage.Batches[0].Records, 1)
+		require.True(t, proto.Equal(demoted[0], firstPage.Batches[0].Records[0]))
+		require.NotEmpty(t, firstPage.End.NextCursor)
 		require.Equal(t, next, packetOn(1, 12346))
 		require.Equal(t, latest.Gen.Gen, atomic.LoadUint64(&workers[1].Get().Gen))
 		check(1, 2)
 		require.Equal(t, first, packetOn(0, 12350))
-		middle := readPage(firstPage.NextCursor, 2)
-		require.Equal(t, firstPage.ChainId, middle.ChainId)
-		require.Len(t, middle.Records, 2)
-		require.NotEmpty(t, middle.NextCursor)
+		middle := readPage(firstPage.End.NextCursor, 2)
+		require.Equal(t, firstPage.Batches[0].ChainId, middle.Batches[0].ChainId)
+		require.Len(t, middle.Batches[0].Records, 2)
+		require.NotEmpty(t, middle.End.NextCursor)
 		require.Equal(t, next, packetOn(1, 12351))
 		check(2, 3)
-		last := readPage(middle.NextCursor, 0)
-		require.Equal(t, firstPage.ChainId, last.ChainId)
-		require.True(t, last.Complete)
-		require.Empty(t, last.NextCursor)
-		require.Len(t, last.Records, 3)
-		for idx, row := range slices.Concat(middle.Records, last.Records) {
+		last := readPage(middle.End.NextCursor, 0)
+		require.Equal(t, firstPage.Batches[0].ChainId, last.Batches[0].ChainId)
+		require.True(t, last.End.Complete)
+		require.Empty(t, last.End.NextCursor)
+		require.Len(t, last.Batches[0].Records, 3)
+		for idx, row := range slices.Concat(middle.Batches[0].Records, last.Batches[0].Records) {
 			require.True(t, proto.Equal(demoted[idx+1], row))
 		}
 		require.Len(t, physical(), 9)

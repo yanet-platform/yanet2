@@ -188,8 +188,8 @@ func Test_L3B_TunnelGatewayPin(t *testing.T) {
 			require.Equal(t, original, send(12345, first))
 			sessions, err := client.ListSessions(ctx, &pb.ListSessionsRequest{Name: service.Name, Limit: 10})
 			require.NoError(t, err)
-			require.Len(t, sessions.Page.Records, 2)
-			for _, record := range sessions.Page.Records {
+			require.Len(t, sessions.Page.Batches[0].Records, 2)
+			for _, record := range sessions.Page.Batches[0].Records {
 				if record.Key.GetClientPort() == 12345 {
 					require.True(t, proto.Equal(first, record.Real))
 					return

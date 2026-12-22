@@ -122,13 +122,13 @@ func Test_L3BModule_ResizeSessionsThroughGateway(t *testing.T) {
 		require.NoError(t, err)
 		page := result.GetPage()
 		require.NoError(t, page.Validate())
-		require.True(t, proto.Equal(ref, page.GetVs()))
+		require.True(t, proto.Equal(ref, page.Batches[0].GetVs()))
 		return page
 	}
 	first := list(nil, 1)
-	require.NotEmpty(t, first.NextCursor)
+	require.NotEmpty(t, first.End.NextCursor)
 	old := list(nil, 0)
-	require.Len(t, old.Records, 2)
+	require.Len(t, old.Batches[0].Records, 2)
 	generation := func() uint64 {
 		t.Helper()
 		value, err := dataplane.Instance().PublishedGeneration()
@@ -154,14 +154,14 @@ func Test_L3BModule_ResizeSessionsThroughGateway(t *testing.T) {
 	require.True(t, proto.Equal(original, resize(original, new(uint32(64)), codes.OK)))
 	require.Equal(t, before, generation())
 	checkVersion(original, 64, nil)
-	continued := list(first.NextCursor, 2)
-	require.Len(t, continued.Records, 1)
-	require.True(t, proto.Equal(old.Records[1], continued.Records[0]))
+	continued := list(first.End.NextCursor, 2)
+	require.Len(t, continued.Batches[0].Records, 1)
+	require.True(t, proto.Equal(old.Batches[0].Records[1], continued.Batches[0].Records[0]))
 	t.Log("raw shrink refused, equal capacity preserved version, generation and cursor")
 	grown := resize(original, new(uint32(65)), codes.OK)
 	require.NotEqual(t, original.Token, grown.Token)
 	checkVersion(grown, 128, new(uint32(64)))
-	stale, err := client.ListSessions(ctx, &pb.ListSessionsRequest{Name: name, Cursor: first.NextCursor})
+	stale, err := client.ListSessions(ctx, &pb.ListSessionsRequest{Name: name, Cursor: first.End.NextCursor})
 	require.Equal(t, codes.Aborted, status.Code(err), "%v", err)
 	require.Nil(t, stale)
 	after := generation()
@@ -179,15 +179,15 @@ func Test_L3BModule_ResizeSessionsThroughGateway(t *testing.T) {
 	require.NotNil(t, table)
 	back := table.Table.Head.Load().Next.Load()
 	require.NotNil(t, back)
-	require.Equal(t, max(old.Records[0].ExpiresAtMs, old.Records[1].ExpiresAtMs), statemap.MaxDeadline(back))
-	require.NotEqual(t, old.ChainId, current.ChainId)
-	require.Len(t, current.Records, 2)
-	for idx, record := range old.Records {
+	require.Equal(t, max(old.Batches[0].Records[0].ExpiresAtMs, old.Batches[0].Records[1].ExpiresAtMs), statemap.MaxDeadline(back))
+	require.NotEqual(t, old.Batches[0].ChainId, current.Batches[0].ChainId)
+	require.Len(t, current.Batches[0].Records, 2)
+	for idx, record := range old.Batches[0].Records {
 		require.Equal(t, pb.LayerRole_LAYER_ROLE_FRONT, record.LayerRole)
 		require.True(t, proto.Equal(states[idx].Real, record.Real))
 		expected := proto.CloneOf(record)
 		expected.LayerRole = pb.LayerRole_LAYER_ROLE_BACK
-		require.True(t, proto.Equal(expected, current.Records[idx]), "unexpected back record: %v", current.Records[idx])
+		require.True(t, proto.Equal(expected, current.Batches[0].Records[idx]), "unexpected back record: %v", current.Batches[0].Records[idx])
 	}
 	t.Log("65 rounded to 128, stale token and cursor refused, second growth blocked, both pins and module binding preserved")
 }

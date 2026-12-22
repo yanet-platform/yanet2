@@ -106,8 +106,13 @@ func (m *recordingBackend) OpenHealthStream(
 // with its continuation intact.
 func Test_ServiceV2_ListSessions_DelegatesRequestUnchanged(t *testing.T) {
 	page := sessionPage()
-	page.Complete = false
-	page.NextCursor = []byte("next")
+	page.End.Complete = false
+	page.End.NextCursor = []byte("next")
+	page.Batches[0].Observations.Unavailable = []*l3bpb.ObservationGap{
+		{Projection: l3bpb.Include_INCLUDE_TRAFFIC, Reason: "counters unavailable"},
+		{Projection: l3bpb.Include_INCLUDE_TRAFFIC, Field: "packets", Reason: "counter reset"},
+		{Projection: l3bpb.Include_INCLUDE_TRAFFIC, Field: "bytes", Reason: "counter not supported"},
+	}
 	response := &l3bpb.ListSessionsResponse{Page: page}
 	backend := &recordingBackend{response: response}
 	service := l3b.NewServiceV2(backend)
@@ -121,15 +126,24 @@ func Test_ServiceV2_ListSessions_DelegatesRequestUnchanged(t *testing.T) {
 	require.NoError(t, err)
 	require.Same(t, response, actual)
 	require.Same(t, request, backend.sessions)
+	wire, err := proto.Marshal(actual)
+	require.NoError(t, err)
+	var decoded l3bpb.ListSessionsResponse
+	require.NoError(t, proto.Unmarshal(wire, &decoded))
+	require.True(t, proto.Equal(page, decoded.Page))
 }
 
 // sessionPage returns a complete empty page with a valid readback context.
 func sessionPage() *l3bpb.SessionPage {
+	ref := &l3bpb.ObjectRef{Name: "vs-1", Incarnation: []byte{0, 0, 0, 0, 0, 0, 0, 1}}
 	return &l3bpb.SessionPage{
-		Vs:          &l3bpb.ObjectRef{Name: "vs-1", Incarnation: []byte{0, 0, 0, 0, 0, 0, 0, 1}},
-		ChainId:     []byte("chain"),
-		ClockDomain: []byte("clock"),
-		Complete:    true,
+		Scope: &l3bpb.ListScope{Vs: ref}, End: &l3bpb.PageEnd{Complete: true}, ScanBudget: 2,
+		Batches: []*l3bpb.SessionBatch{{
+			Vs: proto.CloneOf(ref), Service: &l3bpb.ObjectRef{Name: "parent", Incarnation: []byte{1}},
+			Accepted:     &l3bpb.AcceptedVersion{Incarnation: ref.Incarnation, Token: []byte{1}},
+			Observations: &l3bpb.Observations{Generation: []byte("gen"), ObservedAtMs: proto.Uint64(0)},
+			NowMs:        proto.Uint64(0), ChainId: []byte("chain"), ClockDomain: []byte("clock"), FrontLayerId: []byte("front"), BackLayerId: []byte("back"), ExaminedSlots: 2,
+		}},
 	}
 }
 
@@ -154,58 +168,130 @@ func sessionRecord() *l3bpb.SessionRecord {
 // Test_ServiceV2_ListSessions_RejectsUnusableResponse verifies that callers
 // receive no rows or usable cursor when any evidence in the page is invalid.
 func Test_ServiceV2_ListSessions_RejectsUnusableResponse(t *testing.T) {
+	page := sessionPage()
+	gap := &l3bpb.ObservationGap{Projection: l3bpb.Include_INCLUDE_TRAFFIC, Reason: "offline"}
+	page.Batches[0].Observations.Unavailable = []*l3bpb.ObservationGap{gap}
+	require.NoError(t, page.Validate())
+	gap.ProtoReflect().SetUnknown([]byte{0x78, 1})
+	for _, invalid := range []*l3bpb.ObservationGap{
+		nil, gap, {Reason: "offline"}, {Projection: 99, Reason: "offline"}, {Projection: l3bpb.Include_INCLUDE_TRAFFIC},
+	} {
+		page.Batches[0].Observations.Unavailable[0] = invalid
+		require.Error(t, page.Validate())
+	}
+
 	cases := []struct {
 		name   string
 		mutate func(*l3bpb.ListSessionsResponse)
 	}{
 		{"missing page", func(response *l3bpb.ListSessionsResponse) { response.Page = nil }},
-		{"wrong VS", func(response *l3bpb.ListSessionsResponse) { response.Page.Vs.Name = "other" }},
-		{"missing VS incarnation", func(response *l3bpb.ListSessionsResponse) {
-			response.Page.Vs.Incarnation = nil
+		{"wrong VS", func(response *l3bpb.ListSessionsResponse) { response.Page.Batches[0].Vs.Name = "other" }},
+		{"wrong scoped VS", func(response *l3bpb.ListSessionsResponse) {
+			response.Page.Scope.Vs.Name = "other"
+			response.Page.Batches[0].Vs.Name = "other"
 		}},
-		{"missing chain", func(response *l3bpb.ListSessionsResponse) { response.Page.ChainId = nil }},
-		{"missing clock domain", func(response *l3bpb.ListSessionsResponse) { response.Page.ClockDomain = nil }},
-		{"missing continuation", func(response *l3bpb.ListSessionsResponse) { response.Page.Complete = false }},
+		{"scan budget exceeded", func(response *l3bpb.ListSessionsResponse) { response.Page.ScanBudget = 1 }},
+		{"future creation", func(response *l3bpb.ListSessionsResponse) {
+			response.Page.Batches[0].Records[0].CreatedAtMs = proto.Uint64(1)
+		}},
+		{"unknown TCP class", func(response *l3bpb.ListSessionsResponse) {
+			response.Page.Batches[0].Records[0].TcpClass = l3bpb.TcpClass(99).Enum()
+		}},
+		{"unspecified TCP class", func(response *l3bpb.ListSessionsResponse) {
+			response.Page.Batches[0].Records[0].TcpClass = l3bpb.TcpClass(0).Enum()
+		}},
+		{"UDP with TCP class", func(response *l3bpb.ListSessionsResponse) {
+			row := response.Page.Batches[0].Records[0]
+			row.Key.Protocol = l3bpb.Transport_TRANSPORT_UDP
+			row.TcpClass = l3bpb.TcpClass_TCP_CLASS_SYN.Enum()
+		}},
+		{"missing VS incarnation", func(response *l3bpb.ListSessionsResponse) {
+			response.Page.Batches[0].Vs.Incarnation = nil
+		}},
+		{"missing chain", func(response *l3bpb.ListSessionsResponse) { response.Page.Batches[0].ChainId = nil }},
+		{"missing generation", func(response *l3bpb.ListSessionsResponse) { response.Page.Batches[0].Observations.Generation = nil }},
+		{"missing Unix time", func(response *l3bpb.ListSessionsResponse) { response.Page.Batches[0].Observations.ObservedAtMs = nil }},
+		{"missing observation time", func(response *l3bpb.ListSessionsResponse) { response.Page.Batches[0].NowMs = nil }},
+		{"unknown page end field", func(response *l3bpb.ListSessionsResponse) {
+			response.Page.End.ProtoReflect().SetUnknown([]byte{0x78, 1})
+		}},
+		{"unknown accepted field", func(response *l3bpb.ListSessionsResponse) {
+			response.Page.Batches[0].Accepted.ProtoReflect().SetUnknown([]byte{0x78, 1})
+		}},
+		{"missing clock domain", func(response *l3bpb.ListSessionsResponse) { response.Page.Batches[0].ClockDomain = nil }},
+		{"missing continuation", func(response *l3bpb.ListSessionsResponse) { response.Page.End.Complete = false }},
 		{"continuation after completion", func(response *l3bpb.ListSessionsResponse) {
-			response.Page.NextCursor = []byte("next")
+			response.Page.End.NextCursor = []byte("next")
 		}},
 		{"nonadvancing continuation", func(response *l3bpb.ListSessionsResponse) {
-			response.Page.Complete = false
-			response.Page.NextCursor = []byte("start")
+			response.Page.End.Complete = false
+			response.Page.End.NextCursor = []byte("start")
 		}},
 		{"invalid record", func(response *l3bpb.ListSessionsResponse) {
-			response.Page.Records = []*l3bpb.SessionRecord{{}}
+			response.Page.Batches[0].Records = []*l3bpb.SessionRecord{{}}
 		}},
 		{"missing layer", func(response *l3bpb.ListSessionsResponse) {
-			response.Page.Records[0].LayerId = nil
+			response.Page.Batches[0].Records[0].LayerId = nil
 		}},
 		{"unknown layer role", func(response *l3bpb.ListSessionsResponse) {
-			response.Page.Records[0].LayerRole = 99
+			response.Page.Batches[0].Records[0].LayerRole = 99
 		}},
 		{"exact expiry", func(response *l3bpb.ListSessionsResponse) {
-			response.Page.NowMs = response.Page.Records[0].GetExpiresAtMs()
+			response.Page.Batches[0].NowMs = proto.Uint64(response.Page.Batches[0].Records[0].GetExpiresAtMs())
 		}},
 		{"one role has two identities", func(response *l3bpb.ListSessionsResponse) {
 			other := sessionRecord()
 			other.LayerId = []byte("another-front")
-			response.Page.Records = append(response.Page.Records, other)
+			response.Page.Batches[0].Records = append(response.Page.Batches[0].Records, other)
+		}},
+		{"empty batch with identical layers", func(response *l3bpb.ListSessionsResponse) {
+			batch := response.Page.Batches[0]
+			batch.Records = nil
+			batch.BackLayerId = batch.FrontLayerId
 		}},
 		{"two roles share one identity", func(response *l3bpb.ListSessionsResponse) {
 			other := sessionRecord()
 			other.LayerRole = l3bpb.LayerRole_LAYER_ROLE_BACK
-			response.Page.Records = append(response.Page.Records, other)
+			response.Page.Batches[0].Records = append(response.Page.Batches[0].Records, other)
 		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			response := &l3bpb.ListSessionsResponse{Page: sessionPage()}
-			response.Page.Records = []*l3bpb.SessionRecord{sessionRecord()}
+			response.Page.Batches[0].Records = []*l3bpb.SessionRecord{sessionRecord()}
 			tc.mutate(response)
 			service := l3b.NewServiceV2(&recordingBackend{response: response})
 			actual, err := service.ListSessions(t.Context(), &l3bpb.ListSessionsRequest{
 				Name:   "vs-1",
 				Cursor: []byte("start"),
 			})
+			require.Equal(t, codes.Unavailable, status.Code(err))
+			require.Nil(t, actual)
+		})
+	}
+}
+
+func Test_ServiceV2_ListSessions_NamedPageBounds(t *testing.T) {
+	empty := sessionPage()
+	empty.Batches = nil
+	two := sessionPage()
+	two.Batches[0].ExaminedSlots = 1
+	two.Batches = append(two.Batches, proto.CloneOf(two.Batches[0]))
+	overLimit := sessionPage()
+	other := sessionRecord()
+	other.Key.Client = []byte{192, 0, 2, 3}
+	overLimit.Batches[0].Records = []*l3bpb.SessionRecord{sessionRecord(), other}
+	unscoped := sessionPage()
+	unscoped.Scope = &l3bpb.ListScope{}
+	for name, page := range map[string]*l3bpb.SessionPage{
+		"no batches": empty, "two batches": two, "over record limit": overLimit,
+		"unscoped": unscoped,
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.NoError(t, page.Validate())
+			backend := &recordingBackend{response: &l3bpb.ListSessionsResponse{Page: page}}
+			service := l3b.NewServiceV2(backend)
+			actual, err := service.ListSessions(t.Context(), &l3bpb.ListSessionsRequest{Name: "vs-1", Limit: 1})
 			require.Equal(t, codes.Unavailable, status.Code(err))
 			require.Nil(t, actual)
 		})
@@ -220,13 +306,13 @@ func Test_ServiceV2_ListSessions_PreservesLayerCopies(t *testing.T) {
 	back.LayerId = []byte("back")
 	back.LayerRole = l3bpb.LayerRole_LAYER_ROLE_BACK
 	page := sessionPage()
-	page.Records = []*l3bpb.SessionRecord{front, back}
+	page.Batches[0].Records = []*l3bpb.SessionRecord{front, back}
 	response := &l3bpb.ListSessionsResponse{Page: page}
 	service := l3b.NewServiceV2(&recordingBackend{response: response})
 	actual, err := service.ListSessions(t.Context(), &l3bpb.ListSessionsRequest{Name: "vs-1"})
 	require.NoError(t, err)
 	require.Same(t, response, actual)
-	require.Nil(t, actual.GetPage().GetRecords()[0].GetKey().ClientPort)
+	require.Nil(t, actual.GetPage().Batches[0].GetRecords()[0].GetKey().ClientPort)
 }
 
 // Test_ServiceV2_ListSessions_PreservesBackendStatus verifies that a backend
@@ -279,4 +365,11 @@ func Test_ServiceV2_RegisterService_ServesV2Name(t *testing.T) {
 	require.Equal(t, []string{l3bpb.L3BService_ServiceDesc.ServiceName},
 		service.ServicesNames())
 	require.Len(t, serviceInfo, 1)
+}
+
+func Test_SessionPage_EmptyScanScope(t *testing.T) {
+	page := &l3bpb.SessionPage{End: &l3bpb.PageEnd{Complete: true}, ScanBudget: 1}
+	require.ErrorContains(t, page.Validate(), "scope")
+	page.Scope = &l3bpb.ListScope{}
+	require.NoError(t, page.Validate())
 }

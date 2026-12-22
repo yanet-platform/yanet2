@@ -59,11 +59,16 @@ pub fn reals(rows: &[pb::RealRuntime]) {
             .expect("validated real key");
         table.push_record([
             endpoint(&address_text(&key.destination_address), key.port),
-            if item.admin_enabled { "enabled" } else { "disabled" }.to_owned(),
+            match item.admin_enabled {
+                Some(true) => "enabled",
+                Some(false) => "disabled",
+                None => "-",
+            }
+            .to_owned(),
             availability_name(item.health).to_owned(),
             yes_no(item.health_eligible).to_owned(),
             yes_no(item.effective_enabled).to_owned(),
-            item.configured_weight.to_string(),
+            observed(item.configured_weight),
             observed(item.selector_weight),
         ]);
     }
@@ -99,6 +104,13 @@ pub fn status(page: &pb::VsStatusPage, name: &str, parent: &str, retained: bool)
             .collect::<Vec<_>>();
         if !blockers.is_empty() {
             summary = summary.row("Not ready", blockers.join(", "));
+        }
+        if ready == Some(false)
+            && state.readiness.iter().any(|g| {
+                g.scope() == pb::ReadinessScope::Publication && g.availability() == pb::Availability::Unavailable
+            })
+        {
+            summary = summary.row("Publication", "unavailable");
         }
         summary = summary.row("Front slots", format_number(state.front_slots.into()));
         if let Some(occupied) = state.front_occupied_slots {

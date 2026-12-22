@@ -149,7 +149,7 @@ func checkGatewayL3BHealth(t *testing.T, scenario string) {
 		page := read()
 		require.Len(t, page.Reals, 1)
 		row := page.Reals[0]
-		require.False(t, row.AdminEnabled)
+		require.Equal(t, new(false), row.AdminEnabled)
 		result, err := client.UpdateRealServerState(ctx, &pb.UpdateRealServerStateRequest{
 			Name: ref.Name, ExpectedToken: token, Targets: []*pb.SetState{{Real: row.Real, Enabled: new(true)}},
 		})
@@ -164,7 +164,7 @@ func checkGatewayL3BHealth(t *testing.T, scenario string) {
 		require.Len(t, page.Reals, 1)
 		row := page.Reals[0]
 		require.True(t, proto.Equal(real, row.Real))
-		require.True(t, row.AdminEnabled)
+		require.Equal(t, new(true), row.AdminEnabled)
 		require.Equal(t, &active, row.HealthEligible)
 		require.Equal(t, &active, row.EffectiveEnabled)
 		require.Equal(t, active, row.GetSelectorWeight() > 0)
@@ -302,8 +302,8 @@ func checkGatewayL3BHealth(t *testing.T, scenario string) {
 	packet(12345, true)
 	sessions, err := client.ListSessions(ctx, &pb.ListSessionsRequest{Name: ref.Name})
 	require.NoError(t, err)
-	require.Len(t, sessions.GetPage().GetRecords(), 1)
-	pin := sessions.GetPage().GetRecords()[0]
+	require.Len(t, sessions.GetPage().Batches[0].GetRecords(), 1)
+	pin := sessions.GetPage().Batches[0].GetRecords()[0]
 	require.True(t, proto.Equal(real, pin.GetReal()))
 	require.EqualValues(t, 12345, pin.GetKey().GetClientPort())
 	require.Greater(t, pin.GetExpiresAtMs(), active.GetDeadlineMs())

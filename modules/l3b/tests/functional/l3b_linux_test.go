@@ -395,8 +395,8 @@ func Test_L3bBackend_AllocationFailurePreservesActiveState(t *testing.T) {
 				t.Helper()
 				view, err := backend.ListSessions(ctx, &pb.ListSessionsRequest{Name: "svc"})
 				require.NoError(t, err)
-				require.True(t, view.Page.Complete)
-				return view.Page.Records
+				require.True(t, view.Page.End.Complete)
+				return view.Page.Batches[0].Records
 			}
 			for idx := range 3 {
 				accepted, sessions := read(), list()
@@ -413,7 +413,7 @@ func Test_L3bBackend_AllocationFailurePreservesActiveState(t *testing.T) {
 				members, err := backend.ListVirtualServices(ctx, &pb.ListVirtualServicesRequest{})
 				require.NoError(t, err)
 				require.Len(t, members.Page.Members, 1)
-				require.True(t, proto.Equal(ref, members.Page.Members[0]))
+				require.True(t, proto.Equal(ref, &pb.ObjectRef{Name: members.Page.Members[0].Name, Incarnation: members.Page.Members[0].Incarnation}))
 				preserved := list()
 				require.Len(t, preserved, len(sessions))
 				for idx, row := range sessions {

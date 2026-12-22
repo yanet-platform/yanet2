@@ -232,7 +232,7 @@ func Test_ModulePublisher_GrowthCommit(t *testing.T) {
 	require.Equal(t, beforeUnlink.Page.Accepted.Token, page.Page.Accepted.Token)
 	unlinked, err := current.ListSessions(ctx, &pb.ListSessionsRequest{Name: name})
 	require.NoError(t, err)
-	require.NotEqual(t, chain.Page.ChainId, unlinked.Page.ChainId)
+	require.NotEqual(t, chain.Page.Batches[0].ChainId, unlinked.Page.Batches[0].ChainId)
 	request.ExpectedToken, request.NewSlots = page.GetPage().Accepted.Token, new(uint32(256))
 	_, err = current.ResizeVirtualServiceSessions(ctx, request)
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))

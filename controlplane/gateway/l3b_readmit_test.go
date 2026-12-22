@@ -50,10 +50,12 @@ func checkGatewayReadmit(t *testing.T, ctx context.Context, client pb.L3BService
 		require.NoError(t, err)
 		return ms
 	}
-	require.True(t, original.GetComplete())
-	require.Len(t, original.Records, 1)
-	require.NotEmpty(t, original.ChainId)
-	require.NotEmpty(t, original.Records[0].LayerId)
+	require.True(t, original.GetEnd().GetComplete())
+	require.Len(t, original.Batches[0].Records, 1)
+	require.NotEmpty(t, original.Batches[0].ChainId)
+	require.NotEmpty(t, original.Batches[0].Records[0].LayerId)
+	require.NotEmpty(t, original.Batches[0].Observations.GetGeneration())
+	require.Positive(t, original.Batches[0].Observations.GetObservedAtMs())
 	row := op.VIPService{
 		VIP:             netip.MustParseAddr("192.0.2.20"),
 		Module:          "test",
@@ -75,7 +77,7 @@ func checkGatewayReadmit(t *testing.T, ctx context.Context, client pb.L3BService
 	full := &pb.ModuleConfig{
 		Name:     row.Module,
 		Metadata: new("retained"),
-		Bindings: &pb.BindingList{Members: []*pb.ObjectRef{original.Vs, keep}},
+		Bindings: &pb.BindingList{Members: []*pb.ObjectRef{original.Batches[0].Vs, keep}},
 	}
 	initial, err := op.ReadServingTarget(ctx, client, row)
 	require.NoError(t, err)
@@ -95,13 +97,24 @@ func checkGatewayReadmit(t *testing.T, ctx context.Context, client pb.L3BService
 		require.NoError(t, err)
 		require.EqualValues(t, len(body), page.TotalBytes)
 		require.Equal(t, body, page.Chunk)
+		start := uint64(time.Now().UnixMilli())
 		sessions, err := client.ListSessions(ctx, &pb.ListSessionsRequest{Name: service.Name})
+		end := uint64(time.Now().UnixMilli())
 		require.NoError(t, err)
 		got := sessions.GetPage()
-		require.True(t, got.GetComplete())
-		require.Less(t, got.NowMs, original.Records[0].ExpiresAtMs)
+		require.True(t, got.GetEnd().GetComplete())
+		require.Less(t, got.Batches[0].GetNowMs(), original.Batches[0].Records[0].ExpiresAtMs)
+		before := original.Batches[0].Observations
+		observed := got.Batches[0].Observations
+		require.NotEmpty(t, observed.GetGeneration())
+		require.NotEqual(t, before.Generation, observed.Generation)
+		require.NotNil(t, observed.ObservedAtMs)
+		require.GreaterOrEqual(t, *observed.ObservedAtMs, min(start, end))
+		require.LessOrEqual(t, *observed.ObservedAtMs, max(start, end))
+		observed.Generation = before.Generation
+		observed.ObservedAtMs = before.ObservedAtMs
 		// Only the observation time may differ before the next packet.
-		got.NowMs = original.NowMs
+		got.Batches[0].NowMs = original.Batches[0].NowMs
 		require.True(t, proto.Equal(original, got), "session changed: %v", got)
 	}
 	check(full, installed.GetAccepted())
@@ -112,8 +125,8 @@ func checkGatewayReadmit(t *testing.T, ctx context.Context, client pb.L3BService
 	remaining := proto.CloneOf(full)
 	remaining.Bindings.Members = remaining.Bindings.Members[1:]
 	check(remaining, blocked)
-	vsID := hex.EncodeToString(original.Vs.Incarnation)
-	realID := hex.EncodeToString(original.Records[0].Real.Incarnation)
+	vsID := hex.EncodeToString(original.Batches[0].Vs.Incarnation)
+	realID := hex.EncodeToString(original.Batches[0].Records[0].Real.Incarnation)
 	identity := op.BindingIdentity{
 		Module:   hex.EncodeToString(initial.Module.Incarnation),
 		Services: map[string]string{service.Name: vsID},
@@ -207,7 +220,7 @@ func checkGatewayReadmit(t *testing.T, ctx context.Context, client pb.L3BService
 	require.NotEqual(t, blocked.Token, restored.ModuleToken)
 	require.NotEqual(t, prior, restored.Publication)
 	require.Len(t, restored.Services, 1)
-	require.True(t, proto.Equal(original.Vs, restored.Services[0].Ref))
+	require.True(t, proto.Equal(original.Batches[0].Vs, restored.Services[0].Ref))
 	require.Equal(t, initial.Services[0].Token, restored.Services[0].Token)
 	check(full, &pb.AcceptedVersion{Incarnation: blocked.Incarnation, Token: restored.ModuleToken})
 	until, err := quorum.Check(ctx, client, restored, policy, clock)
@@ -233,6 +246,8 @@ func checkGatewayReadmit(t *testing.T, ctx context.Context, client pb.L3BService
 	require.Error(t, err)
 	require.Empty(t, denied)
 	require.Equal(t, 2, writes)
+	original = proto.CloneOf(original)
+	original.Batches[0].Accepted.Token = updated.Token
 	check(full, committed)
 	fresh, err := op.ReadServingTarget(ctx, client, row)
 	require.NoError(t, err)

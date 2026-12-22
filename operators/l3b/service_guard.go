@@ -60,18 +60,22 @@ func checkEmptyOwnedService(ctx context.Context, client pb.L3BServiceClient, dec
 		return errIncomplete
 	}
 	// One member suffices to refuse. An incomplete empty page proves nothing.
+	parent := &pb.ObjectRef{Name: decision.Name, Incarnation: version.Incarnation}
 	result, err := client.ListVirtualServices(ctx, &pb.ListVirtualServicesRequest{
-		Parent: &pb.ObjectRef{Name: decision.Name, Incarnation: version.Incarnation},
+		Parent: parent,
 		Limit:  1,
 	})
 	if err != nil {
 		return err
 	}
 	page := result.GetPage()
+	if !proto.Equal(page.GetScope(), &pb.ListScope{Service: parent}) {
+		return errIncomplete
+	}
 	if len(page.GetMembers()) != 0 {
 		return status.Error(codes.FailedPrecondition, "service still has members")
 	}
-	if !page.GetComplete() || len(page.GetNextCursor()) != 0 || !current(decision) || ctx.Err() != nil {
+	if !page.GetEnd().GetComplete() || len(page.GetEnd().GetNextCursor()) != 0 || !current(decision) || ctx.Err() != nil {
 		return errIncomplete
 	}
 	return nil

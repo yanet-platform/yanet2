@@ -361,9 +361,9 @@ func tunnelAccounting(t *testing.T, ctx context.Context, client pb.L3BServiceCli
 		}
 		pins, err := client.ListSessions(ctx, &pb.ListSessionsRequest{Name: name})
 		require.NoError(t, err)
-		require.True(t, pins.Page.Complete)
+		require.True(t, pins.Page.End.Complete)
 		var ports []uint32
-		for _, record := range pins.Page.Records {
+		for _, record := range pins.Page.Batches[0].Records {
 			ports = append(ports, record.Key.GetClientPort())
 		}
 		require.ElementsMatch(t, sessions, ports)

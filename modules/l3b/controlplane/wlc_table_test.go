@@ -128,7 +128,7 @@ func checkWLCTables(t *testing.T, workers int, neighbor pb.Scheduler) {
 		for idx, name := range names {
 			list, err := publisher.ListSessions(ctx, &pb.ListSessionsRequest{Name: name})
 			require.NoError(t, err)
-			require.Len(t, list.GetPage().GetRecords(), []int{1, 3}[idx])
+			require.Len(t, list.GetPage().Batches[0].GetRecords(), []int{1, 3}[idx])
 		}
 	}
 	checkLoads()

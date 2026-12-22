@@ -166,7 +166,7 @@ func Test_Gateway_L3BOffPageReadiness(t *testing.T) {
 	verify := func(first *pb.VsStatusPage, cursor []byte, deadline uint64) {
 		t.Helper()
 		require.True(t, proto.Equal(initial.Reals[0].Real, first.Reals[0].Real))
-		require.False(t, first.Reals[0].AdminEnabled)
+		require.Equal(t, new(false), first.Reals[0].AdminEnabled)
 		require.Equal(t, new(false), first.Reals[0].EffectiveEnabled)
 		require.Equal(t, new(uint32(0)), first.Reals[0].SelectorWeight)
 		last := read(cursor, deadline != 0)
@@ -174,7 +174,7 @@ func Test_Gateway_L3BOffPageReadiness(t *testing.T) {
 		require.Equal(t, first.VsState.HealthActivationId, last.VsState.HealthActivationId)
 		row := last.Reals[0]
 		require.True(t, proto.Equal(real, row.Real))
-		require.True(t, row.AdminEnabled)
+		require.Equal(t, new(true), row.AdminEnabled)
 		require.Equal(t, new(deadline != 0), row.HealthEligible)
 		require.Equal(t, new(deadline != 0), row.EffectiveEnabled)
 		require.Equal(t, deadline != 0, row.GetSelectorWeight() > 0)

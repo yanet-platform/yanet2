@@ -35,10 +35,10 @@ func sessionGateway(t *testing.T) (*nativetest.Dataplane, pb.L3BServiceClient) {
 // sessionGatewayWithPublisher exposes the same owner for scans with a controlled cancellation point.
 func sessionGatewayWithPublisher(t *testing.T, assignments ...l3b.HealthAssignment) (*nativetest.Dataplane, pb.L3BServiceClient, *l3b.ModulePublisher, string) {
 	t.Helper()
-	return sessionGatewayWithBackend(t, nil, assignments...)
+	return sessionGatewayWithBackend(t, l3b.PolicyConfig{}, nil, assignments...)
 }
 
-func sessionGatewayWithBackend(t *testing.T, wrap func(l3b.BackendV2) l3b.BackendV2, assignments ...l3b.HealthAssignment) (*nativetest.Dataplane, pb.L3BServiceClient, *l3b.ModulePublisher, string) {
+func sessionGatewayWithBackend(t *testing.T, policy l3b.PolicyConfig, wrap func(l3b.BackendV2) l3b.BackendV2, assignments ...l3b.HealthAssignment) (*nativetest.Dataplane, pb.L3BServiceClient, *l3b.ModulePublisher, string) {
 	t.Helper()
 	directory := t.TempDir()
 	t.Setenv(nativetest.KeepEnv, directory)
@@ -47,6 +47,7 @@ func sessionGatewayWithBackend(t *testing.T, wrap func(l3b.BackendV2) l3b.Backen
 	require.NoError(t, err)
 	require.Len(t, files, 1)
 	config := l3b.DefaultConfig()
+	config.Policy = policy
 	config.MemoryPath = xcfg.MustNonEmptyString(files[0])
 	config.InstanceID = xcfg.NewRequired(uint32(0))
 	var publisher *l3b.ModulePublisher
@@ -80,7 +81,7 @@ func (m slotRetryContext) Done() <-chan struct{} {
 
 // Test_L3BModule_ListSessionsThroughGateway reads the published table across a VS replacement.
 func Test_L3BModule_ListSessionsThroughGateway(t *testing.T) {
-	dataplane, client, publisher, _ := sessionGatewayWithPublisher(t)
+	dataplane, client, publisher, _ := sessionGatewayWithBackend(t, l3b.PolicyConfig{ReadMaxResponseBytes: new(uint32(4096))}, nil)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	prepare := func(kind pb.Kind, name string) []byte {
@@ -107,6 +108,31 @@ func Test_L3BModule_ListSessionsThroughGateway(t *testing.T) {
 		return created.GetAccepted()
 	}
 	version := create()
+	for _, request := range []*pb.ListSessionsRequest{
+		{All: true},
+		{Scope: &pb.ListScope{Service: service.Parent}},
+	} {
+		_, err := client.ListSessions(ctx, request)
+		require.Equal(t, codes.Unimplemented, status.Code(err), "%v", err)
+	}
+	_, err = client.ListSessions(ctx, &pb.ListSessionsRequest{Name: service.Name, Include: []pb.Include{pb.Include_INCLUDE_TRAFFIC}})
+	require.Equal(t, codes.Unimplemented, status.Code(err), "%v", err)
+	_, err = client.ListSessions(ctx, &pb.ListSessionsRequest{Name: service.Name, ScanLimit: 1})
+	require.Equal(t, codes.Unimplemented, status.Code(err), "%v", err)
+	for _, filter := range []struct {
+		module  *pb.ObjectRef
+		include []pb.Include
+	}{
+		{module: &pb.ObjectRef{Name: "module", Incarnation: []byte{1}}},
+		{include: []pb.Include{pb.Include_INCLUDE_CONFIGURATION}},
+	} {
+		_, err = client.ListVirtualServices(ctx, &pb.ListVirtualServicesRequest{Module: filter.module, Include: filter.include})
+		require.Equal(t, codes.Unimplemented, status.Code(err), "%v", err)
+		_, err = client.ListServices(ctx, &pb.ListServicesRequest{Module: filter.module, Include: filter.include})
+		require.Equal(t, codes.Unimplemented, status.Code(err), "%v", err)
+		_, err = client.ListModuleConfigs(ctx, &pb.ListModuleConfigsRequest{Module: filter.module, Include: filter.include})
+		require.Equal(t, codes.Unimplemented, status.Code(err), "%v", err)
+	}
 	snapshot, err := client.GetVirtualService(ctx, &pb.GetVirtualServiceRequest{Name: service.Name})
 	require.NoError(t, err)
 	_, _, states, err := pb.DecodeVirtualServiceExport(snapshot.GetPage().GetChunk())
@@ -146,7 +172,7 @@ func Test_L3BModule_ListSessionsThroughGateway(t *testing.T) {
 	}
 	expired := now()
 	deadline := expired + 60_000
-	populate := func(front *layout.Fwmap) {
+	populateSlots := func(front *layout.Fwmap, dense bool) {
 		// No packets run while the fixture populates these slots.
 		write := func(idx uint32, transport, ports byte, real *pb.RealRef, expires uint64) {
 			key := layout.L3sKey{Family: 4, Transport: transport, PortsPresent: ports, SrcAddr: [16]byte{10, 0, 0, byte(idx + 1)}}
@@ -161,30 +187,51 @@ func Test_L3BModule_ListSessionsThroughGateway(t *testing.T) {
 			*(*layout.L3sKey)(statemap.Key(front, idx)) = key
 			*(*layout.L3sValue)(statemap.Value(front, idx)) = value
 		}
+		if dense {
+			for idx := uint32(0); idx < 64; idx++ {
+				write(idx, 17, 0, states[0].Real, deadline)
+			}
+			front.KeyCursor = 64
+			return
+		}
 		write(0, 17, 0, states[0].Real, deadline)
 		write(1, 6, 1, states[1].Real, expired)
 		*(*layout.L3sValue)(statemap.Value(front, 2)) = layout.L3sValue{}
 		write(3, 6, 1, states[1].Real, deadline+1)
 		front.KeyCursor = 4
 	}
-	withFront(populate)
+	populate := func(front *layout.Fwmap) { populateSlots(front, false) }
 	read := func(cursor []byte, limit uint32) *pb.SessionPage {
 		t.Helper()
 		before := now()
+		started := uint64(time.Now().UnixMilli())
 		response, err := client.ListSessions(ctx, &pb.ListSessionsRequest{Name: service.Name, Cursor: cursor, Limit: limit})
 		require.NoError(t, err)
 		page := response.GetPage()
 		require.NoError(t, page.Validate())
-		require.Equal(t, version.GetIncarnation(), page.GetVs().GetIncarnation())
-		require.GreaterOrEqual(t, page.GetNowMs(), before)
-		require.LessOrEqual(t, page.GetNowMs(), now())
+		require.Equal(t, version.GetIncarnation(), page.Batches[0].GetVs().GetIncarnation())
+		require.True(t, proto.Equal(service.Parent, page.Batches[0].Service))
+		observations := page.Batches[0].Observations
+		require.GreaterOrEqual(t, observations.GetObservedAtMs(), started)
+		require.LessOrEqual(t, observations.GetObservedAtMs(), uint64(time.Now().UnixMilli()))
+		require.GreaterOrEqual(t, page.Batches[0].GetNowMs(), before)
+		require.LessOrEqual(t, page.Batches[0].GetNowMs(), now())
 		return page
 	}
+	withFront(func(front *layout.Fwmap) { populateSlots(front, true) })
+	limited := read(nil, 64)
+	require.False(t, limited.End.Complete)
+	count := len(limited.Batches[0].Records)
+	require.EqualValues(t, count+1, limited.Batches[0].ExaminedSlots)
+	resumed := read(limited.End.NextCursor, 1)
+	require.Len(t, resumed.Batches[0].Records, 1)
+	require.Equal(t, byte(count+1), resumed.Batches[0].Records[0].Key.Client[3])
+	withFront(populate)
 	first := read(nil, 1)
-	require.Equal(t, []byte(domain), first.GetClockDomain())
-	require.False(t, first.GetComplete())
-	require.Len(t, first.Records, 1)
-	layer := first.Records[0].GetLayerId()
+	require.Equal(t, []byte(domain), first.Batches[0].GetClockDomain())
+	require.False(t, first.GetEnd().GetComplete())
+	require.Len(t, first.Batches[0].Records, 1)
+	layer := first.Batches[0].Records[0].GetLayerId()
 	checkRow := func(record *pb.SessionRecord, expected *pb.SessionKey, real *pb.RealRef, expires uint64) {
 		t.Helper()
 		require.True(t, proto.Equal(expected, record.GetKey()), "unexpected flow: %v", record.GetKey())
@@ -193,7 +240,7 @@ func Test_L3BModule_ListSessionsThroughGateway(t *testing.T) {
 		require.Equal(t, pb.LayerRole_LAYER_ROLE_FRONT, record.GetLayerRole())
 		require.Equal(t, layer, record.GetLayerId())
 	}
-	checkRow(first.Records[0], &pb.SessionKey{
+	checkRow(first.Batches[0].Records[0], &pb.SessionKey{
 		Protocol: pb.Transport_TRANSPORT_UDP, Client: []byte{10, 0, 0, 1}, Vip: service.Key.Vip,
 	}, states[0].Real, deadline)
 	service.Metadata = new("updated")
@@ -203,16 +250,16 @@ func Test_L3BModule_ListSessionsThroughGateway(t *testing.T) {
 	require.Equal(t, version.GetIncarnation(), replaced.GetAccepted().GetIncarnation())
 	page := first
 	var remaining []*pb.SessionRecord
-	for steps := 0; !page.GetComplete(); steps++ {
+	for steps := 0; !page.GetEnd().GetComplete(); steps++ {
 		require.Less(t, steps, 4, "traversal did not finish")
-		previous := page.GetNextCursor()
+		previous := page.GetEnd().GetNextCursor()
 		page = read(previous, 2)
-		require.NotEqual(t, previous, page.GetNextCursor())
-		require.Equal(t, first.GetChainId(), page.GetChainId())
-		require.Equal(t, first.GetClockDomain(), page.GetClockDomain())
-		remaining = append(remaining, page.Records...)
+		require.NotEqual(t, previous, page.GetEnd().GetNextCursor())
+		require.Equal(t, first.Batches[0].GetChainId(), page.Batches[0].GetChainId())
+		require.Equal(t, first.Batches[0].GetClockDomain(), page.Batches[0].GetClockDomain())
+		remaining = append(remaining, page.Batches[0].Records...)
 	}
-	require.Empty(t, page.GetNextCursor())
+	require.Empty(t, page.GetEnd().GetNextCursor())
 	require.Len(t, remaining, 1)
 	checkRow(remaining[0], &pb.SessionKey{
 		Protocol: pb.Transport_TRANSPORT_TCP, Client: []byte{10, 0, 0, 4}, Vip: service.Key.Vip,
@@ -228,10 +275,11 @@ func Test_L3BModule_ListSessionsThroughGateway(t *testing.T) {
 	empty, err := client.UpdateVirtualService(ctx, &pb.UpdateVirtualServiceRequest{Vs: service, ExpectedToken: replaced.GetAccepted().GetToken()})
 	require.NoError(t, err)
 	repeated := read(nil, 0)
-	require.True(t, repeated.GetComplete())
-	require.Len(t, repeated.Records, 2)
-	require.True(t, proto.Equal(first.Records[0], repeated.Records[0]))
-	require.True(t, proto.Equal(remaining[0], repeated.Records[1]))
+	require.True(t, repeated.GetEnd().GetComplete())
+	require.Len(t, repeated.Batches[0].Records, 2)
+	require.EqualValues(t, 4, repeated.Batches[0].ExaminedSlots)
+	require.True(t, proto.Equal(first.Batches[0].Records[0], repeated.Batches[0].Records[0]))
+	require.True(t, proto.Equal(remaining[0], repeated.Batches[0].Records[1]))
 	refused := func(t *testing.T, cursor []byte, want codes.Code) {
 		t.Helper()
 		result, err := client.ListSessions(ctx, &pb.ListSessionsRequest{Name: service.Name, Cursor: cursor})
@@ -242,8 +290,8 @@ func Test_L3BModule_ListSessionsThroughGateway(t *testing.T) {
 		refused(t, []byte{1}, codes.InvalidArgument)
 	})
 	t.Run("damaged_cursor", func(t *testing.T) {
-		for idx := range first.NextCursor {
-			cursor := append([]byte(nil), first.NextCursor...)
+		for idx := range first.End.NextCursor {
+			cursor := append([]byte(nil), first.End.NextCursor...)
 			cursor[idx] ^= 1
 			refused(t, cursor, codes.InvalidArgument)
 		}
@@ -254,7 +302,7 @@ func Test_L3BModule_ListSessionsThroughGateway(t *testing.T) {
 		atomic.StoreUint64(&(*layout.L3sValue)(statemap.Value(front, 3)).Sequence, 3)
 	})
 	refused(t, nil, codes.Unavailable)
-	refused(t, first.GetNextCursor(), codes.Unavailable)
+	refused(t, first.GetEnd().GetNextCursor(), codes.Unavailable)
 	withFront(func(front *layout.Fwmap) {
 		sequence := &(*layout.L3sValue)(statemap.Value(front, 3)).Sequence
 		request := &pb.ListSessionsRequest{Name: service.Name}
@@ -267,40 +315,40 @@ func Test_L3BModule_ListSessionsThroughGateway(t *testing.T) {
 		commit := func() { atomic.StoreUint64(sequence, 4) }
 		result, err = publisher.ListSessions(slotRetryContext{ctx, commit}, request)
 		require.NoError(t, err)
-		require.True(t, result.Page.Complete)
-		require.Len(t, result.Page.Records, 2)
-		require.True(t, proto.Equal(first.Records[0], result.Page.Records[0]))
-		require.True(t, proto.Equal(remaining[0], result.Page.Records[1]))
+		require.True(t, result.Page.End.Complete)
+		require.Len(t, result.Page.Batches[0].Records, 2)
+		require.True(t, proto.Equal(first.Batches[0].Records[0], result.Page.Batches[0].Records[0]))
+		require.True(t, proto.Equal(remaining[0], result.Page.Batches[0].Records[1]))
 		noRetry := slotRetryContext{ctx, func() {
 			t.Fatal("invalid geometry must not retry")
 		}}
 		_, _, err = objectshm.ReadStableSlot(noRetry, front, front.IndexSize)
 		require.Error(t, err)
 	})
-	retried := read(first.GetNextCursor(), 2)
-	require.True(t, retried.GetComplete())
-	require.Len(t, retried.Records, 1)
-	require.True(t, proto.Equal(remaining[0], retried.Records[0]))
+	retried := read(first.GetEnd().GetNextCursor(), 2)
+	require.True(t, retried.GetEnd().GetComplete())
+	require.Len(t, retried.Batches[0].Records, 1)
+	require.True(t, proto.Equal(remaining[0], retried.Batches[0].Records[0]))
 	t.Log("odd sequence refused both reads without partial results, same cursor resumed after commit")
 
 	_, err = client.DeleteVirtualService(ctx, &pb.DeleteVirtualServiceRequest{Name: service.Name, ExpectedToken: empty.GetAccepted().GetToken()})
 	require.NoError(t, err)
 	refused(t, nil, codes.NotFound)
-	refused(t, first.GetNextCursor(), codes.Aborted)
+	refused(t, first.GetEnd().GetNextCursor(), codes.Aborted)
 	recreated := create()
 	require.NotEqual(t, version.GetIncarnation(), recreated.GetIncarnation())
-	refused(t, first.GetNextCursor(), codes.Aborted)
+	refused(t, first.GetEnd().GetNextCursor(), codes.Aborted)
 	version = recreated
 	fresh := read(nil, 1)
-	require.True(t, fresh.GetComplete())
-	require.Empty(t, fresh.GetRecords())
+	require.True(t, fresh.GetEnd().GetComplete())
+	require.Empty(t, fresh.Batches[0].GetRecords())
 	t.Log("stale continuation aborted after deletion and recreation, new table empty")
 
 	// Build the physical topology directly to exercise inspection independently of resize admission.
 	withFront(populate)
 	single := read(nil, 1)
-	require.Len(t, single.Records, 1)
-	require.NotEmpty(t, single.NextCursor)
+	require.Len(t, single.Batches[0].Records, 1)
+	require.NotEmpty(t, single.End.NextCursor)
 	withTable(func(table *layout.L3bSessionTableObject) {
 		back := table.Table.Head.Load()
 		require.NoError(t, statemap.InsertLayer(&table.Table, &table.CpObject.Entity.MemoryContext, statemap.Config{
@@ -309,22 +357,22 @@ func Test_L3BModule_ListSessionsThroughGateway(t *testing.T) {
 		}))
 		populate(table.Table.Head.Load())
 	})
-	refused(t, single.NextCursor, codes.Aborted)
+	refused(t, single.End.NextCursor, codes.Aborted)
 	front := read(nil, 2)
-	require.NotEqual(t, single.ChainId, front.ChainId)
-	require.Len(t, front.Records, 2)
-	require.NotEmpty(t, front.NextCursor)
-	back := read(front.NextCursor, 2)
-	require.True(t, back.Complete)
-	require.Len(t, back.Records, 2)
-	require.Equal(t, front.ChainId, back.ChainId)
-	for idx, row := range front.Records {
+	require.NotEqual(t, single.Batches[0].ChainId, front.Batches[0].ChainId)
+	require.Len(t, front.Batches[0].Records, 2)
+	require.NotEmpty(t, front.End.NextCursor)
+	back := read(front.End.NextCursor, 2)
+	require.True(t, back.End.Complete)
+	require.Len(t, back.Batches[0].Records, 2)
+	require.Equal(t, front.Batches[0].ChainId, back.Batches[0].ChainId)
+	for idx, row := range front.Batches[0].Records {
 		require.Equal(t, pb.LayerRole_LAYER_ROLE_FRONT, row.LayerRole)
-		require.NotEqual(t, single.Records[0].LayerId, row.LayerId)
+		require.NotEqual(t, single.Batches[0].Records[0].LayerId, row.LayerId)
 		copyOnBack := proto.CloneOf(row)
 		copyOnBack.LayerRole = pb.LayerRole_LAYER_ROLE_BACK
-		copyOnBack.LayerId = single.Records[0].LayerId
-		require.True(t, proto.Equal(copyOnBack, back.Records[idx]))
+		copyOnBack.LayerId = single.Batches[0].Records[0].LayerId
+		require.True(t, proto.Equal(copyOnBack, back.Batches[0].Records[idx]))
 	}
 	withTable(func(table *layout.L3bSessionTableObject) {
 		older := table.Table.Head.Load().Next.Load()
@@ -334,13 +382,13 @@ func Test_L3BModule_ListSessionsThroughGateway(t *testing.T) {
 		statemap.UnlinkStale(&table.Table, now())
 		require.Nil(t, table.Table.Head.Load().Next.Load())
 	})
-	refused(t, front.NextCursor, codes.Aborted)
+	refused(t, front.End.NextCursor, codes.Aborted)
 	detached := read(nil, 2)
-	require.True(t, detached.Complete)
-	require.NotEqual(t, front.ChainId, detached.ChainId)
-	require.Len(t, detached.Records, 2)
-	for idx, row := range front.Records {
-		require.True(t, proto.Equal(row, detached.Records[idx]))
+	require.True(t, detached.End.Complete)
+	require.NotEqual(t, front.Batches[0].ChainId, detached.Batches[0].ChainId)
+	require.Len(t, detached.Batches[0].Records, 2)
+	for idx, row := range front.Batches[0].Records {
+		require.True(t, proto.Equal(row, detached.Batches[0].Records[idx]))
 	}
 	t.Log("both copies retained, demotion preserved layer ID, growth and back detachment invalidated cursors")
 }

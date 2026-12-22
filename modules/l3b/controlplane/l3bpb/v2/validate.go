@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/bits"
+	"reflect"
 	"unicode/utf8"
 
 	"google.golang.org/protobuf/proto"
@@ -684,6 +685,16 @@ func (m *SessionRecord) Validate() error {
 	if err := validateIdentity("layer_id", m.GetLayerId()); err != nil {
 		return err
 	}
+	if m.TcpClass != nil {
+		if m.GetKey().GetProtocol() != Transport_TRANSPORT_TCP {
+			return errors.New("tcp_class requires TCP")
+		}
+		switch m.GetTcpClass() {
+		case TcpClass_TCP_CLASS_SYN, TcpClass_TCP_CLASS_ESTABLISHED, TcpClass_TCP_CLASS_TIME_WAIT:
+		default:
+			return errors.New("invalid tcp_class")
+		}
+	}
 	switch m.GetLayerRole() {
 	case LayerRole_LAYER_ROLE_FRONT, LayerRole_LAYER_ROLE_BACK:
 		return nil
@@ -700,8 +711,86 @@ func (m *SessionPage) Validate() error {
 	if err := validateUnknown("session_page", m); err != nil {
 		return err
 	}
+	end := m.GetEnd()
+	if end == nil || end.GetComplete() != (len(end.GetNextCursor()) == 0) {
+		return errors.New("complete must match absence of next_cursor")
+	}
+	if err := validateUnknown("end", end); err != nil {
+		return err
+	}
+	if err := validateCursor(end.GetNextCursor()); err != nil {
+		return err
+	}
+	if m.GetScope() == nil {
+		return errors.New("session scope is required")
+	}
+	if err := m.GetScope().Validate(); err != nil {
+		return fmt.Errorf("scope: %w", err)
+	}
+	if m.GetScanBudget() == 0 {
+		return errors.New("scan_budget is required")
+	}
+	var examined uint64
+	for idx, batch := range m.GetBatches() {
+		if err := batch.Validate(); err != nil {
+			return fmt.Errorf("batches[%d]: %w", idx, err)
+		}
+		scope := m.GetScope()
+		if scope.GetVs() != nil && !proto.Equal(scope.GetVs(), batch.GetVs()) ||
+			scope.GetService() != nil && !proto.Equal(scope.GetService(), batch.GetService()) ||
+			scope.GetModule() != nil && !proto.Equal(scope.GetModule(), batch.GetModule()) {
+			return fmt.Errorf("batches[%d]: outside requested scope", idx)
+		}
+		examined += uint64(batch.GetExaminedSlots())
+	}
+	if examined > uint64(m.GetScanBudget()) {
+		return errors.New("scan budget exceeded")
+	}
+	return nil
+}
+
+// Validate checks the layer and clock evidence even on an empty scan.
+func (m *SessionBatch) Validate() error {
+	if err := validateUnknown("session_batch", m); err != nil {
+		return err
+	}
 	if err := m.GetVs().Validate(); err != nil {
 		return fmt.Errorf("vs: %w", err)
+	}
+	if err := m.GetService().Validate(); err != nil {
+		return fmt.Errorf("service: %w", err)
+	}
+	if module := m.GetModule(); module != nil {
+		if err := module.Validate(); err != nil {
+			return fmt.Errorf("module: %w", err)
+		}
+	}
+	if err := m.GetAccepted().Validate(); err != nil {
+		return fmt.Errorf("accepted: %w", err)
+	}
+	if !bytes.Equal(m.GetVs().GetIncarnation(), m.GetAccepted().GetIncarnation()) {
+		return errors.New("wrong accepted incarnation")
+	}
+	observations := m.GetObservations()
+	if err := validateUnknown("observations", observations); err != nil {
+		return err
+	}
+	if err := validateIdentity("generation", observations.GetGeneration()); err != nil {
+		return err
+	}
+	if observations.ObservedAtMs == nil {
+		return errors.New("observed_at_ms is required")
+	}
+	for idx, gap := range observations.GetUnavailable() {
+		if gap == nil || gap.GetProjection() <= Include_INCLUDE_UNSPECIFIED || gap.GetProjection() > Include_INCLUDE_TRAFFIC || gap.GetReason() == "" {
+			return fmt.Errorf("unavailable[%d]: valid projection and reason are required", idx)
+		}
+		if err := validateUnknown("observation gap", gap); err != nil {
+			return err
+		}
+	}
+	if m.NowMs == nil {
+		return errors.New("now_ms is required")
 	}
 	if err := validateIdentity("chain_id", m.GetChainId()); err != nil {
 		return err
@@ -709,30 +798,37 @@ func (m *SessionPage) Validate() error {
 	if err := validateIdentity("clock_domain", m.GetClockDomain()); err != nil {
 		return err
 	}
-	if m.GetComplete() != (len(m.GetNextCursor()) == 0) {
-		return errors.New("complete must match absence of next_cursor")
-	}
-	if err := validateCursor(m.GetNextCursor()); err != nil {
+	front, back := m.GetFrontLayerId(), m.GetBackLayerId()
+	if err := validateIdentity("front_layer_id", front); err != nil {
 		return err
 	}
-	var front, back []byte
+	if m.BackLayerId != nil {
+		if err := validateIdentity("back_layer_id", back); err != nil {
+			return err
+		}
+	}
+	if uint64(len(m.GetRecords())) > uint64(m.GetExaminedSlots()) {
+		return errors.New("more records than examined slots")
+	}
 	for idx, record := range m.GetRecords() {
 		if err := record.Validate(); err != nil {
 			return fmt.Errorf("records[%d]: %w", idx, err)
 		}
+		if record.GetCreatedAtMs() > m.GetNowMs() {
+			return fmt.Errorf("records[%d]: creation is after observation", idx)
+		}
 		if record.GetExpiresAtMs() <= m.GetNowMs() {
 			return fmt.Errorf("records[%d]: session has expired at page time", idx)
 		}
-		layer := &front
+		layer := front
 		if record.GetLayerRole() == LayerRole_LAYER_ROLE_BACK {
-			layer = &back
+			layer = back
 		}
-		if *layer != nil && !bytes.Equal(*layer, record.GetLayerId()) {
+		if !bytes.Equal(layer, record.GetLayerId()) {
 			return fmt.Errorf("records[%d]: conflicting identity for the same layer role", idx)
 		}
-		*layer = record.GetLayerId()
 	}
-	if front != nil && bytes.Equal(front, back) {
+	if bytes.Equal(front, back) {
 		return errors.New("front and back share one layer identity")
 	}
 	return nil
@@ -776,21 +872,20 @@ func (m *CreateVirtualServiceRequest) Validate() error {
 	if err := validateIdentity("permit", m.GetPermit()); err != nil {
 		return err
 	}
-	if m.InitialSessionSlots != nil {
-		initial := m.GetInitialSessionSlots()
-		if err := validateCreateSessionSlots(
-			"initial_session_slots",
-			initial,
-		); err != nil {
-			return err
-		}
-		// A zero initial size is resolved by the publisher using its profile.
-		if ceiling := m.GetVs().GetMaxSessionSlots(); initial != 0 && ceiling != 0 {
-			rounded := max(uint32(16), uint32(1)<<bits.Len32(initial-1))
-			if rounded > ceiling {
-				return errors.New("rounded initial_session_slots exceeds max_session_slots")
-			}
-		}
+	return validateInitialSlots(m.InitialSessionSlots, m.GetVs().GetMaxSessionSlots())
+}
+
+func validateInitialSlots(slots *uint32, ceiling uint32) error {
+	if slots == nil {
+		return nil
+	}
+	initial := *slots
+	if err := validateCreateSessionSlots("initial_session_slots", initial); err != nil {
+		return err
+	}
+	// A zero initial size is resolved by the publisher using its profile.
+	if initial != 0 && ceiling != 0 && max(uint32(16), uint32(1)<<bits.Len32(initial-1)) > ceiling {
+		return errors.New("rounded initial_session_slots exceeds max_session_slots")
 	}
 	return nil
 }
@@ -824,6 +919,54 @@ func (m *DeleteVirtualServiceRequest) Validate() error {
 	return validateIdentity("expected_token", m.GetExpectedToken())
 }
 
+// Validate checks each supplied pin. A missing ancestor is unrestricted.
+func (m *ListScope) Validate() error {
+	if m == nil {
+		return nil
+	}
+	if err := validateUnknown("scope", m); err != nil {
+		return err
+	}
+	if module := m.GetModule(); module != nil {
+		if err := module.Validate(); err != nil {
+			return fmt.Errorf("module: %w", err)
+		}
+	}
+	if service := m.GetService(); service != nil {
+		if err := service.Validate(); err != nil {
+			return fmt.Errorf("service: %w", err)
+		}
+	}
+	if vs := m.GetVs(); vs != nil {
+		if err := vs.Validate(); err != nil {
+			return fmt.Errorf("vs: %w", err)
+		}
+	}
+	return nil
+}
+
+func validateList(scope *ListScope, include []Include, cursor []byte) error {
+	if err := scope.Validate(); err != nil {
+		return fmt.Errorf("scope: %w", err)
+	}
+	seen := map[Include]bool{}
+	for idx, group := range include {
+		if group <= Include_INCLUDE_UNSPECIFIED || group > Include_INCLUDE_TRAFFIC || seen[group] {
+			return fmt.Errorf("include[%d]: invalid or repeated projection", idx)
+		}
+		seen[group] = true
+	}
+	return validateCursor(cursor)
+}
+
+// Validate rejects malformed hierarchy pins before the scan begins.
+func (m *ListRealsRequest) Validate() error {
+	if err := validateUnknown("list_reals", m); err != nil {
+		return err
+	}
+	return validateList(m.GetScope(), m.GetInclude(), m.GetCursor())
+}
+
 // Validate checks the parent filter and paging bounds.
 func (m *ListVirtualServicesRequest) Validate() error {
 	if err := validateUnknown("list_virtual_services", m); err != nil {
@@ -834,7 +977,7 @@ func (m *ListVirtualServicesRequest) Validate() error {
 			return fmt.Errorf("parent: %w", err)
 		}
 	}
-	return validateCursor(m.GetCursor())
+	return validateList(&ListScope{Module: m.GetModule()}, m.GetInclude(), m.GetCursor())
 }
 
 // Validate checks the create request and its permit.
@@ -875,7 +1018,7 @@ func (m *ListModuleConfigsRequest) Validate() error {
 	if err := validateUnknown("list_module_configs", m); err != nil {
 		return err
 	}
-	return validateCursor(m.GetCursor())
+	return validateList(&ListScope{Module: m.GetModule()}, m.GetInclude(), m.GetCursor())
 }
 
 // Validate checks the state change request and its targets.
@@ -950,10 +1093,22 @@ func (m *ListSessionsRequest) Validate() error {
 	if err := validateUnknown("list_sessions", m); err != nil {
 		return err
 	}
-	if err := validateName("name", m.GetName()); err != nil {
-		return err
+	scope := m.GetScope()
+	switch {
+	case scope != nil:
+		if m.GetName() != "" || m.GetAll() || (scope.GetModule() == nil && scope.GetService() == nil && scope.GetVs() == nil) {
+			return errors.New("scope must select a hierarchy without name or all")
+		}
+	case m.GetAll():
+		if m.GetName() != "" {
+			return errors.New("all conflicts with name")
+		}
+	default:
+		if err := validateName("name", m.GetName()); err != nil {
+			return err
+		}
 	}
-	return validateCursor(m.GetCursor())
+	return validateList(scope, m.GetInclude(), m.GetCursor())
 }
 
 // Validate checks the object name and the page cursor.
@@ -1047,7 +1202,7 @@ func (m *ListServicesRequest) Validate() error {
 	if err := validateUnknown("list_services", m); err != nil {
 		return err
 	}
-	return validateCursor(m.GetCursor())
+	return validateList(&ListScope{Module: m.GetModule()}, m.GetInclude(), m.GetCursor())
 }
 
 // Validate checks the object name and the page cursor.
@@ -1230,4 +1385,385 @@ func (m *StageRealRequest) Validate() error {
 // Validate rejects unsupported flush options.
 func (m *FlushRealsRequest) Validate() error {
 	return validateUnknown("flush_reals", m)
+}
+
+// Validate checks the original attempt identity used after a lost reply.
+func (m *GetTransactionRequest) Validate() error {
+	if err := validateUnknown("get_transaction", m); err != nil {
+		return err
+	}
+	return validateAttempt(m.GetTransactionId(), m.GetServerEpoch())
+}
+
+func validateAttempt(id, epoch []byte) error {
+	if err := validateIdentity("transaction_id", id); err != nil {
+		return err
+	}
+	return validateIdentity("server_epoch", epoch)
+}
+
+// Validate checks a name in its own object namespace.
+func (m *TransactionTarget) Validate() error {
+	if err := validateUnknown("target", m); err != nil {
+		return err
+	}
+	return (&PrepareCreateRequest{Kind: m.GetKind().Enum(), Name: m.GetName()}).Validate()
+}
+
+// Validate rejects ambiguous probe results before any permits are issued.
+func (m *GetTransactionContextRequest) Validate() error {
+	if err := validateUnknown("transaction_context", m); err != nil {
+		return err
+	}
+	type key struct {
+		kind Kind
+		name string
+	}
+	seen := map[key]bool{}
+	for idx, probe := range m.GetProbes() {
+		if err := validateUnknown("probe", probe); err != nil {
+			return fmt.Errorf("probes[%d]: %w", idx, err)
+		}
+		target := probe.GetTarget()
+		if err := target.Validate(); err != nil {
+			return fmt.Errorf("probes[%d].target: %w", idx, err)
+		}
+		identity := key{target.GetKind(), target.GetName()}
+		if seen[identity] {
+			return fmt.Errorf("probes[%d]: duplicate target", idx)
+		}
+		seen[identity] = true
+		if probe.ResolveIncarnation != nil {
+			if probe.GetRecreateFrom() != nil {
+				return fmt.Errorf("probes[%d]: cannot resolve and recreate together", idx)
+			}
+			if err := validateIdentity("resolve_incarnation", probe.GetResolveIncarnation()); err != nil {
+				return fmt.Errorf("probes[%d]: %w", idx, err)
+			}
+		}
+		if original := probe.GetRecreateFrom(); original != nil {
+			if err := original.Validate(); err != nil {
+				return fmt.Errorf("probes[%d].recreate_from: %w", idx, err)
+			}
+		}
+	}
+	return nil
+}
+
+// Validate checks the batch envelope and original preconditions.
+// The publisher checks expiry against its clock and the final object graph.
+func (m *CommitTransactionRequest) Validate() error {
+	if err := validateUnknown("commit_transaction", m); err != nil {
+		return err
+	}
+	if err := validateAttempt(m.GetTransactionId(), m.GetServerEpoch()); err != nil {
+		return err
+	}
+	if m.GetExpiresAtMs() == 0 {
+		return errors.New("expires_at_ms is required")
+	}
+	if len(m.GetChanges()) == 0 {
+		return errors.New("changes are required")
+	}
+	type targetKey struct {
+		kind Kind
+		name string
+	}
+	targets := map[targetKey]*transactionEdits{}
+	for idx, change := range m.GetChanges() {
+		target := change.GetTarget()
+		key := targetKey{target.GetKind(), target.GetName()}
+		edits := targets[key]
+		if edits == nil {
+			edits = &transactionEdits{expected: change.GetExpected(), properties: map[transactionEdit]bool{}}
+			targets[key] = edits
+		} else if !proto.Equal(edits.expected, change.GetExpected()) {
+			return fmt.Errorf("changes[%d]: inconsistent original accepted version", idx)
+		}
+		if err := change.validate(edits); err != nil {
+			return fmt.Errorf("changes[%d]: %w", idx, err)
+		}
+		if edits.ceiling != 0 && edits.resize > edits.ceiling {
+			return fmt.Errorf("changes[%d]: resize_slots exceeds replacement max_session_slots", idx)
+		}
+	}
+	return nil
+}
+
+type transactionEdit struct {
+	property, endpoint string
+}
+
+type transactionEdits struct {
+	expected   *AcceptedVersion
+	exclusive  bool
+	properties map[transactionEdit]bool
+	reals      map[string]*RealRef
+	members    map[string]bool
+	resize     uint32
+	ceiling    uint32
+}
+
+func (m *transactionEdits) claimReal(property string, real *RealRef) error {
+	key := realKeyIdentity(real.Key)
+	if m.members != nil && !m.members[key] {
+		return fmt.Errorf("%s edit: real absent from replacement", property)
+	}
+	if previous := m.reals[key]; previous != nil && !proto.Equal(previous, real) {
+		return errors.New("inconsistent original real incarnation")
+	}
+	if m.reals == nil {
+		m.reals = map[string]*RealRef{}
+	}
+	m.reals[key] = real
+	return m.claim(property, real.Key)
+}
+
+func (m *transactionEdits) claim(property string, key *RealKey) error {
+	edit := transactionEdit{property: property}
+	if key != nil {
+		if m.members != nil && (property == "add_real" || property == "remove_real") {
+			return errors.New("replacement defines the entire real collection")
+		}
+		edit.endpoint = realKeyIdentity(key)
+		for _, other := range []string{"remove_real", "add_real", "weight", "admin", "initial_states", "recreate_reals"} {
+			if property == "add_real" && other == "remove_real" {
+				continue
+			}
+			if other == property || (property == "weight" && other == "admin") || (property == "admin" && other == "weight") {
+				continue
+			}
+			if m.properties[transactionEdit{other, edit.endpoint}] {
+				return fmt.Errorf("conflicting %s and %s edits", property, other)
+			}
+		}
+	}
+	if m.properties[edit] {
+		return fmt.Errorf("duplicate %s edit", property)
+	}
+	m.properties[edit] = true
+	return nil
+}
+
+// Validate requires a typed operation under the right object kind.
+func (m *TransactionChange) Validate() error {
+	return m.validate(&transactionEdits{properties: map[transactionEdit]bool{}})
+}
+
+func (m *TransactionChange) validate(seen *transactionEdits) error {
+	if err := validateUnknown("change", m); err != nil {
+		return err
+	}
+	target := m.GetTarget()
+	if err := target.Validate(); err != nil {
+		return fmt.Errorf("target: %w", err)
+	}
+	if m.Operation == nil || reflect.ValueOf(m.Operation).IsNil() {
+		return errors.New("operation is required")
+	}
+	if m.GetCreate() != nil {
+		if m.GetExpected() != nil {
+			return errors.New("create requires absence")
+		}
+	} else if err := m.GetExpected().Validate(); err != nil {
+		return fmt.Errorf("expected: %w", err)
+	}
+	exclusive := m.GetDelete() != nil || m.GetCreate() != nil || m.GetRecreate() != nil
+	if seen.exclusive || (exclusive && len(seen.properties) != 0) {
+		return errors.New("duplicate or conflicting object operations")
+	}
+	seen.exclusive = exclusive
+	switch operation := m.GetOperation().(type) {
+	case *TransactionChange_Delete:
+		if operation.Delete == nil {
+			return errors.New("delete is required")
+		}
+		if err := validateUnknown("delete", operation.Delete); err != nil {
+			return err
+		}
+		return seen.claim("delete", nil)
+	case *TransactionChange_Create, *TransactionChange_Recreate:
+		create := m.GetCreate()
+		if create == nil {
+			create = m.GetRecreate()
+		}
+		if err := validateUnknown("create", create); err != nil {
+			return err
+		}
+		grant := create.GetGrant()
+		if err := validateUnknown("grant", grant); err != nil {
+			return err
+		}
+		if err := validateIdentity("permit", grant.GetPermit()); err != nil {
+			return err
+		}
+		if err := validateIdentity("planned_incarnation", grant.GetPlannedIncarnation()); err != nil {
+			return err
+		}
+		if grant.GetExpiresAtMs() == 0 || bytes.Equal(grant.GetPlannedIncarnation(), m.GetExpected().GetIncarnation()) {
+			return errors.New("fresh creation grant is required")
+		}
+		return seen.validateDescriptor(target, create.GetDescriptor_(), true)
+	case *TransactionChange_Replace:
+		return seen.validateDescriptor(target, operation.Replace, false)
+	}
+	if target.GetKind() != Kind_KIND_VIRTUAL_SERVICE {
+		return errors.New("operation requires a virtual service")
+	}
+	switch operation := m.GetOperation().(type) {
+	case *TransactionChange_AddReal:
+		if err := validateUnknown("add_real", operation.AddReal); err != nil {
+			return err
+		}
+		real := operation.AddReal.GetReal()
+		if err := real.Validate(); err != nil {
+			return err
+		}
+		if operation.AddReal.GetAdminEnabled() && seen.properties[transactionEdit{"remove_real", realKeyIdentity(real.Key)}] {
+			return errors.New("recreated real must start disabled")
+		}
+		return seen.claim("add_real", real.Key)
+	case *TransactionChange_RemoveReal:
+		if err := operation.RemoveReal.Validate(); err != nil {
+			return err
+		}
+		return seen.claim("remove_real", operation.RemoveReal.Key)
+	case *TransactionChange_SetAdmin:
+		if err := operation.SetAdmin.Validate(); err != nil {
+			return err
+		}
+		return seen.claimReal("admin", operation.SetAdmin.Real)
+	case *TransactionChange_SetPermanentWeight:
+		if err := operation.SetPermanentWeight.Validate(); err != nil {
+			return err
+		}
+		return seen.claimReal("weight", operation.SetPermanentWeight.Real)
+	case *TransactionChange_ResizeSlots:
+		if err := validateResizeSessionSlots("resize_slots", operation.ResizeSlots); err != nil {
+			return err
+		}
+		seen.resize = operation.ResizeSlots
+		return seen.claim("resize", nil)
+	default:
+		return errors.New("operation is required")
+	}
+}
+
+func (m *transactionEdits) validateDescriptor(target *TransactionTarget, descriptor *ObjectDescriptor, creating bool) error {
+	if err := m.claim("descriptor", nil); err != nil {
+		return err
+	}
+	if err := validateUnknown("descriptor", descriptor); err != nil {
+		return err
+	}
+	if descriptor == nil || descriptor.Value == nil || reflect.ValueOf(descriptor.Value).IsNil() {
+		return errors.New("descriptor value is required")
+	}
+	switch target.GetKind() {
+	case Kind_KIND_SERVICE:
+		service := descriptor.GetService()
+		if err := validateUnknown("service", service); err != nil {
+			return err
+		}
+		if err := service.GetPolicyRef().Validate(); err != nil {
+			return fmt.Errorf("policy_ref: %w", err)
+		}
+		return validateIdentity("policy_revision", service.GetPolicyRevision())
+	case Kind_KIND_MODULE_CONFIG:
+		module := descriptor.GetModule()
+		if err := validateUnknown("module", module); err != nil {
+			return err
+		}
+		if module == nil {
+			return errors.New("module descriptor is required")
+		}
+		seen := map[string]bool{}
+		for idx, service := range module.GetServices() {
+			if err := service.Validate(); err != nil {
+				return fmt.Errorf("services[%d]: %w", idx, err)
+			}
+			if seen[service.GetName()] {
+				return fmt.Errorf("services[%d]: duplicate reference", idx)
+			}
+			seen[service.GetName()] = true
+		}
+		return validateMetadata("metadata", module.GetMetadata())
+	default:
+		vs := descriptor.GetVs()
+		if err := validateUnknown("vs", vs); err != nil {
+			return err
+		}
+		if vs.GetConfig().GetName() != target.GetName() {
+			return errors.New("VS descriptor must match target")
+		}
+		if err := vs.GetConfig().Validate(); err != nil {
+			return fmt.Errorf("config: %w", err)
+		}
+		if vs.InitialSessionSlots != nil {
+			if !creating {
+				return errors.New("initial_session_slots applies only to creation")
+			}
+			if err := validateInitialSlots(vs.InitialSessionSlots, vs.Config.GetMaxSessionSlots()); err != nil {
+				return err
+			}
+		}
+		if creating && (len(vs.PermanentWeights) != 0 || len(vs.AdministrativeStates) != 0 || len(vs.RecreateReals) != 0) {
+			return errors.New("existing real edits require replacement")
+		}
+		for edit := range m.properties {
+			if edit.property == "add_real" || edit.property == "remove_real" {
+				return errors.New("replacement defines the entire real collection")
+			}
+		}
+		members := map[string]bool{}
+		for _, real := range vs.Config.GetReals().GetMembers() {
+			members[realKeyIdentity(real.Key)] = true
+		}
+		for key := range m.reals {
+			if !members[key] {
+				return errors.New("edited real absent from replacement")
+			}
+		}
+		m.members = members
+		m.ceiling = vs.Config.GetMaxSessionSlots()
+		for idx, state := range vs.InitialStates {
+			if err := validateUnknown("initial_state", state); err != nil {
+				return err
+			}
+			if err := state.GetKey().Validate(); err != nil {
+				return fmt.Errorf("initial_states[%d]: %w", idx, err)
+			}
+			if state.Enabled == nil || !members[realKeyIdentity(state.Key)] {
+				return fmt.Errorf("initial_states[%d]: require enabled and a configured real", idx)
+			}
+			if err := m.claim("initial_states", state.Key); err != nil {
+				return err
+			}
+		}
+		for idx, real := range vs.RecreateReals {
+			if err := real.Validate(); err != nil {
+				return fmt.Errorf("recreate_reals[%d]: %w", idx, err)
+			}
+			if err := m.claimReal("recreate_reals", real); err != nil {
+				return err
+			}
+		}
+		for idx, weight := range vs.GetPermanentWeights() {
+			if err := weight.Validate(); err != nil {
+				return fmt.Errorf("permanent_weights[%d]: %w", idx, err)
+			}
+			if err := m.claimReal("weight", weight.Real); err != nil {
+				return err
+			}
+		}
+		for idx, state := range vs.GetAdministrativeStates() {
+			if err := state.Validate(); err != nil {
+				return fmt.Errorf("administrative_states[%d]: %w", idx, err)
+			}
+			if err := m.claimReal("admin", state.Real); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 }

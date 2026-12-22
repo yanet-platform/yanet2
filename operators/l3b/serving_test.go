@@ -144,7 +144,8 @@ func (m *servingClient) GetVirtualServiceStatus(_ context.Context, req *pb.GetVi
 		VsState:       s,
 		Reals: []*pb.RealRuntime{{
 			Real:             v.Reals[idx],
-			AdminEnabled:     true,
+			AdminEnabled:     new(true),
+			ConfiguredWeight: new(uint32(idx)),
 			Health:           pb.Availability_AVAILABILITY_AVAILABLE,
 			HealthEligible:   new(idx == 1),
 			EffectiveEnabled: new(idx == 1),
@@ -163,6 +164,10 @@ func (m *servingClient) GetVirtualServiceStatus(_ context.Context, req *pb.GetVi
 			p.End = &pb.PageEnd{NextCursor: req.Cursor}
 		case "missing Ready":
 			s.Readiness[3].Ready = nil
+		case "missing admin":
+			p.Reals[0].AdminEnabled = nil
+		case "missing weight":
+			p.Reals[0].ConfiguredWeight = nil
 		case "missing real":
 			p.Reals = nil
 		case "expired":
@@ -267,7 +272,7 @@ func servingFixture() op.ServingTarget {
 
 func TestCheckServingPages(t *testing.T) {
 	target := servingFixture()
-	for _, fault := range []string{"valid", "mixed module", "mixed VS", "new cohort", "worker duplicate", "missing end", "cursor loop", "missing Ready", "missing real", "expired"} {
+	for _, fault := range []string{"valid", "mixed module", "mixed VS", "new cohort", "worker duplicate", "missing end", "cursor loop", "missing Ready", "missing real", "missing admin", "missing weight", "expired"} {
 		t.Run(fault, func(t *testing.T) {
 			client := &servingClient{t: t, target: target, fault: fault}
 			deadline, err := op.CheckServing(t.Context(), client, target, func() uint64 { return 41 })

@@ -131,7 +131,7 @@ func Test_Gateway_L3BOwnerHealth(t *testing.T) {
 		require.Len(t, page.Reals, 1)
 		if real != nil {
 			require.True(t, proto.Equal(real, page.Reals[0].Real))
-			require.True(t, page.Reals[0].AdminEnabled)
+			require.Equal(t, new(true), page.Reals[0].AdminEnabled)
 		}
 		return page
 	}
@@ -139,9 +139,9 @@ func Test_Gateway_L3BOwnerHealth(t *testing.T) {
 		t.Helper()
 		response, err := client.ListSessions(ctx, &pb.ListSessionsRequest{Name: reference.Name})
 		require.NoError(t, err)
-		require.True(t, response.Page.Complete)
+		require.True(t, response.Page.End.Complete)
 		result := map[uint32]uint64{}
-		for _, record := range response.Page.Records {
+		for _, record := range response.Page.Batches[0].Records {
 			port := record.Key.GetClientPort()
 			require.NotContains(t, result, port)
 			require.True(t, proto.Equal(real, record.Real))

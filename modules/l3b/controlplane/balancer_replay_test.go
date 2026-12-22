@@ -27,13 +27,24 @@ import (
 	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
 )
 
+// replayDispatcher selects only the binaries installed beside the specified L3B client.
+func replayDispatcher(t *testing.T) string {
+	t.Helper()
+	client := os.Getenv("YANET_L3B_CLI")
+	require.True(t, filepath.IsAbs(client), "set YANET_L3B_CLI to the absolute path of the installed client")
+	dir := filepath.Dir(client)
+	require.FileExists(t, client)
+	require.FileExists(t, filepath.Join(dir, "yanet-cli-balancer"))
+	t.Setenv("PATH", dir)
+	return filepath.Join(dir, "yanet-cli")
+}
+
 func Test_L3BModule_BalancerReplay(t *testing.T) {
 	dir := os.Getenv("YANET1_UNITS")
 	if dir == "" {
 		t.Skip("set YANET1_UNITS to the pinned 001_one_port directory")
 	}
-	binary := filepath.Join(filepath.Dir(os.Getenv("YANET_L3B_CLI")), "yanet-cli")
-	t.Setenv("PATH", filepath.Dir(binary)+":"+os.Getenv("PATH"))
+	binary := replayDispatcher(t)
 	for _, key := range []string{"YANET_FORMAT", "YANET_FORMAT_KEYS", "YANET_FORMAT_COLUMNS"} {
 		t.Setenv(key, "")
 		require.NoError(t, os.Unsetenv(key))
@@ -579,7 +590,8 @@ func Test_L3BModule_BalancerReplay(t *testing.T) {
 				for _, real := range status.Page.Reals {
 					require.True(t, real.GetEffectiveEnabled())
 					require.NotNil(t, real.SelectorWeight)
-					if real.GetSelectorWeight() != real.ConfiguredWeight {
+					require.NotNil(t, real.ConfiguredWeight)
+					if real.GetSelectorWeight() != *real.ConfiguredWeight {
 						adapted = true
 					}
 				}

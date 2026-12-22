@@ -112,10 +112,10 @@ func Test_L3BModule_Policy(t *testing.T) {
 	page, err := client.ListServices(ctx, &pb.ListServicesRequest{})
 	require.NoError(t, err)
 	require.Len(t, page.Page.Members, 1)
-	page, err = client.ListServices(ctx, &pb.ListServicesRequest{Cursor: page.Page.NextCursor, Limit: 1234})
+	page, err = client.ListServices(ctx, &pb.ListServicesRequest{Cursor: page.Page.End.NextCursor, Limit: 1234})
 	require.NoError(t, err)
 	require.Len(t, page.Page.Members, 2)
-	require.True(t, page.Page.Complete)
+	require.True(t, page.Page.End.Complete)
 	_, err = client.ListServices(ctx, &pb.ListServicesRequest{Limit: 1235})
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
 	fixture, _, _ := realUpdateFixture(t, pb.Scheduler_SCHEDULER_HASH)
@@ -197,9 +197,12 @@ func Test_L3BModule_Policy(t *testing.T) {
 	require.Equal(t, codes.ResourceExhausted, status.Code(err))
 	require.Equal(t, body, read(client))
 	other := proto.CloneOf(service)
-	other.Name = "other"
+	other.Name = strings.Repeat("x", 240)
 	other.Key.Vip[3]++
-	other.Reals.Members = other.Reals.Members[:1]
+	other.Reals.Members = nil
+	for i := range 30 {
+		other.Reals.Members = append(other.Reals.Members, &pb.Real{Key: &pb.RealKey{DestinationAddress: []byte{192, 0, 2, byte(i + 1)}}})
+	}
 	second, err := client.CreateVirtualService(ctx, &pb.CreateVirtualServiceRequest{Vs: other, InitialSessionSlots: new(uint32(64)), Permit: permit(pb.Kind_KIND_VIRTUAL_SERVICE, other.Name)})
 	require.NoError(t, err)
 	refused(client, other.Name, continuation, codes.Aborted)
@@ -213,6 +216,45 @@ func Test_L3BModule_Policy(t *testing.T) {
 	require.NoError(t, err)
 	_, err = client.UpdateModuleConfig(ctx, &pb.UpdateModuleConfigRequest{Config: replacement, ExpectedToken: module.Accepted.Token})
 	require.Equal(t, codes.ResourceExhausted, status.Code(err))
+
+	// The long VS name is charged once per staged request, but only once in the export.
+	readOther := func() ([]pb.AcceptedRealState, []byte) {
+		t.Helper()
+		snapshot, err := client.GetVirtualService(ctx, &pb.GetVirtualServiceRequest{Name: other.Name})
+		require.NoError(t, err)
+		require.True(t, snapshot.Page.Complete)
+		_, _, rows, err := pb.DecodeVirtualServiceExport(snapshot.Page.Chunk)
+		require.NoError(t, err)
+		return rows, snapshot.Page.Accepted.Token
+	}
+	queued, token := readOther()
+	pending := &pb.StageRealRequest{
+		Module: "edge", ModuleIncarnation: module.Accepted.Incarnation,
+		Name: other.Name, ExpectedToken: token, Target: &pb.SetState{Enabled: new(true)},
+	}
+	accepted := 0
+	for _, row := range queued {
+		pending.Target.Real = row.Real
+		_, err = client.StageReal(ctx, pending)
+		if err != nil {
+			require.Equal(t, codes.ResourceExhausted, status.Code(err), "%v", err)
+			break
+		}
+		accepted++
+	}
+	require.Positive(t, accepted)
+	require.Less(t, accepted, len(queued))
+	_, err = client.FlushReals(ctx, &pb.FlushRealsRequest{})
+	require.NoError(t, err)
+	flushed, token := readOther()
+	require.Len(t, flushed, len(queued))
+	for i, row := range flushed {
+		require.Equal(t, i < accepted, row.AdminEnabled != nil && *row.AdminEnabled)
+	}
+	pending.ExpectedToken = token
+	_, err = client.StageReal(ctx, pending)
+	require.NoError(t, err)
+
 	config.Policy.ModuleMaxBindings = new(uint32(1))
 	_, err = l3b.NewL3BModule(config)
 	require.ErrorContains(t, err, "module binding budget exceeded")
@@ -247,11 +289,13 @@ func Test_L3BModule_Policy(t *testing.T) {
 	}
 	first, err := client.ListSessions(ctx, &pb.ListSessionsRequest{Name: service.Name})
 	require.NoError(t, err)
-	require.Empty(t, first.Page.Records)
-	require.NotEmpty(t, first.Page.NextCursor)
-	last, err := client.ListSessions(ctx, &pb.ListSessionsRequest{Name: service.Name, Cursor: first.Page.NextCursor})
+	require.Equal(t, *config.Policy.ListMaxScanSteps, first.Page.ScanBudget)
+	require.Empty(t, first.Page.Batches[0].Records)
+	require.NotEmpty(t, first.Page.End.NextCursor)
+	last, err := client.ListSessions(ctx, &pb.ListSessionsRequest{Name: service.Name, Cursor: first.Page.End.NextCursor})
 	require.NoError(t, err)
-	require.True(t, last.Page.Complete)
+	require.Equal(t, *config.Policy.ListMaxScanSteps, last.Page.ScanBudget)
+	require.True(t, last.Page.End.Complete)
 	config.Policy.ConfigMaxExportBytes = new(uint32(len(body) - 1))
 	failed, err := l3b.NewL3BModule(config)
 	require.ErrorContains(t, err, "incompatible with export budget")
