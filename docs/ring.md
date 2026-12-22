@@ -13,10 +13,12 @@ its own.
   service.
 - No ring is created implicitly. Every ring exists because a `create` call
   named it.
-- `create` rejects an existing name unless `allow_existing` is set. A
-  managed ring with matching capacity and publish batch keeps its state,
-  handle and leases; a managed conflict is rejected. An unmanaged published
-  ring is replaced by a new empty ring with the requested parameters.
+- `create` rejects a name the service already manages unless
+  `allow_existing` is set. A managed ring with matching capacity and
+  publish batch keeps its state, handle and leases; a managed conflict is
+  rejected. A published ring the service does not manage, as one an earlier
+  control plane left behind, is replaced by a new empty ring with the
+  requested parameters, whatever the request allows.
 - Delete is refused in two cases. First, a consumer holds a lease on the
   ring (the Go owner checks this). Second, a published module config still
   links the ring by name (the generic `cp_object` check that every shared
@@ -40,6 +42,9 @@ its own.
 - A stale ring still linked by another published consumer is retained with
   a warning. That consumer can keep the old arena reserved. Foreign-owned
   objects are not removed. Startup cleanup does not restore Go registries.
+  A later `create` of its name replaces the retained ring, as it does any
+  ring the service does not manage: a create is not refused for a link,
+  while a delete is.
 - Cleanup requires room for the new agent and configuration publications.
   An error stops startup without rolling back completed removals; the next
   start retries the remaining targets. An empty failed-start agent follows

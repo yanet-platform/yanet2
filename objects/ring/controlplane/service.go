@@ -247,8 +247,10 @@ func NewRingService(owner *agent.Agent, opts ...Option) *RingService {
 // CreateRing creates a named ring or, when allowed, preserves a managed match.
 //
 // A matching managed ring keeps its records, readers, handle and leases
-// without publication. Managed conflicts return AlreadyExists. An allowed
-// unmanaged publication is replaced with a new empty ring.
+// without publication. Managed conflicts return AlreadyExists. A published
+// ring the service does not manage, as one an earlier control plane left
+// behind, is replaced with a new empty ring of the requested parameters,
+// whatever the request allows.
 func (m *RingService) CreateRing(
 	ctx context.Context,
 	req *ringpb.CreateRingRequest,
@@ -277,15 +279,6 @@ func (m *RingService) CreateRing(
 			)
 		}
 		return &ringpb.CreateRingResponse{}, nil
-	}
-	if !req.GetAllowExisting() {
-		exists, err := ringshm.Exists(m.agent.Instance, name)
-		if err != nil {
-			return nil, status.Errorf(codes.Internal, "failed to look up ring %q: %v", name, err)
-		}
-		if exists {
-			return nil, status.Errorf(codes.AlreadyExists, "ring %q already exists", name)
-		}
 	}
 
 	capacity := uint32(req.GetCapacity())

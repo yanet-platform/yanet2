@@ -14,10 +14,12 @@ option go_package = "github.com/yanet-platform/yanet2/objects/ring/controlplane/
 service RingService {
   // CreateRing creates a named ring with a fixed per-worker capacity.
   //
-  // By default an existing name returns AlreadyExists. When existing rings
-  // are allowed, a matching managed ring succeeds without publication or
-  // changes to records, readers or leases. Managed parameter conflicts return
-  // AlreadyExists; a published but unmanaged name is replaced by an empty ring.
+  // A name the service already manages returns AlreadyExists by default.
+  // When existing rings are allowed, a managed ring that matches succeeds
+  // without publication or changes to records, readers or leases, and a
+  // parameter conflict returns AlreadyExists. A published name the service
+  // does not manage, as one an earlier control plane left behind, is
+  // replaced by an empty ring.
   rpc CreateRing(CreateRingRequest) returns (CreateRingResponse);
   // ListRings returns every registered ring, sorted by name.
   //
@@ -80,12 +82,13 @@ message CreateRingRequest {
   //
   // The range is 1 to 1024. A value of 0 selects the default of 8.
   uint32 publish_batch = 3;
-  // allow_existing preserves a managed match or replaces an unmanaged ring.
+  // allow_existing preserves a managed ring that matches the request.
   //
   // A managed ring must match capacity and effective publish batch exactly.
-  // A match keeps its handle and state without publication. The default false
-  // rejects every existing name. An unmanaged publication is replaced with
-  // a new empty ring using the requested parameters, not adopted.
+  // A match keeps its handle and state without publication. The default
+  // false rejects every name the service already manages. A ring the
+  // service does not manage is replaced with a new empty ring using the
+  // requested parameters, not adopted, whatever this field is set to.
   bool allow_existing = 4;
 }
 

@@ -252,8 +252,6 @@ func Test_RingService_CreateRing_RejectedCreateMutatesNothing(t *testing.T) {
 	// Created with no publish batch, so the list shows the default 8.
 	f.create(t, "dup", 64)
 
-	external := f.publishExternal(t, "taken", 64)
-
 	cases := []struct {
 		name     string
 		ringName string
@@ -267,7 +265,6 @@ func Test_RingService_CreateRing_RejectedCreateMutatesNothing(t *testing.T) {
 		{name: "exhausted agent", ringName: "starved", capacity: 64, exhaust: true, code: codes.ResourceExhausted},
 		{name: "registered name", ringName: "dup", capacity: 128, code: codes.AlreadyExists},
 		{name: "registered name with matching parameters", ringName: "dup", capacity: 64, code: codes.AlreadyExists},
-		{name: "externally published name", ringName: "taken", capacity: 128, code: codes.AlreadyExists},
 	}
 
 	for _, tc := range cases {
@@ -284,8 +281,6 @@ func Test_RingService_CreateRing_RejectedCreateMutatesNothing(t *testing.T) {
 			require.Equal(t, []string{"dup/64/8"}, f.list(t))
 		})
 	}
-
-	require.Equal(t, external.Object(), f.published(t, "taken"), "the externally published ring must not be replaced")
 }
 
 // Test_RingService_CreateRing_WorkerCountRefusalIsInternal verifies that a
@@ -468,26 +463,24 @@ func Test_RingService_CreateRing_ReclaimsDeferredBeforeAllocating(t *testing.T) 
 	f.create(t, "next", 64)
 }
 
-// Test_RingService_CreateRing_AllowExistingReclaimsDeferred verifies that
-// existing-name outcomes free deleted rings after their references drain.
-func Test_RingService_CreateRing_AllowExistingReclaimsDeferred(t *testing.T) {
+// Test_RingService_CreateRing_ReclaimsDeferredWithoutAllocating verifies
+// that create outcomes which allocate nothing still free deleted rings
+// after their references drain, a create refused for an existing name
+// included.
+func Test_RingService_CreateRing_ReclaimsDeferredWithoutAllocating(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		unmanaged bool
-		capacity  uint64
-		code      codes.Code
+		name          string
+		allowExisting bool
+		capacity      uint64
+		code          codes.Code
 	}{
-		{name: "matching managed ring", capacity: 64, code: codes.OK},
-		{name: "managed parameter conflict", capacity: 128, code: codes.AlreadyExists},
-		{name: "unmanaged publication refused", unmanaged: true, capacity: 64, code: codes.AlreadyExists},
+		{name: "matching managed ring", allowExisting: true, capacity: 64, code: codes.OK},
+		{name: "managed parameter conflict", allowExisting: true, capacity: 128, code: codes.AlreadyExists},
+		{name: "managed ring with existing rings not allowed", capacity: 64, code: codes.AlreadyExists},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fixture := newRingFixture(t)
-			if tc.unmanaged {
-				fixture.publishExternal(t, "target", 64)
-			} else {
-				fixture.create(t, "target", 64)
-			}
+			fixture.create(t, "target", 64)
 			baseline := fixture.free()
 
 			fixture.create(t, "deferred", 64)
@@ -497,7 +490,7 @@ func Test_RingService_CreateRing_AllowExistingReclaimsDeferred(t *testing.T) {
 			release()
 
 			_, err := fixture.client.CreateRing(t.Context(), &ringpb.CreateRingRequest{
-				Name: "target", Capacity: tc.capacity, AllowExisting: !tc.unmanaged,
+				Name: "target", Capacity: tc.capacity, AllowExisting: tc.allowExisting,
 			})
 			require.Equal(t, tc.code, status.Code(err))
 			require.Equal(t, baseline, fixture.free())
@@ -682,39 +675,61 @@ func Test_RingService_CreateRing_AllowExistingConflictPreservesRing(t *testing.T
 	}
 }
 
-// Test_RingService_CreateRing_AllowExistingUnmanagedRingReplaced verifies that
-// replay registers a fresh empty ring instead of preserving external records.
-func Test_RingService_CreateRing_AllowExistingUnmanagedRingReplaced(t *testing.T) {
-	fixture := newRingFixture(t)
-	external := fixture.publishExternal(t, "external", 128)
-	fixture.write(t, "external", 'o')
+// Test_RingService_CreateRing_ReplacesUnmanagedRing verifies that a create
+// registers a fresh empty ring in place of one the service did not create,
+// whether or not the request allows an existing ring.
+//
+// A ring an earlier control plane left published can be neither listed nor
+// deleted, so without the replacement its name would stay taken for the life
+// of the dataplane. The records of the replaced ring are not adopted.
+func Test_RingService_CreateRing_ReplacesUnmanagedRing(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		allowExisting bool
+	}{
+		{name: "existing ring not allowed", allowExisting: false},
+		{name: "existing ring allowed", allowExisting: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newRingFixture(t)
+			external := fixture.publishExternal(t, "external", 128)
+			fixture.write(t, "external", 'o')
 
-	_, err := fixture.client.CreateRing(t.Context(), &ringpb.CreateRingRequest{Name: "external", Capacity: 128, AllowExisting: true})
-	require.NoError(t, err)
-	require.Equal(t, []string{"external/128/8"}, fixture.list(t))
-	handle, ok := fixture.service.LookupHandle("external")
-	require.True(t, ok)
-	lease, err := fixture.service.Acquire("external", handle)
-	require.NoError(t, err)
-	defer lease.Release()
-	require.NotEqual(t, external.Object(), fixture.published(t, "external"))
-	require.Equal(t, lease.Object().Object(), fixture.published(t, "external"))
-	readers, err := lease.Object().OpenReaders()
-	require.NoError(t, err)
-	require.Empty(t, readers[0].Read(1024))
-	requireRingUsable(t, fixture, "external", 128)
+			_, err := fixture.client.CreateRing(t.Context(), &ringpb.CreateRingRequest{
+				Name: "external", Capacity: 128, AllowExisting: tc.allowExisting,
+			})
+			require.NoError(t, err)
+			require.Equal(t, []string{"external/128/8"}, fixture.list(t))
+			handle, ok := fixture.service.LookupHandle("external")
+			require.True(t, ok)
+			lease, err := fixture.service.Acquire("external", handle)
+			require.NoError(t, err)
+			defer lease.Release()
+			require.NotEqual(t, external.Object(), fixture.published(t, "external"))
+			require.Equal(t, lease.Object().Object(), fixture.published(t, "external"))
+			readers, err := lease.Object().OpenReaders()
+			require.NoError(t, err)
+			require.Empty(t, readers[0].Read(1024))
+			requireRingUsable(t, fixture, "external", 128)
+		})
+	}
 }
 
-// Test_RingService_CreateRing_UnmanagedReplacementFailurePreservesRing verifies
-// that allocation and publication failures leave the external ring intact.
+// Test_RingService_CreateRing_UnmanagedReplacementFailurePreservesRing
+// verifies that a create over a ring the service did not create leaves that
+// ring published and intact when its allocation or publication fails,
+// whether or not the request allows an existing ring.
 func Test_RingService_CreateRing_UnmanagedReplacementFailurePreservesRing(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		exhaustPool bool
-		capacity    uint64
+		name          string
+		exhaustPool   bool
+		allowExisting bool
+		capacity      uint64
 	}{
 		{name: "allocation failure", capacity: 32 << 20},
+		{name: "allocation failure with existing ring allowed", allowExisting: true, capacity: 32 << 20},
 		{name: "publication failure", exhaustPool: true, capacity: 128},
+		{name: "publication failure with existing ring allowed", allowExisting: true, exhaustPool: true, capacity: 128},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fixture := newRingFixture(t)
@@ -726,7 +741,7 @@ func Test_RingService_CreateRing_UnmanagedReplacementFailurePreservesRing(t *tes
 			baseline := fixture.free()
 
 			_, err := fixture.client.CreateRing(t.Context(), &ringpb.CreateRingRequest{
-				Name: "external", Capacity: tc.capacity, AllowExisting: true,
+				Name: "external", Capacity: tc.capacity, AllowExisting: tc.allowExisting,
 			})
 			restore()
 			require.Equal(t, codes.ResourceExhausted, status.Code(err))

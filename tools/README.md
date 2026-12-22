@@ -105,10 +105,12 @@ its object to the captured state, so a replay onto a gateway that already
 serves the configuration changes nothing; an object the target holds and
 the snapshot does not is left alone. A map or a ring the target holds
 under a captured name is kept when it is the captured one and refused
-when it differs, since configs link it. A traffic generator takes its
-pipelines, then its frames, then its rate; a generator the target loaded
-with frames where the capture holds none is refused before anything of it
-is written, since nothing empties it short of deleting its device.
+when it differs, since configs link it. A ring an earlier control plane
+left published is replaced instead, since the ring service manages only
+the rings it created. A traffic generator takes its pipelines, then its
+frames, then its rate; a generator the target loaded with frames where
+the capture holds none is refused before anything of it is written, since
+nothing empties it short of deleting its device.
 
 With `--keep-going` a write that fails does not stop the replay: every
 object is attempted and every failure is reported.

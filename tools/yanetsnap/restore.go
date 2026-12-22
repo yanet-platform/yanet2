@@ -330,7 +330,8 @@ func (m *Snapshot) deviceRequest(info *ynpb.DeviceInfo, config, request proto.Me
 // the name keeps it when it is the captured one, so a replay onto a
 // gateway that already serves the configuration changes nothing. One
 // that differs fails the write: configs link the object, and it is not
-// replaced behind their back.
+// replaced behind their back. A ring the ring service does not manage is
+// the exception: the create replaces it, and nothing of it is compared.
 func create(
 	ctx context.Context,
 	write func(context.Context) error,
