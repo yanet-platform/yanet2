@@ -195,10 +195,10 @@ func buildAssign(config *AssignModule, rules []AssignRule) error {
 // the memory of the entity's context, as NewAssignConfig does: those of
 // IPv4, IPv6 and either family, the actions left to the caller.
 //
-// An entity without an agent keeps every prefix tree and value table in
-// one block of its context. Rules are refused as NewAssignConfig refuses
-// them, before anything is allocated. Nodes are allocated parent first, so
-// a failure leaves what the build took reachable from the body.
+// An entity without an agent keeps every prefix tree, value table and rule
+// table in one block of its context. Rules are refused as NewAssignConfig
+// refuses them, before anything is allocated. Nodes are allocated parent
+// first, so a failure leaves what the build took reachable from the body.
 func BuildAssignClassifiers(entity *layout.CpEntity, body *AssignConfig, rules []AssignRule) error {
 	for idx, rule := range rules {
 		if err := checkAssignRule(rule); err != nil {
@@ -209,8 +209,8 @@ func BuildAssignClassifiers(entity *layout.CpEntity, body *AssignConfig, rules [
 }
 
 // buildClassifiers builds the classifiers of IPv4, IPv6 and either family
-// of rules already checked in the entity's context, their prefix trees
-// and value tables virtual slices of the entity.
+// of rules already checked in the entity's context, their prefix trees,
+// value tables and rule tables virtual slices of the entity.
 func buildClassifiers(entity *layout.CpEntity, body *AssignConfig, rules []AssignRule) error {
 	if err := buildFamily(entity, &body.V4, assignV4, rules, membersOf(rules, AssignIPv4)); err != nil {
 		return err
@@ -428,7 +428,8 @@ func (m *AssignModule) ReleaseResources() {
 }
 
 // freeFamily frees a family's classifier the box holds in the entity's
-// context, its prefix trees and value tables virtual slices of the entity.
+// context, its prefix trees, value tables and rule table virtual slices of
+// the entity.
 func freeFamily[N, R, J any](entity *layout.CpEntity, box *shm.Box[R], shape family[N, R, J]) {
 	context := &entity.MemoryContext
 	free := func(attr *N) {

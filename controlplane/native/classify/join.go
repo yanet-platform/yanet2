@@ -26,8 +26,8 @@ var errJoinClasses = fmt.Errorf("the join makes %d classes or more: %w", joinCla
 // joint lists every pair's classes ascending. The table takes a child
 // memory context of the entity's titled for the join, and its cells a
 // virtual slice of the entity, which owns the table. An entity without an
-// agent, as in tests, keeps the cells in one block. A failure frees the
-// table and leaves it zeroed.
+// agent keeps the cells in one block. A failure frees the table and leaves
+// it zeroed.
 func (m *Stage) Join(right *Stage, table *layout.ValueTable, entity *layout.CpEntity, name string) (*Stage, error) {
 	if len(m.ruleGroups) != len(right.ruleGroups) {
 		return nil, fmt.Errorf("the stages group %d and %d rules: %w", len(m.ruleGroups), len(right.ruleGroups), ErrInvalidRule)
