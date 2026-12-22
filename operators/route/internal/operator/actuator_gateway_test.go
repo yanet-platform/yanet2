@@ -34,7 +34,7 @@ func ribPath(prefix, nexthop string, source rib.RouteSourceID) rib.Route {
 	}
 }
 
-// routeSnapshot groups paths under canonical trie keys and native neighbour keys.
+// routeSnapshot groups paths under canonical trie keys with permanent neighbours.
 func routeSnapshot(routes []rib.Route, devices map[string]string) op.RouteSnapshot {
 	dump := maptrie.NewMapTrie[netip.Prefix, netip.Addr, rib.RoutesList](0)
 	for _, route := range routes {
@@ -45,7 +45,10 @@ func routeSnapshot(routes []rib.Route, devices map[string]string) op.RouteSnapsh
 	}
 	cache := map[netip.Addr]neigh.NeighbourEntry{}
 	for address, device := range devices {
-		cache[netip.MustParseAddr(address).Unmap()] = neigh.NeighbourEntry{
+		nextHop := netip.MustParseAddr(address).Unmap()
+		cache[nextHop] = neigh.NeighbourEntry{
+			NextHop:       nextHop,
+			State:         neigh.NeighbourStatePermanent,
 			HardwareRoute: testHardwareRoute(address, device),
 		}
 	}
@@ -705,6 +708,67 @@ func Test_GatewayActuator_InvalidStaticConfiguration(t *testing.T) {
 			require.ErrorContains(t, err, "failed to parse static route "+tc.field)
 			require.ErrorContains(t, err, tc.value)
 			require.Nil(t, actuator)
+		})
+	}
+}
+
+// Test_GatewayActuator_ConnectedHosts verifies that host publication is opt-in
+// and each push includes only the current neighbours on local devices.
+func Test_GatewayActuator_ConnectedHosts(t *testing.T) {
+	routes := []rib.Route{ribPath("10.10.0.0/24", "192.0.2.1", rib.RouteSourceStatic)}
+	for _, tc := range []struct {
+		name    string
+		options []op.GatewayActuatorOption
+		want    [2][]string
+	}{
+		{name: "disabled by default"},
+		{
+			name:    "enabled",
+			options: []op.GatewayActuatorOption{op.WithGatewayActuatorConnectedHosts(true)},
+			want:    [2][]string{{"192.0.2.1", "192.0.2.7"}, {"192.0.2.1"}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gateway, endpoint := startFakeGateway(t)
+			options := append([]op.GatewayActuatorOption{
+				op.WithGatewayActuatorFunction(op.DefaultConfig().Function),
+				op.WithGatewayActuatorDevices([]string{"eth0"}),
+			}, tc.options...)
+			actuator, err := op.NewGatewayActuator(
+				operator.GatewayConfig{Name: "gw0", Endpoint: xcfg.MustNonEmptyString(endpoint)},
+				options...,
+			)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, actuator.Close()) })
+
+			devices := map[string]string{"192.0.2.1": "eth0", "192.0.2.7": "eth0", "192.0.2.200": "eth1"}
+			modules := []string{"route0", "route1"}
+			for range tc.want {
+				snapshot := routeSnapshot(routes, devices)
+				snapshot.RIBs[modules[1]] = snapshot.RIBs[modules[0]]
+				require.NoError(t, actuator.Apply(requestContext(t), snapshot))
+				delete(devices, "192.0.2.7")
+			}
+
+			writes, _ := gateway.receivedWrites()
+			require.Len(t, writes, len(modules)*len(tc.want))
+			for idx, request := range writes {
+				requireFIB(t, request, modules[idx%len(modules)], resolvedPath("10.10.0.0/24", "192.0.2.1", "eth0"))
+				var addresses []string
+				for _, host := range request.GetHosts() {
+					address, err := host.GetAddress().ToAddr()
+					require.NoError(t, err)
+					addresses = append(addresses, address.String())
+					hop := host.GetNexthop()
+					require.Equal(t, testHardwareRoute(address.String(), "eth0"), neigh.HardwareRoute{
+						SourceMAC:      hop.GetSrcMac().EUI48(),
+						DestinationMAC: hop.GetDstMac().EUI48(),
+						Device:         hop.GetDevice(),
+					})
+					require.Empty(t, hop.GetCounter())
+				}
+				require.ElementsMatch(t, tc.want[idx/len(modules)], addresses, "push %d", idx+1)
+			}
 		})
 	}
 }

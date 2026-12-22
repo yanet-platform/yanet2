@@ -27,6 +27,14 @@ whole table to the [route service](../modules/route/controlplane/service.go)
 via `UpdateFIB`. The service builds a replacement in shared memory while
 workers keep using the old table.
 
+On rack routers, set `connected_hosts: true` in the route operator config
+to publish directly connected hosts. Each gateway gets the usable neighbours
+on its devices. A host takes precedence even over a /32 or /128 route.
+The FIB snapshot lists hosts separately. Its ordinary ranges exclude
+their addresses, so a fully covered route is absent from the snapshot.
+Setting `connected_hosts: false` (the default) removes them on the next
+successful FIB update.
+
 The unit of publication is a **generation**: the configuration of one
 dataplane instance and a separate execution context for each worker.
 
@@ -74,8 +82,10 @@ item with that list. A slice's back link takes it off the list, so freeing it
 names only the memory context.
 
 This changes the plugin ABI from 77 to 78 and the shared-memory ready
-layout from `0x001d` to `0x001e`. Rebuild plugins and both planes, stop
-old processes and recreate shared memory before restarting them together.
+layout from `0x001d` to `0x001e`. The host records in the route FIB object
+advance the layout to `0x001f` even with directly connected hosts disabled.
+Rebuild plugins and both planes, stop old processes and recreate shared
+memory before restarting them together.
 
 **One RPC can publish several generations.** For example, `UpdateFIB` may
 need to extend the route module's device table first. If publishing the

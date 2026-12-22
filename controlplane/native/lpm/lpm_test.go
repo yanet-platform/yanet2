@@ -365,8 +365,11 @@ func referenceValue(ranges []keyRange, key []byte) uint32 {
 func Test_Insert_MatchesReference(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		keySize, ranges := drawTree(t)
+		builder := newBuilder(t, ranges)
 		requireWalkMatches(t, ranges, keySize, func(_ *layout.Lpm, key []byte) uint32 {
-			return referenceValue(ranges, key)
+			want := referenceValue(ranges, key)
+			require.Equal(t, want, builder.Lookup(key))
+			return want
 		})
 	})
 }

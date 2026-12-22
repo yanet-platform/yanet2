@@ -69,7 +69,10 @@ func NewOperator(cfg *Config, options ...Option) (*Operator, error) {
 	// The neighbour table invalidates the desired state and the state is
 	// built from that table, so the sender is bound once both exist.
 	invalidateOnNeighbours := func() {}
-	neighTable := neigh.NewNeighTable(neigh.WithTableOnChanged(func() { invalidateOnNeighbours() }))
+	neighTable := neigh.NewNeighTable(
+		neigh.WithTableOnChanged(func() { invalidateOnNeighbours() }),
+		neigh.WithTableConnectedHosts(cfg.ConnectedHosts),
+	)
 	if _, err := neighTable.CreateSource("static", staticTablePriority, true); err != nil {
 		return nil, fmt.Errorf("failed to create static neighbour source: %w", err)
 	}
@@ -185,6 +188,7 @@ func NewOperator(cfg *Config, options ...Option) (*Operator, error) {
 			WithGatewayActuatorDevices(cfg.GatewayDevices[gw.Name]),
 			WithGatewayActuatorStaticRoutes(cfg.Static.Routes),
 			WithGatewayActuatorExpectBird(cfg.Readiness.ExpectBird),
+			WithGatewayActuatorConnectedHosts(cfg.ConnectedHosts),
 			WithGatewayActuatorOnFIBBuilt(metrics.Gateway(gw.Name).OnFIBBuilt),
 			WithGatewayActuatorDialOptions(opts.GatewayDialOptions...),
 		)

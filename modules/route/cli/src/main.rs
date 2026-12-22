@@ -176,6 +176,7 @@ async fn update_fib(service: &mut RouteService, cmd: FibUpdateCmd) -> Result<(),
     let request = UpdateFibRequest {
         module_name: cmd.config_name.clone(),
         entries: config.entries,
+        hosts: Vec::new(),
     };
     service
         .unary("update", request, async |client, request| {

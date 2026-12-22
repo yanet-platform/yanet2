@@ -1,10 +1,12 @@
 package route_test
 
 import (
+	"bytes"
 	"encoding/hex"
 	"errors"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 
@@ -57,6 +59,12 @@ type FIBEntry struct {
 	Nexthops []FIBNexthop
 }
 
+// FIBHost is a test-domain directly connected host with its nexthop.
+type FIBHost struct {
+	Address netip.Addr
+	Nexthop FIBNexthop
+}
+
 // routeNextHop is the shared nexthop used across single-hop tests.
 //
 // Packets forwarded via this hop will have their Ethernet header rewritten
@@ -76,16 +84,16 @@ var routeNextHop = FIBNexthop{
 // before UpdatePlainDevices resolves chain module references.
 func setupRouteHarness(
 	tb testing.TB,
-	deviceName string,
+	devices ...string,
 ) (*nativetest.Dataplane, *nativeagent.Agent, route.Backend) {
-	return setupRouteHarnessWithLimit(tb, deviceName, 0)
+	return setupRouteHarnessWithLimit(tb, 0, devices...)
 }
 
 // Builds a route harness with an explicit packet-lineage redirect limit.
 func setupRouteHarnessWithLimit(
 	tb testing.TB,
-	deviceName string,
 	packetRecircLimit uint16,
+	devices ...string,
 ) (*nativetest.Dataplane, *nativeagent.Agent, route.Backend) {
 	tb.Helper()
 
@@ -94,7 +102,7 @@ func setupRouteHarnessWithLimit(
 		DPMemory:          uint64(routeDPSize),
 		Workers:           1,
 		PacketRecircLimit: packetRecircLimit,
-		Devices:           []string{deviceName},
+		Devices:           devices,
 		Modules:           []string{"route"},
 		DeviceTypes:       []string{"plain"},
 		ObjectTypes:       []string{fibObjectType},
@@ -126,6 +134,15 @@ func wirePipeline(
 	})
 }
 
+func (m FIBNexthop) proto() *routepb.FIBNexthop {
+	return &routepb.FIBNexthop{
+		DstMac:  commonpb.NewMACAddressEUI48([6]byte(m.DstMAC)),
+		SrcMac:  commonpb.NewMACAddressEUI48([6]byte(m.SrcMAC)),
+		Device:  m.Device,
+		Counter: m.Counter,
+	}
+}
+
 // toFIBEntries converts test-domain FIB entries to their wire form.
 func toFIBEntries(tb testing.TB, entries []FIBEntry) []*routepb.FIBEntry {
 	tb.Helper()
@@ -137,12 +154,7 @@ func toFIBEntries(tb testing.TB, entries []FIBEntry) []*routepb.FIBEntry {
 
 		nexthops := make([]*routepb.FIBNexthop, 0, len(e.Nexthops))
 		for _, nh := range e.Nexthops {
-			nexthops = append(nexthops, &routepb.FIBNexthop{
-				DstMac:  commonpb.NewMACAddressEUI48([6]byte(nh.DstMAC)),
-				SrcMac:  commonpb.NewMACAddressEUI48([6]byte(nh.SrcMAC)),
-				Device:  nh.Device,
-				Counter: nh.Counter,
-			})
+			nexthops = append(nexthops, nh.proto())
 		}
 		ipRange, err := commonpb.NewIPRange(e.Prefix.Addr(), network.LastAddr())
 		require.NoError(tb, err)
@@ -154,82 +166,45 @@ func toFIBEntries(tb testing.TB, entries []FIBEntry) []*routepb.FIBEntry {
 	return pbEntries
 }
 
-// applyFIB mirrors RouteService.UpdateFIB's device-table and publish-order
-// bookkeeping against the real backend: it reads the module's
-// already-published device table, extends it with any device the entries
-// name that it lacks, rebuilds the module only when the table grew, then
-// always builds a fresh object under the given name. It publishes the
-// object first unless the table just grew and an object was already out,
-// in which case the module goes first — a module cannot go out before the
-// object it links exists. Cleanup frees both handles.
-//
-// Returns the published FIBHandle; the module's device table is available
-// separately through backend.Published.
-func applyFIB(
-	tb testing.TB,
-	backend route.Backend,
-	name string,
-	entries []FIBEntry,
-) route.FIBHandle {
-	tb.Helper()
-
-	pbEntries := toFIBEntries(tb, entries)
-
-	published, err := backend.Published(name)
-	if err != nil && !errors.Is(err, cpconfig.ErrNotFound) {
-		require.NoError(tb, err)
+// toFIBHosts converts test-domain hosts to their wire form.
+func toFIBHosts(hosts []FIBHost) []*routepb.FIBHost {
+	pbHosts := make([]*routepb.FIBHost, 0, len(hosts))
+	for _, host := range hosts {
+		pbHosts = append(pbHosts, &routepb.FIBHost{
+			Address: commonpb.NewIPAddressFromAddr(host.Address),
+			Nexthop: host.Nexthop.proto(),
+		})
 	}
-	modulePublished := err == nil
-	devices, grown := extendTestDeviceTable(published.Devices, pbEntries)
-
-	moduleNew := !modulePublished || grown
-	var moduleHandle route.ModuleHandle
-	if moduleNew {
-		var table []string
-		var buildErr error
-		moduleHandle, table, buildErr = backend.NewModule(name, devices)
-		require.NoError(tb, buildErr)
-		tb.Cleanup(func() { freeTolerant(tb, moduleHandle.Free) })
-		devices = table
-	}
-
-	fibHandle, err := backend.NewFIB(name, devices, pbEntries)
-	require.NoError(tb, err)
-	tb.Cleanup(func() { freeTolerant(tb, fibHandle.Free) })
-
-	moduleFirst := moduleNew && published.FIB
-	if moduleFirst {
-		require.NoError(tb, moduleHandle.Publish())
-	}
-	require.NoError(tb, fibHandle.Publish())
-	if moduleNew && !moduleFirst {
-		require.NoError(tb, moduleHandle.Publish())
-	}
-
-	return fibHandle
+	return pbHosts
 }
 
-// extendTestDeviceTable is a test-local mirror of RouteService's
-// device-table growth: it appends the devices the entries name that table
-// lacks, in first-seen order, and reports whether it grew.
-func extendTestDeviceTable(table []string, entries []*routepb.FIBEntry) ([]string, bool) {
-	known := make(map[string]struct{}, len(table))
-	for _, device := range table {
-		known[device] = struct{}{}
-	}
-
-	devices := table
-	for _, entry := range entries {
-		for _, nh := range entry.GetNexthops() {
-			device := nh.GetDevice()
-			if _, ok := known[device]; ok {
-				continue
-			}
-			known[device] = struct{}{}
+// applyFIB publishes the initial table on a fresh harness without generating
+// per-nexthop counters. Updates to a live table go through the service.
+func applyFIB(tb testing.TB, backend route.Backend, name string, entries []FIBEntry, hosts ...FIBHost) route.FIBHandle {
+	tb.Helper()
+	var devices []string
+	add := func(device string) {
+		if !slices.Contains(devices, device) {
 			devices = append(devices, device)
 		}
 	}
-	return devices, len(devices) != len(table)
+	for _, entry := range entries {
+		for _, nexthop := range entry.Nexthops {
+			add(nexthop.Device)
+		}
+	}
+	for _, host := range hosts {
+		add(host.Nexthop.Device)
+	}
+	module, table, err := backend.NewModule(name, devices)
+	require.NoError(tb, err)
+	tb.Cleanup(func() { freeTolerant(tb, module.Free) })
+	fib, err := backend.NewFIB(name, table, toFIBEntries(tb, entries), toFIBHosts(hosts))
+	require.NoError(tb, err)
+	tb.Cleanup(func() { freeTolerant(tb, fib.Free) })
+	require.NoError(tb, fib.Publish())
+	require.NoError(tb, module.Publish())
+	return fib
 }
 
 // freeTolerant frees a handle, accepting a refusal because a live
@@ -566,61 +541,9 @@ func TestRoute_ECMP_HashSelection(t *testing.T) {
 
 	prefix := netip.MustParsePrefix("192.168.1.0/24")
 
-	// Build a two-device harness so both nexthop egress ports are registered.
-	cfg := nativetest.Config{
-		CPMemory:    uint64(routeCPSize),
-		DPMemory:    uint64(routeDPSize),
-		Workers:     1,
-		Devices:     []string{"port0", "port1"},
-		Modules:     []string{"route"},
-		DeviceTypes: []string{"plain"},
-		ObjectTypes: []string{fibObjectType},
-	}
-	h := nativetest.NewDataplane(t, cfg)
-	agent := h.AttachAgent(t, "r-ecmp", uint64(routeMemSize))
-
-	backend := route.NewBackend(agent, cpconfig.WithDelivery(h.Deliver))
-
-	applyFIB(t, backend, "test", []FIBEntry{
+	h, _ := setupTwoPortFIB(t, []FIBEntry{
 		{Prefix: prefix, Nexthops: []FIBNexthop{hop0, hop1}},
 	})
-
-	// Wire both devices through the pipeline. Each device gets its own
-	// function and chain so the module config reference ("test") resolves.
-	require.NoError(t, h.UpdateFunction(cpconfig.FunctionConfig{
-		Name: "test",
-		Chains: []cpconfig.FunctionChainConfig{{
-			Weight: 1,
-			Chain: cpconfig.ChainConfig{
-				Name: "test_chain",
-				Modules: []cpconfig.ChainModuleConfig{
-					{Type: "route", Name: "test"},
-				},
-			},
-		}},
-	}))
-	require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{
-		Name:      "test",
-		Functions: []string{"test"},
-	}))
-	require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{
-		Name: "dummy0",
-	}))
-	require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{
-		Name: "dummy1",
-	}))
-	h.UpdatePlainDevices(t, agent,
-		cpconfig.DeviceConfig{
-			Name:   "port0",
-			Input:  []cpconfig.DevicePipelineConfig{{Name: "test", Weight: 1}},
-			Output: []cpconfig.DevicePipelineConfig{{Name: "dummy0", Weight: 1}},
-		},
-		cpconfig.DeviceConfig{
-			Name:   "port1",
-			Input:  []cpconfig.DevicePipelineConfig{{Name: "test", Weight: 1}},
-			Output: []cpconfig.DevicePipelineConfig{{Name: "dummy1", Weight: 1}},
-		},
-	)
 
 	// Build four identical packets and inject explicit hashes: two packets
 	// with a lower-half hash must hit hop0 and two with an upper-half hash
@@ -862,7 +785,7 @@ func TestRoute_DeviceTranslation_Drop(t *testing.T) {
 // verifies that equal-length TTL updates can use the full redirect budget
 // before the target entry accounts the drop.
 func Test_Route_OutputSelfLoopStopsAtTotalLimit(t *testing.T) {
-	h, agent, backend := setupRouteHarnessWithLimit(t, "port0", 5)
+	h, agent, backend := setupRouteHarnessWithLimit(t, 5, "port0")
 	applyFIB(t, backend, "loop", []FIBEntry{{
 		Prefix:   netip.MustParsePrefix("10.0.0.0/24"),
 		Nexthops: []FIBNexthop{routeNextHop},
@@ -1162,9 +1085,9 @@ func TestRoute_NexthopCounter(t *testing.T) {
 	// on write.
 	fib, err := backend.DumpFIB("test")
 	require.NoError(t, err)
-	require.Len(t, fib, 1)
-	require.Len(t, fib[0].Nexthops, 1)
-	require.Equal(t, counterName, fib[0].Nexthops[0].Counter)
+	require.Len(t, fib.Entries, 1)
+	require.Len(t, fib.Entries[0].Nexthops, 1)
+	require.Equal(t, counterName, fib.Entries[0].Nexthops[0].Counter)
 }
 
 // TestRoute_ECMPSameIdentitySameCounterDedupesToOneMember verifies that
@@ -1191,8 +1114,8 @@ func TestRoute_ECMPSameIdentitySameCounterDedupesToOneMember(t *testing.T) {
 
 	fib, err := backend.DumpFIB("test")
 	require.NoError(t, err)
-	require.Len(t, fib, 1)
-	require.Len(t, fib[0].Nexthops, 1, "a duplicated hardware route must collapse to one route-list member")
+	require.Len(t, fib.Entries, 1)
+	require.Len(t, fib.Entries[0].Nexthops, 1, "a duplicated hardware route must collapse to one route-list member")
 }
 
 // TestRoute_ECMPDistinctSourceMACRemainsSeparate verifies that two nexthops
@@ -1222,8 +1145,8 @@ func TestRoute_ECMPDistinctSourceMACRemainsSeparate(t *testing.T) {
 
 	fib, err := backend.DumpFIB("test")
 	require.NoError(t, err)
-	require.Len(t, fib, 1)
-	require.Len(t, fib[0].Nexthops, 2, "nexthops differing only in src_mac must remain distinct routes")
+	require.Len(t, fib.Entries, 1)
+	require.Len(t, fib.Entries[0].Nexthops, 2, "nexthops differing only in src_mac must remain distinct routes")
 }
 
 // Test_UpdateFIB_MoreThan1024DistinctNexthops verifies that a FIB with more
@@ -1250,14 +1173,14 @@ func Test_UpdateFIB_MoreThan1024DistinctNexthops(t *testing.T) {
 	}
 
 	for range 30 {
-		_, err := backend.NewFIB("cfg", []string{"port0"}, toFIBEntries(t, entries))
+		_, err := backend.NewFIB("cfg", []string{"port0"}, toFIBEntries(t, entries), nil)
 		require.ErrorIs(t, err, route.ErrTooManyNexthops)
 	}
 
 	applyFIB(t, backend, "cfg", entries[:bitset.MaxBits])
 	fib, err := backend.DumpFIB("cfg")
 	require.NoError(t, err)
-	require.Len(t, fib, bitset.MaxBits)
+	require.Len(t, fib.Entries, bitset.MaxBits)
 }
 
 // TestUpdateFIB_EmptyNexthopEntryDoesNotDisplaceEarlierEntry verifies the
@@ -1284,10 +1207,10 @@ func TestUpdateFIB_EmptyNexthopEntryDoesNotDisplaceEarlierEntry(t *testing.T) {
 	fib, err := backend.DumpFIB("cfg")
 	require.NoError(t, err)
 
-	require.Len(t, fib, 1, "expected the earlier nexthop-bearing entry to survive alone")
-	require.Len(t, fib[0].Nexthops, 1)
-	require.Equal(t, "port0", fib[0].Nexthops[0].Device)
-	require.Empty(t, fib[0].Nexthops[0].Counter, "uncounted nexthop must round-trip as empty, not a stale or garbage name")
+	require.Len(t, fib.Entries, 1, "expected the earlier nexthop-bearing entry to survive alone")
+	require.Len(t, fib.Entries[0].Nexthops, 1)
+	require.Equal(t, "port0", fib.Entries[0].Nexthops[0].Device)
+	require.Empty(t, fib.Entries[0].Nexthops[0].Counter, "uncounted nexthop must round-trip as empty, not a stale or garbage name")
 }
 
 // nexthopCounterLabels returns the "counter" label value of every
@@ -1612,6 +1535,7 @@ func Test_RouteService_UpdateFIB_ReportsRefusalStatuses(t *testing.T) {
 	cases := []struct {
 		name    string
 		entries []FIBEntry
+		hosts   []FIBHost
 		exhaust bool
 		code    codes.Code
 	}{
@@ -1624,6 +1548,14 @@ func Test_RouteService_UpdateFIB_ReportsRefusalStatuses(t *testing.T) {
 			name:    "more distinct nexthops than a table indexes",
 			entries: tooMany,
 			code:    codes.InvalidArgument,
+		},
+		{
+			name: "duplicate host address",
+			hosts: []FIBHost{
+				{Address: netip.MustParseAddr("10.0.0.5"), Nexthop: routeNextHop},
+				{Address: netip.MustParseAddr("10.0.0.5"), Nexthop: hostHop},
+			},
+			code: codes.InvalidArgument,
 		},
 		{
 			name:    "agent memory exhausted",
@@ -1652,6 +1584,7 @@ func Test_RouteService_UpdateFIB_ReportsRefusalStatuses(t *testing.T) {
 			_, err = service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
 				ModuleName: "test",
 				Entries:    toFIBEntries(t, tc.entries),
+				Hosts:      toFIBHosts(tc.hosts),
 			})
 			restore()
 
@@ -1836,4 +1769,238 @@ func Test_RouteService_UpdateFIB_RestartRepublishesOverEarlierAgent(t *testing.T
 	require.Equal(t, codes.NotFound, status.Code(err), "%v", err)
 
 	require.Zero(t, superseded(), "the earlier agent is reclaimed")
+}
+
+// wireTwoPorts routes both inputs through the same module.
+func wireTwoPorts(tb testing.TB, h *nativetest.Dataplane, agent *nativeagent.Agent) {
+	tb.Helper()
+	h.WireChain(tb, "test", "test", []cpconfig.ChainModuleConfig{{Type: "route", Name: "test"}})
+	require.NoError(tb, h.UpdatePipeline(cpconfig.PipelineConfig{Name: "dummy"}))
+	device := func(name string) cpconfig.DeviceConfig {
+		return cpconfig.DeviceConfig{
+			Name:   name,
+			Input:  []cpconfig.DevicePipelineConfig{{Name: "test", Weight: 1}},
+			Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+		}
+	}
+	h.UpdatePlainDevices(tb, agent, device("port0"), device("port1"))
+}
+
+// hostHop is the nexthop of the directly connected hosts in the host tests:
+// it egresses through port1, apart from routeNextHop on port0, so the
+// egress device tells a host hit from a range hit.
+var hostHop = FIBNexthop{
+	DstMAC: xerror.Unwrap(net.ParseMAC("de:ad:00:00:00:77")),
+	SrcMAC: xerror.Unwrap(net.ParseMAC("ca:fe:00:00:00:77")),
+	Device: "port1",
+}
+
+// setupTwoPortFIB publishes one table with independently observable egress ports.
+func setupTwoPortFIB(tb testing.TB, entries []FIBEntry, hosts ...FIBHost) (*nativetest.Dataplane, route.FIBHandle) {
+	tb.Helper()
+
+	h, agent, backend := setupRouteHarness(tb, "port0", "port1")
+	fib := applyFIB(tb, backend, "test", entries, hosts...)
+	wireTwoPorts(tb, h, agent)
+	return h, fib
+}
+
+// egressPackets returns how many packets left through the device.
+func egressPackets(tb testing.TB, h *nativetest.Dataplane, device string) uint64 {
+	tb.Helper()
+
+	counters := nativetest.ValueCounters(h.Counters(tb, []zone.CounterTag{
+		{Key: "device", Value: device}, {Key: "kind", Value: "device"},
+	}, nil))
+	require.NotEmpty(tb, counters["output_rx"], "device %q must count its output", device)
+	return counters["output_rx"][0]
+}
+
+// requireHostForwardedVia checks the rewritten MACs and the egress counter
+// changes for one packet, even when earlier packets used the same port.
+func requireHostForwardedVia(t *testing.T, h *nativetest.Dataplane, packet gopacket.Packet, nexthop FIBNexthop) {
+	t.Helper()
+
+	other := "port0"
+	if nexthop.Device == "port0" {
+		other = "port1"
+	}
+	before, otherBefore := egressPackets(t, h, nexthop.Device), egressPackets(t, h, other)
+	result, err := h.HandlePackets(packet)
+	require.NoError(t, err)
+	require.Len(t, result.Output, 1)
+	require.Empty(t, result.Drop)
+	eth := xpacket.ParseEtherPacket(result.Output[0].RawData).Layer(layers.LayerTypeEthernet).(*layers.Ethernet)
+	require.Equal(t, nexthop.DstMAC, eth.DstMAC)
+	require.Equal(t, nexthop.SrcMAC, eth.SrcMAC)
+	require.Equal(t, before+1, egressPackets(t, h, nexthop.Device))
+	require.Equal(t, otherBefore, egressPackets(t, h, other))
+}
+
+var hostFamilies = []struct {
+	name         string
+	address      netip.Addr
+	defaultRoute string
+	subnet       string
+	build        func(*testing.T, string, uint8) gopacket.Packet
+}{
+	{"IPv4", netip.MustParseAddr("192.0.2.9"), "0.0.0.0/0", "192.0.2.0/24", buildRouteIPv4Packet},
+	{"IPv6", netip.MustParseAddr("2001:db8::9"), "::/0", "2001:db8::/64", buildRouteIPv6Packet},
+}
+
+// Test_Route_Host_Forwarding verifies that only the exact host bypasses
+// the covering route and that an expired packet cannot reach it.
+func Test_Route_Host_Forwarding(t *testing.T) {
+	for _, family := range hostFamilies {
+		t.Run(family.name, func(t *testing.T) {
+			host := FIBHost{Address: family.address, Nexthop: hostHop}
+			neighbor := family.address.Next()
+			for _, tc := range []struct {
+				name        string
+				prefix      string
+				destination netip.Addr
+				ttl         uint8
+				want        *FIBNexthop
+			}{
+				{name: "host wins over default", prefix: family.defaultRoute, destination: host.Address, ttl: 64, want: &hostHop},
+				{name: "host wins over exact route", prefix: netip.PrefixFrom(host.Address, host.Address.BitLen()).String(), destination: host.Address, ttl: 64, want: &hostHop},
+				{name: "adjacent address uses subnet", prefix: family.subnet, destination: neighbor, ttl: 64, want: &routeNextHop},
+				{name: "host without covering route", destination: host.Address, ttl: 64, want: &hostHop},
+				{name: "adjacent address without route drops", destination: neighbor, ttl: 64},
+				{name: "expired packet to host drops", destination: host.Address, ttl: 1},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					var entries []FIBEntry
+					if tc.prefix != "" {
+						entries = []FIBEntry{{Prefix: netip.MustParsePrefix(tc.prefix), Nexthops: []FIBNexthop{routeNextHop}}}
+					}
+					h, agent, backend := setupRouteHarness(t, "port0", "port1")
+					service := route.NewRouteService(backend, route.WithNexthopCountersDisabled())
+					_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
+						ModuleName: "test", Entries: toFIBEntries(t, entries), Hosts: toFIBHosts([]FIBHost{host}),
+					})
+					require.NoError(t, err)
+					wireTwoPorts(t, h, agent)
+					packet := family.build(t, tc.destination.String(), tc.ttl)
+					if tc.want != nil {
+						requireHostForwardedVia(t, h, packet, *tc.want)
+						return
+					}
+					result, err := h.HandlePackets(packet)
+					require.NoError(t, err)
+					require.Empty(t, result.Output)
+					require.Len(t, result.Drop, 1)
+				})
+			}
+		})
+	}
+}
+
+// Test_Route_Host_NexthopsBeyondRouteListLimit verifies that hosts may
+// reach more distinct nexthops than a route list can index, and that each
+// host keeps its own.
+func Test_Route_Host_NexthopsBeyondRouteListLimit(t *testing.T) {
+	const hostCount = bitset.MaxBits + 500
+
+	hosts := make([]FIBHost, 0, hostCount)
+	for idx := range hostCount {
+		hosts = append(hosts, FIBHost{
+			Address: netip.AddrFrom4([4]byte{10, 1, byte(idx >> 8), byte(idx)}),
+			Nexthop: FIBNexthop{
+				DstMAC: net.HardwareAddr{0x02, 0x00, 0x00, 0x00, byte(idx >> 8), byte(idx)},
+				SrcMAC: hostHop.SrcMAC,
+				Device: "port1",
+			},
+		})
+	}
+
+	h, fib := setupTwoPortFIB(t,
+		[]FIBEntry{{Prefix: netip.MustParsePrefix("0.0.0.0/0"), Nexthops: []FIBNexthop{routeNextHop}}},
+		hosts...,
+	)
+	require.Equal(t, uint64(hostCount), fib.HostCountV4())
+	require.Equal(t, uint64(hostCount+1), fib.RouteCount())
+	for _, host := range []FIBHost{hosts[0], hosts[hostCount-1]} {
+		t.Run(host.Address.String(), func(t *testing.T) {
+			requireHostForwardedVia(t, h, buildRouteIPv4Packet(t, host.Address.String(), 64), host.Nexthop)
+		})
+	}
+}
+
+// Test_Route_Host_SharesEntryNexthop verifies that a host keeps the shared
+// nexthop and its counter reachable even when it covers the entire route.
+func Test_Route_Host_SharesEntryNexthop(t *testing.T) {
+	counted := hostHop
+	counted.Counter = "nexthop_shared"
+	host := FIBHost{Address: netip.MustParseAddr("192.168.1.1"), Nexthop: hostHop}
+	h, fib := setupTwoPortFIB(t,
+		[]FIBEntry{{Prefix: netip.PrefixFrom(host.Address, 32), Nexthops: []FIBNexthop{counted}}},
+		host,
+	)
+	require.Equal(t, uint64(1), fib.RouteCount())
+	require.Equal(t, []string{counted.Counter}, fib.ActiveNexthopCounterNames())
+	requireHostForwardedVia(t, h, buildRouteIPv4Packet(t, host.Address.String(), 64), hostHop)
+}
+
+// Test_RouteService_ShowFIB_ReturnsHosts verifies that ShowFIB returns the
+// current nexthops after a MAC change and respects address family filters.
+func Test_RouteService_ShowFIB_ReturnsHosts(t *testing.T) {
+	_, _, backend := setupRouteHarness(t, "port0")
+	service := route.NewRouteService(backend, route.WithNexthopCountersDisabled())
+
+	_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
+		ModuleName: "test",
+		Hosts:      toFIBHosts([]FIBHost{{Address: netip.MustParseAddr("192.168.1.1"), Nexthop: hostHop}}),
+	})
+	require.NoError(t, err)
+	hostV6 := routeNextHop
+	hostV6.Device = "port1"
+	_, err = service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
+		ModuleName: "test",
+		Entries: toFIBEntries(t, []FIBEntry{
+			{Prefix: netip.MustParsePrefix("192.168.1.0/24"), Nexthops: []FIBNexthop{routeNextHop}},
+		}),
+		Hosts: toFIBHosts([]FIBHost{
+			{Address: netip.MustParseAddr("2001:db8::1"), Nexthop: hostV6},
+			{Address: netip.MustParseAddr("192.168.1.1"), Nexthop: routeNextHop},
+		}),
+	})
+	require.NoError(t, err)
+
+	wantV4 := toFIBHosts([]FIBHost{{Address: netip.MustParseAddr("192.168.1.1"), Nexthop: routeNextHop}})
+	wantV6 := toFIBHosts([]FIBHost{{Address: netip.MustParseAddr("2001:db8::1"), Nexthop: hostV6}})
+
+	cases := []struct {
+		name    string
+		request *routepb.ShowFIBRequest
+		want    []*routepb.FIBHost
+	}{
+		{name: "both families", request: &routepb.ShowFIBRequest{Name: "test"}, want: append(wantV4, wantV6...)},
+		{name: "IPv4 only", request: &routepb.ShowFIBRequest{Name: "test", Ipv4Only: true}, want: wantV4},
+		{name: "IPv6 only", request: &routepb.ShowFIBRequest{Name: "test", Ipv6Only: true}, want: wantV6},
+	}
+	byAddress := cmpopts.SortSlices(func(a, b *routepb.FIBHost) int {
+		return bytes.Compare(a.GetAddress().GetAddr(), b.GetAddress().GetAddr())
+	})
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			response, err := service.ShowFIB(t.Context(), tc.request)
+			require.NoError(t, err)
+			require.Empty(t, cmp.Diff(tc.want, response.GetHosts(), byAddress, protocmp.Transform()))
+			if tc.request.GetIpv6Only() {
+				require.Empty(t, response.GetEntries())
+				return
+			}
+			require.Len(t, response.GetEntries(), 2)
+			for idx, bounds := range [][2]string{
+				{"192.168.1.0", "192.168.1.0"},
+				{"192.168.1.2", "192.168.1.255"},
+			} {
+				from, to, err := response.GetEntries()[idx].GetRange().ToRange()
+				require.NoError(t, err)
+				require.Equal(t, netip.MustParseAddr(bounds[0]), from)
+				require.Equal(t, netip.MustParseAddr(bounds[1]), to)
+			}
+		})
+	}
 }

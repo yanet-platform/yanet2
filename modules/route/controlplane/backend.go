@@ -40,6 +40,10 @@ type FIBHandle interface {
 	// FIBRangeCountV6 returns the number of IPv6 FIB ranges, equivalent
 	// to counting the IPv6 entries of a dump but far cheaper.
 	FIBRangeCountV6() uint64
+	// HostCountV4 returns the number of directly connected IPv4 hosts.
+	HostCountV4() uint64
+	// HostCountV6 returns the number of directly connected IPv6 hosts.
+	HostCountV6() uint64
 	Free() error
 }
 
@@ -77,7 +81,7 @@ type Backend interface {
 	NewModule(name string, devices []string) (ModuleHandle, []string, error)
 	// NewFIB builds a table object from the supplied FIB ranges, naming
 	// devices by their index in the table, without publishing it.
-	NewFIB(name string, devices []string, entries []*routepb.FIBEntry) (FIBHandle, error)
+	NewFIB(name string, devices []string, entries []*routepb.FIBEntry, hosts []*routepb.FIBHost) (FIBHandle, error)
 	// DeleteModule removes a module config from the dataplane. The error
 	// wraps cpconfig.ErrNotFound when the dataplane runs none under the
 	// name.
@@ -87,7 +91,7 @@ type Backend interface {
 	DeleteFIB(name string) error
 	// DumpFIB reads the published table of the named config. The error
 	// wraps cpconfig.ErrNotFound when the config is not published.
-	DumpFIB(name string) ([]routeshm.FIBEntry, error)
+	DumpFIB(name string) (routeshm.FIB, error)
 	// ModuleCounters reads the named counters back from every position
 	// at which the named config is installed. The error reports a
 	// topology that cannot be read.
@@ -126,8 +130,8 @@ func (m *backend) Published(name string) (Published, error) {
 	return routeshm.ReadPublished(m.agent.Instance, name)
 }
 
-func (m *backend) DumpFIB(name string) ([]routeshm.FIBEntry, error) {
-	return routeshm.Entries(m.agent.Instance, name)
+func (m *backend) DumpFIB(name string) (routeshm.FIB, error) {
+	return routeshm.ReadFIB(m.agent.Instance, name)
 }
 
 func (m *backend) NewModule(name string, devices []string) (ModuleHandle, []string, error) {
@@ -138,8 +142,8 @@ func (m *backend) NewModule(name string, devices []string) (ModuleHandle, []stri
 	return &moduleHandle{instance: m.agent.Instance, options: m.options, module: module}, table, nil
 }
 
-func (m *backend) NewFIB(name string, devices []string, entries []*routepb.FIBEntry) (FIBHandle, error) {
-	object, err := routeshm.NewFIB(m.agent, name, devices, tableEntries(entries))
+func (m *backend) NewFIB(name string, devices []string, entries []*routepb.FIBEntry, hosts []*routepb.FIBHost) (FIBHandle, error) {
+	object, err := routeshm.NewFIB(m.agent, name, devices, tableEntries(entries), tableHosts(hosts))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create fib object: %w", err)
 	}
@@ -151,6 +155,15 @@ func (m *backend) NewFIB(name string, devices []string, entries []*routepb.FIBEn
 		object:   object,
 		facts:    routeshm.Facts(object),
 	}, nil
+}
+
+func tableNexthop(nexthop *routepb.FIBNexthop) routeshm.Nexthop {
+	return routeshm.Nexthop{
+		DstMAC:  nexthop.GetDstMac().EUI48(),
+		SrcMAC:  nexthop.GetSrcMac().EUI48(),
+		Device:  nexthop.GetDevice(),
+		Counter: nexthop.GetCounter(),
+	}
 }
 
 // tableEntries yields the FIB ranges as the table build takes them, each
@@ -166,14 +179,22 @@ func tableEntries(entries []*routepb.FIBEntry) iter.Seq[routeshm.Entry] {
 			entry.Start, entry.End, _ = request.GetRange().ToRange()
 			entry.Nexthops = entry.Nexthops[:0]
 			for _, nexthop := range request.GetNexthops() {
-				entry.Nexthops = append(entry.Nexthops, routeshm.Nexthop{
-					DstMAC:  nexthop.GetDstMac().EUI48(),
-					SrcMAC:  nexthop.GetSrcMac().EUI48(),
-					Device:  nexthop.GetDevice(),
-					Counter: nexthop.GetCounter(),
-				})
+				entry.Nexthops = append(entry.Nexthops, tableNexthop(nexthop))
 			}
 			if !yield(entry) {
+				return
+			}
+		}
+	}
+}
+
+// tableHosts converts one host at a time. An invalid address reaches the
+// builder as a zero address so the entire update is rejected.
+func tableHosts(hosts []*routepb.FIBHost) iter.Seq[routeshm.Host] {
+	return func(yield func(routeshm.Host) bool) {
+		for _, host := range hosts {
+			address, _ := host.GetAddress().ToAddr()
+			if !yield(routeshm.Host{Address: address, Nexthop: tableNexthop(host.GetNexthop())}) {
 				return
 			}
 		}
@@ -305,6 +326,10 @@ func (m *fibHandle) FIBRangeCountV4() uint64 {
 func (m *fibHandle) FIBRangeCountV6() uint64 {
 	return m.facts.RangesV6
 }
+
+func (m *fibHandle) HostCountV4() uint64 { return m.facts.HostsV4 }
+
+func (m *fibHandle) HostCountV6() uint64 { return m.facts.HostsV6 }
 
 // Free frees the table object once no generation holds it.
 //

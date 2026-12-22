@@ -64,6 +64,10 @@ type Config struct {
 	// A gateway absent from the map or mapped to an empty list owns every
 	// device and receives the full FIB unfiltered.
 	GatewayDevices map[string][]string `yaml:"gateway_devices"`
+	// ConnectedHosts publishes every neighbour fit for forwarding on a
+	// gateway's devices as a directly connected host of each FIB. Hosts
+	// take priority over ordinary routes. Disabled by default.
+	ConnectedHosts bool `yaml:"connected_hosts"`
 	// MPLS configures the tunnels of the VPN routes FeedRIB receives.
 	MPLS MPLSConfig `yaml:"mpls"`
 }

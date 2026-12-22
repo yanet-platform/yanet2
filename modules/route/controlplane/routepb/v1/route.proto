@@ -4,6 +4,7 @@ package modules.route.controlplane.routepb.v1;
 
 option go_package = "github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1;routepb";
 
+import "common/commonpb/v1/ipaddr.proto";
 import "common/commonpb/v1/iprange.proto";
 import "common/commonpb/v1/macaddr.proto";
 import "common/commonpb/v1/metric.proto";
@@ -55,8 +56,13 @@ message ShowFIBRequest {
 
 // ShowFIBResponse contains the list of FIB entries.
 message ShowFIBResponse {
-  // List of FIB rows; each carries one range with its nexthops.
+  // Forwarding ranges with their nexthops. Direct hosts are excluded from
+  // the ranges, so a host inside a range splits it into two.
   repeated FIBEntry entries = 1;
+  // Direct hosts from the same generation, in unspecified order. Replaying
+  // the visible ranges and hosts preserves forwarding but loses counters
+  // shared only with fully covered routes.
+  repeated FIBHost hosts = 2;
 }
 
 // FIBNexthop represents a hardware-level nexthop in the FIB.
@@ -83,6 +89,19 @@ message FIBEntry {
   repeated FIBNexthop nexthops = 2;
 }
 
+// FIBHost is a directly connected host, reached through its own nexthop
+// without a gateway.
+//
+// A host takes precedence over any entry covering its address, including
+// a single-address route.
+message FIBHost {
+  // Full host address, 4 or 16 bytes.
+  common.commonpb.v1.IPAddress address = 1;
+  // Device and MAC addresses the host is reached through. Hosts are not
+  // individually counted, so the counter name must be empty.
+  FIBNexthop nexthop = 2;
+}
+
 // UpdateFIBRequest carries the full FIB to be applied atomically.
 //
 // Entries are applied in list order, and each entry that carries at least
@@ -94,8 +113,11 @@ message FIBEntry {
 message UpdateFIBRequest {
   // ModuleName is the route module config name.
   string module_name = 1;
-  // Entries are the full FIB to be applied atomically.
+  // Entries and hosts together replace the entire FIB atomically.
   repeated FIBEntry entries = 3;
+  // Hosts are the directly connected hosts, applied atomically with the
+  // entries. Each host address must be unique within the request.
+  repeated FIBHost hosts = 4;
 }
 
 // UpdateFIBResponse is the empty ack for UpdateFIB.

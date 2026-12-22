@@ -3,9 +3,10 @@ package route_test
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
-	"sort"
+	"slices"
 	"sync"
 	"testing"
 
@@ -70,6 +71,8 @@ type fakeFIBHandle struct {
 	routeCount          uint64
 	rangesV4            uint64
 	rangesV6            uint64
+	hostsV4             uint64
+	hostsV6             uint64
 	nexthopCounterNames []string
 
 	// publishErr, when set, is returned by the next Publish call instead
@@ -114,6 +117,14 @@ func (m *fakeFIBHandle) FIBRangeCountV6() uint64 {
 	return m.rangesV6
 }
 
+func (m *fakeFIBHandle) HostCountV4() uint64 {
+	return m.hostsV4
+}
+
+func (m *fakeFIBHandle) HostCountV6() uint64 {
+	return m.hostsV6
+}
+
 func (m *fakeFIBHandle) Free() error {
 	if m.freeRefusals > 0 {
 		m.freeRefusals--
@@ -141,6 +152,7 @@ type newFIBCall struct {
 	name    string
 	devices []string
 	entries []*routepb.FIBEntry
+	hosts   []*routepb.FIBHost
 }
 
 // fakeBackend is an in-memory implementation of route.Backend.
@@ -179,6 +191,9 @@ type fakeBackend struct {
 	// from, so a test wanting ShowFIB to render something sets it
 	// directly.
 	dumpEntries map[string][]routeshm.FIBEntry
+	// dumpHosts holds the injected hosts of the DumpFIB result per name,
+	// set directly as dumpEntries is.
+	dumpHosts map[string][]routeshm.FIBHost
 
 	// calls records the ordered build/delete backend call log per name,
 	// e.g. []string{"module", "fib"}.
@@ -218,6 +233,7 @@ func newFakeBackend() *fakeBackend {
 		lastModuleHandle: map[string]*fakeModuleHandle{},
 		lastFIBHandle:    map[string]*fakeFIBHandle{},
 		dumpEntries:      map[string][]routeshm.FIBEntry{},
+		dumpHosts:        map[string][]routeshm.FIBHost{},
 		calls:            map[string][]string{},
 	}
 }
@@ -313,7 +329,7 @@ func (m *fakeBackend) NewModule(name string, devices []string) (route.ModuleHand
 // entries, without resolving overlaps: the fake has no LPM, so a test
 // exercising shadowed-nexthop exclusion must go through the real backend
 // instead.
-func (m *fakeBackend) NewFIB(name string, devices []string, entries []*routepb.FIBEntry) (route.FIBHandle, error) {
+func (m *fakeBackend) NewFIB(name string, devices []string, entries []*routepb.FIBEntry, hosts []*routepb.FIBHost) (route.FIBHandle, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -322,6 +338,7 @@ func (m *fakeBackend) NewFIB(name string, devices []string, entries []*routepb.F
 		name:    name,
 		devices: append([]string(nil), devices...),
 		entries: entries,
+		hosts:   hosts,
 	})
 
 	if m.newFIBErr != nil {
@@ -337,6 +354,15 @@ func (m *fakeBackend) NewFIB(name string, devices []string, entries []*routepb.F
 	delete(m.nextFIBHandle, name)
 	handle.backend = m
 	handle.name = name
+	if handle.hostsV4 == 0 && handle.hostsV6 == 0 {
+		for _, host := range hosts {
+			if len(host.GetAddress().GetAddr()) == 4 {
+				handle.hostsV4++
+			} else {
+				handle.hostsV6++
+			}
+		}
+	}
 
 	if handle.nexthopCounterNames == nil {
 		names := map[string]struct{}{}
@@ -347,12 +373,7 @@ func (m *fakeBackend) NewFIB(name string, devices []string, entries []*routepb.F
 				}
 			}
 		}
-		sorted := make([]string, 0, len(names))
-		for name := range names {
-			sorted = append(sorted, name)
-		}
-		sort.Strings(sorted)
-		handle.nexthopCounterNames = sorted
+		handle.nexthopCounterNames = slices.Sorted(maps.Keys(names))
 	}
 	m.lastFIBHandle[name] = handle
 
@@ -389,17 +410,18 @@ func (m *fakeBackend) DeleteFIB(name string) error {
 	}
 	delete(m.fibPublished, name)
 	delete(m.dumpEntries, name)
+	delete(m.dumpHosts, name)
 	return nil
 }
 
-func (m *fakeBackend) DumpFIB(name string) ([]routeshm.FIBEntry, error) {
+func (m *fakeBackend) DumpFIB(name string) (routeshm.FIB, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	if !m.fibPublished[name] {
-		return nil, fmt.Errorf("config %q: %w", name, cpconfig.ErrNotFound)
+		return routeshm.FIB{}, fmt.Errorf("config %q: %w", name, cpconfig.ErrNotFound)
 	}
-	return m.dumpEntries[name], nil
+	return routeshm.FIB{Entries: m.dumpEntries[name], Hosts: m.dumpHosts[name]}, nil
 }
 
 func (m *fakeBackend) ModuleCounters(name string, counterNames []string) ([]route.CounterView, error) {
@@ -642,11 +664,20 @@ func requireConfigGauges(t *testing.T, service *route.RouteService, rangesV4, ra
 	require.Equal(t, nexthopCount, nexthops.GetGauge())
 }
 
+// requireHostGauges checks the published host counts for both families.
+func requireHostGauges(t *testing.T, all []*commonpb.Metric, v4, v6 float64) {
+	t.Helper()
+	for family, want := range map[string]float64{"v4": v4, "v6": v6} {
+		metric := requireMetric(t, all, "route_fib_hosts", map[string]string{"config": "cfg", "family": family})
+		require.Equal(t, want, metric.GetGauge(), family)
+	}
+}
+
 // TestConfigGauges verifies that the FIB size is reported per address family
 // and that the hardware nexthop count is reported once per config.
 func TestConfigGauges(t *testing.T) {
 	backend := newFakeBackend()
-	backend.nextFIBHandle["cfg"] = &fakeFIBHandle{routeCount: 5, rangesV4: 11, rangesV6: 23}
+	backend.nextFIBHandle["cfg"] = &fakeFIBHandle{routeCount: 5, rangesV4: 11, rangesV6: 23, hostsV4: 3, hostsV6: 2}
 
 	service := newServiceWithConfig(t, backend)
 
@@ -654,6 +685,7 @@ func TestConfigGauges(t *testing.T) {
 
 	all, err := service.Metrics()
 	require.NoError(t, err)
+	requireHostGauges(t, all, 3, 2)
 	nexthops := requireMetric(t, all, "route_nexthops", map[string]string{"config": "cfg"})
 	require.NotContains(t, labelsOf(nexthops), "family")
 }
@@ -1235,6 +1267,14 @@ func Test_RouteService_UpdateFIB_RestartObjectPublishFailureAfterGrownModuleKeep
 		{AddressFamily: routeshm.AddressFamilyIPv4, PrefixFrom: netip.MustParseAddr("10.0.1.0"), PrefixTo: netip.MustParseAddr("10.0.1.255"), Nexthops: []routeshm.FIBNexthop{nexthopA}},
 		{AddressFamily: routeshm.AddressFamilyIPv6, PrefixFrom: netip.MustParseAddr("fd00::"), PrefixTo: netip.MustParseAddr("fd00::ffff"), Nexthops: []routeshm.FIBNexthop{nexthopB}},
 	}
+	// Only the second host still reaches the counter of a covered route.
+	hostOnly := nexthopB
+	hostOnly.DstMAC = net.HardwareAddr{0, 0, 0, 0, 0, 0xc}
+	hostOnly.Counter = "nexthop_c"
+	backend.dumpHosts["cfg"] = []routeshm.FIBHost{
+		{Address: netip.MustParseAddr("10.0.1.1"), Nexthop: nexthopA},
+		{Address: netip.MustParseAddr("fd00::1"), Nexthop: hostOnly},
+	}
 	backend.nextFIBHandle["cfg"] = &fakeFIBHandle{publishErr: errors.New("boom")}
 	service := route.NewRouteService(backend)
 
@@ -1252,11 +1292,12 @@ func Test_RouteService_UpdateFIB_RestartObjectPublishFailureAfterGrownModuleKeep
 
 	// The table the dataplane keeps running is the earlier process's,
 	// so its facts are read back off it and its apply time is not.
-	requireConfigGauges(t, service, 2, 1, 2)
+	requireConfigGauges(t, service, 2, 1, 3)
 	all, err := service.Metrics()
 	require.NoError(t, err)
+	requireHostGauges(t, all, 1, 1)
 	require.Empty(t, findMetrics(all, "route_config_updated_timestamp_seconds"))
-	require.Contains(t, backend.nexthopQueries, []string{"nexthop_a", "nexthop_b"},
+	require.Contains(t, backend.nexthopQueries, []string{"nexthop_a", "nexthop_b", "nexthop_c"},
 		"the counters of the table still running must keep being scraped")
 
 	list, err := service.ListConfigs(t.Context(), &routepb.ListConfigsRequest{})
@@ -1493,6 +1534,10 @@ func Test_RouteService_ShowFIB_MapsNotFoundAndRendersDumpedEntries(t *testing.T)
 		}},
 	}}
 
+	backend.dumpHosts["cfg"] = []routeshm.FIBHost{{
+		Address: addr, Nexthop: backend.dumpEntries["cfg"][0].Nexthops[0],
+	}}
+
 	resp, err := service.ShowFIB(t.Context(), &routepb.ShowFIBRequest{Name: "cfg"})
 	require.NoError(t, err)
 	require.Len(t, resp.GetEntries(), 1)
@@ -1506,4 +1551,63 @@ func Test_RouteService_ShowFIB_MapsNotFoundAndRendersDumpedEntries(t *testing.T)
 	require.Len(t, got.GetNexthops(), 1)
 	require.Equal(t, "eth0", got.GetNexthops()[0].GetDevice())
 	require.Equal(t, "nexthop_x", got.GetNexthops()[0].GetCounter())
+	require.Len(t, resp.GetHosts(), 1)
+	require.Empty(t, resp.GetHosts()[0].GetNexthop().GetCounter(), "only the route carries the shared counter")
+}
+
+// testHost builds a directly connected host at the address, reached
+// through an uncounted nexthop on the device.
+func testHost(address, device string) *routepb.FIBHost {
+	return &routepb.FIBHost{
+		Address: commonpb.NewIPAddressFromAddr(netip.MustParseAddr(address)),
+		Nexthop: testNexthop(device, ""),
+	}
+}
+
+// Test_RouteService_UpdateFIB_HostDevicesExtendDeviceTable verifies that
+// the devices hosts name are linked after the entries' devices and that
+// the hosts reach the table build unchanged.
+func Test_RouteService_UpdateFIB_HostDevicesExtendDeviceTable(t *testing.T) {
+	backend := newFakeBackend()
+	service := route.NewRouteService(backend)
+
+	hosts := []*routepb.FIBHost{testHost("10.1.0.1", "eth2"), testHost("10.1.0.2", "eth1")}
+	_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
+		ModuleName: "cfg",
+		Entries:    []*routepb.FIBEntry{testFIBEntry(t, "10.0.0.0/32", testNexthop("eth1", ""))},
+		Hosts:      hosts,
+	})
+	require.NoError(t, err)
+
+	require.Len(t, backend.newModuleCalls, 1)
+	require.Equal(t, []string{"eth1", "eth2"}, backend.newModuleCalls[0].devices)
+	require.Len(t, backend.newFIBCalls, 1)
+	require.Equal(t, hosts, backend.newFIBCalls[0].hosts)
+}
+
+// Test_RouteService_UpdateFIB_RejectsMalformedHost verifies that a host
+// whose address is not 4 or 16 bytes, or that has no nexthop, is refused
+// as an invalid argument before anything is built.
+func Test_RouteService_UpdateFIB_RejectsMalformedHost(t *testing.T) {
+	cases := []struct {
+		name string
+		host *routepb.FIBHost
+	}{
+		{name: "address of three bytes", host: &routepb.FIBHost{Address: &commonpb.IPAddress{Addr: []byte{10, 0, 0}}, Nexthop: testNexthop("eth0", "")}},
+		{name: "missing nexthop", host: &routepb.FIBHost{Address: testHost("10.0.0.1", "eth0").GetAddress()}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := newFakeBackend()
+			service := route.NewRouteService(backend)
+
+			_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
+				ModuleName: "cfg",
+				Hosts:      []*routepb.FIBHost{tc.host},
+			})
+			require.Equal(t, codes.InvalidArgument, status.Code(err))
+			require.Empty(t, backend.calls["cfg"])
+		})
+	}
 }
