@@ -740,7 +740,7 @@ func Test_Instance_MemoryConcurrentEdits(t *testing.T) {
 		return nil
 	}, func(group *errgroup.Group) {
 		group.Go(func() error {
-			for range 100 {
+			for range race.Writes(100) {
 				for _, root := range []*layout.MemoryContext{&memory.Owner.Agent.MemoryContext, &system.Agent.MemoryContext} {
 					child := shmalloc.AllocNode[layout.MemoryContext](root, 0)
 					if child == nil {

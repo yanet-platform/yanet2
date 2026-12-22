@@ -271,10 +271,9 @@ func (m *Builder) InsertPrefix(prefix netip.Prefix, value uint32) error {
 // returned.
 //
 // The entity owns the tree and its slice, which splits into extents as the
-// entity's dataplane maps them. An entity without an agent, as in tests,
-// keeps the slice in one block. A failure returns every byte it took and
-// leaves the tree zeroed, its context unlinked. The builder stays as it
-// was.
+// entity's dataplane maps them. An entity without an agent keeps the slice
+// in one block. A failure returns every byte it took and leaves the tree
+// zeroed, its context unlinked. The builder stays as it was.
 func (m *Builder) Build(tree *layout.Lpm, entity *layout.CpEntity, name string) error {
 	*tree = layout.Lpm{}
 	shmalloc.ContextInitFrom(&tree.MemoryContext, &entity.MemoryContext, name)

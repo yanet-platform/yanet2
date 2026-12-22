@@ -4,6 +4,7 @@ package zone_test
 
 import (
 	"fmt"
+	"iter"
 	"os"
 	"runtime"
 	"slices"
@@ -258,18 +259,35 @@ func Test_Generation_ModulesSkipsDeleted(t *testing.T) {
 	require.Equal(t, "first", modules[0].Name)
 }
 
-// readRace runs readers that repeat a read while writers write and
-// counts the reads that ran wholly while the writers did.
+// readRace runs readers that repeat a read while writers write, and keeps
+// the writers writing until a read ran wholly among their writes.
 type readRace struct {
+	// writing is set once a writer made its first write.
 	writing atomic.Bool
-	raced   atomic.Int64
+	// raced is set once a read ran wholly among the writes, or failed.
+	raced atomic.Bool
+}
+
+// Writes yields the index of each write a writer makes: count of them, then
+// more until a read ran wholly among the writes.
+//
+// A failed read also lets the writer stop at its count.
+func (m *readRace) Writes(count int) iter.Seq[int] {
+	return func(yield func(int) bool) {
+		for idx := 0; idx < count || !m.raced.Load(); idx++ {
+			if !yield(idx) {
+				return
+			}
+			m.writing.Store(true)
+		}
+	}
 }
 
 // Run starts readers repeating the read, starts the writers once every
-// reader completed a read, stops the readers once the writers return and
-// fails the test unless a read ran wholly while the writers did.
+// reader completed a read, and stops the readers once the writers return.
 //
-// A failed read or write fails the test.
+// A failed read or write fails the test, and so do writers none of which
+// takes its writes from the race.
 func (m *readRace) Run(t *testing.T, readers int, read func() error, write func(writers *errgroup.Group)) {
 	t.Helper()
 	var readGroup, writeGroup errgroup.Group
@@ -280,12 +298,13 @@ func (m *readRace) Run(t *testing.T, readers int, read func() error, write func(
 			signal := sync.OnceFunc(func() { ready <- struct{}{} })
 			defer signal()
 			for !stop.Load() {
-				during := m.writing.Load()
-				if err := read(); err != nil {
-					return err
+				among := m.writing.Load()
+				err := read()
+				if among || err != nil {
+					m.raced.Store(true)
 				}
-				if during && m.writing.Load() {
-					m.raced.Add(1)
+				if err != nil {
+					return err
 				}
 				signal()
 				// Reads back to back would keep the writers backing off
@@ -298,15 +317,13 @@ func (m *readRace) Run(t *testing.T, readers int, read func() error, write func(
 	for range readers {
 		<-ready
 	}
-	m.writing.Store(true)
 	write(&writeGroup)
 	written := writeGroup.Wait()
-	m.writing.Store(false)
 	stop.Store(true)
 
 	require.NoError(t, written)
 	require.NoError(t, readGroup.Wait())
-	require.NotZero(t, m.raced.Load(), "a read ran while the writers wrote")
+	require.True(t, m.raced.Load(), "a read ran among the writes")
 }
 
 // The shape of the agent listing race: each writer supersedes the agent
@@ -373,7 +390,7 @@ func Test_Instance_Agents_RacesAttachments(t *testing.T) {
 	race.Run(t, listRaceReaders, read, func(writers *errgroup.Group) {
 		for _, name := range names {
 			writers.Go(func() error {
-				for idx := range listRaceAttaches {
+				for idx := range race.Writes(listRaceAttaches) {
 					owner, err := agent.Attach(instance, name, uint64(agentLimit))
 					if err != nil {
 						return err

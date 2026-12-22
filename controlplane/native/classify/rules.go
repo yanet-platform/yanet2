@@ -24,8 +24,8 @@ import (
 // its stored one. The table takes a child memory context of the entity's
 // named name, its map a child of that titled classes, and its stored rows
 // one virtual slice of the entity, which owns the table. An entity
-// without an agent, as in tests, keeps the rows in one block. A failure
-// frees the table and leaves it zeroed.
+// without an agent keeps the rows in one block. A failure frees the table
+// and leaves it zeroed.
 //
 // The count of the distinct rows is known only once every row is joined,
 // so the join takes two passes. The first numbers the rows and keeps the

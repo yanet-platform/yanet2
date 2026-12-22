@@ -87,8 +87,8 @@ func (m *Stage) ruleMap(members []bool) ([]uint32, error) {
 	return rules, nil
 }
 
-// FreeDecode releases the rule map a decode wrote and zeroes it, as
-// vline_free does; it is safe on a zeroed line.
+// FreeDecode releases the rule map a decode wrote and zeroes it. It is safe
+// on a zeroed line.
 func FreeDecode(line *layout.Vline) {
 	freeVline(line)
 	*line = layout.Vline{}

@@ -295,12 +295,20 @@ make test-classify-bench                              # the checks only, unoptim
 
 ## Classifier table checks
 
-Classifier lines, row directories and columns check indices in debug builds.
-An invalid index panics with the index and bound before an invalid access.
-Optimized builds retain unchecked lookups.
+Debug builds check every index into a classifier's value line, value table
+and rule table. An invalid index panics with the index and its bound before
+the read.
 
-The checks rely on C-built dimensions, offsets and allocation extents. They
-do not validate arbitrary corrupted storage, and do not change LPM reads.
+Optimized builds check only that a cell of a value or rule table lies within
+the table's slice, not within its row. A cell past the slice reads as all
+ones: no rule in a rule table, and in a value table a class the next stage
+looks up. Reads of a value line, a rule table's class map among them, are
+unchecked.
+
+The checks rely on the dimensions the control plane writes. A prepare step
+refuses a generation whose table has a slice of another length than its
+dimensions give. Nothing validates arbitrary corrupted storage, and the
+checks do not change LPM reads.
 
 The lookups against first-match rulesets are covered from Go, through the
 `assign` fixture (see below).
