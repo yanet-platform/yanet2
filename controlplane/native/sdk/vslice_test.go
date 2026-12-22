@@ -190,8 +190,9 @@ func hasFileVMAOverlapping(t testing.TB, file *os.File, start, end uintptr) bool
 }
 
 // Test_BuildZeroedVSlice_EmptyAndSingleExtent verifies that empty descriptors
-// allocate nothing and single-extent descriptors expose linear shared memory
-// with zero mmap calls.
+// allocate nothing and link to nothing, and that single-extent descriptors
+// link onto the item's list and expose linear shared memory with zero mmap
+// calls.
 func Test_BuildZeroedVSlice_EmptyAndSingleExtent(t *testing.T) {
 	fixture := newVsliceFixture(t, 256<<10, 4096)
 	freeBefore := shmalloc.FreeSize(fixture.allocator)
@@ -213,6 +214,7 @@ func Test_BuildZeroedVSlice_EmptyAndSingleExtent(t *testing.T) {
 	singleField := allocVSlice[element104](t, fixture)
 	require.NoError(t, fixture.build.BuildZeroedVSlice(singleField, 10))
 	require.Len(t, singleField.ExtentTable(), 1)
+	require.Equal(t, []unsafe.Pointer{unsafe.Pointer(singleField)}, linkedSlices(t, fixture))
 
 	view, err := sdk.MapVSlice(fixture.instance, singleField)
 	require.NoError(t, err)
@@ -233,6 +235,7 @@ func Test_BuildZeroedVSlice_EmptyAndSingleExtent(t *testing.T) {
 	sdk.FreeVSlice(fixture.context, singleField)
 	sdk.FreeVSlice(fixture.context, singleField)
 	require.True(t, singleField.Extents.IsNil())
+	require.Empty(t, linkedSlices(t, fixture))
 	shmalloc.FreeNode(fixture.context, singleField, 0)
 	shmalloc.FreeNode(fixture.context, emptyField, 0)
 	require.Equal(t, freeBefore, shmalloc.FreeSize(fixture.allocator))
@@ -257,11 +260,11 @@ func requireExtents(t *testing.T, field *shm.VSlice[byte], want []uint64) {
 	require.ElementsMatch(t, want, sizes)
 }
 
-// Test_BuildZeroedVSlice_SplitPolicy verifies that a request takes one
-// unlinked block when splitting cannot save a page or the dataplane maps no
-// multi-extent slices, and splits into linked power-of-two extents of whole
-// pages otherwise, charging the allocator exactly its blocks and table, as
-// ChargeVSlice predicts.
+// Test_BuildZeroedVSlice_SplitPolicy verifies that a request takes one block
+// when splitting cannot save a page or the dataplane maps no multi-extent
+// slices, and splits into power-of-two extents of whole pages otherwise,
+// linked onto the item's list either way and charging the allocator exactly
+// its blocks and table, as ChargeVSlice predicts.
 func Test_BuildZeroedVSlice_SplitPolicy(t *testing.T) {
 	const page = 4096
 	cases := []struct {
@@ -294,12 +297,7 @@ func Test_BuildZeroedVSlice_SplitPolicy(t *testing.T) {
 			require.EqualValues(t, tc.wantCharge, charge)
 			require.Equal(t, tc.rawBytes, field.ElemLen)
 			requireExtents(t, field, tc.wantExtents)
-
-			if len(tc.wantExtents) > 1 {
-				require.Equal(t, []unsafe.Pointer{unsafe.Pointer(field)}, linkedSlices(t, fixture))
-			} else {
-				require.Empty(t, linkedSlices(t, fixture))
-			}
+			require.Equal(t, []unsafe.Pointer{unsafe.Pointer(field)}, linkedSlices(t, fixture))
 
 			sdk.FreeVSlice(fixture.context, field)
 			require.Equal(t, freeBefore, shmalloc.FreeSize(fixture.allocator))
@@ -366,9 +364,9 @@ func Test_BuildZeroedVSlice_MultiExtentAndMapVSlice(t *testing.T) {
 	sdk.FreeVSlice(fixture.context, field)
 }
 
-// Test_FreeVSlice_AnyOrder verifies that three multi-extent slices of one
-// item, one of them built through a child of the item's context, free in any
-// order: each free takes only its slice off the list, a repeated one does
+// Test_FreeVSlice_AnyOrder verifies that three slices of one item, one of them
+// in a single block and built through a child of the item's context, free in
+// any order: each free takes only its slice off the list, a repeated one does
 // nothing, and the last leaves every byte returned.
 func Test_FreeVSlice_AnyOrder(t *testing.T) {
 	for _, order := range [][3]int{{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}} {
@@ -378,6 +376,8 @@ func Test_FreeVSlice_AnyOrder(t *testing.T) {
 			require.NotNil(t, child)
 			builds := [3]sdk.BuildContext{fixture.build, fixture.build.InitChild(child, "table"), fixture.build}
 			contexts := [3]*layout.MemoryContext{fixture.context, child, fixture.context}
+			lengths := [3]uint64{100, 10, 100}
+			extents := [3]int{2, 1, 2}
 			var fields [3]*shm.VSlice[element104]
 			var want []unsafe.Pointer
 			for idx := range fields {
@@ -385,8 +385,8 @@ func Test_FreeVSlice_AnyOrder(t *testing.T) {
 			}
 			freeBefore := shmalloc.FreeSize(fixture.allocator)
 			for idx, field := range fields {
-				require.NoError(t, builds[idx].BuildZeroedVSlice(field, 100))
-				require.Len(t, field.ExtentTable(), 2)
+				require.NoError(t, builds[idx].BuildZeroedVSlice(field, lengths[idx]))
+				require.Len(t, field.ExtentTable(), extents[idx])
 				want = slices.Insert(want, 0, unsafe.Pointer(field))
 				require.Equal(t, want, linkedSlices(t, fixture))
 			}

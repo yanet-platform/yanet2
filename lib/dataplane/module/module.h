@@ -123,7 +123,19 @@
 // byte count now 32 bits wide. struct cp_entity keeps its slices in a list
 // with the page size their extents are mapped at, in place of a list head and
 // an extent count. No structure changed its size.
-#define YANET_MODULE_ABI_VERSION 76
+// 77: struct shm_vmap_desc ends with the dataplane's address of its first
+// element and grew from 32 to 40 bytes, and with it struct lpm, struct
+// value_table and struct rule_table. The mount of the owning item writes the
+// address, and handlers read it there. The dataplane no longer exports a
+// lookup of it, and every non-empty slice links to its item.
+// lpm_resolve and rule_rows_resolve are gone. Handlers call lpm_root,
+// value_table_rows, rule_table_rows, classify_net4_root_of and
+// classify_net6_roots_of, which cannot fail. The item's commit handler must
+// call lpm_check, value_table_check, rule_table_check, classify_net4_check or
+// classify_net6_check on every table and tree the handlers read.
+// value_rows_resolve, classify_net4_resolve and classify_net6_resolve stay for
+// an owner that keeps a copy per context, and check what they store.
+#define YANET_MODULE_ABI_VERSION 77
 
 // Symbol name a module .so exports carrying its compiled-against
 // YANET_MODULE_ABI_VERSION, as a uint32_t global.

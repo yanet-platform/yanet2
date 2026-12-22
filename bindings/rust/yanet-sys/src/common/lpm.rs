@@ -57,8 +57,8 @@ impl<const K: usize> Lpm<K> {
     /// value: its pages at the address the dataplane maps them to.
     ///
     /// A zeroed table resolves to one of no pages. Refuses the generation
-    /// with `EINVAL` for pages whose blocks do not hold them or which the
-    /// dataplane does not map.
+    /// with `EINVAL` for pages whose blocks do not hold them or which have
+    /// no address.
     #[inline]
     pub fn resolve<'p>(&'p self, cx: &impl PrepareCx<'p>) -> Result<LpmRef<'p, K>, Refusal> {
         Ok(LpmRef { pages: self.pages.resolve(cx)? })
@@ -68,8 +68,8 @@ impl<const K: usize> Lpm<K> {
 // SAFETY: `Lpm` is a `#[repr(C)]` mirror of the C struct whose size and
 // field offsets are asserted equal to the bindings' and leave no padding.
 // Every pattern is valid: the opaque context is never read by Rust, and the
-// descriptor is offset words and counts. Dropping is a no-op and the
-// alignment is 8.
+// descriptor is frozen relative pointers, an unsigned count and a raw pointer.
+// Dropping is a no-op and the alignment is 8.
 unsafe impl<const K: usize> ShmLayout for Lpm<K> {}
 
 const _: () = {

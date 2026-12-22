@@ -6,8 +6,8 @@
  * where values marked with the special flag.
  *
  * The control plane builds every tree in shared memory as one array of
- * pages, and the dataplane only reads it, from the base of the pages that
- * its commit resolves.
+ * pages, and the dataplane only reads it, from the address that the mount of
+ * the owning entity gives the pages.
  */
 
 #include <stddef.h>
@@ -40,7 +40,7 @@ struct lpm_page {
  * root. Further roots may start trees of their own in the same pages.
  *
  * The pages link by index alone, so a slice of several extents reads at
- * the base its mapping resolves to. A zeroed tree holds no page.
+ * the address it is mapped at. A zeroed tree holds no page.
  */
 struct lpm {
 	struct memory_context memory_context;

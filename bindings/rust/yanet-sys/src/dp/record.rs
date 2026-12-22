@@ -92,7 +92,7 @@ pub unsafe trait Record: ShmLayout {
 
     /// Makes the handles of the record at the address for the context's
     /// worker, or refuses the generation when a descriptor of the record
-    /// does not hold its values or the dataplane does not map them.
+    /// does not hold its values or the values have no address.
     ///
     /// # Safety
     ///

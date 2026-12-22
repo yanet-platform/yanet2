@@ -48,12 +48,13 @@ _Static_assert(
 // Shared-memory descriptor for a virtually contiguous buffer over zero, one, or
 // several discontiguous backing blocks.
 //
-// The pointer fields store self-relative offsets. An empty descriptor keeps
-// no extent table, and any other finds the number of its extents in the
-// table's first entry. A single-extent one stays unlinked from its
-// configuration item and resolves to linear shared memory. A multi-extent one
-// links into the item's list, and the dataplane reads it through a view
-// mounted away from its extents.
+// The pointer fields but the last store self-relative offsets. An empty
+// descriptor keeps no extent table and links to nothing. Any other finds the
+// number of its extents in the table's first entry and links into the list of
+// its configuration item. While an execution context holds the item, the
+// dataplane keeps the address of the first element in the descriptor: in
+// linear shared memory for a single extent, and in a view mounted away from
+// the extents for several.
 //
 // A self-relative pointer resolves only in a view that keeps its distance to
 // its target. Every contiguous view lays a descriptor's extents back to back
@@ -69,10 +70,14 @@ struct shm_vmap_desc {
 	struct shm_vmap_desc **back;
 	struct shm_vmap_extent *extents;
 	uint64_t elem_len;
+	// The dataplane's address of the first element. Null while the item is
+	// unmounted, and for an empty descriptor. The control plane never
+	// follows it.
+	void *abs_view;
 };
 
 _Static_assert(
-	sizeof(struct shm_vmap_desc) == 32, "struct shm_vmap_desc size mismatch"
+	sizeof(struct shm_vmap_desc) == 40, "struct shm_vmap_desc size mismatch"
 );
 _Static_assert(
 	offsetof(struct shm_vmap_desc, next) == 0,
@@ -90,8 +95,12 @@ _Static_assert(
 	offsetof(struct shm_vmap_desc, elem_len) == 24,
 	"struct shm_vmap_desc.elem_len offset mismatch"
 );
+_Static_assert(
+	offsetof(struct shm_vmap_desc, abs_view) == 32,
+	"struct shm_vmap_desc.abs_view offset mismatch"
+);
 
-// The multi-extent slices of one configuration item, which holds the list.
+// The non-empty slices of one configuration item, which holds the list.
 //
 // The page size is the one the dataplane maps extents at, copied when the item
 // is initialized, and zero when it maps none.

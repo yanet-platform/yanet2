@@ -16,12 +16,15 @@ type VMapExtent struct {
 // VSlice describes a logical slice backed by zero, one, or several
 // discontiguous shared-memory blocks.
 //
-// An empty descriptor holds no extents. A single-extent one stays unlinked
-// from its configuration item and resolves to linear shared memory. A
-// multi-extent one links into the item's list, and the dataplane reads it
-// through a view mounted away from its extents. The back link is the word that
+// An empty descriptor holds no extents and links to nothing. Any other links
+// into the list of its configuration item. The back link is the word that
 // points at a linked descriptor, in the list or in the descriptor before it,
 // and nil otherwise.
+//
+// The last word is the dataplane's, which keeps the address of the first
+// element there while it holds the item: in linear shared memory for a single
+// extent, and in a view mounted away from the extents for several. This
+// process never follows it.
 //
 // A self-relative pointer resolves only in a view that keeps its distance to
 // its target. Every contiguous view lays a descriptor's extents back to back
@@ -35,6 +38,7 @@ type VSlice[T any] struct {
 	Back    Ptr[Ptr[VSlice[byte]]]
 	Extents Ptr[VMapExtent]
 	ElemLen uint64
+	AbsView Local
 }
 
 // ExtentTable returns the extents of the slice in place, none for an empty

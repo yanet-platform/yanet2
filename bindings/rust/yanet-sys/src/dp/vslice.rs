@@ -1,10 +1,10 @@
-//! Runs of values in one block or many: the descriptor that stores them, which
-//! preparation resolves to one contiguous range, and the handle a worker opens
-//! its range through.
+//! Runs of values in one block or many: the descriptor that stores them, in
+//! which preparation finds the address of one contiguous range, and the handle
+//! a worker opens its range through.
 
 use core::{marker::PhantomData, ptr::NonNull};
 
-use yanet_shm::{rel::RelPtr, root::ShmRoot, shm::ShmLayout};
+use yanet_shm::{rel::RelPtr, shm::ShmLayout};
 
 use crate::{
     bindings,
@@ -32,12 +32,13 @@ pub struct VMapExtent {
 /// `&mut [T]` field, and a configuration's table of any size.
 ///
 /// The values lie in one block or in many. A descriptor of no values holds no
-/// blocks. One of a single block, which the control plane takes whenever the
-/// block fits, opens over the linear mapping, with no call into the
-/// dataplane. One of several blocks is linked to its owning configuration or
-/// object, whose blocks the dataplane maps into one contiguous range before it
-/// prepares a generation, and opens over that range. Either way preparation
-/// makes one address and a length, so an element lookup is the same.
+/// blocks. Any other is linked to its owning configuration or object. Before
+/// the dataplane first prepares a generation holding that owner, it writes the
+/// address of the values into the descriptor: the block's own for a single
+/// block, which the control plane takes whenever the block fits, and for
+/// several that of one contiguous range it maps them into. Either way
+/// preparation reads one address and a length, so an element lookup is the
+/// same.
 ///
 /// The values hold no relative pointers, raw pointers or owned blocks, as a
 /// range they open over lies at other addresses than the blocks behind it:
@@ -52,16 +53,18 @@ pub struct VMapExtent {
 /// configuration resolves to a shared `&[T]` with [`VSlice::resolve`].
 ///
 /// Preparation refuses the generation with `EINVAL` for a descriptor whose
-/// blocks do not hold its values, and for one the dataplane does not map.
+/// blocks do not hold its values, and for one of values without an address,
+/// which its owner does not list.
 #[repr(C)]
 pub struct VSlice<T> {
     next: RelPtr<VSlice<u8>>,
     back: RelPtr<RelPtr<VSlice<u8>>>,
     extents: RelPtr<VMapExtent>,
     elem_len: u64,
-    // The values' type, which the descriptor does not hold. Values move to the
-    // worker that opens them, so the descriptor is `Send` only when they are.
-    _element: PhantomData<T>,
+    // The dataplane's address of the first value, null for no values and while
+    // no context holds the owner. It carries the provenance of the
+    // dataplane's mapping of all the values.
+    abs_view: *mut T,
 }
 
 impl<T> VSlice<T>
@@ -73,8 +76,8 @@ where
     ///
     /// The prepared value keeps the slice, which claims nothing: the values
     /// are frozen with the configuration. Refuses the generation with
-    /// `EINVAL` for a descriptor whose blocks do not hold its values or which
-    /// the dataplane does not map.
+    /// `EINVAL` for a descriptor whose blocks do not hold its values or whose
+    /// values have no address.
     ///
     /// ```
     /// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, Refusal, VSlice, Verdict};
@@ -112,10 +115,13 @@ where
     where
         T: Sync,
     {
+        // The table of blocks lies outside the descriptor the reference
+        // covers, so the reads go through the mapping's root.
+        let record = cx.graph().root().ptr::<Self>((&raw const *self).addr());
         // SAFETY: a configuration's descriptor, aligned, frozen and built by
         // the control plane for the generation the context prepares (attach:
         // frozen, reclaim).
-        let (first, len, ..) = unsafe { Self::lend(self, cx) }?;
+        let (first, len) = unsafe { Self::lend(record) }?;
         // SAFETY: as many aligned values as the length, written by the
         // control plane before publication and frozen with the configuration
         // for `'p`. No handle lends them, as a configuration's descriptor is
@@ -123,82 +129,45 @@ where
         Ok(unsafe { core::slice::from_raw_parts(first.as_ptr(), len) })
     }
 
-    /// The first value and the number of the descriptor's values at the
-    /// address, and the descriptor when several blocks hold them, or null.
+    /// The first value and the number of the values of the descriptor at the
+    /// address.
     ///
-    /// The values of one block lie at its linear address, with the provenance
-    /// of the context's root, and fit the bytes its extent records. Those of
-    /// several lie where the dataplane maps them, with the provenance of its
-    /// mapping, and fit the bytes the dataplane reports for that view.
+    /// The values lie where the dataplane keeps them for as long as it holds
+    /// the owner, with the provenance of its mapping, and fit the bytes the
+    /// descriptor's blocks record.
     ///
     /// # Safety
     ///
     /// The address holds a descriptor, aligned, with the provenance of the
     /// context's mapping, which the control plane built for the generation
-    /// the context prepares and which does not change while `'p` lasts.
+    /// being prepared and which does not change while the handle made from it
+    /// lives.
     #[inline]
-    unsafe fn lend<'p>(
-        record: *const Self,
-        cx: &impl PrepareCx<'p>,
-    ) -> Result<(NonNull<T>, usize, *const Self), Refusal> {
-        let root = cx.graph().root();
-        // SAFETY: the descriptor's word, aligned and frozen (caller contract).
-        let len = unsafe { (&raw const (*record).elem_len).read() };
+    unsafe fn lend(record: *const Self) -> Result<(NonNull<T>, usize), Refusal> {
+        // SAFETY: the descriptor's words, aligned and frozen (caller
+        // contract).
+        let (len, first) = unsafe {
+            (
+                (&raw const (*record).elem_len).read(),
+                (&raw const (*record).abs_view).read(),
+            )
+        };
         if len == 0 {
-            return Ok((NonNull::dangling(), 0, core::ptr::null()));
+            return Ok((NonNull::dangling(), 0));
         }
         let bytes = len
             .checked_mul(size_of::<T>() as u64)
             .filter(|&bytes| isize::try_from(bytes).is_ok())
             .ok_or(Refusal::INVALID)?;
-        // SAFETY: the descriptor's table and its first extent, which holds the
-        // number of them, aligned and frozen with it (caller contract).
-        let (extent, count) = unsafe {
-            let extent = Self::linear(root, &raw const (*record).extents)
-                .ok_or(Refusal::INVALID)?
-                .as_ptr();
-            (extent, (&raw const (*extent).extent_count).read())
-        };
-        let (first, spanned, descriptor) = match count {
-            0 => return Err(Refusal::INVALID),
-            1 => {
-                // SAFETY: the table's one extent, as above.
-                let (first, size) = unsafe {
-                    (
-                        Self::linear(root, &raw const (*extent).block).ok_or(Refusal::INVALID)?,
-                        (&raw const (*extent).bytes).read(),
-                    )
-                };
-                (first.cast::<T>(), u64::from(size), core::ptr::null())
-            }
-            _ => {
-                // SAFETY: the descriptor's address, as the caller's contract
-                // gives it.
-                let (base, spanned) = unsafe { cx.vmap_view(record.cast()) }?;
-                (base.cast::<T>(), spanned, record)
-            }
-        };
+        let first = NonNull::new(first).ok_or(Refusal::INVALID)?;
+        let mut spanned = 0;
+        // SAFETY: the dataplane gave the descriptor an address, which it does
+        // only after it checked the table of blocks (caller contract).
+        unsafe { Self::blocks(record, &mut |_, size| spanned += size as u64) };
         if bytes > spanned || !first.is_aligned() {
             return Err(Refusal::INVALID);
         }
-        Ok((first, len as usize, descriptor))
-    }
-
-    /// The target of a relative pointer in the mapping, with the root's
-    /// provenance, or `None` for a null one.
-    ///
-    /// # Safety
-    ///
-    /// The address holds the pointer, aligned and initialized.
-    #[inline(always)]
-    unsafe fn linear<P>(root: ShmRoot, field: *const RelPtr<P>) -> Option<NonNull<P>> {
-        // SAFETY: a relative pointer is the one signed word `yanet_shm`
-        // asserts, initialized (caller contract).
-        let offset = unsafe { field.cast::<isize>().read() };
-        if offset == 0 {
-            return None;
-        }
-        NonNull::new(root.rel::<P>(field.addr(), offset))
+        Ok((first, len as usize))
     }
 
     /// Reports each block of the descriptor, by its linear address and size
@@ -206,14 +175,14 @@ where
     ///
     /// # Safety
     ///
-    /// The address holds a descriptor of several blocks, aligned and with the
-    /// provenance of the mapping, which the dataplane mapped, with its table
-    /// of blocks, frozen for as long as the call lasts.
+    /// The address holds a descriptor of values, aligned and with the
+    /// provenance of the mapping, which the dataplane gave an address, with
+    /// its table of blocks, frozen for as long as the call lasts.
     #[inline]
-    unsafe fn claim_blocks(descriptor: *const Self, claim: &mut dyn FnMut(usize, usize)) {
+    unsafe fn blocks(descriptor: *const Self, report: &mut dyn FnMut(usize, usize)) {
         // SAFETY: the descriptor's words and its table, aligned and frozen,
-        // which the dataplane checked to hold that many blocks when it mapped
-        // them (caller contract).
+        // which the dataplane checked to hold that many blocks before it gave
+        // the values an address (caller contract).
         unsafe {
             let field = &raw const (*descriptor).extents;
             let table = field
@@ -224,7 +193,7 @@ where
                 let extent = table.wrapping_add(idx);
                 let block = &raw const (*extent).block;
                 let offset = block.cast::<isize>().read();
-                claim(
+                report(
                     block.addr().wrapping_add_signed(offset),
                     (&raw const (*extent).bytes).read() as usize,
                 );
@@ -233,9 +202,9 @@ where
     }
 }
 
-// SAFETY: frozen relative pointers and unsigned counts, which accept every bit
-// pattern, with word alignment and no drop. The blocks belong to the
-// descriptor, and its values cannot own further storage.
+// SAFETY: frozen relative pointers, an unsigned count and a raw pointer, which
+// accept every bit pattern, with word alignment and no drop. The blocks belong
+// to the descriptor, and its values cannot own further storage.
 unsafe impl<T> ShmLayout for VSlice<T> where T: Copy + ShmLayout {}
 
 // SAFETY: the descriptor is frozen. A worker's record opens to that worker
@@ -244,10 +213,14 @@ unsafe impl<T> ShmLayout for VSlice<T> where T: Copy + ShmLayout {}
 // initializing thread to the worker.
 unsafe impl<T> Sync for VSlice<T> where T: Copy + ShmLayout + Send {}
 
-// SAFETY: preparation reads the frozen words of the descriptor and of its one
-// block through raw pointers, or asks the dataplane where it mapped several,
-// and touches nothing else. The handle claims every block it lends: the one
-// block, or each block behind the mapped range.
+// SAFETY: the descriptor is addresses and a length and touches nothing by
+// itself. Its values move to the worker that opens them, so it moves only when
+// they can.
+unsafe impl<T> Send for VSlice<T> where T: Copy + ShmLayout + Send {}
+
+// SAFETY: preparation reads the frozen words of the descriptor and of its
+// table of blocks through raw pointers and touches nothing else. The handle
+// claims every block it lends.
 unsafe impl<T> Record for VSlice<T>
 where
     T: Copy + ShmLayout,
@@ -255,13 +228,13 @@ where
     type Prepared<'p> = WorkerSlice<'p, T>;
 
     #[inline(always)]
-    unsafe fn prepare<'p>(record: *const Self, cx: &impl PrepareCx<'p>) -> Result<WorkerSlice<'p, T>, Refusal> {
+    unsafe fn prepare<'p>(record: *const Self, _: &impl PrepareCx<'p>) -> Result<WorkerSlice<'p, T>, Refusal> {
         // SAFETY: the caller's contract, for the record's descriptor.
-        let (region, len, descriptor) = unsafe { Self::lend(record, cx) }?;
+        let (region, len) = unsafe { Self::lend(record) }?;
         Ok(WorkerSlice {
             region,
             len,
-            descriptor,
+            descriptor: record,
             _brand: PhantomData,
         })
     }
@@ -271,8 +244,8 @@ impl<T> Storage for &mut [T] {
     type Record = VSlice<T>;
 }
 
-// The control plane writes the words in this order, as C lays them out.
-// Preparation reads each relative pointer as the signed word it is.
+// The control plane and the dataplane write the words in this order, as C lays
+// them out. Preparation reads each relative pointer as the signed word it is.
 const _: () = {
     use core::mem::offset_of;
 
@@ -282,12 +255,13 @@ const _: () = {
     assert!(offset_of!(VMapExtent, bytes) == offset_of!(bindings::shm_vmap_extent, bytes));
     assert!(offset_of!(VMapExtent, extent_count) == offset_of!(bindings::shm_vmap_extent, extent_count));
     assert!(size_of::<VMapExtent>() == size_of::<bindings::shm_vmap_extent>());
-    assert!(size_of::<VSlice<u64>>() == 32);
+    assert!(size_of::<VSlice<u64>>() == 40);
     assert!(align_of::<VSlice<u64>>() == 8);
     assert!(offset_of!(VSlice<u64>, next) == offset_of!(bindings::shm_vmap_desc, next));
     assert!(offset_of!(VSlice<u64>, back) == offset_of!(bindings::shm_vmap_desc, back));
     assert!(offset_of!(VSlice<u64>, extents) == offset_of!(bindings::shm_vmap_desc, extents));
     assert!(offset_of!(VSlice<u64>, elem_len) == offset_of!(bindings::shm_vmap_desc, elem_len));
+    assert!(offset_of!(VSlice<u64>, abs_view) == offset_of!(bindings::shm_vmap_desc, abs_view));
     assert!(size_of::<VSlice<u64>>() == size_of::<bindings::shm_vmap_desc>());
     assert!(size_of::<RelPtr<u8>>() == size_of::<isize>());
 };
@@ -326,10 +300,10 @@ const _: () = {
 /// }
 /// ```
 ///
-/// It claims the blocks behind its values: the run itself in one block, or
-/// each block the dataplane maps into one range. A prepared value two of whose
-/// handles lend one block refuses the generation with `EINVAL`, which the
-/// publisher reports with the module or object and the worker.
+/// It claims the blocks behind its values: each block of a descriptor, or the
+/// worker's region itself. A prepared value two of whose handles lend one
+/// block refuses the generation with `EINVAL`, which the publisher reports
+/// with the module or object and the worker.
 ///
 /// The handle is `Send` for `Send` values, as the prepared value travels from
 /// the assigner thread to its worker, and not `Sync`:
@@ -378,8 +352,8 @@ const _: () = {
 pub struct WorkerSlice<'p, T> {
     region: NonNull<T>,
     len: usize,
-    // The descriptor of values in several blocks, whose blocks the handle
-    // claims, and null for values in one block.
+    // The descriptor of the values, whose blocks the handle claims, and null
+    // for a region.
     descriptor: *const VSlice<T>,
     // Invariant brand of the context that made the handle.
     _brand: PhantomData<fn(&'p ()) -> &'p ()>,
@@ -431,8 +405,7 @@ where
 unsafe impl<T: Copy + ShmLayout + Send> Send for WorkerSlice<'_, T> {}
 
 // SAFETY: it claims every block behind its values, the only memory it lends:
-// the run of one block, or each block of a descriptor the dataplane maps into
-// the range it opens.
+// each block of its descriptor, whose range it opens, or its region.
 unsafe impl<T: Copy + ShmLayout> Open for WorkerSlice<'_, T> {
     type Opened<'a>
         = &'a mut [T]
@@ -462,9 +435,9 @@ unsafe impl<T: Copy + ShmLayout> Open for WorkerSlice<'_, T> {
             claim(self.region.addr().get(), self.len.saturating_mul(size_of::<T>()));
             return;
         }
-        // SAFETY: the handle's prepare step found the descriptor mapped, so it
-        // is one of several blocks, frozen with its table in the generation,
-        // which the brand outlives.
-        unsafe { VSlice::claim_blocks(self.descriptor, claim) }
+        // SAFETY: the handle's prepare step found values with an address
+        // behind the descriptor, which is frozen with its table in the
+        // generation, which the brand outlives.
+        unsafe { VSlice::blocks(self.descriptor, claim) }
     }
 }

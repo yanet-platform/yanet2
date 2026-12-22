@@ -365,7 +365,8 @@ arguments, would be taken by another type.
   `shm.PerWorkerSlice[T]`. A component's record keeps a `VSlice<T>`, which
   is `shm.VSlice[T]`, so `PerWorker<VSlice<T>>` is
   `shm.PerWorker[shm.VSlice[T]]`. The `shm` package declares the
-  descriptor's link and extent table itself, so their targets get no view.
+  descriptor's links and extent table itself, so their targets get no view,
+  and keeps the dataplane's address of the values as an opaque `shm.Local`.
   The per-worker chunk table of earlier SDKs, `worker::ChunkTable`, and a
   record's `chunks::Chunks` and `fields::Slice` fail generation as
   obsolete, even under an external view: rebuild the SDK layout target. A

@@ -95,8 +95,8 @@ impl Cells {
     /// the address the dataplane maps them to.
     ///
     /// A zeroed slice resolves to no cells. Refuses the generation with
-    /// `EINVAL` for cells whose blocks do not hold them, which the dataplane
-    /// does not map or which are not the rows'.
+    /// `EINVAL` for cells whose blocks do not hold them, which have no address
+    /// or which are not the rows'.
     #[inline]
     fn resolve<'p>(&'p self, cx: &impl PrepareCx<'p>, v_dim: u32, h_dim: u32) -> Result<TableRef<'p>, Refusal> {
         let cells = match self {
@@ -124,8 +124,8 @@ impl Table {
     /// the dataplane maps them to, and the length of its rows.
     ///
     /// A zeroed table resolves to one of no cells. Refuses the generation
-    /// with `EINVAL` for cells whose blocks do not hold them, which the
-    /// dataplane does not map or which are not the table's dimensions'.
+    /// with `EINVAL` for cells whose blocks do not hold them, which have no
+    /// address or which are not the table's dimensions'.
     #[inline]
     fn resolve<'p>(&'p self, cx: &impl PrepareCx<'p>) -> Result<TableRef<'p>, Refusal> {
         self.values.resolve(cx, self.v_dim, self.h_dim)
@@ -302,8 +302,8 @@ impl RuleTable {
     /// at the address the dataplane maps them to.
     ///
     /// Refuses the generation with `EINVAL` for rows whose blocks do not hold
-    /// them, which the dataplane does not map or which are not the table's
-    /// `class_count` rows of `h_dim` rules.
+    /// them, which have no address or which are not the table's `class_count`
+    /// rows of `h_dim` rules.
     #[inline]
     fn resolve<'p>(&'p self, cx: &impl PrepareCx<'p>) -> Result<RuleTableRef<'p>, Refusal> {
         Ok(RuleTableRef {

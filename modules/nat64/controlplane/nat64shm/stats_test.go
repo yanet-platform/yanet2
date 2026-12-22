@@ -157,6 +157,17 @@ func Test_MalformedPackets_RefusesUnpublishedName(t *testing.T) {
 	}
 }
 
+// Test_UpdateModules_RefusesSlicePastItsExtents verifies that the dataplane
+// refuses a configuration when any one of its trees
+// is longer than its extents hold.
+func Test_UpdateModules_RefusesSlicePastItsExtents(t *testing.T) {
+	dataplane := newNAT64Dataplane(t)
+	module, err := nat64shm.NewConfig(dataplane.owner, "nat64-0", configOfSizes(5, 9))
+	require.NoError(t, err)
+
+	dataplane.RequireModuleSliceChecks(t, dataplane.owner, module, 3)
+}
+
 // Benchmark_UpdateModules measures building and publishing a nat64
 // configuration of one prefix and 4,096 mappings over the one it replaces;
 // each replaced build is freed outside the measurement.

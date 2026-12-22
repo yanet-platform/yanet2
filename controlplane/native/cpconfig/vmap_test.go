@@ -4,6 +4,7 @@ package cpconfig_test
 
 import (
 	"math"
+	"slices"
 	"syscall"
 	"testing"
 	"unsafe"
@@ -28,19 +29,8 @@ const (
 	// vmapProbeWorkers matches VMAP_PROBE_WORKERS in vmap_probe.h.
 	vmapProbeWorkers = 2
 	// vmapProbeObjectSize is the size vmap_probe.h asserts for its object.
-	vmapProbeObjectSize = 1264
+	vmapProbeObjectSize = 1200
 )
-
-// vmapProbeStats mirrors C struct dp_vmap_stats (56 bytes).
-type vmapProbeStats struct {
-	ActiveEntities    uint64
-	ActiveDescriptors uint64
-	ActiveExtents     uint64
-	ActiveBytes       uint64
-	MountCount        uint64
-	MmapCalls         uint64
-	MunmapCalls       uint64
-}
 
 // vmapProbeObject mirrors C struct vmap_probe_object in vmap_probe.h.
 type vmapProbeObject struct {
@@ -58,19 +48,19 @@ type vmapProbeObject struct {
 	FollowPointer  uint64
 	PrepareCnt     uint64
 
-	PrimaryVbase         [vmapProbeWorkers]uint64
-	SecondaryVbase       uint64
-	SingleVbase          uint64
-	SingleExpectedLinear uint64
-	PrimaryBytes         uint64
-	SingleBytes          uint64
-	EmptyWasNull         uint64
-	PrimaryMismatches    uint64
-	SecondaryMismatches  uint64
-	SingleMismatches     uint64
-	WroteBack            uint64
-	PointedValue         uint64
-	StatsAtPrepare       vmapProbeStats
+	// PrimaryView and SingleBlock are addresses of the dataplane.
+	PrimaryView         [vmapProbeWorkers]shm.Local
+	SingleBlock         shm.Local
+	PrimaryMismatches   uint64
+	SecondaryMismatches uint64
+	SingleMismatches    uint64
+	WroteBack           uint64
+	PointedValue        uint64
+}
+
+// slices returns the virtual slices of the object.
+func (m *vmapProbeObject) slices() []*shm.VSlice[byte] {
+	return []*shm.VSlice[byte]{&m.Primary, &m.Secondary, &m.Single, &m.EmptyDesc}
 }
 
 // vmapProbeByte matches vmap_probe_expected_byte in vmap_probe.h.
@@ -112,10 +102,9 @@ func freeVmapProbeObject(t *testing.T, object *vmapProbeObject) {
 	require.NoError(t, cpconfig.TryDestroyObject(&object.Header))
 	owner := object.Header.Entity.Agent.Get()
 	ctx := &object.Header.Entity.MemoryContext
-	sdk.FreeVSlice(ctx, &object.Primary)
-	sdk.FreeVSlice(ctx, &object.Secondary)
-	sdk.FreeVSlice(ctx, &object.Single)
-	sdk.FreeVSlice(ctx, &object.EmptyDesc)
+	for _, field := range object.slices() {
+		sdk.FreeVSlice(ctx, field)
+	}
 	cpconfig.FiniObject(&object.Header)
 	shmalloc.FreeNode(&owner.MemoryContext, object, 0)
 	cpconfig.DestroyReleased(owner)
@@ -205,17 +194,51 @@ func extentRuns(field *shm.VSlice[byte]) uint64 {
 	return runs
 }
 
+// requireViews checks that the dataplane maps the multi-extent slices of the
+// objects, each once at the address its descriptor holds, and no other part of
+// the storage beside the whole of it.
+func requireViews(t *testing.T, dataplane *nativetest.Dataplane, objects ...*vmapProbeObject) {
+	t.Helper()
+	views, err := dataplane.SliceViews()
+	require.NoError(t, err)
+	var mapped, want uint64
+	for _, view := range views {
+		mapped += view.End - view.Start
+	}
+	for _, object := range objects {
+		for _, field := range object.slices() {
+			if len(field.ExtentTable()) < 2 {
+				continue
+			}
+			start, bytes := uint64(field.AbsView), vsliceBytes(field)
+			want += bytes
+			require.True(t, slices.ContainsFunc(views, func(view nativetest.AddressRange) bool {
+				return view.Start <= start && start+bytes <= view.End
+			}), "no view of %d bytes at %#x among %#x", bytes, start, views)
+		}
+	}
+	require.Equal(t, want, mapped, "the bytes of the views")
+}
+
+// requireUnmounted checks that no slice of an object the dataplane does not
+// hold has an address or a reservation.
+func requireUnmounted(t *testing.T, object *vmapProbeObject) {
+	t.Helper()
+	for idx, field := range object.slices() {
+		require.Zero(t, field.AbsView, "slice %d", idx)
+	}
+	require.Zero(t, object.Header.Entity.AbsVmap)
+}
+
 // Test_Vmap_ObjectRoundTrip verifies that an object's multi-extent slices of
 // 152-byte elements straddling extent boundaries pack tightly in one
 // dataplane reservation that every worker shares, read identically across
 // boundaries and write back visibly to linear shared memory, while its
-// single-extent and empty slices resolve to linear memory and NULL without
-// any mapping.
+// single-extent slice has the linear address of its block and its empty one
+// none, without any mapping.
 //
 // The empty slice held several extents and was freed from between the other
-// two, which publish without it. Each resolved view reports the bytes of its
-// extents. The fresh pool leaves some extents adjacent in the backing file,
-// and each such run maps with one call.
+// two, which publish without it.
 func Test_Vmap_ObjectRoundTrip(t *testing.T) {
 	dataplane, owner := newVmapDataplane(t)
 	instance := dataplane.Instance()
@@ -244,33 +267,26 @@ func Test_Vmap_ObjectRoundTrip(t *testing.T) {
 	publishProbeLink(t, dataplane, owner, "probe-mod", "straddle-obj")
 
 	require.EqualValues(t, 2, obj.PrepareCnt, "the linking generation prepares both workers' contexts")
-	require.EqualValues(t, 1, obj.EmptyWasNull)
-	require.NotZero(t, obj.SingleVbase)
-	require.Equal(t, obj.SingleExpectedLinear, obj.SingleVbase)
+	require.Zero(t, obj.EmptyDesc.AbsView)
+	require.NotZero(t, obj.Single.AbsView)
+	require.Equal(t, obj.SingleBlock, obj.Single.AbsView)
 	require.Zero(t, obj.PrimaryMismatches)
 	require.Zero(t, obj.SecondaryMismatches)
 	require.Zero(t, obj.SingleMismatches)
 	require.EqualValues(t, 1, obj.WroteBack)
-	require.NotZero(t, obj.PrimaryVbase[0])
-	require.Equal(t, obj.PrimaryVbase[0], obj.PrimaryVbase[1], "every worker resolves the one mount")
+	primary, secondary := obj.Primary.AbsView, obj.Secondary.AbsView
+	require.Equal(t, [vmapProbeWorkers]shm.Local{primary, primary}, obj.PrimaryView, "every worker reads the one address")
 
-	primaryBytes := vsliceBytes(&obj.Primary)
-	secondaryBytes := vsliceBytes(&obj.Secondary)
-	require.Equal(t, primaryBytes, obj.PrimaryBytes, "the mounted view spans the extents")
-	require.EqualValues(t, obj.Single.Extents.Get().Bytes, obj.SingleBytes, "the linear view spans the one extent")
-
-	// Both multi-extent descriptors share one reservation with no guard gap.
-	primaryVbase := obj.PrimaryVbase[0]
-	packedAdjacent := obj.SecondaryVbase+secondaryBytes == primaryVbase ||
-		primaryVbase+primaryBytes == obj.SecondaryVbase
+	// Both multi-extent descriptors share one reservation with no guard gap,
+	// and the single and empty slices map nothing.
+	requireViews(t, dataplane, obj)
+	primaryEnd := primary + shm.Local(vsliceBytes(&obj.Primary))
+	secondaryEnd := secondary + shm.Local(vsliceBytes(&obj.Secondary))
 	require.True(
 		t,
-		packedAdjacent,
-		"descriptors must pack tightly in one reservation (primary=%#x+%d, secondary=%#x+%d)",
-		primaryVbase,
-		primaryBytes,
-		obj.SecondaryVbase,
-		secondaryBytes,
+		primaryEnd == secondary || secondaryEnd == primary,
+		"descriptors must pack tightly in one reservation (primary=%#x-%#x, secondary=%#x-%#x)",
+		primary, primaryEnd, secondary, secondaryEnd,
 	)
 
 	// The dataplane's write-back is visible in linear shared memory across
@@ -282,20 +298,6 @@ func Test_Vmap_ObjectRoundTrip(t *testing.T) {
 			require.Equal(t, want, linear[elemIdx*obj.ElemSize+byteIdx], "elem %d byte %d", elemIdx, byteIdx)
 		}
 	}
-
-	// One reservation plus one mapping per run of extents adjacent in the
-	// backing file: the single and empty slices map nothing.
-	extents := uint64(len(obj.Primary.ExtentTable()) + len(obj.Secondary.ExtentTable()))
-	runs := extentRuns(&obj.Primary) + extentRuns(&obj.Secondary)
-	require.Less(t, runs, extents, "the fresh pool leaves adjacent extents")
-	stats := obj.StatsAtPrepare
-	require.EqualValues(t, 1, stats.ActiveEntities)
-	require.EqualValues(t, 2, stats.ActiveDescriptors)
-	require.Equal(t, extents, stats.ActiveExtents)
-	require.Equal(t, primaryBytes+secondaryBytes, stats.ActiveBytes)
-	require.EqualValues(t, 1, stats.MountCount)
-	require.Equal(t, 1+runs, stats.MmapCalls)
-	require.Zero(t, stats.MunmapCalls)
 }
 
 // Test_Vmap_CrossBlockPointerResolves verifies that a self-relative pointer
@@ -304,8 +306,7 @@ func Test_Vmap_ObjectRoundTrip(t *testing.T) {
 //
 // The slice takes three free pages kept apart by allocated ones, so no
 // extent follows another in the backing file and the pointer's distance
-// holds only in a contiguous view. The dataplane then maps each extent with
-// its own call.
+// holds only in a contiguous view.
 func Test_Vmap_CrossBlockPointerResolves(t *testing.T) {
 	dataplane, owner := newVmapDataplane(t)
 	instance := dataplane.Instance()
@@ -350,11 +351,12 @@ func Test_Vmap_CrossBlockPointerResolves(t *testing.T) {
 	publishProbeLink(t, dataplane, owner, "probe-mod", "pointer-obj")
 
 	require.Equal(t, value, object.PointedValue)
-	require.EqualValues(t, 1+len(extents), object.StatsAtPrepare.MmapCalls, "each extent maps with its own call")
+	requireViews(t, dataplane, object)
 }
 
-// Test_Vmap_ReloadRetirementAndAddressReuse checks that a retained item
-// keeps its mount and unlinking frees it before in-place address reuse.
+// Test_Vmap_ReloadRetirementAndAddressReuse verifies that an item keeps its
+// slices' addresses and its one mount over the generations that share it, and
+// that unlinking it takes both away before in-place address reuse.
 func Test_Vmap_ReloadRetirementAndAddressReuse(t *testing.T) {
 	dataplane, owner := newVmapDataplane(t)
 	instance := dataplane.Instance()
@@ -369,22 +371,21 @@ func Test_Vmap_ReloadRetirementAndAddressReuse(t *testing.T) {
 	firstAddress := unsafe.Pointer(obj1)
 
 	require.NoError(t, cpconfig.UpdateObjects(instance, []*layout.CpObject{&obj1.Header}, deliver))
+	requireUnmounted(t, obj1)
 	publishProbeLink(t, dataplane, owner, "probe-mod", "lifecycle-obj")
-	statsG1 := obj1.StatsAtPrepare
-	require.EqualValues(t, 1, statsG1.ActiveEntities)
-	require.EqualValues(t, 2, statsG1.ActiveDescriptors)
-	require.EqualValues(t, 1, statsG1.MountCount)
-	require.Equal(t, 1+extentRuns(&obj1.Primary)+extentRuns(&obj1.Secondary), statsG1.MmapCalls)
-	require.Zero(t, statsG1.MunmapCalls)
+	requireViews(t, dataplane, obj1)
+	primary, secondary := obj1.Primary.AbsView, obj1.Secondary.AbsView
 	require.Zero(t, obj1.PrimaryMismatches)
 	require.Zero(t, obj1.SecondaryMismatches)
 
-	// G2 is an unrelated reload retaining the mounted object.
+	// G2 is an unrelated reload retaining the mounted object. Only its
+	// contexts fill the cleared views.
+	obj1.PrimaryView = [vmapProbeWorkers]shm.Local{}
 	publishProbeLink(t, dataplane, owner, "reload-sink", "")
-	statsG2 := obj1.StatsAtPrepare
-	require.Equal(t, statsG1.MountCount, statsG2.MountCount, "retained entity must not remount")
-	require.Equal(t, statsG1.MmapCalls, statsG2.MmapCalls, "retained entity must perform zero new mmap calls")
-	require.Equal(t, statsG1.MunmapCalls, statsG2.MunmapCalls, "retained entity must perform zero munmap calls")
+	require.Equal(t, primary, obj1.Primary.AbsView, "a retained item keeps its address")
+	require.Equal(t, secondary, obj1.Secondary.AbsView, "a retained item keeps its address")
+	require.Equal(t, [vmapProbeWorkers]shm.Local{primary, primary}, obj1.PrimaryView, "every context reads it")
+	requireViews(t, dataplane, obj1)
 
 	// G3 unlinks the object, whose delete then cuts it out of the
 	// published generation in place. The dataplane sees no generation
@@ -393,6 +394,8 @@ func Test_Vmap_ReloadRetirementAndAddressReuse(t *testing.T) {
 	published := instance.Cp.CpConfigGen.Get()
 	require.NoError(t, cpconfig.DeleteObject(instance, vmapProbeType, "lifecycle-obj", deliver))
 	require.Equal(t, published, instance.Cp.CpConfigGen.Get(), "delete must cut in place")
+	requireUnmounted(t, obj1)
+	requireViews(t, dataplane)
 
 	// G4 frees the object so the allocator recycles its address and its
 	// descriptors' addresses for a replacement at the same address.
@@ -406,10 +409,7 @@ func Test_Vmap_ReloadRetirementAndAddressReuse(t *testing.T) {
 
 	require.NoError(t, cpconfig.UpdateObjects(instance, []*layout.CpObject{&obj2.Header}, deliver))
 	publishProbeLink(t, dataplane, owner, "probe-mod", "lifecycle-obj")
-	statsG4 := obj2.StatsAtPrepare
-	require.EqualValues(t, 1, statsG4.ActiveEntities)
-	require.EqualValues(t, 2, statsG4.MountCount)
-	require.EqualValues(t, 1, statsG4.MunmapCalls, "retiring entity with two fields must release in one munmap")
+	requireViews(t, dataplane, obj2)
 	require.Zero(t, obj2.PrimaryMismatches)
 	require.Zero(t, obj2.SecondaryMismatches)
 }
@@ -418,8 +418,7 @@ func Test_Vmap_ReloadRetirementAndAddressReuse(t *testing.T) {
 // probe-mod blackhole, which links a mounted multi-extent probe object.
 //
 // Each worker prepares a module context of probe-mod, so a blackhole
-// probe can refuse a generation, and the statistics of the returned object
-// show the mappings each generation prepares it with.
+// probe can refuse a generation.
 func newVmapChainFixture(t *testing.T) (*publishedFixture, *vmapProbeObject) {
 	t.Helper()
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
@@ -445,16 +444,16 @@ func newVmapChainFixture(t *testing.T) (*publishedFixture, *vmapProbeObject) {
 	}))
 	require.NoError(t, updatePipelines(t, memory, cpconfig.PipelineConfig{Name: "pipe0", Functions: []string{"func0"}}))
 	installPrepareDevice(t, memory, "port0")
-	require.EqualValues(t, 1, mounted.StatsAtPrepare.ActiveEntities)
+	requireViews(t, dataplane, mounted)
 	return memory, mounted
 }
 
-// Test_Vmap_RefusalLeavesMountsAsFound checks that a module refusal
-// unmaps a replacement and preserves the published object's view.
+// Test_Vmap_RefusalLeavesMountsAsFound verifies that a module refusal unmaps a
+// replacement and preserves the published object's view.
 func Test_Vmap_RefusalLeavesMountsAsFound(t *testing.T) {
 	memory, witness := newVmapChainFixture(t)
 	instance := memory.Instance()
-	before := witness.StatsAtPrepare
+	view := witness.Primary.AbsView
 
 	require.NoError(t, memory.ProbePrepare("blackhole", nativetest.PrepareProbe{
 		PreparedSize: prepareBufferSize,
@@ -473,67 +472,84 @@ func Test_Vmap_RefusalLeavesMountsAsFound(t *testing.T) {
 	require.Zero(t, refusal.Worker)
 	require.Equal(t, syscall.EIO, refusal.Errno)
 
-	require.NoError(t, memory.ProbePrepare("blackhole", nativetest.PrepareProbe{}))
-	publishProbeLink(t, memory.Dataplane, memory.owner, "reload-sink", "")
-	after := witness.StatsAtPrepare
-	require.Equal(t, before.ActiveEntities, after.ActiveEntities, "the active entities")
-	require.Equal(t, before.ActiveDescriptors, after.ActiveDescriptors, "the active descriptors")
-	require.Equal(t, before.ActiveExtents, after.ActiveExtents, "the active extents")
-	require.Equal(t, before.ActiveBytes, after.ActiveBytes, "the active bytes")
-	require.Equal(t, before.MountCount+1, after.MountCount, "the refused generation mounted the added object")
-	require.Equal(t, before.MunmapCalls+1, after.MunmapCalls, "the refusal released that mount")
+	require.NotZero(t, replacement.PrepareCnt, "the refused generation mounted the replacement")
+	requireUnmounted(t, replacement)
+	require.Equal(t, view, witness.Primary.AbsView, "the published object keeps its address")
+	requireViews(t, memory.Dataplane, witness)
 
 	freeVmapProbeObject(t, replacement)
 }
 
 // Test_Vmap_MountRefusalReleasesEarlierMounts verifies that slices the
-// dataplane cannot walk refuse the generation, unwind the earlier object's
+// dataplane cannot walk, whose elements overrun their extents or which their
+// object does not list refuse the generation, unwind the earlier object's
 // mount and permit a retry once repaired.
 func Test_Vmap_MountRefusalReleasesEarlierMounts(t *testing.T) {
+	// Elements of a slice in several extents and of one in a single block.
+	const split, oneBlock = 70, 8
+	// A link sits at the start of its descriptor, so one to the descriptor
+	// itself reads as nil, and the shortest cycle takes two.
+	linkCycle := func(object *vmapProbeObject) func() {
+		tail := &object.Primary.Next
+		tail.Set(&object.Secondary)
+		return func() { tail.Set(nil) }
+	}
 	cases := []struct {
 		name string
+		// elements is the length of each slice of the object.
+		elements uint64
 		// corrupt breaks an object's two linked slices, the primary one last
 		// on the list, and returns their repair.
 		corrupt func(object *vmapProbeObject) func()
 	}{
-		// A link sits at the start of its descriptor, so one to the
-		// descriptor itself reads as nil, and the shortest cycle takes two.
-		{"cyclic list", func(object *vmapProbeObject) func() {
-			tail := &object.Primary.Next
-			tail.Set(&object.Secondary)
-			return func() { tail.Set(nil) }
-		}},
-		{"extent table outside the storage", func(object *vmapProbeObject) func() {
+		{"cyclic list", split, linkCycle},
+		{"cyclic list of single blocks", oneBlock, linkCycle},
+		{"extent table outside the storage", split, func(object *vmapProbeObject) func() {
 			extents := &object.Primary.Extents
 			table := extents.Get()
 			extents.Set((*shm.VMapExtent)(unsafe.Add(unsafe.Pointer(table), -(1 << 40))))
 			return func() { extents.Set(table) }
 		}},
-		{"extent count past the storage", func(object *vmapProbeObject) func() {
+		{"extent count past the storage", split, func(object *vmapProbeObject) func() {
 			first := &object.Primary.ExtentTable()[0]
 			count := first.ExtentCount
 			first.ExtentCount = math.MaxUint32
 			return func() { first.ExtentCount = count }
+		}},
+		{"block outside the storage", oneBlock, func(object *vmapProbeObject) func() {
+			extent := &object.Primary.ExtentTable()[0].Block
+			block := extent.Get()
+			extent.Set((*byte)(unsafe.Add(unsafe.Pointer(block), -(1 << 40))))
+			return func() { extent.Set(block) }
+		}},
+		{"elements past the extents", split, func(object *vmapProbeObject) func() {
+			length := object.Primary.ElemLen
+			object.Primary.ElemLen = vsliceBytes(&object.Primary)/object.ElemSize + 1
+			return func() { object.Primary.ElemLen = length }
+		}},
+		{"slice off the list", split, func(object *vmapProbeObject) func() {
+			next := &object.Secondary.Next
+			next.Set(nil)
+			return func() { next.Set(&object.Primary) }
 		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			memory, witness := newVmapChainFixture(t)
 			instance := memory.Instance()
-			before := witness.StatsAtPrepare
 			valid := newVmapProbeObject(t, memory.owner, "valid")
 			valid.ElemSize = 152
 			buildVSliceForProbe(t, instance, valid, &valid.Primary, 70, 5)
 			broken := newVmapProbeObject(t, memory.owner, "broken")
 			broken.ElemSize = 152
-			buildVSliceForProbe(t, instance, broken, &broken.Primary, 70, 7)
-			buildVSliceForProbe(t, instance, broken, &broken.Secondary, 70, 8)
+			buildVSliceForProbe(t, instance, broken, &broken.Primary, tc.elements, 7)
+			buildVSliceForProbe(t, instance, broken, &broken.Secondary, tc.elements, 8)
 			require.True(t, broken.Primary.Next.IsNil())
 			repair := tc.corrupt(broken)
 
 			require.NoError(t, updateObjects(t, memory, &valid.Header, &broken.Header))
-			require.Zero(t, valid.Header.Entity.AbsVmap)
-			require.Zero(t, broken.Header.Entity.AbsVmap)
+			requireUnmounted(t, valid)
+			requireUnmounted(t, broken)
 			module, err := cpconfig.NewBlackhole(memory.owner, "probe-mod")
 			require.NoError(t, err)
 			for _, name := range []string{"valid", "broken"} {
@@ -550,19 +566,16 @@ func Test_Vmap_MountRefusalReleasesEarlierMounts(t *testing.T) {
 				Worker: 0,
 				Errno:  syscall.EINVAL,
 			}, err)
-			publishProbeLink(t, memory.Dataplane, memory.owner, "reload-sink", "")
-			after := witness.StatsAtPrepare
-			require.Equal(t, before.ActiveEntities, after.ActiveEntities, "the active entities")
-			require.Equal(t, before.ActiveDescriptors, after.ActiveDescriptors, "the active descriptors")
-			require.Equal(t, before.ActiveExtents, after.ActiveExtents, "the active extents")
-			require.Equal(t, before.ActiveBytes, after.ActiveBytes, "the active bytes")
-			require.Equal(t, before.MountCount+1, after.MountCount, "the refused update mounted the valid object")
-			require.Equal(t, before.MunmapCalls+1, after.MunmapCalls, "the refusal released that mount")
+			requireUnmounted(t, valid)
+			requireUnmounted(t, broken)
+			requireViews(t, memory.Dataplane, witness)
 
 			repair()
 			require.NoError(t, updateModules(t, memory, module))
-			require.NotZero(t, valid.Header.Entity.AbsVmap)
-			require.NotZero(t, broken.Header.Entity.AbsVmap)
+			requireUnmounted(t, witness)
+			requireViews(t, memory.Dataplane, valid, broken)
+			require.NotZero(t, broken.Primary.AbsView)
+			require.NotZero(t, broken.Secondary.AbsView)
 			requireWorkersRunPublished(t, memory)
 		})
 	}
@@ -572,12 +585,15 @@ func Test_Vmap_MountRefusalReleasesEarlierMounts(t *testing.T) {
 // hook refusing on one worker refuses the generation, naming the object,
 // the worker and the errno.
 //
-// The previous generation stays published and running, and the next update
+// The refused object keeps no mount, although its first worker's context held
+// it. The previous generation stays published and running, and the next update
 // once the object accepts publishes.
 func Test_Vmap_ObjectRefusalKeepsPublished(t *testing.T) {
 	dataplane, owner := newVmapDataplane(t)
 	memory := &publishedFixture{Dataplane: dataplane, owner: owner}
 	object := newVmapProbeObject(t, owner, "refusing")
+	object.ElemSize = 104
+	buildVSliceForProbe(t, dataplane.Instance(), object, &object.Primary, 100, 3)
 	object.Refusal = syscall.EIO
 	object.RefusingWorker = 1
 	require.NoError(t, updateObjects(t, memory, &object.Header))
@@ -599,6 +615,8 @@ func Test_Vmap_ObjectRefusalKeepsPublished(t *testing.T) {
 		Errno:  syscall.EIO,
 	}, err)
 	requireLeftAsFound(t, before, memory, module)
+	requireUnmounted(t, object)
+	requireViews(t, dataplane)
 	requireWorkersRunPublished(t, memory)
 
 	object.Refusal = 0

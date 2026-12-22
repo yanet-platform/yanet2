@@ -185,9 +185,9 @@ struct mirror_module {
 	struct module module;
 };
 
-// Resolves the rows of the joints and the roots of the network trees into
-// the context's private buffer, or refuses the generation with the errno of
-// the first table or tree that does not resolve.
+// Fills the context's private buffer: the rows of the joints and the roots of
+// the network trees. The module's commit has checked every table and tree by
+// then, so none can refuse the context.
 //
 // The device attribute reads the module device id of the context, so its
 // class is one for the whole context. Of each joint of the device
@@ -199,72 +199,82 @@ mirror_module_commit_ectx(
 	struct mirror_module_config *config =
 		container_of(cp_module, struct mirror_module_config, cp_module);
 	struct mirror_prepared *prepared = module_ectx->abs_module_prepared;
-	const struct cp_entity *entity = &cp_module->entity;
 	const struct mirror_classifier_vlan *vlan = &config->classifier_vlan;
 	const struct mirror_classifier_ip4 *ip4 = &config->classifier_ip4;
 	const struct mirror_classifier_ip6 *ip6 = &config->classifier_ip6;
-	struct value_rows vlan_joint;
-	struct value_rows dev_vlan4_joint;
-	struct value_rows dev_vlan6_joint;
-	const struct {
-		const struct value_table *table;
-		struct value_rows *rows;
-	} joints[] = {
-		{&vlan->joint, &vlan_joint},
-		{&ip4->dev_vlan_joint, &dev_vlan4_joint},
-		{&ip4->nets_joint, &prepared->rows4.nets_joint},
-		{&ip4->root_joint, &prepared->rows4.root_joint},
-		{&ip6->dev_vlan_joint, &dev_vlan6_joint},
-		{&ip6->nets_joint, &prepared->rows6.nets_joint},
-		{&ip6->root_joint, &prepared->rows6.root_joint},
+	const uint32_t device_id = module_ectx->module_device_id;
+
+	const struct value_rows vlan_joint = value_table_rows(&vlan->joint);
+	prepared->vlan_row = value_rows_row(
+		&vlan_joint, mirror_lookup_device(&vlan->dev_attr, device_id)
+	);
+
+	const struct value_rows dev_vlan4_joint =
+		value_table_rows(&ip4->dev_vlan_joint);
+	prepared->rows4 = (struct mirror_family_rows){
+		.dev_vlan_row = value_rows_row(
+			&dev_vlan4_joint,
+			mirror_lookup_device(&ip4->dev_attr, device_id)
+		),
+		.nets_joint = value_table_rows(&ip4->nets_joint),
+		.root_joint = value_table_rows(&ip4->root_joint),
+	};
+	prepared->src4 = classify_net4_root_of(&ip4->net4_src_attr);
+	prepared->dst4 = classify_net4_root_of(&ip4->net4_dst_attr);
+
+	const struct value_rows dev_vlan6_joint =
+		value_table_rows(&ip6->dev_vlan_joint);
+	prepared->rows6 = (struct mirror_family_rows){
+		.dev_vlan_row = value_rows_row(
+			&dev_vlan6_joint,
+			mirror_lookup_device(&ip6->dev_attr, device_id)
+		),
+		.nets_joint = value_table_rows(&ip6->nets_joint),
+		.root_joint = value_table_rows(&ip6->root_joint),
+	};
+	prepared->src6 = classify_net6_roots_of(&ip6->net6_src_attr);
+	prepared->dst6 = classify_net6_roots_of(&ip6->net6_dst_attr);
+	return 0;
+}
+
+// Refuses the generation when a table or a tree of the module does not hold
+// its elements.
+static int
+mirror_module_commit(struct dp_config *dp_config, struct cp_module *cp_module) {
+	(void)dp_config;
+
+	const struct mirror_module_config *config =
+		container_of(cp_module, struct mirror_module_config, cp_module);
+	const struct mirror_classifier_ip4 *ip4 = &config->classifier_ip4;
+	const struct mirror_classifier_ip6 *ip6 = &config->classifier_ip6;
+	const struct value_table *joints[] = {
+		&config->classifier_vlan.joint,
+		&ip4->dev_vlan_joint,
+		&ip4->nets_joint,
+		&ip4->root_joint,
+		&ip6->dev_vlan_joint,
+		&ip6->nets_joint,
+		&ip6->root_joint,
 	};
 	for (size_t idx = 0; idx < sizeof(joints) / sizeof(joints[0]); ++idx) {
-		int rc = value_rows_resolve(
-			entity, joints[idx].table, joints[idx].rows
-		);
+		int rc = value_table_check(joints[idx]);
 		if (rc != 0) {
 			return rc;
 		}
 	}
-
-	const uint32_t device_id = module_ectx->module_device_id;
-	prepared->vlan_row = value_rows_row(
-		&vlan_joint, mirror_lookup_device(&vlan->dev_attr, device_id)
-	);
-	prepared->rows4.dev_vlan_row = value_rows_row(
-		&dev_vlan4_joint,
-		mirror_lookup_device(&ip4->dev_attr, device_id)
-	);
-	prepared->rows6.dev_vlan_row = value_rows_row(
-		&dev_vlan6_joint,
-		mirror_lookup_device(&ip6->dev_attr, device_id)
-	);
-
-	int rc = classify_net4_resolve(
-		entity, &config->classifier_ip4.net4_src_attr, &prepared->src4
-	);
-	if (rc == 0) {
-		rc = classify_net4_resolve(
-			entity,
-			&config->classifier_ip4.net4_dst_attr,
-			&prepared->dst4
-		);
+	int rc = classify_net4_check(&ip4->net4_src_attr);
+	if (rc != 0) {
+		return rc;
 	}
-	if (rc == 0) {
-		rc = classify_net6_resolve(
-			entity,
-			&config->classifier_ip6.net6_src_attr,
-			&prepared->src6
-		);
+	rc = classify_net4_check(&ip4->net4_dst_attr);
+	if (rc != 0) {
+		return rc;
 	}
-	if (rc == 0) {
-		rc = classify_net6_resolve(
-			entity,
-			&config->classifier_ip6.net6_dst_attr,
-			&prepared->dst6
-		);
+	rc = classify_net6_check(&ip6->net6_src_attr);
+	if (rc != 0) {
+		return rc;
 	}
-	return rc;
+	return classify_net6_check(&ip6->net6_dst_attr);
 }
 
 struct module *
@@ -285,6 +295,7 @@ new_module_mirror() {
 		module->module.name, sizeof(module->module.name), "%s", "mirror"
 	);
 	module->module.handler = mirror_handle_packets;
+	module->module.commit_handler = mirror_module_commit;
 	module->module.commit_ectx_handler = mirror_module_commit_ectx;
 	module->module.prepared_size = sizeof(struct mirror_prepared);
 

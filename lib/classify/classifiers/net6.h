@@ -35,8 +35,8 @@ struct classify_attr_net6 {
 };
 
 /*
- * The root page of each half and the rows of the join table, which a
- * commit resolves once for every lookup of its generation.
+ * The root page of each half and the rows of the join table, at the
+ * addresses their slices are mounted at.
  */
 struct classify_net6_roots {
 	const struct lpm_page *hi;

@@ -67,7 +67,7 @@ pub mod dp {
             back: yanet_shm::rel::RelPtr<yanet_shm::rel::RelPtr<VSlice<u8>>>,
             extents: yanet_shm::rel::RelPtr<VMapExtent>,
             elem_len: u64,
-            _element: core::marker::PhantomData<T>,
+            abs_view: *mut T,
         }
     }
 

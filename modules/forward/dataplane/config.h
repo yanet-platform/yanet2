@@ -28,8 +28,7 @@ struct forward_target {
 /*
  * The core class of every VLAN id for the device class of one execution
  * context, the roots of the network trees and the rows of the joints,
- * resolved by the
- * execution-context commit.
+ * filled by the execution-context commit.
  *
  * The device class never varies inside a context, so the commit selects
  * the row of the core joint that holds it, and the core class of a packet

@@ -18,8 +18,8 @@ struct classify_attr_net4 {
 };
 
 /*
- * The root page of the classifier's tree, which a commit resolves once for
- * every lookup of its generation.
+ * The root page of the classifier's tree, at the address its pages are
+ * mounted at.
  */
 struct classify_net4_root {
 	const struct lpm_page *lpm;

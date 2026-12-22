@@ -88,10 +88,14 @@ func (m BuildContext) InitChild(context *layout.MemoryContext, name string) Buil
 //
 // A request takes one linear block when it fits a backing page, or when
 // page-aligned extents would charge no fewer pages than that block. The
-// descriptor then stays unlinked and the dataplane never remaps it. Any other
-// request, or one whose block no free memory serves, splits greedily into
-// power-of-two extents of whole pages, and the descriptor links onto the list
-// of its configuration item for the lifetime of the slice.
+// dataplane then never remaps it. Any other request, or one whose block no
+// free memory serves, splits greedily into power-of-two extents of whole
+// pages.
+//
+// The descriptor links onto the list of its configuration item for the
+// lifetime of the slice, through which the dataplane gives the slice its
+// address when it first takes the item. An item therefore has all its slices
+// built before it is published. A later one has no address there.
 //
 // A zero build context is refused with ErrInvalidArgument for any length,
 // since no dataplane would map the slice. An item whose dataplane maps no
@@ -229,8 +233,9 @@ func (m BuildContext) freeBlocks(blocks []extentBlock) {
 	}
 }
 
-// fill zeroes the blocks and records them in a fresh extent table, or frees
-// them when no table can be allocated.
+// fill zeroes the blocks, records them in a fresh extent table and links the
+// descriptor onto the item's list, or frees them when no table can be
+// allocated.
 func (m BuildContext) fill(descriptor *layout.ShmVmapDesc, blocks []extentBlock, elemLen uint64) error {
 	extents, ok := shmalloc.AllocArray[layout.ShmVmapExtent](m.memory, uint64(len(blocks)))
 	if !ok {
@@ -246,11 +251,12 @@ func (m BuildContext) fill(descriptor *layout.ShmVmapDesc, blocks []extentBlock,
 	extents[0].ExtentCount = uint32(len(extents))
 	descriptor.Extents.Set(&extents[0])
 	descriptor.ElemLen = elemLen
+	linkDescriptor(m.vmaps, descriptor)
 	return nil
 }
 
 // buildSplit decomposes a request into power-of-two extents aligned to the
-// item's page size and links the descriptor onto the item's list.
+// item's page size and builds the descriptor over them.
 //
 // Each extent takes the largest block that fits the rest of the request,
 // falling back to smaller blocks down to one page when larger ones run out.
@@ -303,16 +309,7 @@ func (m BuildContext) buildSplit(descriptor *layout.ShmVmapDesc, rawBytes, elemL
 	slices.SortFunc(blocks, func(a, b extentBlock) int {
 		return cmp.Compare(uintptr(a.Pointer), uintptr(b.Pointer))
 	})
-	if err := m.fill(descriptor, blocks, elemLen); err != nil {
-		return err
-	}
-
-	// A block freed concurrently may serve the whole request, which then
-	// needs no mapping.
-	if len(blocks) > 1 {
-		linkDescriptor(m.vmaps, descriptor)
-	}
-	return nil
+	return m.fill(descriptor, blocks, elemLen)
 }
 
 // linkDescriptor puts an unlinked descriptor at the head of its item's list.

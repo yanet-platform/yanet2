@@ -5,11 +5,10 @@
 
 #include "common/shm_vmap.h"
 #include "lib/controlplane/config/cp_object.h"
-#include "lib/dataplane/config/vmap.h"
 
 #define VMAP_PROBE_NAME "vmap_probe"
 #define VMAP_PROBE_XOR_MASK UINT8_C(0x5A)
-// Workers whose primary base the probe records, as many as the tests start.
+// Workers whose primary view the probe records, as many as the tests start.
 #define VMAP_PROBE_WORKERS 2
 
 // Deterministic test byte for one element index and inner byte offset.
@@ -22,14 +21,6 @@ vmap_probe_expected_byte(uint64_t seed, uint64_t elem_idx, uint64_t byte_idx) {
 			  byte_idx * UINT64_C(7) + UINT64_C(13)) &
 			 UINT64_C(0xFF));
 }
-
-// Per-worker prepared pointer buffer stored on each object execution context.
-struct vmap_probe_object_prepared {
-	void *primary;
-	void *secondary;
-	void *single;
-	void *empty_desc;
-};
 
 // Control-plane object layout exercised by the vmap probe plugin.
 //
@@ -54,31 +45,23 @@ struct vmap_probe_object {
 	uint64_t follow_pointer;
 
 	uint64_t prepare_calls;
-	uint64_t primary_vbase[VMAP_PROBE_WORKERS];
-	uint64_t secondary_vbase;
-	uint64_t single_vbase;
-	uint64_t single_expected_linear;
-	// Bytes the primary and single views span, as the resolve reports them.
-	uint64_t primary_bytes;
-	uint64_t single_bytes;
-	uint64_t empty_was_null;
+	// The address of the primary slice each worker's context prepared with.
+	uint64_t primary_view[VMAP_PROBE_WORKERS];
+	// The linear address of the first block of the single slice.
+	uint64_t single_block;
 	uint64_t primary_mismatches;
 	uint64_t secondary_mismatches;
 	uint64_t single_mismatches;
 	uint64_t wrote_back;
 	uint64_t pointed_value;
-	struct dp_vmap_stats stats_at_prepare;
 };
 
 _Static_assert(
 	offsetof(struct vmap_probe_object, header) == 0,
 	"vmap_probe_object must embed cp_object at offset zero"
 );
-_Static_assert(
-	sizeof(struct dp_vmap_stats) == 56, "struct dp_vmap_stats size mismatch"
-);
 // The control-plane tests mirror this layout and check the same size.
 _Static_assert(
-	sizeof(struct vmap_probe_object) == 1264,
+	sizeof(struct vmap_probe_object) == 1200,
 	"struct vmap_probe_object size mismatch"
 );
