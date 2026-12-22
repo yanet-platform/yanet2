@@ -32,6 +32,7 @@ to publish directly connected hosts. Each gateway gets the usable neighbours
 on its devices. A host takes precedence even over a /32 or /128 route.
 The FIB snapshot lists hosts separately. Its ordinary ranges exclude
 their addresses, so a fully covered route is absent from the snapshot.
+Inspect the hosts with `yanet-cli-route fib show --name <config> --hosts`.
 Setting `connected_hosts: false` (the default) removes them on the next
 successful FIB update.
 

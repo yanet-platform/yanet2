@@ -13,8 +13,8 @@ use tabled::{
 };
 use ync::output;
 
-use super::{range_endpoints, range_prefixes};
-use crate::routepb::{FibEntry, FibNexthop};
+use super::{format_endpoint, range_endpoints, range_prefixes};
+use crate::routepb::{FibEntry, FibHost, FibNexthop};
 
 /// The nexthop columns every row ends with.
 #[derive(Debug, Clone, Tabled)]
@@ -45,6 +45,14 @@ struct RangeRow {
 struct PrefixRow {
     #[tabled(rename = "Prefix")]
     prefix: String,
+    #[tabled(inline)]
+    nexthop: NexthopCells,
+}
+
+#[derive(Debug, Tabled)]
+struct HostRow {
+    #[tabled(rename = "Host")]
+    host: String,
     #[tabled(inline)]
     nexthop: NexthopCells,
 }
@@ -124,6 +132,15 @@ fn prefix_rows(entry: &FibEntry) -> Vec<PrefixRow> {
         .collect()
 }
 
+/// Builds the row of a directly connected host, keyed by its address.
+fn host_rows(host: &FibHost) -> Vec<HostRow> {
+    block(
+        format_endpoint(host.address.as_ref()),
+        nexthop_cells(host.nexthop.as_slice()),
+        |host, nexthop| HostRow { host, nexthop },
+    )
+}
+
 /// Renders the rows as a headered, borderless table.
 ///
 /// Colour only bolds the header row: every cell's content renders
@@ -142,8 +159,7 @@ where
     table.to_string()
 }
 
-/// Prints the `fib show` human view: by prefix under `--cidr`, by range
-/// otherwise.
+/// Prints forwarding ranges as prefixes under `--cidr` or as endpoint pairs.
 pub fn print_fib(entries: &[FibEntry], cidr: bool) {
     let colored = output::is_colored();
     let table = if cidr {
@@ -157,11 +173,20 @@ pub fn print_fib(entries: &[FibEntry], cidr: bool) {
     }
 }
 
+/// Prints the directly connected hosts of `fib show` as their own table.
+pub fn print_hosts(hosts: &[FibHost]) {
+    let table = render_table(hosts.iter().flat_map(host_rows), output::is_colored());
+
+    for line in table.lines() {
+        println!("{}", line.trim_end());
+    }
+}
+
 #[cfg(test)]
 mod test {
     use core::net::IpAddr;
 
-    use commonpb::pb::IpRange;
+    use commonpb::pb::{IpAddress, IpRange};
 
     use super::*;
 
@@ -220,5 +245,18 @@ mod test {
             ],
             cells
         );
+    }
+
+    #[test]
+    fn test_host_rows_render_address_and_nexthop() {
+        let host = FibHost {
+            address: Some(IpAddress::from("10.0.0.7".parse::<IpAddr>().unwrap())),
+            nexthop: Some(nexthop("eth1")),
+        };
+
+        let rows = host_rows(&host);
+        assert_eq!(1, rows.len());
+        assert_eq!("10.0.0.7", rows[0].host);
+        assert_eq!("eth1", rows[0].nexthop.device);
     }
 }
