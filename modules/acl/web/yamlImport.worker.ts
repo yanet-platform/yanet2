@@ -11,7 +11,7 @@
 import yaml from 'js-yaml';
 import { ActionKind, RuleKind, RULE_KIND_FROM_NAME, FRAGMENT_KIND_FROM_NAME } from '@yanet/core/api/acl';
 import type { Rule } from '@yanet/core/api/acl';
-import { partitionCidrsToTyped } from './parseHelpers';
+import { parseTransports, partitionCidrsToTyped } from './parseHelpers';
 
 /** Raw shape of an action entry in the YAML schema. */
 interface YamlAction {
@@ -31,6 +31,7 @@ interface YamlRule {
     src_port_ranges?: unknown;
     dst_port_ranges?: unknown;
     proto_ranges?: unknown;
+    transports?: unknown;
     devices?: unknown;
     counter?: unknown;
     actions?: unknown;
@@ -52,14 +53,16 @@ const parseStringArray = (val: unknown): string[] => {
 
 /** Convert an array of {from, to} YAML objects to wire range objects. */
 const rangesFromObjects = (val: unknown): Array<{ from: number; to: number }> => {
-    if (!Array.isArray(val)) return [];
+    if (val === undefined) return [];
+    if (!Array.isArray(val)) throw new Error('Expected a range list');
     const results: Array<{ from: number; to: number }> = [];
     for (const item of val as unknown[]) {
-        if (!item || typeof item !== 'object') continue;
+        if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error('Expected a range');
         const obj = item as Record<string, unknown>;
-        const from = typeof obj['from'] === 'number' ? obj['from'] : Number(obj['from'] ?? 0);
-        const to = typeof obj['to'] === 'number' ? obj['to'] : Number(obj['to'] ?? 0);
-        if (isNaN(from) || isNaN(to)) continue;
+        const from = obj.from ?? 0;
+        const to = obj.to ?? 0;
+        if (typeof from !== 'number' || typeof to !== 'number' || !Number.isInteger(from) ||
+            !Number.isInteger(to) || from < 0 || from > to || to > 65535) throw new Error('Invalid range');
         results.push({ from, to });
     }
     return results;
@@ -128,9 +131,13 @@ const convertRow = (r: unknown): Rule => {
         destinations.v4.length || destinations.v6.length)) {
         throw new Error('L2 rules cannot contain networks');
     }
-    if (kind !== RuleKind.RULE_KIND_L4 &&
-        (proto_ranges.length || src_port_ranges.length || dst_port_ranges.length || fragment?.kind)) {
-        throw new Error('Protocol, port and fragment conditions require L4');
+    const transports = parseTransports(row.transports === undefined ? [] : row.transports);
+    if (kind !== RuleKind.RULE_KIND_L3 && (proto_ranges.length || fragment)) {
+        throw new Error('Protocol ranges and fragment conditions require L3');
+    }
+    if (proto_ranges.some(r => r.to > 255)) throw new Error('Invalid IP protocol range');
+    if (kind !== RuleKind.RULE_KIND_L4 && (transports.length || src_port_ranges.length || dst_port_ranges.length)) {
+        throw new Error('Transport and port conditions require L4');
     }
 
     return {
@@ -143,6 +150,7 @@ const convertRow = (r: unknown): Rule => {
         src_port_ranges,
         dst_port_ranges,
         proto_ranges,
+        transports,
         devices,
         counter,
         actions,
@@ -162,10 +170,6 @@ const convertRulesChunked = (rawRules: unknown[]): Promise<Rule[]> => {
             const end = Math.min(offset + CHUNK_SIZE, total);
             for (let idx = offset; idx < end; idx++) {
                 const row = rawRules[idx];
-                if (row && typeof row === 'object' && 'transports' in row) {
-                    reject(new Error(`rules[${idx}].transports is unsupported in ACL files. Use proto_ranges instead.`));
-                    return;
-                }
                 try {
                     results[idx] = convertRow(row);
                 } catch (err) {

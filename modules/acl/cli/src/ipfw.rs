@@ -6,11 +6,11 @@ use core::{
 };
 
 use commonpb::pb::{IPv4Network, IPv6Network};
-use filterpb::pb::{FragmentKind, PortRange, ProtoRange};
+use filterpb::pb::{FragmentKind, PortRange};
 use netip::{IpNetwork, fmt::Compact};
 use ync::output::{Paint, Painted};
 
-use crate::aclpb::{ActionKind, Rule, RuleKind};
+use crate::aclpb::{ActionKind, Rule, RuleKind, transport::Protocol};
 
 /// The colour role of one token of a rule line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,12 +69,22 @@ impl<'a> RuleLine<'a> {
             FragmentKind::try_from(fragment.kind).unwrap_or(FragmentKind::Any)
         });
         let portless = kind == RuleKind::L4
-            && fragment != FragmentKind::Frag
-            && protocols_with_ports(&rule.proto_ranges)
+            && rule
+                .transports
+                .iter()
+                .any(|t| matches!(t.protocol, Some(Protocol::Tcp(_) | Protocol::Udp(_))))
             && (rule.src_port_ranges.is_empty() || rule.dst_port_ranges.is_empty());
         let dead = kind == RuleKind::Unspecified
             || (!layer2 && !(has4 || has6))
-            || (kind == RuleKind::L4 && !protocols_matchable(&rule.proto_ranges, fragment, portless));
+            || (kind == RuleKind::L3 && rule.proto_ranges.is_empty())
+            || (kind == RuleKind::L4
+                && !rule.transports.iter().any(|t| match &t.protocol {
+                    Some(Protocol::Tcp(_) | Protocol::Udp(_)) => !portless,
+                    Some(Protocol::Icmp(i) | Protocol::Icmpv6(i)) => {
+                        i.types.as_ref().is_none_or(|t| !t.values.is_empty())
+                    }
+                    None => false,
+                }));
 
         Self {
             rule,
@@ -186,24 +196,17 @@ impl Display for RuleLine<'_> {
             _ => None,
         };
 
-        let protocols = Protocols::new(&rule.proto_ranges, self.fragment);
-        let class = if rule.kind == RuleKind::L3 as i32 {
-            Class::All
-        } else {
-            protocols.class()
-        };
+        let protocols = Protocols::new(rule);
+        let class = protocols.class();
+        if rule.kind == RuleKind::L4 as i32 {
+            out.token(Tone::Keyword, "layer4")?;
+        }
         match family {
             Some(family) if class == Class::All => out.token(Tone::Plain, family)?,
             _ => protocols.write_slot(class, &mut out)?,
         }
 
-        // Ports are ignored for non-initial fragments.
-        let ports = if self.fragment == FragmentKind::Frag {
-            Tone::Muted
-        } else {
-            Tone::Plain
-        };
-
+        let ports = Tone::Plain;
         out.token(Tone::Keyword, "from")?;
         src.write(&mut out)?;
         write_ports(&mut out, &rule.src_port_ranges, ports, self.portless)?;
@@ -258,51 +261,6 @@ impl Tokens<'_, '_> {
 
         write!(self.f, "{}", Painted::new(paint.filter(|_| self.colored), value))
     }
-}
-
-/// Returns whether the ranges hold a protocol value a packet can carry.
-///
-/// A packet builds the value from its protocol and, for TCP, ICMP and
-/// ICMPv6, the flags or type byte, every other protocol carrying a zero
-/// byte. Non-initial fragments match on the protocol number alone.
-fn protocols_matchable(ranges: &[ProtoRange], fragment: FragmentKind, portless: bool) -> bool {
-    protocols_any(ranges, |proto, low, high| {
-        if fragment == FragmentKind::Frag {
-            return true;
-        }
-        match proto {
-            6 | 17 if portless => false,
-            1 | 6 | 58 => low <= high,
-            _ => low == 0,
-        }
-    })
-}
-
-/// Returns whether the ranges hold TCP or UDP, the protocols the port
-/// matching sees.
-fn protocols_with_ports(ranges: &[ProtoRange]) -> bool {
-    protocols_any(ranges, |proto, low, high| match proto {
-        6 => low <= high,
-        17 => low == 0,
-        _ => false,
-    })
-}
-
-/// Returns whether any protocol of the ranges holds bytes the test accepts.
-fn protocols_any(ranges: &[ProtoRange], test: impl Fn(u32, u32, u32) -> bool) -> bool {
-    ranges.iter().any(|r| {
-        if r.from > 0xffff || r.from > r.to {
-            return false;
-        }
-        let (from, to) = (r.from, r.to.min(0xffff));
-
-        ((from >> 8)..=(to >> 8)).any(|proto| {
-            let low = if proto == from >> 8 { from & 0xff } else { 0 };
-            let high = if proto == to >> 8 { to & 0xff } else { 0xff };
-
-            test(proto, low, high)
-        })
-    })
 }
 
 /// Returns whether the ranges restrict the ports, which the dataplane reads
@@ -473,41 +431,57 @@ enum Class {
     Icmp,
     /// ICMPv6 limited by types.
     Icmp6,
-    /// Anything else, as the encoded ranges.
+    /// Mixed or disjoint header conditions.
     Raw,
 }
 
-/// Protocol ranges as a set of low bytes per protocol, a value encoding
-/// `protocol << 8 | byte` with TCP flags or an ICMP type in the byte.
+/// Accepted TCP flags or ICMP types per protocol for display.
 struct Protocols {
     bytes: [[u64; 4]; 256],
 }
 
 impl Protocols {
-    fn new(ranges: &[ProtoRange], fragment: FragmentKind) -> Self {
+    fn new(rule: &Rule) -> Self {
         let mut bytes = [[0u64; 4]; 256];
-
-        for r in ranges {
-            if r.from > 0xffff || r.from > r.to {
-                continue;
-            }
-            let (from, to) = (r.from, r.to.min(0xffff));
-
-            for proto in (from >> 8)..=(to >> 8) {
-                let low = if proto == from >> 8 { from & 0xff } else { 0 };
-                let high = if proto == to >> 8 { to & 0xff } else { 0xff };
-                let set = &mut bytes[proto as usize];
-
-                if fragment == FragmentKind::Frag || (low == 0 && high == 0xff) {
-                    *set = [u64::MAX; 4];
-                    continue;
-                }
-                for byte in low..=high {
-                    set[(byte / 64) as usize] |= 1 << (byte % 64);
-                }
+        for r in &rule.proto_ranges {
+            for proto in r.from..=r.to.min(255) {
+                bytes[proto as usize] = [u64::MAX; 4];
             }
         }
-
+        for transport in &rule.transports {
+            match &transport.protocol {
+                Some(Protocol::Udp(_)) => bytes[17] = [u64::MAX; 4],
+                Some(Protocol::Tcp(t)) => {
+                    let flags = [t.fin, t.syn, t.rst, t.psh, t.ack, t.urg, t.ece, t.cwr];
+                    for value in 0..256usize {
+                        if flags
+                            .iter()
+                            .enumerate()
+                            .all(|(bit, flag)| flag.is_none_or(|set| (value & (1 << bit) != 0) == set))
+                        {
+                            bytes[6][value / 64] |= 1 << (value % 64);
+                        }
+                    }
+                }
+                Some(Protocol::Icmp(i) | Protocol::Icmpv6(i)) => {
+                    let proto = if matches!(transport.protocol, Some(Protocol::Icmp(_))) {
+                        1
+                    } else {
+                        58
+                    };
+                    if let Some(types) = &i.types {
+                        for &v in &types.values {
+                            if v <= 255 {
+                                bytes[proto][(v / 64) as usize] |= 1 << (v % 64);
+                            }
+                        }
+                    } else {
+                        bytes[proto] = [u64::MAX; 4];
+                    }
+                }
+                None => {}
+            }
+        }
         Self { bytes }
     }
 
@@ -559,8 +533,19 @@ impl Protocols {
                 .present()
                 .try_for_each(|proto| out.token(Tone::Plain, ProtoName(proto))),
             Class::Raw => {
-                out.token(Tone::Keyword, "proto-range")?;
-                out.token(Tone::Plain, RawRanges(self))
+                out.token(Tone::Keyword, "{")?;
+                for (idx, proto) in self.present().enumerate() {
+                    if idx > 0 {
+                        out.token(Tone::Keyword, "or")?;
+                    }
+                    out.token(Tone::Plain, ProtoName(proto))?;
+                    if *self.set(proto) != [u64::MAX; 4] {
+                        out.token(Tone::Keyword, if proto == 6 { "flag-bytes" } else { "types" })?;
+                        let list = out.list(byte_set(self.set(proto)), Tone::Plain);
+                        out.token(Tone::Plain, list)?;
+                    }
+                }
+                out.token(Tone::Keyword, "}")
             }
         }
     }
@@ -580,39 +565,6 @@ impl Protocols {
             }
             Class::None | Class::All | Class::Names | Class::Raw => Ok(()),
         }
-    }
-}
-
-/// The protocol set as merged encoded ranges.
-struct RawRanges<'a>(&'a Protocols);
-
-impl Display for RawRanges<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), fmt::Error> {
-        let mut start = None;
-        let mut first = true;
-
-        for value in 0..=0x10000u32 {
-            let set = value <= 0xffff && {
-                let set = &self.0.bytes[(value >> 8) as usize];
-                let byte = value & 0xff;
-                set[(byte / 64) as usize] & (1 << (byte % 64)) != 0
-            };
-
-            match (set, start) {
-                (true, None) => start = Some(value),
-                (false, Some(from)) => {
-                    if !first {
-                        f.write_str(",")?;
-                    }
-                    first = false;
-                    write!(f, "{}", Range(from, value - 1))?;
-                    start = None;
-                }
-                _ => {}
-            }
-        }
-
-        Ok(())
     }
 }
 

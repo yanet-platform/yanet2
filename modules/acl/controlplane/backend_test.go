@@ -3,13 +3,13 @@ package acl_test
 import (
 	"testing"
 
-	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/require"
 	"github.com/yanet-platform/xnetip"
 
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
+	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 )
 
@@ -25,7 +25,7 @@ func TestACLModuleConfig_RepeatedCompileReturnsAgentCapacity(t *testing.T) {
 		Devices:       filter.Devices{{Name: "port0"}},
 		SrcPortRanges: allPorts,
 		DstPortRanges: allPorts,
-		ProtoRanges:   filter.ProtoRanges{filter.NewProtoRange(uint8(layers.IPProtocolTCP), filter.AnySubtype())},
+		Transports:    []*aclpb.Transport{{Protocol: &aclpb.Transport_Tcp{Tcp: &aclpb.Tcp{}}}},
 	}
 	rule4, rule6 := baseRule, baseRule
 	rule4.Src4s, rule4.Dst4s, rule4.Fragment = any4, any4, filter.FragmentAny

@@ -60,20 +60,17 @@ func newStateDataplane(t *testing.T) *stateDataplane {
 	memory.fwMap, err = fwstatemapshm.NewMap(owner, "fw4", fwstatemapshm.KindV4, fwstatemapshm.Config{IndexSize: 1024, ExtraBucketCount: 64, WorkerCount: 1})
 	require.NoError(t, err)
 	require.NoError(t, cpconfig.UpdateObjects(instance, []*layout.CpObject{memory.fwMap.Object()}, deliver))
-	udp := filter.ProtoRanges{filter.NewProtoRange(uint8(layers.IPProtocolUDP), filter.AnySubtype())}
-	anyPorts := filter.PortRanges{{From: 0, To: 65535}}
+	udp := filter.ProtoRanges{{From: 17, To: 17}}
 	acl, err := aclshm.NewConfig(owner, "acl0", []aclshm.ACLRule{
 		{
-			Kind:    aclshm.RuleKindL4,
+			Kind:    aclshm.RuleKindL3,
 			Actions: []aclshm.ACLAction{{Kind: aclshm.ActionCreateState}, {Kind: aclshm.ActionAllow}},
 			Src4s:   host("10.0.0.1"), Dst4s: host("10.0.0.2"), ProtoRanges: udp,
-			SrcPortRanges: anyPorts, DstPortRanges: anyPorts,
 		},
 		{
-			Kind:    aclshm.RuleKindL4,
+			Kind:    aclshm.RuleKindL3,
 			Actions: []aclshm.ACLAction{{Kind: aclshm.ActionCheckState}, {Kind: aclshm.ActionDeny}},
 			Src4s:   host("10.0.0.2"), Dst4s: host("10.0.0.1"), ProtoRanges: udp,
-			SrcPortRanges: anyPorts, DstPortRanges: anyPorts,
 		},
 	}, "fw4", "")
 	require.NoError(t, err)

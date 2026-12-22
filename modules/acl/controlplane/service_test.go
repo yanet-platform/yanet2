@@ -13,6 +13,7 @@ import (
 	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/yanet-platform/xnetip"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -20,11 +21,8 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/yanet-platform/xnetip"
-
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
-	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/grpcmetrics"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/common/go/testutils/memnet"
@@ -837,7 +835,7 @@ func TestUpdateConfig_RuleKind(t *testing.T) {
 			rule: &aclpb.Rule{Kind: aclpb.RuleKind_RULE_KIND_L3, Actions: pass, Sources4: []*commonpb.IPv4Network{mustV4Network("10.0.0.0/8")}},
 			want: &aclpb.Rule{Kind: aclpb.RuleKind_RULE_KIND_L3, Actions: pass, Sources4: []*commonpb.IPv4Network{mustV4Network("10.0.0.0/8")}},
 		}, {
-			name: "L3 rejects UDP even without a subtype",
+			name: "L3 rejects a UDP header",
 			rule: &aclpb.Rule{Kind: aclpb.RuleKind_RULE_KIND_L3, Actions: pass, Transports: []*aclpb.Transport{{Protocol: &aclpb.Transport_Udp{Udp: &aclpb.Udp{}}}}},
 			code: codes.InvalidArgument, message: "require an l4 rule",
 		}, {
@@ -867,7 +865,7 @@ func TestUpdateConfig_RuleKind(t *testing.T) {
 				Kind:       aclpb.RuleKind_RULE_KIND_L3,
 				Actions:    pass,
 				Sources4:   []*commonpb.IPv4Network{mustV4Network("10.0.0.0/8")},
-				Transports: []*aclpb.Transport{{Protocol: &aclpb.Transport_Tcp{Tcp: &aclpb.Tcp{Syn: &[]bool{true}[0]}}}},
+				Transports: []*aclpb.Transport{{Protocol: &aclpb.Transport_Tcp{Tcp: &aclpb.Tcp{Syn: new(true)}}}},
 			},
 			code:    codes.InvalidArgument,
 			message: "require an l4 rule",
@@ -906,9 +904,7 @@ func TestUpdateConfig_RuleKind(t *testing.T) {
 			}
 			require.NoError(t, err)
 
-			// The shown form of the rule - the legacy ranges the
-			// typed transports convert into - reapplies: an edited
-			// export of a valid rule stays valid.
+			// A rule returned by ShowConfig must be valid input to UpdateConfig.
 			if tc.want != nil {
 				shown, err := service.ShowConfig(t.Context(), &aclpb.ShowConfigRequest{Name: "acl0"})
 				require.NoError(t, err)
@@ -1654,7 +1650,7 @@ func TestUpdateAndDeleteConfig_NoDoubleFree(t *testing.T) {
 }
 
 // Test_ACLService_TransportRoundTrip verifies that editing a counter through
-// the packed representation preserves the transport match.
+// ShowConfig preserves the typed transport match.
 func Test_ACLService_TransportRoundTrip(t *testing.T) {
 	backend := newFakeBackend()
 	network := memnet.NewNetwork()
@@ -1691,55 +1687,15 @@ func Test_ACLService_TransportRoundTrip(t *testing.T) {
 	clearACK := tcp(&aclpb.Tcp{Ack: new(false)})
 	rst := tcp(&aclpb.Tcp{Rst: new(true)})
 	udpHeader := &aclpb.Transport{Protocol: &aclpb.Transport_Udp{Udp: &aclpb.Udp{}}}
-	udpNumber := &aclpb.Transport{Protocol: &aclpb.Transport_IpProtocol{IpProtocol: 17}}
-	cases := []struct {
-		name       string
-		transports []*aclpb.Transport
-		protocol   uint32
-		selected   func(uint32) bool
-		later      bool
-	}{
-		{"TCP established", []*aclpb.Transport{ack, rst}, 6, func(flags uint32) bool { return flags&0x14 != 0 }, false},
-		{"TCP header with either ACK value", []*aclpb.Transport{ack, clearACK}, 6, func(uint32) bool { return true }, false},
-		{"UDP header", []*aclpb.Transport{udpHeader}, 17, func(subtype uint32) bool { return subtype == 0 }, false},
-		{"UDP number", []*aclpb.Transport{udpNumber}, 17, func(uint32) bool { return true }, true},
-		{"UDP number includes header alternative", []*aclpb.Transport{udpHeader, udpNumber}, 17, func(uint32) bool { return true }, true},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			rule := &aclpb.Rule{Kind: aclpb.RuleKind_RULE_KIND_L4, Sources4: network4, Destinations4: network4, Counter: "before", Transports: tc.transports}
-			start := len(backend.CreatedHandles())
-			update(t, rule)
-			shown := readRules(t)
-			require.Len(t, shown, 1)
-			require.Empty(t, shown[0].Transports)
-			require.NotEmpty(t, shown[0].ProtoRanges)
-			shown[0].Counter = "after"
-			update(t, shown...)
-
-			handles := backend.CreatedHandles()[start:]
-			require.Len(t, handles, 2)
-			before, after := handles[0].Rules(), handles[1].Rules()
-			require.Len(t, before, 1)
-			require.Len(t, after, 1)
-			require.Empty(t, before[0].ProtoRanges)
-			require.True(t, proto.Equal(
-				&aclpb.Rule{Kind: aclpb.RuleKind_RULE_KIND_L4, Transports: tc.transports},
-				&aclpb.Rule{Kind: aclpb.RuleKind_RULE_KIND_L4, Transports: before[0].Transports},
-			))
-			require.Empty(t, after[0].Transports)
-			savedRanges := after[0].ProtoRanges
-			for subtype := range uint32(256) {
-				value := uint16(tc.protocol<<8 | subtype)
-				matched := slices.ContainsFunc(savedRanges, func(span filter.ProtoRange) bool {
-					return span.From <= value && value <= span.To
-				})
-				require.Equal(t, tc.selected(subtype), matched, "subtype %d", subtype)
-			}
-			require.Equal(t, tc.later, len(aclshm.SplitProtoRanges(savedRanges).Plain) != 0)
-			require.Equal(t, "before", before[0].Counter)
-			require.Equal(t, "after", after[0].Counter)
-		})
+	for _, alternatives := range [][]*aclpb.Transport{{ack, rst}, {ack, clearACK}, {udpHeader}, {ack, udpHeader}} {
+		rule := &aclpb.Rule{Kind: aclpb.RuleKind_RULE_KIND_L4, Sources4: network4, Destinations4: network4, Counter: "before", Transports: alternatives}
+		update(t, rule)
+		shown := readRules(t)
+		require.Len(t, shown, 1)
+		require.True(t, proto.Equal(rule, shown[0]))
+		shown[0].Counter = "after"
+		update(t, shown...)
+		require.True(t, proto.Equal(shown[0], readRules(t)[0]))
 	}
 
 	t.Run("equivalent updates keep the published configuration", func(t *testing.T) {
@@ -1755,20 +1711,20 @@ func Test_ACLService_TransportRoundTrip(t *testing.T) {
 		require.Equal(t, published, backend.PublishCalls())
 	})
 
-	t.Run("mixed formats preserve previous config", func(t *testing.T) {
-		legacy := &aclpb.UpdateConfigRequest{Name: name, Rules: []*aclpb.Rule{
+	t.Run("invalid layer combination preserves previous config", func(t *testing.T) {
+		original := &aclpb.UpdateConfigRequest{Name: name, Rules: []*aclpb.Rule{
 			{Kind: aclpb.RuleKind_RULE_KIND_L4, Sources4: network4, Destinations4: network4},
-			{Kind: aclpb.RuleKind_RULE_KIND_L4, Sources4: network4, Destinations4: network4, ProtoRanges: []*filterpb.ProtoRange{{From: 4353, To: 4354}}},
+			{Kind: aclpb.RuleKind_RULE_KIND_L3, Sources4: network4, Destinations4: network4, ProtoRanges: []*filterpb.ProtoRange{{From: 17, To: 17}}},
 		}}
-		update(t, legacy.Rules...)
-		mixed := proto.CloneOf(legacy)
+		update(t, original.Rules...)
+		mixed := proto.CloneOf(original)
 		mixed.Rules[1].Transports = []*aclpb.Transport{udpHeader}
 		_, err := client.UpdateConfig(t.Context(), mixed)
 		require.Equal(t, codes.InvalidArgument, status.Code(err))
-		require.ErrorContains(t, err, "rules[1]: transports and proto_ranges cannot both be set")
+		require.ErrorContains(t, err, "rules[1]: transport and port conditions require an l4 rule")
 		shown := readRules(t)
-		require.Len(t, shown, len(legacy.Rules))
-		for idx, rule := range legacy.Rules {
+		require.Len(t, shown, len(original.Rules))
+		for idx, rule := range original.Rules {
 			require.True(t, proto.Equal(rule, shown[idx]))
 		}
 	})

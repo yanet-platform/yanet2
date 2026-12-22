@@ -1,217 +1,63 @@
+//go:build linux && (amd64 || arm64)
+
 package aclshm_test
 
 import (
 	"testing"
 
-	"github.com/stretchr/testify/assert"
+	"github.com/gopacket/gopacket/layers"
+	"github.com/stretchr/testify/require"
 
 	"github.com/yanet-platform/yanet2/common/go/filter"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 )
 
-var wholePorts = filter.PortRanges{{From: 0, To: 65535}}
-
-// tcpSyn and greWhole spell the mixed alternatives of one rule: TCP
-// restricted to its SYN flag byte, GRE left whole.
-var (
-	tcpSyn   = filter.NewProtoRange(6, filter.ExactSubtype(0x02))
-	greWhole = filter.NewProtoRange(47, filter.AnySubtype())
-)
-
-// TestSplitProtoRanges pins the byte split of the authored 16 bit
-// protocol ranges: the high byte spans for the shared core, the low
-// byte sub-spans clamped at the protocol edges for the transport
-// leaves.
-func TestSplitProtoRanges(t *testing.T) {
-	split := aclshm.SplitProtoRanges(filter.ProtoRanges{
-		// Protos 1..3 with whole transport bytes.
-		{From: 1 << 8, To: 3<<8 | 0xff},
-		// TCP only, flags 0..0x3f.
-		{From: 6 << 8, To: 6<<8 | 0x3f},
-		// Protos 6..17: clamps to the whole byte at both single
-		// protocol edges outside the span.
-		{From: 6<<8 | 0x40, To: 17<<8 | 0x7f},
-		// ICMPv6 only, types 0x80..0xff.
-		{From: 58<<8 | 0x80, To: 58<<8 | 0xff},
-	})
-
-	assert.Equal(t, []aclshm.LineRange{
-		{From: 1, To: 3},
-		{From: 6, To: 6},
-		{From: 6, To: 17},
-		{From: 58, To: 58},
-	}, split.IpProto)
-
-	assert.Equal(t, []aclshm.LineRange{
-		{From: 0, To: 0x3f},
-		{From: 0x40, To: 0xff},
-	}, split.TCPFlags)
-
-	assert.Equal(t, []aclshm.LineRange{
-		{From: 0, To: 0xff},
-		{From: 0x80, To: 0xff},
-	}, split.ICMPTypes)
-
-	// The plain ranges stay in the authored 16 bit encoding: the
-	// protos 1..3 span is whole at both edges, the 6..17 span trims
-	// both constrained edge protocols down to 7..16, and the two
-	// single protocol spans with a constrained low edge keep none.
-	assert.Equal(t, filter.ProtoRanges{
-		{From: 1 << 8, To: 3<<8 | 0xff},
-		{From: 7 << 8, To: 16<<8 | 0xff},
-	}, split.Plain)
-
-	assert.False(t, split.WholeL4)
-}
-
-// TestRulePathMembership pins the family path routing of one rule:
-// the plain path takes the whole byte alternatives of a rule with
-// whole ports and the fragment constrained ones, and every protocol
-// path takes the rules that can match a packet of its protocol and
-// are not fully owned by the plain path.
-func TestRulePathMembership(t *testing.T) {
+// Test_NewConfig_ProtocolLayers verifies that L4 requires a header for
+// every spelling of the full port domain. L3 only needs the IP header.
+func Test_NewConfig_ProtocolLayers(t *testing.T) {
+	tcp := filter.ProtoRanges{{From: 6, To: 6}}
 	for _, tc := range []struct {
-		name     string
-		protos   filter.ProtoRanges
-		srcPorts filter.PortRanges
-		fragment filter.Fragment
-		want     aclshm.PathFlags
+		name         string
+		rule         aclshm.ACLRule
+		whole, later bool
 	}{
-		{
-			name:     "whole_byte_full_ports_is_plain",
-			protos:   filter.ProtoRanges{{From: 0, To: 0xffff}},
-			srcPorts: wholePorts,
-			want:     aclshm.PathFlags{Plain: true},
-		},
-		{
-			// An empty authored set matches nothing: no derived
-			// interval is whole, so the rule resolves through no
-			// path. The wildcard is the explicit whole encoded range
-			// of the case above.
-			name:     "no_proto_ranges_matches_nothing",
-			protos:   filter.ProtoRanges{},
-			srcPorts: wholePorts,
-			want:     aclshm.PathFlags{},
-		},
-		{
-			name:     "no_proto_ranges_partial_ports_matches_nothing",
-			protos:   filter.ProtoRanges{},
-			srcPorts: filter.PortRanges{{From: 100, To: 200}},
-			want:     aclshm.PathFlags{},
-		},
-		{
-			name:     "whole_byte_partial_ports_is_tcp",
-			protos:   filter.ProtoRanges{filter.NewProtoRange(6, filter.AnySubtype())},
-			srcPorts: filter.PortRanges{{From: 100, To: 200}},
-			want:     aclshm.PathFlags{TCP: true},
-		},
-		{
-			name:   "generic_protocol_number_matches_without_ports",
-			protos: filter.ProtoRanges{{From: 47 << 8, To: 47 << 8}},
-			want:   aclshm.PathFlags{Plain: true},
-		}, {
-			name:     "udp_zero_subtype_partial_span_is_udp",
-			srcPorts: wholePorts,
-			protos:   filter.ProtoRanges{{From: 17 << 8, To: 17<<8 | 0x7f}},
-			want:     aclshm.PathFlags{UDP: true},
-		},
-		{
-			name:   "udp_subtype_without_zero_matches_nothing",
-			protos: filter.ProtoRanges{{From: 17<<8 | 0x40, To: 17<<8 | 0x7f}},
-			want:   aclshm.PathFlags{},
-		},
-		{
-			name:     "mixed_udp_zero_and_tcp_whole_keeps_plain",
-			srcPorts: wholePorts,
-			protos: filter.ProtoRanges{
-				{From: 17 << 8, To: 17 << 8},
-				filter.NewProtoRange(6, filter.AnySubtype()),
-			},
-			want: aclshm.PathFlags{
-				Plain: true, TCP: true, UDP: true,
-			},
-		},
-		{
-			name:     "icmp_ignores_ports",
-			protos:   filter.ProtoRanges{filter.NewProtoRange(1, filter.ExactSubtype(8))},
-			srcPorts: filter.PortRanges{{From: 100, To: 200}},
-			want:     aclshm.PathFlags{ICMP: true},
-		},
-		{
-			name:     "icmp_whole_span_whole_byte_is_plain",
-			srcPorts: wholePorts,
-			protos:   filter.ProtoRanges{{From: 1 << 8, To: 58<<8 | 0xff}},
-			want:     aclshm.PathFlags{Plain: true},
-		},
-		{
-			name:     "icmp_partial_type_span_is_icmp",
-			srcPorts: wholePorts,
-			protos:   filter.ProtoRanges{{From: 1 << 8, To: 1<<8 | 0x7f}},
-			want:     aclshm.PathFlags{ICMP: true},
-		},
-		{
-			name:     "mixed_whole_icmp_and_partial_udp_keeps_plain",
-			srcPorts: wholePorts,
-			protos: filter.ProtoRanges{
-				{From: 1 << 8, To: 1<<8 | 0xff},
-				{From: 17 << 8, To: 17<<8 | 0x7f},
-			},
-			want: aclshm.PathFlags{
-				Plain: true, UDP: true, ICMP: true,
-			},
-		},
-		{
-			// A transport byte restriction keeps its protocols out
-			// of the plain path alone: the whole byte GRE
-			// alternative of the same rule keeps matching the
-			// packets without the byte through the plain ranges.
-			name:     "mixed_tcp_syn_and_gre_is_plain_and_tcp",
-			srcPorts: wholePorts,
-			protos: filter.ProtoRanges{
-				tcpSyn,
-				greWhole,
-			},
-			want: aclshm.PathFlags{Plain: true, TCP: true},
-		},
-		{
-			name:     "mixed_tcp_syn_and_tcp_whole_is_plain_and_tcp",
-			srcPorts: wholePorts,
-			protos: filter.ProtoRanges{
-				tcpSyn,
-				filter.NewProtoRange(6, filter.AnySubtype()),
-			},
-			want: aclshm.PathFlags{Plain: true, TCP: true},
-		},
-		{
-			name:     "mixed_icmp_type_and_gre_is_plain_and_icmp",
-			srcPorts: wholePorts,
-			protos: filter.ProtoRanges{
-				filter.NewProtoRange(1, filter.ExactSubtype(8)),
-				greWhole,
-			},
-			want: aclshm.PathFlags{Plain: true, ICMP: true},
-		},
-		{
-			name: "mixed_tcp_syn_and_gre_keeps_gre_with_restricted_ports",
-			protos: filter.ProtoRanges{
-				tcpSyn,
-				greWhole,
-			},
-			srcPorts: filter.PortRanges{{From: 100, To: 200}},
-			want:     aclshm.PathFlags{TCP: true, Plain: true},
-		},
-		{
-			name:     "fragment_constrained_whole_byte_is_plain",
-			protos:   filter.ProtoRanges{filter.NewProtoRange(6, filter.AnySubtype())},
-			fragment: filter.FragmentFrag,
-			want:     aclshm.PathFlags{Plain: true},
-		},
+		{"empty IP set", aclshm.ACLRule{Kind: aclshm.RuleKindL3}, false, false},
+		{"TCP number", aclshm.ACLRule{Kind: aclshm.RuleKindL3, ProtoRanges: tcp}, true, true},
+		{"TCP non-initial", aclshm.ACLRule{Kind: aclshm.RuleKindL3, ProtoRanges: tcp, Fragment: filter.FragmentFrag}, false, true},
+		{"TCP offset zero", aclshm.ACLRule{Kind: aclshm.RuleKindL3, ProtoRanges: tcp, Fragment: filter.FragmentNone}, true, false},
+		{"TCP header", aclshm.ACLRule{Kind: aclshm.RuleKindL4, Transports: []*aclpb.Transport{tcpHeader}, SrcPortRanges: anyPorts, DstPortRanges: anyPorts}, true, false},
+		{"adjacent ranges", aclshm.ACLRule{Kind: aclshm.RuleKindL4, Transports: []*aclpb.Transport{tcpHeader}, SrcPortRanges: anyPorts, DstPortRanges: filter.PortRanges{{To: 32767}, {From: 32768, To: 65535}}}, true, false},
+		{"full range last", aclshm.ACLRule{Kind: aclshm.RuleKindL4, Transports: []*aclpb.Transport{tcpHeader}, SrcPortRanges: anyPorts, DstPortRanges: filter.PortRanges{{From: 80, To: 80}, {To: 65535}}}, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := aclshm.RulePathMembership(
-				tc.protos, tc.srcPorts, wholePorts, tc.fragment,
-			)
-			assert.Equal(t, tc.want, got)
+			dataplane := newACLDataplane(t)
+			rule := tc.rule
+			rule.Src4s, rule.Dst4s = any4, any4
+			rule.Actions, rule.Counter = counted(aclshm.ActionAllow), "match"
+			module, err := aclshm.NewConfig(dataplane.owner, "acl0", []aclshm.ACLRule{rule}, "", "")
+			require.NoError(t, err)
+			require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
+			dataplane.publishTopology(t)
+			ip := func(protocol layers.IPProtocol) *layers.IPv4 { return ipv4("10.1.1.1", "192.0.2.1", protocol) }
+			first := ip(layers.IPProtocolTCP)
+			first.Flags = layers.IPv4MoreFragments
+			for _, packet := range []struct {
+				frame   []byte
+				matches bool
+			}{
+				{tcpFrame(t, ip(layers.IPProtocolTCP), 100, 443, true), tc.whole},
+				{tcpFrame(t, first, 100, 443, true), tc.whole},
+				{payloadFrame(t, fragment(ip(layers.IPProtocolTCP))), tc.later},
+				{payloadFrame(t, fragment(ip(layers.IPProtocolUDP))), false},
+			} {
+				before := dataplane.ruleCount(t, "match")
+				_, err := dataplane.Round(0, 0, packet.frame)
+				require.NoError(t, err)
+				require.Equal(t, packet.matches, dataplane.ruleCount(t, "match") > before)
+			}
 		})
 	}
 }

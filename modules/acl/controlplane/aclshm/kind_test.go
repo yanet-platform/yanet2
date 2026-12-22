@@ -24,7 +24,9 @@ func Test_ACLRule_ValidateKind(t *testing.T) {
 		{"L2 without devices", aclshm.ACLRule{Kind: aclshm.RuleKindL2}, false},
 		{"network on L2", aclshm.ACLRule{Kind: aclshm.RuleKindL2, Src4s: src}, true},
 		{"one side on L3", aclshm.ACLRule{Kind: aclshm.RuleKindL3, Src4s: src}, false},
-		{"protocol on L3", aclshm.ACLRule{Kind: aclshm.RuleKindL3, ProtoRanges: filter.ProtoRanges{{From: 0, To: 65535}}}, true},
+		{"protocol on L3", aclshm.ACLRule{Kind: aclshm.RuleKindL3, ProtoRanges: filter.ProtoRanges{{To: 255}}, Fragment: filter.FragmentFrag}, false},
+		{"fragment on L4", aclshm.ACLRule{Kind: aclshm.RuleKindL4, Fragment: filter.FragmentFrag}, true},
+		{"invalid protocol on L3", aclshm.ACLRule{Kind: aclshm.RuleKindL3, ProtoRanges: filter.ProtoRanges{{From: 0, To: 65535}}}, true},
 		{"empty L4", aclshm.ACLRule{Kind: aclshm.RuleKindL4}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

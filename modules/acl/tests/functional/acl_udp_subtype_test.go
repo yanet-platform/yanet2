@@ -8,52 +8,28 @@ import (
 	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
 	"github.com/yanet-platform/xnetip"
-	"github.com/yanet-platform/yanet2/common/go/xerror"
-	"github.com/yanet-platform/yanet2/common/go/xpacket"
 
 	"github.com/yanet-platform/yanet2/common/go/filter"
+	"github.com/yanet-platform/yanet2/common/go/xerror"
+	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 )
 
-// udpSubtypeZeroProto matches the zero subtype of UDP only: a UDP
-// packet resolves at the zero subtype, so the range matches every
-// real UDP packet and nothing else - no other protocol and no
-// fragment, which resolve outside the covered span.
-var udpSubtypeZeroProto = filter.ProtoRanges{
-	filter.NewProtoRange(uint8(layers.IPProtocolUDP), filter.ExactSubtype(0)),
-}
-
-// udpTcpMixedProto restricts UDP to its zero subtype and leaves TCP
-// whole: the rule matches every real UDP and TCP packet through two
-// different paths of the same rule.
-var udpTcpMixedProto = filter.ProtoRanges{
-	filter.NewProtoRange(uint8(layers.IPProtocolUDP), filter.ExactSubtype(0)),
-	filter.NewProtoRange(uint8(layers.IPProtocolTCP), filter.AnySubtype()),
-}
-
-// TestACL_UDPSubtypeZero verifies that a rule restricting UDP to a
-// partial subtype span containing the zero subtype still matches real
-// UDP packets, which carry no subtype byte and resolve at zero: the
-// rule must deny UDP traffic while the same rule never matches a UDP
-// fragment or, in the mixed shape, keeps matching the whole TCP span.
-func TestACL_UDPSubtypeZero(t *testing.T) {
-	allProtos := filter.ProtoRanges{{From: 0, To: 65535}}
+// TestACL_UDPHeader verifies that UDP requires an accessible header.
+func TestACL_UDPHeader(t *testing.T) {
 	deny := allow4Rule(
 		[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		udpSubtypeZeroProto,
+		udpProto,
 	)
 	deny.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionDeny}}
 	rules := []aclshm.ACLRule{
 		deny,
-		allow4Rule(
+		ip4Rule(
 			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-			allProtos,
-		),
+			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}, allProtos, aclshm.ActionAllow),
 	}
 
 	eth := layers.Ethernet{
@@ -80,13 +56,11 @@ func TestACL_UDPSubtypeZero(t *testing.T) {
 
 		result, err := h.HandlePackets(pkt)
 		require.NoError(t, err)
-		assert.Empty(t, result.Output, "a real UDP packet resolves at the zero subtype and must be denied")
+		assert.Empty(t, result.Output, "the UDP header condition must deny the packet")
 		require.Len(t, result.Drop, 1)
 	})
 
 	t.Run("udp_fragment_allowed", func(t *testing.T) {
-		// A non-initial UDP fragment resolves through the plain path,
-		// where the partial subtype span never matches.
 		frag := rawIPv4Frame(false, true, 1, layers.IPProtocolUDP, make([]byte, 8))
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
@@ -95,22 +69,19 @@ func TestACL_UDPSubtypeZero(t *testing.T) {
 
 		result, err := h.SegmentedRound(0, 0, [][]byte{frag})
 		require.NoError(t, err)
-		require.Len(t, result.Output, 1, "a UDP fragment never matches a partial subtype span")
+		require.Len(t, result.Output, 1, "a UDP fragment never matches a UDP header condition")
 		assert.Empty(t, result.Drop)
 	})
 }
 
 // Test_ACL_TypedUDPHeaderOrGRE verifies that requiring a UDP header still
-// allows late GRE fragments through the same rule.
+// allows late GRE fragments through an adjacent L3 rule.
 func Test_ACL_TypedUDPHeaderOrGRE(t *testing.T) {
 	networks := []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}
-	rule := allow4Rule(networks, networks, nil)
-	rule.Transports = []*aclpb.Transport{
-		{Protocol: &aclpb.Transport_Udp{Udp: &aclpb.Udp{}}},
-		{Protocol: &aclpb.Transport_IpProtocol{IpProtocol: uint32(layers.IPProtocolGRE)}},
-	}
+	rule := allow4Rule(networks, networks, udpProto)
+	gre := ip4Rule(networks, networks, greProto, aclshm.ActionAllow)
 	harness, agent, backend := setupACLHarness(t, []string{"port0"})
-	applyACLRules(t, backend, "test", []aclshm.ACLRule{rule})
+	applyACLRules(t, backend, "test", []aclshm.ACLRule{rule, gre})
 	wireACLPipeline(t, harness, agent, "port0", "test")
 
 	udpHeader := []byte{0, 1, 0, 2, 0, 16, 0, 0}
@@ -123,25 +94,19 @@ func Test_ACL_TypedUDPHeaderOrGRE(t *testing.T) {
 	require.Equal(t, [][]byte{laterUDP}, result.Drop)
 }
 
-// TestACL_UDPSubtypeZeroMixedTCP verifies the mixed range shape: a
-// rule restricting UDP to its zero subtype while leaving TCP whole
-// must deny real UDP packets through the udp path and TCP packets
-// through the tcp path of the same rule.
-func TestACL_UDPSubtypeZeroMixedTCP(t *testing.T) {
-	allProtos := filter.ProtoRanges{{From: 0, To: 65535}}
+// TestACL_UDPAndTCP verifies that a rule accepts either transport header.
+func TestACL_UDPAndTCP(t *testing.T) {
 	deny := allow4Rule(
 		[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		udpTcpMixedProto,
+		[]*aclpb.Transport{udpProto[0], tcpProto[0]},
 	)
 	deny.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionDeny}}
 	rules := []aclshm.ACLRule{
 		deny,
-		allow4Rule(
+		ip4Rule(
 			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-			allProtos,
-		),
+			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}, allProtos, aclshm.ActionAllow),
 	}
 
 	eth := layers.Ethernet{

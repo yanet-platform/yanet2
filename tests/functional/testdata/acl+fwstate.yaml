@@ -23,9 +23,8 @@ rules:
         to: 80
     destinations4:
       - 192.0.3.0/255.255.255.0
-    proto_ranges:
-      - from: 1536
-        to: 1791
+    transports:
+      - {tcp: {}}
     src_port_ranges:
       - from: 0
         to: 65535
@@ -43,9 +42,8 @@ rules:
         to: 65535
     destinations4:
       - 192.0.2.0/255.255.255.0
-    proto_ranges:
-      - from: 1536
-        to: 1791
+    transports:
+      - {tcp: {}}
     src_port_ranges:
       - from: 80
         to: 80
@@ -63,9 +61,8 @@ rules:
         to: 80
     destinations4:
       - 192.0.3.0/255.255.255.0
-    proto_ranges:
-      - from: 4352
-        to: 4607
+    transports:
+      - {udp: {}}
     src_port_ranges:
       - from: 0
         to: 65535
@@ -83,9 +80,8 @@ rules:
         to: 65535
     destinations4:
       - 192.0.2.0/255.255.255.0
-    proto_ranges:
-      - from: 4352
-        to: 4607
+    transports:
+      - {udp: {}}
     src_port_ranges:
       - from: 80
         to: 80
@@ -105,9 +101,8 @@ rules:
         to: 80
     destinations6:
       - "2001:db8:2::/ffff:ffff:ffff::"
-    proto_ranges:
-      - from: 1536
-        to: 1791
+    transports:
+      - {tcp: {}}
     src_port_ranges:
       - from: 0
         to: 65535
@@ -125,9 +120,8 @@ rules:
         to: 65535
     destinations6:
       - "2001:db8:1::/ffff:ffff:ffff::"
-    proto_ranges:
-      - from: 1536
-        to: 1791
+    transports:
+      - {tcp: {}}
     src_port_ranges:
       - from: 80
         to: 80
@@ -148,9 +142,8 @@ rules:
         to: 9999
     destinations6:
       - "ff02::1/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
-    proto_ranges:
-      - from: 4352
-        to: 4607
+    transports:
+      - {udp: {}}
     src_port_ranges:
       - from: 9999
         to: 9999

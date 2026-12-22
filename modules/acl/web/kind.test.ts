@@ -26,37 +26,47 @@ describe('explicit ACL conditions', () => {
         },
     );
 
-    it('requires a protocol only on L4', () => {
+    it('requires a protocol on both IP layers', () => {
         expect(expandRule(ip).isDead).toBe(true);
-        expect(expandRule({ ...ip, kind: RuleKind.RULE_KIND_L3 }).isDead).toBe(false);
+        expect(expandRule({ ...ip, kind: RuleKind.RULE_KIND_L3 }).isDead).toBe(true);
     });
 
     it('keeps empty ports on save and excludes only port-dependent alternatives', () => {
-        const udp = { ...ip, proto_ranges: [{ from: 4352, to: 4607 }] };
+        const udp = { ...ip, transports: [{ udp: {} }] };
         const saved = draftToRule(ruleToDraft(udp));
         expect(saved.src_port_ranges).toEqual([]);
         expect(saved.dst_port_ranges).toEqual([]);
         expect(expandRule(saved).isDeadPorts).toBe(true);
-        const gre = { from: 47 << 8, to: (47 << 8) + 255 };
-        expect(expandRule({ ...udp, proto_ranges: [...udp.proto_ranges, gre] }).isDead).toBe(false);
-        expect(expandRule({ ...udp, proto_ranges: [{ from: 264, to: 264 }] }).isDead).toBe(false);
+        expect(expandRule({ ...udp, transports: [...udp.transports, { icmp: {} }] }).isDead).toBe(false);
+        expect(expandRule({ ...udp, transports: [{ icmp: { types: {} } }] }).isDead).toBe(true);
+        const transports = [{ tcp: { syn: true, ack: false } }, { icmpv6: { types: { values: [128] } } }];
+        expect(draftToRule(ruleToDraft({ ...ip, transports })).transports).toEqual(transports);
     });
 
     it('ignores ports but requires the protocol for non-initial fragments', () => {
         const fragment = { kind: FragmentKind.FRAGMENT_KIND_FRAG };
-        expect(expandRule({ ...ip, fragment }).isDead).toBe(true);
-        const rule = { ...ip, fragment, proto_ranges: [{ from: 4353, to: 4353 }] };
+        expect(expandRule({ ...ip, kind: RuleKind.RULE_KIND_L3, fragment }).isDead).toBe(true);
+        const rule = { ...ip, kind: RuleKind.RULE_KIND_L3, fragment, proto_ranges: [{ from: 17, to: 17 }] };
         expect(expandRule(rule).isDead).toBe(false);
         expect(draftToRule(ruleToDraft(rule)).fragment).toEqual(fragment);
     });
 
+    it('distinguishes wildcard ICMP types from an empty set', () => {
+        const transports = [{ icmp: {} }, { icmpv6: { types: { values: [] } } }];
+        const draft = ruleToDraft({ ...ip, transports });
+        expect(draftToRule(draft).transports).toEqual(transports);
+        draft.transports = [{ protocol: 'icmp', types: '1,256' }];
+        expect(() => draftToRule(draft)).toThrow('Invalid ICMP types');
+    });
+
     it('submits only the fields selected by the drawer kind', () => {
         const draft = emptyDraft();
+        draft.kind = RuleKind.RULE_KIND_L4;
         expect(draftToRule(draft).src_port_ranges).toEqual([{ from: 0, to: 65535 }]);
         draft.srcPortRaw = '';
         expect(draftToRule(draft).src_port_ranges).toEqual([]);
         draft.kind = RuleKind.RULE_KIND_L3;
-        expect(draftToRule(draft)).toMatchObject({ proto_ranges: [], dst_port_ranges: [] });
+        expect(draftToRule(draft)).toMatchObject({ proto_ranges: [{ from: 0, to: 255 }], dst_port_ranges: [] });
         draft.kind = RuleKind.RULE_KIND_L2;
         expect(draftToRule(draft)).toMatchObject({ sources4: [], destinations6: [] });
     });
@@ -67,6 +77,7 @@ describe('port input validation', () => {
         'rejects %s instead of installing an unrestricted or partial range',
         raw => {
             const draft = emptyDraft();
+            draft.kind = RuleKind.RULE_KIND_L4;
             expect(() => draftToRule({ ...draft, srcPortRaw: raw })).toThrow('Invalid port range');
             expect(() => draftToRule({ ...draft, dstPortRaw: raw, kind: RuleKind.RULE_KIND_L4 }))
                 .toThrow('Invalid port range');
@@ -74,7 +85,7 @@ describe('port input validation', () => {
     );
 
     it('accepts a list with both boundary ports and a spaced range', () => {
-        const rule = draftToRule({ ...emptyDraft(), dstPortRaw: '0, 80 - 90, 65535' });
+        const rule = draftToRule({ ...emptyDraft(), kind: RuleKind.RULE_KIND_L4, dstPortRaw: '0, 80 - 90, 65535' });
         expect(rule.dst_port_ranges).toEqual([{ from: 0, to: 0 }, { from: 80, to: 90 }, { from: 65535, to: 65535 }]);
     });
 });

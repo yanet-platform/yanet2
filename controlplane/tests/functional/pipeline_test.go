@@ -11,7 +11,6 @@ import (
 	"testing"
 
 	"github.com/c2h5oh/datasize"
-	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/require"
 	"github.com/yanet-platform/xnetip"
 
@@ -66,19 +65,15 @@ func publishACL(t *testing.T, agent *testAgent, name string) {
 
 	backend := agent.ACL
 	rule := aclshm.ACLRule{
-		Kind:          aclshm.RuleKindL4,
-		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
-		Devices:       filter.Devices{{Name: "port0"}},
-		Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		Dst4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		Src6s:         []xnetip.BiContiguous{},
-		Dst6s:         []xnetip.BiContiguous{},
-		SrcPortRanges: filter.PortRanges{{From: 0, To: 65535}},
-		DstPortRanges: filter.PortRanges{{From: 0, To: 65535}},
-		ProtoRanges: filter.ProtoRanges{
-			filter.NewProtoRange(uint8(layers.IPProtocolUDP), filter.AnySubtype()),
-		},
-		Fragment: filter.FragmentAny,
+		Kind:        aclshm.RuleKindL3,
+		Actions:     []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
+		Devices:     filter.Devices{{Name: "port0"}},
+		Src4s:       []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+		Dst4s:       []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+		Src6s:       []xnetip.BiContiguous{},
+		Dst6s:       []xnetip.BiContiguous{},
+		ProtoRanges: filter.ProtoRanges{{From: 17, To: 17}},
+		Fragment:    filter.FragmentAny,
 	}
 	handle, err := backend.NewModule(name, []aclshm.ACLRule{rule}, "", "")
 	require.NoError(t, err)

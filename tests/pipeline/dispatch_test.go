@@ -31,8 +31,8 @@ import (
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/require"
-
 	"github.com/yanet-platform/xnetip"
+
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
@@ -109,19 +109,15 @@ func publishMatchAllACL(t *testing.T, harness *nativetest.Dataplane, backend acl
 	t.Helper()
 
 	rule := aclshm.ACLRule{
-		Kind:          aclshm.RuleKindL4,
-		Actions:       []aclshm.ACLAction{{Kind: action}},
-		Devices:       filter.Devices{{Name: "port0"}},
-		Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		Dst4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		Src6s:         []xnetip.BiContiguous{},
-		Dst6s:         []xnetip.BiContiguous{},
-		SrcPortRanges: filter.PortRanges{{From: 0, To: 65535}},
-		DstPortRanges: filter.PortRanges{{From: 0, To: 65535}},
-		ProtoRanges: filter.ProtoRanges{
-			filter.NewProtoRange(uint8(layers.IPProtocolUDP), filter.AnySubtype()),
-		},
-		Fragment: filter.FragmentAny,
+		Kind:        aclshm.RuleKindL3,
+		Actions:     []aclshm.ACLAction{{Kind: action}},
+		Devices:     filter.Devices{{Name: "port0"}},
+		Src4s:       []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+		Dst4s:       []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+		Src6s:       []xnetip.BiContiguous{},
+		Dst6s:       []xnetip.BiContiguous{},
+		ProtoRanges: filter.ProtoRanges{{From: 17, To: 17}},
+		Fragment:    filter.FragmentAny,
 	}
 	handle, err := backend.NewModule(name, []aclshm.ACLRule{rule}, "", "")
 	require.NoError(t, err)

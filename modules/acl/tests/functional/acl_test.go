@@ -43,32 +43,21 @@ const (
 	aclMemSize = 8 * datasize.MB
 )
 
-// udpProto matches any UDP packet.
-var udpProto = filter.ProtoRanges{
-	filter.NewProtoRange(uint8(layers.IPProtocolUDP), filter.AnySubtype()),
+var (
+	udpProto   = []*aclpb.Transport{{Protocol: &aclpb.Transport_Udp{Udp: &aclpb.Udp{}}}}
+	tcpProto   = []*aclpb.Transport{{Protocol: &aclpb.Transport_Tcp{Tcp: &aclpb.Tcp{}}}}
+	tcpSYN     = []*aclpb.Transport{{Protocol: &aclpb.Transport_Tcp{Tcp: &aclpb.Tcp{Syn: new(true), Ack: new(false)}}}}
+	icmp4Proto = []*aclpb.Transport{{Protocol: &aclpb.Transport_Icmp{Icmp: &aclpb.Icmp{Types: &aclpb.IcmpTypes{Values: []uint32{layers.ICMPv4TypeEchoRequest}}}}}}
+	icmp6Proto = []*aclpb.Transport{{Protocol: &aclpb.Transport_Icmpv6{Icmpv6: &aclpb.Icmp{Types: &aclpb.IcmpTypes{Values: []uint32{layers.ICMPv6TypeEchoRequest}}}}}}
+	allPorts   = filter.PortRanges{{To: 65535}}
+	allProtos  = filter.ProtoRanges{{To: 255}}
+	greProto   = filter.ProtoRanges{{From: 47, To: 47}}
+)
+
+// ip4Rule selects IP numbers even on packets without a transport header.
+func ip4Rule(src, dst []xnetip.Contiguous[xnetip.Network4], protocols filter.ProtoRanges, action uint32) aclshm.ACLRule {
+	return aclshm.ACLRule{Kind: aclshm.RuleKindL3, Src4s: src, Dst4s: dst, Devices: filter.Devices{{Name: "port0"}}, ProtoRanges: protocols, Actions: []aclshm.ACLAction{{Kind: action}}}
 }
-
-// tcpProto matches any TCP packet.
-var tcpProto = filter.ProtoRanges{
-	filter.NewProtoRange(uint8(layers.IPProtocolTCP), filter.AnySubtype()),
-}
-
-// icmp4Proto matches ICMP echo request.
-var icmp4Proto = filter.ProtoRanges{
-	filter.NewProtoRange(uint8(layers.IPProtocolICMPv4), filter.ExactSubtype(layers.ICMPv4TypeEchoRequest)),
-}
-
-// icmp6Proto matches ICMPv6 echo request.
-var icmp6Proto = filter.ProtoRanges{
-	filter.NewProtoRange(uint8(layers.IPProtocolICMPv6), filter.ExactSubtype(layers.ICMPv6TypeEchoRequest)),
-}
-
-// allPorts is a port range covering every port number.
-var allPorts = filter.PortRanges{{From: 0, To: 65535}}
-
-// allProtos is the explicit whole encoded protocol domain: an empty
-// protocol set matches nothing.
-var allProtos = filter.ProtoRanges{{From: 0, To: 65535}}
 
 // setupACLHarness builds a dataplane harness with the ACL module loaded and
 // attaches a control-plane agent.
@@ -236,8 +225,8 @@ func requireModuleCounterBytes(
 }
 
 // allow4Rule builds an IPv4 ALLOW rule for the given source and destination host
-// addresses and protocol range.
-func allow4Rule(src4, dst4 []xnetip.Contiguous[xnetip.Network4], protos filter.ProtoRanges) aclshm.ACLRule {
+// addresses and transport alternatives.
+func allow4Rule(src4, dst4 []xnetip.Contiguous[xnetip.Network4], protos []*aclpb.Transport) aclshm.ACLRule {
 	return aclshm.ACLRule{
 		Kind:          aclshm.RuleKindL4,
 		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
@@ -248,22 +237,22 @@ func allow4Rule(src4, dst4 []xnetip.Contiguous[xnetip.Network4], protos filter.P
 		Dst6s:         []xnetip.BiContiguous{},
 		SrcPortRanges: allPorts,
 		DstPortRanges: allPorts,
-		ProtoRanges:   protos,
+		Transports:    protos,
 		Fragment:      filter.FragmentAny,
 	}
 }
 
 // deny4Rule builds an IPv4 DENY rule for the given source and destination host
-// addresses and protocol range.
-func deny4Rule(src4, dst4 []xnetip.Contiguous[xnetip.Network4], protos filter.ProtoRanges) aclshm.ACLRule {
+// addresses and transport alternatives.
+func deny4Rule(src4, dst4 []xnetip.Contiguous[xnetip.Network4], protos []*aclpb.Transport) aclshm.ACLRule {
 	r := allow4Rule(src4, dst4, protos)
 	r.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionDeny}}
 	return r
 }
 
 // allow6Rule builds an IPv6 ALLOW rule for the given source and destination
-// prefixes and protocol range.
-func allow6Rule(src6, dst6 []xnetip.BiContiguous, protos filter.ProtoRanges) aclshm.ACLRule {
+// prefixes and transport alternatives.
+func allow6Rule(src6, dst6 []xnetip.BiContiguous, protos []*aclpb.Transport) aclshm.ACLRule {
 	return aclshm.ACLRule{
 		Kind:          aclshm.RuleKindL4,
 		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
@@ -274,7 +263,7 @@ func allow6Rule(src6, dst6 []xnetip.BiContiguous, protos filter.ProtoRanges) acl
 		Dst6s:         dst6,
 		SrcPortRanges: allPorts,
 		DstPortRanges: allPorts,
-		ProtoRanges:   protos,
+		Transports:    protos,
 	}
 }
 
@@ -329,8 +318,7 @@ func Test_ACLService_UpdateConfig_ConcurrentCompiles(t *testing.T) {
 			// 0.0.0.0/0.0.0.0: the explicit zero address and zero mask match all.
 			Sources4:      []*commonpb.IPv4Network{{Addr: &commonpb.IPv4Address{}, Mask: &commonpb.IPv4Address{}}},
 			Destinations4: []*commonpb.IPv4Network{{Addr: &commonpb.IPv4Address{}, Mask: &commonpb.IPv4Address{}}},
-			// UDP (17) with any subtype: proto in the high byte.
-			ProtoRanges:   []*filterpb.ProtoRange{{From: 17 << 8, To: 17<<8 | 0xFF}},
+			Transports:    udpProto,
 			SrcPortRanges: []*filterpb.PortRange{{From: 0, To: 65535}},
 			DstPortRanges: []*filterpb.PortRange{{From: 0, To: 65535}},
 		}}
@@ -425,10 +413,7 @@ func Test_ACLService_UpdateConfig_ConcurrentCompiles(t *testing.T) {
 	}
 }
 
-// TestACL_TCP_SYNFlag verifies the proto subtype byte selects on TCP flags.
-//
-// A rule that targets TCP with exact subtype 0x02 (SYN only) matches a
-// SYN-only handshake packet and misses a RST-only packet.
+// TestACL_TCP_SYNFlag verifies a TCP condition requiring SYN and a clear ACK.
 func TestACL_TCP_SYNFlag(t *testing.T) {
 	rules := []aclshm.ACLRule{{
 		Kind:          aclshm.RuleKindL4,
@@ -440,9 +425,7 @@ func TestACL_TCP_SYNFlag(t *testing.T) {
 		Dst6s:         []xnetip.BiContiguous{},
 		SrcPortRanges: allPorts,
 		DstPortRanges: allPorts,
-		ProtoRanges: filter.ProtoRanges{
-			filter.NewProtoRange(uint8(layers.IPProtocolTCP), filter.ExactSubtype(0x02)),
-		},
+		Transports:    tcpSYN,
 	}}
 
 	eth := layers.Ethernet{
@@ -587,7 +570,7 @@ func TestACL_PortRange_UDP(t *testing.T) {
 		Dst6s:         []xnetip.BiContiguous{},
 		SrcPortRanges: allPorts,
 		DstPortRanges: filter.PortRanges{{From: 150, To: 450}},
-		ProtoRanges:   udpProto,
+		Transports:    udpProto,
 	}}
 
 	t.Run("in_range", func(t *testing.T) {
@@ -648,7 +631,7 @@ func TestACL_PortRange_BatchResultsAdvance(t *testing.T) {
 			Dst6s:         []xnetip.BiContiguous{},
 			SrcPortRanges: allPorts,
 			DstPortRanges: filter.PortRanges{{From: 150, To: 450}},
-			ProtoRanges:   udpProto,
+			Transports:    udpProto,
 		}}
 
 		missUDP := layers.UDP{SrcPort: 12345, DstPort: 600}
@@ -693,7 +676,7 @@ func TestACL_PortRange_BatchResultsAdvance(t *testing.T) {
 			Dst6s:         []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 			SrcPortRanges: allPorts,
 			DstPortRanges: filter.PortRanges{{From: 150, To: 450}},
-			ProtoRanges:   tcpProto,
+			Transports:    tcpProto,
 		}}
 
 		missTCP := layers.TCP{SrcPort: 12345, DstPort: 600, SYN: true}
@@ -830,10 +813,10 @@ func Test_ACL_PortPaths_GeneratedTrafficAndReplacement(t *testing.T) {
 					Kind:          aclshm.RuleKindL4,
 					Devices:       filter.Devices{{Name: "port0"}},
 					SrcPortRanges: allPorts,
-					ProtoRanges:   udpProto,
+					Transports:    udpProto,
 				}
 				if tc.tcp {
-					base.ProtoRanges = tcpProto
+					base.Transports = tcpProto
 				}
 				if tc.ipv6 {
 					base.Src6s = []xnetip.BiContiguous{filter.UnspecifiedIPv6}
@@ -910,7 +893,7 @@ func TestACL_TCP_IPv4(t *testing.T) {
 		Dst6s:         []xnetip.BiContiguous{},
 		SrcPortRanges: allPorts,
 		DstPortRanges: allPorts,
-		ProtoRanges:   tcpProto,
+		Transports:    tcpProto,
 	}}
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
@@ -995,7 +978,7 @@ func TestACL_IPv6_TCP(t *testing.T) {
 		Dst6s:         []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 		SrcPortRanges: allPorts,
 		DstPortRanges: allPorts,
-		ProtoRanges:   tcpProto,
+		Transports:    tcpProto,
 	}}
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
@@ -1087,13 +1070,13 @@ func Test_ACL_ICMPTypesPerProtocol(t *testing.T) {
 
 	any4 := []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}
 	any6 := []xnetip.BiContiguous{filter.UnspecifiedIPv6}
-	deny := deny4Rule(any4, any4, allProtos)
+	deny := ip4Rule(any4, any4, allProtos, aclshm.ActionDeny)
 	deny.Src6s, deny.Dst6s = any6, any6
-	unreachable := filter.ExactSubtype(layers.ICMPv4TypeDestinationUnreachable)
-	echoRequest := filter.ExactSubtype(layers.ICMPv6TypeEchoRequest)
+	unreachable := &aclpb.IcmpTypes{Values: []uint32{layers.ICMPv4TypeDestinationUnreachable}}
+	echoRequest := &aclpb.IcmpTypes{Values: []uint32{layers.ICMPv6TypeEchoRequest}}
 	for _, tc := range []struct {
 		Name         string
-		ICMP4, ICMP6 filter.Subtype
+		ICMP4, ICMP6 *aclpb.IcmpTypes
 		Output, Drop [][]byte
 	}{
 		{
@@ -1103,16 +1086,14 @@ func Test_ACL_ICMPTypesPerProtocol(t *testing.T) {
 			Output: [][]byte{unreachable4, echo6.Data()},
 			Drop:   [][]byte{timeExceeded6, reply6},
 		},
-		{"any ICMPv4 type", filter.AnySubtype(), echoRequest, [][]byte{echo4}, [][]byte{timeExceeded6}},
-		{"any ICMPv6 type", unreachable, filter.AnySubtype(), [][]byte{timeExceeded6}, [][]byte{echo4}},
+		{"any ICMPv4 type", nil, echoRequest, [][]byte{echo4}, [][]byte{timeExceeded6}},
+		{"any ICMPv6 type", unreachable, nil, [][]byte{timeExceeded6}, [][]byte{echo4}},
 	} {
 		t.Run(tc.Name, func(t *testing.T) {
 			allow := deny
 			allow.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionAllow}}
-			allow.ProtoRanges = filter.ProtoRanges{
-				filter.NewProtoRange(uint8(layers.IPProtocolICMPv4), tc.ICMP4),
-				filter.NewProtoRange(uint8(layers.IPProtocolICMPv6), tc.ICMP6),
-			}
+			allow.Kind, allow.ProtoRanges = aclshm.RuleKindL4, nil
+			allow.Transports = []*aclpb.Transport{{Protocol: &aclpb.Transport_Icmp{Icmp: &aclpb.Icmp{Types: tc.ICMP4}}}, {Protocol: &aclpb.Transport_Icmpv6{Icmpv6: &aclpb.Icmp{Types: tc.ICMP6}}}}
 			harness, agent, backend := setupACLHarness(t, []string{"port0"})
 			applyACLRules(t, backend, "test", []aclshm.ACLRule{allow, deny})
 			wireACLPipeline(t, harness, agent, "port0", "test")
@@ -1130,16 +1111,14 @@ func Test_ACL_ICMPTypesPerProtocol(t *testing.T) {
 func Test_ACL_ICMPTypeChecksRequireMatchingIPFamily(t *testing.T) {
 	any4 := []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}
 	any6 := []xnetip.BiContiguous{filter.UnspecifiedIPv6}
-	allow := allow4Rule(any4, any4, allProtos)
+	allow := ip4Rule(any4, any4, allProtos, aclshm.ActionAllow)
 	allow.Src6s, allow.Dst6s = any6, any6
 	deny := allow
 	deny.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionDeny}}
 	// Either type lookup would select the deny rule for both test types.
-	typeRange := filter.RangeSubtype(layers.ICMPv4TypeEchoRequest, layers.ICMPv6TypeEchoRequest)
-	deny.ProtoRanges = filter.ProtoRanges{
-		filter.NewProtoRange(uint8(layers.IPProtocolICMPv4), typeRange),
-		filter.NewProtoRange(uint8(layers.IPProtocolICMPv6), typeRange),
-	}
+	types := &aclpb.Icmp{Types: &aclpb.IcmpTypes{Values: []uint32{layers.ICMPv4TypeEchoRequest, layers.ICMPv6TypeEchoRequest}}}
+	deny.Kind, deny.ProtoRanges = aclshm.RuleKindL4, nil
+	deny.Transports = []*aclpb.Transport{{Protocol: &aclpb.Transport_Icmp{Icmp: types}}, {Protocol: &aclpb.Transport_Icmpv6{Icmpv6: types}}}
 
 	ipv4 := []framework.IPv4Option{framework.IPSrc("192.0.2.1"), framework.IPDst("198.51.100.1")}
 	ipv6 := []framework.IPv6Option{framework.IPv6Src("2001:db8::1"), framework.IPv6Dst("2001:db8::2")}
@@ -1364,7 +1343,7 @@ func TestACL_Counters(t *testing.T) {
 			Dst6s:         []xnetip.BiContiguous{},
 			SrcPortRanges: allPorts,
 			DstPortRanges: allPorts,
-			ProtoRanges:   udpProto,
+			Transports:    udpProto,
 		}}
 
 		eth := layers.Ethernet{
@@ -1413,7 +1392,7 @@ func TestACL_Counters(t *testing.T) {
 				Dst6s:         []xnetip.BiContiguous{},
 				SrcPortRanges: allPorts,
 				DstPortRanges: allPorts,
-				ProtoRanges:   udpProto,
+				Transports:    udpProto,
 			},
 			{
 				Kind:          aclshm.RuleKindL4,
@@ -1426,7 +1405,7 @@ func TestACL_Counters(t *testing.T) {
 				Dst6s:         []xnetip.BiContiguous{},
 				SrcPortRanges: allPorts,
 				DstPortRanges: allPorts,
-				ProtoRanges:   udpProto,
+				Transports:    udpProto,
 			},
 		}
 
@@ -1494,8 +1473,7 @@ func TestACL_Counters(t *testing.T) {
 			// 0.0.0.0/0.0.0.0: the explicit zero address and zero mask match all.
 			Sources4:      []*commonpb.IPv4Network{{Addr: &commonpb.IPv4Address{}, Mask: &commonpb.IPv4Address{}}},
 			Destinations4: []*commonpb.IPv4Network{{Addr: &commonpb.IPv4Address{}, Mask: &commonpb.IPv4Address{}}},
-			// UDP (17) with any subtype: proto in the high byte.
-			ProtoRanges:   []*filterpb.ProtoRange{{From: 17 << 8, To: 17<<8 | 0xFF}},
+			Transports:    udpProto,
 			SrcPortRanges: []*filterpb.PortRange{{From: 0, To: 65535}},
 			DstPortRanges: []*filterpb.PortRange{{From: 0, To: 65535}},
 		}}
@@ -1653,7 +1631,7 @@ func TestACL_Counters(t *testing.T) {
 			Dst6s:         []xnetip.BiContiguous{},
 			SrcPortRanges: allPorts,
 			DstPortRanges: allPorts,
-			ProtoRanges:   udpProto,
+			Transports:    udpProto,
 		}}
 
 		eth := layers.Ethernet{
@@ -1703,7 +1681,7 @@ func TestACL_Counters(t *testing.T) {
 			Dst6s:         []xnetip.BiContiguous{},
 			SrcPortRanges: allPorts,
 			DstPortRanges: allPorts,
-			ProtoRanges:   udpProto,
+			Transports:    udpProto,
 		}}
 
 		eth := layers.Ethernet{
@@ -1836,7 +1814,7 @@ func TestACL_Log_AllowPasses(t *testing.T) {
 		Dst6s:         []xnetip.BiContiguous{},
 		SrcPortRanges: allPorts,
 		DstPortRanges: allPorts,
-		ProtoRanges:   udpProto,
+		Transports:    udpProto,
 	}}
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
@@ -1886,7 +1864,7 @@ func TestACL_NoTerminatingAction_Drop(t *testing.T) {
 		Dst6s:         []xnetip.BiContiguous{},
 		SrcPortRanges: allPorts,
 		DstPortRanges: allPorts,
-		ProtoRanges:   udpProto,
+		Transports:    udpProto,
 	}}
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
@@ -1945,7 +1923,7 @@ func TestACL_IPv4Fragment_FirstFragment(t *testing.T) {
 		Dst6s:         []xnetip.BiContiguous{},
 		SrcPortRanges: allPorts,
 		DstPortRanges: filter.PortRanges{{From: 80, To: 80}},
-		ProtoRanges:   udpProto,
+		Transports:    udpProto,
 	}}
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
@@ -1999,7 +1977,7 @@ func TestACL_IPv4Fragment_LaterFragment_PortRule(t *testing.T) {
 		Dst6s:         []xnetip.BiContiguous{},
 		SrcPortRanges: allPorts,
 		DstPortRanges: filter.PortRanges{{From: 80, To: 80}},
-		ProtoRanges:   udpProto,
+		Transports:    udpProto,
 	}}
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
@@ -2039,10 +2017,10 @@ func TestACL_IPv4Fragment_LaterFragment_NoPortRule(t *testing.T) {
 	pkt := serializeFragPacket(t, &eth, &ip4, payload)
 
 	rules := []aclshm.ACLRule{
-		allow4Rule(
+		ip4Rule(
 			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-			udpProto,
+			filter.ProtoRanges{{From: 17, To: 17}}, aclshm.ActionAllow,
 		),
 	}
 
@@ -2104,7 +2082,7 @@ func TestACL_IPv6Fragment_FirstFragment(t *testing.T) {
 		Dst6s:         []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 		SrcPortRanges: allPorts,
 		DstPortRanges: filter.PortRanges{{From: 443, To: 443}},
-		ProtoRanges:   tcpProto,
+		Transports:    tcpProto,
 	}}
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
@@ -2161,7 +2139,7 @@ func TestACL_IPv6Fragment_LaterFragment(t *testing.T) {
 		Dst6s:         []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 		SrcPortRanges: allPorts,
 		DstPortRanges: filter.PortRanges{{From: 443, To: 443}},
-		ProtoRanges:   tcpProto,
+		Transports:    tcpProto,
 	}}
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
@@ -2212,19 +2190,8 @@ func rawIPv4Frame(
 // fragment matches the rule without any transport header being read, and an
 // unfragmented DF-only packet with the same addresses matches as before.
 func TestACL_Fragment_ProtoRuleDeclaredProtocol(t *testing.T) {
-	rules := []aclshm.ACLRule{{
-		Kind:          aclshm.RuleKindL4,
-		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
-		Devices:       filter.Devices{{Name: "port0"}},
-		Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		Dst4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		Src6s:         []xnetip.BiContiguous{},
-		Dst6s:         []xnetip.BiContiguous{},
-		SrcPortRanges: allPorts,
-		DstPortRanges: allPorts,
-		ProtoRanges:   tcpProto,
-	}}
-
+	any4 := []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}
+	rules := []aclshm.ACLRule{ip4Rule(any4, any4, filter.ProtoRanges{{From: 6, To: 6}}, aclshm.ActionAllow)}
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
 	wireACLPipeline(t, h, agent, "port0", "test")
@@ -2255,21 +2222,17 @@ func TestACL_Fragment_ProtoRuleDeclaredProtocol(t *testing.T) {
 // the fragmentation condition keeps its offset-based meaning, and the
 // protocol condition keeps its declared-protocol meaning.
 func TestACL_Fragment_TCPFragRuleDeny(t *testing.T) {
-	allProtos := filter.ProtoRanges{{From: 0, To: 65535}}
-	deny := allow4Rule(
+	deny := ip4Rule(
 		[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		tcpProto,
+		filter.ProtoRanges{{From: 6, To: 6}}, aclshm.ActionDeny,
 	)
-	deny.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionDeny}}
 	deny.Fragment = filter.FragmentFrag
 	rules := []aclshm.ACLRule{
 		deny,
-		allow4Rule(
+		ip4Rule(
 			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-			allProtos,
-		),
+			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}, allProtos, aclshm.ActionAllow),
 	}
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
@@ -2312,21 +2275,15 @@ func TestACL_Fragment_TCPFragRuleDeny(t *testing.T) {
 // protocol of a non-initial fragment never collapses into the protocol-0
 // class, while a real protocol-0 packet still matches the rule.
 func TestACL_Fragment_ProtoZeroRuleSkipsFragments(t *testing.T) {
-	protoZero := filter.ProtoRanges{{From: 0, To: 255}}
-	allProtos := filter.ProtoRanges{{From: 0, To: 65535}}
-	zeroDeny := allow4Rule(
+	protoZero := filter.ProtoRanges{{From: 0, To: 0}}
+	zeroDeny := ip4Rule(
 		[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		protoZero,
-	)
-	zeroDeny.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionDeny}}
+		[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}, protoZero, aclshm.ActionDeny)
 	rules := []aclshm.ACLRule{
 		zeroDeny,
-		allow4Rule(
+		ip4Rule(
 			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-			allProtos,
-		),
+			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}, allProtos, aclshm.ActionAllow),
 	}
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
@@ -2575,43 +2532,17 @@ func Test_ACL_MultiBatchBurst(t *testing.T) {
 	requireModuleCounterPackets(t, h, path, "acl_no_match", uint64(counts[kindNoMatch]))
 }
 
-// synOrGreProto holds two alternatives of one rule: TCP restricted to
-// its SYN flag alone - a transport byte the tcp path discriminates -
-// and GRE left whole, a protocol without a transport byte whose
-// packets resolve through the plain path.
-var synOrGreProto = filter.ProtoRanges{
-	filter.NewProtoRange(uint8(layers.IPProtocolTCP), filter.ExactSubtype(0x02)),
-	filter.NewProtoRange(uint8(layers.IPProtocolGRE), filter.AnySubtype()),
-}
-
-// greProto matches GRE alone, whole byte: the plain path owns the
-// rule outright.
-var greProto = filter.ProtoRanges{
-	filter.NewProtoRange(uint8(layers.IPProtocolGRE), filter.AnySubtype()),
-}
-
 // grePayload carries a minimal GRE header - zero flags and version,
 // the IPv4 ethertype - over eight bytes of payload.
 var grePayload = append([]byte{0x00, 0x00, 0x08, 0x00}, make([]byte, 8)...)
 
-// Test_ACL_MixedProtocolAlternatives verifies that the plain path
-// keeps the whole byte alternatives of a rule whose other alternative
-// restricts a transport subtype: a mixed TCP SYN / GRE deny rule
-// denies the TCP SYN packets through the tcp path and the GRE packets
-// through the plain path, while the unmatched TCP and UDP traffic
-// keeps the fallback allow.
-//
-// The transport byte restriction must keep the rule out of the plain
-// path for its own protocols alone: the packets without the byte -
-// GRE here - resolve there, and a rule-wide plain exclusion forwards
-// them past the deny. A TCP fragment resolves through the plain path
-// too, and the SYN alternative must leave it to the fallback.
+// Test_ACL_MixedProtocolAlternatives verifies the union of an L4 SYN rule and an L3 GRE rule.
 func Test_ACL_MixedProtocolAlternatives(t *testing.T) {
-	allProtos := filter.ProtoRanges{{From: 0, To: 65535}}
 	unspec4 := []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}
 	rules := []aclshm.ACLRule{
-		deny4Rule(unspec4, unspec4, synOrGreProto),
-		allow4Rule(unspec4, unspec4, allProtos),
+		deny4Rule(unspec4, unspec4, tcpSYN),
+		ip4Rule(unspec4, unspec4, greProto, aclshm.ActionDeny),
+		ip4Rule(unspec4, unspec4, allProtos, aclshm.ActionAllow),
 	}
 
 	eth := layers.Ethernet{
@@ -2695,14 +2626,12 @@ func Test_ACL_MixedProtocolAlternatives(t *testing.T) {
 
 		result, err := h.SegmentedRound(0, 0, [][]byte{gre})
 		require.NoError(t, err)
-		assert.Empty(t, result.Output, "the whole byte GRE alternative must deny the GRE packet")
+		assert.Empty(t, result.Output, "the L3 GRE alternative must deny the GRE packet")
 		require.Len(t, result.Drop, 1)
 	})
 
 	t.Run("tcp_fragment_allowed", func(t *testing.T) {
-		// A non-initial TCP fragment resolves through the plain path
-		// without a flags byte: the SYN alternative never matches it,
-		// and the plain ranges of the rule leave the protocol out.
+		// Neither the TCP header condition nor the GRE protocol number matches.
 		frag := rawIPv4Frame(true, true, 1, layers.IPProtocolTCP, make([]byte, 8))
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
@@ -2716,15 +2645,12 @@ func Test_ACL_MixedProtocolAlternatives(t *testing.T) {
 	})
 }
 
-// Test_ACL_GreOnlyDeny verifies that a GRE-only deny rule keeps
-// denying GRE through the plain path, the whole byte rule that it
-// is - the control shape of the mixed rule above.
+// Test_ACL_GreOnlyDeny verifies GRE matching on the L3 path.
 func Test_ACL_GreOnlyDeny(t *testing.T) {
-	allProtos := filter.ProtoRanges{{From: 0, To: 65535}}
 	unspec4 := []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}
 	rules := []aclshm.ACLRule{
-		deny4Rule(unspec4, unspec4, greProto),
-		allow4Rule(unspec4, unspec4, allProtos),
+		ip4Rule(unspec4, unspec4, greProto, aclshm.ActionDeny),
+		ip4Rule(unspec4, unspec4, allProtos, aclshm.ActionAllow),
 	}
 
 	gre := rawIPv4Frame(false, false, 0, layers.IPProtocolGRE, grePayload)
@@ -2735,20 +2661,16 @@ func Test_ACL_GreOnlyDeny(t *testing.T) {
 
 	result, err := h.SegmentedRound(0, 0, [][]byte{gre})
 	require.NoError(t, err)
-	assert.Empty(t, result.Output, "a whole byte GRE rule must deny the GRE packet")
+	assert.Empty(t, result.Output, "a L3 GRE rule must deny the GRE packet")
 	require.Len(t, result.Drop, 1)
 }
 
-// Test_ACL_NoProtoRanges_MatchesNothing verifies that a rule with no
-// authored protocol ranges matches no packet - an empty condition set
-// matches nothing, and the wildcard is the explicit whole encoded
-// range - so the rule behind it decides alone.
+// Test_ACL_NoProtoRanges_MatchesNothing verifies an empty L3 set falls through.
 func Test_ACL_NoProtoRanges_MatchesNothing(t *testing.T) {
-	allProtos := filter.ProtoRanges{{From: 0, To: 65535}}
 	unspec4 := []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}
 	rules := []aclshm.ACLRule{
-		deny4Rule(unspec4, unspec4, filter.ProtoRanges{}),
-		allow4Rule(unspec4, unspec4, allProtos),
+		ip4Rule(unspec4, unspec4, filter.ProtoRanges{}, aclshm.ActionDeny),
+		ip4Rule(unspec4, unspec4, allProtos, aclshm.ActionAllow),
 	}
 
 	eth := layers.Ethernet{

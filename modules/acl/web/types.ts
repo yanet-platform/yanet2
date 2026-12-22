@@ -1,4 +1,4 @@
-import { type Rule, type ActionKind, RuleKind, type Fragment } from '@yanet/core/api/acl';
+import { type Rule, type Transport, type ActionKind, RuleKind, type Fragment } from '@yanet/core/api/acl';
 
 export type { Rule, ActionKind, RuleKind, Fragment };
 
@@ -16,6 +16,10 @@ export interface RuleItem {
     searchText: string;
 }
 
+export type TransportDraft =
+    | Extract<Transport, { tcp: unknown } | { udp: unknown }>
+    | { protocol: 'icmp' | 'icmpv6'; types: string };
+
 /** Mutable draft state for the rule drawer form. */
 export interface RuleDraft {
     /** The declared kind of the edited rule, carried through the edit. */
@@ -27,19 +31,21 @@ export interface RuleDraft {
     srcPortRaw: string;
     dstPortRaw: string;
     protoRaw: string;
+    transports: TransportDraft[];
     deviceNames: string[];
     counter: string;
     actions: ActionKind[];
 }
 
 export const emptyDraft = (): RuleDraft => ({
-    kind: RuleKind.RULE_KIND_L4,
+    kind: RuleKind.RULE_KIND_L3,
     fragment: undefined,
     sourceCidrs: ['0.0.0.0/0', '::/0'],
     dstCidrs: ['0.0.0.0/0', '::/0'],
     srcPortRaw: '0-65535',
     dstPortRaw: '0-65535',
-    protoRaw: '0-65535',
+    protoRaw: '0-255',
+    transports: [],
     deviceNames: [],
     counter: '',
     actions: [],

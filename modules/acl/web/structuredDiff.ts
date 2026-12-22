@@ -18,6 +18,7 @@ type RuleField =
     | 'src_port_ranges'
     | 'dst_port_ranges'
     | 'proto_ranges'
+    | 'transports'
     | 'devices';
 
 /** Human-readable labels for display in the diff UI. */
@@ -31,6 +32,7 @@ export const RULE_FIELD_LABELS: Record<RuleField, string> = {
     src_port_ranges: 'Src ports',
     dst_port_ranges: 'Dst ports',
     proto_ranges: 'Protocols',
+    transports: 'Transports',
     devices: 'Devices',
 };
 
@@ -44,6 +46,7 @@ const RULE_FIELDS: RuleField[] = [
     'src_port_ranges',
     'dst_port_ranges',
     'proto_ranges',
+    'transports',
     'devices',
 ];
 
@@ -66,6 +69,8 @@ const fieldValues = (rule: Rule, field: RuleField): string[] => {
             return (rule.src_port_ranges ?? []).map(fmtRange);
         case 'dst_port_ranges':
             return (rule.dst_port_ranges ?? []).map(fmtRange);
+        case 'transports':
+            return (rule.transports ?? []).map(t => JSON.stringify(t));
         case 'proto_ranges':
             return (rule.proto_ranges ?? []).map(fmtRange);
         case 'devices':

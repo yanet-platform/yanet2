@@ -34,27 +34,11 @@ interface DecodedProto {
     title: string;
 }
 
-/** Decode an encoded proto range string "A-B" to a display label + tone. */
 const decodeProtoRange = (rangeStr: string): DecodedProto => {
-    const m = /^(\d+)\s*-\s*(\d+)$/.exec(rangeStr.trim());
-    if (!m) return { label: rangeStr, tone: 'dim', title: rangeStr };
-    const from = parseInt(m[1], 10);
-    const to = parseInt(m[2], 10);
-    const pFrom = from >> 8;
-    const pTo = to >> 8;
-    const sFrom = from & 0xff;
-    const sTo = to & 0xff;
-
-    if (pFrom === pTo) {
-        const name = IP_PROTOS[pFrom] ?? `proto ${pFrom}`;
-        const tone = getProtocolTone(pFrom);
-        if (sFrom === 0 && sTo === 255) {
-            return { label: name, tone, title: rangeStr };
-        }
-        const sub = sFrom === sTo ? String(sFrom) : `${sFrom}-${sTo}`;
-        return { label: `${name}/${sub}`, tone, title: rangeStr };
-    }
-    return { label: `${from}-${to}`, tone: 'dim', title: rangeStr };
+    const value = collapseRange(rangeStr);
+    const number = Number(value);
+    if (!Number.isInteger(number)) return { label: value, tone: 'dim', title: rangeStr };
+    return { label: IP_PROTOS[number] ?? value, tone: getProtocolTone(number), title: rangeStr };
 };
 
 /** Collapse "N-N" to "N". Returns empty string for empty input. */

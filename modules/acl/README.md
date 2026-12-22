@@ -45,57 +45,60 @@ three kinds. A condition outside the declared layers rejects the update.
 | Kind | Conditions |
 | --- | --- |
 | `RULE_KIND_L2` | Device, including IP and non-IP packets |
-| `RULE_KIND_L3` | L2 plus a complete IPv4 or IPv6 source and destination pair |
-| `RULE_KIND_L4` | L3 plus protocol alternatives, their header conditions and the fragment selector |
+| `RULE_KIND_L3` | Device, IP address pair, IP protocol numbers and optional fragment offset |
+| `RULE_KIND_L4` | Device, IP address pair and typed transport headers with ports for TCP and UDP |
 
-An empty set matches nothing. Only an empty device list matches every
-device. Use `0.0.0.0/0` or `::/0` for every
-address in one family, and ports `0–65535` for all ports. Families are
-independent. An IPv4 source and an IPv6 destination alone match nothing.
+An empty device list selects every device. For each IP family, specify both
+sources and destinations. Use `0.0.0.0/0` or `::/0` for an unrestricted side.
 
-This example accepts TCP traffic to port 443 from one IPv4 subnet.
+### L3 protocol and fragment matching
+
+`proto_ranges` contains inclusive IP protocol numbers from 0 through 255.
+Use `[{from: 0, to: 255}]` for all IP protocols. An empty set matches nothing.
+Omit `fragment` or use kind 0 for any offset. Kind 1 selects unfragmented
+packets and first fragments. Kind 2 selects non-initial fragments.
+
+This rule allows non-initial IPv4 fragments carrying protocol number 6.
+It needs no TCP header.
+
+```yaml
+rules:
+  - kind: RULE_KIND_L3
+    sources4: [0.0.0.0/0]
+    destinations4: [0.0.0.0/0]
+    proto_ranges: [{from: 6, to: 6}]
+    fragment: {kind: 2}
+    actions: [{kind: ACTION_KIND_PASS}]
+```
+
+### L4 transport conditions
+
+Each entry in `transports` selects one header. The compiler derives the IP
+protocol from that header. Alternatives are combined with OR. An empty list
+matches nothing. A matching packet must carry the header at offset zero,
+even when both port sets cover every port.
 
 ```yaml
 rules:
   - kind: RULE_KIND_L4
-    actions: [{kind: ACTION_KIND_PASS}]
     sources4: [10.0.0.0/8]
     destinations4: [0.0.0.0/0]
-    proto_ranges: [{from: 1536, to: 1791}]
+    transports:
+      - tcp: {syn: true, ack: false}
+      - udp: {}
+      - icmp: {types: {values: [8]}}
     src_port_ranges: [{from: 0, to: 65535}]
     dst_port_ranges: [{from: 443, to: 443}]
+    actions: [{kind: ACTION_KIND_PASS}]
 ```
 
-Before upgrading, declare the kind of every ACL rule and replace intended
-wildcards with explicit ranges. Select a device such as `kni0.802` to match
-traffic on that interface.
+TCP and UDP share the two port sets. An empty side excludes both.
+TCP flags set to `true` must be set, flags set to `false` must be clear,
+and omitted flags are unrestricted. ICMP and ICMPv6 ignore ports.
+Use `icmp: {}` or `icmpv6: {}` for all types. An explicit empty
+`types.values` list matches none.
 
-### Transport conditions
-
-Binary gRPC clients can set `transports` on L4 rules in `ACLService.UpdateConfig`.
-Leave `proto_ranges` empty when using `transports`. If both lists are empty,
-an L4 rule matches nothing. L3 rules have no protocol filter.
-
-A packet must satisfy one protocol alternative. TCP and UDP require both
-port sets. Empty ports exclude those alternatives without excluding GRE,
-IPIP or ICMP. To restrict a port, select the intended protocol explicitly.
-A full protocol range also includes protocols without ports.
-
-A rule selecting non-initial fragments explicitly checks the IP protocol
-but ignores unavailable ports, TCP flags and ICMP types. An omitted ICMP
-type filter accepts all types. An explicitly empty type list accepts none.
-
-| Entries in `transports` | What they match |
-| --- | --- |
-| `udp {}` | Packets with a UDP header |
-| `ip_protocol: 17` | UDP packets, including later fragments |
-| `tcp { ack: true }`, `tcp { rst: true }` | TCP established (ACK or RST is set) |
-| `any {}` as the only entry | Any IP protocol allowed by the other rule filters |
-
-ICMP type filters match only ICMPv4 in IPv4 and ICMPv6 in IPv6. To deny
-either protocol in the other IP family, match its protocol number without
-a type filter.
-
-`ShowConfig` returns equivalent `proto_ranges` so existing clients can edit and
-save the rule. Use `proto_ranges` in HTTP JSON requests and in files imported
-by the CLI or web editor.
+When migrating a packed protocol range, use L3 for a protocol number alone
+and L4 for TCP flags, ports or ICMP types. Split alternatives across
+adjacent rules if they need different layers. `ShowConfig` preserves
+typed conditions for editing and resubmission.

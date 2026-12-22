@@ -37,9 +37,8 @@ const (
 	fwstateMapV6 = "fwstate_map_v6"
 )
 
-// The domains of the line attributes: one byte for the protocol number,
-// the TCP flags and the ICMP type, and the authored 16-bit encoding for
-// the plain path's protocol, the IP protocol number in its high byte.
+// The plain classifier expands each IP protocol number across all 256 low bytes.
+// The other line attributes each span one byte.
 const (
 	lineDomain  = 0x100
 	plainDomain = 0x10000
@@ -179,7 +178,7 @@ func checkRequest(rules []ACLRule, fw4MapName, fw6MapName string) error {
 		if err := rule.ValidateKind(); err != nil {
 			return fmt.Errorf("%w: rules[%d]: %w", ErrInvalidRule, idx, err)
 		}
-		if err := aclpb.ValidateTransports(rule.Transports, len(rule.ProtoRanges)); err != nil {
+		if err := aclpb.ValidateTransports(rule.Transports); err != nil {
 			return fmt.Errorf("%w: rules[%d]: %w", ErrInvalidRule, idx, err)
 		}
 		if err := cpconfig.CheckCounterName(rule.Counter); err != nil {
@@ -397,62 +396,31 @@ func newRuleset(rules []ACLRule, devices [][]uint32) *ruleset {
 	return set
 }
 
-// SetTransport populates the classifier inputs and selects the matching paths.
-func (m *rule) SetTransport(source *ACLRule) PathFlags {
-	if source.Kind == RuleKindL3 {
-		m.IPProto = []classify.LineRange{{From: 0, To: 255}}
-		m.PlainIPProto = []classify.LineRange{{From: 0, To: 65535}}
-		return PathFlags{Plain: true}
-	}
-	if len(source.Transports) != 0 {
-		packed := *source
-		for _, span := range LegacyProtoRanges(source.Transports) {
-			packed.ProtoRanges = append(packed.ProtoRanges, filter.ProtoRange{From: uint16(span.From), To: uint16(span.To)})
-		}
-		source = &packed
-	}
-	split, flags := splitLegacyTransport(source.ProtoRanges, source.SrcPortRanges, source.DstPortRanges, source.Fragment)
-	m.IPProto = lineRanges(split.IpProto)
-	m.TCPFlags = lineRanges(split.TCPFlags)
-	m.PlainIPProto = encodedRanges(split.Plain)
-	if source.Fragment == filter.FragmentFrag {
-		// The transport byte is not defined for a non-initial
-		// fragment, so the byte conditions of the rule are ignored:
-		// the plain spans are the whole byte spans of the authored
-		// protocols alone. The protocols stay as authored - the
-		// protocol of a fragment is defined - and an empty set
-		// matches nothing.
-		m.PlainIPProto = wholeByteSpans(m.IPProto)
-	}
-	if flags.ICMP {
+// L3 uses the plain classifier even for TCP and UDP. L4 always goes
+// through the header-specific paths, including when both ports are wildcards.
+func (m *rule) SetTransport(source *ACLRule) pathFlags {
+	switch source.Kind {
+	case RuleKindL3:
 		for _, span := range source.ProtoRanges {
-			if types, ok := subspan(span, ipProtoICMPv4); ok {
-				m.ICMPv4Types = append(m.ICMPv4Types, classify.LineRange(types))
-			}
-			if types, ok := subspan(span, ipProtoICMPv6); ok {
-				m.ICMPv6Types = append(m.ICMPv6Types, classify.LineRange(types))
-			}
+			m.IPProto = append(m.IPProto, classify.LineRange{From: uint32(span.From), To: uint32(span.To)})
 		}
+		m.PlainIPProto = wholeByteSpans(m.IPProto)
+		return pathFlags{Plain: len(m.IPProto) != 0}
+	case RuleKindL4:
+		set := collectTransports(source.Transports)
+		m.IPProto = set.Protocols
+		m.TCPFlags = set.TCPFlags
+		m.ICMPv4Types = set.ICMPv4Types
+		m.ICMPv6Types = set.ICMPv6Types
+		ports := len(m.SrcPorts) != 0 && len(m.DstPorts) != 0
+		return pathFlags{
+			TCP:  ports && len(m.TCPFlags) != 0,
+			UDP:  ports && set.UDP,
+			ICMP: len(m.ICMPv4Types)+len(m.ICMPv6Types) != 0,
+		}
+	default:
+		return pathFlags{}
 	}
-	return flags
-}
-
-func lineRanges(ranges []LineRange) []classify.LineRange {
-	out := make([]classify.LineRange, len(ranges))
-	for idx, span := range ranges {
-		out[idx] = classify.LineRange(span)
-	}
-	return out
-}
-
-// encodedRanges returns protocol ranges in their authored 16-bit encoding
-// as line intervals.
-func encodedRanges(ranges filter.ProtoRanges) []classify.LineRange {
-	out := make([]classify.LineRange, len(ranges))
-	for idx, span := range ranges {
-		out[idx] = classify.LineRange{From: uint32(span.From), To: uint32(span.To)}
-	}
-	return out
 }
 
 // wholeByteSpans returns the whole transport byte spans of the

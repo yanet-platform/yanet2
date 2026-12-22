@@ -119,9 +119,7 @@ const YamlIO: React.FC<YamlIOProps> = ({ configName, rules, onImport, disabled }
                 '    dst_port_ranges:\n' +
                 '      - from: 80\n' +
                 '        to: 80\n' +
-                '    proto_ranges:\n' +
-                '      - from: 1536\n' +
-                '        to: 1791\n' +
+                '    transports: [{tcp: {}}]\n' +
                 '    actions:\n' +
                 '      - kind: ACTION_KIND_PASS'
             }
