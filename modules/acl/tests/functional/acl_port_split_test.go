@@ -7,10 +7,10 @@ import (
 	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/require"
 	"github.com/yanet-platform/xnetip"
-	"github.com/yanet-platform/yanet2/common/go/xerror"
-	"github.com/yanet-platform/yanet2/common/go/xpacket"
 
 	"github.com/yanet-platform/yanet2/common/go/filter"
+	"github.com/yanet-platform/yanet2/common/go/xerror"
+	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 )
 
@@ -43,7 +43,7 @@ func TestACL_VacuousPortsFirstMatchWins(t *testing.T) {
 			Dst6s:         []xnetip.BiContiguous{},
 			SrcPortRanges: allPorts,
 			DstPortRanges: ports,
-			ProtoRanges:   tcpProto,
+			Transports:    tcpProto,
 		}
 	}
 
@@ -127,7 +127,7 @@ func TestACL_VacuousPortsFirstMatchWinsUDP(t *testing.T) {
 			Dst6s:         []xnetip.BiContiguous{},
 			SrcPortRanges: allPorts,
 			DstPortRanges: ports,
-			ProtoRanges:   udpProto,
+			Transports:    udpProto,
 		}
 	}
 

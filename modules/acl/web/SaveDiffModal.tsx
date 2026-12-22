@@ -45,6 +45,7 @@ export const rulesToYamlObjects = (rules: Rule[]): Array<Record<string, unknown>
         if (destinations6.length > 0) entry['destinations6'] = destinations6;
         if (src_port_ranges.length > 0) entry['src_port_ranges'] = src_port_ranges;
         if (dst_port_ranges.length > 0) entry['dst_port_ranges'] = dst_port_ranges;
+        if (r.transports?.length) entry['transports'] = r.transports;
         if (proto_ranges.length > 0) entry['proto_ranges'] = proto_ranges;
         if (devices.length > 0) entry['devices'] = devices;
         if (r.counter) entry['counter'] = r.counter;

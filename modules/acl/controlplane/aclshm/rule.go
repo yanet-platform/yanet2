@@ -43,10 +43,10 @@ type ACLRule struct {
 	Src6s []xnetip.BiContiguous
 	// Dst6s is the bi-contiguous IPv6 destination match set.
 	Dst6s []xnetip.BiContiguous
-	// Transports holds typed alternatives. Rules from legacy callers use ProtoRanges.
+	// Transports holds the typed L4 alternatives.
 	Transports []*aclpb.Transport
 	Kind       RuleKind
-	// ProtoRanges is the protocol and subtype range match set.
+	// ProtoRanges is the L3 set of IP protocol numbers (0..255).
 	ProtoRanges filter.ProtoRanges
 	// SrcPortRanges is the source port range match set.
 	SrcPortRanges filter.PortRanges

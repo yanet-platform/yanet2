@@ -34,6 +34,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest/helperproto"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
+	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
@@ -520,24 +521,29 @@ func deny(name string) aclshm.ACLRule {
 var (
 	anySource4 = []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}
 	anySource6 = []xnetip.BiContiguous{filter.UnspecifiedIPv6}
-	anyProtos  = filter.ProtoRanges{{From: 0, To: 0xffff}}
+	anyProtos  = filter.ProtoRanges{{From: 0, To: 255}}
 	anyPorts   = filter.PortRanges{{From: 0, To: 65535}}
 )
 
-// anyTransport leaves the protocols and the ports of a rule
-// unconstrained through their explicit whole domains.
+// anyTransport matches all IP protocols unless a number was selected.
 func anyTransport(item *aclshm.ACLRule) {
-	item.Kind = aclshm.RuleKindL4
+	item.Kind = aclshm.RuleKindL3
 	if len(item.ProtoRanges) == 0 {
 		item.ProtoRanges = anyProtos
 	}
-	if len(item.SrcPortRanges) == 0 {
-		item.SrcPortRanges = anyPorts
-	}
-	if len(item.DstPortRanges) == 0 {
-		item.DstPortRanges = anyPorts
-	}
 }
+
+// requireHeader narrows a rule to the given transport header.
+func requireHeader(item *aclshm.ACLRule, header *aclpb.Transport) {
+	item.Kind = aclshm.RuleKindL4
+	item.ProtoRanges = nil
+	item.Transports = []*aclpb.Transport{header}
+	item.SrcPortRanges, item.DstPortRanges = anyPorts, anyPorts
+}
+
+var tcpCondition = &aclpb.Transport{Protocol: &aclpb.Transport_Tcp{Tcp: &aclpb.Tcp{}}}
+var udpHeader = &aclpb.Transport{Protocol: &aclpb.Transport_Udp{Udp: &aclpb.Udp{}}}
+var synHeader = &aclpb.Transport{Protocol: &aclpb.Transport_Tcp{Tcp: &aclpb.Tcp{Syn: new(true), Ack: new(false)}}}
 
 // src4Rule returns an allow rule of the IPv4 family matching one source
 // network and any destination.
@@ -621,7 +627,7 @@ func anyFamily(item *aclshm.ACLRule) {
 func protoRule(name string, proto uint8) aclshm.ACLRule {
 	item := allow(name)
 	anyFamily(&item)
-	item.ProtoRanges = filter.ProtoRanges{filter.NewProtoRange(proto, filter.AnySubtype())}
+	item.ProtoRanges = filter.ProtoRanges{{From: uint16(proto), To: uint16(proto)}}
 	anyTransport(&item)
 	return item
 }
@@ -632,22 +638,18 @@ func protoRule(name string, proto uint8) aclshm.ACLRule {
 // packets and bytes and lets every packet out, in the order it came.
 func Test_AclHandle_InterleavedBatchChargesEachRuleItsOwnPackets(t *testing.T) {
 	tcpHttps := protoRule("tcp443", 6)
+	requireHeader(&tcpHttps, tcpCondition)
 	tcpHttps.DstPortRanges = filter.PortRanges{{From: 443, To: 443}}
 	udpPort := protoRule("udpPort", 17)
+	requireHeader(&udpPort, udpHeader)
 	udpPort.DstPortRanges = filter.PortRanges{{From: 40053, To: 40053}}
-	_ = anyPorts
 	icmpEcho := protoRule("icmp4echo", 1)
-	icmpEcho.ProtoRanges = filter.ProtoRanges{filter.NewProtoRange(1, filter.ExactSubtype(8))}
+	requireHeader(&icmpEcho, &aclpb.Transport{Protocol: &aclpb.Transport_Icmp{Icmp: &aclpb.Icmp{Types: &aclpb.IcmpTypes{Values: []uint32{8}}}}})
 	gre4 := protoRule("gre4", 47)
 	gre4.Src6s, gre4.Dst6s = nil, nil
-	// The udp rule restricting no port takes the without-ports decoding
-	// of its path: its protocol range leaves the transport byte only
-	// in part, so the rule reaches no other path. Its source network
-	// keeps it apart from the rule matching every IPv6 datagram.
+	// An unrestricted UDP header still excludes later fragments.
 	udpVacuous := protoRule("udp4vac", 17)
-	udpVacuous.ProtoRanges = filter.ProtoRanges{{
-		From: filter.NewProto(17, 0), To: filter.NewProto(17, 0x7f),
-	}}
+	requireHeader(&udpVacuous, udpHeader)
 	udpVacuous.Src4s = []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.3.0.0/16")}
 	udpVacuous.Src6s, udpVacuous.Dst6s = nil, nil
 	udpAny := protoRule("udp6any", 17)
@@ -655,7 +657,7 @@ func Test_AclHandle_InterleavedBatchChargesEachRuleItsOwnPackets(t *testing.T) {
 	// The tcp rule restricting the flags alone takes the without-ports
 	// joint of its path, which keeps the flags.
 	tcpSyn := protoRule("tcp4syn", 6)
-	tcpSyn.ProtoRanges = filter.ProtoRanges{filter.NewProtoRange(6, filter.ExactSubtype(0x02))}
+	requireHeader(&tcpSyn, synHeader)
 
 	harness, _ := newAclHarness(t,
 		tcpHttps, udpPort, icmpEcho, gre4, udpVacuous, udpAny, tcpSyn,
@@ -759,8 +761,7 @@ func Test_AclHandle_LongInterleavedBatchKeepsEveryPacket(t *testing.T) {
 func Test_AclHandle_FirstMatchAcrossPlainAndPathRules(t *testing.T) {
 	ports := deny("udp6ports")
 	anyFamily(&ports)
-	ports.ProtoRanges = filter.ProtoRanges{filter.NewProtoRange(17, filter.AnySubtype())}
-	anyTransport(&ports)
+	requireHeader(&ports, udpHeader)
 	ports.DstPortRanges = filter.PortRanges{{From: 40053, To: 40053}}
 	plain := protoRule("udp6any", 17)
 
@@ -1111,14 +1112,11 @@ func Test_AclHandle_NonIpFrameFollowsTheRulesWithoutNetworks(t *testing.T) {
 // packet carrying the ICMP protocol of the other family over the same type
 // bytes takes none of the rules of a type.
 func Test_AclHandle_ICMPTypeChecksRequireMatchingIPFamily(t *testing.T) {
-	types := filter.RangeSubtype(layers.ICMPv4TypeEchoRequest, layers.ICMPv6TypeEchoRequest)
+	types := &aclpb.Icmp{Types: &aclpb.IcmpTypes{Values: []uint32{layers.ICMPv4TypeEchoRequest, layers.ICMPv6TypeEchoRequest}}}
 	typed := deny("typed")
 	anyFamily(&typed)
-	typed.ProtoRanges = filter.ProtoRanges{
-		filter.NewProtoRange(uint8(layers.IPProtocolICMPv4), types),
-		filter.NewProtoRange(uint8(layers.IPProtocolICMPv6), types),
-	}
-	anyTransport(&typed)
+	typed.Kind = aclshm.RuleKindL4
+	typed.Transports = []*aclpb.Transport{{Protocol: &aclpb.Transport_Icmp{Icmp: types}}, {Protocol: &aclpb.Transport_Icmpv6{Icmpv6: types}}}
 	untyped := allow("untyped")
 	anyFamily(&untyped)
 	anyTransport(&untyped)
@@ -1158,10 +1156,11 @@ func Test_AclHandle_ICMPTypeChecksRequireMatchingIPFamily(t *testing.T) {
 func Test_AclHandle_TCPv6SegmentsTakeTheTCPPath(t *testing.T) {
 	https := protoRule("tcp6https", 6)
 	https.Src4s, https.Dst4s = nil, nil
+	requireHeader(&https, tcpCondition)
 	https.DstPortRanges = filter.PortRanges{{From: 443, To: 443}}
 	syn := protoRule("tcp6syn", 6)
 	syn.Src4s, syn.Dst4s = nil, nil
-	syn.ProtoRanges = filter.ProtoRanges{filter.NewProtoRange(6, filter.ExactSubtype(0x02))}
+	requireHeader(&syn, synHeader)
 
 	harness, _ := newAclHarness(t,
 		https,

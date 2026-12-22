@@ -11,7 +11,8 @@
 #     dst_port_ranges: [{from: N, to: M}]       # Destination port ranges
 #     destinations4: [string]                   # IPv4 destination addresses (address/mask or CIDR)
 #     destinations6: [string]                   # IPv6 destination addresses (address/mask or CIDR)
-#     proto_ranges: [{from: N, to: M}]          # Protocol ranges
+#     proto_ranges: [{from: N, to: M}]          # L3 IP numbers 0..255
+#     transports: [{tcp: {syn: true}}]          # L4 header alternatives
 #     src_port_ranges: [{from: N, to: M}]       # Source port ranges
 #     sources4: [string]                        # IPv4 source addresses (address/mask or CIDR)
 #     sources6: [string]                        # IPv6 source addresses (address/mask or CIDR)
@@ -32,9 +33,8 @@ rules:
         to: 600
     destinations4:
       - 192.0.3.1/255.255.255.255
-    proto_ranges:
-      - from: 4352
-        to: 4607
+    transports:
+      - {udp: {}}
     src_port_ranges:
       - from: 0
         to: 65535
@@ -53,9 +53,8 @@ rules:
         to: 600
     destinations4:
       - 192.0.3.1/255.255.255.255
-    proto_ranges:
-      - from: 4352
-        to: 4607
+    transports:
+      - {udp: {}}
     src_port_ranges:
       - from: 0
         to: 65535
@@ -76,135 +75,8 @@ rules:
         to: 600
     destinations4:
       - 192.0.3.1/255.255.255.255
-    proto_ranges:
-      - from: 1538
-        to: 1539
-      - from: 1542
-        to: 1543
-      - from: 1546
-        to: 1547
-      - from: 1550
-        to: 1551
-      - from: 1554
-        to: 1555
-      - from: 1558
-        to: 1559
-      - from: 1562
-        to: 1563
-      - from: 1566
-        to: 1567
-      - from: 1570
-        to: 1571
-      - from: 1574
-        to: 1575
-      - from: 1578
-        to: 1579
-      - from: 1582
-        to: 1583
-      - from: 1586
-        to: 1587
-      - from: 1590
-        to: 1591
-      - from: 1594
-        to: 1595
-      - from: 1598
-        to: 1599
-      - from: 1602
-        to: 1603
-      - from: 1606
-        to: 1607
-      - from: 1610
-        to: 1611
-      - from: 1614
-        to: 1615
-      - from: 1618
-        to: 1619
-      - from: 1622
-        to: 1623
-      - from: 1626
-        to: 1627
-      - from: 1630
-        to: 1631
-      - from: 1634
-        to: 1635
-      - from: 1638
-        to: 1639
-      - from: 1642
-        to: 1643
-      - from: 1646
-        to: 1647
-      - from: 1650
-        to: 1651
-      - from: 1654
-        to: 1655
-      - from: 1658
-        to: 1659
-      - from: 1662
-        to: 1663
-      - from: 1666
-        to: 1667
-      - from: 1670
-        to: 1671
-      - from: 1674
-        to: 1675
-      - from: 1678
-        to: 1679
-      - from: 1682
-        to: 1683
-      - from: 1686
-        to: 1687
-      - from: 1690
-        to: 1691
-      - from: 1694
-        to: 1695
-      - from: 1698
-        to: 1699
-      - from: 1702
-        to: 1703
-      - from: 1706
-        to: 1707
-      - from: 1710
-        to: 1711
-      - from: 1714
-        to: 1715
-      - from: 1718
-        to: 1719
-      - from: 1722
-        to: 1723
-      - from: 1726
-        to: 1727
-      - from: 1730
-        to: 1731
-      - from: 1734
-        to: 1735
-      - from: 1738
-        to: 1739
-      - from: 1742
-        to: 1743
-      - from: 1746
-        to: 1747
-      - from: 1750
-        to: 1751
-      - from: 1754
-        to: 1755
-      - from: 1758
-        to: 1759
-      - from: 1762
-        to: 1763
-      - from: 1766
-        to: 1767
-      - from: 1770
-        to: 1771
-      - from: 1774
-        to: 1775
-      - from: 1778
-        to: 1779
-      - from: 1782
-        to: 1783
-      - from: 1786
-        to: 1787
-      - from: 1790
-        to: 1791
+    transports:
+      - {tcp: {syn: true}}
     src_port_ranges:
       - from: 0
         to: 65535
@@ -226,71 +98,8 @@ rules:
       - 0.0.0.0/0.0.0.0
     destinations6:
       - "::/::"
-    proto_ranges:
-      - from: 1540
-        to: 1543
-      - from: 1548
-        to: 1551
-      - from: 1556
-        to: 1559
-      - from: 1564
-        to: 1567
-      - from: 1572
-        to: 1575
-      - from: 1580
-        to: 1583
-      - from: 1588
-        to: 1591
-      - from: 1596
-        to: 1599
-      - from: 1604
-        to: 1607
-      - from: 1612
-        to: 1615
-      - from: 1620
-        to: 1623
-      - from: 1628
-        to: 1631
-      - from: 1636
-        to: 1639
-      - from: 1644
-        to: 1647
-      - from: 1652
-        to: 1655
-      - from: 1660
-        to: 1663
-      - from: 1668
-        to: 1671
-      - from: 1676
-        to: 1679
-      - from: 1684
-        to: 1687
-      - from: 1692
-        to: 1695
-      - from: 1700
-        to: 1703
-      - from: 1708
-        to: 1711
-      - from: 1716
-        to: 1719
-      - from: 1724
-        to: 1727
-      - from: 1732
-        to: 1735
-      - from: 1740
-        to: 1743
-      - from: 1748
-        to: 1751
-      - from: 1756
-        to: 1759
-      - from: 1764
-        to: 1767
-      - from: 1772
-        to: 1775
-      - from: 1780
-        to: 1783
-      - from: 1788
-        to: 1791
+    transports:
+      - {tcp: {rst: true}}
     src_port_ranges:
       - from: 0
         to: 65535
@@ -312,9 +121,8 @@ rules:
         to: 65535
     destinations4:
       - 192.0.3.1/255.255.255.255
-    proto_ranges:
-      - from: 264
-        to: 264
+    transports:
+      - {icmp: {types: {values: [8]}}}
     src_port_ranges:
       - from: 0
         to: 65535
@@ -335,9 +143,8 @@ rules:
         to: 600
     destinations4:
       - 192.0.3.1/255.255.255.255
-    proto_ranges:
-      - from: 4352
-        to: 4607
+    transports:
+      - {udp: {}}
     src_port_ranges:
       - from: 0
         to: 65535
@@ -359,9 +166,8 @@ rules:
       - 0.0.0.0/0.0.0.0
     destinations6:
       - "::/::"
-    proto_ranges:
-      - from: 4352
-        to: 4607
+    transports:
+      - {udp: {}}
     src_port_ranges:
       - from: 0
         to: 65535
@@ -382,9 +188,8 @@ rules:
         to: 600
     destinations6:
       - 2001:db8::2/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
-    proto_ranges:
-      - from: 1536
-        to: 1791
+    transports:
+      - {tcp: {}}
     src_port_ranges:
       - from: 0
         to: 65535
@@ -404,11 +209,8 @@ rules:
         to: 65535
     destinations6:
       - 2001:db8::2/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
-    proto_ranges:
-      - from: 14976
-        to: 14976
-      - from: 14977
-        to: 14977
+    transports:
+      - {icmpv6: {types: {values: [128, 129]}}}
     src_port_ranges:
       - from: 0
         to: 65535
@@ -428,9 +230,8 @@ rules:
         to: 600
     destinations6:
       - 2001:db8::2/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
-    proto_ranges:
-      - from: 4352
-        to: 4607
+    transports:
+      - {udp: {}}
     src_port_ranges:
       - from: 0
         to: 65535
@@ -453,9 +254,8 @@ rules:
       - 0.0.0.0/0.0.0.0
     destinations6:
       - "::/::"
-    proto_ranges:
-      - from: 4352
-        to: 4607
+    transports:
+      - {udp: {}}
     src_port_ranges:
       - from: 0
         to: 65535
@@ -476,9 +276,8 @@ rules:
       - 0.0.0.0/0.0.0.0
     destinations6:
       - "::/::"
-    proto_ranges:
-      - from: 4352
-        to: 4607
+    transports:
+      - {udp: {}}
     src_port_ranges:
       - from: 0
         to: 65535
@@ -499,9 +298,8 @@ rules:
       - 0.0.0.0/0.0.0.0
     destinations6:
       - "::/::"
-    proto_ranges:
-      - from: 4352
-        to: 4607
+    transports:
+      - {udp: {}}
     src_port_ranges:
       - from: 0
         to: 65535
@@ -522,30 +320,10 @@ rules:
       - 0.0.0.0/0.0.0.0
     destinations6:
       - "::/::"
-    proto_ranges:
-      - from: 4352
-        to: 4607
+    transports:
+      - {udp: {}}
     src_port_ranges:
       - from: 0
         to: 65535
     sources4:
       - 192.0.0.0/255.255.0.0
-# # ===== DEFAULT DENY =====
-#   - action: Deny
-#     counter: ""
-#     devices:
-#       - {name: ""}
-#     dst_port_ranges:
-#       - {from: 0, to: 65535}
-#     destinations4:
-#       - 0.0.0.0/0.0.0.0
-#     destinations6:
-#       - '::/0'
-#     proto_ranges:
-#       - {from: 0, to: 65535}
-#     src_port_ranges:
-#       - {from: 0, to: 65535}
-#     sources4:
-#       - 0.0.0.0/0.0.0.0
-#     sources6:
-#       - '::/0'

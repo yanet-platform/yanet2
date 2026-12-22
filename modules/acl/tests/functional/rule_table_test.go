@@ -52,7 +52,7 @@ func wideRule(idx int) aclshm.ACLRule {
 		Dst6s:         []xnetip.BiContiguous{},
 		SrcPortRanges: allPorts,
 		DstPortRanges: filter.PortRanges{{From: port, To: port}},
-		ProtoRanges:   tcpProto,
+		Transports:    tcpProto,
 		Fragment:      filter.FragmentAny,
 	}
 }

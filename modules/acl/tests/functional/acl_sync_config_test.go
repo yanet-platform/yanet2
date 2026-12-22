@@ -151,18 +151,13 @@ func syncStatePacket6(t *testing.T) gopacket.Packet {
 // createStateRules returns the IPv4 and IPv6 rules that create state for
 // and allow every TCP packet.
 func createStateRules() []aclshm.ACLRule {
-	rule4 := allow4Rule(
-		[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		tcpProto,
-	)
+	any4 := []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}
+	rule4 := ip4Rule(any4, any4, filter.ProtoRanges{{From: 6, To: 6}}, aclshm.ActionAllow)
 	rule4.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionCreateState}, {Kind: aclshm.ActionAllow}}
-	rule6 := allow6Rule(
-		[]xnetip.BiContiguous{filter.UnspecifiedIPv6},
-		[]xnetip.BiContiguous{filter.UnspecifiedIPv6},
-		tcpProto,
-	)
-	rule6.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionCreateState}, {Kind: aclshm.ActionAllow}}
+	rule6 := rule4
+	rule6.Src4s, rule6.Dst4s = nil, nil
+	rule6.Src6s = []xnetip.BiContiguous{filter.UnspecifiedIPv6}
+	rule6.Dst6s = rule6.Src6s
 	return []aclshm.ACLRule{rule4, rule6}
 }
 
@@ -331,13 +326,7 @@ func Test_ACL_Fragment_IPv6NonInitialSkipsStateCreation(t *testing.T) {
 // header to derive the state from, while an unfragmented packet under the same
 // rule stashes one.
 func Test_ACL_Fragment_ShortNonInitialSkipsStateCreation(t *testing.T) {
-	rule := allow4Rule(
-		[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		tcpProto,
-	)
-	rule.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionCreateState}, {Kind: aclshm.ActionAllow}}
-
+	rule := createStateRules()[0]
 	h, agent, backend := setupACLFWStateSyncHarness(t)
 	map4, map6 := publishSyncMaps(t, h, agent)
 

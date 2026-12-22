@@ -8,6 +8,7 @@ import (
 	"go.uber.org/zap/zapcore"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
 )
@@ -70,32 +71,47 @@ func (m *Rule) Validate() error {
 		}
 	}
 
-	if err := m.ValidateTransports(); err != nil {
+	return m.ValidateConditions()
+}
+
+// ValidateConditions checks the match fields before publishing a rule.
+func (m *Rule) ValidateConditions() error {
+	if err := ValidateTransports(m.GetTransports()); err != nil {
 		return err
+	}
+	for idx, span := range m.GetProtoRanges() {
+		if span == nil || span.From > span.To || span.To > 255 {
+			return fmt.Errorf("proto_ranges[%d]: expected an inclusive range in 0..255", idx)
+		}
+	}
+	if fragment := m.GetFragment().GetKind(); fragment < filterpb.FragmentKind_Any || fragment > filterpb.FragmentKind_Frag {
+		return errors.New("unknown fragment kind")
 	}
 	return m.GetKind().ValidateLayers(
 		len(m.GetSources4())+len(m.GetDestinations4())+len(m.GetSources6())+len(m.GetDestinations6()) != 0,
-		len(m.GetProtoRanges())+len(m.GetTransports())+len(m.GetSrcPortRanges())+len(m.GetDstPortRanges()) != 0 || m.GetFragment().GetKind() != 0,
+		len(m.GetProtoRanges()) != 0 || m.GetFragment() != nil,
+		len(m.GetTransports())+len(m.GetSrcPortRanges())+len(m.GetDstPortRanges()) != 0,
 	)
 }
 
-// ValidateLayers rejects conditions outside the declared rule kind.
-func (m RuleKind) ValidateLayers(networks, transport bool) error {
+// ValidateLayers keeps IP selectors separate from transport header conditions.
+func (m RuleKind) ValidateLayers(networks, ip, transport bool) error {
 	switch m {
 	case RuleKind_RULE_KIND_L2:
 		if networks {
 			return errors.New("an l2 rule carries no network condition")
 		}
-	case RuleKind_RULE_KIND_L3:
-	case RuleKind_RULE_KIND_L4:
-		return nil
+	case RuleKind_RULE_KIND_L3, RuleKind_RULE_KIND_L4:
 	case RuleKind_RULE_KIND_UNSPECIFIED:
 		return errors.New("rule kind is required")
 	default:
 		return fmt.Errorf("unknown rule kind %d", m)
 	}
-	if transport {
-		return errors.New("protocol, fragment and port conditions require an l4 rule")
+	if ip && m != RuleKind_RULE_KIND_L3 {
+		return errors.New("protocol ranges and fragment conditions require an l3 rule")
+	}
+	if transport && m != RuleKind_RULE_KIND_L4 {
+		return errors.New("transport and port conditions require an l4 rule")
 	}
 	return nil
 }

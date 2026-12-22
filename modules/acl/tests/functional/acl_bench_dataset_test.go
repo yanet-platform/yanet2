@@ -50,6 +50,7 @@ import (
 	nativeagent "github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 	"github.com/yanet-platform/yanet2/modules/forward/tests/forwardtest"
@@ -75,11 +76,12 @@ type datasetRule struct {
 	Devices []struct {
 		Name string `json:"name"`
 	} `json:"devices"`
-	Srcs          []string       `json:"srcs"`
-	Dsts          []string       `json:"dsts"`
-	ProtoRanges   []datasetRange `json:"proto_ranges"`
-	SrcPortRanges []datasetRange `json:"src_port_ranges"`
-	DstPortRanges []datasetRange `json:"dst_port_ranges"`
+	Srcs          []string           `json:"srcs"`
+	Dsts          []string           `json:"dsts"`
+	Transports    []*aclpb.Transport `json:"transports"`
+	ProtoRanges   []datasetRange     `json:"proto_ranges"`
+	SrcPortRanges []datasetRange     `json:"src_port_ranges"`
+	DstPortRanges []datasetRange     `json:"dst_port_ranges"`
 	Fragment      struct {
 		Kind uint32 `json:"kind"`
 	} `json:"fragment"`
@@ -168,6 +170,7 @@ func convertDatasetRule(t testing.TB, raw datasetRule) aclshm.ACLRule {
 			rule.Dst4s = append(rule.Dst4s, datasetNet4(t, address))
 		}
 	}
+	rule.Transports = raw.Transports
 	for _, protoRange := range raw.ProtoRanges {
 		rule.ProtoRanges = append(
 			rule.ProtoRanges,
@@ -204,13 +207,6 @@ func loadDatasetRules(t testing.TB, path string) []aclshm.ACLRule {
 	}
 	return rules
 }
-
-// Proto-range encoding used by rule dumps: one full byte of range per
-// protocol number.
-var (
-	datasetProtoTCP = filter.ProtoRange{From: 6 * 256, To: 6*256 + 255}
-	datasetProtoUDP = filter.ProtoRange{From: 17 * 256, To: 17*256 + 255}
-)
 
 // randomNet6 derives a nested IPv6 network: a subnet of a random
 // supernet with a shape-weighted prefix length.
@@ -284,11 +280,11 @@ func generateDatasetRules(count int) []aclshm.ACLRule {
 		}
 	}
 
-	proto := func() filter.ProtoRange {
+	proto := func() []*aclpb.Transport {
 		if r.IntN(100) < 70 {
-			return datasetProtoTCP
+			return tcpProto
 		}
-		return datasetProtoUDP
+		return udpProto
 	}
 
 	action := func() []aclshm.ACLAction {
@@ -308,10 +304,10 @@ func generateDatasetRules(count int) []aclshm.ACLRule {
 	rules := make([]aclshm.ACLRule, 0, count+1)
 	for idx := range count {
 		rule := aclshm.ACLRule{
-			Kind:        aclshm.RuleKindL4,
-			Counter:     fmt.Sprintf("dataset_%d", idx),
-			Actions:     action(),
-			ProtoRanges: []filter.ProtoRange{proto()},
+			Kind:       aclshm.RuleKindL4,
+			Counter:    fmt.Sprintf("dataset_%d", idx),
+			Actions:    action(),
+			Transports: proto(),
 		}
 
 		// The source port side is unrestricted: the wildcard is
@@ -350,19 +346,17 @@ func generateDatasetRules(count int) []aclshm.ACLRule {
 	}
 
 	rules = append(rules, aclshm.ACLRule{
-		Kind:    aclshm.RuleKindL4,
+		Kind:    aclshm.RuleKindL3,
 		Counter: "dataset_catch_all",
 		Actions: []aclshm.ACLAction{
 			{Kind: uint32(aclshm.ActionCount)},
 			{Kind: uint32(aclshm.ActionDeny)},
 		},
-		Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		Dst4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		Src6s:         []xnetip.BiContiguous{filter.UnspecifiedIPv6},
-		Dst6s:         []xnetip.BiContiguous{filter.UnspecifiedIPv6},
-		ProtoRanges:   filter.ProtoRanges{{From: 0, To: 0xffff}},
-		SrcPortRanges: filter.PortRanges{{From: 0, To: 65535}},
-		DstPortRanges: filter.PortRanges{{From: 0, To: 65535}},
+		Src4s:       []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+		Dst4s:       []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+		Src6s:       []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+		Dst6s:       []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+		ProtoRanges: allProtos,
 	})
 	return rules
 }
@@ -526,8 +520,7 @@ func synthesizeDatasetPackets(
 		if len(rule.DstPortRanges) > 0 {
 			seed.dstPort = rule.DstPortRanges[0].From
 		}
-		if len(rule.ProtoRanges) > 0 &&
-			rule.ProtoRanges[0] == datasetProtoUDP {
+		if len(rule.Transports) > 0 && rule.Transports[0].GetUdp() != nil {
 			seed.udp = true
 		}
 		seeds = append(seeds, seed)

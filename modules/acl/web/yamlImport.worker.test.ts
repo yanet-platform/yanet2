@@ -23,7 +23,7 @@ const parse = async (text: string): Promise<{ type: string; message?: string; ru
 describe('ACL file import', () => {
     it.each(['{}', 'kind: RULE_KIND_UNSPECIFIED', 'kind: RULE_KIND_L5', 'kind: 99', 'kind: constructor', 'fragment: {kind: FRAGMENT_KIND_FRGA}',
         'fragment: {kind: 3}', 'fragment: Frag'])('rejects the entire file for %s', async field => {
-        const row = field.startsWith('fragment') ? `kind: RULE_KIND_L4\n    ${field}` : field;
+        const row = field.startsWith('fragment') ? `kind: RULE_KIND_L3\n    ${field}` : field;
         const result = await parse(`rules:\n  - kind: RULE_KIND_L2\n  - ${row}`);
         expect(result.type).toBe('error');
         expect(result.message).toContain('rules[1]');
@@ -36,6 +36,19 @@ describe('ACL file import', () => {
         },
     );
 
+    it('keeps typed transport alternatives', async () => {
+        const result = await parse('rules:\n  - kind: RULE_KIND_L4\n    transports: [{tcp: {ack: false}}, {icmp: {types: {values: []}}}]');
+        expect(result.rules?.[0].transports).toEqual([{ tcp: { ack: false } }, { icmp: { types: { values: [] } } }]);
+    });
+
+    it.each(['fragment: {kind: 0}', 'proto_ranges: [{from: 6, to: 6}]', 'transports: [{any: {}}]',
+        'transports: [{tcp: {}, udp: {}}]', 'transports: [{icmp: {types: {values: [256]}}}]'])(
+        'rejects invalid L4 conditions %s', async field => {
+            const result = await parse(`rules:\n  - kind: RULE_KIND_L4\n    ${field}`);
+            expect(result.type).toBe('error');
+        },
+    );
+
     it('rejects invalid kinds after the first conversion chunk', async () => {
         const result = await parse('rules:\n' + '  - kind: RULE_KIND_L2\n'.repeat(2000) + '  - kind: UNKNOWN');
         expect(result.type).toBe('error');
@@ -44,15 +57,15 @@ describe('ACL file import', () => {
 
     it('preserves numeric and named kinds, including fragment zero', async () => {
         const result = await parse(`rules:
-  - kind: RULE_KIND_L4
+  - kind: RULE_KIND_L3
     fragment: {kind: 2}
-  - kind: 3
+  - kind: 2
     fragment: {kind: FRAGMENT_KIND_NONE}
-  - kind: RULE_KIND_L4
+  - kind: RULE_KIND_L3
     fragment: {kind: 0}
   - kind: RULE_KIND_L2`);
         expect(result.type).toBe('done');
         expect(result.rules?.map(rule => [rule.kind, rule.fragment?.kind]))
-            .toEqual([[3, 2], [3, 1], [3, 0], [1, undefined]]);
+            .toEqual([[2, 2], [2, 1], [2, 0], [1, undefined]]);
     });
 });

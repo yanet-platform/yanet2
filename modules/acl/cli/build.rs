@@ -7,14 +7,23 @@ fn main() -> Result<(), Box<dyn Error>> {
     ];
     ync_build::client("../../..", &protos)
         .with(|builder| {
+            let mut builder = builder;
+            for name in ["Tcp", "Udp", "Icmp", "IcmpTypes"] {
+                builder = builder.message_attribute(
+                    format!(".modules.acl.controlplane.aclpb.v1.{name}"),
+                    "#[derive(serde::Serialize, serde::Deserialize)] #[serde(default, deny_unknown_fields)]",
+                );
+            }
+            for field in ["Tcp.fin", "Tcp.syn", "Tcp.rst", "Tcp.psh", "Tcp.ack", "Tcp.urg", "Tcp.ece", "Tcp.cwr", "Icmp.types"] {
+                builder = builder.field_attribute(
+                    format!(".modules.acl.controlplane.aclpb.v1.{field}"),
+                    r#"#[serde(skip_serializing_if = "Option::is_none")]"#,
+                );
+            }
             builder
                 .message_attribute(
                     ".modules.acl.controlplane.aclpb.v1.Rule",
                     "#[derive(serde::Serialize, serde::Deserialize)] #[serde(default)]",
-                )
-                .field_attribute(
-                    ".modules.acl.controlplane.aclpb.v1.Rule.transports",
-                    "#[serde(skip_serializing, deserialize_with = \"crate::reject_file_transports\")]",
                 )
                 .message_attribute(
                     ".modules.acl.controlplane.aclpb.v1.Action",

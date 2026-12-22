@@ -6,27 +6,16 @@ import (
 	"github.com/stretchr/testify/require"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
 	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 )
 
-// Test_Rule_ValidateTransports verifies that an IPv6 rule accepts a lone
-// wildcard, invalid alternatives identify their position, and L2 rules
-// reject transport conditions.
+// Test_Rule_ValidateTransports verifies that invalid alternatives identify their position.
 func Test_Rule_ValidateTransports(t *testing.T) {
 	ipRule := func(transports ...*aclpb.Transport) *aclpb.Rule {
 		return &aclpb.Rule{Kind: aclpb.RuleKind_RULE_KIND_L4, Sources4: []*commonpb.IPv4Network{{}}, Transports: transports}
 	}
 	udp := &aclpb.Transport{Protocol: &aclpb.Transport_Udp{Udp: &aclpb.Udp{}}}
-	wildcard := &aclpb.Transport{Protocol: &aclpb.Transport_Any{Any: &aclpb.AnyTransport{}}}
-	t.Run("IPv6 rule with only any", func(t *testing.T) {
-		rule := &aclpb.Rule{
-			Kind: aclpb.RuleKind_RULE_KIND_L4, Sources6: []*commonpb.IPv6Network{{Addr: &commonpb.IPv6Address{}, Mask: &commonpb.IPv6Address{}}},
-			Transports: []*aclpb.Transport{wildcard},
-		}
-		require.NoError(t, rule.Validate())
-	})
-
-	invalidProtocol := &aclpb.Transport{Protocol: &aclpb.Transport_IpProtocol{IpProtocol: 256}}
 	unknownField := []byte{0x78, 0x01} // Field 15, varint value 1.
 	tcp := &aclpb.Tcp{}
 	tcp.ProtoReflect().SetUnknown(unknownField)
@@ -41,15 +30,13 @@ func Test_Rule_ValidateTransports(t *testing.T) {
 		message string
 	}{
 		{"missing protocol", ipRule(&aclpb.Transport{}), "transports[0]: protocol is required"},
-		{"nil Go oneof wrapper", ipRule(&aclpb.Transport{Protocol: (*aclpb.Transport_Any)(nil)}), "transports[0]: protocol is required"},
-		{"wildcard after UDP", ipRule(udp, wildcard), "transports[1]: any must be the sole alternative"},
-		{"invalid protocol after UDP", ipRule(udp, invalidProtocol), "transports[1]: ip_protocol must be in 0..255"},
+		{"nil Go oneof wrapper", ipRule(&aclpb.Transport{Protocol: (*aclpb.Transport_Udp)(nil)}), "transports[0]: protocol is required"},
 		{"unknown TCP field", ipRule(unknownTCP), "transports[0]: tcp: unknown transport condition"},
 		{"unknown ICMP type field", ipRule(unknownICMP), "transports[0]: icmp: types: unknown transport condition"},
 		{
 			"L2 rule with a transport",
 			&aclpb.Rule{Kind: aclpb.RuleKind_RULE_KIND_L2, Transports: []*aclpb.Transport{udp}},
-			"protocol, fragment and port conditions require an l4 rule",
+			"transport and port conditions require an l4 rule",
 		},
 	}
 	for _, tc := range cases {
@@ -59,12 +46,22 @@ func Test_Rule_ValidateTransports(t *testing.T) {
 	}
 }
 
-// Test_Transport_IPProtocol verifies that every IP protocol number is valid, including zero.
-func Test_Transport_IPProtocol(t *testing.T) {
-	for number := range uint32(256) {
-		alt := &aclpb.Transport{Protocol: &aclpb.Transport_IpProtocol{IpProtocol: number}}
-		require.NoError(t, alt.Validate())
+// Test_Rule_IPConditions verifies range boundaries and layer exclusivity.
+func Test_Rule_IPConditions(t *testing.T) {
+	r := &aclpb.Rule{Kind: aclpb.RuleKind_RULE_KIND_L3, Fragment: &filterpb.Fragment{Kind: filterpb.FragmentKind_Frag}}
+	for _, span := range []*filterpb.ProtoRange{{From: 0, To: 255}, {From: 6, To: 6}, {From: 255, To: 255}} {
+		r.ProtoRanges = []*filterpb.ProtoRange{span}
+		require.NoError(t, r.Validate())
 	}
+	for _, span := range []*filterpb.ProtoRange{nil, {From: 9, To: 8}, {To: 256}} {
+		r.ProtoRanges = []*filterpb.ProtoRange{span}
+		require.Error(t, r.Validate())
+	}
+	r.ProtoRanges = nil
+	r.Kind = aclpb.RuleKind_RULE_KIND_L4
+	require.Error(t, r.Validate())
+	r.Kind = aclpb.RuleKind_RULE_KIND_L2
+	require.Error(t, r.Validate())
 }
 
 // Test_Icmp_Validate verifies that an omitted type filter is valid and a

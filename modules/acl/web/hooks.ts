@@ -1,8 +1,8 @@
-import type { Rule, PortRange, ProtoRange, Action } from '@yanet/core/api/acl';
-import { ActionKind, isFragmentFrag, RuleKind } from '@yanet/core/api/acl';
+import type { Rule, PortRange, ProtoRange, Transport, Action } from '@yanet/core/api/acl';
+import { ActionKind, FragmentKind, RuleKind } from '@yanet/core/api/acl';
 import { formatRange } from '@yanet/core/utils';
-import type { RuleDraft, RuleItem } from './types';
-import { parseRangesRaw, parseProtoRangesRaw, partitionCidrsToTyped } from './parseHelpers';
+import type { RuleDraft, RuleItem, TransportDraft } from './types';
+import { transportLabel, parseRangesRaw, parseProtoRangesRaw, partitionCidrsToTyped } from './parseHelpers';
 export { parseRangesRaw, parseProtoRangesRaw } from './parseHelpers';
 
 /**
@@ -17,12 +17,6 @@ export const normalizeActionKind = (kind: ActionKind | undefined): ActionKind =>
 
 /** Returns true when port ranges cover the full 0-65535 domain. */
 const coversAllPorts = (ranges: PortRange[]): boolean => {
-    return ranges.some(r => (r.from ?? 0) === 0 && (r.to ?? 0) >= 65535);
-};
-
-/** Returns true when proto ranges cover the full 0-65535 encoded domain. */
-const coversAllProtos = (ranges: ProtoRange[]): boolean => {
-    if (ranges.length === 0) return false;
     return ranges.some(r => (r.from ?? 0) === 0 && (r.to ?? 0) >= 65535);
 };
 
@@ -60,32 +54,25 @@ export const expandRule = (rule: Rule): {
 
     const srcPortRanges = (rule.src_port_ranges ?? []).map(formatRange);
     const dstPortRanges = (rule.dst_port_ranges ?? []).map(formatRange);
-    const protoRanges = (rule.proto_ranges ?? []).map(formatRange);
+    const transports = rule.transports ?? [];
+    const protoRanges = rule.kind === RuleKind.RULE_KIND_L4
+        ? transports.map(transportLabel) : (rule.proto_ranges ?? []).map(formatRange);
+    const anyProto = rule.proto_ranges?.some(r => (r.from ?? 0) === 0 && r.to === 255) ?? false;
+    const fragment = rule.fragment?.kind;
+    if (fragment) protoRanges.push(fragment === FragmentKind.FRAGMENT_KIND_FRAG ? 'non-initial' : 'offset zero');
     const deviceNames = (rule.devices ?? []).map(d => d.name ?? '').filter(Boolean);
 
     const isL2 = rule.kind === RuleKind.RULE_KIND_L2;
     const isL4 = rule.kind === RuleKind.RULE_KIND_L4;
     const isDeadIp = !isL2 && !(sources4.length && destinations4.length) &&
         !(sources6.length && destinations6.length);
-    const isFrag = isFragmentFrag(rule.fragment);
     const missingPorts = !srcPortRanges.length || !dstPortRanges.length;
-    let hasPorts = false;
-    let hasOther = false;
-    for (const range of rule.proto_ranges ?? []) {
-        const from = range.from ?? 0;
-        const to = range.to ?? 0;
-        for (let number = from >>> 8; number <= Math.min(255, to >>> 8); number++) {
-            if (isFrag) {
-                hasOther = true;
-            } else if (number === 6 || (number === 17 && from <= (17 << 8))) {
-                hasPorts = true;
-            } else if (number === 1 || number === 58 || from <= (number << 8)) {
-                hasOther = true;
-            }
-            if (hasPorts && hasOther) break;
-        }
-    }
-    const isDeadProto = isL4 && !hasOther && !hasPorts;
+    const hasPorts = transports.some(t => 'tcp' in t || 'udp' in t);
+    const hasOther = transports.some(t => {
+        const icmp = 'icmp' in t ? t.icmp : 'icmpv6' in t ? t.icmpv6 : undefined;
+        return icmp && (!icmp.types || !!icmp.types.values?.length);
+    });
+    const isDeadProto = isL4 ? !hasOther && !hasPorts : !isL2 && !rule.proto_ranges?.length;
     const isDeadPorts = isL4 && !hasOther && hasPorts && missingPorts;
     const isDead = isDeadIp || isDeadProto || isDeadPorts || !rule.kind;
 
@@ -100,7 +87,7 @@ export const expandRule = (rule: Rule): {
         isAnyDstPort: coversAllPorts(rule.dst_port_ranges ?? []) ||
             ((!hasPorts || !isL4) && (rule.dst_port_ranges ?? []).length === 0),
         protoRanges,
-        isAnyProto: coversAllProtos(rule.proto_ranges ?? []) || !isL4,
+        isAnyProto: isL2 || (anyProto && !fragment),
         deviceNames,
         isL2,
         isDeadIp,
@@ -178,18 +165,38 @@ export const rulesToNgItems = (rules: Rule[], ids: string[]): RuleItem[] =>
 /** Convert a RuleItem back to a RuleDraft for drawer editing. */
 export const itemToDraft = (item: RuleItem): RuleDraft => ruleToDraft(item.rule);
 
-/** Convert a ProtoRange wire object to the encoded-range string "A-B". */
+/** Convert a ProtoRange wire object to the range string "A-B". */
 export const protoRangeToStr = (r: ProtoRange): string => formatRange(r);
 
 /** A blank field is valid. Every entry in a nonblank list must be a complete port or range. */
-export const validPortInput = (raw: string): boolean =>
+export const validRangeInput = (raw: string, max = 65535): boolean =>
     !raw.trim() || raw.split(/[,\n]/).every(part => {
         const match = /^(\d+)(?:\s*-\s*(\d+))?$/.exec(part.trim());
         if (!match) return false;
         const from = Number(match[1]);
         const to = Number(match[2] ?? match[1]);
-        return from <= to && to <= 65535;
+        return from <= to && to <= max;
     });
+
+export const validTypes = (raw: string): boolean =>
+    raw.trim() === '*' || !raw.trim() || raw.split(',').every(t => /^\d+$/.test(t.trim()) && Number(t) <= 255);
+
+const toTransport = (draft: TransportDraft): Transport => {
+    if (!('protocol' in draft)) return draft;
+    const raw = draft.types.trim();
+    if (!validTypes(raw)) throw new Error('Invalid ICMP types');
+    const condition = raw === '*' ? {} : { types: { values: raw ? raw.split(',').map(Number) : [] } };
+    return draft.protocol === 'icmp' ? { icmp: condition } : { icmpv6: condition };
+};
+
+const toTransportDraft = (t: Transport): TransportDraft => {
+    if ('tcp' in t || 'udp' in t) return t;
+    const icmp = 'icmp' in t ? t.icmp : t.icmpv6;
+    return {
+        protocol: 'icmp' in t ? 'icmp' : 'icmpv6',
+        types: icmp.types ? (icmp.types.values ?? []).join(', ') : '*',
+    };
+};
 
 /** Preserve empty fields within the selected layer. */
 export const draftToRule = (draft: RuleDraft): Rule => {
@@ -198,13 +205,15 @@ export const draftToRule = (draft: RuleDraft): Rule => {
     const destinations = partitionCidrsToTyped(draft.dstCidrs);
     const ip = draft.kind !== RuleKind.RULE_KIND_L2;
     const transport = draft.kind === RuleKind.RULE_KIND_L4;
+    const l3 = draft.kind === RuleKind.RULE_KIND_L3;
+    if (l3 && !validRangeInput(draft.protoRaw, 255)) throw new Error('Invalid IP protocol range');
     const portRanges = (raw: string): PortRange[] => {
-        if (!validPortInput(raw)) throw new Error('Invalid port range');
+        if (!validRangeInput(raw)) throw new Error('Invalid port range');
         return parseRangesRaw(raw);
     };
     return {
         kind: draft.kind,
-        fragment: transport ? draft.fragment : undefined,
+        fragment: l3 ? draft.fragment : undefined,
         actions,
         counter: draft.counter || undefined,
         devices: draft.deviceNames.map(name => ({ name })),
@@ -212,7 +221,8 @@ export const draftToRule = (draft: RuleDraft): Rule => {
         sources6: ip ? sources.v6 : [],
         destinations4: ip ? destinations.v4 : [],
         destinations6: ip ? destinations.v6 : [],
-        proto_ranges: transport ? parseProtoRangesRaw(draft.protoRaw) : [],
+        transports: transport ? draft.transports.map(toTransport) : [],
+        proto_ranges: l3 ? parseProtoRangesRaw(draft.protoRaw) : [],
         src_port_ranges: transport ? portRanges(draft.srcPortRaw) : [],
         dst_port_ranges: transport ? portRanges(draft.dstPortRaw) : [],
     };
@@ -228,6 +238,7 @@ export const ruleToDraft = (rule: Rule): RuleDraft => {
         dstCidrs: [...(rule.destinations4 ?? []), ...(rule.destinations6 ?? [])],
         srcPortRaw: expanded.srcPortRanges.join(', '),
         dstPortRaw: expanded.dstPortRanges.join(', '),
+        transports: (rule.transports ?? []).map(toTransportDraft),
         protoRaw: (rule.proto_ranges ?? []).map(protoRangeToStr).join(', '),
         deviceNames: [...expanded.deviceNames],
         counter: rule.counter ?? '',

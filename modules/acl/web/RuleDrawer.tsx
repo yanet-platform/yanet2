@@ -1,10 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useDrawerFlush, useDrawerKeyboard } from '@yanet/core/hooks';
-import { ActionKind, ACTION_KIND_LABELS, RuleKind, isFragmentFrag } from '@yanet/core/api/acl';
+import { ActionKind, ACTION_KIND_LABELS, RuleKind, FragmentKind, TCP_FLAGS } from '@yanet/core/api/acl';
 import { TrashIcon, RuleDrawerHeadActions, RuleDrawerFootActions, ruleDrawerFootMeta } from '@yanet/core/components/draft';
-import type { RuleDraft, RuleItem } from './types';
+import type { RuleDraft, RuleItem, TransportDraft } from './types';
 import { emptyDraft } from './types';
-import { itemToDraft, defaultCounterName, draftToRule, expandRule, deadReasonText, validPortInput } from './hooks';
+import { itemToDraft, defaultCounterName, draftToRule, expandRule, deadReasonText, validTypes, validRangeInput } from './hooks';
 import { isValidCidr, isValidDeviceName } from '@yanet/core/utils';
 import ChipInput from './ChipInput';
 import type { ChipInputHandle } from './ChipInput';
@@ -80,9 +80,17 @@ const RuleDrawer = React.forwardRef<RuleDrawerHandle, RuleDrawerProps>(({
     };
 
     const isL4 = draft.kind === RuleKind.RULE_KIND_L4;
-    const validSrc = !isL4 || validPortInput(draft.srcPortRaw);
-    const validDst = !isL4 || validPortInput(draft.dstPortRaw);
-    const canApply = !!draft.kind && validSrc && validDst;
+    const validSrc = !isL4 || validRangeInput(draft.srcPortRaw);
+    const validDst = !isL4 || validRangeInput(draft.dstPortRaw);
+    const isL3 = draft.kind === RuleKind.RULE_KIND_L3;
+    const validProto = !isL3 || validRangeInput(draft.protoRaw, 255);
+    const validTransport = !isL4 || draft.transports.every(t => !('protocol' in t) || validTypes(t.types));
+    const setTransport = (index: number, transport: TransportDraft): void => {
+        const next = [...draft.transports];
+        next[index] = transport;
+        updateField('transports', next);
+    };
+    const canApply = !!draft.kind && validSrc && validDst && validProto && validTransport;
     const { handleApply } = useDrawerFlush({
         draft,
         setDraft,
@@ -123,9 +131,7 @@ const RuleDrawer = React.forwardRef<RuleDrawerHandle, RuleDrawerProps>(({
 
     const draftClassification = canApply ? expandRule(draftToRule(draft)) : undefined;
     const networkHint = 'Only families with both source and destination ranges match.';
-    const portHint = isFragmentFrag(draft.fragment)
-        ? 'Ports are ignored for non-initial fragments.'
-        : 'Empty excludes TCP and UDP. Use 0-65535 for any port.';
+    const portHint = 'Empty excludes TCP and UDP. Use 0-65535 for any port.';
 
     return (
         <DrawerShell
@@ -173,8 +179,8 @@ const RuleDrawer = React.forwardRef<RuleDrawerHandle, RuleDrawerProps>(({
                     onChange={event => updateField('kind', Number(event.target.value) as RuleKind)}>
                     <option value={0} disabled>Select a rule kind</option>
                     <option value={RuleKind.RULE_KIND_L2}>L2 · Device</option>
-                    <option value={RuleKind.RULE_KIND_L3}>L3 · Add IP address pairs</option>
-                    <option value={RuleKind.RULE_KIND_L4}>L4 · Add transport conditions</option>
+                    <option value={RuleKind.RULE_KIND_L3}>L3 · IP addresses, protocols and fragments</option>
+                    <option value={RuleKind.RULE_KIND_L4}>L4 · IP addresses and transport headers</option>
                 </select>
             </label>
             <section className="yn-section">
@@ -319,6 +325,26 @@ const RuleDrawer = React.forwardRef<RuleDrawerHandle, RuleDrawerProps>(({
                 </div>
             </section>}
 
+            {isL3 && <section className="yn-section">
+                <div className="yn-section-h">IP protocol and fragmentation</div>
+                <div className="yn-section__body">
+                    <label className="yn-field">IP protocol numbers
+                        <input className="yn-input yn-input--mono" value={draft.protoRaw}
+                            aria-invalid={!validProto} onChange={e => updateField('protoRaw', e.target.value)} />
+                        {!validProto && <span role="alert">Enter numbers or ascending ranges from 0 to 255.</span>}
+                        <span className="yn-field__hint">Use 6 for TCP, 17 for UDP or 0-255 for any protocol.</span>
+                    </label>
+                    <label className="yn-field">Fragment offset
+                        <select className="yn-input" value={draft.fragment?.kind ?? FragmentKind.FRAGMENT_KIND_ANY}
+                            onChange={e => updateField('fragment', { kind: Number(e.target.value) })}>
+                            <option value={FragmentKind.FRAGMENT_KIND_ANY}>Any</option>
+                            <option value={FragmentKind.FRAGMENT_KIND_NONE}>Unfragmented or first fragment</option>
+                            <option value={FragmentKind.FRAGMENT_KIND_FRAG}>Non-initial fragment</option>
+                        </select>
+                    </label>
+                </div>
+            </section>}
+
             {isL4 && <section className="yn-section">
                 <div className="yn-section-h">Match — ports and protocols</div>
                 <div className="yn-section__body">
@@ -349,53 +375,46 @@ const RuleDrawer = React.forwardRef<RuleDrawerHandle, RuleDrawerProps>(({
                         </div>
                     </div>
                     <div className="yn-field">
-                        <label className="yn-field__label">
-                            Protocol ranges
-                            <div className="acl-field-label-actions">
-                                <button
-                                    type="button"
-                                    className="yn-btn yn-btn--ghost yn-btn--sm acl-any-btn"
-                                    onClick={() => updateField('protoRaw', '0-65535')}
-                                    title="Set to full range (any protocol)"
-                                >
-                                    + any
-                                </button>
+                        <span className="yn-field__label">Match any transport header</span>
+                        {draft.transports.map((t, i) => (
+                            <div className="yn-field" key={i}>
+                                <div className="yn-field__label">
+                                    {'tcp' in t ? 'TCP' : 'udp' in t ? 'UDP' : t.protocol.toUpperCase()}
+                                    <button type="button" className="yn-btn yn-btn--ghost yn-btn--sm"
+                                        onClick={() => updateField('transports', draft.transports.filter((_, n) => n !== i))}>
+                                        Remove
+                                    </button>
+                                </div>
+                                {'tcp' in t && <div className="yn-fgrid">
+                                    {TCP_FLAGS.map(flag => (
+                                        <label key={flag}>{flag.toUpperCase()}
+                                            <select className="yn-input" value={String(t.tcp[flag] ?? '')}
+                                                onChange={e => {
+                                                    const tcp = { ...t.tcp };
+                                                    if (e.target.value === '') delete tcp[flag];
+                                                    else tcp[flag] = e.target.value === 'true';
+                                                    setTransport(i, { tcp });
+                                                }}>
+                                                <option value="">Any</option>
+                                                <option value="true">Set</option>
+                                                <option value="false">Clear</option>
+                                            </select>
+                                        </label>
+                                    ))}
+                                </div>}
+                                {'protocol' in t && <label>Types
+                                    <input className="yn-input" value={t.types} aria-invalid={!validTypes(t.types)}
+                                        onChange={e => setTransport(i, { ...t, types: e.target.value })} />
+                                    <span className="yn-field__hint">Comma-separated numbers from 0 to 255. Use * for all types or leave empty for none.</span>
+                                </label>}
                             </div>
-                        </label>
-                        <input
-                            className="yn-input yn-input--mono"
-                            placeholder="1536-1791"
-                            value={draft.protoRaw}
-                            onChange={e => updateField('protoRaw', e.target.value)}
-                        />
-                        <span className="yn-field__hint">
-                            Encoded as <code>(ip_proto &lt;&lt; 8) | subtype</code>.
-                            TCP=<code>1536-1791</code>, UDP=<code>4352-4607</code>, ICMP=<code>256-511</code>.{' '}
-                            Empty = no match.
-                        </span>
-                        <div className="acl-proto-presets">
-                            {[
-                                { label: '+ TCP', range: '1536-1791' },
-                                { label: '+ UDP', range: '4352-4607' },
-                                { label: '+ ICMP', range: '256-511' },
-                                { label: '+ ICMPv6', range: '14848-15103' },
-                                { label: '+ GRE', range: '12032-12287' },
-                                { label: '+ ESP', range: '12800-13055' },
-                            ].map(({ label, range }) => (
-                                <button
-                                    key={range}
-                                    type="button"
-                                    className="yn-btn yn-btn--ghost acl-proto-preset"
-                                    onClick={() => {
-                                        const current = draft.protoRaw.trim();
-                                        if (!current) {
-                                            updateField('protoRaw', range);
-                                        } else if (!current.includes(range)) {
-                                            updateField('protoRaw', `${current}, ${range}`);
-                                        }
-                                    }}
-                                >
-                                    {label}
+                        ))}
+                        <div className="acl-field-label-actions">
+                            {(['tcp', 'udp', 'icmp', 'icmpv6'] as const).map(protocol => (
+                                <button key={protocol} type="button" className="yn-btn yn-btn--ghost yn-btn--sm"
+                                    onClick={() => setTransport(draft.transports.length,
+                                        protocol === 'tcp' ? { tcp: {} } : protocol === 'udp' ? { udp: {} } : { protocol, types: '*' })}>
+                                    + {protocol.toUpperCase()}
                                 </button>
                             ))}
                         </div>

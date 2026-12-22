@@ -49,23 +49,20 @@ const (
 		"sync_config":{"tcp_syn_ack":1000000000,"tcp_syn":2000000000,"tcp":3600000000000,"udp":60000000000}}`
 
 	// An IP rule names its source and its destination network and its
-	// protocols: 0.0.0.0/0 and the whole 16 bit protocol domain stand
-	// for any. The low byte of a protocol range is the transport byte,
-	// so 0x0600..0x06ff is any TCP and 0x1100..0x11ff any UDP. Every
-	// rule counts its hits.
+	// protocols. HTTPS requires a TCP header. The other IP rules also match later fragments.
 	seedACL = `{"name":"acl0","fwtable_name_v4":"fw4","fwtable_name_v6":"fw6","rules":[
 		{"kind":"RULE_KIND_L4","devices":[{"name":"vlan100"}],"sources4":["10.0.0.0/8"],"destinations4":["192.0.2.0/24"],
-		 "proto_ranges":[{"from":1536,"to":1791}],
+		 "transports":[{"tcp":{}}],
 		 "src_port_ranges":[{"from":0,"to":65535}],"dst_port_ranges":[{"from":443,"to":443}],
 		 "actions":[{"kind":"ACTION_KIND_COUNT"},{"kind":"ACTION_KIND_PASS"}],"counter":"https"},
-		{"kind":"RULE_KIND_L4","devices":[{"name":"vlan100"}],"sources4":["10.0.0.0/8"],"destinations4":["0.0.0.0/0"],
-		 "src_port_ranges":[{"from":0,"to":65535}],"dst_port_ranges":[{"from":0,"to":65535}],"proto_ranges":[{"from":4352,"to":4607}],
+		{"kind":"RULE_KIND_L3","devices":[{"name":"vlan100"}],"sources4":["10.0.0.0/8"],"destinations4":["0.0.0.0/0"],
+		 "proto_ranges":[{"from":17,"to":17}],
 		 "actions":[{"kind":"ACTION_KIND_COUNT"},{"kind":"ACTION_KIND_DENY"}],"counter":"udp"},
-		{"kind":"RULE_KIND_L4","devices":[{"name":"vlan100"}],"sources4":["172.16.0.0/12"],"destinations4":["0.0.0.0/0"],
-		 "src_port_ranges":[{"from":0,"to":65535}],"dst_port_ranges":[{"from":0,"to":65535}],"proto_ranges":[{"from":0,"to":65535}],
+		{"kind":"RULE_KIND_L3","devices":[{"name":"vlan100"}],"sources4":["172.16.0.0/12"],"destinations4":["0.0.0.0/0"],
+		 "proto_ranges":[{"from":0,"to":255}],
 		 "actions":[{"kind":"ACTION_KIND_COUNT"},{"kind":"ACTION_KIND_CREATE_STATE"},{"kind":"ACTION_KIND_PASS"}],"counter":"outbound"},
-		{"kind":"RULE_KIND_L4","devices":[{"name":"vlan100"}],"sources4":["0.0.0.0/0"],"destinations4":["172.16.0.0/12"],
-		 "src_port_ranges":[{"from":0,"to":65535}],"dst_port_ranges":[{"from":0,"to":65535}],"proto_ranges":[{"from":0,"to":65535}],
+		{"kind":"RULE_KIND_L3","devices":[{"name":"vlan100"}],"sources4":["0.0.0.0/0"],"destinations4":["172.16.0.0/12"],
+		 "proto_ranges":[{"from":0,"to":255}],
 		 "actions":[{"kind":"ACTION_KIND_COUNT"},{"kind":"ACTION_KIND_CHECK_STATE"},{"kind":"ACTION_KIND_DENY"}],"counter":"inbound"},
 		{"kind":"RULE_KIND_L2","devices":[{"name":"vlan100"}],
 		 "actions":[{"kind":"ACTION_KIND_COUNT"},{"kind":"ACTION_KIND_DENY"}],"counter":"default"}]}`

@@ -9,9 +9,9 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/yanet-platform/xnetip"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/yanet-platform/xnetip"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
@@ -32,7 +32,15 @@ func aclResponse() *aclpb.ShowConfigResponse {
 		Sources4: []*commonpb.IPv4Network{
 			commonpb.NewIPv4NetworkFrom4(xnetip.MustParseNetwork4("10.0.0.0/8")),
 		},
-		ProtoRanges: []*filterpb.ProtoRange{{From: 1536, To: 1791}},
+		Kind:        aclpb.RuleKind_RULE_KIND_L3,
+		ProtoRanges: []*filterpb.ProtoRange{{From: 6, To: 6}},
+		Fragment:    &filterpb.Fragment{Kind: filterpb.FragmentKind_Frag},
+	}, {
+		Kind: aclpb.RuleKind_RULE_KIND_L4,
+		Transports: []*aclpb.Transport{
+			{Protocol: &aclpb.Transport_Tcp{Tcp: &aclpb.Tcp{Ack: new(false)}}},
+			{Protocol: &aclpb.Transport_Icmp{Icmp: &aclpb.Icmp{Types: &aclpb.IcmpTypes{}}}},
+		},
 	}}}
 }
 
@@ -48,7 +56,7 @@ func Test_Encode_DocumentForm(t *testing.T) {
 		"\"kind\": \"ACTION_KIND_CREATE_STATE\"",
 		"\"kind\": 99",
 		"\"sources4\": [\n        \"10.0.0.0/8\"",
-		"\"from\": 1536",
+		"\"from\": 6",
 	} {
 		require.Contains(t, string(document), fragment)
 	}

@@ -23,6 +23,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	"github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanshm"
+	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
@@ -592,7 +593,6 @@ func Test_NewDevice_DataplaneOutputRoutesRewrittenFrames(t *testing.T) {
 }
 
 // The IP protocol number of UDP.
-const protoUDP = 17
 
 // aclPortRules returns the rules of the acl of the port test: one allowing
 // the UDP datagrams of any address to port 9, and one denying anything.
@@ -605,20 +605,18 @@ func aclPortRules() []aclshm.ACLRule {
 			Dst4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			Src6s:         []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 			Dst6s:         []xnetip.BiContiguous{filter.UnspecifiedIPv6},
-			ProtoRanges:   filter.ProtoRanges{filter.NewProtoRange(protoUDP, filter.AnySubtype())},
-			SrcPortRanges: filter.PortRanges{{From: 0, To: 65535}},
+			Transports:    []*aclpb.Transport{{Protocol: &aclpb.Transport_Udp{Udp: &aclpb.Udp{}}}},
+			SrcPortRanges: filter.PortRanges{{To: 65535}},
 			DstPortRanges: filter.PortRanges{{From: 9, To: 9}},
 		},
 		{
-			Kind:          aclshm.RuleKindL4,
-			Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionDeny}},
-			Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-			Dst4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-			Src6s:         []xnetip.BiContiguous{filter.UnspecifiedIPv6},
-			Dst6s:         []xnetip.BiContiguous{filter.UnspecifiedIPv6},
-			ProtoRanges:   filter.ProtoRanges{{From: 0, To: 0xffff}},
-			SrcPortRanges: filter.PortRanges{{From: 0, To: 65535}},
-			DstPortRanges: filter.PortRanges{{From: 0, To: 65535}},
+			Kind:        aclshm.RuleKindL3,
+			Actions:     []aclshm.ACLAction{{Kind: aclshm.ActionDeny}},
+			Src4s:       []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+			Dst4s:       []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+			Src6s:       []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+			Dst6s:       []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+			ProtoRanges: filter.ProtoRanges{{To: 255}},
 		},
 	}
 }

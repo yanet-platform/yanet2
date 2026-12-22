@@ -25,13 +25,7 @@ import (
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 )
 
-// The protocols of IP the rules of the tests match.
-const (
-	protoICMPv4 = 1
-	protoTCP    = 6
-	protoUDP    = 17
-	protoGRE    = 47
-)
+const protoGRE = 47
 
 // The rule actions the tests build rules of.
 var (
@@ -56,18 +50,19 @@ func counted(kind uint32) []aclshm.ACLAction {
 	return []aclshm.ACLAction{{Kind: aclshm.ActionCount}, {Kind: kind}}
 }
 
-// protocol returns the protocol ranges of one protocol with any subtype.
-func protocol(proto uint8) filter.ProtoRanges {
-	return filter.ProtoRanges{filter.NewProtoRange(proto, filter.AnySubtype())}
-}
+var (
+	tcpHeader = &aclpb.Transport{Protocol: &aclpb.Transport_Tcp{Tcp: &aclpb.Tcp{}}}
+	udpHeader = &aclpb.Transport{Protocol: &aclpb.Transport_Udp{Udp: &aclpb.Udp{}}}
+	synHeader = &aclpb.Transport{Protocol: &aclpb.Transport_Tcp{Tcp: &aclpb.Tcp{Syn: new(true), Ack: new(false)}}}
+)
 
 // anyPorts is the explicit whole port domain of an unrestricted side:
 // an empty side matches nothing.
 var anyPorts = filter.PortRanges{{From: 0, To: 65535}}
 
-// anyProtos is the explicit whole encoded protocol domain of a rule
+// anyProtos is the explicit whole IP protocol domain of a rule
 // leaving the protocols unconstrained: an empty set matches nothing.
-var anyProtos = filter.ProtoRanges{{From: 0, To: 0xffff}}
+var anyProtos = filter.ProtoRanges{{From: 0, To: 255}}
 
 // mixedRules returns a ruleset of every path the build tells apart.
 //
@@ -81,51 +76,50 @@ func mixedRules() []aclshm.ACLRule {
 		{
 			Kind:    aclshm.RuleKindL4,
 			Actions: counted(aclshm.ActionAllow), Counter: "web", Devices: filter.Devices{{Name: "port0"}},
-			Src4s: clients4, Dst4s: servers4, ProtoRanges: protocol(protoTCP),
+			Src4s: clients4, Dst4s: servers4, Transports: []*aclpb.Transport{tcpHeader},
 			SrcPortRanges: anyPorts,
 			DstPortRanges: filter.PortRanges{{From: 80, To: 80}},
 		},
 		{
 			Kind:    aclshm.RuleKindL4,
 			Actions: counted(aclshm.ActionAllow), Src4s: any4, Dst4s: resolver4,
-			ProtoRanges:   append(protocol(protoUDP), filter.NewProtoRange(protoTCP, filter.ExactSubtype(0x02))),
+			Transports:    []*aclpb.Transport{udpHeader, synHeader},
 			SrcPortRanges: anyPorts, DstPortRanges: anyPorts,
 		},
 		{
 			Kind:    aclshm.RuleKindL4,
 			Actions: counted(aclshm.ActionAllow), Counter: "web", Src4s: any4, Dst4s: servers4,
-			ProtoRanges:   filter.ProtoRanges{filter.NewProtoRange(protoICMPv4, filter.ExactSubtype(8))},
+			Transports:    []*aclpb.Transport{{Protocol: &aclpb.Transport_Icmp{Icmp: &aclpb.Icmp{Types: &aclpb.IcmpTypes{Values: []uint32{8}}}}}},
 			SrcPortRanges: anyPorts, DstPortRanges: anyPorts,
 		},
 		{
 			Kind:    aclshm.RuleKindL4,
 			Actions: counted(aclshm.ActionDeny), Devices: filter.Devices{{Name: "port0"}, {Name: "port2"}},
 			Src6s: clients6, Dst6s: servers6,
-			ProtoRanges:   filter.ProtoRanges{filter.NewProtoRange(protoTCP, filter.ExactSubtype(0x02))},
+			Transports:    []*aclpb.Transport{synHeader},
 			SrcPortRanges: anyPorts, DstPortRanges: anyPorts,
 		},
 		{
 			Kind:    aclshm.RuleKindL4,
-			Actions: counted(aclshm.ActionAllow), Counter: "dns6", Src6s: any6, Dst6s: servers6, ProtoRanges: protocol(protoUDP),
+			Actions: counted(aclshm.ActionAllow), Counter: "dns6", Src6s: any6, Dst6s: servers6, Transports: []*aclpb.Transport{udpHeader},
 			SrcPortRanges: filter.PortRanges{{From: 53, To: 53}}, DstPortRanges: anyPorts,
 		},
 		{
-			Kind:    aclshm.RuleKindL4,
+			Kind:    aclshm.RuleKindL3,
 			Actions: counted(aclshm.ActionAllow), Counter: "tunnels", Src4s: clients4, Dst4s: servers4,
-			Src6s: clients6, Dst6s: servers6, ProtoRanges: protocol(protoGRE),
-			SrcPortRanges: anyPorts, DstPortRanges: anyPorts,
+			Src6s: clients6, Dst6s: servers6, ProtoRanges: filter.ProtoRanges{{From: protoGRE, To: protoGRE}},
 		},
 		{
-			Kind:    aclshm.RuleKindL4,
+			Kind:    aclshm.RuleKindL3,
 			Actions: counted(aclshm.ActionDeny), Counter: "fragments",
 			Src4s: any4, Dst4s: any4, ProtoRanges: anyProtos,
 			Fragment: filter.FragmentFrag,
 		},
 		{
-			Kind:    aclshm.RuleKindL4,
+			Kind:    aclshm.RuleKindL3,
 			Actions: counted(aclshm.ActionDeny), Counter: "rest",
 			Src4s: any4, Dst4s: any4, Src6s: any6, Dst6s: any6,
-			ProtoRanges: anyProtos, SrcPortRanges: anyPorts, DstPortRanges: anyPorts,
+			ProtoRanges: anyProtos,
 		},
 	}
 }
@@ -202,14 +196,14 @@ func Test_NewConfig_RefusesInvalidRequest(t *testing.T) {
 		},
 		{
 			name: "IP protocol number exceeds one byte",
-			rule: aclshm.ACLRule{Kind: aclshm.RuleKindL4, Src4s: any4, Transports: []*aclpb.Transport{{Protocol: &aclpb.Transport_IpProtocol{IpProtocol: 256}}}},
+			rule: aclshm.ACLRule{Kind: aclshm.RuleKindL3, Src4s: any4, ProtoRanges: filter.ProtoRanges{{To: 256}}},
 			want: aclshm.ErrInvalidRule,
 		},
 		{
-			name: "legacy ranges and typed transports on the same IP rule",
+			name: "IP ranges and typed transports on the same IP rule",
 			rule: aclshm.ACLRule{
 				Kind:  aclshm.RuleKindL4,
-				Src4s: any4, Dst4s: any4, ProtoRanges: protocol(protoUDP),
+				Src4s: any4, Dst4s: any4, ProtoRanges: anyProtos,
 				Transports: []*aclpb.Transport{{Protocol: &aclpb.Transport_Udp{Udp: &aclpb.Udp{}}}},
 			},
 			want: aclshm.ErrInvalidRule,
@@ -529,11 +523,11 @@ var allPorts = filter.PortRanges{{From: 0, To: 65535}}
 
 // catchAllProto alternates the rules between TCP and UDP, so the port
 // restricted rules give both transport paths a root joint to pin.
-func catchAllProto(idx int) filter.ProtoRanges {
+func catchAllProto(idx int) []*aclpb.Transport {
 	if idx%2 == 0 {
-		return protocol(protoTCP)
+		return []*aclpb.Transport{tcpHeader}
 	}
-	return protocol(protoUDP)
+	return []*aclpb.Transport{udpHeader}
 }
 
 // catchAllRuleset builds the port restricted rules followed by the
@@ -553,7 +547,7 @@ func catchAllRuleset() []aclshm.ACLRule {
 			Kind:          aclshm.RuleKindL4,
 			Devices:       devices,
 			Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionDeny}},
-			ProtoRanges:   catchAllProto(idx),
+			Transports:    catchAllProto(idx),
 			SrcPortRanges: allPorts,
 			DstPortRanges: filter.PortRanges{{From: port, To: port}},
 			Src6s:         shared,
@@ -568,7 +562,7 @@ func catchAllRuleset() []aclshm.ACLRule {
 			Kind:          aclshm.RuleKindL4,
 			Devices:       devices,
 			Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
-			ProtoRanges:   catchAllProto(idx),
+			Transports:    catchAllProto(idx),
 			SrcPortRanges: allPorts,
 			DstPortRanges: allPorts,
 			Src6s:         []xnetip.BiContiguous{network},

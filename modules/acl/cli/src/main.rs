@@ -35,10 +35,47 @@ pub mod aclpb {
     tonic::include_proto!("modules.acl.controlplane.aclpb.v1");
 }
 
-fn reject_file_transports<'de, D: Deserializer<'de>>(_: D) -> Result<Vec<aclpb::Transport>, D::Error> {
-    Err(de::Error::custom(
-        "transports is unsupported in ACL files. Use proto_ranges instead",
-    ))
+// A transport is a single-key map in both YAML and JSON.
+impl Serialize for aclpb::Transport {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use aclpb::transport::Protocol;
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(1))?;
+        match &self.protocol {
+            Some(Protocol::Tcp(tcp)) => map.serialize_entry("tcp", tcp)?,
+            Some(Protocol::Udp(udp)) => map.serialize_entry("udp", udp)?,
+            Some(Protocol::Icmp(icmp)) => map.serialize_entry("icmp", icmp)?,
+            Some(Protocol::Icmpv6(icmp)) => map.serialize_entry("icmpv6", icmp)?,
+            None => return Err(serde::ser::Error::custom("transport protocol required")),
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for aclpb::Transport {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use aclpb::transport::Protocol;
+        #[derive(Deserialize)]
+        #[serde(untagged, deny_unknown_fields)]
+        enum Condition {
+            Tcp { tcp: aclpb::Tcp },
+            Udp { udp: aclpb::Udp },
+            Icmp { icmp: aclpb::Icmp },
+            Icmpv6 { icmpv6: aclpb::Icmp },
+        }
+        let protocol = match Condition::deserialize(deserializer)? {
+            Condition::Tcp { tcp } => Protocol::Tcp(tcp),
+            Condition::Udp { udp } => Protocol::Udp(udp),
+            Condition::Icmp { icmp } => Protocol::Icmp(icmp),
+            Condition::Icmpv6 { icmpv6 } => Protocol::Icmpv6(icmpv6),
+        };
+        if let Protocol::Icmp(i) | Protocol::Icmpv6(i) = &protocol
+            && i.types.as_ref().is_some_and(|t| t.values.iter().any(|v| *v > 255))
+        {
+            return Err(de::Error::custom("ICMP type outside 0..255"));
+        }
+        Ok(Self { protocol: Some(protocol) })
+    }
 }
 
 /// Serializes an action kind as its declared name, an undeclared number as
@@ -226,6 +263,23 @@ fn deserialize_rules<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<R
         return Err(de::Error::custom(format!(
             "rules[{idx}] requires an explicit L2, L3 or L4 kind"
         )));
+    }
+    for (idx, rule) in rules.iter().enumerate() {
+        let ip = !rule.proto_ranges.is_empty() || rule.fragment.is_some();
+        let transport =
+            !rule.transports.is_empty() || !rule.src_port_ranges.is_empty() || !rule.dst_port_ranges.is_empty();
+        let networks = !rule.sources4.is_empty()
+            || !rule.destinations4.is_empty()
+            || !rule.sources6.is_empty()
+            || !rule.destinations6.is_empty();
+        if (ip && rule.kind != aclpb::RuleKind::L3 as i32)
+            || (transport && rule.kind != aclpb::RuleKind::L4 as i32)
+            || (networks && rule.kind == aclpb::RuleKind::L2 as i32)
+            || rule.proto_ranges.iter().any(|r| r.from > r.to || r.to > 255)
+            || rule.fragment.as_ref().is_some_and(|f| !(0..=2).contains(&f.kind))
+        {
+            return Err(de::Error::custom(format!("rules[{idx}] invalid layer conditions")));
+        }
     }
     Ok(rules)
 }
@@ -746,26 +800,28 @@ mod test {
         assert!(config.rules.is_empty());
     }
 
-    /// Verifies that non-initial fragments ignore the transport byte but
-    /// retain the IP protocol restriction.
     #[test]
-    fn test_fragment_rule_ignores_udp_subtype() {
+    fn test_layer_conditions_round_trip() {
         let yaml = r#"
 rules:
-  - kind: RULE_KIND_L4
+  - kind: RULE_KIND_L3
     actions: [{kind: ACTION_KIND_PASS}]
     sources4: [10.0.0.0/8]
     destinations4: [0.0.0.0/0]
     fragment: {kind: 2}
-    proto_ranges: [{from: 4353, to: 4353}]
+    proto_ranges: [{from: 17, to: 17}]
+  - kind: RULE_KIND_L4
+    transports: [{tcp: {syn: true, ack: false}}, {udp: {}}, {icmp: {types: {values: [8]}}}, {icmpv6: {}}]
 "#;
-        let mut config: ACLConfig = serde_yaml::from_str(yaml).unwrap();
-        let rule = &mut config.rules[0];
-        let line = RuleLine::new(rule, false).to_string();
+        let config: ACLConfig = serde_yaml::from_str(yaml).unwrap();
+        let line = RuleLine::new(&config.rules[0], false).to_string();
         assert!(line.contains("udp from 10.0.0.0/8 to any"), "{line}");
-        rule.fragment = None;
-        let line = RuleLine::new(rule, false).to_string();
-        assert!(!line.contains("udp from"), "{line}");
+        let saved = serde_yaml::to_string(&config).unwrap();
+        let restored: ACLConfig = serde_yaml::from_str(&saved).unwrap();
+        assert_eq!(config.rules, restored.rules);
+        for invalid in ["{udp: {}, tcp: {}}", "{any: {}}", "{icmp: {types: {values: [256]}}}"] {
+            assert!(serde_yaml::from_str::<aclpb::Transport>(invalid).is_err());
+        }
     }
 
     /// Verifies that L3 needs a complete address pair, L4 also needs
@@ -779,6 +835,7 @@ rules:
   - kind: RULE_KIND_L3
     sources4: [10.0.0.0/8]
     destinations4: [0.0.0.0/0]
+    proto_ranges: [{from: 0, to: 255}]
   - kind: RULE_KIND_L4
     sources4: [10.0.0.0/8]
     destinations4: [0.0.0.0/0]

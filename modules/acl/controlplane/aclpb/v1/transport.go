@@ -5,29 +5,15 @@ import (
 	"fmt"
 	"reflect"
 
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
 
-// ValidateTransports checks the rule before its transport conditions are
-// compiled or converted to legacy protocol ranges.
-func (m *Rule) ValidateTransports() error {
-	return ValidateTransports(m.GetTransports(), len(m.GetProtoRanges()))
-}
-
-// ValidateTransports checks that a rule uses one protocol representation.
-func ValidateTransports(transports []*Transport, protoRangeCount int) error {
-	if len(transports) == 0 {
-		return nil
-	}
-	if protoRangeCount != 0 {
-		return errors.New("transports and proto_ranges cannot both be set")
-	}
+// ValidateTransports rejects malformed conditions before compilation.
+func ValidateTransports(transports []*Transport) error {
 	for idx, transport := range transports {
 		if err := transport.Validate(); err != nil {
 			return fmt.Errorf("transports[%d]: %w", idx, err)
-		}
-		if transport.GetAny() != nil && len(transports) != 1 {
-			return fmt.Errorf("transports[%d]: any must be the sole alternative", idx)
 		}
 	}
 	return nil
@@ -70,13 +56,6 @@ func (m *Transport) Validate() error {
 		return conditionError("icmp", p.Icmp.Validate())
 	case *Transport_Icmpv6:
 		return conditionError("icmpv6", p.Icmpv6.Validate())
-	case *Transport_IpProtocol:
-		if p.IpProtocol > 255 {
-			return errors.New("ip_protocol must be in 0..255")
-		}
-		return nil
-	case *Transport_Any:
-		return conditionError("any", checkCondition(p.Any))
 	default:
 		return errors.New("protocol is required")
 	}
@@ -113,4 +92,13 @@ func (m *Tcp) Flags() (value, mask uint8) {
 		}
 	}
 	return value, mask
+}
+
+// MarshalJSON keeps the oneof field name in configuration documents.
+func (m *Transport) MarshalJSON() ([]byte, error) {
+	return protojson.Marshal(m)
+}
+
+func (m *Transport) UnmarshalJSON(data []byte) error {
+	return protojson.Unmarshal(data, m)
 }

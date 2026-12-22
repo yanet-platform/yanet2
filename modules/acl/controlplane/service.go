@@ -10,7 +10,6 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-
 	"google.golang.org/protobuf/proto"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
@@ -335,7 +334,7 @@ func (m *ACLService) UpdateConfig(
 	rules := req.GetRules()
 
 	for idx, rule := range rules {
-		if err := rule.ValidateTransports(); err != nil {
+		if err := rule.ValidateConditions(); err != nil {
 			return nil, status.Errorf(codes.InvalidArgument, "rules[%d]: %v", idx, err)
 		}
 	}
@@ -371,12 +370,12 @@ func (m *ACLService) ShowConfig(
 
 	response := &aclpb.ShowConfigResponse{
 		Name:          name,
-		Rules:         rulesForShow(config.Rules()),
+		Rules:         config.Rules(),
 		FwtableNameV4: config.Fw4MapName(),
 		FwtableNameV6: config.Fw6MapName(),
 	}
 
-	return response, nil
+	return proto.CloneOf(response), nil
 }
 
 func (m *ACLService) ListConfigs(

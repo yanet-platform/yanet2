@@ -93,6 +93,14 @@ export const FRAGMENT_KIND_FROM_NAME: Readonly<Record<string, number>> = {
     FRAGMENT_KIND_FRAG: FragmentKind.FRAGMENT_KIND_FRAG,
 };
 
+export const TCP_FLAGS = ['fin', 'syn', 'rst', 'psh', 'ack', 'urg', 'ece', 'cwr'] as const;
+type Icmp = { types?: { values?: number[] } };
+export type Transport =
+    | { tcp: Partial<Record<typeof TCP_FLAGS[number], boolean>> }
+    | { udp: Record<string, never> }
+    | { icmp: Icmp }
+    | { icmpv6: Icmp };
+
 export interface Rule {
     kind?: RuleKind;
     fragment?: Fragment;
@@ -106,6 +114,7 @@ export interface Rule {
     sources6?: string[];
     destinations4?: string[];
     destinations6?: string[];
+    transports?: Transport[];
     proto_ranges?: ProtoRange[];
     src_port_ranges?: PortRange[];
     dst_port_ranges?: PortRange[];

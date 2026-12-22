@@ -2,7 +2,6 @@ package acl_test
 
 import (
 	"encoding/binary"
-	"github.com/yanet-platform/xnetip"
 	"net"
 	"testing"
 	"time"
@@ -11,6 +10,7 @@ import (
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/require"
+	"github.com/yanet-platform/xnetip"
 
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
@@ -129,20 +129,18 @@ func seedV4State(
 // reverse direction has state in the linked fwtable.
 func checkStateDeny4Rule() aclshm.ACLRule {
 	return aclshm.ACLRule{
-		Kind: aclshm.RuleKindL4,
+		Kind: aclshm.RuleKindL3,
 		Actions: []aclshm.ACLAction{
 			{Kind: aclshm.ActionCheckState},
 			{Kind: aclshm.ActionDeny},
 		},
-		Devices:       filter.Devices{{Name: "port0"}},
-		Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		Dst4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		Src6s:         []xnetip.BiContiguous{},
-		Dst6s:         []xnetip.BiContiguous{},
-		SrcPortRanges: allPorts,
-		DstPortRanges: allPorts,
-		ProtoRanges:   udpProto,
-		Fragment:      filter.FragmentAny,
+		Devices:     filter.Devices{{Name: "port0"}},
+		Src4s:       []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+		Dst4s:       []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+		Src6s:       []xnetip.BiContiguous{},
+		Dst6s:       []xnetip.BiContiguous{},
+		ProtoRanges: filter.ProtoRanges{{From: 17, To: 17}},
+		Fragment:    filter.FragmentAny,
 	}
 }
 

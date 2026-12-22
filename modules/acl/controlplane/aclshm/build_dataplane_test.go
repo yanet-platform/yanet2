@@ -20,6 +20,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
+	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 )
 
@@ -254,7 +255,7 @@ func Test_UpdateModules_RefusesSlicePastItsExtents(t *testing.T) {
 	// Only IPv6 networks longer than 64 bits fill the table that joins the
 	// halves of an address.
 	host6 := []xnetip.BiContiguous{xnetip.MustParseBiContiguous("2001:db8:1::1/128")}
-	rules := append(mixedRules(), aclshm.ACLRule{Kind: aclshm.RuleKindL3, Actions: counted(aclshm.ActionAllow), Src6s: host6, Dst6s: host6})
+	rules := append(mixedRules(), aclshm.ACLRule{Kind: aclshm.RuleKindL3, ProtoRanges: anyProtos, Actions: counted(aclshm.ActionAllow), Src6s: host6, Dst6s: host6})
 	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "")
 	require.NoError(t, err)
 
@@ -316,14 +317,14 @@ func benchmarkRules(count int) []aclshm.ACLRule {
 	rules := make([]aclshm.ACLRule, 0, count)
 	for idx := range count - 1 {
 		rule := aclshm.ACLRule{
-			Kind:        aclshm.RuleKindL4,
-			Actions:     allow,
-			Counter:     fmt.Sprintf("rule%d", idx%64),
-			Src4s:       []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4(fmt.Sprintf("10.%d.%d.0/24", idx/256%256, idx%256))},
-			Dst4s:       servers4,
-			Src6s:       []xnetip.BiContiguous{xnetip.MustParseBiContiguous(fmt.Sprintf("2001:db8:%x::/48", idx))},
-			Dst6s:       servers6,
-			ProtoRanges: protocol(protoTCP),
+			Kind:       aclshm.RuleKindL4,
+			Actions:    allow,
+			Counter:    fmt.Sprintf("rule%d", idx%64),
+			Src4s:      []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4(fmt.Sprintf("10.%d.%d.0/24", idx/256%256, idx%256))},
+			Dst4s:      servers4,
+			Src6s:      []xnetip.BiContiguous{xnetip.MustParseBiContiguous(fmt.Sprintf("2001:db8:%x::/48", idx))},
+			Dst6s:      servers6,
+			Transports: []*aclpb.Transport{tcpHeader},
 		}
 		// The unrestricted sides are spelled explicitly: an empty
 		// condition set matches nothing and the benchmark must keep
@@ -337,10 +338,10 @@ func benchmarkRules(count int) []aclshm.ACLRule {
 		rules = append(rules, rule)
 	}
 	return append(rules, aclshm.ACLRule{
-		Kind:    aclshm.RuleKindL4,
+		Kind:    aclshm.RuleKindL3,
 		Actions: deny, Counter: "rest",
 		Src4s: any4, Dst4s: any4, Src6s: any6, Dst6s: any6,
-		ProtoRanges: anyProtos, SrcPortRanges: anyPorts, DstPortRanges: anyPorts,
+		ProtoRanges: anyProtos,
 	})
 }
 
@@ -393,10 +394,10 @@ func Test_NewConfig_ExplicitLayers(t *testing.T) {
 		{Kind: aclshm.RuleKindL3, Counter: "empty family"},
 		{Kind: aclshm.RuleKindL3, Counter: "crossed", Src4s: any4, Dst6s: any6},
 		{Kind: aclshm.RuleKindL4, Counter: "empty protocol", Src4s: any4, Dst4s: any4, SrcPortRanges: anyPorts, DstPortRanges: anyPorts},
-		{Kind: aclshm.RuleKindL4, Counter: "empty ports", Src4s: any4, Dst4s: any4, ProtoRanges: protocol(protoUDP), DstPortRanges: anyPorts},
-		{Kind: aclshm.RuleKindL4, Counter: "udp", Src4s: any4, Dst4s: any4, ProtoRanges: protocol(protoUDP), SrcPortRanges: anyPorts, DstPortRanges: anyPorts},
-		{Kind: aclshm.RuleKindL4, Counter: "gre", Src4s: any4, Dst4s: any4, ProtoRanges: append(protocol(protoUDP), protocol(47)...)},
-		{Kind: aclshm.RuleKindL3, Counter: "network", Src6s: any6, Dst6s: any6},
+		{Kind: aclshm.RuleKindL4, Counter: "empty ports", Src4s: any4, Dst4s: any4, Transports: []*aclpb.Transport{udpHeader}, DstPortRanges: anyPorts},
+		{Kind: aclshm.RuleKindL4, Counter: "udp", Src4s: any4, Dst4s: any4, Transports: []*aclpb.Transport{udpHeader}, SrcPortRanges: anyPorts, DstPortRanges: anyPorts},
+		{Kind: aclshm.RuleKindL3, Counter: "gre", Src4s: any4, Dst4s: any4, ProtoRanges: filter.ProtoRanges{{From: 47, To: 47}}},
+		{Kind: aclshm.RuleKindL3, Counter: "network", ProtoRanges: anyProtos, Src6s: any6, Dst6s: any6},
 		{Kind: aclshm.RuleKindL2, Counter: "fallback"},
 	}
 	for idx := range rules {
