@@ -13,9 +13,9 @@
  *
  * The map and the rows after it lie in one virtual slice of the entity that
  * owns the table, none holding a pointer. The mount of the entity gives the
- * slice its address, the base of the map, and the rows start v_dim cells
- * after it. A lookup reads the compact class of its left class, then the cell
- * at compact * h_dim + h_idx from the first row.
+ * slice its address, the base of the map, and the first row starts where the
+ * map ends. A lookup reads the compact class of its left class from the map,
+ * then the cell of its right class in the row of that compact class.
  */
 
 #include <stdint.h>
@@ -33,11 +33,11 @@ struct rule_table {
 	uint32_t class_count;
 	// The class map, then the rows.
 	//
-	// The first v_dim cells resolve the original left class of the packet
-	// to its compact class - the interned row it shares with every class
-	// of an equal first-match row. The class_count * h_dim cells after
-	// them are the rules of the compact class rows, row after row, each
-	// spanning the whole right class space.
+	// The map has a cell for each original left class of the packet, its
+	// compact class - the interned row it shares with every class of an
+	// equal first-match row. The cells after the map are the rules of the
+	// compact class rows, row after row, each spanning the whole right
+	// class space.
 	struct shm_vmap_desc cells;
 };
 

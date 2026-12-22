@@ -99,7 +99,7 @@ lpm_check(const struct lpm *lpm) {
 }
 
 /*
- * Checks the cells of a table whose dimensions give it cell_count of them. A
+ * Checks that the cells of a table are as many as its dimensions give it. A
  * zeroed table passes.
  *
  * Returns zero, or -EINVAL to refuse the generation when the cells are of

@@ -142,7 +142,7 @@ struct TableRef<'p> {
 }
 
 impl<'p> TableRef<'p> {
-    /// The table of `v_dim` rows of `h_dim` cells.
+    /// The table of the cells, row after row, of the given dimensions.
     ///
     /// Refuses the generation with `EINVAL` for cells of another count.
     #[inline]
@@ -303,9 +303,9 @@ pub struct RuleTable {
     _pad: u32,
     /// The class map, then the rows.
     ///
-    /// The first `v_dim` cells are the row of the rules of each left class,
-    /// which the left classes of one first-match row share. The others are
-    /// the `class_count` rows of `h_dim` rules.
+    /// The map has a cell for each left class: its row of rules, which the
+    /// left classes of one first-match row share. The rows follow one after
+    /// another, each with a rule for every right class.
     cells: Cells,
 }
 
@@ -330,8 +330,8 @@ struct RuleTableRef<'p> {
 }
 
 impl<'p> RuleTableRef<'p> {
-    /// The table of a class map of `v_dim` cells and, after it, `class_count`
-    /// rows of `h_dim` rules.
+    /// The table of the cells of a class map and, after it, of the rows, of
+    /// the given dimensions.
     ///
     /// Refuses the generation with `EINVAL` for cells of another count.
     #[inline]
