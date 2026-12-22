@@ -5,6 +5,7 @@ package sdk
 import (
 	"cmp"
 	"fmt"
+	"iter"
 	"math"
 	"math/bits"
 	"slices"
@@ -45,31 +46,69 @@ func (m *MappedVSlice[T]) Close() error {
 	return region.Close()
 }
 
+// maxExtents is the most extents one table holds, itself a single block.
+const maxExtents = shmalloc.MaxSize / uint64(unsafe.Sizeof(shm.VMapExtent{}))
+
+// The largest block and a full extent table fit the 32-bit words of an extent.
+const (
+	_ = uint32(shmalloc.MaxSize)
+	_ = uint32(maxExtents)
+)
+
+// BuildContext is what virtual slices are built from: the memory context they
+// allocate from and the slice list of the configuration item they belong to.
+//
+// It lives in Go memory only and is passed by value. It comes from an item, so
+// one item's memory never pairs with another's list. The zero value belongs to
+// no item, and a build from it is refused.
+type BuildContext struct {
+	memory *layout.MemoryContext
+	vmaps  *layout.ShmVmapList
+}
+
+// ForEntity returns the build context of an initialized module, object or
+// device, which allocates from the item's own memory context.
+func ForEntity(entity *layout.CpEntity) BuildContext {
+	return BuildContext{memory: &entity.MemoryContext, vmaps: &entity.Vmaps}
+}
+
+// InitChild initializes a memory context under this one, with the given name,
+// and returns the build context of the same item that allocates from it.
+//
+// The build context must come from an item, since the zero value has no memory
+// context to put the child under. The caller finalises the child after it
+// frees the slices built from it.
+func (m BuildContext) InitChild(context *layout.MemoryContext, name string) BuildContext {
+	shmalloc.ContextInitFrom(context, m.memory, name)
+	return BuildContext{memory: context, vmaps: m.vmaps}
+}
+
 // BuildZeroedVSlice initializes a fresh descriptor in its final shared-memory
 // location with the requested number of zeroed elements.
 //
 // A request takes one linear block when it fits a backing page, or when
 // page-aligned extents would charge no fewer pages than that block. The
-// descriptor then stays unlinked from the owning entity and the dataplane
-// never remaps it. Any other request, or one whose block no free memory
-// serves, splits greedily into power-of-two extents of whole pages, links
-// onto the owning entity for the lifetime of the slice. Splitting
-// follows the mapping policy the dataplane publishes to the entity's agent.
-// Without an agent, or on pages too large to split a slice at, only requests
-// that fit a single block are taken, and a larger one is refused as invalid
-// configuration input. Elements follow the payload rule of the virtual slice
-// descriptor. A failed build leaves the descriptor empty and returns every
-// allocated byte to the allocation context.
-func BuildZeroedVSlice[T any](
-	ctx *layout.MemoryContext,
-	entity *layout.CpEntity,
-	field *shm.VSlice[T],
-	elemLen uint64,
-) error {
-	if ctx == nil || field == nil {
-		return fmt.Errorf("%w: missing memory context or target descriptor", ErrInvalidArgument)
+// descriptor then stays unlinked and the dataplane never remaps it. Any other
+// request, or one whose block no free memory serves, splits greedily into
+// power-of-two extents of whole pages, and the descriptor links onto the list
+// of its configuration item for the lifetime of the slice.
+//
+// A zero build context is refused with ErrInvalidArgument for any length,
+// since no dataplane would map the slice. An item whose dataplane maps no
+// slices, or has pages too large to split a slice at, takes only requests that
+// fit a single block, and a larger one is refused as invalid configuration
+// input. Elements follow the payload rule of the virtual slice descriptor. A
+// failed build leaves the descriptor empty and returns every allocated byte to
+// the memory context. Builds and frees of one item's slices, through any of
+// its contexts, share an unlocked list and must not run concurrently.
+func (m BuildContext) BuildZeroedVSlice[T any](field *shm.VSlice[T], elemLen uint64) error {
+	if field == nil {
+		return fmt.Errorf("%w: missing target descriptor", ErrInvalidArgument)
 	}
 	*field = shm.VSlice[T]{}
+	if m.memory == nil {
+		return fmt.Errorf("%w: a zero build context belongs to no configuration item", ErrInvalidArgument)
+	}
 	if elemLen == 0 {
 		return nil
 	}
@@ -85,27 +124,29 @@ func BuildZeroedVSlice[T any](
 	}
 	rawBytes := elemLen * elementSize
 
-	pageSize, splittable := vmapPolicy(entity)
+	descriptor := (*layout.ShmVmapDesc)(unsafe.Pointer(field))
+	pageSize := m.vmaps.PageSize
+	splittable := splitsAt(pageSize)
 	if !splittable && rawBytes > shmalloc.MaxSize {
 		return errPastOneBlock(rawBytes)
 	}
 	if !splittable || singleBlockFits(rawBytes, pageSize) {
-		if block := shmalloc.ContextAlloc(ctx, uintptr(rawBytes)); block != nil {
-			return fillVSlice(ctx, field, []extentBlock{{block, rawBytes}}, elemLen)
+		if block := shmalloc.ContextAlloc(m.memory, uintptr(rawBytes)); block != nil {
+			return m.fill(descriptor, []extentBlock{{block, rawBytes}}, elemLen)
 		}
 		if !splittable || rawBytes <= pageSize {
 			return shmalloc.ErrNoMemory
 		}
 	}
-	return buildSplitVSlice(ctx, entity, field, rawBytes, elemLen, pageSize)
+	return m.buildSplit(descriptor, rawBytes, elemLen)
 }
 
 // ChargeVSlice returns the bytes BuildZeroedVSlice takes from the
 // allocator's free lists for count values of T when every block it asks for
 // is free: the block or extents and the extent table. The page size is the
-// one the entity's dataplane splits slices at, its VmapPageSize, and zero
-// for an entity that maps none. It refuses the counts BuildZeroedVSlice
-// refuses under that page size, with the same errors.
+// one the dataplane splits slices at, its VmapPageSize, and zero for one
+// that maps none. It refuses the counts BuildZeroedVSlice refuses under that
+// page size, with the same errors.
 func ChargeVSlice[T any](count, pageSize uint64) (uint64, error) {
 	if count == 0 {
 		return 0, nil
@@ -116,8 +157,7 @@ func ChargeVSlice[T any](count, pageSize uint64) (uint64, error) {
 	}
 	rawBytes := count * elementSize
 	extent := uint64(unsafe.Sizeof(shm.VMapExtent{}))
-	splittable := pageSize != 0 && pageSize&(pageSize-1) == 0 && pageSize <= shmalloc.MaxAlign
-	if !splittable || singleBlockFits(rawBytes, pageSize) {
+	if !splitsAt(pageSize) || singleBlockFits(rawBytes, pageSize) {
 		if rawBytes > shmalloc.MaxSize {
 			return 0, errPastOneBlock(rawBytes)
 		}
@@ -128,7 +168,7 @@ func ChargeVSlice[T any](count, pageSize uint64) (uint64, error) {
 	}
 	needBytes := alignUp(rawBytes, pageSize)
 	extents := needBytes/shmalloc.MaxSize + uint64(bits.OnesCount64(needBytes%shmalloc.MaxSize))
-	if extents > shmalloc.MaxSize/extent {
+	if extents > maxExtents {
 		return 0, fmt.Errorf("%w: %d bytes need more extents than one extent table holds", ErrInvalidArgument, needBytes)
 	}
 	return needBytes + uint64(shmalloc.Charge(uintptr(extents*extent))), nil
@@ -144,6 +184,15 @@ func errPastOneBlock(rawBytes uint64) error {
 		"%w: %w: %d bytes exceed one block and the dataplane maps no multi-extent slices",
 		cpconfig.ErrInvalidInput, ErrInvalidArgument, rawBytes,
 	)
+}
+
+// splitsAt reports whether slices split into extents of whole pages of that
+// size.
+//
+// A dataplane that maps no slices publishes none, and extents of pages beyond
+// the allocator's alignment guarantee could not be mapped.
+func splitsAt(pageSize uint64) bool {
+	return pageSize != 0 && pageSize&(pageSize-1) == 0 && pageSize <= shmalloc.MaxAlign
 }
 
 // singleBlockFits reports whether one block serves a request at no more
@@ -173,58 +222,47 @@ type extentBlock struct {
 	Bytes   uint64
 }
 
-// freeExtentBlocks returns built blocks to the allocation context.
-func freeExtentBlocks(ctx *layout.MemoryContext, blocks []extentBlock) {
+// freeBlocks returns built blocks to the memory context.
+func (m BuildContext) freeBlocks(blocks []extentBlock) {
 	for _, block := range slices.Backward(blocks) {
-		shmalloc.ContextFree(ctx, block.Pointer, uintptr(block.Bytes))
+		shmalloc.ContextFree(m.memory, block.Pointer, uintptr(block.Bytes))
 	}
 }
 
-// fillVSlice zeroes the blocks and records them in a fresh extent table, or
-// frees them when no table can be allocated.
-func fillVSlice[T any](
-	ctx *layout.MemoryContext,
-	field *shm.VSlice[T],
-	blocks []extentBlock,
-	elemLen uint64,
-) error {
-	extents, ok := shmalloc.AllocArray[shm.VMapExtent](ctx, uint64(len(blocks)))
+// fill zeroes the blocks and records them in a fresh extent table, or frees
+// them when no table can be allocated.
+func (m BuildContext) fill(descriptor *layout.ShmVmapDesc, blocks []extentBlock, elemLen uint64) error {
+	extents, ok := shmalloc.AllocArray[layout.ShmVmapExtent](m.memory, uint64(len(blocks)))
 	if !ok {
-		freeExtentBlocks(ctx, blocks)
+		m.freeBlocks(blocks)
 		return shmalloc.ErrNoMemory
 	}
+	clear(extents)
 	for idx, block := range blocks {
 		clear(unsafe.Slice((*byte)(block.Pointer), block.Bytes))
 		extents[idx].Block.Set((*byte)(block.Pointer))
-		extents[idx].Bytes = block.Bytes
+		extents[idx].Bytes = uint32(block.Bytes)
 	}
-	field.Extents.Set(&extents[0])
-	field.ExtentCount = uint64(len(blocks))
-	field.ElemLen = elemLen
+	extents[0].ExtentCount = uint32(len(extents))
+	descriptor.Extents.Set(&extents[0])
+	descriptor.ElemLen = elemLen
 	return nil
 }
 
-// buildSplitVSlice decomposes a request into page-aligned power-of-two
-// extents and links the descriptor onto its owning entity.
+// buildSplit decomposes a request into power-of-two extents aligned to the
+// item's page size and links the descriptor onto the item's list.
 //
 // Each extent takes the largest block that fits the rest of the request,
 // falling back to smaller blocks down to one page when larger ones run out.
 // The extents are listed in address order, so blocks that follow one another
 // in shared memory map with one call. Any order of the fresh zeroed blocks
 // makes a valid view, since every extent spans whole pages.
-func buildSplitVSlice[T any](
-	ctx *layout.MemoryContext,
-	entity *layout.CpEntity,
-	field *shm.VSlice[T],
-	rawBytes uint64,
-	elemLen uint64,
-	pageSize uint64,
-) error {
+func (m BuildContext) buildSplit(descriptor *layout.ShmVmapDesc, rawBytes, elemLen uint64) error {
+	pageSize := m.vmaps.PageSize
 	if rawBytes > math.MaxUint64-(pageSize-1) {
 		return fmt.Errorf("%w: virtual slice byte length overflow", ErrInvalidArgument)
 	}
 	needBytes := alignUp(rawBytes, pageSize)
-	maxExtents := uint64(shmalloc.MaxSize) / uint64(unsafe.Sizeof(shm.VMapExtent{}))
 	minExtents := needBytes / shmalloc.MaxSize
 	if needBytes%shmalloc.MaxSize != 0 {
 		minExtents++
@@ -244,16 +282,16 @@ func buildSplitVSlice[T any](
 	size := uint64(shmalloc.MaxSize)
 	for remaining > 0 {
 		if uint64(len(blocks)) >= maxExtents {
-			freeExtentBlocks(ctx, blocks)
+			m.freeBlocks(blocks)
 			return fmt.Errorf("%w: extent count exceeds one extent table", ErrInvalidArgument)
 		}
 		for size > remaining && size > pageSize {
 			size >>= 1
 		}
-		block := shmalloc.ContextAlloc(ctx, uintptr(size))
+		block := shmalloc.ContextAlloc(m.memory, uintptr(size))
 		if block == nil {
 			if size == pageSize {
-				freeExtentBlocks(ctx, blocks)
+				m.freeBlocks(blocks)
 				return shmalloc.ErrNoMemory
 			}
 			size >>= 1
@@ -265,103 +303,82 @@ func buildSplitVSlice[T any](
 	slices.SortFunc(blocks, func(a, b extentBlock) int {
 		return cmp.Compare(uintptr(a.Pointer), uintptr(b.Pointer))
 	})
-	if err := fillVSlice(ctx, field, blocks, elemLen); err != nil {
+	if err := m.fill(descriptor, blocks, elemLen); err != nil {
 		return err
 	}
 
 	// A block freed concurrently may serve the whole request, which then
 	// needs no mapping.
 	if len(blocks) > 1 {
-		descriptor := (*layout.ShmVmapDesc)(unsafe.Pointer(field))
-		descriptor.Next.Set(entity.Vmaps.Get())
-		entity.Vmaps.Set(descriptor)
-		entity.VmapExtentCount += uint64(len(blocks))
+		linkDescriptor(m.vmaps, descriptor)
 	}
 	return nil
 }
 
-// vmapPolicy returns the backing page size for split slices.
-//
-// It reports false when the entity's agent publishes no dataplane policy or
-// the dataplane maps no multi-extent slices, as with backing pages beyond
-// the allocator's alignment guarantee.
-func vmapPolicy(entity *layout.CpEntity) (uint64, bool) {
-	if entity == nil {
-		return 0, false
+// linkDescriptor puts an unlinked descriptor at the head of its item's list.
+func linkDescriptor(list *layout.ShmVmapList, descriptor *layout.ShmVmapDesc) {
+	next := list.First.Get()
+	descriptor.Next.Set(next)
+	if next != nil {
+		next.Back.Set(&descriptor.Next)
 	}
-	owner := entity.Agent.Get()
-	if owner == nil {
-		return 0, false
-	}
-	dp := owner.DpConfig.Get()
-	if dp == nil {
-		return 0, false
-	}
-	pageSize := dp.VmapPageSize
-	if pageSize == 0 || pageSize&(pageSize-1) != 0 || pageSize > shmalloc.MaxAlign {
-		return 0, false
-	}
-	return pageSize, true
+	descriptor.Back.Set(&list.First)
+	list.First.Set(descriptor)
 }
 
-// unlinkVmapDescriptor removes a descriptor from its owning entity's list and
-// extent count, so an unpublished entity stays publishable after freeing one
-// of its slices.
+// unlinkDescriptor takes a descriptor out of the list it links onto, or
+// leaves an unlinked one as it is.
 //
-// Reports whether the descriptor was found and removed.
-func unlinkVmapDescriptor(entity *layout.CpEntity, target *layout.ShmVmapDesc, extentCount uint64) bool {
-	if entity == nil || target == nil {
-		return false
+// The link before it is all an unlink needs, so it takes constant time.
+func unlinkDescriptor(descriptor *layout.ShmVmapDesc) {
+	link := descriptor.Back.Get()
+	if link == nil {
+		return
 	}
-	var prev *layout.ShmVmapDesc
-	for curr := entity.Vmaps.Get(); curr != nil; curr = curr.Next.Get() {
-		if curr != target {
-			prev = curr
-			continue
-		}
-		next := curr.Next.Get()
-		if prev == nil {
-			entity.Vmaps.Set(next)
-		} else {
-			prev.Next.Set(next)
-		}
-		entity.VmapExtentCount -= min(extentCount, entity.VmapExtentCount)
-		if entity.Vmaps.IsNil() {
-			entity.VmapExtentCount = 0
-		}
-		return true
+	next := descriptor.Next.Get()
+	link.Set(next)
+	if next != nil {
+		next.Back.Set(link)
 	}
-	return false
 }
 
-// FreeVSlice returns every backing block and the extent table to the
-// allocation context, unlinks a multi-extent descriptor from its owning entity,
+// FreeVSlice takes a descriptor off its item's list, returns every backing
+// block and the extent table to the memory context the slice was built from,
 // and clears the descriptor.
 //
-// Empty and single-extent descriptors are handled without requiring an owner,
-// and repeated calls do nothing. A multi-extent descriptor requires the entity
-// that links it. Otherwise the free refuses with
-// ErrInvalidArgument without modifying the descriptor or freeing storage. The
-// caller must ensure no dataplane worker can still access the slice.
-func FreeVSlice[T any](ctx *layout.MemoryContext, entity *layout.CpEntity, field *shm.VSlice[T]) error {
-	if field == nil {
-		return nil
+// An empty descriptor is left as it is, so freeing twice is safe. The caller
+// frees the slice before it finalises the context and the item, and ensures no
+// dataplane worker can still access it. Frees and builds of one item's slices,
+// through any of its contexts, must not run concurrently.
+func FreeVSlice[T any](ctx *layout.MemoryContext, field *shm.VSlice[T]) {
+	unlinkDescriptor((*layout.ShmVmapDesc)(unsafe.Pointer(field)))
+	extents := field.ExtentTable()
+	for idx := len(extents) - 1; idx >= 0; idx-- {
+		block := unsafe.Pointer(extents[idx].Block.Get())
+		shmalloc.ContextFree(ctx, block, uintptr(extents[idx].Bytes))
 	}
-	if field.ExtentCount > 1 {
-		if !unlinkVmapDescriptor(entity, (*layout.ShmVmapDesc)(unsafe.Pointer(field)), field.ExtentCount) {
-			return fmt.Errorf("%w: multi-extent virtual slice is not linked on an entity with an agent", ErrInvalidArgument)
-		}
-	}
-	if start := field.Extents.Get(); start != nil && field.ExtentCount > 0 {
-		extents := unsafe.Slice(start, field.ExtentCount)
-		for idx := len(extents) - 1; idx >= 0; idx-- {
-			block := unsafe.Pointer(extents[idx].Block.Get())
-			shmalloc.ContextFree(ctx, block, uintptr(extents[idx].Bytes))
-		}
-		shmalloc.FreeArray(ctx, extents)
-	}
+	shmalloc.FreeArray(ctx, extents)
 	*field = shm.VSlice[T]{}
-	return nil
+}
+
+// VSliceExtents iterates over the elements of each extent of a slice, in
+// order, in linear shared memory, the last extent cut at the slice's length.
+//
+// It serves elements that never cross an extent bound: those of a slice in
+// one block, and those whose size divides the dataplane's page size. An empty
+// descriptor yields nothing.
+func VSliceExtents[T any](field *shm.VSlice[T]) iter.Seq[[]T] {
+	return func(yield func([]T) bool) {
+		extents := field.ExtentTable()
+		rest := field.ElemLen
+		for idx := range extents {
+			count := min(uint64(extents[idx].Bytes)/uint64(unsafe.Sizeof(*new(T))), rest)
+			if !yield(unsafe.Slice((*T)(unsafe.Pointer(extents[idx].Block.Get())), count)) {
+				return
+			}
+			rest -= count
+		}
+	}
 }
 
 // MapVSlice opens a scoped contiguous Go slice over a descriptor.
@@ -396,14 +413,14 @@ func MapVSlice[T any](instance *zone.Instance, field *shm.VSlice[T]) (*MappedVSl
 		)
 	}
 	needBytes := field.ElemLen * elementSize
-	if field.ExtentCount == 0 || field.Extents.IsNil() {
+	extents := field.ExtentTable()
+	if len(extents) == 0 {
 		return nil, fmt.Errorf("%w: descriptor without extents holds no %d-byte slice", ErrInvalidArgument, needBytes)
 	}
 
-	if field.ExtentCount == 1 {
-		extent := field.Extents.Get()
-		block := extent.Block.Get()
-		if block == nil || extent.Bytes < needBytes {
+	if len(extents) == 1 {
+		block := extents[0].Block.Get()
+		if block == nil || uint64(extents[0].Bytes) < needBytes {
 			return nil, fmt.Errorf("%w: single extent holds no %d-byte slice", ErrInvalidArgument, needBytes)
 		}
 		return &MappedVSlice[T]{
@@ -414,11 +431,9 @@ func MapVSlice[T any](instance *zone.Instance, field *shm.VSlice[T]) (*MappedVSl
 	if instance == nil {
 		return nil, fmt.Errorf("%w: multi-extent mapping requires an instance", ErrInvalidArgument)
 	}
-	extents := unsafe.Slice(
-		(*layout.ShmVmapExtent)(unsafe.Pointer(field.Extents.Get())),
-		field.ExtentCount,
+	region, err := instance.MapExtents(
+		unsafe.Slice((*layout.ShmVmapExtent)(unsafe.Pointer(&extents[0])), len(extents)),
 	)
-	region, err := instance.MapExtents(extents)
 	if err != nil {
 		return nil, fmt.Errorf("map %d extents: %w", len(extents), err)
 	}

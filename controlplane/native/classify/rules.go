@@ -23,9 +23,8 @@ import (
 // once, numbered by first appearance, and the class map gives every row
 // its stored one. The table takes a child memory context of the entity's
 // named name, its map a child of that titled classes, and its stored rows
-// one virtual slice of the entity, which owns the table. An entity
-// without an agent keeps the rows in one block. A failure frees the table
-// and leaves it zeroed.
+// one virtual slice of the entity, which owns the table. A failure frees
+// the table and leaves it zeroed.
 //
 // The count of the distinct rows is known only once every row is joined,
 // so the join takes two passes. The first numbers the rows and keeps the
@@ -41,20 +40,19 @@ func (m *Stage) JoinRules(right *Stage, members []bool, table *layout.RuleTable,
 	}
 	*table = layout.RuleTable{}
 	vDim, hDim := m.maxValue+1, right.maxValue+1
-	parent := &entity.MemoryContext
-	tableContext := shmalloc.AllocNode[layout.MemoryContext](parent, 0)
+	tableContext := shmalloc.AllocNode[layout.MemoryContext](&entity.MemoryContext, 0)
 	if tableContext == nil {
 		return fmt.Errorf("rule table %q of %d by %d: memory context: %w", name, vDim, hDim, shmalloc.ErrNoMemory)
 	}
-	shmalloc.ContextInitFrom(tableContext, parent, name)
+	build := sdk.ForEntity(entity).InitChild(tableContext, name)
 	table.MemoryContext.Set(tableContext)
 	table.VDim = vDim
 	table.HDim = hDim
 
 	painter := m.newRulePainter(right, members)
 	firstValues, classMap := painter.Number()
-	if err := commitRuleTable(table, entity, painter, firstValues, classMap); err != nil {
-		FreeRuleTable(table, entity)
+	if err := commitRuleTable(build, table, painter, firstValues, classMap); err != nil {
+		FreeRuleTable(table)
 		return fmt.Errorf("rule table %q of %d by %d with %d stored rows: %w", name, vDim, hDim, len(firstValues), err)
 	}
 	return nil
@@ -220,16 +218,15 @@ func valueBytes(values []uint32) []byte {
 	return unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(values))), len(values)*4)
 }
 
-// commitRuleTable builds one virtual slice of the entity in the table's
-// memory context for a stored row of each first value, paints the rows in
-// place, and then writes the class map.
+// commitRuleTable builds one virtual slice for a stored row of each first
+// value from the build context of the table's memory context, paints the rows
+// in place, and then writes the class map.
 //
 // A failure leaves what it wrote for the caller to free.
-func commitRuleTable(table *layout.RuleTable, entity *layout.CpEntity, painter *rulePainter, firstValues, classMap []uint32) error {
-	tableContext := table.MemoryContext.Get()
+func commitRuleTable(build sdk.BuildContext, table *layout.RuleTable, painter *rulePainter, firstValues, classMap []uint32) error {
 	slice := cellSlice(&table.Rows)
 	classCount := uint32(len(firstValues))
-	if err := sdk.BuildZeroedVSlice(tableContext, entity, slice, uint64(classCount)*uint64(table.HDim)); err != nil {
+	if err := build.BuildZeroedVSlice(slice, uint64(classCount)*uint64(table.HDim)); err != nil {
 		return err
 	}
 	table.ClassCount = classCount
@@ -245,7 +242,7 @@ func commitRuleTable(table *layout.RuleTable, entity *layout.CpEntity, painter *
 	}
 	commitSliceRows(slice, rows)
 
-	values, err := initVline(&table.ClassMap, tableContext, "classes", uint32(len(classMap)))
+	values, err := initVline(&table.ClassMap, table.MemoryContext.Get(), "classes", uint32(len(classMap)))
 	if err != nil {
 		return err
 	}
@@ -254,13 +251,9 @@ func commitRuleTable(table *layout.RuleTable, entity *layout.CpEntity, painter *
 }
 
 // FreeRuleTable releases what a join wrote into a rule table and zeroes
-// it. It unlinks stored rows of several extents from the entity that owns
-// the table, and is safe on a zeroed table.
-//
-// Rows of several extents must be freed with the entity that links them,
-// or the free panics with the refusal, as a misuse of the allocator does.
-func FreeRuleTable(table *layout.RuleTable, entity *layout.CpEntity) {
+// it. It is safe on a zeroed table.
+func FreeRuleTable(table *layout.RuleTable) {
 	freeVline(&table.ClassMap)
-	freeTable(&table.MemoryContext, cellSlice(&table.Rows), entity, "rule table")
+	freeTable(&table.MemoryContext, cellSlice(&table.Rows))
 	*table = layout.RuleTable{}
 }

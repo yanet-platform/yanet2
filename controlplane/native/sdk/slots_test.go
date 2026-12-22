@@ -23,7 +23,7 @@ const page = 4096
 
 type owner[T any] struct {
 	Allocator layout.BlockAllocator
-	Context   layout.MemoryContext
+	Entity    layout.CpEntity
 	Field     shm.PerWorker[T]
 	Regions   [2]shm.PerWorkerSlice[T]
 	Slice     shm.Slice[T]
@@ -52,7 +52,7 @@ func newArena[T any](t *testing.T, size uintptr) (*owner[T], *owner[T]) {
 		data[idx] = 0xa5
 	}
 	shmalloc.Init(&writer.Allocator)
-	shmalloc.ContextInit(&writer.Context, "workers", &writer.Allocator)
+	shmalloc.ContextInit(&writer.Entity.MemoryContext, "workers", &writer.Allocator)
 	shmalloc.PutArena(&writer.Allocator, arena, size)
 	return writer, reader
 }
@@ -78,7 +78,7 @@ func checkSlots[T any](t *testing.T, workers uint64, stride uintptr, seed T) {
 	require.NoError(t, file.Truncate(2*page))
 	writer, arena := mapOwner[T](t, file, page)
 	reader, other := mapOwner[T](t, file, page)
-	allocator, ctx := &writer.Allocator, &writer.Context
+	allocator, ctx := &writer.Allocator, &writer.Entity.MemoryContext
 	shmalloc.Init(allocator)
 	shmalloc.ContextInit(ctx, "slots", allocator)
 	shmalloc.PutArena(allocator, arena, page)
@@ -148,7 +148,7 @@ func checkZeroedSlots[T any](t *testing.T, stride int) {
 	t.Helper()
 	const workers = 3
 	writer, reader := workerArena[T](t)
-	ctx := &writer.Context
+	ctx := &writer.Entity.MemoryContext
 	free := shmalloc.FreeSize(&writer.Allocator)
 	size := workers * stride
 	block := shmalloc.Alloc(&writer.Allocator, uintptr(size))
@@ -234,7 +234,7 @@ func checkLimits[T any](t *testing.T, stride uint64) {
 			state.Field.Workers = 7
 			var seed T
 			state.Field.Slots.Set(&seed)
-			ctx := &state.Context
+			ctx := &state.Entity.MemoryContext
 			shmalloc.Init(&state.Allocator)
 			shmalloc.ContextInit(ctx, "slots", &state.Allocator)
 
@@ -264,7 +264,7 @@ func checkLimits[T any](t *testing.T, stride uint64) {
 // and a zeroed build of the same records still work.
 func Test_BuildSlots_RefusesLinkedSeed(t *testing.T) {
 	writer, reader := workerArena[byte](t)
-	ctx := &writer.Context
+	ctx := &writer.Entity.MemoryContext
 	free := shmalloc.FreeSize(&writer.Allocator)
 
 	err := sdk.BuildSlots(ctx, &writer.Records, 2, linkedRecord())
@@ -293,7 +293,6 @@ func Test_BuildSlots_RefusesLinkedSeed(t *testing.T) {
 // built record's would be. A named result keeps the copy out of sight of vet.
 func linkedRecord() (record workerRecord) {
 	record.Keys.Extents.Set(new(shm.VMapExtent))
-	record.Keys.ExtentCount = 1
 	return
 }
 
@@ -325,7 +324,7 @@ func Test_PerWorker_Slot(t *testing.T) {
 func checkSlot[T any](t *testing.T, stride uintptr) {
 	t.Helper()
 	writer, _ := workerArena[T](t)
-	ctx := &writer.Context
+	ctx := &writer.Entity.MemoryContext
 	require.EqualValues(t, stride, sdk.LineBytes[T](1))
 	require.NoError(t, sdk.BuildZeroedSlots(ctx, &writer.Field, 3))
 	start := unsafe.Pointer(writer.Field.Slots.Get())

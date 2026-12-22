@@ -34,8 +34,8 @@ func lookup(tree *layout.Lpm, key []byte) uint32 {
 // byte each, to the first slot holding a value, each child at its index
 // from the first page.
 //
-// A test's tree is built without an owning entity, so its pages lie in one
-// block.
+// The list of a test's entity names no page size, so the tree's pages lie in
+// one block.
 func lookupFrom(tree *layout.Lpm, root uint32, key []byte) uint32 {
 	base := unsafe.Pointer(tree.Pages.Extents.Get().Block.Get())
 	current := (*layout.LpmPage)(unsafe.Add(base, uintptr(root)*unsafe.Sizeof(layout.LpmPage{})))

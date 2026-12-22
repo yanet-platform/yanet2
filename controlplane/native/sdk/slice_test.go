@@ -16,7 +16,7 @@ import (
 // credited once and that another mapping observes an empty descriptor.
 func Test_FreeSlice_ExactLength(t *testing.T) {
 	writer, reader := workerArena[[3]uint64](t)
-	ctx := &writer.Context
+	ctx := &writer.Entity.MemoryContext
 	free := shmalloc.FreeSize(&writer.Allocator)
 	items, ok := shmalloc.AllocArray[[3]uint64](ctx, 7)
 	require.True(t, ok)

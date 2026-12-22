@@ -223,7 +223,7 @@ func (m *Instance) MapExtents(extents []layout.ShmVmapExtent) (*MappedRegion, er
 	runs := make([]extentRun, 0, len(extents))
 	for idx := range extents {
 		block := unsafe.Pointer(extents[idx].Block.Get())
-		size := extents[idx].Bytes
+		size := uint64(extents[idx].Bytes)
 		if block == nil || size == 0 || size%pageSize != 0 || !contains(m.memory, block, uintptr(size)) {
 			return nil, syscall.EINVAL
 		}

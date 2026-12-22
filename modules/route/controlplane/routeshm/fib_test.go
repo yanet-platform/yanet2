@@ -429,8 +429,8 @@ func Test_FreeFIB_SplitTreesGiveBackEveryByte(t *testing.T) {
 	fib := &fibObjectOf(object).Fib
 	require.EqualValues(t, pages, fib.LpmV4.Pages.ElemLen, "IPv4 tree pages")
 	require.EqualValues(t, pages, fib.LpmV6.Pages.ElemLen, "IPv6 tree pages")
-	require.Greater(t, fib.LpmV4.Pages.ExtentCount, uint64(1), "IPv4 tree extents")
-	require.Greater(t, fib.LpmV6.Pages.ExtentCount, uint64(1), "IPv6 tree extents")
+	require.Greater(t, len(pageExtents(&fib.LpmV4)), 1, "IPv4 tree extents")
+	require.Greater(t, len(pageExtents(&fib.LpmV6)), 1, "IPv6 tree extents")
 	require.NoError(t, cpconfig.UpdateObjects(instance, []*layout.CpObject{object}, dataplane.deliver()))
 	require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{module}, dataplane.deliver()))
 
@@ -445,13 +445,18 @@ func Test_FreeFIB_SplitTreesGiveBackEveryByte(t *testing.T) {
 	require.Equal(t, free, shmalloc.FreeSize(&dataplane.owner.Agent.BlockAllocator), "the agent's free bytes")
 }
 
+// pageExtents returns the extents the pages of a tree lie in.
+func pageExtents(tree *layout.Lpm) []shm.VMapExtent {
+	return (*shm.VSlice[layout.LpmPage])(unsafe.Pointer(&tree.Pages)).ExtentTable()
+}
+
 // viewPages returns how many tree pages the extents of a tree hold, the
 // view its resolve bounds the tree's page count by.
-func viewPages(pages *layout.ShmVmapDesc) uint64 {
+func viewPages(tree *layout.Lpm) uint64 {
 	var bytes uint64
-	extents := unsafe.Slice(pages.Extents.Get(), pages.ExtentCount)
+	extents := pageExtents(tree)
 	for idx := range extents {
-		bytes += extents[idx].Bytes
+		bytes += uint64(extents[idx].Bytes)
 	}
 	return bytes / uint64(unsafe.Sizeof(layout.LpmPage{}))
 }
@@ -498,9 +503,10 @@ func Test_UpdateObjects_RefusesTreePastItsView(t *testing.T) {
 			require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{module}, dataplane.deliver()))
 			object, err := routeshm.NewFIB(dataplane.owner, "route0", table, slices.Values(entries))
 			require.NoError(t, err)
-			pages := &tc.tree(&fibObjectOf(object).Fib).Pages
+			tree := tc.tree(&fibObjectOf(object).Fib)
+			pages := &tree.Pages
 			built := pages.ElemLen
-			pages.ElemLen = viewPages(pages) + 1
+			pages.ElemLen = viewPages(tree) + 1
 
 			err = cpconfig.UpdateObjects(instance, []*layout.CpObject{object}, dataplane.deliver())
 

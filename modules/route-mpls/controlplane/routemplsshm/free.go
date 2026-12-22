@@ -40,9 +40,9 @@ func configOf(module *layout.CpModule) *layout.RouteMplsModuleConfig {
 // same walk.
 func destroy(config *layout.RouteMplsModuleConfig) {
 	context := &config.CpModule.Entity.MemoryContext
-	classify.FreeNet6(&config.ClassifierIp6.DstAttr, &config.CpModule.Entity)
+	classify.FreeNet6(&config.ClassifierIp6.DstAttr)
 	classify.FreeDecode(&config.ClassifierIp6.RuleMap)
-	classify.FreeNet4(&config.ClassifierIp4.DstAttr, &config.CpModule.Entity)
+	classify.FreeNet4(&config.ClassifierIp4.DstAttr)
 	classify.FreeDecode(&config.ClassifierIp4.RuleMap)
 
 	if targets := config.Targets.Get(); targets != nil {

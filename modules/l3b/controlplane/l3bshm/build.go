@@ -108,13 +108,13 @@ func Free(module *layout.CpModule) error {
 
 func destroy(config *layout.ModuleConfig) {
 	context := &config.CpModule.Entity.MemoryContext
-	classify.FreeNet4(&config.ClassifierIp4.DstAttr, &config.CpModule.Entity)
+	classify.FreeNet4(&config.ClassifierIp4.DstAttr)
 	classify.FreePort(&config.ClassifierIp4.ProtoAttr)
-	classify.FreeJoin(&config.ClassifierIp4.RootJoint, &config.CpModule.Entity)
+	classify.FreeJoin(&config.ClassifierIp4.RootJoint)
 	classify.FreeDecode(&config.ClassifierIp4.RuleMap)
-	classify.FreeNet6(&config.ClassifierIp6.DstAttr, &config.CpModule.Entity)
+	classify.FreeNet6(&config.ClassifierIp6.DstAttr)
 	classify.FreePort(&config.ClassifierIp6.ProtoAttr)
-	classify.FreeJoin(&config.ClassifierIp6.RootJoint, &config.CpModule.Entity)
+	classify.FreeJoin(&config.ClassifierIp6.RootJoint)
 	classify.FreeDecode(&config.ClassifierIp6.RuleMap)
 	if pointer := config.RuleObjectLinks.Get(); pointer != nil {
 		shmalloc.FreeArray(context, unsafe.Slice(pointer, config.DestinationFilterRuleCount))

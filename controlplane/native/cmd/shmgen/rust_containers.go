@@ -19,6 +19,9 @@ const (
 	// linkPointer is a relative pointer from a descriptor to the next one
 	// its owner links, which only the dataplane follows.
 	linkPointer
+	// backPointer is a relative pointer from a descriptor to the link that
+	// points at it, which only the SDK's builders follow.
+	backPointer
 	// extentPointer is a relative pointer to a descriptor's table of
 	// extents, which only the SDK's builders and the dataplane follow.
 	extentPointer
@@ -76,8 +79,7 @@ var sdkContainers = map[string]sdkContainer{
 	// The descriptor a component's record keeps for a borrowed slice, the
 	// words of the dataplane's shm_vmap_desc.
 	vslicePath: {"VSlice", []namedContainerField{
-		{"next", linkPointer}, {"extents", extentPointer},
-		{"extent_count", count}, {"elem_len", count},
+		{"next", linkPointer}, {"back", backPointer}, {"extents", extentPointer}, {"elem_len", count},
 	}},
 }
 
@@ -172,6 +174,7 @@ func (m *rustFrontend) checkContainer(typ *dwarf.StructType, info *rustType, sdk
 		elementPointer: "yanet_shm::rel::RelPtr<" + argument + ">",
 		offsetPointer:  "yanet_shm::rel::RelPtr<isize>",
 		linkPointer:    "yanet_shm::rel::RelPtr<" + vslicePath + "<u8>>",
+		backPointer:    "yanet_shm::rel::RelPtr<yanet_shm::rel::RelPtr<" + vslicePath + "<u8>>>",
 		extentPointer:  "yanet_shm::rel::RelPtr<" + recordPath + "vslice::VMapExtent>",
 	}
 	idx := 0
@@ -196,9 +199,9 @@ func (m *rustFrontend) checkContainer(typ *dwarf.StructType, info *rustType, sdk
 		if !ok || identity == nil || identity.Name != pointers[kind] {
 			return fmt.Errorf("%w: unexpected pointer in %s.%s", errUnsupportedStorage, info.Name, field.Name)
 		}
-		// The shm container declares the link and the extent table itself,
+		// The shm container declares the links and the extent table itself,
 		// so their targets stay unlowered.
-		if external || kind == linkPointer || kind == extentPointer {
+		if external || kind == linkPointer || kind == backPointer || kind == extentPointer {
 			if err := checkRelativePointer(pointer, identity); err != nil {
 				return err
 			}

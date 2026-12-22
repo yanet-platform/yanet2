@@ -38,13 +38,12 @@ func configOf(module *layout.CpModule) *layout.DscpModuleConfig {
 // Every tree free is safe on a tree left zeroed, so a configuration whose
 // build failed part way takes the same walk.
 func destroy(config *layout.DscpModuleConfig) {
-	entity := &config.CpModule.Entity
-	lpm.Free(&config.SourceLpmV4, entity)
-	lpm.Free(&config.SourceLpmV6, entity)
-	lpm.Free(&config.DestinationLpmV4, entity)
-	lpm.Free(&config.DestinationLpmV6, entity)
+	lpm.Free(&config.SourceLpmV4)
+	lpm.Free(&config.SourceLpmV6)
+	lpm.Free(&config.DestinationLpmV4)
+	lpm.Free(&config.DestinationLpmV6)
 
-	owner := entity.Agent.Get()
+	owner := config.CpModule.Entity.Agent.Get()
 	cpconfig.FiniModule(&config.CpModule)
 	shmalloc.ContextFree(&owner.MemoryContext, unsafe.Pointer(config), configSize)
 }

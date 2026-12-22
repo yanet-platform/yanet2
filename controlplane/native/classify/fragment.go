@@ -120,9 +120,9 @@ func (m *FragmentAttr) Commit(attr *layout.ClassifyAttrIpfrag, entity *layout.Cp
 	return nil
 }
 
-// FreeFragment releases what a commit wrote into a fragment attribute of
-// the entity and zeroes it. It is safe on a zeroed attribute.
-func FreeFragment(attr *layout.ClassifyAttrIpfrag, entity *layout.CpEntity) {
-	freeValueTable(&attr.ValueTable, entity)
+// FreeFragment releases what a commit wrote into a fragment attribute and
+// zeroes it. It is safe on a zeroed attribute.
+func FreeFragment(attr *layout.ClassifyAttrIpfrag) {
+	freeValueTable(&attr.ValueTable)
 	*attr = layout.ClassifyAttrIpfrag{}
 }

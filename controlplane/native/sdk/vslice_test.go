@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -41,11 +42,11 @@ type vsliceFixture struct {
 	allocator *layout.BlockAllocator
 	context   *layout.MemoryContext
 	entity    *layout.CpEntity
-	agent     *layout.Agent
+	build     sdk.BuildContext
 }
 
 // newVsliceFixture creates a file-backed synthetic storage image with a live
-// allocator, agent, and entity ready for VSlice tests.
+// allocator over a dirty arena, agent, and entity ready for VSlice tests.
 func newVsliceFixture(t *testing.T, totalBytes int64, pageSize uint64) *vsliceFixture {
 	t.Helper()
 	file, err := os.CreateTemp(t.TempDir(), "vslice-*")
@@ -90,14 +91,15 @@ func newVsliceFixture(t *testing.T, totalBytes int64, pageSize uint64) *vsliceFi
 	agentView.CpConfig.Set(cp)
 	shmalloc.Init(&agentView.BlockAllocator)
 	shmalloc.ContextInit(&agentView.MemoryContext, "vslice-agent", &agentView.BlockAllocator)
-	shmalloc.PutArena(
-		&agentView.BlockAllocator,
-		unsafe.Pointer(&data[arenaOffset]),
-		uintptr(totalBytes)-arenaOffset,
-	)
+	arena := data[arenaOffset:]
+	for idx := range arena {
+		arena[idx] = 0xa5
+	}
+	shmalloc.PutArena(&agentView.BlockAllocator, unsafe.Pointer(&arena[0]), uintptr(len(arena)))
 
 	entity.Agent.Set(agentView)
 	shmalloc.ContextInitFrom(&entity.MemoryContext, &agentView.MemoryContext, "vslice-entity")
+	entity.Vmaps.PageSize = dp.VmapPageSize
 
 	storage, err := zone.FromMemoryWithFile(data, file)
 	require.NoError(t, err)
@@ -111,7 +113,7 @@ func newVsliceFixture(t *testing.T, totalBytes int64, pageSize uint64) *vsliceFi
 		allocator: &agentView.BlockAllocator,
 		context:   &entity.MemoryContext,
 		entity:    entity,
-		agent:     agentView,
+		build:     sdk.ForEntity(entity),
 	}
 }
 
@@ -123,6 +125,23 @@ func allocVSlice[T any](t *testing.T, fixture *vsliceFixture) *shm.VSlice[T] {
 	require.NotNil(t, slot)
 	*slot = shm.VSlice[T]{}
 	return slot
+}
+
+// linkedSlices returns the addresses of the descriptors on the fixture's
+// list, the latest built first, after checking that each one's back link
+// names the word that points at it.
+func linkedSlices(t *testing.T, fixture *vsliceFixture) []unsafe.Pointer {
+	t.Helper()
+	linked := []unsafe.Pointer{}
+	link := &fixture.entity.Vmaps.First
+	for descriptor := link.Get(); descriptor != nil; descriptor = link.Get() {
+		address := unsafe.Pointer(descriptor)
+		require.NotContains(t, linked, address, "the list is cyclic")
+		require.Same(t, link, descriptor.Back.Get(), "descriptor %d", len(linked))
+		linked = append(linked, address)
+		link = &descriptor.Next
+	}
+	return linked
 }
 
 // countFileVMAs counts virtual memory areas in /proc/self/maps backed by the
@@ -179,12 +198,11 @@ func Test_BuildZeroedVSlice_EmptyAndSingleExtent(t *testing.T) {
 	vmasBefore := countFileVMAs(t, fixture.file)
 
 	emptyField := allocVSlice[element104](t, fixture)
-	require.NoError(t, sdk.BuildZeroedVSlice(fixture.context, fixture.entity, emptyField, 0))
+	require.NoError(t, fixture.build.BuildZeroedVSlice(emptyField, 0))
 	require.True(t, emptyField.Extents.IsNil())
-	require.Zero(t, emptyField.ExtentCount)
+	require.Empty(t, emptyField.ExtentTable())
 	require.Zero(t, emptyField.ElemLen)
-	require.True(t, fixture.entity.Vmaps.IsNil())
-	require.Zero(t, fixture.entity.VmapExtentCount)
+	require.Empty(t, linkedSlices(t, fixture))
 
 	emptyView, err := sdk.MapVSlice(fixture.instance, emptyField)
 	require.NoError(t, err)
@@ -193,8 +211,8 @@ func Test_BuildZeroedVSlice_EmptyAndSingleExtent(t *testing.T) {
 	require.NoError(t, emptyView.Close())
 
 	singleField := allocVSlice[element104](t, fixture)
-	require.NoError(t, sdk.BuildZeroedVSlice(fixture.context, fixture.entity, singleField, 10))
-	require.EqualValues(t, 1, singleField.ExtentCount)
+	require.NoError(t, fixture.build.BuildZeroedVSlice(singleField, 10))
+	require.Len(t, singleField.ExtentTable(), 1)
 
 	view, err := sdk.MapVSlice(fixture.instance, singleField)
 	require.NoError(t, err)
@@ -212,8 +230,8 @@ func Test_BuildZeroedVSlice_EmptyAndSingleExtent(t *testing.T) {
 	raw := unsafe.Slice(singleField.Extents.Get().Block.Get(), singleField.Extents.Get().Bytes)
 	require.Equal(t, byte(0xAB), raw[7*104+55])
 
-	require.NoError(t, sdk.FreeVSlice(fixture.context, fixture.entity, singleField))
-	require.NoError(t, sdk.FreeVSlice(fixture.context, fixture.entity, singleField))
+	sdk.FreeVSlice(fixture.context, singleField)
+	sdk.FreeVSlice(fixture.context, singleField)
 	require.True(t, singleField.Extents.IsNil())
 	shmalloc.FreeNode(fixture.context, singleField, 0)
 	shmalloc.FreeNode(fixture.context, emptyField, 0)
@@ -221,15 +239,17 @@ func Test_BuildZeroedVSlice_EmptyAndSingleExtent(t *testing.T) {
 }
 
 // requireExtents checks that a descriptor lists extents of the wanted sizes,
-// in any order of sizes, by ascending address.
+// in any order of sizes, by ascending address, and that only the first one
+// counts them.
 func requireExtents(t *testing.T, field *shm.VSlice[byte], want []uint64) {
 	t.Helper()
-	extents := unsafe.Slice(field.Extents.Get(), field.ExtentCount)
+	extents := field.ExtentTable()
 	require.Len(t, extents, len(want))
 	sizes := make([]uint64, len(extents))
 	for idx := range extents {
-		sizes[idx] = extents[idx].Bytes
+		sizes[idx] = uint64(extents[idx].Bytes)
 		if idx > 0 {
+			require.Zero(t, extents[idx].ExtentCount, "the count of extent %d", idx)
 			previous := uintptr(unsafe.Pointer(extents[idx-1].Block.Get()))
 			require.Less(t, previous, uintptr(unsafe.Pointer(extents[idx].Block.Get())), "extent %d", idx)
 		}
@@ -254,6 +274,7 @@ func Test_BuildZeroedVSlice_SplitPolicy(t *testing.T) {
 		{"split saves a page", page, 5*page + page/2, []uint64{4 * page, 2 * page}, 6*page + 32},
 		{"split saves nothing", page, 3*page + page/2, []uint64{3*page + page/2}, 4*page + 16},
 		{"request fits a page", page, page / 2, []uint64{page / 2}, page/2 + 16},
+		{"dataplane maps no slices", 0, 5*page + page/2, []uint64{5*page + page/2}, 8*page + 16},
 		{"dataplane maps no extents", 1 << 30, 5*page + page/2, []uint64{5*page + page/2}, 8*page + 16},
 		{"two whole blocks", page, 128 << 20, []uint64{64 << 20, 64 << 20}, 128<<20 + 32},
 		{"a whole block and a tail", page, 100 << 20, []uint64{64 << 20, 32 << 20, 4 << 20}, 100<<20 + 64},
@@ -268,22 +289,19 @@ func Test_BuildZeroedVSlice_SplitPolicy(t *testing.T) {
 			charge, err := sdk.ChargeVSlice[byte](tc.rawBytes, tc.pageSize)
 			require.NoError(t, err)
 
-			require.NoError(t, sdk.BuildZeroedVSlice(fixture.context, fixture.entity, field, tc.rawBytes))
+			require.NoError(t, fixture.build.BuildZeroedVSlice(field, tc.rawBytes))
 			require.Equal(t, freeBefore-tc.wantCharge, shmalloc.FreeSize(fixture.allocator))
 			require.EqualValues(t, tc.wantCharge, charge)
-			require.EqualValues(t, len(tc.wantExtents), field.ExtentCount)
 			require.Equal(t, tc.rawBytes, field.ElemLen)
 			requireExtents(t, field, tc.wantExtents)
 
 			if len(tc.wantExtents) > 1 {
-				require.Equal(t, (*layout.ShmVmapDesc)(unsafe.Pointer(field)), fixture.entity.Vmaps.Get())
-				require.EqualValues(t, len(tc.wantExtents), fixture.entity.VmapExtentCount)
+				require.Equal(t, []unsafe.Pointer{unsafe.Pointer(field)}, linkedSlices(t, fixture))
 			} else {
-				require.True(t, fixture.entity.Vmaps.IsNil())
-				require.Zero(t, fixture.entity.VmapExtentCount)
+				require.Empty(t, linkedSlices(t, fixture))
 			}
 
-			require.NoError(t, sdk.FreeVSlice(fixture.context, fixture.entity, field))
+			sdk.FreeVSlice(fixture.context, field)
 			require.Equal(t, freeBefore, shmalloc.FreeSize(fixture.allocator))
 		})
 	}
@@ -302,18 +320,18 @@ func Test_BuildZeroedVSlice_MultiExtentAndMapVSlice(t *testing.T) {
 	// 188 * 152 = 28576 bytes round to seven pages, which split into 16, 8
 	// and 4 KiB extents instead of one 32 KiB block.
 	const count = 188
-	require.NoError(t, sdk.BuildZeroedVSlice(fixture.context, fixture.entity, field, count))
-	require.EqualValues(t, 3, field.ExtentCount)
+	require.NoError(t, fixture.build.BuildZeroedVSlice(field, count))
+	require.Len(t, field.ExtentTable(), 3)
 
 	view, err := sdk.MapVSlice(fixture.instance, field)
 	require.NoError(t, err)
 	items := view.Slice()
 	require.Len(t, items, count)
 
-	extents := unsafe.Slice(field.Extents.Get(), field.ExtentCount)
+	extents := field.ExtentTable()
 	var mappedBytes uint64
 	for idx := range extents {
-		mappedBytes += extents[idx].Bytes
+		mappedBytes += uint64(extents[idx].Bytes)
 	}
 	mappedStart := uintptr(unsafe.Pointer(&items[0]))
 	mappedEnd := mappedStart + uintptr(mappedBytes)
@@ -345,56 +363,112 @@ func Test_BuildZeroedVSlice_MultiExtentAndMapVSlice(t *testing.T) {
 		}
 	}
 
-	require.NoError(t, sdk.FreeVSlice(fixture.context, fixture.entity, field))
+	sdk.FreeVSlice(fixture.context, field)
 }
 
-// Test_FreeVSlice_UnlinksFromEntityAndAllowsRebuild verifies that freeing a
-// multi-extent slice before publication removes it from the owning entity's
-// descriptor list and extent count without truncating siblings or causing
-// cycles on rebuild.
-func Test_FreeVSlice_UnlinksFromEntityAndAllowsRebuild(t *testing.T) {
+// Test_FreeVSlice_AnyOrder verifies that three multi-extent slices of one
+// item, one of them built through a child of the item's context, free in any
+// order: each free takes only its slice off the list, a repeated one does
+// nothing, and the last leaves every byte returned.
+func Test_FreeVSlice_AnyOrder(t *testing.T) {
+	for _, order := range [][3]int{{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}} {
+		t.Run(fmt.Sprint(order), func(t *testing.T) {
+			fixture := newVsliceFixture(t, 256<<10, 4096)
+			child := shmalloc.AllocNode[layout.MemoryContext](fixture.context, 0)
+			require.NotNil(t, child)
+			builds := [3]sdk.BuildContext{fixture.build, fixture.build.InitChild(child, "table"), fixture.build}
+			contexts := [3]*layout.MemoryContext{fixture.context, child, fixture.context}
+			var fields [3]*shm.VSlice[element104]
+			var want []unsafe.Pointer
+			for idx := range fields {
+				fields[idx] = allocVSlice[element104](t, fixture)
+			}
+			freeBefore := shmalloc.FreeSize(fixture.allocator)
+			for idx, field := range fields {
+				require.NoError(t, builds[idx].BuildZeroedVSlice(field, 100))
+				require.Len(t, field.ExtentTable(), 2)
+				want = slices.Insert(want, 0, unsafe.Pointer(field))
+				require.Equal(t, want, linkedSlices(t, fixture))
+			}
+
+			for _, idx := range order {
+				want = slices.DeleteFunc(want, func(linked unsafe.Pointer) bool { return linked == unsafe.Pointer(fields[idx]) })
+				for range 2 {
+					sdk.FreeVSlice(contexts[idx], fields[idx])
+					require.Equal(t, &shm.VSlice[element104]{}, fields[idx])
+					require.Equal(t, want, linkedSlices(t, fixture))
+				}
+			}
+			require.Equal(t, freeBefore, shmalloc.FreeSize(fixture.allocator))
+			require.Equal(t, child.BallocSize, child.BfreeSize, "the child context's bytes")
+		})
+	}
+}
+
+// Test_BuildZeroedVSlice_RefusesZeroBuildContext verifies that a zero build
+// context, which belongs to no configuration item, is refused for a build of
+// any length, the descriptor left empty.
+func Test_BuildZeroedVSlice_RefusesZeroBuildContext(t *testing.T) {
 	fixture := newVsliceFixture(t, 256<<10, 4096)
+	field := allocVSlice[byte](t, fixture)
 	freeBefore := shmalloc.FreeSize(fixture.allocator)
+	for _, elemLen := range []uint64{0, 1, 3 * 4096} {
+		t.Run(fmt.Sprint(elemLen), func(t *testing.T) {
+			*field = shm.VSlice[byte]{ElemLen: 7}
 
-	first := allocVSlice[element104](t, fixture)
-	second := allocVSlice[element104](t, fixture)
+			err := sdk.BuildContext{}.BuildZeroedVSlice(field, elemLen)
 
-	require.NoError(t, sdk.BuildZeroedVSlice(fixture.context, fixture.entity, first, 100))
-	require.NoError(t, sdk.BuildZeroedVSlice(fixture.context, fixture.entity, second, 200))
-	require.EqualValues(t, 2, first.ExtentCount)
-	require.EqualValues(t, 2, second.ExtentCount)
-	require.Equal(t, first.ExtentCount+second.ExtentCount, fixture.entity.VmapExtentCount)
-	require.Equal(t, (*layout.ShmVmapDesc)(unsafe.Pointer(second)), fixture.entity.Vmaps.Get())
+			require.ErrorIs(t, err, sdk.ErrInvalidArgument)
+			require.Equal(t, &shm.VSlice[byte]{}, field)
+			require.Equal(t, freeBefore, shmalloc.FreeSize(fixture.allocator))
+		})
+	}
+}
 
-	// Free the non-head descriptor and confirm the head sibling stays linked.
-	require.NoError(t, sdk.FreeVSlice(fixture.context, fixture.entity, first))
-	require.True(t, first.Extents.IsNil())
-	require.Equal(t, second.ExtentCount, fixture.entity.VmapExtentCount)
-	require.Equal(t, (*layout.ShmVmapDesc)(unsafe.Pointer(second)), fixture.entity.Vmaps.Get())
-	require.True(t, (*layout.ShmVmapDesc)(unsafe.Pointer(second)).Next.IsNil())
+// Test_VSliceExtents_CoversElements verifies that the extents of a slice hold
+// its elements in order, the last one cut at the slice's length.
+func Test_VSliceExtents_CoversElements(t *testing.T) {
+	cases := []struct {
+		name        string
+		elemLen     uint64
+		wantExtents int
+	}{
+		{"empty", 0, 0},
+		{"one block", 10, 1},
+		// 5.5 pages split into extents of four and two pages.
+		{"several extents", 2816, 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newVsliceFixture(t, 256<<10, 4096)
+			field := allocVSlice[uint64](t, fixture)
+			require.NoError(t, fixture.build.BuildZeroedVSlice(field, tc.elemLen))
+			defer sdk.FreeVSlice(fixture.context, field)
 
-	// Rebuilding the freed descriptor links it cleanly ahead of its sibling.
-	require.NoError(t, sdk.BuildZeroedVSlice(fixture.context, fixture.entity, first, 100))
-	require.Equal(t, first.ExtentCount+second.ExtentCount, fixture.entity.VmapExtentCount)
-	head := fixture.entity.Vmaps.Get()
-	require.Equal(t, (*layout.ShmVmapDesc)(unsafe.Pointer(first)), head)
-	require.Equal(t, (*layout.ShmVmapDesc)(unsafe.Pointer(second)), head.Next.Get())
-	require.True(t, head.Next.Get().Next.IsNil())
+			extents, next := 0, uint64(0)
+			for elements := range sdk.VSliceExtents(field) {
+				extents++
+				for idx := range elements {
+					elements[idx] = next
+					next++
+				}
+			}
 
-	// Freeing both descriptors clears all entity virtual mapping bookkeeping.
-	require.NoError(t, sdk.FreeVSlice(fixture.context, fixture.entity, first))
-	require.NoError(t, sdk.FreeVSlice(fixture.context, fixture.entity, second))
-	require.True(t, fixture.entity.Vmaps.IsNil())
-	require.Zero(t, fixture.entity.VmapExtentCount)
-
-	shmalloc.FreeNode(fixture.context, second, 0)
-	shmalloc.FreeNode(fixture.context, first, 0)
-	require.Equal(t, freeBefore, shmalloc.FreeSize(fixture.allocator))
+			require.Equal(t, tc.wantExtents, extents)
+			require.Equal(t, tc.elemLen, next)
+			view, err := sdk.MapVSlice(fixture.instance, field)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, view.Close()) }()
+			for idx, value := range view.Slice() {
+				require.EqualValues(t, idx, value)
+			}
+		})
+	}
 }
 
 // Test_BuildZeroedVSlice_Rollback verifies that out-of-memory failures at any
-// allocation step leave the descriptor empty, leave the entity untouched, and
-// restore free shared memory exactly.
+// allocation step leave the descriptor empty and the list with the slice it
+// held before, and restore free shared memory exactly.
 func Test_BuildZeroedVSlice_Rollback(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -407,20 +481,20 @@ func Test_BuildZeroedVSlice_Rollback(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			fixture := newVsliceFixture(t, 256<<10, 4096)
+			linked := allocVSlice[element104](t, fixture)
+			require.NoError(t, fixture.build.BuildZeroedVSlice(linked, 100))
 			field := allocVSlice[element104](t, fixture)
 			defer shmalloc.FreeNode(fixture.context, field, 0)
 
 			attempts := nativetest.FailEachAllocation(t, fixture.allocator, func() error {
-				err := sdk.BuildZeroedVSlice(fixture.context, fixture.entity, field, tc.elemLen)
+				err := fixture.build.BuildZeroedVSlice(field, tc.elemLen)
 				if err == nil {
-					require.NoError(t, sdk.FreeVSlice(fixture.context, fixture.entity, field))
+					sdk.FreeVSlice(fixture.context, field)
 					return nil
 				}
-				require.True(t, field.Extents.IsNil())
-				require.Zero(t, field.ExtentCount)
-				require.Zero(t, field.ElemLen)
-				require.True(t, fixture.entity.Vmaps.IsNil())
-				require.Zero(t, fixture.entity.VmapExtentCount)
+				require.ErrorIs(t, err, shmalloc.ErrNoMemory)
+				require.Equal(t, &shm.VSlice[element104]{}, field)
+				require.Equal(t, []unsafe.Pointer{unsafe.Pointer(linked)}, linkedSlices(t, fixture))
 				return err
 			})
 			require.Equal(t, tc.wantSteps, attempts)
@@ -451,19 +525,18 @@ func Test_BuildZeroedVSlice_FragmentedPool(t *testing.T) {
 			defer restore()
 			freeBefore := shmalloc.FreeSize(fixture.allocator)
 
-			require.NoError(t, sdk.BuildZeroedVSlice(fixture.context, fixture.entity, field, tc.rawBytes))
+			require.NoError(t, fixture.build.BuildZeroedVSlice(field, tc.rawBytes))
 			requireExtents(t, field, tc.wantExtents)
-			require.EqualValues(t, len(tc.wantExtents), fixture.entity.VmapExtentCount)
-			require.NoError(t, sdk.FreeVSlice(fixture.context, fixture.entity, field))
+			require.Equal(t, []unsafe.Pointer{unsafe.Pointer(field)}, linkedSlices(t, fixture))
+			sdk.FreeVSlice(fixture.context, field)
 			require.Equal(t, freeBefore, shmalloc.FreeSize(fixture.allocator))
 		})
 	}
 }
 
-// Test_VSlice_ValidationErrors verifies that unrepresentable builds, their
-// charges and a free by an entity that does not link the descriptor fail
-// with ErrInvalidArgument without changing shared memory, and that a slice
-// past one block on pages it cannot split at is invalid input too.
+// Test_VSlice_ValidationErrors verifies that unrepresentable builds and their
+// charges fail with ErrInvalidArgument without changing shared memory, and that
+// a slice past one block where it cannot split is invalid input too.
 func Test_VSlice_ValidationErrors(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -474,34 +547,34 @@ func Test_VSlice_ValidationErrors(t *testing.T) {
 			var field shm.VSlice[struct{}]
 			_, err := sdk.ChargeVSlice[struct{}](1, 4096)
 			require.ErrorIs(t, err, sdk.ErrInvalidArgument)
-			return sdk.BuildZeroedVSlice(fixture.context, fixture.entity, &field, 1)
+			return fixture.build.BuildZeroedVSlice(&field, 1)
 		}},
 		{"byte length overflow", 4096, func(t *testing.T, fixture *vsliceFixture, _ *shm.VSlice[byte]) error {
 			var field shm.VSlice[element104]
 			_, err := sdk.ChargeVSlice[element104](math.MaxUint64, 4096)
 			require.ErrorIs(t, err, sdk.ErrInvalidArgument)
-			return sdk.BuildZeroedVSlice(fixture.context, fixture.entity, &field, math.MaxUint64)
+			return fixture.build.BuildZeroedVSlice(&field, math.MaxUint64)
 		}},
 		// It must fail before it reserves bookkeeping on the Go heap.
 		{"past one extent table", 4096, func(t *testing.T, fixture *vsliceFixture, field *shm.VSlice[byte]) error {
 			_, err := sdk.ChargeVSlice[byte](1<<63, 4096)
 			require.ErrorIs(t, err, sdk.ErrInvalidArgument)
-			return sdk.BuildZeroedVSlice(fixture.context, fixture.entity, field, 1<<63)
+			return fixture.build.BuildZeroedVSlice(field, 1<<63)
 		}},
 		{"past one block on 1 GiB pages", 1 << 30, func(t *testing.T, fixture *vsliceFixture, field *shm.VSlice[byte]) error {
 			_, err := sdk.ChargeVSlice[byte](shmalloc.MaxSize+1, 1<<30)
 			require.ErrorIs(t, err, sdk.ErrInvalidArgument)
 			require.ErrorIs(t, err, cpconfig.ErrInvalidInput)
-			err = sdk.BuildZeroedVSlice(fixture.context, fixture.entity, field, shmalloc.MaxSize+1)
+			err = fixture.build.BuildZeroedVSlice(field, shmalloc.MaxSize+1)
 			require.ErrorIs(t, err, cpconfig.ErrInvalidInput)
 			return err
 		}},
-		{"free by another entity", 4096, func(t *testing.T, fixture *vsliceFixture, field *shm.VSlice[byte]) error {
-			require.NoError(t, sdk.BuildZeroedVSlice(fixture.context, fixture.entity, field, 3*4096))
-			err := sdk.FreeVSlice(fixture.context, &layout.CpEntity{}, field)
-			require.Equal(t, (*layout.ShmVmapDesc)(unsafe.Pointer(field)), fixture.entity.Vmaps.Get())
-			require.EqualValues(t, 2, fixture.entity.VmapExtentCount)
-			require.NoError(t, sdk.FreeVSlice(fixture.context, fixture.entity, field))
+		{"past one block where no slice maps", 0, func(t *testing.T, fixture *vsliceFixture, field *shm.VSlice[byte]) error {
+			_, err := sdk.ChargeVSlice[byte](shmalloc.MaxSize+1, 0)
+			require.ErrorIs(t, err, sdk.ErrInvalidArgument)
+			require.ErrorIs(t, err, cpconfig.ErrInvalidInput)
+			err = fixture.build.BuildZeroedVSlice(field, shmalloc.MaxSize+1)
+			require.ErrorIs(t, err, cpconfig.ErrInvalidInput)
 			return err
 		}},
 	}
@@ -514,7 +587,7 @@ func Test_VSlice_ValidationErrors(t *testing.T) {
 
 			require.ErrorIs(t, tc.call(t, fixture, field), sdk.ErrInvalidArgument)
 			require.True(t, field.Extents.IsNil())
-			require.True(t, fixture.entity.Vmaps.IsNil())
+			require.Empty(t, linkedSlices(t, fixture))
 			require.Equal(t, freeBefore, shmalloc.FreeSize(fixture.allocator))
 		})
 	}
@@ -528,8 +601,8 @@ func Test_MapVSlice_ErrorsWithoutVMALeak(t *testing.T) {
 	fixture := newVsliceFixture(t, 128<<10, 4096)
 	multi := allocVSlice[element104](t, fixture)
 	defer shmalloc.FreeNode(fixture.context, multi, 0)
-	require.NoError(t, sdk.BuildZeroedVSlice(fixture.context, fixture.entity, multi, 100))
-	defer func() { require.NoError(t, sdk.FreeVSlice(fixture.context, fixture.entity, multi)) }()
+	require.NoError(t, fixture.build.BuildZeroedVSlice(multi, 100))
+	defer sdk.FreeVSlice(fixture.context, multi)
 
 	memOnly, err := zone.FromMemory(fixture.data)
 	require.NoError(t, err)

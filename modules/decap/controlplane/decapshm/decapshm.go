@@ -105,10 +105,9 @@ func newConfig(owner *agent.Agent, name string) (*layout.DecapModuleConfig, erro
 // destroy frees a decap configuration's prefix trees, its header and its
 // block.
 func destroy(config *layout.DecapModuleConfig) {
-	entity := &config.CpModule.Entity
-	lpm.Free(&config.Prefixes4, entity)
-	lpm.Free(&config.Prefixes6, entity)
-	owner := entity.Agent.Get()
+	lpm.Free(&config.Prefixes4)
+	lpm.Free(&config.Prefixes6)
+	owner := config.CpModule.Entity.Agent.Get()
 	cpconfig.FiniModule(&config.CpModule)
 	shmalloc.ContextFree(&owner.MemoryContext, unsafe.Pointer(config), configSize)
 }

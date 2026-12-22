@@ -157,8 +157,7 @@ in an ordinary integer.
 Inline records and fixed arrays can contain worker slots, regions,
 virtual slices and `ShmBox<[T]>` with flat elements. The slice element
 size must be nonzero. These allocations must use the root's memory
-context and the exact stored geometry, and a multi-extent virtual slice
-the root's entity. Elements must own nothing,
+context and the exact stored geometry. Elements must own nothing,
 including in inactive enum variants. A slice of object links owns the
 array, not the linked objects. Use manual cleanup for single boxes,
 nested allocations, raw pointers and custom allocation order.
@@ -172,19 +171,13 @@ or records of them. The release walks each worker's record through
 ```go
 sdk.FreePerWorker(ctx, &m.Body.Flows, func(ctx *layout.MemoryContext, record *FlowStorage) {
 	{
-		var release func(*layout.MemoryContext, *layout.CpEntity) = slab.Bind(&record.Peers).Release
-		release(ctx, entity)
+		var release func(*layout.MemoryContext) = slab.Bind(&record.Peers).Release
+		release(ctx)
 	}
-	_ = sdk.FreeVSlice(ctx, entity, &record.Keys)
-	_ = sdk.FreeVSlice(ctx, entity, &record.Order)
+	sdk.FreeVSlice(ctx, &record.Keys)
+	sdk.FreeVSlice(ctx, &record.Order)
 })
 ```
-
-A release that frees a virtual slice or calls a binder declares
-`entity := &m.Header.Entity` beside `ctx`, and a worker's release closes
-over it. `sdk.FreeVSlice`
-refuses only a multi-extent slice that entity does not link, which the
-release leaves to the slice's other owner.
 
 A `PerWorker` of a record that owns nothing frees its slots with
 `sdk.FreeSlots` alone.
@@ -198,10 +191,9 @@ external descriptor, pair its view with an exact Rust type and a Go binder:
 ```
 
 The binder takes the address of the field and returns a value with
-`Release(*layout.MemoryContext, *layout.CpEntity)` and no results. The
-entity is the root's own, which a multi-extent `shm.VSlice` the
-descriptor holds needs for `sdk.FreeVSlice`. It must handle both an
-empty descriptor and a partial build. Its fields are not traversed.
+`Release(*layout.MemoryContext)` and no results. The context is the root's
+own. The binder must handle both an empty descriptor and a partial build. The
+descriptor's fields are not traversed.
 Unmatched or duplicate bindings are errors.
 
 A [generic view](#generic-views-of-component-records) is bound by its

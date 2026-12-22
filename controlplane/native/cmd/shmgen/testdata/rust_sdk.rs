@@ -71,22 +71,26 @@ pub mod dp {
         #[repr(C)]
         pub struct VMapExtent {
             block: RelPtr<u8>,
-            bytes: u64,
+            bytes: u32,
+            extent_count: u32,
         }
 
         /// The descriptor of a component's record for a borrowed slice.
         #[repr(C)]
         pub struct VSlice<T> {
             next: RelPtr<VSlice<u8>>,
+            #[cfg(not(untyped_back))]
+            back: RelPtr<RelPtr<VSlice<u8>>>,
+            #[cfg(untyped_back)]
+            back: RelPtr<isize>,
+            #[cfg(reordered_vslice)]
+            elem_len: u64,
             #[cfg(not(untyped_extents))]
             extents: RelPtr<VMapExtent>,
             #[cfg(untyped_extents)]
             extents: RelPtr<isize>,
             #[cfg(not(reordered_vslice))]
-            extent_count: u64,
             elem_len: u64,
-            #[cfg(reordered_vslice)]
-            extent_count: u64,
             _element: PhantomData<T>,
         }
     }

@@ -33,7 +33,7 @@ func Test_Peek_Shelf_EveryWorkerReadsEachCell(t *testing.T) {
 	shelf, err := sdkfixture.NewShelfObject(bed.agent, "shelf", table)
 	require.NoError(t, err)
 	bed.freeAtEnd(shelf)
-	require.EqualValues(t, 2, shelf.Body().Cells.ExtentCount)
+	require.Len(t, shelf.Body().Cells.ExtentTable(), 2)
 	require.NoError(t, cpconfig.UpdateObjects(bed.instance, []*layout.CpObject{shelf.Header()}, bed.deliver()))
 	peek, err := sdkfixture.NewPeekConfig(bed.agent, "peek", "shelf")
 	require.NoError(t, err)

@@ -118,13 +118,15 @@ func Test_FreeFragment_ReturnsEveryByte(t *testing.T) {
 	memory := layOut(make([]byte, fragmentMemorySize))
 	attr := alloc[layout.ClassifyAttrIpfrag](memory)
 	free := shmalloc.FreeSize(&memory.Allocator)
+	live := memory.Entity.MemoryContext.BallocSize - memory.Entity.MemoryContext.BfreeSize
 	fragments, err := classify.CompileFragment([]classify.FragmentRule{{Fragment: classify.FragmentNone}})
 	require.NoError(t, err)
 	require.NoError(t, fragments.Commit(attr, &memory.Entity, "ipfrag"))
 
-	classify.FreeFragment(attr, &memory.Entity)
+	classify.FreeFragment(attr)
 	requireZeroed(t, attr, "the attribute")
 	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
+	require.Equal(t, live, memory.Entity.MemoryContext.BallocSize-memory.Entity.MemoryContext.BfreeSize, "the live bytes of the entity's context")
 	require.True(t, memory.Entity.MemoryContext.FirstChild.IsNil(), "the table's memory context is unlinked")
 }
 

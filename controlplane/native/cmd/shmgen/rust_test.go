@@ -628,6 +628,7 @@ func Test_Rust_RejectsSDKStorageOfAnotherRepresentation(t *testing.T) {
 		{"stale record chunks", "stale_record_chunks", "yanet_sys::Workers"},
 		{"stale record slice", "stale_record_slice", "yanet_sys::Workers"},
 		{"reordered run descriptor", "reordered_vslice", "yanet_sys::Workers"},
+		{"untyped back link", "untyped_back", "yanet_sys::Workers"},
 		{"untyped extent table", "untyped_extents", "yanet_sys::Workers"},
 		// The slot stays 16 bytes even with the wrong alignment.
 		{"overaligned worker field", "aligned_worker", "yanet_sys::Counters"},

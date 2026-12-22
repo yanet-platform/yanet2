@@ -3,6 +3,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "memory_block.h"
+
 // One contiguous backing block within a virtually stitched buffer.
 //
 // The block pointer is stored as a self-relative shared-memory offset. For
@@ -10,7 +12,10 @@
 // be positive multiples of the dataplane's virtual mapping page size.
 struct shm_vmap_extent {
 	void *block;
-	uint64_t bytes;
+	uint32_t bytes;
+	// The number of extents of the whole table in its first entry, zero in
+	// the others.
+	uint32_t extent_count;
 };
 
 _Static_assert(
@@ -25,14 +30,31 @@ _Static_assert(
 	offsetof(struct shm_vmap_extent, bytes) == 8,
 	"struct shm_vmap_extent.bytes offset mismatch"
 );
+_Static_assert(
+	offsetof(struct shm_vmap_extent, extent_count) == 12,
+	"struct shm_vmap_extent.extent_count offset mismatch"
+);
+// An extent is one block, and a table of extents is one block too.
+_Static_assert(
+	MEMORY_BLOCK_ALLOCATOR_MAX_SIZE <= UINT32_MAX,
+	"struct shm_vmap_extent.bytes cannot hold the largest block"
+);
+_Static_assert(
+	MEMORY_BLOCK_ALLOCATOR_MAX_SIZE / sizeof(struct shm_vmap_extent) <=
+		UINT32_MAX,
+	"struct shm_vmap_extent.extent_count cannot count a full extent table"
+);
 
 // Shared-memory descriptor for a virtually contiguous buffer over zero, one, or
 // several discontiguous backing blocks.
 //
-// Both pointer fields store self-relative offsets. An empty descriptor keeps
-// no extents. A single-extent one stays unlinked from its owning entity and
-// resolves to linear shared memory. A multi-extent one links into the entity,
-// and the dataplane reads it through a view mounted away from its extents.
+// The pointer fields store self-relative offsets. An empty descriptor keeps
+// no extent table, and any other finds the number of its extents in the
+// table's first entry. A single-extent one stays unlinked from its
+// configuration item and resolves to linear shared memory. A multi-extent one
+// links into the item's list, and the dataplane reads it through a view
+// mounted away from its extents.
+//
 // A self-relative pointer resolves only in a view that keeps its distance to
 // its target. Every contiguous view lays a descriptor's extents back to back
 // in list order, which keeps the distances within the descriptor, and linear
@@ -42,8 +64,10 @@ _Static_assert(
 // single-block slice, whose one block keeps it valid.
 struct shm_vmap_desc {
 	struct shm_vmap_desc *next;
+	// The word that points at this descriptor, in the list or in the
+	// descriptor before it. Null while the descriptor is unlinked.
+	struct shm_vmap_desc **back;
 	struct shm_vmap_extent *extents;
-	uint64_t extent_count;
 	uint64_t elem_len;
 };
 
@@ -55,14 +79,27 @@ _Static_assert(
 	"struct shm_vmap_desc.next offset mismatch"
 );
 _Static_assert(
-	offsetof(struct shm_vmap_desc, extents) == 8,
-	"struct shm_vmap_desc.extents offset mismatch"
+	offsetof(struct shm_vmap_desc, back) == 8,
+	"struct shm_vmap_desc.back offset mismatch"
 );
 _Static_assert(
-	offsetof(struct shm_vmap_desc, extent_count) == 16,
-	"struct shm_vmap_desc.extent_count offset mismatch"
+	offsetof(struct shm_vmap_desc, extents) == 16,
+	"struct shm_vmap_desc.extents offset mismatch"
 );
 _Static_assert(
 	offsetof(struct shm_vmap_desc, elem_len) == 24,
 	"struct shm_vmap_desc.elem_len offset mismatch"
+);
+
+// The multi-extent slices of one configuration item, which holds the list.
+//
+// The page size is the one the dataplane maps extents at, copied when the item
+// is initialized, and zero when it maps none.
+struct shm_vmap_list {
+	struct shm_vmap_desc *first;
+	uint64_t page_size;
+};
+
+_Static_assert(
+	sizeof(struct shm_vmap_list) == 16, "struct shm_vmap_list size mismatch"
 );

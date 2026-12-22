@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
 )
 
 // Decode writes the rule map of the stage into a value line in shared
@@ -42,15 +43,15 @@ func (m *Stage) DecodeJoint(members []bool, joint *layout.ValueTable) error {
 	if err != nil {
 		return err
 	}
-	extents := sliceExtents(cellSlice(&joint.Values))
-	for _, cells := range extents {
+	extents := sdk.VSliceExtents(cellSlice(&joint.Values))
+	for cells := range extents {
 		for _, class := range cells {
 			if class >= uint32(len(rules)) {
 				return fmt.Errorf("joint class %d of %d classes: %w", class, len(rules), ErrInvalidRule)
 			}
 		}
 	}
-	for _, cells := range extents {
+	for cells := range extents {
 		for idx, class := range cells {
 			cells[idx] = rules[class]
 		}

@@ -127,9 +127,8 @@ func initDevice(device *layout.CpDevice, owner *agent.Agent, deviceType string, 
 	shm.CopyString(device.Type[:], deviceType)
 	shm.CopyString(device.Name[:], config.Name)
 
-	device.Entity.Agent.Set(owner.Agent)
+	initEntity(&device.Entity, owner, config.Name)
 	context := &device.Entity.MemoryContext
-	shmalloc.ContextInitFrom(context, &owner.Agent.MemoryContext, config.Name)
 
 	input, err := newDeviceEntry(context, config.Input)
 	if err != nil {
@@ -204,8 +203,7 @@ func FiniDevice(device *layout.CpDevice) {
 		}
 		entry.Set(nil)
 	}
-	device.Entity.Agent.Set(nil)
-	shmalloc.ContextFini(context)
+	finiEntity(&device.Entity)
 }
 
 // TryDestroyDevice takes a device no generation holds out of circulation

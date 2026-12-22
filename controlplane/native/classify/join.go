@@ -25,9 +25,8 @@ var errJoinClasses = fmt.Errorf("the join makes %d classes or more: %w", joinCla
 // covering it, numbered by first appearance in row-major order, and the
 // joint lists every pair's classes ascending. The table takes a child
 // memory context of the entity's titled for the join, and its cells a
-// virtual slice of the entity, which owns the table. An entity without an
-// agent keeps the cells in one block. A failure frees the table and leaves
-// it zeroed.
+// virtual slice of the entity, which owns the table. A failure frees the
+// table and leaves it zeroed.
 func (m *Stage) Join(right *Stage, table *layout.ValueTable, entity *layout.CpEntity, name string) (*Stage, error) {
 	if len(m.ruleGroups) != len(right.ruleGroups) {
 		return nil, fmt.Errorf("the stages group %d and %d rules: %w", len(m.ruleGroups), len(right.ruleGroups), ErrInvalidRule)
@@ -40,7 +39,7 @@ func (m *Stage) Join(right *Stage, table *layout.ValueTable, entity *layout.CpEn
 		return nil, err
 	}
 	if err := joiner.Paint(rows); err != nil {
-		FreeJoin(table, entity)
+		FreeJoin(table)
 		return nil, err
 	}
 	commitSliceRows(cellSlice(&table.Values), rows)
@@ -57,16 +56,15 @@ func BindJoint(table *layout.ValueTable) Joint {
 	return Joint{table: table}
 }
 
-// Release uses the table's own context rather than its parent's, and the
-// entity that owns the table's virtual slice.
-func (m Joint) Release(_ *layout.MemoryContext, entity *layout.CpEntity) {
-	FreeJoin(m.table, entity)
+// Release uses the table's own context rather than its parent's.
+func (m Joint) Release(_ *layout.MemoryContext) {
+	FreeJoin(m.table)
 }
 
-// FreeJoin releases the value table a join wrote into a virtual slice of
-// the entity and zeroes it. It is safe on a zeroed table.
-func FreeJoin(table *layout.ValueTable, entity *layout.CpEntity) {
-	freeValueTable(table, entity)
+// FreeJoin releases the value table a join wrote and zeroes it. It is safe
+// on a zeroed table.
+func FreeJoin(table *layout.ValueTable) {
+	freeValueTable(table)
 	*table = layout.ValueTable{}
 }
 

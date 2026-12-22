@@ -119,11 +119,10 @@ func buildFib(config *FibModule, fib Fib) error {
 
 // ReleaseResources frees both prefix tables and their route lists.
 func (m *FibModule) ReleaseResources() {
-	entity := &m.Header.Entity
-	context := &entity.MemoryContext
+	context := &m.Header.Entity.MemoryContext
 	body := &m.Body
-	lpm.Free(&body.LpmV6, entity)
-	lpm.Free(&body.LpmV4, entity)
+	lpm.Free(&body.LpmV6)
+	lpm.Free(&body.LpmV4)
 	sdk.FreeSlice(context, &body.Routes)
 	sdk.FreeSlice(context, &body.RouteLists)
 	sdk.FreeSlice(context, &body.RouteIndexes)

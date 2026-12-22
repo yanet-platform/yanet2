@@ -182,8 +182,8 @@ vmap_probe_object_commit_ectx(
 	obj->single_bytes = single_bytes;
 	obj->empty_was_null = (empty_desc == NULL && empty_bytes == 0) ? 1 : 0;
 
-	if (obj->single.extent_count == 1) {
-		struct shm_vmap_extent *extents = ADDR_OF(&obj->single.extents);
+	struct shm_vmap_extent *extents = ADDR_OF(&obj->single.extents);
+	if (extents != NULL && extents[0].extent_count == 1) {
 		obj->single_expected_linear =
 			(uintptr_t)ADDR_OF(&extents[0].block);
 	} else {

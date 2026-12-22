@@ -272,7 +272,7 @@ func cutIntervals[K uint32 | uint64](count int, bounds func(idx int) (K, K)) int
 // A failure frees the tree and leaves the attribute zeroed.
 func (m *Net4) Commit(attr *layout.ClassifyAttrNet4, entity *layout.CpEntity, name string) error {
 	if err := buildStretches(&attr.Lpm, entity, leafName(name, "lpm"), m.starts, m.values); err != nil {
-		FreeNet4(attr, entity)
+		FreeNet4(attr)
 		return err
 	}
 	return nil
@@ -302,8 +302,8 @@ func buildStretches[K uint32 | uint64](tree *layout.Lpm, entity *layout.CpEntity
 }
 
 // FreeNet4 releases what a commit wrote into an IPv4 network attribute
-// of the entity and zeroes it. It is safe on a zeroed attribute.
-func FreeNet4(attr *layout.ClassifyAttrNet4, entity *layout.CpEntity) {
-	lpm.Free(&attr.Lpm, entity)
+// and zeroes it. It is safe on a zeroed attribute.
+func FreeNet4(attr *layout.ClassifyAttrNet4) {
+	lpm.Free(&attr.Lpm)
 	*attr = layout.ClassifyAttrNet4{}
 }

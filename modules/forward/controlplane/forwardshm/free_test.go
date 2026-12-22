@@ -7,6 +7,7 @@ import (
 	"math"
 	"net/netip"
 	"testing"
+	"unsafe"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
@@ -17,6 +18,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/modules/decap/controlplane/decapshm"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
@@ -82,13 +84,18 @@ func Test_FreeConfig_SplitTablesGiveBackEveryByte(t *testing.T) {
 	module, err := forwardshm.NewConfig(dataplane.owner, "forward0", rules)
 	require.NoError(t, err)
 	config := configOf(module)
-	require.Greater(t, config.ClassifierNet6.Joint.Values.ExtentCount, uint64(1), "IPv6 network joint extents")
-	require.Greater(t, config.FilterIp6.RootJoint.Values.ExtentCount, uint64(1), "IPv6 root joint extents")
+	require.Greater(t, extentCount(&config.ClassifierNet6.Joint), 1, "IPv6 network joint extents")
+	require.Greater(t, extentCount(&config.FilterIp6.RootJoint), 1, "IPv6 root joint extents")
 	require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{module}, dataplane.deliver()))
 
 	require.NoError(t, cpconfig.DeleteModule(instance, "forward", "forward0", dataplane.deliver()))
 	require.NoError(t, forwardshm.FreeConfig(module))
 	require.Equal(t, free, shmalloc.FreeSize(&dataplane.owner.Agent.BlockAllocator), "the agent's free bytes")
+}
+
+// extentCount returns how many extents the cells of a joint span.
+func extentCount(joint *layout.ValueTable) int {
+	return len((*shm.VSlice[uint32])(unsafe.Pointer(&joint.Values)).ExtentTable())
 }
 
 // Test_FreeConfig_FreesOnlyItsOwnModule verifies that the forward free of

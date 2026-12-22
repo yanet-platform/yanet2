@@ -779,6 +779,7 @@ commit_test_vmap_release_order(bool worker0_first) {
 		(struct shm_vmap_extent *)(backing + page);
 	SET_OFFSET_OF(&extents[0].block, backing + 4 * page);
 	extents[0].bytes = page;
+	extents[0].extent_count = 2;
 	SET_OFFSET_OF(&extents[1].block, backing + 2 * page);
 	extents[1].bytes = page;
 
@@ -786,7 +787,6 @@ commit_test_vmap_release_order(bool worker0_first) {
 		(struct shm_vmap_desc *)(backing + 3 * page);
 	memset(desc, 0, sizeof(*desc));
 	SET_OFFSET_OF(&desc->extents, extents);
-	desc->extent_count = 2;
 	desc->elem_len = 2 * page;
 
 	struct cp_config_gen gen1;
@@ -798,8 +798,7 @@ commit_test_vmap_release_order(bool worker0_first) {
 		commit_test_add_module(cfg, &gen1, &cp_module, NULL),
 		"add module failed"
 	);
-	SET_OFFSET_OF(&cp_module.entity.vmaps, desc);
-	cp_module.entity.vmap_extent_count = 2;
+	SET_OFFSET_OF(&cp_module.entity.vmaps.first, desc);
 
 	// Wire two real workers both running generation 1.
 	struct dp_worker w0;
@@ -942,7 +941,7 @@ commit_test_resolve_joined(
 	(void)dp_config;
 	commit_test_joined_rc = dp_vmap_resolve(
 		&cp_module->entity,
-		ADDR_OF(&cp_module->entity.vmaps),
+		ADDR_OF(&cp_module->entity.vmaps.first),
 		&resolved,
 		&resolved_bytes
 	);
@@ -996,6 +995,7 @@ test_vmap_descriptor_joins_new_entity(void) {
 		(struct shm_vmap_extent *)(backing + page);
 	SET_OFFSET_OF(&extents[0].block, backing + 4 * page);
 	extents[0].bytes = page;
+	extents[0].extent_count = 2;
 	SET_OFFSET_OF(&extents[1].block, backing + 2 * page);
 	extents[1].bytes = page;
 
@@ -1003,7 +1003,6 @@ test_vmap_descriptor_joins_new_entity(void) {
 		(struct shm_vmap_desc *)(backing + 3 * page);
 	memset(desc, 0, sizeof(*desc));
 	SET_OFFSET_OF(&desc->extents, extents);
-	desc->extent_count = 2;
 	desc->elem_len = 2 * page;
 
 	struct cp_config_gen gen1;
@@ -1015,8 +1014,7 @@ test_vmap_descriptor_joins_new_entity(void) {
 		commit_test_add_module(cfg, &gen1, &dropped, NULL),
 		"add dropped module failed"
 	);
-	SET_OFFSET_OF(&dropped.entity.vmaps, desc);
-	dropped.entity.vmap_extent_count = 2;
+	SET_OFFSET_OF(&dropped.entity.vmaps.first, desc);
 
 	struct cp_device device;
 	TEST_ASSERT_SUCCESS(
@@ -1059,8 +1057,7 @@ test_vmap_descriptor_joins_new_entity(void) {
 		),
 		"add joined module failed"
 	);
-	SET_OFFSET_OF(&joined.entity.vmaps, desc);
-	joined.entity.vmap_extent_count = 2;
+	SET_OFFSET_OF(&joined.entity.vmaps.first, desc);
 	TEST_ASSERT_SUCCESS(
 		commit_test_context(cfg, &gen2, &joined, &device),
 		"joined context"
@@ -1157,6 +1154,7 @@ test_vmap_mmap_failure_refuses_with_errno(void) {
 		(struct shm_vmap_extent *)(backing + page);
 	SET_OFFSET_OF(&extents[0].block, backing + 4 * page);
 	extents[0].bytes = page;
+	extents[0].extent_count = 2;
 	SET_OFFSET_OF(&extents[1].block, backing + 5 * page);
 	extents[1].bytes = page;
 
@@ -1164,7 +1162,6 @@ test_vmap_mmap_failure_refuses_with_errno(void) {
 		(struct shm_vmap_desc *)(backing + 3 * page);
 	memset(desc, 0, sizeof(*desc));
 	SET_OFFSET_OF(&desc->extents, extents);
-	desc->extent_count = 2;
 	desc->elem_len = 2 * page;
 
 	struct cp_config_gen gen1;
@@ -1176,8 +1173,7 @@ test_vmap_mmap_failure_refuses_with_errno(void) {
 		commit_test_add_module(cfg, &gen1, &cp_module, NULL),
 		"add module failed"
 	);
-	SET_OFFSET_OF(&cp_module.entity.vmaps, desc);
-	cp_module.entity.vmap_extent_count = 2;
+	SET_OFFSET_OF(&cp_module.entity.vmaps.first, desc);
 
 	struct cp_device device;
 	TEST_ASSERT_SUCCESS(

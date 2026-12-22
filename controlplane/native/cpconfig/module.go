@@ -79,8 +79,7 @@ func initModule(module *layout.CpModule, owner *agent.Agent, moduleType, name st
 	shm.CopyString(module.Type[:], moduleType)
 	shm.CopyString(module.Name[:], name)
 
-	module.Entity.Agent.Set(owner.Agent)
-	shmalloc.ContextInitFrom(&module.Entity.MemoryContext, &owner.Agent.MemoryContext, name)
+	initEntity(&module.Entity, owner, name)
 
 	if err := initModuleCounters(module); err != nil {
 		FiniModule(module)
@@ -190,12 +189,7 @@ func FiniModule(module *layout.CpModule) {
 	module.Objects.Set(nil)
 	module.ObjectCount = 0
 
-	module.Entity.Vmaps.Set(nil)
-	module.Entity.DpRefcnt = 0
-	module.Entity.AbsVmap = 0
-	module.Entity.VmapExtentCount = 0
-	module.Entity.Agent.Set(nil)
-	shmalloc.ContextFini(context)
+	finiEntity(&module.Entity)
 }
 
 // ModuleCounterRegistry returns the module's runtime counter registry of

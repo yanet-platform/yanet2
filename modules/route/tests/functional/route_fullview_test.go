@@ -27,6 +27,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	route "github.com/yanet-platform/yanet2/modules/route/controlplane"
 	"github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
 )
@@ -343,12 +344,13 @@ func setupFullView(tb testing.TB) *fullViewState {
 // in.
 type treeShape struct {
 	Pages   uint64
-	Extents uint64
+	Extents int
 }
 
 // shapeOf returns the shape of a tree's pages.
 func shapeOf(pages *layout.ShmVmapDesc) treeShape {
-	return treeShape{Pages: pages.ElemLen, Extents: pages.ExtentCount}
+	slice := (*shm.VSlice[layout.LpmPage])(unsafe.Pointer(pages))
+	return treeShape{Pages: slice.ElemLen, Extents: len(slice.ExtentTable())}
 }
 
 // fullViewTrees returns the shapes of the published table's IPv4 and IPv6
@@ -379,8 +381,8 @@ func Test_RouteFullView(t *testing.T) {
 	tree4, tree6 := fullViewTrees(t, state.harness)
 	t.Logf("full view ipv4 tree: %d pages in %d extents", tree4.Pages, tree4.Extents)
 	t.Logf("full view ipv6 tree: %d pages in %d extents", tree6.Pages, tree6.Extents)
-	require.Greater(t, tree4.Extents, uint64(1), "IPv4 tree extents")
-	require.Greater(t, tree6.Extents, uint64(1), "IPv6 tree extents")
+	require.Greater(t, tree4.Extents, 1, "IPv4 tree extents")
+	require.Greater(t, tree6.Extents, 1, "IPv6 tree extents")
 
 	families := []struct {
 		name      string

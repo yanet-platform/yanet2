@@ -60,8 +60,13 @@ The last context runs the item release hook before unmapping the reservation.
 If the commit hook refuses, the dataplane unmaps the new reservation directly.
 An item with no execution contexts holds no mapping.
 
-This changes the plugin ABI from 74 to 75 and the shared-memory ready
-layout from `0x001a` to `0x001b`. Rebuild plugins and both planes, stop
+An item keeps the list of its multi-extent slices. The control plane builds
+a slice from a build context, a Go value that pairs a memory context of the
+item with that list. A slice's back link takes it off the list, so freeing it
+names only the memory context.
+
+This changes the plugin ABI from 75 to 76 and the shared-memory ready
+layout from `0x001b` to `0x001c`. Rebuild plugins and both planes, stop
 old processes and recreate shared memory before restarting them together.
 
 **One RPC can publish several generations.** For example, `UpdateFIB` may
