@@ -19,12 +19,14 @@ import (
 func IPRules(device string) []forwardshm.ForwardRule {
 	return []forwardshm.ForwardRule{
 		{
-			Target: device, Mode: forwardshm.ModeOut, Counter: "sink4",
+			VlanRanges: filter.VlanRanges{{To: 4095}},
+			Target:     device, Mode: forwardshm.ModeOut, Counter: "sink4",
 			Src4s: []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			Dst4s: []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		},
 		{
-			Target: device, Mode: forwardshm.ModeOut, Counter: "sink6",
+			VlanRanges: filter.VlanRanges{{To: 4095}},
+			Target:     device, Mode: forwardshm.ModeOut, Counter: "sink6",
 			Src6s: []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 			Dst6s: []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 		},
@@ -34,7 +36,8 @@ func IPRules(device string) []forwardshm.ForwardRule {
 // AllRules also forward non-IP traffic received on the device.
 func AllRules(device string) []forwardshm.ForwardRule {
 	return append(IPRules(device), forwardshm.ForwardRule{
-		Target: device, Mode: forwardshm.ModeOut, Counter: "sink_l2",
+		VlanRanges: filter.VlanRanges{{To: 4095}},
+		Target:     device, Mode: forwardshm.ModeOut, Counter: "sink_l2",
 		Devices: filter.Devices{{Name: device}},
 	})
 }

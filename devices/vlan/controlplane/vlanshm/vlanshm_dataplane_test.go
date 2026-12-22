@@ -126,13 +126,14 @@ func vlanRule(vlan uint16) forwardshm.ForwardRule {
 // for a destination of the routing test, of either address family.
 func destinationRule() forwardshm.ForwardRule {
 	return forwardshm.ForwardRule{
-		Target:  "port0",
-		Mode:    forwardshm.ModeOut,
-		Counter: "by_destination",
-		Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("198.51.100.1/32")},
-		Src6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
-		Dst6s:   []xnetip.BiContiguous{xnetip.MustParseBiContiguous("2001:db8::1/128")},
+		VlanRanges: filter.VlanRanges{{To: 4095}},
+		Target:     "port0",
+		Mode:       forwardshm.ModeOut,
+		Counter:    "by_destination",
+		Src4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+		Dst4s:      []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("198.51.100.1/32")},
+		Src6s:      []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+		Dst6s:      []xnetip.BiContiguous{xnetip.MustParseBiContiguous("2001:db8::1/128")},
 	}
 }
 
@@ -598,6 +599,8 @@ const protoUDP = 17
 func aclPortRules() []aclshm.ACLRule {
 	return []aclshm.ACLRule{
 		{
+			Kind:          aclshm.RuleKindL4,
+			VlanRanges:    filter.VlanRanges{{To: 4095}},
 			Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 			Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			Dst4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -608,6 +611,8 @@ func aclPortRules() []aclshm.ACLRule {
 			DstPortRanges: filter.PortRanges{{From: 9, To: 9}},
 		},
 		{
+			Kind:          aclshm.RuleKindL4,
+			VlanRanges:    filter.VlanRanges{{To: 4095}},
 			Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionDeny}},
 			Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			Dst4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},

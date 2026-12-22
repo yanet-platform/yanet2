@@ -19,9 +19,8 @@ const (
 	ModeOut  MirrorMode = 2
 )
 
-// MirrorRule matches a packet by its device and VLAN sets, an empty one
-// matching any, and by both network sides of the packet's family; a rule
-// without networks matches by device and VLAN alone.
+// MirrorRule requires VLAN membership and, for IP rules, a complete
+// address pair. An empty device list selects every device.
 type MirrorRule struct {
 	// Target names the device the in and out modes send a copy to.
 	Target string

@@ -115,11 +115,12 @@ func wireRedirect(
 	const name = "bench"
 
 	rule := forwardshm.ForwardRule{
-		Target:  extra[0],
-		Mode:    forwardshm.ModeOut,
-		Counter: name,
-		Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.0/8")},
+		VlanRanges: filter.VlanRanges{{To: 4095}},
+		Target:     extra[0],
+		Mode:       forwardshm.ModeOut,
+		Counter:    name,
+		Src4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+		Dst4s:      []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.0/8")},
 	}
 	forwardtest.PublishSink(b, harness, agent, name, []forwardshm.ForwardRule{rule})
 

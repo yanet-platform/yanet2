@@ -61,45 +61,21 @@ impl<'a> RuleLine<'a> {
             .iter()
             .position(|action| action.kind == ActionKind::Pass as i32 || action.kind == ActionKind::Deny as i32);
 
-        // A rule declaring its kind reads its absent conditions as the
-        // wildcards the service expands them into; an unspecified kind
-        // keeps the inference out of the authored conditions alone.
         let kind = RuleKind::try_from(rule.kind).unwrap_or(RuleKind::Unspecified);
-        let absent_any = matches!(kind, RuleKind::L3 | RuleKind::L4);
-
-        let src = Side::new(&rule.sources4, &rule.sources6, true, true, absent_any);
-        let dst = Side::new(&rule.destinations4, &rule.destinations6, true, true, absent_any);
-        let (src4, src6) = (src.nets().any(|net| net.is_ipv4()), src.nets().any(|net| net.is_ipv6()));
-        let (dst4, dst6) = (dst.nets().any(|net| net.is_ipv4()), dst.nets().any(|net| net.is_ipv6()));
-
-        // A family of a declared kind participates when either of its
-        // sides is authored: the service fills the absent partner side
-        // with the wildcard.
-        let has4 = absent_any && (src4 || dst4) || !absent_any && src4 && dst4;
-        let has6 = absent_any && (src6 || dst6) || !absent_any && src6 && dst6;
-        let layer2 = kind == RuleKind::L2 || !(src4 || src6 || dst4 || dst6);
+        let has4 = !rule.sources4.is_empty() && !rule.destinations4.is_empty();
+        let has6 = !rule.sources6.is_empty() && !rule.destinations6.is_empty();
+        let layer2 = kind == RuleKind::L2;
         let fragment = rule.fragment.as_ref().map_or(FragmentKind::Any, |fragment| {
             FragmentKind::try_from(fragment.kind).unwrap_or(FragmentKind::Any)
         });
-        // The protocols a declared kind leaves absent are unrestricted.
-        let no_protocols = !(absent_any && rule.proto_ranges.is_empty()) && !protocols_matchable(&rule.proto_ranges);
-        // A fragment rule leaves port matching, so its ports restrict nothing.
-        let ports =
-            fragment != FragmentKind::Frag && (has_ports(&rule.src_port_ranges) || has_ports(&rule.dst_port_ranges));
-        let no_vlans = !rule.vlan_ranges.is_empty() && rule.vlan_ranges.iter().all(|r| r.from > r.to);
-        // An empty port side matches nothing: every path of an ip rule
-        // resolves through it or requires the unrestricted ports, so
-        // the rule is dead unless its declared kind spells the absent
-        // side the wildcard. The fragment rules and the rules without
-        // networks never read the ports.
-        let portless = !absent_any
-            && !layer2
+        let portless = kind == RuleKind::L4
             && fragment != FragmentKind::Frag
+            && protocols_with_ports(&rule.proto_ranges)
             && (rule.src_port_ranges.is_empty() || rule.dst_port_ranges.is_empty());
-        // The protocols a declared kind leaves absent are the whole
-        // encoded domain, TCP and UDP included.
-        let port_protocols = protocols_with_ports(&rule.proto_ranges) || (absent_any && rule.proto_ranges.is_empty());
-        let dead = no_vlans || portless || (!layer2 && (!(has4 || has6) || no_protocols || (ports && !port_protocols)));
+        let dead = rule.vlan_ranges.iter().all(|r| r.from > r.to)
+            || kind == RuleKind::Unspecified
+            || (!layer2 && !(has4 || has6))
+            || (kind == RuleKind::L4 && !protocols_matchable(&rule.proto_ranges, fragment, portless));
 
         Self {
             rule,
@@ -199,17 +175,10 @@ impl Display for RuleLine<'_> {
             return self.write_options(&mut out);
         }
 
-        // A dead rule shows every network, a live one only the families it
-        // matches. A declared-kind rule keeps its absent families out:
-        // they never match, wildcard or not.
-        let absent_any = matches!(
-            RuleKind::try_from(rule.kind).unwrap_or(RuleKind::Unspecified),
-            RuleKind::L3 | RuleKind::L4
-        ) && !self.dead;
-        let with4 = self.has4 || (self.dead && !absent_any);
-        let with6 = self.has6 || (self.dead && !absent_any);
-        let src = Side::new(&rule.sources4, &rule.sources6, with4, with6, absent_any);
-        let dst = Side::new(&rule.destinations4, &rule.destinations6, with4, with6, absent_any);
+        let with4 = self.has4 || self.dead;
+        let with6 = self.has6 || self.dead;
+        let src = Side::new(&rule.sources4, &rule.sources6, with4, with6);
+        let dst = Side::new(&rule.destinations4, &rule.destinations6, with4, with6);
 
         // A single-family rule open on both sides would read as matching
         // both families, so the family is spelled out.
@@ -219,9 +188,8 @@ impl Display for RuleLine<'_> {
             _ => None,
         };
 
-        let protocols = Protocols::new(&rule.proto_ranges);
-        // The protocols a declared kind leaves absent are unrestricted.
-        let class = if absent_any && rule.proto_ranges.is_empty() {
+        let protocols = Protocols::new(&rule.proto_ranges, self.fragment);
+        let class = if rule.kind == RuleKind::L3 as i32 {
             Class::All
         } else {
             protocols.class()
@@ -231,8 +199,7 @@ impl Display for RuleLine<'_> {
             _ => protocols.write_slot(class, &mut out)?,
         }
 
-        // A later fragment carries no transport header, so the ports and the
-        // header conditions of a fragment rule match on payload bytes.
+        // Ports are ignored for non-initial fragments.
         let ports = if self.fragment == FragmentKind::Frag {
             Tone::Muted
         } else {
@@ -300,11 +267,17 @@ impl Tokens<'_, '_> {
 ///
 /// A packet builds the value from its protocol and, for TCP, ICMP and
 /// ICMPv6, the flags or type byte, every other protocol carrying a zero
-/// byte.
-fn protocols_matchable(ranges: &[ProtoRange]) -> bool {
-    protocols_any(ranges, |proto, low, high| match proto {
-        1 | 6 | 58 => low <= high,
-        _ => low == 0,
+/// byte. Non-initial fragments match on the protocol number alone.
+fn protocols_matchable(ranges: &[ProtoRange], fragment: FragmentKind, portless: bool) -> bool {
+    protocols_any(ranges, |proto, low, high| {
+        if fragment == FragmentKind::Frag {
+            return true;
+        }
+        match proto {
+            6 | 17 if portless => false,
+            1 | 6 | 58 => low <= high,
+            _ => low == 0,
+        }
     })
 }
 
@@ -360,7 +333,11 @@ fn write_ports(out: &mut Tokens, ranges: &[PortRange], tone: Tone, portless: boo
 
 /// Writes VLAN ranges, nothing when they cover every VLAN.
 fn write_vlans(out: &mut Tokens, ranges: &[VlanRange]) -> Result<(), fmt::Error> {
-    if ranges.is_empty() || ranges.iter().any(|r| r.from == 0 && r.to >= 4095) {
+    if ranges.is_empty() {
+        out.token(Tone::Keyword, "vlan")?;
+        return out.token(Tone::Keyword, "none");
+    }
+    if ranges.iter().any(|r| r.from == 0 && r.to >= 4095) {
         return Ok(());
     }
 
@@ -443,21 +420,11 @@ struct Side<'a> {
     nets6: &'a [IPv6Network],
     with4: bool,
     with6: bool,
-    /// An absent family of a declared-kind rule matches every address
-    /// of it: the service expands the absent partner side into the
-    /// wildcard.
-    absent_any: bool,
 }
 
 impl<'a> Side<'a> {
-    fn new(nets4: &'a [IPv4Network], nets6: &'a [IPv6Network], with4: bool, with6: bool, absent_any: bool) -> Self {
-        Self {
-            nets4,
-            nets6,
-            with4,
-            with6,
-            absent_any,
-        }
+    fn new(nets4: &'a [IPv4Network], nets6: &'a [IPv6Network], with4: bool, with6: bool) -> Self {
+        Self { nets4, nets6, with4, with6 }
     }
 
     /// Returns the networks of the shown families, IPv4 first.
@@ -471,42 +438,21 @@ impl<'a> Side<'a> {
             .chain(nets6.iter().map(net6).filter(move |_| with6))
     }
 
-    /// Returns whether every shown family holds a zero-mask network,
-    /// an absent family of a declared-kind rule included.
+    /// Returns whether every shown family holds a zero-mask network.
     fn is_any(&self) -> bool {
         let full4 = self.nets().any(|net| net.is_ipv4() && net.mask().is_unspecified());
         let full6 = self.nets().any(|net| net.is_ipv6() && net.mask().is_unspecified());
 
-        (!self.with4 || full4 || (self.absent_any && self.nets4.is_empty()))
-            && (!self.with6 || full6 || (self.absent_any && self.nets6.is_empty()))
-    }
-
-    /// Returns the wildcard networks of the families the declared kind
-    /// of the rule fills in: a family shown with no authored network
-    /// is the absent partner side the service expands into the whole
-    /// address domain.
-    fn implicit_wildcards(&self) -> impl Iterator<Item = IpNetwork> + Clone + '_ {
-        let any4 = self.absent_any && self.with4 && self.nets4.is_empty();
-        let any6 = self.absent_any && self.with6 && self.nets6.is_empty();
-
-        [
-            any4.then(|| IpNetwork::V4(netip::Ipv4Network::new(Ipv4Addr::UNSPECIFIED, Ipv4Addr::UNSPECIFIED))),
-            any6.then(|| IpNetwork::V6(netip::Ipv6Network::new(Ipv6Addr::UNSPECIFIED, Ipv6Addr::UNSPECIFIED))),
-        ]
-        .into_iter()
-        .flatten()
+        (!self.with4 || full4) && (!self.with6 || full6)
     }
 
     fn write(&self, out: &mut Tokens) -> Result<(), fmt::Error> {
         if self.is_any() {
             out.token(Tone::Keyword, "any")
-        } else if self.nets().next().is_none() && self.implicit_wildcards().next().is_none() {
+        } else if self.nets().next().is_none() {
             out.token(Tone::Keyword, "none")
         } else {
-            let list = out.list(
-                self.nets().map(Compact).chain(self.implicit_wildcards().map(Compact)),
-                Tone::Plain,
-            );
+            let list = out.list(self.nets().map(Compact), Tone::Plain);
             out.token(Tone::Plain, list)
         }
     }
@@ -556,7 +502,7 @@ struct Protocols {
 }
 
 impl Protocols {
-    fn new(ranges: &[ProtoRange]) -> Self {
+    fn new(ranges: &[ProtoRange], fragment: FragmentKind) -> Self {
         let mut bytes = [[0u64; 4]; 256];
 
         for r in ranges {
@@ -570,7 +516,7 @@ impl Protocols {
                 let high = if proto == to >> 8 { to & 0xff } else { 0xff };
                 let set = &mut bytes[proto as usize];
 
-                if low == 0 && high == 0xff {
+                if fragment == FragmentKind::Frag || (low == 0 && high == 0xff) {
                     *set = [u64::MAX; 4];
                     continue;
                 }

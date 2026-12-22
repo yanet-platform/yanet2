@@ -11,7 +11,7 @@ const formatVlanRanges = (ranges: VlanRange[] | undefined): string => {
 
 /** Returns true if the VLAN ranges represent the full 0-4095 range or no restriction. */
 const computeIsAllVlans = (ranges: VlanRange[] | undefined): boolean => {
-    if (!ranges || ranges.length === 0) return true;
+    if (!ranges || ranges.length === 0) return false;
     if (ranges.length === 1) {
         const r = ranges[0];
         return (r.from ?? 0) === 0 && (r.to ?? 0) === 4095;

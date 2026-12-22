@@ -188,7 +188,9 @@ func tagged4(t *testing.T, vlan uint16, src, dst string) []byte {
 // their family; the rule with a network on one side only matches nothing.
 func Test_NewConfig_DataplaneForwardsByRules(t *testing.T) {
 	dataplane := newForwardDataplane(t)
-	module, err := forwardshm.NewConfig(dataplane.owner, "forward0", mixedRules())
+	// A rule with no VLANs must never shadow a subsequent match.
+	rules := append([]forwardshm.ForwardRule{{Target: "port1", Mode: forwardshm.ModeOut, Counter: "empty-vlan"}}, mixedRules()...)
+	module, err := forwardshm.NewConfig(dataplane.owner, "forward0", rules)
 	require.NoError(t, err)
 	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
 	dataplane.publishTopology(t)
@@ -237,9 +239,10 @@ func benchmarkRules(count int) []forwardshm.ForwardRule {
 	rules := make([]forwardshm.ForwardRule, 0, count)
 	for idx := range count - 1 {
 		rule := forwardshm.ForwardRule{
-			Target:  devices[idx%len(devices)],
-			Mode:    forwardshm.ForwardMode(idx % 3),
-			Counter: fmt.Sprintf("rule%d", idx%64),
+			VlanRanges: filter.VlanRanges{{To: 4095}},
+			Target:     devices[idx%len(devices)],
+			Mode:       forwardshm.ForwardMode(idx % 3),
+			Counter:    fmt.Sprintf("rule%d", idx%64),
 		}
 		if idx%4 == 0 {
 			rule.Devices = filter.Devices{{Name: devices[idx%len(devices)]}}
@@ -252,7 +255,7 @@ func benchmarkRules(count int) []forwardshm.ForwardRule {
 		}
 		rules = append(rules, rule)
 	}
-	return append(rules, forwardshm.ForwardRule{Target: "port0", Counter: "rest", Src4s: any4, Dst4s: any4, Src6s: any6, Dst6s: any6})
+	return append(rules, forwardshm.ForwardRule{VlanRanges: filter.VlanRanges{{To: 4095}}, Target: "port0", Counter: "rest", Src4s: any4, Dst4s: any4, Src6s: any6, Dst6s: any6})
 }
 
 // Benchmark_NewConfig measures building a forward configuration of 1,024

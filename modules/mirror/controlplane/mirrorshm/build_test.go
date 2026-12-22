@@ -46,11 +46,11 @@ func mixedRules() []mirrorshm.MirrorRule {
 			Target: "port1", Mode: mirrorshm.ModeOut, Counter: "vlan",
 			Devices: filter.Devices{{Name: "port0"}}, VlanRanges: filter.VlanRanges{{From: 100, To: 199}},
 		},
-		{Target: "port1", Mode: mirrorshm.ModeIn, Counter: "web", Devices: filter.Devices{{Name: "port0"}}, Src4s: clients4, Dst4s: servers4},
-		{Target: "port0", Mode: mirrorshm.ModeNone, Counter: "web", Src4s: any4, Dst4s: servers4},
-		{Target: "port1", Mode: mirrorshm.ModeOut, Counter: "web6", Src6s: clients6, Dst6s: servers6},
-		{Target: "port2", Mode: mirrorshm.ModeOut, Counter: "tunnels", Src4s: clients4, Dst4s: clients4, Src6s: any6, Dst6s: clients6},
-		{Target: "port1", Mode: mirrorshm.ModeIn, Counter: "one side", Dst4s: clients4},
+		{VlanRanges: filter.VlanRanges{{To: 4095}}, Target: "port1", Mode: mirrorshm.ModeIn, Counter: "web", Devices: filter.Devices{{Name: "port0"}}, Src4s: clients4, Dst4s: servers4},
+		{VlanRanges: filter.VlanRanges{{To: 4095}}, Target: "port0", Mode: mirrorshm.ModeNone, Counter: "web", Src4s: any4, Dst4s: servers4},
+		{VlanRanges: filter.VlanRanges{{To: 4095}}, Target: "port1", Mode: mirrorshm.ModeOut, Counter: "web6", Src6s: clients6, Dst6s: servers6},
+		{VlanRanges: filter.VlanRanges{{To: 4095}}, Target: "port2", Mode: mirrorshm.ModeOut, Counter: "tunnels", Src4s: clients4, Dst4s: clients4, Src6s: any6, Dst6s: clients6},
+		{VlanRanges: filter.VlanRanges{{To: 4095}}, Target: "port1", Mode: mirrorshm.ModeIn, Counter: "one side", Dst4s: clients4},
 	}
 }
 
@@ -132,33 +132,34 @@ func Test_NewConfig_RefusesInvalidRequest(t *testing.T) {
 		{name: "no rules", want: mirrorshm.ErrInvalidRule},
 		{
 			name:  "unknown mode",
-			rules: append(mixedRules(), mirrorshm.MirrorRule{Target: "port0", Mode: mirrorshm.ModeOut + 1}),
+			rules: append(mixedRules(), mirrorshm.MirrorRule{VlanRanges: filter.VlanRanges{{To: 4095}}, Target: "port0", Mode: mirrorshm.ModeOut + 1}),
 			want:  mirrorshm.ErrInvalidRule,
 		},
 		{
 			name:  "target name without room for its terminator",
-			rules: append(mixedRules(), mirrorshm.MirrorRule{Target: long[:filter.MaxDeviceNameLen]}),
+			rules: append(mixedRules(), mirrorshm.MirrorRule{VlanRanges: filter.VlanRanges{{To: 4095}}, Target: long[:filter.MaxDeviceNameLen]}),
 			want:  cpconfig.ErrInvalidName,
 		},
 		{
 			name:  "target name with a NUL byte",
-			rules: append(mixedRules(), mirrorshm.MirrorRule{Target: "port\x000"}),
+			rules: append(mixedRules(), mirrorshm.MirrorRule{VlanRanges: filter.VlanRanges{{To: 4095}}, Target: "port\x000"}),
 			want:  cpconfig.ErrInvalidName,
 		},
 		{
 			name:  "counter name too long",
-			rules: append(mixedRules(), mirrorshm.MirrorRule{Target: "port0", Counter: long}),
+			rules: append(mixedRules(), mirrorshm.MirrorRule{VlanRanges: filter.VlanRanges{{To: 4095}}, Target: "port0", Counter: long}),
 			want:  cpconfig.ErrInvalidName,
 		},
 		{
 			name:  "counter name with a NUL byte",
-			rules: append(mixedRules(), mirrorshm.MirrorRule{Target: "port0", Counter: "a\x00b"}),
+			rules: append(mixedRules(), mirrorshm.MirrorRule{VlanRanges: filter.VlanRanges{{To: 4095}}, Target: "port0", Counter: "a\x00b"}),
 			want:  cpconfig.ErrInvalidName,
 		},
 		{
 			name: "device name too long",
 			rules: append(mixedRules(), mirrorshm.MirrorRule{
-				Target: "port0", Devices: filter.Devices{{Name: long[:filter.MaxDeviceNameLen]}},
+				VlanRanges: filter.VlanRanges{{To: 4095}},
+				Target:     "port0", Devices: filter.Devices{{Name: long[:filter.MaxDeviceNameLen]}},
 			}),
 			want: cpconfig.ErrInvalidName,
 		},

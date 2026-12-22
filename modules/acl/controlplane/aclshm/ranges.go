@@ -31,14 +31,7 @@ type ProtoSplit struct {
 	TCPFlags []LineRange
 	// ICMPTypes combines the type intervals extracted from both ICMP protocols.
 	ICMPTypes []LineRange
-	// Plain holds the plain path protocol ranges of the rule, kept
-	// in the authored 16 bit encoding: every range contributes the
-	// span of the protocols it leaves the transport byte whole for.
-	// The packets without a transport byte - the other protocols and
-	// the fragments - resolve at the zero subtype, so only these
-	// ranges match them: one alternative restricting a transport byte
-	// keeps its protocols out of every span, so it never matches a
-	// packet without one.
+	// Plain holds alternatives that can match by protocol number alone.
 	Plain filter.ProtoRanges
 	// WholeL4 reports that every authored range leaves the low byte
 	// whole: such a rule is fully owned by the plain path - it matches
@@ -82,24 +75,20 @@ func coversZero(ranges filter.ProtoRanges, proto uint8) bool {
 	return false
 }
 
-// plainRange returns the plain path interval of one authored range,
-// kept in the authored 16 bit encoding: the span of the protocols the
-// range leaves the transport byte whole for. An edge protocol stays
-// only when the range leaves its byte whole at that edge - the byte
-// of a covered interior protocol is never constrained - and a range
-// constraining the byte of every protocol it covers keeps no plain
-// span at all.
+// plainRange keeps whole protocols and generic protocol numbers whose
+// zero subtype falls within the range. Header-specific alternatives use
+// their own leaves when a range covers only part of their byte.
 func plainRange(protoRange filter.ProtoRange) (filter.ProtoRange, bool) {
 	from := uint32(protoRange.From >> 8)
 	to := uint32(protoRange.To >> 8)
 	if protoRange.From&0xff != 0 {
 		from++
 	}
-	if protoRange.To&0xff != 0xff {
-		if to == 0 {
-			return filter.ProtoRange{}, false
+	switch uint8(to) {
+	case ipProtoTCP, ipProtoUDP, ipProtoICMPv4, ipProtoICMPv6:
+		if protoRange.To&0xff != 0xff {
+			to--
 		}
-		to--
 	}
 	if from > to {
 		return filter.ProtoRange{}, false
@@ -166,26 +155,7 @@ type PathFlags struct {
 	ICMP bool
 }
 
-// RulePathMembership decides the family paths one rule's packets
-// resolve through, out of the authored protocol ranges, port ranges
-// and fragment constraint.
-//
-// The plain path takes the rules matching the packets without a
-// transport header: such a packet resolves at the zero subtype, so
-// only a range leaving the byte whole of its protocols matches it,
-// and the plain ranges of the split carry exactly those - an
-// alternative restricting a transport byte keeps the rule out of the
-// plain path for its own protocols alone, the whole byte
-// alternatives of the same rule stay. The fragment constrained rules
-// resolve through the fragment suffix beside that. The protocol
-// paths take every rule that can match a packet of their protocol
-// and is not fully owned by the plain path: the tcp and the icmp
-// paths discriminate through their byte leaves, any covering span
-// resolves; the udp path has no leaf, a UDP packet resolves at the
-// zero subtype, so only a rule whose UDP sub-span covers the zero
-// subtype can match one. The icmp path takes only whole port rules:
-// an ICMP packet carries no ports, a port constrained ICMP coverage
-// never matched a packet in the former port filter either.
+// RulePathMembership reports which paths can match a packed L4 condition.
 func RulePathMembership(
 	protos filter.ProtoRanges,
 	srcPorts, dstPorts filter.PortRanges,
@@ -201,31 +171,45 @@ func splitLegacyTransport(
 	fragment filter.Fragment,
 ) (ProtoSplit, PathFlags) {
 	split := SplitProtoRanges(protos)
-	paths := PathFlags{
-		Plain: len(split.Plain) != 0,
-		TCP:   len(split.TCPFlags) != 0,
-		UDP:   coversZero(protos, ipProtoUDP),
-		ICMP:  len(split.ICMPTypes) != 0,
+	if fragment == filter.FragmentFrag {
+		return split, PathFlags{Plain: len(protos) > 0}
 	}
-	return split, constrainPaths(paths, split.WholeL4, srcPorts, dstPorts, fragment)
+	fullPorts := hasFullPorts(srcPorts) && hasFullPorts(dstPorts)
+	if !fullPorts {
+		// TCP and UDP must pass both port filters. Other alternatives remain
+		// independent, even when they share one encoded interval with TCP.
+		for _, number := range []uint8{ipProtoTCP, ipProtoUDP} {
+			split.Plain = withoutProtocol(split.Plain, number)
+		}
+	}
+	if split.WholeL4 && fullPorts {
+		return split, PathFlags{Plain: len(split.Plain) > 0}
+	}
+	ports := len(srcPorts) > 0 && len(dstPorts) > 0
+	return split, PathFlags{
+		Plain: len(split.Plain) > 0,
+		TCP:   ports && len(split.TCPFlags) > 0,
+		UDP:   ports && coversZero(protos, ipProtoUDP),
+		ICMP:  !split.WholeL4 && len(split.ICMPTypes) > 0,
+	}
 }
 
-// constrainPaths applies the same port and fragment constraints to both
-// representations. Whole protocols with unrestricted ports use the plain path.
-func constrainPaths(paths PathFlags, allMatchByNumber bool, srcPorts, dstPorts filter.PortRanges, fragment filter.Fragment) PathFlags {
-	fullPorts := hasFullPorts(srcPorts) && hasFullPorts(dstPorts)
-	if fragment == filter.FragmentFrag {
-		// The ports and the transport specific byte are not defined
-		// for a non-initial fragment, so the rule's conditions on
-		// them are ignored rather than required, and the rule
-		// resolves through the plain path outright.
-		return PathFlags{Plain: true}
+// withoutProtocol removes a whole protocol from the unfiltered alternatives.
+func withoutProtocol(spans filter.ProtoRanges, number uint8) filter.ProtoRanges {
+	var result filter.ProtoRanges
+	first := uint16(number) << 8
+	last := first | 255
+	for _, span := range spans {
+		if span.To < first || span.From > last {
+			result = append(result, span)
+			continue
+		}
+		if span.From < first {
+			result = append(result, filter.ProtoRange{From: span.From, To: first - 1})
+		}
+		if span.To > last {
+			result = append(result, filter.ProtoRange{From: last + 1, To: span.To})
+		}
 	}
-	if allMatchByNumber && fullPorts {
-		return PathFlags{Plain: paths.Plain}
-	}
-
-	paths.Plain = paths.Plain && fullPorts
-	paths.ICMP = paths.ICMP && fullPorts
-	return paths
+	return result
 }

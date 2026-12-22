@@ -34,6 +34,8 @@ func TestACL_VacuousPortsFirstMatchWins(t *testing.T) {
 
 	base := func(action uint32, ports filter.PortRanges) aclshm.ACLRule {
 		return aclshm.ACLRule{
+			Kind:          aclshm.RuleKindL4,
+			VlanRanges:    filter.VlanRanges{{To: 4095}},
 			Actions:       []aclshm.ACLAction{{Kind: action}},
 			Devices:       filter.Devices{{Name: "port0"}},
 			Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -117,6 +119,8 @@ func TestACL_VacuousPortsFirstMatchWinsUDP(t *testing.T) {
 
 	base := func(action uint32, ports filter.PortRanges) aclshm.ACLRule {
 		return aclshm.ACLRule{
+			Kind:          aclshm.RuleKindL4,
+			VlanRanges:    filter.VlanRanges{{To: 4095}},
 			Actions:       []aclshm.ACLAction{{Kind: action}},
 			Devices:       filter.Devices{{Name: "port0"}},
 			Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},

@@ -302,7 +302,12 @@ func convertRules(reqRules []*aclpb.Rule) ([]aclshm.ACLRule, error) {
 		if err != nil {
 			return nil, err
 		}
+		vlans, err := filterpbconv.ToVlanRanges(reqRule.VlanRanges)
+		if err != nil {
+			return nil, err
+		}
 		rule := aclshm.ACLRule{
+			VlanRanges:    vlans,
 			Actions:       actions,
 			Counter:       reqRule.GetCounter(),
 			Devices:       devices,
@@ -315,9 +320,9 @@ func convertRules(reqRules []*aclpb.Rule) ([]aclshm.ACLRule, error) {
 			SrcPortRanges: srcPortRanges,
 			DstPortRanges: dstPortRanges,
 			Fragment:      fragment,
-			Kind:          ruleKind(reqRule.GetKind()),
+			Kind:          reqRule.GetKind(),
 		}
-		if err := aclshm.ExpandRuleKind(&rule); err != nil {
+		if err := rule.ValidateKind(); err != nil {
 			return nil, status.Errorf(codes.InvalidArgument, "rule %d: %v", idx, err)
 		}
 		rules = append(rules, rule)

@@ -181,8 +181,10 @@ func Test_NewModule_EmitsSyncOverGoBuiltMaps(t *testing.T) {
 	sync.Endpoints = endpoints
 	any4 := []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}
 	dataplane := newSyncDataplane(t, &sync, []aclshm.ACLRule{{
-		Actions: []aclshm.ACLAction{{Kind: aclshm.ActionCreateState}, {Kind: aclshm.ActionAllow}},
-		Src4s:   any4, Dst4s: any4,
+		Kind:       aclshm.RuleKindL4,
+		VlanRanges: filter.VlanRanges{{To: 4095}},
+		Actions:    []aclshm.ACLAction{{Kind: aclshm.ActionCreateState}, {Kind: aclshm.ActionAllow}},
+		Src4s:      any4, Dst4s: any4,
 		ProtoRanges:   filter.ProtoRanges{{From: 0, To: 0xffff}},
 		SrcPortRanges: filter.PortRanges{{From: 0, To: 65535}},
 		DstPortRanges: filter.PortRanges{{From: 0, To: 65535}},

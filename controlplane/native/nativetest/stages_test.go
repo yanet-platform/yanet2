@@ -8,6 +8,7 @@ import (
 	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
 
+	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
@@ -40,7 +41,8 @@ func wireRedirect(t *testing.T, harness *nativetest.Dataplane, owner *agent.Agen
 	t.Helper()
 	backend := forward.NewBackend(owner, cpconfig.WithDelivery(harness.Deliver))
 	handle, err := backend.Update(name, forward.RuleSet{Compiled: []forwardshm.ForwardRule{{
-		Target: "port0", Mode: forwardshm.ModeOut, Counter: "forwarded",
+		VlanRanges: filter.VlanRanges{{To: 4095}},
+		Target:     "port0", Mode: forwardshm.ModeOut, Counter: "forwarded",
 	}}})
 	require.NoError(t, err)
 	harness.RetainConfig(handle.Free)

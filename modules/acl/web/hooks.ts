@@ -1,5 +1,5 @@
 import type { Rule, PortRange, VlanRange, ProtoRange, Action } from '@yanet/core/api/acl';
-import { ActionKind, ABSENT_ANY_KINDS, isFragmentFrag, RuleKind } from '@yanet/core/api/acl';
+import { ActionKind, isFragmentFrag, RuleKind } from '@yanet/core/api/acl';
 import { formatRange } from '@yanet/core/utils';
 import type { RuleDraft, RuleItem } from './types';
 import { parseRangesRaw, parseProtoRangesRaw, partitionCidrsToTyped } from './parseHelpers';
@@ -17,7 +17,6 @@ export const normalizeActionKind = (kind: ActionKind | undefined): ActionKind =>
 
 /** Returns true when port ranges cover the full 0-65535 domain. */
 const coversAllPorts = (ranges: PortRange[]): boolean => {
-    if (ranges.length === 0) return true;
     return ranges.some(r => (r.from ?? 0) === 0 && (r.to ?? 0) >= 65535);
 };
 
@@ -29,7 +28,7 @@ const coversAllProtos = (ranges: ProtoRange[]): boolean => {
 
 /** Returns true when VLAN ranges cover the full 0-4095 domain. */
 const coversAllVlans = (ranges: VlanRange[]): boolean => {
-    if (ranges.length === 0) return true;
+    if (ranges.length === 0) return false;
     return ranges.some(r => (r.from ?? 0) === 0 && (r.to ?? 0) >= 4095);
 };
 
@@ -39,15 +38,6 @@ const coversAllVlans = (ranges: VlanRange[]): boolean => {
  * This is the expensive part: it formats all the range arrays into
  * human-readable strings. Call this inside a per-row useMemo or on drawer
  * open so only visible rows pay the cost.
- *
- * CIDRs are rendered verbatim — no sentinel collapsing. The classification
- * booleans (isL2, isDead, isDeadIp, isDeadProto) reflect the dataplane
- * semantics of newRuleset in modules/acl/controlplane/aclshm/build.go:
- * - isL2: no IP entries on either side — rule fires on L2 frames only.
- * - isDeadIp: asymmetric src/dst IP families — no family matched on both sides.
- * - isDeadProto: IP rule with an empty proto_ranges array — matches no traffic.
- * - isDead: isDeadIp || isDeadProto.
- * - isEmptySrc: sourceCidrs.length === 0 (no IP match on sources side).
  */
 export const expandRule = (rule: Rule): {
     sourceCidrs: string[];
@@ -63,6 +53,7 @@ export const expandRule = (rule: Rule): {
     isAnyVlan: boolean;
     deviceNames: string[];
     isL2: boolean;
+    isDeadVlan: boolean;
     isDeadIp: boolean;
     isDeadProto: boolean;
     isDeadPorts: boolean;
@@ -82,33 +73,32 @@ export const expandRule = (rule: Rule): {
     const vlanRanges = (rule.vlan_ranges ?? []).map(formatRange);
     const deviceNames = (rule.devices ?? []).map(d => d.name ?? '').filter(Boolean);
 
-    const v4SrcCount = sources4.length;
-    const v6SrcCount = sources6.length;
-    const v4DstCount = destinations4.length;
-    const v6DstCount = destinations6.length;
-
-    // A declared kind fills the absent conditions of the rule with the
-    // wildcards: a family participates when either of its sides is
-    // authored, and the absent protocols and ports are unrestricted.
-    const absentAny = ABSENT_ANY_KINDS.has(rule.kind ?? RuleKind.RULE_KIND_UNSPECIFIED);
-    const hasIP4 = absentAny ? v4SrcCount > 0 || v4DstCount > 0 : v4SrcCount > 0 && v4DstCount > 0;
-    const hasIP6 = absentAny ? v6SrcCount > 0 || v6DstCount > 0 : v6SrcCount > 0 && v6DstCount > 0;
-    const isL2 = rule.kind === RuleKind.RULE_KIND_L2 ||
-        (v4SrcCount === 0 && v4DstCount === 0 && v6SrcCount === 0 && v6DstCount === 0);
-    // isDeadIp: asymmetric src/dst IP families — no single family is matched on both sides.
-    const isDeadIp = !hasIP4 && !hasIP6 && !isL2;
-    // isDeadProto: an IP rule with an empty proto_ranges array matches no traffic. The proto
-    // compiler lacks the "count === 0 → full range" fallback that ports/vlans/devices have.
-    const isDeadProto = !isL2 && !absentAny && (rule.proto_ranges?.length ?? 0) === 0;
-    // isDeadPorts: an IP rule of an unspecified kind with an empty port side matches no
-    // traffic — every path of it resolves through the ports or requires the unrestricted
-    // ones, and only a declared kind spells the absent side the wildcard. A fragment
-    // rule resolves through the plain path outright: its ports are not defined for a
-    // non-initial fragment and never restrict it.
+    const isL2 = rule.kind === RuleKind.RULE_KIND_L2;
+    const isL4 = rule.kind === RuleKind.RULE_KIND_L4;
+    const isDeadVlan = vlanRanges.length === 0;
+    const isDeadIp = !isL2 && !(sources4.length && destinations4.length) &&
+        !(sources6.length && destinations6.length);
     const isFrag = isFragmentFrag(rule.fragment);
-    const isDeadPorts = !isL2 && !absentAny && !isFrag &&
-        ((rule.src_port_ranges?.length ?? 0) === 0 || (rule.dst_port_ranges?.length ?? 0) === 0);
-    const isDead = isDeadIp || isDeadProto || isDeadPorts;
+    const missingPorts = !srcPortRanges.length || !dstPortRanges.length;
+    let hasPorts = false;
+    let hasOther = false;
+    for (const range of rule.proto_ranges ?? []) {
+        const from = range.from ?? 0;
+        const to = range.to ?? 0;
+        for (let number = from >>> 8; number <= Math.min(255, to >>> 8); number++) {
+            if (isFrag) {
+                hasOther = true;
+            } else if (number === 6 || (number === 17 && from <= (17 << 8))) {
+                hasPorts = true;
+            } else if (number === 1 || number === 58 || from <= (number << 8)) {
+                hasOther = true;
+            }
+            if (hasPorts && hasOther) break;
+        }
+    }
+    const isDeadProto = isL4 && !hasOther && !hasPorts;
+    const isDeadPorts = isL4 && !hasOther && hasPorts && missingPorts;
+    const isDead = isDeadVlan || isDeadIp || isDeadProto || isDeadPorts || !rule.kind;
 
     return {
         sourceCidrs,
@@ -116,16 +106,17 @@ export const expandRule = (rule: Rule): {
         dstCidrs,
         srcPortRanges,
         isAnySrcPort: coversAllPorts(rule.src_port_ranges ?? []) ||
-            ((absentAny || isFrag) && (rule.src_port_ranges ?? []).length === 0),
+            ((!hasPorts || !isL4) && (rule.src_port_ranges ?? []).length === 0),
         dstPortRanges,
         isAnyDstPort: coversAllPorts(rule.dst_port_ranges ?? []) ||
-            ((absentAny || isFrag) && (rule.dst_port_ranges ?? []).length === 0),
+            ((!hasPorts || !isL4) && (rule.dst_port_ranges ?? []).length === 0),
         protoRanges,
-        isAnyProto: coversAllProtos(rule.proto_ranges ?? []) || (absentAny && (rule.proto_ranges ?? []).length === 0),
+        isAnyProto: coversAllProtos(rule.proto_ranges ?? []) || !isL4,
         vlanRanges,
         isAnyVlan: coversAllVlans(rule.vlan_ranges ?? []),
         deviceNames,
         isL2,
+        isDeadVlan,
         isDeadIp,
         isDeadProto,
         isDeadPorts,
@@ -133,13 +124,9 @@ export const expandRule = (rule: Rule): {
     };
 };
 
-/**
- * Return a human-readable tooltip string explaining why a rule is dead.
- *
- * Both isDeadIp and isDeadProto may be true simultaneously; when they are,
- * a combined message is returned. Returns an empty string if neither is true.
- */
-export const deadReasonText = (expanded: { isDeadIp: boolean; isDeadProto: boolean; isDeadPorts?: boolean }): string => {
+/** Explain the first empty condition preventing a match. */
+export const deadReasonText = (expanded: ReturnType<typeof expandRule>): string => {
+    if (expanded.isDeadVlan) return 'VLAN filter is empty — rule matches no packets';
     const { isDeadIp, isDeadProto } = expanded;
     if (isDeadIp && isDeadProto) {
         return "IP sources/destinations don't match and protocol filter is empty — rule matches no packets";
@@ -148,10 +135,10 @@ export const deadReasonText = (expanded: { isDeadIp: boolean; isDeadProto: boole
         return "IP sources/destinations don't match — rule matches no packets";
     }
     if (isDeadProto) {
-        return 'Protocol filter is empty — rule matches no packets';
+        return 'No matching protocol — rule matches no packets';
     }
     if (expanded.isDeadPorts) {
-        return 'A port side is empty — rule matches no packets without a declared kind';
+        return 'A TCP or UDP port side is empty — rule matches no packets';
     }
     return '';
 };
@@ -209,41 +196,41 @@ export const itemToDraft = (item: RuleItem): RuleDraft => ruleToDraft(item.rule)
 /** Convert a ProtoRange wire object to the encoded-range string "A-B". */
 export const protoRangeToStr = (r: ProtoRange): string => formatRange(r);
 
-/**
- * Convert a RuleDraft to a wire Rule, carrying networks in the typed
- * lists and the declared kind of the edited rule through.
- *
- * A port side left blank is the explicit whole port domain: an empty
- * range list matches nothing, and only the kinds whose port conditions
- * must stay absent — l2 and l3, whose absent side the service expands
- * into the wildcard — keep the blank out of the rule.
- */
+/** A blank field is valid. Every entry in a nonblank list must be a complete port or range. */
+export const validPortInput = (raw: string): boolean =>
+    !raw.trim() || raw.split(/[,\n]/).every(part => {
+        const match = /^(\d+)(?:\s*-\s*(\d+))?$/.exec(part.trim());
+        if (!match) return false;
+        const from = Number(match[1]);
+        const to = Number(match[2] ?? match[1]);
+        return from <= to && to <= 65535;
+    });
+
+/** Preserve empty fields within the selected layer. */
 export const draftToRule = (draft: RuleDraft): Rule => {
     const actions: Action[] = draft.actions.map(kind => ({ kind }));
     const sources = partitionCidrsToTyped(draft.sourceCidrs);
     const destinations = partitionCidrsToTyped(draft.dstCidrs);
-    const blankPort = (): PortRange[] =>
-        draft.kind === RuleKind.RULE_KIND_L2 || draft.kind === RuleKind.RULE_KIND_L3 || draft.loadedEmptyPorts
-            ? []
-            : [{ from: 0, to: 65535 }];
+    const ip = draft.kind !== RuleKind.RULE_KIND_L2;
+    const transport = draft.kind === RuleKind.RULE_KIND_L4;
     const portRanges = (raw: string): PortRange[] => {
-        const ranges = parseRangesRaw(raw);
-        return ranges.length > 0 ? ranges : blankPort();
+        if (!validPortInput(raw)) throw new Error('Invalid port range');
+        return parseRangesRaw(raw);
     };
     return {
         kind: draft.kind,
-        fragment: draft.fragment,
+        fragment: transport ? draft.fragment : undefined,
         actions,
         counter: draft.counter || undefined,
         devices: draft.deviceNames.map(name => ({ name })),
         vlan_ranges: parseRangesRaw(draft.vlanRaw),
-        sources4: sources.v4,
-        sources6: sources.v6,
-        destinations4: destinations.v4,
-        destinations6: destinations.v6,
-        proto_ranges: parseProtoRangesRaw(draft.protoRaw),
-        src_port_ranges: portRanges(draft.srcPortRaw),
-        dst_port_ranges: portRanges(draft.dstPortRaw),
+        sources4: ip ? sources.v4 : [],
+        sources6: ip ? sources.v6 : [],
+        destinations4: ip ? destinations.v4 : [],
+        destinations6: ip ? destinations.v6 : [],
+        proto_ranges: transport ? parseProtoRangesRaw(draft.protoRaw) : [],
+        src_port_ranges: transport ? portRanges(draft.srcPortRaw) : [],
+        dst_port_ranges: transport ? portRanges(draft.dstPortRaw) : [],
     };
 };
 
@@ -253,10 +240,8 @@ export const ruleToDraft = (rule: Rule): RuleDraft => {
     return {
         kind: rule.kind,
         fragment: rule.fragment,
-        loadedEmptyPorts:
-            (rule.src_port_ranges?.length ?? 0) === 0 || (rule.dst_port_ranges?.length ?? 0) === 0,
-        sourceCidrs: [...expanded.sourceCidrs],
-        dstCidrs: [...expanded.dstCidrs],
+        sourceCidrs: [...(rule.sources4 ?? []), ...(rule.sources6 ?? [])],
+        dstCidrs: [...(rule.destinations4 ?? []), ...(rule.destinations6 ?? [])],
         srcPortRaw: expanded.srcPortRanges.join(', '),
         dstPortRaw: expanded.dstPortRanges.join(', '),
         protoRaw: (rule.proto_ranges ?? []).map(protoRangeToStr).join(', '),

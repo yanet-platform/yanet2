@@ -1,4 +1,4 @@
-import type { Rule, ActionKind, RuleKind, Fragment } from '@yanet/core/api/acl';
+import { type Rule, type ActionKind, RuleKind, type Fragment } from '@yanet/core/api/acl';
 
 export type { Rule, ActionKind, RuleKind, Fragment };
 
@@ -22,13 +22,6 @@ export interface RuleDraft {
     kind: RuleKind | undefined;
     /** The fragment condition of the edited rule, carried through the edit. */
     fragment: Fragment | undefined;
-    /**
-     * The edited rule was loaded with an empty port side: a side the
-     * edit leaves blank stays empty - matches nothing - instead of
-     * taking the blank-field wildcard, so saving an innocent edit
-     * cannot activate a dead rule.
-     */
-    loadedEmptyPorts: boolean;
     sourceCidrs: string[];
     dstCidrs: string[];
     srcPortRaw: string;
@@ -41,15 +34,14 @@ export interface RuleDraft {
 }
 
 export const emptyDraft = (): RuleDraft => ({
-    kind: undefined,
+    kind: RuleKind.RULE_KIND_L4,
     fragment: undefined,
-    loadedEmptyPorts: false,
     sourceCidrs: ['0.0.0.0/0', '::/0'],
     dstCidrs: ['0.0.0.0/0', '::/0'],
-    srcPortRaw: '',
-    dstPortRaw: '',
+    srcPortRaw: '0-65535',
+    dstPortRaw: '0-65535',
     protoRaw: '0-65535',
-    vlanRaw: '',
+    vlanRaw: '0-4095',
     deviceNames: [],
     counter: '',
     actions: [],

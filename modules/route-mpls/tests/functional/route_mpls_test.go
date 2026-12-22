@@ -421,11 +421,12 @@ func requirePassthrough(t *testing.T, raw []byte, input gopacket.Packet) {
 // into the device's input stage, so the chain runs on it again.
 func loopForwardRules(device string) []forwardshm.ForwardRule {
 	return []forwardshm.ForwardRule{{
-		Target:  device,
-		Mode:    forwardshm.ModeIn,
-		Counter: "loop4",
-		Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+		VlanRanges: filter.VlanRanges{{To: 4095}},
+		Target:     device,
+		Mode:       forwardshm.ModeIn,
+		Counter:    "loop4",
+		Src4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+		Dst4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 	}}
 }
 

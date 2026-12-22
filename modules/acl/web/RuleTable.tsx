@@ -18,8 +18,8 @@ import Sparkline from '@yanet/core/components/Sparkline';
 import { VirtualTable, type Column } from '@yanet/core/components/VirtualTable';
 
 const COLUMN_WIDTHS = {
-    srcs: 180,
-    dsts: 180,
+    srcs: 220,
+    dsts: 220,
     src_ports: 130,
     dst_ports: 130,
     protos: 150,
@@ -167,6 +167,7 @@ const RuleTable: React.FC<RuleTableProps> = ({
             gridTrack: `${COLUMN_WIDTHS.src_ports}px`,
             renderCell: (item) => {
                 const expanded = expandRuleItem(item.rule);
+                if (!expanded.isAnySrcPort && !expanded.srcPortRanges.length) return <span className="yn-cell-muted">none</span>;
                 return expanded.isAnySrcPort
                     ? <AnyChip>any</AnyChip>
                     : <ChipList
@@ -184,6 +185,7 @@ const RuleTable: React.FC<RuleTableProps> = ({
             gridTrack: `${COLUMN_WIDTHS.dst_ports}px`,
             renderCell: (item) => {
                 const expanded = expandRuleItem(item.rule);
+                if (!expanded.isAnyDstPort && !expanded.dstPortRanges.length) return <span className="yn-cell-muted">none</span>;
                 return expanded.isAnyDstPort
                     ? <AnyChip>any</AnyChip>
                     : <ChipList
@@ -201,12 +203,11 @@ const RuleTable: React.FC<RuleTableProps> = ({
             gridTrack: `${COLUMN_WIDTHS.protos}px`,
             renderCell: (item) => {
                 const expanded = expandRuleItem(item.rule);
+                if (expanded.isAnyProto) return <AnyChip>any</AnyChip>;
                 return expanded.protoRanges.length === 0
                     ? <span className="yn-cell-mono yn-cell-muted">—</span>
                     : <ChipList
                         items={expanded.protoRanges}
-                        isAny={expanded.isAnyProto}
-                        anyLabel="any"
                         renderChip={(r, idx) => <ProtoChip key={idx} rangeStr={r} />}
                         label="protocols"
                         inline={2}
@@ -220,6 +221,7 @@ const RuleTable: React.FC<RuleTableProps> = ({
             gridTrack: `${COLUMN_WIDTHS.vlans}px`,
             renderCell: (item) => {
                 const expanded = expandRuleItem(item.rule);
+                if (expanded.isDeadVlan) return <span className="yn-cell-muted">none</span>;
                 return expanded.isAnyVlan
                     ? <AnyChip>any</AnyChip>
                     : <ChipList

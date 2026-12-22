@@ -63,9 +63,7 @@ fn serialize_rule_kind<S: Serializer>(kind: &i32, serializer: S) -> Result<S::Ok
     serde_with::declared_name(kind, serializer, aclpb::RuleKind::as_str_name)
 }
 
-/// Deserializes a rule kind from its declared name only: an unspecified
-/// kind keeps the historical inference, so the name is the one spelling
-/// that tells an authored L2 rule from an omitted field.
+/// Deserializes a rule kind from its declared name.
 fn deserialize_rule_kind<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i32, D::Error> {
     let name = String::deserialize(deserializer)?;
     let kind = aclpb::RuleKind::from_str_name(&name)
@@ -218,10 +216,25 @@ fn print_rule_counter_groups(rows: &[RuleCounterRow]) {
     }
 }
 
+/// Rejects a missing or unspecified layer before opening a connection.
+fn deserialize_rules<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Rule>, D::Error> {
+    let rules = Vec::<Rule>::deserialize(deserializer)?;
+    if let Some(idx) = rules
+        .iter()
+        .position(|rule| rule.kind == aclpb::RuleKind::Unspecified as i32)
+    {
+        return Err(de::Error::custom(format!(
+            "rules[{idx}] requires an explicit L2, L3 or L4 kind"
+        )));
+    }
+    Ok(rules)
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ACLConfig {
     #[serde(default)]
     name: String,
+    #[serde(deserialize_with = "deserialize_rules")]
     rules: Vec<aclpb::Rule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fwtable_name_v4: Option<String>,
@@ -733,141 +746,69 @@ mod test {
         assert!(config.rules.is_empty());
     }
 
+    /// Verifies that non-initial fragments ignore the transport byte but
+    /// retain the IP protocol restriction.
     #[test]
-    fn declared_kind_rules_render_their_absent_sides_as_any() {
-        // An L3 rule naming one side only: the absent partner side and
-        // the absent protocols are the wildcards the service expands
-        // them into, so the rendered line stays alive and reads `any`.
+    fn test_fragment_rule_ignores_udp_subtype() {
+        let yaml = r#"
+rules:
+  - kind: RULE_KIND_L4
+    actions: [{kind: ACTION_KIND_PASS}]
+    sources4: [10.0.0.0/8]
+    destinations4: [0.0.0.0/0]
+    vlan_ranges: [{from: 0, to: 4095}]
+    fragment: {kind: 2}
+    proto_ranges: [{from: 4353, to: 4353}]
+"#;
+        let mut config: ACLConfig = serde_yaml::from_str(yaml).unwrap();
+        let rule = &mut config.rules[0];
+        let line = RuleLine::new(rule, false).to_string();
+        assert!(line.contains("udp from 10.0.0.0/8 to any"), "{line}");
+        rule.fragment = None;
+        let line = RuleLine::new(rule, false).to_string();
+        assert!(!line.contains("udp from"), "{line}");
+    }
+
+    /// Verifies that L3 needs a complete address pair, L4 also needs
+    /// protocols and both kinds require explicit VLAN coverage.
+    #[test]
+    fn test_declared_layers_preserve_empty_conditions() {
         let yaml = r#"
 rules:
   - kind: RULE_KIND_L3
-    actions:
-      - kind: ACTION_KIND_PASS
-    sources4:
-      - 10.0.0.0/8
-"#;
-        let config: ACLConfig = serde_yaml::from_str(yaml).expect("a declared kind must parse");
-        let line = format!("{}", RuleLine::new(&config.rules[0], false));
-        assert!(
-            line.contains("from 10.0.0.0/8 to any"),
-            "the absent partner side reads as any: {line}"
-        );
-        assert!(!line.contains("none"), "no dead condition renders: {line}");
-
-        // An unspecified rule naming one side only matches nothing and
-        // keeps rendering the absent side as `none`.
-        let yaml = r#"
-rules:
-  - actions:
-      - kind: ACTION_KIND_PASS
-    sources4:
-      - 10.0.0.0/8
-"#;
-        let config: ACLConfig = serde_yaml::from_str(yaml).expect("an unspecified kind must parse");
-        let line = format!("{}", RuleLine::new(&config.rules[0], false));
-        assert!(
-            line.contains("to none"),
-            "the absent side of an unspecified rule reads as none: {line}"
-        );
-
-        // An unspecified ip rule leaving a port side empty matches
-        // nothing: the empty side renders `none` and the rule reads
-        // dead, while the declared kind keeps the wildcard reading.
-        let unspecified = r#"
-rules:
-  - actions:
-      - kind: ACTION_KIND_PASS
-    sources4:
-      - 10.0.0.0/8
-    destinations4:
-      - 192.0.2.0/24
-    proto_ranges:
-      - from: 1536
-        to: 1791
-    dst_port_ranges:
-      - from: 443
-        to: 443
-"#;
-        let config: ACLConfig = serde_yaml::from_str(unspecified).expect("an unspecified kind must parse");
-        let text = format!("{}", RuleLine::new(&config.rules[0], false));
-        assert!(
-            text.contains(" from 10.0.0.0/8 none "),
-            "the empty port side of an unspecified rule reads as none: {text}"
-        );
-
-        let declared = r#"
-rules:
-  - kind: RULE_KIND_L4
-    actions:
-      - kind: ACTION_KIND_PASS
-    sources4:
-      - 10.0.0.0/8
-    destinations4:
-      - 192.0.2.0/24
-    proto_ranges:
-      - from: 1536
-        to: 1791
-    dst_port_ranges:
-      - from: 443
-        to: 443
-"#;
-        let config: ACLConfig = serde_yaml::from_str(declared).expect("a declared kind must parse");
-        let text = format!("{}", RuleLine::new(&config.rules[0], false));
-        assert!(
-            !text.contains("none"),
-            "the absent port side of a declared rule is the wildcard: {text}"
-        );
-
-        // A declared l4 rule leaving the protocols absent and
-        // restricting a port stays alive: the absent protocols are the
-        // whole encoded domain, TCP and UDP included.
-        let port_only = r#"
-rules:
-  - kind: RULE_KIND_L4
-    actions:
-      - kind: ACTION_KIND_PASS
-    sources4:
-      - 10.0.0.0/8
-    destinations4:
-      - 192.0.2.0/24
-    dst_port_ranges:
-      - from: 443
-        to: 443
-"#;
-        let config: ACLConfig = serde_yaml::from_str(port_only).expect("a declared kind must parse");
-        let text = format!("{}", RuleLine::new(&config.rules[0], false));
-        assert!(
-            !text.contains("none"),
-            "the absent protocols of a declared rule are the wildcard: {text}"
-        );
-        assert!(text.contains("443"), "the authored port renders: {text}");
-
-        // A declared rule authoring the source of one family and the
-        // destination of the other participates in both: the implicit
-        // wildcard partners render, instead of an unmatchable mix.
-        let mixed = r#"
-rules:
+    sources4: [10.0.0.0/8]
+    vlan_ranges: [{from: 0, to: 4095}]
   - kind: RULE_KIND_L3
-    actions:
-      - kind: ACTION_KIND_PASS
-    sources4:
-      - 10.0.0.0/8
-    destinations6:
-      - 2001:db8::/32
+    sources4: [10.0.0.0/8]
+    destinations4: [0.0.0.0/0]
+    vlan_ranges: [{from: 0, to: 4095}]
+  - kind: RULE_KIND_L4
+    sources4: [10.0.0.0/8]
+    destinations4: [0.0.0.0/0]
+    vlan_ranges: [{from: 0, to: 4095}]
+  - kind: RULE_KIND_L2
 "#;
-        let config: ACLConfig = serde_yaml::from_str(mixed).expect("a declared kind must parse");
-        let text = format!("{}", RuleLine::new(&config.rules[0], false));
-        assert!(
-            text.contains("from 10.0.0.0/8,::/0 to 2001:db8::/32,0.0.0.0/0"),
-            "the implicit wildcard partners of both families render: {text}"
-        );
+        let config: ACLConfig = serde_yaml::from_str(yaml).unwrap();
+        let line = |idx: usize| RuleLine::new(&config.rules[idx], false).to_string();
+        assert!(line(0).contains("to none"));
+        assert!(line(1).contains("ip from 10.0.0.0/8 to any"));
+        assert!(line(2).contains("none from"));
+        assert!(line(3).contains("vlan none"));
+    }
+
+    #[test]
+    fn test_rules_yaml_requires_explicit_kind() {
+        for text in ["rules: [{}]", "rules: [{kind: RULE_KIND_UNSPECIFIED}]"] {
+            assert!(serde_yaml::from_str::<ACLConfig>(text).is_err());
+        }
     }
 
     #[test]
     fn test_rules_yaml_typed_network_lists_parse() {
         let yaml = r#"
 rules:
-  - actions:
+  - kind: RULE_KIND_L3
+    actions:
       - kind: ACTION_KIND_PASS
     sources4:
       - 192.0.2.0/24

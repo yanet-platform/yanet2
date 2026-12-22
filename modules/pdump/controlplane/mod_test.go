@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
+	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
@@ -237,7 +238,7 @@ func Test_PdumpModule_StartupPreservesFunctionShape(t *testing.T) {
 	dataplane.publishCapture(t, observerAgent, "foreign-capture", "foreign-ring")
 	forwardAgent := dataplane.attach(t, "forward", 4*datasize.MB)
 	keep, err := forwardshm.NewConfig(
-		forwardAgent, "keep", []forwardshm.ForwardRule{{Target: "keep", Counter: "keep"}},
+		forwardAgent, "keep", []forwardshm.ForwardRule{{VlanRanges: filter.VlanRanges{{To: 4095}}, Target: "keep", Counter: "keep"}},
 	)
 	require.NoError(t, err)
 	require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{keep}, dataplane.delivery()))
@@ -314,7 +315,7 @@ func Test_PdumpModule_StartupRetainsForeignConsumerRing(t *testing.T) {
 	dataplane.publishCapture(t, old, "old-capture", "shared")
 	forwardAgent := dataplane.attach(t, "forward", 4*datasize.MB)
 	foreign, err := forwardshm.NewConfig(
-		forwardAgent, "consumer", []forwardshm.ForwardRule{{Target: "consumer", Counter: "consumer"}},
+		forwardAgent, "consumer", []forwardshm.ForwardRule{{VlanRanges: filter.VlanRanges{{To: 4095}}, Target: "consumer", Counter: "consumer"}},
 	)
 	require.NoError(t, err)
 	_, err = cpconfig.LinkObject(foreign, ringshm.ObjectType, "shared")

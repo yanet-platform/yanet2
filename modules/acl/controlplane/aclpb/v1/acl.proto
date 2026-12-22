@@ -79,38 +79,32 @@ message Rule {
   string counter = 2;
 
   repeated common.filterpb.v1.Device devices = 3;
-  // Deprecated: accepted and ignored; acl classifies IP traffic only.
+  // All kinds require a matching VLAN. Use 0..4095 for every VLAN.
   repeated common.filterpb.v1.VlanRange vlan_ranges = 4;
   repeated common.commonpb.v1.IPv4Network sources4 = 11;
   repeated common.commonpb.v1.IPv6Network sources6 = 12;
   repeated common.commonpb.v1.IPv4Network destinations4 = 13;
   repeated common.commonpb.v1.IPv6Network destinations6 = 14;
   repeated common.filterpb.v1.ProtoRange proto_ranges = 7;
-  // Matches any of the listed transport conditions for an IP rule.
+  // Matches any of the listed transport conditions for an L4 rule.
   // When transports is non-empty, proto_ranges must be empty.
   // ShowConfig returns equivalent proto_ranges for these conditions.
   repeated Transport transports = 17;
   repeated common.filterpb.v1.PortRange src_port_ranges = 8;
   repeated common.filterpb.v1.PortRange dst_port_ranges = 9;
   common.filterpb.v1.Fragment fragment = 10;
-  // Declares the network layers the rule speaks about: which
-  // conditions are defined for it. UNSPECIFIED keeps the historical
-  // inference out of the authored conditions themselves.
+  // Required. Empty sets match nothing except the device list, which
+  // selects every device when empty. Spell wildcards as full ranges.
   RuleKind kind = 18;
 }
 
-// The network layers an ACL rule speaks about.
 enum RuleKind {
   RULE_KIND_UNSPECIFIED = 0;
-  // L2 matches the packets of the rule's devices regardless of the
-  // protocol family, the non-IP ones included: every condition but
-  // the devices must stay absent.
+  // Device and VLAN only, including IP packets.
   RULE_KIND_L2 = 1;
-  // L3 matches the IP layer: the network, the protocol and the
-  // fragment conditions are defined, the ports and the transport
-  // specific bytes are not.
+  // L2 plus a complete IPv4 or IPv6 source and destination pair.
   RULE_KIND_L3 = 2;
-  // L4 matches the transport layer on top of the L3 conditions.
+  // L3 plus protocol alternatives. Ports apply only to TCP and UDP.
   RULE_KIND_L4 = 3;
 }
 

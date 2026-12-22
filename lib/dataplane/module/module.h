@@ -94,36 +94,9 @@
 // 68: the execution-context commit handlers of modules and objects return
 // zero or a negative errno that refuses the generation, struct cp_config
 // gained the proposal slot and struct cp_config_gen the verdict record.
-// 69: struct cp_entity gained multi-extent virtual mapping metadata, and
-// struct dp_config gained the backing page size.
-// 70: a Rust SDK record stores a borrowed slice as a struct shm_vmap_desc,
-// where it kept a pointer and a length or a chunk table, and a Rust plugin
-// resolves one of several extents through dp_vmap_resolve.
-// 71: struct lpm keeps its 1 KiB pages of 4-byte slots in a struct
-// shm_vmap_desc, linked by page index, where it kept a chunk directory of
-// 2 KiB pages of 8-byte self-relative slots, and its values shrank to 31
-// bits. Every prefix lookup takes the tree's root, which the module or
-// object resolves at commit through a commit handler and keeps in its
-// prepared state.
-// 72: struct value_table keeps its v_dim * h_dim cells row after row in a
-// struct shm_vmap_desc, where it kept an array of row pointers to one block
-// per row, and grew from 24 to 56 bytes. Every join reads the table's
-// struct value_rows, which the module or object resolves at commit through
-// value_rows_resolve and keeps in its prepared state.
-// 73: context-owned item references, paired release hooks and instance
-// acknowledgement.
-// 74: struct rule_table keeps its class_count * h_dim cells row after row in
-// a struct shm_vmap_desc, where it kept an array of row pointers to one
-// block per row, and grew from 56 to 80 bytes. Every rule lookup reads the
-// table's struct rule_rows, which the module resolves at commit through
-// rule_rows_resolve and keeps in its prepared state.
-// 75: multi-extent views resolve through their owning configuration item.
-// 76: struct shm_vmap_desc has a back link where it kept its extent count,
-// which moved into the first struct shm_vmap_extent of its table, next to a
-// byte count now 32 bits wide. struct cp_entity keeps its slices in a list
-// with the page size their extents are mapped at, in place of a list head and
-// an extent count. No structure changed its size.
-#define YANET_MODULE_ABI_VERSION 76
+// 77: ACL shares the device and VLAN classifier across rule kinds.
+// Execution contexts cache a VLAN row for their device class.
+#define YANET_MODULE_ABI_VERSION 77
 
 // Symbol name a module .so exports carrying its compiled-against
 // YANET_MODULE_ABI_VERSION, as a uint32_t global.

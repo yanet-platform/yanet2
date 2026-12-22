@@ -113,8 +113,10 @@ acl_handle_packets(
 	 * filter resolves for them, the batches of the two address families
 	 * and the batch of the protocol path in progress.
 	 */
+	struct vline *vlans = &acl_config->classifier_l2.vlan_attr.line;
 	struct packet *packets[ACL_HANDLE_MAX_BATCH];
 	uint32_t rules[ACL_HANDLE_MAX_BATCH];
+	uint32_t links[ACL_HANDLE_MAX_BATCH];
 	uint8_t family_of[ACL_HANDLE_MAX_BATCH];
 	struct acl_family_batch ip4;
 	struct acl_family_batch ip6;
@@ -133,6 +135,8 @@ acl_handle_packets(
 		for (uint32_t idx = 0; idx < count; ++idx) {
 			packet = packets[idx];
 			rules[idx] = CLASSIFY_RULE_INVALID;
+			uint32_t vlan = vline_get(vlans, packet->vlan);
+			links[idx] = prepared->vlan_row[vlan];
 
 			// The ICMP protocol of the family of the packet: its
 			// ICMP path reads that protocol's type alone.
@@ -171,7 +175,7 @@ acl_handle_packets(
 		// way.
 		if (ip4.count != 0) {
 			acl_classify_core4(
-				&acl_config->classifier_core4, prepared, &ip4
+				&acl_config->classifier_core4, prepared, links, &ip4
 			);
 			acl_classify_plain(
 				&acl_config->classifier_plain4,
@@ -207,7 +211,7 @@ acl_handle_packets(
 
 		if (ip6.count != 0) {
 			acl_classify_core6(
-				&acl_config->classifier_core6, prepared, &ip6
+				&acl_config->classifier_core6, prepared, links, &ip6
 			);
 			acl_classify_plain(
 				&acl_config->classifier_plain6,
@@ -245,18 +249,13 @@ acl_handle_packets(
 			packet = packets[idx];
 			struct acl_target *target = NULL;
 
-			// The action resolves to the first matching rule across
-			// the l2 filter and the family filters of the packet.
-			//
-			// A rule without networks matches every packet of its
-			// devices regardless of the protocol family, so its
-			// rule is one for the whole context. Every family
-			// filter left the first rule of its own projection in
-			// the slot of the packet, so the first match is the
-			// smallest of them.
+			// Preserve first-match order across L2 and IP rules.
 			uint32_t action = rules[idx];
-			if (prepared->l2_rule < action) {
-				action = prepared->l2_rule;
+			uint32_t l2 = vline_get(
+				&acl_config->filter_l2.rule_map, links[idx]
+			);
+			if (l2 < action) {
+				action = l2;
 			}
 
 			if (action != CLASSIFY_RULE_INVALID) {
@@ -485,16 +484,18 @@ acl_module_commit_ectx(
 	// The joints resolve into the rows their lookups read. A table that
 	// does not resolve refuses the generation with its errno.
 	const struct cp_entity *entity = &cp_module->entity;
-	struct value_rows mid4;
-	struct value_rows mid6;
+	struct value_rows l2_joint;
 	struct value_rows frag4;
 	struct value_rows frag6;
 	const struct {
 		const struct value_table *table;
 		struct value_rows *rows;
 	} joints[] = {
+		{&acl_config->classifier_l2.joint, &l2_joint},
 		{&acl_config->classifier_core4.nets_joint,
 		 &prepared->rows4.nets_joint},
+		{&acl_config->classifier_core4.mid_joint,
+		 &prepared->rows4.mid_joint},
 		{&acl_config->classifier_core4.proto_joint,
 		 &prepared->rows4.proto_joint},
 		{&acl_config->filter_ip4.plain_proto_joint,
@@ -507,6 +508,8 @@ acl_module_commit_ectx(
 		 &prepared->rows4.flags_joint},
 		{&acl_config->classifier_core6.nets_joint,
 		 &prepared->rows6.nets_joint},
+		{&acl_config->classifier_core6.mid_joint,
+		 &prepared->rows6.mid_joint},
 		{&acl_config->classifier_core6.proto_joint,
 		 &prepared->rows6.proto_joint},
 		{&acl_config->filter_ip6.plain_proto_joint,
@@ -564,29 +567,16 @@ acl_module_commit_ectx(
 		}
 	}
 
-	// The device attribute is one class for the whole context, so the
-	// filters read everything that resolves from it alone once here:
-	// the rule of the rules without networks, the row of the middle
-	// joint of each family core, and the fragment classes of each
-	// family, which no attribute of the context varies.
+	// The device attribute of the shared l2 classifier is one class for
+	// the whole context, and its joint row holds the link of every VLAN
+	// class into the middle joints of the family cores.
 	uint32_t device_id = module_ectx->module_device_id;
-	prepared->l2_rule = vline_get(
-		(struct vline *)&acl_config->filter_l2.rule_map,
+	prepared->vlan_row = value_rows_row(
+		&l2_joint,
 		acl_lookup_device(
 			&acl_config->classifier_l2.dev_attr, device_id
 		)
-	);
-	prepared->mid4_row = value_rows_row(
-		&mid4,
-		acl_lookup_device(
-			&acl_config->classifier_core4.dev_attr, device_id
-		)
-	);
-	prepared->mid6_row = value_rows_row(
-		&mid6,
-		acl_lookup_device(
-			&acl_config->classifier_core6.dev_attr, device_id
-		)
+	)
 	);
 	for (uint32_t fragment = 0; fragment < 2; ++fragment) {
 		prepared->frag4_classes[fragment] =

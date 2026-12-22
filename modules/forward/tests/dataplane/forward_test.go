@@ -295,7 +295,7 @@ func arp(t *testing.T, vlan uint16) []byte {
 
 // rule returns a rule to the target in the mode, counted under name.
 func rule(name, target string, mode forwardshm.ForwardMode) forwardshm.ForwardRule {
-	return forwardshm.ForwardRule{Target: target, Mode: mode, Counter: name}
+	return forwardshm.ForwardRule{VlanRanges: filter.VlanRanges{{To: 4095}}, Target: target, Mode: mode, Counter: name}
 }
 
 // outRule returns a rule to port1 in the out mode, counted under name.

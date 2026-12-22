@@ -22,8 +22,7 @@ func foldLineRange(hash uint32, item LineRange) uint32 {
 
 // LineRule is what one rule matches on a line attribute.
 type LineRule struct {
-	// Ranges are the intervals the rule matches; a rule without any, or
-	// whose first interval covers the domain, matches all of it.
+	// Empty ranges match nothing. A full interval selects the entire domain.
 	Ranges []LineRange
 	// Absent marks a rule outside the projection the ruleset spells.
 	Absent bool

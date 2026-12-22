@@ -5,7 +5,7 @@ import { DRAWER_TRANSITION_MS } from './constants';
 
 /** Minimal drawer handle interface required by the save-press handler. */
 interface DrawerHandle {
-    flushAndApply(): void;
+    flushAndApply(): boolean;
 }
 
 /** Dispatch actions emitted by useRulePageState for draft mutation. */
@@ -193,9 +193,7 @@ export const useRulePageState = <TRule, TItem extends { id: string; index: numbe
     }, [currentConfig, saveConfig]);
 
     const handleSavePress = useCallback((): void => {
-        if (drawer.open) {
-            drawerRef.current?.flushAndApply();
-        }
+        if (drawer.open && !drawerRef.current?.flushAndApply()) return;
         setDiffModalOpen(true);
     }, [drawer.open]);
 

@@ -206,7 +206,7 @@ const RuleDrawer = React.forwardRef<RuleDrawerHandle, RuleDrawerProps>(({
                             onChange={(e) => updateField('vlansRaw', e.target.value)}
                         />
                         <span className="yn-field__hint">
-                            Single value <code>100</code>, range <code>100-200</code>, list <code>100, 200, 300-400</code>. Empty = all VLANs.
+                            Single value <code>100</code>, range <code>100-200</code>, list <code>100, 200, 300-400</code>. Empty = no match. Use 0-4095 for all VLANs.
                         </span>
                     </div>
                     <div className="yn-fgrid">

@@ -104,7 +104,7 @@ const RuleTable: React.FC<RuleTableProps> = ({
             gridTrack: '120px',
             renderCell: (item) => item.isAllVlans
                 ? <AnyBadge label="any" />
-                : <span className="yn-cell-mono yn-cell-muted">{item.vlansDisplay || '—'}</span>,
+                : <span className="yn-cell-mono yn-cell-muted">{item.vlansDisplay || 'none'}</span>,
         },
         {
             key: 'srcs',

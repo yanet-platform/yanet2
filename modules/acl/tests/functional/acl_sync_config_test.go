@@ -674,8 +674,8 @@ func Test_ACL_FWState_ConfigOnTwoDevicesEmitsOnce(t *testing.T) {
 	require.NoError(t, backend.UpdateModule(aclConfig))
 
 	sinkRules := []forwardshm.ForwardRule{
-		{Target: "port0", Mode: forwardshm.ModeOut, Counter: "sink4"},
-		{Target: "port0", Mode: forwardshm.ModeOut, Counter: "sink6"},
+		{VlanRanges: filter.VlanRanges{{To: 4095}}, Target: "port0", Mode: forwardshm.ModeOut, Counter: "sink4"},
+		{VlanRanges: filter.VlanRanges{{To: 4095}}, Target: "port0", Mode: forwardshm.ModeOut, Counter: "sink6"},
 	}
 	forwardtest.PublishSink(t, h, agent, "shared-sink", sinkRules)
 	h.WireChain(t, "shared", "shared", []cpconfig.ChainModuleConfig{
@@ -768,8 +768,8 @@ func wireACLFWStateSyncPipeline(t *testing.T, h *nativetest.Dataplane, agent *na
 
 	sinkName := aclName + "-sink"
 	sinkRules := []forwardshm.ForwardRule{
-		{Target: "port0", Mode: forwardshm.ModeOut, Counter: "sink4"},
-		{Target: "port0", Mode: forwardshm.ModeOut, Counter: "sink6"},
+		{VlanRanges: filter.VlanRanges{{To: 4095}}, Target: "port0", Mode: forwardshm.ModeOut, Counter: "sink4"},
+		{VlanRanges: filter.VlanRanges{{To: 4095}}, Target: "port0", Mode: forwardshm.ModeOut, Counter: "sink6"},
 	}
 	forwardtest.PublishSink(t, h, agent, sinkName, sinkRules)
 
@@ -788,8 +788,8 @@ func wireACLForwardFWStatePipeline(t *testing.T, h *nativetest.Dataplane, agent 
 	t.Helper()
 
 	sinkRules := []forwardshm.ForwardRule{
-		{Target: "port0", Mode: forwardshm.ModeOut, Counter: "sink4"},
-		{Target: "port0", Mode: forwardshm.ModeOut, Counter: "sink6"},
+		{VlanRanges: filter.VlanRanges{{To: 4095}}, Target: "port0", Mode: forwardshm.ModeOut, Counter: "sink4"},
+		{VlanRanges: filter.VlanRanges{{To: 4095}}, Target: "port0", Mode: forwardshm.ModeOut, Counter: "sink6"},
 	}
 	middleName := aclName + "-middle"
 	sinkName := aclName + "-sink"

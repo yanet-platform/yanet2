@@ -64,9 +64,10 @@ func destroy(config *layout.AclModuleConfig) {
 	classify.FreeRuleTable(&config.FilterIp6Icmp.RootJoint)
 
 	classify.FreeDevice(&config.ClassifierL2.DevAttr)
+	classify.FreeLine(&config.ClassifierL2.VlanAttr)
+	classify.FreeJoin(&config.ClassifierL2.Joint)
 
 	core4 := &config.ClassifierCore4
-	classify.FreeDevice(&core4.DevAttr)
 	classify.FreeNet4(&core4.Net4SrcAttr)
 	classify.FreeNet4(&core4.Net4DstAttr)
 	classify.FreeLine(&core4.IpprotoAttr)
@@ -80,7 +81,6 @@ func destroy(config *layout.AclModuleConfig) {
 	classify.FreeLine(&config.ClassifierIcmp4.TypeAttr)
 
 	core6 := &config.ClassifierCore6
-	classify.FreeDevice(&core6.DevAttr)
 	classify.FreeNet6(&core6.Net6SrcAttr)
 	classify.FreeNet6(&core6.Net6DstAttr)
 	classify.FreeLine(&core6.IpprotoAttr)

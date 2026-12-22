@@ -4,132 +4,79 @@ import { emptyDraft } from './types';
 import type { Rule } from '@yanet/core/api/acl';
 import { RuleKind, FragmentKind } from '@yanet/core/api/acl';
 
-describe('draftToRule spells blank port sides as the explicit wildcard', () => {
-    it('fills both blank port sides with the whole port domain', () => {
-        const draft = emptyDraft();
-        draft.actions = [];
-        const rule = draftToRule(draft);
+const ip: Rule = {
+    kind: RuleKind.RULE_KIND_L4,
+    vlan_ranges: [{ from: 0, to: 4095 }],
+    sources4: ['10.0.0.0/8'],
+    destinations4: ['0.0.0.0/0'],
+};
 
-        expect(rule.src_port_ranges).toEqual([{ from: 0, to: 65535 }]);
-        expect(rule.dst_port_ranges).toEqual([{ from: 0, to: 65535 }]);
+describe('explicit ACL conditions', () => {
+    it('requires VLANs even for L2 and accepts an empty device list', () => {
+        const rule = { kind: RuleKind.RULE_KIND_L2 };
+        expect(expandRule(rule).isDead).toBe(true);
+        expect(expandRule({ ...rule, vlan_ranges: ip.vlan_ranges }).isDead).toBe(false);
     });
 
-    it('keeps authored port ranges as authored', () => {
-        const draft = emptyDraft();
-        draft.srcPortRaw = '53';
-        const rule = draftToRule(draft);
+    it.each([RuleKind.RULE_KIND_L3, RuleKind.RULE_KIND_L4])(
+        'does not complete mismatched network pairs for kind %i',
+        kind => {
+            const rule = { ...ip, kind, destinations4: [], destinations6: ['2001:db8::/32'] };
+            expect(expandRule(rule).isDeadIp).toBe(true);
+            expect(draftToRule(ruleToDraft(rule))).toMatchObject(rule);
+            expect(expandRule({ ...rule, sources6: ['::/0'] }).isDeadIp).toBe(false);
+        },
+    );
 
-        expect(rule.src_port_ranges).toEqual([{ from: 53, to: 53 }]);
-        expect(rule.dst_port_ranges).toEqual([{ from: 0, to: 65535 }]);
+    it('requires a protocol only on L4', () => {
+        expect(expandRule(ip).isDead).toBe(true);
+        expect(expandRule({ ...ip, kind: RuleKind.RULE_KIND_L3 }).isDead).toBe(false);
     });
 
-    it('keeps the blank sides out of the kinds whose ports must stay absent', () => {
-        const l3 = emptyDraft();
-        l3.kind = RuleKind.RULE_KIND_L3;
-        expect(draftToRule(l3).src_port_ranges).toEqual([]);
-
-        const l2 = emptyDraft();
-        l2.kind = RuleKind.RULE_KIND_L2;
-        expect(draftToRule(l2).dst_port_ranges).toEqual([]);
-    });
-
-    it('carries the declared kind of the edited rule through', () => {
-        const draft = emptyDraft();
-        draft.kind = RuleKind.RULE_KIND_L4;
-        expect(draftToRule(draft).kind).toBe(RuleKind.RULE_KIND_L4);
-    });
-});
-
-describe('ruleToDraft carries the declared kind', () => {
-    it('round-trips the kind of a declared rule', () => {
-        const rule: Rule = { kind: RuleKind.RULE_KIND_L3 };
-        expect(ruleToDraft(rule).kind).toBe(RuleKind.RULE_KIND_L3);
-        expect(ruleToDraft({}).kind).toBeUndefined();
-    });
-});
-
-describe('the drawer preserves a loaded empty port side', () => {
-    it('keeps the empty side empty through an edit, instead of activating the rule', () => {
-        const dead: Rule = {
-            sources4: ['10.0.0.0/8'],
-            destinations4: ['192.0.2.0/24'],
-            proto_ranges: [{ from: 1536, to: 1791 }],
-            src_port_ranges: [],
-        };
-        const draft = ruleToDraft(dead);
-        draft.counter = 'renamed';
-        const saved = draftToRule(draft);
+    it('keeps empty ports on save and excludes only port-dependent alternatives', () => {
+        const udp = { ...ip, proto_ranges: [{ from: 4352, to: 4607 }] };
+        const saved = draftToRule(ruleToDraft(udp));
         expect(saved.src_port_ranges).toEqual([]);
+        expect(saved.dst_port_ranges).toEqual([]);
         expect(expandRule(saved).isDeadPorts).toBe(true);
+        const gre = { from: 47 << 8, to: (47 << 8) + 255 };
+        expect(expandRule({ ...udp, proto_ranges: [...udp.proto_ranges, gre] }).isDead).toBe(false);
+        expect(expandRule({ ...udp, proto_ranges: [{ from: 264, to: 264 }] }).isDead).toBe(false);
     });
 
-    it('a new draft still spells a blank side as the wildcard', () => {
+    it('ignores ports but requires the protocol for non-initial fragments', () => {
+        const fragment = { kind: FragmentKind.FRAGMENT_KIND_FRAG };
+        expect(expandRule({ ...ip, fragment }).isDead).toBe(true);
+        const rule = { ...ip, fragment, proto_ranges: [{ from: 4353, to: 4353 }] };
+        expect(expandRule(rule).isDead).toBe(false);
+        expect(draftToRule(ruleToDraft(rule)).fragment).toEqual(fragment);
+    });
+
+    it('submits only the fields selected by the drawer kind', () => {
         const draft = emptyDraft();
         expect(draftToRule(draft).src_port_ranges).toEqual([{ from: 0, to: 65535 }]);
+        draft.srcPortRaw = '';
+        expect(draftToRule(draft).src_port_ranges).toEqual([]);
+        draft.kind = RuleKind.RULE_KIND_L3;
+        expect(draftToRule(draft)).toMatchObject({ proto_ranges: [], dst_port_ranges: [] });
+        draft.kind = RuleKind.RULE_KIND_L2;
+        expect(draftToRule(draft)).toMatchObject({ sources4: [], destinations6: [] });
     });
 });
 
-describe('expandRule reads the declared kind', () => {
-    const oneSided: Rule = {
-        sources4: ['10.0.0.0/8'],
-        proto_ranges: [{ from: 1536, to: 1791 }],
-        src_port_ranges: [{ from: 0, to: 65535 }],
-        dst_port_ranges: [{ from: 443, to: 443 }],
-    };
+describe('port input validation', () => {
+    it.each(['https', '443abc', '80, nope', '10-9', '65536', '1-2-3', '-1', ','])(
+        'rejects %s instead of installing an unrestricted or partial range',
+        raw => {
+            const draft = emptyDraft();
+            expect(() => draftToRule({ ...draft, srcPortRaw: raw })).toThrow('Invalid port range');
+            expect(() => draftToRule({ ...draft, dstPortRaw: raw, kind: RuleKind.RULE_KIND_L4 }))
+                .toThrow('Invalid port range');
+        },
+    );
 
-    it('a declared kind keeps a one-sided family rule alive', () => {
-        const expanded = expandRule({ ...oneSided, kind: RuleKind.RULE_KIND_L4 });
-        expect(expanded.isDead).toBe(false);
-        expect(expanded.isDeadIp).toBe(false);
-        expect(expanded.isAnyDstPort).toBe(false);
-    });
-
-    it('an unspecified kind reads the one-sided rule as dead', () => {
-        const expanded = expandRule(oneSided);
-        expect(expanded.isDead).toBe(true);
-        expect(expanded.isDeadIp).toBe(true);
-    });
-
-    it('an unspecified kind with an empty port side is dead, a declared kind is not', () => {
-        const emptyPorts: Rule = {
-            sources4: ['10.0.0.0/8'],
-            destinations4: ['192.0.2.0/24'],
-            proto_ranges: [{ from: 0, to: 65535 }],
-        };
-        expect(expandRule(emptyPorts).isDeadPorts).toBe(true);
-        expect(expandRule({ ...emptyPorts, kind: RuleKind.RULE_KIND_L3 }).isDead).toBe(false);
-        expect(expandRule({ ...emptyPorts, kind: RuleKind.RULE_KIND_L3 }).isAnySrcPort).toBe(true);
-    });
-
-    it('a fragment rule with an empty port side stays alive: its ports never restrict it', () => {
-        const frag: Rule = {
-            sources4: ['10.0.0.0/8'],
-            destinations4: ['192.0.2.0/24'],
-            proto_ranges: [{ from: 0, to: 65535 }],
-            fragment: { kind: FragmentKind.FRAGMENT_KIND_FRAG },
-        };
-        const expanded = expandRule(frag);
-        expect(expanded.isDead).toBe(false);
-        expect(expanded.isDeadPorts).toBe(false);
-        expect(expanded.isAnySrcPort).toBe(true);
-
-        const wholeByte = expandRule({ ...frag, fragment: { kind: 2 } });
-        expect(wholeByte.isDeadPorts).toBe(false);
-    });
-
-    it('the fragment condition of an edited rule carries through the drawer', () => {
-        const draft = ruleToDraft({ fragment: { kind: FragmentKind.FRAGMENT_KIND_FRAG } });
-        expect(draftToRule(draft).fragment).toEqual({ kind: FragmentKind.FRAGMENT_KIND_FRAG });
-    });
-
-    it('a declared kind with absent protocols reads them as any', () => {
-        const expanded = expandRule({ kind: RuleKind.RULE_KIND_L4, sources4: ['10.0.0.0/8'] });
-        expect(expanded.isAnyProto).toBe(true);
-    });
-
-    it('a declared l2 rule is layer two regardless of its conditions', () => {
-        const expanded = expandRule({ kind: RuleKind.RULE_KIND_L2 });
-        expect(expanded.isL2).toBe(true);
-        expect(expanded.isDead).toBe(false);
+    it('accepts a list with both boundary ports and a spaced range', () => {
+        const rule = draftToRule({ ...emptyDraft(), dstPortRaw: '0, 80 - 90, 65535' });
+        expect(rule.dst_port_ranges).toEqual([{ from: 0, to: 0 }, { from: 80, to: 90 }, { from: 65535, to: 65535 }]);
     });
 });

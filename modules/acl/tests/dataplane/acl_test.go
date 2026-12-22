@@ -135,7 +135,7 @@ func updateForwardRules(
 ) error {
 	t.Helper()
 	handle, err := backend.Update(name, forward.RuleSet{
-		Compiled: []forwardshm.ForwardRule{{Target: target, Mode: forwardshm.ModeOut}},
+		Compiled: []forwardshm.ForwardRule{{VlanRanges: filter.VlanRanges{{To: 4095}}, Target: target, Mode: forwardshm.ModeOut}},
 	})
 	if err != nil {
 		return err
@@ -495,7 +495,7 @@ func acting(name string, kinds ...uint32) aclshm.ACLRule {
 	for _, kind := range kinds {
 		actions = append(actions, aclshm.ACLAction{Kind: kind})
 	}
-	return aclshm.ACLRule{Actions: actions, Counter: name}
+	return aclshm.ACLRule{Kind: aclshm.RuleKindL2, VlanRanges: filter.VlanRanges{{To: 4095}}, Actions: actions, Counter: name}
 }
 
 // allow returns a rule counting and then allowing every packet it
@@ -527,6 +527,7 @@ var (
 // anyTransport leaves the protocols and the ports of a rule
 // unconstrained through their explicit whole domains.
 func anyTransport(item *aclshm.ACLRule) {
+	item.Kind = aclshm.RuleKindL4
 	if len(item.ProtoRanges) == 0 {
 		item.ProtoRanges = anyProtos
 	}

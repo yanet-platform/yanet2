@@ -25,8 +25,7 @@ func foldPortRange(hash uint32, item PortRange) uint32 {
 
 // PortRule is what one rule matches on a port attribute.
 type PortRule struct {
-	// Ranges are the intervals the rule matches; a rule without any, or
-	// whose first interval is the whole domain, matches all of it.
+	// Empty ranges match nothing. A full interval selects the entire domain.
 	Ranges []PortRange
 	// Absent marks a rule outside the projection the ruleset spells.
 	Absent bool

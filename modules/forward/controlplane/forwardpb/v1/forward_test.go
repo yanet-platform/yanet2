@@ -55,9 +55,9 @@ func Test_UpdateConfigRequest_Validate(t *testing.T) {
 			request: &forwardpb.UpdateConfigRequest{
 				Name: "forward0",
 				Rules: []*forwardpb.Rule{
-					{Action: &forwardpb.Action{}},
-					{Action: &forwardpb.Action{}},
-					{Action: &forwardpb.Action{}},
+					{VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Action: &forwardpb.Action{}},
+					{VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Action: &forwardpb.Action{}},
+					{VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Action: &forwardpb.Action{}},
 					{},
 				},
 			},
@@ -76,9 +76,10 @@ func Test_UpdateConfigRequest_Validate(t *testing.T) {
 			request: &forwardpb.UpdateConfigRequest{
 				Name: "forward0",
 				Rules: []*forwardpb.Rule{
-					{Action: &forwardpb.Action{}},
+					{VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Action: &forwardpb.Action{}},
 					{
-						Action: &forwardpb.Action{},
+						VlanRanges: []*filterpb.VlanRange{{To: 4095}},
+						Action:     &forwardpb.Action{},
 						Devices: []*filterpb.Device{
 							{Name: "eth0"},
 							{Name: "eth0\x00suffix"},
@@ -92,7 +93,7 @@ func Test_UpdateConfigRequest_Validate(t *testing.T) {
 			name: "valid rule",
 			request: &forwardpb.UpdateConfigRequest{
 				Name:  "forward0",
-				Rules: []*forwardpb.Rule{{Action: &forwardpb.Action{}}},
+				Rules: []*forwardpb.Rule{{VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Action: &forwardpb.Action{}}},
 			},
 		},
 		{name: "nil request", request: nil, message: "name is required"},
@@ -146,10 +147,10 @@ func Test_Rule_Validate(t *testing.T) {
 		message string
 	}{
 		{name: "missing action", rule: &forwardpb.Rule{}, message: "action is required"},
-		{name: "action set", rule: &forwardpb.Rule{Action: &forwardpb.Action{}}},
+		{name: "action set", rule: &forwardpb.Rule{VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Action: &forwardpb.Action{}}},
 		{
 			name:    "invalid action",
-			rule:    &forwardpb.Rule{Action: &forwardpb.Action{Mode: 3}},
+			rule:    &forwardpb.Rule{VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Action: &forwardpb.Action{Mode: 3}},
 			message: "action: mode unknown value 3",
 		},
 		{name: "nil rule", rule: nil, message: "action is required"},

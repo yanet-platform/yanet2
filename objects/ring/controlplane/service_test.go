@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
+	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
@@ -357,7 +358,7 @@ func Test_RingService_DeleteRing_PinnedRingStaysUsable(t *testing.T) {
 			name: "module link",
 			pin: func(t *testing.T, f *ringFixture, name string) func() {
 				config, err := forwardshm.NewConfig(
-					f.owner, "ring-linker", []forwardshm.ForwardRule{{Target: "ring-linker", Counter: "ring-linker"}},
+					f.owner, "ring-linker", []forwardshm.ForwardRule{{VlanRanges: filter.VlanRanges{{To: 4095}}, Target: "ring-linker", Counter: "ring-linker"}},
 				)
 				require.NoError(t, err)
 				_, err = cpconfig.LinkObject(config, ringshm.ObjectType, name)

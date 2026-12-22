@@ -24,24 +24,27 @@ func FuzzMirror(f *testing.F) {
 	harness, agent, backend := setupMirrorHarness(f, []string{"port0", "port1"})
 	applyRules(f, backend, "fuzz", []mirrorshm.MirrorRule{
 		{
-			Target:  "port1",
-			Mode:    mirrorshm.ModeIn,
-			Counter: "cnt_v4",
-			Src4s:   []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("127.0.0.0/24")},
-			Dst4s:   []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("127.0.0.0/24")},
+			VlanRanges: filter.VlanRanges{{To: 4095}},
+			Target:     "port1",
+			Mode:       mirrorshm.ModeIn,
+			Counter:    "cnt_v4",
+			Src4s:      []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("127.0.0.0/24")},
+			Dst4s:      []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("127.0.0.0/24")},
 		},
 		{
-			Target:  "port0",
-			Mode:    mirrorshm.ModeIn,
-			Counter: "cnt_v6",
-			Src6s:   []xnetip.BiContiguous{xnetip.MustParseBiContiguous("fe80::/96")},
-			Dst6s:   []xnetip.BiContiguous{xnetip.MustParseBiContiguous("fe80::/96")},
+			VlanRanges: filter.VlanRanges{{To: 4095}},
+			Target:     "port0",
+			Mode:       mirrorshm.ModeIn,
+			Counter:    "cnt_v6",
+			Src6s:      []xnetip.BiContiguous{xnetip.MustParseBiContiguous("fe80::/96")},
+			Dst6s:      []xnetip.BiContiguous{xnetip.MustParseBiContiguous("fe80::/96")},
 		},
 		{
-			Target:  "port1",
-			Mode:    mirrorshm.ModeOut,
-			Counter: "cnt_l2",
-			Devices: filter.Devices{{Name: "port0"}},
+			VlanRanges: filter.VlanRanges{{To: 4095}},
+			Target:     "port1",
+			Mode:       mirrorshm.ModeOut,
+			Counter:    "cnt_l2",
+			Devices:    filter.Devices{{Name: "port0"}},
 		},
 	})
 	forwardtest.WireRedirects(f, harness, agent, "port0", "mirror", "fuzz", "port1")

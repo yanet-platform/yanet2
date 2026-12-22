@@ -70,9 +70,6 @@ export enum RuleKind {
     RULE_KIND_L4 = 3,
 }
 
-/** The kinds whose absent conditions are the wildcards the service expands. */
-export const ABSENT_ANY_KINDS: ReadonlySet<RuleKind> = new Set([RuleKind.RULE_KIND_L3, RuleKind.RULE_KIND_L4]);
-
 /** Maps a declared rule kind name to its number, undefined when unknown. */
 export const RULE_KIND_FROM_NAME: Readonly<Record<string, RuleKind>> = {
     RULE_KIND_UNSPECIFIED: RuleKind.RULE_KIND_UNSPECIFIED,
@@ -87,13 +84,6 @@ export const RULE_KIND_NAMES: Readonly<Record<number, string>> = {
     [RuleKind.RULE_KIND_L2]: 'RULE_KIND_L2',
     [RuleKind.RULE_KIND_L3]: 'RULE_KIND_L3',
     [RuleKind.RULE_KIND_L4]: 'RULE_KIND_L4',
-};
-
-/** Maps a fragment kind number to its declared name. */
-export const FRAGMENT_KIND_NAMES: Readonly<Record<number, string>> = {
-    [FragmentKind.FRAGMENT_KIND_ANY]: 'FRAGMENT_KIND_ANY',
-    [FragmentKind.FRAGMENT_KIND_NONE]: 'FRAGMENT_KIND_NONE',
-    [FragmentKind.FRAGMENT_KIND_FRAG]: 'FRAGMENT_KIND_FRAG',
 };
 
 /** Maps a fragment kind name to its number, undefined when unknown. */

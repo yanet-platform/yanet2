@@ -94,9 +94,6 @@ func TestRulePathMembership(t *testing.T) {
 			want:     aclshm.PathFlags{},
 		},
 		{
-			// A port restriction keeps the wildcard rule off the
-			// plain path and no protocol path covers it either: the
-			// packets without ports never match it.
 			name:     "no_proto_ranges_partial_ports_matches_nothing",
 			protos:   filter.ProtoRanges{},
 			srcPorts: filter.PortRanges{{From: 100, To: 200}},
@@ -109,9 +106,14 @@ func TestRulePathMembership(t *testing.T) {
 			want:     aclshm.PathFlags{TCP: true},
 		},
 		{
-			name:   "udp_zero_subtype_partial_span_is_udp",
-			protos: filter.ProtoRanges{{From: 17 << 8, To: 17<<8 | 0x7f}},
-			want:   aclshm.PathFlags{UDP: true},
+			name:   "generic_protocol_number_matches_without_ports",
+			protos: filter.ProtoRanges{{From: 47 << 8, To: 47 << 8}},
+			want:   aclshm.PathFlags{Plain: true},
+		}, {
+			name:     "udp_zero_subtype_partial_span_is_udp",
+			srcPorts: wholePorts,
+			protos:   filter.ProtoRanges{{From: 17 << 8, To: 17<<8 | 0x7f}},
+			want:     aclshm.PathFlags{UDP: true},
 		},
 		{
 			name:   "udp_subtype_without_zero_matches_nothing",
@@ -130,10 +132,10 @@ func TestRulePathMembership(t *testing.T) {
 			},
 		},
 		{
-			name:     "icmp_partial_ports_stays_out",
+			name:     "icmp_ignores_ports",
 			protos:   filter.ProtoRanges{filter.NewProtoRange(1, filter.ExactSubtype(8))},
 			srcPorts: filter.PortRanges{{From: 100, To: 200}},
-			want:     aclshm.PathFlags{},
+			want:     aclshm.PathFlags{ICMP: true},
 		},
 		{
 			name:     "icmp_whole_span_whole_byte_is_plain",
@@ -190,16 +192,13 @@ func TestRulePathMembership(t *testing.T) {
 			want: aclshm.PathFlags{Plain: true, ICMP: true},
 		},
 		{
-			// A port restriction keeps the packets without ports
-			// out of the whole rule: the plain path has no port
-			// leaf, so only the tcp path of the rule survives it.
-			name: "mixed_tcp_syn_and_gre_partial_ports_is_tcp",
+			name: "mixed_tcp_syn_and_gre_keeps_gre_with_restricted_ports",
 			protos: filter.ProtoRanges{
 				tcpSyn,
 				greWhole,
 			},
 			srcPorts: filter.PortRanges{{From: 100, To: 200}},
-			want:     aclshm.PathFlags{TCP: true},
+			want:     aclshm.PathFlags{TCP: true, Plain: true},
 		},
 		{
 			name:     "fragment_constrained_whole_byte_is_plain",

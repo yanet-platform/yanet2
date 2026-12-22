@@ -381,10 +381,11 @@ static inline void
 acl_classify_core4(
 	const struct acl_classifier_core4 *cls,
 	const struct acl_prepared *prepared,
+	const uint32_t *links,
 	struct acl_family_batch *batch
 ) {
 	uint32_t count = batch->count;
-	const uint32_t *mid_row = prepared->mid4_row;
+	const struct value_rows mid_joint = prepared->rows4.mid_joint;
 	const struct value_rows proto_joint = prepared->rows4.proto_joint;
 
 	classify_net4_lookup_by(
@@ -401,15 +402,8 @@ acl_classify_core4(
 		batch->right,
 		count
 	);
-	// The joint stages chain in place through the class arrays, so
-	// they need no frame of their own.
-	//
-	// Every join consumes the partial classes of its two sides and
-	// leaves its own in the array of its left side. The device side is
-	// the context constant, so the middle join resolves through its one
-	// row and the last join writes the core classes straight into the
-	// batch. The destination classes are of no further use once the pair
-	// is joined: the protocol classes take their place.
+	// Reuse the destination buffer for protocol classes after the network
+	// join.
 	classify_joint_lookup(
 		&prepared->rows4.nets_joint,
 		batch->left,
@@ -421,9 +415,15 @@ acl_classify_core4(
 		&cls->ipproto_attr, batch->packets, batch->right, count
 	);
 	for (uint32_t idx = 0; idx < count; ++idx) {
+		// The middle join resolves through the per-packet link of the
+		// shared device and VLAN class of the packet.
 		batch->core[idx] = value_rows_get(
 			&proto_joint,
-			mid_row[batch->left[idx]],
+			value_rows_get(
+				&mid_joint,
+				links[batch->at[idx]],
+				batch->left[idx]
+			),
 			batch->right[idx]
 		);
 	}
@@ -433,10 +433,11 @@ static inline void
 acl_classify_core6(
 	const struct acl_classifier_core6 *cls,
 	const struct acl_prepared *prepared,
+	const uint32_t *links,
 	struct acl_family_batch *batch
 ) {
 	uint32_t count = batch->count;
-	const uint32_t *mid_row = prepared->mid6_row;
+	const struct value_rows mid_joint = prepared->rows6.mid_joint;
 	const struct value_rows proto_joint = prepared->rows6.proto_joint;
 
 	classify_net6_lookup_by(
@@ -467,9 +468,15 @@ acl_classify_core6(
 		&cls->ipproto_attr, batch->packets, batch->right, count
 	);
 	for (uint32_t idx = 0; idx < count; ++idx) {
+		// The middle join resolves through the per-packet link of the
+		// shared device and VLAN class of the packet.
 		batch->core[idx] = value_rows_get(
 			&proto_joint,
-			mid_row[batch->left[idx]],
+			value_rows_get(
+				&mid_joint,
+				links[batch->at[idx]],
+				batch->left[idx]
+			),
 			batch->right[idx]
 		);
 	}

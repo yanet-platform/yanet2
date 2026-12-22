@@ -9,7 +9,7 @@
  */
 
 import yaml from 'js-yaml';
-import { ActionKind, RULE_KIND_FROM_NAME, FRAGMENT_KIND_FROM_NAME } from '@yanet/core/api/acl';
+import { ActionKind, RuleKind, RULE_KIND_FROM_NAME, FRAGMENT_KIND_FROM_NAME } from '@yanet/core/api/acl';
 import type { Rule } from '@yanet/core/api/acl';
 import { partitionCidrsToTyped } from './parseHelpers';
 
@@ -66,6 +66,17 @@ const rangesFromObjects = (val: unknown): Array<{ from: number; to: number }> =>
     return results;
 };
 
+/** Only omitted kinds may fall back to the protobuf default. */
+const readKind = <T extends number>(raw: unknown, names: Readonly<Record<string, T>>, field: string): T | undefined => {
+    if (raw === undefined) return undefined;
+    if (typeof raw === 'string' && Object.prototype.hasOwnProperty.call(names, raw)) return names[raw];
+    if (typeof raw === 'number') {
+        const value = Object.values(names).find(n => n === raw);
+        if (value !== undefined) return value;
+    }
+    throw new Error(`Unknown ${field} value`);
+};
+
 const convertRow = (r: unknown): Rule => {
     if (!r || typeof r !== 'object') return {};
     const row = r as YamlRule;
@@ -104,24 +115,26 @@ const convertRow = (r: unknown): Rule => {
         })
         .filter((a): a is { kind: ActionKind } => a !== null);
 
-    // The declared rule kind travels by its name, the number the wire
-    // carries; an unknown or absent one keeps the historical inference.
-    const kind = typeof row.kind === 'string' ? RULE_KIND_FROM_NAME[row.kind] : undefined;
+    const kind = readKind(row.kind, RULE_KIND_FROM_NAME, 'kind');
+    if (!kind) throw new Error('A rule kind is required');
+    let fragment: Rule['fragment'];
+    if (row.fragment != null) {
+        if (typeof row.fragment !== 'object' || Array.isArray(row.fragment)) {
+            throw new Error('Expected a fragment object');
+        }
+        const raw = (row.fragment as { kind?: unknown }).kind;
+        fragment = { kind: readKind(raw, FRAGMENT_KIND_FROM_NAME, 'fragment.kind') };
+    }
 
-    // The fragment condition travels by its kind's declared name.
-    const fragmentRaw = (r as YamlRule).fragment;
-    const fragmentName = fragmentRaw && typeof fragmentRaw === 'object' &&
-        typeof (fragmentRaw as { kind?: unknown }).kind === 'string'
-        ? (fragmentRaw as { kind: string }).kind
-        : undefined;
-    const fragment = fragmentName !== undefined && FRAGMENT_KIND_FROM_NAME[fragmentName] !== undefined
-        ? { kind: FRAGMENT_KIND_FROM_NAME[fragmentName] }
-        : undefined;
+    if (kind === RuleKind.RULE_KIND_L2 && (sources.v4.length || sources.v6.length ||
+        destinations.v4.length || destinations.v6.length)) {
+        throw new Error('L2 rules cannot contain networks');
+    }
+    if (kind !== RuleKind.RULE_KIND_L4 &&
+        (proto_ranges.length || src_port_ranges.length || dst_port_ranges.length || fragment?.kind)) {
+        throw new Error('Protocol, port and fragment conditions require L4');
+    }
 
-    // A port side the entry leaves out stays empty: an empty range
-    // list matches nothing, and the file keeps saying exactly that.
-    // The blank-field wildcard is the drawer's authoring default
-    // alone - activating a dead rule is an edit, not an import.
     return {
         kind,
         fragment,
@@ -156,7 +169,12 @@ const convertRulesChunked = (rawRules: unknown[]): Promise<Rule[]> => {
                     reject(new Error(`rules[${idx}].transports is unsupported in ACL files. Use proto_ranges instead.`));
                     return;
                 }
-                results[idx] = convertRow(row);
+                try {
+                    results[idx] = convertRow(row);
+                } catch (err) {
+                    reject(new Error(`rules[${idx}]: ${(err as Error).message}`));
+                    return;
+                }
             }
             offset = end;
 

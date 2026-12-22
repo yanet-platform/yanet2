@@ -21,6 +21,7 @@ import (
 	"google.golang.org/protobuf/testing/protocmp"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/builtin"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
@@ -112,7 +113,8 @@ func newServiceTopology(t *testing.T) *serviceTopology {
 	owner, err := agent.Attach(instance, "forward-owner", uint64(32*datasize.MB))
 	require.NoError(t, err)
 	module, err := forwardshm.NewConfig(owner, "forward", []forwardshm.ForwardRule{{
-		Target: "port1", Mode: forwardshm.ModeOut, Counter: "forwarded",
+		VlanRanges: filter.VlanRanges{{To: 4095}},
+		Target:     "port1", Mode: forwardshm.ModeOut, Counter: "forwarded",
 	}})
 	require.NoError(t, err)
 	deliver := cpconfig.WithDelivery(dataplane.Deliver)
