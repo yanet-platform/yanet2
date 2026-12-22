@@ -5,6 +5,7 @@ package aclshm_test
 import (
 	"fmt"
 	"net"
+	"syscall"
 	"testing"
 
 	"github.com/c2h5oh/datasize"
@@ -258,6 +259,54 @@ func Test_UpdateModules_RefusesSlicePastItsExtents(t *testing.T) {
 	require.NoError(t, err)
 
 	dataplane.RequireModuleSliceChecks(t, dataplane.owner, module, 32)
+}
+
+// Test_UpdateModules_RefusesRuleTableOfOtherDimensions verifies that a
+// configuration with a rule table whose cells are not those of its class map
+// and its rows is refused with EINVAL, naming the module.
+//
+// No build writes such a table, so each case changes a built one, whose cells
+// its storage still holds, and puts it back before the module is freed.
+func Test_UpdateModules_RefusesRuleTableOfOtherDimensions(t *testing.T) {
+	dataplane := newACLDataplane(t)
+	instance := dataplane.Instance()
+	published, err := aclshm.NewConfig(dataplane.owner, "acl0", mixedRules(), "", "")
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{published}, dataplane.deliver()))
+	dataplane.publishTopology(t)
+	cases := []struct {
+		name   string
+		change func(table *layout.RuleTable)
+	}{
+		{name: "a class more in the map", change: func(table *layout.RuleTable) { table.VDim++ }},
+		{name: "a row more", change: func(table *layout.RuleTable) { table.ClassCount++ }},
+		{name: "a column more", change: func(table *layout.RuleTable) { table.HDim++ }},
+		{name: "a cell less", change: func(table *layout.RuleTable) { table.Cells.ElemLen-- }},
+		// The rows hold 1<<32 cells, which 32 bits count as none.
+		{name: "a count equal in 32 bits only", change: func(table *layout.RuleTable) {
+			table.VDim, table.ClassCount, table.HDim = uint32(table.Cells.ElemLen), 2, 1<<31
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			module, err := aclshm.NewConfig(dataplane.owner, "acl0", mixedRules(), "", "")
+			require.NoError(t, err)
+			table := &configOf(module).FilterIp4Tcp.RootJoint
+			vDim, classCount, hDim, cells := table.VDim, table.ClassCount, table.HDim, table.Cells.ElemLen
+			tc.change(table)
+
+			err = cpconfig.UpdateModules(instance, []*layout.CpModule{module}, dataplane.deliver())
+
+			var refusal *cpconfig.PrepareError
+			require.ErrorAs(t, err, &refusal)
+			require.Equal(t, "module", refusal.Kind)
+			require.Equal(t, "acl", refusal.Type)
+			require.Equal(t, "acl0", refusal.Name)
+			require.Equal(t, syscall.EINVAL, refusal.Errno)
+			table.VDim, table.ClassCount, table.HDim, table.Cells.ElemLen = vDim, classCount, hDim, cells
+			require.NoError(t, aclshm.FreeConfig(module))
+		})
+	}
 }
 
 // benchmarkRules returns that many rules over distinct IPv4 and IPv6

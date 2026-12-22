@@ -118,16 +118,22 @@ func Values(line *layout.Vline) []uint32 {
 // Table returns the rows of a committed value table, as the dataplane
 // reads them.
 func Table(table *layout.ValueTable) [][]uint32 {
-	return sliceRows(&table.Values, table.VDim, table.HDim)
+	return cellRows(sliceCells(&table.Values), table.VDim, table.HDim)
 }
 
-// sliceRows returns the vDim rows of hDim cells a slice holds, as the
-// dataplane reads them: its cells row after row across its extents.
-func sliceRows(slice *layout.ShmVmapDesc, vDim, hDim uint32) [][]uint32 {
-	cells := make([]uint32, 0, uint64(vDim)*uint64(hDim))
+// sliceCells returns the cells a slice holds, as the dataplane reads them:
+// one after another across its extents.
+func sliceCells(slice *layout.ShmVmapDesc) []uint32 {
+	cells := make([]uint32, 0, slice.ElemLen)
 	for extent := range sdk.VSliceExtents((*shm.VSlice[uint32])(unsafe.Pointer(slice))) {
 		cells = append(cells, extent...)
 	}
+	return cells
+}
+
+// cellRows cuts cells into the vDim rows of hDim cells they hold, row after
+// row.
+func cellRows(cells []uint32, vDim, hDim uint32) [][]uint32 {
 	rows := make([][]uint32, vDim)
 	for row := range rows {
 		at := row * int(hDim)

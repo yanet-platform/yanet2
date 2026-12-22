@@ -51,18 +51,20 @@ value_table_rows(const struct value_table *table) {
 }
 
 /*
- * Returns the class map and the rows of a rule table, a row for each compact
- * class.
+ * Returns the class map of a rule table and the rows after it, a row for each
+ * compact class.
  *
  * A zeroed table has no classes and no base, which a reader must not read.
  */
 static inline struct rule_rows
 rule_table_rows(const struct rule_table *table) {
+	const uint32_t *cells = (const uint32_t *)table->cells.abs_view;
 	return (struct rule_rows){
-		.classes = ADDR_OF(&table->class_map.values),
+		.classes = cells,
 		.rows =
 			{
-				.base = (const uint32_t *)table->rows.abs_view,
+				.base = cells == NULL ? NULL
+						      : cells + table->v_dim,
 				.h_dim = table->h_dim,
 			},
 	};
@@ -97,17 +99,15 @@ lpm_check(const struct lpm *lpm) {
 }
 
 /*
- * Checks the cells of a table of row_count rows of h_dim cells. A zeroed
- * table passes.
+ * Checks the cells of a table whose dimensions give it cell_count of them. A
+ * zeroed table passes.
  *
- * Returns zero, or -EINVAL to refuse the generation when the cells are not
- * the rows', have no address or overrun the slice's extents.
+ * Returns zero, or -EINVAL to refuse the generation when the cells are of
+ * another count, have no address or overrun the slice's extents.
  */
 static inline int
-table_cells_check(
-	const struct shm_vmap_desc *cells, uint32_t row_count, uint32_t h_dim
-) {
-	if (cells->elem_len != (uint64_t)row_count * h_dim) {
+table_cells_check(const struct shm_vmap_desc *cells, uint64_t cell_count) {
+	if (cells->elem_len != cell_count) {
 		return -EINVAL;
 	}
 	return dp_vmap_check(cells, sizeof(uint32_t));
@@ -116,14 +116,18 @@ table_cells_check(
 // Checks the cells of a value table, as of any table.
 static inline int
 value_table_check(const struct value_table *table) {
-	return table_cells_check(&table->values, table->v_dim, table->h_dim);
+	return table_cells_check(
+		&table->values, (uint64_t)table->v_dim * table->h_dim
+	);
 }
 
-// Checks the cells of a rule table, as of any table.
+// Checks the class map and the rows of a rule table, as the cells of any
+// table.
 static inline int
 rule_table_check(const struct rule_table *table) {
 	return table_cells_check(
-		&table->rows, table->class_count, table->h_dim
+		&table->cells,
+		table->v_dim + (uint64_t)table->class_count * table->h_dim
 	);
 }
 

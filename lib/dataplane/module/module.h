@@ -135,7 +135,12 @@
 // classify_net6_check on every table and tree the handlers read.
 // value_rows_resolve, classify_net4_resolve and classify_net6_resolve stay for
 // an owner that keeps a copy per context, and check what they store.
-#define YANET_MODULE_ABI_VERSION 77
+// 78: struct rule_table keeps its class map and its rows in one struct
+// shm_vmap_desc, the v_dim cells of the map before the class_count * h_dim of
+// the rows, where it kept the map in a struct vline of one block. Its
+// class_count lies before the descriptor, and the table shrank from 88 to 64
+// bytes. Readers still go through rule_table_rows and rule_table_check.
+#define YANET_MODULE_ABI_VERSION 78
 
 // Symbol name a module .so exports carrying its compiled-against
 // YANET_MODULE_ABI_VERSION, as a uint32_t global.

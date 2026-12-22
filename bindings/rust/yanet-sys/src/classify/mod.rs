@@ -85,27 +85,27 @@ struct Line {
 }
 
 /// The cells of a table, the `struct shm_vmap_desc` of C's `value_table`
-/// and `rule_table`: its rows one after another in one block or in several,
-/// which the dataplane maps into one range.
+/// and `rule_table`: one after another in one block or in several, which the
+/// dataplane maps into one range.
+///
+/// A type of its own, because the generated Go view of a record that holds a
+/// slice directly takes a type argument, and the C views of the tables take
+/// none.
 #[repr(transparent)]
 struct Cells(VSlice<u32>);
 
 impl Cells {
-    /// The `v_dim` rows of `h_dim` cells as the handler's calls read them, at
-    /// the address the dataplane maps them to.
+    /// The cells as the handler's calls read them, at the address the dataplane
+    /// maps them to.
     ///
     /// A zeroed slice resolves to no cells. Refuses the generation with
-    /// `EINVAL` for cells whose blocks do not hold them, which have no address
-    /// or which are not the rows'.
+    /// `EINVAL` for cells whose blocks do not hold them or which have no
+    /// address.
     #[inline]
-    fn resolve<'p>(&'p self, cx: &impl PrepareCx<'p>, v_dim: u32, h_dim: u32) -> Result<TableRef<'p>, Refusal> {
-        let cells = match self {
-            Self(slice) => slice.resolve(cx)?,
-        };
-        if cells.len() as u64 != u64::from(v_dim) * u64::from(h_dim) {
-            return Err(Refusal::INVALID);
+    fn resolve<'p>(&'p self, cx: &impl PrepareCx<'p>) -> Result<&'p [u32], Refusal> {
+        match self {
+            Self(slice) => slice.resolve(cx),
         }
-        Ok(TableRef { cells, v_dim, h_dim })
     }
 }
 
@@ -128,12 +128,12 @@ impl Table {
     /// address or which are not the table's dimensions'.
     #[inline]
     fn resolve<'p>(&'p self, cx: &impl PrepareCx<'p>) -> Result<TableRef<'p>, Refusal> {
-        self.values.resolve(cx, self.v_dim, self.h_dim)
+        TableRef::new(self.values.resolve(cx)?, self.v_dim, self.h_dim)
     }
 }
 
-/// A table of cells as the handler's calls read it, which [`Cells::resolve`]
-/// makes: its cells row after row and its dimensions.
+/// A table of cells as the handler's calls read it: its cells row after row
+/// and its dimensions.
 #[derive(Clone, Copy)]
 struct TableRef<'p> {
     cells: &'p [u32],
@@ -141,7 +141,18 @@ struct TableRef<'p> {
     h_dim: u32,
 }
 
-impl TableRef<'_> {
+impl<'p> TableRef<'p> {
+    /// The table of `v_dim` rows of `h_dim` cells.
+    ///
+    /// Refuses the generation with `EINVAL` for cells of another count.
+    #[inline]
+    fn new(cells: &'p [u32], v_dim: u32, h_dim: u32) -> Result<Self, Refusal> {
+        if cells.len() as u64 != u64::from(v_dim) * u64::from(h_dim) {
+            return Err(Refusal::INVALID);
+        }
+        Ok(Self { cells, v_dim, h_dim })
+    }
+
     /// The cell of a row and a column, as C's `value_rows_get` reads it.
     ///
     /// A cell past the cells, which the control plane never builds, reads
@@ -287,29 +298,26 @@ pub struct RuleTable {
     _memory_context: ContextSlot,
     v_dim: u32,
     h_dim: u32,
-    /// The row of the rules of each left class, which the left classes of one
-    /// first-match row share.
-    class_map: Line,
-    /// The `class_count` rows of `h_dim` rules.
-    rows: Cells,
     class_count: u32,
-    /// The padding of the C layout after the count of the rows.
+    /// The padding of the C layout before the descriptor of the cells.
     _pad: u32,
+    /// The class map, then the rows.
+    ///
+    /// The first `v_dim` cells are the row of the rules of each left class,
+    /// which the left classes of one first-match row share. The others are
+    /// the `class_count` rows of `h_dim` rules.
+    cells: Cells,
 }
 
 impl RuleTable {
-    /// The table as the handler's calls read it: its class map, and its rows
+    /// The table as the handler's calls read it: its class map and its rows
     /// at the address the dataplane maps them to.
     ///
-    /// Refuses the generation with `EINVAL` for rows whose blocks do not hold
-    /// them, which have no address or which are not the table's `class_count`
-    /// rows of `h_dim` rules.
+    /// Refuses the generation with `EINVAL` for cells whose blocks do not hold
+    /// them, which have no address or which are not the table's dimensions'.
     #[inline]
     fn resolve<'p>(&'p self, cx: &impl PrepareCx<'p>) -> Result<RuleTableRef<'p>, Refusal> {
-        Ok(RuleTableRef {
-            class_map: &self.class_map,
-            rows: self.rows.resolve(cx, self.class_count, self.h_dim)?,
-        })
+        RuleTableRef::new(self.cells.resolve(cx)?, self.v_dim, self.class_count, self.h_dim)
     }
 }
 
@@ -317,17 +325,43 @@ impl RuleTable {
 /// makes: its class map and its rows, a row for each class the map yields.
 #[derive(Clone, Copy)]
 struct RuleTableRef<'p> {
-    class_map: &'p Line,
+    class_map: &'p [u32],
     rows: TableRef<'p>,
 }
 
 impl<'p> RuleTableRef<'p> {
+    /// The table of a class map of `v_dim` cells and, after it, `class_count`
+    /// rows of `h_dim` rules.
+    ///
+    /// Refuses the generation with `EINVAL` for cells of another count.
+    #[inline]
+    fn new(cells: &'p [u32], v_dim: u32, class_count: u32, h_dim: u32) -> Result<Self, Refusal> {
+        let (class_map, rows) = cells.split_at_checked(v_dim as usize).ok_or(Refusal::INVALID)?;
+        Ok(Self {
+            class_map,
+            rows: TableRef::new(rows, class_count, h_dim)?,
+        })
+    }
+
     /// The first rule of a left class and a right class, as C's
     /// `rule_rows_get` reads it: the right class's cell of the row the class
     /// map yields for the left class.
+    ///
+    /// A left class past the map, which the control plane never builds, reads
+    /// no rule.
     #[inline(always)]
-    fn rule(&self, cx: &impl Resolve<'p>, left: u32, right: u32) -> Rule {
-        Rule(self.rows.get(self.class_map.get(cx, left), right))
+    fn rule(&self, left: u32, right: u32) -> Rule {
+        let index = left as usize;
+        debug_assert!(
+            index < self.class_map.len(),
+            "index {index} outside a table of {}",
+            self.class_map.len()
+        );
+        let Some(&row) = self.class_map.get(index) else {
+            cold_path();
+            return Rule::NONE;
+        };
+        Rule(self.rows.get(row, right))
     }
 }
 
@@ -350,15 +384,11 @@ const _: () = {
     assert!(offset_of!(RuleTable, _memory_context) == offset_of!(C, memory_context));
     assert!(offset_of!(RuleTable, v_dim) == offset_of!(C, v_dim));
     assert!(offset_of!(RuleTable, h_dim) == offset_of!(C, h_dim));
-    assert!(offset_of!(RuleTable, class_map) == offset_of!(C, class_map));
-    assert!(offset_of!(RuleTable, rows) == offset_of!(C, rows));
     assert!(offset_of!(RuleTable, class_count) == offset_of!(C, class_count));
+    assert!(offset_of!(RuleTable, cells) == offset_of!(C, cells));
     // The fields leave no padding.
     assert!(size_of::<Net6Attr>() == 2 * size_of::<Lpm<8>>() + size_of::<Table>());
-    assert!(
-        size_of::<RuleTable>()
-            == size_of::<ContextSlot>() + 4 * size_of::<u32>() + size_of::<Line>() + size_of::<Cells>()
-    );
+    assert!(size_of::<RuleTable>() == size_of::<ContextSlot>() + 4 * size_of::<u32>() + size_of::<Cells>());
 };
 
 // The mirrored fields keep the C types, not only their places.
@@ -367,26 +397,16 @@ const _: fn(&bindings::classify_attr_net6) -> (&bindings::lpm, &bindings::lpm, &
     |attr| (&attr.hi, &attr.lo, &attr.comb);
 const _: fn(&bindings::classify_attr_port) -> &bindings::vline = |attr| &attr.line;
 const _: fn(&bindings::classify_attr_line) -> &bindings::vline = |attr| &attr.line;
-#[allow(clippy::type_complexity)]
-const _: fn(
-    &bindings::rule_table,
-) -> (
-    *mut bindings::memory_context,
-    u32,
-    u32,
-    &bindings::vline,
-    &bindings::shm_vmap_desc,
-    u32,
-) = |table| {
-    (
-        table.memory_context,
-        table.v_dim,
-        table.h_dim,
-        &table.class_map,
-        &table.rows,
-        table.class_count,
-    )
-};
+const _: fn(&bindings::rule_table) -> (*mut bindings::memory_context, u32, u32, u32, &bindings::shm_vmap_desc) =
+    |table| {
+        (
+            table.memory_context,
+            table.v_dim,
+            table.h_dim,
+            table.class_count,
+            &table.cells,
+        )
+    };
 
 /// The shared-memory impls of the C objects of a classification.
 ///
@@ -462,10 +482,11 @@ mod tests {
 
     use yanet_sdk_testing::{BlockArena, View};
 
-    use super::{Line, Net6Ref, ROW_MARK, Rule, TableRef};
+    use super::{Line, Net6Ref, ROW_MARK, Rule, RuleTableRef, TableRef};
     use crate::{
         bindings,
         common::lpm::tests::{leaves, table as lpm},
+        dp::Refusal,
     };
 
     /// Writes a value at an address of a block of the arena.
@@ -539,7 +560,7 @@ mod tests {
     }
 
     /// A frozen line of the supplied words in one leaked arena.
-    pub fn line(values: &[u32]) -> (View<'static>, &'static Line) {
+    fn line(values: &[u32]) -> (View<'static>, &'static Line) {
         let arena = BlockArena::new();
         let addr = block(arena, size_of::<Line>());
         lay_line(arena, addr, values);
@@ -604,6 +625,18 @@ mod tests {
     #[should_panic(expected = "index 3 outside a table of 3")]
     fn test_table_rejects_column_at_width() {
         TABLE.get(1, 3);
+    }
+
+    /// verifies that a rule table takes exactly the cells of its class map and
+    /// of its rows, a zeroed one none.
+    #[test]
+    fn test_rule_table_refuses_cells_of_another_length() {
+        // A map of three classes and two rows of two rules.
+        for cells in [&[0; 2][..], &[0; 6], &[0; 8]] {
+            assert_eq!(Some(Refusal::INVALID), RuleTableRef::new(cells, 3, 2, 2).err());
+        }
+        assert_eq!(None, RuleTableRef::new(&[0; 7], 3, 2, 2).err());
+        assert_eq!(None, RuleTableRef::new(&[], 0, 0, 0).err());
     }
 
     /// verifies that an unmarked class of an IPv6 classifier does not read

@@ -83,17 +83,18 @@ func initValueTable(table *layout.ValueTable, entity *layout.CpEntity, name stri
 		freeValueTable(table)
 		return nil, fmt.Errorf("value table %q of %d by %d: %w", name, vDim, hDim, err)
 	}
-	return sliceRows(slice, vDim, hDim), nil
+	return sliceRows(newCellCursor(slice), vDim, hDim), nil
 }
 
-// sliceRows returns the vDim rows of hDim cells a slice holds, in order,
-// for the caller to write every value of, then to pass to commitSliceRows.
+// sliceRows returns the vDim rows of hDim cells after a cursor, in order,
+// for the caller to write every value of, then to pass to commitSliceRows
+// with the same cursor.
+//
 // A row inside one extent is that extent's cells, written in place. A row
 // that crosses into the next extent is a row on the Go heap, which the
 // commit copies in, so the heap holds at most one row per extent bound.
-func sliceRows(slice *shm.VSlice[uint32], vDim, hDim uint32) [][]uint32 {
+func sliceRows(cursor cellCursor, vDim, hDim uint32) [][]uint32 {
 	rows := make([][]uint32, vDim)
-	cursor := newCellCursor(slice)
 	for row := range rows {
 		run := cursor.Next(int(hDim))
 		if len(run) == int(hDim) {
@@ -108,10 +109,9 @@ func sliceRows(slice *shm.VSlice[uint32], vDim, hDim uint32) [][]uint32 {
 	return rows
 }
 
-// commitSliceRows copies the rows sliceRows staged on the Go heap into the
-// cells of the slice, across every extent bound each crosses.
-func commitSliceRows(slice *shm.VSlice[uint32], rows [][]uint32) {
-	cursor := newCellCursor(slice)
+// commitSliceRows copies the rows sliceRows staged on the Go heap into their
+// cells after the same cursor, across every extent bound each crosses.
+func commitSliceRows(cursor cellCursor, rows [][]uint32) {
 	for _, row := range rows {
 		for len(row) > 0 {
 			run := cursor.Next(len(row))
@@ -124,6 +124,8 @@ func commitSliceRows(slice *shm.VSlice[uint32], rows [][]uint32) {
 }
 
 // cellCursor walks the cells of a slice's extents in order.
+//
+// A copy walks on from the same cell and leaves the original where it is.
 type cellCursor struct {
 	// Extents holds the cells of the extents after the current one.
 	Extents [][]uint32

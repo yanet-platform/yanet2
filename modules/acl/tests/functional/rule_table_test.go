@@ -89,12 +89,14 @@ func (m wideProbe) Packet(t *testing.T, payload int) gopacket.Packet {
 	return xpacket.LayersToPacket(t, &eth, &ip4, &tcp, gopacket.Payload(make([]byte, payload)))
 }
 
-// ruleTableShape is what the test reads of a rule table: its stored rows,
-// their length and the extents of their cells.
+// ruleTableShape is what the test reads of a rule table: the classes its map
+// holds, its stored rows, their length and the bytes of each extent of the
+// map and the rows after it.
 type ruleTableShape struct {
+	VDim       uint32
 	ClassCount uint32
 	HDim       uint32
-	Extents    int
+	Extents    []uint64
 }
 
 // wideRuleTables returns the shapes of the published configuration's IPv4
@@ -109,8 +111,13 @@ func wideRuleTables(t *testing.T, h *nativetest.Dataplane) (ruleTableShape, rule
 	offset := unsafe.Offsetof(layout.AclModuleConfig{}.CpModule)
 	config := (*layout.AclModuleConfig)(unsafe.Add(unsafe.Pointer(module), -int(offset)))
 	shape := func(table *layout.RuleTable) ruleTableShape {
-		cells := (*shm.VSlice[uint32])(unsafe.Pointer(&table.Rows))
-		return ruleTableShape{ClassCount: table.ClassCount, HDim: table.HDim, Extents: len(cells.ExtentTable())}
+		cells := (*shm.VSlice[uint32])(unsafe.Pointer(&table.Cells))
+		extentTable := cells.ExtentTable()
+		var extents []uint64
+		for idx := range extentTable {
+			extents = append(extents, uint64(extentTable[idx].Bytes))
+		}
+		return ruleTableShape{VDim: table.VDim, ClassCount: table.ClassCount, HDim: table.HDim, Extents: extents}
 	}
 	return shape(&config.FilterIp4Tcp.RootJoint), shape(&config.FilterIp4Tcp.VacJoint)
 }
@@ -133,8 +140,9 @@ func wideCounters(t *testing.T, h *nativetest.Dataplane) map[string][2]uint64 {
 }
 
 // Test_ACL_RuleTablePastOneBlock verifies that the TCP root joint of rules
-// past one block's worth of cells builds in several extents, and that a
-// packet classifies through it across the whole table.
+// past one block's worth of cells builds in several extents, its class map
+// crossing the bound of the first, and that a packet classifies through it
+// across the whole table.
 //
 // Each rule takes a source network and a destination port of its own, so
 // the joint stores a row for each rule's core class with a column for each
@@ -156,10 +164,13 @@ func Test_ACL_RuleTablePastOneBlock(t *testing.T) {
 	wireACLPipeline(t, h, agent, "port0", wideName)
 
 	root, vacuous := wideRuleTables(t, h)
-	cells := uint64(root.ClassCount) * uint64(root.HDim) * uint64(unsafe.Sizeof(uint32(0)))
-	t.Logf("TCP root joint: %d rows of %d cells, %d bytes in %d extents", root.ClassCount, root.HDim, cells, root.Extents)
-	require.Greater(t, cells, uint64(shmalloc.MaxSize), "the cells of the TCP root joint")
-	require.Greater(t, root.Extents, 1, "the extents of the TCP root joint")
+	const cellSize = uint64(unsafe.Sizeof(uint32(0)))
+	classMap := uint64(root.VDim) * cellSize
+	rows := uint64(root.ClassCount) * uint64(root.HDim) * cellSize
+	t.Logf("TCP root joint: a map of %d classes and %d rows of %d cells, %d bytes in %d extents", root.VDim, root.ClassCount, root.HDim, classMap+rows, len(root.Extents))
+	require.Greater(t, rows, uint64(shmalloc.MaxSize), "the rows of the TCP root joint")
+	require.Greater(t, len(root.Extents), 1, "the extents of the TCP root joint")
+	require.Less(t, root.Extents[0], classMap, "the first extent ends inside the class map")
 	require.Zero(t, vacuous, "the TCP vacuous joint")
 
 	probes := make([]wideProbe, 0, wideRuleCount+1)

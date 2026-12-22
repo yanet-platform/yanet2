@@ -339,6 +339,6 @@ struct acl_module_config {
 };
 
 _Static_assert(
-	sizeof(struct acl_module_config) == 4088,
+	sizeof(struct acl_module_config) == 3896,
 	"the configuration changed size: pin the new one, at most 4096 bytes"
 );

@@ -22,15 +22,15 @@ import (
 // rule of the pairs covering it, or InvalidRule. Equal rows are stored
 // once, numbered by first appearance, and the class map gives every row
 // its stored one. The table takes a child memory context of the entity's
-// named name, its map a child of that titled classes, and its stored rows
-// one virtual slice of the entity, which owns the table. A failure frees
-// the table and leaves it zeroed.
+// named name, and its map and then its stored rows one virtual slice of the
+// entity, which owns the table. A failure frees the table and leaves it
+// zeroed.
 //
 // The count of the distinct rows is known only once every row is joined,
 // so the join takes two passes. The first numbers the rows and keeps the
-// first value of each stored one. The second builds the slice of the
-// stored rows and paints each row of a first value in place, as Join
-// writes a value table, and the class map follows.
+// first value of each stored one. The second builds the slice, copies the
+// class map in and paints each row of a first value in place after it, as
+// Join writes a value table.
 func (m *Stage) JoinRules(right *Stage, members []bool, table *layout.RuleTable, entity *layout.CpEntity, name string) error {
 	if len(right.ruleGroups) != len(m.ruleGroups) || len(members) != len(m.ruleGroups) {
 		return fmt.Errorf(
@@ -218,19 +218,24 @@ func valueBytes(values []uint32) []byte {
 	return unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(values))), len(values)*4)
 }
 
-// commitRuleTable builds one virtual slice for a stored row of each first
-// value from the build context of the table's memory context, paints the rows
-// in place, and then writes the class map.
+// commitRuleTable builds one virtual slice for the class map and a stored
+// row of each first value from the build context of the table's memory
+// context, copies the map in, and then paints the rows after it in place.
 //
-// A failure leaves what it wrote for the caller to free.
+// A failure leaves the table without a slice for the caller to free.
 func commitRuleTable(build sdk.BuildContext, table *layout.RuleTable, painter *rulePainter, firstValues, classMap []uint32) error {
-	slice := cellSlice(&table.Rows)
+	slice := cellSlice(&table.Cells)
 	classCount := uint32(len(firstValues))
-	if err := build.BuildZeroedVSlice(slice, uint64(classCount)*uint64(table.HDim)); err != nil {
+	if err := build.BuildZeroedVSlice(slice, uint64(len(classMap))+uint64(classCount)*uint64(table.HDim)); err != nil {
 		return err
 	}
 	table.ClassCount = classCount
-	rows := sliceRows(slice, classCount, table.HDim)
+
+	cursor := newCellCursor(slice)
+	for len(classMap) > 0 {
+		classMap = classMap[copy(cursor.Next(len(classMap)), classMap):]
+	}
+	rows := sliceRows(cursor, classCount, table.HDim)
 	var row ruleRow
 	for number, value := range firstValues {
 		row.Cells = rows[number]
@@ -240,20 +245,13 @@ func commitRuleTable(build sdk.BuildContext, table *layout.RuleTable, painter *r
 		painter.Paint(value, &row)
 		row.Touched = row.Touched[:0]
 	}
-	commitSliceRows(slice, rows)
-
-	values, err := initVline(&table.ClassMap, table.MemoryContext.Get(), "classes", uint32(len(classMap)))
-	if err != nil {
-		return err
-	}
-	copy(values, classMap)
+	commitSliceRows(cursor, rows)
 	return nil
 }
 
 // FreeRuleTable releases what a join wrote into a rule table and zeroes
 // it. It is safe on a zeroed table.
 func FreeRuleTable(table *layout.RuleTable) {
-	freeVline(&table.ClassMap)
-	freeTable(&table.MemoryContext, cellSlice(&table.Rows))
+	freeTable(&table.MemoryContext, cellSlice(&table.Cells))
 	*table = layout.RuleTable{}
 }
