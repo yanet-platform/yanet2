@@ -203,29 +203,20 @@ func Test_FlushRoutesRequest_Validate(t *testing.T) {
 	}
 }
 
-// Test_Update_Validate verifies that every streamed update carries its
-// target name while a missing route remains a valid flush event.
-func Test_Update_Validate(t *testing.T) {
-	cases := []struct {
-		name    string
-		request *operatorpb.Update
-		message string
-	}{
-		{name: "empty name", request: &operatorpb.Update{}, message: "name is required"},
-		{name: "named flush update", request: &operatorpb.Update{Name: "route0"}},
-		{name: "named route update", request: &operatorpb.Update{Name: "route0", Route: &operatorpb.Route{}}},
-		{name: "nil update", request: nil, message: "name is required"},
-	}
+// Test_FeedRIBRequest_Validate verifies that batches, flushes and
+// heartbeats all require a RIB name.
+func Test_FeedRIBRequest_Validate(t *testing.T) {
+	var missing *operatorpb.FeedRIBRequest
+	require.EqualError(t, missing.Validate(), "name is required")
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			err := tc.request.Validate()
-			if tc.message == "" {
-				require.NoError(t, err)
-			} else {
-				require.EqualError(t, err, tc.message)
-			}
-		})
+	for _, request := range []*operatorpb.FeedRIBRequest{
+		{},
+		{Heartbeat: true},
+		{Updates: []*operatorpb.FeedRIBRequest_Update{{Route: &operatorpb.Route{}}}},
+	} {
+		require.EqualError(t, request.Validate(), "name is required")
+		request.Name = "route0"
+		require.NoError(t, request.Validate())
 	}
 }
 

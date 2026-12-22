@@ -25,14 +25,12 @@ service RouteService {
   // the current RIB and pushes it to the dataplane via the route module.
   rpc FlushRoutes(FlushRoutesRequest) returns (FlushRoutesResponse);
 
-  // FeedRIB receives a stream of route updates (typically from BIRD) and
-  // applies them to the operator's RIB. Session semantics match the
-  // legacy route-module FeedRIB.
+  // FeedRIB preserves update order within each RIB. A new stream supersedes
+  // the previous session for the same RIB.
   //
-  // A route with a non-zero route_distinguisher is a VPN route: it goes to
-  // the MPLS RIB of the same name, which the operator publishes to the
-  // route-mpls module, instead of the L3 RIB.
-  rpc FeedRIB(stream Update) returns (UpdateSummary);
+  // Routes with a non-zero route distinguisher go to the MPLS RIB of
+  // the same name. The operator publishes them to the route-mpls module.
+  rpc FeedRIB(stream FeedRIBRequest) returns (UpdateSummary);
 
   // ListConfigs returns the names of all RIB configs known to the
   // operator.
@@ -165,22 +163,20 @@ message MPLSRoute {
   uint64 weight = 2;
 }
 
-// Update represents a message in the stream for inserting one route
-// into the operator's RIB.
-message Update {
-  // The module config name where the RIB should be updated.
+// FeedRIBRequest carries a batch, a flush or a heartbeat.
+// The first message selects the RIB for the lifetime of the stream.
+message FeedRIBRequest {
+  // Update announces or withdraws one route.
+  message Update {
+    Route route = 1;
+    bool is_delete = 2;
+  }
+
   string name = 1;
-  // Indicates whether this is a route deletion event.
-  bool is_delete = 2;
-  // The route to add to the RIB.
-  Route route = 3;
-  // Marks a liveness probe that changes no routes; as the first message of
-  // a stream it starts the session of the RIB it names, like any other.
-  //
-  // The sender detects a dead stream through its failure. The receiver reads
-  // only the name of a heartbeat, ignores its other fields, and ends a
-  // stream whose session another stream has superseded.
-  bool heartbeat = 4;
+  // An empty batch commits previous updates unless this is a heartbeat.
+  repeated Update updates = 2;
+  // A heartbeat checks session liveness and ignores any updates.
+  bool heartbeat = 3;
 }
 
 message UpdateSummary {}

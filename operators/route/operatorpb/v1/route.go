@@ -80,12 +80,8 @@ func (m *LookupMPLSRouteRequest) Validate() error {
 	return commonpb.ValidateModuleName("name", m.GetName())
 }
 
-func (m *Update) Validate() error {
-	if err := commonpb.ValidateModuleName("name", m.GetName()); err != nil {
-		return err
-	}
-
-	return nil
+func (m *FeedRIBRequest) Validate() error {
+	return commonpb.ValidateModuleName("name", m.GetName())
 }
 
 func validateSourceID(sourceID RouteSourceID) error {

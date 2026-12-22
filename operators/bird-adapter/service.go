@@ -20,6 +20,8 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	adapterpb "github.com/yanet-platform/yanet2/operators/bird-adapter/adapterpb/v1"
@@ -551,6 +553,9 @@ func (m *importHolder) RunAttempt(attempt *importAttempt) error {
 	return attempt.Run(m.newExport(attempt))
 }
 
+// maxUpdateBytes is the threshold for splitting batches between routes.
+const maxUpdateBytes = 2 << 20
+
 // newExport builds the BIRD reader of one attempt, whose callbacks send on
 // that attempt's stream only.
 //
@@ -559,9 +564,26 @@ func (m *importHolder) RunAttempt(attempt *importAttempt) error {
 // sending callback therefore passes the cancellation of its own context on
 // to the attempt for as long as it runs.
 func (m *importHolder) newExport(attempt *importAttempt) *bird.Export {
+	headerBytes := proto.Size(&routepb.FeedRIBRequest{Name: m.Name})
 	onUpdate := func(ctx context.Context, routes []rib.Route) error {
 		stop := attempt.CancelWith(ctx)
 		defer stop()
+
+		var changes []*routepb.FeedRIBRequest_Update
+		batchBytes := headerBytes
+		sendBatch := func() error {
+			if len(changes) == 0 {
+				return nil
+			}
+			if err := attempt.Send(&routepb.FeedRIBRequest{Name: m.Name, Updates: changes}); err != nil {
+				return fmt.Errorf("send %d BIRD route updates failed: %w", len(changes), err)
+			}
+			// gRPC may still read a sent message, so the next batch gets a slice
+			// of its own.
+			changes = nil
+			batchBytes = headerBytes
+			return nil
+		}
 
 		m.log.Debug("processing BIRD routes",
 			zap.Int("count", len(routes)),
@@ -593,28 +615,30 @@ func (m *importHolder) newExport(attempt *importAttempt) *bird.Export {
 				continue
 			}
 
-			err = attempt.Send(&routepb.Update{
-				Name:     m.Name,
-				IsDelete: routes[idx].ToRemove,
-				Route:    route,
-			})
-			if err != nil {
-				return fmt.Errorf("send BIRD route update for %s failed: %w", routes[idx].Prefix, err)
+			change := &routepb.FeedRIBRequest_Update{Route: route, IsDelete: routes[idx].ToRemove}
+			// The size a change adds to an update, its field tag and length
+			// included.
+			size := protowire.SizeTag(2) + protowire.SizeBytes(proto.Size(change))
+			if len(changes) > 0 && batchBytes+size > maxUpdateBytes {
+				if err := sendBatch(); err != nil {
+					return err
+				}
 			}
+			changes = append(changes, change)
+			batchBytes += size
 		}
-
-		return nil
+		return sendBatch()
 	}
 
-	// An update without a route asks the route operator to commit the
-	// routes sent so far.
+	// An update carrying only the import name commits all preceding routes.
 	onFlush := func(ctx context.Context) error {
 		stop := attempt.CancelWith(ctx)
 		defer stop()
 
-		if err := attempt.Send(&routepb.Update{Name: m.Name}); err != nil {
+		if err := attempt.Send(&routepb.FeedRIBRequest{Name: m.Name}); err != nil {
 			return fmt.Errorf("flush BIRD routes failed: %w", err)
 		}
+
 		return nil
 	}
 
@@ -628,7 +652,7 @@ func (m *importHolder) newExport(attempt *importAttempt) *bird.Export {
 		defer stop()
 
 		if attempt.SinceLastSend() >= importHeartbeatInterval {
-			if err := attempt.Send(&routepb.Update{Name: m.Name, Heartbeat: true}); err != nil {
+			if err := attempt.Send(&routepb.FeedRIBRequest{Name: m.Name, Heartbeat: true}); err != nil {
 				attempt.Cancel(fmt.Errorf("BIRD import heartbeat failed: %w", err))
 				return
 			}
@@ -651,7 +675,7 @@ func (m *importHolder) newExport(attempt *importAttempt) *bird.Export {
 type importAttempt struct {
 	ctx    context.Context
 	cancel context.CancelCauseFunc
-	stream grpc.ClientStreamingClient[routepb.Update, routepb.UpdateSummary]
+	stream grpc.ClientStreamingClient[routepb.FeedRIBRequest, routepb.UpdateSummary]
 	// lastSend is when the reader's goroutine, the only sender, last sent
 	// an update.
 	lastSend time.Time
@@ -689,7 +713,7 @@ func (m *importAttempt) Run(export *bird.Export) error {
 }
 
 // Send sends one update on the attempt's stream.
-func (m *importAttempt) Send(update *routepb.Update) error {
+func (m *importAttempt) Send(update *routepb.FeedRIBRequest) error {
 	err := m.stream.Send(update)
 	if errors.Is(err, io.EOF) {
 		// The receiver records the final RPC status when the server closes
