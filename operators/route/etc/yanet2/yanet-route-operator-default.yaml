@@ -66,6 +66,8 @@ gateway_devices: {}
 # on every gateway. A tunnel starts at the source of its nexthop's family.
 # Set both or neither: without them no MPLS table is published.
 # weight_community is the large community asn:function:weight.
+# push_timeout bounds the push of one whole table to one gateway; it
+# defaults to 10s.
 #
 #   mpls:
 #     source_v4: 192.0.2.254
@@ -73,6 +75,7 @@ gateway_devices: {}
 #     weight_community:
 #       asn: 13238
 #       function: 1
+#     push_timeout: 10s
 
 # Heartbeat interval for self-registration with each gateway's module
 # registry.

@@ -3,6 +3,7 @@ package operator_test
 import (
 	"net/netip"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -10,7 +11,8 @@ import (
 	"github.com/yanet-platform/yanet2/operators/route/internal/rib"
 )
 
-// testMPLSSources are the tunnel sources of the MPLS tests.
+// testMPLSSources are the tunnel sources of the MPLS tests, with the
+// default push timeout.
 var testMPLSSources = op.MPLSConfig{
 	SourceV4: netip.MustParseAddr("192.0.2.254"),
 	SourceV6: netip.MustParseAddr("2001:db8::fe"),
@@ -18,11 +20,12 @@ var testMPLSSources = op.MPLSConfig{
 		ASN:      13238,
 		Function: 1,
 	},
+	PushTimeout: 10 * time.Second,
 }
 
 // testMPLSRoute returns an MPLS route to the prefix through the nexthop with
 // one label, weighted by a 64496:1 large community when weight is nonzero.
-func testMPLSRoute(prefix string, nexthop string, label uint32, weight uint32) rib.Route {
+func testMPLSRoute(prefix string, nexthop string, label uint32, weight uint32) *rib.Route {
 	route := rib.Route{
 		Prefix:         netip.MustParsePrefix(prefix),
 		NextHop:        netip.MustParseAddr(nexthop),
@@ -36,7 +39,7 @@ func testMPLSRoute(prefix string, nexthop string, label uint32, weight uint32) r
 			LocalDataPart2:      weight,
 		}}
 	}
-	return route
+	return &route
 }
 
 // Test_BuildMPLSRules_TunnelFamilyFollowsNexthop verifies that each rule
@@ -44,7 +47,7 @@ func testMPLSRoute(prefix string, nexthop string, label uint32, weight uint32) r
 // as IPv4, carries the outermost label and the route's weight and no counter
 // name, and that the rules keep the order of the routes.
 func Test_BuildMPLSRules_TunnelFamilyFollowsNexthop(t *testing.T) {
-	rules, skipped := op.BuildMPLSRules([]rib.Route{
+	rules, skipped := op.BuildMPLSRules([]*rib.Route{
 		testMPLSRoute("2001:db8:1::/48", "2001:db8::1", 200, 0),
 		testMPLSRoute("10.0.0.0/24", "::ffff:198.51.100.1", 100, 5),
 	}, testMPLSSources)
@@ -116,7 +119,7 @@ func Test_BuildMPLSRules_TunnelFamily(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			rules, skipped := op.BuildMPLSRules(
-				[]rib.Route{testMPLSRoute(tc.prefix, tc.nexthop, 100, 0)},
+				[]*rib.Route{testMPLSRoute(tc.prefix, tc.nexthop, 100, 0)},
 				testMPLSSources,
 			)
 			require.Empty(t, skipped)

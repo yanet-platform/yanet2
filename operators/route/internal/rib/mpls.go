@@ -34,7 +34,10 @@ func newMPLSPathKey(route Route) mplsPathKey {
 
 // mplsPathList holds the paths of one prefix.
 type mplsPathList struct {
-	paths map[mplsPathKey]Route
+	// Announcements replace whole routes. Snapshots can retain pointers
+	// to the previous winners even after a withdrawal or session cleanup.
+	paths map[mplsPathKey]*Route
+	best  []*Route
 }
 
 // IsEmpty reports whether the prefix has no paths.
@@ -51,8 +54,8 @@ type MPLSPath struct {
 // MPLSRIB is the operator's MPLS routing table.
 //
 // An MPLS nexthop is a tunnel endpoint, so it needs no neighbour
-// resolution. The ECMP set of a prefix is selected when the table is read,
-// not stored. Feed sessions work as in the plain RIB.
+// resolution. Each prefix caches its selected ECMP set.
+// Feed sessions work as in the plain RIB.
 type MPLSRIB struct {
 	mu       sync.RWMutex
 	prefixes maptrie.MapTrie[netip.Prefix, netip.Addr, mplsPathList]
@@ -85,11 +88,14 @@ func newMPLSSize() mplsSize {
 	return mplsSize{routes: map[RouteSourceID]int{}}
 }
 
-// AddPublished adds the change from before to after to the published
-// tunnels and reports whether the published tunnels changed.
-func (m *mplsSize) AddPublished(before []Route, after []Route) bool {
-	m.published += len(after) - len(before)
-	return !samePublished(before, after)
+// AddPublished accounts for a change in the number of winning tunnels.
+func (m *mplsSize) AddPublished(delta int) {
+	m.published += delta
+}
+
+// Published returns the number of tunnels in this address family.
+func (m *mplsSize) Published() int {
+	return m.published
 }
 
 // AddPrefix counts a prefix that the route creates with itself as its only
@@ -150,10 +156,15 @@ func (m mplsPathList) Withdraw(route Route, size *mplsSize) (mplsPathList, bool)
 		return m, false
 	}
 
-	before := m.AppendBest(nil)
 	delete(m.paths, key)
 	size.RemoveRoute(stored.SourceID)
-	return m, size.AddPublished(before, m.AppendBest(nil))
+	if !m.selected(stored) {
+		return m, false
+	}
+	before := len(m.best)
+	m, changed := m.refreshBest()
+	size.AddPublished(len(m.best) - before)
+	return m, changed
 }
 
 // Stale returns the paths stored by sessionID and older sessions.
@@ -161,7 +172,7 @@ func (m mplsPathList) Stale(sessionID uint64) []Route {
 	var stale []Route
 	for _, route := range m.paths {
 		if route.SessionID <= sessionID {
-			stale = append(stale, route)
+			stale = append(stale, *route)
 		}
 	}
 	return stale
@@ -170,57 +181,112 @@ func (m mplsPathList) Stale(sessionID uint64) []Route {
 // Update records the path, replacing an earlier version of it, moves size
 // by the change, and reports whether the published tunnels of the prefix
 // changed.
-func (m mplsPathList) Update(route Route, size *mplsSize) (mplsPathList, bool) {
-	before := m.AppendBest(nil)
-	key := newMPLSPathKey(route)
-	if stored, ok := m.paths[key]; ok {
-		size.RemoveRoute(stored.SourceID)
+func (m mplsPathList) Update(route *Route, size *mplsSize) (mplsPathList, bool) {
+	key := newMPLSPathKey(*route)
+	previous := m.paths[key]
+	if previous != nil {
+		size.RemoveRoute(previous.SourceID)
 	}
 	m.paths[key] = route
 	size.AddRoute(route.SourceID)
-	return m, size.AddPublished(before, m.AppendBest(nil))
+	before := len(m.best)
+	m, changed := m.selectBest(previous, route)
+	size.AddPublished(len(m.best) - before)
+	return m, changed
 }
 
-// AppendBest appends the prefix's ECMP set to routes, one route per
-// tunnel, ordered by destination and label.
+// AppendBest appends the cached winners in tunnel order.
+func (m mplsPathList) AppendBest(routes []*Route) []*Route {
+	return append(routes, m.best...)
+}
+
+// selected checks the exact representative, since tied paths can share a tunnel.
+func (m mplsPathList) selected(route *Route) bool {
+	idx, found := slices.BinarySearchFunc(m.best, route, compareTunnel)
+	return found && m.best[idx] == route
+}
+
+// selectBest updates the sorted set of distinct winning tunnels.
 //
-// The set holds every path that ties for the best of the prefix. route-mpls
-// tells tunnels apart by destination and label only, so of several paths
-// reaching one tunnel the one with the lowest RD, then peer and GlobalID is
-// kept.
+// A demoted or moved winner can expose a hidden duplicate of its old
+// tunnel. Only a full scan can recover that representative from paths.
+func (m mplsPathList) selectBest(previous, route *Route) (mplsPathList, bool) {
+	order := routeCompare(*route, *m.best[0])
+	if order > 0 {
+		changed := len(m.best) != 1 || !samePublishedTunnel(m.best[0], route)
+		clear(m.best[1:])
+		m.best = m.best[:1]
+		m.best[0] = route
+		return m, changed
+	}
+	if previous != nil && (order < 0 || !sameTunnel(previous, route)) && m.selected(previous) {
+		return m.refreshBest()
+	}
+	if order < 0 {
+		return m, false
+	}
+
+	idx, found := slices.BinarySearchFunc(m.best, route, compareTunnel)
+	if !found {
+		m.best = slices.Insert(m.best, idx, route)
+		return m, true
+	}
+	current := m.best[idx]
+	if compareTunnelRoutes(route, current) > 0 {
+		return m, false
+	}
+	// Reannouncements replace the pointer even if only the session changed.
+	m.best[idx] = route
+	return m, !samePublishedTunnel(current, route)
+}
+
+// refreshBest keeps the lowest RD, peer and global ID for each tied tunnel.
 //
-// The appended routes share their slices with the RIB, which replaces a
-// stored route whole and never writes into them.
-func (m mplsPathList) AppendBest(routes []Route) []Route {
-	var best *Route
-	tied := make([]*Route, 0, len(m.paths))
-	for key := range m.paths {
-		route := m.paths[key]
-		switch {
-		case best == nil || routeCompare(route, *best) > 0:
-			best = &route
-			tied = append(tied[:0], &route)
-		case routeCompare(route, *best) == 0:
-			tied = append(tied, &route)
+// Refresh the representative even when its tunnel and communities stay
+// the same. A reannouncement may have changed the owning session.
+func (m mplsPathList) refreshBest() (mplsPathList, bool) {
+	var candidates [8]*Route
+	tied := candidates[:0]
+	for _, route := range m.paths {
+		if len(tied) == 0 {
+			tied = append(tied, route)
+			continue
+		}
+		order := routeCompare(*route, *tied[0])
+		if order > 0 {
+			tied = append(tied[:0], route)
+		} else if order == 0 {
+			tied = append(tied, route)
 		}
 	}
 	slices.SortFunc(tied, compareTunnelRoutes)
-
-	for idx, route := range tied {
-		if idx > 0 && sameTunnel(tied[idx-1], route) {
-			continue
-		}
-		routes = append(routes, *route)
+	tied = slices.CompactFunc(tied, sameTunnel)
+	changed := !slices.EqualFunc(m.best, tied, samePublishedTunnel)
+	if len(tied) < len(m.best) {
+		clear(m.best[len(tied):])
 	}
-	return routes
+	m.best = append(m.best[:0], tied...)
+	return m, changed
+}
+
+func samePublishedTunnel(first, second *Route) bool {
+	return first == second || sameTunnel(first, second) &&
+		slices.Equal(first.LargeCommunities, second.LargeCommunities)
+}
+
+func compareTunnel(first, second *Route) int {
+	if order := first.NextHop.Unmap().Compare(second.NextHop.Unmap()); order != 0 {
+		return order
+	}
+	return cmp.Compare(first.Label(), second.Label())
 }
 
 // AppendPaths appends every path of the prefix to paths, the published
 // ones first, each group ordered by tunnel.
 func (m mplsPathList) AppendPaths(paths []MPLSPath) []MPLSPath {
 	start := len(paths)
-	for _, route := range m.AppendBest(nil) {
-		paths = append(paths, MPLSPath{Route: route, IsBest: true})
+	for _, route := range m.best {
+		paths = append(paths, MPLSPath{Route: *route, IsBest: true})
 	}
 	published := paths[start:]
 	publishedKeys := make(map[mplsPathKey]struct{}, len(published))
@@ -228,23 +294,14 @@ func (m mplsPathList) AppendPaths(paths []MPLSPath) []MPLSPath {
 		publishedKeys[newMPLSPathKey(path.Route)] = struct{}{}
 	}
 	for _, route := range m.paths {
-		if _, ok := publishedKeys[newMPLSPathKey(route)]; !ok {
-			paths = append(paths, MPLSPath{Route: route})
+		if _, ok := publishedKeys[newMPLSPathKey(*route)]; !ok {
+			paths = append(paths, MPLSPath{Route: *route})
 		}
 	}
 	slices.SortStableFunc(paths[start+len(published):], func(first MPLSPath, second MPLSPath) int {
 		return compareTunnelRoutes(&first.Route, &second.Route)
 	})
 	return paths
-}
-
-// samePublished reports whether two ECMP sets of a prefix publish the same
-// route-mpls rules. Any large community change counts, weight included.
-func samePublished(first []Route, second []Route) bool {
-	return slices.EqualFunc(first, second, func(first Route, second Route) bool {
-		return sameTunnel(&first, &second) &&
-			slices.Equal(first.LargeCommunities, second.LargeCommunities)
-	})
 }
 
 // sameTunnel reports whether two routes reach the same route-mpls tunnel.
@@ -258,8 +315,7 @@ func sameTunnel(first *Route, second *Route) bool {
 // RD, peer and GlobalID that pick one path of a tunnel.
 func compareTunnelRoutes(first *Route, second *Route) int {
 	return cmp.Or(
-		first.NextHop.Unmap().Compare(second.NextHop.Unmap()),
-		cmp.Compare(first.Label(), second.Label()),
+		compareTunnel(first, second),
 		cmp.Compare(first.RD, second.RD),
 		first.Peer.Compare(second.Peer),
 		cmp.Compare(first.GlobalID, second.GlobalID),
@@ -267,11 +323,14 @@ func compareTunnelRoutes(first *Route, second *Route) int {
 }
 
 // Best returns the ECMP set of every prefix: the whole route-mpls table.
-func (m *MPLSRIB) Best() []Route {
+//
+// The returned slice is independent. Its routes are shared with the RIB
+// and other snapshots and must be treated as read-only.
+func (m *MPLSRIB) Best() []*Route {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
-	var routes []Route
+	routes := make([]*Route, 0, m.sizes[0].Published()+m.sizes[1].Published())
 	for idx := range m.prefixes {
 		for _, list := range m.prefixes[idx] {
 			routes = list.AppendBest(routes)
@@ -462,11 +521,12 @@ func (m *MPLSRIB) apply(route Route) bool {
 			changed = true
 			size.AddPrefix(route)
 			return mplsPathList{
-				paths: map[mplsPathKey]Route{newMPLSPathKey(route): route},
+				paths: map[mplsPathKey]*Route{newMPLSPathKey(route): &route},
+				best:  []*Route{&route},
 			}
 		},
 		func(list mplsPathList) mplsPathList {
-			list, changed = list.Update(route, size)
+			list, changed = list.Update(&route, size)
 			return list
 		},
 	)
