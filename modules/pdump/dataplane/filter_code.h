@@ -1,12 +1,10 @@
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 struct dp_config;
 struct pdump_module_config;
-
-// Filters beyond this limit use the interpreter until their next activation.
-#define PDUMP_FILTER_CODE_MAX 64
 
 // The native code of a filter: it takes the mbuf of a packet and returns
 // zero for a packet the filter rejects.
@@ -34,3 +32,10 @@ pdump_filter_code_find(const struct pdump_module_config *config);
 // Drop the native program after the last context stops using it.
 void
 pdump_filter_code_release(struct dp_config *, const struct pdump_module_config *);
+
+// The number of filters whose native code the process holds.
+//
+// A test compares the count around a commit and a release: the first raises
+// it where the filter compiles, the second lowers it.
+size_t
+pdump_filter_code_held(void);

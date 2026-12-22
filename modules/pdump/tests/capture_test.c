@@ -13,8 +13,9 @@
  * frames and segmented alike, and its call of the packet read helper finds
  * the stack aligned, for programs no classic filter compiles to as well; a
  * program the verifier refuses stays interpreted; the code follows the
- * generations carrying its config, belongs to that filter alone, is
- * bounded per dataplane, and never makes a commit read the instance of a
+ * generations carrying its config, belongs to that filter alone, is held
+ * for every filter alike with no bound, is gone once the configs are torn
+ * down, and never makes a commit or a release read the instance of a
  * harness already freed.
  */
 
@@ -1656,7 +1657,7 @@ run_native_code_follows_generations_test(
 		}
 	}
 
-	// Another filter may reuse the slot.
+	// Another filter commits after the release.
 	if (rc == TEST_SUCCESS) {
 		rc = build_fixture(
 			ut, module, gen, "lifetime-c", "ip6", &third
@@ -1805,13 +1806,38 @@ run_filter_code_is_the_configs_own_test(
 	return TEST_SUCCESS;
 }
 
-// A dataplane holds the native code of a bounded number of filters.
+// The number of executable mappings of the process.
 //
-// No test leaves code behind, so the holder's config and all but one of
-// the configs committed here fill the dataplane. The filter past the bound
-// stays interpreted until another filter releases its slot.
+// The native code of a compiled filter is one of them, private to the
+// process, so the count tells how many are mapped.
+static size_t
+executable_mapping_count(void) {
+	FILE *maps = fopen("/proc/self/maps", "r");
+	TEST_ASSERT_NOT_NULL(
+		maps, "failed to open the memory map of the process"
+	);
+	char line[512];
+	size_t count = 0;
+	while (fgets(line, sizeof(line), maps) != NULL) {
+		unsigned long start, end;
+		char perms[5];
+		if (sscanf(line, "%lx-%lx %4s", &start, &end, perms) == 3 &&
+		    strcmp(perms, "r-xp") == 0) {
+			++count;
+		}
+	}
+	fclose(maps);
+	return count;
+}
+
+// Every filter gets native code: the store has no bound.
+//
+// Configs outside every generation are committed by the hundreds, next to
+// the holder's config, and each gets code of its own. A release then frees
+// the code of its own config and of no other: its entry in the store and
+// the mapping it runs from.
 static int
-run_filter_code_is_bounded_test(
+run_filter_code_has_no_bound_test(
 	struct dataplane_ut *ut,
 	struct module *module,
 	struct pdump_test_gen *gen
@@ -1823,22 +1849,22 @@ run_filter_code_is_bounded_test(
 
 	struct pdump_test_built holder;
 	TEST_ASSERT_SUCCESS(
-		build_fixture(ut, module, gen, "bounded", "ip", &holder),
+		build_fixture(ut, module, gen, "unbounded", "ip", &holder),
 		"failed to build the holder fixture"
 	);
 	struct dp_config *dp_config = pdump_test_fixture_dp_config(&holder.fx);
 
-	// As many configs outside every generation as there are slots, so the
-	// fixture's own config leaves the last of them without room.
-	struct pdump_module_config *held =
-		calloc(PDUMP_FILTER_CODE_MAX, sizeof(*held));
+	enum { MANY_FILTERS = 192 };
+	struct pdump_module_config *held = calloc(MANY_FILTERS, sizeof(*held));
 	if (held == NULL) {
 		LOG(ERROR, "failed to allocate the held configs");
 		destroy_fixture(&holder);
 		return TEST_FAILED;
 	}
+	size_t before = pdump_filter_code_held();
+	size_t mapped_before = executable_mapping_count();
 	size_t granted = 0;
-	for (size_t idx = 0; idx < PDUMP_FILTER_CODE_MAX; ++idx) {
+	for (size_t idx = 0; idx < MANY_FILTERS; ++idx) {
 		char name[CP_MODULE_NAME_LEN];
 		snprintf(name, sizeof(name), "held-%zu", idx);
 		commit_unpublished_config(
@@ -1851,39 +1877,83 @@ run_filter_code_is_bounded_test(
 		);
 		granted += pdump_filter_code_find(&held[idx]) != NULL;
 	}
-	size_t last = PDUMP_FILTER_CODE_MAX - 1;
-	bool refused = pdump_filter_code_find(&held[last]) == NULL;
+	size_t committed = pdump_filter_code_held();
+	size_t mapped_committed = executable_mapping_count();
 
-	// Release one filter and retry the one that found the table full.
-	module->release_handler(dp_config, &held[0].cp_module);
-	module->commit_handler(dp_config, &held[last].cp_module);
-	bool compiled = pdump_filter_code_find(&held[last]) != NULL;
-	bool released = pdump_filter_code_find(&held[0]) == NULL;
-	bool kept = pdump_filter_code_find(holder.fx.config) != NULL;
+	// Every other filter is released.
+	size_t freed = 0;
+	size_t kept = 0;
+	for (size_t idx = 0; idx < MANY_FILTERS; ++idx) {
+		if (idx % 2 == 0) {
+			module->release_handler(
+				dp_config, &held[idx].cp_module
+			);
+		}
+		bool code = pdump_filter_code_find(&held[idx]) != NULL;
+		freed += idx % 2 == 0 && !code;
+		kept += idx % 2 != 0 && code;
+	}
+	size_t half = pdump_filter_code_held();
+	size_t mapped_half = executable_mapping_count();
 
-	for (size_t idx = 1; idx < PDUMP_FILTER_CODE_MAX; ++idx) {
+	for (size_t idx = 1; idx < MANY_FILTERS; idx += 2) {
 		module->release_handler(dp_config, &held[idx].cp_module);
 	}
+	size_t after = pdump_filter_code_held();
+	size_t mapped_after = executable_mapping_count();
+	bool holder_kept = pdump_filter_code_find(holder.fx.config) != NULL;
+
 	free(held);
 	destroy_fixture(&holder);
 
 	TEST_ASSERT_EQUAL(
 		(long)granted,
-		(long)PDUMP_FILTER_CODE_MAX - 1,
-		"the dataplane holds the native code of at most "
-		"PDUMP_FILTER_CODE_MAX filters"
+		(long)MANY_FILTERS,
+		"every filter must get native code"
 	);
-	TEST_ASSERT(refused, "the next filter stays interpreted");
+	TEST_ASSERT_EQUAL(
+		(long)committed,
+		(long)(before + MANY_FILTERS),
+		"the store must hold the code of every filter"
+	);
+	TEST_ASSERT_EQUAL(
+		(long)freed,
+		(long)(MANY_FILTERS / 2),
+		"a release must free the code of its own config"
+	);
+	TEST_ASSERT_EQUAL(
+		(long)kept,
+		(long)(MANY_FILTERS / 2),
+		"a release must keep the code of every other config"
+	);
+	TEST_ASSERT_EQUAL(
+		(long)half,
+		(long)(before + MANY_FILTERS / 2),
+		"the store must hold what no one released"
+	);
+	TEST_ASSERT_EQUAL(
+		(long)after,
+		(long)before,
+		"the store must be as it was once every filter is released"
+	);
+	TEST_ASSERT_EQUAL(
+		(long)mapped_committed,
+		(long)(mapped_before + MANY_FILTERS),
+		"a commit must map the native code of its filter"
+	);
+	TEST_ASSERT_EQUAL(
+		(long)mapped_half,
+		(long)(mapped_before + MANY_FILTERS / 2),
+		"a release must unmap the native code of its own config"
+	);
+	TEST_ASSERT_EQUAL(
+		(long)mapped_after,
+		(long)mapped_before,
+		"no mapping may outlive the config it was compiled for"
+	);
 	TEST_ASSERT(
-		released,
-		"the released slot must no longer hold the first filter"
+		holder_kept, "a config a generation carries keeps its code"
 	);
-	TEST_ASSERT(
-		compiled,
-		"a filter that found no room compiles once the old code is "
-		"released"
-	);
-	TEST_ASSERT(kept, "a config a generation carries keeps its code");
 	return TEST_SUCCESS;
 }
 
@@ -2068,78 +2138,71 @@ harness_free(struct pdump_test_harness *harness) {
 	free(harness);
 }
 
-// A commit never reads the dataplane instance of a harness already freed.
+// A commit and a release never read the instance of a harness already
+// freed.
 //
-// The store of the native code outlives the harness that filled it. A
-// first harness is freed holding all but one of the places, which it finds
-// free because no test before leaves code behind, and a second one on
-// storage of its own then commits and captures over the remains: its
-// capture takes the last place and runs native code. What the first held
-// stays held for good, which is why the test runs after every test that
-// counts the code.
+// A first harness commits a capture and a few configs outside every
+// generation and is freed with all of it in place, its storage closed. A
+// second harness then commits and captures over the remains, and the first
+// harness's filters are released by their addresses alone.
 static int
-run_commit_spares_a_freed_instance_test(void) {
+run_commit_and_release_spare_a_freed_instance_test(
+	struct module *module, struct pdump_test_gen *gen
+) {
+	enum { LEFTOVERS = 3 };
+	size_t before = pdump_filter_code_held();
 	struct pdump_test_harness *gone = harness_new();
-	struct module *module = new_module_pdump();
-	struct pdump_test_gen gen;
-	bool gen_ready = pdump_test_gen_init(&gen, PDUMP_TEST_WORKER_COUNT) ==
-			 TEST_SUCCESS;
-
+	if (gone == NULL) {
+		LOG(ERROR, "failed to start the first harness");
+		return TEST_FAILED;
+	}
 	struct pdump_test_harness *harness = NULL;
 	struct pdump_test_built first = {0};
 	struct pdump_test_built second = {0};
-	int rc = TEST_SUCCESS;
-	if (gone == NULL || module == NULL || !gen_ready) {
-		LOG(ERROR, "failed to start the harnesses of the test");
-		rc = TEST_FAILED;
-	}
+	struct dp_config *gone_config = NULL;
+	// Taken while the capture still lives: its address is all a release
+	// needs once its harness is gone.
+	struct cp_module *gone_capture = NULL;
+	struct pdump_module_config *left = NULL;
 
+	int rc = build_fixture(
+		gone->ut, module, gen, "first-harness", "ip", &first
+	);
 	if (rc == TEST_SUCCESS) {
-		rc = build_fixture(
-			gone->ut, module, &gen, "first-harness", "ip", &first
-		);
+		gone_config = pdump_test_fixture_dp_config(&first.fx);
+		gone_capture = &first.fx.config->cp_module;
+		left = calloc(LEFTOVERS, sizeof(*left));
+		if (left == NULL) {
+			LOG(ERROR, "failed to allocate the configs held");
+			rc = TEST_FAILED;
+		}
 	}
-
-	// The capture's own code takes one place; configs outside every
-	// generation take all but the last of the others.
-	size_t outside = native_expected() ? PDUMP_FILTER_CODE_MAX - 2 : 0;
-	struct pdump_module_config *held = calloc(outside, sizeof(*held));
-	size_t granted = 0;
-	if (rc == TEST_SUCCESS && outside != 0 && held == NULL) {
-		LOG(ERROR, "failed to allocate the configs held");
-		rc = TEST_FAILED;
-	}
-	struct dp_config *gone_config =
-		first.fx.agent != NULL ? pdump_test_fixture_dp_config(&first.fx)
-				       : NULL;
-	for (size_t idx = 0; rc == TEST_SUCCESS && idx < outside; ++idx) {
+	for (size_t idx = 0; rc == TEST_SUCCESS && idx < LEFTOVERS; ++idx) {
 		char name[CP_MODULE_NAME_LEN];
 		snprintf(name, sizeof(name), "gone-held-%zu", idx);
 		commit_unpublished_config(
 			module,
 			gone_config,
-			&held[idx],
+			&left[idx],
 			name,
 			first.filter_ins,
 			first.filter_ins_count
 		);
-		granted += pdump_filter_code_find(&held[idx]) != NULL;
 	}
-	if (rc == TEST_SUCCESS && granted != outside) {
+	// The first harness leaves the code of its capture and of every config
+	// outside a generation behind, where the dataplane compiles them.
+	size_t left_held = native_expected() ? 1 + LEFTOVERS : 0;
+	if (rc == TEST_SUCCESS &&
+	    pdump_filter_code_held() != before + left_held) {
 		LOG(ERROR,
-		    "no test may leave native code behind: the first harness "
-		    "got room for %zu of %zu filters",
-		    granted,
-		    outside);
+		    "the first harness must hold the code of its capture and "
+		    "of every config it committed");
 		rc = TEST_FAILED;
 	}
-	free(held);
 
-	// Freed with its capture in place, the code stays held. What the
+	// Freed with its capture and its other filters in place. What the
 	// fixture kept on the heap needs nothing of the harness.
-	if (gone != NULL) {
-		harness_free(gone);
-	}
+	harness_free(gone);
 	free(first.owned);
 	free(first.fx.prepared);
 
@@ -2154,34 +2217,34 @@ run_commit_spares_a_freed_instance_test(void) {
 		rc = build_fixture(
 			harness->ut,
 			module,
-			&gen,
+			gen,
 			"second-harness",
 			"ip",
 			&second
 		);
-		if (rc != TEST_SUCCESS) {
-			LOG(ERROR,
-			    "failed to build a fixture on the second harness");
-		}
 	}
 	if (rc == TEST_SUCCESS) {
 		unsigned long interpreted_before = interpreter_calls;
-		for (unsigned idx = 0; rc == TEST_SUCCESS && idx < 2; ++idx) {
+		for (unsigned idx = 0; idx < 2; ++idx) {
 			struct packet *packet = pdump_test_build_packet(
 				harness->ut, idx == 0, 60
 			);
-			TEST_ASSERT_NOT_NULL(
-				packet, "failed to build a packet"
-			);
+			if (packet == NULL) {
+				LOG(ERROR, "failed to build a packet");
+				rc = TEST_FAILED;
+				break;
+			}
 			bool captured = false;
 			rc = handler_captures(&second.fx, packet, &captured);
-			if (rc == TEST_SUCCESS) {
-				TEST_ASSERT_EQUAL(
-					(long)captured,
-					(long)(idx == 0),
-					"a capture of the second harness must "
-					"filter by libpcap's verdicts"
-				);
+			if (rc != TEST_SUCCESS) {
+				break;
+			}
+			if (captured != (idx == 0)) {
+				LOG(ERROR,
+				    "a capture of the second harness must "
+				    "filter by libpcap's verdicts");
+				rc = TEST_FAILED;
+				break;
 			}
 		}
 		if (rc == TEST_SUCCESS && native_expected() &&
@@ -2193,17 +2256,71 @@ run_commit_spares_a_freed_instance_test(void) {
 		}
 	}
 
+	// What the store holds with the second harness committed over the
+	// remains of the first.
+	size_t over = pdump_filter_code_held();
+
+	// A release from another instance leaves the code where it is.
+	if (rc == TEST_SUCCESS) {
+		struct dp_config *other_config =
+			pdump_test_fixture_dp_config(&second.fx);
+		module->release_handler(other_config, gone_capture);
+		if (pdump_filter_code_held() != over) {
+			LOG(ERROR,
+			    "a release from another instance must leave the "
+			    "code of a freed harness's filter held");
+			rc = TEST_FAILED;
+		}
+	}
+
+	// Released by their addresses, with the instance that committed them
+	// gone.
+	if (rc == TEST_SUCCESS) {
+		for (size_t idx = 0; idx < LEFTOVERS; ++idx) {
+			module->release_handler(
+				gone_config, &left[idx].cp_module
+			);
+		}
+		module->release_handler(gone_config, gone_capture);
+	}
+
+	free(left);
 	if (second.fx.agent != NULL) {
 		destroy_fixture(&second);
 	}
 	if (harness != NULL) {
 		harness_free(harness);
 	}
-	if (gen_ready) {
-		pdump_test_gen_destroy(&gen);
+	size_t after = pdump_filter_code_held();
+	if (rc != TEST_SUCCESS) {
+		return rc;
 	}
-	free(module);
+
+	size_t own = native_expected() ? 1 : 0;
+	TEST_ASSERT_EQUAL(
+		(long)over,
+		(long)(before + left_held + own),
+		"a commit over the remains of a freed harness must keep what "
+		"it "
+		"left"
+	);
+	TEST_ASSERT_EQUAL(
+		(long)after,
+		(long)before,
+		"a release must free the code of a freed harness's config"
+	);
 	return rc;
+}
+
+// Every teardown released what its commit held.
+static int
+run_no_native_code_left_behind_test(void) {
+	TEST_ASSERT_EQUAL(
+		(long)pdump_filter_code_held(),
+		0L,
+		"the tests must leave no native code behind"
+	);
+	return TEST_SUCCESS;
 }
 
 int
@@ -2352,7 +2469,7 @@ main(void) {
 		 run_native_code_follows_generations_test},
 		{"filter_code_is_the_configs_own",
 		 run_filter_code_is_the_configs_own_test},
-		{"filter_code_is_bounded", run_filter_code_is_bounded_test},
+		{"filter_code_has_no_bound", run_filter_code_has_no_bound_test},
 	};
 	if (res == TEST_SUCCESS) {
 		for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); ++i) {
@@ -2376,19 +2493,28 @@ main(void) {
 		    res == TEST_SUCCESS ? "passed" : "failed");
 	}
 
-	pdump_test_gen_destroy(&gen);
-	free(module);
 	harness_free(harness);
 
-	// The test leaves the code of a freed instance held for good, so it
-	// runs after every test that counts the code.
+	// Its own two harnesses on storage of their own.
 	if (res == TEST_SUCCESS) {
-		LOG(INFO, "commit_spares_a_freed_instance running");
-		res = run_commit_spares_a_freed_instance_test();
+		LOG(INFO, "commit_and_release_spare_a_freed_instance running");
+		res = run_commit_and_release_spare_a_freed_instance_test(
+			module, &gen
+		);
 		LOG(res == TEST_SUCCESS ? INFO : ERROR,
-		    "commit_spares_a_freed_instance %s",
+		    "commit_and_release_spare_a_freed_instance %s",
 		    res == TEST_SUCCESS ? "passed" : "failed");
 	}
 
-	return (res == TEST_SUCCESS) ? 0 : 1;
+	// It runs after a failure too: it is what closes the account of the
+	// code held.
+	LOG(INFO, "no_native_code_left_behind running");
+	int leftover = run_no_native_code_left_behind_test();
+	LOG(leftover == TEST_SUCCESS ? INFO : ERROR,
+	    "no_native_code_left_behind %s",
+	    leftover == TEST_SUCCESS ? "passed" : "failed");
+
+	pdump_test_gen_destroy(&gen);
+	free(module);
+	return (res == TEST_SUCCESS && leftover == TEST_SUCCESS) ? 0 : 1;
 }

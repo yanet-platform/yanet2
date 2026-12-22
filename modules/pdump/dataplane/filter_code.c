@@ -3,6 +3,7 @@
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <bpf_impl.h>
@@ -18,79 +19,95 @@
 
 #include "config.h"
 
-// One held filter.
-struct pdump_filter_slot {
+// One compiled filter.
+struct pdump_compiled_filter {
+	// The instance that committed the filter: a release from another one
+	// leaves it alone.
 	struct dp_config *dp_config;
 	// The config the code belongs to; execution contexts name it to find
 	// the code.
 	const struct pdump_module_config *config;
-	// The verified program with its native code; NULL for a free slot.
+	// The verified program with its native code.
 	struct rte_bpf *program;
+	// The next filter of the process.
+	struct pdump_compiled_filter *next;
 };
 
 // Guarded as a whole: the instances of one dataplane commit and derive
-// their contexts each from its own thread.
-static pthread_mutex_t slot_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct pdump_filter_slot slots[PDUMP_FILTER_CODE_MAX];
+// their contexts each from their own thread.
+static pthread_mutex_t store_lock = PTHREAD_MUTEX_INITIALIZER;
 
-// Whether the slot's code was compiled from exactly the config's filter.
+// The compiled filters of the process, one per config that holds native
+// code.
+static struct pdump_compiled_filter *compiled_filters;
+
+// Whether the code was compiled from exactly the config's filter.
 //
 // A config's address names another filter once the control plane recycles
 // it, so the address alone is no proof.
 static bool
-slot_holds_filter(
-	const struct pdump_filter_slot *slot,
+compiled_from(
+	const struct pdump_compiled_filter *held,
 	const struct pdump_module_config *config
 ) {
-	if (slot->config != config) {
+	if (held->config != config) {
 		return false;
 	}
 	const struct ebpf_insn *ins = ADDR_OF(&config->filter_ins);
 	return ins != NULL &&
-	       slot->program->prm.nb_ins == config->filter_ins_count &&
+	       held->program->prm.nb_ins == config->filter_ins_count &&
 	       memcmp(ins,
-		      slot->program->prm.ins,
+		      held->program->prm.ins,
 		      (size_t)config->filter_ins_count * sizeof(*ins)) == 0;
 }
 
-// The slot holding the code compiled for the config's address, or NULL.
-static struct pdump_filter_slot *
-slot_of(const struct pdump_module_config *config) {
-	for (uint64_t idx = 0; idx < PDUMP_FILTER_CODE_MAX; ++idx) {
-		if (slots[idx].program != NULL && slots[idx].config == config) {
-			return &slots[idx];
+// The place in the store of the filter compiled for the config's address,
+// or NULL.
+static struct pdump_compiled_filter **
+link_of(const struct pdump_module_config *config) {
+	for (struct pdump_compiled_filter **link = &compiled_filters;
+	     *link != NULL;
+	     link = &(*link)->next) {
+		if ((*link)->config == config) {
+			return link;
 		}
 	}
 	return NULL;
 }
 
-// The first free slot, or NULL when everyone is held.
-static struct pdump_filter_slot *
-free_slot(void) {
-	for (uint64_t idx = 0; idx < PDUMP_FILTER_CODE_MAX; ++idx) {
-		if (slots[idx].program == NULL) {
-			return &slots[idx];
-		}
-	}
-	return NULL;
-}
-
+// Free the filter at the link, which then names the one after it.
 static void
-release_slot(struct pdump_filter_slot *slot) {
-	rte_bpf_destroy(slot->program);
-	slot->program = NULL;
+release_at(struct pdump_compiled_filter **link) {
+	struct pdump_compiled_filter *held = *link;
+
+	rte_bpf_destroy(held->program);
+	*link = held->next;
+	free(held);
 }
 
 void
 pdump_filter_code_release(
 	struct dp_config *dp, const struct pdump_module_config *config
 ) {
-	pthread_mutex_lock(&slot_lock);
-	struct pdump_filter_slot *slot = slot_of(config);
-	if (slot != NULL && slot->dp_config == dp) {
-		release_slot(slot);
+	pthread_mutex_lock(&store_lock);
+	struct pdump_compiled_filter **link = link_of(config);
+	if (link != NULL && (*link)->dp_config == dp) {
+		release_at(link);
 	}
-	pthread_mutex_unlock(&slot_lock);
+	pthread_mutex_unlock(&store_lock);
+}
+
+size_t
+pdump_filter_code_held(void) {
+	pthread_mutex_lock(&store_lock);
+	size_t held = 0;
+	for (const struct pdump_compiled_filter *filter = compiled_filters;
+	     filter != NULL;
+	     filter = filter->next) {
+		++held;
+	}
+	pthread_mutex_unlock(&store_lock);
+	return held;
 }
 
 #ifdef RTE_ARCH_X86_64
@@ -146,22 +163,9 @@ compile_held(struct dp_config *dp_config, struct pdump_module_config *config) {
 	// filter is already compiled, one with another is replaced. No worker
 	// runs the earlier one: the control plane recycles a config's memory
 	// only after every worker left the generation carrying it.
-	struct pdump_filter_slot *slot = slot_of(config);
-	if (slot != NULL) {
-		if (slot_holds_filter(slot, config)) {
-			return;
-		}
-	} else {
-		slot = free_slot();
-		if (slot == NULL) {
-			LOG(WARN,
-			    "pdump config '%s': the native code of %d filters "
-			    "is already held, its filter is interpreted until "
-			    "the config is committed again",
-			    config->cp_module.name,
-			    PDUMP_FILTER_CODE_MAX);
-			return;
-		}
+	struct pdump_compiled_filter **link = link_of(config);
+	if (link != NULL && compiled_from(*link, config)) {
+		return;
 	}
 
 	// A config without a filter has nothing to compile; its contexts
@@ -176,31 +180,50 @@ compile_held(struct dp_config *dp_config, struct pdump_module_config *config) {
 		return;
 	}
 
-	release_slot(slot);
-	*slot = (struct pdump_filter_slot){
+	struct pdump_compiled_filter *held = malloc(sizeof(*held));
+	if (held == NULL) {
+		rte_bpf_destroy(program);
+		LOG(WARN,
+		    "pdump config '%s': its filter got no room for its native "
+		    "code and is interpreted",
+		    config->cp_module.name);
+		return;
+	}
+
+	// The earlier code goes only once the new one is mapped.
+	//
+	// The new code never lands where the old one was: a pointer left to the
+	// old code faults instead of running the new filter.
+	if (link != NULL) {
+		release_at(link);
+	}
+
+	*held = (struct pdump_compiled_filter){
 		.dp_config = dp_config,
 		.config = config,
 		.program = program,
+		.next = compiled_filters,
 	};
+	compiled_filters = held;
 }
 
 void
 pdump_filter_code_compile(
 	struct dp_config *dp_config, struct pdump_module_config *config
 ) {
-	pthread_mutex_lock(&slot_lock);
+	pthread_mutex_lock(&store_lock);
 	compile_held(dp_config, config);
-	pthread_mutex_unlock(&slot_lock);
+	pthread_mutex_unlock(&store_lock);
 }
 
 pdump_filter_code
 pdump_filter_code_find(const struct pdump_module_config *config) {
 	pdump_filter_code code = NULL;
-	pthread_mutex_lock(&slot_lock);
-	struct pdump_filter_slot *slot = slot_of(config);
-	if (slot != NULL && slot_holds_filter(slot, config)) {
-		code = slot->program->jit.func;
+	pthread_mutex_lock(&store_lock);
+	struct pdump_compiled_filter **link = link_of(config);
+	if (link != NULL && compiled_from(*link, config)) {
+		code = (*link)->program->jit.func;
 	}
-	pthread_mutex_unlock(&slot_lock);
+	pthread_mutex_unlock(&store_lock);
 	return code;
 }
