@@ -284,7 +284,7 @@ where
     #[inline(always)]
     pub fn lookup(&self, cx: &impl Resolve<'p>, (left, right): (L::Key, R::Key)) -> Rule {
         let (left, right) = (self.left.class(cx, left), self.right.class(cx, right));
-        self.pair(cx, left, right)
+        self.pair(left, right)
     }
 
     /// The first rule the key of each item matches, [`Rule::NONE`] for none.
@@ -312,17 +312,17 @@ where
             let (mut left, mut right) = ([0; BURST], [0; BURST]);
             sides(&self.left, &self.right, cx, keys, &|&key| key, &mut left, &mut right);
             for ((rule, &left), &right) in rules.iter_mut().zip(&left).zip(&right) {
-                *rule = self.pair(cx, left, right);
+                *rule = self.pair(left, right);
             }
         }
     }
 }
 
-impl<'p, L, R> RulesRef<'p, L, R> {
+impl<L, R> RulesRef<'_, L, R> {
     /// The first rule of a pair of classes of the inputs.
     #[inline(always)]
-    fn pair(&self, cx: &impl Resolve<'p>, left: u32, right: u32) -> Rule {
-        self.table.rule(cx, left, right)
+    fn pair(&self, left: u32, right: u32) -> Rule {
+        self.table.rule(left, right)
     }
 }
 
@@ -360,7 +360,7 @@ where
                 let (u, v) = right_key(item);
                 let first = left.pair(x, y);
                 let second = right.pair(right.left.class(cx, u), right.right.class(cx, v));
-                write(item, self.pair(cx, first, second));
+                write(item, self.pair(first, second));
             }
         }
     }
@@ -549,7 +549,7 @@ mod tests {
         bindings,
         classify::{
             LineAttr, Rule, RuleMap, RuleTableRef, TableRef,
-            tests::{block, lay_line, line},
+            tests::{block, lay_line},
         },
     };
 
@@ -625,21 +625,13 @@ mod tests {
             line_attr(arena, |byte| u32::from(byte) % 3),
             line_attr(arena, |byte| u32::from(byte) % 2),
         );
-        let class_map = block(arena, size_of::<bindings::vline>());
-        lay_line(arena, class_map, &[1, 0, 1]);
 
         // SAFETY: laid out as the control plane builds it, and frozen for
         // the test.
         let view = unsafe { View::new(arena.root()) };
         let tree = RulesRef {
-            table: RuleTableRef {
-                class_map: node(arena, class_map),
-                rows: TableRef {
-                    cells: &[5, Rule::NONE.0, 2, 4],
-                    v_dim: 2,
-                    h_dim: 2,
-                },
-            },
+            // The class map of three left classes, then two rows of two rules.
+            table: RuleTableRef::new(&[1, 0, 1, 5, Rule::NONE.0, 2, 4], 3, 2, 2).unwrap(),
             left: node::<LineAttr>(arena, left),
             right: node::<LineAttr>(arena, right),
         };
@@ -653,17 +645,15 @@ mod tests {
 
     #[test]
     #[cfg(debug_assertions)]
+    #[should_panic(expected = "index 3 outside a table of 3")]
+    fn test_rule_table_rejects_left_class_past_the_map() {
+        RuleTableRef::new(&[1, 0, 1, 7, 8, 9, 10], 3, 2, 2).unwrap().rule(3, 0);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
     #[should_panic(expected = "index 2 outside a table of 2")]
     fn test_rule_table_rejects_column_at_width() {
-        let (view, class_map) = line(&[1, 0, 1]);
-        let table = RuleTableRef {
-            class_map,
-            rows: TableRef {
-                cells: &[7, 8, 9, 10],
-                v_dim: 2,
-                h_dim: 2,
-            },
-        };
-        table.rule(&view, 0, 2);
+        RuleTableRef::new(&[1, 0, 1, 7, 8, 9, 10], 3, 2, 2).unwrap().rule(0, 2);
     }
 }

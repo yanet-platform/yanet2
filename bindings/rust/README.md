@@ -313,11 +313,11 @@ Debug builds check every index into a classifier's value line, value table
 and rule table. An invalid index panics with the index and its bound before
 the read.
 
-Optimized builds check only that a cell of a value or rule table lies within
-the table's slice, not within its row. A cell past the slice reads as all
-ones: no rule in a rule table, and in a value table a class the next stage
-looks up. Reads of a value line, a rule table's class map among them, are
-unchecked.
+Optimized builds check only that a cell of a value table lies within the
+table's slice, and a cell of a rule table within its class map or its rows,
+not within its row. A cell past them reads as all ones: no rule in a rule
+table, and in a value table a class the next stage looks up. Reads of a value
+line are unchecked.
 
 The checks rely on the dimensions the control plane writes. A prepare step
 refuses a generation whose table has a slice of another length than its

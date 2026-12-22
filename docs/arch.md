@@ -73,8 +73,8 @@ a slice from a build context, a Go value that pairs a memory context of the
 item with that list. A slice's back link takes it off the list, so freeing it
 names only the memory context.
 
-This changes the plugin ABI from 76 to 77 and the shared-memory ready
-layout from `0x001c` to `0x001d`. Rebuild plugins and both planes, stop
+This changes the plugin ABI from 77 to 78 and the shared-memory ready
+layout from `0x001d` to `0x001e`. Rebuild plugins and both planes, stop
 old processes and recreate shared memory before restarting them together.
 
 **One RPC can publish several generations.** For example, `UpdateFIB` may

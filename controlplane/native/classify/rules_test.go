@@ -14,9 +14,9 @@ import (
 
 	"github.com/yanet-platform/yanet2/controlplane/native/classify"
 	"github.com/yanet-platform/yanet2/controlplane/native/classify/classifytest"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
-	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
@@ -45,7 +45,7 @@ func requireRuleTableMatchesReference(t require.TestingT, memory *testMemory, le
 
 	cells, classMap := ruleTableReference(left, right, members)
 	require.Equal(t, cells, classifytest.RuleTable(table), "the cells")
-	require.Equal(t, classMap, classifytest.Values(&table.ClassMap), "the stored row of every left value")
+	require.Equal(t, classMap, classifytest.ClassMap(table), "the stored row of every left value")
 	require.Equal(t, slices.Max(classMap)+1, table.ClassCount, "the stored rows")
 	return table
 }
@@ -74,21 +74,77 @@ func FuzzJoinRules(f *testing.F) {
 	f.Fuzz(rapid.MakeFuzz(ruleTableProperty))
 }
 
-// Test_JoinRules_SplitTableMatchesReference verifies that a rule table
-// whose stored rows split into extents, with rows crossing their bounds,
-// holds the first member rule of every cell.
-//
-// The rule table of the line of pointLine with itself stores a row of 301
-// cells for each of its 300 points and one for the points no rule covers,
-// 89 pages of 4 KiB. They split into extents of 64, 16, 8 and 1 pages, and
-// the rows of 1204 bytes divide no page, so a row crosses every bound.
-func Test_JoinRules_SplitTableMatchesReference(t *testing.T) {
-	line := pointLine(t)
-	memory := layOut(make([]byte, memorySize))
-	memory.SplitAt(4096)
+// splitTable is two lines of one ruleset whose rule table splits into
+// extents where slices split at pages of 4 KiB.
+type splitTable struct {
+	Name        string
+	Left, Right *classify.Line
+	// Extents is the count of the extents of the table.
+	Extents int
+}
 
-	table := requireRuleTableMatchesReference(t, memory, line.Stage(), line.Stage(), slices.Repeat([]bool{true}, pointLineRules))
-	require.Equal(t, 4, extentCount(&table.Rows), "the extents of the stored rows")
+// Members returns every rule of the lines as a member.
+func (m *splitTable) Members() []bool {
+	return slices.Repeat([]bool{true}, len(m.Left.Stage().RuleGroups()))
+}
+
+// splitTables returns a table whose stored rows split and one whose class
+// map does.
+//
+// The table of a line of 300 single points with itself holds a map of 301
+// classes and a row of 301 cells for each, 89 pages. They split into extents
+// of 64, 16, 8 and 1 pages, and the map and the rows of 1204 bytes each
+// divide no page, so a row crosses every bound.
+//
+// The other table holds a map of 2600 classes and two rows of 5 cells, 3
+// pages, split into extents of 2 and 1 pages. Neither holds the map alone,
+// whichever comes first. The runs of the classes of one row grow in length,
+// so no two stretches of the map are alike.
+func splitTables(t *testing.T) []splitTable {
+	t.Helper()
+	points := pointLine(t, 300)
+	const classes = 2600
+	var runs []classify.LineRange
+	for from, length := uint32(0), uint32(1); from+length <= classes; from, length = from+2*length, length+1 {
+		runs = append(runs, classify.LineRange{From: from, To: from + length - 1})
+	}
+	left, right := splitLines(t, classes, 5, runs, nil)
+	return []splitTable{
+		{Name: "stored rows across extents", Left: points, Right: points, Extents: 4},
+		{Name: "class map across extents", Left: left, Right: right, Extents: 2},
+	}
+}
+
+// Test_JoinRules_SplitTableMatchesReference verifies that a rule table
+// whose class map or stored rows cross the bounds of its extents holds the
+// first member rule of every cell.
+func Test_JoinRules_SplitTableMatchesReference(t *testing.T) {
+	for _, tc := range splitTables(t) {
+		t.Run(tc.Name, func(t *testing.T) {
+			memory := layOut(make([]byte, memorySize))
+			memory.SplitAt(4096)
+
+			table := requireRuleTableMatchesReference(t, memory, tc.Left.Stage(), tc.Right.Stage(), tc.Members())
+			require.Equal(t, tc.Extents, extentCount(&table.Cells), "the extents of the table")
+		})
+	}
+}
+
+// Test_JoinRules_PastOneBlockWithoutSlicesIsInvalidInput verifies that a
+// rule table past one block is refused as invalid configuration input where
+// the dataplane maps no slices, and leaves the table zeroed.
+func Test_JoinRules_PastOneBlockWithoutSlicesIsInvalidInput(t *testing.T) {
+	// The rows of 4096 by 4096 cells fill one block of 64 MiB, and the class
+	// map takes the table past it.
+	line := pointLine(t, 4095)
+	memory := layOut(make([]byte, memorySize))
+	table := alloc[layout.RuleTable](memory)
+	free := shmalloc.FreeSize(&memory.Allocator)
+
+	err := line.Stage().JoinRules(line.Stage(), slices.Repeat([]bool{true}, 4095), table, &memory.Entity, "rules")
+	require.ErrorIs(t, err, cpconfig.ErrInvalidInput)
+	requireZeroed(t, table, "the table")
+	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
 }
 
 // Test_JoinRules_RefusesOtherRuleCounts verifies that stages or members
@@ -127,17 +183,16 @@ func Test_JoinRules_ExhaustedLeavesTableZeroed(t *testing.T) {
 	left, right := splitLines(t, 3, 5, nil, nil)
 	members := slices.Repeat([]bool{true}, 1+3+5)
 	context := unsafe.Sizeof(layout.MemoryContext{})
-	// The stored row takes a block and an extent table of one extent.
-	rows := []uintptr{5 * 4, unsafe.Sizeof(shm.VMapExtent{})}
+	// The class map and the stored row take one block.
+	cells := uintptr(3+5) * 4
 	cases := []struct {
 		name string
 		// kept are the requests the allocator's free blocks serve.
 		kept []uintptr
 	}{
 		{name: "no room for the memory context"},
-		{name: "no room for the stored rows", kept: []uintptr{context}},
-		{name: "no room for the class map's memory context", kept: append([]uintptr{context}, rows...)},
-		{name: "no room for the class map", kept: append(append([]uintptr{context}, rows...), context)},
+		{name: "no room for the cells", kept: []uintptr{context}},
+		{name: "no room for the extent table", kept: []uintptr{context, cells}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -156,28 +211,30 @@ func Test_JoinRules_ExhaustedLeavesTableZeroed(t *testing.T) {
 }
 
 // Test_FreeRuleTable_ReturnsEveryByte verifies that freeing a rule table
-// whose stored rows split into extents zeroes it and gives the allocator
-// back every byte the join took.
+// whose class map or stored rows split into extents zeroes it and gives the
+// allocator back every byte the join took.
 func Test_FreeRuleTable_ReturnsEveryByte(t *testing.T) {
-	line := pointLine(t)
-	memory := layOut(make([]byte, memorySize))
-	memory.SplitAt(4096)
-	table := alloc[layout.RuleTable](memory)
-	free := shmalloc.FreeSize(&memory.Allocator)
-	live := memory.Entity.MemoryContext.BallocSize - memory.Entity.MemoryContext.BfreeSize
-	require.NoError(t, line.Stage().JoinRules(line.Stage(), slices.Repeat([]bool{true}, pointLineRules), table, &memory.Entity, "rules"))
-	require.Greater(t, extentCount(&table.Rows), 1, "the extents of the stored rows")
+	for _, tc := range splitTables(t) {
+		t.Run(tc.Name, func(t *testing.T) {
+			memory := layOut(make([]byte, memorySize))
+			memory.SplitAt(4096)
+			table := alloc[layout.RuleTable](memory)
+			free := shmalloc.FreeSize(&memory.Allocator)
+			live := memory.Entity.MemoryContext.BallocSize - memory.Entity.MemoryContext.BfreeSize
+			require.NoError(t, tc.Left.Stage().JoinRules(tc.Right.Stage(), tc.Members(), table, &memory.Entity, "rules"))
+			require.Equal(t, tc.Extents, extentCount(&table.Cells), "the extents of the table")
 
-	classify.FreeRuleTable(table)
-	requireZeroed(t, table, "the table")
-	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
-	require.Equal(t, live, memory.Entity.MemoryContext.BallocSize-memory.Entity.MemoryContext.BfreeSize, "the live bytes of the entity's context")
-	require.True(t, memory.Entity.MemoryContext.FirstChild.IsNil(), "the table's memory context is unlinked")
+			classify.FreeRuleTable(table)
+			requireZeroed(t, table, "the table")
+			require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
+			require.Equal(t, live, memory.Entity.MemoryContext.BallocSize-memory.Entity.MemoryContext.BfreeSize, "the live bytes of the entity's context")
+			require.True(t, memory.Entity.MemoryContext.FirstChild.IsNil(), "the table's memory context is unlinked")
+		})
+	}
 }
 
 // Test_JoinRules_TitlesTableWithEntryName verifies that a rule table
-// titles its memory context with the plain entry name and its class map
-// with the classes leaf under it.
+// titles its memory context with the plain entry name.
 func Test_JoinRules_TitlesTableWithEntryName(t *testing.T) {
 	left, right := splitLines(t, 2, 2, nil, nil)
 	memory := layOut(make([]byte, memorySize))
@@ -185,7 +242,6 @@ func Test_JoinRules_TitlesTableWithEntryName(t *testing.T) {
 	require.NoError(t, left.Stage().JoinRules(right.Stage(), slices.Repeat([]bool{true}, 1+2+2), table, &memory.Entity, "ip4:udp_root_joint"))
 
 	require.Equal(t, []string{"ip4:udp_root_joint"}, rootChildren(memory))
-	require.Equal(t, "classes", shm.String(table.ClassMap.MemoryContext.Get().Name[:]))
 }
 
 // commitLineRuleTable joins two lines into a rule table in a memory of size

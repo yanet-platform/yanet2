@@ -11,11 +11,11 @@
  * read afterwards, so the duplicate left classes - the distinctions
  * shadowed by earlier rules - cost nothing but a map slot.
  *
- * The rows lie one after another in one virtual slice of the entity that
+ * The map and the rows after it lie in one virtual slice of the entity that
  * owns the table, none holding a pointer. The mount of the entity gives the
- * slice its address, the base of the rows, and a lookup reads the compact
- * class of its left class, then the cell at compact * h_dim + h_idx from the
- * base.
+ * slice its address, the base of the map, and the first row starts where the
+ * map ends. A lookup reads the compact class of its left class from the map,
+ * then the cell of its right class in the row of that compact class.
  */
 
 #include <stdint.h>
@@ -29,19 +29,21 @@ struct rule_table {
 	// The original left class space the map is indexed by.
 	uint32_t v_dim;
 	uint32_t h_dim;
-	// The original left class of the packet resolved to its compact
-	// class - the interned row it shares with every class of an equal
-	// first-match row.
-	struct vline class_map;
-	// The class_count * h_dim cells of the compact class rows, row after
-	// row, each spanning the whole right class space.
-	struct shm_vmap_desc rows;
+	// The compact classes, a stored row for each.
 	uint32_t class_count;
+	// The class map, then the rows.
+	//
+	// The map has a cell for each original left class of the packet, its
+	// compact class - the interned row it shares with every class of an
+	// equal first-match row. The cells after the map are the rules of the
+	// compact class rows, row after row, each spanning the whole right
+	// class space.
+	struct shm_vmap_desc cells;
 };
 
 /*
- * The class map of a rule table and its rows at the address their slice is
- * mounted at.
+ * The class map of a rule table and its rows, both in the slice the table's
+ * owner has mounted.
  *
  * A zeroed table has no classes and no base, which a reader must not
  * read.

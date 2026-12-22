@@ -42,7 +42,7 @@ func (m *Stage) Join(right *Stage, table *layout.ValueTable, entity *layout.CpEn
 		FreeJoin(table)
 		return nil, err
 	}
-	commitSliceRows(cellSlice(&table.Values), rows)
+	commitSliceRows(newCellCursor(cellSlice(&table.Values)), rows)
 	return joiner.Stage(ruleGroups), nil
 }
 

@@ -179,7 +179,7 @@ func Test_DecodeJoint_RefusesMembersOfOtherRuleCount(t *testing.T) {
 func Test_DecodeJoint_RefusesTheJointOfAnotherStage(t *testing.T) {
 	devices, err := classify.CompileDevice(randomDeviceRules(1, 2))
 	require.NoError(t, err)
-	lines := pointLine(t)
+	lines := pointLine(t, 300)
 	memory := layOut(make([]byte, memorySize))
 	memory.SplitAt(4096)
 	holder := alloc[decodedPair](memory)
