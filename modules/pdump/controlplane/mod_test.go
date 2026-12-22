@@ -147,6 +147,21 @@ func (m *moduleDataplane) publishCapture(t *testing.T, owner *agent.Agent, name,
 	require.NoError(t, cpconfig.UpdateModules(m.Instance(), []*layout.CpModule{module}, m.delivery()))
 }
 
+// publishRingConsumer publishes a forward configuration that links the ring.
+//
+// The configuration is always named "consumer", so a second call replaces
+// the first. While it is published, a delete of the ring is refused.
+func (m *moduleDataplane) publishRingConsumer(t *testing.T, owner *agent.Agent, ring string) {
+	t.Helper()
+	consumer, err := forwardshm.NewConfig(
+		owner, "consumer", []forwardshm.ForwardRule{{VlanRanges: filter.VlanRanges{{To: 4095}}, Target: "consumer", Counter: "consumer"}},
+	)
+	require.NoError(t, err)
+	_, err = cpconfig.LinkObject(consumer, ringshm.ObjectType, ring)
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateModules(m.Instance(), []*layout.CpModule{consumer}, m.delivery()))
+}
+
 // reservations returns the memory limits of the pdump agents that still
 // hold memory, the latest first.
 func (m *moduleDataplane) reservations() []uint64 {
@@ -313,14 +328,7 @@ func Test_PdumpModule_StartupRetainsForeignConsumerRing(t *testing.T) {
 	old := dataplane.attach(t, "pdump", moduleArena)
 	dataplane.publishRing(t, old, "shared")
 	dataplane.publishCapture(t, old, "old-capture", "shared")
-	forwardAgent := dataplane.attach(t, "forward", 4*datasize.MB)
-	foreign, err := forwardshm.NewConfig(
-		forwardAgent, "consumer", []forwardshm.ForwardRule{{VlanRanges: filter.VlanRanges{{To: 4095}}, Target: "consumer", Counter: "consumer"}},
-	)
-	require.NoError(t, err)
-	_, err = cpconfig.LinkObject(foreign, ringshm.ObjectType, "shared")
-	require.NoError(t, err)
-	require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{foreign}, dataplane.delivery()))
+	dataplane.publishRingConsumer(t, dataplane.attach(t, "forward", 4*datasize.MB), "shared")
 	logCore, logs := observer.New(zap.WarnLevel)
 
 	for idx := range 2 {
@@ -341,6 +349,40 @@ func Test_PdumpModule_StartupRetainsForeignConsumerRing(t *testing.T) {
 
 	dataplane.start(t, zap.NewNop())
 	require.False(t, dataplane.published(t, "shared"))
+	require.Equal(t, []uint64{uint64(moduleArena)}, dataplane.reservations())
+}
+
+// Test_PdumpModule_CreateRingReplacesRetainedRing verifies that a plain
+// create replaces the ring a startup retained for a published consumer,
+// and that the predecessor's arena returns once that ring was its last
+// published entity.
+//
+// The create succeeds where a delete of the name is refused for the
+// consumer's link.
+func Test_PdumpModule_CreateRingReplacesRetainedRing(t *testing.T) {
+	dataplane := newModuleDataplane(t)
+	old := dataplane.attach(t, "pdump", moduleArena)
+	dataplane.publishRing(t, old, "shared")
+	dataplane.publishCapture(t, old, "old-capture", "shared")
+	dataplane.publishRingConsumer(t, dataplane.attach(t, "forward", 4*datasize.MB), "shared")
+	base, _ := dataplane.start(t, zap.NewNop())
+	require.True(t, dataplane.published(t, "shared"))
+	require.Len(t, dataplane.reservations(), 2)
+	require.ErrorIs(t, cpconfig.DeleteObject(
+		dataplane.Instance(), ringshm.ObjectType, "shared", dataplane.delivery(),
+	), cpconfig.ErrObjectLinked)
+
+	rings, _ := base.serve(t)
+	_, err := rings.CreateRing(t.Context(), &ringpb.CreateRingRequest{
+		Name: "shared", Capacity: uint64(pdumpshm.MinRingCapacity),
+	})
+	require.NoError(t, err)
+	require.True(t, dataplane.published(t, "shared"))
+
+	response, err := rings.ListRings(t.Context(), &ringpb.ListRingsRequest{})
+	require.NoError(t, err)
+	require.Len(t, response.GetRings(), 1)
+	require.Equal(t, "shared", response.GetRings()[0].GetName())
 	require.Equal(t, []uint64{uint64(moduleArena)}, dataplane.reservations())
 }
 
