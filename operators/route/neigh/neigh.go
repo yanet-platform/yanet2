@@ -19,10 +19,10 @@ import (
 
 // NexthopCache is a cache of nexthops that is populated via neighbour
 // discovery.
-type NexthopCache = rcucache.Cache[netip.Addr, NeighbourEntry]
+type NexthopCache = rcucache.Cache[Key, NeighbourEntry]
 
 // NexthopCacheView is a read-only view of the nexthop cache.
-type NexthopCacheView = rcucache.CacheView[netip.Addr, NeighbourEntry]
+type NexthopCacheView = rcucache.CacheView[Key, NeighbourEntry]
 
 // FilterByDevices returns a view exposing only the entries whose hardware
 // route egresses through one of the named devices.
@@ -381,6 +381,7 @@ func (m *NeighMonitor) updateNeighbours() error {
 	}
 
 	linkIndexToName := map[int]string{}
+	bindings := map[int]string{}
 
 	// Create a map of link indexes to hardware addresses for quick lookup.
 	linkIndexToHardwareAddr := map[int]net.HardwareAddr{}
@@ -391,12 +392,17 @@ func (m *NeighMonitor) updateNeighbours() error {
 
 		linkIndexToHardwareAddr[attrs.Index] = attrs.HardwareAddr
 		linkIndexToName[attrs.Index] = attrs.Name
+		device, ok := m.linkMap[attrs.Name]
+		if !ok {
+			device = attrs.Name
+		}
+		bindings[attrs.Index] = device
 	}
 
 	view := m.source.Cache.View()
 
 	// Create the new cache map with resolved hardware addresses.
-	nexthopCache := map[netip.Addr]NeighbourEntry{}
+	nexthopCache := map[Key]NeighbourEntry{}
 	for _, neigh := range neighs {
 		nexthopAddr, ok := netip.AddrFromSlice(neigh.IP)
 		if !ok {
@@ -441,14 +447,16 @@ func (m *NeighMonitor) updateNeighbours() error {
 			continue
 		}
 
-		device, ok := m.linkMap[linkIndexToName[neigh.LinkIndex]]
-		if !ok {
-			device = linkIndexToName[neigh.LinkIndex]
+		device := bindings[neigh.LinkIndex]
+		key, err := NewKey(nexthopAddr, device)
+		if err != nil {
+			return err
 		}
 
 		// Create the entry with resolved hardware addresses.
 		entry := NeighbourEntry{
-			NextHop: nexthopAddr,
+			NextHop: key.Address,
+			Ifindex: neigh.LinkIndex,
 			HardwareRoute: HardwareRoute{
 				SourceMAC:      [6]byte(hardwareAddr),
 				DestinationMAC: [6]byte(neigh.HardwareAddr),
@@ -458,7 +466,7 @@ func (m *NeighMonitor) updateNeighbours() error {
 			State:     NeighbourState(neigh.State),
 		}
 
-		if e, ok := view.Lookup(nexthopAddr); ok {
+		if e, ok := view.Lookup(key); ok {
 			if e.HardwareRoute == entry.HardwareRoute && e.State == entry.State {
 				entry.UpdatedAt = e.UpdatedAt
 			}
@@ -472,11 +480,11 @@ func (m *NeighMonitor) updateNeighbours() error {
 			zap.Stringer("state", entry.State),
 		)
 
-		nexthopCache[nexthopAddr] = entry
+		nexthopCache[key] = entry
 	}
 
 	// Swap the source table and trigger a re-merge of the merged cache.
-	if err := m.neighTable.SwapSource(m.source.Name, nexthopCache); err != nil {
+	if err := m.neighTable.SwapSource(context.Background(), m.source.Name, nexthopCache, bindings); err != nil {
 		return fmt.Errorf("failed to swap source: %w", err)
 	}
 

@@ -10,6 +10,20 @@ observations, the RIB content, and (optionally) the BIRD FeedRIB transport sessi
 - Scope logic: `operator.go` (tracker construction and the FIB/neighbour
   wiring), `rib_readiness.go` (the RIB/BIRD helper).
 
+## Scoped next hops
+
+Neighbour identity is canonical bare IP plus exact logical device. Each RIB uses
+its configured `discovery_sources` publisher, defaulting to the enabled local
+monitor. BIRD and that publisher must share a network namespace.
+
+During ordinary FIB builds, a nonzero BIRD ifindex resolves through that source's
+current link bindings. Static MAC overrides do not erase those bindings. Missing
+explicit scope and globally ambiguous unscoped addresses remain unresolved before
+gateway filtering. Unscoped static routes require unique next hops. Neighbour or
+binding refreshes can resolve retained routes without reconnecting BIRD.
+
+These rules do not change last-valid FIB, session, TTL or readiness policy.
+
 ## Scopes
 
 | Scope                    | Meaning                                              |
