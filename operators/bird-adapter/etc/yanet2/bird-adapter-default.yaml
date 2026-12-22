@@ -51,8 +51,7 @@ bird:
   sockets:
     - /var/run/bird/yanet-master4.sock
     - /var/run/bird/yanet-master6.sock
-  # The import sends and commits the routes it has collected once there are
-  # dump_threshold of them, or dump_timeout after the first one if fewer
-  # arrive.
+  # The import sends and commits a batch when it fills or the timeout
+  # from its first route expires.
   dump_threshold: 10000
   dump_timeout: 1s

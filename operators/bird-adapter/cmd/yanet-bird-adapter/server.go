@@ -94,9 +94,8 @@ type BIRDConfig struct {
 	// DumpThreshold is how many routes the import collects before it sends
 	// them and commits them, zero for the import default.
 	DumpThreshold int `yaml:"dump_threshold"`
-	// DumpTimeout is how long the import waits after the first collected
-	// route before it sends and commits fewer routes, zero for the import
-	// default.
+	// DumpTimeout limits the wait from the first route in a batch.
+	// Zero uses the import default.
 	DumpTimeout time.Duration `yaml:"dump_timeout"`
 }
 
