@@ -17,7 +17,7 @@ use ync::{
 };
 
 use crate::{
-    fib::render::print_fib,
+    fib::render::{print_fib, print_hosts},
     routepb::{
         DeleteConfigRequest, ListConfigsRequest, ShowFibRequest, UpdateFibRequest,
         route_service_client::RouteServiceClient, route_service_server::SERVICE_NAME,
@@ -31,12 +31,15 @@ pub mod routepb {
 
 /// The FIB rules file; the command line supplies the module name.
 ///
-/// Entries use the wire's range representation. Unknown mapping keys are
-/// ignored, and the server validates the resulting entries.
+/// Entries use the wire's range representation, hosts the wire's address.
+/// Unknown mapping keys are ignored, and the server validates the resulting
+/// entries and hosts.
 #[derive(Debug, serde::Deserialize)]
 struct FibConfig {
     #[serde(default)]
     entries: Vec<routepb::FibEntry>,
+    #[serde(default)]
+    hosts: Vec<routepb::FibHost>,
 }
 
 /// Manages route module configs.
@@ -79,9 +82,9 @@ pub struct FibCmd {
 pub enum FibAction {
     /// List route module config names known to the route module shim.
     List,
-    /// Dump FIB entries.
+    /// Show forwarding ranges or directly connected hosts.
     Show(FibShowCmd),
-    /// Replace the FIB atomically with entries from a YAML file.
+    /// Replace the FIB from YAML. Omitted entries or hosts are cleared.
     Update(FibUpdateCmd),
     /// Delete a config.
     Delete(FibDeleteCmd),
@@ -118,6 +121,9 @@ pub struct FibShowCmd {
     /// Show each range as the CIDR prefixes that cover it.
     #[arg(long)]
     pub cidr: bool,
+    /// Show the directly connected hosts instead of the entries.
+    #[arg(long, conflicts_with = "cidr")]
+    pub hosts: bool,
 }
 
 fn client(channel: LayeredChannel) -> RouteServiceClient<LayeredChannel> {
@@ -142,8 +148,7 @@ fn config_candidates() -> Vec<CompletionCandidate> {
 async fn run(cmd: Cmd) -> Result<(), Error> {
     let action = cmd.mode.action();
 
-    // Prefixes are only a human rendering of the ranges: the JSON of show
-    // always carries the wire ranges.
+    // Only the human view decomposes address ranges into prefixes.
     if let ModeCmd::Fib(FibCmd { action: FibAction::Show(show) }) = &cmd.mode
         && show.cidr
         && cmd.globals.format == CommonFormat::Json
@@ -151,7 +156,7 @@ async fn run(cmd: Cmd) -> Result<(), Error> {
         Cmd::command()
             .error(
                 ErrorKind::ArgumentConflict,
-                "--cidr cannot be used with '--format json', which always lists the ranges",
+                "--cidr cannot be used with '--format json'",
             )
             .exit();
     }
@@ -173,10 +178,11 @@ type RouteService = Service<RouteServiceClient<LayeredChannel>>;
 async fn update_fib(service: &mut RouteService, cmd: FibUpdateCmd) -> Result<(), Error> {
     let config: FibConfig = yaml::load(&cmd.file).map_err(|err| service.invalid("update", err.to_string()))?;
     let entry_count = config.entries.len();
+    let host_count = config.hosts.len();
     let request = UpdateFibRequest {
         module_name: cmd.config_name.clone(),
         entries: config.entries,
-        hosts: Vec::new(),
+        hosts: config.hosts,
     };
     service
         .unary("update", request, async |client, request| {
@@ -186,7 +192,10 @@ async fn update_fib(service: &mut RouteService, cmd: FibUpdateCmd) -> Result<(),
 
     output::success(
         "update",
-        format_args!("Updated config '{}' ({} entries).", cmd.config_name, entry_count),
+        format_args!(
+            "Updated config '{}' ({} entries, {} hosts).",
+            cmd.config_name, entry_count, host_count
+        ),
     );
     Ok(())
 }
@@ -242,8 +251,23 @@ async fn show_fib(service: &mut RouteService, cmd: FibShowCmd) -> Result<(), Err
             async |client, request| client.show_fib(request).await,
         )
         .await?;
-    let entries = response.entries;
+    if cmd.hosts {
+        let hosts = response.hosts;
+        output::paged(
+            || &hosts,
+            || {
+                if hosts.is_empty() {
+                    output::empty(format_args!("No hosts found for '{}'.", cmd.config_name));
+                    return;
+                }
 
+                print_hosts(&hosts);
+            },
+        );
+        return Ok(());
+    }
+
+    let entries = response.entries;
     output::paged(
         || &entries,
         || {

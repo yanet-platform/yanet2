@@ -1,7 +1,7 @@
 import { useCallback } from 'react';
 import { API, inventoryConfigNames, loadKnownConfigs, unionConfigNames } from '@yanet/core/api';
 import { normalizeMAC, warnConfigsUnknown } from '@yanet/core/utils';
-import type { FIBEntry, FIBNexthop } from '@yanet/core/api/routes';
+import type { FIBEntry, FIBHost, FIBNexthop } from '@yanet/core/api/routes';
 import { ipRangeSpan, normalizeIPRange } from '@yanet/core/utils/netip';
 import type { IPRangeWire } from '@yanet/core/utils/netip';
 import type { FIBRowItem } from './types';
@@ -103,9 +103,20 @@ export const rowsToFIBEntries = (rows: FIBRowItem[]): FIBEntry[] => {
 
 export type UseFIBDraftResult = UseDraftResult<FIBRowItem>;
 
+/**
+ * Keep hosts with the snapshot they came from. Different gateways can
+ * use the same config name.
+ *
+ * Saving replaces the entire FIB. The saved rows become the new server
+ * snapshot even if the subsequent refresh fails.
+ */
+const hostsBySnapshot = new WeakMap<FIBRowItem[], FIBHost[]>();
+
 const loadConfig = async (name: string): Promise<{ name: string; rows: FIBRowItem[] }> => {
     const fibResp = await API.route.showFIB({ name });
-    return { name, rows: flattenFIBEntries(fibResp.entries ?? []) };
+    const rows = flattenFIBEntries(fibResp.entries ?? []);
+    hostsBySnapshot.set(rows, fibResp.hosts ?? []);
+    return { name, rows };
 };
 
 /**
@@ -127,9 +138,11 @@ export const useFIBDraft = (): UseFIBDraftResult => {
         return loadKnownConfigs(configNames, loadConfig, { onDropped: warnConfigsUnknown('route-configs-unknown', 'route') });
     }, []);
 
-    const commit = useCallback(async (configName: string, draftRows: FIBRowItem[]): Promise<void> => {
+    const commit = useCallback(async (configName: string, draftRows: FIBRowItem[], serverRows: FIBRowItem[]): Promise<void> => {
         const entries = rowsToFIBEntries(draftRows);
-        await API.route.updateFIB({ module_name: configName, entries });
+        const hosts = hostsBySnapshot.get(serverRows) ?? [];
+        await API.route.updateFIB({ module_name: configName, entries, hosts });
+        hostsBySnapshot.set(draftRows, hosts);
     }, []);
 
     const draft = useDraft<FIBRowItem>({

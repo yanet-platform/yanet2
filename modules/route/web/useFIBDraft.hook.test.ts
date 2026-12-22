@@ -62,4 +62,71 @@ describe('useFIBDraft commitConfig', () => {
         expect(result.current.isDirty('route1')).toBe(true);
         expect(result.current.draftRows('route1')[0].device).toBe('eth9');
     });
+
+    it('keeps the host and both surrounding ranges when saving a draft', async () => {
+        const { nexthops } = fibResp('eth0').entries[0];
+        const entries = [
+            { range: { start: '10.0.0.0', end: '10.0.0.6' }, nexthops },
+            { range: { start: '10.0.0.8', end: '10.0.0.255' }, nexthops },
+        ];
+        const hosts = [{
+            address: '10.0.0.7',
+            nexthop: { dst_mac: 'aa:bb:cc:dd:ee:01', src_mac: '11:22:33:44:55:66', device: 'eth0' },
+        }];
+        showFIB.mockResolvedValue({ entries, hosts });
+        const { result } = renderHook(() => useFIBDraft());
+
+        await waitFor(() => expect(result.current.loading).toBe(false));
+        await act(async () => {
+            await result.current.commitConfig('route0');
+        });
+
+        expect(updateFIB).toHaveBeenCalledWith({
+            module_name: 'route0',
+            entries: expect.arrayContaining(entries),
+            hosts,
+        });
+        expect(updateFIB.mock.calls[0][0].entries).toHaveLength(2);
+    });
+
+    it('keeps hosts on the next save if refreshing the edited rows failed', async () => {
+        const hosts = [{ address: '10.0.1.7' }];
+        listConfigs.mockResolvedValue({ configs: ['route0'] });
+        showFIB.mockResolvedValueOnce({ ...fibResp('eth0'), hosts });
+        const { result } = renderHook(() => useFIBDraft());
+        await waitFor(() => expect(result.current.loading).toBe(false));
+        act(() => result.current.dispatchDraft({
+            type: 'UPDATE_ROW',
+            configName: 'route0',
+            id: result.current.draftRows('route0')[0].id,
+            patch: { device: 'eth9' },
+        }));
+        showFIB.mockRejectedValueOnce(new Error('refresh failed'));
+        await act(async () => {
+            await result.current.commitConfig('route0');
+        });
+        await act(async () => {
+            await result.current.commitConfig('route0');
+        });
+
+        expect(updateFIB).toHaveBeenNthCalledWith(2, expect.objectContaining({ hosts }));
+    });
+
+    it('does not copy hosts to a new config with the same name on another gateway', async () => {
+        listConfigs.mockResolvedValue({ configs: ['route0'] });
+        showFIB.mockResolvedValue({ ...fibResp('eth0'), hosts: [{ address: '10.0.1.7' }] });
+        const first = renderHook(() => useFIBDraft());
+        await waitFor(() => expect(first.result.current.loading).toBe(false));
+        first.unmount();
+
+        listConfigs.mockResolvedValue({ configs: [] });
+        const { result } = renderHook(() => useFIBDraft());
+        await waitFor(() => expect(result.current.loading).toBe(false));
+        act(() => result.current.dispatchDraft({ type: 'ADD_CONFIG', configName: 'route0' }));
+        await act(async () => {
+            await result.current.commitConfig('route0');
+        });
+
+        expect(updateFIB).toHaveBeenCalledWith({ module_name: 'route0', entries: [], hosts: [] });
+    });
 });

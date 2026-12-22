@@ -90,8 +90,15 @@ export interface FIBEntry {
     nexthops?: FIBNexthop[];
 }
 
+/** A directly connected host, looked up before every entry. */
+export interface FIBHost {
+    address?: string;
+    nexthop?: FIBNexthop;
+}
+
 export interface ShowFIBResponse {
     entries?: FIBEntry[];
+    hosts?: FIBHost[];
 }
 
 export interface FIBNexthop {
@@ -152,6 +159,7 @@ export const routeOperator = {
 export interface UpdateFIBRequest {
     module_name?: string;
     entries?: FIBEntry[];
+    hosts?: FIBHost[];
 }
 
 export interface UpdateFIBResponse {}

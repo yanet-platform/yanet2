@@ -1,11 +1,9 @@
 //! Support code for `fib show`.
 //!
-//! The human view renders the wire entries in wire order, by range or,
-//! under `--cidr`, by the prefixes covering each range. JSON serializes the
-//! wire entries directly and never decomposes a range. The server validates
-//! every range before the response carries it, so the range view prints
-//! the endpoints as they arrive. A range the CIDR view cannot decompose
-//! still prints, as a single `invalid` prefix.
+//! The default view lists forwarding ranges. Use `--hosts` to list directly
+//! connected hosts separately. JSON preserves the selected list as received.
+//! The human view can split ranges into prefixes with `--cidr`. A range it
+//! cannot decompose still prints as a single `invalid` prefix.
 
 pub mod render;
 
@@ -30,7 +28,7 @@ pub(crate) fn range_endpoints(range: Option<&IpRange>) -> (String, String) {
     (format_endpoint(start), format_endpoint(end))
 }
 
-/// Renders one range endpoint, or [`INVALID`] if it is absent.
+/// Renders a host address or range endpoint, or [`INVALID`] if absent.
 fn format_endpoint(addr: Option<&IpAddress>) -> String {
     addr.map(IpAddress::to_string).unwrap_or_else(|| INVALID.to_owned())
 }

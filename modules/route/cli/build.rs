@@ -4,6 +4,7 @@ use core::error::Error;
 const SERDE_MESSAGES: &[&str] = &[
     ".modules.route.controlplane.routepb.v1.FIBEntry",
     ".modules.route.controlplane.routepb.v1.FIBNexthop",
+    ".modules.route.controlplane.routepb.v1.FIBHost",
 ];
 
 fn main() -> Result<(), Box<dyn Error>> {
