@@ -1,6 +1,6 @@
-import type { Rule, ActionKind } from '@yanet/core/api/acl';
+import { type Rule, type ActionKind, RuleKind, type Fragment } from '@yanet/core/api/acl';
 
-export type { Rule, ActionKind };
+export type { Rule, ActionKind, RuleKind, Fragment };
 
 /** Display item produced by rulesToNgItems — one per rule in the draft. */
 export interface RuleItem {
@@ -18,24 +18,28 @@ export interface RuleItem {
 
 /** Mutable draft state for the rule drawer form. */
 export interface RuleDraft {
+    /** The declared kind of the edited rule, carried through the edit. */
+    kind: RuleKind | undefined;
+    /** The fragment condition of the edited rule, carried through the edit. */
+    fragment: Fragment | undefined;
     sourceCidrs: string[];
     dstCidrs: string[];
     srcPortRaw: string;
     dstPortRaw: string;
     protoRaw: string;
-    vlanRaw: string;
     deviceNames: string[];
     counter: string;
     actions: ActionKind[];
 }
 
 export const emptyDraft = (): RuleDraft => ({
+    kind: RuleKind.RULE_KIND_L4,
+    fragment: undefined,
     sourceCidrs: ['0.0.0.0/0', '::/0'],
     dstCidrs: ['0.0.0.0/0', '::/0'],
-    srcPortRaw: '',
-    dstPortRaw: '',
+    srcPortRaw: '0-65535',
+    dstPortRaw: '0-65535',
     protoRaw: '0-65535',
-    vlanRaw: '',
     deviceNames: [],
     counter: '',
     actions: [],

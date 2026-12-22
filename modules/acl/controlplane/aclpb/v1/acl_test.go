@@ -79,7 +79,7 @@ func Test_UpdateConfigRequest_Validate(t *testing.T) {
 			request: &aclpb.UpdateConfigRequest{
 				Name: "acl0",
 				Rules: []*aclpb.Rule{{
-					Sources4:      []*commonpb.IPv4Network{{}},
+					Kind: aclpb.RuleKind_RULE_KIND_L3, Sources4: []*commonpb.IPv4Network{{}},
 					Destinations4: []*commonpb.IPv4Network{{}},
 				}},
 				FwtableNameV4: "map\x00name",
@@ -91,7 +91,7 @@ func Test_UpdateConfigRequest_Validate(t *testing.T) {
 			request: &aclpb.UpdateConfigRequest{
 				Name: "acl0",
 				Rules: []*aclpb.Rule{{
-					Sources4:      []*commonpb.IPv4Network{{}},
+					Kind: aclpb.RuleKind_RULE_KIND_L3, Sources4: []*commonpb.IPv4Network{{}},
 					Destinations4: []*commonpb.IPv4Network{{}},
 				}},
 				FwtableNameV4: strings.Repeat("a", fwstatemappb.MaxMapNameLen),
@@ -103,7 +103,7 @@ func Test_UpdateConfigRequest_Validate(t *testing.T) {
 			request: &aclpb.UpdateConfigRequest{
 				Name: "acl0",
 				Rules: []*aclpb.Rule{{
-					Sources4:      []*commonpb.IPv4Network{{}},
+					Kind: aclpb.RuleKind_RULE_KIND_L3, Sources4: []*commonpb.IPv4Network{{}},
 					Destinations4: []*commonpb.IPv4Network{{}},
 				}},
 				FwtableNameV6: "map\x00name",
@@ -115,7 +115,7 @@ func Test_UpdateConfigRequest_Validate(t *testing.T) {
 			request: &aclpb.UpdateConfigRequest{
 				Name: "acl0",
 				Rules: []*aclpb.Rule{{
-					Sources4:      []*commonpb.IPv4Network{{}},
+					Kind: aclpb.RuleKind_RULE_KIND_L3, Sources4: []*commonpb.IPv4Network{{}},
 					Destinations4: []*commonpb.IPv4Network{{}},
 				}},
 				FwtableNameV6: strings.Repeat("a", fwstatemappb.MaxMapNameLen),
@@ -127,7 +127,7 @@ func Test_UpdateConfigRequest_Validate(t *testing.T) {
 			request: &aclpb.UpdateConfigRequest{
 				Name: "acl0",
 				Rules: []*aclpb.Rule{
-					{},
+					{Kind: aclpb.RuleKind_RULE_KIND_L2},
 					{
 						Devices: []*filterpb.Device{
 							{Name: "eth0"},
@@ -143,7 +143,7 @@ func Test_UpdateConfigRequest_Validate(t *testing.T) {
 			request: &aclpb.UpdateConfigRequest{
 				Name: "acl0",
 				Rules: []*aclpb.Rule{
-					{},
+					{Kind: aclpb.RuleKind_RULE_KIND_L2},
 					{Counter: "allow\x00suffix"},
 				},
 			},
@@ -154,7 +154,7 @@ func Test_UpdateConfigRequest_Validate(t *testing.T) {
 			request: &aclpb.UpdateConfigRequest{
 				Name: "acl0",
 				Rules: []*aclpb.Rule{
-					{},
+					{Kind: aclpb.RuleKind_RULE_KIND_L2},
 					{Counter: strings.Repeat("c", commonpb.MaxCounterNameLen)},
 				},
 			},
@@ -165,7 +165,7 @@ func Test_UpdateConfigRequest_Validate(t *testing.T) {
 			request: &aclpb.UpdateConfigRequest{
 				Name: "acl0",
 				Rules: []*aclpb.Rule{
-					{},
+					{Kind: aclpb.RuleKind_RULE_KIND_L2},
 					{Actions: excessActions},
 				},
 			},
@@ -182,20 +182,19 @@ func Test_UpdateConfigRequest_Validate(t *testing.T) {
 			message: "rules[0]: actions[0]: kind unknown value 3",
 		},
 		{
-			name: "rule without networks accepted",
+			name: "L2 rule without networks accepted",
 			request: &aclpb.UpdateConfigRequest{
 				Name:  "acl0",
-				Rules: []*aclpb.Rule{{}},
+				Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2}},
 			},
 		},
 		{
-			name: "vlan ranges from old clients are ignored",
+			name: "L3 accepts a complete IPv4 pair",
 			request: &aclpb.UpdateConfigRequest{
 				Name: "acl0",
 				Rules: []*aclpb.Rule{{
-					Sources4:      []*commonpb.IPv4Network{{}},
+					Kind: aclpb.RuleKind_RULE_KIND_L3, Sources4: []*commonpb.IPv4Network{{}},
 					Destinations4: []*commonpb.IPv4Network{{}},
-					VlanRanges:    []*filterpb.VlanRange{{From: 0, To: 4095}},
 				}},
 			},
 		},
@@ -204,7 +203,7 @@ func Test_UpdateConfigRequest_Validate(t *testing.T) {
 			request: &aclpb.UpdateConfigRequest{
 				Name: "acl0",
 				Rules: []*aclpb.Rule{{
-					Sources4:      []*commonpb.IPv4Network{{}},
+					Kind: aclpb.RuleKind_RULE_KIND_L3, Sources4: []*commonpb.IPv4Network{{}},
 					Destinations4: []*commonpb.IPv4Network{{}},
 				}},
 				FwtableNameV4: strings.Repeat("a", fwstatemappb.MaxMapNameLen-1),
@@ -232,7 +231,7 @@ func Test_UpdateConfigRequest_Validate(t *testing.T) {
 func Test_UpdateConfigRequest_DecodeLegacyWireForm(t *testing.T) {
 	base := &aclpb.UpdateConfigRequest{
 		Name:  "acl0",
-		Rules: []*aclpb.Rule{{}},
+		Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2}},
 	}
 	wire, err := proto.Marshal(base)
 	require.NoError(t, err)

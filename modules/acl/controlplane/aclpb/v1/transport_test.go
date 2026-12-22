@@ -14,13 +14,13 @@ import (
 // reject transport conditions.
 func Test_Rule_ValidateTransports(t *testing.T) {
 	ipRule := func(transports ...*aclpb.Transport) *aclpb.Rule {
-		return &aclpb.Rule{Sources4: []*commonpb.IPv4Network{{}}, Transports: transports}
+		return &aclpb.Rule{Kind: aclpb.RuleKind_RULE_KIND_L4, Sources4: []*commonpb.IPv4Network{{}}, Transports: transports}
 	}
 	udp := &aclpb.Transport{Protocol: &aclpb.Transport_Udp{Udp: &aclpb.Udp{}}}
 	wildcard := &aclpb.Transport{Protocol: &aclpb.Transport_Any{Any: &aclpb.AnyTransport{}}}
 	t.Run("IPv6 rule with only any", func(t *testing.T) {
 		rule := &aclpb.Rule{
-			Sources6:   []*commonpb.IPv6Network{{Addr: &commonpb.IPv6Address{}, Mask: &commonpb.IPv6Address{}}},
+			Kind: aclpb.RuleKind_RULE_KIND_L4, Sources6: []*commonpb.IPv6Network{{Addr: &commonpb.IPv6Address{}, Mask: &commonpb.IPv6Address{}}},
 			Transports: []*aclpb.Transport{wildcard},
 		}
 		require.NoError(t, rule.Validate())
@@ -48,8 +48,8 @@ func Test_Rule_ValidateTransports(t *testing.T) {
 		{"unknown ICMP type field", ipRule(unknownICMP), "transports[0]: icmp: types: unknown transport condition"},
 		{
 			"L2 rule with a transport",
-			&aclpb.Rule{Transports: []*aclpb.Transport{udp}},
-			"transports: specify at least one IPv4 or IPv6 source or destination network",
+			&aclpb.Rule{Kind: aclpb.RuleKind_RULE_KIND_L2, Transports: []*aclpb.Transport{udp}},
+			"protocol, fragment and port conditions require an l4 rule",
 		},
 	}
 	for _, tc := range cases {
@@ -68,10 +68,10 @@ func Test_Transport_IPProtocol(t *testing.T) {
 }
 
 // Test_Icmp_Validate verifies that an omitted type filter is valid and a
-// supplied filter requires at least one type, each within a byte.
+// supplied filter may be empty but each type must fit in a byte.
 func Test_Icmp_Validate(t *testing.T) {
 	require.NoError(t, (&aclpb.Icmp{}).Validate())
-	require.ErrorContains(t, (&aclpb.Icmp{Types: &aclpb.IcmpTypes{}}).Validate(), "types.values")
+	require.NoError(t, (&aclpb.Icmp{Types: &aclpb.IcmpTypes{}}).Validate())
 	icmp := &aclpb.Icmp{Types: &aclpb.IcmpTypes{Values: []uint32{0, 255}}}
 	require.NoError(t, icmp.Validate())
 	icmp.Types.Values = append(icmp.Types.Values, 256)

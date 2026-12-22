@@ -26,9 +26,6 @@ func (m *UpdateConfigRequest) Validate() error {
 	if len(m.GetRules()) == 0 {
 		return errors.New("rules must contain at least one rule")
 	}
-	// A rule without networks matches through the l2 device filter, so
-	// the ruleset takes both kinds; vlan ranges from older clients are
-	// accepted and ignored.
 	if err := validateOptionalMapName(
 		"fwtable_name_v4",
 		m.GetFwtableNameV4(),
@@ -73,7 +70,34 @@ func (m *Rule) Validate() error {
 		}
 	}
 
-	return m.ValidateTransports()
+	if err := m.ValidateTransports(); err != nil {
+		return err
+	}
+	return m.GetKind().ValidateLayers(
+		len(m.GetSources4())+len(m.GetDestinations4())+len(m.GetSources6())+len(m.GetDestinations6()) != 0,
+		len(m.GetProtoRanges())+len(m.GetTransports())+len(m.GetSrcPortRanges())+len(m.GetDstPortRanges()) != 0 || m.GetFragment().GetKind() != 0,
+	)
+}
+
+// ValidateLayers rejects conditions outside the declared rule kind.
+func (m RuleKind) ValidateLayers(networks, transport bool) error {
+	switch m {
+	case RuleKind_RULE_KIND_L2:
+		if networks {
+			return errors.New("an l2 rule carries no network condition")
+		}
+	case RuleKind_RULE_KIND_L3:
+	case RuleKind_RULE_KIND_L4:
+		return nil
+	case RuleKind_RULE_KIND_UNSPECIFIED:
+		return errors.New("rule kind is required")
+	default:
+		return fmt.Errorf("unknown rule kind %d", m)
+	}
+	if transport {
+		return errors.New("protocol, fragment and port conditions require an l4 rule")
+	}
+	return nil
 }
 
 func (m *Action) Validate() error {

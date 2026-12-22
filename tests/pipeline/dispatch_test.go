@@ -109,6 +109,7 @@ func publishMatchAllACL(t *testing.T, harness *nativetest.Dataplane, backend acl
 	t.Helper()
 
 	rule := aclshm.ACLRule{
+		Kind:          aclshm.RuleKindL4,
 		Actions:       []aclshm.ACLAction{{Kind: action}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -310,11 +311,12 @@ func TestSinglePipelineDeviceForwardsAllPackets(t *testing.T) {
 	publishMatchAllACL(t, h, backend, configName, aclshm.ActionAllow)
 
 	rule := forwardshm.ForwardRule{
-		Target:  "port0",
-		Mode:    forwardshm.ModeOut,
-		Counter: forwardName,
-		Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.0/8")},
+		VlanRanges: filter.VlanRanges{{To: 4095}},
+		Target:     "port0",
+		Mode:       forwardshm.ModeOut,
+		Counter:    forwardName,
+		Src4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+		Dst4s:      []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.0/8")},
 	}
 	forwardtest.PublishSink(t, h, agent, forwardName, []forwardshm.ForwardRule{rule})
 
@@ -431,11 +433,12 @@ func publishDemuxForwarder(t *testing.T, h *nativetest.Dataplane, owner *agent.A
 	t.Helper()
 
 	forwardtest.PublishSink(t, h, owner, name, []forwardshm.ForwardRule{{
-		Target:  "port0",
-		Mode:    forwardshm.ModeOut,
-		Counter: name,
-		Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+		VlanRanges: filter.VlanRanges{{To: 4095}},
+		Target:     "port0",
+		Mode:       forwardshm.ModeOut,
+		Counter:    name,
+		Src4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+		Dst4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 	}})
 }
 

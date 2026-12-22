@@ -132,10 +132,11 @@ func wireDSCPPipeline(t testing.TB, harness *nativetest.Dataplane, owner *agent.
 	t.Helper()
 
 	sink, err := forwardshm.NewConfig(owner, "sink", []forwardshm.ForwardRule{{
-		Target:  "port0",
-		Mode:    forwardshm.ModeOut,
-		Counter: "egress",
-		Devices: filter.Devices{{Name: "port0"}},
+		VlanRanges: filter.VlanRanges{{To: 4095}},
+		Target:     "port0",
+		Mode:       forwardshm.ModeOut,
+		Counter:    "egress",
+		Devices:    filter.Devices{{Name: "port0"}},
 	}})
 	require.NoError(t, err)
 	deliver := cpconfig.WithDelivery(harness.Deliver)

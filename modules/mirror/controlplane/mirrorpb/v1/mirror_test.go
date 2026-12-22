@@ -68,9 +68,9 @@ func Test_UpdateConfigRequest_Validate(t *testing.T) {
 			request: &mirrorpb.UpdateConfigRequest{
 				Name: "mirror0",
 				Rules: []*mirrorpb.Rule{
-					{Action: &mirrorpb.Action{}},
-					{Action: &mirrorpb.Action{}},
-					{Action: &mirrorpb.Action{}},
+					{VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Action: &mirrorpb.Action{}},
+					{VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Action: &mirrorpb.Action{}},
+					{VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Action: &mirrorpb.Action{}},
 					{},
 				},
 			},
@@ -89,9 +89,10 @@ func Test_UpdateConfigRequest_Validate(t *testing.T) {
 			request: &mirrorpb.UpdateConfigRequest{
 				Name: "mirror0",
 				Rules: []*mirrorpb.Rule{
-					{Action: &mirrorpb.Action{}},
+					{VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Action: &mirrorpb.Action{}},
 					{
-						Action: &mirrorpb.Action{},
+						VlanRanges: []*filterpb.VlanRange{{To: 4095}},
+						Action:     &mirrorpb.Action{},
 						Devices: []*filterpb.Device{
 							{Name: "eth0"},
 							{Name: strings.Repeat("e", filterpb.MaxDeviceNameLen)},
@@ -105,7 +106,7 @@ func Test_UpdateConfigRequest_Validate(t *testing.T) {
 			name: "valid rule",
 			request: &mirrorpb.UpdateConfigRequest{
 				Name:  "mirror0",
-				Rules: []*mirrorpb.Rule{{Action: &mirrorpb.Action{}}},
+				Rules: []*mirrorpb.Rule{{VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Action: &mirrorpb.Action{}}},
 			},
 		},
 		{name: "nil request", request: nil, message: "name is required"},
@@ -159,10 +160,10 @@ func Test_Rule_Validate(t *testing.T) {
 		message string
 	}{
 		{name: "missing action", rule: &mirrorpb.Rule{}, message: "action is required"},
-		{name: "action set", rule: &mirrorpb.Rule{Action: &mirrorpb.Action{}}},
+		{name: "action set", rule: &mirrorpb.Rule{VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Action: &mirrorpb.Action{}}},
 		{
 			name:    "invalid action",
-			rule:    &mirrorpb.Rule{Action: &mirrorpb.Action{Mode: 3}},
+			rule:    &mirrorpb.Rule{VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Action: &mirrorpb.Action{Mode: 3}},
 			message: "action: mode unknown value 3",
 		},
 		{name: "nil rule", rule: nil, message: "action is required"},

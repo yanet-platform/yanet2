@@ -190,7 +190,9 @@ func tagged4(t *testing.T, vlan uint16, src, dst string) []byte {
 // matches nothing.
 func Test_NewConfig_DataplaneMirrorsByRules(t *testing.T) {
 	dataplane := newMirrorDataplane(t)
-	module, err := mirrorshm.NewConfig(dataplane.owner, "mirror0", mixedRules())
+	// A rule with no VLANs must never shadow a subsequent match.
+	rules := append([]mirrorshm.MirrorRule{{Target: "port1", Mode: mirrorshm.ModeOut, Counter: "empty-vlan"}}, mixedRules()...)
+	module, err := mirrorshm.NewConfig(dataplane.owner, "mirror0", rules)
 	require.NoError(t, err)
 	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
 	dataplane.publishTopology(t)
@@ -259,9 +261,10 @@ func benchmarkRules(count int) []mirrorshm.MirrorRule {
 	rules := make([]mirrorshm.MirrorRule, 0, count)
 	for idx := range count - 1 {
 		rule := mirrorshm.MirrorRule{
-			Target:  devices[idx%len(devices)],
-			Mode:    mirrorshm.MirrorMode(idx % 3),
-			Counter: fmt.Sprintf("rule%d", idx%64),
+			VlanRanges: filter.VlanRanges{{To: 4095}},
+			Target:     devices[idx%len(devices)],
+			Mode:       mirrorshm.MirrorMode(idx % 3),
+			Counter:    fmt.Sprintf("rule%d", idx%64),
 		}
 		if idx%4 == 0 {
 			rule.Devices = filter.Devices{{Name: devices[idx%len(devices)]}}
@@ -274,7 +277,7 @@ func benchmarkRules(count int) []mirrorshm.MirrorRule {
 		}
 		rules = append(rules, rule)
 	}
-	return append(rules, mirrorshm.MirrorRule{Target: "port0", Counter: "rest", Src4s: any4, Dst4s: any4, Src6s: any6, Dst6s: any6})
+	return append(rules, mirrorshm.MirrorRule{VlanRanges: filter.VlanRanges{{To: 4095}}, Target: "port0", Counter: "rest", Src4s: any4, Dst4s: any4, Src6s: any6, Dst6s: any6})
 }
 
 // Benchmark_NewConfig measures building a mirror configuration of 1,024

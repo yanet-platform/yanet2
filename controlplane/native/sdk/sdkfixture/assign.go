@@ -310,8 +310,20 @@ func buildTransport(
 	lines := make([]classify.LineRule, len(rules))
 	ports := make([]classify.PortRule, len(rules))
 	for idx, rule := range rules {
-		lines[idx] = classify.LineRule{Ranges: rule.Protos, Absent: !members[idx]}
-		ports[idx] = classify.PortRule{Ranges: rule.Ports, Absent: !members[idx]}
+		// The conditions a member rule leaves absent are the whole
+		// domains spelled explicitly: an empty range set matches
+		// nothing.
+		protos, portsOfRule := rule.Protos, rule.Ports
+		if members[idx] {
+			if len(protos) == 0 {
+				protos = []classify.LineRange{{From: 0, To: protoDomain - 1}}
+			}
+			if len(portsOfRule) == 0 {
+				portsOfRule = []classify.PortRange{{From: 0, To: 65535}}
+			}
+		}
+		lines[idx] = classify.LineRule{Ranges: protos, Absent: !members[idx]}
+		ports[idx] = classify.PortRule{Ranges: portsOfRule, Absent: !members[idx]}
 	}
 	line, err := classify.CompileLine(lines, protoDomain)
 	if err != nil {
@@ -340,7 +352,14 @@ func compileNet4(
 ) (*classify.Stage, error) {
 	nets := make([]classify.Net4Rule, len(rules))
 	for idx, rule := range rules {
-		nets[idx] = classify.Net4Rule{Prefixes: side(rule), Absent: !members[idx]}
+		prefixes := side(rule)
+		if members[idx] && len(prefixes) == 0 {
+			// A member rule leaving the side absent matches every
+			// address of it: the wildcard is spelled explicitly,
+			// since an empty network set matches nothing.
+			prefixes = []netip.Prefix{netip.PrefixFrom(netip.AddrFrom4([4]byte{}), 0)}
+		}
+		nets[idx] = classify.Net4Rule{Prefixes: prefixes, Absent: !members[idx]}
 	}
 	compiled, err := classify.CompileNet4(nets)
 	if err != nil {
@@ -365,7 +384,14 @@ func compileNet6(
 		if nets[idx].Absent {
 			continue
 		}
-		for _, prefix := range side(rule) {
+		prefixes := side(rule)
+		if len(prefixes) == 0 {
+			// A member rule leaving the side absent matches every
+			// address of it: the wildcard is spelled explicitly,
+			// since an empty network set matches nothing.
+			prefixes = []netip.Prefix{netip.MustParsePrefix("::/0")}
+		}
+		for _, prefix := range prefixes {
 			if !prefix.IsValid() || !prefix.Addr().Is6() {
 				return nil, fmt.Errorf("rule %d: %s is not an IPv6 prefix: %w", idx, prefix, classify.ErrInvalidRule)
 			}

@@ -13,7 +13,8 @@ rules:
   # === IPv4 ===
 
   # Create state for outgoing TCP to port 80
-  - actions:
+  - kind: RULE_KIND_L4
+    actions:
       - kind: ACTION_KIND_CREATE_STATE
       - kind: ACTION_KIND_PASS
     devices: []
@@ -30,10 +31,10 @@ rules:
         to: 65535
     sources4:
       - 192.0.2.0/255.255.255.0
-    vlan_ranges: []
 
   # Check state for return traffic
-  - actions:
+  - kind: RULE_KIND_L4
+    actions:
       - kind: ACTION_KIND_CHECK_STATE
       - kind: ACTION_KIND_DENY
     devices: []
@@ -50,10 +51,10 @@ rules:
         to: 80
     sources4:
       - 192.0.3.0/255.255.255.0
-    vlan_ranges: []
 
   # Create state for outgoing UDP to port 80
-  - actions:
+  - kind: RULE_KIND_L4
+    actions:
       - kind: ACTION_KIND_CREATE_STATE
       - kind: ACTION_KIND_PASS
     devices: []
@@ -70,10 +71,10 @@ rules:
         to: 65535
     sources4:
       - 192.0.2.0/255.255.255.0
-    vlan_ranges: []
 
   # Check state for return UDP traffic
-  - actions:
+  - kind: RULE_KIND_L4
+    actions:
       - kind: ACTION_KIND_CHECK_STATE
       - kind: ACTION_KIND_DENY
     devices: []
@@ -90,12 +91,12 @@ rules:
         to: 80
     sources4:
       - 192.0.3.0/255.255.255.0
-    vlan_ranges: []
 
   # === IPv6 ===
 
   # Create state for outgoing TCPv6 to port 80
-  - actions:
+  - kind: RULE_KIND_L4
+    actions:
       - kind: ACTION_KIND_CREATE_STATE
       - kind: ACTION_KIND_PASS
     devices: []
@@ -112,10 +113,10 @@ rules:
         to: 65535
     sources6:
       - "2001:db8:1::/ffff:ffff:ffff::"
-    vlan_ranges: []
 
   # Check state for return TCPv6 traffic
-  - actions:
+  - kind: RULE_KIND_L4
+    actions:
       - kind: ACTION_KIND_CHECK_STATE
       - kind: ACTION_KIND_DENY
     devices: []
@@ -132,14 +133,14 @@ rules:
         to: 80
     sources6:
       - "2001:db8:2::/ffff:ffff:ffff::"
-    vlan_ranges: []
 
   # === FWState sync frames ===
 
   # Allow external fwstate sync frames (IPv6 UDP to multicast ff02::1 port 9999).
   # These packets are processed by the fwstate module to create external state
   # entries and then dropped.
-  - actions:
+  - kind: RULE_KIND_L4
+    actions:
       - kind: ACTION_KIND_PASS
     devices: []
     dst_port_ranges:
@@ -155,6 +156,3 @@ rules:
         to: 9999
     sources6:
       - "::/::0"
-    vlan_ranges:
-      - from: 0
-        to: 4095

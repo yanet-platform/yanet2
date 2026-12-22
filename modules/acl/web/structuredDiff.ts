@@ -9,6 +9,8 @@ const fmtAction = (a: Action): string => String(a.kind ?? 0);
 
 /** Field names that participate in equality comparison. */
 type RuleField =
+    | 'kind'
+    | 'fragment'
     | 'actions'
     | 'counter'
     | 'srcs'
@@ -16,11 +18,12 @@ type RuleField =
     | 'src_port_ranges'
     | 'dst_port_ranges'
     | 'proto_ranges'
-    | 'vlan_ranges'
     | 'devices';
 
 /** Human-readable labels for display in the diff UI. */
 export const RULE_FIELD_LABELS: Record<RuleField, string> = {
+    kind: 'Kind',
+    fragment: 'Fragment',
     actions: 'Actions',
     counter: 'Counter',
     srcs: 'Sources',
@@ -28,11 +31,12 @@ export const RULE_FIELD_LABELS: Record<RuleField, string> = {
     src_port_ranges: 'Src ports',
     dst_port_ranges: 'Dst ports',
     proto_ranges: 'Protocols',
-    vlan_ranges: 'VLANs',
     devices: 'Devices',
 };
 
 const RULE_FIELDS: RuleField[] = [
+    'kind',
+    'fragment',
     'actions',
     'counter',
     'srcs',
@@ -40,13 +44,16 @@ const RULE_FIELDS: RuleField[] = [
     'src_port_ranges',
     'dst_port_ranges',
     'proto_ranges',
-    'vlan_ranges',
     'devices',
 ];
 
 /** Serialize a field from a Rule to a canonical string array for comparison. */
 const fieldValues = (rule: Rule, field: RuleField): string[] => {
     switch (field) {
+        case 'kind':
+            return [String(rule.kind ?? 0)];
+        case 'fragment':
+            return [String(rule.fragment?.kind ?? '')];
         case 'actions':
             return (rule.actions ?? []).map(fmtAction);
         case 'counter':
@@ -61,8 +68,6 @@ const fieldValues = (rule: Rule, field: RuleField): string[] => {
             return (rule.dst_port_ranges ?? []).map(fmtRange);
         case 'proto_ranges':
             return (rule.proto_ranges ?? []).map(fmtRange);
-        case 'vlan_ranges':
-            return (rule.vlan_ranges ?? []).map(fmtRange);
         case 'devices':
             return (rule.devices ?? []).map(d => d.name ?? '').filter(Boolean);
     }

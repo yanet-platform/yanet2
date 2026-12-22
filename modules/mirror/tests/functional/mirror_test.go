@@ -128,10 +128,11 @@ func TestMirror_NoMatch(t *testing.T) {
 	// fails check_mirror_rule_l2 (which rejects rules with any ip condition).
 	// The rule therefore appears in no filter, so every packet misses it.
 	noMatchRule := mirrorshm.MirrorRule{
-		Target:  "port0",
-		Mode:    mirrorshm.ModeNone,
-		Counter: "unmatchable",
-		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.0/24")},
+		VlanRanges: filter.VlanRanges{{To: 4095}},
+		Target:     "port0",
+		Mode:       mirrorshm.ModeNone,
+		Counter:    "unmatchable",
+		Dst4s:      []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.0/24")},
 		// Src4s deliberately absent — makes the rule invisible to all filters.
 	}
 
@@ -157,11 +158,12 @@ func TestMirror_ModeNone_IPv4(t *testing.T) {
 	pktSize := uint64(len(pkt.Data()))
 
 	rule := mirrorshm.MirrorRule{
-		Target:  "port0",
-		Mode:    mirrorshm.ModeNone,
-		Counter: "rule0",
-		Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.0/24")},
+		VlanRanges: filter.VlanRanges{{To: 4095}},
+		Target:     "port0",
+		Mode:       mirrorshm.ModeNone,
+		Counter:    "rule0",
+		Src4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+		Dst4s:      []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.0/24")},
 	}
 
 	h, agent, backend := setupMirrorHarness(t, []string{"port0"})
@@ -193,11 +195,12 @@ func TestMirror_ModeOut_IPv4(t *testing.T) {
 	pktSize := uint64(len(pkt.Data()))
 
 	rule := mirrorshm.MirrorRule{
-		Target:  "port1",
-		Mode:    mirrorshm.ModeOut,
-		Counter: "rule0",
-		Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.0/24")},
+		VlanRanges: filter.VlanRanges{{To: 4095}},
+		Target:     "port1",
+		Mode:       mirrorshm.ModeOut,
+		Counter:    "rule0",
+		Src4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+		Dst4s:      []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.0/24")},
 	}
 
 	h, agent, backend := setupMirrorHarness(t, []string{"port0", "port1"})
@@ -235,11 +238,12 @@ func TestMirror_ModeIn_IPv4(t *testing.T) {
 	pktSize := uint64(len(pkt.Data()))
 
 	rule := mirrorshm.MirrorRule{
-		Target:  "port1",
-		Mode:    mirrorshm.ModeIn,
-		Counter: "rule0",
-		Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.0/24")},
+		VlanRanges: filter.VlanRanges{{To: 4095}},
+		Target:     "port1",
+		Mode:       mirrorshm.ModeIn,
+		Counter:    "rule0",
+		Src4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+		Dst4s:      []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.0/24")},
 	}
 
 	h, agent, backend := setupMirrorHarness(t, []string{"port0", "port1"})
@@ -281,11 +285,12 @@ func TestMirror_UnmappedDevice(t *testing.T) {
 	// The "phantom" target is never registered via UpdatePlainDevices. Its
 	// mc_index entry stays at the initial sentinel value of -1.
 	rule := mirrorshm.MirrorRule{
-		Target:  "phantom",
-		Mode:    mirrorshm.ModeOut,
-		Counter: "rule0",
-		Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.0/24")},
+		VlanRanges: filter.VlanRanges{{To: 4095}},
+		Target:     "phantom",
+		Mode:       mirrorshm.ModeOut,
+		Counter:    "rule0",
+		Src4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+		Dst4s:      []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.0/24")},
 	}
 
 	h, agent, backend := setupMirrorHarness(t, []string{"port0"})
@@ -327,11 +332,12 @@ func TestMirror_IPv6_ModeOut(t *testing.T) {
 	pktSize := uint64(len(pkt.Data()))
 
 	rule := mirrorshm.MirrorRule{
-		Target:  "port1",
-		Mode:    mirrorshm.ModeOut,
-		Counter: "rule0",
-		Src6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
-		Dst6s:   []xnetip.BiContiguous{xnetip.MustParseBiContiguous("2001:db8::/32")},
+		VlanRanges: filter.VlanRanges{{To: 4095}},
+		Target:     "port1",
+		Mode:       mirrorshm.ModeOut,
+		Counter:    "rule0",
+		Src6s:      []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+		Dst6s:      []xnetip.BiContiguous{xnetip.MustParseBiContiguous("2001:db8::/32")},
 	}
 
 	h, agent, backend := setupMirrorHarness(t, []string{"port0", "port1"})
@@ -387,10 +393,11 @@ func TestMirror_NonIP(t *testing.T) {
 	// packet will match it because neither ip4 nor ip6 filter branches are
 	// entered — the final action stays at vlan_result.
 	rule := mirrorshm.MirrorRule{
-		Target:  "port0",
-		Mode:    mirrorshm.ModeNone,
-		Counter: "l2rule",
-		Devices: filter.Devices{{Name: "port0"}},
+		VlanRanges: filter.VlanRanges{{To: 4095}},
+		Target:     "port0",
+		Mode:       mirrorshm.ModeNone,
+		Counter:    "l2rule",
+		Devices:    filter.Devices{{Name: "port0"}},
 		// No Src4s/Dst4s/Src6s/Dst6s — L2-only rule.
 	}
 
@@ -428,6 +435,7 @@ func TestMirror_MinAction(t *testing.T) {
 
 	rules := []mirrorshm.MirrorRule{
 		{
+			VlanRanges: filter.VlanRanges{{To: 4095}},
 			// Rule 0: L2-only. Qualifies for filter_vlan (no ip conditions).
 			// An IPv4 packet with device "port0" matches here -> vlan_result = 0.
 			Target:  "port0",
@@ -436,6 +444,7 @@ func TestMirror_MinAction(t *testing.T) {
 			Devices: filter.Devices{{Name: "port0"}},
 		},
 		{
+			VlanRanges: filter.VlanRanges{{To: 4095}},
 			// Rule 1: ip4-only. Qualifies for filter_ip4 (has both src and dst).
 			// The same IPv4 packet matches here -> ip4_result = 1.
 			// min(0, 1) = 0, so rule 1 never fires.
@@ -477,11 +486,12 @@ func TestMirror_MinAction(t *testing.T) {
 // so it checks that the round completes cleanly and leaves counters zero.
 func TestMirror_EmptyRound(t *testing.T) {
 	rule := mirrorshm.MirrorRule{
-		Target:  "port0",
-		Mode:    mirrorshm.ModeNone,
-		Counter: "rule0",
-		Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.0/24")},
+		VlanRanges: filter.VlanRanges{{To: 4095}},
+		Target:     "port0",
+		Mode:       mirrorshm.ModeNone,
+		Counter:    "rule0",
+		Src4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+		Dst4s:      []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.0/24")},
 	}
 
 	h, agent, backend := setupMirrorHarness(t, []string{"port0"})
@@ -512,11 +522,12 @@ func Test_Mirror_OutputSelfLoopHasBoundedPopulation(t *testing.T) {
 
 	h, agent, backend := setupMirrorHarnessWithLimit(t, []string{"port0"}, 4)
 	applyRules(t, backend, "loop", []mirrorshm.MirrorRule{{
-		Target:  "port0",
-		Mode:    mirrorshm.ModeOut,
-		Counter: "mirror",
-		Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+		VlanRanges: filter.VlanRanges{{To: 4095}},
+		Target:     "port0",
+		Mode:       mirrorshm.ModeOut,
+		Counter:    "mirror",
+		Src4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+		Dst4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 	}})
 	forwardtest.PublishSink(t, h, agent, "sink", forwardtest.AllRules("port0"))
 
@@ -597,9 +608,10 @@ func TestMirrorConfigMemoryLeak(t *testing.T) {
 	rules := make([]mirrorshm.MirrorRule, 8)
 	for idx := range rules {
 		rules[idx] = mirrorshm.MirrorRule{
-			Target:  "port0",
-			Mode:    mirrorshm.ModeIn,
-			Counter: fmt.Sprintf("rule%d", idx),
+			VlanRanges: filter.VlanRanges{{To: 4095}},
+			Target:     "port0",
+			Mode:       mirrorshm.ModeIn,
+			Counter:    fmt.Sprintf("rule%d", idx),
 		}
 	}
 

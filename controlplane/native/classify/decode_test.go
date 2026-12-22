@@ -472,13 +472,18 @@ type coreRule struct {
 // rule joined to the core and decoded.
 func commitCoreShaped(t *testing.T, memory *testMemory, rules []coreRule, ip6, ports []bool, flat bool) *coreShaped {
 	t.Helper()
-	// The rules name no devices and no protocols, so they match any.
+	// The rules name no devices, so they match any; the whole protocol
+	// byte range is spelled out explicitly, since an empty interval set
+	// matches nothing.
 	devices := make([]classify.DeviceRule, len(rules))
 	protocols := make([]classify.LineRule, len(rules))
 	sources := make([]classify.Net6Rule, len(rules))
 	destinations := make([]classify.Net6Rule, len(rules))
 	sourcePorts := make([]classify.PortRule, len(rules))
 	destinationPorts := make([]classify.PortRule, len(rules))
+	for idx := range protocols {
+		protocols[idx] = classify.LineRule{Ranges: []classify.LineRange{{From: 0, To: 0xff}}}
+	}
 	for idx, rule := range rules {
 		sources[idx] = classify.Net6Rule{Networks: []classify.Net6Network{rule.Source}}
 		destinations[idx] = classify.Net6Rule{Networks: []classify.Net6Network{rule.Destination}}

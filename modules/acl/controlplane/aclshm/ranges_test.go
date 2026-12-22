@@ -84,18 +84,16 @@ func TestRulePathMembership(t *testing.T) {
 			want:     aclshm.PathFlags{Plain: true},
 		},
 		{
-			// The empty authored set is the wildcard the line
-			// compilers apply: every protocol unconstrained, the
-			// whole encoded domain one plain span.
-			name:     "no_proto_ranges_full_ports_is_plain",
+			// An empty authored set matches nothing: no derived
+			// interval is whole, so the rule resolves through no
+			// path. The wildcard is the explicit whole encoded range
+			// of the case above.
+			name:     "no_proto_ranges_matches_nothing",
 			protos:   filter.ProtoRanges{},
 			srcPorts: wholePorts,
-			want:     aclshm.PathFlags{Plain: true},
+			want:     aclshm.PathFlags{},
 		},
 		{
-			// A port restriction keeps the wildcard rule off the
-			// plain path and no protocol path covers it either: the
-			// packets without ports never match it.
 			name:     "no_proto_ranges_partial_ports_matches_nothing",
 			protos:   filter.ProtoRanges{},
 			srcPorts: filter.PortRanges{{From: 100, To: 200}},
@@ -108,9 +106,14 @@ func TestRulePathMembership(t *testing.T) {
 			want:     aclshm.PathFlags{TCP: true},
 		},
 		{
-			name:   "udp_zero_subtype_partial_span_is_udp",
-			protos: filter.ProtoRanges{{From: 17 << 8, To: 17<<8 | 0x7f}},
-			want:   aclshm.PathFlags{UDP: true},
+			name:   "generic_protocol_number_matches_without_ports",
+			protos: filter.ProtoRanges{{From: 47 << 8, To: 47 << 8}},
+			want:   aclshm.PathFlags{Plain: true},
+		}, {
+			name:     "udp_zero_subtype_partial_span_is_udp",
+			srcPorts: wholePorts,
+			protos:   filter.ProtoRanges{{From: 17 << 8, To: 17<<8 | 0x7f}},
+			want:     aclshm.PathFlags{UDP: true},
 		},
 		{
 			name:   "udp_subtype_without_zero_matches_nothing",
@@ -118,7 +121,8 @@ func TestRulePathMembership(t *testing.T) {
 			want:   aclshm.PathFlags{},
 		},
 		{
-			name: "mixed_udp_zero_and_tcp_whole_keeps_plain",
+			name:     "mixed_udp_zero_and_tcp_whole_keeps_plain",
+			srcPorts: wholePorts,
 			protos: filter.ProtoRanges{
 				{From: 17 << 8, To: 17 << 8},
 				filter.NewProtoRange(6, filter.AnySubtype()),
@@ -128,23 +132,26 @@ func TestRulePathMembership(t *testing.T) {
 			},
 		},
 		{
-			name:     "icmp_partial_ports_stays_out",
+			name:     "icmp_ignores_ports",
 			protos:   filter.ProtoRanges{filter.NewProtoRange(1, filter.ExactSubtype(8))},
 			srcPorts: filter.PortRanges{{From: 100, To: 200}},
-			want:     aclshm.PathFlags{},
+			want:     aclshm.PathFlags{ICMP: true},
 		},
 		{
-			name:   "icmp_whole_span_whole_byte_is_plain",
-			protos: filter.ProtoRanges{{From: 1 << 8, To: 58<<8 | 0xff}},
-			want:   aclshm.PathFlags{Plain: true},
+			name:     "icmp_whole_span_whole_byte_is_plain",
+			srcPorts: wholePorts,
+			protos:   filter.ProtoRanges{{From: 1 << 8, To: 58<<8 | 0xff}},
+			want:     aclshm.PathFlags{Plain: true},
 		},
 		{
-			name:   "icmp_partial_type_span_is_icmp",
-			protos: filter.ProtoRanges{{From: 1 << 8, To: 1<<8 | 0x7f}},
-			want:   aclshm.PathFlags{ICMP: true},
+			name:     "icmp_partial_type_span_is_icmp",
+			srcPorts: wholePorts,
+			protos:   filter.ProtoRanges{{From: 1 << 8, To: 1<<8 | 0x7f}},
+			want:     aclshm.PathFlags{ICMP: true},
 		},
 		{
-			name: "mixed_whole_icmp_and_partial_udp_keeps_plain",
+			name:     "mixed_whole_icmp_and_partial_udp_keeps_plain",
+			srcPorts: wholePorts,
 			protos: filter.ProtoRanges{
 				{From: 1 << 8, To: 1<<8 | 0xff},
 				{From: 17 << 8, To: 17<<8 | 0x7f},
@@ -158,7 +165,8 @@ func TestRulePathMembership(t *testing.T) {
 			// of the plain path alone: the whole byte GRE
 			// alternative of the same rule keeps matching the
 			// packets without the byte through the plain ranges.
-			name: "mixed_tcp_syn_and_gre_is_plain_and_tcp",
+			name:     "mixed_tcp_syn_and_gre_is_plain_and_tcp",
+			srcPorts: wholePorts,
 			protos: filter.ProtoRanges{
 				tcpSyn,
 				greWhole,
@@ -166,7 +174,8 @@ func TestRulePathMembership(t *testing.T) {
 			want: aclshm.PathFlags{Plain: true, TCP: true},
 		},
 		{
-			name: "mixed_tcp_syn_and_tcp_whole_is_plain_and_tcp",
+			name:     "mixed_tcp_syn_and_tcp_whole_is_plain_and_tcp",
+			srcPorts: wholePorts,
 			protos: filter.ProtoRanges{
 				tcpSyn,
 				filter.NewProtoRange(6, filter.AnySubtype()),
@@ -174,7 +183,8 @@ func TestRulePathMembership(t *testing.T) {
 			want: aclshm.PathFlags{Plain: true, TCP: true},
 		},
 		{
-			name: "mixed_icmp_type_and_gre_is_plain_and_icmp",
+			name:     "mixed_icmp_type_and_gre_is_plain_and_icmp",
+			srcPorts: wholePorts,
 			protos: filter.ProtoRanges{
 				filter.NewProtoRange(1, filter.ExactSubtype(8)),
 				greWhole,
@@ -182,16 +192,13 @@ func TestRulePathMembership(t *testing.T) {
 			want: aclshm.PathFlags{Plain: true, ICMP: true},
 		},
 		{
-			// A port restriction keeps the packets without ports
-			// out of the whole rule: the plain path has no port
-			// leaf, so only the tcp path of the rule survives it.
-			name: "mixed_tcp_syn_and_gre_partial_ports_is_tcp",
+			name: "mixed_tcp_syn_and_gre_keeps_gre_with_restricted_ports",
 			protos: filter.ProtoRanges{
 				tcpSyn,
 				greWhole,
 			},
 			srcPorts: filter.PortRanges{{From: 100, To: 200}},
-			want:     aclshm.PathFlags{TCP: true},
+			want:     aclshm.PathFlags{TCP: true, Plain: true},
 		},
 		{
 			name:     "fragment_constrained_whole_byte_is_plain",

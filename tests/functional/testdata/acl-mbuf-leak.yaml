@@ -1,5 +1,6 @@
 rules:
-  - actions:
+  - kind: RULE_KIND_L4
+    actions:
       - kind: ACTION_KIND_PASS
     counter: "count_udp"
     devices: []
@@ -16,9 +17,9 @@ rules:
         to: 65535
     sources4:
       - 192.0.2.30/255.255.255.255
-    vlan_ranges: []
 
-  - actions:
+  - kind: RULE_KIND_L4
+    actions:
       - kind: ACTION_KIND_CREATE_STATE
       - kind: ACTION_KIND_PASS
     counter: "create_state_tcp"
@@ -36,9 +37,9 @@ rules:
         to: 65535
     sources4:
       - 192.0.2.40/255.255.255.255
-    vlan_ranges: []
 
-  - actions:
+  - kind: RULE_KIND_L4
+    actions:
       - kind: ACTION_KIND_PASS
     counter: "allow"
     devices: []
@@ -55,4 +56,3 @@ rules:
         to: 65535
     sources4:
       - 192.0.2.50/255.255.255.255
-    vlan_ranges: []

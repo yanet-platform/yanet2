@@ -176,9 +176,10 @@ func checkRequest(rules []ACLRule, fw4MapName, fw6MapName string) error {
 				return fmt.Errorf("%w: rule %d: unknown action kind %d", ErrInvalidRule, idx, action.Kind)
 			}
 		}
-		hasIPNetwork := len(rule.Src4s) != 0 || len(rule.Dst4s) != 0 ||
-			len(rule.Src6s) != 0 || len(rule.Dst6s) != 0
-		if err := aclpb.ValidateTransports(rule.Transports, len(rule.ProtoRanges), hasIPNetwork); err != nil {
+		if err := rule.ValidateKind(); err != nil {
+			return fmt.Errorf("%w: rules[%d]: %w", ErrInvalidRule, idx, err)
+		}
+		if err := aclpb.ValidateTransports(rule.Transports, len(rule.ProtoRanges)); err != nil {
 			return fmt.Errorf("%w: rules[%d]: %w", ErrInvalidRule, idx, err)
 		}
 		if err := cpconfig.CheckCounterName(rule.Counter); err != nil {
@@ -310,8 +311,8 @@ func buildTargets(config *layout.AclModuleConfig, rules []ACLRule) error {
 // projections the paths select.
 type ruleset struct {
 	Rules []rule
-	// L2 holds the rules without a network, Has4 and Has6 those with
-	// networks of the family on both sides.
+	// Only declared L2 rules bypass network matching. IP projections
+	// require both address sets of the same family.
 	L2, Has4, Has6 projection
 	// Plain, TCP, UDP and ICMP hold the rules of each path.
 	Plain, TCP, UDP, ICMP projection
@@ -382,7 +383,7 @@ func newRuleset(rules []ACLRule, devices [][]uint32) *ruleset {
 		restricted := !portSideAny(converted.SrcPorts) || !portSideAny(converted.DstPorts)
 
 		flags := converted.SetTransport(source)
-		set.L2.Set(idx, len(converted.Src4) == 0 && len(converted.Dst4) == 0 && len(converted.Src6) == 0 && len(converted.Dst6) == 0)
+		set.L2.Set(idx, source.Kind == RuleKindL2)
 		set.Has4.Set(idx, len(converted.Src4) > 0 && len(converted.Dst4) > 0)
 		set.Has6.Set(idx, len(converted.Src6) > 0 && len(converted.Dst6) > 0)
 		set.Plain.Set(idx, flags.Plain)
@@ -398,13 +399,31 @@ func newRuleset(rules []ACLRule, devices [][]uint32) *ruleset {
 
 // SetTransport populates the classifier inputs and selects the matching paths.
 func (m *rule) SetTransport(source *ACLRule) PathFlags {
+	if source.Kind == RuleKindL3 {
+		m.IPProto = []classify.LineRange{{From: 0, To: 255}}
+		m.PlainIPProto = []classify.LineRange{{From: 0, To: 65535}}
+		return PathFlags{Plain: true}
+	}
 	if len(source.Transports) != 0 {
-		return m.setTypedTransport(source)
+		packed := *source
+		for _, span := range LegacyProtoRanges(source.Transports) {
+			packed.ProtoRanges = append(packed.ProtoRanges, filter.ProtoRange{From: uint16(span.From), To: uint16(span.To)})
+		}
+		source = &packed
 	}
 	split, flags := splitLegacyTransport(source.ProtoRanges, source.SrcPortRanges, source.DstPortRanges, source.Fragment)
 	m.IPProto = lineRanges(split.IpProto)
 	m.TCPFlags = lineRanges(split.TCPFlags)
 	m.PlainIPProto = encodedRanges(split.Plain)
+	if source.Fragment == filter.FragmentFrag {
+		// The transport byte is not defined for a non-initial
+		// fragment, so the byte conditions of the rule are ignored:
+		// the plain spans are the whole byte spans of the authored
+		// protocols alone. The protocols stay as authored - the
+		// protocol of a fragment is defined - and an empty set
+		// matches nothing.
+		m.PlainIPProto = wholeByteSpans(m.IPProto)
+	}
 	if flags.ICMP {
 		for _, span := range source.ProtoRanges {
 			if types, ok := subspan(span, ipProtoICMPv4); ok {
@@ -418,47 +437,6 @@ func (m *rule) SetTransport(source *ACLRule) PathFlags {
 	return flags
 }
 
-func (m *rule) setTypedTransport(source *ACLRule) PathFlags {
-	set := collectTransports(source.Transports)
-	m.IPProto = lineRanges(set.Protocols)
-	allMatchByNumber := true
-	for _, span := range set.Protocols {
-		if !set.MatchesByNumber(span.From) {
-			allMatchByNumber = false
-			continue
-		}
-		m.PlainIPProto = append(m.PlainIPProto, classify.LineRange{From: span.From << 8, To: span.To<<8 | 255})
-	}
-
-	allByteValues := []classify.LineRange{{From: 0, To: 255}}
-	m.TCPFlags = lineRanges(set.TCPFlags)
-	m.ICMPv4Types = lineRanges(set.ICMPv4Types)
-	m.ICMPv6Types = lineRanges(set.ICMPv6Types)
-	if set.MatchesByNumber(uint32(ipProtoTCP)) {
-		m.TCPFlags = allByteValues
-	}
-	if set.MatchesByNumber(uint32(ipProtoICMPv4)) {
-		m.ICMPv4Types = allByteValues
-	}
-	if set.MatchesByNumber(uint32(ipProtoICMPv6)) {
-		m.ICMPv6Types = allByteValues
-	}
-
-	paths := PathFlags{
-		Plain: len(m.PlainIPProto) != 0,
-		TCP:   len(m.TCPFlags) != 0,
-		UDP:   set.UDP || set.MatchesByNumber(uint32(ipProtoUDP)),
-		ICMP:  len(m.ICMPv4Types) != 0 || len(m.ICMPv6Types) != 0,
-	}
-	flags := constrainPaths(paths, allMatchByNumber, source.SrcPortRanges, source.DstPortRanges, source.Fragment)
-	if !flags.ICMP {
-		m.ICMPv4Types, m.ICMPv6Types = nil, nil
-	}
-	return flags
-}
-
-// lineRanges returns derived line intervals as the line compile takes
-// them.
 func lineRanges(ranges []LineRange) []classify.LineRange {
 	out := make([]classify.LineRange, len(ranges))
 	for idx, span := range ranges {
@@ -473,6 +451,21 @@ func encodedRanges(ranges filter.ProtoRanges) []classify.LineRange {
 	out := make([]classify.LineRange, len(ranges))
 	for idx, span := range ranges {
 		out[idx] = classify.LineRange{From: uint32(span.From), To: uint32(span.To)}
+	}
+	return out
+}
+
+// wholeByteSpans returns the whole transport byte spans of the
+// protocol byte intervals: every protocol of the span with its byte
+// unconstrained, the encoding the plain path resolves fragments
+// through.
+func wholeByteSpans(spans []classify.LineRange) []classify.LineRange {
+	out := make([]classify.LineRange, len(spans))
+	for idx, span := range spans {
+		out[idx] = classify.LineRange{
+			From: span.From << 8,
+			To:   span.To<<8 | 0xff,
+		}
 	}
 	return out
 }
@@ -499,10 +492,11 @@ func fragment(value filter.Fragment) classify.Fragment {
 	}
 }
 
-// portSideAny reports whether a port side is vacuous: no ranges, or a
-// first range spanning the whole domain, as the port compile judges it.
+// portSideAny reports whether a port side is vacuous: a first range
+// spanning the whole domain, as the port compile judges it. An empty
+// side matches nothing, so it always counts as restricted.
 func portSideAny(ranges []classify.PortRange) bool {
-	return len(ranges) == 0 || ranges[0].To-ranges[0].From == 65535
+	return len(ranges) > 0 && ranges[0].To-ranges[0].From == 65535
 }
 
 // Devices returns the device attribute rules of a projection.
@@ -542,7 +536,7 @@ func (m *ruleset) Lines(members []bool, side func(*rule) []classify.LineRange) [
 }
 
 // ICMPLines returns the rules for one ICMP protocol. It marks rules without
-// a type range as absent because an empty range list would match every type.
+// a type range as absent because the family has no applicable type condition.
 func (m *ruleset) ICMPLines(protocol uint8) []classify.LineRule {
 	lines := make([]classify.LineRule, len(m.Rules))
 	for idx := range m.Rules {

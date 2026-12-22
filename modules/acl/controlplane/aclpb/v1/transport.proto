@@ -42,7 +42,7 @@ message Icmp {
   IcmpTypes types = 1;
 }
 
-// Supply one or more type numbers in 0..255.
+// Type numbers in 0..255. An explicitly empty list matches no type.
 message IcmpTypes {
   repeated uint32 values = 1;
 }

@@ -116,24 +116,27 @@ func wireDecapPipeline(t testing.TB, harness *nativetest.Dataplane, owner *agent
 	sinkName := configName + "-sink"
 	sinkRules := []forwardshm.ForwardRule{
 		{
-			Target:  "port0",
-			Mode:    forwardshm.ModeOut,
-			Counter: "sink4",
-			Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-			Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+			VlanRanges: filter.VlanRanges{{To: 4095}},
+			Target:     "port0",
+			Mode:       forwardshm.ModeOut,
+			Counter:    "sink4",
+			Src4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+			Dst4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		},
 		{
-			Target:  "port0",
-			Mode:    forwardshm.ModeOut,
-			Counter: "sink6",
-			Src6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
-			Dst6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+			VlanRanges: filter.VlanRanges{{To: 4095}},
+			Target:     "port0",
+			Mode:       forwardshm.ModeOut,
+			Counter:    "sink6",
+			Src6s:      []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+			Dst6s:      []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 		},
 		{
-			Target:  "port0",
-			Mode:    forwardshm.ModeOut,
-			Counter: "sink_l2",
-			Devices: filter.Devices{{Name: "port0"}},
+			VlanRanges: filter.VlanRanges{{To: 4095}},
+			Target:     "port0",
+			Mode:       forwardshm.ModeOut,
+			Counter:    "sink_l2",
+			Devices:    filter.Devices{{Name: "port0"}},
 		},
 	}
 	sinkHandle, err := newForwardBackend(t, harness, owner).Update(sinkName, forward.RuleSet{Compiled: sinkRules})
@@ -822,28 +825,31 @@ func Test_Decap_NestedIPIPFiveLayersReachOutput(t *testing.T) {
 
 	forwardBackend := newForwardBackend(t, harness, owner)
 	loopHandle, err := forwardBackend.Update("nested-loop", forward.RuleSet{Compiled: []forwardshm.ForwardRule{{
-		Target:  "port0",
-		Mode:    forwardshm.ModeIn,
-		Counter: "loop",
-		Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("4.5.6.0/24")},
+		VlanRanges: filter.VlanRanges{{To: 4095}},
+		Target:     "port0",
+		Mode:       forwardshm.ModeIn,
+		Counter:    "loop",
+		Src4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+		Dst4s:      []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("4.5.6.0/24")},
 	}}})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = loopHandle.Free() })
 
 	sinkHandle, err := forwardBackend.Update("nested-sink", forward.RuleSet{Compiled: []forwardshm.ForwardRule{
 		{
-			Target:  "port0",
-			Mode:    forwardshm.ModeOut,
-			Counter: "sink4",
-			Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-			Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+			VlanRanges: filter.VlanRanges{{To: 4095}},
+			Target:     "port0",
+			Mode:       forwardshm.ModeOut,
+			Counter:    "sink4",
+			Src4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+			Dst4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		},
 		{
-			Target:  "port0",
-			Mode:    forwardshm.ModeOut,
-			Counter: "sink_l2",
-			Devices: filter.Devices{{Name: "port0"}},
+			VlanRanges: filter.VlanRanges{{To: 4095}},
+			Target:     "port0",
+			Mode:       forwardshm.ModeOut,
+			Counter:    "sink_l2",
+			Devices:    filter.Devices{{Name: "port0"}},
 		},
 	}})
 	require.NoError(t, err)
@@ -952,11 +958,12 @@ func Test_Decap_NestedIPIPStopsAtTotalLimit(t *testing.T) {
 
 			forwardHandle, err := newForwardBackend(t, harness, owner).Update(
 				"loop", forward.RuleSet{Compiled: []forwardshm.ForwardRule{{
-					Target:  "port0",
-					Mode:    forwardshm.ModeIn,
-					Counter: "loop",
-					Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-					Dst4s:   []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("4.5.6.0/24")},
+					VlanRanges: filter.VlanRanges{{To: 4095}},
+					Target:     "port0",
+					Mode:       forwardshm.ModeIn,
+					Counter:    "loop",
+					Src4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+					Dst4s:      []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("4.5.6.0/24")},
 				}},
 				})
 			require.NoError(t, err)
@@ -1031,11 +1038,12 @@ func Test_Decap_MissDoesNotRenewTotalLimit(t *testing.T) {
 
 	forwardHandle, err := newForwardBackend(t, harness, owner).Update(
 		"loop", forward.RuleSet{Compiled: []forwardshm.ForwardRule{{
-			Target:  "port0",
-			Mode:    forwardshm.ModeIn,
-			Counter: "loop",
-			Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-			Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+			VlanRanges: filter.VlanRanges{{To: 4095}},
+			Target:     "port0",
+			Mode:       forwardshm.ModeIn,
+			Counter:    "loop",
+			Src4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+			Dst4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		}},
 		})
 	require.NoError(t, err)

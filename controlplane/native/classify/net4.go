@@ -177,10 +177,14 @@ func normalizeNet4Rules(rules []Net4Rule) ([]network, []int, error) {
 	return nets, starts, nil
 }
 
-// net4RuleIsAny reports whether a rule matches every address, judged by
-// its first network alone.
+// net4RuleIsAny reports whether a rule matches every address, judged
+// by a network without a mask anywhere in the list. An
+// empty list matches nothing - the whole address domain must be
+// spelled explicitly.
 func net4RuleIsAny(nets []network) bool {
-	return len(nets) == 0 || nets[0].Bits == 0
+	return slices.ContainsFunc(nets, func(net network) bool {
+		return net.Bits == 0
+	})
 }
 
 // intervals is a key space cut into elementary intervals, ascending by

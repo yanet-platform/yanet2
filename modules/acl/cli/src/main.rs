@@ -57,6 +57,21 @@ fn deserialize_action_kind<'de, D: Deserializer<'de>>(deserializer: D) -> Result
     Ok(kind as i32)
 }
 
+/// Serializes a rule kind as its declared name, an undeclared number as
+/// the number itself, so one unknown kind cannot hide the rest of a ruleset.
+fn serialize_rule_kind<S: Serializer>(kind: &i32, serializer: S) -> Result<S::Ok, S::Error> {
+    serde_with::declared_name(kind, serializer, aclpb::RuleKind::as_str_name)
+}
+
+/// Deserializes a rule kind from its declared name.
+fn deserialize_rule_kind<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i32, D::Error> {
+    let name = String::deserialize(deserializer)?;
+    let kind = aclpb::RuleKind::from_str_name(&name)
+        .ok_or_else(|| de::Error::custom(format!("unknown RuleKind name `{name}`")))?;
+
+    Ok(kind as i32)
+}
+
 #[derive(Tabled)]
 struct CounterRow {
     #[tabled(rename = "Counter")]
@@ -201,10 +216,25 @@ fn print_rule_counter_groups(rows: &[RuleCounterRow]) {
     }
 }
 
+/// Rejects a missing or unspecified layer before opening a connection.
+fn deserialize_rules<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Rule>, D::Error> {
+    let rules = Vec::<Rule>::deserialize(deserializer)?;
+    if let Some(idx) = rules
+        .iter()
+        .position(|rule| rule.kind == aclpb::RuleKind::Unspecified as i32)
+    {
+        return Err(de::Error::custom(format!(
+            "rules[{idx}] requires an explicit L2, L3 or L4 kind"
+        )));
+    }
+    Ok(rules)
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ACLConfig {
     #[serde(default)]
     name: String,
+    #[serde(deserialize_with = "deserialize_rules")]
     rules: Vec<aclpb::Rule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fwtable_name_v4: Option<String>,
@@ -716,11 +746,68 @@ mod test {
         assert!(config.rules.is_empty());
     }
 
+    /// Verifies that non-initial fragments ignore the transport byte but
+    /// retain the IP protocol restriction.
+    #[test]
+    fn test_fragment_rule_ignores_udp_subtype() {
+        let yaml = r#"
+rules:
+  - kind: RULE_KIND_L4
+    actions: [{kind: ACTION_KIND_PASS}]
+    sources4: [10.0.0.0/8]
+    destinations4: [0.0.0.0/0]
+    fragment: {kind: 2}
+    proto_ranges: [{from: 4353, to: 4353}]
+"#;
+        let mut config: ACLConfig = serde_yaml::from_str(yaml).unwrap();
+        let rule = &mut config.rules[0];
+        let line = RuleLine::new(rule, false).to_string();
+        assert!(line.contains("udp from 10.0.0.0/8 to any"), "{line}");
+        rule.fragment = None;
+        let line = RuleLine::new(rule, false).to_string();
+        assert!(!line.contains("udp from"), "{line}");
+    }
+
+    /// Verifies that L3 needs a complete address pair, L4 also needs
+    /// protocols and L2 can match all devices.
+    #[test]
+    fn test_declared_layers_preserve_empty_conditions() {
+        let yaml = r#"
+rules:
+  - kind: RULE_KIND_L3
+    sources4: [10.0.0.0/8]
+  - kind: RULE_KIND_L3
+    sources4: [10.0.0.0/8]
+    destinations4: [0.0.0.0/0]
+  - kind: RULE_KIND_L4
+    sources4: [10.0.0.0/8]
+    destinations4: [0.0.0.0/0]
+  - kind: RULE_KIND_L2
+  - kind: RULE_KIND_L2
+    devices: [{name: kni0.802}]
+"#;
+        let config: ACLConfig = serde_yaml::from_str(yaml).unwrap();
+        let line = |idx: usize| RuleLine::new(&config.rules[idx], false).to_string();
+        assert!(line(0).contains("to none"));
+        assert!(line(1).contains("ip from 10.0.0.0/8 to any"));
+        assert!(line(2).contains("none from"));
+        assert!(line(3).contains("layer2"));
+        assert!(line(4).contains("layer2 via kni0.802"));
+    }
+
+    #[test]
+    fn test_rules_yaml_requires_explicit_kind() {
+        for text in ["rules: [{}]", "rules: [{kind: RULE_KIND_UNSPECIFIED}]"] {
+            assert!(serde_yaml::from_str::<ACLConfig>(text).is_err());
+        }
+    }
+
     #[test]
     fn test_rules_yaml_typed_network_lists_parse() {
         let yaml = r#"
 rules:
-  - actions:
+  - kind: RULE_KIND_L3
+    actions:
       - kind: ACTION_KIND_PASS
     sources4:
       - 192.0.2.0/24

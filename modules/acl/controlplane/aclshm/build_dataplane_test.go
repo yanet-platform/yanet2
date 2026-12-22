@@ -253,7 +253,7 @@ func Test_UpdateModules_RefusesSlicePastItsExtents(t *testing.T) {
 	// Only IPv6 networks longer than 64 bits fill the table that joins the
 	// halves of an address.
 	host6 := []xnetip.BiContiguous{xnetip.MustParseBiContiguous("2001:db8:1::1/128")}
-	rules := append(mixedRules(), aclshm.ACLRule{Actions: counted(aclshm.ActionAllow), Src6s: host6, Dst6s: host6})
+	rules := append(mixedRules(), aclshm.ACLRule{Kind: aclshm.RuleKindL3, Actions: counted(aclshm.ActionAllow), Src6s: host6, Dst6s: host6})
 	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "")
 	require.NoError(t, err)
 
@@ -267,6 +267,7 @@ func benchmarkRules(count int) []aclshm.ACLRule {
 	rules := make([]aclshm.ACLRule, 0, count)
 	for idx := range count - 1 {
 		rule := aclshm.ACLRule{
+			Kind:        aclshm.RuleKindL4,
 			Actions:     allow,
 			Counter:     fmt.Sprintf("rule%d", idx%64),
 			Src4s:       []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4(fmt.Sprintf("10.%d.%d.0/24", idx/256%256, idx%256))},
@@ -275,12 +276,23 @@ func benchmarkRules(count int) []aclshm.ACLRule {
 			Dst6s:       servers6,
 			ProtoRanges: protocol(protoTCP),
 		}
+		// The unrestricted sides are spelled explicitly: an empty
+		// condition set matches nothing and the benchmark must keep
+		// exercising its claimed matched paths.
+		rule.SrcPortRanges = anyPorts
 		if idx%2 == 0 {
 			rule.DstPortRanges = filter.PortRanges{{From: uint16(1000 + idx), To: uint16(1000 + idx)}}
+		} else {
+			rule.DstPortRanges = anyPorts
 		}
 		rules = append(rules, rule)
 	}
-	return append(rules, aclshm.ACLRule{Actions: deny, Counter: "rest", Src4s: any4, Dst4s: any4, Src6s: any6, Dst6s: any6})
+	return append(rules, aclshm.ACLRule{
+		Kind:    aclshm.RuleKindL4,
+		Actions: deny, Counter: "rest",
+		Src4s: any4, Dst4s: any4, Src6s: any6, Dst6s: any6,
+		ProtoRanges: anyProtos, SrcPortRanges: anyPorts, DstPortRanges: anyPorts,
+	})
 }
 
 // Benchmark_NewConfig measures building an ACL configuration of 1,024
@@ -322,4 +334,44 @@ func Benchmark_UpdateModules(b *testing.B) {
 	}
 	require.NoError(b, cpconfig.DeleteModule(instance, "acl", "acl0", dataplane.deliver()))
 	require.NoError(b, aclshm.FreeConfig(replaced))
+}
+
+// Test_NewConfig_ExplicitLayers verifies that empty sets cannot win a
+// first match across L2, L3 and L4 rules.
+func Test_NewConfig_ExplicitLayers(t *testing.T) {
+	dataplane := newACLDataplane(t)
+	rules := []aclshm.ACLRule{
+		{Kind: aclshm.RuleKindL3, Counter: "empty family"},
+		{Kind: aclshm.RuleKindL3, Counter: "crossed", Src4s: any4, Dst6s: any6},
+		{Kind: aclshm.RuleKindL4, Counter: "empty protocol", Src4s: any4, Dst4s: any4, SrcPortRanges: anyPorts, DstPortRanges: anyPorts},
+		{Kind: aclshm.RuleKindL4, Counter: "empty ports", Src4s: any4, Dst4s: any4, ProtoRanges: protocol(protoUDP), DstPortRanges: anyPorts},
+		{Kind: aclshm.RuleKindL4, Counter: "udp", Src4s: any4, Dst4s: any4, ProtoRanges: protocol(protoUDP), SrcPortRanges: anyPorts, DstPortRanges: anyPorts},
+		{Kind: aclshm.RuleKindL4, Counter: "gre", Src4s: any4, Dst4s: any4, ProtoRanges: append(protocol(protoUDP), protocol(47)...)},
+		{Kind: aclshm.RuleKindL3, Counter: "network", Src6s: any6, Dst6s: any6},
+		{Kind: aclshm.RuleKindL2, Counter: "fallback"},
+	}
+	for idx := range rules {
+		rules[idx].Actions = counted(aclshm.ActionAllow)
+	}
+	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "")
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
+	dataplane.publishTopology(t)
+	udp := udpFrame(t, ipv4("10.1.1.1", "192.0.2.1", layers.IPProtocolUDP), 100, 200)
+	udp6 := udpFrame(t, ipv6("2001:db8::1", "2001:db8::2", layers.IPProtocolUDP), 100, 200)
+	gre := payloadFrame(t, ipv4("10.1.1.1", "192.0.2.1", layers.IPProtocolGRE))
+	for _, tc := range []struct {
+		frame   []byte
+		counter string
+	}{
+		{udp, "udp"}, {udp6, "network"}, {gre, "gre"},
+		{tcpFrame(t, ipv4("10.1.1.1", "192.0.2.1", layers.IPProtocolTCP), 100, 200, true), "fallback"},
+	} {
+		t.Run(tc.counter, func(t *testing.T) {
+			before := dataplane.ruleCount(t, tc.counter)
+			_, err := dataplane.Round(0, 0, tc.frame)
+			require.NoError(t, err)
+			require.Equal(t, before+1, dataplane.ruleCount(t, tc.counter))
+		})
+	}
 }

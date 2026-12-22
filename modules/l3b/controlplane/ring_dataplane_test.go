@@ -80,7 +80,8 @@ func Test_L3B_RingGoWriterAndCReader(t *testing.T) {
 	}})
 	require.NoError(t, err)
 	sink, err := forwardshm.NewConfig(owner, "sink", []forwardshm.ForwardRule{{
-		Target: "port0", Mode: forwardshm.ModeOut,
+		VlanRanges: filter.VlanRanges{{To: 4095}},
+		Target:     "port0", Mode: forwardshm.ModeOut,
 		Src4s: []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Dst4s: []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 	}})

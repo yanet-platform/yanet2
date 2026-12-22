@@ -620,18 +620,20 @@ func Test_CompatMetabalancerDecap(t *testing.T) {
 	// decap -> l3b -> forward-sink.
 	sinkRules := []forwardshm.ForwardRule{
 		{
-			Target:  "port0",
-			Mode:    forwardshm.ModeOut,
-			Counter: "sink4",
-			Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-			Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+			VlanRanges: filter.VlanRanges{{To: 4095}},
+			Target:     "port0",
+			Mode:       forwardshm.ModeOut,
+			Counter:    "sink4",
+			Src4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+			Dst4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		},
 		{
-			Target:  "port0",
-			Mode:    forwardshm.ModeOut,
-			Counter: "sink6",
-			Src6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
-			Dst6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+			VlanRanges: filter.VlanRanges{{To: 4095}},
+			Target:     "port0",
+			Mode:       forwardshm.ModeOut,
+			Counter:    "sink6",
+			Src6s:      []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+			Dst6s:      []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 		},
 	}
 	sinkHandle, err := newForwardBackend(agent).Update("sink", forward.RuleSet{Compiled: sinkRules})

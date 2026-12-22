@@ -163,54 +163,60 @@ func wireVxlanPipelines(t *testing.T, harness *nativetest.Dataplane, owner *agen
 
 	_, err := newForwardBackend(t, harness, owner).Update("sink", forward.RuleSet{Compiled: []forwardshm.ForwardRule{
 		{
-			Target:  "port0",
-			Mode:    forwardshm.ModeOut,
-			Counter: "sink4",
-			Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-			Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+			VlanRanges: filter.VlanRanges{{To: 4095}},
+			Target:     "port0",
+			Mode:       forwardshm.ModeOut,
+			Counter:    "sink4",
+			Src4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+			Dst4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		},
 		{
-			Target:  "port0",
-			Mode:    forwardshm.ModeOut,
-			Counter: "sink6",
-			Src6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
-			Dst6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+			VlanRanges: filter.VlanRanges{{To: 4095}},
+			Target:     "port0",
+			Mode:       forwardshm.ModeOut,
+			Counter:    "sink6",
+			Src6s:      []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+			Dst6s:      []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 		},
 	}})
 	require.NoError(t, err)
 
 	_, err = newForwardBackend(t, harness, owner).Update("to-tun-in", forward.RuleSet{Compiled: []forwardshm.ForwardRule{
 		{
-			Target:  "tun0",
-			Mode:    forwardshm.ModeIn,
-			Counter: "to_tun_in4",
-			Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-			Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+			VlanRanges: filter.VlanRanges{{To: 4095}},
+			Target:     "tun0",
+			Mode:       forwardshm.ModeIn,
+			Counter:    "to_tun_in4",
+			Src4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+			Dst4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		},
 		{
-			Target:  "tun0",
-			Mode:    forwardshm.ModeIn,
-			Counter: "to_tun_in6",
-			Src6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
-			Dst6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+			VlanRanges: filter.VlanRanges{{To: 4095}},
+			Target:     "tun0",
+			Mode:       forwardshm.ModeIn,
+			Counter:    "to_tun_in6",
+			Src6s:      []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+			Dst6s:      []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 		},
 	}})
 	require.NoError(t, err)
 
 	_, err = newForwardBackend(t, harness, owner).Update("to-tun-out", forward.RuleSet{Compiled: []forwardshm.ForwardRule{
 		{
-			Target:  "tun0",
-			Mode:    forwardshm.ModeOut,
-			Counter: "to_tun_out4",
-			Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-			Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+			VlanRanges: filter.VlanRanges{{To: 4095}},
+			Target:     "tun0",
+			Mode:       forwardshm.ModeOut,
+			Counter:    "to_tun_out4",
+			Src4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+			Dst4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		},
 		{
-			Target:  "tun0",
-			Mode:    forwardshm.ModeOut,
-			Counter: "to_tun_out6",
-			Src6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
-			Dst6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+			VlanRanges: filter.VlanRanges{{To: 4095}},
+			Target:     "tun0",
+			Mode:       forwardshm.ModeOut,
+			Counter:    "to_tun_out6",
+			Src6s:      []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+			Dst6s:      []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 		},
 	}})
 	require.NoError(t, err)
@@ -288,13 +294,15 @@ func wireUnderlayPipeline(t *testing.T, harness *nativetest.Dataplane, owner *ag
 
 	_, err := newForwardBackend(t, harness, owner).Update("underlay-check", forward.RuleSet{Compiled: []forwardshm.ForwardRule{
 		{
-			Target:  "port0",
-			Mode:    forwardshm.ModeOut,
-			Counter: "underlay4",
-			Src4s:   []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4(tunnelSrcIP + "/32")},
-			Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+			VlanRanges: filter.VlanRanges{{To: 4095}},
+			Target:     "port0",
+			Mode:       forwardshm.ModeOut,
+			Counter:    "underlay4",
+			Src4s:      []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4(tunnelSrcIP + "/32")},
+			Dst4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		},
 		{
+			VlanRanges: filter.VlanRanges{{To: 4095}},
 			// Never matches: it only keeps the ip6 filter non-empty,
 			// since the outer header bytes read as an IPv6 source can
 			// never start with 2001:db8:7654:3210.
@@ -413,9 +421,10 @@ func wireL2SinkPipeline(t *testing.T, harness *nativetest.Dataplane, owner *agen
 
 	_, err := newForwardBackend(t, harness, owner).Update("l2-sink", forward.RuleSet{Compiled: []forwardshm.ForwardRule{
 		{
-			Target:  "port0",
-			Mode:    forwardshm.ModeOut,
-			Counter: "l2_sink",
+			VlanRanges: filter.VlanRanges{{To: 4095}},
+			Target:     "port0",
+			Mode:       forwardshm.ModeOut,
+			Counter:    "l2_sink",
 		},
 	}})
 	require.NoError(t, err)

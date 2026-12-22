@@ -131,6 +131,7 @@ func Test_DeleteObject_RefusesLinkedMap(t *testing.T) {
 	dataplane.publish(t, fwMap)
 	any4 := []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}
 	module, err := aclshm.NewConfig(dataplane.owner, "acl0", []aclshm.ACLRule{{
+		Kind:    aclshm.RuleKindL4,
 		Actions: []aclshm.ACLAction{{Kind: aclshm.ActionAllow}}, Src4s: any4, Dst4s: any4,
 	}}, "state", "")
 	require.NoError(t, err)

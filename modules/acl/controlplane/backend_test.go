@@ -20,6 +20,7 @@ func TestACLModuleConfig_RepeatedCompileReturnsAgentCapacity(t *testing.T) {
 	any4 := []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}
 	any6 := []xnetip.BiContiguous{filter.UnspecifiedIPv6}
 	baseRule := aclshm.ACLRule{
+		Kind:          aclshm.RuleKindL4,
 		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		SrcPortRanges: allPorts,

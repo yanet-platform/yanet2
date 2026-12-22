@@ -1141,6 +1141,7 @@ func Test_NAT64_DropsTheOptionsOfAnIPv4Packet(t *testing.T) {
 // the protocol from anywhere to anywhere, and no other.
 func protocolRules(protocol uint8) []aclshm.ACLRule {
 	allow := aclshm.ACLRule{
+		Kind:        aclshm.RuleKindL4,
 		Actions:     []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Src4s:       []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Dst4s:       []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -1149,16 +1150,18 @@ func protocolRules(protocol uint8) []aclshm.ACLRule {
 		ProtoRanges: filter.ProtoRanges{filter.NewProtoRange(protocol, filter.AnySubtype())},
 		Fragment:    filter.FragmentAny,
 	}
-	if protocol == uint8(layers.IPProtocolTCP) || protocol == uint8(layers.IPProtocolUDP) {
-		allow.SrcPortRanges = filter.PortRanges{{From: 0, To: 65535}}
-		allow.DstPortRanges = filter.PortRanges{{From: 0, To: 65535}}
-	}
+	allow.SrcPortRanges = filter.PortRanges{{From: 0, To: 65535}}
+	allow.DstPortRanges = filter.PortRanges{{From: 0, To: 65535}}
 	return append([]aclshm.ACLRule{allow}, aclshm.ACLRule{
-		Actions: []aclshm.ACLAction{{Kind: aclshm.ActionDeny}},
-		Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		Src6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
-		Dst6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+		Kind:          aclshm.RuleKindL4,
+		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionDeny}},
+		Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+		Dst4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+		Src6s:         []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+		Dst6s:         []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+		ProtoRanges:   filter.ProtoRanges{{From: 0, To: 0xffff}},
+		SrcPortRanges: filter.PortRanges{{From: 0, To: 65535}},
+		DstPortRanges: filter.PortRanges{{From: 0, To: 65535}},
 	})
 }
 

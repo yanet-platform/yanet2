@@ -15,14 +15,14 @@
 #     src_port_ranges: [{from: N, to: M}]       # Source port ranges
 #     sources4: [string]                        # IPv4 source addresses (address/mask or CIDR)
 #     sources6: [string]                        # IPv6 source addresses (address/mask or CIDR)
-#     vlan_ranges: [{from: N, to: M}]           # VLAN ranges (0-4095)
 
 rules:
   # ===== BASIC ALLOW/DENY RULES =====
   # Allow UDP 192.0.2.2 -> 192.0.3.1 ports 150-450,600
   # 1
   # add pass udp from 192.0.2.2 to 192.0.3.1 150-450,600
-  - actions:
+  - kind: RULE_KIND_L4
+    actions:
       - kind: ACTION_KIND_PASS
     devices: []
     dst_port_ranges:
@@ -40,12 +40,12 @@ rules:
         to: 65535
     sources4:
       - 192.0.2.2/255.255.255.255
-    vlan_ranges: []
 
   # Deny UDP 192.0.2.99 -> 192.0.3.1 port 600
   # 2
   # add deny udp from 192.0.2.99 to 192.0.3.1 600
-  - actions:
+  - kind: RULE_KIND_L4
+    actions:
       - kind: ACTION_KIND_DENY
     devices: []
     dst_port_ranges:
@@ -61,13 +61,13 @@ rules:
         to: 65535
     sources4:
       - 192.0.2.99/255.255.255.255
-    vlan_ranges: []
 
   # ===== PROTOCOL-SPECIFIC RULES =====
   # Allow TCP SYN (setup flag)
   # 3
   # add pass tcp from 192.0.2.2 to 192.0.3.1 600 tcpflags syn
-  - actions:
+  - kind: RULE_KIND_L4
+    actions:
       - kind: ACTION_KIND_PASS
     devices:
       - name: ""
@@ -210,12 +210,12 @@ rules:
         to: 65535
     sources4:
       - 192.0.2.2/255.255.255.255
-    vlan_ranges: []
 
   # Deny TCP RST
   # 4
   # add deny tcp from any to any tcpflags rst
-  - actions:
+  - kind: RULE_KIND_L4
+    actions:
       - kind: ACTION_KIND_DENY
     devices:
       - name: ""
@@ -298,12 +298,12 @@ rules:
       - 0.0.0.0/0.0.0.0
     sources6:
       - "::/::"
-    vlan_ranges: []
 
   # Allow ICMP Echo
   # 5
   # add pass icmp from 192.0.2.2 to 192.0.3.1 icmptypes 8
-  - actions:
+  - kind: RULE_KIND_L4
+    actions:
       - kind: ACTION_KIND_PASS
     devices:
       - name: ""
@@ -320,13 +320,13 @@ rules:
         to: 65535
     sources4:
       - 192.0.2.2/255.255.255.255
-    vlan_ranges: []
 
   # ===== SUBNET VALIDATION =====
   # Allow subnet 192.0.2.0/24
   # 6
   # add pass udp from 192.0.2.0/24 to 192.0.3.1 600
-  - actions:
+  - kind: RULE_KIND_L4
+    actions:
       - kind: ACTION_KIND_PASS
     devices:
       - name: ""
@@ -343,12 +343,12 @@ rules:
         to: 65535
     sources4:
       - 192.0.2.0/255.255.255.0
-    vlan_ranges: []
 
   # Deny subnet 192.0.99.0/24
   # 7
   # add deny udp from 192.0.99.0/24 to any
-  - actions:
+  - kind: RULE_KIND_L4
+    actions:
       - kind: ACTION_KIND_DENY
     devices:
       - name: ""
@@ -367,13 +367,13 @@ rules:
         to: 65535
     sources4:
       - 192.0.99.0/255.255.255.0
-    vlan_ranges: []
 
   # ===== IPv6 RULES =====
   # Allow TCPv6
   # 8
   # add pass tcp from 2001:db8::1 to 2001:db8::2 600
-  - actions:
+  - kind: RULE_KIND_L4
+    actions:
       - kind: ACTION_KIND_PASS
     devices:
       - name: ""
@@ -390,12 +390,12 @@ rules:
         to: 65535
     sources6:
       - 2001:db8::1/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
-    vlan_ranges: []
 
   # Allow ICMPv6 Echo
   # 9
   # add pass ipv6-icmp from 2001:db8::1 to 2001:db8::2 icmp6types 128,129
-  - actions:
+  - kind: RULE_KIND_L4
+    actions:
       - kind: ACTION_KIND_PASS
     devices:
       - name: ""
@@ -414,12 +414,12 @@ rules:
         to: 65535
     sources6:
       - 2001:db8::1/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
-    vlan_ranges: []
 
   # Deny UDPv6
   # 10
   # add deny udp from 2001:db8::99 to 2001:db8::2 600
-  - actions:
+  - kind: RULE_KIND_L4
+    actions:
       - kind: ACTION_KIND_DENY
     devices:
       - name: ""
@@ -436,13 +436,13 @@ rules:
         to: 65535
     sources6:
       - 2001:db8::99/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
-    vlan_ranges: []
 
   # ===== OVERLAPPING RULES =====
   # Rule pyramid (ordered from most specific to most general)
   # 11
   # add pass udp from 192.0.2.0/31 to any 100-200
-  - actions:
+  - kind: RULE_KIND_L4
+    actions:
       - kind: ACTION_KIND_PASS
     devices:
       - name: ""
@@ -461,11 +461,11 @@ rules:
         to: 65535
     sources4:
       - 192.0.2.0/255.255.255.254
-    vlan_ranges: []
 
   # 12
   # add deny udp from 192.0.2.0/28 to any
-  - actions:
+  - kind: RULE_KIND_L4
+    actions:
       - kind: ACTION_KIND_DENY
     devices:
       - name: ""
@@ -484,11 +484,11 @@ rules:
         to: 65535
     sources4:
       - 192.0.2.0/255.255.255.240
-    vlan_ranges: []
 
   # 13
   # add pass udp from 192.0.2.0/24 to any
-  - actions:
+  - kind: RULE_KIND_L4
+    actions:
       - kind: ACTION_KIND_PASS
     devices:
       - name: ""
@@ -507,11 +507,11 @@ rules:
         to: 65535
     sources4:
       - 192.0.2.0/255.255.255.0
-    vlan_ranges: []
 
   # 14
   # add deny udp from 192.0.0.0/16 to any
-  - actions:
+  - kind: RULE_KIND_L4
+    actions:
       - kind: ACTION_KIND_DENY
     devices:
       - name: ""
@@ -530,7 +530,6 @@ rules:
         to: 65535
     sources4:
       - 192.0.0.0/255.255.0.0
-    vlan_ranges: []
 # # ===== DEFAULT DENY =====
 #   - action: Deny
 #     counter: ""
@@ -550,4 +549,3 @@ rules:
 #       - 0.0.0.0/0.0.0.0
 #     sources6:
 #       - '::/0'
-#     vlan_ranges: []

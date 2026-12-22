@@ -63,14 +63,18 @@ type datasetRange struct {
 // datasetRule mirrors the JSON schema of ruleset dumps accepted by the
 // ACL CLI, so real dumps load without conversion.
 type datasetRule struct {
-	Actions []struct {
+	Kind          string   `json:"kind"`
+	Sources4      []string `json:"sources4"`
+	Sources6      []string `json:"sources6"`
+	Destinations4 []string `json:"destinations4"`
+	Destinations6 []string `json:"destinations6"`
+	Actions       []struct {
 		Kind string `json:"kind"`
 	} `json:"actions"`
 	Counter string `json:"counter"`
 	Devices []struct {
 		Name string `json:"name"`
 	} `json:"devices"`
-	VlanRanges    []datasetRange `json:"vlan_ranges"`
 	Srcs          []string       `json:"srcs"`
 	Dsts          []string       `json:"dsts"`
 	ProtoRanges   []datasetRange `json:"proto_ranges"`
@@ -127,6 +131,16 @@ func convertDatasetRule(t testing.TB, raw datasetRule) aclshm.ACLRule {
 		Counter:  raw.Counter,
 		Fragment: filter.Fragment(raw.Fragment.Kind),
 	}
+	switch raw.Kind {
+	case "RULE_KIND_L2":
+		rule.Kind = aclshm.RuleKindL2
+	case "RULE_KIND_L3":
+		rule.Kind = aclshm.RuleKindL3
+	case "RULE_KIND_L4":
+		rule.Kind = aclshm.RuleKindL4
+	default:
+		t.Fatalf("invalid ACL rule kind %q", raw.Kind)
+	}
 	for _, action := range raw.Actions {
 		rule.Actions = append(
 			rule.Actions,
@@ -138,8 +152,8 @@ func convertDatasetRule(t testing.TB, raw datasetRule) aclshm.ACLRule {
 			rule.Devices, filter.Device{Name: device.Name},
 		)
 	}
-	// Vlan ranges from older clients are ignored: the module classifies
-	// IP traffic only.
+	raw.Srcs = append(append(raw.Srcs, raw.Sources4...), raw.Sources6...)
+	raw.Dsts = append(append(raw.Dsts, raw.Destinations4...), raw.Destinations6...)
 	for _, address := range raw.Srcs {
 		if strings.Contains(address, ":") {
 			rule.Src6s = append(rule.Src6s, datasetNet6(t, address))
@@ -287,13 +301,23 @@ func generateDatasetRules(count int) []aclshm.ACLRule {
 		}
 	}
 
+	// anyPorts is the explicit whole port domain of an unrestricted side:
+	// an empty side matches nothing.
+	var anyPorts = filter.PortRanges{{From: 0, To: 65535}}
+
 	rules := make([]aclshm.ACLRule, 0, count+1)
 	for idx := range count {
 		rule := aclshm.ACLRule{
+			Kind:        aclshm.RuleKindL4,
 			Counter:     fmt.Sprintf("dataset_%d", idx),
 			Actions:     action(),
 			ProtoRanges: []filter.ProtoRange{proto()},
 		}
+
+		// The source port side is unrestricted: the wildcard is
+		// spelled explicitly, since an empty set matches nothing and
+		// the dataset must keep exercising its matched paths.
+		rule.SrcPortRanges = anyPorts
 
 		switch pick := r.IntN(1000); {
 		case pick < 2:
@@ -326,15 +350,19 @@ func generateDatasetRules(count int) []aclshm.ACLRule {
 	}
 
 	rules = append(rules, aclshm.ACLRule{
+		Kind:    aclshm.RuleKindL4,
 		Counter: "dataset_catch_all",
 		Actions: []aclshm.ACLAction{
 			{Kind: uint32(aclshm.ActionCount)},
 			{Kind: uint32(aclshm.ActionDeny)},
 		},
-		Src4s: []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		Dst4s: []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		Src6s: []xnetip.BiContiguous{filter.UnspecifiedIPv6},
-		Dst6s: []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+		Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+		Dst4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+		Src6s:         []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+		Dst6s:         []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+		ProtoRanges:   filter.ProtoRanges{{From: 0, To: 0xffff}},
+		SrcPortRanges: filter.PortRanges{{From: 0, To: 65535}},
+		DstPortRanges: filter.PortRanges{{From: 0, To: 65535}},
 	})
 	return rules
 }
@@ -761,10 +789,11 @@ func wireACLTopoPipeline(tb testing.TB, h *nativetest.Dataplane, agent *nativeag
 	for _, deviceIdx := range datasetTopoACLDevices {
 		dev := datasetTopoDevices[deviceIdx]
 		sinkRules = append(sinkRules, forwardshm.ForwardRule{
-			Target:  dev,
-			Mode:    forwardshm.ModeOut,
-			Counter: "sink_" + dev,
-			Devices: filter.Devices{{Name: dev}},
+			VlanRanges: filter.VlanRanges{{To: 4095}},
+			Target:     dev,
+			Mode:       forwardshm.ModeOut,
+			Counter:    "sink_" + dev,
+			Devices:    filter.Devices{{Name: dev}},
 		})
 	}
 	forwardtest.PublishSink(tb, h, agent, sinkName, sinkRules)

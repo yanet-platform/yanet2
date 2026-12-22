@@ -42,6 +42,7 @@ func wideSource(idx int) string {
 func wideRule(idx int) aclshm.ACLRule {
 	port := uint16(widePortBase + idx)
 	return aclshm.ACLRule{
+		Kind:          aclshm.RuleKindL4,
 		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionCount}, {Kind: aclshm.ActionAllow}},
 		Counter:       wideCounter(idx),
 		Devices:       filter.Devices{{Name: "port0"}},

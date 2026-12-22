@@ -9,7 +9,7 @@
  */
 
 import yaml from 'js-yaml';
-import { ActionKind } from '@yanet/core/api/acl';
+import { ActionKind, RuleKind, RULE_KIND_FROM_NAME, FRAGMENT_KIND_FROM_NAME } from '@yanet/core/api/acl';
 import type { Rule } from '@yanet/core/api/acl';
 import { partitionCidrsToTyped } from './parseHelpers';
 
@@ -20,6 +20,8 @@ interface YamlAction {
 
 /** Raw shape of a rule entry in the YAML schema. */
 interface YamlRule {
+    kind?: unknown;
+    fragment?: unknown;
     srcs?: unknown;
     dsts?: unknown;
     sources4?: unknown;
@@ -29,7 +31,6 @@ interface YamlRule {
     src_port_ranges?: unknown;
     dst_port_ranges?: unknown;
     proto_ranges?: unknown;
-    vlan_ranges?: unknown;
     devices?: unknown;
     counter?: unknown;
     actions?: unknown;
@@ -64,6 +65,17 @@ const rangesFromObjects = (val: unknown): Array<{ from: number; to: number }> =>
     return results;
 };
 
+/** Only omitted kinds may fall back to the protobuf default. */
+const readKind = <T extends number>(raw: unknown, names: Readonly<Record<string, T>>, field: string): T | undefined => {
+    if (raw === undefined) return undefined;
+    if (typeof raw === 'string' && Object.prototype.hasOwnProperty.call(names, raw)) return names[raw];
+    if (typeof raw === 'number') {
+        const value = Object.values(names).find(n => n === raw);
+        if (value !== undefined) return value;
+    }
+    throw new Error(`Unknown ${field} value`);
+};
+
 const convertRow = (r: unknown): Rule => {
     if (!r || typeof r !== 'object') return {};
     const row = r as YamlRule;
@@ -82,7 +94,6 @@ const convertRow = (r: unknown): Rule => {
     const src_port_ranges = rangesFromObjects(row.src_port_ranges);
     const dst_port_ranges = rangesFromObjects(row.dst_port_ranges);
     const proto_ranges = rangesFromObjects(row.proto_ranges);
-    const vlan_ranges = rangesFromObjects(row.vlan_ranges);
 
     const devicesRaw = Array.isArray(row.devices) ? row.devices as unknown[] : [];
     const devices = devicesRaw
@@ -102,7 +113,29 @@ const convertRow = (r: unknown): Rule => {
         })
         .filter((a): a is { kind: ActionKind } => a !== null);
 
+    const kind = readKind(row.kind, RULE_KIND_FROM_NAME, 'kind');
+    if (!kind) throw new Error('A rule kind is required');
+    let fragment: Rule['fragment'];
+    if (row.fragment != null) {
+        if (typeof row.fragment !== 'object' || Array.isArray(row.fragment)) {
+            throw new Error('Expected a fragment object');
+        }
+        const raw = (row.fragment as { kind?: unknown }).kind;
+        fragment = { kind: readKind(raw, FRAGMENT_KIND_FROM_NAME, 'fragment.kind') };
+    }
+
+    if (kind === RuleKind.RULE_KIND_L2 && (sources.v4.length || sources.v6.length ||
+        destinations.v4.length || destinations.v6.length)) {
+        throw new Error('L2 rules cannot contain networks');
+    }
+    if (kind !== RuleKind.RULE_KIND_L4 &&
+        (proto_ranges.length || src_port_ranges.length || dst_port_ranges.length || fragment?.kind)) {
+        throw new Error('Protocol, port and fragment conditions require L4');
+    }
+
     return {
+        kind,
+        fragment,
         sources4: sources.v4,
         sources6: sources.v6,
         destinations4: destinations.v4,
@@ -110,7 +143,6 @@ const convertRow = (r: unknown): Rule => {
         src_port_ranges,
         dst_port_ranges,
         proto_ranges,
-        vlan_ranges,
         devices,
         counter,
         actions,
@@ -134,7 +166,12 @@ const convertRulesChunked = (rawRules: unknown[]): Promise<Rule[]> => {
                     reject(new Error(`rules[${idx}].transports is unsupported in ACL files. Use proto_ranges instead.`));
                     return;
                 }
-                results[idx] = convertRow(row);
+                try {
+                    results[idx] = convertRow(row);
+                } catch (err) {
+                    reject(new Error(`rules[${idx}]: ${(err as Error).message}`));
+                    return;
+                }
             }
             offset = end;
 

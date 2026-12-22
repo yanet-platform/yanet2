@@ -12,6 +12,7 @@ import (
 
 	"github.com/yanet-platform/xnetip"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
@@ -95,13 +96,15 @@ func TestUpdateConfigRejectsOutOfClassMasks(t *testing.T) {
 		{
 			name: "non-contiguous IPv4 source mask",
 			rule: &mirrorpb.Rule{
-				Action:   &mirrorpb.Action{Target: "device0"},
-				Sources4: []*commonpb.IPv4Network{v4net("192.0.2.0/255.0.255.0")},
+				VlanRanges: []*filterpb.VlanRange{{To: 4095}},
+				Action:     &mirrorpb.Action{Target: "device0"},
+				Sources4:   []*commonpb.IPv4Network{v4net("192.0.2.0/255.0.255.0")},
 			},
 		},
 		{
 			name: "IPv6 destination mask with a hole inside a half",
 			rule: &mirrorpb.Rule{
+				VlanRanges:    []*filterpb.VlanRange{{To: 4095}},
 				Action:        &mirrorpb.Action{Target: "device0"},
 				Destinations6: []*commonpb.IPv6Network{v6net("2001:db8::/ffff:0:ffff::")},
 			},
@@ -133,8 +136,9 @@ func TestUpdateConfigAcceptsV6MaskHoleAtHalfBoundary(t *testing.T) {
 		Name: "config",
 		Rules: []*mirrorpb.Rule{
 			{
-				Action:   &mirrorpb.Action{Target: "device0"},
-				Sources6: []*commonpb.IPv6Network{v6net(network)},
+				VlanRanges: []*filterpb.VlanRange{{To: 4095}},
+				Action:     &mirrorpb.Action{Target: "device0"},
+				Sources6:   []*commonpb.IPv6Network{v6net(network)},
 			},
 		},
 	})
@@ -154,6 +158,7 @@ func TestUpdateConfigPreservesWithinFamilyNetworkOrder(t *testing.T) {
 		Name: "config",
 		Rules: []*mirrorpb.Rule{
 			{
+				VlanRanges:    []*filterpb.VlanRange{{To: 4095}},
 				Action:        &mirrorpb.Action{Target: "device0"},
 				Sources4:      []*commonpb.IPv4Network{v4net("192.0.2.0/24"), v4net("10.0.0.0/8")},
 				Sources6:      []*commonpb.IPv6Network{v6net("2001:db8:1::/48"), v6net("2001:db8::/32")},
@@ -212,7 +217,7 @@ func newNativeService(t *testing.T, agentMemory datasize.ByteSize) *mirror.Mirro
 func Test_MirrorService_UpdateConfig_ReportsRefusalStatuses(t *testing.T) {
 	counted := make([]*mirrorpb.Rule, 8192)
 	for idx := range counted {
-		counted[idx] = &mirrorpb.Rule{Action: &mirrorpb.Action{Target: "port0", Counter: fmt.Sprintf("counter-%d", idx)}}
+		counted[idx] = &mirrorpb.Rule{VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Action: &mirrorpb.Action{Target: "port0", Counter: fmt.Sprintf("counter-%d", idx)}}
 	}
 
 	cases := []struct {
@@ -229,13 +234,13 @@ func Test_MirrorService_UpdateConfig_ReportsRefusalStatuses(t *testing.T) {
 		{
 			name:        "over-long counter name",
 			agentMemory: 16 * datasize.MB,
-			rules:       []*mirrorpb.Rule{{Action: &mirrorpb.Action{Target: "port0", Counter: strings.Repeat("c", 128)}}},
+			rules:       []*mirrorpb.Rule{{VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Action: &mirrorpb.Action{Target: "port0", Counter: strings.Repeat("c", 128)}}},
 			code:        codes.InvalidArgument,
 		},
 		{
 			name:        "unknown mode",
 			agentMemory: 16 * datasize.MB,
-			rules:       []*mirrorpb.Rule{{Action: &mirrorpb.Action{Target: "port0", Mode: mirrorpb.MirrorMode(7)}}},
+			rules:       []*mirrorpb.Rule{{VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Action: &mirrorpb.Action{Target: "port0", Mode: mirrorpb.MirrorMode(7)}}},
 			code:        codes.InvalidArgument,
 		},
 		{

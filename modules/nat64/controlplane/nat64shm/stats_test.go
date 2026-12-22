@@ -9,6 +9,7 @@ import (
 	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
 
+	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
@@ -136,7 +137,7 @@ func Test_MalformedPackets_RefusesUnpublishedName(t *testing.T) {
 	dataplane := newNAT64Dataplane(t)
 	dataplane.publish(t, "nat64-0", configOfSizes(1, 1))
 	forward, err := forwardshm.NewConfig(
-		dataplane.owner, "forward-only", []forwardshm.ForwardRule{{Target: "port0", Counter: "forward-only"}},
+		dataplane.owner, "forward-only", []forwardshm.ForwardRule{{VlanRanges: filter.VlanRanges{{To: 4095}}, Target: "port0", Counter: "forward-only"}},
 	)
 	require.NoError(t, err)
 	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{forward}, dataplane.deliver()))

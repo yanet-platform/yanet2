@@ -1,10 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useDrawerFlush, useDrawerKeyboard } from '@yanet/core/hooks';
-import { ActionKind, ACTION_KIND_LABELS } from '@yanet/core/api/acl';
+import { ActionKind, ACTION_KIND_LABELS, RuleKind, isFragmentFrag } from '@yanet/core/api/acl';
 import { TrashIcon, RuleDrawerHeadActions, RuleDrawerFootActions, ruleDrawerFootMeta } from '@yanet/core/components/draft';
 import type { RuleDraft, RuleItem } from './types';
 import { emptyDraft } from './types';
-import { itemToDraft, defaultCounterName, draftToRule, expandRule, deadReasonText } from './hooks';
+import { itemToDraft, defaultCounterName, draftToRule, expandRule, deadReasonText, validPortInput } from './hooks';
 import { isValidCidr, isValidDeviceName } from '@yanet/core/utils';
 import ChipInput from './ChipInput';
 import type { ChipInputHandle } from './ChipInput';
@@ -79,12 +79,17 @@ const RuleDrawer = React.forwardRef<RuleDrawerHandle, RuleDrawerProps>(({
         setIsDirty(true);
     };
 
+    const isL4 = draft.kind === RuleKind.RULE_KIND_L4;
+    const validSrc = !isL4 || validPortInput(draft.srcPortRaw);
+    const validDst = !isL4 || validPortInput(draft.dstPortRaw);
+    const canApply = !!draft.kind && validSrc && validDst;
     const { handleApply } = useDrawerFlush({
         draft,
         setDraft,
         onSave,
         refs: { deviceNames: deviceNamesRef, sourceCidrs: sourceCidrsRef, dstCidrs: dstCidrsRef },
         handleRef: ref,
+        canApply,
         open,
     });
 
@@ -96,7 +101,7 @@ const RuleDrawer = React.forwardRef<RuleDrawerHandle, RuleDrawerProps>(({
         onClose();
     };
 
-    useDrawerKeyboard({ open, onClose: handleClose, onApply: handleApply });
+    useDrawerKeyboard({ open, onClose: handleClose, onApply: handleApply, canApply });
 
     const addAction = (kind: ActionKind): void => {
         updateField('actions', [...draft.actions, kind]);
@@ -116,12 +121,11 @@ const RuleDrawer = React.forwardRef<RuleDrawerHandle, RuleDrawerProps>(({
     const hasNoTerminal = draft.actions.length > 0 && terminalIdx === -1;
     const hasUnreachable = terminalIdx !== -1 && terminalIdx < draft.actions.length - 1;
 
-    // Compute classification from draft on every render (cheap).
-    const draftClassification = (() => {
-        const rule = draftToRule(draft);
-        const { isL2, isDead, isDeadIp, isDeadProto } = expandRule(rule);
-        return { isL2, isDead, isDeadIp, isDeadProto };
-    })();
+    const draftClassification = canApply ? expandRule(draftToRule(draft)) : undefined;
+    const networkHint = 'Only families with both source and destination ranges match.';
+    const portHint = isFragmentFrag(draft.fragment)
+        ? 'Ports are ignored for non-initial fragments.'
+        : 'Empty excludes TCP and UDP. Use 0-65535 for any port.';
 
     return (
         <DrawerShell
@@ -132,7 +136,7 @@ const RuleDrawer = React.forwardRef<RuleDrawerHandle, RuleDrawerProps>(({
                 {mode === 'add' ? 'New rule' : (
                     <>Edit rule <span className="yn-drawer__rule-num">#{ruleItem?.index !== undefined ? ruleItem.index + 1 : ''}</span></>
                 )}
-                {draftClassification.isDead && (
+                {draftClassification?.isDead && (
                     <span
                         className="acl-rule-badge acl-rule-badge--dead"
                         title={deadReasonText(draftClassification)}
@@ -140,10 +144,10 @@ const RuleDrawer = React.forwardRef<RuleDrawerHandle, RuleDrawerProps>(({
                         dead
                     </span>
                 )}
-                {!draftClassification.isDead && draftClassification.isL2 && (
+                {draftClassification?.isL2 && !draftClassification.isDead && (
                     <span
                         className="acl-rule-badge acl-rule-badge--l2"
-                        title="No IP filter — matches L2 frames per VLAN/device"
+                        title="No IP filter — matches L2 frames per device"
                     >
                         L2
                     </span>
@@ -160,8 +164,19 @@ const RuleDrawer = React.forwardRef<RuleDrawerHandle, RuleDrawerProps>(({
             footActions={<RuleDrawerFootActions
                 onCancel={handleClose}
                 onApply={handleApply}
+                applyDisabled={!canApply}
             />}
         >
+            <label className="yn-field">
+                <span className="yn-field__label">Rule kind</span>
+                <select className="yn-input" value={draft.kind ?? 0}
+                    onChange={event => updateField('kind', Number(event.target.value) as RuleKind)}>
+                    <option value={0} disabled>Select a rule kind</option>
+                    <option value={RuleKind.RULE_KIND_L2}>L2 · Device</option>
+                    <option value={RuleKind.RULE_KIND_L3}>L3 · Add IP address pairs</option>
+                    <option value={RuleKind.RULE_KIND_L4}>L4 · Add transport conditions</option>
+                </select>
+            </label>
             <section className="yn-section">
                 <div className="yn-section-h">Actions</div>
                 <div className="yn-section__body">
@@ -242,7 +257,7 @@ const RuleDrawer = React.forwardRef<RuleDrawerHandle, RuleDrawerProps>(({
                 </div>
             </section>
 
-            <section className="yn-section">
+            {draft.kind !== RuleKind.RULE_KIND_L2 && <section className="yn-section">
                 <div className="yn-section-h">Match — addresses</div>
                 <div className="yn-section__body">
                     <div className="yn-fgrid">
@@ -271,7 +286,7 @@ const RuleDrawer = React.forwardRef<RuleDrawerHandle, RuleDrawerProps>(({
                                 kind="cidr"
                                 validator={isValidCidr}
                             />
-                            <span className="yn-field__hint">Empty = no IP match.</span>
+                            <span className="yn-field__hint">{networkHint}</span>
                         </div>
                         <div className="yn-field">
                             <label className="yn-field__label">
@@ -298,13 +313,13 @@ const RuleDrawer = React.forwardRef<RuleDrawerHandle, RuleDrawerProps>(({
                                 kind="cidr"
                                 validator={isValidCidr}
                             />
-                            <span className="yn-field__hint">Empty = no IP match.</span>
+                            <span className="yn-field__hint">{networkHint}</span>
                         </div>
                     </div>
                 </div>
-            </section>
+            </section>}
 
-            <section className="yn-section">
+            {isL4 && <section className="yn-section">
                 <div className="yn-section-h">Match — ports and protocols</div>
                 <div className="yn-section__body">
                     <div className="yn-fgrid">
@@ -313,20 +328,24 @@ const RuleDrawer = React.forwardRef<RuleDrawerHandle, RuleDrawerProps>(({
                             <input
                                 className="yn-input yn-input--mono"
                                 placeholder="0-65535"
+                                aria-invalid={!validSrc}
                                 value={draft.srcPortRaw}
                                 onChange={e => updateField('srcPortRaw', e.target.value)}
                             />
-                            <span className="yn-field__hint">e.g. <code>80</code>, <code>80-90</code>, <code>80, 443</code>. Empty = any.</span>
+                            {!validSrc && <span role="alert">Enter ports from 0 to 65535 or ascending ranges, separated by commas.</span>}
+                            <span className="yn-field__hint">e.g. <code>80</code>, <code>80-90</code>, <code>80, 443</code>. {portHint}</span>
                         </div>
                         <div className="yn-field">
                             <label className="yn-field__label">Dst port ranges</label>
                             <input
                                 className="yn-input yn-input--mono"
                                 placeholder="0-65535"
+                                aria-invalid={!validDst}
                                 value={draft.dstPortRaw}
                                 onChange={e => updateField('dstPortRaw', e.target.value)}
                             />
-                            <span className="yn-field__hint">e.g. <code>80</code>, <code>443</code>, <code>8080-8443</code>. Empty = any.</span>
+                            {!validDst && <span role="alert">Enter ports from 0 to 65535 or ascending ranges, separated by commas.</span>}
+                            <span className="yn-field__hint">e.g. <code>80</code>, <code>443</code>, <code>8080-8443</code>. {portHint}</span>
                         </div>
                     </div>
                     <div className="yn-field">
@@ -351,7 +370,7 @@ const RuleDrawer = React.forwardRef<RuleDrawerHandle, RuleDrawerProps>(({
                         />
                         <span className="yn-field__hint">
                             Encoded as <code>(ip_proto &lt;&lt; 8) | subtype</code>.
-                            TCP=<code>1536-1791</code>, UDP=<code>4352-4607</code>, ICMP=<code>256-511</code>.
+                            TCP=<code>1536-1791</code>, UDP=<code>4352-4607</code>, ICMP=<code>256-511</code>.{' '}
                             Empty = no match.
                         </span>
                         <div className="acl-proto-presets">
@@ -382,23 +401,11 @@ const RuleDrawer = React.forwardRef<RuleDrawerHandle, RuleDrawerProps>(({
                         </div>
                     </div>
                 </div>
-            </section>
+            </section>}
 
             <section className="yn-section">
                 <div className="yn-section-h">Match — L2 / device</div>
                 <div className="yn-section__body">
-                    <div className="yn-field">
-                        <label className="yn-field__label">VLAN ranges</label>
-                        <input
-                            className="yn-input yn-input--mono"
-                            placeholder="0-4095"
-                            value={draft.vlanRaw}
-                            onChange={e => updateField('vlanRaw', e.target.value)}
-                        />
-                        <span className="yn-field__hint">
-                            Single <code>100</code>, range <code>100-200</code>, list <code>100, 200, 300-400</code>. Empty = all VLANs.
-                        </span>
-                    </div>
                     <div className="yn-field">
                         <label className="yn-field__label">
                             Devices

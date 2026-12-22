@@ -47,7 +47,7 @@ export const emptyDraft = (): RuleDraft => ({
     mode: ForwardMode.NONE,
     counter: '',
     deviceNames: [],
-    vlansRaw: '',
+    vlansRaw: '0-4095',
     sourceCidrs: [],
     dstCidrs: [],
 });

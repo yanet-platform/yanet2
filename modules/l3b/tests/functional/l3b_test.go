@@ -74,18 +74,20 @@ func setupL3bHarness(
 func catchAllForwardRules(device string) []forwardshm.ForwardRule {
 	return []forwardshm.ForwardRule{
 		{
-			Target:  device,
-			Mode:    forwardshm.ModeOut,
-			Counter: "sink4",
-			Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-			Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+			VlanRanges: filter.VlanRanges{{To: 4095}},
+			Target:     device,
+			Mode:       forwardshm.ModeOut,
+			Counter:    "sink4",
+			Src4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+			Dst4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		},
 		{
-			Target:  device,
-			Mode:    forwardshm.ModeOut,
-			Counter: "sink6",
-			Src6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
-			Dst6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+			VlanRanges: filter.VlanRanges{{To: 4095}},
+			Target:     device,
+			Mode:       forwardshm.ModeOut,
+			Counter:    "sink6",
+			Src6s:      []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+			Dst6s:      []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 		},
 	}
 }

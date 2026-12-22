@@ -20,9 +20,8 @@ const (
 	ModeOut  ForwardMode = 2
 )
 
-// ForwardRule matches a packet by its device and VLAN sets, an empty one
-// matching any, and by both network sides of the packet's family; a rule
-// without networks matches by device and VLAN alone.
+// ForwardRule requires VLAN membership and, for IP rules, a complete
+// address pair. An empty device list selects every device.
 type ForwardRule struct {
 	// Target names the device the in and out modes send a packet to.
 	Target string

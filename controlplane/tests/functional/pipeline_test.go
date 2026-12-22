@@ -66,6 +66,7 @@ func publishACL(t *testing.T, agent *testAgent, name string) {
 
 	backend := agent.ACL
 	rule := aclshm.ACLRule{
+		Kind:          aclshm.RuleKindL4,
 		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},

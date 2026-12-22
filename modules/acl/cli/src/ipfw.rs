@@ -6,11 +6,11 @@ use core::{
 };
 
 use commonpb::pb::{IPv4Network, IPv6Network};
-use filterpb::pb::{FragmentKind, PortRange, ProtoRange, VlanRange};
+use filterpb::pb::{FragmentKind, PortRange, ProtoRange};
 use netip::{IpNetwork, fmt::Compact};
 use ync::output::{Paint, Painted};
 
-use crate::aclpb::{ActionKind, Rule};
+use crate::aclpb::{ActionKind, Rule, RuleKind};
 
 /// The colour role of one token of a rule line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +47,9 @@ pub struct RuleLine<'a> {
     has4: bool,
     has6: bool,
     layer2: bool,
+    /// A port side the rule leaves empty while its protocols resolve
+    /// through the ports: the side matches nothing and renders `none`.
+    portless: bool,
     /// The rule matches no packet and is dimmed as a whole.
     dead: bool,
 }
@@ -58,30 +61,27 @@ impl<'a> RuleLine<'a> {
             .iter()
             .position(|action| action.kind == ActionKind::Pass as i32 || action.kind == ActionKind::Deny as i32);
 
-        let src = Side::new(&rule.sources4, &rule.sources6, true, true);
-        let dst = Side::new(&rule.destinations4, &rule.destinations6, true, true);
-        let (src4, src6) = (src.nets().any(|net| net.is_ipv4()), src.nets().any(|net| net.is_ipv6()));
-        let (dst4, dst6) = (dst.nets().any(|net| net.is_ipv4()), dst.nets().any(|net| net.is_ipv6()));
-
-        let has4 = src4 && dst4;
-        let has6 = src6 && dst6;
-        let layer2 = !(src4 || src6 || dst4 || dst6);
+        let kind = RuleKind::try_from(rule.kind).unwrap_or(RuleKind::Unspecified);
+        let has4 = !rule.sources4.is_empty() && !rule.destinations4.is_empty();
+        let has6 = !rule.sources6.is_empty() && !rule.destinations6.is_empty();
+        let layer2 = kind == RuleKind::L2;
         let fragment = rule.fragment.as_ref().map_or(FragmentKind::Any, |fragment| {
             FragmentKind::try_from(fragment.kind).unwrap_or(FragmentKind::Any)
         });
-        let no_protocols = !protocols_matchable(&rule.proto_ranges);
-        // A fragment rule leaves port matching, so its ports restrict nothing.
-        let ports =
-            fragment != FragmentKind::Frag && (has_ports(&rule.src_port_ranges) || has_ports(&rule.dst_port_ranges));
-        let no_vlans = !rule.vlan_ranges.is_empty() && rule.vlan_ranges.iter().all(|r| r.from > r.to);
-        let dead = no_vlans
-            || (!layer2 && (!(has4 || has6) || no_protocols || (ports && !protocols_with_ports(&rule.proto_ranges))));
+        let portless = kind == RuleKind::L4
+            && fragment != FragmentKind::Frag
+            && protocols_with_ports(&rule.proto_ranges)
+            && (rule.src_port_ranges.is_empty() || rule.dst_port_ranges.is_empty());
+        let dead = kind == RuleKind::Unspecified
+            || (!layer2 && !(has4 || has6))
+            || (kind == RuleKind::L4 && !protocols_matchable(&rule.proto_ranges, fragment, portless));
 
         Self {
             rule,
             colored,
             terminal,
             fragment,
+            portless,
             has4,
             has6,
             layer2,
@@ -170,12 +170,9 @@ impl Display for RuleLine<'_> {
         if self.layer2 {
             out.token(Tone::Keyword, "layer2")?;
             self.write_devices(&mut out)?;
-            write_vlans(&mut out, &rule.vlan_ranges)?;
             return self.write_options(&mut out);
         }
 
-        // A dead rule shows every network, a live one only the families it
-        // matches.
         let with4 = self.has4 || self.dead;
         let with6 = self.has6 || self.dead;
         let src = Side::new(&rule.sources4, &rule.sources6, with4, with6);
@@ -189,15 +186,18 @@ impl Display for RuleLine<'_> {
             _ => None,
         };
 
-        let protocols = Protocols::new(&rule.proto_ranges);
-        let class = protocols.class();
+        let protocols = Protocols::new(&rule.proto_ranges, self.fragment);
+        let class = if rule.kind == RuleKind::L3 as i32 {
+            Class::All
+        } else {
+            protocols.class()
+        };
         match family {
             Some(family) if class == Class::All => out.token(Tone::Plain, family)?,
             _ => protocols.write_slot(class, &mut out)?,
         }
 
-        // A later fragment carries no transport header, so the ports and the
-        // header conditions of a fragment rule match on payload bytes.
+        // Ports are ignored for non-initial fragments.
         let ports = if self.fragment == FragmentKind::Frag {
             Tone::Muted
         } else {
@@ -206,12 +206,11 @@ impl Display for RuleLine<'_> {
 
         out.token(Tone::Keyword, "from")?;
         src.write(&mut out)?;
-        write_ports(&mut out, &rule.src_port_ranges, ports)?;
+        write_ports(&mut out, &rule.src_port_ranges, ports, self.portless)?;
         out.token(Tone::Keyword, "to")?;
         dst.write(&mut out)?;
-        write_ports(&mut out, &rule.dst_port_ranges, ports)?;
+        write_ports(&mut out, &rule.dst_port_ranges, ports, self.portless)?;
         self.write_devices(&mut out)?;
-        write_vlans(&mut out, &rule.vlan_ranges)?;
         match self.fragment {
             FragmentKind::Frag => out.token(Tone::Plain, "frag")?,
             FragmentKind::None => {
@@ -265,11 +264,17 @@ impl Tokens<'_, '_> {
 ///
 /// A packet builds the value from its protocol and, for TCP, ICMP and
 /// ICMPv6, the flags or type byte, every other protocol carrying a zero
-/// byte.
-fn protocols_matchable(ranges: &[ProtoRange]) -> bool {
-    protocols_any(ranges, |proto, low, high| match proto {
-        1 | 6 | 58 => low <= high,
-        _ => low == 0,
+/// byte. Non-initial fragments match on the protocol number alone.
+fn protocols_matchable(ranges: &[ProtoRange], fragment: FragmentKind, portless: bool) -> bool {
+    protocols_any(ranges, |proto, low, high| {
+        if fragment == FragmentKind::Frag {
+            return true;
+        }
+        match proto {
+            6 | 17 if portless => false,
+            1 | 6 | 58 => low <= high,
+            _ => low == 0,
+        }
     })
 }
 
@@ -308,24 +313,19 @@ fn has_ports(ranges: &[PortRange]) -> bool {
 
 /// Writes port ranges, nothing when the first one covers every port, which
 /// is how the dataplane leaves a rule out of port matching.
-fn write_ports(out: &mut Tokens, ranges: &[PortRange], tone: Tone) -> Result<(), fmt::Error> {
+fn write_ports(out: &mut Tokens, ranges: &[PortRange], tone: Tone, portless: bool) -> Result<(), fmt::Error> {
+    if ranges.is_empty() {
+        if portless {
+            out.token(Tone::Keyword, "none")?;
+        }
+        return Ok(());
+    }
     if !has_ports(ranges) {
         return Ok(());
     }
 
     let list = out.list(ranges.iter().map(|r| Range(r.from, r.to)), tone);
     out.token(tone, list)
-}
-
-/// Writes VLAN ranges, nothing when they cover every VLAN.
-fn write_vlans(out: &mut Tokens, ranges: &[VlanRange]) -> Result<(), fmt::Error> {
-    if ranges.is_empty() || ranges.iter().any(|r| r.from == 0 && r.to >= 4095) {
-        return Ok(());
-    }
-
-    out.token(Tone::Keyword, "vlan")?;
-    let list = out.list(ranges.iter().map(|r| Range(r.from, r.to)), Tone::Plain);
-    out.token(Tone::Plain, list)
 }
 
 /// Items written comma-separated.
@@ -411,7 +411,7 @@ impl<'a> Side<'a> {
 
     /// Returns the networks of the shown families, IPv4 first.
     fn nets(&self) -> impl Iterator<Item = IpNetwork> + Clone + 'a {
-        let Self { nets4, nets6, with4, with6 } = *self;
+        let Self { nets4, nets6, with4, with6, .. } = *self;
 
         nets4
             .iter()
@@ -484,7 +484,7 @@ struct Protocols {
 }
 
 impl Protocols {
-    fn new(ranges: &[ProtoRange]) -> Self {
+    fn new(ranges: &[ProtoRange], fragment: FragmentKind) -> Self {
         let mut bytes = [[0u64; 4]; 256];
 
         for r in ranges {
@@ -498,7 +498,7 @@ impl Protocols {
                 let high = if proto == to >> 8 { to & 0xff } else { 0xff };
                 let set = &mut bytes[proto as usize];
 
-                if low == 0 && high == 0xff {
+                if fragment == FragmentKind::Frag || (low == 0 && high == 0xff) {
                     *set = [u64::MAX; 4];
                     continue;
                 }

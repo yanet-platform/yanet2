@@ -45,6 +45,7 @@ type ACLRule struct {
 	Dst6s []xnetip.BiContiguous
 	// Transports holds typed alternatives. Rules from legacy callers use ProtoRanges.
 	Transports []*aclpb.Transport
+	Kind       RuleKind
 	// ProtoRanges is the protocol and subtype range match set.
 	ProtoRanges filter.ProtoRanges
 	// SrcPortRanges is the source port range match set.

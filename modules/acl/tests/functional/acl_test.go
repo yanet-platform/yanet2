@@ -66,6 +66,10 @@ var icmp6Proto = filter.ProtoRanges{
 // allPorts is a port range covering every port number.
 var allPorts = filter.PortRanges{{From: 0, To: 65535}}
 
+// allProtos is the explicit whole encoded protocol domain: an empty
+// protocol set matches nothing.
+var allProtos = filter.ProtoRanges{{From: 0, To: 65535}}
+
 // setupACLHarness builds a dataplane harness with the ACL module loaded and
 // attaches a control-plane agent.
 //
@@ -156,14 +160,16 @@ func wireACLPipeline(
 	sinkName := configName + "-sink"
 	sinkRules := []forwardshm.ForwardRule{
 		{
-			Target:  device,
-			Mode:    forwardshm.ModeOut,
-			Counter: "sink4",
+			VlanRanges: filter.VlanRanges{{To: 4095}},
+			Target:     device,
+			Mode:       forwardshm.ModeOut,
+			Counter:    "sink4",
 		},
 		{
-			Target:  device,
-			Mode:    forwardshm.ModeOut,
-			Counter: "sink6",
+			VlanRanges: filter.VlanRanges{{To: 4095}},
+			Target:     device,
+			Mode:       forwardshm.ModeOut,
+			Counter:    "sink6",
 		},
 	}
 	forwardtest.PublishSink(tb, h, agent, sinkName, sinkRules)
@@ -233,6 +239,7 @@ func requireModuleCounterBytes(
 // addresses and protocol range.
 func allow4Rule(src4, dst4 []xnetip.Contiguous[xnetip.Network4], protos filter.ProtoRanges) aclshm.ACLRule {
 	return aclshm.ACLRule{
+		Kind:          aclshm.RuleKindL4,
 		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         src4,
@@ -258,6 +265,7 @@ func deny4Rule(src4, dst4 []xnetip.Contiguous[xnetip.Network4], protos filter.Pr
 // prefixes and protocol range.
 func allow6Rule(src6, dst6 []xnetip.BiContiguous, protos filter.ProtoRanges) aclshm.ACLRule {
 	return aclshm.ACLRule{
+		Kind:          aclshm.RuleKindL4,
 		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{},
@@ -315,6 +323,7 @@ func TestACL_NoMatch_Drop(t *testing.T) {
 func Test_ACLService_UpdateConfig_ConcurrentCompiles(t *testing.T) {
 	udpRules := func(kind aclpb.ActionKind) []*aclpb.Rule {
 		return []*aclpb.Rule{{
+			Kind:    aclpb.RuleKind_RULE_KIND_L4,
 			Actions: []*aclpb.Action{{Kind: kind}},
 			Devices: []*filterpb.Device{{Name: "port0"}},
 			// 0.0.0.0/0.0.0.0: the explicit zero address and zero mask match all.
@@ -422,6 +431,7 @@ func Test_ACLService_UpdateConfig_ConcurrentCompiles(t *testing.T) {
 // SYN-only handshake packet and misses a RST-only packet.
 func TestACL_TCP_SYNFlag(t *testing.T) {
 	rules := []aclshm.ACLRule{{
+		Kind:          aclshm.RuleKindL4,
 		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -568,6 +578,7 @@ func TestACL_PortRange_UDP(t *testing.T) {
 	}
 
 	rules := []aclshm.ACLRule{{
+		Kind:          aclshm.RuleKindL4,
 		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -628,6 +639,7 @@ func TestACL_PortRange_BatchResultsAdvance(t *testing.T) {
 		}
 
 		rules := []aclshm.ACLRule{{
+			Kind:          aclshm.RuleKindL4,
 			Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 			Devices:       filter.Devices{{Name: "port0"}},
 			Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -672,6 +684,7 @@ func TestACL_PortRange_BatchResultsAdvance(t *testing.T) {
 		}
 
 		rules := []aclshm.ACLRule{{
+			Kind:          aclshm.RuleKindL4,
 			Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 			Devices:       filter.Devices{{Name: "port0"}},
 			Src4s:         []xnetip.Contiguous[xnetip.Network4]{},
@@ -814,6 +827,7 @@ func Test_ACL_PortPaths_GeneratedTrafficAndReplacement(t *testing.T) {
 					firstAction, broadAction = aclshm.ActionDeny, aclshm.ActionAllow
 				}
 				base := aclshm.ACLRule{
+					Kind:          aclshm.RuleKindL4,
 					Devices:       filter.Devices{{Name: "port0"}},
 					SrcPortRanges: allPorts,
 					ProtoRanges:   udpProto,
@@ -887,6 +901,7 @@ func TestACL_TCP_IPv4(t *testing.T) {
 	pkt := xpacket.LayersToPacket(t, &eth, &ip4, &tcp)
 
 	rules := []aclshm.ACLRule{{
+		Kind:          aclshm.RuleKindL4,
 		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -971,6 +986,7 @@ func TestACL_IPv6_TCP(t *testing.T) {
 	pkt := xpacket.LayersToPacket(t, &eth, &ip6, &tcp)
 
 	rules := []aclshm.ACLRule{{
+		Kind:          aclshm.RuleKindL4,
 		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{},
@@ -1071,7 +1087,7 @@ func Test_ACL_ICMPTypesPerProtocol(t *testing.T) {
 
 	any4 := []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}
 	any6 := []xnetip.BiContiguous{filter.UnspecifiedIPv6}
-	deny := deny4Rule(any4, any4, nil)
+	deny := deny4Rule(any4, any4, allProtos)
 	deny.Src6s, deny.Dst6s = any6, any6
 	unreachable := filter.ExactSubtype(layers.ICMPv4TypeDestinationUnreachable)
 	echoRequest := filter.ExactSubtype(layers.ICMPv6TypeEchoRequest)
@@ -1114,7 +1130,7 @@ func Test_ACL_ICMPTypesPerProtocol(t *testing.T) {
 func Test_ACL_ICMPTypeChecksRequireMatchingIPFamily(t *testing.T) {
 	any4 := []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}
 	any6 := []xnetip.BiContiguous{filter.UnspecifiedIPv6}
-	allow := allow4Rule(any4, any4, nil)
+	allow := allow4Rule(any4, any4, allProtos)
 	allow.Src6s, allow.Dst6s = any6, any6
 	deny := allow
 	deny.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionDeny}}
@@ -1268,10 +1284,10 @@ func TestACL_Overlapping_RulePriority(t *testing.T) {
 }
 
 // TestACL_NonIP_Drop verifies that a non-IP packet (ARP) is dropped and
-// increments acl_no_match when no vlan/L2-only rule matches.
+// increments acl_no_match when no L2-only rule matches.
 //
 // An ARP packet has no IP header, so neither the ip4 nor ip6 branch is taken.
-// With no matching vlan rule (the vlan filter result is FILTER_RULE_INVALID),
+// With no matching L2 rule (the L2 filter result is FILTER_RULE_INVALID),
 // target stays NULL and the packet is counted as no_match and dropped.
 func TestACL_NonIP_Drop(t *testing.T) {
 	eth := layers.Ethernet{
@@ -1292,8 +1308,8 @@ func TestACL_NonIP_Drop(t *testing.T) {
 	}
 	pkt := xpacket.LayersToPacket(t, &eth, &arp)
 
-	// The rule only matches UDP IPv4 — it is invisible to the vlan filter for
-	// the ARP packet, so the vlan filter returns FILTER_RULE_INVALID.
+	// The rule only matches UDP IPv4 — it is invisible to the L2 filter for
+	// the ARP packet, so the L2 filter returns FILTER_RULE_INVALID.
 	rules := []aclshm.ACLRule{
 		allow4Rule(
 			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -1338,6 +1354,7 @@ func TestACL_Counters(t *testing.T) {
 	t.Run("per_rule_count_action", func(t *testing.T) {
 		// Rule: COUNT (size 2: packets+bytes) then ALLOW.
 		rules := []aclshm.ACLRule{{
+			Kind:          aclshm.RuleKindL4,
 			Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionCount}, {Kind: aclshm.ActionAllow}},
 			Counter:       "acl_http",
 			Devices:       filter.Devices{{Name: "port0"}},
@@ -1386,6 +1403,7 @@ func TestACL_Counters(t *testing.T) {
 		// source IPs.  Verifies that per-rule COUNT counters are independent.
 		rules := []aclshm.ACLRule{
 			{
+				Kind:          aclshm.RuleKindL4,
 				Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionCount}, {Kind: aclshm.ActionAllow}},
 				Counter:       "http",
 				Devices:       filter.Devices{{Name: "port0"}},
@@ -1398,6 +1416,7 @@ func TestACL_Counters(t *testing.T) {
 				ProtoRanges:   udpProto,
 			},
 			{
+				Kind:          aclshm.RuleKindL4,
 				Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionCount}, {Kind: aclshm.ActionAllow}},
 				Counter:       "dns",
 				Devices:       filter.Devices{{Name: "port0"}},
@@ -1465,6 +1484,7 @@ func TestACL_Counters(t *testing.T) {
 		// GetRulesCounters serves the per-rule counters of a config applied
 		// through the service, while Metrics reports no per-rule counters.
 		pbRules := []*aclpb.Rule{{
+			Kind: aclpb.RuleKind_RULE_KIND_L4,
 			Actions: []*aclpb.Action{
 				{Kind: aclpb.ActionKind_ACTION_KIND_COUNT},
 				{Kind: aclpb.ActionKind_ACTION_KIND_PASS},
@@ -1623,6 +1643,7 @@ func TestACL_Counters(t *testing.T) {
 		// the name "rule 0" (0-based index).  Verifies the synthetic name is
 		// observable from the harness.
 		rules := []aclshm.ACLRule{{
+			Kind:    aclshm.RuleKindL4,
 			Actions: []aclshm.ACLAction{{Kind: aclshm.ActionCount}, {Kind: aclshm.ActionAllow}},
 			// Counter intentionally left empty — C layer synthesises "rule 0".
 			Devices:       filter.Devices{{Name: "port0"}},
@@ -1672,6 +1693,7 @@ func TestACL_Counters(t *testing.T) {
 		// C config layer regardless of actions), but the counter stays at zero
 		// because ACTION_COUNT is what increments it at packet-processing time.
 		rules := []aclshm.ACLRule{{
+			Kind:          aclshm.RuleKindL4,
 			Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 			Counter:       "unused",
 			Devices:       filter.Devices{{Name: "port0"}},
@@ -1805,6 +1827,7 @@ func TestACL_Log_AllowPasses(t *testing.T) {
 	pkt := xpacket.LayersToPacket(t, &eth, &ip4, &udp)
 
 	rules := []aclshm.ACLRule{{
+		Kind:          aclshm.RuleKindL4,
 		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionLog}, {Kind: aclshm.ActionAllow}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -1853,6 +1876,7 @@ func TestACL_NoTerminatingAction_Drop(t *testing.T) {
 	pktSize := uint64(len(pkt.Data()))
 
 	rules := []aclshm.ACLRule{{
+		Kind:          aclshm.RuleKindL4,
 		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionCount}},
 		Counter:       "acl_count_only",
 		Devices:       filter.Devices{{Name: "port0"}},
@@ -1912,6 +1936,7 @@ func TestACL_IPv4Fragment_FirstFragment(t *testing.T) {
 	pkt := serializeFragPacket(t, &eth, &ip4, &udp)
 
 	rules := []aclshm.ACLRule{{
+		Kind:          aclshm.RuleKindL4,
 		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -1965,6 +1990,7 @@ func TestACL_IPv4Fragment_LaterFragment_PortRule(t *testing.T) {
 	pkt := serializeFragPacket(t, &eth, &ip4, payload)
 
 	rules := []aclshm.ACLRule{{
+		Kind:          aclshm.RuleKindL4,
 		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -2069,6 +2095,7 @@ func TestACL_IPv6Fragment_FirstFragment(t *testing.T) {
 	pkt := serializeFragPacket(t, &eth, &ip6, &frag, &tcp)
 
 	rules := []aclshm.ACLRule{{
+		Kind:          aclshm.RuleKindL4,
 		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{},
@@ -2125,6 +2152,7 @@ func TestACL_IPv6Fragment_LaterFragment(t *testing.T) {
 	pkt := serializeFragPacket(t, &eth, &ip6, &frag, payload)
 
 	rules := []aclshm.ACLRule{{
+		Kind:          aclshm.RuleKindL4,
 		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{},
@@ -2185,6 +2213,7 @@ func rawIPv4Frame(
 // unfragmented DF-only packet with the same addresses matches as before.
 func TestACL_Fragment_ProtoRuleDeclaredProtocol(t *testing.T) {
 	rules := []aclshm.ACLRule{{
+		Kind:          aclshm.RuleKindL4,
 		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -2710,12 +2739,11 @@ func Test_ACL_GreOnlyDeny(t *testing.T) {
 	require.Len(t, result.Drop, 1)
 }
 
-// Test_ACL_NoProtoRanges_DeniesEveryProtocol verifies that a rule
-// with no authored protocol ranges constrains no protocol - the
-// notion of any the classifiers apply to an empty range set - so it
-// denies packets of every protocol through the plain path, the
-// fragments and the flagless protocols included.
-func Test_ACL_NoProtoRanges_DeniesEveryProtocol(t *testing.T) {
+// Test_ACL_NoProtoRanges_MatchesNothing verifies that a rule with no
+// authored protocol ranges matches no packet - an empty condition set
+// matches nothing, and the wildcard is the explicit whole encoded
+// range - so the rule behind it decides alone.
+func Test_ACL_NoProtoRanges_MatchesNothing(t *testing.T) {
 	allProtos := filter.ProtoRanges{{From: 0, To: 65535}}
 	unspec4 := []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}
 	rules := []aclshm.ACLRule{
@@ -2733,15 +2761,15 @@ func Test_ACL_NoProtoRanges_DeniesEveryProtocol(t *testing.T) {
 	applyACLRules(t, backend, "test", rules)
 	wireACLPipeline(t, h, agent, "port0", "test")
 
-	t.Run("gre_denied", func(t *testing.T) {
+	t.Run("gre_allowed", func(t *testing.T) {
 		gre := rawIPv4Frame(false, false, 0, layers.IPProtocolGRE, grePayload)
 		result, err := h.SegmentedRound(0, 0, [][]byte{gre})
 		require.NoError(t, err)
-		assert.Empty(t, result.Output)
-		require.Len(t, result.Drop, 1)
+		require.Len(t, result.Output, 1)
+		assert.Empty(t, result.Drop)
 	})
 
-	t.Run("tcp_denied", func(t *testing.T) {
+	t.Run("tcp_allowed", func(t *testing.T) {
 		ip4 := layers.IPv4{
 			Version:  4,
 			TTL:      64,
@@ -2755,11 +2783,11 @@ func Test_ACL_NoProtoRanges_DeniesEveryProtocol(t *testing.T) {
 
 		result, err := h.HandlePackets(pkt)
 		require.NoError(t, err)
-		assert.Empty(t, result.Output)
-		require.Len(t, result.Drop, 1)
+		require.Len(t, result.Output, 1)
+		assert.Empty(t, result.Drop)
 	})
 
-	t.Run("udp_denied", func(t *testing.T) {
+	t.Run("udp_allowed", func(t *testing.T) {
 		ip4 := layers.IPv4{
 			Version:  4,
 			TTL:      64,
@@ -2773,7 +2801,7 @@ func Test_ACL_NoProtoRanges_DeniesEveryProtocol(t *testing.T) {
 
 		result, err := h.HandlePackets(pkt)
 		require.NoError(t, err)
-		assert.Empty(t, result.Output)
-		require.Len(t, result.Drop, 1)
+		require.Len(t, result.Output, 1)
+		assert.Empty(t, result.Drop)
 	})
 }
