@@ -520,8 +520,6 @@ acl_module_commit_ectx(
 		 &prepared->rows6.ports_joint},
 		{&acl_config->classifier_tcp6.flags_joint,
 		 &prepared->rows6.flags_joint},
-		{&acl_config->classifier_core4.mid_joint, &mid4},
-		{&acl_config->classifier_core6.mid_joint, &mid6},
 		{&acl_config->classifier_frag4.frag_attr.value_table, &frag4},
 		{&acl_config->classifier_frag6.frag_attr.value_table, &frag6},
 	};
@@ -576,7 +574,6 @@ acl_module_commit_ectx(
 		acl_lookup_device(
 			&acl_config->classifier_l2.dev_attr, device_id
 		)
-	)
 	);
 	for (uint32_t fragment = 0; fragment < 2; ++fragment) {
 		prepared->frag4_classes[fragment] =

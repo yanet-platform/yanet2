@@ -598,7 +598,7 @@ func buildL2(config *layout.AclModuleConfig, set *ruleset) (*classify.Stage, err
 	if err := vlan.Commit(&classifier.VlanAttr, context, "l2:vlan"); err != nil {
 		return nil, err
 	}
-	links, err := device.Stage().Join(vlan.Stage(), &classifier.Joint, context, "l2:joint")
+	links, err := device.Stage().Join(vlan.Stage(), &classifier.Joint, &config.CpModule.Entity, "l2:joint")
 	if err != nil {
 		return nil, err
 	}
