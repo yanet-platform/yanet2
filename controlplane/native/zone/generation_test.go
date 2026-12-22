@@ -497,8 +497,9 @@ func Test_Instance_Pin_RacesPublications(t *testing.T) {
 	})
 	instance := dataplane.Instance()
 	deliver := cpconfig.WithDelivery(dataplane.Deliver)
-	// Replaced devices stay in the agent's memory, which holds every one.
-	owner, err := agent.Attach(instance, "pin-race", uint64(16*datasize.MB))
+	// Replaced devices stay in the agent's memory, which holds several times
+	// the writers' counts, since they write on until a read raced.
+	owner, err := agent.Attach(instance, "pin-race", uint64(32*datasize.MB))
 	require.NoError(t, err)
 	var pipelines []cpconfig.PipelineConfig
 	for idx := range pinRacePipelines {
@@ -524,7 +525,7 @@ func Test_Instance_Pin_RacesPublications(t *testing.T) {
 	}, func(writers *errgroup.Group) {
 		for range pinRaceWriters {
 			writers.Go(func() error {
-				for idx := range pinRaceWrites {
+				for idx := range race.Writes(pinRaceWrites) {
 					if err := publishRaceDevice(owner, deliver, fmt.Sprintf("race-dev-%d", idx%8)); err != nil {
 						return err
 					}
