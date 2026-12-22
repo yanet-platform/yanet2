@@ -98,23 +98,16 @@ struct nat64_module_config {
 /**
  * @brief Per-execution-context state of the module
  *
- * The roots of the module's trees its lookups walk from, resolved once per
- * generation, and the identifications its unfragmented translations take:
- * a block of the module's sequence, of which the next to hand out and the
- * end of the block are kept. It takes a cache line of its own: every
- * context advances its counter for each of its translations, and the
- * counters of other contexts would share the line with it.
+ * The identifications the context's unfragmented translations take: a block
+ * of the module's sequence, of which the next to hand out and the end of the
+ * block are kept. It takes a cache line of its own: every context advances
+ * its counter for each of its translations, and the counters of other
+ * contexts would share the line with it.
  */
 struct nat64_prepared {
-	const struct lpm_page *v4_to_v6;
-	const struct lpm_page *v6_to_v4;
-	const struct lpm_page *v6_prefixes;
 	uint16_t identification;
 	uint16_t end;
-	uint8_t
-		padding[YANET_CACHE_LINE_SIZE -
-			3 * sizeof(const struct lpm_page *) -
-			2 * sizeof(uint16_t)];
+	uint8_t padding[YANET_CACHE_LINE_SIZE - 2 * sizeof(uint16_t)];
 };
 
 _Static_assert(

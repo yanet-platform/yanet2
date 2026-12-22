@@ -394,8 +394,8 @@ func Test_Release_WorkerRecords(t *testing.T) {
 	}
 	record := &recordType{Identity: "Record", Name: "Record", Fields: []storageField{
 		{Name: "order", Type: run},
-		{Name: "count", Offset: 32, Type: element},
-		{Name: "rows", Offset: 40, Type: &arrayType{Count: 2, Element: view}},
+		{Name: "count", Offset: 40, Type: element},
+		{Name: "rows", Offset: 48, Type: &arrayType{Count: 2, Element: view}},
 	}}
 	for _, tc := range []struct {
 		name string

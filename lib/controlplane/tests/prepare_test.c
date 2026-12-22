@@ -70,8 +70,11 @@ prepare_test_count(
 	return 0;
 }
 
-// Overrides a loaded module's hook and buffer size, standing in for
+// Overrides a loaded module's hooks and buffer size, standing in for
 // what a module constructor declares at load time.
+//
+// The module's own commit hook goes, because it reads a configuration that
+// the bare modules of this test do not carry.
 static int
 prepare_test_patch_module(
 	struct dp_config *dp_config,
@@ -86,6 +89,7 @@ prepare_test_patch_module(
 		name
 	);
 	struct dp_module *dp_modules = ADDR_OF(&dp_config->dp_modules);
+	dp_modules[idx].commit_handler = NULL;
 	dp_modules[idx].commit_ectx_handler = handler;
 	dp_modules[idx].prepared_size = prepared_size;
 

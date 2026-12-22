@@ -25,6 +25,9 @@ const (
 	// extentPointer is a relative pointer to a descriptor's table of
 	// extents, which only the SDK's builders and the dataplane follow.
 	extentPointer
+	// viewPointer is a raw pointer, which only the dataplane writes and
+	// follows. Its target has no part in the layout and is not compared.
+	viewPointer
 )
 
 // sdkContainer is a generic storage type of the SDK that the shared-memory
@@ -80,6 +83,7 @@ var sdkContainers = map[string]sdkContainer{
 	// words of the dataplane's shm_vmap_desc.
 	vslicePath: {"VSlice", []namedContainerField{
 		{"next", linkPointer}, {"back", backPointer}, {"extents", extentPointer}, {"elem_len", count},
+		{"abs_view", viewPointer},
 	}},
 }
 
@@ -191,6 +195,12 @@ func (m *rustFrontend) checkContainer(typ *dwarf.StructType, info *rustType, sdk
 		if kind == count {
 			if _, ok := word.(*dwarf.UintType); !ok || word.Size() != 8 {
 				return fmt.Errorf("%w: expected an unsigned count in %s.%s", errUnsupportedStorage, info.Name, field.Name)
+			}
+			continue
+		}
+		if kind == viewPointer {
+			if _, ok := word.(*dwarf.PtrType); !ok || word.Size() != 8 {
+				return fmt.Errorf("%w: expected a raw pointer in %s.%s", errUnsupportedStorage, info.Name, field.Name)
 			}
 			continue
 		}

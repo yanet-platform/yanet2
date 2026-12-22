@@ -370,8 +370,8 @@ fn test_record_per_worker_ring_over_a_block_of_a_mapped_log_is_refused() {
                 if ring_over_log {
                     write_vslice(arena, ring, &blocks[1..], RING);
                 }
+                mount(arena, log, LOG * size_of::<u64>());
             }
-            mount(arena, log, LOG * size_of::<u64>());
         })
     };
 
@@ -389,10 +389,41 @@ fn test_record_per_worker_ring_over_a_block_of_a_mapped_log_is_refused() {
     assert_matches!(lay_out(true).map(drop), Err(CommitRefusal::Overlap(..)));
 }
 
-/// verifies that a record of a log in one block and an empty ring prepares
-/// without the dataplane, whose lookup refuses every descriptor here, that
-/// the empty ring claims nothing, and that its handler opens the log in place
-/// and the ring without touching memory.
+/// verifies that a commit refuses a record whose log's values have no address,
+/// as one its owner does not list, and one whose log is longer than its
+/// blocks.
+#[test]
+fn test_record_per_worker_of_a_log_without_its_values_is_refused() {
+    let half = LOG / 2 * size_of::<u64>();
+    let lay_out = |len: usize, mounted: bool| {
+        keepers(8, |arena, record, _| {
+            let blocks = [arena.alloc(half), arena.alloc(half)].map(|block| (block.as_ptr().addr(), half));
+            let log = record + offset_of!(ParentStorage<u64>, log) + offset_of!(LogStorage<u64>, values);
+            // SAFETY: the log's descriptor in the record, of two blocks just
+            // allocated.
+            unsafe {
+                write_vslice(arena, log, &blocks, len);
+                if mounted {
+                    mount(arena, log, 2 * half);
+                }
+            }
+        })
+        .map(drop)
+    };
+
+    lay_out(LOG, true).expect("the blocks hold the log");
+    for (len, mounted) in [(LOG, false), (LOG + 1, true)] {
+        assert_matches!(
+            lay_out(len, mounted),
+            Err(CommitRefusal::Prepare(refusal)) if refusal == Refusal::INVALID,
+            "a log of {len}, mounted: {mounted}"
+        );
+    }
+}
+
+/// verifies that a record of a log in one block and an empty ring, which has
+/// no address, prepares, that the empty ring claims nothing, and that its
+/// handler opens the log in place and the ring without touching memory.
 #[test]
 fn test_record_per_worker_of_one_block_and_an_empty_run_opens_in_place() {
     let (mut ectxs, blocks) = keepers(8, |arena, record, _| {

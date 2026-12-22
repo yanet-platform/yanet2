@@ -256,7 +256,7 @@ pub fn derive_open(input: TokenStream) -> TokenStream {
 /// only the record's descriptors and copied values, so a later generation
 /// prepares it while an earlier one writes the values it borrows. It refuses
 /// the generation with `EINVAL` when a descriptor's blocks do not hold its
-/// values or the dataplane does not map them. A record
+/// values or the values have no address. A record
 /// placed without such a wrapper has no safe handle. Use `Open` alone for
 /// views with inputs supplied separately, such as links, counters or call
 /// parameters.
@@ -373,7 +373,7 @@ mod doctests {
     ///     let _: &[T; N] = &b.fixed;
     ///     let _: &VSlice<T> = &b.region;
     /// }
-    /// assert_eq!(48, size_of::<BufferStorage<u32, 4>>());
+    /// assert_eq!(56, size_of::<BufferStorage<u32, 4>>());
     /// ```
     struct WorkerArrayAndRegion;
 

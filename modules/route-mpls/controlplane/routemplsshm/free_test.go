@@ -54,3 +54,25 @@ func Test_FreeConfig_RefusesHeldConfig(t *testing.T) {
 	require.NoError(t, routemplsshm.FreeConfig(module))
 	require.Equal(t, free, shmalloc.FreeSize(&owner.Agent.BlockAllocator), "the agent's free bytes")
 }
+
+// Test_UpdateModules_RefusesSlicePastItsExtents verifies that the dataplane
+// refuses a configuration when any one of its tables and trees
+// is longer than its extents hold.
+func Test_UpdateModules_RefusesSlicePastItsExtents(t *testing.T) {
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{
+		Devices:     []string{"port0"},
+		Modules:     []string{"route_mpls"},
+		DeviceTypes: []string{"plain"},
+	})
+	owner := dataplane.AttachAgent(t, "owner", uint64(8*datasize.MB))
+	// Only IPv6 networks longer than 64 bits fill the table that joins the
+	// halves of an address.
+	rules := append(mixedRules(), routemplsshm.Rule{
+		Dst6s:    dst6("2001:db8:1::1/128"),
+		Nexthops: []routemplsshm.Nexthop{tunnel("2424::1212", "ccee::11", 47, 1, "host6")},
+	})
+	module, err := routemplsshm.NewConfig(owner, "mpls0", rules)
+	require.NoError(t, err)
+
+	dataplane.RequireModuleSliceChecks(t, owner, module, 4)
+}

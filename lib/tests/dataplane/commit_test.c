@@ -359,6 +359,17 @@ test_context_lifecycle(void) {
 		),
 		"device"
 	);
+	// The module lists one slice, on a dataplane with no attached storage.
+	uint64_t blocks[2] = {0};
+	struct shm_vmap_extent extents[2] = {0};
+	struct shm_vmap_desc slice = {.elem_len = 1};
+	for (size_t idx = 0; idx < 2; ++idx) {
+		SET_OFFSET_OF(&extents[idx].block, (uint8_t *)&blocks[idx]);
+		extents[idx].bytes = sizeof(blocks[idx]);
+	}
+	SET_OFFSET_OF(&slice.extents, &extents[0]);
+	SET_OFFSET_OF(&slice.back, &module.entity.vmaps.first);
+	SET_OFFSET_OF(&module.entity.vmaps.first, &slice);
 	struct dp_module *ops = ADDR_OF(&dp->dp_modules) + module.dp_module_idx;
 	ops->commit_ectx_handler = count_context;
 	ops->release_ectx_handler = release_context;
@@ -389,8 +400,20 @@ test_context_lifecycle(void) {
 	TEST_ASSERT_EQUAL(
 		dp->completed_gen, 1, "device refusal advanced completion"
 	);
+	extents[0].extent_count = 2;
+	TEST_ASSERT_EQUAL(
+		dp_config_deliver_gen(dp, &first), -EINVAL, "split slice"
+	);
+	TEST_ASSERT_EQUAL(
+		commit_test_module_runs, 0, "module ran without its slice"
+	);
+	TEST_ASSERT_NULL(slice.abs_view, "address of a refused slice");
+	extents[0].extent_count = 1;
+	commit_test_device_runs = 0;
 	TEST_ASSERT_SUCCESS(dp_config_deliver_gen(dp, &first), "activation");
 	dp_config_wait_for_gen(dp, &first);
+	TEST_ASSERT(slice.abs_view == &blocks[0], "address of a single block");
+	TEST_ASSERT_NULL(module.entity.abs_vmap, "single block reserved");
 	TEST_ASSERT_EQUAL(module.entity.dp_refcnt, 1, "repeat pass");
 	TEST_ASSERT_SUCCESS(commit_test_gen_init(dp, &next, 3), "next");
 	TEST_ASSERT_SUCCESS(
@@ -432,6 +455,7 @@ test_context_lifecycle(void) {
 	TEST_ASSERT_EQUAL(
 		module.entity.dp_refcnt, 0, "dropped module retained"
 	);
+	TEST_ASSERT_NULL(slice.abs_view, "address of a dropped slice");
 	TEST_ASSERT_EQUAL(replacement.entity.dp_refcnt, 1, "new reference");
 	dp_config_release_active(dp);
 	dp_config_release_active(dp);
@@ -798,6 +822,7 @@ commit_test_vmap_release_order(bool worker0_first) {
 		commit_test_add_module(cfg, &gen1, &cp_module, NULL),
 		"add module failed"
 	);
+	SET_OFFSET_OF(&desc->back, &cp_module.entity.vmaps.first);
 	SET_OFFSET_OF(&cp_module.entity.vmaps.first, desc);
 
 	// Wire two real workers both running generation 1.
@@ -838,17 +863,8 @@ commit_test_vmap_release_order(bool worker0_first) {
 		2,
 		"both workers acquired the module"
 	);
-	void *resolved = NULL;
-	uint64_t resolved_bytes = 0;
-	TEST_ASSERT_EQUAL(
-		dp_vmap_resolve(
-			&cp_module.entity, desc, &resolved, &resolved_bytes
-		),
-		0,
-		"dp_vmap_resolve failed"
-	);
-	uint8_t *view = resolved;
-	TEST_ASSERT_NOT_NULL(view, "dp_vmap_resolve returned NULL");
+	uint8_t *view = desc->abs_view;
+	TEST_ASSERT_NOT_NULL(view, "a mounted slice must have an address");
 
 	// Drop the module in generation 2 and hold back worker
 	// acknowledgements.
@@ -873,13 +889,8 @@ commit_test_vmap_release_order(bool worker0_first) {
 	struct dp_worker *first = worker0_first ? &w0 : &w1;
 	struct dp_worker *second = worker0_first ? &w1 : &w0;
 	__atomic_store_n(&first->gen, 2, __ATOMIC_RELEASE);
-	struct dp_vmap_stats stats;
-	TEST_ASSERT_SUCCESS(dp_vmap_stats(cfg, &stats), "stats failed");
-	TEST_ASSERT_EQUAL(
-		stats.active_entities, 1, "release must wait for both workers"
-	);
-	TEST_ASSERT_EQUAL(
-		stats.munmap_calls, 0, "must not unmap before min(worker->gen)"
+	TEST_ASSERT(
+		desc->abs_view == view, "release must wait for both workers"
 	);
 	TEST_ASSERT_EQUAL(
 		commit_test_has_fd_vma(fd, view, 2 * page),
@@ -897,12 +908,7 @@ commit_test_vmap_release_order(bool worker0_first) {
 	TEST_ASSERT_SUCCESS(pthread_join(thread, NULL), "join");
 	alarm(0);
 	dp_config_release_active(cfg);
-	TEST_ASSERT_SUCCESS(dp_vmap_stats(cfg, &stats), "stats failed");
-	TEST_ASSERT_EQUAL(
-		stats.active_entities, 0, "expected no active mounts"
-	);
-	TEST_ASSERT_EQUAL(stats.munmap_calls, 1, "expected 1 batched munmap");
-	TEST_ASSERT_EQUAL(stats.mount_count, 1, "one shared mount");
+	TEST_ASSERT_NULL(desc->abs_view, "a released slice has no address");
 	TEST_ASSERT_EQUAL(
 		commit_test_has_fd_vma(fd, view, 2 * page),
 		0,
@@ -927,37 +933,27 @@ test_vmap_release_waits_for_slowest_worker(void) {
 	return commit_test_vmap_release_order(true);
 }
 
-// View the joined module's commit handler resolves for its descriptor, and
-// the status of that resolve.
-static uint8_t *commit_test_joined_view;
-static int commit_test_joined_rc;
+// Address the replacement module's commit handler finds in its descriptor.
+static void *commit_test_replacement_view;
 
 static int
-commit_test_resolve_joined(
+commit_test_record_view(
 	struct dp_config *dp_config, struct cp_module *cp_module
 ) {
-	void *resolved = NULL;
-	uint64_t resolved_bytes = 0;
 	(void)dp_config;
-	commit_test_joined_rc = dp_vmap_resolve(
-		&cp_module->entity,
-		ADDR_OF(&cp_module->entity.vmaps.first),
-		&resolved,
-		&resolved_bytes
-	);
-	commit_test_joined_view = resolved;
+	commit_test_replacement_view =
+		ADDR_OF(&cp_module->entity.vmaps.first)->abs_view;
 	return 0;
 }
 
-// Verifies that the descriptor of an entity the next generation drops can
-// join a new entity of that generation, as on a handover or when an in-place
-// delete frees memory the next generation reuses.
+// Verifies that an entity replacing one of the previous generation has the
+// address of its slice already when its module commit runs, at a reservation
+// of its own.
 //
-// Mounts belong to each entity, so the descriptor resolves to a
-// fresh reservation over its new extents, already when module commit runs,
-// while the retired one keeps the old view for lagging workers.
+// The replaced entity keeps its slice's address and view for lagging workers
+// until its own release, which leaves the replacement as it is.
 static int
-test_vmap_descriptor_joins_new_entity(void) {
+test_vmap_replacement_mounts_beside_replaced(void) {
 	struct dataplane_test_fixture fixture;
 	TEST_ASSERT_SUCCESS(
 		dataplane_test_fixture_init(&fixture, "commit_test_join", 1),
@@ -982,8 +978,8 @@ test_vmap_descriptor_joins_new_entity(void) {
 		"dp_vmap_attach_storage failed"
 	);
 
-	// Pages 4 and 2 back the dropped entity. Pages 5 and 6 back the new
-	// one.
+	// Pages 4 and 2 back the replaced entity's slice. Pages 5 and 6 back
+	// the replacement's.
 	backing[4 * page] = 0x11;
 	backing[2 * page] = 0x33;
 	backing[5 * page] = 0x55;
@@ -991,93 +987,77 @@ test_vmap_descriptor_joins_new_entity(void) {
 	backing[6 * page] = 0x77;
 	backing[6 * page + page - 1] = 0x88;
 
-	struct shm_vmap_extent *extents =
-		(struct shm_vmap_extent *)(backing + page);
-	SET_OFFSET_OF(&extents[0].block, backing + 4 * page);
-	extents[0].bytes = page;
-	extents[0].extent_count = 2;
-	SET_OFFSET_OF(&extents[1].block, backing + 2 * page);
-	extents[1].bytes = page;
-
-	struct shm_vmap_desc *desc =
+	static const size_t block_pages[2][2] = {{4, 2}, {5, 6}};
+	struct cp_module modules[2];
+	struct shm_vmap_desc *descs =
 		(struct shm_vmap_desc *)(backing + 3 * page);
-	memset(desc, 0, sizeof(*desc));
-	SET_OFFSET_OF(&desc->extents, extents);
-	desc->elem_len = 2 * page;
+	struct shm_vmap_extent *tables =
+		(struct shm_vmap_extent *)(backing + page);
+	for (size_t idx = 0; idx < 2; ++idx) {
+		struct shm_vmap_extent *extents = &tables[2 * idx];
+		SET_OFFSET_OF(
+			&extents[0].block, backing + block_pages[idx][0] * page
+		);
+		extents[0].bytes = page;
+		extents[0].extent_count = 2;
+		SET_OFFSET_OF(
+			&extents[1].block, backing + block_pages[idx][1] * page
+		);
+		extents[1].bytes = page;
+		SET_OFFSET_OF(&descs[idx].extents, extents);
+		descs[idx].elem_len = 2 * page;
+		SET_OFFSET_OF(
+			&descs[idx].back, &modules[idx].entity.vmaps.first
+		);
+	}
 
 	struct cp_config_gen gen1;
-	struct cp_module dropped;
 	TEST_ASSERT_SUCCESS(
 		commit_test_gen_init(cfg, &gen1, 1), "gen1 init failed"
 	);
 	TEST_ASSERT_SUCCESS(
-		commit_test_add_module(cfg, &gen1, &dropped, NULL),
-		"add dropped module failed"
+		commit_test_add_module(cfg, &gen1, &modules[0], NULL),
+		"add replaced module failed"
 	);
-	SET_OFFSET_OF(&dropped.entity.vmaps.first, desc);
+	SET_OFFSET_OF(&modules[0].entity.vmaps.first, &descs[0]);
 
 	struct cp_device device;
 	TEST_ASSERT_SUCCESS(
 		commit_test_add_device(cfg, &gen1, &device, NULL), "device"
 	);
 	TEST_ASSERT_SUCCESS(
-		commit_test_context(cfg, &gen1, &dropped, &device),
+		commit_test_context(cfg, &gen1, &modules[0], &device),
 		"original context"
 	);
 	cfg->worker_count = 1;
 	TEST_ASSERT_SUCCESS(
 		dp_config_prepare_gen(cfg, &gen1), "original mount"
 	);
-	void *resolved = NULL;
-	uint64_t resolved_bytes = 0;
-	TEST_ASSERT_EQUAL(
-		dp_vmap_resolve(
-			&dropped.entity, desc, &resolved, &resolved_bytes
-		),
-		0,
-		"old view resolve failed"
-	);
-	uint8_t *old_view = resolved;
+	uint8_t *old_view = descs[0].abs_view;
 	TEST_ASSERT_NOT_NULL(old_view, "old view NULL");
 	TEST_ASSERT_EQUAL(old_view[0], 0x11, "old view extent 0 start");
 	TEST_ASSERT_EQUAL(old_view[page], 0x33, "old view extent 1 start");
 
-	// Generation 2 drops the entity and links its descriptor, now pointing
-	// at other pages, onto a new entity.
-	SET_OFFSET_OF(&extents[0].block, backing + 5 * page);
-	SET_OFFSET_OF(&extents[1].block, backing + 6 * page);
 	struct cp_config_gen gen2;
-	struct cp_module joined;
 	TEST_ASSERT_SUCCESS(
 		commit_test_gen_init(cfg, &gen2, 2), "gen2 init failed"
 	);
 	TEST_ASSERT_SUCCESS(
 		commit_test_add_module(
-			cfg, &gen2, &joined, commit_test_resolve_joined
+			cfg, &gen2, &modules[1], commit_test_record_view
 		),
-		"add joined module failed"
+		"add replacement module failed"
 	);
-	SET_OFFSET_OF(&joined.entity.vmaps.first, desc);
+	SET_OFFSET_OF(&modules[1].entity.vmaps.first, &descs[1]);
 	TEST_ASSERT_SUCCESS(
-		commit_test_context(cfg, &gen2, &joined, &device),
-		"joined context"
+		commit_test_context(cfg, &gen2, &modules[1], &device),
+		"replacement context"
 	);
-	TEST_ASSERT_SUCCESS(dp_config_prepare_gen(cfg, &gen2), "joined mount");
-
-	struct dp_vmap_stats stats;
-	TEST_ASSERT_SUCCESS(dp_vmap_stats(cfg, &stats), "stats failed");
-	TEST_ASSERT_EQUAL(stats.active_entities, 2, "both reservations live");
-	TEST_ASSERT_EQUAL(stats.mount_count, 2, "new entity must mount");
-	TEST_ASSERT_EQUAL(stats.munmap_calls, 0, "old context still held");
-
-	TEST_ASSERT_EQUAL(
-		dp_vmap_resolve(
-			&joined.entity, desc, &resolved, &resolved_bytes
-		),
-		0,
-		"new view resolve failed"
+	TEST_ASSERT_SUCCESS(
+		dp_config_prepare_gen(cfg, &gen2), "replacement mount"
 	);
-	uint8_t *new_view = resolved;
+
+	uint8_t *new_view = descs[1].abs_view;
 	TEST_ASSERT_NOT_NULL(new_view, "new view NULL");
 	TEST_ASSERT(
 		new_view != old_view,
@@ -1089,28 +1069,33 @@ test_vmap_descriptor_joins_new_entity(void) {
 	TEST_ASSERT_EQUAL(
 		new_view[2 * page - 1], 0x88, "new view extent 1 end"
 	);
-	TEST_ASSERT_EQUAL(
-		commit_test_joined_rc, 0, "module commit resolve failed"
-	);
 	TEST_ASSERT(
-		commit_test_joined_view == new_view,
-		"module commit must resolve the new mount"
+		commit_test_replacement_view == new_view,
+		"module commit must find the new address"
 	);
+	TEST_ASSERT(descs[0].abs_view == old_view, "old address must stay");
 	TEST_ASSERT_EQUAL(old_view[0], 0x11, "retired view keeps old pages");
 	TEST_ASSERT_EQUAL(old_view[page], 0x33, "retired view keeps old pages");
 
 	config_gen_ectx_release(cfg, cp_config_gen_worker_ectx(&gen1, 0));
-	TEST_ASSERT_SUCCESS(
-		dp_vmap_resolve(
-			&joined.entity, desc, &resolved, &resolved_bytes
-		),
-		"replacement after release"
+	TEST_ASSERT_NULL(descs[0].abs_view, "old address after release");
+	TEST_ASSERT_EQUAL(
+		commit_test_has_fd_vma(fd, old_view, 2 * page),
+		0,
+		"old view after release"
 	);
-	TEST_ASSERT(resolved == new_view, "old release changed replacement");
+	TEST_ASSERT(
+		descs[1].abs_view == new_view, "old release changed replacement"
+	);
+	TEST_ASSERT_EQUAL(new_view[page], 0x77, "new view after old release");
 	dp_config_release_active(cfg);
 	dp_config_release_active(cfg);
-	TEST_ASSERT_SUCCESS(dp_vmap_stats(cfg, &stats), "shutdown stats");
-	TEST_ASSERT_EQUAL(stats.munmap_calls, 2, "one unmap per owner");
+	TEST_ASSERT_NULL(descs[1].abs_view, "new address after release");
+	TEST_ASSERT_EQUAL(
+		commit_test_has_fd_vma(fd, new_view, 2 * page),
+		0,
+		"new view after release"
+	);
 	dp_vmap_detach_storage(cfg);
 	munmap(backing, backing_size);
 	close(fd);
@@ -1123,7 +1108,8 @@ test_vmap_descriptor_joins_new_entity(void) {
 // Sealing the backing file against new writable mappings after attachment
 // lets the reservation succeed and makes the mapping of the two extents,
 // adjacent pages that form one run, fail with EPERM. The refusal names the
-// module, leaves no mount behind and records no commit.
+// module, leaves no mapping behind, takes back the address the slice before it
+// was given and records no commit.
 static int
 test_vmap_mmap_failure_refuses_with_errno(void) {
 	struct dataplane_test_fixture fixture;
@@ -1157,12 +1143,17 @@ test_vmap_mmap_failure_refuses_with_errno(void) {
 	extents[0].extent_count = 2;
 	SET_OFFSET_OF(&extents[1].block, backing + 5 * page);
 	extents[1].bytes = page;
+	SET_OFFSET_OF(&extents[2].block, backing + 2 * page);
+	extents[2].bytes = page;
+	extents[2].extent_count = 1;
 
-	struct shm_vmap_desc *desc =
+	// A slice of a single block, then the one of two extents.
+	struct shm_vmap_desc *descs =
 		(struct shm_vmap_desc *)(backing + 3 * page);
-	memset(desc, 0, sizeof(*desc));
-	SET_OFFSET_OF(&desc->extents, extents);
-	desc->elem_len = 2 * page;
+	SET_OFFSET_OF(&descs[0].extents, &extents[2]);
+	descs[0].elem_len = page;
+	SET_OFFSET_OF(&descs[1].extents, &extents[0]);
+	descs[1].elem_len = 2 * page;
 
 	struct cp_config_gen gen1;
 	struct cp_module cp_module;
@@ -1173,7 +1164,10 @@ test_vmap_mmap_failure_refuses_with_errno(void) {
 		commit_test_add_module(cfg, &gen1, &cp_module, NULL),
 		"add module failed"
 	);
-	SET_OFFSET_OF(&cp_module.entity.vmaps.first, desc);
+	SET_OFFSET_OF(&cp_module.entity.vmaps.first, &descs[0]);
+	SET_OFFSET_OF(&descs[0].back, &cp_module.entity.vmaps.first);
+	SET_OFFSET_OF(&descs[0].next, &descs[1]);
+	SET_OFFSET_OF(&descs[1].back, &descs[0].next);
 
 	struct cp_device device;
 	TEST_ASSERT_SUCCESS(
@@ -1206,12 +1200,20 @@ test_vmap_mmap_failure_refuses_with_errno(void) {
 	TEST_ASSERT_EQUAL(
 		cfg->committed_gen_seq, 0, "a refusal must record no commit"
 	);
-	struct dp_vmap_stats stats;
-	TEST_ASSERT_SUCCESS(dp_vmap_stats(cfg, &stats), "stats failed");
-	TEST_ASSERT_EQUAL(stats.active_entities, 0, "no mount may stay");
-	TEST_ASSERT_EQUAL(stats.mount_count, 0, "no mount may be counted");
+	TEST_ASSERT_NULL(descs[0].abs_view, "address of the earlier slice");
+	TEST_ASSERT_NULL(descs[1].abs_view, "address of the failed slice");
+	const uint8_t *backing_end = backing + backing_size;
 	TEST_ASSERT_EQUAL(
-		stats.mmap_calls, 0, "a refused mount must count no calls"
+		commit_test_has_fd_vma(fd, NULL, (uintptr_t)backing),
+		0,
+		"mapping left below the storage"
+	);
+	TEST_ASSERT_EQUAL(
+		commit_test_has_fd_vma(
+			fd, backing_end, UINTPTR_MAX - (uintptr_t)backing_end
+		),
+		0,
+		"mapping left above the storage"
 	);
 
 	dp_vmap_detach_storage(cfg);
@@ -1239,8 +1241,8 @@ main(void) {
 		 test_wait_completes_on_real_worker},
 		{"vmap_release_waits_for_slowest_worker",
 		 test_vmap_release_waits_for_slowest_worker},
-		{"vmap_descriptor_joins_new_entity",
-		 test_vmap_descriptor_joins_new_entity},
+		{"vmap_replacement_mounts_beside_replaced",
+		 test_vmap_replacement_mounts_beside_replaced},
 		{"vmap_mmap_failure_refuses_with_errno",
 		 test_vmap_mmap_failure_refuses_with_errno},
 	};

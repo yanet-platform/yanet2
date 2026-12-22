@@ -245,6 +245,21 @@ func Test_UpdateModules_RefusesMissingFwstateMap(t *testing.T) {
 	require.ErrorIs(t, err, cpconfig.ErrMissingObject)
 }
 
+// Test_UpdateModules_RefusesSlicePastItsExtents verifies that the dataplane
+// refuses a configuration when any one of its tables and trees
+// is longer than its extents hold.
+func Test_UpdateModules_RefusesSlicePastItsExtents(t *testing.T) {
+	dataplane := newACLDataplane(t)
+	// Only IPv6 networks longer than 64 bits fill the table that joins the
+	// halves of an address.
+	host6 := []xnetip.BiContiguous{xnetip.MustParseBiContiguous("2001:db8:1::1/128")}
+	rules := append(mixedRules(), aclshm.ACLRule{Actions: counted(aclshm.ActionAllow), Src6s: host6, Dst6s: host6})
+	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "")
+	require.NoError(t, err)
+
+	dataplane.RequireModuleSliceChecks(t, dataplane.owner, module, 32)
+}
+
 // benchmarkRules returns that many rules over distinct IPv4 and IPv6
 // networks, half of them restricting a destination port, ending with a
 // catch-all.

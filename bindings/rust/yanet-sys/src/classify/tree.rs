@@ -56,7 +56,7 @@ pub trait Node: ShmLayout + sealed::Sealed {
     /// cells of its value tables resolved and its inputs prepared in turn.
     ///
     /// Refuses the generation with `EINVAL` for a prefix or value table whose
-    /// blocks do not hold it or which the dataplane does not map.
+    /// blocks do not hold it or whose values have no address.
     fn prepare<'p>(&'p self, cx: &impl PrepareCx<'p>) -> Result<Self::Prepared<'p>, Refusal>;
 }
 
@@ -252,7 +252,7 @@ where
     /// table resolved.
     ///
     /// Refuses the generation with `EINVAL` for a prefix, value or rule table
-    /// whose blocks do not hold it or which the dataplane does not map.
+    /// whose blocks do not hold it or whose values have no address.
     #[inline]
     pub fn prepare<'p>(
         &'p self,
@@ -388,7 +388,7 @@ where
     /// the context's prepare step, as [`Rules::prepare`] makes one.
     ///
     /// Refuses the generation with `EINVAL` for a prefix or value table whose
-    /// blocks do not hold it or which the dataplane does not map.
+    /// blocks do not hold it or whose values have no address.
     #[inline]
     pub fn prepare<'p>(&'p self, cx: &impl PrepareCx<'p>) -> Result<DecodeRef<'p, N::Prepared<'p>>, Refusal> {
         Ok(DecodeRef {

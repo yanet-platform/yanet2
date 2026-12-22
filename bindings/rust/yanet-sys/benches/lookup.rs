@@ -8,6 +8,9 @@
 //! carries the keys of each tree and the first rule each key matches, which
 //! the Go test computes by a first-match scan of the rules.
 //!
+//! No dataplane mounts the copy, so the bench gives each slice of the trees its
+//! address there, which the mount of the owning item does otherwise.
+//!
 //! A module's commit prepares the trees before timing, as the dataplane
 //! commits a module context: over a configuration of the copy's trees and a
 //! context laid out after the copy, in the same allocation.
@@ -26,7 +29,11 @@ use std::{env, fs};
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use yanet_sdk_testing::View;
-use yanet_shm::{rel::ShmBox, root::ShmRoot, shm::ShmLayout};
+use yanet_shm::{
+    rel::{RelPtr, ShmBox},
+    root::ShmRoot,
+    shm::ShmLayout,
+};
 use yanet_sys::{
     bindings,
     classify::{
@@ -99,8 +106,8 @@ struct Key {
 }
 
 /// The head of the block, as the Go test writes it: its own size, the
-/// trees, and the keys of each tree with the index of the first rule each
-/// matches, -1 for none.
+/// trees, the first of their slices, and the keys of each tree with the index
+/// of the first rule each matches, -1 for none.
 #[repr(C)]
 struct Head {
     size: u64,
@@ -110,6 +117,7 @@ struct Head {
     /// The actions of the assign configuration the trees are built for, which
     /// the block leaves empty.
     _actions: ShmBox<[u8]>,
+    slices: RelPtr<bindings::shm_vmap_desc>,
     keys4: [Key4; KEYS],
     want4: [i32; KEYS],
     keys6: [Key6; KEYS],
@@ -160,6 +168,34 @@ impl Module for Lookup {
     }
 }
 
+/// Gives each slice on the list that starts at the link its address, as the
+/// dataplane's mount does before a commit.
+///
+/// # Panics
+///
+/// When a slice takes several blocks, which only the dataplane can map into one
+/// range.
+///
+/// # Safety
+///
+/// The link is a relative pointer in the root's mapping, to the first of the
+/// descriptors the control plane listed there, which nothing references.
+unsafe fn mount(root: ShmRoot, mut link: *const isize) {
+    // SAFETY: every link, descriptor and table of blocks lies in the mapping as
+    // the control plane wrote it, referenced by nothing (caller contract).
+    unsafe {
+        while link.read() != 0 {
+            let desc = root.rel::<bindings::shm_vmap_desc>(link.addr(), link.read());
+            let table = (&raw const (*desc).extents).cast::<isize>();
+            let extent = root.rel::<bindings::shm_vmap_extent>(table.addr(), table.read());
+            assert_eq!(1, (*extent).extent_count, "a slice of the trees takes several blocks");
+            let block = (&raw const (*extent).block).cast::<isize>();
+            (&raw mut (*desc).abs_view).write(root.rel(block.addr(), block.read()));
+            link = (&raw const (*desc).next).cast();
+        }
+    }
+}
+
 /// A page-aligned copy of the block the file holds, leaked: its root, its
 /// head and its trees as the module's commit prepared them.
 ///
@@ -201,6 +237,9 @@ fn load() -> (ShmRoot, &'static Head, &'static Prepared<'static>) {
         "{}: the head is of another layout; rebuild it with `make bench-classify`",
         path.display()
     );
+    // SAFETY: the head's link to the slices the Go builder listed, which lie
+    // in the copy outside the head.
+    unsafe { mount(root, root.ptr(base.as_ptr().addr() + offset_of!(Head, slices))) };
     // SAFETY: the root covers the whole allocation, whose trees the Go
     // builder completed and nothing writes again.
     let view = unsafe { View::new(root) };

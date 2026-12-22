@@ -12,10 +12,10 @@
  * shadowed by earlier rules - cost nothing but a map slot.
  *
  * The rows lie one after another in one virtual slice of the entity that
- * owns the table, none holding a pointer. A commit resolves the slice and
- * the class map once per worker and generation into the table's rule rows,
- * and a lookup reads the compact class of its left class, then the cell at
- * compact * h_dim + h_idx from their base.
+ * owns the table, none holding a pointer. The mount of the entity gives the
+ * slice its address, the base of the rows, and a lookup reads the compact
+ * class of its left class, then the cell at compact * h_dim + h_idx from the
+ * base.
  */
 
 #include <stdint.h>
@@ -40,8 +40,8 @@ struct rule_table {
 };
 
 /*
- * The class map and the rows of a rule table at the base its commit
- * resolved.
+ * The class map of a rule table and its rows at the address their slice is
+ * mounted at.
  *
  * A zeroed table has no classes and no base, which a reader must not
  * read.

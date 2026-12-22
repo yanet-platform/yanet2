@@ -802,26 +802,9 @@ unrdup_is_addressed_to_vip(
 	       memcmp(&outer->dst_addr, flow->vip.v6.bytes, NET6_LEN) == 0;
 }
 
-// The roots of the classifiers' source trees a worker's lookups walk from and
-// the rows of the root joints they read, resolved once per generation into
-// the context's private buffer. A family without a classifier keeps no root
-// and no rows.
-struct unrdup_prepared {
-	struct classify_net4_root src4;
-	struct classify_net6_roots src6;
-	struct value_rows_pair root_joints;
-};
-
-// Every worker's context holds one, so it keeps to a 64-byte block.
-_Static_assert(
-	sizeof(struct unrdup_prepared) <= 64,
-	"the unrdup prepared buffer must fit a 64-byte block"
-);
-
 static struct unrdup_service *
 unrdup_find_service(
 	struct unrdup_module_config *config,
-	const struct unrdup_prepared *prepared,
 	struct packet *packet,
 	const struct unrdup_offending_flow *flow
 ) {
@@ -874,17 +857,9 @@ unrdup_find_service(
 
 	uint32_t endpoint_idx;
 	if (flow->family == ip_family_ip4) {
-		const struct value_rows root_joint =
-			value_rows_pair_ip4(&prepared->root_joints);
-		endpoint_idx = unrdup_classify_ip4(
-			classifier, &prepared->src4, &root_joint, &quoted
-		);
+		endpoint_idx = unrdup_classify_ip4(classifier, &quoted);
 	} else {
-		const struct value_rows root_joint =
-			value_rows_pair_ip6(&prepared->root_joints);
-		endpoint_idx = unrdup_classify_ip6(
-			classifier, &prepared->src6, &root_joint, &quoted
-		);
+		endpoint_idx = unrdup_classify_ip6(classifier, &quoted);
 	}
 
 	if (endpoint_idx == CLASSIFY_RULE_INVALID ||
@@ -1143,9 +1118,6 @@ unrdup_handle_packets(
 
 	struct counter_storage *counter_storage =
 		module_ectx->abs_counter_storage;
-	const struct unrdup_prepared *prepared =
-		(const struct unrdup_prepared *)
-			module_ectx->abs_module_prepared;
 
 	struct unrdup_fanout fanout = {
 		.dp_worker = dp_worker,
@@ -1246,7 +1218,7 @@ unrdup_handle_packets(
 				malformed_or_misaddressed = true;
 			} else {
 				service = unrdup_find_service(
-					config, prepared, packet, &flow
+					config, packet, &flow
 				);
 				if (service == NULL) {
 					unrdup_count_event(
@@ -1291,31 +1263,22 @@ unrdup_handle_packets(
 	}
 }
 
-// Resolves the roots of the classifiers' source trees and the rows of their
-// root joints into the context's private buffer, or refuses the generation
-// with the errno of the first tree or table that does not resolve.
+// Refuses the generation when a tree or a table of a source classifier does
+// not hold its elements. A family without services has no classifier.
 static int
-unrdup_module_commit_ectx(
-	struct module_ectx *module_ectx, struct cp_module *cp_module
-) {
+unrdup_module_commit(struct dp_config *dp_config, struct cp_module *cp_module) {
+	(void)dp_config;
+
 	struct unrdup_module_config *config =
 		container_of(cp_module, struct unrdup_module_config, cp_module);
-	struct unrdup_prepared *prepared = module_ectx->abs_module_prepared;
-	const struct cp_entity *entity = &cp_module->entity;
-	struct value_rows root4_joint = {0};
-	struct value_rows root6_joint = {0};
 	const struct unrdup_classifier_ip4 *classifier4 =
 		ADDR_OF(&config->classifier4);
 	if (classifier4 != NULL) {
-		int rc = value_rows_resolve(
-			entity, &classifier4->root_joint, &root4_joint
-		);
+		int rc = value_table_check(&classifier4->root_joint);
 		if (rc != 0) {
 			return rc;
 		}
-		rc = classify_net4_resolve(
-			entity, &classifier4->src_attr, &prepared->src4
-		);
+		rc = classify_net4_check(&classifier4->src_attr);
 		if (rc != 0) {
 			return rc;
 		}
@@ -1323,20 +1286,12 @@ unrdup_module_commit_ectx(
 	const struct unrdup_classifier_ip6 *classifier6 =
 		ADDR_OF(&config->classifier6);
 	if (classifier6 != NULL) {
-		int rc = value_rows_resolve(
-			entity, &classifier6->root_joint, &root6_joint
-		);
+		int rc = value_table_check(&classifier6->root_joint);
 		if (rc != 0) {
 			return rc;
 		}
-		rc = classify_net6_resolve(
-			entity, &classifier6->src_attr, &prepared->src6
-		);
-		if (rc != 0) {
-			return rc;
-		}
+		return classify_net6_check(&classifier6->src_attr);
 	}
-	prepared->root_joints = value_rows_pair_of(root4_joint, root6_joint);
 	return 0;
 }
 
@@ -1358,8 +1313,7 @@ new_module_unrdup() {
 		module->module.name, sizeof(module->module.name), "%s", "unrdup"
 	);
 	module->module.handler = unrdup_handle_packets;
-	module->module.commit_ectx_handler = unrdup_module_commit_ectx;
-	module->module.prepared_size = sizeof(struct unrdup_prepared);
+	module->module.commit_handler = unrdup_module_commit;
 
 	return &module->module;
 }

@@ -19,13 +19,6 @@ struct decap_module {
 	struct module module;
 };
 
-// The roots of the module's trees a worker's lookups walk from, resolved
-// once per generation into the context's private buffer.
-struct decap_prepared {
-	const struct lpm_page *prefixes4;
-	const struct lpm_page *prefixes6;
-};
-
 static int
 decap_handle_v4(const struct lpm_page *root, struct packet *packet) {
 	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
@@ -73,18 +66,23 @@ decap_handle_packets(
 	struct packet_front *packet_front
 ) {
 	(void)dp_worker;
-	const struct decap_prepared *roots =
-		(const struct decap_prepared *)module_ectx->abs_module_prepared;
+	const struct decap_module_config *config = container_of(
+		module_ectx->abs_cp_module,
+		struct decap_module_config,
+		cp_module
+	);
+	const struct lpm_page *root4 = lpm_root(&config->prefixes4);
+	const struct lpm_page *root6 = lpm_root(&config->prefixes6);
 
 	struct packet *packet;
 	while ((packet = packet_list_pop(&packet_front->input)) != NULL) {
 		int result = 0;
 		if (packet->network_header.type ==
 		    rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4)) {
-			result = decap_handle_v4(roots->prefixes4, packet);
+			result = decap_handle_v4(root4, packet);
 		} else if (packet->network_header.type ==
 			   rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6)) {
-			result = decap_handle_v6(roots->prefixes6, packet);
+			result = decap_handle_v6(root6, packet);
 		}
 		if (result) {
 			packet_front_drop(packet_front, packet);
@@ -94,26 +92,18 @@ decap_handle_packets(
 	}
 }
 
-// Resolves the roots of the module's trees into the context's private
-// buffer, or refuses the generation with the errno of the first tree that
-// does not resolve.
+// Refuses the generation when a tree of the module does not hold its pages.
 static int
-decap_module_commit_ectx(
-	struct module_ectx *module_ectx, struct cp_module *cp_module
-) {
+decap_module_commit(struct dp_config *dp_config, struct cp_module *cp_module) {
+	(void)dp_config;
+
 	struct decap_module_config *config =
 		container_of(cp_module, struct decap_module_config, cp_module);
-	struct decap_prepared *roots =
-		(struct decap_prepared *)module_ectx->abs_module_prepared;
-	int rc = lpm_resolve(
-		&cp_module->entity, &config->prefixes4, &roots->prefixes4
-	);
+	int rc = lpm_check(&config->prefixes4);
 	if (rc != 0) {
 		return rc;
 	}
-	return lpm_resolve(
-		&cp_module->entity, &config->prefixes6, &roots->prefixes6
-	);
+	return lpm_check(&config->prefixes6);
 }
 
 struct module *
@@ -134,8 +124,7 @@ new_module_decap() {
 		module->module.name, sizeof(module->module.name), "%s", "decap"
 	);
 	module->module.handler = decap_handle_packets;
-	module->module.commit_ectx_handler = decap_module_commit_ectx;
-	module->module.prepared_size = sizeof(struct decap_prepared);
+	module->module.commit_handler = decap_module_commit;
 
 	return &module->module;
 }

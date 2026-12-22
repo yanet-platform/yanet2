@@ -614,6 +614,63 @@ func mappingIdentity(address unsafe.Pointer, size uintptr) (string, error) {
 	return "", errors.New("allocator mapping is not a complete shared writable file mapping")
 }
 
+// AddressRange is a half-open range of addresses of the helper process.
+type AddressRange struct {
+	Start uint64
+	End   uint64
+}
+
+// SliceViews returns the address ranges at which the helper maps parts of the
+// storage beside the whole of it, in ascending order and with adjacent
+// mappings joined.
+//
+// They are the views of the multi-extent slices its dataplane holds mounted.
+func (m *Dataplane) SliceViews() ([]AddressRange, error) {
+	maps, err := os.ReadFile(fmt.Sprintf("/proc/%d/maps", m.command.Process.Pid))
+	if err != nil {
+		return nil, fmt.Errorf("read the helper's mappings: %w", err)
+	}
+	type mapping struct {
+		AddressRange
+		Device string
+		Inode  uint64
+	}
+	var mappings []mapping
+	var storage mapping
+	for line := range strings.SplitSeq(string(maps), "\n") {
+		var entry mapping
+		var offset uint64
+		var permissions string
+		if count, _ := fmt.Sscanf(line, "%x-%x %s %x %s %d", &entry.Start, &entry.End, &permissions, &offset, &entry.Device, &entry.Inode); count != 6 {
+			continue
+		}
+		if entry.Start <= m.helperBase && m.helperBase < entry.End {
+			storage = entry
+		}
+		mappings = append(mappings, entry)
+	}
+	if storage.Inode == 0 {
+		return nil, errors.New("the helper maps no file at the storage's address")
+	}
+	whole := AddressRange{Start: m.helperBase, End: m.helperBase + uint64(len(m.memory.Bytes))}
+	var views []AddressRange
+	for _, entry := range mappings {
+		// An inode number is unique on its device only.
+		if entry.Device != storage.Device || entry.Inode != storage.Inode {
+			continue
+		}
+		if entry.Start >= whole.Start && entry.End <= whole.End {
+			continue
+		}
+		if last := len(views) - 1; last >= 0 && views[last].End == entry.Start {
+			views[last].End = entry.End
+			continue
+		}
+		views = append(views, entry.AddressRange)
+	}
+	return views, nil
+}
+
 // allocationMemory is the mapping of the control-plane zone's allocator.
 func (m *Dataplane) allocationMemory() []byte {
 	if m.allocatorMemory != nil {

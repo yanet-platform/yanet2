@@ -39,7 +39,7 @@ struct acl_target {
 
 /*
  * The rows of the joints and the rule tables one family's packets read,
- * resolved from their slices once per module execution context.
+ * at the addresses their slices are mounted at.
  */
 struct acl_family_rows {
 	struct value_rows nets_joint;
@@ -337,3 +337,8 @@ struct acl_module_config {
 	uint64_t sync_sent_counter_id;
 	uint64_t sync_overflow_counter_id;
 };
+
+_Static_assert(
+	sizeof(struct acl_module_config) == 4088,
+	"the configuration changed size: pin the new one, at most 4096 bytes"
+);

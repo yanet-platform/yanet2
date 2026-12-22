@@ -4,9 +4,9 @@
  * Rectangular value table: a cell for each pair of a row and a column.
  *
  * The cells lie row after row in one virtual slice of the entity that owns
- * the table: v_dim rows of h_dim cells, none holding a pointer. A commit
- * resolves the slice once per worker and generation into the table's rows,
- * and a lookup reads the cell at v_idx * h_dim + h_idx from their base.
+ * the table: v_dim rows of h_dim cells, none holding a pointer. The mount of
+ * the entity gives the slice its address, the base of the rows, and a lookup
+ * reads the cell at v_idx * h_dim + h_idx from it.
  */
 
 #include <stdint.h>
@@ -25,8 +25,8 @@ struct value_table {
 };
 
 /*
- * The cells of a table at the base its commit resolved, with the length of
- * its rows.
+ * The cells of a table at the address its slice is mounted at, with the
+ * length of its rows.
  *
  * A zeroed table has no base, which a reader must not read.
  */
