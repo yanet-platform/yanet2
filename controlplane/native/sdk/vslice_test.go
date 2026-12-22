@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
@@ -461,7 +462,8 @@ func Test_BuildZeroedVSlice_FragmentedPool(t *testing.T) {
 
 // Test_VSlice_ValidationErrors verifies that unrepresentable builds, their
 // charges and a free by an entity that does not link the descriptor fail
-// with ErrInvalidArgument without changing shared memory.
+// with ErrInvalidArgument without changing shared memory, and that a slice
+// past one block on pages it cannot split at is invalid input too.
 func Test_VSlice_ValidationErrors(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -489,7 +491,10 @@ func Test_VSlice_ValidationErrors(t *testing.T) {
 		{"past one block on 1 GiB pages", 1 << 30, func(t *testing.T, fixture *vsliceFixture, field *shm.VSlice[byte]) error {
 			_, err := sdk.ChargeVSlice[byte](shmalloc.MaxSize+1, 1<<30)
 			require.ErrorIs(t, err, sdk.ErrInvalidArgument)
-			return sdk.BuildZeroedVSlice(fixture.context, fixture.entity, field, shmalloc.MaxSize+1)
+			require.ErrorIs(t, err, cpconfig.ErrInvalidInput)
+			err = sdk.BuildZeroedVSlice(fixture.context, fixture.entity, field, shmalloc.MaxSize+1)
+			require.ErrorIs(t, err, cpconfig.ErrInvalidInput)
+			return err
 		}},
 		{"free by another entity", 4096, func(t *testing.T, fixture *vsliceFixture, field *shm.VSlice[byte]) error {
 			require.NoError(t, sdk.BuildZeroedVSlice(fixture.context, fixture.entity, field, 3*4096))

@@ -10,6 +10,7 @@ import (
 	"slices"
 	"unsafe"
 
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
@@ -53,11 +54,12 @@ func (m *MappedVSlice[T]) Close() error {
 // never remaps it. Any other request, or one whose block no free memory
 // serves, splits greedily into power-of-two extents of whole pages, links
 // onto the owning entity for the lifetime of the slice. Splitting
-// follows the mapping policy the dataplane publishes to the entity's agent,
-// so an entity without one takes only requests that fit a single block.
-// Elements follow the payload rule of the virtual slice descriptor. A failed
-// build leaves the descriptor empty and returns every allocated byte to the
-// allocation context.
+// follows the mapping policy the dataplane publishes to the entity's agent.
+// Without an agent, or on pages too large to split a slice at, only requests
+// that fit a single block are taken, and a larger one is refused as invalid
+// configuration input. Elements follow the payload rule of the virtual slice
+// descriptor. A failed build leaves the descriptor empty and returns every
+// allocated byte to the allocation context.
 func BuildZeroedVSlice[T any](
 	ctx *layout.MemoryContext,
 	entity *layout.CpEntity,
@@ -85,11 +87,7 @@ func BuildZeroedVSlice[T any](
 
 	pageSize, splittable := vmapPolicy(entity)
 	if !splittable && rawBytes > shmalloc.MaxSize {
-		return fmt.Errorf(
-			"%w: %d bytes exceed one block and the dataplane maps no multi-extent slices",
-			ErrInvalidArgument,
-			rawBytes,
-		)
+		return errPastOneBlock(rawBytes)
 	}
 	if !splittable || singleBlockFits(rawBytes, pageSize) {
 		if block := shmalloc.ContextAlloc(ctx, uintptr(rawBytes)); block != nil {
@@ -107,7 +105,7 @@ func BuildZeroedVSlice[T any](
 // is free: the block or extents and the extent table. The page size is the
 // one the entity's dataplane splits slices at, its VmapPageSize, and zero
 // for an entity that maps none. It refuses the counts BuildZeroedVSlice
-// refuses under that page size.
+// refuses under that page size, with the same errors.
 func ChargeVSlice[T any](count, pageSize uint64) (uint64, error) {
 	if count == 0 {
 		return 0, nil
@@ -121,7 +119,7 @@ func ChargeVSlice[T any](count, pageSize uint64) (uint64, error) {
 	splittable := pageSize != 0 && pageSize&(pageSize-1) == 0 && pageSize <= shmalloc.MaxAlign
 	if !splittable || singleBlockFits(rawBytes, pageSize) {
 		if rawBytes > shmalloc.MaxSize {
-			return 0, fmt.Errorf("%w: %d bytes exceed one block and the dataplane maps no multi-extent slices", ErrInvalidArgument, rawBytes)
+			return 0, errPastOneBlock(rawBytes)
 		}
 		return uint64(shmalloc.Charge(uintptr(rawBytes)) + shmalloc.Charge(uintptr(extent))), nil
 	}
@@ -134,6 +132,18 @@ func ChargeVSlice[T any](count, pageSize uint64) (uint64, error) {
 		return 0, fmt.Errorf("%w: %d bytes need more extents than one extent table holds", ErrInvalidArgument, needBytes)
 	}
 	return needBytes + uint64(shmalloc.Charge(uintptr(extents*extent))), nil
+}
+
+// errPastOneBlock refuses a slice larger than one block where slices cannot
+// split.
+//
+// It is the one limit on a length that a configuration can reach, the others
+// lying past any address space, so it is invalid configuration input as well.
+func errPastOneBlock(rawBytes uint64) error {
+	return fmt.Errorf(
+		"%w: %w: %d bytes exceed one block and the dataplane maps no multi-extent slices",
+		cpconfig.ErrInvalidInput, ErrInvalidArgument, rawBytes,
+	)
 }
 
 // singleBlockFits reports whether one block serves a request at no more
