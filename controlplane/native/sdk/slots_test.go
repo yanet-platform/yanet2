@@ -24,6 +24,7 @@ const page = 4096
 type owner[T any] struct {
 	Allocator layout.BlockAllocator
 	Context   layout.MemoryContext
+	Vmaps     layout.ShmVmapList
 	Field     shm.PerWorker[T]
 	Regions   [2]shm.PerWorkerSlice[T]
 	Slice     shm.Slice[T]
@@ -53,6 +54,7 @@ func newArena[T any](t *testing.T, size uintptr) (*owner[T], *owner[T]) {
 	}
 	shmalloc.Init(&writer.Allocator)
 	shmalloc.ContextInit(&writer.Context, "workers", &writer.Allocator)
+	writer.Context.Vmaps.Set(&writer.Vmaps)
 	shmalloc.PutArena(&writer.Allocator, arena, size)
 	return writer, reader
 }

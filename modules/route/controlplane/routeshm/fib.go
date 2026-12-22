@@ -288,8 +288,8 @@ func destroyFIB(object *layout.RouteFibObject) {
 	shmalloc.FreeExpArray(context, fib.Routes.Get(), fib.RouteCount)
 	shmalloc.FreeExpArray(context, fib.RouteLists.Get(), fib.RouteListCount)
 	shmalloc.FreeExpArray(context, fib.RouteIndexes.Get(), fib.RouteIndexCount)
-	lpm.Free(&fib.LpmV6, &object.CpObject.Entity)
-	lpm.Free(&fib.LpmV4, &object.CpObject.Entity)
+	lpm.Free(&fib.LpmV6)
+	lpm.Free(&fib.LpmV4)
 
 	owner := object.CpObject.Entity.Agent.Get()
 	cpconfig.FiniObject(&object.CpObject)

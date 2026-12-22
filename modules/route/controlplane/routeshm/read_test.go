@@ -170,7 +170,7 @@ func Test_Entries_OutOfRangeReadsEmpty(t *testing.T) {
 		require.NoError(t, tree.InsertPrefix(netip.MustParsePrefix(prefix), uint32(list)))
 	}
 	require.NoError(t, tree.InsertPrefix(netip.MustParsePrefix("192.0.2.0/24"), 7))
-	lpm.Free(&fib.LpmV4, &object.Entity)
+	lpm.Free(&fib.LpmV4)
 	require.NoError(t, tree.Build(&fib.LpmV4, &object.Entity, "lpm_v4"))
 	require.NoError(t, cpconfig.UpdateObjects(instance, []*layout.CpObject{object}, dataplane.deliver()))
 	require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{module}, dataplane.deliver()))

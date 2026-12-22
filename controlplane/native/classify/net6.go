@@ -110,7 +110,7 @@ func CompileNet6(rules []Net6Rule, attr *layout.ClassifyAttrNet6, entity *layout
 	*attr = layout.ClassifyAttrNet6{}
 	compiled, err := compileNet6(rules, attr, entity, name)
 	if err != nil {
-		FreeNet6(attr, entity)
+		FreeNet6(attr)
 		return nil, err
 	}
 	return compiled, nil
@@ -657,10 +657,10 @@ func (m *net6Sweep) NetRegions(count int) lists {
 }
 
 // FreeNet6 releases what a compile wrote into an IPv6 network attribute
-// of the entity and zeroes it. It is safe on a zeroed attribute.
-func FreeNet6(attr *layout.ClassifyAttrNet6, entity *layout.CpEntity) {
-	lpm.Free(&attr.Hi, entity)
-	lpm.Free(&attr.Lo, entity)
-	freeValueTable(&attr.Comb, entity)
+// and zeroes it. It is safe on a zeroed attribute.
+func FreeNet6(attr *layout.ClassifyAttrNet6) {
+	lpm.Free(&attr.Hi)
+	lpm.Free(&attr.Lo)
+	freeValueTable(&attr.Comb)
 	*attr = layout.ClassifyAttrNet6{}
 }

@@ -31,12 +31,12 @@ func buildReplica(owner *agent.Agent, config *ReplicaModule, table []Cell) error
 	body := &config.Body
 	count := uint64(len(table))
 	err := sdk.BuildPerWorker(ctx, &body.Cells, owner.Instance.Dp.WorkerCount, func(worker uint64, record *CellsStorage) error {
-		return sdk.BuildZeroedVSlice(ctx, entity, &record.Cells, count)
+		return sdk.BuildZeroedVSlice(ctx, &record.Cells, count)
 	})
 	if err != nil {
 		return workerFieldError("cells", err)
 	}
-	if err := sdk.BuildZeroedVSlice(ctx, entity, &body.Table, count); err != nil {
+	if err := sdk.BuildZeroedVSlice(ctx, &body.Table, count); err != nil {
 		return fmt.Errorf("table: %w", err)
 	}
 	view, err := sdk.MapVSlice(owner.Instance, &body.Table)

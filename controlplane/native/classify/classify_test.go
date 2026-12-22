@@ -13,12 +13,11 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
-// testMemory is an allocator, an entity without an agent whose memory
-// context is the root one and the attributes a compile commits, laid out
-// at the start of a block of memory whose rest is the allocator's arena,
-// so every relative pointer stays inside it. The entity owns the slices a
-// commit builds and keeps each in one block, unless SplitAt gives it an
-// agent.
+// testMemory is an allocator, an entity whose memory context is the root
+// one and the attributes a compile commits, laid out at the start of a
+// block of memory whose rest is the allocator's arena, so every relative
+// pointer stays inside it. The entity owns the slices a commit builds and
+// keeps each in one block, unless SplitAt gives it a page size.
 type testMemory struct {
 	Allocator layout.BlockAllocator
 	Entity    layout.CpEntity
@@ -28,21 +27,13 @@ type testMemory struct {
 	// several compiles committed under the one root context.
 	OtherLine layout.ClassifyAttrLine
 	OtherNet4 layout.ClassifyAttrNet4
-	// Agent, Dataplane and Controlplane are what SplitAt links the entity
-	// to.
-	Agent        layout.Agent
-	Dataplane    layout.DpConfig
-	Controlplane layout.CpConfig
 }
 
-// SplitAt gives the memory's entity an agent whose dataplane maps slices
-// at pageSize, so a commit splits a slice past one page into extents of
-// whole pages, as it does for a module's entity.
+// SplitAt gives the memory's entity the page size of a dataplane that maps
+// slices, so a commit splits a slice past one page into extents of whole
+// pages, as it does for a module's entity.
 func (m *testMemory) SplitAt(pageSize uint64) {
-	m.Dataplane.VmapPageSize = pageSize
-	m.Agent.DpConfig.Set(&m.Dataplane)
-	m.Agent.CpConfig.Set(&m.Controlplane)
-	m.Entity.Agent.Set(&m.Agent)
+	m.Entity.Vmaps.PageSize = pageSize
 }
 
 // layOut lays out a memory at the start of the block, its root context
@@ -54,6 +45,7 @@ func layOut(block []byte) *testMemory {
 	shmalloc.Init(&memory.Allocator)
 	shmalloc.PutArena(&memory.Allocator, unsafe.Pointer(&block[arena]), uintptr(len(block))-arena)
 	shmalloc.ContextInit(&memory.Entity.MemoryContext, "root", &memory.Allocator)
+	memory.Entity.MemoryContext.Vmaps.Set(&memory.Entity.Vmaps)
 	return memory
 }
 

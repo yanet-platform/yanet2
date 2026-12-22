@@ -5,6 +5,7 @@
 #include "lib/controlplane/agent/agent.h"
 #include "lib/controlplane/config/reclaim.h"
 #include "lib/controlplane/config/zone.h"
+#include "lib/dataplane/config/zone.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -19,18 +20,20 @@ cp_entity_init(struct cp_entity *self, struct agent *agent, const char *name) {
 		&self->memory_context, &agent->memory_context, name
 	);
 
-	SET_OFFSET_OF(&self->vmaps, NULL);
+	const struct dp_config *dp_config = ADDR_OF(&agent->dp_config);
+	SET_OFFSET_OF(&self->vmaps.first, NULL);
+	self->vmaps.page_size = dp_config->vmap_page_size;
+	SET_OFFSET_OF(&self->memory_context.vmaps, &self->vmaps);
 	self->dp_refcnt = 0;
 	self->abs_vmap = NULL;
-	self->vmap_extent_count = 0;
 }
 
 void
 cp_entity_fini(struct cp_entity *self) {
-	SET_OFFSET_OF(&self->vmaps, NULL);
+	SET_OFFSET_OF(&self->vmaps.first, NULL);
+	self->vmaps.page_size = 0;
 	self->dp_refcnt = 0;
 	self->abs_vmap = NULL;
-	self->vmap_extent_count = 0;
 
 	SET_OFFSET_OF(&self->agent, NULL);
 

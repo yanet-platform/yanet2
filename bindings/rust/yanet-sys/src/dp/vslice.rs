@@ -52,6 +52,7 @@ pub struct VMapExtent {
 #[repr(C)]
 pub struct VSlice<T> {
     next: RelPtr<VSlice<u8>>,
+    back: RelPtr<RelPtr<VSlice<u8>>>,
     extents: RelPtr<VMapExtent>,
     extent_count: u64,
     elem_len: u64,
@@ -277,9 +278,10 @@ const _: () = {
     assert!(offset_of!(VMapExtent, block) == offset_of!(bindings::shm_vmap_extent, block));
     assert!(offset_of!(VMapExtent, bytes) == offset_of!(bindings::shm_vmap_extent, bytes));
     assert!(size_of::<VMapExtent>() == size_of::<bindings::shm_vmap_extent>());
-    assert!(size_of::<VSlice<u64>>() == 32);
+    assert!(size_of::<VSlice<u64>>() == 40);
     assert!(align_of::<VSlice<u64>>() == 8);
     assert!(offset_of!(VSlice<u64>, next) == offset_of!(bindings::shm_vmap_desc, next));
+    assert!(offset_of!(VSlice<u64>, back) == offset_of!(bindings::shm_vmap_desc, back));
     assert!(offset_of!(VSlice<u64>, extents) == offset_of!(bindings::shm_vmap_desc, extents));
     assert!(offset_of!(VSlice<u64>, extent_count) == offset_of!(bindings::shm_vmap_desc, extent_count));
     assert!(offset_of!(VSlice<u64>, elem_len) == offset_of!(bindings::shm_vmap_desc, elem_len));

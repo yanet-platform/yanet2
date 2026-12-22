@@ -4,9 +4,9 @@ package lpm
 
 import (
 	"sort"
-	"unsafe"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
 )
 
 // pages are the pages of a built tree, read in place in the extents of
@@ -22,20 +22,16 @@ type pages struct {
 // Every extent holds whole pages: one of a single block is as long as the
 // slice, and those of several are whole backing pages.
 func pagesOf(tree *layout.Lpm) pages {
-	slice := pageSlice(tree)
-	var read [][]layout.LpmPage
+	var extents [][]layout.LpmPage
 	var starts []uint64
 	at := uint64(0)
-	extents := extentsOf(slice)
-	for idx := range extents {
-		extent := &extents[idx]
-		count := min(extent.Bytes/pageSize, slice.ElemLen-at)
-		read = append(read, unsafe.Slice((*layout.LpmPage)(unsafe.Pointer(extent.Block.Get())), count))
+	for extent := range sdk.VSliceExtents(pageSlice(tree)) {
+		extents = append(extents, extent)
 		starts = append(starts, at)
-		at += count
+		at += uint64(len(extent))
 	}
 	return pages{
-		extents: read,
+		extents: extents,
 		starts:  starts,
 	}
 }

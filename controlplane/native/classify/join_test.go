@@ -51,7 +51,7 @@ func Test_Join_MatchesReference(t *testing.T) {
 			attr := alloc[layout.ClassifyAttrNet6](memory)
 			nets, err := classify.CompileNet6(randomNet6Rules(seed, count), attr, &memory.Entity, "net6")
 			require.NoError(t, err)
-			defer classify.FreeNet6(attr, &memory.Entity)
+			defer classify.FreeNet6(attr)
 			requireJoinMatchesReference(t, layOut(make([]byte, memorySize)), lines.Stage(), devices.Stage())
 			requireJoinMatchesReference(t, layOut(make([]byte, memorySize)), devices.Stage(), nets.Stage())
 		})
@@ -122,7 +122,7 @@ func Test_Join_ZeroStagesJoinAsEmpty(t *testing.T) {
 	require.Zero(t, joint.MaxValue(), "the joint's largest class")
 
 	require.False(t, memory.Entity.MemoryContext.FirstChild.IsNil())
-	classify.BindJoint(table).Release(&memory.Entity.MemoryContext, &memory.Entity)
+	classify.BindJoint(table).Release(&memory.Entity.MemoryContext)
 	require.True(t, table.MemoryContext.IsNil())
 	require.True(t, memory.Entity.MemoryContext.FirstChild.IsNil())
 	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator))

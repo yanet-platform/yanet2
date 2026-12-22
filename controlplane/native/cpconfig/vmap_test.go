@@ -27,7 +27,7 @@ const (
 	// vmapProbeWorkers matches VMAP_PROBE_WORKERS in vmap_probe.h.
 	vmapProbeWorkers = 2
 	// vmapProbeObjectSize is the size vmap_probe.h asserts for its object.
-	vmapProbeObjectSize = 1264
+	vmapProbeObjectSize = 1304
 )
 
 // vmapProbeStats mirrors C struct dp_vmap_stats (56 bytes).
@@ -111,11 +111,10 @@ func freeVmapProbeObject(t *testing.T, object *vmapProbeObject) {
 	require.NoError(t, cpconfig.TryDestroyObject(&object.Header))
 	owner := object.Header.Entity.Agent.Get()
 	ctx := &object.Header.Entity.MemoryContext
-	entity := &object.Header.Entity
-	require.NoError(t, sdk.FreeVSlice(ctx, entity, &object.Primary))
-	require.NoError(t, sdk.FreeVSlice(ctx, entity, &object.Secondary))
-	require.NoError(t, sdk.FreeVSlice(ctx, entity, &object.Single))
-	require.NoError(t, sdk.FreeVSlice(ctx, entity, &object.EmptyDesc))
+	sdk.FreeVSlice(ctx, &object.Primary)
+	sdk.FreeVSlice(ctx, &object.Secondary)
+	sdk.FreeVSlice(ctx, &object.Single)
+	sdk.FreeVSlice(ctx, &object.EmptyDesc)
 	cpconfig.FiniObject(&object.Header)
 	shmalloc.FreeNode(&owner.MemoryContext, object, 0)
 	cpconfig.DestroyReleased(owner)
@@ -152,8 +151,7 @@ func buildVSliceForProbe(
 ) {
 	t.Helper()
 	elemSize := object.ElemSize
-	ctx := &object.Header.Entity.MemoryContext
-	require.NoError(t, sdk.BuildZeroedVSlice(ctx, &object.Header.Entity, field, elemCount*elemSize))
+	require.NoError(t, sdk.BuildZeroedVSlice(&object.Header.Entity.MemoryContext, field, elemCount*elemSize))
 
 	view, err := sdk.MapVSlice(instance, field)
 	require.NoError(t, err)
@@ -213,9 +211,10 @@ func extentRuns(field *shm.VSlice[byte]) uint64 {
 // single-extent and empty slices resolve to linear memory and NULL without
 // any mapping.
 //
-// Each resolved view reports the bytes of its extents. The fresh pool leaves
-// some extents adjacent in the backing file, and each such run maps with one
-// call.
+// The empty slice held several extents and was freed from between the other
+// two, which publish without it. Each resolved view reports the bytes of its
+// extents. The fresh pool leaves some extents adjacent in the backing file,
+// and each such run maps with one call.
 func Test_Vmap_ObjectRoundTrip(t *testing.T) {
 	dataplane, owner := newVmapDataplane(t)
 	instance := dataplane.Instance()
@@ -227,17 +226,18 @@ func Test_Vmap_ObjectRoundTrip(t *testing.T) {
 	obj.WriteBack = 1
 
 	// Seven pages split into three extents and three pages into two. The
-	// single slice fits one block and the empty one takes none.
+	// single slice fits one block and the freed one keeps none.
 	const primaryCount = 188
+	entity := &obj.Header.Entity
 	buildVSliceForProbe(t, instance, obj, &obj.Primary, primaryCount, obj.Seed)
+	require.NoError(t, sdk.BuildZeroedVSlice(&entity.MemoryContext, &obj.EmptyDesc, 3*4096))
+	require.EqualValues(t, 2, obj.EmptyDesc.ExtentCount)
 	buildVSliceForProbe(t, instance, obj, &obj.Secondary, 80, obj.Seed+1)
 	buildVSliceForProbe(t, instance, obj, &obj.Single, 8, obj.Seed+2)
-	entity := &obj.Header.Entity
-	require.NoError(t, sdk.BuildZeroedVSlice(&entity.MemoryContext, entity, &obj.EmptyDesc, 0))
+	sdk.FreeVSlice(&entity.MemoryContext, &obj.EmptyDesc)
 	require.EqualValues(t, 3, obj.Primary.ExtentCount)
 	require.EqualValues(t, 2, obj.Secondary.ExtentCount)
 	require.EqualValues(t, 1, obj.Single.ExtentCount)
-	require.EqualValues(t, 5, entity.VmapExtentCount)
 
 	require.NoError(t, cpconfig.UpdateObjects(instance, []*layout.CpObject{&obj.Header}, cpconfig.WithDelivery(dataplane.Deliver)))
 	publishProbeLink(t, dataplane, owner, "probe-mod", "straddle-obj")
@@ -285,11 +285,11 @@ func Test_Vmap_ObjectRoundTrip(t *testing.T) {
 	// One reservation plus one mapping per run of extents adjacent in the
 	// backing file: the single and empty slices map nothing.
 	runs := extentRuns(&obj.Primary) + extentRuns(&obj.Secondary)
-	require.Less(t, runs, entity.VmapExtentCount, "the fresh pool leaves adjacent extents")
+	require.Less(t, runs, obj.Primary.ExtentCount+obj.Secondary.ExtentCount, "the fresh pool leaves adjacent extents")
 	stats := obj.StatsAtPrepare
 	require.EqualValues(t, 1, stats.ActiveEntities)
 	require.EqualValues(t, 2, stats.ActiveDescriptors)
-	require.Equal(t, entity.VmapExtentCount, stats.ActiveExtents)
+	require.Equal(t, obj.Primary.ExtentCount+obj.Secondary.ExtentCount, stats.ActiveExtents)
 	require.Equal(t, primaryBytes+secondaryBytes, stats.ActiveBytes)
 	require.EqualValues(t, 1, stats.MountCount)
 	require.Equal(t, 1+runs, stats.MmapCalls)
@@ -311,8 +311,6 @@ func Test_Vmap_CrossBlockPointerResolves(t *testing.T) {
 	object := newVmapProbeObject(t, owner, "pointer-obj")
 	object.ElemSize = 1
 	object.FollowPointer = 1
-	entity := &object.Header.Entity
-
 	// Three pages split into page extents when the pool keeps no larger
 	// block. Every other page of six stays allocated as a gap, and one small
 	// block is left for the extent table.
@@ -326,7 +324,7 @@ func Test_Vmap_CrossBlockPointerResolves(t *testing.T) {
 	for idx := len(pages) - 2; idx >= 0; idx -= 2 {
 		shmalloc.Free(allocator, pages[idx], 4096)
 	}
-	err := sdk.BuildZeroedVSlice(&entity.MemoryContext, entity, &object.Primary, 3*4096)
+	err := sdk.BuildZeroedVSlice(&object.Header.Entity.MemoryContext, &object.Primary, 3*4096)
 	restore()
 	for idx := 1; idx < len(pages); idx += 2 {
 		shmalloc.Free(allocator, pages[idx], 4096)
@@ -350,7 +348,7 @@ func Test_Vmap_CrossBlockPointerResolves(t *testing.T) {
 	publishProbeLink(t, dataplane, owner, "probe-mod", "pointer-obj")
 
 	require.Equal(t, value, object.PointedValue)
-	require.Equal(t, 1+entity.VmapExtentCount, object.StatsAtPrepare.MmapCalls, "each extent maps with its own call")
+	require.EqualValues(t, 1+len(extents), object.StatsAtPrepare.MmapCalls, "each extent maps with its own call")
 }
 
 // Test_Vmap_ReloadRetirementAndAddressReuse checks that a retained item
@@ -486,8 +484,12 @@ func Test_Vmap_RefusalLeavesMountsAsFound(t *testing.T) {
 	freeVmapProbeObject(t, replacement)
 }
 
-// Test_Vmap_MountRefusalReleasesEarlierMounts checks that a broken
-// descriptor unwinds the earlier object's mount and permits a retry.
+// Test_Vmap_MountRefusalReleasesEarlierMounts checks that a cyclic list of
+// slices refuses the generation, unwinds the earlier object's mount and
+// permits a retry once repaired.
+//
+// A link sits at the start of its descriptor, so one to the descriptor itself
+// reads as nil, and the shortest cycle takes two.
 func Test_Vmap_MountRefusalReleasesEarlierMounts(t *testing.T) {
 	memory, witness := newVmapChainFixture(t)
 	instance := memory.Instance()
@@ -498,7 +500,10 @@ func Test_Vmap_MountRefusalReleasesEarlierMounts(t *testing.T) {
 	broken := newVmapProbeObject(t, memory.owner, "broken")
 	broken.ElemSize = 152
 	buildVSliceForProbe(t, instance, broken, &broken.Primary, 70, 7)
-	broken.Header.Entity.VmapExtentCount++
+	buildVSliceForProbe(t, instance, broken, &broken.Secondary, 70, 8)
+	tail := &broken.Primary.Next
+	require.True(t, tail.IsNil())
+	tail.Set(&broken.Secondary)
 
 	require.NoError(t, updateObjects(t, memory, &valid.Header, &broken.Header))
 	require.Zero(t, valid.Header.Entity.AbsVmap)
@@ -528,7 +533,7 @@ func Test_Vmap_MountRefusalReleasesEarlierMounts(t *testing.T) {
 	require.Equal(t, before.MountCount+1, after.MountCount, "the refused update mounted the valid object")
 	require.Equal(t, before.MunmapCalls+1, after.MunmapCalls, "the refusal released that mount")
 
-	broken.Header.Entity.VmapExtentCount--
+	tail.Set(nil)
 	require.NoError(t, updateModules(t, memory, module))
 	require.NotZero(t, valid.Header.Entity.AbsVmap)
 	require.NotZero(t, broken.Header.Entity.AbsVmap)

@@ -74,8 +74,7 @@ type rulesNode[J any] struct {
 
 // family is a family's classifier as the builds see it: the parts of its
 // rules node R and its networks' joint J of attributes N, the compile of
-// one side's networks and the free of an attribute, whose prefix trees
-// are virtual slices of the entity.
+// one side's networks and the free of an attribute.
 type family[N, R, J any] struct {
 	Prefix  string
 	Rules   func(node *R) rulesNode[J]
@@ -88,7 +87,7 @@ type family[N, R, J any] struct {
 		entity *layout.CpEntity,
 		name string,
 	) (*classify.Stage, error)
-	Free func(attr *N, entity *layout.CpEntity)
+	Free func(attr *N)
 }
 
 // assignV4 and assignV6 are the classifiers of the IPv4 and the IPv6
@@ -195,10 +194,9 @@ func buildAssign(config *AssignModule, rules []AssignRule) error {
 // the memory of the entity's context, as NewAssignConfig does: those of
 // IPv4, IPv6 and either family, the actions left to the caller.
 //
-// An entity without an agent keeps every prefix tree, value table and rule
-// table in one block of its context. Rules are refused as NewAssignConfig
-// refuses them, before anything is allocated. Nodes are allocated parent
-// first, so a failure leaves what the build took reachable from the body.
+// Rules are refused as NewAssignConfig refuses them, before anything is
+// allocated. Nodes are allocated parent first, so a failure leaves what the
+// build took reachable from the body.
 func BuildAssignClassifiers(entity *layout.CpEntity, body *AssignConfig, rules []AssignRule) error {
 	for idx, rule := range rules {
 		if err := checkAssignRule(rule); err != nil {
@@ -415,49 +413,41 @@ func newNode[T any](context *layout.MemoryContext, box *shm.Box[T]) (*T, error) 
 
 // ReleaseResources frees the classifiers and their actions.
 func (m *AssignModule) ReleaseResources() {
-	entity := &m.Header.Entity
-	context := &entity.MemoryContext
+	context := &m.Header.Entity.MemoryContext
 	body := &m.Body
-	freeFamily(entity, &body.V4, assignV4)
-	freeFamily(entity, &body.V6, assignV6)
+	freeFamily(context, &body.V4, assignV4)
+	freeFamily(context, &body.V6, assignV6)
 	freeBox(context, &body.Any, func(node *DecodeJoinLineAttrPortAttr) {
 		classify.FreeDecode(&node.Map)
-		freeTransport(entity, &node.Input)
+		freeTransport(context, &node.Input)
 	})
 	sdk.FreeSlice(context, &body.Actions)
 }
 
-// freeFamily frees a family's classifier the box holds in the entity's
-// context, its prefix trees, value tables and rule table virtual slices of
-// the entity.
-func freeFamily[N, R, J any](entity *layout.CpEntity, box *shm.Box[R], shape family[N, R, J]) {
-	context := &entity.MemoryContext
-	free := func(attr *N) {
-		shape.Free(attr, entity)
-	}
+// freeFamily frees a family's classifier the box holds in the context.
+func freeFamily[N, R, J any](context *layout.MemoryContext, box *shm.Box[R], shape family[N, R, J]) {
 	freeBox(context, box, func(node *R) {
 		parts := shape.Rules(node)
-		classify.FreeRuleTable(parts.Table, entity)
-		freeTransport(entity, parts.Transport)
+		classify.FreeRuleTable(parts.Table)
+		freeTransport(context, parts.Transport)
 		freeBox(context, parts.Nets, func(nets *J) {
-			freeJoin(entity, shape.Nets(nets), free, free)
+			freeJoin(context, shape.Nets(nets), shape.Free, shape.Free)
 		})
 	})
 }
 
 // freeTransport frees the joint of the protocol and the port the box
-// holds in the entity's context, a table of the entity.
-func freeTransport(entity *layout.CpEntity, box *shm.Box[transport]) {
-	freeBox(&entity.MemoryContext, box, func(node *transport) {
-		freeJoin(entity, transportJoint(node), classify.FreeLine, classify.FreePort)
+// holds in the context.
+func freeTransport(context *layout.MemoryContext, box *shm.Box[transport]) {
+	freeBox(context, box, func(node *transport) {
+		freeJoin(context, transportJoint(node), classify.FreeLine, classify.FreePort)
 	})
 }
 
-// freeJoin frees a joint's table of the entity, then its right input and
-// its left one, from the entity's context.
-func freeJoin[L, R any](entity *layout.CpEntity, node joint[L, R], freeLeft func(*L), freeRight func(*R)) {
-	context := &entity.MemoryContext
-	classify.BindJoint(node.Table).Release(context, entity)
+// freeJoin frees a joint's table, then its right input and its left one,
+// from the context.
+func freeJoin[L, R any](context *layout.MemoryContext, node joint[L, R], freeLeft func(*L), freeRight func(*R)) {
+	classify.BindJoint(node.Table).Release(context)
 	freeBox(context, node.Right, freeRight)
 	freeBox(context, node.Left, freeLeft)
 }

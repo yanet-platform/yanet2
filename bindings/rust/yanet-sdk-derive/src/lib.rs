@@ -373,7 +373,7 @@ mod doctests {
     ///     let _: &[T; N] = &b.fixed;
     ///     let _: &VSlice<T> = &b.region;
     /// }
-    /// assert_eq!(48, size_of::<BufferStorage<u32, 4>>());
+    /// assert_eq!(56, size_of::<BufferStorage<u32, 4>>());
     /// ```
     struct WorkerArrayAndRegion;
 

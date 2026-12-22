@@ -78,6 +78,10 @@ pub mod dp {
         #[repr(C)]
         pub struct VSlice<T> {
             next: RelPtr<VSlice<u8>>,
+            #[cfg(not(untyped_back))]
+            back: RelPtr<RelPtr<VSlice<u8>>>,
+            #[cfg(untyped_back)]
+            back: RelPtr<isize>,
             #[cfg(not(untyped_extents))]
             extents: RelPtr<VMapExtent>,
             #[cfg(untyped_extents)]

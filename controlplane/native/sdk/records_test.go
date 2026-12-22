@@ -31,21 +31,19 @@ type recordShape struct {
 	Keys   uint64
 }
 
-// buildRecord builds a record of the shape, of no entity, so each run takes
-// one block.
+// buildRecord builds a record of the shape from the context of an owner whose
+// dataplane maps no slices, so each run takes one block.
 func buildRecord(ctx *layout.MemoryContext, record *workerRecord, shape recordShape) error {
-	if err := sdk.BuildZeroedVSlice(ctx, nil, &record.Values, shape.Values); err != nil {
+	if err := sdk.BuildZeroedVSlice(ctx, &record.Values, shape.Values); err != nil {
 		return err
 	}
-	return sdk.BuildZeroedVSlice(ctx, nil, &record.Keys, shape.Keys)
+	return sdk.BuildZeroedVSlice(ctx, &record.Keys, shape.Keys)
 }
 
 // releaseRecord frees what a worker's record owns.
-func releaseRecord(t *testing.T) func(*layout.MemoryContext, *workerRecord) {
-	return func(ctx *layout.MemoryContext, record *workerRecord) {
-		require.NoError(t, sdk.FreeVSlice(ctx, nil, &record.Keys))
-		require.NoError(t, sdk.FreeVSlice(ctx, nil, &record.Values))
-	}
+func releaseRecord(ctx *layout.MemoryContext, record *workerRecord) {
+	sdk.FreeVSlice(ctx, &record.Keys)
+	sdk.FreeVSlice(ctx, &record.Values)
 }
 
 // vsliceBytes returns the extent table of a descriptor and each of its
@@ -128,7 +126,7 @@ func Test_BuildPerWorker_Charge(t *testing.T) {
 				}
 			}
 
-			sdk.FreePerWorker(ctx, &writer.Records, releaseRecord(t))
+			sdk.FreePerWorker(ctx, &writer.Records, releaseRecord)
 			require.True(t, reader.Records.Slots.IsNil())
 			require.Zero(t, reader.Records.Workers)
 			require.Equal(t, free, shmalloc.FreeSize(&writer.Allocator))
@@ -149,7 +147,7 @@ func Test_BuildPerWorker_Exhaustion(t *testing.T) {
 		err := sdk.BuildPerWorker(ctx, &writer.Records, 2, func(_ uint64, record *workerRecord) error {
 			return buildRecord(ctx, record, shape)
 		})
-		sdk.FreePerWorker(ctx, &writer.Records, releaseRecord(t))
+		sdk.FreePerWorker(ctx, &writer.Records, releaseRecord)
 		require.True(t, writer.Records.Slots.IsNil())
 		require.Zero(t, writer.Records.Workers)
 		return err

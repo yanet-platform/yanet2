@@ -222,6 +222,7 @@ func Test_BuildAssignClassifiers_LookupBenchTrees(t *testing.T) {
 	shmalloc.Init(&memory.Allocator)
 	shmalloc.PutArena(&memory.Allocator, unsafe.Pointer(&block[arena]), uintptr(len(block))-arena)
 	shmalloc.ContextInit(&memory.Entity.MemoryContext, "lookup bench", &memory.Allocator)
+	memory.Entity.MemoryContext.Vmaps.Set(&memory.Entity.Vmaps)
 
 	rules := lookupRules()
 	trees := &memory.Trees

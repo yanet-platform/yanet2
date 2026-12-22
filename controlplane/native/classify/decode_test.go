@@ -173,20 +173,19 @@ func Test_DecodeJoint_RefusesMembersOfOtherRuleCount(t *testing.T) {
 	require.Equal(t, classes, classifytest.Table(&holder.InPlace), "the joint is as it was")
 }
 
-// Test_DecodeJoint_RefusesTheJointOfAnotherStage verifies that a joint
-// whose cells hold classes beyond the stage's is refused as invalid and
-// left as it was.
+// Test_DecodeJoint_RefusesTheJointOfAnotherStage verifies that a joint of
+// several extents whose cells hold classes beyond the stage's is refused as
+// invalid and left as it was.
 func Test_DecodeJoint_RefusesTheJointOfAnotherStage(t *testing.T) {
 	devices, err := classify.CompileDevice(randomDeviceRules(1, 2))
 	require.NoError(t, err)
-	lines, err := classify.CompileLine(randomLineRules(3, 24, 0x100), 0x100)
-	require.NoError(t, err)
-	other, err := classify.CompileLine(randomLineRules(4, 24, 0x100), 0x100)
-	require.NoError(t, err)
+	lines := pointLine(t)
 	memory := layOut(make([]byte, memorySize))
+	memory.SplitAt(4096)
 	holder := alloc[decodedPair](memory)
-	_, err = lines.Stage().Join(other.Stage(), &holder.InPlace, &memory.Entity, "joint")
+	_, err = lines.Stage().Join(lines.Stage(), &holder.InPlace, &memory.Entity, "joint")
 	require.NoError(t, err)
+	require.Greater(t, holder.InPlace.Values.ExtentCount, uint64(1), "the joint splits")
 	classes := classifytest.Table(&holder.InPlace)
 	largest := slices.Max(slices.Concat(classes...))
 	require.Greater(t, largest, devices.Stage().MaxValue(), "the joint holds classes beyond the stage")
@@ -617,17 +616,17 @@ func Test_Decode_CoreComposedAgreesWithFlat(t *testing.T) {
 	}
 
 	for _, holder := range []*coreShaped{composed, flat} {
-		classify.FreeRuleTable(&holder.RootRules, &memory.Entity)
+		classify.FreeRuleTable(&holder.RootRules)
 		classify.FreeDecode(&holder.PortRuleMap)
 		classify.FreeDecode(&holder.IP6RuleMap)
 		for _, table := range []*layout.ValueTable{&holder.RootJoint, &holder.PortsJoint, &holder.ProtoJoint, &holder.MidJoint, &holder.NetsJoint} {
-			classify.FreeJoin(table, &memory.Entity)
+			classify.FreeJoin(table)
 		}
 		classify.FreePort(&holder.SourcePort)
 		classify.FreePort(&holder.DestinationPort)
 		classify.FreeLine(&holder.Protocol)
-		classify.FreeNet6(&holder.Source, &memory.Entity)
-		classify.FreeNet6(&holder.Destination, &memory.Entity)
+		classify.FreeNet6(&holder.Source)
+		classify.FreeNet6(&holder.Destination)
 		classify.FreeDevice(&holder.Device)
 		shmalloc.ContextFree(&memory.Entity.MemoryContext, unsafe.Pointer(holder), unsafe.Sizeof(*holder))
 	}

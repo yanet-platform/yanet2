@@ -118,7 +118,14 @@
 // table's struct rule_rows, which the module resolves at commit through
 // rule_rows_resolve and keeps in its prepared state.
 // 75: multi-extent views resolve through their owning configuration item.
-#define YANET_MODULE_ABI_VERSION 75
+// 76: struct memory_context points at the slice list of its configuration
+// item and grew from 128 to 136 bytes. struct cp_entity keeps that list with
+// the page size its extents are mapped at in place of a list head and an
+// extent count. struct shm_vmap_desc gained a back link and grew from 32 to
+// 40 bytes, and every structure that embeds one of them grew with it.
+// struct dp_config keeps its ready magic in place, so its flag of external
+// worker rounds moved behind the magic.
+#define YANET_MODULE_ABI_VERSION 76
 
 // Symbol name a module .so exports carrying its compiled-against
 // YANET_MODULE_ABI_VERSION, as a uint32_t global.

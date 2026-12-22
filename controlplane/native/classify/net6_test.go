@@ -299,7 +299,7 @@ func commitNet6Filter(t *testing.T, rules []classify.Net6Rule) func(destination 
 	require.NoError(t, nets.Stage().Decode(members, &filter.RuleMap, &memory.Entity.MemoryContext, "rule_map"))
 	t.Cleanup(func() {
 		classify.FreeDecode(&filter.RuleMap)
-		classify.FreeNet6(&filter.Dst, &memory.Entity)
+		classify.FreeNet6(&filter.Dst)
 		require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
 	})
 
@@ -406,9 +406,9 @@ func Test_CompileNet6_SrcDst(t *testing.T) {
 	require.Equal(t, classify.InvalidRule, classifyBoth("cc00::", "2200::"))
 
 	classify.FreeDecode(&filter.RuleMap)
-	classify.FreeJoin(&filter.Joint, &memory.Entity)
-	classify.FreeNet6(&filter.Src, &memory.Entity)
-	classify.FreeNet6(&filter.Dst, &memory.Entity)
+	classify.FreeJoin(&filter.Joint)
+	classify.FreeNet6(&filter.Src)
+	classify.FreeNet6(&filter.Dst)
 	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
 }
 

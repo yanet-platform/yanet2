@@ -192,7 +192,7 @@ func Test_FreeNet4_ReturnsEveryByte(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, nets.Commit(&memory.Net4, &memory.Entity, "net4"))
 
-	classify.FreeNet4(&memory.Net4, &memory.Entity)
+	classify.FreeNet4(&memory.Net4)
 	requireZeroed(t, &memory.Net4, "the attribute")
 	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
 	require.True(t, memory.Entity.MemoryContext.FirstChild.IsNil(), "the tree's memory context is unlinked")

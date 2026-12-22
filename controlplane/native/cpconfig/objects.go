@@ -36,8 +36,7 @@ func InitObject(object *layout.CpObject, owner *agent.Agent, objectType, name st
 	shm.CopyString(object.Type[:], objectType)
 	shm.CopyString(object.Name[:], name)
 
-	object.Entity.Agent.Set(owner.Agent)
-	shmalloc.ContextInitFrom(&object.Entity.MemoryContext, &owner.Agent.MemoryContext, name)
+	initEntity(&object.Entity, owner, name)
 	counterRegistryInit(&object.CounterRegistry, &object.Entity.MemoryContext)
 	counterRegistryInit(&object.LinkCounterRegistry, &object.Entity.MemoryContext)
 	return nil
@@ -51,12 +50,7 @@ func InitObject(object *layout.CpObject, owner *agent.Agent, objectType, name st
 func FiniObject(object *layout.CpObject) {
 	teardown.FiniCounterRegistry(&object.LinkCounterRegistry)
 	teardown.FiniCounterRegistry(&object.CounterRegistry)
-	object.Entity.Vmaps.Set(nil)
-	object.Entity.DpRefcnt = 0
-	object.Entity.AbsVmap = 0
-	object.Entity.VmapExtentCount = 0
-	object.Entity.Agent.Set(nil)
-	shmalloc.ContextFini(&object.Entity.MemoryContext)
+	finiEntity(&object.Entity)
 }
 
 // FiniObjects frees what the headers of several objects of one agent hold,
@@ -70,12 +64,7 @@ func FiniObjects(objects []*layout.CpObject) {
 	for idx, object := range objects {
 		teardown.FiniCounterRegistry(&object.LinkCounterRegistry)
 		teardown.FiniCounterRegistry(&object.CounterRegistry)
-		object.Entity.Vmaps.Set(nil)
-		object.Entity.DpRefcnt = 0
-		object.Entity.AbsVmap = 0
-		object.Entity.VmapExtentCount = 0
-		object.Entity.Agent.Set(nil)
-		contexts[idx] = &object.Entity.MemoryContext
+		contexts[idx] = resetEntity(&object.Entity)
 	}
 	shmalloc.ContextFiniMany(contexts)
 }

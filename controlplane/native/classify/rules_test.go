@@ -167,7 +167,7 @@ func Test_FreeRuleTable_ReturnsEveryByte(t *testing.T) {
 	require.NoError(t, line.Stage().JoinRules(line.Stage(), slices.Repeat([]bool{true}, pointLineRules), table, &memory.Entity, "rules"))
 	require.Greater(t, table.Rows.ExtentCount, uint64(1), "the extents of the stored rows")
 
-	classify.FreeRuleTable(table, &memory.Entity)
+	classify.FreeRuleTable(table)
 	requireZeroed(t, table, "the table")
 	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
 	require.True(t, memory.Entity.MemoryContext.FirstChild.IsNil(), "the table's memory context is unlinked")
@@ -197,7 +197,7 @@ func commitLineRuleTable(t *testing.T, size int, left, right *classify.Line, mem
 	free := shmalloc.FreeSize(&memory.Allocator)
 	require.NoError(t, left.Stage().JoinRules(right.Stage(), members, table, &memory.Entity, "join"))
 	t.Cleanup(func() {
-		classify.FreeRuleTable(table, &memory.Entity)
+		classify.FreeRuleTable(table)
 		require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
 	})
 
@@ -297,7 +297,7 @@ func Test_JoinRules_FailedJoinCleanup(t *testing.T) {
 
 	require.NoError(t, smallLeft.Stage().JoinRules(small.Stage(), members(1+64+256), table, &memory.Entity, "retry"))
 	require.Equal(t, uint32(1), table.ClassCount, "the retried table's stored rows")
-	classify.FreeRuleTable(table, &memory.Entity)
+	classify.FreeRuleTable(table)
 	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes after the retry")
 }
 
@@ -527,15 +527,15 @@ func commitRatelimitShaped(t require.TestingT, memory *testMemory, ruleset ratel
 // freeRatelimitShaped frees a committed ratelimit-shaped classifier and
 // its holder.
 func freeRatelimitShaped(memory *testMemory, holder *ratelimitShaped) {
-	classify.FreeRuleTable(&holder.Rules4, &memory.Entity)
-	classify.FreeRuleTable(&holder.Rules6, &memory.Entity)
+	classify.FreeRuleTable(&holder.Rules4)
+	classify.FreeRuleTable(&holder.Rules6)
 	for _, table := range []*layout.ValueTable{&holder.Nets4, &holder.Transport4, &holder.Nets6, &holder.Transport6} {
-		classify.FreeJoin(table, &memory.Entity)
+		classify.FreeJoin(table)
 	}
-	classify.FreeNet4(&holder.Source4, &memory.Entity)
-	classify.FreeNet4(&holder.Destination4, &memory.Entity)
-	classify.FreeNet6(&holder.Source6, &memory.Entity)
-	classify.FreeNet6(&holder.Destination6, &memory.Entity)
+	classify.FreeNet4(&holder.Source4)
+	classify.FreeNet4(&holder.Destination4)
+	classify.FreeNet6(&holder.Source6)
+	classify.FreeNet6(&holder.Destination6)
 	classify.FreeLine(&holder.Protocol4)
 	classify.FreeLine(&holder.Protocol6)
 	classify.FreePort(&holder.Port4)
@@ -781,16 +781,16 @@ func commitACLShaped(t require.TestingT, memory *testMemory, ruleset aclRuleset)
 
 // freeACLShaped frees a committed ACL-shaped classifier and its holder.
 func freeACLShaped(memory *testMemory, holder *aclShaped) {
-	classify.FreeRuleTable(&holder.PortRules, &memory.Entity)
+	classify.FreeRuleTable(&holder.PortRules)
 	classify.FreeDecode(&holder.PlainRules)
 	for _, table := range []*layout.ValueTable{&holder.Nets, &holder.Mid, &holder.Core, &holder.Root, &holder.Ports} {
-		classify.FreeJoin(table, &memory.Entity)
+		classify.FreeJoin(table)
 	}
 	classify.FreeDevice(&holder.Device)
-	classify.FreeNet4(&holder.Source, &memory.Entity)
-	classify.FreeNet4(&holder.Destination, &memory.Entity)
+	classify.FreeNet4(&holder.Source)
+	classify.FreeNet4(&holder.Destination)
 	classify.FreeLine(&holder.Protocol)
-	classify.FreeFragment(&holder.Fragment, &memory.Entity)
+	classify.FreeFragment(&holder.Fragment)
 	classify.FreePort(&holder.SourcePort)
 	classify.FreePort(&holder.DestinationPort)
 	shmalloc.ContextFree(&memory.Entity.MemoryContext, unsafe.Pointer(holder), unsafe.Sizeof(*holder))

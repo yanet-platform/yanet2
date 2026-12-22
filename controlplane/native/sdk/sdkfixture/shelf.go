@@ -24,7 +24,7 @@ func NewShelfObject(owner *agent.Agent, name string, cells []Cell) (*ShelfHandle
 	return sdk.BuildObject(owner, name, func(object *ShelfObject) error {
 		entity := &object.Header.Entity
 		field := &object.Body.Cells
-		if err := sdk.BuildZeroedVSlice(&entity.MemoryContext, entity, field, uint64(len(cells))); err != nil {
+		if err := sdk.BuildZeroedVSlice(&entity.MemoryContext, field, uint64(len(cells))); err != nil {
 			return fmt.Errorf("cells: %w", err)
 		}
 		view, err := sdk.MapVSlice(owner.Instance, field)

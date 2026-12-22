@@ -205,16 +205,16 @@ that worker's record in place, so each worker's descriptors name storage of
 their own. The worker index lets it draw keys apart:
 
 ```go
-entity := &config.Header.Entity
+ctx := &config.Header.Entity.MemoryContext
 release := func(ctx *layout.MemoryContext, record *view.FlowStorage) {
-	_ = sdk.FreeVSlice(ctx, entity, &record.Keys)
-	_ = sdk.FreeVSlice(ctx, entity, &record.Order)
+	sdk.FreeVSlice(ctx, &record.Keys)
+	sdk.FreeVSlice(ctx, &record.Order)
 }
 err := sdk.BuildPerWorker(ctx, &body.Flows, workers, func(worker uint64, record *view.FlowStorage) error {
-	if err := sdk.BuildZeroedVSlice(ctx, entity, &record.Order, capacity); err != nil {
+	if err := sdk.BuildZeroedVSlice(ctx, &record.Order, capacity); err != nil {
 		return err
 	}
-	return sdk.BuildZeroedVSlice(ctx, entity, &record.Keys, count)
+	return sdk.BuildZeroedVSlice(ctx, &record.Keys, count)
 })
 if err != nil {
 	sdk.FreePerWorker(ctx, &body.Flows, release)
@@ -226,14 +226,15 @@ if err != nil {
 failure frees what it took and leaves the descriptor empty. A run that
 fits a backing page, or that page-aligned extents would serve with no
 fewer pages, takes one block. Any other run splits into power-of-two
-extents of whole pages, which the descriptor links onto the owning
-module's or object's entity, so the dataplane maps them into one range.
+extents of whole pages, and the descriptor links onto the list of the
+module, object or device the context belongs to, so the dataplane maps them
+into one range. A context of none of them, as an agent's own, is refused.
 `sdk.MapVSlice` opens a Go slice over the same values to fill or read
 them. `sdk.BuildPerWorker` never frees. On rollback or after the last
 reader releases the owner, `sdk.FreePerWorker(ctx, &body.Flows, release)`
 calls `release` on each worker's record, complete, partial or still zero,
 then frees the slots. A release frees a record's descriptors with
-`sdk.FreeVSlice`, which does nothing for empty ones, and
+`sdk.FreeVSlice`, which cannot fail and does nothing for empty ones, and
 [`shmgen -release`](../../controlplane/native/cmd/shmgen/README.md#generated-release)
 generates it.
 

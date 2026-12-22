@@ -18,9 +18,6 @@ type releaseEmitter struct {
 	// Spell returns the Go type of a storage type, which the release of a
 	// worker's record takes.
 	Spell func(storageType) (string, error)
-	// Entity is set once a release frees a run of values or calls a
-	// binder, which take the owner's entity a run may be linked to.
-	Entity bool
 }
 
 // place is a value the walk reaches: the Go expression of the value, or of
@@ -52,7 +49,6 @@ func (m place) Address() string {
 // Method emits only the children. The owner checks references and destroys
 // the native header and the allocation containing it.
 func (m *releaseEmitter) Method(name string, root *recordType) (string, error) {
-	m.Entity = false
 	body, err := m.walk(root.Fields[1].Type, place{Code: "m.Body", Path: "m.Body"}, false, 0)
 	if err != nil {
 		return "", fmt.Errorf("release %s: %w", name, err)
@@ -66,9 +62,6 @@ func (m *releaseEmitter) Method(name string, root *recordType) (string, error) {
 	fmt.Fprintf(&out, "func (m *%s) ReleaseResources() {\n", name)
 	if body != "" {
 		out.WriteString("ctx := &m.Header.Entity.MemoryContext\n")
-		if m.Entity {
-			out.WriteString("entity := &m.Header.Entity\n")
-		}
 		out.WriteString(body)
 	}
 	out.WriteString("}\n")
@@ -143,12 +136,6 @@ func (m *releaseEmitter) walk(typ storageType, at place, flat bool, depth int) (
 			return "", fmt.Errorf("%w: %s has zero-sized slice elements", errUnsupportedStorage, at.Path)
 		}
 		m.Imports["sdk"] = sdkPackage
-		if value.Name == "VSlice" {
-			// A release cannot fail. The refusal of a descriptor the entity
-			// does not link leaves its blocks to the entity's other owner.
-			m.Entity = true
-			return fmt.Sprintf("_ = sdk.FreeVSlice(ctx, entity, %s)\n", at.Address()), nil
-		}
 		return fmt.Sprintf("sdk.%s(ctx, %s)\n", operation, at.Address()), nil
 	case *externalType:
 		binder, key, ok := m.binder(value)
@@ -156,15 +143,14 @@ func (m *releaseEmitter) walk(typ storageType, at place, flat bool, depth int) (
 			return "", fmt.Errorf("%w: %s has unclassified external storage %s", errUnsupportedStorage, at.Path, value.Identity)
 		}
 		name := binder.Package[strings.LastIndexByte(binder.Package, '/')+1:]
-		if name == "m" || name == "ctx" || name == "entity" || name == "record" && strings.HasPrefix(at.Code, "record") || strings.Contains(at.Code, "["+name+"]") {
+		if name == "m" || name == "ctx" || name == "record" && strings.HasPrefix(at.Code, "record") || strings.Contains(at.Code, "["+name+"]") {
 			return "", fmt.Errorf("%w: %s shadows binder package %s", errExternalPackage, at.Path, binder.Package)
 		}
 		m.Used[key] = true
 		m.Imports["-bind "+key] = binder.Package
-		m.Entity = true
 		// A plain call would silently discard a returned error.
 		return fmt.Sprintf(
-			"{\nvar release func(*layout.MemoryContext, *layout.CpEntity) = %s.%s(%s).Release\nrelease(ctx, entity)\n}\n",
+			"{\nvar release func(*layout.MemoryContext) = %s.%s(%s).Release\nrelease(ctx)\n}\n",
 			name, binder.Name, at.Address(),
 		), nil
 	default:

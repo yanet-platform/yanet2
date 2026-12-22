@@ -51,9 +51,6 @@ const (
 // a slot of all ones read past its flag.
 const InvalidValue uint32 = 0x7fffffff
 
-// pageSize is the size of a page in bytes.
-const pageSize = uint64(unsafe.Sizeof(layout.LpmPage{}))
-
 // pageSlice views the page descriptor of a tree as the virtual slice of
 // pages it holds.
 func pageSlice(tree *layout.Lpm) *shm.VSlice[layout.LpmPage] {
@@ -271,24 +268,21 @@ func (m *Builder) InsertPrefix(prefix netip.Prefix, value uint32) error {
 // returned.
 //
 // The entity owns the tree and its slice, which splits into extents as the
-// entity's dataplane maps them. An entity without an agent keeps the slice
-// in one block. A failure returns every byte it took and leaves the tree
-// zeroed, its context unlinked. The builder stays as it was.
+// entity's dataplane maps them, or stays in one block when it maps none. A
+// failure returns every byte it took and leaves the tree zeroed, its context
+// unlinked. The builder stays as it was.
 func (m *Builder) Build(tree *layout.Lpm, entity *layout.CpEntity, name string) error {
 	*tree = layout.Lpm{}
 	shmalloc.ContextInitFrom(&tree.MemoryContext, &entity.MemoryContext, name)
 	slice := pageSlice(tree)
-	if err := sdk.BuildZeroedVSlice(&tree.MemoryContext, entity, slice, m.count); err != nil {
+	if err := sdk.BuildZeroedVSlice(&tree.MemoryContext, slice, m.count); err != nil {
 		shmalloc.ContextFini(&tree.MemoryContext)
 		return fmt.Errorf("prefix tree %q of %d pages: %w", name, m.count, err)
 	}
 	at := uint64(0)
-	extents := extentsOf(slice)
-	for idx := range extents {
-		extent := &extents[idx]
-		count := min(extent.Bytes/pageSize, m.count-at)
-		m.copyPages(unsafe.Slice((*layout.LpmPage)(unsafe.Pointer(extent.Block.Get())), count), at)
-		at += count
+	for pages := range sdk.VSliceExtents(slice) {
+		m.copyPages(pages, at)
+		at += uint64(len(pages))
 	}
 	return nil
 }
@@ -301,12 +295,4 @@ func (m *Builder) copyPages(destination []layout.LpmPage, from uint64) {
 		destination = destination[done:]
 		from += uint64(done)
 	}
-}
-
-// extentsOf returns the extents of a built slice.
-func extentsOf(slice *shm.VSlice[layout.LpmPage]) []shm.VMapExtent {
-	if slice.ExtentCount == 0 {
-		return nil
-	}
-	return unsafe.Slice(slice.Extents.Get(), slice.ExtentCount)
 }

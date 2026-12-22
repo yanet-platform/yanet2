@@ -122,7 +122,7 @@ func Test_FreeFragment_ReturnsEveryByte(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, fragments.Commit(attr, &memory.Entity, "ipfrag"))
 
-	classify.FreeFragment(attr, &memory.Entity)
+	classify.FreeFragment(attr)
 	requireZeroed(t, attr, "the attribute")
 	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
 	require.True(t, memory.Entity.MemoryContext.FirstChild.IsNil(), "the table's memory context is unlinked")

@@ -28,13 +28,11 @@ struct cp_entity {
 	// Memory context for the entity's own allocations.
 	struct memory_context memory_context;
 
-	// Intrusive list of multi-extent descriptors owned by this entity.
-	struct shm_vmap_desc *vmaps;
+	// Multi-extent slices of this entity. Its memory context points here.
+	struct shm_vmap_list vmaps;
 	// Process-local reservation shared by every active context of this
 	// item.
 	struct dp_vmap_entity *abs_vmap;
-	// Total virtual memory areas required by multi-extent descriptors.
-	uint64_t vmap_extent_count;
 	// Owned by the instance assigner. Each acquired execution context
 	// holds one reference until rollback, retirement or shutdown.
 	uint64_t dp_refcnt;
@@ -46,8 +44,9 @@ cp_entity_of(struct registry_item *item) {
 	return container_of(item, struct cp_entity, config_item);
 }
 
-// Initialize the base: the registry item, the agent back-pointer, and a
-// sub-memory-context named after the entity.
+// Initialize the base: the registry item, the agent back-pointer, a
+// sub-memory-context named after the entity, and the slice list that context
+// and its children link their multi-extent slices onto.
 void
 cp_entity_init(struct cp_entity *self, struct agent *agent, const char *name);
 

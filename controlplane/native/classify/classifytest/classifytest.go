@@ -20,6 +20,8 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/classify"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/lpm"
+	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
+	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 )
 
 // LineMatches reports whether a rule matches a point of a line domain.
@@ -123,13 +125,8 @@ func Table(table *layout.ValueTable) [][]uint32 {
 // dataplane reads them: its cells row after row across its extents.
 func sliceRows(slice *layout.ShmVmapDesc, vDim, hDim uint32) [][]uint32 {
 	cells := make([]uint32, 0, uint64(vDim)*uint64(hDim))
-	if count := slice.ExtentCount; count != 0 {
-		extents := unsafe.Slice(slice.Extents.Get(), count)
-		for idx := range extents {
-			extent := &extents[idx]
-			block := unsafe.Slice((*uint32)(unsafe.Pointer(extent.Block.Get())), extent.Bytes/4)
-			cells = append(cells, block[:min(len(block), cap(cells)-len(cells))]...)
-		}
+	for extent := range sdk.VSliceExtents((*shm.VSlice[uint32])(unsafe.Pointer(slice))) {
+		cells = append(cells, extent...)
 	}
 	rows := make([][]uint32, vDim)
 	for row := range rows {

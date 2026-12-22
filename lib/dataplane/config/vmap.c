@@ -158,25 +158,26 @@ dp_vmap_check_extent(
 	return 0;
 }
 
-// Validates an entity's descriptor list and stores the bytes its
-// reservation needs, with the descriptors packed at page alignment and no
-// guard gaps.
+// Validates an entity's descriptor list and stores its descriptor and extent
+// counts and the bytes its reservation needs, with the descriptors packed at
+// page alignment and no guard gaps.
 //
-// The linked extents must sum to the entity's extent count exactly, which
-// also bounds the walk. Their bytes, summed without overflow, size the
-// reservation. Returns 0, or the negative errno refusing the generation.
+// Distinct extents fit the storage together, so a reservation larger than the
+// storage is refused. That also ends the walk of a cyclic list, since every
+// descriptor adds whole pages. Returns 0, or the negative errno refusing the
+// generation.
 static int
 dp_vmap_measure(
 	const struct dp_vmap_zone *zone,
 	const struct cp_entity *entity,
 	uint64_t *desc_count,
+	uint64_t *extent_count,
 	size_t *reservation_bytes
 ) {
-	const uint64_t declared = entity->vmap_extent_count;
-	uint64_t extent_count = 0;
 	size_t reservation = 0;
 	*desc_count = 0;
-	for (const struct shm_vmap_desc *desc = ADDR_OF(&entity->vmaps);
+	*extent_count = 0;
+	for (const struct shm_vmap_desc *desc = ADDR_OF(&entity->vmaps.first);
 	     desc != NULL;
 	     desc = ADDR_OF(&desc->next)) {
 		const struct shm_vmap_extent *extents = NULL;
@@ -184,7 +185,6 @@ dp_vmap_measure(
 			extents = ADDR_OF(&desc->extents);
 		}
 		if (extents == NULL || desc->extent_count < 2 ||
-		    desc->extent_count > declared - extent_count ||
 		    desc->extent_count >
 			    zone->storage_size / sizeof(*extents) ||
 		    !dp_vmap_in_storage(
@@ -197,16 +197,14 @@ dp_vmap_measure(
 			if (rc != 0) {
 				return rc;
 			}
-			if (extents[idx].bytes > SIZE_MAX - reservation) {
+			if (extents[idx].bytes >
+			    zone->storage_size - reservation) {
 				return -EINVAL;
 			}
 			reservation += (size_t)extents[idx].bytes;
 		}
-		extent_count += desc->extent_count;
+		*extent_count += desc->extent_count;
 		*desc_count += 1;
-	}
-	if (extent_count != declared) {
-		return -EINVAL;
 	}
 	*reservation_bytes = reservation;
 	return 0;
@@ -243,20 +241,22 @@ dp_vmap_run(
 // no mapping of the entity behind.
 int
 dp_vmap_mount(struct dp_config *dp, struct cp_entity *entity) {
-	if (ADDR_OF(&entity->vmaps) == NULL) {
-		return entity->vmap_extent_count == 0 ? 0 : -EINVAL;
+	if (ADDR_OF(&entity->vmaps.first) == NULL) {
+		return 0;
 	}
 	struct dp_vmap_zone *zone = dp->abs_vmap_zone;
 	if (zone == NULL || entity->abs_vmap != NULL) {
 		return -EINVAL;
 	}
 	uint64_t desc_count = 0;
+	uint64_t extent_count = 0;
 	size_t bytes = 0;
-	int rc = dp_vmap_measure(zone, entity, &desc_count, &bytes);
+	int rc = dp_vmap_measure(
+		zone, entity, &desc_count, &extent_count, &bytes
+	);
 	if (rc != 0) {
 		return rc;
 	}
-	const uint64_t extent_count = entity->vmap_extent_count;
 	struct dp_vmap_entity *entry = calloc(
 		1, sizeof(*entry) + desc_count * sizeof(entry->bindings[0])
 	);
@@ -286,7 +286,7 @@ dp_vmap_mount(struct dp_config *dp, struct cp_entity *entity) {
 	uintptr_t cursor = vbase;
 	uint64_t desc_idx = 0;
 	uint64_t mmap_calls = 1;
-	for (const struct shm_vmap_desc *desc = ADDR_OF(&entity->vmaps);
+	for (const struct shm_vmap_desc *desc = ADDR_OF(&entity->vmaps.first);
 	     desc != NULL;
 	     desc = ADDR_OF(&desc->next), ++desc_idx) {
 		struct dp_vmap_binding *binding = &entry->bindings[desc_idx];

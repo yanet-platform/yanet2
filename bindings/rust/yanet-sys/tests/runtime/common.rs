@@ -61,6 +61,7 @@ pub unsafe fn write_vslice(arena: &'static BlockArena, field: usize, blocks: &[(
             field,
             [
                 0,
+                0,
                 table as isize - extents as isize,
                 blocks.len() as isize,
                 len as isize,
