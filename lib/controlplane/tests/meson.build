@@ -238,6 +238,24 @@ cp_object_gen_test = executable(
 
 test('cp_object_gen', cp_object_gen_test, suite: ['lib'])
 
+cp_module_gen_test = executable(
+  'cp_module_gen_test',
+  ['cp_module_gen_test.c'],
+  dependencies: [
+    lib_dataplane_ut_dep,
+    lib_logging_dep,
+    lib_errors_dep,
+    lib_agent_cp_dep,
+    lib_config_cp_dep,
+    lib_dev_plain_dp_dep,
+    lib_blackhole_dp_dep,
+    libdpdk_test_dep,
+  ],
+  include_directories: yanet_rootdir,
+)
+
+test('cp_module_gen', cp_module_gen_test, suite: ['lib'])
+
 prepare_test = executable(
   'prepare_test',
   ['prepare_test.c'],

@@ -1071,9 +1071,10 @@ func Test_DeleteModule_RemovesModule(t *testing.T) {
 }
 
 // Test_DeleteModule_FailureFreesCopy verifies that a delete of a module
-// the generation does not publish, or of one a chain runs, frees the copy
-// it built, publishing nothing and taking nothing.
-func Test_DeleteModule_FailureFreesCopy(t *testing.T) {
+// the generation does not publish, or of one a chain of a device-run
+// pipeline runs, is refused before anything is built, publishing nothing
+// and taking nothing.
+func Test_DeleteModule_FailurePublishesNothing(t *testing.T) {
 	cases := []struct {
 		name string
 		// module is the name of the module the delete names.
@@ -1146,6 +1147,130 @@ func Test_DeleteModule_FreeRepublishAndDeleteAgain(t *testing.T) {
 	require.Equal(t, free, shmalloc.FreeSize(&owner.BlockAllocator), "the agent's free bytes")
 	require.Equal(t, loaded, atomic.LoadUint64(&owner.LoadedEntityCount), "the agent's loaded count")
 	require.ErrorIs(t, deleteModule(t, memory, "b"), cpconfig.ErrNotFound)
+}
+
+// Test_DeleteModule_CutKeepsTheRunningContexts verifies that deleting a
+// module no chain of a device-run pipeline runs takes it out of the
+// published generation as it is: no generation is built, the workers'
+// contexts and the counter values they hold stay, the module leaves the
+// registry and its owner's free reclaims its memory.
+func Test_DeleteModule_CutKeepsTheRunningContexts(t *testing.T) {
+	memory := newPublishedFixture(t)
+	published := memory.Instance().Cp.CpConfigGen.Get()
+	roots := registry.Slice(published.ConfigGenEctxs.Get(), published.ConfigGenEctxCount)
+	module := publishedModule(t, published, "b")
+	countAll(memory)
+	before := publishedCounterValues(memory)
+	free := shmalloc.FreeSize(&memory.owner.Agent.BlockAllocator)
+
+	require.NoError(t, deleteModule(t, memory, "b"))
+
+	require.Same(t, published, memory.Instance().Cp.CpConfigGen.Get(), "no generation is built")
+	require.Equal(t, roots, registry.Slice(published.ConfigGenEctxs.Get(), published.ConfigGenEctxCount), "the workers' contexts")
+	require.Equal(t, before, publishedCounterValues(memory), "the counter values")
+	require.Nil(t, registry.LookupModule(&published.ModuleRegistry, "blackhole", "b"))
+	require.NoError(t, cpconfig.FreeBlackhole(module), "the owner frees the module")
+	require.Greater(t, shmalloc.FreeSize(&memory.owner.Agent.BlockAllocator), free, "the module's memory is freed")
+	require.Len(t, handlePackets(t, memory, icmpPackets(t, 2)), 2)
+}
+
+// Test_DeleteModule_UnreachedChainStillCuts verifies that a module only a
+// chain of a function no device-run pipeline runs names is deleted in
+// place as well: the chain holds names alone, and a device update that
+// later reaches the chain fails its build naming the missing module.
+func Test_DeleteModule_UnreachedChainStillCuts(t *testing.T) {
+	memory := newPublishedFixture(t)
+	require.NoError(t, updateFunctions(t, memory, cpconfig.FunctionConfig{
+		Name:   "idle",
+		Chains: []cpconfig.FunctionChainConfig{chainOf("spare", 1, "b")},
+	}))
+	require.NoError(t, updatePipelines(t, memory, cpconfig.PipelineConfig{Name: "spare", Functions: []string{"idle"}}))
+	published := memory.Instance().Cp.CpConfigGen.Get()
+
+	require.NoError(t, deleteModule(t, memory, "b"))
+
+	require.Same(t, published, memory.Instance().Cp.CpConfigGen.Get(), "no generation is built")
+	require.Nil(t, registry.LookupModule(&published.ModuleRegistry, "blackhole", "b"))
+	reaching, err := cpconfig.NewPlainDevice(memory.owner, cpconfig.DeviceConfig{
+		Name:  "port0",
+		Input: []cpconfig.DevicePipelineConfig{{Name: "spare", Weight: 1}},
+	})
+	require.NoError(t, err)
+	require.ErrorIs(t, updateDevices(t, memory, reaching), cpconfig.ErrMissingModule)
+}
+
+// Test_DeleteModule_PinnedGenerationPublishesOne verifies that a pinning
+// reader keeps the generation it holds whole: the delete publishes one
+// without the module instead, and returns once every worker runs it.
+func Test_DeleteModule_PinnedGenerationPublishesOne(t *testing.T) {
+	memory := newPublishedFixture(t)
+	old, err := memory.Instance().Pin()
+	require.NoError(t, err)
+	defer old.Release()
+	oldSnapshot := old.Modules()
+
+	require.NoError(t, deleteModule(t, memory, "b"))
+
+	current, err := memory.Instance().Pin()
+	require.NoError(t, err)
+	defer current.Release()
+	require.Nil(t, registry.LookupModule(&current.Gen.ModuleRegistry, "blackhole", "b"))
+	require.Equal(t, oldSnapshot, old.Modules(), "the pinned generation's modules")
+	requireWorkersRunPublished(t, memory)
+}
+
+// Test_DeleteModule_ExhaustedZoneDeletesInPlace verifies that the
+// in-place delete takes nothing from the control-plane zone: with the
+// zone exhausted it still removes the module.
+func Test_DeleteModule_ExhaustedZoneDeletesInPlace(t *testing.T) {
+	memory := newPublishedFixture(t)
+	instance := memory.Instance()
+	published := instance.Cp.CpConfigGen.Get()
+	t.Cleanup(nativetest.LeaveOnly(t, &instance.Cp.BlockAllocator))
+
+	require.NoError(t, deleteModule(t, memory, "b"))
+
+	require.Same(t, published, instance.Cp.CpConfigGen.Get(), "no generation is built")
+	require.Nil(t, registry.LookupModule(&published.ModuleRegistry, "blackhole", "b"))
+}
+
+// Test_DeleteModule_LinkingModulePublishesGeneration verifies that a
+// module that links objects leaves the published generation whole: the
+// workers' trees hold the contexts its links built, so the delete
+// publishes a generation without it, and the unlinked object's own
+// delete then cuts that one in place.
+func Test_DeleteModule_LinkingModulePublishesGeneration(t *testing.T) {
+	memory := newFixture(t, nativetest.Config{
+		Devices:     []string{"port0"},
+		Modules:     []string{"blackhole"},
+		DeviceTypes: []string{"plain"},
+		ObjectTypes: []string{"ring"},
+	})
+	object := newObject(t, memory, memory.owner.Agent, "events", "hits")
+	require.NoError(t, updateObjects(t, memory, object))
+	holder := newBlackhole(t, memory, "holder")
+	_, err := cpconfig.LinkObjects(holder, "ring", []string{"events"})
+	require.NoError(t, err)
+	require.NoError(t, updateModules(t, memory, holder))
+	published := memory.Instance().Cp.CpConfigGen.Get()
+
+	require.NoError(t, deleteModule(t, memory, "holder"))
+
+	withoutHolder := memory.Instance().Cp.CpConfigGen.Get()
+	require.NotSame(t, published, withoutHolder, "a linking module publishes a generation")
+	require.Nil(t, registry.LookupModule(&withoutHolder.ModuleRegistry, "blackhole", "holder"))
+	requireWorkersRunPublished(t, memory)
+
+	require.NoError(t, cpconfig.DeleteObject(memory.Instance(), "ring", "events", memory.deliver()))
+	require.Same(t, withoutHolder, memory.Instance().Cp.CpConfigGen.Get(), "the unlinked object cuts")
+	freeObject(t, object)
+	require.NoError(t, cpconfig.FreeBlackhole(holder))
+
+	// A publication past the freed object retires the running contexts
+	// and their object links cleanly.
+	require.NoError(t, updateModules(t, memory, newBlackhole(t, memory, "late")))
+	requireWorkersRunPublished(t, memory)
+	require.Len(t, handlePackets(t, memory, icmpPackets(t, 2)), 2)
 }
 
 // Benchmark_UpdateModules_Blackhole measures building a blackhole
