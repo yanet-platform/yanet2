@@ -56,20 +56,16 @@ pub unsafe fn write_vslice(arena: &'static BlockArena, field: usize, blocks: &[(
     // SAFETY: the descriptor's words at the address (caller contract), and
     // each block's pair in the table just allocated.
     unsafe {
-        write(
-            arena,
-            field,
-            [
-                0,
-                0,
-                table as isize - extents as isize,
-                blocks.len() as isize,
-                len as isize,
-            ],
-        );
+        write(arena, field, [0, 0, table as isize - extents as isize, len as isize]);
         for (idx, &(block, bytes)) in blocks.iter().enumerate() {
             let entry = table + idx * size_of::<bindings::shm_vmap_extent>();
-            write(arena, entry, [block as isize - entry as isize, bytes as isize]);
+            let count = if idx == 0 { blocks.len() } else { 0 };
+            write(arena, entry, block as isize - entry as isize);
+            write(
+                arena,
+                entry + offset_of!(bindings::shm_vmap_extent, bytes),
+                [bytes as u32, count as u32],
+            );
         }
     }
 }

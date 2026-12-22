@@ -273,9 +273,9 @@ func (m *Builder) InsertPrefix(prefix netip.Prefix, value uint32) error {
 // unlinked. The builder stays as it was.
 func (m *Builder) Build(tree *layout.Lpm, entity *layout.CpEntity, name string) error {
 	*tree = layout.Lpm{}
-	shmalloc.ContextInitFrom(&tree.MemoryContext, &entity.MemoryContext, name)
+	build := sdk.ForEntity(entity).InitChild(&tree.MemoryContext, name)
 	slice := pageSlice(tree)
-	if err := sdk.BuildZeroedVSlice(&tree.MemoryContext, slice, m.count); err != nil {
+	if err := build.BuildZeroedVSlice(slice, m.count); err != nil {
 		shmalloc.ContextFini(&tree.MemoryContext)
 		return fmt.Errorf("prefix tree %q of %d pages: %w", name, m.count, err)
 	}

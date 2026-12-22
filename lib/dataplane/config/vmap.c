@@ -184,15 +184,20 @@ dp_vmap_measure(
 		if (dp_vmap_in_storage(zone, desc, sizeof(*desc))) {
 			extents = ADDR_OF(&desc->extents);
 		}
-		if (extents == NULL || desc->extent_count < 2 ||
-		    desc->extent_count >
-			    zone->storage_size / sizeof(*extents) ||
+		// The first entry holds the table's length, so it is checked
+		// before the table is.
+		if (extents == NULL ||
+		    !dp_vmap_in_storage(zone, extents, sizeof(*extents))) {
+			return -EINVAL;
+		}
+		const uint64_t table_count = extents[0].extent_count;
+		if (table_count < 2 ||
 		    !dp_vmap_in_storage(
-			    zone, extents, desc->extent_count * sizeof(*extents)
+			    zone, extents, table_count * sizeof(*extents)
 		    )) {
 			return -EINVAL;
 		}
-		for (uint64_t idx = 0; idx < desc->extent_count; ++idx) {
+		for (uint64_t idx = 0; idx < table_count; ++idx) {
 			int rc = dp_vmap_check_extent(zone, &extents[idx]);
 			if (rc != 0) {
 				return rc;
@@ -201,9 +206,9 @@ dp_vmap_measure(
 			    zone->storage_size - reservation) {
 				return -EINVAL;
 			}
-			reservation += (size_t)extents[idx].bytes;
+			reservation += extents[idx].bytes;
 		}
-		*extent_count += desc->extent_count;
+		*extent_count += table_count;
 		*desc_count += 1;
 	}
 	*reservation_bytes = reservation;
@@ -293,14 +298,15 @@ dp_vmap_mount(struct dp_config *dp, struct cp_entity *entity) {
 		binding->desc = desc;
 		binding->vbase = (void *)cursor;
 		const struct shm_vmap_extent *extents = ADDR_OF(&desc->extents);
-		for (uint64_t idx = 0; idx < desc->extent_count;) {
+		const uint64_t table_count = extents[0].extent_count;
+		for (uint64_t idx = 0; idx < table_count;) {
 			size_t run_bytes = 0;
 			off_t offset =
 				(off_t)dp_vmap_file_offset(zone, &extents[idx]);
 			idx += dp_vmap_run(
 				zone,
 				&extents[idx],
-				desc->extent_count - idx,
+				table_count - idx,
 				&run_bytes
 			);
 			void *mapped =
@@ -354,11 +360,11 @@ dp_vmap_resolve(
 	if (desc == NULL || desc->elem_len == 0) {
 		return 0;
 	}
-	if (desc->extent_count == 1) {
-		const struct shm_vmap_extent *extents = ADDR_OF(&desc->extents);
-		if (extents == NULL) {
-			return -EINVAL;
-		}
+	const struct shm_vmap_extent *extents = ADDR_OF(&desc->extents);
+	if (extents == NULL) {
+		return -EINVAL;
+	}
+	if (extents[0].extent_count == 1) {
 		*base = ADDR_OF(&extents[0].block);
 		*bytes = extents[0].bytes;
 		return 0;

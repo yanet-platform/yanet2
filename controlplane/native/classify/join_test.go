@@ -88,7 +88,7 @@ func Test_Join_SplitTableMatchesReference(t *testing.T) {
 	memory.SplitAt(4096)
 
 	table := requireJoinMatchesReference(t, memory, line.Stage(), line.Stage())
-	require.EqualValues(t, 4, table.Values.ExtentCount, "the extents of the table")
+	require.Equal(t, 4, extentCount(&table.Values), "the extents of the table")
 }
 
 // Test_Join_RefusesStagesOfOtherRuleCounts verifies that stages grouping

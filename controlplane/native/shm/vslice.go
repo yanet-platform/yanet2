@@ -1,10 +1,16 @@
 package shm
 
+import "unsafe"
+
 // VMapExtent describes one contiguous backing block within a virtual slice,
 // matching the shared-memory extent layout.
+//
+// The first extent of a table holds the number of extents in the table, and
+// the others zero.
 type VMapExtent struct {
-	Block Ptr[byte]
-	Bytes uint64
+	Block       Ptr[byte]
+	Bytes       uint32
+	ExtentCount uint32
 }
 
 // VSlice describes a logical slice backed by zero, one, or several
@@ -25,9 +31,18 @@ type VMapExtent struct {
 // descriptor written through a contiguous view. Other such data belongs in a
 // Slice, whose one block keeps it valid.
 type VSlice[T any] struct {
-	Next        Ptr[VSlice[byte]]
-	Back        Ptr[Ptr[VSlice[byte]]]
-	Extents     Ptr[VMapExtent]
-	ExtentCount uint64
-	ElemLen     uint64
+	Next    Ptr[VSlice[byte]]
+	Back    Ptr[Ptr[VSlice[byte]]]
+	Extents Ptr[VMapExtent]
+	ElemLen uint64
+}
+
+// ExtentTable returns the extents of the slice in place, none for an empty
+// one.
+func (m *VSlice[T]) ExtentTable() []VMapExtent {
+	first := m.Extents.Get()
+	if first == nil {
+		return nil
+	}
+	return unsafe.Slice(first, first.ExtentCount)
 }

@@ -18,10 +18,14 @@ use crate::{
 
 /// One block of a [`VSlice`], as C's `shm_vmap_extent`: a relative pointer to
 /// the block in the linear mapping and its size in bytes.
+///
+/// The first entry of a table holds the number of the table's entries, and the
+/// others zero.
 #[repr(C)]
 pub struct VMapExtent {
     block: RelPtr<u8>,
-    bytes: u64,
+    bytes: u32,
+    extent_count: u32,
 }
 
 /// A run of values of runtime length, as C's `shm_vmap_desc`: the record of a
@@ -54,7 +58,6 @@ pub struct VSlice<T> {
     next: RelPtr<VSlice<u8>>,
     back: RelPtr<RelPtr<VSlice<u8>>>,
     extents: RelPtr<VMapExtent>,
-    extent_count: u64,
     elem_len: u64,
     // The values' type, which the descriptor does not hold. Values move to the
     // worker that opens them, so the descriptor is `Send` only when they are.
@@ -139,14 +142,8 @@ where
         cx: &impl PrepareCx<'p>,
     ) -> Result<(NonNull<T>, usize, *const Self), Refusal> {
         let root = cx.graph().root();
-        // SAFETY: the descriptor's words, aligned and frozen (caller
-        // contract).
-        let (len, count) = unsafe {
-            (
-                (&raw const (*record).elem_len).read(),
-                (&raw const (*record).extent_count).read(),
-            )
-        };
+        // SAFETY: the descriptor's word, aligned and frozen (caller contract).
+        let len = unsafe { (&raw const (*record).elem_len).read() };
         if len == 0 {
             return Ok((NonNull::dangling(), 0, core::ptr::null()));
         }
@@ -154,19 +151,25 @@ where
             .checked_mul(size_of::<T>() as u64)
             .filter(|&bytes| isize::try_from(bytes).is_ok())
             .ok_or(Refusal::INVALID)?;
+        // SAFETY: the descriptor's table and its first extent, which holds the
+        // number of them, aligned and frozen with it (caller contract).
+        let (extent, count) = unsafe {
+            let extent = Self::linear(root, &raw const (*record).extents)
+                .ok_or(Refusal::INVALID)?
+                .as_ptr();
+            (extent, (&raw const (*extent).extent_count).read())
+        };
         let (first, spanned, descriptor) = match count {
             0 => return Err(Refusal::INVALID),
             1 => {
-                // SAFETY: the descriptor's table and its one extent, aligned
-                // and frozen with it (caller contract).
+                // SAFETY: the table's one extent, as above.
                 let (first, size) = unsafe {
-                    let extent = Self::linear(root, &raw const (*record).extents).ok_or(Refusal::INVALID)?;
                     (
-                        Self::linear(root, &raw const (*extent.as_ptr()).block).ok_or(Refusal::INVALID)?,
-                        (&raw const (*extent.as_ptr()).bytes).read(),
+                        Self::linear(root, &raw const (*extent).block).ok_or(Refusal::INVALID)?,
+                        (&raw const (*extent).bytes).read(),
                     )
                 };
-                (first.cast::<T>(), size, core::ptr::null())
+                (first.cast::<T>(), u64::from(size), core::ptr::null())
             }
             _ => {
                 // SAFETY: the descriptor's address, as the caller's contract
@@ -212,11 +215,11 @@ where
         // which the dataplane checked to hold that many blocks when it mapped
         // them (caller contract).
         unsafe {
-            let count = (&raw const (*descriptor).extent_count).read();
             let field = &raw const (*descriptor).extents;
             let table = field
                 .cast::<VMapExtent>()
                 .wrapping_byte_offset(field.cast::<isize>().read());
+            let count = (&raw const (*table).extent_count).read();
             for idx in 0..count as usize {
                 let extent = table.wrapping_add(idx);
                 let block = &raw const (*extent).block;
@@ -277,13 +280,13 @@ const _: () = {
     assert!(align_of::<VMapExtent>() == 8);
     assert!(offset_of!(VMapExtent, block) == offset_of!(bindings::shm_vmap_extent, block));
     assert!(offset_of!(VMapExtent, bytes) == offset_of!(bindings::shm_vmap_extent, bytes));
+    assert!(offset_of!(VMapExtent, extent_count) == offset_of!(bindings::shm_vmap_extent, extent_count));
     assert!(size_of::<VMapExtent>() == size_of::<bindings::shm_vmap_extent>());
-    assert!(size_of::<VSlice<u64>>() == 40);
+    assert!(size_of::<VSlice<u64>>() == 32);
     assert!(align_of::<VSlice<u64>>() == 8);
     assert!(offset_of!(VSlice<u64>, next) == offset_of!(bindings::shm_vmap_desc, next));
     assert!(offset_of!(VSlice<u64>, back) == offset_of!(bindings::shm_vmap_desc, back));
     assert!(offset_of!(VSlice<u64>, extents) == offset_of!(bindings::shm_vmap_desc, extents));
-    assert!(offset_of!(VSlice<u64>, extent_count) == offset_of!(bindings::shm_vmap_desc, extent_count));
     assert!(offset_of!(VSlice<u64>, elem_len) == offset_of!(bindings::shm_vmap_desc, elem_len));
     assert!(size_of::<VSlice<u64>>() == size_of::<bindings::shm_vmap_desc>());
     assert!(size_of::<RelPtr<u8>>() == size_of::<isize>());

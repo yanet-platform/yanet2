@@ -23,14 +23,10 @@ func ContextInit(context *layout.MemoryContext, name string, allocator *layout.B
 	context.Parent.Set(nil)
 	context.FirstChild.Set(nil)
 	context.NextSibling.Set(nil)
-	context.Vmaps.Set(nil)
 }
 
 // ContextInitFrom makes context a child of parent, allocating from the
 // parent's allocator, at the head of the parent's children.
-//
-// A child of a configuration item's context belongs to the item too, so the
-// slices built from it link onto the item's list.
 func ContextInitFrom(context, parent *layout.MemoryContext, name string) {
 	context.BallocCount = 0
 	context.BfreeCount = 0
@@ -41,7 +37,6 @@ func ContextInitFrom(context, parent *layout.MemoryContext, name string) {
 	shm.CopyString(context.Name[:], name)
 	context.Parent.Set(parent)
 	context.FirstChild.Set(nil)
-	context.Vmaps.Set(parent.Vmaps.Get())
 
 	// Parent and child share the allocator, whose lock guards the tree.
 	Lock(allocator)

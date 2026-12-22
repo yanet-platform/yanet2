@@ -79,8 +79,7 @@ var sdkContainers = map[string]sdkContainer{
 	// The descriptor a component's record keeps for a borrowed slice, the
 	// words of the dataplane's shm_vmap_desc.
 	vslicePath: {"VSlice", []namedContainerField{
-		{"next", linkPointer}, {"back", backPointer}, {"extents", extentPointer},
-		{"extent_count", count}, {"elem_len", count},
+		{"next", linkPointer}, {"back", backPointer}, {"extents", extentPointer}, {"elem_len", count},
 	}},
 }
 

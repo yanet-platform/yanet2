@@ -779,6 +779,7 @@ commit_test_vmap_release_order(bool worker0_first) {
 		(struct shm_vmap_extent *)(backing + page);
 	SET_OFFSET_OF(&extents[0].block, backing + 4 * page);
 	extents[0].bytes = page;
+	extents[0].extent_count = 2;
 	SET_OFFSET_OF(&extents[1].block, backing + 2 * page);
 	extents[1].bytes = page;
 
@@ -786,7 +787,6 @@ commit_test_vmap_release_order(bool worker0_first) {
 		(struct shm_vmap_desc *)(backing + 3 * page);
 	memset(desc, 0, sizeof(*desc));
 	SET_OFFSET_OF(&desc->extents, extents);
-	desc->extent_count = 2;
 	desc->elem_len = 2 * page;
 
 	struct cp_config_gen gen1;
@@ -995,6 +995,7 @@ test_vmap_descriptor_joins_new_entity(void) {
 		(struct shm_vmap_extent *)(backing + page);
 	SET_OFFSET_OF(&extents[0].block, backing + 4 * page);
 	extents[0].bytes = page;
+	extents[0].extent_count = 2;
 	SET_OFFSET_OF(&extents[1].block, backing + 2 * page);
 	extents[1].bytes = page;
 
@@ -1002,7 +1003,6 @@ test_vmap_descriptor_joins_new_entity(void) {
 		(struct shm_vmap_desc *)(backing + 3 * page);
 	memset(desc, 0, sizeof(*desc));
 	SET_OFFSET_OF(&desc->extents, extents);
-	desc->extent_count = 2;
 	desc->elem_len = 2 * page;
 
 	struct cp_config_gen gen1;
@@ -1154,6 +1154,7 @@ test_vmap_mmap_failure_refuses_with_errno(void) {
 		(struct shm_vmap_extent *)(backing + page);
 	SET_OFFSET_OF(&extents[0].block, backing + 4 * page);
 	extents[0].bytes = page;
+	extents[0].extent_count = 2;
 	SET_OFFSET_OF(&extents[1].block, backing + 5 * page);
 	extents[1].bytes = page;
 
@@ -1161,7 +1162,6 @@ test_vmap_mmap_failure_refuses_with_errno(void) {
 		(struct shm_vmap_desc *)(backing + 3 * page);
 	memset(desc, 0, sizeof(*desc));
 	SET_OFFSET_OF(&desc->extents, extents);
-	desc->extent_count = 2;
 	desc->elem_len = 2 * page;
 
 	struct cp_config_gen gen1;

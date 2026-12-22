@@ -198,7 +198,8 @@ until `sdk.FreeRegions(ctx, &body.Regions)` on rollback or after the last
 reader releases the owner.
 
 A record's `VSlice<T>` is the dataplane's `struct shm_vmap_desc`: an extent
-table of its own and the number of values. Its Go view is `shm.VSlice[T]`.
+table of its own, whose first entry counts the extents, and the number of
+values. Its Go view is `shm.VSlice[T]`.
 For a Rust `PerWorker<R>` of a component's record, `sdk.BuildPerWorker`
 installs the zeroed slots and calls a build function for each worker with
 that worker's record in place, so each worker's descriptors name storage of
@@ -206,15 +207,16 @@ their own. The worker index lets it draw keys apart:
 
 ```go
 ctx := &config.Header.Entity.MemoryContext
+build := sdk.ForEntity(&config.Header.Entity)
 release := func(ctx *layout.MemoryContext, record *view.FlowStorage) {
 	sdk.FreeVSlice(ctx, &record.Keys)
 	sdk.FreeVSlice(ctx, &record.Order)
 }
 err := sdk.BuildPerWorker(ctx, &body.Flows, workers, func(worker uint64, record *view.FlowStorage) error {
-	if err := sdk.BuildZeroedVSlice(ctx, &record.Order, capacity); err != nil {
+	if err := build.BuildZeroedVSlice(&record.Order, capacity); err != nil {
 		return err
 	}
-	return sdk.BuildZeroedVSlice(ctx, &record.Keys, count)
+	return build.BuildZeroedVSlice(&record.Keys, count)
 })
 if err != nil {
 	sdk.FreePerWorker(ctx, &body.Flows, release)
@@ -222,13 +224,18 @@ if err != nil {
 }
 ```
 
-`sdk.BuildZeroedVSlice` builds a zeroed descriptor, all or nothing: a
+`build.BuildZeroedVSlice` builds a zeroed descriptor, all or nothing: a
 failure frees what it took and leaves the descriptor empty. A run that
 fits a backing page, or that page-aligned extents would serve with no
 fewer pages, takes one block. Any other run splits into power-of-two
 extents of whole pages, and the descriptor links onto the list of the
-module, object or device the context belongs to, so the dataplane maps them
-into one range. A context of none of them, as an agent's own, is refused.
+module, object or device that `sdk.ForEntity` made the build context from, so
+the dataplane maps them into one range. `build.InitChild(context, name)`
+initializes a memory context under the build context's own, which
+`yanet-cli inspect --memory` lists by that name, and returns a build context
+of the same owner that allocates from it. A slice is freed with the memory
+context it was built from, and the caller finalises the child after freeing
+its slices.
 `sdk.MapVSlice` opens a Go slice over the same values to fill or read
 them. `sdk.BuildPerWorker` never frees. On rollback or after the last
 reader releases the owner, `sdk.FreePerWorker(ctx, &body.Flows, release)`

@@ -28,7 +28,7 @@ struct cp_entity {
 	// Memory context for the entity's own allocations.
 	struct memory_context memory_context;
 
-	// Multi-extent slices of this entity. Its memory context points here.
+	// Multi-extent slices of this entity.
 	struct shm_vmap_list vmaps;
 	// Process-local reservation shared by every active context of this
 	// item.
@@ -45,8 +45,8 @@ cp_entity_of(struct registry_item *item) {
 }
 
 // Initialize the base: the registry item, the agent back-pointer, a
-// sub-memory-context named after the entity, and the slice list that context
-// and its children link their multi-extent slices onto.
+// sub-memory-context named after the entity, and an empty slice list with the
+// page size the dataplane maps extents at.
 void
 cp_entity_init(struct cp_entity *self, struct agent *agent, const char *name);
 

@@ -88,7 +88,7 @@ func Test_JoinRules_SplitTableMatchesReference(t *testing.T) {
 	memory.SplitAt(4096)
 
 	table := requireRuleTableMatchesReference(t, memory, line.Stage(), line.Stage(), slices.Repeat([]bool{true}, pointLineRules))
-	require.EqualValues(t, 4, table.Rows.ExtentCount, "the extents of the stored rows")
+	require.Equal(t, 4, extentCount(&table.Rows), "the extents of the stored rows")
 }
 
 // Test_JoinRules_RefusesOtherRuleCounts verifies that stages or members
@@ -164,12 +164,14 @@ func Test_FreeRuleTable_ReturnsEveryByte(t *testing.T) {
 	memory.SplitAt(4096)
 	table := alloc[layout.RuleTable](memory)
 	free := shmalloc.FreeSize(&memory.Allocator)
+	live := memory.Entity.MemoryContext.BallocSize - memory.Entity.MemoryContext.BfreeSize
 	require.NoError(t, line.Stage().JoinRules(line.Stage(), slices.Repeat([]bool{true}, pointLineRules), table, &memory.Entity, "rules"))
-	require.Greater(t, table.Rows.ExtentCount, uint64(1), "the extents of the stored rows")
+	require.Greater(t, extentCount(&table.Rows), 1, "the extents of the stored rows")
 
 	classify.FreeRuleTable(table)
 	requireZeroed(t, table, "the table")
 	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
+	require.Equal(t, live, memory.Entity.MemoryContext.BallocSize-memory.Entity.MemoryContext.BfreeSize, "the live bytes of the entity's context")
 	require.True(t, memory.Entity.MemoryContext.FirstChild.IsNil(), "the table's memory context is unlinked")
 }
 

@@ -39,7 +39,7 @@ func Test_BuildRegions_Mappings(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			writer, reader := workerArena[value](t)
-			ctx := &writer.Context
+			ctx := &writer.Entity.MemoryContext
 			for idx, seed := range seeds {
 				require.NoError(t, sdk.BuildRegions(ctx, &writer.Regions[idx], workers, tc.count, seed))
 			}
@@ -103,7 +103,7 @@ func Test_BuildRegions_BackwardOffset(t *testing.T) {
 	defer restore()
 	field := &writer.Regions[0]
 	seed := value{0: 12, 128: 34}
-	require.NoError(t, sdk.BuildRegions(&writer.Context, field, 1, 2, seed))
+	require.NoError(t, sdk.BuildRegions(&writer.Entity.MemoryContext, field, 1, 2, seed))
 
 	entry := field.Regions.Get()
 	require.Negative(t, *entry)
@@ -112,7 +112,7 @@ func Test_BuildRegions_BackwardOffset(t *testing.T) {
 	require.Equal(t, []value{seed, seed}, remote)
 	remote[1][128] = 56
 	require.EqualValues(t, 56, local[1][128])
-	sdk.FreeRegions(&writer.Context, field)
+	sdk.FreeRegions(&writer.Entity.MemoryContext, field)
 
 	block := shmalloc.Alloc(allocator, 384)
 	table := shmalloc.Alloc(allocator, 8)
@@ -126,7 +126,7 @@ func Test_BuildRegions_BackwardOffset(t *testing.T) {
 // leaves the completed sibling usable and charged exactly once.
 func Test_BuildRegions_Rollback(t *testing.T) {
 	writer, reader := workerArena[uint64](t)
-	ctx := &writer.Context
+	ctx := &writer.Entity.MemoryContext
 	sibling, field := &writer.Regions[0], &writer.Regions[1]
 	require.NoError(t, sdk.BuildRegions(ctx, sibling, 3, 2, 10))
 	for worker := range 3 {
@@ -175,24 +175,24 @@ func Test_BuildRegions_Limits(t *testing.T) {
 			type value [3]uint64
 			var state owner[value]
 			shmalloc.Init(&state.Allocator)
-			shmalloc.ContextInit(&state.Context, "limits", &state.Allocator)
+			shmalloc.ContextInit(&state.Entity.MemoryContext, "limits", &state.Allocator)
 			field := &state.Regions[0]
 			field.Regions.Set(new(int64))
 			field.Workers, field.Len = 42, 42
-			err := sdk.BuildRegions(&state.Context, field, tc.workers, tc.count, value{})
+			err := sdk.BuildRegions(&state.Entity.MemoryContext, field, tc.workers, tc.count, value{})
 			require.ErrorIs(t, err, tc.want)
 			var want shm.PerWorkerSlice[value]
 			if tc.want == nil {
 				want.Workers = tc.workers
 			}
 			require.Equal(t, &want, field)
-			sdk.FreeRegions(&state.Context, field)
+			sdk.FreeRegions(&state.Entity.MemoryContext, field)
 			require.Equal(t, &shm.PerWorkerSlice[value]{}, field)
-			require.Zero(t, state.Context.BallocCount)
-			require.Zero(t, state.Context.BfreeCount)
+			require.Zero(t, state.Entity.MemoryContext.BallocCount)
+			require.Zero(t, state.Entity.MemoryContext.BfreeCount)
 		})
 	}
 	var empty owner[struct{}]
-	err := sdk.BuildRegions(&empty.Context, &empty.Regions[0], 1, 1, struct{}{})
+	err := sdk.BuildRegions(&empty.Entity.MemoryContext, &empty.Regions[0], 1, 1, struct{}{})
 	require.ErrorIs(t, err, sdk.ErrInvalidArgument)
 }

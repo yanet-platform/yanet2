@@ -57,7 +57,8 @@ pub mod dp {
         #[repr(C)]
         pub struct VMapExtent {
             block: yanet_shm::rel::RelPtr<u8>,
-            bytes: u64,
+            bytes: u32,
+            extent_count: u32,
         }
 
         #[repr(C)]
@@ -65,7 +66,6 @@ pub mod dp {
             next: yanet_shm::rel::RelPtr<VSlice<u8>>,
             back: yanet_shm::rel::RelPtr<yanet_shm::rel::RelPtr<VSlice<u8>>>,
             extents: yanet_shm::rel::RelPtr<VMapExtent>,
-            extent_count: u64,
             elem_len: u64,
             _element: core::marker::PhantomData<T>,
         }

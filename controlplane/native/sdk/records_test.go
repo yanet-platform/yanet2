@@ -31,13 +31,13 @@ type recordShape struct {
 	Keys   uint64
 }
 
-// buildRecord builds a record of the shape from the context of an owner whose
-// dataplane maps no slices, so each run takes one block.
-func buildRecord(ctx *layout.MemoryContext, record *workerRecord, shape recordShape) error {
-	if err := sdk.BuildZeroedVSlice(ctx, &record.Values, shape.Values); err != nil {
+// buildRecord builds a record of the shape from the build context of an owner
+// whose dataplane maps no slices, so each run takes one block.
+func buildRecord(build sdk.BuildContext, record *workerRecord, shape recordShape) error {
+	if err := build.BuildZeroedVSlice(&record.Values, shape.Values); err != nil {
 		return err
 	}
-	return sdk.BuildZeroedVSlice(ctx, &record.Keys, shape.Keys)
+	return build.BuildZeroedVSlice(&record.Keys, shape.Keys)
 }
 
 // releaseRecord frees what a worker's record owns.
@@ -49,10 +49,10 @@ func releaseRecord(ctx *layout.MemoryContext, record *workerRecord) {
 // vsliceBytes returns the extent table of a descriptor and each of its
 // blocks, as bytes, none for an empty one.
 func vsliceBytes[T any](field *shm.VSlice[T]) ([]byte, [][]byte) {
-	if field.ExtentCount == 0 {
+	extents := field.ExtentTable()
+	if len(extents) == 0 {
 		return nil, nil
 	}
-	extents := unsafe.Slice(field.Extents.Get(), field.ExtentCount)
 	table := unsafe.Slice((*byte)(unsafe.Pointer(&extents[0])), uintptr(len(extents))*unsafe.Sizeof(extents[0]))
 	blocks := make([][]byte, len(extents))
 	for idx := range extents {
@@ -74,7 +74,7 @@ func Test_BuildPerWorker_Charge(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			writer, reader := newArena[byte](t, 4*page)
-			ctx := &writer.Context
+			ctx := &writer.Entity.MemoryContext
 			values, err := sdk.ChargeVSlice[recordElement](tc.shape.Values, 0)
 			require.NoError(t, err)
 			keys, err := sdk.ChargeVSlice[uint64](tc.shape.Keys, 0)
@@ -89,7 +89,7 @@ func Test_BuildPerWorker_Charge(t *testing.T) {
 				require.Equal(t, writer.Records.Slot(worker), record)
 				require.True(t, record.Values.Extents.IsNil())
 				require.True(t, record.Keys.Extents.IsNil())
-				return buildRecord(ctx, record, tc.shape)
+				return buildRecord(sdk.ForEntity(&writer.Entity), record, tc.shape)
 			})
 
 			require.NoError(t, err)
@@ -141,11 +141,11 @@ func Test_BuildPerWorker_Charge(t *testing.T) {
 // the allocator back every byte the partial build took.
 func Test_BuildPerWorker_Exhaustion(t *testing.T) {
 	writer, _ := newArena[byte](t, 4*page)
-	ctx := &writer.Context
+	ctx := &writer.Entity.MemoryContext
 	shape := recordShape{Values: 7, Keys: 5}
 	attempts := nativetest.FailEachAllocation(t, &writer.Allocator, func() error {
 		err := sdk.BuildPerWorker(ctx, &writer.Records, 2, func(_ uint64, record *workerRecord) error {
-			return buildRecord(ctx, record, shape)
+			return buildRecord(sdk.ForEntity(&writer.Entity), record, shape)
 		})
 		sdk.FreePerWorker(ctx, &writer.Records, releaseRecord)
 		require.True(t, writer.Records.Slots.IsNil())
@@ -163,8 +163,8 @@ func Test_BuildPerWorker_Exhaustion(t *testing.T) {
 func Test_BuildPerWorker_Empty(t *testing.T) {
 	var state owner[byte]
 	shmalloc.Init(&state.Allocator)
-	shmalloc.ContextInit(&state.Context, "empty", &state.Allocator)
-	ctx := &state.Context
+	shmalloc.ContextInit(&state.Entity.MemoryContext, "empty", &state.Allocator)
+	ctx := &state.Entity.MemoryContext
 	state.Records.Workers = 3
 
 	err := sdk.BuildPerWorker(ctx, &state.Records, 0, func(uint64, *workerRecord) error {

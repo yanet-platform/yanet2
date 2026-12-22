@@ -10,13 +10,12 @@ import (
 
 // initEntity prepares the zeroed base a module, an object or a device opens
 // with, as cp_entity_init does: the agent it belongs to, its memory context
-// under the agent's, and the list that context and its children link their
-// multi-extent slices onto.
+// under the agent's, and an empty slice list with the page size the dataplane
+// maps extents at.
 func initEntity(entity *layout.CpEntity, owner *agent.Agent, name string) {
 	entity.Agent.Set(owner.Agent)
 	shmalloc.ContextInitFrom(&entity.MemoryContext, &owner.Agent.MemoryContext, name)
 	entity.Vmaps.PageSize = owner.Instance.Dp.VmapPageSize
-	entity.MemoryContext.Vmaps.Set(&entity.Vmaps)
 }
 
 // finiEntity clears a base and unlinks its memory context from the agent's,

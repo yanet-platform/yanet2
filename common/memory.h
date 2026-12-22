@@ -12,8 +12,6 @@
 // Title capacity of a context, counting the terminating zero.
 #define MEMORY_CONTEXT_NAME_SIZE 64
 
-struct shm_vmap_list;
-
 struct memory_context {
 	struct block_allocator *block_allocator;
 	size_t balloc_count;
@@ -33,12 +31,6 @@ struct memory_context {
 	struct memory_context *parent;
 	struct memory_context *first_child;
 	struct memory_context *next_sibling;
-
-	// Slice list of the configuration item the context belongs to.
-	//
-	// A shared-memory offset pointer, set by the item's init and inherited
-	// by every child. NULL in a context of no item.
-	struct shm_vmap_list *vmaps;
 };
 
 static inline int
@@ -55,12 +47,10 @@ memory_context_init(
 	SET_OFFSET_OF(&context->block_allocator, block_allocator);
 	(void)strtcpy(context->name, name, sizeof(context->name));
 
-	// A root context has no parent and no children yet, and belongs to no
-	// configuration item.
+	// A root context has no parent and no children yet.
 	SET_OFFSET_OF(&context->parent, NULL);
 	SET_OFFSET_OF(&context->first_child, NULL);
 	SET_OFFSET_OF(&context->next_sibling, NULL);
-	SET_OFFSET_OF(&context->vmaps, NULL);
 
 	return 0;
 }
@@ -87,7 +77,6 @@ memory_context_init_from(
 	// Remember which context contains us, needed to unlink on teardown.
 	SET_OFFSET_OF(&context->parent, parent);
 	SET_OFFSET_OF(&context->first_child, NULL);
-	EQUATE_OFFSET(&context->vmaps, &parent->vmaps);
 
 	// Parent and child share the same block_allocator by construction, so
 	// its spinlock also guards this splice against concurrent siblings.

@@ -23,7 +23,6 @@ cp_entity_init(struct cp_entity *self, struct agent *agent, const char *name) {
 	const struct dp_config *dp_config = ADDR_OF(&agent->dp_config);
 	SET_OFFSET_OF(&self->vmaps.first, NULL);
 	self->vmaps.page_size = dp_config->vmap_page_size;
-	SET_OFFSET_OF(&self->memory_context.vmaps, &self->vmaps);
 	self->dp_refcnt = 0;
 	self->abs_vmap = NULL;
 }

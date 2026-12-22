@@ -79,6 +79,6 @@ _Static_assert(
 );
 // The control-plane tests mirror this layout and check the same size.
 _Static_assert(
-	sizeof(struct vmap_probe_object) == 1304,
+	sizeof(struct vmap_probe_object) == 1264,
 	"struct vmap_probe_object size mismatch"
 );

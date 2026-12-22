@@ -40,19 +40,18 @@ func (m *Stage) JoinRules(right *Stage, members []bool, table *layout.RuleTable,
 	}
 	*table = layout.RuleTable{}
 	vDim, hDim := m.maxValue+1, right.maxValue+1
-	parent := &entity.MemoryContext
-	tableContext := shmalloc.AllocNode[layout.MemoryContext](parent, 0)
+	tableContext := shmalloc.AllocNode[layout.MemoryContext](&entity.MemoryContext, 0)
 	if tableContext == nil {
 		return fmt.Errorf("rule table %q of %d by %d: memory context: %w", name, vDim, hDim, shmalloc.ErrNoMemory)
 	}
-	shmalloc.ContextInitFrom(tableContext, parent, name)
+	build := sdk.ForEntity(entity).InitChild(tableContext, name)
 	table.MemoryContext.Set(tableContext)
 	table.VDim = vDim
 	table.HDim = hDim
 
 	painter := m.newRulePainter(right, members)
 	firstValues, classMap := painter.Number()
-	if err := commitRuleTable(table, painter, firstValues, classMap); err != nil {
+	if err := commitRuleTable(build, table, painter, firstValues, classMap); err != nil {
 		FreeRuleTable(table)
 		return fmt.Errorf("rule table %q of %d by %d with %d stored rows: %w", name, vDim, hDim, len(firstValues), err)
 	}
@@ -219,16 +218,15 @@ func valueBytes(values []uint32) []byte {
 	return unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(values))), len(values)*4)
 }
 
-// commitRuleTable builds one virtual slice in the table's memory context for
-// a stored row of each first value, paints the rows in place, and then writes
-// the class map.
+// commitRuleTable builds one virtual slice for a stored row of each first
+// value from the build context of the table's memory context, paints the rows
+// in place, and then writes the class map.
 //
 // A failure leaves what it wrote for the caller to free.
-func commitRuleTable(table *layout.RuleTable, painter *rulePainter, firstValues, classMap []uint32) error {
-	tableContext := table.MemoryContext.Get()
+func commitRuleTable(build sdk.BuildContext, table *layout.RuleTable, painter *rulePainter, firstValues, classMap []uint32) error {
 	slice := cellSlice(&table.Rows)
 	classCount := uint32(len(firstValues))
-	if err := sdk.BuildZeroedVSlice(tableContext, slice, uint64(classCount)*uint64(table.HDim)); err != nil {
+	if err := build.BuildZeroedVSlice(slice, uint64(classCount)*uint64(table.HDim)); err != nil {
 		return err
 	}
 	table.ClassCount = classCount
@@ -244,7 +242,7 @@ func commitRuleTable(table *layout.RuleTable, painter *rulePainter, firstValues,
 	}
 	commitSliceRows(slice, rows)
 
-	values, err := initVline(&table.ClassMap, tableContext, "classes", uint32(len(classMap)))
+	values, err := initVline(&table.ClassMap, table.MemoryContext.Get(), "classes", uint32(len(classMap)))
 	if err != nil {
 		return err
 	}

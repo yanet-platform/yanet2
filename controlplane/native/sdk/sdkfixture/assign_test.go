@@ -122,8 +122,9 @@ type lookupTrees struct {
 }
 
 // lookupMemory is the block of the bench: the head at its start, then the
-// allocator and an entity without an agent, whose root context's arena is
-// the rest of the block, so every prefix tree takes one block.
+// allocator and an entity whose root context's arena is the rest of the
+// block. Its slice list has page size zero, so every prefix tree takes one
+// block.
 type lookupMemory struct {
 	Trees     lookupTrees
 	Allocator layout.BlockAllocator
@@ -222,7 +223,6 @@ func Test_BuildAssignClassifiers_LookupBenchTrees(t *testing.T) {
 	shmalloc.Init(&memory.Allocator)
 	shmalloc.PutArena(&memory.Allocator, unsafe.Pointer(&block[arena]), uintptr(len(block))-arena)
 	shmalloc.ContextInit(&memory.Entity.MemoryContext, "lookup bench", &memory.Allocator)
-	memory.Entity.MemoryContext.Vmaps.Set(&memory.Entity.Vmaps)
 
 	rules := lookupRules()
 	trees := &memory.Trees

@@ -27,16 +27,16 @@ func NewReplicaConfig(owner *agent.Agent, name string, table []Cell) (*ReplicaHa
 // table, which it fills through a mapping of its own.
 func buildReplica(owner *agent.Agent, config *ReplicaModule, table []Cell) error {
 	entity := &config.Header.Entity
-	ctx := &entity.MemoryContext
+	build := sdk.ForEntity(entity)
 	body := &config.Body
 	count := uint64(len(table))
-	err := sdk.BuildPerWorker(ctx, &body.Cells, owner.Instance.Dp.WorkerCount, func(worker uint64, record *CellsStorage) error {
-		return sdk.BuildZeroedVSlice(ctx, &record.Cells, count)
+	err := sdk.BuildPerWorker(&entity.MemoryContext, &body.Cells, owner.Instance.Dp.WorkerCount, func(worker uint64, record *CellsStorage) error {
+		return build.BuildZeroedVSlice(&record.Cells, count)
 	})
 	if err != nil {
 		return workerFieldError("cells", err)
 	}
-	if err := sdk.BuildZeroedVSlice(ctx, &body.Table, count); err != nil {
+	if err := build.BuildZeroedVSlice(&body.Table, count); err != nil {
 		return fmt.Errorf("table: %w", err)
 	}
 	view, err := sdk.MapVSlice(owner.Instance, &body.Table)

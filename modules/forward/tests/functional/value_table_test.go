@@ -18,6 +18,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
@@ -79,7 +80,7 @@ func (m wideProbe) Packet(t *testing.T, payload int) gopacket.Packet {
 type jointShape struct {
 	VDim    uint32
 	HDim    uint32
-	Extents uint64
+	Extents int
 }
 
 // wideJoints returns the shapes of the published configuration's IPv6
@@ -94,7 +95,8 @@ func wideJoints(t *testing.T, h *nativetest.Dataplane) (jointShape, jointShape) 
 	offset := unsafe.Offsetof(layout.ForwardModuleConfig{}.CpModule)
 	config := (*layout.ForwardModuleConfig)(unsafe.Add(unsafe.Pointer(module), -int(offset)))
 	shape := func(table *layout.ValueTable) jointShape {
-		return jointShape{VDim: table.VDim, HDim: table.HDim, Extents: table.Values.ExtentCount}
+		cells := (*shm.VSlice[uint32])(unsafe.Pointer(&table.Values))
+		return jointShape{VDim: table.VDim, HDim: table.HDim, Extents: len(cells.ExtentTable())}
 	}
 	return shape(&config.ClassifierNet6.Joint), shape(&config.FilterIp6.RootJoint)
 }
@@ -167,7 +169,7 @@ func Test_Forward_ValueTablesPastOneBlock(t *testing.T) {
 		t.Logf("%s joint: %d by %d cells, %d bytes in %d extents",
 			joint.name, joint.shape.VDim, joint.shape.HDim, cells, joint.shape.Extents)
 		require.Greater(t, cells, uint64(shmalloc.MaxSize), "the cells of the %s joint", joint.name)
-		require.Greater(t, joint.shape.Extents, uint64(1), "the extents of the %s joint", joint.name)
+		require.Greater(t, joint.shape.Extents, 1, "the extents of the %s joint", joint.name)
 	}
 
 	probes := make([]wideProbe, 0, wideRuleCount+1)

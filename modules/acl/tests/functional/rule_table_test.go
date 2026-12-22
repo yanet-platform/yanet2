@@ -18,6 +18,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 )
@@ -92,7 +93,7 @@ func (m wideProbe) Packet(t *testing.T, payload int) gopacket.Packet {
 type ruleTableShape struct {
 	ClassCount uint32
 	HDim       uint32
-	Extents    uint64
+	Extents    int
 }
 
 // wideRuleTables returns the shapes of the published configuration's IPv4
@@ -107,7 +108,8 @@ func wideRuleTables(t *testing.T, h *nativetest.Dataplane) (ruleTableShape, rule
 	offset := unsafe.Offsetof(layout.AclModuleConfig{}.CpModule)
 	config := (*layout.AclModuleConfig)(unsafe.Add(unsafe.Pointer(module), -int(offset)))
 	shape := func(table *layout.RuleTable) ruleTableShape {
-		return ruleTableShape{ClassCount: table.ClassCount, HDim: table.HDim, Extents: table.Rows.ExtentCount}
+		cells := (*shm.VSlice[uint32])(unsafe.Pointer(&table.Rows))
+		return ruleTableShape{ClassCount: table.ClassCount, HDim: table.HDim, Extents: len(cells.ExtentTable())}
 	}
 	return shape(&config.FilterIp4Tcp.RootJoint), shape(&config.FilterIp4Tcp.VacJoint)
 }
@@ -156,7 +158,7 @@ func Test_ACL_RuleTablePastOneBlock(t *testing.T) {
 	cells := uint64(root.ClassCount) * uint64(root.HDim) * uint64(unsafe.Sizeof(uint32(0)))
 	t.Logf("TCP root joint: %d rows of %d cells, %d bytes in %d extents", root.ClassCount, root.HDim, cells, root.Extents)
 	require.Greater(t, cells, uint64(shmalloc.MaxSize), "the cells of the TCP root joint")
-	require.Greater(t, root.Extents, uint64(1), "the extents of the TCP root joint")
+	require.Greater(t, root.Extents, 1, "the extents of the TCP root joint")
 	require.Zero(t, vacuous, "the TCP vacuous joint")
 
 	probes := make([]wideProbe, 0, wideRuleCount+1)

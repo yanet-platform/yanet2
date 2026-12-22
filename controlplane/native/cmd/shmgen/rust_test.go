@@ -761,7 +761,7 @@ func Test_Rust_GenericViews(t *testing.T) {
 		`type SlotB struct`,
 		`type A struct`,
 		`type B struct`,
-		`_ \[unsafe\.Sizeof\(mirrors\.Storage\[SlotA\]\{\}\) - 48\]struct\{\}`,
+		`_ \[unsafe\.Sizeof\(mirrors\.Storage\[SlotA\]\{\}\) - 40\]struct\{\}`,
 		`_ \[8 - unsafe\.Offsetof\(mirrors\.Storage\[SlotB\]\{\}\.Slots\)\]struct\{\}`,
 		`_ \[unsafe\.Sizeof\(mirrors\.Storage\[SlotA\]\{\}\.Header\) - 8\]struct\{\}`,
 		`var _ = func\(view \*mirrors\.Storage\[SlotB\]\) \*shm\.VSlice\[SlotB\] \{\n\s+return &view\.Slots\n\}`,
@@ -780,7 +780,7 @@ func Test_Rust_GenericViews(t *testing.T) {
 		{"member of another size", "Len, Free uint32", "Len uint32", "unsafe.Sizeof(mirrors.Storage[SlotA]{}.Header)"},
 		{"trailing member", "Slots  shm.VSlice[E]\n", "Slots  shm.VSlice[E]\n\tExtra  uint64\n", "unsafe.Sizeof(mirrors.Storage[SlotA]{})"},
 		{"wrong element", "Slots  shm.VSlice[E]", "Slots  shm.VSlice[uint64]", "cannot use &view.Slots"},
-		{"wrong descriptor", "Slots  shm.VSlice[E]", "Slots  shm.Slice[E]\n\t_      [3]uint64", "cannot use &view.Slots"},
+		{"wrong descriptor", "Slots  shm.VSlice[E]", "Slots  shm.Slice[E]\n\t_      [2]uint64", "cannot use &view.Slots"},
 	})
 
 	t.Run("full type name", func(t *testing.T) {
@@ -793,7 +793,7 @@ func Test_Rust_GenericViews(t *testing.T) {
 		require.NoError(t, err)
 		require.Regexp(t, `Flows\s+shm\.PerWorker\[mirrors\.Storage\[SlotA\]\]\n`, string(source))
 		require.Regexp(t, `Peers\s+mirrors\.PeerStorage\n`, string(source))
-		require.Regexp(t, `_ \[unsafe\.Sizeof\(mirrors\.PeerStorage\{\}\) - 48\]struct\{\}`, string(source))
+		require.Regexp(t, `_ \[unsafe\.Sizeof\(mirrors\.PeerStorage\{\}\) - 40\]struct\{\}`, string(source))
 		require.NotContains(t, string(source), "mirrors.PeerStorage{}.")
 		require.NotContains(t, string(source), "SlotB")
 	})
@@ -826,14 +826,14 @@ func Test_Rust_GenericViewOfDescriptors(t *testing.T) {
 		`Pool\s+mirrors\.Pool\[uint64, uint32\]\n`,
 		`var _ = func\(view \*mirrors\.Pool\[Record, Budget\]\) \(\*shm\.VSlice\[Record\], \*shm\.VSlice\[Budget\]\) \{\n` +
 			`\s+return &view\.Entries, &view\.Tail\n\}`,
-		`_ \[unsafe\.Sizeof\(mirrors\.Pool\[uint64, uint32\]\{\}\.Tail\) - 40\]struct\{\}`,
+		`_ \[unsafe\.Sizeof\(mirrors\.Pool\[uint64, uint32\]\{\}\.Tail\) - 32\]struct\{\}`,
 	} {
 		require.Regexp(t, pattern, string(source))
 	}
 	require.NotContains(t, string(source), "type PoolStorage")
 	requireMirror(t, options, poolMirror, []driftCase{
 		{"swapped type parameters", "Entries shm.VSlice[E]\n\tTail    shm.VSlice[F]", "Entries shm.VSlice[F]\n\tTail    shm.VSlice[E]", "cannot use &view.Entries"},
-		{"owned slice as a run", "Tail    shm.VSlice[F]", "Tail    shm.Slice[F]\n\t_       [3]uint64", "cannot use &view.Tail"},
+		{"owned slice as a run", "Tail    shm.VSlice[F]", "Tail    shm.Slice[F]\n\t_       [2]uint64", "cannot use &view.Tail"},
 	})
 }
 
@@ -888,7 +888,7 @@ func Test_Rust_RejectsDeepDescriptor(t *testing.T) {
 		source, err := os.ReadFile(options.Output)
 		require.NoError(t, err)
 		require.Regexp(t, `Classifier\s+mirrors\.Classifier\n`, string(source))
-		require.Regexp(t, `_ \[unsafe\.Sizeof\(mirrors\.Classifier\{\}\) - 40\]struct\{\}`, string(source))
+		require.Regexp(t, `_ \[unsafe\.Sizeof\(mirrors\.Classifier\{\}\) - 32\]struct\{\}`, string(source))
 	})
 	t.Run("plain variant", func(t *testing.T) {
 		options := rustExternOptions(t, buildSDKFixture(t, "--cfg", "plain_variant"), map[string]string{"yanet_sys::slab::SlabStorage": "Storage"})
@@ -906,7 +906,7 @@ func Test_Rust_RejectsDeepDescriptor(t *testing.T) {
 func Test_GenericInstances_Compare(t *testing.T) {
 	instance := func(change func(*externalType)) *externalType {
 		view := &externalType{
-			Size:      48,
+			Size:      40,
 			Alignment: 8,
 			Identity:  "slab::Storage<u64>",
 			Name:      "Storage",
@@ -915,7 +915,7 @@ func Test_GenericInstances_Compare(t *testing.T) {
 			Arguments: []storageType{&integerType{Size: 8, Alignment: 8}},
 			Members: []externalMember{
 				{Name: "header", Size: 8},
-				{Name: "slots", Offset: 8, Size: 40, Container: "VSlice"},
+				{Name: "slots", Offset: 8, Size: 32, Container: "VSlice"},
 			},
 		}
 		if change != nil {
@@ -943,7 +943,7 @@ func Test_GenericInstances_Compare(t *testing.T) {
 		name   string
 		change func(*externalType)
 	}{
-		{"size", func(view *externalType) { view.Size = 56 }},
+		{"size", func(view *externalType) { view.Size = 48 }},
 		{"members", func(view *externalType) { view.Members[0].Size = 4 }},
 	} {
 		t.Run("disagreeing "+tc.name, func(t *testing.T) {

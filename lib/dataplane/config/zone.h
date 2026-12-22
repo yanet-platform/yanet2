@@ -250,6 +250,15 @@ struct dp_config {
 	uint64_t committed_gen_seq;
 	struct cp_config_gen *committed_gen;
 
+	// Selects the synchronous generation hand-off used by in-process
+	// harnesses; production leaves it clear.
+	//
+	// Set once before the instance is marked ready, when no worker
+	// threads exist and rounds run on caller threads: the generation
+	// waiter then delivers contexts to the workers itself,
+	// synchronously, under the round lock below.
+	bool external_worker_rounds;
+
 	// Storage of the harness round lock.
 	//
 	// pthread_mutex_t sizing differs between architectures, so the
@@ -276,15 +285,6 @@ struct dp_config {
 	// The assigner has released every older context before this advances.
 	uint64_t completed_gen;
 	struct dp_vmap_zone *abs_vmap_zone;
-
-	// Selects the synchronous generation hand-off used by in-process
-	// harnesses. Production leaves it clear.
-	//
-	// Set once before the instance is marked ready, when no worker
-	// threads exist and rounds run on caller threads: the generation
-	// waiter then delivers contexts to the workers itself,
-	// synchronously, under the harness round lock.
-	bool external_worker_rounds;
 };
 
 _Static_assert(

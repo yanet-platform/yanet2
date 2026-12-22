@@ -13,7 +13,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
 	"github.com/yanet-platform/yanet2/controlplane/native/sdk/sdkfixture"
-	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 )
 
 // replicaCells is the cells of a replica configuration: 22800 bytes, which
@@ -68,11 +67,6 @@ func workerCells(t *testing.T, bed *bed, config *sdkfixture.ReplicaHandle, worke
 	return append([]sdkfixture.Cell(nil), view.Slice()...)
 }
 
-// firstExtentBytes returns the bytes of a run's first extent.
-func firstExtentBytes(run *shm.VSlice[sdkfixture.Cell]) uint64 {
-	return unsafe.Slice(run.Extents.Get(), run.ExtentCount)[0].Bytes
-}
-
 // Test_Replica_WorkerCells_HoldEachWorkersWritesAlone verifies that a
 // worker's writes to the cells around the boundary of the two extents of
 // its run, the cell across it included, land in its own run alone, and
@@ -87,8 +81,9 @@ func Test_Replica_WorkerCells_HoldEachWorkersWritesAlone(t *testing.T) {
 	before := owner.FreeSize()
 	config := bed.serveReplica(owner, table)
 	run := &config.Body().Cells.Slot(0).Cells
-	require.EqualValues(t, 2, run.ExtentCount)
-	across := int(firstExtentBytes(run) / uint64(unsafe.Sizeof(sdkfixture.Cell{})))
+	extents := run.ExtentTable()
+	require.Len(t, extents, 2)
+	across := int(uintptr(extents[0].Bytes) / unsafe.Sizeof(sdkfixture.Cell{}))
 	written := [replicaWorkers][]int{{across - 1, across, across + 1}, {0, across, replicaCells - 1}}
 
 	for worker, cells := range written {
@@ -100,7 +95,7 @@ func Test_Replica_WorkerCells_HoldEachWorkersWritesAlone(t *testing.T) {
 	}
 
 	for worker, cells := range written {
-		require.EqualValues(t, 2, config.Body().Cells.Slot(uint64(worker)).Cells.ExtentCount)
+		require.Len(t, config.Body().Cells.Slot(uint64(worker)).Cells.ExtentTable(), 2)
 		want := make([]sdkfixture.Cell, replicaCells)
 		for _, cell := range cells {
 			want[cell] = table[cell]
@@ -121,7 +116,7 @@ func Test_Replica_Table_EveryWorkerReadsEveryCell(t *testing.T) {
 	table := replicaTable(replicaCells)
 	bed := newReplicaBed(t)
 	config := bed.serveReplica(bed.agent, table)
-	require.EqualValues(t, 2, config.Body().Table.ExtentCount)
+	require.Len(t, config.Body().Table.ExtentTable(), 2)
 	frames := make([][]byte, 0, replicaCells)
 	for cell := range replicaCells {
 		frames = append(frames, cellFrame(cell))

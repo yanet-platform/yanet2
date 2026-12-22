@@ -64,7 +64,6 @@ func newTreeMemory(pageSize uint64) *treeMemory {
 	shmalloc.PutArena(&memory.Allocator, unsafe.Pointer(&backing[arena]), uintptr(len(backing))-arena)
 	shmalloc.ContextInit(&memory.Entity.MemoryContext, "owner", &memory.Allocator)
 	memory.Entity.Vmaps.PageSize = pageSize
-	memory.Entity.MemoryContext.Vmaps.Set(&memory.Entity.Vmaps)
 	return memory
 }
 
@@ -336,12 +335,14 @@ func Test_Build_RefusesTreePastOneBlockOnGigabytePages(t *testing.T) {
 func Test_Free_ReturnsEveryByte(t *testing.T) {
 	memory := newTreeMemory(0)
 	free := shmalloc.FreeSize(&memory.Allocator)
+	live := memory.Entity.MemoryContext.BallocSize - memory.Entity.MemoryContext.BfreeSize
 	builder := newBuilder(t, []keyRange{prefixRange("10.1.0.0/16", 1), prefixRange("2.3.4.0/24", 2)})
 	require.NoError(t, builder.Build(&memory.Tree, &memory.Entity, "tree"))
 
 	lpm.Free(&memory.Tree)
 
 	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
+	require.Equal(t, live, memory.Entity.MemoryContext.BallocSize-memory.Entity.MemoryContext.BfreeSize, "the live bytes of the entity's context")
 	requireZeroed(t, &memory.Tree)
 	require.True(t, memory.Entity.MemoryContext.FirstChild.IsNil(), "the tree's memory context is unlinked")
 }

@@ -297,19 +297,19 @@ func TestWorkerRelease(t *testing.T) {
 	allocator, ctx := &m.Allocator, &m.Object.Header.Entity.MemoryContext
 	shmalloc.Init(allocator)
 	shmalloc.ContextInit(ctx, "fleet", allocator)
-	// The list names no page size, so every run takes one block.
-	ctx.Vmaps.Set(&m.Object.Header.Entity.Vmaps)
 	shmalloc.PutArena(allocator, unsafe.Pointer(&m.Arena[0]), uintptr(len(m.Arena)))
 	start := shmalloc.FreeSize(allocator)
 	body := &m.Object.Body
+	// The entity names no page size, so every run takes one block.
+	build := sdk.ForEntity(&m.Object.Header.Entity)
 	err := sdk.BuildPerWorker(ctx, &body.Flows, 2, func(worker uint64, record *layout.Flow) error {
-		if err := sdk.BuildZeroedVSlice(ctx, &record.Order, 8); err != nil {
+		if err := build.BuildZeroedVSlice(&record.Order, 8); err != nil {
 			return err
 		}
-		if err := sdk.BuildZeroedVSlice(ctx, &record.Keys, 5); err != nil {
+		if err := build.BuildZeroedVSlice(&record.Keys, 5); err != nil {
 			return err
 		}
-		return sdk.BuildZeroedVSlice(ctx, &record.Peers.Slots, 8)
+		return build.BuildZeroedVSlice(&record.Peers.Slots, 8)
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -318,7 +318,7 @@ func TestWorkerRelease(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = sdk.BuildPerWorker(ctx, &body.Slabs, 2, func(worker uint64, record *slab.Storage[uint32]) error {
-		return sdk.BuildZeroedVSlice(ctx, &record.Slots, 8)
+		return build.BuildZeroedVSlice(&record.Slots, 8)
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -394,8 +394,8 @@ func Test_Release_WorkerRecords(t *testing.T) {
 	}
 	record := &recordType{Identity: "Record", Name: "Record", Fields: []storageField{
 		{Name: "order", Type: run},
-		{Name: "count", Offset: 40, Type: element},
-		{Name: "rows", Offset: 48, Type: &arrayType{Count: 2, Element: view}},
+		{Name: "count", Offset: 32, Type: element},
+		{Name: "rows", Offset: 40, Type: &arrayType{Count: 2, Element: view}},
 	}}
 	for _, tc := range []struct {
 		name string

@@ -10,6 +10,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
@@ -45,7 +46,6 @@ func layOut(block []byte) *testMemory {
 	shmalloc.Init(&memory.Allocator)
 	shmalloc.PutArena(&memory.Allocator, unsafe.Pointer(&block[arena]), uintptr(len(block))-arena)
 	shmalloc.ContextInit(&memory.Entity.MemoryContext, "root", &memory.Allocator)
-	memory.Entity.MemoryContext.Vmaps.Set(&memory.Entity.Vmaps)
 	return memory
 }
 
@@ -69,4 +69,9 @@ func alloc[T any](memory *testMemory) *T {
 	block := shmalloc.ContextAlloc(&memory.Entity.MemoryContext, size)
 	clear(unsafe.Slice((*byte)(block), size))
 	return (*T)(block)
+}
+
+// extentCount returns how many extents the slice of a table's cells spans.
+func extentCount(cells *layout.ShmVmapDesc) int {
+	return len((*shm.VSlice[uint32])(unsafe.Pointer(cells)).ExtentTable())
 }

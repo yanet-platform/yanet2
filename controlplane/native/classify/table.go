@@ -69,18 +69,17 @@ func cellSlice(desc *layout.ShmVmapDesc) *shm.VSlice[uint32] {
 //
 // A failure frees what the call allocated.
 func initValueTable(table *layout.ValueTable, entity *layout.CpEntity, name string, vDim, hDim uint32) ([][]uint32, error) {
-	parent := &entity.MemoryContext
-	context := shmalloc.AllocNode[layout.MemoryContext](parent, 0)
+	context := shmalloc.AllocNode[layout.MemoryContext](&entity.MemoryContext, 0)
 	if context == nil {
 		return nil, fmt.Errorf("value table %q of %d by %d: memory context: %w", name, vDim, hDim, shmalloc.ErrNoMemory)
 	}
-	shmalloc.ContextInitFrom(context, parent, name)
+	build := sdk.ForEntity(entity).InitChild(context, name)
 	table.MemoryContext.Set(context)
 	table.VDim = vDim
 	table.HDim = hDim
 
 	slice := cellSlice(&table.Values)
-	if err := sdk.BuildZeroedVSlice(context, slice, uint64(vDim)*uint64(hDim)); err != nil {
+	if err := build.BuildZeroedVSlice(slice, uint64(vDim)*uint64(hDim)); err != nil {
 		freeValueTable(table)
 		return nil, fmt.Errorf("value table %q of %d by %d: %w", name, vDim, hDim, err)
 	}

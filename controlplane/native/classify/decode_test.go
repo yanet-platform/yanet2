@@ -185,7 +185,7 @@ func Test_DecodeJoint_RefusesTheJointOfAnotherStage(t *testing.T) {
 	holder := alloc[decodedPair](memory)
 	_, err = lines.Stage().Join(lines.Stage(), &holder.InPlace, &memory.Entity, "joint")
 	require.NoError(t, err)
-	require.Greater(t, holder.InPlace.Values.ExtentCount, uint64(1), "the joint splits")
+	require.Greater(t, extentCount(&holder.InPlace.Values), 1, "the joint splits")
 	classes := classifytest.Table(&holder.InPlace)
 	largest := slices.Max(slices.Concat(classes...))
 	require.Greater(t, largest, devices.Stage().MaxValue(), "the joint holds classes beyond the stage")

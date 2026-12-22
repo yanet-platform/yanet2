@@ -60,10 +60,10 @@ The last context runs the item release hook before unmapping the reservation.
 If the commit hook refuses, the dataplane unmaps the new reservation directly.
 An item with no execution contexts holds no mapping.
 
-An item keeps the list of its multi-extent slices. The item's memory
-context and those under it point at that list, so a slice built from any of
-them joins it. A slice's back link takes it off the list without naming the
-item.
+An item keeps the list of its multi-extent slices. The control plane builds
+a slice from a build context, a Go value that pairs a memory context of the
+item with that list. A slice's back link takes it off the list, so freeing it
+names only the memory context.
 
 This changes the plugin ABI from 75 to 76 and the shared-memory ready
 layout from `0x001b` to `0x001c`. Rebuild plugins and both planes, stop
