@@ -7,13 +7,13 @@ import (
 	"slices"
 )
 
-// refiner splits a domain into regions, numbering them as remap_table
-// does: a region's final value names the set of generations that touched
-// it, and values are numbered in the order they were created.
+// refiner splits a domain into regions. A region's final value names the
+// set of generations that touched it, and values are numbered in the order
+// they were created.
 //
-// Unlike remap_table, a value no region holds any more gives its slot to
-// the next fresh value, so a refiner holds at most one slot per region
-// plus one; each value keeps the creation stamp its number depends on.
+// A value no region holds any more gives its slot to the next fresh value,
+// so a refiner holds at most one slot per region plus one. Each value keeps
+// the creation stamp its number depends on.
 type refiner struct {
 	gen     uint32
 	created uint64
