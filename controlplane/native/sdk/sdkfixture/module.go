@@ -5,12 +5,8 @@ package sdkfixture
 import (
 	"errors"
 	"fmt"
-	"unsafe"
 
-	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
-	"github.com/yanet-platform/yanet2/controlplane/native/shm"
-	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
 // ErrInvalidArgument marks a request no memory state satisfies: a part
@@ -27,17 +23,4 @@ func workerFieldError(field string, err error) error {
 		return fmt.Errorf("worker %s: %w: %w", field, ErrInvalidArgument, err)
 	}
 	return fmt.Errorf("worker %s: %w", field, err)
-}
-
-// newSlice allocates count elements for a slice field, which owns them
-// from then on, and returns them to be written; no elements take no
-// block.
-func newSlice[T any](context *layout.MemoryContext, slice *shm.Slice[T], count uint64) ([]T, error) {
-	elements, ok := shmalloc.AllocArray[T](context, count)
-	if !ok {
-		return nil, shmalloc.ErrNoMemory
-	}
-	slice.Ptr.Set(unsafe.SliceData(elements))
-	slice.Len = count
-	return elements, nil
 }

@@ -168,12 +168,11 @@ func checkAssignRule(rule AssignRule) error {
 // buildAssign builds the body: the classifiers, then the actions.
 func buildAssign(config *AssignModule, rules []AssignRule) error {
 	entity := &config.Header.Entity
-	context := &entity.MemoryContext
 	body := &config.Body
 	if err := buildClassifiers(entity, body, rules); err != nil {
 		return err
 	}
-	actions, err := newSlice(context, &body.Actions, uint64(len(rules)))
+	actions, err := sdk.ForEntity(entity).BuildZeroedSlice(&body.Actions, uint64(len(rules)))
 	if err != nil {
 		return fmt.Errorf("actions: %w", err)
 	}

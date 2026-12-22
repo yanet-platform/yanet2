@@ -55,8 +55,8 @@ const (
 	_ = uint32(maxExtents)
 )
 
-// BuildContext is what virtual slices are built from: the memory context they
-// allocate from and the slice list of the configuration item they belong to.
+// BuildContext is what slices are built from: the memory context they allocate
+// from and the virtual slice list of the configuration item they belong to.
 //
 // It lives in Go memory only and is passed by value. It comes from an item, so
 // one item's memory never pairs with another's list. The zero value belongs to
@@ -81,6 +81,11 @@ func ForEntity(entity *layout.CpEntity) BuildContext {
 func (m BuildContext) InitChild(context *layout.MemoryContext, name string) BuildContext {
 	shmalloc.ContextInitFrom(context, m.memory, name)
 	return BuildContext{memory: context, vmaps: m.vmaps}
+}
+
+// errZeroBuildContext refuses a build from the zero build context.
+func errZeroBuildContext() error {
+	return fmt.Errorf("%w: a zero build context belongs to no configuration item", ErrInvalidArgument)
 }
 
 // BuildZeroedVSlice initializes a fresh descriptor in its final shared-memory
@@ -111,7 +116,7 @@ func (m BuildContext) BuildZeroedVSlice[T any](field *shm.VSlice[T], elemLen uin
 	}
 	*field = shm.VSlice[T]{}
 	if m.memory == nil {
-		return fmt.Errorf("%w: a zero build context belongs to no configuration item", ErrInvalidArgument)
+		return errZeroBuildContext()
 	}
 	if elemLen == 0 {
 		return nil

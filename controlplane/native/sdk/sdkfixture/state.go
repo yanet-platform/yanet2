@@ -52,7 +52,7 @@ func buildState(object *StateObject, workers, seed, count uint64) error {
 	context := &object.Header.Entity.MemoryContext
 	body := &object.Body
 	body.Seed = seed
-	slots, err := newSlice(context, &body.Slots, count)
+	slots, err := sdk.ForEntity(&object.Header.Entity).BuildZeroedSlice(&body.Slots, count)
 	if err != nil {
 		return fmt.Errorf("slots: %w", err)
 	}

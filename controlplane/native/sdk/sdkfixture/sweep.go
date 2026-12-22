@@ -52,7 +52,7 @@ func buildSweep(config *SweepModule, states []string) error {
 	if err != nil {
 		return fmt.Errorf("states: %w", err)
 	}
-	links, err := newSlice(&module.Entity.MemoryContext, &body.States, uint64(len(states)))
+	links, err := sdk.ForEntity(&module.Entity).BuildZeroedSlice(&body.States, uint64(len(states)))
 	if err != nil {
 		return fmt.Errorf("states: %w", err)
 	}

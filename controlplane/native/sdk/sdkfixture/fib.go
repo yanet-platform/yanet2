@@ -72,7 +72,7 @@ func NewFibConfig(owner *agent.Agent, name string, fib Fib) (*FibHandle, error) 
 // lists, the route index, then the prefix trees.
 func buildFib(config *FibModule, fib Fib) error {
 	module := &config.Header
-	context := &module.Entity.MemoryContext
+	build := sdk.ForEntity(&module.Entity)
 	body := &config.Body
 	devices := make([]uint64, 0, len(fib.Devices))
 	for _, name := range fib.Devices {
@@ -82,7 +82,7 @@ func buildFib(config *FibModule, fib Fib) error {
 		}
 		devices = append(devices, index)
 	}
-	routes, err := newSlice(context, &body.Routes, uint64(len(fib.Routes)))
+	routes, err := build.BuildZeroedSlice(&body.Routes, uint64(len(fib.Routes)))
 	if err != nil {
 		return fmt.Errorf("routes: %w", err)
 	}
@@ -98,12 +98,12 @@ func buildFib(config *FibModule, fib Fib) error {
 			Counter: CounterU64{Id: id},
 		}
 	}
-	lists, err := newSlice(context, &body.RouteLists, uint64(len(fib.Lists)))
+	lists, err := build.BuildZeroedSlice(&body.RouteLists, uint64(len(fib.Lists)))
 	if err != nil {
 		return fmt.Errorf("route lists: %w", err)
 	}
 	copy(lists, fib.Lists)
-	indexes, err := newSlice(context, &body.RouteIndexes, uint64(len(fib.Indexes)))
+	indexes, err := build.BuildZeroedSlice(&body.RouteIndexes, uint64(len(fib.Indexes)))
 	if err != nil {
 		return fmt.Errorf("route indexes: %w", err)
 	}

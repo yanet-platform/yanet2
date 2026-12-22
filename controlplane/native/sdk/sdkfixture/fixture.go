@@ -48,11 +48,10 @@ func NewFixtureConfig(owner *agent.Agent, name string, fixture Fixture) (*Fixtur
 // buildFixture builds the body in its order: the weights, the counter,
 // the device, then the prefix tree.
 func buildFixture(config *FixtureModule, fixture Fixture) error {
-	context := &config.Header.Entity.MemoryContext
 	body := &config.Body
 	body.Mode = fixture.Mode
 	body.Arg = fixture.Arg
-	weights, err := newSlice(context, &body.Weights, fixtureWeights)
+	weights, err := sdk.ForEntity(&config.Header.Entity).BuildZeroedSlice(&body.Weights, fixtureWeights)
 	if err != nil {
 		return fmt.Errorf("weights: %w", err)
 	}
