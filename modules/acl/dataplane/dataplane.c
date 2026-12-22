@@ -175,7 +175,10 @@ acl_handle_packets(
 		// way.
 		if (ip4.count != 0) {
 			acl_classify_core4(
-				&acl_config->classifier_core4, prepared, links, &ip4
+				&acl_config->classifier_core4,
+				prepared,
+				links,
+				&ip4
 			);
 			acl_classify_plain(
 				&acl_config->classifier_plain4,
@@ -211,7 +214,10 @@ acl_handle_packets(
 
 		if (ip6.count != 0) {
 			acl_classify_core6(
-				&acl_config->classifier_core6, prepared, links, &ip6
+				&acl_config->classifier_core6,
+				prepared,
+				links,
+				&ip6
 			);
 			acl_classify_plain(
 				&acl_config->classifier_plain6,
