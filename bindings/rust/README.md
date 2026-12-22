@@ -198,6 +198,23 @@ or zero elements the field holds no storage. Keep the field and table fixed
 until `sdk.FreeRegions(ctx, &body.Regions)` on rollback or after the last
 reader releases the owner.
 
+A body's `ShmBox<[T]>` is a `shm.Slice[T]`, one block that holds at most
+64 MiB. Build it from the owner's build context and write the zeroed elements
+it returns:
+
+```go
+weights, err := sdk.ForEntity(&config.Header.Entity).BuildZeroedSlice(&body.Weights, count)
+if err != nil {
+	return err
+}
+```
+
+An element may hold relative pointers, set in place, and own storage. Free
+what the elements own first, then the slice with
+`sdk.FreeSlice(ctx, &body.Weights)`. `shmgen -release` refuses elements that
+own storage, so write that release by hand. A count past one block is refused
+as `cpconfig.ErrInvalidInput`.
+
 A record's `VSlice<T>` is the dataplane's `struct shm_vmap_desc`: an extent
 table of its own, whose first entry counts the extents, the number of values,
 its links on the owner's list and the address of the values in the dataplane.
@@ -260,7 +277,8 @@ what the builders refuse, and an overflow. `shmalloc.Charge` gives the
 block one request takes, and `sdk.LineBytes[T](count)` the whole 128-byte
 lines that `count` values take in a slot or a block.
 
-Use a plain, nonzero-sized element for which zero bytes are valid empty state.
+Use a nonzero-sized element for which zero bytes are valid empty state, and a
+plain one everywhere but in a `ShmBox<[T]>`.
 The allocator must support its Rust alignment. Host tests of a component
 borrow plain slices of the host.
 

@@ -12,7 +12,6 @@ import (
 
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
-	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
@@ -73,7 +72,8 @@ func checkHosts(hosts []Host) error {
 func buildHosts(config *HostsModule, hosts []Host) error {
 	module := &config.Header
 	body := &config.Body
-	counters, err := newSlice(&module.Entity.MemoryContext, &body.Counters, uint64(len(hosts)))
+	build := sdk.ForEntity(&module.Entity)
+	counters, err := build.BuildZeroedSlice(&body.Counters, uint64(len(hosts)))
 	if err != nil {
 		return fmt.Errorf("counters: %w", err)
 	}
@@ -83,7 +83,7 @@ func buildHosts(config *HostsModule, hosts []Host) error {
 			return fmt.Errorf("counter of host %d: %w", idx, err)
 		}
 	}
-	if err := buildHashIndex(&body.Hosts, &module.Entity.MemoryContext, hosts); err != nil {
+	if err := buildHashIndex(&body.Hosts, build, hosts); err != nil {
 		return fmt.Errorf("index: %w", err)
 	}
 	return nil
@@ -95,17 +95,17 @@ func buildHosts(config *HostsModule, hosts []Host) error {
 //
 // No hosts leave the index zeroed, holding no memory context. A failure
 // leaves the index zeroed and its context closed.
-func buildHashIndex(index *HashIndexIpv4Addr, parent *layout.MemoryContext, hosts []Host) error {
+func buildHashIndex(index *HashIndexIpv4Addr, parent sdk.BuildContext, hosts []Host) error {
 	*index = HashIndexIpv4Addr{}
 	if len(hosts) == 0 {
 		return nil
 	}
-	shmalloc.ContextInitFrom(&index.MemoryContext, parent, "hash_index")
-	slots, ok := shmalloc.AllocArray[HashIndexSlotIpv4Addr](&index.MemoryContext, slotsFor(len(hosts)))
-	if !ok {
+	build := parent.InitChild(&index.MemoryContext, "hash_index")
+	slots, err := build.BuildZeroedSlice(&index.Slots, slotsFor(len(hosts)))
+	if err != nil {
 		shmalloc.ContextFini(&index.MemoryContext)
 		*index = HashIndexIpv4Addr{}
-		return shmalloc.ErrNoMemory
+		return err
 	}
 	for idx := range slots {
 		slots[idx] = HashIndexSlotIpv4Addr{Position: freeSlot}
@@ -113,8 +113,6 @@ func buildHashIndex(index *HashIndexIpv4Addr, parent *layout.MemoryContext, host
 	for position, host := range hosts {
 		place(slots, host.Addr.As4(), uint32(position))
 	}
-	index.Slots.Ptr.Set(&slots[0])
-	index.Slots.Len = uint64(len(slots))
 	return nil
 }
 

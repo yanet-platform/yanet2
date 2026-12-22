@@ -15,8 +15,7 @@ type Box[T any] struct {
 	Ptr Ptr[T]
 }
 
-// Slice is Len values of T in one block, the SDK's ShmBox<[T]> and the
-// Slice<T> descriptor that a component's record keeps for a borrowed slice.
+// Slice is Len values of T in one block, the SDK's ShmBox<[T]>.
 type Slice[T any] struct {
 	Ptr Ptr[T]
 	Len uint64
