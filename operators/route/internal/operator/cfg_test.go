@@ -240,3 +240,22 @@ func Test_Config_LoadMPLSPushTimeout(t *testing.T) {
 		})
 	}
 }
+
+// Test_Config_ConnectedHosts verifies that publishing hosts requires opt-in.
+func Test_Config_ConnectedHosts(t *testing.T) {
+	const base = "gateways:\n  - name: numa0\n    endpoint: \"[::1]:8080\"\n"
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	for _, tc := range []struct {
+		key  string
+		want bool
+	}{
+		{"", false},
+		{"connected_hosts: true", true},
+		{"connected_hosts: false", false},
+	} {
+		require.NoError(t, os.WriteFile(path, []byte(base+tc.key), 0o600))
+		config, err := xcfg.LoadConfig[operator.Config](path)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, config.ConnectedHosts, "config with %q", tc.key)
+	}
+}

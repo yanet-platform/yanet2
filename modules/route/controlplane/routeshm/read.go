@@ -47,8 +47,8 @@ func ReadPublished(instance *zone.Instance, name string) (Published, error) {
 	}, nil
 }
 
-// Entries reads the published table of the name from one pinned
-// generation.
+// ReadFIB reads the ordinary ranges and direct hosts in one walk of
+// a pinned generation.
 //
 // The ranges come IPv4 first, each a maximal run of keys mapped to one
 // route list, with the list's nexthops: their MAC addresses, the name of
@@ -58,48 +58,57 @@ func ReadPublished(instance *zone.Instance, name string) (Published, error) {
 // counter registry or of none reads an empty name. The error wraps
 // cpconfig.ErrNotFound when the generation holds no route module of the
 // name or no table object for it.
-func Entries(instance *zone.Instance, name string) ([]FIBEntry, error) {
+func ReadFIB(instance *zone.Instance, name string) (FIB, error) {
 	generation, err := instance.Pin()
 	if err != nil {
-		return nil, err
+		return FIB{}, err
 	}
 	defer generation.Release()
 
 	module := generation.LookupModule(moduleType, name)
 	if module == nil {
-		return nil, fmt.Errorf("route config %q: %w", name, cpconfig.ErrNotFound)
+		return FIB{}, fmt.Errorf("route config %q: %w", name, cpconfig.ErrNotFound)
 	}
 	object := generation.LookupObject(objectType, name)
 	if object == nil {
-		return nil, fmt.Errorf("route config %q has no table: %w", name, cpconfig.ErrNotFound)
+		return FIB{}, fmt.Errorf("route config %q has no table: %w", name, cpconfig.ErrNotFound)
 	}
 
 	devices := deviceTable(module)
-	table := newTableReader(fibObjectOf(object))
-	var entries []FIBEntry
-	table.Ranges(func(family uint8, from, to []byte, list uint32) {
+	fibObject := fibObjectOf(object)
+	table := newTableReader(fibObject)
+	var result FIB
+	if fibObject.HostCount != 0 {
+		result.Hosts = make([]FIBHost, fibObject.HostCount)
+	}
+	readHop := func(route *layout.Route) FIBNexthop {
+		nexthop := FIBNexthop{DstMAC: make(net.HardwareAddr, 6), SrcMAC: make(net.HardwareAddr, 6)}
+		if route != nil {
+			copy(nexthop.DstMAC, route.DstAddr.Addr[:])
+			copy(nexthop.SrcMAC, route.SrcAddr.Addr[:])
+			if route.DeviceId < uint64(len(devices)) {
+				nexthop.Device = devices[route.DeviceId]
+			}
+			nexthop.Counter = table.CounterName(route.CounterId)
+		}
+		return nexthop
+	}
+	table.Ranges(func(idx uint32, key []byte, route uint32) {
+		result.Hosts[idx] = FIBHost{Address: keyAddr(key), Nexthop: readHop(table.Route(uint64(route)))}
+	}, func(family uint8, from, to []byte, list uint32) {
 		routes := table.Members(list)
 		nexthops := make([]FIBNexthop, len(routes))
 		for idx, route := range routes {
-			nexthop := FIBNexthop{DstMAC: make(net.HardwareAddr, 6), SrcMAC: make(net.HardwareAddr, 6)}
-			if route != nil {
-				copy(nexthop.DstMAC, route.DstAddr.Addr[:])
-				copy(nexthop.SrcMAC, route.SrcAddr.Addr[:])
-				if route.DeviceId < uint64(len(devices)) {
-					nexthop.Device = devices[route.DeviceId]
-				}
-				nexthop.Counter = table.CounterName(route.CounterId)
-			}
-			nexthops[idx] = nexthop
+			nexthops[idx] = readHop(route)
 		}
-		entries = append(entries, FIBEntry{
+		result.Entries = append(result.Entries, FIBEntry{
 			AddressFamily: family,
 			PrefixFrom:    keyAddr(from),
 			PrefixTo:      keyAddr(to),
 			Nexthops:      nexthops,
 		})
 	})
-	return entries, nil
+	return result, nil
 }
 
 // keyAddr returns the address of a 4- or 16-byte tree key.
@@ -110,16 +119,17 @@ func keyAddr(key []byte) netip.Addr {
 	return netip.AddrFrom16([16]byte(key))
 }
 
-// TableFacts is what a route table holds, measured by the walk its
-// published entries are read by.
+// TableFacts describes a built table or a snapshot of its visible entries.
 type TableFacts struct {
+	HostsV4  uint64
+	HostsV6  uint64
 	RangesV4 uint64
 	RangesV6 uint64
-	// Routes is the count of distinct hardware routes the table holds,
-	// those no range reaches any more included.
+	// Routes includes shadowed hardware routes at build time. A snapshot
+	// can count only those still reachable through ranges or hosts.
 	Routes uint64
-	// CounterNames are the sorted per-nexthop counter names the ranges
-	// reach.
+	// CounterNames lists the sorted names of counters reachable through
+	// ranges or directly connected hosts.
 	CounterNames []string
 }
 
@@ -130,7 +140,21 @@ func Facts(object *layout.CpObject) TableFacts {
 	facts := TableFacts{Routes: fibObject.Fib.RouteCount}
 	names := map[string]struct{}{}
 	seen := map[uint32]struct{}{}
-	table.Ranges(func(family uint8, _, _ []byte, list uint32) {
+	recordCounter := func(route *layout.Route) {
+		if route != nil {
+			if name := table.CounterName(route.CounterId); name != "" {
+				names[name] = struct{}{}
+			}
+		}
+	}
+	table.Ranges(func(_ uint32, key []byte, route uint32) {
+		recordCounter(table.Route(uint64(route)))
+		if len(key) == 4 {
+			facts.HostsV4++
+		} else {
+			facts.HostsV6++
+		}
+	}, func(family uint8, _, _ []byte, list uint32) {
 		if family == AddressFamilyIPv4 {
 			facts.RangesV4++
 		} else {
@@ -141,12 +165,7 @@ func Facts(object *layout.CpObject) TableFacts {
 		}
 		seen[list] = struct{}{}
 		for _, route := range table.Members(list) {
-			if route == nil {
-				continue
-			}
-			if name := table.CounterName(route.CounterId); name != "" {
-				names[name] = struct{}{}
-			}
+			recordCounter(route)
 		}
 	})
 	facts.CounterNames = slices.Sorted(maps.Keys(names))
@@ -156,6 +175,7 @@ func Facts(object *layout.CpObject) TableFacts {
 // tableReader reads a route table object in place.
 type tableReader struct {
 	fib      *layout.RouteFib
+	hosts    []layout.RouteHost
 	routes   []layout.Route
 	lists    []layout.RouteList
 	indexes  []uint64
@@ -169,6 +189,7 @@ func newTableReader(object *layout.RouteFibObject) *tableReader {
 	registry := &object.CpObject.LinkCounterRegistry
 	return &tableReader{
 		fib:      fib,
+		hosts:    sliceOf(object.Hosts.Get(), object.HostCount),
 		routes:   sliceOf(fib.Routes.Get(), fib.RouteCount),
 		lists:    sliceOf(fib.RouteLists.Get(), fib.RouteListCount),
 		indexes:  sliceOf(fib.RouteIndexes.Get(), fib.RouteIndexCount),
@@ -176,15 +197,34 @@ func newTableReader(object *layout.RouteFibObject) *tableReader {
 	}
 }
 
-// Ranges calls visit with every range of the IPv4 tree, then of the IPv6
-// one, with its address family and route list.
-func (m *tableReader) Ranges(visit func(family uint8, from, to []byte, list uint32)) {
-	lpm.Ranges(&m.fib.LpmV4, 4, func(from, to []byte, list uint32) {
-		visit(AddressFamilyIPv4, from, to, list)
-	})
-	lpm.Ranges(&m.fib.LpmV6, 16, func(from, to []byte, list uint32) {
-		visit(AddressFamilyIPv6, from, to, list)
-	})
+// Ranges visits direct hosts separately from the remaining ordinary
+// ranges. Each host ID maps exactly one address.
+func (m *tableReader) Ranges(
+	visitHost func(idx uint32, key []byte, route uint32),
+	visit func(family uint8, from, to []byte, list uint32),
+) {
+	walk := func(tree *layout.Lpm, family uint8, keySize int) {
+		lpm.Ranges(tree, keySize, func(from, to []byte, value uint32) {
+			if uint64(value) >= uint64(len(m.lists)) {
+				idx := value - uint32(len(m.lists))
+				if uint64(idx) < uint64(len(m.hosts)) {
+					visitHost(idx, from, m.hosts[idx].Route)
+					return
+				}
+			}
+			visit(family, from, to, value)
+		})
+	}
+	walk(&m.fib.LpmV4, AddressFamilyIPv4, 4)
+	walk(&m.fib.LpmV6, AddressFamilyIPv6, 16)
+}
+
+// Route returns the hardware route or nil for an out-of-range index.
+func (m *tableReader) Route(idx uint64) *layout.Route {
+	if idx >= uint64(len(m.routes)) {
+		return nil
+	}
+	return &m.routes[idx]
 }
 
 // Members returns the routes of a route list: nil for a member that
@@ -201,9 +241,7 @@ func (m *tableReader) Members(list uint32) []*layout.Route {
 		if position >= uint64(len(m.indexes)) {
 			continue
 		}
-		if route := m.indexes[position]; route < uint64(len(m.routes)) {
-			members[idx] = &m.routes[route]
-		}
+		members[idx] = m.Route(m.indexes[position])
 	}
 	return members
 }

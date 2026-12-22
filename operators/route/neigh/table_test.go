@@ -566,6 +566,26 @@ func Test_NeighTable_OnChanged_FiresOnlyOnHardwareRouteChange(t *testing.T) {
 	}
 }
 
+// Test_NeighTable_DirectHostState verifies that losing and regaining a
+// usable state triggers a rebuild only when direct hosts are enabled.
+func Test_NeighTable_DirectHostState(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		fired := 0
+		table := NewNeighTable(WithTableOnChanged(func() { fired++ }), WithTableConnectedHosts(enabled))
+		mustCreateSource(t, table, "kernel", 100, true)
+		entry := makeEntry("10.0.0.1", [6]byte{1}, 0)
+		for _, state := range []NeighbourState{netlink.NUD_REACHABLE, netlink.NUD_STALE, netlink.NUD_FAILED, netlink.NUD_REACHABLE} {
+			entry.State = state
+			require.NoError(t, table.SwapSource("kernel", map[netip.Addr]NeighbourEntry{entry.NextHop: entry}))
+		}
+		if enabled {
+			require.Equal(t, 3, fired)
+		} else {
+			require.Equal(t, 1, fired)
+		}
+	}
+}
+
 // Test_NeighTable_OnChanged_RunsOutsideTheLock verifies that the change
 // hook may read the table it was fired from without deadlocking.
 func Test_NeighTable_OnChanged_RunsOutsideTheLock(t *testing.T) {

@@ -60,6 +60,12 @@ gateways:
 #     numa0: [kni0, eth0]
 gateway_devices: {}
 
+# Publish every neighbour fit for forwarding (reachable, stale, delay, probe
+# or permanent) on a gateway's devices as a directly connected host of each
+# FIB. Hosts take priority even over single-address routes. Enable only
+# on routers that should forward directly to neighbours.
+connected_hosts: false
+
 # MPLS tunnel sources. The operator keeps the VPN routes FeedRIB receives,
 # those with a route distinguisher, in one MPLS RIB per config name and
 # publishes each as the whole table of the route-mpls config of that name,

@@ -90,6 +90,29 @@ func (m *FIBEntry) Validate() error {
 	return nil
 }
 
+func (m *FIBHost) Validate() error {
+	if m.GetAddress() == nil {
+		return errors.New("address is required")
+	}
+	if size := len(m.GetAddress().GetAddr()); size != 4 && size != 16 {
+		return fmt.Errorf("address must be 4 or 16 bytes, got %d", size)
+	}
+	if m.GetNexthop() == nil {
+		return errors.New("nexthop is required")
+	}
+	if err := m.GetNexthop().Validate(); err != nil {
+		return fmt.Errorf("nexthop: %w", err)
+	}
+	// A host shares the route of an entry nexthop with the same hardware
+	// identity, or gets an uncounted one: it never has a counter of its
+	// own.
+	if m.GetNexthop().GetCounter() != "" {
+		return errors.New("nexthop.counter must be empty: hosts are not individually counted")
+	}
+
+	return nil
+}
+
 func (m *UpdateFIBRequest) Validate() error {
 	if err := commonpb.ValidateModuleName("module_name", m.GetModuleName()); err != nil {
 		return err
@@ -101,6 +124,15 @@ func (m *UpdateFIBRequest) Validate() error {
 		}
 		if err := entry.Validate(); err != nil {
 			return fmt.Errorf("entries[%d]: %w", idx, err)
+		}
+	}
+
+	for idx, host := range m.GetHosts() {
+		if host == nil {
+			return fmt.Errorf("hosts[%d] is required", idx)
+		}
+		if err := host.Validate(); err != nil {
+			return fmt.Errorf("hosts[%d]: %w", idx, err)
 		}
 	}
 

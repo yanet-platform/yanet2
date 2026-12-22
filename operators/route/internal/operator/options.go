@@ -215,9 +215,11 @@ type gatewayActuatorOptions struct {
 	Devices      []string
 	StaticRoutes []StaticRouteConfig
 	ExpectBird   bool
-	OnFIBBuilt   func(module string, stats FIBBuildStats)
-	DialOptions  []grpc.DialOption
-	Log          *zap.Logger
+	// ConnectedHosts publishes the neighbours as directly connected hosts.
+	ConnectedHosts bool
+	OnFIBBuilt     func(module string, stats FIBBuildStats)
+	DialOptions    []grpc.DialOption
+	Log            *zap.Logger
 }
 
 func newGatewayActuatorOptions() *gatewayActuatorOptions {
@@ -275,6 +277,18 @@ func WithGatewayActuatorStaticRoutes(routes []StaticRouteConfig) GatewayActuator
 func WithGatewayActuatorExpectBird(expect bool) GatewayActuatorOption {
 	return func(o *gatewayActuatorOptions) {
 		o.ExpectBird = expect
+	}
+}
+
+// WithGatewayActuatorConnectedHosts controls whether every FIB the
+// actuator publishes carries the neighbours on its devices as directly
+// connected hosts.
+//
+// Disabled by default. Each successful push with this option disabled
+// clears previously published hosts.
+func WithGatewayActuatorConnectedHosts(enabled bool) GatewayActuatorOption {
+	return func(o *gatewayActuatorOptions) {
+		o.ConnectedHosts = enabled
 	}
 }
 

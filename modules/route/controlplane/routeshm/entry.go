@@ -33,3 +33,15 @@ type FIBEntry struct {
 	PrefixTo      netip.Addr
 	Nexthops      []FIBNexthop
 }
+
+// FIBHost is a directly connected address read from a published table.
+type FIBHost struct {
+	Address netip.Addr
+	Nexthop FIBNexthop
+}
+
+// FIB holds the ordinary ranges and host overrides of one generation.
+type FIB struct {
+	Entries []FIBEntry
+	Hosts   []FIBHost
+}

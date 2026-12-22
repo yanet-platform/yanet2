@@ -192,6 +192,23 @@ func (m *Builder) insertPage(insert *insertRange, current *layout.LpmPage, hop i
 	return nil
 }
 
+// Lookup returns the value at key under root zero before Build, or
+// InvalidValue if the key is unmapped or has the wrong length.
+func (m *Builder) Lookup(key []byte) uint32 {
+	if len(key) == 0 || len(key) != m.keySize {
+		return InvalidValue
+	}
+	page := m.page(0)
+	for _, octet := range key {
+		slot := page.Values[octet]
+		if slot&valueFlag != 0 {
+			return slot >> 1
+		}
+		page = m.page(uint64(slot >> 1))
+	}
+	return InvalidValue
+}
+
 // Insert maps the big-endian keys from the start through the end, both
 // included, to the value, in the tree of root page 0.
 //

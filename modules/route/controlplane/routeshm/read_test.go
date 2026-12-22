@@ -50,7 +50,7 @@ func Test_ReadPublished_ReadsModuleAndTable(t *testing.T) {
 	dataplane := newRouteDataplane(t)
 	instance := dataplane.Instance()
 	dataplane.publish(t, "route0", []string{"port2", "port1"})
-	object, err := routeshm.NewFIB(dataplane.owner, "orphan", nil, slices.Values([]routeshm.Entry(nil)))
+	object, err := routeshm.NewFIB(dataplane.owner, "orphan", nil, slices.Values([]routeshm.Entry(nil)), nil)
 	require.NoError(t, err)
 	require.NoError(t, cpconfig.UpdateObjects(instance, []*layout.CpObject{object}, dataplane.deliver()))
 
@@ -64,37 +64,37 @@ func Test_ReadPublished_ReadsModuleAndTable(t *testing.T) {
 	}
 }
 
-// Test_Entries_RefusesUnknownConfig verifies that reading the table of a
+// Test_ReadFIB_RefusesUnknownConfig verifies that reading the table of a
 // config the generation does not hold reports it as not found.
-func Test_Entries_RefusesUnknownConfig(t *testing.T) {
+func Test_ReadFIB_RefusesUnknownConfig(t *testing.T) {
 	dataplane := newRouteDataplane(t)
 	dataplane.publish(t, "route0", nil)
 
-	_, err := routeshm.Entries(dataplane.Instance(), "missing")
+	_, err := routeshm.ReadFIB(dataplane.Instance(), "missing")
 
 	require.ErrorIs(t, err, cpconfig.ErrNotFound)
 }
 
-// Test_Entries_WalksBackTable verifies that a published table reads back
+// Test_ReadFIB_WalksBackTable verifies that a published table reads back
 // the ranges and nexthops it was built of, IPv4 first, with each
 // nexthop's device name and counter name.
 //
 // The facts of the table count the ranges of each family and its routes
 // and list the counter names its ranges reach.
-func Test_Entries_WalksBackTable(t *testing.T) {
+func Test_ReadFIB_WalksBackTable(t *testing.T) {
 	dataplane := newRouteDataplane(t)
 	_, object := dataplane.publish(t, "route0", []string{"port1", "port2"},
 		prefixEntry("10.0.0.0/24", hop(0x0a, "port1", "nexthop_a"), hop(0x0b, "port2", "")),
 		prefixEntry("fd00::/16", hop(0x0b, "port2", "")),
 	)
 
-	entries, err := routeshm.Entries(dataplane.Instance(), "route0")
+	snapshot, err := routeshm.ReadFIB(dataplane.Instance(), "route0")
 
 	require.NoError(t, err)
 	require.Equal(t, []routeshm.FIBEntry{
 		fibEntry(routeshm.AddressFamilyIPv4, "10.0.0.0", "10.0.0.255", fibHop(0x0a, "port1", "nexthop_a"), fibHop(0x0b, "port2", "")),
 		fibEntry(routeshm.AddressFamilyIPv6, "fd00::", "fd00:ffff:ffff:ffff:ffff:ffff:ffff:ffff", fibHop(0x0b, "port2", "")),
-	}, entries)
+	}, snapshot.Entries)
 	require.Equal(t, routeshm.TableFacts{
 		RangesV4:     1,
 		RangesV6:     1,
@@ -103,14 +103,14 @@ func Test_Entries_WalksBackTable(t *testing.T) {
 	}, routeshm.Facts(object))
 }
 
-// Test_Entries_WalksMaximalRanges verifies that the read merges the
+// Test_ReadFIB_WalksMaximalRanges verifies that the read merges the
 // keys of one route list into maximal ranges across nesting, overlap and
 // page boundaries, and splits them where a later entry overwrote them or
 // no entry mapped them.
 //
 // Neighbouring entries of one nexthop set share a list, so they read as
 // one range; a set of the same members in another order is the same set.
-func Test_Entries_WalksMaximalRanges(t *testing.T) {
+func Test_ReadFIB_WalksMaximalRanges(t *testing.T) {
 	a, b := hop(0x0a, "port1", ""), hop(0x0b, "port2", "")
 	dataplane := newRouteDataplane(t)
 	_, object := dataplane.publish(t, "route0", []string{"port1", "port2"},
@@ -123,7 +123,7 @@ func Test_Entries_WalksMaximalRanges(t *testing.T) {
 		prefixEntry("2001:db8::2/128", b),
 	)
 
-	entries, err := routeshm.Entries(dataplane.Instance(), "route0")
+	snapshot, err := routeshm.ReadFIB(dataplane.Instance(), "route0")
 
 	require.NoError(t, err)
 	both := []routeshm.FIBNexthop{fibHop(0x0a, "port1", ""), fibHop(0x0b, "port2", "")}
@@ -134,20 +134,20 @@ func Test_Entries_WalksMaximalRanges(t *testing.T) {
 		fibEntry(routeshm.AddressFamilyIPv4, "10.2.0.0", "10.255.255.255", both...),
 		fibEntry(routeshm.AddressFamilyIPv4, "11.0.0.0", "255.255.255.255", fibHop(0x0a, "port1", "")),
 		fibEntry(routeshm.AddressFamilyIPv6, "2001:db8::1", "2001:db8::2", fibHop(0x0b, "port2", "")),
-	}, entries)
+	}, snapshot.Entries)
 	facts := routeshm.Facts(object)
 	require.EqualValues(t, 5, facts.RangesV4)
 	require.EqualValues(t, 1, facts.RangesV6)
 }
 
-// Test_Entries_OutOfRangeReadsEmpty verifies that what a table names past
+// Test_ReadFIB_OutOfRangeReadsEmpty verifies that what a table names past
 // the module's or its own tables reads empty.
 //
 // A device past the module's device table reads no name; a counter past
 // the link counter registry reads no name; a member naming no route reads
 // zero MAC addresses and no names; a range mapped to a list the table
 // does not hold reads no nexthops.
-func Test_Entries_OutOfRangeReadsEmpty(t *testing.T) {
+func Test_ReadFIB_OutOfRangeReadsEmpty(t *testing.T) {
 	dataplane := newRouteDataplane(t)
 	instance := dataplane.Instance()
 	module, _, err := routeshm.NewModule(dataplane.owner, "route0", []string{"port1"})
@@ -156,7 +156,7 @@ func Test_Entries_OutOfRangeReadsEmpty(t *testing.T) {
 		prefixEntry("10.0.0.0/24", hop(0x0a, "port1", "nexthop_a")),
 		prefixEntry("10.0.1.0/24", hop(0x0b, "port2", "nexthop_b")),
 		prefixEntry("10.0.2.0/24", hop(0x0c, "port1", "nexthop_c"), hop(0x0a, "port1", "")),
-	}))
+	}), nil)
 	require.NoError(t, err)
 	fib := &fibObjectOf(object).Fib
 	routes := sliceOf(fib.Routes.Get(), fib.RouteCount)
@@ -175,7 +175,7 @@ func Test_Entries_OutOfRangeReadsEmpty(t *testing.T) {
 	require.NoError(t, cpconfig.UpdateObjects(instance, []*layout.CpObject{object}, dataplane.deliver()))
 	require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{module}, dataplane.deliver()))
 
-	entries, err := routeshm.Entries(instance, "route0")
+	snapshot, err := routeshm.ReadFIB(instance, "route0")
 
 	require.NoError(t, err)
 	unresolved := routeshm.FIBNexthop{DstMAC: make(net.HardwareAddr, 6), SrcMAC: make(net.HardwareAddr, 6)}
@@ -189,7 +189,7 @@ func Test_Entries_OutOfRangeReadsEmpty(t *testing.T) {
 			PrefixTo:      netip.MustParseAddr("192.0.2.255"),
 			Nexthops:      []routeshm.FIBNexthop{},
 		},
-	}, entries)
+	}, snapshot.Entries)
 }
 
 // Test_Facts_CountsOwnedTable verifies that the facts of a table not yet

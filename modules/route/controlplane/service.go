@@ -76,8 +76,14 @@ type configEntry struct {
 	FIBRangeCountV4 uint64
 	// FIBRangeCountV6 is the number of IPv6 FIB ranges the config holds.
 	FIBRangeCountV6 uint64
-	// NexthopCount is the number of distinct hardware nexthops the config's
-	// table holds.
+	// HostCountV4 is the number of directly connected IPv4 hosts the
+	// config holds.
+	HostCountV4 uint64
+	// HostCountV6 is the number of directly connected IPv6 hosts the
+	// config holds.
+	HostCountV6 uint64
+	// NexthopCount is the number of distinct hardware nexthops the config
+	// resolves its prefixes and hosts to.
 	NexthopCount uint64
 	// NexthopCounterNames is the deduplicated, sorted set of per-nexthop
 	// counter names reachable through this config, so the metrics path
@@ -195,8 +201,17 @@ func (m *RouteService) ListConfigs(
 	}, nil
 }
 
-// ShowFIB returns the FIB entries currently applied in shared memory
-// for the requested configuration.
+func wireNexthop(nexthop routeshm.FIBNexthop) *routepb.FIBNexthop {
+	return &routepb.FIBNexthop{
+		DstMac:  commonpb.NewMACAddressEUI48([6]byte(nexthop.DstMAC)),
+		SrcMac:  commonpb.NewMACAddressEUI48([6]byte(nexthop.SrcMAC)),
+		Device:  nexthop.Device,
+		Counter: nexthop.Counter,
+	}
+}
+
+// ShowFIB returns the FIB entries and directly connected hosts currently
+// applied in shared memory for the requested configuration.
 //
 // The read pins the configuration generation it walks and takes no lock
 // of this service, so it neither waits for an update nor delays one.
@@ -205,7 +220,7 @@ func (m *RouteService) ShowFIB(
 	req *routepb.ShowFIBRequest,
 ) (*routepb.ShowFIBResponse, error) {
 	name := req.GetName()
-	entries, err := m.backend.DumpFIB(name)
+	fib, err := m.backend.DumpFIB(name)
 	if errors.Is(err, cpconfig.ErrNotFound) {
 		return nil, status.Errorf(codes.NotFound, "config %q not found", name)
 	}
@@ -214,9 +229,9 @@ func (m *RouteService) ShowFIB(
 	}
 
 	response := &routepb.ShowFIBResponse{
-		Entries: make([]*routepb.FIBEntry, 0, len(entries)),
+		Entries: make([]*routepb.FIBEntry, 0, len(fib.Entries)),
 	}
-	for _, e := range entries {
+	for _, e := range fib.Entries {
 		if req.GetIpv4Only() && e.AddressFamily != routeshm.AddressFamilyIPv4 {
 			continue
 		}
@@ -226,12 +241,7 @@ func (m *RouteService) ShowFIB(
 
 		nexthops := make([]*routepb.FIBNexthop, len(e.Nexthops))
 		for idx, nh := range e.Nexthops {
-			nexthops[idx] = &routepb.FIBNexthop{
-				DstMac:  commonpb.NewMACAddressEUI48([6]byte(nh.DstMAC)),
-				SrcMac:  commonpb.NewMACAddressEUI48([6]byte(nh.SrcMAC)),
-				Device:  nh.Device,
-				Counter: nh.Counter,
-			}
+			nexthops[idx] = wireNexthop(nh)
 		}
 
 		ipRange, err := commonpb.NewIPRange(e.PrefixFrom, e.PrefixTo)
@@ -242,6 +252,20 @@ func (m *RouteService) ShowFIB(
 		response.Entries = append(response.Entries, &routepb.FIBEntry{
 			Range:    ipRange,
 			Nexthops: nexthops,
+		})
+	}
+	for _, host := range fib.Hosts {
+		if req.GetIpv4Only() && !host.Address.Is4() {
+			continue
+		}
+		if req.GetIpv6Only() && host.Address.Is4() {
+			continue
+		}
+		nexthop := wireNexthop(host.Nexthop)
+		nexthop.Counter = ""
+		response.Hosts = append(response.Hosts, &routepb.FIBHost{
+			Address: commonpb.NewIPAddressFromAddr(host.Address),
+			Nexthop: nexthop,
 		})
 	}
 	return response, nil
@@ -359,6 +383,12 @@ func (m *RouteService) UpdateFIB(
 ) (*routepb.UpdateFIBResponse, error) {
 	name := req.GetModuleName()
 	entries := req.GetEntries()
+	hosts := req.GetHosts()
+	for idx, host := range hosts {
+		if err := host.Validate(); err != nil {
+			return nil, status.Errorf(codes.InvalidArgument, "hosts[%d]: %v", idx, err)
+		}
+	}
 	for _, entry := range entries {
 		start, end, err := entry.GetRange().ToRange()
 		if err != nil {
@@ -391,7 +421,7 @@ func (m *RouteService) UpdateFIB(
 			return nil, fmt.Errorf("failed to read the published config %q: %w", name, err)
 		}
 		modulePublished := err == nil
-		devices, grown := extendDeviceTable(published.Devices, entries)
+		devices, grown := extendDeviceTable(published.Devices, req)
 
 		// The module moves along from the current entry unless the
 		// table needs a device it lacks, then a fresh one takes over.
@@ -408,7 +438,7 @@ func (m *RouteService) UpdateFIB(
 			entry.Module = module
 			devices = table
 		}
-		fib, err := m.backend.NewFIB(name, devices, entries)
+		fib, err := m.backend.NewFIB(name, devices, entries, hosts)
 		if err != nil {
 			if moduleNew {
 				m.discard(entry.Module)
@@ -450,11 +480,19 @@ func (m *RouteService) UpdateFIB(
 				current.FIB = nil
 				entry.FIBRangeCountV4 = current.FIBRangeCountV4
 				entry.FIBRangeCountV6 = current.FIBRangeCountV6
+				entry.HostCountV4 = current.HostCountV4
+				entry.HostCountV6 = current.HostCountV6
 				entry.NexthopCount = current.NexthopCount
 				entry.NexthopCounterNames = current.NexthopCounterNames
 				entry.UpdatedAt = current.UpdatedAt
 			} else if dumped, err := m.backend.DumpFIB(name); err == nil {
-				entry.FIBRangeCountV4, entry.FIBRangeCountV6, entry.NexthopCount, entry.NexthopCounterNames = tableFacts(dumped)
+				facts := measureTable(dumped)
+				entry.FIBRangeCountV4 = facts.RangesV4
+				entry.FIBRangeCountV6 = facts.RangesV6
+				entry.HostCountV4 = facts.HostsV4
+				entry.HostCountV6 = facts.HostsV6
+				entry.NexthopCount = facts.Routes
+				entry.NexthopCounterNames = facts.CounterNames
 			}
 			return entry, nil
 		}
@@ -475,14 +513,14 @@ func (m *RouteService) UpdateFIB(
 			current.Module = nil
 		}
 
-		// The counts and the exported counter names were measured once,
-		// when the table was built: the FIB never changes again for this
-		// object. The names are the reachable ones, not the request's: an
-		// entry a later one fully shadows never materializes a range, so
-		// its name is not exported.
+		// The immutable table records its counts and reachable counters
+		// at build time. A host can still use the counter of a covered
+		// route when they share a hardware nexthop.
 		entry.FIB = fib
 		entry.FIBRangeCountV4 = fib.FIBRangeCountV4()
 		entry.FIBRangeCountV6 = fib.FIBRangeCountV6()
+		entry.HostCountV4 = fib.HostCountV4()
+		entry.HostCountV6 = fib.HostCountV6()
 		entry.NexthopCount = fib.RouteCount()
 		entry.NexthopCounterNames = fib.ActiveNexthopCounterNames()
 		// An apply that failed halfway keeps the previous apply time,
@@ -513,50 +551,70 @@ func (m *RouteService) discard(handle interface{ Free() error }) {
 	_ = handle.Free()
 }
 
-// tableFacts measures a dumped table: ranges per family, distinct
-// hardware nexthops reachable through them and the sorted set of counter
-// names in use.
-func tableFacts(entries []routeshm.FIBEntry) (rangesV4, rangesV6, nexthops uint64, counterNames []string) {
+// measureTable measures a dumped table: ranges and hosts per family,
+// distinct hardware nexthops reachable through them and the sorted set of
+// counter names in use.
+func measureTable(fib routeshm.FIB) routeshm.TableFacts {
+	facts := routeshm.TableFacts{}
 	seen := map[HardwareRoute]struct{}{}
 	names := map[string]struct{}{}
-	for _, entry := range entries {
-		if entry.AddressFamily == routeshm.AddressFamilyIPv4 {
-			rangesV4++
-		} else {
-			rangesV6++
-		}
-		for _, nh := range entry.Nexthops {
-			seen[HardwareRoute{
-				SourceMAC:      [6]byte(nh.SrcMAC),
-				DestinationMAC: [6]byte(nh.DstMAC),
-				Device:         nh.Device,
-			}] = struct{}{}
-			if nh.Counter != "" {
-				names[nh.Counter] = struct{}{}
-			}
+	record := func(nh routeshm.FIBNexthop) {
+		seen[HardwareRoute{
+			SourceMAC:      [6]byte(nh.SrcMAC),
+			DestinationMAC: [6]byte(nh.DstMAC),
+			Device:         nh.Device,
+		}] = struct{}{}
+		if nh.Counter != "" {
+			names[nh.Counter] = struct{}{}
 		}
 	}
-	return rangesV4, rangesV6, uint64(len(seen)), slices.Sorted(maps.Keys(names))
+	for _, entry := range fib.Entries {
+		if entry.AddressFamily == routeshm.AddressFamilyIPv4 {
+			facts.RangesV4++
+		} else {
+			facts.RangesV6++
+		}
+		for _, nh := range entry.Nexthops {
+			record(nh)
+		}
+	}
+	for _, host := range fib.Hosts {
+		if host.Address.Is4() {
+			facts.HostsV4++
+		} else {
+			facts.HostsV6++
+		}
+		record(host.Nexthop)
+	}
+	facts.Routes = uint64(len(seen))
+	facts.CounterNames = slices.Sorted(maps.Keys(names))
+	return facts
 }
 
-// extendDeviceTable appends the devices the entries name that the table
-// lacks, in order of first appearance, and reports whether it grew.
-func extendDeviceTable(table []string, entries []*routepb.FIBEntry) ([]string, bool) {
+// extendDeviceTable appends the devices the entries and then the hosts
+// name that the table lacks, in order of first appearance, and reports
+// whether it grew.
+func extendDeviceTable(table []string, request *routepb.UpdateFIBRequest) ([]string, bool) {
 	known := make(map[string]struct{}, len(table))
 	for _, device := range table {
 		known[device] = struct{}{}
 	}
 
 	devices := table
-	for _, entry := range entries {
-		for _, nh := range entry.GetNexthops() {
-			device := nh.GetDevice()
-			if _, ok := known[device]; ok {
-				continue
-			}
-			known[device] = struct{}{}
-			devices = append(devices, device)
+	add := func(device string) {
+		if _, ok := known[device]; ok {
+			return
 		}
+		known[device] = struct{}{}
+		devices = append(devices, device)
+	}
+	for _, entry := range request.GetEntries() {
+		for _, nh := range entry.GetNexthops() {
+			add(nh.GetDevice())
+		}
+	}
+	for _, host := range request.GetHosts() {
+		add(host.GetNexthop().GetDevice())
 	}
 	return devices, len(devices) != len(table)
 }
@@ -571,8 +629,8 @@ func extendDeviceTable(table []string, entries []*routepb.FIBEntry) ([]string, b
 // Labels:
 //   - config:       route config name (all gauge and counter metrics)
 //   - family:       address family, "v4", "v6", or "unknown" when the
-//     ethertype was not IP (route_fib_entries, route_forwarded_*,
-//     route_drop_*)
+//     ethertype was not IP (route_fib_entries, route_fib_hosts,
+//     route_forwarded_*, route_drop_*)
 //   - device:       dataplane device name (all dataplane counter metrics)
 //   - pipeline:     pipeline name (all dataplane counter metrics)
 //   - function:     pipeline function name (all dataplane counter metrics)
@@ -610,7 +668,7 @@ func (m *RouteService) Metrics(tags ...*commonpb.MetricTag) ([]*commonpb.Metric,
 // the config was applied, so a scrape costs no shared-memory traversal.
 func (m *RouteService) collectConfigMetrics() []*commonpb.Metric {
 	names := m.configs.Names()
-	result := make([]*commonpb.Metric, 0, 4*len(names))
+	result := make([]*commonpb.Metric, 0, 6*len(names))
 	for _, name := range names {
 		entry, ok := m.configs.Get(name)
 		if !ok {
@@ -631,6 +689,8 @@ func (m *RouteService) collectConfigMetrics() []*commonpb.Metric {
 		result = append(result,
 			commonpb.NewMetricGauge("route_fib_entries", float64(entry.FIBRangeCountV4), v4Labels...),
 			commonpb.NewMetricGauge("route_fib_entries", float64(entry.FIBRangeCountV6), v6Labels...),
+			commonpb.NewMetricGauge("route_fib_hosts", float64(entry.HostCountV4), v4Labels...),
+			commonpb.NewMetricGauge("route_fib_hosts", float64(entry.HostCountV6), v6Labels...),
 			commonpb.NewMetricGauge("route_nexthops", float64(entry.NexthopCount), configLabels...),
 		)
 		// A table applied by an earlier process has no apply time to

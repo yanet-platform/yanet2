@@ -203,6 +203,8 @@ func Test_GatewayMetrics_FIBBuilt(t *testing.T) {
 		PrefixesAdded:        3,
 		FilteredRoutes:       5,
 		DeviceExcludedRoutes: 6,
+		HostsV4:              7,
+		HostsV6:              8,
 	})
 
 	metricList := metrics.Collect()
@@ -211,6 +213,7 @@ func Test_GatewayMetrics_FIBBuilt(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		metricName string
+		family     string
 		value      float64
 	}{
 		{name: "added prefixes are a gauge", metricName: "route_operator_fib_entries", value: 3},
@@ -219,9 +222,15 @@ func Test_GatewayMetrics_FIBBuilt(t *testing.T) {
 		{name: "skipped prefixes are a gauge", metricName: "route_operator_fib_skipped_prefixes", value: 1},
 		{name: "lower-priority route records are a gauge", metricName: "route_operator_fib_filtered_routes", value: 5},
 		{name: "device-excluded route records are a gauge", metricName: "route_operator_fib_device_excluded_routes", value: 6},
+		{name: "IPv4 hosts are a gauge per family", metricName: "route_operator_fib_hosts", family: "v4", value: 7},
+		{name: "IPv6 hosts are a gauge per family", metricName: "route_operator_fib_hosts", family: "v6", value: 8},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			metric := findMetric(metricList, tc.metricName, labels)
+			want := labels
+			if tc.family != "" {
+				want = map[string]string{"gateway": "gw0", "module": "route0", "family": tc.family}
+			}
+			metric := findMetric(metricList, tc.metricName, want)
 			require.NotNil(t, metric)
 			require.IsType(t, &commonpb.Metric_Gauge{}, metric.GetValue())
 			require.Equal(t, tc.value, metric.GetGauge())

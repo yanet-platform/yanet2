@@ -239,6 +239,10 @@ type fibGauges struct {
 	// FilteredRoutes is the number of eligible routes dropped because a
 	// better route of the same source exists.
 	FilteredRoutes metrics.Gauge
+	// HostsV4 and HostsV6 count directly connected hosts in the last
+	// build per address family.
+	HostsV4 metrics.Gauge
+	HostsV6 metrics.Gauge
 }
 
 // Store records the outcome of one FIB build as gauge values.
@@ -249,6 +253,8 @@ func (m *fibGauges) Store(stats FIBBuildStats) {
 	m.DeviceExcludedRoutes.Store(float64(stats.DeviceExcludedRoutes))
 	m.SkippedPrefixes.Store(float64(stats.SkippedPrefixes))
 	m.FilteredRoutes.Store(float64(stats.FilteredRoutes))
+	m.HostsV4.Store(float64(stats.HostsV4))
+	m.HostsV6.Store(float64(stats.HostsV6))
 }
 
 // GatewayMetrics holds the FIB build gauges of one gateway.
@@ -290,7 +296,10 @@ func (m *GatewayMetrics) Collect() []*commonpb.Metric {
 	defer m.fibMu.Unlock()
 
 	for module, g := range m.fib {
-		labels := []*commonpb.Label{gateway, commonpb.NewLabel("module", module)}
+		moduleLabel := commonpb.NewLabel("module", module)
+		labels := []*commonpb.Label{gateway, moduleLabel}
+		v4Labels := []*commonpb.Label{gateway, moduleLabel, commonpb.NewLabel("family", "v4")}
+		v6Labels := []*commonpb.Label{gateway, moduleLabel, commonpb.NewLabel("family", "v6")}
 		out = append(out,
 			commonpb.NewMetricGauge("route_operator_fib_entries", g.Entries.Load(), labels...),
 			commonpb.NewMetricGauge("route_operator_fib_routes", g.Routes.Load(), labels...),
@@ -298,6 +307,8 @@ func (m *GatewayMetrics) Collect() []*commonpb.Metric {
 			commonpb.NewMetricGauge("route_operator_fib_device_excluded_routes", g.DeviceExcludedRoutes.Load(), labels...),
 			commonpb.NewMetricGauge("route_operator_fib_skipped_prefixes", g.SkippedPrefixes.Load(), labels...),
 			commonpb.NewMetricGauge("route_operator_fib_filtered_routes", g.FilteredRoutes.Load(), labels...),
+			commonpb.NewMetricGauge("route_operator_fib_hosts", g.HostsV4.Load(), v4Labels...),
+			commonpb.NewMetricGauge("route_operator_fib_hosts", g.HostsV6.Load(), v6Labels...),
 		)
 	}
 

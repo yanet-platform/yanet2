@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"math"
 	"net/netip"
 	"unsafe"
 
@@ -21,8 +22,8 @@ import (
 const (
 	objectType = "route_fib"
 	objectSize = unsafe.Sizeof(layout.RouteFibObject{})
-	// MaxRoutes is the most distinct hardware routes one table indexes: a
-	// route list is keyed by the set of its members.
+	// MaxRoutes limits the distinct hardware routes across ECMP lists.
+	// Direct hosts do not use the bitset that indexes list members.
 	MaxRoutes = bitset.MaxBits
 )
 
@@ -30,7 +31,7 @@ var (
 	// ErrInvalidTable marks a route table the build cannot take.
 	ErrInvalidTable = errors.New("invalid route table")
 	// ErrTooManyNexthops marks a route table that resolves to more
-	// distinct hardware routes than one table indexes.
+	// distinct hardware routes than the ECMP lists index.
 	ErrTooManyNexthops = errors.New("too many distinct nexthops")
 )
 
@@ -52,13 +53,20 @@ type Entry struct {
 	Nexthops []Nexthop
 }
 
+// Host forwards one address directly, without an ECMP list or a
+// separate counter. Each address must be unique within an update.
+type Host struct {
+	Address netip.Addr
+	Nexthop Nexthop
+}
+
 // NewFIB builds a route table object in the agent's memory.
 //
-// The object name is checked, and a nil iterator refused as an invalid
+// The object name is checked, and a nil entry iterator refused as an invalid
 // table, before anything is allocated; the one walk then checks each entry
 // in its turn: a bad range or a device empty or absent from the device
 // table given by index is an invalid table, a counter name a field cannot
-// hold whole an invalid name, more than MaxRoutes distinct hardware routes
+// hold whole an invalid name, more than MaxRoutes distinct ECMP routes
 // too many nexthops, an exhausted agent the allocator's out-of-memory
 // error. A hardware route counts under the counter of the first nexthop
 // naming it; the counters of its later nexthops are neither checked nor
@@ -66,7 +74,16 @@ type Entry struct {
 // yielded, so an iterator that cannot convert one yields it with an
 // invalid range rather than stopping; it may convert each in place,
 // reusing its nexthops, as no entry is kept past its turn.
-func NewFIB(owner *agent.Agent, name string, devices []string, entries iter.Seq[Entry]) (_ *layout.CpObject, err error) {
+//
+// Hosts are consumed once after the entries, in any address family order.
+// A nil host iterator means there are no direct hosts.
+func NewFIB(
+	owner *agent.Agent,
+	name string,
+	devices []string,
+	entries iter.Seq[Entry],
+	hosts iter.Seq[Host],
+) (_ *layout.CpObject, err error) {
 	if err := cpconfig.CheckObjectNames(objectType, name); err != nil {
 		return nil, err
 	}
@@ -93,7 +110,7 @@ func NewFIB(owner *agent.Agent, name string, devices []string, entries iter.Seq[
 		}
 	}()
 
-	if err := fillTable(object, devices, entries); err != nil {
+	if err := fillTable(object, devices, entries, hosts); err != nil {
 		return nil, fmt.Errorf("route table %q: %w", name, err)
 	}
 	return &object.CpObject, nil
@@ -108,7 +125,12 @@ func NewFIB(owner *agent.Agent, name string, devices []string, entries iter.Seq[
 // the range maps to its list over earlier ones. An entry without nexthops
 // maps nothing. Routes and lists are numbered in the order the entries
 // first name them. A failure leaves what it built for the destroy.
-func fillTable(object *layout.RouteFibObject, devices []string, entries iter.Seq[Entry]) error {
+func fillTable(
+	object *layout.RouteFibObject,
+	devices []string,
+	entries iter.Seq[Entry],
+	hosts iter.Seq[Host],
+) error {
 	entity := &object.CpObject.Entity
 	fib := &object.Fib
 	tree4, tree6 := lpm.NewBuilder(), lpm.NewBuilder()
@@ -118,6 +140,26 @@ func fillTable(object *layout.RouteFibObject, devices []string, entries iter.Seq
 		deviceIndex[device] = uint64(idx)
 	}
 	routeIndex := map[hwroute.HardwareRoute]uint32{}
+	routeFor := func(nexthop *Nexthop, limit uint32) (uint32, error) {
+		identity := hwroute.HardwareRoute{
+			SourceMAC:      nexthop.SrcMAC,
+			DestinationMAC: nexthop.DstMAC,
+			Device:         nexthop.Device,
+		}
+		route, ok := routeIndex[identity]
+		if !ok {
+			if uint64(len(routeIndex)) >= uint64(limit) {
+				return 0, fmt.Errorf("%w: a route table indexes at most %d", ErrTooManyNexthops, limit)
+			}
+			// The first nexthop of a hardware route names its counter.
+			if err := addRoute(object, deviceIndex, nexthop); err != nil {
+				return 0, err
+			}
+			route = uint32(len(routeIndex))
+			routeIndex[identity] = route
+		}
+		return route, nil
+	}
 	listIndex := map[bitset.TinyBitset]uint32{}
 	var fromKey, toKey [16]byte
 	idx := -1
@@ -130,22 +172,9 @@ func fillTable(object *layout.RouteFibObject, devices []string, entries iter.Seq
 		key := bitset.TinyBitset{}
 		for nh := range entry.Nexthops {
 			nexthop := &entry.Nexthops[nh]
-			identity := hwroute.HardwareRoute{
-				SourceMAC:      nexthop.SrcMAC,
-				DestinationMAC: nexthop.DstMAC,
-				Device:         nexthop.Device,
-			}
-			route, ok := routeIndex[identity]
-			if !ok {
-				if len(routeIndex) >= MaxRoutes {
-					return fmt.Errorf("%w: a route table indexes at most %d", ErrTooManyNexthops, MaxRoutes)
-				}
-				// The first nexthop of a hardware route names its counter.
-				if err := addRoute(object, deviceIndex, nexthop); err != nil {
-					return fmt.Errorf("entry %d: %w", idx, err)
-				}
-				route = uint32(len(routeIndex))
-				routeIndex[identity] = route
+			route, err := routeFor(nexthop, MaxRoutes)
+			if err != nil {
+				return fmt.Errorf("entry %d: %w", idx, err)
 			}
 			key.Insert(route)
 		}
@@ -172,10 +201,54 @@ func fillTable(object *layout.RouteFibObject, devices []string, entries iter.Seq
 			return fmt.Errorf("insert range [%s, %s]: %w", entry.Start, entry.End, err)
 		}
 	}
+	// Host IDs follow the final list ID. Their hardware routes can share
+	// an entry's counter, but never need a bit in the ECMP set.
+	if hosts != nil {
+		idx := -1
+		for host := range hosts {
+			idx++
+			if !host.Address.IsValid() || host.Nexthop.Counter != "" {
+				return fmt.Errorf("host %d: %w", idx, ErrInvalidTable)
+			}
+			tree := tree6
+			if host.Address.Is4() {
+				tree = tree4
+			}
+			key := host.Address.AsSlice()
+			if value := tree.Lookup(key); value != lpm.InvalidValue && uint64(value) >= fib.RouteListCount {
+				return fmt.Errorf("host %d: %w: duplicate address %s", idx, ErrInvalidTable, host.Address)
+			}
+			route, err := routeFor(&host.Nexthop, math.MaxUint32)
+			if err != nil {
+				return fmt.Errorf("host %d: %w", idx, err)
+			}
+			if err := addHost(object, tree, key, route); err != nil {
+				return fmt.Errorf("host %s: %w", host.Address, err)
+			}
+		}
+	}
 	if err := tree4.Build(&fib.LpmV4, entity, "lpm_v4"); err != nil {
 		return err
 	}
 	return tree6.Build(&fib.LpmV6, entity, "lpm_v6")
+}
+
+// addHost assigns a new host ID to one address, overriding any route.
+func addHost(object *layout.RouteFibObject, tree *lpm.Builder, key []byte, route uint32) error {
+	id := object.Fib.RouteListCount + object.HostCount
+	if id >= uint64(lpm.InvalidValue) {
+		return fmt.Errorf("%w: no LPM values left", ErrInvalidTable)
+	}
+	if err := tree.Insert(key, key, uint32(id)); err != nil {
+		return err
+	}
+	hosts := object.Hosts.Get()
+	if !shmalloc.ExpandArray(&object.CpObject.Entity.MemoryContext, &hosts, &object.HostCount) {
+		return fmt.Errorf("grow the hosts: %w", shmalloc.ErrNoMemory)
+	}
+	object.Hosts.Set(hosts)
+	unsafe.Slice(hosts, object.HostCount)[object.HostCount-1] = layout.RouteHost{Route: route}
+	return nil
 }
 
 // checkRange checks that a range's ends are addresses of one family, the
@@ -285,6 +358,7 @@ func fibObjectOf(object *layout.CpObject) *layout.RouteFibObject {
 func destroyFIB(object *layout.RouteFibObject) {
 	context := &object.CpObject.Entity.MemoryContext
 	fib := &object.Fib
+	shmalloc.FreeExpArray(context, object.Hosts.Get(), object.HostCount)
 	shmalloc.FreeExpArray(context, fib.Routes.Get(), fib.RouteCount)
 	shmalloc.FreeExpArray(context, fib.RouteLists.Get(), fib.RouteListCount)
 	shmalloc.FreeExpArray(context, fib.RouteIndexes.Get(), fib.RouteIndexCount)

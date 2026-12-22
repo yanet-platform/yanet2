@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/vishvananda/netlink"
 
 	"github.com/yanet-platform/yanet2/common/go/maptrie"
 	"github.com/yanet-platform/yanet2/common/go/rcucache"
@@ -414,4 +415,49 @@ func Test_BuildFIB_DedupsNexthops(t *testing.T) {
 		},
 	}
 	require.ElementsMatch(t, expected, fib.Entries[0].Nexthops)
+}
+
+// Test_BuildHosts_FiltersNeighbours verifies that only usable addresses on
+// local devices count towards the gateway's per-family host totals.
+func Test_BuildHosts_FiltersNeighbours(t *testing.T) {
+	hardwareRoute := func(destinationMAC, device string) neigh.HardwareRoute {
+		return neigh.HardwareRoute{
+			SourceMAC:      mustParseMAC(t, "0a:00:00:00:00:01"),
+			DestinationMAC: mustParseMAC(t, destinationMAC),
+			Device:         device,
+		}
+	}
+	cache := map[netip.Addr]neigh.NeighbourEntry{}
+	add := func(address, destinationMAC, device string, state int) {
+		addr := netip.MustParseAddr(address)
+		cache[addr] = neigh.NeighbourEntry{
+			NextHop:       addr,
+			HardwareRoute: hardwareRoute(destinationMAC, device),
+			State:         neigh.NeighbourState(state),
+		}
+	}
+	add("::ffff:10.0.0.9", "0a:00:00:00:10:99", "eth1", netlink.NUD_REACHABLE)
+	add("10.0.0.9", "0a:00:00:00:10:09", "eth1", netlink.NUD_REACHABLE)
+	add("::ffff:10.0.0.2", "0a:00:00:00:10:02", "eth1", netlink.NUD_STALE)
+	add("2001:db8::1", "0a:00:00:00:10:61", "eth1", netlink.NUD_PERMANENT)
+	add("10.0.0.3", "0a:00:00:00:10:03", "eth2", netlink.NUD_REACHABLE)
+	add("10.0.0.4", "0a:00:00:00:10:04", "eth1", netlink.NUD_FAILED)
+	add("10.0.0.5", "0a:00:00:00:10:05", "eth1", netlink.NUD_INCOMPLETE)
+	add("10.0.0.6", "0a:00:00:00:10:06", "eth1", netlink.NUD_NONE)
+	add("fe80::1", "0a:00:00:00:10:81", "eth1", netlink.NUD_REACHABLE)
+	add("ff02::1", "33:33:00:00:00:01", "eth1", netlink.NUD_NOARP)
+
+	hosts, ipv4, ipv6 := buildHosts(rcucache.NewCache(cache).View(), neigh.NewDeviceScope([]string{"eth1"}))
+	require.Equal(t, 2, ipv4)
+	require.Equal(t, 1, ipv6)
+	var addresses []string
+	for _, host := range hosts {
+		address, err := host.GetAddress().ToAddr()
+		require.NoError(t, err)
+		if address.String() == "10.0.0.9" {
+			require.Equal(t, mustParseMAC(t, "0a:00:00:00:10:09"), host.GetNexthop().GetDstMac().EUI48())
+		}
+		addresses = append(addresses, address.String())
+	}
+	require.ElementsMatch(t, []string{"10.0.0.2", "10.0.0.9", "2001:db8::1"}, addresses)
 }

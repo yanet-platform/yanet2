@@ -34,6 +34,7 @@ type GatewayActuator struct {
 	module           string
 	staticRoutes     map[netip.Prefix]map[netip.Addr]struct{}
 	expectBird       bool
+	connectedHosts   bool
 	onFIBBuilt       func(module string, stats FIBBuildStats)
 	log              *zap.Logger
 }
@@ -105,6 +106,7 @@ func NewGatewayActuator(
 		module:           fn.Module.Unwrap(),
 		staticRoutes:     staticRoutes,
 		expectBird:       opts.ExpectBird,
+		connectedHosts:   opts.ConnectedHosts,
 		onFIBBuilt:       opts.OnFIBBuilt,
 		log:              log.With(zap.String("function", fn.Name.Unwrap())),
 	}, nil
@@ -133,6 +135,12 @@ func (m *GatewayActuator) Apply(ctx context.Context, snapshot RouteSnapshot) err
 		err = errors.Join(err, fmt.Errorf("gateway %q module %q has no RIBs", m.name, m.module))
 	}
 
+	// All tables on this gateway share the same device scope and neighbours.
+	var hosts []*routepb.FIBHost
+	var hostsV4, hostsV6 int
+	if m.connectedHosts {
+		hosts, hostsV4, hostsV6 = buildHosts(snapshot.Neighbours, m.devices)
+	}
 	fibs := make([]FIB, 0, len(snapshot.RIBs))
 	for _, name := range slices.Sorted(maps.Keys(snapshot.RIBs)) {
 		if name == "" {
@@ -141,6 +149,7 @@ func (m *GatewayActuator) Apply(ctx context.Context, snapshot RouteSnapshot) err
 		}
 
 		fib, stats := BuildFIB(snapshot.RIBs[name], snapshot.Neighbours, m.devices)
+		stats.HostsV4, stats.HostsV6 = hostsV4, hostsV6
 		fib.Name = name
 		m.onFIBBuilt(name, stats)
 		switch {
@@ -166,7 +175,7 @@ func (m *GatewayActuator) Apply(ctx context.Context, snapshot RouteSnapshot) err
 	}
 
 	for _, fib := range fibs {
-		if e := m.pushFIB(ctx, fib); e != nil {
+		if e := m.pushFIB(ctx, fib, hosts); e != nil {
 			err = errors.Join(err, fmt.Errorf("failed to push FIB to gateway %q: %w", m.name, e))
 		}
 	}
@@ -222,7 +231,7 @@ func (m *GatewayActuator) applyFunction(ctx context.Context) error {
 }
 
 // pushFIB applies fib to the gateway via the UpdateFIB unary RPC.
-func (m *GatewayActuator) pushFIB(ctx context.Context, fib FIB) error {
+func (m *GatewayActuator) pushFIB(ctx context.Context, fib FIB, hosts []*routepb.FIBHost) error {
 	entries := make([]*routepb.FIBEntry, len(fib.Entries))
 	for idx, entry := range fib.Entries {
 		e, err := fibEntryToProto(entry)
@@ -235,6 +244,7 @@ func (m *GatewayActuator) pushFIB(ctx context.Context, fib FIB) error {
 	req := &routepb.UpdateFIBRequest{
 		ModuleName: fib.Name,
 		Entries:    entries,
+		Hosts:      hosts,
 	}
 
 	if _, err := m.routes.UpdateFIB(ctx, req); err != nil {
@@ -243,6 +253,42 @@ func (m *GatewayActuator) pushFIB(ctx context.Context, fib FIB) error {
 
 	m.log.Debug("pushed FIB to gateway", zap.String("name", fib.Name))
 	return nil
+}
+
+// buildHosts prepares a single list for all FIB updates in a gateway snapshot.
+func buildHosts(neighbours neigh.NexthopCacheView, devices neigh.DeviceScope) (hosts []*routepb.FIBHost, ipv4, ipv6 int) {
+	hosts = make([]*routepb.FIBHost, 0, neighbours.Len())
+	for entry := range neighbours.Entries() {
+		address := entry.NextHop.Unmap()
+		// Prefer the native IPv4 entry used by ordinary route resolution.
+		if entry.NextHop.Is4In6() {
+			if _, found := neighbours.Lookup(address); found {
+				continue
+			}
+		}
+		if !devices.Allows(entry.HardwareRoute.Device) ||
+			!entry.State.UsableForHost() || !forwardableHostAddress(address) {
+			continue
+		}
+		hosts = append(hosts, &routepb.FIBHost{
+			Address: commonpb.NewIPAddressFromAddr(address),
+			Nexthop: nexthopToProto(entry.HardwareRoute),
+		})
+		if address.Is4() {
+			ipv4++
+		} else {
+			ipv6++
+		}
+	}
+	return hosts, ipv4, ipv6
+}
+
+func nexthopToProto(nexthop neigh.HardwareRoute) *routepb.FIBNexthop {
+	return &routepb.FIBNexthop{
+		SrcMac: commonpb.NewMACAddressEUI48(nexthop.SourceMAC),
+		DstMac: commonpb.NewMACAddressEUI48(nexthop.DestinationMAC),
+		Device: nexthop.Device,
+	}
 }
 
 // fibEntryToProto converts an internal FIBEntry to the wire range format.
@@ -254,11 +300,7 @@ func fibEntryToProto(entry FIBEntry) (*routepb.FIBEntry, error) {
 
 	nexthops := make([]*routepb.FIBNexthop, len(entry.Nexthops))
 	for idx, nh := range entry.Nexthops {
-		nexthops[idx] = &routepb.FIBNexthop{
-			SrcMac: commonpb.NewMACAddressEUI48(nh.SourceMAC),
-			DstMac: commonpb.NewMACAddressEUI48(nh.DestinationMAC),
-			Device: nh.Device,
-		}
+		nexthops[idx] = nexthopToProto(nh)
 	}
 
 	ipRange, err := commonpb.NewIPRange(entry.Prefix.Addr(), network.LastAddr())

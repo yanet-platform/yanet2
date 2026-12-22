@@ -90,6 +90,7 @@ func Test_ShowFIBRequest_Validate(t *testing.T) {
 // Test_UpdateFIBRequest_Validate verifies that module names and nested FIB
 // entries are validated with their repeated field paths.
 func Test_UpdateFIBRequest_Validate(t *testing.T) {
+	host := &routepb.FIBHost{Address: validRange().GetStart(), Nexthop: validNexthop()}
 	cases := []struct {
 		name    string
 		request *routepb.UpdateFIBRequest
@@ -140,6 +141,20 @@ func Test_UpdateFIBRequest_Validate(t *testing.T) {
 				}},
 			},
 		},
+		{
+			name:    "nil host at repeated index",
+			request: &routepb.UpdateFIBRequest{ModuleName: "route0", Hosts: []*routepb.FIBHost{host, nil}},
+			message: "hosts[1] is required",
+		},
+		{
+			name:    "invalid host at repeated index",
+			request: &routepb.UpdateFIBRequest{ModuleName: "route0", Hosts: []*routepb.FIBHost{host, {}}},
+			message: "hosts[1]: address is required",
+		},
+		{
+			name:    "valid request with hosts",
+			request: &routepb.UpdateFIBRequest{ModuleName: "route0", Hosts: []*routepb.FIBHost{host}},
+		},
 		{name: "nil request", request: nil, message: "module_name is required"},
 	}
 
@@ -150,6 +165,41 @@ func Test_UpdateFIBRequest_Validate(t *testing.T) {
 				require.NoError(t, err)
 			} else {
 				require.EqualError(t, err, tc.message)
+			}
+		})
+	}
+}
+
+// Test_FIBHost_Validate verifies that a host needs a full address
+// and a valid nexthop without a dedicated counter.
+func Test_FIBHost_Validate(t *testing.T) {
+	address := validRange().GetStart()
+	ipv6 := commonpb.NewIPAddressFromAddr(netip.MustParseAddr("2001:db8::7"))
+	counted, invalid := validNexthop(), validNexthop()
+	counted.Counter = "nexthop_host"
+	invalid.Device = ""
+
+	for _, tc := range []struct {
+		name    string
+		address *commonpb.IPAddress
+		nexthop *routepb.FIBNexthop
+		message string
+	}{
+		{"IPv4 host", address, validNexthop(), ""},
+		{"IPv6 host", ipv6, validNexthop(), ""},
+		{"missing address", nil, validNexthop(), "address is required"},
+		{"short address", &commonpb.IPAddress{Addr: []byte{10, 0, 0}}, validNexthop(), "address must be 4 or 16 bytes"},
+		{"missing nexthop", address, nil, "nexthop is required"},
+		{"invalid nexthop", address, invalid, "nexthop: device is required"},
+		{"dedicated counter", address, counted, "nexthop.counter must be empty"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			host := &routepb.FIBHost{Address: tc.address, Nexthop: tc.nexthop}
+			err := host.Validate()
+			if tc.message == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.message)
 			}
 		})
 	}

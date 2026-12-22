@@ -229,26 +229,32 @@ route_handle_packets(
 			continue;
 		}
 
-		struct route_list *route_list =
-			ADDR_OF(&fib->route_lists) + route_list_id;
-		if (route_list->count == 0) {
-			route_count_packet(
-				counter_storage,
-				counters->drop_empty_route_list,
-				packet
-			);
-			packet_front_drop(packet_front, packet);
-			continue;
-		}
+		uint64_t route_index;
+		if (route_list_id >= fib->route_list_count) {
+			uint64_t host = route_list_id - fib->route_list_count;
+			route_index = ADDR_OF(&fib_object->hosts)[host].route;
+		} else {
+			struct route_list *route_list =
+				ADDR_OF(&fib->route_lists) + route_list_id;
+			if (route_list->count == 0) {
+				route_count_packet(
+					counter_storage,
+					counters->drop_empty_route_list,
+					packet
+				);
+				packet_front_drop(packet_front, packet);
+				continue;
+			}
 
-		// TODO: Route selection should be based on hash/NUMA/dp
-		// instance/etc
-		//
-		// The high word of the 32-bit packet hash scaled by the list
-		// size spreads the hash uniformly over the list.
-		uint64_t route_index = ADDR_OF(&fib->route_indexes
-		)[route_list->start +
-		  (((uint64_t)packet->hash * route_list->count) >> 32)];
+			// TODO: Route selection should be based on hash/NUMA/dp
+			// instance/etc
+			//
+			// The high word of the 32-bit packet hash scaled by the
+			// list size spreads the hash uniformly over the list.
+			route_index = ADDR_OF(&fib->route_indexes
+			)[route_list->start +
+			  (((uint64_t)packet->hash * route_list->count) >> 32)];
+		}
 
 		struct route *route = ADDR_OF(&fib->routes) + route_index;
 

@@ -20,7 +20,7 @@ const defaultStaticTable = "static"
 // surface.
 //
 // Mutations reach the reconcile loop through the neighbour table, which
-// wakes it only when the merged hardware routes changed.
+// wakes it only when the merged forwarding information changes.
 type NeighbourService struct {
 	operatorpb.UnimplementedNeighbourServiceServer
 
@@ -234,7 +234,7 @@ func (m *NeighbourService) RemoveNeighbours(
 // SwapNeighbours validates a complete observation before replacing its table.
 //
 // The response acknowledges the table replacement; FIB application follows
-// asynchronously when the merged hardware routes change.
+// asynchronously when the merged forwarding information changes.
 func (m *NeighbourService) SwapNeighbours(
 	ctx context.Context,
 	req *operatorpb.SwapNeighboursRequest,

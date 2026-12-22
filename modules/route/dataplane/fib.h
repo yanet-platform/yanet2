@@ -29,8 +29,8 @@ struct route_list {
 	uint64_t count;
 };
 
-// A forwarding table: two LPM trees mapping a destination to a route list,
-// and the nexthops the lists select from by packet hash.
+// The IPv4 and IPv6 trees map destinations to route lists or direct hosts.
+// A list selects a nexthop by packet hash. A host selects one directly.
 //
 // The table is plain data. A route names its device by an index into the
 // device links of the module that runs the table and its counter by an id
@@ -53,6 +53,11 @@ struct route_fib {
 	uint64_t *route_indexes;
 };
 
+// Each direct host has one LPM value after the ordinary list IDs.
+struct route_host {
+	uint32_t route;
+};
+
 // A FIB published as a shared object, registered under its type and name
 // and reachable from a linking module's execution context.
 //
@@ -62,4 +67,6 @@ struct route_fib_object {
 	struct cp_object cp_object;
 
 	struct route_fib fib;
+	uint64_t host_count;
+	struct route_host *hosts;
 };

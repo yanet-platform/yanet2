@@ -46,21 +46,27 @@ type SourceInfo struct {
 // TableOption configures NewNeighTable.
 type TableOption func(*tableOptions)
 
-// WithTableOnChanged registers a callback fired after a change that
-// altered the hardware route of at least one merged nexthop.
+// WithTableOnChanged registers a callback for merged forwarding changes.
 //
-// A change leaving the merged hardware routes intact, such as a state
-// refresh or one in a source shadowed by a higher-priority entry, does not
-// fire it. The callback runs outside the table lock and may read the
-// table, while changing it from there recurses.
+// The callback runs outside the table lock and may read the table.
+// Changes hidden by a higher-priority source never trigger it.
 func WithTableOnChanged(fn func()) TableOption {
 	return func(o *tableOptions) {
 		o.OnChanged = fn
 	}
 }
 
+// WithTableConnectedHosts includes changes in direct forwarding eligibility
+// when deciding whether to notify the operator.
+func WithTableConnectedHosts(enabled bool) TableOption {
+	return func(o *tableOptions) {
+		o.ConnectedHosts = enabled
+	}
+}
+
 type tableOptions struct {
-	OnChanged func()
+	ConnectedHosts bool
+	OnChanged      func()
 }
 
 func newTableOptions() *tableOptions {
@@ -79,9 +85,9 @@ type NeighTable struct {
 	// sources maps source name to its NeighSource.
 	sources map[string]*NeighSource
 	// merged is the final merged cache that consumers read via View().
-	merged *NexthopCache
-	// onChanged fires after a mutation changed the merged hardware routes.
-	onChanged func()
+	merged         *NexthopCache
+	connectedHosts bool
+	onChanged      func()
 }
 
 // NewNeighTable creates a new empty NeighTable.
@@ -92,9 +98,10 @@ func NewNeighTable(options ...TableOption) *NeighTable {
 	}
 
 	return &NeighTable{
-		sources:   map[string]*NeighSource{},
-		merged:    rcucache.NewEmptyCache[netip.Addr, NeighbourEntry](),
-		onChanged: opts.OnChanged,
+		sources:        map[string]*NeighSource{},
+		merged:         rcucache.NewEmptyCache[netip.Addr, NeighbourEntry](),
+		onChanged:      opts.OnChanged,
+		connectedHosts: opts.ConnectedHosts,
 	}
 }
 
@@ -272,7 +279,7 @@ func (m *NeighTable) SwapSourceContext(ctx context.Context, name string, entries
 }
 
 // update applies a change to one source, re-merges, and fires the change
-// hook once the lock is released when the merged hardware routes differ.
+// hook once the lock is released when forwarding changes.
 //
 // A failed change neither re-merges nor fires the hook.
 func (m *NeighTable) update(fn func() error) error {
@@ -300,7 +307,7 @@ func (m *NeighTable) updateAndMerge(fn func() error) (bool, error) {
 }
 
 // rebuildMergedCacheLocked rebuilds the merged cache from all sources and
-// reports whether the hardware route of any merged nexthop changed.
+// reports whether forwarding changed for any merged nexthop.
 //
 // Must be called with m.mu held.
 func (m *NeighTable) rebuildMergedCacheLocked() bool {
@@ -316,21 +323,22 @@ func (m *NeighTable) rebuildMergedCacheLocked() bool {
 		}
 	}
 
-	changed := !sameHardwareRoutes(m.merged.View(), merged)
+	changed := !m.sameForwarding(merged)
 	m.merged.Swap(merged)
 	return changed
 }
 
-// sameHardwareRoutes compares the only projection a forwarding table is
-// built from: which nexthops resolve, and to what hardware route.
-func sameHardwareRoutes(before NexthopCacheView, after map[netip.Addr]NeighbourEntry) bool {
+// sameForwarding ignores state refreshes that preserve host eligibility.
+func (m *NeighTable) sameForwarding(after map[netip.Addr]NeighbourEntry) bool {
+	before := m.merged.View()
 	if before.Len() != len(after) {
 		return false
 	}
 
 	for addr, entry := range after {
 		previous, ok := before.Lookup(addr)
-		if !ok || previous.HardwareRoute != entry.HardwareRoute {
+		if !ok || previous.HardwareRoute != entry.HardwareRoute ||
+			(m.connectedHosts && previous.State.UsableForHost() != entry.State.UsableForHost()) {
 			return false
 		}
 	}

@@ -12,6 +12,17 @@ type NeighbourState int
 // NeighbourStatePermanent represents a permanent (static) neighbour.
 const NeighbourStatePermanent = NeighbourState(netlink.NUD_PERMANENT)
 
+// UsableForHost reports whether a neighbour can forward direct traffic.
+// A failed or incomplete neighbour can still carry a stale MAC address.
+func (m NeighbourState) UsableForHost() bool {
+	switch m {
+	case netlink.NUD_REACHABLE, netlink.NUD_STALE, netlink.NUD_DELAY, netlink.NUD_PROBE, netlink.NUD_PERMANENT:
+		return true
+	default:
+		return false
+	}
+}
+
 // String returns string representation of this state.
 func (m NeighbourState) String() string {
 	switch m {

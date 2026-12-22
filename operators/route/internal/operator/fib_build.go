@@ -18,7 +18,7 @@ type FIBEntry struct {
 	Nexthops []neigh.HardwareRoute
 }
 
-// FIB is the complete forwarding table for one module config.
+// FIB holds the ordinary routes for one module config.
 type FIB struct {
 	// Name is the module config name this FIB belongs to.
 	Name string
@@ -47,6 +47,10 @@ type FIBBuildStats struct {
 	// FilteredRoutes counts eligible routes dropped because a better route
 	// of the same source exists.
 	FilteredRoutes int
+	// HostsV4 and HostsV6 count the directly connected hosts derived from
+	// the neighbour view.
+	HostsV4 int
+	HostsV6 int
 }
 
 // BuildFIB resolves a RIB dump against the complete neighbour snapshot and
@@ -126,4 +130,13 @@ func BuildFIB(
 	}
 
 	return FIB{Entries: entries}, stats
+}
+
+// forwardableHostAddress reports whether packets are ever routed to the
+// address: link-local, multicast and unspecified addresses are not.
+func forwardableHostAddress(address netip.Addr) bool {
+	return address.IsValid() &&
+		!address.IsUnspecified() &&
+		!address.IsLinkLocalUnicast() &&
+		!address.IsMulticast()
 }
