@@ -360,6 +360,11 @@ func newRuleset(rules []ACLRule, devices [][]uint32) *ruleset {
 	}
 	for idx := range rules {
 		source := &rules[idx]
+		// Keep the target and counter, but exclude an empty device set
+		// from every projection before compiling the other attributes.
+		if len(devices[idx]) == 0 {
+			continue
+		}
 		converted := &set.Rules[idx]
 		converted.Devices = devices[idx]
 		for _, network := range source.Src4s {

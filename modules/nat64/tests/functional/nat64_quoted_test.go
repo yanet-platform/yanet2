@@ -1142,6 +1142,7 @@ func Test_NAT64_DropsTheOptionsOfAnIPv4Packet(t *testing.T) {
 func protocolRules(protocol uint8) []aclshm.ACLRule {
 	allow := aclshm.ACLRule{
 		Kind:        aclshm.RuleKindL3,
+		Devices:     filter.Devices{{Name: "*"}},
 		Actions:     []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Src4s:       []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Dst4s:       []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -1152,6 +1153,7 @@ func protocolRules(protocol uint8) []aclshm.ACLRule {
 	}
 	return append([]aclshm.ACLRule{allow}, aclshm.ACLRule{
 		Kind:        aclshm.RuleKindL3,
+		Devices:     filter.Devices{{Name: "*"}},
 		Actions:     []aclshm.ACLAction{{Kind: aclshm.ActionDeny}},
 		Src4s:       []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Dst4s:       []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},

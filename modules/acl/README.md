@@ -48,7 +48,11 @@ three kinds. A condition outside the declared layers rejects the update.
 | `RULE_KIND_L3` | Device, IP address pair, IP protocol numbers and optional fragment offset |
 | `RULE_KIND_L4` | Device, IP address pair and typed transport headers with ports for TCP and UDP |
 
-An empty device list selects every device. For each IP family, specify both
+An omitted or empty device list matches nothing at every layer. To match
+all devices, set `devices: [{name: "*"}]`. Update existing rules that
+relied on an implicit wildcard before upgrading.
+
+For each IP family, specify both
 sources and destinations. Use `0.0.0.0/0` or `::/0` for an unrestricted side.
 
 ### Device selectors
@@ -56,7 +60,9 @@ sources and destinations. Use `0.0.0.0/0` or `::/0` for an unrestricted side.
 Each `devices[].name` matches a whole logical device name, case sensitively.
 A rule matches if any selector matches. For example, `kni0.802` satisfies
 both selectors below. If separate rules match the same device, the usual
-ACL rule order applies.
+ACL rule order applies. A single empty name (`devices: [{name: ""}]`)
+selects the fallback class for devices that match no other selector in the
+configuration. This differs from an empty list.
 
 ```yaml
 devices:
@@ -93,6 +99,7 @@ It needs no TCP header.
 ```yaml
 rules:
   - kind: RULE_KIND_L3
+    devices: [{name: "*"}]
     sources4: [0.0.0.0/0]
     destinations4: [0.0.0.0/0]
     proto_ranges: [{from: 6, to: 6}]
@@ -110,6 +117,7 @@ even when both port sets cover every port.
 ```yaml
 rules:
   - kind: RULE_KIND_L4
+    devices: [{name: "*"}]
     sources4: [10.0.0.0/8]
     destinations4: [0.0.0.0/0]
     transports:

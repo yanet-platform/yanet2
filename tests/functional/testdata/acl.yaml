@@ -25,7 +25,7 @@ rules:
   - kind: RULE_KIND_L4
     actions:
       - kind: ACTION_KIND_PASS
-    devices: []
+    devices: [{name: "*"}]
     dst_port_ranges:
       - from: 150
         to: 450
@@ -47,7 +47,7 @@ rules:
   - kind: RULE_KIND_L4
     actions:
       - kind: ACTION_KIND_DENY
-    devices: []
+    devices: [{name: "*"}]
     dst_port_ranges:
       - from: 600
         to: 600

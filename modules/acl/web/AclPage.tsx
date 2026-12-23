@@ -326,7 +326,7 @@ const AclPage: React.FC = () => {
         getLabel: (it) => `Rule ${it.index + 1}${it.counter ? ` · ${it.counter}` : ''}`,
         getSub: (it) => {
             const rule = it.rule;
-            const devices = (rule.devices ?? []).map(d => d.name ?? '').filter(Boolean);
+            const devices = (rule.devices ?? []).map(d => d.name || '""');
             return devices.join(', ');
         },
         searchText: (it) => it.searchText,

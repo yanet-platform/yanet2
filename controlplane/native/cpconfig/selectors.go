@@ -23,8 +23,8 @@ const linkWidth = len(layout.CpModuleDevice{}.Name)
 // LinkDeviceSelectors finalizes a module's match devices after its exact
 // routing targets. The returned IDs feed every projection of CompileDevice.
 //
-// Call once with all match rules. A list is a union and an empty list
-// matches all devices. With globs, only LinkDevice IDs may index targets.
+// Call once with all match rules. Exclude empty unions from every
+// projection. With globs, only LinkDevice IDs may index targets.
 func LinkDeviceSelectors(module *layout.CpModule, rules []filter.Devices) ([][]uint32, error) {
 	var names []string
 	indexes := map[string]int{}

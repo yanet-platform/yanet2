@@ -639,6 +639,9 @@ func preferredDatasetDevice(rules []aclshm.ACLRule) string {
 	nameHits := map[string]int{}
 	for _, rule := range rules {
 		for _, ruleDevice := range rule.Devices {
+			if ruleDevice.Name == "*" {
+				continue
+			}
 			nameHits[ruleDevice.Name]++
 			if nameHits[ruleDevice.Name] > nameHits[device] {
 				device = ruleDevice.Name
@@ -657,9 +660,16 @@ func datasetBenchSetup(b *testing.B, devices []string) *datasetBenchState {
 	name := "acl-dataset-bench"
 	if len(devices) == 0 {
 		devices = []string{preferredDatasetDevice(rules)}
+		if os.Getenv("ACL_DATASET_RULES") == "" {
+			for idx := range rules {
+				rules[idx].Devices = filter.Devices{{Name: "*"}}
+			}
+		}
 	} else {
 		name = "acl-dataset-topo"
-		assignDatasetTopoDevices(rules)
+		if os.Getenv("ACL_DATASET_RULES") == "" {
+			assignDatasetTopoDevices(rules)
+		}
 	}
 	packets, err := datasetBenchPackets(b, rules)
 	require.NoError(b, err)

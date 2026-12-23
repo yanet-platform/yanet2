@@ -111,6 +111,7 @@ const YamlIO: React.FC<YamlIOProps> = ({ configName, rules, onImport, disabled }
             importPlaceholder={
                 'rules:\n' +
                 '  - kind: RULE_KIND_L4\n' +
+                '    devices: [{name: "*"}]\n' +
                 '    src_port_ranges: [{from: 0, to: 65535}]\n' +
                 '    srcs:\n' +
                 '      - 192.0.2.0/24\n' +

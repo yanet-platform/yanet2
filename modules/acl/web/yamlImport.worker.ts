@@ -101,8 +101,10 @@ const convertRow = (r: unknown): Rule => {
     const devicesRaw = Array.isArray(row.devices) ? row.devices as unknown[] : [];
     const devices = devicesRaw
         .filter((d): d is Record<string, unknown> => !!d && typeof d === 'object')
-        .map(d => ({ name: typeof d['name'] === 'string' ? d['name'] : '' }))
-        .filter(d => d.name !== '');
+        .map(d => {
+            if (typeof d['name'] !== 'string') throw new Error('A device selector must have a string name');
+            return { name: d['name'] };
+        });
     const counter = typeof row.counter === 'string' ? row.counter : undefined;
 
     const actionsRaw = Array.isArray(row.actions) ? row.actions as unknown[] : [];

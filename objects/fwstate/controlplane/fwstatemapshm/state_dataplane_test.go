@@ -64,11 +64,13 @@ func newStateDataplane(t *testing.T) *stateDataplane {
 	acl, err := aclshm.NewConfig(owner, "acl0", []aclshm.ACLRule{
 		{
 			Kind:    aclshm.RuleKindL3,
+			Devices: filter.Devices{{Name: "*"}},
 			Actions: []aclshm.ACLAction{{Kind: aclshm.ActionCreateState}, {Kind: aclshm.ActionAllow}},
 			Src4s:   host("10.0.0.1"), Dst4s: host("10.0.0.2"), ProtoRanges: udp,
 		},
 		{
 			Kind:    aclshm.RuleKindL3,
+			Devices: filter.Devices{{Name: "*"}},
 			Actions: []aclshm.ACLAction{{Kind: aclshm.ActionCheckState}, {Kind: aclshm.ActionDeny}},
 			Src4s:   host("10.0.0.2"), Dst4s: host("10.0.0.1"), ProtoRanges: udp,
 		},

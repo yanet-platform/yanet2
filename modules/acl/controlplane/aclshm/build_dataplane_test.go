@@ -255,7 +255,7 @@ func Test_UpdateModules_RefusesSlicePastItsExtents(t *testing.T) {
 	// Only IPv6 networks longer than 64 bits fill the table that joins the
 	// halves of an address.
 	host6 := []xnetip.BiContiguous{xnetip.MustParseBiContiguous("2001:db8:1::1/128")}
-	rules := append(mixedRules(), aclshm.ACLRule{Kind: aclshm.RuleKindL3, ProtoRanges: anyProtos, Actions: counted(aclshm.ActionAllow), Src6s: host6, Dst6s: host6})
+	rules := append(mixedRules(), aclshm.ACLRule{Kind: aclshm.RuleKindL3, Devices: filter.Devices{{Name: "*"}}, ProtoRanges: anyProtos, Actions: counted(aclshm.ActionAllow), Src6s: host6, Dst6s: host6})
 	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "")
 	require.NoError(t, err)
 
@@ -317,7 +317,7 @@ func benchmarkRules(count int) []aclshm.ACLRule {
 	rules := make([]aclshm.ACLRule, 0, count)
 	for idx := range count - 1 {
 		rule := aclshm.ACLRule{
-			Kind:       aclshm.RuleKindL4,
+			Kind: aclshm.RuleKindL4, Devices: filter.Devices{{Name: "*"}},
 			Actions:    allow,
 			Counter:    fmt.Sprintf("rule%d", idx%64),
 			Src4s:      []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4(fmt.Sprintf("10.%d.%d.0/24", idx/256%256, idx%256))},
@@ -338,7 +338,7 @@ func benchmarkRules(count int) []aclshm.ACLRule {
 		rules = append(rules, rule)
 	}
 	return append(rules, aclshm.ACLRule{
-		Kind:    aclshm.RuleKindL3,
+		Kind: aclshm.RuleKindL3, Devices: filter.Devices{{Name: "*"}},
 		Actions: deny, Counter: "rest",
 		Src4s: any4, Dst4s: any4, Src6s: any6, Dst6s: any6,
 		ProtoRanges: anyProtos,
@@ -401,6 +401,7 @@ func Test_NewConfig_ExplicitLayers(t *testing.T) {
 		{Kind: aclshm.RuleKindL2, Counter: "fallback"},
 	}
 	for idx := range rules {
+		rules[idx].Devices = filter.Devices{{Name: "*"}}
 		rules[idx].Actions = counted(aclshm.ActionAllow)
 	}
 	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "")
@@ -487,4 +488,32 @@ func Test_NewConfig_DeviceFallback(t *testing.T) {
 	_, err = dataplane.Round(0, 1, frame)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), dataplane.ruleCount(t, "l2"))
+}
+
+// Test_NewConfig_EmptyDevices verifies that no layer can match an omitted
+// device list and that an explicit star still reaches both devices.
+func Test_NewConfig_EmptyDevices(t *testing.T) {
+	dataplane := newACLDataplane(t)
+	rules := []aclshm.ACLRule{
+		{Kind: aclshm.RuleKindL2, Counter: "empty l2"},
+		{Kind: aclshm.RuleKindL3, Counter: "empty l3", Src4s: any4, Dst4s: any4, ProtoRanges: anyProtos},
+		{Kind: aclshm.RuleKindL4, Counter: "empty l4", Devices: filter.Devices{}, Src4s: any4, Dst4s: any4, Transports: []*aclpb.Transport{udpHeader}, SrcPortRanges: anyPorts, DstPortRanges: anyPorts},
+		{Kind: aclshm.RuleKindL2, Counter: "all", Devices: filter.Devices{{Name: "*"}}},
+	}
+	for idx := range rules {
+		rules[idx].Actions = counted(aclshm.ActionAllow)
+	}
+	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "")
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
+	dataplane.publishTopology(t)
+	frame := udpFrame(t, ipv4("10.1.1.1", "192.0.2.1", layers.IPProtocolUDP), 100, 200)
+	for _, port := range []uint16{0, 1} {
+		_, err := dataplane.Round(0, port, frame)
+		require.NoError(t, err)
+	}
+	require.Equal(t, uint64(2), dataplane.ruleCount(t, "all"))
+	for _, rule := range rules[:3] {
+		require.Zero(t, dataplane.ruleCount(t, rule.Counter))
+	}
 }

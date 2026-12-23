@@ -6,14 +6,23 @@ import { RuleKind, FragmentKind } from '@yanet/core/api/acl';
 
 const ip: Rule = {
     kind: RuleKind.RULE_KIND_L4,
+    devices: [{ name: '*' }],
     sources4: ['10.0.0.0/8'],
     destinations4: ['0.0.0.0/0'],
 };
 
 describe('explicit ACL conditions', () => {
-    it('L2 accepts an empty device list', () => {
+    it('L2 requires an explicit wildcard to match all devices', () => {
         const rule = { kind: RuleKind.RULE_KIND_L2 };
+        expect(expandRule(rule).isDead).toBe(true);
+        expect(expandRule({ ...rule, devices: [] }).isDead).toBe(true);
+        expect(expandRule({ ...rule, devices: [{ name: '*' }] }).isDead).toBe(false);
+    });
+
+    it('preserves the fallback selector through editing', () => {
+        const rule = { kind: RuleKind.RULE_KIND_L2, devices: [{ name: '' }] };
         expect(expandRule(rule).isDead).toBe(false);
+        expect(draftToRule(ruleToDraft(rule)).devices).toEqual(rule.devices);
     });
 
     it.each([RuleKind.RULE_KIND_L3, RuleKind.RULE_KIND_L4])(
