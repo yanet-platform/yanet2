@@ -340,7 +340,8 @@ func Test_Counters_WorkerFieldsAndMetrics(t *testing.T) {
 	harness := newCountersHarness(t, 1)
 	instance := harness.Instance()
 	for name, values := range map[string][]uint64{
-		"iterations": {10}, "rx": {11, 12}, "tx": {13, 14},
+		"stage_ticks": {21, 22, 23, 24, 25, 26, 27, 28},
+		"iterations":  {10}, "rx": {11, 12}, "tx": {13, 14},
 		"remote_rx": {15, 150}, "remote_tx": {16, 160},
 		"local_tx_drops": {17}, "remote_tx_drops": {18},
 		"rx_chained_drops": {19}, "disposed": {20},
@@ -374,7 +375,11 @@ func Test_Counters_WorkerFieldsAndMetrics(t *testing.T) {
 		WorkerIdx: 0, CoreId: 7, DeviceId: 3, QueueId: 4,
 		MaxBurstSize: worker.RxBurstSize,
 		RxBursts:     make([]uint64, worker.RxBurstSize+1),
-		Iterations:   10, RxPackets: 11, RxBytes: 12, TxPackets: 13, TxBytes: 14,
+		StageTicks: []*ynpb.WorkerStageTicks{
+			{Stage: "prepare", Ticks: 21}, {Stage: "ingress", Ticks: 22}, {Stage: "pipeline", Ticks: 23}, {Stage: "rx", Ticks: 24},
+			{Stage: "tx", Ticks: 25}, {Stage: "remote", Ticks: 26}, {Stage: "cleanup", Ticks: 27}, {Stage: "dispose", Ticks: 28},
+		},
+		Iterations: 10, RxPackets: 11, RxBytes: 12, TxPackets: 13, TxBytes: 14,
 		RemoteRxPackets: 15, RemoteTxPackets: 16,
 		LocalTxDrops: 17, RemoteTxDrops: 18, RxChainedDrops: 19, Disposed: 20,
 		RxMempool: &ynpb.WorkerRxMempool{Capacity: 100, Available: 40},
@@ -397,6 +402,13 @@ func Test_Counters_WorkerFieldsAndMetrics(t *testing.T) {
 		require.NotNil(t, metric, name)
 		require.Equal(t, value, metric.GetCounter(), name)
 	}
+	for _, stage := range response.Workers[0].StageTicks {
+		labels["stage"] = stage.Stage
+		metric := metricByExactLabels(t, metrics, "worker_stage_ticks", labels)
+		require.NotNil(t, metric, stage.Stage)
+		require.Equal(t, stage.Ticks, metric.GetCounter(), stage.Stage)
+	}
+	delete(labels, "stage")
 	histogram := metricByExactLabels(t, metrics, "worker_rx_bursts", labels).GetHistogram()
 	require.NotNil(t, histogram)
 	require.Equal(t, uint64(8), histogram.TotalCount)

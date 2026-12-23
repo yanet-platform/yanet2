@@ -38,6 +38,30 @@ since the counters were reset:
   under the single-segment pipeline invariant.
 - `worker_rx_bursts` (histogram) — RX poll size distribution.
 
+### Worker stage timing
+
+`worker_stage_ticks` counts elapsed timestamp counter (TSC) ticks per
+worker and `stage`. Each round includes empty polls. Older dataplanes omit
+this metric. The workers CLI and API report the same cumulative values.
+
+| Stage | Work |
+| --- | --- |
+| `prepare` | Update time, sample pools when due and acknowledge the configuration. |
+| `ingress` | Parse and schedule the previous batch, or discard it before configuration. |
+| `pipeline` | Check deadlines and run ready entries. |
+| `rx` | Poll queues and prefetch the next batch. |
+| `tx` | Reclaim outgoing pipes, transmit local packets and flush remote batches. |
+| `remote` | Drain incoming pipes and transmit their packets. |
+| `cleanup` | Ask the driver to reclaim completed TX descriptors. |
+| `dispose` | Free dropped packets and recycle the packet front. |
+
+Before configuration, workers skip `pipeline` and `dispose`. Divide a
+stage's tick delta by the worker's iteration delta for average ticks per
+round, or by the sum of all stage deltas for its share of elapsed time.
+Use the TSC frequency to convert ticks to seconds. Timings include
+instrumentation and time spent descheduled. Adjacent stages share an
+unfenced timestamp, so short stages can include overlapping work.
+
 ### RX packet pool gauges
 
 Gauges report the occupancy of each worker's RX mempool, the pool packet

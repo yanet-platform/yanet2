@@ -377,7 +377,11 @@ worker_write(
 	while ((failed_packet = packet_list_pop(&failed)) != NULL) {
 		packet_front_output(packet_front, failed_packet);
 	}
+}
 
+static void
+worker_drain_remote(struct dataplane_worker *worker) {
+	struct worker_write_ctx *ctx = &worker->write_ctx;
 	// Read incoming mbufs from remote workers and write them to the
 	// queue each pipe is bound for
 	for (uint32_t pipe_idx = 0; pipe_idx < ctx->rx_pipe_count; ++pipe_idx) {
@@ -391,7 +395,10 @@ worker_write(
 			&rx_pipe->pipe, worker_tx_transmit_cb, &target
 		);
 	}
+}
 
+static void
+worker_tx_cleanup(struct dataplane_worker *worker) {
 	// Give the PMD a chance to reclaim completed TX descriptors even
 	// when no packet was transmitted this round. On virtio this is the
 	// only way to drain the accepted-but-unreclaimed tail of the last
@@ -410,63 +417,73 @@ worker_write(
 }
 
 static void
-worker_loop_round(struct dataplane_worker *worker) {
-	uint64_t current_time_ns = tsc_clock_ticks_to_time_ns(
-		&worker->dp_worker->clock, rte_rdtsc()
-	);
+worker_dispose(
+	struct dataplane_worker *worker, struct packet_front *packet_front
+) {
+	packet_front_drop_output(packet_front);
+	*(worker->dp_worker->disposed_count) += packet_front->drop_count;
+	dataplane_drop_packets(worker->dataplane, &packet_front->drop);
+	packet_front_recycle(packet_front);
+}
+
+// Keep memory accesses on their side of the timestamp without
+// serializing the processor at each boundary.
+static inline uint64_t
+worker_stage_end(uint64_t *ticks, enum worker_stage stage, uint64_t start) {
+	rte_compiler_barrier();
+	uint64_t end = rte_rdtsc();
+	rte_compiler_barrier();
+	return worker_stage_finish(ticks, stage, start, end);
+}
+
+// Each boundary closes one stage and opens the next. The last boundary
+// also supplies the clock for the next round.
+static inline uint64_t
+worker_loop_round(struct dataplane_worker *worker, uint64_t start) {
+	uint64_t *ticks = worker->stage_ticks;
+	uint64_t current_time_ns =
+		tsc_clock_ticks_to_time_ns(&worker->dp_worker->clock, start);
 	worker_rx_pool_sampler_sample(
 		&worker->rx_pool_sampler, current_time_ns
 	);
 	struct worker_round round =
 		worker_round_prepare(worker->dp_worker, current_time_ns);
-	struct config_gen_ectx *config_gen_ectx = round.config_gen_ectx;
+	struct config_gen_ectx *config = round.config_gen_ectx;
+	start = worker_stage_end(ticks, WORKER_STAGE_PREPARE, start);
 
-	// No configuration has been installed yet (startup): free the
-	// staged batches and keep the rings drained.
-	//
-	// The batches polled during the last configuration-less round are the
-	// only pre-configuration traffic that survives the transition, and
-	// they are parsed by a round that already holds the new configuration,
-	// never stale. The write side still runs to drain remote rx pipes
-	// and reclaim tx pipes.
-	if (config_gen_ectx == NULL) {
+	struct packet_front empty;
+	struct packet_front *front;
+	bool landed = false;
+	if (config != NULL) {
+		front = &config->packet_front;
+		worker_process_staged(worker, config);
+		start = worker_stage_end(ticks, WORKER_STAGE_INGRESS, start);
+		landed = worker_pipeline_round(worker->dp_worker, config);
+		start = worker_stage_end(ticks, WORKER_STAGE_PIPELINE, start);
+	} else {
+		// Before configuration, discard the previous batch but keep
+		// polling and servicing remote traffic. Only the final batch
+		// can cross into the first configured round.
 		worker_drop_staged(worker);
-
-		struct packet_front packet_front;
-		packet_front_init(&packet_front);
-
-		worker_rx_stage(worker);
-
-		// The empty front means the backing table is never read; the
-		// write side still runs to drain remote rx pipes and reclaim
-		// tx pipes.
-		worker_write(worker, NULL, &packet_front, false);
-		return;
+		packet_front_init(&empty);
+		front = &empty;
+		start = worker_stage_end(ticks, WORKER_STAGE_INGRESS, start);
 	}
 
-	struct packet_front *packet_front = &config_gen_ectx->packet_front;
-
-	worker_process_staged(worker, config_gen_ectx);
-
-	bool tx_buckets_filled =
-		worker_pipeline_round(worker->dp_worker, config_gen_ectx);
-
-	// Poll the next batches and warm their lines just before the
-	// transmit: parsing waits for the next round, so the prefetches
-	// overlap the whole transmit instead of stalling the parse.
+	// Prefetch the next batch before transmit to hide parse latency.
 	worker_rx_stage(worker);
-
-	worker_write(worker, config_gen_ectx, packet_front, tx_buckets_filled);
-
-	/*
-	 * `output` now contains failed-to-transmit packets which should be
-	 * freed.
-	 */
-	packet_front_drop_output(packet_front);
-
-	*(worker->dp_worker->disposed_count) += packet_front->drop_count;
-	dataplane_drop_packets(worker->dataplane, &packet_front->drop);
-	packet_front_recycle(packet_front);
+	start = worker_stage_end(ticks, WORKER_STAGE_RX, start);
+	worker_write(worker, config, front, landed);
+	start = worker_stage_end(ticks, WORKER_STAGE_TX, start);
+	worker_drain_remote(worker);
+	start = worker_stage_end(ticks, WORKER_STAGE_REMOTE, start);
+	worker_tx_cleanup(worker);
+	start = worker_stage_end(ticks, WORKER_STAGE_CLEANUP, start);
+	if (config == NULL) {
+		return start;
+	}
+	worker_dispose(worker, front);
+	return worker_stage_end(ticks, WORKER_STAGE_DISPOSE, start);
 }
 
 static void *
@@ -492,8 +509,9 @@ worker_thread_start(void *arg) {
 		    rte_strerror(rte_errno));
 	}
 
+	uint64_t start = rte_rdtsc();
 	while (1) {
-		worker_loop_round(worker);
+		start = worker_loop_round(worker, start);
 	}
 
 	return NULL;

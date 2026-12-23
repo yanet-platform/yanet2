@@ -76,6 +76,13 @@ message WorkerAssignment {
   uint32 weight = 3;
 }
 
+message WorkerStageTicks {
+  // Worker round stage name.
+  string stage = 1;
+  // Cumulative elapsed timestamp counter ticks, including idle rounds.
+  uint64 ticks = 2;
+}
+
 message WorkerCounter {
   // Stable worker index in the dataplane worker table.
   uint32 worker_idx = 1;
@@ -132,6 +139,8 @@ message WorkerCounter {
   // multi-assignment workers; device_id/queue_id above then carry the
   // single polled pair.
   repeated WorkerAssignment assignments = 18;
+  // Empty when the dataplane or control plane predates stage timing.
+  repeated WorkerStageTicks stage_ticks = 20;
 }
 
 // Requests a snapshot of raw cumulative per-port extended stats counters.

@@ -304,6 +304,35 @@ check_sampler_interval(struct dp_config *dp_config) {
 	return TEST_SUCCESS;
 }
 
+// Verifies that a boundary is shared, each stage accumulates independently
+// across wraparound, and another worker's counters stay untouched.
+static int
+check_stage_ticks(struct dp_config *dp_config) {
+	uint64_t id = lookup_id(&dp_config->worker_counters, "stage_ticks");
+	uint64_t *ticks = worker_counter_slot(dp_config, 0, id);
+	uint64_t *other = worker_counter_slot(dp_config, 1, id);
+	TEST_ASSERT_NOT_NULL(ticks, "missing stage counters");
+	TEST_ASSERT_NOT_NULL(other, "missing second worker counters");
+	uint64_t start = UINT64_MAX - 1;
+	for (unsigned round = 0; round < 2; ++round) {
+		for (unsigned stage = 0; stage < WORKER_STAGE_COUNT; ++stage) {
+			start = worker_stage_finish(
+				ticks, stage, start, start + stage + 1
+			);
+		}
+	}
+	TEST_ASSERT_EQUAL(
+		WORKER_STAGE_COUNT * (WORKER_STAGE_COUNT + 1) - 2,
+		start,
+		"lost boundary"
+	);
+	for (unsigned stage = 0; stage < WORKER_STAGE_COUNT; ++stage) {
+		TEST_ASSERT_EQUAL(2 * (stage + 1), ticks[stage], "stage total");
+		TEST_ASSERT_EQUAL(0, other[stage], "shared worker total");
+	}
+	return TEST_SUCCESS;
+}
+
 int
 main(void) {
 	log_enable_name("debug");
@@ -331,6 +360,9 @@ main(void) {
 	}
 	if (result == TEST_SUCCESS) {
 		result = check_slot_bounds(dp_config);
+	}
+	if (result == TEST_SUCCESS) {
+		result = check_stage_ticks(dp_config);
 	}
 	if (result == TEST_SUCCESS) {
 		result = check_sampler_interval(dp_config);

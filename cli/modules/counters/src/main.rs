@@ -319,6 +319,12 @@ fn format_worker_counters(response: &WorkerCountersResponse) {
 
     for worker in &response.workers {
         print_worker_assignments(worker);
+        if !worker.stage_ticks.is_empty() {
+            println!("worker {} stage ticks", worker.worker_idx);
+            for stage in &worker.stage_ticks {
+                println!("  {:<10} {}", stage.stage, stage.ticks);
+            }
+        }
         print_worker_histogram(worker);
     }
 }
