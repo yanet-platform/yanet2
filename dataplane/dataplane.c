@@ -650,9 +650,10 @@ dataplane_init(
 	}
 
 	// FIXME: handle errors
-	int mem_fd = open(
-		config->storage, O_CREAT | O_TRUNC | O_CLOEXEC | O_RDWR, S_IRUSR | S_IWUSR
-	);
+	int mem_fd =
+		open(config->storage,
+		     O_CREAT | O_TRUNC | O_CLOEXEC | O_RDWR,
+		     S_IRUSR | S_IWUSR);
 	if (mem_fd < 0) {
 		LOG(ERROR,
 		    "failed to open storage at %s: %s",
