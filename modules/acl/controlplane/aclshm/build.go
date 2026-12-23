@@ -105,8 +105,8 @@ var targetActions = map[uint32]uint64{
 	ActionLog:         layout.AclActionLog,
 }
 
-// NewConfig builds an ACL configuration of the rules in the agent's
-// memory.
+// NewConfig builds an ACL in the agent's memory. It uses RFC tables by
+// default.
 //
 // The configuration matches packets against the rules, first match
 // winning, and links the fwstate maps of the names given, none for an
@@ -118,7 +118,20 @@ var targetActions = map[uint32]uint64{
 // what the build took, the block included, and unlinks its memory
 // contexts; an exhausted agent fails with the allocator's out-of-memory
 // error.
-func NewConfig(owner *agent.Agent, name string, rules []ACLRule, fw4MapName, fw6MapName string) (_ *layout.CpModule, err error) {
+func NewConfig(
+	owner *agent.Agent,
+	name string,
+	rules []ACLRule,
+	fw4MapName, fw6MapName string,
+	options ...Option,
+) (_ *layout.CpModule, err error) {
+	settings := buildOptions{Classifier: ClassifierRFC}
+	for _, option := range options {
+		option(&settings)
+	}
+	if err := settings.Classifier.Validate(); err != nil {
+		return nil, err
+	}
 	if err := cpconfig.CheckModuleNames(moduleType, name); err != nil {
 		return nil, err
 	}
@@ -156,7 +169,7 @@ func NewConfig(owner *agent.Agent, name string, rules []ACLRule, fw4MapName, fw6
 		*ids[idx] = id
 	}
 
-	if err := compileRules(config, rules, fw4MapName, fw6MapName); err != nil {
+	if err := compileRules(config, rules, fw4MapName, fw6MapName, settings.Classifier); err != nil {
 		return nil, fmt.Errorf("compile acl module %q: %w", name, err)
 	}
 	return &config.CpModule, nil
@@ -203,7 +216,7 @@ func checkRequest(rules []ACLRule, fw4MapName, fw6MapName string) error {
 // their counters, builds the l2, IPv4 and IPv6 classifiers and filters
 // within the timed span, and links the fwstate maps last. A failure
 // leaves what it built for the destroy.
-func compileRules(config *layout.AclModuleConfig, rules []ACLRule, fw4MapName, fw6MapName string) error {
+func compileRules(config *layout.AclModuleConfig, rules []ACLRule, fw4MapName, fw6MapName string, classifier Classifier) error {
 	module := &config.CpModule
 	devices, err := linkDevices(module, rules)
 	if err != nil {
@@ -213,7 +226,7 @@ func compileRules(config *layout.AclModuleConfig, rules []ACLRule, fw4MapName, f
 		return err
 	}
 
-	set := newRuleset(rules, devices)
+	set := newRuleset(rules, devices, classifier)
 	start := time.Now()
 	if err := buildL2(config, set); err != nil {
 		return fmt.Errorf("init filter_l2: %w", err)
@@ -307,7 +320,8 @@ func buildTargets(config *layout.AclModuleConfig, rules []ACLRule) error {
 // ruleset is the rules as the classifier attributes read them, with the
 // projections the paths select.
 type ruleset struct {
-	Rules []rule
+	Classifier Classifier
+	Rules      []rule
 	// Only declared L2 rules bypass network matching. IP projections
 	// require both address sets of the same family.
 	L2, Has4, Has6 projection
@@ -357,8 +371,8 @@ func takeValues[T any](storage *[]T, count int) []T {
 // newRuleset converts the rules, with the indexes of their linked
 // devices, into the attributes the classifiers compile and the projections
 // the paths select.
-func newRuleset(rules []ACLRule, devices [][]uint32) *ruleset {
-	set := &ruleset{Rules: make([]rule, len(rules))}
+func newRuleset(rules []ACLRule, devices [][]uint32, classifier Classifier) *ruleset {
+	set := &ruleset{Classifier: classifier, Rules: make([]rule, len(rules))}
 	for _, item := range []*projection{
 		&set.L2, &set.Has4, &set.Has6, &set.Plain, &set.TCP, &set.UDP, &set.ICMP,
 		&set.PortsRestricted, &set.TCPVacuous, &set.UDPVacuous,
@@ -531,18 +545,23 @@ func (m *ruleset) Lines(members []bool, side func(*rule) []classify.LineRange) [
 	return out
 }
 
+// ICMPTypes selects the type ranges for the packet's address family.
+func (m *rule) ICMPTypes(protocol uint8) []classify.LineRange {
+	switch protocol {
+	case ipProtoICMPv4:
+		return m.ICMPv4Types
+	case ipProtoICMPv6:
+		return m.ICMPv6Types
+	}
+	return nil
+}
+
 // ICMPLines returns the rules for one ICMP protocol. It marks rules without
 // a type range as absent because the family has no applicable type condition.
 func (m *ruleset) ICMPLines(protocol uint8) []classify.LineRule {
 	lines := make([]classify.LineRule, len(m.Rules))
 	for idx := range m.Rules {
-		var types []classify.LineRange
-		switch protocol {
-		case ipProtoICMPv4:
-			types = m.Rules[idx].ICMPv4Types
-		case ipProtoICMPv6:
-			types = m.Rules[idx].ICMPv6Types
-		}
+		types := m.Rules[idx].ICMPTypes(protocol)
 		lines[idx] = classify.LineRule{Ranges: types, Absent: len(types) == 0}
 	}
 	return lines
@@ -600,8 +619,9 @@ func buildIP4(config *layout.AclModuleConfig, set *ruleset) error {
 	if err != nil {
 		return err
 	}
-	source, destination, err := buildFamily(&config.CpModule, set, device.Stage(), src.Stage(), dst.Stage(), paths4(config), coreTables{
-		Prefix:     "ip4",
+	source, destination, err := buildFamily(&config.CpModule, set, device.Stage(), src.Stage(), dst.Stage(), familyTables{
+		LPM:        &config.Lpm4,
+		Paths:      paths4(config),
 		Members:    set.Has4.Members,
 		IPProto:    &classifier.IpprotoAttr,
 		Nets:       &classifier.NetsJoint,
@@ -647,8 +667,9 @@ func buildIP6(config *layout.AclModuleConfig, set *ruleset) error {
 	if err != nil {
 		return err
 	}
-	source, destination, err := buildFamily(&config.CpModule, set, device.Stage(), src.Stage(), dst.Stage(), paths6(config), coreTables{
-		Prefix:     "ip6",
+	source, destination, err := buildFamily(&config.CpModule, set, device.Stage(), src.Stage(), dst.Stage(), familyTables{
+		LPM:        &config.Lpm6,
+		Paths:      paths6(config),
 		Members:    set.Has6.Members,
 		IPProto:    &classifier.IpprotoAttr,
 		Nets:       &classifier.NetsJoint,
@@ -669,9 +690,11 @@ func buildIP6(config *layout.AclModuleConfig, set *ruleset) error {
 	return dst.Commit(destination)
 }
 
-// coreTables are where a family's core classifier and plain filter go.
-type coreTables struct {
-	Prefix     string
+// familyTables holds a family's shared leaves and the destinations for
+// either its prefix tree or its RFC tables and protocol paths.
+type familyTables struct {
+	LPM        *layout.AclLpm
+	Paths      pathTables
 	Members    []bool
 	IPProto    *layout.ClassifyAttrLine
 	Nets       *layout.ValueTable
@@ -684,17 +707,21 @@ type coreTables struct {
 	PlainCount *uint64
 }
 
-// buildFamily determines which addresses are interchangeable after
-// first-match priority has been resolved on every path.
+// buildFamily returns address remappings for RFC. The prefix tree
+// indexes the original address classes and needs no remapping.
 func buildFamily(
-	module *layout.CpModule, set *ruleset, device, src, dst *classify.Stage, paths pathTables, tables coreTables,
+	module *layout.CpModule, set *ruleset, device, src, dst *classify.Stage, tables familyTables,
 ) ([]uint32, []uint32, error) {
+	if set.Classifier == ClassifierLPM {
+		return nil, nil, buildLPM(&module.Entity, set, device, src, dst, tables)
+	}
+	paths := tables.Paths
 	core, err := buildCore(&module.Entity.MemoryContext, &module.Entity, set, device, src, dst, tables)
 	if err != nil {
 		return nil, nil, err
 	}
 	if err := buildPaths(module, set, core, paths); err != nil {
-		return nil, nil, fmt.Errorf("init the %s paths: %w", tables.Prefix, err)
+		return nil, nil, fmt.Errorf("init the %s paths: %w", paths.Prefix, err)
 	}
 
 	// Keep original representatives so the downstream joints and rule
@@ -711,7 +738,7 @@ func buildFamily(
 //
 // Each transport table already stores identical rows once. On the plain
 // path each whole-byte protocol selects a row of fragment results.
-func coreRepresentatives(tables coreTables, paths pathTables) []uint32 {
+func coreRepresentatives(tables familyTables, paths pathTables) []uint32 {
 	fragments := classify.RowRepresentatives(tables.Root, nil)
 	plain := classify.RowRepresentatives(tables.PlainMid, fragments)
 	return classify.IntersectClasses(
@@ -732,12 +759,13 @@ func coreRepresentatives(tables coreTables, paths pathTables) []uint32 {
 // plain rules onto that into the plain filter's root, which is decoded in
 // place over the plain rules, so a lookup of the root yields the rule.
 // The joints' cells are virtual slices of the entity.
-func buildCore(context *layout.MemoryContext, entity *layout.CpEntity, set *ruleset, device, src, dst *classify.Stage, tables coreTables) (*classify.Stage, error) {
-	nets, err := src.Join(dst, tables.Nets, entity, tables.Prefix+":nets_joint")
+func buildCore(context *layout.MemoryContext, entity *layout.CpEntity, set *ruleset, device, src, dst *classify.Stage, tables familyTables) (*classify.Stage, error) {
+	prefix := tables.Paths.Prefix
+	nets, err := src.Join(dst, tables.Nets, entity, prefix+":nets_joint")
 	if err != nil {
 		return nil, err
 	}
-	mid, err := device.Join(nets, tables.Mid, entity, tables.Prefix+":mid_joint")
+	mid, err := device.Join(nets, tables.Mid, entity, prefix+":mid_joint")
 	if err != nil {
 		return nil, err
 	}
@@ -745,10 +773,10 @@ func buildCore(context *layout.MemoryContext, entity *layout.CpEntity, set *rule
 	if err != nil {
 		return nil, err
 	}
-	if err := ipproto.Commit(tables.IPProto, context, tables.Prefix+":ipproto"); err != nil {
+	if err := ipproto.Commit(tables.IPProto, context, prefix+":ipproto"); err != nil {
 		return nil, err
 	}
-	core, err := mid.Join(ipproto.Stage(), tables.Proto, entity, tables.Prefix+":proto_joint")
+	core, err := mid.Join(ipproto.Stage(), tables.Proto, entity, prefix+":proto_joint")
 	if err != nil {
 		return nil, err
 	}
@@ -757,10 +785,10 @@ func buildCore(context *layout.MemoryContext, entity *layout.CpEntity, set *rule
 	if err != nil {
 		return nil, err
 	}
-	if err := plainProto.Commit(tables.PlainProto, context, tables.Prefix+":plain_ipproto"); err != nil {
+	if err := plainProto.Commit(tables.PlainProto, context, prefix+":plain_ipproto"); err != nil {
 		return nil, err
 	}
-	plainMid, err := core.Join(plainProto.Stage(), tables.PlainMid, entity, tables.Prefix+":plain_proto_joint")
+	plainMid, err := core.Join(plainProto.Stage(), tables.PlainMid, entity, prefix+":plain_proto_joint")
 	if err != nil {
 		return nil, err
 	}
@@ -768,10 +796,10 @@ func buildCore(context *layout.MemoryContext, entity *layout.CpEntity, set *rule
 	if err != nil {
 		return nil, err
 	}
-	if err := fragment.Commit(tables.Fragment, entity, tables.Prefix+":ipfrag"); err != nil {
+	if err := fragment.Commit(tables.Fragment, entity, prefix+":ipfrag"); err != nil {
 		return nil, err
 	}
-	root, err := plainMid.Join(fragment.Stage(), tables.Root, entity, tables.Prefix+":root_joint")
+	root, err := plainMid.Join(fragment.Stage(), tables.Root, entity, prefix+":root_joint")
 	if err != nil {
 		return nil, err
 	}
@@ -837,6 +865,19 @@ func paths6(config *layout.AclModuleConfig) pathTables {
 	}
 }
 
+// buildPorts commits the two port lines and returns their class sets.
+func buildPorts(context *layout.MemoryContext, set *ruleset, members []bool, tables pathTables) (*classify.Stage, *classify.Stage, error) {
+	src := classify.CompilePort(set.Ports(members, func(item *rule) []classify.PortRange { return item.SrcPorts }))
+	if err := src.Commit(&tables.Ports.SrcAttr, context, tables.Prefix+":src_port"); err != nil {
+		return nil, nil, err
+	}
+	dst := classify.CompilePort(set.Ports(members, func(item *rule) []classify.PortRange { return item.DstPorts }))
+	if err := dst.Commit(&tables.Ports.DstAttr, context, tables.Prefix+":dst_port"); err != nil {
+		return nil, nil, err
+	}
+	return src.Stage(), dst.Stage(), nil
+}
+
 // buildPaths builds a family's protocol paths onto its core: the ports
 // pair over the port-restricted rules, the UDP, TCP and ICMP root rule
 // tables, and the without-ports tables of the vacuous port rules, each
@@ -845,15 +886,11 @@ func buildPaths(module *layout.CpModule, set *ruleset, core *classify.Stage, tab
 	context := &module.Entity.MemoryContext
 	name := func(role string) string { return tables.Prefix + ":" + role }
 
-	src := classify.CompilePort(set.Ports(set.PortsRestricted.Members, func(item *rule) []classify.PortRange { return item.SrcPorts }))
-	if err := src.Commit(&tables.Ports.SrcAttr, context, name("src_port")); err != nil {
+	src, dst, err := buildPorts(context, set, set.PortsRestricted.Members, tables)
+	if err != nil {
 		return err
 	}
-	dst := classify.CompilePort(set.Ports(set.PortsRestricted.Members, func(item *rule) []classify.PortRange { return item.DstPorts }))
-	if err := dst.Commit(&tables.Ports.DstAttr, context, name("dst_port")); err != nil {
-		return err
-	}
-	ports, err := src.Stage().Join(dst.Stage(), &tables.Ports.Joint, &module.Entity, name("ports_joint"))
+	ports, err := src.Join(dst, &tables.Ports.Joint, &module.Entity, name("ports_joint"))
 	if err != nil {
 		return err
 	}

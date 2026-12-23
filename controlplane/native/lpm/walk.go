@@ -25,7 +25,7 @@ func pagesOf(tree *layout.Lpm) pages {
 	var extents [][]layout.LpmPage
 	var starts []uint64
 	at := uint64(0)
-	for extent := range sdk.VSliceExtents(pageSlice(tree)) {
+	for extent := range sdk.VSliceExtents(pageSlice(&tree.Pages)) {
 		extents = append(extents, extent)
 		starts = append(starts, at)
 		at += uint64(len(extent))

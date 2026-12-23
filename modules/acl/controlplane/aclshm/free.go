@@ -8,6 +8,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/classify"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/lpm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
@@ -46,6 +47,8 @@ func destroy(config *layout.AclModuleConfig) {
 	}
 
 	classify.FreeDecode(&config.FilterL2.RuleMap)
+	lpm.FreeClasses(&config.Lpm4.Tree)
+	lpm.FreeClasses(&config.Lpm6.Tree)
 
 	classify.FreeJoin(&config.FilterIp4.RootJoint)
 	classify.FreeJoin(&config.FilterIp4.PlainProtoJoint)

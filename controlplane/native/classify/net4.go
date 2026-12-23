@@ -283,8 +283,11 @@ func (m *Net4) Commit(attr *layout.ClassifyAttrNet4, entity *layout.CpEntity, na
 }
 
 // CommitMerged commits the IPv4 lookup with a new class for each
-// original output, leaving the stage and its rule membership intact.
+// original output. A nil map keeps the original classes.
 func (m *Net4) CommitMerged(attr *layout.ClassifyAttrNet4, entity *layout.CpEntity, name string, classes []uint32) error {
+	if classes == nil {
+		return m.Commit(attr, entity, name)
+	}
 	values := make([]uint32, len(m.values))
 	for idx, value := range m.values {
 		values[idx] = classes[value]

@@ -53,8 +53,8 @@ const InvalidValue uint32 = 0x7fffffff
 
 // pageSlice views the page descriptor of a tree as the virtual slice of
 // pages it holds.
-func pageSlice(tree *layout.Lpm) *shm.VSlice[layout.LpmPage] {
-	return (*shm.VSlice[layout.LpmPage])(unsafe.Pointer(&tree.Pages))
+func pageSlice(pages *layout.ShmVmapDesc) *shm.VSlice[layout.LpmPage] {
+	return (*shm.VSlice[layout.LpmPage])(unsafe.Pointer(pages))
 }
 
 // Builder is a tree in Go memory, which grows a page at a time with the
@@ -291,7 +291,7 @@ func (m *Builder) InsertPrefix(prefix netip.Prefix, value uint32) error {
 func (m *Builder) Build(tree *layout.Lpm, entity *layout.CpEntity, name string) error {
 	*tree = layout.Lpm{}
 	build := sdk.ForEntity(entity).InitChild(&tree.MemoryContext, name)
-	slice := pageSlice(tree)
+	slice := pageSlice(&tree.Pages)
 	if err := build.BuildZeroedVSlice(slice, m.count); err != nil {
 		shmalloc.ContextFini(&tree.MemoryContext)
 		return fmt.Errorf("prefix tree %q of %d pages: %w", name, m.count, err)
@@ -312,4 +312,27 @@ func (m *Builder) copyPages(destination []layout.LpmPage, from uint64) {
 		destination = destination[done:]
 		from += uint64(done)
 	}
+}
+
+// Build stores the reachable pages of a class tree in a named child
+// context.
+//
+// The context lives outside the module's fixed header.
+func (m *ClassTree) Build(tree *layout.LpmClassTree, entity *layout.CpEntity, name string) error {
+	context := shmalloc.AllocNode[layout.MemoryContext](&entity.MemoryContext, 0)
+	if context == nil {
+		return fmt.Errorf("class tree %q: memory context: %w", name, shmalloc.ErrNoMemory)
+	}
+	build := sdk.ForEntity(entity).InitChild(context, name)
+	tree.MemoryContext.Set(context)
+	pages := pageSlice(&tree.Pages)
+	if err := build.BuildZeroedVSlice(pages, uint64(len(m.Pages))); err != nil {
+		FreeClasses(tree)
+		return fmt.Errorf("class tree %q of %d pages: %w", name, len(m.Pages), err)
+	}
+	remaining := m.Pages
+	for extent := range sdk.VSliceExtents(pages) {
+		remaining = remaining[copy(extent, remaining):]
+	}
+	return nil
 }
