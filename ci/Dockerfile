@@ -4,7 +4,9 @@
 # versions the workflows pin. Jobs reference it by digest, so a rebuild
 # changes nothing until a follow-up change pins the new digest.
 
-FROM ubuntu:noble@sha256:fe81560990fae86dc4743202b2cb4d3df98d0bcf949173cecef15ce1127ef852 AS ci
+ARG FLATC_VERSION=26.12.11
+
+FROM ubuntu:noble@sha256:fe81560990fae86dc4743202b2cb4d3df98d0bcf949173cecef15ce1127ef852 AS tools
 
 LABEL org.opencontainers.image.source=https://github.com/yanet-platform/yanet2
 
@@ -58,6 +60,27 @@ RUN set -x \
         zstd \
  && rm -rf /var/lib/apt/lists/*
 
+# Upstream publishes Linux binaries only for x86-64.
+FROM tools AS flatc-amd64
+ARG FLATC_VERSION
+ADD --checksum=sha256:97dc397fd2ea57241a2419030299b66dc880ba0016abe6070dce3754b6ac44f9 \
+    https://github.com/google/flatbuffers/releases/download/v${FLATC_VERSION}/Linux.flatc.binary.g++-13.zip /tmp/flatc.zip
+RUN cd /tmp && cmake -E tar xf flatc.zip
+
+FROM tools AS flatc-arm64
+ARG FLATC_VERSION
+ADD --checksum=sha256:e08a67d118193cde575ad720f8c153984cfa2309971343cf7196612e689cb301 \
+    https://github.com/google/flatbuffers/archive/refs/tags/v${FLATC_VERSION}.tar.gz /tmp/flatbuffers.tar.gz
+RUN tar -C /tmp -xzf /tmp/flatbuffers.tar.gz \
+ && cmake -S /tmp/flatbuffers-${FLATC_VERSION} -B /tmp/build -G Ninja \
+        -DCMAKE_BUILD_TYPE=MinSizeRel -DFLATBUFFERS_BUILD_TESTS=OFF \
+ && cmake --build /tmp/build --target flatc --parallel "$(nproc)" \
+ && strip -o /tmp/flatc /tmp/build/flatc
+
+FROM flatc-${TARGETARCH} AS flatc
+
+FROM tools AS ci
+
 # One LLVM serves every clang user: the asan suite, libFuzzer, the syntax
 # sweep and bindgen.
 #
@@ -107,3 +130,5 @@ RUN set -eux; \
     go install "google.golang.org/protobuf/cmd/protoc-gen-go@${PROTOC_GEN_GO_VERSION}"; \
     go install "google.golang.org/grpc/cmd/protoc-gen-go-grpc@${PROTOC_GEN_GO_GRPC_VERSION}"; \
     rm -rf /tmp/gopath /tmp/gocache
+
+COPY --from=flatc --chmod=755 /tmp/flatc /usr/local/bin/flatc

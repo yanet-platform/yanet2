@@ -1,4 +1,4 @@
-FROM ubuntu:24.04
+FROM ubuntu:24.04 AS dev
 
 LABEL maintainer="YANET Team" \
     description="Development environment for YANET2" \
@@ -65,3 +65,12 @@ RUN mkdir -p /tmp/gocache /tmp/gomodcache \
     && chmod 777 /tmp/gocache /tmp/gomodcache
 
 WORKDIR /yanet2
+
+FROM dev AS flatc
+ARG FLATC_VERSION=26.12.11
+ADD --checksum=sha256:97dc397fd2ea57241a2419030299b66dc880ba0016abe6070dce3754b6ac44f9 \
+    https://github.com/google/flatbuffers/releases/download/v${FLATC_VERSION}/Linux.flatc.binary.g++-13.zip /tmp/flatc.zip
+RUN cd /tmp && cmake -E tar xf flatc.zip
+
+FROM dev
+COPY --from=flatc --chmod=755 /tmp/flatc /usr/local/bin/flatc

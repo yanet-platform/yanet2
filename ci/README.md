@@ -1,6 +1,6 @@
 # CI image
 
-`ci/Dockerfile` defines the toolchain image that native CI jobs run in: the system packages their C, Go and Rust builds need, plus Go, Rust and the protobuf code generators at the versions the workflows pin. The `Build and push CI image` workflow builds it natively on amd64 and arm64 runners, probes it, and on `main` publishes one multi-architecture reference to `ghcr.io/yanet-platform/yanet2-ci`.
+`ci/Dockerfile` defines the toolchain image for native CI jobs. It includes the system packages, Go, Rust, the protobuf generators and the FlatBuffers compiler. The `Build and push CI image` workflow builds it natively on amd64 and arm64 runners, probes it, and on `main` publishes one multi-architecture reference to `ghcr.io/yanet-platform/yanet2-ci`.
 
 ## Why jobs pin a digest
 
@@ -41,6 +41,10 @@ docker buildx imagetools inspect ghcr.io/yanet-platform/yanet2-ci:sha-<full comm
 An image published from `main` is tagged with the full SHA of the commit it was built from. The package is public and needs no authentication.
 
 ## Notes
+
+Update `ci/flatc-version` together with the version and archive checksums in `ci/Dockerfile` and `.github/workflows/Dockerfile.base.dev`. Both images use the upstream amd64 binary. On arm64 the CI image builds `flatc` from source.
+
+The image workflow reports the SHA-256 of each tested `flatc` binary. On `main` it caches just `.cache/flatc/flatc` under `flatc-<runner.os>-<runner.arch>-<sha256>`. For jobs outside the image, pin both binary hashes from the publishing run alongside the image digest. On a cache miss, extract `/usr/local/bin/flatc` from that image. Verify the pinned hash before use in either case.
 
 `ci/go-version` names the Go that every Go setup step of the workflows installs, and the image build fails when the image carries a different one. A Go bump therefore changes `ci/go-version` and `ci/Dockerfile` (version and checksums) in the same pull request; until the follow-up pin lands, the jobs in the image still run the previous Go. A manual release rerun that builds an older tag takes the file from the workflow's own commit, since the tag may predate it.
 
