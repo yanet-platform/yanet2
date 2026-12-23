@@ -5,6 +5,9 @@ on:
     branches: ["main"]
     paths:
       - "web/**"
+      - "**/*.fbs"
+      - ".github/actions/flatc/**"
+      - "common/commonfb/flatc-version"
       - "modules/**/web/**"
       - "devices/**/web/**"
       - "operators/**/web/**"
@@ -16,6 +19,9 @@ on:
     branches: ["**"]
     paths:
       - "web/**"
+      - "**/*.fbs"
+      - ".github/actions/flatc/**"
+      - "common/commonfb/flatc-version"
       - "modules/**/web/**"
       - "devices/**/web/**"
       - "operators/**/web/**"
@@ -44,8 +50,11 @@ jobs:
           node-version: 22
           cache: 'npm'
           cache-dependency-path: 'package-lock.json'
+      - uses: ./.github/actions/flatc
       - run: npm ci
+      - run: npm run flatbuffers -w web
       - run: npx tsc --noEmit -p web/tsconfig.json
-      - run: npm run test -w web
+      # Reuse the types generated for the type check by skipping the pre-hooks.
+      - run: npm run --ignore-scripts test -w web
       # The production bundle can fail where the type check and tests pass.
-      - run: npm run build -w web
+      - run: npm run --ignore-scripts build -w web

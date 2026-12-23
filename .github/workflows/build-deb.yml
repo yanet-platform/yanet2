@@ -30,6 +30,8 @@ on:
       - "Makefile"
       - "meson_options.txt"
       - "ci/go-version"
+      - "common/commonfb/flatc-version"
+      - ".github/actions/flatc/**"
       - ".github/actions/apt-failover/**"
       - ".github/actions/protoc-plugins/**"
       - ".github/scripts/release-deb-artifacts.sh"
@@ -124,6 +126,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends devscripts
+
+      - name: Install flatc for tags that use FlatBuffers
+        if: hashFiles('.github/actions/flatc/action.yml') != ''
+        uses: ./.github/actions/flatc
 
       # Pinned to the version Ubuntu 24.04 packages, so every build uses
       # the same meson. Installed system-wide because the package build runs

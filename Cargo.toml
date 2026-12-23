@@ -17,6 +17,7 @@ exclude = ["bindings/rust"]
 # an out-of-tree module's CLI crate is not a workspace member, so it carries
 # its own `[workspace]` table and is built through its own manifest path.
 members = [
+    "common/rust/commonfb",
     "common/rust/commonpb",
     "common/rust/filterpb",
     "common/rust/readinesspb",

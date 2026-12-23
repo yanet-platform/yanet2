@@ -126,6 +126,8 @@ CLI_RELEASE_BINARIES := $(addprefix $(RELEASE_DIR)/,$(CLI_BINARIES))
 	proto-lint \
 	proto-breaking \
 	proto-go \
+	check-flatc \
+	flatbuffers-go \
 	lint-go \
 	lint/clang-syntax \
 	lint-commit \
@@ -185,11 +187,28 @@ proto-go:
 			--go-grpc_out=paths=source_relative:. \
 			$$protos
 
+FLATC_VERSION = $(file <common/commonfb/flatc-version)
+COMMON_FB := common/commonfb/v1
+
+check-flatc:
+	@test "$$(flatc --version)" = "flatc version $(FLATC_VERSION)" || \
+		{ echo "ERROR: flatc $(FLATC_VERSION) is required" >&2; exit 1; }
+
+flatbuffers-go: $(COMMON_FB)/all.fb.go
+
+# The directory changes when an included schema disappears from the wildcard.
+$(COMMON_FB)/all.fb.go: $(wildcard $(COMMON_FB)/*.fbs) $(COMMON_FB) common/commonfb/flatc-version Makefile | check-flatc
+	flatc --go --gen-all --gen-onefile --go-namespace commonfb \
+		--filename-suffix .fb -o $(COMMON_FB) $(COMMON_FB)/all.fbs
+
+%/common/all.bfbs: $(COMMON_FB)/all.fb.go
+	flatc -b --schema --bfbs-builtins -o "$*/common" $(COMMON_FB)/all.fbs
+
 lint-go:
 	go test ./lint/style/cmd/stylelint/
 	go run ./lint/style/cmd/stylelint/
 	@if command -v golangci-lint >/dev/null 2>&1; then \
-		$(MAKE) proto-go native-layout; \
+		$(MAKE) proto-go flatbuffers-go native-layout && \
 		golangci-lint run ./...; \
 	else \
 		echo "WARN: 'golangci-lint' not found, skipping modernize lint (install: https://golangci-lint.run/welcome/install/)"; \
@@ -346,10 +365,10 @@ cli: cli-build
 # cli-install does not look; private module CLIs always build with release.
 CLI_PROFILE ?= release
 
-# Binaries only: the build scripts compile their helper for the host, so it
-# needs no second, target-side build.
+# The build scripts compile their helper for the host. Include the shared
+# schema libraries without compiling the helper again for the target.
 cli-build:
-	$(CARGO) build --profile $(CLI_PROFILE) --workspace --bins
+	$(CARGO) build --profile $(CLI_PROFILE) --workspace --exclude yanet-cli-build
 	@set -eu; \
 	for m in $(EXTRA_CLI_MODULES); do \
 		CARGO_TARGET_DIR=$(abspath $(TARGET_DIR)) $(CARGO) build --release --manifest-path modules/$$m/cli/Cargo.toml; \

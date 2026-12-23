@@ -1,0 +1,13 @@
+include "ipv4addr.fbs";
+
+namespace common.commonfb.v1;
+
+/// IPv4Network represents an IPv4 base address and an arbitrary bitmask.
+/// The consuming API defines which masks it accepts.
+struct IPv4Network {
+  /// Required base address, normalized by the mask on decode.
+  addr:IPv4Address;
+
+  /// Required network bitmask. A zero mask matches every address.
+  mask:IPv4Address;
+}

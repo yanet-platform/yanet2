@@ -4,6 +4,12 @@ Web interface for YANET2 built with React and Gravity UI.
 
 ## Development
 
+Install the [pinned FlatBuffers compiler](../README.md#dependencies)
+before running the web scripts. The development server, tests and production
+build generate the TypeScript types in `web/src/core/api/flatbuffers` from
+`common/commonfb/v1/all.fbs`. Run `npm run flatbuffers -w web` before invoking
+`tsc` directly or after changing a schema during development.
+
 The web UI is an npm workspace, so dependencies install from the repository
 root (a single hoisted `node_modules`):
 

@@ -1,0 +1,9 @@
+namespace common.commonfb.v1;
+
+/// IPv4Address represents an IPv4 host address. Every bit pattern is valid.
+struct IPv4Address {
+  /// Address octets interpreted as a big-endian unsigned integer.
+  ///
+  /// For 10.1.2.3 the value is 0x0a010203. FlatBuffers stores it little-endian.
+  addr:uint;
+}

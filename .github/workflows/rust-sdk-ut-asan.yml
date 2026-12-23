@@ -27,6 +27,7 @@ on:
       - "lib/**.h"
       - "tests/native/**"
       - "common/commonpb/**"
+      - "common/commonfb/**"
       - "common/go/**"
       - "controlplane/configstore/**"
       - "controlplane/crud/**"
@@ -72,7 +73,7 @@ jobs:
     name: fixture tests (asan)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    container: ghcr.io/yanet-platform/yanet2-ci@sha256:f38d03bb4214d7818f63ac43a2f8d838d20288d62d224b320257555f3e90bea7
+    container: ghcr.io/yanet-platform/yanet2-ci@sha256:76666050878acd610e80b3f1357288db0968372277448532badbc973c24b2f0c
     env:
       # The Makefile runs just these Go packages, and no meson tests: the
       # fixture tests and the generated test of the fixture's Go views.

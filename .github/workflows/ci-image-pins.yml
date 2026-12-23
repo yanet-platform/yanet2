@@ -1,6 +1,6 @@
 name: CI image pins
 
-# Checks the shared image digest and its Rust compiler on both architectures.
+# Checks the shared image digest and both compilers on each architecture.
 #
 # Every native job names the CI image by digest, and a bump has to replace
 # the old digest in all of them at once; a missed reference would keep that
@@ -39,6 +39,7 @@ jobs:
           persist-credentials: false
 
       - uses: ./.github/actions/rust-toolchain
+      - uses: ./.github/actions/flatc
 
       - name: Compare the image references of the workflows
         run: |
@@ -55,8 +56,12 @@ jobs:
             printf '%s\n' "$refs"
             exit 1
           fi
-          echo "every native job runs ghcr.io/yanet-platform/yanet2-ci$digests"
+          image="ghcr.io/yanet-platform/yanet2-ci$digests"
+          echo "every native job runs $image"
 
           rustc --version >"$RUNNER_TEMP/rust-expected.txt"
-          docker run --rm "ghcr.io/yanet-platform/yanet2-ci$digests" rustc --version >"$RUNNER_TEMP/rust-actual.txt"
+          docker run --rm "$image" rustc --version >"$RUNNER_TEMP/rust-actual.txt"
           diff -u "$RUNNER_TEMP/rust-expected.txt" "$RUNNER_TEMP/rust-actual.txt"
+
+          sha=$(docker run --rm "$image" sha256sum /usr/local/bin/flatc)
+          echo "${sha%% *}  $(command -v flatc)" | sha256sum -c -

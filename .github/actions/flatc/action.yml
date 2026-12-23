@@ -1,0 +1,49 @@
+name: Install flatc
+description: Restore the verified FlatBuffers compiler from the CI image cache.
+
+runs:
+  using: composite
+  steps:
+    - name: Select the compiler hash
+      id: pin
+      shell: bash
+      run: |
+        case "$RUNNER_ARCH" in
+          X64) sha=c4dedd32c41e7c2f633374ba475a002ae0e4b7f547bf0f3f81d6c00536eedcd6 ;;
+          ARM64) sha=1fca9cb29cfef5b3f4f3a8a817adeb2c3047557540bcdd457fd6825a44a5853d ;;
+          *) echo "Unsupported runner architecture for flatc: $RUNNER_ARCH" >&2; exit 1 ;;
+        esac
+        echo "sha=$sha" >>"$GITHUB_OUTPUT"
+
+    - name: Restore flatc
+      id: cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: .cache/flatc/flatc
+        key: flatc-${{ runner.os }}-${{ runner.arch }}-${{ steps.pin.outputs.sha }}
+
+    - name: Extract flatc from the pinned image
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        IMAGE: ghcr.io/yanet-platform/yanet2-ci@sha256:76666050878acd610e80b3f1357288db0968372277448532badbc973c24b2f0c
+      run: |
+        mkdir -p .cache/flatc
+        docker run --rm "$IMAGE" cat /usr/local/bin/flatc >.cache/flatc/flatc
+
+    - name: Verify the compiler
+      shell: bash
+      env:
+        SHA256: ${{ steps.pin.outputs.sha }}
+      run: |
+        echo "$SHA256  .cache/flatc/flatc" | sha256sum -c -
+        chmod +x .cache/flatc/flatc
+        test "$(.cache/flatc/flatc --version)" = "flatc version $(cat common/commonfb/flatc-version)"
+        echo "$GITHUB_WORKSPACE/.cache/flatc" >>"$GITHUB_PATH"
+
+    - name: Refill the shared compiler cache
+      if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: .cache/flatc/flatc
+        key: ${{ steps.cache.outputs.cache-primary-key }}

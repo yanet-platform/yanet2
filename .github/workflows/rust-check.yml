@@ -12,8 +12,11 @@ on:
     branches: ["main"]
     paths:
       - "**.rs"
-      # Crate build scripts compile the protobuf definitions.
+      # Crate build scripts compile the shared schemas.
       - "**.proto"
+      - "**.fbs"
+      - ".github/actions/flatc/**"
+      - "common/commonfb/flatc-version"
       - "**/Cargo.toml"
       - "**/Cargo.lock"
       - ".cargo/config.toml"
@@ -30,8 +33,11 @@ on:
     branches: ["**"]
     paths:
       - "**.rs"
-      # Crate build scripts compile the protobuf definitions.
+      # Crate build scripts compile the shared schemas.
       - "**.proto"
+      - "**.fbs"
+      - ".github/actions/flatc/**"
+      - "common/commonfb/flatc-version"
       - "**/Cargo.toml"
       - "**/Cargo.lock"
       - ".cargo/config.toml"
@@ -87,6 +93,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: ./.github/actions/protoc
         timeout-minutes: 5
+      - uses: ./.github/actions/flatc
       # --locked: a manifest change passes only with its regenerated Cargo.lock.
       - run: cargo test --workspace --locked
 
@@ -111,6 +118,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: ./.github/actions/protoc
         timeout-minutes: 5
+      - uses: ./.github/actions/flatc
       # With CARGO_BUILD_WARNINGS=deny a crate that only warns still builds, so
       # --keep-going checks its dependents too and the run lists every warning
       # before it fails.

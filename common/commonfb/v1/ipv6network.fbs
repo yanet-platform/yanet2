@@ -1,0 +1,13 @@
+include "ipv6addr.fbs";
+
+namespace common.commonfb.v1;
+
+/// IPv6Network represents an IPv6 base address and an arbitrary bitmask.
+/// The consuming API defines which masks it accepts.
+struct IPv6Network {
+  /// Required base address, normalized by the mask on decode.
+  addr:IPv6Address;
+
+  /// Required network bitmask. A zero mask matches every address.
+  mask:IPv6Address;
+}
