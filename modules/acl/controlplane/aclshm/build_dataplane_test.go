@@ -133,6 +133,13 @@ func icmpFrame(t *testing.T, ip *layers.IPv4, icmpType uint8) []byte {
 	return serialize(t, ethernet(layers.EthernetTypeIPv4), ip, icmp)
 }
 
+// icmp6Frame returns a checksummed ICMPv6 message with a four-byte body.
+func icmp6Frame(t *testing.T, ip *layers.IPv6, icmpType uint8) []byte {
+	icmp := &layers.ICMPv6{TypeCode: layers.CreateICMPv6TypeCode(icmpType, 0)}
+	require.NoError(t, icmp.SetNetworkLayerForChecksum(ip))
+	return serialize(t, ethernet(layers.EthernetTypeIPv6), ip, icmp, gopacket.Payload(make([]byte, 4)))
+}
+
 // payloadFrame returns an IP packet of a protocol without a transport
 // header the build reads.
 func payloadFrame(t *testing.T, ip *layers.IPv4) []byte {
@@ -221,6 +228,8 @@ func checkClassifier(t *testing.T, classifier aclshm.Classifier) {
 		{"udp to another server", 0, udpFrame(t, ipv4("198.51.100.1", server4, layers.IPProtocolUDP), 1, 2), "rest"},
 		{"icmp echo request", 0, icmpFrame(t, ipv4(client4, server4, layers.IPProtocolICMPv4), layers.ICMPv4TypeEchoRequest), "web"},
 		{"icmp echo reply", 0, icmpFrame(t, ipv4(client4, server4, layers.IPProtocolICMPv4), layers.ICMPv4TypeEchoReply), "rest"},
+		{"icmpv6 echo request", 0, icmp6Frame(t, ipv6(client6, server6, layers.IPProtocolICMPv6), layers.ICMPv6TypeEchoRequest), "web"},
+		{"icmpv6 with the ipv4 echo type", 0, icmp6Frame(t, ipv6(client6, server6, layers.IPProtocolICMPv6), layers.ICMPv4TypeEchoRequest), "rest"},
 		{"ipv6 tcp syn", 0, tcpFrame(t, ipv6(client6, server6, layers.IPProtocolTCP), 40000, 443, true), "rule 4"},
 		{"ipv6 tcp of other flags", 0, tcpFrame(t, ipv6(client6, server6, layers.IPProtocolTCP), 40000, 443, false), "rest"},
 		{"ipv6 udp from the restricted port", 0, udpFrame(t, ipv6(client6, server6, layers.IPProtocolUDP), 53, 40000), "dns6"},
@@ -255,8 +264,8 @@ func Test_UpdateModules_SwitchesClassifiers(t *testing.T) {
 		require.NoError(t, err)
 		config := configOf(module)
 		graph := classifier == aclshm.ClassifierDAG
-		require.Equal(t, graph, config.Graph4.ElemLen != 0)
-		require.Equal(t, graph, config.Graph6.ElemLen != 0)
+		require.Equal(t, graph, config.Graph4.Words.ElemLen != 0)
+		require.Equal(t, graph, config.Graph6.Words.ElemLen != 0)
 		require.Equal(t, !graph, config.ClassifierCore4.NetsJoint.Values.ElemLen != 0)
 		require.Equal(t, !graph, config.ClassifierCore6.NetsJoint.Values.ElemLen != 0)
 		require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{module}, dataplane.deliver()))
@@ -287,7 +296,7 @@ func Test_UpdateModules_RefusesInvalidGraph(t *testing.T) {
 
 	rejected, err := aclshm.NewConfig(dataplane.owner, "acl0", mixedRules(), "", "", aclshm.WithClassifier(aclshm.ClassifierDAG))
 	require.NoError(t, err)
-	slice := &configOf(rejected).Graph6
+	slice := &configOf(rejected).Graph6.Words
 	slice.ElemLen--
 	err = cpconfig.UpdateModules(instance, []*layout.CpModule{rejected}, dataplane.deliver())
 

@@ -82,12 +82,12 @@ a slice from a build context, a Go value that pairs a memory context of the
 item with that list. A slice's back link takes it off the list, so freeing it
 names only the memory context.
 
-This changes the plugin ABI from 77 to 78 and the shared-memory ready
-layout from `0x001d` to `0x001e`. The host records in the route FIB object
-advance the layout to `0x001f` even with directly connected hosts disabled.
-The native code a pdump configuration keeps for its filter advances the
-layout to `0x0020`. Rebuild plugins and both planes, stop old processes and
-recreate shared memory before restarting them together.
+The shared-memory ready marker combines plugin ABI 78 with layout
+`0x0022`. The layout covers the route FIB host records, native pdump
+filters and the ACL graph descriptors and memory contexts, even when
+these features are disabled. Rebuild both planes for a layout change.
+Rebuild plugins as well if the plugin ABI changes. Stop the old processes
+and recreate shared memory before restarting the planes together.
 
 **One RPC can publish several generations.** For example, `UpdateFIB` may
 need to extend the route module's device table first. If publishing the

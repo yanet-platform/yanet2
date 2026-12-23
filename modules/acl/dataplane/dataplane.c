@@ -533,15 +533,15 @@ acl_module_commit_ectx(
 			&acl_config->classifier_l2.dev_attr, device_id
 		)
 	);
-	if (acl_config->graph4.elem_len != 0) {
+	if (acl_config->graph4.words.elem_len != 0) {
 		acl_graph_prepare(
 			&prepared->graph4,
-			&acl_config->graph4,
+			&acl_config->graph4.words,
 			acl_lookup_device(&core4->dev_attr, device_id)
 		);
 		acl_graph_prepare(
 			&prepared->graph6,
-			&acl_config->graph6,
+			&acl_config->graph6.words,
 			acl_lookup_device(&core6->dev_attr, device_id)
 		);
 		module_ectx->handler = acl_handle_graph;
@@ -666,18 +666,18 @@ acl_module_check(const struct acl_module_config *config) {
 	}
 	const struct acl_classifier_core4 *core4 = &config->classifier_core4;
 	const struct acl_classifier_core6 *core6 = &config->classifier_core6;
-	bool graph = config->graph4.elem_len != 0;
-	if (graph != (config->graph6.elem_len != 0) ||
+	bool graph = config->graph4.words.elem_len != 0;
+	if (graph != (config->graph6.words.elem_len != 0) ||
 	    graph != (core4->nets_joint.values.elem_len == 0) ||
 	    graph != (core6->nets_joint.values.elem_len == 0)) {
 		return -EINVAL;
 	}
 	if (graph) {
-		int rc = acl_graph_check(&config->graph4);
+		int rc = acl_graph_check(&config->graph4.words);
 		if (rc != 0) {
 			return rc;
 		}
-		rc = acl_graph_check(&config->graph6);
+		rc = acl_graph_check(&config->graph6.words);
 		if (rc != 0) {
 			return rc;
 		}

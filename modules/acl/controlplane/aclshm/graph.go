@@ -47,11 +47,7 @@ func (m *ruleset) graphSelectors(idx int, icmp uint8) (plain, restricted []class
 		return plainProtocols(item, icmp), nil
 	}
 	if m.ICMP.Members[idx] {
-		types := item.ICMPv4Types
-		if icmp == ipProtoICMPv6 {
-			types = item.ICMPv6Types
-		}
-		for _, span := range types {
+		for _, span := range item.ICMPTypes(icmp) {
 			plain = append(plain, classify.LineRange{From: icmpBase + span.From, To: icmpBase + span.To})
 		}
 	}
@@ -67,14 +63,6 @@ func (m *ruleset) graphSelectors(idx int, icmp uint8) (plain, restricted []class
 		return append(plain, restricted...), nil
 	}
 	return plain, restricted
-}
-
-type graphPlan struct {
-	Graph           decision.Graph
-	Classes         decision.Classes
-	Protocol        *classify.Line
-	SourcePort      *classify.Port
-	DestinationPort *classify.Port
 }
 
 // graphGroups shares a group's class list among all its rules. A nil
@@ -104,20 +92,30 @@ func graphGroups(stage *classify.Stage) [][]uint32 {
 	return out
 }
 
-func (m *ruleset) planGraph(members []bool, device, source, destination *classify.Stage, icmp uint8) (*graphPlan, error) {
-	ports := m.PortsRestricted.Members
-	sourcePort := classify.CompilePort(m.Ports(ports, func(item *rule) []classify.PortRange { return item.SrcPorts }))
-	destinationPort := classify.CompilePort(m.Ports(ports, func(item *rule) []classify.PortRange { return item.DstPorts }))
+// BuildGraph builds the port and protocol lines and the decision graph
+// of one family. Only its rules may split the port classes, since each
+// source class multiplies the root and each destination class widens a page.
+func (m *ruleset) BuildGraph(entity *layout.CpEntity, device, source, destination *classify.Stage, tables coreTables) error {
+	paths := tables.Paths
+	ports := make([]bool, len(tables.Members))
+	for idx, member := range tables.Members {
+		ports[idx] = member && m.PortsRestricted.Members[idx]
+	}
+	context := &entity.MemoryContext
+	sourcePort, destinationPort, err := buildPorts(context, m, ports, paths)
+	if err != nil {
+		return err
+	}
 
 	devices := graphGroups(device)
 	sources, destinations := graphGroups(source), graphGroups(destination)
-	sourcePorts, destinationPorts := graphGroups(sourcePort.Stage()), graphGroups(destinationPort.Stage())
+	sourcePorts, destinationPorts := graphGroups(sourcePort), graphGroups(destinationPort)
 
 	// Each alternative has its own protocol condition and keeps the
 	// original rule index, including when both alternatives match.
 	rules := make([]decision.Rule, 0, len(m.Rules))
 	lines := make([]classify.LineRule, 0, len(m.Rules))
-	for idx, member := range members {
+	for idx, member := range tables.Members {
 		if !member {
 			continue
 		}
@@ -126,7 +124,7 @@ func (m *ruleset) planGraph(members []bool, device, source, destination *classif
 		candidate.Match[decision.Source] = sources[idx]
 		candidate.Match[decision.Destination] = destinations[idx]
 
-		plain, restricted := m.graphSelectors(idx, icmp)
+		plain, restricted := m.graphSelectors(idx, paths.ICMPProto)
 		if len(plain) != 0 {
 			lines = append(lines, classify.LineRule{Ranges: plain})
 			rules = append(rules, candidate)
@@ -141,7 +139,10 @@ func (m *ruleset) planGraph(members []bool, device, source, destination *classif
 
 	protocol, err := classify.CompileLine(lines, uint32(layout.AclGraphProtocolPoints))
 	if err != nil {
-		return nil, err
+		return err
+	}
+	if err := protocol.Commit(tables.IPProto, context, paths.Prefix+":ipproto"); err != nil {
+		return err
 	}
 	for idx, classes := range graphGroups(protocol.Stage()) {
 		rules[idx].Match[decision.Protocol] = classes
@@ -149,17 +150,18 @@ func (m *ruleset) planGraph(members []bool, device, source, destination *classif
 	classes := decision.Classes{
 		decision.Device:          device.MaxValue() + 1,
 		decision.Protocol:        protocol.Stage().MaxValue() + 1,
-		decision.SourcePort:      sourcePort.Stage().MaxValue() + 1,
-		decision.DestinationPort: destinationPort.Stage().MaxValue() + 1,
+		decision.SourcePort:      sourcePort.MaxValue() + 1,
+		decision.DestinationPort: destinationPort.MaxValue() + 1,
 		decision.Destination:     destination.MaxValue() + 1,
 		decision.Source:          source.MaxValue() + 1,
 	}
 	graph, err := classes.Compile(rules)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrInvalidRule, err)
+		return fmt.Errorf("%s decision graph: %w: %w", paths.Prefix, ErrInvalidRule, err)
 	}
-	return &graphPlan{
-		Graph: graph, Classes: classes, Protocol: protocol,
-		SourcePort: sourcePort, DestinationPort: destinationPort,
-	}, nil
+	*tables.PlainCount = m.Plain.Count
+	*paths.TCPCount = m.TCP.Count
+	*paths.UDPCount = m.UDP.Count
+	*paths.ICMPCount = m.ICMP.Count
+	return storeGraph(entity, tables.Graph, paths.Prefix+":graph", classes, graph)
 }

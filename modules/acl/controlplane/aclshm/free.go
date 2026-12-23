@@ -48,8 +48,8 @@ func destroy(config *layout.AclModuleConfig) {
 	}
 
 	classify.FreeDecode(&config.FilterL2.RuleMap)
-	freeGraph(context, &config.Graph4)
-	freeGraph(context, &config.Graph6)
+	freeGraph(&config.Graph4)
+	freeGraph(&config.Graph6)
 
 	classify.FreeJoin(&config.FilterIp4.RootJoint)
 	classify.FreeJoin(&config.FilterIp4.PlainProtoJoint)
@@ -107,8 +107,17 @@ func graphWords(target *layout.ShmVmapDesc) *shm.VSlice[uint32] {
 	return (*shm.VSlice[uint32])(unsafe.Pointer(target))
 }
 
-func freeGraph(context *layout.MemoryContext, target *layout.ShmVmapDesc) {
-	sdk.FreeVSlice(context, graphWords(target))
+// freeGraph also handles a failed build with only a context allocated.
+func freeGraph(graph *layout.AclGraphConfig) {
+	context := graph.MemoryContext.Get()
+	if context == nil {
+		return
+	}
+	sdk.FreeVSlice(context, graphWords(&graph.Words))
+	parent := context.Parent.Get()
+	shmalloc.ContextFini(context)
+	shmalloc.FreeNode(parent, context, 0)
+	graph.MemoryContext.Set(nil)
 }
 
 // freePorts frees a family's ports pair and its joint.

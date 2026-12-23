@@ -51,14 +51,8 @@ enum acl_family {
 	ACL_FAMILY_IPV6,
 };
 
-/*
- * The protocol path a packet takes beside the plain filter of its
- * family.
- *
- * The path selection guarantees a packet of a path the transport header
- * the path attribute reads, so a later fragment, whose transport header
- * the parser does not declare, takes none.
- */
+// The transport path selects the header fields available for lookup.
+// A later fragment takes no transport path.
 enum acl_path {
 	ACL_PATH_NONE = 0,
 	ACL_PATH_TCP,
@@ -67,9 +61,11 @@ enum acl_path {
 };
 
 /*
- * The packets of one address family out of a handler batch, in the order
- * of the batch, with the scratch of their lookups: the core class of
- * each packet and the two sides of the join in progress.
+ * Packets of one address family in their original batch order.
+ *
+ * The left and right arrays start with source and destination classes.
+ * RFC reuses them for joins and stores the core class of each packet.
+ * The graph keeps the address classes and uses core for page offsets.
  */
 struct acl_family_batch {
 	const struct packet *packets[ACL_HANDLE_MAX_BATCH];

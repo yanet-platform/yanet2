@@ -51,8 +51,8 @@ const (
 	pageSize   = 256
 	maxClasses = pageSize * pageSize
 
-	// Limit the data retained by an in-progress build, including pages
-	// that may later be discarded.
+	// Budget the root, pages, cache entries, initial rule indices and
+	// per-class lists, including pages discarded during compaction.
 	buildBytes = 1 << 30
 )
 
@@ -131,8 +131,8 @@ func (m *compiler) Build() (Graph, error) {
 	return m.Graph, nil
 }
 
-// reserve charges the payload retained by the compiler. Map and slice
-// overhead is additional.
+// reserve debits the build budget. Input class sets, wildcard lists,
+// scratch space and allocator overhead are outside this accounting.
 func (m *compiler) reserve(size int) error {
 	if size > m.Remaining {
 		return fmt.Errorf("decision graph exceeds %d-byte build limit", buildBytes)

@@ -162,11 +162,8 @@ struct acl_classifier_l2 {
 	struct classify_attr_device dev_attr;
 };
 
-/*
- * The ports pair classifier is shared by the tcp and the udp paths of
- * a family: both compile it once over the union of their projections
- * and join its classes through their own root joints.
- */
+// TCP and UDP share both port lines. RFC joins their classes here.
+// The graph consumes the two classes separately and leaves the joint empty.
 struct acl_classifier_ports {
 	struct classify_attr_port src_attr;
 	struct classify_attr_port dst_attr;
@@ -187,16 +184,13 @@ struct acl_classifier_icmp {
 };
 
 /*
- * Family core classifier over the union of every projection of the
- * family: four attributes joined in the pairwise order - the network
- * pair first, the device attribute joining their classes, then the
- * protocol attribute closing the root - so the region-heavy network
- * cross happens between the compact sides instead of against a
- * subtree already carrying the small attributes.
+ * Both classifiers use the device and address classes of each family.
  *
- * The core carries no transport specific attribute: every packet
- * enters exactly one protocol path beside the plain filter, and the
- * path implies the transport header the path attribute reads.
+ * RFC joins the two address classes, then the device and finally the
+ * IP protocol. Its transport paths share the resulting core class.
+ *
+ * The graph leaves the joints empty. Its protocol line has separate
+ * ranges for IP protocols, later fragments, TCP flags and ICMP types.
  */
 struct acl_classifier_core4 {
 	struct classify_attr_device dev_attr;
@@ -279,6 +273,12 @@ struct acl_filter_ip6_udp {
 
 struct acl_filter_ip6_icmp {
 	struct rule_table root_joint;
+};
+
+// Each family owns a slice of graph words in its own memory context.
+struct acl_graph_config {
+	struct memory_context *memory_context;
+	struct shm_vmap_desc words;
 };
 
 /*
@@ -367,11 +367,11 @@ struct acl_module_config {
 	// Each optional graph replaces the joints of one family. Its
 	// single slice starts with six class counts and six level lengths,
 	// then holds the levels in lookup order, all in 32-bit words.
-	struct shm_vmap_desc graph4;
-	struct shm_vmap_desc graph6;
+	struct acl_graph_config graph4;
+	struct acl_graph_config graph6;
 };
 
 _Static_assert(
-	sizeof(struct acl_module_config) == 3976,
+	sizeof(struct acl_module_config) == 3992,
 	"the configuration changed size: pin the new one, at most 4096 bytes"
 );

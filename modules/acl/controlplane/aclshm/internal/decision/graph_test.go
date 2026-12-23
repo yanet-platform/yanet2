@@ -47,6 +47,7 @@ nextRule:
 func Test_Classes_FirstMatch(t *testing.T) {
 	classes := decision.Classes{2, 3, 2, 2, 257, 513}
 	rules := []decision.Rule{
+		{Index: 1, Match: [6][]uint32{nil, nil, {}, nil, nil, nil}},
 		{Index: 12, Match: [6][]uint32{{1}, nil, nil, nil, nil, nil}},
 		{Index: 5, Match: [6][]uint32{nil, {0, 2}, nil, {1}, {0, 256}, nil}},
 		{Index: 4, Match: [6][]uint32{{1}, nil, {1}, nil, {255, 256}, {0, 255, 256, 512}}},
@@ -89,13 +90,18 @@ func Test_Classes_Compact(t *testing.T) {
 // Test_Classes_RefusesInvalidDimensions verifies that an invalid size
 // fails before allocating the root and returns no partial image.
 func Test_Classes_RefusesInvalidDimensions(t *testing.T) {
-	for _, classes := range []decision.Classes{
-		{1, 0, 1, 1, 1, 1},
-		{1, 1, 1, 1, 65537, 1},
-		{65536, 65536, 65536, 1, 1, 1},
+	for _, tc := range []struct {
+		name    string
+		classes decision.Classes
+	}{
+		{"empty protocol axis", decision.Classes{1, 0, 1, 1, 1, 1}},
+		{"destination exceeds two bytes", decision.Classes{1, 1, 1, 1, 65537, 1}},
+		{"root exceeds the build limit", decision.Classes{65536, 65536, 65536, 1, 1, 1}},
 	} {
-		graph, err := classes.Compile(nil)
-		require.Error(t, err)
-		require.Equal(t, decision.Graph{}, graph)
+		t.Run(tc.name, func(t *testing.T) {
+			graph, err := tc.classes.Compile(nil)
+			require.Error(t, err)
+			require.Equal(t, decision.Graph{}, graph)
+		})
 	}
 }
