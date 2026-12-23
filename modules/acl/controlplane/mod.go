@@ -37,13 +37,18 @@ type ACLModule struct {
 
 // NewACLModule creates a new ACL module instance.
 func NewACLModule(cfg *Config, options ...ModuleOption) (*ACLModule, error) {
+	if err := cfg.Classifier.Validate(); err != nil {
+		return nil, err
+	}
 	base, err := modulebase.NewNativeBase(cfg.AttachConfig, moduleType, cfg.Endpoint.Unwrap(), options...)
 	if err != nil {
 		return nil, err
 	}
 
+	backend := NewBackend(base.NativeAgent())
+	backend.Classifier = cfg.Classifier
 	aclService := NewACLService(
-		NewBackend(base.NativeAgent()),
+		backend,
 		WithLog(base.Log()),
 		WithMetrics(grpcmetrics.NewFactory(
 			grpcmetrics.WithLabeler(labeler),
