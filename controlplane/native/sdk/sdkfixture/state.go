@@ -86,7 +86,7 @@ type StateShape struct {
 
 // stateSlots returns the slots of a state object.
 func stateSlots(state *StateConfig) []atomic.Uint64 {
-	return unsafe.Slice(state.Slots.Ptr.Get(), state.Slots.Len)
+	return state.Slots.Elements()
 }
 
 // stateSlot returns slot index of a state object, which may be

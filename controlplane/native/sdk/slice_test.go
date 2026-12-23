@@ -37,7 +37,7 @@ func Test_BuildZeroedSlice_DirtyArena(t *testing.T) {
 	block := unsafe.Slice((*byte)(unsafe.Pointer(reader.Slice.Ptr.Get())), 7*16)
 	require.Equal(t, make([]byte, 7*16), block)
 	elements[6].Value = 42
-	require.EqualValues(t, 42, unsafe.Slice(reader.Slice.Ptr.Get(), 7)[6].Value)
+	require.EqualValues(t, 42, reader.Slice.Elements()[6].Value)
 	require.Equal(t, uint64(7*16), ctx.BallocSize)
 	sdk.FreeSlice(ctx, &writer.Slice)
 	require.Equal(t, uint64(7*16), ctx.BfreeSize)
