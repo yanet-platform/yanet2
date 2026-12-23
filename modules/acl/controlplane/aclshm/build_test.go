@@ -58,6 +58,10 @@ var (
 	}
 )
 
+func icmpHeader(icmpType uint32) aclshm.Transport {
+	return aclshm.Transport{Protocol: aclshm.TransportICMPv4, ICMPTypes: []uint32{icmpType}}
+}
+
 // anyPorts is the explicit whole port domain of an unrestricted side:
 // an empty side matches nothing.
 var anyPorts = filter.PortRanges{{From: 0, To: 65535}}
@@ -91,7 +95,7 @@ func mixedRules() []aclshm.ACLRule {
 		{
 			Kind:    aclshm.RuleKindL4,
 			Actions: counted(aclshm.ActionAllow), Counter: "web", Src4s: any4, Dst4s: servers4,
-			Transports:    []aclshm.Transport{{Protocol: aclshm.TransportICMPv4, ICMPTypes: []uint32{8}}},
+			Transports:    []aclshm.Transport{icmpHeader(8)},
 			SrcPortRanges: anyPorts, DstPortRanges: anyPorts,
 		},
 		{
@@ -172,6 +176,10 @@ func requireAgentAsFound(t *testing.T, owner *agent.Agent, free uintptr) {
 //
 // The owner has no agent, so any allocation from it would fault.
 func Test_NewConfig_RefusesInvalidRequest(t *testing.T) {
+	module, err := aclshm.Classifier("unknown").NewConfig(&agent.Agent{}, "acl0", nil, "", "")
+	require.Error(t, err)
+	require.Nil(t, module)
+
 	long := strings.Repeat("x", 128)
 	cases := []struct {
 		name     string
@@ -274,6 +282,34 @@ func Test_NewConfig_RefusesInvalidRequest(t *testing.T) {
 	}
 }
 
+// Test_NewConfig_RefusesOversizedGraph verifies that a policy exceeding
+// the graph build limit is reported as an invalid rule and leaves no state.
+func Test_NewConfig_RefusesOversizedGraph(t *testing.T) {
+	// With 1024 devices and 1024 source ports, 256 ICMP types and TCP
+	// push the root past 1 GiB before any graph pages are allocated.
+	rules := make([]aclshm.ACLRule, 1024)
+	for idx := range rules {
+		port := uint16(idx)
+		rules[idx] = aclshm.ACLRule{
+			Kind:    aclshm.RuleKindL4,
+			Actions: allow, Counter: "shared",
+			Devices: filter.Devices{{Name: fmt.Sprintf("port%d", idx)}},
+			Src4s:   any4, Dst4s: any4,
+			Transports:    []aclshm.Transport{tcpHeader, icmpHeader(uint32(idx % 256))},
+			SrcPortRanges: filter.PortRanges{{From: port, To: port}},
+			DstPortRanges: anyPorts,
+		}
+	}
+	owner := newOwner()
+	free := shmalloc.FreeSize(&owner.Agent.BlockAllocator)
+
+	module, err := aclshm.ClassifierDAG.NewConfig(owner, "acl0", rules, "", "")
+
+	require.ErrorIs(t, err, aclshm.ErrInvalidRule)
+	require.Nil(t, module)
+	requireAgentAsFound(t, owner, free)
+}
+
 // Test_NewConfig_ExhaustionFreesEverything verifies that a build the
 // agent's memory runs out for at any of its allocations fails as
 // exhausted and gives the agent back every byte, unlinks its memory
@@ -282,12 +318,22 @@ func Test_NewConfig_RefusesInvalidRequest(t *testing.T) {
 // Every allocation fails in turn until the build succeeds, and the built
 // configuration's free does the same.
 func Test_NewConfig_ExhaustionFreesEverything(t *testing.T) {
+	for _, classifier := range []aclshm.Classifier{aclshm.ClassifierRFC, aclshm.ClassifierDAG} {
+		t.Run(string(classifier), func(t *testing.T) {
+			checkClassifierCleanup(t, classifier)
+		})
+	}
+}
+
+// checkClassifierCleanup fails each allocation in a dual-family build.
+func checkClassifierCleanup(t *testing.T, classifier aclshm.Classifier) {
+	t.Helper()
 	owner := newOwner()
 	rules := mixedRules()
 
 	nativetest.FailEachAllocation(t, &owner.Agent.BlockAllocator, func() error {
 		free := shmalloc.FreeSize(&owner.Agent.BlockAllocator)
-		module, err := aclshm.NewConfig(owner, "acl0", rules, "fw4", "fw6")
+		module, err := classifier.NewConfig(owner, "acl0", rules, "fw4", "fw6")
 		if err == nil {
 			err = aclshm.FreeConfig(module)
 			require.NoError(t, err)
