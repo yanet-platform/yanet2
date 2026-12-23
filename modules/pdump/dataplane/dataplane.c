@@ -254,23 +254,29 @@ struct pdump_module {
 	struct module module;
 };
 
-// Compile the config's filter to native code for its execution contexts.
+// Compile the config's filter to native code stored in the config.
 //
 // The code embeds the address of a DPDK function, so every dataplane
-// compiles its own when the first context needs the filter.
+// compiles its own. The acquire that finds no code in the config compiles
+// it; every later one keeps what is there.
 static int
 pdump_module_commit(struct dp_config *dp_config, struct cp_module *cp_module) {
+	(void)dp_config;
 	struct pdump_module_config *config =
 		container_of(cp_module, struct pdump_module_config, cp_module);
 
-	pdump_filter_code_compile(dp_config, config);
+	pdump_filter_code_compile(config);
 	return 0;
 }
 
+// Free the native code the config holds.
+//
+// It runs when the last context of the config is released, after no worker
+// runs a generation that carries the config.
 static void
 pdump_module_release(struct dp_config *dp_config, struct cp_module *cp_module) {
+	(void)dp_config;
 	pdump_filter_code_release(
-		dp_config,
 		container_of(cp_module, struct pdump_module_config, cp_module)
 	);
 }
@@ -315,8 +321,7 @@ pdump_resolve_prepared(
 	);
 
 	// Describe the verified instructions as DPDK describes a converted
-	// classic filter, and attach the native code the config's commit
-	// compiled while the dataplane still holds it.
+	// classic filter, and attach the native code the config holds.
 	//
 	// The interpreter reads only the instructions and runs on its own
 	// fixed stack, so the descriptor leaves out the stack size the
@@ -326,7 +331,7 @@ pdump_resolve_prepared(
 	result.bpf.prm.nb_ins = config->filter_ins_count;
 	result.bpf.prm.prog_arg.type = RTE_BPF_ARG_PTR_MBUF;
 	result.bpf.prm.prog_arg.size = sizeof(struct rte_mbuf);
-	result.bpf.jit.func = pdump_filter_code_find(config);
+	result.bpf.jit.func = pdump_filter_code_of(config);
 	result.ring_data = ADDR_OF(&ring->local.data);
 	result.ring = ring;
 	return result;

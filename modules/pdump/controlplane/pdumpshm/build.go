@@ -108,6 +108,9 @@ func NewConfig(owner *agent.Agent, name string, config Config) (_ *layout.CpModu
 	if module == nil {
 		return nil, fmt.Errorf("allocate pdump module %q: %w", name, shmalloc.ErrNoMemory)
 	}
+	// The block comes as the allocator left it: the fields the dataplane
+	// fills on its own, the native code of the filter among them, must
+	// start unset.
 	*module = layout.PdumpModuleConfig{}
 	if err := cpconfig.InitModule(&module.CpModule, owner, ModuleType, name); err != nil {
 		shmalloc.ContextFree(context, unsafe.Pointer(module), configSize)

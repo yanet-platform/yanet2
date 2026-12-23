@@ -159,6 +159,25 @@ func Test_NewConfig_StoresCapture(t *testing.T) {
 	}
 }
 
+// Test_NewConfig_RecycledBlockHoldsNoNativeCode verifies that a
+// configuration built in the block a freed one held comes with no native
+// code of the filter: the dataplane stores its own there at the commit, and
+// what a retired configuration left behind must not reach the packet path
+// as code.
+func Test_NewConfig_RecycledBlockHoldsNoNativeCode(t *testing.T) {
+	owner := newOwner(0)
+	retired, err := pdumpshm.NewConfig(owner, "capture", captureConfig())
+	require.NoError(t, err)
+	// Where the dataplane keeps the filter it compiled for a configuration.
+	configOf(retired).AbsFilterProgram = shm.Local(0xdeadbeef)
+	require.NoError(t, pdumpshm.FreeConfig(retired))
+
+	config := newConfig(t, owner, captureConfig())
+
+	require.Same(t, retired, &config.CpModule, "the block rebuilt in")
+	require.Zero(t, config.AbsFilterProgram, "the native code of a new configuration")
+}
+
 // Test_NewConfig_RegistersRateCounter verifies that a configuration counts
 // the packets its capture rate refuses in a counter of one value.
 func Test_NewConfig_RegistersRateCounter(t *testing.T) {
