@@ -87,10 +87,6 @@ lists to 1 GiB. This limit excludes allocator overhead and the leaf
 classifiers. A failed graph build rejects the update and leaves the
 previous generation active. There is no automatic switch to RFC.
 
-The shared ACL configuration changed in module ABI 79. Rebuild the
-control plane, dataplane and plugins together and restart them with a
-fresh shared memory region.
-
 ### Rule kinds and empty sets
 
 Every rule must declare its kind. The first matching rule wins across all

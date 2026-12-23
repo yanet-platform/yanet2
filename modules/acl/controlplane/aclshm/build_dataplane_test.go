@@ -7,7 +7,6 @@ import (
 	"net"
 	"syscall"
 	"testing"
-	"unsafe"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/gopacket/gopacket"
@@ -244,12 +243,12 @@ func checkClassifier(t *testing.T, classifier aclshm.Classifier) {
 }
 
 // Test_UpdateModules_SwitchesClassifiers verifies that a replacement
-// binds the handler to the published configuration. A rejected graph
-// leaves the preceding classifier and counters usable.
+// binds the handler to the published configuration for both families.
 func Test_UpdateModules_SwitchesClassifiers(t *testing.T) {
 	dataplane := newACLDataplane(t)
 	instance := dataplane.Instance()
-	frame := tcpFrame(t, ipv4("10.1.1.1", "192.0.2.10", layers.IPProtocolTCP), 40000, 80, false)
+	web := tcpFrame(t, ipv4("10.1.1.1", "192.0.2.10", layers.IPProtocolTCP), 40000, 80, false)
+	dns := udpFrame(t, ipv6("2001:db8:1::1", "2001:db8:2::1", layers.IPProtocolUDP), 53, 40000)
 	var previous *layout.CpModule
 	for _, classifier := range []aclshm.Classifier{aclshm.ClassifierRFC, aclshm.ClassifierDAG, aclshm.ClassifierRFC} {
 		module, err := classifier.NewConfig(dataplane.owner, "acl0", mixedRules(), "", "")
@@ -267,30 +266,43 @@ func Test_UpdateModules_SwitchesClassifiers(t *testing.T) {
 			require.NoError(t, aclshm.FreeConfig(previous))
 		}
 		previous = module
-		if graph {
-			rejected, err := classifier.NewConfig(dataplane.owner, "acl0", mixedRules(), "", "")
+		for counter, frame := range map[string][]byte{"web": web, "dns6": dns} {
+			before := dataplane.ruleCount(t, counter)
+			_, err = dataplane.Round(0, 0, frame)
 			require.NoError(t, err)
-			slice := &configOf(rejected).Graph6
-			// Two arrays of six words precede the root. Corrupt its
-			// first reference without changing the extents or lengths.
-			extent := slice.Extents.Get()
-			start := (*uint32)(unsafe.Pointer(extent.Block.Get()))
-			words := unsafe.Slice(start, uintptr(extent.Bytes)/unsafe.Sizeof(*start))
-			first := words[12]
-			words[12] = ^uint32(0)
-			err = cpconfig.UpdateModules(instance, []*layout.CpModule{rejected}, dataplane.deliver())
-			var refusal *cpconfig.PrepareError
-			require.ErrorAs(t, err, &refusal)
-			require.Equal(t, syscall.EINVAL, refusal.Errno)
-			require.Zero(t, slice.AbsView)
-			words[12] = first
-			require.NoError(t, aclshm.FreeConfig(rejected))
+			require.Equal(t, before+1, dataplane.ruleCount(t, counter))
 		}
-		before := dataplane.ruleCount(t, "web")
-		_, err = dataplane.Round(0, 0, frame)
-		require.NoError(t, err)
-		require.Equal(t, before+1, dataplane.ruleCount(t, "web"))
 	}
+}
+
+// Test_UpdateModules_RefusesInvalidGraph verifies that a slice shorter
+// than its declared levels leaves the previous classifier active.
+func Test_UpdateModules_RefusesInvalidGraph(t *testing.T) {
+	dataplane := newACLDataplane(t)
+	instance := dataplane.Instance()
+	published, err := aclshm.NewConfig(dataplane.owner, "acl0", mixedRules(), "", "")
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{published}, dataplane.deliver()))
+	dataplane.publishTopology(t)
+
+	rejected, err := aclshm.ClassifierDAG.NewConfig(dataplane.owner, "acl0", mixedRules(), "", "")
+	require.NoError(t, err)
+	slice := &configOf(rejected).Graph6
+	slice.ElemLen--
+	err = cpconfig.UpdateModules(instance, []*layout.CpModule{rejected}, dataplane.deliver())
+
+	var refusal *cpconfig.PrepareError
+	require.ErrorAs(t, err, &refusal)
+	require.Equal(t, syscall.EINVAL, refusal.Errno)
+	require.Zero(t, slice.AbsView)
+	slice.ElemLen++
+	require.NoError(t, aclshm.FreeConfig(rejected))
+
+	before := dataplane.ruleCount(t, "dns6")
+	frame := udpFrame(t, ipv6("2001:db8:1::1", "2001:db8:2::1", layers.IPProtocolUDP), 53, 40000)
+	_, err = dataplane.Round(0, 0, frame)
+	require.NoError(t, err)
+	require.Equal(t, before+1, dataplane.ruleCount(t, "dns6"))
 }
 
 // Test_UpdateModules_EmptyClassifiers verifies that a policy without
@@ -475,7 +487,6 @@ func Test_UpdateModules_RefusesMissingFwstateMap(t *testing.T) {
 // refuses a configuration when any one of its tables and trees
 // is longer than its extents hold.
 func Test_UpdateModules_RefusesSlicePastItsExtents(t *testing.T) {
-	dataplane := newACLDataplane(t)
 	// Only IPv6 networks longer than 64 bits fill the table that joins the
 	// halves of an address.
 	host6 := []xnetip.BiContiguous{xnetip.MustParseBiContiguous("2001:db8:1::1/128")}
@@ -483,10 +494,20 @@ func Test_UpdateModules_RefusesSlicePastItsExtents(t *testing.T) {
 	rules := append([]aclshm.ACLRule{{
 		Kind: aclshm.RuleKindL3, ProtoRanges: anyProtos, Actions: counted(aclshm.ActionAllow), Src6s: host6, Dst6s: host6,
 	}}, mixedRules()...)
-	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "")
-	require.NoError(t, err)
-
-	dataplane.RequireModuleSliceChecks(t, dataplane.owner, module, 32)
+	for _, tc := range []struct {
+		classifier aclshm.Classifier
+		slices     int
+	}{
+		{aclshm.ClassifierRFC, 32},
+		{aclshm.ClassifierDAG, 10},
+	} {
+		t.Run(string(tc.classifier), func(t *testing.T) {
+			dataplane := newACLDataplane(t)
+			module, err := tc.classifier.NewConfig(dataplane.owner, "acl0", rules, "", "")
+			require.NoError(t, err)
+			dataplane.RequireModuleSliceChecks(t, dataplane.owner, module, tc.slices)
+		})
+	}
 }
 
 // Test_UpdateModules_RefusesRuleTableOfOtherDimensions verifies that a

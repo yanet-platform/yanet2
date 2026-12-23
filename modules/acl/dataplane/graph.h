@@ -23,9 +23,9 @@ acl_graph_protocol(const struct packet *packet, uint8_t path) {
 	if (path == ACL_PATH_ICMP) {
 		return ACL_GRAPH_ICMP_BASE + acl_packet_icmp_type(packet);
 	}
-	uint32_t protocol = packet->transport_header.type & 255;
-	return packet->fragment_offset ? ACL_GRAPH_FRAGMENT_BASE + protocol
-				       : protocol;
+	uint32_t protocol = packet_transport_protocol(packet);
+	return packet->fragment_offset != 0 ? ACL_GRAPH_FRAGMENT_BASE + protocol
+					    : protocol;
 }
 
 // Walk one level for the whole batch before following dependent offsets.
@@ -59,25 +59,26 @@ acl_classify_graph(
 			acl_graph_protocol(packet, path)
 		);
 		uint32_t root = selector * graph->source_ports + src_port;
-		offset[idx] = level[ACL_ROOT][root];
-	}
-	for (uint32_t idx = 0; idx < count; ++idx) {
-		offset[idx] = level[ACL_DST_PORT][offset[idx] + dst_port[idx]];
+		offset[idx] = level[ACL_GRAPH_ROOT][root];
 	}
 	for (uint32_t idx = 0; idx < count; ++idx) {
 		offset[idx] =
-			level[ACL_DST_HIGH][offset[idx] + (dst[idx] >> 8)];
+			level[ACL_GRAPH_DST_PORT][offset[idx] + dst_port[idx]];
 	}
 	for (uint32_t idx = 0; idx < count; ++idx) {
-		offset[idx] =
-			level[ACL_DST_LOW][offset[idx] + (dst[idx] & 255)];
+		offset[idx] = level[ACL_GRAPH_DST_HIGH]
+				   [offset[idx] + (dst[idx] >> 8)];
 	}
 	for (uint32_t idx = 0; idx < count; ++idx) {
-		offset[idx] =
-			level[ACL_SRC_HIGH][offset[idx] + (src[idx] >> 8)];
+		offset[idx] = level[ACL_GRAPH_DST_LOW]
+				   [offset[idx] + (dst[idx] & 0xff)];
 	}
 	for (uint32_t idx = 0; idx < count; ++idx) {
-		rules[batch->at[idx]] =
-			level[ACL_SRC_LOW][offset[idx] + (src[idx] & 255)];
+		offset[idx] = level[ACL_GRAPH_SRC_HIGH]
+				   [offset[idx] + (src[idx] >> 8)];
+	}
+	for (uint32_t idx = 0; idx < count; ++idx) {
+		rules[batch->at[idx]] = level[ACL_GRAPH_SRC_LOW]
+					     [offset[idx] + (src[idx] & 0xff)];
 	}
 }

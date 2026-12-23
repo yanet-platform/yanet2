@@ -140,9 +140,7 @@
 // the rows, where it kept the map in a struct vline of one block. Its
 // class_count lies before the descriptor, and the table shrank from 88 to 64
 // bytes. Readers still go through rule_table_rows and rule_table_check.
-// 79: the ACL configuration grew from 3896 to 3976 bytes to hold a
-// decision graph descriptor for each address family.
-#define YANET_MODULE_ABI_VERSION 79
+#define YANET_MODULE_ABI_VERSION 78
 
 // Symbol name a module .so exports carrying its compiled-against
 // YANET_MODULE_ABI_VERSION, as a uint32_t global.

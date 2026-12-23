@@ -167,6 +167,8 @@ acl_handle(
 			++family->count;
 		}
 
+		// Each family looks up the addresses once per batch. The table
+		// paths share the resulting core classes across protocols.
 		if (ip4.count != 0 && graph) {
 			acl_lookup_addresses4(prepared, &ip4);
 			acl_classify_graph(
@@ -426,12 +428,11 @@ acl_handle_graph(
 	acl_handle(dp_worker, module_ectx, packet_front, true);
 }
 
-// Fill the execution context's prepared buffer for the worker that runs
-// the context: the counters, the state table links, the classes that hold
-// for every packet of the context, the rows of the joints and the roots of
-// the network trees. An unknown worker links no stash, so no sync record is
-// written on that context. The module's commit has checked every table and
-// tree by then, so none can refuse the context.
+// Bind the packet handler and prepare its counters, state links and lookups.
+//
+// The device class holds for every packet of the context. It selects a
+// device-specific graph root or a row of the middle joint for each family.
+// An unknown worker links no stash and writes no sync records.
 static int
 acl_module_commit_ectx(
 	struct module_ectx *module_ectx, struct cp_module *cp_module
@@ -672,23 +673,11 @@ acl_module_check(const struct acl_module_config *config) {
 		return -EINVAL;
 	}
 	if (graph) {
-		int rc = acl_graph_check(
-			&config->graph4,
-			&core4->dev_attr,
-			&core4->ipproto_attr,
-			&config->classifier_ports4,
-			config->target_count
-		);
+		int rc = acl_graph_check(&config->graph4);
 		if (rc != 0) {
 			return rc;
 		}
-		rc = acl_graph_check(
-			&config->graph6,
-			&core6->dev_attr,
-			&core6->ipproto_attr,
-			&config->classifier_ports6,
-			config->target_count
-		);
+		rc = acl_graph_check(&config->graph6);
 		if (rc != 0) {
 			return rc;
 		}

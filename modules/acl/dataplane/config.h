@@ -66,12 +66,12 @@ enum {
 
 // Each address class takes two steps, one per byte.
 enum acl_graph_level {
-	ACL_ROOT,
-	ACL_DST_PORT,
-	ACL_DST_HIGH,
-	ACL_DST_LOW,
-	ACL_SRC_HIGH,
-	ACL_SRC_LOW,
+	ACL_GRAPH_ROOT,
+	ACL_GRAPH_DST_PORT,
+	ACL_GRAPH_DST_HIGH,
+	ACL_GRAPH_DST_LOW,
+	ACL_GRAPH_SRC_HIGH,
+	ACL_GRAPH_SRC_LOW,
 	ACL_GRAPH_LEVELS,
 };
 

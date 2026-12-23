@@ -254,17 +254,8 @@ acl_lookup_plain_ipproto(
 	}
 }
 
-/*
- * The TCP flags byte of the packet. The path selection guarantees the
- * packets of the batch carry a TCP transport header at offset zero -
- * the flags byte sits after the ports and the sequence and
- * acknowledgment numbers.
- *
- * The parser validates the transport header against the whole packet
- * length, so a chained packet can carry the byte past the head
- * segment; the read below stays bounded by the bytes actually
- * classified.
- */
+// The TCP path supplies a transport header at fragment offset zero.
+// A header spanning segments can leave the flags beyond the first one.
 static inline uint32_t
 acl_packet_tcp_flags(const struct packet *packet) {
 	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
@@ -294,12 +285,7 @@ acl_lookup_tcp_flags(
 	}
 }
 
-/*
- * The leading type byte of an ICMP message of the family of the batch.
- * The path selection guarantees the packets of the batch carry a message
- * of that protocol at offset zero; a bare echo header carries the type
- * byte without the rest of the full struct.
- */
+// The ICMP path needs only the leading type byte of the message.
 static inline uint32_t
 acl_packet_icmp_type(const struct packet *packet) {
 	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
@@ -326,17 +312,8 @@ acl_lookup_icmp_type(
 	}
 }
 
-/*
- * Classifies both port attributes of a packet in one read.
- *
- * The port pair occupies the first four bytes of the TCP and the UDP
- * segment, so one word read and one byteswap cover both attributes,
- * and each resolves through its line as it is read. The path selection
- * guarantees the packets of the batch carry a transport header of one
- * of the two protocols at offset zero; the rest of the header can sit
- * in a later segment of a chained packet, and a pair that does not lie
- * in the head segment resolves as zero.
- */
+// The first four bytes of TCP and UDP hold both ports. One word read
+// and one byte swap cover both unless the pair crosses a segment boundary.
 static inline void
 acl_lookup_port_pair(
 	const struct acl_classifier_ports *ports,
@@ -376,17 +353,7 @@ acl_lookup_ports(
 	}
 }
 
-/*
- * Inline dispatchers of the dataplane hot path. Every leaf routine and
- * every library core is called by name, so the compiler inlines the
- * leaves with their packet getters into the dispatcher body and no per
- * attribute indirect dispatch remains.
- *
- * The family results share the core classification: the core
- * dispatcher evaluates the four family attributes once per family
- * batch, and the plain filter and the protocol paths combine their own
- * classes with the core classes through their root joints.
- */
+// Both classifiers use the same source and destination address classes.
 static inline void
 acl_lookup_addresses4(
 	const struct acl_prepared *prepared, struct acl_family_batch *batch
@@ -408,6 +375,8 @@ acl_lookup_addresses4(
 	);
 }
 
+// The plain filter and the protocol paths share the core classification
+// of their family. Each path joins its own classes with the core once.
 static inline void
 acl_classify_core4(
 	const struct acl_classifier_core4 *cls,

@@ -6,16 +6,16 @@ import (
 	"fmt"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/classify"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm/internal/decision"
 )
 
-// A packet indexes exactly one of four byte ranges in the protocol line.
-// Later fragments have a protocol number but no transport header.
+// The line groups later fragments, TCP flags and ICMP types into
+// separate byte ranges shared with the packet lookup.
 const (
-	fragmentBase   = lineDomain
-	tcpBase        = 2 * lineDomain
-	icmpBase       = 3 * lineDomain
-	protocolPoints = 4 * lineDomain
+	fragmentBase = uint32(layout.AclGraphFragmentBase)
+	tcpBase      = uint32(layout.AclGraphTcpBase)
+	icmpBase     = uint32(layout.AclGraphIcmpBase)
 )
 
 // An L3 protocol match covers every TCP flag combination or ICMP type.
@@ -139,7 +139,7 @@ func (m *ruleset) planGraph(members []bool, device, source, destination *classif
 		}
 	}
 
-	protocol, err := classify.CompileLine(lines, protocolPoints)
+	protocol, err := classify.CompileLine(lines, uint32(layout.AclGraphProtocolPoints))
 	if err != nil {
 		return nil, err
 	}
