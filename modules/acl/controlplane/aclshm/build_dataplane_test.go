@@ -134,6 +134,13 @@ func icmpFrame(t *testing.T, ip *layers.IPv4, icmpType uint8) []byte {
 	return serialize(t, ethernet(layers.EthernetTypeIPv4), ip, icmp)
 }
 
+// icmp6Frame returns a checksummed ICMPv6 message with a four-byte body.
+func icmp6Frame(t *testing.T, ip *layers.IPv6, icmpType uint8) []byte {
+	icmp := &layers.ICMPv6{TypeCode: layers.CreateICMPv6TypeCode(icmpType, 0)}
+	require.NoError(t, icmp.SetNetworkLayerForChecksum(ip))
+	return serialize(t, ethernet(layers.EthernetTypeIPv6), ip, icmp, gopacket.Payload(make([]byte, 4)))
+}
+
 // payloadFrame returns an IP packet of a protocol without a transport
 // header the build reads.
 func payloadFrame(t *testing.T, ip *layers.IPv4) []byte {
@@ -187,8 +194,18 @@ func (m *aclDataplane) ruleCount(t *testing.T, name string) uint64 {
 // The input entry drops every packet the configuration passes, so the
 // counter of the rule that matched tells the rules apart.
 func Test_NewConfig_DataplaneMatchesRules(t *testing.T) {
+	for _, classifier := range []aclshm.Classifier{aclshm.ClassifierRFC, aclshm.ClassifierLPM} {
+		t.Run(string(classifier), func(t *testing.T) {
+			checkClassifier(t, classifier)
+		})
+	}
+}
+
+// checkClassifier runs the packet corpus through the selected handler.
+func checkClassifier(t *testing.T, classifier aclshm.Classifier) {
+	t.Helper()
 	dataplane := newACLDataplane(t)
-	module, err := aclshm.NewConfig(dataplane.owner, "acl0", mixedRules(), "", "")
+	module, err := aclshm.NewConfig(dataplane.owner, "acl0", mixedRules(), "", "", aclshm.WithClassifier(classifier))
 	require.NoError(t, err)
 	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
 	dataplane.publishTopology(t)
@@ -212,6 +229,8 @@ func Test_NewConfig_DataplaneMatchesRules(t *testing.T) {
 		{"udp to another server", 0, udpFrame(t, ipv4("198.51.100.1", server4, layers.IPProtocolUDP), 1, 2), "rest"},
 		{"icmp echo request", 0, icmpFrame(t, ipv4(client4, server4, layers.IPProtocolICMPv4), layers.ICMPv4TypeEchoRequest), "web"},
 		{"icmp echo reply", 0, icmpFrame(t, ipv4(client4, server4, layers.IPProtocolICMPv4), layers.ICMPv4TypeEchoReply), "rest"},
+		{"icmpv6 echo request", 0, icmp6Frame(t, ipv6(client6, server6, layers.IPProtocolICMPv6), layers.ICMPv6TypeEchoRequest), "web"},
+		{"icmpv6 with the ipv4 echo type", 0, icmp6Frame(t, ipv6(client6, server6, layers.IPProtocolICMPv6), layers.ICMPv4TypeEchoRequest), "rest"},
 		{"ipv6 tcp syn", 0, tcpFrame(t, ipv6(client6, server6, layers.IPProtocolTCP), 40000, 443, true), "rule 4"},
 		{"ipv6 tcp of other flags", 0, tcpFrame(t, ipv6(client6, server6, layers.IPProtocolTCP), 40000, 443, false), "rest"},
 		{"ipv6 udp from the restricted port", 0, udpFrame(t, ipv6(client6, server6, layers.IPProtocolUDP), 53, 40000), "dns6"},
@@ -229,6 +248,111 @@ func Test_NewConfig_DataplaneMatchesRules(t *testing.T) {
 
 			require.NoError(t, err)
 			require.Equal(t, before+1, dataplane.ruleCount(t, tc.counter))
+		})
+	}
+}
+
+// Test_UpdateModules_SwitchesClassifiers verifies that a replacement
+// binds the handler to the published configuration for both families.
+func Test_UpdateModules_SwitchesClassifiers(t *testing.T) {
+	dataplane := newACLDataplane(t)
+	instance := dataplane.Instance()
+	web := tcpFrame(t, ipv4("10.1.1.1", "192.0.2.10", layers.IPProtocolTCP), 40000, 80, false)
+	dns := udpFrame(t, ipv6("2001:db8:1::1", "2001:db8:2::1", layers.IPProtocolUDP), 53, 40000)
+	var previous *layout.CpModule
+	for _, classifier := range []aclshm.Classifier{aclshm.ClassifierRFC, aclshm.ClassifierLPM, aclshm.ClassifierRFC} {
+		module, err := aclshm.NewConfig(dataplane.owner, "acl0", mixedRules(), "", "", aclshm.WithClassifier(classifier))
+		require.NoError(t, err)
+		config := configOf(module)
+		packed := classifier == aclshm.ClassifierLPM
+		require.Equal(t, packed, config.Lpm4.Tree.Pages.ElemLen != 0)
+		require.Equal(t, packed, config.Lpm6.Tree.Pages.ElemLen != 0)
+		require.Equal(t, !packed, config.ClassifierCore4.NetsJoint.Values.ElemLen != 0)
+		require.Equal(t, !packed, config.ClassifierCore6.NetsJoint.Values.ElemLen != 0)
+		require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{module}, dataplane.deliver()))
+		if previous == nil {
+			dataplane.publishTopology(t)
+		} else {
+			require.NoError(t, aclshm.FreeConfig(previous))
+		}
+		previous = module
+		for counter, frame := range map[string][]byte{"web": web, "dns6": dns} {
+			before := dataplane.ruleCount(t, counter)
+			_, err = dataplane.Round(0, 0, frame)
+			require.NoError(t, err)
+			require.Equal(t, before+1, dataplane.ruleCount(t, counter))
+		}
+	}
+}
+
+// Test_UpdateModules_RefusesInvalidLPM verifies that publishing an invalid
+// key layout or incomplete classifier leaves the old policy active.
+func Test_UpdateModules_RefusesInvalidLPM(t *testing.T) {
+	dataplane := newACLDataplane(t)
+	instance := dataplane.Instance()
+	published, err := aclshm.NewConfig(dataplane.owner, "acl0", mixedRules(), "", "")
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{published}, dataplane.deliver()))
+	dataplane.publishTopology(t)
+
+	for _, tc := range []struct {
+		name    string
+		corrupt func(*layout.AclModuleConfig)
+	}{
+		{"empty key", func(c *layout.AclModuleConfig) { c.Lpm4.Layout.KeySize = 0 }},
+		{"wide key", func(c *layout.AclModuleConfig) { c.Lpm6.Layout.KeySize = 9 }},
+		{"shift", func(c *layout.AclModuleConfig) { c.Lpm6.Layout.Shifts[0] = c.Lpm6.Layout.KeySize * 8 }},
+		{"port line", func(c *layout.AclModuleConfig) { c.ClassifierPorts4.DstAttr.Line.Size-- }},
+		{"missing family", func(c *layout.AclModuleConfig) { c.Lpm6.Tree.Pages.ElemLen = 0 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rejected, err := aclshm.NewConfig(dataplane.owner, "acl0", mixedRules(), "", "", aclshm.WithClassifier(aclshm.ClassifierLPM))
+			require.NoError(t, err)
+			config := configOf(rejected)
+			ip4, ip6 := config.Lpm4.Layout, config.Lpm6.Layout
+			portSize := config.ClassifierPorts4.DstAttr.Line.Size
+			pageCount := config.Lpm6.Tree.Pages.ElemLen
+			tc.corrupt(config)
+			err = cpconfig.UpdateModules(instance, []*layout.CpModule{rejected}, dataplane.deliver())
+
+			var refusal *cpconfig.PrepareError
+			require.ErrorAs(t, err, &refusal)
+			require.Equal(t, syscall.EINVAL, refusal.Errno)
+			require.Zero(t, config.Lpm6.Tree.Pages.AbsView)
+
+			config.Lpm4.Layout, config.Lpm6.Layout = ip4, ip6
+			config.ClassifierPorts4.DstAttr.Line.Size = portSize
+			config.Lpm6.Tree.Pages.ElemLen = pageCount
+			require.NoError(t, aclshm.FreeConfig(rejected))
+		})
+	}
+
+	before := dataplane.ruleCount(t, "dns6")
+	frame := udpFrame(t, ipv6("2001:db8:1::1", "2001:db8:2::1", layers.IPProtocolUDP), 53, 40000)
+	_, err = dataplane.Round(0, 0, frame)
+	require.NoError(t, err)
+	require.Equal(t, before+1, dataplane.ruleCount(t, "dns6"))
+}
+
+// Test_UpdateModules_EmptyClassifiers verifies that a policy without
+// rules counts every packet in both families as a miss.
+func Test_UpdateModules_EmptyClassifiers(t *testing.T) {
+	for _, classifier := range []aclshm.Classifier{aclshm.ClassifierRFC, aclshm.ClassifierLPM} {
+		t.Run(string(classifier), func(t *testing.T) {
+			dataplane := newACLDataplane(t)
+			module, err := aclshm.NewConfig(dataplane.owner, "acl0", nil, "", "", aclshm.WithClassifier(classifier))
+			require.NoError(t, err)
+			require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
+			dataplane.publishTopology(t)
+			for _, frame := range [][]byte{
+				udpFrame(t, ipv4("10.1.1.1", "192.0.2.1", layers.IPProtocolUDP), 100, 200),
+				udpFrame(t, ipv6("2001:db8::1", "2001:db8::2", layers.IPProtocolUDP), 100, 200),
+			} {
+				before := dataplane.ruleCount(t, "acl_no_match")
+				_, err := dataplane.Round(0, 0, frame)
+				require.NoError(t, err)
+				require.Equal(t, before+1, dataplane.ruleCount(t, "acl_no_match"))
+			}
 		})
 	}
 }
@@ -392,7 +516,6 @@ func Test_UpdateModules_RefusesMissingFwstateMap(t *testing.T) {
 // refuses a configuration when any one of its tables and trees
 // is longer than its extents hold.
 func Test_UpdateModules_RefusesSlicePastItsExtents(t *testing.T) {
-	dataplane := newACLDataplane(t)
 	// Only IPv6 networks longer than 64 bits fill the table that joins the
 	// halves of an address.
 	host6 := []xnetip.BiContiguous{xnetip.MustParseBiContiguous("2001:db8:1::1/128")}
@@ -400,10 +523,20 @@ func Test_UpdateModules_RefusesSlicePastItsExtents(t *testing.T) {
 	rules := append([]aclshm.ACLRule{{
 		Kind: aclshm.RuleKindL3, ProtoRanges: anyProtos, Actions: counted(aclshm.ActionAllow), Src6s: host6, Dst6s: host6,
 	}}, mixedRules()...)
-	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "")
-	require.NoError(t, err)
-
-	dataplane.RequireModuleSliceChecks(t, dataplane.owner, module, 32)
+	for _, tc := range []struct {
+		classifier aclshm.Classifier
+		slices     int
+	}{
+		{aclshm.ClassifierRFC, 32},
+		{aclshm.ClassifierLPM, 10},
+	} {
+		t.Run(string(tc.classifier), func(t *testing.T) {
+			dataplane := newACLDataplane(t)
+			module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "", aclshm.WithClassifier(tc.classifier))
+			require.NoError(t, err)
+			dataplane.RequireModuleSliceChecks(t, dataplane.owner, module, tc.slices)
+		})
+	}
 }
 
 // Test_UpdateModules_RefusesRuleTableOfOtherDimensions verifies that a
@@ -489,17 +622,23 @@ func benchmarkRules(count int) []aclshm.ACLRule {
 	})
 }
 
-// Benchmark_NewConfig measures building an ACL configuration of 1,024
-// rules; each build is freed outside the measurement.
+// Benchmark_NewConfig measures each classifier on the same 1,024 rules.
+//
+// Freeing the previous build is outside the measurement.
 func Benchmark_NewConfig(b *testing.B) {
 	rules := benchmarkRules(1024)
-	owner := newOwner()
-	for b.Loop() {
-		module, err := aclshm.NewConfig(owner, "acl0", rules, "", "")
-		require.NoError(b, err)
-		b.StopTimer()
-		require.NoError(b, aclshm.FreeConfig(module))
-		b.StartTimer()
+	for _, classifier := range []aclshm.Classifier{aclshm.ClassifierRFC, aclshm.ClassifierLPM} {
+		b.Run(string(classifier), func(b *testing.B) {
+			b.ReportAllocs()
+			owner := newOwner()
+			for b.Loop() {
+				module, err := aclshm.NewConfig(owner, "acl0", rules, "", "", aclshm.WithClassifier(classifier))
+				require.NoError(b, err)
+				b.StopTimer()
+				require.NoError(b, aclshm.FreeConfig(module))
+				b.StartTimer()
+			}
+		})
 	}
 }
 
@@ -565,6 +704,16 @@ func Test_NewConfig_FlagRanges(t *testing.T) {
 // Test_NewConfig_ExplicitLayers verifies that empty sets cannot win a
 // first match across L2, L3 and L4 rules.
 func Test_NewConfig_ExplicitLayers(t *testing.T) {
+	for _, classifier := range []aclshm.Classifier{aclshm.ClassifierRFC, aclshm.ClassifierLPM} {
+		t.Run(string(classifier), func(t *testing.T) {
+			checkExplicitLayers(t, classifier)
+		})
+	}
+}
+
+// checkExplicitLayers checks rule priority for the selected classifier.
+func checkExplicitLayers(t *testing.T, classifier aclshm.Classifier) {
+	t.Helper()
 	dataplane := newACLDataplane(t)
 	rules := []aclshm.ACLRule{
 		{Kind: aclshm.RuleKindL3, Counter: "empty family"},
@@ -573,27 +722,40 @@ func Test_NewConfig_ExplicitLayers(t *testing.T) {
 		{Kind: aclshm.RuleKindL4, Counter: "empty ports", Src4s: any4, Dst4s: any4, Transports: []*aclpb.Transport{udpHeader}, DstPortRanges: anyPorts},
 		{Kind: aclshm.RuleKindL4, Counter: "udp", Src4s: any4, Dst4s: any4, Transports: []*aclpb.Transport{udpHeader}, SrcPortRanges: anyPorts, DstPortRanges: anyPorts},
 		{Kind: aclshm.RuleKindL3, Counter: "gre", Src4s: any4, Dst4s: any4, ProtoRanges: filter.ProtoRanges{{From: 47, To: 47}}},
+		{
+			Kind: aclshm.RuleKindL4, Counter: "echo or https", Src4s: any4, Dst4s: any4,
+			Transports:    []*aclpb.Transport{icmpHeader(layers.ICMPv4TypeEchoRequest), tcpHeader},
+			SrcPortRanges: anyPorts, DstPortRanges: filter.PortRanges{{From: 443, To: 443}},
+		},
 		{Kind: aclshm.RuleKindL3, Counter: "network", ProtoRanges: anyProtos, Src6s: any6, Dst6s: any6},
 		{Kind: aclshm.RuleKindL2, Counter: "fallback"},
 	}
 	for idx := range rules {
 		rules[idx].Actions = counted(aclshm.ActionAllow)
 	}
-	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "")
+	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "", aclshm.WithClassifier(classifier))
 	require.NoError(t, err)
 	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
 	dataplane.publishTopology(t)
 	udp := udpFrame(t, ipv4("10.1.1.1", "192.0.2.1", layers.IPProtocolUDP), 100, 200)
 	udp6 := udpFrame(t, ipv6("2001:db8::1", "2001:db8::2", layers.IPProtocolUDP), 100, 200)
 	gre := payloadFrame(t, ipv4("10.1.1.1", "192.0.2.1", layers.IPProtocolGRE))
+	echo := icmpFrame(t, ipv4("10.1.1.1", "192.0.2.1", layers.IPProtocolICMPv4), layers.ICMPv4TypeEchoRequest)
+	https := tcpFrame(t, ipv4("10.1.1.1", "192.0.2.1", layers.IPProtocolTCP), 100, 443, true)
+	other := tcpFrame(t, ipv4("10.1.1.1", "192.0.2.1", layers.IPProtocolTCP), 100, 200, true)
 	for _, tc := range []struct {
+		name    string
 		frame   []byte
 		counter string
 	}{
-		{udp, "udp"}, {udp6, "network"}, {gre, "gre"},
-		{tcpFrame(t, ipv4("10.1.1.1", "192.0.2.1", layers.IPProtocolTCP), 100, 200, true), "fallback"},
+		{"empty port set does not catch UDP", udp, "udp"},
+		{"IPv6 matches the network rule", udp6, "network"},
+		{"GRE matches by IP protocol number", gre, "gre"},
+		{"ICMP ignores the TCP port constraint", echo, "echo or https"},
+		{"TCP matches the same rule on port 443", https, "echo or https"},
+		{"TCP on another port falls through", other, "fallback"},
 	} {
-		t.Run(tc.counter, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			before := dataplane.ruleCount(t, tc.counter)
 			_, err := dataplane.Round(0, 0, tc.frame)
 			require.NoError(t, err)
