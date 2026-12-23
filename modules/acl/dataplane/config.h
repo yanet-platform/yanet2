@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common/lpm.h"
 #include "common/value.h"
 
 #include "lib/classify/rule_table.h"
@@ -56,6 +57,41 @@ struct acl_family_rows {
 	struct rule_rows icmp_root_joint;
 };
 
+// The protocol line has one byte range for each packet path.
+enum {
+	ACL_LPM_FRAGMENT_BASE = 256,
+	ACL_LPM_TCP_BASE = 512,
+	ACL_LPM_ICMP_BASE = 768,
+	ACL_LPM_PROTOCOL_POINTS = 1024,
+};
+
+// The compiler assigns bit positions independently for each family.
+enum acl_lpm_field {
+	ACL_LPM_DEVICE,
+	ACL_LPM_PROTOCOL,
+	ACL_LPM_SOURCE_PORT,
+	ACL_LPM_DESTINATION_PORT,
+	ACL_LPM_SOURCE,
+	ACL_LPM_DESTINATION,
+	ACL_LPM_FIELDS,
+};
+
+struct acl_lpm_layout {
+	uint8_t shifts[ACL_LPM_FIELDS];
+	uint8_t key_size;
+};
+
+struct acl_lpm {
+	struct lpm_class_tree tree;
+	struct acl_lpm_layout layout;
+};
+
+struct acl_lpm_lookup {
+	const struct lpm_page *pages;
+	uint64_t device;
+	struct acl_lpm_layout layout;
+};
+
 /*
  * Per-worker values for the packet hot path, derived once per module
  * execution context by the module's execution-context commit handler.
@@ -105,6 +141,8 @@ struct acl_prepared {
 	// The rows of each family's joints.
 	struct acl_family_rows rows4;
 	struct acl_family_rows rows6;
+	struct acl_lpm_lookup lpm4;
+	struct acl_lpm_lookup lpm6;
 };
 
 /*
@@ -167,9 +205,8 @@ struct acl_classifier_icmp {
  * cross happens between the compact sides instead of against a
  * subtree already carrying the small attributes.
  *
- * The core carries no transport specific attribute: every packet
- * enters exactly one protocol path beside the plain filter, and the
- * path implies the transport header the path attribute reads.
+ * In RFC mode the protocol paths match transport headers separately.
+ * In LPM mode the protocol line also classifies flags and message types.
  */
 struct acl_classifier_core4 {
 	struct classify_attr_device dev_attr;
@@ -336,9 +373,13 @@ struct acl_module_config {
 	uint64_t action_non_term_counter_id;
 	uint64_t sync_sent_counter_id;
 	uint64_t sync_overflow_counter_id;
+
+	// One tree replaces the joints of each IP family in LPM mode.
+	struct acl_lpm lpm4;
+	struct acl_lpm lpm6;
 };
 
 _Static_assert(
-	sizeof(struct acl_module_config) == 3896,
+	sizeof(struct acl_module_config) == 4008,
 	"the configuration changed size: pin the new one, at most 4096 bytes"
 );

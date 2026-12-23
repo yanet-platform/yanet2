@@ -51,14 +51,8 @@ enum acl_family {
 	ACL_FAMILY_IPV6,
 };
 
-/*
- * The protocol path a packet takes beside the plain filter of its
- * family.
- *
- * The path selection guarantees a packet of a path the transport header
- * the path attribute reads, so a later fragment, whose transport header
- * the parser does not declare, takes none.
- */
+// The transport path selects the header fields available for lookup.
+// A later fragment takes no transport path.
 enum acl_path {
 	ACL_PATH_NONE = 0,
 	ACL_PATH_TCP,
@@ -67,9 +61,11 @@ enum acl_path {
 };
 
 /*
- * The packets of one address family out of a handler batch, in the order
- * of the batch, with the scratch of their lookups: the core class of
- * each packet and the two sides of the join in progress.
+ * Packets of one address family in their original batch order.
+ *
+ * The left and right arrays start with source and destination classes.
+ * RFC reuses them for joins and stores the core class of each packet.
+ * The prefix lookup uses the address classes directly in its key.
  */
 struct acl_family_batch {
 	const struct packet *packets[ACL_HANDLE_MAX_BATCH];
@@ -254,17 +250,22 @@ acl_lookup_plain_ipproto(
 	}
 }
 
-/*
- * The TCP flags byte of the packet. The path selection guarantees the
- * packets of the batch carry a TCP transport header at offset zero -
- * the flags byte sits after the ports and the sequence and
- * acknowledgment numbers.
- *
- * The parser validates the transport header against the whole packet
- * length, so a chained packet can carry the byte past the head
- * segment; the read below stays bounded by the bytes actually
- * classified.
- */
+// The TCP path supplies a transport header at fragment offset zero.
+// A header spanning segments can leave the flags beyond the first one.
+static inline uint32_t
+acl_packet_tcp_flags(const struct packet *packet) {
+	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
+	if (rte_pktmbuf_data_len(mbuf) < packet->transport_header.offset + 14) {
+		return 0;
+	}
+	const struct rte_tcp_hdr *header = rte_pktmbuf_mtod_offset(
+		mbuf,
+		const struct rte_tcp_hdr *,
+		packet->transport_header.offset
+	);
+	return header->tcp_flags;
+}
+
 static inline void
 acl_lookup_tcp_flags(
 	const struct classify_attr_line *attr,
@@ -273,30 +274,25 @@ acl_lookup_tcp_flags(
 	uint32_t count
 ) {
 	for (uint32_t idx = 0; idx < count; ++idx) {
-		const struct packet *packet = packets[idx];
-		struct rte_mbuf *mbuf = packet_to_mbuf(packet);
-		uint32_t flags = 0;
-
-		if (rte_pktmbuf_data_len(mbuf) >=
-		    packet->transport_header.offset + 14) {
-			struct rte_tcp_hdr *tcp_hdr = rte_pktmbuf_mtod_offset(
-				mbuf,
-				struct rte_tcp_hdr *,
-				packet->transport_header.offset
-			);
-			flags = tcp_hdr->tcp_flags;
-		}
-
-		results[idx] = vline_get((struct vline *)&attr->line, flags);
+		results[idx] = vline_get(
+			(struct vline *)&attr->line,
+			acl_packet_tcp_flags(packets[idx])
+		);
 	}
 }
 
-/*
- * The leading type byte of an ICMP message of the family of the batch.
- * The path selection guarantees the packets of the batch carry a message
- * of that protocol at offset zero; a bare echo header carries the type
- * byte without the rest of the full struct.
- */
+// The ICMP path needs only the leading type byte of the message.
+static inline uint32_t
+acl_packet_icmp_type(const struct packet *packet) {
+	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
+	if (rte_pktmbuf_data_len(mbuf) <= packet->transport_header.offset) {
+		return 0;
+	}
+	return *rte_pktmbuf_mtod_offset(
+		mbuf, const uint8_t *, packet->transport_header.offset
+	);
+}
+
 static inline void
 acl_lookup_icmp_type(
 	const struct classify_attr_line *attr,
@@ -305,88 +301,60 @@ acl_lookup_icmp_type(
 	uint32_t count
 ) {
 	for (uint32_t idx = 0; idx < count; ++idx) {
-		const struct packet *packet = packets[idx];
-		struct rte_mbuf *mbuf = packet_to_mbuf(packet);
-		uint32_t type = 0;
-
-		if (rte_pktmbuf_data_len(mbuf) >
-		    packet->transport_header.offset) {
-			type = *((uint8_t *)rte_pktmbuf_mtod_offset(
-				mbuf, uint8_t *, packet->transport_header.offset
-			));
-		}
-
-		results[idx] = vline_get((struct vline *)&attr->line, type);
-	}
-}
-
-/*
- * Classifies both port attributes of a packet in one read.
- *
- * The port pair occupies the first four bytes of the TCP and the UDP
- * segment, so one word read and one byteswap cover both attributes,
- * and each resolves through its line as it is read. The path selection
- * guarantees the packets of the batch carry a transport header of one
- * of the two protocols at offset zero; the rest of the header can sit
- * in a later segment of a chained packet, and a pair that does not lie
- * in the head segment resolves as zero.
- */
-static inline void
-acl_lookup_ports(
-	const struct classify_attr_port *src_attr,
-	const struct classify_attr_port *dst_attr,
-	const struct packet **packets,
-	uint32_t *src_results,
-	uint32_t *dst_results,
-	uint32_t count
-) {
-	for (uint32_t idx = 0; idx < count; ++idx) {
-		const struct packet *packet = packets[idx];
-		struct rte_mbuf *mbuf = packet_to_mbuf(packet);
-		uint32_t ports = 0;
-
-		if (rte_pktmbuf_data_len(mbuf) >=
-		    packet->transport_header.offset + 4) {
-			uint32_t raw;
-			memcpy(&raw,
-			       rte_pktmbuf_mtod_offset(
-				       mbuf,
-				       const void *,
-				       packet->transport_header.offset
-			       ),
-			       sizeof(raw));
-			ports = rte_be_to_cpu_32(raw);
-		}
-
-		src_results[idx] =
-			vline_get((struct vline *)&src_attr->line, ports >> 16);
-		dst_results[idx] = vline_get(
-			(struct vline *)&dst_attr->line, ports & 0xffff
+		results[idx] = vline_get(
+			(struct vline *)&attr->line,
+			acl_packet_icmp_type(packets[idx])
 		);
 	}
 }
 
-/*
- * Inline dispatchers of the dataplane hot path. Every leaf routine and
- * every library core is called by name, so the compiler inlines the
- * leaves with their packet getters into the dispatcher body and no per
- * attribute indirect dispatch remains.
- *
- * The family results share the core classification: the core
- * dispatcher evaluates the four family attributes once per family
- * batch, and the plain filter and the protocol paths combine their own
- * classes with the core classes through their root joints.
- */
+// The first four bytes of TCP and UDP hold both ports. One word read
+// and one byte swap cover both unless the pair crosses a segment boundary.
 static inline void
-acl_classify_core4(
-	const struct acl_classifier_core4 *cls,
-	const struct acl_prepared *prepared,
-	struct acl_family_batch *batch
+acl_lookup_port_pair(
+	const struct acl_classifier_ports *ports,
+	const struct packet *packet,
+	uint32_t *source,
+	uint32_t *destination
+) {
+	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
+	uint32_t pair = 0;
+	if (rte_pktmbuf_data_len(mbuf) >= packet->transport_header.offset + 4) {
+		uint32_t raw;
+		memcpy(&raw,
+		       rte_pktmbuf_mtod_offset(
+			       mbuf,
+			       const void *,
+			       packet->transport_header.offset
+		       ),
+		       sizeof(raw));
+		pair = rte_be_to_cpu_32(raw);
+	}
+	*source = vline_get((struct vline *)&ports->src_attr.line, pair >> 16);
+	*destination =
+		vline_get((struct vline *)&ports->dst_attr.line, pair & 0xffff);
+}
+
+static inline void
+acl_lookup_ports(
+	const struct acl_classifier_ports *ports, struct acl_path_batch *paths
+) {
+	for (uint32_t idx = 0; idx < paths->count; ++idx) {
+		acl_lookup_port_pair(
+			ports,
+			paths->packets[idx],
+			&paths->left[idx],
+			&paths->right[idx]
+		);
+	}
+}
+
+// Both classifiers use the same source and destination address classes.
+static inline void
+acl_lookup_addresses4(
+	const struct acl_prepared *prepared, struct acl_family_batch *batch
 ) {
 	uint32_t count = batch->count;
-	const uint32_t *mid_row = prepared->mid4_row;
-	const struct value_rows proto_joint = prepared->rows4.proto_joint;
-
 	classify_net4_lookup_by(
 		&prepared->src4,
 		acl_packet_net4_src,
@@ -401,6 +369,21 @@ acl_classify_core4(
 		batch->right,
 		count
 	);
+}
+
+// The plain filter and the protocol paths share the core classification
+// of their family. Each path joins its own classes with the core once.
+static inline void
+acl_classify_core4(
+	const struct acl_classifier_core4 *cls,
+	const struct acl_prepared *prepared,
+	struct acl_family_batch *batch
+) {
+	uint32_t count = batch->count;
+	const uint32_t *mid_row = prepared->mid4_row;
+	const struct value_rows proto_joint = prepared->rows4.proto_joint;
+
+	acl_lookup_addresses4(prepared, batch);
 	// The joint stages chain in place through the class arrays, so
 	// they need no frame of their own.
 	//
@@ -430,15 +413,10 @@ acl_classify_core4(
 }
 
 static inline void
-acl_classify_core6(
-	const struct acl_classifier_core6 *cls,
-	const struct acl_prepared *prepared,
-	struct acl_family_batch *batch
+acl_lookup_addresses6(
+	const struct acl_prepared *prepared, struct acl_family_batch *batch
 ) {
 	uint32_t count = batch->count;
-	const uint32_t *mid_row = prepared->mid6_row;
-	const struct value_rows proto_joint = prepared->rows6.proto_joint;
-
 	classify_net6_lookup_by(
 		&prepared->src6,
 		acl_packet_net6_src,
@@ -453,6 +431,19 @@ acl_classify_core6(
 		batch->right,
 		count
 	);
+}
+
+static inline void
+acl_classify_core6(
+	const struct acl_classifier_core6 *cls,
+	const struct acl_prepared *prepared,
+	struct acl_family_batch *batch
+) {
+	uint32_t count = batch->count;
+	const uint32_t *mid_row = prepared->mid6_row;
+	const struct value_rows proto_joint = prepared->rows6.proto_joint;
+
+	acl_lookup_addresses6(prepared, batch);
 	// The joint stages chain in place as the ones of the ip4 core do,
 	// the protocol classes taking the place of the destination classes
 	// once the pair is joined.
@@ -585,14 +576,7 @@ acl_classify_tcp(
 		return;
 	}
 
-	acl_lookup_ports(
-		&ports->src_attr,
-		&ports->dst_attr,
-		paths->packets,
-		paths->left,
-		paths->right,
-		count
-	);
+	acl_lookup_ports(ports, paths);
 	classify_joint_lookup(
 		&rows->ports_joint,
 		paths->left,
@@ -650,14 +634,7 @@ acl_classify_udp(
 		return;
 	}
 
-	acl_lookup_ports(
-		&ports->src_attr,
-		&ports->dst_attr,
-		paths->packets,
-		paths->left,
-		paths->right,
-		count
-	);
+	acl_lookup_ports(ports, paths);
 	classify_joint_lookup(
 		&rows->ports_joint,
 		paths->left,

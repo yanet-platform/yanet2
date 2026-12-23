@@ -47,6 +47,12 @@ struct lpm {
 	struct shm_vmap_desc pages;
 };
 
+// A class tree keeps the memory context out of the module's fixed header.
+struct lpm_class_tree {
+	struct memory_context *memory_context;
+	struct shm_vmap_desc pages;
+};
+
 /*
  * Resolves the value of a key in the tree of a root page.
  *
