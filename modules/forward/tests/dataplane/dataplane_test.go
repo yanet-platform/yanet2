@@ -13,6 +13,7 @@
 package forward_test
 
 import (
+	"fmt"
 	"net"
 	"testing"
 
@@ -133,7 +134,7 @@ func newForwardHarness(
 // updateForwardRules publishes the rules under the forward module of the
 // given name, replacing its previous rules.
 func updateForwardRules(
-	t *testing.T,
+	t testing.TB,
 	harness *nativetest.Dataplane,
 	backend forward.Backend,
 	name string,
@@ -469,6 +470,174 @@ func Test_ForwardHandle_LineAndFamilyRulesKeepTheFirstMatch(t *testing.T) {
 	}
 }
 
+// Test_ForwardHandle_FirstMatchWithSharedTargets verifies that even when
+// all rules send to the same output, only the first matching rule counts
+// the packet. Only misses reach the rest of the chain.
+func Test_ForwardHandle_FirstMatchWithSharedTargets(t *testing.T) {
+	fallback := outRule("fallback")
+	otherPort := outRule("other")
+	otherPort.Devices = filter.Devices{{Name: "port1"}}
+	lastVlan := vlanRule("last", 4095, 4095)
+	all4 := src4Rule("all4", "0.0.0.0/0")
+	all6 := src6Rule("all6", "::/0")
+	singleVlan := all6
+	singleVlan.VlanRanges = filter.VlanRanges{{From: 2048, To: 2048}}
+	destination4 := dst4Rule("destination4", "192.0.2.2/32")
+	destination6 := dst6Rule("destination6", "2001:db8::2/128")
+	taggedDestination := destination6
+	taggedDestination.VlanRanges = lastVlan.VlanRanges
+	source6 := src6Rule("source6", "2001:db8::1/128")
+
+	// Distinct frame lengths expose a swap of two winners in the byte counts.
+	nonIP := arp(t, 0)
+	ipv4 := icmp4(t, "192.0.2.1", "192.0.2.2", 40)
+	other4 := icmp4(t, "192.0.2.1", "192.0.2.3", 48)
+	ipv6 := udp6(t, 0, "2001:db8::1", "2001:db8::2", 1)
+	otherSource := udp6(t, 0, "2001:db8::3", "2001:db8::2", 2)
+	otherDestination := udp6(t, 0, "2001:db8::1", "2001:db8::3", 3)
+	neither := udp6(t, 0, "2001:db8::3", "2001:db8::3", 4)
+	middle := udp6(t, 2048, "2001:db8::1", "2001:db8::2", 5)
+	tagged := udp6(t, 4095, "2001:db8::1", "2001:db8::2", 1)
+	taggedMiss := udp6(t, 4095, "2001:db8::1", "2001:db8::3", 3)
+
+	const miss = ""
+	type match struct {
+		frame   []byte
+		counter string
+	}
+	cases := []struct {
+		name    string
+		rules   []forwardshm.ForwardRule
+		packets []match
+	}{
+		{
+			name:    "an earlier L2 rule shadows both family wildcards",
+			rules:   []forwardshm.ForwardRule{fallback, all4, all6},
+			packets: []match{{nonIP, "fallback"}, {ipv4, "fallback"}, {tagged, "fallback"}},
+		},
+		{
+			name:    "every packet misses a rule for another port",
+			rules:   []forwardshm.ForwardRule{otherPort},
+			packets: []match{{ipv6, miss}, {nonIP, miss}, {ipv4, miss}},
+		},
+		{
+			name:    "only the last VLAN selects a different L2 rule",
+			rules:   []forwardshm.ForwardRule{lastVlan, fallback},
+			packets: []match{{ipv6, "fallback"}, {tagged, "last"}, {nonIP, "fallback"}},
+		},
+		{
+			name:    "only the IPv4 wildcard beats L2",
+			rules:   []forwardshm.ForwardRule{all4, fallback},
+			packets: []match{{ipv4, "all4"}, {nonIP, "fallback"}, {ipv6, "fallback"}},
+		},
+		{
+			name:    "family wildcards beat L2 only on their own family",
+			rules:   []forwardshm.ForwardRule{all4, all6, fallback},
+			packets: []match{{ipv4, "all4"}, {nonIP, "fallback"}, {ipv6, "all6"}},
+		},
+		{
+			name:    "the last VLAN takes precedence over an IPv6 wildcard",
+			rules:   []forwardshm.ForwardRule{lastVlan, all6, fallback},
+			packets: []match{{tagged, "last"}, {ipv6, "all6"}, {ipv4, "fallback"}},
+		},
+		{
+			name:    "an IPv6 wildcard beats L2 on just one interior VLAN",
+			rules:   []forwardshm.ForwardRule{singleVlan, fallback},
+			packets: []match{{ipv6, "fallback"}, {middle, "all6"}, {tagged, "fallback"}},
+		},
+		{
+			name:  "an IPv6 destination wins regardless of source or VLAN",
+			rules: []forwardshm.ForwardRule{destination6, fallback},
+			packets: []match{
+				{ipv6, "destination6"}, {ipv4, "fallback"}, {otherSource, "destination6"},
+				{otherDestination, "fallback"}, {nonIP, "fallback"}, {tagged, "destination6"},
+			},
+		},
+		{
+			name:    "a matching IPv6 destination loses to an earlier L2 rule",
+			rules:   []forwardshm.ForwardRule{fallback, destination6},
+			packets: []match{{ipv6, "fallback"}, {otherDestination, "fallback"}},
+		},
+		{
+			name:    "one VLAN changes the IPv6 winner without changing the L2 rule",
+			rules:   []forwardshm.ForwardRule{taggedDestination, fallback},
+			packets: []match{{ipv6, "fallback"}, {tagged, "destination6"}, {taggedMiss, "fallback"}},
+		},
+		{
+			name:    "an IPv4 wildcard beats the fallback of an IPv6 destination",
+			rules:   []forwardshm.ForwardRule{all4, destination6, fallback},
+			packets: []match{{ipv4, "all4"}, {ipv6, "destination6"}, {nonIP, "fallback"}},
+		},
+		{
+			name:    "only the IPv6 source matters at a common destination",
+			rules:   []forwardshm.ForwardRule{source6, fallback},
+			packets: []match{{ipv6, "source6"}, {otherSource, "fallback"}, {otherDestination, "source6"}},
+		},
+		{
+			name:  "one IPv6 source overrides the destination",
+			rules: []forwardshm.ForwardRule{source6, destination6, fallback},
+			packets: []match{
+				{ipv6, "source6"}, {otherSource, "destination6"},
+				{otherDestination, "source6"}, {neither, "fallback"},
+			},
+		},
+		{
+			name:    "IPv4 still needs an address when IPv6 matches every address",
+			rules:   []forwardshm.ForwardRule{destination4, all6},
+			packets: []match{{ipv4, "destination4"}, {ipv6, "all6"}, {other4, miss}, {nonIP, miss}},
+		},
+		{
+			name:  "both families distinguish addresses from misses",
+			rules: []forwardshm.ForwardRule{destination4, source6, destination6},
+			packets: []match{
+				{ipv4, "destination4"}, {ipv6, "source6"}, {other4, miss},
+				{otherSource, "destination6"}, {otherDestination, "source6"}, {neither, miss}, {nonIP, miss},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			harness, _, _ := newForwardHarness(t, tc.rules...)
+			want := map[string][2]uint64{}
+			for _, rule := range tc.rules {
+				want[rule.Counter] = [2]uint64{}
+			}
+			frames := make([][]byte, len(tc.packets))
+			var unmatched, matched [][]byte
+			var chainBytes uint64
+			for idx, packet := range tc.packets {
+				frames[idx] = packet.frame
+				if packet.counter == miss {
+					unmatched = append(unmatched, packet.frame)
+					chainBytes += uint64(len(packet.frame))
+					continue
+				}
+				matched = append(matched, packet.frame)
+				charge := want[packet.counter]
+				charge[0]++
+				charge[1] += uint64(len(packet.frame))
+				want[packet.counter] = charge
+			}
+
+			result := segmentedRound(t, harness, singleSegments(frames)...)
+			require.Empty(t, result.Drop)
+			require.Equal(t, outputByPort(unmatched, matched), result.Output)
+			requireRuleCounters(t, harness, mainPath, 0, want)
+			requireRuleCounters(t, harness, tailPath, 0, map[string][2]uint64{
+				"chain": {uint64(len(unmatched)), chainBytes},
+			})
+			requireRuleCounters(t, harness, sinkPath, 0, map[string][2]uint64{
+				"port1in": {0, 0},
+			})
+			output := harness.Counters(t, []zone.CounterTag{
+				{Key: "device", Value: "port1"}, {Key: "kind", Value: "device"},
+			}, []string{"output_rx"})
+			require.Len(t, output, 1)
+			require.Equal(t, uint64(len(matched)), output[0].Values[0][0])
+		})
+	}
+}
+
 // Test_ForwardHandle_UnmatchedAndNoModePacketsGoOnThroughTheChain verifies
 // that a packet no rule matches and a packet of a rule in the no mode
 // both leave the module for the next one, counted by that rule alone,
@@ -580,6 +749,100 @@ func Test_ForwardHandle_DeviceAndVlanRuleMatchOnTheirPortOnly(t *testing.T) {
 	})
 }
 
+// Test_ForwardHandle_SharedRulesFollowEachDeviceAcrossUpdates verifies that
+// one configuration can bypass both networks on one port and need both on
+// the other. Swapping the ports must not invalidate a reader of the old rules.
+func Test_ForwardHandle_SharedRulesFollowEachDeviceAcrossUpdates(t *testing.T) {
+	harness, backend, _ := newForwardHarness(t, outRule("initial"))
+	// Run main on both inputs, not two copies of the same rules.
+	require.NoError(t, harness.UpdateFunction(cpconfig.FunctionConfig{
+		Name: "func1",
+		Chains: []cpconfig.FunctionChainConfig{{
+			Weight: 1,
+			Chain: cpconfig.ChainConfig{
+				Name:    "chain1",
+				Modules: []cpconfig.ChainModuleConfig{{Type: "forward", Name: "main"}},
+			},
+		}},
+	}))
+	second := sinkPath
+	second.ModuleName = "main"
+	rules := func(port string) []forwardshm.ForwardRule {
+		fixed := rule(port, "port0", forwardshm.ModeOut)
+		fixed.Devices = filter.Devices{{Name: port}}
+		return []forwardshm.ForwardRule{
+			fixed, dst4Rule(port+"v4", "192.0.2.0/24"), src6Rule(port+"v6", "2001:db8::/32"),
+			outRule(port + "rest"),
+		}
+	}
+	frames := [][]byte{
+		icmp4(t, "198.51.100.1", "192.0.2.1", 40),
+		udp6(t, 0, "2001:db8::1", "2001:db8::2", 7),
+		icmp4(t, "198.51.100.1", "192.0.3.1", 51),
+		udp6(t, 0, "2001:db9::1", "2001:db8::2", 9),
+	}
+	egress := func(worker int) [2]uint64 {
+		t.Helper()
+		var totals [2]uint64
+		for idx, name := range []string{"port0", "port1"} {
+			output := harness.Counters(t, []zone.CounterTag{
+				{Key: "device", Value: name}, {Key: "kind", Value: "device"},
+			}, []string{"output_rx"})
+			require.Len(t, output, 1)
+			totals[idx] = output[0].Values[worker][0]
+		}
+		return totals
+	}
+	run := func(fixed int, port string) {
+		t.Helper()
+		for worker, path := range []zone.ModulePosition{mainPath, second} {
+			output := egress(worker)
+			result, err := harness.Round(worker, uint16(worker), frames...)
+			require.NoError(t, err)
+			require.Empty(t, result.Drop)
+			require.Equal(t, frames, result.Output)
+			want := map[string][2]uint64{port: {}, port + "v4": {}, port + "v6": {}, port + "rest": {}}
+			requireRuleCounters(t, harness, path, 1-worker, want)
+			if worker == fixed {
+				output[0] += 4
+				want[port] = [2]uint64{4, uint64(len(frames[0]) + len(frames[1]) + len(frames[2]) + len(frames[3]))}
+			} else {
+				output[1] += 4
+				want[port+"v4"] = [2]uint64{1, uint64(len(frames[0]))}
+				want[port+"v6"] = [2]uint64{1, uint64(len(frames[1]))}
+				want[port+"rest"] = [2]uint64{2, uint64(len(frames[2]) + len(frames[3]))}
+			}
+			require.Equal(t, output, egress(worker))
+			requireRuleCounters(t, harness, path, worker, want)
+		}
+	}
+
+	previous, err := backend.Update("main", forward.RuleSet{Compiled: rules("port0")})
+	require.NoError(t, err)
+	harness.RetainConfig(previous.Free)
+	run(0, "port0")
+	pinned, err := harness.Instance().Pin()
+	require.NoError(t, err)
+	defer pinned.Release()
+	snapshot := func() []zone.CounterGroup {
+		t.Helper()
+		groups, err := pinned.CountersByTags(
+			[]zone.CounterTag{{Key: "module_name", Value: "main"}}, []string{"port0*"},
+		)
+		require.NoError(t, err)
+		require.Len(t, groups, 2)
+		return groups
+	}
+	before := snapshot()
+	require.NoError(t, updateForwardRules(t, harness, backend, "main", rules("port1")))
+	run(1, "port1")
+
+	require.ErrorIs(t, previous.Free(), cpconfig.ErrStillReferenced)
+	require.Equal(t, before, snapshot())
+	pinned.Release()
+	require.NoError(t, previous.Free())
+}
+
 // Test_ForwardHandle_RuleUpdateRebuildsThePortContexts verifies that an
 // update of the rules takes effect on the next round: the VLAN the new
 // rules dropped no longer matches and the one they added does.
@@ -609,6 +872,61 @@ func Test_ForwardHandle_RuleUpdateRebuildsThePortContexts(t *testing.T) {
 	requireRuleCounters(t, harness, tailPath, 0, map[string][2]uint64{
 		"chain": {1, uint64(len(oldFrame))},
 	})
+}
+
+// Test_ForwardHandle_UpdatesChangeTheWinningFields verifies that a
+// replacement can change which fields matter and where the packets go.
+//
+// The last run crosses a batch boundary on every round.
+func Test_ForwardHandle_UpdatesChangeTheWinningFields(t *testing.T) {
+	harness, backend, _ := newForwardHarness(t, rule("initial", "port1", forwardshm.ModeIn))
+	ipv4 := icmp4(t, "192.0.2.1", "192.0.2.2", 40)
+	ipv6 := udp6(t, 0, "2001:db8::1", "2001:db8::2", 1)
+	frames := [][]byte{ipv4, ipv6}
+	var otherBytes uint64
+	for idx := range 65 {
+		other := udp6(t, 7, "2001:db8::3", "2001:db8::3", idx)
+		frames = append(frames, other)
+		otherBytes += uint64(len(other))
+	}
+	all := [2]uint64{uint64(len(frames)), uint64(len(ipv4)+len(ipv6)) + otherBytes}
+	run := func(want map[string][2]uint64, chain [2]uint64) {
+		t.Helper()
+		result := segmentedRound(t, harness, singleSegments(frames)...)
+		require.Empty(t, result.Drop)
+		require.Equal(t, frames, result.Output)
+		requireRuleCounters(t, harness, mainPath, 0, want)
+		// Only the first round visits the input of port1.
+		requireRuleCounters(t, harness, sinkPath, 0, map[string][2]uint64{"port1in": all})
+		requireRuleCounters(t, harness, tailPath, 0, map[string][2]uint64{"chain": chain})
+	}
+
+	run(map[string][2]uint64{"initial": all}, [2]uint64{})
+	require.NoError(t, updateForwardRules(t, harness, backend, "main", []forwardshm.ForwardRule{
+		dst4Rule("destination4", "192.0.2.2/32"),
+		src6Rule("source6", "2001:db8::1/128"),
+		outRule("rest"),
+	}))
+	run(map[string][2]uint64{
+		"destination4": {1, uint64(len(ipv4))},
+		"source6":      {1, uint64(len(ipv6))},
+		"rest":         {65, otherBytes},
+	}, [2]uint64{})
+	require.NoError(t, updateForwardRules(t, harness, backend, "main", []forwardshm.ForwardRule{
+		dst6Rule("destination6", "2001:db8::2/128"),
+		outRule("fallback"),
+		dst6Rule("shadowed", "2001:db8::3/128"),
+	}))
+	run(map[string][2]uint64{
+		"destination6": {1, uint64(len(ipv6))},
+		"fallback":     {66, uint64(len(ipv4)) + otherBytes},
+		"shadowed":     {},
+	}, [2]uint64{})
+
+	otherPort := outRule("other")
+	otherPort.Devices = filter.Devices{{Name: "port1"}}
+	require.NoError(t, updateForwardRules(t, harness, backend, "main", []forwardshm.ForwardRule{otherPort}))
+	run(map[string][2]uint64{"other": {}}, all)
 }
 
 // Test_ForwardHandle_NonIpPacketsTakeTheLineRule verifies that a frame of
@@ -808,4 +1126,147 @@ func Test_ForwardHandle_LoopingPacketsDropOnceTheirBudgetIsSpent(t *testing.T) {
 		"loop": {2 * passes, passes * uint64(len(one)+len(two))},
 		"pass": {1, uint64(len(passing))},
 	})
+}
+
+// newForwardBenchmark publishes one forward module on a single worker.
+// All rules redirect straight to the port's empty output pipeline.
+func newForwardBenchmark(b *testing.B, rules []forwardshm.ForwardRule) *nativetest.Dataplane {
+	b.Helper()
+	harness := nativetest.NewDataplane(b, nativetest.Config{
+		Workers:     1,
+		Devices:     []string{"port1"},
+		DeviceTypes: []string{"plain"},
+		Modules:     []string{"forward"},
+	})
+	owner := harness.AttachAgent(b, "forward", uint64(16*datasize.MB))
+	backend := forward.NewBackend(owner, cpconfig.WithDelivery(harness.Deliver))
+	require.NoError(b, updateForwardRules(b, harness, backend, "main", rules))
+	harness.WireInput(b, owner, "port1", "main", []cpconfig.ChainModuleConfig{{Type: "forward", Name: "main"}})
+	return harness
+}
+
+// benchmarkPackets permutes 1,024 distinct tagged 86-byte UDP frames.
+// Source, destination and VLAN hits vary independently, including within
+// the even and odd halves used for mixed traffic.
+func benchmarkPackets(b *testing.B, ipv6 bool) []gopacket.Packet {
+	b.Helper()
+	const count = 1024
+	packets := make([]gopacket.Packet, count)
+	for idx := range packets {
+		key := (idx * 405) % count
+		source := 1 + (key>>8)&1
+		destination := 2 + (key>>9)&1
+		tag := &layers.Dot1Q{VLANIdentifier: 7}
+		if key&128 != 0 {
+			tag.VLANIdentifier = 4095
+		}
+		udp := &layers.UDP{SrcPort: 32768, DstPort: 40000}
+		var header gopacket.SerializableLayer
+		padding := 40
+		if ipv6 {
+			tag.Type = layers.EthernetTypeIPv6
+			ip := &layers.IPv6{
+				Version:    6,
+				NextHeader: layers.IPProtocolUDP,
+				HopLimit:   64,
+				SrcIP:      net.ParseIP(fmt.Sprintf("2001:db8:%x::%x", source, key)),
+				DstIP:      net.ParseIP(fmt.Sprintf("2001:db8:%x::%x", destination, idx)),
+			}
+			require.NoError(b, udp.SetNetworkLayerForChecksum(ip))
+			header = ip
+			padding = 20
+		} else {
+			tag.Type = layers.EthernetTypeIPv4
+			ip := &layers.IPv4{
+				Version:  4,
+				TTL:      64,
+				Protocol: layers.IPProtocolUDP,
+				SrcIP:    net.IPv4(10, byte(source), byte(key>>8), byte(key)),
+				DstIP:    net.IPv4(192, 0, byte(destination), byte(idx)),
+			}
+			require.NoError(b, udp.SetNetworkLayerForChecksum(ip))
+			header = ip
+		}
+		packet, err := xpacket.LayersToPacketChecked(
+			ethernet(layers.EthernetTypeDot1Q), tag, header, udp, gopacket.Payload(make([]byte, padding)),
+		)
+		require.NoError(b, err)
+		packets[idx] = packet
+	}
+	return packets
+}
+
+// A benchmarkProfile counts matches per 1,024 packets of each family.
+// The first rule wins the matches and the second takes the rest.
+type benchmarkProfile struct {
+	name         string
+	rules        []forwardshm.ForwardRule
+	hits4, hits6 int
+}
+
+// benchmarkProfiles covers each combination of address lookups the worker
+// can skip, with a separate counter for packets that miss the first rule.
+func benchmarkProfiles() []benchmarkProfile {
+	destination := dst6Rule("match", "2001:db8:2::/48")
+	networks6 := destination
+	networks6.Src6s = src6Rule("match", "2001:db8:1::/48").Src6s
+	networks4 := dst4Rule("match", "192.0.2.0/24")
+	networks4.Src4s = src4Rule("match", "10.1.0.0/16").Src4s
+	both := networks4
+	both.Src6s, both.Dst6s = networks6.Src6s, networks6.Dst6s
+	fallback := outRule("fallback")
+	return []benchmarkProfile{
+		{"constant", []forwardshm.ForwardRule{outRule("match"), fallback}, 1024, 1024},
+		{"vlan", []forwardshm.ForwardRule{vlanRule("match", 4095, 4095), fallback}, 512, 512},
+		{"family", []forwardshm.ForwardRule{src6Rule("match", "::/0"), fallback}, 0, 1024},
+		{"destination6", []forwardshm.ForwardRule{destination, fallback}, 0, 512},
+		{"networks4", []forwardshm.ForwardRule{networks4, fallback}, 256, 0},
+		{"networks6", []forwardshm.ForwardRule{networks6, fallback}, 0, 256},
+		{"both", []forwardshm.ForwardRule{both, fallback}, 256, 256},
+	}
+}
+
+// Benchmark_ForwardHandle measures one worker processing 1,024 packets per
+// iteration in bursts of 32, including routing and descriptor recycling.
+// Configuration, packet preparation and counter reads are outside the timer.
+func Benchmark_ForwardHandle(b *testing.B) {
+	ipv4 := benchmarkPackets(b, false)
+	ipv6 := benchmarkPackets(b, true)
+	mixed := make([]gopacket.Packet, len(ipv4))
+	for idx := range mixed {
+		if idx%2 == 0 {
+			mixed[idx] = ipv4[idx]
+		} else {
+			mixed[idx] = ipv6[idx]
+		}
+	}
+	position := zone.ModulePosition{
+		Device: "port1", Pipeline: "main", Function: "main", Chain: "main_chain",
+		ModuleType: "forward", ModuleName: "main",
+	}
+	for _, profile := range benchmarkProfiles() {
+		for _, tc := range []struct {
+			name    string
+			packets []gopacket.Packet
+			hits    int
+		}{
+			{"ipv4", ipv4, profile.hits4},
+			{"ipv6", ipv6, profile.hits6},
+			{"mixed", mixed, (profile.hits4 + profile.hits6) / 2},
+		} {
+			b.Run(profile.name+"/"+tc.name, func(b *testing.B) {
+				harness := newForwardBenchmark(b, profile.rules)
+				harness.Bench(b, tc.packets, nativetest.BenchConfig{BurstSize: 32})
+
+				total := uint64(b.N) * uint64(len(tc.packets))
+				hits := uint64(b.N) * uint64(tc.hits)
+				harness.RequireModuleCounter(b, position, "match", hits, hits*86)
+				harness.RequireModuleCounter(b, position, "fallback", total-hits, (total-hits)*86)
+				output := harness.Counters(b, []zone.CounterTag{
+					{Key: "kind", Value: "device"}, {Key: "device", Value: "port1"},
+				}, []string{"output_rx"})
+				require.Equal(b, total, nativetest.SingleValueCounters(output)["output_rx"])
+			})
+		}
+	}
 }
