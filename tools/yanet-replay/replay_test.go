@@ -1176,7 +1176,7 @@ func writeCounters(prefix string, instance *zone.Instance, captured *ynpb.Instan
 
 // rewritingModules are the module types that change the bytes of a packet
 // in place, so a benchmark over them restores the payload between rounds.
-var rewritingModules = []string{"route", "route-mpls", "nat64", "decap", "dscp"}
+var rewritingModules = []string{"route", "route-mpls", "nat64", "nat64s", "decap", "dscp"}
 
 // rewritingDevices are the device types whose handler changes the bytes of
 // a packet, by an encapsulation or a tag.

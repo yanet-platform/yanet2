@@ -206,7 +206,8 @@ struct nat64state_value {
 	 * A refresh carries those of its own packet alone, in the byte of the
 	 * direction it came from; a merge takes them as it takes the refresh's
 	 * latches, and a client SYN restarting the session starts them over as
-	 * well. A packet of another protocol carries none. */
+	 * well. One that brings a lan entry up to its session carries that
+	 * session's too. A packet of another protocol carries none. */
 	uint8_t lan_flags;
 	/** TCP flags every segment the remote sent on the connection carried,
 	 * kept as the client's */
