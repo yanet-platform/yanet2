@@ -43,7 +43,7 @@ func NewACLModule(cfg *Config, options ...ModuleOption) (*ACLModule, error) {
 	}
 
 	aclService := NewACLService(
-		NewBackend(base.NativeAgent()),
+		newBackend(base.NativeAgent(), cfg.Classifier),
 		WithLog(base.Log()),
 		WithMetrics(grpcmetrics.NewFactory(
 			grpcmetrics.WithLabeler(labeler),

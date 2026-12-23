@@ -37,6 +37,38 @@ module's `rx`, `tx`, `drop` and `reschedule` totals, and
 the compile time and rule counts of each configuration. `GetMetricsRules`
 and `GetRulesCounters` serve the per-rule counters.
 
+### Classifier
+
+The `modules.acl.classifier` setting selects both IP families at module
+startup. The default `rfc` uses the existing join tables. To enable LPM,
+set the field in the ACL module configuration and restart the control plane.
+
+```yaml
+modules:
+  acl:
+    instance_id: 0
+    classifier: lpm
+```
+
+For each family the compiler orders fields by class count and packs the
+class numbers into a key of at most 64 bits. A single-class field needs
+no bits. The compiler builds byte-wide prefix pages directly from the
+rule projections. Equal suffixes share pages. A prefix can terminate
+early when every suffix selects the same rule.
+
+The worker processes a batch one byte at a time. At publication the
+module binds the selected handler to each execution context. Both modes
+keep the earliest matching rule across the IP and L2 classifiers.
+
+A key wider than 64 bits or a build exceeding the 1 GiB per-family
+payload budget rejects the update. Go container overhead is additional.
+The previous configuration remains active. To switch back, set
+`classifier: rfc` and restart the control plane.
+
+This change updates the private ACL shared-memory layout. On upgrade,
+deploy matching binaries and restart the control plane and dataplane
+together with fresh shared memory.
+
 ### Rule kinds and empty sets
 
 Every rule must declare its kind. The first matching rule wins across all

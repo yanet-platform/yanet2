@@ -13,19 +13,24 @@ import (
 // backend is the production Backend implementation backed by shared
 // memory, which it builds, publishes and reads without cgo.
 type backend struct {
-	agent   *agent.Agent
-	options []cpconfig.UpdateOption
+	classifier aclshm.Classifier
+	agent      *agent.Agent
+	options    []cpconfig.UpdateOption
 }
 
-// NewBackend creates a backend that operates on real shared memory
-// through the agent.
+// NewBackend builds RFC tables in the shared memory of the agent.
 //
 // The update options reach every publication and delete; a dataplane
 // whose workers take their contexts themselves needs none.
 func NewBackend(owner *agent.Agent, options ...cpconfig.UpdateOption) *backend {
+	return newBackend(owner, aclshm.ClassifierRFC, options...)
+}
+
+func newBackend(owner *agent.Agent, classifier aclshm.Classifier, options ...cpconfig.UpdateOption) *backend {
 	return &backend{
-		agent:   owner,
-		options: options,
+		classifier: classifier,
+		agent:      owner,
+		options:    options,
 	}
 }
 
@@ -34,7 +39,7 @@ func (m *backend) NewModule(
 	rules []aclshm.ACLRule,
 	fw4MapName, fw6MapName string,
 ) (ModuleHandle, error) {
-	module, err := aclshm.NewConfig(m.agent, name, rules, fw4MapName, fw6MapName)
+	module, err := aclshm.NewConfig(m.agent, name, rules, fw4MapName, fw6MapName, aclshm.WithClassifier(m.classifier))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create module config: %w", err)
 	}
