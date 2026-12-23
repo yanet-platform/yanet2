@@ -21,6 +21,12 @@ type Slice[T any] struct {
 	Len uint64
 }
 
+// Elements returns the elements in place, none for an empty slice. They are
+// valid until the block is freed.
+func (m *Slice[T]) Elements() []T {
+	return unsafe.Slice(m.Ptr.Get(), m.Len)
+}
+
 // PerWorker is one slot of T for each of Workers dataplane workers, the
 // SDK's PerWorker<T>.
 //

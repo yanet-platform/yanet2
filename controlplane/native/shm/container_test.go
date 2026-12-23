@@ -9,6 +9,32 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 )
 
+// sliceBlock is a flat slice's descriptor beside the values it may hold.
+type sliceBlock struct {
+	slice  shm.Slice[uint32]
+	values [3]uint32
+}
+
+// Test_Slice_Elements verifies that a slice gives exactly the values its
+// descriptor counts, in place, and none when it is empty.
+func Test_Slice_Elements(t *testing.T) {
+	t.Run("values in place", func(t *testing.T) {
+		block := sliceBlock{values: [3]uint32{7, 8, 9}}
+		block.slice.Ptr.Set(&block.values[0])
+		block.slice.Len = 2
+
+		elements := block.slice.Elements()
+
+		require.Equal(t, []uint32{7, 8}, elements)
+		require.Same(t, &block.values[0], &elements[0])
+	})
+	t.Run("empty descriptor", func(t *testing.T) {
+		var block sliceBlock
+
+		require.Empty(t, block.slice.Elements())
+	})
+}
+
 // Test_Containers_SDKLayout verifies that each container has the size and
 // field offsets of the SDK type shmgen maps to it, whatever its element.
 func Test_Containers_SDKLayout(t *testing.T) {

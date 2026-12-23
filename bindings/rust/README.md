@@ -209,6 +209,9 @@ if err != nil {
 }
 ```
 
+Later, `body.Weights.Elements()` returns the same elements in place. They are
+valid until the slice is freed.
+
 An element may hold relative pointers, set in place, and own storage. Free
 what the elements own first, then the slice with
 `sdk.FreeSlice(ctx, &body.Weights)`. `shmgen -release` refuses elements that

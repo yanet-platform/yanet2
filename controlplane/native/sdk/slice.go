@@ -61,6 +61,6 @@ func (m BuildContext) BuildZeroedSlice[T any](field *shm.Slice[T], count uint64)
 // The caller must own the block exclusively. No element is inspected or
 // released, and an empty descriptor owns no block.
 func FreeSlice[T any](ctx *layout.MemoryContext, field *shm.Slice[T]) {
-	shmalloc.FreeArray(ctx, unsafe.Slice(field.Ptr.Get(), field.Len))
+	shmalloc.FreeArray(ctx, field.Elements())
 	*field = shm.Slice[T]{}
 }
