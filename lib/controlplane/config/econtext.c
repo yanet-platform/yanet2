@@ -1801,6 +1801,82 @@ config_gen_ectx_free(
 	memory_bfree(memory_context, config_gen_ectx, ectx_size);
 }
 
+// Bit zero denotes a star. Retry the most recent star on a mismatch,
+// as in deviceglob.Pattern.Matches. Device names never contain embedded NULs.
+static int
+device_glob_matches(const uint8_t *atoms, unsigned count, const char *name) {
+	unsigned token = 0, offset = 0, retry = 0, star = count;
+	while (offset < CP_DEVICE_NAME_LEN && name[offset]) {
+		uint8_t value = (uint8_t)name[offset];
+		if (token < count && (atoms[token * 32] & 1)) {
+			star = token++;
+			retry = offset;
+		} else if (token < count && (atoms[token * 32 + value / 8] &
+					     (1u << (value % 8)))) {
+			token++;
+			offset++;
+		} else if (star != count) {
+			offset = ++retry;
+			token = star + 1;
+		} else {
+			return 0;
+		}
+	}
+	while (token < count && (atoms[token * 32] & 1)) {
+		token++;
+	}
+	return token == count;
+}
+
+static int
+bind_device_selectors(
+	const struct cp_module_device *links,
+	uint64_t *count,
+	const char *name,
+	uint32_t *id
+) {
+	const uint8_t *footer = (const uint8_t *)links[*count - 1].name;
+	uint32_t targets = footer[1] | (footer[2] << 8) | (footer[3] << 16) |
+			   ((uint32_t)footer[4] << 24);
+	unsigned patterns = footer[5] | (footer[6] << 8);
+	unsigned classes = footer[7] | (footer[8] << 8);
+	if (!targets || !patterns || patterns > CP_DEVICE_NAME_LEN * 8 ||
+	    !classes || (uint64_t)targets + classes + 1 >= *count) {
+		return -1;
+	}
+	const struct cp_module_device *sets = links + (*count - 1 - classes);
+	const uint8_t *data = (const uint8_t *)(links + targets);
+	size_t remaining = (sets - (links + targets)) * sizeof(*links);
+	uint8_t matches[CP_DEVICE_NAME_LEN] = {0};
+	for (unsigned idx = 0; idx < patterns; ++idx) {
+		if (!remaining || remaining < 1u + 32u * data[0]) {
+			return -1;
+		}
+		unsigned length = data[0];
+		if (device_glob_matches(data + 1, length, name)) {
+			matches[idx / 8] |= 1u << (idx % 8);
+		}
+		data += 1 + length * 32;
+		remaining -= 1 + length * 32;
+	}
+	unsigned low = 0, high = classes;
+	while (low < high) {
+		unsigned mid = low + (high - low) / 2;
+		int cmp = memcmp(matches, sets[mid].name, sizeof(matches));
+		if (!cmp) {
+			*count = targets;
+			*id = mid;
+			return 0;
+		}
+		if (cmp < 0) {
+			high = mid;
+		} else {
+			low = mid + 1;
+		}
+	}
+	return -1;
+}
+
 static int
 link_module_ectx(
 	struct config_gen_ectx *config_gen_ectx,
@@ -1824,6 +1900,25 @@ link_module_ectx(
 
 	struct cp_module *cp_module = ADDR_OF(&module_ectx->cp_module);
 
+	struct cp_module_device *m_devices = ADDR_OF(&cp_module->devices);
+	struct cp_device *owning_cp_device = ADDR_OF(&device_ectx->cp_device);
+
+	uint64_t target_count = cp_module->device_count;
+	int selectors = cp_module_has_selectors(m_devices, target_count);
+	if (selectors && bind_device_selectors(
+				 m_devices,
+				 &target_count,
+				 owning_cp_device->name,
+				 &module_ectx->module_device_id
+			 )) {
+		yanet_error_add(
+			err,
+			"invalid device selector table for module '%s:%s'",
+			cp_module->type,
+			cp_module->name
+		);
+		return -1;
+	}
 	// Every device context of the generation exists by the time the
 	// link pass runs, so each module device resolves to the entries of
 	// its named device directly; a device absent from the generation
@@ -1832,10 +1927,9 @@ link_module_ectx(
 	struct module_device_target *device_targets =
 		(struct module_device_target *)memory_balloc(
 			memory_context,
-			sizeof(struct module_device_target) *
-				cp_module->device_count
+			sizeof(struct module_device_target) * target_count
 		);
-	if (cp_module->device_count && device_targets == NULL) {
+	if (target_count && device_targets == NULL) {
 		yanet_error_add(
 			err,
 			"failed to allocate memory for the device targets of "
@@ -1845,25 +1939,23 @@ link_module_ectx(
 		);
 		goto error;
 	}
-	for (uint64_t idx = 0; idx < cp_module->device_count; ++idx) {
+	for (uint64_t idx = 0; idx < target_count; ++idx) {
 		device_targets[idx].device_id = (uint16_t)-1;
 		SET_OFFSET_OF(&device_targets[idx].input_entry, NULL);
 		SET_OFFSET_OF(&device_targets[idx].output_entry, NULL);
 	}
 	SET_OFFSET_OF(&module_ectx->device_targets, device_targets);
-	module_ectx->device_target_count = cp_module->device_count;
+	module_ectx->device_target_count = target_count;
 
-	struct cp_module_device *m_devices = ADDR_OF(&cp_module->devices);
-	struct cp_device *owning_cp_device = ADDR_OF(&device_ectx->cp_device);
 	struct device_ectx **device_ptrs =
 		ADDR_OF(&config_gen_ectx->device_ptrs);
 
-	for (uint64_t m_idx = 0; m_idx < cp_module->device_count; ++m_idx) {
-		if (!strncmp(
-			    owning_cp_device->name,
-			    m_devices[m_idx].name,
-			    CP_DEVICE_NAME_LEN
-		    )) {
+	for (uint64_t m_idx = 0; m_idx < target_count; ++m_idx) {
+		if (!selectors && !strncmp(
+					  owning_cp_device->name,
+					  m_devices[m_idx].name,
+					  CP_DEVICE_NAME_LEN
+				  )) {
 			module_ectx->module_device_id = m_idx;
 		}
 

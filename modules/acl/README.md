@@ -51,6 +51,35 @@ three kinds. A condition outside the declared layers rejects the update.
 An empty device list selects every device. For each IP family, specify both
 sources and destinations. Use `0.0.0.0/0` or `::/0` for an unrestricted side.
 
+### Device selectors
+
+Each `devices[].name` matches a whole logical device name, case sensitively.
+A rule matches if any selector matches. For example, `kni0.802` satisfies
+both selectors below. If separate rules match the same device, the usual
+ACL rule order applies.
+
+```yaml
+devices:
+  - name: 'kni0.*'
+  - name: '*.802'
+```
+
+`*` consumes any number of bytes, `?` consumes one, and `[0-9]` consumes
+one byte in a range. Use `[!0-9]` or `[^0-9]` to invert the set. A backslash
+quotes the next byte. Escape literal metacharacters in existing names.
+The limit is 79 bytes per selector, including escapes.
+
+When a configuration uses globs, the control plane discovers all reachable
+sets of matching selectors before any devices need to exist. It discards
+the DFA and keeps the patterns and class IDs. Each generation binds the
+logical device to one ID. Packet processing uses the existing ID lookup.
+
+Glob configurations can contain up to 640 distinct nonempty selectors,
+including exact names. Compilation rejects malformed patterns and limits
+the search to 8192 states and a bounded amount of transition work.
+Exact-only configurations keep the existing name lookup. Upgrade all
+control-plane processes that publish generations before enabling globs.
+
 ### L3 protocol and fragment matching
 
 `proto_ranges` contains inclusive IP protocol numbers from 0 through 255.

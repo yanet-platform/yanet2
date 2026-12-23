@@ -295,6 +295,12 @@ cp_module_link_device(
 	strtcpy(key, name, sizeof(key));
 
 	struct cp_module_device *devices = ADDR_OF(&cp_module->devices);
+	if (cp_module_has_selectors(devices, cp_module->device_count)) {
+		yanet_error_add(
+			err, "cannot link a target after device selectors"
+		);
+		return -1;
+	}
 	for (uint64_t idx = 0; idx < cp_module->device_count; ++idx) {
 		if (!strncmp(devices[idx].name, key, CP_DEVICE_NAME_LEN)) {
 			*index = idx;

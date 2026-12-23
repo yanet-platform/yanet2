@@ -425,3 +425,66 @@ func Test_NewConfig_ExplicitLayers(t *testing.T) {
 		})
 	}
 }
+
+// Test_NewConfig_DeviceGlobs verifies that late bindings preserve every
+// matching rule and its order across exact and overlapping selectors.
+func Test_NewConfig_DeviceGlobs(t *testing.T) {
+	dataplane := newACLDataplane(t)
+	mixed := mixedRules()
+	rules := []aclshm.ACLRule{mixed[0], mixed[1], mixed[2], mixed[6], mixed[0]}
+	rules[0].Devices = filter.Devices{{Name: "missing*"}}
+	rules[2].Devices = filter.Devices{{Name: "*0"}, {Name: "p?rt[!1]"}}
+	rules[3].Devices = filter.Devices{{Name: "port[0-1]"}}
+	rules[4].Devices = filter.Devices{{Name: "port*"}}
+	rules[4].Counter = "fallback"
+	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "")
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
+	dataplane.publishTopology(t)
+	const client = "10.1.1.1"
+	const server = "192.0.2.10"
+	web := tcpFrame(t, ipv4(client, server, layers.IPProtocolTCP), 40000, 80, false)
+	dns := udpFrame(t, ipv4(client, "192.0.2.53", layers.IPProtocolUDP), 1, 2)
+	gre := payloadFrame(t, ipv4(client, server, layers.IPProtocolGRE))
+	for _, tc := range []struct {
+		device  uint16
+		frame   []byte
+		counter string
+	}{
+		{0, web, "web"}, {1, web, "fallback"}, {0, dns, "rule 2"}, {1, dns, "fallback"}, {0, gre, "tunnels"}, {1, gre, "tunnels"},
+	} {
+		before := dataplane.ruleCount(t, tc.counter)
+		_, err := dataplane.Round(0, tc.device, tc.frame)
+		require.NoError(t, err)
+		require.Equal(t, before+1, dataplane.ruleCount(t, tc.counter), "%s on port%d", tc.counter, tc.device)
+	}
+}
+
+// Test_NewConfig_InvalidDeviceGlob verifies that failed compilation rejects the rule.
+func Test_NewConfig_InvalidDeviceGlob(t *testing.T) {
+	dataplane := newACLDataplane(t)
+	rules := mixedRules()
+	rules[0].Devices = filter.Devices{{Name: "port["}}
+	_, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "")
+	require.ErrorIs(t, err, aclshm.ErrInvalidRule)
+}
+
+// Test_NewConfig_DeviceFallback verifies that a device selected only by an
+// IPv4 rule cannot match the explicit fallback in the L2 projection.
+func Test_NewConfig_DeviceFallback(t *testing.T) {
+	dataplane := newACLDataplane(t)
+	rules := mixedRules()[:2]
+	rules[0].Devices = filter.Devices{{Name: ""}}
+	rules[1].Devices = filter.Devices{{Name: "port[0]"}}
+	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "")
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
+	dataplane.publishTopology(t)
+	frame := tcpFrame(t, ipv4("10.1.1.1", "192.0.2.10", layers.IPProtocolTCP), 40000, 80, false)
+	_, err = dataplane.Round(0, 0, frame)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), dataplane.ruleCount(t, "web"))
+	_, err = dataplane.Round(0, 1, frame)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), dataplane.ruleCount(t, "l2"))
+}
