@@ -93,3 +93,38 @@ static inline uint32_t
 lpm4_lookup(const struct lpm_page *base, const uint8_t *key) {
 	return lpm_lookup(base, 4, key);
 }
+
+// Resolve packed keys one byte at a time across the batch.
+//
+// Each host-order word holds one to eight significant bytes at the low
+// end. Read the most significant of these first, keeping early answers
+// in place while other keys follow their next page.
+static inline void
+lpm_lookup_batch(
+	const struct lpm_page *base,
+	uint8_t key_size,
+	const uint64_t *keys,
+	uint32_t *results,
+	uint32_t count
+) {
+	uint32_t shift = (key_size - 1) * 8;
+	for (uint32_t idx = 0; idx < count; ++idx) {
+		results[idx] = base->values[(uint8_t)(keys[idx] >> shift)];
+	}
+	while (shift != 0) {
+		shift -= 8;
+		for (uint32_t idx = 0; idx < count; ++idx) {
+			uint32_t slot = results[idx];
+			if (!(slot & LPM_VALUE_FLAG)) {
+				const struct lpm_page *page =
+					base + (slot >> 1);
+				results[idx] =
+					page->values[(uint8_t)(keys[idx] >>
+							       shift)];
+			}
+		}
+	}
+	for (uint32_t idx = 0; idx < count; ++idx) {
+		results[idx] = LPM_VALUE_GET(results[idx]);
+	}
+}

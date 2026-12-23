@@ -86,8 +86,53 @@ test_lookup_from_maps_only_its_tree(void) {
 	assert(lpm4_lookup(pages, second) == LPM_VALUE_INVALID);
 }
 
+// A batch mixes misses, early answers and different keys sharing a child.
+static void
+test_batch_matches_single_lookup(void) {
+	struct lpm_page pages[5];
+	forest(pages);
+	pages[0].values[11] = child(2);
+	pages[0].values[12] = leaf(42);
+	pages[2].values[1] = child(3);
+	pages[3].values[2] = leaf(0);
+	const uint64_t keys[] = {0x0a0102, 0x0b0103, 0x0c0000, 0x0a0000, 0};
+	uint32_t results[5];
+	lpm_lookup_batch(pages, 3, keys, results, 5);
+	for (size_t idx = 0; idx < 5; ++idx) {
+		const uint8_t bytes[] = {
+			keys[idx] >> 16, keys[idx] >> 8, keys[idx]
+		};
+		assert(results[idx] == lpm_lookup(pages, 3, bytes));
+	}
+}
+
+// All widths reach the last byte, including keys with the high bit set.
+static void
+test_batch_key_widths(void) {
+	struct lpm_page pages[8] = {0};
+	const uint8_t bytes[] = {0xfe, 1, 2, 3, 4, 5, 6, 7};
+	uint64_t key = 0;
+	uint32_t result = 42;
+
+	lpm_lookup_batch(pages, 1, &key, &result, 0);
+	assert(result == 42);
+	for (uint8_t idx = 0; idx < sizeof(bytes); ++idx) {
+		key = key << 8 | bytes[idx];
+		fill(&pages[idx], leaf(LPM_VALUE_INVALID));
+		pages[idx].values[bytes[idx]] = leaf(idx);
+		if (idx != 0) {
+			pages[idx - 1].values[bytes[idx - 1]] = child(idx);
+		}
+		lpm_lookup_batch(pages, idx + 1, &key, &result, 1);
+		assert(result == idx);
+		assert(result == lpm_lookup(pages, idx + 1, bytes));
+	}
+}
+
 int
 main(void) {
+	test_batch_key_widths();
+	test_batch_matches_single_lookup();
 	test_lookup_walks_the_tree_of_the_first_page();
 	test_lookup_from_counts_children_from_the_first_page();
 	test_lookup_from_maps_only_its_tree();
