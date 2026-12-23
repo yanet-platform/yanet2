@@ -116,8 +116,14 @@ dependencies automatically and reuse the Go build cache.
 
 The shared FlatBuffers definitions in `common/commonfb/v1` mirror the network
 types in `common/commonpb/v1`. Meson generates the Go package and binary schema
-from `all.fbs`. Run `make flatbuffers-go` to generate just the Go types.
-Cargo generates the Rust types in its build directory.
+from `all.fbs`. Cargo generates the Rust types in its build directory.
+
+Run `make flatbuffers-go` to generate Go types and message verifiers without
+configuring Meson. The test service in `common/go/xflatbuffers/testdata/messages`
+exercises `tools/fbgen`, which reads RPC roots from a binary schema under
+`build/common/`. The reflection schema comes from the pinned FlatBuffers
+module in the Go module cache. After the first download, generation works
+offline. Run `CGO_ENABLED=0 go test ./common/go/xflatbuffers` to check it.
 
 Custom Meson modules must append their existing protobuf targets to
 `go_proto_targets` when declaring them. `build_by_default: true` alone does not

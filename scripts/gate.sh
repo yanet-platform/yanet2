@@ -117,7 +117,7 @@ gate_c() {
 			step clang-format clang-format --dry-run --Werror --style=file $files || return 1
 		fi
 	fi
-	if [ ! -d build ] || [ -L build ]; then
+	if [ ! -f build/build.ninja ] || [ -L build ]; then
 		fail meson "C changes need this checkout's own build/; run 'meson setup build' (AGENTS.md, Worktrees)"
 		return 1
 	fi
@@ -127,7 +127,7 @@ gate_c() {
 
 gate_go() {
 	local files pkgs proto
-	if [ ! -f subprojects/dpdk/meson.build ] || [ ! -d build ]; then
+	if [ ! -f subprojects/dpdk/meson.build ] || [ ! -f build/build.ninja ]; then
 		fail go "Go packages need the views and the dataplane helper a configured build/ generates; run 'git submodule update --init && meson setup build'"
 		return 1
 	fi
@@ -196,7 +196,7 @@ gate_rust() {
 # runs there.
 gate_sdk() {
 	local toolchain stable clang libclang target sdk=(env -C bindings/rust YANET_BUILD_DIR="$root/build")
-	if [ ! -f subprojects/dpdk/meson.build ] || [ ! -d build ] || [ -L build ]; then
+	if [ ! -f subprojects/dpdk/meson.build ] || [ ! -f build/build.ninja ] || [ -L build ]; then
 		fail sdk "the SDK bindings read the DPDK sources and this checkout's own build/; run 'git submodule update --init && meson setup build' (AGENTS.md, Worktrees)"
 		return 1
 	fi

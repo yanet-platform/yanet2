@@ -10,7 +10,8 @@ if not dataplane_only
     output: 'all.bfbs',
     command: [
       find_program('make'), '-C', meson.project_source_root(),
-      meson.current_build_dir() / 'all.bfbs',
+      'FB_BUILD_DIR=' + meson.current_build_dir(),
+      meson.current_build_dir() / 'all.bfbs', 'flatbuffers-go',
     ],
     build_always_stale: true,
     build_by_default: true,

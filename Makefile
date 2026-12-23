@@ -189,12 +189,16 @@ proto-go:
 
 FLATC_VERSION = $(file <common/commonfb/flatc-version)
 COMMON_FB := common/commonfb/v1
+FB_BUILD_DIR ?= build/common
+FB_REFLECTION := tools/fbgen/internal/reflection
+FB_MESSAGES := common/go/xflatbuffers/testdata/messages
+FB_MESSAGE_INPUTS := $(FB_MESSAGES)/messages.fbs $(COMMON_FB)/ipv4addr.fbs common/commonfb/flatc-version Makefile
 
 check-flatc:
 	@test "$$(flatc --version)" = "flatc version $(FLATC_VERSION)" || \
 		{ echo "ERROR: flatc $(FLATC_VERSION) is required" >&2; exit 1; }
 
-flatbuffers-go: $(COMMON_FB)/all.fb.go
+flatbuffers-go: $(COMMON_FB)/all.fb.go $(FB_MESSAGES)/messages.fb.go $(FB_MESSAGES)/verify.fb.go
 
 # The directory changes when an included schema disappears from the wildcard.
 $(COMMON_FB)/all.fb.go: $(wildcard $(COMMON_FB)/*.fbs) $(COMMON_FB) common/commonfb/flatc-version Makefile | check-flatc
@@ -203,6 +207,22 @@ $(COMMON_FB)/all.fb.go: $(wildcard $(COMMON_FB)/*.fbs) $(COMMON_FB) common/commo
 
 %/common/all.bfbs: $(COMMON_FB)/all.fb.go
 	flatc -b --schema --bfbs-builtins -o "$*/common" $(COMMON_FB)/all.fbs
+
+# Read the compiler schema from the pinned Go dependency.
+$(FB_REFLECTION)/reflection.fb.go: go.mod common/commonfb/flatc-version Makefile | check-flatc
+	@module=$$(go list -f '{{.Module.Dir}}' github.com/google/flatbuffers/go) && \
+		flatc --go --gen-onefile --go-namespace reflection --filename-suffix .fb \
+		-o $(FB_REFLECTION) "$$module/reflection/reflection.fbs"
+
+$(FB_MESSAGES)/messages.fb.go: $(FB_MESSAGE_INPUTS) | check-flatc
+	flatc --go --gen-onefile --go-namespace messages --filename-suffix .fb \
+		--go-module-name github.com/yanet-platform/yanet2 -I . -o $(FB_MESSAGES) $<
+
+$(FB_BUILD_DIR)/messages.bfbs: $(FB_MESSAGE_INPUTS) | check-flatc
+	flatc -b --schema --bfbs-builtins -I . -o "$(FB_BUILD_DIR)" $<
+
+$(FB_MESSAGES)/verify.fb.go: $(FB_BUILD_DIR)/messages.bfbs $(FB_REFLECTION)/reflection.fb.go $(wildcard tools/fbgen/*.go)
+	go run ./tools/fbgen -package messages -out $@ $<
 
 lint-go:
 	go test ./lint/style/cmd/stylelint/
@@ -271,7 +291,7 @@ setup:
 	fi
 
 setup-debug:
-	@if [ ! -d "build" ]; then \
+	@if [ ! -f build/build.ninja ]; then \
 		meson setup -Dbuildtype=debug -Doptimization=0 $(EXTRA_MODULES_FLAG) build; \
 	else \
 		meson configure -Dbuildtype=debug -Doptimization=0 -Db_sanitize=none -Dfuzzing=disabled $(EXTRA_MODULES_FLAG) build; \
@@ -452,7 +472,7 @@ setup-asan-clang:
 # control-plane block past its request, or between the packets of a benchmark
 # batch, goes unseen.
 test-asan-only:
-	@if [ ! -d "build" ]; then \
+	@if [ ! -f build/build.ninja ]; then \
 		$(MAKE) setup-asan-clang; \
 	else \
 		python3 -c 'import json, sys; sys.exit(json.load(open(sys.argv[1]))["host"]["c"]["exelist"][-1] != sys.argv[2])' build/meson-info/intro-compilers.json '$(ASAN_CC)' \
@@ -522,11 +542,11 @@ test-classify-bench: classify-lookup-trees
 
 # Reconfigure an existing fuzz build so its Go targets keep current flags.
 fuzz:
-	@if [ -d build ] && ! meson introspect build --buildoptions | jq -er '.[] | select(.name=="fuzzing") | .value' | grep -q enabled; then \
+	@if [ -f build/build.ninja ] && ! meson introspect build --buildoptions | jq -er '.[] | select(.name=="fuzzing") | .value' | grep -q enabled; then \
 		echo "Wiping build for fuzzing..."; \
 		rm -rf build; \
 	fi
-	@if [ ! -d build ]; then \
+	@if [ ! -f build/build.ninja ]; then \
 		env CC=clang CXX=clang++ meson setup -Dbuildtype=debug -Doptimization=0 -Dfuzzing=enabled $(EXTRA_MODULES_FLAG) build; \
 	else \
 		env CC=clang CXX=clang++ meson setup -Dbuildtype=debug -Doptimization=0 -Dfuzzing=enabled $(EXTRA_MODULES_FLAG) --reconfigure build; \
