@@ -5,14 +5,78 @@ import (
 	"unsafe"
 )
 
+// A level grows in blocks of whole pages, so adding a page never moves
+// an earlier one. A wide port page can occupy a block of its own.
+type pageStore struct {
+	Width      int
+	BlockWords int
+	Blocks     [][]uint32
+	Offsets    map[string]uint32
+}
+
+func newPageStore(width int) pageStore {
+	const blockBytes = 64 << 10
+	return pageStore{
+		Width:      width,
+		BlockWords: max(1, blockBytes/u32Size/width) * width,
+		Offsets:    map[string]uint32{},
+	}
+}
+
+func (m *pageStore) Page(offset int) []uint32 {
+	block := m.Blocks[offset/m.BlockWords]
+	start := offset % m.BlockWords
+	end := start + m.Width
+	return block[start:end:end]
+}
+
+// Add stores a new page exactly once. Its immutable bytes double as
+// the index key, while the caller remains free to reuse the input.
+func (m *pageStore) Add(words []uint32) uint32 {
+	offset := len(m.Offsets) * m.Width
+	if offset%m.BlockWords == 0 {
+		m.Blocks = append(m.Blocks, make([]uint32, m.BlockWords))
+	}
+	page := m.Page(offset)
+	copy(page, words)
+	data := bytesOf(page)
+	key := unsafe.String(unsafe.SliceData(data), len(data))
+	m.Offsets[key] = uint32(offset)
+	return uint32(offset)
+}
+
+// Compact copies the reachable pages in insertion order and rewrites
+// the parent offsets to point into the resulting level.
+func (m *pageStore) Compact(parents []uint32) []uint32 {
+	offsets := make([]uint32, len(m.Offsets))
+	var size int
+	for _, offset := range parents {
+		idx := int(offset) / m.Width
+		if offsets[idx] == 0 {
+			offsets[idx] = 1
+			size += m.Width
+		}
+	}
+	words := make([]uint32, 0, size)
+	for idx, used := range offsets {
+		if used == 0 {
+			continue
+		}
+		offsets[idx] = uint32(len(words))
+		words = append(words, m.Page(idx*m.Width)...)
+	}
+	for idx, offset := range parents {
+		parents[idx] = offsets[int(offset)/m.Width]
+	}
+	return words
+}
+
 // initPages reserves offset zero for an empty subtree on both address axes.
 // A merge with such a page can skip the entire subtree.
 func (m *compiler) initPages() error {
-	m.Offsets[portLevel] = map[string]uint32{}
 	for level := destinationHigh; level < levels; level++ {
-		m.Offsets[level] = map[string]uint32{}
 		m.Merged[level] = map[[2]uint32]uint32{}
-		empty := make([]uint32, m.Widths[level])
+		empty := make([]uint32, m.Pages[level].Width)
 		if level == sourceLow {
 			for idx := range empty {
 				empty[idx] = math.MaxUint32
@@ -25,55 +89,23 @@ func (m *compiler) initPages() error {
 	return nil
 }
 
-// compact drops intermediate pages used only while merging common and
-// individual rules. Once a level has been reduced, every offset in it
-// names a reachable page in the next level.
-func (m *compiler) compact() {
-	for level := portLevel; level < len(m.Graph); level++ {
-		parents, words := m.Graph[level-1], m.Graph[level]
-		width := m.Widths[level]
-		offsets := make([]uint32, len(words)/width)
-		for _, offset := range parents {
-			offsets[int(offset)/width] = 1
-		}
-		end := 0
-		for idx, used := range offsets {
-			if used == 0 {
-				continue
-			}
-			offsets[idx] = uint32(end)
-			if idx*width != end {
-				copy(words[end:], words[idx*width:][:width])
-			}
-			end += width
-		}
-		m.Graph[level] = words[:end]
-		for idx, offset := range parents {
-			parents[idx] = offsets[int(offset)/width]
-		}
-	}
-}
-
-// bytesOf exposes words as a lookup key. Inserting a string in a map
-// takes a copy, so the caller may refill the words immediately.
+// bytesOf exposes words as a lookup key for the lifetime of the input.
 func bytesOf(words []uint32) []byte {
 	return unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(words))), u32Size*len(words))
 }
 
-// intern returns a page's word offset. The level and the cache each keep
-// one copy, so the caller may reuse the input as soon as the call returns.
+// intern budgets each unique page once for the build and once for
+// its possible copy in the compact graph.
 func (m *compiler) intern(level int, words []uint32) (uint32, error) {
+	store := &m.Pages[level]
 	key := bytesOf(words)
-	if offset, ok := m.Offsets[level][string(key)]; ok {
+	if offset, ok := store.Offsets[string(key)]; ok {
 		return offset, nil
 	}
 	if err := m.reserve(2*len(key) + u32Size); err != nil {
 		return 0, err
 	}
-	offset := uint32(len(m.Graph[level]))
-	m.Graph[level] = append(m.Graph[level], words...)
-	m.Offsets[level][string(key)] = offset
-	return offset, nil
+	return store.Add(words), nil
 }
 
 // merge takes the earlier winner for each suffix of two subgraphs.
@@ -92,11 +124,11 @@ func (m *compiler) merge(level int, left, right uint32) (uint32, error) {
 	if err := m.reserve(3 * u32Size); err != nil {
 		return 0, err
 	}
-	width := m.Widths[level]
-	first := m.Graph[level][left:][:width]
-	second := m.Graph[level][right:][:width]
+	store := &m.Pages[level]
+	first := store.Page(int(left))
+	second := store.Page(int(right))
 	var merged [pageSize]uint32
-	for idx := range width {
+	for idx := range first {
 		if level == sourceLow {
 			merged[idx] = min(first[idx], second[idx])
 			continue
@@ -107,7 +139,7 @@ func (m *compiler) merge(level int, left, right uint32) (uint32, error) {
 		}
 		merged[idx] = offset
 	}
-	offset, err := m.intern(level, merged[:width])
+	offset, err := m.intern(level, merged[:store.Width])
 	if err == nil {
 		m.Merged[level][key] = offset
 	}

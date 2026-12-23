@@ -87,6 +87,73 @@ func Test_Classes_Compact(t *testing.T) {
 	}
 }
 
+// Test_Classes_PageSharing verifies that a page built again after many
+// distinct siblings still shares its original offset and rule decisions.
+func Test_Classes_PageSharing(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		ports uint32
+		paths uint32
+	}{
+		{name: "page width does not divide the block size", ports: 257, paths: 130},
+		{name: "one page wider than a block", ports: 65536, paths: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			classes := decision.Classes{1, 1, tc.paths + 2, tc.ports, 257, 257}
+			last := tc.ports - 1
+			rules := []decision.Rule{
+				{Index: tc.paths, Match: [6][]uint32{decision.Destination: {0}}},
+			}
+			for port := range tc.paths {
+				rules = append(rules, decision.Rule{
+					Index: port,
+					Match: [6][]uint32{nil, nil, {port}, {last}, {256}, {256}},
+				})
+			}
+			// A different candidate list produces the same winners as port zero.
+			rules = append(rules, decision.Rule{
+				Index: 0,
+				Match: [6][]uint32{nil, nil, {tc.paths}, {last}, {256}, {256}},
+			})
+			graph, err := classes.Compile(rules)
+			require.NoError(t, err)
+			require.Equal(t, graph[0][0], graph[0][tc.paths])
+			for port := range classes[decision.SourcePort] {
+				for _, key := range []decision.Classes{
+					{0, 0, port, last, 256, 256},
+					{0, 0, port, 0, 256, 256},
+					{0, 0, port, last, 0, 256},
+					{0, 0, port, last, 256, 0},
+				} {
+					require.Equal(
+						t,
+						firstMatch(rules, key),
+						lookup(graph, classes, key),
+						"classes %v", key,
+					)
+				}
+			}
+		})
+	}
+}
+
+// Test_Classes_RefusesOversizedLists verifies that repeated references
+// to a wide class set count toward the budget before expansion.
+func Test_Classes_RefusesOversizedLists(t *testing.T) {
+	classes := decision.Classes{65536, 1, 1, 1, 1, 1}
+	devices := make([]uint32, classes[decision.Device])
+	for idx := range devices {
+		devices[idx] = uint32(idx)
+	}
+	rules := make([]decision.Rule, 4096)
+	for idx := range rules {
+		rules[idx].Match[decision.Device] = devices
+	}
+	graph, err := classes.Compile(rules)
+	require.Error(t, err)
+	require.Equal(t, decision.Graph{}, graph)
+}
+
 // Test_Classes_RefusesInvalidDimensions verifies that an invalid size
 // fails before allocating the root and returns no partial image.
 func Test_Classes_RefusesInvalidDimensions(t *testing.T) {

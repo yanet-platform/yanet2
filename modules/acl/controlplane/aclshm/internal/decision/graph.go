@@ -4,6 +4,7 @@ package decision
 import (
 	"fmt"
 	"math"
+	"slices"
 )
 
 // Each input field has its own class numbering.
@@ -61,11 +62,12 @@ const (
 type compiler struct {
 	Classes   Classes
 	Rules     []Rule
-	Graph     Graph
-	Widths    [levels]int
-	Offsets   [levels]map[string]uint32
+	Pages     [levels]pageStore
 	Merged    [levels]map[[2]uint32]uint32
 	Subtrees  [axes]map[string]uint32
+	Columns   [axes]ruleColumns
+	Ports     []uint32
+	Addresses []uint32
 	Leaves    [][pageSize]uint32
 	Remaining int
 }
@@ -93,17 +95,18 @@ func (m Classes) Compile(rules []Rule) (Graph, error) {
 		Classes:   m,
 		Rules:     rules,
 		Remaining: buildBytes - u32Size*(int(root)+len(rules)),
-		Widths: [levels]int{
-			rootLevel:       int(root),
-			portLevel:       int(m[DestinationPort]),
-			destinationHigh: pageCount(m[Destination]),
-			destinationLow:  pageSize,
-			sourceHigh:      pageCount(m[Source]),
-			sourceLow:       pageSize,
+		Pages: [levels]pageStore{
+			portLevel:       newPageStore(int(m[DestinationPort])),
+			destinationHigh: newPageStore(pageCount(m[Destination])),
+			destinationLow:  newPageStore(pageSize),
+			sourceHigh:      newPageStore(pageCount(m[Source])),
+			sourceLow:       newPageStore(pageSize),
 		},
-		Leaves: make([][pageSize]uint32, pageCount(m[Source])),
+		Ports:     make([]uint32, m[DestinationPort]),
+		Addresses: make([]uint32, pageCount(m[Destination])*pageSize),
+		Leaves:    make([][pageSize]uint32, pageCount(m[Source])),
 	}
-	return builder.Build()
+	return builder.Build(int(root))
 }
 
 func pageCount(classes uint32) int {
@@ -112,7 +115,11 @@ func pageCount(classes uint32) int {
 
 // Build starts with every rule and publishes only pages reachable from
 // the finished root.
-func (m *compiler) Build() (Graph, error) {
+func (m *compiler) Build(rootSize int) (Graph, error) {
+	// The source address selects winners directly on the last axis.
+	for axis := range Source {
+		m.Columns[axis].Offsets = make([]int, m.Classes[axis]+1)
+	}
 	for axis := DestinationPort; axis < axes; axis++ {
 		m.Subtrees[axis] = map[string]uint32{}
 	}
@@ -123,12 +130,16 @@ func (m *compiler) Build() (Graph, error) {
 	for idx := range active {
 		active[idx] = uint32(idx)
 	}
-	m.Graph[rootLevel] = make([]uint32, m.Widths[rootLevel])
-	if err := m.fill(Device, active, m.Graph[rootLevel]); err != nil {
+	root := make([]uint32, rootSize)
+	if err := m.fill(Device, active, root); err != nil {
 		return Graph{}, err
 	}
-	m.compact()
-	return m.Graph, nil
+	graph := Graph{rootLevel: root}
+	for level := portLevel; level < levels; level++ {
+		graph[level] = m.Pages[level].Compact(graph[level-1])
+		m.Pages[level] = pageStore{}
+	}
+	return graph, nil
 }
 
 // reserve debits the build budget. Input class sets, wildcard lists,
@@ -141,41 +152,75 @@ func (m *compiler) reserve(size int) error {
 	return nil
 }
 
-// fill separates rules covering the whole axis from rules specific to
-// each class. The class lists live only until this part of the graph is built.
-func (m *compiler) fill(axis int, active, words []uint32) error {
-	columns := make([][]uint32, m.Classes[axis])
-	var common []uint32
-	temporary := 0
-	defer func() { m.Remaining += temporary }()
+// Each axis reuses a single buffer for its class lists. A child reads
+// the parent's candidates while writing into its own buffer.
+type ruleColumns struct {
+	Offsets []int
+	Items   []uint32
+	Common  []uint32
+}
+
+// Group lists the candidates for each class, keeping wildcards separate.
+func (m *ruleColumns) Group(rules []Rule, axis int, active []uint32) {
+	clear(m.Offsets)
+	m.Common = slices.Grow(m.Common[:0], len(active))
 	for _, idx := range active {
-		values := m.Rules[idx].Match[axis]
+		values := rules[idx].Match[axis]
 		if values == nil {
-			common = append(common, idx)
+			m.Common = append(m.Common, idx)
 			continue
 		}
-		size := u32Size * len(values)
-		if err := m.reserve(size); err != nil {
-			return err
-		}
-		temporary += size
 		for _, column := range values {
-			columns[column] = append(columns[column], idx)
+			m.Offsets[column]++
 		}
 	}
-
-	if axis <= SourcePort {
-		return m.fillRoot(axis, words, common, columns)
+	columns := len(m.Offsets) - 1
+	for column := range columns {
+		m.Offsets[column+1] += m.Offsets[column]
 	}
-	return m.mergeColumns(axis, words, common, columns)
+	count := m.Offsets[columns]
+	m.Items = slices.Grow(m.Items[:0], count)[:count]
+
+	// Filling backwards turns each end into its start and keeps rule order.
+	for _, idx := range slices.Backward(active) {
+		for _, column := range rules[idx].Match[axis] {
+			m.Offsets[column]--
+			m.Items[m.Offsets[column]] = idx
+		}
+	}
+}
+
+func (m *ruleColumns) Get(column int) []uint32 {
+	return m.Items[m.Offsets[column]:m.Offsets[column+1]]
+}
+
+// fill budgets the live class lists before expanding any rule.
+func (m *compiler) fill(axis int, active, words []uint32) error {
+	var count int
+	for _, idx := range active {
+		count += len(m.Rules[idx].Match[axis])
+	}
+	size := u32Size * count
+	if err := m.reserve(size); err != nil {
+		return err
+	}
+	defer func() { m.Remaining += size }()
+
+	lists := &m.Columns[axis]
+	lists.Group(m.Rules, axis, active)
+	if axis <= SourcePort {
+		return m.fillRoot(axis, words, lists)
+	}
+	return m.mergeColumns(axis, words, lists)
 }
 
 // fillRoot lays out device, protocol and source port in row-major order.
 // Each entry leads to a page indexed by destination port.
-func (m *compiler) fillRoot(axis int, words, common []uint32, columns [][]uint32) error {
-	width := len(words) / len(columns)
-	for column, extra := range columns {
-		active := append(common, extra...)
+func (m *compiler) fillRoot(axis int, words []uint32, lists *ruleColumns) error {
+	width := len(words) / int(m.Classes[axis])
+	for column := range int(m.Classes[axis]) {
+		// The tail fits every column and is free after the child returns.
+		active := append(lists.Common, lists.Get(column)...)
 		if axis < SourcePort {
 			row := words[column*width:][:width]
 			if err := m.fill(axis+1, active, row); err != nil {
@@ -194,16 +239,17 @@ func (m *compiler) fillRoot(axis int, words, common []uint32, columns [][]uint32
 
 // mergeColumns builds the wildcard subtree once. Each class keeps the
 // earlier of the wildcard winner and its own winner for every suffix.
-func (m *compiler) mergeColumns(axis int, words, common []uint32, columns [][]uint32) error {
+func (m *compiler) mergeColumns(axis int, words []uint32, lists *ruleColumns) error {
 	level := destinationHigh
 	if axis == Destination {
 		level = sourceHigh
 	}
-	base, err := m.subtree(axis+1, common)
+	base, err := m.subtree(axis+1, lists.Common)
 	if err != nil {
 		return err
 	}
-	for column, extra := range columns {
+	for column := range int(m.Classes[axis]) {
+		extra := lists.Get(column)
 		words[column] = base
 		if len(extra) == 0 {
 			continue
@@ -242,11 +288,10 @@ func (m *compiler) subtree(axis int, active []uint32) (uint32, error) {
 func (m *compiler) buildSubtree(axis int, active []uint32) (uint32, error) {
 	switch axis {
 	case DestinationPort:
-		ports := make([]uint32, m.Widths[portLevel])
-		if err := m.fill(DestinationPort, active, ports); err != nil {
+		if err := m.fill(DestinationPort, active, m.Ports); err != nil {
 			return 0, err
 		}
-		return m.intern(portLevel, ports)
+		return m.intern(portLevel, m.Ports)
 	case Destination:
 		return m.destinations(active)
 	case Source:
@@ -259,14 +304,13 @@ func (m *compiler) buildSubtree(axis int, active []uint32) (uint32, error) {
 // destinations splits the destination classes into pages by high byte.
 // Each low byte selects the subtree for the matching sources.
 func (m *compiler) destinations(active []uint32) (uint32, error) {
-	count := m.Widths[destinationHigh]
-	words := make([]uint32, count*pageSize)
-	if err := m.fill(Destination, active, words); err != nil {
+	count := m.Pages[destinationHigh].Width
+	if err := m.fill(Destination, active, m.Addresses); err != nil {
 		return 0, err
 	}
 	var offsets [pageSize]uint32
 	for idx := range count {
-		page := words[idx*pageSize:][:pageSize]
+		page := m.Addresses[idx*pageSize:][:pageSize]
 		offset, err := m.intern(destinationLow, page)
 		if err != nil {
 			return 0, err
