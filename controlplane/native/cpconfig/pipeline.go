@@ -62,12 +62,12 @@ func UpdatePipelines(instance *zone.Instance, pipelines []PipelineConfig, option
 // DeletePipeline removes the named pipeline from the published
 // generation, as cp_config_delete_pipeline does.
 //
-// A pipeline no device runs has no execution context, so the workers'
-// contexts stay as they are: with no reader pinning the generation, the
-// pipeline leaves the registry in place and no generation is built. A
-// pinning reader keeps the generation it holds whole, so the delete then
-// publishes one without the pipeline and returns once every worker runs
-// it. A name its field cannot hold whole is refused before the instance
+// An unused pipeline leaves the registry in place only if no reader pins
+// the generation and no option requires a check, reservation or publication
+// callback. Otherwise the delete publishes a generation without the
+// pipeline and waits for every worker to run it.
+//
+// A name its field cannot hold whole is refused before the instance
 // is touched, and a name the published generation does not hold, or one
 // a device still runs, before anything is built or removed.
 func DeletePipeline(instance *zone.Instance, name string, options ...UpdateOption) error {

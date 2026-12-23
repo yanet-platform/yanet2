@@ -3,6 +3,7 @@
 #include "config.h"
 
 #include <string.h>
+#include <time.h>
 
 #include <netinet/ip_icmp.h>
 
@@ -14,6 +15,7 @@
 #include <rte_tcp.h>
 #include <rte_udp.h>
 
+#include "lib/controlplane/agent/agent.h"
 #include "lib/dataplane/worker/worker.h"
 
 #include "lib/l3state/lookup.h"
@@ -21,6 +23,7 @@
 #include "session_table.h"
 #include "virtual_service.h"
 
+#include "common/crc32.h"
 #include "common/network.h"
 #include "lib/dataplane/packet/data.h"
 #include "lib/dataplane/packet/dscp.h"
@@ -29,6 +32,7 @@
 #include "lib/dataplane/packet/packet.h"
 #include "lib/dataplane/pipeline/econtext.h"
 
+#include "counters.h"
 #include "filter_lookup.h"
 
 #define L3B_IPV6_EXTENSION_LIMIT 8
@@ -77,56 +81,63 @@ l3b_transport_fits(
 	return false;
 }
 
-static inline bool
-l3b_ipv4_options_are_admissible(struct rte_mbuf *mbuf, uint32_t ip_offset) {
+static inline uint64_t
+l3b_ipv4_rejection(
+	const struct module_config *config,
+	struct rte_mbuf *mbuf,
+	uint32_t ip_offset
+) {
 	const struct rte_ipv4_hdr *ip = (const struct rte_ipv4_hdr *)
 		l3b_mbuf_read_head(mbuf, ip_offset, sizeof(*ip));
 	if (ip == NULL || (ip->version_ihl >> 4) != 4) {
-		return false;
+		return config->malformed_ip;
 	}
 
 	uint32_t header_len = rte_ipv4_hdr_len(ip);
 	uint32_t total_len = rte_be_to_cpu_16(ip->total_length);
 	if (header_len < sizeof(*ip) || total_len < header_len ||
-	    (uint64_t)ip_offset + total_len > rte_pktmbuf_pkt_len(mbuf)) {
-		return false;
+	    (uint64_t)ip_offset + total_len > rte_pktmbuf_pkt_len(mbuf) ||
+	    !l3b_mbuf_read_head(mbuf, ip_offset, header_len)) {
+		return config->malformed_ip;
+	}
+	if (rte_be_to_cpu_16(ip->fragment_offset) & 0x3fff) {
+		return config->fragment;
 	}
 
 	uint32_t options_len = header_len - sizeof(*ip);
 	if (options_len == 0) {
-		return true;
+		return COUNTER_INVALID;
 	}
 	const uint8_t *bytes =
 		l3b_mbuf_read_head(mbuf, ip_offset + sizeof(*ip), options_len);
 	if (bytes == NULL) {
-		return false;
+		return config->malformed_ip;
 	}
 
 	for (uint32_t cursor = 0; cursor < options_len;) {
 		uint8_t type = bytes[cursor];
 		if (type == 0) {
-			return true;
+			return COUNTER_INVALID;
 		}
 		if (type == 1) {
 			cursor++;
 			continue;
 		}
-		if (options_len - cursor < 2) {
-			return false;
-		}
-
-		uint32_t option_len = bytes[cursor + 1];
+		bool route = type == 131 || type == 137;
+		uint32_t option_len =
+			options_len - cursor < 2 ? 0 : bytes[cursor + 1];
 		if (option_len < 2 || option_len > options_len - cursor) {
-			return false;
+			return route ? config->malformed_route
+				     : config->malformed_option;
 		}
-		if (type == 131 || type == 137) {
+		if (route) {
 			if (option_len < 3 ||
 			    (option_len - 3) % NET4_LEN != 0) {
-				return false;
+				return config->malformed_route;
 			}
 			uint8_t pointer = bytes[cursor + 2];
 			if (pointer < 4) {
-				return false;
+				return config->malformed_route;
 			}
 			if (pointer > option_len) {
 				// An exhausted route: RFC 791 defines pointer
@@ -137,25 +148,28 @@ l3b_ipv4_options_are_admissible(struct rte_mbuf *mbuf, uint32_t ip_offset) {
 			}
 			if ((pointer - 4) % NET4_LEN != 0 ||
 			    (uint32_t)pointer + NET4_LEN - 1 > option_len) {
-				return false;
+				return config->malformed_route;
 			}
 			// A well-formed remaining route must not dispatch.
-			return false;
+			return config->remaining_route;
 		}
 		cursor += option_len;
 	}
-	return true;
+	return COUNTER_INVALID;
 }
 
-static inline bool
-l3b_ipv6_options_are_admissible(
-	struct rte_mbuf *mbuf, uint32_t offset, uint32_t options_len
+static inline uint64_t
+l3b_ipv6_option_rejection(
+	const struct module_config *config,
+	struct rte_mbuf *mbuf,
+	uint32_t offset,
+	uint32_t options_len
 ) {
 	for (uint32_t cursor = 0; cursor < options_len;) {
 		const uint8_t *bytes =
 			l3b_mbuf_read_head(mbuf, offset + cursor, 1);
 		if (bytes == NULL) {
-			return false;
+			return config->malformed_tlv;
 		}
 		uint8_t type = bytes[0];
 		if (type == 0) {
@@ -163,23 +177,74 @@ l3b_ipv6_options_are_admissible(
 			continue;
 		}
 		if (options_len - cursor < 2) {
-			return false;
+			return config->malformed_tlv;
 		}
 		bytes = l3b_mbuf_read_head(mbuf, offset + cursor, 2);
 		if (bytes == NULL) {
-			return false;
+			return config->malformed_tlv;
 		}
 		uint32_t option_len = 2 + bytes[1];
-		if (option_len > options_len - cursor || (type & 0xc0) != 0) {
-			return false;
+		if (option_len > options_len - cursor) {
+			return config->malformed_tlv;
+		}
+		switch (type & 0xc0) {
+		case 0x40:
+			return config->option_action_01;
+		case 0x80:
+			return config->option_action_10;
+		case 0xc0:
+			return config->option_action_11;
 		}
 		cursor += option_len;
 	}
-	return true;
+	return COUNTER_INVALID;
 }
 
-static inline bool
-l3b_packet_admission_is_valid(const struct packet *packet) {
+static inline uint64_t
+l3b_transport_rejection(
+	const struct module_config *config,
+	const struct packet *packet,
+	uint8_t proto,
+	uint32_t offset,
+	uint32_t end
+) {
+	switch (proto) {
+	case IPPROTO_IPIP:
+	case IPPROTO_IPV6:
+		return COUNTER_INVALID;
+	case IPPROTO_TCP:
+	case IPPROTO_UDP:
+		return l3b_transport_fits(packet, proto, offset, end)
+			       ? COUNTER_INVALID
+			       : config->malformed_transport;
+	case IPPROTO_AH:
+		return config->unsupported_ah;
+	case IPPROTO_ESP:
+		return config->unsupported_esp;
+	case IPPROTO_NONE:
+		return config->no_next_header;
+	default:
+		return config->unsupported_protocol;
+	}
+}
+
+struct l3b_transport {
+	uint32_t offset, end;
+	uint8_t proto;
+};
+
+static inline uint64_t
+l3b_ipv6_transport(
+	const struct module_config *config,
+	const struct packet *packet,
+	struct l3b_transport *transport
+);
+
+// First failure in wire order, before any VS or session attribution.
+static inline uint64_t
+l3b_packet_rejection(
+	const struct module_config *config, const struct packet *packet
+) {
 	struct rte_mbuf *mbuf = packet_to_mbuf((struct packet *)packet);
 	if (packet->network_header.type ==
 	    rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4)) {
@@ -189,104 +254,153 @@ l3b_packet_admission_is_valid(const struct packet *packet) {
 				packet->network_header.offset,
 				sizeof(struct rte_ipv4_hdr)
 			);
-		if (ip4 == NULL || (ip4->version_ihl >> 4) != 4) {
-			return false;
-		}
-		if (!l3b_ipv4_options_are_admissible(
-			    mbuf, packet->network_header.offset
-		    )) {
-			return false;
+		uint64_t reason = l3b_ipv4_rejection(
+			config, mbuf, packet->network_header.offset
+		);
+		if (reason != COUNTER_INVALID) {
+			return reason;
 		}
 		uint32_t ip_offset = packet->network_header.offset;
 		uint32_t offset = ip_offset + rte_ipv4_hdr_len(ip4);
 		uint32_t end = ip_offset + rte_be_to_cpu_16(ip4->total_length);
 		if (ip4->next_proto_id != IPPROTO_ICMP) {
-			bool tunnel = ip4->next_proto_id == IPPROTO_IPIP ||
-				      ip4->next_proto_id == IPPROTO_IPV6;
-			if (!tunnel &&
-			    !l3b_transport_fits(
-				    packet, ip4->next_proto_id, offset, end
-			    )) {
-				return false;
+			reason = l3b_transport_rejection(
+				config, packet, ip4->next_proto_id, offset, end
+			);
+			if (reason != COUNTER_INVALID) {
+				return reason;
 			}
 			return rte_raw_cksum(ip4, offset - ip_offset) ==
-			       UINT16_MAX;
+					       UINT16_MAX
+				       ? COUNTER_INVALID
+				       : config->ipv4_checksum;
 		}
 		if (packet->transport_header.type != IPPROTO_ICMP ||
 		    packet->transport_header.offset != offset ||
-		    !yanet_icmp4_checksum_valid(mbuf, ip_offset, offset, end)) {
-			return false;
+		    end - offset < sizeof(struct yanet_icmp_hdr)) {
+			return config->malformed_icmp;
+		}
+		uint16_t sum;
+		if (rte_raw_cksum(ip4, offset - ip_offset) != UINT16_MAX) {
+			return config->icmp_envelope_checksum;
+		}
+		if (!yanet_icmp_checksum_sum(
+			    mbuf, offset, end - offset, &sum
+		    ) ||
+		    sum != UINT16_MAX) {
+			return config->icmp4_checksum;
 		}
 		const uint8_t *icmp = l3b_mbuf_read_head(mbuf, offset, 1);
-		return icmp != NULL &&
-		       (*icmp == ICMP_ECHO || *icmp == ICMP_DEST_UNREACH ||
+		if (!icmp) {
+			return config->malformed_icmp;
+		}
+		return (*icmp == ICMP_ECHO || *icmp == ICMP_DEST_UNREACH ||
 			*icmp == ICMP_TIME_EXCEEDED ||
-			*icmp == ICMP_PARAMETERPROB);
+			*icmp == ICMP_PARAMETERPROB)
+			       ? COUNTER_INVALID
+			       : config->unsupported_icmp;
 	}
 	if (packet->network_header.type !=
 	    rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6)) {
-		return true;
+		return COUNTER_INVALID;
 	}
 
+	struct l3b_transport transport;
+	uint64_t reason = l3b_ipv6_transport(config, packet, &transport);
+	if (reason != COUNTER_INVALID) {
+		return reason;
+	}
+	uint32_t offset = transport.offset, end = transport.end;
+	uint8_t proto = transport.proto;
+	if (proto != IPPROTO_ICMPV6) {
+		return l3b_transport_rejection(
+			config, packet, proto, offset, end
+		);
+	}
+	if (packet->transport_header.type != proto ||
+	    packet->transport_header.offset != offset ||
+	    end - offset < sizeof(struct yanet_icmp6_hdr)) {
+		return config->malformed_icmp;
+	}
+	const struct rte_ipv6_hdr *ip6 = rte_pktmbuf_mtod_offset(
+		mbuf, const struct rte_ipv6_hdr *, packet->network_header.offset
+	);
+	if (!yanet_icmp6_checksum_valid(mbuf, ip6, offset, end)) {
+		return config->icmp6_checksum;
+	}
+	const uint8_t *icmp = l3b_mbuf_read_head(mbuf, offset, 1);
+	if (!icmp) {
+		return config->malformed_icmp;
+	}
+	return (*icmp == RTE_ICMP6_ECHO_REQUEST || *icmp == 1 || *icmp == 2 ||
+		*icmp == 3 || *icmp == 4)
+		       ? COUNTER_INVALID
+		       : config->unsupported_icmp;
+}
+
+static inline uint64_t
+l3b_ipv6_transport(
+	const struct module_config *config,
+	const struct packet *packet,
+	struct l3b_transport *transport
+) {
+	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
 	const struct rte_ipv6_hdr *ip6 =
 		(const struct rte_ipv6_hdr *)l3b_mbuf_read_head(
 			mbuf, packet->network_header.offset, sizeof(*ip6)
 		);
 	if (ip6 == NULL || (rte_be_to_cpu_32(ip6->vtc_flow) >> 28) != 6) {
-		return false;
+		return config->malformed_ip;
 	}
 
 	uint32_t offset = packet->network_header.offset + sizeof(*ip6);
 	uint32_t end = offset + rte_be_to_cpu_16(ip6->payload_len);
 	if (end > rte_pktmbuf_pkt_len(mbuf)) {
-		return false;
+		return config->malformed_ip;
 	}
 
 	uint8_t proto = ip6->proto;
 	uint32_t extension_count = 0;
 	while (proto == IPPROTO_HOPOPTS || proto == IPPROTO_ROUTING ||
 	       proto == IPPROTO_DSTOPTS || proto == IPPROTO_FRAGMENT) {
-		if (extension_count == L3B_IPV6_EXTENSION_LIMIT ||
-		    end - offset < 8) {
-			return false;
+		if (extension_count == L3B_IPV6_EXTENSION_LIMIT) {
+			return config->extension_limit;
+		}
+		if (end - offset < 8) {
+			return config->extension_length;
 		}
 		const uint8_t *ext = l3b_mbuf_read_head(
 			mbuf, offset, RTE_IPV6_FRAG_HDR_SIZE
 		);
 		if (ext == NULL) {
-			return false;
+			return config->extension_length;
 		}
 
 		uint32_t extension_len = proto == IPPROTO_FRAGMENT
 						 ? RTE_IPV6_FRAG_HDR_SIZE
 						 : (1 + (uint32_t)ext[1]) * 8;
 		if (extension_len > end - offset) {
-			return false;
+			return config->extension_length;
 		}
-		if (proto == IPPROTO_HOPOPTS) {
-			if (extension_count != 0) {
-				return false;
+		if (proto == IPPROTO_HOPOPTS || proto == IPPROTO_DSTOPTS) {
+			if (proto == IPPROTO_HOPOPTS && extension_count != 0) {
+				return ip6->proto == IPPROTO_HOPOPTS
+					       ? config->repeated_hbh
+					       : config->misplaced_hbh;
 			}
-			uint32_t options_len = extension_len - 2;
-			if (!l3b_ipv6_options_are_admissible(
-				    mbuf, offset + 2, options_len
-			    )) {
-				return false;
-			}
-		} else if (proto == IPPROTO_DSTOPTS) {
-			uint32_t options_len = extension_len - 2;
-			if (!l3b_ipv6_options_are_admissible(
-				    mbuf, offset + 2, options_len
-			    )) {
-				return false;
+			uint64_t reason = l3b_ipv6_option_rejection(
+				config, mbuf, offset + 2, extension_len - 2
+			);
+			if (reason != COUNTER_INVALID) {
+				return reason;
 			}
 		} else if (proto == IPPROTO_ROUTING && ext[3] != 0) {
-			return false;
+			return config->segments_left;
 		} else if (proto == IPPROTO_FRAGMENT) {
 			uint16_t offset_flags =
 				((uint16_t)ext[2] << 8) | ext[3];
 			if ((offset_flags & RTE_IPV6_FRAG_USED_MASK) != 0) {
-				return false;
+				return config->fragment;
 			}
 		}
 
@@ -295,30 +409,16 @@ l3b_packet_admission_is_valid(const struct packet *packet) {
 		extension_count++;
 	}
 
-	// An admitted tunnel is forwarded without inspecting the inner packet.
-	if (proto == IPPROTO_IPIP || proto == IPPROTO_IPV6) {
-		return true;
-	}
-	if (proto != IPPROTO_ICMPV6) {
-		return l3b_transport_fits(packet, proto, offset, end);
-	}
-	if (packet->transport_header.type != proto ||
-	    packet->transport_header.offset != offset ||
-	    !yanet_icmp6_checksum_valid(mbuf, ip6, offset, end)) {
-		return false;
-	}
-	const uint8_t *icmp = l3b_mbuf_read_head(mbuf, offset, 1);
-	return icmp != NULL && (*icmp == RTE_ICMP6_ECHO_REQUEST || *icmp == 1 ||
-				*icmp == 2 || *icmp == 3 || *icmp == 4);
+	*transport = (struct l3b_transport
+	){.offset = offset, .end = end, .proto = proto};
+	return COUNTER_INVALID;
 }
 
 // The ICMP type byte of an initial packet, or -1 when the packet carries
 // no complete ICMP header.
 //
-// The head segment must hold the full header, not just the type byte: an
-// echo request classified by this predicate gets answered in place, which
-// rewrites the type, code and checksum bytes of the same header, and the
-// read below only reaches the head segment of a chained packet.
+// Lookup needs just the type byte in the head. Reply preparation checks
+// the writable header after address and membership checks.
 static inline int
 l3b_packet_icmp_type(const struct packet *packet) {
 	if (packet->fragment_offset != 0) {
@@ -327,35 +427,19 @@ l3b_packet_icmp_type(const struct packet *packet) {
 
 	struct rte_mbuf *mbuf = packet_to_mbuf((struct packet *)packet);
 
-	if (packet->transport_header.type == IPPROTO_ICMP) {
-		if (rte_pktmbuf_data_len(mbuf) <
-		    (uint32_t)packet->transport_header.offset +
-			    sizeof(struct yanet_icmp_hdr)) {
-			// The head segment holds no complete header to
-			// classify or rewrite.
-			return -1;
-		}
-		const struct yanet_icmp_hdr *icmp = rte_pktmbuf_mtod_offset(
-			mbuf,
-			const struct yanet_icmp_hdr *,
-			packet->transport_header.offset
-		);
-		return icmp->icmp_type;
+	uint32_t offset = packet->transport_header.offset;
+	uint8_t protocol = packet->transport_header.type;
+	if (protocol != IPPROTO_ICMP && protocol != IPPROTO_ICMPV6) {
+		return -1;
 	}
-	if (packet->transport_header.type == IPPROTO_ICMPV6) {
-		if (rte_pktmbuf_data_len(mbuf) <
-		    (uint32_t)packet->transport_header.offset +
-			    sizeof(struct yanet_icmp6_hdr)) {
-			return -1;
-		}
-		const struct yanet_icmp6_hdr *icmp6 = rte_pktmbuf_mtod_offset(
-			mbuf,
-			const struct yanet_icmp6_hdr *,
-			packet->transport_header.offset
-		);
-		return icmp6->icmp6_type;
+	uint32_t length = protocol == IPPROTO_ICMP
+				  ? sizeof(struct yanet_icmp_hdr)
+				  : sizeof(struct yanet_icmp6_hdr);
+	if (rte_pktmbuf_pkt_len(mbuf) < offset + length) {
+		return -1;
 	}
-	return -1;
+	const uint8_t *type = l3b_mbuf_read_head(mbuf, offset, 1);
+	return type ? *type : -1;
 }
 
 // Classifier keys and Echo rewrites require fixed/base headers in the head.
@@ -457,6 +541,9 @@ l3b_csum_add(uint16_t sum, uint16_t value) {
  */
 static inline int
 l3b_icmp_echo_reply(struct packet *packet) {
+	if (!l3b_packet_headers_are_head_resident(packet)) {
+		return -1;
+	}
 	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
 
 	if (packet->network_header.type ==
@@ -596,24 +683,6 @@ l3b_module_ectx_service_counters(
 }
 
 /*
- * Add one packet to a [packets, bytes] service counter.
- */
-static inline void
-l3b_counter_add(
-	struct counter_storage *counters,
-	uint64_t counter_id,
-	const struct packet *packet
-) {
-	if (counters == NULL || counter_id == COUNTER_INVALID) {
-		return;
-	}
-
-	uint64_t *slot = counter_get_address(counter_id, counters);
-	slot[0] += 1;
-	slot[1] += rte_pktmbuf_pkt_len(packet_to_mbuf((struct packet *)packet));
-}
-
-/*
  * Resolve a module's object link to the virtual service it names.
  *
  * Walks the per-worker object link at link_idx to the linked object's
@@ -646,92 +715,10 @@ l3b_module_ectx_virtual_service(
 	struct l3b_virtual_service_object *object = container_of(
 		cp_object, struct l3b_virtual_service_object, cp_object
 	);
-	*roots = (const struct l3b_virtual_service_prepared *)
-			 object_ectx->abs_object_prepared;
+	if (roots != NULL) {
+		*roots = object_ectx->abs_object_prepared;
+	}
 	return &object->virtual_service;
-}
-
-/*
- * Clamp the TCP MSS option of a pure SYN packet down to L3B_FIX_MSS_SIZE,
- * updating the checksum incrementally; values at or below the clamp and
- * non-SYN packets are left untouched, mirroring the first-generation
- * balancer.
- */
-static inline void
-l3b_fix_mss(struct packet *packet) {
-	if (packet->transport_header.type != IPPROTO_TCP ||
-	    packet->fragment_offset != 0) {
-		return;
-	}
-
-	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
-	uint32_t offset = packet->transport_header.offset;
-	if (offset + sizeof(struct rte_tcp_hdr) > rte_pktmbuf_data_len(mbuf)) {
-		return;
-	}
-	struct rte_tcp_hdr *tcp =
-		rte_pktmbuf_mtod_offset(mbuf, struct rte_tcp_hdr *, offset);
-
-	const uint8_t syn = RTE_TCP_SYN_FLAG | RTE_TCP_RST_FLAG;
-	if ((tcp->tcp_flags & syn) != RTE_TCP_SYN_FLAG) {
-		return;
-	}
-
-	const uint16_t data_offset = (tcp->data_off >> 4) * 4;
-	if (data_offset < sizeof(struct rte_tcp_hdr)) {
-		return;
-	}
-
-	if (offset + data_offset > rte_pktmbuf_data_len(mbuf)) {
-		// MSS is rewritten in place only when the options fit in the
-		// head.
-		return;
-	}
-
-	uint16_t option_offset = sizeof(struct rte_tcp_hdr);
-	while (option_offset + 4 <= data_offset) {
-		const uint8_t *option = rte_pktmbuf_mtod_offset(
-			mbuf,
-			const uint8_t *,
-			packet->transport_header.offset + option_offset
-		);
-
-		if (option[0] == 1 /* NOP */ || option[0] == 0 /* EOL */) {
-			option_offset += 1;
-			continue;
-		}
-		if (option[0] != 2 /* MSS */) {
-			if (option[1] == 0) {
-				return;
-			}
-			option_offset += option[1];
-			continue;
-		}
-		if (option[1] != 4) {
-			return;
-		}
-
-		rte_be16_t *mss = (rte_be16_t *)(option + 2);
-		const uint16_t current = rte_be_to_cpu_16(*mss);
-		if (current <= L3B_FIX_MSS_SIZE) {
-			return;
-		}
-
-		uint16_t sum = l3b_csum_add(~tcp->cksum, ~*mss);
-		*mss = rte_cpu_to_be_16(L3B_FIX_MSS_SIZE);
-		tcp->cksum = ~l3b_csum_add(sum, *mss);
-		return;
-	}
-}
-
-// Apply the service's behavior flags to a packet about to be dispatched.
-static inline void
-l3b_service_flags_apply(
-	const struct virtual_service *virtual_service, struct packet *packet
-) {
-	if (virtual_service->flags & L3B_FLAG_FIX_MSS) {
-		l3b_fix_mss(packet);
-	}
 }
 
 /*
@@ -793,19 +780,68 @@ l3b_mark_outer_dscp(
 		rte_cpu_to_be_32((traffic_class << 20) | (flow & 0xFF0FFFFFu));
 }
 
-/*
- * Encapsulate packet into an IP-in-IP tunnel towards real_server.
- *
- * Returns -1 immediately when the server is disabled or the inner network
- * type is unsupported. The outer destination is the real server address; the
- * outer source is
- *
- *	source_net.addr XOR (inner_source AND ~source_net.mask)
- *
- * evaluated over the width of the real server address family.
- *
- * Returns 0 on success, -1 on failure.
- */
+// Only IPv6 sources contain a client contribution. Prefixes round up to
+// whole bytes and the contribution ends at the edge of the address.
+static inline void
+l3b_outer_source6(
+	uint8_t source[16],
+	const struct real_server *real,
+	const struct packet *packet
+) {
+	memcpy(source, real->source_addr.v6.bytes, 16);
+	uint8_t start = real->source_offset;
+	uint8_t count = RTE_MIN(4, 16 - start);
+	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
+	if (packet->network_header.type ==
+	    rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4)) {
+		const struct rte_ipv4_hdr *ip = rte_pktmbuf_mtod_offset(
+			mbuf,
+			const struct rte_ipv4_hdr *,
+			packet->network_header.offset
+		);
+		memcpy(source + start, &ip->src_addr, count);
+	} else {
+		const struct rte_ipv6_hdr *ip = rte_pktmbuf_mtod_offset(
+			mbuf,
+			const struct rte_ipv6_hdr *,
+			packet->network_header.offset
+		);
+		const uint8_t *client = (const uint8_t *)&ip->src_addr;
+		for (uint8_t idx = 0; idx < count; ++idx) {
+			source[start + idx] =
+				client[8 + idx] ^ client[12 + idx];
+		}
+	}
+}
+
+// Matches ForwardingErrors. Only the leading outcomes have a real identity.
+enum l3b_outcome {
+	L3B_FORWARDED,
+	L3B_ENCAP_LENGTH,
+	L3B_ENCAP_BUFFER,
+	L3B_REAL_DISABLED,
+	L3B_INVALID_PIN,
+	L3B_DEADLINE,
+	L3B_SESSION_INSERT,
+	L3B_SESSION_REFRESH,
+	L3B_SESSION_COPY,
+	L3B_SESSION_REBIND,
+	L3B_REVALIDATION,
+	L3B_REPREPARATION,
+	L3B_REVERSE_EXPIRED,
+	L3B_RING_EMPTY,
+	L3B_SELECTOR_FAILURE,
+	L3B_SESSION_READ,
+	L3B_FILTER_REJECTED,
+	L3B_VS_FORWARDED,
+	L3B_VS_DROP,
+	L3B_VS_WIDTH,
+	L3B_REAL_INCOMING = L3B_RING_EMPTY,
+	L3B_REAL_DROP,
+	L3B_REAL_WIDTH,
+};
+
+// Encapsulation must succeed before the new session becomes visible.
 static inline int
 l3b_real_server_process(
 	const struct virtual_service *virtual_service,
@@ -816,70 +852,83 @@ l3b_real_server_process(
 	// change; mixing a plain read with those stores is a data race.
 	if (__atomic_load_n(&real_server->state, __ATOMIC_ACQUIRE) ==
 	    real_state_disabled) {
-		return -1;
+		return L3B_REAL_DISABLED;
 	}
 
+	bool gre = virtual_service->flags & L3B_FLAG_GRE;
+	bool inner4 = packet->network_header.type ==
+		      rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4);
+	if (!inner4 && packet->network_header.type !=
+			       rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6)) {
+		return L3B_REVALIDATION;
+	}
 	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
-	uint16_t inner_type = packet->network_header.type;
-
-	const uint8_t *real_addr;
-	const uint8_t *real_mask;
-	const uint8_t *real_dst;
-	size_t width;
-
+	// Count the declared IP extent, excluding any link padding. S5 gives
+	// length priority even when this buffer cannot be written.
+	uint16_t offset = packet->network_header.offset;
+	uint32_t length;
+	if (inner4) {
+		const struct rte_ipv4_hdr *ip = rte_pktmbuf_mtod_offset(
+			mbuf, const struct rte_ipv4_hdr *, offset
+		);
+		length = rte_be_to_cpu_16(ip->total_length);
+	} else {
+		const struct rte_ipv6_hdr *ip = rte_pktmbuf_mtod_offset(
+			mbuf, const struct rte_ipv6_hdr *, offset
+		);
+		length = sizeof(*ip) + rte_be_to_cpu_16(ip->payload_len);
+	}
 	if (real_server->type == ip_family_ip4) {
-		real_addr = real_server->source_net.v4.addr;
-		real_mask = real_server->source_net.v4.mask;
-		real_dst = real_server->destination_addr.v4.bytes;
-		width = NET4_LEN;
-	} else if (real_server->type == ip_family_ip6) {
-		real_addr = real_server->source_net.v6.addr;
-		real_mask = real_server->source_net.v6.mask;
-		real_dst = real_server->destination_addr.v6.bytes;
-		width = NET6_LEN;
-	} else {
-		return -1;
+		length += sizeof(struct rte_ipv4_hdr);
 	}
-
-	uint8_t inner_src[NET6_LEN] = {0};
-	if (inner_type == rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4)) {
-		struct rte_ipv4_hdr *inner_hdr = rte_pktmbuf_mtod_offset(
-			mbuf,
-			struct rte_ipv4_hdr *,
-			packet->network_header.offset
-		);
-		memcpy(inner_src, &inner_hdr->src_addr, NET4_LEN);
-	} else if (inner_type == rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6)) {
-		struct rte_ipv6_hdr *inner_hdr = rte_pktmbuf_mtod_offset(
-			mbuf,
-			struct rte_ipv6_hdr *,
-			packet->network_header.offset
-		);
-		memcpy(inner_src, &inner_hdr->src_addr, NET6_LEN);
-	} else {
-		return -1;
+	if (length + (gre ? 4u : 0u) > UINT16_MAX) {
+		return L3B_ENCAP_LENGTH;
 	}
-
-	uint8_t outer_src[NET6_LEN];
-	for (size_t idx = 0; idx < width; ++idx) {
-		outer_src[idx] =
-			real_addr[idx] ^ (inner_src[idx] & ~real_mask[idx]);
+	if (!RTE_MBUF_DIRECT(mbuf) || rte_mbuf_refcnt_read(mbuf) != 1) {
+		return L3B_ENCAP_BUFFER;
 	}
-
 	int result;
+	uint16_t size;
 	if (real_server->type == ip_family_ip4) {
-		result = packet_ip4_encap(
-			packet, real_dst, outer_src, DSCP_MARK_ALWAYS
-		);
+		const uint8_t *source = real_server->source_addr.v4.bytes;
+		const uint8_t *destination =
+			real_server->destination_addr.v4.bytes;
+		size = sizeof(struct rte_ipv4_hdr);
+		result = gre ? packet_ip4_encap_gre(packet, destination, source)
+			     : packet_ip4_encap(
+				       packet,
+				       destination,
+				       source,
+				       DSCP_MARK_ALWAYS
+			       );
+	} else if (real_server->type == ip_family_ip6 &&
+		   real_server->source_offset <= 16) {
+		uint8_t source[16];
+		l3b_outer_source6(source, real_server, packet);
+		const uint8_t *destination =
+			real_server->destination_addr.v6.bytes;
+		size = sizeof(struct rte_ipv6_hdr);
+		result = gre ? packet_ip6_encap_gre(packet, destination, source)
+			     : packet_ip6_encap(
+				       packet,
+				       destination,
+				       source,
+				       DSCP_MARK_ALWAYS
+			       );
 	} else {
-		result = packet_ip6_encap(
-			packet, real_dst, outer_src, DSCP_MARK_ALWAYS
-		);
+		return L3B_REVALIDATION;
 	}
 	if (result == 0) {
+		packet->transport_header.type =
+			gre ? IPPROTO_GRE
+			    : (inner4 ? IPPROTO_IPIP : IPPROTO_IPV6);
+		packet->transport_header.offset =
+			packet->network_header.offset + size;
+		packet->fragment_offset = 0;
+		packet->flags &= ~(1u << PACKET_FLAG_FRAGMENTED);
 		l3b_mark_outer_dscp(virtual_service, packet);
 	}
-	return result;
+	return result == 0 ? L3B_FORWARDED : L3B_ENCAP_BUFFER;
 }
 
 /*
@@ -887,13 +936,13 @@ l3b_real_server_process(
  *
  * Reads the ring under its seqlock: the selection is retried while the
  * control plane is replacing the entries, so a reader never acts on a mixture
- * of the old and new rings. An empty or permanently unstable ring fails with
- * -1 and the packet is dropped.
+ * of the old and new rings. Only a stable zero count proves emptiness.
  */
 static inline int
 l3b_real_ring_select(
-	struct real_ring *ring, uint32_t value, uint32_t *real_index
+	struct virtual_service *service, uint64_t value, uint32_t *real_index
 ) {
+	struct real_ring *ring = &service->real_ring;
 	for (uint32_t attempt = 0; attempt < 4; ++attempt) {
 		uint32_t sequence =
 			__atomic_load_n(&ring->sequence, __ATOMIC_ACQUIRE);
@@ -907,6 +956,9 @@ l3b_real_ring_select(
 		if (count != 0) {
 			uint32_t *server_indexes =
 				ADDR_OF(&ring->server_indexes);
+			if (!server_indexes || count > ring->capacity) {
+				return L3B_SELECTOR_FAILURE;
+			}
 			// Observing a future entry must also expose its odd
 			// version.
 			candidate = __atomic_load_n(
@@ -917,22 +969,35 @@ l3b_real_ring_select(
 		if (__atomic_load_n(&ring->sequence, __ATOMIC_ACQUIRE) ==
 		    sequence) {
 			if (count == 0) {
-				return -1;
+				return L3B_RING_EMPTY;
+			}
+			if (candidate >= service->real_server_count) {
+				return L3B_SELECTOR_FAILURE;
 			}
 			*real_index = candidate;
 			return 0;
 		}
 	}
 
-	return -1;
+	return L3B_SELECTOR_FAILURE;
 }
 
-/*
- * Whether the real server at the index can take traffic.
- */
+static inline bool
+l3b_now_ms(uint64_t *milliseconds) {
+	struct timespec now;
+	if (clock_gettime(CLOCK_BOOTTIME, &now) != 0 || now.tv_sec < 0 ||
+	    (uint64_t)now.tv_sec > (UINT64_MAX - 999) / 1000) {
+		return false;
+	}
+	*milliseconds = (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+	return true;
+}
+
 static inline bool
 l3b_real_is_ready(
-	const struct virtual_service *virtual_service, uint32_t real_index
+	const struct virtual_service *virtual_service,
+	uint32_t real_index,
+	uint64_t now
 ) {
 	if (real_index >= virtual_service->real_server_count) {
 		return false;
@@ -945,52 +1010,82 @@ l3b_real_is_ready(
 	enum real_state state = __atomic_load_n(
 		&real_servers[real_index].state, __ATOMIC_ACQUIRE
 	);
-	return state == real_state_enabled;
+	if (state != real_state_enabled ||
+	    now >= real_servers[real_index].eligible_until_ms) {
+		return false;
+	}
+	// The pinned VS holds its publisher alive. Its session table can
+	// belong to a different, much older attachment.
+	const struct l3b_virtual_service_object *object = container_of(
+		virtual_service,
+		struct l3b_virtual_service_object,
+		virtual_service
+	);
+	const struct agent *owner = ADDR_OF(&object->cp_object.entity.agent);
+	return owner != NULL &&
+	       !__atomic_load_n(&owner->superseded, __ATOMIC_ACQUIRE);
 }
 
 /*
  * Resolve the real server a session is pinned to against the service's
  * current list.
  *
- * Matching is by destination address, not position: a session recorded
- * before an update keeps its backend as long as that backend is still listed.
- * Returns 0 and stores the index when found and ready; -1 when the pinned
- * backend is listed but disabled; -2 when it left the list.
+ * A removed incarnation is an invalid live pin even if its address and
+ * port were immediately reintroduced.
  */
+static inline bool
+l3b_pin_matches(const struct real_server *real, const struct l3s_value *pin) {
+	if (real->port_present != pin->port_present ||
+	    real->port != pin->port ||
+	    memcmp(real->incarnation, pin->incarnation, sizeof(pin->incarnation)
+	    )) {
+		return false;
+	}
+	if (pin->family == 4 && real->type == ip_family_ip4) {
+		return !memcmp(
+			real->destination_addr.v4.bytes, pin->destination, 4
+		);
+	}
+	return pin->family == 6 && real->type == ip_family_ip6 &&
+	       !memcmp(real->destination_addr.v6.bytes, pin->destination, 16);
+}
+
 static inline int
 l3b_real_by_destination(
 	const struct virtual_service *virtual_service,
-	const struct l3s_value *pinned,
-	bool *disabled
+	const struct l3s_value *pinned
 ) {
 	struct real_server *real_servers =
 		ADDR_OF(&virtual_service->real_servers);
 
-	for (uint32_t real_index = 0;
-	     real_index < virtual_service->real_server_count;
-	     ++real_index) {
-		const struct real_server *real = &real_servers[real_index];
-
-		bool family_matches =
-			(pinned->family == 4 && real->type == ip_family_ip4) ||
-			(pinned->family == 6 && real->type == ip_family_ip6);
-		if (!family_matches) {
-			continue;
+	uint32_t count = virtual_service->real_server_count;
+	uint32_t low = 0, high = count;
+	while (low < high && count > 8) {
+		uint32_t mid = low + (high - low) / 2;
+		uint32_t idx = real_servers[mid].by_incarnation;
+		if (idx >= count) {
+			break;
 		}
-
-		const uint8_t *destination =
-			pinned->family == 4 ? real->destination_addr.v4.bytes
-					    : real->destination_addr.v6.bytes;
-		size_t width = pinned->family == 4 ? 4 : 16;
-		if (memcmp(destination, pinned->destination, width) != 0) {
-			continue;
+		const struct real_server *real = &real_servers[idx];
+		int order =
+			memcmp(real->incarnation,
+			       pinned->incarnation,
+			       sizeof(real->incarnation));
+		if (order < 0) {
+			low = mid + 1;
+		} else if (order > 0) {
+			high = mid;
+		} else if (l3b_pin_matches(real, pinned)) {
+			return (int)idx;
+		} else {
+			break;
 		}
-
-		if (!l3b_real_is_ready(virtual_service, real_index)) {
-			*disabled = true;
-			return -1;
+	}
+	// A missing or damaged index must not authorize reselection.
+	for (uint32_t idx = 0; idx < count; ++idx) {
+		if (l3b_pin_matches(&real_servers[idx], pinned)) {
+			return (int)idx;
 		}
-		return (int)real_index;
 	}
 
 	return -2;
@@ -1008,6 +1103,10 @@ l3b_session_value_of_real(
 	} else {
 		l3s_value_of(6, real->destination_addr.v6.bytes, value);
 	}
+	value->port = real->port;
+	value->port_present = real->port_present;
+	memcpy(value->incarnation, real->incarnation, sizeof(value->incarnation)
+	);
 }
 
 // The TCP flags of the packet, 0 when it carries no TCP header.
@@ -1027,10 +1126,7 @@ l3b_packet_tcp_flags(const struct packet *packet) {
 }
 
 /*
- * The session lifetime a packet grants its record, after the
- * first-generation policy: TCP by its flags, SYN before FIN, UDP its own
- * value, everything else the catch-all. The policy is held in milliseconds
- * and returned in nanoseconds.
+ * The timeout class is independent of permission to replace a pin.
  */
 static inline uint64_t
 l3b_session_ttl(
@@ -1042,26 +1138,19 @@ l3b_session_ttl(
 
 	if (packet->transport_header.type == IPPROTO_TCP) {
 		const uint8_t flags = l3b_packet_tcp_flags(packet);
-		const uint8_t syn = RTE_TCP_SYN_FLAG | RTE_TCP_RST_FLAG;
-		if ((flags & syn) == RTE_TCP_SYN_FLAG) {
-			const uint8_t syn_ack =
-				RTE_TCP_SYN_FLAG | RTE_TCP_ACK_FLAG;
-			if ((flags & syn_ack) == syn_ack) {
-				return (uint64_t)timeouts->tcp_syn_ack *
-				       1000000ull;
-			}
-			return (uint64_t)timeouts->tcp_syn * 1000000ull;
+		if (flags & RTE_TCP_SYN_FLAG) {
+			return timeouts->tcp_syn;
 		}
-		if (flags & RTE_TCP_FIN_FLAG) {
-			return (uint64_t)timeouts->tcp_fin * 1000000ull;
+		if (flags & (RTE_TCP_FIN_FLAG | RTE_TCP_RST_FLAG)) {
+			return timeouts->tcp_fin;
 		}
-		return (uint64_t)timeouts->tcp * 1000000ull;
+		return timeouts->tcp;
 	}
 
 	if (packet->transport_header.type == IPPROTO_UDP) {
-		return (uint64_t)timeouts->udp * 1000000ull;
+		return timeouts->udp;
 	}
-	return (uint64_t)timeouts->other * 1000000ull;
+	return timeouts->other;
 }
 
 /*
@@ -1084,174 +1173,217 @@ l3b_packet_may_reschedule(const struct packet *packet) {
 	return true;
 }
 
-/*
- * Compute the scheduling value for a packet.
- *
- * The per-link packets counter drives it in one-packet scheduling mode
- * (link_packets non-NULL) — the masks disable packet-hash bits and enable
- * counter bits instead — and the packet hash does otherwise.
- */
+// Match YANET1's base protocol byte even when IPv6 extensions precede L4.
 static inline uint32_t
-l3b_schedule_value(
-	const struct virtual_service *virtual_service,
-	const struct packet *packet,
-	const uint64_t *link_packets
-) {
-	if (link_packets != NULL &&
-	    (virtual_service->scheduler_flags & L3B_SCHEDULER_COUNTER)) {
-		return (uint32_t)*link_packets &
-		       virtual_service->scheduler_index_mask;
+l3b_flow_hash(const struct packet *packet, const struct l3s_key *key) {
+	uint8_t protocol = key->transport;
+	size_t width = 4;
+	if (key->family == 6) {
+		const struct rte_ipv6_hdr *ip = rte_pktmbuf_mtod_offset(
+			packet->mbuf,
+			const struct rte_ipv6_hdr *,
+			packet->network_header.offset
+		);
+		protocol = ip->proto;
+		width = 16;
 	}
-
-	return packet->hash & virtual_service->scheduler_hash_mask &
-	       virtual_service->scheduler_index_mask;
+	uint32_t hash = crc32_u8(protocol, 0);
+	hash = crc32(key->src_addr, width, hash);
+	hash = crc32(key->dst_addr, width, hash);
+	if (key->ports_present) {
+		const uint8_t *ports = rte_pktmbuf_mtod_offset(
+			packet->mbuf,
+			const uint8_t *,
+			packet->transport_header.offset
+		);
+		hash = crc32(ports, 4, hash);
+	}
+	// The intrinsic consumes the low byte first, including the zero label.
+	return crc32_u32(packet->flow_label, hash);
 }
 
-/*
- * Service processing preserves backend pins after source admission.
- *
- * Echo replies bypass source filtering and sessions. Other packets require
- * source admission before consulting an existing session. New flows and
- * eligible disabled-real reselections use hash or link-counter scheduling;
- * the chosen real performs encapsulation. Returns 0 on success, -1 on failure.
- */
+// A coherent selection spends one WRR position even if delivery fails.
 static inline int
+l3b_schedule(
+	struct virtual_service *virtual_service,
+	const struct packet *packet,
+	const struct l3s_key *key,
+	uint64_t worker,
+	uint32_t *real_index
+) {
+	if (virtual_service->scheduler_flags & L3B_SCHEDULER_COUNTER) {
+		struct l3b_session_table_object *table =
+			ADDR_OF(&virtual_service->session_table);
+		if (!table || worker >= table->worker_count) {
+			return L3B_SELECTOR_FAILURE;
+		}
+		uint64_t *cursors = ADDR_OF(&table->worker_cursors);
+		if (!cursors) {
+			return L3B_SELECTOR_FAILURE;
+		}
+		uint64_t next = cursors[worker] + 1;
+		int result =
+			l3b_real_ring_select(virtual_service, next, real_index);
+		if (result != 0) {
+			return result;
+		}
+		cursors[worker] = next;
+		return 0;
+	}
+
+	uint32_t hash = l3b_flow_hash(packet, key);
+	uint32_t value = hash & virtual_service->scheduler_hash_mask &
+			 virtual_service->scheduler_index_mask;
+	return l3b_real_ring_select(virtual_service, value, real_index);
+}
+
+// Only report a real after resolving its full key and incarnation.
+static inline enum l3b_outcome
 l3b_virtual_service_process(
 	struct dp_worker *dp_worker,
 	struct virtual_service *virtual_service,
 	const struct l3b_virtual_service_prepared *roots,
 	struct packet *packet,
-	const uint64_t *link_packets,
-	struct counter_storage *counters
+	uint32_t *selected,
+	const struct l3s_key *reverse
 ) {
-	l3b_counter_add(counters, virtual_service->counter_incoming, packet);
-
-	// Echo replies require configured reals, regardless of eligibility.
-	//
-	// The balancer bypasses sessions, scheduling, and source filtering.
-	if (l3b_packet_is_icmp_echo(packet)) {
-		if (virtual_service->real_server_count == 0) {
-			return -1;
-		}
-		if (l3b_icmp_echo_reply(packet) < 0) {
-			return -1;
-		}
-		l3b_counter_add(
-			counters, virtual_service->counter_icmp_replied, packet
-		);
-		return 0;
-	}
-
-	if (!l3b_source_filter_matches(virtual_service, roots, packet)) {
-		l3b_counter_add(
-			counters,
-			virtual_service->counter_filter_rejected,
-			packet
-		);
-		return -1;
+	if (!reverse &&
+	    !l3b_source_filter_matches(virtual_service, roots, packet)) {
+		return L3B_FILTER_REJECTED;
 	}
 
 	struct real_server *real_servers =
 		ADDR_OF(&virtual_service->real_servers);
-	uint64_t *real_counter_ids =
-		ADDR_OF(&virtual_service->real_counter_ids);
-
-	// Live pins survive backend-list reordering because they match by
-	// address.
-	//
-	// A disabled pin counts a state rejection; only UDP and TCP setup
-	// traffic may then use the scheduler. Established TCP must not move
-	// between reals.
-	uint32_t real_index;
+	uint32_t real_index = UINT32_MAX;
 	struct l3s_key key;
-	l3s_key_of_packet(packet, &key);
-	if (virtual_service->flags & L3B_FLAG_PURE_L3) {
-		// Pure L3: the client's ports stay out of the session
-		// identity, so every flow of the source shares one pin.
-		key.src_port = 0;
-	}
-	struct l3s_value pinned;
-
-	struct l3b_session_table_object *session_table =
-		ADDR_OF(&virtual_service->session_table);
-	if (l3s_table_lookup(
-		    &session_table->table,
-		    dp_worker->current_time,
-		    &key,
-		    &pinned
-	    ) == 0) {
-		bool disabled = false;
-		int pinned_index = l3b_real_by_destination(
-			virtual_service, &pinned, &disabled
+	if (reverse) {
+		key = *reverse;
+	} else {
+		l3s_key_of_packet(
+			packet,
+			!(virtual_service->flags & L3B_FLAG_PURE_L3),
+			&key
 		);
-		if (pinned_index >= 0) {
-			// Activity refreshes the record under the current
-			// packet's policy, like the first-generation touch.
-			l3s_table_insert(
-				&session_table->table,
-				dp_worker->idx,
-				dp_worker->current_time,
-				l3b_session_ttl(virtual_service, packet),
-				&key,
-				&pinned
-			);
-
-			l3b_counter_add(
-				counters, real_counter_ids[pinned_index], packet
-			);
-			l3b_service_flags_apply(virtual_service, packet);
-			return l3b_real_server_process(
-				virtual_service,
-				&real_servers[pinned_index],
-				packet
-			);
+	}
+	bool stateless = key.transport == IPPROTO_UDP &&
+			 (virtual_service->flags & L3B_FLAG_UDP_OPS);
+	bool initial = (l3b_packet_tcp_flags(packet) &
+			(RTE_TCP_SYN_FLAG | RTE_TCP_ACK_FLAG | RTE_TCP_RST_FLAG)
+		       ) == RTE_TCP_SYN_FLAG;
+	struct l3s_write write __attribute__((cleanup(l3s_release))) = {0};
+	if (!stateless || reverse) {
+		struct l3b_session_table_object *table =
+			ADDR_OF(&virtual_service->session_table);
+		if (!table || !l3s_begin(&table->table, &key, &write)) {
+			return L3B_SESSION_READ;
 		}
-		if (disabled) {
-			l3b_counter_add(
-				counters,
-				virtual_service->counter_real_disabled,
-				packet
-			);
+	}
+	uint64_t now;
+	if (!l3b_now_ms(&now)) {
+		return L3B_DEADLINE;
+	}
+	const struct l3s_value *pinned =
+		stateless && !reverse ? NULL : l3s_discover(&write, now);
+	if (reverse && !pinned) {
+		return L3B_REVERSE_EXPIRED;
+	}
+	bool hit = false;
+	if (!initial && pinned) {
+		int pinned_index =
+			l3b_real_by_destination(virtual_service, pinned);
+		if (pinned_index >= 0 &&
+		    l3b_real_is_ready(virtual_service, pinned_index, now)) {
+			real_index = (uint32_t)pinned_index;
+			hit = true;
+		} else {
 			// An established TCP flow must not move between reals:
 			// drop it instead of breaking the stream. UDP flows and
 			// TCP setups fall through to the scheduler and re-pin.
-			if (!l3b_packet_may_reschedule(packet)) {
-				return -1;
+			if (reverse || !l3b_packet_may_reschedule(packet)) {
+				if (pinned_index >= 0) {
+					*selected = (uint32_t)pinned_index;
+				}
+				return L3B_INVALID_PIN;
 			}
 		}
 	}
 
-	if (l3b_real_ring_select(
-		    &virtual_service->real_ring,
-		    l3b_schedule_value(virtual_service, packet, link_packets),
-		    &real_index
-	    ) < 0) {
-		l3b_counter_add(
-			counters, virtual_service->counter_ring_empty, packet
+	// Retain the inner descriptor for one bounded retry if a hit expires.
+	struct packet inner = *packet;
+	uint64_t ttl = l3b_session_ttl(virtual_service, packet);
+	for (unsigned attempt = 0; attempt < 2; attempt++) {
+		if (real_index == UINT32_MAX) {
+			int result = l3b_schedule(
+				virtual_service,
+				packet,
+				&key,
+				dp_worker->idx,
+				&real_index
+			);
+			if (result) {
+				return result;
+			}
+		}
+		*selected = real_index;
+		if (!l3b_real_is_ready(virtual_service, real_index, now)) {
+			return L3B_REAL_DISABLED;
+		}
+		int result = l3b_real_server_process(
+			virtual_service, &real_servers[real_index], packet
 		);
-		return -1;
+		if (result) {
+			return result;
+		}
+		if (!l3b_now_ms(&now)) {
+			return L3B_DEADLINE;
+		}
+		if (!hit || pinned->expires_at > now) {
+			break;
+		}
+		if (reverse) {
+			return L3B_REVERSE_EXPIRED;
+		}
+		// Encapsulation moved L2 into the prepend area and left inner
+		// IP intact.
+		struct rte_mbuf *mbuf = packet_to_mbuf(packet);
+		uint16_t size = packet->data_len - inner.data_len;
+		uint8_t *start = rte_pktmbuf_mtod(mbuf, uint8_t *);
+		if (!rte_pktmbuf_adj(mbuf, size)) {
+			return L3B_REPREPARATION;
+		}
+		memmove(start + size, start, inner.network_header.offset);
+		memcpy(start + size + inner.network_header.offset - 2,
+		       &inner.network_header.type,
+		       2);
+		*packet = inner;
+		*selected = real_index = UINT32_MAX;
+		hit = false;
+		pinned = NULL;
 	}
-
-	if (!l3b_real_is_ready(virtual_service, real_index)) {
-		l3b_counter_add(
-			counters, virtual_service->counter_real_disabled, packet
-		);
-		return -1;
+	if (!l3b_real_is_ready(virtual_service, real_index, now)) {
+		return L3B_REVALIDATION;
 	}
-
-	l3b_session_value_of_real(&real_servers[real_index], &pinned);
-	l3s_table_insert(
-		&session_table->table,
-		dp_worker->idx,
-		dp_worker->current_time,
-		l3b_session_ttl(virtual_service, packet),
-		&key,
-		&pinned
-	);
-
-	l3b_counter_add(counters, real_counter_ids[real_index], packet);
-	l3b_service_flags_apply(virtual_service, packet);
-	return l3b_real_server_process(
-		virtual_service, &real_servers[real_index], packet
-	);
+	bool copy_only = stateless && reverse && pinned == write.older;
+	if (!stateless || copy_only) {
+		if (copy_only) {
+			// Quoted UDP under OPS keeps the original deadline.
+			ttl = pinned->expires_at - now;
+		}
+		if (ttl > UINT64_MAX - now || now + ttl == 0) {
+			return L3B_DEADLINE;
+		}
+		struct l3s_value next;
+		l3b_session_value_of_real(&real_servers[real_index], &next);
+		if (!l3s_commit(&write, dp_worker->idx, now, ttl, &next)) {
+			if (initial || !pinned || pinned->expires_at <= now) {
+				return L3B_SESSION_INSERT;
+			}
+			if (!hit) {
+				return L3B_SESSION_REBIND;
+			}
+			return pinned == write.older ? L3B_SESSION_COPY
+						     : L3B_SESSION_REFRESH;
+		}
+	}
+	return L3B_FORWARDED;
 }

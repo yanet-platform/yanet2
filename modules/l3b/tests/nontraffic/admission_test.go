@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -23,12 +24,13 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/gateway"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/yncp"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	dscp "github.com/yanet-platform/yanet2/modules/dscp/controlplane"
 	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
-	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
+	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 )
 
 // newL3BDirectorConfig creates a ready fixture with one configured module.
@@ -53,6 +55,24 @@ func Test_Director_L3BNontrafficAdmission(t *testing.T) {
 	for _, tc := range []string{"empty read-only runtime", "canceled before startup", "occupied listener"} {
 		t.Run(tc, func(t *testing.T) {
 			config := newL3BDirectorConfig(t)
+			if tc == "empty read-only runtime" {
+				// The attachment-only fixture has no worker to adopt the empty generation.
+				directory := t.TempDir()
+				t.Setenv(nativetest.KeepEnv, directory)
+				dataplane := nativetest.NewDataplane(t, nativetest.Config{
+					CPMemory:    uint64(128 * datasize.MB),
+					Devices:     []string{"port0"},
+					DeviceTypes: []string{"plain"},
+					Modules:     []string{"l3b"},
+					ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table"},
+				})
+				require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), nil, cpconfig.WithDelivery(dataplane.Deliver)))
+				files, err := filepath.Glob(filepath.Join(directory, "*"))
+				require.NoError(t, err)
+				require.Len(t, files, 1)
+				config.MemoryPath = files[0]
+				config.Modules.L3B.Unwrap().MemoryPath = xcfg.MustNonEmptyString(files[0])
+			}
 			if tc == "occupied listener" {
 				listener, err := net.Listen("tcp", "127.0.0.1:0")
 				require.NoError(t, err)
@@ -127,8 +147,10 @@ func Test_Director_L3BNontrafficAdmission(t *testing.T) {
 			serviceName := l3bpb.L3BService_ServiceDesc.ServiceName
 			var modules []string
 			for _, service := range discovery.GetServices() {
-				if service.GetKind() == ynpb.BackendKind_BACKEND_KIND_IN_PROCESS {
-					modules = append(modules, service.GetBackend().GetName())
+				name := service.GetBackend().GetName()
+				if strings.HasPrefix(name, "modules.l3b.") {
+					require.Equal(t, ynpb.BackendKind_BACKEND_KIND_IN_PROCESS, service.GetKind())
+					modules = append(modules, name)
 				}
 			}
 			require.Equal(t, []string{serviceName}, modules)
@@ -138,13 +160,17 @@ func Test_Director_L3BNontrafficAdmission(t *testing.T) {
 			client := l3bpb.NewL3BServiceClient(connection)
 			services, err := client.ListServices(ctx, &l3bpb.ListServicesRequest{})
 			require.NoError(t, err)
-			require.Empty(t, services.GetServices())
+			require.True(t, services.GetPage().GetComplete())
+			require.Empty(t, services.GetPage().GetMembers())
+			require.Empty(t, services.GetPage().GetNextCursor())
 			configs, err := client.ListModuleConfigs(ctx, &l3bpb.ListModuleConfigsRequest{})
 			require.NoError(t, err)
-			require.Empty(t, configs.GetConfigs())
+			require.True(t, configs.GetPage().GetComplete())
+			require.Empty(t, configs.GetPage().GetMembers())
+			require.Empty(t, configs.GetPage().GetNextCursor())
 			_, err = client.GetService(ctx, &l3bpb.GetServiceRequest{Name: "missing"})
 			require.Equal(t, codes.NotFound, status.Code(err))
-			_, err = client.ListSessions(ctx, &l3bpb.ListSessionsRequest{Service: "missing", Limit: 1})
+			_, err = client.ListSessions(ctx, &l3bpb.ListSessionsRequest{Name: "missing", Limit: 1})
 			require.Equal(t, codes.NotFound, status.Code(err))
 		})
 	}

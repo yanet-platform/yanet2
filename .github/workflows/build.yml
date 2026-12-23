@@ -317,6 +317,7 @@ jobs:
         build/dataplane/yanet-dataplane
         build/controlplane/yanet-controlplane
         build/controlplane/libyanet_pdump_bpf.so.1
+        build/tests/functional/l3b-functional-guest
         build/operators/route/yanet-route-operator
         build/operators/generic/yanet-generic-operator
         build/operators/pipeline/yanet-pipeline-operator

@@ -3,9 +3,13 @@
 package zone
 
 import (
+	"context"
 	"fmt"
 	"iter"
+	"os"
 	"sync/atomic"
+	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/internal/registry"
@@ -17,10 +21,8 @@ import (
 // Generation is a published configuration generation this process
 // pinned: its registries and configurations stay valid until Release.
 type Generation struct {
-	Gen *layout.CpConfigGen
-	// cp is the control-plane zone of the instance the generation was
-	// pinned in.
-	cp                *layout.CpConfig
+	Gen               *layout.CpConfigGen
+	instance          *Instance
 	counterSelections *counterSelectionCache
 }
 
@@ -48,8 +50,68 @@ func (m *Instance) PublishedGeneration() (uint64, error) {
 // instance is refused before the increment touches it; its alignment is
 // not checked (attach: trust).
 func (m *Instance) Pin() (*Generation, error) {
-	shm.LockSpin(&m.Cp.GenLock.Locked)
+	return m.PinContext(context.Background())
+}
+
+// PinContext stops waiting for publication when ctx is cancelled.
+func (m *Instance) PinContext(ctx context.Context) (*Generation, error) {
+	if !m.LockContext(ctx, &m.Cp.GenLock.Locked) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return nil, ErrNotReady
+	}
 	defer shm.UnlockSpin(&m.Cp.GenLock.Locked)
+	return m.pinLocked()
+}
+
+// LockConfig returns nil on cancellation or loss of the storage owner.
+func (m *Instance) LockConfig(ctx context.Context) *shm.PidLock {
+	pid := int32(os.Getpid())
+	if !m.MonitorsDataplane() && ctx.Done() == nil {
+		return shm.LockPid(&m.Cp.ConfigLock, pid)
+	}
+	alive := func() bool { return ctx.Err() == nil && (!m.MonitorsDataplane() || m.DataplaneAlive()) }
+	lock := shm.LockPidWhile(&m.Cp.ConfigLock, pid, alive)
+	if lock != nil && !alive() {
+		lock.Unlock()
+		return nil
+	}
+	return lock
+}
+
+// LockContext stops waiting on cancellation or loss of the monitored dataplane.
+func (m *Instance) LockContext(ctx context.Context, lock *uint32) bool {
+	if !m.MonitorsDataplane() && ctx.Done() == nil {
+		shm.LockSpin(lock)
+		return true
+	}
+	for !atomic.CompareAndSwapUint32(lock, 0, 1) {
+		if ctx.Err() != nil || m.MonitorsDataplane() && !m.DataplaneAlive() {
+			return false
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if ctx.Err() != nil || m.MonitorsDataplane() && !m.DataplaneAlive() {
+		shm.UnlockSpin(lock)
+		return false
+	}
+	return true
+}
+
+// TryPin returns EBUSY rather than waiting on another publisher.
+func (m *Instance) TryPin() (*Generation, error) {
+	if !atomic.CompareAndSwapUint32(&m.Cp.GenLock.Locked, 0, 1) {
+		return nil, syscall.EBUSY
+	}
+	defer shm.UnlockSpin(&m.Cp.GenLock.Locked)
+	if m.MonitorsDataplane() && !m.DataplaneAlive() {
+		return nil, ErrNotReady
+	}
+	return m.pinLocked()
+}
+
+func (m *Instance) pinLocked() (*Generation, error) {
 	gen := m.Cp.CpConfigGen.Load()
 	if gen == nil {
 		return &Generation{}, nil
@@ -58,7 +120,7 @@ func (m *Instance) Pin() (*Generation, error) {
 		return nil, fmt.Errorf("instance %d: published generation lies outside the instance", m.Index)
 	}
 	atomic.AddUint64(&gen.Refcnt, 1)
-	return &Generation{Gen: gen, cp: m.Cp, counterSelections: &m.counterSelections}, nil
+	return &Generation{Gen: gen, instance: m, counterSelections: &m.counterSelections}, nil
 }
 
 // Release drops the reference Pin took, as cp_config_gen_release does; a
@@ -70,12 +132,23 @@ func (m *Instance) Pin() (*Generation, error) {
 // takes the agent lock, which the caller must not hold. A generation no
 // pin produced is left alone.
 func (m *Generation) Release() {
+	m.ReleaseContext(context.Background())
+}
+
+// ReleaseContext always drops the pin. Cancellation can defer the
+// agent sweep until the next attachment or publication.
+func (m *Generation) ReleaseContext(ctx context.Context) {
 	gen := m.Gen
 	m.Gen = nil
-	if gen == nil || m.cp == nil {
+	if gen == nil || m.instance == nil {
 		return
 	}
-	teardown.ReleaseGeneration(m.cp, gen)
+	cp := m.instance.Cp
+	if !teardown.ReleaseGeneration(cp, gen) || !m.instance.LockContext(ctx, &cp.AgentLock.Locked) {
+		return
+	}
+	defer shm.UnlockSpin(&cp.AgentLock.Locked)
+	teardown.SweepAgentsLocked(cp)
 }
 
 // LookupModule returns the module configuration of a type and name the

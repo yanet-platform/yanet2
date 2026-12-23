@@ -3,9 +3,10 @@
 package cpconfig
 
 import (
+	"cmp"
+	"context"
 	"errors"
 	"fmt"
-	"os"
 	"runtime"
 	"sync/atomic"
 	"syscall"
@@ -149,9 +150,8 @@ func (m *PrepareError) Error() string {
 
 func (m *PrepareError) Unwrap() []error { return []error{m.Errno, ErrPrecondition} }
 
-// Deliver proposes a built generation to a dataplane that runs worker
-// rounds on request: under its round lock it prepares the generation and,
-// once accepted, hands each worker its context.
+// Deliver prepares a proposal under the harness round lock. A second call
+// switches workers after publication or releases the aborted contexts.
 //
 // It answers through the generation's verdict and returns an error for a
 // refusal or a failed delivery.
@@ -161,8 +161,65 @@ type Deliver func(dp *layout.DpConfig, gen *layout.CpConfigGen) error
 type UpdateOption func(*updateOptions)
 
 type updateOptions struct {
+	Context         context.Context
 	Deliver         Deliver
 	GenerationCheck GenerationCheck
+	InstallChecks   []func() error
+	Reservations    []installReservation
+	Writer          *agent.Agent
+	Installs        []func()
+	Published       []func()
+}
+
+type installReservation struct {
+	Acquire func() error
+	Release func()
+}
+
+// WithInstallReservation reserves mutable inputs after all read-only checks.
+// The callbacks run under the generation lock and must not wait. Release runs
+// in reverse order after publication or failure, including a partial acquire.
+func WithInstallReservation(acquire func() error, release func()) UpdateOption {
+	return func(options *updateOptions) {
+		options.Reservations = append(options.Reservations, installReservation{acquire, release})
+	}
+}
+
+// WithInstallCheck revalidates time-sensitive preconditions under the generation
+// lock, before any install callback. Checks must not block or mutate shared state.
+func WithInstallCheck(check func() error) UpdateOption {
+	return func(options *updateOptions) {
+		options.InstallChecks = append(options.InstallChecks, check)
+	}
+}
+
+// WithInstall commits prepared shared-memory links under the generation lock.
+//
+// All fallible work must precede this callback. It must not block or allocate.
+func WithInstall(commit func()) UpdateOption {
+	return func(options *updateOptions) {
+		options.Installs = append(options.Installs, commit)
+	}
+}
+
+// WithPublished materializes links described by the committed generation
+// before readers can pin it. Callbacks must not block, allocate or fail.
+func WithPublished(commit func()) UpdateOption {
+	return func(options *updateOptions) {
+		options.Published = append(options.Published, commit)
+	}
+}
+
+// WithLockContext cancels lock waits before proposal. Once submitted, a
+// candidate must remain allocated until the assigner returns its verdict.
+func WithLockContext(ctx context.Context) UpdateOption {
+	return func(m *updateOptions) { m.Context = ctx }
+}
+
+// WithCurrentWriter fences updates and deletes against concurrent attachment.
+// The caller keeps the writer alive through publication and cleanup.
+func WithCurrentWriter(writer *agent.Agent) UpdateOption {
+	return func(m *updateOptions) { m.Writer = writer }
 }
 
 // WithDelivery proposes generations to a dataplane that runs worker
@@ -177,6 +234,15 @@ func WithDelivery(deliver Deliver) UpdateOption {
 	return func(m *updateOptions) {
 		m.Deliver = deliver
 	}
+}
+
+// HasDelivery reports whether an update can drive external worker rounds.
+func HasDelivery(options []UpdateOption) bool {
+	var opts updateOptions
+	for _, option := range options {
+		option(&opts)
+	}
+	return opts.Deliver != nil
 }
 
 // GenerationCheck refuses a generation an update or a delete built
@@ -197,10 +263,21 @@ type GenerationCheck func(published, built *layout.CpConfigGen) error
 // whole stands once built: a module with the object it names. A refusal
 // publishes nothing, so the configuration the caller built is the
 // caller's to free, as after any failed update. A delete runs the check
-// too, on a generation that lacks what it deletes.
+// too, on a generation that lacks what it deletes. Multiple checks run in
+// option order until the first refusal.
 func WithGenerationCheck(check GenerationCheck) UpdateOption {
 	return func(m *updateOptions) {
-		m.GenerationCheck = check
+		previous := m.GenerationCheck
+		if previous == nil || check == nil {
+			m.GenerationCheck = check
+			return
+		}
+		m.GenerationCheck = func(published, built *layout.CpConfigGen) error {
+			if err := previous(published, built); err != nil {
+				return err
+			}
+			return check(published, built)
+		}
 	}
 }
 
@@ -323,9 +400,9 @@ type change struct {
 	// place of a generation published without it.
 	//
 	// Only a delete of configurations no execution context reaches can
-	// give one: the workers' contexts then stay as they are. It runs
-	// while no reader pins the generation and no generation check is
-	// asked, as a check reads the generation a delete would build.
+	// give one: the workers' contexts then stay as they are. A reader
+	// pin, writer fence, generation or install check, reservation or
+	// publication callback requires a full publication instead.
 	Cut func(old *layout.CpConfigGen) error
 }
 
@@ -337,11 +414,11 @@ type change struct {
 // puts the change into the copy, builds the workers' contexts and checks
 // the result, then installs it. A failed step frees the generation it
 // built and publishes nothing. Like every hold of the configuration lock
-// in C, it sweeps the superseded agents before leaving, failed builds
-// included. A change that can be cut and finds no reader leaves the
-// published generation instead, and nothing is built.
+// in C, it sweeps superseded agents before leaving, failed builds
+// included, unless the monitored dataplane is lost. An eligible
+// in-place delete skips the build and installation.
 func publish(instance *zone.Instance, options []UpdateOption, update change) error {
-	var opts updateOptions
+	opts := updateOptions{Context: context.Background()}
 	for _, option := range options {
 		option(&opts)
 	}
@@ -350,14 +427,22 @@ func publish(instance *zone.Instance, options []UpdateOption, update change) err
 		return fmt.Errorf("instance %d runs worker rounds on request: %w", instance.Index, ErrNeedsDelivery)
 	}
 
-	lock := shm.LockPid(&cp.ConfigLock, int32(os.Getpid()))
+	lock := instance.LockConfig(opts.Context)
+	if lock == nil {
+		return cmp.Or(opts.Context.Err(), zone.ErrNotReady)
+	}
 	defer lock.Unlock()
-	defer sweepAgents(cp)
+	defer func() {
+		if instance.LockContext(opts.Context, &cp.AgentLock.Locked) {
+			teardown.SweepAgentsLocked(cp)
+			shm.UnlockSpin(&cp.AgentLock.Locked)
+		}
+	}()
 
 	var owners []*layout.Agent
 	if update.Entity != nil {
 		var err error
-		if owners, err = holdEntities(cp, update.Kind, update.Count, update.Entity); err != nil {
+		if owners, err = holdEntities(opts.Context, instance, update.Kind, update.Count, update.Entity); err != nil {
 			return err
 		}
 	}
@@ -369,9 +454,10 @@ func publish(instance *zone.Instance, options []UpdateOption, update change) err
 			return err
 		}
 	}
-	if update.Cut != nil && opts.GenerationCheck == nil &&
+	if update.Cut != nil && opts.GenerationCheck == nil && opts.Writer == nil &&
+		len(opts.InstallChecks) == 0 && len(opts.Reservations) == 0 && len(opts.Installs) == 0 && len(opts.Published) == 0 &&
 		(update.Cuttable == nil || update.Cuttable(old)) {
-		cut, err := unpinned(cp, old, update.Cut)
+		cut, err := unpinned(opts.Context, instance, old, update.Cut)
 		if cut || err != nil {
 			return err
 		}
@@ -392,7 +478,11 @@ func publish(instance *zone.Instance, options []UpdateOption, update change) err
 	// C: a displaced owner whose hold was its last reference drains here,
 	// and the sweep after the install reclaims it at once.
 	releaseOwners(owners)
-	return install(cp, dp, m.gen, old, opts.Deliver)
+	if err := install(instance, m.gen, old, opts); err != nil {
+		teardown.FreeGeneration(cp, m.gen)
+		return err
+	}
+	return nil
 }
 
 // unpinned runs a cut on the published generation when no reader pins
@@ -407,8 +497,11 @@ func publish(instance *zone.Instance, options []UpdateOption, update change) err
 // a pipeline frees the one its registry's reference was the last, through
 // the allocator that storage lives on, so the lock is held for the
 // removal and its frees alone. The caller holds the configuration lock.
-func unpinned(cp *layout.CpConfig, gen *layout.CpConfigGen, cut func(*layout.CpConfigGen) error) (bool, error) {
-	shm.LockSpin(&cp.GenLock.Locked)
+func unpinned(ctx context.Context, instance *zone.Instance, gen *layout.CpConfigGen, cut func(*layout.CpConfigGen) error) (bool, error) {
+	cp := instance.Cp
+	if !instance.LockContext(ctx, &cp.GenLock.Locked) {
+		return false, cmp.Or(ctx.Err(), zone.ErrNotReady)
+	}
 	defer shm.UnlockSpin(&cp.GenLock.Locked)
 	if atomic.LoadUint64(&gen.Refcnt) != 1 {
 		return false, nil
@@ -436,14 +529,6 @@ func (m *build) generation(put func(m *build) error) error {
 	m.gen.ConfigGenEctxs.Set(roots)
 	m.gen.ConfigGenEctxCount = m.dp.WorkerCount
 	return nil
-}
-
-// sweepAgents reclaims the superseded agents no generation counts any
-// longer.
-func sweepAgents(cp *layout.CpConfig) {
-	shm.LockSpin(&cp.AgentLock.Locked)
-	defer shm.UnlockSpin(&cp.AgentLock.Locked)
-	teardown.SweepAgentsLocked(cp)
 }
 
 // putModules upserts module configurations into the generation and
@@ -492,10 +577,13 @@ func (m entityRef) String() string {
 // The configurations are read under the agent lock: a sweep frees a
 // superseded agent's memory, the configurations in it included, under
 // that lock alone.
-func holdEntities(cp *layout.CpConfig, kind string, count int, entityOf func(idx int) entityRef) ([]*layout.Agent, error) {
+func holdEntities(ctx context.Context, instance *zone.Instance, kind string, count int, entityOf func(idx int) entityRef) ([]*layout.Agent, error) {
 	type identity struct{ Type, Name string }
 	seen := make(map[identity]struct{}, count)
-	shm.LockSpin(&cp.AgentLock.Locked)
+	cp := instance.Cp
+	if !instance.LockContext(ctx, &cp.AgentLock.Locked) {
+		return nil, cmp.Or(ctx.Err(), zone.ErrNotReady)
+	}
 	defer shm.UnlockSpin(&cp.AgentLock.Locked)
 	entities := make([]entityRef, count)
 	for idx := range entities {
@@ -503,7 +591,7 @@ func holdEntities(cp *layout.CpConfig, kind string, count int, entityOf func(idx
 	}
 	owners := make([]*layout.Agent, 0, count)
 	for _, entity := range entities {
-		if entity.Owner != nil && !agent.IsCurrent(cp, entity.Owner) {
+		if entity.Owner != nil && !agent.IsCurrentEntityOwner(cp, entity.Owner) {
 			releaseOwners(owners)
 			return nil, fmt.Errorf("%s %s: %w", kind, entity, ErrSupersededOwner)
 		}
@@ -533,63 +621,140 @@ func releaseOwners(owners []*layout.Agent) {
 	}
 }
 
-// install retires the prior generation after the dataplane has published
-// the submission and released the superseded contexts.
-//
-// Refusal unwinds the candidate before its shared memory can be freed.
-// The synchronous harness may report a transport error after successful
-// delivery, so its recorded verdict takes precedence.
-func install(cp *layout.CpConfig, dp *layout.DpConfig, gen, old *layout.CpConfigGen, deliver Deliver) error {
-	if err := propose(cp, dp, gen, deliver); err != nil {
-		teardown.FreeGeneration(cp, gen)
+// install proposes a built generation to the dataplane, publishes it once
+// accepted and revalidated, then retires the previous generation.
+func install(instance *zone.Instance, gen, old *layout.CpConfigGen, opts updateOptions) (err error) {
+	cp := instance.Cp
+	if err := opts.Context.Err(); err != nil {
+		return err
+	}
+	gen.Verdict = layout.CpConfigGenVerdict{Worker: -1}
+	defer func() {
+		if err != nil && atomic.LoadUint32(&gen.Verdict.State) == layout.CpConfigGenVerdictAccepted {
+			if abortErr := submit(instance, gen, opts.Deliver, layout.CpConfigGenVerdictAbort); abortErr != nil {
+				err = errors.Join(err, abortErr)
+			}
+		}
+	}()
+	if err := submit(instance, gen, opts.Deliver, layout.CpConfigGenVerdictPrepare); err != nil {
 		return err
 	}
 
-	retire(cp, old)
+	// Attach takes the agent lock before the generation lock in this order.
+	if opts.Writer != nil {
+		if !instance.LockContext(opts.Context, &cp.AgentLock.Locked) {
+			return cmp.Or(opts.Context.Err(), zone.ErrNotReady)
+		}
+		if !agent.IsCurrent(cp, opts.Writer) {
+			shm.UnlockSpin(&cp.AgentLock.Locked)
+			return ErrSupersededOwner
+		}
+	}
+	if instance.LockContext(opts.Context, &cp.GenLock.Locked) {
+		err = commitGeneration(instance, gen, opts)
+		shm.UnlockSpin(&cp.GenLock.Locked)
+	} else {
+		err = cmp.Or(opts.Context.Err(), zone.ErrNotReady)
+	}
+	if opts.Writer != nil {
+		shm.UnlockSpin(&cp.AgentLock.Locked)
+	}
+	if err != nil {
+		return err
+	}
+	// Only the instance acknowledgement covers the previous contexts' release.
+	if submit(instance, gen, opts.Deliver, layout.CpConfigGenVerdictAccepted) == nil {
+		retire(cp, old)
+	}
 	return nil
 }
 
-// propose hands a built generation to the dataplane and returns its
-// verdict, as dp_config_propose_gen does.
-//
-// The verdict goes back to pending before the proposal, which a dataplane
-// with workers of its own takes from the proposal slot and answers on its
-// assigner thread. The wait for it yields first, then sleeps a
-// millisecond between checks, with no timeout. A harness is delivered the
-// generation instead, which prepares it and hands it to the workers.
-func propose(cp *layout.CpConfig, dp *layout.DpConfig, gen *layout.CpConfigGen, deliver Deliver) error {
-	gen.Verdict = layout.CpConfigGenVerdict{Worker: -1}
-	atomic.StoreUint32(&gen.Verdict.State, layout.CpConfigGenVerdictPending)
+// submit waits until the assigner has stopped using the proposal or has exited.
+// A switch is irreversible and completes only after all workers acknowledge it.
+func submit(instance *zone.Instance, gen *layout.CpConfigGen, deliver Deliver, phase uint32) error {
+	cp, dp := instance.Cp, instance.Dp
+	atomic.StoreUint32(&gen.Verdict.State, phase)
+	if !dp.ExternalWorkerRounds || phase != layout.CpConfigGenVerdictAccepted {
+		cp.Proposal.Store(gen)
+	}
 	if dp.ExternalWorkerRounds {
 		err := deliver(dp, gen)
-		switch atomic.LoadUint32(&gen.Verdict.State) {
-		case layout.CpConfigGenVerdictAccepted:
-			// The harness runs the generation, and its delivery records
-			// any failure of the exchange that follows.
-			return nil
-		case layout.CpConfigGenVerdictRefused:
-			return newPrepareError(gen)
-		}
-		if err == nil {
-			err = fmt.Errorf("the delivery left generation %d unanswered", gen.Gen)
-		}
-		return err
-	}
-
-	cp.Proposal.Store(gen)
-	for attempt := 0; ; attempt++ {
-		if atomic.LoadUint64(&dp.CompletedGen) == gen.Gen {
-			return nil
-		}
+		cp.Proposal.Store(nil)
 		if atomic.LoadUint32(&gen.Verdict.State) == layout.CpConfigGenVerdictRefused {
 			return newPrepareError(gen)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	for attempt := 0; ; attempt++ {
+		state := atomic.LoadUint32(&gen.Verdict.State)
+		if state == layout.CpConfigGenVerdictRefused {
+			return newPrepareError(gen)
+		}
+		switch phase {
+		case layout.CpConfigGenVerdictPrepare:
+			if state == layout.CpConfigGenVerdictAccepted {
+				return nil
+			}
+		case layout.CpConfigGenVerdictAbort:
+			if state == layout.CpConfigGenVerdictNone {
+				return nil
+			}
+		default:
+			if atomic.LoadUint64(&dp.CompletedGen) == gen.Gen {
+				return nil
+			}
+		}
+		if dp.ExternalWorkerRounds {
+			return fmt.Errorf("the delivery left generation %d unanswered", gen.Gen)
 		}
 		if attempt < 1024 {
 			runtime.Gosched()
 			continue
 		}
+		if instance.DataplaneExited() {
+			cp.Proposal.Store(nil)
+			return zone.ErrNotReady
+		}
 		time.Sleep(time.Millisecond)
 	}
+}
+
+func commitGeneration(instance *zone.Instance, gen *layout.CpConfigGen, opts updateOptions) error {
+	for _, check := range opts.InstallChecks {
+		if err := check(); err != nil {
+			return err
+		}
+	}
+	if len(opts.Reservations) != 0 {
+		var attempted int
+		defer func() {
+			for attempted > 0 {
+				attempted--
+				opts.Reservations[attempted].Release()
+			}
+		}()
+		for _, reservation := range opts.Reservations {
+			attempted++
+			if err := reservation.Acquire(); err != nil {
+				return err
+			}
+		}
+	}
+	// After acceptance the assigner no longer reads the candidate. A failed
+	// ownership query can now abort the install, unlike a pending proposal.
+	if instance.MonitorsDataplane() && !instance.DataplaneAlive() {
+		return zone.ErrNotReady
+	}
+	for _, commit := range opts.Installs {
+		commit()
+	}
+	instance.Cp.CpConfigGen.Store(gen)
+	for _, commit := range opts.Published {
+		commit()
+	}
+	return nil
 }
 
 // retire drops the publication's reference to a replaced generation and

@@ -5,7 +5,7 @@
 struct agent;
 struct cp_config;
 
-// Report whether agent is still the registry head of its name.
+// Only a registry head that was never superseded can publish.
 //
 // The caller must hold the agent lock, so the registry structure cannot
 // change under the scan, and the configuration lock besides it, because

@@ -143,7 +143,7 @@ both planes together: the shared field layout does not distinguish units.
 
 | ID | Field | Selected semantics |
 | --- | --- | --- |
-| F01 | Names and references | Exact case-sensitive `[A-Za-z0-9_.-]{1,255}`, 1..255 ASCII bytes; required, empty rejects; no omission, control byte, normalization, trimming or first-character restriction; no automatic aliases. ASCII FQDN spelling including a trailing dot is a string identifier, without DNS lookup or label validation. `svc.example`, `SVC.example` and `svc.example.` are distinct names. |
+| F01 | Names and references | Exact case-sensitive `[A-Za-z0-9_.-]` names and references: 1..79 ASCII bytes for ModuleConfig, 1..255 for Service and VS; required, empty rejects; no omission, control byte, normalization, trimming or first-character restriction; no automatic aliases. ASCII FQDN spelling including a trailing dot is a string identifier, without DNS lookup or label validation. `svc.example`, `SVC.example` and `svc.example.` are distinct names. |
 | F02 | VS VIP, protocol, destination port | Exact decoded address with independently optional protocol and destination port. Absent/null protocol selects TCP+UDP, not arbitrary IP; explicit protocol is TCP or UDP only, and explicit unspecified or unknown values reject. Absent port selects all ports for the selected protocol set; explicit zero is port zero, range 0..65535. One mixed VS shares its incarnation, real set and resources, but actual TCP/UDP distinguishes sessions. Immutable inside a live VS incarnation; an identity change is `FailedPrecondition`, a conflicting candidate is `InvalidArgument` under section 10's global selector-intersection rule. Mapped IPv6 endpoints in a concrete VIP field reject. |
 | F03 | Real destination, family, port | Key is decoded family, address bytes and optional real port inside the VS incarnation; the optional real port domain is 0..65535; absent, zero and other ports stay distinct; no inheritance or implied rewrite; exact duplicate keys reject. Every stored real obeys section 11 DestSet, independently of administrative state, weight or health. |
 | F04 | Real collection and continuity | Explicit nonempty members or explicit empty. Surviving keys keep accepted weights, administrative state, incarnations and pins; removed and readded keys are new and administratively disabled. Authored order is accepted state: a pure reorder advances the token and republishes while preserving surviving state. An explicit empty real collection leaves the VS still classified: traffic directed to it drops at selection rather than falling through to another rule or VS. |
@@ -1975,7 +1975,7 @@ qualification.
 
 | ID and fields | Presence, empty, zero, defaults and range | Protobuf and C consequences |
 | --- | --- | --- |
-| F01 names and references | R string `[A-Za-z0-9_.-]{1,255}`; 1..255 ASCII bytes; empty rejects; exact case, no trim or alias. FQDN spelling is a string identifier without DNS resolution, label validation, case folding or trailing-dot removal. | Validate length before C; preserve the complete name without truncation. NUL-terminated storage needs at least256bytes. The old80-byte storage cannot cover the new domain; CP/DP storage and compatibility changes are implementation/migration work. |
+| F01 names and references | R string of `[A-Za-z0-9_.-]`; 1..79 ASCII bytes for ModuleConfig names and references, 1..255 for Service and VS names and references; empty rejects; exact case, no trim or alias. FQDN spelling is a string identifier without DNS resolution, label validation, case folding or trailing-dot removal. | Validate length before C; preserve the complete name without truncation. NUL-terminated storage needs 80 bytes for ModuleConfig (including the `module_name` counter tag) and 256 bytes for Service and VS names. |
 | F02 VS VIP, protocol, port | VIP R bare host, 4 or 16 decoded bytes; mapped IPv6 rejects. Protocol OPT: absence/null selects TCP+UDP only; explicit TCP or UDP only, explicit unspecified and unknown reject. Port independently OPT uint32 domain 0..65535; absent wildcard, 0 is port zero. | Raw bytes plus family and separate protocol/port presence; no C zero sentinel or unspecified-as-absence mapping. Binary decoding must preserve protocol presence. Identity immutable; global protocol/port-set conflict `InvalidArgument`; current-token identity change `FailedPrecondition`. |
 | F03 real destination and port | Destination R native IPv4 or IPv6 bare host satisfying section 11 DestSet for every stored real, regardless of eligibility. Port OPT 0..65535; no inheritance or rewrite. Duplicate decoded keys reject. | Full family, bytes, presence and value key, not position; no unmap or fallback. |
 | F04 real collection | COL; order retained; no null elements. Empty keeps the VS classified and drops at selection. Aggregate bindings at most 2097151 across all owners and unlinked VSes, plus physical and export bounds. | Explicit choice, checked count and lengths. Surviving incarnations and state preserved; a readded key is a new disabled real. |
@@ -2102,8 +2102,9 @@ counter tags, wire layouts or implementation-specific hash values.
 These vectors are **NOT RUN**; they supplement, not replace, the independent
 cases below and the packet companion's embedded cases.
 
-- F01 in binary protobuf,ProtoJSON and CLI YAML:1,79,80 and255 ASCII-byte names
-  round-trip without truncation; empty and256-byte names reject. Include long
+- F01 in binary protobuf, ProtoJSON and CLI YAML: 1 and 79 ASCII-byte names
+  and references round-trip for every kind. At 80 and 255 bytes, Service and VS
+  round-trip and ModuleConfig rejects. Empty and 256-byte names reject. Include long
   FQDN spelling and exact references. `svc.example`,`SVC.example` and
   `svc.example.` remain distinct without DNS resolution or normalization at any
   language boundary.

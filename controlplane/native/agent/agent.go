@@ -4,7 +4,7 @@
 // without cgo, sharing one registry with the C control plane.
 //
 // An attach allocates as the C one does, in the same order, so the storage
-// ends byte-identical; it registers the agent, superseding one of the same
+// differs only by the native attachment identity; it registers the agent, superseding one of the same
 // name, and frees superseded agents no configuration holds. The agent lock
 // is always taken outside the allocator's, as in C. An attach checks the
 // name, the instance's readiness and that the generation it pins lies in
@@ -14,9 +14,12 @@ package agent
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"strings"
 	"sync/atomic"
+	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/internal/registry"
@@ -31,13 +34,16 @@ import (
 // zero (AGENT_NAME_LEN).
 const NameSize = len(layout.Agent{}.Name)
 
+const attachWait = 250 * time.Millisecond
+
 // ErrNoMemory reports that the control-plane zone has no room left.
 var ErrNoMemory = fmt.Errorf("control-plane zone: %w", shmalloc.ErrNoMemory)
 
 // Agent is an agent this process attached.
 type Agent struct {
-	Instance *zone.Instance
-	Agent    *layout.Agent
+	Instance     *zone.Instance
+	Agent        *layout.Agent
+	attachmentID uint64
 }
 
 // FreeSize returns the bytes currently available in the agent's arenas.
@@ -62,6 +68,20 @@ func Attach(instance *zone.Instance, name string, memoryLimit uint64) (*Agent, e
 		return nil, fmt.Errorf("%w: instance %d", zone.ErrNotReady, instance.Index)
 	}
 	cp := instance.Cp
+	// Refuse a stalled zone before allocating or scheduling a registry sweep.
+	// A local publication may itself be testing a concurrent attachment.
+	pid := int32(os.Getpid())
+	deadline := time.Now().Add(attachWait)
+	for {
+		writer := atomic.LoadInt32(&cp.ConfigLock)
+		if (writer == 0 || writer == pid) && atomic.LoadUint32(&cp.AgentLock.Locked) == 0 && atomic.LoadUint32(&cp.GenLock.Locked) == 0 {
+			break
+		}
+		if !time.Now().Before(deadline) {
+			return nil, fmt.Errorf("instance %d: control-plane locks unavailable: %w", instance.Index, syscall.EBUSY)
+		}
+		time.Sleep(time.Millisecond)
+	}
 	defer sweep(cp)
 
 	agent := (*layout.Agent)(zeroed(&cp.MemoryContext, unsafe.Sizeof(layout.Agent{})))
@@ -72,7 +92,7 @@ func Attach(instance *zone.Instance, name string, memoryLimit uint64) (*Agent, e
 	agent.MemoryLimit = memoryLimit
 	agent.DpConfig.Set(instance.Dp)
 	agent.CpConfig.Set(cp)
-	agent.Pid = int32(os.Getpid())
+	agent.Pid = pid
 	shmalloc.Init(&agent.BlockAllocator)
 	shmalloc.ContextInit(&agent.MemoryContext, name, &agent.BlockAllocator)
 
@@ -82,7 +102,8 @@ func Attach(instance *zone.Instance, name string, memoryLimit uint64) (*Agent, e
 	}
 
 	// The pin is dropped after the agent lock, as C drops it.
-	generation, err := stampAndRegister(instance, agent)
+	owner := &Agent{Instance: instance, Agent: agent}
+	generation, err := retryBusy(func() (*zone.Generation, error) { return tryRegister(owner) })
 	if generation != nil {
 		generation.Release()
 	}
@@ -90,21 +111,32 @@ func Attach(instance *zone.Instance, name string, memoryLimit uint64) (*Agent, e
 		teardown.FreeAgent(agent)
 		return nil, err
 	}
-	return &Agent{Instance: instance, Agent: agent}, nil
+	return owner, nil
 }
 
-// stampAndRegister stamps the agent with the published generation and
-// registers it under the agent lock, returning the generation still pinned.
-//
-// The caller releases the pin once the lock is dropped. The stamp is read
-// under the lock of the splice, so a stalled attach cannot register an
-// older stamp above a later one.
-func stampAndRegister(instance *zone.Instance, agent *layout.Agent) (*zone.Generation, error) {
-	cp := instance.Cp
-	shm.LockSpin(&cp.AgentLock.Locked)
-	defer shm.UnlockSpin(&cp.AgentLock.Locked)
+func retryBusy(attempt func() (*zone.Generation, error)) (*zone.Generation, error) {
+	deadline := time.Now().Add(attachWait)
+	for {
+		pinned, err := attempt()
+		if err != syscall.EBUSY || !time.Now().Before(deadline) {
+			return pinned, err
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
 
-	generation, err := instance.Pin()
+func tryRegister(m *Agent) (*zone.Generation, error) {
+	instance, agent := m.Instance, m.Agent
+	cp := instance.Cp
+	if !atomic.CompareAndSwapUint32(&cp.AgentLock.Locked, 0, 1) {
+		return nil, syscall.EBUSY
+	}
+	defer shm.UnlockSpin(&cp.AgentLock.Locked)
+	if writer := atomic.LoadInt32(&cp.ConfigLock); writer != 0 && writer != agent.Pid {
+		return nil, syscall.EBUSY
+	}
+
+	generation, err := instance.TryPin()
 	if err != nil {
 		return nil, err
 	}
@@ -113,7 +145,16 @@ func stampAndRegister(instance *zone.Instance, agent *layout.Agent) (*zone.Gener
 	if generation.Gen != nil {
 		agent.Gen = generation.Gen.Gen
 	}
-	return generation, register(cp, agent)
+	if cp.LastAttachmentId == math.MaxUint64 {
+		return generation, errors.New("agent attachment IDs exhausted")
+	}
+	if err := register(cp, agent); err != nil {
+		return generation, err
+	}
+	cp.LastAttachmentId++
+	agent.AttachmentId = cp.LastAttachmentId
+	m.attachmentID = agent.AttachmentId
+	return generation, nil
 }
 
 // reserveArenas takes the memory limit from the zone, in blocks of the
@@ -169,6 +210,7 @@ func register(cp *layout.CpConfig, agent *layout.Agent) error {
 	for idx := range slots {
 		existing := slots[idx].Get()
 		if shm.String(existing.Name[:]) == name {
+			atomic.StoreUint32(&existing.Superseded, 1)
 			slots[idx].Set(agent)
 			agent.Prev.Set(existing)
 			return nil
@@ -197,24 +239,33 @@ func register(cp *layout.CpConfig, agent *layout.Agent) error {
 // sweep frees the superseded agents whose configurations no generation
 // holds any more, under the agent lock.
 func sweep(cp *layout.CpConfig) {
-	shm.LockSpin(&cp.AgentLock.Locked)
+	deadline := time.Now().Add(attachWait)
+	for !atomic.CompareAndSwapUint32(&cp.AgentLock.Locked, 0, 1) {
+		if !time.Now().Before(deadline) {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
 	defer shm.UnlockSpin(&cp.AgentLock.Locked)
 	teardown.SweepAgentsLocked(cp)
 }
 
-// IsCurrent reports whether the agent heads the registry slot of its
-// name, as agent_is_current does.
-//
-// One a later attach of the same name superseded is not current. The
-// caller holds the agent lock.
-func IsCurrent(cp *layout.CpConfig, agent *layout.Agent) bool {
+// IsCurrent checks the attachment identity under the agent lock. A swept
+// agent's address may already belong to another writer of the same name.
+func IsCurrent(cp *layout.CpConfig, m *Agent) bool {
+	return m.attachmentID != 0 && IsCurrentEntityOwner(cp, m.Agent) && m.attachmentID == m.Agent.AttachmentId
+}
+
+// IsCurrentEntityOwner requires the agent lock and a live entity that keeps
+// its owner allocated. Detached writer handles must use IsCurrent instead.
+func IsCurrentEntityOwner(cp *layout.CpConfig, agent *layout.Agent) bool {
 	agents := cp.AgentRegistry.Get()
 	if agents == nil {
 		return false
 	}
 	for head := range registry.Pointees(agents.Agents(int(agents.Count))) {
-		if shm.Equal(head.Name[:], shm.String(agent.Name[:])) {
-			return head == agent
+		if head == agent {
+			return atomic.LoadUint32(&head.Superseded) == 0
 		}
 	}
 	return false

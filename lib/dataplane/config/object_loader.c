@@ -57,6 +57,7 @@ dp_load_object(struct dp_config *dp_config, void *bin_hndl, const char *name) {
 	dp_object->commit_handler = object->commit_handler;
 	dp_object->release_handler = object->release_handler;
 	dp_object->release_ectx_handler = object->release_ectx_handler;
+	dp_object->request_handler = object->request_handler;
 	dp_object->prepared_size = object->prepared_size;
 
 	SET_OFFSET_OF(&dp_config->dp_objects, dp_objects);

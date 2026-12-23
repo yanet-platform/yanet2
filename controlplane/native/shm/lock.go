@@ -69,12 +69,20 @@ type PidLock struct {
 // pid, is what proves a goroutine holds the lock. A zero pid would leave
 // the lock looking free, so it panics.
 func LockPid(word *int32, pid int32) *PidLock {
+	return LockPidWhile(word, pid, nil)
+}
+
+// LockPidWhile returns nil if the caller can no longer wait for the holder.
+func LockPidWhile(word *int32, pid int32, alive func() bool) *PidLock {
 	if pid == 0 {
 		panic("shm: a process-id lock cannot be taken for pid 0")
 	}
 	for attempt := 0; ; attempt++ {
 		if atomic.LoadInt32(word) == 0 && atomic.CompareAndSwapInt32(word, 0, pid) {
 			return &PidLock{word: word, pid: pid}
+		}
+		if alive != nil && !alive() {
+			return nil
 		}
 		backoff(attempt)
 	}

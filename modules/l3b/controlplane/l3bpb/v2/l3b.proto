@@ -3,6 +3,8 @@ syntax = "proto3";
 package modules.l3b.controlplane.l3bpb.v2;
 
 
+import "modules/acl/controlplane/aclpb/v1/acl.proto";
+
 option go_package = "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2;l3bpb";
 
 // L3bService is the second generation of the l3b control protocol.
@@ -18,6 +20,9 @@ service L3bService {
 
   // UpdateVirtualService replaces the writable block of a virtual service.
   rpc UpdateVirtualService(UpdateVirtualServiceRequest) returns (UpdateVirtualServiceResponse);
+
+  // RetireVirtualService excludes the child from subsequent confirmations.
+  rpc RetireVirtualService(RetireVirtualServiceRequest) returns (RetireVirtualServiceResponse);
 
   // DeleteVirtualService removes a virtual service.
   rpc DeleteVirtualService(DeleteVirtualServiceRequest) returns (DeleteVirtualServiceResponse);
@@ -66,6 +71,12 @@ service L3bService {
 
   // CreateService creates a service under a permit.
   rpc CreateService(CreateServiceRequest) returns (CreateServiceResponse);
+
+  // UpdateService invalidates policy on a reference change.
+  rpc UpdateService(UpdateServiceRequest) returns (UpdateServiceResponse);
+
+  // ApplyServicePolicy accepts a policy for one current Service reference.
+  rpc ApplyServicePolicy(ApplyServicePolicyRequest) returns (ApplyServicePolicyResponse);
 
   // DeleteService removes a service; adoption and reclamation stay separate.
   rpc DeleteService(DeleteServiceRequest) returns (DeleteServiceResponse);
@@ -227,10 +238,18 @@ message Real {
   optional string metadata = 3;
 }
 
-// RealList wraps the real server list so an explicit empty list is
-// distinguishable from an absent one.
+message EmptyCollection {}
+
+message RealMembers {
+  repeated Real items = 1;
+}
+
 message RealList {
-  repeated Real members = 1;
+  reserved 1;
+  oneof selection {
+    RealMembers members = 2;
+    EmptyCollection empty = 3;
+  }
 }
 
 // BindingList wraps the module binding list so an explicit empty list is
@@ -279,15 +298,37 @@ message VirtualService {
   optional Encapsulation encapsulation = 29;
   optional string metadata = 30;
   optional uint32 max_session_slots = 31;
+  bool retiring = 32;
 }
 
-// ModuleConfig binds virtual services to a module configuration.
+message ServiceBinding {
+  ObjectRef service = 1;
+  bytes membership_revision = 2;
+}
+
+message ServiceMembers {
+  repeated ServiceBinding items = 1;
+}
+
+message ServiceList {
+  reserved 1;
+  oneof selection {
+    ServiceMembers members = 2;
+    EmptyCollection empty = 3;
+  }
+}
+
+// ModuleConfig keeps the confirmed expansion separate from writable intent.
 message ModuleConfig {
   reserved 1 to 16;
   reserved "destination_filter_rules";
 
   string name = 17;
-  BindingList bindings = 18;
+  reserved 18;
+  reserved "bindings";
+  ServiceList services = 20;
+  BindingList confirmed = 21;
+  repeated bytes excluded_vips = 22;
   optional string metadata = 19;
 }
 
@@ -316,6 +357,8 @@ message SnapshotPage {
 
 // InventoryPage is one bounded page of object names.
 message InventoryPage {
+  bytes membership_revision = 4;
+  repeated string retiring = 5;
   repeated ObjectRef members = 1;
   bool complete = 2;
   bytes next_cursor = 3;
@@ -384,6 +427,9 @@ message CounterGroup {
 
 // PublicationStatusPage is the publication status of one object.
 message PublicationStatusPage {
+  bytes policy_token = 9;
+  // Stable across unrelated worker generations, scoped to this Service version.
+  bytes policy_publication = 10;
   ObjectRef object = 1;
   bytes accepted_token = 2;
   bytes target_publication = 3;
@@ -552,6 +598,10 @@ message UpdateModuleConfigRequest {
   // Reinstatement depends on one observed generation and its boot-clock cutoff.
   optional bytes expected_publication = 19;
   optional uint64 admit_before_ms = 20;
+  // Maintenance only: remove absent VIPs without refreshing membership.
+  repeated bytes compact_excluded_vips = 21;
+  // Check membership but never add links while excluding a VIP.
+  bool exclude_only = 22;
 }
 
 // UpdateModuleConfigResponse returns the accepted version.
@@ -691,6 +741,7 @@ message GetModuleConfigStatusResponse {
 
 // CreateServiceRequest creates a service under a permit.
 message CreateServiceRequest {
+  PolicyRef policy_ref = 20;
   reserved 1 to 16;
   reserved "service";
   string name = 17;
@@ -837,4 +888,58 @@ message GetHealthOutcomeRequest {
 // GetHealthOutcomeResponse returns the stored outcome.
 message GetHealthOutcomeResponse {
   HealthOutcome outcome = 1;
+}
+
+message PolicyRef {
+  string source = 1;
+  string key = 2;
+}
+
+message PolicySnapshot {
+  bool complete = 1;
+  repeated PolicyBinding policies = 2;
+}
+
+message PolicyBinding {
+  PolicyRef policy_ref = 1;
+  string revision = 2;
+  repeated modules.acl.controlplane.aclpb.v1.Rule rules = 3;
+  optional bool deny_all = 4;
+}
+
+message ServiceState {
+  string name = 1;
+  PolicyRef policy_ref = 2;
+  PolicyBinding policy = 3;
+  bytes policy_token = 4;
+}
+
+message UpdateServiceRequest {
+  string name = 1;
+  bytes expected_token = 2;
+  PolicyRef policy_ref = 3;
+}
+
+message UpdateServiceResponse {
+  AcceptedVersion accepted = 1;
+}
+
+message ApplyServicePolicyRequest {
+  ObjectRef service = 1;
+  bytes expected_token = 2;
+  bytes expected_policy_token = 3;
+  PolicyBinding policy = 4;
+}
+
+message ApplyServicePolicyResponse {
+  bytes policy_token = 1;
+}
+
+message RetireVirtualServiceRequest {
+  string name = 1;
+  bytes expected_token = 2;
+}
+
+message RetireVirtualServiceResponse {
+  AcceptedVersion accepted = 1;
 }

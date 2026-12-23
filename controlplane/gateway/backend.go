@@ -19,6 +19,7 @@ import (
 
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/internal/auth"
+	"github.com/yanet-platform/yanet2/controlplane/internal/auth/core"
 )
 
 // memoryListenerBufferSize is the per-connection buffer of an in-memory
@@ -32,10 +33,11 @@ const memoryListenerBufferSize = 1 << 20
 // backend is a live proxying connection to a registered upstream: the gRPC
 // connection plus the endpoint the registry tracks it by.
 type backend struct {
-	endpoint  string
-	conn      *grpc.ClientConn
-	closeOnce sync.Once
-	closeErr  error
+	AcceptOwner func(string) bool
+	endpoint    string
+	conn        *grpc.ClientConn
+	closeOnce   sync.Once
+	closeErr    error
 }
 
 // forwardContentSubtype selects the wire format for a single proxied RPC.
@@ -153,12 +155,19 @@ func (m *backend) Endpoint() string {
 func (m *backend) GetConnection(ctx context.Context, _ string) (context.Context, *grpc.ClientConn, error) {
 	md, ok := metadata.FromIncomingContext(ctx)
 	if !ok {
-		return ctx, m.conn, nil
+		md, _ = metadata.FromOutgoingContext(ctx)
 	}
 
 	outgoing := md.Copy()
-	delete(outgoing, auth.TokenMetadataKey)
-	delete(outgoing, auth.AdmissionMetadataKey)
+	const key = "x-yanet-authenticated-owner"
+	delete(outgoing, key)
+	if principal := core.FromContext(ctx); m.AcceptOwner != nil && principal != nil && !principal.IsAnonymous && m.AcceptOwner(principal.User) {
+		outgoing.Set(key, principal.User)
+	}
+	if ok {
+		delete(outgoing, auth.TokenMetadataKey)
+		delete(outgoing, auth.AdmissionMetadataKey)
+	}
 
 	return metadata.NewOutgoingContext(ctx, outgoing), m.conn, nil
 }

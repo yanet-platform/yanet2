@@ -253,15 +253,25 @@ module_ectx_resolve_absolutes(
 
 	module_ectx->abs_cp_module = cp_module;
 
-	module_ectx->rx_counter = counter_get_value_handle(
-		cp_module->rx_counter_id, counter_storage
-	);
-	module_ectx->tx_counter = counter_get_value_handle(
-		cp_module->tx_counter_id, counter_storage
-	);
-	module_ectx->drop_counter = counter_get_value_handle(
-		cp_module->drop_counter_id, counter_storage
-	);
+	// Managed modules account for each outcome together with its input.
+	const struct counter_registry *registry = &cp_module->counter_registry;
+	uint64_t rx = cp_module->rx_counter_id;
+	if (rx < registry->count && (counter_registry_get(registry, rx)->flags &
+				     COUNTER_FLAG_MANAGED_PAIR)) {
+		module_ectx->rx_counter = NULL;
+		module_ectx->tx_counter = NULL;
+		module_ectx->drop_counter = NULL;
+	} else {
+		module_ectx->rx_counter = counter_get_value_handle(
+			cp_module->rx_counter_id, counter_storage
+		);
+		module_ectx->tx_counter = counter_get_value_handle(
+			cp_module->tx_counter_id, counter_storage
+		);
+		module_ectx->drop_counter = counter_get_value_handle(
+			cp_module->drop_counter_id, counter_storage
+		);
+	}
 	module_ectx->reschedule_counter = counter_get_value_handle(
 		cp_module->reschedule_counter_id, counter_storage
 	);
@@ -371,10 +381,10 @@ chain_ectx_resolve_absolutes(
 		chain_ectx->abs_modules = ADDR_OF(&chain_ectx->modules);
 	}
 	for (uint64_t idx = 0; idx < chain_ectx->length; ++idx) {
-		chain_ectx->abs_modules[idx] = ADDR_OF(module_slots + idx);
-		int rc = module_ectx_resolve_absolutes(
-			chain_ectx->abs_modules[idx], verdict
-		);
+		struct module_ectx *module_ectx = ADDR_OF(module_slots + idx);
+		chain_ectx->abs_modules[idx] = module_ectx;
+		module_ectx->abs_chain = chain_ectx;
+		int rc = module_ectx_resolve_absolutes(module_ectx, verdict);
 		if (rc != 0) {
 			return rc;
 		}

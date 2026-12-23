@@ -15,13 +15,20 @@ import (
 type Endpoint struct {
 	Port uint16
 	// Proto is the IP protocol number of the transport.
-	Proto uint8
+	Proto         uint8
+	VSIncarnation [32]byte
 }
 
 // Service is a VIP whose ICMP errors are cloned to its peers when they
 // quote one of its endpoints.
 type Service struct {
-	VIP       netip.Addr
-	Peers     []netip.Addr
-	Endpoints []Endpoint
+	Incarnation       [32]byte
+	ModuleIncarnation [32]byte
+	VIP               netip.Addr
+	Peers             []netip.Addr
+	Locals            []netip.Addr
+	Ingress           string
+	FanoutRate        uint32
+	FanoutBurst       uint32
+	Endpoints         []Endpoint
 }

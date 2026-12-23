@@ -7,7 +7,6 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/yanet-platform/xnetip"
-	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrduppb/v1"
 	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupshm"
 )
@@ -33,65 +32,60 @@ func (m *ModuleConfig) Sources() []xnetip.Network {
 	return sources
 }
 
-// Backend abstracts shared memory operations.
-type Backend interface {
-	// Update builds a module config from the sources and services and
-	// publishes it to the dataplane.
-	Update(name string, payload *ModuleConfig) (crud.Handle, error)
-	// Delete removes a module config.
-	Delete(name string) error
+type projectionStore interface {
+	List() ([]string, error)
+	Show(name string) (*unrduppb.ShowConfigResponse, error)
+	Apply(ctx context.Context, name string, config *ModuleConfig, expected []byte, retire [][]byte) ([]byte, error)
 }
 
 type UnrdupService struct {
 	unrduppb.UnimplementedUnrdupServiceServer
 
-	core *crud.Core[*ModuleConfig]
+	store projectionStore
 }
 
-func NewUnrdupService(backend Backend) *UnrdupService {
-	return &UnrdupService{
-		core: crud.NewCore(backend),
-	}
+func NewUnrdupService(store projectionStore) *UnrdupService {
+	return &UnrdupService{store: store}
 }
 
 func (m *UnrdupService) ListConfigs(
 	ctx context.Context,
 	request *unrduppb.ListConfigsRequest,
 ) (*unrduppb.ListConfigsResponse, error) {
-	return &unrduppb.ListConfigsResponse{Configs: m.core.List()}, nil
+	names, err := m.store.List()
+	if err != nil {
+		return nil, err
+	}
+	return &unrduppb.ListConfigsResponse{Configs: names}, nil
 }
 
 func (m *UnrdupService) ShowConfig(
 	ctx context.Context,
 	request *unrduppb.ShowConfigRequest,
 ) (*unrduppb.ShowConfigResponse, error) {
-	name := request.GetName()
-	current, ok := m.core.Get(name)
-	if !ok {
-		return nil, status.Errorf(codes.NotFound, "config %q not found", name)
+	if err := request.Validate(); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-
-	return &unrduppb.ShowConfigResponse{
-		Name:   name,
-		Config: current.ToProto(),
-	}, nil
+	return m.store.Show(request.Name)
 }
 
 func (m *UnrdupService) UpdateConfig(
 	ctx context.Context,
 	request *unrduppb.UpdateConfigRequest,
 ) (*unrduppb.UpdateConfigResponse, error) {
-	name := request.GetName()
+	if err := request.Validate(); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
 	updated, err := configFromProto(request.GetConfig())
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
-	if err := m.core.Replace(name, updated); err != nil {
-		return nil, crud.PublishError(name, err, unrdupshm.ErrInvalidService)
+	revision, err := m.store.Apply(ctx, request.Name, updated, request.ExpectedRevision, request.Retire)
+	if err != nil {
+		return nil, err
 	}
-
-	return &unrduppb.UpdateConfigResponse{}, nil
+	return &unrduppb.UpdateConfigResponse{Revision: revision}, nil
 }
 
 // DeleteConfig removes the named config if it is not referenced by any
@@ -100,9 +94,11 @@ func (m *UnrdupService) DeleteConfig(
 	ctx context.Context,
 	request *unrduppb.DeleteConfigRequest,
 ) (*unrduppb.DeleteConfigResponse, error) {
-	name := request.GetName()
-	if err := m.core.Delete(name); err != nil {
-		return nil, crud.DeleteError(name, err)
+	if err := request.Validate(); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if _, err := m.store.Apply(ctx, request.Name, nil, request.ExpectedRevision, request.Retire); err != nil {
+		return nil, err
 	}
 
 	return &unrduppb.DeleteConfigResponse{}, nil

@@ -266,12 +266,13 @@ func newFullPipelinesFixture(t testing.TB) *publishedFixture {
 // the device's count them by their tags.
 func Test_UpdatePipelines_DataplaneRunsGoTopology(t *testing.T) {
 	memory := newPublishedFixture(t)
-	module := newBlackhole(t, memory, "native")
+	name := strings.Repeat("n", 78) + "N"
+	module := newBlackhole(t, memory, name)
 	registerRuntimeCounter(t, module)
 	require.NoError(t, updateModules(t, memory, module))
 	require.NoError(t, updateFunctions(t, memory, cpconfig.FunctionConfig{
 		Name:   "native",
-		Chains: []cpconfig.FunctionChainConfig{chainOf("native_chain", 1, "native")},
+		Chains: []cpconfig.FunctionChainConfig{chainOf("native_chain", 1, name)},
 	}))
 	require.NoError(t, updatePipelines(t, memory, cpconfig.PipelineConfig{Name: "drop", Functions: []string{"native"}}))
 	deviceTags := []zone.CounterTag{{Key: "device", Value: "port0"}, {Key: "kind", Value: "device"}}
@@ -280,10 +281,10 @@ func Test_UpdatePipelines_DataplaneRunsGoTopology(t *testing.T) {
 	dropped := handlePackets(t, memory, icmpPackets(t, 4))
 
 	require.Len(t, dropped, 4, "the Go module drops every packet")
-	moduleTags := []zone.CounterTag{{Key: "module_name", Value: "native"}, {Key: "kind", Value: "module"}}
+	moduleTags := []zone.CounterTag{{Key: "module_name", Value: name}, {Key: "kind", Value: "module"}}
 	require.Equal(t, uint64(4), counterTotal(t, memory, "drop", moduleTags...))
 	require.Equal(t, received+4, counterTotal(t, memory, "input_rx", deviceTags...))
-	runtimeTags := []zone.CounterTag{{Key: "module_name", Value: "native"}, {Key: "kind", Value: "runtime"}, {Key: "config", Value: "rules"}}
+	runtimeTags := []zone.CounterTag{{Key: "module_name", Value: name}, {Key: "kind", Value: "runtime"}, {Key: "config", Value: "rules"}}
 	require.Zero(t, counterTotal(t, memory, "hits", runtimeTags...), "the runtime registry has a storage")
 }
 
@@ -437,6 +438,65 @@ func Test_DeletePipeline_PinnedReplacementDeleteRecreate(t *testing.T) {
 	middle.Release()
 	require.Greater(t, shmalloc.FreeSize(&memory.Instance().Cp.BlockAllocator), free)
 	require.Len(t, handlePackets(t, memory, icmpPackets(t, 2)), 2)
+}
+
+// Test_DeletePipeline_UnpinnedHonorsFences verifies that an in-place delete
+// cannot bypass writer or install checks when the last reader leaves.
+func Test_DeletePipeline_UnpinnedHonorsFences(t *testing.T) {
+	memory := newIdlePipelineFixture(t)
+	instance := memory.Instance()
+	writer := memory.AttachAgent(t, "writer", 1<<20)
+	memory.AttachAgent(t, "writer", 1<<20)
+	before := instance.Cp.CpConfigGen.Load()
+	require.EqualValues(t, 1, before.Refcnt)
+
+	err := cpconfig.DeletePipeline(instance, "idle", memory.deliver(), cpconfig.WithCurrentWriter(writer))
+	require.ErrorIs(t, err, cpconfig.ErrSupersededOwner)
+	err = cpconfig.DeletePipeline(instance, "idle", memory.deliver(), cpconfig.WithInstallCheck(func() error {
+		return cpconfig.ErrPrecondition
+	}))
+	require.ErrorIs(t, err, cpconfig.ErrPrecondition)
+	released := false
+	reservation := cpconfig.WithInstallReservation(func() error {
+		return cpconfig.ErrPrecondition
+	}, func() { released = true })
+	err = cpconfig.DeletePipeline(instance, "idle", memory.deliver(), reservation)
+	require.ErrorIs(t, err, cpconfig.ErrPrecondition)
+	require.True(t, released)
+	require.Same(t, before, instance.Cp.CpConfigGen.Load())
+	require.NotNil(t, registry.LookupPipeline(&before.PipelineRegistry, "idle"))
+
+	for _, tc := range []struct {
+		name      string
+		option    func(func()) cpconfig.UpdateOption
+		published bool
+	}{
+		{"install", cpconfig.WithInstall, false},
+		{"published", cpconfig.WithPublished, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			memory := newIdlePipelineFixture(t)
+			instance := memory.Instance()
+			before := instance.Cp.CpConfigGen.Load()
+			require.EqualValues(t, 1, before.Refcnt)
+			var observed *layout.CpConfigGen
+			calls := 0
+			observe := tc.option(func() {
+				calls++
+				observed = instance.Cp.CpConfigGen.Load()
+			})
+			require.NoError(t, cpconfig.DeletePipeline(instance, "idle", memory.deliver(), observe))
+			after := instance.Cp.CpConfigGen.Load()
+			require.NotSame(t, before, after)
+			require.Nil(t, registry.LookupPipeline(&after.PipelineRegistry, "idle"))
+			require.Equal(t, 1, calls)
+			if tc.published {
+				require.Same(t, after, observed)
+			} else {
+				require.Same(t, before, observed)
+			}
+		})
+	}
 }
 
 // Test_DeletePipeline_CutKeepsTheRunningContexts verifies that deleting

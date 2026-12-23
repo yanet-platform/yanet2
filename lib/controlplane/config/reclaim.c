@@ -103,8 +103,10 @@ agent_is_current(struct cp_config *cp_config, struct agent *agent) {
 	if (registry != NULL) {
 		for (uint64_t idx = 0; idx < registry->count; ++idx) {
 			struct agent *head = ADDR_OF(&registry->agents[idx]);
-			if (!strncmp(head->name, agent->name, AGENT_NAME_LEN)) {
-				return head == agent;
+			if (head != NULL && head == agent) {
+				return !__atomic_load_n(
+					&head->superseded, __ATOMIC_ACQUIRE
+				);
 			}
 		}
 	}

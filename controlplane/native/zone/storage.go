@@ -68,9 +68,11 @@ type Storage struct {
 // Instance is one dataplane instance: its dataplane zone and the
 // control-plane zone that follows it.
 type Instance struct {
-	Index int
-	Dp    *layout.DpConfig
-	Cp    *layout.CpConfig
+	Index         int
+	nativeWorkers bool
+	monitorOwner  bool
+	Dp            *layout.DpConfig
+	Cp            *layout.CpConfig
 	// memory is the instance's whole storage extent.
 	memory []byte
 	// file is the backing storage file, or nil for memory-only fixtures.
@@ -115,18 +117,20 @@ func Attach(path string) (*Storage, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if file != nil {
+			_ = file.Close()
+		}
+	}()
 	info, err := file.Stat()
 	if err != nil {
-		_ = file.Close()
 		return nil, err
 	}
 	// The dataplane creates the file before sizing and initializing it.
 	if info.Size() == 0 {
-		_ = file.Close()
 		return nil, fmt.Errorf("%w: %s is empty", ErrNotReady, path)
 	}
 	if info.Size() < int64(unsafe.Sizeof(layout.DpConfig{})) {
-		_ = file.Close()
 		return nil, fmt.Errorf("%s: %d bytes cannot hold a dataplane zone", path, info.Size())
 	}
 	data, err := syscall.Mmap(
@@ -134,15 +138,72 @@ func Attach(path string) (*Storage, error) {
 		syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED,
 	)
 	if err != nil {
-		_ = file.Close()
 		return nil, &os.PathError{Op: "map", Path: path, Err: err}
 	}
 	m := &Storage{data: data, file: file, ownsFile: true}
+	file = nil
 	if err := m.findInstances(); err != nil {
 		_ = m.Close()
 		return nil, err
 	}
 	return m, nil
+}
+
+// MonitorDataplane enables owner checks before sharing the instance.
+func (m *Instance) MonitorDataplane() error {
+	m.monitorOwner = m.nativeWorkers
+	if !m.DataplaneAlive() {
+		return ErrNotReady
+	}
+	return nil
+}
+
+// AttachLive requires a live owner for all native worker instances.
+func AttachLive(path string) (*Storage, error) {
+	storage, err := Attach(path)
+	if err != nil {
+		return nil, err
+	}
+	for _, instance := range storage.Instances {
+		if err := instance.MonitorDataplane(); err != nil {
+			return nil, errors.Join(err, storage.Close())
+		}
+	}
+	return storage, nil
+}
+
+// MonitorsDataplane reports whether publication requires a verified owner.
+func (m *Instance) MonitorsDataplane() bool {
+	return m != nil && m.monitorOwner
+}
+
+// DataplaneAlive checks the open-file-description lock held by the
+// dataplane mapping.
+func (m *Instance) DataplaneAlive() bool {
+	if !m.nativeWorkers {
+		return true
+	}
+	if !m.monitorOwner {
+		return false
+	}
+	lock, err := m.ownerLock()
+	return err == nil && lock.Type == unix.F_WRLCK && lock.Pid == -1 && lock.Start == 1 && lock.Len == 1
+}
+
+// DataplaneExited permits abandoning a pending proposal only after confirmed
+// loss of the mapping. A failed query or an unmonitored attach proves nothing.
+func (m *Instance) DataplaneExited() bool {
+	if !m.MonitorsDataplane() {
+		return false
+	}
+	lock, err := m.ownerLock()
+	return err == nil && lock.Type == unix.F_UNLCK
+}
+
+func (m *Instance) ownerLock() (unix.Flock_t, error) {
+	lock := unix.Flock_t{Type: unix.F_WRLCK, Start: 1, Len: 1}
+	err := unix.FcntlFlock(m.file.Fd(), unix.F_OFD_GETLK, &lock)
+	return lock, err
 }
 
 // FromMemory reads a storage that is already in this process's memory,
@@ -350,13 +411,15 @@ func (m *Storage) findInstances() error {
 		if !contains(memory, unsafe.Pointer(cp), unsafe.Sizeof(layout.CpConfig{})) {
 			return fmt.Errorf("instance %d: control-plane zone outside the instance", idx)
 		}
+		nativeWorkers := dp.WorkerCount != 0 && !dp.ExternalWorkerRounds
 		m.Instances = append(m.Instances, &Instance{
-			Index:      idx,
-			Dp:         dp,
-			Cp:         cp,
-			memory:     memory,
-			file:       m.file,
-			fileOffset: uint64(offset),
+			Index:         idx,
+			Dp:            dp,
+			Cp:            cp,
+			memory:        memory,
+			file:          m.file,
+			nativeWorkers: nativeWorkers,
+			fileOffset:    uint64(offset),
 		})
 		offset += uintptr(dp.StorageSize)
 	}

@@ -19,6 +19,11 @@
 struct object_ectx;
 struct cp_object;
 
+// Run an explicit request on the owning worker, including idle rounds.
+typedef void (*object_request_handler)(
+	struct object_ectx *context, uint64_t generation
+);
+
 struct dp_config;
 
 // The first context acquires the item. The last releases it after its
@@ -39,6 +44,7 @@ struct object {
 	char name[OBJECT_TYPE_LEN];
 	object_commit_handler commit_handler;
 	object_release_handler release_handler;
+	object_request_handler request_handler;
 	object_commit_ectx_handler commit_ectx_handler;
 	object_release_ectx_handler release_ectx_handler;
 	// Size of the object's private per-context buffer, zero when the
