@@ -399,14 +399,30 @@ func (m *RouteService) LookupMPLSRoute(
 	return response, nil
 }
 
-// FeedRIB applies each batch before reading the next message.
+type feedMessage struct {
+	Update      *operatorpb.FeedRIBRequest
+	Err         error
+	MorePending bool
+}
+
+// readFeed delivers a flush immediately, even if the next receive blocks.
+// Only the last result lets the consumer start another read.
+func readFeed(stream operatorpb.RouteService_FeedRIBServer, messages chan<- feedMessage) {
+	update, err := stream.Recv()
+	if err == nil && !update.GetHeartbeat() && len(update.GetUpdates()) == 0 {
+		messages <- feedMessage{Update: update, MorePending: true}
+		update, err = stream.Recv()
+	}
+	messages <- feedMessage{Update: update, Err: err}
+}
+
+// FeedRIB applies messages in order while reading one batch ahead.
 //
 // A route with a route distinguisher goes to the MPLS RIB of the same name
 // and does not count towards the RIB readiness. A flush reports only the
 // kinds of routes that arrived since the previous one.
 func (m *RouteService) FeedRIB(stream operatorpb.RouteService_FeedRIBServer) error {
 	var (
-		update        *operatorpb.FeedRIBRequest
 		name          string
 		err           error
 		ribRef        *rib.RIB
@@ -461,14 +477,21 @@ func (m *RouteService) FeedRIB(stream operatorpb.RouteService_FeedRIBServer) err
 		return true
 	}
 
+	messages := make(chan feedMessage, 2)
+	go readFeed(stream, messages)
 	for {
-		update, err = stream.Recv()
+		message := <-messages
+		update := message.Update
+		err = message.Err
 		if err == io.EOF {
 			err = stream.SendAndClose(&operatorpb.UpdateSummary{})
 			break
 		}
 		if err != nil {
 			break
+		}
+		if !message.MorePending {
+			go readFeed(stream, messages)
 		}
 		// The first message of a stream, a heartbeat included, starts its
 		// session, so an import whose BIRD table is empty still takes the
