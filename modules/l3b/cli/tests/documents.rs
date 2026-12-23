@@ -9,9 +9,6 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use commonpb as _;
-use filterpb as _;
-use tabled as _;
 use tokio::{process::Command, time::timeout};
 use tonic::{
     Status,
@@ -25,8 +22,8 @@ use tonic::{
 };
 // Production dependencies are exercised through the public executable.
 use {
-    base64 as _, clap as _, http_body as _, log as _, prost as _, serde as _, serde_ignored as _, serde_yaml as _,
-    unsafe_libyaml as _, ync as _,
+    base64 as _, clap as _, commonpb as _, filterpb as _, http_body as _, log as _, prost as _, serde as _,
+    serde_ignored as _, serde_yaml as _, unsafe_libyaml as _, ync as _,
 };
 
 /// Records RPC paths and returns a recognizable remote rejection.
@@ -68,12 +65,23 @@ async fn test_document_commands_reject_before_mutation_rpc() {
     fs::write(&config, "{}").unwrap();
 
     let commands = async {
-        let service = "key: {vip: 192.0.2.10}\nparent: {name: parent, incarnation: Cg==}\nreals: []\nscheduler: hash\n";
+        let service =
+            "key: {vip: 192.0.2.10}\nparent: {name: parent, incarnation: Cg==}\nreals: {empty: {}}\nscheduler: hash\n";
         for (kind, command, method, valid) in [
             ("vs", "create", "CreateVirtualService", service),
             ("vs", "update", "UpdateVirtualService", service),
-            ("module-config", "create", "CreateModuleConfig", "bindings: []\n"),
-            ("module-config", "update", "UpdateModuleConfig", "bindings: []\n"),
+            (
+                "module-config",
+                "create",
+                "CreateModuleConfig",
+                "services: {empty: {}}\n",
+            ),
+            (
+                "module-config",
+                "update",
+                "UpdateModuleConfig",
+                "services: {empty: {}}\n",
+            ),
         ] {
             let identity = if command == "create" {
                 "--permit"
@@ -149,16 +157,24 @@ async fn test_invalid_documents_are_rejected_offline() {
     // A listener without a server makes any accidental connection wait or fail.
     let directory = tempfile::tempdir().unwrap();
     let file = directory.path().join("document.yaml");
-    for (kind, invalid) in [("vs", "reals: null\n"), ("module-config", "bindings: null\n")] {
-        for document in ["future: null", invalid] {
-            fs::write(&file, document).unwrap();
+    for (kind, document) in [
+        ("vs", "future: null"),
+        ("vs", "reals: null\n"),
+        ("module-config", "future: null"),
+        ("module-config", "services: null\n"),
+        ("module-config", "bindings: []\n"),
+        ("module-config", "bindings: [{name: vs0, incarnation: AQ==}]\n"),
+        ("module-config", "services: {empty: {}}\nbindings: []\n"),
+    ] {
+        fs::write(&file, document).unwrap();
+        for (command, identity) in [("create", "--permit"), ("update", "--expected-token")] {
             let output = timeout(
                 Duration::from_secs(5),
                 Command::new(env!("CARGO_BIN_EXE_yanet-cli-l3b"))
                     .env_clear()
                     .env("YANET_CONFIG", directory.path().join("missing-cli-config"))
-                    .args(["--endpoint", &endpoint, "--format", "json", "v2", kind, "create"])
-                    .args(["--name", "test", "--permit", "AA==", "--file"])
+                    .args(["--endpoint", &endpoint, "--format", "json", "v2", kind, command])
+                    .args(["--name", "test", identity, "AA==", "--file"])
                     .arg(&file)
                     .kill_on_drop(true)
                     .output(),

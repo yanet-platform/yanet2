@@ -1,6 +1,6 @@
 //! The F30 reference bodies, read by the real binary.
 //!
-//! Each body is the version 1 chunk payload of one accepted export, taken
+//! Each body is the versioned chunk payload of one accepted export, taken
 //! verbatim from `docs`-adjacent reference fixtures: an independent encoder
 //! produced these bytes, not this crate. The stand-in serves them inside a
 //! `SnapshotPage`, so the run covers the page frame, the chain checks, the
@@ -21,9 +21,6 @@ use core::{
 };
 use std::{fs, sync::Arc};
 
-use commonpb as _;
-use filterpb as _;
-use tabled as _;
 use tokio::{process::Command, time::timeout};
 use tonic::{
     body::Body,
@@ -36,17 +33,18 @@ use tonic::{
 };
 
 /// `VsExport`: two reals and two accepted real states.
-const VS_EXPORT: &str = "0a3f8a01037673309201060a04c000020a9a010b0a06706172656e74120101a2011f0a0d0a090a04c000021410903f10640a0e0a090a04c633640710913f10c8011080201a150a0f0a090a04c000021410903f1202a1a2106418011a170a100a090a04c633640710913f1203b1b2b310c8011800";
+const VS_EXPORT: &str = "0a418a01037673309201060a04c000020a9a010b0a06706172656e74120101a20121121f0a0d0a090a04c000021410903f10640a0e0a090a04c633640710913f10c8011080201a150a0f0a090a04c000021410903f1202a1a2106418011a170a100a090a04c633640710913f1203b1b2b310c8011800";
 
 /// The same accepted state with one real's administrative state unknown: the
 /// field is absent, so the body is two bytes shorter than the disabled one.
-const VS_EXPORT_UNKNOWN_ADMIN: &str = "0a3f8a01037673309201060a04c000020a9a010b0a06706172656e74120101a2011f0a0d0a090a04c000021410903f10640a0e0a090a04c633640710913f10c8011080201a150a0f0a090a04c000021410903f1202a1a2106418011a150a100a090a04c633640710913f1203b1b2b310c801";
+const VS_EXPORT_UNKNOWN_ADMIN: &str = "0a418a01037673309201060a04c000020a9a010b0a06706172656e74120101a20121121f0a0d0a090a04c000021410903f10640a0e0a090a04c633640710913f10c8011080201a150a0f0a090a04c000021410903f1202a1a2106418011a150a100a090a04c633640710913f1203b1b2b310c801";
 
-/// `ModuleConfigExport`: two bindings.
-const MODULE_CONFIG_EXPORT: &str = "0a1e8a01036d63309201150a080a037673301201010a090a0376733112020202";
+/// `ModuleConfigExport`: one Service and two confirmed members.
+const MODULE_CONFIG_EXPORT: &str =
+    "0a338a01036d6330a2011212100a0e0a090a0473766330120101120102aa01150a080a037673301201010a090a0376733112020202";
 
-/// `ServiceExport`: the name.
-const SERVICE_EXPORT: &str = "0a0473766330";
+/// `ServiceExport`: the name and required policy reference.
+const SERVICE_EXPORT: &str = "0a0473766330120d0a04746573741205616c6c6f77";
 
 /// One response body: the framed message, then the status trailers.
 struct GrpcBody {
@@ -181,7 +179,7 @@ fn real_state(key: (&[u8], Option<u32>), incarnation: &[u8], weight: u32, enable
 /// The `VirtualService` of the reference export, reused verbatim: the order
 /// tests below vary only the diagnostics, so the descriptor stays the accepted
 /// one.
-const VS_DESCRIPTOR: &str = "8a01037673309201060a04c000020a9a010b0a06706172656e74120101a2011f0a0d0a090a04c000021410903f10640a0e0a090a04c633640710913f10c801";
+const VS_DESCRIPTOR: &str = "8a01037673309201060a04c000020a9a010b0a06706172656e74120101a20121121f0a0d0a090a04c000021410903f10640a0e0a090a04c633640710913f10c801";
 
 /// A `VsExport` carrying the reference descriptor and the given real states.
 fn vs_export(real_state: &[Vec<u8>]) -> Vec<u8> {
@@ -218,13 +216,13 @@ fn announce_binary() {
     eprintln!("l3b binary: {}", binary().to_string_lossy());
 }
 
-async fn run(config: &std::path::Path, endpoint: &str, args: &[&str]) -> std::process::Output {
+async fn run(config: &std::path::Path, endpoint: &str, args: &[&str], format: &str) -> std::process::Output {
     timeout(
         Duration::from_secs(10),
         Command::new(binary())
             .env_clear()
             .env("YANET_CONFIG", config)
-            .args(["--endpoint", endpoint, "--auth", "none", "--format", "human"])
+            .args(["--endpoint", endpoint, "--auth", "none", "--format", format])
             .args(["v2"])
             .args(args)
             .kill_on_drop(true)
@@ -236,6 +234,10 @@ async fn run(config: &std::path::Path, endpoint: &str, args: &[&str]) -> std::pr
 }
 
 async fn serve_and_run(message: Vec<u8>, args: &[&str]) -> std::process::Output {
+    serve_formatted(message, args, "human").await
+}
+
+async fn serve_formatted(message: Vec<u8>, args: &[&str], format: &str) -> std::process::Output {
     let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let endpoint = format!("grpc://{}", incoming.local_addr().unwrap());
     let server = Server::builder()
@@ -246,7 +248,7 @@ async fn serve_and_run(message: Vec<u8>, args: &[&str]) -> std::process::Output 
     let config = directory.path().join("cli.yaml");
     fs::write(&config, "{}").unwrap();
 
-    let run = async { run(&config, &endpoint, args).await };
+    let run = async { run(&config, &endpoint, args, format).await };
 
     tokio::select! {
         result = server => panic!("the stand-in stopped: {result:?}"),
@@ -275,6 +277,7 @@ async fn test_the_reference_vs_export_reads_back_through_the_binary() {
         "vip: 192.0.2.10",
         "destination: 192.0.2.20",
         "destination: 198.51.100.7",
+        "# retiring: false",
         "# actual_slots: 4096",
         "# real 192.0.2.20:8080 incarnation=oaI= configured_weight=100 admin_enabled=true",
         "# real 198.51.100.7:8081 incarnation=sbKz configured_weight=200 admin_enabled=false",
@@ -288,10 +291,23 @@ async fn test_the_reference_vs_export_reads_back_through_the_binary() {
 }
 
 #[tokio::test]
+async fn test_retiring_is_read_only() {
+    let mut descriptor = hex(VS_DESCRIPTOR);
+    descriptor.extend(varint_field(32, 1));
+    let export = bytes_field(1, &descriptor);
+    let output = serve_and_run(response(1, &page_bytes(&export, 1)), &["vs", "get", "--name", "vs0"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.lines().any(|line| line == "# retiring: true"), "{stdout}");
+    let document: serde_yaml::Value = serde_yaml::from_str(&stdout).unwrap();
+    assert!(document.get("retiring").is_none());
+}
+
+#[tokio::test]
 async fn test_the_reference_module_config_export_reads_back_through_the_binary() {
     announce_binary();
     let output = serve_and_run(
-        response(1, &page(MODULE_CONFIG_EXPORT, 1)),
+        response(1, &page(MODULE_CONFIG_EXPORT, 2)),
         &["module-config", "get", "--name", "mc0"],
     )
     .await;
@@ -299,11 +315,17 @@ async fn test_the_reference_module_config_export_reads_back_through_the_binary()
     assert_eq!(Some(0), output.status.code(), "{stderr}");
     let stdout = String::from_utf8_lossy(&output.stdout);
 
-    for expected in ["name: vs0", "name: vs1", "incarnation: AQ==", "incarnation: AgI="] {
+    for expected in [
+        "name: svc0",
+        "membership_revision: Ag==",
+        "incarnation: AQ==",
+        "# confirmed vs0 AQ==",
+        "# confirmed vs1 AgI=",
+    ] {
         assert!(stdout.contains(expected), "{expected} is missing from {stdout}");
     }
-    let first = stdout.find("name: vs0").expect("the first binding");
-    let second = stdout.find("name: vs1").expect("the second binding");
+    let first = stdout.find("# confirmed vs0").expect("the first binding");
+    let second = stdout.find("# confirmed vs1").expect("the second binding");
     assert!(first < second, "the bindings came out of order: {stdout}");
 }
 
@@ -311,7 +333,7 @@ async fn test_the_reference_module_config_export_reads_back_through_the_binary()
 async fn test_the_reference_service_export_reads_back_through_the_binary() {
     announce_binary();
     let output = serve_and_run(
-        response(17, &page(SERVICE_EXPORT, 1)),
+        response(17, &page(SERVICE_EXPORT, 2)),
         &["service", "get", "--name", "svc0"],
     )
     .await;
@@ -319,8 +341,56 @@ async fn test_the_reference_service_export_reads_back_through_the_binary() {
     assert_eq!(Some(0), output.status.code(), "{stderr}");
     let stdout = String::from_utf8_lossy(&output.stdout);
 
+    assert!(stdout.contains("test/allow"));
     assert!(stdout.contains("# svc0"), "the service name is missing from {stdout}");
     assert!(stdout.contains("# accepted incarnation="), "{stdout}");
+}
+
+#[tokio::test]
+async fn test_service_text_escapes_policy_fields() {
+    let mut reference = bytes_field(1, b"test");
+    reference.extend(bytes_field(2, b"a\tb"));
+    let mut policy = bytes_field(1, &reference);
+    policy.extend(bytes_field(2, b"rev\x1b[31m"));
+    policy.extend(varint_field(4, 1));
+    let mut body = bytes_field(1, b"svc0");
+    body.extend(bytes_field(2, &reference));
+    body.extend(bytes_field(3, &policy));
+    body.extend(bytes_field(4, &[3]));
+    let args = &["service", "get", "--name", "svc0"];
+    let message = response(17, &page_bytes(&body, 2));
+    let text = serve_and_run(message.clone(), args).await;
+    assert!(text.status.success(), "{text:?}");
+    let stdout = String::from_utf8(text.stdout).unwrap();
+    assert!(stdout.contains(r"test/a\tb"));
+    assert!(stdout.contains(r"Revision: rev\u{1b}[31m"));
+    let output = serve_formatted(message, args, "json").await;
+    assert!(output.status.success(), "{output:?}");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["key"], "a\tb");
+    assert_eq!(json["revision"], "rev\u{1b}[31m");
+}
+
+#[tokio::test]
+async fn test_service_json_keeps_policy_and_service_tokens_distinct() {
+    let mut reference = bytes_field(1, b"test");
+    reference.extend(bytes_field(2, b"allow"));
+    let mut policy = bytes_field(1, &reference);
+    policy.extend(bytes_field(2, b"42"));
+    policy.extend(varint_field(4, 1));
+    let mut body = hex(SERVICE_EXPORT);
+    body.extend(bytes_field(3, &policy));
+    body.extend(bytes_field(4, &[3]));
+    let output = serve_formatted(
+        response(17, &page_bytes(&body, 2)),
+        &["service", "get", "--name", "svc0"],
+        "json",
+    )
+    .await;
+    assert!(output.status.success(), "{output:?}");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["accepted"]["token"], "Ag==");
+    assert_eq!(json["policy_token"], "Aw==");
 }
 
 #[tokio::test]

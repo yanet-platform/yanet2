@@ -1,12 +1,6 @@
 package l3bpb
 
-// Version 1 chunk bodies of the three accepted-configuration reads.
-//
-// These bodies are not part of the v2 proto: the format fixes them, and the CLI
-// declares its own copy. The functions below are the publisher side of that
-// contract, so the bytes a page carries are written here instead of being
-// spelled out again in every test. Create and state-update paths also use these
-// encoders; the page publisher is a separate change.
+// VS snapshots use version 1. Module and Service snapshots use version 2.
 //
 // A body is canonical: fields ascend by number, a scalar without presence that
 // equals its proto3 default is absent, a map-like collection is ordered by its
@@ -95,7 +89,7 @@ func EncodeVirtualServiceExport(vs *VirtualService, actualSlots uint32, reals []
 	return body, nil
 }
 
-// EncodeModuleConfigExport returns the version 1 body for one accepted module
+// EncodeModuleConfigExport returns the version 2 body for one accepted module
 // configuration.
 //
 // The binding list keeps the order it was accepted in: order affects accepted
@@ -105,6 +99,9 @@ func EncodeModuleConfigExport(config *ModuleConfig) ([]byte, error) {
 	if config == nil {
 		return nil, errors.New("the module config export carries no configuration")
 	}
+	if err := config.Validate(); err != nil {
+		return nil, err
+	}
 	raw, err := proto.Marshal(config)
 	if err != nil {
 		return nil, fmt.Errorf("marshal the module configuration: %w", err)
@@ -112,12 +109,31 @@ func EncodeModuleConfigExport(config *ModuleConfig) ([]byte, error) {
 	return appendBytes(nil, 1, raw), nil
 }
 
-// EncodeServiceExport returns the version 1 body for one accepted service.
-func EncodeServiceExport(name string) ([]byte, error) {
-	if err := validateName("service export name", name); err != nil {
+// EncodeServiceExport returns the canonical v2 service and policy snapshot.
+func EncodeServiceExport(s *ServiceState) ([]byte, error) {
+	if err := validateUnknown("service", s); err != nil {
 		return nil, err
 	}
-	return appendBytes(nil, 1, []byte(name)), nil
+	if err := validateName("name", s.GetName()); err != nil {
+		return nil, err
+	}
+	if err := s.GetPolicyRef().Validate(); err != nil {
+		return nil, err
+	}
+	if s.Policy != nil {
+		if err := s.Policy.Validate(); err != nil {
+			return nil, err
+		}
+		if !proto.Equal(s.PolicyRef, s.Policy.PolicyRef) {
+			return nil, errors.New("policy reference mismatch")
+		}
+		if err := validateIdentity("policy_token", s.PolicyToken); err != nil {
+			return nil, err
+		}
+	} else if len(s.PolicyToken) != 0 {
+		return nil, errors.New("unexpected policy token")
+	}
+	return proto.MarshalOptions{Deterministic: true}.Marshal(s)
 }
 
 // encodedReal is one accepted real with the identity it is ordered by.

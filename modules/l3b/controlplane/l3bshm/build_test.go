@@ -68,7 +68,7 @@ func Test_NewConfig_LinksAndEachAllocationFailure(t *testing.T) {
 			counter := cpconfig.LookupCounter(&service.Object().LinkCounterRegistry, "packets")
 			require.NotEqual(t, layout.CounterInvalid, counter)
 			require.Equal(t, []uint64{counter, counter, layout.CounterInvalid}, unsafe.Slice(config.RuleLinkCounterIds.Get(), 3))
-			require.NoError(t, l3bshm.Free(module))
+			require.NoError(t, l3bshm.Free(owner.Instance, module))
 		}
 		require.Equal(t, free, shmalloc.FreeSize(&owner.Agent.BlockAllocator))
 		require.Equal(t, beforeBytes, context.BallocSize-context.BfreeSize)
@@ -83,9 +83,9 @@ func Test_NewConfig_LinksAndEachAllocationFailure(t *testing.T) {
 	previous, err := owner.Instance.Pin()
 	require.NoError(t, err)
 	require.NoError(t, cpconfig.DeleteModule(owner.Instance, "l3b", "published", options...))
-	require.ErrorIs(t, l3bshm.Free(module), cpconfig.ErrStillReferenced)
+	require.ErrorIs(t, l3bshm.Free(owner.Instance, module), cpconfig.ErrStillReferenced)
 	previous.Release()
-	require.NoError(t, l3bshm.Free(module))
+	require.NoError(t, l3bshm.Free(owner.Instance, module))
 	require.NoError(t, cpconfig.DeleteObject(owner.Instance, objectshm.VirtualServiceObjectType, "svc", options...))
 	require.NoError(t, cpconfig.DeleteObject(owner.Instance, objectshm.SessionTableObjectType, "svc", options...))
 	require.NoError(t, service.Free())
@@ -120,5 +120,5 @@ func Test_NewConfig_NamesMemoryContexts(t *testing.T) {
 	}
 	slices.Sort(want)
 	require.Equal(t, want, contextNames(&module.Entity.MemoryContext))
-	require.NoError(t, l3bshm.Free(module))
+	require.NoError(t, l3bshm.Free(owner.Instance, module))
 }

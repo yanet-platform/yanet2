@@ -86,8 +86,10 @@ This changes the plugin ABI from 77 to 78 and the shared-memory ready
 layout from `0x001d` to `0x001e`. The host records in the route FIB object
 advance the layout to `0x001f` even with directly connected hosts disabled.
 The native code a pdump configuration keeps for its filter advances the
-layout to `0x0020`. Rebuild plugins and both planes, stop old processes and
-recreate shared memory before restarting them together.
+layout to `0x0020`. The L3B worker request handler and execution context
+changes advance the plugin ABI to 79 and the shared-memory ready layout to `0x0021`. Rebuild
+plugins and both planes, stop old processes and recreate shared memory
+before restarting them together.
 
 **One RPC can publish several generations.** For example, `UpdateFIB` may
 need to extend the route module's device table first. If publishing the

@@ -2580,6 +2580,43 @@ run_update_repeated_module_refused_test(struct yanet_shm *shm) {
 	return TEST_SUCCESS;
 }
 
+// Run last: the final simulated generation admits no further updates.
+static int
+test_publication_number_wrap(struct yanet_shm *shm) {
+	yanet_error *err = NULL;
+	struct agent *agent = agent_attach(
+		shm, 0, "cp-wrap", CP_OBJECT_GEN_TEST_MEMORY_LIMIT, &err
+	);
+	TEST_ASSERT_NOT_NULL(agent, "agent_attach failed");
+	struct dp_config *dp = agent_dp_config(agent);
+	struct cp_config *cp = ADDR_OF(&agent->cp_config);
+	struct cp_config_gen *current = cp_config_current_gen(cp);
+	for (uint64_t wraps = 1; wraps <= 2; wraps++) {
+		current->gen = UINT64_MAX;
+		TEST_ASSERT_SUCCESS(
+			cp_config_update_modules(dp, cp, 0, NULL, &err),
+			"generation wrap failed"
+		);
+		current = cp_config_current_gen(cp);
+		TEST_ASSERT(
+			current->gen == 0 &&
+				current->counter_epochs_exhausted == wraps,
+			"publication number lost its high word"
+		);
+	}
+	current->gen = UINT64_MAX;
+	current->counter_epochs_exhausted = UINT64_MAX;
+	TEST_ASSERT(
+		cp_config_update_modules(dp, cp, 0, NULL, &err) != 0 &&
+			cp_config_current_gen(cp) == current,
+		"exhausted publication number reused"
+	);
+	TEST_ASSERT_NOT_NULL(err, "missing exhaustion error");
+	yanet_error_free(err);
+	agent_detach(agent);
+	return TEST_SUCCESS;
+}
+
 int
 main(void) {
 	log_enable_name("debug");
@@ -2687,6 +2724,9 @@ main(void) {
 	}
 	if (res == TEST_SUCCESS) {
 		res = run_update_repeated_module_refused_test(shm);
+	}
+	if (res == TEST_SUCCESS) {
+		res = test_publication_number_wrap(shm);
 	}
 
 	dataplane_ut_free(ut);

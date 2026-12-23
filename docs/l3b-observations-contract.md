@@ -73,10 +73,20 @@ weight composition changes; scheduling weights and administrative state remain
 separate. CP retains authoritative health expiry and effective-state publication;
 no operator health timer or active-state cache is introduced.
 
-Failure, hang or restart of Monalive, l3b operator or announcer must withdraw all
-managed VIPs. This is an MVP obligation, not a deferred guarantee. The selected
-mechanism is BIRD `protocol monalive`: periodic state requests and prefix
-confirmation over Unix datagram sockets; BIRD independently removes unconfirmed
+After shared director loss, withdraw all node prefixes before restarting all
+YANET pods with fresh dataplane storage and an empty operator runtime directory.
+Replay the current snapshot and require fresh health and quorum, ACL adoption
+and worker confirmation before reannouncement. An operator-only restart keeps
+the checkpoint and pending operations.
+
+The [manual MVP](lab.md) uses `birdc` to withdraw the lab VIPs and check local
+routes and export views. It requires no peer acknowledgement and does not
+implement automatic expiry.
+
+In production, failure, hang or restart of Monalive, l3b operator or announcer
+must withdraw all managed VIPs. The selected mechanism is BIRD `protocol monalive`:
+periodic state requests and prefix confirmation over Unix datagram sockets.
+BIRD must independently remove unconfirmed
 routes without relying on sender liveness. Announcer, not Monalive, is the sender
 in the target integration: only announcer applies current final operator
 readiness including health.
@@ -88,7 +98,9 @@ Ready or live RPC without fresh results cannot renew permission. An include-only
 backend without independent BIRD expiry does not meet this contract. Integration
 is not implemented.
 
-Even a restart shorter than TTL requires withdrawal before reannouncement.
+A restart shorter than TTL can leave routes in BIRD. Confirm removal or
+absence of the current VIP set before reannouncement. Retired VIPs remain
+withdraw-only and drain independently of current VIP readiness.
 Distinguish process incarnations, fence the old sender and prove
 withdraw→reannounce ordering. BIRD's periodic timer alone does not prove it.
 Fresh health/serving readiness is mandatory after

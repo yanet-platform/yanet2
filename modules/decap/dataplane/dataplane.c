@@ -51,8 +51,6 @@ decap_handle_v6(const struct lpm_page *root, struct packet *packet) {
 
 	if (lpm_lookup(root, 16, (uint8_t *)&ipv6_hdr->dst_addr) !=
 	    LPM_VALUE_INVALID) {
-		packet->flow_label =
-			rte_be_to_cpu_32(ipv6_hdr->vtc_flow) & 0x000FFFFF;
 		return packet_decap(packet);
 	}
 

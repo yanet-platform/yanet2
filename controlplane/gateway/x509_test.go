@@ -58,6 +58,8 @@ func newX509AuthConfig(t *testing.T, ca *tlscert.CA) auth.Config {
 
 	identities := writeTestFile(t, "identities.yaml", "identities:\n"+
 		"  - username: route-operator\n    groups: [operators]\n"+
+		"  - username: l3b-operator\n    groups: [operators]\n"+
+		"  - username: acl-operator\n    groups: [operators]\n"+
 		"  - username: alice\n    groups: [operators]\n")
 	permissions := writeTestFile(t, "permissions.yaml", "permissions:\n"+
 		"  groups:\n    - name: operators\n      permissions: [\"/*/*\"]\n"+

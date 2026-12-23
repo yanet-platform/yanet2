@@ -286,12 +286,8 @@ func (m *build) upsertObject(object *layout.CpObject) error {
 // DeleteObject removes the object of a type and name from the published
 // generation, as cp_config_delete_object does.
 //
-// The object has no execution context, as no module links it, so the
-// workers' contexts stay as they are: with no reader pinning the
-// generation, the object leaves its registry in place and no generation
-// is built. A pinning reader keeps the generation it holds whole, so the
-// delete then publishes one without the object and returns once every
-// worker runs it. A type or name its field cannot hold whole is refused
+// The same rules for in-place removal apply as for [DeleteObjects].
+// A type or name its field cannot hold whole is refused
 // before the instance is touched. An object the published generation does
 // not hold is refused as not found, and one a published module links as
 // linked, before anything is built or removed.
@@ -314,10 +310,12 @@ func DeleteObjectIfCurrent(instance *zone.Instance, objectType, name string, exp
 // DeleteObjects removes the objects of a type and the names given from
 // the published generation, as cp_config_delete_objects does.
 //
-// With no reader pinning the generation, the objects leave its registry
-// in place and no generation is built; a pinning reader has one
-// published without them, and the call returns once every worker runs
-// it. Nothing is removed for no names. A type or name its field cannot
+// Unlinked objects leave the registry in place only if no reader pins the
+// generation and no option requires a check, reservation or publication
+// callback. Otherwise the delete publishes a generation without them and
+// waits for every worker to run it.
+//
+// Nothing is removed for no names. A type or name its field cannot
 // hold whole, and a name given twice, are refused before the instance is
 // touched. An object the published generation does not hold is refused
 // as not found, and one a published module links as linked, before
@@ -340,6 +338,52 @@ func deleteObjects(instance *zone.Instance, objectType string, names []string, e
 		}
 		deleted[name] = struct{}{}
 	}
+	return publish(instance, options, removeObjects(objectType, names, deleted, expected))
+}
+
+// DeleteObjectsIfCurrent removes a set of pinned objects of different types
+// in one generation. The caller retains the pin until the call returns.
+func DeleteObjectsIfCurrent(instance *zone.Instance, objects []*layout.CpObject, options ...UpdateOption) error {
+	if len(objects) == 0 {
+		return nil
+	}
+	changes := make([]change, 0, len(objects))
+	seen := map[*layout.CpObject]bool{}
+	for _, object := range objects {
+		if object == nil {
+			return fmt.Errorf("missing expected object: %w", ErrInvalidInput)
+		}
+		if seen[object] {
+			return ErrRepeated
+		}
+		seen[object] = true
+		objectType, name := shm.String(object.Type[:]), shm.String(object.Name[:])
+		if err := CheckObjectNames(objectType, name); err != nil {
+			return err
+		}
+		changes = append(changes, removeObjects(objectType, []string{name}, map[string]struct{}{name: {}}, object))
+	}
+	return publish(instance, options, change{
+		Check: func(old *layout.CpConfigGen) error {
+			for _, removal := range changes {
+				if err := removal.Check(old); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+		Put: func(m *build) error {
+			for _, removal := range changes {
+				if err := removal.Put(m); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	})
+}
+
+func removeObjects(objectType string, names []string, deleted map[string]struct{}, expected *layout.CpObject) change {
 	// The same removal serves the copy a publication builds and the
 	// published generation a cut empties.
 	remove := func(gen *layout.CpConfigGen) error {
@@ -353,7 +397,7 @@ func deleteObjects(instance *zone.Instance, objectType string, names []string, e
 		}
 		return nil
 	}
-	return publish(instance, options, change{
+	return change{
 		Check: func(old *layout.CpConfigGen) error {
 			for _, name := range names {
 				current := registry.LookupObject(&old.ObjectRegistry, objectType, name)
@@ -374,7 +418,7 @@ func deleteObjects(instance *zone.Instance, objectType string, names []string, e
 		},
 		Put: func(m *build) error { return remove(m.gen) },
 		Cut: remove,
-	})
+	}
 }
 
 // linkingModule returns the first module of the generation that links an

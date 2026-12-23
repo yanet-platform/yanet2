@@ -8,11 +8,12 @@
 struct packet;
 
 /*
- * Build the l3 state key of a packet: its source address and source port.
+ * Build a client-to-VIP key before encapsulation.
  *
- * The family byte plus the zero-padded address keep IPv4 and IPv6 flows
- * apart within one table; both port fields are stored little-endian. The
- * packet must carry a TCP or UDP transport header.
+ * The caller validates that the base IP and TCP or UDP headers fit in
+ * the first segment. Both ports use host byte order.
  */
 void
-l3s_key_of_packet(struct packet *packet, struct l3s_key *key);
+l3s_key_of_packet(
+	struct packet *packet, bool ports_present, struct l3s_key *key
+);

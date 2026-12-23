@@ -37,22 +37,27 @@ module_ectx_process(
 	const size_t packets_count = packet_front_input_count(packet_front);
 
 	const uint64_t input_bytes = packet_front_input_bytes(packet_front);
-	counter_add_packets_bytes(
-		module_ectx->rx_counter, packets_count, input_bytes
-	);
+	bool managed = module_ectx->rx_counter == NULL;
+	if (!managed) {
+		counter_add_packets_bytes(
+			module_ectx->rx_counter, packets_count, input_bytes
+		);
+	}
 
 	module_ectx->handler(dp_worker, module_ectx, packet_front);
 
-	counter_add_packets_bytes(
-		module_ectx->tx_counter,
-		packet_front_output_count(packet_front),
-		packet_front_output_bytes(packet_front)
-	);
-	counter_add_packets_bytes(
-		module_ectx->drop_counter,
-		packet_front_drop_count(packet_front) - drop_count,
-		packet_front_drop_bytes(packet_front) - drop_bytes
-	);
+	if (!managed) {
+		counter_add_packets_bytes(
+			module_ectx->tx_counter,
+			packet_front_output_count(packet_front),
+			packet_front_output_bytes(packet_front)
+		);
+		counter_add_packets_bytes(
+			module_ectx->drop_counter,
+			packet_front_drop_count(packet_front) - drop_count,
+			packet_front_drop_bytes(packet_front) - drop_bytes
+		);
+	}
 	counter_add_packets_bytes(
 		module_ectx->reschedule_counter,
 		packet_front_reschedule_count(packet_front) - reschedule_count,

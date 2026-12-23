@@ -1,14 +1,20 @@
 package l3b_test
 
 import (
-	"cmp"
 	"context"
+	"crypto/sha256"
+	"fmt"
+	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
+	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
+	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 	"net"
 	"net/netip"
 	"path/filepath"
 	"slices"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/gopacket/gopacket"
@@ -20,10 +26,9 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
-	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
@@ -33,7 +38,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
-	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
+	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 	moduleshm "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bshm"
 	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
 )
@@ -42,16 +47,26 @@ import (
 // and forward modules and both L3B object types.
 func nativeDataplane(t *testing.T) *nativetest.Dataplane {
 	t.Helper()
-	return nativetest.NewDataplane(t, nativetest.Config{
+	return nativeDataplaneWorkers(t, 1)
+}
+
+func nativeDataplaneWorkers(t *testing.T, workers int) *nativetest.Dataplane {
+	t.Helper()
+	return nativetest.NewDataplane(t, nativeWorkerConfig(workers))
+}
+
+func nativeWorkerConfig(workers int) nativetest.Config {
+	return nativetest.Config{
+		Workers:  workers,
 		CPMemory: uint64(128 * datasize.MB), Devices: []string{"port0"}, DeviceTypes: []string{"plain"},
-		Modules: []string{"l3b", "forward"}, ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table"},
-	})
+		Modules: []string{"l3b", "forward", "unrdup"}, ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table"},
+	}
 }
 
 // nativePipeline publishes, through an agent of its own, the chain the "test"
 // module configuration is reached through: L3B, then a forward sink to the
 // "port0" device. The module configuration is published first.
-func nativePipeline(t *testing.T, dataplane *nativetest.Dataplane) {
+func nativePipeline(t *testing.T, dataplane *nativetest.Dataplane, before ...cpconfig.ChainModuleConfig) {
 	t.Helper()
 	owner, err := agent.Attach(dataplane.Instance(), "topology", uint64(16*datasize.MB))
 	require.NoError(t, err)
@@ -62,22 +77,20 @@ func nativePipeline(t *testing.T, dataplane *nativetest.Dataplane) {
 	})
 	require.NoError(t, err)
 	require.NoError(t, cpconfig.UpdateModules(owner.Instance, []*layout.CpModule{sink}, options...))
-	require.NoError(t, cpconfig.UpdateFunctions(owner.Instance, []cpconfig.FunctionConfig{{Name: "test", Chains: []cpconfig.FunctionChainConfig{{Chain: cpconfig.ChainConfig{Name: "test", Modules: []cpconfig.ChainModuleConfig{{Type: "l3b", Name: "test"}, {Type: "forward", Name: "sink"}}}, Weight: 1}}}}, options...))
+	modules := append(before, cpconfig.ChainModuleConfig{Type: "l3b", Name: "test"}, cpconfig.ChainModuleConfig{Type: "forward", Name: "sink"})
+	require.NoError(t, cpconfig.UpdateFunctions(owner.Instance, []cpconfig.FunctionConfig{{Name: "test", Chains: []cpconfig.FunctionChainConfig{{Chain: cpconfig.ChainConfig{Name: "test", Modules: modules}, Weight: 1}}}}, options...))
 	require.NoError(t, cpconfig.UpdatePipelines(owner.Instance, []cpconfig.PipelineConfig{{Name: "test", Functions: []string{"test"}}, {Name: "out"}}, options...))
 	device, err := cpconfig.NewPlainDevice(owner, cpconfig.DeviceConfig{Name: "port0", Input: []cpconfig.DevicePipelineConfig{{Name: "test", Weight: 1}}, Output: []cpconfig.DevicePipelineConfig{{Name: "out", Weight: 1}}})
 	require.NoError(t, err)
 	require.NoError(t, cpconfig.UpdateDevices(owner.Instance, []*layout.CpDevice{device}, options...))
 }
 
-// Test_L3BModule_NativeRPCAndDataplane verifies that the production module
-// built in another mapping serves the v1 RPCs: for each address family an
-// admitted frame is forwarded to its real server, listed as a session and
-// counted, and a frame outside the source filter or every destination rule
-// is dropped and leaves no session.
+// Test_L3BModule_NativeRPCAndDataplane verifies that IPv4 and IPv6 pins
+// survive weight changes, descriptor replacement and session table growth.
 func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 	directory := t.TempDir()
 	t.Setenv(nativetest.KeepEnv, directory)
-	dataplane := nativeDataplane(t)
+	dataplane := nativeDataplaneWorkers(t, 2)
 	files, err := filepath.Glob(filepath.Join(directory, "*"))
 	require.NoError(t, err)
 	require.Len(t, files, 1)
@@ -85,11 +98,27 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 	config.MemoryPath = xcfg.MustNonEmptyString(files[0])
 	config.InstanceID = xcfg.NewRequired(uint32(0))
 	originalInstance := dataplane.Instance()
-	module, err := l3b.NewL3BModule(config, l3b.WithUpdateOptions(cpconfig.WithDelivery(dataplane.Deliver)))
+	domain, err := objectshm.ClockDomain()
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, module.Close()) })
+	type endpoint struct{ name, client, vip, real, source, outside string }
+	families := []endpoint{
+		{"svc4", "10.0.0.1", "192.0.2.100", "192.0.2.1", "198.51.100.1", "198.51.100.200"},
+		{"svc6", "2001:db8::1", "2001:db8:ffff::1", "2001:db8:2::1", "2001:db8:3::1", "2001:db8:1::1"},
+	}
+	joining := families[0]
+	joining.name = "https"
+	for _, tc := range append(families, joining) {
+		config.Health = append(config.Health, l3b.HealthAssignment{Principal: "l3b-operator", ID: tc.name, VS: tc.name, Revision: "revision", ClockDomain: domain, LeaseMs: 30000,
+			Checks: []l3b.HealthCheck{{ID: "probe", Retries: new(uint8(0)), MaxAgeMs: 30000}}})
+	}
+	config.Policy.SessionDefaultSlots = new(uint32(60))
+	config.Policy.MaxSessionSlots = new(uint32(1024))
+	options := cpconfig.WithDelivery(dataplane.Deliver)
+	module, err := l3b.NewL3BModule(config, l3b.WithUpdateOptions(options))
+	require.NoError(t, err)
+	dataplane.BindModule(t, module)
 	require.NotSame(t, originalInstance.Dp, module.NativeAgent().Instance.Dp)
-	require.NoError(t, dataplane.UseAllocatorMapping(module.NativeAgent().Instance))
+	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), nil, options))
 
 	listener := bufconn.Listen(1 << 20)
 	server := grpc.NewServer(grpc.WaitForHandlers(true))
@@ -100,55 +129,198 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 	connection, err := grpc.NewClient("passthrough:///l3b", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return listener.Dial() }))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, connection.Close()) })
-	client := l3bpb.NewL3BServiceClient(connection)
+	client := pb.NewL3BServiceClient(connection)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	requests := []*l3bpb.VirtualService{}
-	for _, family := range []string{"4", "6"} {
-		request := serviceWithRealServer("svc" + family)
-		request.SessionIndexSize = 64
-		request.SourceFilterRules = []*l3bpb.SourceFilterRule{{
-			Net4S:      []*commonpb.IPv4Network{commonpb.NewIPv4NetworkFrom4(xnetip.MustParseNetwork4("10.0.0.0/24"))},
-			Net6S:      []*commonpb.IPv6Network{commonpb.NewIPv6NetworkFrom6(xnetip.MustParseNetwork6("2001:db8::/64"))},
-			PortRanges: []*filterpb.PortRange{{From: 80, To: 80}},
-		}}
-		if family == "6" {
-			request.RealServers[0].DestinationAddress = net.ParseIP("2001:db8:2::1").To16()
-			request.RealServers[0].SourceNetwork = commonpb.NewIPNetworkFrom(xnetip.MustParseNetwork("2001:db8:3::/64"))
-		} else {
-			request.SessionTimeouts = &l3bpb.SessionTimeouts{Udp: 500}
-		}
-		_, err := client.CreateService(ctx, &l3bpb.CreateServiceRequest{Service: request})
+	permit := func(kind pb.Kind, name string) []byte {
+		t.Helper()
+		grant, err := client.PrepareCreate(ctx, &pb.PrepareCreateRequest{Kind: kind.Enum(), Name: name})
 		require.NoError(t, err)
-		_, err = client.UpdateRealServerState(ctx, &l3bpb.UpdateRealServerStateRequest{Service: request.Name, RealServerIndex: 0, Enabled: true})
-		require.NoError(t, err)
-		requests = append(requests, request)
+		return grant.GetPermit()
 	}
-	udp := []*filterpb.ProtoRange{{From: 17 << 8, To: 17<<8 | 255}}
-	rules := []*l3bpb.DestinationFilterRule{
-		{Service: "svc6", ProtoRanges: udp},
-		{Service: "svc4", Net4S: []*commonpb.IPv4Network{commonpb.NewIPv4NetworkFrom4(xnetip.MustParseNetwork4("192.0.2.0/24"))}, ProtoRanges: udp},
-		{Service: "svc6", Net6S: []*commonpb.IPv6Network{commonpb.NewIPv6NetworkFrom6(xnetip.MustParseNetwork6("2001:db8:ffff::/64"))}, ProtoRanges: udp},
-	}
-	_, err = client.UpdateModuleConfig(ctx, &l3bpb.UpdateModuleConfigRequest{Config: &l3bpb.ModuleConfig{Name: "test", DestinationFilterRules: rules}})
+	create := &pb.CreateServiceRequest{Name: "parent", Permit: permit(pb.Kind_KIND_SERVICE, "parent")}
+	_, err = client.CreateService(ctx, create)
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	create.PolicyRef = &pb.PolicyRef{Source: "test", Key: "allow"}
+	parent, err := client.CreateService(ctx, create)
 	require.NoError(t, err)
+	t.Log("missing policyRef: InvalidArgument; corrected CreateService accepted with the same permit")
+	parentRef := &pb.ObjectRef{Name: create.Name, Incarnation: parent.Accepted.Incarnation}
+	bindings := &pb.BindingList{}
+	addVS := func(tc endpoint, port uint32) {
+		t.Helper()
+		service := &pb.VirtualService{Name: tc.name, Parent: parentRef,
+			Key: &pb.VsKey{Vip: netip.MustParseAddr(tc.vip).AsSlice(), Port: &port}, Scheduler: pb.Scheduler_SCHEDULER_WRR.Enum(),
+			Reals: pb.NewRealList([]*pb.Real{{Key: &pb.RealKey{DestinationAddress: netip.MustParseAddr(tc.real).AsSlice()}, InitialWeight: new(uint32(1))}})}
+		if netip.MustParseAddr(tc.source).Is4() {
+			service.SourceBaseIpv4 = netip.MustParseAddr(tc.source).AsSlice()
+		} else {
+			service.SourceBaseIpv6 = netip.MustParseAddr(tc.source).AsSlice()
+		}
+		created, err := client.CreateVirtualService(ctx, &pb.CreateVirtualServiceRequest{Vs: service, Permit: permit(pb.Kind_KIND_VIRTUAL_SERVICE, tc.name)})
+		require.NoError(t, err)
+		ref := &pb.ObjectRef{Name: tc.name, Incarnation: created.GetAccepted().GetIncarnation()}
+		bindings.Members = append(bindings.Members, ref)
+		state, err := client.GetVirtualServiceStatus(ctx, &pb.GetVirtualServiceStatusRequest{Name: tc.name})
+		require.NoError(t, err)
+		require.EqualValues(t, 64, state.Page.VsState.FrontSlots)
+		real := state.Page.Reals[0].Real
+		_, err = client.UpdateRealServerState(ctx, &pb.UpdateRealServerStateRequest{Name: tc.name, ExpectedToken: created.GetAccepted().GetToken(), Targets: []*pb.SetState{{Real: real, Enabled: new(true)}}})
+		require.NoError(t, err)
+		open := &pb.OpenHealthStreamRequest{AssignmentId: []byte(tc.name), ActivationId: state.Page.VsState.HealthActivationId}
+		stream, err := client.OpenHealthStream(ctx, open)
+		require.NoError(t, err)
+		now, err := objectshm.MonotonicMillis()
+		require.NoError(t, err)
+		_, err = client.SubmitHealthView(ctx, &pb.SubmitHealthViewRequest{Context: &pb.HealthContext{AssignmentId: open.AssignmentId, ActivationId: open.ActivationId, StreamId: stream.StreamId, Seq: 1, ConfigRevision: []byte("revision")},
+			Checks: []*pb.CheckerEvidence{{Vs: ref, Real: real, CheckerId: []byte("probe"), ProbeId: []byte("first"), Success: new(true), ProbeStartedMs: now, ProbeCompletedMs: now}}})
+		require.NoError(t, err)
+	}
+	for _, tc := range families {
+		addVS(tc, 80)
+	}
+	cfg := &pb.ModuleConfig{Name: "test", Services: checkedService(t, client, parentRef, bindings.Members...)}
+	_, err = client.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequest{Config: cfg, Permit: permit(pb.Kind_KIND_MODULE_CONFIG, "test")})
+	require.NoError(t, err)
+	firstStatus, err := client.GetModuleConfigStatus(ctx, &pb.GetModuleConfigStatusRequest{Name: "test", Limit: 1})
+	require.NoError(t, err)
+	require.Equal(t, pb.Adoption_ADOPTION_NOT_APPLICABLE, firstStatus.Page.Adoption)
+	require.NotEmpty(t, firstStatus.Page.End.NextCursor)
+	require.Len(t, firstStatus.Page.Groups, 3)
 	nativePipeline(t, dataplane)
-	// The helper's clock stands still: a deadline is a fixed lifetime ahead.
-	require.NoError(t, dataplane.SetTime(time.Unix(1000, 0)))
-	for index, request := range requests {
-		// Each family names its admitted client and service address, and one
-		// address outside the source filter and outside every destination rule.
-		ipv6 := index != 0
-		source, destination := "10.0.0.1", "192.0.2.100"
-		outsideSource, outsideDestination := "10.1.0.1", "198.51.100.200"
-		if ipv6 {
-			source, destination = "2001:db8::1", "2001:db8:ffff::1"
-			outsideSource, outsideDestination = "2001:db9::1", "2001:db8:1::1"
+	lastStatus, err := client.GetModuleConfigStatus(ctx, &pb.GetModuleConfigStatusRequest{Name: "test", Limit: 2, Cursor: firstStatus.Page.End.NextCursor})
+	require.NoError(t, err)
+	require.True(t, lastStatus.Page.End.Complete)
+	require.Equal(t, pb.Adoption_ADOPTION_ADOPTED, lastStatus.Page.Adoption)
+	require.Len(t, lastStatus.Page.Workers, 1)
+	attached, err := client.GetModuleConfigStatus(ctx, &pb.GetModuleConfigStatusRequest{Name: "test", Limit: 1})
+	require.NoError(t, err)
+	require.Len(t, attached.Page.Workers, 1)
+	require.NotEqual(t, attached.Page.Workers[0].WorkerId, lastStatus.Page.Workers[0].WorkerId)
+	require.Equal(t, attached.Page.Cohort, lastStatus.Page.Cohort)
+	require.Equal(t, firstStatus.Page.AcceptedToken, lastStatus.Page.AcceptedToken)
+	require.NotEqual(t, firstStatus.Page.TargetPublication, lastStatus.Page.TargetPublication)
+	require.Len(t, lastStatus.Page.Groups, 1)
+	require.NotEqual(t, firstStatus.Page.Groups[2].SemanticId, lastStatus.Page.Groups[0].SemanticId)
+	require.Equal(t, lastStatus.Page.TargetPublication, lastStatus.Page.Groups[0].Provenance)
+	legacy, err := proto.Marshal(bindings)
+	require.NoError(t, err)
+	obsolete := proto.CloneOf(cfg)
+	obsolete.ProtoReflect().SetUnknown(protowire.AppendBytes(protowire.AppendTag(nil, 18, protowire.BytesType), legacy))
+	_, err = client.UpdateModuleConfig(ctx, &pb.UpdateModuleConfigRequest{Config: obsolete, ExpectedToken: firstStatus.Page.AcceptedToken})
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	t.Log("legacy field 18 mixed with valid Service bindings: InvalidArgument")
+	cfg.Metadata = new("changed")
+	updated, err := client.UpdateModuleConfig(ctx, &pb.UpdateModuleConfigRequest{
+		Config:        cfg,
+		ExpectedToken: firstStatus.Page.AcceptedToken,
+	})
+	require.NoError(t, err)
+	_, err = client.GetModuleConfigStatus(ctx, &pb.GetModuleConfigStatusRequest{Name: "test", Cursor: firstStatus.Page.End.NextCursor})
+	require.Equal(t, codes.Aborted, status.Code(err))
+	t.Log("module continuation survived topology publication and expired on accepted change")
+
+	probe := func(port uint16, forwarded bool) {
+		t.Helper()
+		frame := nativeFrame(t, false, layers.IPProtocolUDP, joining.client, joining.vip, 12345, port)
+		result, err := dataplane.Round(0, 0, frame)
+		require.NoError(t, err)
+		if forwarded {
+			require.Empty(t, result.Drop)
+			require.Len(t, result.Output, 1)
+		} else {
+			require.Len(t, result.Drop, 1)
+			require.Empty(t, result.Output)
 		}
-		udpLifetime := 60 * time.Second
-		if !ipv6 {
-			udpLifetime = 500 * time.Millisecond
+	}
+	probe(80, false)
+	t.Log("healthy confirmed VS :80 dropped traffic before the matching policy")
+	policyRequest := &pb.ApplyServicePolicyRequest{
+		Service: parentRef, ExpectedToken: parent.Accepted.Token,
+		Policy: &pb.PolicyBinding{PolicyRef: create.PolicyRef, Revision: "1", Rules: []*aclpb.Rule{
+			{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}},
+		}},
+	}
+	applied, err := client.ApplyServicePolicy(ctx, policyRequest)
+	require.NoError(t, err)
+	policyRequest.ExpectedPolicyToken = applied.PolicyToken
+	serviceState := func() *pb.SnapshotPage {
+		t.Helper()
+		r, err := client.GetService(ctx, &pb.GetServiceRequest{Name: create.Name})
+		require.NoError(t, err)
+		return r.Page
+	}
+	good := serviceState()
+	for _, kind := range []aclpb.ActionKind{aclpb.ActionKind_ACTION_KIND_LOG, aclpb.ActionKind_ACTION_KIND_CHECK_STATE, aclpb.ActionKind_ACTION_KIND_CREATE_STATE} {
+		request := proto.CloneOf(policyRequest)
+		request.Policy.Revision = "unsupported"
+		request.Policy.Rules[0].Actions[0].Kind = kind
+		_, err := client.ApplyServicePolicy(ctx, request)
+		require.Equal(t, codes.InvalidArgument, status.Code(err), kind)
+		require.True(t, proto.Equal(good, serviceState()))
+	}
+	t.Log("LOG, CHECK_STATE and CREATE_STATE rejected; accepted policy unchanged")
+	vlan := &aclpb.Rule{Kind: aclpb.RuleKind_RULE_KIND_L2}
+	vlan.ProtoReflect().SetUnknown([]byte{0x22, 4, 8, 1, 16, 1})
+	for _, rule := range []*aclpb.Rule{
+		vlan,
+		{Kind: aclpb.RuleKind_RULE_KIND_L4, SrcPortRanges: []*filterpb.PortRange{{From: 80, To: 80}}},
+		{Kind: aclpb.RuleKind_RULE_KIND_L4, DstPortRanges: []*filterpb.PortRange{{From: 80, To: 80}}},
+		{Kind: aclpb.RuleKind_RULE_KIND_L4, ProtoRanges: []*filterpb.ProtoRange{{From: 17 << 8, To: 17<<8 | 255}}},
+		{Kind: aclpb.RuleKind_RULE_KIND_L4, Fragment: &filterpb.Fragment{Kind: filterpb.FragmentKind_Frag}},
+	} {
+		request := proto.CloneOf(policyRequest)
+		request.Policy.Revision = "ignored"
+		rule.Actions = []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_DENY}}
+		request.Policy.Rules = []*aclpb.Rule{rule}
+		_, err := client.ApplyServicePolicy(ctx, request)
+		require.Equal(t, codes.InvalidArgument, status.Code(err))
+		require.True(t, proto.Equal(good, serviceState()))
+	}
+	unknown := proto.CloneOf(policyRequest.Policy)
+	unknown.Revision = "nested"
+	unknown.Rules[0].Fragment = &filterpb.Fragment{Kind: filterpb.FragmentKind_Any}
+	unknown.Rules[0].Fragment.ProtoReflect().SetUnknown([]byte{0x78, 1})
+	reserved := proto.CloneOf(policyRequest.Policy)
+	reserved.Revision = "missing:1"
+	for _, invalid := range []*pb.PolicyBinding{nil, {PolicyRef: create.PolicyRef, Revision: "empty"}, unknown, reserved} {
+		request := proto.CloneOf(policyRequest)
+		request.Policy = invalid
+		_, err = client.ApplyServicePolicy(ctx, request)
+		require.Equal(t, codes.InvalidArgument, status.Code(err))
+		require.True(t, proto.Equal(good, serviceState()))
+	}
+	t.Log("missing Policy and empty rules at a fresh revision: InvalidArgument; accepted Service and policy unchanged")
+	addVS(joining, 443)
+	probe(443, false)
+	cfg.Services = checkedService(t, client, parentRef, bindings.Members...)
+	pending, err := client.UpdateModuleConfig(ctx, &pb.UpdateModuleConfigRequest{Config: cfg, ExpectedToken: updated.Accepted.Token})
+	require.NoError(t, err)
+	probe(443, false)
+	admission, err := client.GetModuleConfigStatus(ctx, &pb.GetModuleConfigStatusRequest{Name: cfg.Name})
+	require.NoError(t, err)
+	admitAt, err := objectshm.MonotonicMillis()
+	require.NoError(t, err)
+	_, err = client.UpdateModuleConfig(ctx, &pb.UpdateModuleConfigRequest{
+		Config: cfg, ExpectedToken: pending.Accepted.Token, ExpectedPublication: admission.Page.TargetPublication, AdmitBeforeMs: new(admitAt + 10000),
+	})
+	require.NoError(t, err)
+	probe(443, true)
+	t.Log("healthy joining VS :443 dropped under allow policy until explicit confirmation, then forwarded")
+
+	for idx, family := range families {
+		ipv6 := idx != 0
+		source, destination, outsideDestination := family.client, family.vip, family.outside
+		objectName := fmt.Sprintf("vs-%x", sha256.Sum256([]byte(family.name)))
+		read := func(cursor []byte, limit uint32) *pb.SessionPage {
+			t.Helper()
+			result, err := client.ListSessions(ctx, &pb.ListSessionsRequest{Name: family.name, Cursor: cursor, Limit: limit})
+			require.NoError(t, err)
+			require.NoError(t, result.Page.Validate())
+			return result.Page
 		}
+		started, err := objectshm.MonotonicMillis()
+		require.NoError(t, err)
 		instance := dataplane.Instance()
 		admitted := nativeFrame(t, ipv6, layers.IPProtocolUDP, source, destination, 12345, 80)
 		result, err := dataplane.Round(0, 0, admitted)
@@ -156,16 +328,27 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 		require.Empty(t, result.Drop)
 		require.Len(t, result.Output, 1)
 		packet := gopacket.NewPacket(result.Output[0], layers.LayerTypeEthernet, gopacket.Default)
-		require.Equal(t, net.IP(request.RealServers[0].DestinationAddress).String(), packet.NetworkLayer().NetworkFlow().Dst().String())
-		page, err := client.ListSessions(ctx, &l3bpb.ListSessionsRequest{Service: request.Name, Limit: 1})
-		require.NoError(t, err)
-		require.Len(t, page.Sessions, 1)
-		require.EqualValues(t, 12345, page.Sessions[0].SourcePort)
-		require.Equal(t, request.RealServers[0].DestinationAddress, page.Sessions[0].RealAddress)
-		require.Equal(t, page.NowNs+uint64(udpLifetime), page.Sessions[0].ExpiresAt)
-		counts := nativeServiceCounts(t, instance, request.Name)
+		require.Equal(t, family.real, packet.NetworkLayer().NetworkFlow().Dst().String())
+		page := read(nil, 1)
+		require.Len(t, page.Records, 1)
+		require.EqualValues(t, 12345, page.Records[0].Key.GetClientPort())
+		require.Equal(t, netip.MustParseAddr(family.real).AsSlice(), page.Records[0].Real.Key.DestinationAddress)
+		require.GreaterOrEqual(t, page.Records[0].ExpiresAtMs, started+60000)
+		require.LessOrEqual(t, page.Records[0].ExpiresAtMs, page.NowMs+60000)
+		counts := nativeServiceCounts(t, instance, objectName)
 		require.EqualValues(t, 1, counts["incoming"])
-		require.EqualValues(t, 1, counts["real/0"])
+		realCounter := fmt.Sprintf("real/%x", page.Records[0].Real.Incarnation)
+		require.EqualValues(t, 1, counts[realCounter])
+		observed, err := client.GetVirtualServiceStatus(ctx, &pb.GetVirtualServiceStatusRequest{Name: family.name})
+		require.NoError(t, err)
+		require.Len(t, observed.Page.Groups, 2)
+		forwarded := len(result.Output[0])
+		for position, group := range observed.Page.Groups {
+			require.Equal(t, pb.Availability_AVAILABILITY_AVAILABLE, group.Availability)
+			require.Equal(t, observed.Page.VsState.Publication, group.Provenance)
+			require.EqualValues(t, 1, group.Values[0].GetPackets())
+			require.EqualValues(t, []int{len(admitted), forwarded}[position], group.Values[0].GetBytes())
+		}
 		// A session is keyed by source address and port, and every refused
 		// frame comes from another source port than the admitted session, so
 		// no session answers it before the refusal is reached.
@@ -176,140 +359,497 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 			port                uint16
 			moved               []string
 		}{
-			{"service port outside the source filter", layers.IPProtocolUDP, source, destination, 81, []string{"filter_rejected", "incoming"}},
-			{"source address outside the source filter", layers.IPProtocolUDP, outsideSource, destination, 80, []string{"filter_rejected", "incoming"}},
-			{"protocol outside every destination rule", layers.IPProtocolTCP, source, destination, 80, nil},
+			{"port outside every binding", layers.IPProtocolUDP, source, destination, 81, nil},
 			{"destination outside every destination rule", layers.IPProtocolUDP, source, outsideDestination, 80, nil},
 		} {
 			result, err := dataplane.Round(0, 0, nativeFrame(t, ipv6, tc.protocol, tc.source, tc.destination, 23456, tc.port))
 			require.NoError(t, err)
 			require.Empty(t, result.Output, tc.name)
 			require.Len(t, result.Drop, 1, tc.name)
-			moved := nativeServiceCounts(t, instance, request.Name)
+			moved := nativeServiceCounts(t, instance, objectName)
 			require.Equal(t, tc.moved, movedCounters(counts, moved), tc.name)
 			counts = moved
 		}
-		unchanged, err := client.ListSessions(ctx, &l3bpb.ListSessionsRequest{Service: request.Name, Limit: 10})
-		require.NoError(t, err)
-		require.Equal(t, page.Sessions, unchanged.Sessions, "a refused flow leaves no session")
-
-		// A TCP flow of the admitted client is pinned like the UDP one.
-		tcpRule := &l3bpb.DestinationFilterRule{Service: request.Name, ProtoRanges: []*filterpb.ProtoRange{{From: 6 << 8, To: 6<<8 | 255}}}
-		if ipv6 {
-			tcpRule.Net6S = []*commonpb.IPv6Network{commonpb.NewIPv6NetworkFrom6(xnetip.MustParseNetwork6("2001:db8:ffff::/64"))}
-		} else {
-			tcpRule.Net4S = []*commonpb.IPv4Network{commonpb.NewIPv4NetworkFrom4(xnetip.MustParseNetwork4("192.0.2.0/24"))}
-		}
-		_, err = client.UpdateModuleConfig(ctx, &l3bpb.UpdateModuleConfigRequest{Config: &l3bpb.ModuleConfig{Name: "test", DestinationFilterRules: append(slices.Clone(rules), tcpRule)}})
-		require.NoError(t, err)
+		unchanged := read(nil, 10)
+		require.Len(t, unchanged.Records, 1)
+		require.True(t, proto.Equal(page.Records[0], unchanged.Records[0]))
 		syn := nativeFrame(t, ipv6, layers.IPProtocolTCP, source, destination, 54321, 80)
-		result, err = dataplane.Round(0, 0, syn)
+		result, err = dataplane.Round(1, 0, syn)
 		require.NoError(t, err)
 		require.Empty(t, result.Drop)
 		require.Len(t, result.Output, 1)
+		combined, err := client.GetVirtualServiceStatus(ctx, &pb.GetVirtualServiceStatusRequest{Name: family.name})
+		require.NoError(t, err)
+		require.Len(t, combined.Page.Groups, 2)
+		require.Equal(t, observed.Page.Groups[1].AccumulationId, combined.Page.Groups[1].AccumulationId)
+		require.EqualValues(t, 2, combined.Page.Groups[1].Values[0].GetPackets())
+		forwarded += len(result.Output[0])
+		require.EqualValues(t, forwarded, combined.Page.Groups[1].Values[0].GetBytes())
 
 		// The helper maps the file a second time. The real's counter
 		// resolves in that mapping, and both flows keep passing and
 		// counting through their pins once the ring no longer offers the
 		// real.
-		_, err = client.UpdateRealServerWeight(ctx, &l3bpb.UpdateRealServerWeightRequest{Service: request.Name, RealServerIndex: 0, Weight: 0})
+		current, err := client.GetVirtualService(ctx, &pb.GetVirtualServiceRequest{Name: family.name})
+		require.NoError(t, err)
+		descriptor, _, _, err := pb.DecodeVirtualServiceExport(current.Page.Chunk)
+		require.NoError(t, err)
+		require.EqualValues(t, 1024, descriptor.GetMaxSessionSlots())
+		weighted, err := client.UpdateRealServerWeight(ctx, &pb.UpdateRealServerWeightRequest{Name: family.name, ExpectedToken: current.Page.Accepted.Token, Targets: []*pb.SetWeight{{Real: page.Records[0].Real, Weight: new(uint32(0))}}})
 		require.NoError(t, err)
 		sent := map[string][2]uint64{}
-		for _, name := range []string{"incoming", "real/0"} {
-			sent[name] = nativeServiceAmounts(t, instance, request.Name, name)
+		traffic := []string{"forwarded", "incoming", realCounter, realCounter + "/incoming"}
+		for _, name := range traffic {
+			sent[name] = nativeServiceAmounts(t, instance, objectName, name)
 		}
-		counts = nativeServiceCounts(t, instance, request.Name)
+		counts = nativeServiceCounts(t, instance, objectName)
 		for _, frame := range [][]byte{admitted, syn} {
 			result, err = dataplane.Round(0, 0, frame)
 			require.NoError(t, err)
 			require.Empty(t, result.Drop)
 			require.Len(t, result.Output, 1)
 		}
-		moved := nativeServiceCounts(t, instance, request.Name)
-		require.Equal(t, []string{"incoming", "real/0"}, movedCounters(counts, moved))
+		moved := nativeServiceCounts(t, instance, objectName)
+		require.Equal(t, traffic, movedCounters(counts, moved))
 		counts = moved
-		for _, name := range []string{"incoming", "real/0"} {
-			amounts := nativeServiceAmounts(t, instance, request.Name, name)
-			require.Equal(t, [2]uint64{2, uint64(len(admitted) + len(syn))},
+		for _, name := range traffic {
+			amounts := nativeServiceAmounts(t, instance, objectName, name)
+			length := len(admitted) + len(syn)
+			if name == realCounter || name == "forwarded" {
+				length = forwarded
+			}
+			require.Equal(t, [2]uint64{2, uint64(length)},
 				[2]uint64{amounts[0] - sent[name][0], amounts[1] - sent[name][1]}, name)
 		}
 
-		// Page through both pins and check their deadlines against the clock.
-		first, err := client.ListSessions(ctx, &l3bpb.ListSessionsRequest{Service: request.Name, Limit: 1})
+		first := read(nil, 1)
+		require.Len(t, first.Records, 1)
+		require.NotEmpty(t, first.NextCursor)
+		previous := read(first.NextCursor, 1)
+		require.Len(t, previous.Records, 1)
+		descriptor.Metadata = new("updated")
+		descriptor.SessionTimeouts = &pb.SessionTimeouts{
+			Tcp:            new(uint32(9000)),
+			TcpSyn:         new(uint32(0)),
+			TcpEstablished: new(uint32(321)),
+			TcpTimeWait:    new(uint32(765)),
+		}
+		replaced, err := client.UpdateVirtualService(ctx, &pb.UpdateVirtualServiceRequest{Vs: descriptor, ExpectedToken: weighted.GetAccepted().GetToken()})
 		require.NoError(t, err)
-		require.Len(t, first.Sessions, 1)
-		require.NotZero(t, first.NextCursor)
-		second, err := client.ListSessions(ctx, &l3bpb.ListSessionsRequest{Service: request.Name, Cursor: first.NextCursor, Limit: 1})
+		second := read(first.NextCursor, 1)
+		require.True(t, second.Complete)
+		require.Len(t, second.Records, 1)
+		require.EqualValues(t, 54321, second.Records[0].Key.GetClientPort())
+		require.Equal(t, previous.Records[0].ExpiresAtMs, second.Records[0].ExpiresAtMs)
+		require.Equal(t, counts, nativeServiceCounts(t, instance, objectName))
+		grown, err := client.ResizeVirtualServiceSessions(ctx, &pb.ResizeVirtualServiceSessionsRequest{Name: family.name, ExpectedToken: replaced.GetAccepted().GetToken(), NewSlots: new(uint32(65))})
 		require.NoError(t, err)
-		require.Len(t, second.Sessions, 1)
-		// A full page ends with a cursor; an empty page ends the listing.
-		last, err := client.ListSessions(ctx, &l3bpb.ListSessionsRequest{Service: request.Name, Cursor: second.NextCursor, Limit: 1})
-		require.NoError(t, err)
-		require.Empty(t, last.Sessions)
-		require.Zero(t, last.NextCursor)
-		pinned := byPort(first.Sessions, second.Sessions)
-		require.Equal(t, []uint32{12345, 54321}, []uint32{pinned[0].SourcePort, pinned[1].SourcePort})
-		require.Equal(t, first.NowNs+uint64(udpLifetime), pinned[0].ExpiresAt)
-		require.Equal(t, first.NowNs+uint64(60*time.Second), pinned[1].ExpiresAt)
-
-		// The replacement keeps the table: the pins, their counters and the
-		// pinned traffic survive it.
-		replacement := proto.Clone(request).(*l3bpb.VirtualService)
-		replacement.HashMask = 7
-		_, err = client.UpdateService(ctx, &l3bpb.UpdateServiceRequest{Service: replacement})
-		require.NoError(t, err)
-		kept, err := client.ListSessions(ctx, &l3bpb.ListSessionsRequest{Service: request.Name, Limit: 10})
-		require.NoError(t, err)
-		require.Equal(t, pinned, byPort(kept.Sessions))
-		require.Equal(t, counts, nativeServiceCounts(t, instance, request.Name))
+		require.NotEqual(t, replaced.GetAccepted().GetToken(), grown.GetAccepted().GetToken())
+		_, err = client.ListSessions(ctx, &pb.ListSessionsRequest{Name: family.name, Cursor: first.NextCursor})
+		require.Equal(t, codes.Aborted, status.Code(err))
+		back := read(nil, 10)
+		require.Len(t, back.Records, 2)
+		require.Equal(t, pb.LayerRole_LAYER_ROLE_BACK, back.Records[0].LayerRole)
+		require.Equal(t, first.Records[0].LayerId, back.Records[0].LayerId)
 		result, err = dataplane.Round(0, 0, admitted)
 		require.NoError(t, err)
 		require.Empty(t, result.Drop)
 		require.Len(t, result.Output, 1)
 
-		if !ipv6 {
-			deadline := time.Unix(0, int64(pinned[0].ExpiresAt))
-			require.NoError(t, dataplane.SetTime(deadline.Add(-time.Nanosecond)))
-			beforeDeadline, err := client.ListSessions(ctx, &l3bpb.ListSessionsRequest{Service: request.Name, Limit: 10})
-			require.NoError(t, err)
-			require.Equal(t, pinned, byPort(beforeDeadline.Sessions))
-			require.NoError(t, dataplane.SetTime(deadline))
-			atDeadline, err := client.ListSessions(ctx, &l3bpb.ListSessionsRequest{Service: request.Name, Limit: 10})
-			require.NoError(t, err)
-			require.Equal(t, pinned[1:], atDeadline.Sessions)
-		}
-
-		// Past its deadline a session leaves the listing.
-		require.NoError(t, dataplane.SetTime(time.Unix(0, int64(first.NowNs)).Add(61*time.Second)))
-		expired, err := client.ListSessions(ctx, &l3bpb.ListSessionsRequest{Service: request.Name, Limit: 10})
-		require.NoError(t, err)
-		require.Empty(t, expired.Sessions)
-		_, err = client.DeleteService(ctx, &l3bpb.DeleteServiceRequest{Name: request.Name})
+		promoted := read(nil, 10)
+		require.Len(t, promoted.Records, 3)
+		require.Equal(t, pb.LayerRole_LAYER_ROLE_FRONT, promoted.Records[0].LayerRole)
+		require.True(t, proto.Equal(first.Records[0].Real, promoted.Records[0].Real))
+		require.True(t, proto.Equal(back.Records[0], promoted.Records[1]))
+		_, err = client.DeleteVirtualService(ctx, &pb.DeleteVirtualServiceRequest{Name: family.name, ExpectedToken: grown.GetAccepted().GetToken()})
 		require.Equal(t, codes.FailedPrecondition, status.Code(err))
+
+		_, err = client.UpdateRealServerWeight(ctx, &pb.UpdateRealServerWeightRequest{
+			Name:          family.name,
+			ExpectedToken: grown.GetAccepted().GetToken(),
+			Targets:       []*pb.SetWeight{{Real: page.Records[0].Real, Weight: new(uint32(1))}},
+		})
+		require.NoError(t, err)
+		// A separate flow keeps the earlier physical front and back copies out of the comparison.
+		const clientPort = 45678
+		deadline := func() uint64 {
+			t.Helper()
+			snapshot := read(nil, 10)
+			require.True(t, snapshot.Complete)
+			for _, record := range snapshot.Records {
+				if record.Key.GetClientPort() == clientPort {
+					require.Greater(t, record.ExpiresAtMs, snapshot.NowMs)
+					return record.ExpiresAtMs
+				}
+			}
+			return 0
+		}
+		sendTCP := func(flags layers.TCP, lifetime uint64) uint64 {
+			t.Helper()
+			frame := nativeFrame(t, ipv6, layers.IPProtocolTCP, source, destination, clientPort, 80)
+			packet := gopacket.NewPacket(frame, layers.LayerTypeEthernet, gopacket.Default)
+			transport := packet.TransportLayer().(*layers.TCP)
+			transport.SYN, transport.ACK, transport.FIN = flags.SYN, flags.ACK, flags.FIN
+			require.NoError(t, transport.SetNetworkLayerForChecksum(packet.NetworkLayer()))
+			buffer := gopacket.NewSerializeBuffer()
+			require.NoError(t, gopacket.SerializePacket(buffer, gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}, packet))
+			before, err := objectshm.MonotonicMillis()
+			require.NoError(t, err)
+			result, err := dataplane.Round(1, 0, buffer.Bytes())
+			require.NoError(t, err)
+			after, err := objectshm.MonotonicMillis()
+			require.NoError(t, err)
+			require.Empty(t, result.Drop)
+			require.Len(t, result.Output, 1)
+			expires := deadline()
+			if lifetime == 0 {
+				require.Zero(t, expires)
+			} else {
+				require.GreaterOrEqual(t, expires, before+lifetime)
+				require.LessOrEqual(t, expires, after+lifetime)
+			}
+			return expires
+		}
+		sendTCP(layers.TCP{ACK: true}, 321)
+		closing := sendTCP(layers.TCP{FIN: true, ACK: true}, 765)
+		require.Equal(t, closing, deadline())
+		// A new SYN replaces even a live pin. Its explicit zero overrides the common lifetime.
+		sendTCP(layers.TCP{SYN: true}, 0)
+		expires := sendTCP(layers.TCP{ACK: true}, 321)
+		now, err := objectshm.MonotonicMillis()
+		require.NoError(t, err)
+		if expires > now {
+			time.Sleep(time.Duration(expires-now) * time.Millisecond)
+		}
+		require.Zero(t, deadline())
+		t.Logf("%s: SYN 0 replaced live FIN 765, established 321 expired without traffic", family.name)
+	}
+	// Both UDP pins survive the shared policy switch. The destination is 80, not 12345.
+	any4 := []*commonpb.IPv4Network{{Addr: &commonpb.IPv4Address{}, Mask: &commonpb.IPv4Address{}}}
+	any6 := []*commonpb.IPv6Network{{Addr: &commonpb.IPv6Address{}, Mask: &commonpb.IPv6Address{}}}
+	ports := []*filterpb.PortRange{{From: 12345, To: 12345}}
+	allPorts := []*filterpb.PortRange{{To: 65535}}
+	rule := &aclpb.Rule{
+		Kind:     aclpb.RuleKind_RULE_KIND_L4,
+		Sources4: any4, Destinations4: any4, Sources6: any6, Destinations6: any6,
+		Transports: []*aclpb.Transport{{Protocol: &aclpb.Transport_Udp{Udp: &aclpb.Udp{}}}}, SrcPortRanges: ports, DstPortRanges: allPorts,
+		Counter: "blocked", Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_COUNT}, {Kind: aclpb.ActionKind_ACTION_KIND_DENY}},
+	}
+	moduleBefore, err := client.GetModuleConfig(ctx, &pb.GetModuleConfigRequest{Name: "test"})
+	require.NoError(t, err)
+	policyRequest.Policy.Revision = "2"
+	pass := &aclpb.Rule{
+		Kind:     aclpb.RuleKind_RULE_KIND_L3,
+		Sources4: any4, Destinations4: any4, Sources6: any6, Destinations6: any6,
+		ProtoRanges: []*filterpb.ProtoRange{{To: 255}},
+		Actions:     policyRequest.Policy.Rules[0].Actions,
+	}
+	policyRequest.Policy.Rules = []*aclpb.Rule{rule, pass}
+	deny, err := client.ApplyServicePolicy(ctx, policyRequest)
+	require.NoError(t, err)
+	published, err := client.GetServiceStatus(ctx, &pb.GetServiceStatusRequest{Name: "parent"})
+	require.NoError(t, err)
+	require.NotEmpty(t, published.Page.TargetPublication)
+	_, err = client.ApplyServicePolicy(ctx, policyRequest)
+	require.Equal(t, codes.Aborted, status.Code(err))
+	policyRequest.ExpectedPolicyToken = deny.PolicyToken
+	pass.Fragment = &filterpb.Fragment{Kind: filterpb.FragmentKind_Any}
+	same, err := client.ApplyServicePolicy(ctx, policyRequest)
+	require.NoError(t, err)
+	require.Equal(t, deny.PolicyToken, same.PolicyToken)
+	for idx, family := range families {
+		frame := nativeFrame(t, idx != 0, layers.IPProtocolUDP, family.client, family.vip, 12345, 80)
+		before, err := client.ListSessions(ctx, &pb.ListSessionsRequest{Name: family.name})
+		require.NoError(t, err)
+		require.NotEmpty(t, before.Page.Records)
+		result, err := dataplane.Round(0, 0, frame)
+		require.NoError(t, err)
+		require.Len(t, result.Drop, 1)
+		require.Empty(t, result.Output)
+		after, err := client.ListSessions(ctx, &pb.ListSessionsRequest{Name: family.name})
+		require.NoError(t, err)
+		require.True(t, proto.Equal(before.Page.Records[0], after.Page.Records[0]))
+	}
+	observed, err := client.GetServiceStatus(ctx, &pb.GetServiceStatusRequest{Name: "parent"})
+	require.NoError(t, err)
+	require.Equal(t, published.Page.TargetPublication, observed.Page.TargetPublication)
+	t.Log("stale policy token aborted; normalized replay retained policy token and publication")
+	require.NotEmpty(t, observed.Page.Groups)
+	counter := observed.Page.Groups[0]
+	require.Equal(t, deny.PolicyToken, counter.AccumulationId)
+	require.Equal(t, "blocked", counter.Values[0].Metric)
+	require.EqualValues(t, len(families), counter.Values[0].GetPackets())
+	require.Positive(t, counter.Values[0].GetBytes())
+	good = serviceState()
+	rule.SrcPortRanges, rule.DstPortRanges = allPorts, ports
+	_, err = client.ApplyServicePolicy(ctx, policyRequest)
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	require.True(t, proto.Equal(good, serviceState()))
+	probe(80, false)
+	t.Log("immutable revision conflict: InvalidArgument; previous deny still enforced")
+	policyRequest.Policy.Revision = "3"
+	replaced, err := client.ApplyServicePolicy(ctx, policyRequest)
+	require.NoError(t, err)
+	for idx, family := range families {
+		result, err := dataplane.Round(0, 0, nativeFrame(t, idx != 0, layers.IPProtocolUDP, family.client, family.vip, 12345, 80))
+		require.NoError(t, err)
+		require.Len(t, result.Output, 1)
+	}
+	policyRequest.ExpectedPolicyToken = replaced.PolicyToken
+	policyRequest.Policy.Revision = "l2-first"
+	policyRequest.Policy.Rules = []*aclpb.Rule{
+		{Kind: aclpb.RuleKind_RULE_KIND_L2, Counter: "first", Actions: rule.Actions},
+		pass,
+	}
+	firstMatch, err := client.ApplyServicePolicy(ctx, policyRequest)
+	require.NoError(t, err)
+	for idx, family := range families {
+		result, err := dataplane.Round(0, 0, nativeFrame(t, idx != 0, layers.IPProtocolUDP, family.client, family.vip, 12345, 80))
+		require.NoError(t, err)
+		require.Len(t, result.Drop, 1)
+		require.Empty(t, result.Output)
+	}
+	firstPolicyStatus, err := client.GetServiceStatus(ctx, &pb.GetServiceStatusRequest{Name: "parent"})
+	require.NoError(t, err)
+	require.NotEmpty(t, firstPolicyStatus.Page.Groups)
+	firstCounter := firstPolicyStatus.Page.Groups[0]
+	require.Equal(t, firstMatch.PolicyToken, firstCounter.AccumulationId)
+	require.Equal(t, "first", firstCounter.Values[0].Metric)
+	require.EqualValues(t, len(families), firstCounter.Values[0].GetPackets())
+	require.Positive(t, firstCounter.Values[0].GetBytes())
+	policyRequest.ExpectedPolicyToken = firstMatch.PolicyToken
+	policyRequest.Policy = &pb.PolicyBinding{PolicyRef: create.PolicyRef, Revision: "empty", DenyAll: new(true)}
+	explicit, err := client.ApplyServicePolicy(ctx, policyRequest)
+	require.NoError(t, err)
+	require.NotEqual(t, replaced.PolicyToken, explicit.PolicyToken)
+	reasons := func() map[string]uint64 {
+		t.Helper()
+		reply, err := client.GetModuleConfigStatus(ctx, &pb.GetModuleConfigStatusRequest{Name: "test"})
+		require.NoError(t, err)
+		counts := map[string]uint64{}
+		for _, group := range reply.Page.Groups {
+			if string(group.SemanticId) == "module:reasons" {
+				for _, value := range group.Values {
+					counts[value.Metric] = value.GetPackets()
+				}
+			}
+		}
+		require.Contains(t, counts, "policy_denied")
+		require.Contains(t, counts, "acquisition")
+		return counts
+	}
+	beforeDeny := reasons()
+	probe(80, false)
+	afterDeny := reasons()
+	require.Equal(t, beforeDeny["acquisition"], afterDeny["acquisition"])
+	require.EqualValues(t, 1, afterDeny["policy_denied"]-beforeDeny["policy_denied"])
+	moduleAfter, err := client.GetModuleConfig(ctx, &pb.GetModuleConfigRequest{Name: "test"})
+	require.NoError(t, err)
+	require.True(t, proto.Equal(moduleBefore, moduleAfter))
+	t.Log("explicit deny_all at the previously rejected empty revision accepted and enforced on a live pin")
+
+	rule.DstPortRanges = []*filterpb.PortRange{{From: 80, To: 80}}
+	rule.Counter = "wildcard"
+	rule.Actions[1].Kind = aclpb.ActionKind_ACTION_KIND_PASS
+	policyRequest.ExpectedPolicyToken = explicit.PolicyToken
+	policyRequest.Policy = &pb.PolicyBinding{PolicyRef: create.PolicyRef, Rules: []*aclpb.Rule{rule}}
+	restricted := proto.CloneOf(rule)
+	restricted.SrcPortRanges = ports
+	policyRequest.Policy.Revision = "restricted-pass"
+	policyRequest.Policy.Rules = []*aclpb.Rule{restricted}
+	bound, err := client.ApplyServicePolicy(ctx, policyRequest)
+	require.NoError(t, err)
+	policyRequest.ExpectedPolicyToken = bound.PolicyToken
+	for idx, family := range families {
+		for _, src := range []uint16{12345, 23456} {
+			frame := nativeFrame(t, idx != 0, layers.IPProtocolUDP, family.client, family.vip, src, 80)
+			result, err := dataplane.Round(0, 0, frame)
+			require.NoError(t, err)
+			if src == 12345 {
+				require.Len(t, result.Output, 1)
+				require.Empty(t, result.Drop)
+			} else {
+				require.Len(t, result.Drop, 1)
+				require.Empty(t, result.Output)
+			}
+		}
+	}
+	policyRequest.Policy.Rules = []*aclpb.Rule{rule}
+	for _, revision := range []string{"count-pass", "count-only"} {
+		policyRequest.Policy.Revision = revision
+		if revision == "count-only" {
+			rule.Actions = rule.Actions[:1]
+		}
+		bound, err := client.ApplyServicePolicy(ctx, policyRequest)
+		require.NoError(t, err)
+		policyRequest.ExpectedPolicyToken = bound.PolicyToken
+		var bytesSeen int
+		for idx, family := range families {
+			for _, src := range []uint16{23456, 54321} {
+				frame := nativeFrame(t, idx != 0, layers.IPProtocolUDP, family.client, family.vip, src, 80)
+				bytesSeen += len(frame)
+				result, err := dataplane.Round(0, 0, frame)
+				require.NoError(t, err)
+				if revision == "count-only" {
+					require.Len(t, result.Drop, 1)
+					require.Empty(t, result.Output)
+				} else {
+					require.Empty(t, result.Drop)
+					require.Len(t, result.Output, 1)
+				}
+			}
+		}
+		status, err := client.GetServiceStatus(ctx, &pb.GetServiceStatusRequest{Name: "parent"})
+		require.NoError(t, err)
+		require.NotEmpty(t, status.Page.Groups)
+		group := status.Page.Groups[0]
+		require.Equal(t, bound.PolicyToken, group.AccumulationId)
+		require.NotEmpty(t, group.Values)
+		require.Equal(t, "wildcard", group.Values[0].Metric)
+		require.EqualValues(t, 2*len(families), group.Values[0].GetPackets())
+		require.EqualValues(t, bytesSeen, group.Values[0].GetBytes())
+		t.Logf("%s: IPv4/IPv6 UDP 23456 and 54321 -> :80, no source constraint, %d packets, %d bytes", revision, group.Values[0].GetPackets(), bytesSeen)
+	}
+
+	specific := proto.CloneOf(rule)
+	specific.Counter = "specific"
+	specific.SrcPortRanges = ports
+	policyRequest.Policy.Revision = "paged"
+	policyRequest.Policy.Rules = []*aclpb.Rule{specific, rule}
+	paged, err := client.ApplyServicePolicy(ctx, policyRequest)
+	require.NoError(t, err)
+	var lengths []int
+	for idx, family := range families {
+		frame := nativeFrame(t, idx != 0, layers.IPProtocolUDP, family.client, family.vip, []uint16{12345, 23456}[idx], 80)
+		lengths = append(lengths, len(frame))
+		for range idx + 1 {
+			result, err := dataplane.Round(0, 0, frame)
+			require.NoError(t, err)
+			require.Len(t, result.Drop, 1)
+		}
+	}
+	request := &pb.GetServiceStatusRequest{Name: "parent", Limit: 1}
+	for idx, metric := range []string{"specific", "wildcard"} {
+		page, err := client.GetServiceStatus(ctx, request)
+		require.NoError(t, err)
+		require.Len(t, page.Page.Groups, 1)
+		group := page.Page.Groups[0]
+		require.Equal(t, paged.PolicyToken, group.AccumulationId)
+		require.Equal(t, []byte("acl:"+metric), group.SemanticId)
+		require.Len(t, group.Values, 1)
+		require.Equal(t, metric, group.Values[0].Metric)
+		require.EqualValues(t, idx+1, group.Values[0].GetPackets())
+		require.EqualValues(t, (idx+1)*lengths[idx], group.Values[0].GetBytes())
+		if idx == 0 {
+			request.Cursor = page.Page.End.NextCursor
+			require.NotEmpty(t, request.Cursor)
+		}
 	}
 }
 
-// byPort returns the session records sorted by source port.
-func byPort(pages ...[]*l3bpb.SessionRecord) []*l3bpb.SessionRecord {
-	var records []*l3bpb.SessionRecord
-	for _, page := range pages {
-		records = append(records, page...)
+// Test_L3BModule_FlowIdentity verifies that only eligible, identical real
+// incarnations retain a pin and a mixed VS separates TCP from UDP.
+func Test_L3BModule_FlowIdentity(t *testing.T) {
+	dataplane := nativeDataplane(t)
+	owner, err := agent.Attach(dataplane.Instance(), "l3b", 32<<20)
+	require.NoError(t, err)
+	delivery := cpconfig.WithDelivery(dataplane.Deliver)
+	table, err := objectshm.NewSessionTable(owner, "svc", 1, 64, 4)
+	require.NoError(t, err)
+	real := objectshm.RealServer{
+		Type: objectshm.IPv4, DestinationAddress: netip.MustParseAddr("192.0.2.1"),
+		SourceNet: xnetip.MustParseNetwork("198.51.100.1/32"), Incarnation: [32]byte{1}, EligibleUntilMs: ^uint64(0),
 	}
-	slices.SortFunc(records, func(a, b *l3bpb.SessionRecord) int { return cmp.Compare(a.SourcePort, b.SourcePort) })
-	return records
+	config := objectshm.VirtualServiceConfig{
+		SourceFilterRules: []objectshm.SourceFilterRule{{Net4s: []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}}},
+		Flags:             objectshm.PureL3, RingCapacity: 1,
+	}
+	publish := func() *objectshm.VirtualService {
+		t.Helper()
+		config.RealServers = []objectshm.RealServer{real}
+		service, err := objectshm.NewVirtualService(owner, "svc", config, table)
+		require.NoError(t, err)
+		allowNativePackets(t, owner, service)
+		require.NoError(t, service.SetRealServerState(0, true))
+		require.NoError(t, service.UpdateRing([]uint32{0}))
+		require.NoError(t, cpconfig.UpdateObjects(owner.Instance, []*layout.CpObject{service.Object(), table.Object()}, delivery))
+		return service
+	}
+	service := publish()
+	module, err := moduleshm.NewConfig(owner, "test", []moduleshm.DestinationFilterRule{{
+		VirtualService: "svc", Net4s: []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+		ProtoRanges: filter.ProtoRanges{{From: 6 << 8, To: 6<<8 | 255}, {From: 17 << 8, To: 17<<8 | 255}},
+	}})
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateModules(owner.Instance, []*layout.CpModule{module}, delivery))
+	nativePipeline(t, dataplane)
+	send := func(protocol layers.IPProtocol, port uint16, accepted bool) {
+		t.Helper()
+		frame := nativeFrame(t, false, protocol, "10.0.0.1", "192.0.2.100", port, port)
+		result, err := dataplane.Round(0, 0, frame)
+		require.NoError(t, err)
+		require.Equal(t, accepted, len(result.Output) == 1)
+		require.Equal(t, !accepted, len(result.Drop) == 1)
+	}
+	send(layers.IPProtocolTCP, 80, true)
+	require.NoError(t, service.UpdateRing(nil))
+	send(layers.IPProtocolTCP, 81, true)
+	send(layers.IPProtocolUDP, 80, false)
+	require.NoError(t, service.UpdateRing([]uint32{0}))
+	send(layers.IPProtocolUDP, 80, true)
+	rows, _, _, err := service.ReadSessions(owner.Instance, 0, 10)
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	require.ElementsMatch(t, []byte{6, 17}, []byte{rows[0].Transport, rows[1].Transport})
+	for _, row := range rows {
+		require.False(t, row.PortsPresent)
+		require.Zero(t, row.SourcePort)
+		require.Zero(t, row.VIPPort)
+		require.Equal(t, "192.0.2.100", row.VIPAddress.String())
+		require.False(t, row.RealPortPresent)
+		require.Equal(t, real.Incarnation, row.RealIncarnation)
+	}
+	real.Port = new(uint16(0))
+	service = publish()
+	send(layers.IPProtocolTCP, 80, false)
+	send(layers.IPProtocolUDP, 80, true)
+	rows, _, _, err = service.ReadSessions(owner.Instance, 0, 10)
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	for _, row := range rows {
+		require.Equal(t, row.Transport == 17, row.RealPortPresent)
+	}
+	real.Port = nil
+	real.Incarnation[0]++
+	publish()
+	send(layers.IPProtocolTCP, 80, false)
+	real.Incarnation[0]--
+	real.EligibleUntilMs = 1
+	publish()
+	send(layers.IPProtocolTCP, 80, false)
+	send(layers.IPProtocolUDP, 80, false)
+	config.Flags = objectshm.UDPOps
+	real.EligibleUntilMs = ^uint64(0)
+	service = publish()
+	send(layers.IPProtocolUDP, 0, true)
+	send(layers.IPProtocolTCP, 0, true)
+	require.NoError(t, service.UpdateRing(nil))
+	send(layers.IPProtocolUDP, 0, false)
+	send(layers.IPProtocolTCP, 0, true)
+	send(layers.IPProtocolTCP, 80, false)
+	rows, _, _, err = service.ReadSessions(owner.Instance, 0, 10)
+	require.NoError(t, err)
+	require.Len(t, rows, 3)
 }
 
-// Test_L3BModule_RestartKeepsPinnedTrafficUntilReplacement verifies that the
-// configuration a predecessor published keeps serving its pinned flows once
-// its successor attaches, that the successor's service starts over a table of
-// its own, and that the predecessor's memory is reclaimed only once no
-// configuration of it is published any more.
-func Test_L3BModule_RestartKeepsPinnedTrafficUntilReplacement(t *testing.T) {
+// Test_L3BModule_RestartRevokesPinnedTraffic verifies that takeover revokes
+// traffic before the old configuration can be reclaimed.
+func Test_L3BModule_RestartRevokesPinnedTraffic(t *testing.T) {
 	dataplane := nativeDataplane(t)
 	options := []cpconfig.UpdateOption{cpconfig.WithDelivery(dataplane.Deliver)}
 	config := objectshm.VirtualServiceConfig{
 		SourceFilterRules: []objectshm.SourceFilterRule{{Net4s: []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}}},
-		RealServers:       []objectshm.RealServer{{Type: objectshm.IPv4, DestinationAddress: netip.MustParseAddr("192.0.2.1"), SourceNet: xnetip.MustParseNetwork("198.51.100.0/24")}},
+		RealServers:       []objectshm.RealServer{{EligibleUntilMs: ^uint64(0), Type: objectshm.IPv4, DestinationAddress: netip.MustParseAddr("192.0.2.1"), SourceNet: xnetip.MustParseNetwork("198.51.100.0/24")}},
 		RingCapacity:      1,
 	}
 	rules := []moduleshm.DestinationFilterRule{{
@@ -323,6 +863,7 @@ func Test_L3BModule_RestartKeepsPinnedTrafficUntilReplacement(t *testing.T) {
 		require.NoError(t, err)
 		service, err := objectshm.NewVirtualService(owner, "svc", config, table)
 		require.NoError(t, err)
+		allowNativePackets(t, owner, service)
 		require.NoError(t, cpconfig.UpdateObjects(owner.Instance, []*layout.CpObject{service.Object(), table.Object()}, options...))
 		return service
 	}
@@ -365,8 +906,8 @@ func Test_L3BModule_RestartKeepsPinnedTrafficUntilReplacement(t *testing.T) {
 	successor, err := agent.Attach(dataplane.Instance(), "l3b", uint64(16*datasize.MB))
 	require.NoError(t, err)
 	require.Equal(t, 1, superseded())
-	// The predecessor's configuration is still the published one.
-	forwarded(false)
+	// The old pin cannot certify health for the new owner.
+	forwarded(true)
 
 	replacement := publish(successor)
 	sessions, next, _, err := replacement.ReadSessions(successor.Instance, 0, 100)
@@ -448,6 +989,8 @@ func nativeFrame(t *testing.T, ipv6 bool, protocol layers.IPProtocol, source, de
 	}
 	var transport gopacket.SerializableLayer
 	switch protocol {
+	case layers.IPProtocolICMPv4:
+		transport = &layers.ICMPv4{TypeCode: layers.CreateICMPv4TypeCode(layers.ICMPv4TypeEchoRequest, 0), Id: 41, Seq: 9}
 	case layers.IPProtocolTCP:
 		tcp := &layers.TCP{SrcPort: layers.TCPPort(sourcePort), DstPort: layers.TCPPort(destinationPort), Seq: 1, Window: 1024}
 		require.NoError(t, tcp.SetNetworkLayerForChecksum(network.(gopacket.NetworkLayer)))
@@ -472,4 +1015,57 @@ func movedCounters(before, after map[string]uint64) []string {
 	}
 	slices.Sort(moved)
 	return moved
+}
+
+func allowNativePackets(t *testing.T, owner *agent.Agent, service *objectshm.VirtualService) {
+	t.Helper()
+	record := (*layout.L3bVirtualServiceObject)(unsafe.Pointer(service.Object()))
+	require.NoError(t, objectshm.BuildPolicy(owner, record, "policy", []aclshm.ACLRule{{Kind: aclshm.RuleKindL2, Actions: []aclshm.ACLAction{{Kind: aclshm.ActionAllow}}}}))
+	record.PolicyRoot.Set(record)
+	record.CurrentPolicy.Store(record)
+}
+
+// checkedService checks the live membership and binds its revision.
+func checkedService(t *testing.T, backend any, parent *pb.ObjectRef, refs ...*pb.ObjectRef) *pb.ServiceList {
+	t.Helper()
+	links := pb.NewServiceList(nil)
+	if len(refs) == 0 {
+		return links
+	}
+	req := &pb.ListVirtualServicesRequest{Parent: parent}
+	var members []*pb.ObjectRef
+	var revision []byte
+	for {
+		var r *pb.ListVirtualServicesResponse
+		var err error
+		switch c := backend.(type) {
+		case pb.L3BServiceClient:
+			r, err = c.ListVirtualServices(t.Context(), req)
+		case *l3b.ModulePublisher:
+			r, err = c.ListVirtualServices(t.Context(), req)
+		default:
+			t.Fatalf("unexpected backend %T", c)
+		}
+		require.NoError(t, err)
+		if revision != nil {
+			require.Equal(t, revision, r.Page.MembershipRevision)
+		}
+		revision = r.Page.MembershipRevision
+		for _, ref := range r.Page.Members {
+			if !slices.Contains(r.Page.Retiring, ref.Name) {
+				members = append(members, ref)
+			}
+		}
+		if r.Page.Complete {
+			break
+		}
+		req.Cursor = r.Page.NextCursor
+		require.NotEmpty(t, req.Cursor)
+	}
+	require.Len(t, members, len(refs))
+	for _, ref := range refs {
+		require.True(t, slices.ContainsFunc(members, func(got *pb.ObjectRef) bool { return proto.Equal(got, ref) }))
+	}
+	links = pb.NewServiceList([]*pb.ServiceBinding{{Service: parent, MembershipRevision: revision}})
+	return links
 }

@@ -912,7 +912,24 @@ dataplane_ut_reassign(struct dataplane_ut *ut) {
 	// The pin keeps the generation alive should a publication retire it
 	// during the pass.
 	struct cp_config_gen *config_gen = cp_config_gen_acquire(ut->cp_config);
-	dp_config_wait_for_gen(ut->dp_config, config_gen);
+	if (ut->dp_config->external_worker_rounds) {
+		dp_config_wait_for_gen(ut->dp_config, config_gen);
+	} else {
+		// The same helper must run the rounds before delivery can
+		// finish.
+		pthread_mutex_t *lock =
+			dp_config_external_round_lock(ut->dp_config);
+		pthread_mutex_lock(lock);
+		if (ATOMIC_ADDR_OF(&ut->cp_config->proposal) != config_gen ||
+		    config_gen->verdict.state !=
+			    CP_CONFIG_GEN_VERDICT_ACCEPTED) {
+			pthread_mutex_unlock(lock);
+			cp_config_gen_release(ut->cp_config, config_gen);
+			return -1;
+		}
+		dp_config_switch_worker_ectxs(ut->dp_config, config_gen);
+		pthread_mutex_unlock(lock);
+	}
 	cp_config_gen_release(ut->cp_config, config_gen);
 	return 0;
 }

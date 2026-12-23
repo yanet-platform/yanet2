@@ -136,12 +136,11 @@ func Test_NewVirtualService_RealServerFamilies(t *testing.T) {
 			real := unsafe.Slice(virtualService.RealServers.Get(), virtualService.RealServerCount)[0]
 			require.Equal(t, layout.IpFamily(tc.family), real.Type)
 			if tc.family == l3bshm.IPv4 {
-				require.Equal(t, tc.source.Addr().As4(), (*layout.Net4)(unsafe.Pointer(&real.SourceNet)).Addr)
-				require.Equal(t, tc.source.Mask().As4(), (*layout.Net4)(unsafe.Pointer(&real.SourceNet)).Mask)
+				require.Equal(t, tc.source.Addr().As4(), (*layout.Net4Addr)(unsafe.Pointer(&real.SourceAddr)).Bytes)
 				require.Equal(t, tc.destination.As4(), (*layout.Net4Addr)(unsafe.Pointer(&real.DestinationAddr)).Bytes)
 			} else {
-				require.Equal(t, tc.source.Addr().As16(), (*layout.Net6)(unsafe.Pointer(&real.SourceNet)).Addr)
-				require.Equal(t, tc.source.Mask().As16(), (*layout.Net6)(unsafe.Pointer(&real.SourceNet)).Mask)
+				require.Equal(t, tc.source.Addr().As16(), (*layout.Net6Addr)(unsafe.Pointer(&real.SourceAddr)).Bytes)
+				require.EqualValues(t, 8, real.SourceOffset)
 				require.Equal(t, tc.destination.As16(), (*layout.Net6Addr)(unsafe.Pointer(&real.DestinationAddr)).Bytes)
 			}
 			require.NoError(t, service.Free())
@@ -197,6 +196,8 @@ func Test_VirtualService_LayoutRuntimeAndBorrowedTable(t *testing.T) {
 	require.NoError(t, err)
 	config := completeService()
 	config.SessionTimeouts.TCPSyn = 9
+	config.RealServers[0].Incarnation[31] = 2
+	config.RealServers[1].Incarnation[31] = 1
 	service, err := l3bshm.NewVirtualService(owner, "svc", config, table)
 	require.NoError(t, err)
 	value := &(*layout.L3bVirtualServiceObject)(unsafe.Pointer(service.Object())).VirtualService
@@ -211,13 +212,20 @@ func Test_VirtualService_LayoutRuntimeAndBorrowedTable(t *testing.T) {
 	require.Equal(t, config.Flags, value.Flags)
 	require.Equal(t, config.DSCPFlags, value.DscpFlags)
 	reals := unsafe.Slice(value.RealServers.Get(), value.RealServerCount)
-	require.Equal(t, config.RealServers[0].SourceNet.Addr().As4(), (*layout.Net4)(unsafe.Pointer(&reals[0].SourceNet)).Addr)
-	require.Equal(t, config.RealServers[1].SourceNet.Mask().As16(), (*layout.Net6)(unsafe.Pointer(&reals[1].SourceNet)).Mask)
+	require.EqualValues(t, 1, reals[0].ByIncarnation)
+	require.Zero(t, reals[1].ByIncarnation)
+	require.Equal(t, config.RealServers[0].SourceNet.Addr().As4(), (*layout.Net4Addr)(unsafe.Pointer(&reals[0].SourceAddr)).Bytes)
+	require.Equal(t, config.RealServers[1].SourceNet.Addr().As16(), (*layout.Net6Addr)(unsafe.Pointer(&reals[1].SourceAddr)).Bytes)
 	require.Equal(t, config.RealServers[1].DestinationAddress.As16(), (*layout.Net6Addr)(unsafe.Pointer(&reals[1].DestinationAddr)).Bytes)
 	for _, real := range reals {
 		require.Zero(t, real.State)
 	}
-	require.NoError(t, service.UpdateRing([]uint32{1, 0, 1}))
+	require.Error(t, service.InitRing([]uint32{2}))
+	require.Error(t, service.InitRing(make([]uint32, 9)))
+	initial := []uint32{1, 0, 1}
+	require.NoError(t, service.InitRing(initial))
+	clear(initial)
+	require.Error(t, service.InitRing([]uint32{0}))
 	sequence := value.RealRing.Sequence
 	require.Error(t, service.UpdateRing([]uint32{2}))
 	require.Error(t, service.UpdateRing(make([]uint32, 9)))
@@ -245,6 +253,7 @@ func Test_VirtualService_FreePinnedGeneration(t *testing.T) {
 	require.NoError(t, err)
 	options := []cpconfig.UpdateOption{cpconfig.WithDelivery(dataplane.Deliver)}
 	require.NoError(t, cpconfig.UpdateObjects(owner.Instance, []*layout.CpObject{service.Object(), table.Object()}, options...))
+	require.Error(t, service.InitRing([]uint32{1}))
 	previous, err := owner.Instance.Pin()
 	require.NoError(t, err)
 	require.NoError(t, cpconfig.DeleteObject(owner.Instance, "l3b_virtual_service", "svc", options...))

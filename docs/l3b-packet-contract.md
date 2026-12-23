@@ -305,7 +305,7 @@ their separate S7 attempts, not a global stop after the first failed peer.
   retain fractional credit without floating point and cap total credit at burst;
   excess credit is discarded, not banked. The rate remains clones/second.
   A newly created budget starts full. A surviving service/dataplane budget
-  keeps its credit across control-plane restart, takeover and configuration
+  keeps its credit across operator-only restart, takeover and configuration
   replacement; none of those events creates a fresh burst.
   A rate/capacity change first accrues under the old rate up to the transition,
   then carries credit capped by the new capacity. Peer-set changes do not refill
@@ -369,9 +369,10 @@ the empty-success outcome. Preserve burst>=n, all-or-none reservation, no refund
 one attempt per funded peer, mandatory remaining attempts and original consumption.
 
 Budget identity is external deployment plus projected-service incarnation.
-Replacement, restart, takeover and detach/reattach preserve credit. Only actual
-retirement followed by a new incarnation can start full, after fencing the old
-reservation authority. Uncertain recovery is unavailable, never reset/refill.
+Within one deployment, replacement, operator restart, takeover and detach/reattach
+preserve credit. Only retirement followed by a new incarnation can start full,
+after fencing the old reservation authority. A drained full restart creates a
+new deployment with fresh budgets. Uncertain recovery is unavailable, never reset/refill.
 Preserve monotonic fractional credit, old-rate accrual then carry/clamp on policy
 change, and no peer-churn refill. The clock domain cannot silently change beneath
 surviving state. Clock-source/precision, safe arithmetic and recovery proofs remain

@@ -5,7 +5,9 @@
 package l3bshm
 
 import (
+	"context"
 	"fmt"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
@@ -13,16 +15,39 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/statemap"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
 const objectType = "l3b_session_table"
+
+const (
+	LayerLive uint32 = iota
+	LayerUnlinking
+	LayerDetached
+	LayerFreeing
+)
+
+// Only a committed generation can prove that its readers never saw the old chain.
+func Settled(table *layout.L3bSessionTableObject) bool {
+	switch atomic.LoadUint32(&table.Retirement) {
+	case LayerLive:
+		return table.Table.Stale.Load() == nil
+	case LayerDetached:
+		front := table.Table.Head.Load()
+		stale := table.Table.Stale.Load()
+		return front != nil && stale != nil && stale != front && front.Next.Load() == nil
+	default:
+		return false
+	}
+}
 
 // SessionTable owns its legacy table allocation through publication.
 //
 // The caller keeps its owner and backing alive, does not copy the handle, and
 // serializes use, publication and destruction. Readers stop before teardown.
 type SessionTable struct {
-	object *layout.L3bSessionTableObject
+	instance *zone.Instance
+	object   *layout.L3bSessionTableObject
 }
 
 // NewSessionTable builds a table whose zero sizes select the C defaults.
@@ -66,12 +91,23 @@ func NewSessionTable(owner *agent.Agent, name string, workerCount uint16, indexS
 		shmalloc.ContextFree(context, unsafe.Pointer(object), size)
 		return nil, err
 	}
-	if err := statemap.InsertLayer(&object.Table, &object.CpObject.Entity.MemoryContext, config); err != nil {
+	memory := &object.CpObject.Entity.MemoryContext
+	cursors, ok := shmalloc.AllocArray[uint64](memory, uint64(workerCount))
+	if !ok || len(cursors) == 0 {
+		cpconfig.FiniObject(&object.CpObject)
+		shmalloc.ContextFree(context, unsafe.Pointer(object), size)
+		return nil, fmt.Errorf("allocate worker cursors for %q: %w", name, shmalloc.ErrNoMemory)
+	}
+	clear(cursors)
+	object.WorkerCursors.Set(&cursors[0])
+	object.WorkerCount = workerCount
+	if err := statemap.InsertLayer(&object.Table, memory, config); err != nil {
+		shmalloc.FreeArray(memory, cursors)
 		cpconfig.FiniObject(&object.CpObject)
 		shmalloc.ContextFree(context, unsafe.Pointer(object), size)
 		return nil, fmt.Errorf("session table %q: first layer: %w", name, err)
 	}
-	return &SessionTable{object: object}, nil
+	return &SessionTable{instance: owner.Instance, object: object}, nil
 }
 
 // Object exposes the table for publication without acquiring an owner hold.
@@ -87,14 +123,32 @@ func (m *SessionTable) Object() *layout.CpObject {
 // Successful destruction releases both layer chains and its owner hold exactly
 // once. A cleared handle needs no further destruction.
 func (m *SessionTable) Free() error {
+	return m.FreeContext(context.Background())
+}
+
+// FreeContext keeps the handle for retry if the caller stops waiting.
+func (m *SessionTable) FreeContext(ctx context.Context) error {
 	if m.object == nil {
 		return nil
 	}
-	if err := cpconfig.TryDestroyObject(&m.object.CpObject); err != nil {
+	if err := cpconfig.TryDestroyEntityContext(ctx, m.instance, &m.object.CpObject.Entity); err != nil {
 		return err
 	}
 	owner := m.object.CpObject.Entity.Agent.Get()
+	if phase := atomic.LoadUint32(&m.object.Retirement); phase != LayerLive && !Settled(m.object) {
+		cpconfig.DestroyReleasedContext(ctx, m.instance, owner)
+		return fmt.Errorf("session layer retirement interrupted")
+	}
+	if stale := m.object.Table.Stale.Get(); stale != nil {
+		for layer := m.object.Table.Head.Get(); layer != nil; layer = layer.Next.Get() {
+			if layer == stale {
+				cpconfig.DestroyReleasedContext(ctx, m.instance, owner)
+				return fmt.Errorf("overlapping session layers")
+			}
+		}
+	}
 	context := &m.object.CpObject.Entity.MemoryContext
+	shmalloc.FreeArray(context, unsafe.Slice(m.object.WorkerCursors.Get(), m.object.WorkerCount))
 	statemap.FreeStale(&m.object.Table, context)
 	for layer := m.object.Table.Head.Get(); layer != nil; {
 		next := layer.Next.Get()
@@ -103,7 +157,7 @@ func (m *SessionTable) Free() error {
 	}
 	cpconfig.FiniObject(&m.object.CpObject)
 	shmalloc.ContextFree(&owner.MemoryContext, unsafe.Pointer(m.object), unsafe.Sizeof(*m.object))
-	cpconfig.DestroyReleased(owner)
+	cpconfig.DestroyReleasedContext(ctx, m.instance, owner)
 	m.object = nil
 	return nil
 }

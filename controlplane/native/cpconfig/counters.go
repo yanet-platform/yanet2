@@ -6,7 +6,7 @@ import (
 	"bytes"
 	"fmt"
 	"strconv"
-	"unsafe"
+	"strings"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/internal/registry"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
@@ -53,13 +53,25 @@ func counterRegistryInit(counters *layout.CounterRegistry, context *layout.Memor
 // compares keys with.
 func counterName(counters *layout.CounterRegistry) func(index uint32) []byte {
 	return func(index uint32) []byte {
+		if uint64(index) >= counters.Count {
+			return nil
+		}
 		return shm.Bytes(counters.Counter(uint64(index)).Name[:])
 	}
+}
+
+func validCounterChunks(counters *layout.CounterRegistry) bool {
+	return !counters.NameChunks.IsNil() && counters.NameChunkCount <= counters.NameChunkCapacity &&
+		counters.NameChunkCapacity <= shmalloc.MaxArrayLen[shm.Ptr[layout.Counter]]()
 }
 
 // counterLookup returns the index of the counter of that name, or the
 // invalid index.
 func counterLookup(counters *layout.CounterRegistry, name string) uint32 {
+	if !validCounterChunks(counters) || counters.Count > counters.NameChunkCount*layout.CounterNameChunkLen || uint64(counters.StrIndex.Size) != counters.Count ||
+		counters.Count > shmalloc.MaxArrayLen[layout.Counter]() {
+		return registry.Invalid
+	}
 	return registry.StrLookup(&counters.StrIndex, name, counterNameSize, counterName(counters))
 }
 
@@ -145,6 +157,53 @@ func reserveCounterRange(counters *layout.CounterRegistry, count uint64) error {
 	return nil
 }
 
+// ReserveCounters avoids repeated copying and rehashing while building a
+// private registry. The normal growth rule still applies to carried names.
+func ReserveCounters(counters *layout.CounterRegistry, count uint64) error {
+	if count == 0 {
+		return nil
+	}
+	if count > shmalloc.MaxArrayLen[layout.Counter]() {
+		return shmalloc.ErrNoMemory
+	}
+	return reserveCounterRange(counters, count)
+}
+
+// RegisterPairGroup appends a base pair and its slash-separated children
+// to a reserved private registry. Discard the candidate on error.
+func RegisterPairGroup(counters *layout.CounterRegistry, base []byte, suffixes []string) (uint64, error) {
+	if err := CheckCounterName(string(base)); err != nil {
+		return counterUnplaced, err
+	}
+	start := counters.Count
+	capacity := counters.NameChunkCount * layout.CounterNameChunkLen
+	if start != uint64(counters.StrIndex.Size) || start >= capacity ||
+		uint64(len(suffixes)) >= capacity-start || !validCounterChunks(counters) {
+		return counterUnplaced, fmt.Errorf("counter group %q not reserved", base)
+	}
+	end := start + 1 + uint64(len(suffixes))
+	for idx := range end - start {
+		counter := counters.Counter(start + idx)
+		length := copy(counter.Name[:], base)
+		if idx != 0 {
+			suffix := suffixes[idx-1]
+			if len(suffix) >= counterNameSize-length-1 || strings.IndexByte(suffix, 0) >= 0 {
+				return counterUnplaced, fmt.Errorf("%w: invalid counter suffix for %q", ErrInvalidName, base)
+			}
+			counter.Name[length] = '/'
+			length += 1 + copy(counter.Name[length+1:], suffix)
+		}
+		counter.Name[length] = 0
+		counter.Size, counter.Offset, counter.Flags, counter.Age = 2, counterUnplaced, 0, 0
+	}
+	counters.Count = end
+	if !registry.StrAppendGroup(&counters.StrIndex, base, end, counterName(counters)) {
+		counters.Count = uint64(counters.StrIndex.Size)
+		return counterUnplaced, fmt.Errorf("could not index distinct counter group %q", base)
+	}
+	return start, nil
+}
+
 // counterInsert adds a counter name to a registry, growing it as
 // counter_registry_insert does, and returns its index.
 func counterInsert(counters *layout.CounterRegistry, name string, size uint64, age uint32) (uint64, error) {
@@ -191,6 +250,17 @@ func checkCounter(name string, size uint64) error {
 	return CheckCounterName(name)
 }
 
+// ManagePairs reserves private accounting words for the registered pairs.
+// Call before linking. A managed module accounts for its own rx, tx and drop.
+func ManagePairs(counters *layout.CounterRegistry) {
+	for idx := range counters.Count {
+		counter := counters.Counter(idx)
+		if counter.Size == 2 {
+			counter.Flags |= uint32(layout.CounterManagedPair)
+		}
+	}
+}
+
 // RegisterCounter registers a counter of that many values in a module's
 // or an object's counter registry, as counter_registry_register does.
 //
@@ -223,8 +293,7 @@ func RegisterCounterRange(counters *layout.CounterRegistry, prefix string, count
 	if count == 0 {
 		return base, nil
 	}
-	const counterBytes = uint64(unsafe.Sizeof(layout.Counter{}))
-	const maxCounters = shmalloc.MaxSize / counterBytes
+	maxCounters := shmalloc.MaxArrayLen[layout.Counter]()
 	if count < 0 || base > maxCounters || uint64(count) > maxCounters-base {
 		return counterUnplaced, fmt.Errorf("cannot add %d counters to %d existing counters", count, base)
 	}

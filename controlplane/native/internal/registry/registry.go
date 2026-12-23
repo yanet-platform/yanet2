@@ -162,6 +162,9 @@ func extend(registry *layout.Registry) bool {
 // Lookup returns the slot of the item that matches through the index.
 func Lookup(registry *layout.Registry, keyHash uint64, match Match) (uint64, bool) {
 	found := IndexLookup(&registry.KeyIndex, fold(keyHash), func(value uint32) bool {
+		if uint64(value) >= registry.Capacity || registry.Items.IsNil() {
+			return false
+		}
 		item := Item(registry, uint64(value))
 		return item != nil && match(item)
 	})

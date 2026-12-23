@@ -13,17 +13,15 @@ import (
 	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupshm"
 )
 
-type endpointKey struct {
-	vip  netip.Addr
-	port uint16
-}
-
 func sourceIsSet(source xnetip.Network) bool {
 	addr := source.Addr()
 	return addr.IsValid() && !addr.IsUnspecified()
 }
 
 func configFromProto(request *unrduppb.Config) (*ModuleConfig, error) {
+	if err := request.Validate(); err != nil {
+		return nil, err
+	}
 	sourceV4, err := sourceV4FromProto(request.GetSourceV4())
 	if err != nil {
 		return nil, err
@@ -34,32 +32,17 @@ func configFromProto(request *unrduppb.Config) (*ModuleConfig, error) {
 		return nil, err
 	}
 
-	served := map[endpointKey]int{}
-
 	services := make([]unrdupshm.Service, 0, len(request.GetServices()))
 	for idx, service := range request.GetServices() {
-		converted, err := serviceFromProto(service, sourceV4, sourceV6)
+		converted, err := serviceFromProto(service)
 		if err != nil {
 			return nil, fmt.Errorf("service %d: %w", idx, err)
 		}
 
-		for _, endpoint := range converted.Endpoints {
-			key := endpointKey{
-				vip:  converted.VIP,
-				port: endpoint.Port,
-			}
-
-			if owner, ok := served[key]; ok && owner != idx {
-				return nil, fmt.Errorf(
-					"service %d: %s:%d is already served by service %d",
-					idx, converted.VIP, endpoint.Port, owner,
-				)
-			}
-
-			served[key] = idx
-		}
-
 		services = append(services, converted)
+	}
+	if err := unrdupshm.ValidateProjection(services); err != nil {
+		return nil, err
 	}
 
 	return &ModuleConfig{
@@ -71,45 +54,22 @@ func configFromProto(request *unrduppb.Config) (*ModuleConfig, error) {
 
 func serviceFromProto(
 	service *unrduppb.Service,
-	sourceV4 xnetip.Network,
-	sourceV6 xnetip.Network,
 ) (unrdupshm.Service, error) {
 	vip, err := service.GetVip().ToAddr()
 	if err != nil {
 		return unrdupshm.Service{}, fmt.Errorf("vip: %w", err)
 	}
 
-	vip = vip.Unmap()
-	if vip.IsUnspecified() {
-		return unrdupshm.Service{}, errors.New("vip must not be unspecified")
-	}
-
-	peers := make([]netip.Addr, 0, len(service.GetPeers()))
-	seen := map[netip.Addr]struct{}{}
-	for _, peer := range service.GetPeers() {
-		addr, err := peer.ToAddr()
-		if err != nil {
-			return unrdupshm.Service{}, fmt.Errorf("peer: %w", err)
+	var lists [2][]netip.Addr
+	for idx, list := range []*unrduppb.AddressList{service.Peers, service.Locals} {
+		lists[idx] = make([]netip.Addr, len(list.Members))
+		for pos, member := range list.Members {
+			address, err := member.ToAddr()
+			if err != nil {
+				return unrdupshm.Service{}, err
+			}
+			lists[idx][pos] = address
 		}
-
-		addr = addr.Unmap()
-		if addr.IsUnspecified() {
-			return unrdupshm.Service{}, errors.New("peer address must not be unspecified")
-		}
-
-		if _, ok := seen[addr]; ok {
-			return unrdupshm.Service{}, fmt.Errorf("peer %s is listed twice", addr)
-		}
-		seen[addr] = struct{}{}
-
-		if addr.Is4() && !sourceIsSet(sourceV4) {
-			return unrdupshm.Service{}, fmt.Errorf("peer %s needs source_v4 to be set", addr)
-		}
-		if addr.Is6() && !sourceIsSet(sourceV6) {
-			return unrdupshm.Service{}, fmt.Errorf("peer %s needs source_v6 to be set", addr)
-		}
-
-		peers = append(peers, addr)
 	}
 
 	endpoints := make([]unrdupshm.Endpoint, 0, len(service.GetEndpoints()))
@@ -119,8 +79,10 @@ func serviceFromProto(
 	}
 
 	return unrdupshm.Service{
-		VIP:       vip,
-		Peers:     peers,
+		VIP:   vip,
+		Peers: lists[0], Locals: lists[1], Ingress: service.Ingress,
+		Incarnation: [32]byte(service.Incarnation), ModuleIncarnation: [32]byte(service.ModuleIncarnation),
+		FanoutRate: service.FanoutRate, FanoutBurst: service.FanoutBurst,
 		Endpoints: endpoints,
 	}, nil
 }
@@ -135,8 +97,9 @@ func endpointFromProto(endpoint *unrduppb.Endpoint) unrdupshm.Endpoint {
 	}
 
 	return unrdupshm.Endpoint{
-		Port:  uint16(endpoint.GetPort()),
-		Proto: proto,
+		VSIncarnation: [32]byte(endpoint.VsIncarnation),
+		Port:          uint16(endpoint.GetPort()),
+		Proto:         proto,
 	}
 }
 
@@ -171,14 +134,8 @@ func sourceV6FromProto(source *commonpb.IPv6Network) (xnetip.Network, error) {
 
 func checkSource(source xnetip.Network) (xnetip.Network, error) {
 	prefix, ok := source.Prefix()
-	if !ok {
-		return xnetip.Network{}, errors.New("source mask must be contiguous")
-	}
-	if prefix.Bits() == 0 {
-		return xnetip.Network{}, errors.New("source mask must not leave the whole address free")
-	}
-	if source.Addr().IsUnspecified() {
-		return xnetip.Network{}, errors.New("source address must not be unspecified")
+	if !ok || prefix.Bits() != source.Addr().BitLen() || !unrdupshm.ValidSource(source.Addr()) {
+		return xnetip.Network{}, errors.New("invalid fixed source address or mask")
 	}
 
 	return source, nil
@@ -198,9 +155,12 @@ func (m *ModuleConfig) ToProto() *unrduppb.Config {
 }
 
 func serviceToProto(service *unrdupshm.Service) *unrduppb.Service {
-	peers := make([]*commonpb.IPAddress, 0, len(service.Peers))
-	for _, peer := range service.Peers {
-		peers = append(peers, commonpb.NewIPAddressFromAddr(peer))
+	addresses := func(members []netip.Addr) *unrduppb.AddressList {
+		list := &unrduppb.AddressList{}
+		for _, member := range members {
+			list.Members = append(list.Members, commonpb.NewIPAddressFromAddr(member))
+		}
+		return list
 	}
 
 	endpoints := make([]*unrduppb.Endpoint, 0, len(service.Endpoints))
@@ -214,14 +174,17 @@ func serviceToProto(service *unrdupshm.Service) *unrduppb.Service {
 		}
 
 		endpoints = append(endpoints, &unrduppb.Endpoint{
-			Port:     uint32(endpoint.Port),
-			Protocol: protocol,
+			VsIncarnation: endpoint.VSIncarnation[:],
+			Port:          uint32(endpoint.Port),
+			Protocol:      protocol,
 		})
 	}
 
 	return &unrduppb.Service{
-		Vip:       commonpb.NewIPAddressFromAddr(service.VIP),
-		Peers:     peers,
+		Vip:   commonpb.NewIPAddressFromAddr(service.VIP),
+		Peers: addresses(service.Peers), Locals: addresses(service.Locals), Ingress: service.Ingress,
+		Incarnation: service.Incarnation[:], ModuleIncarnation: service.ModuleIncarnation[:],
+		FanoutRate: service.FanoutRate, FanoutBurst: service.FanoutBurst,
 		Endpoints: endpoints,
 	}
 }

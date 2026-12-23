@@ -131,7 +131,7 @@ type publishBackend struct {
 }
 
 func (m *publishBackend) Update(name string, payload *aclConfig) (crud.Handle, error) {
-	rules, err := convertRules(payload.Rules())
+	rules, err := ConvertRules(payload.Rules())
 	if err != nil {
 		return nil, err
 	}
@@ -258,7 +258,8 @@ func labeler(fullMethod string, req any) metrics.Labels {
 	}
 }
 
-func convertRules(reqRules []*aclpb.Rule) ([]aclshm.ACLRule, error) {
+// ConvertRules builds native classifier inputs shared by pipeline and embedded ACLs.
+func ConvertRules(reqRules []*aclpb.Rule) ([]aclshm.ACLRule, error) {
 	rules := make([]aclshm.ACLRule, 0, len(reqRules))
 	for idx, reqRule := range reqRules {
 		devices, err := filterpbconv.ToDevices(reqRule.Devices)

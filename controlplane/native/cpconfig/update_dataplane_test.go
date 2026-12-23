@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -18,9 +19,11 @@ import (
 	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sys/unix"
 
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/internal/registry"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
@@ -743,7 +746,9 @@ func Test_UpdateModules_WaitsForInstanceCompletion(t *testing.T) {
 		defer close(done)
 		return cpconfig.UpdateModules(instance, []*layout.CpModule{module})
 	})
-	proposal := takeProposal(t, memory, done, &publication)
+	proposal := awaitProposal(t, memory, done, &publication)
+	require.NoError(t, memory.Deliver(instance.Dp, proposal))
+	require.Same(t, proposal, awaitProposal(t, memory, done, &publication))
 	// A failed assertion can leave the helper waiting for a worker.
 	defer func() {
 		if t.Failed() {
@@ -779,6 +784,139 @@ func Test_UpdateModules_WaitsForInstanceCompletion(t *testing.T) {
 		t.Fatalf("the publication did not return within %s", publishBound)
 	}
 	require.Equal(t, uint64(1), atomic.LoadUint64(&old.Refcnt))
+}
+
+// Test_UpdateModules_DataplaneExit checks both sides of the commit point.
+// Only a published generation must survive the loss of the assigner.
+func Test_UpdateModules_DataplaneExit(t *testing.T) {
+	for _, phase := range []string{"config-lock", "agent-lock", "pending", "taken", "read-lock", "accepted", "locked", "wrong-lock", "published", "lost-ack"} {
+		t.Run(phase, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv(nativetest.KeepEnv, dir)
+			memory := newPublishedFixture(t)
+			files, err := filepath.Glob(filepath.Join(dir, "*"))
+			require.NoError(t, err)
+			require.Len(t, files, 1)
+			owner, err := os.OpenFile(files[0], os.O_RDWR, 0)
+			require.NoError(t, err)
+			defer owner.Close()
+			lock := unix.Flock_t{Type: unix.F_WRLCK, Start: 1, Len: 1}
+			require.NoError(t, unix.FcntlFlock(owner.Fd(), unix.F_OFD_SETLK, &lock))
+			instance := memory.Instance()
+			instance.Dp.ExternalWorkerRounds = false
+			defer func() { instance.Dp.ExternalWorkerRounds = true }()
+			storage, err := zone.AttachLive(files[0])
+			require.NoError(t, err)
+			old := instance.Cp.CpConfigGen.Load()
+			refs := atomic.LoadUint64(&old.Refcnt)
+			check := cpconfig.WithInstallCheck(func() error {
+				switch phase {
+				case "accepted":
+					return owner.Close()
+				case "wrong-lock":
+					lock.Len = 2
+					return unix.FcntlFlock(owner.Fd(), unix.F_OFD_SETLK, &lock)
+				}
+				return nil
+			})
+			installs := 0
+			opts := []cpconfig.UpdateOption{check, cpconfig.WithInstall(func() { installs++ })}
+			if phase == "agent-lock" {
+				writer, err := agent.Attach(storage.Instances[0], "writer", 1<<20)
+				require.NoError(t, err)
+				opts = append(opts, cpconfig.WithCurrentWriter(writer))
+			}
+			if phase == "config-lock" {
+				held := shm.LockPid(&instance.Cp.ConfigLock, int32(os.Getpid()))
+				defer held.Unlock()
+			}
+			var publication errgroup.Group
+			done := make(chan struct{})
+			publication.Go(func() error {
+				defer close(done)
+				return cpconfig.UpdateModules(storage.Instances[0], nil, opts...)
+			})
+			var proposal *layout.CpConfigGen
+			switch phase {
+			case "config-lock":
+				select {
+				case <-done:
+					t.Fatalf("published through a held config lock: %v", publication.Wait())
+				case <-time.After(50 * time.Millisecond):
+				}
+				require.NoError(t, owner.Close())
+			case "pending":
+				awaitProposal(t, memory, done, &publication)
+				require.NoError(t, owner.Close())
+			case "locked", "agent-lock":
+				proposal = takeProposal(t, memory, done, &publication)
+				locked := &instance.Cp.GenLock.Locked
+				if phase == "agent-lock" {
+					locked = &instance.Cp.AgentLock.Locked
+				}
+				require.True(t, atomic.CompareAndSwapUint32(locked, 0, 1))
+				defer atomic.StoreUint32(locked, 0)
+				atomic.StoreUint32(&proposal.Verdict.State, layout.CpConfigGenVerdictAccepted)
+				require.NoError(t, owner.Close())
+			case "taken", "read-lock":
+				takeProposal(t, memory, done, &publication)
+				if phase == "read-lock" {
+					lock.Type = unix.F_RDLCK
+				} else {
+					lock.Len = 2
+				}
+				require.NoError(t, unix.FcntlFlock(owner.Fd(), unix.F_OFD_SETLK, &lock))
+				require.False(t, storage.Instances[0].DataplaneAlive())
+				require.False(t, storage.Instances[0].DataplaneExited())
+				select {
+				case <-done:
+					t.Errorf("released a proposal without a verdict or confirmed exit: %v", publication.Wait())
+				case <-time.After(50 * time.Millisecond):
+				}
+				require.NoError(t, owner.Close())
+			default:
+				proposal = takeProposal(t, memory, done, &publication)
+				atomic.StoreUint32(&proposal.Verdict.State, layout.CpConfigGenVerdictAccepted)
+				if phase == "wrong-lock" {
+					require.Same(t, proposal, takeProposal(t, memory, done, &publication))
+					require.EqualValues(t, layout.CpConfigGenVerdictAbort, proposal.Verdict.State)
+					atomic.StoreUint32(&proposal.Verdict.State, layout.CpConfigGenVerdictNone)
+				}
+				if phase == "published" || phase == "lost-ack" {
+					awaitGeneration(t, memory, old, done, &publication)
+					if phase == "lost-ack" {
+						lock.Type = unix.F_RDLCK
+						require.NoError(t, unix.FcntlFlock(owner.Fd(), unix.F_OFD_SETLK, &lock))
+						select {
+						case <-done:
+							t.Errorf("abandoned old generation before acknowledgment or confirmed exit: %v", publication.Wait())
+						case <-time.After(50 * time.Millisecond):
+						}
+					}
+					require.NoError(t, owner.Close())
+				}
+			}
+			select {
+			case <-done:
+				require.NoError(t, storage.Close())
+			case <-time.After(publishBound):
+				memory.Abandon()
+				t.Fatal("publication stuck after dataplane exit")
+			}
+			current := instance.Cp.CpConfigGen.Load()
+			require.Nil(t, instance.Cp.Proposal.Load())
+			if phase == "published" || phase == "lost-ack" {
+				require.NoError(t, publication.Wait())
+				require.Equal(t, 1, installs)
+				require.Same(t, proposal, current)
+				require.Equal(t, refs, atomic.LoadUint64(&old.Refcnt))
+			} else {
+				require.ErrorIs(t, publication.Wait(), zone.ErrNotReady)
+				require.Zero(t, installs)
+				require.Same(t, old, current)
+			}
+		})
+	}
 }
 
 // Test_UpdateModules_RefusedProposalPublishesNothing verifies that a
@@ -863,6 +1001,13 @@ func takeProposal(
 	publication *errgroup.Group,
 ) *layout.CpConfigGen {
 	t.Helper()
+	proposal := awaitProposal(t, memory, done, publication)
+	memory.Instance().Cp.Proposal.Store(nil)
+	return proposal
+}
+
+func awaitProposal(t *testing.T, memory *publishedFixture, done <-chan struct{}, publication *errgroup.Group) *layout.CpConfigGen {
+	t.Helper()
 	cp := memory.Instance().Cp
 	deadline := time.Now().Add(publishBound)
 	for {
@@ -872,7 +1017,6 @@ func takeProposal(
 		default:
 		}
 		if proposal := cp.Proposal.Load(); proposal != nil {
-			cp.Proposal.Store(nil)
 			return proposal
 		}
 		if time.Now().After(deadline) {
@@ -1028,6 +1172,100 @@ func Test_UpdateModules_GenerationCheckRefusalFreesCopy(t *testing.T) {
 
 	require.Same(t, refusal, err)
 	requireLeftAsFound(t, before, memory, module)
+}
+
+// Test_UpdateModules_DeliveryFailure verifies that only preparation can
+// abort publication and a failed switch keeps the old worker roots alive.
+func Test_UpdateModules_DeliveryFailure(t *testing.T) {
+	for _, phase := range []string{"prepare", "switch"} {
+		t.Run(phase, func(t *testing.T) {
+			memory := newPublishedFixture(t)
+			instance := memory.Instance()
+			before := sharedState(memory)
+			failure := errors.New("delivery failed")
+			deliver := cpconfig.WithDelivery(func(dp *layout.DpConfig, gen *layout.CpConfigGen) error {
+				if gen.Verdict.State == layout.CpConfigGenVerdictPrepare {
+					require.NoError(t, memory.Deliver(dp, gen))
+					require.EqualValues(t, layout.CpConfigGenVerdictAccepted, gen.Verdict.State)
+					if phase == "switch" {
+						return nil
+					}
+				}
+				if gen.Verdict.State == layout.CpConfigGenVerdictAbort {
+					return memory.Deliver(dp, gen)
+				}
+				return failure
+			})
+			err := cpconfig.UpdateModules(instance, nil, deliver)
+			require.Nil(t, instance.Cp.Proposal.Load())
+			require.Same(t, before.Published, instance.Dp.CommittedGen.Get())
+			if phase == "prepare" {
+				require.ErrorIs(t, err, failure)
+				requireLeftAsFound[*layout.CpModule](t, before, memory)
+				requireWorkersRunPublished(t, memory)
+				return
+			}
+			require.NoError(t, err)
+			installed := instance.Cp.CpConfigGen.Load()
+			require.Equal(t, before.Published.Gen+1, installed.Gen)
+			require.EqualValues(t, 1, before.Published.Refcnt)
+			workers := unsafe.Slice(instance.Dp.Workers.Get(), instance.Dp.WorkerCount)
+			for idx := range workers {
+				require.Same(t, before.Roots[idx], workers[idx].Get().ConfigGenEctx.Load())
+			}
+		})
+	}
+}
+
+// Test_UpdateModules_InstallReservations verifies that even partial reservations
+// unwind before delivery and that a failed reservation cannot publish.
+func Test_UpdateModules_InstallReservations(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fail string
+		want string
+	}{
+		{"check refused", "c", "c"},
+		{"second check refused", "k", "ck"},
+		{"second reservation refused", "b", "ckabBA"},
+		{"published before release", "", "ckabijpqBAd"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			memory := newPublishedFixture(t)
+			before := sharedState(memory)
+			module := newBlackhole(t, memory, "late")
+			refused := errors.New("reservation refused")
+			trace := make([]byte, 0, len(tc.want))
+			step := func(event byte) error {
+				trace = append(trace, event)
+				if tc.fail == string(event) {
+					return refused
+				}
+				return nil
+			}
+			err := cpconfig.UpdateModules(memory.Instance(), []*layout.CpModule{module},
+				cpconfig.WithInstallReservation(func() error { return step('a') }, func() { step('A') }),
+				cpconfig.WithInstallReservation(func() error { return step('b') }, func() { step('B') }),
+				cpconfig.WithInstallCheck(func() error { return step('c') }),
+				cpconfig.WithInstall(func() { step('i') }),
+				cpconfig.WithPublished(func() { step('p') }),
+				cpconfig.WithInstallCheck(func() error { return step('k') }),
+				cpconfig.WithInstall(func() { step('j') }),
+				cpconfig.WithPublished(func() { step('q') }),
+				cpconfig.WithDelivery(memory.BeforeSwitch(func(*layout.DpConfig, *layout.CpConfigGen) { step('d') })),
+			)
+			require.Equal(t, tc.want, string(trace))
+			if tc.fail != "" {
+				require.ErrorIs(t, err, refused)
+				requireLeftAsFound(t, before, memory, module)
+				requireWorkersRunPublished(t, memory)
+				require.Same(t, before.Published, memory.Instance().Dp.CommittedGen.Get())
+				return
+			}
+			require.NoError(t, err)
+			requireWorkersRunPublished(t, memory)
+		})
+	}
 }
 
 // newBlackhole returns a blackhole configuration of the name with extra

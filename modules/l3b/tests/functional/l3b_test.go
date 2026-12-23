@@ -29,7 +29,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
-	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
 	moduleshm "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bshm"
 	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
 	"github.com/yanet-platform/yanet2/tests/functional/framework"
@@ -152,9 +151,9 @@ func Test_L3b_DropsHeaderlessICMP(t *testing.T) {
 	require.Len(t, result.Drop, packetCount)
 }
 
-// Test_L3b_UnmatchedEchoRequest_PassesUnchanged verifies that valid Echo
-// requests to addresses outside the service pass through the module unchanged.
-func Test_L3b_UnmatchedEchoRequest_PassesUnchanged(t *testing.T) {
+// Test_L3b_UnmatchedEchoRequest verifies that an empty module counts
+// valid unclaimed requests without forwarding them.
+func Test_L3b_UnmatchedEchoRequest(t *testing.T) {
 	h, agent := setupL3bHarness(t, "port0", "test")
 	wirePipeline(t, h, agent, "port0", "test")
 
@@ -183,11 +182,205 @@ func Test_L3b_UnmatchedEchoRequest_PassesUnchanged(t *testing.T) {
 
 	result, err := h.HandlePackets(packets...)
 	require.NoError(t, err)
-	require.Empty(t, result.Drop)
-	require.Len(t, result.Output, packetCount)
-	for _, forwarded := range result.Output {
-		require.Equal(t, pkt.Data(), forwarded.RawData)
+	require.Empty(t, result.Output)
+	require.Len(t, result.Drop, packetCount)
+	require.Equal(t, [2]uint64{3, 3 * uint64(len(pkt.Data()))}, moduleCounter(t, h.Instance(), "no_match"))
+}
+
+// moduleCounter reads only the module's current packet and byte totals.
+func moduleCounter(t *testing.T, instance *zone.Instance, metric string) [2]uint64 {
+	t.Helper()
+	values, err := readCounter(instance, []zone.CounterTag{{Key: "kind", Value: "module"}, {Key: "module_name", Value: "test"}}, metric)
+	require.NoError(t, err)
+	require.Len(t, values, 2)
+	return [2]uint64(values)
+}
+
+// wireEcho installs both families so a valid packet produces a reply.
+func wireEcho(t *testing.T, owner *testAgent) {
+	t.Helper()
+	publishClassifyService(t, owner, "svc", "172.16.0.10", nil)
+	publishClassifyModule(t, owner, "test", []moduleshm.DestinationFilterRule{{
+		Net4s:          []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+		Net6s:          []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+		ProtoRanges:    filter.ProtoRanges{filter.NewProtoRange(1, filter.ExactSubtype(8)), filter.NewProtoRange(58, filter.ExactSubtype(128))},
+		VirtualService: "svc",
+	}})
+}
+
+// Test_L3b_EchoAddressRoles verifies that a forbidden VIP takes precedence over
+// a forbidden client, drops preserve the frame and loopback permits a reply.
+func Test_L3b_EchoAddressRoles(t *testing.T) {
+	harness, owner := setupL3bHarness(t, "port0", "test")
+	wirePipeline(t, harness, owner, "port0", "test")
+	wireEcho(t, owner)
+	metrics := []string{"echo_vip", "echo_client", "echo_replied", "echo_inactive", "no_match", "acquisition", "preparation"}
+	for _, tc := range []struct {
+		name, client, vip, metric string
+	}{
+		{"IPv4 unspecified VIP", "192.0.2.1", "0.0.0.0", "echo_vip"},
+		{"IPv4 unspecified client", "0.0.0.0", "192.0.2.2", "echo_client"},
+		{"IPv4 zero prefix VIP", "192.0.2.1", "0.1.2.3", "echo_vip"},
+		{"IPv4 zero prefix client", "0.1.2.3", "192.0.2.2", "echo_client"},
+		{"IPv4 multicast VIP", "192.0.2.1", "224.0.0.1", "echo_vip"},
+		{"IPv4 multicast client", "239.255.255.255", "192.0.2.2", "echo_client"},
+		{"IPv4 limited broadcast VIP", "192.0.2.1", "255.255.255.255", "echo_vip"},
+		{"IPv4 limited broadcast client", "255.255.255.255", "192.0.2.2", "echo_client"},
+		{"IPv4 VIP wins over client", "224.0.0.1", "0.1.2.3", "echo_vip"},
+		{"IPv4 loopback VIP", "192.0.2.1", "127.0.0.1", "echo_replied"},
+		{"IPv4 loopback client", "127.1.2.3", "192.0.2.2", "echo_replied"},
+		{"IPv6 unspecified VIP", "2001:db8::1", "::", "echo_vip"},
+		{"IPv6 unspecified client", "::", "2001:db8::2", "echo_client"},
+		{"IPv6 mapped VIP", "2001:db8::1", "::ffff:192.0.2.2", "echo_vip"},
+		{"IPv6 mapped client", "::ffff:192.0.2.1", "2001:db8::2", "echo_client"},
+		{"IPv6 multicast VIP", "2001:db8::1", "ff00::1", "echo_vip"},
+		{"IPv6 multicast client", "ff02::1", "2001:db8::2", "echo_client"},
+		{"IPv6 VIP wins over client", "::ffff:192.0.2.1", "ff02::1", "echo_vip"},
+		{"IPv6 loopback VIP", "2001:db8::1", "::1", "echo_replied"},
+		{"IPv6 loopback client", "::1", "2001:db8::2", "echo_replied"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			protocol, requestType, replyType := byte(1), byte(8), byte(0)
+			headerLength, hopOffset := 20, 8
+			if netip.MustParseAddr(tc.client).Is6() {
+				protocol, requestType, replyType = 58, 128, 129
+				headerLength, hopOffset = 40, 7
+			}
+			payload := []byte{1, 2, 3}
+			request := classifyFrame(tc.client, tc.vip, 0, 0, protocol, requestType, payload)
+			before := make(map[string][2]uint64, len(metrics))
+			for _, metric := range metrics {
+				before[metric] = moduleCounter(t, harness.Instance(), metric)
+			}
+			result, err := harness.SegmentedRound(0, 0, [][]byte{bytes.Clone(request)})
+			require.NoError(t, err)
+			if tc.metric == "echo_replied" {
+				reply := classifyFrame(tc.vip, tc.client, 0, 0, protocol, replyType, payload)
+				reply[ethHeaderLen+hopOffset] = 65
+				sealClassifyICMP(reply, ethHeaderLen+headerLength, protocol)
+				require.Empty(t, result.Drop)
+				require.Equal(t, [][]byte{reply}, result.Output)
+			} else {
+				require.Empty(t, result.Output)
+				require.Equal(t, [][]byte{request}, result.Drop)
+			}
+			for _, metric := range metrics {
+				want := before[metric]
+				if metric == tc.metric {
+					want[0]++
+					want[1] += uint64(len(request))
+				}
+				require.Equal(t, want, moduleCounter(t, harness.Instance(), metric), metric)
+			}
+		})
 	}
+}
+
+// Test_L3b_PacketAdmission_FirstFailure verifies that only the earliest fault
+// counts, even when a later header would independently cause a drop.
+func Test_L3b_PacketAdmission_FirstFailure(t *testing.T) {
+	harness, owner := setupL3bHarness(t, "port0", "test")
+	wirePipeline(t, harness, owner, "port0", "test")
+	wireEcho(t, owner)
+	metrics := append(moduleshm.ReasonNames(&layout.ModuleConfig{}), "echo_replied")
+	// An empty reason denotes a refusal before module entry.
+	check := func(name, reason string, segments ...[]byte) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			want := make(map[string][2]uint64, len(metrics))
+			for _, metric := range metrics {
+				want[metric] = moduleCounter(t, harness.Instance(), metric)
+			}
+			result, err := harness.SegmentedRound(0, 0, segments)
+			if reason == "" {
+				require.ErrorIs(t, err, nativetest.ErrRefused)
+				require.Nil(t, result)
+			} else {
+				require.NoError(t, err)
+				require.Empty(t, result.Output)
+				require.Equal(t, [][]byte{segments[0]}, result.Drop)
+				require.Contains(t, want, reason)
+				counts := want[reason]
+				counts[0]++
+				for _, segment := range segments {
+					counts[1] += uint64(len(segment))
+				}
+				want[reason] = counts
+			}
+			for _, metric := range metrics {
+				require.Equal(t, want[metric], moduleCounter(t, harness.Instance(), metric), metric)
+			}
+			packets, octets := counterOf(t, harness, "svc", "incoming")
+			require.Zero(t, packets)
+			require.Zero(t, octets)
+		})
+	}
+
+	ipv4 := classifyFrame("10.0.0.1", "192.168.1.1", 0, 0, 1, 8, nil)
+	remaining := []byte{131, 7, 4, 1, 2, 3, 4, 1}
+	malformed := []byte{131, 7, 5, 1, 2, 3, 4, 1}
+	fragment := bytes.Clone(ipv4)
+	fragment[ethHeaderLen+6] = 0x20
+	invalidLength := bytes.Clone(fragment)
+	binary.BigEndian.PutUint16(invalidLength[ethHeaderLen+2:], 19)
+	check("parser rejects invalid total length before MF", "", invalidLength)
+	fragment[ethHeaderLen] = 0x65
+	check("invalid IPv4 version before MF", "malformed_ip", fragment)
+	options := withIPv4Options(ipv4, append(remaining, 0, 0, 0, 0))
+	const boundary = ethHeaderLen + 20 + 8
+	check("parser rejects truncated options before remaining route", "", options[:boundary])
+	check("chain refused before route inspection", "", options[:boundary], options[boundary:])
+	fragment = withIPv4Options(ipv4, malformed)
+	fragment[ethHeaderLen+6] = 0x20
+	check("MF before malformed source route", "fragment", fragment)
+	check("noninitial fragment before missing TCP", "fragment", ipv4TestFrame(false, false, 1, nil))
+	check("remaining route first", "remaining_route", withIPv4Options(ipv4, append(remaining, malformed...)))
+	check("malformed route first", "malformed_route", withIPv4Options(ipv4, append(malformed, remaining...)))
+	route := withIPv4Options(ipv4, remaining)
+	route[ethHeaderLen+9] = 51
+	check("remaining route before AH", "remaining_route", route)
+
+	ipv6 := classifyFrame("2001:db8:1::1", "2001:db8:2::1", 0, 0, 58, 128, nil)
+	chain := func(headers ...l3bIPv6Extension) []byte { return withIPv6Extensions(ipv6, headers, 58) }
+	badOption := l3bIPv6Extension{kind: 60, header: []byte{0, 0, 1, 5, 0, 0, 0, 0}}
+	more := l3bIPv6Extension{kind: 44, header: []byte{0, 0, 0, 1, 0, 0, 0, 0}}
+	check("malformed TLV before fragment", "malformed_tlv", chain(badOption, more))
+	check("fragment before malformed TLV", "fragment", chain(more, badOption))
+	hop := l3bIPv6Extension{kind: 0, header: make([]byte, 8)}
+	check("repeated Hop-by-Hop", "repeated_hbh", chain(hop, hop))
+	check("misplaced Hop-by-Hop", "misplaced_hbh", chain(makeL3bIPv6Extensions(1)[0], hop))
+	for _, kind := range []byte{0, 60} {
+		for _, action := range []byte{1, 2, 3} {
+			name := fmt.Sprintf("header %d action %02b", kind, action)
+			first := l3bIPv6Extension{kind: kind, header: []byte{0, 0, action << 6, 0, 1, 3, 0, 0}}
+			last := l3bIPv6Extension{kind: kind, header: []byte{0, 0, 1, 5, action << 6, 0, 0, 0}}
+			check(name+" before malformed PadN", fmt.Sprintf("option_action_%02b", action), chain(first))
+			check(name+" after malformed PadN", "malformed_tlv", chain(last))
+		}
+	}
+	auth := l3bIPv6Extension{kind: 51, header: make([]byte, 12)}
+	routing := l3bIPv6Extension{kind: 43, header: []byte{0, 0, 0, 1, 0, 0, 0, 0}}
+	check("AH before nonzero Segments Left", "unsupported_ah", chain(auth, routing))
+	check("ninth extension before malformed TLV", "extension_limit", chain(append(makeL3bIPv6Extensions(8), badOption)...))
+	// A ninth tag at the payload boundary reaches the module without a ninth body.
+	missing := withIPv6Extensions(ipv6[:ethHeaderLen+40], makeL3bIPv6Extensions(8), 60)
+	binary.BigEndian.PutUint16(missing[ethHeaderLen+4:], 8*8)
+	check("ninth extension before missing body", "extension_limit", missing)
+	overrun := chain(makeL3bIPv6Extensions(9)...)
+	overrun[ethHeaderLen+40+8*8+1] = 2
+	check("parser rejects ninth extension exceeding payload", "", overrun)
+
+	forbidden := classifyFrame("0.1.2.3", "192.168.1.1", 0, 0, 1, 8, nil)
+	forbidden[ethHeaderLen+10] ^= 1
+	forbidden[ethHeaderLen+20+2] ^= 1
+	check("IPv4 checksum before ICMP checksum and forbidden client", "icmp_envelope_checksum", forbidden)
+	quote := classifyFrame("10.0.0.1", "192.168.1.1", 0, 0, 1, 3, nil)
+	quote[ethHeaderLen+20+2] ^= 1
+	check("ICMP checksum before missing quote", "icmp4_checksum", quote)
+	ipv4[ethHeaderLen+20] = 0
+	ipv6[ethHeaderLen+40] = 129
+	check("ICMPv4 checksum before unsupported type", "icmp4_checksum", ipv4)
+	check("ICMPv6 checksum before unsupported type", "icmp6_checksum", ipv6)
 }
 
 // Test_L3b_PacketAdmission_BoundsOptionsAndExtensions verifies that malformed
@@ -196,6 +389,7 @@ func Test_L3b_UnmatchedEchoRequest_PassesUnchanged(t *testing.T) {
 func Test_L3b_PacketAdmission_BoundsOptionsAndExtensions(t *testing.T) {
 	harness, agent := setupL3bHarness(t, "port0", "test")
 	wirePipeline(t, harness, agent, "port0", "test")
+	wireEcho(t, agent)
 	ipv4Echo := classifyFrame("10.0.0.1", "192.168.1.1", 0, 0, 1, 8, nil)
 	ipv6Echo := classifyFrame("2001:db8:1::1", "2001:db8:2::1", 0, 0, 58, 128, nil)
 	fragment := func(flags uint16) l3bIPv6Extension {
@@ -243,7 +437,9 @@ func Test_L3b_PacketAdmission_BoundsOptionsAndExtensions(t *testing.T) {
 				require.Equal(t, [][]byte{tc.frame}, result.Drop)
 			} else {
 				require.Empty(t, result.Drop)
-				require.Equal(t, [][]byte{tc.frame}, result.Output)
+				require.Len(t, result.Output, 1)
+				require.Len(t, result.Output[0], len(tc.frame))
+				require.NotEqual(t, tc.frame, result.Output[0])
 			}
 		})
 	}
@@ -254,6 +450,7 @@ func Test_L3b_PacketAdmission_BoundsOptionsAndExtensions(t *testing.T) {
 func Test_L3b_PacketAdmission_Checksum(t *testing.T) {
 	harness, agent := setupL3bHarness(t, "port0", "test")
 	wirePipeline(t, harness, agent, "port0", "test")
+	wireEcho(t, agent)
 	ipv4 := classifyFrame("10.0.0.1", "192.168.1.1", 0, 0, 1, 8, nil)
 	ipv6 := classifyFrame("2001:db8:1::1", "2001:db8:2::1", 0, 0, 58, 128, nil)
 	for _, tc := range []struct {
@@ -270,7 +467,8 @@ func Test_L3b_PacketAdmission_Checksum(t *testing.T) {
 			invalid[tc.offset] ^= 1
 			result, err := harness.SegmentedRound(0, 0, [][]byte{tc.frame}, [][]byte{invalid})
 			require.NoError(t, err)
-			require.Equal(t, [][]byte{tc.frame}, result.Output)
+			require.Len(t, result.Output, 1)
+			require.NotEqual(t, tc.frame, result.Output[0])
 			require.Equal(t, [][]byte{invalid}, result.Drop)
 		})
 	}
@@ -486,8 +684,7 @@ func TestL3b_EncapsulatesTcpIntoIpip(t *testing.T) {
 		"the outer protocol must be IPPROTO_IPIP")
 	require.Equal(t, "172.16.0.10", info.DstIP.String(),
 		"the outer destination is the real server address")
-	require.Equal(t, "192.0.2.1", info.SrcIP.String(),
-		"the outer source must be source_net XOR (inner source AND ~mask)")
+	require.Equal(t, "192.0.2.0", info.SrcIP.String(), "IPv4 uses the literal source")
 
 	require.NotNil(t, info.InnerPacket)
 	require.Equal(t, layers.IPProtocolTCP, info.InnerPacket.Protocol)
@@ -614,14 +811,14 @@ func TestL3b_DropsRealFragments(t *testing.T) {
 		wantBytes += uint64(len(tc.frame))
 	}
 
+	h.RequireModuleCounter(t, l3bTestCounterPath, "rx", wantPackets, wantBytes)
 	h.RequireModuleCounter(t, l3bTestCounterPath, "drop", wantPackets, wantBytes)
 }
 
 // TestL3b_ForwardsUnfragmentedControls verifies that unfragmented traffic
 // keeps ordinary processing: a DF-only TCP packet is encapsulated towards the
 // virtual service real, an unmatched TCP destination is dropped as before,
-// and an atomic IPv6 echo request is forwarded untouched, with no fragment
-// policy drop counted.
+// and an unclaimed atomic IPv6 Echo request reaches destination lookup.
 func TestL3b_ForwardsUnfragmentedControls(t *testing.T) {
 	h, agent := setupL3bHarness(t, "port0", "test")
 	wirePipeline(t, h, agent, "port0", "test")
@@ -688,12 +885,10 @@ func TestL3b_ForwardsUnfragmentedControls(t *testing.T) {
 	sealClassifyICMP(atomicEcho, ethHeaderLen+48, 58)
 	result2, err := h.SegmentedRound(0, 0, [][]byte{atomicEcho})
 	require.NoError(t, err)
-	require.Empty(t, result2.Drop, "an atomic IPv6 echo request must not be dropped")
-	require.Len(t, result2.Output, 1, "an atomic IPv6 echo request must be forwarded")
-	require.True(t, bytes.Equal(result2.Output[0], atomicEcho),
-		"an atomic IPv6 echo request must be forwarded byte-identical")
-
-	h.RequireModuleCounter(t, l3bTestCounterPath, "drop", 1, uint64(len(result.Drop[0].RawData)))
+	require.Equal(t, [][]byte{atomicEcho}, result2.Drop)
+	require.Empty(t, result2.Output)
+	require.EqualValues(t, 2, moduleCounter(t, h.Instance(), "no_match")[0])
+	h.RequireModuleCounter(t, l3bTestCounterPath, "drop", 2, uint64(len(result.Drop[0].RawData)+len(atomicEcho)))
 }
 
 // TestL3b_DropsFragmentInMixedBatch verifies that a fragment is counted and
@@ -717,12 +912,10 @@ func TestL3b_DropsFragmentInMixedBatch(t *testing.T) {
 		[][]byte{fragment}, [][]byte{dfTcp}, [][]byte{atomicEcho},
 	)
 	require.NoError(t, err)
-	require.Len(t, result.Drop, 1, "only the fragment must be dropped")
-	require.True(t, bytes.Equal(result.Drop[0], fragment),
-		"the dropped packet must be the fragment, byte-identical")
-	require.Len(t, result.Output, 2, "unfragmented packets must keep their dispositions")
-
-	h.RequireModuleCounter(t, l3bTestCounterPath, "drop", 1, uint64(len(fragment)))
+	require.Equal(t, [][]byte{fragment, atomicEcho}, result.Drop)
+	require.Len(t, result.Output, 1)
+	require.EqualValues(t, 1, moduleCounter(t, h.Instance(), "no_match")[0])
+	h.RequireModuleCounter(t, l3bTestCounterPath, "drop", 2, uint64(len(fragment)+len(atomicEcho)))
 }
 
 // TestL3b_SessionSticksFlowToReal verifies the session table semantics: a
@@ -925,9 +1118,7 @@ func TestL3b_SessionSurvivesServiceUpdate(t *testing.T) {
 		"10.0.0.2:54321": "172.16.0.11",
 	}, bySource)
 
-	// Replace the service again with a different real server list: the
-	// pinned backend is gone, so the flow must re-pin onto the new ring
-	// instead of landing on whatever now sits at its old position.
+	// An established TCP flow cannot move to the replacement backend.
 	replacementConfig := serviceConfig
 	replacementConfig.RealServers = []objectshm.RealServer{
 		{
@@ -952,8 +1143,11 @@ func TestL3b_SessionSurvivesServiceUpdate(t *testing.T) {
 	require.NoError(t, relisted.Publish())
 	require.NoError(t, replacement.Free())
 
-	require.Equal(t, "172.16.0.20", outerDstOf(flowA),
-		"a session whose backend left the list must re-pin onto the new ring")
+	result, err := h.HandlePackets(flowA)
+	require.NoError(t, err)
+	require.Len(t, result.Drop, 1)
+	require.Empty(t, result.Output)
+	require.Equal(t, "172.16.0.20", outerDstOf(packetOf("10.0.0.3", 12345)))
 }
 
 // TestL3b_FailedReplacementKeepsSessionTable verifies the session table's
@@ -1083,11 +1277,8 @@ func TestL3b_FailedReplacementKeepsSessionTable(t *testing.T) {
 	}, bySource, "one table must carry the pins across the failure and the retry")
 }
 
-// TestL3b_OnePacketSchedulingFromLinkCounter verifies one-packet scheduling:
-// with the counter mode set, consecutive new flows rotate across the ring in
-// arrival order regardless of their packet hashes, driven by the per-worker
-// link packets counter.
-func TestL3b_OnePacketSchedulingFromLinkCounter(t *testing.T) {
+// TestL3b_WorkerCursor verifies cyclic selection independent of packet hashes.
+func TestL3b_WorkerCursor(t *testing.T) {
 	h, agent := setupL3bHarness(t, "port0", "test")
 	wirePipeline(t, h, agent, "port0", "test")
 
@@ -1266,7 +1457,7 @@ func TestL3b_ServiceAndRealCounters(t *testing.T) {
 
 	realPackets, realBytes := counter("real/0")
 	require.EqualValues(t, 3, realPackets)
-	require.Equal(t, frameLen(accepted1)*3, realBytes)
+	require.Equal(t, (frameLen(accepted1)+20)*3, realBytes)
 
 	otherPackets, _ := counter("real/1")
 	require.EqualValues(t, 0, otherPackets)
@@ -1279,24 +1470,20 @@ func TestL3b_ServiceAndRealCounters(t *testing.T) {
 	require.EqualValues(t, 1, emptyPackets)
 	require.Equal(t, frameLen(ringEmptyFlow), emptyBytes)
 
-	// Disable real 0, pin a session to it beforehand... the earlier flows
-	// already pinned sessions to real 0. Restore the ring and send one of
-	// the pinned flows: the session's real is disabled, which counts as a
-	// state rejection and re-pins onto the remaining real.
+	// An established flow observes the disabled pin. Initial SYN bypasses it.
 	require.NoError(t, service.SetRealServerState(0, false))
 	require.NoError(t, service.UpdateRing([]uint32{1}))
-	// A SYN may reschedule onto the remaining real; a flagless TCP flow
-	// would be dropped under the session policy.
+	send(accepted1)
 	pinnedFlow := packetOf("10.0.0.1", 1111, 1000, true)
 	send(pinnedFlow)
-	disabledPackets, disabledBytes := counter("real_disabled")
-	require.EqualValues(t, 1, disabledPackets)
-	require.Equal(t, frameLen(pinnedFlow), disabledBytes)
+	invalidPackets, invalidBytes := counter("invalid_pin")
+	require.EqualValues(t, 1, invalidPackets)
+	require.Equal(t, frameLen(accepted1), invalidBytes)
 
 	// The re-pinned flow now counts on real 1.
 	real1Packets, real1Bytes := counter("real/1")
 	require.EqualValues(t, 1, real1Packets)
-	require.Equal(t, frameLen(pinnedFlow), real1Bytes)
+	require.Equal(t, frameLen(pinnedFlow)+20, real1Bytes)
 }
 
 type echoPCAPPair struct {
@@ -1378,8 +1565,8 @@ func loadEchoPCAPPairs(t *testing.T, batch string) []echoPCAPPair {
 	return pairs
 }
 
-// readEchoSessions returns every record and continuation token at a fixed time.
-func readEchoSessions(t *testing.T, agent *testAgent, service *testService, now time.Time) ([]objectshm.Session, []uint64) {
+// readEchoSessions checks that each physical record is live at page time.
+func readEchoSessions(t *testing.T, service *testService) ([]objectshm.Session, []uint64) {
 	t.Helper()
 	var sessions []objectshm.Session
 	var cursors []uint64
@@ -1388,7 +1575,9 @@ func readEchoSessions(t *testing.T, agent *testAgent, service *testService, now 
 	for {
 		page, next, dataplaneNow, err := service.ReadSessions(cursor, 1)
 		require.NoError(t, err)
-		require.Equal(t, uint64(now.UnixNano()), dataplaneNow)
+		for _, row := range page {
+			require.Greater(t, row.ExpiresAt, dataplaneNow)
+		}
 		sessions = append(sessions, page...)
 		cursors = append(cursors, next)
 		if next == 0 {
@@ -1420,22 +1609,21 @@ func Test_L3b_ConfiguredRealsGateEcho(t *testing.T) {
 				unmatched               bool
 				wantDrop                bool
 				wantReply               uint64
-				wantInput               uint64
 			}
 			cases := []stateCase{
-				{name: "empty configured list drops unchanged", wantDrop: true, wantInput: 1},
-				{name: "enabled configured reals reply", weights: []uint32{1}, legacy: enabledBatch, wantReply: 1, wantInput: 1},
-				{name: "all configured reals disabled reply", weights: []uint32{1, 1}, disabled: true, wantReply: 1, wantInput: 1},
-				{name: "all configured weights zero reply", weights: []uint32{0, 0}, wantReply: 1, wantInput: 1},
-				{name: "unmatched destination passes unchanged", weights: []uint32{1, 1}, unmatched: true},
-				{name: "restrictive_source_filter_does_not_block_echo", weights: []uint32{1}, restrictiveSourceFilter: true, wantReply: 1, wantInput: 1},
-				{name: "empty_session_table_does_not_block_echo", weights: []uint32{1}, sessionFill: "empty", wantReply: 1, wantInput: 1},
-				{name: "missing_session_key_does_not_block_echo", weights: []uint32{1}, sessionFill: "unrelated", wantReply: 1, wantInput: 1},
+				{name: "empty configured list drops unchanged", wantDrop: true},
+				{name: "enabled configured reals reply", weights: []uint32{1}, legacy: enabledBatch, wantReply: 1},
+				{name: "all configured reals disabled reply", weights: []uint32{1, 1}, disabled: true, wantReply: 1},
+				{name: "all configured weights zero reply", weights: []uint32{0, 0}, wantReply: 1},
+				{name: "unmatched destination drops", weights: []uint32{1, 1}, unmatched: true, wantDrop: true},
+				{name: "restrictive_source_filter_does_not_block_echo", weights: []uint32{1}, restrictiveSourceFilter: true, wantReply: 1},
+				{name: "empty_session_table_does_not_block_echo", weights: []uint32{1}, sessionFill: "empty", wantReply: 1},
+				{name: "missing_session_key_does_not_block_echo", weights: []uint32{1}, sessionFill: "unrelated", wantReply: 1},
 			}
 			if family == "IPv4" {
 				cases = append(cases, stateCase{
 					name: "disabled_ipv6_real_replies_to_legacy_echo", weights: []uint32{1},
-					legacy: "003", disabled: true, wantReply: 1, wantInput: 1,
+					legacy: "003", disabled: true, wantReply: 1,
 				})
 			}
 			for _, tc := range cases {
@@ -1525,6 +1713,8 @@ func Test_L3b_ConfiguredRealsGateEcho(t *testing.T) {
 						t.Fatalf("unknown session fill mode %q", tc.sessionFill)
 					}
 					var expectedSessions []objectshm.Session
+					start, err := objectshm.MonotonicMillis()
+					require.NoError(t, err)
 					for _, source := range sources {
 						for _, port := range []uint16{sourcePort, sourcePort + 1} {
 							seedEthernet := layers.Ethernet{
@@ -1549,19 +1739,28 @@ func Test_L3b_ConfiguredRealsGateEcho(t *testing.T) {
 							require.Empty(t, result.Drop)
 							require.Len(t, result.Output, 1)
 							expectedSessions = append(expectedSessions, objectshm.Session{
+								Transport: 17, PortsPresent: true, VIPPort: 80,
+								VIPAddress:    netip.MustParseAddr(seed.NetworkLayer().NetworkFlow().Dst().String()),
 								SourceAddress: source, SourcePort: port, RealAddress: reals[0].DestinationAddress,
-								ExpiresAt: uint64(initialTime.Add(600 * time.Second).UnixNano()),
 							})
 						}
 					}
-					seedSessions, seedCursors := readEchoSessions(t, agent, seedService, initialTime)
+					seedSessions, seedCursors := readEchoSessions(t, seedService)
 					if tc.sessionFill == "empty" {
 						require.Len(t, seedSessions, 0)
 						require.Equal(t, []uint64{0}, seedCursors)
 					} else {
 						require.GreaterOrEqual(t, len(seedSessions), 2)
 					}
-					require.ElementsMatch(t, expectedSessions, seedSessions)
+					end, err := objectshm.MonotonicMillis()
+					require.NoError(t, err)
+					observed := append([]objectshm.Session(nil), seedSessions...)
+					for idx := range observed {
+						require.GreaterOrEqual(t, observed[idx].ExpiresAt, start+600_000)
+						require.LessOrEqual(t, observed[idx].ExpiresAt, end+600_000)
+						observed[idx].ExpiresAt = 0
+					}
+					require.ElementsMatch(t, expectedSessions, observed)
 					if tc.sessionFill == "unrelated" {
 						for _, session := range seedSessions {
 							require.False(t, session.SourceAddress == generatedSource && session.SourcePort == sourcePort, "Echo session key must be absent")
@@ -1584,14 +1783,19 @@ func Test_L3b_ConfiguredRealsGateEcho(t *testing.T) {
 					for idx := range reals {
 						require.NoError(t, service.SetRealServerState(uint32(idx), !tc.disabled))
 					}
-					ring := l3b.RingFromWeights(tc.weights)
+					var ring []uint32
+					for idx, weight := range tc.weights {
+						for range weight {
+							ring = append(ring, uint32(idx))
+						}
+					}
 					if tc.disabled {
 						ring = nil
 					}
 					require.NoError(t, service.UpdateRing(ring))
 					require.NoError(t, service.Publish())
 					require.NoError(t, seedService.Free())
-					replacementSessions, replacementCursors := readEchoSessions(t, agent, service, initialTime)
+					replacementSessions, replacementCursors := readEchoSessions(t, service)
 					require.Equal(t, seedSessions, replacementSessions)
 					require.Equal(t, seedCursors, replacementCursors)
 					info, err := service.Inspect()
@@ -1601,7 +1805,7 @@ func Test_L3b_ConfiguredRealsGateEcho(t *testing.T) {
 						require.Equal(t, !tc.disabled, real.Enabled)
 						require.Equal(t, reals[idx].Type, real.Family)
 						require.Equal(t, reals[idx].DestinationAddress, real.DestinationAddress)
-						require.Equal(t, reals[idx].SourceNet, real.SourceNet)
+						require.Equal(t, reals[idx].SourceNet.Addr(), real.SourceAddress)
 					}
 
 					module, err := newTestModule(agent, "test")
@@ -1684,7 +1888,8 @@ func Test_L3b_ConfiguredRealsGateEcho(t *testing.T) {
 							request, reply := pair.request, pair.reply
 							original := bytes.Clone(request.Data())
 							instance := harness.Instance()
-							counterNames := []string{"incoming", "icmp_replied", "filter_rejected", "ring_empty", "real_disabled"}
+							counterNames := []string{"incoming", "filter_rejected", "ring_empty", "real_disabled"}
+							before := moduleCounter(t, instance, "echo_replied")
 							for idx := range reals {
 								counterNames = append(counterNames, fmt.Sprintf("real/%d", idx))
 							}
@@ -1696,15 +1901,12 @@ func Test_L3b_ConfiguredRealsGateEcho(t *testing.T) {
 							}
 							now := initialTime.Add(time.Duration(idx+1) * time.Second)
 							require.NoError(t, harness.SetTime(now))
-							beforeSessions, beforeCursors := readEchoSessions(t, agent, service, now)
+							beforeSessions, beforeCursors := readEchoSessions(t, service)
 							require.Equal(t, seedSessions, beforeSessions)
 							require.Equal(t, seedCursors, beforeCursors)
 							if tc.sessionFill == "empty" {
 								require.Len(t, beforeSessions, 0)
 								require.Equal(t, []uint64{0}, beforeCursors)
-							}
-							for _, session := range beforeSessions {
-								require.Greater(t, session.ExpiresAt, uint64(now.UnixNano()))
 							}
 							// Raw output preserves short captures without parser-added padding.
 							result, err := harness.SegmentedRound(0, 0, [][]byte{original})
@@ -1716,28 +1918,19 @@ func Test_L3b_ConfiguredRealsGateEcho(t *testing.T) {
 							} else {
 								require.Empty(t, result.Drop)
 								require.Len(t, result.Output, 1)
-								expected := reply.Data()
-								if tc.unmatched {
-									expected = original
-								}
-								require.Equal(t, expected, result.Output[0])
+								require.Equal(t, reply.Data(), result.Output[0])
 							}
-							afterSessions, afterCursors := readEchoSessions(t, agent, service, now)
+							afterSessions, afterCursors := readEchoSessions(t, service)
 							require.Equal(t, beforeSessions, afterSessions)
 							require.Equal(t, beforeCursors, afterCursors)
 							if tc.sessionFill == "empty" {
 								require.Len(t, afterSessions, 0)
 								require.Equal(t, []uint64{0}, afterCursors)
 							}
-							incoming, incomingBytes, err := readServiceCounter(instance, "svc", "incoming")
-							require.NoError(t, err)
-							require.Equal(t, tc.wantInput, incoming-baseline["incoming"][0])
-							require.Equal(t, tc.wantInput*uint64(len(original)), incomingBytes-baseline["incoming"][1])
-							replied, repliedBytes, err := readServiceCounter(instance, "svc", "icmp_replied")
-							require.NoError(t, err)
-							require.Equal(t, tc.wantReply, replied-baseline["icmp_replied"][0])
-							require.Equal(t, tc.wantReply*uint64(len(reply.Data())), repliedBytes-baseline["icmp_replied"][1])
-							for _, name := range counterNames[2:] {
+							after := moduleCounter(t, instance, "echo_replied")
+							require.Equal(t, tc.wantReply, after[0]-before[0])
+							require.Equal(t, tc.wantReply*uint64(len(original)), after[1]-before[1])
+							for _, name := range counterNames {
 								packets, bytes, err := readServiceCounter(instance, "svc", name)
 								require.NoError(t, err)
 								require.Equal(t, baseline[name], [2]uint64{packets, bytes}, name)
@@ -1866,12 +2059,10 @@ func Test_L3b_EchoReplyRetainsBytes(t *testing.T) {
 							{"short echo header", shortICMPFrame(request, ethHeaderLen+headerLength, 7), true},
 						} {
 							t.Run(tc.name, func(t *testing.T) {
-								repliedBefore, _, err := readServiceCounter(instance, "svc", "icmp_replied")
-								require.NoError(t, err)
+								repliedBefore := moduleCounter(t, instance, "echo_replied")[0]
 								result, err := harness.Round(0, 0, tc.frame)
 								require.NoError(t, err)
-								repliedAfter, _, err := readServiceCounter(instance, "svc", "icmp_replied")
-								require.NoError(t, err)
+								repliedAfter := moduleCounter(t, instance, "echo_replied")[0]
 								if tc.drop {
 									require.Empty(t, result.Output)
 									require.Equal(t, [][]byte{tc.frame}, result.Drop)
@@ -1904,7 +2095,7 @@ func Test_L3b_EchoReplyRetainsBytes(t *testing.T) {
 									copy(expected[offset+2:offset+4], reply[offset+2:offset+4])
 									require.Equal(t, expected, reply)
 								}
-								sessions, cursors := readEchoSessions(t, agent, service, now)
+								sessions, cursors := readEchoSessions(t, service)
 								require.Empty(t, sessions)
 								require.Equal(t, []uint64{0}, cursors)
 								for _, counter := range []string{"real/0", "ring_empty", "real_disabled"} {
@@ -1922,11 +2113,9 @@ func Test_L3b_EchoReplyRetainsBytes(t *testing.T) {
 	}
 }
 
-// TestL3b_FixesMssAndAppliesSessionPolicy verifies the service flags and the
-// session lifetime policy: a SYN's MSS option is clamped to 1220 with the
-// checksums kept valid, and an established TCP flow whose real went disabled
-// is dropped instead of being rescheduled mid-connection.
-func TestL3b_FixesMssAndAppliesSessionPolicy(t *testing.T) {
+// TestL3b_PreservesMssAndAppliesSessionPolicy checks that the VS does not
+// rewrite SYN options or reschedule an established flow on a disabled real.
+func TestL3b_PreservesMssAndAppliesSessionPolicy(t *testing.T) {
 	h, agent := setupL3bHarness(t, "port0", "test")
 	wirePipeline(t, h, agent, "port0", "test")
 
@@ -1943,7 +2132,6 @@ func TestL3b_FixesMssAndAppliesSessionPolicy(t *testing.T) {
 		HashMask:     0,
 		IndexMask:    0,
 		RingCapacity: 1000,
-		Flags:        objectshm.FixMSS,
 	})
 	require.NoError(t, service.UpdateRing([]uint32{0}))
 	require.NoError(t, service.Publish())
@@ -1978,7 +2166,7 @@ func TestL3b_FixesMssAndAppliesSessionPolicy(t *testing.T) {
 		tcp.SetNetworkLayerForChecksum(&ip4)
 		return xpacket.LayersToPacket(t, &eth, &ip4, &tcp)
 	}
-	// The SYN carries MSS 9000; the output must carry it clamped to 1220.
+	// This chain has no set_mss step.
 	syn := packetOf(true, false, 9000)
 	result, err := h.HandlePackets(syn)
 	require.NoError(t, err)
@@ -2000,7 +2188,7 @@ func TestL3b_FixesMssAndAppliesSessionPolicy(t *testing.T) {
 		}
 	}
 	require.True(t, found, "the SYN must still carry an MSS option")
-	require.EqualValues(t, 1220, outMss, "the MSS must be clamped to 1220")
+	require.EqualValues(t, 9000, outMss)
 
 	// An established flow (ACK) on the now-disabled real must be dropped
 	// rather than rescheduled.
@@ -2985,7 +3173,7 @@ func Test_L3b_RejectsShortICMP(t *testing.T) {
 				frame[21] = 1
 			}
 			incomingBefore, incomingBytesBefore := counterOf(t, harness, "svc", "incoming")
-			repliedBefore, repliedBytesBefore := counterOf(t, harness, "svc", "icmp_replied")
+			repliedBefore := moduleCounter(t, harness.Instance(), "echo_replied")
 			result, err := harness.SegmentedRound(0, 0, [][]byte{frame})
 			require.NoError(t, err)
 			require.Empty(t, result.Drop)
@@ -2993,9 +3181,9 @@ func Test_L3b_RejectsShortICMP(t *testing.T) {
 			info, err := framework.NewPacketParser().ParsePacket(result.Output[0])
 			require.NoError(t, err)
 			incomingAfter, incomingBytesAfter := counterOf(t, harness, "svc", "incoming")
-			require.Equal(t, incomingBefore+1, incomingAfter)
-			require.Equal(t, incomingBytesBefore+uint64(len(frame)), incomingBytesAfter)
 			if tc.protocol == 6 || tc.protocol == 17 {
+				require.Equal(t, incomingBefore+1, incomingAfter)
+				require.Equal(t, incomingBytesBefore+uint64(len(frame)), incomingBytesAfter)
 				require.True(t, info.IsTunneled)
 				require.Equal(t, "172.16.0.10", info.DstIP.String())
 				return
@@ -3011,9 +3199,11 @@ func Test_L3b_RejectsShortICMP(t *testing.T) {
 				require.EqualValues(t, 129, result.Output[0][54])
 				require.EqualValues(t, 65, result.Output[0][21])
 			}
-			repliedAfter, repliedBytesAfter := counterOf(t, harness, "svc", "icmp_replied")
-			require.Equal(t, repliedBefore+1, repliedAfter)
-			require.Equal(t, repliedBytesBefore+uint64(len(result.Output[0])), repliedBytesAfter)
+			require.Equal(t, incomingBefore, incomingAfter)
+			require.Equal(t, incomingBytesBefore, incomingBytesAfter)
+			repliedAfter := moduleCounter(t, harness.Instance(), "echo_replied")
+			require.Equal(t, repliedBefore[0]+1, repliedAfter[0])
+			require.Equal(t, repliedBefore[1]+uint64(len(result.Output[0])), repliedAfter[1])
 		})
 	}
 }

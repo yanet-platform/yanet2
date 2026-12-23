@@ -18,7 +18,26 @@
 #include "config.h"
 #include "dataplane.h"
 #include "filter_lookup.h"
+#include "policy.h"
 #include "process.h"
+#include "reverse.h"
+#include "sample.h"
+#include "set_mss.h"
+
+// The generation must supply the binding index even for a negative lookup.
+static inline bool
+l3b_bindings_ready(
+	const struct module_config *config, const struct module_ectx *context
+) {
+	if (!config->destination_filter_rule_count) {
+		return !config->cp_module.object_count &&
+		       !config->echo_group_count;
+	}
+	return ADDR_OF(&config->bindings) &&
+	       ADDR_OF(&config->rule_object_links) &&
+	       context->abs_object_links &&
+	       context->object_link_count == config->cp_module.object_count;
+}
 
 // The roots of the destination trees a worker's lookups walk from and the
 // rows of the root joints they read, resolved once per generation into the
@@ -45,6 +64,206 @@ l3b_packet_has_transport(const struct packet *packet) {
 	       l3b_packet_is_icmp_echo(packet);
 }
 
+static inline bool
+l3b_echo_address_valid(const uint8_t *address, bool ipv4) {
+	if (ipv4) {
+		return address[0] != 0 && (address[0] & 0xf0) != 0xe0 &&
+		       memcmp(address, "\xff\xff\xff\xff", 4) != 0;
+	}
+	static const uint8_t zero[16] = {0};
+	static const uint8_t mapped[12] = {[10] = 0xff, [11] = 0xff};
+	return address[0] != 0xff && memcmp(address, zero, 16) != 0 &&
+	       memcmp(address, mapped, 12) != 0;
+}
+
+// Resolve every linked VS against this round's generation, even when
+// another VS already has a configured real.
+static inline uint64_t
+l3b_echo(
+	struct module_config *config,
+	struct module_ectx *context,
+	struct packet *packet,
+	uint32_t rule,
+	struct l3b_counts counters
+) {
+	bool ipv4 = packet->network_header.type ==
+		    rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4);
+	const uint8_t *header = rte_pktmbuf_mtod_offset(
+		packet_to_mbuf(packet),
+		const uint8_t *,
+		packet->network_header.offset
+	);
+	const uint8_t *source =
+		header + (ipv4 ? offsetof(struct rte_ipv4_hdr, src_addr)
+			       : offsetof(struct rte_ipv6_hdr, src_addr));
+	const uint8_t *vip = source + (ipv4 ? 4 : 16);
+	if (!l3b_echo_address_valid(vip, ipv4)) {
+		return config->counter_echo_vip;
+	}
+	if (!l3b_echo_address_valid(source, ipv4)) {
+		return config->counter_echo_client;
+	}
+	if (!l3b_bindings_ready(config, context) ||
+	    (config->echo_group_count && !ADDR_OF(&config->echo_groups)) ||
+	    (config->destination_filter_rule_count &&
+	     !config->echo_group_count &&
+	     memcmp(config->incarnation, (uint8_t[32]){0}, 32))) {
+		return config->counter_acquisition;
+	}
+	if (rule == CLASSIFY_RULE_INVALID) {
+		return config->counter_no_match;
+	}
+	const struct l3b_binding *bindings = ADDR_OF(&config->bindings);
+	const uint64_t *links = ADDR_OF(&config->rule_object_links);
+	if (rule >= config->destination_filter_rule_count) {
+		return config->counter_acquisition;
+	}
+	uint32_t group = bindings[rule].group;
+	bool active = false;
+	while (rule != UINT32_MAX) {
+		if (rule >= config->destination_filter_rule_count ||
+		    bindings[rule].group != group ||
+		    bindings[rule].next <= rule) {
+			return config->counter_acquisition;
+		}
+		struct virtual_service *service =
+			l3b_module_ectx_virtual_service(
+				context, links[rule], NULL
+			);
+		if (!service) {
+			return config->counter_acquisition;
+		}
+		active |= service->real_server_count != 0;
+		rule = bindings[rule].next;
+	}
+	const struct l3b_echo_group *groups = ADDR_OF(&config->echo_groups);
+	if (group == UINT32_MAX && config->echo_group_count) {
+		return config->counter_acquisition;
+	}
+	if (group != UINT32_MAX &&
+	    (!groups || group >= config->echo_group_count ||
+	     groups[group].replied >=
+		     config->cp_module.counter_registry.count ||
+	     groups[group].family != (ipv4 ? 4 : 6) ||
+	     memcmp(vip, groups[group].address, ipv4 ? 4 : 16))) {
+		return config->counter_acquisition;
+	}
+	if (!active) {
+		return config->counter_echo_inactive;
+	}
+	if (l3b_icmp_echo_reply(packet) < 0) {
+		return config->counter_preparation;
+	}
+	uint64_t bytes = rte_pktmbuf_pkt_len(packet_to_mbuf(packet));
+	if (group != UINT32_MAX) {
+		l3b_single(counters, groups[group].replied, bytes);
+	}
+	l3b_single(counters, config->counter_echo_replied, bytes);
+	return COUNTER_INVALID;
+}
+
+// The classifier returns the first matching protocol. Disjoint ports on
+// the same VIP can belong to later bindings.
+static inline uint64_t
+l3b_transport_rule(
+	struct module_config *config, struct packet *packet, uint32_t *selected
+) {
+	uint32_t rule = *selected;
+	if (rule == CLASSIFY_RULE_INVALID) {
+		return config->counter_no_match;
+	}
+	const struct l3b_binding *bindings = ADDR_OF(&config->bindings);
+	while (rule < config->destination_filter_rule_count) {
+		const struct l3b_binding *binding = &bindings[rule];
+		if (binding->next <= rule ||
+		    (binding->next != UINT32_MAX &&
+		     (binding->next >= config->destination_filter_rule_count ||
+		      bindings[binding->next].group != binding->group))) {
+			return config->counter_acquisition;
+		}
+		if (!binding->protocol ||
+		    binding->protocol == packet->transport_header.type) {
+			if (!binding->port_present) {
+				*selected = rule;
+				return COUNTER_INVALID;
+			}
+			uint16_t port;
+			memcpy(&port,
+			       rte_pktmbuf_mtod_offset(
+				       packet_to_mbuf(packet),
+				       const void *,
+				       packet->transport_header.offset + 2
+			       ),
+			       sizeof(port));
+			if (rte_be_to_cpu_16(port) == binding->port) {
+				*selected = rule;
+				return COUNTER_INVALID;
+			}
+		}
+		if (binding->next == UINT32_MAX) {
+			return config->counter_no_match;
+		}
+		rule = binding->next;
+	}
+	return config->counter_acquisition;
+}
+
+// Only the client and ports vary within a binding. The worker keeps them
+// before the frame until the selected L3B position consumes the handoff.
+struct reverse_handoff {
+	uintptr_t binding;
+	uint16_t client_port;
+	uint16_t service_port;
+	uint8_t client[16];
+};
+
+static bool
+l3b_take_reverse(
+	struct module_config *config,
+	struct module_ectx *context,
+	struct packet *packet,
+	struct l3s_key *key,
+	uint32_t *rule
+) {
+	const struct reverse_handoff *proof = (const void *)(packet + 1);
+	uint16_t flags = packet->flags & PACKET_REVERSE_FLAGS;
+	key->transport = flags & (1u << PACKET_FLAG_REVERSE_TCP) ? IPPROTO_TCP
+								 : IPPROTO_UDP;
+	packet->flags &= ~PACKET_REVERSE_FLAGS;
+	if (flags == PACKET_REVERSE_FLAGS ||
+	    packet_data_offset(packet) <
+		    sizeof(*packet) + offsetof(struct reverse_handoff, client) +
+			    4 ||
+	    !l3b_bindings_ready(config, context)) {
+		return false;
+	}
+	const struct l3b_binding *bindings = ADDR_OF(&config->bindings);
+	uintptr_t offset = proof->binding - (uintptr_t)bindings;
+	if (offset % sizeof(*bindings) ||
+	    offset / sizeof(*bindings) >=
+		    config->destination_filter_rule_count) {
+		return false;
+	}
+	*rule = offset / sizeof(*bindings);
+	uint32_t group = bindings[*rule].group;
+	const struct l3b_echo_group *groups = ADDR_OF(&config->echo_groups);
+	if (!groups || group >= config->echo_group_count) {
+		return false;
+	}
+	key->family = groups[group].family;
+	size_t width = key->family == 4 ? 4 : 16;
+	if (packet_data_offset(packet) <
+	    sizeof(*packet) + offsetof(struct reverse_handoff, client) +
+		    width) {
+		return false;
+	}
+	memcpy(key->src_addr, proof->client, width);
+	memcpy(key->dst_addr, groups[group].address, width);
+	key->src_port = proof->client_port;
+	key->dst_port = proof->service_port;
+	return true;
+}
+
 static void
 l3b_handle_packets(
 	struct dp_worker *dp_worker,
@@ -64,7 +283,7 @@ l3b_handle_packets(
 	struct packet *ip4_packets[input_count];
 	uint32_t ip4_result[input_count];
 	uint64_t ip4_idx = 0;
-	uint8_t packet_admitted[input_count];
+	uint64_t rejection[input_count];
 	uint32_t packet_idx = 0;
 
 	struct packet *ip6_packets[input_count];
@@ -74,20 +293,18 @@ l3b_handle_packets(
 	for (struct packet *packet = packet_list_first(&packet_front->input);
 	     packet != NULL;
 	     packet = packet->next) {
-		bool admitted =
-			(packet->flags & (1 << PACKET_FLAG_FRAGMENTED)) == 0 &&
-			l3b_packet_admission_is_valid(packet);
-		packet_admitted[packet_idx++] = admitted;
-		if (!admitted) {
+		if (packet->flags &
+		    (PACKET_REVERSE_FLAGS | (1u << PACKET_FLAG_PEER_TUNNEL))) {
+			rejection[packet_idx++] = COUNTER_INVALID;
+			continue;
+		}
+		uint64_t reason = l3b_packet_rejection(config, packet);
+		rejection[packet_idx++] = reason;
+		if (reason != COUNTER_INVALID) {
 			continue;
 		}
 
 		if (!l3b_packet_has_transport(packet)) {
-			continue;
-		}
-
-		// Required headers outside the head are rejected before lookup.
-		if (!l3b_packet_headers_are_head_resident(packet)) {
 			continue;
 		}
 
@@ -135,33 +352,58 @@ l3b_handle_packets(
 	ip4_idx = 0;
 	ip6_idx = 0;
 
+	struct config_gen_ectx *root = module_ectx->abs_config_gen_ectx;
+	struct l3b_counts counters = {
+		.generation = root ? ADDR_OF(&root->cp_config_gen) : NULL,
+		.local = module_ectx->abs_counter_storage,
+		.module = &config->cp_module,
+	};
 	struct packet *packet;
 	packet_idx = 0;
 	while ((packet = packet_list_pop(&packet_front->input)) != NULL) {
-		if (!packet_admitted[packet_idx++]) {
-			packet_front_drop(packet_front, packet);
+		uint64_t input = rte_pktmbuf_pkt_len(packet_to_mbuf(packet));
+		uint64_t reason = rejection[packet_idx++];
+		if (packet->flags & (1u << PACKET_FLAG_PEER_TUNNEL)) {
+			packet->flags &= ~(1u << PACKET_FLAG_PEER_TUNNEL);
+			l3b_totals(counters, input, input, false);
+			packet_front_output(packet_front, packet);
 			continue;
 		}
-
+		bool drop = true;
+		if (reason != COUNTER_INVALID) {
+			goto finish;
+		}
+		uint32_t rule_index = CLASSIFY_RULE_INVALID;
+		struct l3s_key saved = {0};
+		struct l3s_key *reverse = NULL;
+		if (packet->flags & PACKET_REVERSE_FLAGS) {
+			if (!l3b_take_reverse(
+				    config,
+				    module_ectx,
+				    packet,
+				    &saved,
+				    &rule_index
+			    )) {
+				reason = config->counter_acquisition;
+				goto finish;
+			}
+			reverse = &saved;
+			goto deliver;
+		}
 		uint16_t type = packet->network_header.type;
-		bool headers_resident =
-			l3b_packet_headers_are_head_resident(packet);
 		bool classified =
-			headers_resident &&
 			(type == rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4) ||
 			 type == rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6)) &&
 			l3b_packet_has_transport(packet);
 
 		if (!classified) {
-			if (!headers_resident) {
-				packet_front_drop(packet_front, packet);
-			} else {
-				packet_front_output(packet_front, packet);
-			}
-			continue;
+			drop = !l3b_packet_headers_are_head_resident(packet);
+			reason = drop ? config->counter_preparation
+				      : COUNTER_INVALID;
+			goto finish;
 		}
 
-		uint32_t rule_index = CLASSIFY_RULE_INVALID;
+		rule_index = CLASSIFY_RULE_INVALID;
 		if (config->destination_filter_rule_count > 0) {
 			if (type == rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4)) {
 				rule_index = ip4_result[ip4_idx];
@@ -176,19 +418,27 @@ l3b_handle_packets(
 			ip6_idx++;
 		}
 
-		// An echo request no rule claims is a ping to some other
-		// address: forward it untouched, like the first-generation
-		// balancer's ACL did by never routing it here.
-		if (rule_index == CLASSIFY_RULE_INVALID &&
-		    l3b_packet_is_icmp_echo(packet)) {
-			packet_front_output(packet_front, packet);
-			continue;
+		if (l3b_packet_is_icmp_echo(packet)) {
+			reason = l3b_echo(
+				config,
+				module_ectx,
+				packet,
+				rule_index,
+				counters
+			);
+			drop = reason != COUNTER_INVALID;
+			goto finish;
 		}
+		reason = l3b_bindings_ready(config, module_ectx)
+				 ? l3b_transport_rule(
+					   config, packet, &rule_index
+				   )
+				 : config->counter_acquisition;
 
+	deliver:
 		// Each rule carries the object link of the virtual service it
 		// routes to.
-		if (rule_index != CLASSIFY_RULE_INVALID &&
-		    rule_index < config->destination_filter_rule_count) {
+		if (reason == COUNTER_INVALID) {
 			uint64_t *rule_object_links =
 				ADDR_OF(&config->rule_object_links);
 			uint64_t *rule_link_counter_ids =
@@ -201,44 +451,120 @@ l3b_handle_packets(
 					module_ectx, link_idx, &roots
 				);
 			if (virtual_service == NULL) {
-				packet_front_drop(packet_front, packet);
-				continue;
+				reason = config->counter_acquisition;
+				goto finish;
 			}
 
-			// Count every dispatched packet on this worker's link
-			// storage; one-packet scheduling reads the value
-			// afterwards.
-			uint64_t *link_packets = NULL;
+			if (reverse) {
+				reverse->ports_present =
+					!(virtual_service->flags &
+					  L3B_FLAG_PURE_L3);
+			} else if (!l3b_policy_allows(
+					   virtual_service,
+					   packet,
+					   module_ectx->module_device_id
+				   )) {
+				reason = config->counter_policy_denied;
+				goto finish;
+			}
 			if (rule_link_counter_ids != NULL) {
-				link_packets = l3b_link_packets_counter(
-					module_ectx,
-					link_idx,
-					rule_link_counter_ids[rule_index]
-				);
+				uint64_t *link_packets =
+					l3b_link_packets_counter(
+						module_ectx,
+						link_idx,
+						rule_link_counter_ids
+							[rule_index]
+					);
 				if (link_packets != NULL) {
 					*link_packets += 1;
 				}
 			}
 
-			struct counter_storage *service_counters =
-				l3b_module_ectx_service_counters(
+			struct l3b_counts service = {
+				.generation = counters.generation,
+				.local = l3b_module_ectx_service_counters(
 					module_ectx, link_idx
-				);
-			int result = l3b_virtual_service_process(
+				),
+				.object = &container_of(
+						   virtual_service,
+						   struct
+						   l3b_virtual_service_object,
+						   virtual_service
+				)
+						   ->cp_object,
+			};
+			uint32_t selected = UINT32_MAX;
+			enum l3b_outcome outcome = l3b_virtual_service_process(
 				dp_worker,
 				virtual_service,
 				roots,
 				packet,
-				link_packets,
-				service_counters
+				&selected,
+				reverse
 			);
-			if (result == 0) {
-				packet_front_output(packet_front, packet);
-			} else {
-				packet_front_drop(packet_front, packet);
+			drop = outcome != L3B_FORWARDED;
+			uint64_t output =
+				drop ? input
+				     : rte_pktmbuf_pkt_len(packet_to_mbuf(packet
+				       ));
+			uint64_t first = virtual_service->counter_incoming;
+			struct l3b_event event = {
+				.first = first,
+				.width = L3B_VS_WIDTH,
+				.count = drop ? 3 : 2,
+				.id = {first,
+				       first + (drop ? L3B_VS_DROP
+						     : L3B_VS_FORWARDED),
+				       first + outcome},
+				.bytes = {input, output, input},
+			};
+			if (drop) {
+				reason = config->counter_forwarding_errors +
+					 outcome - 1;
 			}
-		} else {
+			if (selected < virtual_service->real_server_count &&
+			    outcome < L3B_REAL_INCOMING) {
+				uint64_t real = ADDR_OF(
+					&virtual_service->real_counter_ids
+				)[selected];
+				l3b_record(
+					service,
+					(struct l3b_event
+					){.first = real,
+					  .width = L3B_REAL_WIDTH,
+					  .count = event.count,
+					  .id = {real + L3B_REAL_INCOMING,
+						 real + outcome,
+						 real + L3B_REAL_DROP},
+					  .bytes = {input, output, input}}
+				);
+			}
+			l3b_record(service, event);
+		}
+	finish:
+		l3b_totals(
+			counters,
+			input,
+			rte_pktmbuf_pkt_len(packet_to_mbuf(packet)),
+			drop
+		);
+		if (drop) {
+			if (reason != COUNTER_INVALID) {
+				l3b_record(
+					counters,
+					(struct l3b_event
+					){.first = config->malformed_ip,
+					  .width =
+						  config->counter_echo_replied -
+						  config->malformed_ip,
+					  .count = 1,
+					  .id = {reason},
+					  .bytes = {input}}
+				);
+			}
 			packet_front_drop(packet_front, packet);
+		} else {
+			packet_front_output(packet_front, packet);
 		}
 	}
 }
@@ -281,6 +607,149 @@ l3b_module_commit_ectx(
 	);
 }
 
+int
+l3b_bind_distributor(struct module_ectx *source, struct cp_module *module) {
+	(void)module;
+	struct l3b_distribution_context *link = source->abs_module_prepared;
+	struct chain_ectx *chain = source->abs_chain;
+	struct module_ectx **slots = chain_ectx_module_slots(chain);
+	bool downstream = false;
+	link->target = NULL;
+	for (uint64_t i = 0; i < chain->length; i++) {
+		struct module_ectx *ctx = ADDR_OF(slots + i);
+		if (ctx == source) {
+			downstream = true;
+		} else if (downstream &&
+			   !strcmp(ADDR_OF(&ctx->cp_module)->type, "l3b")) {
+			link->target = ctx;
+			break;
+		}
+	}
+	return 0;
+}
+
+// Release both locks before delivery. Only the ownership verdict escapes.
+static enum l3b_distribution
+l3b_query_owner(struct virtual_service *service, const struct l3s_key *key) {
+	struct l3b_session_table_object *table =
+		ADDR_OF(&service->session_table);
+	struct l3s_write read __attribute__((cleanup(l3s_release))) = {0};
+	uint64_t now;
+	if (!table || !l3s_begin(&table->table, key, &read) ||
+	    !l3b_now_ms(&now)) {
+		return L3B_INDETERMINATE;
+	}
+	const struct l3s_value *pin = l3s_discover(&read, now);
+	if (read.previous && (read.previous->sequence & 1)) {
+		return L3B_INDETERMINATE;
+	}
+	return pin ? L3B_OWNED : L3B_NOT_OWNED;
+}
+
+bool
+l3b_distribution_ready(const struct module_ectx *source) {
+	const struct l3b_distribution_context *linkage =
+		source->abs_module_prepared;
+	struct module_ectx *target = linkage->target;
+	if (!target || !target->abs_cp_module || !source->abs_config_gen_ectx ||
+	    target->abs_config_gen_ectx != source->abs_config_gen_ectx ||
+	    strcmp(target->abs_cp_module->type, "l3b") != 0) {
+		return false;
+	}
+	struct module_config *config = container_of(
+		target->abs_cp_module, struct module_config, cp_module
+	);
+	return l3b_bindings_ready(config, target) &&
+	       (!config->echo_group_count || ADDR_OF(&config->echo_groups));
+}
+
+enum l3b_distribution
+l3b_distribute_error(
+	struct module_ectx *source,
+	struct packet *packet,
+	const struct l3b_quote *quote
+) {
+	if (!l3b_distribution_ready(source)) {
+		return L3B_UNPROVABLE;
+	}
+	const struct l3b_distribution_context *linkage =
+		source->abs_module_prepared;
+	struct module_ectx *target = linkage->target;
+	struct module_config *config = container_of(
+		target->abs_cp_module, struct module_config, cp_module
+	);
+	if (memcmp(config->incarnation, quote->module_incarnation, 32)) {
+		return L3B_STALE;
+	}
+	const struct l3b_binding *bindings = ADDR_OF(&config->bindings);
+	const struct l3b_echo_group *groups = ADDR_OF(&config->echo_groups);
+	uint32_t match = CLASSIFY_RULE_INVALID;
+	size_t width = quote->family == 4 ? 4 : 16;
+	for (uint32_t idx = 0; idx < config->destination_filter_rule_count;
+	     idx++) {
+		const struct l3b_binding *binding = &bindings[idx];
+		if (binding->group >= config->echo_group_count) {
+			return L3B_UNPROVABLE;
+		}
+		const struct l3b_echo_group *group = groups + binding->group;
+		if (group->family != quote->family ||
+		    memcmp(group->address, quote->vip, width) ||
+		    (binding->protocol && binding->protocol != quote->protocol
+		    ) ||
+		    (binding->port_present &&
+		     binding->port != quote->service_port)) {
+			continue;
+		}
+		if (match != CLASSIFY_RULE_INVALID) {
+			return L3B_AMBIGUOUS;
+		}
+		match = idx;
+	}
+	if (match == CLASSIFY_RULE_INVALID) {
+		return L3B_ABSENT;
+	}
+	uint64_t link = ADDR_OF(&config->rule_object_links)[match];
+	struct virtual_service *service =
+		l3b_module_ectx_virtual_service(target, link, NULL);
+	if (!service) {
+		return L3B_UNPROVABLE;
+	}
+	struct l3b_virtual_service_object *object = container_of(
+		service, struct l3b_virtual_service_object, virtual_service
+	);
+	if (memcmp(object->incarnation, quote->vs_incarnation, 32)) {
+		return L3B_STALE;
+	}
+	struct l3s_key key = {
+		.family = quote->family, .transport = quote->protocol
+	};
+	memcpy(key.src_addr, quote->client, width);
+	memcpy(key.dst_addr, quote->vip, width);
+	if (!(service->flags & L3B_FLAG_PURE_L3)) {
+		key.ports_present = 1;
+		key.src_port = quote->client_port;
+		key.dst_port = quote->service_port;
+	}
+	enum l3b_distribution ownership = l3b_query_owner(service, &key);
+	if (ownership != L3B_OWNED) {
+		return ownership;
+	}
+	struct reverse_handoff *proof = (void *)(packet + 1);
+	if (packet_data_offset(packet) <
+	    sizeof(*packet) + offsetof(struct reverse_handoff, client) +
+		    width) {
+		return L3B_UNPROVABLE;
+	}
+	proof->binding = (uintptr_t)&bindings[match];
+	proof->client_port = key.src_port;
+	proof->service_port = key.dst_port;
+	memcpy(proof->client, key.src_addr, width);
+	packet->flags |=
+		1u << (key.transport == IPPROTO_TCP ? PACKET_FLAG_REVERSE_TCP
+						    : PACKET_FLAG_REVERSE_UDP);
+	return L3B_OWNED;
+}
+
 struct module *
 new_module_l3b() {
 	struct module *module = (struct module *)malloc(sizeof(*module));
@@ -299,6 +768,56 @@ new_module_l3b() {
 	module->commit_ectx_handler = l3b_module_commit_ectx;
 	module->prepared_size = sizeof(struct l3b_prepared);
 
+	return module;
+}
+
+static void
+set_mss_handle_packets(
+	struct dp_worker *worker,
+	struct module_ectx *context,
+	struct packet_front *front
+) {
+	(void)worker;
+	struct set_mss_config *config = container_of(
+		context->abs_cp_module, struct set_mss_config, cp_module
+	);
+	struct config_gen_ectx *root = context->abs_config_gen_ectx;
+	struct l3b_counts counters = {
+		.generation = root ? ADDR_OF(&root->cp_config_gen) : NULL,
+		.local = context->abs_counter_storage,
+		.module = &config->cp_module,
+	};
+	struct packet *packet;
+	while ((packet = packet_list_pop(&front->input))) {
+		uint64_t bytes = rte_pktmbuf_pkt_len(packet_to_mbuf(packet));
+		enum set_mss_result result =
+			set_mss_packet(packet, config->limit);
+		l3b_totals(counters, bytes, bytes, result != MSS_OK);
+		if (result == MSS_OK) {
+			packet_front_output(front, packet);
+			continue;
+		}
+		uint64_t id = result == MSS_BUFFER ? config->mss_buffer
+						   : config->malformed_mss;
+		l3b_record(
+			counters,
+			(struct l3b_event){.first = config->malformed_mss,
+					   .width = 2,
+					   .count = 1,
+					   .id = {id},
+					   .bytes = {bytes}}
+		);
+		packet_front_drop(front, packet);
+	}
+}
+
+struct module *
+new_module_set_mss(void) {
+	struct module *module = calloc(1, sizeof(*module));
+	if (module) {
+		strtcpy(module->name, "set_mss", sizeof(module->name));
+		module->handler = set_mss_handle_packets;
+	}
 	return module;
 }
 
@@ -360,6 +879,7 @@ new_object_l3b_virtual_service(void) {
 		object->commit_ectx_handler = l3b_virtual_service_commit_ectx;
 		object->prepared_size =
 			sizeof(struct l3b_virtual_service_prepared);
+		object->request_handler = l3b_sample_request;
 	}
 	return object;
 }

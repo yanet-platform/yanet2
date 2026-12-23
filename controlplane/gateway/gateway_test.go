@@ -678,7 +678,10 @@ func Test_Gateway_TLSOnly_HTTPSReachesBuiltin(t *testing.T) {
 type countingHealthService struct {
 	grpc_health_v1.UnimplementedHealthServer
 	checks atomic.Int32
+	owners atomic.Value
 }
+
+func (*countingHealthService) AcceptAuthenticatedOwner(user string) bool { return user == "alice" }
 
 func (m *countingHealthService) Name() string     { return "counting-health" }
 func (m *countingHealthService) Endpoint() string { return "" }
@@ -695,6 +698,7 @@ func (m *countingHealthService) Check(
 	ctx context.Context,
 	request *grpc_health_v1.HealthCheckRequest,
 ) (*grpc_health_v1.HealthCheckResponse, error) {
+	m.owners.Store(metadata.ValueFromIncomingContext(ctx, "x-yanet-authenticated-owner"))
 	m.checks.Add(1)
 	return &grpc_health_v1.HealthCheckResponse{Status: grpc_health_v1.HealthCheckResponse_SERVING}, nil
 }
@@ -1998,6 +2002,7 @@ func Test_Gateway_HTTPProxy_AuthorizesEveryBackendKind(t *testing.T) {
 							return false
 						}
 						request.Header.Set("Content-Type", "application/json")
+						request.Header.Set("X-Yanet-Authenticated-Owner", "fake")
 						if tc.token != "" {
 							request.Header.Set("X-Yanet-Authentication", tc.token)
 						}
@@ -2017,6 +2022,11 @@ func Test_Gateway_HTTPProxy_AuthorizesEveryBackendKind(t *testing.T) {
 					wantChecks := before
 					if tc.status == http.StatusOK {
 						wantChecks++
+						if kind.kind == gateway.BackendKindInProcess && tc.token != "" {
+							require.Equal(t, []string{"alice"}, health.owners.Load())
+						} else {
+							require.Empty(t, health.owners.Load())
+						}
 					}
 					require.Equal(t, wantChecks, health.checks.Load())
 				})
