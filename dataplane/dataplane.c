@@ -715,7 +715,9 @@ dataplane_init(
 		return -1;
 	}
 	if (madvise(storage, storage_size, MADV_DONTFORK) != 0) {
-		LOG(ERROR, "failed to exclude storage from fork: %s", strerror(errno));
+		LOG(ERROR,
+		    "failed to exclude storage from fork: %s",
+		    strerror(errno));
 		munmap(storage, storage_size);
 		close(mem_fd);
 		return -1;

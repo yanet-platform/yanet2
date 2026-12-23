@@ -55,6 +55,8 @@ breaking:
       - operators/pipeline/operatorpb/v1/operator.proto
       - operators/route/operatorpb/v1/operator.proto
     FIELD_NO_DELETE:
+      # Remove after the v2 cutover: RealList reserves 1 and ModuleConfig reserves 18.
+      - modules/l3b/controlplane/l3bpb/v2/l3b.proto
       - modules/unrdup/controlplane/unrduppb/v1/unrdup.proto
     PACKAGE_MESSAGE_NO_DELETE:
       - common/commonpb/v1/metric.proto

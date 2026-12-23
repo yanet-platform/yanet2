@@ -155,7 +155,7 @@ func Test_Unrdup_HistoryCapacity(t *testing.T) {
 // creation leaves the archive intact and the next creation inherits it.
 func Test_Unrdup_HistoryRecreation(t *testing.T) {
 	var failure error
-	ids := make(map[[32]byte]bool)
+	ids := map[[32]byte]bool{}
 	service, owner, original := publishWithHistory(t, false, ids, cpconfig.WithInstallCheck(func() error { return failure }))
 	policy := budgetConfig(1, 2)
 	_, err := service.DeleteConfig(t.Context(), &pb.DeleteConfigRequest{
