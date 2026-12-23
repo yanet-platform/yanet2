@@ -45,8 +45,7 @@ func NewACLModule(cfg *Config, options ...ModuleOption) (*ACLModule, error) {
 		return nil, err
 	}
 
-	backend := NewBackend(base.NativeAgent())
-	backend.Classifier = cfg.Classifier
+	backend := newBackend(base.NativeAgent(), cfg.Classifier)
 	aclService := NewACLService(
 		backend,
 		WithLog(base.Log()),

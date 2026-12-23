@@ -58,6 +58,7 @@ var (
 	}
 )
 
+// icmpHeader matches one ICMPv4 type.
 func icmpHeader(icmpType uint32) aclshm.Transport {
 	return aclshm.Transport{Protocol: aclshm.TransportICMPv4, ICMPTypes: []uint32{icmpType}}
 }
@@ -176,7 +177,7 @@ func requireAgentAsFound(t *testing.T, owner *agent.Agent, free uintptr) {
 //
 // The owner has no agent, so any allocation from it would fault.
 func Test_NewConfig_RefusesInvalidRequest(t *testing.T) {
-	module, err := aclshm.Classifier("unknown").NewConfig(&agent.Agent{}, "acl0", nil, "", "")
+	module, err := aclshm.NewConfig(&agent.Agent{}, "acl0", nil, "", "", aclshm.WithClassifier("unknown"))
 	require.Error(t, err)
 	require.Nil(t, module)
 
@@ -303,7 +304,7 @@ func Test_NewConfig_RefusesOversizedGraph(t *testing.T) {
 	owner := newOwner()
 	free := shmalloc.FreeSize(&owner.Agent.BlockAllocator)
 
-	module, err := aclshm.ClassifierDAG.NewConfig(owner, "acl0", rules, "", "")
+	module, err := aclshm.NewConfig(owner, "acl0", rules, "", "", aclshm.WithClassifier(aclshm.ClassifierDAG))
 
 	require.ErrorIs(t, err, aclshm.ErrInvalidRule)
 	require.Nil(t, module)
@@ -333,7 +334,7 @@ func checkClassifierCleanup(t *testing.T, classifier aclshm.Classifier) {
 
 	nativetest.FailEachAllocation(t, &owner.Agent.BlockAllocator, func() error {
 		free := shmalloc.FreeSize(&owner.Agent.BlockAllocator)
-		module, err := classifier.NewConfig(owner, "acl0", rules, "fw4", "fw6")
+		module, err := aclshm.NewConfig(owner, "acl0", rules, "fw4", "fw6", aclshm.WithClassifier(classifier))
 		if err == nil {
 			err = aclshm.FreeConfig(module)
 			require.NoError(t, err)

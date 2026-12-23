@@ -104,32 +104,8 @@ var targetActions = map[uint32]uint64{
 	ActionLog:         layout.AclActionLog,
 }
 
-// Classifier selects the representation of both IP families of an ACL.
-// The zero value uses the RFC tables.
-type Classifier string
-
-const (
-	ClassifierRFC Classifier = "rfc"
-	ClassifierDAG Classifier = "dag"
-)
-
-// Validate rejects an unknown classifier before allocating the module.
-func (m Classifier) Validate() error {
-	switch m {
-	case "", ClassifierRFC, ClassifierDAG:
-		return nil
-	default:
-		return fmt.Errorf("unknown ACL classifier %q, expected rfc or dag", m)
-	}
-}
-
-// NewConfig builds an ACL configuration with the default RFC classifier.
-func NewConfig(owner *agent.Agent, name string, rules []ACLRule, fw4MapName, fw6MapName string) (*layout.CpModule, error) {
-	return ClassifierRFC.NewConfig(owner, name, rules, fw4MapName, fw6MapName)
-}
-
-// NewConfig builds an ACL configuration of the rules in the agent's
-// memory with the selected classifier.
+// NewConfig builds an ACL in the agent's memory. It uses RFC tables by
+// default.
 //
 // The configuration matches packets against the rules, first match
 // winning, and links the fwstate maps of the names given, none for an
@@ -141,8 +117,18 @@ func NewConfig(owner *agent.Agent, name string, rules []ACLRule, fw4MapName, fw6
 // what the build took, the block included, and unlinks its memory
 // contexts; an exhausted agent fails with the allocator's out-of-memory
 // error.
-func (m Classifier) NewConfig(owner *agent.Agent, name string, rules []ACLRule, fw4MapName, fw6MapName string) (_ *layout.CpModule, err error) {
-	if err := m.Validate(); err != nil {
+func NewConfig(
+	owner *agent.Agent,
+	name string,
+	rules []ACLRule,
+	fw4MapName, fw6MapName string,
+	options ...Option,
+) (_ *layout.CpModule, err error) {
+	settings := buildOptions{Classifier: ClassifierRFC}
+	for _, option := range options {
+		option(&settings)
+	}
+	if err := settings.Classifier.Validate(); err != nil {
 		return nil, err
 	}
 	if err := cpconfig.CheckModuleNames(moduleType, name); err != nil {
@@ -182,7 +168,7 @@ func (m Classifier) NewConfig(owner *agent.Agent, name string, rules []ACLRule, 
 		*ids[idx] = id
 	}
 
-	if err := m.compileRules(config, rules, fw4MapName, fw6MapName); err != nil {
+	if err := compileRules(config, rules, fw4MapName, fw6MapName, settings.Classifier); err != nil {
 		return nil, fmt.Errorf("compile acl module %q: %w", name, err)
 	}
 	return &config.CpModule, nil
@@ -237,7 +223,7 @@ func CheckRequest(rules []ACLRule, fw4MapName, fw6MapName string) error {
 // their counters, builds the l2, IPv4 and IPv6 classifiers and filters
 // within the timed span, and links the fwstate maps last. A failure
 // leaves what it built for the destroy.
-func (m Classifier) compileRules(config *layout.AclModuleConfig, rules []ACLRule, fw4MapName, fw6MapName string) error {
+func compileRules(config *layout.AclModuleConfig, rules []ACLRule, fw4MapName, fw6MapName string, classifier Classifier) error {
 	module := &config.CpModule
 	devices, err := linkDevices(module, rules)
 	if err != nil {
@@ -247,7 +233,7 @@ func (m Classifier) compileRules(config *layout.AclModuleConfig, rules []ACLRule
 		return err
 	}
 
-	set := newRuleset(rules, devices)
+	set := newRuleset(rules, devices, classifier)
 	start := time.Now()
 	pruneShadowed(set.Rules, &set.Has4, func(item *rule) ([]netip.Prefix, []netip.Prefix) {
 		return item.Dst4, item.Src4
@@ -258,10 +244,10 @@ func (m Classifier) compileRules(config *layout.AclModuleConfig, rules []ACLRule
 	if err := buildL2(config, set); err != nil {
 		return fmt.Errorf("init filter_l2: %w", err)
 	}
-	if err := m.buildIP4(config, set); err != nil {
+	if err := buildIP4(config, set); err != nil {
 		return fmt.Errorf("init filter_ip4: %w", err)
 	}
-	if err := m.buildIP6(config, set); err != nil {
+	if err := buildIP6(config, set); err != nil {
 		return fmt.Errorf("init filter_ip6: %w", err)
 	}
 	config.CompilationTimeNs = uint64(time.Since(start).Nanoseconds())
@@ -347,7 +333,8 @@ func buildTargets(config *layout.AclModuleConfig, rules []ACLRule) error {
 // ruleset is the rules as the classifier attributes read them, with the
 // projections the paths select.
 type ruleset struct {
-	Rules []rule
+	Classifier Classifier
+	Rules      []rule
 	// Only declared L2 rules bypass network matching. IP projections
 	// require both address sets of the same family.
 	L2, Has4, Has6 projection
@@ -397,8 +384,8 @@ func takeValues[T any](storage *[]T, count int) []T {
 // newRuleset converts the rules, with the indexes of their linked
 // devices, into the attributes the classifiers compile and the projections
 // the paths select.
-func newRuleset(rules []ACLRule, devices [][]uint32) *ruleset {
-	set := &ruleset{Rules: make([]rule, len(rules))}
+func newRuleset(rules []ACLRule, devices [][]uint32, classifier Classifier) *ruleset {
+	set := &ruleset{Classifier: classifier, Rules: make([]rule, len(rules))}
 	for _, item := range []*projection{
 		&set.L2, &set.Has4, &set.Has6, &set.Plain, &set.TCP, &set.UDP, &set.ICMP,
 		&set.PortsRestricted, &set.TCPVacuous, &set.UDPVacuous,
@@ -621,7 +608,8 @@ func buildL2(config *layout.AclModuleConfig, set *ruleset) error {
 	return device.Stage().Decode(set.L2.Members, &config.FilterL2.RuleMap, context, "l2:rules")
 }
 
-func (m Classifier) buildIP4(config *layout.AclModuleConfig, set *ruleset) error {
+// buildIP4 commits the IPv4 lookups once every path has contributed.
+func buildIP4(config *layout.AclModuleConfig, set *ruleset) error {
 	context := &config.CpModule.Entity.MemoryContext
 	classifier := &config.ClassifierCore4
 	device, err := classify.CompileDevice(set.Devices(set.Has4.Members))
@@ -639,7 +627,7 @@ func (m Classifier) buildIP4(config *layout.AclModuleConfig, set *ruleset) error
 	if err != nil {
 		return err
 	}
-	source, destination, err := m.buildFamily(&config.CpModule, set, device.Stage(), src.Stage(), dst.Stage(), coreTables{
+	source, destination, err := buildFamily(&config.CpModule, set, device.Stage(), src.Stage(), dst.Stage(), coreTables{
 		Graph:      &config.Graph4,
 		Paths:      paths4(config),
 		Prefix:     "ip4",
@@ -663,7 +651,8 @@ func (m Classifier) buildIP4(config *layout.AclModuleConfig, set *ruleset) error
 	return dst.CommitMerged(&classifier.Net4DstAttr, &config.CpModule.Entity, "ip4:net4_dst", destination)
 }
 
-func (m Classifier) buildIP6(config *layout.AclModuleConfig, set *ruleset) error {
+// buildIP6 commits the IPv6 lookups once every path has contributed.
+func buildIP6(config *layout.AclModuleConfig, set *ruleset) error {
 	context := &config.CpModule.Entity.MemoryContext
 	classifier := &config.ClassifierCore6
 	device, err := classify.CompileDevice(set.Devices(set.Has6.Members))
@@ -687,7 +676,7 @@ func (m Classifier) buildIP6(config *layout.AclModuleConfig, set *ruleset) error
 	if err != nil {
 		return err
 	}
-	source, destination, err := m.buildFamily(&config.CpModule, set, device.Stage(), src.Stage(), dst.Stage(), coreTables{
+	source, destination, err := buildFamily(&config.CpModule, set, device.Stage(), src.Stage(), dst.Stage(), coreTables{
 		Graph:      &config.Graph6,
 		Paths:      paths6(config),
 		Prefix:     "ip6",
@@ -711,7 +700,8 @@ func (m Classifier) buildIP6(config *layout.AclModuleConfig, set *ruleset) error
 	return dst.Commit(destination)
 }
 
-// coreTables are where a family's core classifier and plain filter go.
+// coreTables holds a family's shared leaves and the destinations for
+// either its graph or its RFC tables and protocol paths.
 type coreTables struct {
 	Graph      *layout.ShmVmapDesc
 	Paths      pathTables
@@ -730,10 +720,10 @@ type coreTables struct {
 
 // buildFamily returns address remappings for RFC. The graph directly
 // indexes the original address classes and needs no remapping.
-func (m Classifier) buildFamily(
+func buildFamily(
 	module *layout.CpModule, set *ruleset, device, src, dst *classify.Stage, tables coreTables,
 ) ([]uint32, []uint32, error) {
-	if m == ClassifierDAG {
+	if set.Classifier == ClassifierDAG {
 		return nil, nil, set.BuildGraph(&module.Entity, device, src, dst, tables)
 	}
 	paths := tables.Paths
@@ -742,7 +732,7 @@ func (m Classifier) buildFamily(
 		return nil, nil, err
 	}
 	if err := buildPaths(module, set, core, tables.Members, paths); err != nil {
-		return nil, nil, fmt.Errorf("init the %s paths: %w", tables.Prefix, err)
+		return nil, nil, fmt.Errorf("init the %s paths: %w", paths.Prefix, err)
 	}
 
 	// Keep original representatives so the downstream joints and rule

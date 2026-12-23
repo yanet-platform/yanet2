@@ -197,7 +197,7 @@ func Test_NewConfig_DataplaneMatchesRules(t *testing.T) {
 func checkClassifier(t *testing.T, classifier aclshm.Classifier) {
 	t.Helper()
 	dataplane := newACLDataplane(t)
-	module, err := classifier.NewConfig(dataplane.owner, "acl0", mixedRules(), "", "")
+	module, err := aclshm.NewConfig(dataplane.owner, "acl0", mixedRules(), "", "", aclshm.WithClassifier(classifier))
 	require.NoError(t, err)
 	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
 	dataplane.publishTopology(t)
@@ -251,7 +251,7 @@ func Test_UpdateModules_SwitchesClassifiers(t *testing.T) {
 	dns := udpFrame(t, ipv6("2001:db8:1::1", "2001:db8:2::1", layers.IPProtocolUDP), 53, 40000)
 	var previous *layout.CpModule
 	for _, classifier := range []aclshm.Classifier{aclshm.ClassifierRFC, aclshm.ClassifierDAG, aclshm.ClassifierRFC} {
-		module, err := classifier.NewConfig(dataplane.owner, "acl0", mixedRules(), "", "")
+		module, err := aclshm.NewConfig(dataplane.owner, "acl0", mixedRules(), "", "", aclshm.WithClassifier(classifier))
 		require.NoError(t, err)
 		config := configOf(module)
 		graph := classifier == aclshm.ClassifierDAG
@@ -285,7 +285,7 @@ func Test_UpdateModules_RefusesInvalidGraph(t *testing.T) {
 	require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{published}, dataplane.deliver()))
 	dataplane.publishTopology(t)
 
-	rejected, err := aclshm.ClassifierDAG.NewConfig(dataplane.owner, "acl0", mixedRules(), "", "")
+	rejected, err := aclshm.NewConfig(dataplane.owner, "acl0", mixedRules(), "", "", aclshm.WithClassifier(aclshm.ClassifierDAG))
 	require.NoError(t, err)
 	slice := &configOf(rejected).Graph6
 	slice.ElemLen--
@@ -311,7 +311,7 @@ func Test_UpdateModules_EmptyClassifiers(t *testing.T) {
 	for _, classifier := range []aclshm.Classifier{aclshm.ClassifierRFC, aclshm.ClassifierDAG} {
 		t.Run(string(classifier), func(t *testing.T) {
 			dataplane := newACLDataplane(t)
-			module, err := classifier.NewConfig(dataplane.owner, "acl0", nil, "", "")
+			module, err := aclshm.NewConfig(dataplane.owner, "acl0", nil, "", "", aclshm.WithClassifier(classifier))
 			require.NoError(t, err)
 			require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
 			dataplane.publishTopology(t)
@@ -503,7 +503,7 @@ func Test_UpdateModules_RefusesSlicePastItsExtents(t *testing.T) {
 	} {
 		t.Run(string(tc.classifier), func(t *testing.T) {
 			dataplane := newACLDataplane(t)
-			module, err := tc.classifier.NewConfig(dataplane.owner, "acl0", rules, "", "")
+			module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "", aclshm.WithClassifier(tc.classifier))
 			require.NoError(t, err)
 			dataplane.RequireModuleSliceChecks(t, dataplane.owner, module, tc.slices)
 		})
@@ -704,7 +704,7 @@ func checkExplicitLayers(t *testing.T, classifier aclshm.Classifier) {
 	for idx := range rules {
 		rules[idx].Actions = counted(aclshm.ActionAllow)
 	}
-	module, err := classifier.NewConfig(dataplane.owner, "acl0", rules, "", "")
+	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "", aclshm.WithClassifier(classifier))
 	require.NoError(t, err)
 	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
 	dataplane.publishTopology(t)

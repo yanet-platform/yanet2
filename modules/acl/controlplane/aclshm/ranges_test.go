@@ -24,6 +24,7 @@ func Test_NewConfig_ProtocolLayers(t *testing.T) {
 	}
 }
 
+// checkProtocolLayers distinguishes IP protocol matches from header matches.
 func checkProtocolLayers(t *testing.T, classifier aclshm.Classifier) {
 	t.Helper()
 	tcp := filter.ProtoRanges{{From: 6, To: 6}}
@@ -45,7 +46,7 @@ func checkProtocolLayers(t *testing.T, classifier aclshm.Classifier) {
 			rule := tc.rule
 			rule.Src4s, rule.Dst4s = any4, any4
 			rule.Actions, rule.Counter = counted(aclshm.ActionAllow), "match"
-			module, err := classifier.NewConfig(dataplane.owner, "acl0", []aclshm.ACLRule{rule}, "", "")
+			module, err := aclshm.NewConfig(dataplane.owner, "acl0", []aclshm.ACLRule{rule}, "", "", aclshm.WithClassifier(classifier))
 			require.NoError(t, err)
 			require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
 			dataplane.publishTopology(t)
