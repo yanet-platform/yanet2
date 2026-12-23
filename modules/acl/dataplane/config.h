@@ -56,6 +56,31 @@ struct acl_family_rows {
 	struct rule_rows icmp_root_joint;
 };
 
+// The protocol line has one byte range for each packet path.
+enum {
+	ACL_GRAPH_FRAGMENT_BASE = 256,
+	ACL_GRAPH_TCP_BASE = 512,
+	ACL_GRAPH_ICMP_BASE = 768,
+	ACL_GRAPH_PROTOCOL_POINTS = 1024,
+};
+
+// Each address class takes two steps, one per byte.
+enum acl_graph_level {
+	ACL_ROOT,
+	ACL_DST_PORT,
+	ACL_DST_HIGH,
+	ACL_DST_LOW,
+	ACL_SRC_HIGH,
+	ACL_SRC_LOW,
+	ACL_GRAPH_LEVELS,
+};
+
+// The root starts at the device of this execution context.
+struct acl_graph {
+	const uint32_t *level[ACL_GRAPH_LEVELS];
+	uint32_t source_ports;
+};
+
 /*
  * Per-worker values for the packet hot path, derived once per module
  * execution context by the module's execution-context commit handler.
@@ -105,6 +130,8 @@ struct acl_prepared {
 	// The rows of each family's joints.
 	struct acl_family_rows rows4;
 	struct acl_family_rows rows6;
+	struct acl_graph graph4;
+	struct acl_graph graph6;
 };
 
 /*
@@ -336,9 +363,15 @@ struct acl_module_config {
 	uint64_t action_non_term_counter_id;
 	uint64_t sync_sent_counter_id;
 	uint64_t sync_overflow_counter_id;
+
+	// Each optional graph replaces the joints of one family. Its
+	// single slice starts with six class counts and six level lengths,
+	// then holds the levels in lookup order, all in 32-bit words.
+	struct shm_vmap_desc graph4;
+	struct shm_vmap_desc graph6;
 };
 
 _Static_assert(
-	sizeof(struct acl_module_config) == 3896,
+	sizeof(struct acl_module_config) == 3976,
 	"the configuration changed size: pin the new one, at most 4096 bytes"
 );

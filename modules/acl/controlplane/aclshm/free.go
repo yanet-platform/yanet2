@@ -8,6 +8,8 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/classify"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
+	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
@@ -46,6 +48,8 @@ func destroy(config *layout.AclModuleConfig) {
 	}
 
 	classify.FreeDecode(&config.FilterL2.RuleMap)
+	freeGraph(context, &config.Graph4)
+	freeGraph(context, &config.Graph6)
 
 	classify.FreeJoin(&config.FilterIp4.RootJoint)
 	classify.FreeJoin(&config.FilterIp4.PlainProtoJoint)
@@ -96,6 +100,15 @@ func destroy(config *layout.AclModuleConfig) {
 	owner := config.CpModule.Entity.Agent.Get()
 	cpconfig.FiniModule(&config.CpModule)
 	shmalloc.ContextFree(&owner.MemoryContext, unsafe.Pointer(config), configSize)
+}
+
+// graphWords interprets the shared descriptor as a vector of graph words.
+func graphWords(target *layout.ShmVmapDesc) *shm.VSlice[uint32] {
+	return (*shm.VSlice[uint32])(unsafe.Pointer(target))
+}
+
+func freeGraph(context *layout.MemoryContext, target *layout.ShmVmapDesc) {
+	sdk.FreeVSlice(context, graphWords(target))
 }
 
 // freePorts frees a family's ports pair and its joint.
