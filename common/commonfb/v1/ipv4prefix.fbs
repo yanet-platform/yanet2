@@ -1,0 +1,12 @@
+include "ipv4addr.fbs";
+
+namespace common.commonfb.v1;
+
+/// IPv4Prefix represents an IPv4 CIDR prefix.
+struct IPv4Prefix {
+  /// Required base address. Decoders mask off host bits.
+  addr:IPv4Address;
+
+  /// Prefix length in bits, from 0 to 32. The default is 0.
+  prefix_len:uint;
+}

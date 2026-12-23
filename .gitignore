@@ -94,6 +94,9 @@ web/dist/
 
 # generated files
 *.pb.go
+*.fb.go
+*.bfbs
+/web/src/core/api/flatbuffers/
 /controlplane/native/layout/layout_*.go
 /controlplane/native/layout/.layout_*
 zz_layout_*.go

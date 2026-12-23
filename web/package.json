@@ -3,10 +3,15 @@
     "version": "0.8.0",
     "type": "module",
     "scripts": {
+        "flatbuffers": "rm -rf src/core/api/flatbuffers && flatc --ts --gen-all -o src/core/api/flatbuffers ../common/commonfb/v1/all.fbs",
+        "predev": "npm run flatbuffers",
         "dev": "vite",
+        "prebuild": "npm run flatbuffers",
         "build": "vite build",
         "preview": "vite preview",
+        "pretest": "npm run flatbuffers",
         "test": "vitest run",
+        "pretest:watch": "npm run flatbuffers",
         "test:watch": "vitest"
     },
     "dependencies": {
@@ -16,6 +21,7 @@
         "@tanstack/react-virtual": "^3.13.12",
         "@types/three": "^0.146.0",
         "diff": "^9.0.0",
+        "flatbuffers": "25.9.23",
         "js-yaml": "^4.1.0",
         "react": "^19",
         "react-dom": "^19",

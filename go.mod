@@ -8,6 +8,7 @@ require (
 	github.com/ebitengine/purego v0.11.3
 	github.com/gobwas/glob v0.2.3
 	github.com/golang/protobuf v1.5.4 // Somehow, it's used in the package build process for ubuntu 22.04
+	github.com/google/flatbuffers v26.12.11+incompatible
 	github.com/google/go-cmp v0.7.0
 	github.com/gopacket/gopacket v1.6.1
 	github.com/klauspost/compress v1.18.6

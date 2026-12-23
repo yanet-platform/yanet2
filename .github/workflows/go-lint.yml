@@ -6,6 +6,9 @@ on:
     paths:
       - '**/*.go'
       - '**/*.proto'
+      - '**/*.fbs'
+      - '.github/actions/flatc/**'
+      - 'common/commonfb/flatc-version'
       - 'lint/style/**'
       - '.golangci.yml'
       - 'ci/go-version'
@@ -17,6 +20,9 @@ on:
     paths:
       - '**/*.go'
       - '**/*.proto'
+      - '**/*.fbs'
+      - '.github/actions/flatc/**'
+      - 'common/commonfb/flatc-version'
       - 'lint/style/**'
       - '.golangci.yml'
       - 'ci/go-version'
@@ -75,13 +81,14 @@ jobs:
       - name: Install Go Protobuf Plugins
         uses: ./.github/actions/protoc-plugins
 
-      - name: Generate protobuf Go sources
-        run: make proto-go
+      - uses: ./.github/actions/flatc
+      - name: Generate Go sources from API schemas
+        run: make proto-go flatbuffers-go
 
       # External clients import the generated API packages, so they must
       # build without a C toolchain.
-      - name: Build protobuf packages without cgo
-        run: CGO_ENABLED=0 go build $(git ls-files '*.proto' | xargs -n1 dirname | sort -u | sed 's|^|./|')
+      - name: Build API packages without cgo
+        run: CGO_ENABLED=0 go build $(git ls-files '*.proto' '*.fbs' | xargs -n1 dirname | sort -u | sed 's|^|./|')
 
       # The native layouts are generated from headers that reach DPDK, so
       # they need a configured (not built) tree.

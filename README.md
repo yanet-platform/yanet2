@@ -68,6 +68,7 @@ YANET employs a multi-language approach to leverage the strengths of different p
 - Go 1.27.1+.
 - Rust 1.100+.
 - Protobuf compiler 3.0+.
+- [FlatBuffers compiler (`flatc`) 26.12.11](https://github.com/google/flatbuffers/releases/tag/v26.12.11) for Go, Rust and web builds.
 - Meson 1.3+ (on Ubuntu 22.04, `pip install meson==1.3.2`).
 - Ninja build system.
 - CMake 3.5+.
@@ -112,6 +113,11 @@ go test -count=1 ./modules/route/...
 
 The root `make test`, `make test-asan` and `make bench` targets prepare these
 dependencies automatically and reuse the Go build cache.
+
+The shared FlatBuffers definitions in `common/commonfb/v1` mirror the network
+types in `common/commonpb/v1`. Meson generates the Go package and binary schema
+from `all.fbs`. Run `make flatbuffers-go` to generate just the Go types.
+Cargo generates the Rust types in its build directory.
 
 Custom Meson modules must append their existing protobuf targets to
 `go_proto_targets` when declaring them. `build_by_default: true` alone does not

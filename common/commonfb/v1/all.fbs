@@ -1,0 +1,4 @@
+include "ipv4network.fbs";
+include "ipv4prefix.fbs";
+include "ipv6network.fbs";
+include "ipv6prefix.fbs";

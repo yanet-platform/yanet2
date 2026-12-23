@@ -135,6 +135,7 @@ gate_go() {
 	if matching '\.proto$' >/dev/null || [ ! -f "${proto%.proto}.pb.go" ]; then
 		step proto-go make --no-print-directory proto-go || return 1
 	fi
+	step flatbuffers-go make --no-print-directory flatbuffers-go || return 1
 	step native-layout make --no-print-directory native-layout || return 1
 	step native-nocgo make --no-print-directory native-nocgo || return 1
 	files=$(present '\.go$' | grep -v '\.pb\.go$')
@@ -148,7 +149,7 @@ gate_go() {
 	# Packages that hold changed Go files or link changed C; C or build
 	# changes outside a module and module requirement changes reach every
 	# package. The QEMU suite is left to make test-functional.
-	if matching '(^go\.(mod|sum)$|\.proto$)' >/dev/null || matching '(\.[ch]$|(^|/)meson\.build$|^subprojects/)' | grep -qv '^modules/'; then
+	if [ "$flatbuffers" = 1 ] || matching '(^go\.(mod|sum)$|\.proto$)' >/dev/null || matching '(\.[ch]$|(^|/)meson\.build$|^subprojects/)' | grep -qv '^modules/'; then
 		pkgs=./...
 		[ "$list" = 1 ] || pkgs=$(go list ./... | grep -v '/tests/functional/main$')
 	else
@@ -350,23 +351,27 @@ gate_web() {
 		fail web "no node_modules/; run 'npm ci' at the repository root"
 		return 1
 	fi
+	step flatbuffers-ts npm run flatbuffers -w web || return 1
 	step tsc npx tsc --noEmit -p web/tsconfig.json || return 1
-	step vitest npm run test -w web || return 1
-	step web-build npm run build -w web
+	# Reuse the types generated for the type check by skipping the pre-hooks.
+	step vitest npm run --ignore-scripts test -w web || return 1
+	step web-build npm run --ignore-scripts build -w web
 }
 
+flatbuffers=0
+matching '(\.fbs$|^common/commonfb/flatc-version$|^\.github/actions/flatc/)' >/dev/null && flatbuffers=1
 c=0
 matching '(\.[ch]$|(^|/)meson\.build$|^meson_options\.txt$|^ubsan-ignorelist\.txt$|^subprojects/|^scripts/check_link_deps\.py$)' >/dev/null && c=1
 [ "$c" = 1 ] && gate_c
-if [ "$c" = 1 ] || matching '(\.go$|^go\.(mod|sum)$|\.proto$)' >/dev/null; then gate_go; fi
+if [ "$c" = 1 ] || [ "$flatbuffers" = 1 ] || matching '(\.go$|^go\.(mod|sum)$|\.proto$)' >/dev/null; then gate_go; fi
 # The SDK workspace is not a member of the root one; as in CI, only its own
 # layer checks it.
-matching '(\.rs$|(^|/)Cargo\.(toml|lock)$|^\.rustfmt\.toml$|^\.cargo/|\.proto$|^\.github/actions/rust-toolchain/)' | grep -qv '^bindings/rust/' && gate_rust
+if [ "$flatbuffers" = 1 ] || matching '(\.rs$|(^|/)Cargo\.(toml|lock)$|^\.rustfmt\.toml$|^\.cargo/|\.proto$|^\.github/actions/rust-toolchain/)' | grep -qv '^bindings/rust/'; then gate_rust; fi
 # The SDK layer runs on the paths rust-sdk.yml lists: the C headers, packet
 # sources and build configuration that feed its bindings and shim, and the
 # workflow itself.
 matching '(^bindings/rust/|^\.rustfmt\.toml$|^\.cargo/config\.toml$|^(common|lib)/.*\.h$|^lib/dataplane/packet/.*\.c$|^subprojects/dpdk$|(^|/)meson\.build$|^meson_options\.txt$|^\.github/workflows/rust-sdk\.yml$|^\.github/actions/rust-toolchain/)' >/dev/null && gate_sdk
-matching '(^|/)web/|^package(-lock)?\.json$' >/dev/null && gate_web
+if [ "$flatbuffers" = 1 ] || matching '(^|/)web/|^package(-lock)?\.json$' >/dev/null; then gate_web; fi
 matching '\.proto$' >/dev/null && step proto-lint make --no-print-directory proto-lint
 [ -n "$(git rev-list "$base"..HEAD)" ] && step commitlint lint/commit/commitlint.sh --range "$base..HEAD"
 

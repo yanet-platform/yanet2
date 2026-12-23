@@ -1,0 +1,12 @@
+include "ipv6addr.fbs";
+
+namespace common.commonfb.v1;
+
+/// IPv6Prefix represents an IPv6 CIDR prefix.
+struct IPv6Prefix {
+  /// Required base address. Decoders mask off host bits.
+  addr:IPv6Address;
+
+  /// Prefix length in bits, from 0 to 128. The default is 0.
+  prefix_len:uint;
+}

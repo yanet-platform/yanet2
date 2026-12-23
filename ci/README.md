@@ -14,13 +14,13 @@ A job that names the image by digest runs exactly the toolchain behind that dige
 
 ## Where the image is pinned
 
-The native jobs of `.github/workflows/build.yml` and `.github/workflows/go-race.yml`, the Go fuzz job of `.github/workflows/fuzz-test.yml`, and the jobs of `.github/workflows/rust-sdk.yml` and `.github/workflows/rust-miri.yml` that compile the Rust SDK, name the image by digest in their `container:` key and pull it anonymously. A bump replaces the old digest in every reference at once:
+Native jobs pin the image in their `container` key. The `flatc` action pins the same image for cache misses on hosted runners. Update every reference together.
 
 ```
-grep -rl 'yanet2-ci@sha256:' .github/workflows | xargs sed -i 's/<old digest>/<new digest>/'
+grep -rl 'yanet2-ci@sha256:' .github/workflows .github/actions | xargs sed -i 's/<old digest>/<new digest>/'
 ```
 
-The `CI image pins agree` check verifies one digest everywhere and runs its Rust compiler on amd64 and arm64. Its compiler must match the one installed by the shared `.github/actions/rust-toolchain` action. After publishing an image, update its digest and the shared action together; a stale image fails this check before the full build finishes.
+The `CI image pins agree` check verifies one digest everywhere. On amd64 and arm64 it compares the image's Rust version and `flatc` binary hash with the compilers installed by `.github/actions/rust-toolchain` and `.github/actions/flatc`.
 
 The Go build cache of these jobs is keyed on the image's package set, so a rebuild that leaves the packages unchanged keeps it.
 
@@ -40,11 +40,14 @@ docker buildx imagetools inspect ghcr.io/yanet-platform/yanet2-ci:sha-<full comm
 
 An image published from `main` is tagged with the full SHA of the commit it was built from. The package is public and needs no authentication.
 
+## Updating the FlatBuffers compiler
+
+1. In the image pull request, update `ci/flatc-version` and the version and archive checksums in `ci/Dockerfile`. The image workflow tests the upstream amd64 binary and builds and tests `flatc` from source on arm64. Project builds keep using the previous version until the new image is published and pinned.
+2. In the follow-up pull request, pin the image digest and copy both binary hashes from the publishing run into `.github/actions/flatc/action.yml`. Update `common/commonfb/flatc-version` to match that image, along with the amd64 version and checksum in `.github/workflows/Dockerfile.base.dev` and the release link in `README.md`.
+
+On `main`, the image workflow caches just `.cache/flatc/flatc` under `flatc-<runner.os>-<runner.arch>-<sha256>`. On a cache miss the action extracts `/usr/local/bin/flatc` from the pinned image. It verifies the pinned hash before use in either case.
+
 ## Notes
-
-Update `ci/flatc-version` together with the version and archive checksums in `ci/Dockerfile` and `.github/workflows/Dockerfile.base.dev`. Both images use the upstream amd64 binary. On arm64 the CI image builds `flatc` from source.
-
-The image workflow reports the SHA-256 of each tested `flatc` binary. On `main` it caches just `.cache/flatc/flatc` under `flatc-<runner.os>-<runner.arch>-<sha256>`. For jobs outside the image, pin both binary hashes from the publishing run alongside the image digest. On a cache miss, extract `/usr/local/bin/flatc` from that image. Verify the pinned hash before use in either case.
 
 `ci/go-version` names the Go that every Go setup step of the workflows installs, and the image build fails when the image carries a different one. A Go bump therefore changes `ci/go-version` and `ci/Dockerfile` (version and checksums) in the same pull request; until the follow-up pin lands, the jobs in the image still run the previous Go. A manual release rerun that builds an older tag takes the file from the workflow's own commit, since the tag may predate it.
 
