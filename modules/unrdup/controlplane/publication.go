@@ -179,8 +179,8 @@ func (m *backend) checkIdentities(gen *zone.Generation, name string, payload *Mo
 			return err
 		}
 		active := buckets(record)
-		for i := range active {
-			if wanted[active[i].Incarnation] {
+		for idx := range active {
+			if wanted[active[idx].Incarnation] {
 				return status.Error(codes.FailedPrecondition, "projection already deployed")
 			}
 		}

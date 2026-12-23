@@ -35,7 +35,7 @@ func NewBackend(owner *agent.Agent, options ...cpconfig.UpdateOption) *backend {
 // NewBackendWithHistory takes exclusive ownership of the instance's retired IDs.
 func NewBackendWithHistory(owner *agent.Agent, history map[[32]byte]bool, options ...cpconfig.UpdateOption) *backend {
 	if history == nil {
-		history = make(map[[32]byte]bool)
+		history = map[[32]byte]bool{}
 	}
 	return &backend{
 		agent:     owner,
