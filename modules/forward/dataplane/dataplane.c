@@ -139,16 +139,6 @@ union forward_plan {
 	struct forward_target *constant;
 };
 
-enum forward_path {
-	FORWARD_CONSTANT,
-	FORWARD_L2,
-	FORWARD_DST6,
-	FORWARD_NO_NETWORKS,
-	FORWARD_NET4,
-	FORWARD_NET6,
-	FORWARD_BOTH,
-};
-
 static inline uint32_t
 forward_lookup_dst6(
 	const struct forward_dst6 *plan, struct packet **packets, uint32_t idx
@@ -347,130 +337,74 @@ struct forward_module {
 	struct module module;
 };
 
-static int
-forward_bind_constant(
-	struct module_ectx *ctx,
-	struct forward_module_config *config,
-	uint32_t rule
-) {
-	if (rule != CLASSIFY_RULE_INVALID && rule >= config->target_count) {
-		return -EINVAL;
-	}
-	union forward_plan *plan = ctx->abs_module_prepared;
-	plan->constant = rule == CLASSIFY_RULE_INVALID
-				 ? NULL
-				 : ADDR_OF_NONNULL(&config->targets) + rule;
-	ctx->handler = forward_handle_constant;
-	return 0;
-}
+static const module_handler forward_handlers[] = {
+	[FORWARD_CONSTANT] = forward_handle_constant,
+	[FORWARD_L2] = forward_handle_l2,
+	[FORWARD_DST6] = forward_handle_dst6,
+	[FORWARD_NO_NETWORKS] = forward_handle_no_networks,
+	[FORWARD_NET4] = forward_handle_net4,
+	[FORWARD_NET6] = forward_handle_net6,
+	[FORWARD_BOTH] = forward_handle_packets,
+};
 
-// A one-column root removes the address lookup, not the family rule.
-// Only a winning L2 rule on every VLAN removes the family test too.
-static int
-forward_bind_flat(
-	struct module_ectx *ctx,
-	struct forward_module_config *config,
-	bool single_core
-) {
-	union forward_plan *plan = ctx->abs_module_prepared;
-	const struct forward_prepared *prepared = &plan->full;
-	struct vline *rules = &config->filter_vlan.rule_map;
-	const uint32_t fallback = vline_get(rules, prepared->core_by_vlan[0]);
-	bool constant = true;
-	const uint32_t count = single_core ? 1 : FORWARD_VLAN_COUNT;
-	// Adjacent VLANs in one range need only one set of rule reads.
-	uint32_t previous = UINT32_MAX;
-	for (uint32_t vlan = 0; vlan < count; ++vlan) {
-		uint32_t core = prepared->core_by_vlan[vlan];
-		if (core == previous) {
-			continue;
-		}
-		previous = core;
-		uint32_t l2 = vline_get(rules, core);
-		if (prepared->root4_joint.base[core] < l2 ||
-		    prepared->root6_joint.base[core] < l2) {
-			ctx->handler = forward_handle_no_networks;
-			return 0;
-		}
-		constant &= l2 == fallback;
-	}
-	if (!constant) {
-		ctx->handler = forward_handle_l2;
-		return 0;
-	}
-	return forward_bind_constant(ctx, config, fallback);
-}
-
-// Check the row before indexing the decoder or either root. Its
-// extrema also prove whether every VLAN reaches the same core.
-static int
-forward_bind(struct module_ectx *ctx, struct forward_module_config *config) {
-	union forward_plan *plan = ctx->abs_module_prepared;
-	const struct forward_prepared *prepared = &plan->full;
-	uint32_t low = UINT32_MAX;
-	uint32_t high = 0;
-	for (uint32_t vlan = 0; vlan < FORWARD_VLAN_COUNT; ++vlan) {
-		uint32_t core = prepared->core_by_vlan[vlan];
-		low = core < low ? core : low;
-		high = core > high ? core : high;
-	}
-	if (high >= config->filter_vlan.rule_map.size) {
-		return -EINVAL;
-	}
-
-	// Nothing can precede rule zero, even in a multi-column root.
-	if (low == high && vline_get(&config->filter_vlan.rule_map, low) == 0) {
-		return forward_bind_constant(ctx, config, 0);
-	}
-
-	const bool net4 = prepared->root4_joint.h_dim != 1;
-	const bool net6 = prepared->root6_joint.h_dim != 1;
-	if (!net4 && !net6) {
-		return forward_bind_flat(ctx, config, low == high);
-	}
-	if (!net4 && low == high && config->classifier_net6.joint.v_dim == 1) {
-		uint32_t l2 = vline_get(&config->filter_vlan.rule_map, low);
-		if (prepared->root4_joint.base[low] >= l2) {
-			const struct forward_dst6 dst6 = {
-				.dst = prepared->dst6,
-				.pairs = prepared->nets6_joint.base,
-				.rules = value_rows_row(
-					&prepared->root6_joint, low
-				),
-				.fallback = l2,
-			};
-			plan->dst6 = dst6;
-			ctx->handler = forward_handle_dst6;
-			return 0;
-		}
-	}
-	if (!net4) {
-		ctx->handler = forward_handle_net6;
-	} else if (!net6) {
-		ctx->handler = forward_handle_net4;
-	} else {
-		ctx->handler = forward_handle_packets;
-	}
-	return 0;
-}
-
-// Resolve and bind each new context before its worker can see it.
-// The module commit has checked the storage common to all devices.
+// Only the dataplane can bind a path to process-local addresses.
 static int
 forward_module_commit_ectx(
-	struct module_ectx *module_ectx, struct cp_module *cp_module
+	struct module_ectx *ctx, struct cp_module *cp_module
 ) {
-	union forward_plan *plan = module_ectx->abs_module_prepared;
+	union forward_plan *plan = ctx->abs_module_prepared;
 	if (plan == NULL) {
 		return -EINVAL;
 	}
-	struct forward_prepared *prepared = &plan->full;
-
 	struct forward_module_config *config = container_of(
 		cp_module, struct forward_module_config, cp_module
 	);
-	const struct fwd_classifier_net4 *net4 = &config->classifier_net4;
+	const struct fwd_classifier_core *core = &config->classifier_core;
+	uint32_t device =
+		fwd_lookup_device(&core->dev_attr, ctx->module_device_id);
+	if (device >= config->path_count) {
+		return -EINVAL;
+	}
+	enum forward_path path = ADDR_OF_NONNULL(&config->paths)[device];
+	ctx->handler = forward_handlers[path];
+
+	const struct value_rows rows = value_table_rows(&core->joint);
+	const uint32_t *classes = value_rows_row(&rows, device);
+	// Only the selected row must index the decoder and both roots.
+	uint32_t highest = 0;
+	for (uint32_t vlan = 0; vlan < FORWARD_VLAN_COUNT; ++vlan) {
+		highest = classes[vlan] > highest ? classes[vlan] : highest;
+	}
+	if (highest >= config->filter_vlan.rule_map.size) {
+		return -EINVAL;
+	}
 	const struct fwd_classifier_net6 *net6 = &config->classifier_net6;
+	if (path == FORWARD_CONSTANT || path == FORWARD_DST6) {
+		uint32_t rule =
+			vline_get(&config->filter_vlan.rule_map, classes[0]);
+		if (path == FORWARD_CONSTANT) {
+			plan->constant =
+				rule == CLASSIFY_RULE_INVALID
+					? NULL
+					: ADDR_OF_NONNULL(&config->targets) +
+						  rule;
+		} else {
+			const struct value_rows root =
+				value_table_rows(&config->filter_ip6.root_joint
+				);
+			plan->dst6 = (struct forward_dst6){
+				.dst = classify_net6_roots_of(&net6->dst_attr),
+				.pairs = value_table_rows(&net6->joint).base,
+				.rules = value_rows_row(&root, classes[0]),
+				.fallback = rule,
+			};
+		}
+		return 0;
+	}
+
+	const struct fwd_classifier_net4 *net4 = &config->classifier_net4;
+	struct forward_prepared *prepared = &plan->full;
+	prepared->core_by_vlan = classes;
 	prepared->src4 = classify_net4_root_of(&net4->src_attr);
 	prepared->dst4 = classify_net4_root_of(&net4->dst_attr);
 	prepared->src6 = classify_net6_roots_of(&net6->src_attr);
@@ -481,17 +415,7 @@ forward_module_commit_ectx(
 		value_table_rows(&config->filter_ip4.root_joint);
 	prepared->root6_joint =
 		value_table_rows(&config->filter_ip6.root_joint);
-
-	const struct fwd_classifier_core *core = &config->classifier_core;
-	const struct value_rows core_joint = value_table_rows(&core->joint);
-	const uint32_t dev_class = fwd_lookup_device(
-		&core->dev_attr, module_ectx->module_device_id
-	);
-	if (dev_class >= core->joint.v_dim) {
-		return -EINVAL;
-	}
-	prepared->core_by_vlan = value_rows_row(&core_joint, dev_class);
-	return forward_bind(module_ectx, config);
+	return 0;
 }
 
 // Refuses the generation when a table or a tree of the module does not hold
@@ -529,9 +453,24 @@ forward_module_commit(
 	    core->dev_attr.line.size == 0 ||
 	    core->dev_attr.line.values == NULL || rules->values == NULL ||
 	    config->target_count == 0 || config->targets == NULL ||
+	    config->path_count != core->joint.v_dim || config->paths == NULL ||
 	    config->filter_ip4.root_joint.v_dim != rules->size ||
 	    config->filter_ip6.root_joint.v_dim != rules->size) {
 		return -EINVAL;
+	}
+	// Validate shared indices once per item, not once per worker.
+	const enum forward_path *paths = ADDR_OF_NONNULL(&config->paths);
+	for (uint32_t idx = 0; idx < config->path_count; ++idx) {
+		if ((unsigned)paths[idx] >= RTE_DIM(forward_handlers)) {
+			return -EINVAL;
+		}
+	}
+	const uint32_t *targets = ADDR_OF_NONNULL(&rules->values);
+	for (uint32_t idx = 0; idx < rules->size; ++idx) {
+		if (targets[idx] != CLASSIFY_RULE_INVALID &&
+		    targets[idx] >= config->target_count) {
+			return -EINVAL;
+		}
 	}
 	// The builder emits a tree even for an absent family. The shared
 	// storage checks alone also accept an empty tree.

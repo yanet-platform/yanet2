@@ -12,6 +12,8 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/classify"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
+	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
@@ -134,7 +136,7 @@ func compileRules(config *layout.ForwardModuleConfig, rules []ForwardRule) error
 	if err := buildNet6(config, set, core); err != nil {
 		return fmt.Errorf("init filter_ip6: %w", err)
 	}
-	return nil
+	return buildPaths(config)
 }
 
 // buildTargets writes the target of every rule and returns the indexes of
@@ -351,4 +353,108 @@ func buildNet6(config *layout.ForwardModuleConfig, set *ruleset, core *classify.
 		return err
 	}
 	return root.DecodeJoint(set.Has6, &config.FilterIp6.RootJoint)
+}
+
+// The number of network classes determines which families need address
+// lookups, independently of the device.
+func networkPath(config *layout.ForwardModuleConfig) layout.ForwardPath {
+	net4 := config.FilterIp4.RootJoint.HDim > 1
+	net6 := config.FilterIp6.RootJoint.HDim > 1
+	switch {
+	case net4 && net6:
+		return layout.ForwardBoth
+	case net4:
+		return layout.ForwardNet4
+	case net6:
+		return layout.ForwardNet6
+	default:
+		return layout.ForwardNoNetworks
+	}
+}
+
+// A single network column removes the address lookup, not the family
+// rule. The IPv6 destination path also needs the IPv4 fallback to be L2.
+func familyOverrides(config *layout.ForwardModuleConfig, rules []uint32) []bool {
+	familyWins := make([]bool, len(rules))
+	for _, root := range []*layout.ValueTable{&config.FilterIp4.RootJoint, &config.FilterIp6.RootJoint} {
+		if root.HDim != 1 {
+			continue
+		}
+		first := 0
+		for cells := range sdk.VSliceExtents((*shm.VSlice[uint32])(unsafe.Pointer(&root.Values))) {
+			for idx, rule := range cells {
+				if rule < rules[first+idx] {
+					familyWins[first+idx] = true
+				}
+			}
+			first += len(cells)
+		}
+	}
+	return familyWins
+}
+
+// buildPaths selects once per device class, before any worker is bound.
+func buildPaths(config *layout.ForwardModuleConfig) error {
+	joint := &config.ClassifierCore.Joint
+	paths, ok := shmalloc.AllocArray[layout.ForwardPath](&config.CpModule.Entity.MemoryContext, uint64(joint.VDim))
+	if !ok {
+		return fmt.Errorf("allocate forward paths: %w", shmalloc.ErrNoMemory)
+	}
+	config.Paths.Set(&paths[0])
+	config.PathCount = joint.VDim
+
+	decoder := &config.FilterVlan.RuleMap
+	rules := unsafe.Slice(decoder.Values.Get(), decoder.Size)
+	base := networkPath(config)
+	flat := base == layout.ForwardNoNetworks
+	destination := base == layout.ForwardNet6 && config.ClassifierNet6.Joint.VDim == 1
+	var overrides []bool
+	if flat || destination {
+		overrides = familyOverrides(config, rules)
+	}
+
+	// Start with the narrowest path valid for the first VLAN. Each
+	// different class can only widen it, at most to the network path.
+	// An extent boundary need not be a row boundary.
+	var first uint32
+	var path layout.ForwardPath
+	var device, vlan int
+	for cells := range sdk.VSliceExtents((*shm.VSlice[uint32])(unsafe.Pointer(&joint.Values))) {
+		for len(cells) != 0 {
+			if vlan == 0 {
+				first = cells[0]
+				switch {
+				case rules[first] == 0, flat && !overrides[first]:
+					path = layout.ForwardConstant
+				case destination && !overrides[first]:
+					path = layout.ForwardDst6
+				default:
+					path = base
+				}
+			}
+			count := min(len(cells), vlanDomain-vlan)
+			if path != base {
+				for _, core := range cells[:count] {
+					if core == first {
+						continue
+					}
+					if !flat || overrides[core] {
+						path = base
+						break
+					}
+					if rules[core] != rules[first] {
+						path = layout.ForwardL2
+					}
+				}
+			}
+			cells = cells[count:]
+			vlan += count
+			if vlan == vlanDomain {
+				paths[device] = path
+				device++
+				vlan = 0
+			}
+		}
+	}
+	return nil
 }

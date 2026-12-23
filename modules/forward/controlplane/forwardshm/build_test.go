@@ -563,6 +563,73 @@ func Test_NewConfig_DataplaneForwardsByRules(t *testing.T) {
 	}
 }
 
+// Test_NewConfig_FamilyOverrideAcrossExtents verifies that the last
+// device row can select a family rule beyond the first root extent.
+func Test_NewConfig_FamilyOverrideAcrossExtents(t *testing.T) {
+	dataplane := newForwardDataplane(t)
+	// 2,048 distinct VLANs on another device put the IPv4
+	// override past two pages of core classes in the one-column root.
+	rules := make([]forwardshm.ForwardRule, 2048)
+	for idx := range rules {
+		rules[idx] = forwardshm.ForwardRule{
+			Target:     "port2",
+			Counter:    "other",
+			Devices:    filter.Devices{{Name: "port1"}},
+			VlanRanges: filter.VlanRanges{{From: uint16(idx), To: uint16(idx)}},
+		}
+	}
+	rules = append(rules, forwardshm.ForwardRule{
+		Target:     "port1",
+		Mode:       forwardshm.ModeOut,
+		Counter:    "ipv4",
+		Devices:    filter.Devices{{Name: "port0"}},
+		VlanRanges: filter.VlanRanges{{From: 4095, To: 4095}},
+		Src4s:      any4,
+		Dst4s:      any4,
+	}, forwardshm.ForwardRule{
+		Target:     "port2",
+		Mode:       forwardshm.ModeOut,
+		Counter:    "fallback",
+		VlanRanges: filter.VlanRanges{{To: 4095}},
+	})
+	module, err := forwardshm.NewConfig(dataplane.owner, "forward0", rules)
+	require.NoError(t, err)
+	config := configOf(module)
+	device, err := cpconfig.LinkDevice(module, "port0")
+	require.NoError(t, err)
+	class := classifytest.Values(&config.ClassifierCore.DevAttr.Line)[device]
+	joint := &config.ClassifierCore.Joint
+	core := classifytest.Table(joint)[class][4095]
+	root := &config.FilterIp4.RootJoint
+	require.EqualValues(t, 1, root.HDim)
+	require.GreaterOrEqual(t, class*joint.HDim+4095, joint.Values.Extents.Get().Bytes/4)
+	require.GreaterOrEqual(t, core, root.Values.Extents.Get().Bytes/4)
+	paths := unsafe.Slice(config.Paths.Get(), config.PathCount)
+	require.Equal(t, layout.ForwardNoNetworks, paths[class])
+	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
+	dataplane.publishTopology(t)
+
+	for _, tc := range []struct {
+		vlan    uint16
+		counter string
+		entry   string
+	}{
+		{4095, "ipv4", "port1 output"},
+		{4094, "fallback", "port2 output"},
+	} {
+		entries := dataplane.entryCounts(t)
+		entries["port0 input"]++
+		entries[tc.entry]++
+		frame := tagged4(t, tc.vlan, "10.1.1.1", "192.0.2.10")
+		result, err := dataplane.Round(0, 0, frame)
+		require.NoError(t, err)
+		require.Equal(t, [][]byte{frame}, result.Output)
+		require.Equal(t, entries, dataplane.entryCounts(t))
+		counts := dataplane.counts(t, zone.CounterTag{Key: "module_name", Value: "forward0"})
+		require.EqualValues(t, 1, counts[tc.counter])
+	}
+}
+
 // Test_UpdateModules_RefusesTableOfOtherDimensions verifies that a
 // configuration with a table whose cells differ from its dimensions is
 // refused with EINVAL, naming the module, and that the configuration it would
@@ -616,6 +683,7 @@ func Test_UpdateModules_RefusesInconsistentLookup(t *testing.T) {
 		Target:     "port1",
 		Mode:       forwardshm.ModeOut,
 		Counter:    "tag",
+		Devices:    filter.Devices{{Name: "port0"}},
 		VlanRanges: filter.VlanRanges{{To: 4094}},
 	}}
 	transpose := func(joint *layout.ValueTable) {
@@ -625,6 +693,16 @@ func Test_UpdateModules_RefusesInconsistentLookup(t *testing.T) {
 		name   string
 		change func(*layout.ForwardModuleConfig)
 	}{
+		{"missing paths", func(config *layout.ForwardModuleConfig) {
+			config.Paths.Set(nil)
+		}},
+		{"fewer paths than device classes", func(config *layout.ForwardModuleConfig) {
+			config.PathCount--
+		}},
+		{"unknown packet path for the last device class", func(config *layout.ForwardModuleConfig) {
+			paths := unsafe.Slice(config.Paths.Get(), config.PathCount)
+			paths[len(paths)-1] = ^layout.ForwardPath(0)
+		}},
 		{"wrong VLAN width with the same cell count", func(config *layout.ForwardModuleConfig) {
 			transpose(&config.ClassifierCore.Joint)
 		}},
@@ -635,7 +713,8 @@ func Test_UpdateModules_RefusesInconsistentLookup(t *testing.T) {
 			transpose(&config.FilterIp6.RootJoint)
 		}},
 		{"device class past the last row", func(config *layout.ForwardModuleConfig) {
-			*config.ClassifierCore.DevAttr.Line.Values.Get() = config.ClassifierCore.Joint.VDim
+			values := classifytest.Values(&config.ClassifierCore.DevAttr.Line)
+			values[len(values)-1] = config.ClassifierCore.Joint.VDim
 		}},
 		{"last VLAN past the last core class", func(config *layout.ForwardModuleConfig) {
 			cells := (*shm.VSlice[uint32])(unsafe.Pointer(&config.ClassifierCore.Joint.Values))
@@ -645,7 +724,7 @@ func Test_UpdateModules_RefusesInconsistentLookup(t *testing.T) {
 			}
 			last[len(last)-1] = config.FilterVlan.RuleMap.Size
 		}},
-		{"constant rule past the last target", func(config *layout.ForwardModuleConfig) {
+		{"L2 rule past the last target", func(config *layout.ForwardModuleConfig) {
 			values := classifytest.Values(&config.FilterVlan.RuleMap)
 			for idx := range values {
 				values[idx] = uint32(config.TargetCount)
@@ -656,6 +735,7 @@ func Test_UpdateModules_RefusesInconsistentLookup(t *testing.T) {
 			module, err := forwardshm.NewConfig(dataplane.owner, "forward0", rules)
 			require.NoError(t, err)
 			config := configOf(module)
+			paths, count := config.Paths.Get(), config.PathCount
 			tc.change(config)
 
 			err = cpconfig.UpdateModules(instance, []*layout.CpModule{module}, dataplane.deliver())
@@ -668,6 +748,8 @@ func Test_UpdateModules_RefusesInconsistentLookup(t *testing.T) {
 			require.Equal(t, syscall.EINVAL, refusal.Errno)
 			require.Zero(t, config.ClassifierCore.Joint.Values.AbsView)
 			require.Zero(t, config.ClassifierNet6.Joint.Values.AbsView)
+			config.Paths.Set(paths)
+			config.PathCount = count
 			require.NoError(t, forwardshm.FreeConfig(module))
 
 			// The empty input pipeline drops its packet, while the
