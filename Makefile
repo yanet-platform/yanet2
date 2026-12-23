@@ -340,6 +340,7 @@ NATIVE_PACKAGES := ./controlplane/native/... ./controlplane/modulebase/... \
 	./modules/mirror/controlplane/... \
 	./modules/acl/controlplane/... \
 	./modules/nat64/controlplane/... \
+	./modules/nat64s/controlplane/... \
 	./modules/route/controlplane/... \
 	./modules/route-mpls/controlplane/... \
 	./modules/unrdup/controlplane/... \
@@ -359,6 +360,7 @@ NATIVE_TEST_PACKAGES := $(NATIVE_PACKAGES) \
 	./modules/l3b/tests/functional/... ./modules/l3b/tests/nontraffic/... \
 	./modules/mirror/tests/functional/... \
 	./modules/nat64/tests/functional/... \
+	./modules/nat64s/tests/functional/... \
 	./modules/route/tests/functional/... \
 	./modules/route-mpls/tests/functional/... \
 	./modules/unrdup/tests/functional/... \

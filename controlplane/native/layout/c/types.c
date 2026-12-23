@@ -42,6 +42,7 @@
 #include "modules/l3b/dataplane/virtual_service.h"
 #include "modules/mirror/dataplane/config.h"
 #include "modules/nat64/dataplane/config.h"
+#include "modules/nat64s/dataplane/config.h"
 #include "modules/pdump/dataplane/config.h"
 #include "modules/pdump/dataplane/record.h"
 #include "modules/route-mpls/dataplane/config.h"
@@ -207,6 +208,14 @@ enum native_layout_state {
 	native_layout_fwstate_ttl48_max = FWSTATE_TTL48_MAX,
 	native_layout_fw_state_default_timeout = FW_STATE_DEFAULT_TIMEOUT,
 	native_layout_fwstate_object_link_none = FWSTATE_OBJECT_LINK_NONE,
+	native_layout_nat64state_udp_min = NAT64STATE_UDP_MIN,
+	native_layout_nat64state_tcp_transitory_min =
+		NAT64STATE_TCP_TRANSITORY_MIN,
+	native_layout_nat64state_tcp_established_min =
+		NAT64STATE_TCP_ESTABLISHED_MIN,
+	native_layout_nat64state_timeout_max = NAT64STATE_TIMEOUT_MAX,
+	native_layout_nat64s_object_link_none = NAT64S_OBJECT_LINK_NONE,
+	native_layout_nat64s_stat_count = NAT64S_STAT_COUNT,
 	native_layout_packet_flag_fwstate_sync_internal =
 		PACKET_FLAG_FWSTATE_SYNC_INTERNAL,
 };

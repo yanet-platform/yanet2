@@ -128,6 +128,7 @@ if native_layout_archs.has_key(host_machine.cpu_family()) and import('fs').is_sa
     'mirror_module_config',
     'mirror_target',
     'nat64_module_config',
+    'nat64s_module_config',
     'pdump_module_config',
     'pdump_record_hdr',
     'token_bucket',

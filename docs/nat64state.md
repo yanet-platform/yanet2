@@ -6,11 +6,13 @@ IPv6 flow a client sends, and the wan table, keyed by the IPv4 flow it
 translates to. The fwstate-map service creates the map. A config of the
 stateful NAT64 module links it by name.
 
-The stateful NAT64 module is not in the tree yet; this records the contract
-its first version is built to. The map object, its keys, the session record
-and the rules of its merges are in the tree. The module is to drive them as
-they are written: to carry the flags of its packets into the refreshes, and
-to ask the helpers of the record for the timeout of each.
+The map object, its keys, the session record and the rules of its merges are
+in the tree, and the stateful NAT64 module, `nat64s`, drives them as written:
+it carries the flags of its packets into the refreshes and asks the helpers of
+the record for the timeout of each. Three parts are still to come. No service
+publishes a config of the module yet. The module translates no ICMP error
+yet, and hairpins no packet yet: it drops both, counted, where the rules below
+translate them.
 
 ## Ownership
 
@@ -99,10 +101,11 @@ to ask the helpers of the record for the timeout of each.
   direction carried, ORed together. A packet of another protocol carries
   none.
 - A refresh carries the flags of its own packet alone, in the byte of its
-  direction, and a merge joins them to the entry's. A client SYN brings
-  none while its session goes on. A refresh of a connection that ended
-  brings none either. A restart starts the bytes over, the client's with
-  the SYN's flags and the remote's empty.
+  direction, and a merge joins them to the entry's. One that brings a lan
+  entry up to its session carries the session's flags of both bytes too.
+  A client SYN brings none while its session goes on. A refresh of a
+  connection that ended brings none either. A restart starts the bytes
+  over, the client's with the SYN's flags and the remote's empty.
 - 25 bits of the value are spare and zero: nine in the TTL word and the
   16-bit word after the flags.
 
@@ -148,7 +151,12 @@ to ask the helpers of the record for the timeout of each.
 - An ICMP error creates no session and refreshes none. It is translated
   through the session its quote belongs to, and dropped when there is
   none.
-- Every fragment is dropped, the first one included, and counted.
+- Every fragment is dropped, the first one included, and counted; so is a
+  datagram whose Fragment header carries neither an offset nor the more
+  flag, which the parser flags as no fragment.
+- A transport header whose fixed part the IP header's declared length
+  cuts short is dropped, counted as malformed. Bytes past that end in
+  the frame, a padding or a forged tail, are no part of the packet.
 
 ## Lifetimes
 
