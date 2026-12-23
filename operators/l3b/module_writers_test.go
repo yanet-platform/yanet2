@@ -126,6 +126,8 @@ func Test_Gateway_L3BModuleWriters(t *testing.T) {
 	original, err := os.ReadFile(path + ".source")
 	require.NoError(t, err)
 	separate := strings.NewReplacer(
+		"parents: [parent]", "parents: [parent, neighbour]",
+		"  B1:\n    parent: parent", "  B1:\n    parent: neighbour",
 		"version: 1\n", "version: 2\n",
 		"192.0.2.21, module: test", "192.0.2.21, module: other",
 		"binding_order: {test: [A1, B1]}", "binding_order: {test: [A1], other: [B1]}",

@@ -596,6 +596,20 @@ func Test_L3BModule_BalancerReplay(t *testing.T) {
 					}
 				}
 				require.True(t, adapted, "WLC kept all configured weights")
+				inventory, err := client.ListReals(ctx, &pb.ListRealsRequest{
+					Scope: &pb.ListScope{Vs: status.Page.Vs}, Include: []pb.Include{pb.Include_INCLUDE_RUNTIME},
+				})
+				require.NoError(t, err)
+				require.Len(t, inventory.Rows, len(status.Page.Reals))
+				weights := make(map[string]uint32)
+				for _, real := range status.Page.Reals {
+					weights[string(real.Real.Incarnation)] = *real.SelectorWeight
+				}
+				for _, row := range inventory.Rows {
+					weight, ok := weights[string(row.Real.Incarnation)]
+					require.True(t, ok)
+					require.Equal(t, &weight, row.Runtime.SelectorWeight)
+				}
 				send("003-send.pcap")
 				check(44)
 			}

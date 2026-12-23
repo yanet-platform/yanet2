@@ -55,6 +55,8 @@ type ModulePublisher struct {
 	staged         map[string]map[endpointKey]*pb.StageRealRequest
 	permits        map[string]modulePermit
 	permitOrigin   time.Time
+	links          map[string]*moduleLinks
+	owners         map[string]map[string]*pb.ObjectRef
 	inventories    map[inventoryScope]*nameInventory
 	views          map[string]*virtualView
 	recoveryFailed atomic.Bool
@@ -493,6 +495,10 @@ func (m *ModulePublisher) publishModule(ctx context.Context, generation *zone.Ge
 		return nil, status.FromContextError(err).Err()
 	}
 	name := config.GetName()
+	links, err := m.resolveLinks(config, incarnation, false)
+	if err != nil {
+		return nil, err
+	}
 	module, err := l3bshm.NewConfig(m.owner, name, rules)
 	if err != nil {
 		return nil, status.Error(codes.ResourceExhausted, err.Error())
@@ -535,6 +541,7 @@ func (m *ModulePublisher) publishModule(ctx context.Context, generation *zone.Ge
 		return nil, publicationError(err)
 	}
 	m.retireModule(generation.LookupModule("l3b", name))
+	m.replaceLinks(name, links)
 	maps.DeleteFunc(m.permits, func(key string, permit modulePermit) bool {
 		return permit.Kind == pb.Kind_KIND_MODULE_CONFIG && permit.Name == name
 	})
@@ -684,10 +691,7 @@ func (m *ModulePublisher) ListModuleConfigs(ctx context.Context, request *pb.Lis
 	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
-	if request.GetModule() != nil || len(request.GetInclude()) != 0 {
-		return nil, status.Error(codes.Unimplemented, "scoped module or projected inventory unavailable")
-	}
-	page, err := m.listAccepted(ctx, pb.Kind_KIND_MODULE_CONFIG, nil, request.GetCursor(), request.GetLimit())
+	page, _, err := m.listAccepted(ctx, pb.Kind_KIND_MODULE_CONFIG, &pb.ListScope{Module: request.GetModule()}, request)
 	if err != nil {
 		return nil, err
 	}
@@ -763,6 +767,7 @@ type inventoryScope struct {
 type nameInventory struct {
 	Members  []*pb.ObjectRef
 	Revision []byte
+	Versions []byte
 }
 
 // Rebuild the owner's derived name indexes once, before serving any RPC.
@@ -849,6 +854,8 @@ func (m *ModulePublisher) IndexGeneration(generation *zone.Generation) error {
 	}
 	m.pendingGrowth = ""
 	m.inventories = map[inventoryScope]*nameInventory{}
+	m.links = map[string]*moduleLinks{}
+	m.owners = map[string]map[string]*pb.ObjectRef{}
 	m.views = map[string]*virtualView{}
 	for _, entry := range generation.Objects() {
 		switch entry.Type {
@@ -877,8 +884,21 @@ func (m *ModulePublisher) IndexGeneration(generation *zone.Generation) error {
 			return err
 		}
 	}
+	if modules := m.inventories[inventoryScope{kind: pb.Kind_KIND_MODULE_CONFIG}]; modules != nil {
+		for _, module := range modules.Members {
+			config, _, err := retainedModule(generation, module.Name)
+			if err != nil {
+				return err
+			}
+			links, err := m.resolveLinks(config, module.Incarnation, true)
+			if err != nil {
+				return err
+			}
+			m.replaceLinks(module.Name, links)
+		}
+	}
 	for _, index := range m.inventories {
-		slices.SortFunc(index.Members, func(left, right *pb.ObjectRef) int { return strings.Compare(left.Name, right.Name) })
+		slices.SortFunc(index.Members, compareMembers)
 		index.Revision = newIdentity()
 	}
 	return nil
@@ -906,6 +926,9 @@ func membershipScopes(kind pb.Kind, parent *pb.ObjectRef) []inventoryScope {
 // The writer holds the same admission permit as list readers until the
 // successful publication and its index change are both visible.
 func (m *ModulePublisher) changeMembership(kind pb.Kind, parent *pb.ObjectRef, name string, incarnation []byte) {
+	if kind == pb.Kind_KIND_VIRTUAL_SERVICE {
+		m.touchVirtual(parent, name)
+	}
 	for _, scope := range membershipScopes(kind, parent) {
 		index := m.inventories[scope]
 		if index == nil {
@@ -930,72 +953,124 @@ func (m *ModulePublisher) changeMembership(kind pb.Kind, parent *pb.ObjectRef, n
 	}
 }
 
-func (m *ModulePublisher) inventory(ctx context.Context, generation *zone.Generation, kind pb.Kind, parent *pb.ObjectRef, cursor []byte, limit int) (*pb.InventoryPage, error) {
-	var members []*pb.ObjectRef
-	var revision []byte
-	if index := m.inventories[inventoryScope{kind: kind, parent: string(parent.GetIncarnation())}]; index != nil {
-		members, revision = index.Members, index.Revision
-	}
-	start, err := cursorPosition(cursor, revision, len(members))
-	if err != nil {
-		return nil, err
-	}
-	page := &pb.InventoryPage{End: &pb.PageEnd{}, Scope: &pb.ListScope{Service: proto.CloneOf(parent)}}
-	end := start
-	remaining := m.policy.ResponseBytes - proto.Size(page) - cursorOverhead - positionSize - 16
-	for end < len(members) && end-start < min(limit, m.policy.ScanSteps) {
-		if err := ctx.Err(); err != nil {
-			return nil, status.FromContextError(err).Err()
+// A legacy link names a VS. Only its pinned parent participates in ownership.
+type moduleLinks struct {
+	Module    *pb.ObjectRef
+	Services  []*pb.ObjectRef
+	Virtual   []*pb.ObjectRef
+	ByService map[string]*nameInventory
+	Metadata  string
+	Revision  []byte
+	Versions  []byte
+}
+
+func compareMembers(left, right *pb.ObjectRef) int { return strings.Compare(left.Name, right.Name) }
+
+func (m *ModulePublisher) resolveLinks(config *pb.ModuleConfig, incarnation []byte, recovering bool) (*moduleLinks, error) {
+	links := &moduleLinks{ByService: map[string]*nameInventory{}, Metadata: config.GetMetadata(), Revision: newIdentity()}
+	for _, target := range config.GetBindings().GetMembers() {
+		view := m.views[target.Name]
+		if view == nil || !bytes.Equal(view.incarnation[:], target.Incarnation) {
+			return nil, status.Error(codes.Unavailable, "stale virtual service link")
 		}
-		member := members[end]
-		row := &pb.InventoryRow{Name: member.Name, Incarnation: bytes.Clone(member.Incarnation)}
-		var version *pb.AcceptedVersion
-		if kind == pb.Kind_KIND_MODULE_CONFIG {
-			record, err := moduleRecord(generation, member.Name)
-			if err != nil {
-				return nil, err
+		parent := view.parent
+		key := string(parent.Incarnation)
+		if _, seen := links.ByService[key]; !seen {
+			links.ByService[key] = &nameInventory{Revision: newIdentity()}
+			owners := m.owners[key]
+			if !recovering && len(owners) > 0 && !bytes.Equal(owners[config.Name].GetIncarnation(), incarnation) {
+				return nil, status.Errorf(codes.FailedPrecondition, "service %q already has an owner", parent.Name)
 			}
-			version = m.version(record.Incarnation[:], record.MutationToken[:])
-		} else {
-			export, err := m.pinnedExport(generation, kind, member.Name)
-			if err != nil {
-				return nil, err
-			}
-			version = export.Accepted
-			if kind == pb.Kind_KIND_SERVICE {
-				name, err := pb.DecodeServiceExport(export.Chunk)
-				if err != nil || name != member.Name {
-					return nil, status.Error(codes.Unavailable, "accepted export identity mismatch")
+			links.Services = append(links.Services, parent)
+		}
+		links.Virtual = append(links.Virtual, proto.CloneOf(target))
+	}
+	slices.SortFunc(links.Virtual, compareMembers)
+	slices.SortFunc(links.Services, compareMembers)
+	for _, target := range links.Virtual {
+		key := string(m.views[target.Name].parent.Incarnation)
+		group := links.ByService[key]
+		group.Members = append(group.Members, target)
+	}
+	links.Module = &pb.ObjectRef{Name: config.Name, Incarnation: bytes.Clone(incarnation)}
+	return links, nil
+}
+
+func sameMember(a, b *pb.ObjectRef) bool { return proto.Equal(a, b) }
+
+func (m *ModulePublisher) replaceLinks(name string, links *moduleLinks) {
+	previous := m.links[name]
+	revision := newIdentity()
+	changed := false
+	mark := func(key string) {
+		changed = true
+		if index := m.inventories[inventoryScope{kind: pb.Kind_KIND_VIRTUAL_SERVICE, parent: key}]; index != nil {
+			index.Revision = revision
+		}
+	}
+	if previous != nil {
+		for key, before := range previous.ByService {
+			if links != nil {
+				// Preserve per-Service positions when a module only edits a sibling.
+				if after := links.ByService[key]; after != nil && slices.EqualFunc(before.Members, after.Members, sameMember) {
+					links.ByService[key] = before
+					continue
 				}
-			} else {
-				view := m.views[member.Name]
-				object := generation.LookupObject(acceptedType, acceptedKey(kind, member.Name))
-				if !view.MatchesRecord((*layout.L3bVirtualServiceObject)(unsafe.Pointer(object))) {
-					return nil, status.Error(codes.Unavailable, "virtual service projection unavailable")
-				}
-				row.Service = proto.CloneOf(view.parent)
-				if parent != nil && !proto.Equal(parent, row.Service) {
-					return nil, status.Error(codes.Aborted, "inventory parent changed")
-				}
+			}
+			mark(key)
+			delete(m.owners[key], name)
+			if len(m.owners[key]) == 0 {
+				delete(m.owners, key)
 			}
 		}
-		if !bytes.Equal(version.Incarnation, member.Incarnation) {
-			return nil, status.Error(codes.Aborted, "inventory identity changed")
-		}
-		row.AcceptedToken = version.Token
-		remaining -= proto.Size(row) + 6
-		if remaining < 0 {
-			if end == start {
-				return nil, status.Error(codes.ResourceExhausted, "inventory row exceeds page budget")
+		delete(m.links, name)
+	}
+	if links != nil {
+		m.links[name] = links
+		for key := range links.ByService {
+			if previous == nil || previous.ByService[key] == nil {
+				mark(key)
 			}
-			break
+			if m.owners[key] == nil {
+				m.owners[key] = map[string]*pb.ObjectRef{}
+			}
+			m.owners[key][name] = links.Module
 		}
-		page.Members = append(page.Members, row)
-		end++
+		if !changed && previous != nil {
+			links.Revision, links.Versions = previous.Revision, previous.Versions
+		}
 	}
-	page.End.Complete = end == len(members)
-	if !page.End.Complete {
-		page.End.NextCursor = m.positionCursor(inventoryCursor, kind, revision, end)
+	if modules := m.inventories[inventoryScope{kind: pb.Kind_KIND_MODULE_CONFIG}]; modules != nil {
+		modules.Versions = revision
 	}
-	return page, nil
+	if changed {
+		for _, kind := range []pb.Kind{pb.Kind_KIND_SERVICE, pb.Kind_KIND_VIRTUAL_SERVICE} {
+			if index := m.inventories[inventoryScope{kind: kind}]; index != nil {
+				index.Revision = revision
+			}
+		}
+	}
+}
+
+// Legacy identity-only pages survive metadata updates. Projected pages and
+// real offsets also depend on the accepted revisions inside their scope.
+func (m *ModulePublisher) touchVirtual(parent *pb.ObjectRef, name string) {
+	revision := newIdentity()
+	for _, scope := range membershipScopes(pb.Kind_KIND_VIRTUAL_SERVICE, parent) {
+		if index := m.inventories[scope]; index != nil {
+			index.Versions = revision
+		}
+	}
+	if services := m.inventories[inventoryScope{kind: pb.Kind_KIND_SERVICE}]; services != nil {
+		services.Versions = revision
+	}
+	key := string(parent.Incarnation)
+	for owner := range m.owners[key] {
+		links := m.links[owner]
+		if _, bound := slices.BinarySearchFunc(links.Virtual, name, func(ref *pb.ObjectRef, name string) int { return strings.Compare(ref.Name, name) }); bound {
+			links.ByService[key].Versions = revision
+			links.Versions = revision
+			m.inventories[inventoryScope{kind: pb.Kind_KIND_MODULE_CONFIG}].Versions = revision
+		}
+	}
 }

@@ -90,7 +90,15 @@ func (m *ServiceV2) ListVirtualServices(
 	ctx context.Context,
 	request *l3bpb.ListVirtualServicesRequest,
 ) (*l3bpb.ListVirtualServicesResponse, error) {
-	return m.backend.ListVirtualServices(ctx, request)
+	response, err := m.backend.ListVirtualServices(ctx, request)
+	if err != nil {
+		return nil, err
+	}
+	scope := &l3bpb.ListScope{Module: request.GetModule(), Service: request.GetParent()}
+	if err := response.GetPage().ValidatePage(l3bpb.Kind_KIND_VIRTUAL_SERVICE, scope, request.GetCursor(), request.GetLimit(), request.GetInclude()); err != nil {
+		return nil, status.Errorf(codes.Unavailable, "invalid inventory page: %v", err)
+	}
+	return response, nil
 }
 
 // CreateModuleConfig hands the create request to the backend.
@@ -114,7 +122,15 @@ func (m *ServiceV2) ListModuleConfigs(
 	ctx context.Context,
 	request *l3bpb.ListModuleConfigsRequest,
 ) (*l3bpb.ListModuleConfigsResponse, error) {
-	return m.backend.ListModuleConfigs(ctx, request)
+	response, err := m.backend.ListModuleConfigs(ctx, request)
+	if err != nil {
+		return nil, err
+	}
+	scope := &l3bpb.ListScope{Module: request.GetModule()}
+	if err := response.GetPage().ValidatePage(l3bpb.Kind_KIND_MODULE_CONFIG, scope, request.GetCursor(), request.GetLimit(), request.GetInclude()); err != nil {
+		return nil, status.Errorf(codes.Unavailable, "invalid inventory page: %v", err)
+	}
+	return response, nil
 }
 
 // UpdateRealServerState hands the state change to the backend.
@@ -227,7 +243,15 @@ func (m *ServiceV2) ListServices(
 	ctx context.Context,
 	request *l3bpb.ListServicesRequest,
 ) (*l3bpb.ListServicesResponse, error) {
-	return m.backend.ListServices(ctx, request)
+	response, err := m.backend.ListServices(ctx, request)
+	if err != nil {
+		return nil, err
+	}
+	scope := &l3bpb.ListScope{Module: request.GetModule()}
+	if err := response.GetPage().ValidatePage(l3bpb.Kind_KIND_SERVICE, scope, request.GetCursor(), request.GetLimit(), request.GetInclude()); err != nil {
+		return nil, status.Errorf(codes.Unavailable, "invalid inventory page: %v", err)
+	}
+	return response, nil
 }
 
 // GetService hands the export query to the backend.
@@ -292,4 +316,16 @@ func (m *ServiceV2) StageReal(ctx context.Context, request *l3bpb.StageRealReque
 
 func (m *ServiceV2) FlushReals(ctx context.Context, request *l3bpb.FlushRealsRequest) (*l3bpb.FlushRealsResponse, error) {
 	return m.backend.FlushReals(ctx, request)
+}
+
+// ListReals rejects mismatched endpoint evidence before returning a page.
+func (m *ServiceV2) ListReals(ctx context.Context, request *l3bpb.ListRealsRequest) (*l3bpb.ListRealsResponse, error) {
+	response, err := m.backend.ListReals(ctx, request)
+	if err != nil {
+		return nil, err
+	}
+	if err := response.ValidatePage(request); err != nil {
+		return nil, status.Errorf(codes.Unavailable, "invalid real page: %v", err)
+	}
+	return response, nil
 }

@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/binary"
+	"google.golang.org/protobuf/proto"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -76,4 +77,22 @@ func cursorPosition(body, revision []byte, size int) (int, error) {
 		return 0, status.Error(codes.Aborted, "cursor context changed")
 	}
 	return int(position), nil
+}
+
+// The record limit may change between calls. Projection order carries no meaning.
+func inventoryRevision(scope *pb.ListScope, include []pb.Include, versions ...[]byte) []byte {
+	query, _ := proto.MarshalOptions{Deterministic: true}.Marshal(scope)
+	digest := sha256.New()
+	digest.Write(binary.BigEndian.AppendUint32(nil, uint32(len(query))))
+	digest.Write(query)
+	var mask byte
+	for _, group := range include {
+		mask |= 1 << group
+	}
+	digest.Write([]byte{mask})
+	for _, version := range versions {
+		digest.Write([]byte{byte(len(version))})
+		digest.Write(version)
+	}
+	return digest.Sum(nil)
 }

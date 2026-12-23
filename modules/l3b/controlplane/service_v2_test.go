@@ -25,6 +25,8 @@ import (
 type recordingBackend struct {
 	l3b.BackendV2
 
+	inventory *l3bpb.InventoryPage
+	reals     *l3bpb.ListRealsResponse
 	sessions  *l3bpb.ListSessionsRequest
 	response  *l3bpb.ListSessionsResponse
 	failWith  error
@@ -372,4 +374,253 @@ func Test_SessionPage_EmptyScanScope(t *testing.T) {
 	require.ErrorContains(t, page.Validate(), "scope")
 	page.Scope = &l3bpb.ListScope{}
 	require.NoError(t, page.Validate())
+}
+
+func (m *recordingBackend) ListServices(ctx context.Context, request *l3bpb.ListServicesRequest) (*l3bpb.ListServicesResponse, error) {
+	return &l3bpb.ListServicesResponse{Page: m.inventory}, nil
+}
+
+func (m *recordingBackend) ListVirtualServices(ctx context.Context, request *l3bpb.ListVirtualServicesRequest) (*l3bpb.ListVirtualServicesResponse, error) {
+	return &l3bpb.ListVirtualServicesResponse{Page: m.inventory}, nil
+}
+
+func (m *recordingBackend) ListReals(ctx context.Context, request *l3bpb.ListRealsRequest) (*l3bpb.ListRealsResponse, error) {
+	return m.reals, nil
+}
+
+// Test_ServiceV2_InventoryBoundary verifies that empty pages cannot hide a
+// changed parent, a malformed end or a nonprogressing continuation.
+func Test_ServiceV2_InventoryBoundary(t *testing.T) {
+	module := &l3bpb.ObjectRef{Name: "edge", Incarnation: []byte{1}}
+	scope := &l3bpb.ListScope{Module: module}
+	cursor := []byte("previous")
+	complete := &l3bpb.PageEnd{Complete: true}
+	for _, tc := range []struct {
+		name  string
+		scope *l3bpb.ListScope
+		end   *l3bpb.PageEnd
+	}{
+		{"missing scope", nil, complete},
+		{"changed incarnation", &l3bpb.ListScope{Module: &l3bpb.ObjectRef{Name: "edge", Incarnation: []byte{2}}}, complete},
+		{"missing end", scope, nil},
+		{"missing continuation", scope, &l3bpb.PageEnd{}},
+		{"continuation after completion", scope, &l3bpb.PageEnd{Complete: true, NextCursor: []byte("next")}},
+		{"unchanged cursor", scope, &l3bpb.PageEnd{NextCursor: cursor}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := &recordingBackend{inventory: &l3bpb.InventoryPage{Scope: tc.scope, End: tc.end}, reals: &l3bpb.ListRealsResponse{Scope: tc.scope, End: tc.end}}
+			service := l3b.NewServiceV2(backend)
+			groups, err := service.ListServices(t.Context(), &l3bpb.ListServicesRequest{Module: module, Cursor: cursor})
+			require.Equal(t, codes.Unavailable, status.Code(err))
+			require.Nil(t, groups)
+			rows, err := service.ListReals(t.Context(), &l3bpb.ListRealsRequest{Scope: scope, Cursor: cursor})
+			require.Equal(t, codes.Unavailable, status.Code(err))
+			require.Nil(t, rows)
+		})
+	}
+}
+
+func Test_ServiceV2_RealEvidence(t *testing.T) {
+	ref := &l3bpb.ObjectRef{Name: "edge", Incarnation: []byte{1}}
+	scope := &l3bpb.ListScope{Service: ref}
+	request := &l3bpb.ListRealsRequest{Scope: scope, Include: []l3bpb.Include{l3bpb.Include_INCLUDE_CONFIGURATION, l3bpb.Include_INCLUDE_RUNTIME}}
+	page := &l3bpb.ListRealsResponse{Scope: scope, End: &l3bpb.PageEnd{Complete: true}}
+	for _, addr := range []byte{1, 2} {
+		real := &l3bpb.RealRef{Key: &l3bpb.RealKey{DestinationAddress: []byte{192, 0, 2, addr}}, Incarnation: []byte{addr}}
+		page.Rows = append(page.Rows, &l3bpb.RealRow{
+			Hierarchy:  &l3bpb.ListScope{Service: ref, Vs: &l3bpb.ObjectRef{Name: "vs", Incarnation: []byte{2}}},
+			AcceptedVs: &l3bpb.AcceptedVersion{Incarnation: []byte{2}, Token: []byte{3}},
+			VsKey:      &l3bpb.VsKey{Vip: []byte{192, 0, 2, 20}}, Real: real, Configuration: &l3bpb.Real{Key: real.Key},
+			Runtime:      &l3bpb.RealRuntime{Real: real, Publication: []byte{4}, AdminEnabled: new(false), Health: l3bpb.Availability_AVAILABILITY_UNAVAILABLE},
+			Observations: &l3bpb.Observations{Generation: []byte{4}, ObservedAtMs: new(uint64(1))},
+		})
+	}
+	backend := &recordingBackend{reals: page}
+	service := l3b.NewServiceV2(backend)
+	_, err := service.ListReals(t.Context(), request)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name   string
+		mutate func(*l3bpb.RealRow)
+	}{
+		{"wrong parent", func(r *l3bpb.RealRow) { r.Hierarchy.Service.Incarnation = []byte{9} }},
+		{"different module", func(r *l3bpb.RealRow) { r.Hierarchy.Module = ref }},
+		{"different incarnation", func(r *l3bpb.RealRow) {
+			r.Hierarchy.Vs.Incarnation = []byte{7}
+			r.AcceptedVs.Incarnation = []byte{7}
+		}},
+		{"unknown runtime field", func(r *l3bpb.RealRow) { r.Runtime.ProtoReflect().SetUnknown([]byte{0xf8, 0x07, 1}) }},
+		{"invalid quorum", func(r *l3bpb.RealRow) { r.Runtime.Quorum = &l3bpb.QuorumObservation{} }},
+		{"unexpected readiness", func(r *l3bpb.RealRow) { r.Observations.Policy = l3bpb.PolicyState_POLICY_STATE_UNKNOWN }},
+		{"different token", func(r *l3bpb.RealRow) { r.AcceptedVs.Token = []byte{8} }},
+		{"different VIP", func(r *l3bpb.RealRow) { r.VsKey.Vip[3]++ }},
+		{"different protocol", func(r *l3bpb.RealRow) { r.VsKey.Protocol = l3bpb.Transport_TRANSPORT_TCP.Enum() }},
+		{"different port", func(r *l3bpb.RealRow) { r.VsKey.Port = new(uint32(0)) }},
+		{"missing admin", func(r *l3bpb.RealRow) { r.Runtime.AdminEnabled = nil }},
+		{"missing health", func(r *l3bpb.RealRow) { r.Runtime.Health = 0 }},
+		{"invalid health", func(r *l3bpb.RealRow) { r.Runtime.Health = l3bpb.Availability_AVAILABILITY_NOT_APPLICABLE }},
+		{"invalid selector weight", func(r *l3bpb.RealRow) { r.Runtime.SelectorWeight = new(uint32(1 << 24)) }},
+		{"invalid adoption", func(r *l3bpb.RealRow) { r.Observations.Adoption = -1 }},
+		{"unknown quorum field", func(r *l3bpb.RealRow) {
+			r.Runtime.Quorum = &l3bpb.QuorumObservation{AssignmentId: []byte{1}, ConfigRevision: []byte{2}, CheckerId: []byte{3}}
+			r.Runtime.Quorum.ProtoReflect().SetUnknown([]byte{0xf8, 0x07, 1})
+		}},
+		{"wrong runtime endpoint", func(r *l3bpb.RealRow) { r.Runtime.Real = page.Rows[0].Real }},
+		{"duplicate real", func(r *l3bpb.RealRow) {
+			r.Real = page.Rows[0].Real
+			r.Configuration = page.Rows[0].Configuration
+			r.Runtime = page.Rows[0].Runtime
+		}},
+		{"mixed generations", func(r *l3bpb.RealRow) { r.Runtime.Publication = []byte{9}; r.Observations.Generation = []byte{9} }},
+		{"missing provenance", func(r *l3bpb.RealRow) { r.Runtime.Publication = nil; r.Observations = nil }},
+		{"missing runtime", func(r *l3bpb.RealRow) { r.Runtime = nil }},
+		{"missing configuration", func(r *l3bpb.RealRow) { r.Configuration = nil }},
+		{"wrong configuration key", func(r *l3bpb.RealRow) { r.Configuration = page.Rows[0].Configuration }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend.reals = proto.CloneOf(page)
+			tc.mutate(backend.reals.Rows[1])
+			result, err := service.ListReals(t.Context(), request)
+			require.Equal(t, codes.Unavailable, status.Code(err))
+			require.Nil(t, result)
+		})
+	}
+	backend.reals = page
+	scope.Module = &l3bpb.ObjectRef{Name: "edge", Incarnation: []byte{5}}
+	_, err = service.ListReals(t.Context(), request)
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	for _, row := range page.Rows {
+		row.Observations.Unavailable = []*l3bpb.ObservationGap{{Projection: request.Include[0], Field: "hierarchy.module", Reason: "ambiguous service ownership"}}
+	}
+	_, err = service.ListReals(t.Context(), request)
+	require.NoError(t, err)
+	page.Rows[0].Observations.Unavailable[0].Field = "module"
+	_, err = service.ListReals(t.Context(), request)
+	require.Equal(t, codes.Unavailable, status.Code(err))
+}
+
+func Test_ServiceV2_ServiceEvidence(t *testing.T) {
+	module := &l3bpb.ObjectRef{Name: "edge", Incarnation: []byte{1}}
+	request := &l3bpb.ListServicesRequest{Module: module, Include: []l3bpb.Include{l3bpb.Include_INCLUDE_CONFIGURATION}}
+	page := &l3bpb.InventoryPage{Scope: &l3bpb.ListScope{Module: module}, End: &l3bpb.PageEnd{Complete: true}}
+	for idx, name := range []string{"left", "right"} {
+		page.Members = append(page.Members, &l3bpb.InventoryRow{
+			Name: name, Incarnation: []byte{byte(idx + 2)}, AcceptedToken: []byte{3}, Module: module,
+			Configuration: &l3bpb.ObjectDescriptor{Value: &l3bpb.ObjectDescriptor_Service{Service: &l3bpb.ServiceDescriptor{}}},
+			Observations:  &l3bpb.Observations{Generation: []byte{4}, ObservedAtMs: new(uint64(1))},
+		})
+	}
+	backend := &recordingBackend{inventory: page}
+	service := l3b.NewServiceV2(backend)
+	_, err := service.ListServices(t.Context(), request)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name   string
+		mutate func(*l3bpb.InventoryRow)
+	}{
+		{"wrong module", func(r *l3bpb.InventoryRow) { r.Module = nil }},
+		{"missing configuration", func(r *l3bpb.InventoryRow) { r.Configuration = nil }},
+		{"wrong descriptor", func(r *l3bpb.InventoryRow) {
+			r.Configuration.Value = &l3bpb.ObjectDescriptor_Module{Module: &l3bpb.ModuleDescriptor{}}
+		}},
+		{"mixed generations", func(r *l3bpb.InventoryRow) { r.Observations.Generation = []byte{9} }},
+		{"unexpected runtime", func(r *l3bpb.InventoryRow) { r.Observations.Runtime = &l3bpb.VsRuntime{Publication: []byte{4}} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend.inventory = proto.CloneOf(page)
+			tc.mutate(backend.inventory.Members[1])
+			result, err := service.ListServices(t.Context(), request)
+			require.Equal(t, codes.Unavailable, status.Code(err))
+			require.Nil(t, result)
+		})
+	}
+	backend.inventory = page
+	row := page.Members[0]
+	row.Module = nil
+	row.Observations.Unavailable = []*l3bpb.ObservationGap{{Projection: request.Include[0], Field: "module", Reason: "ambiguous service ownership"}}
+	_, err = service.ListServices(t.Context(), request)
+	require.NoError(t, err)
+	row.Module = &l3bpb.ObjectRef{Name: "other", Incarnation: []byte{8}}
+	_, err = service.ListServices(t.Context(), request)
+	require.Equal(t, codes.Unavailable, status.Code(err))
+}
+
+func Test_ServiceV2_VirtualServiceReadback(t *testing.T) {
+	base, first, second := realUpdateFixture(t, l3bpb.Scheduler_SCHEDULER_HASH)
+	config, slots, _, err := l3bpb.DecodeVirtualServiceExport(base.Export)
+	require.NoError(t, err)
+	descriptor := &l3bpb.VirtualServiceDescriptor{
+		Config: config, InitialSessionSlots: &slots,
+		PermanentWeights:     []*l3bpb.SetWeight{{Real: first, Weight: new(uint32(50))}, {Real: second, Weight: new(uint32(150))}},
+		AdministrativeStates: []*l3bpb.SetState{{Real: first, Enabled: new(true)}, {Real: second, Enabled: new(true)}},
+	}
+	row := &l3bpb.InventoryRow{
+		Name: config.Name, Incarnation: []byte{4}, AcceptedToken: base.Token, Service: config.Parent,
+		Configuration: &l3bpb.ObjectDescriptor{Value: &l3bpb.ObjectDescriptor_Vs{Vs: descriptor}},
+		Observations:  &l3bpb.Observations{Generation: []byte{5}, ObservedAtMs: new(uint64(1))},
+	}
+	backend := &recordingBackend{inventory: &l3bpb.InventoryPage{
+		Scope: &l3bpb.ListScope{Service: config.Parent}, Members: []*l3bpb.InventoryRow{row}, End: &l3bpb.PageEnd{Complete: true},
+	}}
+	service := l3b.NewServiceV2(backend)
+	request := &l3bpb.ListVirtualServicesRequest{Parent: config.Parent, Include: []l3bpb.Include{l3bpb.Include_INCLUDE_CONFIGURATION}}
+	_, err = service.ListVirtualServices(t.Context(), request)
+	require.NoError(t, err)
+	weights, states := descriptor.PermanentWeights, descriptor.AdministrativeStates
+	descriptor.PermanentWeights = weights[:1]
+	_, err = service.ListVirtualServices(t.Context(), request)
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	descriptor.PermanentWeights = weights
+	descriptor.AdministrativeStates = states[:1]
+	_, err = service.ListVirtualServices(t.Context(), request)
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	descriptor.AdministrativeStates = states
+	states[1].Real = &l3bpb.RealRef{Key: second.Key, Incarnation: []byte{9}}
+	_, err = service.ListVirtualServices(t.Context(), request)
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	states[1].Real = second
+	descriptor.InitialSessionSlots = nil
+	_, err = service.ListVirtualServices(t.Context(), request)
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	descriptor.InitialSessionSlots = &slots
+	descriptor.InitialStates = []*l3bpb.InitialRealState{{Key: second.Key, Enabled: new(true)}}
+	_, err = service.ListVirtualServices(t.Context(), request)
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	descriptor.InitialStates = nil
+	descriptor.RecreateReals = []*l3bpb.RealRef{second}
+	_, err = service.ListVirtualServices(t.Context(), request)
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	descriptor.RecreateReals = nil
+	request.Include = append(request.Include, l3bpb.Include_INCLUDE_RUNTIME)
+	runtime := &l3bpb.VsRuntime{Publication: row.Observations.Generation, FrontSlots: slots}
+	row.Observations.Runtime = runtime
+	_, err = service.ListVirtualServices(t.Context(), request)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name   string
+		mutate func(*l3bpb.Observations)
+	}{
+		{"missing runtime", func(o *l3bpb.Observations) { o.Runtime = nil }},
+		{"unknown runtime field", func(o *l3bpb.Observations) { o.Runtime.ProtoReflect().SetUnknown([]byte{0xf8, 0x07, 1}) }},
+		{"invalid WLC adoption", func(o *l3bpb.Observations) {
+			o.Runtime.Wlc = &l3bpb.WlcStatus{Mode: l3bpb.Scheduler_SCHEDULER_WLC, Availability: l3bpb.Availability_AVAILABILITY_AVAILABLE, Adoption: 99}
+		}},
+		{"unknown cleanup field", func(o *l3bpb.Observations) {
+			o.Runtime.Cleanup = &l3bpb.CleanupStatus{Availability: l3bpb.Availability_AVAILABILITY_UNAVAILABLE}
+			o.Runtime.Cleanup.ProtoReflect().SetUnknown([]byte{0xf8, 0x07, 1})
+		}},
+		{"invalid occupancy", func(o *l3bpb.Observations) { o.Runtime.FrontOccupiedSlots = new(slots + 1) }},
+		{"unexpected VIP", func(o *l3bpb.Observations) { o.VipStatus = []*l3bpb.VipObservation{{Vip: config.Key.Vip}} }},
+		{"unexpected readiness", func(o *l3bpb.Observations) { o.Runtime.Readiness = []*l3bpb.ReadinessGroup{{}} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			original := row.Observations
+			row.Observations = proto.CloneOf(original)
+			tc.mutate(row.Observations)
+			result, err := service.ListVirtualServices(t.Context(), request)
+			row.Observations = original
+			require.Equal(t, codes.Unavailable, status.Code(err))
+			require.Nil(t, result)
+		})
+	}
 }

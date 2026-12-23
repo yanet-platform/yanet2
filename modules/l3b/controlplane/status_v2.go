@@ -344,64 +344,13 @@ func (m *ModulePublisher) GetVirtualServiceStatus(ctx context.Context, request *
 	adoption, cohort := observeWorkers(m.owner.Instance.Dp, generation.Gen, nil)
 	page := view.StatusPage(name, accepted, publication)
 	runtime := page.VsState
-	// Physical allocations include expired slots awaiting reuse. A failed
-	// concurrent allocation can temporarily overshoot the capacity.
-	if occupied := atomic.LoadUint32(&front.KeyCursor); occupied <= slots {
-		runtime.FrontOccupiedSlots = &occupied
-	}
-	var retireAfter uint64
-	if back := front.Next.Load(); back != nil {
-		runtime.BackSlots = new(back.IndexSize)
-		runtime.Cleanup = &pb.CleanupStatus{Availability: pb.Availability_AVAILABILITY_UNAVAILABLE}
-		dp := m.owner.Instance.Dp
-		if adoption == pb.Adoption_ADOPTION_ADOPTED && validSessionLayers(table, front, dp.WorkerCount, slots) {
-			// A recovered front can still have writers on the old layer.
-			settled := true
-			workers := unsafe.Slice(dp.Workers.Get(), dp.WorkerCount)
-			for idx := range workers {
-				if atomic.LoadUint32(&workers[idx].Get().GrowthFence) != 0 {
-					settled = false
-					break
-				}
-			}
-			if settled {
-				retireAfter = statemap.MaxDeadline(back)
-			}
-		}
-	} else if table.Table.Stale.Load() != nil {
-		phase := pb.CleanupPhase_CLEANUP_PHASE_READER_SAFETY
-		if atomic.LoadUint64(&table.CpObject.Entity.ConfigItem.Refcnt) == 1 ||
-			atomic.LoadUint32(&table.Retirement) == objectshm.LayerFreeing {
-			phase = pb.CleanupPhase_CLEANUP_PHASE_RECLAMATION
-		}
-		runtime.Cleanup = &pb.CleanupStatus{
-			Availability: pb.Availability_AVAILABILITY_AVAILABLE,
-			Phase:        phase,
-			Provenance:   publication,
-		}
-	}
 	now, err := objectshm.MonotonicMillis()
 	if err != nil {
 		return nil, publicationError(err)
 	}
-	if retireAfter > now {
-		runtime.Cleanup = &pb.CleanupStatus{
-			Availability: pb.Availability_AVAILABILITY_AVAILABLE,
-			Phase:        pb.CleanupPhase_CLEANUP_PHASE_EXPIRY,
-			Provenance:   publication,
-		}
-	}
+	m.sessionRuntime(runtime, table, front, adoption, now)
 	// Input expiry invalidates readiness before the published ring changes.
-	published := m.adaptive[name]
-	if !published.Matches(object, m.selectors[name]) {
-		published = nil
-	}
-	result := published
-	if result != nil && (!result.MatchesInput(view, now) ||
-		adoption == pb.Adoption_ADOPTION_UNAVAILABLE || !validSessionLayers(table, front, m.owner.Instance.Dp.WorkerCount, slots) ||
-		sampleIndex(generation.Gen, object, nil) == 0 || !result.MatchesCohort(cohort)) {
-		result = nil
-	}
+	published, result := m.selectorEvidence(generation, view, now, adoption, cohort)
 	left := m.policy.CounterCells
 	counters := counterSource{publication: publication}
 	if generation.Gen.ConfigGenEctxCount <= uint64(left) {
@@ -462,6 +411,57 @@ func (m *adaptiveState) SelectorWeight(real *pb.RealRef, configured uint32) uint
 		return m.weights[selectorIdentity(real)]
 	}
 	return min(configured, 100)
+}
+
+func (m *ModulePublisher) sessionRuntime(runtime *pb.VsRuntime, table *layout.L3bSessionTableObject, front *layout.Fwmap, adoption pb.Adoption, now uint64) {
+	slots := runtime.FrontSlots
+	if front == nil || front.IndexSize != slots {
+		runtime.Cleanup = &pb.CleanupStatus{Availability: pb.Availability_AVAILABILITY_UNAVAILABLE}
+		return
+	}
+	// Physical allocations include expired slots awaiting reuse. A failed
+	// concurrent allocation can temporarily overshoot the capacity.
+	if occupied := atomic.LoadUint32(&front.KeyCursor); occupied <= slots {
+		runtime.FrontOccupiedSlots = &occupied
+	}
+	var retireAfter uint64
+	if back := front.Next.Load(); back != nil {
+		runtime.BackSlots = new(back.IndexSize)
+		runtime.Cleanup = &pb.CleanupStatus{Availability: pb.Availability_AVAILABILITY_UNAVAILABLE}
+		dp := m.owner.Instance.Dp
+		if adoption == pb.Adoption_ADOPTION_ADOPTED && validSessionLayers(table, front, dp.WorkerCount, slots) {
+			// A recovered front can still have writers on the old layer.
+			settled := true
+			workers := unsafe.Slice(dp.Workers.Get(), dp.WorkerCount)
+			for idx := range workers {
+				if atomic.LoadUint32(&workers[idx].Get().GrowthFence) != 0 {
+					settled = false
+					break
+				}
+			}
+			if settled {
+				retireAfter = statemap.MaxDeadline(back)
+			}
+		}
+	} else if table.Table.Stale.Load() != nil {
+		phase := pb.CleanupPhase_CLEANUP_PHASE_READER_SAFETY
+		if atomic.LoadUint64(&table.CpObject.Entity.ConfigItem.Refcnt) == 1 ||
+			atomic.LoadUint32(&table.Retirement) == objectshm.LayerFreeing {
+			phase = pb.CleanupPhase_CLEANUP_PHASE_RECLAMATION
+		}
+		runtime.Cleanup = &pb.CleanupStatus{
+			Availability: pb.Availability_AVAILABILITY_AVAILABLE,
+			Phase:        phase,
+			Provenance:   runtime.Publication,
+		}
+	}
+	if retireAfter > now {
+		runtime.Cleanup = &pb.CleanupStatus{
+			Availability: pb.Availability_AVAILABILITY_AVAILABLE,
+			Phase:        pb.CleanupPhase_CLEANUP_PHASE_EXPIRY,
+			Provenance:   runtime.Publication,
+		}
+	}
 }
 
 func (m *virtualView) StatusPage(name string, accepted *pb.AcceptedVersion, publication []byte) *pb.VsStatusPage {
@@ -529,4 +529,20 @@ func (m *adaptiveState) SetReadiness(runtime *pb.VsRuntime, selection bool, adop
 		ready(pb.ReadinessScope_READINESS_SCOPE_WLC, wlcReady)
 	}
 	ready(pb.ReadinessScope_READINESS_SCOPE_SERVING, selection && adopted && (!adaptive || wlcReady))
+}
+
+func (m *ModulePublisher) selectorEvidence(generation *zone.Generation, view *virtualView, now uint64, adoption pb.Adoption, cohort []byte) (*adaptiveState, *adaptiveState) {
+	name := view.config.Name
+	object := view.Record()
+	published := m.adaptive[name]
+	if !published.Matches(object, m.selectors[name]) {
+		return nil, nil
+	}
+	table := object.VirtualService.SessionTable.Get()
+	if !published.MatchesInput(view, now) || adoption == pb.Adoption_ADOPTION_UNAVAILABLE ||
+		!validSessionLayers(table, table.Table.Head.Load(), m.owner.Instance.Dp.WorkerCount, view.slots) ||
+		sampleIndex(generation.Gen, object, nil) == 0 || !published.MatchesCohort(cohort) {
+		return published, nil
+	}
+	return published, published
 }

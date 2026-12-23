@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/bits"
 	"reflect"
+	"slices"
 	"unicode/utf8"
 
 	"google.golang.org/protobuf/proto"
@@ -1653,6 +1654,10 @@ func (m *transactionEdits) validateDescriptor(target *TransactionTarget, descrip
 	if err := m.claim("descriptor", nil); err != nil {
 		return err
 	}
+	return m.checkDescriptor(target, descriptor, creating, false)
+}
+
+func (m *transactionEdits) checkDescriptor(target *TransactionTarget, descriptor *ObjectDescriptor, creating, inventory bool) error {
 	if err := validateUnknown("descriptor", descriptor); err != nil {
 		return err
 	}
@@ -1664,6 +1669,9 @@ func (m *transactionEdits) validateDescriptor(target *TransactionTarget, descrip
 		service := descriptor.GetService()
 		if err := validateUnknown("service", service); err != nil {
 			return err
+		}
+		if inventory && service != nil && service.PolicyRef == nil && len(service.PolicyRevision) == 0 {
+			return nil
 		}
 		if err := service.GetPolicyRef().Validate(); err != nil {
 			return fmt.Errorf("policy_ref: %w", err)
@@ -1699,13 +1707,19 @@ func (m *transactionEdits) validateDescriptor(target *TransactionTarget, descrip
 		if err := vs.GetConfig().Validate(); err != nil {
 			return fmt.Errorf("config: %w", err)
 		}
+		if inventory && vs.InitialSessionSlots == nil {
+			return errors.New("inventory requires initial_session_slots")
+		}
 		if vs.InitialSessionSlots != nil {
-			if !creating {
+			if !creating && !inventory {
 				return errors.New("initial_session_slots applies only to creation")
 			}
 			if err := validateInitialSlots(vs.InitialSessionSlots, vs.Config.GetMaxSessionSlots()); err != nil {
 				return err
 			}
+		}
+		if inventory && (len(vs.InitialStates) != 0 || len(vs.RecreateReals) != 0) {
+			return errors.New("initial_states and recreate_reals are not valid in inventory")
 		}
 		if creating && (len(vs.PermanentWeights) != 0 || len(vs.AdministrativeStates) != 0 || len(vs.RecreateReals) != 0) {
 			return errors.New("existing real edits require replacement")
@@ -1748,6 +1762,9 @@ func (m *transactionEdits) validateDescriptor(target *TransactionTarget, descrip
 				return err
 			}
 		}
+		if inventory && (len(vs.PermanentWeights) != len(members) || len(vs.AdministrativeStates) != len(members)) {
+			return errors.New("inventory requires weight and administrative state for each real")
+		}
 		for idx, weight := range vs.GetPermanentWeights() {
 			if err := weight.Validate(); err != nil {
 				return fmt.Errorf("permanent_weights[%d]: %w", idx, err)
@@ -1766,4 +1783,274 @@ func (m *transactionEdits) validateDescriptor(target *TransactionTarget, descrip
 		}
 		return nil
 	}
+}
+
+func validateInventoryEnd(scope, expected *ListScope, end *PageEnd, cursor []byte, count int, limit uint32) error {
+	if expected == nil {
+		expected = &ListScope{}
+	}
+	if scope == nil || scope.Validate() != nil || !proto.Equal(scope, expected) {
+		return errors.New("wrong inventory scope")
+	}
+	if end == nil || validateUnknown("end", end) != nil || end.Complete != (len(end.NextCursor) == 0) || !end.Complete && bytes.Equal(cursor, end.NextCursor) {
+		return errors.New("invalid inventory continuation")
+	}
+	if limit != 0 && count > int(limit) {
+		return errors.New("inventory limit exceeded")
+	}
+	return validateCursor(end.NextCursor)
+}
+
+func matchesPin(pin, ref *ObjectRef) bool { return pin == nil || proto.Equal(pin, ref) }
+
+func matchesModule(pin, ref *ObjectRef, observations *Observations, field string) bool {
+	if pin == nil || ref != nil {
+		return matchesPin(pin, ref)
+	}
+	for _, gap := range observations.GetUnavailable() {
+		if gap.GetField() == field {
+			return true
+		}
+	}
+	return false
+}
+
+// ValidatePage checks the raw hierarchy before any client-side filtering.
+func (m *InventoryPage) ValidatePage(kind Kind, scope *ListScope, cursor []byte, limit uint32, include []Include) error {
+	if err := validateInventoryEnd(m.GetScope(), scope, m.GetEnd(), cursor, len(m.GetMembers()), limit); err != nil {
+		return err
+	}
+	if err := validateUnknown("inventory", m); err != nil {
+		return err
+	}
+	var generation []byte
+	seen := map[string]bool{}
+	for idx, row := range m.Members {
+		ref := &ObjectRef{Name: row.GetName(), Incarnation: row.GetIncarnation()}
+		if ref.Validate() != nil || validateIdentity("token", row.GetAcceptedToken()) != nil || seen[ref.Name] {
+			return fmt.Errorf("members[%d]: invalid or duplicate identity", idx)
+		}
+		seen[ref.Name] = true
+		if err := validateUnknown("member", row); err != nil {
+			return err
+		}
+		if row.Module != nil && row.Module.Validate() != nil || row.Service != nil && row.Service.Validate() != nil {
+			return fmt.Errorf("members[%d]: invalid parent", idx)
+		}
+		if kind == Kind_KIND_MODULE_CONFIG {
+			if row.Module != nil || row.Service != nil || !matchesPin(scope.GetModule(), ref) {
+				return fmt.Errorf("members[%d]: wrong module", idx)
+			}
+		} else if !matchesModule(scope.GetModule(), row.Module, row.Observations, "module") || (kind == Kind_KIND_VIRTUAL_SERVICE) != (row.Service != nil) || !matchesPin(scope.GetService(), row.Service) {
+			return fmt.Errorf("members[%d]: wrong hierarchy", idx)
+		}
+		if (row.Configuration != nil) != slices.Contains(include, Include_INCLUDE_CONFIGURATION) {
+			return errors.New("wrong configuration projection")
+		}
+		if config := row.Configuration; config != nil {
+			edits := transactionEdits{properties: map[transactionEdit]bool{}}
+			if err := edits.checkDescriptor(&TransactionTarget{Kind: kind, Name: row.Name}, config, false, true); err != nil {
+				return fmt.Errorf("members[%d]: %w", idx, err)
+			}
+			if kind == Kind_KIND_VIRTUAL_SERVICE && !proto.Equal(config.GetVs().GetConfig().GetParent(), row.Service) {
+				return fmt.Errorf("members[%d]: wrong VS configuration", idx)
+			}
+		}
+		if err := validateInventoryObservation(kind, row.Observations, include, &generation); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func wantsRuntime(include []Include) bool {
+	return slices.Contains(include, Include_INCLUDE_RUNTIME) || slices.Contains(include, Include_INCLUDE_READINESS)
+}
+
+func validateInventoryObservation(kind Kind, observation *Observations, include []Include, generation *[]byte) error {
+	if (observation != nil) != (len(include) > 0) {
+		return errors.New("wrong observation projection")
+	}
+	if observation == nil {
+		return nil
+	}
+	if err := validateUnknown("observations", observation); err != nil {
+		return err
+	}
+	if validateIdentity("generation", observation.Generation) != nil || observation.ObservedAtMs == nil {
+		return errors.New("missing inventory provenance")
+	}
+	if *generation != nil && !bytes.Equal(*generation, observation.Generation) {
+		return errors.New("mixed inventory generations")
+	}
+	if observation.Adoption < 0 || observation.Adoption > Adoption_ADOPTION_NOT_APPLICABLE {
+		return errors.New("invalid adoption")
+	}
+	*generation = observation.Generation
+	for _, gap := range observation.Unavailable {
+		if !slices.Contains(include, gap.GetProjection()) || gap.GetProjection() <= Include_INCLUDE_UNSPECIFIED || gap.GetProjection() > Include_INCLUDE_TRAFFIC || gap.GetReason() == "" || validateUnknown("gap", gap) != nil {
+			return errors.New("invalid observation gap")
+		}
+	}
+	ready := slices.Contains(include, Include_INCLUDE_READINESS)
+	announce := slices.Contains(include, Include_INCLUDE_ANNOUNCEMENT)
+	aggregate := kind != Kind_KIND_UNSPECIFIED
+	if (observation.Policy != PolicyState_POLICY_STATE_UNSPECIFIED) != ready || observation.Policy < 0 || observation.Policy > PolicyState_POLICY_STATE_UNKNOWN {
+		return errors.New("wrong policy projection")
+	}
+	if !wantsRuntime(include) && (observation.Adoption != 0 || observation.Services != nil ||
+		observation.VirtualServices != nil || observation.Reals != nil || observation.EnabledReals != nil ||
+		observation.HealthyReals != nil || observation.ActiveReals != nil || observation.Vips != nil) {
+		return errors.New("unexpected runtime observations")
+	}
+	if (!ready || !aggregate) && observation.ReadyVips != nil || (!announce || !aggregate) && observation.AnnouncedVips != nil {
+		return errors.New("unexpected VIP counts")
+	}
+	vips := observation.VipStatus
+	if (!aggregate || !ready && !announce) && len(vips) != 0 {
+		return errors.New("unexpected VIP observations")
+	}
+	if aggregate && (ready || announce) {
+		if kind == Kind_KIND_VIRTUAL_SERVICE && len(vips) != 1 || observation.Vips != nil && int(*observation.Vips) != len(vips) {
+			return errors.New("inconsistent VIP observations")
+		}
+		seen := map[string]bool{}
+		for _, vip := range vips {
+			if validateVipAddress("vip", vip.GetVip()) != nil || validateUnknown("vip_status", vip) != nil || seen[string(vip.Vip)] {
+				return errors.New("invalid or duplicate VIP observation")
+			}
+			seen[string(vip.Vip)] = true
+			if (vip.Ready != nil || len(vip.ReadinessReasons) != 0) != ready {
+				return errors.New("wrong VIP readiness projection")
+			}
+			reported := vip.Announced != nil || vip.Handoff != 0 || vip.HandoffAtMs != nil || vip.AnnouncementUnavailableReason != ""
+			if reported != announce || vip.Handoff < 0 || vip.Handoff > AnnouncementAction_ANNOUNCEMENT_ACTION_WITHDRAW {
+				return errors.New("wrong VIP announcement projection")
+			}
+		}
+	}
+	runtime := observation.Runtime
+	if (runtime != nil) != (kind == Kind_KIND_VIRTUAL_SERVICE && wantsRuntime(include)) {
+		return errors.New("wrong VS runtime projection")
+	}
+	if runtime == nil {
+		return nil
+	}
+	if !bytes.Equal(runtime.Publication, observation.Generation) || validateUnknown("runtime", runtime) != nil || runtime.GetFrontOccupiedSlots() > runtime.FrontSlots {
+		return errors.New("invalid VS runtime")
+	}
+	if cleanup := runtime.Cleanup; cleanup != nil {
+		if validateUnknown("cleanup", cleanup) != nil || !validAvailability(cleanup.Availability) ||
+			cleanup.Phase < 0 || cleanup.Phase > CleanupPhase_CLEANUP_PHASE_RECLAMATION ||
+			len(cleanup.Provenance) != 0 && !bytes.Equal(cleanup.Provenance, observation.Generation) {
+			return errors.New("invalid cleanup observation")
+		}
+	}
+	if wlc := runtime.Wlc; wlc != nil {
+		if validateUnknown("wlc", wlc) != nil || !validAvailability(wlc.Availability) ||
+			wlc.Adoption < 0 || wlc.Adoption > Adoption_ADOPTION_NOT_APPLICABLE ||
+			wlc.Mode < Scheduler_SCHEDULER_WRR || wlc.Mode > Scheduler_SCHEDULER_WLC ||
+			wlc.Freshness < 0 || wlc.Freshness > WlcFreshness_WLC_FRESHNESS_FALLBACK {
+			return errors.New("invalid WLC observation")
+		}
+	}
+	if (len(runtime.Readiness) != 0) != ready {
+		return errors.New("wrong readiness projection")
+	}
+	scopes := map[ReadinessScope]bool{}
+	for _, group := range runtime.Readiness {
+		if group.GetScope() <= 0 || group.Scope > ReadinessScope_READINESS_SCOPE_SERVING || scopes[group.Scope] || validateUnknown("readiness", group) != nil {
+			return errors.New("invalid readiness scope")
+		}
+		scopes[group.Scope] = true
+		if !validAvailability(group.Availability) || (group.Ready != nil) != (group.Availability == Availability_AVAILABILITY_AVAILABLE) ||
+			group.Ready != nil && !bytes.Equal(group.Provenance, observation.Generation) {
+			return errors.New("invalid readiness evidence")
+		}
+	}
+	return nil
+}
+
+func validAvailability(value Availability) bool {
+	return value >= Availability_AVAILABILITY_AVAILABLE && value <= Availability_AVAILABILITY_NOT_APPLICABLE
+}
+
+func validateRealRuntime(row *RealRow) error {
+	runtime := row.Runtime
+	if validateUnknown("runtime", runtime) != nil || !proto.Equal(runtime.Real, row.Real) ||
+		len(runtime.Publication) == 0 || !bytes.Equal(runtime.Publication, row.Observations.GetGeneration()) {
+		return errors.New("invalid real runtime")
+	}
+	if runtime.AdminEnabled == nil || runtime.Health != Availability_AVAILABILITY_AVAILABLE && runtime.Health != Availability_AVAILABILITY_UNAVAILABLE {
+		return errors.New("invalid real administrative or health state")
+	}
+	if runtime.GetSelectorWeight() > maxRealWeight ||
+		runtime.GetConfiguredWeight() > maxRealWeight || runtime.GetPermanentWeight() > maxRealWeight || runtime.GetTemporaryWeight() > maxRealWeight {
+		return errors.New("invalid real weight")
+	}
+	if quorum := runtime.Quorum; quorum != nil {
+		if validateUnknown("quorum", quorum) != nil || validateIdentity("assignment_id", quorum.AssignmentId) != nil ||
+			validateIdentity("config_revision", quorum.ConfigRevision) != nil || validateIdentity("checker_id", quorum.CheckerId) != nil ||
+			quorum.GetWeight() > maxRealWeight || (quorum.Weight == nil) != (quorum.DeadlineMs == nil) {
+			return errors.New("invalid quorum observation")
+		}
+	}
+	return nil
+}
+
+// ValidatePage verifies the VS incarnation and endpoint on each real row.
+func (m *ListRealsResponse) ValidatePage(request *ListRealsRequest) error {
+	scope := request.GetScope()
+	if err := validateInventoryEnd(m.GetScope(), scope, m.GetEnd(), request.GetCursor(), len(m.GetRows()), request.GetLimit()); err != nil {
+		return err
+	}
+	if err := validateUnknown("reals", m); err != nil {
+		return err
+	}
+	type identity struct{ vs, key string }
+	seen := map[identity]bool{}
+	parents := map[string]*RealRow{}
+	incarnations := map[string]string{}
+	include := request.GetInclude()
+	var generation []byte
+	for idx, row := range m.Rows {
+		hierarchy := row.GetHierarchy()
+		if hierarchy.Validate() != nil || hierarchy.GetService() == nil || hierarchy.GetVs() == nil || !matchesModule(scope.GetModule(), hierarchy.Module, row.Observations, "hierarchy.module") || !matchesPin(scope.GetService(), hierarchy.Service) || !matchesPin(scope.GetVs(), hierarchy.Vs) {
+			return fmt.Errorf("rows[%d]: wrong hierarchy", idx)
+		}
+		if row.AcceptedVs.Validate() != nil || !bytes.Equal(hierarchy.Vs.Incarnation, row.AcceptedVs.Incarnation) || row.Real.Validate() != nil || row.VsKey.Validate() != nil {
+			return fmt.Errorf("rows[%d]: invalid real identity", idx)
+		}
+		if err := validateUnknown("real row", row); err != nil {
+			return err
+		}
+		key := identity{string(hierarchy.Vs.Incarnation), realKeyIdentity(row.Real.Key)}
+		if incarnation, ok := incarnations[hierarchy.Vs.Name]; ok && incarnation != key.vs {
+			return errors.New("multiple incarnations of the same VS")
+		}
+		incarnations[hierarchy.Vs.Name] = key.vs
+		if first := parents[key.vs]; first != nil && (!proto.Equal(first.Hierarchy, hierarchy) || !proto.Equal(first.VsKey, row.VsKey) || !proto.Equal(first.AcceptedVs, row.AcceptedVs)) {
+			return errors.New("inconsistent VS evidence")
+		}
+		parents[key.vs] = row
+		if seen[key] {
+			return errors.New("duplicate real")
+		}
+		seen[key] = true
+		if (row.Configuration != nil) != slices.Contains(include, Include_INCLUDE_CONFIGURATION) || (row.Runtime != nil) != wantsRuntime(include) {
+			return errors.New("wrong real projection")
+		}
+		if row.Configuration != nil && (row.Configuration.Validate() != nil || !proto.Equal(row.Configuration.Key, row.Real.Key)) {
+			return fmt.Errorf("rows[%d]: mismatched real", idx)
+		}
+		if row.Runtime != nil {
+			if err := validateRealRuntime(row); err != nil {
+				return fmt.Errorf("rows[%d]: %w", idx, err)
+			}
+		}
+		if err := validateInventoryObservation(Kind_KIND_UNSPECIFIED, row.Observations, include, &generation); err != nil {
+			return err
+		}
+	}
+	return nil
 }

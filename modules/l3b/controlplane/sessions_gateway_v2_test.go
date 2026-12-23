@@ -119,20 +119,26 @@ func Test_L3BModule_ListSessionsThroughGateway(t *testing.T) {
 	require.Equal(t, codes.Unimplemented, status.Code(err), "%v", err)
 	_, err = client.ListSessions(ctx, &pb.ListSessionsRequest{Name: service.Name, ScanLimit: 1})
 	require.Equal(t, codes.Unimplemented, status.Code(err), "%v", err)
-	for _, filter := range []struct {
-		module  *pb.ObjectRef
-		include []pb.Include
-	}{
-		{module: &pb.ObjectRef{Name: "module", Incarnation: []byte{1}}},
-		{include: []pb.Include{pb.Include_INCLUDE_CONFIGURATION}},
-	} {
-		_, err = client.ListVirtualServices(ctx, &pb.ListVirtualServicesRequest{Module: filter.module, Include: filter.include})
-		require.Equal(t, codes.Unimplemented, status.Code(err), "%v", err)
-		_, err = client.ListServices(ctx, &pb.ListServicesRequest{Module: filter.module, Include: filter.include})
-		require.Equal(t, codes.Unimplemented, status.Code(err), "%v", err)
-		_, err = client.ListModuleConfigs(ctx, &pb.ListModuleConfigsRequest{Module: filter.module, Include: filter.include})
-		require.Equal(t, codes.Unimplemented, status.Code(err), "%v", err)
-	}
+	missing := &pb.ObjectRef{Name: "module", Incarnation: []byte{1}}
+	_, err = client.ListVirtualServices(ctx, &pb.ListVirtualServicesRequest{Module: missing})
+	require.Equal(t, codes.NotFound, status.Code(err))
+	_, err = client.ListServices(ctx, &pb.ListServicesRequest{Module: missing})
+	require.Equal(t, codes.NotFound, status.Code(err))
+	_, err = client.ListModuleConfigs(ctx, &pb.ListModuleConfigsRequest{Module: missing})
+	require.Equal(t, codes.NotFound, status.Code(err))
+	include := []pb.Include{pb.Include_INCLUDE_CONFIGURATION}
+	virtual, err := client.ListVirtualServices(ctx, &pb.ListVirtualServicesRequest{Include: include})
+	require.NoError(t, err)
+	require.Len(t, virtual.Page.Members, 1)
+	require.True(t, proto.Equal(service.Parent, virtual.Page.Members[0].Configuration.GetVs().Config.Parent))
+	groups, err := client.ListServices(ctx, &pb.ListServicesRequest{Include: include})
+	require.NoError(t, err)
+	require.Len(t, groups.Page.Members, 1)
+	require.NotNil(t, groups.Page.Members[0].Configuration.GetService())
+	modules, err := client.ListModuleConfigs(ctx, &pb.ListModuleConfigsRequest{Include: include})
+	require.NoError(t, err)
+	require.True(t, modules.Page.End.Complete)
+	require.Empty(t, modules.Page.Members)
 	snapshot, err := client.GetVirtualService(ctx, &pb.GetVirtualServiceRequest{Name: service.Name})
 	require.NoError(t, err)
 	_, _, states, err := pb.DecodeVirtualServiceExport(snapshot.GetPage().GetChunk())

@@ -24,6 +24,7 @@ type BackendV2 interface {
 	CreateVirtualService(ctx context.Context, request *l3bpb.CreateVirtualServiceRequest) (*l3bpb.CreateVirtualServiceResponse, error)
 	UpdateVirtualService(ctx context.Context, request *l3bpb.UpdateVirtualServiceRequest) (*l3bpb.UpdateVirtualServiceResponse, error)
 	DeleteVirtualService(ctx context.Context, request *l3bpb.DeleteVirtualServiceRequest) (*l3bpb.DeleteVirtualServiceResponse, error)
+	ListReals(ctx context.Context, request *l3bpb.ListRealsRequest) (*l3bpb.ListRealsResponse, error)
 	ListVirtualServices(ctx context.Context, request *l3bpb.ListVirtualServicesRequest) (*l3bpb.ListVirtualServicesResponse, error)
 
 	CreateModuleConfig(ctx context.Context, request *l3bpb.CreateModuleConfigRequest) (*l3bpb.CreateModuleConfigResponse, error)

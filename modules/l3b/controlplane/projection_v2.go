@@ -6,6 +6,7 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
@@ -15,6 +16,9 @@ import (
 
 // The accepted export owns the state. This immutable index is local to one attachment.
 type virtualView struct {
+	config                     *pb.VirtualService
+	descriptorSize             int
+	members                    []*pb.Real
 	record                     *layout.L3bVirtualServiceObject
 	incarnation, revision      [32]byte
 	exportSize                 uint64
@@ -96,7 +100,7 @@ func (m *ModulePublisher) projectVirtual(instance uint32, service *pb.VirtualSer
 	if err != nil || len(byKey) != len(service.GetReals().GetMembers()) {
 		return nil, status.Error(codes.Unavailable, "inconsistent accepted real states")
 	}
-	view := &virtualView{parent: service.Parent, scheduler: service.GetScheduler(), power: service.GetWlcPower(), slots: slots,
+	view := &virtualView{config: service, members: make([]*pb.Real, len(states)), parent: service.Parent, scheduler: service.GetScheduler(), power: service.GetWlcPower(), slots: slots,
 		states: states, order: make([]int, len(states)), deadlines: make([]uint64, len(states))}
 	return view.Project(service, byKey, stream, m.activation(instance, m.health[service.Name], incarnation, byKey))
 }
@@ -119,10 +123,13 @@ func (m *virtualView) Project(service *pb.VirtualService, byKey map[endpointKey]
 		}
 	}
 	deadlines := stream.Deadlines(now)
+	m.descriptorSize = proto.Size(&pb.VirtualServiceDescriptor{Config: service, InitialSessionSlots: &m.slots})
 	positions := make(map[*pb.AcceptedRealState]int, len(states))
 	for idx := range states {
 		state := &states[idx]
 		positions[state] = idx
+		m.descriptorSize += statusField(proto.Size(&pb.SetWeight{Real: state.Real, Weight: new(permanentWeight(*state))}))
+		m.descriptorSize += statusField(proto.Size(&pb.SetState{Real: state.Real, Enabled: state.AdminEnabled}))
 		deadline := deadlines[endpoint(state.Real.Key)]
 		m.deadlines[idx] = deadline
 		if deadline == 0 || !*state.AdminEnabled || state.ConfiguredWeight == 0 {
@@ -140,6 +147,7 @@ func (m *virtualView) Project(service *pb.VirtualService, byKey map[endpointKey]
 			return nil, status.Error(codes.Unavailable, "missing native real identity")
 		}
 		m.order[idx] = positions[state]
+		m.members[positions[state]] = member
 	}
 	if m.scheduler == pb.Scheduler_SCHEDULER_WLC {
 		m.input = m.wlcInput(now)

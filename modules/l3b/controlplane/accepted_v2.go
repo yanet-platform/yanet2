@@ -155,39 +155,6 @@ func (m *ModulePublisher) GetVirtualService(ctx context.Context, request *pb.Get
 	return &pb.GetVirtualServiceResponse{Page: page}, nil
 }
 
-func (m *ModulePublisher) listAccepted(ctx context.Context, kind pb.Kind, parent *pb.ObjectRef, cursor []byte, limit uint32) (*pb.InventoryPage, error) {
-	records, err := m.policy.Records(limit)
-	if err != nil {
-		return nil, err
-	}
-	if err := m.acquire(ctx); err != nil {
-		return nil, err
-	}
-	defer m.mu.Release(1)
-	generation, err := m.pinCurrent()
-	if err != nil {
-		return nil, err
-	}
-	defer generation.Release()
-	cursor, err = m.openCursor(inventoryCursor, kind, cursor, positionSize)
-	if err != nil {
-		return nil, err
-	}
-	if parent != nil {
-		page, err := m.acceptedPage(generation, pb.Kind_KIND_SERVICE, parent.GetName())
-		if err != nil {
-			if len(cursor) != 0 && status.Code(err) == codes.NotFound {
-				return nil, status.Error(codes.Aborted, "parent no longer exists")
-			}
-			return nil, err
-		}
-		if !bytes.Equal(page.GetAccepted().GetIncarnation(), parent.GetIncarnation()) {
-			return nil, status.Error(codes.Aborted, "stale service filter")
-		}
-	}
-	return m.inventory(ctx, generation, kind, parent, cursor, records)
-}
-
 func validSessionLayers(table *layout.L3bSessionTableObject, front *layout.Fwmap, workers uint64, slots uint32) bool {
 	if table.WorkerCursors.IsNil() || workers == 0 || workers != uint64(table.WorkerCount) ||
 		front == nil || front.IndexSize != slots {
@@ -334,6 +301,7 @@ func (m *ModulePublisher) deleteAccepted(ctx context.Context, kind pb.Kind, name
 		err = cpconfig.DeleteModule(m.owner.Instance, "l3b", name, options...)
 		if err == nil {
 			m.retireModule(generation.LookupModule("l3b", name))
+			m.replaceLinks(name, nil)
 		}
 	} else {
 		key := acceptedKey(kind, name)
@@ -424,10 +392,7 @@ func (m *ModulePublisher) ListServices(ctx context.Context, request *pb.ListServ
 	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
-	if request.GetModule() != nil || len(request.GetInclude()) != 0 {
-		return nil, status.Error(codes.Unimplemented, "scoped module or projected inventory unavailable")
-	}
-	page, err := m.listAccepted(ctx, pb.Kind_KIND_SERVICE, nil, request.GetCursor(), request.GetLimit())
+	page, _, err := m.listAccepted(ctx, pb.Kind_KIND_SERVICE, &pb.ListScope{Module: request.GetModule()}, request)
 	if err != nil {
 		return nil, err
 	}
@@ -439,10 +404,7 @@ func (m *ModulePublisher) ListVirtualServices(ctx context.Context, request *pb.L
 	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
-	if request.GetModule() != nil || len(request.GetInclude()) != 0 {
-		return nil, status.Error(codes.Unimplemented, "scoped module or projected inventory unavailable")
-	}
-	page, err := m.listAccepted(ctx, pb.Kind_KIND_VIRTUAL_SERVICE, request.GetParent(), request.GetCursor(), request.GetLimit())
+	page, _, err := m.listAccepted(ctx, pb.Kind_KIND_VIRTUAL_SERVICE, &pb.ListScope{Module: request.GetModule(), Service: request.GetParent()}, request)
 	if err != nil {
 		return nil, err
 	}
@@ -801,6 +763,9 @@ func (m *ModulePublisher) publishRecord(ctx context.Context, generation *zone.Ge
 	m.retireObject(generation.LookupObject(acceptedType, key))
 	if view != nil {
 		m.views[name] = view
+		if observation == nil && sample == nil && len(grant) == 0 {
+			m.touchVirtual(view.parent, name)
+		}
 	}
 	if selector != nil {
 		m.selectors[name] = selector

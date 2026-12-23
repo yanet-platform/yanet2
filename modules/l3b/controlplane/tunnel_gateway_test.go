@@ -5,6 +5,7 @@ package l3b_test
 import (
 	"net"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"testing"
 
@@ -71,6 +72,7 @@ func Test_L3B_TunnelGatewayPin(t *testing.T) {
 		service.Reals.Members = append(service.Reals.Members, &pb.Real{Key: &pb.RealKey{DestinationAddress: address}})
 		assignment.Checks = append(assignment.Checks, l3b.HealthCheck{Address: address.String(), ID: "probe", Retries: new(uint8(0)), MaxAgeMs: 20000})
 	}
+	assignment.Checks[0].Retries = new(uint8(1))
 	config := l3b.DefaultConfig()
 	config.MemoryPath = xcfg.MustNonEmptyString(files[0])
 	config.InstanceID = xcfg.NewRequired(uint32(0))
@@ -105,6 +107,9 @@ func Test_L3B_TunnelGatewayPin(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, state.Page.Reals, 2)
 	first, second := state.Page.Reals[0].Real, state.Page.Reals[1].Real
+	if !proto.Equal(first.Key, service.Reals.Members[0].Key) {
+		first, second = second, first
+	}
 	token := created.Accepted.Token
 	enable := func(real *pb.RealRef) {
 		t.Helper()
@@ -136,6 +141,24 @@ func Test_L3B_TunnelGatewayPin(t *testing.T) {
 		Config: &pb.ModuleConfig{Name: "test", Bindings: &pb.BindingList{Members: []*pb.ObjectRef{ref}}}, Permit: permit(pb.Kind_KIND_MODULE_CONFIG, "test"),
 	})
 	require.NoError(t, err)
+	modules, err := client.ListModuleConfigs(ctx, &pb.ListModuleConfigsRequest{Include: []pb.Include{pb.Include_INCLUDE_CONFIGURATION}})
+	require.NoError(t, err)
+	require.Len(t, modules.Page.Members, 1)
+	module := modules.Page.Members[0]
+	require.Equal(t, "test", module.Name)
+	require.Len(t, module.Configuration.GetModule().Services, 1)
+	require.True(t, proto.Equal(service.Parent, module.Configuration.GetModule().Services[0]))
+	announcements, err := client.ListServices(ctx, &pb.ListServicesRequest{Include: []pb.Include{pb.Include_INCLUDE_ANNOUNCEMENT}})
+	require.NoError(t, err)
+	require.Len(t, announcements.Page.Members, 1)
+	observation := announcements.Page.Members[0].Observations
+	require.Nil(t, observation.ActiveReals)
+	require.Len(t, observation.VipStatus, 1)
+	vip := observation.VipStatus[0]
+	require.Equal(t, service.Key.Vip, vip.Vip)
+	require.Nil(t, vip.Ready)
+	require.Nil(t, vip.Announced)
+	require.NotEmpty(t, vip.AnnouncementUnavailableReason)
 	nativePipeline(t, dataplane)
 	send := func(port uint16, real *pb.RealRef) []byte {
 		t.Helper()
@@ -159,6 +182,19 @@ func Test_L3B_TunnelGatewayPin(t *testing.T) {
 	})
 	require.NoError(t, err)
 	token = weighted.Accepted.Token
+	inventory, err := client.ListReals(ctx, &pb.ListRealsRequest{Scope: &pb.ListScope{Vs: ref}, Include: []pb.Include{pb.Include_INCLUDE_RUNTIME}})
+	require.NoError(t, err)
+	require.Len(t, inventory.Rows, 2)
+	for _, row := range inventory.Rows {
+		require.True(t, row.Runtime.GetAdminEnabled())
+		require.True(t, row.Runtime.GetHealthEligible())
+		require.True(t, row.Runtime.GetEffectiveEnabled())
+		require.NotNil(t, row.Runtime.SchedulerEligible)
+		require.Equal(t, proto.Equal(second, row.Real), *row.Runtime.SchedulerEligible)
+		if proto.Equal(first, row.Real) {
+			require.Equal(t, new(uint32(0)), row.Runtime.SelectorWeight)
+		}
+	}
 	require.Equal(t, original, send(12345, first))
 	send(12346, second)
 	for _, fault := range []string{"stale token", "unknown mode", "unknown GRE extension", "invalid source"} {
@@ -198,6 +234,96 @@ func Test_L3B_TunnelGatewayPin(t *testing.T) {
 			t.Fatal("original pin missing")
 		})
 	}
+	readiness := func(ready *bool, count *uint32) *pb.Observations {
+		t.Helper()
+		groups, err := client.ListServices(ctx, &pb.ListServicesRequest{Include: []pb.Include{pb.Include_INCLUDE_READINESS}})
+		require.NoError(t, err)
+		require.Len(t, groups.Page.Members, 1)
+		evidence := groups.Page.Members[0].Observations
+		require.Len(t, evidence.VipStatus, 1)
+		require.Equal(t, ready, evidence.VipStatus[0].Ready)
+		require.Equal(t, count, evidence.ReadyVips)
+		return evidence
+	}
+	healthy := readiness(new(true), new(uint32(1)))
+	require.Equal(t, new(uint32(2)), healthy.HealthyReals)
+	require.Equal(t, new(uint32(1)), healthy.ActiveReals)
+
+	header := proto.CloneOf(view.Context)
+	header.Seq++
+	now, err = objectshm.MonotonicMillis()
+	require.NoError(t, err)
+	failed := proto.CloneOf(view).Checks
+	for idx, check := range failed {
+		check.ProbeId = []byte{byte(idx + 3)}
+		check.Success = new(false)
+		check.ProbeStartedMs, check.ProbeCompletedMs = now, now
+	}
+	_, err = client.SubmitHealthDelta(ctx, &pb.SubmitHealthDeltaRequest{Context: header, Checks: failed})
+	require.NoError(t, err)
+	partial := readiness(nil, nil)
+	require.Nil(t, partial.HealthyReals)
+	require.Nil(t, partial.ActiveReals)
+	inventory, err = client.ListReals(ctx, &pb.ListRealsRequest{Scope: &pb.ListScope{Vs: ref}, Include: []pb.Include{pb.Include_INCLUDE_RUNTIME}})
+	require.NoError(t, err)
+	require.Len(t, inventory.Rows, 2)
+	for _, row := range inventory.Rows {
+		if proto.Equal(first, row.Real) {
+			require.Equal(t, new(true), row.Runtime.HealthEligible)
+			continue
+		}
+		require.True(t, proto.Equal(second, row.Real))
+		require.Nil(t, row.Runtime.HealthEligible)
+		require.Nil(t, row.Runtime.EffectiveEnabled)
+		require.Nil(t, row.Runtime.DeadlineMs)
+		require.True(t, slices.ContainsFunc(row.Observations.Unavailable, func(gap *pb.ObservationGap) bool {
+			return gap.Field == "runtime.health_eligible"
+		}))
+	}
+
+	header.Seq += 2
+	_, err = client.HeartbeatHealth(ctx, &pb.HeartbeatHealthRequest{Context: header})
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	unknown := readiness(nil, nil)
+	require.Contains(t, unknown.VipStatus[0].ReadinessReasons, service.Name+": no active reals (evidence unavailable)")
+	for _, include := range [][]pb.Include{
+		{pb.Include_INCLUDE_READINESS},
+		{pb.Include_INCLUDE_READINESS, pb.Include_INCLUDE_RUNTIME},
+	} {
+		readyRows, err := client.ListReals(ctx, &pb.ListRealsRequest{Scope: &pb.ListScope{Vs: ref}, Include: include})
+		require.NoError(t, err)
+		require.Len(t, readyRows.Rows, 2)
+		for _, row := range readyRows.Rows {
+			require.Nil(t, row.Configuration)
+			require.NotNil(t, row.Runtime)
+			require.Equal(t, pb.PolicyState_POLICY_STATE_UNKNOWN, row.Observations.Policy)
+			require.True(t, slices.ContainsFunc(row.Observations.Unavailable, func(gap *pb.ObservationGap) bool {
+				return gap.Field == "runtime.health_eligible" && gap.Projection == include[len(include)-1]
+			}))
+		}
+	}
+	stale, err := client.ListReals(ctx, &pb.ListRealsRequest{Scope: &pb.ListScope{Vs: ref}, Include: []pb.Include{pb.Include_INCLUDE_RUNTIME}})
+	require.NoError(t, err)
+	require.Len(t, stale.Rows, 2)
+	for _, row := range stale.Rows {
+		require.Nil(t, row.Runtime.HealthEligible)
+		require.Nil(t, row.Runtime.EffectiveEnabled)
+		require.Nil(t, row.Runtime.DeadlineMs)
+		if proto.Equal(second, row.Real) {
+			require.Nil(t, row.Runtime.SelectorWeight)
+		}
+	}
+	sibling := proto.CloneOf(service)
+	sibling.Name = "sibling"
+	sibling.Key.Port = new(uint32(81))
+	sibling.Scheduler = pb.Scheduler_SCHEDULER_WLC.Enum()
+	_, err = client.CreateVirtualService(ctx, &pb.CreateVirtualServiceRequest{Vs: sibling, Permit: permit(pb.Kind_KIND_VIRTUAL_SERVICE, sibling.Name), InitialSessionSlots: new(uint32(64))})
+	require.NoError(t, err)
+	readiness(new(false), new(uint32(0)))
+	services, err := client.ListVirtualServices(ctx, &pb.ListVirtualServicesRequest{Parent: service.Parent, Include: []pb.Include{pb.Include_INCLUDE_READINESS}})
+	require.NoError(t, err)
+	require.Len(t, services.Page.Members, 2)
+	require.Equal(t, new(uint32(0)), services.Page.Members[1].Observations.ActiveReals)
 }
 
 func Test_L3B_TunnelUnsupportedDocuments(t *testing.T) {

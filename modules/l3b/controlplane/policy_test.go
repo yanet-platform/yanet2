@@ -129,6 +129,22 @@ func Test_L3BModule_Policy(t *testing.T) {
 	}
 	created, err := client.CreateVirtualService(ctx, &pb.CreateVirtualServiceRequest{Vs: service, InitialSessionSlots: new(uint32(64)), Permit: permit(pb.Kind_KIND_VIRTUAL_SERVICE, service.Name)})
 	require.NoError(t, err)
+	inventory, err := client.ListVirtualServices(ctx, &pb.ListVirtualServicesRequest{Include: []pb.Include{pb.Include_INCLUDE_CONFIGURATION}})
+	require.Equal(t, codes.ResourceExhausted, status.Code(err))
+	require.Nil(t, inventory)
+	requestReals := &pb.ListRealsRequest{Scope: &pb.ListScope{Service: service.Parent}, Limit: 1234, Include: []pb.Include{pb.Include_INCLUDE_CONFIGURATION, pb.Include_INCLUDE_RUNTIME}}
+	count := 0
+	for count < len(service.Reals.Members) {
+		realPage, err := client.ListReals(ctx, requestReals)
+		require.NoError(t, err)
+		require.Len(t, realPage.Rows, 2)
+		require.LessOrEqual(t, proto.Size(realPage), 4096)
+		count += len(realPage.Rows)
+		require.Equal(t, count == len(service.Reals.Members), realPage.End.Complete)
+		requestReals.Cursor = realPage.End.NextCursor
+	}
+	_, err = client.ListReals(ctx, &pb.ListRealsRequest{Limit: 1235})
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
 	read := func(client pb.L3BServiceClient) []byte {
 		t.Helper()
 		var body, cursor []byte
