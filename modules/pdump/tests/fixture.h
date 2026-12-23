@@ -180,16 +180,16 @@ pdump_test_fixture_dp_config(const struct pdump_test_fixture *fx);
 // Publish a generation without the fixture's config, as removing the
 // capture does.
 //
-// Release the native filter while keeping the configuration and context
-// storage. Refresh the context before running it again.
+// Release the config's native code while keeping the configuration and
+// context storage. Refresh the context before running it again.
 void
 pdump_test_fixture_retire(struct pdump_test_fixture *fx);
 
 // Release everything pdump_test_fixture_build allocated. NULL-field-safe:
 // a fixture that failed partway through build may be destroyed too.
 //
-// A config its generation carries until here is retired first, and the
-// native code of the dataplane instance is released right after: the code
-// is held per process, and a test must leave none to the tests after it.
+// A config its generation carries until here is retired first, which frees
+// the native code of its filter: a test must leave none to the tests after
+// it.
 void
 pdump_test_fixture_destroy(struct pdump_test_fixture *fx);

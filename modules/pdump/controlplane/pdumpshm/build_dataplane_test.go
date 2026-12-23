@@ -4,6 +4,7 @@ package pdumpshm_test
 
 import (
 	"encoding/binary"
+	"runtime"
 	"testing"
 	"time"
 
@@ -104,6 +105,45 @@ func Test_NewConfig_CapturesThroughDataplane(t *testing.T) {
 			}, records)
 		})
 	}
+}
+
+// Test_NewConfig_NativeCodeFollowsGenerations verifies that the dataplane's
+// own acquire and release of a published capture drive the native code of
+// its filter: a published capture holds one code, a capture replacing
+// another leaves one code behind, not two, and an unlinked capture's code
+// is gone.
+func Test_NewConfig_NativeCodeFollowsGenerations(t *testing.T) {
+	if runtime.GOARCH != "amd64" {
+		t.Skip("the dataplane compiles a filter to native code on x86-64 only")
+	}
+	capture := pdumptest.NewCapture(t, nativetest.Config{})
+	capture.NewRing("capture-ring", 4096, ringshm.DefaultPublishBatch)
+	publish := func(program []uint64) {
+		capture.Publish(pdumpshm.Config{Program: program, Mode: pdumpshm.DefaultMode, Snaplen: 64, Ring: "capture-ring"})
+	}
+
+	require.Equal(t, 0, generatedCode(t, capture), "before any capture")
+
+	publish(pdumptest.AcceptAll)
+
+	require.Equal(t, 1, generatedCode(t, capture), "a published capture")
+
+	publish(rejectAll)
+
+	require.Equal(t, 1, generatedCode(t, capture), "a capture replacing another")
+
+	capture.Unlink()
+
+	require.Equal(t, 0, generatedCode(t, capture), "an unlinked capture")
+}
+
+// generatedCode returns how much code the capture's dataplane generated at
+// run time.
+func generatedCode(t *testing.T, capture *pdumptest.Capture) int {
+	t.Helper()
+	count, err := capture.GeneratedCode()
+	require.NoError(t, err)
+	return count
 }
 
 // Test_NewConfig_RateSkipsPastTheBurst verifies that a capture rate records

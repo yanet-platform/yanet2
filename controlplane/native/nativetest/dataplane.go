@@ -671,6 +671,26 @@ func (m *Dataplane) SliceViews() ([]AddressRange, error) {
 	return views, nil
 }
 
+// GeneratedCode returns how many mappings the helper holds anonymous and
+// executable: the code its dataplane generated at run time, one mapping per
+// compiled program.
+func (m *Dataplane) GeneratedCode() (int, error) {
+	maps, err := os.ReadFile(fmt.Sprintf("/proc/%d/maps", m.command.Process.Pid))
+	if err != nil {
+		return 0, fmt.Errorf("read the helper's mappings: %w", err)
+	}
+	count := 0
+	for line := range strings.SplitSeq(string(maps), "\n") {
+		// A line names a range, permissions, offset, device and inode,
+		// then the file mapped: an anonymous mapping names none.
+		fields := strings.Fields(line)
+		if len(fields) == 5 && len(fields[1]) == 4 && fields[1][2] == 'x' {
+			count++
+		}
+	}
+	return count, nil
+}
+
 // allocationMemory is the mapping of the control-plane zone's allocator.
 func (m *Dataplane) allocationMemory() []byte {
 	if m.allocatorMemory != nil {
