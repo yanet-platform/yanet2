@@ -827,6 +827,10 @@ func TestUpdateConfig_RuleKind(t *testing.T) {
 		message string
 	}{
 		{
+			name: "empty device name is rejected",
+			rule: &aclpb.Rule{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: pass, Devices: []*filterpb.Device{{}}},
+			code: codes.InvalidArgument, message: "devices[0]: name must not be empty",
+		}, {
 			name: "unspecified kind is rejected",
 			rule: &aclpb.Rule{Actions: pass},
 			code: codes.InvalidArgument, message: "rule kind is required",

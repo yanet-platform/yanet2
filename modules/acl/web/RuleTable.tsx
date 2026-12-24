@@ -224,7 +224,7 @@ const RuleTable: React.FC<RuleTableProps> = ({
                     : <ChipList
                         items={expanded.deviceNames}
                         renderChip={(d, idx) => (
-                            <span key={idx} className="acl-chip acl-chip--device" title={d || 'Unmatched devices'}>{d || '""'}</span>
+                            <span key={idx} className="acl-chip acl-chip--device" title={d || 'Invalid empty device name'}>{d || '""'}</span>
                         )}
                         label="devices"
                         inline={1}

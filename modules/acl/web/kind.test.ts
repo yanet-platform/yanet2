@@ -19,7 +19,7 @@ describe('explicit ACL conditions', () => {
         expect(expandRule({ ...rule, devices: [{ name: '*' }] }).isDead).toBe(false);
     });
 
-    it('preserves the fallback selector through editing', () => {
+    it('keeps invalid empty names visible for correction', () => {
         const rule = { kind: RuleKind.RULE_KIND_L2, devices: [{ name: '' }] };
         expect(expandRule(rule).isDead).toBe(false);
         expect(draftToRule(ruleToDraft(rule)).devices).toEqual(rule.devices);

@@ -265,6 +265,11 @@ fn deserialize_rules<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<R
         )));
     }
     for (idx, rule) in rules.iter().enumerate() {
+        if let Some(pos) = rule.devices.iter().position(|device| device.name.is_empty()) {
+            return Err(de::Error::custom(format!(
+                "rules[{idx}].devices[{pos}] requires a nonempty name, use * for all devices"
+            )));
+        }
         let ip = !rule.proto_ranges.is_empty() || rule.fragment.is_some();
         let transport =
             !rule.transports.is_empty() || !rule.src_port_ranges.is_empty() || !rule.dst_port_ranges.is_empty();
@@ -858,6 +863,13 @@ rules:
         assert!(line(3).contains("layer2 via none"));
         assert!(line(5).contains("layer2 via *"));
         assert!(line(4).contains("layer2 via kni0.802"));
+    }
+
+    /// Verifies that a wildcard cannot hide an empty device name.
+    #[test]
+    fn test_empty_device_name() {
+        let yaml = r#"rules: [{kind: RULE_KIND_L2, devices: [{name: "*"}, {name: ""}]}]"#;
+        assert!(serde_yaml::from_str::<ACLConfig>(yaml).is_err());
     }
 
     #[test]

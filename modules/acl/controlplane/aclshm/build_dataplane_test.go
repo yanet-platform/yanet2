@@ -470,24 +470,16 @@ func Test_NewConfig_InvalidDeviceGlob(t *testing.T) {
 	require.ErrorIs(t, err, aclshm.ErrInvalidRule)
 }
 
-// Test_NewConfig_DeviceFallback verifies that a device selected only by an
-// IPv4 rule cannot match the explicit fallback in the L2 projection.
-func Test_NewConfig_DeviceFallback(t *testing.T) {
+// Test_NewConfig_EmptyDeviceName verifies that neither exact names nor
+// globs allow a rule to select the internal fallback ID.
+func Test_NewConfig_EmptyDeviceName(t *testing.T) {
 	dataplane := newACLDataplane(t)
-	rules := mixedRules()[:2]
-	rules[0].Devices = filter.Devices{{Name: ""}}
-	rules[1].Devices = filter.Devices{{Name: "port[0]"}}
-	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "")
-	require.NoError(t, err)
-	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
-	dataplane.publishTopology(t)
-	frame := tcpFrame(t, ipv4("10.1.1.1", "192.0.2.10", layers.IPProtocolTCP), 40000, 80, false)
-	_, err = dataplane.Round(0, 0, frame)
-	require.NoError(t, err)
-	require.Equal(t, uint64(1), dataplane.ruleCount(t, "web"))
-	_, err = dataplane.Round(0, 1, frame)
-	require.NoError(t, err)
-	require.Equal(t, uint64(1), dataplane.ruleCount(t, "l2"))
+	for _, name := range []string{"port0", "*"} {
+		rules := mixedRules()[:1]
+		rules[0].Devices = filter.Devices{{Name: name}, {Name: ""}}
+		_, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "")
+		require.ErrorIs(t, err, aclshm.ErrInvalidRule)
+	}
 }
 
 // Test_NewConfig_EmptyDevices verifies that no layer can match an omitted

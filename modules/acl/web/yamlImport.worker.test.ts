@@ -21,17 +21,20 @@ const parse = async (text: string): Promise<{ type: string; message?: string; ru
 };
 
 describe('ACL file import', () => {
-    it('distinguishes an empty selector list from the fallback and wildcard', async () => {
+    it('distinguishes an empty selector list from the wildcard', async () => {
         const result = await parse(`rules:
   - kind: RULE_KIND_L2
     devices: []
   - kind: RULE_KIND_L2
-    devices: [{name: ""}]
-  - kind: RULE_KIND_L2
     devices: [{name: "*"}]`);
-        expect(result.rules?.map(rule => rule.devices)).toEqual([[], [{ name: '' }], [{ name: '*' }]]);
+        expect(result.rules?.map(rule => rule.devices)).toEqual([[], [{ name: '*' }]]);
     });
 
+    it.each(['{name: ""}', '{}', 'null'])('rejects invalid device selectors such as %s', async entry => {
+        const result = await parse(`rules: [{kind: RULE_KIND_L2, devices: [{name: "*"}, ${entry}]}]`);
+        expect(result.type).toBe('error');
+        expect(result.message).toContain('devices[1]');
+    });
 
     it.each(['{}', 'kind: RULE_KIND_UNSPECIFIED', 'kind: RULE_KIND_L5', 'kind: 99', 'kind: constructor', 'fragment: {kind: FRAGMENT_KIND_FRGA}',
         'fragment: {kind: 3}', 'fragment: Frag'])('rejects the entire file for %s', async field => {

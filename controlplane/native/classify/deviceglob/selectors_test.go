@@ -37,7 +37,7 @@ func Test_CompileDeviceSelectors_Length(t *testing.T) {
 // Test_CompileDeviceSelectors_Invalid verifies that malformed patterns
 // and exponential state growth fail during compilation.
 func Test_CompileDeviceSelectors_Invalid(t *testing.T) {
-	for _, pattern := range []string{"[", "[]", "[^]", "[b-a]", "\\", "[a\\", "a\x00", "*a" + strings.Repeat("?", 15)} {
+	for _, pattern := range []string{"", "[", "[]", "[^]", "[b-a]", "\\", "[a\\", "a\x00", "*a" + strings.Repeat("?", 15)} {
 		_, err := deviceglob.CompileDeviceSelectors([]string{pattern})
 		require.ErrorIs(t, err, deviceglob.ErrInvalidSelector, pattern)
 	}

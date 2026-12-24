@@ -60,9 +60,8 @@ sources and destinations. Use `0.0.0.0/0` or `::/0` for an unrestricted side.
 Each `devices[].name` matches a whole logical device name, case sensitively.
 A rule matches if any selector matches. For example, `kni0.802` satisfies
 both selectors below. If separate rules match the same device, the usual
-ACL rule order applies. A single empty name (`devices: [{name: ""}]`)
-selects the fallback class for devices that match no other selector in the
-configuration. This differs from an empty list.
+ACL rule order applies. An empty selector name is invalid, even alongside
+other selectors. Use `*` to match all devices.
 
 ```yaml
 devices:

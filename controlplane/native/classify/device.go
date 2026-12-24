@@ -4,7 +4,6 @@ package classify
 
 import (
 	"fmt"
-	"slices"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
@@ -42,21 +41,13 @@ func foldDevice(hash, id uint32) uint32 {
 	return hash*31 + id
 }
 
-// CompileDevice builds the device classes and stage for one projection.
-//
-// Out-of-range IDs fall back to zero. When a rule singles out that
-// fallback, every ID from the other projections must stay in range.
+// CompileDevice compiles the device attribute of a ruleset to its classes
+// and its stage: the domain spans the identifiers up to the largest a
+// present rule names, one its value line cannot hold refused.
 func CompileDevice(rules []DeviceRule) (*Device, error) {
 	var maxID uint32
-	explicitFallback := false
-	for _, rule := range rules {
-		if !rule.Absent && slices.Contains(rule.IDs, uint32(0)) {
-			explicitFallback = true
-			break
-		}
-	}
 	for idx, rule := range rules {
-		if rule.Absent && !explicitFallback {
+		if rule.Absent {
 			continue
 		}
 		for _, id := range rule.IDs {

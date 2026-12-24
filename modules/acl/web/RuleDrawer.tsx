@@ -90,7 +90,8 @@ const RuleDrawer = React.forwardRef<RuleDrawerHandle, RuleDrawerProps>(({
         next[index] = transport;
         updateField('transports', next);
     };
-    const canApply = !!draft.kind && validSrc && validDst && validProto && validTransport;
+    const validDevices = !draft.deviceNames.includes('');
+    const canApply = !!draft.kind && validDevices && validSrc && validDst && validProto && validTransport;
     const { handleApply } = useDrawerFlush({
         draft,
         setDraft,
@@ -437,8 +438,9 @@ const RuleDrawer = React.forwardRef<RuleDrawerHandle, RuleDrawerProps>(({
                             placeholder="eth0, kni0.*, or * for all devices"
                             kind="device"
                             wildcardLabel="No devices"
-                            validator={s => !s.includes('\0') && new TextEncoder().encode(s).length < 80}
+                            validator={s => !!s && !s.includes('\0') && new TextEncoder().encode(s).length < 80}
                         />
+                        {!validDevices && <span role="alert">Remove empty device names. Use * for all devices.</span>}
                     </div>
                 </div>
             </section>

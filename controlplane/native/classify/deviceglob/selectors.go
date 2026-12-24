@@ -62,7 +62,7 @@ func (m Pattern) Matches(name []byte) bool {
 }
 
 func devicePattern(pattern string) (Pattern, error) {
-	if len(pattern) >= deviceWidth || strings.IndexByte(pattern, 0) >= 0 {
+	if pattern == "" || len(pattern) >= deviceWidth || strings.IndexByte(pattern, 0) >= 0 {
 		return nil, fmt.Errorf("invalid device selector %q: %w", pattern, ErrInvalidSelector)
 	}
 	var atoms []DeviceAtom

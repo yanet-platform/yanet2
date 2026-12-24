@@ -31,20 +31,21 @@ func LinkDeviceSelectors(module *layout.CpModule, rules []filter.Devices) ([][]u
 	glob := false
 	for _, devices := range rules {
 		for _, device := range devices {
-			if _, exists := indexes[device.Name]; exists || device.Name == "" {
+			if device.Name == "" {
+				return nil, fmt.Errorf("empty device name: %w", deviceglob.ErrInvalidSelector)
+			}
+			if _, exists := indexes[device.Name]; exists {
 				continue
 			}
 			if err := CheckDeviceName(device.Name); err != nil {
 				return nil, err
 			}
-			indexes[device.Name] = len(names) + 1
+			indexes[device.Name] = len(names)
 			names = append(names, device.Name)
 			glob = glob || strings.ContainsAny(device.Name, "*?[\\")
 		}
 	}
-	// An explicit empty name refers to the fallback ID in both modes.
-	ids := make([][]uint32, len(names)+1)
-	ids[0] = []uint32{0}
+	ids := make([][]uint32, len(names))
 	var domain int
 	if !glob {
 		for idx, name := range names {
@@ -52,7 +53,7 @@ func LinkDeviceSelectors(module *layout.CpModule, rules []filter.Devices) ([][]u
 			if err != nil {
 				return nil, err
 			}
-			ids[idx+1] = []uint32{uint32(index)}
+			ids[idx] = []uint32{uint32(index)}
 		}
 		domain = int(module.DeviceCount)
 	} else {
@@ -62,9 +63,9 @@ func LinkDeviceSelectors(module *layout.CpModule, rules []filter.Devices) ([][]u
 		}
 		domain = len(selectors.Classes)
 		for idx, name := range names {
-			ids[idx+1] = selectors.IDs(idx)
+			ids[idx] = selectors.IDs(idx)
 			// Empty ID lists are wildcards in the device classifier.
-			if len(ids[idx+1]) == 0 {
+			if len(ids[idx]) == 0 {
 				return nil, fmt.Errorf("device selector %q matches no name: %w", name, deviceglob.ErrInvalidSelector)
 			}
 		}

@@ -78,7 +78,7 @@ message Rule {
   repeated Action actions = 1;
   string counter = 2;
 
-  // Logical device selectors. An empty list matches nothing at every
+  // Nonempty logical device selectors. An empty list matches nothing at every
   // layer. Use a single "*" selector to match all devices.
   repeated common.filterpb.v1.Device devices = 3;
   reserved 4;

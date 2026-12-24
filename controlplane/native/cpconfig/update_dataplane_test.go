@@ -1300,10 +1300,10 @@ func Test_LinkDeviceSelectors_Targets(t *testing.T) {
 	id, err := cpconfig.LinkDevice(module, "port0")
 	require.NoError(t, err)
 	ids, err := cpconfig.LinkDeviceSelectors(module, []filter.Devices{
-		{{Name: "port*"}}, {{Name: "*0"}}, {{Name: "port0"}}, {{Name: "port*"}, {Name: "*0"}}, {{Name: ""}}, nil,
+		{{Name: "port*"}}, {{Name: "*0"}}, {{Name: "port0"}}, {{Name: "port*"}, {Name: "*0"}}, nil,
 	})
 	require.NoError(t, err)
-	require.Equal(t, [][]uint32{{1, 3, 4}, {2, 3, 4}, {4}, {1, 2, 3, 4}, {0}, nil}, ids)
+	require.Equal(t, [][]uint32{{1, 3, 4}, {2, 3, 4}, {4}, {1, 2, 3, 4}, nil}, ids)
 	_, err = cpconfig.LinkDevice(module, "another")
 	require.Error(t, err)
 	require.NoError(t, updateModules(t, memory, module))

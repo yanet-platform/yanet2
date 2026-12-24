@@ -293,12 +293,12 @@ const ChipInput = React.forwardRef<ChipInputHandle, ChipInputProps>(({
                     <span className="acl-chip acl-chip--any">{wildcardLabel}</span>
                 )}
                 {filteredIndices.map(idx => kind === 'device' && value[idx] === '' ? (
-                    <span key={idx} className="yn-chip" title="Unmatched devices">
+                    <span key={idx} className="yn-chip yn-chip--invalid" title="Invalid empty device name">
                         <span className="yn-chip__label">""</span>
                         <button
                             type="button"
                             className="yn-chip__x"
-                            aria-label="Remove fallback selector"
+                            aria-label="Remove empty device name"
                             onClick={e => { e.stopPropagation(); removeChip(idx); }}
                         >
                             ×
