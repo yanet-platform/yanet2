@@ -252,7 +252,7 @@ func checkInventoryTransition(t *testing.T, fixture inventoryGateway, via pb.L3B
 			return
 		}
 		if !acknowledged.Load() {
-			members := request.GetConfig().GetServices().Items()
+			members := request.GetConfig().GetServices().GetMembers()
 			if len(members) != 1 || members[0].GetService().GetName() != "parent" || len(request.Config.ExcludedVips) == 0 || !removal.CompareAndSwap(nil, proto.CloneOf(request)) {
 				t.Errorf("unexpected module write before withdrawal confirmation: %v", request)
 			}
@@ -419,8 +419,8 @@ func checkInventoryTransition(t *testing.T, fixture inventoryGateway, via pb.L3B
 			drain(config.Interval, 0)
 			// A2 is still owned but retiring. The following X1 is not owned.
 			body, err := pb.EncodeModuleConfigExport(&pb.ModuleConfig{
-				Name: "test", Metadata: new("shared"),
-				Services: pb.NewServiceList(nil), Confirmed: &pb.BindingList{Members: []*pb.ObjectRef{
+				Name: "test", Metadata: "shared",
+				Services: &pb.ServiceList{}, Confirmed: &pb.BindingList{Members: []*pb.ObjectRef{
 					fixture.refs["A2"], {Name: "X1", Incarnation: fixture.refs["A2"].Incarnation},
 					fixture.refs["A1"], fixture.refs["B1"],
 				}},

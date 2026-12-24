@@ -29,7 +29,7 @@ func Test_Gateway_L3BWorkerOrder(t *testing.T) {
 	service, _, states, err := pb.DecodeVirtualServiceExport(page.Chunk)
 	require.NoError(t, err)
 	require.Len(t, states, 2)
-	require.Equal(t, []byte{192, 0, 2, 2}, service.Reals.Items()[0].Key.DestinationAddress)
+	require.Equal(t, []byte{192, 0, 2, 2}, service.Reals.GetMembers()[0].Key.DestinationAddress)
 	ref := &pb.ObjectRef{Name: service.Name, Incarnation: page.Accepted.Incarnation}
 	service.Scheduler = pb.Scheduler_SCHEDULER_WRR.Enum()
 	update, err := client.UpdateVirtualService(ctx, &pb.UpdateVirtualServiceRequest{Vs: service, ExpectedToken: page.Accepted.Token})
@@ -59,7 +59,7 @@ func Test_Gateway_L3BWorkerOrder(t *testing.T) {
 	require.NoError(t, err)
 	module := fixture.check()
 	_, err = client.UpdateModuleConfig(ctx, &pb.UpdateModuleConfigRequest{
-		Config: &pb.ModuleConfig{Name: "test", Metadata: new("shared"), Services: fixtureLinks(t, fixture.client)}, ExpectedToken: module.Token,
+		Config: &pb.ModuleConfig{Name: "test", Metadata: "shared", Services: fixtureLinks(t, fixture.client)}, ExpectedToken: module.Token,
 	})
 	require.NoError(t, err)
 	healthPipeline(t, fixture.dataplane)
@@ -90,7 +90,7 @@ func Test_Gateway_L3BWorkerOrder(t *testing.T) {
 			require.Equal(t, byte(1+idx), pins[port])
 		}
 	}
-	service.Reals.Items()[0], service.Reals.Items()[1] = service.Reals.Items()[1], service.Reals.Items()[0]
+	service.Reals.GetMembers()[0], service.Reals.GetMembers()[1] = service.Reals.GetMembers()[1], service.Reals.GetMembers()[0]
 	change := &pb.UpdateVirtualServiceRequest{Vs: service, ExpectedToken: before.Accepted.Token}
 	replaced, err := client.UpdateVirtualService(ctx, change)
 	require.NoError(t, err)
@@ -124,12 +124,12 @@ func Test_Gateway_L3BWorkerOrder(t *testing.T) {
 		Name: ref.Name, ExpectedToken: replayed.Accepted.Token, NewSlots: new(uint32(128)),
 	})
 	require.NoError(t, err)
-	members := service.Reals.Items()
-	service.Reals = pb.NewRealList(members[:1])
+	members := service.Reals.GetMembers()
+	service.Reals = &pb.RealList{Members: members[:1]}
 	change.ExpectedToken = grown.Accepted.Token
 	removed, err := client.UpdateVirtualService(ctx, change)
 	require.NoError(t, err)
-	service.Reals = pb.NewRealList(members)
+	service.Reals = &pb.RealList{Members: members}
 	members[1].InitialWeight = nil
 	change.ExpectedToken = removed.Accepted.Token
 	added, err := client.UpdateVirtualService(ctx, change)

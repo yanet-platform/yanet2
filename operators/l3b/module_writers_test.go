@@ -49,7 +49,7 @@ func (m *moduleWriterProbe) UpdateVirtualService(ctx context.Context, request *p
 }
 
 func (m *moduleWriterProbe) UpdateModuleConfig(ctx context.Context, request *pb.UpdateModuleConfigRequest, options ...grpc.CallOption) (*pb.UpdateModuleConfigResponse, error) {
-	if request.Config.Name != "test" || len(request.Config.Services.Items()) == 0 {
+	if request.Config.Name != "test" || len(request.Config.Services.GetMembers()) == 0 {
 		return m.L3BServiceClient.UpdateModuleConfig(ctx, request, options...)
 	}
 	attempt := m.bindings.Add(1)
@@ -284,7 +284,7 @@ func checkModuleWriters(t *testing.T, shared bool) {
 			descriptor, _, _, err := pb.DecodeVirtualServiceExport(current.Chunk)
 			require.NoError(t, err)
 			require.Equal(t, "desired", descriptor.GetMetadata())
-			descriptor.Metadata = new("concurrent")
+			descriptor.Metadata = "concurrent"
 			updated, err := client.UpdateVirtualService(ctx, &pb.UpdateVirtualServiceRequest{Vs: descriptor, ExpectedToken: current.Accepted.Token})
 			require.NoError(t, err)
 			competing = updated.Accepted

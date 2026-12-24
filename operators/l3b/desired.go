@@ -37,9 +37,9 @@ func (m fields) take(name string) *yaml.Node {
 	return node
 }
 
-func scalar[T any](m fields, name, tag string, dest **T) error {
+func scalar[T any](m fields, name, tag string, dest *T) error {
 	node := m.take(name)
-	if node == nil {
+	if node == nil || (name == "metadata" && node.Tag == "!!null") {
 		return nil
 	}
 	if node.Kind != yaml.ScalarNode || node.Tag != tag || node.Decode(dest) != nil {
@@ -157,7 +157,7 @@ func (m fields) Service(name string) (*desiredService, error) {
 		members = append(members, real)
 		out.Reals = append(out.Reals, state)
 	}
-	service.Reals = pb.NewRealList(members)
+	service.Reals = &pb.RealList{Members: members}
 	if len(m) != 0 || service.GetScheduler() != pb.Scheduler_SCHEDULER_WLC && weight > 100*uint64(len(out.Reals)) {
 		return nil, errIncomplete
 	}
@@ -195,15 +195,15 @@ func (m *ServicesSnapshot) LoadInventory(virtual, modules *yaml.Node, orders map
 	for name, node := range snapshotFields(modules) {
 		order, ok := orders[name]
 		values := fields(snapshotFields(node))
-		var metadata *string
+		var metadata string
 		if !ok || values == nil || scalar(values, "metadata", "!!str", &metadata) != nil || len(values) != 0 {
 			return errIncomplete
 		}
-		module := &pb.ModuleConfig{Name: name, Metadata: metadata, Services: pb.NewServiceList(nil)}
+		module := &pb.ModuleConfig{Name: name, Metadata: metadata, Services: &pb.ServiceList{}}
 		if err := module.Validate(); err != nil {
 			return err
 		}
-		m.modules[name] = desiredModule{Order: order, Metadata: module.GetMetadata()}
+		m.modules[name] = desiredModule{Order: order, Metadata: metadata}
 		parents := map[string]bool{}
 		var previous, lastParent string
 		for _, member := range order {

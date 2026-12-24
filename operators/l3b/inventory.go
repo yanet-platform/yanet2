@@ -52,7 +52,7 @@ func (m *process) readVirtual(ctx context.Context, name string) (*acceptedServic
 		return nil, err
 	}
 	service, slots, states, err := pb.DecodeVirtualServiceExport(body)
-	if err != nil || service.GetName() != name || service.Validate() != nil || len(states) != len(service.Reals.Items()) {
+	if err != nil || service.GetName() != name || service.Validate() != nil || len(states) != len(service.Reals.GetMembers()) {
 		return nil, errIncomplete
 	}
 	index := map[string]pb.AcceptedRealState{}
@@ -62,7 +62,7 @@ func (m *process) readVirtual(ctx context.Context, name string) (*acceptedServic
 		}
 		index[endpointKey(state.Real.Key)] = state
 	}
-	for _, member := range service.Reals.Items() {
+	for _, member := range service.Reals.GetMembers() {
 		if !proto.Equal(index[endpointKey(member.Key)].Real.GetKey(), member.Key) {
 			return nil, errIncomplete
 		}
@@ -135,10 +135,10 @@ func (m *acceptedService) Matches(want *pb.VirtualService) bool {
 	}
 	previous := proto.CloneOf(m.Descriptor)
 	initial := map[string]*uint32{}
-	for _, member := range previous.Reals.Items() {
+	for _, member := range previous.Reals.GetMembers() {
 		initial[endpointKey(member.Key)] = member.InitialWeight
 	}
-	for _, member := range next.Reals.Items() {
+	for _, member := range next.Reals.GetMembers() {
 		if value, ok := initial[endpointKey(member.Key)]; ok {
 			member.InitialWeight = value
 		}
@@ -146,12 +146,8 @@ func (m *acceptedService) Matches(want *pb.VirtualService) bool {
 	for _, service := range []*pb.VirtualService{previous, next} {
 		service.Ops = new(service.GetOps())
 		service.WlcPower = new(service.GetWlcPower())
-		service.Metadata = new(service.GetMetadata())
 		if service.Encapsulation == nil {
 			service.Encapsulation = pb.Encapsulation_ENCAPSULATION_IPIP.Enum()
-		}
-		for _, member := range service.Reals.Items() {
-			member.Metadata = new(member.GetMetadata())
 		}
 		if service.SessionTimeouts == nil {
 			service.SessionTimeouts = &pb.SessionTimeouts{}
@@ -247,7 +243,7 @@ func (m *process) reconcileVirtual(ctx context.Context, desired *desiredService,
 		var disable, enable []*pb.SetState
 		var weights, reduce []*pb.SetWeight
 		var retained uint64
-		for idx, member := range want.Reals.Items() {
+		for idx, member := range want.Reals.GetMembers() {
 			state, ok := actual.States[endpointKey(member.Key)]
 			if !ok {
 				continue
@@ -278,7 +274,7 @@ func (m *process) reconcileVirtual(ctx context.Context, desired *desiredService,
 		if !current() {
 			return errIncomplete
 		}
-		if replace && want.GetScheduler() != pb.Scheduler_SCHEDULER_WLC && retained > 100*uint64(len(want.Reals.Items())) && len(disable) == 0 {
+		if replace && want.GetScheduler() != pb.Scheduler_SCHEDULER_WLC && retained > 100*uint64(len(want.Reals.GetMembers())) && len(disable) == 0 {
 			if len(reduce) == 0 {
 				return errIncomplete
 			}
@@ -360,7 +356,7 @@ func (m *process) applyModule(ctx context.Context, name string, snapshot *Servic
 		if err != nil {
 			return err
 		}
-		config := &pb.ModuleConfig{Name: name, Metadata: &desired.Metadata, Services: pb.NewServiceList(nil)}
+		config := &pb.ModuleConfig{Name: name, Metadata: desired.Metadata, Services: &pb.ServiceList{}}
 		created, err := m.client.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequest{Config: config, Permit: permit})
 		if err != nil {
 			return err
@@ -379,7 +375,7 @@ func (m *process) applyModule(ctx context.Context, name string, snapshot *Servic
 	linked := map[string]*pb.ObjectRef{}
 	removed := map[netip.Addr]bool{}
 	retiring := map[string]bool{}
-	for _, binding := range module.Services.Items() {
+	for _, binding := range module.Services.GetMembers() {
 		// Retirement can outlive the snapshot that requested it.
 		err := walkMembership(ctx, m.client, &pb.ServiceBinding{Service: binding.Service}, func(page *pb.InventoryPage) error {
 			for _, child := range page.Retiring {
@@ -437,7 +433,7 @@ func (m *process) applyModule(ctx context.Context, name string, snapshot *Servic
 	}
 	next := proto.CloneOf(module)
 	if keep {
-		next.Metadata = &desired.Metadata
+		next.Metadata = desired.Metadata
 	}
 	for vip := range removed {
 		if !slices.ContainsFunc(next.ExcludedVips, func(v []byte) bool { return bytes.Equal(v, vip.AsSlice()) }) {
@@ -735,7 +731,7 @@ func (m *process) projection(ctx context.Context, snapshot *ServicesSnapshot, ro
 		identity.PinService(name, service, actual.Version.Token)
 		policy.Weights[service] = map[string]uint64{}
 		policy.Dynamic[service] = map[string]QuorumSource{}
-		for idx, member := range want.Reals.Items() {
+		for idx, member := range want.Reals.GetMembers() {
 			state := actual.States[endpointKey(member.Key)]
 			goal := desired.Reals[idx]
 			if state.ConfiguredWeight != member.GetInitialWeight() || *state.AdminEnabled != goal.Enabled {

@@ -111,7 +111,7 @@ virtual_services:
 				require.Len(t, states, count)
 				for _, state := range states {
 					require.Equal(t, new(true), state.AdminEnabled)
-					if proto.Equal(state.Real.Key, service.Reals.Items()[0].Key) {
+					if proto.Equal(state.Real.Key, service.Reals.GetMembers()[0].Key) {
 						require.Equal(t, weight, state.ConfiguredWeight)
 						return page, state.Real
 					}
