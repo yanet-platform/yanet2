@@ -265,7 +265,8 @@ func publishedCounters(frameSize uint64) map[string]zone.CounterGroup {
 			device = append(device, direction+"_"+name)
 		}
 	}
-	flow := []string{"input", "output", "drop", "input histogram", "reschedule"}
+	device = append(device, "input_cycles", "output_cycles")
+	flow := []string{"input", "output", "drop", "input histogram", "reschedule", "cycles"}
 	return map[string]zone.CounterGroup{
 		"device": counterGroup(
 			[]string{"device", "port0", "kind", "device"},
@@ -285,14 +286,14 @@ func publishedCounters(frameSize uint64) map[string]zone.CounterGroup {
 		),
 		"chain": counterGroup(
 			[]string{"chain", "drop_chain", "device", "port0", "function", "drop", "kind", "chain", "pipeline", "drop"},
-			nil, frameSize, "reschedule",
+			nil, frameSize, "reschedule", "cycles",
 		),
 		"module": counterGroup(
 			[]string{
 				"chain", "drop_chain", "device", "port0", "function", "drop", "kind", "module",
 				"module_name", "first", "module_type", "blackhole", "pipeline", "drop",
 			},
-			[]string{"rx", "drop"}, frameSize, "rx", "tx", "drop", "reschedule",
+			[]string{"rx", "drop"}, frameSize, "rx", "tx", "drop", "reschedule", "cycles",
 		),
 	}
 }
@@ -366,6 +367,17 @@ func Test_Generation_CountersSelectsByTags(t *testing.T) {
 			}
 			got, err := pinned.Counters(tc.predicates)
 			require.NoError(t, err)
+			// The first round runs both entries even though the input
+			// drops the frame. Only elapsed ticks vary between runs.
+			for _, group := range got {
+				for _, counter := range group.Counters {
+					if strings.HasSuffix(counter.Name, "cycles") {
+						require.Positive(t, counter.Values[1][0], group.Tags)
+						require.Equal(t, uint64(1), counter.Values[1][1], group.Tags)
+						clear(counter.Values[1])
+					}
+				}
+			}
 			require.ElementsMatch(t, want, got)
 		})
 	}
@@ -437,7 +449,7 @@ func Test_Generation_ModuleCountersReadsPositionByName(t *testing.T) {
 		ModuleType: "blackhole",
 		ModuleName: "first",
 	}
-	every := counterGroup(nil, nil, 0, "rx", "tx", "drop", "reschedule").Counters
+	every := counterGroup(nil, nil, 0, "rx", "tx", "drop", "reschedule", "cycles").Counters
 	unplaced := position
 	unplaced.ModuleName = "second"
 

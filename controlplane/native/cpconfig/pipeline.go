@@ -180,6 +180,10 @@ func (m *build) newPipeline(config PipelineConfig) (*layout.CpPipeline, error) {
 		}
 		*counter.ID = id
 	}
+	if _, err := RegisterCounter(&pipeline.CounterRegistry, "cycles", 2); err != nil {
+		teardown.FreePipeline(pipeline)
+		return nil, fmt.Errorf("register cycles counter: %w", err)
+	}
 
 	functions := pipeline.Functions(int(length))
 	for idx, function := range config.Functions {

@@ -265,7 +265,7 @@ func Test_NewConfig_RegistersModuleCounters(t *testing.T) {
 
 	names := counterNames(&config.CpModule.CounterRegistry)
 	require.Equal(t, []string{
-		"rx/2", "tx/2", "drop/2", "reschedule/2",
+		"rx/2", "tx/2", "drop/2", "reschedule/2", "cycles/2",
 		"acl_no_match/1", "acl_action_allow/1", "acl_action_deny/1", "acl_action_check_pass/1",
 		"acl_action_check_miss/1", "acl_action_create_state/1", "acl_action_invalid/1",
 		"acl_action_non_term/1", "acl_sync_sent/2", "acl_sync_overflow/1",
@@ -300,7 +300,7 @@ func Test_ModuleCounters_NamesRegisteredCounters(t *testing.T) {
 	for _, counter := range aclshm.ModuleCounters {
 		want = append(want, fmt.Sprintf("%s/%d", counter.Name, counter.Size))
 	}
-	require.Equal(t, want, counterNames(&config.CpModule.CounterRegistry)[4:])
+	require.Equal(t, want, counterNames(&config.CpModule.CounterRegistry)[5:])
 }
 
 // Test_NewConfig_RegistersRuleCounters verifies that every rule counts

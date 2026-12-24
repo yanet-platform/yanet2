@@ -1,5 +1,7 @@
 #pragma once
 
+#include <string.h>
+
 #include "common/container_of.h"
 #include "common/memory.h"
 
@@ -19,6 +21,13 @@
  * then linked into pipeline control chain.
  */
 struct cp_module;
+
+// Forward and mirror use the module registry for arbitrary rule names.
+// Their first runtime registry keeps timing separate from rule traffic.
+static inline int
+cp_module_separate_timing(const char *type) {
+	return strcmp(type, "forward") == 0 || strcmp(type, "mirror") == 0;
+}
 
 struct cp_module_device {
 	char name[CP_DEVICE_NAME_LEN];

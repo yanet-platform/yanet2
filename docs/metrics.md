@@ -18,6 +18,40 @@ gateway, so no gateway identity belongs on them:
 
     /controlplane.ynpb.v1.PortMetricsService/GetMetrics
 
+## Pipeline execution counters
+
+Use the tagged counter service to read cumulative timestamp counter ticks
+for each placement and worker. Device entries have separate input and
+output totals. Pipelines, functions, chains and modules each expose a
+single `cycles` counter. Each timing pair contains elapsed TSC ticks first
+and the number of invocations second. Divide the tick delta by the call
+delta for average ticks per invocation when the call delta is positive.
+
+```sh
+yanet-cli-counters --kind device input_cycles output_cycles
+yanet-cli-counters --kind pipeline cycles
+yanet-cli-counters --kind function cycles
+yanet-cli-counters --kind chain cycles
+yanet-cli-counters --kind module cycles
+yanet-cli-counters --kind runtime --module-type forward cycles
+yanet-cli-counters --kind runtime --module-type mirror cycles
+```
+
+Forward and Mirror expose timing under `kind=runtime, config=timing`.
+For these two modules, `kind=module` can return a rule named `cycles`
+whose values are packets and bytes.
+
+Each invocation includes its children, even when the batch is empty.
+For example, a function includes the chains it runs. Compare deltas over
+the same interval and avoid adding parent and child totals together.
+Divide a delta by the TSC frequency to get seconds. These elapsed ticks
+include timestamp overhead and time descheduled. Idle worker polls that
+run no entry add nothing.
+
+The ACL and FWState metrics services also sum module timing across workers
+for each placement. They expose `acl_cycles` and `acl_invocations`, and
+`fwstate_cycles` and `fwstate_invocations`, respectively.
+
 ## Worker metrics
 
 One series per dataplane worker thread. Cumulative counters carry the

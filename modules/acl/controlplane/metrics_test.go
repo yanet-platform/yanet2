@@ -100,6 +100,7 @@ func Test_ACLMetrics_UntaggedScrapeUsesBoundedGenericCounters(t *testing.T) {
 			{Name: "tx", Values: [][]uint64{{3, 300}, {4, 400}}},
 			{Name: "drop", Values: [][]uint64{{5, 500}, {6, 600}}},
 			{Name: "reschedule", Values: [][]uint64{{7, 700}, {8, 800}}},
+			{Name: "cycles", Values: [][]uint64{{100, 1}, {200, 3}}},
 			{Name: "hist_0", Values: [][]uint64{{11, 1100, 11000}}},
 			{Name: "rule_counter", Values: [][]uint64{{12, 1200}}},
 			{Name: "acl_sync_overflow", Values: [][]uint64{{13}, {14}}},
@@ -111,7 +112,7 @@ func Test_ACLMetrics_UntaggedScrapeUsesBoundedGenericCounters(t *testing.T) {
 	require.NoError(t, err)
 
 	expectedQuery := []string{
-		"rx", "tx", "drop", "reschedule", "acl_no_match",
+		"rx", "tx", "drop", "reschedule", "cycles", "acl_no_match",
 		"acl_action_allow", "acl_action_deny", "acl_action_check_pass",
 		"acl_action_check_miss", "acl_action_create_state", "acl_action_invalid",
 		"acl_action_non_term", "acl_sync_sent", "acl_sync_overflow",
@@ -135,6 +136,8 @@ func Test_ACLMetrics_UntaggedScrapeUsesBoundedGenericCounters(t *testing.T) {
 		"acl_reschedule_packets":    15,
 		"acl_reschedule_bytes":      1500,
 		"acl_sync_overflow_records": 27,
+		"acl_cycles":                300,
+		"acl_invocations":           4,
 	}
 	actualMetrics := map[string]uint64{}
 	for _, metric := range collected {

@@ -159,6 +159,20 @@ func initModuleCounters(module *layout.CpModule) error {
 			)
 		}
 	}
+	// Forward and mirror let rules use any module counter name, including
+	// "cycles". Reserve the first runtime registry for their timing.
+	timing := &module.CounterRegistry
+	switch shm.String(module.Type[:]) {
+	case "forward", "mirror":
+		var err error
+		timing, _, err = ModuleCounterRegistry(module, "timing")
+		if err != nil {
+			return err
+		}
+	}
+	if _, err := RegisterCounter(timing, "cycles", 2); err != nil {
+		return fmt.Errorf("register cycles counter: %w", err)
+	}
 	_, err := linkDevice(module, "")
 	return err
 }

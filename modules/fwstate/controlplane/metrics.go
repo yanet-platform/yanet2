@@ -63,7 +63,7 @@ var fwstateStructuralCounters = []string{
 	"fwstate_sync_v4_suppressed", "fwstate_sync_v6_suppressed",
 	"fwstate_external_dropped", "fwstate_internal_forwarded",
 	"fwstate_sync_alloc_failed",
-	"rx", "tx", "drop", "reschedule",
+	"rx", "tx", "drop", "reschedule", "cycles",
 }
 
 // Metrics returns FWState module metrics matching tags: dataplane counters
@@ -134,16 +134,8 @@ func (m *FWStateService) collectDataplaneMetrics(tags []*commonpb.MetricTag) ([]
 
 // emitCounterMetrics converts a single dataplane counter into metric series.
 //
-// The configuration registers a set of well-known fwstate counters plus the
-// generic counters every module registers: rx, tx, drop, reschedule (each
-// a size-2 [packets, bytes] vector). Each known counter
-// is exported under a dedicated metric name with the correct semantic
-// suffix (_packets, _bytes or _entries). Any other counter (one added in the future) is exported
-// through a generic pair labelled with the counter name so it is never
-// silently dropped.
-//
-// Counter series are omitted when all worker values are zero to reduce output
-// noise.
+// The timing pair holds elapsed ticks and invocations. Traffic pairs
+// hold packets and bytes. Omit series when both totals are zero.
 func emitCounterMetrics(counter zone.Counter, baseLabels []*commonpb.Label) []*commonpb.Metric {
 	var packets, bytes uint64
 	for _, workerVals := range counter.Values {
@@ -232,6 +224,11 @@ func emitCounterMetrics(counter zone.Counter, baseLabels []*commonpb.Label) []*c
 		return []*commonpb.Metric{
 			commonpb.NewMetricCounter("fwstate_drop_packets", packets, baseLabels...),
 			commonpb.NewMetricCounter("fwstate_drop_bytes", bytes, baseLabels...),
+		}
+	case "cycles":
+		return []*commonpb.Metric{
+			commonpb.NewMetricCounter("fwstate_cycles", packets, baseLabels...),
+			commonpb.NewMetricCounter("fwstate_invocations", bytes, baseLabels...),
 		}
 	case "reschedule":
 		return []*commonpb.Metric{

@@ -432,7 +432,7 @@ func publishDemuxForwarder(t *testing.T, h *nativetest.Dataplane, owner *agent.A
 		VlanRanges: filter.VlanRanges{{To: 4095}},
 		Target:     "port0",
 		Mode:       forwardshm.ModeOut,
-		Counter:    name,
+		Counter:    "cycles",
 		Src4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Dst4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 	}})
@@ -502,6 +502,27 @@ func Test_HashDemuxFunction_RunsEachChainOnItsOwnFront(t *testing.T) {
 		zone.CounterTag{Key: "function", Value: function},
 		zone.CounterTag{Key: "kind", Value: "function"},
 	)
+	// A rule named cycles counts packets independently of module timing.
+	require.Equal(t, uint64(rounds*3), moduleCounterPackets(t, h, pipeline, function, "heavy", "forward", forwardName, "cycles"))
+	totals := nativetest.ValueCounters(h.Counters(t, []zone.CounterTag{
+		{Key: "kind", Value: "runtime"}, {Key: "config", Value: "timing"},
+		{Key: "module_name", Value: forwardName},
+	}, []string{"cycles"}))
+	require.Len(t, totals["cycles"], 2)
+	require.Positive(t, totals["cycles"][0])
+	require.Equal(t, uint64(rounds), totals["cycles"][1])
+
+	// A batch invokes each selected chain once regardless of its size.
+	for _, chain := range []string{"heavy", "light"} {
+		counters := nativetest.ValueCounters(h.Counters(t, []zone.CounterTag{
+			{Key: "kind", Value: "chain"}, {Key: "chain", Value: chain},
+		}, []string{"cycles"}))
+		timing := counters["cycles"]
+		require.Len(t, timing, 2)
+		require.Positive(t, timing[0])
+		require.Equal(t, uint64(rounds), timing[1])
+		require.GreaterOrEqual(t, byName["cycles"], timing[0])
+	}
 	require.Equal(t, uint64(rounds*5), byName["input"], "the function counts every packet once")
 	require.Equal(t, uint64(rounds*3), byName["reschedule"], "and routes what the heavy chain routed to the output entry")
 	require.Equal(t, uint64(rounds*2), byName["drop"], "and drops what the light chain dropped")
@@ -586,8 +607,14 @@ func Test_HashDemuxDeviceEntry_RunsEachPipelineOnItsOwnFront(t *testing.T) {
 			zone.CounterTag{Key: "kind", Value: "pipeline"},
 		)
 	}
+	device := countersOf(t, h, zone.CounterTag{Key: "device", Value: "port0"}, zone.CounterTag{Key: "kind", Value: "device"})
+	require.Positive(t, device["output_cycles"])
+	require.Positive(t, pipelineCounters("dummy")["cycles"])
 	passing := pipelineCounters(passPipeline)
 	blocking := pipelineCounters(blockPipeline)
+	require.Positive(t, passing["cycles"])
+	require.Positive(t, blocking["cycles"])
+	require.GreaterOrEqual(t, device["input_cycles"], passing["cycles"]+blocking["cycles"])
 	require.Equal(t, uint64(rounds*3), passing["input"], "the passing pipeline counts its packets")
 	require.Equal(t, uint64(rounds*3), passing["reschedule"], "and routes them to the output entry")
 	require.Equal(t, uint64(rounds*2), blocking["input"], "the blocking pipeline counts its packets")

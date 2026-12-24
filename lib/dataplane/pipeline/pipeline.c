@@ -1,5 +1,10 @@
 #include "pipeline.h"
 
+#include <string.h>
+
+#include <rte_atomic.h>
+#include <rte_cycles.h>
+
 #include "lib/dataplane/pipeline/econtext.h"
 
 #include "lib/controlplane/config/zone.h"
@@ -7,6 +12,63 @@
 #include "lib/dataplane/module/packet_front.h"
 #include "lib/dataplane/packet/packet.h"
 #include "lib/logging/log.h"
+
+// Keep memory accesses inside the measured interval without a hardware
+// fence. Each invocation includes the time spent in its children.
+static inline uint64_t
+stage_timestamp(void) {
+	rte_compiler_barrier();
+	uint64_t ticks = rte_rdtsc();
+	rte_compiler_barrier();
+	return ticks;
+}
+
+// The C and Go builders append timings after the standard counters.
+// Device timings follow both six-counter rows so neither row moves.
+enum stage_counter_id {
+	runtime_cycles = 0,
+	module_cycles = 4,
+	chain_cycles = 1,
+	function_cycles = 5,
+	pipeline_cycles = 5,
+	device_input_cycles = 12,
+	device_output_cycles = 13,
+};
+
+// Older registries can have an application counter in the same slot.
+// Check its identity before writing either value.
+static inline void
+stage_account(
+	struct counter_storage *storage,
+	enum stage_counter_id id,
+	uint64_t start
+) {
+	uint64_t elapsed = stage_timestamp() - start;
+	struct counter_registry *registry = ADDR_OF_NONNULL(&storage->registry);
+	if (id >= registry->count) {
+		return;
+	}
+	struct counter *counter = counter_registry_get(registry, id);
+	if (counter->size != 2 || counter->age != 0) {
+		return;
+	}
+	const char *name = counter->name;
+	if (id == device_input_cycles) {
+		if (memcmp(name, "input_cycles", sizeof("input_cycles")) != 0) {
+			return;
+		}
+	} else if (id == device_output_cycles) {
+		if (memcmp(name, "output_cycles", sizeof("output_cycles")) !=
+		    0) {
+			return;
+		}
+	} else if (memcmp(name, "cycles", sizeof("cycles")) != 0) {
+		return;
+	}
+	uint64_t *values = counter_get_address(id, storage);
+	values[0] += elapsed;
+	values[1]++;
+}
 
 static inline void
 counter_add_packets_bytes(
@@ -28,6 +90,7 @@ module_ectx_process(
 	struct packet_front *packet_front
 
 ) {
+	uint64_t start = stage_timestamp();
 	uint64_t reschedule_count = packet_front_reschedule_count(packet_front);
 	uint64_t reschedule_bytes = packet_front_reschedule_bytes(packet_front);
 
@@ -58,6 +121,17 @@ module_ectx_process(
 		packet_front_reschedule_count(packet_front) - reschedule_count,
 		packet_front_reschedule_bytes(packet_front) - reschedule_bytes
 	);
+	if (cp_module_separate_timing(module_ectx->abs_cp_module->type)) {
+		struct counter_storage *timing =
+			module_ectx_counter_storage(module_ectx, 0);
+		if (timing != NULL) {
+			stage_account(timing, runtime_cycles, start);
+		}
+	} else {
+		stage_account(
+			module_ectx->abs_counter_storage, module_cycles, start
+		);
+	}
 }
 
 static inline void
@@ -66,11 +140,12 @@ chain_ectx_process(
 	struct chain_ectx *chain_ectx,
 	struct packet_front *packet_front
 ) {
+	uint64_t start = stage_timestamp();
 	// A chain with no modules is a wire: pass input through to output so
 	// the caller's merge carries the packets onward.
 	if (chain_ectx->length == 0) {
 		packet_front_pass(packet_front);
-		return;
+		goto finish;
 	}
 
 	// A chain of one module runs it from the context itself, on the line
@@ -103,6 +178,12 @@ chain_ectx_process(
 		chain_ectx->abs_counter_packet_reschedule,
 		packet_front_reschedule_count(packet_front),
 		packet_front_reschedule_bytes(packet_front)
+	);
+finish:
+	stage_account(
+		ADDR_OF_NONNULL(&chain_ectx->counter_storage),
+		chain_cycles,
+		start
 	);
 }
 
@@ -194,6 +275,7 @@ function_ectx_process(
 	struct function_ectx *function_ectx,
 	struct packet_front *packet_front
 ) {
+	uint64_t start = stage_timestamp();
 	uint64_t drop_count = packet_front_drop_count(packet_front);
 	uint64_t drop_bytes = packet_front_drop_bytes(packet_front);
 
@@ -233,6 +315,11 @@ function_ectx_process(
 		packet_front_reschedule_count(packet_front) - reschedule_count,
 		packet_front_reschedule_bytes(packet_front) - reschedule_bytes
 	);
+	stage_account(
+		ADDR_OF_NONNULL(&function_ectx->counter_storage),
+		function_cycles,
+		start
+	);
 }
 
 static inline void
@@ -241,6 +328,7 @@ pipeline_ectx_process(
 	struct pipeline_ectx *pipeline_ectx,
 	struct packet_front *packet_front
 ) {
+	uint64_t start = stage_timestamp();
 	// Packets arrive in output list, count them before processing
 	counter_add_packets_bytes(
 		pipeline_ectx->abs_counter_packet_in,
@@ -276,6 +364,11 @@ pipeline_ectx_process(
 		pipeline_ectx->abs_counter_packet_reschedule,
 		packet_front_reschedule_count(packet_front),
 		packet_front_reschedule_bytes(packet_front)
+	);
+	stage_account(
+		ADDR_OF_NONNULL(&pipeline_ectx->counter_storage),
+		pipeline_cycles,
+		start
 	);
 }
 
@@ -397,6 +490,7 @@ device_ectx_process_entry(
 	struct device_entry_ectx *entry_ectx,
 	struct packet_front *packet_front
 ) {
+	uint64_t start = stage_timestamp();
 	counter_add_packets_bytes(
 		device_entry_ectx_counter(entry_ectx, device_entry_counter_rx),
 		packet_front_input_count(packet_front),
@@ -433,6 +527,12 @@ device_ectx_process_entry(
 		),
 		packet_front_reschedule_count(packet_front),
 		packet_front_reschedule_bytes(packet_front)
+	);
+	bool input = entry_ectx->direction == device_entry_direction_input;
+	stage_account(
+		ADDR_OF_NONNULL(&device_ectx->counter_storage),
+		input ? device_input_cycles : device_output_cycles,
+		start
 	);
 }
 

@@ -132,6 +132,14 @@ cp_pipeline_init(
 		);
 		goto err_out;
 	}
+	if (counter_registry_register(
+		    &self->counter_registry, "cycles", 2, err
+	    ) == COUNTER_INVALID) {
+		yanet_error_add(
+			err, "failed to register 'cycles' counter for pipeline"
+		);
+		goto err_out;
+	}
 
 	for (uint64_t idx = 0; idx < cp_pipeline_config->length; ++idx) {
 		strtcpy(self->functions[idx].name,
