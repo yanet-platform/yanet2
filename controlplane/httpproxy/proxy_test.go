@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"math"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -23,6 +25,8 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
 
+	"github.com/yanet-platform/yanet2/common/go/xflatbuffers/testdata/messages"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	readinesspb "github.com/yanet-platform/yanet2/common/readinesspb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/httpproxy"
 	"github.com/yanet-platform/yanet2/controlplane/internal/auth"
@@ -195,12 +199,8 @@ func TestServeHTTP_BackendUnreachable(t *testing.T) {
 	}
 }
 
-// TestReadinessServiceWatch_IsServerStreaming pins the fixture used by the
-// streaming subtest above: ReadinessService.Watch must remain a
-// server-streaming RPC, since that is the only reason a request for it
-// reaches handleServerStreaming instead of handleUnary. If the RPC shape
-// ever changes, this test fails instead of the streaming subtest silently
-// degrading into a duplicate of the unary one.
+// TestReadinessServiceWatch_IsServerStreaming verifies that the fixture
+// selected for streaming calls exercises a server stream.
 func TestReadinessServiceWatch_IsServerStreaming(t *testing.T) {
 	t.Parallel()
 
@@ -241,7 +241,43 @@ func (m *watchRecorder) Watch(request *readinesspb.ReadyRequest, stream ynpb.Rea
 	return nil
 }
 
-// newRecordingProxy returns the URL of a proxy in front of both recorders.
+// binaryRecorder reports the request name length and can fail after a reply.
+type binaryRecorder struct {
+	messages.ProbeServer
+	calls chan metadata.MD
+}
+
+func (m binaryRecorder) Lookup(ctx context.Context, request *messages.Request) (*xgrpc.FlatBuffer[messages.Response], error) {
+	incoming, _ := metadata.FromIncomingContext(ctx)
+	m.calls <- incoming
+	builder := flatbuffers.NewBuilder(64)
+	messages.TotalStart(builder)
+	messages.TotalAddValue(builder, uint64(len(request.Root(nil).Name())))
+	total := messages.TotalEnd(builder)
+	messages.ResponseStart(builder)
+	messages.ResponseAddTotal(builder, total)
+	messages.FinishResponseBuffer(builder, messages.ResponseEnd(builder))
+	return xgrpc.TakeFlatBuffer[messages.Response](builder), nil
+}
+
+func (m binaryRecorder) Watch(
+	request *messages.Request,
+	stream grpc.ServerStreamingServer[xgrpc.FlatBuffer[messages.Response]],
+) error {
+	response, err := m.Lookup(stream.Context(), request)
+	if err != nil {
+		return err
+	}
+	if err := stream.Send(response); err != nil {
+		return err
+	}
+	if string(request.Root(nil).Name()) == "error" {
+		return status.Error(codes.NotFound, "missing")
+	}
+	return nil
+}
+
+// newRecordingProxy returns the URL of a proxy in front of the recorders.
 //
 // Every call the recorders receive is published on the returned channel.
 func newRecordingProxy(t *testing.T) (string, chan metadata.MD) {
@@ -252,6 +288,7 @@ func newRecordingProxy(t *testing.T) (string, chan metadata.MD) {
 
 	calls := make(chan metadata.MD, 1)
 	grpcServer := grpc.NewServer()
+	messages.RegisterProbeServer(grpcServer, binaryRecorder{calls: calls})
 	ynpb.RegisterCountersServiceServer(grpcServer, &workersRecorder{calls: calls})
 	ynpb.RegisterReadinessServiceServer(grpcServer, &watchRecorder{calls: calls})
 	go func() { _ = grpcServer.Serve(listener) }()
@@ -557,4 +594,98 @@ func Test_TransparentWebGRPCProxy_PreflightAllowsRequestHeaders(t *testing.T) {
 			require.Contains(t, allowed, http.CanonicalHeaderKey(tc.header))
 		})
 	}
+}
+
+// binaryRequest builds a complete request with a single named root.
+func binaryRequest(name string) []byte {
+	builder := flatbuffers.NewBuilder(64)
+	label := builder.CreateString(name)
+	messages.NodeStart(builder)
+	messages.NodeAddName(builder, label)
+	root := messages.NodeEnd(builder)
+	messages.RequestStart(builder)
+	messages.RequestAddRoot(builder, root)
+	messages.FinishRequestBuffer(builder, messages.RequestEnd(builder))
+	return builder.FinishedBytes()
+}
+
+// Test_TransparentWebGRPCProxy_FlatBuffers verifies that binary calls use
+// their own subtype and carry only admitted metadata, including in streams.
+func Test_TransparentWebGRPCProxy_FlatBuffers(t *testing.T) {
+	t.Parallel()
+	endpoint, calls := newRecordingProxy(t)
+	client := http.Client{Timeout: 5 * time.Second}
+	for _, tc := range []struct {
+		name     string
+		method   string
+		accept   string
+		label    string
+		terminal []byte
+	}{
+		{
+			name:   "unary",
+			method: messages.Probe_Lookup_FullMethodName,
+			accept: "application/flatbuffers",
+			label:  "edge",
+		},
+		{
+			name:     "success after a reply",
+			method:   messages.Probe_Watch_FullMethodName,
+			accept:   "application/x-flatbuffers-stream",
+			label:    "watch",
+			terminal: []byte{1, 0, 0, 0, 1, 0},
+		},
+		{
+			name:     "error after a reply",
+			method:   messages.Probe_Watch_FullMethodName,
+			accept:   "application/x-flatbuffers-stream",
+			label:    "error",
+			terminal: append([]byte{1, 0, 0, 0, 8, 5}, "missing"...),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request, err := http.NewRequestWithContext(
+				t.Context(), http.MethodPost, endpoint+"/api"+tc.method, bytes.NewReader(binaryRequest(tc.label)),
+			)
+			require.NoError(t, err)
+			request.Header.Set("Content-Type", "application/flatbuffers")
+			request.Header.Set("Accept", tc.accept)
+			request.Header.Set("x-test-injected", "ignored")
+			response, err := client.Do(request)
+			require.NoError(t, err)
+			defer response.Body.Close()
+			data, err := io.ReadAll(response.Body)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, response.StatusCode, string(data))
+			require.Equal(t, tc.accept, response.Header.Get("Content-Type"))
+			require.NotEmpty(t, calls)
+			incoming := <-calls
+			require.Equal(t, []string{"application/grpc+flatbuffers"}, incoming.Get("content-type"))
+			require.Equal(t, []string{"admitted"}, incoming.Get("x-test-admission"))
+			require.Empty(t, incoming.Get("x-test-injected"))
+			if tc.terminal != nil {
+				require.GreaterOrEqual(t, len(data), 5)
+				require.Zero(t, data[0])
+				end := 5 + int(binary.BigEndian.Uint32(data[1:5]))
+				require.GreaterOrEqual(t, len(data), end)
+				require.Equal(t, tc.terminal, data[end:])
+				data = data[5:end]
+			}
+			var result messages.Response
+			require.True(t, result.InitFlatBuffer(data))
+			require.Equal(t, uint64(len(tc.label)), result.Total(nil).Value())
+		})
+	}
+}
+
+// Test_TransparentWebGRPCProxy_ProtobufMethodRejectsBinary verifies that
+// binary content cannot bypass a registered method's JSON contract.
+func Test_TransparentWebGRPCProxy_ProtobufMethodRejectsBinary(t *testing.T) {
+	t.Parallel()
+	handler := httpproxy.NewHTTPHandler(nil, everyServiceRegistry{}, admitAll)
+	request := httptest.NewRequest(http.MethodPost, "/api"+ynpb.ReadinessService_Ready_FullMethodName, nil)
+	request.Header.Set("Content-Type", "application/flatbuffers")
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+	require.Equal(t, http.StatusUnsupportedMediaType, recorder.Code)
 }

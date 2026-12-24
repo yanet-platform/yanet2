@@ -3,7 +3,7 @@
     "version": "0.8.0",
     "type": "module",
     "scripts": {
-        "flatbuffers": "rm -rf src/core/api/flatbuffers && flatc --ts --gen-all -o src/core/api/flatbuffers ../common/commonfb/v1/all.fbs",
+        "flatbuffers": "make -C .. flatbuffers-ts",
         "predev": "npm run flatbuffers",
         "dev": "vite",
         "prebuild": "npm run flatbuffers",

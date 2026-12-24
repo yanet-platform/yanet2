@@ -19,6 +19,9 @@
         "paths": {
             "@yanet/core/*": [
                 "./src/core/*"
+            ],
+            "@yanet/flatbuffers/*": [
+                "./.cache/flatbuffers/*"
             ]
         },
         /* Linting */
