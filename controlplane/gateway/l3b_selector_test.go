@@ -26,6 +26,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/yanet-platform/yanet2/common/go/testutils/tlscert"
@@ -890,6 +891,11 @@ func checkPublishedSelector(t *testing.T, checkWLC, checkSwitch bool) {
 		require.Len(t, published.Page.Workers, 1)
 		require.False(t, published.Page.End.Complete)
 		require.Equal(t, published.Page.Cohort, fresh.VsState.Wlc.Cohort)
+		invalid := &pb.GetServiceStatusRequest{Name: "parent", Limit: 1}
+		field := protowire.AppendTag(nil, 1000, protowire.VarintType)
+		invalid.ProtoReflect().SetUnknown(protowire.AppendVarint(field, 1))
+		_, err = client.GetServiceStatus(ctx, invalid)
+		require.Equal(t, codes.InvalidArgument, status.Code(err))
 		require.EqualValues(t, 40, fresh.Reals[0].GetSelectorWeight())
 		require.EqualValues(t, 2, fresh.Reals[1].GetSelectorWeight())
 		stale := sample(generationSwitch)
