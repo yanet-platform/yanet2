@@ -674,15 +674,25 @@ jobs:
 
       - name: Run reusable lab scenarios
         if: matrix.suite == 'lab'
-        timeout-minutes: 30
+        timeout-minutes: 45
+        env:
+          YANET_VM_READY_TIMEOUT: 300s
         run: |
           set -euo pipefail
-          trap 'go run ./cmd/yanet-lab down || true' EXIT
-          go run ./cmd/yanet-lab up
-          for scenario in forward-route decap nat64; do
-            go run ./cmd/yanet-lab reset
-            go run ./cmd/yanet-lab scenario run "$scenario"
+          go run lab/scenarios/fixtures/generate.go -check
+          go build -o "$RUNNER_TEMP/yanet-lab" ./cmd/yanet-lab
+          lab() { "$RUNNER_TEMP/yanet-lab" --session "$session" "$@"; }
+          session=ci
+          trap 'lab down' EXIT
+          lab up
+          for scenario in forward-route decap nat64 l3b-options unrdup-a7 unrdup-a7-samepath l3b-five-reals; do
+            lab reset
+            lab scenario run "$scenario" 2>&1 | tee "$RUNNER_TEMP/scenario-$scenario.log"
           done
+          lab down
+          session=ci-ha
+          lab up
+          lab scenario run l3b-ha 2>&1 | tee "$RUNNER_TEMP/scenario-l3b-ha.log"
 
       - name: Save Ubuntu cloud image
         if: success() && matrix.suite == 'functional' && steps.cache-ubuntu-image.outputs.cache-hit != 'true'
@@ -713,5 +723,6 @@ jobs:
         with:
           name: lab-logs
           path: |
+            ${{ runner.temp }}/scenario-*.log
             /tmp/yanet2-lab-*/**/supervisor.log
             /tmp/yanet2-lab-*/**/last-report.json
