@@ -40,7 +40,7 @@ func Test_L3BModule_PositionCounterPeriod(t *testing.T) {
 	grant, err := publisher.PrepareCreate(ctx, &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_MODULE_CONFIG.Enum(), Name: "test"})
 	require.NoError(t, err)
 	created, err := publisher.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequest{
-		Config: &pb.ModuleConfig{Name: "test", Services: pb.NewServiceList(nil)},
+		Config: &pb.ModuleConfig{Name: "test", Services: &pb.ServiceList{}},
 		Permit: grant.Permit,
 	})
 	require.NoError(t, err)

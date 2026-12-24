@@ -128,7 +128,7 @@ func Test_L3BModule_StatusObservation(t *testing.T) {
 	require.Len(t, first.Groups, 2)
 	require.EqualValues(t, 1, first.Groups[0].Values[0].GetPackets())
 	require.EqualValues(t, len(frame), first.Groups[0].Values[0].GetBytes())
-	config.Metadata = new("changed")
+	config.Metadata = "changed"
 	_, err = client.UpdateModuleConfig(ctx, &pb.UpdateModuleConfigRequest{Config: config, ExpectedToken: module.Accepted.Token})
 	require.NoError(t, err)
 	second := vsPage(first.End.NextCursor)
@@ -138,7 +138,7 @@ func Test_L3BModule_StatusObservation(t *testing.T) {
 	require.Equal(t, second.VsState.Publication, second.Groups[0].Provenance)
 	require.Equal(t, page.Groups[2].AccumulationId, second.Groups[0].AccumulationId)
 	require.NotEqual(t, first.Groups[1].SemanticId, second.Groups[0].SemanticId)
-	service.Reals.Items()[0], service.Reals.Items()[1] = service.Reals.Items()[1], service.Reals.Items()[0]
+	service.Reals.GetMembers()[0], service.Reals.GetMembers()[1] = service.Reals.GetMembers()[1], service.Reals.GetMembers()[0]
 	_, err = client.UpdateVirtualService(ctx, &pb.UpdateVirtualServiceRequest{Vs: service, ExpectedToken: created.Accepted.Token})
 	require.NoError(t, err)
 	_, err = client.GetVirtualServiceStatus(ctx, &pb.GetVirtualServiceStatusRequest{Name: ref.Name, Cursor: first.End.NextCursor})
@@ -170,7 +170,7 @@ func Test_L3BModule_SharedVIP(t *testing.T) {
 	service.Parent.Incarnation = parent.Accepted.Incarnation
 	service.MaxSessionSlots = new(uint32(1024))
 	reals := service.Reals
-	config := &pb.ModuleConfig{Name: "test", Services: pb.NewServiceList(nil)}
+	config := &pb.ModuleConfig{Name: "test", Services: &pb.ServiceList{}}
 	var refs []*pb.ObjectRef
 	var token []byte
 	for _, entry := range []struct {
@@ -185,7 +185,7 @@ func Test_L3BModule_SharedVIP(t *testing.T) {
 		{"udp", pb.Transport_TRANSPORT_UDP, 80, true},
 	} {
 		service.Name, service.Key.Protocol, service.Key.Port = entry.name, entry.protocol.Enum(), &entry.port
-		service.Reals = pb.NewRealList(nil)
+		service.Reals = &pb.RealList{}
 		if entry.populated {
 			service.Reals = reals
 		}
@@ -237,7 +237,7 @@ func Test_L3BModule_SharedVIP(t *testing.T) {
 	}
 	send(layers.IPProtocolICMPv4, 0, true)
 	require.EqualValues(t, 1, read()["replied"])
-	service.Reals = pb.NewRealList(nil)
+	service.Reals = &pb.RealList{}
 	updated, err := client.UpdateVirtualService(ctx, &pb.UpdateVirtualServiceRequest{Vs: service, ExpectedToken: token})
 	require.NoError(t, err)
 	send(layers.IPProtocolICMPv4, 0, false)

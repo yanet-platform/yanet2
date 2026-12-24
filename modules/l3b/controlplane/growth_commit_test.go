@@ -233,7 +233,7 @@ func Test_ModulePublisher_GrowthCommit(t *testing.T) {
 	require.NoError(t, current.ReclaimSessions(ctx))
 	require.Equal(t, after, owner.FreeSize())
 
-	service.Metadata = new("updated after growth")
+	service.Metadata = "updated after growth"
 	updated, err := current.UpdateVirtualService(ctx, &pb.UpdateVirtualServiceRequest{Vs: service, ExpectedToken: request.ExpectedToken})
 	require.NoError(t, err)
 	replacement, err := instance.Pin()

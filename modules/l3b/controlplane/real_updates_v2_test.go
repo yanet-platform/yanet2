@@ -25,7 +25,7 @@ func realUpdateFixture(t *testing.T, scheduler l3bpb.Scheduler) (l3b.RealUpdateB
 		Key:            &l3bpb.VsKey{Vip: []byte{192, 0, 2, 20}},
 		Scheduler:      scheduler.Enum(),
 		SourceBaseIpv4: []byte{192, 0, 2, 30},
-		Reals:          l3bpb.NewRealList([]*l3bpb.Real{{Key: second.Key}, {Key: first.Key}}),
+		Reals:          &l3bpb.RealList{Members: []*l3bpb.Real{{Key: second.Key}, {Key: first.Key}}},
 	}
 	body, err := l3bpb.EncodeVirtualServiceExport(service, 64, []l3bpb.AcceptedRealState{
 		{Real: first, ConfiguredWeight: 50, AdminEnabled: new(true)},
@@ -41,7 +41,7 @@ func Test_ReconcileRealStates_Continuity(t *testing.T) {
 	base, first, second := realUpdateFixture(t, l3bpb.Scheduler_SCHEDULER_WRR)
 	service, _, current, err := l3bpb.DecodeVirtualServiceExport(base.Export)
 	require.NoError(t, err)
-	service.Reals.Items()[0].InitialWeight = new(uint32(0))
+	service.Reals.GetMembers()[0].InitialWeight = new(uint32(0))
 	ordered, err := l3b.ReconcileRealStates(service, current, nil)
 	require.NoError(t, err)
 	require.Len(t, ordered, 2)
@@ -51,12 +51,12 @@ func Test_ReconcileRealStates_Continuity(t *testing.T) {
 	require.True(t, proto.Equal(first, ordered[1].Real))
 	require.Equal(t, uint32(50), ordered[1].ConfiguredWeight)
 
-	members := service.Reals.Items()
-	service.Reals = l3bpb.NewRealList(members[1:])
+	members := service.Reals.GetMembers()
+	service.Reals = &l3bpb.RealList{Members: members[1:]}
 	remaining, err := l3b.ReconcileRealStates(service, ordered, nil)
 	require.NoError(t, err)
 	require.Len(t, remaining, 1)
-	service.Reals = l3bpb.NewRealList(members)
+	service.Reals = &l3bpb.RealList{Members: members}
 	readded, err := l3b.ReconcileRealStates(service, remaining, func() ([]byte, error) {
 		return []byte{3}, nil
 	})
@@ -84,7 +84,7 @@ func Test_ReconcileRealStates_ExportReplay(t *testing.T) {
 	require.NoError(t, err)
 	service, slots, current, err := l3bpb.DecodeVirtualServiceExport(weighted)
 	require.NoError(t, err)
-	members := service.Reals.Items()
+	members := service.Reals.GetMembers()
 	members[0], members[1] = members[1], members[0]
 	ordered, err := l3b.ReconcileRealStates(service, current, nil)
 	require.NoError(t, err)
@@ -93,8 +93,8 @@ func Test_ReconcileRealStates_ExportReplay(t *testing.T) {
 	require.NotEqual(t, weighted, reordered)
 	accepted, _, states, err := l3bpb.DecodeVirtualServiceExport(reordered)
 	require.NoError(t, err)
-	require.True(t, proto.Equal(first.Key, accepted.Reals.Items()[0].Key))
-	require.True(t, proto.Equal(second.Key, accepted.Reals.Items()[1].Key))
+	require.True(t, proto.Equal(first.Key, accepted.Reals.GetMembers()[0].Key))
+	require.True(t, proto.Equal(second.Key, accepted.Reals.GetMembers()[1].Key))
 	require.Equal(t, uint32(50), states[0].ConfiguredWeight)
 	require.Equal(t, uint32(7), states[1].ConfiguredWeight)
 
@@ -114,7 +114,7 @@ func Test_ReconcileRealStates_Admission(t *testing.T) {
 	base, _, _ := realUpdateFixture(t, l3bpb.Scheduler_SCHEDULER_WLC)
 	service, _, current, err := l3bpb.DecodeVirtualServiceExport(base.Export)
 	require.NoError(t, err)
-	service.Reals = l3bpb.NewRealList(service.Reals.Items()[:1])
+	service.Reals = &l3bpb.RealList{Members: service.Reals.GetMembers()[:1]}
 	retained, err := l3b.ReconcileRealStates(service, current, nil)
 	require.NoError(t, err)
 	service.Scheduler = l3bpb.Scheduler_SCHEDULER_HASH.Enum()

@@ -79,7 +79,7 @@ func checkStatusBudget(t *testing.T, steps, limit uint32) {
 		if idx == 0 {
 			service.Name = strings.Repeat("a", 255)
 			for address := 2; address < count; address++ {
-				service.Reals = pb.NewRealList(append(service.Reals.Items(), &pb.Real{Key: &pb.RealKey{DestinationAddress: []byte{192, 0, 2, byte(address)}}}))
+				service.Reals.Members = append(service.Reals.Members, &pb.Real{Key: &pb.RealKey{DestinationAddress: []byte{192, 0, 2, byte(address)}}})
 			}
 			target = service
 		}

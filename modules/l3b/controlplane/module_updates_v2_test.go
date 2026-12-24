@@ -40,34 +40,34 @@ func Test_ModuleUpdateBase_Changed(t *testing.T) {
 	missing.Service.Name = "gone"
 	recreated.Service.Incarnation = second.Service.Incarnation
 	stale.MembershipRevision = []byte("old")
-	base := &l3bpb.ModuleConfig{Name: "edge", Services: l3bpb.NewServiceList(ordered), Metadata: new("")}
+	base := &l3bpb.ModuleConfig{Name: "edge", Services: &l3bpb.ServiceList{Members: ordered}, Metadata: ""}
 	before := proto.CloneOf(base)
 	current := createUpdateBase(t, publisher, base)
 	for _, tc := range []struct {
 		name     string
 		oldToken bool
 		members  []*l3bpb.ServiceBinding
-		metadata *string
+		metadata string
 		changed  bool
 		code     codes.Code
 	}{
-		{"empty equals omitted", false, ordered, nil, false, codes.OK},
-		{"order changed", false, []*l3bpb.ServiceBinding{second, first}, nil, true, codes.OK},
-		{"explicit unlink", false, nil, nil, true, codes.OK},
-		{"whitespace retained", false, ordered, new(" "), true, codes.OK},
-		{"stale equal replay", true, ordered, nil, false, codes.Aborted},
-		{"token before lookup", true, ordered, nil, false, codes.Aborted},
-		{"duplicate before token", true, []*l3bpb.ServiceBinding{first, first}, nil, false, codes.InvalidArgument},
-		{"unavailable inventory", false, ordered, nil, false, codes.Unavailable},
-		{"missing second target", false, []*l3bpb.ServiceBinding{first, missing}, nil, false, codes.NotFound},
-		{"recreated target", false, []*l3bpb.ServiceBinding{recreated}, nil, false, codes.Aborted},
-		{"invalid incarnation", false, ordered, nil, false, codes.Unavailable},
-		{"stale membership", false, []*l3bpb.ServiceBinding{first, stale}, nil, false, codes.Aborted},
+		{"empty equals omitted", false, ordered, "", false, codes.OK},
+		{"order changed", false, []*l3bpb.ServiceBinding{second, first}, "", true, codes.OK},
+		{"explicit unlink", false, nil, "", true, codes.OK},
+		{"whitespace retained", false, ordered, " ", true, codes.OK},
+		{"stale equal replay", true, ordered, "", false, codes.Aborted},
+		{"token before lookup", true, ordered, "", false, codes.Aborted},
+		{"duplicate before token", true, []*l3bpb.ServiceBinding{first, first}, "", false, codes.InvalidArgument},
+		{"unavailable inventory", false, ordered, "", false, codes.Unavailable},
+		{"missing second target", false, []*l3bpb.ServiceBinding{first, missing}, "", false, codes.NotFound},
+		{"recreated target", false, []*l3bpb.ServiceBinding{recreated}, "", false, codes.Aborted},
+		{"invalid incarnation", false, ordered, "", false, codes.Unavailable},
+		{"stale membership", false, []*l3bpb.ServiceBinding{first, stale}, "", false, codes.Aborted},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			request := &l3bpb.UpdateModuleConfigRequest{
 				ExpectedToken: current.Token,
-				Config:        &l3bpb.ModuleConfig{Name: base.Name, Services: l3bpb.NewServiceList(tc.members), Metadata: tc.metadata},
+				Config:        &l3bpb.ModuleConfig{Name: base.Name, Services: &l3bpb.ServiceList{Members: tc.members}, Metadata: tc.metadata},
 			}
 			if tc.oldToken {
 				request.ExpectedToken = []byte("old")
@@ -123,11 +123,11 @@ func Test_ModuleUpdateBase_Changed(t *testing.T) {
 func Test_ModuleUpdateBase_MetadataReset(t *testing.T) {
 	ctx := t.Context()
 	_, _, publisher := sessionGatewayWithPublisher(t)
-	base := &l3bpb.ModuleConfig{Name: "edge", Services: l3bpb.NewServiceList(nil), Metadata: new("previous")}
+	base := &l3bpb.ModuleConfig{Name: "edge", Services: &l3bpb.ServiceList{}, Metadata: "previous"}
 	current := createUpdateBase(t, publisher, base)
 	request := &l3bpb.UpdateModuleConfigRequest{
 		ExpectedToken: current.Token,
-		Config:        &l3bpb.ModuleConfig{Name: "edge", Services: l3bpb.NewServiceList(nil)},
+		Config:        &l3bpb.ModuleConfig{Name: "edge", Services: &l3bpb.ServiceList{}},
 	}
 	reply, err := publisher.UpdateModuleConfig(ctx, request)
 	require.NoError(t, err)
@@ -151,16 +151,16 @@ func createUpdateBase(t *testing.T, publisher *l3b.ModulePublisher, base *l3bpb.
 func checkUpdateBody(t *testing.T, config *l3bpb.ModuleConfig, page *l3bpb.SnapshotPage) {
 	t.Helper()
 	want := proto.CloneOf(config)
-	want.Metadata, want.Confirmed = new(want.GetMetadata()), &l3bpb.BindingList{}
+	want.Confirmed = &l3bpb.BindingList{}
 	body, err := l3bpb.EncodeModuleConfigExport(want)
 	require.NoError(t, err)
 	require.Equal(t, body, page.Chunk)
 }
 
 func serviceLinks(refs []*l3bpb.ObjectRef) *l3bpb.ServiceList {
-	result := l3bpb.NewServiceList(nil)
+	result := &l3bpb.ServiceList{}
 	for _, ref := range refs {
-		result = l3bpb.NewServiceList(append(result.Items(), &l3bpb.ServiceBinding{Service: ref, MembershipRevision: []byte("revision")}))
+		result.Members = append(result.Members, &l3bpb.ServiceBinding{Service: ref, MembershipRevision: []byte("revision")})
 	}
 	return result
 }
