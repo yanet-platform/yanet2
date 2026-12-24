@@ -13,7 +13,6 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
-	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 )
 
@@ -99,7 +98,7 @@ func TestACL_UDPAndTCP(t *testing.T) {
 	deny := allow4Rule(
 		[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		[]*aclpb.Transport{udpProto[0], tcpProto[0]},
+		[]aclshm.Transport{udpProto[0], tcpProto[0]},
 	)
 	deny.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionDeny}}
 	rules := []aclshm.ACLRule{

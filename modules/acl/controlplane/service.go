@@ -22,6 +22,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
+	"github.com/yanet-platform/yanet2/modules/acl/internal/aclconv"
 )
 
 // ModuleHandle is a handle to an ACL module configuration written to
@@ -259,6 +260,11 @@ func labeler(fullMethod string, req any) metrics.Labels {
 }
 
 func convertRules(reqRules []*aclpb.Rule) ([]aclshm.ACLRule, error) {
+	transportCount := 0
+	for _, reqRule := range reqRules {
+		transportCount += len(reqRule.Transports)
+	}
+	transportStorage := make([]aclshm.Transport, transportCount)
 	rules := make([]aclshm.ACLRule, 0, len(reqRules))
 	for idx, reqRule := range reqRules {
 		devices, err := filterpbconv.ToDevices(reqRule.Devices)
@@ -293,6 +299,14 @@ func convertRules(reqRules []*aclpb.Rule) ([]aclshm.ACLRule, error) {
 		if err != nil {
 			return nil, err
 		}
+		transports, err := aclconv.Transports(
+			reqRule.Transports,
+			transportStorage,
+		)
+		if err != nil {
+			return nil, err
+		}
+		transportStorage = transportStorage[len(transports):]
 		actions, err := toActions(reqRule.Actions)
 		if err != nil {
 			return nil, status.Errorf(codes.InvalidArgument, "invalid actions in rule: %v", err)
@@ -310,11 +324,11 @@ func convertRules(reqRules []*aclpb.Rule) ([]aclshm.ACLRule, error) {
 			Src6s:         src6s,
 			Dst6s:         dst6s,
 			ProtoRanges:   protoRanges,
-			Transports:    reqRule.Transports,
+			Transports:    transports,
 			SrcPortRanges: srcPortRanges,
 			DstPortRanges: dstPortRanges,
 			Fragment:      fragment,
-			Kind:          reqRule.GetKind(),
+			Kind:          aclshm.RuleKind(reqRule.GetKind()),
 		}
 		if err := rule.ValidateKind(); err != nil {
 			return nil, status.Errorf(codes.InvalidArgument, "rule %d: %v", idx, err)

@@ -52,6 +52,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
+	"github.com/yanet-platform/yanet2/modules/acl/internal/aclconv"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 	"github.com/yanet-platform/yanet2/modules/forward/tests/forwardtest"
 )
@@ -170,7 +171,9 @@ func convertDatasetRule(t testing.TB, raw datasetRule) aclshm.ACLRule {
 			rule.Dst4s = append(rule.Dst4s, datasetNet4(t, address))
 		}
 	}
-	rule.Transports = raw.Transports
+	transports, err := aclconv.Transports(raw.Transports, make([]aclshm.Transport, len(raw.Transports)))
+	require.NoError(t, err)
+	rule.Transports = transports
 	for _, protoRange := range raw.ProtoRanges {
 		rule.ProtoRanges = append(
 			rule.ProtoRanges,
@@ -280,7 +283,7 @@ func generateDatasetRules(count int) []aclshm.ACLRule {
 		}
 	}
 
-	proto := func() []*aclpb.Transport {
+	proto := func() []aclshm.Transport {
 		if r.IntN(100) < 70 {
 			return tcpProto
 		}
@@ -520,7 +523,7 @@ func synthesizeDatasetPackets(
 		if len(rule.DstPortRanges) > 0 {
 			seed.dstPort = rule.DstPortRanges[0].From
 		}
-		if len(rule.Transports) > 0 && rule.Transports[0].GetUdp() != nil {
+		if len(rule.Transports) > 0 && rule.Transports[0].Protocol == aclshm.TransportUDP {
 			seed.udp = true
 		}
 		seeds = append(seeds, seed)

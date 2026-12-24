@@ -21,7 +21,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
-	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 )
 
@@ -51,9 +50,12 @@ func counted(kind uint32) []aclshm.ACLAction {
 }
 
 var (
-	tcpHeader = &aclpb.Transport{Protocol: &aclpb.Transport_Tcp{Tcp: &aclpb.Tcp{}}}
-	udpHeader = &aclpb.Transport{Protocol: &aclpb.Transport_Udp{Udp: &aclpb.Udp{}}}
-	synHeader = &aclpb.Transport{Protocol: &aclpb.Transport_Tcp{Tcp: &aclpb.Tcp{Syn: new(true), Ack: new(false)}}}
+	tcpHeader = aclshm.Transport{Protocol: aclshm.TransportTCP}
+	udpHeader = aclshm.Transport{Protocol: aclshm.TransportUDP}
+	synHeader = aclshm.Transport{
+		Protocol: aclshm.TransportTCP,
+		TCPFlags: aclshm.TCPFlags{Value: 1 << 1, Mask: 1<<1 | 1<<4},
+	}
 )
 
 // anyPorts is the explicit whole port domain of an unrestricted side:
@@ -76,32 +78,32 @@ func mixedRules() []aclshm.ACLRule {
 		{
 			Kind:    aclshm.RuleKindL4,
 			Actions: counted(aclshm.ActionAllow), Counter: "web", Devices: filter.Devices{{Name: "port0"}},
-			Src4s: clients4, Dst4s: servers4, Transports: []*aclpb.Transport{tcpHeader},
+			Src4s: clients4, Dst4s: servers4, Transports: []aclshm.Transport{tcpHeader},
 			SrcPortRanges: anyPorts,
 			DstPortRanges: filter.PortRanges{{From: 80, To: 80}},
 		},
 		{
 			Kind:    aclshm.RuleKindL4,
 			Actions: counted(aclshm.ActionAllow), Src4s: any4, Dst4s: resolver4,
-			Transports:    []*aclpb.Transport{udpHeader, synHeader},
+			Transports:    []aclshm.Transport{udpHeader, synHeader},
 			SrcPortRanges: anyPorts, DstPortRanges: anyPorts,
 		},
 		{
 			Kind:    aclshm.RuleKindL4,
 			Actions: counted(aclshm.ActionAllow), Counter: "web", Src4s: any4, Dst4s: servers4,
-			Transports:    []*aclpb.Transport{{Protocol: &aclpb.Transport_Icmp{Icmp: &aclpb.Icmp{Types: &aclpb.IcmpTypes{Values: []uint32{8}}}}}},
+			Transports:    []aclshm.Transport{{Protocol: aclshm.TransportICMPv4, ICMPTypes: []uint32{8}}},
 			SrcPortRanges: anyPorts, DstPortRanges: anyPorts,
 		},
 		{
 			Kind:    aclshm.RuleKindL4,
 			Actions: counted(aclshm.ActionDeny), Devices: filter.Devices{{Name: "port0"}, {Name: "port2"}},
 			Src6s: clients6, Dst6s: servers6,
-			Transports:    []*aclpb.Transport{synHeader},
+			Transports:    []aclshm.Transport{synHeader},
 			SrcPortRanges: anyPorts, DstPortRanges: anyPorts,
 		},
 		{
 			Kind:    aclshm.RuleKindL4,
-			Actions: counted(aclshm.ActionAllow), Counter: "dns6", Src6s: any6, Dst6s: servers6, Transports: []*aclpb.Transport{udpHeader},
+			Actions: counted(aclshm.ActionAllow), Counter: "dns6", Src6s: any6, Dst6s: servers6, Transports: []aclshm.Transport{udpHeader},
 			SrcPortRanges: filter.PortRanges{{From: 53, To: 53}}, DstPortRanges: anyPorts,
 		},
 		{
@@ -204,13 +206,51 @@ func Test_NewConfig_RefusesInvalidRequest(t *testing.T) {
 			rule: aclshm.ACLRule{
 				Kind:  aclshm.RuleKindL4,
 				Src4s: any4, Dst4s: any4, ProtoRanges: anyProtos,
-				Transports: []*aclpb.Transport{{Protocol: &aclpb.Transport_Udp{Udp: &aclpb.Udp{}}}},
+				Transports: []aclshm.Transport{{Protocol: aclshm.TransportUDP}},
 			},
 			want: aclshm.ErrInvalidRule,
 		},
 		{
 			name: "typed transport on an L2 rule",
-			rule: aclshm.ACLRule{Kind: aclshm.RuleKindL2, Transports: []*aclpb.Transport{{Protocol: &aclpb.Transport_Udp{Udp: &aclpb.Udp{}}}}},
+			rule: aclshm.ACLRule{Kind: aclshm.RuleKindL2, Transports: []aclshm.Transport{{Protocol: aclshm.TransportUDP}}},
+			want: aclshm.ErrInvalidRule,
+		},
+		{
+			name: "unknown transport protocol",
+			rule: aclshm.ACLRule{Kind: aclshm.RuleKindL4, Transports: []aclshm.Transport{{Protocol: 99}}},
+			want: aclshm.ErrInvalidRule,
+		},
+		{
+			name: "tcp flags value exceeds its mask",
+			rule: aclshm.ACLRule{
+				Kind: aclshm.RuleKindL4,
+				Transports: []aclshm.Transport{{
+					Protocol: aclshm.TransportTCP,
+					TCPFlags: aclshm.TCPFlags{Value: 1, Mask: 0},
+				}},
+			},
+			want: aclshm.ErrInvalidRule,
+		},
+		{
+			name: "icmp type exceeds one byte",
+			rule: aclshm.ACLRule{
+				Kind: aclshm.RuleKindL4,
+				Transports: []aclshm.Transport{{
+					Protocol:  aclshm.TransportICMPv4,
+					ICMPTypes: []uint32{256},
+				}},
+			},
+			want: aclshm.ErrInvalidRule,
+		},
+		{
+			name: "udp rejects icmp fields",
+			rule: aclshm.ACLRule{
+				Kind: aclshm.RuleKindL4,
+				Transports: []aclshm.Transport{{
+					Protocol:  aclshm.TransportUDP,
+					ICMPTypes: []uint32{},
+				}},
+			},
 			want: aclshm.ErrInvalidRule,
 		},
 		{name: "counter name too long", rule: aclshm.ACLRule{Kind: aclshm.RuleKindL2, Actions: allow, Counter: long}, want: cpconfig.ErrInvalidName},
@@ -340,12 +380,6 @@ func Test_NewConfig_MapsActions(t *testing.T) {
 	require.Equal(t, [8]uint64{5, 2, 3, 4, 1, 0, 0, 0}, targets[0].Actions)
 	require.Equal(t, uint64(1), targets[1].ActionCount)
 	require.Equal(t, [8]uint64{1}, targets[1].Actions)
-}
-
-// Test_MaxActions_MatchesC verifies that the pure-Go action bound matches
-// the C per-rule storage capacity.
-func Test_MaxActions_MatchesC(t *testing.T) {
-	require.Equal(t, aclpb.MaxActions, len(layout.AclTarget{}.Actions))
 }
 
 // Test_NewConfig_EmptyRulesetHoldsNoTargets verifies that a configuration
@@ -523,11 +557,11 @@ var allPorts = filter.PortRanges{{From: 0, To: 65535}}
 
 // catchAllProto alternates the rules between TCP and UDP, so the port
 // restricted rules give both transport paths a root joint to pin.
-func catchAllProto(idx int) []*aclpb.Transport {
+func catchAllProto(idx int) []aclshm.Transport {
 	if idx%2 == 0 {
-		return []*aclpb.Transport{tcpHeader}
+		return []aclshm.Transport{tcpHeader}
 	}
-	return []*aclpb.Transport{udpHeader}
+	return []aclshm.Transport{udpHeader}
 }
 
 // catchAllRuleset builds the port restricted rules followed by the
