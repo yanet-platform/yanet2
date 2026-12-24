@@ -601,3 +601,75 @@ func Test_NewConfig_ExplicitLayers(t *testing.T) {
 		})
 	}
 }
+
+// Test_NewConfig_PrunesShadowedFamilies verifies that an earlier plain
+// rule removes port distinctions only where both address halves match.
+func Test_NewConfig_PrunesShadowedFamilies(t *testing.T) {
+	dataplane := newACLDataplane(t)
+	first := aclshm.ACLRule{
+		Kind: aclshm.RuleKindL3, Actions: counted(aclshm.ActionDeny), Counter: "first",
+		Src4s: clients4, Dst4s: servers4, ProtoRanges: anyProtos,
+		Src6s: []xnetip.BiContiguous{xnetip.MustParseBiContiguous("2001:db8:1:0:abcd::/ffff:ffff:ffff:0:ffff::")}, Dst6s: servers6,
+	}
+	later := aclshm.ACLRule{
+		Kind: aclshm.RuleKindL4, Actions: counted(aclshm.ActionAllow), Devices: filter.Devices{{Name: "port1"}},
+		Src4s: []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.1.0.0/16")}, Dst4s: resolver4,
+		Src6s: []xnetip.BiContiguous{xnetip.MustParseBiContiguous("2001:db8:1:1:abcd::1/128")}, Dst6s: servers6,
+		Transports: []*aclpb.Transport{udpHeader}, SrcPortRanges: anyPorts, DstPortRanges: filter.PortRanges{{From: 53, To: 53}},
+	}
+	partial := later
+	partial.Src6s = []xnetip.BiContiguous{later.Src6s[0], xnetip.MustParseBiContiguous("2001:db8:1:1:abcd::/64")}
+	partial.DstPortRanges = filter.PortRanges{{From: 54, To: 54}}
+	module, err := aclshm.NewConfig(dataplane.owner, "acl0", []aclshm.ACLRule{first, later, partial}, "", "")
+	require.NoError(t, err)
+	config := configOf(module)
+	require.EqualValues(t, 3, config.TargetCount)
+	require.EqualValues(t, 1, config.ClassifierCore4.DevAttr.Line.Size)
+	require.EqualValues(t, 1, config.ClassifierPorts4.Joint.HDim)
+	require.EqualValues(t, 2, config.ClassifierPorts6.Joint.HDim)
+	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
+	dataplane.publishTopology(t)
+	for _, tc := range []struct {
+		name    string
+		packet  network
+		port    uint16
+		counter string
+	}{
+		{"covered IPv4", ipv4("10.1.2.3", "192.0.2.53", layers.IPProtocolUDP), 53, "first"},
+		{"covered IPv6", ipv6("2001:db8:1:1:abcd::1", "2001:db8:2::1", layers.IPProtocolUDP), 53, "first"},
+		{"uncovered low half", ipv6("2001:db8:1:1:1234::1", "2001:db8:2::1", layers.IPProtocolUDP), 54, "rule 2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := dataplane.ruleCount(t, tc.counter)
+			_, err := dataplane.Round(0, 1, udpFrame(t, tc.packet, 1024, tc.port))
+			require.NoError(t, err)
+			require.Equal(t, before+1, dataplane.ruleCount(t, tc.counter))
+		})
+	}
+	require.Zero(t, dataplane.ruleCount(t, "rule 1"))
+}
+
+// Test_NewConfig_RequiresSingleCoveringRule verifies that a packet
+// remains visible when no earlier rule covers all its conditions.
+func Test_NewConfig_RequiresSingleCoveringRule(t *testing.T) {
+	dataplane := newACLDataplane(t)
+	base := aclshm.ACLRule{Kind: aclshm.RuleKindL3, Actions: counted(aclshm.ActionDeny), Src4s: clients4, Dst4s: servers4, ProtoRanges: anyProtos}
+	otherSource, otherDestination, otherDevice, otherProtocol, otherFragment := base, base, base, base, base
+	otherSource.Src4s = servers4
+	otherDestination.Dst4s = clients4
+	otherDevice.Devices = filter.Devices{{Name: "port0"}}
+	otherProtocol.ProtoRanges = filter.ProtoRanges{{From: 6, To: 6}}
+	otherFragment.Fragment = filter.FragmentFrag
+	last := base
+	last.Actions = counted(aclshm.ActionAllow)
+	last.Counter = "last"
+	last.Dst4s = resolver4
+	rules := []aclshm.ACLRule{otherSource, otherDestination, otherDevice, otherProtocol, otherFragment, last}
+	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "")
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
+	dataplane.publishTopology(t)
+	_, err = dataplane.Round(0, 1, udpFrame(t, ipv4("10.1.2.3", "192.0.2.53", layers.IPProtocolUDP), 1024, 53))
+	require.NoError(t, err)
+	require.EqualValues(t, 1, dataplane.ruleCount(t, "last"))
+}

@@ -215,6 +215,12 @@ func compileRules(config *layout.AclModuleConfig, rules []ACLRule, fw4MapName, f
 
 	set := newRuleset(rules, devices)
 	start := time.Now()
+	pruneShadowed(set.Rules, &set.Has4, func(item *rule) ([]netip.Prefix, []netip.Prefix) {
+		return item.Dst4, item.Src4
+	}, network4)
+	pruneShadowed(set.Rules, &set.Has6, func(item *rule) ([]classify.Net6Network, []classify.Net6Network) {
+		return item.Dst6, item.Src6
+	}, network6)
 	if err := buildL2(config, set); err != nil {
 		return fmt.Errorf("init filter_l2: %w", err)
 	}
@@ -693,7 +699,7 @@ func buildFamily(
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := buildPaths(module, set, core, paths); err != nil {
+	if err := buildPaths(module, set, core, tables.Members, paths); err != nil {
 		return nil, nil, fmt.Errorf("init the %s paths: %w", tables.Prefix, err)
 	}
 
@@ -841,15 +847,22 @@ func paths6(config *layout.AclModuleConfig) pathTables {
 // pair over the port-restricted rules, the UDP, TCP and ICMP root rule
 // tables, and the without-ports tables of the vacuous port rules, each
 // only when it has members.
-func buildPaths(module *layout.CpModule, set *ruleset, core *classify.Stage, tables pathTables) error {
+func buildPaths(module *layout.CpModule, set *ruleset, core *classify.Stage, family []bool, tables pathTables) error {
 	context := &module.Entity.MemoryContext
 	name := func(role string) string { return tables.Prefix + ":" + role }
 
-	src := classify.CompilePort(set.Ports(set.PortsRestricted.Members, func(item *rule) []classify.PortRange { return item.SrcPorts }))
+	// Rules absent from this family cannot distinguish its ports or flags.
+	restricted := make([]bool, len(set.Rules))
+	tcp := make([]bool, len(set.Rules))
+	for idx, present := range family {
+		restricted[idx] = present && set.PortsRestricted.Members[idx]
+		tcp[idx] = present && set.TCP.Members[idx]
+	}
+	src := classify.CompilePort(set.Ports(restricted, func(item *rule) []classify.PortRange { return item.SrcPorts }))
 	if err := src.Commit(&tables.Ports.SrcAttr, context, name("src_port")); err != nil {
 		return err
 	}
-	dst := classify.CompilePort(set.Ports(set.PortsRestricted.Members, func(item *rule) []classify.PortRange { return item.DstPorts }))
+	dst := classify.CompilePort(set.Ports(restricted, func(item *rule) []classify.PortRange { return item.DstPorts }))
 	if err := dst.Commit(&tables.Ports.DstAttr, context, name("dst_port")); err != nil {
 		return err
 	}
@@ -876,7 +889,7 @@ func buildPaths(module *layout.CpModule, set *ruleset, core *classify.Stage, tab
 		return err
 	}
 
-	flags, err := classify.CompileLine(set.Lines(set.TCP.Members, func(item *rule) []classify.LineRange { return item.TCPFlags }), lineDomain)
+	flags, err := classify.CompileLine(set.Lines(tcp, func(item *rule) []classify.LineRange { return item.TCPFlags }), lineDomain)
 	if err != nil {
 		return err
 	}
