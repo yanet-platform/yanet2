@@ -108,6 +108,21 @@ func Test_Gateway_L3BOwnerHealth(t *testing.T) {
 		require.NoError(t, err)
 		settings := gateway.DefaultConfig()
 		settings.Auth = newX509AuthConfig(t, authority)
+		settings.Auth.IdentityProviders[0].Path = writeTestFile(t, "identities.yaml", `identities:
+  - username: l3b-operator
+    groups: [operators]
+  - username: acl-operator
+    groups: [policy]
+`)
+		settings.Auth.PermissionsPath = writeTestFile(t, "permissions.yaml", `permissions:
+  groups:
+    - name: operators
+      permissions: ["/*/*"]
+    - name: policy
+      permissions:
+        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/ApplyServicePolicy"
+        - "/controlplane.ynpb.v1.Gateway/ListServices"
+`)
 		address := startX509Gateway(t, authority, settings, gateway.WithService(service))
 		dial := func(name string) pb.L3BServiceClient {
 			connection, err := grpc.NewClient(address, grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{
