@@ -1,7 +1,7 @@
 name: CLI inputs
 description: >-
   Hashes the repository inputs of the CI build of the CLI: the workspace members,
-  the manifests, lock file and cargo config, every schema, the dataplane header
+  the manifests, lock file and cargo config, API schemas, the dataplane header
   a CLI build script reads, and the Makefile, workflow and actions that set the
   build up. The runner image (its C compiler, the packaging flags) is not
   hashed.
@@ -35,6 +35,7 @@ runs:
         hash=$(git ls-files -s --error-unmatch -- Cargo.toml Cargo.lock .cargo Makefile \
           .github/workflows/build.yml .github/actions/protoc .github/actions/cli-inputs .github/actions/rust-toolchain \
           common/commonfb/flatc-version .github/actions/flatc \
-          ':(glob)**/*.proto' ':(glob)**/*.fbs' modules/pdump/dataplane/mode.h $members |
+          ':(glob)**/*.proto' ':(glob)**/*.fbs' ':(exclude)common/go/xflatbuffers/testdata' \
+          modules/pdump/dataplane/mode.h $members |
           sha256sum | cut -c1-40)
         echo "hash=$hash" >>"$GITHUB_OUTPUT"

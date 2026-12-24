@@ -1,0 +1,37 @@
+include "common/commonfb/v1/ipv4addr.fbs";
+
+namespace messages.v1;
+
+table Counter {
+  value:uint;
+}
+
+table Total {
+  value:ulong;
+}
+
+union Result { Counter, Total }
+
+table Node {
+  name:string (required);
+  children:[Node];
+}
+
+table Request {
+  root:Node (required);
+  addresses:[common.commonfb.v1.IPv4Address];
+  labels:[string];
+  ports:[ushort];
+}
+
+table Response {
+  result:Result;
+  total:Total;
+}
+
+rpc_service Probe {
+  Lookup(Request):Response;
+  Watch(Request):Response (streaming: "server");
+  Write(Request):Response (streaming: "client");
+  Exchange(Request):Response (streaming: "bidi");
+}
