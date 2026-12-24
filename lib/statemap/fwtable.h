@@ -25,6 +25,8 @@
 typedef struct fwtable {
 	fwmap_t *head;
 	fwmap_t *stale;
+	// Only the assigner sees the candidate until all mappings succeed.
+	fwmap_t *pending;
 } fwtable_t;
 
 // Prepend a newly allocated fwmap as the active head.

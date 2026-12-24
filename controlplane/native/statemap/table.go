@@ -3,8 +3,9 @@
 package statemap
 
 import (
+	"unsafe"
+
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
-	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 )
 
 // InsertLayer builds a layer and prepends it to the table as the one
@@ -139,11 +140,13 @@ func LayerStats(layer *layout.Fwmap) Stats {
 	}
 	stats.MaxChainLength = uint32(maxChain)
 
-	chunkCount := uint64(bucketChunkCount(layer))
-	stats.MemoryUsed = uint64(headerSize+counterSize*uintptr(layer.WorkerCount)) +
-		uint64(shm.PtrSize)*chunkCount + uint64(bucketChunkSize(layer))*chunkCount +
-		uint64(bucketSize)*uint64(layer.ExtraSize) +
-		uint64(shm.PtrSize)*uint64(layer.KeysChunkCnt) + uint64(layer.KeySize)*uint64(layer.IndexSize) +
-		uint64(shm.PtrSize)*uint64(layer.ValuesChunkCnt) + uint64(layer.ValueSize)*uint64(layer.IndexSize)
+	stats.MemoryUsed = uint64(headerSize + counterSize*uintptr(layer.WorkerCount))
+	for _, store := range []*layout.ShmVmapDesc{&layer.Buckets, &layer.KeyStore, &layer.ValueStore} {
+		first := store.Extents.Get()
+		extents := unsafe.Slice(first, first.ExtentCount)
+		for idx := range extents {
+			stats.MemoryUsed += uint64(unsafe.Sizeof(*first)) + uint64(extents[idx].Bytes)
+		}
+	}
 	return stats
 }

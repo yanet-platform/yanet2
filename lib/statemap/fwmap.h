@@ -12,15 +12,12 @@
 #include "common/memory.h"
 #include "common/numutils.h"
 #include "common/rwlock.h"
+#include "common/shm_vmap.h"
 
 // Constants and Global Registry
 // ============================================================================
 
 #define FWMAP_BUCKET_ENTRIES 4
-#define FWMAP_BUCKET_SIZE 64
-#define FWMAP_CHUNK_MAX_SIZE MEMORY_BLOCK_ALLOCATOR_MAX_SIZE
-#define FWMAP_CHUNK_INDEX_MAX_SIZE (FWMAP_CHUNK_MAX_SIZE / FWMAP_BUCKET_SIZE)
-#define FWMAP_CHUNK_INDEX_MASK (FWMAP_CHUNK_INDEX_MAX_SIZE - 1)
 
 // Function registry for cross-process compatibility.
 // NOLINTBEGIN(readability-identifier-naming)
@@ -115,6 +112,8 @@ typedef struct fwmap_bucket {
 	uint32_t idx[FWMAP_BUCKET_ENTRIES];
 } __attribute__((__aligned__(64))) fwmap_bucket_t;
 
+static_assert(sizeof(fwmap_bucket_t) == 64, "a bucket must fit one cache line");
+
 typedef struct fwmap_counter {
 	uint64_t max_chain;
 	uint64_t total_elements;
@@ -124,23 +123,14 @@ typedef struct fwmap_counter {
 //} fwmap_counter_t;
 
 typedef struct fwmap {
-	fwmap_bucket_t **buckets;
-	fwmap_bucket_t *extra_buckets;
-	uint8_t **key_store;
-	uint8_t **value_store;
-
 	uint32_t extra_size;
 	uint32_t index_mask;
 
 	uint16_t key_size;
 	uint16_t value_size;
 	uint16_t worker_count;
-	uint16_t buckets_chunk_shift;
 
 	uint32_t hash_seed;
-
-	uint32_t keys_in_chunk;
-	uint32_t values_in_chunk;
 
 	// Indices into the function registry
 	uint8_t hash_fn_id;
@@ -149,17 +139,22 @@ typedef struct fwmap {
 	uint8_t update_value_fn_id;
 	uint8_t promote_value_fn_id;
 
-	uint32_t key_cursor;
-	uint32_t extra_free_idx;
-
-	uint32_t keys_chunk_cnt;
-	uint32_t values_chunk_cnt;
-
 	uint32_t index_size;
 
 	uint64_t max_deadline;
 	struct fwmap *next;
-	uint64_t padding[2];
+	struct shm_vmap_desc buckets;
+	struct shm_vmap_desc key_store;
+	struct shm_vmap_desc value_store;
+
+	// Each layer can enter and leave a live table independently.
+	struct shm_vmap_list vmaps;
+	struct dp_vmap_entity *abs_vmap;
+	uint64_t dp_refcnt;
+
+	// Keep writes on insertion off the lines read for every lookup.
+	uint32_t key_cursor;
+	uint32_t extra_free_idx;
 	fwmap_counter_t counters[];
 } __attribute__((__aligned__(64))) fwmap_t;
 
@@ -346,40 +341,45 @@ fwmap_config_set_defaults(fwmap_config_t *config) {
 // Utility Operations
 // ============================================================================
 
+// A published mapping addresses the entire array with one index.
+// Standalone stores and pages too large to remap use whole-record blocks.
+static inline void *
+fwmap_slot(const struct shm_vmap_desc *store, uint32_t idx, size_t width) {
+	if (__builtin_expect(store->abs_view != NULL, 1)) {
+		return (uint8_t *)store->abs_view + (size_t)idx * width;
+	}
+	const struct shm_vmap_extent *extents = ADDR_OF(&store->extents);
+	uint32_t count = extents[0].bytes / width;
+	return (uint8_t *)ADDR_OF(&extents[idx / count].block) +
+	       (size_t)(idx % count) * width;
+}
+
+static inline fwmap_bucket_t *
+fwmap_get_bucket(const fwmap_t *map, uint32_t hash) {
+	return fwmap_slot(
+		&map->buckets, hash & map->index_mask, sizeof(fwmap_bucket_t)
+	);
+}
+
+static inline fwmap_bucket_t *
+fwmap_get_extra(const fwmap_t *map, uint32_t idx) {
+	return fwmap_slot(
+		&map->buckets, map->index_mask + 1 + idx, sizeof(fwmap_bucket_t)
+	);
+}
+
 static inline uint8_t *
 fwmap_get_key(fwmap_t *map, uint32_t idx) {
-	if (idx >= map->index_size) {
-		return NULL;
-	}
-	uint32_t chunk_idx = 0;
-	// chunk_cnt is expected to be small
-	while (idx >= map->keys_in_chunk) {
-		idx -= map->keys_in_chunk;
-		chunk_idx++;
-	}
-
-	uint8_t **key_store = ADDR_OF(&map->key_store);
-	uint8_t *chunk = (uint8_t *)(ADDR_OF(&key_store[chunk_idx]));
-	uint8_t *key_slot = chunk + (size_t)idx * map->key_size;
-	return key_slot;
+	return idx < map->index_size
+		       ? fwmap_slot(&map->key_store, idx, map->key_size)
+		       : NULL;
 }
 
 static inline uint8_t *
 fwmap_get_value(fwmap_t *map, uint32_t idx) {
-	if (idx >= map->index_size) {
-		return NULL;
-	}
-
-	uint32_t chunk_idx = 0;
-	// chunk_cnt is expected to be small
-	while (idx >= map->values_in_chunk) {
-		idx -= map->values_in_chunk;
-		chunk_idx++;
-	}
-	uint8_t **value_store = ADDR_OF(&map->value_store);
-	uint8_t *chunk = (uint8_t *)(ADDR_OF(&value_store[chunk_idx]));
-	uint8_t *value_slot = chunk + (size_t)idx * map->value_size;
-	return value_slot;
+	return idx < map->index_size
+		       ? fwmap_slot(&map->value_store, idx, map->value_size)
+		       : NULL;
 }
 
 static inline uint32_t
@@ -450,80 +450,55 @@ fwmap_get_stats(const fwmap_t *map) {
 		.max_deadline = fwmap_max_deadline(map),
 	};
 
-	// Calculate memory usage
-	size_t total_memory = 0;
-
-	// 1. Main map structure with counters
-	size_t map_size =
-		sizeof(fwmap_t) + sizeof(fwmap_counter_t) * map->worker_count;
-	total_memory += map_size;
-
-	// 2. Bucket chunks array (array of pointers)
-	uint32_t chunk_count =
-		(map->index_mask >> map->buckets_chunk_shift) + 1;
-	size_t chunks_array_size = sizeof(fwmap_bucket_t *) * chunk_count;
-	total_memory += chunks_array_size;
-
-	// 3. Bucket chunks (actual bucket storage)
-	size_t index_chunk_size =
-		sizeof(fwmap_bucket_t) *
-		((map->index_mask & FWMAP_CHUNK_INDEX_MASK) + 1);
-	total_memory += index_chunk_size * chunk_count;
-
-	// 4. Extra buckets for chaining
-	if (map->extra_size > 0) {
-		size_t extra_buckets_size =
-			sizeof(fwmap_bucket_t) * map->extra_size;
-		total_memory += extra_buckets_size;
+	stats.memory_used =
+		sizeof(*map) + sizeof(fwmap_counter_t) * map->worker_count;
+	const struct shm_vmap_desc *stores[] = {
+		&map->buckets, &map->key_store, &map->value_store
+	};
+	for (size_t i = 0; i < 3; ++i) {
+		const struct shm_vmap_extent *extents =
+			ADDR_OF(&stores[i]->extents);
+		for (uint32_t j = 0; j < extents[0].extent_count; ++j) {
+			stats.memory_used +=
+				sizeof(*extents) + extents[j].bytes;
+		}
 	}
-
-	// 5. Key store array (array of pointers to key chunks)
-	size_t key_store_array_size = sizeof(uint8_t *) * map->keys_chunk_cnt;
-	total_memory += key_store_array_size;
-
-	// 6. Key chunks (actual key storage)
-	total_memory += (size_t)map->key_size * (map->index_size);
-
-	// 7. Value store array (array of pointers to value chunks)
-	size_t value_store_array_size =
-		sizeof(uint8_t *) * map->values_chunk_cnt;
-	total_memory += value_store_array_size;
-
-	// 8. Value chunks (actual value storage)
-	total_memory += (size_t)map->value_size * (map->index_size);
-
-	stats.memory_used = total_memory;
-
 	return stats;
 }
 
+// Allocate whole records for a standalone map.
 static inline int
-fwmap_allocate_chunks(
+fwmap_alloc_store(
 	struct memory_context *ctx,
-	uint8_t **store,
-	uint32_t size,
-	uint32_t chunk_size,
-	uint32_t chunks,
-	uint32_t item_size
+	struct shm_vmap_desc *store,
+	uint32_t count,
+	size_t width
 ) {
-	for (uint32_t i = 0; i < chunks; i++) {
-		uint32_t keys = size > chunk_size ? chunk_size : size;
-
-		size_t chunk_store_size = keys * item_size;
-		uint8_t *chunk_store = memory_balloc(ctx, chunk_store_size);
-		if (!chunk_store) {
-			// Mark the stopping point for deallocation.
-			store[i] = NULL;
-			errno = ENOMEM;
+	uint32_t capacity = MEMORY_BLOCK_ALLOCATOR_MAX_SIZE / width;
+	uint32_t parts = (count - 1) / capacity + 1;
+	struct shm_vmap_extent *extents =
+		memory_balloc(ctx, parts * sizeof(*extents));
+	if (extents == NULL) {
+		return -1;
+	}
+	memset(extents, 0, parts * sizeof(*extents));
+	SET_OFFSET_OF(&store->extents, extents);
+	store->elem_len = (uint64_t)count * width;
+	extents[0].extent_count = parts;
+	for (uint32_t i = 0; i < parts; ++i) {
+		uint32_t items = count < capacity ? count : capacity;
+		size_t bytes = items * width;
+		void *block = memory_balloc(ctx, bytes);
+		if (block == NULL) {
 			return -1;
 		}
-		memset(chunk_store, 0, chunk_store_size);
-		SET_OFFSET_OF(&store[i], chunk_store);
-
-		if (size <= chunk_size) {
-			break; // Do not allocate more keys than index_size.
-		}
-		size -= chunk_size;
+		memset(block, 0, bytes);
+		SET_OFFSET_OF(&extents[i].block, block);
+		extents[i].bytes = bytes;
+		count -= items;
+	}
+	if (parts == 1) {
+		store->abs_view = ADDR_OF(&extents[0].block);
 	}
 	return 0;
 }
@@ -601,99 +576,33 @@ fwmap_free(fwmap_t *map, struct memory_context *ctx) {
 		return;
 	}
 
-	fwmap_bucket_t **chunks = ADDR_OF(&map->buckets);
-
-	if (chunks) {
-		size_t chunk_count =
-			(map->index_mask >> map->buckets_chunk_shift) + 1;
-		size_t chunk_size =
-			sizeof(fwmap_bucket_t) *
-			((map->index_mask & FWMAP_CHUNK_INDEX_MASK) + 1);
-
-		for (size_t i = 0; i < chunk_count; i++) {
-			// In case of allocation failure, the first null pointer
-			// indicates the failed allocation.
-			if (!chunks[i]) {
+	struct shm_vmap_desc *stores[] = {
+		&map->buckets, &map->key_store, &map->value_store
+	};
+	for (size_t i = 0; i < 3; ++i) {
+		struct shm_vmap_extent *extents = ADDR_OF(&stores[i]->extents);
+		if (extents == NULL) {
+			continue;
+		}
+		for (uint32_t j = 0; j < extents[0].extent_count; ++j) {
+			if (extents[j].bytes == 0) {
 				break;
 			}
-			memory_bfree(ctx, ADDR_OF(&chunks[i]), chunk_size);
+			memory_bfree(
+				ctx,
+				ADDR_OF(&extents[j].block),
+				extents[j].bytes
+			);
 		}
 		memory_bfree(
-			ctx, chunks, sizeof(fwmap_bucket_t *) * chunk_count
+			ctx, extents, extents[0].extent_count * sizeof(*extents)
 		);
 	}
-	if (map->extra_buckets) {
-		memory_bfree(
-			ctx,
-			ADDR_OF(&map->extra_buckets),
-			sizeof(fwmap_bucket_t) * map->extra_size
-		);
-	}
-
-	uint8_t **key_chunks = ADDR_OF(&map->key_store);
-	if (key_chunks) {
-		uint32_t remaining_keys = map->index_size;
-		for (size_t i = 0; i < map->keys_chunk_cnt; i++) {
-			// In case of allocation failure, the first null pointer
-			// indicates the failed allocation.
-			if (!key_chunks[i]) {
-				break;
-			}
-			uint32_t keys_in_this_chunk =
-				remaining_keys > map->keys_in_chunk
-					? map->keys_in_chunk
-					: remaining_keys;
-			size_t chunk_size = keys_in_this_chunk * map->key_size;
-
-			uint8_t *kchunk = ADDR_OF(&key_chunks[i]);
-			memory_bfree(ctx, kchunk, chunk_size);
-
-			if (remaining_keys > map->keys_in_chunk) {
-				remaining_keys -= map->keys_in_chunk;
-			} else {
-				remaining_keys = 0;
-			}
-		}
-		memory_bfree(
-			ctx, key_chunks, sizeof(uint8_t *) * map->keys_chunk_cnt
-		);
-	}
-
-	uint8_t **value_chunks = ADDR_OF(&map->value_store);
-	if (value_chunks) {
-		uint32_t remaining_values = map->index_size;
-		for (size_t i = 0; i < map->values_chunk_cnt; i++) {
-			// In case of allocation failure, the first null pointer
-			// indicates the failed allocation.
-			if (!value_chunks[i]) {
-				break;
-			}
-			uint32_t values_in_this_chunk =
-				remaining_values > map->values_in_chunk
-					? map->values_in_chunk
-					: remaining_values;
-			size_t chunk_size =
-				values_in_this_chunk * map->value_size;
-
-			uint8_t *vchunk = ADDR_OF(&value_chunks[i]);
-			memory_bfree(ctx, vchunk, chunk_size);
-
-			if (remaining_values > map->values_in_chunk) {
-				remaining_values -= map->values_in_chunk;
-			} else {
-				remaining_values = 0;
-			}
-		}
-		memory_bfree(
-			ctx,
-			value_chunks,
-			sizeof(uint8_t *) * map->values_chunk_cnt
-		);
-	}
-
-	size_t map_size =
-		sizeof(fwmap_t) + sizeof(fwmap_counter_t) * map->worker_count;
-	memory_bfree(ctx, map, map_size);
+	memory_bfree(
+		ctx,
+		map,
+		sizeof(*map) + map->worker_count * sizeof(fwmap_counter_t)
+	);
 }
 
 static inline fwmap_t *
@@ -725,27 +634,15 @@ fwmap_new(const fwmap_config_t *user_config, struct memory_context *ctx) {
 	}
 
 	if (extra_size) {
-		if (extra_size > FWMAP_CHUNK_INDEX_MAX_SIZE) {
+		if (extra_size >
+		    MEMORY_BLOCK_ALLOCATOR_MAX_SIZE / sizeof(fwmap_bucket_t)) {
 			errno = EINVAL;
 			return NULL;
 		}
 		extra_size = next_power_of_two(extra_size);
 	}
 
-	uint32_t keys_per_chunk = FWMAP_CHUNK_MAX_SIZE / config.key_size;
-	// Ceiling division: (index_size + keys_per_chunk - 1) / keys_per_chunk.
-	// But ensure at least 1 chunk even if keys_per_chunk is 0.
-	uint32_t keys_chunk_cnt =
-		(index_size + keys_per_chunk - 1) / keys_per_chunk;
-
-	uint32_t values_per_chunk = FWMAP_CHUNK_MAX_SIZE / config.value_size;
-	// Ceiling division with minimum of 1.
-	uint32_t values_chunk_cnt =
-		(index_size + values_per_chunk - 1) / values_per_chunk;
-
-	// Check for overflow.
-	if (keys_per_chunk * keys_chunk_cnt < index_size ||
-	    values_per_chunk * values_chunk_cnt < index_size) {
+	if (config.key_size == 0 || config.value_size == 0) {
 		errno = EINVAL;
 		return NULL;
 	}
@@ -792,116 +689,29 @@ fwmap_new(const fwmap_config_t *user_config, struct memory_context *ctx) {
 
 	map->index_size = index_size;
 	map->index_mask = index_size / FWMAP_BUCKET_ENTRIES - 1;
-	// Shift amount equals the number of bits set in the chunk_index_mask
-	map->buckets_chunk_shift = __builtin_popcount(FWMAP_CHUNK_INDEX_MASK);
-
 	map->extra_size = extra_size;
-	// Index 0 is reserved (interpreted as a null pointer)
+	// Index zero denotes the end of an overflow chain.
 	map->extra_free_idx = 1;
 
-	map->keys_in_chunk =
-		index_size > keys_per_chunk ? keys_per_chunk : index_size;
-	map->keys_chunk_cnt = keys_chunk_cnt;
-	map->key_cursor = 0;
-
-	map->values_in_chunk =
-		index_size > values_per_chunk ? values_per_chunk : index_size;
-	map->values_chunk_cnt = values_chunk_cnt;
-
-	size_t extra_buckets_size = 0;
-	fwmap_bucket_t **chunks = NULL;
-	fwmap_bucket_t *extra_buckets = NULL;
-	uint8_t **key_store = NULL;
-	uint8_t **value_store = NULL;
-
-	// Allocate index.
-	uint32_t chunk_count =
-		(map->index_mask >> map->buckets_chunk_shift) + 1;
-	size_t chunks_array_size = sizeof(fwmap_bucket_t *) * chunk_count;
-	if (!(chunks = memory_balloc(ctx, chunks_array_size))) {
-		errno = ENOMEM;
-		goto fail;
-	}
-	SET_OFFSET_OF(&map->buckets, chunks);
-
-	size_t index_chunk_size =
-		sizeof(fwmap_bucket_t) *
-		((map->index_mask & FWMAP_CHUNK_INDEX_MASK) + 1);
-	for (uint32_t i = 0; i < chunk_count; i++) {
-		fwmap_bucket_t *chunk = memory_balloc(ctx, index_chunk_size);
-		if (!chunk) {
-			// Stop point for the deallocation code.
-			chunks[i] = NULL;
-			errno = ENOMEM;
-			goto fail;
-		}
-		// Verify 64-byte alignment
-		assert(((uintptr_t)chunk & 63) == 0 &&
-		       "Bucket chunk must be 64-byte aligned");
-		memset(chunk, 0, index_chunk_size);
-		SET_OFFSET_OF(&chunks[i], chunk);
-	}
-
-	// Extra buckets provide additional space for chaining without adding
-	// keys and values. The map size remains limited to index_size.
-	if (extra_size > 0) {
-		extra_buckets_size = sizeof(fwmap_bucket_t) * extra_size;
-		extra_buckets = memory_balloc(ctx, extra_buckets_size);
-		if (!extra_buckets) {
-			errno = ENOMEM;
-			goto fail;
-		}
-		// Verify 64-byte alignment
-		assert(((uintptr_t)extra_buckets & 63) == 0 &&
-		       "Extra buckets must be 64-byte aligned");
-		memset(extra_buckets, 0, extra_buckets_size);
-		SET_OFFSET_OF(&map->extra_buckets, extra_buckets);
-	}
-
-	// Key/Value store.
-	// Allocate keys storage chunks array.
-	size_t key_store_array_size = sizeof(uint8_t *) * map->keys_chunk_cnt;
-	if (!(key_store = memory_balloc(ctx, key_store_array_size))) {
-		errno = ENOMEM;
-		goto fail;
-	}
-	SET_OFFSET_OF(&map->key_store, key_store);
-
-	if (fwmap_allocate_chunks(
+	if (fwmap_alloc_store(
 		    ctx,
-		    (uint8_t **)key_store,
-		    index_size,
-		    map->keys_in_chunk,
-		    map->keys_chunk_cnt,
-		    map->key_size
-	    ) == -1) {
+		    &map->buckets,
+		    map->index_mask + 1 + extra_size,
+		    sizeof(fwmap_bucket_t)
+	    ) != 0 ||
+	    fwmap_alloc_store(
+		    ctx, &map->key_store, index_size, config.key_size
+	    ) != 0 ||
+	    fwmap_alloc_store(
+		    ctx, &map->value_store, index_size, config.value_size
+	    ) != 0) {
 		goto fail;
 	}
-
-	// Allocate values storage chunks array.
-	size_t value_store_array_size =
-		sizeof(uint8_t *) * map->values_chunk_cnt;
-	if (!(value_store = memory_balloc(ctx, value_store_array_size))) {
-		errno = ENOMEM;
-		goto fail;
-	}
-	SET_OFFSET_OF(&map->value_store, value_store);
-
-	if (fwmap_allocate_chunks(
-		    ctx,
-		    value_store,
-		    index_size,
-		    map->values_in_chunk,
-		    map->values_chunk_cnt,
-		    map->value_size
-	    ) == -1) {
-		goto fail;
-	}
-
 	return map;
 
 fail:
 	fwmap_free(map, ctx);
+	errno = ENOMEM;
 	return NULL;
 }
 
@@ -938,14 +748,7 @@ fwmap_find_value_and_deadline(
 	uint16_t sig = hash >> 16;
 	sig = sig ? sig : 1;
 
-	uint32_t chunk_idx =
-		(hash & map->index_mask) >> map->buckets_chunk_shift;
-	uint32_t bucket_idx = hash & map->index_mask & FWMAP_CHUNK_INDEX_MASK;
-
-	fwmap_bucket_t *extra = ADDR_OF(&map->extra_buckets);
-	fwmap_bucket_t **chunks = ADDR_OF(&map->buckets);
-	fwmap_bucket_t *buckets = ADDR_OF(&chunks[chunk_idx]);
-	fwmap_bucket_t *bucket = &buckets[bucket_idx];
+	fwmap_bucket_t *bucket = fwmap_get_bucket(map, hash);
 
 	if (lock) {
 		rwlock_read_lock(&bucket->lock);
@@ -979,7 +782,8 @@ fwmap_find_value_and_deadline(
 		}
 
 		// Index 0 represents a null pointer
-		bucket = bucket->next ? &extra[bucket->next] : NULL;
+		bucket = bucket->next ? fwmap_get_extra(map, bucket->next)
+				      : NULL;
 	}
 	return -1;
 }
@@ -1041,14 +845,7 @@ fwmap_entry_discover(
 	uint16_t sig = hash >> 16;
 	sig = sig ? sig : 1;
 
-	uint32_t chunk_idx =
-		(hash & map->index_mask) >> map->buckets_chunk_shift;
-	uint32_t bucket_idx = hash & map->index_mask & FWMAP_CHUNK_INDEX_MASK;
-
-	fwmap_bucket_t *extra = ADDR_OF(&map->extra_buckets);
-	fwmap_bucket_t **chunks = ADDR_OF(&map->buckets);
-	fwmap_bucket_t *buckets = ADDR_OF(&chunks[chunk_idx]);
-	fwmap_bucket_t *bucket = &buckets[bucket_idx];
+	fwmap_bucket_t *bucket = fwmap_get_bucket(map, hash);
 
 	if (lock) {
 		rwlock_write_lock(&bucket->lock);
@@ -1098,7 +895,8 @@ fwmap_entry_discover(
 		}
 
 		// Index 0 represents a null pointer
-		bucket = bucket->next ? &extra[bucket->next] : NULL;
+		bucket = bucket->next ? fwmap_get_extra(map, bucket->next)
+				      : NULL;
 	}
 stop_lookup:
 	return (struct fwmap_entry_discovery){
@@ -1162,8 +960,8 @@ fwmap_entry_commit(
 
 		discovery.last_bucket->next = new_bucket_idx;
 
-		fwmap_bucket_t *extra = ADDR_OF(&map->extra_buckets);
-		fwmap_bucket_t *new_bucket = &extra[new_bucket_idx];
+		fwmap_bucket_t *new_bucket =
+			fwmap_get_extra(map, new_bucket_idx);
 		// Free extra buckets are still zero from map creation: a
 		// claimed bucket is never handed back.
 		new_bucket->next = 0;

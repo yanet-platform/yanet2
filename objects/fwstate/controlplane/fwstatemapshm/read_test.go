@@ -28,15 +28,20 @@ type writtenState struct {
 // writeStates stands for the workers of a layer that took its first slots
 // and wrote the states to theirs: an IPv4 UDP key from 10.0.0.1 to
 // 10.0.0.2:53 and an external value with the TTL in its bit field.
-func writeStates(layer *layout.Fwmap, taken uint32, states ...writtenState) {
+func writeStates(t *testing.T, layer *layout.Fwmap, taken uint32, states ...writtenState) {
+	t.Helper()
+	var views statemap.Views
+	view, err := views.Open(nil, layer)
+	require.NoError(t, err)
+	defer views.Release(layer)
 	for _, state := range states {
-		key := (*layout.Fw4StateKey)(statemap.Key(layer, state.Idx))
+		key := (*layout.Fw4StateKey)(view.Key(state.Idx))
 		*key = layout.Fw4StateKey{
 			Hdr:     layout.FwStateKeyHdr{Proto: 17, SrcPort: state.SrcPort, DstPort: 53},
 			SrcAddr: binary.NativeEndian.Uint32([]byte{10, 0, 0, 1}),
 			DstAddr: binary.NativeEndian.Uint32([]byte{10, 0, 0, 2}),
 		}
-		value := (*layout.FwStateValue)(statemap.Value(layer, state.Idx))
+		value := (*layout.FwStateValue)(view.Value(state.Idx))
 		*value = layout.FwStateValue{External: true, CreatedAt: 1, UpdatedAt: state.UpdatedAt, PacketsForward: 3}
 		var ttl [8]byte
 		binary.LittleEndian.PutUint64(ttl[:], state.TTL)
@@ -88,7 +93,7 @@ func Test_DecodeValue_ReadsTTLBitField(t *testing.T) {
 func Test_Map_ReadForward_SkipsUnwrittenAndExpired(t *testing.T) {
 	owner := newOwner(16 * datasize.MB)
 	fwMap := newMap(t, owner, "state", fwstatemapshm.KindV4, smallConfig(1))
-	writeStates(fwMap.Table().Head.Get(), 4,
+	writeStates(t, fwMap.Table().Head.Get(), 4,
 		writtenState{Idx: 0, SrcPort: 1000, UpdatedAt: 100, TTL: 50},
 		writtenState{Idx: 1, SrcPort: 1001, UpdatedAt: 100, TTL: 10},
 		writtenState{Idx: 3, SrcPort: 1003, UpdatedAt: 100, TTL: layout.FwstateTtl48Max},
@@ -137,7 +142,7 @@ func Test_Map_ReadForward_SkipsUnwrittenAndExpired(t *testing.T) {
 func Test_Map_ReadBackward_ClampsAndDescends(t *testing.T) {
 	owner := newOwner(16 * datasize.MB)
 	fwMap := newMap(t, owner, "state", fwstatemapshm.KindV4, smallConfig(1))
-	writeStates(fwMap.Table().Head.Get(), 3,
+	writeStates(t, fwMap.Table().Head.Get(), 3,
 		writtenState{Idx: 0, SrcPort: 1000, UpdatedAt: 100, TTL: 50},
 		writtenState{Idx: 1, SrcPort: 1001, UpdatedAt: 100, TTL: 50},
 		writtenState{Idx: 2, SrcPort: 1002, UpdatedAt: 100, TTL: 50},
@@ -164,7 +169,7 @@ func Test_Map_ReadBackward_ClampsAndDescends(t *testing.T) {
 func Test_Map_ReadForward_DecodesStates(t *testing.T) {
 	owner := newOwner(16 * datasize.MB)
 	fwMap := newMap(t, owner, "state", fwstatemapshm.KindV4, smallConfig(1))
-	writeStates(fwMap.Table().Head.Get(), 1, writtenState{Idx: 0, SrcPort: 1000, UpdatedAt: 100, TTL: 0xa1b2c3d4e5f6})
+	writeStates(t, fwMap.Table().Head.Get(), 1, writtenState{Idx: 0, SrcPort: 1000, UpdatedAt: 100, TTL: 0xa1b2c3d4e5f6})
 
 	entries, _, _, err := fwMap.ReadForward(0, 0, false, 120, 1)
 
@@ -187,7 +192,7 @@ func Test_Map_ReadForward_CapsBatch(t *testing.T) {
 	for idx := range states {
 		states[idx] = writtenState{Idx: uint32(idx), SrcPort: uint16(idx), UpdatedAt: 100, TTL: 50}
 	}
-	writeStates(fwMap.Table().Head.Get(), uint32(len(states)), states...)
+	writeStates(t, fwMap.Table().Head.Get(), uint32(len(states)), states...)
 
 	entries, next, more, err := fwMap.ReadForward(0, 0, false, 120, 2*fwstatemapshm.MaxCursorBatch)
 
@@ -203,7 +208,7 @@ func Test_Map_ReadForward_CapsBatch(t *testing.T) {
 func Test_Map_ReadForward_RefusesMissingLayer(t *testing.T) {
 	owner := newOwner(16 * datasize.MB)
 	fwMap := newMap(t, owner, "state", fwstatemapshm.KindV4, smallConfig(1))
-	writeStates(fwMap.Table().Head.Get(), 1, writtenState{Idx: 0, SrcPort: 1000, UpdatedAt: 100, TTL: 50})
+	writeStates(t, fwMap.Table().Head.Get(), 1, writtenState{Idx: 0, SrcPort: 1000, UpdatedAt: 100, TTL: 50})
 	require.NoError(t, fwMap.InsertLayer(1024, 64, 1))
 
 	_, _, _, err := fwMap.ReadForward(2, 0, false, 120, 10)

@@ -15,6 +15,7 @@ import (
 
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/statemap"
 )
@@ -57,11 +58,6 @@ func (m *layerMemory) used() uint64 {
 	return m.Context.BallocSize - m.Context.BfreeSize
 }
 
-// blocks returns how many blocks the memory's context holds.
-func (m *layerMemory) blocks() uint64 {
-	return m.Context.BallocCount - m.Context.BfreeCount
-}
-
 // fw4Config returns the configuration of an IPv4 fwstate layer of the
 // index, overflow buckets and workers, with a given seed.
 func fw4Config(index, extra uint32, workers uint16) statemap.Config {
@@ -98,18 +94,11 @@ func zeroed(address unsafe.Pointer, size uintptr) bool {
 	return true
 }
 
-// Test_NewLayer_BuildsCGeometry verifies that a layer rounds its index and
-// overflow buckets, cuts its stores into chunks and takes header, chunk
-// arrays and chunks of the sizes and counts fwmap_new does, every block
-// but the chunk arrays zeroed.
+// Test_NewLayer_BuildsCGeometry verifies the rounded capacities of a layer
+// and that all slots and worker counters start empty.
 func Test_NewLayer_BuildsCGeometry(t *testing.T) {
 	type geometry struct {
-		Index, Mask, Extra          uint32
-		KeysInChunk, KeyChunks      uint32
-		ValuesInChunk, ValueChunks  uint32
-		Header, BucketChunk         uint64
-		BucketChunks                uint64
-		KeyChunkSizes, ValueChunkSz []uint64
+		Index, Mask, Extra uint32
 	}
 	cases := []struct {
 		name   string
@@ -120,60 +109,37 @@ func Test_NewLayer_BuildsCGeometry(t *testing.T) {
 		{
 			name: "zero index and no overflow, ipv4, one worker", arena: datasize.MB,
 			config: fw4Config(0, 0, 1),
-			want: geometry{
-				Index: 16, Mask: 3, KeysInChunk: 16, KeyChunks: 1, ValuesInChunk: 16, ValueChunks: 1,
-				Header: 192, BucketChunk: 256, BucketChunks: 1, KeyChunkSizes: []uint64{256}, ValueChunkSz: []uint64{640},
-			},
+			want:   geometry{Index: 16, Mask: 3},
 		},
 		{
 			name: "index one and one overflow bucket, ipv6, two workers", arena: datasize.MB,
 			config: fw6Config(1, 1, 2),
-			want: geometry{
-				Index: 16, Mask: 3, Extra: 1, KeysInChunk: 16, KeyChunks: 1, ValuesInChunk: 16, ValueChunks: 1,
-				Header: 256, BucketChunk: 256, BucketChunks: 1, KeyChunkSizes: []uint64{640}, ValueChunkSz: []uint64{640},
-			},
+			want:   geometry{Index: 16, Mask: 3, Extra: 1},
 		},
 		{
 			name: "index 16 and 1,000 overflow buckets, ipv4, 64 workers", arena: datasize.MB,
 			config: fw4Config(16, 1000, 64),
-			want: geometry{
-				Index: 16, Mask: 3, Extra: 1024, KeysInChunk: 16, KeyChunks: 1, ValuesInChunk: 16, ValueChunks: 1,
-				Header: 4224, BucketChunk: 256, BucketChunks: 1, KeyChunkSizes: []uint64{256}, ValueChunkSz: []uint64{640},
-			},
+			want:   geometry{Index: 16, Mask: 3, Extra: 1024},
 		},
 		{
 			name: "index 1,000, ipv6, two workers", arena: datasize.MB,
 			config: fw6Config(1000, 0, 2),
-			want: geometry{
-				Index: 1024, Mask: 255, KeysInChunk: 1024, KeyChunks: 1, ValuesInChunk: 1024, ValueChunks: 1,
-				Header: 256, BucketChunk: 16384, BucketChunks: 1, KeyChunkSizes: []uint64{40960}, ValueChunkSz: []uint64{40960},
-			},
+			want:   geometry{Index: 1024, Mask: 255},
 		},
 		{
 			name: "fwstate's default index and overflow, ipv4, two workers", arena: 192 * datasize.MB,
 			config: fw4Config(1<<20, 1024, 2),
-			want: geometry{
-				Index: 1 << 20, Mask: 1<<18 - 1, Extra: 1024, KeysInChunk: 1 << 20, KeyChunks: 1,
-				ValuesInChunk: 1 << 20, ValueChunks: 1, Header: 256, BucketChunk: 16 << 20, BucketChunks: 1,
-				KeyChunkSizes: []uint64{16 << 20}, ValueChunkSz: []uint64{40 << 20},
-			},
+			want:   geometry{Index: 1 << 20, Mask: 1<<18 - 1, Extra: 1024},
 		},
 		{
 			name: "the most overflow buckets", arena: 136 * datasize.MB,
 			config: fw4Config(16, 1<<20, 1),
-			want: geometry{
-				Index: 16, Mask: 3, Extra: 1 << 20, KeysInChunk: 16, KeyChunks: 1, ValuesInChunk: 16, ValueChunks: 1,
-				Header: 192, BucketChunk: 256, BucketChunks: 1, KeyChunkSizes: []uint64{256}, ValueChunkSz: []uint64{640},
-			},
+			want:   geometry{Index: 16, Mask: 3, Extra: 1 << 20},
 		},
 		{
-			name: "keys over two chunks", arena: 200 * datasize.MB,
+			name: "large key array", arena: 200 * datasize.MB,
 			config: statemap.Config{KeySize: 32768, ValueSize: 1, HashSeed: 7, WorkerCount: 1, IndexSize: 4096},
-			want: geometry{
-				Index: 4096, Mask: 1023, KeysInChunk: 2048, KeyChunks: 2, ValuesInChunk: 4096, ValueChunks: 1,
-				Header: 192, BucketChunk: 65536, BucketChunks: 1,
-				KeyChunkSizes: []uint64{64 << 20, 64 << 20}, ValueChunkSz: []uint64{4096},
-			},
+			want:   geometry{Index: 4096, Mask: 1023},
 		},
 	}
 	for _, tc := range cases {
@@ -186,46 +152,27 @@ func Test_NewLayer_BuildsCGeometry(t *testing.T) {
 			want := tc.want
 			require.Equal(t, want.Index, layer.IndexSize)
 			require.Equal(t, want.Mask, layer.IndexMask)
-			require.Equal(t, uint16(20), layer.BucketsChunkShift)
 			require.Equal(t, want.Extra, layer.ExtraSize)
 			require.Equal(t, uint32(1), layer.ExtraFreeIdx)
-			require.Equal(t, want.KeysInChunk, layer.KeysInChunk)
-			require.Equal(t, want.KeyChunks, layer.KeysChunkCnt)
-			require.Equal(t, want.ValuesInChunk, layer.ValuesInChunk)
-			require.Equal(t, want.ValueChunks, layer.ValuesChunkCnt)
+			require.Equal(t, (uint64(want.Mask)+1+uint64(want.Extra))*uint64(unsafe.Sizeof(layout.FwmapBucket{})), layer.Buckets.ElemLen)
+			require.Equal(t, uint64(want.Index)*uint64(tc.config.KeySize), layer.KeyStore.ElemLen)
+			require.Equal(t, uint64(want.Index)*uint64(tc.config.ValueSize), layer.ValueStore.ElemLen)
 			require.Equal(t, tc.config.KeySize, layer.KeySize)
 			require.Equal(t, tc.config.ValueSize, layer.ValueSize)
 			require.Equal(t, tc.config.WorkerCount, layer.WorkerCount)
 			require.Zero(t, layer.KeyCursor)
 			require.True(t, layer.Next.IsNil())
 
-			bytes := want.Header + 8*want.BucketChunks + want.BucketChunk*want.BucketChunks +
-				64*uint64(want.Extra) + 8*uint64(want.KeyChunks) + 8*uint64(want.ValueChunks)
-			blocks := 4 + want.BucketChunks + uint64(len(want.KeyChunkSizes)+len(want.ValueChunkSz))
-			if want.Extra > 0 {
-				blocks++
-			}
-			for _, size := range append(want.KeyChunkSizes, want.ValueChunkSz...) {
-				bytes += size
-			}
-			require.Equal(t, bytes, memory.used())
-			require.Equal(t, blocks, memory.blocks())
-
-			require.True(t, zeroed(unsafe.Pointer(&layer.Counters(int(layer.WorkerCount))[0]), uintptr(want.Header)-unsafe.Sizeof(*layer)))
-			bucketChunks := unsafe.Slice(layer.Buckets.Get(), want.BucketChunks)
-			for idx := range bucketChunks {
-				require.True(t, zeroed(unsafe.Pointer(bucketChunks[idx].Get()), uintptr(want.BucketChunk)))
-			}
-			if want.Extra > 0 {
-				require.True(t, zeroed(unsafe.Pointer(layer.ExtraBuckets.Get()), 64*uintptr(want.Extra)))
-			}
-			keyChunks := unsafe.Slice(layer.KeyStore.Get(), want.KeyChunks)
-			for idx := range keyChunks {
-				require.True(t, zeroed(unsafe.Pointer(keyChunks[idx].Get()), uintptr(want.KeyChunkSizes[idx])))
-			}
-			valueChunks := unsafe.Slice(layer.ValueStore.Get(), want.ValueChunks)
-			for idx := range valueChunks {
-				require.True(t, zeroed(unsafe.Pointer(valueChunks[idx].Get()), uintptr(want.ValueChunkSz[idx])))
+			require.Equal(t, memory.used(), statemap.LayerStats(layer).MemoryUsed)
+			counters := layer.Counters(int(layer.WorkerCount))
+			require.True(t, zeroed(unsafe.Pointer(&counters[0]), uintptr(len(counters))*unsafe.Sizeof(counters[0])))
+			require.Zero(t, uintptr(unsafe.Pointer(layer.Buckets.Extents.Get().Block.Get()))%uintptr(layout.FwmapBucketAlign))
+			for _, store := range []*layout.ShmVmapDesc{&layer.Buckets, &layer.KeyStore, &layer.ValueStore} {
+				extents := (*shm.VSlice[byte])(unsafe.Pointer(store)).ExtentTable()
+				require.NotEmpty(t, extents)
+				for idx := range extents {
+					require.True(t, zeroed(unsafe.Pointer(extents[idx].Block.Get()), uintptr(extents[idx].Bytes)))
+				}
 			}
 
 			statemap.FreeLayer(&memory.Context, layer)
@@ -278,7 +225,7 @@ func Test_NewLayer_WritesFunctionIDs(t *testing.T) {
 }
 
 // Test_NewLayer_RefusesBeforeAllocating verifies that an index rounding
-// above the largest, more overflow buckets than one chunk holds and no
+// above the largest, too many overflow buckets and no
 // workers are refused as an invalid layer before anything is allocated,
 // while the largest index and overflow count pass the check.
 func Test_NewLayer_RefusesBeforeAllocating(t *testing.T) {
@@ -290,6 +237,8 @@ func Test_NewLayer_RefusesBeforeAllocating(t *testing.T) {
 		{name: "largest 32-bit index", config: fw4Config(1<<32-1, 0, 1)},
 		{name: "overflow buckets above 2^20", config: fw4Config(16, 1<<20+1, 1)},
 		{name: "no workers", config: fw4Config(16, 0, 0)},
+		{name: "empty key", config: statemap.Config{ValueSize: 8, WorkerCount: 1}},
+		{name: "empty value", config: statemap.Config{KeySize: 8, WorkerCount: 1}},
 		{name: "unknown random function", config: statemap.Config{KeySize: 8, ValueSize: 8, WorkerCount: 1, RandFunction: 99}},
 	}
 	for _, tc := range cases {
@@ -428,26 +377,75 @@ func printSeeds(t *testing.T, count string, randFunction uint64) {
 	}
 }
 
-// Test_Key_AddressesSlotsAcrossChunks verifies that key and value slots
-// are found in the chunk holding their index, and none past the index.
-func Test_Key_AddressesSlotsAcrossChunks(t *testing.T) {
-	memory := newLayerMemory(t, 200*datasize.MB)
-	layer, err := statemap.NewLayer(&memory.Context, statemap.Config{KeySize: 32768, ValueSize: 1, HashSeed: 7, WorkerCount: 1, IndexSize: 4096})
+// Test_NewLayer_UsesWholePages verifies that the allocator charges only
+// the pages for a dense key array even when a key straddles two blocks.
+func Test_NewLayer_UsesWholePages(t *testing.T) {
+	memory := newLayerMemory(t, 192*datasize.MB)
+	config := statemap.Config{
+		IndexSize: 1 << 21, KeySize: 40, ValueSize: 1,
+		PageSize: 2 << 20, WorkerCount: 1, HashSeed: 7,
+	}
+	free := shmalloc.FreeSize(&memory.Allocator)
+	layer, err := statemap.NewLayer(&memory.Context, config)
 	require.NoError(t, err)
-	defer statemap.FreeLayer(&memory.Context, layer)
-	keyChunks := unsafe.Slice(layer.KeyStore.Get(), 2)
-	values := layer.ValueStore.Get().Get()
-
-	require.Equal(t, unsafe.Pointer(keyChunks[0].Get()), statemap.Key(layer, 0))
-	require.Equal(t, unsafe.Add(unsafe.Pointer(keyChunks[0].Get()), 2047*32768), statemap.Key(layer, 2047))
-	require.Equal(t, unsafe.Pointer(keyChunks[1].Get()), statemap.Key(layer, 2048))
-	require.Equal(t, unsafe.Add(unsafe.Pointer(values), 4095), statemap.Value(layer, 4095))
-	require.Nil(t, statemap.Key(layer, 4096))
-	require.Nil(t, statemap.Value(layer, 4096))
+	// 80 MiB of keys, 2 MiB of values, 32 MiB of buckets, and metadata.
+	require.Less(t, free-shmalloc.FreeSize(&memory.Allocator), uintptr(115<<20))
+	require.Equal(t, memory.used(), statemap.LayerStats(layer).MemoryUsed)
+	statemap.FreeLayer(&memory.Context, layer)
+	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator))
 }
 
-// Benchmark_NewLayer measures building an IPv4 layer of fwstate's default
-// size; each build is freed outside the measurement.
+// Test_Views_UnmappedLayers verifies that layers on a backing page
+// larger than the allocator supports can still address every record.
+func Test_Views_UnmappedLayers(t *testing.T) {
+	for _, page := range []uint64{0, 1 << 30} {
+		memory := newLayerMemory(t, 192*datasize.MB)
+		config := statemap.Config{PageSize: page, KeySize: 40, ValueSize: 1, HashSeed: 7, WorkerCount: 1, IndexSize: 1 << 21}
+		layer, err := statemap.NewLayer(&memory.Context, config)
+		require.NoError(t, err)
+		var views statemap.Views
+		view, err := views.Open(nil, layer)
+		require.NoError(t, err)
+		const boundary = uint32(shmalloc.MaxSize / 40)
+		for _, idx := range []uint32{0, boundary - 1, boundary, layer.IndexSize - 1} {
+			*(*uint32)(view.Key(idx)) = idx + 1
+			*(*byte)(view.Value(idx)) = byte(idx + 1)
+		}
+		for _, idx := range []uint32{0, boundary - 1, boundary, layer.IndexSize - 1} {
+			require.Equal(t, idx+1, *(*uint32)(view.Key(idx)))
+			require.Equal(t, byte(idx+1), *(*byte)(view.Value(idx)))
+		}
+		require.Nil(t, view.Key(layer.IndexSize))
+		require.Nil(t, view.Value(layer.IndexSize))
+		views.Release(layer)
+		statemap.FreeLayer(&memory.Context, layer)
+		require.Zero(t, memory.used())
+	}
+}
+
+// Test_Views_LayerLifetime verifies that readers share a single view
+// until the owner releases the layer.
+func Test_Views_LayerLifetime(t *testing.T) {
+	memory := newLayerMemory(t, datasize.MB)
+	layer, err := statemap.NewLayer(&memory.Context, fw4Config(16, 1, 1))
+	require.NoError(t, err)
+	defer statemap.FreeLayer(&memory.Context, layer)
+
+	var views statemap.Views
+	first, err := views.Open(nil, layer)
+	require.NoError(t, err)
+	again, err := views.Open(nil, layer)
+	require.NoError(t, err)
+	require.Same(t, first, again)
+	views.Release(layer)
+
+	reopened, err := views.Open(nil, layer)
+	require.NoError(t, err)
+	require.NotSame(t, first, reopened)
+	views.Release(layer)
+}
+
+// Benchmark_NewLayer measures building a fresh IPv4 layer.
 func Benchmark_NewLayer(b *testing.B) {
 	memory := newLayerMemory(b, 192*datasize.MB)
 	config := fw4Config(1<<20, 1024, 1)

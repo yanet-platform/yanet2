@@ -23,6 +23,7 @@ const objectType = "l3b_session_table"
 // serializes use, publication and destruction. Readers stop before teardown.
 type SessionTable struct {
 	object *layout.L3bSessionTableObject
+	views  statemap.Views
 }
 
 // NewSessionTable builds a table whose zero sizes select the C defaults.
@@ -66,6 +67,7 @@ func NewSessionTable(owner *agent.Agent, name string, workerCount uint16, indexS
 		shmalloc.ContextFree(context, unsafe.Pointer(object), size)
 		return nil, err
 	}
+	config.PageSize = object.CpObject.Entity.Vmaps.PageSize
 	if err := statemap.InsertLayer(&object.Table, &object.CpObject.Entity.MemoryContext, config); err != nil {
 		cpconfig.FiniObject(&object.CpObject)
 		shmalloc.ContextFree(context, unsafe.Pointer(object), size)
@@ -95,6 +97,8 @@ func (m *SessionTable) Free() error {
 	}
 	owner := m.object.CpObject.Entity.Agent.Get()
 	context := &m.object.CpObject.Entity.MemoryContext
+	m.views.Release(m.object.Table.Stale.Get())
+	m.views.Release(m.object.Table.Head.Get())
 	statemap.FreeStale(&m.object.Table, context)
 	for layer := m.object.Table.Head.Get(); layer != nil; {
 		next := layer.Next.Get()

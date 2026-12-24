@@ -3,6 +3,7 @@
 package fwstatemapshm_test
 
 import (
+	"errors"
 	"net"
 	"testing"
 	"time"
@@ -43,8 +44,13 @@ func host(address string) []xnetip.Contiguous[xnetip.Network4] {
 // what it finds none for.
 func newStateDataplane(t *testing.T) *stateDataplane {
 	t.Helper()
+	return stateDataplaneWithMemory(t, 32*datasize.MB)
+}
+
+func stateDataplaneWithMemory(t *testing.T, memorySize datasize.ByteSize) *stateDataplane {
+	t.Helper()
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
-		CPMemory:    uint64(128 * datasize.MB),
+		CPMemory:    uint64(memorySize + 96*datasize.MB),
 		Devices:     []string{"port0"},
 		Modules:     []string{"acl", "fwstate"},
 		DeviceTypes: []string{"plain"},
@@ -52,7 +58,7 @@ func newStateDataplane(t *testing.T) *stateDataplane {
 	})
 	instance := dataplane.Instance()
 	deliver := cpconfig.WithDelivery(dataplane.Deliver)
-	owner, err := agent.Attach(instance, "owner", uint64(32*datasize.MB))
+	owner, err := agent.Attach(instance, "owner", uint64(memorySize))
 	require.NoError(t, err)
 	memory := &stateDataplane{Dataplane: dataplane, start: time.Unix(1000, 0)}
 	require.NoError(t, dataplane.SetTime(memory.start))
@@ -151,8 +157,7 @@ func Test_Map_ServesStateAcrossLayers(t *testing.T) {
 	reverse(2 * time.Second)
 	require.Equal(t, uint64(1), dataplane.aclCount(t, "acl_action_check_pass"))
 
-	require.NoError(t, dataplane.fwMap.InsertLayer(1024, 64, 1))
-	dataplane.barrier(t)
+	require.NoError(t, dataplane.fwMap.InsertLayer(1024, 64, 1, cpconfig.WithDelivery(dataplane.Deliver)))
 	reverse(3 * time.Second)
 	require.Equal(t, uint64(2), dataplane.aclCount(t, "acl_action_check_pass"), "the state is found behind the new layer")
 
@@ -162,10 +167,180 @@ func Test_Map_ServesStateAcrossLayers(t *testing.T) {
 	dataplane.barrier(t)
 	dataplane.fwMap.UnlinkStaleLayers(expired)
 	dataplane.barrier(t)
+	retired := dataplane.fwMap.Table().Stale.Get()
+	require.NotNil(t, retired)
+	require.Zero(t, retired.DpRefcnt)
+	require.Zero(t, retired.Buckets.AbsView)
+	require.Zero(t, retired.KeyStore.AbsView)
+	require.Zero(t, retired.ValueStore.AbsView)
 	dataplane.fwMap.FreeStaleLayers()
 	require.Equal(t, uint32(1), dataplane.fwMap.Stats().LayerCount)
 
 	reverse(31 * time.Second)
 	require.Equal(t, uint64(3), dataplane.aclCount(t, "acl_action_check_pass"), "the refreshed state is found in the new layer")
 	require.Equal(t, uint64(1), dataplane.aclCount(t, "acl_action_check_miss"))
+}
+
+// Test_Map_RefusedLayer verifies that an invalid pending store leaves
+// the previous head mounted and usable.
+func Test_Map_RefusedLayer(t *testing.T) {
+	dataplane := newStateDataplane(t)
+	m := dataplane.fwMap
+	table := m.Table()
+	head := table.Head.Get()
+	generation := m.Generation()
+	heldBefore := held(objectContext(m))
+	dataplane.round(t, time.Second, "10.0.0.1", 1000, "10.0.0.2", 53)
+	refuse := cpconfig.WithDelivery(func(dp *layout.DpConfig, gen *layout.CpConfigGen) error {
+		require.Same(t, head, table.Head.Get())
+		candidate := table.Pending.Get()
+		require.NotNil(t, candidate)
+		candidate.ValueStore.ElemLen++
+		return dataplane.Deliver(dp, gen)
+	})
+	require.Error(t, m.InsertLayer(2048, 64, 1, refuse))
+	require.True(t, table.Pending.IsNil())
+	require.Same(t, head, table.Head.Get())
+	require.Equal(t, generation, m.Generation())
+	require.Equal(t, heldBefore, held(objectContext(m)))
+	dataplane.round(t, 2*time.Second, "10.0.0.2", 53, "10.0.0.1", 1000)
+	require.Equal(t, uint64(1), dataplane.aclCount(t, "acl_action_check_pass"))
+}
+
+// Test_Map_MountsSplitLayer verifies that both processes read and write
+// the same records across a block boundary, with and without remapping.
+func Test_Map_MountsSplitLayer(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		pageSize uint64
+	}{
+		{name: "mounted"},
+		{name: "2 MiB page alignment", pageSize: 2 << 20},
+		{name: "page larger than allocator blocks", pageSize: 1 << 30},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkSplitLayer(t, tc.pageSize)
+		})
+	}
+}
+
+// checkSplitLayer selects the allocator geometry before building a layer.
+func checkSplitLayer(t *testing.T, pageSize uint64) {
+	dataplane := stateDataplaneWithMemory(t, 320*datasize.MB)
+	m := dataplane.fwMap
+	if pageSize != 0 {
+		m.Object().Entity.Vmaps.PageSize = pageSize
+	}
+	require.NoError(t, m.InsertLayer(1<<21, 64, 1, cpconfig.WithDelivery(dataplane.Deliver)))
+	head := m.Table().Head.Get()
+	require.NotZero(t, head.DpRefcnt)
+	if pageSize <= 2<<20 {
+		require.NotZero(t, head.Buckets.AbsView)
+		require.NotZero(t, head.KeyStore.AbsView)
+		require.NotZero(t, head.ValueStore.AbsView)
+	} else {
+		require.Zero(t, head.ValueStore.AbsView)
+	}
+	// The allocator can put the smaller block first. Position the
+	// idle harness at the actual split and exercise both neighbours.
+	first := head.ValueStore.Extents.Get()
+	width := uint32(head.ValueSize)
+	if head.ValueStore.AbsView != 0 {
+		require.NotZero(t, first.Bytes%width)
+	}
+	boundary := first.Bytes / width
+	require.Positive(t, boundary)
+	require.Less(t, boundary+1, head.IndexSize)
+	head.KeyCursor = boundary - 1
+	for port := uint16(1000); port <= 1002; port++ {
+		after := time.Duration(port-1000) * 2 * time.Second
+		dataplane.round(t, after+time.Second, "10.0.0.1", port, "10.0.0.2", 53)
+		dataplane.round(t, after+2*time.Second, "10.0.0.2", 53, "10.0.0.1", port)
+	}
+	require.Equal(t, boundary+2, head.KeyCursor)
+	require.Equal(t, uint64(3), dataplane.aclCount(t, "acl_action_check_pass"))
+	for range 2 {
+		entries, _, _, err := m.ReadForward(0, int64(boundary-1), true, 0, 3)
+		require.NoError(t, err)
+		require.Len(t, entries, 3)
+		for idx, entry := range entries {
+			require.Equal(t, uint32(1000+idx), entry.Key.SrcPort)
+			require.Equal(t, uint64(1), entry.Value.PacketsBackward)
+		}
+	}
+
+	// Retire the borrowed mapping through the same barriers as a live map.
+	require.NoError(t, m.InsertLayer(1024, 64, 1, cpconfig.WithDelivery(dataplane.Deliver)))
+	dataplane.barrier(t)
+	m.UnlinkStaleLayers(^uint64(0))
+	m.UnlinkStaleLayers(^uint64(0))
+	dataplane.barrier(t)
+	require.Zero(t, head.DpRefcnt)
+	m.FreeStaleLayers()
+	require.Equal(t, uint32(1), m.Stats().LayerCount)
+}
+
+// Test_Map_RefusesUnusedLayer verifies that a generation check can
+// refuse a layer even before any module links to the object.
+func Test_Map_RefusesUnusedLayer(t *testing.T) {
+	dp := nativetest.NewDataplane(t, nativetest.Config{Workers: 2, Modules: []string{"blackhole"}, ObjectTypes: []string{"fwstate_map_v4"}})
+	owner := dp.AttachAgent(t, "owner", 16<<20)
+	m, err := fwstatemapshm.NewMap(owner, "unused", fwstatemapshm.KindV4, smallConfig(2))
+	require.NoError(t, err)
+	deliver := cpconfig.WithDelivery(dp.Deliver)
+	require.NoError(t, cpconfig.UpdateObjects(dp.Instance(), []*layout.CpObject{m.Object()}, deliver))
+	require.Zero(t, m.Object().Entity.DpRefcnt)
+	before, head, generation := held(objectContext(m)), m.Table().Head.Get(), m.Generation()
+	refused := errors.New("refuse layer")
+	check := cpconfig.WithGenerationCheck(func(*layout.CpConfigGen, *layout.CpConfigGen) error { return refused })
+	require.ErrorIs(t, m.InsertLayer(2048, 64, 2, deliver, check), refused)
+	require.Same(t, head, m.Table().Head.Get())
+	require.True(t, m.Table().Pending.IsNil())
+	require.Equal(t, generation, m.Generation())
+	require.Equal(t, before, held(objectContext(m)))
+}
+
+// Test_Map_RefusedNAT64Layer verifies that refusing the second table
+// also releases the first candidate and leaves both heads unchanged.
+func Test_Map_RefusedNAT64Layer(t *testing.T) {
+	dp := nativetest.NewDataplane(t, nativetest.Config{Workers: 2, Modules: []string{"blackhole"}, ObjectTypes: []string{"nat64state_map"}})
+	owner := dp.AttachAgent(t, "owner", 16<<20)
+	m, err := fwstatemapshm.NewMap(owner, "nat", fwstatemapshm.KindNAT64, smallConfig(2))
+	require.NoError(t, err)
+	deliver := cpconfig.WithDelivery(dp.Deliver)
+	require.NoError(t, cpconfig.UpdateObjects(dp.Instance(), []*layout.CpObject{m.Object()}, deliver))
+	module, err := cpconfig.NewBlackhole(owner, "link")
+	require.NoError(t, err)
+	_, err = cpconfig.LinkObject(module, m.Kind().ObjectType(), m.Name())
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateModules(dp.Instance(), []*layout.CpModule{module}, deliver))
+	tables := m.Tables()
+	heads := []*layout.Fwmap{tables[0].Head.Get(), tables[1].Head.Get()}
+	before := held(objectContext(m))
+	generation := m.Generation()
+	refuse := cpconfig.WithDelivery(func(config *layout.DpConfig, gen *layout.CpConfigGen) error {
+		lan := tables[0].Pending.Get()
+		wan := tables[1].Pending.Get()
+		require.NotNil(t, lan)
+		require.NotNil(t, wan)
+		wan.KeyStore.ElemLen++
+		err := dp.Deliver(config, gen)
+		require.Zero(t, lan.DpRefcnt)
+		require.Zero(t, lan.KeyStore.AbsView)
+		return err
+	})
+	require.Error(t, m.InsertLayer(2048, 64, 2, refuse))
+	require.Equal(t, generation, m.Generation())
+	require.Equal(t, before, held(objectContext(m)))
+	for idx, table := range tables {
+		require.Same(t, heads[idx], table.Head.Get())
+		require.True(t, table.Pending.IsNil())
+		require.NotZero(t, heads[idx].KeyStore.AbsView)
+	}
+	require.NoError(t, m.InsertLayer(2048, 64, 2, deliver))
+	require.Equal(t, generation+2, m.Generation())
+	for idx, table := range tables {
+		require.Same(t, heads[idx], table.Head.Get().Next.Get())
+		require.NotZero(t, table.Head.Get().KeyStore.AbsView)
+	}
 }

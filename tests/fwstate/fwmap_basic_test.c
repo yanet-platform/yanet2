@@ -47,26 +47,6 @@ setup_test_config(
 }
 
 /*
- * Verify compile-time constants and invariants.
- */
-static void
-verify_constants(void) {
-	printf("\n--- Constants Verification ---\n");
-	/* Bucket size must match struct size exactly */
-	assert(FWMAP_BUCKET_SIZE == sizeof(fwmap_bucket_t));
-
-	/* Chunk index max size must be power of 2 for efficient masking */
-	assert(next_power_of_two(FWMAP_CHUNK_INDEX_MAX_SIZE) ==
-	       FWMAP_CHUNK_INDEX_MAX_SIZE);
-
-	/* Chunk mask must be one less than a power of 2 */
-	assert(next_power_of_two(FWMAP_CHUNK_INDEX_MASK + 1) ==
-	       FWMAP_CHUNK_INDEX_MASK + 1);
-
-	printf("  Constants verification passed\n");
-}
-
-/*
  * Test basic map lifecycle: creation, insertion, retrieval, update, and
  * cleanup.
  */
@@ -387,46 +367,26 @@ test_entry_access(void *arena) {
 	printf("  Entry access test passed\n");
 }
 
-/*
- * Test map capacity limits across multiple chunks.
- * Uses large keys/values to force chunking, then fills to near capacity.
- */
+// Exercise reads and updates with large key and value arrays.
 static void
 test_capacity_limits(void *arena) {
 	printf("\n--- Capacity Limits Test ---\n");
 	struct memory_context *ctx =
 		init_context_from_arena(arena, ARENA_SIZE, "capacity");
 
-	/*
-	 * Strategy: Use 2KB keys and 4KB values to force chunking.
-	 * MEMORY_BLOCK_ALLOCATOR_MAX_SIZE = 64MB
-	 * - Keys: 64MB / 2KB = 32K per chunk
-	 * - Values: 64MB / 4KB = 16K per chunk
-	 * Use 40K capacity to span 2 key chunks and 3 value chunks.
-	 * Total: 40K × 6KB = 240MB, fits in 400MB arena.
-	 */
 	fwmap_config_t cfg;
-	memset(&cfg, 0, sizeof(cfg));
-	cfg.key_size = 2048;   /* 2KB keys */
-	cfg.value_size = 4096; /* 4KB values */
+	setup_test_config(&cfg, 40000, 4000);
+	cfg.key_size = 2048;
+	cfg.value_size = 4096;
 	cfg.hash_seed = 0x42;
-	cfg.worker_count = 1;
-	cfg.hash_fn_id = FWMAP_HASH_FNV1A;
-	cfg.key_equal_fn_id = FWMAP_KEY_EQUAL_DEFAULT;
-	cfg.rand_fn_id = FWMAP_RAND_LCG;
-	cfg.index_size = 40000;
-	cfg.extra_bucket_count =
-		4000; /* Extra buckets for collision handling */
 
 	fwmap_t *map = fwmap_new(&cfg, ctx);
 	assert(map != NULL);
 
-	printf("    Chunks: %u keys, %u values (extra buckets: %u)\n",
-	       map->keys_chunk_cnt,
-	       map->values_chunk_cnt,
-	       map->extra_size);
-	assert(map->keys_chunk_cnt >= 2);
-	assert(map->values_chunk_cnt >= 2);
+	const size_t capacity = map->index_size;
+	printf("    Keys: %zu bytes, values: %zu bytes\n",
+	       capacity * map->key_size,
+	       capacity * map->value_size);
 
 	/* Allocate buffers once */
 	char *key_buf = malloc(cfg.key_size);
@@ -434,11 +394,12 @@ test_capacity_limits(void *arena) {
 	assert(key_buf && val_buf);
 
 	/* Fill to 90% capacity */
-	const size_t target = (size_t)(cfg.index_size * 0.9);
+	const size_t target = (capacity * 9 + 9) / 10;
 	size_t inserted = 0;
 	size_t failed = 0;
+	size_t last_key = 0;
 
-	for (size_t i = 0; i < cfg.index_size; i++) {
+	for (size_t i = 0; i < capacity && inserted < target; i++) {
 		memset(key_buf, 0, cfg.key_size);
 		memset(val_buf, 0, cfg.value_size);
 		*(uint64_t *)key_buf = i;
@@ -448,24 +409,22 @@ test_capacity_limits(void *arena) {
 			map, WORKER_ID, now, DEFAULT_TTL, key_buf, val_buf, NULL
 		);
 		if (ret >= 0) {
+			last_key = i;
 			inserted++;
-			if (inserted >= target) {
-				break;
-			}
 		} else {
 			failed++;
 		}
 	}
 
-	size_t fill_pct = (inserted * 100) / cfg.index_size;
-	printf("    Filled: %zu/%u entries (%zu%%, %zu failed)\n",
+	size_t fill_pct = (inserted * 100) / capacity;
+	printf("    Filled: %zu/%zu entries (%zu%%, %zu failed)\n",
 	       inserted,
-	       cfg.index_size,
+	       capacity,
 	       fill_pct,
 	       failed);
 	assert(fill_pct >= 85); /* Must achieve at least 85% fill rate */
 
-	/* Verify sample entries from different chunks */
+	/* Verify sample entries across the key range. */
 	size_t verified = 0;
 	for (size_t i = 0; i < inserted; i += 2000) {
 		memset(key_buf, 0, cfg.key_size);
@@ -483,7 +442,7 @@ test_capacity_limits(void *arena) {
 	/* Test update at high capacity */
 	memset(key_buf, 0, cfg.key_size);
 	memset(val_buf, 0, cfg.value_size);
-	*(uint64_t *)key_buf = 1000;
+	*(uint64_t *)key_buf = last_key;
 	*(uint64_t *)val_buf = 999999;
 
 	int ret = fwmap_put(
@@ -497,6 +456,7 @@ test_capacity_limits(void *arena) {
 	assert(*(uint64_t *)updated == 999999);
 
 	fwmap_stats_t stats = fwmap_get_stats(map);
+	assert(stats.total_elements == inserted);
 	printf("    Stats: %lu entries, %u max chain, %zu bytes\n",
 	       stats.total_elements,
 	       stats.max_chain_length,
@@ -558,7 +518,6 @@ main(void) {
 
 	printf("%s%sRunning test suite...%s\n", C_BOLD, C_BLUE, C_RESET);
 
-	verify_constants();
 	test_overwrite(arena);
 	test_lifecycle(arena);
 	test_bulk_operations(arena);

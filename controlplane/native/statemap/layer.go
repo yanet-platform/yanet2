@@ -4,12 +4,11 @@
 // maps and grows and reclaims their layer chains, without cgo, as
 // lib/statemap does.
 //
-// A layer is a hash index of buckets in chunks, the overflow buckets its
-// chains take, and the key and value stores in chunks, under a header
-// with one counter block per worker. A table is a chain of layers, the
-// newest the one workers write to, and a chain of stale layers awaiting
-// their release. The layer's functions are named by their registry ids,
-// which the dataplane resolves itself.
+// A layer owns three virtual slices for buckets, keys and values, plus
+// one counter block per worker. Overflow buckets follow the index in
+// the same slice. A table has one chain of layers, newest first, and
+// another of stale layers awaiting release. The layer's functions are
+// named by their registry ids, which the dataplane resolves itself.
 package statemap
 
 import (
@@ -23,28 +22,23 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
 const (
-	// chunkMaxSize is the largest block a layer's chunk takes.
-	chunkMaxSize = uint64(layout.MemoryBlockAllocatorMaxSize)
-	headerSize   = unsafe.Sizeof(layout.Fwmap{})
-	bucketSize   = unsafe.Sizeof(layout.FwmapBucket{})
-	counterSize  = unsafe.Sizeof(layout.FwmapCounter{})
-	// chunkIndexMaxSize is the most buckets one chunk holds.
-	chunkIndexMaxSize = chunkMaxSize / uint64(bucketSize)
-	chunkIndexMask    = uint32(chunkIndexMaxSize - 1)
+	headerSize  = unsafe.Sizeof(layout.Fwmap{})
+	bucketSize  = unsafe.Sizeof(layout.FwmapBucket{})
+	counterSize = unsafe.Sizeof(layout.FwmapCounter{})
 	// minIndexSize is the smallest index a layer takes.
 	minIndexSize = 16
 	// MaxIndexSize is the largest index a layer takes once rounded up to
 	// a power of two: half the 32-bit space bounds how far the dataplane's
 	// key cursor can overrun it.
 	MaxIndexSize = 1 << 30
-	// MaxExtraBucketCount is the most overflow buckets a layer takes
-	// before rounding: as many as one chunk holds.
-	MaxExtraBucketCount = uint32(chunkIndexMaxSize)
+	// MaxExtraBucketCount preserves the overflow limit of fwmap_new.
+	MaxExtraBucketCount = uint32(shmalloc.MaxSize / uint64(bucketSize))
 )
 
 // ErrInvalidConfig marks a layer configuration the build cannot take.
@@ -58,6 +52,8 @@ var ErrInvalidConfig = errors.New("invalid state map layer")
 // tests only, from the deterministic sequence the dataplane's library
 // shares.
 type Config struct {
+	// PageSize is the backing file page size. Standalone layers use zero.
+	PageSize         uint64
 	KeySize          uint16
 	ValueSize        uint16
 	HashSeed         uint32
@@ -76,12 +72,8 @@ type Config struct {
 // geometry is what a layer's sizes come to once its configuration is
 // checked and rounded.
 type geometry struct {
-	IndexSize      uint32
-	ExtraSize      uint32
-	KeysPerChunk   uint32
-	KeysChunks     uint32
-	ValuesPerChunk uint32
-	ValuesChunks   uint32
+	IndexSize uint32
+	ExtraSize uint32
 }
 
 // CheckConfig refuses a layer configuration the build cannot take: an
@@ -116,16 +108,10 @@ func layerGeometry(config Config) (geometry, error) {
 		extra = nextPowerOfTwo(extra)
 	}
 
-	keysPerChunk := chunkMaxSize / uint64(config.KeySize)
-	valuesPerChunk := chunkMaxSize / uint64(config.ValueSize)
-	return geometry{
-		IndexSize:      uint32(index),
-		ExtraSize:      uint32(extra),
-		KeysPerChunk:   uint32(keysPerChunk),
-		KeysChunks:     uint32((index + keysPerChunk - 1) / keysPerChunk),
-		ValuesPerChunk: uint32(valuesPerChunk),
-		ValuesChunks:   uint32((index + valuesPerChunk - 1) / valuesPerChunk),
-	}, nil
+	if config.KeySize == 0 || config.ValueSize == 0 {
+		return geometry{}, fmt.Errorf("%w: empty key or value", ErrInvalidConfig)
+	}
+	return geometry{IndexSize: uint32(index), ExtraSize: uint32(extra)}, nil
 }
 
 // nextPowerOfTwo returns the smallest power of two not below the value,
@@ -200,12 +186,8 @@ func drawSeed(randFunction uint64) (uint32, error) {
 // NewLayer builds a layer in the memory context, as fwmap_new does.
 //
 // The configuration is checked and the seed drawn before anything is
-// allocated. The header, with a counter block per worker, comes first,
-// then the bucket chunk array and each bucket chunk, the overflow
-// buckets, the key chunk array and each key chunk, the value chunk array
-// and each value chunk; every block but the chunk arrays is zeroed. A
-// failed allocation frees what the build took and fails with the
-// allocator's out-of-memory error.
+// allocated. A failed allocation frees the header, all stores and the
+// overflow buckets, including any partially allocated store.
 func NewLayer(context *layout.MemoryContext, config Config) (*layout.Fwmap, error) {
 	setDefaults(&config)
 	shape, err := layerGeometry(config)
@@ -237,14 +219,10 @@ func NewLayer(context *layout.MemoryContext, config Config) (*layout.Fwmap, erro
 	layer.PromoteValueFnId = uint8(config.PromoteValueFunction)
 	layer.IndexSize = shape.IndexSize
 	layer.IndexMask = shape.IndexSize/uint32(layout.FwmapBucketEntries) - 1
-	layer.BucketsChunkShift = uint16(bits.OnesCount32(chunkIndexMask))
+	layer.Vmaps.PageSize = config.PageSize
 	layer.ExtraSize = shape.ExtraSize
 	// The first overflow bucket stands for none.
 	layer.ExtraFreeIdx = 1
-	layer.KeysInChunk = min(shape.IndexSize, shape.KeysPerChunk)
-	layer.KeysChunkCnt = shape.KeysChunks
-	layer.ValuesInChunk = min(shape.IndexSize, shape.ValuesPerChunk)
-	layer.ValuesChunkCnt = shape.ValuesChunks
 
 	if err := allocateStores(context, layer); err != nil {
 		FreeLayer(context, layer)
@@ -253,154 +231,32 @@ func NewLayer(context *layout.MemoryContext, config Config) (*layout.Fwmap, erro
 	return layer, nil
 }
 
-// allocateStores allocates a layer's buckets and stores in fwmap_new's
-// order, leaving the stop point of a failure for the free to find.
+// allocateStores puts overflow buckets immediately after the hash index.
 func allocateStores(context *layout.MemoryContext, layer *layout.Fwmap) error {
-	chunks, ok := shmalloc.AllocArray[shm.Ptr[layout.FwmapBucket]](context, uint64(bucketChunkCount(layer)))
-	if !ok {
-		return fmt.Errorf("allocate the bucket chunk array: %w", shmalloc.ErrNoMemory)
+	if err := sdk.BuildRecordStore(context, &layer.Vmaps, &layer.Buckets, layer.IndexMask+1+layer.ExtraSize, uint32(bucketSize)); err != nil {
+		return fmt.Errorf("allocate the bucket index: %w", err)
 	}
-	layer.Buckets.Set(&chunks[0])
-	chunkSize := bucketChunkSize(layer)
-	for idx := range chunks {
-		chunk := (*layout.FwmapBucket)(shmalloc.ContextAlloc(context, chunkSize))
-		chunks[idx].Set(chunk)
-		if chunk == nil {
-			return fmt.Errorf("allocate bucket chunk %d: %w", idx, shmalloc.ErrNoMemory)
-		}
-		clearBlock(unsafe.Pointer(chunk), chunkSize)
-	}
-
-	if layer.ExtraSize > 0 {
-		size := bucketSize * uintptr(layer.ExtraSize)
-		extra := (*layout.FwmapBucket)(shmalloc.ContextAlloc(context, size))
-		if extra == nil {
-			return fmt.Errorf("allocate the overflow buckets: %w", shmalloc.ErrNoMemory)
-		}
-		clearBlock(unsafe.Pointer(extra), size)
-		layer.ExtraBuckets.Set(extra)
-	}
-
-	if err := allocateChunks(context, &layer.KeyStore, layer.KeysChunkCnt, layer.IndexSize, layer.KeysInChunk, layer.KeySize); err != nil {
+	if err := sdk.BuildRecordStore(context, &layer.Vmaps, &layer.KeyStore, layer.IndexSize, uint32(layer.KeySize)); err != nil {
 		return fmt.Errorf("allocate the key store: %w", err)
 	}
-	if err := allocateChunks(context, &layer.ValueStore, layer.ValuesChunkCnt, layer.IndexSize, layer.ValuesInChunk, layer.ValueSize); err != nil {
+	if err := sdk.BuildRecordStore(context, &layer.Vmaps, &layer.ValueStore, layer.IndexSize, uint32(layer.ValueSize)); err != nil {
 		return fmt.Errorf("allocate the value store: %w", err)
 	}
 	return nil
 }
 
-// allocateChunks allocates a store's chunk array and its zeroed chunks of
-// up to perChunk items, as fwmap_allocate_chunks does; a failed chunk
-// leaves a nil entry where the free stops.
-func allocateChunks(
-	context *layout.MemoryContext,
-	store *shm.Ptr[shm.Ptr[byte]],
-	count, items, perChunk uint32,
-	itemSize uint16,
-) error {
-	chunks, ok := shmalloc.AllocArray[shm.Ptr[byte]](context, uint64(count))
-	if !ok {
-		return fmt.Errorf("allocate the chunk array: %w", shmalloc.ErrNoMemory)
-	}
-	store.Set(&chunks[0])
-	for idx := range chunks {
-		size := uintptr(min(items, perChunk)) * uintptr(itemSize)
-		chunk := (*byte)(shmalloc.ContextAlloc(context, size))
-		chunks[idx].Set(chunk)
-		if chunk == nil {
-			return fmt.Errorf("allocate chunk %d: %w", idx, shmalloc.ErrNoMemory)
-		}
-		clearBlock(unsafe.Pointer(chunk), size)
-		items -= min(items, perChunk)
-	}
-	return nil
-}
-
-// FreeLayer returns a layer and everything it holds to the memory
-// context, as fwmap_free does; a nil layer is ignored.
-//
-// A layer whose build failed part way is freed up to the stop point the
-// build left: a chunk array is walked to its first nil entry.
+// FreeLayer returns an unmounted layer and all its backing extents.
 func FreeLayer(context *layout.MemoryContext, layer *layout.Fwmap) {
 	if layer == nil {
 		return
 	}
-	if first := layer.Buckets.Get(); first != nil {
-		chunks := unsafe.Slice(first, bucketChunkCount(layer))
-		chunkSize := bucketChunkSize(layer)
-		for idx := range chunks {
-			if chunks[idx].IsNil() {
-				break
-			}
-			shmalloc.ContextFree(context, unsafe.Pointer(chunks[idx].Get()), chunkSize)
-		}
-		shmalloc.FreeArray(context, chunks)
+	for _, store := range []*layout.ShmVmapDesc{&layer.Buckets, &layer.KeyStore, &layer.ValueStore} {
+		sdk.FreeVSlice(context, (*shm.VSlice[byte])(unsafe.Pointer(store)))
 	}
-	if !layer.ExtraBuckets.IsNil() {
-		shmalloc.ContextFree(context, unsafe.Pointer(layer.ExtraBuckets.Get()), bucketSize*uintptr(layer.ExtraSize))
-	}
-	freeChunks(context, &layer.KeyStore, layer.KeysChunkCnt, layer.IndexSize, layer.KeysInChunk, layer.KeySize)
-	freeChunks(context, &layer.ValueStore, layer.ValuesChunkCnt, layer.IndexSize, layer.ValuesInChunk, layer.ValueSize)
 	shmalloc.ContextFree(context, unsafe.Pointer(layer), headerSize+counterSize*uintptr(layer.WorkerCount))
-}
-
-// freeChunks returns a store's chunks, up to the first nil entry, and its
-// chunk array.
-func freeChunks(
-	context *layout.MemoryContext,
-	store *shm.Ptr[shm.Ptr[byte]],
-	count, items, perChunk uint32,
-	itemSize uint16,
-) {
-	first := store.Get()
-	if first == nil {
-		return
-	}
-	chunks := unsafe.Slice(first, count)
-	for idx := range chunks {
-		if chunks[idx].IsNil() {
-			break
-		}
-		shmalloc.ContextFree(context, unsafe.Pointer(chunks[idx].Get()), uintptr(min(items, perChunk))*uintptr(itemSize))
-		items -= min(items, perChunk)
-	}
-	shmalloc.FreeArray(context, chunks)
-}
-
-// bucketChunkCount returns how many chunks a layer's index takes.
-func bucketChunkCount(layer *layout.Fwmap) uint32 {
-	return layer.IndexMask>>layer.BucketsChunkShift + 1
-}
-
-// bucketChunkSize returns the bytes of one of a layer's bucket chunks.
-func bucketChunkSize(layer *layout.Fwmap) uintptr {
-	return bucketSize * uintptr(layer.IndexMask&chunkIndexMask+1)
 }
 
 // clearBlock zeroes size bytes from the block.
 func clearBlock(block unsafe.Pointer, size uintptr) {
 	clear(unsafe.Slice((*byte)(block), size))
-}
-
-// Key returns the key slot of an index in a layer, as fwmap_get_key does,
-// or nil for an index past it.
-func Key(layer *layout.Fwmap, idx uint32) unsafe.Pointer {
-	return item(&layer.KeyStore, layer.IndexSize, layer.KeysInChunk, layer.KeySize, idx)
-}
-
-// Value returns the value slot of an index in a layer, as fwmap_get_value
-// does, or nil for an index past it.
-func Value(layer *layout.Fwmap, idx uint32) unsafe.Pointer {
-	return item(&layer.ValueStore, layer.IndexSize, layer.ValuesInChunk, layer.ValueSize, idx)
-}
-
-// item returns the slot of an index in a store of chunks of perChunk
-// items.
-func item(store *shm.Ptr[shm.Ptr[byte]], size, perChunk uint32, itemSize uint16, idx uint32) unsafe.Pointer {
-	if idx >= size {
-		return nil
-	}
-	chunk := unsafe.Slice(store.Get(), idx/perChunk+1)[idx/perChunk].Get()
-	return unsafe.Add(unsafe.Pointer(chunk), uintptr(idx%perChunk)*uintptr(itemSize))
 }

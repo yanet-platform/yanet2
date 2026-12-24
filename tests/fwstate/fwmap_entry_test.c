@@ -78,9 +78,7 @@ static inline void
 fwmap_probe_snapshot(
 	fwmap_t *map, uint32_t root_idx, struct fwmap_probe_snapshot *out
 ) {
-	fwmap_bucket_t **chunks = ADDR_OF(&map->buckets);
-	fwmap_bucket_t *roots = ADDR_OF(&chunks[0]);
-	fwmap_bucket_t *extra = ADDR_OF(&map->extra_buckets);
+	fwmap_bucket_t *roots = fwmap_get_bucket(map, 0);
 	out->key_cursor = map->key_cursor;
 	out->extra_free_idx = map->extra_free_idx;
 	out->root_next = roots[root_idx].next;
@@ -90,9 +88,10 @@ fwmap_probe_snapshot(
 		out->max_deadline[i] = map->counters[i].max_deadline;
 	}
 	for (uint32_t i = 0; i < FWMAP_PROBE_ROOTS + FWMAP_PROBE_EXTRA; ++i) {
-		fwmap_bucket_t *src = i < FWMAP_PROBE_ROOTS
-					      ? &roots[i]
-					      : &extra[i - FWMAP_PROBE_ROOTS];
+		fwmap_bucket_t *src =
+			i < FWMAP_PROBE_ROOTS
+				? &roots[i]
+				: fwmap_get_extra(map, i - FWMAP_PROBE_ROOTS);
 		struct fwmap_probe_bucket *dst =
 			i < FWMAP_PROBE_ROOTS
 				? &out->roots[i]
@@ -214,8 +213,7 @@ fwmap_probe_entry(
 		while (fwmap_next_free_key(map) >= 0) {
 		}
 	}
-	fwmap_bucket_t **chunks = ADDR_OF(&map->buckets);
-	fwmap_bucket_t *roots = ADDR_OF(&chunks[0]);
+	fwmap_bucket_t *roots = fwmap_get_bucket(map, 0);
 	if (scenario == ZERO_DEADLINE_TERMINATES) {
 		roots[root_idx].deadline[0] = 0;
 	}
@@ -240,7 +238,6 @@ fwmap_probe_entry(
 	out->lock_committed = atomic_load(&root_lock->cnt);
 	fwmap_probe_snapshot(map, root_idx, &out->committed);
 	if (scenario == MATCH_AFTER_EXPIRED) {
-		fwmap_bucket_t *extra = ADDR_OF(&map->extra_buckets);
 		fwmap_bucket_t *bucket = &roots[root_idx];
 		while (bucket) {
 			for (uint32_t i = 0; i < FWMAP_BUCKET_ENTRIES; ++i) {
@@ -251,7 +248,9 @@ fwmap_probe_entry(
 					++out->matching_slots;
 				}
 			}
-			bucket = bucket->next ? &extra[bucket->next] : NULL;
+			bucket = bucket->next
+					 ? fwmap_get_extra(map, bucket->next)
+					 : NULL;
 		}
 	}
 	if (entry.key && entry.empty) {

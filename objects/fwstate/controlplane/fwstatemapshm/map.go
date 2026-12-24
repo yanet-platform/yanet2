@@ -16,14 +16,17 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"os"
 	"sync/atomic"
 	"unsafe"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/statemap"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
 const (
@@ -117,6 +120,8 @@ type Config struct {
 // Map is a map object the control plane built, which it owns until it
 // frees it.
 type Map struct {
+	instance *zone.Instance
+	views    statemap.Views
 	// One of the two is set, by kind: the object of a map of an address
 	// family, or of a nat64 map.
 	object *mapObject
@@ -205,7 +210,7 @@ func NewMap(owner *agent.Agent, name string, kind Kind, config Config) (_ *Map, 
 	if allocated == nil {
 		return nil, fmt.Errorf("allocate fwstate map %q: %w", name, shmalloc.ErrNoMemory)
 	}
-	m := &Map{kind: kind, name: name}
+	m := &Map{instance: owner.Instance, kind: kind, name: name}
 	switch kind {
 	case KindNAT64:
 		m.nat64 = (*layout.FwstateMapNat64Object)(allocated)
@@ -230,6 +235,7 @@ func NewMap(owner *agent.Agent, name string, kind Kind, config Config) (_ *Map, 
 		return nil, fmt.Errorf("fwstate map %q: %w", name, err)
 	}
 	for idx, table := range m.tables() {
+		layers[idx].PageSize = m.cpObject().Entity.Vmaps.PageSize
 		if err := statemap.InsertLayer(table, m.memoryContext(), layers[idx]); err != nil {
 			return nil, fmt.Errorf("fwstate map %q: first layer: %w", name, err)
 		}
@@ -450,49 +456,65 @@ func (m *Map) Generation() uint64 {
 // map before anything is allocated; an exhausted object fails with the
 // allocator's out-of-memory error. A failure leaves the chains as they
 // were.
-func (m *Map) InsertLayer(index, extra uint32, workers uint16) error {
+func (m *Map) InsertLayer(index, extra uint32, workers uint16, options ...cpconfig.UpdateOption) error {
 	configs := layerConfigs(m.kind, index, extra, workers)
 	for _, config := range configs {
 		if err := checkLayer(config); err != nil {
 			return fmt.Errorf("fwstate map %q: %w", m.name, err)
 		}
 	}
-	if len(configs) == 1 {
-		if err := statemap.InsertLayer(m.Table(), m.memoryContext(), configs[0]); err != nil {
-			return fmt.Errorf("fwstate map %q: insert a layer: %w", m.name, err)
-		}
-		m.object.Generation++
-		return nil
-	}
-	return m.insertBothLayers(configs)
-}
-
-// insertBothLayers prepends a new layer to each of a nat64 map's tables.
-//
-// Both layers are built before either head is published, so a failed build
-// leaves the map as it was. The generation counter brackets the publication
-// as a seqlock: a reader may walk one rotated table and one not in between,
-// and discards what it read on seeing the counter change.
-func (m *Map) insertBothLayers(configs []statemap.Config) error {
+	tables := m.tables()
 	context := m.memoryContext()
 	layers := make([]*layout.Fwmap, len(configs))
+	free := func() {
+		for _, layer := range layers {
+			statemap.FreeLayer(context, layer)
+		}
+	}
 	for idx, config := range configs {
+		config.PageSize = m.cpObject().Entity.Vmaps.PageSize
 		layer, err := statemap.NewLayer(context, config)
 		if err != nil {
-			for _, built := range layers[:idx] {
-				statemap.FreeLayer(context, built)
-			}
+			free()
 			return fmt.Errorf("fwstate map %q: insert a layer: %w", m.name, err)
 		}
+		layer.Next.Set(tables[idx].Head.Get())
 		layers[idx] = layer
 	}
 
-	atomic.AddUint64(&m.nat64.Generation, 1)
-	for idx, table := range m.tables() {
-		layers[idx].Next.Set(table.Head.Get())
-		table.Head.Store(layers[idx])
+	// Only the assigner can see a candidate. Workers continue writing to
+	// the current head until all tables have been mounted successfully.
+	stage := func() {
+		for idx, table := range tables {
+			table.Pending.Set(layers[idx])
+		}
 	}
-	atomic.AddUint64(&m.nat64.Generation, 1)
+	finish := func(accepted bool) {
+		for _, table := range tables {
+			table.Pending.Set(nil)
+		}
+		if !accepted {
+			return
+		}
+		if m.kind == KindNAT64 {
+			atomic.AddUint64(&m.nat64.Generation, 1)
+			defer atomic.AddUint64(&m.nat64.Generation, 1)
+		}
+		for idx, table := range tables {
+			table.Head.Store(layers[idx])
+		}
+		if m.kind != KindNAT64 {
+			m.object.Generation++
+		}
+	}
+	if m.instance.Cp == nil {
+		finish(true)
+		return nil
+	}
+	if err := cpconfig.RefreshObject(m.instance, m.cpObject(), stage, finish, options...); err != nil {
+		free()
+		return fmt.Errorf("fwstate map %q: mount a layer: %w", m.name, err)
+	}
 	return nil
 }
 
@@ -502,6 +524,11 @@ func (m *Map) insertBothLayers(configs []statemap.Config) error {
 //
 // Each layer stays allocated until FreeStaleLayers.
 func (m *Map) UnlinkStaleLayers(now uint64) {
+	// Keep the assigner's snapshot stable while moving the tail.
+	if cp := m.instance.Cp; cp != nil {
+		lock := shm.LockPid(&cp.ConfigLock, int32(os.Getpid()))
+		defer lock.Unlock()
+	}
 	tables := m.tables()
 	if m.kind == KindNAT64 {
 		// The seqlock bracket of the round.
@@ -528,6 +555,7 @@ func (m *Map) UnlinkStaleLayers(now uint64) {
 // the unlink.
 func (m *Map) FreeStaleLayers() {
 	for _, table := range m.tables() {
+		m.views.Release(table.Stale.Get())
 		statemap.FreeStale(table, m.memoryContext())
 	}
 }
@@ -581,6 +609,8 @@ func (m *Map) Free() error {
 func (m *Map) release() {
 	context := m.memoryContext()
 	for _, table := range m.tables() {
+		m.views.Release(table.Stale.Get())
+		m.views.Release(table.Head.Get())
 		statemap.FreeStale(table, context)
 		for layer := table.Head.Get(); layer != nil; {
 			next := layer.Next.Get()

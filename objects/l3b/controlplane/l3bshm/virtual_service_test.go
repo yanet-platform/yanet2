@@ -54,13 +54,16 @@ func Test_NewVirtualService_EachAllocationFailure(t *testing.T) {
 	layer := (*layout.L3bSessionTableObject)(unsafe.Pointer(table.Object())).Table.Head.Get()
 	key := layout.L3sKey{Family: 4, SrcPort: 7, SrcAddr: netip.MustParseAddr("10.0.0.1").As16()}
 	value := layout.L3sValue{Family: 4, ExpiresAt: 200, Destination: netip.MustParseAddr("192.0.2.1").As16()}
-	*(*layout.L3sKey)(statemap.Key(layer, 0)) = key
-	*(*layout.L3sValue)(statemap.Value(layer, 0)) = value
+	var views statemap.Views
+	view, err := views.Open(owner.Instance, layer)
+	require.NoError(t, err)
+	*(*layout.L3sKey)(view.Key(0)) = key
+	*(*layout.L3sValue)(view.Value(0)) = value
 	// recordIntact checks the record the table held before the build.
 	recordIntact := func() {
 		t.Helper()
-		require.Equal(t, key, *(*layout.L3sKey)(statemap.Key(layer, 0)), "the borrowed table's record key")
-		require.Equal(t, value, *(*layout.L3sValue)(statemap.Value(layer, 0)), "the borrowed table's record value")
+		require.Equal(t, key, *(*layout.L3sKey)(view.Key(0)), "the borrowed table's record key")
+		require.Equal(t, value, *(*layout.L3sValue)(view.Value(0)), "the borrowed table's record value")
 	}
 	before := snapshotOwner(owner)
 	nativetest.FailEachAllocation(t, &owner.Agent.BlockAllocator, func() error {
@@ -77,6 +80,7 @@ func Test_NewVirtualService_EachAllocationFailure(t *testing.T) {
 	})
 	recordIntact()
 	require.Equal(t, before, snapshotOwner(owner))
+	views.Release(layer)
 	require.NoError(t, table.Free())
 }
 

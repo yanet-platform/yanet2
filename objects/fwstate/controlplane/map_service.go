@@ -524,6 +524,7 @@ func (m *FWStateMapService) InsertLayer(
 		req.GetIndexSize(),
 		req.GetExtraBucketCount(),
 		workerCount,
+		m.options...,
 	); err != nil {
 		m.log.Error("failed to insert fwstate-map layer",
 			zap.String("map", name), zap.Error(err))
