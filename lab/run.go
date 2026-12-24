@@ -86,7 +86,7 @@ func RunManifest(runtime ManifestRuntime, path string) RunReport {
 				dataplane = string(data)
 			}
 		}
-		if result.Error == "" && manifest.Boot.Controlplane != "" {
+		if result.Error == "" && manifest.Boot.Controlplane != "" && manifest.Boot.ControlplaneFilter == "" {
 			data, readErr := os.ReadFile(filepath.Join(baseDir, manifest.Boot.Controlplane))
 			if readErr != nil {
 				result.Error = readErr.Error()
@@ -97,7 +97,17 @@ func RunManifest(runtime ManifestRuntime, path string) RunReport {
 		if result.Error == "" {
 			if bootErr := runtime.RestoreClean("preyanet"); bootErr != nil {
 				result.Error = bootErr.Error()
-			} else if bootErr := runtime.StartYANET(dataplane, controlplane); bootErr != nil {
+			} else if manifest.Boot.ControlplaneFilter != "" {
+				rendered, err := renderControlplane(runtime, baseDir, manifest.Boot)
+				if err != nil {
+					result.Error = err.Error()
+				} else {
+					controlplane = rendered
+				}
+			}
+		}
+		if result.Error == "" {
+			if bootErr := runtime.StartYANET(dataplane, controlplane); bootErr != nil {
 				result.Error = bootErr.Error()
 			} else {
 				runtime.ResetConnections()
@@ -166,6 +176,18 @@ func RunManifest(runtime ManifestRuntime, path string) RunReport {
 	}
 	report.Finished = time.Now()
 	return report
+}
+
+func renderControlplane(runtime ManifestRuntime, baseDir string, boot Boot) (string, error) {
+	const script = "/run/yanet-lab-filter.sh"
+	const input = "/run/yanet-lab-controlplane.yaml"
+	if err := transferFile(runtime, filepath.Join(baseDir, boot.ControlplaneFilter), script); err != nil {
+		return "", err
+	}
+	if err := transferFile(runtime, filepath.Join(baseDir, boot.Controlplane), input); err != nil {
+		return "", err
+	}
+	return runtime.ExecuteCommandWithTimeout("bash "+script+" < "+input, time.Minute)
 }
 
 func transferFile(runtime ManifestRuntime, source, destination string) error {
