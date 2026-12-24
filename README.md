@@ -118,12 +118,22 @@ The shared FlatBuffers definitions in `common/commonfb/v1` mirror the network
 types in `common/commonpb/v1`. Meson generates the Go package and binary schema
 from `all.fbs`. Cargo generates the Rust types in its build directory.
 
-Run `make flatbuffers-go` to generate Go types and message verifiers without
-configuring Meson. The test service in `common/go/xflatbuffers/testdata/messages`
-exercises `tools/fbgen`, which reads RPC roots from a binary schema under
-`build/common/`. The reflection schema comes from the pinned FlatBuffers
-module in the Go module cache. After the first download, generation works
-offline. Run `CGO_ENABLED=0 go test ./common/go/xflatbuffers` to check it.
+Run `make flatbuffers-go` to generate Go types, verifiers and grpc-go bindings
+without configuring Meson. The test service in
+`common/go/xflatbuffers/testdata/messages` exercises all RPC directions.
+Run `CGO_ENABLED=0 go test ./common/go/xflatbuffers ./common/go/xgrpc` to check it.
+
+Generate the RPC root tables and bindings in the same Go package. Keep
+`rpc_service` in the schema and pass `--bfbs-builtins` to `flatc` so the
+binary schema in `build/common/` includes streaming directions. `tools/fbgen`
+reads that schema to generate the client, server registration and message
+checks. The reflection schema comes from the pinned Go module cache.
+
+Use `xgrpc.NewFlatBuffer[Request](builder.FinishedBytes())` to send a request.
+The snapshot owns a copy, so the builder can be reused immediately. The same
+applies to responses. Each receiver owns a verified copy of the message.
+Treat the generated accessors and the slices they return as read-only.
+Each generated call selects `application/grpc+flatbuffers` independently.
 
 Custom Meson modules must append their existing protobuf targets to
 `go_proto_targets` when declaring them. `build_by_default: true` alone does not

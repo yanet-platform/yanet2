@@ -1,6 +1,6 @@
 include "common/commonfb/v1/ipv4addr.fbs";
 
-namespace messages;
+namespace messages.v1;
 
 table Counter {
   value:uint;
@@ -33,4 +33,5 @@ rpc_service Probe {
   Lookup(Request):Response;
   Watch(Request):Response (streaming: "server");
   Write(Request):Response (streaming: "client");
+  Exchange(Request):Response (streaming: "bidi");
 }
