@@ -84,7 +84,11 @@ func compileSchema(t *testing.T, temporaryDirectory, name, source string) ([]byt
 	if err != nil {
 		return nil, err
 	}
-	return generate(reflection.GetRootAsSchema(data, 0), "messages")
+	schema, err := readSchema(reflection.GetRootAsSchema(data, 0))
+	if err != nil {
+		return nil, err
+	}
+	return generate(schema, "messages")
 }
 
 // runFlatc invokes the pinned FlatBuffers compiler for a temporary fixture.

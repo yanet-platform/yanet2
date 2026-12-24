@@ -128,6 +128,8 @@ CLI_RELEASE_BINARIES := $(addprefix $(RELEASE_DIR)/,$(CLI_BINARIES))
 	proto-go \
 	check-flatc \
 	flatbuffers-go \
+	flatbuffers-ts \
+	flatbuffers-ts-link \
 	test-flatbuffers \
 	lint-go \
 	lint/clang-syntax \
@@ -190,10 +192,12 @@ proto-go:
 
 FLATC_VERSION = $(file <common/commonfb/flatc-version)
 COMMON_FB := common/commonfb/v1
-FB_BUILD_DIR ?= build/common
+YANET_BUILD_DIR ?= build
+FB_BUILD_DIR ?= $(YANET_BUILD_DIR)/common
 FB_REFLECTION := tools/fbgen/internal/reflection
 FB_MESSAGES := common/go/xflatbuffers/testdata/messages
 FB_MESSAGE_INPUTS := $(FB_MESSAGES)/messages.fbs $(COMMON_FB)/ipv4addr.fbs common/commonfb/flatc-version Makefile
+FB_WEB := $(FB_BUILD_DIR)/web
 FBGEN_SOURCES := $(filter-out %_test.go,$(wildcard tools/fbgen/*.go))
 
 check-flatc:
@@ -201,6 +205,25 @@ check-flatc:
 		{ echo "ERROR: flatc $(FLATC_VERSION) is required" >&2; exit 1; }
 
 flatbuffers-go: $(COMMON_FB)/all.fb.go $(FB_MESSAGES)/messages.fb.go $(FB_MESSAGES)/verify.fb.go
+
+# Compile flatc output separately. Its union helpers include unused imports
+# and type parameters, while handwritten web sources forbid both.
+flatbuffers-ts: $(FB_BUILD_DIR)/messages.bfbs $(FB_REFLECTION)/reflection.fb.go | check-flatc
+	flatc --ts --ts-omit-entrypoint -I . -o "$(FB_BUILD_DIR)/ts" $(FB_MESSAGES)/messages.fbs
+	flatc --ts --gen-all -o "$(FB_BUILD_DIR)/ts" $(COMMON_FB)/all.fbs
+	node_modules/.bin/tsc --target es2020 --module esnext --moduleResolution bundler --baseUrl node_modules \
+		--strict --skipLibCheck --declaration --outDir "$(FB_WEB)" --rootDir "$(FB_BUILD_DIR)/ts" \
+		"$(FB_BUILD_DIR)/ts/common/commonfb/v1.ts" \
+		"$(FB_BUILD_DIR)/ts/messages/v1/request.ts" "$(FB_BUILD_DIR)/ts/messages/v1/response.ts"
+	go run ./tools/fbgen -ts -out "$(FB_WEB)/messages.ts" "$<"
+	$(MAKE) flatbuffers-ts-link
+
+# tsconfig.json cannot read the build directory from the environment.
+# CI also selects an existing client after restoring it from the cache.
+flatbuffers-ts-link:
+	@test -f "$(FB_WEB)/messages.ts"
+	mkdir -p web/.cache
+	ln -sfnT "$(abspath $(FB_WEB))" web/.cache/flatbuffers
 
 test-flatbuffers: flatbuffers-go
 	CGO_ENABLED=0 go test -count=1 ./common/go/xgrpc -run '^Test_FlatBuffers_' -args -rust-client

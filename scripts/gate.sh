@@ -371,7 +371,7 @@ if [ "$flatbuffers" = 1 ] || matching '(\.rs$|(^|/)Cargo\.(toml|lock)$|^\.rustfm
 # sources and build configuration that feed its bindings and shim, and the
 # workflow itself.
 matching '(^bindings/rust/|^\.rustfmt\.toml$|^\.cargo/config\.toml$|^(common|lib)/.*\.h$|^lib/dataplane/packet/.*\.c$|^subprojects/dpdk$|(^|/)meson\.build$|^meson_options\.txt$|^\.github/workflows/rust-sdk\.yml$|^\.github/actions/rust-toolchain/)' >/dev/null && gate_sdk
-if [ "$flatbuffers" = 1 ] || matching '(^|/)web/|^package(-lock)?\.json$' >/dev/null; then gate_web; fi
+if [ "$flatbuffers" = 1 ] || matching '(^|/)web/|^package(-lock)?\.json$|^tools/fbgen/' >/dev/null; then gate_web; fi
 matching '\.proto$' >/dev/null && step proto-lint make --no-print-directory proto-lint
 [ -n "$(git rev-list "$base"..HEAD)" ] && step commitlint lint/commit/commitlint.sh --range "$base..HEAD"
 

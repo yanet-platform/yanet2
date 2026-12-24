@@ -3,10 +3,12 @@ package httpproxy
 import (
 	"compress/gzip"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"strings"
 
@@ -14,12 +16,14 @@ import (
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/mem"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
 
+	commonxgrpc "github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/internal/xgrpc"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 )
@@ -53,8 +57,13 @@ type Admission struct {
 // a status error.
 type Admitter func(r *http.Request, fullMethodName string) (Admission, error)
 
-// TransparentWebGRPCProxy is an HTTP handler that translates HTTP requests
-// with binary protobuf payloads to gRPC calls.
+const (
+	flatBuffersType       = "application/flatbuffers"
+	flatBuffersStreamType = "application/x-flatbuffers-stream"
+)
+
+// TransparentWebGRPCProxy translates JSON calls to protobuf and forwards
+// binary bodies unchanged to the service that owns their schema.
 type TransparentWebGRPCProxy struct {
 	admitter Admitter
 	// backend carries every call of a registered service.
@@ -164,47 +173,6 @@ func (m *TransparentWebGRPCProxy) ServeHTTP(w http.ResponseWriter, r *http.Reque
 		fullMethodName = "/" + fullMethodName
 	}
 
-	if m.isServerStreaming(fullMethodName) {
-		m.handleServerStreaming(w, r, fullMethodName)
-		return
-	}
-
-	m.handleUnary(w, r, fullMethodName)
-}
-
-// writeRegistryMissError responds to a registry miss with 503, not 404.
-//
-// The proxy cannot distinguish a service name that never existed from a
-// live module whose control plane is currently unreachable, so reserving
-// 404 for a NotFound the backend itself returns is what preserves that
-// distinction.
-func (m *TransparentWebGRPCProxy) writeRegistryMissError(w http.ResponseWriter, service string) {
-	message := fmt.Sprintf(
-		"service %s is not registered with the gateway, its control plane may be unavailable",
-		service,
-	)
-	http.Error(w, message, http.StatusServiceUnavailable)
-}
-
-// writeBackendUnreachableError responds to a GetConnection failure with 503,
-// not 500.
-//
-// The gateway's backend opens nothing here and never fails, since it dials
-// lazily: a down control plane surfaces later, at conn.Invoke, as
-// codes.Unavailable, which grpcCodeToHTTPStatus turns into 503 on the unary
-// path. 503 keeps any other backend's failure here consistent with that.
-func (m *TransparentWebGRPCProxy) writeBackendUnreachableError(w http.ResponseWriter, service, method string, err error) {
-	m.log.Error("failed to get connection to backend",
-		zap.String("service", service),
-		zap.String("method", method),
-		zap.Error(err),
-	)
-	message := fmt.Sprintf("service %s is unreachable: %v", service, err)
-	http.Error(w, message, http.StatusServiceUnavailable)
-}
-
-// handleUnary handles unary gRPC calls.
-func (m *TransparentWebGRPCProxy) handleUnary(w http.ResponseWriter, r *http.Request, fullMethodName string) {
 	service, method, err := xgrpc.ParseFullMethod(fullMethodName)
 	if err != nil {
 		closeUnreadBody(w, r)
@@ -243,15 +211,30 @@ func (m *TransparentWebGRPCProxy) handleUnary(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	requestMsg, err := m.jsonToProtobuf(fullMethodName, body, true)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("Failed to parse JSON request: %v", err), http.StatusBadRequest)
-		return
-	}
-	protobufBody, err := proto.Marshal(requestMsg)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("Failed to marshal protobuf: %v", err), http.StatusInternalServerError)
-		return
+	mediaType, _, parseErr := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	flatBuffers := parseErr == nil && mediaType == flatBuffersType
+	options := []grpc.CallOption{grpc.ForceCodecV2(proxy.Codec())}
+	var streaming bool
+	if flatBuffers {
+		// A registered protobuf method must still go through JSON decoding.
+		if _, err := m.getMethodDescriptor(fullMethodName); err == nil {
+			http.Error(w, "Expected JSON for protobuf method", http.StatusUnsupportedMediaType)
+			return
+		}
+		options = append(options, grpc.CallContentSubtype(commonxgrpc.FlatBuffersName))
+		streaming = r.Header.Get("Accept") == flatBuffersStreamType
+	} else {
+		streaming = m.isServerStreaming(fullMethodName)
+		requestMsg, err := m.jsonToProtobuf(fullMethodName, body, true)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("Failed to parse JSON request: %v", err), http.StatusBadRequest)
+			return
+		}
+		body, err = proto.Marshal(requestMsg)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("Failed to marshal protobuf: %v", err), http.StatusInternalServerError)
+			return
+		}
 	}
 
 	ctx := metadata.NewOutgoingContext(r.Context(), admission.Metadata)
@@ -261,13 +244,18 @@ func (m *TransparentWebGRPCProxy) handleUnary(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	if streaming {
+		m.handleServerStreaming(w, outCtx, conn, fullMethodName, body, flatBuffers, options...)
+		return
+	}
+
 	responseBuffer := proxy.NewFrame(nil)
 	err = conn.Invoke(
 		outCtx,
 		fullMethodName,
-		proxy.NewFrame(protobufBody),
+		proxy.NewFrame(body),
 		responseBuffer,
-		grpc.ForceCodecV2(proxy.Codec()),
+		options...,
 	)
 	if err != nil {
 		fields := []zap.Field{
@@ -302,6 +290,13 @@ func (m *TransparentWebGRPCProxy) handleUnary(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	defer bufSlice.Free()
+	if flatBuffers {
+		w.Header().Set("Content-Type", flatBuffersType)
+		_ = writePayload(w, bufSlice)
+		return
+	}
+
 	respData := bufSlice.Materialize()
 	responseMessage, err := m.protobufToMessage(fullMethodName, respData, false)
 	if err != nil {
@@ -318,6 +313,37 @@ func (m *TransparentWebGRPCProxy) handleUnary(w http.ResponseWriter, r *http.Req
 			zap.Error(err),
 		)
 	}
+}
+
+// writeRegistryMissError responds to a registry miss with 503, not 404.
+//
+// The proxy cannot distinguish a service name that never existed from a
+// live module whose control plane is currently unreachable, so reserving
+// 404 for a NotFound the backend itself returns is what preserves that
+// distinction.
+func (m *TransparentWebGRPCProxy) writeRegistryMissError(w http.ResponseWriter, service string) {
+	message := fmt.Sprintf(
+		"service %s is not registered with the gateway, its control plane may be unavailable",
+		service,
+	)
+	http.Error(w, message, http.StatusServiceUnavailable)
+}
+
+// writeBackendUnreachableError responds to a GetConnection failure with 503,
+// not 500.
+//
+// The gateway's backend opens nothing here and never fails, since it dials
+// lazily: a down control plane surfaces later, at conn.Invoke, as
+// codes.Unavailable, which grpcCodeToHTTPStatus turns into 503 on the unary
+// path. 503 keeps any other backend's failure here consistent with that.
+func (m *TransparentWebGRPCProxy) writeBackendUnreachableError(w http.ResponseWriter, service, method string, err error) {
+	m.log.Error("failed to get connection to backend",
+		zap.String("service", service),
+		zap.String("method", method),
+		zap.Error(err),
+	)
+	message := fmt.Sprintf("service %s is unreachable: %v", service, err)
+	http.Error(w, message, http.StatusServiceUnavailable)
 }
 
 // closeUnreadBody makes an HTTP/1 response to a call with a body close its
@@ -418,165 +444,115 @@ func (m *TransparentWebGRPCProxy) getMessageType(fullMethodName string, isReques
 	return msgType, nil
 }
 
-// handleServerStreaming handles server streaming gRPC calls via SSE.
-func (m *TransparentWebGRPCProxy) handleServerStreaming(w http.ResponseWriter, r *http.Request, fullMethodName string) {
-	service, method, err := xgrpc.ParseFullMethod(fullMethodName)
-	if err != nil {
-		closeUnreadBody(w, r)
-		http.Error(w, fmt.Sprintf("Invalid method name: %v", err), http.StatusBadRequest)
-		return
-	}
-
-	if !m.registry.HasBackend(service) {
-		closeUnreadBody(w, r)
-		m.writeRegistryMissError(w, service)
-		return
-	}
-
-	admission, err := m.admitter(r, fullMethodName)
-	if err != nil {
-		closeUnreadBody(w, r)
-		http.Error(w, status.Convert(err).Message(), grpcCodeToHTTPStatus(status.Code(err)))
-		return
-	}
-	defer admission.Release()
-
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, admission.MaxBodySize))
-	if tooLarge, ok := errors.AsType[*http.MaxBytesError](err); ok {
-		closeUnreadBody(w, r)
-		http.Error(w, fmt.Sprintf("Request body exceeds %d bytes", tooLarge.Limit), http.StatusRequestEntityTooLarge)
-		return
-	}
-	if err != nil {
-		http.Error(w, fmt.Sprintf("Failed to read request body: %v", err), http.StatusBadRequest)
-		return
-	}
-
-	// The service may have left the registry while its request was read.
-	if !m.registry.HasBackend(service) {
-		m.writeRegistryMissError(w, service)
-		return
-	}
-
-	requestMsg, err := m.jsonToProtobuf(fullMethodName, body, true)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("Failed to parse JSON request: %v", err), http.StatusBadRequest)
-		return
-	}
-	protobufBody, err := proto.Marshal(requestMsg)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("Failed to marshal protobuf: %v", err), http.StatusInternalServerError)
-		return
-	}
-
-	ctx := metadata.NewOutgoingContext(r.Context(), admission.Metadata)
-	outCtx, conn, err := m.backend.GetConnection(ctx, fullMethodName)
-	if err != nil {
-		m.writeBackendUnreachableError(w, service, method, err)
-		return
-	}
-
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-
-	streamDesc := &grpc.StreamDesc{
-		StreamName:    method,
-		ServerStreams: true,
-	}
-
-	clientStream, err := conn.NewStream(outCtx, streamDesc, fullMethodName, grpc.ForceCodecV2(proxy.Codec()))
-	if err != nil {
-		m.log.Error("failed to create stream",
-			zap.String("service", service),
-			zap.String("method", method),
-			zap.Error(err),
-		)
-		m.writeSSEError(w, err)
-		return
-	}
-
-	if err := clientStream.SendMsg(proxy.NewFrame(protobufBody)); err != nil {
-		m.log.Error("failed to send request",
-			zap.String("service", service),
-			zap.String("method", method),
-			zap.Error(err),
-		)
-		m.writeSSEError(w, err)
-		return
-	}
-
-	if err := clientStream.CloseSend(); err != nil {
-		m.log.Error("failed to close send",
-			zap.String("service", service),
-			zap.String("method", method),
-			zap.Error(err),
-		)
-		m.writeSSEError(w, err)
-		return
-	}
-
+// handleServerStreaming sends exactly one request and relays the final
+// gRPC status even when it follows successful messages.
+func (m *TransparentWebGRPCProxy) handleServerStreaming(
+	w http.ResponseWriter,
+	ctx context.Context,
+	conn *grpc.ClientConn,
+	fullMethodName string,
+	body []byte,
+	flatBuffers bool,
+	options ...grpc.CallOption,
+) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "Streaming not supported", http.StatusInternalServerError)
 		return
 	}
+	w.Header().Set("Cache-Control", "no-cache")
+	if flatBuffers {
+		w.Header().Set("Content-Type", flatBuffersStreamType)
+	} else {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Connection", "keep-alive")
+	}
 
-	codec := proxy.Codec()
-
-	for {
-		responseBuffer := proxy.NewFrame(nil)
-		err := clientStream.RecvMsg(responseBuffer)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stream, err := conn.NewStream(ctx, &grpc.StreamDesc{ServerStreams: true}, fullMethodName, options...)
+	if err == nil {
+		err = stream.SendMsg(proxy.NewFrame(body))
+		// A peer that closed early reports its status on the receive side.
+		if err == nil || err == io.EOF {
+			err = stream.CloseSend()
+		}
+	}
+	for err == nil {
+		response := proxy.NewFrame(nil)
+		err = stream.RecvMsg(response)
 		if err == io.EOF {
-			m.writeSSEEvent(w, "end", "{}")
-			flusher.Flush()
-			return
+			err = nil
+			break
 		}
 		if err != nil {
-			m.log.Error("failed to receive stream message",
-				zap.String("service", service),
-				zap.String("method", method),
-				zap.Error(err),
-			)
-			m.writeSSEError(w, err)
-			flusher.Flush()
-			return
+			break
 		}
-
-		bufSlice, err := codec.Marshal(responseBuffer)
-		if err != nil {
-			m.log.Error("failed to marshal response",
-				zap.String("service", service),
-				zap.String("method", method),
-				zap.Error(err),
-			)
-			continue
+		if err = m.writeStreamMessage(w, fullMethodName, response, flatBuffers); err != nil {
+			break
 		}
-
-		respData := bufSlice.Materialize()
-		responseMessage, err := m.protobufToMessage(fullMethodName, respData, false)
-		if err != nil {
-			m.log.Error("failed to unmarshal protobuf response",
-				zap.String("service", service),
-				zap.String("method", method),
-				zap.Error(err),
-			)
-			continue
-		}
-
-		jsonData, err := json.Marshal(responseMessage)
-		if err != nil {
-			m.log.Error("failed to marshal JSON response",
-				zap.String("service", service),
-				zap.String("method", method),
-				zap.Error(err),
-			)
-			continue
-		}
-
-		m.writeSSEEvent(w, "message", string(jsonData))
 		flusher.Flush()
 	}
+
+	if flatBuffers {
+		result := status.Convert(err)
+		payload := append([]byte{byte(result.Code())}, result.Message()...)
+		_ = writeFrame(w, 1, mem.BufferSlice{mem.SliceBuffer(payload)})
+	} else if err != nil {
+		m.writeSSEError(w, err)
+	} else {
+		m.writeSSEEvent(w, "end", "{}")
+	}
+	flusher.Flush()
+}
+
+// writeStreamMessage releases pooled buffers before waiting for another response.
+func (m *TransparentWebGRPCProxy) writeStreamMessage(
+	w http.ResponseWriter,
+	method string,
+	response any,
+	flatBuffers bool,
+) error {
+	buffers, err := proxy.Codec().Marshal(response)
+	if err != nil {
+		return err
+	}
+	defer buffers.Free()
+	if flatBuffers {
+		return writeFrame(w, 0, buffers)
+	}
+
+	message, err := m.protobufToMessage(method, buffers.Materialize(), false)
+	if err != nil {
+		return err
+	}
+	encoded, err := json.Marshal(message)
+	if err != nil {
+		return err
+	}
+	m.writeSSEEvent(w, "message", string(encoded))
+	return nil
+}
+
+// writeFrame prefixes each payload with a kind and a big-endian byte count.
+// The last frame carries a gRPC status byte and its UTF-8 message.
+func writeFrame(w io.Writer, kind byte, data mem.BufferSlice) error {
+	header := [5]byte{kind}
+	binary.BigEndian.PutUint32(header[1:], uint32(data.Len()))
+	if _, err := w.Write(header[:]); err != nil {
+		return err
+	}
+	return writePayload(w, data)
+}
+
+// writePayload sends the fragments without assembling another copy.
+func writePayload(w io.Writer, data mem.BufferSlice) error {
+	for _, part := range data {
+		if _, err := w.Write(part.ReadOnlyData()); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // writeSSEEvent writes an SSE event to the response writer.
@@ -655,7 +631,7 @@ func (m *gzipResponseWriter) Write(b []byte) (int, error) {
 	return m.Writer.Write(b)
 }
 
-// Flush flushes buffered data to the client for SSE streaming support.
+// Flush makes each completed stream message visible to the client.
 func (m *gzipResponseWriter) Flush() {
 	if gz, ok := m.Writer.(*gzip.Writer); ok {
 		gz.Flush()

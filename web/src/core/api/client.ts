@@ -3,7 +3,7 @@ export interface CallOptions {
     compress?: boolean;
 }
 
-/** Error thrown for a non-2xx HTTP response from a gRPC-over-JSON call.
+/** Error thrown for a non-2xx HTTP response from an API call.
  *
  * Carries the numeric status alongside the formatted message so callers can
  * branch on it (e.g. treating a 404 as a missing config rather than a real
@@ -38,7 +38,7 @@ export const setApiBase = (base: string): void => {
     apiBase = base;
 };
 
-const compressGzip = async (data: string): Promise<Blob> => {
+const compressGzip = async (data: BlobPart): Promise<Blob> => {
     const stream = new Blob([data]).stream();
     const compressedStream = stream.pipeThrough(new CompressionStream('gzip'));
     return new Response(compressedStream).blob();
@@ -64,23 +64,21 @@ const readErrorDetail = async (response: Response): Promise<string> => {
     }
 };
 
-const callGRPCServiceWithBody = async <T>(
+/** Post one message with the gateway credentials, compression and HTTP errors. */
+export const post = async (
     servicePath: string,
-    body: any,
-    options?: CallOptions
-): Promise<T> => {
-    const jsonBody = JSON.stringify(body);
-
+    body: string | Uint8Array<ArrayBuffer>,
+    options?: CallOptions,
+    accept?: string,
+): Promise<Response> => {
     const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
+        'Content-Type': typeof body === 'string' ? 'application/json' : 'application/flatbuffers',
     };
+    if (accept) headers.Accept = accept;
 
-    let requestBody: string | Blob = jsonBody;
-
-    // An older gateway on another origin refuses a compressed call at its
-    // CORS preflight, since it does not allow Content-Encoding.
+    let requestBody: BodyInit = body;
     if (options?.compress) {
-        requestBody = await compressGzip(jsonBody);
+        requestBody = await compressGzip(body);
         headers['Content-Encoding'] = 'gzip';
     }
 
@@ -97,6 +95,15 @@ const callGRPCServiceWithBody = async <T>(
         throw new ApiError(response.status, response.statusText, detail);
     }
 
+    return response;
+};
+
+const callGRPCServiceWithBody = async <T>(
+    servicePath: string,
+    body: any,
+    options?: CallOptions
+): Promise<T> => {
+    const response = await post(servicePath, JSON.stringify(body), options);
     return await response.json() as T;
 };
 
@@ -222,20 +229,7 @@ const streamGRPCService = async <T>(
     signal?: AbortSignal
 ): Promise<void> => {
     try {
-        const response = await fetch(`${apiBase}/api/${servicePath}`, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-            },
-            body: JSON.stringify(body),
-            signal,
-            credentials: apiCredentials,
-        });
-
-        if (!response.ok) {
-            const detail = await readErrorDetail(response);
-            throw new ApiError(response.status, response.statusText, detail);
-        }
+        const response = await post(servicePath, JSON.stringify(body), { signal });
 
         if (!response.body) {
             throw new Error('Response body is null');

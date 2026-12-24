@@ -62,11 +62,11 @@ export default defineConfig({
         // Shared core lives in src/core and is imported as @yanet/core/*.
         alias: {
             '@yanet/core': fileURLToPath(new URL('./src/core', import.meta.url)),
+            '@yanet/flatbuffers': fileURLToPath(new URL('./.cache/flatbuffers', import.meta.url)),
         },
-        // Co-located module web sources (phase 4+) live outside web/ and have
-        // no node_modules ancestor; force a single React copy to avoid a
-        // duplicate instance and invalid-hook-call crashes.
-        dedupe: ['react', 'react-dom'],
+        // Use the workspace runtimes for co-located pages and generated
+        // bindings, even when the build directory is outside the checkout.
+        dedupe: ['react', 'react-dom', 'flatbuffers'],
     },
     build: {
         outDir: 'dist',

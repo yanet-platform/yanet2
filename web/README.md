@@ -4,11 +4,20 @@ Web interface for YANET2 built with React and Gravity UI.
 
 ## Development
 
-Install the [pinned FlatBuffers compiler](../README.md#dependencies)
+Install Make, [Go and the pinned FlatBuffers compiler](../README.md#dependencies)
 before running the web scripts. The development server, tests and production
-build generate the TypeScript types in `web/src/core/api/flatbuffers` from
-`common/commonfb/v1/all.fbs`. Run `npm run flatbuffers -w web` before invoking
-`tsc` directly or after changing a schema during development.
+build run `make flatbuffers-ts`. It compiles generated types separately and
+uses the Go schema generator to emit browser method descriptors and response
+checks into `build/common/web` by default. Import them through `@yanet/flatbuffers/*`.
+Run `npm run flatbuffers -w web` before invoking `tsc` directly or after
+changing a schema during development.
+
+Set `YANET_BUILD_DIR` to select a build directory relative to the repository
+root or by absolute path, for example `export YANET_BUILD_DIR=build-asan`.
+`FB_BUILD_DIR` overrides the FlatBuffers subdirectory (default
+`$YANET_BUILD_DIR/common`). TypeScript and Vite use the client selected by
+the last successful generation through `web/.cache/flatbuffers`. Run
+`make flatbuffers-ts-link` to select an already generated client.
 
 The web UI is an npm workspace, so dependencies install from the repository
 root (a single hoisted `node_modules`):
@@ -122,3 +131,22 @@ lists the UI's origin, e.g. `https://yanet-ui.example.net`.
 Upgrade every cross-origin gateway before the UI. The browser needs
 `Access-Control-Allow-Credentials: true` for credentialed requests and
 permission to send `Content-Encoding` for gzipped ACL saves.
+
+## FlatBuffers RPC
+
+Pass a generated method and a finished builder's byte view to `call` or
+`stream` from `src/core/api/fb.ts`. Each method binds the RPC path to a
+response decoder. The decoder verifies the complete message before returning
+a typed view. Treat that view and its backing bytes as read-only. Exiting
+a `for await` loop early cancels the HTTP request.
+
+The browser posts one unprefixed FlatBuffer to `/api/<service>/<method>`
+with `Content-Type: application/flatbuffers`. Unary replies use the same
+media type. Errors before streaming use HTTP status codes.
+
+For server streams the browser requests `Accept: application/x-flatbuffers-stream`.
+Each frame has a one-byte kind and a four-byte big-endian payload length.
+Kind 0 carries one FlatBuffer. Kind 1 ends the stream with a one-byte gRPC
+status and a UTF-8 message. Success is a single zero byte in the final payload.
+EOF without a terminal frame is an error. HTTP compression covers the whole
+response, independently of gRPC compression inside the gateway.

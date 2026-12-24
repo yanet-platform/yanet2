@@ -3,10 +3,13 @@ name: Web Check
 on:
   push:
     branches: ["main"]
-    paths:
+    paths: &inputs
       - "web/**"
+      - "tools/fbgen/**"
+      - "Makefile"
+      - "go.mod"
+      - "go.sum"
       - "**/*.fbs"
-      - ".github/actions/flatc/**"
       - "common/commonfb/flatc-version"
       - "modules/**/web/**"
       - "devices/**/web/**"
@@ -17,17 +20,7 @@ on:
   pull_request:
     # A stacked pull request has a non-main base, so a main-only filter would skip it.
     branches: ["**"]
-    paths:
-      - "web/**"
-      - "**/*.fbs"
-      - ".github/actions/flatc/**"
-      - "common/commonfb/flatc-version"
-      - "modules/**/web/**"
-      - "devices/**/web/**"
-      - "operators/**/web/**"
-      - "package.json"
-      - "package-lock.json"
-      - ".github/workflows/web-check.yml"
+    paths: *inputs
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
@@ -39,8 +32,11 @@ permissions:
 jobs:
   test:
     name: test
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
+    container: ghcr.io/yanet-platform/yanet2-ci@sha256:76666050878acd610e80b3f1357288db0968372277448532badbc973c24b2f0c
+    env:
+      FB_BUILD_DIR: build/common
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -50,11 +46,28 @@ jobs:
           node-version: 22
           cache: 'npm'
           cache-dependency-path: 'package-lock.json'
-      - uses: ./.github/actions/flatc
+      - name: Restore browser bindings
+        id: bindings
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.FB_BUILD_DIR }}/web
+          key: >-
+            web-flatbuffers-${{ hashFiles('**/*.fbs', 'common/commonfb/flatc-version',
+            'tools/fbgen/*.go', 'go.mod', 'go.sum', 'Makefile', 'package.json',
+            'web/package.json', 'package-lock.json', '.github/workflows/web-check.yml') }}
       - run: npm ci
       - run: npm run flatbuffers -w web
+        if: steps.bindings.outputs.cache-hit != 'true'
+      - run: make flatbuffers-ts-link
+        if: steps.bindings.outputs.cache-hit == 'true'
       - run: npx tsc --noEmit -p web/tsconfig.json
       # Reuse the types generated for the type check by skipping the pre-hooks.
       - run: npm run --ignore-scripts test -w web
       # The production bundle can fail where the type check and tests pass.
       - run: npm run --ignore-scripts build -w web
+      - name: Cache browser bindings
+        if: github.ref == 'refs/heads/main' && steps.bindings.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.FB_BUILD_DIR }}/web
+          key: ${{ steps.bindings.outputs.cache-primary-key }}
