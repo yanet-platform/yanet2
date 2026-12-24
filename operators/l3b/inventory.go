@@ -43,7 +43,7 @@ func inventoryReadError(err error, trailer metadata.MD) error {
 }
 
 func (m *process) readVirtual(ctx context.Context, name string) (*acceptedService, error) {
-	body, version, err := acceptedPages(ctx, func(cursor []byte) (*pb.SnapshotPage, error) {
+	body, version, err := readExport(ctx, 1, func(cursor []byte) (*pb.SnapshotPage, error) {
 		var trailer metadata.MD
 		result, err := m.client.GetVirtualService(ctx, &pb.GetVirtualServiceRequest{Name: name, Cursor: cursor}, grpc.Trailer(&trailer))
 		return result.GetPage(), inventoryReadError(err, trailer)
@@ -71,16 +71,9 @@ func (m *process) readVirtual(ctx context.Context, name string) (*acceptedServic
 }
 
 func (m *process) parentRef(ctx context.Context, name string) (*pb.ObjectRef, error) {
-	body, version, err := readExport(ctx, 2, func(cursor []byte) (*pb.SnapshotPage, error) {
-		result, err := m.client.GetService(ctx, &pb.GetServiceRequest{Name: name, Cursor: cursor})
-		return result.GetPage(), err
-	})
+	_, version, err := ReadParent(ctx, m.client, name)
 	if err != nil {
 		return nil, err
-	}
-	observed, err := pb.DecodeServiceExport(body)
-	if err != nil || observed != name {
-		return nil, errIncomplete
 	}
 	m.mu.Lock()
 	id := m.state.Parents[name]

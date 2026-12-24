@@ -14,9 +14,6 @@ import (
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 )
 
-func acceptedPages(ctx context.Context, read func([]byte) (*pb.SnapshotPage, error)) ([]byte, *pb.AcceptedVersion, error) {
-	return readExport(ctx, 1, read)
-}
 func readExport(ctx context.Context, encoding uint32, read func([]byte) (*pb.SnapshotPage, error)) ([]byte, *pb.AcceptedVersion, error) {
 	var body []byte
 	var version *pb.AcceptedVersion
@@ -131,16 +128,9 @@ func readServingTarget(ctx context.Context, client pb.L3BServiceClient, service 
 		ModuleToken: mv.Token,
 	}
 	for _, ref := range members {
-		body, ver, err := acceptedPages(ctx, func(cursor []byte) (*pb.SnapshotPage, error) {
-			r, err := client.GetVirtualService(ctx, &pb.GetVirtualServiceRequest{Name: ref.Name, Cursor: cursor})
-			return r.GetPage(), err
-		})
+		vs, states, ver, err := readChild(ctx, client, ref)
 		if err != nil {
 			return ServingTarget{}, err
-		}
-		vs, _, states, err := pb.DecodeVirtualServiceExport(body)
-		if err != nil || vs.Name != ref.Name || !bytes.Equal(ver.Incarnation, ref.Incarnation) || vs.Validate() != nil {
-			return ServingTarget{}, errIncomplete
 		}
 		vip, ok := netip.AddrFromSlice(vs.Key.Vip)
 		if !ok || (vip.Unmap() == service.VIP.Unmap()) != want[ref.Name] {

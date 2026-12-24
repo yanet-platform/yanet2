@@ -303,8 +303,22 @@ func Test_Gateway_L3BRegistrationGap(t *testing.T) {
 	fixture := newInventoryGateway(t)
 	fixture.publish("A1", "B1")
 	require.NoError(t, deletionPass(fixture.ctx, fixture, fixture.client))
-	fixture.publish()
 	unregistered, _ := inventoryClient(t)
+	client := &delayedOrder{L3BServiceClient: fixture.client, pauseName: "parent"}
+	parentReads := 0
+	client.onRead = func(_ context.Context, name string) {
+		if name == "parent" {
+			parentReads++
+			// Lose registration after parent reconciliation, at the first VS lookup of its parent.
+			if parentReads == 2 {
+				client.L3BServiceClient = unregistered
+			}
+		}
+	}
+	require.Equal(t, codes.Unavailable, status.Code(deletionPass(fixture.ctx, fixture, client)))
+	require.Equal(t, 2, parentReads)
+
+	fixture.publish()
 	require.Equal(t, codes.Unavailable, status.Code(deletionPass(fixture.ctx, fixture, unregistered)))
 	require.NoError(t, deletionPass(fixture.ctx, fixture, fixture.client))
 	_, err := fixture.client.GetService(fixture.ctx, &pb.GetServiceRequest{Name: "parent"})

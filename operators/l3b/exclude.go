@@ -30,7 +30,7 @@ func ExcludeVIPOnce(ctx context.Context, client pb.L3BServiceClient, module *pb.
 	found := false
 	live := map[netip.Addr]bool{}
 	for _, ref := range mod.Confirmed.Members {
-		vs, err := readChild(ctx, client, ref)
+		vs, _, _, err := readChild(ctx, client, ref)
 		if err != nil {
 			return nil, err
 		}
@@ -54,7 +54,7 @@ func ExcludeVIPOnce(ctx context.Context, client pb.L3BServiceClient, module *pb.
 					if ref == nil || ref.Validate() != nil {
 						return errIncomplete
 					}
-					child, err := readChild(ctx, client, ref)
+					child, _, _, err := readChild(ctx, client, ref)
 					if err != nil {
 						return err
 					}
