@@ -109,9 +109,9 @@ func sliceRows(cursor cellCursor, vDim, hDim uint32) [][]uint32 {
 	return rows
 }
 
-// commitSliceRows copies the rows sliceRows staged on the Go heap into their
-// cells after the same cursor, across every extent bound each crosses.
-func commitSliceRows(cursor cellCursor, rows [][]uint32) {
+// commitSliceRows copies staged rows across extent boundaries and returns
+// the cursor just past the last row.
+func commitSliceRows(cursor cellCursor, rows [][]uint32) cellCursor {
 	for _, row := range rows {
 		for len(row) > 0 {
 			run := cursor.Next(len(row))
@@ -121,6 +121,7 @@ func commitSliceRows(cursor cellCursor, rows [][]uint32) {
 			row = row[len(run):]
 		}
 	}
+	return cursor
 }
 
 // cellCursor walks the cells of a slice's extents in order.

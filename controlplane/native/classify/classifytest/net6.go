@@ -78,30 +78,26 @@ func appendEnds(keys []uint64, network classify.Net6Network, offset int) []uint6
 type Net6Classes struct {
 	hi, lo                 []uint32
 	hiShift, loShift       byte
-	columns                uint32
-	cells, pool            []uint32
+	stride                 int
+	directory, pool        []uint32
 	widePages, wideClasses bool
 }
 
 // ReadNet6 reads a committed IPv6 network attribute.
 func ReadNet6(attr *layout.ClassifyAttrNet6) Net6Classes {
 	cells := sliceCells(&attr.Comb.Words)
-	var pool []uint32
-	if attr.PageCount != 0 {
-		size := int(attr.PageCount) * 128
-		if attr.WideClasses == 0 {
-			size /= 2
-		}
-		pool = cells[len(cells)-size:]
+	size := int(attr.PageCount) * 128
+	if attr.WideClasses == 0 {
+		size /= 2
 	}
 	return Net6Classes{
 		hi:          sliceCells(&attr.Hi.Words),
 		lo:          sliceCells(&attr.Lo.Words),
 		hiShift:     attr.HiShift,
 		loShift:     attr.LoShift,
-		columns:     attr.Columns,
-		cells:       cells,
-		pool:        pool,
+		stride:      (int(attr.Columns) + 127) / 128,
+		directory:   cells[size:],
+		pool:        cells[:size],
 		widePages:   attr.WidePages != 0,
 		wideClasses: attr.WideClasses != 0,
 	}
@@ -144,9 +140,11 @@ func (m Net6Classes) Class(key Net6Key) uint32 {
 	}
 	row := int(value &^ classify.Net6RowMark)
 	column := int(net6Half(m.lo, m.loShift, key.Lo))
-	if m.pool == nil {
-		return m.cells[row*int(m.columns)+column]
+	page := net6Entry(m.directory, row*m.stride+column/128, m.widePages)
+	pageWords := 128
+	if !m.wideClasses {
+		pageWords /= 2
 	}
-	page := net6Entry(m.cells, row+column/128, m.widePages)
-	return net6Entry(m.pool, int(page)*128+column%128, m.wideClasses)
+	start := len(m.pool) - (int(page)+1)*pageWords
+	return net6Entry(m.pool[start:], column%128, m.wideClasses)
 }

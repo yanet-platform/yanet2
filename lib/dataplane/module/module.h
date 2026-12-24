@@ -150,7 +150,7 @@
 // The IPv6 ACL core shares destination decisions across workers.
 // 82: Stage contexts keep only local counter handles. Each worker's
 // counter registry holds the aggregation plan and retired totals.
-// 83: IPv6 classifiers hold two interval indexes and a dense or paged join
+// 83: IPv6 classifiers hold two interval indexes and a paged join
 // table. Modules embedding the classifier or its prepared roots must rebuild.
 #define YANET_MODULE_ABI_VERSION 83
 

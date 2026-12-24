@@ -4,7 +4,6 @@ package classify
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -17,9 +16,23 @@ const net6PageSize = 128
 
 type net6Page [net6PageSize]uint32
 
-// net6PageStride counts the pages of a row including the tail.
-func net6PageStride(columns uint32) uint32 {
-	return (columns + net6PageSize - 1) / net6PageSize
+// net6Pages numbers distinct pages in order of first use. Both the
+// directory entries and the page count must fit in 32 bits.
+type net6Pages map[net6Page]uint32
+
+// Intern returns the page number and whether this is its first use.
+func (m net6Pages) Intern(part []uint32) (uint32, bool, error) {
+	var page net6Page
+	copy(page[:], part)
+	if number, ok := m[page]; ok {
+		return number, false, nil
+	}
+	if len(m) == math.MaxUint32 {
+		return 0, false, fmt.Errorf("too many distinct IPv6 pages: %w", ErrInvalidRule)
+	}
+	number := uint32(len(m))
+	m[page] = number
+	return number, true, nil
 }
 
 // net6Rows visits the rows in order, reusing the cells on the next call.
@@ -32,7 +45,7 @@ type net6Rows func(write func([]uint32) error) error
 func mergeNet6Rows(attr *layout.ClassifyAttrNet6, rows net6Rows) (net6Rows, []uint32, []uint32, error) {
 	var vertical partition
 	var intersection classIntersection
-	pages := map[net6Page]uint32{}
+	pages := net6Pages{}
 	seen := map[string]uint32{}
 	var key []uint32
 	err := rows(func(cells []uint32) error {
@@ -43,12 +56,9 @@ func mergeNet6Rows(attr *layout.ClassifyAttrNet6, rows net6Rows) (net6Rows, []ui
 
 		key = key[:0]
 		for part := range slices.Chunk(cells, net6PageSize) {
-			var page net6Page
-			copy(page[:], part)
-			number, ok := pages[page]
-			if !ok {
-				number = uint32(len(pages))
-				pages[page] = number
+			number, _, err := pages.Intern(part)
+			if err != nil {
+				return err
 			}
 			key = append(key, number)
 		}
@@ -89,78 +99,43 @@ func mergeNet6Rows(attr *layout.ClassifyAttrNet6, rows net6Rows) (net6Rows, []ui
 	return merged, vertical.Classes, horizontal.Classes, nil
 }
 
-var errNet6Dense = errors.New("the dense IPv6 table takes less space")
-
-// buildNet6Table writes a directory of shared pages when it saves space
-// and every row offset fits below the mark. Otherwise it streams dense rows.
-func buildNet6Table(attr *layout.ClassifyAttrNet6, entity *layout.CpEntity, name string, rows net6Rows) error {
-	dense := uint64(attr.Rows) * uint64(attr.Columns)
-	entries := uint64(attr.Rows) * uint64(net6PageStride(attr.Columns))
-	if entries <= Net6RowMark && net6PoolOffset(entries, false)+net6PageSize/2 < dense {
-		err := buildNet6Pages(attr, entity, name, rows)
-		if !errors.Is(err, errNet6Dense) {
-			return err
-		}
-	}
-	cursor, err := initNet6Array(&attr.Comb, entity, name, dense)
-	if err != nil {
-		return err
-	}
-	return rows(func(cells []uint32) error {
-		cursor.Write(cells)
-		return nil
-	})
-}
-
-// net6PoolOffset returns the first word of the pool after the directory,
-// aligned to 16 words.
-func net6PoolOffset(entries uint64, wide bool) uint64 {
-	if !wide {
-		entries = (entries + 1) / 2
-	}
-	return (entries + 15) &^ 15
-}
-
-// buildNet6Pages keeps one copy of each distinct page as a map key. The
-// directory records the numbers assigned in order of first use.
+// buildNet6Table writes the distinct pages immediately before the directory.
 //
-// The size can only grow as pages and classes widen. Stop as soon as the
-// dictionary loses to a dense table or exceeds the available memory.
-func buildNet6Pages(attr *layout.ClassifyAttrNet6, entity *layout.CpEntity, name string, rows net6Rows) error {
-	dense := uint64(attr.Rows) * uint64(attr.Columns)
-	entries := uint64(attr.Rows) * uint64(net6PageStride(attr.Columns))
+// Pages count backwards from the directory, starting at zero. One
+// pointer then addresses both the directory and the pool, regardless
+// of the size of either.
+func buildNet6Table(attr *layout.ClassifyAttrNet6, entity *layout.CpEntity, name string, rows net6Rows) error {
+	stride := (uint64(attr.Columns) + net6PageSize - 1) / net6PageSize
+	entries := uint64(attr.Rows) * stride
 	available := uint64(shmalloc.FreeSize(entity.MemoryContext.BlockAllocator.Get())) / 4
-	if net6PoolOffset(entries, false) > available {
+	directoryWords := (entries + 1) / 2
+	if directoryWords > available {
 		return fmt.Errorf("IPv6 directory %q of %d entries: %w", name, entries, shmalloc.ErrNoMemory)
 	}
 	directory := make([]uint32, 0, entries)
-	pages := map[net6Page]uint32{}
+	pages := net6Pages{}
 	pageWords := uint32(net6PageSize / 2)
-	offset := net6PoolOffset(entries, false)
-	var words uint64
+	words := directoryWords
 	err := rows(func(cells []uint32) error {
 		for part := range slices.Chunk(cells, net6PageSize) {
-			var page net6Page
-			copy(page[:], part)
-			number, ok := pages[page]
-			if !ok {
-				number = uint32(len(pages))
-				if number == 1<<16 {
-					offset = net6PoolOffset(entries, true)
-				}
-				if pageWords < net6PageSize && slices.Max(part) > math.MaxUint16 {
-					pageWords = net6PageSize
-				}
-				words = offset + uint64(number+1)*uint64(pageWords)
-				if words >= dense {
-					return errNet6Dense
-				}
-				if words > available {
-					return fmt.Errorf("IPv6 table %q of %d words: %w", name, words, shmalloc.ErrNoMemory)
-				}
-				pages[page] = number
+			number, fresh, err := pages.Intern(part)
+			if err != nil {
+				return err
 			}
 			directory = append(directory, number)
+			if !fresh {
+				continue
+			}
+			if len(pages) > 1<<16 {
+				directoryWords = entries
+			}
+			if pageWords < net6PageSize && slices.Max(part) > math.MaxUint16 {
+				pageWords = net6PageSize
+			}
+			words = directoryWords + uint64(len(pages))*uint64(pageWords)
+			if words > available {
+				return fmt.Errorf("IPv6 table %q of %d words: %w", name, words, shmalloc.ErrNoMemory)
+			}
 		}
 		return nil
 	})
@@ -177,10 +152,6 @@ func buildNet6Pages(attr *layout.ClassifyAttrNet6, entity *layout.CpEntity, name
 	} else {
 		directory = net6Pack(directory)
 	}
-	cursor.Write(directory)
-	for padding := int(offset) - len(directory); padding > 0; {
-		padding -= len(cursor.Next(padding))
-	}
 	if pageWords == net6PageSize {
 		attr.WideClasses = 1
 	}
@@ -190,9 +161,10 @@ func buildNet6Pages(attr *layout.ClassifyAttrNet6, entity *layout.CpEntity, name
 		if attr.WideClasses == 0 {
 			cells = net6Pack(cells)
 		}
-		copy(pool[number], cells)
+		copy(pool[attr.PageCount-1-number], cells)
 	}
-	commitSliceRows(cursor, pool)
+	cursor = commitSliceRows(cursor, pool)
+	cursor.Write(directory)
 	return nil
 }
 

@@ -297,10 +297,8 @@ func Test_CompileNet6_WideClasses(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		rows      int
-		dense     bool
 		widePages byte
 	}{
-		{name: "dense", rows: 4, dense: true},
 		{name: "many classes per page", rows: 1},
 		{name: "one class per page", rows: 1 << 16, widePages: 1},
 	} {
@@ -311,21 +309,18 @@ func Test_CompileNet6_WideClasses(t *testing.T) {
 				low := uint64(idx/tc.rows + 1)
 				rules[idx].Networks = []classify.Net6Network{net6Network(high, 64, low, 64)}
 			}
-			// A sparse extra row lets pages of misses be shared.
-			if !tc.dense {
-				for low := range uint64(129) {
-					rules[0].Networks = append(rules[0].Networks, net6Network(0, 64, 1<<32+low, 64))
-				}
-			}
+			// A different column in the extra row creates one more
+			// page without introducing another class.
+			rules[0].Networks = append(rules[0].Networks, net6Network(0, 64, 2, 64))
 			memory := mapMemory(t, 128<<20)
 			memory.SplitAt(4096)
 			attr := alloc[layout.ClassifyAttrNet6](memory)
 			free := shmalloc.FreeSize(&memory.Allocator)
 			nets, err := classify.CompileNet6(rules, attr, &memory.Entity, "net6")
 			require.NoError(t, err)
-			require.Equal(t, tc.dense, attr.PageCount == 0)
+			require.NotZero(t, attr.PageCount)
 			require.Equal(t, tc.widePages, attr.WidePages)
-			require.Equal(t, !tc.dense, attr.WideClasses != 0)
+			require.EqualValues(t, 1, attr.WideClasses)
 			stage := nets.Stage()
 			require.EqualValues(t, 1<<16, stage.MaxValue())
 			classes := classifytest.ReadNet6(attr)
@@ -404,9 +399,9 @@ func Test_CompileNet6_ExhaustedLeavesAttributeZeroed(t *testing.T) {
 	_, err := classify.CompileNet6(rules, compiledAttr, &compiled.Entity, "net6")
 	require.NoError(t, err)
 	context := unsafe.Sizeof(layout.MemoryContext{})
-	// A host splits the row of its high half into the classes on both
-	// sides of it and its own: one row of two cells.
-	cells := 2 * unsafe.Sizeof(uint32(0))
+	// One host needs a single page and one directory entry.
+	require.EqualValues(t, 1, compiledAttr.PageCount)
+	cells := uintptr(compiledAttr.Comb.Words.ElemLen) * unsafe.Sizeof(uint32(0))
 	extent := unsafe.Sizeof(layout.ShmVmapExtent{})
 	hi := uintptr(compiledAttr.Hi.Words.ElemLen) * unsafe.Sizeof(uint32(0))
 	lo := uintptr(compiledAttr.Lo.Words.ElemLen) * unsafe.Sizeof(uint32(0))
