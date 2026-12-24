@@ -25,10 +25,6 @@ breaking:
   use:
     - PACKAGE
   ignore_only:
-    # The v2 cutover retires the v1 package and reserves unrdup Service.peers
-    # tag 2. Remove these exceptions as soon as the cutover is the base.
-    PACKAGE_NO_DELETE:
-      - modules/l3b/controlplane/l3bpb/v1
     # The DSCP destination fields gain explicit direction names while their
     # numbers and types stay fixed. Legacy YAML keys remain decoding aliases.
     # Remove these name-only exceptions once the rename reaches the base.
@@ -46,9 +42,6 @@ breaking:
     # Drop these ACL exceptions once the L3 protocol migration reaches main.
     # Transport reserves the removed ip_protocol and any fields.
     FIELD_NO_DELETE:
-      # Remove after the v2 cutover: RealList reserves 1 and ModuleConfig reserves 18.
-      - modules/l3b/controlplane/l3bpb/v2/l3b.proto
-      - modules/unrdup/controlplane/unrduppb/v1/unrdup.proto
       - modules/acl/controlplane/aclpb/v1/transport.proto
     PACKAGE_MESSAGE_NO_DELETE:
       - modules/acl/controlplane/aclpb/v1/transport.proto
