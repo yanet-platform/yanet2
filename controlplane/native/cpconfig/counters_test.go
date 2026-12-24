@@ -75,6 +75,22 @@ func Test_RegisterCounter_GrowsWithinOneBlock(t *testing.T) {
 	}
 }
 
+// Test_RegisterCounter_LongNamesSurviveGrowth verifies that a resize
+// retains the last byte distinguishing two maximum-length names.
+func Test_RegisterCounter_LongNamesSurviveGrowth(t *testing.T) {
+	memory := newModuleMemory()
+	counters, _, err := cpconfig.ModuleCounterRegistry(&memory.Module, "rules")
+	require.NoError(t, err)
+	prefix := strings.Repeat("x", len(layout.Counter{}.Name)-2)
+	for range 2 {
+		for idx := range 10 {
+			id, err := cpconfig.RegisterCounter(counters, prefix+strconv.Itoa(idx), 1)
+			require.NoError(t, err)
+			require.Equal(t, uint64(idx), id)
+		}
+	}
+}
+
 // Test_RegisterCounterRange_ContiguousIDs verifies that scalar growth
 // preserves the IDs on both sides of a decimal digit boundary.
 func Test_RegisterCounterRange_ContiguousIDs(t *testing.T) {

@@ -9,7 +9,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
-// KeyReader returns the key a string index stored a value under.
+// KeyReader returns the stored key without its terminating zero.
 type KeyReader func(value uint32) []byte
 
 func strValues(index *layout.StrIndex) []uint32 {
@@ -17,8 +17,8 @@ func strValues(index *layout.StrIndex) []uint32 {
 }
 
 // strSlot returns the first slot a key probes.
-func strSlot(index *layout.StrIndex, key string, keySize int) uint32 {
-	return uint32(FNV1a(FieldKey(key, keySize), 0)) % index.Capacity
+func strSlot[Key string | []byte](index *layout.StrIndex, key Key) uint32 {
+	return uint32(FNV1a(key, 0)) % index.Capacity
 }
 
 // StrInit prepares an empty string index, as str_index_init does.
@@ -47,7 +47,7 @@ func StrLookup(index *layout.StrIndex, key string, keySize int, read KeyReader) 
 	}
 	values := strValues(index)
 	want := FieldKey(key, keySize)
-	slot := strSlot(index, key, keySize)
+	slot := strSlot(index, want)
 	for values[slot] != Invalid && string(read(values[slot])) != want {
 		slot = (slot + 1) % index.Capacity
 	}
@@ -56,8 +56,14 @@ func StrLookup(index *layout.StrIndex, key string, keySize int, read KeyReader) 
 
 // StrPlace stores a new key in an index with room reserved for it.
 func StrPlace(index *layout.StrIndex, key string, keySize int, value uint32) {
+	strPlace(index, FieldKey(key, keySize), value)
+}
+
+// strPlace hashes an already sized key directly, including the borrowed
+// bytes of an existing name when the index grows.
+func strPlace[Key string | []byte](index *layout.StrIndex, key Key, value uint32) {
 	values := strValues(index)
-	slot := strSlot(index, key, keySize)
+	slot := strSlot(index, key)
 	for values[slot] != Invalid {
 		slot = (slot + 1) % index.Capacity
 	}
@@ -70,7 +76,7 @@ func StrPlace(index *layout.StrIndex, key string, keySize int, value uint32) {
 //
 // Round up to the capacity reached by successive doublings from two
 // entries, keeping at most a quarter of the slots occupied.
-func StrReserve(index *layout.StrIndex, count uint64, keySize int, read KeyReader) bool {
+func StrReserve(index *layout.StrIndex, count uint64, read KeyReader) bool {
 	if count <= uint64(index.Capacity)/sparseFactor {
 		return true
 	}
@@ -95,7 +101,7 @@ func StrReserve(index *layout.StrIndex, count uint64, keySize int, read KeyReade
 	index.Size = 0
 	for _, value := range old {
 		if value != Invalid {
-			StrPlace(index, string(read(value)), keySize, value)
+			strPlace(index, read(value), value)
 		}
 	}
 	shmalloc.FreeArray(context, old)
