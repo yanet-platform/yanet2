@@ -3,9 +3,12 @@
 package l3b_test
 
 import (
+	"context"
 	"errors"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
+	"time"
 	"unsafe"
 
 	"github.com/c2h5oh/datasize"
@@ -184,4 +187,181 @@ func checkMSSStartup(t *testing.T, switchDuringStartup bool) {
 	check()
 	rejectSuperseded(accepted)
 	check()
+}
+
+// Test_MSSSettings_ConfigLock verifies that a blocked startup can be retried.
+func Test_MSSSettings_ConfigLock(t *testing.T) {
+	directory := t.TempDir()
+	t.Setenv(nativetest.KeepEnv, directory)
+	dp := nativetest.NewDataplane(t, nativetest.Config{Modules: []string{"set_mss", "l3b"}, CPMemory: 128 << 20})
+	files, err := filepath.Glob(filepath.Join(directory, "*"))
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	config := l3b.DefaultConfig()
+	config.InstanceID = xcfg.NewRequired(uint32(0))
+	config.MemoryPath = xcfg.MustNonEmptyString(files[0])
+	config.MemoryRequirements = xcfg.MustNonZero(16 * datasize.MB)
+	config.SetMSS = []l3b.MSSStep{{Name: "clamp"}}
+	instance := dp.Instance()
+	deliver := cpconfig.WithDelivery(func(_ *layout.DpConfig, _ *layout.CpConfigGen) error {
+		local := instance.Cp.Proposal.Load()
+		if local == nil {
+			local = instance.Cp.CpConfigGen.Load()
+		}
+		return dp.Deliver(instance.Dp, local)
+	})
+	before := instance.Cp.CpConfigGen.Load()
+	refs := before.Refcnt
+	previous := dp.AttachAgent(t, "l3b", 16<<20)
+	synctest.Test(t, func(t *testing.T) {
+		candidate, err := l3bshm.NewSetMSS(previous, "blocked", 1220)
+		require.NoError(t, err)
+		holds := previous.Agent.LoadedEntityCount
+		parent, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		shm.LockSpin(&instance.Cp.AgentLock.Locked)
+		err = cpconfig.UpdateModules(instance, []*layout.CpModule{candidate}, deliver,
+			cpconfig.WithLockContext(parent), cpconfig.WithLockTimeout(10*time.Millisecond))
+		shm.UnlockSpin(&instance.Cp.AgentLock.Locked)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.NoError(t, parent.Err())
+		require.Same(t, before, instance.Cp.CpConfigGen.Load())
+		require.Equal(t, holds, previous.Agent.LoadedEntityCount)
+		l3bshm.DiscardSetMSS(candidate)
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	module, err := l3b.NewL3BModule(config, l3b.WithUpdateOptions(deliver, cpconfig.WithLockContext(ctx)))
+	shm.LockSpin(&instance.Cp.AgentLock.Locked)
+	current := agent.IsCurrent(instance.Cp, previous.Agent)
+	shm.UnlockSpin(&instance.Cp.AgentLock.Locked)
+	require.True(t, current)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, module)
+	func() {
+		shm.LockSpin(&instance.Cp.AgentLock.Locked)
+		defer shm.UnlockSpin(&instance.Cp.AgentLock.Locked)
+		wait, stop := context.WithTimeout(t.Context(), 25*time.Millisecond)
+		defer stop()
+		_, err := l3b.Attach(config, l3b.WithUpdateOptions(cpconfig.WithLockContext(wait)))
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.True(t, agent.IsCurrent(instance.Cp, previous.Agent))
+	}()
+	ctx, cancel = context.WithCancel(t.Context())
+	pending, err := l3b.Attach(config, l3b.WithUpdateOptions(deliver, cpconfig.WithLockContext(ctx)))
+	cancel()
+	require.NoError(t, err)
+	module, err = pending.Start()
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, module)
+	for _, blockAgent := range []bool{false, true} {
+		func() {
+			options := []cpconfig.UpdateOption{deliver, cpconfig.WithLockContext(t.Context())}
+			want := context.DeadlineExceeded
+			locked := make(chan struct{})
+			if blockAgent {
+				want = errors.New("generation refused")
+				options = append(options, cpconfig.WithGenerationCheck(func(_, _ *layout.CpConfigGen) error {
+					shm.LockSpin(&instance.Cp.AgentLock.Locked)
+					close(locked)
+					return want
+				}))
+			}
+			attachment, err := l3b.Attach(config, l3b.WithUpdateOptions(options...))
+			require.NoError(t, err)
+			agents := instance.Cp.AgentRegistry.Get()
+			require.EqualValues(t, 1, agents.Count)
+			owner := &agent.Agent{Agent: agents.Agents(1)[0].Get()}
+			holds, free := owner.Agent.LoadedEntityCount, owner.FreeSize()
+			if !blockAgent {
+				lock := instance.LockConfig(t.Context())
+				defer lock.Unlock()
+			}
+			done := make(chan error, 1)
+			go func() {
+				module, err := attachment.Start()
+				if module != nil {
+					err = errors.Join(err, module.Close())
+				}
+				done <- err
+			}()
+			if blockAgent {
+				select {
+				case <-locked:
+					defer shm.UnlockSpin(&instance.Cp.AgentLock.Locked)
+				case err := <-done:
+					t.Fatalf("did not reach generation check: %v", err)
+				case <-time.After(5 * time.Second):
+					t.Fatal("generation check timed out")
+				}
+			}
+			select {
+			case err := <-done:
+				require.ErrorIs(t, err, want)
+			case <-time.After(5 * time.Second):
+				t.Fatal("startup kept waiting for a lock")
+			}
+			require.Same(t, before, instance.Cp.CpConfigGen.Load())
+			require.Equal(t, refs, before.Refcnt)
+			require.Equal(t, holds, owner.Agent.LoadedEntityCount)
+			require.Equal(t, free, owner.FreeSize())
+		}()
+	}
+	synctest.Test(t, func(t *testing.T) {
+		const budget = 10 * time.Millisecond
+		var prepared time.Time
+		var aborted bool
+		blockCommit := cpconfig.WithDelivery(func(_ *layout.DpConfig, gen *layout.CpConfigGen) error {
+			local := instance.Cp.Proposal.Load()
+			if gen.Verdict.State == layout.CpConfigGenVerdictAbort {
+				aborted = true
+				shm.UnlockSpin(&instance.Cp.GenLock.Locked)
+				return dp.Deliver(instance.Dp, local)
+			}
+			require.Equal(t, layout.CpConfigGenVerdictPrepare, gen.Verdict.State)
+			require.NoError(t, dp.Deliver(instance.Dp, local))
+			shm.LockSpin(&instance.Cp.GenLock.Locked)
+			prepared = time.Now()
+			return nil
+		})
+		attachment, err := l3b.Attach(config, l3b.WithUpdateOptions(blockCommit, cpconfig.WithLockTimeout(budget)))
+		require.NoError(t, err)
+		owner := &agent.Agent{Agent: instance.Cp.AgentRegistry.Get().Agents(1)[0].Get()}
+		holds, free := owner.Agent.LoadedEntityCount, owner.FreeSize()
+		module, err := attachment.Start()
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Nil(t, module)
+		require.True(t, aborted)
+		elapsed := time.Since(prepared)
+		require.GreaterOrEqual(t, elapsed, budget)
+		require.LessOrEqual(t, elapsed, budget+time.Millisecond)
+		require.Same(t, before, instance.Cp.CpConfigGen.Load())
+		require.Equal(t, refs, before.Refcnt)
+		require.Equal(t, holds, owner.Agent.LoadedEntityCount)
+		require.Equal(t, free, owner.FreeSize())
+	})
+	// A slow prepare does not spend the lock budget. Cancellation during
+	// the subsequent switch cannot roll back a committed generation.
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		switchStep := cpconfig.WithDelivery(func(_ *layout.DpConfig, _ *layout.CpConfigGen) error {
+			local := instance.Cp.Proposal.Load()
+			if local != nil {
+				time.Sleep(300 * time.Millisecond)
+			} else {
+				cancel()
+				local = instance.Cp.CpConfigGen.Load()
+			}
+			return dp.Deliver(instance.Dp, local)
+		})
+		module, err := l3b.NewL3BModule(config, l3b.WithUpdateOptions(switchStep, cpconfig.WithLockContext(ctx)))
+		require.NoError(t, err)
+		defer func() { require.NoError(t, module.Close()) }()
+		require.ErrorIs(t, ctx.Err(), context.Canceled)
+		current, err := instance.Pin()
+		require.NoError(t, err)
+		defer current.Release()
+		require.NotNil(t, current.LookupModule("set_mss", "clamp"))
+	})
 }

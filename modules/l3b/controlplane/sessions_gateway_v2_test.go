@@ -303,6 +303,11 @@ func Test_L3BModule_ListSessionsThroughGateway(t *testing.T) {
 	require.True(t, back.Complete)
 	require.Len(t, back.Records, 2)
 	require.Equal(t, front.ChainId, back.ChainId)
+	for _, page := range []*pb.SessionPage{front, back} {
+		require.Nil(t, page.Records[0].Key.ClientPort)
+		require.NotNil(t, page.Records[1].Key.ClientPort)
+		require.Zero(t, *page.Records[1].Key.ClientPort)
+	}
 	for idx, row := range front.Records {
 		require.Equal(t, pb.LayerRole_LAYER_ROLE_FRONT, row.LayerRole)
 		require.NotEqual(t, single.Records[0].LayerId, row.LayerId)
