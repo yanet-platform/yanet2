@@ -186,10 +186,10 @@ func (m *sampleContext) Capture(ctx context.Context, owner *agent.Agent, generat
 	return m.Check(ctx)
 }
 
-// Both confirmation and installation call this with AgentLock then GenLock held.
+// Installation holds only GenLock. The publisher checks ownership under AgentLock before installation.
 func (m *sampleContext) CheckLocked() error {
 	control, dp := m.owner.Instance.Cp, m.owner.Instance.Dp
-	if !agent.IsCurrent(control, m.owner.Agent) || control.CpConfigGen.Load() != m.Generation ||
+	if control.CpConfigGen.Load() != m.Generation ||
 		!m.prior.RingCurrent() || m.prior.Record().VirtualService.SessionTable.Get() != m.table ||
 		m.table.Table.Head.Load() != m.front || m.front.Next.Load() != m.back || (m.back != nil && m.back.IndexSize != m.backSize) ||
 		dp.WorkerCount != uint64(len(m.workers)) || m.Generation.ConfigGenEctxCount != dp.WorkerCount ||
@@ -217,6 +217,9 @@ func (m *sampleContext) Check(ctx context.Context) error {
 		return ctx.Err()
 	}
 	defer shm.UnlockSpin(&control.AgentLock.Locked)
+	if !agent.IsCurrent(control, m.owner.Agent) {
+		return errIncomplete
+	}
 	if !m.owner.Instance.LockContext(ctx, &control.GenLock.Locked) {
 		return ctx.Err()
 	}
@@ -566,6 +569,9 @@ func (m *ModulePublisher) confirm(ctx context.Context, attempt *sampleContext, n
 		return ctx.Err()
 	}
 	defer shm.UnlockSpin(&control.AgentLock.Locked)
+	if !agent.IsCurrent(control, m.owner.Agent) {
+		return errIncomplete
+	}
 	if !m.owner.Instance.LockContext(ctx, &control.GenLock.Locked) {
 		return ctx.Err()
 	}
