@@ -101,7 +101,7 @@ func (m *ModulePublisher) statusFits(size, end, total int) bool {
 func (m *ModulePublisher) GetServiceStatus(
 	ctx context.Context, request *pb.GetServiceStatusRequest,
 ) (*pb.GetServiceStatusResponse, error) {
-	if err := m.validateRequest(ctx, request); err != nil {
+	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
 	page, err := m.publicationStatus(ctx, pb.Kind_KIND_SERVICE, request.GetName(), request.GetCursor(), request.GetLimit())
@@ -113,7 +113,7 @@ func (m *ModulePublisher) GetServiceStatus(
 
 // GetModuleConfigStatus includes idle workers in the adoption decision.
 func (m *ModulePublisher) GetModuleConfigStatus(ctx context.Context, request *pb.GetModuleConfigStatusRequest) (*pb.GetModuleConfigStatusResponse, error) {
-	if err := m.validateRequest(ctx, request); err != nil {
+	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
 	page, err := m.publicationStatus(ctx, pb.Kind_KIND_MODULE_CONFIG, request.GetName(), request.GetCursor(), request.GetLimit())
@@ -325,7 +325,7 @@ func (m *ModulePublisher) publicationStatus(ctx context.Context, kind pb.Kind, n
 
 // GetVirtualServiceStatus binds continuation to the accepted configuration.
 func (m *ModulePublisher) GetVirtualServiceStatus(ctx context.Context, request *pb.GetVirtualServiceStatusRequest) (*pb.GetVirtualServiceStatusResponse, error) {
-	if err := m.validateRequest(ctx, request); err != nil {
+	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
 	limit, err := m.policy.Records(request.GetLimit())

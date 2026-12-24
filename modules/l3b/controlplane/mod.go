@@ -4,7 +4,6 @@ package l3b
 import (
 	"context"
 	"errors"
-	"math/bits"
 	"sync"
 	"time"
 
@@ -12,8 +11,6 @@ import (
 
 	"github.com/yanet-platform/yanet2/controlplane/modulebase"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
-	"github.com/yanet-platform/yanet2/controlplane/native/layout"
-	"github.com/yanet-platform/yanet2/controlplane/native/statemap"
 )
 
 // Option configures the L3BModule constructor.
@@ -82,7 +79,6 @@ type moduleStartup struct {
 	base      *modulebase.Base
 	publisher *ModulePublisher
 	steps     mssSettings
-	interval  time.Duration
 }
 
 // Attach registers the L3B writer on fresh storage.
@@ -95,49 +91,21 @@ func Attach(config *Config, options ...Option) (*Attachment, error) {
 	if err != nil {
 		return nil, err
 	}
-	interval := 20 * time.Millisecond
-	if value := config.Policy.WLCRecomputeIntervalMs; value != nil {
-		if *value < 10 || *value > 20 {
-			return nil, errors.New("wlc_recompute_interval_ms must be 10..20")
-		}
-		interval = time.Duration(*value) * time.Millisecond
+	health, err := configureHealth(config.Health)
+	if err != nil {
+		return nil, err
 	}
 	opts := &moduleOptions{}
 	for _, option := range options {
 		option(opts)
 	}
-	if wait := config.Policy.AdmissionWaitMs; wait != nil && *wait == 0 {
-		return nil, errors.New("admission_wait_ms must be positive")
-	}
-	initial, ceiling := uint32(layout.L3sIndexSize), uint32(0)
-	if slots := config.Policy.SessionDefaultSlots; slots != nil {
-		initial = *slots
-	}
-	if initial == 0 || initial > statemap.MaxIndexSize {
-		return nil, errors.New("invalid L3B session_default_slots")
-	}
-	if slots := config.Policy.MaxSessionSlots; slots != nil {
-		ceiling = *slots
-		if ceiling < max(16, uint32(1)<<bits.Len32(initial-1)) || ceiling > statemap.MaxIndexSize {
-			return nil, errors.New("invalid L3B deployment ceiling")
-		}
-	}
-	health, err := configureHealth(config.Health)
-	if err != nil {
-		return nil, err
-	}
-	m := newPublisher(nil, health, opts.UpdateOptions)
-	if wait := config.Policy.AdmissionWaitMs; wait != nil {
-		m.admissionWait = time.Duration(*wait) * time.Millisecond
-	}
-	m.sessionDefault, m.sessionCeiling = initial, ceiling
-	m.policy = policy
 	base, err := modulebase.NewNativeBase(config.AttachConfig, "l3b", config.Endpoint.Unwrap(), opts.Base...)
 	if err != nil {
 		return nil, err
 	}
-	m.owner = base.NativeAgent()
-	return &Attachment{&moduleStartup{base: base, publisher: m, steps: steps, interval: interval}}, nil
+	m := newPublisher(base.NativeAgent(), policy, opts.UpdateOptions)
+	m.health = health
+	return &Attachment{&moduleStartup{base: base, publisher: m, steps: steps}}, nil
 }
 
 // Close abandons startup and releases the mapping.
@@ -163,10 +131,10 @@ func (m *Attachment) Start() (*L3BModule, error) {
 	if base == nil {
 		return nil, errors.New("L3B attachment already consumed")
 	}
-	return startModule(m.publisher, base, m.steps, m.interval)
+	return startModule(m.publisher, base, m.steps)
 }
 
-func startModule(m *ModulePublisher, base *modulebase.Base, steps mssSettings, interval time.Duration) (*L3BModule, error) {
+func startModule(m *ModulePublisher, base *modulebase.Base, steps mssSettings) (*L3BModule, error) {
 	if err := steps.Install(m.owner, m.options); err != nil {
 		return nil, errors.Join(err, base.Close())
 	}
@@ -177,7 +145,7 @@ func startModule(m *ModulePublisher, base *modulebase.Base, steps mssSettings, i
 	base.AddService(service.ServicesNames()[0], service.RegisterService)
 	var stopMaintenance func()
 	if !m.owner.Instance.Dp.ExternalWorkerRounds {
-		stopMaintenance = startMaintenance(base, m, interval)
+		stopMaintenance = startMaintenance(base, m, m.policy.WLCInterval)
 	}
 	stop := func() {
 		if stopMaintenance != nil {

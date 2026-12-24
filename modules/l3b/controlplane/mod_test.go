@@ -19,6 +19,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protowire"
 
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	readinesspb "github.com/yanet-platform/yanet2/common/readinesspb/v1"
@@ -307,6 +308,11 @@ func Test_L3BModule_NativeV2ThroughGateway(t *testing.T) {
 	require.Equal(t, int32(1), checks.Load())
 	require.Equal(t, int32(1), deliveries.Load())
 	require.NotEmpty(t, version.GetToken())
+	invalidList := &l3bpbv2.ListModuleConfigsRequest{}
+	field := protowire.AppendTag(nil, 1000, protowire.VarintType)
+	invalidList.ProtoReflect().SetUnknown(protowire.AppendVarint(field, 1))
+	_, err = client.ListModuleConfigs(ctx, invalidList)
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
 	list, err := client.ListModuleConfigs(ctx, &l3bpbv2.ListModuleConfigsRequest{})
 	require.NoError(t, err)
 	require.Len(t, list.GetPage().GetMembers(), 1)

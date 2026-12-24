@@ -116,7 +116,7 @@ func (m *ModulePublisher) markRetiring(parent *pb.ObjectRef, name string) {
 }
 
 func (m *ModulePublisher) RetireVirtualService(ctx context.Context, r *pb.RetireVirtualServiceRequest) (*pb.RetireVirtualServiceResponse, error) {
-	if err := m.validateRequest(ctx, r); err != nil {
+	if err := m.validateRequest(r); err != nil {
 		return nil, err
 	}
 	g, err := m.beginWrite(ctx)
