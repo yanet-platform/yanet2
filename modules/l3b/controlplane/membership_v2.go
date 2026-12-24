@@ -23,7 +23,6 @@ func (m *ModulePublisher) membership(parent *pb.ObjectRef) *nameInventory {
 
 func (m *ModulePublisher) confirmMembership(ctx context.Context, g *zone.Generation, intent *pb.ModuleConfig, prior *pb.BindingList) (*pb.ModuleConfig, error) {
 	config := proto.CloneOf(intent)
-	config.Metadata = new(intent.GetMetadata())
 	config.Confirmed = &pb.BindingList{}
 	excluded := make(map[string]bool, len(config.ExcludedVips))
 	for _, vip := range config.ExcludedVips {
@@ -37,7 +36,7 @@ func (m *ModulePublisher) confirmMembership(ctx context.Context, g *zone.Generat
 			retained[ref.Name] = ref
 		}
 	}
-	for _, binding := range config.Services.Items() {
+	for _, binding := range config.Services.GetMembers() {
 		if err := ctx.Err(); err != nil {
 			return nil, status.FromContextError(err).Err()
 		}
@@ -166,7 +165,7 @@ func (m *ModulePublisher) unbound(ctx context.Context, g *zone.Generation, kind 
 			return err
 		}
 		if kind == pb.Kind_KIND_SERVICE {
-			for _, binding := range config.Services.Items() {
+			for _, binding := range config.Services.GetMembers() {
 				if err := ctx.Err(); err != nil {
 					return status.FromContextError(err).Err()
 				}

@@ -235,21 +235,15 @@ message Ipv6SourceTemplate {
 message Real {
   RealKey key = 1;
   optional uint32 initial_weight = 2;
-  optional string metadata = 3;
+  string metadata = 3;
 }
 
-message EmptyCollection {}
-
-message RealMembers {
-  repeated Real items = 1;
-}
-
+// RealList is required and preserves member order. A present wrapper
+// with no members clears the reals list.
 message RealList {
-  reserved 1;
-  oneof selection {
-    RealMembers members = 2;
-    EmptyCollection empty = 3;
-  }
+  reserved 1 to 3;
+  reserved "empty";
+  repeated Real members = 4;
 }
 
 // BindingList wraps the module binding list so an explicit empty list is
@@ -296,7 +290,7 @@ message VirtualService {
   optional bytes source_override_ipv4 = 27;
   Ipv6SourceTemplate source_template_ipv6 = 28;
   optional Encapsulation encapsulation = 29;
-  optional string metadata = 30;
+  string metadata = 30;
   optional uint32 max_session_slots = 31;
   bool retiring = 32;
 }
@@ -306,16 +300,12 @@ message ServiceBinding {
   bytes membership_revision = 2;
 }
 
-message ServiceMembers {
-  repeated ServiceBinding items = 1;
-}
-
+// ServiceList is required and preserves member order. A present wrapper
+// with no members clears the services list.
 message ServiceList {
-  reserved 1;
-  oneof selection {
-    ServiceMembers members = 2;
-    EmptyCollection empty = 3;
-  }
+  reserved 1 to 3;
+  reserved "empty";
+  repeated ServiceBinding members = 4;
 }
 
 // ModuleConfig keeps the confirmed expansion separate from writable intent.
@@ -329,7 +319,7 @@ message ModuleConfig {
   ServiceList services = 20;
   BindingList confirmed = 21;
   repeated bytes excluded_vips = 22;
-  optional string metadata = 19;
+  string metadata = 19;
 }
 
 // SetState is one requested administrative state change of a real.

@@ -18,7 +18,7 @@ import (
 // Charge the replacement once, independently of module links and agent ownership.
 func checkSelectorBudget(generation *zone.Generation, key string, service *pb.VirtualService) error {
 	const pool = 209715200
-	bindings := uint64(len(service.GetReals().Items()))
+	bindings := uint64(len(service.GetReals().GetMembers()))
 	var reserved uint64
 	if service.GetScheduler() != pb.Scheduler_SCHEDULER_WLC {
 		reserved = 100 * bindings
@@ -52,7 +52,7 @@ func selectorCapacity(service *pb.VirtualService) (uint32, error) {
 	if service.GetScheduler() == pb.Scheduler_SCHEDULER_WLC {
 		cells = wlc.CellsPerReal
 	}
-	count := uint64(len(service.GetReals().Items()))
+	count := uint64(len(service.GetReals().GetMembers()))
 	if count > shmalloc.MaxSize/(4*cells) {
 		return 0, status.Error(codes.ResourceExhausted, "selector exceeds maximum shared block")
 	}

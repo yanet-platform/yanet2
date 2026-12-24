@@ -115,7 +115,7 @@ func validateOptionalIdentity(field string, value []byte) error {
 	return validateIdentity(field, value)
 }
 
-// validateMetadata checks an optional operator metadata string.
+// validateMetadata checks an operator metadata string.
 //
 // Omission and empty stay empty; the bound is on decoded UTF-8 bytes and a NUL
 // is refused because it cannot survive the C hand-off.
@@ -435,57 +435,16 @@ func (m *Real) Validate() error {
 	return nil
 }
 
-// NewRealList encodes an empty slice as an explicit clear.
-func NewRealList(items []*Real) *RealList {
-	if len(items) == 0 {
-		return &RealList{Selection: &RealList_Empty{Empty: &EmptyCollection{}}}
-	}
-	return &RealList{Selection: &RealList_Members{Members: &RealMembers{Items: items}}}
-}
-
-// Items returns the ordered reals of a validated collection.
-func (m *RealList) Items() []*Real {
-	return m.GetMembers().GetItems()
-}
-
-// NewServiceList encodes an empty slice as an explicit clear.
-func NewServiceList(items []*ServiceBinding) *ServiceList {
-	if len(items) == 0 {
-		return &ServiceList{Selection: &ServiceList_Empty{Empty: &EmptyCollection{}}}
-	}
-	return &ServiceList{Selection: &ServiceList_Members{Members: &ServiceMembers{Items: items}}}
-}
-
-// Items returns the ordered services of a validated collection.
-func (m *ServiceList) Items() []*ServiceBinding {
-	return m.GetMembers().GetItems()
-}
-
 // Validate checks that the wrapper and each member are present and unique.
 func (m *RealList) Validate() error {
+	if m == nil {
+		return errors.New("reals is required")
+	}
 	if err := validateUnknown("reals", m); err != nil {
 		return err
 	}
-	switch branch := m.GetSelection().(type) {
-	case *RealList_Empty:
-		if branch == nil || branch.Empty == nil {
-			return errors.New("reals.empty is required")
-		}
-		if err := validateUnknown("reals.empty", branch.Empty); err != nil {
-			return err
-		}
-	case *RealList_Members:
-		if branch == nil || len(branch.Members.GetItems()) == 0 {
-			return errors.New("reals requires nonempty members.items or empty")
-		}
-		if err := validateUnknown("reals.members", branch.Members); err != nil {
-			return err
-		}
-	default:
-		return errors.New("reals requires nonempty members.items or empty")
-	}
 	keys := map[string]bool{}
-	for idx, member := range m.Items() {
+	for idx, member := range m.GetMembers() {
 		if member == nil {
 			return fmt.Errorf("members[%d] is required", idx)
 		}
@@ -603,7 +562,7 @@ func (m *VirtualService) Validate() error {
 	if m.SourceOverrideIpv4 != nil && len(m.GetSourceOverrideIpv4()) != 4 {
 		return errors.New("source_override_ipv4 must be 4 bytes")
 	}
-	for _, member := range m.GetReals().Items() {
+	for _, member := range m.GetReals().GetMembers() {
 		if len(member.GetKey().GetDestinationAddress()) != 4 {
 			continue
 		}
@@ -623,7 +582,7 @@ func (m *VirtualService) Validate() error {
 			return fmt.Errorf("source_template_ipv6: %w", err)
 		}
 	}
-	for _, member := range m.GetReals().Items() {
+	for _, member := range m.GetReals().GetMembers() {
 		if len(member.GetKey().GetDestinationAddress()) != 16 {
 			continue
 		}
@@ -660,26 +619,8 @@ func (m *ModuleConfig) Validate() error {
 	if err := validateUnknown("services", m.Services); err != nil {
 		return err
 	}
-	switch branch := m.Services.GetSelection().(type) {
-	case *ServiceList_Empty:
-		if branch == nil || branch.Empty == nil {
-			return errors.New("services.empty is required")
-		}
-		if err := validateUnknown("services.empty", branch.Empty); err != nil {
-			return err
-		}
-	case *ServiceList_Members:
-		if branch == nil || len(branch.Members.GetItems()) == 0 {
-			return errors.New("services requires nonempty members.items or empty")
-		}
-		if err := validateUnknown("services.members", branch.Members); err != nil {
-			return err
-		}
-	default:
-		return errors.New("services requires nonempty members.items or empty")
-	}
 	seen := map[string]bool{}
-	for idx, binding := range m.Services.Items() {
+	for idx, binding := range m.Services.GetMembers() {
 		if binding == nil {
 			return fmt.Errorf("members[%d] is required", idx)
 		}

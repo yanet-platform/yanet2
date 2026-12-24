@@ -23,11 +23,11 @@ import (
 
 // Reference bodies, from the F30 format's reference-bytes.json.
 const (
-	referenceVsExport = "0a418a01037673309201060a04c000020a9a010b0a06706172656e74120101a20121121f0a0d0a090a04c000021410903f10640a0e0a090a04c633640710913f10c8011080201a150a0f0a090a04c000021410903f1202a1a2106418011a170a100a090a04c633640710913f1203b1b2b310c8011800"
+	referenceVsExport = "0a3f8a01037673309201060a04c000020a9a010b0a06706172656e74120101a2011f220d0a090a04c000021410903f1064220e0a090a04c633640710913f10c8011080201a150a0f0a090a04c000021410903f1202a1a2106418011a170a100a090a04c633640710913f1203b1b2b310c8011800"
 
-	referenceVsExportUnknownAdmin = "0a418a01037673309201060a04c000020a9a010b0a06706172656e74120101a20121121f0a0d0a090a04c000021410903f10640a0e0a090a04c633640710913f10c8011080201a150a0f0a090a04c000021410903f1202a1a2106418011a150a100a090a04c633640710913f1203b1b2b310c801"
+	referenceVsExportUnknownAdmin = "0a3f8a01037673309201060a04c000020a9a010b0a06706172656e74120101a2011f220d0a090a04c000021410903f1064220e0a090a04c633640710913f10c8011080201a150a0f0a090a04c000021410903f1202a1a2106418011a150a100a090a04c633640710913f1203b1b2b310c801"
 
-	referenceModuleConfigExport = "0a338a01036d6330a2011212100a0e0a090a0473766330120101120102aa01150a080a037673301201010a090a0376733112020202"
+	referenceModuleConfigExport = "0a318a01036d6330a20110220e0a090a0473766330120101120102aa01150a080a037673301201010a090a0376733112020202"
 
 	// A service export carries its name only: field 1 holds the name.
 	referenceServiceExport = "0a0473766330120d0a04746573741205616c6c6f77"
@@ -46,10 +46,10 @@ func virtualService(t *testing.T) *l3bpb.VirtualService {
 		Name:   "vs0",
 		Key:    &l3bpb.VsKey{Vip: []byte{192, 0, 2, 10}},
 		Parent: &l3bpb.ObjectRef{Name: "parent", Incarnation: []byte{0x01}},
-		Reals: l3bpb.NewRealList([]*l3bpb.Real{
+		Reals: &l3bpb.RealList{Members: []*l3bpb.Real{
 			{Key: &l3bpb.RealKey{DestinationAddress: []byte{192, 0, 2, 20}, Port: uint32Ptr(8080)}, InitialWeight: uint32Ptr(100)},
 			{Key: &l3bpb.RealKey{DestinationAddress: []byte{198, 51, 100, 7}, Port: uint32Ptr(8081)}, InitialWeight: uint32Ptr(200)},
-		}),
+		}},
 	}
 }
 
@@ -70,7 +70,7 @@ func secondReal() *l3bpb.RealRef {
 func moduleConfig() *l3bpb.ModuleConfig {
 	return &l3bpb.ModuleConfig{
 		Name:     "mc0",
-		Services: l3bpb.NewServiceList([]*l3bpb.ServiceBinding{{Service: &l3bpb.ObjectRef{Name: "svc0", Incarnation: []byte{1}}, MembershipRevision: []byte{2}}}), Confirmed: &l3bpb.BindingList{Members: []*l3bpb.ObjectRef{
+		Services: &l3bpb.ServiceList{Members: []*l3bpb.ServiceBinding{{Service: &l3bpb.ObjectRef{Name: "svc0", Incarnation: []byte{1}}, MembershipRevision: []byte{2}}}}, Confirmed: &l3bpb.BindingList{Members: []*l3bpb.ObjectRef{
 			{Name: "vs0", Incarnation: []byte{0x01}},
 			{Name: "vs1", Incarnation: []byte{0x02, 0x02}},
 		}},
@@ -463,12 +463,12 @@ func Test_VirtualServiceExport_KeepsDescriptorOrder(t *testing.T) {
 	// not impose one of its own. Both members carry distinct weights and metadata,
 	// so a check on the first member's key alone cannot stand in for the comparison.
 	vs := virtualService(t)
-	members := vs.GetReals().Items()
+	members := vs.GetReals().GetMembers()
 	members[0].InitialWeight = uint32Ptr(11)
-	members[0].Metadata = new("weight-a")
+	members[0].Metadata = "weight-a"
 	members[1].InitialWeight = uint32Ptr(22)
-	members[1].Metadata = new("weight-b")
-	vs.Reals = l3bpb.NewRealList([]*l3bpb.Real{members[1], members[0]})
+	members[1].Metadata = "weight-b"
+	vs.Reals = &l3bpb.RealList{Members: []*l3bpb.Real{members[1], members[0]}}
 
 	body, err := l3bpb.EncodeVirtualServiceExport(vs, 4096, nil)
 	if err != nil {
@@ -478,7 +478,7 @@ func Test_VirtualServiceExport_KeepsDescriptorOrder(t *testing.T) {
 	if err := proto.Unmarshal(fieldBytes(t, body, 1), published); err != nil {
 		t.Fatalf("unmarshal the descriptor: %v", err)
 	}
-	got := published.GetReals().Items()
+	got := published.GetReals().GetMembers()
 	if len(got) != 2 {
 		t.Fatalf("the body carries %d reals, expected 2", len(got))
 	}

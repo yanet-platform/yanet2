@@ -300,7 +300,7 @@ func Test_L3BModule_NativeV2ThroughGateway(t *testing.T) {
 		Kind: l3bpbv2.Kind_KIND_MODULE_CONFIG.Enum(), Name: "edge",
 	})
 	require.NoError(t, err)
-	empty := &l3bpbv2.ModuleConfig{Name: "edge", Services: l3bpbv2.NewServiceList(nil)}
+	empty := &l3bpbv2.ModuleConfig{Name: "edge", Services: &l3bpbv2.ServiceList{}}
 	created, err := client.CreateModuleConfig(ctx, &l3bpbv2.CreateModuleConfigRequest{Config: empty, Permit: grant.GetPermit()})
 	require.NoError(t, err)
 	version := created.GetAccepted()
@@ -322,7 +322,7 @@ func Test_L3BModule_NativeV2ThroughGateway(t *testing.T) {
 	require.Equal(t, int32(1), checks.Load())
 	require.Equal(t, int32(1), deliveries.Load())
 
-	update.Config.Metadata = new("replacement")
+	update.Config.Metadata = "replacement"
 	replaced, err := client.UpdateModuleConfig(ctx, update)
 	require.NoError(t, err)
 	next := replaced.GetAccepted()

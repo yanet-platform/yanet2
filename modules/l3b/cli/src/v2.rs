@@ -454,23 +454,12 @@ mod collection {
         D: Deserializer<'de>,
         T: Deserialize<'de>,
     {
-        let branches = BTreeMap::<String, BTreeMap<String, Vec<T>>>::deserialize(deserializer)?;
-        let mut branches = branches.into_iter();
-        if let Some((branch, mut body)) = branches.next()
-            && branches.len() == 0
-        {
-            if branch == "empty" && body.is_empty() {
-                return Ok(Vec::new());
-            }
-            if branch == "members"
-                && body.len() == 1
-                && let Some(items) = body.remove("items")
-                && !items.is_empty()
-            {
-                return Ok(items);
-            }
+        let mut fields = BTreeMap::<String, Vec<T>>::deserialize(deserializer)?;
+        let members = fields.remove("members").unwrap_or_default();
+        if !fields.is_empty() {
+            return Err(D::Error::custom("expected only members"));
         }
-        Err(D::Error::custom("expected nonempty members.items or empty: {}"))
+        Ok(members)
     }
 
     pub fn serialize<S, T>(items: &[T], serializer: S) -> Result<S::Ok, S::Error>
@@ -478,13 +467,12 @@ mod collection {
         S: Serializer,
         T: Serialize,
     {
-        let branch = if items.is_empty() {
-            ("empty", BTreeMap::new())
-        } else {
-            ("members", BTreeMap::from([("items", items)]))
-        };
-        BTreeMap::from([branch]).serialize(serializer)
+        BTreeMap::from([("members", items)]).serialize(serializer)
     }
+}
+
+fn metadata<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    document::scalar::<_, Option<String>>(deserializer).map(Option::unwrap_or_default)
 }
 
 /// Writable block of a virtual service, without its name.
@@ -512,12 +500,8 @@ pub struct VirtualServiceDocument {
     pub source_template_ipv6: Option<TemplateDocument>,
     #[serde(default, deserialize_with = "document_enum", skip_serializing_if = "Option::is_none")]
     pub encapsulation: Option<EncapsulationDocument>,
-    #[serde(
-        default,
-        deserialize_with = "document::scalar",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub metadata: Option<String>,
+    #[serde(default, deserialize_with = "metadata", skip_serializing_if = "String::is_empty")]
+    pub metadata: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_session_slots: Option<u32>,
 }
@@ -549,12 +533,8 @@ pub struct RealDocument {
     pub port: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_weight: Option<u32>,
-    #[serde(
-        default,
-        deserialize_with = "document::scalar",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub metadata: Option<String>,
+    #[serde(default, deserialize_with = "metadata", skip_serializing_if = "String::is_empty")]
+    pub metadata: String,
 }
 
 #[derive(Debug, Clone, Copy, serde::Deserialize, serde::Serialize)]
@@ -622,12 +602,8 @@ pub struct ModuleConfigDocument {
     pub services: Vec<ServiceBindingDocument>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excluded_vips: Vec<IpAddr>,
-    #[serde(
-        default,
-        deserialize_with = "document::scalar",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub metadata: Option<String>,
+    #[serde(default, deserialize_with = "metadata", skip_serializing_if = "String::is_empty")]
+    pub metadata: String,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -843,13 +819,7 @@ impl VirtualServiceDocument {
                 port: self.key.port,
             }),
             parent: Some(object_ref(self.parent)?),
-            reals: Some(pb::RealList {
-                selection: Some(if reals.is_empty() {
-                    pb::real_list::Selection::Empty(pb::EmptyCollection {})
-                } else {
-                    pb::real_list::Selection::Members(pb::RealMembers { items: reals })
-                }),
-            }),
+            reals: Some(pb::RealList { members: reals }),
             scheduler: self.scheduler.map(|scheduler| match scheduler {
                 SchedulerDocument::Wrr => pb::Scheduler::Wrr as i32,
                 SchedulerDocument::Hash => pb::Scheduler::Hash as i32,
@@ -895,13 +865,7 @@ impl ModuleConfigDocument {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(pb::ModuleConfig {
             name: name.to_owned(),
-            services: Some(pb::ServiceList {
-                selection: Some(if members.is_empty() {
-                    pb::service_list::Selection::Empty(pb::EmptyCollection {})
-                } else {
-                    pb::service_list::Selection::Members(pb::ServiceMembers { items: members })
-                }),
-            }),
+            services: Some(pb::ServiceList { members }),
             excluded_vips: self.excluded_vips.into_iter().map(octets).collect(),
             confirmed: None,
             metadata: self.metadata,
@@ -1383,26 +1347,23 @@ impl VirtualServiceDocument {
                 name: parent.name,
                 incarnation: encode_bytes(&parent.incarnation),
             },
-            reals: match reals.selection {
-                Some(pb::real_list::Selection::Members(members)) if !members.items.is_empty() => members.items,
-                Some(pb::real_list::Selection::Empty(_)) => Vec::new(),
-                _ => return Err("invalid reals collection".to_owned()),
-            }
-            .into_iter()
-            .map(|real| {
-                let key = real.key.ok_or("an accepted real has no key")?;
-                address_identity(&key.destination_address, "an accepted real", "address")?;
-                if key.port.is_some_and(|port| port > u16::MAX.into()) {
-                    return Err("an accepted real carries a port outside 0..65535".to_owned());
-                }
-                Ok(RealDocument {
-                    destination: ip_address("real.destination_address", &key.destination_address)?,
-                    port: key.port,
-                    initial_weight: real.initial_weight,
-                    metadata: real.metadata,
+            reals: reals
+                .members
+                .into_iter()
+                .map(|real| {
+                    let key = real.key.ok_or("an accepted real has no key")?;
+                    address_identity(&key.destination_address, "an accepted real", "address")?;
+                    if key.port.is_some_and(|port| port > u16::MAX.into()) {
+                        return Err("an accepted real carries a port outside 0..65535".to_owned());
+                    }
+                    Ok(RealDocument {
+                        destination: ip_address("real.destination_address", &key.destination_address)?,
+                        port: key.port,
+                        initial_weight: real.initial_weight,
+                        metadata: real.metadata,
+                    })
                 })
-            })
-            .collect::<Result<_, String>>()?,
+                .collect::<Result<_, String>>()?,
             scheduler: vs.scheduler.map(SchedulerDocument::try_from).transpose()?,
             ops: vs.ops,
             wlc_power: vs.wlc_power,
@@ -1450,26 +1411,23 @@ impl ModuleConfigDocument {
     pub fn from_message(config: pb::ModuleConfig) -> Result<Self, String> {
         let services = config.services.ok_or("missing services")?;
         Ok(Self {
-            services: match services.selection {
-                Some(pb::service_list::Selection::Members(members)) if !members.items.is_empty() => members.items,
-                Some(pb::service_list::Selection::Empty(_)) => Vec::new(),
-                _ => return Err("invalid services collection".to_owned()),
-            }
-            .into_iter()
-            .map(|link| {
-                let member = link.service.ok_or("missing Service")?;
-                name_identity(&member.name, "module service")?;
-                export_identity("membership_revision", &link.membership_revision)?;
-                export_identity("incarnation", &member.incarnation)?;
-                Ok::<_, String>(ServiceBindingDocument {
-                    service: ObjectRefDocument {
-                        name: member.name,
-                        incarnation: encode_bytes(&member.incarnation),
-                    },
-                    membership_revision: encode_bytes(&link.membership_revision),
+            services: services
+                .members
+                .into_iter()
+                .map(|link| {
+                    let member = link.service.ok_or("missing Service")?;
+                    name_identity(&member.name, "module service")?;
+                    export_identity("membership_revision", &link.membership_revision)?;
+                    export_identity("incarnation", &member.incarnation)?;
+                    Ok::<_, String>(ServiceBindingDocument {
+                        service: ObjectRefDocument {
+                            name: member.name,
+                            incarnation: encode_bytes(&member.incarnation),
+                        },
+                        membership_revision: encode_bytes(&link.membership_revision),
+                    })
                 })
-            })
-            .collect::<Result<_, _>>()?,
+                .collect::<Result<_, _>>()?,
             excluded_vips: config
                 .excluded_vips
                 .into_iter()

@@ -1439,11 +1439,11 @@ async fn test_every_operation_reaches_its_own_rpc() {
     let vs_document = directory.path().join("vs.yaml");
     fs::write(
         &vs_document,
-        "key:\n  vip: 192.0.2.10\nparent:\n  name: parent\n  incarnation: AQ==\nreals: {empty: {}}\n",
+        "key:\n  vip: 192.0.2.10\nparent:\n  name: parent\n  incarnation: AQ==\nreals: {}\n",
     )
     .unwrap();
     let bindings_document = directory.path().join("bindings.yaml");
-    fs::write(&bindings_document, "services: {empty: {}}\n").unwrap();
+    fs::write(&bindings_document, "services: {}\n").unwrap();
     let targets_document = directory.path().join("targets.yaml");
     fs::write(&targets_document, "targets: []\n").unwrap();
 

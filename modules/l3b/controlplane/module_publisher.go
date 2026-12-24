@@ -597,7 +597,7 @@ func (m *ModulePublisher) publishModule(ctx context.Context, generation *zone.Ge
 
 	}
 	// Unlinking the last child must not turn a later update into a first publication.
-	if len(config.Services.Items()) != 0 || len(config.ExcludedVips) != 0 {
+	if len(config.Services.GetMembers()) != 0 || len(config.ExcludedVips) != 0 {
 		record.AdmissionRequired = 1
 	}
 	rand.Read(record.MutationToken[:])
@@ -664,8 +664,8 @@ func (m *ModulePublisher) retainedModule(ctx context.Context, generation *zone.G
 	if proto.Unmarshal(m.exportFor(&module.Entity), config) != nil || config.Name != name || config.Validate() != nil || config.Confirmed == nil || uint64(len(config.Confirmed.Members)) != module.ObjectCount {
 		return nil, nil, status.Error(codes.Unavailable, "invalid confirmed module export")
 	}
-	parents := make(map[string]*pb.ObjectRef, len(config.Services.Items()))
-	for _, binding := range config.Services.Items() {
+	parents := make(map[string]*pb.ObjectRef, len(config.Services.GetMembers()))
+	for _, binding := range config.Services.GetMembers() {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, status.FromContextError(err).Err()
 		}
@@ -823,13 +823,10 @@ func (m *ModulePublisher) ListModuleConfigs(ctx context.Context, request *pb.Lis
 }
 
 func (m operationPolicy) CheckModuleSize(config *pb.ModuleConfig) error {
-	if max(len(config.GetServices().Items()), len(config.GetConfirmed().GetMembers())) > m.MaxBindings {
+	if max(len(config.GetServices().GetMembers()), len(config.GetConfirmed().GetMembers())) > m.MaxBindings {
 		return status.Error(codes.ResourceExhausted, "module binding budget exceeded")
 	}
-	// Readback reconstructs even an empty metadata field from shared memory.
-	canonical := proto.CloneOf(config)
-	canonical.Metadata = new(config.GetMetadata())
-	body, err := pb.EncodeModuleConfigExport(canonical)
+	body, err := pb.EncodeModuleConfigExport(config)
 	if err != nil {
 		return publicationError(err)
 	}

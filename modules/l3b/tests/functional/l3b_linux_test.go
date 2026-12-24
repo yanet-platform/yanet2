@@ -311,10 +311,10 @@ func Test_L3bBackend_AllocationFailurePreservesActiveState(t *testing.T) {
 			domain, err := objectshm.ClockDomain()
 			require.NoError(t, err)
 			assignment := l3b.HealthAssignment{ID: "local", VS: "svc", Revision: "v2", ClockDomain: domain, LeaseMs: 30000}
-			request := &pb.VirtualService{Name: "svc", Key: &pb.VsKey{Vip: []byte{192, 168, 1, 1}, Port: new(uint32(80))}, Scheduler: pb.Scheduler_SCHEDULER_HASH.Enum(), MaxSessionSlots: new(uint32(64)), SourceBaseIpv4: []byte{192, 0, 2, 1}, Reals: pb.NewRealList(nil)}
+			request := &pb.VirtualService{Name: "svc", Key: &pb.VsKey{Vip: []byte{192, 168, 1, 1}, Port: new(uint32(80))}, Scheduler: pb.Scheduler_SCHEDULER_HASH.Enum(), MaxSessionSlots: new(uint32(64)), SourceBaseIpv4: []byte{192, 0, 2, 1}, Reals: &pb.RealList{}}
 			assignment.Checks = []l3b.HealthCheck{{ID: "probe", Retries: new(uint8(0)), MaxAgeMs: 30000}}
 			for idx, addr := range []string{"172.16.0.10", "172.16.0.11"} {
-				request.Reals = pb.NewRealList(append(request.Reals.Items(), &pb.Real{Key: &pb.RealKey{DestinationAddress: netip.MustParseAddr(addr).AsSlice()}, InitialWeight: new(uint32(1 - idx))}))
+				request.Reals.Members = append(request.Reals.Members, &pb.Real{Key: &pb.RealKey{DestinationAddress: netip.MustParseAddr(addr).AsSlice()}, InitialWeight: new(uint32(1 - idx))})
 			}
 			backend, err := l3b.NewHealthPublisher(agent.Native, []l3b.HealthAssignment{assignment}, agent.Delivery)
 			require.NoError(t, err)
@@ -354,7 +354,7 @@ func Test_L3bBackend_AllocationFailurePreservesActiveState(t *testing.T) {
 			inventory, err := backend.ListVirtualServices(ctx, &pb.ListVirtualServicesRequest{Parent: request.Parent})
 			require.NoError(t, err)
 			require.Equal(t, ref.Name, inventory.Page.Members[0].Name)
-			_, err = backend.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequest{Config: &pb.ModuleConfig{Name: "test", Services: pb.NewServiceList([]*pb.ServiceBinding{{Service: request.Parent, MembershipRevision: inventory.Page.MembershipRevision}})}, Permit: permit(pb.Kind_KIND_MODULE_CONFIG, "test")})
+			_, err = backend.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequest{Config: &pb.ModuleConfig{Name: "test", Services: &pb.ServiceList{Members: []*pb.ServiceBinding{{Service: request.Parent, MembershipRevision: inventory.Page.MembershipRevision}}}}, Permit: permit(pb.Kind_KIND_MODULE_CONFIG, "test")})
 			require.NoError(t, err)
 			wirePipeline(t, harness, agent, "port0", "test")
 			key := fmt.Sprintf("vs-%x", sha256.Sum256([]byte("svc")))
@@ -388,7 +388,7 @@ func Test_L3bBackend_AllocationFailurePreservesActiveState(t *testing.T) {
 
 			replacement := &pb.UpdateVirtualServiceRequest{Vs: proto.Clone(request).(*pb.VirtualService), ExpectedToken: enabled.Accepted.Token}
 			replacement.Vs.Scheduler = pb.Scheduler_SCHEDULER_WRR.Enum()
-			for _, member := range replacement.Vs.Reals.Items() {
+			for _, member := range replacement.Vs.Reals.GetMembers() {
 				member.InitialWeight = nil
 			}
 			read := func() *pb.SnapshotPage {
