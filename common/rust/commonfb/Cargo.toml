@@ -9,4 +9,4 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-flatbuffers = "=26.12.11"
+flatbuffers.workspace = true

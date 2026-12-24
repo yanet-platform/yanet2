@@ -1,0 +1,26 @@
+[package]
+name = "yanet-cli-rpc-tests"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[[test]]
+name = "client"
+path = "client.rs"
+
+[build-dependencies]
+ync-build.workspace = true
+
+[dev-dependencies]
+flatbuffers.workspace = true
+http.workspace = true
+http-body-util = "0.1"
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tonic.workspace = true
+tonic-health.workspace = true
+tower.workspace = true
+ync-rpc.workspace = true

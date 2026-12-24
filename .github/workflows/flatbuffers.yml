@@ -1,0 +1,51 @@
+name: FlatBuffers RPC
+
+on:
+  push:
+    branches: [main]
+    paths: &inputs
+      - "cli/rpc/**"
+      - "cli/ync-build/**"
+      - "common/commonfb/**"
+      - "common/go/xflatbuffers/**"
+      - "common/go/xgrpc/**"
+      - "tools/fbgen/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/config.toml"
+      - "go.mod"
+      - "go.sum"
+      - "Makefile"
+      - ".github/actions/go-modcache/**"
+      - ".github/actions/go-buildcache/**"
+      - ".github/workflows/flatbuffers.yml"
+  pull_request:
+    paths: *inputs
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  interop:
+    name: Rust client against grpc-go
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    container: ghcr.io/yanet-platform/yanet2-ci@sha256:76666050878acd610e80b3f1357288db0968372277448532badbc973c24b2f0c
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/go-modcache
+      - uses: ./.github/actions/go-buildcache
+        if: ${{ !env.ACT }}
+        with:
+          profile: release
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: flatbuffers-rpc
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: make test-flatbuffers

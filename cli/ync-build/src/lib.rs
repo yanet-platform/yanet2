@@ -1,5 +1,4 @@
-//! Build-script helper for the yanet CLI crates: one protobuf build with the
-//! settings and the client generator every crate shares.
+//! Shared protobuf and FlatBuffers client generation for the CLI crates.
 
 use core::error::Error;
 use std::path::{Path, PathBuf};
@@ -7,8 +6,10 @@ use std::path::{Path, PathBuf};
 use prost_build::Config;
 pub use tonic_prost_build::Builder;
 
+pub use crate::fb::{FlatBuffers, flatbuffers};
 use crate::generator::ClientGenerator;
 
+mod fb;
 mod generator;
 
 /// A pending client build of `protos`, paths relative to `root`, the

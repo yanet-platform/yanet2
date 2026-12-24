@@ -128,6 +128,7 @@ CLI_RELEASE_BINARIES := $(addprefix $(RELEASE_DIR)/,$(CLI_BINARIES))
 	proto-go \
 	check-flatc \
 	flatbuffers-go \
+	test-flatbuffers \
 	lint-go \
 	lint/clang-syntax \
 	lint-commit \
@@ -200,6 +201,9 @@ check-flatc:
 		{ echo "ERROR: flatc $(FLATC_VERSION) is required" >&2; exit 1; }
 
 flatbuffers-go: $(COMMON_FB)/all.fb.go $(FB_MESSAGES)/messages.fb.go $(FB_MESSAGES)/verify.fb.go
+
+test-flatbuffers: flatbuffers-go
+	CGO_ENABLED=0 go test -count=1 ./common/go/xgrpc -run '^Test_FlatBuffers_' -args -rust-client
 
 # The directory changes when an included schema disappears from the wildcard.
 $(COMMON_FB)/all.fb.go: $(wildcard $(COMMON_FB)/*.fbs) $(COMMON_FB) common/commonfb/flatc-version Makefile | check-flatc

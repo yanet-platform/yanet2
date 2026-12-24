@@ -2,7 +2,10 @@ package xgrpc_test
 
 import (
 	"context"
+	"flag"
 	"io"
+	"net"
+	"os/exec"
 	"sync/atomic"
 	"testing"
 
@@ -24,6 +27,8 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xflatbuffers/testdata/messages"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 )
+
+var rustClient = flag.Bool("rust-client", false, "run the FlatBuffers client with Cargo")
 
 // probeRequest returns a finished request with a single named node.
 func probeRequest(name string) *xgrpc.FlatBuffer[messages.Request] {
@@ -121,17 +126,29 @@ func (m *probeServer) Exchange(stream grpc.BidiStreamingServer[messages.Request,
 	}
 }
 
-// newProbeConnection serves FlatBuffers and protobuf over the same connection.
-func newProbeConnection(t *testing.T, service *probeServer, options ...grpc.ServerOption) *grpc.ClientConn {
+// serveProbe echoes call metadata alongside FlatBuffers and protobuf responses.
+func serveProbe(t *testing.T, listener net.Listener, service *probeServer) {
 	t.Helper()
-	network := memnet.NewNetwork()
-	listener := network.Listen("probe")
-	server := grpc.NewServer(options...)
+	interceptor := func(ctx context.Context, request any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		trailer := metadata.Pairs("method", info.FullMethod)
+		trailer.Set("trace", metadata.ValueFromIncomingContext(ctx, "trace")...)
+		if err := grpc.SetTrailer(ctx, trailer); err != nil {
+			return nil, err
+		}
+		return handler(ctx, request)
+	}
+	server := grpc.NewServer(grpc.UnaryInterceptor(interceptor))
 	messages.RegisterProbeServer(server, service)
 	grpc_health_v1.RegisterHealthServer(server, health.NewServer())
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.Stop)
+}
 
+// newProbeConnection keeps Go callers on an in-memory connection.
+func newProbeConnection(t *testing.T, service *probeServer) *grpc.ClientConn {
+	t.Helper()
+	network := memnet.NewNetwork()
+	serveProbe(t, network.Listen("probe"), service)
 	connection, err := grpc.NewClient("passthrough:///probe",
 		grpc.WithContextDialer(network.Dial),
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
@@ -141,18 +158,31 @@ func newProbeConnection(t *testing.T, service *probeServer, options ...grpc.Serv
 	return connection
 }
 
+// Test_FlatBuffers_RustClient verifies that the generated Rust client can
+// call the same grpc-go service over HTTP/2 for all four RPC shapes.
+func Test_FlatBuffers_RustClient(t *testing.T) {
+	if !*rustClient {
+		t.Skip("run make test-flatbuffers to include the Rust client")
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	service := &probeServer{}
+	serveProbe(t, listener, service)
+
+	client := exec.CommandContext(
+		t.Context(), "cargo", "test", "--locked", "-p", "yanet-cli-rpc-tests",
+		"--test", "client", "--", "--ignored", "--exact", "test_grpc_go_mixed_calls",
+	)
+	client.Env = append(client.Environ(), "YANET_PROBE_ENDPOINT=http://"+listener.Addr().String())
+	output, err := client.CombinedOutput()
+	require.NoError(t, err, "%s", output)
+	require.Positive(t, service.received.Load(), "the Rust client made no calls")
+}
+
 // Test_FlatBuffers_MixedCalls verifies that the generated client selects the
 // wire format per call and preserves interceptors, metadata and status codes.
 func Test_FlatBuffers_MixedCalls(t *testing.T) {
-	interceptor := func(ctx context.Context, request any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-		trailer := metadata.Pairs("method", info.FullMethod)
-		trailer.Set("trace", metadata.ValueFromIncomingContext(ctx, "trace")...)
-		if err := grpc.SetTrailer(ctx, trailer); err != nil {
-			return nil, err
-		}
-		return handler(ctx, request)
-	}
-	connection := newProbeConnection(t, &probeServer{}, grpc.UnaryInterceptor(interceptor))
+	connection := newProbeConnection(t, &probeServer{})
 	protobuf := grpc_health_v1.NewHealthClient(connection)
 	client := messages.NewProbeClient(connection)
 	ctx := metadata.AppendToOutgoingContext(t.Context(), "trace", "edge")

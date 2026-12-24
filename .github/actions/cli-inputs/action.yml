@@ -36,6 +36,7 @@ runs:
           .github/workflows/build.yml .github/actions/protoc .github/actions/cli-inputs .github/actions/rust-toolchain \
           common/commonfb/flatc-version .github/actions/flatc \
           ':(glob)**/*.proto' ':(glob)**/*.fbs' ':(exclude)common/go/xflatbuffers/testdata' \
+          ':(glob,exclude)cli/rpc/tests/flatbuffers/*.rs' \
           modules/pdump/dataplane/mode.h $members |
           sha256sum | cut -c1-40)
         echo "hash=$hash" >>"$GITHUB_OUTPUT"
