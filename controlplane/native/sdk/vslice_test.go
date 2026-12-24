@@ -626,3 +626,92 @@ func Test_MapVSlice_ErrorsWithoutVMALeak(t *testing.T) {
 		})
 	}
 }
+
+// Test_TruncateVSlice_KeepsPrefix verifies that shortening a mapped
+// payload between builds preserves its contents and frees surplus blocks.
+func Test_TruncateVSlice_KeepsPrefix(t *testing.T) {
+	fixture := newVsliceFixture(t, 256<<10, 4096)
+	field := allocVSlice[uint32](t, fixture)
+	defer shmalloc.FreeNode(fixture.context, field, 0)
+	freeBefore := shmalloc.FreeSize(fixture.allocator)
+	require.NoError(t, fixture.build.BuildZeroedVSlice(field, 7*1024))
+	extents := field.ExtentTable()
+	require.Len(t, extents, 3)
+	twoBlocks := uint64(extents[0].Bytes+extents[1].Bytes) / 4
+	view, err := sdk.MapVSlice(fixture.instance, field)
+	require.NoError(t, err)
+	for idx := range view.Slice() {
+		view.Slice()[idx] = uint32(idx + 1)
+	}
+	require.NoError(t, view.Close())
+
+	for _, tc := range []struct {
+		name   string
+		length uint64
+		blocks int
+	}{
+		{"two full extents", twoBlocks, 2},
+		{"one partial extent", 17, 1},
+		{"empty slice", 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			free := shmalloc.FreeSize(fixture.allocator)
+			sdk.TruncateVSlice(fixture.context, field, tc.length)
+			require.Greater(t, shmalloc.FreeSize(fixture.allocator), free)
+			require.Len(t, field.ExtentTable(), tc.blocks)
+			view, err := sdk.MapVSlice(fixture.instance, field)
+			require.NoError(t, err)
+			require.Len(t, view.Slice(), int(tc.length))
+			for idx, value := range view.Slice() {
+				require.Equal(t, uint32(idx+1), value)
+			}
+			require.NoError(t, view.Close())
+		})
+	}
+	require.Empty(t, linkedSlices(t, fixture))
+	require.Equal(t, freeBefore, shmalloc.FreeSize(fixture.allocator))
+}
+
+// Test_TruncateVSlice_ExhaustedAllocatorKeepsStorage verifies that a
+// failed shrink leaves the prefix readable and every block owned until free.
+func Test_TruncateVSlice_ExhaustedAllocatorKeepsStorage(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		length uint64
+		blocks int
+	}{
+		{"replacement extent table unavailable", 7 * 1024, 3},
+		{"smaller single block unavailable", 1024, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newVsliceFixture(t, 256<<10, 4096)
+			field := allocVSlice[uint32](t, fixture)
+			defer shmalloc.FreeNode(fixture.context, field, 0)
+			freeBefore := shmalloc.FreeSize(fixture.allocator)
+			require.NoError(t, fixture.build.BuildZeroedVSlice(field, tc.length))
+			require.Len(t, field.ExtentTable(), tc.blocks)
+			const keep = 17
+			view, err := sdk.MapVSlice(fixture.instance, field)
+			require.NoError(t, err)
+			for idx := range keep {
+				view.Slice()[idx] = uint32(idx + 1)
+			}
+			require.NoError(t, view.Close())
+
+			restore := nativetest.LeaveOnly(t, fixture.allocator)
+			sdk.TruncateVSlice(fixture.context, field, keep)
+			restore()
+
+			require.Len(t, field.ExtentTable(), tc.blocks)
+			view, err = sdk.MapVSlice(fixture.instance, field)
+			require.NoError(t, err)
+			require.Len(t, view.Slice(), keep)
+			for idx, value := range view.Slice() {
+				require.Equal(t, uint32(idx+1), value)
+			}
+			require.NoError(t, view.Close())
+			sdk.FreeVSlice(fixture.context, field)
+			require.Equal(t, freeBefore, shmalloc.FreeSize(fixture.allocator))
+		})
+	}
+}
