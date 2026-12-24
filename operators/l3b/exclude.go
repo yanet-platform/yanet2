@@ -48,7 +48,7 @@ func ExcludeVIPOnce(ctx context.Context, client pb.L3BServiceClient, module *pb.
 		}
 	}
 	if !found && !slices.ContainsFunc(mod.ExcludedVips, func(raw []byte) bool { return bytes.Equal(raw, vip.AsSlice()) }) {
-		for _, link := range mod.Services.Items() {
+		for _, link := range mod.Services.GetMembers() {
 			err := walkMembership(ctx, client, &pb.ServiceBinding{Service: link.Service}, func(page *pb.InventoryPage) error {
 				for _, ref := range page.Members {
 					if ref == nil || ref.Validate() != nil {

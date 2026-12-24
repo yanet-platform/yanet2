@@ -48,7 +48,7 @@ func (m *exclusionClient) GetVirtualService(_ context.Context, req *pb.GetVirtua
 		Retiring:  m.fault == "retiring sibling" && req.Name == "keep1",
 		Key:       &pb.VsKey{Vip: vip, Protocol: pb.Transport_TRANSPORT_TCP.Enum(), Port: &port},
 		Parent:    &pb.ObjectRef{Name: "parent", Incarnation: []byte("p")},
-		Reals:     pb.NewRealList(nil),
+		Reals:     &pb.RealList{},
 		Scheduler: pb.Scheduler_SCHEDULER_HASH.Enum(),
 	}
 	body, err := pb.EncodeVirtualServiceExport(vs, 64, nil)
@@ -144,7 +144,7 @@ func Test_ExcludeVIPOnce_Detached(t *testing.T) {
 			module := &pb.ObjectRef{Name: "module", Incarnation: []byte("module")}
 			client := &detachedClient{exclusionClient: &exclusionClient{
 				t: t, fault: fault, token: []byte("before"),
-				mod: &pb.ModuleConfig{Name: module.Name, Services: pb.NewServiceList(nil), Confirmed: &pb.BindingList{Members: []*pb.ObjectRef{
+				mod: &pb.ModuleConfig{Name: module.Name, Services: &pb.ServiceList{}, Confirmed: &pb.BindingList{Members: []*pb.ObjectRef{
 					{Name: "drop1", Incarnation: []byte("drop1")},
 				}}},
 			}}
@@ -178,7 +178,7 @@ func TestExcludeVIPAcrossProjections(t *testing.T) {
 	step(op.RouteInput{Now: 4, Generation: 2, Planned: true})
 	var projections []*exclusionClient
 	for _, name := range []string{"east", "west"} {
-		mod := &pb.ModuleConfig{Name: name, Services: pb.NewServiceList(nil), Confirmed: &pb.BindingList{Members: []*pb.ObjectRef{{Name: "drop1", Incarnation: []byte("drop1")}, {Name: "keep1", Incarnation: []byte("keep1")}}}}
+		mod := &pb.ModuleConfig{Name: name, Services: &pb.ServiceList{}, Confirmed: &pb.BindingList{Members: []*pb.ObjectRef{{Name: "drop1", Incarnation: []byte("drop1")}, {Name: "keep1", Incarnation: []byte("keep1")}}}}
 		projections = append(projections, &exclusionClient{t: t, mod: mod, token: []byte("before")})
 	}
 	projections[1].fault = "lagging worker"
@@ -203,7 +203,7 @@ func TestExcludeVIPAcrossProjections(t *testing.T) {
 }
 
 func TestExcludeVIPRetiringSibling(t *testing.T) {
-	mod := &pb.ModuleConfig{Name: "module", Services: pb.NewServiceList(nil), Confirmed: &pb.BindingList{}}
+	mod := &pb.ModuleConfig{Name: "module", Services: &pb.ServiceList{}, Confirmed: &pb.BindingList{}}
 	for _, name := range []string{"drop1", "keep1", "keep2"} {
 		mod.Confirmed.Members = append(mod.Confirmed.Members, &pb.ObjectRef{Name: name, Incarnation: []byte(name)})
 	}
@@ -221,7 +221,7 @@ func TestExcludeVIPRetiringSibling(t *testing.T) {
 func TestExcludeVIPOnce(t *testing.T) {
 	for _, fault := range []string{"ok", "pending sibling", "last VIP", "lost reply", "conflict", "lagging worker", "publication changed", "recreated VS", "intent changed"} {
 		t.Run(fault, func(t *testing.T) {
-			mod := &pb.ModuleConfig{Name: "module", Metadata: new("preserve"), Services: pb.NewServiceList(nil), Confirmed: &pb.BindingList{}}
+			mod := &pb.ModuleConfig{Name: "module", Metadata: "preserve", Services: &pb.ServiceList{}, Confirmed: &pb.BindingList{}}
 			for _, name := range []string{"keep2", "drop1", "keep1", "drop2"} {
 				if fault != "last VIP" || name == "drop1" || name == "drop2" {
 					mod.Confirmed.Members = append(mod.Confirmed.Members, &pb.ObjectRef{Name: name, Incarnation: []byte(name)})

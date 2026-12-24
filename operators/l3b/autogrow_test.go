@@ -73,7 +73,7 @@ func (m *growthServer) GetVirtualService(_ context.Context, req *pb.GetVirtualSe
 		Name:            "vs",
 		Key:             &pb.VsKey{Vip: []byte{192, 0, 2, 1}, Protocol: pb.Transport_TRANSPORT_TCP.Enum()},
 		Parent:          &pb.ObjectRef{Name: "parent", Incarnation: []byte("parent-inc")},
-		Reals:           pb.NewRealList(nil),
+		Reals:           &pb.RealList{},
 		SessionTimeouts: &pb.SessionTimeouts{},
 		Scheduler:       pb.Scheduler_SCHEDULER_WRR.Enum(),
 		MaxSessionSlots: &m.ceiling,
@@ -217,7 +217,7 @@ func Test_AutoGrowOnce_LostReply(t *testing.T) {
 					case "recreated service":
 						version.Incarnation = []byte("other")
 					case "changed descriptor":
-						service.Metadata = new("changed")
+						service.Metadata = "changed"
 					}
 					return tc.slots
 				},

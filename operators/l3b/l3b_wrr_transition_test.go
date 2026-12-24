@@ -119,10 +119,10 @@ virtual_services:
 			service, _, states, err := pb.DecodeVirtualServiceExport(initial.Chunk)
 			require.NoError(t, err)
 			require.Len(t, states, 2)
-			require.Len(t, service.Reals.Items(), 2)
-			require.Equal(t, []byte{192, 0, 2, 2}, service.Reals.Items()[0].Key.DestinationAddress)
+			require.Len(t, service.Reals.GetMembers(), 2)
+			require.Equal(t, []byte{192, 0, 2, 2}, service.Reals.GetMembers()[0].Key.DestinationAddress)
 			var refs [2]*pb.RealRef
-			for idx, member := range service.Reals.Items() {
+			for idx, member := range service.Reals.GetMembers() {
 				for _, state := range states {
 					if proto.Equal(member.Key, state.Real.Key) {
 						refs[idx] = state.Real

@@ -106,7 +106,7 @@ func Test_Gateway_L3BDeletePending(t *testing.T) {
 			if scenario == "foreign module" {
 				grant, err := fixture.client.PrepareCreate(fixture.ctx, &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_MODULE_CONFIG.Enum(), Name: "test"})
 				require.NoError(t, err)
-				created, err := fixture.client.CreateModuleConfig(fixture.ctx, &pb.CreateModuleConfigRequest{Config: &pb.ModuleConfig{Name: "test", Metadata: new("shared"), Services: pb.NewServiceList(nil)}, Permit: grant.Permit})
+				created, err := fixture.client.CreateModuleConfig(fixture.ctx, &pb.CreateModuleConfigRequest{Config: &pb.ModuleConfig{Name: "test", Metadata: "shared", Services: &pb.ServiceList{}}, Permit: grant.Permit})
 				require.NoError(t, err)
 				require.Error(t, pass())
 				fixture.publish()

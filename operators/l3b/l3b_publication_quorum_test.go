@@ -175,7 +175,7 @@ func checkPublicationQuorum(t *testing.T, phase int) {
 	before := fixture.read("B1")
 
 	installed, err := fixture.client.UpdateModuleConfig(fixture.ctx, &pb.UpdateModuleConfigRequest{
-		Config: &pb.ModuleConfig{Name: "test", Services: fixtureLinks(t, fixture.client), Metadata: new("shared")}, ExpectedToken: fixture.check().Token,
+		Config: &pb.ModuleConfig{Name: "test", Services: fixtureLinks(t, fixture.client), Metadata: "shared"}, ExpectedToken: fixture.check().Token,
 	})
 	require.NoError(t, err)
 	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: config.Socket, Net: "unix"})
