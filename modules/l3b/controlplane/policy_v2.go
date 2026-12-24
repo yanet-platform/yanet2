@@ -37,7 +37,7 @@ func (m *ModulePublisher) buildPolicy(record *layout.L3bVirtualServiceObject, ke
 }
 
 func (m *ModulePublisher) UpdateService(ctx context.Context, r *pb.UpdateServiceRequest) (*pb.UpdateServiceResponse, error) {
-	if err := m.validateRequest(r); err != nil {
+	if err := m.validateRequest(ctx, r); err != nil {
 		return nil, err
 	}
 	g, err := m.beginWrite(ctx)
@@ -72,7 +72,7 @@ func (m *ModulePublisher) UpdateService(ctx context.Context, r *pb.UpdateService
 }
 
 func (m *ModulePublisher) ApplyServicePolicy(ctx context.Context, r *pb.ApplyServicePolicyRequest) (*pb.ApplyServicePolicyResponse, error) {
-	if err := m.validateRequest(r); err != nil {
+	if err := m.validateRequest(ctx, r); err != nil {
 		return nil, err
 	}
 	if err := m.acquire(ctx); err != nil {

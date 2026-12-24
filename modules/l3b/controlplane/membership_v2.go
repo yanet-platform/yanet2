@@ -60,11 +60,11 @@ func (m *ModulePublisher) confirmMembership(ctx context.Context, g *zone.Generat
 			if inventory.Retiring[child.Name] {
 				continue
 			}
-			page, err := m.acceptedPage(g, pb.Kind_KIND_VIRTUAL_SERVICE, child.Name)
+			page, err := m.pinnedExport(g, pb.Kind_KIND_VIRTUAL_SERVICE, child.Name)
 			if err != nil {
 				return nil, err
 			}
-			vs, _, _, err := pb.DecodeVirtualServiceExport(page.Chunk)
+			vs, _, _, err := decodeVirtual(child.Name, page.Chunk)
 			if err != nil || vs.Retiring || !proto.Equal(vs.Parent, parent) || !bytes.Equal(page.Accepted.Incarnation, child.Incarnation) {
 				return nil, status.Error(codes.Unavailable, "inconsistent membership")
 			}
@@ -117,7 +117,7 @@ func (m *ModulePublisher) markRetiring(parent *pb.ObjectRef, name string) {
 }
 
 func (m *ModulePublisher) RetireVirtualService(ctx context.Context, r *pb.RetireVirtualServiceRequest) (*pb.RetireVirtualServiceResponse, error) {
-	if err := m.validateRequest(r); err != nil {
+	if err := m.validateRequest(ctx, r); err != nil {
 		return nil, err
 	}
 	g, err := m.beginWrite(ctx)
@@ -126,16 +126,16 @@ func (m *ModulePublisher) RetireVirtualService(ctx context.Context, r *pb.Retire
 	}
 	defer m.release()
 	defer m.finishWrite(ctx, g)
-	page, err := m.acceptedPage(g, pb.Kind_KIND_VIRTUAL_SERVICE, r.Name)
+	page, err := m.pinnedExport(g, pb.Kind_KIND_VIRTUAL_SERVICE, r.Name)
 	if err != nil {
 		return nil, err
 	}
 	if !bytes.Equal(page.Accepted.Token, r.ExpectedToken) {
 		return nil, status.Error(codes.Aborted, "stale retirement token")
 	}
-	vs, slots, states, err := pb.DecodeVirtualServiceExport(page.Chunk)
+	vs, slots, states, err := decodeVirtual(r.Name, page.Chunk)
 	if err != nil {
-		return nil, publicationError(err)
+		return nil, err
 	}
 	if vs.Retiring {
 		return &pb.RetireVirtualServiceResponse{Accepted: page.Accepted}, nil

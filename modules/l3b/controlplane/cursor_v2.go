@@ -2,9 +2,10 @@ package l3b
 
 import (
 	"bytes"
-	"crypto/ed25519"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
+	"hash/crc32"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -18,21 +19,27 @@ const (
 	statusCursor
 	sessionCursor
 
-	cursorHeader   = 2 + ed25519.PublicKeySize
-	cursorOverhead = cursorHeader + ed25519.SignatureSize
+	cursorHeader   = 2
+	cursorOverhead = cursorHeader + sha256.Size + crc32.Size
 	positionSize   = sha256.Size + 8
 )
 
-func (m *ModulePublisher) signCursor(purpose byte, kind pb.Kind, body []byte) []byte {
-	data := make([]byte, 0, cursorOverhead+len(body))
-	data = append(data, purpose, byte(kind))
-	data = append(data, m.cursorSigner.Public().(ed25519.PublicKey)...)
-	data = append(data, body...)
-	return append(data, ed25519.Sign(m.cursorSigner, data)...)
+func (m *ModulePublisher) cursorMAC(data []byte) []byte {
+	mac := hmac.New(sha256.New, m.cursorKey)
+	mac.Write([]byte("cursor:"))
+	mac.Write(data)
+	return mac.Sum(nil)
 }
 
-// The embedded key distinguishes damage from a stale epoch. Only the current
-// attachment's own key can authorize a continuation.
+func (m *ModulePublisher) encodeCursor(purpose byte, kind pb.Kind, body []byte) []byte {
+	data := make([]byte, 0, cursorOverhead+len(body))
+	data = append(data, purpose, byte(kind))
+	data = append(data, body...)
+	data = append(data, m.cursorMAC(data)...)
+	return binary.BigEndian.AppendUint32(data, crc32.ChecksumIEEE(data))
+}
+
+// Check for damage before testing whether this publisher issued the cursor.
 func (m *ModulePublisher) openCursor(purpose byte, kind pb.Kind, cursor []byte, size int) ([]byte, error) {
 	if len(cursor) == 0 {
 		return nil, nil
@@ -40,19 +47,19 @@ func (m *ModulePublisher) openCursor(purpose byte, kind pb.Kind, cursor []byte, 
 	if len(cursor) != cursorOverhead+size || cursor[0] != purpose || cursor[1] != byte(kind) {
 		return nil, status.Error(codes.InvalidArgument, "malformed or wrong-purpose cursor")
 	}
-	key := ed25519.PublicKey(cursor[2:cursorHeader])
-	end := cursorHeader + size
-	if !ed25519.Verify(key, cursor[:end], cursor[end:]) {
-		return nil, status.Error(codes.InvalidArgument, "invalid cursor signature")
+	data := cursor[:len(cursor)-crc32.Size]
+	if crc32.ChecksumIEEE(data) != binary.BigEndian.Uint32(cursor[len(data):]) {
+		return nil, status.Error(codes.InvalidArgument, "damaged cursor")
 	}
-	if !key.Equal(m.cursorSigner.Public()) {
-		return nil, status.Error(codes.Aborted, "cursor owner changed")
+	end := cursorHeader + size
+	if !hmac.Equal(data[end:], m.cursorMAC(data[:end])) {
+		return nil, status.Error(codes.Aborted, "cursor cannot be resumed")
 	}
 	return cursor[cursorHeader:end], nil
 }
 
 func (m *ModulePublisher) positionCursor(purpose byte, kind pb.Kind, revision []byte, position int) []byte {
-	return m.signCursor(purpose, kind, binary.BigEndian.AppendUint64(bytes.Clone(revision), uint64(position)))
+	return m.encodeCursor(purpose, kind, binary.BigEndian.AppendUint64(bytes.Clone(revision), uint64(position)))
 }
 
 func (m *ModulePublisher) objectRevision(name string, accepted *pb.AcceptedVersion, encoding uint32) []byte {

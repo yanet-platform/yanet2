@@ -52,6 +52,8 @@ func workerIdentity(config *layout.DpConfig, idx int, worker *layout.DpWorker) [
 	return sha256.Sum256(key[:])
 }
 
+// Only the worker scan needs a stable publication. The pin protects the
+// selected configuration and counter storage while the page is assembled.
 func observeWorkers(config *layout.DpConfig, generation *layout.CpConfigGen, observe func(int, []byte, pb.Adoption)) (pb.Adoption, []byte) {
 	cohort := sha256.New()
 	adoption := workerAdoption(config, generation, func(idx int, worker *layout.DpWorker, state pb.Adoption) {
@@ -99,7 +101,7 @@ func (m *ModulePublisher) statusFits(size, end, total int) bool {
 func (m *ModulePublisher) GetServiceStatus(
 	ctx context.Context, request *pb.GetServiceStatusRequest,
 ) (*pb.GetServiceStatusResponse, error) {
-	if err := m.validateRequest(request); err != nil {
+	if err := m.validateRequest(ctx, request); err != nil {
 		return nil, err
 	}
 	page, err := m.publicationStatus(ctx, pb.Kind_KIND_SERVICE, request.GetName(), request.GetCursor(), request.GetLimit())
@@ -111,7 +113,7 @@ func (m *ModulePublisher) GetServiceStatus(
 
 // GetModuleConfigStatus includes idle workers in the adoption decision.
 func (m *ModulePublisher) GetModuleConfigStatus(ctx context.Context, request *pb.GetModuleConfigStatusRequest) (*pb.GetModuleConfigStatusResponse, error) {
-	if err := m.validateRequest(request); err != nil {
+	if err := m.validateRequest(ctx, request); err != nil {
 		return nil, err
 	}
 	page, err := m.publicationStatus(ctx, pb.Kind_KIND_MODULE_CONFIG, request.GetName(), request.GetCursor(), request.GetLimit())
@@ -234,6 +236,9 @@ func (m *ModulePublisher) publicationStatus(ctx context.Context, kind pb.Kind, n
 		}
 		page.Workers = append(page.Workers, worker)
 	})
+	if m.owner.Instance.Cp.CpConfigGen.Load() != generation.Gen {
+		return nil, pb.ErrPublicationChanged
+	}
 	if module != nil && len(positions) == 0 {
 		if page.Adoption == pb.Adoption_ADOPTION_ADOPTED {
 			page.Adoption = pb.Adoption_ADOPTION_NOT_APPLICABLE
@@ -315,15 +320,12 @@ func (m *ModulePublisher) publicationStatus(ctx context.Context, kind pb.Kind, n
 	if statusField(proto.Size(page)) > m.policy.ResponseBytes {
 		return nil, status.Error(codes.ResourceExhausted, "publication status exceeds page budget")
 	}
-	if m.owner.Instance.Cp.CpConfigGen.Load() != generation.Gen {
-		return nil, pb.ErrPublicationChanged
-	}
 	return page, nil
 }
 
 // GetVirtualServiceStatus binds continuation to the accepted configuration.
 func (m *ModulePublisher) GetVirtualServiceStatus(ctx context.Context, request *pb.GetVirtualServiceStatusRequest) (*pb.GetVirtualServiceStatusResponse, error) {
-	if err := m.validateRequest(request); err != nil {
+	if err := m.validateRequest(ctx, request); err != nil {
 		return nil, err
 	}
 	limit, err := m.policy.Records(request.GetLimit())
@@ -394,6 +396,9 @@ func (m *ModulePublisher) GetVirtualServiceStatus(ctx context.Context, request *
 	}
 	publication := publicationID(m.owner.Instance.Dp.InstanceIdx, generation.Gen)
 	adoption, cohort := observeWorkers(m.owner.Instance.Dp, generation.Gen, nil)
+	if m.owner.Instance.Cp.CpConfigGen.Load() != generation.Gen {
+		return nil, pb.ErrPublicationChanged
+	}
 	page := view.StatusPage(name, accepted, publication)
 	runtime := page.VsState
 	// Physical allocations include expired slots awaiting reuse. A failed
@@ -484,9 +489,6 @@ func (m *ModulePublisher) GetVirtualServiceStatus(ctx context.Context, request *
 	}
 	if statusField(proto.Size(page)) > m.policy.ResponseBytes {
 		return nil, status.Error(codes.ResourceExhausted, "virtual service status exceeds page budget")
-	}
-	if m.owner.Instance.Cp.CpConfigGen.Load() != generation.Gen {
-		return nil, pb.ErrPublicationChanged
 	}
 	return &pb.GetVirtualServiceStatusResponse{Page: page}, nil
 }

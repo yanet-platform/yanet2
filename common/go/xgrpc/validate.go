@@ -2,6 +2,7 @@ package xgrpc
 
 import (
 	"context"
+	"reflect"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -25,6 +26,17 @@ func validate(msg any) error {
 	return nil
 }
 
+type validatedRequestKey struct{}
+
+// ValidateRequest checks direct calls to a unary handler. The same request
+// pointer is already checked by the interceptor for recovery-aware services.
+func ValidateRequest(ctx context.Context, request validator) error {
+	if ctx.Value(validatedRequestKey{}) == request {
+		return nil
+	}
+	return validate(request)
+}
+
 // ValidateUnaryInterceptor rejects a request whose Validate() fails with
 // InvalidArgument before the handler runs.
 func ValidateUnaryInterceptor() grpc.UnaryServerInterceptor {
@@ -39,6 +51,9 @@ func ValidateUnaryInterceptor() grpc.UnaryServerInterceptor {
 			if service, ok := info.Server.(interface{ BeforeRequestValidation() error }); ok {
 				if err := service.BeforeRequestValidation(); err != nil {
 					return nil, err
+				}
+				if reflect.ValueOf(req).Kind() == reflect.Pointer {
+					ctx = context.WithValue(ctx, validatedRequestKey{}, req)
 				}
 			}
 		}
