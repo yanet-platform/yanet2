@@ -150,6 +150,44 @@ func (m BuildContext) BuildZeroedVSlice[T any](field *shm.VSlice[T], elemLen uin
 	return m.buildSplit(descriptor, rawBytes, elemLen)
 }
 
+// BuildRecordStore builds a byte slice of fixed-width records on an
+// independently mounted list.
+//
+// A mapped record may span backing blocks. Without a usable mapping
+// granularity, only whole records fit each block. Those stores stay off
+// the mount list and both processes address the backing blocks directly.
+func BuildRecordStore(memory *layout.MemoryContext, list *layout.ShmVmapList, target *layout.ShmVmapDesc, count, width uint32) error {
+	if count == 0 || width == 0 {
+		return fmt.Errorf("%w: empty record store", ErrInvalidArgument)
+	}
+	// Without remapping, keep a power-of-two prefix and its tail in
+	// separate allocations when rounding the total would waste a block.
+	size := uint64(count) * uint64(width)
+	prefix := uint64(1) << (bits.Len32(count) - 1)
+	perBlock := min(prefix, uint64(shmalloc.MaxSize)/uint64(width))
+	m := BuildContext{memory: memory}
+	if splitsAt(list.PageSize) || perBlock == uint64(count) {
+		m.vmaps = list
+		return m.BuildZeroedVSlice((*shm.VSlice[byte])(unsafe.Pointer(target)), size)
+	}
+
+	if perBlock == 0 || (uint64(count)-1)/perBlock >= maxExtents {
+		return errPastOneBlock(size)
+	}
+	var blocks []extentBlock
+	for remaining := size; remaining > 0; {
+		length := min(remaining, perBlock*uint64(width))
+		block := shmalloc.ContextAlloc(memory, uintptr(length))
+		if block == nil {
+			m.freeBlocks(blocks)
+			return shmalloc.ErrNoMemory
+		}
+		blocks = append(blocks, extentBlock{block, length})
+		remaining -= length
+	}
+	return m.fill(target, blocks, size)
+}
+
 // ChargeVSlice returns the bytes BuildZeroedVSlice takes from the
 // allocator's free lists for count values of T when every block it asks for
 // is free: the block or extents and the extent table. The page size is the
@@ -238,9 +276,9 @@ func (m BuildContext) freeBlocks(blocks []extentBlock) {
 	}
 }
 
-// fill zeroes the blocks, records them in a fresh extent table and links the
-// descriptor onto the item's list, or frees them when no table can be
-// allocated.
+// fill zeroes the blocks and records them in a fresh extent table.
+// It links the descriptor when there is a mount list and frees the
+// blocks if it cannot allocate the table.
 func (m BuildContext) fill(descriptor *layout.ShmVmapDesc, blocks []extentBlock, elemLen uint64) error {
 	extents, ok := shmalloc.AllocArray[layout.ShmVmapExtent](m.memory, uint64(len(blocks)))
 	if !ok {
@@ -256,7 +294,9 @@ func (m BuildContext) fill(descriptor *layout.ShmVmapDesc, blocks []extentBlock,
 	extents[0].ExtentCount = uint32(len(extents))
 	descriptor.Extents.Set(&extents[0])
 	descriptor.ElemLen = elemLen
-	linkDescriptor(m.vmaps, descriptor)
+	if m.vmaps != nil {
+		linkDescriptor(m.vmaps, descriptor)
+	}
 	return nil
 }
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <errno.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -9,6 +10,28 @@
 
 struct cp_entity;
 struct dp_config;
+struct dp_vmap_entity;
+struct dp_vmap_zone;
+
+// Reports whether a range lies in the attached shared-memory storage.
+bool
+dp_vmap_in_storage(
+	const struct dp_vmap_zone *zone, const void *addr, size_t len
+);
+
+// Mount a list whose lifetime is independent of its enclosing entity.
+int
+dp_vmap_mount_list(
+	struct dp_config *dp,
+	struct shm_vmap_list *list,
+	struct dp_vmap_entity **reservation
+);
+
+// Release only after the last reader of this list has left.
+void
+dp_vmap_release_list(
+	struct shm_vmap_list *list, struct dp_vmap_entity **reservation
+);
 
 // Register the backing shared-memory file for one dataplane instance and
 // publish its virtual mapping page size.
