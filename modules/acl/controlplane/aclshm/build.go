@@ -243,13 +243,19 @@ func compileRules(config *layout.AclModuleConfig, rules []ACLRule, fw4MapName, f
 // order, and returns the indexes of each rule's devices.
 func linkDevices(module *layout.CpModule, rules []ACLRule) ([][]uint32, error) {
 	devices := make([][]uint32, len(rules))
+	count := 0
 	for idx := range rules {
-		for _, device := range rules[idx].Devices {
+		count += len(rules[idx].Devices)
+	}
+	ids := make([]uint32, count)
+	for idx := range rules {
+		devices[idx] = takeValues(&ids, len(rules[idx].Devices))
+		for pos, device := range rules[idx].Devices {
 			id, err := cpconfig.LinkDevice(module, device.Name)
 			if err != nil {
 				return nil, fmt.Errorf("link device %q of rule %d: %w", device.Name, idx, err)
 			}
-			devices[idx] = append(devices[idx], uint32(id))
+			devices[idx][pos] = uint32(id)
 		}
 	}
 	return devices, nil
@@ -341,6 +347,13 @@ type rule struct {
 	Fragment           classify.Fragment
 }
 
+// takeValues gives one rule a disjoint part of a ruleset's storage.
+func takeValues[T any](storage *[]T, count int) []T {
+	values := (*storage)[:count:count]
+	*storage = (*storage)[count:]
+	return values
+}
+
 // newRuleset converts the rules, with the indexes of their linked
 // devices, into the attributes the classifiers compile and the projections
 // the paths select.
@@ -352,28 +365,46 @@ func newRuleset(rules []ACLRule, devices [][]uint32) *ruleset {
 	} {
 		item.Members = make([]bool, len(rules))
 	}
+	var prefixes, networks, ports, transports int
+	for idx := range rules {
+		source := &rules[idx]
+		prefixes += len(source.Src4s) + len(source.Dst4s)
+		networks += len(source.Src6s) + len(source.Dst6s)
+		ports += len(source.SrcPortRanges) + len(source.DstPortRanges)
+		transports += len(source.Transports)
+	}
+	ip4 := make([]netip.Prefix, prefixes)
+	ip6 := make([]classify.Net6Network, networks)
+	ranges := make([]classify.PortRange, ports)
+	// Most alternatives contribute a protocol and one range of flags
+	// or types. More fragmented alternatives grow the buffer as needed.
+	lines := make([]classify.LineRange, 0, 2*transports)
 	for idx := range rules {
 		source := &rules[idx]
 		converted := &set.Rules[idx]
 		converted.Devices = devices[idx]
-		for _, network := range source.Src4s {
-			converted.Src4 = append(converted.Src4, network.Prefix())
+		converted.Src4 = takeValues(&ip4, len(source.Src4s))
+		for pos, network := range source.Src4s {
+			converted.Src4[pos] = network.Prefix()
 		}
-		for _, network := range source.Dst4s {
-			converted.Dst4 = append(converted.Dst4, network.Prefix())
+		converted.Dst4 = takeValues(&ip4, len(source.Dst4s))
+		for pos, network := range source.Dst4s {
+			converted.Dst4[pos] = network.Prefix()
 		}
-		for _, network := range source.Src6s {
-			converted.Src6 = append(converted.Src6, classify.Net6Network{Addr: network.Network().Addr().As16(), Mask: network.Network().Mask().As16()})
+		converted.Src6 = takeValues(&ip6, len(source.Src6s))
+		for pos, network := range source.Src6s {
+			converted.Src6[pos] = classify.Net6Network{Addr: network.Network().Addr().As16(), Mask: network.Network().Mask().As16()}
 		}
-		for _, network := range source.Dst6s {
-			converted.Dst6 = append(converted.Dst6, classify.Net6Network{Addr: network.Network().Addr().As16(), Mask: network.Network().Mask().As16()})
+		converted.Dst6 = takeValues(&ip6, len(source.Dst6s))
+		for pos, network := range source.Dst6s {
+			converted.Dst6[pos] = classify.Net6Network{Addr: network.Network().Addr().As16(), Mask: network.Network().Mask().As16()}
 		}
-		converted.SrcPorts = portRanges(source.SrcPortRanges)
-		converted.DstPorts = portRanges(source.DstPortRanges)
+		converted.SrcPorts = portRanges(&ranges, source.SrcPortRanges)
+		converted.DstPorts = portRanges(&ranges, source.DstPortRanges)
 		converted.Fragment = fragment(source.Fragment)
 		restricted := !portSideAny(converted.SrcPorts) || !portSideAny(converted.DstPorts)
 
-		flags := converted.SetTransport(source)
+		flags := converted.SetTransport(source, &lines)
 		set.L2.Set(idx, source.Kind == RuleKindL2)
 		set.Has4.Set(idx, len(converted.Src4) > 0 && len(converted.Dst4) > 0)
 		set.Has6.Set(idx, len(converted.Src6) > 0 && len(converted.Dst6) > 0)
@@ -390,7 +421,7 @@ func newRuleset(rules []ACLRule, devices [][]uint32) *ruleset {
 
 // L3 uses the plain classifier even for TCP and UDP. L4 always goes
 // through the header-specific paths, including when both ports are wildcards.
-func (m *rule) SetTransport(source *ACLRule) pathFlags {
+func (m *rule) SetTransport(source *ACLRule, lines *[]classify.LineRange) pathFlags {
 	switch source.Kind {
 	case RuleKindL3:
 		for _, span := range source.ProtoRanges {
@@ -400,10 +431,10 @@ func (m *rule) SetTransport(source *ACLRule) pathFlags {
 		return pathFlags{Plain: len(m.IPProto) != 0}
 	case RuleKindL4:
 		set := collectTransports(source.Transports)
-		m.IPProto = set.Protocols
-		m.TCPFlags = set.TCPFlags
-		m.ICMPv4Types = set.ICMPv4Types
-		m.ICMPv6Types = set.ICMPv6Types
+		m.IPProto = set.Protocols(lines)
+		m.TCPFlags = set.TCPFlags.Ranges(lines)
+		m.ICMPv4Types = set.ICMPv4Types.Ranges(lines)
+		m.ICMPv6Types = set.ICMPv6Types.Ranges(lines)
 		ports := len(m.SrcPorts) != 0 && len(m.DstPorts) != 0
 		return pathFlags{
 			TCP:  ports && len(m.TCPFlags) != 0,
@@ -431,8 +462,8 @@ func wholeByteSpans(spans []classify.LineRange) []classify.LineRange {
 }
 
 // portRanges returns port ranges as the port compile takes them.
-func portRanges(ranges filter.PortRanges) []classify.PortRange {
-	out := make([]classify.PortRange, len(ranges))
+func portRanges(storage *[]classify.PortRange, ranges filter.PortRanges) []classify.PortRange {
+	out := takeValues(storage, len(ranges))
 	for idx, span := range ranges {
 		out[idx] = classify.PortRange(span)
 	}
