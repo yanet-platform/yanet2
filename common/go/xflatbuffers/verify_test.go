@@ -141,21 +141,21 @@ func Test_VerifyResponse_Union(t *testing.T) {
 	total := messages.TotalEnd(builder)
 	messages.ResponseStart(builder)
 	messages.ResponseAddTotal(builder, total)
-	messages.ResponseAddResultType(builder, messages.ResultCounter)
+	messages.ResponseAddResultType(builder, messages.ProbeResultCounter)
 	messages.ResponseAddResult(builder, counter)
 	messages.FinishResponseBuffer(builder, messages.ResponseEnd(builder))
 	buffer := builder.FinishedBytes()
 	require.True(t, messages.VerifyResponse(buffer))
 	response := messages.GetRootAsResponse(buffer, 0)
 	require.Equal(t, uint64(1<<42), response.Total(nil).Value())
-	for _, tag := range []messages.Result{messages.ResultNONE, messages.ResultTotal, 255} {
+	for _, tag := range []messages.ProbeResult{messages.ProbeResultNONE, messages.ProbeResultTotal, 255} {
 		require.True(t, response.MutateResultType(tag))
 		require.False(t, messages.VerifyResponse(buffer), "tag %d", tag)
 	}
 
 	builder.Reset()
 	messages.ResponseStart(builder)
-	messages.ResponseAddResultType(builder, messages.ResultCounter)
+	messages.ResponseAddResultType(builder, messages.ProbeResultCounter)
 	messages.FinishResponseBuffer(builder, messages.ResponseEnd(builder))
 	require.False(t, messages.VerifyResponse(builder.FinishedBytes()))
 }

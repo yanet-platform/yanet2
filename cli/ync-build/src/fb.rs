@@ -1,0 +1,221 @@
+//! Read RPCs from the same schema that flatc uses to generate the tables.
+
+use core::{error::Error, fmt::Write};
+use std::{
+    collections::BTreeSet,
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use flatbuffers_reflection::reflection::{BaseType, RPCCall, Schema, root_as_schema};
+use heck::{ToSnakeCase, ToUpperCamelCase};
+
+use crate::generator::{ClientGenerator, Method};
+
+/// A single entry schema and its transitive includes.
+pub struct FlatBuffers {
+    root: PathBuf,
+    schema: PathBuf,
+    runtime: &'static str,
+}
+
+/// Starts a build from a schema relative to the repository root.
+///
+/// Include `<stem>_client.rs` from Cargo's output directory to get both
+/// the table modules and the clients.
+pub fn flatbuffers(root: impl AsRef<Path>, schema: &str) -> FlatBuffers {
+    FlatBuffers {
+        root: root.as_ref().to_owned(),
+        schema: root.as_ref().join(schema),
+        runtime: "::ync::rpc",
+    }
+}
+
+impl FlatBuffers {
+    /// Sets the runtime path for crates below `ync`.
+    pub fn runtime(self, runtime: &'static str) -> Self {
+        Self { runtime, ..self }
+    }
+
+    pub fn compile(self) -> Result<(), Box<dyn Error>> {
+        self.compile_to(Path::new(&env::var_os("OUT_DIR").ok_or("missing OUT_DIR")?))
+    }
+
+    fn compile_to(&self, out: &Path) -> Result<(), Box<dyn Error>> {
+        let version = self.root.join("common/commonfb/flatc-version");
+        println!("cargo::rerun-if-changed={}", version.display());
+        let version = fs::read_to_string(version)?;
+        let output = Command::new("flatc").arg("--version").output()?;
+        if !output.status.success()
+            || String::from_utf8_lossy(&output.stdout).trim() != format!("flatc version {}", version.trim())
+        {
+            return Err(format!("expected flatc {}", version.trim()).into());
+        }
+
+        let status = Command::new("flatc")
+            .args([
+                "--rust",
+                "--gen-all",
+                "--gen-onefile",
+                "-b",
+                "--schema",
+                "--bfbs-builtins",
+            ])
+            .args(["--bfbs-absolute-paths", "--bfbs-filenames"])
+            .arg(&self.root)
+            .arg("-I")
+            .arg(&self.root)
+            .arg("-o")
+            .arg(out)
+            .arg(&self.schema)
+            .status()?;
+        if !status.success() {
+            return Err(format!("flatc failed for {} with {status}", self.schema.display()).into());
+        }
+
+        let stem = self
+            .schema
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or("invalid schema name")?;
+        let bytes = fs::read(out.join(format!("{stem}.bfbs")))?;
+        let schema = root_as_schema(&bytes)?;
+        let runtime = self.runtime;
+        strict_verifiers(schema, &out.join(format!("{stem}_generated.rs")), runtime)?;
+        for file in schema.fbs_files().ok_or("missing schema dependencies")? {
+            println!("cargo::rerun-if-changed={}", file.filename());
+        }
+
+        let generator = ClientGenerator::new(runtime);
+        let mut buf = format!(
+            "#[allow(clippy::derivable_impls, clippy::extra_unused_lifetimes, clippy::missing_safety_doc)]\n\
+             mod generated {{ include!(\"{stem}_generated.rs\"); }}\n\
+             pub use generated::*;\n"
+        );
+        let mut responses = BTreeSet::new();
+        for service in schema.services().into_iter().flatten() {
+            let name = service.name();
+            let rust_name = name.rsplit('.').next().unwrap().to_upper_camel_case();
+            let mut methods = Vec::new();
+            for call in service.calls().into_iter().flatten() {
+                let (client_streaming, server_streaming) = streaming(call)?;
+                let request = table_path(call.request().name());
+                let response = table_path(call.response().name());
+                methods.push(Method {
+                    wire_name: call.name(),
+                    name: call.name().to_snake_case(),
+                    request: format!("{runtime}::FlatRequest<super::{request}<'static>>"),
+                    response: format!("{runtime}::FlatResponse<super::{response}<'static>>"),
+                    client_streaming,
+                    server_streaming,
+                    docs: &[],
+                });
+                responses.insert(response);
+            }
+            generator.write(name, &rust_name, &[], methods, &mut buf)?;
+        }
+        for table in responses {
+            writeln!(
+                buf,
+                "impl {runtime}::FlatTable for {table}<'static> {{ type View<'a> = {table}<'a>; }}"
+            )?;
+        }
+
+        fs::write(out.join(format!("{stem}_client.rs")), buf)?;
+        Ok(())
+    }
+}
+
+/// Rejects invalid table headers, null table offsets and unknown union
+/// payloads.
+///
+/// Flatc 26.12.11 treats a table pointing at itself and a short vtable as
+/// empty, and skips unknown union tags. Tighten the generated visitors so
+/// nested tables get the same checks as roots in a single traversal. Match the
+/// counts against the schema to catch template changes when upgrading the
+/// compiler.
+fn strict_verifiers(schema: Schema<'_>, path: &Path, runtime: &str) -> Result<(), Box<dyn Error>> {
+    let tables = schema.objects().iter().filter(|object| !object.is_struct()).count();
+    let unions = schema
+        .objects()
+        .iter()
+        .flat_map(|table| table.fields().iter())
+        .filter(|field| !field.deprecated() && field.type_().base_type() == BaseType::Union)
+        .count();
+    let source = fs::read_to_string(path)?;
+    let mut output = String::with_capacity(source.len());
+    let mut table_count = 0;
+    let mut union_count = 0;
+    let mut in_union = false;
+    for line in source.lines() {
+        match line.trim() {
+            "v.visit_table(pos)?" => {
+                table_count += 1;
+                writeln!(output, "{runtime}::verify_table_header(v, pos)?;")?;
+            }
+            start if start.starts_with(".visit_union::<") => in_union = true,
+            "_ => Ok(())," if in_union => {
+                union_count += 1;
+                in_union = false;
+                output.push_str(
+                    r#"_ => Err(::flatbuffers::InvalidFlatbuffer::InconsistentUnion {
+                    field: "payload".into(), field_type: "unknown union tag".into(),
+                    error_trace: Default::default(),
+                }),
+"#,
+                );
+                continue;
+            }
+            _ => {}
+        }
+        writeln!(output, "{line}")?;
+    }
+    if table_count != tables || union_count != unions || in_union {
+        return Err(format!("expected flatc verifiers for {tables} tables and {unions} unions").into());
+    }
+    fs::write(path, output)?;
+    Ok(())
+}
+
+fn streaming(call: RPCCall<'_>) -> Result<(bool, bool), Box<dyn Error>> {
+    let Some(attr) = call
+        .attributes()
+        .into_iter()
+        .flatten()
+        .find(|attr| attr.key() == "streaming")
+    else {
+        return Ok((false, false));
+    };
+
+    match attr.value() {
+        Some("server") => Ok((false, true)),
+        Some("client") => Ok((true, false)),
+        Some("bidi") => Ok((true, true)),
+        value => Err(format!("invalid streaming attribute {value:?} on {}", call.name()).into()),
+    }
+}
+
+/// Flatc splits namespace components before digits (v1 becomes v_1)
+/// and leaves table names intact.
+fn table_path(name: &str) -> String {
+    let Some((namespace, table)) = name.rsplit_once('.') else {
+        return name.to_owned();
+    };
+    let mut path = String::new();
+    for component in namespace.split('.') {
+        let mut prev = '_';
+        for c in component.chars() {
+            if (prev.is_ascii_lowercase() && c.is_ascii_digit())
+                || ((prev.is_ascii_lowercase() || prev.is_ascii_digit()) && c.is_ascii_uppercase())
+            {
+                path.push('_');
+            }
+            path.push(c.to_ascii_lowercase());
+            prev = c;
+        }
+        path.push_str("::");
+    }
+    path.push_str(table);
+    path
+}

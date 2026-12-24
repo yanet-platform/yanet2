@@ -4,7 +4,7 @@
 //! it, runs the call over raw bytes and decodes the response. Everything
 //! between the two codecs — the readiness wait, framing, compression and the
 //! transport — runs in non-generic functions compiled once in this crate, so a
-//! CLI binary compiles only the protobuf code of its own messages per RPC.
+//! CLI binary compiles only the code for its own messages per RPC.
 
 use core::{
     future::Future,
@@ -14,7 +14,7 @@ use core::{
 };
 
 use bytes::{Buf, BufMut, Bytes};
-use http::uri::PathAndQuery;
+use http::{Extensions, header::CONTENT_TYPE, uri::PathAndQuery};
 use prost::{DecodeError, Message};
 use tonic::{
     GrpcMethod, Request, Response, Status,
@@ -23,6 +23,10 @@ use tonic::{
     codec::{Codec, CompressionEncoding, DecodeBuf, Decoder, EncodeBuf, Encoder},
 };
 use tower::{BoxError, Service, util::BoxCloneSyncService};
+
+mod fb;
+
+pub use fb::{FlatRequest, FlatResponse, FlatTable, verify_table_header};
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -49,8 +53,14 @@ impl Service<http::Request<Body>> for Channel {
         service.poll_ready(cx)
     }
 
-    fn call(&mut self, request: http::Request<Body>) -> Self::Future {
+    fn call(&mut self, mut request: http::Request<Body>) -> Self::Future {
         let Self(service) = self;
+
+        // Tonic sets application/grpc after converting the request metadata.
+        if request.extensions_mut().remove::<fb::FlatBuffers>().is_some() {
+            request.headers_mut().insert(CONTENT_TYPE, fb::CONTENT_TYPE);
+            return fb::check_response(service.call(request));
+        }
 
         service.call(request)
     }
@@ -123,16 +133,12 @@ impl Client {
         method: &'static Method,
     ) -> impl Future<Output = Result<Response<Resp>, Status>> + Send + '_
     where
-        Req: Message,
-        Resp: Message + Default,
+        Req: Encode,
+        Resp: Decode,
     {
-        let call = self.unary_bytes(request.map(encode), method);
+        let call = self.unary_bytes(Req::encode_request(request), method);
 
-        async move {
-            let (metadata, message, extensions) = call.await?.into_parts();
-
-            Ok(Response::from_parts(metadata, decode(message)?, extensions))
-        }
+        async move { decode_response(call.await?) }
     }
 
     /// Calls a server-streaming `method`.
@@ -142,16 +148,12 @@ impl Client {
         method: &'static Method,
     ) -> impl Future<Output = Result<Response<Streaming<Resp>>, Status>> + Send + '_
     where
-        Req: Message,
-        Resp: Message + Default,
+        Req: Encode,
+        Resp: Decode,
     {
-        let call = self.server_streaming_bytes(request.map(encode), method);
+        let call = self.server_streaming_bytes(Req::encode_request(request), method);
 
-        async move {
-            let response = call.await?;
-
-            Ok(response.map(|messages| Streaming { messages, message: PhantomData }))
-        }
+        async move { Ok(call.await?.map(Streaming::new)) }
     }
 
     // The calls below carry encoded messages and return boxed futures created
@@ -159,11 +161,11 @@ impl Client {
 
     fn unary_bytes(
         &mut self,
-        request: Request<Bytes>,
+        mut request: Request<Bytes>,
         method: &'static Method,
     ) -> BoxFuture<'_, Result<Response<Bytes>, Status>> {
         Box::pin(async move {
-            let (request, path) = self.prepare(request, method).await?;
+            let path = self.prepare(request.extensions_mut(), method).await?;
 
             self.grpc.unary(request, path, BytesCodec).await
         })
@@ -171,11 +173,11 @@ impl Client {
 
     fn server_streaming_bytes(
         &mut self,
-        request: Request<Bytes>,
+        mut request: Request<Bytes>,
         method: &'static Method,
     ) -> BoxFuture<'_, Result<Response<tonic::Streaming<Bytes>>, Status>> {
         Box::pin(async move {
-            let (request, path) = self.prepare(request, method).await?;
+            let path = self.prepare(request.extensions_mut(), method).await?;
 
             self.grpc.server_streaming(request, path, BytesCodec).await
         })
@@ -183,39 +185,34 @@ impl Client {
 
     /// Waits for the channel to be ready and tags the request with its method,
     /// as tonic's generated clients do.
-    async fn prepare(
-        &mut self,
-        mut request: Request<Bytes>,
-        method: &'static Method,
-    ) -> Result<(Request<Bytes>, PathAndQuery), Status> {
+    async fn prepare(&mut self, extensions: &mut Extensions, method: &'static Method) -> Result<PathAndQuery, Status> {
         self.grpc
             .ready()
             .await
             .map_err(|err| Status::unknown(format!("Service was not ready: {err}")))?;
 
-        request
-            .extensions_mut()
-            .insert(GrpcMethod::new(method.service, method.name));
+        extensions.insert(GrpcMethod::new(method.service, method.name));
 
-        Ok((request, PathAndQuery::from_static(method.path)))
+        Ok(PathAndQuery::from_static(method.path))
     }
 }
 
-/// The response messages of a server-streaming call.
+/// The response messages of a server-streaming or bidirectional call.
 pub struct Streaming<T> {
     messages: tonic::Streaming<Bytes>,
     message: PhantomData<fn() -> T>,
 }
 
-impl<T: Message + Default> Streaming<T> {
+impl<T: Decode> Streaming<T> {
+    fn new(messages: tonic::Streaming<Bytes>) -> Self {
+        Self { messages, message: PhantomData }
+    }
+
     /// The next message, or `None` once the server ends the stream.
     ///
     /// Cancel safe: a dropped call loses no message.
     pub async fn message(&mut self) -> Result<Option<T>, Status> {
-        match next(&mut self.messages).await? {
-            Some(message) => decode(message).map(Some),
-            None => Ok(None),
-        }
+        next(&mut self.messages).await?.map(T::decode_message).transpose()
     }
 }
 
@@ -223,12 +220,32 @@ fn next(messages: &mut tonic::Streaming<Bytes>) -> BoxFuture<'_, Result<Option<B
     Box::pin(messages.message())
 }
 
-fn encode<M: Message>(message: M) -> Bytes {
-    message.encode_to_vec().into()
+/// Encodes a request and selects its gRPC content subtype.
+pub trait Encode: Sized {
+    fn encode_request(request: Request<Self>) -> Request<Bytes>;
 }
 
-fn decode<M: Message + Default>(message: Bytes) -> Result<M, Status> {
-    M::decode(message).map_err(decode_error)
+impl<M: Message> Encode for M {
+    fn encode_request(request: Request<Self>) -> Request<Bytes> {
+        request.map(|message| message.encode_to_vec().into())
+    }
+}
+
+/// Decodes one response, including each message of a stream.
+pub trait Decode: Sized {
+    fn decode_message(message: Bytes) -> Result<Self, Status>;
+}
+
+impl<M: Message + Default> Decode for M {
+    fn decode_message(message: Bytes) -> Result<Self, Status> {
+        Self::decode(message).map_err(decode_error)
+    }
+}
+
+fn decode_response<T: Decode>(response: Response<Bytes>) -> Result<Response<T>, Status> {
+    let (metadata, message, extensions) = response.into_parts();
+
+    Ok(Response::from_parts(metadata, T::decode_message(message)?, extensions))
 }
 
 /// A malformed message is an internal error, as tonic's prost codec reports

@@ -2,15 +2,25 @@
 
 use core::fmt::{self, Write};
 
-use prost_build::{Method, Service, ServiceGenerator};
+use prost_build::{Service, ServiceGenerator};
+
+/// Wire names stay verbatim, while Rust identifiers follow each compiler.
+pub struct Method<'a> {
+    pub wire_name: &'a str,
+    pub name: String,
+    pub request: String,
+    pub response: String,
+    pub client_streaming: bool,
+    pub server_streaming: bool,
+    pub docs: &'a [String],
+}
 
 /// Writes, per service, a client whose methods call the CLI gRPC runtime at
 /// `runtime` and a `<service>_server` module holding the service name.
 ///
 /// The client keeps tonic's shape (`new`, the compression and size settings,
 /// one method per RPC), so callers stay unchanged, but each method only names
-/// its messages: the call itself is compiled once, in the runtime. Methods
-/// streaming requests are not generated, since no CLI calls one.
+/// its messages: the call itself is compiled once, in the runtime.
 pub struct ClientGenerator {
     runtime: &'static str,
 }
@@ -20,19 +30,22 @@ impl ClientGenerator {
         Self { runtime }
     }
 
-    fn write(&self, service: &Service, buf: &mut String) -> Result<(), fmt::Error> {
+    pub fn write<'a>(
+        &self,
+        name: &str,
+        rust_name: &str,
+        docs: &[String],
+        methods: impl IntoIterator<Item = Method<'a>>,
+        buf: &mut String,
+    ) -> Result<(), fmt::Error> {
         let Self { runtime } = self;
-        let module = naive_snake_case(&service.name);
-        let client = format!("{}Client", service.name);
-        let name = match service.package.as_str() {
-            "" => service.proto_name.clone(),
-            package => format!("{package}.{}", service.proto_name),
-        };
+        let module = naive_snake_case(rust_name);
+        let client = format!("{rust_name}Client");
 
         writeln!(buf, "/// Generated client implementations.")?;
         writeln!(buf, "pub mod {module}_client {{")?;
         writeln!(buf, "#![allow(dead_code)]")?;
-        write_doc(buf, &service.comments.leading)?;
+        write_doc(buf, docs)?;
         writeln!(buf, "#[derive(Clone)]")?;
         writeln!(buf, "pub struct {client}<T = {runtime}::Channel> {{")?;
         writeln!(buf, "    inner: {runtime}::Client,")?;
@@ -57,8 +70,8 @@ impl ClientGenerator {
             writeln!(buf, "        self")?;
             writeln!(buf, "    }}")?;
         }
-        for method in &service.methods {
-            self.write_method(&name, method, buf)?;
+        for method in methods {
+            self.write_method(name, method, buf)?;
         }
         writeln!(buf, "}}")?;
         writeln!(buf, "}}")?;
@@ -70,37 +83,63 @@ impl ClientGenerator {
         writeln!(buf, "}}")
     }
 
-    fn write_method(&self, service: &str, method: &Method, buf: &mut String) -> Result<(), fmt::Error> {
+    fn write_method(&self, service: &str, method: Method<'_>, buf: &mut String) -> Result<(), fmt::Error> {
         let Self { runtime } = self;
-        let request = message_type(&method.input_type);
-        let response = message_type(&method.output_type);
-        let (call, output) = match (method.client_streaming, method.server_streaming) {
-            (false, false) => ("unary", response),
-            (false, true) => ("server_streaming", format!("{runtime}::Streaming<{response}>")),
-            (true, _) => return Ok(()),
+        let request = method.request;
+        let (input, convert) = if method.client_streaming {
+            (format!("IntoStreamingRequest<Message = {request}>"), "request")
+        } else {
+            (format!("IntoRequest<{request}>"), "request.into_request()")
         };
-        let proto = &method.proto_name;
+        let output = if method.server_streaming {
+            format!("{runtime}::Streaming<{}>", method.response)
+        } else {
+            method.response
+        };
+        let call = match (method.client_streaming, method.server_streaming) {
+            (false, false) => "unary",
+            (false, true) => "server_streaming",
+            (true, false) => "client_streaming",
+            (true, true) => "streaming",
+        };
+        let wire_name = method.wire_name;
 
-        write_doc(buf, &method.comments.leading)?;
+        write_doc(buf, method.docs)?;
         writeln!(buf, "    pub fn {}(", method.name)?;
         writeln!(buf, "        &mut self,")?;
-        writeln!(buf, "        request: impl ::tonic::IntoRequest<{request}>,")?;
+        writeln!(buf, "        request: impl ::tonic::{input},")?;
         writeln!(
             buf,
             "    ) -> impl ::core::future::Future<Output = ::core::result::Result<::tonic::Response<{output}>, ::tonic::Status>> + Send + '_ {{"
         )?;
         writeln!(
             buf,
-            "        const METHOD: {runtime}::Method = {runtime}::Method::new({service:?}, {proto:?}, \"/{service}/{proto}\");"
+            "        const METHOD: {runtime}::Method = {runtime}::Method::new({service:?}, {wire_name:?}, \"/{service}/{wire_name}\");"
         )?;
-        writeln!(buf, "        self.inner.{call}(request.into_request(), &METHOD)")?;
+        writeln!(buf, "        self.inner.{call}({convert}, &METHOD)")?;
         writeln!(buf, "    }}")
     }
 }
 
 impl ServiceGenerator for ClientGenerator {
     fn generate(&mut self, service: Service, buf: &mut String) {
-        self.write(&service, buf).expect("writing to a String cannot fail");
+        let name = match service.package.as_str() {
+            "" => service.proto_name,
+            package => format!("{package}.{}", service.proto_name),
+        };
+        // No protobuf CLI uses request streams.
+        let methods = service.methods.iter().filter(|m| !m.client_streaming).map(|m| Method {
+            wire_name: &m.proto_name,
+            name: m.name.clone(),
+            request: message_type(&m.input_type),
+            response: message_type(&m.output_type),
+            client_streaming: false,
+            server_streaming: m.server_streaming,
+            docs: &m.comments.leading,
+        });
+
+        self.write(&name, &service.name, &service.comments.leading, methods, buf)
+            .expect("writing to a String cannot fail");
     }
 }
 

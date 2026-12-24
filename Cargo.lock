@@ -595,12 +595,34 @@ checksum = "1d674e81391d1e1ab681a28d99df07927c6d4aa5b027d7da16ba32d1d21ecd99"
 
 [[package]]
 name = "flatbuffers"
+version = "25.12.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "35f6839d7b3b98adde531effaf34f0c2badc6f4735d26fe74709d8e513a96ef3"
+dependencies = [
+ "bitflags",
+ "rustc_version",
+]
+
+[[package]]
+name = "flatbuffers"
 version = "26.12.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2b0b29c95a6f9bbe80ede8bc6954f7d58185a9efa2b6de5d37f5fc4234c52a60"
 dependencies = [
  "bitflags",
  "rustc_version",
+]
+
+[[package]]
+name = "flatbuffers-reflection"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c29b83e11dbe84a256acfb8f3ea3637204a6b1b08257cbf1b7dfd48f8ef0904"
+dependencies = [
+ "anyhow",
+ "flatbuffers 25.12.19",
+ "num-traits",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -1214,7 +1236,7 @@ dependencies = [
  "byteorder_slice",
  "derive-into-owned",
  "once_cell",
- "thiserror",
+ "thiserror 2.0.20",
 ]
 
 [[package]]
@@ -1995,11 +2017,31 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
+version = "1.0.69"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6aaf5339b578ea85b50e080feb250a3e8ae8cfcdff9a461c9ec2904bc923f52"
+dependencies = [
+ "thiserror-impl 1.0.69",
+]
+
+[[package]]
+name = "thiserror"
 version = "2.0.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec86235f5fcc2a73650310756d2ac5b138a5780bbbdfae3eeccec992c435ba4f"
 dependencies = [
- "thiserror-impl",
+ "thiserror-impl 2.0.20",
+]
+
+[[package]]
+name = "thiserror-impl"
+version = "1.0.69"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4fee6c4efc90059e10f81e6d42c60a18f76588c3d74cb83a0b242a2b6c7504c1"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -2563,7 +2605,7 @@ dependencies = [
  "ssh-key",
  "tabled",
  "terminal_size",
- "thiserror",
+ "thiserror 2.0.20",
  "tokio",
  "tokio-stream",
  "tonic",
@@ -2612,6 +2654,8 @@ dependencies = [
 name = "yanet-cli-build"
 version = "0.8.0"
 dependencies = [
+ "flatbuffers-reflection",
+ "heck",
  "prost-build",
  "tonic-prost-build",
 ]
@@ -3052,10 +3096,27 @@ name = "yanet-cli-rpc"
 version = "0.8.0"
 dependencies = [
  "bytes",
+ "flatbuffers 26.12.11",
+ "futures-util",
  "http",
  "prost",
  "tonic",
  "tower",
+]
+
+[[package]]
+name = "yanet-cli-rpc-tests"
+version = "0.8.0"
+dependencies = [
+ "flatbuffers 26.12.11",
+ "http",
+ "http-body-util",
+ "tokio",
+ "tonic",
+ "tonic-health",
+ "tower",
+ "yanet-cli-build",
+ "yanet-cli-rpc",
 ]
 
 [[package]]
@@ -3077,7 +3138,7 @@ dependencies = [
 name = "yanet-commonfb"
 version = "0.8.0"
 dependencies = [
- "flatbuffers",
+ "flatbuffers 26.12.11",
 ]
 
 [[package]]

@@ -10,7 +10,7 @@ table Total {
   value:ulong;
 }
 
-union Result { Counter, Total }
+union ProbeResult { Counter, Total }
 
 table Node {
   name:string (required);
@@ -25,7 +25,7 @@ table Request {
 }
 
 table Response {
-  result:Result;
+  result:ProbeResult;
   total:Total;
 }
 

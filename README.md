@@ -123,6 +123,10 @@ without configuring Meson. The test service in
 `common/go/xflatbuffers/testdata/messages` exercises all RPC directions.
 Run `CGO_ENABLED=0 go test ./common/go/xflatbuffers ./common/go/xgrpc` to check it.
 
+Run `make test-flatbuffers` to exercise the generated Rust client against
+grpc-go on loopback. The test alternates FlatBuffers and protobuf calls on
+one channel and covers all four RPC shapes with and without compression.
+
 Generate the RPC root tables and bindings in the same Go package. Keep
 `rpc_service` in the schema and pass `--bfbs-builtins` to `flatc` so the
 binary schema in `build/common/` includes streaming directions. `tools/fbgen`
