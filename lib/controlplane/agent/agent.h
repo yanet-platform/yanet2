@@ -83,9 +83,6 @@ struct agent {
 
 	uint64_t arena_count;
 	struct agent_arena *arenas;
-	// Agent-local policy versions, protected by the agent lock through
-	// supersession.
-	struct cp_object *policy_versions;
 };
 
 struct dp_config *

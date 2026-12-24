@@ -64,7 +64,8 @@ type ModulePublisher struct {
 	cursorSigner   ed25519.PrivateKey
 	exports        PublisherExports
 	retired        []*layout.CpModule
-	retiredObjects []retiredObject
+	retiredObjects []*layout.CpObject
+	policies       map[*layout.CpObject]policyRevision
 	cleanupPages   map[*layout.CpObject]*pb.VsStatusPage
 	health         map[string]*healthStream
 	selectors      map[string]*wlc.Selector
@@ -116,6 +117,7 @@ func newPublisher(owner *agent.Agent, health map[string]*healthStream, options [
 		inventories: map[inventoryScope]*nameInventory{}, views: map[string]*virtualView{},
 		owner: owner, health: health, options: options,
 		permits: map[string]modulePermit{}, permitOrigin: time.Now(),
+		policies:     map[*layout.CpObject]policyRevision{},
 		cleanupPages: map[*layout.CpObject]*pb.VsStatusPage{},
 		selectors:    map[string]*wlc.Selector{}, adaptive: map[string]*adaptiveState{},
 		cursorKey: newIdentity(), cursorSigner: ed25519.NewKeyFromSeed(newIdentity()), sessionDefault: uint32(layout.L3sIndexSize),
@@ -309,25 +311,11 @@ func (m *ModulePublisher) retireModule(module *layout.CpModule) {
 	}
 }
 
-type retiredObject struct {
-	Object    *layout.CpObject
-	RootOwner *layout.Agent
-	Epoch     uint32
-}
-
 func (m *ModulePublisher) retireObject(object *layout.CpObject) {
 	if object == nil || object.Entity.Agent.Get() != m.owner.Agent {
 		return
 	}
-	item := retiredObject{Object: object}
-	if bytes.HasPrefix(object.Name[:], []byte("group-")) {
-		// The pinned generation still owns the root.
-		record := (*layout.L3bVirtualServiceObject)(unsafe.Pointer(object))
-		root := record.PolicyRoot.Get()
-		item.RootOwner = root.CpObject.Entity.Agent.Get()
-		item.Epoch = atomic.LoadUint32(&root.PolicyReaders) >> 30
-	}
-	m.retiredObjects = append(m.retiredObjects, item)
+	m.retiredObjects = append(m.retiredObjects, object)
 }
 
 func (m *ModulePublisher) beginWrite(ctx context.Context) (*zone.Generation, error) {
@@ -355,27 +343,11 @@ func (m *ModulePublisher) finishWrite(ctx context.Context, generation *zone.Gene
 		m.dropExport(&module.Entity)
 		return true
 	})
-	retained := map[*layout.L3bVirtualServiceObject]bool{}
-	m.retiredObjects = slices.DeleteFunc(m.retiredObjects, func(item retiredObject) bool {
-		object := item.Object
-		var root *layout.L3bVirtualServiceObject
-		if item.RootOwner != nil {
-			record := (*layout.L3bVirtualServiceObject)(unsafe.Pointer(object))
-			if item.RootOwner == m.owner.Agent {
-				root = record.PolicyRoot.Get()
-			}
-			if !m.unlinkPolicy(ctx, record, item) {
-				retained[root] = true
-				return false
-			}
-		}
-		if bytes.HasPrefix(object.Name[:], []byte("root-")) && retained[(*layout.L3bVirtualServiceObject)(unsafe.Pointer(object))] {
-			return false
-		}
+	m.retiredObjects = slices.DeleteFunc(m.retiredObjects, func(object *layout.CpObject) bool {
 		if objectshm.FreeRetired(ctx, m.owner.Instance, object) != nil {
-			retained[root] = true
 			return false
 		}
+		delete(m.policies, object)
 		m.dropExport(&object.Entity)
 		delete(m.cleanupPages, object)
 		return true

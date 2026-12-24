@@ -575,6 +575,7 @@ func (m *ModulePublisher) publishRecord(ctx context.Context, generation *zone.Ge
 		return nil, status.FromContextError(err).Err()
 	}
 	key := acceptedKey(kind, name)
+	var revision policyRevision
 	var policyWrite bool
 	var record *layout.L3bVirtualServiceObject
 	var objects []*layout.CpObject
@@ -626,18 +627,17 @@ func (m *ModulePublisher) publishRecord(ctx context.Context, generation *zone.Ge
 		}
 		record.PolicyRoot.Set(root)
 		policyWrite = state.Policy != nil
+		if policyWrite {
+			revision, err = m.checkRevision(ctx, state.Policy)
+			if err != nil {
+				return nil, err
+			}
+		}
 		if err = m.buildPolicy(record, key, state.Policy); err != nil {
 			return nil, err
 		}
 		copy(record.PolicyToken[:], state.PolicyToken)
-		record.RevisionId, record.PolicyDigest, err = policyDigests(state.Policy)
-		if err != nil {
-			return nil, publicationError(err)
-		}
 		options = append(options, cpconfig.WithInstall(func() {
-			if policyWrite {
-				linkPolicy(m.owner.Agent, record)
-			}
 			root.CurrentPolicy.Store(record)
 		}))
 	} else {
@@ -821,9 +821,7 @@ func (m *ModulePublisher) publishRecord(ctx context.Context, generation *zone.Ge
 		}
 	}
 	copy(record.Incarnation[:], incarnation)
-	if policyWrite {
-		record.MutationToken = record.PolicyRoot.Get().CurrentPolicy.Load().MutationToken
-	} else if observation == nil && sample == nil {
+	if !policyWrite && observation == nil && sample == nil {
 		rand.Read(record.MutationToken[:])
 	} else {
 		previous := (*layout.L3bVirtualServiceObject)(unsafe.Pointer(generation.LookupObject(acceptedType, key)))
@@ -855,6 +853,9 @@ func (m *ModulePublisher) publishRecord(ctx context.Context, generation *zone.Ge
 	if err != nil {
 		m.dropExport(&record.CpObject.Entity)
 		return nil, publicationError(err)
+	}
+	if policyWrite {
+		m.policies[&record.CpObject] = revision
 	}
 	m.retireObject(generation.LookupObject(acceptedType, key))
 	if view != nil {

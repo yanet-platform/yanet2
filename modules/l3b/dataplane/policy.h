@@ -119,33 +119,9 @@ l3b_policy_allows(
 	if (root == NULL) {
 		return false;
 	}
-	// The top two bits select the epoch. Join its 15-bit counter before
-	// loading the policy, so a switch cannot miss an in-flight lookup.
-	uint32_t unit;
-	uint32_t readers =
-		__atomic_load_n(&root->policy_readers, __ATOMIC_RELAXED);
-	do {
-		unit = (readers & (1u << 30)) ? (1u << 15) : 1u;
-		if ((readers & (0x7fffu * unit)) == 0x7fffu * unit) {
-			return false;
-		}
-	} while (!__atomic_compare_exchange_n(
-		&root->policy_readers,
-		&readers,
-		readers + unit,
-		false,
-		__ATOMIC_SEQ_CST,
-		__ATOMIC_RELAXED
-	));
-	uintptr_t offset = (uintptr_t
-	)__atomic_load_n(&root->current_policy, __ATOMIC_SEQ_CST);
+	// The switch waits for old worker rounds before retiring their
+	// generation.
 	struct l3b_virtual_service_object *policy =
-		offset == 0 ? NULL
-			    : (struct l3b_virtual_service_object
-				       *)((uintptr_t)&root->current_policy +
-					  offset);
-	bool allow =
-		policy != NULL && l3b_policy_match(policy, packet, device_id);
-	__atomic_fetch_sub(&root->policy_readers, unit, __ATOMIC_RELEASE);
-	return allow;
+		ATOMIC_ADDR_OF(&root->current_policy);
+	return policy != NULL && l3b_policy_match(policy, packet, device_id);
 }
