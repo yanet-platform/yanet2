@@ -231,7 +231,7 @@ virtual_services:
 		service, _, states, err := pb.DecodeVirtualServiceExport(page.Chunk)
 		require.NoError(t, err)
 		require.Len(t, states, 2)
-		require.Equal(t, []byte{192, 0, 2, 2}, service.Reals.Items()[0].Key.DestinationAddress)
+		require.Equal(t, []byte{192, 0, 2, 2}, service.Reals.GetMembers()[0].Key.DestinationAddress)
 		observed, err := client.GetVirtualServiceStatus(ctx, &pb.GetVirtualServiceStatusRequest{Name: name, Incarnation: ref.Incarnation})
 		require.NoError(t, err)
 		activation := observed.Page.VsState.HealthActivationId
@@ -251,11 +251,11 @@ virtual_services:
 	}
 	check := func(names ...string) *pb.AcceptedVersion {
 		t.Helper()
-		want := &pb.ModuleConfig{Name: "test", Metadata: new("shared"), Services: pb.NewServiceList(nil), Confirmed: &pb.BindingList{}}
+		want := &pb.ModuleConfig{Name: "test", Metadata: "shared", Services: &pb.ServiceList{}, Confirmed: &pb.BindingList{}}
 		if len(names) > 0 {
 			if separate {
 				for _, name := range names {
-					want.Services = pb.NewServiceList(append(want.Services.Items(), fixtureBinding(t, client, parentName(name))))
+					want.Services.Members = append(want.Services.Members, fixtureBinding(t, client, parentName(name)))
 				}
 			} else {
 				want.Services = fixtureLinks(t, client)
@@ -428,7 +428,7 @@ func checkAcceptedModule(t *testing.T, client pb.L3BServiceClient, want *pb.Modu
 
 func fixtureLinks(t *testing.T, c pb.L3BServiceClient) *pb.ServiceList {
 	t.Helper()
-	return pb.NewServiceList([]*pb.ServiceBinding{fixtureBinding(t, c, "parent")})
+	return &pb.ServiceList{Members: []*pb.ServiceBinding{fixtureBinding(t, c, "parent")}}
 }
 
 func fixtureBinding(t *testing.T, c pb.L3BServiceClient, name string) *pb.ServiceBinding {
@@ -873,7 +873,7 @@ func Test_Gateway_L3BExcludePending(t *testing.T) {
 			target := netip.MustParseAddr("192.0.2.20")
 			before := f.check()
 			links := fixtureLinks(t, f.client)
-			config := &pb.ModuleConfig{Name: "test", Metadata: new("shared"), Services: links}
+			config := &pb.ModuleConfig{Name: "test", Metadata: "shared", Services: links}
 			if pending == "target" {
 				config.ExcludedVips = [][]byte{target.AsSlice()}
 			}
@@ -997,7 +997,7 @@ func Test_Gateway_L3BExcludeRetiringVIPs(t *testing.T) {
 			f.health("B1")
 			before := f.check()
 			_, err := f.client.UpdateModuleConfig(f.ctx, &pb.UpdateModuleConfigRequest{
-				Config: &pb.ModuleConfig{Name: "test", Metadata: new("shared"), Services: fixtureLinks(t, f.client)}, ExpectedToken: before.Token,
+				Config: &pb.ModuleConfig{Name: "test", Metadata: "shared", Services: fixtureLinks(t, f.client)}, ExpectedToken: before.Token,
 			})
 			require.NoError(t, err)
 			healthPipeline(t, f.dataplane)
@@ -1014,7 +1014,7 @@ func Test_Gateway_L3BExcludeRetiringVIPs(t *testing.T) {
 				return version
 			}
 			after := exclude(order[0])
-			want := &pb.ModuleConfig{Name: "test", Metadata: new("shared"), Services: pb.NewServiceList(nil), Confirmed: &pb.BindingList{},
+			want := &pb.ModuleConfig{Name: "test", Metadata: "shared", Services: &pb.ServiceList{}, Confirmed: &pb.BindingList{},
 				ExcludedVips: [][]byte{vips["A1"].AsSlice(), vips["B1"].AsSlice()}}
 			require.True(t, proto.Equal(after, checkAcceptedModule(t, f.client, want)))
 			require.True(t, proto.Equal(after, exclude(order[1])))
@@ -1032,9 +1032,9 @@ func Test_Gateway_L3BExcludeRetiringSibling(t *testing.T) {
 	}
 	before := f.check()
 	links := fixtureLinks(t, f.client)
-	links = pb.NewServiceList(append([]*pb.ServiceBinding{fixtureBinding(t, f.client, "parent-A1")}, links.Items()...))
+	links = &pb.ServiceList{Members: append([]*pb.ServiceBinding{fixtureBinding(t, f.client, "parent-A1")}, links.GetMembers()...)}
 	_, err := f.client.UpdateModuleConfig(f.ctx, &pb.UpdateModuleConfigRequest{
-		Config: &pb.ModuleConfig{Name: "test", Metadata: new("shared"), Services: links}, ExpectedToken: before.Token,
+		Config: &pb.ModuleConfig{Name: "test", Metadata: "shared", Services: links}, ExpectedToken: before.Token,
 	})
 	require.NoError(t, err)
 	healthPipeline(t, f.dataplane)
@@ -1043,7 +1043,7 @@ func Test_Gateway_L3BExcludeRetiringSibling(t *testing.T) {
 	module := &pb.ObjectRef{Name: "test", Incarnation: before.Incarnation}
 	after, err := op.ExcludeVIPOnce(f.ctx, f.client, module, netip.MustParseAddr("192.0.2.20"), func() bool { return true })
 	require.NoError(t, err)
-	want := &pb.ModuleConfig{Name: "test", Metadata: new("shared"), Services: fixtureLinks(t, f.client),
+	want := &pb.ModuleConfig{Name: "test", Metadata: "shared", Services: fixtureLinks(t, f.client),
 		Confirmed: &pb.BindingList{Members: []*pb.ObjectRef{f.refs["B2"]}}, ExcludedVips: [][]byte{{192, 0, 2, 20}}}
 	require.True(t, proto.Equal(after, checkAcceptedModule(t, f.client, want)))
 }
@@ -1061,7 +1061,7 @@ func Test_Gateway_L3BCompactVIP(t *testing.T) {
 	f.health("B1")
 	module := f.check()
 	_, err := f.client.UpdateModuleConfig(f.ctx, &pb.UpdateModuleConfigRequest{
-		Config: &pb.ModuleConfig{Name: "test", Metadata: new("shared"), Services: fixtureLinks(t, f.client)}, ExpectedToken: module.Token,
+		Config: &pb.ModuleConfig{Name: "test", Metadata: "shared", Services: fixtureLinks(t, f.client)}, ExpectedToken: module.Token,
 	})
 	require.NoError(t, err)
 	healthPipeline(t, f.dataplane)
@@ -1085,7 +1085,7 @@ func Test_Gateway_L3BCompactVIP(t *testing.T) {
 	pass()
 	_, err = f.client.GetVirtualService(f.ctx, &pb.GetVirtualServiceRequest{Name: "A1"})
 	require.Equal(t, codes.NotFound, status.Code(err))
-	want := &pb.ModuleConfig{Name: "test", Metadata: new("shared"), Services: links,
+	want := &pb.ModuleConfig{Name: "test", Metadata: "shared", Services: links,
 		Confirmed: &pb.BindingList{Members: []*pb.ObjectRef{f.refs["B1"]}}, ExcludedVips: [][]byte{{192, 0, 2, 20}}}
 	checkAcceptedModule(t, f.client, want)
 	pass()

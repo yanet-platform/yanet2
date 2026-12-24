@@ -131,7 +131,7 @@ func confirmation(ctx context.Context, c pb.L3BServiceClient, next *pb.ModuleCon
 	}
 	slices.SortFunc(intent.ExcludedVips, bytes.Compare)
 	intent.ExcludedVips = slices.CompactFunc(intent.ExcludedVips, bytes.Equal)
-	intent.Services = pb.NewServiceList(bindings)
+	intent.Services = &pb.ServiceList{Members: bindings}
 	next.Services = proto.CloneOf(intent.Services)
 	next.ExcludedVips = intent.ExcludedVips
 	return intent, intent.Validate()

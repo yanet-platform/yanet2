@@ -25,7 +25,7 @@ func (m *blockedClient) GetModuleConfig(_ context.Context, request *pb.GetModule
 	if m.installed {
 		members = append(members, m.target.Services[0].Ref)
 	}
-	body, err := pb.EncodeModuleConfigExport(&pb.ModuleConfig{Name: request.Name, ExcludedVips: m.excluded, Services: pb.NewServiceList([]*pb.ServiceBinding{{Service: m.target.Services[0].Parent, MembershipRevision: []byte("revision")}}), Confirmed: &pb.BindingList{Members: members}})
+	body, err := pb.EncodeModuleConfigExport(&pb.ModuleConfig{Name: request.Name, ExcludedVips: m.excluded, Services: &pb.ServiceList{Members: []*pb.ServiceBinding{{Service: m.target.Services[0].Parent, MembershipRevision: []byte("revision")}}}, Confirmed: &pb.BindingList{Members: members}})
 	require.NoError(m.t, err)
 	return &pb.GetModuleConfigResponse{Page: splitModule(body, request.Cursor, m.target.Module.Incarnation, m.target.ModuleToken)}, nil
 }
@@ -54,9 +54,9 @@ func (m *blockedClient) UpdateModuleConfig(_ context.Context, request *pb.Update
 	require.Equal(m.t, m.target.Publication, request.ExpectedPublication)
 	require.EqualValues(m.t, 42, request.GetAdmitBeforeMs())
 	require.Nil(m.t, request.Config.Confirmed)
-	require.Len(m.t, request.Config.Services.Items(), 1)
-	require.True(m.t, proto.Equal(m.target.Services[0].Parent, request.Config.Services.Items()[0].Service))
-	require.Equal(m.t, []byte("revision"), request.Config.Services.Items()[0].MembershipRevision)
+	require.Len(m.t, request.Config.Services.GetMembers(), 1)
+	require.True(m.t, proto.Equal(m.target.Services[0].Parent, request.Config.Services.GetMembers()[0].Service))
+	require.Equal(m.t, []byte("revision"), request.Config.Services.GetMembers()[0].MembershipRevision)
 	if m.fault == "other module" {
 		require.Equal(m.t, [][]byte{{192, 0, 2, 9}}, request.Config.ExcludedVips)
 	}

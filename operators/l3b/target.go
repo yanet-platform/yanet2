@@ -155,7 +155,7 @@ func readServingTarget(ctx context.Context, client pb.L3BServiceClient, service 
 		delete(want, ref.Name)
 		s := ServingVS{Ref: ref, Parent: vs.Parent, Token: ver.Token, Scheduler: vs.GetScheduler()}
 		keys := map[string]bool{}
-		for _, member := range vs.Reals.Items() {
+		for _, member := range vs.Reals.GetMembers() {
 			key, err := proto.Marshal(member.Key)
 			if err != nil || keys[string(key)] {
 				return ServingTarget{}, errIncomplete

@@ -34,14 +34,14 @@ func ReadServicesDocument(r io.Reader, size, limit int64) (*yaml.Node, error) {
 	if root.Kind != yaml.MappingNode && root.Kind != yaml.SequenceNode {
 		return nil, errors.New("services.yaml: expected a collection")
 	}
-	if err := checkNode(root); err != nil {
+	if err := checkNode(root, false); err != nil {
 		return nil, err
 	}
 	return root, nil
 }
 
-func checkNode(n *yaml.Node) error {
-	if n.Anchor != "" || n.Kind == yaml.AliasNode || n.Style&yaml.TaggedStyle != 0 || n.Tag == "!!null" {
+func checkNode(n *yaml.Node, allowNull bool) error {
+	if n.Anchor != "" || n.Kind == yaml.AliasNode || n.Style&yaml.TaggedStyle != 0 || (n.Tag == "!!null" && !allowNull) {
 		return fmt.Errorf("services.yaml:%d: unexpected tag, anchor, alias or null", n.Line)
 	}
 	if n.Kind == yaml.MappingNode {
@@ -54,8 +54,9 @@ func checkNode(n *yaml.Node) error {
 			seen[key.Value] = true
 		}
 	}
-	for _, child := range n.Content {
-		if err := checkNode(child); err != nil {
+	for idx, child := range n.Content {
+		metadata := n.Kind == yaml.MappingNode && idx%2 == 1 && n.Content[idx-1].Value == "metadata"
+		if err := checkNode(child, metadata); err != nil {
 			return err
 		}
 	}

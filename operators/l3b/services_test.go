@@ -97,7 +97,15 @@ func Test_ReadServicesSnapshot_Inventory(t *testing.T) {
 	require.Nil(t, snapshot.VirtualServices()["a"].Descriptor.SessionTimeouts.Tcp)
 	require.Equal(t, new(uint64(0)), snapshot.VirtualServices()["a"].Reals[0].Weight)
 	require.Equal(t, "probe", snapshot.VirtualServices()["b"].Reals[0].Source.Checker)
+	nullable := strings.NewReplacer("metadata: shared", "metadata: null", "parent: p", "parent: p\n    metadata: null", "enabled:", "metadata: null, enabled:").Replace(desiredFixture)
+	parsed, err := read(nullable)
+	require.NoError(t, err)
+	require.Contains(t, parsed.Modules(), "m")
+	require.Empty(t, parsed.Modules()["m"].Metadata)
+	require.Empty(t, parsed.VirtualServices()["a"].Descriptor.Metadata)
+	require.Empty(t, parsed.VirtualServices()["a"].Descriptor.Reals.Members[0].Metadata)
 	for _, tc := range [][2]string{
+		{"metadata: shared", "metadata: 123"}, {"enabled:", "metadata: false, enabled:"},
 		{"modules:", "unknown:"}, {"[a, b]", "[a]"}, {"[a, b]", "[a, a]"}, {"[a, b]", "[a, c]"}, {"[a, b]", "[b, a]"},
 		{"parent: p", "parent: external"}, {"enabled: true, ", ""}, {"true", "yes"}, {"weight: 0, ", ""},
 		{"weight: 0, ", "weight: 101, "}, {"quorum_weight: 0", "quorum_weight: '0'"}, {"checker: probe", "checker: ''"},

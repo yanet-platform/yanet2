@@ -46,7 +46,7 @@ func (m *targetClient) GetModuleConfig(_ context.Context, req *pb.GetModuleConfi
 	if m.fault == "membership changed" && m.moduleReads > 1 {
 		members = members[1:]
 	}
-	body, err := pb.EncodeModuleConfigExport(&pb.ModuleConfig{Name: req.Name, Services: pb.NewServiceList(nil), Confirmed: &pb.BindingList{Members: members}})
+	body, err := pb.EncodeModuleConfigExport(&pb.ModuleConfig{Name: req.Name, Services: &pb.ServiceList{}, Confirmed: &pb.BindingList{Members: members}})
 	require.NoError(m.t, err)
 	p := splitModule(body, req.Cursor, m.target.Module.Incarnation, m.target.ModuleToken)
 	if p.Complete && m.fault == "short module" {
@@ -69,7 +69,7 @@ func (m *targetClient) GetVirtualService(_ context.Context, req *pb.GetVirtualSe
 		Retiring:        m.fault == "retiring "+req.Name,
 		Key:             &pb.VsKey{Vip: addr, Protocol: pb.Transport_TRANSPORT_TCP.Enum()},
 		Parent:          v.Parent,
-		Reals:           pb.NewRealList(nil),
+		Reals:           &pb.RealList{},
 		Scheduler:       v.Scheduler.Enum(),
 		SourceBaseIpv4:  []byte{203, 0, 113, 1},
 		MaxSessionSlots: new(uint32(128)),
@@ -86,7 +86,7 @@ func (m *targetClient) GetVirtualService(_ context.Context, req *pb.GetVirtualSe
 	}
 	var states []pb.AcceptedRealState
 	for _, ref := range v.Reals {
-		vs.Reals = pb.NewRealList(append(vs.Reals.Items(), &pb.Real{Key: ref.Key}))
+		vs.Reals.Members = append(vs.Reals.Members, &pb.Real{Key: ref.Key})
 		states = append(states, pb.AcceptedRealState{Real: ref, ConfiguredWeight: 1, AdminEnabled: new(true)})
 	}
 	if m.fault == "missing real state" {

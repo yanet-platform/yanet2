@@ -24,7 +24,7 @@ func Test_Gateway_L3BReaddedReal(t *testing.T) {
 	service, slots, states, err := pb.DecodeVirtualServiceExport(page.Chunk)
 	require.NoError(t, err)
 	require.Len(t, states, 2)
-	members := service.Reals.Items()
+	members := service.Reals.GetMembers()
 	old := states[1].Real
 	require.True(t, proto.Equal(members[0].Key, old.Key))
 	require.True(t, *states[1].AdminEnabled)
@@ -49,10 +49,10 @@ func Test_Gateway_L3BReaddedReal(t *testing.T) {
 		require.True(t, proto.Equal(page.Accepted, still.Accepted))
 		require.Equal(t, page.Chunk, still.Chunk)
 	}
-	service.Reals = pb.NewRealList(members[1:])
+	service.Reals = &pb.RealList{Members: members[1:]}
 	replace()
 	refuse(codes.NotFound)
-	service.Reals = pb.NewRealList(members)
+	service.Reals = &pb.RealList{Members: members}
 	members[0].InitialWeight = nil
 	replace()
 	refuse(codes.Aborted)

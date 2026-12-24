@@ -85,7 +85,7 @@ func (m *lostModuleDeletion) DeleteModuleConfig(ctx context.Context, request *pb
 
 func (m *lostModuleDeletion) UpdateModuleConfig(ctx context.Context, request *pb.UpdateModuleConfigRequest, options ...grpc.CallOption) (*pb.UpdateModuleConfigResponse, error) {
 	if m.deleted.Load() != nil && !m.confirmed.Load() {
-		for _, member := range request.GetConfig().GetServices().Items() {
+		for _, member := range request.GetConfig().GetServices().GetMembers() {
 			if member.GetService().GetName() != "parent" || len(request.Config.ExcludedVips) == 0 {
 				m.early.Store(true)
 			}
@@ -230,7 +230,7 @@ func checkModuleLifecycle(t *testing.T, detachFirst bool) {
 		case removed && !restored && withdrawals != 0 && last[neighbour].Serial == 2:
 			if !detachFirst {
 				checkAcceptedModule(t, client, &pb.ModuleConfig{
-					Name: "test", Metadata: new("shared"), Services: pb.NewServiceList(nil), Confirmed: &pb.BindingList{},
+					Name: "test", Metadata: "shared", Services: &pb.ServiceList{}, Confirmed: &pb.BindingList{},
 					ExcludedVips: [][]byte{{192, 0, 2, 20}, {192, 0, 2, 21}},
 				})
 				wire(false)
