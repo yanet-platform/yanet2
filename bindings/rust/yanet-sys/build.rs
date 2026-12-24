@@ -150,8 +150,8 @@ fn generate_bindings(flags: &CFlags, shim_dir: &Path, out: &Path) {
         .allowlist_var("RTE_PKTMBUF_HEADROOM")
         .allowlist_var("MEMORY_BLOCK_MAX_ALIGN")
         .allowlist_var("PACKET_TRANSPORT_HEADER_UNAVAILABLE")
-        // The mark of an IPv6 classifier's value that is a row of its table.
-        .allowlist_var("FILTER_NET6_ROW_MARK")
+        // IPv6 index tags, offset mask and join table page size.
+        .allowlist_var("FILTER_NET6_.*")
         .allowlist_var("YANET_SYS_DP_WORKER_IDX_NONE")
         // Reached only behind pointers the SDK never follows, their own bytes
         // never read.

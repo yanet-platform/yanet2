@@ -10,11 +10,10 @@ import (
 	"slices"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
-	"github.com/yanet-platform/yanet2/controlplane/native/lpm"
 )
 
-// Net6RowMark marks a high half value that names a row of the table
-// rather than a class (FILTER_NET6_ROW_MARK).
+// Net6RowMark marks a high half value that selects a dense table row or
+// the first directory entry of a paged row.
 const Net6RowMark = 0x40000000
 
 // errNet6Classes reports networks that cross into more classes than a
@@ -30,8 +29,8 @@ type Net6Network struct {
 
 // Net6Rule is what one rule matches on an IPv6 network attribute.
 type Net6Rule struct {
-	// Networks are the IPv6 networks the rule matches; a rule without
-	// any, or holding one without a mask, matches every address.
+	// Networks lists the IPv6 networks the rule matches. An empty list
+	// matches nothing. A zero mask matches every address.
 	Networks []Net6Network
 	// Absent marks a rule outside the projection the ruleset spells.
 	Absent bool
@@ -42,15 +41,16 @@ type Net6 struct {
 	stage Stage
 }
 
-// PendingNet6 holds a compiled IPv6 stage and its table until the
-// consumer determines which output classes it can merge.
+// PendingNet6 holds an IPv6 stage and the information needed to emit
+// its rows after the consumer has chosen equivalent outputs.
 type PendingNet6 struct {
 	Net6
 	attr               *layout.ClassifyAttrNet6
 	entity             *layout.CpEntity
 	name               string
-	hiStarts, loStarts []uint64
-	hiValues, loValues []uint32
+	hi, lo             intervals[uint64]
+	sweep              *net6Sweep
+	rows, regionValues []uint32
 }
 
 // Stage returns the stage a join consumes, a copy, so the compile keeps
@@ -104,13 +104,9 @@ func (m network6) IsAny() bool {
 // CompileNet6 compiles the IPv6 network attribute of a ruleset to its
 // lookups and its stage.
 //
-// The compile commits in the same call. It writes the table of the split
-// high stretches straight into the attribute, then a prefix tree of each
-// half follows, each in a child memory context of the entity's titled for
-// the attribute, its pages a virtual slice of the entity, which owns the
-// attribute. The compile zeroes the attribute first, whatever it held. A
-// failure frees what the compile wrote and leaves it zeroed, and a success
-// leaves it to the free.
+// The compile zeroes the attribute first. It writes the join table and
+// both interval indexes in child contexts of the entity. A failure frees
+// them and leaves the attribute zeroed.
 //
 // Each half of the address space is cut into classes as the IPv4 one is,
 // and a network covers a run of high intervals by a run of low ones. A
@@ -128,21 +124,10 @@ func CompileNet6(rules []Net6Rule, attr *layout.ClassifyAttrNet6, entity *layout
 	return &compiled, nil
 }
 
-// PrepareNet6 builds the split rows in their final location, deferring
-// the two prefix trees. The caller owns the attribute on success and
-// must free it even if the build stops before committing.
+// PrepareNet6 compiles the stage without allocating the lookup tables.
+// Commit writes them once the final output classes are known.
 func PrepareNet6(rules []Net6Rule, attr *layout.ClassifyAttrNet6, entity *layout.CpEntity, name string) (*PendingNet6, error) {
 	*attr = layout.ClassifyAttrNet6{}
-	compiled, err := compileNet6(rules, attr, entity, name)
-	if err != nil {
-		FreeNet6(attr)
-		return nil, err
-	}
-	return compiled, nil
-}
-
-// compileNet6 compiles the attribute into it.
-func compileNet6(rules []Net6Rule, attr *layout.ClassifyAttrNet6, entity *layout.CpEntity, name string) (*PendingNet6, error) {
 	nets, starts, err := normalizeNet6Rules(rules)
 	if err != nil {
 		return nil, err
@@ -173,17 +158,12 @@ func compileNet6(rules []Net6Rule, attr *layout.ClassifyAttrNet6, entity *layout
 
 	hi, hiSpans := cutHalves(unique, func(net network6) half { return net.Hi })
 	lo, loSpans := cutHalves(unique, func(net network6) half { return net.Lo })
+	if lo.ClassCount > Net6RowMark {
+		return nil, errNet6Classes
+	}
 	sweep := newNet6Sweep(unique, hiSpans, loSpans, &lo)
 	rows := make([]uint32, hi.ClassCount)
-	split := sweep.MarkSplit(rows, hi.Classes)
-	var table [][]uint32
-	if split > 0 {
-		table, err = initValueTable(&attr.Comb, entity, leafName(name, "comb"), split, sweep.Columns)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if err := sweep.SweepRows(rows, hi.Classes, table); err != nil {
+	if err := sweep.SweepRows(rows, hi.Classes, nil, nil); err != nil {
 		return nil, err
 	}
 	regions := sweep.NetRegions(len(unique))
@@ -221,68 +201,80 @@ func compileNet6(rules []Net6Rule, attr *layout.ClassifyAttrNet6, entity *layout
 		}
 	})
 
-	// The cells hold regions until the refinement numbers them.
-	for _, cells := range table {
-		for column, region := range cells {
-			cells[column] = regionValues[region]
-		}
-	}
-	commitSliceRows(newCellCursor(cellSlice(&attr.Comb.Values)), table)
-	// A high stretch maps to its class, or the row mark and its row of the
-	// table; a low stretch to its column.
-	var hiStarts, loStarts []uint64
-	var hiValues, loValues []uint32
-	for idx, start := range hi.Starts {
-		value := rows[hi.Classes[idx]]
-		if value&Net6RowMark == 0 {
-			value = regionValues[value]
-		}
-		if count := len(hiValues); count == 0 || hiValues[count-1] != value {
-			hiStarts = append(hiStarts, start)
-			hiValues = append(hiValues, value)
-		}
-	}
-	for idx, start := range lo.Starts {
-		if count := len(loValues); count == 0 || loValues[count-1] != lo.Classes[idx] {
-			loStarts = append(loStarts, start)
-			loValues = append(loValues, lo.Classes[idx])
-		}
-	}
 	return &PendingNet6{
 		stage: stage, attr: attr, entity: entity, name: name,
-		hiStarts: hiStarts, loStarts: loStarts, hiValues: hiValues, loValues: loValues,
+		hi: hi, lo: lo, sweep: sweep, rows: rows, regionValues: regionValues,
 	}, nil
 }
 
-// Commit writes both prefix trees, optionally using the merged class of
-// each original output. A failure frees the entire attribute.
+// Commit writes the two indexes and the rows they share. A failure frees
+// the entire attribute.
+//
+// A supplied map must cover every original class and keep the top two
+// bits clear. It applies before equivalent rows and columns are merged.
 func (m *PendingNet6) Commit(classes []uint32) error {
-	if classes != nil {
-		rows, columns := compactJoint(&m.attr.Comb, classes, true)
-		for idx, value := range m.hiValues {
-			if value&Net6RowMark != 0 {
-				m.hiValues[idx] = rows[value&^Net6RowMark]
-			} else {
-				m.hiValues[idx] = classes[value]
-			}
-		}
-		if columns == nil {
-			m.loStarts, m.loValues = m.loStarts[:1], []uint32{0}
-		} else {
-			for idx, value := range m.loValues {
-				m.loValues[idx] = columns[value]
-			}
-		}
-	}
-	if err := buildStretches(&m.attr.Hi, m.entity, leafName(m.name, "hi"), m.hiStarts, m.hiValues); err != nil {
-		FreeNet6(m.attr)
-		return err
-	}
-	if err := buildStretches(&m.attr.Lo, m.entity, leafName(m.name, "lo"), m.loStarts, m.loValues); err != nil {
+	if err := m.commit(classes); err != nil {
 		FreeNet6(m.attr)
 		return err
 	}
 	return nil
+}
+
+// writeRows replays the sweep with the final class of every region.
+func (m *PendingNet6) writeRows(write func([]uint32) error) error {
+	return m.sweep.SweepRows(m.rows, m.hi.Classes, m.regionValues, write)
+}
+
+func (m *PendingNet6) commit(classes []uint32) error {
+	attr := m.attr
+	var rows, columns []uint32
+	var err error
+	write := m.writeRows
+	if classes != nil {
+		for idx, value := range m.regionValues {
+			if int(value) >= len(classes) || classes[value] >= Net6RowMark {
+				return fmt.Errorf("invalid IPv6 mapping for class %d: %w", value, ErrInvalidRule)
+			}
+			m.regionValues[idx] = classes[value]
+		}
+		if m.sweep.RowCount != 0 {
+			write, rows, columns, err = mergeNet6Rows(attr, write)
+			if err != nil {
+				return err
+			}
+		}
+	} else if m.sweep.RowCount != 0 {
+		attr.Rows, attr.Columns = m.sweep.RowCount, m.sweep.Columns
+	}
+	if attr.Rows > 0 {
+		if err := buildNet6Table(attr, m.entity, leafName(m.name, "comb"), write); err != nil {
+			return err
+		}
+	}
+	// A constant merged row becomes a direct class. Paged rows store
+	// their directory offset so a lookup only adds the page number.
+	for idx, row := range m.rows {
+		if row&Net6RowMark == 0 {
+			m.rows[idx] = m.regionValues[row]
+			continue
+		}
+		if rows != nil {
+			row = rows[row&^Net6RowMark]
+		}
+		if row&Net6RowMark != 0 && attr.PageCount != 0 {
+			row = Net6RowMark | (row&^Net6RowMark)*net6PageStride(attr.Columns)
+		}
+		m.rows[idx] = row
+	}
+	attr.HiShift, err = buildNet6Index(&attr.Hi, m.entity, leafName(m.name, "hi"), m.hi, m.rows)
+	if err != nil {
+		return err
+	}
+	if attr.Rows == 0 {
+		m.lo.Starts, m.lo.Classes = m.lo.Starts[:1], []uint32{0}
+	}
+	attr.LoShift, err = buildNet6Index(&attr.Lo, m.entity, leafName(m.name, "lo"), m.lo, columns)
+	return err
 }
 
 // normalizeNet6Rules returns the networks of every rule in one slice,
@@ -322,10 +314,7 @@ func newHalf(address, mask uint64) (half, bool) {
 	return half{From: address & mask, Bits: uint8(length)}, mask == ^uint64(0)<<(64-length)
 }
 
-// net6RuleIsAny reports whether a rule matches every address, judged
-// by a network without a mask anywhere in the list. An
-// empty list matches nothing - the whole address domain must be
-// spelled explicitly.
+// net6RuleIsAny reports whether the rule includes an unmasked network.
 func net6RuleIsAny(nets []network6) bool {
 	return slices.ContainsFunc(nets, network6.IsAny)
 }
@@ -362,6 +351,7 @@ func cutHalves(nets []network6, halfOf func(network6) half) (intervals[uint64], 
 			spans[idx] = cut.Spans[distinctOf[idx]]
 		}
 	}
+	cut.Spans = nil
 	return cut, spans
 }
 
@@ -419,19 +409,17 @@ type net6Sweep struct {
 	Moved       uint32
 	Classes     classList[net6Class]
 	RegionCount uint32
+	RowCount    uint32
 }
 
 func newNet6Sweep(nets []network6, hiSpans, loSpans []intervalSpan, lo *intervals[uint64]) *net6Sweep {
 	m := &net6Sweep{
-		Nets:        make([]treeNet, 0, len(nets)),
-		LoClasses:   lo.Classes,
-		LoCount:     uint32(len(lo.Starts)),
-		Columns:     lo.ClassCount,
-		VectorLevel: none,
-		Vector:      make([]uint32, lo.ClassCount),
-		RegionCount: 1,
+		Nets:      make([]treeNet, 0, len(nets)),
+		LoClasses: lo.Classes,
+		LoCount:   uint32(len(lo.Starts)),
+		Columns:   lo.ClassCount,
+		Vector:    make([]uint32, lo.ClassCount),
 	}
-	m.Classes.Add(net6Class{Parent: none, Net: none})
 	for idx, net := range nets {
 		if !net.IsAny() {
 			m.Nets = append(m.Nets, treeNet{Hi: hiSpans[idx], Lo: loSpans[idx], Net: uint32(idx)})
@@ -594,20 +582,21 @@ func (m *net6Sweep) region(class uint32) uint32 {
 	return *region
 }
 
-// writeRow writes the regions of a split row into its cells. A row with
-// few low intervals under the levels from the vector one writes the
-// uniform region over every cell, then the regions under those levels,
-// and the order numbers the regions.
-func (m *net6Sweep) writeRow(cells []uint32) {
+// writeRow numbers the regions of a split row in traversal order. On the
+// first pass the caller needs only their numbers and supplies no cells.
+func (m *net6Sweep) writeRow(cells, values []uint32) {
 	if uint64(m.Moved)*8 >= uint64(m.Columns) {
-		for column := range cells {
-			cells[column] = m.region(m.Vector[column])
+		for column, class := range m.Vector {
+			region := m.region(class)
+			if cells != nil {
+				cells[column] = values[region]
+			}
 		}
 		return
 	}
 	uniform := m.region(m.Uniform)
 	for column := range cells {
-		cells[column] = uniform
+		cells[column] = values[uniform]
 	}
 	for depth := uint32(len(m.Levels)); depth > m.VectorLevel; {
 		depth--
@@ -619,41 +608,33 @@ func (m *net6Sweep) writeRow(cells []uint32) {
 			span := m.Nets[net].Lo
 			for idx := span.First; idx < span.End; idx++ {
 				column := m.LoClasses[idx]
-				cells[column] = m.region(m.Vector[column])
+				region := m.region(m.Vector[column])
+				if cells != nil {
+					cells[column] = values[region]
+				}
 			}
 		}
 	}
 }
 
-// MarkSplit marks the row of every high class under a high interval
-// with a partial low half as pending a table row, and returns how many
-// it marked; the intervals nest, so every high interval is marked once.
-func (m *net6Sweep) MarkSplit(rows, hiClasses []uint32) uint32 {
-	count := uint32(0)
-	end := uint32(0)
-	for idx := range m.Nets {
-		span := m.Nets[idx].Hi
-		if !m.partial(&m.Nets[idx]) || span.First < end {
-			continue
-		}
-		for interval := span.First; interval < span.End; interval++ {
-			row := &rows[hiClasses[interval]]
-			if *row != none {
-				count++
-			}
-			*row = none
-		}
-		end = span.End
+// SweepRows numbers regions and split rows in interval order on every pass.
+//
+// A high class repeats only in gaps around nested networks. The same
+// networks cover it each time, so its first visit fixes the entire row.
+func (m *net6Sweep) SweepRows(rows, hiClasses, values []uint32, write func([]uint32) error) error {
+	clear(rows)
+	m.Levels = m.Levels[:0]
+	m.Uniform = 0
+	m.VectorLevel = none
+	m.Classes.Count = 0
+	m.Classes.Add(net6Class{Parent: none, Net: none})
+	m.RegionCount = 1
+	m.RowCount = 0
+	var cells []uint32
+	if write != nil {
+		cells = make([]uint32, m.Columns)
 	}
-	return count
-}
-
-// SweepRows sweeps the high intervals over the nested networks and
-// writes the row of every high class: a pending one once into the next
-// table row, any other into its region.
-func (m *net6Sweep) SweepRows(rows, hiClasses []uint32, table [][]uint32) error {
 	next := uint32(0)
-	tableRow := uint32(0)
 	for interval, class := range hiClasses {
 		for len(m.Levels) != 0 && m.Nets[m.Levels[len(m.Levels)-1].First].Hi.End <= uint32(interval) {
 			m.Pop()
@@ -664,14 +645,23 @@ func (m *net6Sweep) SweepRows(rows, hiClasses []uint32, table [][]uint32) error 
 			}
 			next = m.Levels[len(m.Levels)-1].End
 		}
-		row := &rows[class]
-		switch {
-		case *row == none:
-			*row = Net6RowMark | tableRow
-			m.writeRow(table[tableRow])
-			tableRow++
-		case *row&Net6RowMark == 0:
-			*row = m.region(m.Uniform)
+		if m.VectorLevel == none {
+			rows[class] = m.region(m.Uniform)
+			continue
+		}
+		if rows[class]&Net6RowMark != 0 {
+			continue
+		}
+		if m.RowCount == Net6RowMark {
+			return errNet6Classes
+		}
+		rows[class] = Net6RowMark | m.RowCount
+		m.RowCount++
+		m.writeRow(cells, values)
+		if write != nil {
+			if err := write(cells); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -713,8 +703,8 @@ func (m *net6Sweep) NetRegions(count int) lists {
 // FreeNet6 releases what a compile wrote into an IPv6 network attribute
 // and zeroes it. It is safe on a zeroed attribute.
 func FreeNet6(attr *layout.ClassifyAttrNet6) {
-	lpm.Free(&attr.Hi)
-	lpm.Free(&attr.Lo)
-	freeValueTable(&attr.Comb)
+	freeTable(&attr.Hi.MemoryContext, cellSlice(&attr.Hi.Words))
+	freeTable(&attr.Lo.MemoryContext, cellSlice(&attr.Lo.Words))
+	freeTable(&attr.Comb.MemoryContext, cellSlice(&attr.Comb.Words))
 	*attr = layout.ClassifyAttrNet6{}
 }

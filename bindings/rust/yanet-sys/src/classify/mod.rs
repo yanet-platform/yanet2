@@ -11,7 +11,7 @@
 //!
 //! A module's prepare step makes the tree ready once a generation
 //! ([`Rules::prepare`], [`Decode::prepare`]): it resolves the pages of every
-//! prefix table and the cells of every value table and rule table, and follows
+//! network index and the cells of every value table and rule table, and follows
 //! every edge of the tree once, into a prepared tree of the same shape
 //! ([`RulesRef`], [`DecodeRef`]). The handler looks a packet's fields up
 //! through it, for one packet or a burst of them, with Rust ports of the C
@@ -34,13 +34,17 @@ use yanet_shm::{
     shm::{MAX_ALIGN, ShmLayout},
 };
 
-pub use self::tree::{BURST, Decode, DecodeRef, Join, JoinRef, Node, NodeRef, Rules, RulesRef};
+pub use self::{
+    net6::Net6Ref,
+    tree::{BURST, Decode, DecodeRef, Join, JoinRef, Node, NodeRef, Rules, RulesRef},
+};
 use crate::{
     bindings,
     common::lpm::{Lpm, LpmRef},
     dp::{PrepareCx, Refusal, VSlice},
 };
 
+mod net6;
 mod tree;
 
 /// The first rule a packet matches, by its index in the ruleset, or none.
@@ -233,40 +237,17 @@ pub struct Net4Ref<'p> {
     lpm: LpmRef<'p, 4>,
 }
 
-/// The classifier of an IPv6 address: a longest-prefix match of each half,
-/// and a table of the regions the low half splits.
+/// The classifier of an IPv6 address. Each half selects an interval. A
+/// marked high interval selects a row, with the low interval as its column.
 ///
-/// The high half's value is the class of the address or, marked, a row of the
-/// table, read at the low half's class.
+/// Keep this type in this module. The shared-memory generator matches its
+/// full DWARF path to the native Go layout.
 #[repr(C)]
 pub struct Net6Attr {
-    hi: Lpm<8>,
-    lo: Lpm<8>,
-    comb: Table,
-}
-
-/// The classifier of an IPv6 address as the handler's calls read it, which
-/// [`Node::prepare`] makes: the tables of both halves and the cells of the
-/// table of regions resolved.
-pub struct Net6Ref<'p> {
-    hi: LpmRef<'p, 8>,
-    lo: LpmRef<'p, 8>,
-    comb: TableRef<'p>,
-}
-
-impl Net6Ref<'_> {
-    /// The class of an address: the value of its high half, or for a marked
-    /// one the table's value at that row and at the class of the low half.
-    #[inline(always)]
-    fn class(&self, addr: &[u8; 16]) -> u32 {
-        let (hi, lo) = halves(addr);
-        let value = lpm_value(&self.hi, hi);
-        if value & ROW_MARK == 0 {
-            return value;
-        }
-        let column = lpm_value(&self.lo, lo);
-        self.comb.get(value & !ROW_MARK, column)
-    }
+    hi: net6::Array,
+    lo: net6::Array,
+    comb: net6::Array,
+    shape: net6::Shape,
 }
 
 /// The classifier of a port.
@@ -375,9 +356,6 @@ pub struct RuleMap {
 
 const _: () = {
     assert!(offset_of!(Net4Attr, lpm) == offset_of!(bindings::classify_attr_net4, lpm));
-    assert!(offset_of!(Net6Attr, hi) == offset_of!(bindings::classify_attr_net6, hi));
-    assert!(offset_of!(Net6Attr, lo) == offset_of!(bindings::classify_attr_net6, lo));
-    assert!(offset_of!(Net6Attr, comb) == offset_of!(bindings::classify_attr_net6, comb));
     assert!(offset_of!(PortAttr, line) == offset_of!(bindings::classify_attr_port, line));
     assert!(offset_of!(LineAttr, line) == offset_of!(bindings::classify_attr_line, line));
     type C = bindings::rule_table;
@@ -387,14 +365,11 @@ const _: () = {
     assert!(offset_of!(RuleTable, class_count) == offset_of!(C, class_count));
     assert!(offset_of!(RuleTable, cells) == offset_of!(C, cells));
     // The fields leave no padding.
-    assert!(size_of::<Net6Attr>() == 2 * size_of::<Lpm<8>>() + size_of::<Table>());
     assert!(size_of::<RuleTable>() == size_of::<ContextSlot>() + 4 * size_of::<u32>() + size_of::<Cells>());
 };
 
 // The mirrored fields keep the C types, not only their places.
 const _: fn(&bindings::classify_attr_net4) -> &bindings::lpm = |attr| &attr.lpm;
-const _: fn(&bindings::classify_attr_net6) -> (&bindings::lpm, &bindings::lpm, &bindings::value_table) =
-    |attr| (&attr.hi, &attr.lo, &attr.comb);
 const _: fn(&bindings::classify_attr_port) -> &bindings::vline = |attr| &attr.line;
 const _: fn(&bindings::classify_attr_line) -> &bindings::vline = |attr| &attr.line;
 const _: fn(&bindings::rule_table) -> (*mut bindings::memory_context, u32, u32, u32, &bindings::shm_vmap_desc) =
@@ -424,9 +399,10 @@ macro_rules! classifiers {
         // alignment, the alignment within the shared-memory bound, whose
         // fields lie at the C offsets and leave no padding (asserted with the
         // types). Every field is an integer, an offset slot, an LPM, a slice
-        // descriptor or a mirror of those, so every pattern is valid. Once
-        // the configuration is published C rewrites only the memory contexts
-        // the LPMs embed, which are opaque. Dropping is a no-op.
+        // descriptor or a mirror of those, so every pattern is valid.
+        // The dataplane mounts the slices before preparation and keeps their
+        // addresses fixed while any context holds the owner. Mutable memory
+        // contexts are opaque. Dropping is a no-op.
         unsafe impl ShmLayout for $name {}
     )*};
 }
@@ -441,23 +417,11 @@ classifiers! {
     RuleMap: vline;
 }
 
-/// The mark of a value of the high half of an IPv6 classifier that is a row
-/// of its table.
-const ROW_MARK: u32 = bindings::FILTER_NET6_ROW_MARK;
-
 /// The value an LPM of a classifier holds for a key, as C reads it: the
 /// invalid value where no range covers the key, which a compile never leaves.
 #[inline(always)]
 fn lpm_value<const K: usize>(lpm: &LpmRef<'_, K>, key: &[u8; K]) -> u32 {
     lpm.lookup(key).unwrap_or(bindings::LPM_VALUE_INVALID)
-}
-
-/// The high and the low half of an IPv6 address.
-#[inline(always)]
-fn halves(addr: &[u8; 16]) -> (&[u8; 8], &[u8; 8]) {
-    let (hi, lo) = addr.split_at(8);
-    // Each half is eight bytes long.
-    (hi.try_into().unwrap(), lo.try_into().unwrap())
 }
 
 /// Keeps in each rule the first match of it and the rule of another decoding
@@ -482,12 +446,8 @@ mod tests {
 
     use yanet_sdk_testing::{BlockArena, View};
 
-    use super::{Line, Net6Ref, ROW_MARK, Rule, RuleTableRef, TableRef};
-    use crate::{
-        bindings,
-        common::lpm::tests::{leaves, table as lpm},
-        dp::Refusal,
-    };
+    use super::{Line, Rule, RuleTableRef, TableRef};
+    use crate::{bindings, dp::Refusal};
 
     /// Writes a value at an address of a block of the arena.
     pub fn put<T>(arena: &'static BlockArena, addr: usize, value: T) {
@@ -516,39 +476,6 @@ mod tests {
         }
         put(arena, line + offset_of!(bindings::vline, size), values.len() as u32);
         point(arena, line + offset_of!(bindings::vline, values), values_at);
-    }
-
-    /// verifies that an IPv6 classifier takes the class of an address from
-    /// its high half, and for a marked high half from its table, at the row
-    /// the mark names and the column of the low half's class.
-    #[test]
-    fn test_net6_ref_class_takes_a_marked_row_from_the_table() {
-        // High halves from 0x20 are of the second row, the others of class 7.
-        let hi = [leaves(|byte| if byte == 0x20 { ROW_MARK | 1 } else { 7 })];
-        // Low halves from 0 are of column 0, from 1 of column 2, the others
-        // of column 1.
-        let lo = [leaves(|byte| match byte {
-            0 => 0,
-            1 => 2,
-            _ => 1,
-        })];
-
-        let attr = Net6Ref {
-            hi: lpm(&hi),
-            lo: lpm(&lo),
-            comb: TableRef {
-                cells: &[30, 31, 32, 40, 41, 42],
-                v_dim: 2,
-                h_dim: 3,
-            },
-        };
-        let addr = |hi: u8, lo: u8| {
-            let mut addr = [0; 16];
-            (addr[0], addr[8]) = (hi, lo);
-            addr
-        };
-        let classes = [addr(0x21, 1), addr(0x20, 0), addr(0x20, 5), addr(0x20, 1)].map(|addr| attr.class(&addr));
-        assert_eq!([7, 40, 41, 42], classes);
     }
 
     /// verifies that no rule has no index and any other rule its own.
@@ -637,16 +564,5 @@ mod tests {
         }
         assert_eq!(None, RuleTableRef::new(&[0; 7], 3, 2, 2).err());
         assert_eq!(None, RuleTableRef::new(&[], 0, 0, 0).err());
-    }
-
-    /// verifies that an unmarked class of an IPv6 classifier does not read
-    /// its table, which a classifier that splits no high half leaves zeroed.
-    #[test]
-    fn test_net6_unmarked_class_does_not_read_a_zeroed_table() {
-        let (hi, lo) = ([leaves(|_| 7)], [leaves(|_| 0)]);
-        // A zeroed table resolves to no cells and rows of no length.
-        let comb = TableRef { cells: &[], v_dim: 0, h_dim: 0 };
-        let attr = Net6Ref { hi: lpm(&hi), lo: lpm(&lo), comb };
-        assert_eq!(7, attr.class(&[0; 16]));
     }
 }
