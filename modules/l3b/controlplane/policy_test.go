@@ -30,11 +30,24 @@ func Test_Config_Policy(t *testing.T) {
 		config := l3b.DefaultConfig()
 		return config, xcfg.Decode([]byte("instance_id: 0\npolicy: "+policy), config)
 	}
-	for _, policy := range []string{"{}", "{session_timeouts: null}", "{session_timeouts: {tcp: null}}"} {
+	for _, policy := range []string{
+		"{}", "{session_timeouts: null}", "{session_timeouts: {tcp: null}}",
+		"{session_default_slots: 1, max_session_slots: 16}",
+		"{session_default_slots: 17, max_session_slots: 32}",
+		"{session_default_slots: 1073741824, max_session_slots: 1073741824}",
+	} {
 		_, err := decode(policy)
 		require.NoError(t, err)
 	}
-	for _, policy := range []string{"{unknown: 4}", "{unknown: null}", "{session_timeouts: {tcp_syn_ack: 0}}", "{session_timeouts: {tcp: 3.5}}", "{session_timeouts: {tcp: -1}}", "{session_timeouts: {tcp: 4294967296}}", "{list_default_records: 2, list_max_records: 1}", "{list_max_scan_steps: 0}", "{module_max_bindings: 0}", "{config_max_export_bytes: 0}", "{read_max_response_bytes: 1}", "{create_permit_lifetime_ms: 0}"} {
+	for _, policy := range []string{
+		"{admission_wait_ms: 0}", "{wlc_recompute_interval_ms: 21}", "{session_default_slots: 0}",
+		"{max_session_slots: 0}", "{session_default_slots: 1, max_session_slots: 8}",
+		"{session_default_slots: 17, max_session_slots: 16}",
+		"{session_default_slots: 17, max_session_slots: 31}",
+		"{session_default_slots: 17, max_session_slots: 33}",
+		"{session_default_slots: 1073741825}", "{max_session_slots: 2147483648}",
+		"{unknown: 4}", "{unknown: null}", "{session_timeouts: {tcp_syn_ack: 0}}", "{session_timeouts: {tcp: 3.5}}", "{session_timeouts: {tcp: -1}}", "{session_timeouts: {tcp: 4294967296}}", "{list_default_records: 2, list_max_records: 1}", "{list_max_scan_steps: 0}", "{module_max_bindings: 0}", "{config_max_export_bytes: 0}", "{read_max_response_bytes: 1}", "{create_permit_lifetime_ms: 0}",
+	} {
 		_, err := decode(policy)
 		require.Error(t, err, policy)
 	}
