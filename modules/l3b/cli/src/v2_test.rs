@@ -72,8 +72,7 @@ max_session_slots: 65536
 
 #[test]
 fn test_service_document_maps_the_writable_block() {
-    let (parsed, warnings) = document::parse::<VirtualServiceDocument>(SERVICE, false).unwrap();
-    assert!(warnings.is_empty(), "{warnings:?}");
+    let parsed = document::parse::<VirtualServiceDocument>(SERVICE).unwrap();
 
     let message = parsed.into_message("vs-a").unwrap();
 
@@ -109,8 +108,8 @@ reals: {}
 session_timeouts: {}
 ";
     let omitted = minimal.replace("reals: {}\n", "");
-    assert!(document::parse::<VirtualServiceDocument>(&omitted, false).is_err());
-    let (parsed, _) = document::parse::<VirtualServiceDocument>(minimal, false).unwrap();
+    assert!(document::parse::<VirtualServiceDocument>(&omitted).is_err());
+    let parsed = document::parse::<VirtualServiceDocument>(minimal).unwrap();
     let message = parsed.into_message("vs-b").unwrap();
 
     assert_eq!(message.key.unwrap().vip.len(), 16);
@@ -124,15 +123,163 @@ session_timeouts: {}
 #[test]
 fn test_service_document_rejects_unknown_field_in_strict_mode() {
     let extended = format!("{SERVICE}future: VALUE");
-    let error = document::parse::<VirtualServiceDocument>(&extended, true).unwrap_err();
+    let error = document::parse::<VirtualServiceDocument>(&extended).unwrap_err();
     assert!(error.contains("future"), "{error}");
+}
+
+#[test]
+fn test_service_document_rejects_invalid_yaml_and_addresses() {
+    for input in [
+        format!("{SERVICE}scheduler: wlc"),
+        SERVICE.replace("port: 80", "port: 80\n  port: 81"),
+        SERVICE.replace("vip: 192.0.2.10", "vip: invalid"),
+        SERVICE.replace("destination: 10.0.0.1", "destination: 10.0.0.999"),
+        SERVICE.replace("  vip: 192.0.2.10\n", ""),
+        SERVICE.replace("port: 80", "port: 0x50"),
+        SERVICE.replace("port: 80", "port: 4294967296"),
+        SERVICE.replace("metadata: first", "metadata: !custom first"),
+        SERVICE.replace("metadata: first", "metadata: *value"),
+        format!("{SERVICE}---\nkey: {{}}"),
+    ] {
+        assert!(document::parse::<VirtualServiceDocument>(&input).is_err(), "{input}");
+    }
+}
+
+#[test]
+fn test_unknown_member_field_reports_path_without_value() {
+    let input = SERVICE.replace("metadata: first", "future: secret");
+    let error = document::parse::<VirtualServiceDocument>(&input).unwrap_err();
+    assert!(error.contains("reals.members[0].future"), "{error}");
+    assert!(!error.contains("secret"));
+    let second = SERVICE.replace(
+        "metadata: first",
+        "metadata: first\n    - destination: 10.0.0.2\n      future: 0x10",
+    );
+    let error = document::parse::<VirtualServiceDocument>(&second).unwrap_err();
+    assert!(error.contains("reals.members[1].future"), "{error}");
+}
+
+#[test]
+fn test_unknown_field_paths_are_bounded_and_escaped() {
+    for key in [r#""line\nkey\u001b""#.to_string(), "x".repeat(512)] {
+        let input = format!("{SERVICE}{key}: secret-value");
+        let error = document::parse::<VirtualServiceDocument>(&input).unwrap_err();
+        let path = error.strip_prefix("unknown field ").unwrap();
+        assert!(path.is_ascii() && !path.chars().any(char::is_control));
+        assert!(!error.contains("secret-value"));
+        if key.len() > 256 {
+            assert_eq!(path.len(), 259);
+            assert!(path.ends_with("..."));
+        } else {
+            assert!(path.contains("line"));
+        }
+    }
+}
+
+#[test]
+fn test_unknown_fields_preserve_yaml_syntax_checks() {
+    let parse = |extra: &str| document::parse::<VirtualServiceDocument>(&format!("{SERVICE}{extra}")).unwrap_err();
+    let alias = SERVICE
+        .replace("metadata: first", "metadata: &label first")
+        .replace("metadata: fixture", "metadata: *label");
+    assert!(
+        document::parse::<VirtualServiceDocument>(&alias)
+            .unwrap_err()
+            .contains("aliases")
+    );
+    for keys in [
+        r#"key: a, "k\u0065y": b"#,
+        "1: a, 0x1: b",
+        "true: a, True: b",
+        "null: a, ~: b",
+        "1.5: a, 1.50: b",
+    ] {
+        assert!(parse(&format!("future: {{{keys}}}")).contains("duplicate"), "{keys}");
+    }
+    assert!(parse("future: {1: a, '1': b}").contains("unknown field future"));
+    assert!(parse("<<: {}").contains("merge"));
+    for key in ["'<<'", "\"<<\"", "!!str <<", "! <<"] {
+        assert!(parse(&format!("{key}: secret-value")).contains("unknown field"));
+        assert!(parse(&format!("future: {{nested: [{{{key}: secret-value}}]}}")).contains("unknown field future"));
+    }
+    let prefix = format!("future: {}", "[".repeat(2048));
+    let suffix = "]".repeat(2048);
+    assert!(parse(&format!("{prefix}-1{suffix}")).contains("unknown field future"));
+    assert!(parse(&format!("{prefix}{{key: 1, key: 2}}{suffix}")).contains("duplicate"));
+}
+
+#[test]
+fn test_port_requires_unsigned_decimal() {
+    for (scalar, expected) in [("null", None), ("0", Some(0)), ("!!int 80", Some(80))] {
+        let input = SERVICE.replace("port: 80\n", &format!("port: {scalar}\n"));
+        assert_eq!(
+            document::parse::<VirtualServiceDocument>(&input).unwrap().key.port,
+            expected
+        );
+    }
+    for scalar in [
+        "-1",
+        "-0",
+        "+1",
+        "0o10",
+        "0b10",
+        "'1'",
+        "\"1\"",
+        "1.0",
+        "1e0",
+        "true",
+        "[]",
+        "{}",
+        "!!str 1",
+        "!!float 1",
+        "!!int '1'",
+        "!!int \"1\"",
+        "! 0x10",
+        "18446744073709551616",
+        "01",
+    ] {
+        for field in ["port: 80\n", "port: 8080\n"] {
+            let input = SERVICE.replace(field, &format!("port: {scalar}\n"));
+            assert!(
+                document::parse::<VirtualServiceDocument>(&input).is_err(),
+                "{field}: {scalar}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_timeout_integer_fields() {
+    for value in [0, u32::MAX] {
+        let input = SERVICE.replace("tcp: 60000", &format!("{{tcp: {value}, tcp_established: {value}, tcp_syn: {value}, tcp_time_wait: {value}, udp: {value}, other: {value}}}"));
+        let parsed = document::parse::<VirtualServiceDocument>(&input).unwrap();
+        let timeouts = parsed.into_message("vs").unwrap().session_timeouts.unwrap();
+        assert_eq!(
+            [
+                timeouts.tcp,
+                timeouts.tcp_established,
+                timeouts.tcp_syn,
+                timeouts.tcp_time_wait,
+                timeouts.udp,
+                timeouts.other
+            ],
+            [Some(value); 6]
+        );
+    }
+    for field in ["tcp", "tcp_established", "tcp_syn", "tcp_time_wait", "udp", "other"] {
+        for scalar in ["!!str 1", "0x10", "4294967296", "-1"] {
+            let input = SERVICE.replace("tcp: 60000", &format!("{field}: {scalar}"));
+            let parsed = document::parse::<VirtualServiceDocument>(&input);
+            assert!(parsed.is_err(), "{field}: {scalar}");
+        }
+    }
 }
 
 #[test]
 fn test_collection_requires_explicit_clear() {
     let null = "key: {vip: 192.0.2.1}\nparent: {name: parent, incarnation: Cg==}\nreals: {members: null}\n";
-    assert!(document::parse::<VirtualServiceDocument>(null, true).is_err());
-    assert!(document::parse::<ModuleConfigDocument>("services: {members: null}", true).is_err());
+    assert!(document::parse::<VirtualServiceDocument>(null).is_err());
+    assert!(document::parse::<ModuleConfigDocument>("services: {members: null}").is_err());
     for invalid in [
         "null",
         "[]",
@@ -149,23 +296,31 @@ fn test_collection_requires_explicit_clear() {
     ] {
         let service =
             format!("key: {{vip: 192.0.2.1}}\nparent: {{name: parent, incarnation: Cg==}}\nreals: {invalid}\n");
-        core::assert_matches!(document::parse::<VirtualServiceDocument>(&service, false), Err(_));
+        core::assert_matches!(document::parse::<VirtualServiceDocument>(&service), Err(_));
         core::assert_matches!(
-            document::parse::<ModuleConfigDocument>(&format!("services: {invalid}"), false),
+            document::parse::<ModuleConfigDocument>(&format!("services: {invalid}")),
             Err(_)
         );
     }
-    for clear in ["{}", "{members: []}"] {
+    for clear in ["{}", "{members: []}", "!!map {members: !!seq []}"] {
         let text = format!("services: {clear}");
-        let (config, _) = document::parse::<ModuleConfigDocument>(&text, true).unwrap();
-        assert!(config.into_message("edge").unwrap().services.unwrap().members.is_empty());
+        let config = document::parse::<ModuleConfigDocument>(&text).unwrap();
+        assert!(
+            config
+                .into_message("edge")
+                .unwrap()
+                .services
+                .unwrap()
+                .members
+                .is_empty()
+        );
     }
 }
 
 #[test]
 fn test_module_document_maps_bindings() {
     for old in ["bindings: []", "services: {}\nbindings: []"] {
-        assert!(document::parse::<ModuleConfigDocument>(old, true).is_err());
+        assert!(document::parse::<ModuleConfigDocument>(old).is_err());
     }
     let document = "\
 services:
@@ -177,8 +332,8 @@ services:
 metadata: fixture
 ";
     let missing = document.replace("membership_revision: AQ==", "membership_revision: null");
-    assert!(document::parse::<ModuleConfigDocument>(&missing, true).is_err());
-    let (parsed, _) = document::parse::<ModuleConfigDocument>(document, false).unwrap();
+    assert!(document::parse::<ModuleConfigDocument>(&missing).is_err());
+    let parsed = document::parse::<ModuleConfigDocument>(document).unwrap();
     let message = parsed.into_message("module-a").unwrap();
 
     assert_eq!(message.name, "module-a");
@@ -195,7 +350,9 @@ targets:
   - real: {destination: 10.0.0.1, port: 8080, incarnation: Cg==}
     enabled: false
 ";
-    let (parsed, _) = document::parse::<StateTargetsDocument>(state, false).unwrap();
+    let invalid = state.replace("port: 8080", "port: !!str 1");
+    assert!(document::parse::<StateTargetsDocument>(&invalid).is_err());
+    let parsed = document::parse::<StateTargetsDocument>(state).unwrap();
     let target = &parsed.targets[0];
     assert!(!target.enabled);
     assert_eq!(target.real.destination.to_string(), "10.0.0.1");
@@ -210,7 +367,13 @@ targets:
   - real: {destination: 10.0.0.1, incarnation: Cw==}
     weight: 0
 ";
-    let (parsed, _) = document::parse::<WeightTargetsDocument>(weight, false).unwrap();
+    for invalid in [
+        weight.replace("weight: 0", "weight: !!str 1"),
+        weight.replace("incarnation:", "port: !!str 1, incarnation:"),
+    ] {
+        assert!(document::parse::<WeightTargetsDocument>(&invalid).is_err());
+    }
+    let parsed = document::parse::<WeightTargetsDocument>(weight).unwrap();
     assert_eq!(parsed.targets[0].weight, 0);
     assert_eq!(parsed.targets[0].real.port, None);
 }
@@ -250,8 +413,8 @@ fn test_virtual_service_enum_numbers_match_names() {
         .replace("protocol: udp", "protocol: 2")
         .replace("scheduler: wlc", "scheduler: 3")
         .replace("encapsulation: gre", "encapsulation: 2");
-    let (named, _) = document::parse::<VirtualServiceDocument>(FULL_SERVICE, true).unwrap();
-    let (numbered, _) = document::parse::<VirtualServiceDocument>(&numeric, true).unwrap();
+    let named = document::parse::<VirtualServiceDocument>(FULL_SERVICE).unwrap();
+    let numbered = document::parse::<VirtualServiceDocument>(&numeric).unwrap();
     assert_eq!(named.into_message("vs").unwrap(), numbered.into_message("vs").unwrap());
 }
 
@@ -260,8 +423,22 @@ fn test_virtual_service_rejects_invalid_enum_numbers() {
     for name in [": udp", ": wlc", ": gre"] {
         for value in ["0", "99", "\"1\"", "1.0", "true"] {
             let input = FULL_SERVICE.replace(name, &format!(": {value}"));
-            core::assert_matches!(document::parse::<VirtualServiceDocument>(&input, true), Err(_));
+            core::assert_matches!(document::parse::<VirtualServiceDocument>(&input), Err(_));
         }
+    }
+}
+
+#[test]
+fn test_string_tags_are_not_service_numbers() {
+    for number in [
+        "initial_weight: 100",
+        "wlc_power: 7",
+        "prefix_length: 64",
+        "max_session_slots: 65536",
+    ] {
+        let (key, _) = number.split_once(':').unwrap();
+        let input = FULL_SERVICE.replace(number, &format!("{key}: !!str 1"));
+        assert!(document::parse::<VirtualServiceDocument>(&input).is_err(), "{key}");
     }
 }
 
@@ -331,7 +508,7 @@ fn page(
 
 /// One page of a fixture export, cut in half.
 fn vs_export() -> VsExport {
-    let (parsed, _) = document::parse::<VirtualServiceDocument>(FULL_SERVICE, false).unwrap();
+    let parsed = document::parse::<VirtualServiceDocument>(FULL_SERVICE).unwrap();
     VsExport {
         vs: Some(parsed.into_message("vs-a").unwrap()),
         actual_slots: 65536,
@@ -624,7 +801,7 @@ fn test_comment_text_keeps_one_line() {
 
 #[test]
 fn test_virtual_service_descriptor_round_trips_through_update_input() {
-    let (parsed, _) = document::parse::<VirtualServiceDocument>(FULL_SERVICE, false).unwrap();
+    let parsed = document::parse::<VirtualServiceDocument>(FULL_SERVICE).unwrap();
     let message = parsed.into_message("vs-a").unwrap();
 
     let mut malformed = message.clone();
@@ -639,8 +816,7 @@ fn test_virtual_service_descriptor_round_trips_through_update_input() {
         assert!(yaml.contains("incarnation: Cgs="), "{yaml}");
         assert_eq!(rebuilt.into_message("vs-a").unwrap(), message);
 
-        let (strict, warnings) = document::parse::<VirtualServiceDocument>(&yaml, true).unwrap();
-        assert!(warnings.is_empty(), "{warnings:?}");
+        let strict = document::parse::<VirtualServiceDocument>(&yaml).unwrap();
         assert_eq!(strict.into_message("vs-a").unwrap(), message);
     }
 }
@@ -656,7 +832,7 @@ services:
       membership_revision: AQ==
 metadata: fixture
 ";
-    let (parsed, _) = document::parse::<ModuleConfigDocument>(DOCUMENT, false).unwrap();
+    let parsed = document::parse::<ModuleConfigDocument>(DOCUMENT).unwrap();
     let message = parsed.into_message("cfg").unwrap();
 
     let mut malformed = message.clone();
@@ -670,15 +846,14 @@ metadata: fixture
         let yaml = serde_yaml::to_string(&rebuilt).unwrap();
         assert_eq!(rebuilt.into_message("cfg").unwrap(), message);
 
-        let (strict, warnings) = document::parse::<ModuleConfigDocument>(&yaml, true).unwrap();
-        assert!(warnings.is_empty(), "{warnings:?}");
+        let strict = document::parse::<ModuleConfigDocument>(&yaml).unwrap();
         assert_eq!(strict.into_message("cfg").unwrap(), message);
     }
 }
 
 #[test]
 fn test_virtual_service_from_message_refuses_unknown_enum_values() {
-    let (parsed, _) = document::parse::<VirtualServiceDocument>(FULL_SERVICE, false).unwrap();
+    let parsed = document::parse::<VirtualServiceDocument>(FULL_SERVICE).unwrap();
     let mut message = parsed.into_message("vs-a").unwrap();
     message.scheduler = Some(99);
     let error = VirtualServiceDocument::from_message(message).unwrap_err();
@@ -929,7 +1104,7 @@ fn test_references_reject_a_null_identity() {
         "parent:\n  name: p\n  incarnation: null",
     ] {
         let text = format!("key:\n  vip: 10.0.0.1\n{parent}\nsession_timeouts: {{}}\n");
-        let error = document::parse::<VirtualServiceDocument>(&text, true).unwrap_err();
+        let error = document::parse::<VirtualServiceDocument>(&text).unwrap_err();
         assert!(
             error.contains("a required string must not be null"),
             "{parent}: {error}"
@@ -937,12 +1112,12 @@ fn test_references_reject_a_null_identity() {
     }
 
     let targets = "targets:\n  - real:\n      destination: 10.0.0.1\n      incarnation: null\n    enabled: true\n";
-    let error = document::parse::<StateTargetsDocument>(targets, true).unwrap_err();
+    let error = document::parse::<StateTargetsDocument>(targets).unwrap_err();
     assert!(error.contains("a required string must not be null"), "{error}");
 
-    let text = "key:\n  vip: 10.0.0.1\nparent:\n  name: \"null\"\n  incarnation: AA==\nreals: {}\nsession_timeouts: {}\n";
-    let (parsed, warnings) = document::parse::<VirtualServiceDocument>(text, true).unwrap();
-    assert!(warnings.is_empty(), "{warnings:?}");
+    let text =
+        "key:\n  vip: 10.0.0.1\nparent:\n  name: \"null\"\n  incarnation: AA==\nreals: {}\nsession_timeouts: {}\n";
+    let parsed = document::parse::<VirtualServiceDocument>(text).unwrap();
     assert_eq!(parsed.parent.name, "null");
     assert_eq!(parsed.parent.incarnation, "AA==");
 }
@@ -958,18 +1133,18 @@ fn test_references_reject_a_number_and_a_boolean() {
         ("parent.incarnation", "parent:\n  name: p\n  incarnation: 123"),
     ] {
         let text = format!("key:\n  vip: 10.0.0.1\n{parent}\nsession_timeouts: {{}}\n");
-        let error = document::parse::<VirtualServiceDocument>(&text, true).unwrap_err();
+        let error = document::parse::<VirtualServiceDocument>(&text).unwrap_err();
         assert!(error.contains(&format!("{field}: invalid type")), "{parent}: {error}");
     }
 
     let targets = "targets:\n  - real:\n      destination: 10.0.0.1\n      incarnation: true\n    enabled: true\n";
-    let error = document::parse::<StateTargetsDocument>(targets, true).unwrap_err();
+    let error = document::parse::<StateTargetsDocument>(targets).unwrap_err();
     assert!(error.contains("real.incarnation: invalid type"), "{error}");
 
     // A quoted number is a name, as a quoted null is.
-    let text = "key:\n  vip: 10.0.0.1\nparent:\n  name: \"123\"\n  incarnation: AA==\nreals: {}\nsession_timeouts: {}\n";
-    let (parsed, warnings) = document::parse::<VirtualServiceDocument>(text, true).unwrap();
-    assert!(warnings.is_empty(), "{warnings:?}");
+    let text =
+        "key:\n  vip: 10.0.0.1\nparent:\n  name: \"123\"\n  incarnation: AA==\nreals: {}\nsession_timeouts: {}\n";
+    let parsed = document::parse::<VirtualServiceDocument>(text).unwrap();
     assert_eq!("123", parsed.parent.name);
 }
 
@@ -1189,9 +1364,7 @@ fn test_timeouts_container_absent_null_or_empty_means_defaults() {
     let head = "key:\n  vip: 10.0.0.1\nparent: {name: parent, incarnation: Cg==}\nreals: {}\n";
     for body in ["", "session_timeouts: null\n", "session_timeouts: {}\n"] {
         let text = format!("{head}{body}");
-        let (parsed, warnings) =
-            document::parse::<VirtualServiceDocument>(&text, true).unwrap_or_else(|err| panic!("{body:?}: {err}"));
-        assert!(warnings.is_empty(), "{body:?}: {warnings:?}");
+        let parsed = document::parse::<VirtualServiceDocument>(&text).unwrap_or_else(|err| panic!("{body:?}: {err}"));
         let message = parsed.into_message("vs").unwrap();
         let timeouts = message
             .session_timeouts
@@ -1209,23 +1382,23 @@ fn test_timeouts_container_absent_null_or_empty_means_defaults() {
     }
 
     let text = format!("{head}session_timeouts:\n  tcp: 0\n  udp: 60000\n");
-    let (parsed, _) = document::parse::<VirtualServiceDocument>(&text, true).unwrap();
+    let parsed = document::parse::<VirtualServiceDocument>(&text).unwrap();
     let timeouts = parsed.into_message("vs").unwrap().session_timeouts.unwrap();
     assert_eq!(timeouts.tcp, Some(0));
     assert_eq!(timeouts.udp, Some(60000));
 
     for body in ["session_timeouts: 5\n", "session_timeouts: [1, 2]\n"] {
         let text = format!("{head}{body}");
-        assert!(
-            document::parse::<VirtualServiceDocument>(&text, true).is_err(),
-            "{body:?}"
-        );
+        assert!(document::parse::<VirtualServiceDocument>(&text).is_err(), "{body:?}");
     }
 
     // This field is the only one with its own deserializer, so an unknown
     // child must still be refused rather than dropped by the strict parser.
-    let text = format!("{head}session_timeouts:\n  future: 1\n");
-    assert!(document::parse::<VirtualServiceDocument>(&text, true).is_err());
+    for value in ["1", "0x10"] {
+        let text = format!("{head}session_timeouts:\n  future: {value}\n");
+        let error = document::parse::<VirtualServiceDocument>(&text).unwrap_err();
+        assert!(error.contains("unknown field session_timeouts.future"), "{error}");
+    }
 }
 
 #[test]
@@ -1233,7 +1406,7 @@ fn test_module_config_document_has_no_session_timeouts() {
     // A v2 module-config document has no such field, so a strict write input
     // rejects it instead of accepting a document that means something else.
     let text = "services: {}\nsession_timeouts: {}\n";
-    let error = document::parse::<ModuleConfigDocument>(text, true).unwrap_err();
+    let error = document::parse::<ModuleConfigDocument>(text).unwrap_err();
     assert!(error.contains("session_timeouts"), "{error}");
 }
 
@@ -1247,14 +1420,14 @@ fn test_metadata_rejects_a_boolean_and_a_number() {
             SERVICE.replace("metadata: fixture", &format!("metadata: {scalar}")),
             SERVICE.replace("metadata: first", &format!("metadata: {scalar}")),
         ] {
-            let error = document::parse::<VirtualServiceDocument>(&text, true).unwrap_err();
+            let error = document::parse::<VirtualServiceDocument>(&text).unwrap_err();
             assert!(
                 error.contains("metadata") && error.contains("invalid type"),
                 "{scalar}: {error}"
             );
         }
         let text = format!("services: {{}}\nmetadata: {scalar}\n");
-        let error = document::parse::<ModuleConfigDocument>(&text, true).unwrap_err();
+        let error = document::parse::<ModuleConfigDocument>(&text).unwrap_err();
         assert!(
             error.contains("metadata") && error.contains("invalid type"),
             "{scalar}: {error}"
@@ -1268,16 +1441,15 @@ fn test_metadata_null_empty_and_quoted_number_are_valid() {
     // number is text.
     for (scalar, expected) in [("null", ""), ("''", ""), ("\"10\"", "10")] {
         let text = SERVICE.replace("metadata: fixture", &format!("metadata: {scalar}"));
-        let (parsed, warnings) = document::parse::<VirtualServiceDocument>(&text, true).unwrap();
-        assert!(warnings.is_empty(), "{scalar}: {warnings:?}");
+        let parsed = document::parse::<VirtualServiceDocument>(&text).unwrap();
         assert_eq!(expected, parsed.metadata, "{scalar}");
 
         let text = SERVICE.replace("metadata: first", &format!("metadata: {scalar}"));
-        let (parsed, _) = document::parse::<VirtualServiceDocument>(&text, true).unwrap();
+        let parsed = document::parse::<VirtualServiceDocument>(&text).unwrap();
         assert_eq!(expected, parsed.reals[0].metadata, "real {scalar}");
 
         let text = format!("services: {{}}\nmetadata: {scalar}\n");
-        let (parsed, _) = document::parse::<ModuleConfigDocument>(&text, true).unwrap();
+        let parsed = document::parse::<ModuleConfigDocument>(&text).unwrap();
         assert_eq!(expected, parsed.metadata, "module config {scalar}");
     }
 }

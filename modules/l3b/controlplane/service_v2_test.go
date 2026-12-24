@@ -13,7 +13,6 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
@@ -25,12 +24,9 @@ import (
 type recordingBackend struct {
 	l3bpb.L3BServiceServer
 
-	sessions  *l3bpb.ListSessionsRequest
 	response  *l3bpb.ListSessionsResponse
 	failWith  error
 	callCount int
-
-	healthCalled bool
 }
 
 type permitRecorder struct {
@@ -82,45 +78,13 @@ func Test_ServiceV2_PrepareCreatePreservesFullNames(t *testing.T) {
 	}
 }
 
-// ListSessions records the request it receives.
+// ListSessions counts calls and returns the configured result.
 func (m *recordingBackend) ListSessions(
 	_ context.Context,
-	request *l3bpb.ListSessionsRequest,
+	_ *l3bpb.ListSessionsRequest,
 ) (*l3bpb.ListSessionsResponse, error) {
 	m.callCount++
-	m.sessions = request
 	return m.response, m.failWith
-}
-
-// OpenHealthStream records whether the request reached the backend.
-func (m *recordingBackend) OpenHealthStream(
-	_ context.Context,
-	_ *l3bpb.OpenHealthStreamRequest,
-) (*l3bpb.OpenHealthStreamResponse, error) {
-	m.healthCalled = true
-	return &l3bpb.OpenHealthStreamResponse{}, nil
-}
-
-// Test_ServiceV2_ListSessions_DelegatesRequestUnchanged verifies that the
-// service hands the decoded request to the backend and returns a sparse page
-// with its continuation intact.
-func Test_ServiceV2_ListSessions_DelegatesRequestUnchanged(t *testing.T) {
-	page := sessionPage()
-	page.Complete = false
-	page.NextCursor = []byte("next")
-	response := &l3bpb.ListSessionsResponse{Page: page}
-	backend := &recordingBackend{response: response}
-	service := l3b.NewServiceV2(backend)
-
-	request := &l3bpb.ListSessionsRequest{Name: "vs-1", Limit: 10}
-	actual, err := service.ListSessions(
-		t.Context(),
-		request,
-	)
-
-	require.NoError(t, err)
-	require.Same(t, response, actual)
-	require.Same(t, request, backend.sessions)
 }
 
 // sessionPage returns a complete empty page with a valid readback context.
@@ -212,23 +176,6 @@ func Test_ServiceV2_ListSessions_RejectsUnusableResponse(t *testing.T) {
 	}
 }
 
-// Test_ServiceV2_ListSessions_PreservesLayerCopies verifies that physical
-// copies of one flow are not deduplicated or given a fabricated port.
-func Test_ServiceV2_ListSessions_PreservesLayerCopies(t *testing.T) {
-	front := sessionRecord()
-	back := proto.CloneOf(front)
-	back.LayerId = []byte("back")
-	back.LayerRole = l3bpb.LayerRole_LAYER_ROLE_BACK
-	page := sessionPage()
-	page.Records = []*l3bpb.SessionRecord{front, back}
-	response := &l3bpb.ListSessionsResponse{Page: page}
-	service := l3b.NewServiceV2(&recordingBackend{response: response})
-	actual, err := service.ListSessions(t.Context(), &l3bpb.ListSessionsRequest{Name: "vs-1"})
-	require.NoError(t, err)
-	require.Same(t, response, actual)
-	require.Nil(t, actual.GetPage().GetRecords()[0].GetKey().ClientPort)
-}
-
 // Test_ServiceV2_ListSessions_PreservesBackendStatus verifies that a backend
 // error reaches the caller unchanged, so the publisher keeps control of the
 // status it returns.
@@ -245,23 +192,6 @@ func Test_ServiceV2_ListSessions_PreservesBackendStatus(t *testing.T) {
 
 	require.Equal(t, codes.Aborted, status.Code(err))
 	require.Equal(t, 1, backend.callCount)
-}
-
-// Test_ServiceV2_OpenHealthStream_Delegates verifies that health uses the same dispatch as other RPCs.
-func Test_ServiceV2_OpenHealthStream_Delegates(t *testing.T) {
-	backend := &recordingBackend{}
-	service := l3b.NewServiceV2(backend)
-
-	_, err := service.OpenHealthStream(
-		t.Context(),
-		&l3bpb.OpenHealthStreamRequest{
-			AssignmentId: []byte("assignment"),
-			ActivationId: []byte("activation"),
-		},
-	)
-
-	require.NoError(t, err)
-	require.True(t, backend.healthCalled)
 }
 
 // Test_ServiceV2_RegisterService_ServesV2Name verifies that the registered

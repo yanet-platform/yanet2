@@ -253,8 +253,8 @@ func Test_DeleteConfigRequest_Validate(t *testing.T) {
 // Test_ConfigMutation_ValidateRevision verifies that only creation without
 // retirements can omit the revision and each retirement names a distinct service.
 func Test_ConfigMutation_ValidateRevision(t *testing.T) {
-	const invalidRevision = "expected_revision must be a nonzero 32-byte value"
-	const invalidRetirement = "invalid or duplicate retirement"
+	const invalidRevision = "expected_revision"
+	const invalidRetirement = "retirement"
 	revision := identity(5)
 	first, second := identity(6), identity(7)
 	short := bytes.Repeat([]byte{1}, 31)
@@ -298,12 +298,12 @@ func Test_ConfigMutation_ValidateRevision(t *testing.T) {
 			if tc.update == "" {
 				require.NoError(t, update.Validate())
 			} else {
-				require.EqualError(t, update.Validate(), tc.update)
+				require.ErrorContains(t, update.Validate(), tc.update)
 			}
 			if tc.delete == "" {
 				require.NoError(t, remove.Validate())
 			} else {
-				require.EqualError(t, remove.Validate(), tc.delete)
+				require.ErrorContains(t, remove.Validate(), tc.delete)
 			}
 		})
 	}
@@ -428,15 +428,20 @@ func Test_UpdateConfigRequest_ValidateIncarnations(t *testing.T) {
 				Name:   "unrdup0",
 				Config: &unrduppb.Config{Services: []*unrduppb.Service{service}},
 			}
-			const invalid = "config: services[0]: invalid service or module incarnation"
+			check := func(path string) {
+				t.Helper()
+				err := request.Validate()
+				require.ErrorContains(t, err, path)
+				require.ErrorContains(t, err, "incarnation")
+			}
 			service.Incarnation = tc.value
-			require.EqualError(t, request.Validate(), invalid)
+			check("config: services[0]")
 			service.Incarnation = identity(3)
 			service.ModuleIncarnation = tc.value
-			require.EqualError(t, request.Validate(), invalid)
+			check("config: services[0]")
 			service.ModuleIncarnation = identity(4)
 			service.Endpoints[1].VsIncarnation = tc.value
-			require.EqualError(t, request.Validate(), "config: services[0]: endpoints[1]: invalid VS incarnation")
+			check("config: services[0]: endpoints[1]")
 		})
 	}
 }

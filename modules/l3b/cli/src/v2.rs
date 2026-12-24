@@ -486,7 +486,11 @@ pub struct VirtualServiceDocument {
     pub scheduler: Option<SchedulerDocument>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ops: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "document::scalar",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub wlc_power: Option<u32>,
     #[serde(default, deserialize_with = "deserialize_timeouts")]
     pub session_timeouts: TimeoutsDocument,
@@ -502,7 +506,11 @@ pub struct VirtualServiceDocument {
     pub encapsulation: Option<EncapsulationDocument>,
     #[serde(default, deserialize_with = "metadata", skip_serializing_if = "String::is_empty")]
     pub metadata: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "document::scalar",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub max_session_slots: Option<u32>,
 }
 
@@ -511,7 +519,11 @@ pub struct VirtualServiceKeyDocument {
     pub vip: IpAddr,
     #[serde(default, deserialize_with = "document_enum", skip_serializing_if = "Option::is_none")]
     pub protocol: Option<TransportDocument>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "document::scalar",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub port: Option<u32>,
 }
 
@@ -529,9 +541,17 @@ pub struct ObjectRefDocument {
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
 pub struct RealDocument {
     pub destination: IpAddr,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "document::scalar",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub port: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "document::scalar",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub initial_weight: Option<u32>,
     #[serde(default, deserialize_with = "metadata", skip_serializing_if = "String::is_empty")]
     pub metadata: String,
@@ -567,24 +587,52 @@ fn deserialize_timeouts<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Re
 
 #[derive(Debug, Default, serde::Deserialize, serde::Serialize)]
 pub struct TimeoutsDocument {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "document::scalar",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub tcp: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "document::scalar",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub tcp_established: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "document::scalar",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub tcp_syn: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "document::scalar",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub tcp_time_wait: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "document::scalar",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub udp: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "document::scalar",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub other: Option<u32>,
 }
 
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
 pub struct TemplateDocument {
     pub address: IpAddr,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "document::scalar",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub prefix_length: Option<u32>,
 }
 
@@ -620,7 +668,7 @@ pub struct StateTargetDocument {
 #[derive(Debug, serde::Deserialize)]
 pub struct RealRefDocument {
     pub destination: IpAddr,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "document::scalar")]
     pub port: Option<u32>,
     /// Incarnation of the real, base64 encoded.
     #[serde(deserialize_with = "crate::deserialize_required_string")]
@@ -635,6 +683,7 @@ pub struct WeightTargetsDocument {
 #[derive(Debug, serde::Deserialize)]
 pub struct WeightTargetDocument {
     pub real: RealRefDocument,
+    #[serde(deserialize_with = "document::scalar")]
     pub weight: u32,
 }
 
@@ -1523,9 +1572,7 @@ pub(crate) fn read_document<T: serde::de::DeserializeOwned>(path: &std::path::Pa
     // an observation such as `actual_slots`, or a misspelt name — is an error,
     // not something to drop, because dropping it would accept a document that
     // means something other than what was written.
-    document::parse::<T>(&content, true)
-        .map(|(document, _)| document)
-        .map_err(|err| format!("{}: {err}", path.display()))
+    document::parse::<T>(&content).map_err(|err| format!("{}: {err}", path.display()))
 }
 
 /// Client of the v2 service.

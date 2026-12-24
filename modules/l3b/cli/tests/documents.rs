@@ -65,23 +65,12 @@ async fn test_document_commands_reject_before_mutation_rpc() {
     fs::write(&config, "{}").unwrap();
 
     let commands = async {
-        let service =
-            "key: {vip: 192.0.2.10}\nparent: {name: parent, incarnation: Cg==}\nreals: {}\nscheduler: hash\n";
+        let service = "key: {vip: 192.0.2.10}\nparent: {name: parent, incarnation: Cg==}\nreals: {}\nscheduler: hash\n";
         for (kind, command, method, valid) in [
             ("vs", "create", "CreateVirtualService", service),
             ("vs", "update", "UpdateVirtualService", service),
-            (
-                "module-config",
-                "create",
-                "CreateModuleConfig",
-                "services: {}\n",
-            ),
-            (
-                "module-config",
-                "update",
-                "UpdateModuleConfig",
-                "services: {}\n",
-            ),
+            ("module-config", "create", "CreateModuleConfig", "services: {}\n"),
+            ("module-config", "update", "UpdateModuleConfig", "services: {}\n"),
         ] {
             let identity = if command == "create" {
                 "--permit"
@@ -90,6 +79,7 @@ async fn test_document_commands_reject_before_mutation_rpc() {
             };
             let cases = [
                 format!("{valid}{valid}"),
+                format!("{valid}---\n{valid}"),
                 format!("!custom\n{valid}"),
                 "[unterminated".into(),
                 format!("{valid}future: {{password: secret-value}}"),

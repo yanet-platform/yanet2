@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unsafe"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/internal/registry"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
@@ -56,6 +57,10 @@ func counterName(counters *layout.CounterRegistry) func(index uint32) []byte {
 		if uint64(index) >= counters.Count {
 			return nil
 		}
+		chunks := unsafe.Slice(counters.NameChunks.Get(), counters.NameChunkCount)
+		if chunks[uint64(index)/layout.CounterNameChunkLen].IsNil() {
+			return nil
+		}
 		return shm.Bytes(counters.Counter(uint64(index)).Name[:])
 	}
 }
@@ -68,8 +73,7 @@ func validCounterChunks(counters *layout.CounterRegistry) bool {
 // counterLookup returns the index of the counter of that name, or the
 // invalid index.
 func counterLookup(counters *layout.CounterRegistry, name string) uint32 {
-	if !validCounterChunks(counters) || counters.Count > counters.NameChunkCount*layout.CounterNameChunkLen || uint64(counters.StrIndex.Size) != counters.Count ||
-		counters.Count > shmalloc.MaxArrayLen[layout.Counter]() {
+	if !validCounterChunks(counters) || counters.Count > counters.NameChunkCount*layout.CounterNameChunkLen || uint64(counters.StrIndex.Size) != counters.Count {
 		return registry.Invalid
 	}
 	return registry.StrLookup(&counters.StrIndex, name, counterNameSize, counterName(counters))

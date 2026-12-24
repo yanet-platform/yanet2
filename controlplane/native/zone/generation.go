@@ -279,3 +279,51 @@ func (m *Generation) pipelinePositions(position ModulePosition, moduleType strin
 	}
 	return true
 }
+
+// Adoption describes whether workers have installed a published generation.
+type Adoption uint8
+
+const (
+	WorkersUnavailable Adoption = iota
+	WorkersPending
+	WorkersAdopted
+)
+
+// WorkerAdoption checks each context and acknowledgement while the caller pins the generation.
+// A malformed registry invalidates all observations, including earlier callbacks.
+func WorkerAdoption(config *layout.DpConfig, generation *layout.CpConfigGen, observe func(int, *layout.DpWorker, Adoption)) Adoption {
+	if config == nil {
+		return WorkersUnavailable
+	}
+	count := config.WorkerCount
+	if count == 0 || generation == nil || generation.ConfigGenEctxCount != count ||
+		config.Workers.Get() == nil || generation.ConfigGenEctxs.Get() == nil {
+		return WorkersUnavailable
+	}
+	workers := unsafe.Slice(config.Workers.Get(), count)
+	roots := unsafe.Slice(generation.ConfigGenEctxs.Get(), count)
+	seen := map[*layout.ConfigGenEctx]bool{}
+	result := WorkersAdopted
+	for idx := range workers {
+		worker, expected := workers[idx].Get(), roots[idx].Get()
+		if worker == nil || atomic.LoadUint64(&worker.Idx) != uint64(idx) || expected == nil || seen[expected] || expected.CpConfigGen.Get() != generation {
+			return WorkersUnavailable
+		}
+		seen[expected] = true
+		state := WorkersAdopted
+		if !WorkerAdopted(config, worker, expected, generation) {
+			state = WorkersPending
+			result = state
+		}
+		if observe != nil {
+			observe(idx, worker, state)
+		}
+	}
+	return result
+}
+
+// WorkerAdopted checks the installed context and, for autonomous workers, its acknowledgement.
+func WorkerAdopted(config *layout.DpConfig, worker *layout.DpWorker, expected *layout.ConfigGenEctx, generation *layout.CpConfigGen) bool {
+	return worker.ConfigGenEctx.Load() == expected &&
+		(config.ExternalWorkerRounds || atomic.LoadUint64(&worker.Gen) == generation.Gen)
+}

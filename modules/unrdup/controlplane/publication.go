@@ -15,10 +15,8 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/yanet-platform/yanet2/controlplane/crud"
-	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
-	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupshm"
@@ -30,20 +28,9 @@ const exportLimit = 4 << 20
 var errBudget = status.Error(codes.Unavailable, "fanout budget unavailable")
 
 func (m *backend) pin(write bool) (*zone.Generation, error) {
-	generation, err := m.agent.Instance.Pin()
+	generation, err := cpconfig.PinOwner(context.Background(), m.agent, write)
 	if err != nil {
 		return nil, status.Error(codes.Unavailable, err.Error())
-	}
-	control := m.agent.Instance.Cp
-	shm.LockSpin(&control.AgentLock.Locked)
-	current := agent.IsCurrent(control, m.agent.Agent)
-	if current && write {
-		atomic.AddUint64(&m.agent.Agent.LoadedEntityCount, 1)
-	}
-	shm.UnlockSpin(&control.AgentLock.Locked)
-	if !current {
-		generation.Release()
-		return nil, status.Error(codes.Unavailable, cpconfig.ErrSupersededOwner.Error())
 	}
 	return generation, nil
 }

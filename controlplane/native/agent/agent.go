@@ -12,6 +12,7 @@
 package agent
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -54,6 +55,11 @@ func (m *Agent) FreeSize() uint64 {
 //
 // A failed attach returns what it allocated to the zone, as C does.
 func Attach(instance *zone.Instance, name string, memoryLimit uint64) (*Agent, error) {
+	return AttachContext(context.Background(), instance, name, memoryLimit)
+}
+
+// AttachContext checks cancellation under the agent lock before replacing the owner.
+func AttachContext(ctx context.Context, instance *zone.Instance, name string, memoryLimit uint64) (*Agent, error) {
 	if len(name) >= NameSize {
 		return nil, fmt.Errorf("agent name is longer than %d characters", NameSize-1)
 	}
@@ -71,6 +77,9 @@ func Attach(instance *zone.Instance, name string, memoryLimit uint64) (*Agent, e
 	pid := int32(os.Getpid())
 	deadline := time.Now().Add(attachWait)
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		writer := atomic.LoadInt32(&cp.ConfigLock)
 		if (writer == 0 || writer == pid) && atomic.LoadUint32(&cp.AgentLock.Locked) == 0 && atomic.LoadUint32(&cp.GenLock.Locked) == 0 {
 			break
@@ -80,7 +89,7 @@ func Attach(instance *zone.Instance, name string, memoryLimit uint64) (*Agent, e
 		}
 		time.Sleep(time.Millisecond)
 	}
-	defer sweep(cp)
+	defer sweep(ctx, cp)
 
 	agent := (*layout.Agent)(zeroed(&cp.MemoryContext, unsafe.Sizeof(layout.Agent{})))
 	if agent == nil {
@@ -101,9 +110,11 @@ func Attach(instance *zone.Instance, name string, memoryLimit uint64) (*Agent, e
 
 	// The pin is dropped after the agent lock, as C drops it.
 	owner := &Agent{Instance: instance, Agent: agent}
-	generation, err := retryBusy(func() (*zone.Generation, error) { return tryRegister(owner) })
+	generation, err := retryBusy(func() (*zone.Generation, error) { return tryRegister(ctx, owner) })
 	if generation != nil {
-		generation.Release()
+		release, cancel := context.WithTimeout(ctx, attachWait)
+		generation.ReleaseContext(release)
+		cancel()
 	}
 	if err != nil {
 		teardown.FreeAgent(agent)
@@ -123,7 +134,10 @@ func retryBusy(attempt func() (*zone.Generation, error)) (*zone.Generation, erro
 	}
 }
 
-func tryRegister(m *Agent) (*zone.Generation, error) {
+func tryRegister(ctx context.Context, m *Agent) (*zone.Generation, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	instance, agent := m.Instance, m.Agent
 	cp := instance.Cp
 	if !atomic.CompareAndSwapUint32(&cp.AgentLock.Locked, 0, 1) {
@@ -142,6 +156,9 @@ func tryRegister(m *Agent) (*zone.Generation, error) {
 	// stamp stays zero.
 	if generation.Gen != nil {
 		agent.Gen = generation.Gen.Gen
+	}
+	if err := ctx.Err(); err != nil {
+		return generation, err
 	}
 	if err := register(cp, agent); err != nil {
 		return generation, err
@@ -229,10 +246,10 @@ func register(cp *layout.CpConfig, agent *layout.Agent) error {
 
 // sweep frees the superseded agents whose configurations no generation
 // holds any more, under the agent lock.
-func sweep(cp *layout.CpConfig) {
+func sweep(ctx context.Context, cp *layout.CpConfig) {
 	deadline := time.Now().Add(attachWait)
 	for !atomic.CompareAndSwapUint32(&cp.AgentLock.Locked, 0, 1) {
-		if !time.Now().Before(deadline) {
+		if ctx.Err() != nil || !time.Now().Before(deadline) {
 			return
 		}
 		time.Sleep(time.Millisecond)

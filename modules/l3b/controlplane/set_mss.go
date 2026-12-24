@@ -59,12 +59,10 @@ func mssLimits(steps []MSSStep) (mssSettings, error) {
 }
 
 // A writer can lose ownership while the workers acknowledge the publication.
-func checkStartupOwner(owner *agent.Agent) error {
+func checkStartupOwner(ctx context.Context, owner *agent.Agent) error {
 	control := owner.Instance.Cp
-	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
-	defer cancel()
 	if !owner.Instance.LockContext(ctx, &control.AgentLock.Locked) {
-		return syscall.EBUSY
+		return errors.Join(syscall.EBUSY, ctx.Err())
 	}
 	defer shm.UnlockSpin(&control.AgentLock.Locked)
 	if !agent.IsCurrent(control, owner.Agent) {
@@ -73,18 +71,34 @@ func checkStartupOwner(owner *agent.Agent) error {
 	return nil
 }
 
-func (m mssSettings) Install(owner *agent.Agent, options []cpconfig.UpdateOption) (err error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+const startupLockTimeout = 250 * time.Millisecond
+
+func (m mssSettings) Install(owner *agent.Agent, options []cpconfig.UpdateOption) error {
+	parent := cpconfig.LockContext(options)
+	ctx, cancel := context.WithTimeout(parent, startupLockTimeout)
 	defer cancel()
+	if err := m.installSteps(ctx, owner, options); err != nil {
+		return err
+	}
+	if len(m) != 0 {
+		// The workers have committed the proposal; caller cancellation cannot undo it.
+		parent = context.WithoutCancel(parent)
+	}
+	check, stop := context.WithTimeout(parent, startupLockTimeout)
+	defer stop()
+	return checkStartupOwner(check, owner)
+}
+
+func (m mssSettings) installSteps(ctx context.Context, owner *agent.Agent, options []cpconfig.UpdateOption) (err error) {
 	generation, err := pinOwner(ctx, owner, true)
 	if err != nil {
 		if ctx.Err() != nil {
-			return syscall.EBUSY
+			return errors.Join(syscall.EBUSY, ctx.Err())
 		}
 		return err
 	}
-	defer cpconfig.DestroyReleasedIn(owner.Instance, owner.Agent)
-	defer generation.Release()
+	defer cpconfig.DestroyReleasedContext(ctx, owner.Instance, owner.Agent)
+	defer generation.ReleaseContext(ctx)
 	if hasRetainedL3B(generation) {
 		return errors.New("retained L3B state requires a cold start")
 	}
@@ -103,7 +117,7 @@ func (m mssSettings) Install(owner *agent.Agent, options []cpconfig.UpdateOption
 	defer func() {
 		if err != nil {
 			for _, module := range candidates {
-				err = errors.Join(err, l3bshm.FreeSetMSS(owner.Instance, module))
+				l3bshm.DiscardSetMSS(module)
 			}
 		}
 	}()
@@ -120,6 +134,6 @@ func (m mssSettings) Install(owner *agent.Agent, options []cpconfig.UpdateOption
 		}
 		return nil
 	})
-	options = append(slices.Clip(options), check)
+	options = append(slices.Clip(options), check, cpconfig.WithLockTimeout(startupLockTimeout))
 	return cpconfig.UpdateModules(owner.Instance, candidates, options...)
 }
