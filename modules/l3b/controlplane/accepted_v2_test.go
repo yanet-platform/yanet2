@@ -2,6 +2,8 @@ package l3b_test
 
 import (
 	"context"
+	"encoding/binary"
+	"hash/crc32"
 	"strings"
 	"testing"
 	"time"
@@ -593,6 +595,7 @@ func Test_ModulePublisher_InventoryContinuation(t *testing.T) {
 	owner, err := agent.Attach(dataplane.Instance(), "l3b", 16<<20)
 	require.NoError(t, err)
 	publisher := l3b.NewModulePublisher(owner, delivery)
+	other := l3b.NewModulePublisher(owner, delivery)
 	ctx := t.Context()
 	create := func(name string) {
 		grant, err := publisher.PrepareCreate(ctx, &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_SERVICE.Enum(), Name: name})
@@ -608,6 +611,8 @@ func Test_ModulePublisher_InventoryContinuation(t *testing.T) {
 	require.Equal(t, "Service", first.GetPage().GetMembers()[0].GetName())
 	cursor := first.GetPage().GetNextCursor()
 	require.NotEmpty(t, cursor)
+	_, err = other.ListServices(ctx, &pb.ListServicesRequest{Cursor: cursor})
+	require.Equal(t, codes.Aborted, status.Code(err))
 	_, err = publisher.ListModuleConfigs(ctx, &pb.ListModuleConfigsRequest{Cursor: cursor})
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
 	for idx := range cursor {
@@ -616,6 +621,11 @@ func Test_ModulePublisher_InventoryContinuation(t *testing.T) {
 		_, err = publisher.ListServices(ctx, &pb.ListServicesRequest{Cursor: damaged})
 		require.Equal(t, codes.InvalidArgument, status.Code(err), "byte %d", idx)
 	}
+	altered := append([]byte(nil), cursor[:len(cursor)-crc32.Size]...)
+	altered[len(altered)-1] ^= 1
+	altered = binary.BigEndian.AppendUint32(altered, crc32.ChecksumIEEE(altered))
+	_, err = publisher.ListServices(ctx, &pb.ListServicesRequest{Cursor: altered})
+	require.Equal(t, codes.Aborted, status.Code(err))
 	second, err := publisher.ListServices(ctx, &pb.ListServicesRequest{Cursor: cursor})
 	require.NoError(t, err)
 	require.True(t, second.GetPage().GetComplete())
