@@ -13,6 +13,32 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
+// Test_ColumnRepresentatives_Splits verifies that columns which first
+// differed in an earlier row stay distinct when both change to the same
+// value in a later row.
+func Test_ColumnRepresentatives_Splits(t *testing.T) {
+	left, err := classify.CompileLine([]classify.LineRule{
+		{Ranges: []classify.LineRange{{From: 0, To: 0}}},
+		{Ranges: []classify.LineRange{{From: 1, To: 1}}},
+	}, 2)
+	require.NoError(t, err)
+	right, err := classify.CompileLine([]classify.LineRule{
+		{Ranges: []classify.LineRange{{From: 1, To: 1}, {From: 3, To: 3}, {From: 5, To: 5}}},
+		{Ranges: []classify.LineRange{{From: 2, To: 5}}},
+	}, 6)
+	require.NoError(t, err)
+	memory := layOut(make([]byte, memorySize))
+	table := alloc[layout.ValueTable](memory)
+	_, err = left.PointStage().Join(right.PointStage(), table, &memory.Entity, "joint")
+	require.NoError(t, err)
+	defer classify.FreeJoin(table)
+
+	want := []uint32{0, 1, 2, 3, 2, 3}
+	require.Equal(t, want, classify.ColumnRepresentatives(table, nil))
+	_, columns := classify.MergeJoint(table, nil)
+	require.Equal(t, want, columns)
+}
+
 // Test_MergeJoint_PreservesSplitRows verifies that merging both axes
 // preserves every output even when the new stride moves extent boundaries.
 func Test_MergeJoint_PreservesSplitRows(t *testing.T) {

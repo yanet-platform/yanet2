@@ -3,7 +3,8 @@
 package classify
 
 import (
-	"slices"
+	"bytes"
+	"hash/maphash"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
@@ -29,9 +30,9 @@ func (m *cellCursor) Read(count int) []uint32 {
 	return cells
 }
 
-// jointRows borrows the rows of an unpublished joint, substituting
-// equivalent outputs in place when a mapping is supplied.
-func jointRows(table *layout.ValueTable, outputs []uint32) [][]uint32 {
+// jointCursor substitutes equivalent outputs in place before reading
+// the rows of an unpublished joint.
+func jointCursor(table *layout.ValueTable, outputs []uint32) cellCursor {
 	cells := cellSlice(&table.Values)
 	if outputs != nil {
 		for run := range sdk.VSliceExtents(cells) {
@@ -40,12 +41,7 @@ func jointRows(table *layout.ValueTable, outputs []uint32) [][]uint32 {
 			}
 		}
 	}
-	cursor := newCellCursor(cells)
-	rows := make([][]uint32, table.VDim)
-	for idx := range rows {
-		rows[idx] = cursor.Read(int(table.HDim))
-	}
-	return rows
+	return newCellCursor(cells)
 }
 
 type partition struct {
@@ -53,25 +49,30 @@ type partition struct {
 	First   []uint32
 }
 
-// groupRows numbers equal rows in order of appearance. A constant IPv6
-// row becomes a direct high-half answer and takes no table space.
-func groupRows(rows [][]uint32, ipv6 bool) partition {
-	result := partition{Classes: make([]uint32, len(rows))}
+// groupRows retains the first occurrence of each distinct row.
+//
+// A constant IPv6 row becomes a direct high-half answer and takes no
+// table space. Hashes only select candidates for an exact comparison.
+func groupRows(table *layout.ValueTable, outputs []uint32, ipv6 bool) (partition, [][]uint32) {
+	cursor := jointCursor(table, outputs)
+	result := partition{Classes: make([]uint32, table.VDim)}
+	var rows [][]uint32
 	index := newHashIndex()
-	for idx, row := range rows {
-		if ipv6 && len(row) > 0 && slices.Equal(row[:len(row)-1], row[1:]) {
+	seed := maphash.MakeSeed()
+	for idx := range result.Classes {
+		row := cursor.Read(int(table.HDim))
+		if ipv6 && len(row) > 0 && bytes.Equal(valueBytes(row[:len(row)-1]), valueBytes(row[1:])) {
 			result.Classes[idx] = row[0]
 			continue
 		}
-		var hash uint32
-		for _, value := range row {
-			hash = mergeHash(hash, value)
-		}
+		key := valueBytes(row)
+		hash := uint32(maphash.Bytes(seed, key))
 		class := index.Find(hash, func(number uint32) bool {
-			return slices.Equal(row, rows[result.First[number]])
+			return bytes.Equal(key, valueBytes(rows[number]))
 		})
 		if class == none {
 			class = index.Add(hash)
+			rows = append(rows, row)
 			result.First = append(result.First, uint32(idx))
 		}
 		if ipv6 {
@@ -79,35 +80,46 @@ func groupRows(rows [][]uint32, ipv6 bool) partition {
 		}
 		result.Classes[idx] = class
 	}
-	return result
+	return result, rows
 }
 
-// groupColumns hashes in row order to keep the large tables cache friendly.
-// Only representative rows can distinguish two columns.
-func groupColumns(rows [][]uint32, first []uint32) partition {
-	hashes := make([]uint32, len(rows[0]))
-	for _, idx := range first {
-		for column, value := range rows[idx] {
-			hashes[column] = mergeHash(hashes[column], value)
+// groupColumns refines column classes one row at a time.
+//
+// Each column names the first column with the same values so far.
+// A difference in the current row splits off a new class, identified
+// by the old representative and the new value.
+func groupColumns(rows [][]uint32) []uint32 {
+	representatives := make([]uint32, len(rows[0]))
+	splits := map[groupPair]uint32{}
+	for _, row := range rows {
+		clear(splits)
+		for column, value := range row {
+			previous := representatives[column]
+			if row[previous] == value {
+				continue
+			}
+			key := groupPair{Left: previous, Right: value}
+			representative, ok := splits[key]
+			if !ok {
+				representative = uint32(column)
+				splits[key] = representative
+			}
+			representatives[column] = representative
 		}
 	}
-	result := partition{Classes: make([]uint32, len(hashes))}
-	index := newHashIndex()
-	for column, hash := range hashes {
-		class := index.Find(hash, func(number uint32) bool {
-			other := result.First[number]
-			for _, idx := range first {
-				if rows[idx][column] != rows[idx][other] {
-					return false
-				}
-			}
-			return true
-		})
-		if class == none {
-			class = index.Add(hash)
+	return representatives
+}
+
+// numberColumns turns first occurrences into dense column numbers.
+func numberColumns(representatives []uint32) partition {
+	result := partition{Classes: representatives}
+	for column, representative := range representatives {
+		if uint32(column) == representative {
+			result.Classes[column] = uint32(len(result.First))
 			result.First = append(result.First, uint32(column))
+		} else {
+			result.Classes[column] = result.Classes[representative]
 		}
-		result.Classes[column] = class
 	}
 	return result
 }
@@ -125,16 +137,20 @@ func (m partition) Representatives() []uint32 {
 // row of an unpublished joint. A supplied output map rewrites the joint
 // in place before comparison.
 func RowRepresentatives(table *layout.ValueTable, outputs []uint32) []uint32 {
-	return groupRows(jointRows(table, outputs), false).Representatives()
+	groups, _ := groupRows(table, outputs, false)
+	return groups.Representatives()
 }
 
 // ColumnRepresentatives returns the first equivalent right input for
 // each column. A supplied output map rewrites the unpublished joint in
 // place before comparison.
 func ColumnRepresentatives(table *layout.ValueTable, outputs []uint32) []uint32 {
-	rows := jointRows(table, outputs)
-	groups := groupColumns(rows, groupRows(rows, false).First)
-	return groups.Representatives()
+	cursor := jointCursor(table, outputs)
+	rows := make([][]uint32, table.VDim)
+	for idx := range rows {
+		rows[idx] = cursor.Read(int(table.HDim))
+	}
+	return groupColumns(rows)
 }
 
 // MergeJoint merges interchangeable inputs of a network joint before
@@ -145,18 +161,16 @@ func MergeJoint(table *layout.ValueTable, outputs []uint32) ([]uint32, []uint32)
 }
 
 func compactJoint(table *layout.ValueTable, outputs []uint32, ipv6 bool) ([]uint32, []uint32) {
-	rows := jointRows(table, outputs)
-	vertical := groupRows(rows, ipv6)
+	vertical, rows := groupRows(table, outputs, ipv6)
 	if len(vertical.First) == 0 {
 		FreeJoin(table)
 		return vertical.Classes, nil
 	}
-	horizontal := groupColumns(rows, vertical.First)
+	horizontal := numberColumns(groupColumns(rows))
 	// Both sets of representatives are ascending, so the write cursor
 	// can never overtake a cell that still needs to be read.
 	cells := cellSlice(&table.Values)
-	for number, idx := range vertical.First {
-		row := rows[idx]
+	for number, row := range rows {
 		if len(horizontal.First) != len(row) {
 			for column, original := range horizontal.First {
 				row[column] = row[original]
@@ -164,7 +178,7 @@ func compactJoint(table *layout.ValueTable, outputs []uint32, ipv6 bool) ([]uint
 		}
 		rows[number] = row[:len(horizontal.First)]
 	}
-	commitSliceRows(newCellCursor(cells), rows[:len(vertical.First)])
+	commitSliceRows(newCellCursor(cells), rows)
 	table.VDim, table.HDim = uint32(len(vertical.First)), uint32(len(horizontal.First))
 	sdk.TruncateVSlice(table.MemoryContext.Get(), cells, uint64(table.VDim)*uint64(table.HDim))
 	return vertical.Classes, horizontal.Classes
