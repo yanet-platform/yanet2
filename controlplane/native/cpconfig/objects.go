@@ -234,7 +234,33 @@ func UpdateObjects(instance *zone.Instance, objects []*layout.CpObject, options 
 			return fmt.Errorf("object %d of the update is nil", idx)
 		}
 	}
-	return publish(instance, options, change{
+	return publish(instance, options, objectUpdate(objects))
+}
+
+type objectRefresh struct {
+	Object *layout.CpObject
+	Stage  func()
+	Finish func(bool)
+}
+
+// RefreshObject prepares a change to an object already visible to workers.
+//
+// Under the configuration lock, stage exposes the candidate to context
+// preparation only. Finish removes it and makes it visible to workers on
+// success. An unused object skips staging unless a caller requested a
+// generation check.
+func RefreshObject(instance *zone.Instance, object *layout.CpObject, stage func(), finish func(bool), options ...UpdateOption) error {
+	if object == nil || stage == nil || finish == nil {
+		return fmt.Errorf("incomplete object refresh")
+	}
+	update := objectUpdate([]*layout.CpObject{object})
+	update.Refresh = &objectRefresh{Object: object, Stage: stage, Finish: finish}
+	update.Put = func(*build) error { return nil }
+	return publish(instance, options, update)
+}
+
+func objectUpdate(objects []*layout.CpObject) change {
+	return change{
 		Kind:  "object",
 		Count: len(objects),
 		Entity: func(idx int) entityRef {
@@ -253,7 +279,7 @@ func UpdateObjects(instance *zone.Instance, objects []*layout.CpObject, options 
 			}
 			return nil
 		},
-	})
+	}
 }
 
 // upsertObject puts an object into the generation's registry, as

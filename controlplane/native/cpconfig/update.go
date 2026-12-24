@@ -303,6 +303,8 @@ type change struct {
 	// Check, when set, refuses the change against the published
 	// generation before it is copied.
 	Check func(old *layout.CpConfigGen) error
+	// Refresh coordinates a change to an already published object.
+	Refresh *objectRefresh
 	// Put puts the change into the copy of the published generation.
 	Put func(m *build) error
 	// Cuttable gates the cut on the contexts the published generation
@@ -362,6 +364,11 @@ func publish(instance *zone.Instance, options []UpdateOption, update change) err
 		}
 	}
 
+	if refresh := update.Refresh; refresh != nil && opts.GenerationCheck == nil && refresh.Object.Entity.DpRefcnt == 0 {
+		refresh.Finish(true)
+		releaseOwners(owners)
+		return nil
+	}
 	old := cp.CpConfigGen.Get()
 	if update.Check != nil {
 		if err := update.Check(old); err != nil {
@@ -392,6 +399,12 @@ func publish(instance *zone.Instance, options []UpdateOption, update change) err
 	// C: a displaced owner whose hold was its last reference drains here,
 	// and the sweep after the install reclaims it at once.
 	releaseOwners(owners)
+	if refresh := update.Refresh; refresh != nil {
+		refresh.Stage()
+		err := install(cp, dp, m.gen, old, opts.Deliver)
+		refresh.Finish(err == nil)
+		return err
+	}
 	return install(cp, dp, m.gen, old, opts.Deliver)
 }
 
