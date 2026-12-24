@@ -161,6 +161,7 @@ type UpdateOption func(*updateOptions)
 
 type updateOptions struct {
 	Context         context.Context
+	LockTimeout     time.Duration
 	Deliver         Deliver
 	GenerationCheck GenerationCheck
 	InstallChecks   []func() error
@@ -214,6 +215,23 @@ func WithLockContext(ctx context.Context) UpdateOption {
 	return func(m *updateOptions) { m.Context = ctx }
 }
 
+// WithLockTimeout bounds each lock wait independently of worker preparation.
+// The shortest positive timeout wins.
+func WithLockTimeout(timeout time.Duration) UpdateOption {
+	return func(m *updateOptions) {
+		if timeout > 0 && (m.LockTimeout == 0 || timeout < m.LockTimeout) {
+			m.LockTimeout = timeout
+		}
+	}
+}
+
+func (m updateOptions) lockContext() (context.Context, context.CancelFunc) {
+	if m.LockTimeout <= 0 {
+		return m.Context, func() {}
+	}
+	return context.WithTimeout(m.Context, m.LockTimeout)
+}
+
 // WithDelivery proposes generations to a dataplane that runs worker
 // rounds on request and hands the workers' contexts to it, as C's
 // publication does for it.
@@ -226,6 +244,15 @@ func WithDelivery(deliver Deliver) UpdateOption {
 	return func(m *updateOptions) {
 		m.Deliver = deliver
 	}
+}
+
+// LockContext returns the caller's lock context for a more restrictive deadline.
+func LockContext(options []UpdateOption) context.Context {
+	opts := updateOptions{Context: context.Background()}
+	for _, option := range options {
+		option(&opts)
+	}
+	return opts.Context
 }
 
 // HasDelivery reports whether an update can drive external worker rounds.
@@ -419,13 +446,17 @@ func publish(instance *zone.Instance, options []UpdateOption, update change) err
 		return fmt.Errorf("instance %d runs worker rounds on request: %w", instance.Index, ErrNeedsDelivery)
 	}
 
-	lock := instance.LockConfig(opts.Context)
+	ctx, cancel := opts.lockContext()
+	defer cancel()
+	lock := instance.LockConfig(ctx)
 	if lock == nil {
-		return opts.Context.Err()
+		return ctx.Err()
 	}
 	defer lock.Unlock()
 	defer func() {
-		if instance.LockContext(opts.Context, &cp.AgentLock.Locked) {
+		ctx, cancel := opts.lockContext()
+		defer cancel()
+		if instance.LockContext(ctx, &cp.AgentLock.Locked) {
 			teardown.SweepAgentsLocked(cp)
 			shm.UnlockSpin(&cp.AgentLock.Locked)
 		}
@@ -434,7 +465,9 @@ func publish(instance *zone.Instance, options []UpdateOption, update change) err
 	var owners []*layout.Agent
 	if update.Entity != nil {
 		var err error
-		if owners, err = holdEntities(opts.Context, instance, update.Kind, update.Count, update.Entity); err != nil {
+		ctx, cancel := opts.lockContext()
+		defer cancel()
+		if owners, err = holdEntities(ctx, instance, update.Kind, update.Count, update.Entity); err != nil {
 			return err
 		}
 	}
@@ -449,7 +482,9 @@ func publish(instance *zone.Instance, options []UpdateOption, update change) err
 	if update.Cut != nil && opts.GenerationCheck == nil &&
 		len(opts.InstallChecks) == 0 && len(opts.Reservations) == 0 && len(opts.Installs) == 0 && len(opts.Published) == 0 &&
 		(update.Cuttable == nil || update.Cuttable(old)) {
-		cut, err := unpinned(opts.Context, instance, old, update.Cut)
+		ctx, cancel := opts.lockContext()
+		defer cancel()
+		cut, err := unpinned(ctx, instance, old, update.Cut)
 		if cut || err != nil {
 			return err
 		}
@@ -632,11 +667,13 @@ func install(instance *zone.Instance, gen, old *layout.CpConfigGen, opts updateO
 		return err
 	}
 
-	if instance.LockContext(opts.Context, &cp.GenLock.Locked) {
+	ctx, cancel := opts.lockContext()
+	defer cancel()
+	if instance.LockContext(ctx, &cp.GenLock.Locked) {
 		err = commitGeneration(instance, gen, opts)
 		shm.UnlockSpin(&cp.GenLock.Locked)
 	} else {
-		err = opts.Context.Err()
+		err = ctx.Err()
 	}
 	if err != nil {
 		return err
@@ -737,4 +774,29 @@ func retire(cp *layout.CpConfig, old *layout.CpConfigGen) {
 	if atomic.AddUint64(&old.Refcnt, ^uint64(0)) == 0 {
 		teardown.FreeGeneration(cp, old)
 	}
+}
+
+// PinOwner pins the publication and checks that owner is still current.
+// Writers also hold the agent through candidate cleanup and must call DestroyReleasedContext.
+func PinOwner(ctx context.Context, owner *agent.Agent, writing bool) (*zone.Generation, error) {
+	instance := owner.Instance
+	generation, err := instance.PinContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	control := instance.Cp
+	if !instance.LockContext(ctx, &control.AgentLock.Locked) {
+		generation.ReleaseContext(ctx)
+		return nil, ctx.Err()
+	}
+	current := agent.IsCurrent(control, owner.Agent)
+	if current && writing {
+		atomic.AddUint64(&owner.Agent.LoadedEntityCount, 1)
+	}
+	shm.UnlockSpin(&control.AgentLock.Locked)
+	if !current {
+		generation.ReleaseContext(ctx)
+		return nil, ErrSupersededOwner
+	}
+	return generation, nil
 }

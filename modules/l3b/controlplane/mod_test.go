@@ -40,7 +40,10 @@ import (
 // Test_L3BModule_NontrafficAdmission verifies that direct construction exposes
 // exactly one service through the Gateway and releases its mapping on shutdown.
 func Test_L3BModule_NontrafficAdmission(t *testing.T) {
-	connection, _ := startConfiguredGateway(t, gatewayConfig(t), nil)
+	config := gatewayConfig(t)
+	interval := uint32(10)
+	config.Policy.WLCRecomputeIntervalMs = &interval
+	connection, _ := startConfiguredGateway(t, config, nil)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	client := l3bpbv2.NewL3BServiceClient(connection)
@@ -462,7 +465,10 @@ func startConfiguredGateway(t *testing.T, config *l3b.Config, dataplane *nativet
 
 // Test_L3BModule_ClosedPublisher rejects calls before touching unmapped storage.
 func Test_L3BModule_ClosedPublisher(t *testing.T) {
-	module, err := l3b.NewL3BModule(gatewayConfig(t))
+	config := gatewayConfig(t)
+	interval := uint32(20)
+	config.Policy.WLCRecomputeIntervalMs = &interval
+	module, err := l3b.NewL3BModule(config)
 	require.NoError(t, err)
 	publisher := module.Publisher()
 	require.NoError(t, module.Close())
@@ -502,19 +508,20 @@ func Test_L3BModule_NontrafficConstructorErrors(t *testing.T) {
 }
 
 func Test_L3BModule_WLCInterval(t *testing.T) {
+	config := l3b.DefaultConfig()
+	invalid := uint32(9)
+	config.Policy.WLCRecomputeIntervalMs = &invalid
+	module, err := l3b.NewL3BModule(config)
+	require.ErrorContains(t, err, "wlc_recompute_interval_ms")
+	require.Nil(t, module)
+
 	for _, ms := range []uint32{9, 10, 20, 21} {
-		config := gatewayConfig(t)
-		config.Policy.WLCRecomputeIntervalMs = &ms
-		module, err := l3b.NewL3BModule(config)
-		if module != nil {
-			require.NoError(t, module.Close())
-		}
+		policy, err := (l3b.PolicyConfig{WLCRecomputeIntervalMs: &ms}).Resolve()
 		if ms == 9 || ms == 21 {
 			require.ErrorContains(t, err, "wlc_recompute_interval_ms")
-			require.Nil(t, module)
 		} else {
 			require.NoError(t, err)
-			require.NotNil(t, module)
+			require.Equal(t, time.Duration(ms)*time.Millisecond, policy.WLCInterval)
 		}
 	}
 }

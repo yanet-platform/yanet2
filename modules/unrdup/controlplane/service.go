@@ -48,6 +48,9 @@ func NewUnrdupService(store projectionStore) *UnrdupService {
 	return &UnrdupService{store: store}
 }
 
+// ValidatesUnaryRequests tells the interceptor that handlers validate their own inputs.
+func (*UnrdupService) ValidatesUnaryRequests() bool { return true }
+
 func (m *UnrdupService) ListConfigs(
 	ctx context.Context,
 	request *unrduppb.ListConfigsRequest,

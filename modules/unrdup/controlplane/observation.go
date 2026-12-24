@@ -12,6 +12,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	pb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrduppb/v1"
 	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupshm"
 	"github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
@@ -42,6 +43,9 @@ func accepted(record *layout.UnrdupModuleConfig) (*pb.Config, error) {
 	if err := proto.Unmarshal(unsafe.Slice(record.AcceptedExport.Get(), record.ExportSize), config); err != nil {
 		return nil, invalid
 	}
+	if err := config.Validate(); err != nil {
+		return nil, invalid
+	}
 	converted, err := configFromProto(config)
 	if err != nil {
 		return nil, invalid
@@ -52,22 +56,6 @@ func accepted(record *layout.UnrdupModuleConfig) (*pb.Config, error) {
 		return nil, invalid
 	}
 	return config, nil
-}
-
-func adopted(generation *layout.CpConfigGen) bool {
-	config := generation.DpConfig.Get()
-	if config == nil || config.WorkerCount == 0 || generation.ConfigGenEctxCount != config.WorkerCount || config.Workers.Get() == nil || generation.ConfigGenEctxs.Get() == nil {
-		return false
-	}
-	workers := unsafe.Slice(config.Workers.Get(), config.WorkerCount)
-	roots := unsafe.Slice(generation.ConfigGenEctxs.Get(), config.WorkerCount)
-	for idx := range workers {
-		worker, root := workers[idx].Get(), roots[idx].Get()
-		if worker == nil || root == nil || root.CpConfigGen.Get() != generation || atomic.LoadUint64(&worker.Idx) != uint64(idx) || worker.ConfigGenEctx.Load() != root || !config.ExternalWorkerRounds && atomic.LoadUint64(&worker.Gen) != generation.Gen {
-			return false
-		}
-	}
-	return true
 }
 
 func observeBudget(bucket *layout.UnrdupService, config *pb.Config, service *pb.Service, active, clock bool) *pb.Budget {
@@ -115,7 +103,7 @@ func (m *backend) Show(name string) (*pb.ShowConfigResponse, error) {
 	}
 	response := &pb.ShowConfigResponse{Name: name, Config: config, Revision: bytes.Clone(record.Revision[:])}
 	positions := generation.NamedModulePositions(moduleType, name)
-	observation := &pb.Observation{Generation: generation.Gen.Gen, Adopted: len(positions) > 0 && adopted(generation.Gen)}
+	observation := &pb.Observation{Generation: generation.Gen.Gen, Adopted: len(positions) > 0 && zone.WorkerAdoption(generation.Gen.DpConfig.Get(), generation.Gen, nil) == zone.WorkersAdopted}
 	devices := map[string]bool{}
 	for _, position := range positions {
 		devices[position.Device] = true

@@ -15,6 +15,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 	"github.com/yanet-platform/yanet2/modules/l3b/internal/wlc"
 	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
@@ -174,12 +175,12 @@ func (m *sampleContext) Capture(ctx context.Context, owner *agent.Agent, generat
 	}
 	m.slots = unsafe.Slice(prior.Record().Samples.Get(), prior.Record().SampleCount)
 	cohort := sha256.New()
-	adoption := workerAdoption(dp, generation, func(idx int, worker *layout.DpWorker, state pb.Adoption) {
+	adoption := zone.WorkerAdoption(dp, generation, func(idx int, worker *layout.DpWorker, _ zone.Adoption) {
 		m.workers[idx], m.roots[idx] = worker, worker.ConfigGenEctx.Load()
 		identity := workerIdentity(dp, idx, worker)
 		cohort.Write(identity[:])
 	})
-	if adoption != pb.Adoption_ADOPTION_ADOPTED {
+	if adoption != zone.WorkersAdopted {
 		return errIncomplete
 	}
 	m.cohort = cohort.Sum(nil)
@@ -202,7 +203,7 @@ func (m *sampleContext) CheckLocked() error {
 	for idx := range workers {
 		worker, root := workers[idx].Get(), roots[idx].Get()
 		if worker != m.workers[idx] || root != m.roots[idx] || root == nil || root.CpConfigGen.Get() != m.Generation ||
-			atomic.LoadUint64(&worker.Idx) != uint64(idx) || !workerAdopted(dp, worker, root, m.Generation) ||
+			atomic.LoadUint64(&worker.Idx) != uint64(idx) || !zone.WorkerAdopted(dp, worker, root, m.Generation) ||
 			root.ObjectCount != m.Generation.ObjectRegistry.EntityRegistry.Registry.Capacity ||
 			sampleEntry(root, m.index, idx, &m.prior.Record().CpObject) != m.entries[idx] {
 			return errIncomplete

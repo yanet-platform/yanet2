@@ -1,6 +1,7 @@
 package modulebase_test
 
 import (
+	"context"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -73,6 +74,21 @@ func Test_NewNativeBase_GivesUpAtReadyDeadline(t *testing.T) {
 			nativeAttachConfig(path, 0), "decap", "[::1]:0", modulebase.WithReadyDeadline(deadline),
 		)
 		require.ErrorIs(t, err, zone.ErrNotReady)
+		require.Equal(t, deadline, time.Now())
+	})
+}
+
+// Test_NewNativeBaseContext_ParentDeadline bounds readiness by the caller's shorter wait.
+func Test_NewNativeBaseContext_ParentDeadline(t *testing.T) {
+	path := nativetest.NewAgentStorage(t, true, false).Path
+	synctest.Test(t, func(t *testing.T) {
+		deadline := time.Now().Add(25 * time.Millisecond)
+		ctx, cancel := context.WithDeadline(t.Context(), deadline)
+		defer cancel()
+		_, err := modulebase.NewNativeBaseContext(
+			ctx, nativeAttachConfig(path, 0), "decap", "[::1]:0", modulebase.WithReadyDeadline(deadline.Add(time.Second)),
+		)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
 		require.Equal(t, deadline, time.Now())
 	})
 }

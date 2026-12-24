@@ -566,3 +566,28 @@ func Test_Instance_Pin_RacesPublications(t *testing.T) {
 		}
 	})
 }
+
+// Test_WorkerAdoption_InvalidCohort verifies that each worker needs its own root.
+func Test_WorkerAdoption_InvalidCohort(t *testing.T) {
+	dp := newGenerationDataplane(t)
+	restartAndRepublish(t, dp, false)
+	instance := dp.Instance()
+	pin, err := instance.Pin()
+	require.NoError(t, err)
+	defer pin.Release()
+	gen := pin.Gen
+	require.Equal(t, zone.WorkersAdopted, zone.WorkerAdoption(instance.Dp, gen, nil))
+	roots := unsafe.Slice(gen.ConfigGenEctxs.Get(), gen.ConfigGenEctxCount)
+	second := roots[1].Get()
+	roots[1].Set(roots[0].Get())
+	state := zone.WorkerAdoption(instance.Dp, gen, nil)
+	roots[1].Set(second)
+	require.Equal(t, zone.WorkersUnavailable, state)
+	count := instance.Dp.WorkerCount
+	instance.Dp.WorkerCount = 0
+	gen.ConfigGenEctxCount = 0
+	state = zone.WorkerAdoption(instance.Dp, gen, nil)
+	instance.Dp.WorkerCount = count
+	gen.ConfigGenEctxCount = count
+	require.Equal(t, zone.WorkersUnavailable, state)
+}

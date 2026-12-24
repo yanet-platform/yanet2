@@ -47,8 +47,14 @@ func FreeSetMSS(instance *zone.Instance, module *layout.CpModule) error {
 		return err
 	}
 	owner := module.Entity.Agent.Get()
-	cpconfig.FiniModule(module)
-	shmalloc.ContextFree(&owner.MemoryContext, unsafe.Pointer(module), unsafe.Sizeof(layout.SetMssConfig{}))
+	DiscardSetMSS(module)
 	cpconfig.DestroyReleasedIn(instance, owner)
 	return nil
+}
+
+// DiscardSetMSS frees an unpublished candidate while the caller holds its owner.
+func DiscardSetMSS(module *layout.CpModule) {
+	owner := module.Entity.Agent.Get()
+	cpconfig.FiniModule(module)
+	shmalloc.ContextFree(&owner.MemoryContext, unsafe.Pointer(module), unsafe.Sizeof(layout.SetMssConfig{}))
 }

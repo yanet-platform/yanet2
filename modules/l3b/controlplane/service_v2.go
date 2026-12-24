@@ -34,14 +34,6 @@ func (m *ServiceV2) ValidatesUnaryRequests() bool {
 	return ok
 }
 
-// BeforeRequestValidation preserves availability error precedence at the Gateway.
-func (m *ServiceV2) BeforeRequestValidation() error {
-	if publisher, ok := m.L3BServiceServer.(interface{ AvailabilityError() error }); ok && !m.ValidatesUnaryRequests() {
-		return publisher.AvailabilityError()
-	}
-	return nil
-}
-
 // ServicesNames returns the gRPC service names served by this adapter.
 func (m *ServiceV2) ServicesNames() []string {
 	return []string{l3bpb.L3BService_ServiceDesc.ServiceName}

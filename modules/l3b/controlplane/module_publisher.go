@@ -210,42 +210,6 @@ func (m *ModulePublisher) version(incarnation, revision []byte) *pb.AcceptedVers
 	return &pb.AcceptedVersion{Incarnation: bytes.Clone(incarnation), Token: mac.Sum(nil)}
 }
 
-// Publication precedes worker adoption. Check both the context and its
-// acknowledgement while the generation still owns the expected contexts.
-func workerAdoption(config *layout.DpConfig, generation *layout.CpConfigGen, observe func(int, *layout.DpWorker, pb.Adoption)) pb.Adoption {
-	count := config.WorkerCount
-	if count == 0 || generation == nil || generation.ConfigGenEctxCount != count ||
-		config.Workers.Get() == nil || generation.ConfigGenEctxs.Get() == nil {
-		return pb.Adoption_ADOPTION_UNAVAILABLE
-	}
-	workers := unsafe.Slice(config.Workers.Get(), count)
-	roots := unsafe.Slice(generation.ConfigGenEctxs.Get(), count)
-	seen := map[*layout.ConfigGenEctx]bool{}
-	result := pb.Adoption_ADOPTION_ADOPTED
-	for idx := range workers {
-		worker, expected := workers[idx].Get(), roots[idx].Get()
-		if worker == nil || atomic.LoadUint64(&worker.Idx) != uint64(idx) || expected == nil || seen[expected] || expected.CpConfigGen.Get() != generation {
-			return pb.Adoption_ADOPTION_UNAVAILABLE
-		}
-		seen[expected] = true
-		state := pb.Adoption_ADOPTION_ADOPTED
-		if !workerAdopted(config, worker, expected, generation) {
-			state = pb.Adoption_ADOPTION_PENDING
-			result = state
-		}
-		if observe != nil {
-			observe(idx, worker, state)
-		}
-	}
-	return result
-}
-
-// External rounds install the context synchronously.
-func workerAdopted(config *layout.DpConfig, worker *layout.DpWorker, expected *layout.ConfigGenEctx, generation *layout.CpConfigGen) bool {
-	return worker.ConfigGenEctx.Load() == expected &&
-		(config.ExternalWorkerRounds || atomic.LoadUint64(&worker.Gen) == generation.Gen)
-}
-
 func (m *ModulePublisher) pinPublished(ctx context.Context, writing bool) (*zone.Generation, error) {
 	if err := m.AvailabilityError(); err != nil {
 		return nil, err
@@ -255,27 +219,12 @@ func (m *ModulePublisher) pinPublished(ctx context.Context, writing bool) (*zone
 
 // Keep the allocator alive through candidate cleanup on supersession.
 func pinOwner(ctx context.Context, owner *agent.Agent, writing bool) (*zone.Generation, error) {
-	instance := owner.Instance
-	generation, err := instance.PinContext(ctx)
+	generation, err := cpconfig.PinOwner(ctx, owner, writing)
 	if err != nil {
-		if ctx.Err() != nil {
+		if err != cpconfig.ErrSupersededOwner && ctx.Err() != nil {
 			return nil, status.FromContextError(ctx.Err()).Err()
 		}
 		return nil, status.Error(codes.Unavailable, err.Error())
-	}
-	control := instance.Cp
-	if !instance.LockContext(ctx, &control.AgentLock.Locked) {
-		generation.ReleaseContext(ctx)
-		return nil, status.FromContextError(ctx.Err()).Err()
-	}
-	current := agent.IsCurrent(control, owner.Agent)
-	if current && writing {
-		atomic.AddUint64(&owner.Agent.LoadedEntityCount, 1)
-	}
-	shm.UnlockSpin(&control.AgentLock.Locked)
-	if !current {
-		generation.ReleaseContext(ctx)
-		return nil, status.Error(codes.Unavailable, cpconfig.ErrSupersededOwner.Error())
 	}
 	return generation, nil
 }
@@ -285,7 +234,7 @@ func (m *ModulePublisher) pin(ctx context.Context, writing bool) (*zone.Generati
 	if err != nil {
 		return nil, err
 	}
-	if workerAdoption(m.owner.Instance.Dp, generation.Gen, nil) != pb.Adoption_ADOPTION_ADOPTED {
+	if zone.WorkerAdoption(m.owner.Instance.Dp, generation.Gen, nil) != zone.WorkersAdopted {
 		generation.ReleaseContext(ctx)
 		if writing {
 			cpconfig.DestroyReleasedContext(ctx, m.owner.Instance, m.owner.Agent)
@@ -459,7 +408,7 @@ func (m *ModulePublisher) CreateModuleConfig(ctx context.Context, request *pb.Cr
 	if err := m.checkCreate(generation, pb.Kind_KIND_MODULE_CONFIG, name, request.GetPermit()); err != nil {
 		return nil, err
 	}
-	if err := m.policy.CheckModuleSize(config); err != nil {
+	if err := m.policy.checkModuleSize(config); err != nil {
 		return nil, err
 	}
 	config, err = m.confirmMembership(ctx, generation, config, nil)
@@ -772,7 +721,7 @@ func (m *ModulePublisher) UpdateModuleConfig(ctx context.Context, request *pb.Up
 			return nil, err
 		}
 	}
-	if err := m.policy.CheckModuleSize(config); err != nil {
+	if err := m.policy.checkModuleSize(config); err != nil {
 		return nil, err
 	}
 	compact := len(request.CompactExcludedVips) != 0
@@ -818,7 +767,7 @@ func (m *ModulePublisher) ListModuleConfigs(ctx context.Context, request *pb.Lis
 	return &pb.ListModuleConfigsResponse{Page: page}, nil
 }
 
-func (m operationPolicy) CheckModuleSize(config *pb.ModuleConfig) error {
+func (m operationPolicy) checkModuleSize(config *pb.ModuleConfig) error {
 	if max(len(config.GetServices().GetMembers()), len(config.GetConfirmed().GetMembers())) > m.MaxBindings {
 		return status.Error(codes.ResourceExhausted, "module binding budget exceeded")
 	}

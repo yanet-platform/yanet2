@@ -510,3 +510,36 @@ func Test_RegisterCounter_DirectoryExhaustedReturnsChunk(t *testing.T) {
 	require.EqualValues(t, layout.CounterNameChunkLen, index)
 	require.Equal(t, "c0", shm.String(counters.Counter(0).Name[:]), "the first chunk moves with the directory")
 }
+
+// Test_LookupCounter_ChunkedNames verifies lookup beyond one contiguous allocation.
+func Test_LookupCounter_ChunkedNames(t *testing.T) {
+	dp := nativetest.NewDataplane(t, nativetest.Config{Modules: []string{"blackhole"}, CPMemory: 512 << 20})
+	owner, err := agent.Attach(dp.Instance(), "chunks", 384<<20)
+	require.NoError(t, err)
+	module, err := cpconfig.NewBlackhole(owner, "chunks")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, cpconfig.FreeBlackhole(module)) })
+	counters, _, err := cpconfig.ModuleCounterRegistry(module, "chunked")
+	require.NoError(t, err)
+	limit := shmalloc.MaxArrayLen[layout.Counter]()
+	_, err = cpconfig.RegisterCounterRange(counters, "name/", int(limit), 1)
+	require.NoError(t, err)
+	for idx := limit; idx <= limit+1; idx++ {
+		_, err = cpconfig.RegisterCounter(counters, fmt.Sprintf("name/%d", idx), 1)
+		require.NoError(t, err)
+	}
+	for _, idx := range []uint64{0, limit - 1, limit, limit + 1} {
+		require.Equal(t, idx, cpconfig.LookupCounter(counters, fmt.Sprintf("name/%d", idx)))
+	}
+	chunks := counters.NameChunkCount
+	counters.NameChunkCount = 0
+	got := cpconfig.LookupCounter(counters, "name/0")
+	counters.NameChunkCount = chunks
+	require.EqualValues(t, layout.CounterInvalid, got)
+
+	last := &unsafe.Slice(counters.NameChunks.Get(), chunks)[(limit+1)/layout.CounterNameChunkLen]
+	saved := last.Get()
+	last.Set(nil)
+	defer last.Set(saved)
+	require.EqualValues(t, layout.CounterInvalid, cpconfig.LookupCounter(counters, fmt.Sprintf("name/%d", limit+1)))
+}

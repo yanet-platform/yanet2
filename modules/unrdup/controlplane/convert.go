@@ -19,9 +19,6 @@ func sourceIsSet(source xnetip.Network) bool {
 }
 
 func configFromProto(request *unrduppb.Config) (*ModuleConfig, error) {
-	if err := request.Validate(); err != nil {
-		return nil, err
-	}
 	sourceV4, err := sourceV4FromProto(request.GetSourceV4())
 	if err != nil {
 		return nil, err

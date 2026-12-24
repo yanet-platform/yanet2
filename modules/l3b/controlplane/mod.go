@@ -99,7 +99,8 @@ func Attach(config *Config, options ...Option) (*Attachment, error) {
 	for _, option := range options {
 		option(opts)
 	}
-	base, err := modulebase.NewNativeBase(config.AttachConfig, "l3b", config.Endpoint.Unwrap(), opts.Base...)
+	ctx := cpconfig.LockContext(opts.UpdateOptions)
+	base, err := modulebase.NewNativeBaseContext(ctx, config.AttachConfig, "l3b", config.Endpoint.Unwrap(), opts.Base...)
 	if err != nil {
 		return nil, err
 	}
@@ -136,9 +137,6 @@ func (m *Attachment) Start() (*L3BModule, error) {
 
 func startModule(m *ModulePublisher, base *modulebase.Base, steps mssSettings) (*L3BModule, error) {
 	if err := steps.Install(m.owner, m.options); err != nil {
-		return nil, errors.Join(err, base.Close())
-	}
-	if err := checkStartupOwner(m.owner); err != nil {
 		return nil, errors.Join(err, base.Close())
 	}
 	service := NewServiceV2(m)

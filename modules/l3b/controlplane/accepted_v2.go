@@ -1017,7 +1017,7 @@ func (m *ModulePublisher) CreateVirtualService(ctx context.Context, request *pb.
 	if ceiling := service.GetMaxSessionSlots(); ceiling != 0 && slots > ceiling {
 		return nil, status.Error(codes.InvalidArgument, "initial capacity exceeds ceiling")
 	}
-	reals, err := ReconcileRealStates(service, nil, issueRealIdentity)
+	reals, err := ReconcileRealStates(service, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1032,10 +1032,6 @@ func (m *ModulePublisher) CreateVirtualService(ctx context.Context, request *pb.
 	}
 	m.changeMembership(pb.Kind_KIND_VIRTUAL_SERVICE, resolved, name, accepted.Incarnation)
 	return &pb.CreateVirtualServiceResponse{Accepted: accepted}, nil
-}
-
-func issueRealIdentity() ([]byte, error) {
-	return newIdentity(), nil
 }
 
 // ResizeVirtualServiceSessions orders capacity changes with VS replacement.
@@ -1162,7 +1158,7 @@ func (m *ModulePublisher) replaceVirtualService(base RealUpdateBase, request *pb
 			return nil, status.Error(codes.Unavailable, "unexpected accepted real")
 		}
 	}
-	updated, err := ReconcileRealStates(next, states, issueRealIdentity)
+	updated, err := ReconcileRealStates(next, states)
 	if err != nil {
 		return nil, err
 	}

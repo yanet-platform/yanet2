@@ -31,7 +31,7 @@ type nativeAttachment struct {
 //
 // A failed attach releases the mapping. A bus fault requires a process
 // restart against the new arena.
-func attachNative(cfg agent.AttachConfig, name string, deadline time.Time, log *zap.Logger) (*nativeAttachment, error) {
+func attachNative(ctx context.Context, cfg agent.AttachConfig, name string, deadline time.Time, log *zap.Logger) (*nativeAttachment, error) {
 	path := cfg.MemoryPath.Unwrap()
 	instanceID := cfg.InstanceID.Unwrap()
 	log.Debug("mapping shared memory",
@@ -40,7 +40,7 @@ func attachNative(cfg agent.AttachConfig, name string, deadline time.Time, log *
 		zap.Stringer("size", cfg.MemoryRequirements),
 	)
 
-	storage, err := attachReady(path, deadline, log)
+	storage, err := attachReady(ctx, path, deadline, log)
 	if err != nil {
 		return nil, fmt.Errorf("failed to attach to shared memory %q: %w", path, err)
 	}
@@ -50,7 +50,7 @@ func attachNative(cfg agent.AttachConfig, name string, deadline time.Time, log *
 			storage.Close(),
 		)
 	}
-	owner, err := agent.Attach(storage.Instances[instanceID], name, uint64(cfg.MemoryRequirements.Unwrap()))
+	owner, err := agent.AttachContext(ctx, storage.Instances[instanceID], name, uint64(cfg.MemoryRequirements.Unwrap()))
 	if err != nil {
 		return nil, errors.Join(
 			fmt.Errorf("failed to attach agent to shared memory: %w", err),
@@ -62,11 +62,11 @@ func attachNative(cfg agent.AttachConfig, name string, deadline time.Time, log *
 
 // attachReady waits for an empty file to be sized and for all instances
 // to publish readiness. Other errors fail immediately.
-func attachReady(path string, deadline time.Time, log *zap.Logger) (*zone.Storage, error) {
+func attachReady(parent context.Context, path string, deadline time.Time, log *zap.Logger) (*zone.Storage, error) {
 	if deadline.IsZero() {
 		deadline = time.Now().Add(readyTimeout)
 	}
-	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	ctx, cancel := context.WithDeadline(parent, deadline)
 	defer cancel()
 
 	retry := xbackoff.New(
@@ -86,6 +86,9 @@ func attachReady(path string, deadline time.Time, log *zap.Logger) (*zone.Storag
 		return nil
 	})
 	if waitErr != nil {
+		if err := parent.Err(); err != nil {
+			return nil, err
+		}
 		return nil, fmt.Errorf("instances not ready by %s: %w", deadline.Format(time.RFC3339), attachErr)
 	}
 	return storage, attachErr

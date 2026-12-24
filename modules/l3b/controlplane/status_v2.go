@@ -52,21 +52,32 @@ func workerIdentity(config *layout.DpConfig, idx int, worker *layout.DpWorker) [
 	return sha256.Sum256(key[:])
 }
 
+func adoptionState(state zone.Adoption) pb.Adoption {
+	switch state {
+	case zone.WorkersAdopted:
+		return pb.Adoption_ADOPTION_ADOPTED
+	case zone.WorkersPending:
+		return pb.Adoption_ADOPTION_PENDING
+	default:
+		return pb.Adoption_ADOPTION_UNAVAILABLE
+	}
+}
+
 // Only the worker scan needs a stable publication. The pin protects the
 // selected configuration and counter storage while the page is assembled.
 func observeWorkers(config *layout.DpConfig, generation *layout.CpConfigGen, observe func(int, []byte, pb.Adoption)) (pb.Adoption, []byte) {
 	cohort := sha256.New()
-	adoption := workerAdoption(config, generation, func(idx int, worker *layout.DpWorker, state pb.Adoption) {
+	adoption := zone.WorkerAdoption(config, generation, func(idx int, worker *layout.DpWorker, state zone.Adoption) {
 		identity := workerIdentity(config, idx, worker)
 		cohort.Write(identity[:])
 		if observe != nil {
-			observe(idx, identity[:], state)
+			observe(idx, identity[:], adoptionState(state))
 		}
 	})
-	if adoption == pb.Adoption_ADOPTION_UNAVAILABLE {
-		return adoption, nil
+	if adoption == zone.WorkersUnavailable {
+		return pb.Adoption_ADOPTION_UNAVAILABLE, nil
 	}
-	return adoption, cohort.Sum(nil)
+	return adoptionState(adoption), cohort.Sum(nil)
 }
 
 // Both status responses use one-byte tags for the page and its nested messages.

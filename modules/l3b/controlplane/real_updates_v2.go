@@ -67,7 +67,6 @@ func indexRealStates(reals []l3bpb.AcceptedRealState) (map[endpointKey]*l3bpb.Ac
 func ReconcileRealStates(
 	next *l3bpb.VirtualService,
 	current []l3bpb.AcceptedRealState,
-	issue func() ([]byte, error),
 ) ([]l3bpb.AcceptedRealState, error) {
 	if err := next.Validate(); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
@@ -100,17 +99,7 @@ func ReconcileRealStates(
 		if result[idx].Real != nil {
 			continue
 		}
-		if issue == nil {
-			return nil, status.Error(codes.Unavailable, "real incarnation issuer unavailable")
-		}
-		identity, err := issue()
-		if err != nil {
-			return nil, err
-		}
-		if len(identity) == 0 || len(identity) > 256 {
-			return nil, status.Error(codes.Unavailable, "invalid new real incarnation")
-		}
-		result[idx].Real = &l3bpb.RealRef{Key: proto.CloneOf(members[idx].GetKey()), Incarnation: bytes.Clone(identity)}
+		result[idx].Real = &l3bpb.RealRef{Key: proto.CloneOf(members[idx].GetKey()), Incarnation: newIdentity()}
 	}
 	return result, nil
 }

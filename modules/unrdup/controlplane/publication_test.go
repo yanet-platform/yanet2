@@ -254,7 +254,7 @@ func Test_Unrdup_RetiredIdentity(t *testing.T) {
 // Test_Unrdup_BudgetObservation verifies that an unreadable balance has no
 // numeric values and does not hide the accepted policy or healthy sibling.
 func Test_Unrdup_BudgetObservation(t *testing.T) {
-	service, _, record := publishBudgets(t, true)
+	service, owner, record := publishBudgets(t, true)
 	buckets := unsafe.Slice(record.Services.Get(), 2)
 	first := &buckets[0]
 	first.Credit = 0
@@ -271,6 +271,20 @@ func Test_Unrdup_BudgetObservation(t *testing.T) {
 		require.Equal(t, &buckets[idx].Credit, budget.CreditMilli)
 		require.Equal(t, &buckets[idx].LastMs, budget.LastMs)
 	}
+	t.Run("pending worker", func(t *testing.T) {
+		worker := owner.Instance.Dp.Workers.Get().Get()
+		installed := worker.ConfigGenEctx.Load()
+		worker.ConfigGenEctx.Store(nil)
+		defer worker.ConfigGenEctx.Store(installed)
+		response, err := service.ShowConfig(t.Context(), request)
+		require.NoError(t, err)
+		require.False(t, response.Observed.Adopted)
+		require.Len(t, response.Observed.Budgets, 2)
+		for _, budget := range response.Observed.Budgets {
+			require.True(t, budget.Available)
+			require.False(t, budget.FanoutReady)
+		}
+	})
 	domain, err := l3bshm.ClockDomain()
 	require.NoError(t, err)
 	require.Equal(t, sha256.Sum256([]byte(domain)), record.ClockDomain)
@@ -323,7 +337,7 @@ func Test_Unrdup_InconsistentProjection(t *testing.T) {
 	endpoint := record.Endpoints4.Get()
 	require.NotNil(t, endpoint)
 	request := &pb.ShowConfigRequest{Name: "reverse"}
-	for _, fault := range []string{"revision", "export length", "binding", "rate", "ingress", "peer count", "local count", "VS"} {
+	for _, fault := range []string{"revision", "export length", "short incarnation", "binding", "rate", "ingress", "peer count", "local count", "VS"} {
 		t.Run(fault, func(t *testing.T) {
 			revision, size, bound := record.Revision, record.ExportSize, record.Bound
 			rate, ingress := bucket.FanoutRate, bucket.Ingress
@@ -338,6 +352,15 @@ func Test_Unrdup_InconsistentProjection(t *testing.T) {
 				record.Revision = [32]byte{}
 			case "export length":
 				record.ExportSize = 0
+			case "short incarnation":
+				config := budgetConfig(1, 2)
+				config.Services[0].Incarnation = config.Services[0].Incarnation[:31]
+				data, err := proto.Marshal(config)
+				require.NoError(t, err)
+				export := unsafe.Slice(record.AcceptedExport.Get(), size)
+				require.Less(t, len(data), len(export))
+				defer copy(export, append([]byte(nil), export...))
+				record.ExportSize = uint64(copy(export, data))
 			case "binding":
 				record.Bound = 0
 			case "rate":
