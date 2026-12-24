@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/siderolabs/grpc-proxy/proxy"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
+	protoencoding "google.golang.org/grpc/encoding/proto"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/test/bufconn"
 
@@ -36,6 +38,25 @@ type backend struct {
 	closeErr  error
 }
 
+// forwardContentSubtype selects the wire format for a single proxied RPC.
+//
+// The proxy opens a stream even for unary calls. gRPC ignores the content
+// type in outgoing metadata and otherwise uses the proxy codec's name.
+func forwardContentSubtype(
+	ctx context.Context,
+	description *grpc.StreamDesc,
+	connection *grpc.ClientConn,
+	method string,
+	streamer grpc.Streamer,
+	options ...grpc.CallOption,
+) (grpc.ClientStream, error) {
+	values := metadata.ValueFromIncomingContext(ctx, "content-type")
+	if len(values) == 1 && values[0] == "application/grpc+"+xgrpc.FlatBuffersName {
+		options = append(slices.Clip(options), grpc.CallContentSubtype(xgrpc.FlatBuffersName))
+	}
+	return streamer(ctx, description, connection, method, options...)
+}
+
 // newBackend creates a proxying connection over a transport the caller
 // supplies, labeled with the address the registry tracks it by.
 func newBackend(
@@ -50,10 +71,12 @@ func newBackend(
 		}),
 		grpc.WithDefaultCallOptions(
 			grpc.ForceCodecV2(proxy.Codec()),
+			grpc.CallContentSubtype(protoencoding.Name),
 			grpc.UseCompressor(xgrpc.ZstdName),
 			grpc.MaxCallRecvMsgSize(int(256*datasize.MB)),
 			grpc.MaxCallSendMsgSize(int(256*datasize.MB)),
 		),
+		grpc.WithStreamInterceptor(forwardContentSubtype),
 		grpc.WithTransportCredentials(creds),
 	)
 	if err != nil {

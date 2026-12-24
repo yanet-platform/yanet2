@@ -304,6 +304,7 @@ func Test_Gateway_ProxiedRPC_WithholdsTokenFromBackend(t *testing.T) {
 
 	select {
 	case observation := <-results:
+		require.Equal(t, []string{"application/grpc+proto"}, observation.incoming.Get("content-type"))
 		require.Equal(t, []string{"forwarded"}, observation.incoming.Get("x-yanet-test"))
 		require.Empty(t, observation.incoming.Get("x-yanet-authentication"))
 	case <-time.After(5 * time.Second):

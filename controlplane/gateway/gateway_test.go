@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -41,6 +42,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/operator"
 	"github.com/yanet-platform/yanet2/common/go/testutils/tlscert"
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
+	"github.com/yanet-platform/yanet2/common/go/xflatbuffers/testdata/messages"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	readinesspb "github.com/yanet-platform/yanet2/common/readinesspb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/gateway"
@@ -2207,4 +2209,227 @@ func Test_Gateway_HTTPProxy_CountsRefusedCall(t *testing.T) {
 		}
 		return metric.GetCounter() == 1
 	}), "no handled series %v counting the refusal", want)
+}
+
+// flatBuffersProbe hosts both formats on the same backend connection.
+type flatBuffersProbe struct {
+	healthService
+	received atomic.Int32
+	canceled chan error
+}
+
+func (m *flatBuffersProbe) ServicesNames() []string {
+	return append(m.healthService.ServicesNames(), messages.Probe_ServiceDesc.ServiceName)
+}
+
+func (m *flatBuffersProbe) RegisterService(server *grpc.Server) {
+	m.healthService.RegisterService(server)
+	messages.RegisterProbeServer(server, m)
+}
+
+func (m *flatBuffersProbe) Lookup(
+	ctx context.Context,
+	request *messages.Request,
+) (*xgrpc.FlatBuffer[messages.Response], error) {
+	m.received.Add(1)
+	trailer := metadata.MD{}
+	trailer.Set("trace", metadata.ValueFromIncomingContext(ctx, "trace")...)
+	if err := grpc.SetTrailer(ctx, trailer); err != nil {
+		return nil, err
+	}
+	return flatBuffersResponse(uint64(len(request.Root(nil).Name()))), nil
+}
+
+func (m *flatBuffersProbe) Watch(
+	request *messages.Request,
+	stream grpc.ServerStreamingServer[xgrpc.FlatBuffer[messages.Response]],
+) error {
+	if err := stream.Send(flatBuffersResponse(uint64(len(request.Root(nil).Name())))); err != nil {
+		return err
+	}
+	<-stream.Context().Done()
+	m.canceled <- stream.Context().Err()
+	return stream.Context().Err()
+}
+
+func (m *flatBuffersProbe) Write(
+	stream grpc.ClientStreamingServer[messages.Request, xgrpc.FlatBuffer[messages.Response]],
+) error {
+	var total uint64
+	for {
+		request, err := stream.Recv()
+		if err == io.EOF {
+			return stream.SendAndClose(flatBuffersResponse(total))
+		}
+		if err != nil {
+			return err
+		}
+		m.received.Add(1)
+		total += uint64(len(request.Root(nil).Name()))
+	}
+}
+
+func (m *flatBuffersProbe) Exchange(
+	stream grpc.BidiStreamingServer[messages.Request, xgrpc.FlatBuffer[messages.Response]],
+) error {
+	for {
+		request, err := stream.Recv()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if err := stream.Send(flatBuffersResponse(uint64(len(request.Root(nil).Name())))); err != nil {
+			return err
+		}
+	}
+}
+
+// flatBuffersRequest builds a request with one named node.
+func flatBuffersRequest(name string) *xgrpc.FlatBuffer[messages.Request] {
+	builder := flatbuffers.NewBuilder(64)
+	label := builder.CreateString(name)
+	messages.NodeStart(builder)
+	messages.NodeAddName(builder, label)
+	node := messages.NodeEnd(builder)
+	messages.RequestStart(builder)
+	messages.RequestAddRoot(builder, node)
+	messages.FinishRequestBuffer(builder, messages.RequestEnd(builder))
+	return xgrpc.TakeFlatBuffer[messages.Request](builder)
+}
+
+// flatBuffersResponse builds a response containing one total value.
+func flatBuffersResponse(value uint64) *xgrpc.FlatBuffer[messages.Response] {
+	builder := flatbuffers.NewBuilder(64)
+	messages.TotalStart(builder)
+	messages.TotalAddValue(builder, value)
+	total := messages.TotalEnd(builder)
+	messages.ResponseStart(builder)
+	messages.ResponseAddTotal(builder, total)
+	messages.FinishResponseBuffer(builder, messages.ResponseEnd(builder))
+	return xgrpc.TakeFlatBuffer[messages.Response](builder)
+}
+
+// Test_Gateway_FlatBuffers_MixedCalls verifies that one connection alternates
+// between both formats and checks access before dispatching a request.
+func Test_Gateway_FlatBuffers_MixedCalls(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		host func(gateway.Service) gateway.GatewayOption
+	}{
+		{name: "built-in service", host: gateway.WithBuiltinService},
+		{name: "in-process backend", host: gateway.WithService},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service := &flatBuffersProbe{canceled: make(chan error, 1)}
+			authority := tlscert.NewCA(t)
+			config := gateway.DefaultConfig()
+			config.Auth = newX509AuthConfig(t, authority)
+			address := startX509Gateway(t, authority, config, tc.host(service))
+			connection := dialGateway(t, address, newClientTLSCredentials(authority.Pool()))
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			require.Eventually(t, func() bool {
+				list, err := ynpb.NewGatewayClient(connection).ListServices(ctx, &ynpb.ListServicesRequest{})
+				return err == nil && hasService(list.GetServices(), messages.Probe_ServiceDesc.ServiceName)
+			}, 5*time.Second, 10*time.Millisecond)
+
+			client := messages.NewProbeClient(connection)
+			request := flatBuffersRequest("edge")
+			_, err := client.Lookup(ctx, request)
+			require.Equal(t, codes.PermissionDenied, status.Code(err))
+			require.Zero(t, service.received.Load())
+
+			token := "basic " + base64.StdEncoding.EncodeToString([]byte("alice:s3cret"))
+			callContext := metadata.AppendToOutgoingContext(ctx, "x-yanet-authentication", token, "trace", "edge")
+			health := grpc_health_v1.NewHealthClient(connection)
+			for range 2 {
+				check, err := health.Check(callContext, &grpc_health_v1.HealthCheckRequest{})
+				require.NoError(t, err)
+				require.Equal(t, grpc_health_v1.HealthCheckResponse_SERVING, check.GetStatus())
+
+				var header, trailer metadata.MD
+				response, err := client.Lookup(callContext, request,
+					grpc.Header(&header), grpc.Trailer(&trailer), grpc.UseCompressor(xgrpc.ZstdName),
+				)
+				require.NoError(t, err)
+				require.Equal(t, uint64(4), response.Total(nil).Value())
+				require.Equal(t, []string{"application/grpc+flatbuffers"}, header.Get("content-type"))
+				require.Equal(t, []string{"edge"}, trailer.Get("trace"))
+			}
+		})
+	}
+}
+
+// Test_Gateway_FlatBuffers_ProxiedStreams verifies that a registered backend
+// receives both stream directions and observes cancellation after a reply.
+func Test_Gateway_FlatBuffers_ProxiedStreams(t *testing.T) {
+	service := &flatBuffersProbe{canceled: make(chan error, 1)}
+	backendListener := NewTestListener(t)
+	backend := grpc.NewServer()
+	service.RegisterService(backend)
+	go func() { _ = backend.Serve(backendListener) }()
+	t.Cleanup(backend.Stop)
+
+	listener := NewTestListener(t)
+	runGateway(t, gateway.DefaultConfig(), gateway.WithListener(listener))
+	connection := dialGateway(t, listener.Addr().String(), insecure.NewCredentials())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, err := ynpb.NewGatewayClient(connection).Register(ctx, &ynpb.RegisterRequest{
+		Backend: &ynpb.BackendDesc{
+			Name:     messages.Probe_ServiceDesc.ServiceName,
+			Endpoint: backendListener.Addr().String(),
+		},
+	}, grpc.WaitForReady(true))
+	require.NoError(t, err)
+	client := messages.NewProbeClient(connection)
+
+	write, err := client.Write(ctx)
+	require.NoError(t, err)
+	require.NoError(t, write.Send(flatBuffersRequest("edge")))
+	require.NoError(t, write.Send(flatBuffersRequest("a")))
+	response, err := write.CloseAndRecv()
+	require.NoError(t, err)
+	require.Equal(t, uint64(5), response.Total(nil).Value())
+
+	exchange, err := client.Exchange(ctx)
+	require.NoError(t, err)
+	require.NoError(t, exchange.Send(flatBuffersRequest("edge")))
+	response, err = exchange.Recv()
+	require.NoError(t, err)
+	require.Equal(t, uint64(4), response.Total(nil).Value())
+	require.NoError(t, exchange.CloseSend())
+	_, err = exchange.Recv()
+	require.ErrorIs(t, err, io.EOF)
+
+	watchContext, stopWatch := context.WithCancel(ctx)
+	defer stopWatch()
+	watch, err := client.Watch(watchContext, flatBuffersRequest("edge"))
+	require.NoError(t, err)
+	response, err = watch.Recv()
+	require.NoError(t, err)
+	require.Equal(t, uint64(4), response.Total(nil).Value())
+	stopWatch()
+	select {
+	case err := <-service.canceled:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-ctx.Done():
+		t.Fatal("backend never observed stream cancellation")
+	}
+
+	// A malformed second element must not reach the handler.
+	builder := flatbuffers.NewBuilder(32)
+	messages.RequestStart(builder)
+	messages.FinishRequestBuffer(builder, messages.RequestEnd(builder))
+	invalid := xgrpc.TakeFlatBuffer[messages.Request](builder)
+	before := service.received.Load()
+	write, err = client.Write(ctx)
+	require.NoError(t, err)
+	require.NoError(t, write.Send(flatBuffersRequest("first")))
+	require.NoError(t, write.Send(invalid))
+	_, err = write.CloseAndRecv()
+	require.Equal(t, codes.Internal, status.Code(err))
+	require.Equal(t, before+1, service.received.Load())
 }
