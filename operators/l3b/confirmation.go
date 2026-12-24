@@ -10,19 +10,19 @@ import (
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 )
 
-func readChild(ctx context.Context, c pb.L3BServiceClient, ref *pb.ObjectRef) (*pb.VirtualService, error) {
-	body, v, err := acceptedPages(ctx, func(cursor []byte) (*pb.SnapshotPage, error) {
+func readChild(ctx context.Context, c pb.L3BServiceClient, ref *pb.ObjectRef) (*pb.VirtualService, []pb.AcceptedRealState, *pb.AcceptedVersion, error) {
+	body, v, err := readExport(ctx, 1, func(cursor []byte) (*pb.SnapshotPage, error) {
 		r, err := c.GetVirtualService(ctx, &pb.GetVirtualServiceRequest{Name: ref.Name, Cursor: cursor})
 		return r.GetPage(), err
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
-	vs, _, _, err := pb.DecodeVirtualServiceExport(body)
+	vs, _, states, err := pb.DecodeVirtualServiceExport(body)
 	if err != nil || vs.GetName() != ref.Name || !bytes.Equal(ref.Incarnation, v.Incarnation) || vs.Validate() != nil {
-		return nil, errIncomplete
+		return nil, nil, nil, errIncomplete
 	}
-	return vs, nil
+	return vs, states, v, nil
 }
 
 func walkMembership(ctx context.Context, c pb.L3BServiceClient, binding *pb.ServiceBinding, visit func(*pb.InventoryPage) error) error {
@@ -58,7 +58,7 @@ func confirmation(ctx context.Context, c pb.L3BServiceClient, next *pb.ModuleCon
 		included[ref.Name] = true
 	}
 	for len(remaining) > 0 {
-		child, err := readChild(ctx, c, remaining[0])
+		child, _, _, err := readChild(ctx, c, remaining[0])
 		if err != nil {
 			return nil, err
 		}
@@ -80,7 +80,7 @@ func confirmation(ctx context.Context, c pb.L3BServiceClient, next *pb.ModuleCon
 					remaining = remaining[1:]
 					continue
 				}
-				other, err := readChild(ctx, c, ref)
+				other, _, _, err := readChild(ctx, c, ref)
 				if err != nil {
 					return err
 				}
@@ -107,7 +107,7 @@ func confirmation(ctx context.Context, c pb.L3BServiceClient, next *pb.ModuleCon
 				if active == nil {
 					active = map[string]bool{}
 					for _, member := range next.Confirmed.Members {
-						vs, err := readChild(ctx, c, member)
+						vs, _, _, err := readChild(ctx, c, member)
 						if err != nil {
 							return err
 						}

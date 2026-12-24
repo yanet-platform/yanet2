@@ -685,26 +685,15 @@ func (m *vipLoop) Cycle(parent context.Context) error {
 			return nil
 		}
 		if err == nil {
-			for idx, service := range target.Services {
-				if !current() {
-					return errIncomplete
-				}
-				grown, failure := autoGrowOnce(ctx, m.client, service.Ref, service.Token, m.config.GrowPercent)
-				if failure != nil {
-					m.log.Warn("session growth failed", zap.Error(failure))
-				}
-				if grown != nil {
-					// Only the resized service may change token before renewal.
-					target.Services[idx].Token = grown.Token
-					if m.config.ManageInventory {
-						identity.PinService(service.Ref.Name, hex.EncodeToString(grown.Incarnation), grown.Token)
-					}
-					stage = "post-growth serving target"
+			grown, failure := m.growSessions(ctx, &target, &identity, current)
+			if failure != nil {
+				return failure
+			}
+			if grown {
+				stage = "post-growth serving target"
+				err = refresh()
+				for retryPublication(err) {
 					err = refresh()
-					for retryPublication(err) {
-						err = refresh()
-					}
-					break
 				}
 			}
 		}
@@ -778,4 +767,25 @@ func (m *vipLoop) Cycle(parent context.Context) error {
 	}
 	release()
 	return m.Step(parent, RouteInput{BlockPublished: true, Generation: stamp.Version()})
+}
+
+func (m *vipLoop) growSessions(ctx context.Context, target *ServingTarget, identity *BindingIdentity, current func() bool) (bool, error) {
+	for idx, service := range target.Services {
+		if !current() {
+			return false, errIncomplete
+		}
+		grown, failure := autoGrowOnce(ctx, m.client, service.Ref, service.Token, m.config.GrowPercent)
+		if failure != nil {
+			m.log.Warn("session growth failed", zap.Error(failure))
+		}
+		if grown != nil {
+			// Only the resized service may change token before renewal.
+			target.Services[idx].Token = grown.Token
+			if m.config.ManageInventory {
+				identity.PinService(service.Ref.Name, hex.EncodeToString(grown.Incarnation), grown.Token)
+			}
+			return true, nil
+		}
+	}
+	return false, nil
 }

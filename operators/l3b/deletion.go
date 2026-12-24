@@ -115,7 +115,7 @@ func (m *process) resolveDeletion(ctx context.Context, snapshot *ServicesSnapsho
 			return errIncomplete
 		}
 		_, keep = snapshot.Parents[name]
-		actual, err = acceptedParent(ctx, m.client, name)
+		_, actual, err = ReadParent(ctx, m.client, name)
 	case pb.Kind_KIND_MODULE_CONFIG:
 		if !bytes.Equal(m.state.Modules[name], pending.Incarnation) {
 			return errIncomplete
