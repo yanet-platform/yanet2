@@ -63,24 +63,24 @@ func servicePolicyToken(record *layout.L3bVirtualServiceObject) []byte {
 func (m *ModulePublisher) storeExport(entity *layout.CpEntity, body []byte) error {
 	limit := atomic.LoadUint64(&m.owner.Agent.MemoryLimit)
 	size := uint64(len(body))
-	if size > limit || m.exportBytes > limit-size {
+	if size > limit || m.exports.Bytes > limit-size {
 		return status.Error(codes.ResourceExhausted, "retained export budget exceeded")
 	}
-	m.exportBytes += size
-	m.exports.Store(entity, body)
+	m.exports.Bytes += size
+	m.exports.Bodies.Store(entity, body)
 	return nil
 }
 
 func (m *ModulePublisher) dropExport(entity *layout.CpEntity) {
-	if value, ok := m.exports.LoadAndDelete(entity); ok {
-		m.exportBytes -= uint64(len(value.([]byte)))
+	if value, ok := m.exports.Bodies.LoadAndDelete(entity); ok {
+		m.exports.Bytes -= uint64(len(value.([]byte)))
 	}
 }
 
 // Store before publication so a reader can resolve the new generation
 // during worker adoption. Reclaim only after the last native pin drains.
 func (m *ModulePublisher) exportFor(entity *layout.CpEntity) []byte {
-	value, _ := m.exports.Load(entity)
+	value, _ := m.exports.Bodies.Load(entity)
 	body, _ := value.([]byte)
 	return body
 }

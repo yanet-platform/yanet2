@@ -62,8 +62,7 @@ type ModulePublisher struct {
 	unavailable    atomic.Bool
 	cursorKey      []byte
 	cursorSigner   ed25519.PrivateKey
-	exports        sync.Map // *layout.CpEntity to immutable []byte, read under a generation pin
-	exportBytes    uint64
+	exports        PublisherExports
 	retired        []*layout.CpModule
 	retiredObjects []retiredObject
 	cleanupPages   map[*layout.CpObject]*pb.VsStatusPage
@@ -74,6 +73,20 @@ type ModulePublisher struct {
 	sampling       bool
 	sessionDefault uint32
 	sessionCeiling uint32
+}
+
+// PublisherExports holds a standalone publisher's immutable snapshots.
+//
+// Inspect only between operations. The publisher owns all writes.
+type PublisherExports struct {
+	Bodies sync.Map // *layout.CpEntity to immutable []byte
+	Bytes  uint64
+}
+
+// NewStandalonePublisher also returns the export inventory of this attachment.
+func NewStandalonePublisher(owner *agent.Agent, options ...cpconfig.UpdateOption) (*ModulePublisher, *PublisherExports) {
+	m := NewModulePublisher(owner, options...)
+	return m, &m.exports
 }
 
 // NewModulePublisher starts a new permit domain on a matching native layout.
