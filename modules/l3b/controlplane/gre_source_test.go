@@ -136,7 +136,7 @@ func checkGRESource(t *testing.T, mode pb.Encapsulation, source, destination str
 			Encapsulation:   mode.Enum(),
 			SourceBaseIpv4:  netip.MustParseAddr(base4).AsSlice(),
 			SourceBaseIpv6:  netip.MustParseAddr(base).AsSlice(),
-			Reals:           pb.NewRealList([]*pb.Real{{Key: &pb.RealKey{DestinationAddress: netip.MustParseAddr(tc.real).AsSlice()}}}),
+			Reals:           &pb.RealList{Members: []*pb.Real{{Key: &pb.RealKey{DestinationAddress: netip.MustParseAddr(tc.real).AsSlice()}}}},
 		}
 		if tc.name == "override4" {
 			service.SourceOverrideIpv4 = netip.MustParseAddr(override).AsSlice()

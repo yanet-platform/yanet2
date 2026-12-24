@@ -63,7 +63,7 @@ func Test_ModulePublisher_CancelDuringPreparation(t *testing.T) {
 		_, err := publisher.CreateService(ctx, parent)
 		return err
 	})
-	config := &pb.ModuleConfig{Name: "cancel", Services: pb.NewServiceList(nil)}
+	config := &pb.ModuleConfig{Name: "cancel", Services: &pb.ServiceList{}}
 	module := &pb.CreateModuleConfigRequest{Config: config, Permit: prepare(pb.Kind_KIND_MODULE_CONFIG)}
 	check(func(ctx context.Context) error {
 		_, err := publisher.CreateModuleConfig(ctx, module)
@@ -71,7 +71,7 @@ func Test_ModulePublisher_CancelDuringPreparation(t *testing.T) {
 	})
 	current, err := publisher.GetModuleConfig(ctx, &pb.GetModuleConfigRequest{Name: config.Name})
 	require.NoError(t, err)
-	config.Metadata = new("change")
+	config.Metadata = "change"
 	update := &pb.UpdateModuleConfigRequest{Config: config, ExpectedToken: current.GetPage().GetAccepted().GetToken()}
 	check(func(ctx context.Context) error {
 		_, err := publisher.UpdateModuleConfig(ctx, update)
@@ -92,7 +92,7 @@ func Test_ModulePublisher_RetiresModuleAfterReader(t *testing.T) {
 	ctx := t.Context()
 	grant, err := publisher.PrepareCreate(ctx, &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_MODULE_CONFIG.Enum(), Name: "test"})
 	require.NoError(t, err)
-	config := &pb.ModuleConfig{Name: "test", Services: pb.NewServiceList(nil), Metadata: new("first")}
+	config := &pb.ModuleConfig{Name: "test", Services: &pb.ServiceList{}, Metadata: "first"}
 	memory := &owner.Agent.MemoryContext
 	used := func() uint64 { return memory.BallocSize - memory.BfreeSize }
 	empty := used()
@@ -105,7 +105,7 @@ func Test_ModulePublisher_RetiresModuleAfterReader(t *testing.T) {
 	defer reader.Release()
 	old := (*layout.ModuleConfig)(unsafe.Pointer(reader.LookupModule("l3b", "test")))
 	require.NotNil(t, old)
-	config.Metadata = new("second")
+	config.Metadata = "second"
 	bodyBefore, ok := inventoryStore.Bodies.Load(&old.CpModule.Entity)
 	require.True(t, ok)
 	// Either version fits alone, but publication must retain both.
@@ -126,7 +126,7 @@ func Test_ModulePublisher_RetiresModuleAfterReader(t *testing.T) {
 
 	// Two versions fit, but the reader still pins the first.
 	current := instance.Cp.CpConfigGen.Load()
-	config.Metadata = new("third!")
+	config.Metadata = "third!"
 	atomic.StoreUint64(&owner.Agent.MemoryLimit, inventoryStore.Bytes+1)
 	_, err = publisher.UpdateModuleConfig(ctx, &pb.UpdateModuleConfigRequest{Config: config, ExpectedToken: changed.GetAccepted().GetToken()})
 	atomic.StoreUint64(&owner.Agent.MemoryLimit, limit)
@@ -246,16 +246,16 @@ func Test_ModulePublisher_WaitsForWorkerAdoption(t *testing.T) {
 	var publisher *l3b.ModulePublisher
 	var pending, prepare, create, update error
 	next := &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_MODULE_CONFIG.Enum(), Name: "next"}
-	config := &pb.ModuleConfig{Name: "next", Services: pb.NewServiceList(nil)}
+	config := &pb.ModuleConfig{Name: "next", Services: &pb.ServiceList{}}
 	var permit []byte
 	delivery := cpconfig.WithDelivery(dataplane.BeforeSwitch(func(*layout.DpConfig, *layout.CpConfigGen) {
 		_, pending = publisher.ListModuleConfigs(ctx, &pb.ListModuleConfigsRequest{})
 		_, prepare = publisher.PrepareCreate(ctx, next)
 		_, create = publisher.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequest{
-			Config: &pb.ModuleConfig{Name: "next", Services: pb.NewServiceList(nil)}, Permit: permit,
+			Config: &pb.ModuleConfig{Name: "next", Services: &pb.ServiceList{}}, Permit: permit,
 		})
 		_, update = publisher.UpdateModuleConfig(ctx, &pb.UpdateModuleConfigRequest{
-			Config: &pb.ModuleConfig{Name: "empty", Services: pb.NewServiceList(nil)}, ExpectedToken: permit,
+			Config: &pb.ModuleConfig{Name: "empty", Services: &pb.ServiceList{}}, ExpectedToken: permit,
 		})
 	}))
 	publisher = l3b.NewModulePublisher(owner, delivery)
@@ -270,7 +270,7 @@ func Test_ModulePublisher_WaitsForWorkerAdoption(t *testing.T) {
 	grant, err := publisher.PrepareCreate(ctx, &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_MODULE_CONFIG.Enum(), Name: "empty"})
 	require.NoError(t, err)
 	created, err := publisher.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequest{
-		Config: &pb.ModuleConfig{Name: "empty", Services: pb.NewServiceList(nil)}, Permit: grant.GetPermit(),
+		Config: &pb.ModuleConfig{Name: "empty", Services: &pb.ServiceList{}}, Permit: grant.GetPermit(),
 	})
 	require.NoError(t, err)
 	require.Equal(t, codes.Unavailable, status.Code(pending))
@@ -298,7 +298,7 @@ func Test_ModulePublisher_RejectsRetainedModule(t *testing.T) {
 	prepare := func(name string) *pb.CreateModuleConfigRequest {
 		grant, err := first.PrepareCreate(ctx, &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_MODULE_CONFIG.Enum(), Name: name})
 		require.NoError(t, err)
-		return &pb.CreateModuleConfigRequest{Config: &pb.ModuleConfig{Name: name, Services: pb.NewServiceList(nil)}, Permit: grant.GetPermit()}
+		return &pb.CreateModuleConfigRequest{Config: &pb.ModuleConfig{Name: name, Services: &pb.ServiceList{}}, Permit: grant.GetPermit()}
 	}
 	stale := prepare("unused")
 	request := prepare("empty")

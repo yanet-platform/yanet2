@@ -64,11 +64,11 @@ func Test_L3B_TunnelGatewayPin(t *testing.T) {
 	service := &pb.VirtualService{
 		Name: assignment.VS, Key: &pb.VsKey{Vip: []byte{192, 0, 2, 20}, Protocol: pb.Transport_TRANSPORT_TCP.Enum(), Port: new(uint32(80))},
 		Scheduler: pb.Scheduler_SCHEDULER_HASH.Enum(), Encapsulation: pb.Encapsulation_ENCAPSULATION_GRE.Enum(),
-		SourceBaseIpv4: []byte{192, 0, 2, 30}, MaxSessionSlots: new(uint32(1024)), Reals: pb.NewRealList(nil),
+		SourceBaseIpv4: []byte{192, 0, 2, 30}, MaxSessionSlots: new(uint32(1024)), Reals: &pb.RealList{},
 	}
 	assignment.Checks = []l3b.HealthCheck{{ID: "probe", Retries: new(uint8(0)), MaxAgeMs: 20000}}
 	for _, address := range []net.IP{{192, 0, 2, 1}, {192, 0, 2, 2}} {
-		service.Reals = pb.NewRealList(append(service.Reals.Items(), &pb.Real{Key: &pb.RealKey{DestinationAddress: address}}))
+		service.Reals.Members = append(service.Reals.Members, &pb.Real{Key: &pb.RealKey{DestinationAddress: address}})
 	}
 	config := l3b.DefaultConfig()
 	config.MemoryPath = xcfg.MustNonEmptyString(files[0])
@@ -156,7 +156,7 @@ func Test_L3B_TunnelGatewayPin(t *testing.T) {
 	for _, fault := range []string{"stale token", "unknown mode", "unknown GRE extension", "invalid source"} {
 		t.Run(fault, func(t *testing.T) {
 			candidate := proto.CloneOf(service)
-			candidate.Reals = pb.NewRealList([]*pb.Real{{Key: second.Key}})
+			candidate.Reals = &pb.RealList{Members: []*pb.Real{{Key: second.Key}}}
 			expectedToken, want := token, codes.InvalidArgument
 			switch fault {
 			case "stale token":

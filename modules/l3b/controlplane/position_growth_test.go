@@ -55,7 +55,7 @@ func checkPositionGrowth(t *testing.T, keepA bool) {
 	})
 	require.NoError(t, err)
 	created, err := publisher.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequest{
-		Config: &pb.ModuleConfig{Name: "test", Services: pb.NewServiceList(nil)},
+		Config: &pb.ModuleConfig{Name: "test", Services: &pb.ServiceList{}},
 		Permit: grant.Permit,
 	})
 	require.NoError(t, err)

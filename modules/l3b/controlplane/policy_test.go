@@ -153,7 +153,7 @@ func checkActiveExport(t *testing.T, config *l3b.Config, dataplane *nativetest.D
 	service.MaxSessionSlots = new(uint32(128))
 	service.SessionTimeouts = &pb.SessionTimeouts{TcpTimeWait: new(uint32(3))}
 	for idx := range 16 {
-		service.Reals = pb.NewRealList(append(service.Reals.Items(), &pb.Real{Key: &pb.RealKey{DestinationAddress: []byte{192, 0, 2, byte(idx + 2)}}, Metadata: new(strings.Repeat("a", 255))}))
+		service.Reals.Members = append(service.Reals.Members, &pb.Real{Key: &pb.RealKey{DestinationAddress: []byte{192, 0, 2, byte(idx + 2)}}, Metadata: strings.Repeat("a", 255)})
 	}
 	created, err := client.CreateVirtualService(ctx, &pb.CreateVirtualServiceRequest{Vs: service, InitialSessionSlots: new(uint32(64)), Permit: permit(pb.Kind_KIND_VIRTUAL_SERVICE, service.Name)})
 	require.NoError(t, err)
@@ -204,7 +204,7 @@ func checkActiveExport(t *testing.T, config *l3b.Config, dataplane *nativetest.D
 	require.NoError(t, err)
 	require.True(t, proto.Equal(created.Accepted, equal.Accepted))
 	for idx := range 16 {
-		request.Vs.Reals = pb.NewRealList(append(request.Vs.Reals.Items(), &pb.Real{Key: &pb.RealKey{DestinationAddress: []byte{192, 0, 2, byte(idx + 32)}}, Metadata: new(strings.Repeat("b", 255))}))
+		request.Vs.Reals.Members = append(request.Vs.Reals.Members, &pb.Real{Key: &pb.RealKey{DestinationAddress: []byte{192, 0, 2, byte(idx + 32)}}, Metadata: strings.Repeat("b", 255)})
 	}
 	_, err = client.UpdateVirtualService(ctx, request)
 	require.Equal(t, codes.ResourceExhausted, status.Code(err))
@@ -212,7 +212,7 @@ func checkActiveExport(t *testing.T, config *l3b.Config, dataplane *nativetest.D
 	other := proto.CloneOf(service)
 	other.Name = "other"
 	other.Key.Vip[3]++
-	other.Reals = pb.NewRealList(other.Reals.Items()[:1])
+	other.Reals = &pb.RealList{Members: other.Reals.GetMembers()[:1]}
 	second, err := client.CreateVirtualService(ctx, &pb.CreateVirtualServiceRequest{Vs: other, InitialSessionSlots: new(uint32(64)), Permit: permit(pb.Kind_KIND_VIRTUAL_SERVICE, other.Name)})
 	require.NoError(t, err)
 	refused(client, other.Name, continuation, codes.Aborted)

@@ -37,7 +37,7 @@ func moduleStorageFixture(t *testing.T) (*zone.Instance, *agent.Agent, cpconfig.
 		grant, err := publisher.PrepareCreate(ctx, &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_MODULE_CONFIG.Enum(), Name: name})
 		require.NoError(t, err)
 		_, err = publisher.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequest{
-			Config: &pb.ModuleConfig{Name: name, Services: pb.NewServiceList(nil)},
+			Config: &pb.ModuleConfig{Name: name, Services: &pb.ServiceList{}},
 			Permit: grant.Permit,
 		})
 		require.NoError(t, err)
