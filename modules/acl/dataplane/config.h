@@ -58,13 +58,33 @@ struct acl_family_rows {
 
 // The protocol line has one byte range for each packet path.
 enum {
-	ACL_GRAPH_FRAGMENT_BASE = 256,
-	ACL_GRAPH_TCP_BASE = 512,
-	ACL_GRAPH_ICMP_BASE = 768,
-	ACL_GRAPH_PROTOCOL_POINTS = 1024,
+	ACL_GRAPH_PROTOCOL_RANGE = UINT8_MAX + 1,
+	ACL_GRAPH_FRAGMENT_BASE = ACL_GRAPH_PROTOCOL_RANGE,
+	ACL_GRAPH_TCP_BASE = ACL_GRAPH_FRAGMENT_BASE + ACL_GRAPH_PROTOCOL_RANGE,
+	ACL_GRAPH_ICMP_BASE = ACL_GRAPH_TCP_BASE + ACL_GRAPH_PROTOCOL_RANGE,
+	ACL_GRAPH_PROTOCOL_POINTS =
+		ACL_GRAPH_ICMP_BASE + ACL_GRAPH_PROTOCOL_RANGE,
 };
 
-// Each address class selects a page and then a slot within that page.
+// Device, protocol and port classes index a row directly. Address
+// classes use all 32 bits and select a page by all but the low byte.
+enum {
+	ACL_GRAPH_MAX_DIRECT_CLASSES = UINT16_MAX + 1,
+	ACL_GRAPH_PAGE_SIZE = UINT8_MAX + 1,
+};
+
+enum acl_graph_axis {
+	ACL_GRAPH_AXIS_DEVICE,
+	ACL_GRAPH_AXIS_PROTOCOL,
+	ACL_GRAPH_AXIS_SRC_PORT,
+	ACL_GRAPH_AXIS_DST_PORT,
+	ACL_GRAPH_AXIS_DST,
+	ACL_GRAPH_AXIS_SRC,
+	ACL_GRAPH_AXES,
+};
+
+// Levels follow lookup order. Every nonterminal word is an offset
+// into the next level. Each address selects a page and then a slot.
 enum acl_graph_level {
 	ACL_GRAPH_ROOT,
 	ACL_GRAPH_DST_PORT,
@@ -73,6 +93,14 @@ enum acl_graph_level {
 	ACL_GRAPH_SRC_HIGH,
 	ACL_GRAPH_SRC_LOW,
 	ACL_GRAPH_LEVELS,
+};
+
+// Each family stores the class counts and level lengths before the
+// graph. Lengths and offsets count 32-bit words.
+struct acl_graph_header {
+	uint32_t classes[ACL_GRAPH_AXES];
+	uint32_t lengths[ACL_GRAPH_LEVELS];
+	uint32_t words[];
 };
 
 // The root starts at the device of this execution context.
@@ -364,9 +392,7 @@ struct acl_module_config {
 	uint64_t sync_sent_counter_id;
 	uint64_t sync_overflow_counter_id;
 
-	// Each optional graph replaces the joints of one family. Its
-	// single slice starts with six class counts and six level lengths,
-	// then holds the levels in lookup order, all in 32-bit words.
+	// Each optional graph replaces the joints of one family.
 	struct acl_graph_config graph4;
 	struct acl_graph_config graph6;
 };

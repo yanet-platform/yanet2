@@ -1,9 +1,15 @@
+//go:build linux && (amd64 || arm64)
+
 package decision
 
 import (
-	"math"
 	"unsafe"
+
+	"github.com/yanet-platform/yanet2/controlplane/native/classify"
 )
+
+// The first page of each address level represents a miss for every suffix.
+const emptySubtree = 0
 
 // A level grows in blocks of whole pages, so adding a page never moves
 // an earlier one. A wide page can occupy a block of its own.
@@ -18,7 +24,7 @@ func newPageStore(width int) pageStore {
 	const blockBytes = 64 << 10
 	return pageStore{
 		Width:      width,
-		BlockWords: max(1, blockBytes/u32Size/width) * width,
+		BlockWords: max(1, blockBytes/wordBytes/width) * width,
 		Offsets:    map[string]uint32{},
 	}
 }
@@ -79,7 +85,7 @@ func (m *compiler) initPages() error {
 		empty := make([]uint32, m.Pages[level].Width)
 		if level == sourceLow {
 			for idx := range empty {
-				empty[idx] = math.MaxUint32
+				empty[idx] = classify.InvalidRule
 			}
 		}
 		if _, err := m.intern(level, empty); err != nil {
@@ -94,7 +100,7 @@ func (m *compiler) initPages() error {
 
 // bytesOf exposes words as a lookup key for the lifetime of the input.
 func bytesOf(words []uint32) []byte {
-	return unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(words))), u32Size*len(words))
+	return unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(words))), wordBytes*len(words))
 }
 
 // intern budgets each unique page once for the build and once for
@@ -105,7 +111,7 @@ func (m *compiler) intern(level int, words []uint32) (uint32, error) {
 	if offset, ok := store.Offsets[string(key)]; ok {
 		return offset, nil
 	}
-	if err := m.reserve(2*len(key) + u32Size); err != nil {
+	if err := m.reserve(2*len(key) + wordBytes); err != nil {
 		return 0, err
 	}
 	return store.Add(words), nil
@@ -114,17 +120,17 @@ func (m *compiler) intern(level int, words []uint32) (uint32, error) {
 // merge takes the earlier winner for each suffix of two subgraphs.
 // A pair shared by many parents is merged only once.
 func (m *compiler) merge(level int, left, right uint32) (uint32, error) {
-	if left == right || right == 0 {
+	if left == right || right == emptySubtree {
 		return left, nil
 	}
-	if left == 0 {
+	if left == emptySubtree {
 		return right, nil
 	}
 	key := [2]uint32{min(left, right), max(left, right)}
 	if offset, ok := m.Merged[level][key]; ok {
 		return offset, nil
 	}
-	if err := m.reserve(3 * u32Size); err != nil {
+	if err := m.reserve((len(key) + 1) * wordBytes); err != nil {
 		return 0, err
 	}
 	store := &m.Pages[level]
@@ -143,8 +149,9 @@ func (m *compiler) merge(level int, left, right uint32) (uint32, error) {
 		merged[idx] = offset
 	}
 	offset, err := m.intern(level, merged)
-	if err == nil {
-		m.Merged[level][key] = offset
+	if err != nil {
+		return 0, err
 	}
-	return offset, err
+	m.Merged[level][key] = offset
+	return offset, nil
 }

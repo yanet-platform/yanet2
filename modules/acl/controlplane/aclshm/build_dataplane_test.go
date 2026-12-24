@@ -7,6 +7,7 @@ import (
 	"net"
 	"syscall"
 	"testing"
+	"unsafe"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/gopacket/gopacket"
@@ -353,8 +354,8 @@ func Test_UpdateModules_SwitchesClassifiers(t *testing.T) {
 	}
 }
 
-// Test_UpdateModules_RefusesInvalidGraph verifies that a slice shorter
-// than its declared levels leaves the previous classifier active.
+// Test_UpdateModules_RefusesInvalidGraph verifies that inconsistent
+// dimensions or a truncated slice leave the previous classifier active.
 func Test_UpdateModules_RefusesInvalidGraph(t *testing.T) {
 	dataplane := newACLDataplane(t)
 	instance := dataplane.Instance()
@@ -366,14 +367,37 @@ func Test_UpdateModules_RefusesInvalidGraph(t *testing.T) {
 	rejected, err := aclshm.NewConfig(dataplane.owner, "acl0", mixedRules(), "", "", aclshm.WithClassifier(aclshm.ClassifierDAG))
 	require.NoError(t, err)
 	slice := &configOf(rejected).Graph6.Words
-	slice.ElemLen--
-	err = cpconfig.UpdateModules(instance, []*layout.CpModule{rejected}, dataplane.deliver())
+	extent := slice.Extents.Get()
+	require.NotNil(t, extent)
+	require.GreaterOrEqual(t, uintptr(extent.Bytes), unsafe.Sizeof(layout.AclGraphHeader{}))
+	header := (*layout.AclGraphHeader)(unsafe.Pointer(extent.Block.Get()))
 
-	var refusal *cpconfig.PrepareError
-	require.ErrorAs(t, err, &refusal)
-	require.Equal(t, syscall.EINVAL, refusal.Errno)
-	require.Zero(t, slice.AbsView)
-	slice.ElemLen++
+	for _, tc := range []struct {
+		name   string
+		damage func()
+	}{
+		{name: "truncated slice", damage: func() { slice.ElemLen-- }},
+		{name: "missing IPv6 graph", damage: func() { slice.ElemLen = 0 }},
+		{name: "empty source address axis", damage: func() { header.Classes[layout.AclGraphAxisSrc] = 0 }},
+		{name: "too many port classes", damage: func() {
+			header.Classes[layout.AclGraphAxisDstPort] = uint32(layout.AclGraphMaxDirectClasses) + 1
+		}},
+		{name: "partial address page", damage: func() {
+			header.Lengths[layout.AclGraphDstLow]--
+			header.Lengths[layout.AclGraphSrcLow]++
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			length, original := slice.ElemLen, *header
+			t.Cleanup(func() { slice.ElemLen, *header = length, original })
+			tc.damage()
+			err := cpconfig.UpdateModules(instance, []*layout.CpModule{rejected}, dataplane.deliver())
+			var refusal *cpconfig.PrepareError
+			require.ErrorAs(t, err, &refusal)
+			require.Equal(t, syscall.EINVAL, refusal.Errno)
+			require.Zero(t, slice.AbsView)
+		})
+	}
 	require.NoError(t, aclshm.FreeConfig(rejected))
 
 	before := dataplane.ruleCount(t, "dns6")

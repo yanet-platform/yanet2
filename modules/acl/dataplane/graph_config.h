@@ -1,30 +1,29 @@
 #pragma once
 
-// A family occupies one virtual slice. Its header gives the number of
-// classes per input field and the number of words in each graph level.
-
 #include <errno.h>
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "lib/dataplane/config/vmap.h"
 
 #include "config.h"
 
-enum acl_graph_axis {
-	ACL_GRAPH_DEVICE,
-	ACL_GRAPH_PROTOCOL,
-	ACL_GRAPH_SOURCE_PORT,
-	ACL_GRAPH_DESTINATION_PORT,
-	ACL_GRAPH_DESTINATION,
-	ACL_GRAPH_SOURCE,
-	ACL_GRAPH_AXES,
-};
+static inline uint64_t
+acl_graph_page_count(uint32_t classes) {
+	return ((uint64_t)classes + ACL_GRAPH_PAGE_SIZE - 1) /
+	       ACL_GRAPH_PAGE_SIZE;
+}
 
-struct acl_graph_header {
-	uint32_t classes[ACL_GRAPH_AXES];
-	uint32_t lengths[ACL_GRAPH_LEVELS];
-	uint32_t words[];
-};
+static inline bool
+acl_graph_valid_classes(enum acl_graph_axis axis, uint32_t count) {
+	if (count == 0) {
+		return false;
+	}
+	if (axis == ACL_GRAPH_AXIS_SRC || axis == ACL_GRAPH_AXIS_DST) {
+		return true;
+	}
+	return count <= ACL_GRAPH_MAX_DIRECT_CLASSES;
+}
 
 // Check the slice and the dimensions needed to split it into whole pages.
 //
@@ -44,23 +43,22 @@ acl_graph_check(const struct shm_vmap_desc *slice) {
 	}
 	const uint32_t *classes = header->classes;
 	for (uint32_t idx = 0; idx < ACL_GRAPH_AXES; ++idx) {
-		if (classes[idx] == 0 ||
-		    (idx < ACL_GRAPH_DESTINATION && classes[idx] > 65536)) {
+		if (!acl_graph_valid_classes(idx, classes[idx])) {
 			return -EINVAL;
 		}
 	}
 	const uint32_t *lengths = header->lengths;
 	const uint64_t widths[ACL_GRAPH_LEVELS] = {
-		[ACL_GRAPH_ROOT] = (uint64_t)classes[ACL_GRAPH_DEVICE] *
-				   classes[ACL_GRAPH_PROTOCOL] *
-				   classes[ACL_GRAPH_SOURCE_PORT],
-		[ACL_GRAPH_DST_PORT] = classes[ACL_GRAPH_DESTINATION_PORT],
+		[ACL_GRAPH_ROOT] = (uint64_t)classes[ACL_GRAPH_AXIS_DEVICE] *
+				   classes[ACL_GRAPH_AXIS_PROTOCOL] *
+				   classes[ACL_GRAPH_AXIS_SRC_PORT],
+		[ACL_GRAPH_DST_PORT] = classes[ACL_GRAPH_AXIS_DST_PORT],
 		[ACL_GRAPH_DST_HIGH] =
-			((uint64_t)classes[ACL_GRAPH_DESTINATION] + 255) / 256,
-		[ACL_GRAPH_DST_LOW] = 256,
+			acl_graph_page_count(classes[ACL_GRAPH_AXIS_DST]),
+		[ACL_GRAPH_DST_LOW] = ACL_GRAPH_PAGE_SIZE,
 		[ACL_GRAPH_SRC_HIGH] =
-			((uint64_t)classes[ACL_GRAPH_SOURCE] + 255) / 256,
-		[ACL_GRAPH_SRC_LOW] = 256,
+			acl_graph_page_count(classes[ACL_GRAPH_AXIS_SRC]),
+		[ACL_GRAPH_SRC_LOW] = ACL_GRAPH_PAGE_SIZE,
 	};
 	if (lengths[ACL_GRAPH_ROOT] != widths[ACL_GRAPH_ROOT]) {
 		return -EINVAL;
@@ -88,8 +86,8 @@ acl_graph_prepare(
 		graph->level[level] = page;
 		page += header->lengths[level];
 	}
-	graph->source_ports = header->classes[ACL_GRAPH_SOURCE_PORT];
-	graph->level[ACL_GRAPH_ROOT] += device *
-					header->classes[ACL_GRAPH_PROTOCOL] *
-					graph->source_ports;
+	graph->source_ports = header->classes[ACL_GRAPH_AXIS_SRC_PORT];
+	graph->level[ACL_GRAPH_ROOT] +=
+		device * header->classes[ACL_GRAPH_AXIS_PROTOCOL] *
+		graph->source_ports;
 }

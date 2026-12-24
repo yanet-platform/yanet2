@@ -1,3 +1,5 @@
+//go:build linux && (amd64 || arm64)
+
 package decision_test
 
 import (
@@ -7,24 +9,25 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm/internal/decision"
 )
 
-// lookup follows the six offsets for a tuple of leaf classes.
+type match = [len(decision.Classes{})][]uint32
+
+// lookup reads each level by its dataplane index, independently of the
+// order in which the compiler created the pages.
 func lookup(graph decision.Graph, classes, key decision.Classes) uint32 {
+	const pageSize = uint32(layout.AclGraphPageSize)
 	row := key[decision.Device]*classes[decision.Protocol] + key[decision.Protocol]
+	root := row*classes[decision.SourcePort] + key[decision.SourcePort]
 	destination, source := key[decision.Destination], key[decision.Source]
-	path := [...]uint32{
-		row*classes[decision.SourcePort] + key[decision.SourcePort],
-		key[decision.DestinationPort],
-		destination >> 8, destination & 255,
-		source >> 8, source & 255,
-	}
-	var offset uint32
-	for level, value := range path {
-		offset = graph[level][offset+value]
-	}
-	return offset
+	offset := graph[layout.AclGraphRoot][root]
+	offset = graph[layout.AclGraphDstPort][offset+key[decision.DestinationPort]]
+	offset = graph[layout.AclGraphDstHigh][offset+destination/pageSize]
+	offset = graph[layout.AclGraphDstLow][offset+destination%pageSize]
+	offset = graph[layout.AclGraphSrcHigh][offset+source/pageSize]
+	return graph[layout.AclGraphSrcLow][offset+source%pageSize]
 }
 
 // firstMatch scans the rules independently of their input order.
@@ -47,12 +50,18 @@ nextRule:
 func Test_Classes_FirstMatch(t *testing.T) {
 	classes := decision.Classes{2, 3, 2, 2, 257, 513}
 	rules := []decision.Rule{
-		{Index: 1, Match: [6][]uint32{nil, nil, {}, nil, nil, nil}},
-		{Index: 12, Match: [6][]uint32{{1}, nil, nil, nil, nil, nil}},
-		{Index: 5, Match: [6][]uint32{nil, {0, 2}, nil, {1}, {0, 256}, nil}},
-		{Index: 4, Match: [6][]uint32{{1}, nil, {1}, nil, {255, 256}, {0, 255, 256, 512}}},
-		{Index: 4, Match: [6][]uint32{{1}, {1}, nil, nil, {255, 256}, {0, 255, 256, 512}}},
-		{Index: 0, Match: [6][]uint32{nil, nil, nil, nil, nil, {256}}},
+		{Index: 1, Match: match{decision.SourcePort: {}}},
+		{Index: 12, Match: match{decision.Device: {1}}},
+		{Index: 5, Match: match{decision.Protocol: {0, 2}, decision.DestinationPort: {1}, decision.Destination: {0, 256}}},
+		{Index: 4, Match: match{
+			decision.Device: {1}, decision.SourcePort: {1},
+			decision.Destination: {255, 256}, decision.Source: {0, 255, 256, 512},
+		}},
+		{Index: 4, Match: match{
+			decision.Device: {1}, decision.Protocol: {1},
+			decision.Destination: {255, 256}, decision.Source: {0, 255, 256, 512},
+		}},
+		{Index: 0, Match: match{decision.Source: {256}}},
 	}
 	graph, err := classes.Compile(rules)
 	require.NoError(t, err)
@@ -78,10 +87,12 @@ func Test_Classes_WideAddresses(t *testing.T) {
 	const last = 1 << 16
 	classes := decision.Classes{1, 1, 1, 2, last + 1, last + 1}
 	rules := []decision.Rule{
-		{Index: 1, Match: [6][]uint32{decision.Destination: {last}, decision.Source: {last}}},
-		{Index: 2, Match: [6][]uint32{decision.Destination: {0, last}, decision.Source: {0}}},
-		{Index: 3, Match: [6][]uint32{decision.DestinationPort: {1}, decision.Destination: {last}, decision.Source: {last - 1}}},
-		{Index: 4, Match: [6][]uint32{decision.DestinationPort: {1}, decision.Destination: {last - 1}}},
+		{Index: 1, Match: match{decision.Destination: {last}, decision.Source: {last}}},
+		{Index: 2, Match: match{decision.Destination: {0, last}, decision.Source: {0}}},
+		{Index: 3, Match: match{
+			decision.DestinationPort: {1}, decision.Destination: {last}, decision.Source: {last - 1},
+		}},
+		{Index: 4, Match: match{decision.DestinationPort: {1}, decision.Destination: {last - 1}}},
 	}
 	graph, err := classes.Compile(rules)
 	require.NoError(t, err)
@@ -101,11 +112,19 @@ func Test_Classes_Compact(t *testing.T) {
 	classes := decision.Classes{2, 1, 2, 1, 512, 512}
 	rules := []decision.Rule{
 		{Index: 0},
-		{Index: 1, Match: [6][]uint32{nil, nil, {1}, {0}, nil, {0}}},
+		{Index: 1, Match: match{decision.SourcePort: {1}, decision.DestinationPort: {0}, decision.Source: {0}}},
 	}
 	graph, err := classes.Compile(rules)
 	require.NoError(t, err)
-	for level, size := range []int{4, 1, 2, 256, 2, 256} {
+	want := [len(graph)]int{
+		layout.AclGraphRoot:    4,
+		layout.AclGraphDstPort: 1,
+		layout.AclGraphDstHigh: 2,
+		layout.AclGraphDstLow:  int(layout.AclGraphPageSize),
+		layout.AclGraphSrcHigh: 2,
+		layout.AclGraphSrcLow:  int(layout.AclGraphPageSize),
+	}
+	for level, size := range want {
 		require.Len(t, graph[level], size)
 	}
 }
@@ -125,22 +144,29 @@ func Test_Classes_PageSharing(t *testing.T) {
 			classes := decision.Classes{1, 1, tc.paths + 2, tc.ports, 257, 257}
 			last := tc.ports - 1
 			rules := []decision.Rule{
-				{Index: tc.paths, Match: [6][]uint32{decision.Destination: {0}}},
+				{Index: tc.paths, Match: match{decision.Destination: {0}}},
 			}
 			for port := range tc.paths {
 				rules = append(rules, decision.Rule{
 					Index: port,
-					Match: [6][]uint32{nil, nil, {port}, {last}, {256}, {256}},
+					Match: match{
+						decision.SourcePort: {port}, decision.DestinationPort: {last},
+						decision.Destination: {256}, decision.Source: {256},
+					},
 				})
 			}
 			// A different candidate list produces the same winners as port zero.
 			rules = append(rules, decision.Rule{
 				Index: 0,
-				Match: [6][]uint32{nil, nil, {tc.paths}, {last}, {256}, {256}},
+				Match: match{
+					decision.SourcePort: {tc.paths}, decision.DestinationPort: {last},
+					decision.Destination: {256}, decision.Source: {256},
+				},
 			})
 			graph, err := classes.Compile(rules)
 			require.NoError(t, err)
-			require.Equal(t, graph[0][0], graph[0][tc.paths])
+			root := graph[layout.AclGraphRoot]
+			require.Equal(t, root[0], root[tc.paths])
 			for port := range classes[decision.SourcePort] {
 				for _, key := range []decision.Classes{
 					{0, 0, port, last, 256, 256},

@@ -67,19 +67,20 @@ acl_classify_graph(
 			level[ACL_GRAPH_DST_PORT][offset[idx] + dst_port[idx]];
 	}
 	for (uint32_t idx = 0; idx < count; ++idx) {
-		offset[idx] = level[ACL_GRAPH_DST_HIGH]
-				   [offset[idx] + (dst[idx] >> 8)];
+		uint32_t page = dst[idx] / ACL_GRAPH_PAGE_SIZE;
+		offset[idx] = level[ACL_GRAPH_DST_HIGH][offset[idx] + page];
 	}
 	for (uint32_t idx = 0; idx < count; ++idx) {
-		offset[idx] = level[ACL_GRAPH_DST_LOW]
-				   [offset[idx] + (dst[idx] & 0xff)];
+		uint32_t slot = dst[idx] % ACL_GRAPH_PAGE_SIZE;
+		offset[idx] = level[ACL_GRAPH_DST_LOW][offset[idx] + slot];
 	}
 	for (uint32_t idx = 0; idx < count; ++idx) {
-		offset[idx] = level[ACL_GRAPH_SRC_HIGH]
-				   [offset[idx] + (src[idx] >> 8)];
+		uint32_t page = src[idx] / ACL_GRAPH_PAGE_SIZE;
+		offset[idx] = level[ACL_GRAPH_SRC_HIGH][offset[idx] + page];
 	}
 	for (uint32_t idx = 0; idx < count; ++idx) {
-		rules[batch->at[idx]] = level[ACL_GRAPH_SRC_LOW]
-					     [offset[idx] + (src[idx] & 0xff)];
+		uint32_t slot = src[idx] % ACL_GRAPH_PAGE_SIZE;
+		rules[batch->at[idx]] =
+			level[ACL_GRAPH_SRC_LOW][offset[idx] + slot];
 	}
 }

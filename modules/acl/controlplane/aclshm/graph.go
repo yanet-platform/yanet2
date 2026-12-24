@@ -4,6 +4,7 @@ package aclshm
 
 import (
 	"fmt"
+	"math"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/classify"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
@@ -18,22 +19,31 @@ const (
 	icmpBase     = uint32(layout.AclGraphIcmpBase)
 )
 
+func graphRange(base uint32, span classify.LineRange) classify.LineRange {
+	return classify.LineRange{From: base + span.From, To: base + span.To}
+}
+
+func includesProtocol(span classify.LineRange, protocol uint8) bool {
+	return span.From <= uint32(protocol) && uint32(protocol) <= span.To
+}
+
 // An L3 protocol match covers every TCP flag combination or ICMP type.
+// Later fragments only carry the IP protocol number.
 func plainProtocols(item *rule, icmp uint8) []classify.LineRange {
-	var ranges []classify.LineRange
+	ranges := make([]classify.LineRange, 0, len(item.IPProto))
 	for _, span := range item.IPProto {
 		if item.Fragment != classify.FragmentNone {
-			ranges = append(ranges, classify.LineRange{From: fragmentBase + span.From, To: fragmentBase + span.To})
+			ranges = append(ranges, graphRange(fragmentBase, span))
 		}
 		if item.Fragment == classify.FragmentFrag {
 			continue
 		}
 		ranges = append(ranges, span)
-		if span.From <= uint32(ipProtoTCP) && uint32(ipProtoTCP) <= span.To {
-			ranges = append(ranges, classify.LineRange{From: tcpBase, To: tcpBase + 255})
+		if includesProtocol(span, ipProtoTCP) {
+			ranges = append(ranges, classify.LineRange{From: tcpBase, To: tcpBase + math.MaxUint8})
 		}
-		if span.From <= uint32(icmp) && uint32(icmp) <= span.To {
-			ranges = append(ranges, classify.LineRange{From: icmpBase, To: icmpBase + 255})
+		if includesProtocol(span, icmp) {
+			ranges = append(ranges, classify.LineRange{From: icmpBase, To: icmpBase + math.MaxUint8})
 		}
 	}
 	return ranges
@@ -48,12 +58,12 @@ func (m *ruleset) graphSelectors(idx int, icmp uint8) (plain, restricted []class
 	}
 	if m.ICMP.Members[idx] {
 		for _, span := range item.ICMPTypes(icmp) {
-			plain = append(plain, classify.LineRange{From: icmpBase + span.From, To: icmpBase + span.To})
+			plain = append(plain, graphRange(icmpBase, span))
 		}
 	}
 	if m.TCP.Members[idx] {
 		for _, span := range item.TCPFlags {
-			restricted = append(restricted, classify.LineRange{From: tcpBase + span.From, To: tcpBase + span.To})
+			restricted = append(restricted, graphRange(tcpBase, span))
 		}
 	}
 	if m.UDP.Members[idx] {
@@ -85,37 +95,30 @@ func graphGroups(stage *classify.Stage) [][]uint32 {
 	for idx, group := range groups {
 		if group == classify.InvalidGroup {
 			out[idx] = []uint32{}
-		} else {
-			out[idx] = values[group]
+			continue
 		}
+		out[idx] = values[group]
 	}
 	return out
 }
 
-// BuildGraph builds the port and protocol lines and the decision graph
-// of one family. Only its rules may split the port classes, since each
-// source class multiplies the root and each destination class widens a page.
-func (m *ruleset) BuildGraph(entity *layout.CpEntity, device, source, destination *classify.Stage, tables coreTables) error {
-	paths := tables.Paths
-	ports := make([]bool, len(tables.Members))
-	for idx, member := range tables.Members {
-		ports[idx] = member && m.PortsRestricted.Members[idx]
-	}
-	context := &entity.MemoryContext
-	sourcePort, destinationPort, err := buildPorts(context, m, ports, paths)
-	if err != nil {
-		return err
-	}
+type graphStages [len(decision.Classes{})]*classify.Stage
 
-	devices := graphGroups(device)
-	sources, destinations := graphGroups(source), graphGroups(destination)
-	sourcePorts, destinationPorts := graphGroups(sourcePort), graphGroups(destinationPort)
-
-	// Each alternative has its own protocol condition and keeps the
-	// original rule index, including when both alternatives match.
+// graphRules keeps protocol conditions and candidates in the same order.
+// The alternatives of a rule share its priority, even when both match.
+func (m *ruleset) graphRules(
+	members []bool,
+	icmp uint8,
+	stages graphStages,
+) ([]decision.Rule, []classify.LineRule) {
+	devices := graphGroups(stages[decision.Device])
+	sources := graphGroups(stages[decision.Source])
+	destinations := graphGroups(stages[decision.Destination])
+	sourcePorts := graphGroups(stages[decision.SourcePort])
+	destinationPorts := graphGroups(stages[decision.DestinationPort])
 	rules := make([]decision.Rule, 0, len(m.Rules))
 	lines := make([]classify.LineRule, 0, len(m.Rules))
-	for idx, member := range tables.Members {
+	for idx, member := range members {
 		if !member {
 			continue
 		}
@@ -124,7 +127,7 @@ func (m *ruleset) BuildGraph(entity *layout.CpEntity, device, source, destinatio
 		candidate.Match[decision.Source] = sources[idx]
 		candidate.Match[decision.Destination] = destinations[idx]
 
-		plain, restricted := m.graphSelectors(idx, paths.ICMPProto)
+		plain, restricted := m.graphSelectors(idx, icmp)
 		if len(plain) != 0 {
 			lines = append(lines, classify.LineRule{Ranges: plain})
 			rules = append(rules, candidate)
@@ -137,6 +140,38 @@ func (m *ruleset) BuildGraph(entity *layout.CpEntity, device, source, destinatio
 		}
 	}
 
+	return rules, lines
+}
+
+// BuildGraph builds the port and protocol lines and the decision graph
+// of one family.
+//
+// Only this family's rules may split the port classes. Each source class
+// multiplies the root and each destination class widens a page.
+func (m *ruleset) BuildGraph(
+	entity *layout.CpEntity,
+	device, source, destination *classify.Stage,
+	tables coreTables,
+) error {
+	paths := tables.Paths
+	ports := make([]bool, len(tables.Members))
+	for idx, member := range tables.Members {
+		ports[idx] = member && m.PortsRestricted.Members[idx]
+	}
+	context := &entity.MemoryContext
+	sourcePort, destinationPort, err := buildPorts(context, m, ports, paths)
+	if err != nil {
+		return err
+	}
+
+	stages := graphStages{
+		decision.Device:          device,
+		decision.SourcePort:      sourcePort,
+		decision.DestinationPort: destinationPort,
+		decision.Destination:     destination,
+		decision.Source:          source,
+	}
+	rules, lines := m.graphRules(tables.Members, paths.ICMPProto, stages)
 	protocol, err := classify.CompileLine(lines, uint32(layout.AclGraphProtocolPoints))
 	if err != nil {
 		return err
@@ -144,16 +179,14 @@ func (m *ruleset) BuildGraph(entity *layout.CpEntity, device, source, destinatio
 	if err := protocol.Commit(tables.IPProto, context, paths.Prefix+":ipproto"); err != nil {
 		return err
 	}
-	for idx, classes := range graphGroups(protocol.Stage()) {
+	stages[decision.Protocol] = protocol.Stage()
+	for idx, classes := range graphGroups(stages[decision.Protocol]) {
 		rules[idx].Match[decision.Protocol] = classes
 	}
-	classes := decision.Classes{
-		decision.Device:          device.MaxValue() + 1,
-		decision.Protocol:        protocol.Stage().MaxValue() + 1,
-		decision.SourcePort:      sourcePort.MaxValue() + 1,
-		decision.DestinationPort: destinationPort.MaxValue() + 1,
-		decision.Destination:     destination.MaxValue() + 1,
-		decision.Source:          source.MaxValue() + 1,
+
+	var classes decision.Classes
+	for axis, stage := range stages {
+		classes[axis] = stage.MaxValue() + 1
 	}
 	graph, err := classes.Compile(rules)
 	if err != nil {
@@ -163,5 +196,11 @@ func (m *ruleset) BuildGraph(entity *layout.CpEntity, device, source, destinatio
 	*paths.TCPCount = m.TCP.Count
 	*paths.UDPCount = m.UDP.Count
 	*paths.ICMPCount = m.ICMP.Count
-	return storeGraph(entity, tables.Graph, paths.Prefix+":graph", classes, graph)
+	return storeGraph(
+		entity,
+		tables.Graph,
+		paths.Prefix+":graph",
+		classes,
+		graph,
+	)
 }

@@ -1,26 +1,15 @@
+//go:build linux && (amd64 || arm64)
+
 // Package decision compiles ACL class tuples into a first-match decision graph.
 package decision
 
 import (
 	"fmt"
 	"math"
-	"math/bits"
 	"slices"
-)
 
-// Each input field has its own class numbering.
-const (
-	Device = iota
-	Protocol
-	SourcePort
-	DestinationPort
-	Destination
-	Source
-	axes
+	"github.com/yanet-platform/yanet2/controlplane/native/classify"
 )
-
-// Classes holds the number of input classes along each axis.
-type Classes [axes]uint32
 
 // Rule covers the product of its class sets. A nil set covers the entire
 // axis. Each listed class must be unique and within its axis.
@@ -29,33 +18,9 @@ type Rule struct {
 	Match [axes][]uint32
 }
 
-// Graph holds offsets into successive levels, ending in first rule indices.
-//
-// The root combines device, protocol and source port. A destination port
-// selects a page of destination address classes. Both addresses use two
-// levels, the last byte indexing a shared page of 256 words. Every offset
-// is in words from the start of the next level.
-type Graph [levels][]uint32
-
-// The root packs three axes. Each address spans two levels.
-const (
-	rootLevel = iota
-	portLevel
-	destinationHigh
-	destinationLow
-	sourceHigh
-	sourceLow
-	levels
-)
-
-const (
-	u32Size  = 4
-	pageSize = 256
-
-	// Budget the root, pages, cache entries, initial rule indices,
-	// per-class lists and workspace that scales with address classes.
-	buildBytes = 1 << 30
-)
+// Budget the root, pages, cache entries, initial rule indices,
+// per-class lists and workspace that scales with address classes.
+const buildBytes = 1 << 30
 
 // The compiler caches subtrees by candidate list, pages by content,
 // and merges by the two input offsets. All caches die after the build.
@@ -79,28 +44,25 @@ type compiler struct {
 // Different sets can still produce identical winners. Sharing the resulting
 // pages keeps those subtrees in the graph only once.
 func (m Classes) Compile(rules []Rule) (Graph, error) {
-	for axis, size := range m {
-		if size == 0 || axis < Destination && size > 1<<16 {
-			names := [...]string{
-				"device", "protocol", "source port", "destination port",
-				"destination address", "source address",
-			}
-			return Graph{}, fmt.Errorf("invalid %s class count %d", names[axis], size)
-		}
+	if err := m.validate(); err != nil {
+		return Graph{}, err
 	}
 	root := uint64(m[Device]) * uint64(m[Protocol]) * uint64(m[SourcePort])
-	if root+uint64(len(rules)) > buildBytes/u32Size {
-		return Graph{}, fmt.Errorf("root of %d words and %d rule indices exceed %d-byte graph build limit", root, len(rules), buildBytes)
+	initialWords := root + uint64(len(rules))
+	if initialWords > buildBytes/uint64(wordBytes) {
+		return Graph{}, fmt.Errorf(
+			"root of %d words and %d rule indices exceed %d-byte graph build limit",
+			root,
+			len(rules),
+			buildBytes,
+		)
 	}
-	// Each address page needs a buffer of 256 words and a directory
-	// entry. Destination classes also index the candidate lists.
-	destinationPages, sourcePages := pageCount(m[Destination]), pageCount(m[Source])
-	workspace := uint64(destinationPages+sourcePages) * (pageSize + 1) * u32Size
-	workspace += (uint64(m[Destination]) + 1) * (bits.UintSize / 8)
-	remaining := buildBytes - u32Size*(root+uint64(len(rules)))
+	remaining := buildBytes - uint64(wordBytes)*initialWords
+	workspace := m.addressWorkspaceBytes()
 	if workspace > remaining {
 		return Graph{}, fmt.Errorf("address classes exceed %d-byte graph build limit", buildBytes)
 	}
+	destinationPages, sourcePages := pageCount(m[Destination]), pageCount(m[Source])
 	builder := compiler{
 		Classes:   m,
 		Rules:     rules,
@@ -119,18 +81,16 @@ func (m Classes) Compile(rules []Rule) (Graph, error) {
 	return builder.Build(int(root))
 }
 
-func pageCount(classes uint32) int {
-	return int((uint64(classes) + pageSize - 1) / pageSize)
-}
-
 // Build starts with every rule and publishes only pages reachable from
 // the finished root.
 func (m *compiler) Build(rootSize int) (Graph, error) {
 	// The source address selects winners directly on the last axis.
-	for axis := range Source {
-		m.Columns[axis].Offsets = make([]int, m.Classes[axis]+1)
+	for axis, count := range m.Classes {
+		if axis != Source {
+			m.Columns[axis].Offsets = make([]int, int(count)+1)
+		}
 	}
-	for axis := DestinationPort; axis < axes; axis++ {
+	for _, axis := range [...]int{DestinationPort, Destination, Source} {
 		m.Subtrees[axis] = map[string]uint32{}
 	}
 	if err := m.initPages(); err != nil {
@@ -184,11 +144,10 @@ func (m *ruleColumns) Group(rules []Rule, axis int, active []uint32) {
 			m.Offsets[column]++
 		}
 	}
-	columns := len(m.Offsets) - 1
-	for column := range columns {
+	for column := range m.Count() {
 		m.Offsets[column+1] += m.Offsets[column]
 	}
-	count := m.Offsets[columns]
+	count := m.Offsets[m.Count()]
 	m.Items = slices.Grow(m.Items[:0], count)[:count]
 
 	// Filling backwards turns each end into its start and keeps rule order.
@@ -198,6 +157,10 @@ func (m *ruleColumns) Group(rules []Rule, axis int, active []uint32) {
 			m.Items[m.Offsets[column]] = idx
 		}
 	}
+}
+
+func (m *ruleColumns) Count() int {
+	return len(m.Offsets) - 1
 }
 
 func (m *ruleColumns) Get(column int) []uint32 {
@@ -210,7 +173,7 @@ func (m *compiler) fill(axis int, active, words []uint32) error {
 	for _, idx := range active {
 		count += len(m.Rules[idx].Match[axis])
 	}
-	size := u32Size * count
+	size := wordBytes * count
 	if err := m.reserve(size); err != nil {
 		return err
 	}
@@ -218,22 +181,32 @@ func (m *compiler) fill(axis int, active, words []uint32) error {
 
 	lists := &m.Columns[axis]
 	lists.Group(m.Rules, axis, active)
-	if axis <= SourcePort {
-		return m.fillRoot(axis, words, lists)
+	switch axis {
+	case Device:
+		return m.fillRoot(Protocol, lists, words)
+	case Protocol:
+		return m.fillRoot(SourcePort, lists, words)
+	case SourcePort:
+		return m.fillRoot(DestinationPort, lists, words)
+	case DestinationPort:
+		return m.mergeColumns(Destination, destinationHigh, lists, words)
+	case Destination:
+		return m.mergeColumns(Source, sourceHigh, lists, words)
+	default:
+		return fmt.Errorf("unexpected axis %d for candidate lists", axis)
 	}
-	return m.mergeColumns(axis, words, lists)
 }
 
 // fillRoot lays out device, protocol and source port in row-major order.
 // Each entry leads to a page indexed by destination port.
-func (m *compiler) fillRoot(axis int, words []uint32, lists *ruleColumns) error {
-	width := len(words) / int(m.Classes[axis])
-	for column := range int(m.Classes[axis]) {
+func (m *compiler) fillRoot(nextAxis int, lists *ruleColumns, words []uint32) error {
+	width := len(words) / lists.Count()
+	for column := range lists.Count() {
 		// The tail fits every column and is free after the child returns.
 		active := append(lists.Common, lists.Get(column)...)
-		if axis < SourcePort {
+		if nextAxis != DestinationPort {
 			row := words[column*width:][:width]
-			if err := m.fill(axis+1, active, row); err != nil {
+			if err := m.fill(nextAxis, active, row); err != nil {
 				return err
 			}
 			continue
@@ -249,22 +222,18 @@ func (m *compiler) fillRoot(axis int, words []uint32, lists *ruleColumns) error 
 
 // mergeColumns builds the wildcard subtree once. Each class keeps the
 // earlier of the wildcard winner and its own winner for every suffix.
-func (m *compiler) mergeColumns(axis int, words []uint32, lists *ruleColumns) error {
-	level := destinationHigh
-	if axis == Destination {
-		level = sourceHigh
-	}
-	base, err := m.subtree(axis+1, lists.Common)
+func (m *compiler) mergeColumns(axis, level int, lists *ruleColumns, words []uint32) error {
+	base, err := m.subtree(axis, lists.Common)
 	if err != nil {
 		return err
 	}
-	for column := range int(m.Classes[axis]) {
+	for column := range lists.Count() {
 		extra := lists.Get(column)
 		words[column] = base
 		if len(extra) == 0 {
 			continue
 		}
-		offset, err := m.subtree(axis+1, extra)
+		offset, err := m.subtree(axis, extra)
 		if err != nil {
 			return err
 		}
@@ -278,21 +247,22 @@ func (m *compiler) mergeColumns(axis int, words []uint32, lists *ruleColumns) er
 
 // subtree returns the offset reached by a prefix with the given candidates.
 func (m *compiler) subtree(axis int, active []uint32) (uint32, error) {
-	if len(active) == 0 && axis >= Destination {
-		return 0, nil
+	if len(active) == 0 && isAddress(axis) {
+		return emptySubtree, nil
 	}
 	key := bytesOf(active)
 	if offset, ok := m.Subtrees[axis][string(key)]; ok {
 		return offset, nil
 	}
-	if err := m.reserve(len(key) + u32Size); err != nil {
+	if err := m.reserve(len(key) + wordBytes); err != nil {
 		return 0, err
 	}
 	offset, err := m.buildSubtree(axis, active)
-	if err == nil {
-		m.Subtrees[axis][string(key)] = offset
+	if err != nil {
+		return 0, err
 	}
-	return offset, err
+	m.Subtrees[axis][string(key)] = offset
+	return offset, nil
 }
 
 func (m *compiler) buildSubtree(axis int, active []uint32) (uint32, error) {
@@ -329,43 +299,52 @@ func (m *compiler) destinations(active []uint32) (uint32, error) {
 	return m.intern(destinationHigh, offsets)
 }
 
-// winners paints only pages that have an exception to the wildcard
-// winner. Untouched pages share one prefilled row.
-func (m *compiler) winners(active []uint32) (uint32, error) {
-	fallback := uint32(math.MaxUint32)
+func (m *compiler) wildcardWinner(active []uint32) uint32 {
+	winner := classify.InvalidRule
 	for _, idx := range active {
-		if m.Rules[idx].Match[Source] == nil {
-			fallback = min(fallback, m.Rules[idx].Index)
+		rule := &m.Rules[idx]
+		if rule.Match[Source] == nil {
+			winner = min(winner, rule.Index)
 		}
 	}
-	var blank [pageSize]uint32
-	for idx := range blank {
-		blank[idx] = fallback
+	return winner
+}
+
+// winners shares a page of wildcard winners until an earlier rule
+// overrides a slot. Only pages with overrides need a private copy.
+func (m *compiler) winners(active []uint32) (uint32, error) {
+	fallback := m.wildcardWinner(active)
+	var defaultPage [pageSize]uint32
+	for idx := range defaultPage {
+		defaultPage[idx] = fallback
 	}
-	offsets := m.Scratch[sourceHigh]
-	shared, err := m.intern(sourceLow, blank[:])
+	shared, err := m.intern(sourceLow, defaultPage[:])
 	if err != nil {
 		return 0, err
 	}
-	for idx := range m.Leaves {
+	offsets := m.Scratch[sourceHigh]
+	for idx := range offsets {
 		offsets[idx] = shared
 	}
+
+	// A pending page has no offset until all its winners are known.
+	const pending = math.MaxUint32
 	for _, idx := range active {
 		rule := &m.Rules[idx]
 		if rule.Index >= fallback {
 			continue
 		}
 		for _, value := range rule.Match[Source] {
-			high, low := value/pageSize, value%pageSize
-			if offsets[high] == shared {
-				m.Leaves[high] = blank
-				offsets[high] = math.MaxUint32
+			page, slot := int(value)/pageSize, int(value)%pageSize
+			if offsets[page] == shared {
+				m.Leaves[page] = defaultPage
+				offsets[page] = pending
 			}
-			m.Leaves[high][low] = min(m.Leaves[high][low], rule.Index)
+			m.Leaves[page][slot] = min(m.Leaves[page][slot], rule.Index)
 		}
 	}
-	for idx := range m.Leaves {
-		if offsets[idx] == shared {
+	for idx, offset := range offsets {
+		if offset != pending {
 			continue
 		}
 		offsets[idx], err = m.intern(sourceLow, m.Leaves[idx][:])

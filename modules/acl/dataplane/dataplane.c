@@ -666,13 +666,20 @@ acl_module_check(const struct acl_module_config *config) {
 	}
 	const struct acl_classifier_core4 *core4 = &config->classifier_core4;
 	const struct acl_classifier_core6 *core6 = &config->classifier_core6;
-	bool graph = config->graph4.words.elem_len != 0;
-	if (graph != (config->graph6.words.elem_len != 0) ||
-	    graph != (core4->nets_joint.values.elem_len == 0) ||
-	    graph != (core6->nets_joint.values.elem_len == 0)) {
+
+	// Both families share one handler. Each family must supply exactly
+	// one of a graph and an RFC network joint.
+	bool graph4 = config->graph4.words.elem_len != 0;
+	bool graph6 = config->graph6.words.elem_len != 0;
+	if (graph4 != graph6) {
 		return -EINVAL;
 	}
-	if (graph) {
+	bool joint4 = core4->nets_joint.values.elem_len != 0;
+	bool joint6 = core6->nets_joint.values.elem_len != 0;
+	if (graph4 == joint4 || graph6 == joint6) {
+		return -EINVAL;
+	}
+	if (graph4) {
 		int rc = acl_graph_check(&config->graph4.words);
 		if (rc != 0) {
 			return rc;
