@@ -71,6 +71,8 @@ func Test_Map_Free_RefusedWhilePublished(t *testing.T) {
 	require.ErrorIs(t, fwMap.Free(), cpconfig.ErrStillReferenced)
 
 	require.NoError(t, cpconfig.DeleteObject(dataplane.Instance(), "fwstate_map_v6", "state", dataplane.deliver()))
+	require.ErrorIs(t, fwMap.InsertLayer(2048, 64, 2, dataplane.deliver()), cpconfig.ErrNotFound)
+	require.ErrorIs(t, cpconfig.RefreshObject(dataplane.Instance(), fwMap.Object(), nil, dataplane.deliver()), cpconfig.ErrNotFound)
 	require.NoError(t, fwMap.Free())
 	require.NoError(t, fwMap.Free(), "a freed map is not freed again")
 	require.Equal(t, free, shmalloc.FreeSize(&dataplane.owner.Agent.BlockAllocator))
@@ -87,6 +89,15 @@ func Test_Map_Free_ReplacedMap(t *testing.T) {
 	replacement := newMap(t, dataplane.owner, "state", fwstatemapshm.KindV4, smallConfig(2))
 
 	dataplane.publish(t, replacement)
+
+	before, head := held(objectContext(replaced)), replaced.Table().Head.Get()
+	err = replaced.InsertLayer(2048, 64, 2, dataplane.deliver())
+	require.ErrorIs(t, err, cpconfig.ErrObjectReplaced)
+	err = cpconfig.RefreshObject(dataplane.Instance(), replaced.Object(), nil, dataplane.deliver())
+	require.ErrorIs(t, err, cpconfig.ErrObjectReplaced)
+	require.Same(t, head, replaced.Table().Head.Get())
+	require.True(t, replaced.Table().Pending.IsNil())
+	require.Equal(t, before, held(objectContext(replaced)))
 
 	require.NoError(t, replaced.Free())
 	require.ErrorIs(t, replacement.Free(), cpconfig.ErrStillReferenced)

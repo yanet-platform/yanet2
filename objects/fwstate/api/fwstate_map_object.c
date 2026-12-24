@@ -39,48 +39,50 @@ map_stash_link(
 
 void
 fwstate_map_v4_object_link(
-	const struct cp_object *cp_object,
+	const struct object_ectx *ctx,
 	uint64_t worker_idx,
 	struct fwstate_map_link *link
 ) {
-	if (cp_object == NULL) {
+	if (ctx == NULL) {
 		link->table = NULL;
 		fwstate_stash_link_set(&link->stash, NULL, 0);
 		return;
 	}
 	struct fwstate_map_v4_object *self = container_of(
-		cp_object, struct fwstate_map_v4_object, cp_object
+		ctx->abs_cp_object, struct fwstate_map_v4_object, cp_object
 	);
-	link->table = &self->table;
+	const struct fwstate_map_prepared *prepared = ctx->abs_object_prepared;
+	link->table = &prepared->tables[0];
 	map_stash_link(&self->stash, worker_idx, &link->stash);
 }
 
 void
 fwstate_map_v6_object_link(
-	const struct cp_object *cp_object,
+	const struct object_ectx *ctx,
 	uint64_t worker_idx,
 	struct fwstate_map_link *link
 ) {
-	if (cp_object == NULL) {
+	if (ctx == NULL) {
 		link->table = NULL;
 		fwstate_stash_link_set(&link->stash, NULL, 0);
 		return;
 	}
 	struct fwstate_map_v6_object *self = container_of(
-		cp_object, struct fwstate_map_v6_object, cp_object
+		ctx->abs_cp_object, struct fwstate_map_v6_object, cp_object
 	);
-	link->table = &self->table;
+	const struct fwstate_map_prepared *prepared = ctx->abs_object_prepared;
+	link->table = &prepared->tables[0];
 	map_stash_link(&self->stash, worker_idx, &link->stash);
 }
 
 void
 fwstate_map_nat64_object_link(
-	const struct cp_object *cp_object,
+	const struct object_ectx *ctx,
 	uint64_t worker_idx,
 	struct fwstate_map_link *lan,
 	struct fwstate_map_link *wan
 ) {
-	if (cp_object == NULL) {
+	if (ctx == NULL) {
 		lan->table = NULL;
 		fwstate_stash_link_set(&lan->stash, NULL, 0);
 		wan->table = NULL;
@@ -88,75 +90,88 @@ fwstate_map_nat64_object_link(
 		return;
 	}
 	struct fwstate_map_nat64_object *self = container_of(
-		cp_object, struct fwstate_map_nat64_object, cp_object
+		ctx->abs_cp_object, struct fwstate_map_nat64_object, cp_object
 	);
-	lan->table = &self->lan;
-	wan->table = &self->wan;
+	const struct fwstate_map_prepared *prepared = ctx->abs_object_prepared;
+	lan->table = &prepared->tables[0];
+	wan->table = &prepared->tables[1];
 	map_stash_link(&self->stash, worker_idx, &lan->stash);
 	map_stash_link(&self->stash, worker_idx, &wan->stash);
 }
 
-// Keep the exact layers acquired by this context.
-//
-// The live chain can grow and unlink its tail before the context retires.
-struct map_prepared {
-	fwmap_t **layers;
-	size_t count;
-};
-
+// Release exactly the layers mounted by this context, even after a tail
+// has been unlinked or a later rotation has advanced the head.
 static void
 map_release_ectx(struct object_ectx *ctx, struct cp_object *object) {
 	(void)object;
-	struct map_prepared *prepared = ctx->abs_object_prepared;
-	while (prepared->count != 0) {
-		fwmap_release_view(prepared->layers[--prepared->count]);
+	struct fwstate_map_prepared *prepared = ctx->abs_object_prepared;
+	for (size_t idx = 0; idx < 2; ++idx) {
+		fwmap_t **layers = prepared->tables[idx].layers;
+		if (layers != NULL) {
+			for (; *layers != NULL; ++layers) {
+				fwmap_release_view(*layers);
+			}
+		}
 	}
-	free(prepared->layers);
-	prepared->layers = NULL;
+	free(prepared->tables[0].layers);
+	*prepared = (struct fwstate_map_prepared){0};
 }
 
-// The pending layer already links to the current chain.
-static fwmap_t *
-map_candidate(fwtable_t *table) {
-	fwmap_t *pending = ADDR_OF(&table->pending);
-	return pending != NULL ? pending : ATOMIC_ADDR_OF(&table->head);
-}
-
-// The configuration lock keeps both chains stable while we size and
-// populate the context's snapshot.
-static int
+static int32_t
 map_commit_tables(
 	struct object_ectx *ctx,
 	struct cp_object *object,
 	fwtable_t *first,
-	fwtable_t *second
+	fwtable_t *second,
+	const uint64_t *generation
 ) {
-	fwmap_t *heads[] = {
-		map_candidate(first),
-		second != NULL ? map_candidate(second) : NULL,
-	};
-	size_t count = (size_t)fwmap_layer_count(heads[0]) +
-		       fwmap_layer_count(heads[1]);
-	struct map_prepared *prepared = ctx->abs_object_prepared;
-	prepared->count = 0;
-	prepared->layers =
-		count ? malloc(count * sizeof(*prepared->layers)) : NULL;
-	if (count != 0 && prepared->layers == NULL) {
-		return -ENOMEM;
+	struct fwstate_map_prepared *prepared = ctx->abs_object_prepared;
+	fwtable_t *tables[] = {first, second};
+	size_t count = second == NULL ? 1 : 2;
+	if (second != NULL &&
+	    (first->pending == NULL) != (second->pending == NULL)) {
+		return -EINVAL;
+	}
+	fwmap_t *heads[2];
+	size_t slots = count;
+	for (size_t idx = 0; idx < count; ++idx) {
+		fwtable_t *table = tables[idx];
+		heads[idx] = table->pending == NULL ? ADDR_OF(&table->head)
+						    : ADDR_OF(&table->pending);
+		for (fwmap_t *layer = heads[idx]; layer != NULL;
+		     layer = ADDR_OF(&layer->next)) {
+			++slots;
+		}
 	}
 
+	// The zero terminator also bounds the unwind of a partial mount.
+	fwmap_t **cursor = calloc(slots, sizeof(*cursor));
+	if (cursor == NULL) {
+		return -ENOMEM;
+	}
 	struct agent *owner = ADDR_OF(&object->entity.agent);
 	struct dp_config *dp = ADDR_OF(&owner->dp_config);
-	for (size_t i = 0; i < 2; ++i) {
-		for (fwmap_t *layer = heads[i]; layer != NULL;
-		     layer = ATOMIC_ADDR_OF(&layer->next)) {
-			int rc = fwmap_acquire_view(dp, layer);
+	uint64_t activate_at = *generation;
+	if (first->pending != NULL) {
+		// The two NAT64 heads share a single seqlock publication.
+		activate_at += second == NULL ? 1 : 2;
+	}
+	for (size_t idx = 0; idx < count; ++idx) {
+		prepared->tables[idx] = (fwtable_view_t){
+			.layers = cursor,
+			.generation = generation,
+			.activate_at = activate_at,
+		};
+		for (fwmap_t *layer = heads[idx]; layer != NULL;
+		     layer = ADDR_OF(&layer->next)) {
+			int32_t rc = fwmap_acquire_view(dp, layer);
 			if (rc != 0) {
 				map_release_ectx(ctx, object);
 				return rc;
 			}
-			prepared->layers[prepared->count++] = layer;
+			*cursor++ = layer;
 		}
+		++cursor;
 	}
 	return 0;
 }
@@ -165,14 +180,18 @@ static int
 map_v4_commit(struct object_ectx *ctx, struct cp_object *object) {
 	struct fwstate_map_v4_object *map =
 		container_of(object, struct fwstate_map_v4_object, cp_object);
-	return map_commit_tables(ctx, object, &map->table, NULL);
+	return map_commit_tables(
+		ctx, object, &map->table, NULL, &map->generation
+	);
 }
 
 static int
 map_v6_commit(struct object_ectx *ctx, struct cp_object *object) {
 	struct fwstate_map_v6_object *map =
 		container_of(object, struct fwstate_map_v6_object, cp_object);
-	return map_commit_tables(ctx, object, &map->table, NULL);
+	return map_commit_tables(
+		ctx, object, &map->table, NULL, &map->generation
+	);
 }
 
 static int
@@ -180,7 +199,9 @@ map_nat64_commit(struct object_ectx *ctx, struct cp_object *object) {
 	struct fwstate_map_nat64_object *map = container_of(
 		object, struct fwstate_map_nat64_object, cp_object
 	);
-	return map_commit_tables(ctx, object, &map->lan, &map->wan);
+	return map_commit_tables(
+		ctx, object, &map->lan, &map->wan, &map->generation
+	);
 }
 
 static struct object *
@@ -190,7 +211,7 @@ map_object(const char *name, object_commit_ectx_handler commit) {
 		strtcpy(object->name, name, sizeof(object->name));
 		object->commit_ectx_handler = commit;
 		object->release_ectx_handler = map_release_ectx;
-		object->prepared_size = sizeof(struct map_prepared);
+		object->prepared_size = sizeof(struct fwstate_map_prepared);
 	}
 	return object;
 }

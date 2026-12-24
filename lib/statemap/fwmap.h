@@ -1,16 +1,12 @@
 #pragma once
 #include <assert.h>
-#include <errno.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
-#include <sys/random.h>
-#include <sys/types.h>
 
 #include "common/memory.h"
-#include "common/numutils.h"
 #include "common/rwlock.h"
 #include "common/shm_vmap.h"
 
@@ -62,13 +58,6 @@ typedef bool (*fwmap_key_equal_fn_t)(
 	const void *key1, const void *key2, size_t key_size
 );
 
-// Random number generator for hash seed randomization.
-// Prevents hash collision attacks and ensures different distributions.
-//
-// Stores the value and returns 0, or returns -1 with errno set when no value
-// can be produced.
-typedef int (*fwmap_rand_fn_t)(uint64_t *value);
-
 // Copy/merge function types for custom key/value handling.
 //
 // - copy_key: copies the key into a freshly allocated slot.
@@ -89,21 +78,6 @@ typedef void (*fwmap_promote_value_fn_t)(
 	void *dst, const void *new_value, const void *old_value, size_t size
 );
 
-typedef struct fwmap_config {
-	uint16_t key_size;
-	uint16_t value_size;
-	uint32_t hash_seed;
-	uint16_t worker_count;
-	uint32_t index_size;
-	uint32_t extra_bucket_count;
-	fwmap_func_id_t hash_fn_id;
-	fwmap_func_id_t key_equal_fn_id;
-	fwmap_func_id_t rand_fn_id;
-	fwmap_func_id_t copy_key_fn_id;
-	fwmap_func_id_t update_value_fn_id;
-	fwmap_func_id_t promote_value_fn_id;
-} fwmap_config_t;
-
 typedef struct fwmap_bucket {
 	rwlock_t lock;
 	uint32_t next;
@@ -120,7 +94,6 @@ typedef struct fwmap_counter {
 	uint64_t max_deadline;
 	uint64_t padding[5];
 } __attribute__((__aligned__(64))) fwmap_counter_t;
-//} fwmap_counter_t;
 
 typedef struct fwmap {
 	uint32_t extra_size;
@@ -162,7 +135,6 @@ typedef struct fwmap_stats {
 	uint32_t index_size;
 	uint32_t extra_bucket_count;
 	uint32_t max_chain_length;
-	uint32_t layer_count;
 	uint64_t total_elements;
 	uint64_t max_deadline;
 	size_t memory_used;
@@ -223,43 +195,6 @@ fwmap_hash_fnv1a(const void *key, size_t key_size, uint32_t seed) {
 	return hash;
 }
 
-// This global state is used only during fwmap_new, so there should be no
-// contention.
-static uint64_t fwmap_rand_lcg_state = 1;
-
-// Repeatable LCG for tests and benchmarks.
-//
-// Every process starts it from the same state, so the seeds it hands out are
-// predictable; tables facing untrusted traffic take the secure source.
-static inline int
-fwmap_rand_lcg(uint64_t *value) {
-	fwmap_rand_lcg_state = fwmap_rand_lcg_state * 1103515245 + 12345;
-	*value = fwmap_rand_lcg_state;
-	return 0;
-}
-
-// Secure random using system entropy.
-//
-// A read interrupted by a signal is retried; any other failure or a short
-// read fails rather than hand out an undefined seed.
-static inline int
-fwmap_rand_secure(uint64_t *value) {
-	uint32_t seed;
-	ssize_t ret;
-	do {
-		ret = getrandom(&seed, sizeof(seed), 0);
-	} while (ret < 0 && errno == EINTR);
-	if (ret < 0) {
-		return -1;
-	}
-	if ((size_t)ret != sizeof(seed)) {
-		errno = EIO;
-		return -1;
-	}
-	*value = seed;
-	return 0;
-}
-
 // Default key comparison function using memcmp.
 static inline bool
 fwmap_default_key_equal(const void *a, const void *b, size_t size) {
@@ -315,81 +250,33 @@ fwmap_promote_value_keep_old(
 	memcpy(dst, old_value, size);
 }
 
-// Helper function to set default function IDs for uninitialized fields
-static inline void
-fwmap_config_set_defaults(fwmap_config_t *config) {
-	if (config->hash_fn_id == FWMAP_UNINITIALIZED) {
-		config->hash_fn_id = FWMAP_HASH_FNV1A;
-	}
-	if (config->key_equal_fn_id == FWMAP_UNINITIALIZED) {
-		config->key_equal_fn_id = FWMAP_KEY_EQUAL_DEFAULT;
-	}
-	if (config->rand_fn_id == FWMAP_UNINITIALIZED) {
-		config->rand_fn_id = FWMAP_RAND_SECURE;
-	}
-	if (config->copy_key_fn_id == FWMAP_UNINITIALIZED) {
-		config->copy_key_fn_id = FWMAP_COPY_KEY_DEFAULT;
-	}
-	if (config->update_value_fn_id == FWMAP_UNINITIALIZED) {
-		config->update_value_fn_id = FWMAP_UPDATE_VALUE_DEFAULT;
-	}
-	if (config->promote_value_fn_id == FWMAP_UNINITIALIZED) {
-		config->promote_value_fn_id = FWMAP_PROMOTE_VALUE_DEFAULT;
-	}
-}
-
 // Utility Operations
 // ============================================================================
 
-// A published mapping addresses the entire array with one index.
-// Standalone stores and pages too large to remap use whole-record blocks.
-static inline void *
-fwmap_slot(const struct shm_vmap_desc *store, uint32_t idx, size_t width) {
-	if (__builtin_expect(store->abs_view != NULL, 1)) {
-		return (uint8_t *)store->abs_view + (size_t)idx * width;
-	}
-	const struct shm_vmap_extent *extents = ADDR_OF(&store->extents);
-	uint32_t count = extents[0].bytes / width;
-	return (uint8_t *)ADDR_OF(&extents[idx / count].block) +
-	       (size_t)(idx % count) * width;
-}
-
 static inline fwmap_bucket_t *
 fwmap_get_bucket(const fwmap_t *map, uint32_t hash) {
-	return fwmap_slot(
-		&map->buckets, hash & map->index_mask, sizeof(fwmap_bucket_t)
-	);
+	fwmap_bucket_t *buckets = map->buckets.abs_view;
+	return &buckets[hash & map->index_mask];
 }
 
 static inline fwmap_bucket_t *
 fwmap_get_extra(const fwmap_t *map, uint32_t idx) {
-	return fwmap_slot(
-		&map->buckets, map->index_mask + 1 + idx, sizeof(fwmap_bucket_t)
-	);
+	fwmap_bucket_t *buckets = map->buckets.abs_view;
+	return &buckets[map->index_mask + 1 + idx];
+}
+
+// A bucket holds only indices reserved within index_size. Other callers
+// validate their cursor before accessing either array.
+static inline uint8_t *
+fwmap_get_key(const fwmap_t *map, uint32_t idx) {
+	uint8_t *keys = map->key_store.abs_view;
+	return keys + (size_t)idx * map->key_size;
 }
 
 static inline uint8_t *
-fwmap_get_key(fwmap_t *map, uint32_t idx) {
-	return idx < map->index_size
-		       ? fwmap_slot(&map->key_store, idx, map->key_size)
-		       : NULL;
-}
-
-static inline uint8_t *
-fwmap_get_value(fwmap_t *map, uint32_t idx) {
-	return idx < map->index_size
-		       ? fwmap_slot(&map->value_store, idx, map->value_size)
-		       : NULL;
-}
-
-static inline uint32_t
-fwmap_layer_count(const fwmap_t *map) {
-	uint32_t layer_count = 0;
-	while (map != NULL) {
-		layer_count += 1;
-		map = (const fwmap_t *)ADDR_OF(&map->next);
-	}
-	return layer_count;
+fwmap_get_value(const fwmap_t *map, uint32_t idx) {
+	uint8_t *values = map->value_store.abs_view;
+	return values + (size_t)idx * map->value_size;
 }
 
 static inline size_t
@@ -430,8 +317,8 @@ fwmap_max_chain_length(const fwmap_t *map) {
 
 static inline uint64_t
 fwmap_max_deadline(const fwmap_t *map) {
-	uint64_t deadline = map->counters[0].max_deadline;
-	for (size_t i = 1; i < map->worker_count; i++) {
+	uint64_t deadline = 0;
+	for (size_t i = 0; i < map->worker_count; i++) {
 		if (map->counters[i].max_deadline > deadline) {
 			deadline = map->counters[i].max_deadline;
 		}
@@ -445,97 +332,25 @@ fwmap_get_stats(const fwmap_t *map) {
 		.index_size = map->index_size,
 		.extra_bucket_count = map->extra_size,
 		.max_chain_length = fwmap_max_chain_length(map),
-		.layer_count = fwmap_layer_count(map),
 		.total_elements = fwmap_size(map),
 		.max_deadline = fwmap_max_deadline(map),
 	};
 
-	stats.memory_used =
-		sizeof(*map) + sizeof(fwmap_counter_t) * map->worker_count;
-	const struct shm_vmap_desc *stores[] = {
-		&map->buckets, &map->key_store, &map->value_store
-	};
-	for (size_t i = 0; i < 3; ++i) {
-		const struct shm_vmap_extent *extents =
-			ADDR_OF(&stores[i]->extents);
-		for (uint32_t j = 0; j < extents[0].extent_count; ++j) {
-			stats.memory_used +=
-				sizeof(*extents) + extents[j].bytes;
-		}
-	}
+	stats.memory_used = sizeof(*map) +
+			    sizeof(fwmap_counter_t) * map->worker_count +
+			    map->buckets.elem_len + map->key_store.elem_len +
+			    map->value_store.elem_len;
 	return stats;
-}
-
-// Allocate whole records for a standalone map.
-static inline int
-fwmap_alloc_store(
-	struct memory_context *ctx,
-	struct shm_vmap_desc *store,
-	uint32_t count,
-	size_t width
-) {
-	uint32_t capacity = MEMORY_BLOCK_ALLOCATOR_MAX_SIZE / width;
-	uint32_t parts = (count - 1) / capacity + 1;
-	struct shm_vmap_extent *extents =
-		memory_balloc(ctx, parts * sizeof(*extents));
-	if (extents == NULL) {
-		return -1;
-	}
-	memset(extents, 0, parts * sizeof(*extents));
-	SET_OFFSET_OF(&store->extents, extents);
-	store->elem_len = (uint64_t)count * width;
-	extents[0].extent_count = parts;
-	for (uint32_t i = 0; i < parts; ++i) {
-		uint32_t items = count < capacity ? count : capacity;
-		size_t bytes = items * width;
-		void *block = memory_balloc(ctx, bytes);
-		if (block == NULL) {
-			return -1;
-		}
-		memset(block, 0, bytes);
-		SET_OFFSET_OF(&extents[i].block, block);
-		extents[i].bytes = bytes;
-		count -= items;
-	}
-	if (parts == 1) {
-		store->abs_view = ADDR_OF(&extents[0].block);
-	}
-	return 0;
 }
 
 static inline int64_t
 fwmap_next_free_key(fwmap_t *map) {
-	// Happy path optimization: check if key_cursor is already exhausted.
-	// On lazy ordering platforms this check may not see the latest value,
-	// but we rely on the atomic operation below for correctness.
-	if (map->key_cursor >= map->index_size) {
+	// A racing reservation can take the last slot. Check the actual
+	// index after incrementing and undo an unsuccessful reservation.
+	if (__atomic_load_n(&map->key_cursor, __ATOMIC_RELAXED) >=
+	    map->index_size) {
 		return -1;
 	}
-	// Atomically increment and return the next free key.
-	//
-	// Overflow analysis:
-	// - We assume normal map sizes use at most 10% of u32 address space
-	//   (~429M keys). For fw4 map (key_size=16, value_size=32):
-	//   * Buckets: 429M / 4 = 107M buckets * 64 bytes = 6.85 GB
-	//   * Keys: 429M * 16 bytes = 6.87 GB
-	//   * Values: 429M * 32 bytes = 13.74 GB
-	//   * Total: ~27.5 GB
-	// - For safety, fwmap_new validates that index_size is not more than
-	//   half of u32 address space (see comment in fwmap_new).
-	// - At 50% of u32 (~2.1B keys), for fw4 map:
-	//   * Buckets: 2.1B / 4 = 525M buckets * 64 bytes = 33.6 GB
-	//   * Keys: 2.1B * 16 bytes = 33.6 GB
-	//   * Values: 2.1B * 32 bytes = 67.2 GB
-	//   * Total: ~134.4 GB
-	//   It is unlikely that we will allocate such a large number of keys.
-	//
-	// Maximum overflow scenario:
-	// - key_cursor can overflow by at most: batch_size * worker_count
-	// - After worker_round, all threads have passed through
-	// __atomic_fetch_add,
-	//   so all threads see the same (slightly overflowed) counter value.
-	// - This prevents infinite overflow - the counter stabilizes after one
-	// round.
 	uint32_t curr_key =
 		__atomic_fetch_add(&map->key_cursor, 1, __ATOMIC_RELAXED);
 	if (curr_key >= map->index_size) {
@@ -553,7 +368,7 @@ fwmap_update_counters(
 	fwmap_t *map,
 	uint16_t worker_idx,
 	size_t chain_length,
-	int increment_total,
+	uint64_t increment_total,
 	uint64_t deadline
 ) {
 	fwmap_counter_t *counter = &map->counters[worker_idx];
@@ -568,152 +383,6 @@ fwmap_update_counters(
 
 // Core Map Operations
 // ============================================================================
-
-// Free a FWMap and all its resources.
-static inline void
-fwmap_free(fwmap_t *map, struct memory_context *ctx) {
-	if (!map) {
-		return;
-	}
-
-	struct shm_vmap_desc *stores[] = {
-		&map->buckets, &map->key_store, &map->value_store
-	};
-	for (size_t i = 0; i < 3; ++i) {
-		struct shm_vmap_extent *extents = ADDR_OF(&stores[i]->extents);
-		if (extents == NULL) {
-			continue;
-		}
-		for (uint32_t j = 0; j < extents[0].extent_count; ++j) {
-			if (extents[j].bytes == 0) {
-				break;
-			}
-			memory_bfree(
-				ctx,
-				ADDR_OF(&extents[j].block),
-				extents[j].bytes
-			);
-		}
-		memory_bfree(
-			ctx, extents, extents[0].extent_count * sizeof(*extents)
-		);
-	}
-	memory_bfree(
-		ctx,
-		map,
-		sizeof(*map) + map->worker_count * sizeof(fwmap_counter_t)
-	);
-}
-
-static inline fwmap_t *
-fwmap_new(const fwmap_config_t *user_config, struct memory_context *ctx) {
-	// Create a mutable copy of config to set defaults
-	fwmap_config_t config = *user_config;
-	fwmap_config_set_defaults(&config);
-
-	uint32_t index_size = config.index_size;
-	uint32_t extra_size = config.extra_bucket_count;
-
-	if (index_size < 16) {
-		index_size = 16;
-	}
-	// Ensure index_size is a power of 2.
-	index_size = next_power_of_two(index_size);
-	if (!index_size) {
-		errno = EINVAL;
-		return NULL;
-	}
-	// Validate that index_size is not more than half of u32 address space.
-	// This ensures that key_cursor overflow in fwmap_next_free_key is
-	// bounded and prevents excessive memory usage. At 50% of u32 (~2.1B
-	// keys), memory for buckets alone is ~32 GB, which is unlikely to be
-	// allocated.
-	if (index_size > UINT32_MAX / 2) {
-		errno = EINVAL;
-		return NULL;
-	}
-
-	if (extra_size) {
-		if (extra_size >
-		    MEMORY_BLOCK_ALLOCATOR_MAX_SIZE / sizeof(fwmap_bucket_t)) {
-			errno = EINVAL;
-			return NULL;
-		}
-		extra_size = next_power_of_two(extra_size);
-	}
-
-	if (config.key_size == 0 || config.value_size == 0) {
-		errno = EINVAL;
-		return NULL;
-	}
-
-	// The seed is drawn before any allocation, so a failed draw leaves
-	// nothing to release.
-	uint32_t hash_seed = config.hash_seed;
-	if (hash_seed == 0) {
-		fwmap_rand_fn_t rand_fn =
-			(fwmap_rand_fn_t)fwmap_func_registry[config.rand_fn_id];
-		uint64_t value;
-		if (rand_fn(&value) != 0) {
-			return NULL;
-		}
-		hash_seed = (uint32_t)value;
-	}
-
-	size_t map_size =
-		sizeof(fwmap_t) + sizeof(fwmap_counter_t) * config.worker_count;
-
-	// The block itself aligns the map and every 64-byte aligned array.
-	//
-	// Their sizes are whole numbers of 64-byte aligned entries, and a block
-	// is aligned to its size rounded up to a power of two, up to the
-	// hugepage.
-	fwmap_t *map = memory_balloc(ctx, map_size);
-	if (!map) {
-		errno = ENOMEM;
-		return NULL;
-	}
-	assert(((uintptr_t)map & 63) == 0 && "Map must be 64-byte aligned");
-	memset(map, 0, map_size);
-
-	map->key_size = config.key_size;
-	map->value_size = config.value_size;
-	map->hash_seed = hash_seed;
-	map->worker_count = config.worker_count;
-
-	map->hash_fn_id = config.hash_fn_id;
-	map->key_equal_fn_id = config.key_equal_fn_id;
-	map->copy_key_fn_id = config.copy_key_fn_id;
-	map->update_value_fn_id = config.update_value_fn_id;
-	map->promote_value_fn_id = config.promote_value_fn_id;
-
-	map->index_size = index_size;
-	map->index_mask = index_size / FWMAP_BUCKET_ENTRIES - 1;
-	map->extra_size = extra_size;
-	// Index zero denotes the end of an overflow chain.
-	map->extra_free_idx = 1;
-
-	if (fwmap_alloc_store(
-		    ctx,
-		    &map->buckets,
-		    map->index_mask + 1 + extra_size,
-		    sizeof(fwmap_bucket_t)
-	    ) != 0 ||
-	    fwmap_alloc_store(
-		    ctx, &map->key_store, index_size, config.key_size
-	    ) != 0 ||
-	    fwmap_alloc_store(
-		    ctx, &map->value_store, index_size, config.value_size
-	    ) != 0) {
-		goto fail;
-	}
-	return map;
-
-fail:
-	fwmap_free(map, ctx);
-	errno = ENOMEM;
-	return NULL;
-}
 
 // What one layer answers for a key it holds at or past its deadline.
 //
@@ -742,9 +411,6 @@ fwmap_find_value_and_deadline(
 
 	uint64_t hash64 = hash_fn(key, map->key_size, map->hash_seed);
 	uint32_t hash = (uint32_t)hash64;
-	// uint32_t sec_hash = (uint32_t)(hash64 >> 32);
-	// Use primary hash or secondary hash (fallback to avoid zero).
-	// hash = hash ? hash : sec_hash;
 	uint16_t sig = hash >> 16;
 	sig = sig ? sig : 1;
 
@@ -839,9 +505,6 @@ fwmap_entry_discover(
 
 	uint64_t hash64 = hash_fn(key, map->key_size, map->hash_seed);
 	uint32_t hash = (uint32_t)hash64;
-	// uint32_t sec_hash = (uint32_t)(hash64 >> 32);
-	// Use primary hash or secondary hash (fallback to avoid zero).
-	// hash = hash ? hash : sec_hash;
 	uint16_t sig = hash >> 16;
 	sig = sig ? sig : 1;
 
@@ -944,7 +607,8 @@ fwmap_entry_commit(
 		 * There is no space in existing buckets try to allocate an
 		 * extra one.
 		 */
-		if (map->extra_free_idx >= map->extra_size) {
+		if (__atomic_load_n(&map->extra_free_idx, __ATOMIC_RELAXED) >=
+		    map->extra_size) {
 			return (fwmap_entry_t){0};
 		}
 
@@ -1051,7 +715,7 @@ fwmap_put(
  * Simple wrapper that acquires a write lock, calls the unsafe put, then
  * releases the lock.
  */
-static inline int
+static inline int64_t
 fwmap_put_safe(
 	fwmap_t *map,
 	uint16_t worker_idx,
@@ -1061,7 +725,8 @@ fwmap_put_safe(
 	const void *value
 ) {
 	rwlock_t *lock = NULL;
-	int result = fwmap_put(map, worker_idx, now, ttl, key, value, &lock);
+	int64_t result =
+		fwmap_put(map, worker_idx, now, ttl, key, value, &lock);
 	if (lock) {
 		rwlock_write_unlock(lock);
 	}

@@ -1,8 +1,7 @@
 //go:build linux && (amd64 || arm64)
 
 // Package statemap builds and frees the layers of the dataplane's state
-// maps and grows and reclaims their layer chains, without cgo, as
-// lib/statemap does.
+// maps and grows and reclaims their layer chains, without cgo.
 //
 // A layer owns three virtual slices for buckets, keys and values, plus
 // one counter block per worker. Overflow buckets follow the index in
@@ -37,20 +36,19 @@ const (
 	// a power of two: half the 32-bit space bounds how far the dataplane's
 	// key cursor can overrun it.
 	MaxIndexSize = 1 << 30
-	// MaxExtraBucketCount preserves the overflow limit of fwmap_new.
+	// MaxExtraBucketCount limits the overflow bucket array to 64 MiB.
 	MaxExtraBucketCount = uint32(shmalloc.MaxSize / uint64(bucketSize))
 )
 
 // ErrInvalidConfig marks a layer configuration the build cannot take.
 var ErrInvalidConfig = errors.New("invalid state map layer")
 
-// Config is what a layer is built by, as fwmap_config is.
+// Config specifies the shape and operations of one layer.
 //
 // A zero index or overflow bucket count takes the smallest, a zero
 // function id the default function and a zero seed one drawn as the
 // random function id says: from the system's entropy by default, or, for
-// tests only, from the deterministic sequence the dataplane's library
-// shares.
+// tests only, from a deterministic sequence.
 type Config struct {
 	// PageSize is the backing file page size. Standalone layers use zero.
 	PageSize         uint64
@@ -86,8 +84,7 @@ func CheckConfig(config Config) error {
 	return err
 }
 
-// layerGeometry rounds a configuration's sizes as fwmap_new does, or
-// refuses them.
+// layerGeometry checks the capacities and rounds them to powers of two.
 func layerGeometry(config Config) (geometry, error) {
 	if config.WorkerCount == 0 {
 		return geometry{}, fmt.Errorf("%w: no workers", ErrInvalidConfig)
@@ -123,9 +120,7 @@ func nextPowerOfTwo(value uint64) uint64 {
 	return 1 << bits.Len64(value-1)
 }
 
-// setDefaults selects the default function of each id the configuration
-// leaves zero, as fwmap_config_set_defaults does, the secure random one
-// for the seed.
+// setDefaults selects the default operation for each unspecified id.
 func setDefaults(config *Config) {
 	defaults := []struct {
 		ID      *uint64
@@ -145,8 +140,7 @@ func setDefaults(config *Config) {
 	}
 }
 
-// lcg is the deterministic seed sequence fwmap_rand_lcg draws from:
-// it starts at one in every process and advances once a draw.
+// lcg generates repeatable hash seeds for tests.
 var lcg = struct {
 	sync.Mutex
 	State uint64
@@ -156,8 +150,8 @@ var lcg = struct {
 // function id.
 //
 // The secure one reads four bytes of the system's entropy, waiting for it
-// to be initialised, as fwmap_rand_secure does: a read a signal interrupts
-// is retried, and any other failure or a short read fails the draw.
+// to be initialised. Interrupted reads retry. Other errors and short
+// reads fail the draw.
 func drawSeed(randFunction uint64) (uint32, error) {
 	switch randFunction {
 	case layout.FwmapRandLcg:
@@ -183,11 +177,11 @@ func drawSeed(randFunction uint64) (uint32, error) {
 	}
 }
 
-// NewLayer builds a layer in the memory context, as fwmap_new does.
+// NewLayer builds a layer in the memory context.
 //
 // The configuration is checked and the seed drawn before anything is
-// allocated. A failed allocation frees the header, all stores and the
-// overflow buckets, including any partially allocated store.
+// allocated. A failed allocation frees the header and all stores,
+// including a partially allocated store.
 func NewLayer(context *layout.MemoryContext, config Config) (*layout.Fwmap, error) {
 	setDefaults(&config)
 	shape, err := layerGeometry(config)
@@ -231,15 +225,23 @@ func NewLayer(context *layout.MemoryContext, config Config) (*layout.Fwmap, erro
 	return layer, nil
 }
 
+// byteSlice views a store as a contiguous array of bytes.
+func byteSlice(store *layout.ShmVmapDesc) *shm.VSlice[byte] {
+	return (*shm.VSlice[byte])(unsafe.Pointer(store))
+}
+
 // allocateStores puts overflow buckets immediately after the hash index.
 func allocateStores(context *layout.MemoryContext, layer *layout.Fwmap) error {
-	if err := sdk.BuildRecordStore(context, &layer.Vmaps, &layer.Buckets, layer.IndexMask+1+layer.ExtraSize, uint32(bucketSize)); err != nil {
+	build := sdk.ForVMapList(context, &layer.Vmaps)
+	buckets := uint64(layer.IndexMask) + 1 + uint64(layer.ExtraSize)
+	if err := build.BuildZeroedVSlice(byteSlice(&layer.Buckets), buckets*uint64(bucketSize)); err != nil {
 		return fmt.Errorf("allocate the bucket index: %w", err)
 	}
-	if err := sdk.BuildRecordStore(context, &layer.Vmaps, &layer.KeyStore, layer.IndexSize, uint32(layer.KeySize)); err != nil {
+	slots := uint64(layer.IndexSize)
+	if err := build.BuildZeroedVSlice(byteSlice(&layer.KeyStore), slots*uint64(layer.KeySize)); err != nil {
 		return fmt.Errorf("allocate the key store: %w", err)
 	}
-	if err := sdk.BuildRecordStore(context, &layer.Vmaps, &layer.ValueStore, layer.IndexSize, uint32(layer.ValueSize)); err != nil {
+	if err := build.BuildZeroedVSlice(byteSlice(&layer.ValueStore), slots*uint64(layer.ValueSize)); err != nil {
 		return fmt.Errorf("allocate the value store: %w", err)
 	}
 	return nil
@@ -251,7 +253,7 @@ func FreeLayer(context *layout.MemoryContext, layer *layout.Fwmap) {
 		return
 	}
 	for _, store := range []*layout.ShmVmapDesc{&layer.Buckets, &layer.KeyStore, &layer.ValueStore} {
-		sdk.FreeVSlice(context, (*shm.VSlice[byte])(unsafe.Pointer(store)))
+		sdk.FreeVSlice(context, byteSlice(store))
 	}
 	shmalloc.ContextFree(context, unsafe.Pointer(layer), headerSize+counterSize*uintptr(layer.WorkerCount))
 }

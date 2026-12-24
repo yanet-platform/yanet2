@@ -15,12 +15,12 @@
 #include "lib/dataplane/time/clock.h"
 #include "lib/fwstate/stash.h"
 #include "lib/fwstate/types.h"
-#include "lib/statemap/fwmap.h"
 #include "lib/statemap/fwtable.h"
 #include "modules/fwstate/dataplane/config.h"
 #include "modules/fwstate/dataplane/dataplane.h"
 #include "objects/fwstate/api/fwstate_map_v4_object.h"
 #include "objects/fwstate/api/fwstate_map_v6_object.h"
+#include "tests/fwstate/fwmap_fixture.h"
 
 #include "lib/fuzzing/fuzzing.h"
 
@@ -30,11 +30,7 @@ set_tsc_freq(void);
 
 static struct fuzzing_params fuzz_params = {0};
 
-// Fuzz-local stand-ins for the fwstate-map objects: real layer chains
-// living inside the fwstate_map_*_object structs, so the handler's link
-// resolution — link index, object execution context, object table —
-// exercises the production path. The embedded cp_object fields stay
-// zeroed; the handler reads only the table through them.
+// Both families use the same prepared views as worker contexts.
 static struct fwstate_map_v4_object fuzz_map_v4;
 static struct fwstate_map_v6_object fuzz_map_v6;
 static struct object_ectx fuzz_object_ectxs[2];
@@ -76,26 +72,7 @@ fwstate_fuzz_stash_init(
 	SET_OFFSET_OF(&stash->slots, slot);
 }
 
-// Free every layer of a table's head chain. Single-threaded teardown, so
-// no reader can be mid-walk and no generation barrier is needed.
-static void
-fwstate_fuzz_free_chain(fwtable_t *table, struct memory_context *ctx) {
-	fwtable_free_stale(table, ctx);
-
-	fwmap_t *layer = ADDR_OF(&table->head);
-	while (layer != NULL) {
-		fwmap_t *next = (fwmap_t *)ADDR_OF(&layer->next);
-		fwmap_free(layer, ctx);
-		layer = next;
-	}
-	SET_OFFSET_OF(&table->head, NULL);
-}
-
-// Free everything the fuzz target allocated in its arena, pairing every
-// setup allocation: layer chains, counter storage, counter registry, and
-// the module config itself. A libFuzzer run has no per-target teardown
-// hook, so this runs at process exit, where the leak check then sees a
-// clean arena.
+// The fuzzer has no per-target teardown hook. Release its arena at exit.
 static void
 fwstate_fuzz_cleanup(void) {
 	if (fuzz_params.cp_module == NULL) {
@@ -105,9 +82,6 @@ fwstate_fuzz_cleanup(void) {
 	struct fwstate_module_config *config =
 		(struct fwstate_module_config *)fuzz_params.cp_module;
 	struct memory_context *ctx = &config->cp_module.entity.memory_context;
-
-	fwstate_fuzz_free_chain(&fuzz_map_v4.table, ctx);
-	fwstate_fuzz_free_chain(&fuzz_map_v6.table, ctx);
 
 	struct fwstate_sync_endpoint *endpoints =
 		ADDR_OF(&config->sync_config.endpoints);
@@ -143,7 +117,7 @@ fwstate_fuzz_cleanup(void) {
 	fuzz_params.cp_module = NULL;
 }
 
-static int
+static int32_t
 fwstate_test_config(struct cp_module **cp_module) {
 	struct fwstate_module_config *config =
 		(struct fwstate_module_config *)memory_balloc(
@@ -243,54 +217,52 @@ fwstate_test_config(struct cp_module **cp_module) {
 	SET_OFFSET_OF(&fuzz_params.module_ectx.counter_storage, cs);
 	fuzz_params.module_ectx.abs_counter_storage = cs;
 
-	// Give each stand-in map object one table layer, grown with the
-	// fwtable control-plane helper into the module's memory context.
-	memset(&fuzz_map_v4, 0, sizeof(fuzz_map_v4));
-	memset(&fuzz_map_v6, 0, sizeof(fuzz_map_v6));
-
-	fwmap_config_t fw4config = {
-		.key_size = sizeof(struct fw4_state_key),
-		.value_size = sizeof(struct fw_state_value),
-		.hash_seed = 0,
-		.worker_count = 1,
-		.hash_fn_id = FWMAP_HASH_FNV1A,
-		.key_equal_fn_id = FWMAP_KEY_EQUAL_FW4,
-		.rand_fn_id = FWMAP_RAND_LCG,
-		.copy_key_fn_id = FWMAP_COPY_KEY_FW4,
-		.update_value_fn_id = FWMAP_UPDATE_VALUE_FWSTATE,
-		.promote_value_fn_id = FWMAP_PROMOTE_VALUE_FWSTATE,
-		.index_size = 1024,
-		.extra_bucket_count = 64,
+	enum { map_slots = 1024, map_extra = 64 };
+	static struct {
+		fwmap_bucket_t
+			buckets[map_slots / FWMAP_BUCKET_ENTRIES + map_extra];
+		struct fw4_state_key keys[map_slots];
+		struct fw_state_value values[map_slots];
+	} v4;
+	static struct {
+		fwmap_bucket_t
+			buckets[map_slots / FWMAP_BUCKET_ENTRIES + map_extra];
+		struct fw6_state_key keys[map_slots];
+		struct fw_state_value values[map_slots];
+	} v6;
+	static union fwmap_test_header v4_header, v6_header;
+	v4_header.layer = fwmap_test_defaults;
+	v4_header.layer.index_size = map_slots;
+	v4_header.layer.extra_size = map_extra;
+	v4_header.layer.key_size = sizeof(v4.keys[0]);
+	v4_header.layer.value_size = sizeof(v4.values[0]);
+	fwmap_test_bind(&v4_header.layer, v4.buckets, v4.keys, v4.values);
+	v4_header.layer.key_equal_fn_id = FWMAP_KEY_EQUAL_FW4;
+	v4_header.layer.copy_key_fn_id = FWMAP_COPY_KEY_FW4;
+	v4_header.layer.update_value_fn_id = FWMAP_UPDATE_VALUE_FWSTATE;
+	v4_header.layer.promote_value_fn_id = FWMAP_PROMOTE_VALUE_FWSTATE;
+	v6_header.layer = fwmap_test_defaults;
+	v6_header.layer.index_size = map_slots;
+	v6_header.layer.extra_size = map_extra;
+	v6_header.layer.key_size = sizeof(v6.keys[0]);
+	v6_header.layer.value_size = sizeof(v6.values[0]);
+	fwmap_test_bind(&v6_header.layer, v6.buckets, v6.keys, v6.values);
+	v6_header.layer.key_equal_fn_id = FWMAP_KEY_EQUAL_FW6;
+	v6_header.layer.copy_key_fn_id = FWMAP_COPY_KEY_FW6;
+	v6_header.layer.update_value_fn_id = FWMAP_UPDATE_VALUE_FWSTATE;
+	v6_header.layer.promote_value_fn_id = FWMAP_PROMOTE_VALUE_FWSTATE;
+	static fwmap_t *v4_layers[] = {&v4_header.layer, NULL};
+	static fwmap_t *v6_layers[] = {&v6_header.layer, NULL};
+	static struct fwstate_map_prepared v4_prepared = {
+		.tables[0] =
+			{.layers = v4_layers,
+			 .generation = &fuzz_map_v4.generation},
 	};
-	if (fwtable_insert_layer_cp(
-		    &fuzz_map_v4.table,
-		    &fw4config,
-		    &config->cp_module.entity.memory_context
-	    )) {
-		goto error_storage;
-	}
-
-	fwmap_config_t fw6config = {
-		.key_size = sizeof(struct fw6_state_key),
-		.value_size = sizeof(struct fw_state_value),
-		.hash_seed = 0,
-		.worker_count = 1,
-		.hash_fn_id = FWMAP_HASH_FNV1A,
-		.key_equal_fn_id = FWMAP_KEY_EQUAL_FW6,
-		.rand_fn_id = FWMAP_RAND_LCG,
-		.copy_key_fn_id = FWMAP_COPY_KEY_FW6,
-		.update_value_fn_id = FWMAP_UPDATE_VALUE_FWSTATE,
-		.promote_value_fn_id = FWMAP_PROMOTE_VALUE_FWSTATE,
-		.index_size = 1024,
-		.extra_bucket_count = 64,
+	static struct fwstate_map_prepared v6_prepared = {
+		.tables[0] =
+			{.layers = v6_layers,
+			 .generation = &fuzz_map_v6.generation},
 	};
-	if (fwtable_insert_layer_cp(
-		    &fuzz_map_v6.table,
-		    &fw6config,
-		    &config->cp_module.entity.memory_context
-	    )) {
-		goto error_table_v4;
-	}
 
 	// Wire the config's link indices to the stand-in objects through the
 	// execution context: slot 0 names the v4 map, slot 1 the v6 map.
@@ -298,6 +270,8 @@ fwstate_test_config(struct cp_module **cp_module) {
 	// published context carries them.
 	memset(fuzz_object_ectxs, 0, sizeof(fuzz_object_ectxs));
 	memset(fuzz_object_links, 0, sizeof(fuzz_object_links));
+	fuzz_object_ectxs[0].abs_object_prepared = &v4_prepared;
+	fuzz_object_ectxs[1].abs_object_prepared = &v6_prepared;
 	SET_OFFSET_OF(&fuzz_object_ectxs[0].cp_object, &fuzz_map_v4.cp_object);
 	fuzz_object_ectxs[0].abs_cp_object = &fuzz_map_v4.cp_object;
 	SET_OFFSET_OF(&fuzz_object_ectxs[1].cp_object, &fuzz_map_v6.cp_object);
@@ -339,7 +313,7 @@ fwstate_test_config(struct cp_module **cp_module) {
 	SET_OFFSET_OF(&fuzz_gen.config_gen_ectxs, &fuzz_gen_ectx_ptr);
 	fuzz_gen.config_gen_ectx_count = 1;
 	fuzz_params.module_ectx.abs_config_gen_ectx = &fuzz_gen_ectx;
-	int rc = fuzz_params.module->commit_ectx_handler(
+	int32_t rc = fuzz_params.module->commit_ectx_handler(
 		&fuzz_params.module_ectx, &config->cp_module
 	);
 	if (rc != 0) {
@@ -407,16 +381,6 @@ fwstate_test_config(struct cp_module **cp_module) {
 	*cp_module = (struct cp_module *)config;
 	return 0;
 
-error_table_v4:
-	fwstate_fuzz_free_chain(
-		&fuzz_map_v4.table, &config->cp_module.entity.memory_context
-	);
-
-error_storage:
-	counter_storage_free(ADDR_OF(&fuzz_params.module_ectx.counter_storage));
-	SET_OFFSET_OF(&fuzz_params.module_ectx.counter_storage, NULL);
-	fuzz_params.module_ectx.abs_counter_storage = NULL;
-
 error_registry:
 	counter_registry_fini(&config->cp_module.counter_registry);
 
@@ -427,7 +391,7 @@ error_config:
 	return -ENOMEM;
 }
 
-static int
+static int32_t
 fuzz_setup() {
 	if (fuzzing_params_init(
 		    &fuzz_params, "fwstate fuzzing", new_module_fwstate

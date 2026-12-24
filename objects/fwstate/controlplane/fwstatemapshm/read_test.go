@@ -115,6 +115,7 @@ func Test_Map_ReadForward_SkipsUnwrittenAndExpired(t *testing.T) {
 		{name: "first batch", count: 1, wantIdx: []uint32{0}, wantExpired: []bool{false}, wantNext: 1, wantMore: true},
 		{name: "resumed batch", index: 1, count: 10, wantIdx: []uint32{3}, wantExpired: []bool{false}, wantNext: 4},
 		{name: "past the slots taken", index: 4, count: 10, wantNext: 4},
+		{name: "before the first slot", index: -1, count: 10, wantNext: -1},
 		{name: "no entries asked", index: 2, count: 0, wantNext: 2},
 	}
 	for _, tc := range cases {

@@ -1172,14 +1172,9 @@ l3b_virtual_service_process(
 	}
 	struct l3s_value pinned;
 
-	struct l3b_session_table_object *session_table =
-		ADDR_OF(&virtual_service->session_table);
-	if (l3s_table_lookup(
-		    &session_table->table,
-		    dp_worker->current_time,
-		    &key,
-		    &pinned
-	    ) == 0) {
+	fwmap_t *layer = virtual_service->abs_session_layer;
+	if (l3s_table_lookup(layer, dp_worker->current_time, &key, &pinned) ==
+	    0) {
 		bool disabled = false;
 		int pinned_index = l3b_real_by_destination(
 			virtual_service, &pinned, &disabled
@@ -1188,7 +1183,7 @@ l3b_virtual_service_process(
 			// Activity refreshes the record under the current
 			// packet's policy, like the first-generation touch.
 			l3s_table_insert(
-				&session_table->table,
+				layer,
 				dp_worker->idx,
 				dp_worker->current_time,
 				l3b_session_ttl(virtual_service, packet),
@@ -1241,7 +1236,7 @@ l3b_virtual_service_process(
 
 	l3b_session_value_of_real(&real_servers[real_index], &pinned);
 	l3s_table_insert(
-		&session_table->table,
+		layer,
 		dp_worker->idx,
 		dp_worker->current_time,
 		l3b_session_ttl(virtual_service, packet),

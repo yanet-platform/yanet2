@@ -31,11 +31,11 @@ struct fwstate_map_v6_object {
 };
 
 // Link a map object's table and one worker's stash for a module's
-// execution context. A NULL cp_object links neither; the stash stays empty
+// execution context. A missing context links neither; the stash stays empty
 // when the object has no stash or worker_idx is outside its workers.
 void
 fwstate_map_v6_object_link(
-	const struct cp_object *cp_object,
+	const struct object_ectx *ctx,
 	uint64_t worker_idx,
 	struct fwstate_map_link *link
 );

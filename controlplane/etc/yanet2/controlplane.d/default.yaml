@@ -193,7 +193,8 @@ modules:
     memory_path: *memory_path
     # The fwstate-map objects linked by acl and fwstate configs, and the
     # nat64 session maps, allocate in this module's agent zone: one nat64
-    # session map of the default sizing takes about 240 MiB.
+    # session map at default sizing takes about 220 MiB with 2 MiB pages
+    # or 272 MiB without remapping.
     memory_requirements: 8GB
   blackhole:
     instance_id: 0

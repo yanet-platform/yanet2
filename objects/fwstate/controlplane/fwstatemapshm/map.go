@@ -243,7 +243,7 @@ func NewMap(owner *agent.Agent, name string, kind Kind, config Config) (_ *Map, 
 	// A fresh nat64 map rests at the stable even generation zero: its
 	// counter is a seqlock, which a publication alone moves.
 	if kind != KindNAT64 {
-		m.object.Generation++
+		atomic.AddUint64(&m.object.Generation, 1)
 	}
 	return m, nil
 }
@@ -446,7 +446,7 @@ func (m *Map) Generation() uint64 {
 	if m.kind == KindNAT64 {
 		return atomic.LoadUint64(&m.nat64.Generation)
 	}
-	return m.object.Generation
+	return atomic.LoadUint64(&m.object.Generation)
 }
 
 // InsertLayer prepends a new layer to each of the map's tables as the one
@@ -463,7 +463,6 @@ func (m *Map) InsertLayer(index, extra uint32, workers uint16, options ...cpconf
 			return fmt.Errorf("fwstate map %q: %w", m.name, err)
 		}
 	}
-	tables := m.tables()
 	context := m.memoryContext()
 	layers := make([]*layout.Fwmap, len(configs))
 	free := func() {
@@ -478,18 +477,32 @@ func (m *Map) InsertLayer(index, extra uint32, workers uint16, options ...cpconf
 			free()
 			return fmt.Errorf("fwstate map %q: insert a layer: %w", m.name, err)
 		}
-		layer.Next.Set(tables[idx].Head.Get())
 		layers[idx] = layer
 	}
 
-	// Only the assigner can see a candidate. Workers continue writing to
-	// the current head until all tables have been mounted successfully.
-	stage := func() {
-		for idx, table := range tables {
-			table.Pending.Set(layers[idx])
-		}
+	if m.instance.Cp == nil {
+		// Standalone tables have no worker contexts to refresh.
+		finish := m.stage(layers)
+		finish(true)
+		return nil
 	}
-	finish := func(accepted bool) {
+	stage := func() func(bool) { return m.stage(layers) }
+	if err := cpconfig.RefreshObject(m.instance, m.cpObject(), stage, options...); err != nil {
+		free()
+		return fmt.Errorf("fwstate map %q: mount a layer: %w", m.name, err)
+	}
+	return nil
+}
+
+// stage exposes the new heads only to preparation. Until all workers switch,
+// both contexts use the previous heads.
+func (m *Map) stage(layers []*layout.Fwmap) func(bool) {
+	tables := m.tables()
+	for idx, table := range tables {
+		layers[idx].Next.Set(table.Head.Get())
+		table.Pending.Set(layers[idx])
+	}
+	return func(accepted bool) {
 		for _, table := range tables {
 			table.Pending.Set(nil)
 		}
@@ -504,18 +517,9 @@ func (m *Map) InsertLayer(index, extra uint32, workers uint16, options ...cpconf
 			table.Head.Store(layers[idx])
 		}
 		if m.kind != KindNAT64 {
-			m.object.Generation++
+			atomic.AddUint64(&m.object.Generation, 1)
 		}
 	}
-	if m.instance.Cp == nil {
-		finish(true)
-		return nil
-	}
-	if err := cpconfig.RefreshObject(m.instance, m.cpObject(), stage, finish, options...); err != nil {
-		free()
-		return fmt.Errorf("fwstate map %q: mount a layer: %w", m.name, err)
-	}
-	return nil
 }
 
 // UnlinkStaleLayers moves the oldest layer behind the head of each table
@@ -545,7 +549,7 @@ func (m *Map) UnlinkStaleLayers(now uint64) {
 		atomic.AddUint64(&m.nat64.Generation, 1)
 		return
 	}
-	m.object.Generation++
+	atomic.AddUint64(&m.object.Generation, 1)
 }
 
 // FreeStaleLayers frees the layers UnlinkStaleLayers moved to the stale

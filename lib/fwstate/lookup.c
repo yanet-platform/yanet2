@@ -103,7 +103,7 @@ fwstate_build_state_key_v6(
  */
 static inline bool
 fwstate_lookup_table_state(
-	fwtable_t *table,
+	const fwtable_view_t *table,
 	void *key,
 	uint64_t now,
 	uint64_t *deadline,
@@ -138,7 +138,7 @@ fwstate_lookup_table_state(
 
 bool
 fwstate_check_state_table(
-	fwtable_t *table,
+	const fwtable_view_t *table,
 	struct packet *packet,
 	uint64_t now,
 	enum sync_packet_direction *sync_required

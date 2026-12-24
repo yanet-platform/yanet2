@@ -6,32 +6,26 @@
  * nat64state value ops, keep their creation time across a refresh made on
  * finding no entry, and latch their establishment across a refresh that
  * omits it. The map is a stand-in laid out by hand, as the fuzzers lay out
- * theirs: real tables in the agent's memory and one worker's stash. The
+ * theirs: two prepared tables and one worker's stash. The
  * test links the fwstate callback registry itself.
  */
 
-#include "api/agent.h"
+#include "lib/dataplane/pipeline/econtext.h"
+#include "tests/fwstate/fwmap_fixture.h"
 
 #include "common/memory.h"
-#include "common/memory_block.h"
 #include "common/test_assert.h"
 
-#include "lib/controlplane/agent/agent.h"
 #include "lib/controlplane/config/cp_object.h"
-#include "lib/controlplane/config/zone.h"
 
 #include "objects/fwstate/api/fwstate_map_nat64_object.h"
 
 #include "lib/dataplane_ut/dataplane_ut.h"
-#include "lib/errors/errors.h"
 
 #include "lib/logging/log.h"
 
-#include <errno.h>
 #include <stdio.h>
 #include <string.h>
-
-#define NAT64STATE_TEST_MEMORY_LIMIT (2u * 1024u * 1024u)
 
 // Records the stand-in map's one worker stashes.
 #define NAT64STATE_TEST_STASH_RECORDS 4
@@ -42,63 +36,58 @@ static struct fwstate_stash_slot test_slot;
 static struct fwstate_sync_record test_records[NAT64STATE_TEST_STASH_RECORDS]
 	__attribute__((__aligned__(64)));
 
-// Frees every layer of a table to the memory context it was grown from.
+// Each scenario gets independent, initially empty session arrays.
+static struct object_ectx test_context;
+static struct fwstate_map_prepared prepared;
+static union fwmap_test_header lan_header, wan_header;
+enum { map_slots = 1024, map_extra = 64 };
+static struct {
+	fwmap_bucket_t buckets[map_slots / FWMAP_BUCKET_ENTRIES + map_extra];
+	struct nat64state_lan_key keys[map_slots];
+	struct nat64state_value values[map_slots];
+} lan;
+static struct {
+	fwmap_bucket_t buckets[map_slots / FWMAP_BUCKET_ENTRIES + map_extra];
+	struct nat64state_wan_key keys[map_slots];
+	struct nat64state_value values[map_slots];
+} wan;
+static fwmap_t *lan_layers[] = {&lan_header.layer, NULL};
+static fwmap_t *wan_layers[] = {&wan_header.layer, NULL};
+
 static void
-free_table(fwtable_t *table, struct memory_context *ctx) {
-	fwtable_free_stale(table, ctx);
-
-	fwmap_t *layer = ADDR_OF(&table->head);
-	while (layer != NULL) {
-		fwmap_t *next = (fwmap_t *)ADDR_OF(&layer->next);
-		fwmap_free(layer, ctx);
-		layer = next;
-	}
-	table->head = NULL;
-}
-
-// Frees both tables of the stand-in map to the agent's memory.
-static void
-test_map_free(struct agent *agent) {
-	free_table(&test_map.lan, &agent->memory_context);
-	free_table(&test_map.wan, &agent->memory_context);
-}
-
-// Builds the stand-in map: the first layer of each table in the agent's
-// memory, keyed by the lan and the wan key, and a stash of one worker.
-//
-// Returns 0, or -1 with both tables freed.
-static int
-test_map_build(struct agent *agent) {
-	memset(&test_map, 0, sizeof(test_map));
-
-	fwmap_config_t lan_config = {
-		.key_size = sizeof(struct nat64state_lan_key),
-		.value_size = sizeof(struct nat64state_value),
-		.hash_seed = 0,
-		.worker_count = 1,
-		.hash_fn_id = FWMAP_HASH_NAT64STATE_LAN,
-		.key_equal_fn_id = FWMAP_KEY_EQUAL_NAT64STATE_LAN,
-		.rand_fn_id = FWMAP_RAND_LCG,
-		.copy_key_fn_id = FWMAP_COPY_KEY_DEFAULT,
-		.update_value_fn_id = FWMAP_UPDATE_VALUE_NAT64STATE,
-		.promote_value_fn_id = FWMAP_PROMOTE_VALUE_NAT64STATE,
-		.index_size = 1024,
-		.extra_bucket_count = 64,
-	};
-	fwmap_config_t wan_config = lan_config;
-	wan_config.key_size = sizeof(struct nat64state_wan_key);
-	wan_config.hash_fn_id = FWMAP_HASH_NAT64STATE_WAN;
-	wan_config.key_equal_fn_id = FWMAP_KEY_EQUAL_NAT64STATE_WAN;
-
-	if (fwtable_insert_layer_cp(
-		    &test_map.lan, &lan_config, &agent->memory_context
-	    ) ||
-	    fwtable_insert_layer_cp(
-		    &test_map.wan, &wan_config, &agent->memory_context
-	    )) {
-		test_map_free(agent);
-		return -1;
-	}
+reset_sessions(void) {
+	memset(&lan, 0, sizeof(lan));
+	memset(&wan, 0, sizeof(wan));
+	memset(&lan_header, 0, sizeof(lan_header));
+	memset(&wan_header, 0, sizeof(wan_header));
+	lan_header.layer = fwmap_test_defaults;
+	lan_header.layer.index_size = map_slots;
+	lan_header.layer.extra_size = map_extra;
+	lan_header.layer.key_size = sizeof(lan.keys[0]);
+	lan_header.layer.value_size = sizeof(lan.values[0]);
+	fwmap_test_bind(&lan_header.layer, lan.buckets, lan.keys, lan.values);
+	lan_header.layer.hash_fn_id = FWMAP_HASH_NAT64STATE_LAN;
+	lan_header.layer.key_equal_fn_id = FWMAP_KEY_EQUAL_NAT64STATE_LAN;
+	wan_header.layer = fwmap_test_defaults;
+	wan_header.layer.index_size = map_slots;
+	wan_header.layer.extra_size = map_extra;
+	wan_header.layer.key_size = sizeof(wan.keys[0]);
+	wan_header.layer.value_size = sizeof(wan.values[0]);
+	fwmap_test_bind(&wan_header.layer, wan.buckets, wan.keys, wan.values);
+	wan_header.layer.hash_fn_id = FWMAP_HASH_NAT64STATE_WAN;
+	wan_header.layer.key_equal_fn_id = FWMAP_KEY_EQUAL_NAT64STATE_WAN;
+	lan_header.layer.update_value_fn_id =
+		wan_header.layer.update_value_fn_id =
+			FWMAP_UPDATE_VALUE_NAT64STATE;
+	lan_header.layer.promote_value_fn_id =
+		wan_header.layer.promote_value_fn_id =
+			FWMAP_PROMOTE_VALUE_NAT64STATE;
+	prepared.tables[0] = (fwtable_view_t
+	){.layers = lan_layers, .generation = &test_map.generation};
+	prepared.tables[1] = (fwtable_view_t
+	){.layers = wan_layers, .generation = &test_map.generation};
+	test_context.abs_cp_object = &test_map.cp_object;
+	test_context.abs_object_prepared = &prepared;
 
 	memset(&test_slot, 0, sizeof(test_slot));
 	memset(test_records, 0, sizeof(test_records));
@@ -106,7 +95,6 @@ test_map_build(struct agent *agent) {
 	test_map.stash.worker_count = 1;
 	test_map.stash.size = sizeof(test_records);
 	SET_OFFSET_OF(&test_map.stash.slots, &test_slot);
-	return 0;
 }
 
 static struct nat64state_lan_key
@@ -134,29 +122,19 @@ wan_key(uint16_t proto, uint16_t lport, uint16_t rport) {
 // The lan table is keyed: an inserted session is found by its lan key,
 // and a refresh through a racing first packet on another worker keeps the
 // allocation the first writer chose.
-static int
-test_lan_session_identity(struct yanet_shm *shm) {
-	yanet_error *err = NULL;
-
-	struct agent *agent = agent_attach(
-		shm, 0, "nat64state-lan", NAT64STATE_TEST_MEMORY_LIMIT, &err
-	);
-	TEST_ASSERT_NOT_NULL(agent, "agent_attach failed");
-
-	TEST_ASSERT_SUCCESS(
-		test_map_build(agent), "nat64state map create failed"
-	);
-	struct cp_object *cp = &test_map.cp_object;
+static int32_t
+test_lan_session_identity(void) {
+	reset_sessions();
 
 	struct fwstate_map_link link;
 	struct fwstate_map_link wan_link;
-	fwstate_map_nat64_object_link(cp, 0, &link, &wan_link);
+	fwstate_map_nat64_object_link(&test_context, 0, &link, &wan_link);
 	TEST_ASSERT_NOT_NULL(link.table, "worker 0 must link the lan table");
 	TEST_ASSERT_NOT_NULL(
 		wan_link.table, "worker 0 must link the wan table too"
 	);
 	TEST_ASSERT(link.stash.slot != NULL, "worker 0 must link a stash slot");
-	fwstate_map_nat64_object_link(cp, 3, &link, &wan_link);
+	fwstate_map_nat64_object_link(&test_context, 3, &link, &wan_link);
 	TEST_ASSERT(
 		link.table != NULL && wan_link.table != NULL &&
 			link.stash.slot == NULL,
@@ -306,6 +284,7 @@ test_lan_session_identity(struct yanet_shm *shm) {
 		) >= 0,
 		"a key with garbage padding must find the session"
 	);
+	rwlock_read_unlock(lock);
 
 	// A different key misses.
 	struct nat64state_lan_key other = lan_key(IPPROTO_UDP, 5000, 443);
@@ -316,30 +295,18 @@ test_lan_session_identity(struct yanet_shm *shm) {
 		"a different flow must miss"
 	);
 
-	test_map_free(agent);
-	agent_detach(agent);
 	return TEST_SUCCESS;
 }
 
 // The wan object keys its table by the translated IPv4 tuple, separate
 // from the lan family's key space.
-static int
-test_wan_session(struct yanet_shm *shm) {
-	yanet_error *err = NULL;
-
-	struct agent *agent = agent_attach(
-		shm, 0, "nat64state-wan", NAT64STATE_TEST_MEMORY_LIMIT, &err
-	);
-	TEST_ASSERT_NOT_NULL(agent, "agent_attach failed");
-
-	TEST_ASSERT_SUCCESS(
-		test_map_build(agent), "nat64state map create failed"
-	);
-	struct cp_object *cp = &test_map.cp_object;
+static int32_t
+test_wan_session(void) {
+	reset_sessions();
 
 	struct fwstate_map_link unused_link;
 	struct fwstate_map_link link;
-	fwstate_map_nat64_object_link(cp, 0, &unused_link, &link);
+	fwstate_map_nat64_object_link(&test_context, 0, &unused_link, &link);
 	TEST_ASSERT_NOT_NULL(link.table, "worker 0 must link the wan table");
 
 	struct nat64state_wan_key key = wan_key(IPPROTO_UDP, 40000, 53);
@@ -393,6 +360,7 @@ test_wan_session(struct yanet_shm *shm) {
 		) >= 0,
 		"a wan key with garbage padding must find the session"
 	);
+	rwlock_read_unlock(lock);
 
 	// The lan key space and the wan key space are separate tables: the
 	// lan key does not hit the wan table.
@@ -404,8 +372,33 @@ test_wan_session(struct yanet_shm *shm) {
 		"a lan key must not hit the wan table"
 	);
 
-	test_map_free(agent);
-	agent_detach(agent);
+	return TEST_SUCCESS;
+}
+
+// Both directions must stay on the old heads while the control plane
+// is between the two stores of a NAT64 rotation.
+static int32_t
+test_activate_pair(void) {
+	reset_sessions();
+	static union fwmap_test_header next_lan, next_wan;
+	fwmap_t *lan_pair[] = {&next_lan.layer, &lan_header.layer, NULL};
+	fwmap_t *wan_pair[] = {&next_wan.layer, &wan_header.layer, NULL};
+	prepared.tables[0].layers = lan_pair;
+	prepared.tables[1].layers = wan_pair;
+	prepared.tables[0].activate_at = prepared.tables[1].activate_at = 2;
+
+	struct fwstate_map_link lan_link, wan_link;
+	fwstate_map_nat64_object_link(&test_context, 0, &lan_link, &wan_link);
+	for (uint64_t gen = 0; gen <= 2; ++gen) {
+		__atomic_store_n(&test_map.generation, gen, __ATOMIC_RELEASE);
+		size_t slot = gen == 2 ? 0 : 1;
+		TEST_ASSERT(
+			fwtable_layers(lan_link.table)[0] == lan_pair[slot] &&
+				fwtable_layers(wan_link.table)[0] ==
+					wan_pair[slot],
+			"LAN and WAN must activate on the same even generation"
+		);
+	}
 	return TEST_SUCCESS;
 }
 
@@ -444,9 +437,12 @@ main(void) {
 		return 1;
 	}
 
-	int res = test_lan_session_identity(shm);
+	int32_t res = test_lan_session_identity();
 	if (res == TEST_SUCCESS) {
-		res = test_wan_session(shm);
+		res = test_wan_session();
+	}
+	if (res == TEST_SUCCESS) {
+		res = test_activate_pair();
 	}
 
 	dataplane_ut_free(ut);

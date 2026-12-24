@@ -6,7 +6,6 @@
 #include <string.h>
 
 #include "lib/statemap/fwmap.h"
-#include "lib/statemap/fwtable.h"
 
 // Default lifetime of an l3 state record, in seconds; an entry past its
 // deadline is treated as absent.
@@ -68,35 +67,6 @@ l3s_value_of(uint8_t family, const uint8_t *addr, struct l3s_value *value) {
 	memcpy(value->destination, addr, width);
 }
 
-/*
- * Fill a layer configuration for an l3 state table.
- *
- * worker_count must cover every worker that will insert records; index_size
- * and extra_bucket_count size the layer's hash index and bucket store (zero
- * selects the defaults). Records re-pin in place on update and keep their
- * value when promoted from a deeper layer.
- */
-static inline void
-l3s_config(
-	uint16_t worker_count,
-	uint32_t index_size,
-	uint32_t extra_bucket_count,
-	fwmap_config_t *config
-) {
-	config->key_size = sizeof(struct l3s_key);
-	config->value_size = sizeof(struct l3s_value);
-	config->hash_fn_id = FWMAP_HASH_FNV1A;
-	config->rand_fn_id = FWMAP_RAND_SECURE;
-	config->copy_key_fn_id = FWMAP_COPY_KEY_DEFAULT;
-	config->update_value_fn_id = FWMAP_UPDATE_VALUE_DEFAULT;
-	config->promote_value_fn_id = FWMAP_PROMOTE_VALUE_KEEP_OLD;
-	config->worker_count = worker_count;
-	config->index_size = index_size != 0 ? index_size : L3S_INDEX_SIZE;
-	config->extra_bucket_count = extra_bucket_count != 0
-					     ? extra_bucket_count
-					     : L3S_EXTRA_BUCKETS;
-}
-
 // Default record lifetime in nanoseconds, for callers passing a ttl.
 static inline uint64_t
 l3s_default_ttl(void) {
@@ -106,25 +76,19 @@ l3s_default_ttl(void) {
 /*
  * Look up the real server a flow is pinned to.
  *
- * Returns 0 and copies the pinned real server's identity on hit, or -1 when
- * the first layer holding the key has no live record for it. An entry past
- * its deadline counts as absent and hides the copies behind it until
- * another key takes its slot.
+ * Only a live record supplies the pinned real server's identity.
  */
-static inline int
+static inline int32_t
 l3s_table_lookup(
-	fwtable_t *table,
+	fwmap_t *layer,
 	uint64_t now,
 	const struct l3s_key *key,
 	struct l3s_value *pinned
 ) {
 	struct l3s_value *value = NULL;
 	rwlock_t *lock = NULL;
-	bool from_stale = false;
 
-	int64_t result = fwtable_lookup(
-		table, now, key, (void **)&value, &lock, &from_stale
-	);
+	int64_t result = fwmap_get(layer, now, key, (void **)&value, &lock);
 	if (result < 0 || value == NULL) {
 		if (lock != NULL) {
 			rwlock_read_unlock(lock);
@@ -141,19 +105,10 @@ l3s_table_lookup(
 	return 0;
 }
 
-/*
- * Pin a flow to a real server.
- *
- * Inserts the record into the active layer with the given time-to-live; an
- * existing record in a deeper layer is promoted first-write-wins, so a flow
- * keeps the backend it was pinned to across layer rotations, unless its newest
- * record has expired: a flow whose SYN or FIN timed out is then scheduled
- * anew, as it is without layers, until another key takes the expired slot.
- * Returns 0 on success, -1 when the active layer is full.
- */
-static inline int
+// Pin a flow to a real server until the specified lifetime expires.
+static inline int32_t
 l3s_table_insert(
-	fwtable_t *table,
+	fwmap_t *layer,
 	uint16_t worker_idx,
 	uint64_t now,
 	uint64_t ttl,
@@ -161,128 +116,17 @@ l3s_table_insert(
 	const struct l3s_value *value
 ) {
 	// Stamp the record's absolute deadline so readers can report it
-	// without reaching into the map's bucket metadata; a promoted record
-	// keeps the deadline of the value it inherits.
+	// without reaching into the map's bucket metadata.
 	struct l3s_value stamped = *value;
 	stamped.expires_at = now + ttl;
 
 	rwlock_t *lock = NULL;
 
-	int64_t result = fwtable_insert(
-		table, worker_idx, now, ttl, key, &stamped, &lock
-	);
+	int64_t result =
+		fwmap_put(layer, worker_idx, now, ttl, key, &stamped, &lock);
 
 	if (lock != NULL) {
 		rwlock_write_unlock(lock);
 	}
 	return result < 0 ? -1 : 0;
-}
-
-/*
- * Cursor over the records of a layered table.
- *
- * The token packs (layer << 32) | slot, ascending; L3S_CURSOR_DONE marks an
- * exhausted listing.
- */
-typedef struct l3s_cursor {
-	uint64_t token;
-} l3s_cursor_t;
-
-#define L3S_CURSOR_DONE 0xffffffffffffffff
-
-/*
- * One decoded session record.
- */
-struct l3s_session {
-	struct l3s_key key;
-	struct l3s_value value;
-};
-
-/*
- * Read up to capacity session records starting at the cursor, skipping empty
- * and expired slots, and advance the cursor past the last record read.
- *
- * Reads are unsynchronized slot reads taken while the dataplane may be
- * writing: a record can be moments out of date, which observability traffic
- * tolerates. Returns the number of records read; the cursor is left at
- * L3S_CURSOR_DONE when the table is exhausted.
- */
-static inline uint32_t
-l3s_table_read(
-	const fwtable_t *table,
-	uint64_t now,
-	l3s_cursor_t *cursor,
-	struct l3s_session *sessions,
-	uint32_t capacity
-) {
-	uint32_t collected = 0;
-	uint32_t layer_idx = (uint32_t)(cursor->token >> 32);
-	if (cursor->token == L3S_CURSOR_DONE) {
-		return 0;
-	}
-	uint32_t slot = (uint32_t)(cursor->token & 0xffffffffull);
-
-	fwmap_t *layer = ATOMIC_ADDR_OF(&((fwtable_t *)table)->head);
-	for (uint32_t idx = 0; layer != NULL;
-	     ++idx, layer = (fwmap_t *)ATOMIC_ADDR_OF(&layer->next)) {
-		if (idx < layer_idx) {
-			continue;
-		}
-
-		uint32_t key_limit =
-			__atomic_load_n(&layer->key_cursor, __ATOMIC_RELAXED);
-		for (; slot < key_limit && collected < capacity; ++slot) {
-			const struct l3s_value *value = (struct l3s_value *)
-				fwmap_get_value(layer, slot);
-			if (value == NULL ||
-			    (value->family != 4 && value->family != 6)) {
-				continue;
-			}
-			if (value->expires_at <= now) {
-				continue;
-			}
-
-			const struct l3s_key *key =
-				(struct l3s_key *)fwmap_get_key(layer, slot);
-			if (key == NULL) {
-				continue;
-			}
-
-			// A writer may be re-pinning the same slot under its
-			// bucket lock; copying the pair twice and keeping it
-			// only when both reads agree yields either the old or
-			// the new record, never a torn mix, and a mismatching
-			// slot is simply skipped this pass.
-			struct l3s_session first_copy = {
-				.key = *key,
-				.value = *value,
-			};
-			if (value->family != first_copy.value.family ||
-			    value->expires_at != first_copy.value.expires_at ||
-			    key->src_port != first_copy.key.src_port ||
-			    memcmp(key->src_addr,
-				   first_copy.key.src_addr,
-				   sizeof(key->src_addr)) != 0 ||
-			    memcmp(value->destination,
-				   first_copy.value.destination,
-				   sizeof(value->destination)) != 0) {
-				continue;
-			}
-
-			sessions[collected] = first_copy;
-			collected += 1;
-		}
-
-		if (collected == capacity) {
-			cursor->token =
-				((uint64_t)(idx) << 32) | (uint64_t)slot;
-			return collected;
-		}
-
-		layer_idx = idx + 1;
-		slot = 0;
-	}
-
-	cursor->token = L3S_CURSOR_DONE;
-	return collected;
 }

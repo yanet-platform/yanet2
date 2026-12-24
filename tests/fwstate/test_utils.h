@@ -17,8 +17,6 @@
 #include <unistd.h>
 
 #include "common/hugepages.h"
-#include "common/memory.h"
-#include "common/memory_block.h"
 
 /**
  * @brief Check if colors should be enabled based on TTY detection
@@ -172,24 +170,6 @@ force_colors(int enable) {
 	}
 }
 
-static inline void *
-allocate_locked_memory(size_t size) {
-	void *storage =
-		mmap(NULL,
-		     size,
-		     PROT_READ | PROT_WRITE,
-		     MAP_PRIVATE | MAP_ANON,
-		     -1,
-		     0);
-
-	if (storage == MAP_FAILED) {
-		perror("Failed to mmap hugepages storage");
-		return NULL;
-	}
-
-	return storage;
-}
-
 static inline void
 free_arena(void *ptr, size_t size) {
 	if (ptr) {
@@ -241,49 +221,6 @@ allocate_hugepages_memory(size_t size) {
 	}
 	close(mem_fd);
 	return storage;
-}
-
-static inline struct memory_context *
-init_context_from_arena(void *arena, size_t arena_size, const char *name) {
-	struct memory_context *ctx = (struct memory_context *)arena;
-	memset(ctx, 0, sizeof(struct memory_context));
-
-	struct block_allocator *ba = (struct block_allocator *)(ctx + 1);
-	memset(ba, 0, sizeof(struct block_allocator));
-	block_allocator_init(ba);
-
-	void *arena_data = (uint8_t *)(ba + 1);
-	block_allocator_put_arena(
-		ba,
-		arena_data,
-		arena_size - sizeof(struct memory_context) -
-			sizeof(struct block_allocator)
-	);
-	memory_context_init(ctx, name, ba);
-	return ctx;
-}
-
-static inline void
-verify_memory_leaks(const struct memory_context *ctx, const char *test_name) {
-	if (ctx->balloc_count != ctx->bfree_count) {
-		fprintf(stderr,
-			"[%s] Memory leak detected by count: allocs=%zu, "
-			"frees=%zu\n",
-			test_name,
-			ctx->balloc_count,
-			ctx->bfree_count);
-		assert(false);
-	}
-
-	if (ctx->balloc_size != ctx->bfree_size) {
-		fprintf(stderr,
-			"[%s] Memory leak detected by size: allocated=%zu, "
-			"freed=%zu\n",
-			test_name,
-			ctx->balloc_size,
-			ctx->bfree_size);
-		assert(false);
-	}
 }
 
 static inline double

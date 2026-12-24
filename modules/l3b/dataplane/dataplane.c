@@ -357,26 +357,33 @@ l3b_virtual_service_commit_ectx(
 
 // Services borrow a fixed session table. Pin its layer once per active
 // service, even when several services share the same table.
-static fwmap_t *
-l3b_session_layer(struct cp_object *object) {
+static int
+l3b_service_commit(struct dp_config *dp, struct cp_object *object) {
 	struct l3b_virtual_service_object *service = container_of(
 		object, struct l3b_virtual_service_object, cp_object
 	);
 	struct l3b_session_table_object *sessions =
 		ADDR_OF(&service->virtual_service.session_table);
-	return sessions == NULL ? NULL : ADDR_OF(&sessions->table.head);
-}
-
-static int
-l3b_service_commit(struct dp_config *dp, struct cp_object *object) {
-	fwmap_t *layer = l3b_session_layer(object);
-	return layer == NULL ? -EINVAL : fwmap_acquire_view(dp, layer);
+	fwmap_t *layer =
+		sessions == NULL ? NULL : ADDR_OF(&sessions->table.head);
+	if (layer == NULL || layer->next != NULL) {
+		return -EINVAL;
+	}
+	int32_t rc = fwmap_acquire_view(dp, layer);
+	if (rc == 0) {
+		service->virtual_service.abs_session_layer = layer;
+	}
+	return rc;
 }
 
 static void
 l3b_service_release(struct dp_config *dp, struct cp_object *object) {
 	(void)dp;
-	fwmap_release_view(l3b_session_layer(object));
+	struct l3b_virtual_service_object *service = container_of(
+		object, struct l3b_virtual_service_object, cp_object
+	);
+	fwmap_release_view(service->virtual_service.abs_session_layer);
+	service->virtual_service.abs_session_layer = NULL;
 }
 
 struct object *

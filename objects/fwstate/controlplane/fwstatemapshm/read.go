@@ -167,7 +167,7 @@ func (m *Map) read(
 	if layer == nil {
 		return nil, 0, false, fmt.Errorf("%w: map %q has no layer %d", ErrInvalidMap, m.name, layerIndex)
 	}
-	if count == 0 {
+	if count == 0 || position < 0 {
 		return nil, position, false, nil
 	}
 	count = min(count, MaxCursorBatch)
@@ -177,7 +177,8 @@ func (m *Map) read(
 		return nil, position, false, err
 	}
 	var entries []CursorEntry
-	limit := int64(atomic.LoadUint32(&layer.KeyCursor))
+	// A worker can briefly reserve a slot past the end before rolling back.
+	limit := int64(min(atomic.LoadUint32(&layer.KeyCursor), layer.IndexSize))
 	switch {
 	case limit == 0:
 	case backward:
@@ -193,7 +194,7 @@ func (m *Map) read(
 	if backward {
 		return entries, position, position > -1, nil
 	}
-	return entries, position, position < int64(atomic.LoadUint32(&layer.KeyCursor)), nil
+	return entries, position, position < int64(min(atomic.LoadUint32(&layer.KeyCursor), layer.IndexSize)), nil
 }
 
 // appendEntry appends the state at a slot, unless the slot is past the

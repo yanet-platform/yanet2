@@ -9,7 +9,6 @@ import (
 
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
-	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
@@ -77,15 +76,12 @@ func (m *Views) Release(head *layout.Fwmap) {
 	}
 }
 
-// mapStore leaves unlisted whole-record blocks in the original mapping.
+// mapStore checks the byte length before opening the array.
 func mapStore(instance *zone.Instance, store *layout.ShmVmapDesc, count uint32, width uint16) (*sdk.MappedVSlice[byte], error) {
 	if width == 0 || store.Extents.IsNil() || store.ElemLen != uint64(count)*uint64(width) {
 		return nil, ErrInvalidConfig
 	}
-	if store.Back.IsNil() {
-		return &sdk.MappedVSlice[byte]{}, nil
-	}
-	return sdk.MapVSlice(instance, (*shm.VSlice[byte])(unsafe.Pointer(store)))
+	return sdk.MapVSlice(instance, byteSlice(store))
 }
 
 // Key returns the key at an index, or nil past the layer's capacity.
@@ -93,7 +89,7 @@ func (m *View) Key(idx uint32) unsafe.Pointer {
 	if idx >= m.layer.IndexSize {
 		return nil
 	}
-	return address(m.keys, &m.layer.KeyStore, m.layer.KeySize, idx)
+	return unsafe.Pointer(&m.keys[uintptr(idx)*uintptr(m.layer.KeySize)])
 }
 
 // Value returns the value at an index, or nil past the layer's capacity.
@@ -101,16 +97,5 @@ func (m *View) Value(idx uint32) unsafe.Pointer {
 	if idx >= m.layer.IndexSize {
 		return nil
 	}
-	return address(m.values, &m.layer.ValueStore, m.layer.ValueSize, idx)
-}
-
-// address uses a flat byte offset except on stores without a mapping.
-func address(view []byte, store *layout.ShmVmapDesc, width uint16, idx uint32) unsafe.Pointer {
-	if view != nil {
-		return unsafe.Pointer(&view[uintptr(idx)*uintptr(width)])
-	}
-	first := store.Extents.Get()
-	perBlock := first.Bytes / uint32(width)
-	blocks := unsafe.Slice(first, first.ExtentCount)
-	return unsafe.Add(unsafe.Pointer(blocks[idx/perBlock].Block.Get()), uintptr(idx%perBlock)*uintptr(width))
+	return unsafe.Pointer(&m.values[uintptr(idx)*uintptr(m.layer.ValueSize)])
 }

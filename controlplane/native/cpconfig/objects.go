@@ -237,26 +237,36 @@ func UpdateObjects(instance *zone.Instance, objects []*layout.CpObject, options 
 	return publish(instance, options, objectUpdate(objects))
 }
 
-type objectRefresh struct {
-	Object *layout.CpObject
-	Stage  func()
-	Finish func(bool)
-}
-
-// RefreshObject prepares a change to an object already visible to workers.
+// RefreshObject rebuilds the workers' contexts for the published object.
+// It refuses to refresh a deleted or replaced object. A nil stage requests
+// only a generation barrier.
 //
-// Under the configuration lock, stage exposes the candidate to context
-// preparation only. Finish removes it and makes it visible to workers on
-// success. An unused object skips staging unless a caller requested a
-// generation check.
-func RefreshObject(instance *zone.Instance, object *layout.CpObject, stage func(), finish func(bool), options ...UpdateOption) error {
-	if object == nil || stage == nil || finish == nil {
-		return fmt.Errorf("incomplete object refresh")
+// Under the configuration lock, stage exposes a candidate to dataplane
+// preparation. Its callback removes the candidate and activates it only
+// after every worker switched successfully.
+func RefreshObject(instance *zone.Instance, object *layout.CpObject, stage func() func(bool), options ...UpdateOption) error {
+	if object == nil {
+		return fmt.Errorf("missing object: %w", ErrInvalidInput)
 	}
 	update := objectUpdate([]*layout.CpObject{object})
-	update.Refresh = &objectRefresh{Object: object, Stage: stage, Finish: finish}
+	update.Check = func(old *layout.CpConfigGen) error {
+		return checkCurrentObject(old, shm.String(object.Type[:]), shm.String(object.Name[:]), object)
+	}
 	update.Put = func(*build) error { return nil }
+	update.Stage = stage
 	return publish(instance, options, update)
+}
+
+// checkCurrentObject checks the registry under the configuration lock.
+func checkCurrentObject(gen *layout.CpConfigGen, objectType, name string, expected *layout.CpObject) error {
+	current := registry.LookupObject(&gen.ObjectRegistry, objectType, name)
+	if current == nil {
+		return fmt.Errorf("object %s:%s: %w", objectType, name, ErrNotFound)
+	}
+	if expected != nil && current != expected {
+		return fmt.Errorf("object %s:%s: %w", objectType, name, ErrObjectReplaced)
+	}
+	return nil
 }
 
 func objectUpdate(objects []*layout.CpObject) change {
@@ -382,12 +392,8 @@ func deleteObjects(instance *zone.Instance, objectType string, names []string, e
 	return publish(instance, options, change{
 		Check: func(old *layout.CpConfigGen) error {
 			for _, name := range names {
-				current := registry.LookupObject(&old.ObjectRegistry, objectType, name)
-				if current == nil {
-					return fmt.Errorf("object %s:%s: %w", objectType, name, ErrNotFound)
-				}
-				if expected != nil && current != expected {
-					return fmt.Errorf("object %s:%s: %w", objectType, name, ErrObjectReplaced)
+				if err := checkCurrentObject(old, objectType, name, expected); err != nil {
+					return err
 				}
 			}
 			if module, name := linkingModule(old, objectType, deleted); module != nil {

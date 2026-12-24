@@ -13,22 +13,19 @@
 #include <rte_mbuf.h>
 #include <rte_udp.h>
 
-#include "common/memory.h"
+#include "fwmap_fixture.h"
 #include "lib/dataplane/packet/packet.h"
 #include "lib/fwstate/lookup.h"
 #include "lib/fwstate/types.h"
 #include "lib/statemap/fwtable.h"
 #include "lib/utils/packet.h"
-#include "test_utils.h"
+#include <assert.h>
 
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#define ARENA_SIZE_MB 16
-#define ARENA_SIZE (1 << 20) * ARENA_SIZE_MB
 
 #define TEST_SRC_PORT 12345
 #define TEST_DST_PORT 80
@@ -38,7 +35,7 @@ static uint64_t now_time = 1000000;
 
 // Builds eth + IPv4 + UDP, then parses the frame so the packet metadata
 // matches what the dataplane hands to the state check.
-static int
+static int32_t
 build_udp_packet(struct packet *pkt) {
 	const uint16_t transport_offset =
 		sizeof(struct rte_ether_hdr) + sizeof(struct rte_ipv4_hdr);
@@ -91,29 +88,25 @@ build_state_key(struct rte_ipv4_hdr *ip4, struct fw4_state_key *key) {
 
 int
 main(void) {
-	void *arena =
-		mmap(NULL,
-		     ARENA_SIZE,
-		     PROT_READ | PROT_WRITE,
-		     MAP_PRIVATE | MAP_ANONYMOUS,
-		     -1,
-		     0);
-	assert(arena != MAP_FAILED);
-
-	struct memory_context *ctx =
-		init_context_from_arena(arena, ARENA_SIZE, "check_state_frag");
-
-	fwmap_config_t config = {
-		.key_size = sizeof(struct fw4_state_key),
-		.value_size = sizeof(struct fw_state_value),
-		.hash_seed = 0xdeadbeef,
-		.worker_count = 1,
-		.index_size = 128,
-		.extra_bucket_count = 16,
-	};
-
-	fwtable_t table = {0};
-	assert(fwtable_insert_layer_cp(&table, &config, ctx) == 0);
+	enum { map_slots = 128, map_extra = 16 };
+	struct {
+		fwmap_bucket_t
+			buckets[map_slots / FWMAP_BUCKET_ENTRIES + map_extra];
+		struct fw4_state_key keys[map_slots];
+		struct fw_state_value values[map_slots];
+	} arrays = {0};
+	union fwmap_test_header header = {0};
+	header.layer = fwmap_test_defaults;
+	header.layer.index_size = map_slots;
+	header.layer.extra_size = map_extra;
+	header.layer.key_size = sizeof(arrays.keys[0]);
+	header.layer.value_size = sizeof(arrays.values[0]);
+	fwmap_test_bind(
+		&header.layer, arrays.buckets, arrays.keys, arrays.values
+	);
+	fwmap_t *layers[] = {&header.layer, NULL};
+	uint64_t generation = 0;
+	fwtable_view_t table = {.layers = layers, .generation = &generation};
 
 	struct packet pkt;
 	assert(build_udp_packet(&pkt) == 0);
@@ -149,15 +142,6 @@ main(void) {
 	       "a tagged packet miss must not require a sync");
 
 	free_packet(&pkt);
-
-	fwmap_t *layer = ADDR_OF(&table.head);
-	while (layer != NULL) {
-		fwmap_t *next = (fwmap_t *)ADDR_OF(&layer->next);
-		fwmap_free(layer, ctx);
-		layer = next;
-	}
-	memory_context_fini(ctx);
-	munmap(arena, ARENA_SIZE);
 
 	printf("check_state_fragment: PASSED\n");
 	return 0;

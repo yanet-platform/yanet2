@@ -15,6 +15,7 @@ import (
 
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/statemap"
@@ -94,9 +95,9 @@ func zeroed(address unsafe.Pointer, size uintptr) bool {
 	return true
 }
 
-// Test_NewLayer_BuildsCGeometry verifies the rounded capacities of a layer
+// Test_NewLayer_RoundsCapacities verifies the rounded capacities of a layer
 // and that all slots and worker counters start empty.
-func Test_NewLayer_BuildsCGeometry(t *testing.T) {
+func Test_NewLayer_RoundsCapacities(t *testing.T) {
 	type geometry struct {
 		Index, Mask, Extra uint32
 	}
@@ -146,6 +147,7 @@ func Test_NewLayer_BuildsCGeometry(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			memory := newLayerMemory(t, tc.arena)
 
+			tc.config.PageSize = 4096
 			layer, err := statemap.NewLayer(&memory.Context, tc.config)
 
 			require.NoError(t, err)
@@ -288,7 +290,9 @@ func Test_NewLayer_FailsEachAllocation(t *testing.T) {
 		memory := newLayerMemory(t, 8*datasize.MB)
 		free := shmalloc.FreeSize(&memory.Allocator)
 
-		_, err := statemap.NewLayer(&memory.Context, fw4Config(1<<30, 0, 1))
+		config := fw4Config(1<<30, 0, 1)
+		config.PageSize = 4096
+		_, err := statemap.NewLayer(&memory.Context, config)
 
 		require.ErrorIs(t, err, shmalloc.ErrNoMemory)
 		require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator))
@@ -314,7 +318,7 @@ func Test_NewLayer_KeepsGivenSeed(t *testing.T) {
 // and prints the seeds of.
 const seedsEnv = "STATEMAP_TEST_SEEDS"
 
-// lcgFirstSeed is the first seed fwmap_rand_lcg draws in a fresh process.
+// lcgFirstSeed is the first deterministic seed in a fresh process.
 const lcgFirstSeed = "1103527590"
 
 // Test_NewLayer_DrawsSecureSeeds verifies that layers a fresh process
@@ -334,7 +338,7 @@ func Test_NewLayer_DrawsSecureSeeds(t *testing.T) {
 
 // Test_NewLayer_SeedsFromLCGFromStateOne verifies that successive layers
 // a fresh process builds with the deterministic random function take the
-// sequence that starts from state one, as the dataplane library's does.
+// sequence that starts from state one.
 func Test_NewLayer_SeedsFromLCGFromStateOne(t *testing.T) {
 	if count := os.Getenv(seedsEnv); count != "" {
 		printSeeds(t, count, layout.FwmapRandLcg)
@@ -343,7 +347,7 @@ func Test_NewLayer_SeedsFromLCGFromStateOne(t *testing.T) {
 
 	seeds := freshSeeds(t, "Test_NewLayer_SeedsFromLCGFromStateOne", 3)
 
-	// The LCG of fwmap_rand_lcg: state = state * 1103515245 + 12345.
+	// The deterministic sequence starts with state = state * 1103515245 + 12345.
 	require.Equal(t, []string{lcgFirstSeed, "2524885223", "662824084"}, seeds)
 }
 
@@ -395,31 +399,18 @@ func Test_NewLayer_UsesWholePages(t *testing.T) {
 	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator))
 }
 
-// Test_Views_UnmappedLayers verifies that layers on a backing page
-// larger than the allocator supports can still address every record.
-func Test_Views_UnmappedLayers(t *testing.T) {
+// Test_NewLayer_RefusesUnmappableStore verifies that a store too large for
+// a single allocation needs a backing page size that supports remapping.
+func Test_NewLayer_RefusesUnmappableStore(t *testing.T) {
+	memory := newLayerMemory(t, 96*datasize.MB)
+	free := shmalloc.FreeSize(&memory.Allocator)
 	for _, page := range []uint64{0, 1 << 30} {
-		memory := newLayerMemory(t, 192*datasize.MB)
 		config := statemap.Config{PageSize: page, KeySize: 40, ValueSize: 1, HashSeed: 7, WorkerCount: 1, IndexSize: 1 << 21}
 		layer, err := statemap.NewLayer(&memory.Context, config)
-		require.NoError(t, err)
-		var views statemap.Views
-		view, err := views.Open(nil, layer)
-		require.NoError(t, err)
-		const boundary = uint32(shmalloc.MaxSize / 40)
-		for _, idx := range []uint32{0, boundary - 1, boundary, layer.IndexSize - 1} {
-			*(*uint32)(view.Key(idx)) = idx + 1
-			*(*byte)(view.Value(idx)) = byte(idx + 1)
-		}
-		for _, idx := range []uint32{0, boundary - 1, boundary, layer.IndexSize - 1} {
-			require.Equal(t, idx+1, *(*uint32)(view.Key(idx)))
-			require.Equal(t, byte(idx+1), *(*byte)(view.Value(idx)))
-		}
-		require.Nil(t, view.Key(layer.IndexSize))
-		require.Nil(t, view.Value(layer.IndexSize))
-		views.Release(layer)
-		statemap.FreeLayer(&memory.Context, layer)
+		require.ErrorIs(t, err, sdk.ErrInvalidArgument)
+		require.Nil(t, layer)
 		require.Zero(t, memory.used())
+		require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator))
 	}
 }
 
@@ -437,6 +428,8 @@ func Test_Views_LayerLifetime(t *testing.T) {
 	again, err := views.Open(nil, layer)
 	require.NoError(t, err)
 	require.Same(t, first, again)
+	require.Nil(t, first.Key(layer.IndexSize))
+	require.Nil(t, first.Value(layer.IndexSize))
 	views.Release(layer)
 
 	reopened, err := views.Open(nil, layer)

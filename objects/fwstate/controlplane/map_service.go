@@ -203,7 +203,9 @@ func NewFWStateMapService(
 		maps:    map[string]*FWStateMap{},
 		log:     opts.Log,
 	}
-	m.barrier = m.publishGeneration
+	m.barrier = func(fwMap *fwstatemapshm.Map) error {
+		return cpconfig.RefreshObject(m.agent.Instance, fwMap.Object(), nil, m.options...)
+	}
 
 	if opts.Metrics != nil {
 		m.metrics = opts.Metrics(m.mapRetention)
@@ -692,11 +694,10 @@ func (m *FWStateMapService) readEntries(
 // a generation and waiting for every worker to advance proves those
 // inserts finished, so the unlink decision sees final deadlines.
 //
-// UnlinkStaleLayers then atomically moves stale layers from the active
-// chain to the fwtable's stale chain so new walks skip them, but a
-// worker already mid-chain-walk can still be reading a just-unlinked
-// layer. A second barrier proves no in-flight walk can touch the
-// unlinked memory; only then does FreeStaleLayers release it.
+// UnlinkStaleLayers moves expired tails out of the chain used to prepare
+// the next context. The current workers still hold the old arrays. The
+// second barrier retires those arrays before FreeStaleLayers releases the
+// storage they pointed to.
 //
 // If either barrier fails the parked layers stay allocated and are
 // freed by a later round after a successful barrier — a rare leak,

@@ -461,14 +461,14 @@ acl_module_commit_ectx(
 	// the config declared no link for the family, in which case
 	// CHECK_STATE finds no state and no sync record is written for that
 	// family.
-	struct cp_object *fw4object = NULL;
-	struct cp_object *fw6object = NULL;
+	struct object_ectx *fw4object = NULL;
+	struct object_ectx *fw6object = NULL;
 	if (acl_config->v4_object_link_idx != ACL_OBJECT_LINK_NONE) {
 		struct module_object_link_ectx *link = object_link_get_address(
 			module_ectx, acl_config->v4_object_link_idx
 		);
 		if (link != NULL) {
-			fw4object = link->abs_object_ectx->abs_cp_object;
+			fw4object = link->abs_object_ectx;
 		}
 	}
 	if (acl_config->v6_object_link_idx != ACL_OBJECT_LINK_NONE) {
@@ -476,7 +476,7 @@ acl_module_commit_ectx(
 			module_ectx, acl_config->v6_object_link_idx
 		);
 		if (link != NULL) {
-			fw6object = link->abs_object_ectx->abs_cp_object;
+			fw6object = link->abs_object_ectx;
 		}
 	}
 	fwstate_map_v4_object_link(fw4object, worker_idx, &prepared->fw4);

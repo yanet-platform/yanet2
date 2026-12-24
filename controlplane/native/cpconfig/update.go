@@ -61,7 +61,7 @@ var (
 	// ErrObjectLinked marks a delete of an object a module of the
 	// published generation links; C refuses it as busy.
 	ErrObjectLinked = errors.New("linked by a published module")
-	// ErrObjectReplaced marks a conditional delete whose expected object is
+	// ErrObjectReplaced marks a change whose expected object is
 	// no longer the one published under that name.
 	ErrObjectReplaced error = &refusal{"published object was replaced", ErrPrecondition}
 	// ErrInvalidWeight marks a device pipeline or a function chain
@@ -303,8 +303,9 @@ type change struct {
 	// Check, when set, refuses the change against the published
 	// generation before it is copied.
 	Check func(old *layout.CpConfigGen) error
-	// Refresh coordinates a change to an already published object.
-	Refresh *objectRefresh
+	// Stage exposes a candidate to dataplane preparation. Its completion
+	// callback runs under the same lock after installation or rollback.
+	Stage func() func(accepted bool)
 	// Put puts the change into the copy of the published generation.
 	Put func(m *build) error
 	// Cuttable gates the cut on the contexts the published generation
@@ -364,11 +365,6 @@ func publish(instance *zone.Instance, options []UpdateOption, update change) err
 		}
 	}
 
-	if refresh := update.Refresh; refresh != nil && opts.GenerationCheck == nil && refresh.Object.Entity.DpRefcnt == 0 {
-		refresh.Finish(true)
-		releaseOwners(owners)
-		return nil
-	}
 	old := cp.CpConfigGen.Get()
 	if update.Check != nil {
 		if err := update.Check(old); err != nil {
@@ -399,13 +395,15 @@ func publish(instance *zone.Instance, options []UpdateOption, update change) err
 	// C: a displaced owner whose hold was its last reference drains here,
 	// and the sweep after the install reclaims it at once.
 	releaseOwners(owners)
-	if refresh := update.Refresh; refresh != nil {
-		refresh.Stage()
-		err := install(cp, dp, m.gen, old, opts.Deliver)
-		refresh.Finish(err == nil)
-		return err
+	var finish func(bool)
+	if update.Stage != nil {
+		finish = update.Stage()
 	}
-	return install(cp, dp, m.gen, old, opts.Deliver)
+	err := install(cp, dp, m.gen, old, opts.Deliver)
+	if finish != nil {
+		finish(err == nil)
+	}
+	return err
 }
 
 // unpinned runs a cut on the published generation when no reader pins

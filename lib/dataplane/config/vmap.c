@@ -29,12 +29,12 @@ struct dp_vmap_zone {
 };
 
 // Reports whether a byte range lies within the attached storage.
-bool
+static bool
 dp_vmap_in_storage(
 	const struct dp_vmap_zone *zone, const void *addr, size_t len
 ) {
 	uintptr_t start = (uintptr_t)addr;
-	return zone != NULL && start >= zone->storage_base &&
+	return start >= zone->storage_base &&
 	       start - zone->storage_base <= zone->storage_size &&
 	       len <= zone->storage_size - (start - zone->storage_base);
 }
@@ -51,7 +51,7 @@ dp_vmap_attach_storage(
 	    storage_size == 0) {
 		return -EINVAL;
 	}
-	long page_size = file_page_size(storage_fd);
+	int64_t page_size = file_page_size(storage_fd);
 	if (page_size <= 0 || (page_size & (page_size - 1)) != 0) {
 		return -EINVAL;
 	}
@@ -106,7 +106,7 @@ dp_vmap_file_offset(
 // Without attached storage there are no bounds to check an address against,
 // and a single extent is all that can be served. Returns 0, or the negative
 // errno refusing the generation.
-static int
+static int32_t
 dp_vmap_measure_desc(
 	const struct dp_vmap_zone *zone,
 	const struct shm_vmap_desc *desc,
@@ -161,7 +161,7 @@ dp_vmap_measure_desc(
 // A descriptor names the one link that leads to it. A cyclic list reaches
 // some descriptor through a second link, which ends the walk there. Returns
 // 0, or the negative errno refusing the generation.
-static int
+static int32_t
 dp_vmap_measure(
 	const struct dp_vmap_zone *zone,
 	struct shm_vmap_list *list,
@@ -178,7 +178,8 @@ dp_vmap_measure(
 		if (ADDR_OF(&desc->back) != link) {
 			return -EINVAL;
 		}
-		int rc = dp_vmap_measure_desc(zone, desc, reservation_bytes);
+		int32_t rc =
+			dp_vmap_measure_desc(zone, desc, reservation_bytes);
 		if (rc != 0) {
 			return rc;
 		}
@@ -215,7 +216,7 @@ dp_vmap_run(
 // order, from the address the cursor holds, and moves it past them.
 //
 // Returns 0, or the negative errno of the call that failed.
-static int
+static int32_t
 dp_vmap_map_extents(
 	const struct dp_vmap_zone *zone,
 	const struct shm_vmap_extent *extents,
@@ -246,7 +247,7 @@ dp_vmap_map_extents(
 // Reserves the address range of an item's multi-extent descriptors.
 //
 // Returns 0, or the negative errno refusing the generation.
-static int
+static int32_t
 dp_vmap_reserve(
 	const struct dp_vmap_zone *zone,
 	struct dp_vmap_entity **reservation,
@@ -277,7 +278,7 @@ dp_vmap_reserve(
 	return 0;
 }
 
-int
+int32_t
 dp_vmap_mount_list(
 	struct dp_config *dp,
 	struct shm_vmap_list *list,
@@ -288,7 +289,7 @@ dp_vmap_mount_list(
 		return -EINVAL;
 	}
 	size_t bytes = 0;
-	int rc = dp_vmap_measure(zone, list, &bytes);
+	int32_t rc = dp_vmap_measure(zone, list, &bytes);
 	if (rc != 0) {
 		return rc;
 	}

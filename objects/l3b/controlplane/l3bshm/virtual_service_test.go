@@ -25,7 +25,7 @@ import (
 // serviceOwner attaches a native owner to a helper with both L3B object types.
 func serviceOwner(t *testing.T) (*agent.Agent, *nativetest.Dataplane) {
 	t.Helper()
-	dataplane := nativetest.NewDataplane(t, nativetest.Config{Workers: 2, CPMemory: uint64(128 * datasize.MB), Modules: []string{"l3b"}, ObjectTypes: []string{"l3b_session_table", "l3b_virtual_service"}})
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{Workers: 2, CPMemory: uint64(128 * datasize.MB), Modules: []string{"l3b", "blackhole"}, ObjectTypes: []string{"l3b_session_table", "l3b_virtual_service"}})
 	owner, err := agent.Attach(dataplane.Instance(), "l3b", uint64(32*datasize.MB))
 	require.NoError(t, err)
 	return owner, dataplane
@@ -237,6 +237,62 @@ func Test_VirtualService_LayoutRuntimeAndBorrowedTable(t *testing.T) {
 	require.NoError(t, service.Free())
 	require.NoError(t, table.Free())
 	require.Equal(t, before, snapshotOwner(owner))
+}
+
+// Test_VirtualService_SharedSessionLayer verifies that two services
+// share one mapping until the last worker context lets go of it.
+func Test_VirtualService_SharedSessionLayer(t *testing.T) {
+	owner, dp := serviceOwner(t)
+	table, err := l3bshm.NewSessionTable(owner, "shared", 2, 16, 4)
+	require.NoError(t, err)
+	layer := (*layout.L3bSessionTableObject)(unsafe.Pointer(table.Object())).Table.Head.Get()
+	var services []*l3bshm.VirtualService
+	var modules []*layout.CpModule
+	objects := []*layout.CpObject{table.Object()}
+	for _, name := range []string{"first", "second"} {
+		service, err := l3bshm.NewVirtualService(owner, name, completeService(), table)
+		require.NoError(t, err)
+		services = append(services, service)
+		objects = append(objects, service.Object())
+		module, err := cpconfig.NewBlackhole(owner, name)
+		require.NoError(t, err)
+		_, err = cpconfig.LinkObject(module, l3bshm.VirtualServiceObjectType, name)
+		require.NoError(t, err)
+		modules = append(modules, module)
+	}
+	deliver := cpconfig.WithDelivery(dp.Deliver)
+	require.NoError(t, cpconfig.UpdateObjects(owner.Instance, objects, deliver))
+	require.Zero(t, layer.DpRefcnt)
+	require.NoError(t, cpconfig.UpdateModules(owner.Instance, modules, deliver))
+	require.Equal(t, uint64(2), layer.DpRefcnt)
+	first := &(*layout.L3bVirtualServiceObject)(unsafe.Pointer(services[0].Object())).VirtualService
+	second := &(*layout.L3bVirtualServiceObject)(unsafe.Pointer(services[1].Object())).VirtualService
+	addr := first.AbsSessionLayer
+	require.NotZero(t, addr)
+	require.Equal(t, addr, second.AbsSessionLayer)
+	view := layer.KeyStore.AbsView
+	require.NotZero(t, view)
+	require.NoError(t, cpconfig.DeleteModule(owner.Instance, "blackhole", "first", deliver))
+	require.Equal(t, uint64(1), layer.DpRefcnt)
+	require.Zero(t, first.AbsSessionLayer)
+	require.Equal(t, addr, second.AbsSessionLayer)
+	require.Equal(t, view, layer.KeyStore.AbsView)
+	require.NoError(t, cpconfig.DeleteModule(owner.Instance, "blackhole", "second", deliver))
+	require.Zero(t, layer.DpRefcnt)
+	require.Zero(t, second.AbsSessionLayer)
+	require.Zero(t, layer.Buckets.AbsView)
+	require.Zero(t, layer.KeyStore.AbsView)
+	require.Zero(t, layer.ValueStore.AbsView)
+
+	for _, module := range modules {
+		require.NoError(t, cpconfig.FreeBlackhole(module))
+	}
+	require.NoError(t, cpconfig.DeleteObjects(owner.Instance, l3bshm.VirtualServiceObjectType, []string{"first", "second"}, deliver))
+	for _, service := range services {
+		require.NoError(t, service.Free())
+	}
+	require.NoError(t, cpconfig.DeleteObject(owner.Instance, "l3b_session_table", "shared", deliver))
+	require.NoError(t, table.Free())
 }
 
 // Test_VirtualService_FreePinnedGeneration verifies that both objects remain

@@ -8,13 +8,9 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 )
 
-// InsertLayer builds a layer and prepends it to the table as the one
-// workers write to, as fwtable_insert_layer_cp does.
-//
-// The earlier head becomes the first layer behind it; an empty table gets
-// its first layer. The new head is published with a release store, so a
-// worker that loads it sees the layer whole. A failed build leaves the
-// table as it was.
+// InsertLayer prepends a layer before the table is published. A live
+// table needs a new worker context to mount the layer before activation.
+// A failed build leaves the table unchanged.
 func InsertLayer(table *layout.Fwtable, context *layout.MemoryContext, config Config) error {
 	layer, err := NewLayer(context, config)
 	if err != nil {
@@ -25,8 +21,7 @@ func InsertLayer(table *layout.Fwtable, context *layout.MemoryContext, config Co
 	return nil
 }
 
-// FreeStale frees every layer of the table's stale chain and empties it,
-// as fwtable_free_stale does.
+// FreeStale frees every layer of the table's stale chain and empties it.
 //
 // It is safe only once every worker has run a generation published after
 // the layers were unlinked, or when no worker reads the table.
@@ -40,7 +35,7 @@ func FreeStale(table *layout.Fwtable, context *layout.MemoryContext) {
 }
 
 // tailLayer returns the oldest layer behind the head and the layer before
-// it, or nil when the chain has none, as fwtable_tail_layer does.
+// it, or nil when the chain has none.
 func tailLayer(table *layout.Fwtable) (tail, prev *layout.Fwmap) {
 	head := table.Head.Get()
 	if head == nil || head.Next.IsNil() {
@@ -53,8 +48,7 @@ func tailLayer(table *layout.Fwtable) (tail, prev *layout.Fwmap) {
 	return tail, prev
 }
 
-// StaleCount returns how many layers await their release, as
-// fwtable_stale_count does.
+// StaleCount returns how many layers await release.
 func StaleCount(table *layout.Fwtable) uint32 {
 	var count uint32
 	for layer := table.Stale.Get(); layer != nil; layer = layer.Next.Get() {
@@ -64,8 +58,7 @@ func StaleCount(table *layout.Fwtable) uint32 {
 }
 
 // HasReclaimable reports whether a reclamation round would do anything at
-// that time, as fwtable_has_reclaimable does: a layer awaits its release,
-// or the oldest layer behind the head has expired.
+// that time. Either a layer awaits release or the tail has expired.
 func HasReclaimable(table *layout.Fwtable, now uint64) bool {
 	if !table.Stale.IsNil() {
 		return true
@@ -75,10 +68,10 @@ func HasReclaimable(table *layout.Fwtable, now uint64) bool {
 }
 
 // UnlinkStale moves the oldest layer behind the head to the stale chain
-// when it has expired, as fwtable_unlink_stale_cp does.
+// when it has expired.
 //
-// The links a worker walks are cleared and set with release stores; the
-// head is never unlinked. The layer stays allocated until FreeStale.
+// The head stays in place. Existing worker contexts retain the tail
+// in their mounted arrays until the next publication retires them.
 func UnlinkStale(table *layout.Fwtable, now uint64) {
 	tail, prev := tailLayer(table)
 	if tail == nil || MaxDeadline(tail) > now {
@@ -89,8 +82,7 @@ func UnlinkStale(table *layout.Fwtable, now uint64) {
 	table.Stale.Set(tail)
 }
 
-// LayerCount returns how many layers the chain holds from the layer on,
-// as fwmap_layer_count does.
+// LayerCount returns how many layers the chain holds from the layer on.
 func LayerCount(layer *layout.Fwmap) uint32 {
 	var count uint32
 	for ; layer != nil; layer = layer.Next.Get() {
@@ -122,7 +114,7 @@ type Stats struct {
 }
 
 // LayerStats reports a layer's sizes, what its workers counted in it, the
-// layers from it on and the memory it holds, as fwmap_get_stats does.
+// layers from it on and the memory it holds, including backing extents.
 //
 // The worker counters are read as the workers left them, without
 // synchronisation.
@@ -142,10 +134,9 @@ func LayerStats(layer *layout.Fwmap) Stats {
 
 	stats.MemoryUsed = uint64(headerSize + counterSize*uintptr(layer.WorkerCount))
 	for _, store := range []*layout.ShmVmapDesc{&layer.Buckets, &layer.KeyStore, &layer.ValueStore} {
-		first := store.Extents.Get()
-		extents := unsafe.Slice(first, first.ExtentCount)
+		extents := byteSlice(store).ExtentTable()
 		for idx := range extents {
-			stats.MemoryUsed += uint64(unsafe.Sizeof(*first)) + uint64(extents[idx].Bytes)
+			stats.MemoryUsed += uint64(unsafe.Sizeof(extents[idx])) + uint64(extents[idx].Bytes)
 		}
 	}
 	return stats

@@ -6,81 +6,70 @@
  * conditions.
  */
 
-#include "common/memory.h"
-#include "lib/statemap/fwmap.h"
+#include "fwmap_fixture.h"
 #include "test_utils.h"
 
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
-#include <sys/time.h>
-#include <unistd.h>
 
-#define ARENA_SIZE_MB 1024
-#define ARENA_SIZE ((1 << 20) * ARENA_SIZE_MB)
 #define DEFAULT_TTL 50000
 #define WORKER_ID 0
 
 /* Global time counter for TTL expiration testing */
 volatile uint64_t now = 0;
 
-/*
- * Initialize a standard configuration for testing.
- * Uses integer keys/values with default hash and comparison functions.
- */
-static void
-setup_test_config(
-	fwmap_config_t *cfg, uint32_t idx_size, uint32_t extra_buckets
-) {
-	memset(cfg, 0, sizeof(*cfg));
-	cfg->key_size = sizeof(int);
-	cfg->value_size = sizeof(int);
-	cfg->hash_seed = 0;
-	cfg->worker_count = 1;
-	cfg->hash_fn_id = FWMAP_HASH_FNV1A;
-	cfg->key_equal_fn_id = FWMAP_KEY_EQUAL_DEFAULT;
-	cfg->rand_fn_id = FWMAP_RAND_LCG;
-	cfg->index_size = idx_size;
-	cfg->extra_bucket_count = extra_buckets;
+// The largest collision scenario uses 1024 slots and 1024 overflow buckets.
+static union fwmap_test_header header;
+static fwmap_bucket_t buckets[1024 / FWMAP_BUCKET_ENTRIES + 1024];
+static int32_t keys[1024], values[1024];
+
+static fwmap_t *
+reset_int_map(uint32_t slots, uint32_t overflow) {
+	assert(slots <= sizeof(keys) / sizeof(keys[0]));
+	assert(overflow <= 1024);
+	memset(&header, 0, sizeof(header));
+	memset(buckets, 0, sizeof(buckets));
+	memset(keys, 0, sizeof(keys));
+	memset(values, 0, sizeof(values));
+	fwmap_t *map = &header.layer;
+	*map = fwmap_test_defaults;
+	map->index_size = slots;
+	map->extra_size = overflow;
+	map->key_size = sizeof(keys[0]);
+	map->value_size = sizeof(values[0]);
+	fwmap_test_bind(map, buckets, keys, values);
+	return map;
 }
 
 /*
- * Test basic map lifecycle: creation, insertion, retrieval, update, and
- * cleanup.
+ * An update replaces a value without growing the map.
  */
 static void
-test_lifecycle(void *arena) {
+test_lifecycle(void) {
 	printf("\n--- Lifecycle Test ---\n");
-	struct memory_context *ctx =
-		init_context_from_arena(arena, ARENA_SIZE, "lifecycle");
-
-	fwmap_config_t cfg;
-	setup_test_config(&cfg, 128, 8);
-	cfg.hash_seed = 0x12345678;
-
-	/* Create map */
-	fwmap_t *map = fwmap_new(&cfg, ctx);
-	assert(map != NULL);
+	fwmap_t *map = reset_int_map(128, 8);
+	map->hash_seed = 0x12345678;
 	assert(fwmap_empty(map));
 	assert(fwmap_size(map) == 0);
 
 	/* Insert first entry */
-	int k1 = 777, v1 = 100;
-	int ret = fwmap_put(map, WORKER_ID, now, DEFAULT_TTL, &k1, &v1, NULL);
+	int32_t k1 = 777, v1 = 100;
+	int64_t ret =
+		fwmap_put(map, WORKER_ID, now, DEFAULT_TTL, &k1, &v1, NULL);
 	assert(ret >= 0);
 	assert(fwmap_size(map) == 1);
 	assert(!fwmap_empty(map));
 
 	/* Retrieve and verify */
-	int *retrieved = NULL;
+	int32_t *retrieved = NULL;
 	ret = fwmap_get(map, now, &k1, (void **)&retrieved, NULL);
 	assert(ret >= 0);
 	assert(*retrieved == 100);
 
 	/* Update existing entry */
-	int v2 = 200;
+	int32_t v2 = 200;
 	ret = fwmap_put(map, WORKER_ID, now, DEFAULT_TTL, &k1, &v2, NULL);
 	assert(ret >= 0);
 	assert(fwmap_size(map) == 1); /* Size remains 1 on update */
@@ -89,9 +78,6 @@ test_lifecycle(void *arena) {
 	assert(ret >= 0);
 	assert(*retrieved == 200);
 
-	fwmap_free(map, ctx);
-	verify_memory_leaks(ctx, "lifecycle");
-	memory_context_fini(ctx);
 	printf("  Lifecycle test passed\n");
 }
 
@@ -100,23 +86,16 @@ test_lifecycle(void *arena) {
  * Verifies map can handle moderate load and maintains consistency.
  */
 static void
-test_bulk_operations(void *arena) {
+test_bulk_operations(void) {
 	printf("\n--- Bulk Operations Test ---\n");
-	struct memory_context *ctx =
-		init_context_from_arena(arena, ARENA_SIZE, "bulk_ops");
-
-	fwmap_config_t cfg;
-	setup_test_config(&cfg, 256, 16);
-
-	fwmap_t *map = fwmap_new(&cfg, ctx);
-	assert(map != NULL);
+	fwmap_t *map = reset_int_map(256, 16);
 
 	/* Insert 100 sequential entries */
 	const size_t num_entries = 100;
 	for (size_t i = 0; i < num_entries; i++) {
-		int key = i;
-		int value = i * 10;
-		int ret = fwmap_put(
+		int32_t key = i;
+		int32_t value = i * 10;
+		int64_t ret = fwmap_put(
 			map, WORKER_ID, now, DEFAULT_TTL, &key, &value, NULL
 		);
 		assert(ret >= 0);
@@ -126,18 +105,18 @@ test_bulk_operations(void *arena) {
 
 	/* Verify all entries are retrievable with correct values */
 	for (size_t i = 0; i < num_entries; i++) {
-		int key = i;
-		int *value = NULL;
-		int ret = fwmap_get(map, now, &key, (void **)&value, NULL);
+		int32_t key = i;
+		int32_t *value = NULL;
+		int64_t ret = fwmap_get(map, now, &key, (void **)&value, NULL);
 		assert(ret >= 0);
-		assert(*value == (int)(i * 10));
+		assert(*value == (int32_t)(i * 10));
 	}
 
 	/* Update subset of entries */
 	for (size_t i = 0; i < num_entries; i += 10) {
-		int key = i;
-		int new_value = i * 100;
-		int ret = fwmap_put(
+		int32_t key = i;
+		int32_t new_value = i * 100;
+		int64_t ret = fwmap_put(
 			map, WORKER_ID, now, DEFAULT_TTL, &key, &new_value, NULL
 		);
 		assert(ret >= 0);
@@ -145,18 +124,15 @@ test_bulk_operations(void *arena) {
 
 	/* Verify updates took effect */
 	for (size_t i = 0; i < num_entries; i++) {
-		int key = i;
-		int *value = NULL;
-		int ret = fwmap_get(map, now, &key, (void **)&value, NULL);
+		int32_t key = i;
+		int32_t *value = NULL;
+		int64_t ret = fwmap_get(map, now, &key, (void **)&value, NULL);
 		assert(ret >= 0);
 
-		int expected = (i % 10 == 0) ? i * 100 : i * 10;
+		int32_t expected = (i % 10 == 0) ? i * 100 : i * 10;
 		assert(*value == expected);
 	}
 
-	fwmap_free(map, ctx);
-	verify_memory_leaks(ctx, "bulk_ops");
-	memory_context_fini(ctx);
 	printf("  Bulk operations test passed\n");
 }
 
@@ -173,73 +149,23 @@ collision_hash(const void *key, size_t key_size, uint32_t seed) {
 }
 
 /*
- * Random source that never produces a value, as on a kernel without
- * getrandom.
- */
-static int
-failing_rand(uint64_t *value) {
-	(void)value;
-	errno = ENOSYS;
-	return -1;
-}
-
-/*
- * Verifies that a failed random read fails the layer build with the reader's
- * errno before any memory is taken.
- */
-static void
-test_rand_failure(void *arena) {
-	printf("\n--- Random Failure Test ---\n");
-	struct memory_context *ctx =
-		init_context_from_arena(arena, ARENA_SIZE, "rand_failure");
-
-	fwmap_config_t cfg;
-	setup_test_config(&cfg, 128, 8);
-	cfg.rand_fn_id = FWMAP_RAND_SECURE;
-
-	void *original_rand = fwmap_func_registry[FWMAP_RAND_SECURE];
-	fwmap_func_registry[FWMAP_RAND_SECURE] = (void *)failing_rand;
-
-	errno = 0;
-	fwmap_t *map = fwmap_new(&cfg, ctx);
-	int saved_errno = errno;
-
-	fwmap_func_registry[FWMAP_RAND_SECURE] = original_rand;
-
-	assert(map == NULL);
-	assert(saved_errno == ENOSYS);
-	assert(ctx->balloc_count == 0);
-
-	memory_context_fini(ctx);
-	printf("  Random failure test passed\n");
-}
-
-/*
  * Test collision handling by forcing all entries into same bucket chain.
  * Verifies that chaining works correctly and all entries remain accessible.
  */
 static void
-test_collision_chains(void *arena) {
+test_collision_chains(void) {
 	printf("\n--- Collision Handling Test ---\n");
-	struct memory_context *ctx =
-		init_context_from_arena(arena, ARENA_SIZE, "collisions");
-
-	fwmap_config_t cfg;
-	setup_test_config(&cfg, 1000, 1000);
-
+	fwmap_t *map = reset_int_map(1024, 1024);
 	/* Temporarily replace hash function to force collisions */
 	void *original_hash = fwmap_func_registry[FWMAP_HASH_FNV1A];
 	fwmap_func_registry[FWMAP_HASH_FNV1A] = (void *)collision_hash;
 
-	fwmap_t *map = fwmap_new(&cfg, ctx);
-	assert(map != NULL);
-
 	/* Insert many entries that will all collide */
 	const size_t collision_count = 1000;
 	for (size_t i = 0; i < collision_count; i++) {
-		int key = i;
-		int value = i * 2;
-		int ret = fwmap_put(
+		int32_t key = i;
+		int32_t value = i * 2;
+		int64_t ret = fwmap_put(
 			map, WORKER_ID, now, DEFAULT_TTL, &key, &value, NULL
 		);
 		assert(ret >= 0);
@@ -249,11 +175,11 @@ test_collision_chains(void *arena) {
 
 	/* Verify all colliding entries are still retrievable */
 	for (size_t i = 0; i < collision_count; i++) {
-		int key = i;
-		int *value = NULL;
-		int ret = fwmap_get(map, now, &key, (void **)&value, NULL);
+		int32_t key = i;
+		int32_t *value = NULL;
+		int64_t ret = fwmap_get(map, now, &key, (void **)&value, NULL);
 		assert(ret >= 0);
-		assert(*value == (int)(i * 2));
+		assert(*value == (int32_t)(i * 2));
 	}
 
 	/* Check chain statistics */
@@ -264,13 +190,9 @@ test_collision_chains(void *arena) {
 	fwmap_stats_t stats = fwmap_get_stats(map);
 	printf("    Memory usage: %zu bytes\n", stats.memory_used);
 
-	fwmap_free(map, ctx);
-
 	/* Restore original hash function */
 	fwmap_func_registry[FWMAP_HASH_FNV1A] = original_hash;
 
-	verify_memory_leaks(ctx, "collisions");
-	memory_context_fini(ctx);
 	printf("  Collision handling test passed\n");
 }
 
@@ -279,26 +201,20 @@ test_collision_chains(void *arena) {
  * Verifies that expired entries are not returned by get operations.
  */
 static void
-test_ttl_expiration(void *arena) {
+test_ttl_expiration(void) {
 	printf("\n--- TTL Expiration Test ---\n");
-	struct memory_context *ctx =
-		init_context_from_arena(arena, ARENA_SIZE, "ttl_expiry");
-
-	fwmap_config_t cfg;
-	setup_test_config(&cfg, 128, 8);
-
-	fwmap_t *map = fwmap_new(&cfg, ctx);
-	assert(map != NULL);
+	fwmap_t *map = reset_int_map(128, 8);
 
 	/* Insert entry with short TTL */
-	int key = 42;
-	int value = 999;
+	int32_t key = 42;
+	int32_t value = 999;
 	uint64_t short_ttl = 100;
-	int ret = fwmap_put(map, WORKER_ID, now, short_ttl, &key, &value, NULL);
+	int64_t ret =
+		fwmap_put(map, WORKER_ID, now, short_ttl, &key, &value, NULL);
 	assert(ret >= 0);
 
 	/* Entry should be retrievable before expiration */
-	int *retrieved = NULL;
+	int32_t *retrieved = NULL;
 	ret = fwmap_get(map, now, &key, (void **)&retrieved, NULL);
 	assert(ret >= 0);
 	assert(*retrieved == 999);
@@ -310,9 +226,6 @@ test_ttl_expiration(void *arena) {
 	ret = fwmap_get(map, now, &key, (void **)&retrieved, NULL);
 	assert(ret < 0); /* Must fail to find expired entry */
 
-	fwmap_free(map, ctx);
-	verify_memory_leaks(ctx, "ttl_expiry");
-	memory_context_fini(ctx);
 	printf("  TTL expiration test passed\n");
 }
 
@@ -320,19 +233,12 @@ test_ttl_expiration(void *arena) {
  * Test direct entry access for zero-copy operations.
  */
 static void
-test_entry_access(void *arena) {
+test_entry_access(void) {
 	printf("\n--- Entry Access Test ---\n");
-	struct memory_context *ctx =
-		init_context_from_arena(arena, ARENA_SIZE, "entry_access");
-
-	fwmap_config_t cfg;
-	setup_test_config(&cfg, 128, 8);
-
-	fwmap_t *map = fwmap_new(&cfg, ctx);
-	assert(map != NULL);
+	fwmap_t *map = reset_int_map(128, 8);
 
 	/* Get entry for new key - should allocate slot */
-	int key = 42;
+	int32_t key = 42;
 	fwmap_entry_t entry =
 		fwmap_entry(map, WORKER_ID, now, DEFAULT_TTL, &key, NULL);
 	assert(entry.key != NULL);
@@ -340,58 +246,58 @@ test_entry_access(void *arena) {
 	assert(entry.empty); /* Entry is newly allocated */
 
 	/* Write directly to entry */
-	*(int *)entry.key = key;
-	*(int *)entry.value = 1000;
+	*(int32_t *)entry.key = key;
+	*(int32_t *)entry.value = 1000;
 
 	/* Verify via get */
-	int *retrieved = NULL;
-	int ret = fwmap_get(map, now, &key, (void **)&retrieved, NULL);
+	int32_t *retrieved = NULL;
+	int64_t ret = fwmap_get(map, now, &key, (void **)&retrieved, NULL);
 	assert(ret >= 0);
 	assert(*retrieved == 1000);
 
 	/* Get entry for existing key - should return same slot */
 	entry = fwmap_entry(map, WORKER_ID, now, DEFAULT_TTL, &key, NULL);
 	assert(!entry.empty); /* Entry already exists */
-	assert(*(int *)entry.value == 1000);
+	assert(*(int32_t *)entry.value == 1000);
 
 	/* Update in place */
-	*(int *)entry.value = 2000;
+	*(int32_t *)entry.value = 2000;
 
 	ret = fwmap_get(map, now, &key, (void **)&retrieved, NULL);
 	assert(ret >= 0);
 	assert(*retrieved == 2000);
 
-	fwmap_free(map, ctx);
-	verify_memory_leaks(ctx, "entry_access");
-	memory_context_fini(ctx);
 	printf("  Entry access test passed\n");
 }
 
 // Exercise reads and updates with large key and value arrays.
 static void
-test_capacity_limits(void *arena) {
+test_capacity_limits(void) {
 	printf("\n--- Capacity Limits Test ---\n");
-	struct memory_context *ctx =
-		init_context_from_arena(arena, ARENA_SIZE, "capacity");
-
-	fwmap_config_t cfg;
-	setup_test_config(&cfg, 40000, 4000);
-	cfg.key_size = 2048;
-	cfg.value_size = 4096;
-	cfg.hash_seed = 0x42;
-
-	fwmap_t *map = fwmap_new(&cfg, ctx);
-	assert(map != NULL);
+	enum { slots = 65536, extra = 4096 };
+	static fwmap_bucket_t
+		large_buckets[slots / FWMAP_BUCKET_ENTRIES + extra];
+	typedef uint64_t large_key[256];
+	typedef uint64_t large_value[512];
+	static large_key large_keys[slots];
+	static large_value large_values[slots];
+	union fwmap_test_header large_header = {0};
+	fwmap_t *map = &large_header.layer;
+	*map = fwmap_test_defaults;
+	map->index_size = slots;
+	map->extra_size = extra;
+	map->key_size = sizeof(large_keys[0]);
+	map->value_size = sizeof(large_values[0]);
+	fwmap_test_bind(map, large_buckets, large_keys, large_values);
+	map->hash_seed = 0x42;
 
 	const size_t capacity = map->index_size;
 	printf("    Keys: %zu bytes, values: %zu bytes\n",
 	       capacity * map->key_size,
 	       capacity * map->value_size);
 
-	/* Allocate buffers once */
-	char *key_buf = malloc(cfg.key_size);
-	char *val_buf = malloc(cfg.value_size);
-	assert(key_buf && val_buf);
+	large_key key_buf;
+	large_value val_buf;
 
 	/* Fill to 90% capacity */
 	const size_t target = (capacity * 9 + 9) / 10;
@@ -400,12 +306,12 @@ test_capacity_limits(void *arena) {
 	size_t last_key = 0;
 
 	for (size_t i = 0; i < capacity && inserted < target; i++) {
-		memset(key_buf, 0, cfg.key_size);
-		memset(val_buf, 0, cfg.value_size);
-		*(uint64_t *)key_buf = i;
-		*(uint64_t *)val_buf = i * 7;
+		memset(key_buf, 0, map->key_size);
+		memset(val_buf, 0, map->value_size);
+		key_buf[0] = i;
+		val_buf[0] = i * 7;
 
-		int ret = fwmap_put(
+		int64_t ret = fwmap_put(
 			map, WORKER_ID, now, DEFAULT_TTL, key_buf, val_buf, NULL
 		);
 		if (ret >= 0) {
@@ -427,11 +333,11 @@ test_capacity_limits(void *arena) {
 	/* Verify sample entries across the key range. */
 	size_t verified = 0;
 	for (size_t i = 0; i < inserted; i += 2000) {
-		memset(key_buf, 0, cfg.key_size);
-		*(uint64_t *)key_buf = i;
+		memset(key_buf, 0, map->key_size);
+		key_buf[0] = i;
 
 		void *value = NULL;
-		int ret = fwmap_get(map, now, key_buf, &value, NULL);
+		int64_t ret = fwmap_get(map, now, key_buf, &value, NULL);
 		if (ret >= 0) {
 			assert(*(uint64_t *)value == i * 7);
 			verified++;
@@ -440,12 +346,12 @@ test_capacity_limits(void *arena) {
 	printf("    Verified %zu sample entries\n", verified);
 
 	/* Test update at high capacity */
-	memset(key_buf, 0, cfg.key_size);
-	memset(val_buf, 0, cfg.value_size);
-	*(uint64_t *)key_buf = last_key;
-	*(uint64_t *)val_buf = 999999;
+	memset(key_buf, 0, map->key_size);
+	memset(val_buf, 0, map->value_size);
+	key_buf[0] = last_key;
+	val_buf[0] = 999999;
 
-	int ret = fwmap_put(
+	int64_t ret = fwmap_put(
 		map, WORKER_ID, now, DEFAULT_TTL, key_buf, val_buf, NULL
 	);
 	assert(ret >= 0);
@@ -462,45 +368,30 @@ test_capacity_limits(void *arena) {
 	       stats.max_chain_length,
 	       stats.memory_used);
 
-	free(key_buf);
-	free(val_buf);
-	fwmap_free(map, ctx);
-	verify_memory_leaks(ctx, "capacity");
-	memory_context_fini(ctx);
 	printf("  Capacity limits test passed\n");
 }
 
 static void
-test_overwrite(void *arena) {
+test_overwrite(void) {
 	printf("\n--- Overwrite Test ---\n");
-	struct memory_context *ctx =
-		init_context_from_arena(arena, ARENA_SIZE, "overwrite");
-
-	fwmap_config_t cfg;
-	setup_test_config(&cfg, 32, 2);
-	cfg.hash_seed = 0x12345678;
-
-	/* Create map */
-	fwmap_t *map = fwmap_new(&cfg, ctx);
-	assert(map != NULL);
+	fwmap_t *map = reset_int_map(32, 2);
+	map->hash_seed = 0x12345678;
 	assert(fwmap_empty(map));
 	assert(fwmap_size(map) == 0);
 
-	for (int k = 0; k < 4096; ++k) {
-		int ret = fwmap_put(map, WORKER_ID, k, 3, &k, &k, NULL);
+	for (int32_t k = 0; k < 4096; ++k) {
+		int64_t ret = fwmap_put(map, WORKER_ID, k, 3, &k, &k, NULL);
 		assert(ret >= 0);
 	}
 
-	for (int k = 4094; k < 4096; ++k) {
-		int *retrieved = NULL;
-		int ret = fwmap_get(map, now, &k, (void **)&retrieved, NULL);
+	for (int32_t k = 4094; k < 4096; ++k) {
+		int32_t *retrieved = NULL;
+		int64_t ret =
+			fwmap_get(map, now, &k, (void **)&retrieved, NULL);
 		assert(ret >= 0);
 		assert(*retrieved == k);
 	}
 
-	fwmap_free(map, ctx);
-	verify_memory_leaks(ctx, "rewrite");
-	memory_context_fini(ctx);
 	printf("  Rewrite test passed\n");
 }
 
@@ -508,26 +399,15 @@ int
 main(void) {
 	printf("%s%s=== FWMap Basic Tests ===%s\n\n", C_BOLD, C_WHITE, C_RESET);
 
-	void *arena = allocate_locked_memory(ARENA_SIZE);
-	if (!arena) {
-		fprintf(stderr,
-			"Failed to allocate %dMB test arena\n",
-			ARENA_SIZE_MB);
-		return EXIT_FAILURE;
-	}
-
 	printf("%s%sRunning test suite...%s\n", C_BOLD, C_BLUE, C_RESET);
 
-	test_overwrite(arena);
-	test_lifecycle(arena);
-	test_bulk_operations(arena);
-	test_collision_chains(arena);
-	test_rand_failure(arena);
-	test_ttl_expiration(arena);
-	test_entry_access(arena);
-	test_capacity_limits(arena);
-
-	free_arena(arena, ARENA_SIZE);
+	test_overwrite();
+	test_lifecycle();
+	test_bulk_operations();
+	test_collision_chains();
+	test_ttl_expiration();
+	test_entry_access();
+	test_capacity_limits();
 
 	printf("\n%s%s=== All tests passed ===%s\n", C_BOLD, C_GREEN, C_RESET);
 	return EXIT_SUCCESS;

@@ -15,12 +15,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "common/memory.h"
+#include "fwmap_fixture.h"
 #include "lib/fwstate/types.h"
-#include "lib/statemap/fwmap.h"
-#include "test_utils.h"
-
-#define ARENA_SIZE ((size_t)64 << 20)
 
 enum fwmap_probe_case {
 	FRESH,
@@ -38,7 +34,7 @@ enum fwmap_probe_case {
 
 enum {
 	FWMAP_PROBE_KEYS = 1024,
-	FWMAP_PROBE_ROOTS = 256,
+	FWMAP_PROBE_ROOTS = FWMAP_PROBE_KEYS / FWMAP_BUCKET_ENTRIES,
 	FWMAP_PROBE_EXTRA = 64,
 	FWMAP_PROBE_WORKERS = 2
 };
@@ -68,9 +64,9 @@ struct fwmap_probe_result {
 	int64_t lookup_idx;
 	uint64_t lookup_packets;
 	uint32_t matching_slots;
-	int result_has_key, result_has_value, result_empty;
-	int lock_is_root, lock_before, lock_discovered, lock_committed,
-		lock_released;
+	bool result_has_key, result_has_value, result_empty;
+	bool lock_is_root;
+	int32_t lock_before, lock_discovered, lock_committed, lock_released;
 };
 
 // Capture all mutable map storage, excluding locks.
@@ -112,11 +108,11 @@ fwmap_probe_snapshot(
 }
 
 // Exercise discovery and commit on an otherwise unused real IPv4 map.
-static inline int
+static inline int32_t
 fwmap_probe_entry(
 	void *raw_map,
 	enum fwmap_probe_case scenario,
-	int use_lock,
+	bool use_lock,
 	struct fwmap_probe_result *out
 ) {
 	fwmap_t *map = raw_map;
@@ -147,7 +143,7 @@ fwmap_probe_entry(
 	};
 	uint32_t root_idx = (uint32_t)hash(&key, sizeof(key), map->hash_seed) &
 			    map->index_mask;
-	unsigned count = 0;
+	uint32_t count = 0;
 	if (scenario == MATCH_LIVE || scenario == MATCH_EQUAL_DEADLINE ||
 	    scenario == MATCH_EXPIRED) {
 		count = 1;
@@ -165,7 +161,7 @@ fwmap_probe_entry(
 	uint32_t candidate = 0;
 	struct fw4_state_key first = key;
 	struct fw4_state_key later = key;
-	for (unsigned i = 0; i < count; ++i) {
+	for (uint32_t i = 0; i < count; ++i) {
 		while (((uint32_t)hash(&key, sizeof(key), map->hash_seed) &
 			map->index_mask) != root_idx) {
 			if (++candidate == 0) {
@@ -451,35 +447,33 @@ static const struct fwmap_entry_expected fwmap_entry_cases[] = {
 	 {0}},
 };
 
-// Build the IPv4 state layer every scenario starts from.
-static fwmap_t *
-fwmap_entry_new_map(struct memory_context *ctx) {
-	fwmap_config_t config;
-	memset(&config, 0, sizeof(config));
-	config.key_size = sizeof(struct fw4_state_key);
-	config.value_size = sizeof(struct fw_state_value);
-	config.worker_count = FWMAP_PROBE_WORKERS;
-	config.index_size = FWMAP_PROBE_KEYS;
-	config.extra_bucket_count = FWMAP_PROBE_EXTRA;
-	config.hash_fn_id = FWMAP_HASH_FNV1A;
-	config.key_equal_fn_id = FWMAP_KEY_EQUAL_FW4;
-	config.rand_fn_id = FWMAP_RAND_LCG;
-	config.copy_key_fn_id = FWMAP_COPY_KEY_FW4;
-	config.update_value_fn_id = FWMAP_UPDATE_VALUE_FWSTATE;
-	config.promote_value_fn_id = FWMAP_PROMOTE_VALUE_FWSTATE;
-	return fwmap_new(&config, ctx);
-}
-
 // Run one scenario, with or without the root lock, and check its outcome.
 static void
-run_fwmap_entry_test(
-	void *arena, const struct fwmap_entry_expected *want, bool locked
-) {
+run_fwmap_entry_test(const struct fwmap_entry_expected *want, bool locked) {
 	printf("  %s, locked=%d\n", want->name, locked);
-	struct memory_context *ctx =
-		init_context_from_arena(arena, ARENA_SIZE, "fwmap_entry");
-	fwmap_t *map = fwmap_entry_new_map(ctx);
-	assert(map != NULL);
+	struct {
+		fwmap_bucket_t buckets[FWMAP_PROBE_ROOTS + FWMAP_PROBE_EXTRA];
+		struct fw4_state_key keys[FWMAP_PROBE_KEYS];
+		struct fw_state_value values[FWMAP_PROBE_KEYS];
+	} arrays = {0};
+	union {
+		uint8_t
+			storage[sizeof(fwmap_t) +
+				FWMAP_PROBE_WORKERS * sizeof(fwmap_counter_t)];
+		fwmap_t layer;
+	} header = {0};
+	fwmap_t *map = &header.layer;
+	*map = fwmap_test_defaults;
+	map->worker_count = FWMAP_PROBE_WORKERS;
+	map->index_size = FWMAP_PROBE_KEYS;
+	map->extra_size = FWMAP_PROBE_EXTRA;
+	map->key_size = sizeof(arrays.keys[0]);
+	map->value_size = sizeof(arrays.values[0]);
+	fwmap_test_bind(map, arrays.buckets, arrays.keys, arrays.values);
+	map->key_equal_fn_id = FWMAP_KEY_EQUAL_FW4;
+	map->copy_key_fn_id = FWMAP_COPY_KEY_FW4;
+	map->update_value_fn_id = FWMAP_UPDATE_VALUE_FWSTATE;
+	map->promote_value_fn_id = FWMAP_PROMOTE_VALUE_FWSTATE;
 	struct fwmap_probe_result *result = malloc(sizeof(*result));
 	assert(result != NULL);
 
@@ -530,7 +524,7 @@ run_fwmap_entry_test(
 	} else {
 		assert(result->lookup_idx == -1);
 	}
-	int lock_value = locked ? 2 : 0;
+	int32_t lock_value = locked ? YANET_RWLOCK_WRITE : 0;
 	assert(result->lock_is_root == locked);
 	assert(result->lock_before == 0);
 	assert(result->lock_discovered == lock_value);
@@ -538,23 +532,16 @@ run_fwmap_entry_test(
 	assert(result->lock_released == 0);
 
 	free(result);
-	fwmap_free(map, ctx);
-	verify_memory_leaks(ctx, want->name);
 }
 
 int
 main(void) {
-	void *arena = allocate_locked_memory(ARENA_SIZE);
-	if (arena == NULL) {
-		return EXIT_FAILURE;
-	}
 	printf("FWMap entry discovery and commit tests\n");
 	size_t count = sizeof(fwmap_entry_cases) / sizeof(fwmap_entry_cases[0]);
 	for (size_t idx = 0; idx < count; ++idx) {
-		run_fwmap_entry_test(arena, &fwmap_entry_cases[idx], false);
-		run_fwmap_entry_test(arena, &fwmap_entry_cases[idx], true);
+		run_fwmap_entry_test(&fwmap_entry_cases[idx], false);
+		run_fwmap_entry_test(&fwmap_entry_cases[idx], true);
 	}
-	free_arena(arena, ARENA_SIZE);
 	printf("All fwmap entry tests passed\n");
 	return EXIT_SUCCESS;
 }

@@ -17,7 +17,7 @@ import (
 
 const objectType = "l3b_session_table"
 
-// SessionTable owns its legacy table allocation through publication.
+// SessionTable owns its layer and the mappings borrowed by session readers.
 //
 // The caller keeps its owner and backing alive, does not copy the handle, and
 // serializes use, publication and destruction. Readers stop before teardown.
@@ -26,7 +26,7 @@ type SessionTable struct {
 	views  statemap.Views
 }
 
-// NewSessionTable builds a table whose zero sizes select the C defaults.
+// NewSessionTable builds a table whose zero sizes select the L3B defaults.
 //
 // Names and geometry are checked before allocation. A failed build releases
 // every allocation without acquiring or releasing a destruction hold.

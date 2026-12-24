@@ -1,15 +1,9 @@
-#include "common/memory.h"
-#include "lib/statemap/fwmap.h"
+#include "fwmap_fixture.h"
 #include "test_utils.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
-#include <sys/time.h>
-#include <unistd.h>
-
-#define ARENA_SIZE (1 << 20) * 1024 // MB arena
 
 #define NUM_REPETITIONS 10
 #define L3_CACHE_SIZE (32ULL * 1024 * 1024) // 32MB typical L3 cache
@@ -18,42 +12,36 @@ volatile uint64_t now = 0; // For testing purposes it's fine.
 const uint64_t ttl = 50000;
 
 void
-benchmark_performance(void *arena) {
+benchmark_performance(void) {
 	printf("\nPerformance benchmark:\n");
-	size_t worker_idx = 0;
+	const uint16_t worker_idx = 0;
 
-	// Create fresh memory context from common arena.
-	struct memory_context *ctx =
-		init_context_from_arena(arena, ARENA_SIZE, "benchmark");
-
-	const int index_size = L3_CACHE_SIZE / sizeof(int) / 2;
-	fwmap_config_t config = {
-		.key_size = sizeof(int),
-		.value_size = sizeof(int),
-		.hash_seed = 0,
-		.worker_count = 1,
-		.hash_fn_id = FWMAP_HASH_FNV1A,
-		.key_equal_fn_id = FWMAP_KEY_EQUAL_DEFAULT,
-		.rand_fn_id = FWMAP_RAND_LCG,
-		.index_size = index_size,
-		// The benchmark fills all index_size keys, but the map has only
-		// index_size / FWMAP_BUCKET_ENTRIES primary buckets, so the
-		// mean load is FWMAP_BUCKET_ENTRIES keys per bucket. With a
-		// Poisson spread about 0.39 overflow buckets are needed per
-		// primary one; index_size / 8 gives 0.5 per primary bucket.
-		.extra_bucket_count = index_size / 8,
-	};
-
-	fwmap_t *map = fwmap_new(&config, ctx);
-	assert(map != NULL);
+	// Allow one overflow bucket per two roots at full capacity.
+	enum { index_size = L3_CACHE_SIZE / sizeof(int32_t) / 2 };
+	static struct {
+		fwmap_bucket_t
+			buckets[index_size / FWMAP_BUCKET_ENTRIES +
+				index_size / 8];
+		int32_t keys[index_size];
+		int32_t values[index_size];
+	} arrays;
+	union fwmap_test_header header = {0};
+	fwmap_t *map = &header.layer;
+	*map = fwmap_test_defaults;
+	map->index_size = index_size;
+	map->extra_size = index_size / 8;
+	map->key_size = sizeof(arrays.keys[0]);
+	map->value_size = sizeof(arrays.values[0]);
+	fwmap_test_bind(map, arrays.buckets, arrays.keys, arrays.values);
+	memset(&arrays, 0, sizeof(arrays));
 
 	// Benchmark insertions.
 	double start = get_time();
-	for (int j = 0; j < NUM_REPETITIONS; j++) {
-		for (int i = 0; i < index_size; i++) {
-			int key = i;
-			int value = i;
-			int ret = fwmap_put(
+	for (int32_t j = 0; j < NUM_REPETITIONS; j++) {
+		for (int32_t i = 0; i < index_size; i++) {
+			int32_t key = i;
+			int32_t value = i;
+			int64_t ret = fwmap_put(
 				map, worker_idx, now, ttl, &key, &value, NULL
 			);
 			if (ret < 0) {
@@ -82,11 +70,11 @@ benchmark_performance(void *arena) {
 	// Benchmark lookups.
 	start = get_time();
 	volatile uint64_t checksum = 0; // Prevent compiler optimization.
-	for (int j = 0; j < NUM_REPETITIONS; j++) {
-		for (int i = 0; i < index_size; i++) {
-			int key = i;
-			int *value;
-			int get_ok = fwmap_get(
+	for (int32_t j = 0; j < NUM_REPETITIONS; j++) {
+		for (int32_t i = 0; i < index_size; i++) {
+			int32_t key = i;
+			int32_t *value;
+			int64_t get_ok = fwmap_get(
 				map, now, &key, (void **)&value, NULL
 			);
 			if (get_ok < 0) {
@@ -127,12 +115,6 @@ benchmark_performance(void *arena) {
 	printf("    Index size: %u\n", stats.index_size);
 	printf("    Max chain length: %u\n", stats.max_chain_length);
 	printf("    Memory used: %zu KiB\n", stats.memory_used / 1024);
-
-	fwmap_free(map, ctx);
-
-	// Verify memory leaks.
-	verify_memory_leaks(ctx, "benchmark_performance");
-	memory_context_fini(ctx);
 }
 
 int
@@ -142,18 +124,10 @@ main() {
 	       C_WHITE,
 	       C_RESET);
 
-	// Create common arena for all tests
-	void *arena = allocate_locked_memory(ARENA_SIZE);
-	if (arena == NULL) {
-		printf("could not allocate arena\n");
-		return -1;
-	}
-
 	printf("%s%s=== Single-threaded Tests ===%s\n", C_BOLD, C_BLUE, C_RESET
 	);
-	benchmark_performance(arena);
+	benchmark_performance();
 
-	free_arena(arena, ARENA_SIZE);
 	printf("\n%s%s=== All tests PASSED ===%s\n", C_BOLD, C_GREEN, C_RESET);
 	return 0;
 }
