@@ -206,7 +206,7 @@ func Test_Unrdup_BudgetOwnerDeath(t *testing.T) {
 			checkLocks := func() {
 				t.Helper()
 				require.Equal(t, publisher, atomic.LoadInt32(&control.ConfigLock))
-				require.Equal(t, locked || cut == "released", atomic.LoadUint32(&control.AgentLock.Locked) != 0)
+				require.Zero(t, atomic.LoadUint32(&control.AgentLock.Locked))
 				require.Equal(t, locked || cut == "released", atomic.LoadUint32(&control.GenLock.Locked) != 0)
 			}
 			checkLocks()

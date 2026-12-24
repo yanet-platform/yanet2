@@ -225,7 +225,6 @@ func buildVirtualService(owner *agent.Agent, name string, config VirtualServiceC
 		}
 		value.SourceFilterRuleCount = uint32(len(config.SourceFilterRules))
 	}
-	cpconfig.ManagePairs(&object.CpObject.CounterRegistry)
 	return m, nil
 }
 
@@ -339,9 +338,6 @@ func (m *VirtualService) destroy() {
 		shmalloc.FreeArray(context, slots)
 	}
 	FreePolicy(object)
-	if pointer := object.AcceptedExport.Get(); pointer != nil {
-		shmalloc.FreeArray(context, unsafe.Slice(pointer, object.ExportSize))
-	}
 	classify.FreeNet4(&value.ClassifierIp4.SrcAttr)
 	classify.FreePort(&value.ClassifierIp4.PortAttr)
 	classify.FreeJoin(&value.ClassifierIp4.RootJoint)

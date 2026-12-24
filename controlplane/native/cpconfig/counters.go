@@ -250,17 +250,6 @@ func checkCounter(name string, size uint64) error {
 	return CheckCounterName(name)
 }
 
-// ManagePairs reserves private accounting words for the registered pairs.
-// Call before linking. A managed module accounts for its own rx, tx and drop.
-func ManagePairs(counters *layout.CounterRegistry) {
-	for idx := range counters.Count {
-		counter := counters.Counter(idx)
-		if counter.Size == 2 {
-			counter.Flags |= uint32(layout.CounterManagedPair)
-		}
-	}
-}
-
 // RegisterCounter registers a counter of that many values in a module's
 // or an object's counter registry, as counter_registry_register does.
 //

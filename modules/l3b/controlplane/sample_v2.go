@@ -1,7 +1,6 @@
 package l3b
 
 import (
-	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -190,7 +189,7 @@ func (m *sampleContext) Capture(ctx context.Context, owner *agent.Agent, generat
 // Both confirmation and installation call this with AgentLock then GenLock held.
 func (m *sampleContext) CheckLocked() error {
 	control, dp := m.owner.Instance.Cp, m.owner.Instance.Dp
-	if !agent.IsCurrent(control, m.owner) || control.CpConfigGen.Load() != m.Generation ||
+	if !agent.IsCurrent(control, m.owner.Agent) || control.CpConfigGen.Load() != m.Generation ||
 		!m.prior.RingCurrent() || m.prior.Record().VirtualService.SessionTable.Get() != m.table ||
 		m.table.Table.Head.Load() != m.front || m.front.Next.Load() != m.back || (m.back != nil && m.back.IndexSize != m.backSize) ||
 		dp.WorkerCount != uint64(len(m.workers)) || m.Generation.ConfigGenEctxCount != dp.WorkerCount ||
@@ -215,11 +214,11 @@ func (m *sampleContext) CheckLocked() error {
 func (m *sampleContext) Check(ctx context.Context) error {
 	control := m.owner.Instance.Cp
 	if !m.owner.Instance.LockContext(ctx, &control.AgentLock.Locked) {
-		return cmp.Or(ctx.Err(), errIncomplete)
+		return ctx.Err()
 	}
 	defer shm.UnlockSpin(&control.AgentLock.Locked)
 	if !m.owner.Instance.LockContext(ctx, &control.GenLock.Locked) {
-		return cmp.Or(ctx.Err(), errIncomplete)
+		return ctx.Err()
 	}
 	defer shm.UnlockSpin(&control.GenLock.Locked)
 	return m.CheckLocked()
@@ -294,9 +293,6 @@ func (m *sampleContext) CollectSample(ctx context.Context, ticket uint64) ([]big
 			case <-poll.C:
 				if gen.CpConfig.Get().CpConfigGen.Load() != gen {
 					return nil, errSampleObsolete
-				}
-				if !m.owner.Instance.DataplaneAlive() {
-					return nil, errIncomplete
 				}
 			}
 		}
@@ -387,7 +383,7 @@ func (m *ModulePublisher) recompute(ctx context.Context, name string) error {
 	input := view.InputAt(now)
 	var attempt *sampleContext
 	publish := func(next *adaptiveState) error {
-		body := unsafe.Slice(record.AcceptedExport.Get(), record.ExportSize)
+		body := view.Export
 		_, err := m.publishRecord(ctx, generation, pb.Kind_KIND_VIRTUAL_SERVICE, name, record.Incarnation[:], body, nil, nil, next, attempt)
 		return err
 	}
@@ -567,11 +563,11 @@ func sameWeights(active map[string]uint32, calculated []wlc.Weight) bool {
 func (m *ModulePublisher) confirm(ctx context.Context, attempt *sampleContext, name string, next *adaptiveState) error {
 	control := m.owner.Instance.Cp
 	if !m.owner.Instance.LockContext(ctx, &control.AgentLock.Locked) {
-		return cmp.Or(ctx.Err(), errIncomplete)
+		return ctx.Err()
 	}
 	defer shm.UnlockSpin(&control.AgentLock.Locked)
 	if !m.owner.Instance.LockContext(ctx, &control.GenLock.Locked) {
-		return cmp.Or(ctx.Err(), errIncomplete)
+		return ctx.Err()
 	}
 	defer shm.UnlockSpin(&control.GenLock.Locked)
 	if attempt.CheckLocked() != nil || !next.Matches(m.adaptive[name].Record(), m.selectors[name]) {

@@ -116,7 +116,7 @@ cp_config_gen_new_from(
 	cp_config_assert_locked(cp_config);
 
 	if (old_config_gen->gen == UINT64_MAX &&
-	    old_config_gen->counter_epochs_exhausted == UINT64_MAX) {
+	    old_config_gen->publication_wraps == UINT64_MAX) {
 		yanet_error_add_kind(
 			err,
 			YANET_ERROR_RESOURCE_EXHAUSTED,
@@ -144,8 +144,8 @@ cp_config_gen_new_from(
 	memset(new_config_gen, 0, sizeof(*new_config_gen));
 
 	new_config_gen->gen = old_config_gen->gen + 1;
-	new_config_gen->counter_epochs_exhausted =
-		old_config_gen->counter_epochs_exhausted +
+	new_config_gen->publication_wraps =
+		old_config_gen->publication_wraps +
 		(new_config_gen->gen == 0);
 	new_config_gen->config_gen_ectx_count = 0;
 	new_config_gen->config_gen_ectxs = NULL;

@@ -84,7 +84,7 @@ l3b_echo(
 	struct module_ectx *context,
 	struct packet *packet,
 	uint32_t rule,
-	struct l3b_counts counters
+	struct counter_storage *counters
 ) {
 	bool ipv4 = packet->network_header.type ==
 		    rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4);
@@ -352,12 +352,7 @@ l3b_handle_packets(
 	ip4_idx = 0;
 	ip6_idx = 0;
 
-	struct config_gen_ectx *root = module_ectx->abs_config_gen_ectx;
-	struct l3b_counts counters = {
-		.generation = root ? ADDR_OF(&root->cp_config_gen) : NULL,
-		.local = module_ectx->abs_counter_storage,
-		.module = &config->cp_module,
-	};
+	struct counter_storage *counters = module_ectx->abs_counter_storage;
 	struct packet *packet;
 	packet_idx = 0;
 	while ((packet = packet_list_pop(&packet_front->input)) != NULL) {
@@ -365,7 +360,6 @@ l3b_handle_packets(
 		uint64_t reason = rejection[packet_idx++];
 		if (packet->flags & (1u << PACKET_FLAG_PEER_TUNNEL)) {
 			packet->flags &= ~(1u << PACKET_FLAG_PEER_TUNNEL);
-			l3b_totals(counters, input, input, false);
 			packet_front_output(packet_front, packet);
 			continue;
 		}
@@ -480,19 +474,10 @@ l3b_handle_packets(
 				}
 			}
 
-			struct l3b_counts service = {
-				.generation = counters.generation,
-				.local = l3b_module_ectx_service_counters(
+			struct counter_storage *service =
+				l3b_module_ectx_service_counters(
 					module_ectx, link_idx
-				),
-				.object = &container_of(
-						   virtual_service,
-						   struct
-						   l3b_virtual_service_object,
-						   virtual_service
-				)
-						   ->cp_object,
-			};
+				);
 			uint32_t selected = UINT32_MAX;
 			enum l3b_outcome outcome = l3b_virtual_service_process(
 				dp_worker,
@@ -508,17 +493,14 @@ l3b_handle_packets(
 				     : rte_pktmbuf_pkt_len(packet_to_mbuf(packet
 				       ));
 			uint64_t first = virtual_service->counter_incoming;
-			struct l3b_event event = {
-				.first = first,
-				.width = L3B_VS_WIDTH,
-				.count = drop ? 3 : 2,
-				.id = {first,
-				       first + (drop ? L3B_VS_DROP
-						     : L3B_VS_FORWARDED),
-				       first + outcome},
-				.bytes = {input, output, input},
-			};
+			l3b_single(service, first, input);
+			l3b_single(
+				service,
+				first + (drop ? L3B_VS_DROP : L3B_VS_FORWARDED),
+				output
+			);
 			if (drop) {
+				l3b_single(service, first + outcome, input);
 				reason = config->counter_forwarding_errors +
 					 outcome - 1;
 			}
@@ -527,41 +509,16 @@ l3b_handle_packets(
 				uint64_t real = ADDR_OF(
 					&virtual_service->real_counter_ids
 				)[selected];
-				l3b_record(
-					service,
-					(struct l3b_event
-					){.first = real,
-					  .width = L3B_REAL_WIDTH,
-					  .count = event.count,
-					  .id = {real + L3B_REAL_INCOMING,
-						 real + outcome,
-						 real + L3B_REAL_DROP},
-					  .bytes = {input, output, input}}
-				);
+				l3b_single(service, real + L3B_REAL_INCOMING, input);
+				l3b_single(service, real + outcome, output);
+				if (drop) {
+					l3b_single(service, real + L3B_REAL_DROP, input);
+				}
 			}
-			l3b_record(service, event);
 		}
 	finish:
-		l3b_totals(
-			counters,
-			input,
-			rte_pktmbuf_pkt_len(packet_to_mbuf(packet)),
-			drop
-		);
 		if (drop) {
-			if (reason != COUNTER_INVALID) {
-				l3b_record(
-					counters,
-					(struct l3b_event
-					){.first = config->malformed_ip,
-					  .width =
-						  config->counter_echo_replied -
-						  config->malformed_ip,
-					  .count = 1,
-					  .id = {reason},
-					  .bytes = {input}}
-				);
-			}
+			l3b_single(counters, reason, input);
 			packet_front_drop(packet_front, packet);
 		} else {
 			packet_front_output(packet_front, packet);
@@ -781,32 +738,19 @@ set_mss_handle_packets(
 	struct set_mss_config *config = container_of(
 		context->abs_cp_module, struct set_mss_config, cp_module
 	);
-	struct config_gen_ectx *root = context->abs_config_gen_ectx;
-	struct l3b_counts counters = {
-		.generation = root ? ADDR_OF(&root->cp_config_gen) : NULL,
-		.local = context->abs_counter_storage,
-		.module = &config->cp_module,
-	};
+	struct counter_storage *counters = context->abs_counter_storage;
 	struct packet *packet;
 	while ((packet = packet_list_pop(&front->input))) {
 		uint64_t bytes = rte_pktmbuf_pkt_len(packet_to_mbuf(packet));
 		enum set_mss_result result =
 			set_mss_packet(packet, config->limit);
-		l3b_totals(counters, bytes, bytes, result != MSS_OK);
 		if (result == MSS_OK) {
 			packet_front_output(front, packet);
 			continue;
 		}
 		uint64_t id = result == MSS_BUFFER ? config->mss_buffer
 						   : config->malformed_mss;
-		l3b_record(
-			counters,
-			(struct l3b_event){.first = config->malformed_mss,
-					   .width = 2,
-					   .count = 1,
-					   .id = {id},
-					   .bytes = {bytes}}
-		);
+		l3b_single(counters, id, bytes);
 		packet_front_drop(front, packet);
 	}
 }

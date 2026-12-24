@@ -60,9 +60,6 @@ struct counter {
 // still holds the values of the name that left; a storage spawned for the
 // registry zeroes it before any worker can count into it.
 #define COUNTER_FLAG_CLEAR_SLOT 1
-// Keep the public pair width while reserving private accounting words.
-#define COUNTER_FLAG_MANAGED_PAIR 2
-#define COUNTER_MANAGED_WORDS 8
 
 struct counter_registry {
 	struct memory_context *memory_context;
@@ -123,41 +120,6 @@ counter_registry_link(
 struct counter_storage_page {
 	uint64_t values[COUNTER_STORAGE_PAGE_SIZE / sizeof(uint64_t)];
 };
-
-// The byte offset a pool's values start at inside its first page.
-//
-// Every page is page-aligned, so pools that all started at offset zero
-// would keep the first counters of every storage on one L1D set, and
-// those are the counters a round writes. The offset follows the page's
-// own number, so the pages a worker spawns one after another start on
-// different lines, and a storage that continues another generation's
-// pages meets the same first page and places a carried counter where it
-// was. The number repeats every 64 pages, so every process that builds
-// over the same pages has to map them at the same offset within 256 KiB;
-// a zone on huge pages is mapped at a multiple of 2 MiB. The offset is a
-// multiple of the pool's counter size, never smaller than a cache line,
-// and never in the tail of the page: pages are separate blocks, so a
-// counter that began in the last bytes of one would run into whatever
-// follows it, and so would a row of counters read behind one handle. The
-// page's last slots fold back onto the ones before the tail, which keeps
-// the offset a function of the page's number alone.
-static inline uint64_t
-counter_storage_line_offset(
-	const struct counter_storage_page *first_page, uint64_t pool_idx
-) {
-	uint64_t size = 8 << pool_idx;
-	uint64_t unit = size > COUNTER_STORAGE_LINE_SIZE
-				? size
-				: COUNTER_STORAGE_LINE_SIZE;
-	uint64_t number = (uintptr_t)first_page / COUNTER_STORAGE_PAGE_SIZE;
-	uint64_t slots = COUNTER_STORAGE_PAGE_SIZE / unit;
-	uint64_t slot = number % slots;
-	uint64_t folded = COUNTER_STORAGE_PAGE_TAIL / unit;
-	if (slot >= slots - folded) {
-		slot -= folded;
-	}
-	return slot * unit;
-}
 
 struct counter_storage_block {
 	uint64_t refcnt;

@@ -249,8 +249,6 @@ enum native_layout_verdict {
 enum native_layout_counters {
 	native_layout_counter_invalid = COUNTER_INVALID,
 	native_layout_counter_name_chunk_len = COUNTER_NAME_CHUNK_LEN,
-	native_layout_counter_managed_pair = COUNTER_FLAG_MANAGED_PAIR,
-	native_layout_counter_managed_words = COUNTER_MANAGED_WORDS,
 };
 
 int

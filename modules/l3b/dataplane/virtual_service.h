@@ -189,11 +189,11 @@ struct l3b_sample {
 struct l3b_virtual_service_object {
 	struct cp_object cp_object;
 	struct virtual_service virtual_service;
-	// The version and its canonical export share the generation lifetime.
+	// The version identifies the accepted snapshot for this generation.
 	uint8_t incarnation[32];
 	uint8_t mutation_token[32];
-	uint64_t export_size;
-	uint8_t *accepted_export;
+
+
 	struct l3b_sample *samples;
 	uint16_t sample_count;
 	struct l3b_virtual_service_object *policy_root;

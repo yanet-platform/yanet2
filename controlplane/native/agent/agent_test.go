@@ -3,7 +3,6 @@
 package agent_test
 
 import (
-	"math"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -115,33 +114,6 @@ func zoneFree(instance *zone.Instance) uintptr {
 	return shmalloc.FreeSize(&instance.Cp.BlockAllocator)
 }
 
-func Test_Attach_IDExhaustionPreservesWriter(t *testing.T) {
-	dp := newDataplane(t, 0)
-	instance := dp.Instance()
-	instance.Cp.LastAttachmentId = math.MaxUint64 - 1
-	current := attach(t, instance, "probe", datasize.MB)
-
-	_, err := agent.Attach(instance, "probe", uint64(datasize.MB))
-	require.Error(t, err)
-	require.NoError(t, cpconfig.UpdateModules(instance, nil, cpconfig.WithDelivery(dp.Deliver), cpconfig.WithCurrentWriter(current)))
-}
-
-func Test_Attach_RejectsRecycledWriter(t *testing.T) {
-	dp := newDataplane(t, 0)
-	instance := dp.Instance()
-	first := attach(t, instance, "probe", datasize.MB)
-	attach(t, instance, "probe", datasize.MB)
-	current := attach(t, instance, "probe", datasize.MB)
-	require.Same(t, first.Agent, current.Agent)
-
-	delivery := cpconfig.WithDelivery(dp.Deliver)
-	before := instance.Cp.CpConfigGen.Load()
-	err := cpconfig.UpdateModules(instance, nil, delivery, cpconfig.WithCurrentWriter(first))
-	require.ErrorIs(t, err, cpconfig.ErrSupersededOwner)
-	require.Same(t, before, instance.Cp.CpConfigGen.Load())
-	require.NoError(t, cpconfig.UpdateModules(instance, nil, delivery, cpconfig.WithCurrentWriter(current)))
-}
-
 // Test_Attach_RegistersOverPredecessor verifies that an attach registers
 // the new agent, stamped with the published generation, over the
 // predecessor it must keep, and drops its generation pin.
@@ -223,9 +195,7 @@ func Test_Attach_RegistersOverPredecessor(t *testing.T) {
 
 			require.Same(t, attached.Agent, registered(instance, tc.agent))
 			require.Same(t, previous, attached.Agent.Prev.Get())
-			require.Zero(t, atomic.LoadUint32(&attached.Agent.Superseded))
 			if previous != nil {
-				require.EqualValues(t, 1, atomic.LoadUint32(&previous.Superseded))
 				require.Nil(t, previous.Prev.Get(), "nothing reclaimable stays chained below the predecessor")
 			}
 			require.Equal(t, names+tc.added, registryCount(instance))

@@ -107,7 +107,7 @@ func findStaleTargets(owner *agent.Agent) (staleTargets, error) {
 	targets := staleTargets{Functions: generation.Functions()}
 	shm.LockSpin(&cp.AgentLock.Locked)
 	defer shm.UnlockSpin(&cp.AgentLock.Locked)
-	if !agent.IsCurrent(cp, owner) {
+	if !agent.IsCurrent(cp, owner.Agent) {
 		return staleTargets{}, fmt.Errorf("pdump cleanup requires the current agent: %w", cpconfig.ErrSupersededOwner)
 	}
 	for _, module := range generation.Modules() {

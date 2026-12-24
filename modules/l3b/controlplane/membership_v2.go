@@ -82,7 +82,7 @@ func (m *ModulePublisher) confirmMembership(ctx context.Context, g *zone.Generat
 
 // Compaction preserves the adopted links verbatim. Even an unlinked or
 // retiring VS keeps its VIP blocked until deletion passes unbound.
-func compactExclusions(ctx context.Context, g *zone.Generation, current *pb.ModuleConfig, request *pb.UpdateModuleConfigRequest) (*pb.ModuleConfig, error) {
+func (m *ModulePublisher) compactExclusions(ctx context.Context, g *zone.Generation, current *pb.ModuleConfig, request *pb.UpdateModuleConfigRequest) (*pb.ModuleConfig, error) {
 	next := proto.CloneOf(request.Config)
 	next.Confirmed = current.Confirmed
 	if !proto.Equal(next, current) {
@@ -92,7 +92,7 @@ func compactExclusions(ctx context.Context, g *zone.Generation, current *pb.Modu
 	for _, vip := range request.CompactExcludedVips {
 		candidates[string(vip)] = true
 	}
-	selectors, err := virtualSelectors(ctx, g)
+	selectors, err := m.virtualSelectors(ctx, g)
 	if err != nil {
 		return nil, err
 	}
@@ -161,7 +161,7 @@ func (m *ModulePublisher) unbound(ctx context.Context, g *zone.Generation, kind 
 		if entry.Type != "l3b" {
 			continue
 		}
-		config, _, err := retainedModule(ctx, g, entry.Name)
+		config, _, err := m.retainedModule(ctx, g, entry.Name)
 		if err != nil {
 			return err
 		}

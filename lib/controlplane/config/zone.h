@@ -145,9 +145,8 @@ struct cp_config_gen {
 	// proposed it.
 	struct cp_config_gen_verdict verdict;
 
-	// High word of the publication number. Any wrap exhausts counter
-	// epochs.
-	uint64_t counter_epochs_exhausted;
+	// High word of the publication number.
+	uint64_t publication_wraps;
 };
 
 /*
@@ -255,9 +254,6 @@ struct cp_config {
 	// never reads a generation the publisher freed, and answers through
 	// the generation's verdict.
 	struct cp_config_gen *proposal;
-
-	// Native attachments take a nonzero ID under agent_lock.
-	uint64_t last_attachment_id;
 };
 
 _Static_assert(

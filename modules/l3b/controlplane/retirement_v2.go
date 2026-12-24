@@ -2,7 +2,6 @@ package l3b
 
 import (
 	"context"
-	"errors"
 	"sync/atomic"
 	"unsafe"
 
@@ -91,13 +90,13 @@ func (m *ModulePublisher) releaseDetached(ctx context.Context, generation *zone.
 	control := m.owner.Instance.Cp
 	lock := m.owner.Instance.LockConfig(ctx)
 	if lock == nil {
-		return errors.Join(ctx.Err(), zone.ErrNotReady)
+		return ctx.Err()
 	}
 	defer lock.Unlock()
 	if !m.owner.Instance.LockContext(ctx, &control.AgentLock.Locked) {
-		return errors.Join(ctx.Err(), zone.ErrNotReady)
+		return ctx.Err()
 	}
-	current := agent.IsCurrent(control, m.owner) && control.CpConfigGen.Load() == generation.Gen
+	current := agent.IsCurrent(control, m.owner.Agent) && control.CpConfigGen.Load() == generation.Gen
 	// Each live generation holds one registry reference. The only remaining
 	// generation was installed after detachment, so none of its pins saw back.
 	stale := table.Table.Stale.Load()

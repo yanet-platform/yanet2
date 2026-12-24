@@ -56,22 +56,19 @@ func (m *Instance) Pin() (*Generation, error) {
 // PinContext stops waiting for publication when ctx is cancelled.
 func (m *Instance) PinContext(ctx context.Context) (*Generation, error) {
 	if !m.LockContext(ctx, &m.Cp.GenLock.Locked) {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		return nil, ErrNotReady
+		return nil, ctx.Err()
 	}
 	defer shm.UnlockSpin(&m.Cp.GenLock.Locked)
 	return m.pinLocked()
 }
 
-// LockConfig returns nil on cancellation or loss of the storage owner.
+// LockConfig returns nil on cancellation.
 func (m *Instance) LockConfig(ctx context.Context) *shm.PidLock {
 	pid := int32(os.Getpid())
-	if !m.MonitorsDataplane() && ctx.Done() == nil {
+	if ctx.Done() == nil {
 		return shm.LockPid(&m.Cp.ConfigLock, pid)
 	}
-	alive := func() bool { return ctx.Err() == nil && (!m.MonitorsDataplane() || m.DataplaneAlive()) }
+	alive := func() bool { return ctx.Err() == nil }
 	lock := shm.LockPidWhile(&m.Cp.ConfigLock, pid, alive)
 	if lock != nil && !alive() {
 		lock.Unlock()
@@ -80,19 +77,19 @@ func (m *Instance) LockConfig(ctx context.Context) *shm.PidLock {
 	return lock
 }
 
-// LockContext stops waiting on cancellation or loss of the monitored dataplane.
+// LockContext stops waiting on cancellation.
 func (m *Instance) LockContext(ctx context.Context, lock *uint32) bool {
-	if !m.MonitorsDataplane() && ctx.Done() == nil {
+	if ctx.Done() == nil {
 		shm.LockSpin(lock)
 		return true
 	}
 	for !atomic.CompareAndSwapUint32(lock, 0, 1) {
-		if ctx.Err() != nil || m.MonitorsDataplane() && !m.DataplaneAlive() {
+		if ctx.Err() != nil {
 			return false
 		}
 		time.Sleep(time.Millisecond)
 	}
-	if ctx.Err() != nil || m.MonitorsDataplane() && !m.DataplaneAlive() {
+	if ctx.Err() != nil {
 		shm.UnlockSpin(lock)
 		return false
 	}
@@ -105,9 +102,6 @@ func (m *Instance) TryPin() (*Generation, error) {
 		return nil, syscall.EBUSY
 	}
 	defer shm.UnlockSpin(&m.Cp.GenLock.Locked)
-	if m.MonitorsDataplane() && !m.DataplaneAlive() {
-		return nil, ErrNotReady
-	}
 	return m.pinLocked()
 }
 
@@ -225,6 +219,31 @@ func (m *Generation) ModulePositions(moduleType string) iter.Seq[ModulePosition]
 			}
 		}
 	}
+}
+
+// NamedModulePositions returns the distinct counter paths for one configuration.
+func (m *Generation) NamedModulePositions(moduleType, name string) []ModulePosition {
+	paths, _ := m.NamedModulePositionsContext(context.Background(), moduleType, name, 0)
+	return paths
+}
+
+// NamedModulePositionsContext stops after limit distinct paths, or collects all for zero.
+func (m *Generation) NamedModulePositionsContext(ctx context.Context, moduleType, name string, limit int) ([]ModulePosition, error) {
+	var paths []ModulePosition
+	seen := map[ModulePosition]bool{}
+	for path := range m.ModulePositions(moduleType) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if path.ModuleName == name && !seen[path] {
+			seen[path] = true
+			paths = append(paths, path)
+			if len(paths) == limit {
+				break
+			}
+		}
+	}
+	return paths, ctx.Err()
 }
 
 // pipelinePositions yields the positions of a module type in the pipeline

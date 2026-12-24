@@ -125,7 +125,6 @@ func (m operationPolicy) Records(requested uint32) (int, error) {
 
 // HealthAssignment defines the checks for one virtual service.
 type HealthAssignment struct {
-	Principal   string        `yaml:"principal"`
 	ID          string        `yaml:"id"`
 	VS          string        `yaml:"vs"`
 	Revision    string        `yaml:"revision"`

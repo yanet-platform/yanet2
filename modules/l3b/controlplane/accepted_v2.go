@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/yanet-platform/xnetip"
@@ -58,13 +59,40 @@ func servicePolicyToken(record *layout.L3bVirtualServiceObject) []byte {
 	return bytes.Clone(record.PolicyToken[:])
 }
 
+// The writer charges candidates and pinned predecessors against one arena-sized budget.
+func (m *ModulePublisher) storeExport(entity *layout.CpEntity, body []byte) error {
+	limit := atomic.LoadUint64(&m.owner.Agent.MemoryLimit)
+	size := uint64(len(body))
+	if size > limit || m.exportBytes > limit-size {
+		return status.Error(codes.ResourceExhausted, "retained export budget exceeded")
+	}
+	m.exportBytes += size
+	m.exports.Store(entity, body)
+	return nil
+}
+
+func (m *ModulePublisher) dropExport(entity *layout.CpEntity) {
+	if value, ok := m.exports.LoadAndDelete(entity); ok {
+		m.exportBytes -= uint64(len(value.([]byte)))
+	}
+}
+
+// Store before publication so a reader can resolve the new generation
+// during worker adoption. Reclaim only after the last native pin drains.
+func (m *ModulePublisher) exportFor(entity *layout.CpEntity) []byte {
+	value, _ := m.exports.Load(entity)
+	body, _ := value.([]byte)
+	return body
+}
+
 func (m *ModulePublisher) pinnedExport(generation *zone.Generation, kind pb.Kind, name string) (*pb.SnapshotPage, error) {
 	object := generation.LookupObject(acceptedType, acceptedKey(kind, name))
 	if object == nil {
 		return nil, status.Error(codes.NotFound, name)
 	}
 	record := (*layout.L3bVirtualServiceObject)(unsafe.Pointer(object))
-	if record.AcceptedExport.Get() == nil || record.ExportSize == 0 || record.Incarnation == [32]byte{} || record.MutationToken == [32]byte{} {
+	body := m.exportFor(&object.Entity)
+	if len(body) == 0 || record.Incarnation == [32]byte{} || record.MutationToken == [32]byte{} {
 		return nil, status.Error(codes.Unavailable, "incomplete accepted record")
 	}
 	encoding := uint32(1)
@@ -73,8 +101,8 @@ func (m *ModulePublisher) pinnedExport(generation *zone.Generation, kind pb.Kind
 	}
 	return &pb.SnapshotPage{
 		Accepted:        m.version(record.Incarnation[:], record.MutationToken[:]),
-		EncodingVersion: encoding, TotalBytes: record.ExportSize, Complete: true,
-		Chunk: unsafe.Slice(record.AcceptedExport.Get(), record.ExportSize),
+		EncodingVersion: encoding, TotalBytes: uint64(len(body)), Complete: true,
+		Chunk: body,
 	}, nil
 }
 
@@ -83,7 +111,7 @@ func (m *ModulePublisher) acceptedPage(generation *zone.Generation, kind pb.Kind
 	if err != nil {
 		return nil, err
 	}
-	body := bytes.Clone(page.Chunk)
+	body := page.Chunk
 	var stored string
 	if kind == pb.Kind_KIND_SERVICE {
 		stored, err = pb.DecodeServiceExport(body)
@@ -95,7 +123,6 @@ func (m *ModulePublisher) acceptedPage(generation *zone.Generation, kind pb.Kind
 	if err != nil || name != stored {
 		return nil, status.Error(codes.Unavailable, "accepted export identity mismatch")
 	}
-	page.Chunk = body
 	return page, nil
 }
 
@@ -445,7 +472,7 @@ func (m *ModulePublisher) publicationOptions(ctx context.Context, generation *zo
 		}
 		return ctx.Err()
 	})
-	return append(slices.Clip(m.options), check, cpconfig.WithLockContext(ctx), cpconfig.WithCurrentWriter(m.owner), install)
+	return append(slices.Clip(m.options), check, cpconfig.WithLockContext(ctx), install)
 }
 
 func (m *ModulePublisher) groupRecord(key string) (*layout.L3bVirtualServiceObject, error) {
@@ -793,14 +820,6 @@ func (m *ModulePublisher) publishRecord(ctx context.Context, generation *zone.Ge
 			adaptive.CaptureRing(ring)
 		}
 	}
-	storage := &record.CpObject.Entity.MemoryContext
-	data, ok := shmalloc.AllocArray[byte](storage, uint64(len(body)))
-	if !ok {
-		return nil, status.Error(codes.ResourceExhausted, "accepted export allocation failed")
-	}
-	copy(data, body)
-	record.AcceptedExport.Set(&data[0])
-	record.ExportSize = uint64(len(data))
 	copy(record.Incarnation[:], incarnation)
 	if policyWrite {
 		record.MutationToken = record.PolicyRoot.Get().CurrentPolicy.Load().MutationToken
@@ -813,11 +832,15 @@ func (m *ModulePublisher) publishRecord(ctx context.Context, generation *zone.Ge
 	accepted := m.version(incarnation, record.MutationToken[:])
 	if view != nil {
 		view.Bind(record)
+		view.Export = body
 	}
 	if selector != nil {
 		adaptive.Bind(selector, nextPublicationID(m.owner.Instance.Dp.InstanceIdx, generation.Gen), record)
 	}
 	objects = append(objects, &record.CpObject)
+	if err := m.storeExport(&record.CpObject.Entity, body); err != nil {
+		return nil, err
+	}
 	err = func() error {
 		if sample != nil {
 			m.publishingView, m.publishingWLC = view, adaptive
@@ -830,9 +853,7 @@ func (m *ModulePublisher) publishRecord(ctx context.Context, generation *zone.Ge
 		return cpconfig.UpdateObjects(m.owner.Instance, objects, options...)
 	}()
 	if err != nil {
-		if kind == pb.Kind_KIND_SERVICE {
-			shmalloc.FreeArray(storage, data)
-		}
+		m.dropExport(&record.CpObject.Entity)
 		return nil, publicationError(err)
 	}
 	m.retireObject(generation.LookupObject(acceptedType, key))
@@ -877,7 +898,7 @@ func (m *ModulePublisher) CreateService(ctx context.Context, request *pb.CreateS
 	return &pb.CreateServiceResponse{Accepted: accepted}, nil
 }
 
-func virtualSelectors(ctx context.Context, generation *zone.Generation) ([]*pb.VsKey, error) {
+func (m *ModulePublisher) virtualSelectors(ctx context.Context, generation *zone.Generation) ([]*pb.VsKey, error) {
 	selectors := []*pb.VsKey{}
 	for _, entry := range generation.Objects() {
 		if err := ctx.Err(); err != nil {
@@ -886,11 +907,11 @@ func virtualSelectors(ctx context.Context, generation *zone.Generation) ([]*pb.V
 		if entry.Type != acceptedType || !strings.HasPrefix(entry.Name, "vs-") {
 			continue
 		}
-		record := (*layout.L3bVirtualServiceObject)(unsafe.Pointer(generation.LookupObject(acceptedType, entry.Name)))
-		if record == nil || record.AcceptedExport.Get() == nil {
+		object := generation.LookupObject(acceptedType, entry.Name)
+		if object == nil {
 			return nil, status.Error(codes.Unavailable, "incomplete selector inventory")
 		}
-		current, _, _, err := pb.DecodeVirtualServiceExport(unsafe.Slice(record.AcceptedExport.Get(), record.ExportSize))
+		current, _, _, err := pb.DecodeVirtualServiceExport(m.exportFor(&object.Entity))
 		if err != nil || current.GetKey().Validate() != nil || acceptedKey(pb.Kind_KIND_VIRTUAL_SERVICE, current.GetName()) != entry.Name {
 			return nil, status.Error(codes.Unavailable, "invalid selector inventory")
 		}
@@ -928,7 +949,7 @@ func (m *ModulePublisher) CreateVirtualService(ctx context.Context, request *pb.
 	if parent != nil {
 		resolved = &pb.ObjectRef{Name: parentName, Incarnation: parent.GetAccepted().GetIncarnation()}
 	}
-	selectors, err := virtualSelectors(ctx, generation)
+	selectors, err := m.virtualSelectors(ctx, generation)
 	if err != nil {
 		return nil, err
 	}

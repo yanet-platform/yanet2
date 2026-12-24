@@ -246,8 +246,7 @@ func checkSelectorFailures(t *testing.T, dataplane *nativetest.Dataplane, servic
 	generation, err := dataplane.Instance().Pin()
 	require.NoError(t, err)
 	defer generation.Release()
-	positions, known := cpconfig.ModulePositions(generation, "l3b", "test")
-	require.True(t, known)
+	positions := generation.NamedModulePositions("l3b", "test")
 	require.Len(t, positions, 1)
 	value := &(*layout.L3bVirtualServiceObject)(unsafe.Pointer(service.Object())).VirtualService
 	ring := &value.RealRing

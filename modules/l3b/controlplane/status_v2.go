@@ -24,7 +24,7 @@ import (
 )
 
 func publicationID(instance uint32, generation *layout.CpConfigGen) []byte {
-	return publicationDigest(instance, generation.CounterEpochsExhausted, generation.Gen)
+	return publicationDigest(instance, generation.PublicationWraps, generation.Gen)
 }
 
 func nextPublicationID(instance uint32, generation *layout.CpConfigGen) []byte {
@@ -202,13 +202,17 @@ func (m *ModulePublisher) publicationStatus(ctx context.Context, kind pb.Kind, n
 	}
 	start := max(0, position-header)
 	var positions []zone.ModulePosition
-	active, known := true, true
 	needCounters := position < header || start < len(echoes)
-	if needCounters {
-		positions, known = cpconfig.BoundedModulePositions(generation, "l3b", name, uint64(m.policy.CounterCells), false)
-		active = len(positions) != 0
-	} else if module != nil {
-		active, known = cpconfig.ModuleParticipation(generation, "l3b", name, uint64(m.policy.CounterCells))
+	if module != nil {
+		// One extra path distinguishes an over-budget group from a complete one.
+		paths := 1
+		if needCounters && count > 0 {
+			paths += m.policy.CounterCells / count
+		}
+		positions, err = generation.NamedModulePositionsContext(ctx, "l3b", name, paths)
+		if err != nil {
+			return nil, status.FromContextError(err).Err()
+		}
 	}
 	// Each position includes at most one worker and one counter group.
 	stop := min(start+min(limit, m.policy.ScanSteps), size)
@@ -230,8 +234,8 @@ func (m *ModulePublisher) publicationStatus(ctx context.Context, kind pb.Kind, n
 		}
 		page.Workers = append(page.Workers, worker)
 	})
-	if !active {
-		if known && page.Adoption == pb.Adoption_ADOPTION_ADOPTED {
+	if module != nil && len(positions) == 0 {
+		if page.Adoption == pb.Adoption_ADOPTION_ADOPTED {
 			page.Adoption = pb.Adoption_ADOPTION_NOT_APPLICABLE
 		} else {
 			page.Adoption = pb.Adoption_ADOPTION_UNAVAILABLE
@@ -334,7 +338,7 @@ func (m *ModulePublisher) GetVirtualServiceStatus(ctx context.Context, request *
 		return nil, err
 	}
 	defer m.state.Release(1)
-	// A current generation does not pin retired tables across takeover.
+	// A current generation does not pin retired tables.
 	retained := request.Incarnation != nil && len(request.Cursor) == 0 && len(m.cleanupPages) != 0
 	generation, err := m.pinPublished(ctx, retained)
 	if err != nil {

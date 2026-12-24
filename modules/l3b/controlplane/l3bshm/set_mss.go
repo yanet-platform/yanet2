@@ -38,7 +38,6 @@ func NewSetMSS(owner *agent.Agent, name string, limit uint16) (*layout.CpModule,
 		shmalloc.ContextFree(memory, unsafe.Pointer(config), unsafe.Sizeof(*config))
 		return nil, err
 	}
-	cpconfig.ManagePairs(&module.CounterRegistry)
 	return module, nil
 }
 

@@ -3,7 +3,6 @@
 package cpconfig
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -166,7 +165,6 @@ type updateOptions struct {
 	GenerationCheck GenerationCheck
 	InstallChecks   []func() error
 	Reservations    []installReservation
-	Writer          *agent.Agent
 	Installs        []func()
 	Published       []func()
 }
@@ -214,12 +212,6 @@ func WithPublished(commit func()) UpdateOption {
 // candidate must remain allocated until the assigner returns its verdict.
 func WithLockContext(ctx context.Context) UpdateOption {
 	return func(m *updateOptions) { m.Context = ctx }
-}
-
-// WithCurrentWriter fences updates and deletes against concurrent attachment.
-// The caller keeps the writer alive through publication and cleanup.
-func WithCurrentWriter(writer *agent.Agent) UpdateOption {
-	return func(m *updateOptions) { m.Writer = writer }
 }
 
 // WithDelivery proposes generations to a dataplane that runs worker
@@ -415,7 +407,7 @@ type change struct {
 // the result, then installs it. A failed step frees the generation it
 // built and publishes nothing. Like every hold of the configuration lock
 // in C, it sweeps superseded agents before leaving, failed builds
-// included, unless the monitored dataplane is lost. An eligible
+// included, unless the caller cancels. An eligible
 // in-place delete skips the build and installation.
 func publish(instance *zone.Instance, options []UpdateOption, update change) error {
 	opts := updateOptions{Context: context.Background()}
@@ -429,7 +421,7 @@ func publish(instance *zone.Instance, options []UpdateOption, update change) err
 
 	lock := instance.LockConfig(opts.Context)
 	if lock == nil {
-		return cmp.Or(opts.Context.Err(), zone.ErrNotReady)
+		return opts.Context.Err()
 	}
 	defer lock.Unlock()
 	defer func() {
@@ -454,7 +446,7 @@ func publish(instance *zone.Instance, options []UpdateOption, update change) err
 			return err
 		}
 	}
-	if update.Cut != nil && opts.GenerationCheck == nil && opts.Writer == nil &&
+	if update.Cut != nil && opts.GenerationCheck == nil &&
 		len(opts.InstallChecks) == 0 && len(opts.Reservations) == 0 && len(opts.Installs) == 0 && len(opts.Published) == 0 &&
 		(update.Cuttable == nil || update.Cuttable(old)) {
 		cut, err := unpinned(opts.Context, instance, old, update.Cut)
@@ -500,7 +492,7 @@ func publish(instance *zone.Instance, options []UpdateOption, update change) err
 func unpinned(ctx context.Context, instance *zone.Instance, gen *layout.CpConfigGen, cut func(*layout.CpConfigGen) error) (bool, error) {
 	cp := instance.Cp
 	if !instance.LockContext(ctx, &cp.GenLock.Locked) {
-		return false, cmp.Or(ctx.Err(), zone.ErrNotReady)
+		return false, ctx.Err()
 	}
 	defer shm.UnlockSpin(&cp.GenLock.Locked)
 	if atomic.LoadUint64(&gen.Refcnt) != 1 {
@@ -582,7 +574,7 @@ func holdEntities(ctx context.Context, instance *zone.Instance, kind string, cou
 	seen := make(map[identity]struct{}, count)
 	cp := instance.Cp
 	if !instance.LockContext(ctx, &cp.AgentLock.Locked) {
-		return nil, cmp.Or(ctx.Err(), zone.ErrNotReady)
+		return nil, ctx.Err()
 	}
 	defer shm.UnlockSpin(&cp.AgentLock.Locked)
 	entities := make([]entityRef, count)
@@ -591,7 +583,7 @@ func holdEntities(ctx context.Context, instance *zone.Instance, kind string, cou
 	}
 	owners := make([]*layout.Agent, 0, count)
 	for _, entity := range entities {
-		if entity.Owner != nil && !agent.IsCurrentEntityOwner(cp, entity.Owner) {
+		if entity.Owner != nil && !agent.IsCurrent(cp, entity.Owner) {
 			releaseOwners(owners)
 			return nil, fmt.Errorf("%s %s: %w", kind, entity, ErrSupersededOwner)
 		}
@@ -640,24 +632,11 @@ func install(instance *zone.Instance, gen, old *layout.CpConfigGen, opts updateO
 		return err
 	}
 
-	// Attach takes the agent lock before the generation lock in this order.
-	if opts.Writer != nil {
-		if !instance.LockContext(opts.Context, &cp.AgentLock.Locked) {
-			return cmp.Or(opts.Context.Err(), zone.ErrNotReady)
-		}
-		if !agent.IsCurrent(cp, opts.Writer) {
-			shm.UnlockSpin(&cp.AgentLock.Locked)
-			return ErrSupersededOwner
-		}
-	}
 	if instance.LockContext(opts.Context, &cp.GenLock.Locked) {
 		err = commitGeneration(instance, gen, opts)
 		shm.UnlockSpin(&cp.GenLock.Locked)
 	} else {
-		err = cmp.Or(opts.Context.Err(), zone.ErrNotReady)
-	}
-	if opts.Writer != nil {
-		shm.UnlockSpin(&cp.AgentLock.Locked)
+		err = opts.Context.Err()
 	}
 	if err != nil {
 		return err
@@ -669,7 +648,7 @@ func install(instance *zone.Instance, gen, old *layout.CpConfigGen, opts updateO
 	return nil
 }
 
-// submit waits until the assigner has stopped using the proposal or has exited.
+// submit waits until the assigner has stopped using the proposal.
 // A switch is irreversible and completes only after all workers acknowledge it.
 func submit(instance *zone.Instance, gen *layout.CpConfigGen, deliver Deliver, phase uint32) error {
 	cp, dp := instance.Cp, instance.Dp
@@ -713,10 +692,6 @@ func submit(instance *zone.Instance, gen *layout.CpConfigGen, deliver Deliver, p
 			runtime.Gosched()
 			continue
 		}
-		if instance.DataplaneExited() {
-			cp.Proposal.Store(nil)
-			return zone.ErrNotReady
-		}
 		time.Sleep(time.Millisecond)
 	}
 }
@@ -741,11 +716,6 @@ func commitGeneration(instance *zone.Instance, gen *layout.CpConfigGen, opts upd
 				return err
 			}
 		}
-	}
-	// After acceptance the assigner no longer reads the candidate. A failed
-	// ownership query can now abort the install, unlike a pending proposal.
-	if instance.MonitorsDataplane() && !instance.DataplaneAlive() {
-		return zone.ErrNotReady
 	}
 	for _, commit := range opts.Installs {
 		commit()

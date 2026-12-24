@@ -3,7 +3,6 @@
 package cpconfig
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -50,8 +49,7 @@ func TryDestroyObject(object *layout.CpObject) error {
 }
 
 // TryDestroyEntity holds the agent for a typed free if no generation
-// references the entity. Pass the live instance to interrupt lock waits
-// on dataplane exit, or nil for an unmonitored mapping.
+// references the entity. A non-nil instance must own the entity.
 //
 // The reference count is read under the configuration and agent locks:
 // once they are released, a generation's last release may drop the
@@ -76,18 +74,14 @@ func TryDestroyEntityContext(ctx context.Context, instance *zone.Instance, entit
 		// Cancellation stops waiting, but an uncontended rollback must
 		// still return the rejected candidate to its arena.
 		lock := shm.LockPidWhile(&cp.ConfigLock, int32(os.Getpid()), func() bool {
-			return ctx.Err() == nil && (!instance.MonitorsDataplane() || instance.DataplaneAlive())
+			return ctx.Err() == nil
 		})
 		if lock == nil {
-			return cmp.Or(ctx.Err(), zone.ErrNotReady)
+			return ctx.Err()
 		}
 		defer lock.Unlock()
 		if !atomic.CompareAndSwapUint32(&cp.AgentLock.Locked, 0, 1) && !instance.LockContext(ctx, &cp.AgentLock.Locked) {
-			return cmp.Or(ctx.Err(), zone.ErrNotReady)
-		}
-		if instance.MonitorsDataplane() && !instance.DataplaneAlive() {
-			shm.UnlockSpin(&cp.AgentLock.Locked)
-			return zone.ErrNotReady
+			return ctx.Err()
 		}
 		defer shm.UnlockSpin(&cp.AgentLock.Locked)
 		defer teardown.SweepAgentsLocked(cp)

@@ -253,25 +253,15 @@ module_ectx_resolve_absolutes(
 
 	module_ectx->abs_cp_module = cp_module;
 
-	// Managed modules account for each outcome together with its input.
-	const struct counter_registry *registry = &cp_module->counter_registry;
-	uint64_t rx = cp_module->rx_counter_id;
-	if (rx < registry->count && (counter_registry_get(registry, rx)->flags &
-				     COUNTER_FLAG_MANAGED_PAIR)) {
-		module_ectx->rx_counter = NULL;
-		module_ectx->tx_counter = NULL;
-		module_ectx->drop_counter = NULL;
-	} else {
-		module_ectx->rx_counter = counter_get_value_handle(
-			cp_module->rx_counter_id, counter_storage
-		);
-		module_ectx->tx_counter = counter_get_value_handle(
-			cp_module->tx_counter_id, counter_storage
-		);
-		module_ectx->drop_counter = counter_get_value_handle(
-			cp_module->drop_counter_id, counter_storage
-		);
-	}
+	module_ectx->rx_counter = counter_get_value_handle(
+		cp_module->rx_counter_id, counter_storage
+	);
+	module_ectx->tx_counter = counter_get_value_handle(
+		cp_module->tx_counter_id, counter_storage
+	);
+	module_ectx->drop_counter = counter_get_value_handle(
+		cp_module->drop_counter_id, counter_storage
+	);
 	module_ectx->reschedule_counter = counter_get_value_handle(
 		cp_module->reschedule_counter_id, counter_storage
 	);

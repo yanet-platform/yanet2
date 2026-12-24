@@ -45,7 +45,6 @@ struct l3b_binding {
 
 struct l3b_echo_group {
 	uint64_t replied;
-	uint64_t binding_epoch;
 	uint8_t family;
 	uint8_t address[16];
 };
@@ -111,8 +110,8 @@ struct module_config {
 	// The accepted identity travels with the immutable configuration.
 	uint8_t incarnation[32];
 	uint8_t mutation_token[32];
-	uint8_t metadata[257];
+
 	uint8_t admission_required;
-	uint8_t *accepted_export;
-	uint64_t export_size;
+
+
 };

@@ -10,7 +10,7 @@ import (
 	"github.com/yanet-platform/yanet2/tests/functional/framework"
 )
 
-// Test_L3B_V2Module exercises publication, cold startup and dataplane loss through the Gateway.
+// Test_L3B_V2Module exercises publication and cold startup through the Gateway.
 func Test_L3B_V2Module(t *testing.T) {
 	withBootedVM(t, func(machine *framework.TestFramework) {
 		machine.Run("Publish_via_Gateway", func(machine *framework.TestFramework, t *testing.T) {
@@ -39,15 +39,13 @@ func Test_L3B_V2Module(t *testing.T) {
 			}
 			require.NoError(t, run("ModulePublication"))
 			// StartYANET leaves the first publication to the guest, unlike RestartYANET.
-			for _, name := range []string{"DataplaneExit", "ColdStart"} {
-				probed := false
-				require.NoError(t, machine.StartYANETWithProbe(dataplane, config, func() error {
-					probed = true
-					return run("StorageReady")
-				}))
-				require.True(t, probed)
-				require.NoError(t, run(name))
-			}
+			probed := false
+			require.NoError(t, machine.StartYANETWithProbe(dataplane, config, func() error {
+				probed = true
+				return run("StorageReady")
+			}))
+			require.True(t, probed)
+			require.NoError(t, run("ColdStart"))
 		})
 	})
 }

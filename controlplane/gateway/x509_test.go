@@ -59,11 +59,11 @@ func newX509AuthConfig(t *testing.T, ca *tlscert.CA) auth.Config {
 	identities := writeTestFile(t, "identities.yaml", "identities:\n"+
 		"  - username: route-operator\n    groups: [operators]\n"+
 		"  - username: l3b-operator\n    groups: [operators]\n"+
-		"  - username: acl-operator\n    groups: [operators]\n"+
+		"  - username: acl-operator\n    groups: [policy]\n"+
 		"  - username: alice\n    groups: [operators]\n")
 	permissions := writeTestFile(t, "permissions.yaml", "permissions:\n"+
 		"  groups:\n    - name: operators\n      permissions: [\"/*/*\"]\n"+
-		"  users:\n    - username: anonymous\n      permissions:\n"+
+		"    - name: policy\n      permissions: [\"/modules.l3b.controlplane.l3bpb.v2.L3bService/ApplyServicePolicy\", \"/controlplane.ynpb.v1.Gateway/ListServices\"]\n  users:\n    - username: anonymous\n      permissions:\n"+
 		"        - \"/controlplane.ynpb.v1.AuthService/IntrospectToken\"\n"+
 		"        - \"/controlplane.ynpb.v1.Gateway/ListServices\"\n")
 	credentials := writeTestFile(t, "basic_auth.yaml", "credentials:\n"+

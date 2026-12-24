@@ -108,7 +108,7 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 	joining := families[0]
 	joining.name = "https"
 	for _, tc := range append(families, joining) {
-		config.Health = append(config.Health, l3b.HealthAssignment{Principal: "l3b-operator", ID: tc.name, VS: tc.name, Revision: "revision", ClockDomain: domain, LeaseMs: 30000,
+		config.Health = append(config.Health, l3b.HealthAssignment{ID: tc.name, VS: tc.name, Revision: "revision", ClockDomain: domain, LeaseMs: 30000,
 			Checks: []l3b.HealthCheck{{ID: "probe", Retries: new(uint8(0)), MaxAgeMs: 30000}}})
 	}
 	config.Policy.SessionDefaultSlots = new(uint32(60))
@@ -842,9 +842,8 @@ func Test_L3BModule_FlowIdentity(t *testing.T) {
 	require.Len(t, rows, 3)
 }
 
-// Test_L3BModule_RestartRevokesPinnedTraffic verifies that takeover revokes
-// traffic before the old configuration can be reclaimed.
-func Test_L3BModule_RestartRevokesPinnedTraffic(t *testing.T) {
+// Test_L3BModule_ReplacePinnedTraffic checks that replacing the service starts with an empty session table.
+func Test_L3BModule_ReplacePinnedTraffic(t *testing.T) {
 	dataplane := nativeDataplane(t)
 	options := []cpconfig.UpdateOption{cpconfig.WithDelivery(dataplane.Deliver)}
 	config := objectshm.VirtualServiceConfig{
@@ -906,8 +905,8 @@ func Test_L3BModule_RestartRevokesPinnedTraffic(t *testing.T) {
 	successor, err := agent.Attach(dataplane.Instance(), "l3b", uint64(16*datasize.MB))
 	require.NoError(t, err)
 	require.Equal(t, 1, superseded())
-	// The old pin cannot certify health for the new owner.
-	forwarded(true)
+	// Attaching alone does not replace the published service.
+	forwarded(false)
 
 	replacement := publish(successor)
 	sessions, next, _, err := replacement.ReadSessions(successor.Instance, 0, 100)

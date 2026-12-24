@@ -18,14 +18,6 @@ struct cp_counter_storage {
 	struct counter_tag tags[MAX_TAG_COUNT];
 	size_t tag_count;
 	struct counter_storage *storage;
-	// Generation of the last change to the set of module positions.
-	uint64_t position_epoch;
-	uint64_t position_count;
-	// One-based indices built after the final registration on worker zero.
-	uint32_t position_bucket;
-	uint32_t position_next;
-	// Non-owning link to this worker's execution context for a module path.
-	struct module_ectx *position_context;
 };
 
 // Items are addressed by their position in the items array; the index
@@ -68,13 +60,6 @@ cp_config_counter_storage_registry_find(
 	const struct counter_tag *tags,
 	size_t tag_count,
 	yanet_error **err
-);
-
-// Look up a registered position using its already normalized tags.
-struct cp_counter_storage *
-cp_counter_storage_previous(
-	struct cp_config_counter_storage_registry *registry,
-	const struct cp_counter_storage *current
 );
 
 // Resolve the storage registered under exactly the passed tag list, or

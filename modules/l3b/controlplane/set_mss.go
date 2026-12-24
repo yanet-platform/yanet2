@@ -7,7 +7,6 @@ import (
 	"slices"
 	"syscall"
 	"time"
-	"unsafe"
 
 	"gopkg.in/yaml.v3"
 
@@ -15,7 +14,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
-	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	"github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bshm"
 )
 
@@ -60,44 +58,16 @@ func mssLimits(steps []MSSStep) (mssSettings, error) {
 	return limits, nil
 }
 
-// A restart must not silently change a step already serving traffic.
-func (m mssSettings) Check(generation *zone.Generation, options []cpconfig.UpdateOption) error {
-	missing := len(m)
-	for _, entry := range generation.Modules() {
-		if entry.Type != "set_mss" {
-			continue
-		}
-		limit, wanted := m[entry.Name]
-		if entry.Agent != "l3b" && !wanted {
-			continue
-		}
-		module := generation.LookupModule(entry.Type, entry.Name)
-		if !wanted || entry.Agent != "l3b" || module == nil || (*layout.SetMssConfig)(unsafe.Pointer(module)).Limit != limit {
-			return fmt.Errorf("set_mss %q conflicts with accepted configuration", entry.Name)
-		}
-		missing--
-	}
-	if missing > 0 && generation.Gen != nil {
-		if dp := generation.Gen.DpConfig.Get(); dp != nil && dp.ExternalWorkerRounds && !cpconfig.HasDelivery(options) {
-			return cpconfig.ErrNeedsDelivery
-		}
-	}
-	return nil
-}
-
 // A writer can lose ownership while the workers acknowledge the publication.
 func checkStartupOwner(owner *agent.Agent) error {
 	control := owner.Instance.Cp
 	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	defer cancel()
 	if !owner.Instance.LockContext(ctx, &control.AgentLock.Locked) {
-		if !owner.Instance.DataplaneAlive() {
-			return zone.ErrNotReady
-		}
 		return syscall.EBUSY
 	}
 	defer shm.UnlockSpin(&control.AgentLock.Locked)
-	if !agent.IsCurrent(control, owner) {
+	if !agent.IsCurrent(control, owner.Agent) {
 		return cpconfig.ErrSupersededOwner
 	}
 	return nil
@@ -108,9 +78,6 @@ func (m mssSettings) Install(owner *agent.Agent, options []cpconfig.UpdateOption
 	defer cancel()
 	generation, err := pinOwner(ctx, owner, true)
 	if err != nil {
-		if !owner.Instance.DataplaneAlive() {
-			return zone.ErrNotReady
-		}
 		if ctx.Err() != nil {
 			return syscall.EBUSY
 		}
@@ -118,8 +85,19 @@ func (m mssSettings) Install(owner *agent.Agent, options []cpconfig.UpdateOption
 	}
 	defer cpconfig.DestroyReleasedIn(owner.Instance, owner.Agent)
 	defer generation.Release()
-	if err := m.Check(generation, options); err != nil {
-		return err
+	if hasRetainedL3B(generation) {
+		return errors.New("retained L3B state requires a cold start")
+	}
+	if len(m) == 0 {
+		return nil
+	}
+	for name := range m {
+		if generation.LookupModule("set_mss", name) != nil {
+			return fmt.Errorf("set_mss %q conflicts with accepted configuration", name)
+		}
+	}
+	if owner.Instance.Dp.ExternalWorkerRounds && !cpconfig.HasDelivery(options) {
+		return cpconfig.ErrNeedsDelivery
 	}
 	var candidates []*layout.CpModule
 	defer func() {
@@ -130,17 +108,11 @@ func (m mssSettings) Install(owner *agent.Agent, options []cpconfig.UpdateOption
 		}
 	}()
 	for name, limit := range m {
-		if generation.LookupModule("set_mss", name) != nil {
-			continue
-		}
 		module, err := l3bshm.NewSetMSS(owner, name, limit)
 		if err != nil {
 			return err
 		}
 		candidates = append(candidates, module)
-	}
-	if len(candidates) == 0 {
-		return nil
 	}
 	check := cpconfig.WithGenerationCheck(func(old, _ *layout.CpConfigGen) error {
 		if old != generation.Gen {
@@ -148,6 +120,6 @@ func (m mssSettings) Install(owner *agent.Agent, options []cpconfig.UpdateOption
 		}
 		return nil
 	})
-	options = append(slices.Clip(options), check, cpconfig.WithCurrentWriter(owner))
+	options = append(slices.Clip(options), check)
 	return cpconfig.UpdateModules(owner.Instance, candidates, options...)
 }
