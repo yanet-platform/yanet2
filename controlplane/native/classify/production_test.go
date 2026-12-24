@@ -153,6 +153,7 @@ func Test_ProductionShaped_ResolvesFirstMatch(t *testing.T) {
 	for idx, ruleset := range loadProductionRulesets(t) {
 		t.Run(fmt.Sprintf("ruleset %d", idx), func(t *testing.T) {
 			memory := mapMemory(t, productionMemorySize)
+			memory.SplitAt(2 << 20)
 			free := shmalloc.FreeSize(&memory.Allocator)
 			holder := commitRatelimitShaped(t, memory, ruleset)
 
@@ -177,6 +178,7 @@ func Benchmark_ProductionShaped(b *testing.B) {
 	for idx, ruleset := range loadProductionRulesets(b) {
 		b.Run(fmt.Sprintf("ruleset %d", idx), func(b *testing.B) {
 			memory := mapMemory(b, productionMemorySize)
+			memory.SplitAt(2 << 20)
 			for b.Loop() {
 				freeRatelimitShaped(memory, commitRatelimitShaped(b, memory, ruleset))
 			}

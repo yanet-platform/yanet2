@@ -134,6 +134,214 @@ func Test_CompileNet6_MatchesReference(t *testing.T) {
 	}
 }
 
+// Test_PrepareNet6_MergedClasses verifies that a merged lookup returns
+// exactly the mapped original class, including gaps and overlapping masks.
+func Test_PrepareNet6_MergedClasses(t *testing.T) {
+	for seed := range uint64(20) {
+		t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) {
+			rules := randomNet6Rules(seed, 24)
+			memory := layOut(make([]byte, memorySize))
+			original := alloc[layout.ClassifyAttrNet6](memory)
+			merged := alloc[layout.ClassifyAttrNet6](memory)
+			free := shmalloc.FreeSize(&memory.Allocator)
+			compiled, err := classify.CompileNet6(rules, original, &memory.Entity, "original")
+			require.NoError(t, err)
+			pending, err := classify.PrepareNet6(rules, merged, &memory.Entity, "merged")
+			require.NoError(t, err)
+			require.Equal(t, compiled.Stage().MaxValue(), pending.Stage().MaxValue())
+			outputs := make([]uint32, compiled.Stage().MaxValue()+1)
+			for idx := range outputs {
+				outputs[idx] = uint32(idx % (1 + int(seed%5)))
+			}
+			require.NoError(t, pending.Commit(outputs))
+
+			before, after := classifytest.ReadNet6(original), classifytest.ReadNet6(merged)
+			for _, key := range classifytest.Net6Keys(rules) {
+				if want, got := outputs[before.Class(key)], after.Class(key); got != want {
+					t.Fatalf("key %v: got class %d, want %d", key, got, want)
+				}
+			}
+			if seed%5 == 0 {
+				require.Zero(t, merged.Comb.Words.ElemLen)
+			}
+			classify.FreeNet6(merged)
+			classify.FreeNet6(original)
+			require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator))
+		})
+	}
+}
+
+// Test_PrepareNet6_ClassMap verifies that mapped classes fit in 30 bits
+// and that a missing class is rejected before publication.
+func Test_PrepareNet6_ClassMap(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		classes []uint32
+		invalid bool
+	}{
+		{name: "missing class", classes: []uint32{}, invalid: true},
+		{name: "largest direct class", classes: []uint32{classify.Net6RowMark - 1}},
+		{name: "row tag", classes: []uint32{classify.Net6RowMark}, invalid: true},
+		{name: "leaf tag", classes: []uint32{1 << 31}, invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			memory := layOut(make([]byte, memorySize))
+			attr := alloc[layout.ClassifyAttrNet6](memory)
+			pending, err := classify.PrepareNet6(nil, attr, &memory.Entity, "net6")
+			require.NoError(t, err)
+
+			err = pending.Commit(tc.classes)
+			if tc.invalid {
+				require.ErrorIs(t, err, classify.ErrInvalidRule)
+				requireZeroed(t, attr, "the attribute")
+				return
+			}
+			require.NoError(t, err)
+			defer classify.FreeNet6(attr)
+			require.Equal(t, tc.classes[0], classifytest.ReadNet6(attr).Class(classifytest.Net6Key{}))
+		})
+	}
+}
+
+// Test_PrepareNet6_MergedPages verifies that each pair of rows and
+// columns becomes one representative, including the last partial page.
+func Test_PrepareNet6_MergedPages(t *testing.T) {
+	const count = 513
+	rules := make([]classify.Net6Rule, 2*count)
+	for idx := range rules {
+		high := uint64(idx + 1)
+		low := uint64(2*(idx/2) + 1)
+		rules[idx].Networks = []classify.Net6Network{
+			net6Network(high, 64, low, 64),
+			net6Network(high, 64, low+1, 64),
+		}
+	}
+	memory := layOut(make([]byte, memorySize))
+	memory.SplitAt(4096)
+	attr := alloc[layout.ClassifyAttrNet6](memory)
+	free := shmalloc.FreeSize(&memory.Allocator)
+	pending, err := classify.PrepareNet6(rules, attr, &memory.Entity, "net6")
+	require.NoError(t, err)
+	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator))
+	stage := pending.Stage()
+	outputs := make([]uint32, stage.MaxValue()+1)
+	for idx, group := range stage.RuleGroups() {
+		outputs[stage.Group(group)[0]] = uint32(idx/2 + 1)
+	}
+	require.NoError(t, pending.Commit(outputs))
+	require.EqualValues(t, count, attr.Rows)
+	require.EqualValues(t, count+1, attr.Columns)
+	require.NotZero(t, attr.PageCount)
+
+	classes := classifytest.ReadNet6(attr)
+	for idx := range rules {
+		high := uint64(idx + 1)
+		for low := uint64(0); low <= 2*count; low++ {
+			var want uint32
+			if low > 0 && (high-1)/2 == (low-1)/2 {
+				want = uint32(idx/2 + 1)
+			}
+			if got := classes.Class(classifytest.Net6Key{Hi: high, Lo: low}); got != want {
+				t.Fatalf("address (%d, %d): got class %d, want %d", high, low, got, want)
+			}
+		}
+	}
+	classify.FreeNet6(attr)
+	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator))
+}
+
+// Test_CompileNet6_SparseRows verifies that a host per row fits in less
+// space than the full table and leaves the other columns unmatched.
+func Test_CompileNet6_SparseRows(t *testing.T) {
+	rules := make([]classify.Net6Rule, 2048)
+	for idx := range rules {
+		host := uint64(idx + 1)
+		rules[idx].Networks = []classify.Net6Network{net6Network(host, 64, host, 64)}
+	}
+	memory := layOut(make([]byte, memorySize))
+	memory.SplitAt(4096)
+	attr := alloc[layout.ClassifyAttrNet6](memory)
+	free := shmalloc.FreeSize(&memory.Allocator)
+	// The directory fits, but the distinct pages exceed this budget.
+	release := nativetest.LeaveOnly(t, &memory.Allocator, 128<<10)
+	_, err := classify.CompileNet6(rules, attr, &memory.Entity, "net6")
+	require.ErrorIs(t, err, shmalloc.ErrNoMemory)
+	requireZeroed(t, attr, "the attribute")
+	release()
+	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator))
+
+	nets, err := classify.CompileNet6(rules, attr, &memory.Entity, "net6")
+	require.NoError(t, err)
+	require.Greater(t, extentCount(&attr.Comb.Words), 1)
+	require.NotZero(t, attr.PageCount)
+	require.Zero(t, attr.WidePages)
+	require.Zero(t, attr.WideClasses)
+
+	stage := nets.Stage()
+	classes := classifytest.ReadNet6(attr)
+	miss := classes.Class(classifytest.Net6Key{})
+	for idx, group := range stage.RuleGroups() {
+		host := uint64(idx + 1)
+		hit := classes.Class(classifytest.Net6Key{Hi: host, Lo: host})
+		require.Equal(t, []uint32{hit}, stage.Group(group))
+		require.NotEqual(t, miss, hit)
+		require.Equal(t, miss, classes.Class(classifytest.Net6Key{Hi: host, Lo: host + 1}))
+	}
+	classify.FreeNet6(attr)
+	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator))
+}
+
+// Test_CompileNet6_WideClasses verifies that a class above 65535 reaches
+// its own rule with either narrow or wide page numbers.
+func Test_CompileNet6_WideClasses(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		rows      int
+		dense     bool
+		widePages byte
+	}{
+		{name: "dense", rows: 4, dense: true},
+		{name: "many classes per page", rows: 1},
+		{name: "one class per page", rows: 1 << 16, widePages: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rules := make([]classify.Net6Rule, 1<<16)
+			for idx := range rules {
+				high := uint64(idx%tc.rows + 1)
+				low := uint64(idx/tc.rows + 1)
+				rules[idx].Networks = []classify.Net6Network{net6Network(high, 64, low, 64)}
+			}
+			// A sparse extra row lets pages of misses be shared.
+			if !tc.dense {
+				for low := range uint64(129) {
+					rules[0].Networks = append(rules[0].Networks, net6Network(0, 64, 1<<32+low, 64))
+				}
+			}
+			memory := mapMemory(t, 128<<20)
+			memory.SplitAt(4096)
+			attr := alloc[layout.ClassifyAttrNet6](memory)
+			free := shmalloc.FreeSize(&memory.Allocator)
+			nets, err := classify.CompileNet6(rules, attr, &memory.Entity, "net6")
+			require.NoError(t, err)
+			require.Equal(t, tc.dense, attr.PageCount == 0)
+			require.Equal(t, tc.widePages, attr.WidePages)
+			require.Equal(t, !tc.dense, attr.WideClasses != 0)
+			stage := nets.Stage()
+			require.EqualValues(t, 1<<16, stage.MaxValue())
+			classes := classifytest.ReadNet6(attr)
+			for idx, group := range stage.RuleGroups() {
+				key := classifytest.Net6Key{Hi: uint64(idx%tc.rows + 1), Lo: uint64(idx/tc.rows + 1)}
+				got := classes.Class(key)
+				if want := stage.Group(group); len(want) != 1 || got != want[0] {
+					t.Fatalf("rule %d reaches %v, got %d", idx, want, got)
+				}
+			}
+			classify.FreeNet6(attr)
+			require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator))
+		})
+	}
+}
+
 // Test_CompileNet6_GroupsEqualListsByContent verifies that rules holding
 // one network list and rules holding copies of it, unmasked addresses
 // included, fall into one group.
@@ -200,11 +408,11 @@ func Test_CompileNet6_ExhaustedLeavesAttributeZeroed(t *testing.T) {
 	// sides of it and its own: one row of two cells.
 	cells := 2 * unsafe.Sizeof(uint32(0))
 	extent := unsafe.Sizeof(layout.ShmVmapExtent{})
-	hi := uintptr(compiledAttr.Hi.Pages.ElemLen) * unsafe.Sizeof(layout.LpmPage{})
-	lo := uintptr(compiledAttr.Lo.Pages.ElemLen) * unsafe.Sizeof(layout.LpmPage{})
-	// The requests of the compile in order: the table's context, its cells
-	// and their extent, then each half's pages and their extent.
-	requests := []uintptr{context, cells, extent, hi, extent, lo, extent}
+	hi := uintptr(compiledAttr.Hi.Words.ElemLen) * unsafe.Sizeof(uint32(0))
+	lo := uintptr(compiledAttr.Lo.Words.ElemLen) * unsafe.Sizeof(uint32(0))
+	// Each of the table and both indexes takes a context, a block and
+	// an extent descriptor, in that order.
+	requests := []uintptr{context, cells, extent, context, hi, extent, context, lo, extent}
 	// The compile takes exactly these blocks, so each case below fails at
 	// the request it names.
 	exact := layOut(make([]byte, memorySize))
@@ -220,8 +428,10 @@ func Test_CompileNet6_ExhaustedLeavesAttributeZeroed(t *testing.T) {
 	}{
 		{name: "no room for the table's memory context", failed: 0},
 		{name: "no room for the table's cells", failed: 1},
-		{name: "no room for the high half's tree", failed: 3},
-		{name: "no room for the low half's tree", failed: 5},
+		{name: "no room for the high context", failed: 3},
+		{name: "no room for the high index", failed: 4},
+		{name: "no room for the low context", failed: 6},
+		{name: "no room for the low index", failed: 7},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

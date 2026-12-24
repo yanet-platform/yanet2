@@ -206,4 +206,4 @@ impl LpmKey<16> for Ipv6Addr {
 }
 
 #[cfg(test)]
-pub mod tests;
+mod tests;

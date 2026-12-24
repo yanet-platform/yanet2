@@ -456,10 +456,6 @@ func Test_Assign_Build_MemoryRunsOut_ReturnsMemoryToBaseline(t *testing.T) {
 // Test_Assign_Build_EachLargeRequestRefused_ReturnsMemoryToBaseline verifies
 // that a build refused at any of its allocations gives back all it took and
 // frees nothing it did not allocate.
-//
-// The IPv6 rule's networks need more trie chunks than the compiles before it
-// free, so the sweep fails the IPv6 commit while it builds its first trie,
-// where the classifier's other fields are freed whatever they hold.
 func Test_Assign_Build_EachLargeRequestRefused_ReturnsMemoryToBaseline(t *testing.T) {
 	bed := newBed(t, func(config *nativetest.Config) {
 		config.CPMemory = uint64(256 * datasize.MB)

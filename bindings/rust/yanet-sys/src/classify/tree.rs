@@ -52,10 +52,10 @@ pub trait Node: ShmLayout + sealed::Sealed {
         Self: 'p;
 
     /// The node as the handler's calls read it, made once a generation by
-    /// the context's prepare step: the pages of its prefix tables and the
+    /// the context's prepare step: the pages of its network indexes and the
     /// cells of its value tables resolved and its inputs prepared in turn.
     ///
-    /// Refuses the generation with `EINVAL` for a prefix or value table whose
+    /// Refuses the generation with `EINVAL` for a network index or table whose
     /// blocks do not hold it or whose values have no address.
     fn prepare<'p>(&'p self, cx: &impl PrepareCx<'p>) -> Result<Self::Prepared<'p>, Refusal>;
 }
@@ -102,48 +102,6 @@ impl<'p> NodeRef<'p> for Net4Ref<'p> {
     #[inline]
     fn class(&self, _: &impl Resolve<'p>, addr: [u8; 4]) -> u32 {
         lpm_value(&self.lpm, &addr)
-    }
-}
-
-impl Node for Net6Attr {
-    type Prepared<'p> = Net6Ref<'p>;
-
-    #[inline]
-    fn prepare<'p>(&'p self, cx: &impl PrepareCx<'p>) -> Result<Net6Ref<'p>, Refusal> {
-        Ok(Net6Ref {
-            hi: self.hi.resolve(cx)?,
-            lo: self.lo.resolve(cx)?,
-            comb: self.comb.resolve(cx)?,
-        })
-    }
-}
-
-impl<'p> NodeRef<'p> for Net6Ref<'p> {
-    type Key = [u8; 16];
-
-    fn class(&self, _: &impl Resolve<'p>, addr: [u8; 16]) -> u32 {
-        Net6Ref::class(self, &addr)
-    }
-
-    #[inline]
-    fn classes<T>(&self, _: &impl Resolve<'p>, items: &[T], key: impl Fn(&T) -> Self::Key, classes: &mut [u32]) {
-        let len = items.len().min(classes.len());
-        let (groups, tail) = items[..len].as_chunks::<{ Net6Ref::LANES }>();
-        let (outputs, rest) = classes[..len].as_chunks_mut::<{ Net6Ref::LANES }>();
-        for (group, output) in groups.iter().zip(outputs) {
-            *output = self.window(&group.each_ref().map(&key), group.len());
-        }
-
-        // For one or two addresses, packing a window costs more than
-        // overlapping the walks saves.
-        if tail.len() < 3 {
-            for (class, item) in rest.iter_mut().zip(tail) {
-                *class = Net6Ref::class(self, &key(item));
-            }
-        } else {
-            let keys: [_; Net6Ref::LANES] = array::from_fn(|i| tail.get(i).map_or([0; 16], &key));
-            rest.copy_from_slice(&self.window(&keys, tail.len())[..tail.len()]);
-        }
     }
 }
 
@@ -266,13 +224,11 @@ where
     L: Node,
     R: Node,
 {
-    /// The tree as the handler's calls read it, made once a generation by
-    /// the context's prepare step: every node of it prepared, the pages of
-    /// its prefix tables and the cells of its value tables and of its rule
-    /// table resolved.
+    /// Prepares the tree once per generation, resolving the network indexes,
+    /// value tables and rule table of every node.
     ///
-    /// Refuses the generation with `EINVAL` for a prefix, value or rule table
-    /// whose blocks do not hold it or whose values have no address.
+    /// Refuses the generation with `EINVAL` for an index or table whose
+    /// blocks do not hold it or whose values have no address.
     #[inline]
     pub fn prepare<'p>(
         &'p self,

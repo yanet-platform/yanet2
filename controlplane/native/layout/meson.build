@@ -91,6 +91,7 @@ if native_layout_archs.has_key(host_machine.cpu_family()) and import('fs').is_sa
     'rule_table',
     'classify_attr_line',
     'classify_attr_net4',
+    'classify_net6_array',
     'classify_attr_net6',
     'classify_attr_device',
     'classify_attr_port',
