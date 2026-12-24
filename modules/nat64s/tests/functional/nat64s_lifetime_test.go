@@ -389,11 +389,7 @@ func Test_NAT64s_Lifetime_TCP_WanEntryAnsweredAloneAgesAsEstablished(t *testing.
 	nat64s := setupNAT64s(t, sessionConfig())
 	oneOutput(t, nat64s.lanRound(t, clientSegment(t, tcpFlags{syn: true})))
 
-	lan := nat64s.sessions.Tables()[0]
-	layer := takeLanLayerOff(nat64s)
-	nat64s.advanceTo(t, startTime.Add(200*time.Millisecond))
-	allDropped(t, nat64s.wanRound(t, remoteSegment(t, tcpFlags{syn: true, ack: true})), 1)
-	lan.Head.Set(layer)
+	remoteWithoutLan(t, nat64s, 200*time.Millisecond, tcpFlags{syn: true, ack: true})
 
 	ackedAt := startTime.Add(100 * time.Second)
 	nat64s.advanceTo(t, ackedAt)
@@ -419,11 +415,7 @@ func Test_NAT64s_Lifetime_TCP_WanEntryClosedAloneTakesTheClosedTimeout(t *testin
 	nat64s.advanceTo(t, answeredAt)
 	oneOutput(t, nat64s.wanRound(t, remoteSegment(t, tcpFlags{syn: true, ack: true})))
 
-	lan := nat64s.sessions.Tables()[0]
-	layer := takeLanLayerOff(nat64s)
-	nat64s.advanceTo(t, startTime.Add(400*time.Millisecond))
-	allDropped(t, nat64s.wanRound(t, remoteSegment(t, tcpFlags{ack: true, fin: true})), 1)
-	lan.Head.Set(layer)
+	remoteWithoutLan(t, nat64s, 400*time.Millisecond, tcpFlags{ack: true, fin: true})
 
 	shutAt := startTime.Add(100 * time.Second)
 	nat64s.advanceTo(t, shutAt)
