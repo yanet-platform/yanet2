@@ -123,7 +123,7 @@ func Test_Gateway_L3BNativeHealth(t *testing.T) {
 		Scheduler:       pb.Scheduler_SCHEDULER_HASH.Enum(),
 		SourceBaseIpv4:  []byte{192, 0, 2, 30},
 		MaxSessionSlots: new(uint32(1024)),
-		Reals:           pb.NewRealList([]*pb.Real{{Key: &pb.RealKey{DestinationAddress: []byte{192, 0, 2, 1}, Port: new(uint32(0))}}}),
+		Reals:           &pb.RealList{Members: []*pb.Real{{Key: &pb.RealKey{DestinationAddress: []byte{192, 0, 2, 1}, Port: new(uint32(0))}}}},
 	}
 	created, err := client.CreateVirtualService(ctx, &pb.CreateVirtualServiceRequest{
 		Vs:                  service,
