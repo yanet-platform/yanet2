@@ -71,6 +71,8 @@ type rulePainter struct {
 	Columns [][]uint32
 	// FirstRules holds the first rule of every member pair.
 	FirstRules []uint32
+	// Cutoff holds the first competing rule per row, if any.
+	Cutoff []uint32
 	// PaintedIn stamps every right group with the paint that painted it
 	// last.
 	PaintedIn []uint32
@@ -130,13 +132,15 @@ func (m *Stage) newRulePainter(right *Stage, members []bool) *rulePainter {
 		Pairs:      pairs,
 		Columns:    columns,
 		FirstRules: firstRules,
+		Cutoff:     m.cutoff,
 		PaintedIn:  make([]uint32, right.GroupCount()),
 	}
 }
 
 // Covered reports whether a member pair covers a left value.
 func (m *rulePainter) Covered(value uint32) bool {
-	return len(m.Covering.Get(value)) != 0
+	pairs := m.Covering.Get(value)
+	return len(pairs) != 0 && (m.Cutoff == nil || m.FirstRules[pairs[0]] < m.Cutoff[value])
 }
 
 // Paint writes the first rule of the pairs covering a left value into the
@@ -151,6 +155,10 @@ func (m *rulePainter) Paint(value uint32, row *ruleRow) uint32 {
 	}
 	hash := uint32(0)
 	for _, pair := range m.Covering.Get(value) {
+		// Pairs are ordered by first rule, so the rest lose as well.
+		if m.Cutoff != nil && m.FirstRules[pair] >= m.Cutoff[value] {
+			break
+		}
 		// The cells of a right group painted in this row already hold an
 		// earlier or the same rule.
 		group := m.Pairs[pair].Right

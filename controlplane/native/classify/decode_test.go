@@ -637,3 +637,34 @@ func Test_Decode_CoreComposedAgreesWithFlat(t *testing.T) {
 	}
 	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the allocator's free bytes")
 }
+
+// Test_Stage_BeforeKeepsEarliestBound verifies that competing paths
+// compose by priority without changing the original stage.
+func Test_Stage_BeforeKeepsEarliestBound(t *testing.T) {
+	devices, err := classify.CompileDevice(make([]classify.DeviceRule, 3))
+	require.NoError(t, err)
+	original := devices.Stage()
+	first, err := original.Before([]bool{false, true, false})
+	require.NoError(t, err)
+	both, err := first.Before([]bool{false, false, true})
+	require.NoError(t, err)
+	cases := []struct {
+		name    string
+		stage   *classify.Stage
+		members []bool
+		want    uint32
+	}{
+		{"original accepts the competing rule", original, []bool{false, true, false}, 1},
+		{"tie with the earlier path is hidden", both, []bool{false, true, false}, classify.InvalidRule},
+		{"earlier candidate survives", both, []bool{true, false, false}, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			memory := layOut(make([]byte, memorySize))
+			line := alloc[layout.Vline](memory)
+			require.NoError(t, tc.stage.Decode(tc.members, line, &memory.Entity.MemoryContext, "rules"))
+			defer classify.FreeDecode(line)
+			require.Equal(t, []uint32{tc.want}, classifytest.Values(line))
+		})
+	}
+}

@@ -9,6 +9,23 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
 )
 
+// Before returns a copy whose terminal lookups only report rules earlier
+// than the first matching member of a competing path.
+//
+// The bound applies to a decode or to the left side of a rule table.
+// Ordinary joins still use the full rule membership.
+func (m Stage) Before(members []bool) (*Stage, error) {
+	rules, err := m.ruleMap(members)
+	if err != nil {
+		return nil, err
+	}
+	for idx, bound := range m.cutoff {
+		rules[idx] = min(bound, rules[idx])
+	}
+	m.cutoff = rules
+	return &m, nil
+}
+
 // Decode writes the rule map of the stage into a value line in shared
 // memory.
 //
@@ -80,7 +97,7 @@ func (m *Stage) ruleMap(members []bool) ([]uint32, error) {
 		}
 		decoded[group] = true
 		for _, value := range m.group(group) {
-			if rules[value] == InvalidRule {
+			if rules[value] == InvalidRule && (m.cutoff == nil || uint32(rule) < m.cutoff[value]) {
 				rules[value] = uint32(rule)
 			}
 		}
