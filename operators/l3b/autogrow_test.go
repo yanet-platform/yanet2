@@ -24,6 +24,7 @@ type growthServer struct {
 	ceiling         uint32
 	changed         bool
 	oversizedCursor bool
+	repeatedCursor  bool
 	failure         codes.Code
 	readback        func(*pb.VirtualService, *pb.AcceptedVersion) uint32
 	reads           atomic.Int32
@@ -103,6 +104,11 @@ func (m *growthServer) GetVirtualService(_ context.Context, req *pb.GetVirtualSe
 		p.Offset = 1
 		p.Chunk = body[1:]
 		p.Complete = true
+		if m.repeatedCursor {
+			p.Chunk = body[1:2]
+			p.Complete = false
+			p.NextCursor = req.Cursor
+		}
 		if m.changed {
 			p.Accepted.Token = []byte("changed")
 		}
@@ -148,6 +154,8 @@ func Test_AutoGrowOnce_Admission(t *testing.T) {
 		{"deleted incarnation", nil, nil, 256, false, codes.OK, false},
 		{"missing cleanup", new(uint32(64)), nil, 256, false, codes.OK, false},
 		{"mixed versions", new(uint32(64)), nil, 256, true, codes.Aborted, false},
+		{"export over budget", new(uint32(64)), nil, 256, false, codes.ResourceExhausted, false},
+		{"repeated cursor", new(uint32(64)), nil, 256, false, codes.DataLoss, false},
 		{"oversized cursor", new(uint32(64)), nil, 256, false, codes.DataLoss, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -155,6 +163,7 @@ func Test_AutoGrowOnce_Admission(t *testing.T) {
 				runtime:         &pb.VsRuntime{FrontSlots: 64, FrontOccupiedSlots: tc.occupied, BackSlots: tc.back},
 				ceiling:         tc.ceiling,
 				changed:         tc.changed,
+				repeatedCursor:  tc.name == "repeated cursor",
 				oversizedCursor: tc.name == "oversized cursor",
 			}
 			if tc.name != "missing cleanup" {
@@ -171,10 +180,16 @@ func Test_AutoGrowOnce_Admission(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
+			if tc.name == "export over budget" {
+				ctx = l3boperator.WithExportBudget(ctx, 1)
+			}
 			v, err := l3boperator.AutoGrowOnce(ctx, s.client(t), "vs", []byte("inc"), 75)
 			require.Equal(t, tc.code, status.Code(err), "%v", err)
 			require.Equal(t, tc.grow, v != nil)
-			if s.oversizedCursor {
+			if s.repeatedCursor {
+				require.EqualValues(t, 2, s.exports.Load())
+			}
+			if s.oversizedCursor || tc.name == "export over budget" {
 				require.EqualValues(t, 1, s.exports.Load())
 			}
 			if s.runtime.GetCleanup().GetAvailability() != pb.Availability_AVAILABILITY_NOT_APPLICABLE {

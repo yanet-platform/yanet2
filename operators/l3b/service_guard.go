@@ -32,11 +32,6 @@ func DeleteEmptyOwnedService(ctx context.Context, client pb.L3BServiceClient, de
 	return err
 }
 
-func acceptedParent(ctx context.Context, client pb.L3BServiceClient, name string) (*pb.AcceptedVersion, error) {
-	_, version, err := ReadParent(ctx, client, name)
-	return version, err
-}
-
 func ReadParent(ctx context.Context, client pb.L3BServiceClient, name string) (*pb.ServiceState, *pb.AcceptedVersion, error) {
 	body, version, err := readExport(ctx, 2, func(cursor []byte) (*pb.SnapshotPage, error) {
 		var trailer metadata.MD
@@ -58,7 +53,7 @@ func checkEmptyOwnedService(ctx context.Context, client pb.L3BServiceClient, dec
 		decision.Owned == nil || decision.Owned.Validate() != nil || current == nil || !current(decision) {
 		return errIncomplete
 	}
-	version, err := acceptedParent(ctx, client, decision.Name)
+	_, version, err := ReadParent(ctx, client, decision.Name)
 	if err != nil {
 		return err
 	}

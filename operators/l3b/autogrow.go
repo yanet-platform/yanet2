@@ -86,7 +86,7 @@ func autoGrowOnce(ctx context.Context, client pb.L3BServiceClient, ref *pb.Objec
 		// A lost reply can leave the quorum scan holding a pre-growth token.
 		switch status.Code(err) {
 		case codes.Unavailable, codes.DeadlineExceeded, codes.Unknown, codes.DataLoss:
-			current, version, failure := acceptedPages(ctx, func(cursor []byte) (*pb.SnapshotPage, error) {
+			current, version, failure := readExport(ctx, 1, func(cursor []byte) (*pb.SnapshotPage, error) {
 				reply, failure := client.GetVirtualService(ctx, &pb.GetVirtualServiceRequest{Name: name, Cursor: cursor})
 				return reply.GetPage(), failure
 			})
@@ -106,11 +106,8 @@ func autoGrowOnce(ctx context.Context, client pb.L3BServiceClient, ref *pb.Objec
 }
 
 func growthExport(ctx context.Context, client pb.L3BServiceClient, observed *pb.VsStatusPage) ([]byte, error) {
-	request := &pb.GetVirtualServiceRequest{Name: observed.GetVs().GetName()}
-	var body []byte
-	var total uint64
-	for {
-		response, err := client.GetVirtualService(ctx, request)
+	body, _, err := readExport(ctx, 1, func(cursor []byte) (*pb.SnapshotPage, error) {
+		response, err := client.GetVirtualService(ctx, &pb.GetVirtualServiceRequest{Name: observed.GetVs().GetName(), Cursor: cursor})
 		if err != nil {
 			return nil, err
 		}
@@ -119,25 +116,13 @@ func growthExport(ctx context.Context, client pb.L3BServiceClient, observed *pb.
 		if !bytes.Equal(version.GetIncarnation(), observed.GetVs().GetIncarnation()) || !bytes.Equal(version.GetToken(), observed.GetAcceptedToken()) {
 			return nil, status.Error(codes.Aborted, "VS changed between status and export")
 		}
-		if len(body) == 0 {
-			total = page.GetTotalBytes()
-			if total > exportBudget(ctx) {
-				return nil, status.Error(codes.ResourceExhausted, "VS export exceeds the configured byte limit")
-			}
+		if len(cursor) == 0 && page.GetTotalBytes() > exportBudget(ctx) {
+			return nil, status.Error(codes.ResourceExhausted, "VS export exceeds the configured byte limit")
 		}
-		if page.GetEncodingVersion() != 1 || page.GetTotalBytes() != total || page.GetOffset() != uint64(len(body)) ||
-			len(page.GetChunk()) == 0 || uint64(len(page.GetChunk())) > total-page.GetOffset() {
-			return nil, status.Error(codes.DataLoss, "invalid VS export page")
-		}
-		body = append(body, page.GetChunk()...)
-		if page.GetComplete() != (uint64(len(body)) == total) || page.GetComplete() != (len(page.GetNextCursor()) == 0) ||
-			len(page.GetNextCursor()) > maxCursorBytes {
-			return nil, status.Error(codes.DataLoss, "invalid VS export boundary")
-		}
-		if page.GetComplete() {
-			break
-		}
-		request.Cursor = page.GetNextCursor()
+		return page, nil
+	})
+	if err == errIncomplete {
+		return nil, status.Error(codes.DataLoss, "invalid VS export page")
 	}
-	return body, nil
+	return body, err
 }
