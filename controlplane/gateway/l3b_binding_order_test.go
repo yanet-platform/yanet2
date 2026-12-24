@@ -18,6 +18,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/yanet-platform/yanet2/common/go/testutils/tlscert"
@@ -124,13 +125,13 @@ services:
 			Scheduler:       pb.Scheduler_SCHEDULER_HASH.Enum(),
 			SourceBaseIpv4:  []byte{192, 0, 2, 30},
 			MaxSessionSlots: new(uint32(1024)),
-			Reals:           pb.NewRealList([]*pb.Real{{Key: &pb.RealKey{DestinationAddress: []byte{192, 0, 2, 1}}}}),
+			Reals:           &pb.RealList{Members: []*pb.Real{{Key: &pb.RealKey{DestinationAddress: []byte{192, 0, 2, 1}}}}},
 		}
 		created, err := client.CreateVirtualService(ctx, &pb.CreateVirtualServiceRequest{
 			Vs: service, Permit: permit(pb.Kind_KIND_VIRTUAL_SERVICE, name), InitialSessionSlots: new(uint32(64)),
 		})
 		require.NoError(t, err)
-		links[name] = gatewayLinks(t, client, service.Parent).Items()[0]
+		links[name] = gatewayLinks(t, client, service.Parent).GetMembers()[0]
 		refs[name] = &pb.ObjectRef{Name: name, Incarnation: created.Accepted.Incarnation}
 		if name == "X" {
 			continue
@@ -159,9 +160,9 @@ services:
 	}
 	var excluded [][]byte
 	bindings := func(names ...string) *pb.ModuleConfig {
-		value := &pb.ModuleConfig{Name: "test", Metadata: new("shared"), Services: pb.NewServiceList(nil), ExcludedVips: excluded}
+		value := &pb.ModuleConfig{Name: "test", Metadata: "shared", Services: &pb.ServiceList{}, ExcludedVips: excluded}
 		for _, name := range names {
-			value.Services = pb.NewServiceList(append(value.Services.Items(), links[name]))
+			value.Services.Members = append(value.Services.Members, links[name])
 		}
 		return value
 	}
@@ -262,6 +263,14 @@ services:
 	require.NoError(t, err)
 	excluded = [][]byte{rows[0].VIP.AsSlice(), rows[1].VIP.AsSlice()}
 	only := check("C1")
+	legacy := bindings()
+	member, err := proto.Marshal(links["C1"])
+	require.NoError(t, err)
+	items := protowire.AppendBytes(protowire.AppendTag(nil, 1, protowire.BytesType), member)
+	legacy.Services.ProtoReflect().SetUnknown(protowire.AppendBytes(protowire.AppendTag(nil, 2, protowire.BytesType), items))
+	_, err = client.UpdateModuleConfig(ctx, &pb.UpdateModuleConfigRequest{Config: legacy, ExpectedToken: only.Token})
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	require.True(t, proto.Equal(only, check("C1")))
 	publication, err := client.GetModuleConfigStatus(ctx, &pb.GetModuleConfigStatusRequest{Name: "test"})
 	require.NoError(t, err)
 	unknown, err := client.UpdateModuleConfig(ctx, &pb.UpdateModuleConfigRequest{
@@ -354,5 +363,5 @@ func gatewayLinks(t *testing.T, c pb.L3BServiceClient, parent *pb.ObjectRef) *pb
 	r, err := c.ListVirtualServices(t.Context(), &pb.ListVirtualServicesRequest{Parent: parent})
 	require.NoError(t, err)
 	require.True(t, r.Page.Complete)
-	return pb.NewServiceList([]*pb.ServiceBinding{{Service: parent, MembershipRevision: r.Page.MembershipRevision}})
+	return &pb.ServiceList{Members: []*pb.ServiceBinding{{Service: parent, MembershipRevision: r.Page.MembershipRevision}}}
 }

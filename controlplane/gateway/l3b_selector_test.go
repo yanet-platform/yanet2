@@ -145,7 +145,7 @@ func checkPublishedSelector(t *testing.T, checkWLC, checkSwitch bool) {
 	require.NoError(t, err)
 	_, err = client.ApplyServicePolicy(ctx, &pb.ApplyServicePolicyRequest{Service: &pb.ObjectRef{Name: "parent", Incarnation: parent.Accepted.Incarnation}, ExpectedToken: parent.Accepted.Token, Policy: &pb.PolicyBinding{PolicyRef: &pb.PolicyRef{Source: "test", Key: "allow"}, Revision: "1", Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}}}}})
 	require.NoError(t, err)
-	service := &pb.VirtualService{Name: assignment.VS, Parent: &pb.ObjectRef{Name: "parent", Incarnation: parent.GetAccepted().GetIncarnation()}, Key: &pb.VsKey{Vip: []byte{192, 0, 2, 20}, Protocol: pb.Transport_TRANSPORT_UDP.Enum(), Port: new(uint32(80))}, Scheduler: pb.Scheduler_SCHEDULER_WRR.Enum(), SourceBaseIpv4: []byte{192, 0, 2, 30}, MaxSessionSlots: new(uint32(1024)), Reals: pb.NewRealList(members)}
+	service := &pb.VirtualService{Name: assignment.VS, Parent: &pb.ObjectRef{Name: "parent", Incarnation: parent.GetAccepted().GetIncarnation()}, Key: &pb.VsKey{Vip: []byte{192, 0, 2, 20}, Protocol: pb.Transport_TRANSPORT_UDP.Enum(), Port: new(uint32(80))}, Scheduler: pb.Scheduler_SCHEDULER_WRR.Enum(), SourceBaseIpv4: []byte{192, 0, 2, 30}, MaxSessionSlots: new(uint32(1024)), Reals: &pb.RealList{Members: members}}
 	created, err := client.CreateVirtualService(ctx, &pb.CreateVirtualServiceRequest{Vs: service, Permit: prepare(pb.Kind_KIND_VIRTUAL_SERVICE, service.Name), InitialSessionSlots: new(uint32(64))})
 	require.NoError(t, err)
 	ref := &pb.ObjectRef{Name: service.Name, Incarnation: created.GetAccepted().GetIncarnation()}
@@ -205,9 +205,9 @@ func checkPublishedSelector(t *testing.T, checkWLC, checkSwitch bool) {
 	replace := func(mode pb.Scheduler, order string) {
 		t.Helper()
 		service.Scheduler = mode.Enum()
-		service.Reals = pb.NewRealList(nil)
+		service.Reals = &pb.RealList{}
 		for _, label := range order {
-			service.Reals = pb.NewRealList(append(service.Reals.Items(), members[label-'A']))
+			service.Reals.Members = append(service.Reals.Members, members[label-'A'])
 		}
 		result, err := client.UpdateVirtualService(ctx, &pb.UpdateVirtualServiceRequest{Vs: service, ExpectedToken: token})
 		require.NoError(t, err)
@@ -239,7 +239,7 @@ func checkPublishedSelector(t *testing.T, checkWLC, checkSwitch bool) {
 			servers := unsafe.Slice(working.RealServers.Get(), 3)
 			var order, vector []byte
 			for idx := range servers {
-				label := service.Reals.Items()[idx].Key.DestinationAddress[3] - 1
+				label := service.Reals.GetMembers()[idx].Key.DestinationAddress[3] - 1
 				require.Equal(t, refs[label].Incarnation, servers[idx].Incarnation[:])
 				order = append(order, 'A'+label)
 			}
@@ -648,7 +648,7 @@ func checkPublishedSelector(t *testing.T, checkWLC, checkSwitch bool) {
 			paired()
 			deliveries++
 		}
-		slices.Reverse(service.Reals.Items())
+		slices.Reverse(service.Reals.GetMembers())
 		reordered, err := publisher.UpdateVirtualService(ctx, &pb.UpdateVirtualServiceRequest{Vs: service, ExpectedToken: grown.Accepted.Token})
 		beforeDelivery = nil
 		require.NoError(t, err)

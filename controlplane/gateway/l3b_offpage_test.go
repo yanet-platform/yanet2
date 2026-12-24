@@ -95,10 +95,10 @@ func Test_Gateway_L3BOffPageReadiness(t *testing.T) {
 		SourceBaseIpv4:  []byte{192, 0, 2, 30},
 		Scheduler:       pb.Scheduler_SCHEDULER_HASH.Enum(),
 		MaxSessionSlots: new(uint32(1024)),
-		Reals: pb.NewRealList([]*pb.Real{
+		Reals: &pb.RealList{Members: []*pb.Real{
 			{Key: &pb.RealKey{DestinationAddress: []byte{192, 0, 2, 1}}},
 			{Key: &pb.RealKey{DestinationAddress: []byte{192, 0, 2, 2}}},
-		}),
+		}},
 	}
 	created, err := client.CreateVirtualService(ctx, &pb.CreateVirtualServiceRequest{
 		Vs: service, Permit: permit(pb.Kind_KIND_VIRTUAL_SERVICE, service.Name), InitialSessionSlots: new(uint32(64)),
@@ -137,7 +137,7 @@ func Test_Gateway_L3BOffPageReadiness(t *testing.T) {
 	}
 	initial := read(nil, false)
 	real := read(initial.End.NextCursor, false).Reals[0].Real
-	require.True(t, proto.Equal(service.Reals.Items()[1].Key, real.Key))
+	require.True(t, proto.Equal(service.Reals.GetMembers()[1].Key, real.Key))
 	enabled, err := client.UpdateRealServerState(ctx, &pb.UpdateRealServerStateRequest{
 		Name: ref.Name, ExpectedToken: created.Accepted.Token, Targets: []*pb.SetState{{Real: real, Enabled: new(true)}},
 	})
