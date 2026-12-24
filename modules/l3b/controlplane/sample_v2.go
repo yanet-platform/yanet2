@@ -387,7 +387,7 @@ func (m *ModulePublisher) recompute(ctx context.Context, name string) error {
 	var attempt *sampleContext
 	publish := func(next *adaptiveState) error {
 		body := view.Export
-		_, err := m.publishRecord(ctx, generation, pb.Kind_KIND_VIRTUAL_SERVICE, name, record.Incarnation[:], body, nil, nil, next, attempt)
+		_, err := m.publishVirtual(ctx, generation, name, record.Incarnation[:], body, virtualUpdate{Sample: next, Attempt: attempt})
 		return err
 	}
 	prior := m.adaptive[name]

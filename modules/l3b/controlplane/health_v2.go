@@ -336,7 +336,7 @@ func (m *ModulePublisher) publishHealth(ctx context.Context, next *healthStream,
 	if publication == nil {
 		return nil, status.Error(codes.ResourceExhausted, "generation exhausted")
 	}
-	_, err = m.publishRecord(ctx, generation, pb.Kind_KIND_VIRTUAL_SERVICE, next.VS, page.GetAccepted().GetIncarnation(), page.GetChunk(), nil, next, nil, nil)
+	_, err = m.publishVirtual(ctx, generation, next.VS, page.GetAccepted().GetIncarnation(), page.GetChunk(), virtualUpdate{Observation: next})
 	if err != nil {
 		return nil, err
 	}

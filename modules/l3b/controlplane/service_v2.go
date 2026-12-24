@@ -36,7 +36,7 @@ func (m *ServiceV2) ValidatesUnaryRequests() bool {
 
 // BeforeRequestValidation preserves availability error precedence at the Gateway.
 func (m *ServiceV2) BeforeRequestValidation() error {
-	if publisher, ok := m.L3BServiceServer.(interface{ AvailabilityError() error }); ok {
+	if publisher, ok := m.L3BServiceServer.(interface{ AvailabilityError() error }); ok && !m.ValidatesUnaryRequests() {
 		return publisher.AvailabilityError()
 	}
 	return nil

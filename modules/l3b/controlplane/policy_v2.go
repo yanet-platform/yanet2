@@ -46,16 +46,12 @@ func (m *ModulePublisher) UpdateService(ctx context.Context, r *pb.UpdateService
 	}
 	defer m.release()
 	defer m.finishWrite(ctx, g)
-	page, err := m.acceptedPage(g, pb.Kind_KIND_SERVICE, r.Name)
+	page, current, err := m.acceptedService(g, r.Name)
 	if err != nil {
 		return nil, err
 	}
 	if !bytes.Equal(page.Accepted.Token, r.ExpectedToken) {
 		return nil, status.Error(codes.Aborted, "stale Service token")
-	}
-	current, err := pb.DecodeServiceState(page.Chunk)
-	if err != nil {
-		return nil, publicationError(err)
 	}
 	if proto.Equal(current.PolicyRef, r.PolicyRef) {
 		return &pb.UpdateServiceResponse{Accepted: page.Accepted}, nil
@@ -64,7 +60,7 @@ func (m *ModulePublisher) UpdateService(ctx context.Context, r *pb.UpdateService
 	if err != nil {
 		return nil, publicationError(err)
 	}
-	accepted, err := m.publishAccepted(ctx, g, pb.Kind_KIND_SERVICE, r.Name, page.Accepted.Incarnation, body, nil)
+	accepted, err := m.publishService(ctx, g, r.Name, page.Accepted.Incarnation, body, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -90,13 +86,9 @@ func (m *ModulePublisher) ApplyServicePolicy(ctx context.Context, r *pb.ApplySer
 	}
 	defer m.finishWrite(ctx, g)
 	name := r.Service.Name
-	page, err := m.acceptedPage(g, pb.Kind_KIND_SERVICE, name)
+	page, s, err := m.acceptedService(g, name)
 	if err != nil {
 		return nil, err
-	}
-	s, err := pb.DecodeServiceState(page.Chunk)
-	if err != nil {
-		return nil, publicationError(err)
 	}
 	if !bytes.Equal(page.Accepted.Incarnation, r.Service.Incarnation) || !bytes.Equal(page.Accepted.Token, r.ExpectedToken) || !bytes.Equal(s.PolicyToken, r.ExpectedPolicyToken) || !proto.Equal(s.PolicyRef, r.Policy.PolicyRef) {
 		return nil, status.Error(codes.Aborted, "stale policy target")
@@ -112,7 +104,7 @@ func (m *ModulePublisher) ApplyServicePolicy(ctx context.Context, r *pb.ApplySer
 	if err != nil {
 		return nil, publicationError(err)
 	}
-	if _, err = m.publishAccepted(ctx, g, pb.Kind_KIND_SERVICE, name, page.Accepted.Incarnation, body, nil); err != nil {
+	if _, err = m.publishService(ctx, g, name, page.Accepted.Incarnation, body, nil); err != nil {
 		return nil, err
 	}
 	return &pb.ApplyServicePolicyResponse{PolicyToken: s.PolicyToken}, nil
