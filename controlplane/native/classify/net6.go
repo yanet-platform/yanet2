@@ -37,10 +37,20 @@ type Net6Rule struct {
 	Absent bool
 }
 
-// Net6 is a compiled IPv6 network attribute: the stage a join consumes;
-// the lookups are already in the attribute.
+// Net6 holds the stage of an IPv6 network attribute.
 type Net6 struct {
 	stage Stage
+}
+
+// PendingNet6 holds a compiled IPv6 stage and its table until the
+// consumer determines which output classes it can merge.
+type PendingNet6 struct {
+	Net6
+	attr               *layout.ClassifyAttrNet6
+	entity             *layout.CpEntity
+	name               string
+	hiStarts, loStarts []uint64
+	hiValues, loValues []uint32
 }
 
 // Stage returns the stage a join consumes, a copy, so the compile keeps
@@ -107,6 +117,21 @@ func (m network6) IsAny() bool {
 // region is the set of networks covering a cell of the two, found by a
 // sweep over the high half and numbered in the order it writes them.
 func CompileNet6(rules []Net6Rule, attr *layout.ClassifyAttrNet6, entity *layout.CpEntity, name string) (*Net6, error) {
+	pending, err := PrepareNet6(rules, attr, entity, name)
+	if err != nil {
+		return nil, err
+	}
+	if err := pending.Commit(nil); err != nil {
+		return nil, err
+	}
+	compiled := pending.Net6
+	return &compiled, nil
+}
+
+// PrepareNet6 builds the split rows in their final location, deferring
+// the two prefix trees. The caller owns the attribute on success and
+// must free it even if the build stops before committing.
+func PrepareNet6(rules []Net6Rule, attr *layout.ClassifyAttrNet6, entity *layout.CpEntity, name string) (*PendingNet6, error) {
 	*attr = layout.ClassifyAttrNet6{}
 	compiled, err := compileNet6(rules, attr, entity, name)
 	if err != nil {
@@ -117,7 +142,7 @@ func CompileNet6(rules []Net6Rule, attr *layout.ClassifyAttrNet6, entity *layout
 }
 
 // compileNet6 compiles the attribute into it.
-func compileNet6(rules []Net6Rule, attr *layout.ClassifyAttrNet6, entity *layout.CpEntity, name string) (*Net6, error) {
+func compileNet6(rules []Net6Rule, attr *layout.ClassifyAttrNet6, entity *layout.CpEntity, name string) (*PendingNet6, error) {
 	nets, starts, err := normalizeNet6Rules(rules)
 	if err != nil {
 		return nil, err
@@ -223,13 +248,41 @@ func compileNet6(rules []Net6Rule, attr *layout.ClassifyAttrNet6, entity *layout
 			loValues = append(loValues, lo.Classes[idx])
 		}
 	}
-	if err := buildStretches(&attr.Hi, entity, leafName(name, "hi"), hiStarts, hiValues); err != nil {
-		return nil, err
+	return &PendingNet6{
+		stage: stage, attr: attr, entity: entity, name: name,
+		hiStarts: hiStarts, loStarts: loStarts, hiValues: hiValues, loValues: loValues,
+	}, nil
+}
+
+// Commit writes both prefix trees, optionally using the merged class of
+// each original output. A failure frees the entire attribute.
+func (m *PendingNet6) Commit(classes []uint32) error {
+	if classes != nil {
+		rows, columns := compactJoint(&m.attr.Comb, classes, true)
+		for idx, value := range m.hiValues {
+			if value&Net6RowMark != 0 {
+				m.hiValues[idx] = rows[value&^Net6RowMark]
+			} else {
+				m.hiValues[idx] = classes[value]
+			}
+		}
+		if columns == nil {
+			m.loStarts, m.loValues = m.loStarts[:1], []uint32{0}
+		} else {
+			for idx, value := range m.loValues {
+				m.loValues[idx] = columns[value]
+			}
+		}
 	}
-	if err := buildStretches(&attr.Lo, entity, leafName(name, "lo"), loStarts, loValues); err != nil {
-		return nil, err
+	if err := buildStretches(&m.attr.Hi, m.entity, leafName(m.name, "hi"), m.hiStarts, m.hiValues); err != nil {
+		FreeNet6(m.attr)
+		return err
 	}
-	return &Net6{stage: stage}, nil
+	if err := buildStretches(&m.attr.Lo, m.entity, leafName(m.name, "lo"), m.loStarts, m.loValues); err != nil {
+		FreeNet6(m.attr)
+		return err
+	}
+	return nil
 }
 
 // normalizeNet6Rules returns the networks of every rule in one slice,
