@@ -106,17 +106,28 @@ func (m *ModulePublisher) pinnedExport(generation *zone.Generation, kind pb.Kind
 	}, nil
 }
 
+func (m *ModulePublisher) acceptedService(generation *zone.Generation, name string) (*pb.SnapshotPage, *pb.ServiceState, error) {
+	page, err := m.pinnedExport(generation, pb.Kind_KIND_SERVICE, name)
+	if err != nil {
+		return nil, nil, err
+	}
+	state, err := pb.DecodeServiceState(page.Chunk)
+	if err != nil || name != state.GetName() {
+		return nil, nil, status.Error(codes.Unavailable, "accepted export identity mismatch")
+	}
+	return page, state, nil
+}
+
 func (m *ModulePublisher) acceptedPage(generation *zone.Generation, kind pb.Kind, name string) (*pb.SnapshotPage, error) {
+	if kind == pb.Kind_KIND_SERVICE {
+		page, _, err := m.acceptedService(generation, name)
+		return page, err
+	}
 	page, err := m.pinnedExport(generation, kind, name)
 	if err != nil {
 		return nil, err
 	}
-	if kind == pb.Kind_KIND_SERVICE {
-		stored, err := pb.DecodeServiceExport(page.Chunk)
-		if err != nil || name != stored {
-			return nil, status.Error(codes.Unavailable, "accepted export identity mismatch")
-		}
-	} else if _, _, _, err := decodeVirtual(name, page.Chunk); err != nil {
+	if _, _, _, err := decodeVirtual(name, page.Chunk); err != nil {
 		return nil, err
 	}
 	return page, nil
@@ -569,267 +580,294 @@ func workingConfig(service *pb.VirtualService, view *virtualView) (objectshm.Vir
 	return config, nil
 }
 
-// Keep the predecessor pinned through installation. A concurrent change
-// invalidates the candidate before its generation becomes visible.
-func (m *ModulePublisher) publishAccepted(ctx context.Context, generation *zone.Generation, kind pb.Kind, name string, incarnation, body, grant []byte) (_ *pb.AcceptedVersion, err error) {
-	return m.publishRecord(ctx, generation, kind, name, incarnation, body, grant, nil, nil, nil)
+type recordCandidate struct {
+	Options   []cpconfig.UpdateOption
+	Objects   []*layout.CpObject
+	KeepToken bool
+	View      *virtualView
+	Selector  *wlc.Selector
+	Adaptive  *adaptiveState
+	Sampling  bool
 }
 
-func (m *ModulePublisher) publishRecord(ctx context.Context, generation *zone.Generation, kind pb.Kind, name string, incarnation, body, grant []byte, observation *healthStream, sample *adaptiveState, attempt *sampleContext) (_ *pb.AcceptedVersion, err error) {
+type virtualUpdate struct {
+	Grant       []byte
+	Observation *healthStream
+	Sample      *adaptiveState
+	Attempt     *sampleContext
+}
+
+func (m *ModulePublisher) checkExport(ctx context.Context, body []byte) error {
 	if len(body) > m.policy.ExportBytes {
-		return nil, status.Error(codes.ResourceExhausted, "accepted export budget exceeded")
+		return status.Error(codes.ResourceExhausted, "accepted export budget exceeded")
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, status.FromContextError(err).Err()
+		return status.FromContextError(err).Err()
 	}
-	key := acceptedKey(kind, name)
-	var revision policyRevision
-	var policyWrite bool
-	var record *layout.L3bVirtualServiceObject
-	var objects []*layout.CpObject
-	var selector *wlc.Selector
-	var adaptive *adaptiveState
-	var view *virtualView
-	options := m.publicationOptions(ctx, generation, grant)
-	if attempt != nil {
-		options = append(options, cpconfig.WithInstallCheck(attempt.CheckLocked))
+	return nil
+}
+
+func (m *ModulePublisher) publishService(ctx context.Context, generation *zone.Generation, name string, incarnation, body, grant []byte) (_ *pb.AcceptedVersion, err error) {
+	if err := m.checkExport(ctx, body); err != nil {
+		return nil, err
 	}
-	if kind == pb.Kind_KIND_SERVICE {
-		record, err = m.groupRecord(key)
+	key := acceptedKey(pb.Kind_KIND_SERVICE, name)
+	candidate := recordCandidate{Options: m.publicationOptions(ctx, generation, grant)}
+	record, err := m.groupRecord(key)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			objectshm.FreePolicy(record)
+			cpconfig.FiniObject(&record.CpObject)
+			shmalloc.ContextFree(&m.owner.Agent.MemoryContext, unsafe.Pointer(record), unsafe.Sizeof(*record))
+		}
+	}()
+	state, decodeErr := pb.DecodeServiceState(body)
+	if decodeErr != nil {
+		return nil, publicationError(decodeErr)
+	}
+	if protectiveSize(state) > m.policy.ExportBytes {
+		return nil, status.Error(codes.ResourceExhausted, "export budget cannot accommodate protective denial")
+	}
+	root := policyRoot(generation, key)
+	if grant != nil {
+		if root != nil {
+			return nil, status.Error(codes.Unavailable, "unexpected policy root")
+		}
+		root, err = m.groupRecord(strings.Replace(key, "group-", "root-", 1))
 		if err != nil {
 			return nil, err
 		}
 		defer func() {
 			if err != nil {
-				objectshm.FreePolicy(record)
-				cpconfig.FiniObject(&record.CpObject)
-				shmalloc.ContextFree(&m.owner.Agent.MemoryContext, unsafe.Pointer(record), unsafe.Sizeof(*record))
+				cpconfig.FiniObject(&root.CpObject)
+				shmalloc.ContextFree(&m.owner.Agent.MemoryContext, unsafe.Pointer(root), unsafe.Sizeof(*root))
 			}
 		}()
-		state, decodeErr := pb.DecodeServiceState(body)
-		if decodeErr != nil {
-			return nil, publicationError(decodeErr)
+		candidate.Objects = append(candidate.Objects, &root.CpObject)
+	}
+	if root == nil {
+		return nil, status.Error(codes.Unavailable, "missing policy root")
+	}
+	record.PolicyRoot.Set(root)
+	var revision policyRevision
+	policyWrite := state.Policy != nil
+	if policyWrite {
+		revision, err = m.checkRevision(ctx, state.Policy)
+		if err != nil {
+			return nil, err
 		}
-		if protectiveSize(state) > m.policy.ExportBytes {
-			return nil, status.Error(codes.ResourceExhausted, "export budget cannot accommodate protective denial")
+	}
+	if err = m.buildPolicy(record, key, state.Policy); err != nil {
+		return nil, err
+	}
+	copy(record.PolicyToken[:], state.PolicyToken)
+	candidate.Options = append(candidate.Options, cpconfig.WithInstall(func() {
+		root.CurrentPolicy.Store(record)
+	}))
+	candidate.KeepToken = policyWrite
+	accepted, err := m.installRecord(generation, pb.Kind_KIND_SERVICE, name, incarnation, body, record, candidate)
+	if err == nil && policyWrite {
+		m.policies[&record.CpObject] = revision
+	}
+	return accepted, err
+}
+
+func (m *ModulePublisher) publishVirtual(ctx context.Context, generation *zone.Generation, name string, incarnation, body []byte, update virtualUpdate) (_ *pb.AcceptedVersion, err error) {
+	if err := m.checkExport(ctx, body); err != nil {
+		return nil, err
+	}
+	key := acceptedKey(pb.Kind_KIND_VIRTUAL_SERVICE, name)
+	attempt := update.Attempt
+	candidate := recordCandidate{Options: m.publicationOptions(ctx, generation, update.Grant)}
+	if attempt != nil {
+		candidate.Options = append(candidate.Options, cpconfig.WithInstallCheck(attempt.CheckLocked))
+	}
+	service, slots, states, decodeErr := pb.DecodeVirtualServiceExport(body)
+	if decodeErr != nil || service.GetName() != name || service.Validate() != nil {
+		return nil, status.Error(codes.Unavailable, "invalid working descriptor")
+	}
+	if retirementSize(service, len(body)) > m.policy.ExportBytes {
+		return nil, status.Error(codes.ResourceExhausted, "export budget cannot accommodate retirement")
+	}
+	if err := checkSelectorBudget(generation, key, service); err != nil {
+		return nil, err
+	}
+	cells, buildErr := selectorCapacity(service)
+	if buildErr != nil {
+		return nil, buildErr
+	}
+	stream := update.Observation
+	if stream == nil {
+		stream = m.health[name]
+	}
+	view, buildErr := m.projectVirtual(service, slots, states, incarnation, stream)
+	if buildErr != nil {
+		return nil, buildErr
+	}
+	config, buildErr := workingConfig(service, view)
+	if buildErr != nil {
+		return nil, buildErr
+	}
+	config.RingCapacity = cells
+	var adaptive *adaptiveState
+	input, until := view.InputWindow()
+	if service.GetScheduler() == pb.Scheduler_SCHEDULER_WLC {
+		if update.Sample != nil && !update.Sample.HasInput(input) {
+			return nil, status.Error(codes.Aborted, "sample inputs changed")
 		}
-		root := policyRoot(generation, key)
-		if grant != nil {
-			if root != nil {
-				return nil, status.Error(codes.Unavailable, "unexpected policy root")
-			}
-			root, err = m.groupRecord(strings.Replace(key, "group-", "root-", 1))
-			if err != nil {
-				return nil, err
-			}
-			defer func() {
-				if err != nil {
-					cpconfig.FiniObject(&root.CpObject)
-					shmalloc.ContextFree(&m.owner.Agent.MemoryContext, unsafe.Pointer(root), unsafe.Sizeof(*root))
+		adaptive = update.Sample
+		if adaptive == nil {
+			prior := m.adaptive[name]
+			if prior != nil && prior.HasInput(input) {
+				if err := prior.CheckDeadline(); err == nil {
+					adaptive = prior
+					candidate.Options = append(candidate.Options, cpconfig.WithInstallCheck(prior.CheckDeadline))
+				} else if !errors.Is(err, errIncomplete) {
+					return nil, publicationError(err)
 				}
-			}()
-			objects = append(objects, &root.CpObject)
-		}
-		if root == nil {
-			return nil, status.Error(codes.Unavailable, "missing policy root")
-		}
-		record.PolicyRoot.Set(root)
-		policyWrite = state.Policy != nil
-		if policyWrite {
-			revision, err = m.checkRevision(ctx, state.Policy)
-			if err != nil {
-				return nil, err
 			}
-		}
-		if err = m.buildPolicy(record, key, state.Policy); err != nil {
-			return nil, err
-		}
-		copy(record.PolicyToken[:], state.PolicyToken)
-		options = append(options, cpconfig.WithInstall(func() {
-			root.CurrentPolicy.Store(record)
-		}))
-	} else {
-		service, slots, states, decodeErr := pb.DecodeVirtualServiceExport(body)
-		if decodeErr != nil || service.GetName() != name || service.Validate() != nil {
-			return nil, status.Error(codes.Unavailable, "invalid working descriptor")
-		}
-		if retirementSize(service, len(body)) > m.policy.ExportBytes {
-			return nil, status.Error(codes.ResourceExhausted, "export budget cannot accommodate retirement")
-		}
-		if err := checkSelectorBudget(generation, key, service); err != nil {
-			return nil, err
-		}
-		cells, buildErr := selectorCapacity(service)
-		if buildErr != nil {
-			return nil, buildErr
-		}
-		stream := observation
-		if stream == nil {
-			stream = m.health[name]
-		}
-		view, buildErr = m.projectVirtual(service, slots, states, incarnation, stream)
-		if buildErr != nil {
-			return nil, buildErr
-		}
-		config, buildErr := workingConfig(service, view)
-		if buildErr != nil {
-			return nil, buildErr
-		}
-		config.RingCapacity = cells
-		input, until := view.InputWindow()
-		if service.GetScheduler() == pb.Scheduler_SCHEDULER_WLC {
-			if sample != nil && !sample.HasInput(input) {
-				return nil, status.Error(codes.Aborted, "sample inputs changed")
-			}
-			adaptive = sample
 			if adaptive == nil {
-				prior := m.adaptive[name]
-				if prior != nil && prior.HasInput(input) {
-					if err := prior.CheckDeadline(); err == nil {
-						adaptive = prior
-						options = append(options, cpconfig.WithInstallCheck(prior.CheckDeadline))
-					} else if !errors.Is(err, errIncomplete) {
-						return nil, publicationError(err)
-					}
-				}
-				if adaptive == nil {
-					adaptive = &adaptiveState{input: input, inputPublication: nextPublicationID(m.owner.Instance.Dp.InstanceIdx, generation.Gen)}
-				}
+				adaptive = &adaptiveState{input: input, inputPublication: nextPublicationID(m.owner.Instance.Dp.InstanceIdx, generation.Gen)}
 			}
 		}
-		identities, weights := view.SelectorWeights(&config, adaptive)
-		if adaptive != nil {
-			adaptive = adaptive.WithDeadline(until)
-			options = append(options, cpconfig.WithInstallCheck(adaptive.CheckDeadline))
+	}
+	identities, weights := view.SelectorWeights(&config, adaptive)
+	if adaptive != nil {
+		adaptive = adaptive.WithDeadline(until)
+		candidate.Options = append(candidate.Options, cpconfig.WithInstallCheck(adaptive.CheckDeadline))
+	}
+	rollback := func(object *layout.CpObject, label string) {
+		if err == nil {
+			return
 		}
-		var working *objectshm.VirtualService
-		if generation.LookupObject(acceptedType, key) == nil {
-			workers := m.owner.Instance.Dp.WorkerCount
-			if workers == 0 || workers > math.MaxUint16 || generation.LookupObject(objectshm.SessionTableObjectType, key) != nil {
-				return nil, status.Error(codes.Unavailable, "inconsistent table or worker count")
+		if release := objectshm.FreeRetired(ctx, m.owner.Instance, object); release != nil {
+			m.retireObject(object)
+			if ctx.Err() == nil {
+				err = status.Errorf(codes.Unavailable, "%v; release %s: %v", err, label, release)
 			}
-			table, tableErr := objectshm.NewSessionTable(m.owner, key, uint16(workers), slots, max(1, slots/16))
-			if tableErr != nil {
-				return nil, status.Error(codes.ResourceExhausted, tableErr.Error())
-			}
-			defer func() {
-				if err != nil {
-					if release := table.FreeContext(ctx); release != nil {
-						m.retireObject(table.Object())
-						if ctx.Err() != nil {
-							return
-						}
-						err = status.Errorf(codes.Unavailable, "%v; release table: %v", err, release)
-					}
-				}
-			}()
-			objects = append(objects, table.Object())
-			working, buildErr = objectshm.NewVirtualService(m.owner, key, config, table)
-		} else {
-			working, buildErr = objectshm.NewReplacement(m.owner, generation, key, config)
 		}
+	}
+	var working *objectshm.VirtualService
+	if generation.LookupObject(acceptedType, key) == nil {
+		workers := m.owner.Instance.Dp.WorkerCount
+		if workers == 0 || workers > math.MaxUint16 || generation.LookupObject(objectshm.SessionTableObjectType, key) != nil {
+			return nil, status.Error(codes.Unavailable, "inconsistent table or worker count")
+		}
+		table, tableErr := objectshm.NewSessionTable(m.owner, key, uint16(workers), slots, max(1, slots/16))
+		if tableErr != nil {
+			return nil, status.Error(codes.ResourceExhausted, tableErr.Error())
+		}
+		defer rollback(table.Object(), "table")
+		candidate.Objects = append(candidate.Objects, table.Object())
+		working, buildErr = objectshm.NewVirtualService(m.owner, key, config, table)
+	} else {
+		working, buildErr = objectshm.NewReplacement(m.owner, generation, key, config)
+	}
+	if buildErr != nil {
+		return nil, status.Error(codes.ResourceExhausted, buildErr.Error())
+	}
+	defer rollback(working.Object(), "service")
+	record := (*layout.L3bVirtualServiceObject)(unsafe.Pointer(working.Object()))
+	for idx, real := range config.RealServers {
+		if real.EligibleUntilMs != 0 {
+			if err := working.SetRealServerState(uint32(idx), true); err != nil {
+				return nil, publicationError(err)
+			}
+		}
+	}
+	root := policyRoot(generation, acceptedKey(pb.Kind_KIND_SERVICE, service.Parent.Name))
+	if root == nil {
+		return nil, status.Error(codes.Unavailable, "missing parent policy")
+	}
+	record.PolicyRoot.Set(root)
+	table := record.VirtualService.SessionTable.Get()
+	layer := table.Table.Head.Load()
+	if layer == nil || layer.IndexSize > slots {
+		return nil, status.Error(codes.Unavailable, "session table capacity mismatch")
+	}
+	if adaptive != nil {
+		capacity := uint64(slots)
+		if layer.IndexSize < slots {
+			capacity += uint64(layer.IndexSize)
+		} else if back := layer.Next.Load(); back != nil {
+			capacity += uint64(back.IndexSize)
+		}
+		if err := working.ReserveSamples(capacity); err != nil {
+			return nil, status.Error(codes.ResourceExhausted, err.Error())
+		}
+	}
+	if layer.IndexSize < slots {
+		if update.Observation != nil || update.Grant != nil {
+			return nil, status.Error(codes.Unavailable, "inconsistent session capacity")
+		}
+		if layer.Next.Load() != nil || !objectshm.Settled(table) || table.Table.Stale.Load() != nil {
+			return nil, status.Error(codes.FailedPrecondition, "previous session layer retained")
+		}
+		memory := &table.CpObject.Entity.MemoryContext
+		front, buildErr := statemap.NewLayer(memory, statemap.Config{
+			KeySize: layer.KeySize, ValueSize: layer.ValueSize, WorkerCount: layer.WorkerCount,
+			IndexSize: slots, ExtraBucketCount: max(1, slots/16), PromoteValueFunction: layout.FwmapPromoteValueKeepOld,
+		})
 		if buildErr != nil {
 			return nil, status.Error(codes.ResourceExhausted, buildErr.Error())
 		}
 		defer func() {
 			if err != nil {
-				if release := working.FreeContext(ctx); release != nil {
-					m.retireObject(working.Object())
-					if ctx.Err() != nil {
-						return
-					}
-					err = status.Errorf(codes.Unavailable, "%v; release service: %v", err, release)
-				}
+				statemap.FreeLayer(memory, front)
 			}
 		}()
-		record = (*layout.L3bVirtualServiceObject)(unsafe.Pointer(working.Object()))
-		for idx, real := range config.RealServers {
-			if real.EligibleUntilMs != 0 {
-				if err := working.SetRealServerState(uint32(idx), true); err != nil {
-					return nil, publicationError(err)
-				}
-			}
+		front.Next.Set(layer)
+		candidate.Options = append(candidate.Options, cpconfig.WithPublished(func() {
+			// Worker adoption follows this store, so the old writers drain before reclamation.
+			table.Table.Head.Store(front)
+		}))
+	}
+	// Only the unpublished candidate owns these cells, including on failure.
+	ring := &record.VirtualService.RealRing
+	storage := unsafe.Slice(ring.ServerIndexes.Get(), ring.Capacity)
+
+	previous := m.selectors[name]
+	if attempt != nil {
+		// Health may supersede this sample while its private ring is built.
+		m.release()
+	}
+	indexes, selector, buildErr := configureSelector(previous, service, identities, weights, storage)
+	if attempt != nil {
+		_ = m.lock(context.Background())
+		if m.adaptive[name] != attempt.Prior() || m.selectors[name] != previous {
+			return nil, errIncomplete
 		}
-		root := policyRoot(generation, acceptedKey(pb.Kind_KIND_SERVICE, service.Parent.Name))
-		if root == nil {
-			return nil, status.Error(codes.Unavailable, "missing parent policy")
-		}
-		record.PolicyRoot.Set(root)
-		table := record.VirtualService.SessionTable.Get()
-		layer := table.Table.Head.Load()
-		if layer == nil || layer.IndexSize > slots {
-			return nil, status.Error(codes.Unavailable, "session table capacity mismatch")
-		}
-		if adaptive != nil {
-			capacity := uint64(slots)
-			if layer.IndexSize < slots {
-				capacity += uint64(layer.IndexSize)
-			} else if back := layer.Next.Load(); back != nil {
-				capacity += uint64(back.IndexSize)
-			}
-			if err := working.ReserveSamples(capacity); err != nil {
-				return nil, status.Error(codes.ResourceExhausted, err.Error())
-			}
-		}
-		if layer.IndexSize < slots {
-			if observation != nil || grant != nil {
-				return nil, status.Error(codes.Unavailable, "inconsistent session capacity")
-			}
-			if layer.Next.Load() != nil || !objectshm.Settled(table) || table.Table.Stale.Load() != nil {
-				return nil, status.Error(codes.FailedPrecondition, "previous session layer retained")
-			}
-			memory := &table.CpObject.Entity.MemoryContext
-			front, buildErr := statemap.NewLayer(memory, statemap.Config{
-				KeySize: layer.KeySize, ValueSize: layer.ValueSize, WorkerCount: layer.WorkerCount,
-				IndexSize: slots, ExtraBucketCount: max(1, slots/16), PromoteValueFunction: layout.FwmapPromoteValueKeepOld,
-			})
-			if buildErr != nil {
-				return nil, status.Error(codes.ResourceExhausted, buildErr.Error())
-			}
-			defer func() {
-				if err != nil {
-					statemap.FreeLayer(memory, front)
-				}
-			}()
-			front.Next.Set(layer)
-			options = append(options, cpconfig.WithPublished(func() {
-				// Worker adoption follows this store, so the old writers drain before reclamation.
-				table.Table.Head.Store(front)
-			}))
-		}
-		// Only the unpublished candidate owns these cells, including on failure.
-		ring := &record.VirtualService.RealRing
-		storage := unsafe.Slice(ring.ServerIndexes.Get(), ring.Capacity)
-		var indexes []uint32
-		previous := m.selectors[name]
-		if attempt != nil {
-			// Health may supersede this sample while its private ring is built.
-			m.release()
-		}
-		indexes, selector, buildErr = configureSelector(previous, service, identities, weights, storage)
-		if attempt != nil {
-			_ = m.lock(context.Background())
-			if m.adaptive[name] != attempt.Prior() || m.selectors[name] != previous {
-				return nil, errIncomplete
-			}
-			if err := attempt.Check(ctx); err != nil {
-				return nil, err
-			}
-		}
-		if buildErr != nil {
-			return nil, buildErr
-		}
-		if len(indexes) != 0 {
-			if err := working.InitRing(indexes); err != nil {
-				return nil, publicationError(err)
-			}
-		}
-		if adaptive != nil {
-			adaptive.CaptureRing(ring)
+		if err := attempt.Check(ctx); err != nil {
+			return nil, err
 		}
 	}
+	if buildErr != nil {
+		return nil, buildErr
+	}
+	if len(indexes) != 0 {
+		if err := working.InitRing(indexes); err != nil {
+			return nil, publicationError(err)
+		}
+	}
+	if adaptive != nil {
+		adaptive.CaptureRing(ring)
+	}
+	candidate.View, candidate.Selector, candidate.Adaptive = view, selector, adaptive
+	candidate.Sampling = update.Sample != nil
+	candidate.KeepToken = update.Observation != nil || candidate.Sampling
+	return m.installRecord(generation, pb.Kind_KIND_VIRTUAL_SERVICE, name, incarnation, body, record, candidate)
+}
+
+// Keep the predecessor pinned through installation. A concurrent change
+// invalidates the candidate before its generation becomes visible.
+func (m *ModulePublisher) installRecord(generation *zone.Generation, kind pb.Kind, name string, incarnation, body []byte, record *layout.L3bVirtualServiceObject, candidate recordCandidate) (*pb.AcceptedVersion, error) {
+	key := acceptedKey(kind, name)
+	view, selector, adaptive := candidate.View, candidate.Selector, candidate.Adaptive
 	copy(record.Incarnation[:], incarnation)
-	if !policyWrite && observation == nil && sample == nil {
+	if !candidate.KeepToken {
 		rand.Read(record.MutationToken[:])
 	} else {
 		previous := (*layout.L3bVirtualServiceObject)(unsafe.Pointer(generation.LookupObject(acceptedType, key)))
@@ -843,12 +881,12 @@ func (m *ModulePublisher) publishRecord(ctx context.Context, generation *zone.Ge
 	if selector != nil {
 		adaptive.Bind(selector, nextPublicationID(m.owner.Instance.Dp.InstanceIdx, generation.Gen), record)
 	}
-	objects = append(objects, &record.CpObject)
+	candidate.Objects = append(candidate.Objects, &record.CpObject)
 	if err := m.storeExport(&record.CpObject.Entity, body); err != nil {
 		return nil, err
 	}
-	err = func() error {
-		if sample != nil {
+	err := func() error {
+		if candidate.Sampling {
 			m.publishingView, m.publishingWLC = view, adaptive
 			m.state.Release(1)
 			defer func() {
@@ -856,14 +894,11 @@ func (m *ModulePublisher) publishRecord(ctx context.Context, generation *zone.Ge
 				m.publishingView, m.publishingWLC = nil, nil
 			}()
 		}
-		return cpconfig.UpdateObjects(m.owner.Instance, objects, options...)
+		return cpconfig.UpdateObjects(m.owner.Instance, candidate.Objects, candidate.Options...)
 	}()
 	if err != nil {
 		m.dropExport(&record.CpObject.Entity)
 		return nil, publicationError(err)
-	}
-	if policyWrite {
-		m.policies[&record.CpObject] = revision
 	}
 	m.retireObject(generation.LookupObject(acceptedType, key))
 	if view != nil {
@@ -899,7 +934,7 @@ func (m *ModulePublisher) CreateService(ctx context.Context, request *pb.CreateS
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	planned := m.permits[string(request.Permit)].Planned
-	accepted, err := m.publishAccepted(ctx, generation, pb.Kind_KIND_SERVICE, name, planned, body, request.GetPermit())
+	accepted, err := m.publishService(ctx, generation, name, planned, body, request.GetPermit())
 	if err != nil {
 		return nil, err
 	}
@@ -991,7 +1026,7 @@ func (m *ModulePublisher) CreateVirtualService(ctx context.Context, request *pb.
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	planned := m.permits[string(request.Permit)].Planned
-	accepted, err := m.publishAccepted(ctx, generation, pb.Kind_KIND_VIRTUAL_SERVICE, name, planned, body, request.GetPermit())
+	accepted, err := m.publishVirtual(ctx, generation, name, planned, body, virtualUpdate{Grant: request.GetPermit()})
 	if err != nil {
 		return nil, err
 	}
@@ -1179,7 +1214,7 @@ func (m *ModulePublisher) updateVirtual(ctx context.Context, name string, apply 
 	if candidate == nil {
 		return page.GetAccepted(), nil
 	}
-	return m.publishAccepted(ctx, generation, pb.Kind_KIND_VIRTUAL_SERVICE, name, page.GetAccepted().GetIncarnation(), candidate, nil)
+	return m.publishVirtual(ctx, generation, name, page.GetAccepted().GetIncarnation(), candidate, virtualUpdate{})
 }
 
 func (m *ModulePublisher) UpdateRealServerState(ctx context.Context, request *pb.UpdateRealServerStateRequest) (*pb.UpdateRealServerStateResponse, error) {

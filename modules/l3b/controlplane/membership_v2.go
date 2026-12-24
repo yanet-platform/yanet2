@@ -144,7 +144,7 @@ func (m *ModulePublisher) RetireVirtualService(ctx context.Context, r *pb.Retire
 	if err != nil {
 		return nil, publicationError(err)
 	}
-	accepted, err := m.publishAccepted(ctx, g, pb.Kind_KIND_VIRTUAL_SERVICE, r.Name, page.Accepted.Incarnation, body, nil)
+	accepted, err := m.publishVirtual(ctx, g, r.Name, page.Accepted.Incarnation, body, virtualUpdate{})
 	if err != nil {
 		return nil, err
 	}
