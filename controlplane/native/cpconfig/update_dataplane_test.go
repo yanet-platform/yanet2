@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net"
 	"os"
-	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -19,11 +18,9 @@ import (
 	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
-	"golang.org/x/sys/unix"
 
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
-	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/internal/registry"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
@@ -784,139 +781,6 @@ func Test_UpdateModules_WaitsForInstanceCompletion(t *testing.T) {
 		t.Fatalf("the publication did not return within %s", publishBound)
 	}
 	require.Equal(t, uint64(1), atomic.LoadUint64(&old.Refcnt))
-}
-
-// Test_UpdateModules_DataplaneExit checks both sides of the commit point.
-// Only a published generation must survive the loss of the assigner.
-func Test_UpdateModules_DataplaneExit(t *testing.T) {
-	for _, phase := range []string{"config-lock", "agent-lock", "pending", "taken", "read-lock", "accepted", "locked", "wrong-lock", "published", "lost-ack"} {
-		t.Run(phase, func(t *testing.T) {
-			dir := t.TempDir()
-			t.Setenv(nativetest.KeepEnv, dir)
-			memory := newPublishedFixture(t)
-			files, err := filepath.Glob(filepath.Join(dir, "*"))
-			require.NoError(t, err)
-			require.Len(t, files, 1)
-			owner, err := os.OpenFile(files[0], os.O_RDWR, 0)
-			require.NoError(t, err)
-			defer owner.Close()
-			lock := unix.Flock_t{Type: unix.F_WRLCK, Start: 1, Len: 1}
-			require.NoError(t, unix.FcntlFlock(owner.Fd(), unix.F_OFD_SETLK, &lock))
-			instance := memory.Instance()
-			instance.Dp.ExternalWorkerRounds = false
-			defer func() { instance.Dp.ExternalWorkerRounds = true }()
-			storage, err := zone.AttachLive(files[0])
-			require.NoError(t, err)
-			old := instance.Cp.CpConfigGen.Load()
-			refs := atomic.LoadUint64(&old.Refcnt)
-			check := cpconfig.WithInstallCheck(func() error {
-				switch phase {
-				case "accepted":
-					return owner.Close()
-				case "wrong-lock":
-					lock.Len = 2
-					return unix.FcntlFlock(owner.Fd(), unix.F_OFD_SETLK, &lock)
-				}
-				return nil
-			})
-			installs := 0
-			opts := []cpconfig.UpdateOption{check, cpconfig.WithInstall(func() { installs++ })}
-			if phase == "agent-lock" {
-				writer, err := agent.Attach(storage.Instances[0], "writer", 1<<20)
-				require.NoError(t, err)
-				opts = append(opts, cpconfig.WithCurrentWriter(writer))
-			}
-			if phase == "config-lock" {
-				held := shm.LockPid(&instance.Cp.ConfigLock, int32(os.Getpid()))
-				defer held.Unlock()
-			}
-			var publication errgroup.Group
-			done := make(chan struct{})
-			publication.Go(func() error {
-				defer close(done)
-				return cpconfig.UpdateModules(storage.Instances[0], nil, opts...)
-			})
-			var proposal *layout.CpConfigGen
-			switch phase {
-			case "config-lock":
-				select {
-				case <-done:
-					t.Fatalf("published through a held config lock: %v", publication.Wait())
-				case <-time.After(50 * time.Millisecond):
-				}
-				require.NoError(t, owner.Close())
-			case "pending":
-				awaitProposal(t, memory, done, &publication)
-				require.NoError(t, owner.Close())
-			case "locked", "agent-lock":
-				proposal = takeProposal(t, memory, done, &publication)
-				locked := &instance.Cp.GenLock.Locked
-				if phase == "agent-lock" {
-					locked = &instance.Cp.AgentLock.Locked
-				}
-				require.True(t, atomic.CompareAndSwapUint32(locked, 0, 1))
-				defer atomic.StoreUint32(locked, 0)
-				atomic.StoreUint32(&proposal.Verdict.State, layout.CpConfigGenVerdictAccepted)
-				require.NoError(t, owner.Close())
-			case "taken", "read-lock":
-				takeProposal(t, memory, done, &publication)
-				if phase == "read-lock" {
-					lock.Type = unix.F_RDLCK
-				} else {
-					lock.Len = 2
-				}
-				require.NoError(t, unix.FcntlFlock(owner.Fd(), unix.F_OFD_SETLK, &lock))
-				require.False(t, storage.Instances[0].DataplaneAlive())
-				require.False(t, storage.Instances[0].DataplaneExited())
-				select {
-				case <-done:
-					t.Errorf("released a proposal without a verdict or confirmed exit: %v", publication.Wait())
-				case <-time.After(50 * time.Millisecond):
-				}
-				require.NoError(t, owner.Close())
-			default:
-				proposal = takeProposal(t, memory, done, &publication)
-				atomic.StoreUint32(&proposal.Verdict.State, layout.CpConfigGenVerdictAccepted)
-				if phase == "wrong-lock" {
-					require.Same(t, proposal, takeProposal(t, memory, done, &publication))
-					require.EqualValues(t, layout.CpConfigGenVerdictAbort, proposal.Verdict.State)
-					atomic.StoreUint32(&proposal.Verdict.State, layout.CpConfigGenVerdictNone)
-				}
-				if phase == "published" || phase == "lost-ack" {
-					awaitGeneration(t, memory, old, done, &publication)
-					if phase == "lost-ack" {
-						lock.Type = unix.F_RDLCK
-						require.NoError(t, unix.FcntlFlock(owner.Fd(), unix.F_OFD_SETLK, &lock))
-						select {
-						case <-done:
-							t.Errorf("abandoned old generation before acknowledgment or confirmed exit: %v", publication.Wait())
-						case <-time.After(50 * time.Millisecond):
-						}
-					}
-					require.NoError(t, owner.Close())
-				}
-			}
-			select {
-			case <-done:
-				require.NoError(t, storage.Close())
-			case <-time.After(publishBound):
-				memory.Abandon()
-				t.Fatal("publication stuck after dataplane exit")
-			}
-			current := instance.Cp.CpConfigGen.Load()
-			require.Nil(t, instance.Cp.Proposal.Load())
-			if phase == "published" || phase == "lost-ack" {
-				require.NoError(t, publication.Wait())
-				require.Equal(t, 1, installs)
-				require.Same(t, proposal, current)
-				require.Equal(t, refs, atomic.LoadUint64(&old.Refcnt))
-			} else {
-				require.ErrorIs(t, publication.Wait(), zone.ErrNotReady)
-				require.Zero(t, installs)
-				require.Same(t, old, current)
-			}
-		})
-	}
 }
 
 // Test_UpdateModules_RefusedProposalPublishesNothing verifies that a

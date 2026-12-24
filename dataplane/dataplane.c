@@ -650,23 +650,14 @@ dataplane_init(
 	}
 
 	// FIXME: handle errors
-	int mem_fd =
-		open(config->storage,
-		     O_CREAT | O_TRUNC | O_CLOEXEC | O_RDWR,
-		     S_IRUSR | S_IWUSR);
+	int mem_fd = open(
+		config->storage, O_CREAT | O_TRUNC | O_RDWR, S_IRUSR | S_IWUSR
+	);
 	if (mem_fd < 0) {
 		LOG(ERROR,
 		    "failed to open storage at %s: %s",
 		    config->storage,
 		    strerror(errno));
-		return -1;
-	}
-
-	// A live control plane detects worker loss when the mapping disappears.
-	struct flock owner = {.l_type = F_WRLCK, .l_start = 1, .l_len = 1};
-	if (fcntl(mem_fd, F_OFD_SETLK, &owner) == -1) {
-		LOG(ERROR, "failed to mark storage live: %s", strerror(errno));
-		close(mem_fd);
 		return -1;
 	}
 
@@ -713,14 +704,6 @@ dataplane_init(
 	if (page_size <= 0) {
 		close(mem_fd);
 		LOG(ERROR, "failed to get storage page size");
-		return -1;
-	}
-	if (madvise(storage, storage_size, MADV_DONTFORK) != 0) {
-		LOG(ERROR,
-		    "failed to exclude storage from fork: %s",
-		    strerror(errno));
-		munmap(storage, storage_size);
-		close(mem_fd);
 		return -1;
 	}
 	dataplane->storage_fd = mem_fd;

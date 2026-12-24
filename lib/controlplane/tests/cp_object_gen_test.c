@@ -2600,12 +2600,12 @@ test_publication_number_wrap(struct yanet_shm *shm) {
 		current = cp_config_current_gen(cp);
 		TEST_ASSERT(
 			current->gen == 0 &&
-				current->counter_epochs_exhausted == wraps,
+				current->publication_wraps == wraps,
 			"publication number lost its high word"
 		);
 	}
 	current->gen = UINT64_MAX;
-	current->counter_epochs_exhausted = UINT64_MAX;
+	current->publication_wraps = UINT64_MAX;
 	TEST_ASSERT(
 		cp_config_update_modules(dp, cp, 0, NULL, &err) != 0 &&
 			cp_config_current_gen(cp) == current,

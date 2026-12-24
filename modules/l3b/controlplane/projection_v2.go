@@ -15,9 +15,9 @@ import (
 
 // The accepted export owns the state. This immutable index is local to one attachment.
 type virtualView struct {
+	Export                     []byte
 	record                     *layout.L3bVirtualServiceObject
 	incarnation, revision      [32]byte
-	exportSize                 uint64
 	parent                     *pb.ObjectRef
 	scheduler                  pb.Scheduler
 	power, slots               uint32
@@ -30,7 +30,7 @@ type virtualView struct {
 }
 
 func (m *virtualView) Bind(record *layout.L3bVirtualServiceObject) {
-	m.record, m.incarnation, m.revision, m.exportSize = record, record.Incarnation, record.MutationToken, record.ExportSize
+	m.record, m.incarnation, m.revision = record, record.Incarnation, record.MutationToken
 }
 
 func (m *ModulePublisher) virtualView(generation *zone.Generation, name string) (*virtualView, *layout.L3bVirtualServiceObject, error) {
@@ -45,7 +45,7 @@ func (m *ModulePublisher) virtualView(generation *zone.Generation, name string) 
 	if m.publishingView.MatchesRecord(record) {
 		view = m.publishingView
 	}
-	if !view.MatchesRecord(record) {
+	if !view.MatchesRecord(record) || len(view.Export) == 0 {
 		return nil, nil, status.Error(codes.Unavailable, "virtual service projection unavailable")
 	}
 	table := generation.LookupObject(objectshm.SessionTableObjectType, key)
@@ -113,7 +113,7 @@ func (m *virtualView) Project(service *pb.VirtualService, byKey map[endpointKey]
 
 func (m *virtualView) MatchesRecord(record *layout.L3bVirtualServiceObject) bool {
 	return record != nil && m != nil && m.record == record && m.incarnation == record.Incarnation && m.revision == record.MutationToken &&
-		!record.AcceptedExport.IsNil() && m.exportSize == record.ExportSize && uint64(len(m.states)) == uint64(record.VirtualService.RealServerCount)
+		uint64(len(m.states)) == uint64(record.VirtualService.RealServerCount)
 }
 
 func (m *virtualView) Record() *layout.L3bVirtualServiceObject { return m.record }

@@ -157,7 +157,7 @@ func Test_Generation_CountersDuringSlotClear(t *testing.T) {
 	generation, items := craftedGeneration(memory, 1)
 	craftedCounterStorage(memory, &items[0], "rx", 0)
 	storage := items[0].Storage.Get()
-	words := alloc[uint64](memory, int(layout.CounterManagedWords))
+	words := alloc[uint64](memory, 2)
 	words[0], words[1] = 1, 60
 	storage.Registry.Get().Counter(0).Size = 2
 	storage.CounterValueHandles.Get().Set((*byte)(unsafe.Pointer(&words[0])))

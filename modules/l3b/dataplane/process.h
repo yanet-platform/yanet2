@@ -1014,16 +1014,7 @@ l3b_real_is_ready(
 	    now >= real_servers[real_index].eligible_until_ms) {
 		return false;
 	}
-	// The pinned VS holds its publisher alive. Its session table can
-	// belong to a different, much older attachment.
-	const struct l3b_virtual_service_object *object = container_of(
-		virtual_service,
-		struct l3b_virtual_service_object,
-		virtual_service
-	);
-	const struct agent *owner = ADDR_OF(&object->cp_object.entity.agent);
-	return owner != NULL &&
-	       !__atomic_load_n(&owner->superseded, __ATOMIC_ACQUIRE);
+	return true;
 }
 
 /*

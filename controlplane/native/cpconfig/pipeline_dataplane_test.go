@@ -445,14 +445,10 @@ func Test_DeletePipeline_PinnedReplacementDeleteRecreate(t *testing.T) {
 func Test_DeletePipeline_UnpinnedHonorsFences(t *testing.T) {
 	memory := newIdlePipelineFixture(t)
 	instance := memory.Instance()
-	writer := memory.AttachAgent(t, "writer", 1<<20)
-	memory.AttachAgent(t, "writer", 1<<20)
 	before := instance.Cp.CpConfigGen.Load()
 	require.EqualValues(t, 1, before.Refcnt)
 
-	err := cpconfig.DeletePipeline(instance, "idle", memory.deliver(), cpconfig.WithCurrentWriter(writer))
-	require.ErrorIs(t, err, cpconfig.ErrSupersededOwner)
-	err = cpconfig.DeletePipeline(instance, "idle", memory.deliver(), cpconfig.WithInstallCheck(func() error {
+	err := cpconfig.DeletePipeline(instance, "idle", memory.deliver(), cpconfig.WithInstallCheck(func() error {
 		return cpconfig.ErrPrecondition
 	}))
 	require.ErrorIs(t, err, cpconfig.ErrPrecondition)

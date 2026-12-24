@@ -193,10 +193,8 @@ module_ectx_create(
 		goto error;
 	}
 
-	struct cp_config_counter_storage_registry *registered =
-		ADDR_OF(&config_gen_ectx->counter_storage_registry);
 	if (cp_config_counter_storage_registry_insert_module(
-		    registered,
+		    ADDR_OF(&config_gen_ectx->counter_storage_registry),
 		    cp_device->name,
 		    cp_pipeline->name,
 		    cp_function->name,
@@ -216,10 +214,6 @@ module_ectx_create(
 	}
 
 	SET_OFFSET_OF(&module_ectx->counter_storage, counter_storage);
-	struct cp_counter_storage *items = ADDR_OF(&registered->items);
-	SET_OFFSET_OF(
-		&items[registered->count - 1].position_context, module_ectx
-	);
 
 	if (cp_module->runtime_counter_registry_count > 0) {
 		struct counter_storage **runtime_storages =
@@ -2424,124 +2418,6 @@ error:
 	return NULL;
 }
 
-static inline struct cp_config_counter_storage_registry *
-worker_storages(struct config_gen_ectx **roots, uint64_t worker) {
-	struct config_gen_ectx *root = ADDR_OF(roots + worker);
-	return ADDR_OF(&root->counter_storage_registry);
-}
-
-// The module's seven tags are normalized in key order. All workers build
-// positions in the same order, so only worker zero needs a reverse index.
-static void
-finish_positions(
-	struct config_gen_ectx **roots,
-	uint64_t workers,
-	struct cp_config_gen *gen,
-	struct cp_config_gen *old
-) {
-	struct cp_config_counter_storage_registry *first =
-		worker_storages(roots, 0);
-	struct cp_counter_storage *items = ADDR_OF(&first->items);
-	for (size_t idx = 0; idx < first->count; ++idx) {
-		struct cp_counter_storage *item = items + idx;
-		if (item->tag_count != 7 ||
-		    strcmp(item->tags[3].value, "module") != 0) {
-			continue;
-		}
-		uint64_t hash = registry_hash_name_pair(
-			item->tags[4].value,
-			COUNTER_TAG_VALUE_LEN,
-			item->tags[5].value,
-			COUNTER_TAG_VALUE_LEN
-		);
-		struct cp_counter_storage *bucket = items + hash % first->count;
-		item->position_next = bucket->position_bucket;
-		bucket->position_bucket = idx + 1;
-	}
-	for (size_t idx = 0; idx < first->count; ++idx) {
-		for (uint32_t head = items[idx].position_bucket; head != 0;
-		     head = items[head - 1].position_next) {
-			struct cp_counter_storage *leader = items + head - 1;
-			if (leader->position_count != 0) {
-				continue;
-			}
-			struct counter_storage *storage =
-				ADDR_OF(&leader->storage);
-			struct counter_registry *registry =
-				ADDR_OF(&storage->registry);
-			uint64_t count = 0, prior_count = 0, epoch = 0;
-			bool continuous = old != NULL &&
-					  old->config_gen_ectx_count == workers;
-			for (uint32_t link = head; link != 0;
-			     link = items[link - 1].position_next) {
-				struct cp_counter_storage *item =
-					items + link - 1;
-				storage = ADDR_OF(&item->storage);
-				if (ADDR_OF(&storage->registry) != registry) {
-					continue;
-				}
-				++count;
-				for (uint64_t worker = 0;
-				     continuous && worker < workers;
-				     ++worker) {
-					struct config_gen_ectx *root =
-						cp_config_gen_worker_ectx(
-							old, worker
-						);
-					struct cp_counter_storage *prior =
-						root == NULL
-							? NULL
-							: cp_counter_storage_previous(
-								  ADDR_OF(&root->counter_storage_registry
-								  ),
-								  item
-							  );
-					if (prior == NULL ||
-					    prior->position_epoch == 0 ||
-					    (!old->counter_epochs_exhausted &&
-					     prior->position_epoch > old->gen
-					    )) {
-						continuous = false;
-					} else if (epoch == 0) {
-						epoch = prior->position_epoch;
-						prior_count =
-							prior->position_count;
-					} else if (prior->position_epoch !=
-							   epoch ||
-						   prior->position_count !=
-							   prior_count) {
-						continuous = false;
-					}
-				}
-			}
-			if (!continuous || count != prior_count) {
-				epoch = gen->counter_epochs_exhausted
-						? 0
-						: gen->gen;
-			}
-			for (uint32_t link = head; link != 0;
-			     link = items[link - 1].position_next) {
-				storage = ADDR_OF(&items[link - 1].storage);
-				if (ADDR_OF(&storage->registry) != registry) {
-					continue;
-				}
-				for (uint64_t worker = 0; worker < workers;
-				     ++worker) {
-					struct cp_config_counter_storage_registry
-						*all = worker_storages(
-							roots, worker
-						);
-					struct cp_counter_storage *item =
-						ADDR_OF(&all->items) +
-						(link - 1);
-					item->position_count = count;
-					item->position_epoch = epoch;
-				}
-			}
-		}
-	}
-}
-
 struct config_gen_ectx **
 config_gen_ectxs_create(
 	struct cp_config_gen *cp_config_gen,
@@ -2614,7 +2490,6 @@ config_gen_ectxs_create(
 	}
 
 	free(linked_objects);
-	finish_positions(ectxs, worker_count, cp_config_gen, old_config_gen);
 	return ectxs;
 
 error:

@@ -112,7 +112,6 @@ dp_storage_init(
 	spinlock_init(&cp_config->gen_lock);
 	spinlock_init(&cp_config->agent_lock);
 	cp_config->proposal = NULL;
-	cp_config->last_attachment_id = 0;
 
 	SET_OFFSET_OF(&dp_config->cp_config, cp_config);
 	SET_OFFSET_OF(&cp_config->dp_config, dp_config);

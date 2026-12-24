@@ -222,10 +222,7 @@ func (m *ModulePublisher) checkRevision(ctx context.Context, next *pb.PolicyBind
 	}
 	instance := m.owner.Instance
 	if !instance.LockContext(ctx, &instance.Cp.AgentLock.Locked) {
-		if ctx.Err() != nil {
-			return status.FromContextError(ctx.Err()).Err()
-		}
-		return status.Error(codes.Unavailable, "cannot inspect retained policies")
+		return status.FromContextError(ctx.Err()).Err()
 	}
 	defer shm.UnlockSpin(&instance.Cp.AgentLock.Locked)
 	for owner := m.owner.Agent; owner != nil; owner = owner.Prev.Get() {

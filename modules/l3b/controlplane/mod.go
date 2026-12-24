@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"math/bits"
-	"strings"
 	"sync"
 	"time"
 
@@ -50,7 +49,6 @@ func WithUpdateOptions(updates ...cpconfig.UpdateOption) Option {
 
 // L3BModule exposes one generation of the L3B API.
 type L3BModule struct {
-	healthOwners map[string]string
 	*modulebase.Base
 	publisher *ModulePublisher
 	stop      func()
@@ -81,11 +79,10 @@ type Attachment struct {
 }
 
 type moduleStartup struct {
-	healthOwners map[string]string
-	base         *modulebase.Base
-	publisher    *ModulePublisher
-	steps        mssSettings
-	interval     time.Duration
+	base      *modulebase.Base
+	publisher *ModulePublisher
+	steps     mssSettings
+	interval  time.Duration
 }
 
 // Attach registers the L3B writer on fresh storage.
@@ -125,13 +122,6 @@ func Attach(config *Config, options ...Option) (*Attachment, error) {
 			return nil, errors.New("invalid L3B deployment ceiling")
 		}
 	}
-	owners := make(map[string]string, len(config.Health))
-	for _, assignment := range config.Health {
-		if assignment.Principal == "" || assignment.Principal == "anonymous" || strings.IndexFunc(assignment.Principal, func(r rune) bool { return r < 32 || r > 126 }) >= 0 {
-			return nil, errors.New("health assignment requires an authenticated principal")
-		}
-		owners[assignment.ID] = assignment.Principal
-	}
 	health, err := configureHealth(config.Health)
 	if err != nil {
 		return nil, err
@@ -147,10 +137,7 @@ func Attach(config *Config, options ...Option) (*Attachment, error) {
 		return nil, err
 	}
 	m.owner = base.NativeAgent()
-	if err := m.owner.Instance.MonitorDataplane(); err != nil {
-		return nil, errors.Join(err, base.Close())
-	}
-	return &Attachment{&moduleStartup{healthOwners: owners, base: base, publisher: m, steps: steps, interval: interval}}, nil
+	return &Attachment{&moduleStartup{base: base, publisher: m, steps: steps, interval: interval}}, nil
 }
 
 // Close abandons startup and releases the mapping.
@@ -176,10 +163,10 @@ func (m *Attachment) Start() (*L3BModule, error) {
 	if base == nil {
 		return nil, errors.New("L3B attachment already consumed")
 	}
-	return startModule(m.publisher, base, m.steps, m.interval, m.healthOwners)
+	return startModule(m.publisher, base, m.steps, m.interval)
 }
 
-func startModule(m *ModulePublisher, base *modulebase.Base, steps mssSettings, interval time.Duration, owners map[string]string) (*L3BModule, error) {
+func startModule(m *ModulePublisher, base *modulebase.Base, steps mssSettings, interval time.Duration) (*L3BModule, error) {
 	if err := steps.Install(m.owner, m.options); err != nil {
 		return nil, errors.Join(err, base.Close())
 	}
@@ -198,7 +185,7 @@ func startModule(m *ModulePublisher, base *modulebase.Base, steps mssSettings, i
 		}
 		m.unavailable.Store(true)
 	}
-	return &L3BModule{Base: base, publisher: m, stop: stop, healthOwners: owners}, nil
+	return &L3BModule{Base: base, publisher: m, stop: stop}, nil
 }
 
 func startMaintenance(base *modulebase.Base, publisher *ModulePublisher, interval time.Duration) func() {

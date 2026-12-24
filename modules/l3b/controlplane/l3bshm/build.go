@@ -103,7 +103,6 @@ func NewConfigContext(ctx context.Context, owner *agent.Agent, name string, rule
 			return nil, err
 		}
 	}
-	cpconfig.ManagePairs(&config.CpModule.CounterRegistry)
 	return &config.CpModule, nil
 }
 
@@ -128,9 +127,6 @@ func FreeContext(ctx context.Context, instance *zone.Instance, module *layout.Cp
 
 func destroy(config *layout.ModuleConfig) {
 	context := &config.CpModule.Entity.MemoryContext
-	if pointer := config.AcceptedExport.Get(); pointer != nil {
-		shmalloc.FreeArray(context, unsafe.Slice(pointer, config.ExportSize))
-	}
 	if pointer := config.Bindings.Get(); pointer != nil {
 		shmalloc.FreeArray(context, unsafe.Slice(pointer, config.DestinationFilterRuleCount))
 	}

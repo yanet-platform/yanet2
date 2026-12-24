@@ -146,16 +146,13 @@
 // worker's WRR position; per-worker object requests and sample storage
 // are introduced; L3B bindings and Echo groups extend the objects;
 // packet admission reasons and contiguous forwarding outcomes per scope
-// join the counters; counter periods and the module position
-// index extend the counter layer;
-// managed packet counters reserve private words in the native pool;
+// join the counters;
 // L3B reals carry a resolved source and an IPv6 splice offset;
 // encapsulation refusals are counted per module, VS and real; adjacent
 // placements carry incarnation-bound error distribution, per-service
 // clone ingress and worker-shared fanout credit; retired configurations
 // retain management state without placement; the session layer
-// keeps retirement state; written L3B counter heads store the inverse
-// even for period zero.
+// keeps retirement state.
 #define YANET_MODULE_ABI_VERSION 79
 
 // Symbol name a module .so exports carrying its compiled-against

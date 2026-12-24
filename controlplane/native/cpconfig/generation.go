@@ -54,13 +54,6 @@ func freeSlotPush(counters *layout.CounterRegistry, pool int, offset uint64) err
 	return nil
 }
 
-func counterSlotWords(counter *layout.Counter) uint64 {
-	if counter.Flags&uint32(layout.CounterManagedPair) != 0 {
-		return uint64(layout.CounterManagedWords)
-	}
-	return counter.Size
-}
-
 // linkCounters places a registry's counters in value slots, continuing
 // the registry it displaces, as counter_registry_link does.
 //
@@ -83,7 +76,7 @@ func linkCounters(fresh, old *layout.CounterRegistry) error {
 		if counter.Offset != counterUnplaced {
 			continue
 		}
-		pool := logUp(counterSlotWords(counter))
+		pool := logUp(counter.Size)
 		if fresh.FreeCounts[pool] > 0 {
 			fresh.FreeCounts[pool]--
 			counter.Offset = freeSlots(fresh, pool)[fresh.FreeCounts[pool]]
@@ -123,14 +116,14 @@ func carryCounters(fresh, old *layout.CounterRegistry) error {
 		}
 		if position != registry.Invalid {
 			counter := fresh.Counter(uint64(position))
-			if counter.Size != carried.Size || counterSlotWords(counter) != counterSlotWords(carried) {
+			if counter.Size != carried.Size {
 				return fmt.Errorf("counter %q: size %d, registered as %d", key, counter.Size, carried.Size)
 			}
 			counter.Offset = carried.Offset
 			continue
 		}
 		if carried.Age >= counterMaxAge {
-			if err := freeSlotPush(fresh, logUp(counterSlotWords(carried)), carried.Offset); err != nil {
+			if err := freeSlotPush(fresh, logUp(carried.Size), carried.Offset); err != nil {
 				return err
 			}
 			continue
@@ -140,7 +133,6 @@ func carryCounters(fresh, old *layout.CounterRegistry) error {
 			return err
 		}
 		fresh.Counter(index).Offset = carried.Offset
-		fresh.Counter(index).Flags = carried.Flags & uint32(layout.CounterManagedPair)
 	}
 	return nil
 }
@@ -205,10 +197,10 @@ func (m *build) upsertModule(module *layout.CpModule) error {
 }
 
 // NextGenerationNumber predicts the publication number under the same base
-// check as the writer. Nonzero wraps keep counter epoch issuance disabled.
+// check as the writer.
 func NextGenerationNumber(old *layout.CpConfigGen) (wraps, number uint64, ok bool) {
 	number, carry := bits.Add64(old.Gen, 1, 0)
-	wraps, overflow := bits.Add64(old.CounterEpochsExhausted, 0, carry)
+	wraps, overflow := bits.Add64(old.PublicationWraps, 0, carry)
 	return wraps, number, overflow == 0
 }
 
@@ -235,7 +227,7 @@ func (m *build) copyGeneration() (err error) {
 	m.gen = gen
 	old := m.old
 	gen.Gen = number
-	gen.CounterEpochsExhausted = wraps
+	gen.PublicationWraps = wraps
 	// The new generation starts with the reference its publication
 	// holds.
 	gen.Refcnt = 1

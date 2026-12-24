@@ -19,7 +19,6 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	gateway "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	blackhole "github.com/yanet-platform/yanet2/modules/blackhole/controlplane/blackholepb/v1"
@@ -39,8 +38,8 @@ func executables(t *testing.T, name string) []string {
 	return matches
 }
 
-// processDescriptor checks the time namespace while the selected process is alive.
-func processDescriptor(t *testing.T, name string) (int, int) {
+// checkedPID checks the time namespace while the selected process is alive.
+func checkedPID(t *testing.T, name string) int {
 	t.Helper()
 	matches := executables(t, name)
 	require.Len(t, matches, 1)
@@ -60,7 +59,7 @@ func processDescriptor(t *testing.T, name string) (int, int) {
 	events, err := unix.Poll([]unix.PollFd{{Fd: int32(descriptor), Events: unix.POLLIN}}, 0)
 	require.NoError(t, err)
 	require.Zero(t, events, "%s exited during clock verification", name)
-	return descriptor, process
+	return process
 }
 
 // Pause packet workers only: the assigner must still accept the proposal.
@@ -140,8 +139,8 @@ func moduleGateway(t *testing.T) (context.Context, *grpc.ClientConn) {
 		}
 	}
 	require.Equal(t, 1, count)
-	processDescriptor(t, "yanet-controlplane")
-	client := pb.NewL3BServiceClient(connection)
+	checkedPID(t, "yanet-controlplane")
+	client := pb.NewL3BServiceClient(fixtureConnection(t, "acl"))
 	_, err = client.OpenHealthStream(ctx, &pb.OpenHealthStreamRequest{
 		AssignmentId: []byte("assignment"), ActivationId: []byte("activation"),
 	})
@@ -174,7 +173,7 @@ const storagePath = "/dev/hugepages/yanet"
 // Test_Gateway_StorageReady runs after the interface appears and before control plane startup.
 func Test_Gateway_StorageReady(t *testing.T) {
 	require.Eventually(t, func() bool {
-		storage, err := zone.AttachLive(storagePath)
+		storage, err := zone.Attach(storagePath)
 		if err != nil {
 			return false
 		}
@@ -182,43 +181,6 @@ func Test_Gateway_StorageReady(t *testing.T) {
 		return len(storage.Instances) == 1 && storage.Instances[0].Dp.WorkerCount > 0
 	}, 15*time.Second, 50*time.Millisecond)
 	require.Empty(t, executables(t, "yanet-controlplane"))
-}
-
-// Test_Gateway_DataplaneExit rejects reads and writes even with an outstanding permit.
-func Test_Gateway_DataplaneExit(t *testing.T) {
-	ctx, connection := moduleGateway(t)
-	descriptor, _ := processDescriptor(t, "yanet-dataplane")
-	firstPublication(t, ctx, connection)
-	client := pb.NewL3BServiceClient(connection)
-	prepare := &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_MODULE_CONFIG.Enum(), Name: "late"}
-	grant, err := client.PrepareCreate(ctx, prepare)
-	require.NoError(t, err)
-	require.NoError(t, unix.PidfdSendSignal(descriptor, unix.SIGKILL, nil, 0))
-	events, err := unix.Poll([]unix.PollFd{{Fd: int32(descriptor), Events: unix.POLLIN}}, 5000)
-	require.NoError(t, err)
-	require.Equal(t, 1, events)
-	storage, err := zone.Attach(storagePath)
-	require.NoError(t, err)
-	defer storage.Close()
-	_, err = client.ListModuleConfigs(ctx, &pb.ListModuleConfigsRequest{})
-	require.Equal(t, codes.Unavailable, status.Code(err))
-	// Exercise admission with the generation lock unavailable.
-	instance := storage.Instances[0]
-	lockCtx, cancelLock := context.WithTimeout(ctx, time.Second)
-	defer cancelLock()
-	require.True(t, instance.LockContext(lockCtx, &instance.Cp.GenLock.Locked), "generation lock stayed busy")
-	defer shm.UnlockSpin(&instance.Cp.GenLock.Locked)
-	_, err = client.ListModuleConfigs(ctx, &pb.ListModuleConfigsRequest{})
-	require.Equal(t, codes.Unavailable, status.Code(err))
-	_, err = client.PrepareCreate(ctx, prepare)
-	require.Equal(t, codes.Unavailable, status.Code(err))
-	_, err = client.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequest{Config: &pb.ModuleConfig{Name: "late", Services: pb.NewServiceList(nil)}, Permit: grant.GetPermit()})
-	require.Equal(t, codes.Unavailable, status.Code(err))
-	_, err = client.PrepareCreate(ctx, &pb.PrepareCreateRequest{})
-	require.Equal(t, codes.InvalidArgument, status.Code(err))
-	t.Log("dataplane exited; list, prepare and create returned Unavailable")
-	_, err = gateway.NewGatewayClient(connection).ListServices(ctx, &gateway.ListServicesRequest{})
-	require.NoError(t, err)
 }
 
 // Test_Gateway_ColdStart verifies that fresh storage fences previous tokens.
@@ -230,8 +192,10 @@ func Test_Gateway_ColdStart(t *testing.T) {
 	token, err := os.ReadFile("l3b-token")
 	require.NoError(t, err)
 	publishModule(t, ctx, connection)
-	_, process := processDescriptor(t, "yanet-dataplane")
+	process := checkedPID(t, "yanet-dataplane")
 	client := pb.NewL3BServiceClient(connection)
+	_, err = client.PrepareCreate(ctx, &pb.PrepareCreateRequest{})
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
 	list, err := client.ListModuleConfigs(ctx, &pb.ListModuleConfigsRequest{})
 	require.NoError(t, err)
 	require.Len(t, list.GetPage().GetMembers(), 1)
@@ -424,7 +388,7 @@ func Test_Gateway_ModulePublication(t *testing.T) {
 
 func publishModule(t *testing.T, ctx context.Context, connection *grpc.ClientConn) {
 	t.Helper()
-	_, process := processDescriptor(t, "yanet-dataplane")
+	process := checkedPID(t, "yanet-dataplane")
 	client := pb.NewL3BServiceClient(connection)
 	_, err := client.ListModuleConfigs(ctx, &pb.ListModuleConfigsRequest{})
 	require.NoError(t, err)

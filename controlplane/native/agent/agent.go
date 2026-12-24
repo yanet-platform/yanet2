@@ -14,7 +14,6 @@ package agent
 import (
 	"errors"
 	"fmt"
-	"math"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -41,9 +40,8 @@ var ErrNoMemory = fmt.Errorf("control-plane zone: %w", shmalloc.ErrNoMemory)
 
 // Agent is an agent this process attached.
 type Agent struct {
-	Instance     *zone.Instance
-	Agent        *layout.Agent
-	attachmentID uint64
+	Instance *zone.Instance
+	Agent    *layout.Agent
 }
 
 // FreeSize returns the bytes currently available in the agent's arenas.
@@ -145,15 +143,9 @@ func tryRegister(m *Agent) (*zone.Generation, error) {
 	if generation.Gen != nil {
 		agent.Gen = generation.Gen.Gen
 	}
-	if cp.LastAttachmentId == math.MaxUint64 {
-		return generation, errors.New("agent attachment IDs exhausted")
-	}
 	if err := register(cp, agent); err != nil {
 		return generation, err
 	}
-	cp.LastAttachmentId++
-	agent.AttachmentId = cp.LastAttachmentId
-	m.attachmentID = agent.AttachmentId
 	return generation, nil
 }
 
@@ -210,7 +202,6 @@ func register(cp *layout.CpConfig, agent *layout.Agent) error {
 	for idx := range slots {
 		existing := slots[idx].Get()
 		if shm.String(existing.Name[:]) == name {
-			atomic.StoreUint32(&existing.Superseded, 1)
 			slots[idx].Set(agent)
 			agent.Prev.Set(existing)
 			return nil
@@ -250,22 +241,19 @@ func sweep(cp *layout.CpConfig) {
 	teardown.SweepAgentsLocked(cp)
 }
 
-// IsCurrent checks the attachment identity under the agent lock. A swept
-// agent's address may already belong to another writer of the same name.
-func IsCurrent(cp *layout.CpConfig, m *Agent) bool {
-	return m.attachmentID != 0 && IsCurrentEntityOwner(cp, m.Agent) && m.attachmentID == m.Agent.AttachmentId
-}
-
-// IsCurrentEntityOwner requires the agent lock and a live entity that keeps
-// its owner allocated. Detached writer handles must use IsCurrent instead.
-func IsCurrentEntityOwner(cp *layout.CpConfig, agent *layout.Agent) bool {
+// IsCurrent reports whether the agent heads the registry slot of its
+// name, as agent_is_current does.
+//
+// One a later attach of the same name superseded is not current. The
+// caller holds the agent lock.
+func IsCurrent(cp *layout.CpConfig, agent *layout.Agent) bool {
 	agents := cp.AgentRegistry.Get()
 	if agents == nil {
 		return false
 	}
 	for head := range registry.Pointees(agents.Agents(int(agents.Count))) {
-		if head == agent {
-			return atomic.LoadUint32(&head.Superseded) == 0
+		if shm.Equal(head.Name[:], shm.String(agent.Name[:])) {
+			return head == agent
 		}
 	}
 	return false

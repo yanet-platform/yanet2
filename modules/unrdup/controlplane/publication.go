@@ -36,7 +36,7 @@ func (m *backend) pin(write bool) (*zone.Generation, error) {
 	}
 	control := m.agent.Instance.Cp
 	shm.LockSpin(&control.AgentLock.Locked)
-	current := agent.IsCurrent(control, m.agent)
+	current := agent.IsCurrent(control, m.agent.Agent)
 	if current && write {
 		atomic.AddUint64(&m.agent.Agent.LoadedEntityCount, 1)
 	}
@@ -258,7 +258,7 @@ func (m *backend) Apply(ctx context.Context, name string, payload *ModuleConfig,
 		}
 	}
 	var now uint64
-	options := append(slices.Clone(m.options), cpconfig.WithCurrentWriter(m.agent), cpconfig.WithGenerationCheck(func(published, _ *layout.CpConfigGen) error {
+	options := append(slices.Clone(m.options), cpconfig.WithGenerationCheck(func(published, _ *layout.CpConfigGen) error {
 		if published != generation.Gen || exists && !bytes.Equal(previous.Revision[:], expected) {
 			return status.Error(codes.Aborted, "publication changed")
 		}

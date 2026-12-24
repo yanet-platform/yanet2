@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -27,7 +28,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
-	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 	"github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bshm"
@@ -62,6 +62,8 @@ type ModulePublisher struct {
 	unavailable    atomic.Bool
 	cursorKey      []byte
 	cursorSigner   ed25519.PrivateKey
+	exports        sync.Map // *layout.CpEntity to immutable []byte, read under a generation pin
+	exportBytes    uint64
 	retired        []*layout.CpModule
 	retiredObjects []retiredObject
 	cleanupPages   map[*layout.CpObject]*pb.VsStatusPage
@@ -78,29 +80,21 @@ type ModulePublisher struct {
 //
 // A standalone publisher cannot reconstruct a previous writer's local indexes.
 func NewModulePublisher(owner *agent.Agent, options ...cpconfig.UpdateOption) *ModulePublisher {
-	m := newPublisher(owner, nil, options)
-	if owner == nil {
-		return m
-	}
-	generation, err := m.pinPublished(context.Background(), false)
-	if err != nil {
-		m.unavailable.Store(true)
-		return m
-	}
-	defer generation.Release()
+	return newPublisher(owner, nil, options)
+}
+
+func hasRetainedL3B(generation *zone.Generation) bool {
 	for _, entry := range generation.Modules() {
-		if entry.Type == "l3b" {
-			m.unavailable.Store(true)
-			return m
+		if entry.Type == "l3b" || entry.Type == "set_mss" && entry.Agent == "l3b" {
+			return true
 		}
 	}
 	for _, entry := range generation.Objects() {
 		if entry.Type == acceptedType || entry.Type == objectshm.SessionTableObjectType {
-			m.unavailable.Store(true)
-			break
+			return true
 		}
 	}
-	return m
+	return false
 }
 
 func newPublisher(owner *agent.Agent, health map[string]*healthStream, options []cpconfig.UpdateOption) *ModulePublisher {
@@ -114,6 +108,16 @@ func newPublisher(owner *agent.Agent, health map[string]*healthStream, options [
 		cursorKey: newIdentity(), cursorSigner: ed25519.NewKeyFromSeed(newIdentity()), sessionDefault: uint32(layout.L3sIndexSize),
 		writer: semaphore.NewWeighted(1), state: semaphore.NewWeighted(1), admissionWait: 100 * time.Millisecond, policy: defaults,
 	}
+	if owner == nil {
+		return m
+	}
+	generation, err := m.pinPublished(context.Background(), false)
+	if err != nil {
+		m.unavailable.Store(true)
+		return m
+	}
+	defer generation.Release()
+	m.unavailable.Store(hasRetainedL3B(generation))
 	return m
 }
 
@@ -245,9 +249,6 @@ func (m *ModulePublisher) pinPublished(ctx context.Context, writing bool) (*zone
 // Keep the allocator alive through candidate cleanup on supersession.
 func pinOwner(ctx context.Context, owner *agent.Agent, writing bool) (*zone.Generation, error) {
 	instance := owner.Instance
-	if !instance.DataplaneAlive() {
-		return nil, status.Error(codes.Unavailable, "dataplane process unavailable")
-	}
 	generation, err := instance.PinContext(ctx)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -258,12 +259,9 @@ func pinOwner(ctx context.Context, owner *agent.Agent, writing bool) (*zone.Gene
 	control := instance.Cp
 	if !instance.LockContext(ctx, &control.AgentLock.Locked) {
 		generation.ReleaseContext(ctx)
-		if ctx.Err() != nil {
-			return nil, status.FromContextError(ctx.Err()).Err()
-		}
-		return nil, status.Error(codes.Unavailable, "dataplane process unavailable")
+		return nil, status.FromContextError(ctx.Err()).Err()
 	}
-	current := agent.IsCurrent(control, owner)
+	current := agent.IsCurrent(control, owner.Agent)
 	if current && writing {
 		atomic.AddUint64(&owner.Agent.LoadedEntityCount, 1)
 	}
@@ -310,7 +308,7 @@ func (m *ModulePublisher) retireObject(object *layout.CpObject) {
 	}
 	item := retiredObject{Object: object}
 	if bytes.HasPrefix(object.Name[:], []byte("group-")) {
-		// The pinned generation still owns the root, even after takeover.
+		// The pinned generation still owns the root.
 		record := (*layout.L3bVirtualServiceObject)(unsafe.Pointer(object))
 		root := record.PolicyRoot.Get()
 		item.RootOwner = root.CpObject.Entity.Agent.Get()
@@ -338,7 +336,11 @@ func (m *ModulePublisher) finishWrite(ctx context.Context, generation *zone.Gene
 		return
 	}
 	m.retired = slices.DeleteFunc(m.retired, func(module *layout.CpModule) bool {
-		return l3bshm.FreeContext(ctx, m.owner.Instance, module) == nil
+		if l3bshm.FreeContext(ctx, m.owner.Instance, module) != nil {
+			return false
+		}
+		m.dropExport(&module.Entity)
+		return true
 	})
 	retained := map[*layout.L3bVirtualServiceObject]bool{}
 	m.retiredObjects = slices.DeleteFunc(m.retiredObjects, func(item retiredObject) bool {
@@ -361,6 +363,7 @@ func (m *ModulePublisher) finishWrite(ctx context.Context, generation *zone.Gene
 			retained[root] = true
 			return false
 		}
+		m.dropExport(&object.Entity)
 		delete(m.cleanupPages, object)
 		return true
 	})
@@ -597,26 +600,18 @@ func (m *ModulePublisher) publishModule(ctx context.Context, generation *zone.Ge
 		m.retireModule(module)
 		return nil, publicationError(err)
 	}
-	data, ok := shmalloc.AllocArray[byte](&module.Entity.MemoryContext, uint64(len(body)))
-	if !ok {
-		m.retireModule(module)
-		return nil, status.Error(codes.ResourceExhausted, "cannot retain module export")
-	}
-	copy(data, body)
-	record.AcceptedExport.Set(&data[0])
-	record.ExportSize = uint64(len(data))
 	copy(record.Incarnation[:], incarnation)
 	// A removed VIP can later occupy its old counter slot. Carry only live bindings.
 	type echoKey struct {
 		family  byte
 		address [16]byte
 	}
-	prior := map[echoKey]uint64{}
+	prior := map[echoKey]bool{}
 	previous := (*layout.ModuleConfig)(unsafe.Pointer(generation.LookupModule("l3b", name)))
 	if previous != nil {
 		record.AdmissionRequired = previous.AdmissionRequired
 		for _, group := range unsafe.Slice(previous.EchoGroups.Get(), previous.EchoGroupCount) {
-			prior[echoKey{group.Family, group.Address}] = group.BindingEpoch
+			prior[echoKey{group.Family, group.Address}] = true
 		}
 	}
 	// Once individual addresses are forgotten, a managed module must
@@ -627,30 +622,29 @@ func (m *ModulePublisher) publishModule(ctx context.Context, generation *zone.Ge
 	groups := unsafe.Slice(record.EchoGroups.Get(), record.EchoGroupCount)
 	for idx := range groups {
 		group := &groups[idx]
-		epoch, present := prior[echoKey{group.Family, group.Address}]
+		present := prior[echoKey{group.Family, group.Address}]
 		if !present && record.AdmissionRequired != 0 && deadline == 0 {
 			m.retireModule(module)
 			return nil, status.Error(codes.FailedPrecondition, "new VIP requires admission")
 		}
-		if validCounterEpoch(generation.Gen, epoch) {
-			group.BindingEpoch = epoch
-		}
-		if group.BindingEpoch == 0 && generation.Gen.CounterEpochsExhausted == 0 {
-			group.BindingEpoch = generation.Gen.Gen + 1
-		}
+
 	}
 	// Unlinking the last child must not turn a later update into a first publication.
 	if len(config.Services.Items()) != 0 || len(config.ExcludedVips) != 0 {
 		record.AdmissionRequired = 1
 	}
 	rand.Read(record.MutationToken[:])
-	copy(record.Metadata[:], config.GetMetadata())
 	accepted := m.version(record.Incarnation[:], record.MutationToken[:])
 	options := m.publicationOptions(ctx, generation, grant)
 	if deadline != 0 {
 		options = append(options, cpconfig.WithInstallCheck(func() error { return admissionFresh(deadline) }))
 	}
+	if err := m.storeExport(&module.Entity, body); err != nil {
+		m.retireModule(module)
+		return nil, err
+	}
 	if err := cpconfig.UpdateModules(m.owner.Instance, []*layout.CpModule{module}, options...); err != nil {
+		m.dropExport(&module.Entity)
 		if cleanup := l3bshm.FreeContext(ctx, m.owner.Instance, module); cleanup != nil {
 			m.retireModule(module)
 			if ctx.Err() != nil {
@@ -670,7 +664,7 @@ func (m *ModulePublisher) publishModule(ctx context.Context, generation *zone.Ge
 // Module links are unique and ordered. Native publication refuses removal
 // of a linked object, so the pinned links identify their original targets.
 func (m *ModulePublisher) moduleSnapshot(ctx context.Context, generation *zone.Generation, name string) (*pb.ModuleConfig, *pb.AcceptedVersion, error) {
-	config, record, err := retainedModule(ctx, generation, name)
+	config, record, err := m.retainedModule(ctx, generation, name)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -693,14 +687,14 @@ func moduleRecord(generation *zone.Generation, name string) (*layout.ModuleConfi
 	return record, nil
 }
 
-func retainedModule(ctx context.Context, generation *zone.Generation, name string) (*pb.ModuleConfig, *layout.ModuleConfig, error) {
+func (m *ModulePublisher) retainedModule(ctx context.Context, generation *zone.Generation, name string) (*pb.ModuleConfig, *layout.ModuleConfig, error) {
 	record, err := moduleRecord(generation, name)
 	if err != nil {
 		return nil, nil, err
 	}
 	module := &record.CpModule
 	config := new(pb.ModuleConfig)
-	if record.AcceptedExport.IsNil() || proto.Unmarshal(unsafe.Slice(record.AcceptedExport.Get(), record.ExportSize), config) != nil || config.Name != name || config.Validate() != nil || config.Confirmed == nil || uint64(len(config.Confirmed.Members)) != module.ObjectCount {
+	if proto.Unmarshal(m.exportFor(&module.Entity), config) != nil || config.Name != name || config.Validate() != nil || config.Confirmed == nil || uint64(len(config.Confirmed.Members)) != module.ObjectCount {
 		return nil, nil, status.Error(codes.Unavailable, "invalid confirmed module export")
 	}
 	parents := make(map[string]*pb.ObjectRef, len(config.Services.Items()))
@@ -729,10 +723,10 @@ func retainedModule(ctx context.Context, generation *zone.Generation, name strin
 			return nil, nil, status.Error(codes.Unavailable, "invalid module link")
 		}
 		linked := (*layout.L3bVirtualServiceObject)(unsafe.Pointer(object))
-		if linked.AcceptedExport.Get() == nil || linked.Incarnation == [32]byte{} {
+		if linked.Incarnation == [32]byte{} {
 			return nil, nil, status.Error(codes.Unavailable, "incomplete linked service")
 		}
-		service, _, _, err := pb.DecodeVirtualServiceExport(unsafe.Slice(linked.AcceptedExport.Get(), linked.ExportSize))
+		service, _, _, err := pb.DecodeVirtualServiceExport(m.exportFor(&object.Entity))
 		if err != nil || acceptedKey(pb.Kind_KIND_VIRTUAL_SERVICE, service.GetName()) != key {
 			return nil, nil, status.Error(codes.Unavailable, "inconsistent module link")
 		}
@@ -820,7 +814,7 @@ func (m *ModulePublisher) UpdateModuleConfig(ctx context.Context, request *pb.Up
 	}
 	compact := len(request.CompactExcludedVips) != 0
 	if compact {
-		config, err = compactExclusions(ctx, generation, current, request)
+		config, err = m.compactExclusions(ctx, generation, current, request)
 	} else {
 		var prior *pb.BindingList
 		if request.ExcludeOnly || request.AdmitBeforeMs == nil && len(current.Confirmed.Members) != 0 {

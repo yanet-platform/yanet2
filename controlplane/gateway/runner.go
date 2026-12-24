@@ -185,10 +185,6 @@ func (m *InProcessServiceRunner) register(listener *bufconn.Listener) error {
 		return err
 	}
 
-	if receiver, ok := m.module.(interface{ AcceptAuthenticatedOwner(string) bool }); ok {
-		b.AcceptOwner = receiver.AcceptAuthenticatedOwner
-	}
-
 	for _, name := range names {
 		if _, err := m.registry.RegisterBackend(name, b, BackendKindInProcess); err != nil {
 			return fmt.Errorf("failed to register in-process service %q: %w", name, err)

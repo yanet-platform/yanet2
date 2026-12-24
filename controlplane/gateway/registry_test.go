@@ -12,7 +12,6 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
-	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/yanet-platform/yanet2/controlplane/gateway"
@@ -893,42 +892,4 @@ func Test_GatewayService_Register_UnixEndpointOpenWithoutAuthorizer(t *testing.T
 		Backend: &ynpb.BackendDesc{Name: "svc.Foo", Endpoint: "/tmp/svc.sock"},
 	})
 	require.NoError(t, err)
-}
-
-// Test_Gateway_OwnerMetadata verifies that only an opted-in module receives
-// the authenticated identity, regardless of client-supplied headers.
-func Test_Gateway_OwnerMetadata(t *testing.T) {
-	const key = "x-yanet-authenticated-owner"
-	for _, endpoint := range []string{"module", "ordinary", "localhost:8080", "/tmp/service.sock"} {
-		t.Run(endpoint, func(t *testing.T) {
-			reg := gateway.NewBackendRegistry()
-			t.Cleanup(func() { _ = reg.Close() })
-			name := "svc.Foo"
-			if endpoint == "module" || endpoint == "ordinary" {
-				var service gateway.Service = &healthService{}
-				if endpoint == "module" {
-					service = &countingHealthService{}
-				}
-				name = service.ServicesNames()[0]
-				startServiceRunner(t, gateway.NewInProcessServiceRunner(service, reg, "gateway.test:8080"))
-			} else {
-				_, err := gateway.NewGatewayService(reg).Register(t.Context(), &ynpb.RegisterRequest{
-					Backend: &ynpb.BackendDesc{Name: name, Endpoint: endpoint},
-				})
-				require.NoError(t, err)
-			}
-			backend := getBackendEntry(t, reg, name).GetBackend()
-			for _, principal := range []*core.Principal{{User: "alice"}, {User: "alice", IsAnonymous: true}, {User: "bob"}} {
-				ctx := metadata.NewIncomingContext(t.Context(), metadata.Pairs(key, "fake", key, "alice"))
-				out, _, err := backend.GetConnection(core.WithPrincipal(ctx, principal), "")
-				require.NoError(t, err)
-				md, _ := metadata.FromOutgoingContext(out)
-				if endpoint == "module" && !principal.IsAnonymous && principal.User == "alice" {
-					require.Equal(t, []string{"alice"}, md.Get(key))
-				} else {
-					require.Empty(t, md.Get(key))
-				}
-			}
-		})
-	}
 }

@@ -11,7 +11,6 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	pb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrduppb/v1"
 	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupshm"
@@ -115,10 +114,7 @@ func (m *backend) Show(name string) (*pb.ShowConfigResponse, error) {
 		return nil, err
 	}
 	response := &pb.ShowConfigResponse{Name: name, Config: config, Revision: bytes.Clone(record.Revision[:])}
-	positions, known := cpconfig.ModulePositions(generation, moduleType, name)
-	if !known {
-		return response, nil
-	}
+	positions := generation.NamedModulePositions(moduleType, name)
 	observation := &pb.Observation{Generation: generation.Gen.Gen, Adopted: len(positions) > 0 && adopted(generation.Gen)}
 	devices := map[string]bool{}
 	for _, position := range positions {

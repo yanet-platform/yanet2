@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"maps"
 	"math"
-	"unsafe"
 
 	"golang.org/x/sync/semaphore"
 	"google.golang.org/grpc/codes"
@@ -280,7 +279,8 @@ func (m *ModulePublisher) healthSnapshot(generation *zone.Generation, stream *he
 	if err != nil || now > math.MaxUint64-uint64(stream.Lease) || now < stream.Opened {
 		return nil, nil, 0, status.Error(codes.Unavailable, "invalid checker clock")
 	}
-	page := &pb.SnapshotPage{Accepted: m.version(record.Incarnation[:], record.MutationToken[:]), Chunk: unsafe.Slice(record.AcceptedExport.Get(), record.ExportSize)}
+	body := view.Export
+	page := &pb.SnapshotPage{Accepted: m.version(record.Incarnation[:], record.MutationToken[:]), Chunk: body}
 	return page, states, now, nil
 }
 
