@@ -218,19 +218,11 @@ func compileRules(config *layout.AclModuleConfig, rules []ACLRule, fw4MapName, f
 	if err := buildL2(config, set); err != nil {
 		return fmt.Errorf("init filter_l2: %w", err)
 	}
-	core4, err := buildIP4(config, set)
-	if err != nil {
+	if err := buildIP4(config, set); err != nil {
 		return fmt.Errorf("init filter_ip4: %w", err)
 	}
-	if err := buildPaths(module, set, core4, paths4(config)); err != nil {
-		return fmt.Errorf("init the ip4 paths: %w", err)
-	}
-	core6, err := buildIP6(config, set)
-	if err != nil {
+	if err := buildIP6(config, set); err != nil {
 		return fmt.Errorf("init filter_ip6: %w", err)
-	}
-	if err := buildPaths(module, set, core6, paths6(config)); err != nil {
-		return fmt.Errorf("init the ip6 paths: %w", err)
 	}
 	config.CompilationTimeNs = uint64(time.Since(start).Nanoseconds())
 
@@ -553,33 +545,26 @@ func buildL2(config *layout.AclModuleConfig, set *ruleset) error {
 	return device.Stage().Decode(set.L2.Members, &config.FilterL2.RuleMap, context, "l2:rules")
 }
 
-// buildIP4 builds the IPv4 core classifier and the plain IPv4 filter, and
-// returns the core's stage the paths join onto.
-func buildIP4(config *layout.AclModuleConfig, set *ruleset) (*classify.Stage, error) {
+// buildIP4 commits the IPv4 lookups once every path has contributed.
+func buildIP4(config *layout.AclModuleConfig, set *ruleset) error {
 	context := &config.CpModule.Entity.MemoryContext
 	classifier := &config.ClassifierCore4
 	device, err := classify.CompileDevice(set.Devices(set.Has4.Members))
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if err := device.Commit(&classifier.DevAttr, context, "ip4:device"); err != nil {
-		return nil, err
+		return err
 	}
 	src, err := classify.CompileNet4(set.Net4s(set.Has4.Members, func(item *rule) []netip.Prefix { return item.Src4 }))
 	if err != nil {
-		return nil, err
-	}
-	if err := src.Commit(&classifier.Net4SrcAttr, &config.CpModule.Entity, "ip4:net4_src"); err != nil {
-		return nil, err
+		return err
 	}
 	dst, err := classify.CompileNet4(set.Net4s(set.Has4.Members, func(item *rule) []netip.Prefix { return item.Dst4 }))
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if err := dst.Commit(&classifier.Net4DstAttr, &config.CpModule.Entity, "ip4:net4_dst"); err != nil {
-		return nil, err
-	}
-	return buildCore(context, &config.CpModule.Entity, set, device.Stage(), src.Stage(), dst.Stage(), coreTables{
+	source, destination, err := buildFamily(&config.CpModule, set, device.Stage(), src.Stage(), dst.Stage(), paths4(config), coreTables{
 		Prefix:     "ip4",
 		Members:    set.Has4.Members,
 		IPProto:    &classifier.IpprotoAttr,
@@ -592,35 +577,41 @@ func buildIP4(config *layout.AclModuleConfig, set *ruleset) (*classify.Stage, er
 		Root:       &config.FilterIp4.RootJoint,
 		PlainCount: &config.FilterRuleCountIp4,
 	})
+	if err != nil {
+		return err
+	}
+	if err := src.CommitMerged(&classifier.Net4SrcAttr, &config.CpModule.Entity, "ip4:net4_src", source); err != nil {
+		return err
+	}
+	return dst.CommitMerged(&classifier.Net4DstAttr, &config.CpModule.Entity, "ip4:net4_dst", destination)
 }
 
-// buildIP6 builds the IPv6 core classifier and the plain IPv6 filter, and
-// returns the core's stage the paths join onto.
-func buildIP6(config *layout.AclModuleConfig, set *ruleset) (*classify.Stage, error) {
+// buildIP6 commits the IPv6 lookups once every path has contributed.
+func buildIP6(config *layout.AclModuleConfig, set *ruleset) error {
 	context := &config.CpModule.Entity.MemoryContext
 	classifier := &config.ClassifierCore6
 	device, err := classify.CompileDevice(set.Devices(set.Has6.Members))
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if err := device.Commit(&classifier.DevAttr, context, "ip6:device"); err != nil {
-		return nil, err
+		return err
 	}
-	src, err := classify.CompileNet6(
+	src, err := classify.PrepareNet6(
 		set.Net6s(set.Has6.Members, func(item *rule) []classify.Net6Network { return item.Src6 }),
 		&classifier.Net6SrcAttr, &config.CpModule.Entity, "ip6:net6_src",
 	)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	dst, err := classify.CompileNet6(
+	dst, err := classify.PrepareNet6(
 		set.Net6s(set.Has6.Members, func(item *rule) []classify.Net6Network { return item.Dst6 }),
 		&classifier.Net6DstAttr, &config.CpModule.Entity, "ip6:net6_dst",
 	)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	return buildCore(context, &config.CpModule.Entity, set, device.Stage(), src.Stage(), dst.Stage(), coreTables{
+	source, destination, err := buildFamily(&config.CpModule, set, device.Stage(), src.Stage(), dst.Stage(), paths6(config), coreTables{
 		Prefix:     "ip6",
 		Members:    set.Has6.Members,
 		IPProto:    &classifier.IpprotoAttr,
@@ -633,6 +624,13 @@ func buildIP6(config *layout.AclModuleConfig, set *ruleset) (*classify.Stage, er
 		Root:       &config.FilterIp6.RootJoint,
 		PlainCount: &config.FilterRuleCountIp6,
 	})
+	if err != nil {
+		return err
+	}
+	if err := src.Commit(source); err != nil {
+		return err
+	}
+	return dst.Commit(destination)
 }
 
 // coreTables are where a family's core classifier and plain filter go.
@@ -648,6 +646,62 @@ type coreTables struct {
 	PlainMid   *layout.ValueTable
 	Root       *layout.ValueTable
 	PlainCount *uint64
+}
+
+// buildFamily determines which addresses are interchangeable after
+// first-match priority has been resolved on every path.
+func buildFamily(
+	module *layout.CpModule, set *ruleset, device, src, dst *classify.Stage, paths pathTables, tables coreTables,
+) ([]uint32, []uint32, error) {
+	core, err := buildCore(&module.Entity.MemoryContext, &module.Entity, set, device, src, dst, tables)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := buildPaths(module, set, core, paths); err != nil {
+		return nil, nil, fmt.Errorf("init the %s paths: %w", tables.Prefix, err)
+	}
+
+	// Keep original representatives so the downstream joints and rule
+	// tables remain valid for every protocol and every device.
+	representatives := coreRepresentatives(tables, paths)
+	protocols := classify.RowRepresentatives(tables.Proto, representatives)
+	networks := classify.ColumnRepresentatives(tables.Mid, protocols)
+	source, destination := classify.MergeJoint(tables.Nets, networks)
+	return source, destination, nil
+}
+
+// coreRepresentatives groups core values by the first rules they yield
+// across every path, including misses.
+//
+// Each transport table already stores identical rows once. On the plain
+// path each whole-byte protocol selects a row of fragment results.
+func coreRepresentatives(tables coreTables, paths pathTables) []uint32 {
+	fragments := classify.RowRepresentatives(tables.Root, nil)
+	plain := classify.RowRepresentatives(tables.PlainMid, fragments)
+	tcp, udp := classify.RuleClasses(paths.TCPRoot), classify.RuleClasses(paths.UDPRoot)
+	icmp := classify.RuleClasses(paths.ICMPRoot)
+	tcpVac := classify.RuleClasses(paths.TCPVac)
+	udpVac := unsafe.Slice(paths.UDPVacMap.Values.Get(), paths.UDPVacMap.Size)
+	type results struct {
+		Plain, TCP, UDP, ICMP, TCPVacuous, UDPVacuous uint32
+	}
+	first := map[results]uint32{}
+	for idx, value := range plain {
+		key := results{Plain: value, TCP: tcp[idx], UDP: udp[idx], ICMP: icmp[idx]}
+		if len(tcpVac) > 0 {
+			key.TCPVacuous = tcpVac[idx]
+		}
+		if len(udpVac) > 0 {
+			key.UDPVacuous = udpVac[idx]
+		}
+		representative, ok := first[key]
+		if !ok {
+			representative = uint32(idx)
+			first[key] = representative
+		}
+		plain[idx] = representative
+	}
+	return plain
 }
 
 // buildCore builds a family's core and its plain filter, and returns the
@@ -784,8 +838,21 @@ func buildPaths(module *layout.CpModule, set *ruleset, core *classify.Stage, tab
 		return err
 	}
 
+	// Only packets at fragment offset zero take a transport path. The
+	// core already matched device, addresses and protocol, so every
+	// plain rule left after excluding later fragments is a candidate.
+	// A later transport rule can never change that packet's winner.
+	whole := make([]bool, len(set.Rules))
+	for idx := range set.Rules {
+		whole[idx] = set.Plain.Members[idx] && set.Rules[idx].Fragment != classify.FragmentFrag
+	}
+	transport, err := core.Before(whole)
+	if err != nil {
+		return err
+	}
+
 	*tables.UDPCount = set.UDP.Count
-	if err := core.JoinRules(ports, set.UDP.Members, tables.UDPRoot, &module.Entity, name("udp_root_joint")); err != nil {
+	if err := transport.JoinRules(ports, set.UDP.Members, tables.UDPRoot, &module.Entity, name("udp_root_joint")); err != nil {
 		return err
 	}
 
@@ -801,7 +868,7 @@ func buildPaths(module *layout.CpModule, set *ruleset, core *classify.Stage, tab
 		return err
 	}
 	*tables.TCPCount = set.TCP.Count
-	if err := core.JoinRules(tcpMid, set.TCP.Members, tables.TCPRoot, &module.Entity, name("tcp_root_joint")); err != nil {
+	if err := transport.JoinRules(tcpMid, set.TCP.Members, tables.TCPRoot, &module.Entity, name("tcp_root_joint")); err != nil {
 		return err
 	}
 
@@ -813,17 +880,17 @@ func buildPaths(module *layout.CpModule, set *ruleset, core *classify.Stage, tab
 		return err
 	}
 	*tables.ICMPCount = set.ICMP.Count
-	if err := core.JoinRules(types.Stage(), set.ICMP.Members, tables.ICMPRoot, &module.Entity, name("icmp_root_joint")); err != nil {
+	if err := transport.JoinRules(types.Stage(), set.ICMP.Members, tables.ICMPRoot, &module.Entity, name("icmp_root_joint")); err != nil {
 		return err
 	}
 
 	if set.TCPVacuous.Count > 0 {
-		if err := core.JoinRules(flags.Stage(), set.TCPVacuous.Members, tables.TCPVac, &module.Entity, name("tcp_vac_joint")); err != nil {
+		if err := transport.JoinRules(flags.Stage(), set.TCPVacuous.Members, tables.TCPVac, &module.Entity, name("tcp_vac_joint")); err != nil {
 			return err
 		}
 	}
 	if set.UDPVacuous.Count > 0 {
-		if err := core.Decode(set.UDPVacuous.Members, tables.UDPVacMap, context, name("udp_vac_rules")); err != nil {
+		if err := transport.Decode(set.UDPVacuous.Members, tables.UDPVacMap, context, name("udp_vac_rules")); err != nil {
 			return err
 		}
 	}
