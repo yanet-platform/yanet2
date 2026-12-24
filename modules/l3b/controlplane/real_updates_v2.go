@@ -76,7 +76,7 @@ func ReconcileRealStates(
 	if err != nil {
 		return nil, err
 	}
-	members := next.GetReals().Items()
+	members := next.GetReals().GetMembers()
 	result := make([]l3bpb.AcceptedRealState, len(members))
 	for idx, member := range members {
 		if previous := byKey[endpoint(member.GetKey())]; previous != nil {
@@ -119,14 +119,14 @@ func (m RealUpdateBase) apply(name string, token []byte, states []*l3bpb.SetStat
 	service, slots, reals, err := l3bpb.DecodeVirtualServiceExport(m.Export)
 	if err != nil || len(m.Token) == 0 || len(m.Token) > 256 ||
 		service.GetName() != name || service.Validate() != nil ||
-		len(service.GetReals().Items()) != len(reals) {
+		len(service.GetReals().GetMembers()) != len(reals) {
 		return nil, status.Error(codes.Unavailable, "inconsistent accepted virtual service")
 	}
 	byKey, err := indexRealStates(reals)
 	if err != nil {
 		return nil, err
 	}
-	for _, member := range service.GetReals().Items() {
+	for _, member := range service.GetReals().GetMembers() {
 		if byKey[endpoint(member.GetKey())] == nil {
 			return nil, status.Error(codes.Unavailable, "accepted membership differs from real state")
 		}

@@ -57,7 +57,7 @@ func (m *ModulePublisher) virtualView(generation *zone.Generation, name string) 
 
 func (m *ModulePublisher) projectVirtual(service *pb.VirtualService, slots uint32, states []pb.AcceptedRealState, incarnation []byte, stream *healthStream) (*virtualView, error) {
 	byKey, err := indexRealStates(states)
-	if err != nil || len(byKey) != len(service.GetReals().Items()) {
+	if err != nil || len(byKey) != len(service.GetReals().GetMembers()) {
 		return nil, status.Error(codes.Unavailable, "inconsistent accepted real states")
 	}
 	view := &virtualView{parent: service.Parent, scheduler: service.GetScheduler(), power: service.GetWlcPower(), slots: slots,
@@ -98,7 +98,7 @@ func (m *virtualView) Project(service *pb.VirtualService, byKey map[endpointKey]
 			m.inputUntil = deadline
 		}
 	}
-	for idx, member := range service.GetReals().Items() {
+	for idx, member := range service.GetReals().GetMembers() {
 		state := byKey[endpoint(member.Key)]
 		if state == nil || len(state.Real.Incarnation) != 32 {
 			return nil, status.Error(codes.Unavailable, "missing native real identity")

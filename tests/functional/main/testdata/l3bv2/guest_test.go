@@ -218,7 +218,7 @@ func Test_Gateway_ColdStart(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, expected, stored.GetPage().GetChunk())
 	require.NotEqual(t, token, stored.GetPage().GetAccepted().GetToken())
-	config.Metadata = new("updated")
+	config.Metadata = "updated"
 	update := &pb.UpdateModuleConfigRequest{
 		Config: config, ExpectedToken: token,
 	}
@@ -243,7 +243,7 @@ func Test_Gateway_ColdStart(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 90000, grant.ValidForMs)
 	second := &pb.CreateModuleConfigRequest{
-		Config: &pb.ModuleConfig{Name: "second", Services: pb.NewServiceList(nil)}, Permit: grant.GetPermit(),
+		Config: &pb.ModuleConfig{Name: "second", Services: &pb.ServiceList{}}, Permit: grant.GetPermit(),
 	}
 	update.ExpectedToken[0] ^= 1
 	resume := pauseWorkers(t, process)
@@ -359,11 +359,11 @@ func Test_Gateway_ColdStart(t *testing.T) {
 		require.Empty(t, closed.Permit)
 	}
 	_, err = client.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequest{
-		Config: &pb.ModuleConfig{Name: "temporary", Services: pb.NewServiceList(nil)}, Permit: late.Permit,
+		Config: &pb.ModuleConfig{Name: "temporary", Services: &pb.ServiceList{}}, Permit: late.Permit,
 	})
 	require.Equal(t, codes.Aborted, status.Code(err))
 	temporary, err := client.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequest{
-		Config: &pb.ModuleConfig{Name: "temporary", Services: pb.NewServiceList(nil)}, Permit: permit.Permit,
+		Config: &pb.ModuleConfig{Name: "temporary", Services: &pb.ServiceList{}}, Permit: permit.Permit,
 	})
 	require.NoError(t, err)
 	require.Equal(t, permit.PlannedIncarnation, temporary.Accepted.Incarnation)
@@ -414,7 +414,7 @@ func publishModule(t *testing.T, ctx context.Context, connection *grpc.ClientCon
 	checkModuleNames(t, ctx, client)
 	grant, err := client.PrepareCreate(ctx, &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_MODULE_CONFIG.Enum(), Name: "empty"})
 	require.NoError(t, err)
-	request := &pb.CreateModuleConfigRequest{Config: &pb.ModuleConfig{Name: "empty", Services: pb.NewServiceList(nil)}, Permit: grant.GetPermit()}
+	request := &pb.CreateModuleConfigRequest{Config: &pb.ModuleConfig{Name: "empty", Services: &pb.ServiceList{}}, Permit: grant.GetPermit()}
 	result, err := client.CreateModuleConfig(ctx, request)
 	require.NoError(t, err)
 	require.NotEmpty(t, result.GetAccepted().GetToken())
@@ -439,7 +439,7 @@ func publishModule(t *testing.T, ctx context.Context, connection *grpc.ClientCon
 	_, err = client.UpdateModuleConfig(ctx, bind)
 	require.Equal(t, codes.Aborted, status.Code(err))
 	require.NoError(t, os.WriteFile("l3b-token", linked.GetAccepted().GetToken(), 0600))
-	members, err := client.ListVirtualServices(ctx, &pb.ListVirtualServicesRequest{Parent: bind.Config.Services.Items()[0].Service})
+	members, err := client.ListVirtualServices(ctx, &pb.ListVirtualServicesRequest{Parent: bind.Config.Services.GetMembers()[0].Service})
 	require.NoError(t, err)
 	bind.Config.Confirmed = &pb.BindingList{Members: members.Page.Members}
 	body, err := pb.EncodeModuleConfigExport(bind.Config)
@@ -458,7 +458,7 @@ func checkModuleNames(t *testing.T, ctx context.Context, client pb.L3BServiceCli
 		grant, err := client.PrepareCreate(ctx, &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_MODULE_CONFIG.Enum(), Name: name})
 		require.NoError(t, err)
 		created, err := client.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequest{
-			Config: &pb.ModuleConfig{Name: name, Services: pb.NewServiceList(nil)}, Permit: grant.Permit,
+			Config: &pb.ModuleConfig{Name: name, Services: &pb.ServiceList{}}, Permit: grant.Permit,
 		})
 		require.NoError(t, err)
 		tokens[name] = created.Accepted.Token
@@ -517,7 +517,7 @@ func boundModule(t *testing.T, ctx context.Context, client pb.L3BServiceClient) 
 	require.NoError(t, err)
 	require.True(t, list.Page.Complete)
 	require.Len(t, list.Page.Members, 1)
-	return &pb.ModuleConfig{Name: "empty", Metadata: new("linked"), Services: pb.NewServiceList([]*pb.ServiceBinding{{Service: target, MembershipRevision: list.Page.MembershipRevision}})}
+	return &pb.ModuleConfig{Name: "empty", Metadata: "linked", Services: &pb.ServiceList{Members: []*pb.ServiceBinding{{Service: target, MembershipRevision: list.Page.MembershipRevision}}}}
 }
 
 func checkVirtualService(t *testing.T, ctx context.Context, client pb.L3BServiceClient) {
@@ -571,10 +571,10 @@ func checkVirtualService(t *testing.T, ctx context.Context, client pb.L3BService
 		Key:             &pb.VsKey{Vip: []byte{198, 51, 100, 10}, Protocol: pb.Transport_TRANSPORT_UDP.Enum(), Port: new(uint32(53))},
 		Scheduler:       pb.Scheduler_SCHEDULER_HASH.Enum(), SourceBaseIpv4: []byte{10, 0, 0, 1},
 		SourceTemplateIpv6: &pb.Ipv6SourceTemplate{Address: []byte{0x20, 1, 0x0d, 0xb8, 15: 1}},
-		Reals: pb.NewRealList([]*pb.Real{
+		Reals: &pb.RealList{Members: []*pb.Real{
 			{Key: &pb.RealKey{DestinationAddress: []byte{192, 0, 2, 1}, Port: new(uint32(0))}},
 			{Key: &pb.RealKey{DestinationAddress: []byte{192, 0, 2, 1}}, InitialWeight: new(uint32(50))},
-		}),
+		}},
 	}
 	created, err := client.CreateVirtualService(ctx, &pb.CreateVirtualServiceRequest{Vs: service, Permit: prepare(pb.Kind_KIND_VIRTUAL_SERVICE), InitialSessionSlots: new(uint32(64))})
 	require.NoError(t, err)
@@ -642,11 +642,11 @@ func checkVirtualService(t *testing.T, ctx context.Context, client pb.L3BService
 		require.True(t, proto.Equal(current, read()))
 		t.Logf("explicit %s retained VS token and export", explicit)
 	}
-	service.Reals.Items()[0].InitialWeight = new(uint32(9))
+	service.Reals.GetMembers()[0].InitialWeight = new(uint32(9))
 	replay, err := client.UpdateVirtualService(ctx, replace)
 	require.NoError(t, err)
 	require.Equal(t, replace.ExpectedToken, replay.GetAccepted().GetToken())
-	service.Metadata = new("updated")
+	service.Metadata = "updated"
 	changed, err := client.UpdateVirtualService(ctx, replace)
 	require.NoError(t, err)
 	require.NotEqual(t, replace.ExpectedToken, changed.GetAccepted().GetToken())
@@ -662,7 +662,7 @@ func checkVirtualService(t *testing.T, ctx context.Context, client pb.L3BService
 	require.True(t, *updated[1].AdminEnabled)
 	require.Equal(t, uint32(7), updated[1].ConfiguredWeight)
 	t.Log("unlinked overlap and key change refused; replacement retained real identity, admin and weight")
-	members := descriptor.GetReals().Items()
+	members := descriptor.GetReals().GetMembers()
 	require.Len(t, members, 2)
 	require.NotNil(t, members[0].GetKey().Port)
 	require.Nil(t, members[1].GetKey().Port)
@@ -684,9 +684,9 @@ func checkVirtualService(t *testing.T, ctx context.Context, client pb.L3BService
 	require.Equal(t, created.GetAccepted().GetIncarnation(), current.GetAccepted().GetIncarnation())
 	descriptor, _, updated, err = pb.DecodeVirtualServiceExport(current.GetChunk())
 	require.NoError(t, err)
-	require.Len(t, descriptor.GetReals().Items(), 2)
-	require.Nil(t, descriptor.Reals.Items()[0].GetKey().Port)
-	require.NotNil(t, descriptor.Reals.Items()[1].GetKey().Port)
+	require.Len(t, descriptor.GetReals().GetMembers(), 2)
+	require.Nil(t, descriptor.Reals.GetMembers()[0].GetKey().Port)
+	require.NotNil(t, descriptor.Reals.GetMembers()[1].GetKey().Port)
 	require.Len(t, updated, 2)
 	require.Nil(t, updated[0].Real.GetKey().Port)
 	require.Equal(t, withoutPort.GetIncarnation(), updated[0].Real.GetIncarnation())

@@ -534,7 +534,7 @@ func workingConfig(service *pb.VirtualService, view *virtualView) (objectshm.Vir
 		rule.Net6s = []xnetip.BiContiguous{filter.UnspecifiedIPv6}
 	}
 	config.SourceFilterRules = []objectshm.SourceFilterRule{rule}
-	for idx, member := range service.GetReals().Items() {
+	for idx, member := range service.GetReals().GetMembers() {
 		address, ok := netip.AddrFromSlice(member.GetKey().GetDestinationAddress())
 		if !ok {
 			return config, status.Error(codes.Unavailable, "invalid accepted destination")
@@ -1075,7 +1075,6 @@ func resolveSourceDefaults(service *pb.VirtualService) {
 func normalizeForComparison(service *pb.VirtualService) {
 	service.Ops = new(service.GetOps())
 	service.WlcPower = new(service.GetWlcPower())
-	service.Metadata = new(service.GetMetadata())
 	if service.Encapsulation == nil {
 		service.Encapsulation = pb.Encapsulation_ENCAPSULATION_IPIP.Enum()
 	}
@@ -1092,9 +1091,6 @@ func normalizeForComparison(service *pb.VirtualService) {
 	}
 	if service.SessionTimeouts.Other == nil {
 		service.SessionTimeouts.Other = new(uint32(60000))
-	}
-	for _, member := range service.GetReals().Items() {
-		member.Metadata = new(member.GetMetadata())
 	}
 }
 
@@ -1119,7 +1115,7 @@ func (m *ModulePublisher) replaceVirtualService(base RealUpdateBase, request *pb
 		return nil, status.Error(codes.FailedPrecondition, "ceiling below current capacity")
 	}
 	previous := map[endpointKey]*pb.Real{}
-	for _, member := range current.GetReals().Items() {
+	for _, member := range current.GetReals().GetMembers() {
 		previous[endpoint(member.GetKey())] = member
 	}
 	if len(previous) != len(states) {
@@ -1135,7 +1131,7 @@ func (m *ModulePublisher) replaceVirtualService(base RealUpdateBase, request *pb
 	if err != nil {
 		return nil, err
 	}
-	for _, member := range next.GetReals().Items() {
+	for _, member := range next.GetReals().GetMembers() {
 		if survivor := previous[endpoint(member.GetKey())]; survivor != nil {
 			member.InitialWeight = survivor.InitialWeight
 		}

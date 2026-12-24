@@ -58,11 +58,10 @@ parent:
   incarnation: Cgs=
 reals:
   members:
-    items:
-      - destination: 10.0.0.1
-        port: 8080
-        initial_weight: 100
-        metadata: first
+    - destination: 10.0.0.1
+      port: 8080
+      initial_weight: 100
+      metadata: first
 session_timeouts:
   tcp: 60000
 scheduler: wlc
@@ -85,15 +84,12 @@ fn test_service_document_maps_the_writable_block() {
     assert_eq!(key.port, Some(80));
     assert_eq!(message.parent.unwrap().incarnation, vec![0x0a, 0x0b]);
 
-    let Some(pb::real_list::Selection::Members(pb::RealMembers { items: reals })) = message.reals.unwrap().selection
-    else {
-        panic!()
-    };
+    let reals = message.reals.unwrap().members;
     assert_eq!(reals.len(), 1);
     assert_eq!(reals[0].key.as_ref().unwrap().destination_address, vec![10, 0, 0, 1]);
     assert_eq!(reals[0].key.as_ref().unwrap().port, Some(8080));
     assert_eq!(reals[0].initial_weight, Some(100));
-    assert_eq!(reals[0].metadata.as_deref(), Some("first"));
+    assert_eq!(reals[0].metadata, "first");
 
     let timeouts = message.session_timeouts.unwrap();
     assert_eq!(timeouts.tcp, Some(60000));
@@ -109,10 +105,10 @@ fn test_service_document_keeps_absent_optionals_absent() {
 key:
   vip: 2001:db8::1
 parent: {name: parent, incarnation: Cg==}
-reals: {empty: {}}
+reals: {}
 session_timeouts: {}
 ";
-    let omitted = minimal.replace("reals: {empty: {}}\n", "");
+    let omitted = minimal.replace("reals: {}\n", "");
     assert!(document::parse::<VirtualServiceDocument>(&omitted, false).is_err());
     let (parsed, _) = document::parse::<VirtualServiceDocument>(minimal, false).unwrap();
     let message = parsed.into_message("vs-b").unwrap();
@@ -122,10 +118,7 @@ session_timeouts: {}
     assert_eq!(message.encapsulation, None);
     assert_eq!(message.source_base_ipv4, None);
     assert_eq!(message.max_session_slots, None);
-    core::assert_matches!(
-        message.reals.unwrap().selection,
-        Some(pb::real_list::Selection::Empty(_))
-    );
+    assert!(message.reals.unwrap().members.is_empty());
 }
 
 #[test]
@@ -137,10 +130,15 @@ fn test_service_document_rejects_unknown_field_in_strict_mode() {
 
 #[test]
 fn test_collection_requires_explicit_clear() {
+    let null = "key: {vip: 192.0.2.1}\nparent: {name: parent, incarnation: Cg==}\nreals: {members: null}\n";
+    assert!(document::parse::<VirtualServiceDocument>(null, true).is_err());
+    assert!(document::parse::<ModuleConfigDocument>("services: {members: null}", true).is_err());
     for invalid in [
         "null",
         "[]",
-        "{}",
+        "{empty: {}}",
+        "{members: [null]}",
+        "{members: null}",
         "{empty: null}",
         "{empty: []}",
         "{members: {}}",
@@ -157,27 +155,25 @@ fn test_collection_requires_explicit_clear() {
             Err(_)
         );
     }
-    let (config, _) = document::parse::<ModuleConfigDocument>("services: {empty: {}}", true).unwrap();
-    let message = config.into_message("edge").unwrap();
-    core::assert_matches!(
-        message.services.unwrap().selection,
-        Some(pb::service_list::Selection::Empty(_))
-    );
+    for clear in ["{}", "{members: []}"] {
+        let text = format!("services: {clear}");
+        let (config, _) = document::parse::<ModuleConfigDocument>(&text, true).unwrap();
+        assert!(config.into_message("edge").unwrap().services.unwrap().members.is_empty());
+    }
 }
 
 #[test]
 fn test_module_document_maps_bindings() {
-    for old in ["bindings: []", "services: {empty: {}}\nbindings: []"] {
+    for old in ["bindings: []", "services: {}\nbindings: []"] {
         assert!(document::parse::<ModuleConfigDocument>(old, true).is_err());
     }
     let document = "\
 services:
   members:
-    items:
-      - service: {name: vs-a, incarnation: Cgs=}
-        membership_revision: AQ==
-      - service: {name: vs-b, incarnation: DA==}
-        membership_revision: AQ==
+    - service: {name: vs-a, incarnation: Cgs=}
+      membership_revision: AQ==
+    - service: {name: vs-b, incarnation: DA==}
+      membership_revision: AQ==
 metadata: fixture
 ";
     let missing = document.replace("membership_revision: AQ==", "membership_revision: null");
@@ -186,14 +182,10 @@ metadata: fixture
     let message = parsed.into_message("module-a").unwrap();
 
     assert_eq!(message.name, "module-a");
-    let Some(pb::service_list::Selection::Members(pb::ServiceMembers { items: members })) =
-        message.services.unwrap().selection
-    else {
-        panic!()
-    };
+    let members = message.services.unwrap().members;
     assert_eq!(members.len(), 2);
     assert_eq!(members[1].service.as_ref().unwrap().incarnation, vec![0x0c]);
-    assert_eq!(message.metadata.as_deref(), Some("fixture"));
+    assert_eq!(message.metadata, "fixture");
 }
 
 #[test]
@@ -284,12 +276,11 @@ parent:
   incarnation: Cgs=
 reals:
   members:
-    items:
-      - destination: 10.0.0.1
-        port: 8080
-        initial_weight: 100
-        metadata: first
-      - destination: 2001:db8::2
+    - destination: 10.0.0.1
+      port: 8080
+      initial_weight: 100
+      metadata: first
+    - destination: 2001:db8::2
 session_timeouts:
   tcp: 1
   tcp_established: 2
@@ -636,23 +627,22 @@ fn test_virtual_service_descriptor_round_trips_through_update_input() {
     let (parsed, _) = document::parse::<VirtualServiceDocument>(FULL_SERVICE, false).unwrap();
     let message = parsed.into_message("vs-a").unwrap();
 
-    for selection in [
-        None,
-        Some(pb::real_list::Selection::Members(pb::RealMembers::default())),
-    ] {
-        let mut malformed = message.clone();
-        malformed.reals.as_mut().unwrap().selection = selection;
-        assert!(VirtualServiceDocument::from_message(malformed).is_err());
+    let mut malformed = message.clone();
+    malformed.reals = None;
+    assert!(VirtualServiceDocument::from_message(malformed).is_err());
+
+    let mut empty = message.clone();
+    empty.reals.as_mut().unwrap().members.clear();
+    for message in [message, empty] {
+        let rebuilt = VirtualServiceDocument::from_message(message.clone()).unwrap();
+        let yaml = serde_yaml::to_string(&rebuilt).unwrap();
+        assert!(yaml.contains("incarnation: Cgs="), "{yaml}");
+        assert_eq!(rebuilt.into_message("vs-a").unwrap(), message);
+
+        let (strict, warnings) = document::parse::<VirtualServiceDocument>(&yaml, true).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(strict.into_message("vs-a").unwrap(), message);
     }
-
-    let rebuilt = VirtualServiceDocument::from_message(message.clone()).unwrap();
-    let yaml = serde_yaml::to_string(&rebuilt).unwrap();
-    assert!(yaml.contains("incarnation: Cgs="), "{yaml}");
-    assert_eq!(rebuilt.into_message("vs-a").unwrap(), message);
-
-    let (strict, warnings) = document::parse::<VirtualServiceDocument>(&yaml, true).unwrap();
-    assert!(warnings.is_empty(), "{warnings:?}");
-    assert_eq!(strict.into_message("vs-a").unwrap(), message);
 }
 
 #[test]
@@ -660,31 +650,30 @@ fn test_module_config_descriptor_round_trips_through_update_input() {
     const DOCUMENT: &str = "\
 services:
   members:
-    items:
-      - service: {name: a, incarnation: Cg==}
-        membership_revision: AQ==
-      - service: {name: b, incarnation: Cw==}
-        membership_revision: AQ==
+    - service: {name: a, incarnation: Cg==}
+      membership_revision: AQ==
+    - service: {name: b, incarnation: Cw==}
+      membership_revision: AQ==
 metadata: fixture
 ";
     let (parsed, _) = document::parse::<ModuleConfigDocument>(DOCUMENT, false).unwrap();
     let message = parsed.into_message("cfg").unwrap();
 
-    for selection in [
-        None,
-        Some(pb::service_list::Selection::Members(pb::ServiceMembers::default())),
-    ] {
-        let mut malformed = message.clone();
-        malformed.services.as_mut().unwrap().selection = selection;
-        assert!(ModuleConfigDocument::from_message(malformed).is_err());
+    let mut malformed = message.clone();
+    malformed.services = None;
+    assert!(ModuleConfigDocument::from_message(malformed).is_err());
+
+    let mut empty = message.clone();
+    empty.services.as_mut().unwrap().members.clear();
+    for message in [message, empty] {
+        let rebuilt = ModuleConfigDocument::from_message(message.clone()).unwrap();
+        let yaml = serde_yaml::to_string(&rebuilt).unwrap();
+        assert_eq!(rebuilt.into_message("cfg").unwrap(), message);
+
+        let (strict, warnings) = document::parse::<ModuleConfigDocument>(&yaml, true).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(strict.into_message("cfg").unwrap(), message);
     }
-
-    let rebuilt = ModuleConfigDocument::from_message(message.clone()).unwrap();
-    let yaml = serde_yaml::to_string(&rebuilt).unwrap();
-    assert_eq!(rebuilt.into_message("cfg").unwrap(), message);
-
-    let (strict, _) = document::parse::<ModuleConfigDocument>(&yaml, true).unwrap();
-    assert_eq!(strict.into_message("cfg").unwrap(), message);
 }
 
 #[test]
@@ -951,7 +940,7 @@ fn test_references_reject_a_null_identity() {
     let error = document::parse::<StateTargetsDocument>(targets, true).unwrap_err();
     assert!(error.contains("a required string must not be null"), "{error}");
 
-    let text = "key:\n  vip: 10.0.0.1\nparent:\n  name: \"null\"\n  incarnation: AA==\nreals: {empty: {}}\nsession_timeouts: {}\n";
+    let text = "key:\n  vip: 10.0.0.1\nparent:\n  name: \"null\"\n  incarnation: AA==\nreals: {}\nsession_timeouts: {}\n";
     let (parsed, warnings) = document::parse::<VirtualServiceDocument>(text, true).unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!(parsed.parent.name, "null");
@@ -978,7 +967,7 @@ fn test_references_reject_a_number_and_a_boolean() {
     assert!(error.contains("real.incarnation: invalid type"), "{error}");
 
     // A quoted number is a name, as a quoted null is.
-    let text = "key:\n  vip: 10.0.0.1\nparent:\n  name: \"123\"\n  incarnation: AA==\nreals: {empty: {}}\nsession_timeouts: {}\n";
+    let text = "key:\n  vip: 10.0.0.1\nparent:\n  name: \"123\"\n  incarnation: AA==\nreals: {}\nsession_timeouts: {}\n";
     let (parsed, warnings) = document::parse::<VirtualServiceDocument>(text, true).unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!("123", parsed.parent.name);
@@ -1197,7 +1186,7 @@ fn test_read_builders_accept_a_usable_name() {
 fn test_timeouts_container_absent_null_or_empty_means_defaults() {
     // F18: absent, null and `{}` all mean every child absent, and an explicit
     // zero is a value rather than an absence.
-    let head = "key:\n  vip: 10.0.0.1\nparent: {name: parent, incarnation: Cg==}\nreals: {empty: {}}\n";
+    let head = "key:\n  vip: 10.0.0.1\nparent: {name: parent, incarnation: Cg==}\nreals: {}\n";
     for body in ["", "session_timeouts: null\n", "session_timeouts: {}\n"] {
         let text = format!("{head}{body}");
         let (parsed, warnings) =
@@ -1243,7 +1232,7 @@ fn test_timeouts_container_absent_null_or_empty_means_defaults() {
 fn test_module_config_document_has_no_session_timeouts() {
     // A v2 module-config document has no such field, so a strict write input
     // rejects it instead of accepting a document that means something else.
-    let text = "services: {empty: {}}\nsession_timeouts: {}\n";
+    let text = "services: {}\nsession_timeouts: {}\n";
     let error = document::parse::<ModuleConfigDocument>(text, true).unwrap_err();
     assert!(error.contains("session_timeouts"), "{error}");
 }
@@ -1264,7 +1253,7 @@ fn test_metadata_rejects_a_boolean_and_a_number() {
                 "{scalar}: {error}"
             );
         }
-        let text = format!("services: {{empty: {{}}}}\nmetadata: {scalar}\n");
+        let text = format!("services: {{}}\nmetadata: {scalar}\n");
         let error = document::parse::<ModuleConfigDocument>(&text, true).unwrap_err();
         assert!(
             error.contains("metadata") && error.contains("invalid type"),
@@ -1277,19 +1266,19 @@ fn test_metadata_rejects_a_boolean_and_a_number() {
 fn test_metadata_null_empty_and_quoted_number_are_valid() {
     // F39: a textual null and an empty string are accepted, and a quoted
     // number is text.
-    for (scalar, expected) in [("null", None), ("''", Some("")), ("\"10\"", Some("10"))] {
+    for (scalar, expected) in [("null", ""), ("''", ""), ("\"10\"", "10")] {
         let text = SERVICE.replace("metadata: fixture", &format!("metadata: {scalar}"));
         let (parsed, warnings) = document::parse::<VirtualServiceDocument>(&text, true).unwrap();
         assert!(warnings.is_empty(), "{scalar}: {warnings:?}");
-        assert_eq!(expected, parsed.metadata.as_deref(), "{scalar}");
+        assert_eq!(expected, parsed.metadata, "{scalar}");
 
         let text = SERVICE.replace("metadata: first", &format!("metadata: {scalar}"));
         let (parsed, _) = document::parse::<VirtualServiceDocument>(&text, true).unwrap();
-        assert_eq!(expected, parsed.reals[0].metadata.as_deref(), "real {scalar}");
+        assert_eq!(expected, parsed.reals[0].metadata, "real {scalar}");
 
-        let text = format!("services: {{empty: {{}}}}\nmetadata: {scalar}\n");
+        let text = format!("services: {{}}\nmetadata: {scalar}\n");
         let (parsed, _) = document::parse::<ModuleConfigDocument>(&text, true).unwrap();
-        assert_eq!(expected, parsed.metadata.as_deref(), "module config {scalar}");
+        assert_eq!(expected, parsed.metadata, "module config {scalar}");
     }
 }
 
@@ -2173,9 +2162,7 @@ fn test_accepted_export_reads_absent_timeouts_as_defaults() {
             name: "parent".to_owned(),
             incarnation: vec![1],
         }),
-        reals: Some(pb::RealList {
-            selection: Some(pb::real_list::Selection::Empty(pb::EmptyCollection {})),
-        }),
+        reals: Some(pb::RealList::default()),
         session_timeouts: None,
         ..Default::default()
     };
@@ -2492,13 +2479,11 @@ fn test_an_accepted_export_is_held_to_the_same_domains_as_a_page() {
                 incarnation: parent_incarnation,
             }),
             reals: Some(pb::RealList {
-                selection: Some(pb::real_list::Selection::Members(pb::RealMembers {
-                    items: vec![pb::Real {
-                        key: Some(pb::RealKey { destination_address: address, port }),
-                        initial_weight: None,
-                        metadata: None,
-                    }],
-                })),
+                members: vec![pb::Real {
+                    key: Some(pb::RealKey { destination_address: address, port }),
+                    initial_weight: None,
+                    metadata: String::new(),
+                }],
             }),
             ..Default::default()
         };

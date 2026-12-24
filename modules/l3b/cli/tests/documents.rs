@@ -66,7 +66,7 @@ async fn test_document_commands_reject_before_mutation_rpc() {
 
     let commands = async {
         let service =
-            "key: {vip: 192.0.2.10}\nparent: {name: parent, incarnation: Cg==}\nreals: {empty: {}}\nscheduler: hash\n";
+            "key: {vip: 192.0.2.10}\nparent: {name: parent, incarnation: Cg==}\nreals: {}\nscheduler: hash\n";
         for (kind, command, method, valid) in [
             ("vs", "create", "CreateVirtualService", service),
             ("vs", "update", "UpdateVirtualService", service),
@@ -74,13 +74,13 @@ async fn test_document_commands_reject_before_mutation_rpc() {
                 "module-config",
                 "create",
                 "CreateModuleConfig",
-                "services: {empty: {}}\n",
+                "services: {}\n",
             ),
             (
                 "module-config",
                 "update",
                 "UpdateModuleConfig",
-                "services: {empty: {}}\n",
+                "services: {}\n",
             ),
         ] {
             let identity = if command == "create" {
@@ -162,9 +162,11 @@ async fn test_invalid_documents_are_rejected_offline() {
         ("vs", "reals: null\n"),
         ("module-config", "future: null"),
         ("module-config", "services: null\n"),
+        ("module-config", "services: {empty: {}}\n"),
+        ("module-config", "services: {members: {items: []}}\n"),
         ("module-config", "bindings: []\n"),
         ("module-config", "bindings: [{name: vs0, incarnation: AQ==}]\n"),
-        ("module-config", "services: {empty: {}}\nbindings: []\n"),
+        ("module-config", "services: {}\nbindings: []\n"),
     ] {
         fs::write(&file, document).unwrap();
         for (command, identity) in [("create", "--permit"), ("update", "--expected-token")] {

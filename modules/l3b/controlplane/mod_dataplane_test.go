@@ -158,7 +158,7 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 		t.Helper()
 		service := &pb.VirtualService{Name: tc.name, Parent: parentRef,
 			Key: &pb.VsKey{Vip: netip.MustParseAddr(tc.vip).AsSlice(), Port: &port}, Scheduler: pb.Scheduler_SCHEDULER_WRR.Enum(),
-			Reals: pb.NewRealList([]*pb.Real{{Key: &pb.RealKey{DestinationAddress: netip.MustParseAddr(tc.real).AsSlice()}, InitialWeight: new(uint32(1))}})}
+			Reals: &pb.RealList{Members: []*pb.Real{{Key: &pb.RealKey{DestinationAddress: netip.MustParseAddr(tc.real).AsSlice()}, InitialWeight: new(uint32(1))}}}}
 		if netip.MustParseAddr(tc.source).Is4() {
 			service.SourceBaseIpv4 = netip.MustParseAddr(tc.source).AsSlice()
 		} else {
@@ -217,7 +217,7 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 	_, err = client.UpdateModuleConfig(ctx, &pb.UpdateModuleConfigRequest{Config: obsolete, ExpectedToken: firstStatus.Page.AcceptedToken})
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
 	t.Log("legacy field 18 mixed with valid Service bindings: InvalidArgument")
-	cfg.Metadata = new("changed")
+	cfg.Metadata = "changed"
 	updated, err := client.UpdateModuleConfig(ctx, &pb.UpdateModuleConfigRequest{
 		Config:        cfg,
 		ExpectedToken: firstStatus.Page.AcceptedToken,
@@ -434,7 +434,7 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 		require.NotEmpty(t, first.NextCursor)
 		previous := read(first.NextCursor, 1)
 		require.Len(t, previous.Records, 1)
-		descriptor.Metadata = new("updated")
+		descriptor.Metadata = "updated"
 		descriptor.SessionTimeouts = &pb.SessionTimeouts{
 			Tcp:            new(uint32(9000)),
 			TcpSyn:         new(uint32(0)),
@@ -1049,7 +1049,7 @@ func allowNativePackets(t *testing.T, owner *agent.Agent, service *objectshm.Vir
 // checkedService checks the live membership and binds its revision.
 func checkedService(t *testing.T, backend any, parent *pb.ObjectRef, refs ...*pb.ObjectRef) *pb.ServiceList {
 	t.Helper()
-	links := pb.NewServiceList(nil)
+	links := &pb.ServiceList{}
 	if len(refs) == 0 {
 		return links
 	}
@@ -1087,6 +1087,6 @@ func checkedService(t *testing.T, backend any, parent *pb.ObjectRef, refs ...*pb
 	for _, ref := range refs {
 		require.True(t, slices.ContainsFunc(members, func(got *pb.ObjectRef) bool { return proto.Equal(got, ref) }))
 	}
-	links = pb.NewServiceList([]*pb.ServiceBinding{{Service: parent, MembershipRevision: revision}})
+	links = &pb.ServiceList{Members: []*pb.ServiceBinding{{Service: parent, MembershipRevision: revision}}}
 	return links
 }

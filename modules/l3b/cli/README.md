@@ -24,9 +24,8 @@ max_session_slots: 131072
 session_timeouts: {udp: 30000}
 reals:
   members:
-    items:
-      - destination: 203.0.113.1
-        initial_weight: 1
+    - destination: 203.0.113.1
+      initial_weight: 1
 ```
 
 UDP sessions default to 60000 ms. Set `session_timeouts.udp` to `0` to disable live bindings.
@@ -52,9 +51,8 @@ Check every page. Stop if the revision changes or any child is missing or unexpe
 ```yaml
 services:
   members:
-    items:
-      - service: {name: dns, incarnation: PARENT_ID}
-        membership_revision: REVISION
+    - service: {name: dns, incarnation: PARENT_ID}
+      membership_revision: REVISION
 ```
 
 ```sh
@@ -73,7 +71,7 @@ Use the latest token. On `Aborted`, read the object again. Verify changes with `
 - **To expand a nonempty list or readmit an excluded VIP**, use the operator or call `UpdateModuleConfig` with `expected_token`, `expected_publication` and `admit_before_ms` (deadline in `CLOCK_BOOTTIME` milliseconds). The CLI cannot set the last two fields.
 - **To remove a child**, run `vs retire --name dns-udp --expected-token "$VS_TOKEN"`. Confirm the new revision in every affected module. Wait for worker adoption before `vs delete`.
 
-To clear a collection, use `reals: {empty: {}}` or `services: {empty: {}}`. The CLI rejects bare lists, omitted collections and empty `members.items`. Before upgrading, regenerate protobuf clients and migrate CLI YAML. Operator inventory still uses sequences for services, reals and binding order.
+To clear a collection, use `reals: {}` or `services: {members: []}`. Both forms work for either list. The wrapper is required; omitted or null wrappers, bare lists, `empty` and nested `members.items` are invalid. Before upgrading, regenerate protobuf clients and migrate CLI YAML. Operator inventory still uses sequences for services, reals and binding order.
 
 ## Recover a lost create response
 
