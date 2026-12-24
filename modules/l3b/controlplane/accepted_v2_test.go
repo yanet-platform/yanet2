@@ -163,7 +163,7 @@ func Test_ModulePublisher_RetiresObjects(t *testing.T) {
 	reader, err := instance.Pin()
 	require.NoError(t, err)
 	defer reader.Release()
-	service.Metadata = new("next")
+	service.Metadata = "next"
 	updated, err := publisher.UpdateVirtualService(ctx, &pb.UpdateVirtualServiceRequest{
 		Vs: service, ExpectedToken: created.GetAccepted().GetToken(),
 	})
@@ -317,7 +317,7 @@ func Test_ModulePublisher_AcceptedVirtualService(t *testing.T) {
 			require.True(t, ok)
 			current, _, currentStates, err := pb.DecodeVirtualServiceExport(body.([]byte))
 			require.NoError(t, err)
-			for idx, member := range current.GetReals().Items() {
+			for idx, member := range current.GetReals().GetMembers() {
 				require.Equal(t, member.GetKey().Port != nil, reals[idx].PortPresent == 1)
 				require.EqualValues(t, member.GetKey().GetPort(), reals[idx].Port)
 				for _, state := range currentStates {
@@ -341,7 +341,7 @@ func Test_ModulePublisher_AcceptedVirtualService(t *testing.T) {
 	moduleGrant, err := publisher.PrepareCreate(ctx, &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_MODULE_CONFIG.Enum(), Name: moduleName})
 	require.NoError(t, err)
 	target := &pb.ObjectRef{Name: name, Incarnation: []byte("stale")}
-	config := &pb.ModuleConfig{Name: moduleName, Services: pb.NewServiceList([]*pb.ServiceBinding{{Service: target, MembershipRevision: members.Page.MembershipRevision}}), Metadata: new("first")}
+	config := &pb.ModuleConfig{Name: moduleName, Services: &pb.ServiceList{Members: []*pb.ServiceBinding{{Service: target, MembershipRevision: members.Page.MembershipRevision}}}, Metadata: "first"}
 	createModule := &pb.CreateModuleConfigRequest{Config: config, Permit: moduleGrant.GetPermit()}
 	_, err = publisher.CreateModuleConfig(ctx, createModule)
 	require.Equal(t, codes.Aborted, status.Code(err))
@@ -403,7 +403,7 @@ func Test_ModulePublisher_AcceptedVirtualService(t *testing.T) {
 		for _, fault := range []string{"missing parent", "excluded link"} {
 			invalid := proto.CloneOf(confirmed)
 			if fault == "missing parent" {
-				invalid.Services = pb.NewServiceList(nil)
+				invalid.Services = &pb.ServiceList{}
 			} else {
 				invalid.ExcludedVips = [][]byte{service.Key.Vip}
 			}
@@ -445,7 +445,7 @@ func Test_ModulePublisher_AcceptedVirtualService(t *testing.T) {
 		_, err = publisher.UpdateModuleConfig(ctx, &pb.UpdateModuleConfigRequest{Config: config, ExpectedToken: acceptedModule.Token})
 		require.Equal(t, codes.Unavailable, status.Code(err))
 	})
-	config.Services.Items()[0].MembershipRevision = []byte("stale")
+	config.Services.GetMembers()[0].MembershipRevision = []byte("stale")
 	_, err = publisher.UpdateModuleConfig(ctx, update)
 	require.Equal(t, codes.Aborted, status.Code(err))
 	config.Services = checkedService(t, publisher, target, members.Page.Members...)
@@ -455,7 +455,7 @@ func Test_ModulePublisher_AcceptedVirtualService(t *testing.T) {
 	equal, err := publisher.UpdateModuleConfig(ctx, update)
 	require.NoError(t, err)
 	require.True(t, proto.Equal(refreshed.Accepted, equal.GetAccepted()))
-	config.Metadata = new("second")
+	config.Metadata = "second"
 	changed, err := publisher.UpdateModuleConfig(ctx, update)
 	require.NoError(t, err)
 	require.NotEqual(t, update.GetExpectedToken(), changed.GetAccepted().GetToken())
@@ -480,7 +480,7 @@ func Test_ModulePublisher_AcceptedVirtualService(t *testing.T) {
 	remove.ExpectedToken = weighted.GetAccepted().GetToken()
 	_, err = publisher.DeleteVirtualService(ctx, remove)
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
-	config.Services = pb.NewServiceList(nil)
+	config.Services = &pb.ServiceList{}
 	unlinked, err := publisher.UpdateModuleConfig(ctx, update)
 	require.NoError(t, err)
 	confirmed = proto.CloneOf(config)
@@ -561,20 +561,20 @@ func checkRealContinuity(t *testing.T, publisher *l3b.ModulePublisher, initial *
 		stored, _, records, err := pb.DecodeVirtualServiceExport(response.GetPage().GetChunk())
 		require.NoError(t, err)
 		require.True(t, proto.Equal(service, stored))
-		require.Len(t, records, len(service.Reals.Items()))
+		require.Len(t, records, len(service.Reals.GetMembers()))
 		return records
 	}
-	withPort, withoutPort := service.Reals.Items()[0], service.Reals.Items()[1]
-	service.Reals = pb.NewRealList([]*pb.Real{withoutPort, withPort})
+	withPort, withoutPort := service.Reals.GetMembers()[0], service.Reals.GetMembers()[1]
+	service.Reals = &pb.RealList{Members: []*pb.Real{withoutPort, withPort}}
 	reordered := replace()
 	require.True(t, proto.Equal(states[0].Real, reordered[0].Real))
 	require.False(t, *reordered[0].AdminEnabled)
 	require.True(t, proto.Equal(portZero, reordered[1].Real))
 	require.True(t, *reordered[1].AdminEnabled)
 	require.Equal(t, uint32(7), reordered[1].ConfiguredWeight)
-	service.Reals = pb.NewRealList([]*pb.Real{withoutPort})
+	service.Reals = &pb.RealList{Members: []*pb.Real{withoutPort}}
 	require.True(t, proto.Equal(states[0].Real, replace()[0].Real))
-	service.Reals = pb.NewRealList([]*pb.Real{withPort, withoutPort})
+	service.Reals = &pb.RealList{Members: []*pb.Real{withPort, withoutPort}}
 	returned := replace()
 	require.True(t, proto.Equal(states[0].Real, returned[0].Real))
 	require.NotEqual(t, portZero.GetIncarnation(), returned[1].Real.GetIncarnation())
@@ -734,7 +734,7 @@ func Test_ModulePublisher_InventoryByParent(t *testing.T) {
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
 	require.Nil(t, response)
 
-	first.Vs.Metadata = new("updated")
+	first.Vs.Metadata = "updated"
 	updated, err := publisher.UpdateVirtualService(ctx, &pb.UpdateVirtualServiceRequest{Vs: first.Vs, ExpectedToken: token})
 	require.NoError(t, err)
 	require.NotEqual(t, token, updated.Accepted.Token)
@@ -930,7 +930,7 @@ func Test_ModulePublisher_ConfirmedMembership(t *testing.T) {
 	}
 	http := create("http", 80)
 	first := checkedService(t, p, ref, http)
-	require.NotEqual(t, empty.MembershipRevision, first.Items()[0].MembershipRevision)
+	require.NotEqual(t, empty.MembershipRevision, first.GetMembers()[0].MembershipRevision)
 	for _, name := range []string{"left", "right"} {
 		_, err = p.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequest{Config: &pb.ModuleConfig{Name: name, Services: first}, Permit: permit(pb.Kind_KIND_MODULE_CONFIG, name)})
 		require.NoError(t, err)
@@ -991,7 +991,7 @@ func Test_ModulePublisher_ConfirmedMembership(t *testing.T) {
 	compact := func() *pb.SnapshotPage {
 		t.Helper()
 		before := get("isolated")
-		cfg := &pb.ModuleConfig{Name: "isolated", Metadata: new(""), Services: remaining, ExcludedVips: [][]byte{baseVIP}}
+		cfg := &pb.ModuleConfig{Name: "isolated", Metadata: "", Services: remaining, ExcludedVips: [][]byte{baseVIP}}
 		_, err := p.UpdateModuleConfig(ctx, &pb.UpdateModuleConfigRequest{
 			Config: cfg, ExpectedToken: before.Accepted.Token, CompactExcludedVips: [][]byte{baseVIP},
 		})
@@ -1008,21 +1008,21 @@ func Test_ModulePublisher_ConfirmedMembership(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, proto.Equal(blocked, compact()))
 	for _, name := range []string{"left", "right"} {
-		require.NoError(t, update(name, pb.NewServiceList(nil)))
+		require.NoError(t, update(name, &pb.ServiceList{}))
 	}
 	require.True(t, proto.Equal(blocked, compact()))
 	retiringGlobal := global()
 	require.NotEqual(t, beforeRetire.MembershipRevision, retiringGlobal.MembershipRevision)
 	_, err = p.DeleteVirtualService(ctx, &pb.DeleteVirtualServiceRequest{Name: "https", ExpectedToken: last.Accepted.Token})
 	require.NoError(t, err)
-	require.Equal(t, codes.FailedPrecondition, status.Code(update("isolated", pb.NewServiceList(nil))))
+	require.Equal(t, codes.FailedPrecondition, status.Code(update("isolated", &pb.ServiceList{})))
 	final := global()
 	require.Empty(t, final.Members)
 	require.NotEqual(t, initial.MembershipRevision, final.MembershipRevision)
 	require.NotEqual(t, retiringGlobal.MembershipRevision, final.MembershipRevision)
 	require.True(t, proto.Equal(final, global()))
 	pruned := compact()
-	cfg := &pb.ModuleConfig{Name: "isolated", Metadata: new(""), Services: remaining, Confirmed: &pb.BindingList{}}
+	cfg := &pb.ModuleConfig{Name: "isolated", Metadata: "", Services: remaining, Confirmed: &pb.BindingList{}}
 	body, err := pb.EncodeModuleConfigExport(cfg)
 	require.NoError(t, err)
 	require.Equal(t, body, pruned.Chunk)

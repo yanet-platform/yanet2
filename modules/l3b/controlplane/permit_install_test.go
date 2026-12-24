@@ -95,7 +95,7 @@ func checkPermitInstall(t *testing.T, owner *agent.Agent, delivery cpconfig.Upda
 			result, err := publisher.CreateVirtualService(ctx, &pb.CreateVirtualServiceRequest{Vs: service, Permit: permit, InitialSessionSlots: new(uint32(64))})
 			return result.GetAccepted(), err
 		default:
-			config := &pb.ModuleConfig{Name: name, Services: pb.NewServiceList(nil)}
+			config := &pb.ModuleConfig{Name: name, Services: &pb.ServiceList{}}
 			result, err := publisher.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequest{Config: config, Permit: permit})
 			return result.GetAccepted(), err
 		}

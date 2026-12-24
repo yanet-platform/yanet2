@@ -42,16 +42,16 @@ func Test_ModulePublisher_SelectorBlock(t *testing.T) {
 	service.Name = "block"
 	service.Parent = &pb.ObjectRef{Name: "block", Incarnation: parent.Accepted.Incarnation}
 	service.MaxSessionSlots = new(uint32(64))
-	service.Reals = pb.NewRealList(nil)
+	service.Reals = &pb.RealList{}
 	for idx := range 10486 {
 		address := binary.BigEndian.AppendUint32(nil, 0x0a000001+uint32(idx))
-		service.Reals = pb.NewRealList(append(service.Reals.Items(), &pb.Real{Key: &pb.RealKey{DestinationAddress: address}}))
+		service.Reals.Members = append(service.Reals.Members, &pb.Real{Key: &pb.RealKey{DestinationAddress: address}})
 	}
 	request := &pb.CreateVirtualServiceRequest{Vs: service, Permit: prepare(pb.Kind_KIND_VIRTUAL_SERVICE), InitialSessionSlots: new(uint32(64))}
 	before := instance.Cp.CpConfigGen.Load()
 	free := owner.FreeSize()
 	for _, count := range []int{10486, 10485} {
-		service.Reals = pb.NewRealList(service.Reals.Items()[:count])
+		service.Reals = &pb.RealList{Members: service.Reals.GetMembers()[:count]}
 		_, err := publisher.CreateVirtualService(ctx, request)
 		require.Equal(t, codes.ResourceExhausted, status.Code(err), "%v", err)
 		require.Equal(t, count == 10486, status.Convert(err).Message() == "selector exceeds maximum shared block")
@@ -99,10 +99,10 @@ func Test_ModulePublisher_FragmentedArena(t *testing.T) {
 			service.Name = name
 			service.Parent = &pb.ObjectRef{Name: name, Incarnation: parent.GetAccepted().GetIncarnation()}
 			service.MaxSessionSlots = &tc.slots
-			for idx := len(service.Reals.Items()); idx < tc.reals; idx++ {
-				service.Reals = pb.NewRealList(append(service.Reals.Items(), &pb.Real{
+			for idx := len(service.Reals.GetMembers()); idx < tc.reals; idx++ {
+				service.Reals = &pb.RealList{Members: append(service.Reals.GetMembers(), &pb.Real{
 					Key: &pb.RealKey{DestinationAddress: []byte{192, 0, 2, byte(idx)}},
-				}))
+				})}
 			}
 			_, err = publisher.CreateVirtualService(ctx, &pb.CreateVirtualServiceRequest{
 				Vs:                  service,
@@ -120,7 +120,7 @@ func Test_ModulePublisher_FragmentedArena(t *testing.T) {
 			generation, err := instance.Pin()
 			require.NoError(t, err)
 			defer generation.Release()
-			service.Metadata = new("updated")
+			service.Metadata = "updated"
 			request := &pb.UpdateVirtualServiceRequest{Vs: service, ExpectedToken: before.GetAccepted().GetToken()}
 
 			// Reserve one intact block for the retry and leave alternating holes.

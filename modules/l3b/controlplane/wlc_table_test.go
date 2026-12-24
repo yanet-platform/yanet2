@@ -106,7 +106,7 @@ func checkWLCTables(t *testing.T, workers int, neighbor pb.Scheduler) {
 			Scheduler:       scheduler.Enum(),
 			MaxSessionSlots: new(uint32(1024)),
 			SourceBaseIpv4:  []byte{192, 0, 2, 30},
-			Reals:           pb.NewRealList([]*pb.Real{{Key: &pb.RealKey{DestinationAddress: []byte{192, 0, 2, 1}}}}),
+			Reals:           &pb.RealList{Members: []*pb.Real{{Key: &pb.RealKey{DestinationAddress: []byte{192, 0, 2, 1}}}}},
 		}
 		created, err := publisher.CreateVirtualService(ctx, &pb.CreateVirtualServiceRequest{
 			Vs: service, Permit: permit(pb.Kind_KIND_VIRTUAL_SERVICE, name), InitialSessionSlots: new(uint32(64)),

@@ -38,7 +38,7 @@ func checkGenerationWrap(t *testing.T, detach bool) {
 	grant, err := publisher.PrepareCreate(ctx, &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_MODULE_CONFIG.Enum(), Name: "test"})
 	require.NoError(t, err)
 	created, err := publisher.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequest{
-		Config: &pb.ModuleConfig{Name: "test", Services: pb.NewServiceList(nil)},
+		Config: &pb.ModuleConfig{Name: "test", Services: &pb.ServiceList{}},
 		Permit: grant.Permit,
 	})
 	require.NoError(t, err)
@@ -158,7 +158,7 @@ func checkGenerationWrap(t *testing.T, detach bool) {
 	current.Gen = math.MaxUint64
 	previous = read(pb.Adoption_ADOPTION_ADOPTED, true, initial+1)
 	update := &pb.UpdateModuleConfigRequest{
-		Config:              &pb.ModuleConfig{Name: "test", Services: pb.NewServiceList(nil), Metadata: new("changed")},
+		Config:              &pb.ModuleConfig{Name: "test", Services: &pb.ServiceList{}, Metadata: "changed"},
 		ExpectedToken:       expectedToken,
 		ExpectedPublication: before,
 		AdmitBeforeMs:       new(uint64(math.MaxUint64)),

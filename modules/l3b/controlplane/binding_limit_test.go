@@ -50,7 +50,7 @@ func Test_ModulePublisher_BindingLimit(t *testing.T) {
 		value.Parent = &pb.ObjectRef{Name: "parent", Incarnation: parent.GetAccepted().GetIncarnation()}
 		value.Key.Vip = []byte{192, 0, 2, address}
 		value.MaxSessionSlots = new(uint32(1024))
-		require.Len(t, value.Reals.Items(), 2)
+		require.Len(t, value.Reals.GetMembers(), 2)
 		return value
 	}
 	create := func(value *pb.VirtualService) *pb.CreateVirtualServiceRequest {
@@ -65,12 +65,12 @@ func Test_ModulePublisher_BindingLimit(t *testing.T) {
 	require.NoError(t, err)
 	target := service("target", 21, pb.Scheduler_SCHEDULER_WRR)
 	replacement := proto.CloneOf(target)
-	target.Reals = pb.NewRealList(target.Reals.Items()[:1])
+	target.Reals = &pb.RealList{Members: target.Reals.GetMembers()[:1]}
 	original, err := publisher.CreateVirtualService(ctx, create(target))
 	require.NoError(t, err)
 
 	adaptive := service("adaptive", 22, pb.Scheduler_SCHEDULER_WLC)
-	adaptive.Reals.Items()[0].InitialWeight = new(uint32(0))
+	adaptive.Reals.GetMembers()[0].InitialWeight = new(uint32(0))
 	_, err = publisher.CreateVirtualService(ctx, create(adaptive))
 	require.NoError(t, err)
 	readTarget := func() *pb.SnapshotPage {
@@ -127,9 +127,9 @@ func Test_ModulePublisher_BindingLimit(t *testing.T) {
 
 	// Replacement: HASH 2,097,147 + WLC 2 + WRR 3 = 2,097,152.
 	tooMany := proto.CloneOf(replacement)
-	tooMany.Reals = pb.NewRealList(append(tooMany.Reals.Items(), &pb.Real{
+	tooMany.Reals = &pb.RealList{Members: append(tooMany.Reals.GetMembers(), &pb.Real{
 		Key: &pb.RealKey{DestinationAddress: []byte{192, 0, 2, 2}},
-	}))
+	})}
 	update := func(value *pb.VirtualService) error {
 		return withCharge(func() error {
 			_, err := publisher.UpdateVirtualService(ctx, &pb.UpdateVirtualServiceRequest{

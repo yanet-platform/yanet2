@@ -51,8 +51,8 @@ func Test_L3BModule_VIPCounterPeriod(t *testing.T) {
 	token := module.Accepted.Token
 	update := func(metadata string, members ...*pb.ObjectRef) {
 		t.Helper()
-		restore := len(config.Services.Items()) == 0 && len(members) != 0
-		config.Metadata, config.Services = &metadata, checkedService(t, client, service.Parent, members...)
+		restore := len(config.Services.GetMembers()) == 0 && len(members) != 0
+		config.Metadata, config.Services = metadata, checkedService(t, client, service.Parent, members...)
 		request := &pb.UpdateModuleConfigRequest{Config: config, ExpectedToken: token}
 		if restore {
 			_, err := client.UpdateModuleConfig(ctx, request)
@@ -87,8 +87,8 @@ func Test_L3BModule_VIPCounterPeriod(t *testing.T) {
 		require.True(t, page.End.Complete)
 		require.Equal(t, token, page.AcceptedToken)
 		require.Equal(t, module.Accepted.Incarnation, page.Object.Incarnation)
-		require.Len(t, page.Groups, 2+len(config.Services.Items()))
-		if len(config.Services.Items()) == 0 {
+		require.Len(t, page.Groups, 2+len(config.Services.GetMembers()))
+		if len(config.Services.GetMembers()) == 0 {
 			return nil
 		}
 		echo := page.Groups[2]
