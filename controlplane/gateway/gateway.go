@@ -17,10 +17,14 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/encoding"
+	protoencoding "google.golang.org/grpc/encoding/proto"
 	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/mem"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/protoadapt"
 
 	"github.com/yanet-platform/yanet2/common/go/grpcmetrics"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
@@ -33,6 +37,32 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/internal/xgrpc"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 )
+
+// builtinCodec handles only typed messages from registered handlers.
+// The proxy codec passes all other traffic through as opaque frames.
+type builtinCodec struct {
+	protobuf    encoding.CodecV2
+	flatBuffers encoding.CodecV2
+}
+
+func (m *builtinCodec) Name() string { return "builtin" }
+
+func (m *builtinCodec) forMessage(value any) encoding.CodecV2 {
+	switch value.(type) {
+	case protoadapt.MessageV1, protoadapt.MessageV2:
+		return m.protobuf
+	default:
+		return m.flatBuffers
+	}
+}
+
+func (m *builtinCodec) Marshal(value any) (mem.BufferSlice, error) {
+	return m.forMessage(value).Marshal(value)
+}
+
+func (m *builtinCodec) Unmarshal(data mem.BufferSlice, value any) error {
+	return m.forMessage(value).Unmarshal(data, value)
+}
 
 // Service is the interface that gateway services must implement.
 //
@@ -533,7 +563,10 @@ func NewGateway(cfg Config, options ...GatewayOption) (*Gateway, error) {
 		),
 		grpc.MaxRecvMsgSize(1024 * 1024 * 256),
 		grpc.MaxSendMsgSize(1024 * 1024 * 256),
-		grpc.ForceServerCodecV2(proxy.Codec()),
+		grpc.ForceServerCodecV2(proxy.CodecWithParent(&builtinCodec{
+			protobuf:    encoding.GetCodecV2(protoencoding.Name),
+			flatBuffers: encoding.GetCodecV2(commonxgrpc.FlatBuffersName),
+		})),
 		grpc.UnknownServiceHandler(
 			proxy.TransparentHandler(director),
 		),
