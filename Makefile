@@ -193,6 +193,7 @@ FB_BUILD_DIR ?= build/common
 FB_REFLECTION := tools/fbgen/internal/reflection
 FB_MESSAGES := common/go/xflatbuffers/testdata/messages
 FB_MESSAGE_INPUTS := $(FB_MESSAGES)/messages.fbs $(COMMON_FB)/ipv4addr.fbs common/commonfb/flatc-version Makefile
+FBGEN_SOURCES := $(filter-out %_test.go,$(wildcard tools/fbgen/*.go))
 
 check-flatc:
 	@test "$$(flatc --version)" = "flatc version $(FLATC_VERSION)" || \
@@ -221,7 +222,7 @@ $(FB_MESSAGES)/messages.fb.go: $(FB_MESSAGE_INPUTS) | check-flatc
 $(FB_BUILD_DIR)/messages.bfbs: $(FB_MESSAGE_INPUTS) | check-flatc
 	flatc -b --schema --bfbs-builtins -I . -o "$(FB_BUILD_DIR)" $<
 
-$(FB_MESSAGES)/verify.fb.go: $(FB_BUILD_DIR)/messages.bfbs $(FB_REFLECTION)/reflection.fb.go $(wildcard tools/fbgen/*.go)
+$(FB_MESSAGES)/verify.fb.go: $(FB_BUILD_DIR)/messages.bfbs $(FB_REFLECTION)/reflection.fb.go $(FBGEN_SOURCES)
 	go run ./tools/fbgen -package messages -out $@ $<
 
 lint-go:

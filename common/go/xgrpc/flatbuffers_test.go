@@ -35,25 +35,36 @@ func probeRequest(name string) *xgrpc.FlatBuffer[messages.Request] {
 	messages.RequestStart(builder)
 	messages.RequestAddRoot(builder, node)
 	messages.FinishRequestBuffer(builder, messages.RequestEnd(builder))
-	return xgrpc.NewFlatBuffer[messages.Request](builder.FinishedBytes())
+	return xgrpc.TakeFlatBuffer[messages.Request](builder)
 }
 
-// probeResponse overwrites the builder's bytes after taking the snapshot.
 func probeResponse(total uint64) *xgrpc.FlatBuffer[messages.Response] {
 	builder := flatbuffers.NewBuilder(64)
+	finishProbeResponse(builder, total)
+	return xgrpc.TakeFlatBuffer[messages.Response](builder)
+}
+
+func finishProbeResponse(builder *flatbuffers.Builder, total uint64) {
 	messages.TotalStart(builder)
 	messages.TotalAddValue(builder, total)
 	value := messages.TotalEnd(builder)
 	messages.ResponseStart(builder)
 	messages.ResponseAddTotal(builder, value)
 	messages.FinishResponseBuffer(builder, messages.ResponseEnd(builder))
-	response := xgrpc.NewFlatBuffer[messages.Response](builder.FinishedBytes())
-	clear(builder.FinishedBytes())
-	return response
 }
 
 type probeServer struct {
 	received atomic.Int32
+}
+
+type countingRequest struct {
+	messages.Request
+	Checks int
+}
+
+func (m *countingRequest) InitFlatBuffer(data []byte) bool {
+	m.Checks++
+	return m.Request.InitFlatBuffer(data)
 }
 
 func (m *probeServer) Lookup(ctx context.Context, request *messages.Request) (*xgrpc.FlatBuffer[messages.Response], error) {
@@ -208,7 +219,7 @@ func Test_FlatBuffers_MalformedInput(t *testing.T) {
 	builder := flatbuffers.NewBuilder(32)
 	messages.RequestStart(builder)
 	messages.FinishRequestBuffer(builder, messages.RequestEnd(builder))
-	invalid := xgrpc.NewFlatBuffer[messages.Request](builder.FinishedBytes())
+	invalid := xgrpc.TakeFlatBuffer[messages.Request](builder)
 
 	_, err := client.Lookup(t.Context(), invalid)
 	require.Equal(t, codes.Internal, status.Code(err))
@@ -260,4 +271,47 @@ func Test_FlatBuffers_Ownership(t *testing.T) {
 	}
 	var response messages.Response
 	require.Error(t, codec.Unmarshal(nil, &response))
+}
+
+// Test_FlatBuffers_TakeOwnership verifies that taking a builder preserves the
+// original backing array while later construction uses a different buffer.
+func Test_FlatBuffers_TakeOwnership(t *testing.T) {
+	builder := flatbuffers.NewBuilder(64)
+	finishProbeResponse(builder, 42)
+	data := builder.FinishedBytes()
+	snapshot := xgrpc.TakeFlatBuffer[messages.Response](builder)
+	require.Nil(t, builder.Bytes)
+
+	codec := encoding.GetCodecV2("flatbuffers")
+	encoded, err := codec.Marshal(snapshot)
+	require.NoError(t, err)
+	require.Same(t, &data[0], &encoded[0].ReadOnlyData()[0])
+	encoded.Free()
+
+	finishProbeResponse(builder, 7)
+	_ = xgrpc.TakeFlatBuffer[messages.Response](builder)
+
+	encoded, err = codec.Marshal(snapshot)
+	require.NoError(t, err)
+	require.Equal(t, uint64(42), messages.GetRootAsResponse(encoded[0].ReadOnlyData(), 0).Total(nil).Value())
+	encoded.Free()
+}
+
+// Test_FlatBuffers_UnmarshalVerifiesOnce verifies one structural check per
+// incoming message, including messages represented by multiple fragments.
+func Test_FlatBuffers_UnmarshalVerifiesOnce(t *testing.T) {
+	codec := encoding.GetCodecV2("flatbuffers")
+	snapshot := probeRequest("edge")
+	encoded, err := codec.Marshal(snapshot)
+	require.NoError(t, err)
+	data := encoded.Materialize()
+	encoded.Free()
+
+	for range 3 {
+		input := mem.BufferSlice{mem.SliceBuffer(data[:2]), mem.SliceBuffer(data[2:])}
+		var request countingRequest
+		require.NoError(t, codec.Unmarshal(input, &request))
+		input.Free()
+		require.Equal(t, 1, request.Checks)
+	}
 }

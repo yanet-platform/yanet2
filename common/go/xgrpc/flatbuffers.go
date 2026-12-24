@@ -1,10 +1,10 @@
 package xgrpc
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/encoding"
 	"google.golang.org/grpc/mem"
@@ -20,15 +20,20 @@ func init() {
 }
 
 // FlatBuffer owns a finished message for one RPC root type. The same
-// snapshot can be sent concurrently, including after its builder is reset.
+// snapshot can be sent concurrently after its builder has been reused.
 type FlatBuffer[Root any] struct {
 	data []byte
 }
 
-// NewFlatBuffer copies a finished buffer once. The receiver verifies the
-// message against its own schema before handing it to the application.
-func NewFlatBuffer[Root any](data []byte) *FlatBuffer[Root] {
-	return &FlatBuffer[Root]{data: bytes.Clone(data)}
+// TakeFlatBuffer takes ownership of a builder's finished bytes without copying.
+//
+// Any slices previously obtained from builder must now be treated as read-only.
+// The builder is ready for reuse and will allocate a new backing buffer.
+func TakeFlatBuffer[Root any](builder *flatbuffers.Builder) *FlatBuffer[Root] {
+	data := builder.FinishedBytes()
+	builder.Bytes = nil
+	builder.Reset()
+	return &FlatBuffer[Root]{data: data}
 }
 
 func (m *FlatBuffer[Root]) payload() []byte {

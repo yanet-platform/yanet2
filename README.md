@@ -129,9 +129,13 @@ binary schema in `build/common/` includes streaming directions. `tools/fbgen`
 reads that schema to generate the client, server registration and message
 checks. The reflection schema comes from the pinned Go module cache.
 
-Use `xgrpc.NewFlatBuffer[Request](builder.FinishedBytes())` to send a request.
-The snapshot owns a copy, so the builder can be reused immediately. The same
-applies to responses. Each receiver owns a verified copy of the message.
+Use `xgrpc.TakeFlatBuffer[Request](builder)` to send a request. The snapshot
+takes ownership of the builder's finished bytes without copying, so any slices
+previously obtained from the builder must be treated as read-only. The builder
+is ready for reuse and will allocate a new backing buffer. The same applies to
+responses. Locally built messages are not verified. On receipt, every message
+is structurally verified exactly once, including messages received in streams.
+Each receiver owns a verified copy of the message.
 Treat the generated accessors and the slices they return as read-only.
 Each generated call selects `application/grpc+flatbuffers` independently.
 

@@ -54,9 +54,10 @@ func generate(schema *reflection.Schema, packageName string) ([]byte, error) {
 		"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	)`)
 
+	verificationTables := verificationTablesName(schema)
 	// Allocate the tables before wiring their fields so recursive schemas
 	// can reference their own descriptors.
-	fmt.Fprintf(&source, "var verifyTables [%d]xflatbuffers.Table\n", schema.ObjectsLength())
+	fmt.Fprintf(&source, "var %s [%d]xflatbuffers.Table\n", verificationTables, schema.ObjectsLength())
 	fmt.Fprintln(&source, "func init() {")
 	indices := map[string]int{}
 	for idx := range schema.ObjectsLength() {
@@ -66,14 +67,14 @@ func generate(schema *reflection.Schema, packageName string) ([]byte, error) {
 			continue
 		}
 		indices[string(object.Name())] = idx
-		fmt.Fprintf(&source, "verifyTables[%d] = xflatbuffers.Table{\n", idx)
+		fmt.Fprintf(&source, "%s[%d] = xflatbuffers.Table{\n", verificationTables, idx)
 		for fieldIndex := range object.FieldsLength() {
 			var field reflection.Field
 			object.Fields(&field, fieldIndex)
 			if field.Deprecated() {
 				continue
 			}
-			if err := writeField(&source, schema, &field); err != nil {
+			if err := writeField(&source, schema, &field, verificationTables); err != nil {
 				return nil, fmt.Errorf("%s.%s: %w", object.Name(), field.Name(), err)
 			}
 		}
@@ -102,20 +103,29 @@ func generate(schema *reflection.Schema, packageName string) ([]byte, error) {
 			return nil, fmt.Errorf("missing root table %s", roots[short])
 		}
 		fmt.Fprintf(&source, `
-func Verify%[1]s(buffer []byte) bool { return xflatbuffers.Verify(buffer, verifyTables[%[2]d]) }
+func Verify%[1]s(buffer []byte) bool { return xflatbuffers.Verify(buffer, %[2]s[%[3]d]) }
 
 func (m *%[1]s) InitFlatBuffer(buffer []byte) bool {
 	if m == nil || !Verify%[1]s(buffer) { return false }
 	*m = *GetRootAs%[1]s(buffer, 0)
 	return true
 }
-`, short, idx,
+`, short, verificationTables, idx,
 		)
 	}
 	return format.Source(source.Bytes())
 }
 
-func writeField(source *bytes.Buffer, schema *reflection.Schema, field *reflection.Field) error {
+func verificationTablesName(schema *reflection.Schema) string {
+	if schema.ServicesLength() == 0 {
+		return "verifyTables"
+	}
+	var service reflection.Service
+	schema.Services(&service, 0)
+	return "verifyTables_" + shortName(string(service.Name()))
+}
+
+func writeField(source *bytes.Buffer, schema *reflection.Schema, field *reflection.Field, verificationTables string) error {
 	var attribute reflection.KeyValue
 	if field.Offset64() || field.AttributesByKey(&attribute, "nested_flatbuffer") ||
 		field.AttributesByKey(&attribute, "flexbuffer") {
@@ -142,7 +152,7 @@ func writeField(source *bytes.Buffer, schema *reflection.Schema, field *reflecti
 		if object.IsStruct() {
 			fmt.Fprintf(source, "Size:%d, Align:%d,", object.Bytesize(), object.Minalign())
 		} else {
-			fmt.Fprintf(source, "Table:&verifyTables[%d],", dataType.Index())
+			fmt.Fprintf(source, "Table:&%s[%d],", verificationTables, dataType.Index())
 		}
 	case kind == reflection.BaseTypeUnion && dataType.BaseType() != reflection.BaseTypeVector:
 		var union reflection.Enum
@@ -160,7 +170,7 @@ func writeField(source *bytes.Buffer, schema *reflection.Schema, field *reflecti
 				!schema.Objects(&object, int(target.Index())) || object.IsStruct() {
 				return fmt.Errorf("unsupported union member %s", variant.Name())
 			}
-			fmt.Fprintf(source, "%d:&verifyTables[%d],", variant.Value(), target.Index())
+			fmt.Fprintf(source, "%d:&%s[%d],", variant.Value(), verificationTables, target.Index())
 		}
 		fmt.Fprint(source, "},")
 	default:

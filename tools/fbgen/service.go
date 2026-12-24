@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"go/token"
 	"strings"
 	"text/template"
 
@@ -38,6 +39,15 @@ func readService(input *reflection.Service, roots map[string]string) (service, e
 	for idx := range input.CallsLength() {
 		var call reflection.RPCCall
 		input.Calls(&call, idx)
+		methodName := string(call.Name())
+		if !token.IsIdentifier(methodName) || !token.IsExported(methodName) {
+			return service{}, fmt.Errorf(
+				"%s.%s: RPC method name %q must be an exported Go identifier",
+				name,
+				methodName,
+				methodName,
+			)
+		}
 		request := string(call.Request(nil).Name())
 		response := string(call.Response(nil).Name())
 		for _, root := range []string{request, response} {
@@ -48,7 +58,7 @@ func readService(input *reflection.Service, roots map[string]string) (service, e
 			roots[short] = root
 		}
 		entry := method{
-			Name:     string(call.Name()),
+			Name:     methodName,
 			Request:  shortName(request),
 			Response: shortName(response),
 		}
