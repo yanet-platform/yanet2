@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"strings"
-	"sync/atomic"
 	"unsafe"
 
 	"google.golang.org/grpc/codes"
@@ -13,7 +12,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
-	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
@@ -108,9 +106,6 @@ func (m *ModulePublisher) ApplyServicePolicy(ctx context.Context, r *pb.ApplySer
 	if proto.Equal(s.Policy, policy) {
 		return &pb.ApplyServicePolicyResponse{PolicyToken: s.PolicyToken}, nil
 	}
-	if err := m.checkRevision(ctx, policy); err != nil {
-		return nil, err
-	}
 	s.Policy = policy
 	s.PolicyToken = newIdentity()
 	body, err := pb.EncodeServiceExport(s)
@@ -123,118 +118,30 @@ func (m *ModulePublisher) ApplyServicePolicy(ctx context.Context, r *pb.ApplySer
 	return &pb.ApplyServicePolicyResponse{PolicyToken: s.PolicyToken}, nil
 }
 
-func policyDigests(p *pb.PolicyBinding) ([32]byte, [32]byte, error) {
-	var zero [32]byte
-	if p == nil {
-		return zero, zero, nil
-	}
+type policyRevision struct {
+	Key    [32]byte
+	Digest [32]byte
+}
+
+func (m *ModulePublisher) checkRevision(ctx context.Context, p *pb.PolicyBinding) (policyRevision, error) {
+	var revision policyRevision
 	encode := proto.MarshalOptions{Deterministic: true}
 	key, err := encode.Marshal(&pb.PolicyBinding{PolicyRef: p.PolicyRef, Revision: p.Revision})
 	if err != nil {
-		return zero, zero, err
+		return revision, publicationError(err)
 	}
 	body, err := encode.Marshal(p)
 	if err != nil {
-		return zero, zero, err
+		return revision, publicationError(err)
 	}
-	return sha256.Sum256(key), sha256.Sum256(body), nil
-}
-
-// The install callback holds AgentLock. Keep links within one arena so sweeping
-// a superseded attachment cannot leave links into freed memory.
-func linkPolicy(owner *layout.Agent, record *layout.L3bVirtualServiceObject) {
-	head := (*layout.L3bVirtualServiceObject)(unsafe.Pointer(owner.PolicyVersions.Get()))
-	if head != nil {
-		record.NextVersion.Set(head)
-		head.PreviousVersion.Set(record)
-	}
-	owner.PolicyVersions.Set(&record.CpObject)
-}
-
-// AgentLock serializes epoch changes. Only switch into an empty counter.
-// Two switches drain both cohorts present at retirement; wrap can only
-// delay collection. New packets never have to wait for the writer.
-func policyDrained(root *layout.L3bVirtualServiceObject, retired uint32) bool {
-	const step = 1 << 30
-	readers := atomic.LoadUint32(&root.PolicyReaders)
-	epoch := readers >> 30
-	if (epoch-retired)&3 >= 2 || readers&(step-1) == 0 {
-		return true
-	}
-	inactive := uint32(0x7fff) << (15 * (1 - epoch%2))
-	if readers&inactive != 0 {
-		return false
-	}
-	if epoch != retired {
-		return true
-	}
-	atomic.AddUint32(&root.PolicyReaders, step)
-	return false
-}
-
-func (m *ModulePublisher) unlinkPolicy(ctx context.Context, record *layout.L3bVirtualServiceObject, item retiredObject) bool {
-	if atomic.LoadUint64(&record.CpObject.Entity.ConfigItem.Refcnt) != 0 {
-		return false
-	}
-	instance := m.owner.Instance
-	if !instance.LockContext(ctx, &instance.Cp.AgentLock.Locked) {
-		return false
-	}
-	defer shm.UnlockSpin(&instance.Cp.AgentLock.Locked)
-	// Only older attachments can own an inherited root. Once spliced out
-	// they cannot rejoin this chain, and no packet can still hold the root.
-	for owner := m.owner.Agent; owner != nil; owner = owner.Prev.Get() {
-		if owner == item.RootOwner {
-			if !policyDrained(record.PolicyRoot.Get(), item.Epoch) {
-				return false
-			}
-			break
+	revision = policyRevision{Key: sha256.Sum256(key), Digest: sha256.Sum256(body)}
+	for _, retained := range m.policies {
+		if err := ctx.Err(); err != nil {
+			return revision, status.FromContextError(err).Err()
+		}
+		if retained.Key == revision.Key && retained.Digest != revision.Digest {
+			return revision, status.Error(codes.InvalidArgument, "immutable policy revision conflict")
 		}
 	}
-	if record.PolicyToken == [32]byte{} {
-		return true
-	}
-	prev, next := record.PreviousVersion.Get(), record.NextVersion.Get()
-	if prev != nil {
-		prev.NextVersion.Set(next)
-	} else if m.owner.Agent.PolicyVersions.Get() == &record.CpObject {
-		var head *layout.CpObject
-		if next != nil {
-			head = &next.CpObject
-		}
-		m.owner.Agent.PolicyVersions.Set(head)
-	} else {
-		// Destruction may have been cancelled after unlinking.
-		return true
-	}
-	if next != nil {
-		next.PreviousVersion.Set(prev)
-	}
-	record.PreviousVersion.Set(nil)
-	record.NextVersion.Set(nil)
-	return true
-}
-
-func (m *ModulePublisher) checkRevision(ctx context.Context, next *pb.PolicyBinding) error {
-	key, digest, err := policyDigests(next)
-	if err != nil {
-		return publicationError(err)
-	}
-	instance := m.owner.Instance
-	if !instance.LockContext(ctx, &instance.Cp.AgentLock.Locked) {
-		return status.FromContextError(ctx.Err()).Err()
-	}
-	defer shm.UnlockSpin(&instance.Cp.AgentLock.Locked)
-	for owner := m.owner.Agent; owner != nil; owner = owner.Prev.Get() {
-		head := (*layout.L3bVirtualServiceObject)(unsafe.Pointer(owner.PolicyVersions.Get()))
-		for record := head; record != nil; record = record.NextVersion.Get() {
-			if err := ctx.Err(); err != nil {
-				return status.FromContextError(err).Err()
-			}
-			if record.RevisionId == key && record.PolicyDigest != digest {
-				return status.Error(codes.InvalidArgument, "immutable policy revision conflict")
-			}
-		}
-	}
-	return nil
+	return revision, nil
 }

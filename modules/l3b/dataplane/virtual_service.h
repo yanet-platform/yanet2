@@ -193,19 +193,13 @@ struct l3b_virtual_service_object {
 	uint8_t incarnation[32];
 	uint8_t mutation_token[32];
 
-
 	struct l3b_sample *samples;
 	uint16_t sample_count;
 	struct l3b_virtual_service_object *policy_root;
 	struct l3b_virtual_service_object *current_policy;
 	struct acl_module_config *policy_config;
 	uint64_t *policy_counts;
-	uint32_t policy_readers;
 	uint8_t policy_token[32];
-	uint8_t revision_id[32];
-	uint8_t policy_digest[32];
-	struct l3b_virtual_service_object *previous_version;
-	struct l3b_virtual_service_object *next_version;
 };
 
 // The roots of a virtual service's source trees a worker's lookups walk

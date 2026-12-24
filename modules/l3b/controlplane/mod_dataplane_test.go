@@ -113,7 +113,14 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 	}
 	config.Policy.SessionDefaultSlots = new(uint32(60))
 	config.Policy.MaxSessionSlots = new(uint32(1024))
-	options := cpconfig.WithDelivery(dataplane.Deliver)
+	beforeSwitch := make(chan func(), 1)
+	options := cpconfig.WithDelivery(dataplane.BeforeSwitch(func(*layout.DpConfig, *layout.CpConfigGen) {
+		select {
+		case observe := <-beforeSwitch:
+			observe()
+		default:
+		}
+	}))
 	module, err := l3b.NewL3BModule(config, l3b.WithUpdateOptions(options))
 	require.NoError(t, err)
 	dataplane.BindModule(t, module)
@@ -595,7 +602,22 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, result.Output, 1)
 	}
-	policyRequest.ExpectedPolicyToken = replaced.PolicyToken
+	// Even a worker still running the previous generation must enforce protective denial.
+	frame := nativeFrame(t, false, layers.IPProtocolUDP, joining.client, joining.vip, 12345, 80)
+	dropped := make(chan bool, 1)
+	beforeSwitch <- func() {
+		result, err := dataplane.Round(0, 0, frame)
+		dropped <- err == nil && len(result.Drop) == 1 && len(result.Output) == 0
+	}
+	protect := proto.CloneOf(policyRequest)
+	protect.ExpectedPolicyToken = replaced.PolicyToken
+	protect.Policy = &pb.PolicyBinding{PolicyRef: create.PolicyRef, Revision: "missing:1", DenyAll: new(true)}
+	blocked, err := client.ApplyServicePolicy(ctx, protect)
+	require.NoError(t, err)
+	require.Len(t, dropped, 1)
+	require.True(t, <-dropped)
+
+	policyRequest.ExpectedPolicyToken = blocked.PolicyToken
 	policyRequest.Policy.Revision = "l2-first"
 	policyRequest.Policy.Rules = []*aclpb.Rule{
 		{Kind: aclpb.RuleKind_RULE_KIND_L2, Counter: "first", Actions: rule.Actions},
