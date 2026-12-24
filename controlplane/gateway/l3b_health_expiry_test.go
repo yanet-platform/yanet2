@@ -122,7 +122,7 @@ func checkGatewayL3BHealth(t *testing.T, scenario string) {
 	require.NoError(t, err)
 	_, err = client.ApplyServicePolicy(ctx, &pb.ApplyServicePolicyRequest{Service: &pb.ObjectRef{Name: "parent", Incarnation: parent.Accepted.Incarnation}, ExpectedToken: parent.Accepted.Token, Policy: &pb.PolicyBinding{PolicyRef: &pb.PolicyRef{Source: "test", Key: "allow"}, Revision: "1", Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}}}}})
 	require.NoError(t, err)
-	members := pb.NewRealList([]*pb.Real{{Key: &pb.RealKey{DestinationAddress: []byte{192, 0, 2, 1}}}})
+	members := &pb.RealList{Members: []*pb.Real{{Key: &pb.RealKey{DestinationAddress: []byte{192, 0, 2, 1}}}}}
 	service := &pb.VirtualService{
 		Name:            assignment.VS,
 		Parent:          &pb.ObjectRef{Name: "parent", Incarnation: parent.GetAccepted().GetIncarnation()},
@@ -253,7 +253,7 @@ func checkGatewayL3BHealth(t *testing.T, scenario string) {
 		token = result.GetAccepted().GetToken()
 	}
 	oldReal := real
-	replace(pb.NewRealList(nil))
+	replace(&pb.RealList{})
 	require.Empty(t, read().GetVsState().GetHealthActivationId())
 	replace(members)
 	real = enable()

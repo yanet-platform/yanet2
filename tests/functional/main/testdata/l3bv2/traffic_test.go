@@ -143,7 +143,7 @@ func Test_L3B_Traffic(t *testing.T) {
 	if step == "create" || step == "cold-bound" {
 		parent, err := client.GetService(ctx, &pb.GetServiceRequest{Name: name})
 		require.NoError(t, err)
-		module := &pb.ModuleConfig{Name: "l3b_0", Metadata: new(""), Services: pb.NewServiceList(nil), Confirmed: &pb.BindingList{}}
+		module := &pb.ModuleConfig{Name: "l3b_0", Metadata: "", Services: &pb.ServiceList{}, Confirmed: &pb.BindingList{}}
 		stored, err := client.GetModuleConfig(ctx, &pb.GetModuleConfigRequest{Name: module.Name})
 		require.NoError(t, err)
 		empty, err := pb.EncodeModuleConfigExport(module)
@@ -221,7 +221,7 @@ func Test_L3B_Traffic(t *testing.T) {
 		service, _, _, err := pb.DecodeVirtualServiceExport(view.Page.Chunk)
 		require.NoError(t, err)
 		key := &pb.RealKey{DestinationAddress: address}
-		service.Reals = pb.NewRealList(append(service.Reals.Items(), &pb.Real{Key: key}))
+		service.Reals.Members = append(service.Reals.Members, &pb.Real{Key: key})
 		updated, err := client.UpdateVirtualService(ctx, &pb.UpdateVirtualServiceRequest{Vs: service, ExpectedToken: state.AcceptedToken})
 		require.NoError(t, err)
 		current := readStatus()
@@ -248,7 +248,7 @@ func Test_L3B_Traffic(t *testing.T) {
 	if step == "rebind-udp" {
 		stored, err := client.GetModuleConfig(ctx, &pb.GetModuleConfigRequest{Name: "l3b_0"})
 		require.NoError(t, err)
-		module := &pb.ModuleConfig{Name: "l3b_0", Metadata: new(""), Services: trafficServices(t, ctx, client), ExcludedVips: [][]byte{netip.MustParseAddr("2001:db8:1::10").AsSlice()}}
+		module := &pb.ModuleConfig{Name: "l3b_0", Metadata: "", Services: trafficServices(t, ctx, client), ExcludedVips: [][]byte{netip.MustParseAddr("2001:db8:1::10").AsSlice()}}
 		require.True(t, state.Reals[0].GetEffectiveEnabled())
 		require.NotNil(t, state.Reals[0].DeadlineMs)
 		updated, err := client.UpdateModuleConfig(ctx, &pb.UpdateModuleConfigRequest{
@@ -352,7 +352,7 @@ func Test_L3B_Traffic(t *testing.T) {
 			require.NoError(t, err)
 			service, _, _, err := pb.DecodeVirtualServiceExport(view.Page.Chunk)
 			require.NoError(t, err)
-			service.Reals = pb.NewRealList(service.Reals.Items()[1:])
+			service.Reals = &pb.RealList{Members: service.Reals.GetMembers()[1:]}
 			start := waitForTraffic(incoming())
 			updated, err := client.UpdateVirtualService(ctx, &pb.UpdateVirtualServiceRequest{Vs: service, ExpectedToken: state.AcceptedToken})
 			require.NoError(t, err)
@@ -502,7 +502,7 @@ func Test_L3B_Traffic(t *testing.T) {
 		service, _, _, err := pb.DecodeVirtualServiceExport(view.Page.Chunk)
 		require.NoError(t, err)
 		service.Scheduler = pb.Scheduler_SCHEDULER_WLC.Enum()
-		for _, member := range service.Reals.Items() {
+		for _, member := range service.Reals.GetMembers() {
 			member.InitialWeight = nil
 		}
 		updated, err := client.UpdateVirtualService(ctx, &pb.UpdateVirtualServiceRequest{Vs: service, ExpectedToken: state.AcceptedToken})
@@ -720,7 +720,7 @@ func trafficServices(t *testing.T, ctx context.Context, c pb.L3BServiceClient) *
 	require.NoError(t, err)
 	require.True(t, list.Page.Complete)
 	require.Len(t, list.Page.Members, 2)
-	return pb.NewServiceList([]*pb.ServiceBinding{{Service: ref, MembershipRevision: list.Page.MembershipRevision}})
+	return &pb.ServiceList{Members: []*pb.ServiceBinding{{Service: ref, MembershipRevision: list.Page.MembershipRevision}}}
 }
 
 func fixtureConnection(t *testing.T, identity string) *grpc.ClientConn {

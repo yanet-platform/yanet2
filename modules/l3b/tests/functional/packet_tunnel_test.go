@@ -67,7 +67,7 @@ func Test_L3b_TunnelRejectedSource(t *testing.T) {
 		Name: "svc", Parent: &pb.ObjectRef{Name: "parent", Incarnation: []byte("parent")},
 		Key:                &pb.VsKey{Vip: netip.MustParseAddr("192.168.1.1").AsSlice(), Port: new(uint32(80))},
 		Scheduler:          pb.Scheduler_SCHEDULER_HASH.Enum(),
-		Reals:              pb.NewRealList([]*pb.Real{member}),
+		Reals:              &pb.RealList{Members: []*pb.Real{member}},
 		SourceTemplateIpv6: template,
 	}
 	require.NoError(t, service.Validate())
