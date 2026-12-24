@@ -22,7 +22,11 @@ func CheckVirtualServiceCreate(
 	if err := request.Validate(); err != nil {
 		return status.Error(codes.InvalidArgument, err.Error())
 	}
-	requested := request.GetVs().GetParent()
+	return checkVirtualServiceCreate(request.Vs, parent, selectors)
+}
+
+func checkVirtualServiceCreate(service *l3bpb.VirtualService, parent *l3bpb.ObjectRef, selectors []*l3bpb.VsKey) error {
+	requested := service.GetParent()
 	if parent == nil {
 		return status.Error(codes.NotFound, "parent service not found")
 	}
@@ -35,7 +39,7 @@ func CheckVirtualServiceCreate(
 	if selectors == nil {
 		return status.Error(codes.Unavailable, "selector inventory unavailable")
 	}
-	candidate := request.GetVs().GetKey()
+	candidate := service.GetKey()
 	for _, current := range selectors {
 		if current == nil || current.Validate() != nil {
 			return status.Error(codes.Unavailable, "invalid accepted selector")
@@ -58,6 +62,10 @@ func CheckVirtualServiceReplacement(
 	if err := request.Validate(); err != nil {
 		return status.Error(codes.InvalidArgument, err.Error())
 	}
+	return checkVirtualServiceReplacement(request, current, token)
+}
+
+func checkVirtualServiceReplacement(request *l3bpb.UpdateVirtualServiceRequest, current *l3bpb.VirtualService, token []byte) error {
 	if current == nil {
 		return status.Error(codes.NotFound, "virtual service not found")
 	}

@@ -58,6 +58,21 @@ func Test_ValidateUnaryInterceptor_Recovery(t *testing.T) {
 	require.Equal(t, 1, request.calls)
 }
 
+func Test_ValidateUnaryInterceptor_OnlySkipsTheOriginalRequest(t *testing.T) {
+	request := &fakeValidatable{}
+	other := &fakeValidatable{err: errors.New("bad request")}
+	info := &grpc.UnaryServerInfo{Server: &recoveringServer{}}
+	_, err := xgrpc.ValidateUnaryInterceptor()(t.Context(), request, info, func(ctx context.Context, req any) (any, error) {
+		require.NoError(t, xgrpc.ValidateRequest(ctx, request))
+		return nil, xgrpc.ValidateRequest(ctx, other)
+	})
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	require.Equal(t, 1, request.calls)
+	require.Equal(t, 1, other.calls)
+	request.err = errors.New("invalid direct call")
+	require.Equal(t, codes.InvalidArgument, status.Code(xgrpc.ValidateRequest(t.Context(), request)))
+}
+
 // fakeServerStream is a minimal grpc.ServerStream stub, enough to drive
 // ValidateStreamInterceptor's RecvMsg wrapping without a real connection.
 //

@@ -3,12 +3,10 @@ package l3b
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"maps"
-	"math"
 	"net/netip"
 	"slices"
 	"strings"
@@ -24,6 +22,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
@@ -61,7 +60,6 @@ type ModulePublisher struct {
 	views          map[string]*virtualView
 	unavailable    atomic.Bool
 	cursorKey      []byte
-	cursorSigner   ed25519.PrivateKey
 	exports        PublisherExports
 	retired        []*layout.CpModule
 	retiredObjects []*layout.CpObject
@@ -120,7 +118,7 @@ func newPublisher(owner *agent.Agent, health map[string]*healthStream, options [
 		policies:     map[*layout.CpObject]policyRevision{},
 		cleanupPages: map[*layout.CpObject]*pb.VsStatusPage{},
 		selectors:    map[string]*wlc.Selector{}, adaptive: map[string]*adaptiveState{},
-		cursorKey: newIdentity(), cursorSigner: ed25519.NewKeyFromSeed(newIdentity()), sessionDefault: uint32(layout.L3sIndexSize),
+		cursorKey: newIdentity(), sessionDefault: uint32(layout.L3sIndexSize),
 		writer: semaphore.NewWeighted(1), state: semaphore.NewWeighted(1), admissionWait: 100 * time.Millisecond, policy: defaults,
 	}
 	if owner == nil {
@@ -144,14 +142,11 @@ func (m *ModulePublisher) AvailabilityError() error {
 	return nil
 }
 
-func (m *ModulePublisher) validateRequest(request interface{ Validate() error }) error {
+func (m *ModulePublisher) validateRequest(ctx context.Context, request interface{ Validate() error }) error {
 	if err := m.AvailabilityError(); err != nil {
 		return err
 	}
-	if err := request.Validate(); err != nil {
-		return status.Error(codes.InvalidArgument, err.Error())
-	}
-	return nil
+	return xgrpc.ValidateRequest(ctx, request)
 }
 
 // Let an RPC survive a short maintenance pass without waiting indefinitely for a writer.
@@ -367,20 +362,12 @@ func (m *ModulePublisher) exists(ctx context.Context, kind pb.Kind, name string)
 }
 
 // Permits live only in this publisher's monotonic clock domain.
-func (m *ModulePublisher) permitMillis() (uint64, error) {
-	elapsed := time.Since(m.permitOrigin)
-	if elapsed < 0 || elapsed == math.MaxInt64 {
-		return 0, status.Error(codes.Unavailable, "permit clock unavailable")
-	}
-	return uint64(elapsed.Milliseconds()), nil
+func (m *ModulePublisher) permitMillis() uint64 {
+	return uint64(time.Since(m.permitOrigin).Milliseconds())
 }
 
 func (m *ModulePublisher) checkExpiry(expires uint64) error {
-	now, err := m.permitMillis()
-	if err != nil {
-		return err
-	}
-	if now >= expires {
+	if m.permitMillis() >= expires {
 		return status.Error(codes.Aborted, "expired create permit")
 	}
 	return nil
@@ -424,7 +411,7 @@ func (m *ModulePublisher) resolveCreation(ctx context.Context, kind pb.Kind, nam
 }
 
 func (m *ModulePublisher) PrepareCreate(ctx context.Context, request *pb.PrepareCreateRequest) (*pb.PrepareCreateResponse, error) {
-	if err := m.validateRequest(request); err != nil {
+	if err := m.validateRequest(ctx, request); err != nil {
 		return nil, err
 	}
 	name := request.GetName()
@@ -446,14 +433,8 @@ func (m *ModulePublisher) PrepareCreate(ctx context.Context, request *pb.Prepare
 	if err := ctx.Err(); err != nil {
 		return nil, status.FromContextError(err).Err()
 	}
-	now, err := m.permitMillis()
-	if err != nil {
-		return nil, err
-	}
+	now := m.permitMillis()
 	lifetime := m.policy.PermitLifetimeMs
-	if now > math.MaxUint64-uint64(lifetime) {
-		return nil, status.Error(codes.Unavailable, "permit expiry overflow")
-	}
 	if len(m.permits) >= 16384 {
 		maps.DeleteFunc(m.permits, func(key string, permit modulePermit) bool { return now >= permit.Expires })
 	}
@@ -461,6 +442,7 @@ func (m *ModulePublisher) PrepareCreate(ctx context.Context, request *pb.Prepare
 		return nil, status.Error(codes.ResourceExhausted, "permit registry full")
 	}
 	grant, planned := newIdentity(), newIdentity()
+	// Elapsed milliseconds fit in 44 bits, so adding a uint32 lifetime fits in uint64.
 	m.permits[string(grant)] = modulePermit{Kind: kind, Name: name, Expires: now + uint64(lifetime), Planned: planned}
 	return &pb.PrepareCreateResponse{Permit: grant, ValidForMs: lifetime, PlannedIncarnation: bytes.Clone(planned)}, nil
 }
@@ -468,7 +450,7 @@ func (m *ModulePublisher) PrepareCreate(ctx context.Context, request *pb.Prepare
 func (m *ModulePublisher) CreateModuleConfig(ctx context.Context, request *pb.CreateModuleConfigRequest) (*pb.CreateModuleConfigResponse, error) {
 	config := request.GetConfig()
 	name := config.GetName()
-	if err := m.validateRequest(request); err != nil {
+	if err := m.validateRequest(ctx, request); err != nil {
 		return nil, err
 	}
 	generation, err := m.beginWrite(ctx)
@@ -511,7 +493,7 @@ func (m *ModulePublisher) resolveBindings(ctx context.Context, generation *zone.
 			return nil, nil, status.FromContextError(err).Err()
 		}
 		name := target.GetName()
-		page, err := m.acceptedPage(generation, pb.Kind_KIND_VIRTUAL_SERVICE, name)
+		page, err := m.pinnedExport(generation, pb.Kind_KIND_VIRTUAL_SERVICE, name)
 		if status.Code(err) == codes.NotFound {
 			break
 		}
@@ -522,7 +504,7 @@ func (m *ModulePublisher) resolveBindings(ctx context.Context, generation *zone.
 		if !bytes.Equal(incarnations[name], target.GetIncarnation()) {
 			break
 		}
-		service, _, _, err := pb.DecodeVirtualServiceExport(page.GetChunk())
+		service, _, _, err := decodeVirtual(name, page.Chunk)
 		if err != nil || service.Validate() != nil {
 			return nil, nil, status.Error(codes.Unavailable, "invalid linked service")
 		}
@@ -727,7 +709,7 @@ func (m *ModulePublisher) retainedModule(ctx context.Context, generation *zone.G
 
 // GetModuleConfig reads the bindings and the module from a single generation.
 func (m *ModulePublisher) GetModuleConfig(ctx context.Context, request *pb.GetModuleConfigRequest) (*pb.GetModuleConfigResponse, error) {
-	if err := m.validateRequest(request); err != nil {
+	if err := m.validateRequest(ctx, request); err != nil {
 		return nil, err
 	}
 	generation, err := m.pinPublished(ctx, false)
@@ -759,7 +741,7 @@ func (m *ModulePublisher) GetModuleConfig(ctx context.Context, request *pb.GetMo
 
 func (m *ModulePublisher) UpdateModuleConfig(ctx context.Context, request *pb.UpdateModuleConfigRequest) (*pb.UpdateModuleConfigResponse, error) {
 	config := request.GetConfig()
-	if err := m.validateRequest(request); err != nil {
+	if err := m.validateRequest(ctx, request); err != nil {
 		return nil, err
 	}
 	generation, err := m.beginWrite(ctx)
@@ -830,7 +812,7 @@ func (m *ModulePublisher) UpdateModuleConfig(ctx context.Context, request *pb.Up
 
 // ListModuleConfigs reports modules in exact public name order.
 func (m *ModulePublisher) ListModuleConfigs(ctx context.Context, request *pb.ListModuleConfigsRequest) (*pb.ListModuleConfigsResponse, error) {
-	if err := m.validateRequest(request); err != nil {
+	if err := m.validateRequest(ctx, request); err != nil {
 		return nil, err
 	}
 	page, err := m.listAccepted(ctx, pb.Kind_KIND_MODULE_CONFIG, nil, request.GetCursor(), request.GetLimit())

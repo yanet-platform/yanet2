@@ -134,7 +134,7 @@ func (m *sessionScan) record(ctx context.Context, now uint64) (*pb.SessionRecord
 
 // ListSessions walks physical slots without changing affinity or expiry.
 func (m *ModulePublisher) ListSessions(ctx context.Context, request *pb.ListSessionsRequest) (*pb.ListSessionsResponse, error) {
-	if err := m.validateRequest(request); err != nil {
+	if err := m.validateRequest(ctx, request); err != nil {
 		return nil, err
 	}
 	limit, err := m.policy.Records(request.GetLimit())
@@ -151,7 +151,7 @@ func (m *ModulePublisher) ListSessions(ctx context.Context, request *pb.ListSess
 		return nil, err
 	}
 	name := request.GetName()
-	accepted, err := m.acceptedPage(generation, pb.Kind_KIND_VIRTUAL_SERVICE, name)
+	accepted, err := m.pinnedExport(generation, pb.Kind_KIND_VIRTUAL_SERVICE, name)
 	if err != nil {
 		if len(request.GetCursor()) != 0 && status.Code(err) == codes.NotFound {
 			return nil, status.Error(codes.Aborted, "session owner deleted")
@@ -182,7 +182,7 @@ func (m *ModulePublisher) ListSessions(ctx context.Context, request *pb.ListSess
 		return nil, err
 	}
 	if !page.Complete {
-		page.NextCursor = m.signCursor(sessionCursor, pb.Kind_KIND_VIRTUAL_SERVICE, scan.CursorBody())
+		page.NextCursor = m.encodeCursor(sessionCursor, pb.Kind_KIND_VIRTUAL_SERVICE, scan.CursorBody())
 	}
 	return &pb.ListSessionsResponse{Page: page}, nil
 }
