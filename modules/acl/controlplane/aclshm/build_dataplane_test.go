@@ -16,6 +16,7 @@ import (
 
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
+	"github.com/yanet-platform/yanet2/controlplane/native/classify/classifytest"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
@@ -249,6 +250,74 @@ func checkClassifier(t *testing.T, classifier aclshm.Classifier) {
 			require.Equal(t, before+1, dataplane.ruleCount(t, tc.counter))
 		})
 	}
+}
+
+// Test_NewConfig_WideGraphAddresses verifies that the worker distinguishes
+// address classes with identical low 16 bits on both sides of a packet.
+func Test_NewConfig_WideGraphAddresses(t *testing.T) {
+	// Each half has 256 exact matches and an unmatched class. The
+	// independent halves give 257 * 257 distinct address classes.
+	// Giving all source rules priority lets destinations share their
+	// decisions for every matched source class.
+	var sourceRules, destinationRules []aclshm.ACLRule
+	for idx := range 256 {
+		for _, pattern := range []string{"2001:db8:0:%x::/64", "::%x/::ffff:ffff:ffff:ffff"} {
+			networks := []xnetip.BiContiguous{xnetip.MustParseBiContiguous(fmt.Sprintf(pattern, idx+1))}
+			sourceRules = append(sourceRules, aclshm.ACLRule{
+				Kind: aclshm.RuleKindL3, ProtoRanges: anyProtos, Src6s: networks, Dst6s: any6,
+				Actions: counted(aclshm.ActionAllow), Counter: "source",
+			})
+			destinationRules = append(destinationRules, aclshm.ACLRule{
+				Kind: aclshm.RuleKindL3, ProtoRanges: anyProtos, Src6s: any6, Dst6s: networks,
+				Actions: counted(aclshm.ActionAllow), Counter: "destination",
+			})
+		}
+	}
+	rules := append(sourceRules, destinationRules...)
+	dataplane := newACLDataplane(t)
+	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "", aclshm.WithClassifier(aclshm.ClassifierDAG))
+	require.NoError(t, err)
+	core := &configOf(module).ClassifierCore6
+	source := wideAddress(t, &core.Net6SrcAttr)
+	destination := wideAddress(t, &core.Net6DstAttr)
+	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
+	dataplane.publishTopology(t)
+
+	const unmatched = "2001:db8::"
+	for _, tc := range []struct {
+		name, source, destination, counter string
+	}{
+		{"neither address matches", unmatched, unmatched, "acl_no_match"},
+		{"only source matches", source, unmatched, "source"},
+		{"only destination matches", unmatched, destination, "destination"},
+		{"source wins when both match", source, destination, "source"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			frame := udpFrame(t, ipv6(tc.source, tc.destination, layers.IPProtocolUDP), 100, 200)
+			before := dataplane.ruleCount(t, tc.counter)
+			_, err := dataplane.Round(0, 0, frame)
+			require.NoError(t, err)
+			require.Equal(t, before+1, dataplane.ruleCount(t, tc.counter))
+		})
+	}
+}
+
+// wideAddress finds the first address class beyond the 16-bit boundary
+// and checks that truncating it would select the unmatched class.
+func wideAddress(t *testing.T, attribute *layout.ClassifyAttrNet6) string {
+	t.Helper()
+	classes := classifytest.ReadNet6(attribute)
+	const prefix = 0x2001_0db8_0000_0000
+	require.Zero(t, classes.Class(classifytest.Net6Key{Hi: prefix}))
+	for upper := range uint64(257) {
+		for lower := range uint64(257) {
+			if classes.Class(classifytest.Net6Key{Hi: prefix + upper, Lo: lower}) == 65536 {
+				return fmt.Sprintf("2001:db8:0:%x::%x", upper, lower)
+			}
+		}
+	}
+	t.Fatal("no address has class 65536")
+	return ""
 }
 
 // Test_UpdateModules_SwitchesClassifiers verifies that a replacement

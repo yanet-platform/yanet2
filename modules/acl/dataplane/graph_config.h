@@ -44,7 +44,8 @@ acl_graph_check(const struct shm_vmap_desc *slice) {
 	}
 	const uint32_t *classes = header->classes;
 	for (uint32_t idx = 0; idx < ACL_GRAPH_AXES; ++idx) {
-		if (classes[idx] == 0 || classes[idx] > 65536) {
+		if (classes[idx] == 0 ||
+		    (idx < ACL_GRAPH_DESTINATION && classes[idx] > 65536)) {
 			return -EINVAL;
 		}
 	}
@@ -55,9 +56,10 @@ acl_graph_check(const struct shm_vmap_desc *slice) {
 				   classes[ACL_GRAPH_SOURCE_PORT],
 		[ACL_GRAPH_DST_PORT] = classes[ACL_GRAPH_DESTINATION_PORT],
 		[ACL_GRAPH_DST_HIGH] =
-			(classes[ACL_GRAPH_DESTINATION] + 255) / 256,
+			((uint64_t)classes[ACL_GRAPH_DESTINATION] + 255) / 256,
 		[ACL_GRAPH_DST_LOW] = 256,
-		[ACL_GRAPH_SRC_HIGH] = (classes[ACL_GRAPH_SOURCE] + 255) / 256,
+		[ACL_GRAPH_SRC_HIGH] =
+			((uint64_t)classes[ACL_GRAPH_SOURCE] + 255) / 256,
 		[ACL_GRAPH_SRC_LOW] = 256,
 	};
 	if (lengths[ACL_GRAPH_ROOT] != widths[ACL_GRAPH_ROOT]) {

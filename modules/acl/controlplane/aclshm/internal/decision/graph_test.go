@@ -72,6 +72,29 @@ func Test_Classes_FirstMatch(t *testing.T) {
 	}
 }
 
+// Test_Classes_WideAddresses verifies that a wildcard merged with a port
+// exception preserves the upper address bits at both levels of the merge.
+func Test_Classes_WideAddresses(t *testing.T) {
+	const last = 1 << 16
+	classes := decision.Classes{1, 1, 1, 2, last + 1, last + 1}
+	rules := []decision.Rule{
+		{Index: 1, Match: [6][]uint32{decision.Destination: {last}, decision.Source: {last}}},
+		{Index: 2, Match: [6][]uint32{decision.Destination: {0, last}, decision.Source: {0}}},
+		{Index: 3, Match: [6][]uint32{decision.DestinationPort: {1}, decision.Destination: {last}, decision.Source: {last - 1}}},
+		{Index: 4, Match: [6][]uint32{decision.DestinationPort: {1}, decision.Destination: {last - 1}}},
+	}
+	graph, err := classes.Compile(rules)
+	require.NoError(t, err)
+	for port := range classes[decision.DestinationPort] {
+		for _, destination := range []uint32{0, last - 1, last} {
+			for _, source := range []uint32{0, last - 1, last} {
+				key := decision.Classes{0, 0, 0, port, destination, source}
+				require.Equal(t, firstMatch(rules, key), lookup(graph, classes, key), "classes %v", key)
+			}
+		}
+	}
+}
+
 // Test_Classes_Compact verifies that a higher-priority wildcard prevents
 // every intermediate page built for other rules from being published.
 func Test_Classes_Compact(t *testing.T) {
@@ -162,7 +185,9 @@ func Test_Classes_RefusesInvalidDimensions(t *testing.T) {
 		classes decision.Classes
 	}{
 		{"empty protocol axis", decision.Classes{1, 0, 1, 1, 1, 1}},
-		{"destination exceeds two bytes", decision.Classes{1, 1, 1, 1, 65537, 1}},
+		{"destination port exceeds its domain", decision.Classes{1, 1, 1, 65537, 1, 1}},
+		{"destination workspace exceeds the build limit", decision.Classes{1, 1, 1, 1, math.MaxUint32, 1}},
+		{"source workspace exceeds the build limit", decision.Classes{1, 1, 1, 1, 1, math.MaxUint32}},
 		{"root exceeds the build limit", decision.Classes{65536, 65536, 65536, 1, 1, 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

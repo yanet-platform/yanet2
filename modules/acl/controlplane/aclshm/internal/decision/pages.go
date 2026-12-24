@@ -6,7 +6,7 @@ import (
 )
 
 // A level grows in blocks of whole pages, so adding a page never moves
-// an earlier one. A wide port page can occupy a block of its own.
+// an earlier one. A wide page can occupy a block of its own.
 type pageStore struct {
 	Width      int
 	BlockWords int
@@ -85,6 +85,9 @@ func (m *compiler) initPages() error {
 		if _, err := m.intern(level, empty); err != nil {
 			return err
 		}
+		// Interning copies the page. A recursive merge only visits
+		// deeper levels, so each level needs one reusable buffer.
+		m.Scratch[level] = empty
 	}
 	return nil
 }
@@ -127,7 +130,7 @@ func (m *compiler) merge(level int, left, right uint32) (uint32, error) {
 	store := &m.Pages[level]
 	first := store.Page(int(left))
 	second := store.Page(int(right))
-	var merged [pageSize]uint32
+	merged := m.Scratch[level]
 	for idx := range first {
 		if level == sourceLow {
 			merged[idx] = min(first[idx], second[idx])
@@ -139,7 +142,7 @@ func (m *compiler) merge(level int, left, right uint32) (uint32, error) {
 		}
 		merged[idx] = offset
 	}
-	offset, err := m.intern(level, merged[:store.Width])
+	offset, err := m.intern(level, merged)
 	if err == nil {
 		m.Merged[level][key] = offset
 	}

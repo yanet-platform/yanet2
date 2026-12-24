@@ -4,6 +4,7 @@ package decision
 import (
 	"fmt"
 	"math"
+	"math/bits"
 	"slices"
 )
 
@@ -48,12 +49,11 @@ const (
 )
 
 const (
-	u32Size    = 4
-	pageSize   = 256
-	maxClasses = pageSize * pageSize
+	u32Size  = 4
+	pageSize = 256
 
-	// Budget the root, pages, cache entries, initial rule indices and
-	// per-class lists, including pages discarded during compaction.
+	// Budget the root, pages, cache entries, initial rule indices,
+	// per-class lists and workspace that scales with address classes.
 	buildBytes = 1 << 30
 )
 
@@ -63,6 +63,7 @@ type compiler struct {
 	Classes   Classes
 	Rules     []Rule
 	Pages     [levels]pageStore
+	Scratch   [levels][]uint32
 	Merged    [levels]map[[2]uint32]uint32
 	Subtrees  [axes]map[string]uint32
 	Columns   [axes]ruleColumns
@@ -79,38 +80,47 @@ type compiler struct {
 // pages keeps those subtrees in the graph only once.
 func (m Classes) Compile(rules []Rule) (Graph, error) {
 	for axis, size := range m {
-		if size == 0 || size > maxClasses {
+		if size == 0 || axis < Destination && size > 1<<16 {
 			names := [...]string{
 				"device", "protocol", "source port", "destination port",
 				"destination address", "source address",
 			}
-			return Graph{}, fmt.Errorf("%s has %d classes, expected 1 to %d", names[axis], size, maxClasses)
+			return Graph{}, fmt.Errorf("invalid %s class count %d", names[axis], size)
 		}
 	}
 	root := uint64(m[Device]) * uint64(m[Protocol]) * uint64(m[SourcePort])
 	if root+uint64(len(rules)) > buildBytes/u32Size {
 		return Graph{}, fmt.Errorf("root of %d words and %d rule indices exceed %d-byte graph build limit", root, len(rules), buildBytes)
 	}
+	// Each address page needs a buffer of 256 words and a directory
+	// entry. Destination classes also index the candidate lists.
+	destinationPages, sourcePages := pageCount(m[Destination]), pageCount(m[Source])
+	workspace := uint64(destinationPages+sourcePages) * (pageSize + 1) * u32Size
+	workspace += (uint64(m[Destination]) + 1) * (bits.UintSize / 8)
+	remaining := buildBytes - u32Size*(root+uint64(len(rules)))
+	if workspace > remaining {
+		return Graph{}, fmt.Errorf("address classes exceed %d-byte graph build limit", buildBytes)
+	}
 	builder := compiler{
 		Classes:   m,
 		Rules:     rules,
-		Remaining: buildBytes - u32Size*(int(root)+len(rules)),
+		Remaining: int(remaining - workspace),
 		Pages: [levels]pageStore{
 			portLevel:       newPageStore(int(m[DestinationPort])),
-			destinationHigh: newPageStore(pageCount(m[Destination])),
+			destinationHigh: newPageStore(destinationPages),
 			destinationLow:  newPageStore(pageSize),
-			sourceHigh:      newPageStore(pageCount(m[Source])),
+			sourceHigh:      newPageStore(sourcePages),
 			sourceLow:       newPageStore(pageSize),
 		},
 		Ports:     make([]uint32, m[DestinationPort]),
-		Addresses: make([]uint32, pageCount(m[Destination])*pageSize),
-		Leaves:    make([][pageSize]uint32, pageCount(m[Source])),
+		Addresses: make([]uint32, destinationPages*pageSize),
+		Leaves:    make([][pageSize]uint32, sourcePages),
 	}
 	return builder.Build(int(root))
 }
 
 func pageCount(classes uint32) int {
-	return (int(classes) + pageSize - 1) / pageSize
+	return int((uint64(classes) + pageSize - 1) / pageSize)
 }
 
 // Build starts with every rule and publishes only pages reachable from
@@ -143,7 +153,7 @@ func (m *compiler) Build(rootSize int) (Graph, error) {
 }
 
 // reserve debits the build budget. Input class sets, wildcard lists,
-// scratch space and allocator overhead are outside this accounting.
+// fixed-size scratch space and allocator overhead are outside it.
 func (m *compiler) reserve(size int) error {
 	if size > m.Remaining {
 		return fmt.Errorf("decision graph exceeds %d-byte build limit", buildBytes)
@@ -301,15 +311,14 @@ func (m *compiler) buildSubtree(axis int, active []uint32) (uint32, error) {
 	}
 }
 
-// destinations splits the destination classes into pages by high byte.
+// destinations splits the destination classes into pages.
 // Each low byte selects the subtree for the matching sources.
 func (m *compiler) destinations(active []uint32) (uint32, error) {
-	count := m.Pages[destinationHigh].Width
 	if err := m.fill(Destination, active, m.Addresses); err != nil {
 		return 0, err
 	}
-	var offsets [pageSize]uint32
-	for idx := range count {
+	offsets := m.Scratch[destinationHigh]
+	for idx := range offsets {
 		page := m.Addresses[idx*pageSize:][:pageSize]
 		offset, err := m.intern(destinationLow, page)
 		if err != nil {
@@ -317,7 +326,7 @@ func (m *compiler) destinations(active []uint32) (uint32, error) {
 		}
 		offsets[idx] = offset
 	}
-	return m.intern(destinationHigh, offsets[:count])
+	return m.intern(destinationHigh, offsets)
 }
 
 // winners paints only pages that have an exception to the wildcard
@@ -333,8 +342,7 @@ func (m *compiler) winners(active []uint32) (uint32, error) {
 	for idx := range blank {
 		blank[idx] = fallback
 	}
-	var touched [pageSize]bool
-	var offsets [pageSize]uint32
+	offsets := m.Scratch[sourceHigh]
 	shared, err := m.intern(sourceLow, blank[:])
 	if err != nil {
 		return 0, err
@@ -349,15 +357,15 @@ func (m *compiler) winners(active []uint32) (uint32, error) {
 		}
 		for _, value := range rule.Match[Source] {
 			high, low := value/pageSize, value%pageSize
-			if !touched[high] {
+			if offsets[high] == shared {
 				m.Leaves[high] = blank
-				touched[high] = true
+				offsets[high] = math.MaxUint32
 			}
 			m.Leaves[high][low] = min(m.Leaves[high][low], rule.Index)
 		}
 	}
 	for idx := range m.Leaves {
-		if !touched[idx] {
+		if offsets[idx] == shared {
 			continue
 		}
 		offsets[idx], err = m.intern(sourceLow, m.Leaves[idx][:])
@@ -365,5 +373,5 @@ func (m *compiler) winners(active []uint32) (uint32, error) {
 			return 0, err
 		}
 	}
-	return m.intern(sourceHigh, offsets[:len(m.Leaves)])
+	return m.intern(sourceHigh, offsets)
 }

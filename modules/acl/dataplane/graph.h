@@ -4,9 +4,10 @@
  * An ACL graph maps a packet's field classes to its first matching rule.
  *
  * The device selects a root at publication. The protocol and source port
- * select a row of destination ports. Each address class then consumes two
- * bytes, destination first. A slot holds a word offset into the next level
- * or, in the last level, a rule index. Parents may share the same page.
+ * select a row of destination ports. For each address, destination first,
+ * the upper bits select a page and the low byte selects a slot within it.
+ * A slot holds a word offset into the next level or a final rule index.
+ * Parents may share the same page.
  */
 
 #include "filter_lookup.h"

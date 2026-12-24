@@ -64,7 +64,7 @@ enum {
 	ACL_GRAPH_PROTOCOL_POINTS = 1024,
 };
 
-// Each address class takes two steps, one per byte.
+// Each address class selects a page and then a slot within that page.
 enum acl_graph_level {
 	ACL_GRAPH_ROOT,
 	ACL_GRAPH_DST_PORT,

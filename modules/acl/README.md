@@ -81,11 +81,15 @@ pages of the resulting decision graph. Both preserve the original rule
 order. The dataplane binds the packet handler to each published execution
 context.
 
-The graph supports up to 65,536 classes per field. Each family has a
-1 GiB build budget for graph words, cache keys and values, the initial
-rule indices and per-class lists of matching rules. Input rules and
-their class sets, leaf classifiers, scratch buffers, wildcard lists
-and allocator overhead use additional memory.
+Address classes use 32-bit indices. Each address lookup selects a page
+with the upper bits and a slot with the low byte. Device, protocol and
+port fields support up to 65,536 classes each.
+
+Each family has a 1 GiB build budget for graph words, cache keys and
+values, the initial rule indices, per-class lists of matching rules and
+workspace proportional to the address class counts. Input rules and
+their class sets, leaf classifiers, fixed-size scratch buffers, wildcard
+lists and allocator overhead use additional memory.
 
 A failed graph build rejects the update and leaves the previous
 generation active. There is no automatic switch to RFC.
