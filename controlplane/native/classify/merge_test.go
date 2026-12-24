@@ -13,6 +13,16 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
+// Test_IntersectClasses_AbsentPaths verifies that only paths present
+// in the configuration contribute to class equivalence.
+func Test_IntersectClasses_AbsentPaths(t *testing.T) {
+	first := []uint32{1, 0, 1, 1, 0}
+	second := []uint32{2, 2, 2, 3, 2}
+	got := classify.IntersectClasses(nil, first, nil, second, nil)
+	require.Equal(t, []uint32{0, 1, 0, 3, 1}, got)
+	require.Empty(t, classify.IntersectClasses(nil, nil))
+}
+
 // Test_ColumnRepresentatives_Splits verifies that columns which first
 // differed in an earlier row stay distinct when both change to the same
 // value in a later row.

@@ -417,20 +417,21 @@ type net6Sweep struct {
 	// Moved counts the low intervals under the levels from the vector
 	// one.
 	Moved       uint32
-	Classes     []net6Class
+	Classes     classList[net6Class]
 	RegionCount uint32
 }
 
 func newNet6Sweep(nets []network6, hiSpans, loSpans []intervalSpan, lo *intervals[uint64]) *net6Sweep {
 	m := &net6Sweep{
+		Nets:        make([]treeNet, 0, len(nets)),
 		LoClasses:   lo.Classes,
 		LoCount:     uint32(len(lo.Starts)),
 		Columns:     lo.ClassCount,
 		VectorLevel: none,
 		Vector:      make([]uint32, lo.ClassCount),
-		Classes:     []net6Class{{Parent: none, Net: none}},
 		RegionCount: 1,
 	}
+	m.Classes.Add(net6Class{Parent: none, Net: none})
 	for idx, net := range nets {
 		if !net.IsAny() {
 			m.Nets = append(m.Nets, treeNet{Hi: hiSpans[idx], Lo: loSpans[idx], Net: uint32(idx)})
@@ -469,11 +470,10 @@ func (m *net6Sweep) partial(net *treeNet) bool {
 // newClass adds the class of a parent class plus a network; the classes
 // stay below the row mark.
 func (m *net6Sweep) newClass(parent, net uint32) (uint32, error) {
-	if len(m.Classes) == Net6RowMark {
+	if m.Classes.Count == Net6RowMark {
 		return none, errNet6Classes
 	}
-	m.Classes = append(m.Classes, net6Class{Parent: parent, Net: net, Region: none})
-	return uint32(len(m.Classes) - 1), nil
+	return m.Classes.Add(net6Class{Parent: parent, Net: net, Region: none}), nil
 }
 
 // move moves the low classes of the low intervals from up to to into
@@ -487,16 +487,15 @@ func (m *net6Sweep) move(net, from, to, firstClass uint32) error {
 		if *class >= firstClass {
 			continue
 		}
-		child := m.Classes[*class].Child
-		if m.Classes[child].Net != net {
+		parent := m.Classes.Get(*class)
+		if m.Classes.Get(parent.Child).Net != net {
 			created, err := m.newClass(*class, net)
 			if err != nil {
 				return err
 			}
-			m.Classes[*class].Child = created
-			child = created
+			parent.Child = created
 		}
-		*class = child
+		*class = parent.Child
 	}
 	return nil
 }
@@ -507,7 +506,7 @@ func (m *net6Sweep) move(net, from, to, firstClass uint32) error {
 // follow it, so a network moves the gaps between the networks directly
 // nested in it.
 func (m *net6Sweep) Push(first uint32) error {
-	level := sweepLevel{First: first, End: first, FirstClass: uint32(len(m.Classes))}
+	level := sweepLevel{First: first, End: first, FirstClass: m.Classes.Count}
 	partial := false
 	for level.End < uint32(len(m.Nets)) && m.Nets[level.End].Hi == m.Nets[first].Hi {
 		if m.partial(&m.Nets[level.End]) {
@@ -562,7 +561,7 @@ func (m *net6Sweep) Pop() {
 	level := m.Levels[depth]
 	m.Levels = m.Levels[:depth]
 	if m.VectorLevel == none {
-		m.Uniform = m.Classes[m.Uniform].Parent
+		m.Uniform = m.Classes.Get(m.Uniform).Parent
 		return
 	}
 	if m.VectorLevel == depth {
@@ -579,7 +578,7 @@ func (m *net6Sweep) Pop() {
 		for idx := span.First; idx < span.End; idx++ {
 			class := &m.Vector[m.LoClasses[idx]]
 			if *class >= level.FirstClass {
-				*class = m.Classes[*class].Parent
+				*class = m.Classes.Get(*class).Parent
 			}
 		}
 	}
@@ -587,7 +586,7 @@ func (m *net6Sweep) Pop() {
 
 // region numbers a class the first time the sweep writes it.
 func (m *net6Sweep) region(class uint32) uint32 {
-	region := &m.Classes[class].Region
+	region := &m.Classes.Get(class).Region
 	if *region == none {
 		*region = m.RegionCount
 		m.RegionCount++
@@ -683,13 +682,13 @@ func (m *net6Sweep) SweepRows(rows, hiClasses []uint32, table [][]uint32) error 
 // none.
 func (m *net6Sweep) NetRegions(count int) lists {
 	visit := func(each func(net, region uint32)) {
-		for first := 1; first < len(m.Classes); first++ {
-			region := m.Classes[first].Region
+		for first := uint32(1); first < m.Classes.Count; first++ {
+			region := m.Classes.Get(first).Region
 			if region == none {
 				continue
 			}
-			for class := uint32(first); class != 0; class = m.Classes[class].Parent {
-				for net := m.Classes[class].Net; net != none; net = m.Nets[net].LoParent {
+			for class := first; class != 0; class = m.Classes.Get(class).Parent {
+				for net := m.Classes.Get(class).Net; net != none; net = m.Nets[net].LoParent {
 					each(m.Nets[net].Net, region)
 				}
 			}

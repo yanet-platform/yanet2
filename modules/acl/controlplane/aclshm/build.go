@@ -365,20 +365,17 @@ func newRuleset(rules []ACLRule, devices [][]uint32) *ruleset {
 	} {
 		item.Members = make([]bool, len(rules))
 	}
-	var prefixes, networks, ports, transports int
+	var prefixes, networks, ports int
 	for idx := range rules {
 		source := &rules[idx]
 		prefixes += len(source.Src4s) + len(source.Dst4s)
 		networks += len(source.Src6s) + len(source.Dst6s)
 		ports += len(source.SrcPortRanges) + len(source.DstPortRanges)
-		transports += len(source.Transports)
 	}
 	ip4 := make([]netip.Prefix, prefixes)
 	ip6 := make([]classify.Net6Network, networks)
 	ranges := make([]classify.PortRange, ports)
-	// Most alternatives contribute a protocol and one range of flags
-	// or types. More fragmented alternatives grow the buffer as needed.
-	lines := make([]classify.LineRange, 0, 2*transports)
+	var lines []classify.LineRange
 	for idx := range rules {
 		source := &rules[idx]
 		converted := &set.Rules[idx]
@@ -430,6 +427,14 @@ func (m *rule) SetTransport(source *ACLRule, lines *[]classify.LineRange) pathFl
 		m.PlainIPProto = wholeByteSpans(m.IPProto)
 		return pathFlags{Plain: len(m.IPProto) != 0}
 	case RuleKindL4:
+		// Four protocols and three byte sets with alternating bits are
+		// the most ranges one rule can produce. Keep earlier rules in
+		// their blocks instead of copying them on each growth.
+		const maxRanges = 4 + 3*len(byteSet{})/2
+		const rangesPerBlock = 1024
+		if cap(*lines)-len(*lines) < maxRanges {
+			*lines = make([]classify.LineRange, 0, rangesPerBlock)
+		}
 		set := collectTransports(source.Transports)
 		m.IPProto = set.Protocols(lines)
 		m.TCPFlags = set.TCPFlags.Ranges(lines)
@@ -709,30 +714,14 @@ func buildFamily(
 func coreRepresentatives(tables coreTables, paths pathTables) []uint32 {
 	fragments := classify.RowRepresentatives(tables.Root, nil)
 	plain := classify.RowRepresentatives(tables.PlainMid, fragments)
-	tcp, udp := classify.RuleClasses(paths.TCPRoot), classify.RuleClasses(paths.UDPRoot)
-	icmp := classify.RuleClasses(paths.ICMPRoot)
-	tcpVac := classify.RuleClasses(paths.TCPVac)
-	udpVac := unsafe.Slice(paths.UDPVacMap.Values.Get(), paths.UDPVacMap.Size)
-	type results struct {
-		Plain, TCP, UDP, ICMP, TCPVacuous, UDPVacuous uint32
-	}
-	first := map[results]uint32{}
-	for idx, value := range plain {
-		key := results{Plain: value, TCP: tcp[idx], UDP: udp[idx], ICMP: icmp[idx]}
-		if len(tcpVac) > 0 {
-			key.TCPVacuous = tcpVac[idx]
-		}
-		if len(udpVac) > 0 {
-			key.UDPVacuous = udpVac[idx]
-		}
-		representative, ok := first[key]
-		if !ok {
-			representative = uint32(idx)
-			first[key] = representative
-		}
-		plain[idx] = representative
-	}
-	return plain
+	return classify.IntersectClasses(
+		plain,
+		classify.RuleClasses(paths.TCPRoot),
+		classify.RuleClasses(paths.UDPRoot),
+		classify.RuleClasses(paths.ICMPRoot),
+		classify.RuleClasses(paths.TCPVac),
+		unsafe.Slice(paths.UDPVacMap.Values.Get(), paths.UDPVacMap.Size),
+	)
 }
 
 // buildCore builds a family's core and its plain filter, and returns the

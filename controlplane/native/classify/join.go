@@ -150,6 +150,21 @@ func xorRuns(out, left, right []uint32) []uint32 {
 	return out[:xorInto(out, left, right)]
 }
 
+// joinBuffer hands out disjoint runs for the lifetime of one join.
+type joinBuffer []uint32
+
+// Take keeps each run contiguous. A run larger than a regular block
+// gets a block of its own.
+func (m *joinBuffer) Take(count int) []uint32 {
+	const valuesPerBlock = 4096
+	if count > len(*m) {
+		*m = make(joinBuffer, max(valuesPerBlock, count))
+	}
+	values := (*m)[:count:count]
+	*m = (*m)[count:]
+	return values
+}
+
 // joinSide is a group as one side of its pairs.
 type joinSide struct {
 	Ready bool
@@ -166,7 +181,7 @@ type joinSide struct {
 
 // Init fills the side of a group on its first use, a column side with
 // its edges; marks must come clear and are left clear.
-func (m *joinSide) Init(values []uint32, dim uint32, marks []bool, column bool) {
+func (m *joinSide) Init(values []uint32, dim uint32, marks []bool, column bool, buffer *joinBuffer) {
 	if m.Ready {
 		return
 	}
@@ -180,7 +195,7 @@ func (m *joinSide) Init(values []uint32, dim uint32, marks []bool, column bool) 
 		marks[value] = true
 	}
 	if m.Flipped {
-		m.Small = make([]uint32, 0, int(dim)-len(values))
+		m.Small = buffer.Take(int(dim) - len(values))[:0]
 		for value := range dim {
 			if !marks[value] {
 				m.Small = append(m.Small, value)
@@ -190,7 +205,7 @@ func (m *joinSide) Init(values []uint32, dim uint32, marks []bool, column bool) 
 	if column {
 		// An edge lies between a member and a non-member, so a side and
 		// its complement share them.
-		m.Edges = make([]uint32, 0, 2*len(m.Small))
+		m.Edges = buffer.Take(2 * len(m.Small))[:0]
 		for _, value := range m.Small {
 			if value > 0 && marks[value-1] != marks[value] {
 				m.Edges = append(m.Edges, value)
@@ -294,10 +309,11 @@ type joiner struct {
 	// cells with those terms take in the row it is stamped with.
 	ColumnTermIDs []uint32
 	RowClasses    []rowClass
-	// Classes numbers the classes by the hashes of their keys; Keys
-	// holds the key of every class.
+	// Classes numbers the classes by the hashes of their keys.
+	// Keys borrows contiguous runs from blocks of pair numbers.
 	Classes hashIndex
-	Keys    lists
+	Keys    classList[[]uint32]
+	Buffer  joinBuffer
 
 	// The prepared row: the counts of the pairs telling each cell from
 	// its left and upper neighbours, the paint lists of its columns, and
@@ -329,7 +345,6 @@ func (m *Stage) newJoiner(right *Stage, pairs []groupPair) *joiner {
 		LeftBase:     make([]uint32, hDim),
 		ColumnHashes: make([]uint32, hDim),
 		Classes:      newHashIndex(),
-		Keys:         lists{Offsets: []int{0}},
 		Left:         make([]uint32, hDim),
 		Up:           make([]uint32, hDim),
 		Heads:        make([]uint32, hDim),
@@ -354,8 +369,8 @@ func (m *Stage) newJoiner(right *Stage, pairs []groupPair) *joiner {
 		groups := pairs[listed]
 		rows := &leftSides[groups.Left]
 		columns := &rightSides[groups.Right]
-		rows.Init(m.group(groups.Left), vDim, marks, false)
-		columns.Init(right.group(groups.Right), hDim, marks, true)
+		rows.Init(m.group(groups.Left), vDim, marks, false, &joined.Buffer)
+		columns.Init(right.group(groups.Right), hDim, marks, true, &joined.Buffer)
 		joined.Rows[pair], joined.Columns[pair] = rows, columns
 		if !rows.Flipped {
 			continue
@@ -488,15 +503,16 @@ func (m *joiner) CellClass(row, column uint32) (uint32, error) {
 	terms := xorRuns(m.Terms, m.RowTerms, m.ColumnTerms.Get(column))
 	key := xorRuns(m.Key, terms, m.CellPaint[start:])
 	class := m.Classes.Find(hash, func(class uint32) bool {
-		return slices.Equal(m.Keys.Get(class), key)
+		return slices.Equal(*m.Keys.Get(class), key)
 	})
 	if class == none {
 		if len(m.Classes.Hashes) == joinClassLimit {
 			return none, errJoinClasses
 		}
 		class = m.Classes.Add(hash)
-		m.Keys.Items = append(m.Keys.Items, key...)
-		m.Keys.Offsets = append(m.Keys.Offsets, len(m.Keys.Items))
+		stored := m.Buffer.Take(len(key))
+		copy(stored, key)
+		m.Keys.Add(stored)
 	}
 	if unpainted {
 		*cached = rowClass{Row: row + 1, Class: class}
@@ -535,7 +551,7 @@ func (m *joiner) Paint(rows [][]uint32) error {
 // numbering, in out: those either of its key or of the K terms, but not
 // both.
 func (m *joiner) pairsOf(out []uint32, class uint32) []uint32 {
-	return out[:xorInto(out, m.Keys.Get(class), m.Common)]
+	return out[:xorInto(out, *m.Keys.Get(class), m.Common)]
 }
 
 // Stage returns the joint stage: the pair of every rule and the classes
@@ -543,7 +559,7 @@ func (m *joiner) pairsOf(out []uint32, class uint32) []uint32 {
 func (m *joiner) Stage(ruleGroups []uint32) *Stage {
 	pairCount := uint32(len(m.Rows))
 	starts := make([]uint32, pairCount+1)
-	pairs := make([]uint32, pairCount)
+	pairs := m.Key
 	for class := range uint32(len(m.Classes.Hashes)) {
 		for _, pair := range m.pairsOf(pairs, class) {
 			starts[m.LeftPairs.Items[pair]+1]++

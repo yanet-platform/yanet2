@@ -83,22 +83,31 @@ func groupRows(table *layout.ValueTable, outputs []uint32, ipv6 bool) (partition
 	return result, rows
 }
 
-// groupColumns refines column classes one row at a time.
+// IntersectClasses returns the first input equivalent on every path.
 //
-// Each column names the first column with the same values so far.
+// Each non-empty row must cover the same inputs in the same order.
 // A difference in the current row splits off a new class, identified
 // by the old representative and the new value.
-func groupColumns(rows [][]uint32) []uint32 {
-	representatives := make([]uint32, len(rows[0]))
-	splits := map[groupPair]uint32{}
+func IntersectClasses(rows ...[]uint32) []uint32 {
+	type split struct {
+		First, Value uint32
+	}
+	var representatives []uint32
+	splits := map[split]uint32{}
 	for _, row := range rows {
+		if len(row) == 0 {
+			continue
+		}
+		if representatives == nil {
+			representatives = make([]uint32, len(row))
+		}
 		clear(splits)
 		for column, value := range row {
 			previous := representatives[column]
 			if row[previous] == value {
 				continue
 			}
-			key := groupPair{Left: previous, Right: value}
+			key := split{First: previous, Value: value}
 			representative, ok := splits[key]
 			if !ok {
 				representative = uint32(column)
@@ -150,7 +159,7 @@ func ColumnRepresentatives(table *layout.ValueTable, outputs []uint32) []uint32 
 	for idx := range rows {
 		rows[idx] = cursor.Read(int(table.HDim))
 	}
-	return groupColumns(rows)
+	return IntersectClasses(rows...)
 }
 
 // MergeJoint merges interchangeable inputs of a network joint before
@@ -166,7 +175,7 @@ func compactJoint(table *layout.ValueTable, outputs []uint32, ipv6 bool) ([]uint
 		FreeJoin(table)
 		return vertical.Classes, nil
 	}
-	horizontal := numberColumns(groupColumns(rows))
+	horizontal := numberColumns(IntersectClasses(rows...))
 	// Both sets of representatives are ascending, so the write cursor
 	// can never overtake a cell that still needs to be read.
 	cells := cellSlice(&table.Values)

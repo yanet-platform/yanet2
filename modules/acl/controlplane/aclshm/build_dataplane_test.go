@@ -530,6 +530,38 @@ func Benchmark_UpdateModules(b *testing.B) {
 	require.NoError(b, aclshm.FreeConfig(replaced))
 }
 
+// Test_NewConfig_FlagRanges verifies that alternating TCP flag ranges
+// retain their rule and port when the compiler starts another block.
+func Test_NewConfig_FlagRanges(t *testing.T) {
+	dataplane := newACLDataplane(t)
+	rules := make([]aclshm.ACLRule, 20)
+	for idx := range rules {
+		port := uint16(1000 + idx)
+		tcp := &aclpb.Tcp{Syn: new(idx%2 == 0)}
+		rules[idx] = aclshm.ACLRule{
+			Kind: aclshm.RuleKindL4, Actions: counted(aclshm.ActionAllow),
+			Counter: fmt.Sprintf("port%d", port), Src4s: any4, Dst4s: any4,
+			SrcPortRanges: anyPorts, DstPortRanges: filter.PortRanges{{From: port, To: port}},
+			Transports: []*aclpb.Transport{{Protocol: &aclpb.Transport_Tcp{Tcp: tcp}}},
+		}
+	}
+	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "")
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
+	dataplane.publishTopology(t)
+
+	for idx, rule := range rules {
+		syn := idx%2 == 0
+		for hits, flag := range []bool{!syn, syn} {
+			ip := ipv4("10.1.1.1", "192.0.2.1", layers.IPProtocolTCP)
+			frame := tcpFrame(t, ip, 80, uint16(1000+idx), flag)
+			_, err := dataplane.Round(0, 0, frame)
+			require.NoError(t, err)
+			require.Equal(t, uint64(hits), dataplane.ruleCount(t, rule.Counter), rule.Counter)
+		}
+	}
+}
+
 // Test_NewConfig_ExplicitLayers verifies that empty sets cannot win a
 // first match across L2, L3 and L4 rules.
 func Test_NewConfig_ExplicitLayers(t *testing.T) {

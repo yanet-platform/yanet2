@@ -329,6 +329,22 @@ func Test_CompileNet6_MaskSplit(t *testing.T) {
 	require.Equal(t, classify.InvalidRule, classifyDestination(outsideLo), "an address outside the low interval")
 }
 
+// Test_CompileNet6_ManyClasses verifies that a broad prefix still covers
+// the gaps between more specific networks across class blocks.
+func Test_CompileNet6_ManyClasses(t *testing.T) {
+	const count = 2048
+	rules := make([]classify.Net6Rule, count+1)
+	for idx := range count {
+		rules[idx].Networks = []classify.Net6Network{net6Network(uint64(2*idx), 64, 0, 0)}
+	}
+	rules[count].Networks = []classify.Net6Network{net6Network(0, 48, 0, 0)}
+	lookup := commitNet6Filter(t, rules)
+	for idx := range count {
+		require.Equal(t, uint32(idx), lookup(net6Network(uint64(2*idx), 64, 0, 0).Addr))
+		require.Equal(t, uint32(count), lookup(net6Network(uint64(2*idx+1), 64, 0, 0).Addr))
+	}
+}
+
 // Test_CompileNet6_SharedNetworks verifies that a network several rules
 // share is grouped once and every address resolves to the first rule
 // covering it.
