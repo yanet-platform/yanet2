@@ -233,6 +233,147 @@ func Test_NewConfig_DataplaneMatchesRules(t *testing.T) {
 	}
 }
 
+// Test_NewConfig_MergesShadowedAddresses verifies that redundant host
+// rules shrink both address axes without losing first-rule counters or misses.
+func Test_NewConfig_MergesShadowedAddresses(t *testing.T) {
+	dataplane := newACLDataplane(t)
+	first := aclshm.ACLRule{
+		Kind: aclshm.RuleKindL4, Actions: counted(aclshm.ActionAllow), Counter: "clients",
+		Src4s: clients4, Dst4s: servers4, Src6s: clients6, Dst6s: servers6,
+		Transports: []*aclpb.Transport{udpHeader}, SrcPortRanges: anyPorts, DstPortRanges: anyPorts,
+	}
+	shadow := first
+	shadow.Counter = "shadow"
+	shadow.Src4s = []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.9/32")}
+	shadow.Dst4s = resolver4
+	shadow.Src6s = []xnetip.BiContiguous{xnetip.MustParseBiContiguous("2001:db8:1::9/128")}
+	shadow.Dst6s = []xnetip.BiContiguous{xnetip.MustParseBiContiguous("2001:db8:2::9/128")}
+
+	// Two high halves have identical rows. Two low halves are equivalent
+	// even though a later rule distinguishes one of the four hosts.
+	hosts := first
+	hosts.Counter = "hosts"
+	hosts.Devices = filter.Devices{{Name: "port1"}}
+	hosts.Src4s, hosts.Dst4s = nil, nil
+	hosts.Src6s = []xnetip.BiContiguous{
+		xnetip.MustParseBiContiguous("2001:db8:3::1/128"),
+		xnetip.MustParseBiContiguous("2001:db8:3::2/128"),
+		xnetip.MustParseBiContiguous("2001:db8:4::1/128"),
+		xnetip.MustParseBiContiguous("2001:db8:4::2/128"),
+	}
+	later := hosts
+	later.Counter = "later"
+	later.Src6s = hosts.Src6s[:1]
+	// These hosts share the action and all non-address conditions of
+	// the preceding hosts. Only their winning rule and counter differ.
+	pairs := hosts
+	pairs.Counter = "pairs"
+	pairs.Src6s = []xnetip.BiContiguous{
+		xnetip.MustParseBiContiguous("2001:db8:5::3/128"),
+		xnetip.MustParseBiContiguous("2001:db8:6::4/128"),
+	}
+	rules := []aclshm.ACLRule{first, shadow, hosts, later, pairs}
+	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "")
+	require.NoError(t, err)
+	config := configOf(module)
+	core4, core6 := &config.ClassifierCore4, &config.ClassifierCore6
+	require.EqualValues(t, 2, core4.NetsJoint.VDim)
+	require.EqualValues(t, 2, core4.NetsJoint.HDim)
+	require.EqualValues(t, 4, core6.NetsJoint.VDim)
+	require.EqualValues(t, 2, core6.NetsJoint.HDim)
+	require.EqualValues(t, 3, core6.Net6SrcAttr.Comb.VDim)
+	require.EqualValues(t, 4, core6.Net6SrcAttr.Comb.HDim)
+	require.Zero(t, core6.Net6DstAttr.Comb.Values.ElemLen)
+	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
+	dataplane.publishTopology(t)
+
+	const server = "2001:db8:2::9"
+	cases := []struct {
+		name    string
+		device  uint16
+		packet  network
+		counter string
+	}{
+		{"shadowed IPv4 pair", 0, ipv4("10.0.0.9", "192.0.2.53", layers.IPProtocolUDP), "clients"},
+		{"IPv4 destination miss", 0, ipv4("10.0.0.9", "192.0.3.53", layers.IPProtocolUDP), "acl_no_match"},
+		{"direct IPv6 answer", 0, ipv6("2001:db8:1::9", server, layers.IPProtocolUDP), "clients"},
+		{"first of overlapping hosts", 1, ipv6("2001:db8:3::1", server, layers.IPProtocolUDP), "hosts"},
+		{"merged row and column", 1, ipv6("2001:db8:4::2", server, layers.IPProtocolUDP), "hosts"},
+		{"different low half", 1, ipv6("2001:db8:4::9", server, layers.IPProtocolUDP), "acl_no_match"},
+		{"different device", 0, ipv6("2001:db8:4::2", server, layers.IPProtocolUDP), "acl_no_match"},
+		{"same action different counter", 1, ipv6("2001:db8:5::3", server, layers.IPProtocolUDP), "pairs"},
+		{"other matching pair", 1, ipv6("2001:db8:6::4", server, layers.IPProtocolUDP), "pairs"},
+		{"crossed halves", 1, ipv6("2001:db8:5::4", server, layers.IPProtocolUDP), "acl_no_match"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			before := dataplane.ruleCount(t, tc.counter)
+			_, err := dataplane.Round(0, tc.device, udpFrame(t, tc.packet, 1234, 53))
+			require.NoError(t, err)
+			require.Equal(t, before+1, dataplane.ruleCount(t, tc.counter))
+		})
+	}
+}
+
+// Test_NewConfig_MergesAcrossPaths verifies that only transport rules
+// beaten by an earlier matching plain rule lose their address distinctions.
+func Test_NewConfig_MergesAcrossPaths(t *testing.T) {
+	dataplane := newACLDataplane(t)
+	earlier := aclshm.ACLRule{
+		Kind: aclshm.RuleKindL4, Actions: counted(aclshm.ActionAllow), Counter: "dns",
+		Src4s: any4, Dst4s: any4, Transports: []*aclpb.Transport{udpHeader},
+		SrcPortRanges: anyPorts, DstPortRanges: filter.PortRanges{{From: 53, To: 53}},
+	}
+	plain := aclshm.ACLRule{
+		Kind: aclshm.RuleKindL3, Actions: counted(aclshm.ActionDeny), Counter: "udp",
+		Src4s: any4, Dst4s: any4, ProtoRanges: filter.ProtoRanges{{From: 17, To: 17}},
+		Fragment: filter.FragmentNone,
+	}
+	fragments := plain
+	fragments.Counter = "fragments"
+	fragments.ProtoRanges = anyProtos
+	fragments.Fragment = filter.FragmentFrag
+	restricted := earlier
+	restricted.Counter = "restricted"
+	restricted.Src4s, restricted.Dst4s = clients4, resolver4
+	restricted.DstPortRanges = filter.PortRanges{{From: 54, To: 54}}
+	unrestricted := restricted
+	unrestricted.Counter = "unrestricted"
+	unrestricted.DstPortRanges = anyPorts
+	tcp := earlier
+	tcp.Counter = "tcp"
+	tcp.Transports = []*aclpb.Transport{tcpHeader}
+	tcp.DstPortRanges = anyPorts
+
+	rules := []aclshm.ACLRule{earlier, plain, fragments, restricted, unrestricted, tcp}
+	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "")
+	require.NoError(t, err)
+	require.EqualValues(t, 1, configOf(module).ClassifierCore4.NetsJoint.Values.ElemLen)
+	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
+	dataplane.publishTopology(t)
+
+	const client, server = "10.0.0.1", "192.0.2.53"
+	cases := []struct {
+		name    string
+		frame   []byte
+		counter string
+	}{
+		{"earlier restricted transport wins", udpFrame(t, ipv4(client, server, layers.IPProtocolUDP), 1234, 53), "dns"},
+		{"plain beats restricted transport", udpFrame(t, ipv4(client, server, layers.IPProtocolUDP), 1234, 54), "udp"},
+		{"plain beats unrestricted transport", udpFrame(t, ipv4(client, server, layers.IPProtocolUDP), 1234, 55), "udp"},
+		{"later fragment skips transport", payloadFrame(t, fragment(ipv4(client, server, layers.IPProtocolUDP))), "fragments"},
+		{"other protocol and fragment rules leave TCP visible", tcpFrame(t, ipv4(client, server, layers.IPProtocolTCP), 1234, 53, true), "tcp"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			before := dataplane.ruleCount(t, tc.counter)
+			_, err := dataplane.Round(0, 0, tc.frame)
+			require.NoError(t, err)
+			require.Equal(t, before+1, dataplane.ruleCount(t, tc.counter))
+		})
+	}
+}
+
 // Test_UpdateModules_RefusesMissingFwstateMap verifies that a
 // configuration linking a fwstate map no generation publishes is refused
 // at its publication as missing an object.
@@ -255,7 +396,10 @@ func Test_UpdateModules_RefusesSlicePastItsExtents(t *testing.T) {
 	// Only IPv6 networks longer than 64 bits fill the table that joins the
 	// halves of an address.
 	host6 := []xnetip.BiContiguous{xnetip.MustParseBiContiguous("2001:db8:1::1/128")}
-	rules := append(mixedRules(), aclshm.ACLRule{Kind: aclshm.RuleKindL3, ProtoRanges: anyProtos, Actions: counted(aclshm.ActionAllow), Src6s: host6, Dst6s: host6})
+	// The host must precede the catch-all so both split tables survive.
+	rules := append([]aclshm.ACLRule{{
+		Kind: aclshm.RuleKindL3, ProtoRanges: anyProtos, Actions: counted(aclshm.ActionAllow), Src6s: host6, Dst6s: host6,
+	}}, mixedRules()...)
 	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "")
 	require.NoError(t, err)
 
@@ -384,6 +528,38 @@ func Benchmark_UpdateModules(b *testing.B) {
 	}
 	require.NoError(b, cpconfig.DeleteModule(instance, "acl", "acl0", dataplane.deliver()))
 	require.NoError(b, aclshm.FreeConfig(replaced))
+}
+
+// Test_NewConfig_FlagRanges verifies that alternating TCP flag ranges
+// retain their rule and port when the compiler starts another block.
+func Test_NewConfig_FlagRanges(t *testing.T) {
+	dataplane := newACLDataplane(t)
+	rules := make([]aclshm.ACLRule, 20)
+	for idx := range rules {
+		port := uint16(1000 + idx)
+		tcp := &aclpb.Tcp{Syn: new(idx%2 == 0)}
+		rules[idx] = aclshm.ACLRule{
+			Kind: aclshm.RuleKindL4, Actions: counted(aclshm.ActionAllow),
+			Counter: fmt.Sprintf("port%d", port), Src4s: any4, Dst4s: any4,
+			SrcPortRanges: anyPorts, DstPortRanges: filter.PortRanges{{From: port, To: port}},
+			Transports: []*aclpb.Transport{{Protocol: &aclpb.Transport_Tcp{Tcp: tcp}}},
+		}
+	}
+	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "")
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
+	dataplane.publishTopology(t)
+
+	for idx, rule := range rules {
+		syn := idx%2 == 0
+		for hits, flag := range []bool{!syn, syn} {
+			ip := ipv4("10.1.1.1", "192.0.2.1", layers.IPProtocolTCP)
+			frame := tcpFrame(t, ip, 80, uint16(1000+idx), flag)
+			_, err := dataplane.Round(0, 0, frame)
+			require.NoError(t, err)
+			require.Equal(t, uint64(hits), dataplane.ruleCount(t, rule.Counter), rule.Counter)
+		}
+	}
 }
 
 // Test_NewConfig_ExplicitLayers verifies that empty sets cannot win a

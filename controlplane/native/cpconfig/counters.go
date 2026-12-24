@@ -124,7 +124,7 @@ func reserveCounterRange(counters *layout.CounterRegistry, count uint64) error {
 			return fmt.Errorf("allocate counter name directory: %w", shmalloc.ErrNoMemory)
 		}
 	}
-	if !registry.StrReserve(&counters.StrIndex, count, counterNameSize, counterName(counters)) {
+	if !registry.StrReserve(&counters.StrIndex, count, counterName(counters)) {
 		shmalloc.FreeArray(context, grown)
 		release()
 		return fmt.Errorf("allocate counter index: %w", shmalloc.ErrNoMemory)
@@ -153,7 +153,7 @@ func counterInsert(counters *layout.CounterRegistry, name string, size uint64, a
 			return counterUnplaced, err
 		}
 	}
-	if !registry.StrReserve(&counters.StrIndex, counters.Count+1, counterNameSize, counterName(counters)) {
+	if !registry.StrReserve(&counters.StrIndex, counters.Count+1, counterName(counters)) {
 		return counterUnplaced, fmt.Errorf("index counter %q: %w", name, shmalloc.ErrNoMemory)
 	}
 	return placeCounter(counters, name, size, age), nil

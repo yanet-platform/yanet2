@@ -22,6 +22,9 @@ type Stage struct {
 	starts []uint32
 	// maxValue is the largest region value of any group.
 	maxValue uint32
+	// cutoff bounds the first rule a terminal lookup can return for
+	// each value when another path already has a candidate.
+	cutoff []uint32
 }
 
 // RuleGroups returns the group of every rule, or InvalidGroup for an

@@ -282,6 +282,17 @@ func (m *Net4) Commit(attr *layout.ClassifyAttrNet4, entity *layout.CpEntity, na
 	return nil
 }
 
+// CommitMerged commits the IPv4 lookup with a new class for each
+// original output, leaving the stage and its rule membership intact.
+func (m *Net4) CommitMerged(attr *layout.ClassifyAttrNet4, entity *layout.CpEntity, name string, classes []uint32) error {
+	values := make([]uint32, len(m.values))
+	for idx, value := range m.values {
+		values[idx] = classes[value]
+	}
+	merged := Net4{starts: m.starts, values: values}
+	return merged.Commit(attr, entity, name)
+}
+
 // buildStretches builds a prefix tree in a child memory context of the
 // entity's named name, its pages a virtual slice of the entity, mapping
 // the keys from every start up to the next to that start's value. A key is
@@ -290,7 +301,11 @@ func buildStretches[K uint32 | uint64](tree *layout.Lpm, entity *layout.CpEntity
 	builder := lpm.NewBuilder()
 	size := int(unsafe.Sizeof(K(0)))
 	var from, to [8]byte
-	for idx, start := range starts {
+	for idx := 0; idx < len(starts); idx++ {
+		start := starts[idx]
+		for idx+1 < len(starts) && values[idx+1] == values[idx] {
+			idx++
+		}
 		end := ^K(0)
 		if idx+1 < len(starts) {
 			end = starts[idx+1] - 1

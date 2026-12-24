@@ -2,6 +2,31 @@
 
 package classify
 
+// classList stores classes in number order without copying earlier
+// entries when a large compile grows the list.
+type classList[T any] struct {
+	Blocks []*[classesPerBlock]T
+	Count  uint32
+}
+
+const classesPerBlock = 1024
+
+// Add appends a class and returns its number.
+func (m *classList[T]) Add(value T) uint32 {
+	number := m.Count
+	if number%classesPerBlock == 0 {
+		m.Blocks = append(m.Blocks, new([classesPerBlock]T))
+	}
+	*m.Get(number) = value
+	m.Count++
+	return number
+}
+
+// Get returns a class at its stable address.
+func (m *classList[T]) Get(number uint32) *T {
+	return &m.Blocks[number/classesPerBlock][number%classesPerBlock]
+}
+
 // hashIndex finds numbered items by their hashes: an open addressing
 // table of item numbers plus one, zero marking a free slot, probed
 // linearly from the hash and kept at most half full.

@@ -363,6 +363,56 @@ func FreeVSlice[T any](ctx *layout.MemoryContext, field *shm.VSlice[T]) {
 	*field = shm.VSlice[T]{}
 }
 
+// TruncateVSlice keeps the compact prefix at its final descriptor address.
+// The slice must be unpublished, with no mapped views or borrowed cells.
+//
+// Truncation releases trailing blocks where possible. If a smaller
+// allocation fails, the original storage still fits the shorter slice.
+// A length at least as large as the current length leaves it unchanged.
+func TruncateVSlice[T any](context *layout.MemoryContext, cells *shm.VSlice[T], count uint64) {
+	if count >= cells.ElemLen {
+		return
+	}
+	if count == 0 {
+		FreeVSlice(context, cells)
+		return
+	}
+	cells.ElemLen = count
+	extents := cells.ExtentTable()
+	remaining := uintptr(count) * unsafe.Sizeof(*new(T))
+	keep := 1
+	for remaining > uintptr(extents[keep-1].Bytes) {
+		remaining -= uintptr(extents[keep-1].Bytes)
+		keep++
+	}
+	if keep < len(extents) {
+		prefix, ok := shmalloc.AllocArray[shm.VMapExtent](context, uint64(keep))
+		if !ok {
+			return
+		}
+		for idx := range prefix {
+			prefix[idx].Block.Set(extents[idx].Block.Get())
+			prefix[idx].Bytes = extents[idx].Bytes
+			prefix[idx].ExtentCount = 0
+		}
+		prefix[0].ExtentCount = uint32(keep)
+		cells.Extents.Set(&prefix[0])
+		for idx := keep; idx < len(extents); idx++ {
+			shmalloc.ContextFree(context, unsafe.Pointer(extents[idx].Block.Get()), uintptr(extents[idx].Bytes))
+		}
+		shmalloc.FreeArray(context, extents)
+		extents = prefix
+	}
+	// A multi-extent mapping requires whole aligned pages.
+	if keep == 1 && shmalloc.Charge(remaining) < shmalloc.Charge(uintptr(extents[0].Bytes)) {
+		block := shmalloc.ContextRealloc(context, unsafe.Pointer(extents[0].Block.Get()), uintptr(extents[0].Bytes), remaining)
+		if block != nil {
+			extents[0].Block.Set((*byte)(block))
+			extents[0].Bytes = uint32(remaining)
+		}
+	}
+}
+
 // VSliceExtents iterates over the elements of each extent of a slice, in
 // order, in linear shared memory, the last extent cut at the slice's length.
 //

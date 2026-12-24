@@ -307,6 +307,33 @@ func sharedLeftLines(t *testing.T, rows uint32, pairs int) (*classify.Line, *cla
 	return left, right
 }
 
+// Test_Join_ManyDistinctKeys verifies that a large key survives the
+// addition of thousands of smaller keys and a later lookup of the first.
+func Test_Join_ManyDistinctKeys(t *testing.T) {
+	const count = 4100
+	left, right := make([]classify.LineRule, count), make([]classify.LineRule, count)
+	for idx := range left {
+		point := uint32(idx + 1)
+		left[idx].Ranges = []classify.LineRange{{From: 0, To: 0}, {From: point, To: point}, {From: count + 1, To: count + 1}}
+		right[idx].Ranges = []classify.LineRange{{From: 0, To: 0}}
+	}
+	rows, err := classify.CompileLine(left, count+2)
+	require.NoError(t, err)
+	column, err := classify.CompileLine(right, 1)
+	require.NoError(t, err)
+	memory := layOut(make([]byte, memorySize))
+	table := alloc[layout.ValueTable](memory)
+	stage, err := rows.PointStage().Join(column.Stage(), table, &memory.Entity, "joint")
+	require.NoError(t, err)
+	defer classify.FreeJoin(table)
+
+	cells := classifytest.Table(table)
+	require.Equal(t, cells[0], cells[count+1])
+	for idx, group := range stage.RuleGroups() {
+		require.Equal(t, []uint32{0, uint32(idx + 1)}, stage.Group(group))
+	}
+}
+
 // Test_Join_ScratchDoesNotGrowWithPairsSharingLeftGroup verifies that a
 // join's heap stays within 4x when its pairs sharing one left group grow.
 func Test_Join_ScratchDoesNotGrowWithPairsSharingLeftGroup(t *testing.T) {
