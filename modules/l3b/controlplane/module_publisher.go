@@ -50,7 +50,6 @@ type ModulePublisher struct {
 	state          *semaphore.Weighted
 	publishingView *virtualView
 	publishingWLC  *adaptiveState
-	admissionWait  time.Duration
 	policy         operationPolicy
 	owner          *agent.Agent
 	options        []cpconfig.UpdateOption
@@ -70,8 +69,6 @@ type ModulePublisher struct {
 	adaptive       map[string]*adaptiveState
 	serial         uint64
 	sampling       bool
-	sessionDefault uint32
-	sessionCeiling uint32
 }
 
 // PublisherExports holds a standalone publisher's immutable snapshots.
@@ -88,13 +85,6 @@ func NewStandalonePublisher(owner *agent.Agent, options ...cpconfig.UpdateOption
 	return m, &m.exports
 }
 
-// NewModulePublisher starts a new permit domain on a matching native layout.
-//
-// A standalone publisher cannot reconstruct a previous writer's local indexes.
-func NewModulePublisher(owner *agent.Agent, options ...cpconfig.UpdateOption) *ModulePublisher {
-	return newPublisher(owner, nil, options)
-}
-
 func hasRetainedL3B(generation *zone.Generation) bool {
 	for _, entry := range generation.Modules() {
 		if entry.Type == "l3b" || entry.Type == "set_mss" && entry.Agent == "l3b" {
@@ -109,18 +99,25 @@ func hasRetainedL3B(generation *zone.Generation) bool {
 	return false
 }
 
-func newPublisher(owner *agent.Agent, health map[string]*healthStream, options []cpconfig.UpdateOption) *ModulePublisher {
-	defaults, _ := (PolicyConfig{}).Resolve()
-	m := &ModulePublisher{
+func newPublisher(owner *agent.Agent, policy operationPolicy, options []cpconfig.UpdateOption) *ModulePublisher {
+	return &ModulePublisher{
 		inventories: map[inventoryScope]*nameInventory{}, views: map[string]*virtualView{},
-		owner: owner, health: health, options: options,
+		owner: owner, policy: policy, options: options,
 		permits: map[string]modulePermit{}, permitOrigin: time.Now(),
 		policies:     map[*layout.CpObject]policyRevision{},
 		cleanupPages: map[*layout.CpObject]*pb.VsStatusPage{},
 		selectors:    map[string]*wlc.Selector{}, adaptive: map[string]*adaptiveState{},
-		cursorKey: newIdentity(), sessionDefault: uint32(layout.L3sIndexSize),
-		writer: semaphore.NewWeighted(1), state: semaphore.NewWeighted(1), admissionWait: 100 * time.Millisecond, policy: defaults,
+		cursorKey: newIdentity(),
+		writer:    semaphore.NewWeighted(1), state: semaphore.NewWeighted(1),
 	}
+}
+
+// NewModulePublisher starts a new permit domain on a matching native layout.
+//
+// A standalone publisher cannot reconstruct a previous writer's local indexes.
+func NewModulePublisher(owner *agent.Agent, options ...cpconfig.UpdateOption) *ModulePublisher {
+	defaults, _ := (PolicyConfig{}).Resolve()
+	m := newPublisher(owner, defaults, options)
 	if owner == nil {
 		return m
 	}
@@ -142,11 +139,11 @@ func (m *ModulePublisher) AvailabilityError() error {
 	return nil
 }
 
-func (m *ModulePublisher) validateRequest(ctx context.Context, request interface{ Validate() error }) error {
+func (m *ModulePublisher) validateRequest(request interface{ Validate() error }) error {
 	if err := m.AvailabilityError(); err != nil {
 		return err
 	}
-	return xgrpc.ValidateRequest(ctx, request)
+	return xgrpc.ValidateRequest(request)
 }
 
 // Let an RPC survive a short maintenance pass without waiting indefinitely for a writer.
@@ -182,7 +179,7 @@ func (m *ModulePublisher) release() {
 }
 
 func (m *ModulePublisher) admit(ctx context.Context, lock func(context.Context) error) error {
-	wait, cancel := context.WithTimeout(ctx, m.admissionWait)
+	wait, cancel := context.WithTimeout(ctx, m.policy.AdmissionWait)
 	defer cancel()
 	if err := lock(wait); err != nil {
 		if ctx.Err() != nil {
@@ -194,14 +191,14 @@ func (m *ModulePublisher) admit(ctx context.Context, lock func(context.Context) 
 }
 
 // NewHealthPublisher binds the attachment to its trusted observation sources.
-//
-// A standalone publisher cannot reconstruct a previous writer's local indexes.
 func NewHealthPublisher(owner *agent.Agent, assignments []HealthAssignment, options ...cpconfig.UpdateOption) (*ModulePublisher, error) {
 	health, err := configureHealth(assignments)
 	if err != nil {
 		return nil, err
 	}
-	return newPublisher(owner, health, options), nil
+	m := NewModulePublisher(owner, options...)
+	m.health = health
+	return m, nil
 }
 
 // Bind client tokens to this owner without rewriting the accepted objects.
@@ -411,7 +408,7 @@ func (m *ModulePublisher) resolveCreation(ctx context.Context, kind pb.Kind, nam
 }
 
 func (m *ModulePublisher) PrepareCreate(ctx context.Context, request *pb.PrepareCreateRequest) (*pb.PrepareCreateResponse, error) {
-	if err := m.validateRequest(ctx, request); err != nil {
+	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
 	name := request.GetName()
@@ -450,7 +447,7 @@ func (m *ModulePublisher) PrepareCreate(ctx context.Context, request *pb.Prepare
 func (m *ModulePublisher) CreateModuleConfig(ctx context.Context, request *pb.CreateModuleConfigRequest) (*pb.CreateModuleConfigResponse, error) {
 	config := request.GetConfig()
 	name := config.GetName()
-	if err := m.validateRequest(ctx, request); err != nil {
+	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
 	generation, err := m.beginWrite(ctx)
@@ -640,8 +637,7 @@ func (m *ModulePublisher) moduleSnapshot(ctx context.Context, generation *zone.G
 
 func moduleRecord(generation *zone.Generation, name string) (*layout.ModuleConfig, error) {
 	module := generation.LookupModule("l3b", name)
-	// The native registry truncates lookup keys to the size of the stored field.
-	if module == nil || !shm.Equal(module.Name[:], name) {
+	if module == nil {
 		return nil, status.Error(codes.NotFound, name)
 	}
 	record := (*layout.ModuleConfig)(unsafe.Pointer(module))
@@ -709,7 +705,7 @@ func (m *ModulePublisher) retainedModule(ctx context.Context, generation *zone.G
 
 // GetModuleConfig reads the bindings and the module from a single generation.
 func (m *ModulePublisher) GetModuleConfig(ctx context.Context, request *pb.GetModuleConfigRequest) (*pb.GetModuleConfigResponse, error) {
-	if err := m.validateRequest(ctx, request); err != nil {
+	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
 	generation, err := m.pinPublished(ctx, false)
@@ -741,7 +737,7 @@ func (m *ModulePublisher) GetModuleConfig(ctx context.Context, request *pb.GetMo
 
 func (m *ModulePublisher) UpdateModuleConfig(ctx context.Context, request *pb.UpdateModuleConfigRequest) (*pb.UpdateModuleConfigResponse, error) {
 	config := request.GetConfig()
-	if err := m.validateRequest(ctx, request); err != nil {
+	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
 	generation, err := m.beginWrite(ctx)
@@ -812,7 +808,7 @@ func (m *ModulePublisher) UpdateModuleConfig(ctx context.Context, request *pb.Up
 
 // ListModuleConfigs reports modules in exact public name order.
 func (m *ModulePublisher) ListModuleConfigs(ctx context.Context, request *pb.ListModuleConfigsRequest) (*pb.ListModuleConfigsResponse, error) {
-	if err := m.validateRequest(ctx, request); err != nil {
+	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
 	page, err := m.listAccepted(ctx, pb.Kind_KIND_MODULE_CONFIG, nil, request.GetCursor(), request.GetLimit())

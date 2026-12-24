@@ -3,6 +3,7 @@ package l3b
 import (
 	"errors"
 	"reflect"
+	"time"
 
 	"github.com/c2h5oh/datasize"
 	"google.golang.org/grpc/codes"
@@ -11,6 +12,8 @@ import (
 
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/statemap"
 )
 
 type Config struct {
@@ -66,6 +69,8 @@ func (m PolicyConfig) Validate() error {
 }
 
 type operationPolicy struct {
+	AdmissionWait, WLCInterval              time.Duration
+	SessionDefault, SessionCeiling          uint32
 	DefaultRecords, MaxRecords, ScanSteps   int
 	CounterCells                            int
 	ResponseBytes, ExportBytes, MaxBindings int
@@ -94,6 +99,10 @@ func (m PolicyConfig) Resolve() (operationPolicy, error) {
 		timeouts = &TCPTimeoutConfig{}
 	}
 	policy := operationPolicy{
+		AdmissionWait:  time.Duration(value(m.AdmissionWaitMs, 100)) * time.Millisecond,
+		WLCInterval:    time.Duration(value(m.WLCRecomputeIntervalMs, 20)) * time.Millisecond,
+		SessionDefault: uint32(value(m.SessionDefaultSlots, int(layout.L3sIndexSize))),
+		SessionCeiling: uint32(value(m.MaxSessionSlots, 0)),
 		CounterCells:   value(m.StatusMaxCounterCells, 65536),
 		DefaultRecords: value(m.ListDefaultRecords, 100), MaxRecords: value(m.ListMaxRecords, 1000),
 		ScanSteps: value(m.ListMaxScanSteps, 4096), ResponseBytes: value(m.ReadMaxResponseBytes, 256<<10),
@@ -109,6 +118,21 @@ func (m PolicyConfig) Resolve() (operationPolicy, error) {
 	// Allow for two maximum names, runtime groups, a cursor and a real row.
 	if policy.ResponseBytes < 4096 {
 		return operationPolicy{}, errors.New("read_max_response_bytes must fit a full status record (4096 bytes)")
+	}
+	if policy.WLCInterval < 10*time.Millisecond || policy.WLCInterval > 20*time.Millisecond {
+		return operationPolicy{}, errors.New("wlc_recompute_interval_ms must be 10..20")
+	}
+	if policy.AdmissionWait == 0 {
+		return operationPolicy{}, errors.New("admission_wait_ms must be positive")
+	}
+	if policy.SessionDefault == 0 || policy.SessionDefault > statemap.MaxIndexSize {
+		return operationPolicy{}, errors.New("invalid L3B session_default_slots")
+	}
+	if m.MaxSessionSlots != nil {
+		ceiling := policy.SessionCeiling
+		if ceiling < max(16, policy.SessionDefault) || ceiling > statemap.MaxIndexSize || ceiling&(ceiling-1) != 0 {
+			return operationPolicy{}, errors.New("invalid L3B deployment ceiling")
+		}
 	}
 	return policy, nil
 }

@@ -13,32 +13,28 @@ import (
 // own request-only validation rules.
 type validator interface{ Validate() error }
 
-// validate turns a failing Validate() into InvalidArgument and passes a
-// message without one, such as a raw proxy frame, unchanged.
+// validate passes messages without validation rules, such as raw proxy frames.
 func validate(msg any) error {
-	v, ok := msg.(validator)
-	if !ok {
-		return nil
+	if request, ok := msg.(validator); ok {
+		return ValidateRequest(request)
 	}
-	if err := v.Validate(); err != nil {
+	return nil
+}
+
+// ValidateRequest maps invalid input to InvalidArgument for both direct and RPC calls.
+func ValidateRequest(request validator) error {
+	value := reflect.ValueOf(request)
+	if request == nil || (value.Kind() == reflect.Pointer && value.IsNil()) {
+		return status.Error(codes.InvalidArgument, "missing request")
+	}
+	if err := request.Validate(); err != nil {
 		return status.Error(codes.InvalidArgument, err.Error())
 	}
 	return nil
 }
 
-type validatedRequestKey struct{}
-
-// ValidateRequest checks direct calls to a unary handler. The same request
-// pointer is already checked by the interceptor for recovery-aware services.
-func ValidateRequest(ctx context.Context, request validator) error {
-	if ctx.Value(validatedRequestKey{}) == request {
-		return nil
-	}
-	return validate(request)
-}
-
-// ValidateUnaryInterceptor rejects a request whose Validate() fails with
-// InvalidArgument before the handler runs.
+// ValidateUnaryInterceptor validates requests before dispatch unless the
+// service validates them in its handlers for both direct and gRPC calls.
 func ValidateUnaryInterceptor() grpc.UnaryServerInterceptor {
 	return func(
 		ctx context.Context,
@@ -52,9 +48,9 @@ func ValidateUnaryInterceptor() grpc.UnaryServerInterceptor {
 				if err := service.BeforeRequestValidation(); err != nil {
 					return nil, err
 				}
-				if reflect.ValueOf(req).Kind() == reflect.Pointer {
-					ctx = context.WithValue(ctx, validatedRequestKey{}, req)
-				}
+			}
+			if service, ok := info.Server.(interface{ ValidatesUnaryRequests() bool }); ok && service.ValidatesUnaryRequests() {
+				return handler(ctx, req)
 			}
 		}
 		if err := validate(req); err != nil {

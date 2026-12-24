@@ -134,7 +134,7 @@ func (m *sessionScan) record(ctx context.Context, now uint64) (*pb.SessionRecord
 
 // ListSessions walks physical slots without changing affinity or expiry.
 func (m *ModulePublisher) ListSessions(ctx context.Context, request *pb.ListSessionsRequest) (*pb.ListSessionsResponse, error) {
-	if err := m.validateRequest(ctx, request); err != nil {
+	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
 	limit, err := m.policy.Records(request.GetLimit())

@@ -28,6 +28,12 @@ func NewServiceV2(server l3bpb.L3BServiceServer) *ServiceV2 {
 // create a second module name for the same module.
 func (m *ServiceV2) Name() string { return "l3b" }
 
+// ValidatesUnaryRequests reports whether every handler checks its own input.
+func (m *ServiceV2) ValidatesUnaryRequests() bool {
+	_, ok := m.L3BServiceServer.(*ModulePublisher)
+	return ok
+}
+
 // BeforeRequestValidation preserves availability error precedence at the Gateway.
 func (m *ServiceV2) BeforeRequestValidation() error {
 	if publisher, ok := m.L3BServiceServer.(interface{ AvailabilityError() error }); ok {

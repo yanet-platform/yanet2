@@ -286,7 +286,7 @@ func (m *ModulePublisher) healthSnapshot(generation *zone.Generation, stream *he
 
 // OpenHealthStream fences the old stream with a disabled publication.
 func (m *ModulePublisher) OpenHealthStream(ctx context.Context, request *pb.OpenHealthStreamRequest) (*pb.OpenHealthStreamResponse, error) {
-	if err := m.validateRequest(ctx, request); err != nil {
+	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
 	stream, err := m.admitHealth(ctx, request.GetAssignmentId(), false)
@@ -351,7 +351,7 @@ type healthInput interface {
 }
 
 func (m *ModulePublisher) submitHealth(ctx context.Context, input healthInput) (*pb.HealthOutcome, error) {
-	if err := m.validateRequest(ctx, input); err != nil {
+	if err := m.validateRequest(input); err != nil {
 		return nil, err
 	}
 	header := input.GetContext()

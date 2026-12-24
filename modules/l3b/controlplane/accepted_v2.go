@@ -167,7 +167,7 @@ func (m *ModulePublisher) readAccepted(ctx context.Context, kind pb.Kind, name s
 }
 
 func (m *ModulePublisher) GetService(ctx context.Context, request *pb.GetServiceRequest) (*pb.GetServiceResponse, error) {
-	if err := m.validateRequest(ctx, request); err != nil {
+	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
 	page, err := m.readAccepted(ctx, pb.Kind_KIND_SERVICE, request.GetName(), request.GetCursor())
@@ -178,7 +178,7 @@ func (m *ModulePublisher) GetService(ctx context.Context, request *pb.GetService
 }
 
 func (m *ModulePublisher) GetVirtualService(ctx context.Context, request *pb.GetVirtualServiceRequest) (*pb.GetVirtualServiceResponse, error) {
-	if err := m.validateRequest(ctx, request); err != nil {
+	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
 	page, err := m.readAccepted(ctx, pb.Kind_KIND_VIRTUAL_SERVICE, request.GetName(), request.GetCursor())
@@ -384,7 +384,7 @@ func (m *ModulePublisher) deleteAccepted(ctx context.Context, kind pb.Kind, name
 
 // DeleteService refuses removal while any live child still names this incarnation.
 func (m *ModulePublisher) DeleteService(ctx context.Context, request *pb.DeleteServiceRequest) (*pb.DeleteServiceResponse, error) {
-	if err := m.validateRequest(ctx, request); err != nil {
+	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
 	if err := m.deleteAccepted(ctx, pb.Kind_KIND_SERVICE, request.GetName(), request.GetExpectedToken()); err != nil {
@@ -395,7 +395,7 @@ func (m *ModulePublisher) DeleteService(ctx context.Context, request *pb.DeleteS
 
 // DeleteVirtualService removes the service and its table in one publication.
 func (m *ModulePublisher) DeleteVirtualService(ctx context.Context, request *pb.DeleteVirtualServiceRequest) (*pb.DeleteVirtualServiceResponse, error) {
-	if err := m.validateRequest(ctx, request); err != nil {
+	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
 	if err := m.deleteAccepted(ctx, pb.Kind_KIND_VIRTUAL_SERVICE, request.GetName(), request.GetExpectedToken()); err != nil {
@@ -406,7 +406,7 @@ func (m *ModulePublisher) DeleteVirtualService(ctx context.Context, request *pb.
 
 // DeleteModuleConfig checks detached functions as well as running chains.
 func (m *ModulePublisher) DeleteModuleConfig(ctx context.Context, request *pb.DeleteModuleConfigRequest) (*pb.DeleteModuleConfigResponse, error) {
-	if err := m.validateRequest(ctx, request); err != nil {
+	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
 	if err := m.deleteAccepted(ctx, pb.Kind_KIND_MODULE_CONFIG, request.GetName(), request.GetExpectedToken()); err != nil {
@@ -417,7 +417,7 @@ func (m *ModulePublisher) DeleteModuleConfig(ctx context.Context, request *pb.De
 
 // ListServices returns one page of the service namespace.
 func (m *ModulePublisher) ListServices(ctx context.Context, request *pb.ListServicesRequest) (*pb.ListServicesResponse, error) {
-	if err := m.validateRequest(ctx, request); err != nil {
+	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
 	page, err := m.listAccepted(ctx, pb.Kind_KIND_SERVICE, nil, request.GetCursor(), request.GetLimit())
@@ -429,7 +429,7 @@ func (m *ModulePublisher) ListServices(ctx context.Context, request *pb.ListServ
 
 // ListVirtualServices includes unlinked services and checks the parent incarnation.
 func (m *ModulePublisher) ListVirtualServices(ctx context.Context, request *pb.ListVirtualServicesRequest) (*pb.ListVirtualServicesResponse, error) {
-	if err := m.validateRequest(ctx, request); err != nil {
+	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
 	page, err := m.listAccepted(ctx, pb.Kind_KIND_VIRTUAL_SERVICE, request.GetParent(), request.GetCursor(), request.GetLimit())
@@ -881,7 +881,7 @@ func (m *ModulePublisher) publishRecord(ctx context.Context, generation *zone.Ge
 }
 
 func (m *ModulePublisher) CreateService(ctx context.Context, request *pb.CreateServiceRequest) (*pb.CreateServiceResponse, error) {
-	if err := m.validateRequest(ctx, request); err != nil {
+	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
 	generation, err := m.beginWrite(ctx)
@@ -930,7 +930,7 @@ func (m *ModulePublisher) virtualSelectors(ctx context.Context, generation *zone
 }
 
 func (m *ModulePublisher) CreateVirtualService(ctx context.Context, request *pb.CreateVirtualServiceRequest) (*pb.CreateVirtualServiceResponse, error) {
-	if err := m.validateRequest(ctx, request); err != nil {
+	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
 	generation, err := m.beginWrite(ctx)
@@ -967,13 +967,13 @@ func (m *ModulePublisher) CreateVirtualService(ctx context.Context, request *pb.
 	}
 	slots := request.GetInitialSessionSlots()
 	if slots == 0 {
-		slots = m.sessionDefault
+		slots = m.policy.SessionDefault
 	}
 	if service.MaxSessionSlots == nil {
-		if m.sessionCeiling == 0 {
+		if m.policy.SessionCeiling == 0 {
 			return nil, status.Error(codes.InvalidArgument, "max_session_slots or deployment ceiling required")
 		}
-		service.MaxSessionSlots = new(m.sessionCeiling)
+		service.MaxSessionSlots = new(m.policy.SessionCeiling)
 	}
 	if slots > statemap.MaxIndexSize {
 		return nil, status.Error(codes.InvalidArgument, "session capacity exceeds native limit")
@@ -1005,7 +1005,7 @@ func issueRealIdentity() ([]byte, error) {
 
 // ResizeVirtualServiceSessions orders capacity changes with VS replacement.
 func (m *ModulePublisher) ResizeVirtualServiceSessions(ctx context.Context, request *pb.ResizeVirtualServiceSessionsRequest) (*pb.ResizeVirtualServiceSessionsResponse, error) {
-	if err := m.validateRequest(ctx, request); err != nil {
+	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
 	accepted, err := m.updateVirtual(ctx, request.GetName(), func(base RealUpdateBase) ([]byte, error) {
@@ -1151,7 +1151,7 @@ func (m *ModulePublisher) replaceVirtualService(base RealUpdateBase, request *pb
 
 // UpdateVirtualService keeps the table and the identities of surviving reals.
 func (m *ModulePublisher) UpdateVirtualService(ctx context.Context, request *pb.UpdateVirtualServiceRequest) (*pb.UpdateVirtualServiceResponse, error) {
-	if err := m.validateRequest(ctx, request); err != nil {
+	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
 	accepted, err := m.updateVirtual(ctx, request.GetVs().GetName(), func(base RealUpdateBase) ([]byte, error) { return m.replaceVirtualService(base, request) })
@@ -1183,7 +1183,7 @@ func (m *ModulePublisher) updateVirtual(ctx context.Context, name string, apply 
 }
 
 func (m *ModulePublisher) UpdateRealServerState(ctx context.Context, request *pb.UpdateRealServerStateRequest) (*pb.UpdateRealServerStateResponse, error) {
-	if err := m.validateRequest(ctx, request); err != nil {
+	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
 	accepted, err := m.updateVirtual(ctx, request.GetName(), func(base RealUpdateBase) ([]byte, error) {
@@ -1196,7 +1196,7 @@ func (m *ModulePublisher) UpdateRealServerState(ctx context.Context, request *pb
 }
 
 func (m *ModulePublisher) UpdateRealServerWeight(ctx context.Context, request *pb.UpdateRealServerWeightRequest) (*pb.UpdateRealServerWeightResponse, error) {
-	if err := m.validateRequest(ctx, request); err != nil {
+	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
 	accepted, err := m.updateVirtual(ctx, request.GetName(), func(base RealUpdateBase) ([]byte, error) {
