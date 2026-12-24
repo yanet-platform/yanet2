@@ -9,7 +9,6 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
-	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 )
 
@@ -25,7 +24,7 @@ func TestACLModuleConfig_RepeatedCompileReturnsAgentCapacity(t *testing.T) {
 		Devices:       filter.Devices{{Name: "port0"}},
 		SrcPortRanges: allPorts,
 		DstPortRanges: allPorts,
-		Transports:    []*aclpb.Transport{{Protocol: &aclpb.Transport_Tcp{Tcp: &aclpb.Tcp{}}}},
+		Transports:    []aclshm.Transport{{Protocol: aclshm.TransportTCP}},
 	}
 	rule4, rule6 := baseRule, baseRule
 	rule4.Src4s, rule4.Dst4s, rule4.Fragment = any4, any4, filter.FragmentAny

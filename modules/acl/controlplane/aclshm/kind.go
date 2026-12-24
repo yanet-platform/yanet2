@@ -4,17 +4,17 @@ import (
 	"fmt"
 
 	"github.com/yanet-platform/yanet2/common/go/filter"
-	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
+	"github.com/yanet-platform/yanet2/modules/acl/controlplane/internal/acllayers"
 )
 
 // RuleKind declares which conditions participate in matching.
-type RuleKind = aclpb.RuleKind
+type RuleKind = acllayers.Kind
 
 const (
-	RuleKindUnspecified = aclpb.RuleKind_RULE_KIND_UNSPECIFIED
-	RuleKindL2          = aclpb.RuleKind_RULE_KIND_L2
-	RuleKindL3          = aclpb.RuleKind_RULE_KIND_L3
-	RuleKindL4          = aclpb.RuleKind_RULE_KIND_L4
+	RuleKindUnspecified = acllayers.KindUnspecified
+	RuleKindL2          = acllayers.KindL2
+	RuleKindL3          = acllayers.KindL3
+	RuleKindL4          = acllayers.KindL4
 )
 
 // ValidateKind rejects conditions outside the declared layers.

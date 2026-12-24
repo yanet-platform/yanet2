@@ -44,14 +44,18 @@ const (
 )
 
 var (
-	udpProto   = []*aclpb.Transport{{Protocol: &aclpb.Transport_Udp{Udp: &aclpb.Udp{}}}}
-	tcpProto   = []*aclpb.Transport{{Protocol: &aclpb.Transport_Tcp{Tcp: &aclpb.Tcp{}}}}
-	tcpSYN     = []*aclpb.Transport{{Protocol: &aclpb.Transport_Tcp{Tcp: &aclpb.Tcp{Syn: new(true), Ack: new(false)}}}}
-	icmp4Proto = []*aclpb.Transport{{Protocol: &aclpb.Transport_Icmp{Icmp: &aclpb.Icmp{Types: &aclpb.IcmpTypes{Values: []uint32{layers.ICMPv4TypeEchoRequest}}}}}}
-	icmp6Proto = []*aclpb.Transport{{Protocol: &aclpb.Transport_Icmpv6{Icmpv6: &aclpb.Icmp{Types: &aclpb.IcmpTypes{Values: []uint32{layers.ICMPv6TypeEchoRequest}}}}}}
-	allPorts   = filter.PortRanges{{To: 65535}}
-	allProtos  = filter.ProtoRanges{{To: 255}}
-	greProto   = filter.ProtoRanges{{From: 47, To: 47}}
+	udpProto = []aclshm.Transport{{Protocol: aclshm.TransportUDP}}
+	tcpProto = []aclshm.Transport{{Protocol: aclshm.TransportTCP}}
+	tcpSYN   = []aclshm.Transport{{
+		Protocol: aclshm.TransportTCP,
+		TCPFlags: aclshm.TCPFlags{Value: 1 << 1, Mask: 1<<1 | 1<<4},
+	}}
+	icmp4Proto      = []aclshm.Transport{{Protocol: aclshm.TransportICMPv4, ICMPTypes: []uint32{layers.ICMPv4TypeEchoRequest}}}
+	icmp6Proto      = []aclshm.Transport{{Protocol: aclshm.TransportICMPv6, ICMPTypes: []uint32{layers.ICMPv6TypeEchoRequest}}}
+	udpProtoMessage = []*aclpb.Transport{{Protocol: &aclpb.Transport_Udp{Udp: &aclpb.Udp{}}}}
+	allPorts        = filter.PortRanges{{To: 65535}}
+	allProtos       = filter.ProtoRanges{{To: 255}}
+	greProto        = filter.ProtoRanges{{From: 47, To: 47}}
 )
 
 // ip4Rule selects IP numbers even on packets without a transport header.
@@ -226,7 +230,7 @@ func requireModuleCounterBytes(
 
 // allow4Rule builds an IPv4 ALLOW rule for the given source and destination host
 // addresses and transport alternatives.
-func allow4Rule(src4, dst4 []xnetip.Contiguous[xnetip.Network4], protos []*aclpb.Transport) aclshm.ACLRule {
+func allow4Rule(src4, dst4 []xnetip.Contiguous[xnetip.Network4], protos []aclshm.Transport) aclshm.ACLRule {
 	return aclshm.ACLRule{
 		Kind:          aclshm.RuleKindL4,
 		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
@@ -244,7 +248,7 @@ func allow4Rule(src4, dst4 []xnetip.Contiguous[xnetip.Network4], protos []*aclpb
 
 // deny4Rule builds an IPv4 DENY rule for the given source and destination host
 // addresses and transport alternatives.
-func deny4Rule(src4, dst4 []xnetip.Contiguous[xnetip.Network4], protos []*aclpb.Transport) aclshm.ACLRule {
+func deny4Rule(src4, dst4 []xnetip.Contiguous[xnetip.Network4], protos []aclshm.Transport) aclshm.ACLRule {
 	r := allow4Rule(src4, dst4, protos)
 	r.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionDeny}}
 	return r
@@ -252,7 +256,7 @@ func deny4Rule(src4, dst4 []xnetip.Contiguous[xnetip.Network4], protos []*aclpb.
 
 // allow6Rule builds an IPv6 ALLOW rule for the given source and destination
 // prefixes and transport alternatives.
-func allow6Rule(src6, dst6 []xnetip.BiContiguous, protos []*aclpb.Transport) aclshm.ACLRule {
+func allow6Rule(src6, dst6 []xnetip.BiContiguous, protos []aclshm.Transport) aclshm.ACLRule {
 	return aclshm.ACLRule{
 		Kind:          aclshm.RuleKindL4,
 		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
@@ -318,7 +322,7 @@ func Test_ACLService_UpdateConfig_ConcurrentCompiles(t *testing.T) {
 			// 0.0.0.0/0.0.0.0: the explicit zero address and zero mask match all.
 			Sources4:      []*commonpb.IPv4Network{{Addr: &commonpb.IPv4Address{}, Mask: &commonpb.IPv4Address{}}},
 			Destinations4: []*commonpb.IPv4Network{{Addr: &commonpb.IPv4Address{}, Mask: &commonpb.IPv4Address{}}},
-			Transports:    udpProto,
+			Transports:    udpProtoMessage,
 			SrcPortRanges: []*filterpb.PortRange{{From: 0, To: 65535}},
 			DstPortRanges: []*filterpb.PortRange{{From: 0, To: 65535}},
 		}}
@@ -1072,11 +1076,11 @@ func Test_ACL_ICMPTypesPerProtocol(t *testing.T) {
 	any6 := []xnetip.BiContiguous{filter.UnspecifiedIPv6}
 	deny := ip4Rule(any4, any4, allProtos, aclshm.ActionDeny)
 	deny.Src6s, deny.Dst6s = any6, any6
-	unreachable := &aclpb.IcmpTypes{Values: []uint32{layers.ICMPv4TypeDestinationUnreachable}}
-	echoRequest := &aclpb.IcmpTypes{Values: []uint32{layers.ICMPv6TypeEchoRequest}}
+	unreachable := []uint32{layers.ICMPv4TypeDestinationUnreachable}
+	echoRequest := []uint32{layers.ICMPv6TypeEchoRequest}
 	for _, tc := range []struct {
 		Name         string
-		ICMP4, ICMP6 *aclpb.IcmpTypes
+		ICMP4, ICMP6 []uint32
 		Output, Drop [][]byte
 	}{
 		{
@@ -1093,7 +1097,7 @@ func Test_ACL_ICMPTypesPerProtocol(t *testing.T) {
 			allow := deny
 			allow.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionAllow}}
 			allow.Kind, allow.ProtoRanges = aclshm.RuleKindL4, nil
-			allow.Transports = []*aclpb.Transport{{Protocol: &aclpb.Transport_Icmp{Icmp: &aclpb.Icmp{Types: tc.ICMP4}}}, {Protocol: &aclpb.Transport_Icmpv6{Icmpv6: &aclpb.Icmp{Types: tc.ICMP6}}}}
+			allow.Transports = []aclshm.Transport{{Protocol: aclshm.TransportICMPv4, ICMPTypes: tc.ICMP4}, {Protocol: aclshm.TransportICMPv6, ICMPTypes: tc.ICMP6}}
 			harness, agent, backend := setupACLHarness(t, []string{"port0"})
 			applyACLRules(t, backend, "test", []aclshm.ACLRule{allow, deny})
 			wireACLPipeline(t, harness, agent, "port0", "test")
@@ -1116,9 +1120,9 @@ func Test_ACL_ICMPTypeChecksRequireMatchingIPFamily(t *testing.T) {
 	deny := allow
 	deny.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionDeny}}
 	// Either type lookup would select the deny rule for both test types.
-	types := &aclpb.Icmp{Types: &aclpb.IcmpTypes{Values: []uint32{layers.ICMPv4TypeEchoRequest, layers.ICMPv6TypeEchoRequest}}}
+	types := []uint32{layers.ICMPv4TypeEchoRequest, layers.ICMPv6TypeEchoRequest}
 	deny.Kind, deny.ProtoRanges = aclshm.RuleKindL4, nil
-	deny.Transports = []*aclpb.Transport{{Protocol: &aclpb.Transport_Icmp{Icmp: types}}, {Protocol: &aclpb.Transport_Icmpv6{Icmpv6: types}}}
+	deny.Transports = []aclshm.Transport{{Protocol: aclshm.TransportICMPv4, ICMPTypes: types}, {Protocol: aclshm.TransportICMPv6, ICMPTypes: types}}
 
 	ipv4 := []framework.IPv4Option{framework.IPSrc("192.0.2.1"), framework.IPDst("198.51.100.1")}
 	ipv6 := []framework.IPv6Option{framework.IPv6Src("2001:db8::1"), framework.IPv6Dst("2001:db8::2")}
@@ -1473,7 +1477,7 @@ func TestACL_Counters(t *testing.T) {
 			// 0.0.0.0/0.0.0.0: the explicit zero address and zero mask match all.
 			Sources4:      []*commonpb.IPv4Network{{Addr: &commonpb.IPv4Address{}, Mask: &commonpb.IPv4Address{}}},
 			Destinations4: []*commonpb.IPv4Network{{Addr: &commonpb.IPv4Address{}, Mask: &commonpb.IPv4Address{}}},
-			Transports:    udpProto,
+			Transports:    udpProtoMessage,
 			SrcPortRanges: []*filterpb.PortRange{{From: 0, To: 65535}},
 			DstPortRanges: []*filterpb.PortRange{{From: 0, To: 65535}},
 		}}

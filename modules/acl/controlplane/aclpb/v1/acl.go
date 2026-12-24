@@ -10,6 +10,7 @@ import (
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	"github.com/yanet-platform/yanet2/modules/acl/controlplane/internal/acllayers"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
 )
 
@@ -96,24 +97,7 @@ func (m *Rule) ValidateConditions() error {
 
 // ValidateLayers keeps IP selectors separate from transport header conditions.
 func (m RuleKind) ValidateLayers(networks, ip, transport bool) error {
-	switch m {
-	case RuleKind_RULE_KIND_L2:
-		if networks {
-			return errors.New("an l2 rule carries no network condition")
-		}
-	case RuleKind_RULE_KIND_L3, RuleKind_RULE_KIND_L4:
-	case RuleKind_RULE_KIND_UNSPECIFIED:
-		return errors.New("rule kind is required")
-	default:
-		return fmt.Errorf("unknown rule kind %d", m)
-	}
-	if ip && m != RuleKind_RULE_KIND_L3 {
-		return errors.New("protocol ranges and fragment conditions require an l3 rule")
-	}
-	if transport && m != RuleKind_RULE_KIND_L4 {
-		return errors.New("transport and port conditions require an l4 rule")
-	}
-	return nil
+	return acllayers.Kind(m).ValidateLayers(networks, ip, transport)
 }
 
 func (m *Action) Validate() error {

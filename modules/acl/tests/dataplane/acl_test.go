@@ -34,7 +34,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest/helperproto"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
-	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
@@ -534,16 +533,19 @@ func anyTransport(item *aclshm.ACLRule) {
 }
 
 // requireHeader narrows a rule to the given transport header.
-func requireHeader(item *aclshm.ACLRule, header *aclpb.Transport) {
+func requireHeader(item *aclshm.ACLRule, header aclshm.Transport) {
 	item.Kind = aclshm.RuleKindL4
 	item.ProtoRanges = nil
-	item.Transports = []*aclpb.Transport{header}
+	item.Transports = []aclshm.Transport{header}
 	item.SrcPortRanges, item.DstPortRanges = anyPorts, anyPorts
 }
 
-var tcpCondition = &aclpb.Transport{Protocol: &aclpb.Transport_Tcp{Tcp: &aclpb.Tcp{}}}
-var udpHeader = &aclpb.Transport{Protocol: &aclpb.Transport_Udp{Udp: &aclpb.Udp{}}}
-var synHeader = &aclpb.Transport{Protocol: &aclpb.Transport_Tcp{Tcp: &aclpb.Tcp{Syn: new(true), Ack: new(false)}}}
+var tcpCondition = aclshm.Transport{Protocol: aclshm.TransportTCP}
+var udpHeader = aclshm.Transport{Protocol: aclshm.TransportUDP}
+var synHeader = aclshm.Transport{
+	Protocol: aclshm.TransportTCP,
+	TCPFlags: aclshm.TCPFlags{Value: 1 << 1, Mask: 1<<1 | 1<<4},
+}
 
 // src4Rule returns an allow rule of the IPv4 family matching one source
 // network and any destination.
@@ -644,7 +646,7 @@ func Test_AclHandle_InterleavedBatchChargesEachRuleItsOwnPackets(t *testing.T) {
 	requireHeader(&udpPort, udpHeader)
 	udpPort.DstPortRanges = filter.PortRanges{{From: 40053, To: 40053}}
 	icmpEcho := protoRule("icmp4echo", 1)
-	requireHeader(&icmpEcho, &aclpb.Transport{Protocol: &aclpb.Transport_Icmp{Icmp: &aclpb.Icmp{Types: &aclpb.IcmpTypes{Values: []uint32{8}}}}})
+	requireHeader(&icmpEcho, aclshm.Transport{Protocol: aclshm.TransportICMPv4, ICMPTypes: []uint32{8}})
 	gre4 := protoRule("gre4", 47)
 	gre4.Src6s, gre4.Dst6s = nil, nil
 	// An unrestricted UDP header still excludes later fragments.
@@ -1112,11 +1114,11 @@ func Test_AclHandle_NonIpFrameFollowsTheRulesWithoutNetworks(t *testing.T) {
 // packet carrying the ICMP protocol of the other family over the same type
 // bytes takes none of the rules of a type.
 func Test_AclHandle_ICMPTypeChecksRequireMatchingIPFamily(t *testing.T) {
-	types := &aclpb.Icmp{Types: &aclpb.IcmpTypes{Values: []uint32{layers.ICMPv4TypeEchoRequest, layers.ICMPv6TypeEchoRequest}}}
+	types := []uint32{layers.ICMPv4TypeEchoRequest, layers.ICMPv6TypeEchoRequest}
 	typed := deny("typed")
 	anyFamily(&typed)
 	typed.Kind = aclshm.RuleKindL4
-	typed.Transports = []*aclpb.Transport{{Protocol: &aclpb.Transport_Icmp{Icmp: types}}, {Protocol: &aclpb.Transport_Icmpv6{Icmpv6: types}}}
+	typed.Transports = []aclshm.Transport{{Protocol: aclshm.TransportICMPv4, ICMPTypes: types}, {Protocol: aclshm.TransportICMPv6, ICMPTypes: types}}
 	untyped := allow("untyped")
 	anyFamily(&untyped)
 	anyTransport(&untyped)

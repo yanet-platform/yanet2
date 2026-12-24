@@ -23,7 +23,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	"github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanshm"
-	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
@@ -605,7 +604,7 @@ func aclPortRules() []aclshm.ACLRule {
 			Dst4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			Src6s:         []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 			Dst6s:         []xnetip.BiContiguous{filter.UnspecifiedIPv6},
-			Transports:    []*aclpb.Transport{{Protocol: &aclpb.Transport_Udp{Udp: &aclpb.Udp{}}}},
+			Transports:    []aclshm.Transport{{Protocol: aclshm.TransportUDP}},
 			SrcPortRanges: filter.PortRanges{{To: 65535}},
 			DstPortRanges: filter.PortRanges{{From: 9, To: 9}},
 		},

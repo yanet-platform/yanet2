@@ -15,7 +15,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
-	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 )
 
 // moduleType is the dataplane module an ACL configuration configures.
@@ -178,7 +177,7 @@ func checkRequest(rules []ACLRule, fw4MapName, fw6MapName string) error {
 		if err := rule.ValidateKind(); err != nil {
 			return fmt.Errorf("%w: rules[%d]: %w", ErrInvalidRule, idx, err)
 		}
-		if err := aclpb.ValidateTransports(rule.Transports); err != nil {
+		if err := validateTransports(rule.Transports); err != nil {
 			return fmt.Errorf("%w: rules[%d]: %w", ErrInvalidRule, idx, err)
 		}
 		if err := cpconfig.CheckCounterName(rule.Counter); err != nil {
