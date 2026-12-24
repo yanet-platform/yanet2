@@ -76,40 +76,36 @@ classify_net4_root_of(const struct classify_attr_net4 *attr) {
 	return (struct classify_net4_root){.lpm = lpm_root(&attr->lpm)};
 }
 
-// Counts the directory entries, including the last partial page of each row.
-static inline uint64_t
-classify_net6_entries(const struct classify_attr_net6 *attr) {
-	uint64_t columns = attr->columns;
-	return attr->rows *
-	       ((columns + FILTER_NET6_PAGE_SIZE - 1) / FILTER_NET6_PAGE_SIZE);
+// Counts the directory entries per row, including its last partial page.
+static inline uint32_t
+classify_net6_stride(const struct classify_attr_net6 *attr) {
+	return (attr->columns + FILTER_NET6_PAGE_SIZE - 1) /
+	       FILTER_NET6_PAGE_SIZE;
 }
 
-// Returns the word offset of the page pool after the padded directory.
+// Returns the length of the page pool in words.
 static inline uint64_t
-classify_net6_pool_offset(const struct classify_attr_net6 *attr) {
-	uint64_t entries = classify_net6_entries(attr);
-	uint64_t words = attr->wide_pages ? entries : (entries + 1) / 2;
-	return (words + 15) & ~UINT64_C(15);
+classify_net6_pool_words(const struct classify_attr_net6 *attr) {
+	uint64_t cells = (uint64_t)attr->page_count * FILTER_NET6_PAGE_SIZE;
+	return attr->wide_classes ? cells : cells / 2;
 }
 
 // Returns both interval indexes and the join table of an IPv6 classifier.
 static inline struct classify_net6_roots
 classify_net6_roots_of(const struct classify_attr_net6 *attr) {
-	const uint32_t *cells = (const uint32_t *)attr->comb.words.abs_view;
-	struct classify_net6_roots roots = {
+	const uint32_t *pool = (const uint32_t *)attr->comb.words.abs_view;
+	return (struct classify_net6_roots){
 		.hi = (const uint32_t *)attr->hi.words.abs_view,
 		.lo = (const uint32_t *)attr->lo.words.abs_view,
-		.cells = cells,
-		.columns = attr->columns,
+		.directory = pool == NULL
+				     ? NULL
+				     : pool + classify_net6_pool_words(attr),
+		.stride = classify_net6_stride(attr),
+		.page_bytes = attr->wide_pages ? 4 : 2,
+		.class_bytes = attr->wide_classes ? 4 : 2,
 		.hi_shift = attr->hi_shift,
 		.lo_shift = attr->lo_shift,
 	};
-	if (attr->page_count) {
-		roots.pool_offset = classify_net6_pool_offset(attr);
-		roots.page_bytes = attr->wide_pages ? 4 : 2;
-		roots.class_bytes = attr->wide_classes ? 4 : 2;
-	}
-	return roots;
 }
 
 /*
@@ -194,24 +190,16 @@ classify_net6_check(const struct classify_attr_net6 *attr) {
 	    attr->columns > FILTER_NET6_ROW_MARK) {
 		return -EINVAL;
 	}
-	if (attr->page_count == 0) {
-		if (attr->wide_pages || attr->wide_classes) {
-			return -EINVAL;
-		}
-		return table_cells_check(
-			&attr->comb.words, (uint64_t)attr->rows * attr->columns
-		);
-	}
-	uint64_t entries = classify_net6_entries(attr);
-	if (entries > FILTER_NET6_ROW_MARK || attr->page_count > entries ||
+	uint64_t entries = (uint64_t)attr->rows * classify_net6_stride(attr);
+	if ((entries == 0) != (attr->page_count == 0) ||
+	    attr->page_count > entries ||
 	    attr->wide_pages != (attr->page_count > UINT16_MAX + 1u) ||
-	    attr->wide_classes > 1) {
+	    attr->wide_classes > 1 || (!entries && attr->wide_classes)) {
 		return -EINVAL;
 	}
-	uint64_t cells = (uint64_t)attr->page_count * FILTER_NET6_PAGE_SIZE;
-	uint64_t words = attr->wide_classes ? cells : cells / 2;
+	uint64_t words = attr->wide_pages ? entries : (entries + 1) / 2;
 	return table_cells_check(
-		&attr->comb.words, classify_net6_pool_offset(attr) + words
+		&attr->comb.words, classify_net6_pool_words(attr) + words
 	);
 }
 

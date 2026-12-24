@@ -12,8 +12,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 )
 
-// Net6RowMark marks a high half value that selects a dense table row or
-// the first directory entry of a paged row.
+// Net6RowMark marks a high half value that selects a join table row.
 const Net6RowMark = 0x40000000
 
 // errNet6Classes reports networks that cross into more classes than a
@@ -251,20 +250,13 @@ func (m *PendingNet6) commit(classes []uint32) error {
 			return err
 		}
 	}
-	// A constant merged row becomes a direct class. Paged rows store
-	// their directory offset so a lookup only adds the page number.
+	// A constant merged row becomes a direct class.
 	for idx, row := range m.rows {
 		if row&Net6RowMark == 0 {
 			m.rows[idx] = m.regionValues[row]
-			continue
+		} else if rows != nil {
+			m.rows[idx] = rows[row&^Net6RowMark]
 		}
-		if rows != nil {
-			row = rows[row&^Net6RowMark]
-		}
-		if row&Net6RowMark != 0 && attr.PageCount != 0 {
-			row = Net6RowMark | (row&^Net6RowMark)*net6PageStride(attr.Columns)
-		}
-		m.rows[idx] = row
 	}
 	attr.HiShift, err = buildNet6Index(&attr.Hi, m.entity, leafName(m.name, "hi"), m.hi, m.rows)
 	if err != nil {

@@ -82,7 +82,7 @@ a slice from a build context, a Go value that pairs a memory context of the
 item with that list. A slice's back link takes it off the list, so freeing it
 names only the memory context.
 
-IPv6 classifiers store two interval indexes and a dense or paged join
+IPv6 classifiers store two interval indexes and a paged join
 table. This changes the plugin ABI from 78 to 79 and the shared-memory
 ready layout from `0x0020` to `0x0021`. Rebuild plugins and both planes,
 stop old processes and recreate shared memory before restarting them

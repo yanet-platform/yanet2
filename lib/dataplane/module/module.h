@@ -140,7 +140,7 @@
 // the rows, where it kept the map in a struct vline of one block. Its
 // class_count lies before the descriptor, and the table shrank from 88 to 64
 // bytes. Readers still go through rule_table_rows and rule_table_check.
-// 79: IPv6 classifiers hold two interval indexes and a dense or paged join
+// 79: IPv6 classifiers hold two interval indexes and a paged join
 // table. Modules embedding the classifier or its prepared roots must rebuild.
 #define YANET_MODULE_ABI_VERSION 79
 

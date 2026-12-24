@@ -25,11 +25,10 @@ struct classify_net6_array {
  * Each half of a mask is a prefix. A high interval either gives the class
  * directly or selects a table row, with the low interval as its column.
  *
- * A dense table stores one word per cell. A paged table stores a directory
- * of page numbers followed by the distinct pages, aligned to 16 words.
- * Directory entries and classes independently take half a word or a word.
- * A marked high value names a dense row or the first directory entry of
- * the row. The last page of a row is padded with zeroes.
+ * The table holds the distinct pages followed by a row-major directory.
+ * Page zero ends where the directory starts, page one precedes it and so
+ * on. Directory entries and classes independently take half a word or a
+ * word. The last page of a row is padded with zeroes.
  */
 struct classify_attr_net6 {
 	struct classify_net6_array hi;
@@ -44,17 +43,12 @@ struct classify_attr_net6 {
 	uint8_t lo_shift;
 };
 
-// The two indexes and the join table at their mounted addresses. A dense
-// table has no page pool.
+// One pointer addresses both the directory and the pages before it.
 struct classify_net6_roots {
 	const uint32_t *hi;
 	const uint32_t *lo;
-	const uint32_t *cells;
-	union {
-		uint32_t columns;
-		uint32_t pool_offset;
-	};
-	// A zero page number width selects the dense table.
+	const uint32_t *directory;
+	uint32_t stride;
 	uint8_t page_bytes;
 	uint8_t class_bytes;
 	uint8_t hi_shift;
@@ -111,15 +105,17 @@ classify_net6_lookup_addr(
 		return hi;
 	}
 	uint32_t lo = classify_net6_half(roots->lo, addr + 8, roots->lo_shift);
-	uint32_t row = hi & FILTER_NET6_OFFSET;
-	if (roots->page_bytes == 0) {
-		return roots->cells[(size_t)row * roots->columns + lo];
-	}
-	size_t idx = row + lo / FILTER_NET6_PAGE_SIZE;
-	size_t page = classify_net6_entry(roots->cells, idx, roots->page_bytes);
-	size_t cell = page * FILTER_NET6_PAGE_SIZE + lo % FILTER_NET6_PAGE_SIZE;
+	size_t row = hi & FILTER_NET6_OFFSET;
+	size_t idx = row * roots->stride + lo / FILTER_NET6_PAGE_SIZE;
+	size_t page =
+		classify_net6_entry(roots->directory, idx, roots->page_bytes);
+	size_t cells = (page + 1) * FILTER_NET6_PAGE_SIZE;
+	size_t words =
+		roots->class_bytes == sizeof(uint32_t) ? cells : cells / 2;
 	return classify_net6_entry(
-		roots->cells + roots->pool_offset, cell, roots->class_bytes
+		roots->directory - words,
+		lo % FILTER_NET6_PAGE_SIZE,
+		roots->class_bytes
 	);
 }
 

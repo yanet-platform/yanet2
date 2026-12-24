@@ -1,10 +1,10 @@
-//! IPv6 interval indexes and their dense or paged join table.
+//! IPv6 interval indexes and their paged join table.
 
 use core::mem::{align_of, offset_of, size_of};
 
 use yanet_shm::resolve::Resolve;
 
-use super::{Cells, ContextSlot, Net6Attr, Node, NodeRef, TableRef};
+use super::{Cells, ContextSlot, Net6Attr, Node, NodeRef};
 use crate::{
     bindings::{
         self, FILTER_NET6_CHILD as CHILD, FILTER_NET6_LEAF as LEAF, FILTER_NET6_OFFSET as OFFSET,
@@ -115,64 +115,70 @@ impl Entries<'_> {
     }
 }
 
-enum Table<'p> {
-    Dense(TableRef<'p>),
-    Paged { directory: Entries<'p>, pool: Entries<'p> },
+impl Shape {
+    fn stride(self) -> usize {
+        (self.columns as usize).div_ceil(PAGE_SIZE)
+    }
+
+    fn directory_words(self) -> Result<usize, Refusal> {
+        let entries = self.rows as usize * self.stride();
+        if self.rows > ROW_MARK
+            || self.columns > ROW_MARK
+            || (self.rows == 0) != (self.columns == 0)
+            || (entries == 0) != (self.page_count == 0)
+            || self.page_count as usize > entries
+            || self.wide_pages != u8::from(self.page_count > 1 << 16)
+            || self.wide_classes > 1
+            || (entries == 0 && self.wide_classes != 0)
+        {
+            return Err(Refusal::INVALID);
+        }
+        Ok(if self.wide_pages == 0 {
+            entries.div_ceil(2)
+        } else {
+            entries
+        })
+    }
+}
+
+struct Table<'p> {
+    directory: Entries<'p>,
+    pool: Entries<'p>,
+    stride: usize,
+    pages: usize,
 }
 
 impl<'p> Table<'p> {
     fn new(words: &'p [u32], shape: Shape) -> Result<Self, Refusal> {
-        let Shape {
-            rows,
-            columns,
-            page_count,
-            wide_pages,
-            wide_classes,
-            ..
-        } = shape;
-        if (rows == 0) != (columns == 0) || rows > ROW_MARK || columns > ROW_MARK {
+        let directory_words = shape.directory_words()?;
+        let cells = shape.page_count as usize * PAGE_SIZE;
+        let pool_words = if shape.wide_classes == 0 { cells / 2 } else { cells };
+        if words.len() != pool_words + directory_words {
             return Err(Refusal::INVALID);
         }
-        if page_count == 0 {
-            if wide_pages != 0 || wide_classes != 0 {
-                return Err(Refusal::INVALID);
-            }
-            return Ok(Self::Dense(TableRef::new(words, rows, columns)?));
-        }
-        let entries = rows as usize * (columns as usize).div_ceil(PAGE_SIZE);
-        if entries > ROW_MARK as usize
-            || page_count as usize > entries
-            || wide_pages != u8::from(page_count > 1 << 16)
-            || wide_classes > 1
-        {
-            return Err(Refusal::INVALID);
-        }
-        let offset = if wide_pages == 0 { entries.div_ceil(2) } else { entries };
-        let offset = offset.next_multiple_of(16);
-        let cells = page_count as usize * PAGE_SIZE;
-        let size = if wide_classes == 0 { cells / 2 } else { cells };
-        if words.len() != offset + size {
-            return Err(Refusal::INVALID);
-        }
-        let (directory, pool) = words.split_at(offset);
-        Ok(Self::Paged {
+        let (pool, directory) = words.split_at(pool_words);
+        Ok(Self {
             directory: Entries {
                 words: directory,
-                wide: wide_pages != 0,
+                wide: shape.wide_pages != 0,
             },
-            pool: Entries { words: pool, wide: wide_classes != 0 },
+            pool: Entries {
+                words: pool,
+                wide: shape.wide_classes != 0,
+            },
+            stride: shape.stride(),
+            pages: shape.page_count as usize,
         })
     }
 
     #[inline(always)]
     fn get(&self, row: u32, column: u32) -> Option<u32> {
-        match self {
-            Self::Dense(table) => Some(table.get(row, column)),
-            Self::Paged { directory, pool } => {
-                let page = directory.get(row as usize + column as usize / PAGE_SIZE)?;
-                pool.get(page as usize * PAGE_SIZE + column as usize % PAGE_SIZE)
-            }
-        }
+        let page = self
+            .directory
+            .get(row as usize * self.stride + column as usize / PAGE_SIZE)?;
+        // Page zero is the last page before the directory.
+        let index = self.pages.checked_sub(page as usize + 1)?;
+        self.pool.get(index * PAGE_SIZE + column as usize % PAGE_SIZE)
     }
 }
 
@@ -236,9 +242,9 @@ mod tests {
     use super::{CHILD, Index, LEAF, Net6Ref, ROW_MARK, Shape, Table};
     use crate::dp::Refusal;
 
-    /// verifies that only marked intervals read the dense join table.
+    /// verifies that only marked intervals read the page directory.
     #[test]
-    fn test_net6_dense_row() {
+    fn test_net6_split_row() {
         let mut hi = [7; 256];
         hi[0x20] = ROW_MARK | 1;
         let mut lo = [1; 256];
@@ -247,12 +253,17 @@ mod tests {
         let shape = Shape {
             rows: 2,
             columns: 3,
+            page_count: 2,
             ..Shape::default()
         };
+        let mut words = [0; 129];
+        words[0] = 40 | 41 << 16;
+        words[1] = 42;
+        words[128] = 1 << 16;
         let mut attr = Net6Ref {
             hi: Index::new(&hi, 56).unwrap(),
             lo: Index::new(&lo, 56).unwrap(),
-            comb: Table::new(&[30, 31, 32, 40, 41, 42], shape).unwrap(),
+            comb: Table::new(&words, shape).unwrap(),
         };
         let addr = |hi: u8, lo: u8| {
             let mut addr = [0; 16];
@@ -288,28 +299,41 @@ mod tests {
                 let pages = if wide_pages == 0 { 2 } else { 65_537 };
                 let shape = Shape {
                     rows: pages,
-                    columns: 128,
+                    columns: 129,
                     page_count: pages,
                     wide_pages,
                     wide_classes,
                     ..Shape::default()
                 };
-                let offset = if wide_pages == 0 { 16 } else { 65_552 };
+                let directory = if wide_pages == 0 { 2 } else { 2 * 65_537 };
                 let width = if wide_classes == 0 { 64 } else { 128 };
-                let mut words = std::vec![0; offset + pages as usize * width];
+                let pool = pages as usize * width;
+                let mut words = std::vec![0; pool + directory];
                 if wide_pages == 0 {
-                    words[0] = 1 << 16;
+                    words[pool + 1] = 1;
                 } else {
-                    words[1] = 65_536;
+                    words[pool + 2] = 65_536;
                 }
                 let class = if wide_classes == 0 { 0xffff } else { 0x100_0001 };
-                *words.last_mut().unwrap() = if wide_classes == 0 { class << 16 } else { class };
+                words[width - 1] = if wide_classes == 0 { class << 16 } else { class };
                 let table = Table::new(&words, shape).unwrap();
                 assert_eq!(Some(0), table.get(0, 127));
                 assert_eq!(Some(class), table.get(1, 127));
                 assert_eq!(Some(Refusal::INVALID), Table::new(&words[1..], shape).err());
             }
         }
+    }
+
+    /// verifies that the directory may exceed the range of a single row ID.
+    #[test]
+    fn test_net6_large_directory() {
+        let shape = Shape {
+            rows: 400_000,
+            columns: 400_001,
+            page_count: 129,
+            ..Shape::default()
+        };
+        assert_eq!(Ok(625_200_000), shape.directory_words());
     }
 
     /// verifies that a short root and inconsistent width flags refuse the
@@ -326,6 +350,12 @@ mod tests {
             wide_pages: 1,
             ..Shape::default()
         };
-        assert_eq!(Some(Refusal::INVALID), Table::new(&[0; 80], shape).err());
+        assert_eq!(Some(Refusal::INVALID), Table::new(&[0; 65], shape).err());
+        let no_pages = Shape {
+            page_count: 0,
+            wide_pages: 0,
+            ..shape
+        };
+        assert_eq!(Some(Refusal::INVALID), Table::new(&[0], no_pages).err());
     }
 }
