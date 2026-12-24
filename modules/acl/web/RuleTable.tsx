@@ -220,11 +220,11 @@ const RuleTable: React.FC<RuleTableProps> = ({
             renderCell: (item) => {
                 const expanded = expandRuleItem(item.rule);
                 return expanded.deviceNames.length === 0
-                    ? <AnyChip>any</AnyChip>
+                    ? <span className="yn-cell-muted">none</span>
                     : <ChipList
                         items={expanded.deviceNames}
                         renderChip={(d, idx) => (
-                            <span key={idx} className="acl-chip acl-chip--device" title={d}>{d}</span>
+                            <span key={idx} className="acl-chip acl-chip--device" title={d || 'Invalid empty device name'}>{d || '""'}</span>
                         )}
                         label="devices"
                         inline={1}

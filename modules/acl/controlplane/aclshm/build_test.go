@@ -82,12 +82,14 @@ func mixedRules() []aclshm.ACLRule {
 		},
 		{
 			Kind:    aclshm.RuleKindL4,
+			Devices: filter.Devices{{Name: "*"}},
 			Actions: counted(aclshm.ActionAllow), Src4s: any4, Dst4s: resolver4,
 			Transports:    []*aclpb.Transport{udpHeader, synHeader},
 			SrcPortRanges: anyPorts, DstPortRanges: anyPorts,
 		},
 		{
 			Kind:    aclshm.RuleKindL4,
+			Devices: filter.Devices{{Name: "*"}},
 			Actions: counted(aclshm.ActionAllow), Counter: "web", Src4s: any4, Dst4s: servers4,
 			Transports:    []*aclpb.Transport{{Protocol: &aclpb.Transport_Icmp{Icmp: &aclpb.Icmp{Types: &aclpb.IcmpTypes{Values: []uint32{8}}}}}},
 			SrcPortRanges: anyPorts, DstPortRanges: anyPorts,
@@ -101,22 +103,26 @@ func mixedRules() []aclshm.ACLRule {
 		},
 		{
 			Kind:    aclshm.RuleKindL4,
+			Devices: filter.Devices{{Name: "*"}},
 			Actions: counted(aclshm.ActionAllow), Counter: "dns6", Src6s: any6, Dst6s: servers6, Transports: []*aclpb.Transport{udpHeader},
 			SrcPortRanges: filter.PortRanges{{From: 53, To: 53}}, DstPortRanges: anyPorts,
 		},
 		{
 			Kind:    aclshm.RuleKindL3,
+			Devices: filter.Devices{{Name: "*"}},
 			Actions: counted(aclshm.ActionAllow), Counter: "tunnels", Src4s: clients4, Dst4s: servers4,
 			Src6s: clients6, Dst6s: servers6, ProtoRanges: filter.ProtoRanges{{From: protoGRE, To: protoGRE}},
 		},
 		{
 			Kind:    aclshm.RuleKindL3,
+			Devices: filter.Devices{{Name: "*"}},
 			Actions: counted(aclshm.ActionDeny), Counter: "fragments",
 			Src4s: any4, Dst4s: any4, ProtoRanges: anyProtos,
 			Fragment: filter.FragmentFrag,
 		},
 		{
 			Kind:    aclshm.RuleKindL3,
+			Devices: filter.Devices{{Name: "*"}},
 			Actions: counted(aclshm.ActionDeny), Counter: "rest",
 			Src4s: any4, Dst4s: any4, Src6s: any6, Dst6s: any6,
 			ProtoRanges: anyProtos,
@@ -373,7 +379,8 @@ func moduleDevices(module *layout.CpModule) []string {
 // rules name are linked once each, in the order the rules first name them,
 // after the device every module links.
 func Test_NewConfig_LinksDevicesInRuleOrder(t *testing.T) {
-	config := newConfig(t, newOwner(), mixedRules(), "", "")
+	rules := mixedRules()
+	config := newConfig(t, newOwner(), []aclshm.ACLRule{rules[0], rules[1], rules[4]}, "", "")
 
 	require.Equal(t, []string{"", "port1", "port0", "port2"}, moduleDevices(&config.CpModule))
 }

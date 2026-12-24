@@ -123,6 +123,14 @@ func Test_UpdateConfigRequest_Validate(t *testing.T) {
 			message: "fwtable_name_v6 must be shorter than 80 bytes",
 		},
 		{
+			name: "empty device name alongside wildcard",
+			request: &aclpb.UpdateConfigRequest{
+				Name:  "acl0",
+				Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Devices: []*filterpb.Device{{Name: "*"}, {Name: ""}}}},
+			},
+			message: "rules[0]: devices[1]: name must not be empty, use * for all devices",
+		},
+		{
 			name: "device name contains NUL at repeated indices",
 			request: &aclpb.UpdateConfigRequest{
 				Name: "acl0",

@@ -60,7 +60,7 @@ export const expandRule = (rule: Rule): {
     const anyProto = rule.proto_ranges?.some(r => (r.from ?? 0) === 0 && r.to === 255) ?? false;
     const fragment = rule.fragment?.kind;
     if (fragment) protoRanges.push(fragment === FragmentKind.FRAGMENT_KIND_FRAG ? 'non-initial' : 'offset zero');
-    const deviceNames = (rule.devices ?? []).map(d => d.name ?? '').filter(Boolean);
+    const deviceNames = (rule.devices ?? []).map(d => d.name ?? '');
 
     const isL2 = rule.kind === RuleKind.RULE_KIND_L2;
     const isL4 = rule.kind === RuleKind.RULE_KIND_L4;
@@ -74,7 +74,7 @@ export const expandRule = (rule: Rule): {
     });
     const isDeadProto = isL4 ? !hasOther && !hasPorts : !isL2 && !rule.proto_ranges?.length;
     const isDeadPorts = isL4 && !hasOther && hasPorts && missingPorts;
-    const isDead = isDeadIp || isDeadProto || isDeadPorts || !rule.kind;
+    const isDead = !deviceNames.length || isDeadIp || isDeadProto || isDeadPorts || !rule.kind;
 
     return {
         sourceCidrs,
@@ -99,6 +99,9 @@ export const expandRule = (rule: Rule): {
 
 /** Explain the first empty condition preventing a match. */
 export const deadReasonText = (expanded: ReturnType<typeof expandRule>): string => {
+    if (!expanded.deviceNames.length) {
+        return 'No devices selected — use * to match all devices';
+    }
     const { isDeadIp, isDeadProto } = expanded;
     if (isDeadIp && isDeadProto) {
         return "IP sources/destinations don't match and protocol filter is empty — rule matches no packets";

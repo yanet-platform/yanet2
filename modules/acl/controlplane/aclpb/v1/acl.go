@@ -49,12 +49,6 @@ func (m *UpdateConfigRequest) Validate() error {
 }
 
 func (m *Rule) Validate() error {
-	for idx, device := range m.GetDevices() {
-		if err := device.Validate(); err != nil {
-			return fmt.Errorf("devices[%d]: %w", idx, err)
-		}
-	}
-
 	counter := m.GetCounter()
 	if strings.IndexByte(counter, 0) != -1 {
 		return errors.New("counter must not contain NUL")
@@ -76,6 +70,15 @@ func (m *Rule) Validate() error {
 
 // ValidateConditions checks the match fields before publishing a rule.
 func (m *Rule) ValidateConditions() error {
+	for idx, device := range m.GetDevices() {
+		if device.GetName() == "" {
+			return fmt.Errorf("devices[%d]: name must not be empty, use * for all devices", idx)
+		}
+		if err := device.Validate(); err != nil {
+			return fmt.Errorf("devices[%d]: %w", idx, err)
+		}
+	}
+
 	if err := ValidateTransports(m.GetTransports()); err != nil {
 		return err
 	}

@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 
+	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
@@ -1288,5 +1289,30 @@ func Benchmark_UpdateModules_Blackhole(b *testing.B) {
 		require.NoError(b, updateModules(b, memory, module))
 		require.NoError(b, cpconfig.FreeBlackhole(replaced))
 		replaced = module
+	}
+}
+
+// Test_LinkDeviceSelectors_Targets verifies that the class ID and exact
+// forwarding targets are independent across generation updates.
+func Test_LinkDeviceSelectors_Targets(t *testing.T) {
+	memory := newPublishedFixture(t)
+	module := newBlackhole(t, memory, "a")
+	id, err := cpconfig.LinkDevice(module, "port0")
+	require.NoError(t, err)
+	ids, err := cpconfig.LinkDeviceSelectors(module, []filter.Devices{
+		{{Name: "port*"}}, {{Name: "*0"}}, {{Name: "port0"}}, {{Name: "port*"}, {Name: "*0"}}, nil,
+	})
+	require.NoError(t, err)
+	require.Equal(t, [][]uint32{{1, 3, 4}, {2, 3, 4}, {4}, {1, 2, 3, 4}, nil}, ids)
+	_, err = cpconfig.LinkDevice(module, "another")
+	require.Error(t, err)
+	require.NoError(t, updateModules(t, memory, module))
+	for _, name := range []string{"b", "c"} {
+		require.NoError(t, updateModules(t, memory, newBlackhole(t, memory, name)))
+		bound := moduleContext(t, memory, "blackhole", "a")
+		require.Equal(t, uint32(4), bound.ModuleDeviceId)
+		require.Equal(t, uint64(2), bound.DeviceTargetCount)
+		targets := unsafe.Slice(bound.DeviceTargets.Get(), bound.DeviceTargetCount)
+		require.Equal(t, uint16(0), targets[id].DeviceId)
 	}
 }

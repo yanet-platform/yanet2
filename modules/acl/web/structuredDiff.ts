@@ -74,7 +74,7 @@ const fieldValues = (rule: Rule, field: RuleField): string[] => {
         case 'proto_ranges':
             return (rule.proto_ranges ?? []).map(fmtRange);
         case 'devices':
-            return (rule.devices ?? []).map(d => d.name ?? '').filter(Boolean);
+            return (rule.devices ?? []).map(d => d.name ?? '');
     }
 };
 

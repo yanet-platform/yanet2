@@ -686,11 +686,21 @@ func (m *build) linkFunction(devices []shm.Ptr[layout.DeviceEctx], device *layou
 	return nil
 }
 
-// linkModule resolves a module context's targets: the entries of each
-// device the module names, and its own device's place among them.
+// linkModule resolves exact forwarding targets and assigns the owning
+// device its classifier ID for this generation.
 func (m *build) linkModule(devices []shm.Ptr[layout.DeviceEctx], owner *layout.DeviceEctx, built *layout.ModuleEctx) error {
 	module := built.CpModule.Get()
 	count := module.DeviceCount
+	links := registry.Slice(module.Devices.Get(), count)
+	ownerName := shm.Bytes(owner.CpDevice.Get().Name[:])
+	selectors := hasSelectors(links)
+	if selectors {
+		var err error
+		count, built.ModuleDeviceId, err = bindSelectors(links, ownerName)
+		if err != nil {
+			return err
+		}
+	}
 	targets, ok := allocArray[layout.ModuleDeviceTarget](&m.cp.EctxMemoryContext, count, stale)
 	if !ok {
 		return fmt.Errorf(
@@ -708,10 +718,9 @@ func (m *build) linkModule(devices []shm.Ptr[layout.DeviceEctx], owner *layout.D
 		built.DeviceTargets.Set(&targets[0])
 	}
 	built.DeviceTargetCount = count
-	ownerName := shm.Bytes(owner.CpDevice.Get().Name[:])
-	for idx, named := range registry.Slice(module.Devices.Get(), count) {
+	for idx, named := range links[:count] {
 		name := shm.Bytes(named.Name[:])
-		if bytes.Equal(name, ownerName) {
+		if !selectors && bytes.Equal(name, ownerName) {
 			built.ModuleDeviceId = uint32(idx)
 		}
 		for deviceIdx := range devices {

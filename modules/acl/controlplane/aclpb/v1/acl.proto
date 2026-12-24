@@ -78,6 +78,8 @@ message Rule {
   repeated Action actions = 1;
   string counter = 2;
 
+  // Nonempty logical device selectors. An empty list matches nothing at every
+  // layer. Use a single "*" selector to match all devices.
   repeated common.filterpb.v1.Device devices = 3;
   reserved 4;
   repeated common.commonpb.v1.IPv4Network sources4 = 11;
@@ -93,8 +95,7 @@ message Rule {
   repeated common.filterpb.v1.PortRange dst_port_ranges = 9;
   // L3 only. None selects offset zero, Frag selects non-initial fragments.
   common.filterpb.v1.Fragment fragment = 10;
-  // Required. Empty sets match nothing except the device list, which
-  // selects every device when empty. Spell wildcards as full ranges.
+  // Required. Empty match sets at the declared layers match nothing.
   RuleKind kind = 18;
 }
 

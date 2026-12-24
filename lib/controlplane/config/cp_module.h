@@ -24,6 +24,22 @@ struct cp_module_device {
 	char name[CP_DEVICE_NAME_LEN];
 };
 
+// The first device is the empty fallback. Exact target names are unique,
+// so a second empty name in the last slot marks a sealed selector table.
+//
+// The Go builder appends length-prefixed globs (one byte atom
+// count, 32 bytes per atom), padding to a slot boundary, then sorted
+// selector bitsets (one slot per class) and the footer. Footer fields
+// after the NUL are LE target count (u32), glob and class counts (u16).
+// The slot count covers the entire allocation. Only the exact prefix
+// supplies forwarding targets. The class index is the module device ID.
+static inline int
+cp_module_has_selectors(
+	const struct cp_module_device *devices, uint64_t count
+) {
+	return count > 1 && devices[count - 1].name[0] == 0;
+}
+
 // Named counter registry for config-defined counters (per-rule, per-route,
 // etc.). Carries a module-unique tag so its per-worker storage can be
 // distinguished from other registries and from the predefined module

@@ -100,9 +100,12 @@ const convertRow = (r: unknown): Rule => {
 
     const devicesRaw = Array.isArray(row.devices) ? row.devices as unknown[] : [];
     const devices = devicesRaw
-        .filter((d): d is Record<string, unknown> => !!d && typeof d === 'object')
-        .map(d => ({ name: typeof d['name'] === 'string' ? d['name'] : '' }))
-        .filter(d => d.name !== '');
+        .map((d, idx) => {
+            if (!d || typeof d !== 'object' || !('name' in d) || typeof d.name !== 'string' || !d.name) {
+                throw new Error(`devices[${idx}] requires a nonempty name, use * for all devices`);
+            }
+            return { name: d.name };
+        });
     const counter = typeof row.counter === 'string' ? row.counter : undefined;
 
     const actionsRaw = Array.isArray(row.actions) ? row.actions as unknown[] : [];

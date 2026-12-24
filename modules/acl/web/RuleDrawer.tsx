@@ -5,7 +5,7 @@ import { TrashIcon, RuleDrawerHeadActions, RuleDrawerFootActions, ruleDrawerFoot
 import type { RuleDraft, RuleItem, TransportDraft } from './types';
 import { emptyDraft } from './types';
 import { itemToDraft, defaultCounterName, draftToRule, expandRule, deadReasonText, validTypes, validRangeInput } from './hooks';
-import { isValidCidr, isValidDeviceName } from '@yanet/core/utils';
+import { isValidCidr } from '@yanet/core/utils';
 import ChipInput from './ChipInput';
 import type { ChipInputHandle } from './ChipInput';
 import { DrawerShell } from '@yanet/core/components';
@@ -90,7 +90,8 @@ const RuleDrawer = React.forwardRef<RuleDrawerHandle, RuleDrawerProps>(({
         next[index] = transport;
         updateField('transports', next);
     };
-    const canApply = !!draft.kind && validSrc && validDst && validProto && validTransport;
+    const validDevices = !draft.deviceNames.includes('');
+    const canApply = !!draft.kind && validDevices && validSrc && validDst && validProto && validTransport;
     const { handleApply } = useDrawerFlush({
         draft,
         setDraft,
@@ -428,17 +429,18 @@ const RuleDrawer = React.forwardRef<RuleDrawerHandle, RuleDrawerProps>(({
                     <div className="yn-field">
                         <label className="yn-field__label">
                             Devices
-                            <span className="yn-field__count">{draft.deviceNames.length || 'any'}</span>
+                            <span className="yn-field__count">{draft.deviceNames.length || 'none'}</span>
                         </label>
                         <ChipInput
                             ref={deviceNamesRef}
                             value={draft.deviceNames}
                             onChange={v => updateField('deviceNames', v)}
-                            placeholder="eth0, 0000:81:00.0…"
+                            placeholder="eth0, kni0.*, or * for all devices"
                             kind="device"
-                            wildcardLabel="Any device"
-                            validator={isValidDeviceName}
+                            wildcardLabel="No devices"
+                            validator={s => !!s && !s.includes('\0') && new TextEncoder().encode(s).length < 80}
                         />
+                        {!validDevices && <span role="alert">Remove empty device names. Use * for all devices.</span>}
                     </div>
                 </div>
             </section>

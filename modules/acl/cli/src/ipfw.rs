@@ -74,7 +74,8 @@ impl<'a> RuleLine<'a> {
                 .iter()
                 .any(|t| matches!(t.protocol, Some(Protocol::Tcp(_) | Protocol::Udp(_))))
             && (rule.src_port_ranges.is_empty() || rule.dst_port_ranges.is_empty());
-        let dead = kind == RuleKind::Unspecified
+        let dead = rule.devices.is_empty()
+            || kind == RuleKind::Unspecified
             || (!layer2 && !(has4 || has6))
             || (kind == RuleKind::L3 && rule.proto_ranges.is_empty())
             || (kind == RuleKind::L4
@@ -132,15 +133,20 @@ impl<'a> RuleLine<'a> {
 
     fn write_devices(&self, out: &mut Tokens) -> Result<(), fmt::Error> {
         let names = || {
-            self.rule
-                .devices
-                .iter()
-                .map(|device| device.name.as_str())
-                .filter(|name| !name.is_empty())
+            self.rule.devices.iter().map(|device| {
+                if device.name.is_empty() {
+                    r#""""#
+                } else {
+                    device.name.as_str()
+                }
+            })
         };
 
-        match names().count() {
-            0 => Ok(()),
+        match self.rule.devices.len() {
+            0 => {
+                out.token(Tone::Keyword, "via")?;
+                out.token(Tone::Keyword, "none")
+            }
             1 => {
                 out.token(Tone::Keyword, "via")?;
                 names().try_for_each(|name| out.token(Tone::Plain, name))

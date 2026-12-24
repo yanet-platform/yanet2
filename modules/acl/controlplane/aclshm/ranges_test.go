@@ -35,6 +35,7 @@ func Test_NewConfig_ProtocolLayers(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dataplane := newACLDataplane(t)
 			rule := tc.rule
+			rule.Devices = filter.Devices{{Name: "*"}}
 			rule.Src4s, rule.Dst4s = any4, any4
 			rule.Actions, rule.Counter = counted(aclshm.ActionAllow), "match"
 			module, err := aclshm.NewConfig(dataplane.owner, "acl0", []aclshm.ACLRule{rule}, "", "")

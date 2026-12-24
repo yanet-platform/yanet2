@@ -496,7 +496,7 @@ func acting(name string, kinds ...uint32) aclshm.ACLRule {
 	for _, kind := range kinds {
 		actions = append(actions, aclshm.ACLAction{Kind: kind})
 	}
-	return aclshm.ACLRule{Kind: aclshm.RuleKindL2, Actions: actions, Counter: name}
+	return aclshm.ACLRule{Kind: aclshm.RuleKindL2, Actions: actions, Counter: name, Devices: filter.Devices{{Name: "*"}}}
 }
 
 // allow returns a rule counting and then allowing every packet it
@@ -609,6 +609,7 @@ func src6Deny(name, network string) aclshm.ACLRule {
 // whatever its addresses: a rule without networks.
 func deviceRule(name string, devices ...string) aclshm.ACLRule {
 	item := allow(name)
+	item.Devices = nil
 	for _, device := range devices {
 		item.Devices = append(item.Devices, filter.Device{Name: device})
 	}

@@ -12,6 +12,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/classify"
+	"github.com/yanet-platform/yanet2/controlplane/native/classify/deviceglob"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
@@ -247,20 +248,17 @@ func compileRules(config *layout.AclModuleConfig, rules []ACLRule, fw4MapName, f
 	return nil
 }
 
-// linkDevices links every device a rule names to the module, in rule
-// order, and returns the indexes of each rule's devices.
+// All three projections use the same device IDs for a placement.
 func linkDevices(module *layout.CpModule, rules []ACLRule) ([][]uint32, error) {
-	devices := make([][]uint32, len(rules))
+	selectors := make([]filter.Devices, len(rules))
 	for idx := range rules {
-		for _, device := range rules[idx].Devices {
-			id, err := cpconfig.LinkDevice(module, device.Name)
-			if err != nil {
-				return nil, fmt.Errorf("link device %q of rule %d: %w", device.Name, idx, err)
-			}
-			devices[idx] = append(devices[idx], uint32(id))
-		}
+		selectors[idx] = rules[idx].Devices
 	}
-	return devices, nil
+	ids, err := cpconfig.LinkDeviceSelectors(module, selectors)
+	if errors.Is(err, deviceglob.ErrInvalidSelector) {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidRule, err)
+	}
+	return ids, err
 }
 
 // buildTargets writes the target of every checked rule: its actions and
@@ -362,6 +360,11 @@ func newRuleset(rules []ACLRule, devices [][]uint32) *ruleset {
 	}
 	for idx := range rules {
 		source := &rules[idx]
+		// Keep the target and counter, but exclude an empty device set
+		// from every projection before compiling the other attributes.
+		if len(devices[idx]) == 0 {
+			continue
+		}
 		converted := &set.Rules[idx]
 		converted.Devices = devices[idx]
 		for _, network := range source.Src4s {

@@ -209,6 +209,7 @@ const ChipInput = React.forwardRef<ChipInputHandle, ChipInputProps>(({
     value,
     onChange,
     placeholder,
+    kind,
     wildcardLabel,
     validator,
 }, ref) => {
@@ -291,7 +292,19 @@ const ChipInput = React.forwardRef<ChipInputHandle, ChipInputProps>(({
                 {wildcardLabel && value.length === 0 && (
                     <span className="acl-chip acl-chip--any">{wildcardLabel}</span>
                 )}
-                {filteredIndices.map(idx => (
+                {filteredIndices.map(idx => kind === 'device' && value[idx] === '' ? (
+                    <span key={idx} className="yn-chip yn-chip--invalid" title="Invalid empty device name">
+                        <span className="yn-chip__label">""</span>
+                        <button
+                            type="button"
+                            className="yn-chip__x"
+                            aria-label="Remove empty device name"
+                            onClick={e => { e.stopPropagation(); removeChip(idx); }}
+                        >
+                            ×
+                        </button>
+                    </span>
+                ) : (
                     <Chip
                         key={idx}
                         value={value[idx]}

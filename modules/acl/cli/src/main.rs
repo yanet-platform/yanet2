@@ -265,6 +265,11 @@ fn deserialize_rules<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<R
         )));
     }
     for (idx, rule) in rules.iter().enumerate() {
+        if let Some(pos) = rule.devices.iter().position(|device| device.name.is_empty()) {
+            return Err(de::Error::custom(format!(
+                "rules[{idx}].devices[{pos}] requires a nonempty name, use * for all devices"
+            )));
+        }
         let ip = !rule.proto_ranges.is_empty() || rule.fragment.is_some();
         let transport =
             !rule.transports.is_empty() || !rule.src_port_ranges.is_empty() || !rule.dst_port_ranges.is_empty();
@@ -805,12 +810,14 @@ mod test {
         let yaml = r#"
 rules:
   - kind: RULE_KIND_L3
+    devices: [{name: "*"}]
     actions: [{kind: ACTION_KIND_PASS}]
     sources4: [10.0.0.0/8]
     destinations4: [0.0.0.0/0]
     fragment: {kind: 2}
     proto_ranges: [{from: 17, to: 17}]
   - kind: RULE_KIND_L4
+    devices: [{name: "*"}]
     transports: [{tcp: {syn: true, ack: false}}, {udp: {}}, {icmp: {types: {values: [8]}}}, {icmpv6: {}}]
 "#;
         let config: ACLConfig = serde_yaml::from_str(yaml).unwrap();
@@ -825,31 +832,44 @@ rules:
     }
 
     /// Verifies that L3 needs a complete address pair, L4 also needs
-    /// protocols and L2 can match all devices.
+    /// protocols and all layers require explicit devices.
     #[test]
     fn test_declared_layers_preserve_empty_conditions() {
         let yaml = r#"
 rules:
   - kind: RULE_KIND_L3
+    devices: [{name: "*"}]
     sources4: [10.0.0.0/8]
   - kind: RULE_KIND_L3
+    devices: [{name: "*"}]
     sources4: [10.0.0.0/8]
     destinations4: [0.0.0.0/0]
     proto_ranges: [{from: 0, to: 255}]
   - kind: RULE_KIND_L4
+    devices: [{name: "*"}]
     sources4: [10.0.0.0/8]
     destinations4: [0.0.0.0/0]
   - kind: RULE_KIND_L2
   - kind: RULE_KIND_L2
     devices: [{name: kni0.802}]
+  - kind: RULE_KIND_L2
+    devices: [{name: "*"}]
 "#;
         let config: ACLConfig = serde_yaml::from_str(yaml).unwrap();
         let line = |idx: usize| RuleLine::new(&config.rules[idx], false).to_string();
         assert!(line(0).contains("to none"));
         assert!(line(1).contains("ip from 10.0.0.0/8 to any"));
         assert!(line(2).contains("none from"));
-        assert!(line(3).contains("layer2"));
+        assert!(line(3).contains("layer2 via none"));
+        assert!(line(5).contains("layer2 via *"));
         assert!(line(4).contains("layer2 via kni0.802"));
+    }
+
+    /// Verifies that a wildcard cannot hide an empty device name.
+    #[test]
+    fn test_empty_device_name() {
+        let yaml = r#"rules: [{kind: RULE_KIND_L2, devices: [{name: "*"}, {name: ""}]}]"#;
+        assert!(serde_yaml::from_str::<ACLConfig>(yaml).is_err());
     }
 
     #[test]
@@ -864,6 +884,7 @@ rules:
         let yaml = r#"
 rules:
   - kind: RULE_KIND_L3
+    devices: [{name: "*"}]
     actions:
       - kind: ACTION_KIND_PASS
     sources4:

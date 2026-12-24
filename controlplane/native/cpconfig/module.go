@@ -309,8 +309,8 @@ func lookupDataplaneModule(dp *layout.DpConfig, name string) (uint64, bool) {
 // devices, appending it when missing, as cp_module_link_device does.
 //
 // The module's handler finds the device's targets at that index in its
-// context. A name its field cannot hold whole is refused before the
-// module is touched.
+// context. Link all targets before sealing the table with globs.
+// Invalid names and attempts to extend a sealed table fail without mutation.
 func LinkDevice(module *layout.CpModule, name string) (uint64, error) {
 	if err := CheckDeviceName(name); err != nil {
 		return 0, err
@@ -328,13 +328,16 @@ func CheckDeviceName(name string) error {
 
 // linkDevice is LinkDevice for a name already checked.
 func linkDevice(module *layout.CpModule, name string) (uint64, error) {
-	for idx, device := range registry.Slice(module.Devices.Get(), module.DeviceCount) {
+	devices := registry.Slice(module.Devices.Get(), module.DeviceCount)
+	if hasSelectors(devices) {
+		return 0, fmt.Errorf("cannot link a target after device selectors")
+	}
+	for idx, device := range devices {
 		if shm.Equal(device.Name[:], registry.FieldKey(name, len(device.Name))) {
 			return uint64(idx), nil
 		}
 	}
 	context := &module.Entity.MemoryContext
-	devices := registry.Slice(module.Devices.Get(), module.DeviceCount)
 	grown, ok := shmalloc.AllocArray[layout.CpModuleDevice](context, module.DeviceCount+1)
 	if !ok {
 		return 0, fmt.Errorf("grow devices of module %q: %w", shm.String(module.Name[:]), errAgentMemory)
