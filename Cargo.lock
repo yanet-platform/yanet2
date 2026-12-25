@@ -2632,6 +2632,7 @@ dependencies = [
  "tonic",
  "yanet-cli",
  "yanet-cli-build",
+ "yanet-cli-metrics-client",
 ]
 
 [[package]]
@@ -2915,8 +2916,16 @@ version = "0.8.0"
 dependencies = [
  "clap",
  "clap_complete",
- "flatbuffers 26.12.11",
  "tabled",
+ "yanet-cli",
+ "yanet-cli-metrics-client",
+]
+
+[[package]]
+name = "yanet-cli-metrics-client"
+version = "0.8.0"
+dependencies = [
+ "flatbuffers 26.12.11",
  "tonic",
  "yanet-cli",
  "yanet-cli-build",

@@ -10,11 +10,7 @@ workspace = true
 
 [dependencies]
 ync.workspace = true
-flatbuffers.workspace = true
-tonic.workspace = true
+metrics-client.workspace = true
 clap = { workspace = true, features = ["wrap_help"] }
 clap_complete.workspace = true
 tabled = { workspace = true, features = ["derive"] }
-
-[build-dependencies]
-ync-build.workspace = true

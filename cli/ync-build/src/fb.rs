@@ -2,7 +2,7 @@
 
 use core::{error::Error, fmt::Write};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env, fs,
     path::{Path, PathBuf},
     process::Command,
@@ -18,6 +18,7 @@ pub struct FlatBuffers {
     root: PathBuf,
     schema: PathBuf,
     runtime: &'static str,
+    extern_paths: BTreeMap<&'static str, &'static str>,
 }
 
 /// Starts a build from a schema relative to the repository root.
@@ -29,6 +30,7 @@ pub fn flatbuffers(root: impl AsRef<Path>, schema: &str) -> FlatBuffers {
         root: root.as_ref().to_owned(),
         schema: root.as_ref().join(schema),
         runtime: "::ync::rpc",
+        extern_paths: BTreeMap::new(),
     }
 }
 
@@ -36,6 +38,21 @@ impl FlatBuffers {
     /// Sets the runtime path for crates below `ync`.
     pub fn runtime(self, runtime: &'static str) -> Self {
         Self { runtime, ..self }
+    }
+
+    /// Uses an existing Rust module for RPC roots in the given namespace.
+    ///
+    /// The defining crate provides the response table implementation. Nested
+    /// fields still use the table types generated together by flatc.
+    pub fn extern_path(mut self, namespace: &'static str, module: &'static str) -> Self {
+        self.extern_paths.insert(namespace, module);
+        self
+    }
+
+    fn external_root(&self, name: &str) -> Option<String> {
+        let (namespace, table) = name.rsplit_once('.')?;
+        let module = self.extern_paths.get(namespace)?;
+        Some(format!("{module}::{table}"))
     }
 
     pub fn compile(self) -> Result<(), Box<dyn Error>> {
@@ -100,18 +117,26 @@ impl FlatBuffers {
             let mut methods = Vec::new();
             for call in service.calls().into_iter().flatten() {
                 let (client_streaming, server_streaming) = streaming(call)?;
-                let request = table_path(call.request().name());
-                let response = table_path(call.response().name());
+                let request = call.request().name();
+                let request = self
+                    .external_root(request)
+                    .unwrap_or_else(|| format!("super::{}", table_path(request)));
+                let response = call.response().name();
+                let response = self.external_root(response).unwrap_or_else(|| {
+                    let table = table_path(response);
+                    let path = format!("super::{table}");
+                    responses.insert(table);
+                    path
+                });
                 methods.push(Method {
                     wire_name: call.name(),
                     name: call.name().to_snake_case(),
-                    request: format!("{runtime}::FlatRequest<super::{request}<'static>>"),
-                    response: format!("{runtime}::FlatResponse<super::{response}<'static>>"),
+                    request: format!("{runtime}::FlatRequest<{request}<'static>>"),
+                    response: format!("{runtime}::FlatResponse<{response}<'static>>"),
                     client_streaming,
                     server_streaming,
                     docs: &[],
                 });
-                responses.insert(response);
             }
             generator.write(name, &rust_name, &[], methods, &mut buf)?;
         }

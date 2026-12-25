@@ -96,11 +96,7 @@ struct RuleCounterRow {
 type RuleLocation = (String, String, String, String, String);
 
 fn rule_label(metric: &metrics::Metric, name: &str) -> String {
-    metric
-        .labels
-        .iter()
-        .find(|label| label.name == name)
-        .map_or_else(String::new, |label| label.value.to_owned())
+    metric.label_value(name).unwrap_or_default().to_owned()
 }
 
 /// Groups `acl_rule_packets` and `acl_rule_bytes` into one row per rule
@@ -512,13 +508,8 @@ impl ACLService {
             })
             .await?;
 
-        let metrics = response
-            .root()
-            .metrics()
-            .unwrap_or_default()
-            .iter()
-            .map(rpc::rule_metric)
-            .collect::<Result<Vec<_>, _>>()
+        let metrics = metrics_client::counters(&response)
+            .ok_or_else(|| tonic::Status::internal("expected a rule counter"))
             .map_err(self.metrics.status("metrics-rules"))?;
 
         output::data(

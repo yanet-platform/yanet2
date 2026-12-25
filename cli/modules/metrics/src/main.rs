@@ -2,25 +2,16 @@
 
 use clap::{CommandFactory, Parser};
 use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
-use flatbuffers::FlatBufferBuilder;
 use tabled::Tabled;
-use wire::common::metricsfb::v_1 as fb;
 use ync::{
     GlobalArgs,
     client::{self, Connection},
     discovery::Family,
     display,
     errors::Error,
-    metrics::{Bucket, Histogram, Label, Metric, Value},
+    metrics::{Histogram, Label, Metric, Value},
     output,
-    rpc::{FlatRequest, FlatResponse},
 };
-
-mod wire {
-    include!(concat!(env!("OUT_DIR"), "/metrics_client.rs"));
-}
-
-type Response = FlatResponse<fb::GetMetricsResponse<'static>>;
 
 /// The family of metrics services this CLI probes and discovers.
 const METRICS: Family = Family::new("MetricsService", "metrics", "metrics");
@@ -87,7 +78,7 @@ async fn run(cmd: Cmd) -> Result<(), Error> {
 
     let name = METRICS.resolve(&connection, &name).await?;
 
-    run_probe(&connection, &name, tags).await
+    run_probe(&connection, &name, &tags).await
 }
 
 /// Parses a `NAME=VALUE` tag entry into a [`Label`].
@@ -119,79 +110,16 @@ async fn require_service(cmd: &Cmd) -> Error {
     METRICS.suggest_within(&cmd.globals.connection, err).await
 }
 
-fn request(tags: &[Label<'_>]) -> FlatRequest<fb::GetMetricsRequest<'static>> {
-    let mut builder = FlatBufferBuilder::new();
-    let tags = tags
-        .iter()
-        .map(|tag| {
-            let name = builder.create_string(tag.name);
-            let value = builder.create_string(tag.value);
-            fb::MetricTag::create(
-                &mut builder,
-                &fb::MetricTagArgs { name: Some(name), value: Some(value) },
-            )
-        })
-        .collect::<Vec<_>>();
-    let tags = builder.create_vector(&tags);
-    let root = fb::GetMetricsRequest::create(&mut builder, &fb::GetMetricsRequestArgs { tags: Some(tags) });
-    FlatRequest::finish(builder, root)
-}
-
-fn metric(series: fb::Metric<'_>) -> Metric<'_> {
-    let value = if let Some(counter) = series.value_as_counter() {
-        Value::Counter(counter.value())
-    } else if let Some(gauge) = series.value_as_gauge() {
-        Value::Gauge(gauge.value())
-    } else {
-        let histogram = series.value_as_histogram().expect("verified metric has a known value");
-        Value::Histogram(Histogram {
-            buckets: histogram
-                .buckets()
-                .unwrap_or_default()
-                .iter()
-                .map(|bucket| Bucket {
-                    count: bucket.count(),
-                    upper_bound: bucket.upper_bound(),
-                })
-                .collect(),
-            total_count: histogram.total_count(),
-        })
-    };
-    Metric {
-        name: series.name().unwrap_or_default(),
-        labels: series
-            .labels()
-            .unwrap_or_default()
-            .iter()
-            .map(|label| Label {
-                name: label.name().unwrap_or_default(),
-                value: label.value().unwrap_or_default(),
-            })
-            .collect(),
-        value,
-    }
-}
-
 /// Probes one metrics service's `GetMetrics` over the shared connection, and
 /// suggests the services that do exist when the probe finds none under that
 /// name.
-async fn run_probe(connection: &Connection, name: &str, tags: Vec<Label<'_>>) -> Result<(), Error> {
-    let result = connection
-        .invoke_unary::<_, Response>("metrics", name, "GetMetrics", request(&tags))
-        .await;
-
-    let response = match result {
+async fn run_probe(connection: &Connection, name: &str, tags: &[Label<'_>]) -> Result<(), Error> {
+    let response = match metrics_client::get_metrics(connection, "metrics", name, tags).await {
         Ok(response) => response,
         Err(err) => return Err(METRICS.suggest(connection, err).await),
     };
 
-    let metrics = response
-        .root()
-        .metrics()
-        .unwrap_or_default()
-        .iter()
-        .map(metric)
-        .collect::<Vec<_>>();
+    let metrics = metrics_client::metrics(&response).collect::<Vec<_>>();
     let total = metrics.len();
 
     output::data(
