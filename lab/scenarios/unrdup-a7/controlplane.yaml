@@ -1,0 +1,77 @@
+logging:
+  level: debug
+
+gateway:
+  instance_id: 0
+  server:
+    grpc:
+      endpoint: "[::1]:8080"
+      tls:
+        endpoint: "127.0.0.1:9443"
+        key_pairs:
+          - type: file
+            config: {cert_file: /run/l3b/server.pem, key_file: /run/l3b/server.key}
+    http:
+      tls:
+        endpoint: "127.0.0.1:8443"
+        key_pairs:
+          - type: file
+            config: {cert_file: /run/l3b/server.pem, key_file: /run/l3b/server.key}
+  auth:
+    mode: enabled
+    identity_providers:
+      - {type: file, path: /run/l3b/identities.yaml}
+    permissions_path: /run/l3b/permissions.yaml
+    authenticators:
+      - type: x509
+        config: {ca_sources: [/run/l3b/ca.pem]}
+
+modules:
+  route:
+    instance_id: 0
+    memory_requirements: 8MB
+  route-mpls:
+    instance_id: 0
+    memory_requirements: 8MB
+  decap:
+    instance_id: 0
+    memory_requirements: 8MB
+  dscp:
+    instance_id: 0
+    memory_requirements: 8MB
+  forward:
+    instance_id: 0
+    memory_requirements: 8MB
+  nat64:
+    instance_id: 0
+    memory_requirements: 8MB
+  pdump:
+    instance_id: 0
+    memory_requirements: 8MB
+  acl:
+    instance_id: 0
+    memory_requirements: 16MB
+  fwstate:
+    instance_id: 0
+    memory_requirements: 16MB
+  mirror:
+    instance_id: 0
+    memory_requirements: 8MB
+  blackhole:
+    instance_id: 0
+    memory_requirements: 8MB
+  l3b:
+    instance_id: 0
+    memory_requirements: 16MB
+    policy: {session_default_slots: 64, max_session_slots: 64}
+  unrdup:
+    instance_id: 0
+    memory_requirements: 4MB
+
+devices:
+  plain:
+    instance_id: 0
+    memory_requirements: 8MB
+  vlan:
+    instance_id: 0
+    memory_requirements: 8MB
