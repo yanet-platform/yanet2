@@ -135,14 +135,18 @@ func (m *SessionTable) FreeContext(ctx context.Context) error {
 		return err
 	}
 	owner := m.object.CpObject.Entity.Agent.Get()
+	defer cpconfig.DestroyReleasedContext(ctx, m.instance, owner)
+	return m.destroy()
+}
+
+func (m *SessionTable) destroy() error {
+	owner := m.object.CpObject.Entity.Agent.Get()
 	if phase := atomic.LoadUint32(&m.object.Retirement); phase != LayerLive && !Settled(m.object) {
-		cpconfig.DestroyReleasedContext(ctx, m.instance, owner)
 		return fmt.Errorf("session layer retirement interrupted")
 	}
 	if stale := m.object.Table.Stale.Get(); stale != nil {
 		for layer := m.object.Table.Head.Get(); layer != nil; layer = layer.Next.Get() {
 			if layer == stale {
-				cpconfig.DestroyReleasedContext(ctx, m.instance, owner)
 				return fmt.Errorf("overlapping session layers")
 			}
 		}
@@ -157,7 +161,7 @@ func (m *SessionTable) FreeContext(ctx context.Context) error {
 	}
 	cpconfig.FiniObject(&m.object.CpObject)
 	shmalloc.ContextFree(&owner.MemoryContext, unsafe.Pointer(m.object), unsafe.Sizeof(*m.object))
-	cpconfig.DestroyReleasedContext(ctx, m.instance, owner)
+
 	m.object = nil
 	return nil
 }

@@ -20,7 +20,8 @@
 #include "filter_lookup.h"
 #include "policy.h"
 #include "process.h"
-#include "reverse.h"
+#include "objects/l3b/dataplane/ownership.h"
+#include "lib/controlplane/config/zone.h"
 #include "sample.h"
 #include "set_mss.h"
 
@@ -30,7 +31,7 @@ l3b_bindings_ready(
 	const struct module_config *config, const struct module_ectx *context
 ) {
 	if (!config->destination_filter_rule_count) {
-		return !config->cp_module.object_count &&
+		return config->cp_module.object_count <= 1 &&
 		       !config->echo_group_count;
 	}
 	return ADDR_OF(&config->bindings) &&
@@ -208,15 +209,6 @@ l3b_transport_rule(
 	return config->counter_acquisition;
 }
 
-// Only the client and ports vary within a binding. The worker keeps them
-// before the frame until the selected L3B position consumes the handoff.
-struct reverse_handoff {
-	uintptr_t binding;
-	uint16_t client_port;
-	uint16_t service_port;
-	uint8_t client[16];
-};
-
 static bool
 l3b_take_reverse(
 	struct module_config *config,
@@ -238,13 +230,15 @@ l3b_take_reverse(
 		return false;
 	}
 	const struct l3b_binding *bindings = ADDR_OF(&config->bindings);
-	uintptr_t offset = proof->binding - (uintptr_t)bindings;
-	if (offset % sizeof(*bindings) ||
-	    offset / sizeof(*bindings) >=
-		    config->destination_filter_rule_count) {
+	struct cp_config_gen *gen = ADDR_OF(&context->abs_config_gen_ectx->cp_config_gen);
+	struct registry *modules = &gen->module_registry.entity_registry.registry;
+	if (proof->rule >= config->destination_filter_rule_count ||
+	    proof->module >= modules->capacity ||
+	    registry_get(modules, proof->module) !=
+		    &config->cp_module.entity.config_item) {
 		return false;
 	}
-	*rule = offset / sizeof(*bindings);
+	*rule = proof->rule;
 	uint32_t group = bindings[*rule].group;
 	const struct l3b_echo_group *groups = ADDR_OF(&config->echo_groups);
 	if (!groups || group >= config->echo_group_count) {
@@ -568,149 +562,6 @@ l3b_module_commit_ectx(
 	return classify_net6_resolve(
 		entity, &config->classifier_ip6.dst_attr, &prepared->dst6
 	);
-}
-
-int
-l3b_bind_distributor(struct module_ectx *source, struct cp_module *module) {
-	(void)module;
-	struct l3b_distribution_context *link = source->abs_module_prepared;
-	struct chain_ectx *chain = source->abs_chain;
-	struct module_ectx **slots = chain_ectx_module_slots(chain);
-	bool downstream = false;
-	link->target = NULL;
-	for (uint64_t i = 0; i < chain->length; i++) {
-		struct module_ectx *ctx = ADDR_OF(slots + i);
-		if (ctx == source) {
-			downstream = true;
-		} else if (downstream &&
-			   !strcmp(ADDR_OF(&ctx->cp_module)->type, "l3b")) {
-			link->target = ctx;
-			break;
-		}
-	}
-	return 0;
-}
-
-// Release both locks before delivery. Only the ownership verdict escapes.
-static enum l3b_distribution
-l3b_query_owner(struct virtual_service *service, const struct l3s_key *key) {
-	struct l3b_session_table_object *table =
-		ADDR_OF(&service->session_table);
-	struct l3s_write read __attribute__((cleanup(l3s_release))) = {0};
-	uint64_t now;
-	if (!table || !l3s_begin(&table->table, key, &read) ||
-	    !l3b_now_ms(&now)) {
-		return L3B_INDETERMINATE;
-	}
-	const struct l3s_value *pin = l3s_discover(&read, now);
-	if (read.previous && (read.previous->sequence & 1)) {
-		return L3B_INDETERMINATE;
-	}
-	return pin ? L3B_OWNED : L3B_NOT_OWNED;
-}
-
-bool
-l3b_distribution_ready(const struct module_ectx *source) {
-	const struct l3b_distribution_context *linkage =
-		source->abs_module_prepared;
-	struct module_ectx *target = linkage->target;
-	if (!target || !target->abs_cp_module || !source->abs_config_gen_ectx ||
-	    target->abs_config_gen_ectx != source->abs_config_gen_ectx ||
-	    strcmp(target->abs_cp_module->type, "l3b") != 0) {
-		return false;
-	}
-	struct module_config *config = container_of(
-		target->abs_cp_module, struct module_config, cp_module
-	);
-	return l3b_bindings_ready(config, target) &&
-	       (!config->echo_group_count || ADDR_OF(&config->echo_groups));
-}
-
-enum l3b_distribution
-l3b_distribute_error(
-	struct module_ectx *source,
-	struct packet *packet,
-	const struct l3b_quote *quote
-) {
-	if (!l3b_distribution_ready(source)) {
-		return L3B_UNPROVABLE;
-	}
-	const struct l3b_distribution_context *linkage =
-		source->abs_module_prepared;
-	struct module_ectx *target = linkage->target;
-	struct module_config *config = container_of(
-		target->abs_cp_module, struct module_config, cp_module
-	);
-	if (memcmp(config->incarnation, quote->module_incarnation, 32)) {
-		return L3B_STALE;
-	}
-	const struct l3b_binding *bindings = ADDR_OF(&config->bindings);
-	const struct l3b_echo_group *groups = ADDR_OF(&config->echo_groups);
-	uint32_t match = CLASSIFY_RULE_INVALID;
-	size_t width = quote->family == 4 ? 4 : 16;
-	for (uint32_t idx = 0; idx < config->destination_filter_rule_count;
-	     idx++) {
-		const struct l3b_binding *binding = &bindings[idx];
-		if (binding->group >= config->echo_group_count) {
-			return L3B_UNPROVABLE;
-		}
-		const struct l3b_echo_group *group = groups + binding->group;
-		if (group->family != quote->family ||
-		    memcmp(group->address, quote->vip, width) ||
-		    (binding->protocol && binding->protocol != quote->protocol
-		    ) ||
-		    (binding->port_present &&
-		     binding->port != quote->service_port)) {
-			continue;
-		}
-		if (match != CLASSIFY_RULE_INVALID) {
-			return L3B_AMBIGUOUS;
-		}
-		match = idx;
-	}
-	if (match == CLASSIFY_RULE_INVALID) {
-		return L3B_ABSENT;
-	}
-	uint64_t link = ADDR_OF(&config->rule_object_links)[match];
-	struct virtual_service *service =
-		l3b_module_ectx_virtual_service(target, link, NULL);
-	if (!service) {
-		return L3B_UNPROVABLE;
-	}
-	struct l3b_virtual_service_object *object = container_of(
-		service, struct l3b_virtual_service_object, virtual_service
-	);
-	if (memcmp(object->incarnation, quote->vs_incarnation, 32)) {
-		return L3B_STALE;
-	}
-	struct l3s_key key = {
-		.family = quote->family, .transport = quote->protocol
-	};
-	memcpy(key.src_addr, quote->client, width);
-	memcpy(key.dst_addr, quote->vip, width);
-	if (!(service->flags & L3B_FLAG_PURE_L3)) {
-		key.ports_present = 1;
-		key.src_port = quote->client_port;
-		key.dst_port = quote->service_port;
-	}
-	enum l3b_distribution ownership = l3b_query_owner(service, &key);
-	if (ownership != L3B_OWNED) {
-		return ownership;
-	}
-	struct reverse_handoff *proof = (void *)(packet + 1);
-	if (packet_data_offset(packet) <
-	    sizeof(*packet) + offsetof(struct reverse_handoff, client) +
-		    width) {
-		return L3B_UNPROVABLE;
-	}
-	proof->binding = (uintptr_t)&bindings[match];
-	proof->client_port = key.src_port;
-	proof->service_port = key.dst_port;
-	memcpy(proof->client, key.src_addr, width);
-	packet->flags |=
-		1u << (key.transport == IPPROTO_TCP ? PACKET_FLAG_REVERSE_TCP
-						    : PACKET_FLAG_REVERSE_UDP);
-	return L3B_OWNED;
 }
 
 struct module *

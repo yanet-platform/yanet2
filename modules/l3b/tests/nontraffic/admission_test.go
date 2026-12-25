@@ -64,7 +64,7 @@ func Test_Director_L3BNontrafficAdmission(t *testing.T) {
 					Devices:     []string{"port0"},
 					DeviceTypes: []string{"plain"},
 					Modules:     []string{"l3b"},
-					ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table"},
+					ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table", "l3b_ownership"},
 				})
 				require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), nil, cpconfig.WithDelivery(dataplane.Deliver)))
 				files, err := filepath.Glob(filepath.Join(directory, "*"))

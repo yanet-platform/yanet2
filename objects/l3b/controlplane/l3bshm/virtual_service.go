@@ -373,7 +373,7 @@ func BuildPolicy(owner *agent.Agent, record *layout.L3bVirtualServiceObject, key
 	}
 	counts, ok := shmalloc.AllocArray[uint64](&record.CpObject.Entity.MemoryContext, uint64(len(rules))*2)
 	if !ok {
-		_ = aclshm.FreeConfig(module)
+		aclshm.FreePolicy((*layout.AclModuleConfig)(unsafe.Pointer(module)))
 		return shmalloc.ErrNoMemory
 	}
 	clear(counts)
@@ -386,6 +386,24 @@ func BuildPolicy(owner *agent.Agent, record *layout.L3bVirtualServiceObject, key
 func FreePolicy(record *layout.L3bVirtualServiceObject) {
 	if config := record.PolicyConfig.Get(); config != nil {
 		shmalloc.FreeArray(&record.CpObject.Entity.MemoryContext, unsafe.Slice(record.PolicyCounts.Get(), config.TargetCount*2))
-		_ = aclshm.FreeConfig(&config.CpModule)
+		aclshm.FreePolicy(config)
+	}
+}
+
+// FreeBatch releases retired services before their separately retired tables.
+func FreeBatch(batch cpconfig.Retirement, object *layout.CpObject) bool {
+	if !batch.Take(&object.Entity) {
+		return false
+	}
+	switch shm.String(object.Type[:]) {
+	case VirtualServiceObjectType:
+		m := VirtualService{object: (*layout.L3bVirtualServiceObject)(unsafe.Pointer(object))}
+		m.destroy()
+		return true
+	case SessionTableObjectType:
+		m := SessionTable{object: (*layout.L3bSessionTableObject)(unsafe.Pointer(object))}
+		return m.destroy() == nil
+	default:
+		return false
 	}
 }

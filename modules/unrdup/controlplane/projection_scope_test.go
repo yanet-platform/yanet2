@@ -33,7 +33,7 @@ func Test_Unrdup_ProjectionScope(t *testing.T) {
 		{name: "retired by deletion", remove: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dataplane := nativetest.NewDataplane(t, nativetest.Config{Modules: []string{"unrdup"}, CPMemory: 64 << 20})
+			dataplane := nativetest.NewDataplane(t, nativetest.Config{Modules: []string{"unrdup"}, ObjectTypes: []string{"l3b_ownership"}, CPMemory: 64 << 20})
 			instance := dataplane.Instance()
 			owner, err := agent.Attach(instance, "unrdup", 16<<20)
 			require.NoError(t, err)
@@ -98,7 +98,7 @@ func Test_Unrdup_RevisionRequired(t *testing.T) {
 		{name: "delete archive", archived: true, remove: true, want: codes.NotFound},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dataplane := nativetest.NewDataplane(t, nativetest.Config{Modules: []string{"unrdup"}})
+			dataplane := nativetest.NewDataplane(t, nativetest.Config{Modules: []string{"unrdup"}, ObjectTypes: []string{"l3b_ownership"}})
 			owner, err := agent.Attach(dataplane.Instance(), "unrdup", 8<<20)
 			require.NoError(t, err)
 			backend := unrdup.NewBackend(owner, cpconfig.WithDelivery(dataplane.Deliver))
@@ -158,7 +158,7 @@ func Test_Unrdup_ProjectionLifetime(t *testing.T) {
 			name = "new owner"
 		}
 		t.Run(name, func(t *testing.T) {
-			dataplane := nativetest.NewDataplane(t, nativetest.Config{Modules: []string{"unrdup"}, CPMemory: 64 << 20})
+			dataplane := nativetest.NewDataplane(t, nativetest.Config{Modules: []string{"unrdup"}, ObjectTypes: []string{"l3b_ownership"}, CPMemory: 64 << 20})
 			instance := dataplane.Instance()
 			owner, err := agent.Attach(instance, "unrdup", 16<<20)
 			require.NoError(t, err)

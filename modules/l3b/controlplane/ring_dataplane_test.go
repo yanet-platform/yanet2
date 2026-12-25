@@ -42,7 +42,7 @@ func Test_L3B_RingGoWriterAndCReader(t *testing.T) {
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
 		CPMemory: uint64(128 * datasize.MB), DPMemory: uint64(64 * datasize.MB),
 		Devices: []string{"port0"}, DeviceTypes: []string{"plain"},
-		Modules: []string{"l3b", "forward"}, ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table"},
+		Modules: []string{"l3b", "forward"}, ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table", "l3b_ownership"},
 	})
 	owner, err := agent.Attach(dataplane.Instance(), "l3b", uint64(64*datasize.MB))
 	require.NoError(t, err)

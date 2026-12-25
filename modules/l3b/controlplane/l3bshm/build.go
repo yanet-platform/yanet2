@@ -335,3 +335,12 @@ func buildDestination(config *layout.ModuleConfig, rules []DestinationFilterRule
 	}
 	return nil
 }
+
+// FreeBatch releases a retired module under the publisher's owner hold.
+func FreeBatch(batch cpconfig.Retirement, module *layout.CpModule) bool {
+	if !batch.Take(&module.Entity) {
+		return false
+	}
+	destroy((*layout.ModuleConfig)(unsafe.Pointer(module)))
+	return true
+}

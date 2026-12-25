@@ -1,9 +1,8 @@
 package unrdup
 
 import (
-	"sync"
-
 	"github.com/yanet-platform/xnetip"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
@@ -16,7 +15,7 @@ const moduleType = "unrdup"
 
 // backend publishes revisioned projections in shared memory without cgo.
 type backend struct {
-	mu        sync.Mutex
+	writer    *semaphore.Weighted
 	retired   []*layout.CpModule
 	withdrawn map[[32]byte]bool
 	agent     *agent.Agent
@@ -39,6 +38,7 @@ func NewBackendWithHistory(owner *agent.Agent, history map[[32]byte]bool, option
 	}
 	return &backend{
 		agent:     owner,
+		writer:    semaphore.NewWeighted(1),
 		withdrawn: history,
 		options:   options,
 	}

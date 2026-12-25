@@ -20,7 +20,7 @@ import (
 
 // Test_L3b_HashVectors observes every bit of the selector through the outer destination.
 func Test_L3b_HashVectors(t *testing.T) {
-	h := nativetest.NewDataplane(t, nativetest.Config{Devices: []string{"port0"}, DeviceTypes: []string{"plain"}, Modules: []string{"l3b", "forward", "decap"}, ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table"}})
+	h := nativetest.NewDataplane(t, nativetest.Config{Devices: []string{"port0"}, DeviceTypes: []string{"plain"}, Modules: []string{"l3b", "forward", "decap"}, ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table", "l3b_ownership"}})
 	a := attachTestAgent(t, h, "hash", l3bMemSize)
 	env := compatEnv{h: h, agent: a}
 	servers := make([]objectshm.RealServer, 2)

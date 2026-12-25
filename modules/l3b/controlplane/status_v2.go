@@ -350,7 +350,12 @@ func (m *ModulePublisher) GetVirtualServiceStatus(ctx context.Context, request *
 	if err := m.admit(ctx, func(wait context.Context) error { return m.state.Acquire(wait, 1) }); err != nil {
 		return nil, err
 	}
-	defer m.state.Release(1)
+	stateHeld := true
+	defer func() {
+		if stateHeld {
+			m.state.Release(1)
+		}
+	}()
 	// A current generation does not pin retired tables.
 	retained := request.Incarnation != nil && len(request.Cursor) == 0 && len(m.cleanupPages) != 0
 	generation, err := m.pinPublished(ctx, retained)
@@ -464,6 +469,15 @@ func (m *ModulePublisher) GetVirtualServiceStatus(ctx context.Context, request *
 		sampleIndex(generation.Gen, object, nil) == 0 || !result.MatchesCohort(cohort)) {
 		result = nil
 	}
+	result.SetReadiness(runtime, view.SelectionActive(now), adoption)
+	// Observations replace Checks, but a sequence gap changes the stream in place.
+	var health *healthStream
+	if stream := m.health[name]; stream != nil {
+		snapshot := *stream
+		health = &snapshot
+	}
+	stateHeld = false
+	m.state.Release(1)
 	left := m.policy.CounterCells
 	counters := counterSource{publication: publication}
 	if generation.Gen.ConfigGenEctxCount <= uint64(left) {
@@ -474,14 +488,13 @@ func (m *ModulePublisher) GetVirtualServiceStatus(ctx context.Context, request *
 		source, _ := counters.Reserve(&left, m.policy, len(metrics))
 		page.Groups = append(page.Groups, source.Group("vs", metrics...))
 	}
-	result.SetReadiness(runtime, view.SelectionActive(now), adoption)
 	end, used := start, proto.Size(page)
 	for end < total && end-start < min(limit, m.policy.ScanSteps) {
 		source, fits := counters.Reserve(&left, m.policy, len(realMetrics))
 		if !fits {
 			break
 		}
-		row := view.RealStatus(end, now, publication, published, m.health[name])
+		row := view.RealStatus(end, now, publication, published, health)
 		group := source.Real(row.Real)
 		used += statusField(proto.Size(row)) + statusField(proto.Size(group))
 		if !m.statusFits(used, end+1, total) {

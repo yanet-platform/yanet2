@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"unsafe"
 
@@ -207,7 +208,8 @@ func (m *ModulePublisher) listAccepted(ctx context.Context, kind pb.Kind, parent
 	if err := m.acquire(ctx); err != nil {
 		return nil, err
 	}
-	defer m.release()
+	release := sync.OnceFunc(m.release)
+	defer release()
 	generation, err := m.pin(ctx, false)
 	if err != nil {
 		return nil, err
@@ -229,7 +231,7 @@ func (m *ModulePublisher) listAccepted(ctx context.Context, kind pb.Kind, parent
 			return nil, status.Error(codes.Aborted, "stale service filter")
 		}
 	}
-	return m.inventory(kind, parent, cursor, records)
+	return m.inventory(kind, parent, cursor, records, release)
 }
 
 func validSessionLayers(table *layout.L3bSessionTableObject, front *layout.Fwmap, workers uint64, slots uint32) bool {
@@ -591,6 +593,7 @@ type recordCandidate struct {
 }
 
 type virtualUpdate struct {
+	Domain      string
 	Grant       []byte
 	Observation *healthStream
 	Sample      *adaptiveState
@@ -683,7 +686,8 @@ func (m *ModulePublisher) publishVirtual(ctx context.Context, generation *zone.G
 	attempt := update.Attempt
 	candidate := recordCandidate{Options: m.publicationOptions(ctx, generation, update.Grant)}
 	if attempt != nil {
-		candidate.Options = append(candidate.Options, cpconfig.WithInstallCheck(attempt.CheckLocked))
+		candidate.Options = append(candidate.Options, cpconfig.WithInstallCheck(attempt.CheckLocked),
+			cpconfig.WithInstallReservation(attempt.ReserveOwner, attempt.ReleaseOwner))
 	}
 	service, slots, states, decodeErr := pb.DecodeVirtualServiceExport(body)
 	if decodeErr != nil || service.GetName() != name || service.Validate() != nil {
@@ -703,7 +707,16 @@ func (m *ModulePublisher) publishVirtual(ctx context.Context, generation *zone.G
 	if stream == nil {
 		stream = m.health[name]
 	}
-	view, buildErr := m.projectVirtual(service, slots, states, incarnation, stream)
+	if stream != nil && update.Domain == "" {
+		m.state.Release(1)
+		domain, err := dataplaneClockDomain()
+		_ = m.state.Acquire(context.Background(), 1)
+		if err != nil {
+			return nil, err
+		}
+		update.Domain = domain
+	}
+	view, buildErr := m.projectVirtual(service, slots, states, incarnation, stream, update.Domain)
 	if buildErr != nil {
 		return nil, buildErr
 	}
@@ -741,6 +754,11 @@ func (m *ModulePublisher) publishVirtual(ctx context.Context, generation *zone.G
 	}
 	rollback := func(object *layout.CpObject, label string) {
 		if err == nil {
+			return
+		}
+		if update.Sample != nil {
+			// recompute drains this queue without holding state across ConfigLock.
+			m.retireObject(object)
 			return
 		}
 		if release := objectshm.FreeRetired(ctx, m.owner.Instance, object); release != nil {
@@ -833,11 +851,16 @@ func (m *ModulePublisher) publishVirtual(ctx context.Context, generation *zone.G
 	if attempt != nil {
 		// Health may supersede this sample while its private ring is built.
 		m.release()
+	} else if update.Sample != nil {
+		m.state.Release(1)
 	}
 	indexes, selector, buildErr := configureSelector(previous, service, identities, weights, storage)
+	if update.Sample != nil && attempt == nil {
+		_ = m.state.Acquire(context.Background(), 1)
+	}
 	if attempt != nil {
 		_ = m.lock(context.Background())
-		if m.adaptive[name] != attempt.Prior() || m.selectors[name] != previous {
+		if m.adaptive[name] != attempt.Prior() || m.selectors[name] != previous || m.health[name] != stream {
 			return nil, errIncomplete
 		}
 		if err := attempt.Check(ctx); err != nil {

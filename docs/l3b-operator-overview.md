@@ -5,6 +5,15 @@ Comparisons refer to Linux v6.12 IPVS and the pinned historical YANET1 revision
 in the [MVP specification](l3b-mvp-spec.md), not universal compatibility with
 current YANET1. The contracts below own the full rules.
 
+## Upgrading to module ABI 80
+
+Rebuild the dataplane, plugins, native shared-memory views and standalone
+CGO clients together. Stop all attached processes before replacing the old
+shared memory, then restart them with matching builds. Load the
+`l3b_ownership` object type alongside the VS and session table types.
+Bound unrdup checks ownership independently of pipeline order. The pipeline
+still controls delivery to L3B and any intervening ACL.
+
 ## Configuration objects
 
 A virtual service(VS) has a VIP,protocol/port selector and real servers with
@@ -146,10 +155,13 @@ and announcer on the same host, boot and Linux time namespace. Health deadlines
 and unrdup budgets use absolute CLOCK_BOOTTIME values. Deployment must enforce
 this: the director does not compare the processes' time namespaces.
 
-Within one run, unrdup remembers up to 131072 retired service IDs across all
-configuration names. Deleting a configuration does not restore its budget.
+During one control plane run, unrdup remembers up to 131072 retired service
+IDs across all configuration names. Deleting a configuration does not restore
+its budget.
 An update or deletion that exceeds this limit fails with `ResourceExhausted`
-and leaves the current configuration in place. Only a cold start clears the IDs.
+and leaves the current configuration in place. A control plane restart or a
+cold start clears the retired ID history. On warm attach, active services
+retain their budgets in shared memory.
 
 If `GetHealthOutcome` cannot recover a lost acknowledgement because the result
 has expired, the checker must open a new stream and submit a complete view.

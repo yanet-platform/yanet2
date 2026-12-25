@@ -13,6 +13,7 @@ import (
 	"unsafe"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
@@ -92,6 +93,7 @@ var errSampleBusy = errors.New("previous WLC request still active")
 
 // The generation pin protects the contexts; the table's links can still move.
 type sampleContext struct {
+	ownerHeld            bool
 	Ticket, GenerationID uint64
 	owner                *agent.Agent
 	Generation           *layout.CpConfigGen
@@ -187,14 +189,34 @@ func (m *sampleContext) Capture(ctx context.Context, owner *agent.Agent, generat
 	return m.Check(ctx)
 }
 
-// Installation holds only GenLock. The publisher checks ownership under AgentLock before installation.
+// Installation already holds GenLock. Never wait for the opposite lock order.
+func (m *sampleContext) ReserveOwner() error {
+	control := m.owner.Instance.Cp
+	if !atomic.CompareAndSwapUint32(&control.AgentLock.Locked, 0, 1) {
+		return errIncomplete
+	}
+	m.ownerHeld = true
+	if !agent.IsCurrent(control, m.owner.Agent) {
+		return errIncomplete
+	}
+	return nil
+}
+
+func (m *sampleContext) ReleaseOwner() {
+	if m.ownerHeld {
+		m.ownerHeld = false
+		shm.UnlockSpin(&m.owner.Instance.Cp.AgentLock.Locked)
+	}
+}
+
 func (m *sampleContext) CheckLocked() error {
 	control, dp := m.owner.Instance.Cp, m.owner.Instance.Dp
 	if control.CpConfigGen.Load() != m.Generation ||
 		!m.prior.RingCurrent() || m.prior.Record().VirtualService.SessionTable.Get() != m.table ||
-		m.table.Table.Head.Load() != m.front || m.front.Next.Load() != m.back || (m.back != nil && m.back.IndexSize != m.backSize) ||
+		m.table.Table.Head.Load() != m.front || m.front.Next.Load() != m.back || m.front.IndexSize != m.frontSize ||
+		(m.back != nil && (m.back.IndexSize != m.backSize || m.back.Next.Load() != nil)) ||
 		dp.WorkerCount != uint64(len(m.workers)) || m.Generation.ConfigGenEctxCount != dp.WorkerCount ||
-		dp.Workers.IsNil() || m.Generation.ConfigGenEctxs.IsNil() || !validSessionLayers(m.table, m.front, dp.WorkerCount, m.frontSize) ||
+		dp.Workers.IsNil() || m.Generation.ConfigGenEctxs.IsNil() || m.table.WorkerCursors.IsNil() || uint64(m.table.WorkerCount) != dp.WorkerCount ||
 		uint64(m.prior.Record().SampleCount) != dp.WorkerCount || m.prior.Record().Samples.Get() != unsafe.SliceData(m.slots) {
 		return errIncomplete
 	}
@@ -212,19 +234,31 @@ func (m *sampleContext) CheckLocked() error {
 	return nil
 }
 
-func (m *sampleContext) Check(ctx context.Context) error {
-	control := m.owner.Instance.Cp
-	if !m.owner.Instance.LockContext(ctx, &control.AgentLock.Locked) {
-		return ctx.Err()
+func lockSample(ctx context.Context, owner *agent.Agent) error {
+	control := owner.Instance.Cp
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	defer shm.UnlockSpin(&control.AgentLock.Locked)
-	if !agent.IsCurrent(control, m.owner.Agent) {
+	if !atomic.CompareAndSwapUint32(&control.AgentLock.Locked, 0, 1) {
 		return errIncomplete
 	}
-	if !m.owner.Instance.LockContext(ctx, &control.GenLock.Locked) {
-		return ctx.Err()
+	if !agent.IsCurrent(control, owner.Agent) || !atomic.CompareAndSwapUint32(&control.GenLock.Locked, 0, 1) {
+		shm.UnlockSpin(&control.AgentLock.Locked)
+		return errIncomplete
 	}
-	defer shm.UnlockSpin(&control.GenLock.Locked)
+	return nil
+}
+
+func (m *sampleContext) Check(ctx context.Context) error {
+	// Layer geometry is immutable. CheckLocked revalidates the linked pair.
+	if m.table.Table.Head.Load() != m.front || !validSessionLayers(m.table, m.front, uint64(len(m.workers)), m.frontSize) {
+		return errIncomplete
+	}
+	if err := lockSample(ctx, m.owner); err != nil {
+		return err
+	}
+	defer shm.UnlockSpin(&m.owner.Instance.Cp.AgentLock.Locked)
+	defer shm.UnlockSpin(&m.owner.Instance.Cp.GenLock.Locked)
 	return m.CheckLocked()
 }
 
@@ -335,6 +369,7 @@ func (m *sampleContext) Counts() ([]big.Int, error) {
 // RecomputeWLC samples only active WLC services. External rounds must run
 // concurrently with this call, including on workers without input packets.
 func (m *ModulePublisher) RecomputeWLC(ctx context.Context) error {
+	domain, domainErr := dataplaneClockDomain()
 	if !m.tryAcquire() {
 		return errIncomplete
 	}
@@ -361,17 +396,31 @@ func (m *ModulePublisher) RecomputeWLC(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		failures = errors.Join(failures, m.recompute(ctx, name))
+		if m.health[name] != nil && domainErr != nil {
+			failures = errors.Join(failures, domainErr)
+			continue
+		}
+		failures = errors.Join(failures, m.recompute(ctx, name, domain))
 	}
 	return failures
 }
 
-func (m *ModulePublisher) recompute(ctx context.Context, name string) error {
+func (m *ModulePublisher) recompute(ctx context.Context, name, domain string) error {
 	generation, err := m.pin(ctx, true)
 	if err != nil {
 		return err
 	}
-	defer m.finishWrite(ctx, generation)
+	defer func() {
+		// Keep the writer and owner hold while readers use the published state.
+		m.state.Release(1)
+		generation.ReleaseContext(ctx)
+		batch := cpconfig.Retired(ctx, m.owner.Instance, m.owner.Agent, m.retired, m.retiredObjects)
+		_ = m.state.Acquire(context.Background(), 1)
+		m.reclaim(batch)
+		m.state.Release(1)
+		cpconfig.DestroyReleasedContext(ctx, m.owner.Instance, m.owner.Agent)
+		_ = m.state.Acquire(context.Background(), 1)
+	}()
 	gen := generation.Gen
 	view, record, err := m.virtualView(generation, name)
 	if err != nil {
@@ -388,10 +437,11 @@ func (m *ModulePublisher) recompute(ctx context.Context, name string) error {
 	var attempt *sampleContext
 	publish := func(next *adaptiveState) error {
 		body := view.Export
-		_, err := m.publishVirtual(ctx, generation, name, record.Incarnation[:], body, virtualUpdate{Sample: next, Attempt: attempt})
+		_, err := m.publishVirtual(ctx, generation, name, record.Incarnation[:], body, virtualUpdate{Sample: next, Attempt: attempt, Domain: domain})
 		return err
 	}
 	prior := m.adaptive[name]
+	stream := m.health[name]
 	if !prior.Matches(record, m.selectors[name]) || !prior.HasInput(input) || record.CpObject.Entity.Agent.Get() != m.owner.Agent {
 		return publish(&adaptiveState{input: input, inputPublication: nextPublicationID(m.owner.Instance.Dp.InstanceIdx, gen)})
 	}
@@ -430,7 +480,7 @@ func (m *ModulePublisher) recompute(ctx context.Context, name string) error {
 			m.serial++
 		}
 	}
-	if errors.Is(sampleErr, errSampleObsolete) || m.adaptive[name] != prior || !prior.Matches(record, m.selectors[name]) {
+	if errors.Is(sampleErr, errSampleObsolete) || m.health[name] != stream || m.adaptive[name] != prior || !prior.Matches(record, m.selectors[name]) {
 		return errIncomplete
 	}
 	if ctx.Err() == nil && (errors.Is(sampleErr, errIncomplete) || errors.Is(sampleErr, errSamplePending)) {
@@ -565,18 +615,11 @@ func sameWeights(active map[string]uint32, calculated []wlc.Weight) bool {
 }
 
 func (m *ModulePublisher) confirm(ctx context.Context, attempt *sampleContext, name string, next *adaptiveState) error {
-	control := m.owner.Instance.Cp
-	if !m.owner.Instance.LockContext(ctx, &control.AgentLock.Locked) {
-		return ctx.Err()
+	if err := lockSample(ctx, m.owner); err != nil {
+		return err
 	}
-	defer shm.UnlockSpin(&control.AgentLock.Locked)
-	if !agent.IsCurrent(control, m.owner.Agent) {
-		return errIncomplete
-	}
-	if !m.owner.Instance.LockContext(ctx, &control.GenLock.Locked) {
-		return ctx.Err()
-	}
-	defer shm.UnlockSpin(&control.GenLock.Locked)
+	defer shm.UnlockSpin(&m.owner.Instance.Cp.AgentLock.Locked)
+	defer shm.UnlockSpin(&m.owner.Instance.Cp.GenLock.Locked)
 	if attempt.CheckLocked() != nil || !next.Matches(m.adaptive[name].Record(), m.selectors[name]) {
 		return errIncomplete
 	}

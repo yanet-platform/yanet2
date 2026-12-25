@@ -84,3 +84,12 @@ func freeEndpointTables(port *layout.ClassifyAttrPort, joint *layout.ValueTable,
 	classify.FreeJoin(joint)
 	classify.FreeDecode(ruleMap)
 }
+
+// FreeBatch releases a retired module under the publisher's owner hold.
+func FreeBatch(batch cpconfig.Retirement, module *layout.CpModule) bool {
+	if !batch.Take(&module.Entity) {
+		return false
+	}
+	destroy(configOf(module))
+	return true
+}

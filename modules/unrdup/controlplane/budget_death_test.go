@@ -168,7 +168,7 @@ func Test_Unrdup_BudgetOwnerDeath(t *testing.T) {
 			directory := t.TempDir()
 			t.Setenv(nativetest.KeepEnv, directory)
 			dataplane := nativetest.NewDataplane(t, nativetest.Config{
-				Workers: 1, CPMemory: 128 << 20, Modules: []string{"unrdup"},
+				Workers: 1, CPMemory: 128 << 20, Modules: []string{"unrdup"}, ObjectTypes: []string{"l3b_ownership"},
 				Devices: []string{"port0"}, DeviceTypes: []string{"plain"},
 			})
 			files, err := os.ReadDir(directory)

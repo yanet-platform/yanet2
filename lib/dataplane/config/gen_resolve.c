@@ -373,7 +373,6 @@ chain_ectx_resolve_absolutes(
 	for (uint64_t idx = 0; idx < chain_ectx->length; ++idx) {
 		struct module_ectx *module_ectx = ADDR_OF(module_slots + idx);
 		chain_ectx->abs_modules[idx] = module_ectx;
-		module_ectx->abs_chain = chain_ectx;
 		int rc = module_ectx_resolve_absolutes(module_ectx, verdict);
 		if (rc != 0) {
 			return rc;

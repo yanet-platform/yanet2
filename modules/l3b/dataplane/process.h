@@ -3,7 +3,7 @@
 #include "config.h"
 
 #include <string.h>
-#include <time.h>
+#include "objects/l3b/dataplane/clock.h"
 
 #include <netinet/ip_icmp.h>
 
@@ -980,17 +980,6 @@ l3b_real_ring_select(
 	}
 
 	return L3B_SELECTOR_FAILURE;
-}
-
-static inline bool
-l3b_now_ms(uint64_t *milliseconds) {
-	struct timespec now;
-	if (clock_gettime(CLOCK_BOOTTIME, &now) != 0 || now.tv_sec < 0 ||
-	    (uint64_t)now.tv_sec > (UINT64_MAX - 999) / 1000) {
-		return false;
-	}
-	*milliseconds = (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
-	return true;
 }
 
 static inline bool

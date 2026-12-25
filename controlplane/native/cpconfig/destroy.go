@@ -131,3 +131,58 @@ func DestroyReleasedContext(ctx context.Context, instance *zone.Instance, owner 
 	defer shm.UnlockSpin(&cp.AgentLock.Locked)
 	teardown.SweepAgentsLocked(cp)
 }
+
+// Retirement records unreferenced entities of a serialized writer. The writer
+// keeps its PinOwner hold until all typed frees have finished.
+type Retirement struct {
+	ready map[*layout.CpEntity]bool
+}
+
+// Retired rechecks unpublished candidates together. An entity still referenced
+// during the first pass can wait for the next publication.
+func Retired(ctx context.Context, instance *zone.Instance, owner *layout.Agent, modules []*layout.CpModule, objects []*layout.CpObject) Retirement {
+	var m Retirement
+	add := func(entity *layout.CpEntity) {
+		if entity.Agent.Get() == owner && atomic.LoadUint64(&entity.ConfigItem.Refcnt) == 0 {
+			if m.ready == nil {
+				m.ready = map[*layout.CpEntity]bool{}
+			}
+			m.ready[entity] = true
+		}
+	}
+	for _, module := range modules {
+		add(&module.Entity)
+	}
+	for _, object := range objects {
+		add(&object.Entity)
+	}
+	if len(m.ready) == 0 || owner == nil || owner.CpConfig.Get() != instance.Cp {
+		return Retirement{}
+	}
+	cp := instance.Cp
+	lock := shm.LockPidWhile(&cp.ConfigLock, int32(os.Getpid()), func() bool { return ctx.Err() == nil })
+	if lock == nil {
+		return Retirement{}
+	}
+	defer lock.Unlock()
+	if !atomic.CompareAndSwapUint32(&cp.AgentLock.Locked, 0, 1) && !instance.LockContext(ctx, &cp.AgentLock.Locked) {
+		return Retirement{}
+	}
+	defer shm.UnlockSpin(&cp.AgentLock.Locked)
+	for entity := range m.ready {
+		if entity.Agent.Get() != owner || atomic.LoadUint64(&entity.ConfigItem.Refcnt) != 0 {
+			delete(m.ready, entity)
+		}
+	}
+	teardown.SweepAgentsLocked(cp)
+	return m
+}
+
+// Take authorizes a single typed free outside the publication locks.
+func (m Retirement) Take(entity *layout.CpEntity) bool {
+	if !m.ready[entity] {
+		return false
+	}
+	delete(m.ready, entity)
+	return true
+}

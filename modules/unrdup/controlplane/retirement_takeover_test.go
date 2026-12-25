@@ -21,8 +21,8 @@ import (
 // but preserves all retired identities when a client reconnects.
 func Test_Unrdup_RetirementAfterReconnect(t *testing.T) {
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
-		CPMemory:    64 << 20,
-		Modules:     []string{"unrdup"},
+		CPMemory: 64 << 20,
+		Modules:  []string{"unrdup"}, ObjectTypes: []string{"l3b_ownership"},
 		Devices:     []string{"port0"},
 		DeviceTypes: []string{"plain"},
 	})

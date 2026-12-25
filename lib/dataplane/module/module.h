@@ -153,7 +153,8 @@
 // clone ingress and worker-shared fanout credit; retired configurations
 // retain management state without placement; the session layer
 // keeps retirement state.
-#define YANET_MODULE_ABI_VERSION 79
+// 80: module_ectx loses abs_chain; reverse ownership uses an object link.
+#define YANET_MODULE_ABI_VERSION 80
 
 // Symbol name a module .so exports carrying its compiled-against
 // YANET_MODULE_ABI_VERSION, as a uint32_t global.

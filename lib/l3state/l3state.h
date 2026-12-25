@@ -129,7 +129,8 @@ l3s_begin(
 	if (write->back && !(write->back_lock = l3s_lock(write->back, key))) {
 		return false;
 	}
-	return ATOMIC_ADDR_OF(&table->head) == write->front;
+	return ATOMIC_ADDR_OF(&table->head) == write->front &&
+	       ATOMIC_ADDR_OF(&write->front->next) == write->back;
 }
 
 static inline const struct l3s_value *

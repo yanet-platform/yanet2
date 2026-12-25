@@ -54,8 +54,8 @@ func publishBudgets(t *testing.T, wire bool, options ...cpconfig.UpdateOption) (
 func publishWithHistory(t *testing.T, wire bool, ids map[[32]byte]bool, options ...cpconfig.UpdateOption) (*unrdup.UnrdupService, *agent.Agent, *layout.UnrdupModuleConfig) {
 	t.Helper()
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
-		CPMemory:    64 << 20,
-		Modules:     []string{"unrdup"},
+		CPMemory: 64 << 20,
+		Modules:  []string{"unrdup"}, ObjectTypes: []string{"l3b_ownership"},
 		Devices:     []string{"port0"},
 		DeviceTypes: []string{"plain"},
 	})
@@ -73,6 +73,8 @@ func publishWithHistory(t *testing.T, wire bool, ids map[[32]byte]bool, options 
 	t.Cleanup(generation.Release)
 	record := (*layout.UnrdupModuleConfig)(unsafe.Pointer(generation.LookupModule("unrdup", "reverse")))
 	require.NotNil(t, record)
+	require.NotNil(t, generation.LookupObject("l3b_ownership", "reverse"))
+	require.EqualValues(t, 1, record.CpModule.ObjectCount)
 	require.Equal(t, created.Revision, record.Revision[:])
 	require.EqualValues(t, 2, record.ServiceCount)
 	require.NotNil(t, record.Services.Get())

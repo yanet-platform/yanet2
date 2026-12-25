@@ -31,7 +31,7 @@
 
 #include "filter_lookup.h"
 #include "lib/dataplane/packet/decap.h"
-#include "modules/l3b/dataplane/reverse.h"
+#include "objects/l3b/dataplane/ownership.h"
 
 #define UNRDUP_TUNNEL_TTL 64
 #define UNRDUP_IPV6_EXTENSION_LIMIT 8
@@ -1704,8 +1704,7 @@ new_module_unrdup() {
 	);
 	module->module.handler = unrdup_handle_packets;
 	module->module.commit_handler = unrdup_module_commit;
-	module->module.commit_ectx_handler = l3b_bind_distributor;
-	module->module.prepared_size = sizeof(struct l3b_distribution_context);
+	module->module.commit_ectx_handler = l3b_prepare_ownership;
 
 	return &module->module;
 }

@@ -127,7 +127,7 @@ func NewModulePublisher(owner *agent.Agent, options ...cpconfig.UpdateOption) *M
 		return m
 	}
 	defer generation.Release()
-	m.unavailable.Store(hasRetainedL3B(generation))
+	m.unavailable.Store(hasRetainedL3B(generation) || objectshm.ReserveOwnership(owner) != nil)
 	return m
 }
 
@@ -277,15 +277,19 @@ func (m *ModulePublisher) finishWrite(ctx context.Context, generation *zone.Gene
 	if ctx.Err() != nil {
 		return
 	}
+	m.reclaim(cpconfig.Retired(ctx, m.owner.Instance, m.owner.Agent, m.retired, m.retiredObjects))
+}
+
+func (m *ModulePublisher) reclaim(batch cpconfig.Retirement) {
 	m.retired = slices.DeleteFunc(m.retired, func(module *layout.CpModule) bool {
-		if l3bshm.FreeContext(ctx, m.owner.Instance, module) != nil {
+		if !l3bshm.FreeBatch(batch, module) {
 			return false
 		}
 		m.dropExport(&module.Entity)
 		return true
 	})
 	m.retiredObjects = slices.DeleteFunc(m.retiredObjects, func(object *layout.CpObject) bool {
-		if objectshm.FreeRetired(ctx, m.owner.Instance, object) != nil {
+		if !objectshm.FreeBatch(batch, object) {
 			return false
 		}
 		delete(m.policies, object)
@@ -508,7 +512,9 @@ func (m *ModulePublisher) publishModule(ctx context.Context, generation *zone.Ge
 		return nil, publicationError(err)
 	}
 	record := (*layout.ModuleConfig)(unsafe.Pointer(module))
+	m.state.Release(1)
 	body, err := proto.Marshal(config)
+	_ = m.state.Acquire(context.Background(), 1)
 	if err != nil {
 		m.retireModule(module)
 		return nil, publicationError(err)
@@ -556,7 +562,7 @@ func (m *ModulePublisher) publishModule(ctx context.Context, generation *zone.Ge
 		m.retireModule(module)
 		return nil, err
 	}
-	if err := cpconfig.UpdateModules(m.owner.Instance, []*layout.CpModule{module}, options...); err != nil {
+	if err := objectshm.PublishLinked(ctx, m.owner, generation, module, options...); err != nil {
 		m.dropExport(&module.Entity)
 		if cleanup := l3bshm.FreeContext(ctx, m.owner.Instance, module); cleanup != nil {
 			m.retireModule(module)
@@ -590,10 +596,10 @@ func moduleRecord(generation *zone.Generation, name string) (*layout.ModuleConfi
 		return nil, status.Error(codes.NotFound, name)
 	}
 	record := (*layout.ModuleConfig)(unsafe.Pointer(module))
-	if record.Incarnation == [32]byte{} || record.MutationToken == [32]byte{} || uint64(record.DestinationFilterRuleCount) != module.ObjectCount || (module.ObjectCount != 0 && module.Objects.Get() == nil) {
+	if record.Incarnation == [32]byte{} || record.MutationToken == [32]byte{} || uint64(record.DestinationFilterRuleCount)+1 != module.ObjectCount || (module.ObjectCount != 0 && module.Objects.Get() == nil) {
 		return nil, status.Error(codes.Unavailable, "inconsistent accepted module")
 	}
-	if record.EchoGroupCount > record.DestinationFilterRuleCount || (module.ObjectCount != 0 && (record.EchoGroupCount == 0 || record.EchoGroups.IsNil() || record.Bindings.IsNil())) {
+	if record.EchoGroupCount > record.DestinationFilterRuleCount || (record.DestinationFilterRuleCount != 0 && (record.EchoGroupCount == 0 || record.EchoGroups.IsNil() || record.Bindings.IsNil())) {
 		return nil, status.Error(codes.Unavailable, "missing module bindings")
 	}
 	return record, nil
@@ -606,7 +612,7 @@ func (m *ModulePublisher) retainedModule(ctx context.Context, generation *zone.G
 	}
 	module := &record.CpModule
 	config := new(pb.ModuleConfig)
-	if proto.Unmarshal(m.exportFor(&module.Entity), config) != nil || config.Name != name || config.Validate() != nil || config.Confirmed == nil || uint64(len(config.Confirmed.Members)) != module.ObjectCount {
+	if proto.Unmarshal(m.exportFor(&module.Entity), config) != nil || config.Name != name || config.Validate() != nil || config.Confirmed == nil || uint64(len(config.Confirmed.Members))+1 != module.ObjectCount {
 		return nil, nil, status.Error(codes.Unavailable, "invalid confirmed module export")
 	}
 	parents := make(map[string]*pb.ObjectRef, len(config.Services.GetMembers()))
@@ -625,7 +631,11 @@ func (m *ModulePublisher) retainedModule(ctx context.Context, generation *zone.G
 		excluded[string(vip)] = true
 	}
 	links := unsafe.Slice(module.Objects.Get(), module.ObjectCount)
-	for idx := range links {
+	last := &links[len(links)-1]
+	if !shm.Equal(last.Type[:], objectshm.OwnershipType) || !shm.Equal(last.Name[:], objectshm.OwnershipName) || generation.LookupObject(objectshm.OwnershipType, objectshm.OwnershipName) == nil {
+		return nil, nil, status.Error(codes.Unavailable, "invalid ownership link")
+	}
+	for idx := range links[:len(links)-1] {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, status.FromContextError(err).Err()
 		}
@@ -850,7 +860,7 @@ func (m *ModulePublisher) changeMembership(kind pb.Kind, parent *pb.ObjectRef, n
 	}
 }
 
-func (m *ModulePublisher) inventory(kind pb.Kind, parent *pb.ObjectRef, cursor []byte, limit int) (*pb.InventoryPage, error) {
+func (m *ModulePublisher) inventory(kind pb.Kind, parent *pb.ObjectRef, cursor []byte, limit int, release func()) (*pb.InventoryPage, error) {
 	var members []*pb.ObjectRef
 	var revision []byte
 	index := m.inventories[inventoryScope{kind: kind, parent: string(parent.GetIncarnation())}]
@@ -864,28 +874,34 @@ func (m *ModulePublisher) inventory(kind pb.Kind, parent *pb.ObjectRef, cursor [
 	if err != nil {
 		return nil, err
 	}
-	end := start
+	total := len(members)
+	members = slices.Clone(members[start : start+min(total-start, limit, m.policy.ScanSteps)])
+	retiring := make([]bool, len(members))
+	for idx, member := range members {
+		retiring[idx] = index.Retiring[member.Name]
+	}
+	release()
+
+	page := &pb.InventoryPage{}
+	if kind == pb.Kind_KIND_VIRTUAL_SERVICE {
+		page.MembershipRevision = bytes.Clone(revision)
+	}
 	remaining := m.policy.ResponseBytes - cursorOverhead - positionSize - 52
-	for end < len(members) && end-start < min(limit, m.policy.ScanSteps) {
-		remaining -= proto.Size(members[end]) + 6
-		if index.Retiring[members[end].Name] {
-			remaining -= len(members[end].Name) + 4
+	for idx, member := range members {
+		remaining -= proto.Size(member) + 6
+		if retiring[idx] {
+			remaining -= len(member.Name) + 4
 		}
 		if remaining < 0 {
 			break
 		}
-		end++
-	}
-	page := &pb.InventoryPage{Complete: end == len(members)}
-	if kind == pb.Kind_KIND_VIRTUAL_SERVICE {
-		page.MembershipRevision = bytes.Clone(revision)
-	}
-	for _, member := range members[start:end] {
-		if index.Retiring[member.Name] {
+		if retiring[idx] {
 			page.Retiring = append(page.Retiring, member.Name)
 		}
 		page.Members = append(page.Members, proto.CloneOf(member))
 	}
+	end := start + len(page.Members)
+	page.Complete = end == total
 	if !page.Complete {
 		page.NextCursor = m.positionCursor(inventoryCursor, kind, revision, end)
 	}

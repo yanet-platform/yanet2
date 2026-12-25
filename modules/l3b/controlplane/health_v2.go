@@ -221,6 +221,8 @@ func (m *healthStream) AcquireWriter(ctx context.Context) error {
 
 func (m *healthStream) ReleaseWriter() { m.writer.Release(1) }
 
+func (m *healthStream) SameWriter(other *healthStream) bool { return m.writer == other.writer }
+
 // Receipt lookups take only state and see the last committed sequence.
 func (m *ModulePublisher) admitHealth(ctx context.Context, id []byte, query bool) (*healthStream, error) {
 	var stream *healthStream
@@ -262,7 +264,7 @@ func dataplaneClockDomain() (string, error) {
 	return domain, nil
 }
 
-func (m *ModulePublisher) healthSnapshot(generation *zone.Generation, stream *healthStream, activation []byte) (*pb.SnapshotPage, []pb.AcceptedRealState, uint64, error) {
+func (m *ModulePublisher) healthSnapshot(generation *zone.Generation, stream *healthStream, activation []byte, domain string) (*pb.SnapshotPage, []pb.AcceptedRealState, uint64, error) {
 	view, record, err := m.virtualView(generation, stream.VS)
 	if err != nil {
 		return nil, nil, 0, err
@@ -271,8 +273,7 @@ func (m *ModulePublisher) healthSnapshot(generation *zone.Generation, stream *he
 	if !valid {
 		return nil, nil, 0, status.Error(codes.Aborted, "health activation changed")
 	}
-	domain, err := dataplaneClockDomain()
-	if err != nil || domain != stream.Domain {
+	if domain != stream.Domain {
 		return nil, nil, 0, status.Error(codes.Unavailable, "unknown checker clock domain")
 	}
 	now, err := objectshm.MonotonicMillis()
@@ -287,6 +288,10 @@ func (m *ModulePublisher) healthSnapshot(generation *zone.Generation, stream *he
 // OpenHealthStream fences the old stream with a disabled publication.
 func (m *ModulePublisher) OpenHealthStream(ctx context.Context, request *pb.OpenHealthStreamRequest) (*pb.OpenHealthStreamResponse, error) {
 	if err := m.validateRequest(request); err != nil {
+		return nil, err
+	}
+	domain, err := dataplaneClockDomain()
+	if err != nil {
 		return nil, err
 	}
 	stream, err := m.admitHealth(ctx, request.GetAssignmentId(), false)
@@ -304,14 +309,17 @@ func (m *ModulePublisher) OpenHealthStream(ctx context.Context, request *pb.Open
 		return nil, status.FromContextError(err).Err()
 	}
 	defer m.release()
-	_, err = m.publishHealth(ctx, &next, nil)
+	if m.health[stream.VS] != stream {
+		return nil, status.Error(codes.Aborted, "observation stream changed")
+	}
+	_, err = m.publishHealth(ctx, domain, &next, nil)
 	if err != nil {
 		return nil, err
 	}
 	return &pb.OpenHealthStreamResponse{StreamId: bytes.Clone(next.Stream), ValidForMs: next.Lease}, nil
 }
 
-func (m *ModulePublisher) publishHealth(ctx context.Context, next *healthStream, checks []*pb.CheckerEvidence) ([]byte, error) {
+func (m *ModulePublisher) publishHealth(ctx context.Context, domain string, next *healthStream, checks []*pb.CheckerEvidence) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, status.FromContextError(err).Err()
 	}
@@ -320,7 +328,7 @@ func (m *ModulePublisher) publishHealth(ctx context.Context, next *healthStream,
 		return nil, err
 	}
 	defer m.finishWrite(ctx, generation)
-	page, states, now, err := m.healthSnapshot(generation, next, next.Activation)
+	page, states, now, err := m.healthSnapshot(generation, next, next.Activation, domain)
 	if err != nil {
 		return nil, err
 	}
@@ -336,7 +344,7 @@ func (m *ModulePublisher) publishHealth(ctx context.Context, next *healthStream,
 	if publication == nil {
 		return nil, status.Error(codes.ResourceExhausted, "generation exhausted")
 	}
-	_, err = m.publishVirtual(ctx, generation, next.VS, page.GetAccepted().GetIncarnation(), page.GetChunk(), virtualUpdate{Observation: next})
+	_, err = m.publishVirtual(ctx, generation, next.VS, page.GetAccepted().GetIncarnation(), page.GetChunk(), virtualUpdate{Observation: next, Domain: domain})
 	if err != nil {
 		return nil, err
 	}
@@ -356,6 +364,18 @@ func (m *ModulePublisher) submitHealth(ctx context.Context, input healthInput) (
 	}
 	header := input.GetContext()
 	_, query := input.(*pb.GetHealthOutcomeRequest)
+	var digest [32]byte
+	if !query {
+		body, err := proto.MarshalOptions{Deterministic: true}.Marshal(input)
+		if err != nil {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+		digest = sha256.Sum256(append([]byte(input.ProtoReflect().Descriptor().FullName()), body...))
+	}
+	domain, err := dataplaneClockDomain()
+	if err != nil {
+		return nil, err
+	}
 	stream, err := m.admitHealth(ctx, header.GetAssignmentId(), query)
 	if err != nil {
 		return nil, err
@@ -376,17 +396,12 @@ func (m *ModulePublisher) submitHealth(ctx context.Context, input healthInput) (
 	if err != nil {
 		return nil, err
 	}
-	_, states, now, err := m.healthSnapshot(generation, stream, header.GetActivationId())
+	_, states, now, err := m.healthSnapshot(generation, stream, header.GetActivationId(), domain)
 	generation.ReleaseContext(ctx)
 	if err != nil {
 		return nil, err
 	}
 	sequence := header.GetSeq()
-	body, err := proto.MarshalOptions{Deterministic: true}.Marshal(input)
-	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
-	}
-	digest := sha256.Sum256(append([]byte(input.ProtoReflect().Descriptor().FullName()), body...))
 	if receipt, ok := stream.Receipts[sequence]; ok {
 		if !query && digest != receipt.Digest {
 			return nil, status.Error(codes.Aborted, "conflicting observation sequence")
@@ -438,7 +453,10 @@ func (m *ModulePublisher) submitHealth(ctx context.Context, input healthInput) (
 		return nil, status.FromContextError(err).Err()
 	}
 	defer m.release()
-	publication, err := m.publishHealth(ctx, &next, checks)
+	if m.health[stream.VS] != stream || stream.Gap || !stream.SameWriter(&next) {
+		return nil, status.Error(codes.Aborted, "observation stream changed")
+	}
+	publication, err := m.publishHealth(ctx, domain, &next, checks)
 	if err != nil {
 		return nil, err
 	}

@@ -22,10 +22,10 @@ import (
 	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
 )
 
-// moduleOwner attaches a native owner to a helper that knows both L3B object types.
+// moduleOwner attaches a native owner to a helper that knows all L3B object types.
 func moduleOwner(t *testing.T) (*agent.Agent, *nativetest.Dataplane) {
 	t.Helper()
-	dataplane := nativetest.NewDataplane(t, nativetest.Config{Modules: []string{"l3b"}, ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table"}, CPMemory: uint64(128 * datasize.MB)})
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{Modules: []string{"l3b"}, ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table", "l3b_ownership"}, CPMemory: uint64(128 * datasize.MB)})
 	owner, err := agent.Attach(dataplane.Instance(), "l3b", uint64(32*datasize.MB))
 	require.NoError(t, err)
 	return owner, dataplane

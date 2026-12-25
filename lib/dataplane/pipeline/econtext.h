@@ -127,9 +127,6 @@ struct module_ectx {
 	// size. Opaque to the control plane; filled by the module's
 	// execution-context commit handler during the absolutization pass.
 	void *abs_module_prepared;
-	// The containing chain lets commit hooks resolve generation-local
-	// links.
-	struct chain_ectx *abs_chain;
 
 	// What the control plane keeps: the addresses of everything above by
 	// relative address, and the address of the array of absolute storage

@@ -27,18 +27,26 @@ const exportLimit = 4 << 20
 
 var errBudget = status.Error(codes.Unavailable, "fanout budget unavailable")
 
-func (m *backend) pin(write bool) (*zone.Generation, error) {
-	generation, err := cpconfig.PinOwner(context.Background(), m.agent, write)
+func (m *backend) pin(ctx context.Context, write bool) (*zone.Generation, error) {
+	generation, err := cpconfig.PinOwner(ctx, m.agent, write)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, status.FromContextError(ctx.Err()).Err()
+		}
 		return nil, status.Error(codes.Unavailable, err.Error())
 	}
 	return generation, nil
 }
 
-func (m *backend) finish(generation *zone.Generation) {
-	generation.Release()
-	defer cpconfig.DestroyReleased(m.agent.Agent)
-	m.retired = slices.DeleteFunc(m.retired, func(module *layout.CpModule) bool { return unrdupshm.FreeConfig(module) == nil })
+func (m *backend) finish(ctx context.Context, generation *zone.Generation) {
+	generation.ReleaseContext(ctx)
+	defer cpconfig.DestroyReleasedContext(ctx, m.agent.Instance, m.agent.Agent)
+	m.reclaim(ctx)
+}
+
+func (m *backend) reclaim(ctx context.Context) {
+	batch := cpconfig.Retired(ctx, m.agent.Instance, m.agent.Agent, m.retired, nil)
+	m.retired = slices.DeleteFunc(m.retired, func(module *layout.CpModule) bool { return unrdupshm.FreeBatch(batch, module) })
 }
 
 func (m *backend) candidate(name string, payload *ModuleConfig, domain [32]byte) (*layout.UnrdupModuleConfig, error) {
@@ -54,9 +62,7 @@ func (m *backend) candidate(name string, payload *ModuleConfig, domain [32]byte)
 	if len(data) > 0 {
 		storage, ok := shmalloc.AllocArray[byte](&module.Entity.MemoryContext, uint64(len(data)))
 		if !ok {
-			if err := unrdupshm.FreeConfig(module); err != nil {
-				return nil, status.Error(codes.Internal, err.Error())
-			}
+			m.retired = append(m.retired, module)
 			return nil, status.Error(codes.ResourceExhausted, shmalloc.ErrNoMemory.Error())
 		}
 		copy(storage, data)
@@ -142,7 +148,10 @@ func (m *transfer) Accrue(now uint64) error {
 	return nil
 }
 
-// Retired IDs outlive configuration names until the next cold start.
+// Each control plane run tracks up to 131072 retired service IDs.
+// A control plane restart or cold start clears this history.
+//
+// On warm attach, active services retain their budgets in shared memory.
 const maxRetired = exportLimit / 32
 
 // An incarnation identifies one budget across all names in the instance.
@@ -177,16 +186,15 @@ func (m *backend) checkIdentities(gen *zone.Generation, name string, payload *Mo
 
 // Apply replaces an entire deployment. A nil payload is permanent deletion.
 func (m *backend) Apply(ctx context.Context, name string, payload *ModuleConfig, expected []byte, retire [][]byte) ([]byte, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if err := ctx.Err(); err != nil {
+	if err := m.writer.Acquire(ctx, 1); err != nil {
 		return nil, status.FromContextError(err).Err()
 	}
-	generation, err := m.pin(true)
+	defer m.writer.Release(1)
+	generation, err := m.pin(ctx, true)
 	if err != nil {
 		return nil, err
 	}
-	defer m.finish(generation)
+	defer m.finish(ctx, generation)
 	previous := (*layout.UnrdupModuleConfig)(unsafe.Pointer(generation.LookupModule(moduleType, name)))
 	exists := previous != nil
 	deleting := payload == nil
@@ -219,6 +227,7 @@ func (m *backend) Apply(ctx context.Context, name string, payload *ModuleConfig,
 		if err := m.checkIdentities(generation, name, payload); err != nil {
 			return nil, err
 		}
+		m.reclaim(ctx)
 		next, err = m.candidate(name, payload, domain)
 		if err != nil {
 			return nil, err
@@ -245,7 +254,7 @@ func (m *backend) Apply(ctx context.Context, name string, payload *ModuleConfig,
 		}
 	}
 	var now uint64
-	options := append(slices.Clone(m.options), cpconfig.WithGenerationCheck(func(published, _ *layout.CpConfigGen) error {
+	options := append(slices.Clone(m.options), cpconfig.WithLockContext(ctx), cpconfig.WithGenerationCheck(func(published, _ *layout.CpConfigGen) error {
 		if published != generation.Gen || exists && !bytes.Equal(previous.Revision[:], expected) {
 			return status.Error(codes.Aborted, "publication changed")
 		}
@@ -285,17 +294,19 @@ func (m *backend) Apply(ctx context.Context, name string, payload *ModuleConfig,
 		for idx := range changes {
 			changes[idx].Retire()
 		}
-		for _, id := range retire {
-			m.withdrawn[[32]byte(id)] = true
-		}
 		installed = true
 	}))
 	if deleting {
 		err = cpconfig.DeleteModule(m.agent.Instance, moduleType, name, options...)
-	} else {
+	} else if next.Bound == 0 {
 		err = cpconfig.UpdateModules(m.agent.Instance, []*layout.CpModule{&next.CpModule}, options...)
+	} else {
+		err = l3bshm.PublishLinked(ctx, m.agent, generation, &next.CpModule, options...)
 	}
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, status.FromContextError(err).Err()
+		}
 		if _, ok := status.FromError(err); ok {
 			return nil, err
 		}
@@ -306,6 +317,9 @@ func (m *backend) Apply(ctx context.Context, name string, payload *ModuleConfig,
 			return nil, crud.DeleteError(name, err)
 		}
 		return nil, crud.PublishError(name, err, unrdupshm.ErrInvalidService)
+	}
+	for _, id := range retire {
+		m.withdrawn[[32]byte(id)] = true
 	}
 	if previous != nil && previous.CpModule.Entity.Agent.Get() == m.agent.Agent {
 		m.retired = append(m.retired, &previous.CpModule)

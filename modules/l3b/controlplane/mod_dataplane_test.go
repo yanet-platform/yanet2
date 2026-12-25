@@ -59,7 +59,7 @@ func nativeWorkerConfig(workers int) nativetest.Config {
 	return nativetest.Config{
 		Workers:  workers,
 		CPMemory: uint64(128 * datasize.MB), Devices: []string{"port0"}, DeviceTypes: []string{"plain"},
-		Modules: []string{"l3b", "forward", "unrdup"}, ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table"},
+		Modules: []string{"l3b", "forward", "unrdup"}, ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table", "l3b_ownership"},
 	}
 }
 

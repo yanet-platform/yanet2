@@ -332,6 +332,35 @@ func UpdateModules(instance *zone.Instance, modules []*layout.CpModule, options 
 	})
 }
 
+// CreateObjectWithModule publishes a first link and its object together.
+// A competing creation wins
+// without replacing its object or installing the losing module.
+func CreateObjectWithModule(instance *zone.Instance, object *layout.CpObject, module *layout.CpModule, options ...UpdateOption) error {
+	if object == nil || module == nil {
+		return ErrPrecondition
+	}
+	kind, name := shm.String(object.Type[:]), shm.String(object.Name[:])
+	return publish(instance, options, change{
+		Kind:  "module",
+		Count: 2,
+		Entity: func(idx int) entityRef {
+			if idx == 1 {
+				return entityRef{Owner: object.Entity.Agent.Get(), Type: "object:" + kind, Name: name}
+			}
+			return entityRef{Owner: module.Entity.Agent.Get(), Type: shm.String(module.Type[:]), Name: shm.String(module.Name[:])}
+		},
+		Put: func(m *build) error {
+			if _, found := registry.LookupObjectIndex(&m.gen.ObjectRegistry, kind, name); found {
+				return ErrObjectReplaced
+			}
+			if err := m.upsertObject(object); err != nil {
+				return err
+			}
+			return m.putModules([]*layout.CpModule{module})
+		},
+	})
+}
+
 // DeleteModule removes the module configuration of a type and name from
 // the published generation, as cp_config_delete_module does.
 //
@@ -611,7 +640,6 @@ func holdEntities(ctx context.Context, instance *zone.Instance, kind string, cou
 	if !instance.LockContext(ctx, &cp.AgentLock.Locked) {
 		return nil, ctx.Err()
 	}
-	defer shm.UnlockSpin(&cp.AgentLock.Locked)
 	entities := make([]entityRef, count)
 	for idx := range entities {
 		entities[idx] = entityOf(idx)
@@ -619,6 +647,7 @@ func holdEntities(ctx context.Context, instance *zone.Instance, kind string, cou
 	owners := make([]*layout.Agent, 0, count)
 	for _, entity := range entities {
 		if entity.Owner != nil && !agent.IsCurrent(cp, entity.Owner) {
+			shm.UnlockSpin(&cp.AgentLock.Locked)
 			releaseOwners(owners)
 			return nil, fmt.Errorf("%s %s: %w", kind, entity, ErrSupersededOwner)
 		}
@@ -627,6 +656,7 @@ func holdEntities(ctx context.Context, instance *zone.Instance, kind string, cou
 		}
 		owners = append(owners, entity.Owner)
 	}
+	shm.UnlockSpin(&cp.AgentLock.Locked)
 	for _, entity := range entities {
 		key := identity{entity.Type, entity.Name}
 		if _, ok := seen[key]; ok {

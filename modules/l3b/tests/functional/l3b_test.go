@@ -54,7 +54,7 @@ func setupL3bHarness(
 		Devices:     []string{deviceName},
 		Modules:     []string{"l3b", "forward"},
 		DeviceTypes: []string{"plain"},
-		ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table"},
+		ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table", "l3b_ownership"},
 	})
 
 	agent := attachTestAgent(t, h, "l3b-test", l3bMemSize)
@@ -2383,7 +2383,7 @@ func newCapacityAgent(t *testing.T) *testAgent {
 
 	harness := nativetest.NewDataplane(t, nativetest.Config{
 		Modules:     []string{"l3b"},
-		ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table"},
+		ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table", "l3b_ownership"},
 	})
 
 	return attachTestAgent(t, harness, "l3b-capacity-test", 16*datasize.MB)

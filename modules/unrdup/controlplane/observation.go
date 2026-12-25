@@ -2,6 +2,7 @@ package unrdup
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"slices"
 	"sync/atomic"
@@ -18,12 +19,12 @@ import (
 	"github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
 )
 
-func (m *backend) List() ([]string, error) {
-	generation, err := m.pin(false)
+func (m *backend) List(ctx context.Context) ([]string, error) {
+	generation, err := m.pin(ctx, false)
 	if err != nil {
 		return nil, err
 	}
-	defer generation.Release()
+	defer generation.ReleaseContext(ctx)
 	var names []string
 	for _, entry := range generation.Modules() {
 		if entry.Type == moduleType {
@@ -87,12 +88,12 @@ func observeBudget(bucket *layout.UnrdupService, config *pb.Config, service *pb.
 	return result
 }
 
-func (m *backend) Show(name string) (*pb.ShowConfigResponse, error) {
-	generation, err := m.pin(false)
+func (m *backend) Show(ctx context.Context, name string) (*pb.ShowConfigResponse, error) {
+	generation, err := m.pin(ctx, false)
 	if err != nil {
 		return nil, err
 	}
-	defer generation.Release()
+	defer generation.ReleaseContext(ctx)
 	record := (*layout.UnrdupModuleConfig)(unsafe.Pointer(generation.LookupModule(moduleType, name)))
 	if record == nil {
 		return nil, status.Error(codes.NotFound, "missing configuration")

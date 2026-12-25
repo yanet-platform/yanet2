@@ -60,6 +60,27 @@ func Attach(instance *zone.Instance, name string, memoryLimit uint64) (*Agent, e
 
 // AttachContext checks cancellation under the agent lock before replacing the owner.
 func AttachContext(ctx context.Context, instance *zone.Instance, name string, memoryLimit uint64) (*Agent, error) {
+	return attachContext(ctx, instance, name, memoryLimit, false)
+}
+
+// AttachHeldContext shares a named arena between concurrent creators.
+// The caller releases its hold after publication or rollback.
+func AttachHeldContext(ctx context.Context, instance *zone.Instance, name string, memoryLimit uint64) (*Agent, error) {
+	return attachContext(ctx, instance, name, memoryLimit, true)
+}
+
+func holdExisting(cp *layout.CpConfig, name string) *layout.Agent {
+	agents := cp.AgentRegistry.Get()
+	for head := range registry.Pointees(agents.Agents(int(agents.Count))) {
+		if head != nil && shm.Equal(head.Name[:], name) {
+			atomic.AddUint64(&head.LoadedEntityCount, 1)
+			return head
+		}
+	}
+	return nil
+}
+
+func attachContext(ctx context.Context, instance *zone.Instance, name string, memoryLimit uint64, held bool) (*Agent, error) {
 	if len(name) >= NameSize {
 		return nil, fmt.Errorf("agent name is longer than %d characters", NameSize-1)
 	}
@@ -89,6 +110,18 @@ func AttachContext(ctx context.Context, instance *zone.Instance, name string, me
 		}
 		time.Sleep(time.Millisecond)
 	}
+	if held {
+		wait, cancel := context.WithTimeout(ctx, attachWait)
+		defer cancel()
+		if !instance.LockContext(wait, &cp.AgentLock.Locked) {
+			return nil, wait.Err()
+		}
+		head := holdExisting(cp, name)
+		shm.UnlockSpin(&cp.AgentLock.Locked)
+		if head != nil {
+			return &Agent{Instance: instance, Agent: head}, nil
+		}
+	}
 	defer sweep(ctx, cp)
 
 	agent := (*layout.Agent)(zeroed(&cp.MemoryContext, unsafe.Sizeof(layout.Agent{})))
@@ -96,6 +129,9 @@ func AttachContext(ctx context.Context, instance *zone.Instance, name string, me
 		return nil, fmt.Errorf("allocate agent: %w", ErrNoMemory)
 	}
 	shm.CopyString(agent.Name[:], name)
+	if held {
+		agent.LoadedEntityCount = 1
+	}
 	agent.MemoryLimit = memoryLimit
 	agent.DpConfig.Set(instance.Dp)
 	agent.CpConfig.Set(cp)
@@ -110,7 +146,7 @@ func AttachContext(ctx context.Context, instance *zone.Instance, name string, me
 
 	// The pin is dropped after the agent lock, as C drops it.
 	owner := &Agent{Instance: instance, Agent: agent}
-	generation, err := retryBusy(func() (*zone.Generation, error) { return tryRegister(ctx, owner) })
+	generation, err := retryBusy(func() (*zone.Generation, error) { return tryRegister(ctx, owner, held) })
 	if generation != nil {
 		release, cancel := context.WithTimeout(ctx, attachWait)
 		generation.ReleaseContext(release)
@@ -119,6 +155,9 @@ func AttachContext(ctx context.Context, instance *zone.Instance, name string, me
 	if err != nil {
 		teardown.FreeAgent(agent)
 		return nil, err
+	}
+	if owner.Agent != agent {
+		teardown.FreeAgent(agent)
 	}
 	return owner, nil
 }
@@ -134,7 +173,7 @@ func retryBusy(attempt func() (*zone.Generation, error)) (*zone.Generation, erro
 	}
 }
 
-func tryRegister(ctx context.Context, m *Agent) (*zone.Generation, error) {
+func tryRegister(ctx context.Context, m *Agent, held bool) (*zone.Generation, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -159,6 +198,13 @@ func tryRegister(ctx context.Context, m *Agent) (*zone.Generation, error) {
 	}
 	if err := ctx.Err(); err != nil {
 		return generation, err
+	}
+	// Another creator can register while we reserve the arena.
+	if held {
+		if head := holdExisting(cp, shm.String(agent.Name[:])); head != nil {
+			m.Agent = head
+			return generation, nil
+		}
 	}
 	if err := register(cp, agent); err != nil {
 		return generation, err

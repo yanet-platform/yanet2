@@ -55,17 +55,17 @@ func (m *ModulePublisher) virtualView(generation *zone.Generation, name string) 
 	return view, record, nil
 }
 
-func (m *ModulePublisher) projectVirtual(service *pb.VirtualService, slots uint32, states []pb.AcceptedRealState, incarnation []byte, stream *healthStream) (*virtualView, error) {
+func (m *ModulePublisher) projectVirtual(service *pb.VirtualService, slots uint32, states []pb.AcceptedRealState, incarnation []byte, stream *healthStream, domain string) (*virtualView, error) {
 	byKey, err := indexRealStates(states)
 	if err != nil || len(byKey) != len(service.GetReals().GetMembers()) {
 		return nil, status.Error(codes.Unavailable, "inconsistent accepted real states")
 	}
 	view := &virtualView{parent: service.Parent, scheduler: service.GetScheduler(), power: service.GetWlcPower(), slots: slots,
 		states: states, order: make([]int, len(states)), deadlines: make([]uint64, len(states))}
-	return view.Project(service, byKey, stream, m.views[service.Name].ActivationFor(m.health[service.Name], incarnation, byKey))
+	return view.Project(service, byKey, stream, domain, m.views[service.Name].ActivationFor(m.health[service.Name], incarnation, byKey))
 }
 
-func (m *virtualView) Project(service *pb.VirtualService, byKey map[endpointKey]*pb.AcceptedRealState, stream *healthStream, activation []byte) (*virtualView, error) {
+func (m *virtualView) Project(service *pb.VirtualService, byKey map[endpointKey]*pb.AcceptedRealState, stream *healthStream, domain string, activation []byte) (*virtualView, error) {
 	m.activation = activation
 	states := m.states
 	if stream != nil && (len(m.activation) == 0 || !bytes.Equal(stream.Activation, m.activation)) {
@@ -73,8 +73,8 @@ func (m *virtualView) Project(service *pb.VirtualService, byKey map[endpointKey]
 	}
 	var now uint64
 	if stream != nil {
-		domain, err := objectshm.ClockDomain()
-		if err != nil || domain != stream.Domain {
+		var err error
+		if domain != stream.Domain {
 			return nil, status.Error(codes.Unavailable, "health clock domain changed")
 		}
 		now, err = objectshm.MonotonicMillis()

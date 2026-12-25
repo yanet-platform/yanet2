@@ -30,13 +30,18 @@ enum l3b_distribution {
 	L3B_OWNED,
 };
 
-// Resolve the delivery position in this worker's generation at commit.
-int
-l3b_bind_distributor(struct module_ectx *source, struct cp_module *module);
-
-struct l3b_distribution_context {
-	struct module_ectx *target;
+// Only the client and ports vary within a binding. The worker keeps them
+// before the frame until the selected L3B position consumes the handoff.
+struct reverse_handoff {
+	uint32_t module;
+	uint32_t rule;
+	uint16_t client_port;
+	uint16_t service_port;
+	uint8_t client[16];
 };
+
+int
+l3b_prepare_ownership(struct module_ectx *source, struct cp_module *module);
 
 bool
 l3b_distribution_ready(const struct module_ectx *source);

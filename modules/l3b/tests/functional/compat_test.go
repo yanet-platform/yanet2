@@ -588,7 +588,7 @@ func Test_CompatMetabalancerDecap(t *testing.T) {
 	h := nativetest.NewDataplane(t, nativetest.Config{
 		Devices:     []string{"port0"},
 		Modules:     []string{"decap", "l3b", "forward"},
-		ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table"},
+		ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table", "l3b_ownership"},
 		DeviceTypes: []string{"plain"},
 	})
 
