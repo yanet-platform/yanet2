@@ -7,9 +7,10 @@ import (
 
 	"google.golang.org/grpc"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	metricsfb "github.com/yanet-platform/yanet2/common/metricsfb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 )
 
 var reconcilerMetricStates = []ReconcilerState{
@@ -206,32 +207,27 @@ func reconcilerStateName(state ReconcilerState) string {
 }
 
 type metricsService struct {
-	ynpb.UnimplementedMetricsServiceServer
-
 	collectors []MetricsCollector
 }
 
 // GetMetrics returns the operator metrics matching every requested tag.
 func (m *metricsService) GetMetrics(
 	ctx context.Context,
-	req *commonpb.GetMetricsRequest,
-) (*commonpb.GetMetricsResponse, error) {
+	req *metricsfb.GetMetricsRequest,
+) (*xgrpc.FlatBuffer[metricsfb.GetMetricsResponse], error) {
 	batches := make([][]metrics.Sample, 0, len(m.collectors))
 	for _, collector := range m.collectors {
 		batches = append(batches, collector.Collect())
 	}
 
-	tags := commonpb.MetricTagsFromProto(req.GetTags())
-	return &commonpb.GetMetricsResponse{
-		Metrics: commonpb.MetricSamplesToProtoBatches(batches, tags),
-	}, nil
+	return metricsfb.Encode(req.Predicates(), batches...)
 }
 
 // NewMetricsServiceRegistrar returns a registrar for the shared metrics
 // contract under an operator instance name.
 func NewMetricsServiceRegistrar(name string, collectors ...MetricsCollector) ServiceRegistrar {
 	return func(server *grpc.Server) string {
-		desc := ynpb.MetricsService_ServiceDesc
+		desc := ynfb.MetricsService_ServiceDesc
 		desc.ServiceName = MetricsServiceName(name)
 		server.RegisterService(&desc, &metricsService{collectors: collectors})
 		return desc.ServiceName
@@ -241,5 +237,5 @@ func NewMetricsServiceRegistrar(name string, collectors ...MetricsCollector) Ser
 // MetricsServiceName returns the gRPC service name under which the named
 // operator reports metrics through a gateway.
 func MetricsServiceName(name string) string {
-	return "operators." + name + ".operatorpb.v1.MetricsService"
+	return "operators." + name + ".operatorfb.v1.MetricsService"
 }

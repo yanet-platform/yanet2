@@ -19,17 +19,19 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/filter"
+	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
+	"github.com/yanet-platform/yanet2/common/metricsfb/metricstest"
+	metricsfb "github.com/yanet-platform/yanet2/common/metricsfb/v1"
 	nativeagent "github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
-	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 	"github.com/yanet-platform/yanet2/modules/acl/tests/acltest"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
@@ -1508,7 +1510,7 @@ func TestACL_Counters(t *testing.T) {
 
 		named, err := svc.GetRulesCounters(t.Context(), acltest.Counters("test"))
 		require.NoError(t, err)
-		response := acltest.Receive(named)
+		response := fbtest.Receive(named)
 		require.Equal(t, 1, response.CountersLength())
 		var got aclfb.RuleCounter
 		require.True(t, response.Counters(&got, 0))
@@ -1523,7 +1525,7 @@ func TestACL_Counters(t *testing.T) {
 
 		all, err := svc.GetRulesCounters(t.Context(), acltest.Counters(""))
 		require.NoError(t, err)
-		require.Equal(t, 1, acltest.Receive(all).CountersLength())
+		require.Equal(t, 1, fbtest.Receive(all).CountersLength())
 
 		// ModuleCounters returns the predefined counters only; the
 		// rule counter is served through the runtime-kind tag query.
@@ -1538,59 +1540,59 @@ func TestACL_Counters(t *testing.T) {
 		require.Len(t, ruleCounters, 1)
 
 		scraper := acl.NewMetricsService(svc)
-		metricsResponse, err := scraper.GetMetrics(t.Context(), &commonpb.GetMetricsRequest{})
+		metricsResponse, err := scraper.GetMetrics(t.Context(), fbtest.Receive(metricsfb.NewRequest()))
 		require.NoError(t, err)
-		collected := metricsResponse.GetMetrics()
+		collected := metricstest.Samples(fbtest.Receive(metricsResponse))
 		metricNames := make(map[string]struct{}, len(collected))
 		for _, metric := range collected {
-			metricNames[metric.GetName()] = struct{}{}
+			metricNames[metric.Name] = struct{}{}
 		}
 		require.NotContains(t, metricNames, "acl_rule_packets")
 		require.NotContains(t, metricNames, "acl_rule_bytes")
 		require.Contains(t, metricNames, "acl_action_allow_packets")
 
-		metricsResponse, err = scraper.GetMetricsRules(t.Context(), &aclpb.GetMetricsRulesRequest{})
+		metricsResponse, err = scraper.GetMetricsRules(t.Context(), acltest.RuleSelector{}.Request())
 		require.NoError(t, err)
-		ruleMetrics := metricsResponse.GetMetrics()
+		ruleMetrics := metricstest.Samples(fbtest.Receive(metricsResponse))
 
-		byName := make(map[string]*commonpb.Metric, len(ruleMetrics))
+		byName := make(map[string]metrics.Sample, len(ruleMetrics))
 		for _, metric := range ruleMetrics {
-			byName[metric.GetName()] = metric
-			require.NotContains(t, metric.GetName(), "acl_action_")
+			byName[metric.Name] = metric
+			require.NotContains(t, metric.Name, "acl_action_")
 		}
 
 		rulePackets, ok := byName["acl_rule_packets"]
 		require.True(t, ok, "rule metrics must carry acl_rule_packets")
-		require.Equal(t, uint64(3), rulePackets.GetCounter())
+		require.Equal(t, uint64(3), rulePackets.Counter)
 
 		ruleBytes, ok := byName["acl_rule_bytes"]
 		require.True(t, ok, "rule metrics must carry acl_rule_bytes")
-		require.Equal(t, 3*pktSize, ruleBytes.GetCounter())
+		require.Equal(t, 3*pktSize, ruleBytes.Counter)
 
-		labels := make(map[string]string, len(rulePackets.GetLabels()))
-		for _, label := range rulePackets.GetLabels() {
-			labels[label.GetName()] = label.GetValue()
+		labels := make(map[string]string, len(rulePackets.Labels))
+		for _, label := range rulePackets.Labels {
+			labels[label.Name] = label.Value
 		}
 		require.Equal(t, "svc_counter", labels["counter"])
 		require.Equal(t, "test", labels["config"])
 		require.Equal(t, "port0", labels["device"])
 
-		ruleMetricNames := func(req *aclpb.GetMetricsRulesRequest) []string {
+		ruleMetricNames := func(req acltest.RuleSelector) []string {
 			t.Helper()
 
-			response, err := scraper.GetMetricsRules(t.Context(), req)
+			response, err := scraper.GetMetricsRules(t.Context(), req.Request())
 			require.NoError(t, err)
-			got := response.GetMetrics()
+			got := metricstest.Samples(fbtest.Receive(response))
 
 			names := make([]string, 0, len(got))
 			for _, metric := range got {
-				names = append(names, metric.GetName())
+				names = append(names, metric.Name)
 			}
 
 			return names
 		}
 
-		for _, selected := range []*aclpb.GetMetricsRulesRequest{
+		for _, selected := range []acltest.RuleSelector{
 			{Config: "test"},
 			{Device: "port0"},
 			{Pipeline: "test"},
@@ -1603,7 +1605,7 @@ func TestACL_Counters(t *testing.T) {
 			)
 		}
 
-		for _, excluded := range []*aclpb.GetMetricsRulesRequest{
+		for _, excluded := range []acltest.RuleSelector{
 			{Config: "other"},
 			{Device: "port9"},
 			{Chain: "other_chain"},

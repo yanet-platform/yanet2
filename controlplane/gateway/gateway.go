@@ -35,6 +35,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/internal/auth"
 	"github.com/yanet-platform/yanet2/controlplane/internal/auth/core"
 	"github.com/yanet-platform/yanet2/controlplane/internal/xgrpc"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 )
 
@@ -599,8 +600,8 @@ func NewGateway(cfg Config, options ...GatewayOption) (*Gateway, error) {
 		ynpb.RegisterGatewayServer(server, gatewayService)
 		ynpb.RegisterAuthServiceServer(server, authService)
 		ynpb.RegisterReadinessServiceServer(server, readinessSvc)
-		ynpb.RegisterMetricsServiceServer(server, metricsService)
-		ynpb.RegisterPortMetricsServiceServer(server, portMetricsService)
+		ynfb.RegisterMetricsServiceServer(server, metricsService)
+		ynfb.RegisterPortMetricsServiceServer(server, portMetricsService)
 		for _, service := range builtins {
 			service.RegisterService(server)
 		}
@@ -687,8 +688,8 @@ func NewGateway(cfg Config, options ...GatewayOption) (*Gateway, error) {
 		ynpb.Gateway_ServiceDesc.ServiceName,
 		ynpb.AuthService_ServiceDesc.ServiceName,
 		ynpb.ReadinessService_ServiceDesc.ServiceName,
-		ynpb.MetricsService_ServiceDesc.ServiceName,
-		ynpb.PortMetricsService_ServiceDesc.ServiceName,
+		ynfb.MetricsService_ServiceDesc.ServiceName,
+		ynfb.PortMetricsService_ServiceDesc.ServiceName,
 	} {
 		if _, err := registry.RegisterBackend(service, loopback, BackendKindBuiltin); err != nil {
 			return nil, fmt.Errorf("failed to register builtin service %q: %w", service, err)

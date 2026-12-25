@@ -7,6 +7,7 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/yanet-platform/yanet2/controlplane/modulebase"
+	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
 	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
 )
 
@@ -43,8 +44,8 @@ func NewForwardModule(cfg *Config, options ...Option) (*ForwardModule, error) {
 	base.AddService(forwardpb.ForwardService_ServiceDesc.ServiceName, func(server *grpc.Server) {
 		forwardpb.RegisterForwardServiceServer(server, forwardService)
 	})
-	base.AddService(forwardpb.MetricsService_ServiceDesc.ServiceName, func(server *grpc.Server) {
-		forwardpb.RegisterMetricsServiceServer(server, metricsService)
+	base.AddService(forwardfb.MetricsService_ServiceDesc.ServiceName, func(server *grpc.Server) {
+		forwardfb.RegisterMetricsServiceServer(server, metricsService)
 	})
 
 	return &ForwardModule{Base: base}, nil

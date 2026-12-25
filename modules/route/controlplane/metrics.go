@@ -6,9 +6,9 @@ import (
 	"maps"
 	"slices"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
-	routepb "github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	metricsfb "github.com/yanet-platform/yanet2/common/metricsfb/v1"
 )
 
 // metricsSource provides the module's metrics, filtered by tags.
@@ -18,8 +18,6 @@ type metricsSource interface {
 
 // MetricsService exposes route module metrics over its own gRPC service.
 type MetricsService struct {
-	routepb.UnimplementedMetricsServiceServer
-
 	source metricsSource
 }
 
@@ -30,13 +28,16 @@ func NewMetricsService(source metricsSource) *MetricsService {
 
 // GetMetrics returns a snapshot of route module metrics matching the
 // request's tags.
-func (m *MetricsService) GetMetrics(ctx context.Context, req *commonpb.GetMetricsRequest) (*commonpb.GetMetricsResponse, error) {
-	all, err := m.source.Metrics(commonpb.MetricTagsFromProto(req.GetTags())...)
+func (m *MetricsService) GetMetrics(
+	ctx context.Context,
+	req *metricsfb.GetMetricsRequest,
+) (*xgrpc.FlatBuffer[metricsfb.GetMetricsResponse], error) {
+	all, err := m.source.Metrics(req.Predicates()...)
 	if err != nil {
 		return nil, err
 	}
 
-	return &commonpb.GetMetricsResponse{Metrics: commonpb.MetricSamplesToProto(all)}, nil
+	return metricsfb.Encode(nil, all)
 }
 
 // counterMapping projects one route dataplane counter onto the metric family

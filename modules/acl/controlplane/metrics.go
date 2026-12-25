@@ -9,10 +9,11 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	metricsfb "github.com/yanet-platform/yanet2/common/metricsfb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
-	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
+	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 )
 
@@ -32,8 +33,6 @@ type countersByTagsReader interface {
 
 // MetricsService exposes ACL module metrics over its own gRPC service.
 type MetricsService struct {
-	aclpb.UnimplementedMetricsServiceServer
-
 	source metricsSource
 }
 
@@ -44,60 +43,58 @@ func NewMetricsService(source metricsSource) *MetricsService {
 
 // GetMetrics returns a snapshot of ACL module metrics matching the
 // request's tags.
-func (m *MetricsService) GetMetrics(ctx context.Context, req *commonpb.GetMetricsRequest) (*commonpb.GetMetricsResponse, error) {
-	all, err := m.source.Metrics(ctx, commonpb.MetricTagsFromProto(req.GetTags())...)
+func (m *MetricsService) GetMetrics(
+	ctx context.Context,
+	req *metricsfb.GetMetricsRequest,
+) (*xgrpc.FlatBuffer[metricsfb.GetMetricsResponse], error) {
+	all, err := m.source.Metrics(ctx, req.Predicates()...)
 	if err != nil {
 		return nil, err
 	}
 
-	return &commonpb.GetMetricsResponse{Metrics: commonpb.MetricSamplesToProto(all)}, nil
+	return metricsfb.Encode(nil, all)
 }
 
 // GetMetricsRules returns the per-rule counter metrics GetMetrics leaves out.
-func (m *MetricsService) GetMetricsRules(ctx context.Context, req *aclpb.GetMetricsRulesRequest) (*commonpb.GetMetricsResponse, error) {
+func (m *MetricsService) GetMetricsRules(
+	ctx context.Context,
+	req *aclfb.GetMetricsRulesRequest,
+) (*xgrpc.FlatBuffer[metricsfb.GetMetricsResponse], error) {
 	counters, err := m.source.RuleCounters(ctx, RulePosition{
-		Config:   req.GetConfig(),
-		Device:   req.GetDevice(),
-		Pipeline: req.GetPipeline(),
-		Function: req.GetFunction(),
-		Chain:    req.GetChain(),
+		Config:   string(req.Config()),
+		Device:   string(req.Device()),
+		Pipeline: string(req.Pipeline()),
+		Function: string(req.Function()),
+		Chain:    string(req.Chain()),
 	})
 	if err != nil {
 		return nil, err
 	}
 
+	encoder := metricsfb.NewEncoder(0)
+	var labels [6]metrics.Label
 	var previous *RulePosition
-	var base [5]*commonpb.Label
-	result := make([]*commonpb.Metric, 0)
 	for counter := range counters {
-		// Rules in a group share five labels. The packets and bytes
-		// series for one rule also share the counter label.
 		position := counter.Position
 		if position != previous {
-			base = [...]*commonpb.Label{
-				{Name: "config", Value: position.Config},
-				{Name: "device", Value: position.Device},
-				{Name: "pipeline", Value: position.Pipeline},
-				{Name: "function", Value: position.Function},
-				{Name: "chain", Value: position.Chain},
-			}
+			labels[0] = metrics.Label{Name: "config", Value: position.Config}
+			labels[1] = metrics.Label{Name: "device", Value: position.Device}
+			labels[2] = metrics.Label{Name: "pipeline", Value: position.Pipeline}
+			labels[3] = metrics.Label{Name: "function", Value: position.Function}
+			labels[4] = metrics.Label{Name: "chain", Value: position.Chain}
 			previous = position
 		}
-		labels := make([]*commonpb.Label, len(base)+1)
-		copy(labels, base[:])
-		labels[len(base)] = &commonpb.Label{Name: "counter", Value: counter.Name}
-		result = append(result,
-			&commonpb.Metric{
-				Name: "acl_rule_packets", Labels: labels,
-				Value: &commonpb.Metric_Counter{Counter: counter.Packets},
-			},
-			&commonpb.Metric{
-				Name: "acl_rule_bytes", Labels: labels,
-				Value: &commonpb.Metric_Counter{Counter: counter.Bytes},
-			},
-		)
+		labels[5] = metrics.Label{Name: "counter", Value: counter.Name}
+		packets := metrics.NewCounterSample("acl_rule_packets", counter.Packets, labels[:]...)
+		bytes := metrics.NewCounterSample("acl_rule_bytes", counter.Bytes, labels[:]...)
+		if err := encoder.Append(&packets); err != nil {
+			return nil, err
+		}
+		if err := encoder.Append(&bytes); err != nil {
+			return nil, err
+		}
 	}
-	return &commonpb.GetMetricsResponse{Metrics: result}, nil
+	return encoder.Finish(), nil
 }
 
 // aclStructuralCounters lists the fixed ACL counters whose metrics carry no

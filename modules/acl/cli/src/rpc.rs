@@ -6,12 +6,47 @@ use std::collections::HashMap;
 use flatbuffers::{FlatBufferBuilder, Vector, WIPOffset};
 use netip::{Ipv4Network, Ipv6Network};
 use serde::Serialize;
-use ync::rpc::FlatRequest;
+use ync::{metrics, rpc::FlatRequest};
 
 use crate::{
     config::{ACLConfig, Action, Device, Fragment, Icmp, IcmpTypes, Network, Rule, Span, Tcp, Transport, Udp},
-    fb, filter, net,
+    fb, filter,
+    metric_wire::{common::metricsfb::v_1 as metric, modules::acl::controlplane::aclfb::v_1 as rules},
+    net,
 };
+
+pub fn metrics_rules(cmd: &crate::args::MetricsRulesCmd) -> FlatRequest<rules::GetMetricsRulesRequest<'static>> {
+    let mut builder = FlatBufferBuilder::new();
+    let mut selector = |value: &Option<String>| value.as_deref().map(|value| builder.create_string(value));
+    let args = rules::GetMetricsRulesRequestArgs {
+        config: selector(&cmd.config_name),
+        device: selector(&cmd.device),
+        pipeline: selector(&cmd.pipeline),
+        function: selector(&cmd.function),
+        chain: selector(&cmd.chain),
+    };
+    let root = rules::GetMetricsRulesRequest::create(&mut builder, &args);
+    FlatRequest::finish(builder, root)
+}
+
+pub fn rule_metric(series: metric::Metric<'_>) -> Result<metrics::Metric<'_>, tonic::Status> {
+    let counter = series
+        .value_as_counter()
+        .ok_or_else(|| tonic::Status::internal("expected a rule counter"))?;
+    Ok(metrics::Metric {
+        name: series.name().unwrap_or_default(),
+        labels: series
+            .labels()
+            .unwrap_or_default()
+            .iter()
+            .map(|label| metrics::Label {
+                name: label.name().unwrap_or_default(),
+                value: label.value().unwrap_or_default(),
+            })
+            .collect(),
+        value: metrics::Value::Counter(counter.value()),
+    })
+}
 
 pub fn list() -> FlatRequest<fb::ListConfigsRequest<'static>> {
     let mut builder = FlatBufferBuilder::new();

@@ -1,16 +1,14 @@
 use core::fmt::Write;
 use std::collections::HashMap;
 
-use ::commonpb::pb as commonpb;
-use aclpb::{
-    GetMetricsRulesRequest, metrics_service_client::MetricsServiceClient,
-    metrics_service_server::SERVICE_NAME as METRICS_SERVICE_NAME,
-};
 use args::{CountersMode, DeleteCmd, MetricsRulesCmd, ModeCmd, RuleCountersCmd, ShowCmd, UpdateCmd};
 use clap::{CommandFactory, Parser, error::ErrorKind};
 use clap_complete::engine::CompletionCandidate;
 use config::{ACLConfig, Rule};
 use ipfw::RuleLine;
+use metric_wire::{
+    metrics_service_client::MetricsServiceClient, metrics_service_server::SERVICE_NAME as METRICS_SERVICE_NAME,
+};
 use rpc::RuleCounter;
 use tabled::Tabled;
 use tokio::try_join;
@@ -40,9 +38,8 @@ mod wire {
     include!(concat!(env!("OUT_DIR"), "/acl_client.rs"));
 }
 
-#[allow(clippy::std_instead_of_core, non_snake_case)]
-pub mod aclpb {
-    tonic::include_proto!("modules.acl.controlplane.aclpb.v1");
+mod metric_wire {
+    include!(concat!(env!("OUT_DIR"), "/metrics_client.rs"));
 }
 
 #[derive(Tabled)]
@@ -98,22 +95,20 @@ struct RuleCounterRow {
 /// The position a rule counter belongs to, kept as raw field values.
 type RuleLocation = (String, String, String, String, String);
 
-fn rule_label(metric: &commonpb::Metric, name: &str) -> String {
+fn rule_label(metric: &metrics::Metric, name: &str) -> String {
     metric
         .labels
         .iter()
         .find(|label| label.name == name)
-        .map_or_else(String::new, |label| label.value.clone())
+        .map_or_else(String::new, |label| label.value.to_owned())
 }
 
 /// Groups `acl_rule_packets` and `acl_rule_bytes` into one row per rule
 /// counter, keyed by the raw location fields and the `counter` label.
 ///
 /// The metrics table renderer drops counter-labelled metrics, so rule
-/// metrics need their own pairing. Totals are read from the protobuf
-/// `uint64` directly, since routing them through `f64` would round a
-/// counter past 2^53.
-fn rule_counter_rows(metrics: &[commonpb::Metric]) -> Vec<RuleCounterRow> {
+/// metrics need their own pairing. Keep integer totals exact above 2^53.
+fn rule_counter_rows(metrics: &[metrics::Metric]) -> Vec<RuleCounterRow> {
     let mut order: Vec<(RuleLocation, String)> = Vec::new();
     let mut rows: HashMap<(RuleLocation, String), RuleCounterRow> = HashMap::new();
 
@@ -142,7 +137,7 @@ fn rule_counter_rows(metrics: &[commonpb::Metric]) -> Vec<RuleCounterRow> {
             }
         });
 
-        let Some(commonpb::metric::Value::Counter(value)) = metric.value else {
+        let metrics::Value::Counter(value) = metric.value else {
             continue;
         };
 
@@ -509,14 +504,7 @@ impl ACLService {
     }
 
     pub async fn metrics_rules(&mut self, cmd: MetricsRulesCmd) -> Result<(), Error> {
-        let request = GetMetricsRulesRequest {
-            config: cmd.config_name.clone().unwrap_or_default(),
-            device: cmd.device.clone().unwrap_or_default(),
-            pipeline: cmd.pipeline.clone().unwrap_or_default(),
-            function: cmd.function.clone().unwrap_or_default(),
-            chain: cmd.chain.clone().unwrap_or_default(),
-        };
-
+        let request = rpc::metrics_rules(&cmd);
         let response = self
             .metrics
             .unary("metrics-rules", request, async |client, request| {
@@ -524,7 +512,14 @@ impl ACLService {
             })
             .await?;
 
-        let metrics = response.metrics;
+        let metrics = response
+            .root()
+            .metrics()
+            .unwrap_or_default()
+            .iter()
+            .map(rpc::rule_metric)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(self.metrics.status("metrics-rules"))?;
 
         output::data(
             || &metrics,
@@ -606,10 +601,10 @@ mod test {
 
     use super::*;
 
-    fn rule_metric(name: &str, config: &str, counter: &str, value: u64) -> commonpb::Metric {
-        commonpb::Metric {
-            name: name.to_string(),
-            value: Some(commonpb::metric::Value::Counter(value)),
+    fn rule_metric<'a>(name: &'a str, config: &'a str, counter: &'a str, value: u64) -> metrics::Metric<'a> {
+        metrics::Metric {
+            name,
+            value: metrics::Value::Counter(value),
             labels: [
                 ("config", config),
                 ("device", "port0"),
@@ -619,10 +614,7 @@ mod test {
                 ("counter", counter),
             ]
             .into_iter()
-            .map(|(name, value)| commonpb::Label {
-                name: name.to_string(),
-                value: value.to_string(),
-            })
+            .map(|(name, value)| metrics::Label { name, value })
             .collect(),
         }
     }

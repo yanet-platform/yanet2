@@ -21,15 +21,19 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/common/go/operator"
 	"github.com/yanet-platform/yanet2/common/go/testutils/memnet"
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
+	"github.com/yanet-platform/yanet2/common/metricsfb/metricstest"
+	metricsfb "github.com/yanet-platform/yanet2/common/metricsfb/v1"
 	readinesspb "github.com/yanet-platform/yanet2/common/readinesspb/v1"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	"github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 	"github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
 	op "github.com/yanet-platform/yanet2/operators/route/internal/operator"
 	"github.com/yanet-platform/yanet2/operators/route/neigh"
+	operatorfb "github.com/yanet-platform/yanet2/operators/route/operatorfb/v1"
 	"github.com/yanet-platform/yanet2/operators/route/operatorpb/v1"
 )
 
@@ -338,7 +342,7 @@ func requestContext(t *testing.T) context.Context {
 // including the presence of zero-valued series.
 func requireFIBClassifications(
 	collector require.TestingT,
-	metricList []*commonpb.Metric,
+	metricList []metrics.Sample,
 	gateway, module string,
 	unresolved, excluded float64,
 ) {
@@ -348,20 +352,20 @@ func requireFIBClassifications(
 	}
 	counts := map[string]int{}
 	for _, metric := range metricList {
-		value, ok := expected[metric.GetName()]
+		value, ok := expected[metric.Name]
 		if !ok {
 			continue
 		}
 		labels := map[string]string{}
-		for _, label := range metric.GetLabels() {
-			labels[label.GetName()] = label.GetValue()
+		for _, label := range metric.Labels {
+			labels[label.Name] = label.Value
 		}
 		if labels["gateway"] != gateway || labels["module"] != module {
 			continue
 		}
-		require.IsType(collector, &commonpb.Metric_Gauge{}, metric.GetValue())
-		require.Equal(collector, value, metric.GetGauge(), "%s gateway=%s", metric.GetName(), gateway)
-		counts[metric.GetName()]++
+		require.Equal(collector, metrics.SampleTypeGauge, metric.Type)
+		require.Equal(collector, value, metric.Gauge, "%s gateway=%s", metric.Name, gateway)
+		counts[metric.Name]++
 	}
 	for name := range expected {
 		require.Equal(collector, 1, counts[name],
@@ -384,14 +388,14 @@ func Test_Operator_Metrics_ServesReconcileAndApplyFamilies(t *testing.T) {
 		cfg.Register.Interval = xcfg.MustNonZero(time.Hour)
 		connection := runMemoryOperator(t, network, cfg)
 
-		response, err := operatorpb.NewMetricsServiceClient(connection).GetMetrics(
-			requestContext(t), &commonpb.GetMetricsRequest{}, grpc.WaitForReady(true),
+		response, err := operatorfb.NewMetricsServiceClient(connection).GetMetrics(
+			requestContext(t), metricsfb.NewRequest(), grpc.WaitForReady(true),
 		)
 		require.NoError(t, err)
 
 		served := map[string]bool{}
-		for _, metric := range response.GetMetrics() {
-			served[metric.GetName()] = true
+		for _, metric := range metricstest.Samples(response) {
+			served[metric.Name] = true
 		}
 		for _, name := range []string{
 			"route_operator_reconcile_total",
@@ -596,7 +600,7 @@ func Test_Operator_StaticResolution_IndependentGateways(t *testing.T) {
 		connection := runMemoryOperator(t, network, config)
 		neighbours := operatorpb.NewNeighbourServiceClient(connection)
 		readiness := operatorpb.NewReadinessServiceClient(connection)
-		metrics := operatorpb.NewMetricsServiceClient(connection)
+		metrics := operatorfb.NewMetricsServiceClient(connection)
 		first := entryRequest("192.0.2.1", [6]byte{2, 0, 0, 0, 0, 1}, "eth0").GetEntries()
 		second := entryRequest("192.0.2.2", [6]byte{2, 0, 0, 0, 0, 2}, "eth1").GetEntries()
 		changedSecond := entryRequest("192.0.2.2", [6]byte{2, 0, 0, 0, 0, 22}, "eth1").GetEntries()
@@ -663,14 +667,15 @@ func Test_Operator_StaticResolution_IndependentGateways(t *testing.T) {
 					DestinationMAC: tc.destination, Device: "eth1",
 				}},
 			})
-			metricResponse, err := metrics.GetMetrics(ctx, &commonpb.GetMetricsRequest{})
+			metricResponse, err := metrics.GetMetrics(ctx, metricsfb.NewRequest())
 			require.NoError(t, err)
+			collected := metricstest.Samples(metricResponse)
 			if tc.firstReady {
-				requireFIBClassifications(t, metricResponse.GetMetrics(), "gw0", "route0", 0, 1)
-				requireFIBClassifications(t, metricResponse.GetMetrics(), "gw1", "route0", 0, 1)
+				requireFIBClassifications(t, collected, "gw0", "route0", 0, 1)
+				requireFIBClassifications(t, collected, "gw1", "route0", 0, 1)
 			} else {
-				requireFIBClassifications(t, metricResponse.GetMetrics(), "gw0", "route0", 1, 1)
-				requireFIBClassifications(t, metricResponse.GetMetrics(), "gw1", "route0", 1, 0)
+				requireFIBClassifications(t, collected, "gw0", "route0", 1, 1)
+				requireFIBClassifications(t, collected, "gw1", "route0", 1, 0)
 			}
 			if tc.firstReady {
 				firstRequest = firstGateway.lastFIBRequest()
@@ -692,10 +697,11 @@ func Test_Operator_StaticResolution_IndependentGateways(t *testing.T) {
 		require.NoError(t, err)
 		settle()
 		ctx := requestContext(t)
-		response, err := metrics.GetMetrics(ctx, &commonpb.GetMetricsRequest{})
+		response, err := metrics.GetMetrics(ctx, metricsfb.NewRequest())
 		require.NoError(t, err)
+		collected := metricstest.Samples(response)
 		for _, gateway := range []string{"gw0", "gw1"} {
-			requireFIBClassifications(t, response.GetMetrics(), gateway, "route0", 0, 0)
+			requireFIBClassifications(t, collected, gateway, "route0", 0, 0)
 		}
 		readinessResponse, err := readiness.Ready(ctx, &readinesspb.ReadyRequest{
 			Scopes: []string{"fib:gw0:route0", "fib:gw1:route0"},

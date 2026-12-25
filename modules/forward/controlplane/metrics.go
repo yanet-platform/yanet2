@@ -6,8 +6,9 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	metricsfb "github.com/yanet-platform/yanet2/common/metricsfb/v1"
 	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
 )
 
@@ -18,8 +19,6 @@ type metricsSource interface {
 
 // MetricsService exposes Forward module per-rule metrics over its own gRPC service.
 type MetricsService struct {
-	forwardpb.UnimplementedMetricsServiceServer
-
 	source metricsSource
 }
 
@@ -30,13 +29,16 @@ func NewMetricsService(source metricsSource) *MetricsService {
 
 // GetMetrics returns a snapshot of Forward per-rule metrics matching the
 // request's tags.
-func (m *MetricsService) GetMetrics(ctx context.Context, req *commonpb.GetMetricsRequest) (*commonpb.GetMetricsResponse, error) {
-	all, err := m.source.Metrics(commonpb.MetricTagsFromProto(req.GetTags())...)
+func (m *MetricsService) GetMetrics(
+	ctx context.Context,
+	req *metricsfb.GetMetricsRequest,
+) (*xgrpc.FlatBuffer[metricsfb.GetMetricsResponse], error) {
+	all, err := m.source.Metrics(req.Predicates()...)
 	if err != nil {
 		return nil, err
 	}
 
-	return &commonpb.GetMetricsResponse{Metrics: commonpb.MetricSamplesToProto(all)}, nil
+	return metricsfb.Encode(nil, all)
 }
 
 // Metrics returns Forward per-rule metrics matching tags, collected from the

@@ -32,7 +32,6 @@ import (
 	vxlanpb "github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanpb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
-	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	"github.com/yanet-platform/yanet2/modules/blackhole/controlplane"
 	blackholepb "github.com/yanet-platform/yanet2/modules/blackhole/controlplane/blackholepb/v1"
 	"github.com/yanet-platform/yanet2/modules/decap/controlplane"
@@ -40,8 +39,10 @@ import (
 	"github.com/yanet-platform/yanet2/modules/dscp/controlplane"
 	dscppb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscppb/v1"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane"
+	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
 	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
 	"github.com/yanet-platform/yanet2/modules/fwstate/controlplane"
+	fwstatefb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatefb/v1"
 	fwstatepb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
 	"github.com/yanet-platform/yanet2/modules/mirror/controlplane"
 	mirrorpb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorpb/v1"
@@ -50,6 +51,7 @@ import (
 	"github.com/yanet-platform/yanet2/modules/route-mpls/controlplane"
 	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 	"github.com/yanet-platform/yanet2/modules/route/controlplane"
+	routefb "github.com/yanet-platform/yanet2/modules/route/controlplane/routefb/v1"
 	routepb "github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
 	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane"
 	unrduppb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrduppb/v1"
@@ -168,8 +170,8 @@ var moduleBuilders = map[string]moduleBuilder{
 			registration{aclfb.ACLService_ServiceDesc.ServiceName, func(server *grpc.Server) {
 				aclfb.RegisterACLServiceServer(server, service)
 			}},
-			registration{aclpb.MetricsService_ServiceDesc.ServiceName, func(server *grpc.Server) {
-				aclpb.RegisterMetricsServiceServer(server, acl.NewMetricsService(service))
+			registration{aclfb.MetricsService_ServiceDesc.ServiceName, func(server *grpc.Server) {
+				aclfb.RegisterMetricsServiceServer(server, acl.NewMetricsService(service))
 			}},
 		).WithInterceptors(service.UnaryServerInterceptor()).WithClosers(service.DrainMetricsReads)
 	},
@@ -179,8 +181,8 @@ var moduleBuilders = map[string]moduleBuilder{
 			registration{forwardpb.ForwardService_ServiceDesc.ServiceName, func(server *grpc.Server) {
 				forwardpb.RegisterForwardServiceServer(server, service)
 			}},
-			registration{forwardpb.MetricsService_ServiceDesc.ServiceName, func(server *grpc.Server) {
-				forwardpb.RegisterMetricsServiceServer(server, forward.NewMetricsService(service))
+			registration{forwardfb.MetricsService_ServiceDesc.ServiceName, func(server *grpc.Server) {
+				forwardfb.RegisterMetricsServiceServer(server, forward.NewMetricsService(service))
 			}},
 		)
 	},
@@ -245,8 +247,8 @@ var moduleBuilders = map[string]moduleBuilder{
 			registration{routepb.RouteService_ServiceDesc.ServiceName, func(server *grpc.Server) {
 				routepb.RegisterRouteServiceServer(server, service)
 			}},
-			registration{routepb.MetricsService_ServiceDesc.ServiceName, func(server *grpc.Server) {
-				routepb.RegisterMetricsServiceServer(server, route.NewMetricsService(service))
+			registration{routefb.MetricsService_ServiceDesc.ServiceName, func(server *grpc.Server) {
+				routefb.RegisterMetricsServiceServer(server, route.NewMetricsService(service))
 			}},
 		).WithInterceptors(service.UnaryServerInterceptor())
 	},
@@ -268,7 +270,7 @@ var moduleBuilders = map[string]moduleBuilder{
 				fwstatepb.RegisterFWStateServiceServer(server, service)
 			}},
 			registration{fwstate.FWStateMetricsServiceName, func(server *grpc.Server) {
-				fwstatepb.RegisterMetricsServiceServer(server, fwstate.NewMetricsService(service, maps))
+				fwstatefb.RegisterMetricsServiceServer(server, fwstate.NewMetricsService(service, maps))
 			}},
 			registration{fwstatemap.ServiceName, maps.Register},
 		).WithInterceptors(

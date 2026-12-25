@@ -3,7 +3,6 @@ common_protoc_gen = custom_target(
   output: 'common.protoset',
   input: [
     meson.current_source_dir() / 'v1/target.proto',
-    meson.current_source_dir() / 'v1/metric.proto',
     meson.current_source_dir() / 'v1/macaddr.proto',
     meson.current_source_dir() / 'v1/ipaddr.proto',
     meson.current_source_dir() / 'v1/ipv4addr.proto',

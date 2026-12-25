@@ -24,7 +24,6 @@ tonic-prost.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
 ynpb.workspace = true
 ync-rpc.workspace = true
-commonpb.workspace = true
 tower.workspace = true
 http.workspace = true
 http-body = "1"

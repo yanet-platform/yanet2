@@ -3,10 +3,10 @@ package fwstate
 import (
 	"context"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	metricsfb "github.com/yanet-platform/yanet2/common/metricsfb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
-	fwstatepb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
 )
 
 // metricsSource provides the module's metrics, filtered by tags.
@@ -21,8 +21,6 @@ type metricsSource interface {
 // service's per-map gauge series and gRPC call metrics for the RPCs the
 // module also serves.
 type MetricsService struct {
-	fwstatepb.UnimplementedMetricsServiceServer
-
 	sources []metricsSource
 }
 
@@ -35,19 +33,19 @@ func NewMetricsService(sources ...metricsSource) *MetricsService {
 // request's tags.
 func (m *MetricsService) GetMetrics(
 	ctx context.Context,
-	req *commonpb.GetMetricsRequest,
-) (*commonpb.GetMetricsResponse, error) {
-	tags := commonpb.MetricTagsFromProto(req.GetTags())
-	var all []metrics.Sample
+	req *metricsfb.GetMetricsRequest,
+) (*xgrpc.FlatBuffer[metricsfb.GetMetricsResponse], error) {
+	tags := req.Predicates()
+	batches := make([][]metrics.Sample, 0, len(m.sources))
 	for _, source := range m.sources {
 		collected, err := source.Metrics(tags...)
 		if err != nil {
 			return nil, err
 		}
-		all = append(all, collected...)
+		batches = append(batches, collected)
 	}
 
-	return &commonpb.GetMetricsResponse{Metrics: commonpb.MetricSamplesToProto(all)}, nil
+	return metricsfb.Encode(nil, batches...)
 }
 
 // fwstateStructuralCounters lists the fixed fwstate counters whose metrics

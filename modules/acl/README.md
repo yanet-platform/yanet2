@@ -7,7 +7,10 @@ The five configuration and rule counter RPCs now use
 [acl.fbs](controlplane/aclfb/v1/acl.fbs). Send `application/grpc+flatbuffers`
 over gRPC or `application/flatbuffers` through the HTTP gateway.
 The former protobuf RPCs and HTTP JSON requests are no longer accepted.
-`modules.acl.controlplane.aclpb.v1.MetricsService` still uses protobuf.
+The two metrics RPCs now use `modules.acl.controlplane.aclfb.v1.MetricsService`
+and [metrics.fbs](controlplane/aclfb/v1/metrics.fbs). Upgrade metrics collectors
+with the service and switch both methods to the [shared FlatBuffers
+contract](../../docs/metrics.md#upgrading-metrics-clients).
 
 1. Save the desired rules with the current CLI before upgrading. Keep the
    old binaries and snapshots together for rollback.

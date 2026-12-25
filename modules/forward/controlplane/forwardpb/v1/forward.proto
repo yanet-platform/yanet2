@@ -5,7 +5,6 @@ package modules.forward.controlplane.forwardpb.v1;
 import "common/filterpb/v1/filter.proto";
 import "common/commonpb/v1/ipv4network.proto";
 import "common/commonpb/v1/ipv6network.proto";
-import "common/commonpb/v1/metric.proto";
 
 option go_package = "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1;forwardpb";
 
@@ -23,12 +22,6 @@ service ForwardService {
   // Allows to delete forward config if it is not referenced
   // by any pipeline.
   rpc DeleteConfig(DeleteConfigRequest) returns (DeleteConfigResponse);
-}
-
-// MetricsService exposes Forward module per-rule metrics.
-service MetricsService {
-  // GetMetrics returns a snapshot of Forward per-rule metrics.
-  rpc GetMetrics(common.commonpb.v1.GetMetricsRequest) returns (common.commonpb.v1.GetMetricsResponse);
 }
 
 message Config {

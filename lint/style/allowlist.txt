@@ -82,7 +82,6 @@ testctx:controlplane/internal/auth/sshkey/authenticator_test.go:TestAuthenticate
 testctx:controlplane/internal/auth/sshkey/authenticator_test.go:TestAuthenticate_WrongSignature:Background:1  # legacy: migrate to t.Context()
 testpkg:common/commonpb/v1/ipaddr_test.go:commonpb:1  # legacy: migrate to the external test package
 testpkg:common/commonpb/v1/iprange_test.go:commonpb:1  # legacy: migrate to the external test package
-testpkg:common/commonpb/v1/metrics_test.go:commonpb:1  # legacy: migrate to the external test package
 testpkg:common/go/bitset/bitset_test.go:bitset:1  # legacy: migrate to the external test package
 testpkg:common/go/grpcmetrics/grpcmetrics_test.go:grpcmetrics:1  # legacy: migrate to the external test package
 testpkg:common/go/maptrie/map_trie_test.go:maptrie:1  # legacy: migrate to the external test package

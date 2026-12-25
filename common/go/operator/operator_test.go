@@ -12,11 +12,13 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/common/go/operator"
 	"github.com/yanet-platform/yanet2/common/go/readiness"
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	"github.com/yanet-platform/yanet2/common/metricsfb/metricstest"
+	metricsfb "github.com/yanet-platform/yanet2/common/metricsfb/v1"
 	readinesspb "github.com/yanet-platform/yanet2/common/readinesspb/v1"
 )
 
@@ -173,10 +175,10 @@ func (fixedCollector) Collect() []metrics.Sample {
 }
 
 // metricLabels flattens the labels of a metric for comparison.
-func metricLabels(metric *commonpb.Metric) map[string]string {
+func metricLabels(metric metrics.Sample) map[string]string {
 	labels := map[string]string{}
-	for _, label := range metric.GetLabels() {
-		labels[label.GetName()] = label.GetValue()
+	for _, label := range metric.Labels {
+		labels[label.Name] = label.Value
 	}
 	return labels
 }
@@ -221,20 +223,20 @@ func Test_Operator_WithMetrics_ServesFamilies(t *testing.T) {
 	own := map[string]string{"operator": "test"}
 	gateway := map[string]string{"operator": "test", "gateway": "gw0"}
 	require.EventuallyWithT(t, func(collector *assert.CollectT) {
-		response := &commonpb.GetMetricsResponse{}
+		response := &metricsfb.GetMetricsResponse{}
 		err := conn.Invoke(
 			t.Context(),
 			"/"+operator.MetricsServiceName("test")+"/GetMetrics",
-			&commonpb.GetMetricsRequest{},
-			response,
+			metricsfb.NewRequest(),
+			response, grpc.CallContentSubtype(xgrpc.FlatBuffersName),
 		)
 		require.NoError(collector, err)
 		served := map[string]map[string]string{}
 		failures := uint64(0)
-		for _, metric := range response.GetMetrics() {
-			served[metric.GetName()] = metricLabels(metric)
-			if metric.GetName() == "test_operator_gateway_apply_errors_total" {
-				failures = metric.GetCounter()
+		for _, metric := range metricstest.Samples(response) {
+			served[metric.Name] = metricLabels(metric)
+			if metric.Name == "test_operator_gateway_apply_errors_total" {
+				failures = metric.Counter
 			}
 		}
 		require.Equal(collector, own, served["test_operator_reconcile_total"])

@@ -8,6 +8,7 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/yanet-platform/yanet2/controlplane/modulebase"
+	fwstatefb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatefb/v1"
 	"github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
 	fwstatemap "github.com/yanet-platform/yanet2/objects/fwstate/controlplane"
 )
@@ -75,7 +76,7 @@ func NewFWStateModule(cfg *Config, options ...ModuleOption) (*FWStateModule, err
 		fwstatepb.RegisterFWStateServiceServer(server, fwstateService)
 	})
 	base.AddService(FWStateMetricsServiceName, func(server *grpc.Server) {
-		fwstatepb.RegisterMetricsServiceServer(server, fwstateMetricsService)
+		fwstatefb.RegisterMetricsServiceServer(server, fwstateMetricsService)
 	})
 	base.AddService(fwstatemap.ServiceName, func(server *grpc.Server) {
 		mapService.Register(server)

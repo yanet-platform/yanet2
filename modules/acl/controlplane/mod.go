@@ -9,7 +9,6 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/grpcmetrics"
 	"github.com/yanet-platform/yanet2/controlplane/modulebase"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
-	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 )
 
 const moduleType = "acl"
@@ -54,8 +53,8 @@ func NewACLModule(cfg *Config, options ...ModuleOption) (*ACLModule, error) {
 	base.AddService(aclfb.ACLService_ServiceDesc.ServiceName, func(server *grpc.Server) {
 		aclfb.RegisterACLServiceServer(server, aclService)
 	})
-	base.AddService(aclpb.MetricsService_ServiceDesc.ServiceName, func(server *grpc.Server) {
-		aclpb.RegisterMetricsServiceServer(server, metricsService)
+	base.AddService(aclfb.MetricsService_ServiceDesc.ServiceName, func(server *grpc.Server) {
+		aclfb.RegisterMetricsServiceServer(server, metricsService)
 	})
 
 	return &ACLModule{Base: base, aclService: aclService}, nil

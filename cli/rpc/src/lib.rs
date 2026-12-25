@@ -82,6 +82,11 @@ impl Method {
     }
 }
 
+enum UnaryTarget {
+    Generated(&'static Method),
+    Discovered(PathAndQuery),
+}
+
 /// A gRPC client over a [`Channel`] with its compression and message size
 /// settings.
 #[derive(Clone)]
@@ -136,8 +141,21 @@ impl Client {
         Req: Encode,
         Resp: Decode,
     {
-        let call = self.unary_bytes(Req::encode_request(request), method);
+        let call = self.unary_bytes(Req::encode_request(request), UnaryTarget::Generated(method));
+        async move { decode_response(call.await?) }
+    }
 
+    /// Calls a unary method discovered at runtime using the request's codec.
+    pub fn unary_at<Req, Resp>(
+        &mut self,
+        request: Request<Req>,
+        path: PathAndQuery,
+    ) -> impl Future<Output = Result<Response<Resp>, Status>> + Send + '_
+    where
+        Req: Encode,
+        Resp: Decode,
+    {
+        let call = self.unary_bytes(Req::encode_request(request), UnaryTarget::Discovered(path));
         async move { decode_response(call.await?) }
     }
 
@@ -162,11 +180,19 @@ impl Client {
     fn unary_bytes(
         &mut self,
         mut request: Request<Bytes>,
-        method: &'static Method,
+        target: UnaryTarget,
     ) -> BoxFuture<'_, Result<Response<Bytes>, Status>> {
         Box::pin(async move {
-            let path = self.prepare(request.extensions_mut(), method).await?;
-
+            let path = match target {
+                UnaryTarget::Generated(method) => self.prepare(request.extensions_mut(), method).await?,
+                UnaryTarget::Discovered(path) => {
+                    self.grpc
+                        .ready()
+                        .await
+                        .map_err(|err| Status::unavailable(err.to_string()))?;
+                    path
+                }
+            };
             self.grpc.unary(request, path, BytesCodec).await
         })
     }

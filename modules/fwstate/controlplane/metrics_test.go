@@ -5,8 +5,10 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
+	"github.com/yanet-platform/yanet2/common/metricsfb/metricstest"
+	metricsfb "github.com/yanet-platform/yanet2/common/metricsfb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
@@ -329,12 +331,13 @@ func Test_MetricsService_AggregatesAllSources(t *testing.T) {
 	}}
 
 	service := NewMetricsService(fwstateSource, mapSource)
-	tags := []*commonpb.MetricTag{{Name: "config", Value: "fw0"}}
-	response, err := service.GetMetrics(t.Context(), &commonpb.GetMetricsRequest{Tags: tags})
+	tags := []metrics.Label{{Name: "config", Value: "fw0"}}
+	response, err := service.GetMetrics(t.Context(), fbtest.Receive(metricsfb.NewRequest(tags...)))
 	require.NoError(t, err)
 
-	names := make([]string, 0, len(response.GetMetrics()))
-	for _, metric := range response.GetMetrics() {
+	got := metricstest.Samples(fbtest.Receive(response))
+	names := make([]string, 0, len(got))
+	for _, metric := range got {
 		names = append(names, metric.Name)
 	}
 	require.ElementsMatch(t, []string{"fwstate_rx_packets", "grpc_server_started_total"}, names)

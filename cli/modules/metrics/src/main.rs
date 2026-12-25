@@ -2,16 +2,25 @@
 
 use clap::{CommandFactory, Parser};
 use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
-use commonpb::pb::{GetMetricsRequest, GetMetricsResponse, Histogram, Label, Metric, MetricTag, metric::Value};
+use flatbuffers::FlatBufferBuilder;
 use tabled::Tabled;
+use wire::common::metricsfb::v_1 as fb;
 use ync::{
     GlobalArgs,
     client::{self, Connection},
     discovery::Family,
     display,
     errors::Error,
+    metrics::{Bucket, Histogram, Label, Metric, Value},
     output,
+    rpc::{FlatRequest, FlatResponse},
 };
+
+mod wire {
+    include!(concat!(env!("OUT_DIR"), "/metrics_client.rs"));
+}
+
+type Response = FlatResponse<fb::GetMetricsResponse<'static>>;
 
 /// The family of metrics services this CLI probes and discovers.
 const METRICS: Family = Family::new("MetricsService", "metrics", "metrics");
@@ -19,7 +28,7 @@ const METRICS: Family = Family::new("MetricsService", "metrics", "metrics");
 /// Reads metrics of the gateway services.
 ///
 /// Connects to the gateway and invokes `/<FQN>/GetMetrics` using tonic's
-/// low-level dynamic dispatcher with the shared `commonpb` message types. No
+/// dynamic dispatcher with the shared FlatBuffers message types. No
 /// per-service generated client is needed. The service to probe is resolved
 /// against the gateway registry. A single service's metrics can already be a
 /// large payload, so naming none is a usage error whose hint lists the
@@ -29,7 +38,7 @@ const METRICS: Family = Family::new("MetricsService", "metrics", "metrics");
 #[command(flatten_help = true)]
 pub struct Cmd {
     /// Metrics service to probe: either a fully-qualified gRPC service name
-    /// (e.g. `operators.route.operatorpb.v1.MetricsService`) or a short
+    /// (e.g. `operators.route.operatorfb.v1.MetricsService`) or a short
     /// alias matched against the discovered services (e.g. `route`).
     ///
     /// Omitting it lists the available services as a usage error.
@@ -81,19 +90,16 @@ async fn run(cmd: Cmd) -> Result<(), Error> {
     run_probe(&connection, &name, tags).await
 }
 
-/// Parses a `NAME=VALUE` tag entry into a [`MetricTag`].
+/// Parses a `NAME=VALUE` tag entry into a [`Label`].
 ///
 /// An entry without `=` is bad input — the message is turned into an
 /// invalid-argument [`Error`] once at the call site.
-fn parse_tag(entry: &str) -> Result<MetricTag, String> {
+fn parse_tag(entry: &str) -> Result<Label<'_>, String> {
     let Some((name, value)) = entry.split_once('=') else {
         return Err(format!("invalid --tag \"{entry}\": expected NAME=VALUE"));
     };
 
-    Ok(MetricTag {
-        name: name.to_string(),
-        value: value.to_string(),
-    })
+    Ok(Label { name, value })
 }
 
 /// Builds the error shown when the command names no metrics service.
@@ -113,12 +119,65 @@ async fn require_service(cmd: &Cmd) -> Error {
     METRICS.suggest_within(&cmd.globals.connection, err).await
 }
 
+fn request(tags: &[Label<'_>]) -> FlatRequest<fb::GetMetricsRequest<'static>> {
+    let mut builder = FlatBufferBuilder::new();
+    let tags = tags
+        .iter()
+        .map(|tag| {
+            let name = builder.create_string(tag.name);
+            let value = builder.create_string(tag.value);
+            fb::MetricTag::create(
+                &mut builder,
+                &fb::MetricTagArgs { name: Some(name), value: Some(value) },
+            )
+        })
+        .collect::<Vec<_>>();
+    let tags = builder.create_vector(&tags);
+    let root = fb::GetMetricsRequest::create(&mut builder, &fb::GetMetricsRequestArgs { tags: Some(tags) });
+    FlatRequest::finish(builder, root)
+}
+
+fn metric(series: fb::Metric<'_>) -> Metric<'_> {
+    let value = if let Some(counter) = series.value_as_counter() {
+        Value::Counter(counter.value())
+    } else if let Some(gauge) = series.value_as_gauge() {
+        Value::Gauge(gauge.value())
+    } else {
+        let histogram = series.value_as_histogram().expect("verified metric has a known value");
+        Value::Histogram(Histogram {
+            buckets: histogram
+                .buckets()
+                .unwrap_or_default()
+                .iter()
+                .map(|bucket| Bucket {
+                    count: bucket.count(),
+                    upper_bound: bucket.upper_bound(),
+                })
+                .collect(),
+            total_count: histogram.total_count(),
+        })
+    };
+    Metric {
+        name: series.name().unwrap_or_default(),
+        labels: series
+            .labels()
+            .unwrap_or_default()
+            .iter()
+            .map(|label| Label {
+                name: label.name().unwrap_or_default(),
+                value: label.value().unwrap_or_default(),
+            })
+            .collect(),
+        value,
+    }
+}
+
 /// Probes one metrics service's `GetMetrics` over the shared connection, and
 /// suggests the services that do exist when the probe finds none under that
 /// name.
-async fn run_probe(connection: &Connection, name: &str, tags: Vec<MetricTag>) -> Result<(), Error> {
+async fn run_probe(connection: &Connection, name: &str, tags: Vec<Label<'_>>) -> Result<(), Error> {
     let result = connection
-        .invoke_unary::<_, GetMetricsResponse>("metrics", name, "GetMetrics", GetMetricsRequest { tags })
+        .invoke_unary::<_, Response>("metrics", name, "GetMetrics", request(&tags))
         .await;
 
     let response = match result {
@@ -126,29 +185,34 @@ async fn run_probe(connection: &Connection, name: &str, tags: Vec<MetricTag>) ->
         Err(err) => return Err(METRICS.suggest(connection, err).await),
     };
 
-    let total = response.metrics.len();
+    let metrics = response
+        .root()
+        .metrics()
+        .unwrap_or_default()
+        .iter()
+        .map(metric)
+        .collect::<Vec<_>>();
+    let total = metrics.len();
 
     output::data(
-        || &response.metrics,
+        || &metrics,
         || {
-            if response.metrics.is_empty() {
+            if metrics.is_empty() {
                 output::empty(format_args!("No metrics found for {name}."));
                 return;
             }
 
-            let mut scalars: Vec<&Metric> = response
-                .metrics
+            let mut scalars: Vec<&Metric> = metrics
                 .iter()
-                .filter(|m| !matches!(&m.value, Some(Value::Histogram(_))))
+                .filter(|m| !matches!(&m.value, Value::Histogram(_)))
                 .collect();
-            scalars.sort_by(|a, b| a.name.cmp(&b.name));
+            scalars.sort_by(|a, b| a.name.cmp(b.name));
 
-            let mut histograms: Vec<&Metric> = response
-                .metrics
+            let mut histograms: Vec<&Metric> = metrics
                 .iter()
-                .filter(|m| matches!(&m.value, Some(Value::Histogram(_))))
+                .filter(|m| matches!(&m.value, Value::Histogram(_)))
                 .collect();
-            histograms.sort_by(|a, b| a.name.cmp(&b.name));
+            histograms.sort_by(|a, b| a.name.cmp(b.name));
 
             if !scalars.is_empty() {
                 let rows: Vec<MetricRow> = scalars.iter().map(|m| MetricRow::from(*m)).collect();
@@ -161,8 +225,8 @@ async fn run_probe(connection: &Connection, name: &str, tags: Vec<MetricTag>) ->
                 println!();
 
                 for metric in &histograms {
-                    if let Some(Value::Histogram(h)) = &metric.value {
-                        print_histogram(&metric.name, &metric.labels, h);
+                    if let Value::Histogram(h) = &metric.value {
+                        print_histogram(metric.name, &metric.labels, h);
                     }
                 }
             }
@@ -191,7 +255,7 @@ pub struct MetricRow {
     pub value: String,
 }
 
-impl From<&Metric> for MetricRow {
+impl From<&Metric<'_>> for MetricRow {
     fn from(m: &Metric) -> Self {
         let labels = {
             let s = format_labels(&m.labels);
@@ -199,14 +263,13 @@ impl From<&Metric> for MetricRow {
         };
 
         let (kind, value) = match &m.value {
-            Some(Value::Counter(c)) => ("counter".to_string(), c.to_string()),
-            Some(Value::Gauge(g)) => ("gauge".to_string(), g.to_string()),
-            Some(Value::Histogram(h)) => ("histogram".to_string(), format!("count={}", h.total_count)),
-            None => ("unknown".to_string(), "-".to_string()),
+            Value::Counter(c) => ("counter".to_string(), c.to_string()),
+            Value::Gauge(g) => ("gauge".to_string(), g.to_string()),
+            Value::Histogram(h) => ("histogram".to_string(), format!("count={}", h.total_count)),
         };
 
         Self {
-            name: m.name.clone(),
+            name: m.name.to_owned(),
             labels,
             kind,
             value,

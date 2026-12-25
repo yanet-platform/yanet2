@@ -440,10 +440,7 @@ impl Connection {
     ///
     /// The service goes by its fully-qualified name and the method by its
     /// wire name (e.g. `"Ready"`); a failure is reported under the
-    /// user-facing verb (e.g. `"ready"`). The request and response are any
-    /// `prost` messages — the shared codec is built from them. A CLI probing
-    /// several services calls this per service, so they all share a single
-    /// channel.
+    /// user-facing verb. The request selects the gRPC content subtype.
     pub async fn invoke_unary<Req, Resp>(
         &self,
         action: &str,
@@ -452,10 +449,10 @@ impl Connection {
         request: Req,
     ) -> Result<Resp, Error>
     where
-        Req: Message + 'static,
-        Resp: Message + Default + 'static,
+        Req: ync_rpc::Encode,
+        Resp: ync_rpc::Decode,
     {
-        let mut grpc = Grpc::new(self.channel.clone())
+        let mut grpc = ync_rpc::Client::new(self.channel.clone())
             .send_compressed(CompressionEncoding::Zstd)
             .accept_compressed(CompressionEncoding::Zstd)
             .accept_compressed(CompressionEncoding::Gzip);
@@ -469,13 +466,7 @@ impl Connection {
             )
         })?;
 
-        grpc.ready()
-            .await
-            .map_err(|err| Error::from_status(Status::unavailable(err.to_string()), action, &self.endpoint, service))?;
-
-        let codec: ProstCodec<Req, Resp> = ProstCodec::default();
-
-        grpc.unary(Request::new(request), path, codec)
+        grpc.unary_at(Request::new(request), path)
             .await
             .map(|response| response.into_inner())
             .map_err(|status| Error::from_status(status, action, &self.endpoint, service))

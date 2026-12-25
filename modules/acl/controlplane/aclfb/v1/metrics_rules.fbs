@@ -1,0 +1,10 @@
+namespace modules.acl.controlplane.aclfb.v1;
+
+/// Empty selectors match every position. Other values match literally.
+table GetMetricsRulesRequest {
+  config:string;
+  device:string;
+  pipeline:string;
+  function:string;
+  chain:string;
+}
