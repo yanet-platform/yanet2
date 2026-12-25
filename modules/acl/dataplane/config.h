@@ -71,6 +71,7 @@ enum {
 enum {
 	ACL_GRAPH_MAX_DIRECT_CLASSES = UINT16_MAX + 1,
 	ACL_GRAPH_PAGE_SIZE = UINT8_MAX + 1,
+	ACL_LANE_COUNT = 16,
 };
 
 enum acl_graph_axis {
@@ -107,6 +108,15 @@ struct acl_graph_header {
 struct acl_graph {
 	const uint32_t *level[ACL_GRAPH_LEVELS];
 	uint32_t source_ports;
+};
+
+// The service pointer starts at the selected device's row.
+struct acl_lanes {
+	const uint32_t *services;
+	const uint32_t *destinations;
+	const uint32_t *codes;
+	const uint32_t *answers;
+	uint32_t code_words;
 };
 
 /*
@@ -160,6 +170,8 @@ struct acl_prepared {
 	struct acl_family_rows rows6;
 	struct acl_graph graph4;
 	struct acl_graph graph6;
+	struct acl_lanes lanes4;
+	struct acl_lanes lanes6;
 };
 
 /*
@@ -303,10 +315,27 @@ struct acl_filter_ip6_icmp {
 	struct rule_table root_joint;
 };
 
+// A lane keeps only the source distinctions needed by its answer rows.
+//
+// The slice holds services, destination rows, source codes and answers,
+// in that order. Row widths and the answer count are in 32-bit words.
+// Each source has one word per lane or two packed codes per word.
+struct acl_lanes_layout {
+	uint32_t devices;
+	uint32_t service_width;
+	uint32_t destination_rows;
+	uint32_t destination_width;
+	uint32_t sources;
+	uint32_t code_words;
+	uint32_t answers;
+};
+
 // Each family owns a slice of graph words in its own memory context.
+// A zero lane layout selects the original paged graph.
 struct acl_graph_config {
 	struct memory_context *memory_context;
 	struct shm_vmap_desc words;
+	struct acl_lanes_layout lanes;
 };
 
 /*
@@ -398,6 +427,6 @@ struct acl_module_config {
 };
 
 _Static_assert(
-	sizeof(struct acl_module_config) == 3992,
+	sizeof(struct acl_module_config) == 4056,
 	"the configuration changed size: pin the new one, at most 4096 bytes"
 );
