@@ -54,7 +54,7 @@ func buildNet6Index(
 	if _, err := index.BuildPage(0, shift, 1, len(starts)); err != nil {
 		return 0, fmt.Errorf("index %q: %w", name, err)
 	}
-	cursor, err := initNet6Array(array, entity, name, uint64(len(index.Words)))
+	cursor, err := initCells(&array.MemoryContext, &array.Words, entity, name, uint64(len(index.Words)))
 	if err != nil {
 		return 0, err
 	}

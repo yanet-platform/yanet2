@@ -36,11 +36,6 @@ func (m *Device) Stage() *Stage {
 	return &stage
 }
 
-// foldDevice folds a device identifier into a list's hash.
-func foldDevice(hash, id uint32) uint32 {
-	return hash*31 + id
-}
-
 // CompileDevice compiles the device attribute of a ruleset to its classes
 // and its stage: the domain spans the identifiers up to the largest a
 // present rule names, one its value line cannot hold refused.
@@ -60,7 +55,7 @@ func CompileDevice(rules []DeviceRule) (*Device, error) {
 	}
 	groups, firsts := groupRules(len(rules), func(idx int) ([]uint32, bool) {
 		return rules[idx].IDs, rules[idx].Absent
-	}, foldDevice)
+	}, foldID)
 
 	values := make([]uint32, maxID+1)
 	regions := newRefiner(maxID + 1)

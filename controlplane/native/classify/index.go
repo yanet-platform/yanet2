@@ -14,7 +14,7 @@ const classesPerBlock = 1024
 // Add appends a class and returns its number.
 func (m *classList[T]) Add(value T) uint32 {
 	number := m.Count
-	if number/classesPerBlock == uint32(len(m.Blocks)) {
+	if number%classesPerBlock == 0 {
 		m.Blocks = append(m.Blocks, new([classesPerBlock]T))
 	}
 	*m.Get(number) = value
