@@ -183,11 +183,15 @@ func checkPolicies(ctx context.Context, c pb.L3BServiceClient, lock *os.File, pa
 				return nil, err
 			}
 			p := r.GetPage()
-			if p == nil || !proto.Equal(p.Object, vs.Parent) || !bytes.Equal(p.AcceptedToken, version.Token) || !bytes.Equal(p.PolicyToken, result.PolicyToken) || !bytes.Equal(p.PolicyPublication, result.Publication) || !bytes.Equal(p.Cohort, cohort) || p.Adoption != pb.Adoption_ADOPTION_ADOPTED {
+			if p == nil || !proto.Equal(p.Object, vs.Parent) || !bytes.Equal(p.AcceptedToken, version.Token) || !bytes.Equal(p.PolicyToken, result.PolicyToken) || !bytes.Equal(p.PolicyPublication, result.Publication) || !bytes.Equal(p.Cohort, cohort) {
 				return nil, errIncomplete
 			}
-			if !bytes.Equal(p.TargetPublication, target.Publication) {
+			if len(p.TargetPublication) != 0 && !bytes.Equal(p.TargetPublication, target.Publication) &&
+				(p.Adoption == pb.Adoption_ADOPTION_PENDING || p.Adoption == pb.Adoption_ADOPTION_ADOPTED) {
 				return nil, errPublicationChanged
+			}
+			if p.Adoption != pb.Adoption_ADOPTION_ADOPTED || len(p.TargetPublication) == 0 {
+				return nil, errIncomplete
 			}
 			for _, worker := range p.Workers {
 				id := string(worker.GetWorkerId())
