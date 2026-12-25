@@ -27,10 +27,10 @@ def load(path, name):
 def ident(tag):
     return base64.b64encode((tag.encode() + b'\x00' * 32)[:32]).decode()
 
-def adopted_status():
-    return json.dumps({'object': {'name': 'l3b-lab', 'incarnation': ident('mod')}, 'adoption': 1, 'end': {'complete': True}}).encode()
+def adopted_status(adoption=1):
+    return json.dumps({'object': {'name': 'l3b-lab', 'incarnation': ident('mod')}, 'adoption': adoption, 'end': {'complete': True}}).encode()
 
-def fake_l3b(argv, **kwargs):
+def fake_l3b(argv, adoption=1, **kwargs):
     assert argv[argv.index('--endpoint')+1] == 'grpcs://127.0.0.1:9443'
     assert argv[argv.index('--ca')+1] == '/run/l3b/ca.pem'
     assert argv[argv.index('--client-cert')+1] == '/run/l3b/l3b-operator.pem'
@@ -53,7 +53,7 @@ def fake_l3b(argv, **kwargs):
         assert document == dict(services=dict(members=[dict(service=dict(name='l3b-lab-svc', incarnation=ident('svc')), membership_revision=ident('revision'))]))
     if action in ('vs', 'module-config'):
         if 'status' in argv:
-            return adopted_status()
+            return adopted_status(adoption)
         return json.dumps({'message': 'accepted'}).encode()
     raise AssertionError(argv)
 
@@ -66,13 +66,13 @@ def check_permanent(wait):
         else:
             raise AssertionError('ignored permanent CLI error')
 
-def check_wait(setup, wait):
+def check_wait(setup, wait, adoption=1):
     assert setup.EXPECTED.read_text() == ident('mod')
-    stale = json.dumps({'object': {'incarnation': ident('old')}, 'adoption': 1}).encode()
-    replies = [subprocess.CalledProcessError(4, 'cli', b'unavailable'), stale, adopted_status()]
-    with patch('subprocess.check_output', side_effect=replies) as calls, patch('time.sleep'), patch('time.monotonic', side_effect=[0,1,2,3]):
+    stale = json.dumps({'object': {'incarnation': ident('old')}, 'adoption': adoption}).encode()
+    replies = [subprocess.CalledProcessError(4, 'cli', b'unavailable'), stale, adopted_status(4 if adoption == 1 else 1), adopted_status(adoption)]
+    with patch('subprocess.check_output', side_effect=replies) as calls, patch('time.sleep'), patch('time.monotonic', side_effect=[0,1,2,3,4]):
         wait('l3b-lab')
-        assert calls.call_count == 3
+        assert calls.call_count == 4
     check_permanent(wait)
 
 with patch.dict('sys.modules', demo=load('scenarios/l3b-five-reals/demo.py', 'demo')):
@@ -146,9 +146,10 @@ with tempfile.TemporaryDirectory() as directory:
         setup = load(f'scenarios/{scenario}/setup.py', scenario.replace('-', '_'))
         setup.EXPECTED = pathlib.Path(directory, scenario)
         setup.UNRDUP_CONFIG = directory + '/unrdup.yaml'
+        adoption = 4 if scenario == 'unrdup-a7' else 1
         def fake(argv, **kwargs):
             if argv[0] == setup.L3B_CLI:
-                return fake_l3b(argv, **kwargs)
+                return fake_l3b(argv, adoption=adoption, **kwargs)
             if argv[0] == setup.UNRDUP_CLI:
                 if argv[1] == 'update':
                     return b'revision: abc\n'
@@ -164,7 +165,7 @@ with tempfile.TemporaryDirectory() as directory:
             setup.publish()
             setup.wait_l3b_adopted('l3b-lab')
             setup.wait_unrdup_adopted('unrdup-lab')
-        check_wait(setup, setup.wait_l3b_adopted)
+        check_wait(setup, setup.wait_l3b_adopted, adoption)
         check_permanent(setup.wait_unrdup_adopted)
         text = pathlib.Path(setup.UNRDUP_CONFIG).read_text()
         for tag in ('svc', 'vs', 'mod'):

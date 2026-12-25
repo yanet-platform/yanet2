@@ -56,7 +56,8 @@ def wait_l3b_adopted(name):
     last = None
     while time.monotonic() < deadline:
         last = l3b_cli('module-config', 'status', '--name', name)
-        if last.get('adoption') == 1 and last['object']['incarnation'] == expected:
+        # NOT_APPLICABLE means all workers adopted the generation without an L3B position.
+        if last.get('adoption') == 4 and last['object']['incarnation'] == expected:
             return
         time.sleep(0.1)
     raise SystemExit(f'l3b module was not adopted: {last}')

@@ -1,7 +1,7 @@
 $schema: ../../yanet2-lab.schema.json
 version: 1
 name: unrdup-a7
-description: Verify that bound unrdup rejects a mismatched carrier destination and clones a matching ICMP error through the adjacent L3B handoff to peer egress.
+description: Verify that bound unrdup rejects a mismatched carrier destination and clones a matching ICMP error without L3B on the chain to peer egress.
 boot:
   controlplane: controlplane.yaml
   controlplane_filter: boot.sh
@@ -17,13 +17,13 @@ steps:
   - name: configure-objects
     argv: [python3, /tmp/yanet/config/unrdup-a7-setup.py]
     timeout: 30s
-  - name: attach-unrdup-l3b
+  - name: attach-unrdup-only
     argv:
       - /tmp/yanet/cli/yanet-cli-function
       - update
       - --name=test
       - --chains
-      - chain2:1=unrdup:unrdup-lab,l3b:l3b-lab,forward:forward0,route:route0
+      - chain2:1=unrdup:unrdup-lab,forward:forward0,route:route0
   - name: wait-ready
     argv: [python3, /tmp/yanet/config/unrdup-a7-setup.py, wait]
     timeout: 30s
@@ -41,7 +41,7 @@ probes:
     expect:
       drop: true
   # The matching carrier makes unrdup emit its peer clone (IP-in-IP,
-  # IPPROTO_IPV4) marked synchronously complete; L3B passes it to forward and
+  # IPPROTO_IPV4) marked synchronously complete; it reaches forward and
   # route, which applies the one-hop TTL decrement and MAC swap.
   - name: matching-carrier-clones-to-peer-egress
     ingress: 0

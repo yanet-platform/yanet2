@@ -125,10 +125,9 @@ route FIB) is still applied after the custom boot.
   source-route, Record Route, and Timestamp option admission: admitted echo
   requests get an Echo Reply, while malformed and remaining-route vectors are
   dropped.
-- `unrdup-a7` boots L3B and unrdup, binds an unrdup service to its adjacent
-  L3B module, and verifies that a mismatched ICMP-error carrier drops and a
+- `unrdup-a7` boots L3B and unrdup, keeps L3B outside the packet path, and verifies that a mismatched ICMP-error carrier drops and a
   matching carrier clones as IPv4-in-IPv4 to peer egress.
-- `unrdup-a7-samepath` runs the A7 checks on the same unrdup -> L3B chain and
+- `unrdup-a7-samepath` runs the A7 checks on an unrdup -> L3B chain and
   adds a plain echo answered by L3B and a remaining-LSRR echo dropped at the
   first admission.
 - `l3b-five-reals` starts live IPv4 and IPv6 HTTP VIPs backed by five reals and
