@@ -27,6 +27,9 @@ def load(path, name):
 def ident(tag):
     return base64.b64encode((tag.encode() + b'\x00' * 32)[:32]).decode()
 
+def adopted_status():
+    return json.dumps({'object': {'name': 'l3b-lab', 'incarnation': ident('mod')}, 'adoption': 1, 'end': {'complete': True}}).encode()
+
 def fake_l3b(argv, **kwargs):
     assert argv[argv.index('--endpoint')+1] == 'grpcs://127.0.0.1:9443'
     assert argv[argv.index('--ca')+1] == '/run/l3b/ca.pem'
@@ -50,7 +53,7 @@ def fake_l3b(argv, **kwargs):
         assert document == dict(services=dict(members=dict(items=[dict(service=dict(name='l3b-lab-svc', incarnation=ident('svc')), membership_revision=ident('revision'))])))
     if action in ('vs', 'module-config'):
         if 'status' in argv:
-            return json.dumps({'object': {'name': 'l3b-lab', 'incarnation': ident('mod')}, 'adoption': 1, 'end': {'complete': True}}).encode()
+            return adopted_status()
         return json.dumps({'message': 'accepted'}).encode()
     raise AssertionError(argv)
 
@@ -66,7 +69,7 @@ def check_permanent(wait):
 def check_wait(setup, wait):
     assert setup.EXPECTED.read_text() == ident('mod')
     stale = json.dumps({'object': {'incarnation': ident('old')}, 'adoption': 1}).encode()
-    replies = [subprocess.CalledProcessError(4, 'cli', b'unavailable'), stale, fake_l3b(['cli','v2','module-config','status'])]
+    replies = [subprocess.CalledProcessError(4, 'cli', b'unavailable'), stale, adopted_status()]
     with patch('subprocess.check_output', side_effect=replies) as calls, patch('time.sleep'), patch('time.monotonic', side_effect=[0,1,2,3]):
         wait('l3b-lab')
         assert calls.call_count == 3
