@@ -33,6 +33,14 @@ func TakeFlatBuffer[Root any](builder *flatbuffers.Builder) *FlatBuffer[Root] {
 	data := builder.FinishedBytes()
 	builder.Bytes = nil
 	builder.Reset()
+	return WrapFlatBuffer[Root](data)
+}
+
+// WrapFlatBuffer sends an immutable, complete FlatBuffer without copying it.
+//
+// The caller must have built or verified the message for Root and must keep
+// all aliases read-only for the lifetime of the snapshot.
+func WrapFlatBuffer[Root any](data []byte) *FlatBuffer[Root] {
 	return &FlatBuffer[Root]{data: data}
 }
 

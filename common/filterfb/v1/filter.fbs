@@ -1,0 +1,26 @@
+namespace common.filterfb.v1;
+
+table Device {
+  name:string;
+}
+
+struct VlanRange {
+  from:uint;
+  to:uint;
+}
+
+struct ProtoRange {
+  from:uint;
+  to:uint;
+}
+
+struct PortRange {
+  from:uint;
+  to:uint;
+}
+
+enum FragmentKind:int { Any, None, Frag }
+
+struct Fragment {
+  kind:FragmentKind;
+}

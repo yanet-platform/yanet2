@@ -197,6 +197,11 @@ FB_BUILD_DIR ?= $(YANET_BUILD_DIR)/common
 FB_REFLECTION := tools/fbgen/internal/reflection
 FB_MESSAGES := common/go/xflatbuffers/testdata/messages
 FB_MESSAGE_INPUTS := $(FB_MESSAGES)/messages.fbs $(COMMON_FB)/ipv4addr.fbs common/commonfb/flatc-version Makefile
+FILTER_FB := common/filterfb/v1
+ACL_FB := modules/acl/controlplane/aclfb/v1
+ACL_FB_INPUTS := $(ACL_FB)/acl.fbs $(ACL_FB)/transport.fbs $(FILTER_FB)/filter.fbs \
+	$(COMMON_FB)/ipv4addr.fbs $(COMMON_FB)/ipv4network.fbs \
+	$(COMMON_FB)/ipv6addr.fbs $(COMMON_FB)/ipv6network.fbs common/commonfb/flatc-version Makefile
 FB_WEB := $(FB_BUILD_DIR)/web
 FBGEN_SOURCES := $(filter-out %_test.go,$(wildcard tools/fbgen/*.go))
 
@@ -204,7 +209,8 @@ check-flatc:
 	@test "$$(flatc --version)" = "flatc version $(FLATC_VERSION)" || \
 		{ echo "ERROR: flatc $(FLATC_VERSION) is required" >&2; exit 1; }
 
-flatbuffers-go: $(COMMON_FB)/all.fb.go $(FB_MESSAGES)/messages.fb.go $(FB_MESSAGES)/verify.fb.go
+flatbuffers-go: $(COMMON_FB)/all.fb.go $(FB_MESSAGES)/messages.fb.go $(FB_MESSAGES)/verify.fb.go \
+	$(FILTER_FB)/filter.fb.go $(ACL_FB)/transport.fb.go $(ACL_FB)/acl.fb.go $(ACL_FB)/verify.fb.go
 
 # Compile flatc output separately. Its union helpers include unused imports
 # and type parameters, while handwritten web sources forbid both.
@@ -241,6 +247,22 @@ $(FB_REFLECTION)/reflection.fb.go: go.mod common/commonfb/flatc-version Makefile
 	@module=$$(go list -f '{{.Module.Dir}}' github.com/google/flatbuffers/go) && \
 		flatc --go --gen-onefile --go-namespace reflection --filename-suffix .fb \
 		-o $(FB_REFLECTION) "$$module/reflection/reflection.fbs"
+
+$(FILTER_FB)/filter.fb.go: $(FILTER_FB)/filter.fbs common/commonfb/flatc-version Makefile | check-flatc
+	flatc --go --gen-onefile --go-namespace filterfb --filename-suffix .fb \
+		--go-module-name github.com/yanet-platform/yanet2 -I . -o $(@D) $<
+
+$(ACL_FB)/transport.fb.go: $(ACL_FB)/transport.fbs common/commonfb/flatc-version Makefile | check-flatc
+$(ACL_FB)/acl.fb.go: $(ACL_FB_INPUTS) | check-flatc
+$(ACL_FB)/transport.fb.go $(ACL_FB)/acl.fb.go:
+	flatc --go --gen-onefile --go-namespace aclfb --filename-suffix .fb \
+		--go-module-name github.com/yanet-platform/yanet2 -I . -o $(@D) $<
+
+$(FB_BUILD_DIR)/acl.bfbs: $(ACL_FB_INPUTS) | check-flatc
+	flatc -b --schema --bfbs-builtins -I . -o "$(FB_BUILD_DIR)" $<
+
+$(ACL_FB)/verify.fb.go: $(FB_BUILD_DIR)/acl.bfbs $(FB_REFLECTION)/reflection.fb.go $(FBGEN_SOURCES)
+	go run ./tools/fbgen -package aclfb -out $@ $<
 
 $(FB_MESSAGES)/messages.fb.go: $(FB_MESSAGE_INPUTS) | check-flatc
 	flatc --go --gen-onefile --go-namespace messages --filename-suffix .fb \

@@ -1,0 +1,87 @@
+include "common/filterfb/v1/filter.fbs";
+include "common/commonfb/v1/ipv4network.fbs";
+include "common/commonfb/v1/ipv6network.fbs";
+include "modules/acl/controlplane/aclfb/v1/transport.fbs";
+
+namespace modules.acl.controlplane.aclfb.v1;
+
+enum RuleKind:int { Unspecified, L2, L3, L4 }
+
+enum ActionKind:int {
+  Pass = 0,
+  Deny = 1,
+  Count = 2,
+  CheckState = 4,
+  CreateState = 5,
+  Log = 6
+}
+
+struct Action {
+  kind:ActionKind;
+}
+
+table Rule {
+  actions:[Action];
+  counter:string;
+  devices:[common.filterfb.v1.Device];
+  sources4:[common.commonfb.v1.IPv4Network];
+  sources6:[common.commonfb.v1.IPv6Network];
+  destinations4:[common.commonfb.v1.IPv4Network];
+  destinations6:[common.commonfb.v1.IPv6Network];
+  proto_ranges:[common.filterfb.v1.ProtoRange];
+  transports:[Transport];
+  src_port_ranges:[common.filterfb.v1.PortRange];
+  dst_port_ranges:[common.filterfb.v1.PortRange];
+  fragment:common.filterfb.v1.Fragment;
+  kind:RuleKind;
+}
+
+/// Keep the same slots as ShowConfigResponse so both can use one snapshot.
+table UpdateConfigRequest {
+  name:string;
+  rules:[Rule];
+  fwtable_name_v4:string;
+  fwtable_name_v6:string;
+}
+
+table UpdateConfigResponse {}
+
+table ShowConfigRequest { name:string; }
+
+table ShowConfigResponse {
+  name:string;
+  rules:[Rule];
+  fwtable_name_v4:string;
+  fwtable_name_v6:string;
+}
+
+table DeleteConfigRequest { name:string; }
+
+table DeleteConfigResponse {}
+
+table ListConfigsRequest {}
+
+table ListConfigsResponse { configs:[string]; }
+
+table GetRulesCountersRequest { name:string; }
+
+table RuleCounter {
+  config:string;
+  device:string;
+  pipeline:string;
+  function:string;
+  chain:string;
+  counter:string;
+  packets:ulong;
+  bytes:ulong;
+}
+
+table GetRulesCountersResponse { counters:[RuleCounter]; }
+
+rpc_service ACLService {
+  UpdateConfig(UpdateConfigRequest):UpdateConfigResponse;
+  DeleteConfig(DeleteConfigRequest):DeleteConfigResponse;
+  ShowConfig(ShowConfigRequest):ShowConfigResponse;
+  ListConfigs(ListConfigsRequest):ListConfigsResponse;
+  GetRulesCounters(GetRulesCountersRequest):GetRulesCountersResponse;
+}
