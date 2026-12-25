@@ -243,12 +243,19 @@ func Test_L3BModule_ListSessionsThroughGateway(t *testing.T) {
 		request := &pb.ListSessionsRequest{Name: service.Name}
 		cancelled, stop := context.WithCancel(ctx)
 		defer stop()
-		result, err := publisher.ListSessions(slotRetryContext{cancelled, stop}, request)
+		key, value, err := objectshm.ReadStableSlot(slotRetryContext{cancelled, stop}, front, 3)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Zero(t, key)
+		require.Zero(t, value)
+		result, err := publisher.ListSessions(cancelled, request)
 		require.Equal(t, codes.Canceled, status.Code(err))
 		require.Nil(t, result)
 
 		commit := func() { atomic.StoreUint64(sequence, 4) }
-		result, err = publisher.ListSessions(slotRetryContext{ctx, commit}, request)
+		_, value, err = objectshm.ReadStableSlot(slotRetryContext{ctx, commit}, front, 3)
+		require.NoError(t, err)
+		require.EqualValues(t, 4, value.Sequence)
+		result, err = publisher.ListSessions(ctx, request)
 		require.NoError(t, err)
 		require.True(t, result.Page.Complete)
 		require.Len(t, result.Page.Records, 2)
