@@ -44,8 +44,6 @@ breaking:
     RPC_NO_DELETE:
       - modules/pdump/controlplane/pdumppb/v1/pdump.proto
     # Remove these exceptions once the metrics migration reaches the base.
-    PACKAGE_NO_DELETE:
-      - modules/acl/controlplane/aclpb/v1
     PACKAGE_SERVICE_NO_DELETE:
       - controlplane/ynpb/v1/metrics.proto
       - controlplane/ynpb/v1/port.proto
