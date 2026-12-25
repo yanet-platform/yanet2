@@ -1,6 +1,5 @@
 // Package grpcmetrics provides opt-in gRPC unary and stream server
-// interceptors that record per-call metrics and render them to
-// commonpb.Metric.
+// interceptors that record per-call metrics.
 //
 // Each ServerMetrics instance tracks three metric families:
 //   - grpc_server_started_total    — counter per {grpc_type, grpc_service, grpc_method[, config]}
@@ -36,7 +35,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
 )
 
@@ -104,18 +102,10 @@ func newCallSeries(buckets []float64) *callSeries {
 }
 
 // AppendTo appends this series' metrics, labelled with labels, to out.
-func (m *callSeries) AppendTo(out []*commonpb.Metric, labels []*commonpb.Label) []*commonpb.Metric {
+func (m *callSeries) AppendTo(out []metrics.Sample, labels []metrics.Label) []metrics.Sample {
 	return append(out,
-		&commonpb.Metric{
-			Name:   "grpc_server_started_total",
-			Labels: labels,
-			Value:  commonpb.MetricValueToProto(&m.started),
-		},
-		&commonpb.Metric{
-			Name:   "grpc_server_handling_seconds",
-			Labels: labels,
-			Value:  commonpb.MetricValueToProto(m.handling),
-		},
+		metrics.NewCounterSample("grpc_server_started_total", m.started.Load(), labels...),
+		metrics.NewHistogramSample("grpc_server_handling_seconds", m.handling.Snapshot(), labels...),
 	)
 }
 
@@ -134,12 +124,8 @@ type codeSeries struct {
 }
 
 // AppendTo appends this series' metric, labelled with labels, to out.
-func (m *codeSeries) AppendTo(out []*commonpb.Metric, labels []*commonpb.Label) []*commonpb.Metric {
-	return append(out, &commonpb.Metric{
-		Name:   "grpc_server_handled_total",
-		Labels: labels,
-		Value:  commonpb.MetricValueToProto(&m.count),
-	})
+func (m *codeSeries) AppendTo(out []metrics.Sample, labels []metrics.Label) []metrics.Sample {
+	return append(out, metrics.NewCounterSample("grpc_server_handled_total", m.count.Load(), labels...))
 }
 
 // Record counts a handled call (by status code).
@@ -397,17 +383,18 @@ func (m *ServerMetrics) recordExit(
 	handled.Record()
 }
 
-// Collect returns the current snapshot of all metric series as commonpb.Metric
-// values, pruning stale series first.
-func (m *ServerMetrics) Collect() []*commonpb.Metric {
+// Collect prunes stale series and returns a snapshot of the remaining metrics.
+func (m *ServerMetrics) Collect() []metrics.Sample {
 	m.reconcile()
 
-	var out []*commonpb.Metric
-	for _, entry := range m.calls.Metrics() {
-		out = entry.Value.AppendTo(out, commonpb.MetricLabelsToProto(entry.ID.Labels))
+	calls := m.calls.Metrics()
+	handled := m.handled.Metrics()
+	out := make([]metrics.Sample, 0, 2*len(calls)+len(handled))
+	for _, entry := range calls {
+		out = entry.Value.AppendTo(out, metrics.LabelsFromMap(entry.ID.Labels))
 	}
-	for _, entry := range m.handled.Metrics() {
-		out = entry.Value.AppendTo(out, commonpb.MetricLabelsToProto(entry.ID.Labels))
+	for _, entry := range handled {
+		out = entry.Value.AppendTo(out, metrics.LabelsFromMap(entry.ID.Labels))
 	}
 
 	return out

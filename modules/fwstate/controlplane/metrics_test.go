@@ -6,13 +6,14 @@ import (
 	"github.com/stretchr/testify/require"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
 // baseLabels is the shared label set used by collectDataplaneMetrics for every
 // fwstate counter.
-func baseLabels() []*commonpb.Label {
-	return []*commonpb.Label{
+func baseLabels() []metrics.Label {
+	return []metrics.Label{
 		{Name: "config", Value: "cfg"},
 		{Name: "device", Value: "dev0"},
 		{Name: "pipeline", Value: "pl"},
@@ -22,18 +23,18 @@ func baseLabels() []*commonpb.Label {
 }
 
 // findMetric returns the first metric with the given name, or nil.
-func findMetric(t *testing.T, metrics []*commonpb.Metric, name string) *commonpb.Metric {
+func findMetric(t *testing.T, metrics []metrics.Sample, name string) *metrics.Sample {
 	t.Helper()
 	for _, m := range metrics {
 		if m.Name == name {
-			return m
+			return &m
 		}
 	}
 	return nil
 }
 
 // labelValue returns the value of the named label, or "" if absent.
-func labelValue(m *commonpb.Metric, name string) string {
+func labelValue(m *metrics.Sample, name string) string {
 	for _, l := range m.Labels {
 		if l.Name == name {
 			return l.Value
@@ -44,12 +45,11 @@ func labelValue(m *commonpb.Metric, name string) string {
 
 // counterValue returns the counter payload of m, failing the test if m is not a
 // counter metric.
-func counterValue(t *testing.T, m *commonpb.Metric) uint64 {
+func counterValue(t *testing.T, m *metrics.Sample) uint64 {
 	t.Helper()
 	require.NotNil(t, m, "metric not found")
-	c, ok := m.Value.(*commonpb.Metric_Counter)
-	require.True(t, ok, "metric %q is not a counter", m.Name)
-	return c.Counter
+	require.Equal(t, metrics.SampleTypeCounter, m.Type)
+	return m.Counter
 }
 
 // TestEmitCounterMetricsKnownCounters checks that the well-known fwstate
@@ -304,11 +304,11 @@ func TestEmitCounterMetricsAggregatesWorkers(t *testing.T) {
 // stubMetricsSource is a canned metrics source that returns a fixed
 // series list and records the tags it was queried with.
 type stubMetricsSource struct {
-	series  []*commonpb.Metric
-	gotTags []*commonpb.MetricTag
+	series  []metrics.Sample
+	gotTags []metrics.Label
 }
 
-func (m *stubMetricsSource) Metrics(tags ...*commonpb.MetricTag) ([]*commonpb.Metric, error) {
+func (m *stubMetricsSource) Metrics(tags ...metrics.Label) ([]metrics.Sample, error) {
 	m.gotTags = tags
 	return m.series, nil
 }
@@ -317,14 +317,14 @@ func (m *stubMetricsSource) Metrics(tags ...*commonpb.MetricTag) ([]*commonpb.Me
 // metrics RPC merges every source's series and forwards the request's
 // tags to each source.
 func Test_MetricsService_AggregatesAllSources(t *testing.T) {
-	fwstateSource := &stubMetricsSource{series: []*commonpb.Metric{
-		commonpb.NewMetricCounter("fwstate_rx_packets", 3,
-			&commonpb.Label{Name: "config", Value: "fw0"},
+	fwstateSource := &stubMetricsSource{series: []metrics.Sample{
+		metrics.NewCounterSample("fwstate_rx_packets", 3,
+			metrics.Label{Name: "config", Value: "fw0"},
 		),
 	}}
-	mapSource := &stubMetricsSource{series: []*commonpb.Metric{
-		commonpb.NewMetricCounter("grpc_server_started_total", 1,
-			&commonpb.Label{Name: "grpc_service", Value: "fwstatemap"},
+	mapSource := &stubMetricsSource{series: []metrics.Sample{
+		metrics.NewCounterSample("grpc_server_started_total", 1,
+			metrics.Label{Name: "grpc_service", Value: "fwstatemap"},
 		),
 	}}
 
@@ -338,6 +338,6 @@ func Test_MetricsService_AggregatesAllSources(t *testing.T) {
 		names = append(names, metric.Name)
 	}
 	require.ElementsMatch(t, []string{"fwstate_rx_packets", "grpc_server_started_total"}, names)
-	require.Equal(t, tags, fwstateSource.gotTags)
-	require.Equal(t, tags, mapSource.gotTags)
+	require.Equal(t, []metrics.Label{{Name: "config", Value: "fw0"}}, fwstateSource.gotTags)
+	require.Equal(t, []metrics.Label{{Name: "config", Value: "fw0"}}, mapSource.gotTags)
 }

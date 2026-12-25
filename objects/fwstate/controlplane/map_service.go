@@ -21,7 +21,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/grpcmetrics"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
@@ -238,7 +237,7 @@ func (m *FWStateMapService) UnaryServerInterceptor() grpc.UnaryServerInterceptor
 // The gRPC series carry the map service's own service and method labels;
 // the module's metrics RPC aggregates them with the fwstate module metrics so
 // map RPC traffic is reachable from a single endpoint.
-func (m *FWStateMapService) Metrics(tags ...*commonpb.MetricTag) ([]*commonpb.Metric, error) {
+func (m *FWStateMapService) Metrics(tags ...metrics.Label) ([]metrics.Sample, error) {
 	result := m.collectMapStats()
 
 	if m.metrics != nil {
@@ -249,13 +248,13 @@ func (m *FWStateMapService) Metrics(tags ...*commonpb.MetricTag) ([]*commonpb.Me
 
 // collectMapStats emits the gauge metric set derived from the table
 // statistics of every live map, one series set per table.
-func (m *FWStateMapService) collectMapStats() []*commonpb.Metric {
+func (m *FWStateMapService) collectMapStats() []metrics.Sample {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	now, haveNow := m.dataplaneTime()
 
-	result := make([]*commonpb.Metric, 0, len(m.maps)*8)
+	result := make([]metrics.Sample, 0, len(m.maps)*8)
 	for name, fwMap := range m.maps {
 		// A nat64 map is one set per table, each under the address family
 		// its keys are of.
@@ -277,20 +276,20 @@ func (m *FWStateMapService) collectMapStats() []*commonpb.Metric {
 // working with the map and af labels in place of the config label.
 func mapStatsGauges(
 	mapName, af string, now uint64, haveNow bool, stats mapStats,
-) []*commonpb.Metric {
-	labels := []*commonpb.Label{
+) []metrics.Sample {
+	labels := []metrics.Label{
 		{Name: "map", Value: mapName},
 		{Name: "af", Value: af},
 	}
 
-	gauges := []*commonpb.Metric{
-		commonpb.NewMetricGauge("fwstate_index_size", float64(stats.IndexSize), labels...),
-		commonpb.NewMetricGauge("fwstate_extra_bucket_count", float64(stats.ExtraBucketCount), labels...),
-		commonpb.NewMetricGauge("fwstate_max_chain_length", float64(stats.MaxChainLength), labels...),
-		commonpb.NewMetricGauge("fwstate_layer_count", float64(stats.LayerCount), labels...),
-		commonpb.NewMetricGauge("fwstate_stale_layer_count", float64(stats.StaleLayerCount), labels...),
-		commonpb.NewMetricGauge("fwstate_total_elements", float64(stats.TotalElements), labels...),
-		commonpb.NewMetricGauge("fwstate_memory_bytes", float64(stats.MemoryUsed), labels...),
+	gauges := []metrics.Sample{
+		metrics.NewGaugeSample("fwstate_index_size", float64(stats.IndexSize), labels...),
+		metrics.NewGaugeSample("fwstate_extra_bucket_count", float64(stats.ExtraBucketCount), labels...),
+		metrics.NewGaugeSample("fwstate_max_chain_length", float64(stats.MaxChainLength), labels...),
+		metrics.NewGaugeSample("fwstate_layer_count", float64(stats.LayerCount), labels...),
+		metrics.NewGaugeSample("fwstate_stale_layer_count", float64(stats.StaleLayerCount), labels...),
+		metrics.NewGaugeSample("fwstate_total_elements", float64(stats.TotalElements), labels...),
+		metrics.NewGaugeSample("fwstate_memory_bytes", float64(stats.MemoryUsed), labels...),
 	}
 
 	if haveNow {
@@ -298,7 +297,7 @@ func mapStatsGauges(
 		if stats.MaxDeadline > now {
 			deadlineTTL = stats.MaxDeadline - now
 		}
-		gauges = append(gauges, commonpb.NewMetricGauge(
+		gauges = append(gauges, metrics.NewGaugeSample(
 			"fwstate_max_deadline_ns", float64(deadlineTTL), labels...,
 		))
 	}

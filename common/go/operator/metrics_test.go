@@ -7,24 +7,24 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/common/go/operator"
 )
 
 // findMetric returns the metric named name whose label set equals labels,
 // or nil when none does.
-func findMetric(metricList []*commonpb.Metric, name string, labels map[string]string) *commonpb.Metric {
+func findMetric(metricList []metrics.Sample, name string, labels map[string]string) *metrics.Sample {
 	for _, metric := range metricList {
-		if metric.GetName() == name && len(metric.GetLabels()) == len(labels) {
+		if metric.Name == name && len(metric.Labels) == len(labels) {
 			matched := true
-			for _, label := range metric.GetLabels() {
-				if value, ok := labels[label.GetName()]; !ok || value != label.GetValue() {
+			for _, label := range metric.Labels {
+				if value, ok := labels[label.Name]; !ok || value != label.Value {
 					matched = false
 					break
 				}
 			}
 			if matched {
-				return metric
+				return &metric
 			}
 		}
 	}
@@ -46,26 +46,26 @@ func Test_ReconcilerMetrics_Collect_RendersEvents(t *testing.T) {
 
 	total := findMetric(metricList, "test_operator_reconcile_total", map[string]string{})
 	require.NotNil(t, total)
-	require.Equal(t, uint64(2), total.GetCounter())
+	require.Equal(t, uint64(2), total.Counter)
 
 	failures := findMetric(metricList, "test_operator_reconcile_errors_total", map[string]string{})
 	require.NotNil(t, failures)
-	require.Equal(t, uint64(1), failures.GetCounter())
+	require.Equal(t, uint64(1), failures.Counter)
 
 	backoff := findMetric(metricList, "test_operator_backoff_seconds", map[string]string{})
 	require.NotNil(t, backoff)
-	require.Equal(t, 2.0, backoff.GetGauge())
+	require.Equal(t, 2.0, backoff.Gauge)
 
 	applying := findMetric(metricList, "test_operator_state", map[string]string{"state": "applying"})
 	require.NotNil(t, applying)
-	require.Equal(t, 1.0, applying.GetGauge())
+	require.Equal(t, 1.0, applying.Gauge)
 
 	idle := findMetric(metricList, "test_operator_state", map[string]string{"state": "idle"})
 	require.NotNil(t, idle)
-	require.Equal(t, 0.0, idle.GetGauge())
+	require.Equal(t, 0.0, idle.Gauge)
 
 	reconciler.OnBackoffReset()
 	backoff = findMetric(reconciler.Collect(), "test_operator_backoff_seconds", map[string]string{})
 	require.NotNil(t, backoff)
-	require.Equal(t, 0.0, backoff.GetGauge())
+	require.Equal(t, 0.0, backoff.Gauge)
 }

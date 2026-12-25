@@ -11,6 +11,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/yanet-platform/xnetip"
+	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/maptrie"
 	"github.com/yanet-platform/yanet2/common/go/operator"
 	"github.com/yanet-platform/yanet2/common/go/rcucache"
@@ -573,7 +574,7 @@ func Test_GatewayActuator_RejectedFIB_ClassificationLifecycle(t *testing.T) {
 			require.ErrorContains(t, err, "FIB rejected")
 			require.Equal(t, codes.Unavailable, status.Code(err))
 		}
-		requireFIBClassifications(t, metrics.Collect(), "gw0", "route0", tc.unresolved, tc.excluded)
+		requireFIBClassifications(t, commonpb.MetricSamplesToProto(metrics.Collect()), "gw0", "route0", tc.unresolved, tc.excluded)
 		writes, functionUpdates := gateway.receivedWrites()
 		if tc.expected == nil {
 			require.Len(t, writes, len(previousWrites))

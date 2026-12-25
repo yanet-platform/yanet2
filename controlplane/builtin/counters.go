@@ -13,7 +13,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 )
@@ -241,16 +241,13 @@ func (m *Counters) Ports(
 //
 // A family that fails to collect is omitted from the snapshot, so a
 // consumer sees a gap for that scrape rather than stale values.
-func (m *Counters) Collect() []*commonpb.Metric {
-	metrics := make([]*commonpb.Metric, 0)
-
-	if workers, err := m.instance.WorkerCounters(); err == nil {
-		metrics = append(metrics, workerMetrics(workers, uint32(m.instance.Index))...)
-	} else {
+func (m *Counters) Collect() []metrics.Sample {
+	workers, err := m.instance.WorkerCounters()
+	if err != nil {
 		m.log.Warn("failed to collect worker counters", zap.Error(err))
+		return []metrics.Sample{}
 	}
-
-	return metrics
+	return workerMetrics(workers, uint32(m.instance.Index))
 }
 
 // CollectPortMetrics returns a metrics snapshot of the hardware port
@@ -259,34 +256,39 @@ func (m *Counters) Collect() []*commonpb.Metric {
 //
 // A snapshot that fails to collect comes back empty, so a consumer sees a
 // gap for that scrape rather than stale values.
-func (m *Counters) CollectPortMetrics() []*commonpb.Metric {
-	metrics := make([]*commonpb.Metric, 0)
-
-	if ports, err := m.instance.PortCounters(); err == nil {
-		metrics = append(metrics, PortMetrics(ports)...)
-	} else {
+func (m *Counters) CollectPortMetrics() []metrics.Sample {
+	ports, err := m.instance.PortCounters()
+	if err != nil {
 		m.log.Warn("failed to collect port counters", zap.Error(err))
+		return []metrics.Sample{}
 	}
-
-	return metrics
+	return PortMetrics(ports)
 }
 
 // PortMetrics converts a port counter snapshot into cumulative counters.
-func PortMetrics(ports []zone.PortGroup) []*commonpb.Metric {
-	metrics := make([]*commonpb.Metric, 0)
+func PortMetrics(ports []zone.PortGroup) []metrics.Sample {
+	sampleCount := 0
+	for _, port := range ports {
+		sampleCount += len(port.Counters)
+	}
+	samples := make([]metrics.Sample, 0, sampleCount)
+	labelArena := make([][3]metrics.Label, sampleCount)
 	for _, port := range ports {
 		portID := strconv.FormatUint(uint64(port.PortID), 10)
 		for _, counter := range port.Counters {
-			metrics = append(metrics, commonpb.NewMetricCounter(
-				"port_counter_value",
-				counter.Value,
-				&commonpb.Label{Name: "port_id", Value: portID},
-				&commonpb.Label{Name: "port_name", Value: port.PortName},
-				&commonpb.Label{Name: "counter", Value: counter.Name},
+			sampleIdx := len(samples)
+			labelArena[sampleIdx] = [3]metrics.Label{
+				{Name: "port_id", Value: portID},
+				{Name: "port_name", Value: port.PortName},
+				{Name: "counter", Value: counter.Name},
+			}
+			samples = append(samples, metrics.NewCounterSample(
+				"port_counter_value", counter.Value,
+				labelArena[sampleIdx][:]...,
 			))
 		}
 	}
-	return metrics
+	return samples
 }
 
 // workerMetricLabels labels one worker's aggregate series.
@@ -295,8 +297,8 @@ func PortMetrics(ports []zone.PortGroup) []*commonpb.Metric {
 // labels so existing time series are not recreated. A worker polling
 // several queues has no single device or queue to name: its aggregates
 // carry an assignments label listing every polled pair instead.
-func workerMetricLabels(worker zone.WorkerCounter) []*commonpb.Label {
-	labels := []*commonpb.Label{
+func workerMetricLabels(worker zone.WorkerCounter) []metrics.Label {
+	labels := []metrics.Label{
 		{Name: "worker_idx", Value: strconv.FormatUint(uint64(worker.WorkerIdx), 10)},
 		{Name: "core_id", Value: strconv.FormatUint(uint64(worker.CoreID), 10)},
 	}
@@ -307,36 +309,37 @@ func workerMetricLabels(worker zone.WorkerCounter) []*commonpb.Label {
 				"%d/%d", assignment.DeviceID, assignment.QueueID,
 			))
 		}
-		labels = append(labels, &commonpb.Label{
+		labels = append(labels, metrics.Label{
 			Name: "assignments", Value: strings.Join(pairs, ","),
 		})
 		return labels
 	}
 	labels = append(labels,
-		&commonpb.Label{Name: "device_id", Value: strconv.FormatUint(uint64(worker.DeviceID), 10)},
-		&commonpb.Label{Name: "queue_id", Value: strconv.FormatUint(uint64(worker.QueueID), 10)},
+		metrics.Label{Name: "device_id", Value: strconv.FormatUint(uint64(worker.DeviceID), 10)},
+		metrics.Label{Name: "queue_id", Value: strconv.FormatUint(uint64(worker.QueueID), 10)},
 	)
 	return labels
 }
 
-func workerMetrics(workers []zone.WorkerCounter, instanceID uint32) []*commonpb.Metric {
-	metrics := make([]*commonpb.Metric, 0)
+func workerMetrics(workers []zone.WorkerCounter, instanceID uint32) []metrics.Sample {
+	// Each worker has 11 counters, plus at most two pool gauges and one histogram.
+	samples := make([]metrics.Sample, 0, 14*len(workers))
 	instance := strconv.FormatUint(uint64(instanceID), 10)
 	for _, worker := range workers {
 		labels := workerMetricLabels(worker)
 
-		metrics = append(metrics,
-			commonpb.NewMetricCounter("worker_iterations", worker.Iterations, labels...),
-			commonpb.NewMetricCounter("worker_rx_packets", worker.RxPackets, labels...),
-			commonpb.NewMetricCounter("worker_rx_bytes", worker.RxBytes, labels...),
-			commonpb.NewMetricCounter("worker_tx_packets", worker.TxPackets, labels...),
-			commonpb.NewMetricCounter("worker_tx_bytes", worker.TxBytes, labels...),
-			commonpb.NewMetricCounter("worker_remote_rx_packets", worker.RemoteRxPackets, labels...),
-			commonpb.NewMetricCounter("worker_remote_tx_packets", worker.RemoteTxPackets, labels...),
-			commonpb.NewMetricCounter("worker_local_tx_drops", worker.LocalTxDrops, labels...),
-			commonpb.NewMetricCounter("worker_remote_tx_drops", worker.RemoteTxDrops, labels...),
-			commonpb.NewMetricCounter("worker_rx_chained_drops", worker.RxChainedDrops, labels...),
-			commonpb.NewMetricCounter("worker_disposed", worker.Disposed, labels...),
+		samples = append(samples,
+			metrics.NewCounterSample("worker_iterations", worker.Iterations, labels...),
+			metrics.NewCounterSample("worker_rx_packets", worker.RxPackets, labels...),
+			metrics.NewCounterSample("worker_rx_bytes", worker.RxBytes, labels...),
+			metrics.NewCounterSample("worker_tx_packets", worker.TxPackets, labels...),
+			metrics.NewCounterSample("worker_tx_bytes", worker.TxBytes, labels...),
+			metrics.NewCounterSample("worker_remote_rx_packets", worker.RemoteRxPackets, labels...),
+			metrics.NewCounterSample("worker_remote_tx_packets", worker.RemoteTxPackets, labels...),
+			metrics.NewCounterSample("worker_local_tx_drops", worker.LocalTxDrops, labels...),
+			metrics.NewCounterSample("worker_remote_tx_drops", worker.RemoteTxDrops, labels...),
+			metrics.NewCounterSample("worker_rx_chained_drops", worker.RxChainedDrops, labels...),
+			metrics.NewCounterSample("worker_disposed", worker.Disposed, labels...),
 		)
 
 		// The pool gauges are the only worker series keyed by
@@ -345,16 +348,16 @@ func workerMetrics(workers []zone.WorkerCounter, instanceID uint32) []*commonpb.
 		// set so existing time series are not recreated.
 		if worker.RxMempool != nil {
 			poolLabels := append(
-				[]*commonpb.Label{{Name: "instance_id", Value: instance}},
+				[]metrics.Label{{Name: "instance_id", Value: instance}},
 				labels...,
 			)
-			metrics = append(metrics,
-				commonpb.NewMetricGauge(
+			samples = append(samples,
+				metrics.NewGaugeSample(
 					"worker_rx_mempool_capacity",
 					float64(worker.RxMempool.Capacity),
 					poolLabels...,
 				),
-				commonpb.NewMetricGauge(
+				metrics.NewGaugeSample(
 					"worker_rx_mempool_available",
 					float64(worker.RxMempool.Available),
 					poolLabels...,
@@ -363,42 +366,28 @@ func workerMetrics(workers []zone.WorkerCounter, instanceID uint32) []*commonpb.
 		}
 
 		if len(worker.RxBursts) > 0 {
-			metrics = append(metrics, makeHistogram(
+			samples = append(samples, makeHistogram(
 				"worker_rx_bursts",
 				worker.RxBursts,
 				labels...,
 			))
 		}
 	}
-	return metrics
+	return samples
 }
 
 // makeHistogram builds a histogram metric from a slice of raw per-bucket
 // counts. The bucket at index i holds the number of RX polls that returned
 // exactly i packets, so its upper bound is i (packets per burst).
-func makeHistogram(name string, counts []uint64, labels ...*commonpb.Label) *commonpb.Metric {
-	buckets := make([]*commonpb.Bucket, 0, len(counts)+1)
-	var totalCount uint64
-	for i, count := range counts {
-		totalCount += count
-		buckets = append(buckets, &commonpb.Bucket{
+func makeHistogram(name string, counts []uint64, labels ...metrics.Label) metrics.Sample {
+	buckets := make([]metrics.BucketSnapshot, 0, len(counts)+1)
+	for idx, count := range counts {
+		buckets = append(buckets, metrics.BucketSnapshot{
 			Count:      count,
-			UpperBound: float64(i),
+			UpperBound: float64(idx),
 		})
 	}
-	buckets = append(buckets, &commonpb.Bucket{
-		Count:      0,
-		UpperBound: math.Inf(1),
-	})
+	buckets = append(buckets, metrics.BucketSnapshot{UpperBound: math.Inf(1)})
 
-	return &commonpb.Metric{
-		Name:   name,
-		Labels: labels,
-		Value: &commonpb.Metric_Histogram{
-			Histogram: &commonpb.Histogram{
-				Buckets:    buckets,
-				TotalCount: totalCount,
-			},
-		},
-	}
+	return metrics.NewHistogramSample(name, buckets, labels...)
 }

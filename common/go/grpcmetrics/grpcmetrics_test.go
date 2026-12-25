@@ -12,7 +12,6 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
 )
 
@@ -64,7 +63,7 @@ func panicHandler(_ context.Context, _ any) (any, error) {
 }
 
 // findMetric returns the metric from out matching name and the exact label set, or nil.
-func findMetric(metrics []*commonpb.Metric, name string, labels map[string]string) *commonpb.Metric {
+func findMetric(metrics []metrics.Sample, name string, labels map[string]string) *metrics.Sample {
 	for _, m := range metrics {
 		if m.Name != name {
 			continue
@@ -81,24 +80,18 @@ func findMetric(metrics []*commonpb.Metric, name string, labels map[string]strin
 			}
 		}
 		if match && len(got) == len(labels) {
-			return m
+			return &m
 		}
 	}
 	return nil
 }
 
-func counterValue(m *commonpb.Metric) uint64 {
-	if c, ok := m.Value.(*commonpb.Metric_Counter); ok {
-		return c.Counter
+func histogramTotal(m *metrics.Sample) uint64 {
+	var count uint64
+	for _, bucket := range m.Histogram {
+		count += bucket.Count
 	}
-	return 0
-}
-
-func histogramTotal(m *commonpb.Metric) uint64 {
-	if h, ok := m.Value.(*commonpb.Metric_Histogram); ok {
-		return h.Histogram.TotalCount
-	}
-	return 0
+	return count
 }
 
 // TestInterceptorOK verifies a successful unary call records started, the
@@ -119,7 +112,7 @@ func TestInterceptorOK(t *testing.T) {
 
 	started := findMetric(out, "grpc_server_started_total", baseLabels)
 	require.NotNil(t, started, "grpc_server_started_total should be present")
-	assert.Equal(t, uint64(1), counterValue(started))
+	assert.Equal(t, uint64(1), started.Counter)
 
 	handling := findMetric(out, "grpc_server_handling_seconds", baseLabels)
 	require.NotNil(t, handling, "grpc_server_handling_seconds should be present")
@@ -133,7 +126,7 @@ func TestInterceptorOK(t *testing.T) {
 	}
 	handled := findMetric(out, "grpc_server_handled_total", handledLabels)
 	require.NotNil(t, handled, "grpc_server_handled_total should be present")
-	assert.Equal(t, uint64(1), counterValue(handled))
+	assert.Equal(t, uint64(1), handled.Counter)
 }
 
 // TestInterceptorErrorCode verifies that a handler returning a gRPC status
@@ -155,7 +148,7 @@ func TestInterceptorErrorCode(t *testing.T) {
 	}
 	handled := findMetric(out, "grpc_server_handled_total", handledLabels)
 	require.NotNil(t, handled, "grpc_server_handled_total[NotFound] should be present")
-	assert.Equal(t, uint64(1), counterValue(handled))
+	assert.Equal(t, uint64(1), handled.Counter)
 
 	okLabels := map[string]string{
 		"grpc_type":    "unary",
@@ -192,7 +185,7 @@ func TestInterceptorLabeler(t *testing.T) {
 
 	started := findMetric(out, "grpc_server_started_total", labels)
 	require.NotNil(t, started, "grpc_server_started_total should carry config label")
-	assert.Equal(t, uint64(1), counterValue(started))
+	assert.Equal(t, uint64(1), started.Counter)
 
 	handling := findMetric(out, "grpc_server_handling_seconds", labels)
 	require.NotNil(t, handling, "grpc_server_handling_seconds should carry config label")
@@ -206,7 +199,7 @@ func TestInterceptorLabeler(t *testing.T) {
 	}
 	handled := findMetric(out, "grpc_server_handled_total", handledLabels)
 	require.NotNil(t, handled, "grpc_server_handled_total should carry config label")
-	assert.Equal(t, uint64(1), counterValue(handled))
+	assert.Equal(t, uint64(1), handled.Counter)
 }
 
 // TestInterceptorPanicRecordedAndRePanics verifies that a panicking handler is
@@ -229,7 +222,7 @@ func TestInterceptorPanicRecordedAndRePanics(t *testing.T) {
 	}
 	handled := findMetric(out, "grpc_server_handled_total", handledLabels)
 	require.NotNil(t, handled, "panic should be recorded as Unknown code")
-	assert.Equal(t, uint64(1), counterValue(handled))
+	assert.Equal(t, uint64(1), handled.Counter)
 
 	histLabels := map[string]string{
 		"grpc_type":    "unary",
@@ -459,7 +452,7 @@ func TestStreamInterceptorOK(t *testing.T) {
 
 			started := findMetric(out, "grpc_server_started_total", baseLabels)
 			require.NotNil(t, started, "grpc_server_started_total should be present")
-			assert.Equal(t, uint64(1), counterValue(started))
+			assert.Equal(t, uint64(1), started.Counter)
 
 			handling := findMetric(out, "grpc_server_handling_seconds", baseLabels)
 			require.NotNil(t, handling, "grpc_server_handling_seconds should be present")
@@ -473,7 +466,7 @@ func TestStreamInterceptorOK(t *testing.T) {
 			}
 			handled := findMetric(out, "grpc_server_handled_total", handledLabels)
 			require.NotNil(t, handled, "grpc_server_handled_total should be present")
-			assert.Equal(t, uint64(1), counterValue(handled))
+			assert.Equal(t, uint64(1), handled.Counter)
 		})
 	}
 }
@@ -503,7 +496,7 @@ func TestStreamInterceptorErrorCode(t *testing.T) {
 	}
 	handled := findMetric(out, "grpc_server_handled_total", handledLabels)
 	require.NotNil(t, handled, "grpc_server_handled_total[NotFound] should be present")
-	assert.Equal(t, uint64(1), counterValue(handled))
+	assert.Equal(t, uint64(1), handled.Counter)
 
 	okLabels := map[string]string{
 		"grpc_type":    "bidi_stream",
@@ -577,7 +570,7 @@ func TestPerServiceMethodLimitUnary(t *testing.T) {
 		"grpc_method":  "One",
 	})
 	require.NotNil(t, one)
-	assert.Equal(t, uint64(2), counterValue(one),
+	assert.Equal(t, uint64(2), one.Counter,
 		"repeat call to a known method should still record under its own name")
 
 	three := findMetric(out, "grpc_server_started_total", map[string]string{
@@ -594,7 +587,7 @@ func TestPerServiceMethodLimitUnary(t *testing.T) {
 	}
 	overflowStarted := findMetric(out, "grpc_server_started_total", overflowLabels)
 	require.NotNil(t, overflowStarted, "a method past the limit should be recorded under the overflow label")
-	assert.Equal(t, uint64(1), counterValue(overflowStarted))
+	assert.Equal(t, uint64(1), overflowStarted.Counter)
 
 	overflowHandling := findMetric(out, "grpc_server_handling_seconds", overflowLabels)
 	require.NotNil(t, overflowHandling, "handling-seconds should also use the overflow label")
@@ -608,7 +601,7 @@ func TestPerServiceMethodLimitUnary(t *testing.T) {
 	}
 	overflowHandled := findMetric(out, "grpc_server_handled_total", overflowHandledLabels)
 	require.NotNil(t, overflowHandled, "handled should also use the overflow label")
-	assert.Equal(t, uint64(1), counterValue(overflowHandled))
+	assert.Equal(t, uint64(1), overflowHandled.Counter)
 }
 
 // TestPerServiceMethodLimitStream verifies that the overflow label applies
@@ -742,7 +735,7 @@ func TestServiceFilterRejectsUnary(t *testing.T) {
 		"grpc_method":  "Method",
 	})
 	require.NotNil(t, allowed, "an accepted service should record normally")
-	assert.Equal(t, uint64(1), counterValue(allowed))
+	assert.Equal(t, uint64(1), allowed.Counter)
 }
 
 // TestServiceFilterRejectsStream verifies that a rejected service records no
@@ -775,7 +768,7 @@ func TestServiceFilterRejectsStream(t *testing.T) {
 		"grpc_method":  "Method",
 	})
 	require.NotNil(t, allowed, "an accepted service should record normally")
-	assert.Equal(t, uint64(1), counterValue(allowed))
+	assert.Equal(t, uint64(1), allowed.Counter)
 }
 
 // TestServiceFilterRejectsMethodBookkeeping verifies that a rejected service
@@ -845,19 +838,19 @@ func Test_ServerMetrics_RecordRefused_CountsAsHandled(t *testing.T) {
 			labels := map[string]string{"grpc_type": tc.grpcType, "grpc_service": "svc", "grpc_method": tc.method}
 			started := findMetric(out, "grpc_server_started_total", labels)
 			require.NotNil(t, started, "grpc_server_started_total should be present")
-			assert.Equal(t, uint64(1), counterValue(started))
+			assert.Equal(t, uint64(1), started.Counter)
 
 			labels["grpc_code"] = tc.code.String()
 			handled := findMetric(out, "grpc_server_handled_total", labels)
 			require.NotNil(t, handled, "grpc_server_handled_total should be present")
-			assert.Equal(t, uint64(1), counterValue(handled))
+			assert.Equal(t, uint64(1), handled.Counter)
 		})
 	}
 
 	t.Run("service the filter rejects", func(t *testing.T) {
 		for _, metric := range out {
-			for _, label := range metric.GetLabels() {
-				assert.NotEqual(t, "rejected", label.GetValue(), "series %s", metric.GetName())
+			for _, label := range metric.Labels {
+				assert.NotEqual(t, "rejected", label.Value, "series %s", metric.Name)
 			}
 		}
 	})

@@ -2,11 +2,14 @@ package acl_test
 
 import (
 	"context"
+	"iter"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
@@ -16,11 +19,11 @@ import (
 // spyMetricsSource records the tags it receives and returns a fixed slice
 // of metrics for MetricsService wiring tests.
 type spyMetricsSource struct {
-	metrics     []*commonpb.Metric
-	ruleMetrics []*commonpb.Metric
+	metrics     []metrics.Sample
+	ruleMetrics []acl.RuleCounter
 
-	receivedTags []*commonpb.MetricTag
-	receivedRule *aclpb.GetMetricsRulesRequest
+	receivedTags []metrics.Label
+	receivedRule acl.RulePosition
 }
 
 type counterRead struct {
@@ -80,14 +83,14 @@ func (m *counterSpyBackend) CounterReads() []counterRead {
 	return append([]counterRead(nil), m.counterReads...)
 }
 
-func (m *spyMetricsSource) Metrics(ctx context.Context, tags ...*commonpb.MetricTag) ([]*commonpb.Metric, error) {
+func (m *spyMetricsSource) Metrics(ctx context.Context, tags ...metrics.Label) ([]metrics.Sample, error) {
 	m.receivedTags = tags
 	return m.metrics, nil
 }
 
-func (m *spyMetricsSource) RuleMetrics(ctx context.Context, req *aclpb.GetMetricsRulesRequest) ([]*commonpb.Metric, error) {
-	m.receivedRule = req
-	return m.ruleMetrics, nil
+func (m *spyMetricsSource) RuleCounters(ctx context.Context, selector acl.RulePosition) (iter.Seq[acl.RuleCounter], error) {
+	m.receivedRule = selector
+	return slices.Values(m.ruleMetrics), nil
 }
 
 // verifies that an untagged scrape reads only the fixed counter set and
@@ -138,7 +141,7 @@ func Test_ACLMetrics_UntaggedScrapeUsesBoundedGenericCounters(t *testing.T) {
 	}
 	actualMetrics := map[string]uint64{}
 	for _, metric := range collected {
-		actualMetrics[metric.GetName()] = metric.GetCounter()
+		actualMetrics[metric.Name] = metric.Counter
 	}
 	require.Len(t, collected, len(expectedMetrics))
 	require.Equal(t, expectedMetrics, actualMetrics)
@@ -202,7 +205,7 @@ func Test_ACLMetrics_ExportsActionCounters(t *testing.T) {
 
 	actual := map[string]uint64{}
 	for _, metric := range collected {
-		actual[metric.GetName()] = metric.GetCounter()
+		actual[metric.Name] = metric.Counter
 	}
 	require.Equal(t, expected, actual)
 }
@@ -211,12 +214,7 @@ func Test_ACLMetrics_ExportsActionCounters(t *testing.T) {
 // the request's tags into the source unchanged and returns exactly what the
 // source produces, since filtering now lives inside Metrics.
 func TestMetricsServiceGetMetricsForwardsTags(t *testing.T) {
-	metrics := []*commonpb.Metric{
-		{
-			Name:  "acl_action_allow_packets",
-			Value: &commonpb.Metric_Counter{Counter: 42},
-		},
-	}
+	samples := []metrics.Sample{metrics.NewCounterSample("acl_action_allow_packets", 42)}
 
 	tests := []struct {
 		name string
@@ -234,14 +232,19 @@ func TestMetricsServiceGetMetricsForwardsTags(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			source := &spyMetricsSource{metrics: metrics}
+			source := &spyMetricsSource{metrics: samples}
 			service := acl.NewMetricsService(source)
 
 			response, err := service.GetMetrics(t.Context(), &commonpb.GetMetricsRequest{Tags: test.tags})
 
 			require.NoError(t, err)
-			require.Equal(t, test.tags, source.receivedTags)
-			require.Equal(t, metrics, response.GetMetrics())
+			require.Len(t, source.receivedTags, len(test.tags))
+			for idx, tag := range test.tags {
+				require.Equal(t, metrics.Label{Name: tag.Name, Value: tag.Value}, source.receivedTags[idx])
+			}
+			require.Len(t, response.GetMetrics(), 1)
+			require.Equal(t, "acl_action_allow_packets", response.GetMetrics()[0].GetName())
+			require.Equal(t, uint64(42), response.GetMetrics()[0].GetCounter())
 		})
 	}
 }
@@ -250,28 +253,27 @@ func TestMetricsServiceGetMetricsForwardsTags(t *testing.T) {
 // GetMetricsRules forwards its selectors to the rule source and returns what
 // that source produces, keeping the two reads apart.
 func TestMetricsServiceGetMetricsRulesUsesRuleSource(t *testing.T) {
-	structural := []*commonpb.Metric{
-		{
-			Name:  "acl_action_allow_packets",
-			Value: &commonpb.Metric_Counter{Counter: 42},
-		},
-	}
-	rules := []*commonpb.Metric{
-		{
-			Name:  "acl_rule_packets",
-			Value: &commonpb.Metric_Counter{Counter: 7},
-		},
-	}
-
-	request := &aclpb.GetMetricsRulesRequest{Config: "test", Device: "port0"}
-
-	source := &spyMetricsSource{metrics: structural, ruleMetrics: rules}
+	position := acl.RulePosition{Config: "test", Device: "port0", Pipeline: "pipe", Function: "fn", Chain: "chain"}
+	source := &spyMetricsSource{ruleMetrics: []acl.RuleCounter{
+		{Position: &position, Name: "rule", Packets: 7, Bytes: 128},
+	}}
 	service := acl.NewMetricsService(source)
-
-	response, err := service.GetMetricsRules(t.Context(), request)
-
+	response, err := service.GetMetricsRules(t.Context(), &aclpb.GetMetricsRulesRequest{
+		Config: "test", Device: "port0", Pipeline: "pipe", Function: "fn", Chain: "chain",
+	})
 	require.NoError(t, err)
-	require.Equal(t, request, source.receivedRule)
+	require.Equal(t, position, source.receivedRule)
 	require.Nil(t, source.receivedTags)
-	require.Equal(t, rules, response.GetMetrics())
+	require.Len(t, response.Metrics, 2)
+	require.Equal(t, "acl_rule_packets", response.Metrics[0].Name)
+	require.Equal(t, uint64(7), response.Metrics[0].GetCounter())
+	require.Equal(t, "acl_rule_bytes", response.Metrics[1].Name)
+	require.Equal(t, uint64(128), response.Metrics[1].GetCounter())
+	for _, metric := range response.Metrics {
+		require.Equal(t, []*commonpb.Label{
+			{Name: "config", Value: "test"}, {Name: "device", Value: "port0"},
+			{Name: "pipeline", Value: "pipe"}, {Name: "function", Value: "fn"},
+			{Name: "chain", Value: "chain"}, {Name: "counter", Value: "rule"},
+		}, metric.Labels)
+	}
 }

@@ -18,6 +18,7 @@ import (
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/filter"
+	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
@@ -343,18 +344,18 @@ func Test_ForwardService_MetricsReadsRuleCountersAtEveryPosition(t *testing.T) {
 	require.Len(t, result.Output, 1)
 
 	// counters returns the metric values keyed by name, device and counter.
-	counters := func(tags ...*commonpb.MetricTag) map[string]uint64 {
+	counters := func(tags ...metrics.Label) map[string]uint64 {
 		t.Helper()
 		all, err := svc.Metrics(tags...)
 		require.NoError(t, err)
 		values := map[string]uint64{}
 		for _, metric := range all {
 			labels := map[string]string{}
-			for _, label := range metric.GetLabels() {
-				labels[label.GetName()] = label.GetValue()
+			for _, label := range metric.Labels {
+				labels[label.Name] = label.Value
 			}
 			require.Equal(t, "test", labels["config"])
-			values[metric.GetName()+"/"+labels["device"]+"/"+labels["counter"]] = metric.GetCounter()
+			values[metric.Name+"/"+labels["device"]+"/"+labels["counter"]] = metric.Counter
 		}
 		return values
 	}
@@ -374,8 +375,8 @@ func Test_ForwardService_MetricsReadsRuleCountersAtEveryPosition(t *testing.T) {
 		"forward_rule_bytes/port0/ip4":   pktSize,
 		"forward_rule_packets/port1/ip4": 0,
 		"forward_rule_bytes/port1/ip4":   0,
-	}, counters(&commonpb.MetricTag{Name: "counter", Value: "ip4"}))
-	require.Empty(t, counters(&commonpb.MetricTag{Name: "counter", Value: "rx"}))
+	}, counters(metrics.Label{Name: "counter", Value: "ip4"}))
+	require.Empty(t, counters(metrics.Label{Name: "counter", Value: "rx"}))
 }
 
 // updateConfig serves an update as the gateway does, request validation

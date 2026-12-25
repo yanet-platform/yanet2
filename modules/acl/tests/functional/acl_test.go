@@ -1537,8 +1537,10 @@ func TestACL_Counters(t *testing.T) {
 		ruleCounters := h.RuleCounters(t, path, []string{"svc_counter"})
 		require.Len(t, ruleCounters, 1)
 
-		collected, err := svc.Metrics(t.Context())
+		scraper := acl.NewMetricsService(svc)
+		metricsResponse, err := scraper.GetMetrics(t.Context(), &commonpb.GetMetricsRequest{})
 		require.NoError(t, err)
+		collected := metricsResponse.GetMetrics()
 		metricNames := make(map[string]struct{}, len(collected))
 		for _, metric := range collected {
 			metricNames[metric.GetName()] = struct{}{}
@@ -1547,8 +1549,9 @@ func TestACL_Counters(t *testing.T) {
 		require.NotContains(t, metricNames, "acl_rule_bytes")
 		require.Contains(t, metricNames, "acl_action_allow_packets")
 
-		ruleMetrics, err := svc.RuleMetrics(t.Context(), &aclpb.GetMetricsRulesRequest{})
+		metricsResponse, err = scraper.GetMetricsRules(t.Context(), &aclpb.GetMetricsRulesRequest{})
 		require.NoError(t, err)
+		ruleMetrics := metricsResponse.GetMetrics()
 
 		byName := make(map[string]*commonpb.Metric, len(ruleMetrics))
 		for _, metric := range ruleMetrics {
@@ -1575,8 +1578,9 @@ func TestACL_Counters(t *testing.T) {
 		ruleMetricNames := func(req *aclpb.GetMetricsRulesRequest) []string {
 			t.Helper()
 
-			got, err := svc.RuleMetrics(t.Context(), req)
+			response, err := scraper.GetMetricsRules(t.Context(), req)
 			require.NoError(t, err)
+			got := response.GetMetrics()
 
 			names := make([]string, 0, len(got))
 			for _, metric := range got {

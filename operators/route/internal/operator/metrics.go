@@ -3,7 +3,6 @@ package operator
 import (
 	"sync"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/operators/route/neigh"
 )
@@ -150,18 +149,17 @@ func (m *Metrics) ribSessionCounter(sessions *metrics.MetricMap[*metrics.Counter
 	return sessions.GetOrCreate(id, func() *metrics.Counter { return &metrics.Counter{} })
 }
 
-// Collect renders the current state of every metric as a slice of
-// commonpb.Metric values.
-func (m *Metrics) Collect() []*commonpb.Metric {
-	out := []*commonpb.Metric{}
+// Collect includes neighbour monitor series only while monitoring is enabled.
+func (m *Metrics) Collect() []metrics.Sample {
+	out := []metrics.Sample{}
 
 	for name, ribRef := range m.ribs.Snapshot() {
 		stats := ribRef.Stats()
-		module := commonpb.NewLabel("module", name)
+		module := metrics.Label{Name: "module", Value: name}
 		out = append(out,
-			commonpb.NewMetricGauge("route_operator_rib_prefixes", float64(stats.Prefixes), module),
-			commonpb.NewMetricGauge("route_operator_rib_routes", float64(stats.Routes), module),
-			commonpb.NewMetricGauge(
+			metrics.NewGaugeSample("route_operator_rib_prefixes", float64(stats.Prefixes), module),
+			metrics.NewGaugeSample("route_operator_rib_routes", float64(stats.Routes), module),
+			metrics.NewGaugeSample(
 				"route_operator_rib_last_change_timestamp_seconds",
 				float64(stats.ChangedAt.Unix()),
 				module,
@@ -170,36 +168,36 @@ func (m *Metrics) Collect() []*commonpb.Metric {
 	}
 
 	for _, src := range m.neighTable.ListSources() {
-		out = append(out, commonpb.NewMetricGauge(
+		out = append(out, metrics.NewGaugeSample(
 			"route_operator_neighbour_entries",
 			float64(src.EntryCount),
-			commonpb.NewLabel("table", src.Name),
+			metrics.Label{Name: "table", Value: src.Name},
 		))
 	}
 	nexthops := m.neighTable.View().Len()
-	out = append(out, commonpb.NewMetricGauge("route_operator_neighbour_nexthops", float64(nexthops)))
+	out = append(out, metrics.NewGaugeSample("route_operator_neighbour_nexthops", float64(nexthops)))
 
 	for _, entry := range m.ribSessionStarts.Metrics() {
-		out = append(out, commonpb.NewMetricCounter(
+		out = append(out, metrics.NewCounterSample(
 			"route_operator_rib_session_starts_total",
 			entry.Value.Load(),
-			commonpb.NewLabel("module", entry.ID.Labels["module"]),
+			metrics.Label{Name: "module", Value: entry.ID.Labels["module"]},
 		))
 	}
 	for _, entry := range m.ribSessionEnds.Metrics() {
-		out = append(out, commonpb.NewMetricCounter(
+		out = append(out, metrics.NewCounterSample(
 			"route_operator_rib_session_ends_total",
 			entry.Value.Load(),
-			commonpb.NewLabel("module", entry.ID.Labels["module"]),
+			metrics.Label{Name: "module", Value: entry.ID.Labels["module"]},
 		))
 	}
-	out = append(out, commonpb.NewMetricCounter("route_operator_rib_feed_updates_total", m.ribFeedUpdates.Load()))
+	out = append(out, metrics.NewCounterSample("route_operator_rib_feed_updates_total", m.ribFeedUpdates.Load()))
 
 	if m.netlinkMonitorEnabled {
 		out = append(out,
-			commonpb.NewMetricGauge("route_operator_neighbour_monitor_healthy", m.neighbourHealthy.Load()),
-			commonpb.NewMetricCounter("route_operator_neighbour_resyncs_total", m.neighbourResyncs.Load()),
-			commonpb.NewMetricCounter("route_operator_neighbour_syncs_total", m.neighbourSyncs.Load()),
+			metrics.NewGaugeSample("route_operator_neighbour_monitor_healthy", m.neighbourHealthy.Load()),
+			metrics.NewCounterSample("route_operator_neighbour_resyncs_total", m.neighbourResyncs.Load()),
+			metrics.NewCounterSample("route_operator_neighbour_syncs_total", m.neighbourSyncs.Load()),
 		)
 	}
 
@@ -286,29 +284,28 @@ func (m *GatewayMetrics) OnFIBBuilt(module string, stats FIBBuildStats) {
 	g.Store(stats)
 }
 
-// Collect renders this gateway's metrics as a slice of commonpb.Metric
-// values.
-func (m *GatewayMetrics) Collect() []*commonpb.Metric {
-	gateway := commonpb.NewLabel("gateway", m.name)
-	out := make([]*commonpb.Metric, 0)
+// Collect reports each module's latest FIB build for this gateway.
+func (m *GatewayMetrics) Collect() []metrics.Sample {
+	gateway := metrics.Label{Name: "gateway", Value: m.name}
+	out := make([]metrics.Sample, 0)
 
 	m.fibMu.Lock()
 	defer m.fibMu.Unlock()
 
 	for module, g := range m.fib {
-		moduleLabel := commonpb.NewLabel("module", module)
-		labels := []*commonpb.Label{gateway, moduleLabel}
-		v4Labels := []*commonpb.Label{gateway, moduleLabel, commonpb.NewLabel("family", "v4")}
-		v6Labels := []*commonpb.Label{gateway, moduleLabel, commonpb.NewLabel("family", "v6")}
+		moduleLabel := metrics.Label{Name: "module", Value: module}
+		labels := []metrics.Label{gateway, moduleLabel}
+		v4Labels := []metrics.Label{gateway, moduleLabel, {Name: "family", Value: "v4"}}
+		v6Labels := []metrics.Label{gateway, moduleLabel, {Name: "family", Value: "v6"}}
 		out = append(out,
-			commonpb.NewMetricGauge("route_operator_fib_entries", g.Entries.Load(), labels...),
-			commonpb.NewMetricGauge("route_operator_fib_routes", g.Routes.Load(), labels...),
-			commonpb.NewMetricGauge("route_operator_fib_unresolved_nexthops", g.UnresolvedNexthops.Load(), labels...),
-			commonpb.NewMetricGauge("route_operator_fib_device_excluded_routes", g.DeviceExcludedRoutes.Load(), labels...),
-			commonpb.NewMetricGauge("route_operator_fib_skipped_prefixes", g.SkippedPrefixes.Load(), labels...),
-			commonpb.NewMetricGauge("route_operator_fib_filtered_routes", g.FilteredRoutes.Load(), labels...),
-			commonpb.NewMetricGauge("route_operator_fib_hosts", g.HostsV4.Load(), v4Labels...),
-			commonpb.NewMetricGauge("route_operator_fib_hosts", g.HostsV6.Load(), v6Labels...),
+			metrics.NewGaugeSample("route_operator_fib_entries", g.Entries.Load(), labels...),
+			metrics.NewGaugeSample("route_operator_fib_routes", g.Routes.Load(), labels...),
+			metrics.NewGaugeSample("route_operator_fib_unresolved_nexthops", g.UnresolvedNexthops.Load(), labels...),
+			metrics.NewGaugeSample("route_operator_fib_device_excluded_routes", g.DeviceExcludedRoutes.Load(), labels...),
+			metrics.NewGaugeSample("route_operator_fib_skipped_prefixes", g.SkippedPrefixes.Load(), labels...),
+			metrics.NewGaugeSample("route_operator_fib_filtered_routes", g.FilteredRoutes.Load(), labels...),
+			metrics.NewGaugeSample("route_operator_fib_hosts", g.HostsV4.Load(), v4Labels...),
+			metrics.NewGaugeSample("route_operator_fib_hosts", g.HostsV6.Load(), v6Labels...),
 		)
 	}
 

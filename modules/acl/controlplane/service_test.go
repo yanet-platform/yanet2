@@ -1112,8 +1112,8 @@ func TestMetricsSnapshotTracksConfigLifecycle(t *testing.T) {
 	}
 	metricsDone := make(chan metricsResult, 1)
 	go func() {
-		collected, metricsErr := svc.Metrics(t.Context())
-		metricsDone <- metricsResult{metrics: collected, err: metricsErr}
+		response, metricsErr := acl.NewMetricsService(svc).GetMetrics(t.Context(), &commonpb.GetMetricsRequest{})
+		metricsDone <- metricsResult{metrics: response.GetMetrics(), err: metricsErr}
 	}()
 
 	select {
@@ -1152,10 +1152,10 @@ func TestMetricsSnapshotTracksConfigLifecycle(t *testing.T) {
 	require.NotNil(t, ruleCount)
 	assert.Equal(t, float64(7), ruleCount.GetGauge())
 
-	afterDelete, err := svc.Metrics(t.Context())
+	afterDelete, err := acl.NewMetricsService(svc).GetMetrics(t.Context(), &commonpb.GetMetricsRequest{})
 	require.NoError(t, err)
 	assert.Nil(t, findMetricWithLabels(
-		afterDelete,
+		afterDelete.GetMetrics(),
 		"acl_compilation_time_ns",
 		map[string]string{"config": "acl0"},
 	))
@@ -1206,7 +1206,7 @@ func TestMetricsSnapshotOrderingSurvivesConcurrentBarrage(t *testing.T) {
 	require.NoError(t, err)
 	gotNames := map[string]struct{}{}
 	for _, metric := range collected {
-		if metric.GetName() != "acl_compilation_time_ns" {
+		if metric.Name != "acl_compilation_time_ns" {
 			continue
 		}
 		for _, label := range metric.GetLabels() {

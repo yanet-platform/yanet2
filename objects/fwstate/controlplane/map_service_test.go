@@ -16,7 +16,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
@@ -510,10 +509,10 @@ func Test_FWStateMapService_MetricsExposesGRPCSeries(t *testing.T) {
 	collected, err := svc.Metrics()
 	require.NoError(t, err)
 
-	var started *commonpb.Metric
+	var started *metrics.Sample
 	for _, metric := range collected {
 		if metric.Name == "grpc_server_started_total" {
-			started = metric
+			started = &metric
 		}
 	}
 	require.NotNil(t, started, "map service metrics must include the gRPC started counter")
@@ -577,7 +576,7 @@ func Test_FWStateMapService_MetricsOmitLifetimeWithoutInstanceTime(t *testing.T)
 	collected, err := svc.Metrics()
 	require.NoError(t, err)
 
-	gauges := map[string]*commonpb.Metric{}
+	gauges := map[string]metrics.Sample{}
 	for _, metric := range collected {
 		gauges[metric.Name] = metric
 	}
@@ -604,7 +603,7 @@ func Test_FWStateMapService_MetricsEmitPerMapGauges(t *testing.T) {
 	collected, err := svc.Metrics()
 	require.NoError(t, err)
 
-	gauges := map[string]*commonpb.Metric{}
+	gauges := map[string]metrics.Sample{}
 	for _, metric := range collected {
 		gauges[metric.Name] = metric
 	}

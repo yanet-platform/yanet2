@@ -8,35 +8,35 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/operators/route/internal/rib"
 	"github.com/yanet-platform/yanet2/operators/route/neigh"
 )
 
 // findMetric returns the metric named name whose label set matches labels
 // exactly (order-independent), or nil if none matches.
-func findMetric(metricList []*commonpb.Metric, name string, labels map[string]string) *commonpb.Metric {
+func findMetric(metricList []metrics.Sample, name string, labels map[string]string) *metrics.Sample {
 	for _, metric := range metricList {
-		if metric.GetName() != name {
+		if metric.Name != name {
 			continue
 		}
 
-		if len(metric.GetLabels()) != len(labels) {
+		if len(metric.Labels) != len(labels) {
 			continue
 		}
 
 		matched := true
 		seen := map[string]struct{}{}
-		for _, label := range metric.GetLabels() {
-			expected, ok := labels[label.GetName()]
-			if _, duplicate := seen[label.GetName()]; duplicate || !ok || expected != label.GetValue() {
+		for _, label := range metric.Labels {
+			expected, ok := labels[label.Name]
+			if _, duplicate := seen[label.Name]; duplicate || !ok || expected != label.Value {
 				matched = false
 				break
 			}
-			seen[label.GetName()] = struct{}{}
+			seen[label.Name] = struct{}{}
 		}
 		if matched {
-			return metric
+			return &metric
 		}
 	}
 
@@ -59,19 +59,19 @@ func TestMetrics_RIBFeedEvents(t *testing.T) {
 
 	starts0 := findMetric(metricList, "route_operator_rib_session_starts_total", map[string]string{"module": "route0"})
 	require.NotNil(t, starts0)
-	require.Equal(t, uint64(2), starts0.GetCounter())
+	require.Equal(t, uint64(2), starts0.Counter)
 
 	ends0 := findMetric(metricList, "route_operator_rib_session_ends_total", map[string]string{"module": "route0"})
 	require.NotNil(t, ends0)
-	require.Equal(t, uint64(1), ends0.GetCounter())
+	require.Equal(t, uint64(1), ends0.Counter)
 
 	starts1 := findMetric(metricList, "route_operator_rib_session_starts_total", map[string]string{"module": "route1"})
 	require.NotNil(t, starts1)
-	require.Equal(t, uint64(1), starts1.GetCounter())
+	require.Equal(t, uint64(1), starts1.Counter)
 
 	updates := findMetric(metricList, "route_operator_rib_feed_updates_total", map[string]string{})
 	require.NotNil(t, updates)
-	require.Equal(t, uint64(5), updates.GetCounter())
+	require.Equal(t, uint64(5), updates.Counter)
 }
 
 // TestMetrics_NeighbourEvents verifies that the neighbour health gauge and
@@ -91,15 +91,15 @@ func TestMetrics_NeighbourEvents(t *testing.T) {
 
 		healthy := findMetric(metricList, "route_operator_neighbour_monitor_healthy", map[string]string{})
 		require.NotNil(t, healthy)
-		require.Equal(t, 1.0, healthy.GetGauge())
+		require.Equal(t, 1.0, healthy.Gauge)
 
 		resyncs := findMetric(metricList, "route_operator_neighbour_resyncs_total", map[string]string{})
 		require.NotNil(t, resyncs)
-		require.Equal(t, uint64(1), resyncs.GetCounter())
+		require.Equal(t, uint64(1), resyncs.Counter)
 
 		syncs := findMetric(metricList, "route_operator_neighbour_syncs_total", map[string]string{})
 		require.NotNil(t, syncs)
-		require.Equal(t, uint64(2), syncs.GetCounter())
+		require.Equal(t, uint64(2), syncs.Counter)
 	})
 
 	t.Run("MonitorDisabled", func(t *testing.T) {
@@ -132,11 +132,11 @@ func TestMetrics_PullRIBStats(t *testing.T) {
 
 	prefixes := findMetric(metricList, "route_operator_rib_prefixes", map[string]string{"module": "route0"})
 	require.NotNil(t, prefixes)
-	require.Equal(t, 1.0, prefixes.GetGauge())
+	require.Equal(t, 1.0, prefixes.Gauge)
 
 	routes := findMetric(metricList, "route_operator_rib_routes", map[string]string{"module": "route0"})
 	require.NotNil(t, routes)
-	require.Equal(t, 1.0, routes.GetGauge())
+	require.Equal(t, 1.0, routes.Gauge)
 
 	require.NotNil(t, findMetric(
 		metricList,
@@ -183,19 +183,19 @@ func TestMetrics_PullNeighbourStats(t *testing.T) {
 
 	entries := findMetric(metricList, "route_operator_neighbour_entries", map[string]string{"table": "kernel"})
 	require.NotNil(t, entries)
-	require.Equal(t, 2.0, entries.GetGauge())
+	require.Equal(t, 2.0, entries.Gauge)
 
 	nexthops := findMetric(metricList, "route_operator_neighbour_nexthops", map[string]string{})
 	require.NotNil(t, nexthops)
-	require.Equal(t, 2.0, nexthops.GetGauge())
+	require.Equal(t, 2.0, nexthops.Gauge)
 }
 
 // Test_GatewayMetrics_FIBBuilt verifies that exported build statistics remain
 // gauges with exactly the gateway and module labels.
 func Test_GatewayMetrics_FIBBuilt(t *testing.T) {
-	metrics := NewMetrics(newRIBStore(), neigh.NewNeighTable())
+	collector := NewMetrics(newRIBStore(), neigh.NewNeighTable())
 
-	gateway := metrics.Gateway("gw0")
+	gateway := collector.Gateway("gw0")
 	gateway.OnFIBBuilt("route0", FIBBuildStats{
 		TotalRoutes:          4,
 		SkippedPrefixes:      1,
@@ -207,7 +207,7 @@ func Test_GatewayMetrics_FIBBuilt(t *testing.T) {
 		HostsV6:              8,
 	})
 
-	metricList := metrics.Collect()
+	metricList := collector.Collect()
 	labels := map[string]string{"gateway": "gw0", "module": "route0"}
 
 	for _, tc := range []struct {
@@ -232,8 +232,8 @@ func Test_GatewayMetrics_FIBBuilt(t *testing.T) {
 			}
 			metric := findMetric(metricList, tc.metricName, want)
 			require.NotNil(t, metric)
-			require.IsType(t, &commonpb.Metric_Gauge{}, metric.GetValue())
-			require.Equal(t, tc.value, metric.GetGauge())
+			require.Equal(t, metrics.SampleTypeGauge, metric.Type)
+			require.Equal(t, tc.value, metric.Gauge)
 		})
 	}
 }
@@ -271,15 +271,15 @@ func Test_GatewayMetrics_FIBClassificationIsolationAndReset(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			metrics := NewMetrics(newRIBStore(), neigh.NewNeighTable())
-			firstGateway := metrics.Gateway("gw0")
-			secondGateway := metrics.Gateway("gw1")
+			collector := NewMetrics(newRIBStore(), neigh.NewNeighTable())
+			firstGateway := collector.Gateway("gw0")
+			secondGateway := collector.Gateway("gw1")
 			firstGateway.OnFIBBuilt("route0", FIBBuildStats{NeighbourNotFound: 2, DeviceExcludedRoutes: 3})
 			firstGateway.OnFIBBuilt("route1", FIBBuildStats{NeighbourNotFound: 4, DeviceExcludedRoutes: 5})
 			secondGateway.OnFIBBuilt("route0", FIBBuildStats{NeighbourNotFound: 6, DeviceExcludedRoutes: 7})
 
 			firstGateway.OnFIBBuilt(tc.module, tc.stats)
-			metricList := metrics.Collect()
+			metricList := collector.Collect()
 			for _, series := range []struct {
 				gateway string
 				module  string
@@ -297,8 +297,8 @@ func Test_GatewayMetrics_FIBClassificationIsolationAndReset(t *testing.T) {
 						"gateway": series.gateway, "module": series.module,
 					})
 					require.NotNil(t, metric)
-					require.IsType(t, &commonpb.Metric_Gauge{}, metric.GetValue())
-					require.Equal(t, float64(series.counts[idx]), metric.GetGauge(),
+					require.Equal(t, metrics.SampleTypeGauge, metric.Type)
+					require.Equal(t, float64(series.counts[idx]), metric.Gauge,
 						"%s gateway=%s module=%s", name, series.gateway, series.module,
 					)
 				}

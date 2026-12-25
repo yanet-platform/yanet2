@@ -16,7 +16,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/common/go/testutils/tlscert"
 	"github.com/yanet-platform/yanet2/controlplane/internal/auth/loader"
 	x509auth "github.com/yanet-platform/yanet2/controlplane/internal/auth/x509"
@@ -35,16 +35,16 @@ func verifies(store *x509auth.Store, keypair tlscert.Keypair) bool {
 
 // findMetric returns the first collected metric with the given name and
 // source label.
-func findMetric(t *testing.T, store *x509auth.Store, name, source string) *commonpb.Metric {
+func findMetric(t *testing.T, store *x509auth.Store, name, source string) *metrics.Sample {
 	t.Helper()
 
 	for _, metric := range store.Collect() {
-		if metric.GetName() != name {
+		if metric.Name != name {
 			continue
 		}
-		for _, label := range metric.GetLabels() {
-			if label.GetName() == "source" && label.GetValue() == source {
-				return metric
+		for _, label := range metric.Labels {
+			if label.Name == "source" && label.Value == source {
+				return &metric
 			}
 		}
 	}
@@ -110,8 +110,8 @@ func Test_Store_Reload_KeepsSnapshotWhenAuthoritiesFail(t *testing.T) {
 	require.Error(t, store.Reload())
 	require.True(t, verifies(store, client))
 	require.True(t, store.IsRevoked(revoked.Leaf))
-	require.EqualValues(t, 1, findMetric(t, store, "auth_x509_refresh_errors_total", ca.BundleFile()).GetCounter())
-	require.EqualValues(t, 0, findMetric(t, store, "auth_x509_refresh_errors_total", crlFile).GetCounter())
+	require.EqualValues(t, 1, findMetric(t, store, "auth_x509_refresh_errors_total", ca.BundleFile()).Counter)
+	require.EqualValues(t, 0, findMetric(t, store, "auth_x509_refresh_errors_total", crlFile).Counter)
 }
 
 // Test_Store_Reload_KeepsRevocationListWhenSourceFails verifies that a list
@@ -142,7 +142,7 @@ func Test_Store_Reload_KeepsRevocationListWhenSourceFails(t *testing.T) {
 		})
 	}
 
-	require.EqualValues(t, 2, findMetric(t, store, "auth_x509_refresh_errors_total", crlFile).GetCounter())
+	require.EqualValues(t, 2, findMetric(t, store, "auth_x509_refresh_errors_total", crlFile).Counter)
 }
 
 // Test_Store_Reload_PicksUpNewRevocations verifies that a reload of an
@@ -170,7 +170,7 @@ func Test_Store_Collect_ReportsNextUpdate(t *testing.T) {
 	store := newStore(t, ca, crlFile)
 
 	require.Equal(t, []x509auth.RevocationListInfo{{Source: crlFile, NextUpdate: nextUpdate.UTC()}}, store.RevocationLists())
-	require.EqualValues(t, nextUpdate.Unix(), findMetric(t, store, "auth_x509_crl_next_update_seconds", crlFile).GetGauge())
+	require.EqualValues(t, nextUpdate.Unix(), findMetric(t, store, "auth_x509_crl_next_update_seconds", crlFile).Gauge)
 }
 
 // Test_NewStore_RejectsEndEntityInBundle verifies that a bundle holding a
@@ -199,7 +199,7 @@ func Test_Store_Reload_RejectsOlderRevocationList(t *testing.T) {
 
 	require.ErrorIs(t, store.Reload(), x509auth.ErrRevocationListRollback)
 	require.True(t, store.IsRevoked(client.Leaf))
-	require.EqualValues(t, 1, findMetric(t, store, "auth_x509_refresh_errors_total", crlFile).GetCounter())
+	require.EqualValues(t, 1, findMetric(t, store, "auth_x509_refresh_errors_total", crlFile).Counter)
 }
 
 // Test_Store_Collect_RedactsSourceURL verifies that a source fetched from a
@@ -218,10 +218,10 @@ func Test_Store_Collect_RedactsSourceURL(t *testing.T) {
 	store, err := x509auth.NewStore([]loader.Loader{loader.NewLoader(source)}, nil)
 	require.NoError(t, err)
 
-	require.EqualValues(t, 0, findMetric(t, store, "auth_x509_refresh_errors_total", server.URL+"/ca.pem").GetCounter())
+	require.EqualValues(t, 0, findMetric(t, store, "auth_x509_refresh_errors_total", server.URL+"/ca.pem").Counter)
 	for _, metric := range store.Collect() {
-		for _, label := range metric.GetLabels() {
-			require.NotContains(t, label.GetValue(), "secret")
+		for _, label := range metric.Labels {
+			require.NotContains(t, label.Value, "secret")
 		}
 	}
 }

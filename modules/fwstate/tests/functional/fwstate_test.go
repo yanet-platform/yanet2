@@ -252,11 +252,11 @@ func Test_FWStateService_Metrics_LabelsCountersByPosition(t *testing.T) {
 	require.NotEmpty(t, metrics)
 	for _, metric := range metrics {
 		labels := map[string]string{}
-		for _, label := range metric.GetLabels() {
-			labels[label.GetName()] = label.GetValue()
+		for _, label := range metric.Labels {
+			labels[label.Name] = label.Value
 		}
 		for name, value := range position {
-			require.Equal(t, value, labels[name], "label %q of %s", name, metric.GetName())
+			require.Equal(t, value, labels[name], "label %q of %s", name, metric.Name)
 		}
 	}
 }

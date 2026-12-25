@@ -1,7 +1,6 @@
 package operator
 
 import (
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
 )
 
@@ -25,8 +24,8 @@ func NewMetrics(gateways []*GatewayMetrics) *Metrics {
 	}
 }
 
-func (m *Metrics) Collect() []*commonpb.Metric {
-	out := []*commonpb.Metric{}
+func (m *Metrics) Collect() []metrics.Sample {
+	out := []metrics.Sample{}
 	for _, gateway := range m.gateways {
 		out = append(out, gateway.Collect()...)
 	}
@@ -72,22 +71,22 @@ func (m *GatewayMetrics) OnResourceUpdated(kind string, err error) {
 	}
 }
 
-func (m *GatewayMetrics) Collect() []*commonpb.Metric {
-	gateway := commonpb.NewLabel("gateway", m.name)
-	out := []*commonpb.Metric{}
+func (m *GatewayMetrics) Collect() []metrics.Sample {
+	gateway := metrics.Label{Name: "gateway", Value: m.name}
+	out := []metrics.Sample{}
 
 	for kind, counter := range m.resourceUpdate {
-		out = append(out, commonpb.NewMetricCounter(
+		out = append(out, metrics.NewCounterSample(
 			"pipeline_operator_resource_update_total",
 			counter.Load(),
-			gateway, commonpb.NewLabel("kind", kind),
+			gateway, metrics.Label{Name: "kind", Value: kind},
 		))
 	}
 	for kind, counter := range m.resourceUpdateErrors {
-		out = append(out, commonpb.NewMetricCounter(
+		out = append(out, metrics.NewCounterSample(
 			"pipeline_operator_resource_update_errors_total",
 			counter.Load(),
-			gateway, commonpb.NewLabel("kind", kind),
+			gateway, metrics.Label{Name: "kind", Value: kind},
 		))
 	}
 

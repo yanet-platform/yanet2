@@ -7,7 +7,7 @@ import (
 
 	"google.golang.org/grpc/credentials"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 )
 
@@ -114,15 +114,15 @@ type servedCertificates []listenerCertificates
 
 // Collect reports the expiry of every served certificate, refreshing the
 // entries that are due first.
-func (m servedCertificates) Collect() []*commonpb.Metric {
-	var out []*commonpb.Metric
+func (m servedCertificates) Collect() []metrics.Sample {
+	var out []metrics.Sample
 	for _, listener := range m {
 		for _, leaf := range listener.Store.Leaves() {
-			out = append(out, commonpb.NewMetricGauge(
+			out = append(out, metrics.NewGaugeSample(
 				metricTLSCertificateNotAfter,
 				float64(leaf.Leaf.NotAfter.Unix()),
-				commonpb.NewLabel(labelListener, listener.Listener),
-				commonpb.NewLabel(labelSource, leaf.Source),
+				metrics.Label{Name: labelListener, Value: listener.Listener},
+				metrics.Label{Name: labelSource, Value: leaf.Source},
 			))
 		}
 	}

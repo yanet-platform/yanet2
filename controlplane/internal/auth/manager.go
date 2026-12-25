@@ -13,7 +13,7 @@ import (
 	"google.golang.org/grpc/status"
 	"gopkg.in/yaml.v3"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/controlplane/internal/auth/basic"
 	"github.com/yanet-platform/yanet2/controlplane/internal/auth/core"
 	"github.com/yanet-platform/yanet2/controlplane/internal/auth/identity"
@@ -432,12 +432,12 @@ func (m *Manager) ClientCAs() *x509.CertPool {
 
 // metricsCollector provides collected metrics.
 type metricsCollector interface {
-	Collect() []*commonpb.Metric
+	Collect() []metrics.Sample
 }
 
 // Collect gathers the metrics of every authenticator that reports any.
-func (m *Manager) Collect() []*commonpb.Metric {
-	var out []*commonpb.Metric
+func (m *Manager) Collect() []metrics.Sample {
+	var out []metrics.Sample
 	for _, authenticator := range m.authenticators {
 		if collector, ok := authenticator.(metricsCollector); ok {
 			out = append(out, collector.Collect()...)

@@ -23,6 +23,7 @@ import (
 	"github.com/yanet-platform/xnetip"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/bitset"
+	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	nativeagent "github.com/yanet-platform/yanet2/controlplane/native/agent"
@@ -1215,15 +1216,15 @@ func TestUpdateFIB_EmptyNexthopEntryDoesNotDisplaceEarlierEntry(t *testing.T) {
 
 // nexthopCounterLabels returns the "counter" label value of every
 // route_nexthop_packets series.
-func nexthopCounterLabels(all []*commonpb.Metric) []string {
+func nexthopCounterLabels(all []metrics.Sample) []string {
 	var names []string
 	for _, metric := range all {
-		if metric.GetName() != "route_nexthop_packets" {
+		if metric.Name != "route_nexthop_packets" {
 			continue
 		}
-		for _, label := range metric.GetLabels() {
-			if label.GetName() == "counter" {
-				names = append(names, label.GetValue())
+		for _, label := range metric.Labels {
+			if label.Name == "counter" {
+				names = append(names, label.Value)
 			}
 		}
 	}
@@ -1677,17 +1678,17 @@ func Test_RouteService_ShowFIB_ReadsMaximalRanges(t *testing.T) {
 }
 
 // requireGauge returns the value of the one gauge of the name and family.
-func requireGauge(t *testing.T, all []*commonpb.Metric, name, family string) float64 {
+func requireGauge(t *testing.T, all []metrics.Sample, name, family string) float64 {
 	t.Helper()
 
 	var values []float64
 	for _, metric := range all {
-		if metric.GetName() != name {
+		if metric.Name != name {
 			continue
 		}
-		for _, label := range metric.GetLabels() {
-			if label.GetName() == "family" && label.GetValue() == family {
-				values = append(values, metric.GetGauge())
+		for _, label := range metric.Labels {
+			if label.Name == "family" && label.Value == family {
+				values = append(values, metric.Gauge)
 			}
 		}
 	}
