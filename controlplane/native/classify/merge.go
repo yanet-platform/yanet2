@@ -17,19 +17,6 @@ func RuleClasses(table *layout.RuleTable) []uint32 {
 	return cursor.Read(int(table.VDim))
 }
 
-// Read borrows a contiguous run, copying only across extent boundaries.
-func (m *cellCursor) Read(count int) []uint32 {
-	run := m.Next(count)
-	if len(run) == count {
-		return run
-	}
-	cells := make([]uint32, count)
-	for filled := copy(cells, run); filled < count; {
-		filled += copy(cells[filled:], m.Next(count-filled))
-	}
-	return cells
-}
-
 // jointCursor substitutes equivalent outputs in place before reading
 // the rows of an unpublished joint.
 func jointCursor(table *layout.ValueTable, outputs []uint32) cellCursor {

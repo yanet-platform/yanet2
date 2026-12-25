@@ -70,6 +70,12 @@ enum native_layout_u64 {
 
 enum native_layout_u32 {
 	native_layout_module_ABI_version = YANET_MODULE_ABI_VERSION,
+	// Export the bit position to keep the Go row mark untyped.
+	native_layout_net6_row_bit = __builtin_ctz(FILTER_NET6_ROW_MARK),
+	native_layout_net6_leaf = FILTER_NET6_LEAF,
+	native_layout_net6_child = FILTER_NET6_CHILD,
+	native_layout_net6_offset = FILTER_NET6_OFFSET,
+	native_layout_net6_page_size = FILTER_NET6_PAGE_SIZE,
 };
 
 // The block allocator's geometry, which the native allocator must share
