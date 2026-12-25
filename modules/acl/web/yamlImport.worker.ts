@@ -68,7 +68,7 @@ const rangesFromObjects = (val: unknown): Array<{ from: number; to: number }> =>
     return results;
 };
 
-/** Only omitted kinds may fall back to the protobuf default. */
+/** Only omitted kinds may use the default value. */
 const readKind = <T extends number>(raw: unknown, names: Readonly<Record<string, T>>, field: string): T | undefined => {
     if (raw === undefined) return undefined;
     if (typeof raw === 'string' && Object.prototype.hasOwnProperty.call(names, raw)) return names[raw];

@@ -216,20 +216,23 @@ flatbuffers-go: $(COMMON_FB)/all.fb.go $(FB_MESSAGES)/messages.fb.go $(FB_MESSAG
 
 # Compile flatc output separately. Its union helpers include unused imports
 # and type parameters, while handwritten web sources forbid both.
-flatbuffers-ts: $(FB_BUILD_DIR)/messages.bfbs $(FB_REFLECTION)/reflection.fb.go | check-flatc
+flatbuffers-ts: $(FB_BUILD_DIR)/messages.bfbs $(FB_BUILD_DIR)/acl.bfbs $(FB_REFLECTION)/reflection.fb.go | check-flatc
 	flatc --ts --ts-omit-entrypoint -I . -o "$(FB_BUILD_DIR)/ts" $(FB_MESSAGES)/messages.fbs
+	flatc --ts --gen-all -I . -o "$(FB_BUILD_DIR)/ts" $(ACL_FB)/acl.fbs
 	flatc --ts --gen-all -o "$(FB_BUILD_DIR)/ts" $(COMMON_FB)/all.fbs
 	node_modules/.bin/tsc --target es2020 --module esnext --moduleResolution bundler --baseUrl node_modules \
 		--strict --skipLibCheck --declaration --outDir "$(FB_WEB)" --rootDir "$(FB_BUILD_DIR)/ts" \
-		"$(FB_BUILD_DIR)/ts/common/commonfb/v1.ts" \
+		"$(FB_BUILD_DIR)/ts/common/commonfb/v1.ts" "$(FB_BUILD_DIR)/ts/common/filterfb/v1.ts" \
+		"$(FB_BUILD_DIR)/ts/modules/acl/controlplane/aclfb/v1.ts" \
 		"$(FB_BUILD_DIR)/ts/messages/v1/request.ts" "$(FB_BUILD_DIR)/ts/messages/v1/response.ts"
 	go run ./tools/fbgen -ts -out "$(FB_WEB)/messages.ts" "$<"
+	go run ./tools/fbgen -ts -out "$(FB_WEB)/acl.ts" "$(FB_BUILD_DIR)/acl.bfbs"
 	$(MAKE) flatbuffers-ts-link
 
 # tsconfig.json cannot read the build directory from the environment.
 # CI also selects an existing client after restoring it from the cache.
 flatbuffers-ts-link:
-	@test -f "$(FB_WEB)/messages.ts"
+	@test -f "$(FB_WEB)/messages.ts" -a -f "$(FB_WEB)/acl.ts"
 	mkdir -p web/.cache
 	ln -sfnT "$(abspath $(FB_WEB))" web/.cache/flatbuffers
 

@@ -20,6 +20,8 @@ struct Action {
   kind:ActionKind;
 }
 
+/// The first matching rule wins. Every rule must declare L2, L3 or L4.
+/// An empty device list selects all devices. Other empty sets match nothing.
 table Rule {
   actions:[Action];
   counter:string;
@@ -28,10 +30,14 @@ table Rule {
   sources6:[common.commonfb.v1.IPv6Network];
   destinations4:[common.commonfb.v1.IPv4Network];
   destinations6:[common.commonfb.v1.IPv6Network];
+  /// L3 only. Inclusive IP protocol numbers from 0 through 255.
   proto_ranges:[common.filterfb.v1.ProtoRange];
+  /// L4 only. Each alternative requires its transport header at offset zero.
   transports:[Transport];
+  /// TCP and UDP share these two port sets. Both must match.
   src_port_ranges:[common.filterfb.v1.PortRange];
   dst_port_ranges:[common.filterfb.v1.PortRange];
+  /// L3 only. None selects offset zero, Frag selects non-initial fragments.
   fragment:common.filterfb.v1.Fragment;
   kind:RuleKind;
 }
@@ -40,6 +46,8 @@ table Rule {
 table UpdateConfigRequest {
   name:string;
   rules:[Rule];
+  /// A nonempty name must resolve to a published fwstate map of that family.
+  /// An empty name disables state lookups for the family.
   fwtable_name_v4:string;
   fwtable_name_v6:string;
 }
@@ -63,8 +71,10 @@ table ListConfigsRequest {}
 
 table ListConfigsResponse { configs:[string]; }
 
+/// An empty name selects all configurations.
 table GetRulesCountersRequest { name:string; }
 
+/// Totals for one rule counter at one module position.
 table RuleCounter {
   config:string;
   device:string;

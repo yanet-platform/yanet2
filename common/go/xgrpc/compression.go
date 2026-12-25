@@ -17,8 +17,8 @@ const ZstdName = "zstd"
 //
 // A decoder reserves the window when it starts on the first block, and
 // decompression runs before authentication, so the default of 512 MiB would
-// let a tiny frame claim that much. Level 3 frames use a window of at most
-// 8 MiB from klauspost and of 2 MiB from libzstd.
+// let a tiny frame claim that much. Our level 2 encoder uses up to 4 MiB.
+// Peers using klauspost at level 3 can still send frames with an 8 MiB window.
 const zstdMaxWindowSize = 8 << 20
 
 func init() {
@@ -38,12 +38,12 @@ func (m *zstdCompressor) Name() string {
 	return ZstdName
 }
 
-// Compress returns a writer that compresses into w at zstd level 3.
+// Compress returns a writer that compresses into w at zstd level 2.
 func (m *zstdCompressor) Compress(w io.Writer) (io.WriteCloser, error) {
 	encoder, ok := m.encoders.Get().(*zstd.Encoder)
 	if !ok {
 		var err error
-		encoder, err = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(3)), zstd.WithEncoderConcurrency(1))
+		encoder, err = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(2)), zstd.WithEncoderConcurrency(1))
 		if err != nil {
 			return nil, err
 		}

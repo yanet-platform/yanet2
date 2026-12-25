@@ -82,8 +82,6 @@ func aclImage(name string, action aclfb.ActionKind) []byte {
 // Test_FlatBuffers_MixedSnapshot verifies that replay applies state before
 // ACL despite the registry order and preserves every byte across replays.
 func Test_FlatBuffers_MixedSnapshot(t *testing.T) {
-	formats := yanetsnap.BuiltinModules()
-	formats["acl"] = yanetsnap.FlatBuffersACL()
 	inspected := &ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{
 		CpConfigs: []*ynpb.CPConfigInfo{{Type: "acl", Name: "edge"}, {Type: "fwstate", Name: "fw"}},
 	}}
@@ -97,7 +95,7 @@ func Test_FlatBuffers_MixedSnapshot(t *testing.T) {
 	writer, err := yanetsnap.NewWriter(directory, "source")
 	require.NoError(t, err)
 	writer.Compact = true
-	require.NoError(t, formats.Dump(t.Context(), connection, writer, yanetsnap.DumpOptions{}))
+	require.NoError(t, yanetsnap.Dump(t.Context(), connection, writer, yanetsnap.DumpOptions{}))
 	path := filepath.Join(directory, "configs/acl/edge.fb")
 	stored, err := os.ReadFile(path)
 	require.NoError(t, err)
@@ -106,7 +104,7 @@ func Test_FlatBuffers_MixedSnapshot(t *testing.T) {
 	require.NoError(t, err)
 	require.JSONEq(t, `{"name":"fw","map_name_v4":"state4"}`, string(document))
 
-	snapshot, err := formats.Load(directory)
+	snapshot, err := yanetsnap.Load(directory)
 	require.NoError(t, err)
 	require.True(t, snapshot.Manifest.Complete)
 	require.Empty(t, snapshot.Issues)
@@ -120,12 +118,12 @@ func Test_FlatBuffers_MixedSnapshot(t *testing.T) {
 	}
 	require.Equal(t, "acl", snapshot.Instance.GetCpConfigs()[0].GetType())
 
-	other, err := formats.Load(directory)
+	other, err := yanetsnap.Load(directory)
 	require.NoError(t, err)
 	options := yanetsnap.CompareOptions{Messages: true}
 	require.Empty(t, yanetsnap.Compare(snapshot, other, options))
 	require.NoError(t, os.WriteFile(path, aclImage("edge", aclfb.ActionKindPass), 0o600))
-	other, err = formats.Load(directory)
+	other, err = yanetsnap.Load(directory)
 	require.NoError(t, err)
 	require.Equal(t, []string{"config acl/edge differs"}, yanetsnap.Compare(snapshot, other, options))
 }
@@ -133,8 +131,6 @@ func Test_FlatBuffers_MixedSnapshot(t *testing.T) {
 // Test_FlatBuffers_RejectsInvalidConfig verifies that an unreadable or
 // misnamed ACL file leaves no snapshot available for replay.
 func Test_FlatBuffers_RejectsInvalidConfig(t *testing.T) {
-	formats := yanetsnap.BuiltinModules()
-	formats["acl"] = yanetsnap.FlatBuffersACL()
 	inspected := &ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{
 		CpConfigs: []*ynpb.CPConfigInfo{{Type: "acl", Name: "edge"}},
 	}}
@@ -145,7 +141,7 @@ func Test_FlatBuffers_RejectsInvalidConfig(t *testing.T) {
 	directory := t.TempDir()
 	writer, err := yanetsnap.NewWriter(directory, "source")
 	require.NoError(t, err)
-	require.NoError(t, formats.Dump(t.Context(), connection, writer, yanetsnap.DumpOptions{}))
+	require.NoError(t, yanetsnap.Dump(t.Context(), connection, writer, yanetsnap.DumpOptions{}))
 	for _, tc := range []struct {
 		name string
 		data []byte
@@ -156,7 +152,7 @@ func Test_FlatBuffers_RejectsInvalidConfig(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.NoError(t, os.WriteFile(filepath.Join(directory, "configs/acl/edge.fb"), tc.data, 0o600))
-			snapshot, err := formats.Load(directory)
+			snapshot, err := yanetsnap.Load(directory)
 			require.ErrorContains(t, err, "configs/acl/edge.fb")
 			require.Nil(t, snapshot)
 		})
@@ -166,8 +162,6 @@ func Test_FlatBuffers_RejectsInvalidConfig(t *testing.T) {
 // Test_FlatBuffers_FailedRead verifies that a wrong ACL response is recorded
 // as missing while a later protobuf config is still captured.
 func Test_FlatBuffers_FailedRead(t *testing.T) {
-	formats := yanetsnap.BuiltinModules()
-	formats["acl"] = yanetsnap.FlatBuffersACL()
 	inspected := &ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{
 		CpConfigs: []*ynpb.CPConfigInfo{{Type: "acl", Name: "edge"}, {Type: "fwstate", Name: "fw"}},
 	}}
@@ -178,10 +172,10 @@ func Test_FlatBuffers_FailedRead(t *testing.T) {
 	directory := t.TempDir()
 	writer, err := yanetsnap.NewWriter(directory, "source")
 	require.NoError(t, err)
-	err = formats.Dump(t.Context(), connection, writer, yanetsnap.DumpOptions{})
+	err = yanetsnap.Dump(t.Context(), connection, writer, yanetsnap.DumpOptions{})
 	require.ErrorContains(t, err, "config acl/edge")
 	require.NoFileExists(t, filepath.Join(directory, "configs/acl/edge.fb"))
-	snapshot, err := formats.Load(directory)
+	snapshot, err := yanetsnap.Load(directory)
 	require.NoError(t, err)
 	require.False(t, snapshot.Manifest.Complete)
 	require.Len(t, snapshot.Missed(), 1)

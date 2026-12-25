@@ -11,7 +11,7 @@ import (
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
 	vlanpb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanpb/v1"
-	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
+	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
 	pdumppb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
 	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
@@ -28,7 +28,7 @@ import (
 func capturedSnapshot() *yanetsnap.Snapshot {
 	return &yanetsnap.Snapshot{
 		Instance: &ynpb.InstanceInfo{
-			DpModules: []*ynpb.DPModuleInfo{{Name: "acl"}},
+			DpModules: []*ynpb.DPModuleInfo{{Name: "forward"}},
 			Devices: []*ynpb.DeviceInfo{
 				{
 					Type: "vlan", Name: "vlan100", Index: 0,
@@ -207,16 +207,16 @@ func Test_Compare_NamesWhatTheRegistriesHold(t *testing.T) {
 	}{
 		{
 			name:   "config",
-			object: "config acl/acl0",
+			object: "config forward/forward0",
 			holds: func() *yanetsnap.Snapshot {
 				return &yanetsnap.Snapshot{
-					Instance: &ynpb.InstanceInfo{CpConfigs: []*ynpb.CPConfigInfo{{Type: "acl", Name: "acl0"}}},
-					Configs:  []yanetsnap.Config{{Type: "acl", Name: "acl0", Response: &aclpb.ShowConfigResponse{}}},
+					Instance: &ynpb.InstanceInfo{CpConfigs: []*ynpb.CPConfigInfo{{Type: "forward", Name: "forward0"}}},
+					Configs:  []yanetsnap.Config{{Type: "forward", Name: "forward0", Response: &forwardpb.ShowConfigResponse{}}},
 				}
 			},
 			unread: func() *yanetsnap.Snapshot {
 				return &yanetsnap.Snapshot{
-					Instance: &ynpb.InstanceInfo{CpConfigs: []*ynpb.CPConfigInfo{{Type: "acl", Name: "acl0"}}},
+					Instance: &ynpb.InstanceInfo{CpConfigs: []*ynpb.CPConfigInfo{{Type: "forward", Name: "forward0"}}},
 				}
 			},
 		},

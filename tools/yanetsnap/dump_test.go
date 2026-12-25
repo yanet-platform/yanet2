@@ -19,7 +19,7 @@ import (
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	plainpb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
-	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
+	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
@@ -44,17 +44,17 @@ func (m *fakeFunctions) Get(ctx context.Context, request *ynpb.GetFunctionReques
 	return &ynpb.GetFunctionResponse{Function: &ynpb.Function{Id: request.GetId()}}, nil
 }
 
-// fakeACL returns the configuration of the access control it is asked
+// fakeForward returns the forwarding configuration it is asked
 // for, named as it is asked.
-type fakeACL struct {
-	aclpb.UnimplementedACLServiceServer
+type fakeForward struct {
+	forwardpb.UnimplementedForwardServiceServer
 }
 
-func (m *fakeACL) ShowConfig(
+func (m *fakeForward) ShowConfig(
 	ctx context.Context,
-	request *aclpb.ShowConfigRequest,
-) (*aclpb.ShowConfigResponse, error) {
-	return &aclpb.ShowConfigResponse{Name: request.GetName()}, nil
+	request *forwardpb.ShowConfigRequest,
+) (*forwardpb.ShowConfigResponse, error) {
+	return &forwardpb.ShowConfigResponse{Name: request.GetName()}, nil
 }
 
 // fakePorts returns a port that binds no pipeline, whatever port is asked.
@@ -351,14 +351,14 @@ func Test_Dump_RecordsAClassItCouldNotList(t *testing.T) {
 // apart: each keeps its own file and its own message, where one file for
 // both would replay one under the name of the other.
 func Test_Dump_KeepsTwoObjectsWhoseNamesEscapeAlike(t *testing.T) {
-	escaped := yanetsnap.ObjectPath(yanetsnap.KindConfig, "acl", "a/b")
-	literal := strings.TrimSuffix(strings.TrimPrefix(escaped, "configs/acl/"), ".json")
+	escaped := yanetsnap.ObjectPath(yanetsnap.KindConfig, "forward", "a/b")
+	literal := strings.TrimSuffix(strings.TrimPrefix(escaped, "configs/forward/"), ".json")
 	inspected := &ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{
-		CpConfigs: []*ynpb.CPConfigInfo{{Type: "acl", Name: "a/b"}, {Type: "acl", Name: literal}},
+		CpConfigs: []*ynpb.CPConfigInfo{{Type: "forward", Name: "a/b"}, {Type: "forward", Name: literal}},
 	}}
 
 	snapshot, problems := captureFrom(t, inspected, func(server *grpc.Server) {
-		aclpb.RegisterACLServiceServer(server, &fakeACL{})
+		forwardpb.RegisterForwardServiceServer(server, &fakeForward{})
 	})
 
 	require.Empty(t, problems)
@@ -367,7 +367,7 @@ func Test_Dump_KeepsTwoObjectsWhoseNamesEscapeAlike(t *testing.T) {
 	var names []string
 	for _, config := range snapshot.Configs {
 		names = append(names, config.Name)
-		response, ok := config.Response.(*aclpb.ShowConfigResponse)
+		response, ok := config.Response.(*forwardpb.ShowConfigResponse)
 		require.True(t, ok)
 		require.Equal(t, config.Name, response.GetName(), "each configuration reads back under its own name")
 	}

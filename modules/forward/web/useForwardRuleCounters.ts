@@ -30,6 +30,7 @@ export const useForwardRuleCounters = (
         configName,
         rules,
         moduleType: 'forward',
+        counterKind: 'module',
         enabled,
         counterNames,
         getCounterName: (r) => effectiveCounterName(r.counter, r.target),

@@ -26,12 +26,22 @@ var (
 	_ ProtoLogValue = (*testProtoLogValue)(nil)
 )
 
-func TestAccessLogInterceptor_ProtoLogValue(t *testing.T) {
+// Test_AccessLogInterceptor_Request verifies that request-specific loggers
+// can limit logged fields without changing protobuf serialization.
+func Test_AccessLogInterceptor_Request(t *testing.T) {
 	tests := []struct {
 		name        string
 		req         any
 		wantContain string
 	}{
+		{
+			name: "non-protobuf request",
+			req: zapcore.ObjectMarshalerFunc(func(enc zapcore.ObjectEncoder) error {
+				enc.AddInt("rules_count", 42)
+				return nil
+			}),
+			wantContain: `"request":{"rules_count":42}`,
+		},
 		{
 			name: "ObjectMarshalerFunc",
 			req: &testProtoLogValue{
@@ -74,7 +84,7 @@ func TestAccessLogInterceptor_ProtoLogValue(t *testing.T) {
 			interceptor := AccessLogInterceptor(logger)
 			info := &grpc.UnaryServerInfo{FullMethod: "/test.Service/Method"}
 
-			_, _ = interceptor(context.Background(), tt.req, info, func(ctx context.Context, req any) (any, error) {
+			_, _ = interceptor(t.Context(), tt.req, info, func(ctx context.Context, req any) (any, error) {
 				return nil, nil
 			})
 			_ = logger.Sync()

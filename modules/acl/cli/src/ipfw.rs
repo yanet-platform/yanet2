@@ -1,16 +1,15 @@
 //! Renders ACL rules as ipfw-style `add` lines.
 
-use core::{
-    fmt::{self, Display, Formatter},
-    net::{Ipv4Addr, Ipv6Addr},
-};
+use core::fmt::{self, Display, Formatter};
 
-use commonpb::pb::{IPv4Network, IPv6Network};
-use filterpb::pb::{FragmentKind, PortRange};
-use netip::{IpNetwork, fmt::Compact};
+use netip::{IpNetwork, Ipv4Network, Ipv6Network, fmt::Compact};
 use ync::output::{Paint, Painted};
 
-use crate::aclpb::{ActionKind, Rule, RuleKind, transport::Protocol};
+use crate::{
+    config::{Network, Rule, Span, Transport},
+    fb::{ActionKind, RuleKind},
+    filter::FragmentKind,
+};
 
 /// The colour role of one token of a rule line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,31 +58,31 @@ impl<'a> RuleLine<'a> {
         let terminal = rule
             .actions
             .iter()
-            .position(|action| action.kind == ActionKind::Pass as i32 || action.kind == ActionKind::Deny as i32);
+            .position(|action| action.kind == ActionKind::Pass || action.kind == ActionKind::Deny);
 
-        let kind = RuleKind::try_from(rule.kind).unwrap_or(RuleKind::Unspecified);
+        let kind = rule.kind;
         let has4 = !rule.sources4.is_empty() && !rule.destinations4.is_empty();
         let has6 = !rule.sources6.is_empty() && !rule.destinations6.is_empty();
         let layer2 = kind == RuleKind::L2;
-        let fragment = rule.fragment.as_ref().map_or(FragmentKind::Any, |fragment| {
-            FragmentKind::try_from(fragment.kind).unwrap_or(FragmentKind::Any)
-        });
+        let fragment = rule
+            .fragment
+            .as_ref()
+            .map_or(FragmentKind::Any, |fragment| FragmentKind(fragment.kind));
         let portless = kind == RuleKind::L4
             && rule
                 .transports
                 .iter()
-                .any(|t| matches!(t.protocol, Some(Protocol::Tcp(_) | Protocol::Udp(_))))
+                .any(|t| matches!(t, Transport::Tcp { .. } | Transport::Udp { .. }))
             && (rule.src_port_ranges.is_empty() || rule.dst_port_ranges.is_empty());
         let dead = kind == RuleKind::Unspecified
             || (!layer2 && !(has4 || has6))
             || (kind == RuleKind::L3 && rule.proto_ranges.is_empty())
             || (kind == RuleKind::L4
-                && !rule.transports.iter().any(|t| match &t.protocol {
-                    Some(Protocol::Tcp(_) | Protocol::Udp(_)) => !portless,
-                    Some(Protocol::Icmp(i) | Protocol::Icmpv6(i)) => {
+                && !rule.transports.iter().any(|t| match t {
+                    Transport::Tcp { .. } | Transport::Udp { .. } => !portless,
+                    Transport::Icmp { icmp: i } | Transport::Icmpv6 { icmpv6: i } => {
                         i.types.as_ref().is_none_or(|t| !t.values.is_empty())
                     }
-                    None => false,
                 }));
 
         Self {
@@ -106,7 +105,7 @@ impl<'a> RuleLine<'a> {
             .actions
             .iter()
             .enumerate()
-            .any(|(idx, action)| action.kind == ActionKind::Count as i32 && self.reachable(idx))
+            .any(|(idx, action)| action.kind == ActionKind::Count && self.reachable(idx))
     }
 
     fn reachable(&self, idx: usize) -> bool {
@@ -122,7 +121,7 @@ impl<'a> RuleLine<'a> {
             let tone = if self.reachable(idx) { Tone::Option } else { Tone::Muted };
             out.token(tone, ActionName(action.kind))?;
 
-            if action.kind == ActionKind::Count as i32 && !self.rule.counter.is_empty() {
+            if action.kind == ActionKind::Count && !self.rule.counter.is_empty() {
                 out.token(tone, Quoted(&self.rule.counter))?;
             }
         }
@@ -172,7 +171,7 @@ impl Display for RuleLine<'_> {
 
         out.token(Tone::Keyword, "add")?;
         match self.terminal.map(|idx| rule.actions[idx].kind) {
-            Some(kind) if kind == ActionKind::Pass as i32 => out.token(Tone::Pass, "pass")?,
+            Some(kind) if kind == ActionKind::Pass => out.token(Tone::Pass, "pass")?,
             Some(..) => out.token(Tone::Deny, "deny")?,
             None => out.token(Tone::Muted, "deny")?,
         }
@@ -198,7 +197,7 @@ impl Display for RuleLine<'_> {
 
         let protocols = Protocols::new(rule);
         let class = protocols.class();
-        if rule.kind == RuleKind::L4 as i32 {
+        if rule.kind == RuleKind::L4 {
             out.token(Tone::Keyword, "layer4")?;
         }
         match family {
@@ -220,7 +219,7 @@ impl Display for RuleLine<'_> {
                 out.token(Tone::Keyword, "not")?;
                 out.token(Tone::Plain, "frag")?;
             }
-            FragmentKind::Any => {}
+            _ => {}
         }
         if let Some(family) = family.filter(|_| class != Class::All) {
             out.token(Tone::Keyword, family)?;
@@ -265,13 +264,13 @@ impl Tokens<'_, '_> {
 
 /// Returns whether the ranges restrict the ports, which the dataplane reads
 /// from the first one alone.
-fn has_ports(ranges: &[PortRange]) -> bool {
+fn has_ports(ranges: &[Span]) -> bool {
     ranges.first().is_some_and(|r| !(r.from == 0 && r.to >= 65535))
 }
 
 /// Writes port ranges, nothing when the first one covers every port, which
 /// is how the dataplane leaves a rule out of port matching.
-fn write_ports(out: &mut Tokens, ranges: &[PortRange], tone: Tone, portless: bool) -> Result<(), fmt::Error> {
+fn write_ports(out: &mut Tokens, ranges: &[Span], tone: Tone, portless: bool) -> Result<(), fmt::Error> {
     if ranges.is_empty() {
         if portless {
             out.token(Tone::Keyword, "none")?;
@@ -335,18 +334,18 @@ impl Display for Quoted<'_> {
 }
 
 /// The name of an action kind as an option, an undeclared kind by number.
-struct ActionName(i32);
+struct ActionName(ActionKind);
 
 impl Display for ActionName {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), fmt::Error> {
-        let name = match ActionKind::try_from(self.0) {
-            Ok(ActionKind::Pass) => "pass",
-            Ok(ActionKind::Deny) => "deny",
-            Ok(ActionKind::Count) => "count",
-            Ok(ActionKind::CheckState) => "check-state",
-            Ok(ActionKind::CreateState) => "keep-state",
-            Ok(ActionKind::Log) => "log",
-            Err(..) => return write!(f, "action({})", self.0),
+        let name = match self.0 {
+            ActionKind::Pass => "pass",
+            ActionKind::Deny => "deny",
+            ActionKind::Count => "count",
+            ActionKind::CheckState => "check-state",
+            ActionKind::CreateState => "keep-state",
+            ActionKind::Log => "log",
+            ActionKind(number) => return write!(f, "action({number})"),
         };
 
         f.write_str(name)
@@ -356,14 +355,14 @@ impl Display for ActionName {
 /// One side of a rule, `from` or `to`, limited to the families shown.
 #[derive(Clone, Copy)]
 struct Side<'a> {
-    nets4: &'a [IPv4Network],
-    nets6: &'a [IPv6Network],
+    nets4: &'a [Network<Ipv4Network>],
+    nets6: &'a [Network<Ipv6Network>],
     with4: bool,
     with6: bool,
 }
 
 impl<'a> Side<'a> {
-    fn new(nets4: &'a [IPv4Network], nets6: &'a [IPv6Network], with4: bool, with6: bool) -> Self {
+    fn new(nets4: &'a [Network<Ipv4Network>], nets6: &'a [Network<Ipv6Network>], with4: bool, with6: bool) -> Self {
         Self { nets4, nets6, with4, with6 }
     }
 
@@ -373,9 +372,9 @@ impl<'a> Side<'a> {
 
         nets4
             .iter()
-            .map(net4)
+            .map(|n| IpNetwork::V4(n.0))
             .filter(move |_| with4)
-            .chain(nets6.iter().map(net6).filter(move |_| with6))
+            .chain(nets6.iter().map(|n| IpNetwork::V6(n.0)).filter(move |_| with6))
     }
 
     /// Returns whether every shown family holds a zero-mask network.
@@ -396,24 +395,6 @@ impl<'a> Side<'a> {
             out.token(Tone::Plain, list)
         }
     }
-}
-
-/// The network of a wire IPv4 network, an absent address reading as
-/// 0.0.0.0 and an absent mask as a host's.
-fn net4(net: &IPv4Network) -> IpNetwork {
-    IpNetwork::V4(netip::Ipv4Network::new(
-        net.addr.as_ref().map_or(Ipv4Addr::UNSPECIFIED, Ipv4Addr::from),
-        net.mask.as_ref().map_or(Ipv4Addr::BROADCAST, Ipv4Addr::from),
-    ))
-}
-
-/// The network of a wire IPv6 network, an absent address reading as `::` and
-/// an absent mask as a host's.
-fn net6(net: &IPv6Network) -> IpNetwork {
-    IpNetwork::V6(netip::Ipv6Network::new(
-        net.addr.as_ref().map_or(Ipv6Addr::UNSPECIFIED, Ipv6Addr::from),
-        net.mask.as_ref().map_or(Ipv6Addr::from(u128::MAX), Ipv6Addr::from),
-    ))
 }
 
 /// How the protocol ranges of a rule read.
@@ -449,9 +430,9 @@ impl Protocols {
             }
         }
         for transport in &rule.transports {
-            match &transport.protocol {
-                Some(Protocol::Udp(_)) => bytes[17] = [u64::MAX; 4],
-                Some(Protocol::Tcp(t)) => {
+            match transport {
+                Transport::Udp { .. } => bytes[17] = [u64::MAX; 4],
+                Transport::Tcp { tcp: t } => {
                     let flags = [t.fin, t.syn, t.rst, t.psh, t.ack, t.urg, t.ece, t.cwr];
                     for value in 0..256usize {
                         if flags
@@ -463,8 +444,8 @@ impl Protocols {
                         }
                     }
                 }
-                Some(Protocol::Icmp(i) | Protocol::Icmpv6(i)) => {
-                    let proto = if matches!(transport.protocol, Some(Protocol::Icmp(_))) {
+                Transport::Icmp { icmp: i } | Transport::Icmpv6 { icmpv6: i } => {
+                    let proto = if matches!(transport, Transport::Icmp { .. }) {
                         1
                     } else {
                         58
@@ -479,7 +460,6 @@ impl Protocols {
                         bytes[proto] = [u64::MAX; 4];
                     }
                 }
-                None => {}
             }
         }
         Self { bytes }

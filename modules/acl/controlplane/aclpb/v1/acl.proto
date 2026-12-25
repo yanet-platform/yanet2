@@ -2,28 +2,9 @@ syntax = "proto3";
 
 package modules.acl.controlplane.aclpb.v1;
 
-import "common/filterpb/v1/filter.proto";
-import "common/commonpb/v1/ipv4network.proto";
-import "common/commonpb/v1/ipv6network.proto";
 import "common/commonpb/v1/metric.proto";
-import "modules/acl/controlplane/aclpb/v1/transport.proto";
 
 option go_package = "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1;aclpb";
-
-// ACLService is a service for ACL module.
-service ACLService {
-  // Updates the complete ACL configuration with a new set of rules
-  rpc UpdateConfig(UpdateConfigRequest) returns (UpdateConfigResponse);
-  // Allows to delete acl config if it is not referenced
-  // by any pipeline.
-  rpc DeleteConfig(DeleteConfigRequest) returns (DeleteConfigResponse);
-  // Show specific ACL configuration
-  rpc ShowConfig(ShowConfigRequest) returns (ShowConfigResponse);
-  // List all ACL configurations across instances
-  rpc ListConfigs(ListConfigsRequest) returns (ListConfigsResponse);
-  // Returns per-rule counters of ACL configurations
-  rpc GetRulesCounters(GetRulesCountersRequest) returns (GetRulesCountersResponse);
-}
 
 // MetricsService exposes ACL module metrics.
 service MetricsService {
@@ -31,113 +12,6 @@ service MetricsService {
   rpc GetMetrics(common.commonpb.v1.GetMetricsRequest) returns (common.commonpb.v1.GetMetricsResponse);
   // GetMetricsRules returns the per-rule counter metrics GetMetrics leaves out.
   rpc GetMetricsRules(GetMetricsRulesRequest) returns (common.commonpb.v1.GetMetricsResponse);
-}
-
-message UpdateConfigRequest {
-  string name = 1;
-  repeated Rule rules = 2;
-  // fwtable_name_v4 references a standalone fwstate-map (kind V4) whose
-  // fwtable this ACL config uses for state lookups.
-  //
-  // A non-empty name always declares a link, whatever the rules use, and
-  // must resolve to a registered object when the config is wired into a
-  // pipeline — an unresolvable name fails the whole config apply. An empty
-  // name declares no link, and state lookups find no state for that
-  // family.
-  string fwtable_name_v4 = 3;
-  // fwtable_name_v6 references a standalone fwstate-map (kind V6) whose
-  // fwtable this ACL config uses for state lookups.
-  //
-  // Same linking contract as fwtable_name_v4.
-  string fwtable_name_v6 = 4;
-  // The slot of the removed sync_config: synchronization endpoints
-  // belong to fwstate alone; the number and name stay reserved against
-  // reuse so the wire form of old clients keeps skipping cleanly.
-  reserved 5;
-  reserved "sync_config";
-}
-
-message UpdateConfigResponse {}
-
-message ShowConfigRequest { string name = 1; }
-
-message ShowConfigResponse {
-  string name = 1;
-  repeated Rule rules = 2;
-  // fwtable_name_v4 is the standalone fwstate-map (kind V4) this ACL config
-  // references.
-  string fwtable_name_v4 = 4;
-  // fwtable_name_v6 is the standalone fwstate-map (kind V6) this ACL config
-  // references.
-  string fwtable_name_v6 = 5;
-  reserved 6;
-  reserved "sync_config";
-}
-
-message Rule {
-  repeated Action actions = 1;
-  string counter = 2;
-
-  repeated common.filterpb.v1.Device devices = 3;
-  reserved 4;
-  repeated common.commonpb.v1.IPv4Network sources4 = 11;
-  repeated common.commonpb.v1.IPv6Network sources6 = 12;
-  repeated common.commonpb.v1.IPv4Network destinations4 = 13;
-  repeated common.commonpb.v1.IPv6Network destinations6 = 14;
-  // L3 only. Inclusive IP protocol numbers 0..255. Empty matches nothing.
-  repeated common.filterpb.v1.ProtoRange proto_ranges = 7;
-  // L4 only. Each alternative requires its transport header.
-  repeated Transport transports = 17;
-  // L4 TCP and UDP share these port sets. Both must match.
-  repeated common.filterpb.v1.PortRange src_port_ranges = 8;
-  repeated common.filterpb.v1.PortRange dst_port_ranges = 9;
-  // L3 only. None selects offset zero, Frag selects non-initial fragments.
-  common.filterpb.v1.Fragment fragment = 10;
-  // Required. Empty sets match nothing except the device list, which
-  // selects every device when empty. Spell wildcards as full ranges.
-  RuleKind kind = 18;
-}
-
-enum RuleKind {
-  RULE_KIND_UNSPECIFIED = 0;
-  // Device only, including IP packets.
-  RULE_KIND_L2 = 1;
-  // Device, address pair, IP protocol ranges and optional fragment selector.
-  RULE_KIND_L3 = 2;
-  // Device, address pair and typed transport alternatives at offset zero.
-  RULE_KIND_L4 = 3;
-}
-
-message Action { ActionKind kind = 1; }
-
-// Defines possible actions for matched traffic
-enum ActionKind {
-  ACTION_KIND_PASS = 0;
-  ACTION_KIND_DENY = 1;
-  ACTION_KIND_COUNT = 2;
-  ACTION_KIND_CHECK_STATE = 4;
-  ACTION_KIND_CREATE_STATE = 5;
-  ACTION_KIND_LOG = 6;
-}
-
-// Delete config with specified name.
-message DeleteConfigRequest {
-  // Specifies module name and
-  // dataplane instance of acl agent to delete.
-  string name = 1;
-}
-
-message DeleteConfigResponse {}
-
-message ListConfigsRequest {}
-
-message ListConfigsResponse { repeated string configs = 1; }
-
-// Request for per-rule counters. An empty name returns the rule counters
-// of every configuration.
-message GetRulesCountersRequest {
-  // Optional ACL configuration name.
-  string name = 1;
 }
 
 // Positions to report per-rule counters of; an empty field matches every value.
@@ -148,18 +22,3 @@ message GetMetricsRulesRequest {
   string function = 4;
   string chain = 5;
 }
-
-// One per-rule counter at the module position holding it.
-message RuleCounter {
-  string config = 1;
-  string device = 2;
-  string pipeline = 3;
-  string function = 4;
-  string chain = 5;
-  // Rule counter name, as set on the rule.
-  string counter = 6;
-  uint64 packets = 7;
-  uint64 bytes = 8;
-}
-
-message GetRulesCountersResponse { repeated RuleCounter counters = 1; }

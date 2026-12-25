@@ -11,7 +11,10 @@ vi.mock('./useInterpolatedCounters', () => ({
 vi.mock('./useRollingWindow', () => ({ useRollingWindow: () => new Map() }));
 
 describe('module rule counters', () => {
-    it('escapes literal rule names in glob requests and keeps literal result keys', async () => {
+    it.each([
+        { moduleType: 'acl', counterKind: 'runtime' },
+        { moduleType: 'forward', counterKind: 'module' },
+    ] as const)('queries $moduleType $counterKind counters by literal name', async ({ moduleType, counterKind }) => {
         const name = 'rule*[a-z]?{rx,tx}\\.終';
         vi.mocked(API.counters.byTags).mockResolvedValue({
             groups: [{
@@ -20,9 +23,10 @@ describe('module rule counters', () => {
             }],
         });
         renderHook(() => useModuleRuleCounters({
-            configName: 'acl0',
+            configName: 'edge',
             rules: [{ id: 'one' }],
-            moduleType: 'acl',
+            moduleType,
+            counterKind,
             enabled: true,
             counterNames: [name, 'plain.rx'],
             getCounterName: () => name,
@@ -32,9 +36,9 @@ describe('module rule counters', () => {
         const counters = await options.fetchCounters();
         expect(API.counters.byTags).toHaveBeenCalledWith({
             tags: [
-                { key: 'module_type', value: 'acl' },
-                { key: 'module_name', value: 'acl0' },
-                { key: 'kind', value: 'module' },
+                { key: 'module_type', value: moduleType },
+                { key: 'module_name', value: 'edge' },
+                { key: 'kind', value: counterKind },
             ],
             query: ['rule\\*\\[a-z\\]\\?{rx,tx}\\\\.終', 'plain.rx'],
         });

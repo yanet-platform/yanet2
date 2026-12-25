@@ -1,8 +1,9 @@
-import { createService, type CallOptions } from './client';
-
-// Types matching aclpb/acl.proto and filterpb/filter.proto exactly.
-// No Action.counter, no keep_state, no MapConfig, no DUMP kind.
-
+import { Builder } from 'flatbuffers';
+import { ACLService } from '@yanet/flatbuffers/acl';
+import * as fb from '@yanet/flatbuffers/modules/acl/controlplane/aclfb/v1';
+import { encodeUpdate, readRule, TCP_FLAGS } from './aclWire';
+import type { CallOptions } from './client';
+import { call } from './fb';
 import type { Device, ListConfigsResponse } from './shared';
 export type { Device, ListConfigsResponse };
 
@@ -17,12 +18,12 @@ export interface ProtoRange {
 }
 
 export enum ActionKind {
-    ACTION_KIND_PASS = 0,
-    ACTION_KIND_DENY = 1,
-    ACTION_KIND_COUNT = 2,
-    ACTION_KIND_CHECK_STATE = 4,
-    ACTION_KIND_CREATE_STATE = 5,
-    ACTION_KIND_LOG = 6,
+    ACTION_KIND_PASS = fb.ActionKind.Pass,
+    ACTION_KIND_DENY = fb.ActionKind.Deny,
+    ACTION_KIND_COUNT = fb.ActionKind.Count,
+    ACTION_KIND_CHECK_STATE = fb.ActionKind.CheckState,
+    ACTION_KIND_CREATE_STATE = fb.ActionKind.CreateState,
+    ACTION_KIND_LOG = fb.ActionKind.Log,
 }
 
 /** Human-readable label for each ActionKind. */
@@ -39,15 +40,10 @@ export interface Action {
     kind?: ActionKind;
 }
 
-/**
- * Fragment condition of a rule: the proto enum number, the form the
- * gateway's JSON encoding of the messages carries.
- */
 export interface Fragment {
     kind?: number;
 }
 
-/** The fragment kinds the proto declares. */
 export enum FragmentKind {
     FRAGMENT_KIND_ANY = 0,
     FRAGMENT_KIND_NONE = 1,
@@ -58,16 +54,11 @@ export enum FragmentKind {
 export const isFragmentFrag = (fragment?: Fragment): boolean =>
     fragment?.kind === FragmentKind.FRAGMENT_KIND_FRAG;
 
-/**
- * Declared rule kind: the network layers a rule speaks about, as the
- * proto enum number the gateway's JSON encoding of the messages
- * carries. The declared names are the file spelling alone.
- */
 export enum RuleKind {
-    RULE_KIND_UNSPECIFIED = 0,
-    RULE_KIND_L2 = 1,
-    RULE_KIND_L3 = 2,
-    RULE_KIND_L4 = 3,
+    RULE_KIND_UNSPECIFIED = fb.RuleKind.Unspecified,
+    RULE_KIND_L2 = fb.RuleKind.L2,
+    RULE_KIND_L3 = fb.RuleKind.L3,
+    RULE_KIND_L4 = fb.RuleKind.L4,
 }
 
 /** Maps a declared rule kind name to its number, undefined when unknown. */
@@ -93,7 +84,7 @@ export const FRAGMENT_KIND_FROM_NAME: Readonly<Record<string, number>> = {
     FRAGMENT_KIND_FRAG: FragmentKind.FRAGMENT_KIND_FRAG,
 };
 
-export const TCP_FLAGS = ['fin', 'syn', 'rst', 'psh', 'ack', 'urg', 'ece', 'cwr'] as const;
+export { TCP_FLAGS };
 type Icmp = { types?: { values?: number[] } };
 export type Transport =
     | { tcp: Partial<Record<typeof TCP_FLAGS[number], boolean>> }
@@ -107,9 +98,6 @@ export interface Rule {
     actions?: Action[];
     counter?: string;
     devices?: Device[];
-    // Family-typed network lists (commonpb.IPv4Network and
-    // commonpb.IPv6Network), serialized by the gateway as bare network
-    // strings.
     sources4?: string[];
     sources6?: string[];
     destinations4?: string[];
@@ -146,21 +134,35 @@ export interface DeleteConfigRequest {
 
 export interface DeleteConfigResponse {}
 
-const aclService = createService('modules.acl.controlplane.aclpb.v1.ACLService');
-
 export const acl = {
-    listConfigs: (options?: CallOptions): Promise<ListConfigsResponse> =>
-        aclService.call<ListConfigsResponse>('ListConfigs', options),
+    listConfigs: async (options?: CallOptions): Promise<ListConfigsResponse> => {
+        const builder = new Builder();
+        builder.finish(fb.ListConfigsRequest.createListConfigsRequest(builder));
+        const response = await call(ACLService.ListConfigs, builder.asUint8Array(), options);
+        return { configs: Array.from({ length: response.configsLength() }, (_, idx) => response.configs(idx)!) };
+    },
 
-    showConfig: (request: ShowConfigRequest, options?: CallOptions): Promise<ShowConfigResponse> =>
-        aclService.callWithBody<ShowConfigResponse>('ShowConfig', request, options),
+    showConfig: async (request: ShowConfigRequest, options?: CallOptions): Promise<ShowConfigResponse> => {
+        const builder = new Builder();
+        builder.finish(fb.ShowConfigRequest.createShowConfigRequest(builder, builder.createString(request.name ?? '')));
+        const response = await call(ACLService.ShowConfig, builder.asUint8Array(), options);
+        return {
+            name: response.name() ?? '',
+            fwtable_name_v4: response.fwtableNameV4() ?? '',
+            fwtable_name_v6: response.fwtableNameV6() ?? '',
+            rules: Array.from({ length: response.rulesLength() }, (_, idx) => readRule(response.rules(idx)!)),
+        };
+    },
 
-    updateConfig: (request: UpdateConfigRequest, options?: CallOptions): Promise<UpdateConfigResponse> =>
-        aclService.callWithBody<UpdateConfigResponse>('UpdateConfig', request, {
-            compress: true,
-            ...options,
-        }),
+    updateConfig: async (request: UpdateConfigRequest, options?: CallOptions): Promise<UpdateConfigResponse> => {
+        await call(ACLService.UpdateConfig, encodeUpdate(request), { compress: true, ...options });
+        return {};
+    },
 
-    deleteConfig: (request: DeleteConfigRequest, options?: CallOptions): Promise<DeleteConfigResponse> =>
-        aclService.callWithBody<DeleteConfigResponse>('DeleteConfig', request, options),
+    deleteConfig: async (request: DeleteConfigRequest, options?: CallOptions): Promise<DeleteConfigResponse> => {
+        const builder = new Builder();
+        builder.finish(fb.DeleteConfigRequest.createDeleteConfigRequest(builder, builder.createString(request.name ?? '')));
+        await call(ACLService.DeleteConfig, builder.asUint8Array(), options);
+        return {};
+    },
 };

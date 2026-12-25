@@ -26,6 +26,7 @@ package acl_test
 // pattern selecting both families pays two compiles.
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -50,12 +51,87 @@ import (
 	nativeagent "github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
-	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
-	"github.com/yanet-platform/yanet2/modules/acl/internal/aclconv"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 	"github.com/yanet-platform/yanet2/modules/forward/tests/forwardtest"
 )
+
+// datasetTransport keeps the single-key transport shape of rule files.
+type datasetTransport aclshm.Transport
+
+func (m *datasetTransport) UnmarshalJSON(data []byte) error {
+	type icmp struct {
+		Types *struct{ Values []uint32 }
+	}
+	var condition struct {
+		TCP    *struct{ Fin, Syn, Rst, Psh, Ack, Urg, Ece, Cwr *bool }
+		UDP    *struct{}
+		ICMP   *icmp
+		ICMPv6 *icmp
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&condition); err != nil {
+		return err
+	}
+	count := 0
+	for _, present := range [...]bool{condition.TCP != nil, condition.UDP != nil, condition.ICMP != nil, condition.ICMPv6 != nil} {
+		if present {
+			count++
+		}
+	}
+	if count != 1 {
+		return fmt.Errorf("expected a single transport protocol")
+	}
+	*m = datasetTransport{}
+	switch {
+	case condition.TCP != nil:
+		m.Protocol = aclshm.TransportTCP
+		flags := condition.TCP
+		for bit, field := range [...]*bool{flags.Fin, flags.Syn, flags.Rst, flags.Psh, flags.Ack, flags.Urg, flags.Ece, flags.Cwr} {
+			if field != nil {
+				m.TCPFlags.Mask |= 1 << bit
+				if *field {
+					m.TCPFlags.Value |= 1 << bit
+				}
+			}
+		}
+	case condition.UDP != nil:
+		m.Protocol = aclshm.TransportUDP
+	default:
+		header := condition.ICMP
+		m.Protocol = aclshm.TransportICMPv4
+		if condition.ICMPv6 != nil {
+			header = condition.ICMPv6
+			m.Protocol = aclshm.TransportICMPv6
+		}
+		if header.Types != nil {
+			m.ICMPTypes = append([]uint32{}, header.Types.Values...)
+		}
+	}
+	return nil
+}
+
+// Test_DatasetTransport_Conditions verifies that benchmark files preserve
+// negative TCP flags and the distinction between absent and empty ICMP sets.
+func Test_DatasetTransport_Conditions(t *testing.T) {
+	var transports []datasetTransport
+	err := json.Unmarshal([]byte(`[
+		{"tcp":{"syn":true,"ack":false}},{"udp":{}},
+		{"icmp":{"types":{"values":[]}}},{"icmpv6":{}}
+	]`), &transports)
+	require.NoError(t, err)
+	require.Equal(t, []datasetTransport{
+		{Protocol: aclshm.TransportTCP, TCPFlags: aclshm.TCPFlags{Mask: 0x12, Value: 0x02}},
+		{Protocol: aclshm.TransportUDP},
+		{Protocol: aclshm.TransportICMPv4, ICMPTypes: []uint32{}},
+		{Protocol: aclshm.TransportICMPv6},
+	}, transports)
+	for _, input := range []string{`{}`, `{"tcp":{},"udp":{}}`, `{"tcp":{"unknown":true}}`} {
+		var transport datasetTransport
+		require.Error(t, json.Unmarshal([]byte(input), &transport), input)
+	}
+}
 
 type datasetRange struct {
 	From uint16 `json:"from"`
@@ -79,7 +155,7 @@ type datasetRule struct {
 	} `json:"devices"`
 	Srcs          []string           `json:"srcs"`
 	Dsts          []string           `json:"dsts"`
-	Transports    []*aclpb.Transport `json:"transports"`
+	Transports    []datasetTransport `json:"transports"`
 	ProtoRanges   []datasetRange     `json:"proto_ranges"`
 	SrcPortRanges []datasetRange     `json:"src_port_ranges"`
 	DstPortRanges []datasetRange     `json:"dst_port_ranges"`
@@ -171,9 +247,9 @@ func convertDatasetRule(t testing.TB, raw datasetRule) aclshm.ACLRule {
 			rule.Dst4s = append(rule.Dst4s, datasetNet4(t, address))
 		}
 	}
-	transports, err := aclconv.Transports(raw.Transports, make([]aclshm.Transport, len(raw.Transports)))
-	require.NoError(t, err)
-	rule.Transports = transports
+	for _, transport := range raw.Transports {
+		rule.Transports = append(rule.Transports, aclshm.Transport(transport))
+	}
 	for _, protoRange := range raw.ProtoRanges {
 		rule.ProtoRanges = append(
 			rule.ProtoRanges,

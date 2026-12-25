@@ -11,7 +11,7 @@ workspace = true
 [dependencies]
 ync.workspace = true
 commonpb.workspace = true
-filterpb.workspace = true
+flatbuffers.workspace = true
 netip.workspace = true
 clap = { workspace = true, features = ["wrap_help"] }
 clap_complete.workspace = true

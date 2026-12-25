@@ -4,8 +4,8 @@ package main
 // so a target may spell their module or device methods.
 //
 // A module built outside this tree is configured through the descriptor
-// set its instance entry names, with no bundle of its own. The ACL,
-// fwstate and fwstate map packages are not linked here.
+// set its instance entry names, with no bundle of its own. The fwstate
+// and fwstate map packages are not linked here.
 import (
 	_ "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
 	_ "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"

@@ -47,17 +47,16 @@ func AccessLogInterceptor(log *zap.Logger) grpc.UnaryServerInterceptor {
 	) (any, error) {
 		now := time.Now()
 
-		if message, ok := req.(proto.Message); ok {
-			if log.Core().Enabled(zap.DebugLevel) {
-				log.Debug("started gRPC execution",
-					zap.String("method", info.FullMethod),
-					zap.Object("request", &protoMarshaler{message: message}),
-				)
+		if entry := log.Check(zap.DebugLevel, "started gRPC execution"); entry != nil {
+			method := zap.String("method", info.FullMethod)
+			switch message := req.(type) {
+			case proto.Message:
+				entry.Write(method, zap.Object("request", &protoMarshaler{message: message}))
+			case zapcore.ObjectMarshaler:
+				entry.Write(method, zap.Object("request", message))
+			default:
+				entry.Write(method)
 			}
-		} else {
-			log.Debug("started gRPC execution",
-				zap.String("method", info.FullMethod),
-			)
 		}
 
 		resp, err := handler(ctx, req)

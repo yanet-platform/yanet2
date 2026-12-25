@@ -4,25 +4,24 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
-	filterpbconv "github.com/yanet-platform/yanet2/common/go/filterpbconv/v1"
 	"github.com/yanet-platform/yanet2/common/go/grpcmetrics"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/classify"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
-	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
+	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
-	"github.com/yanet-platform/yanet2/modules/acl/internal/aclconv"
+	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclsnapshot"
 )
 
 // ModuleHandle is a handle to an ACL module configuration written to
@@ -85,40 +84,12 @@ func WithMetrics(factory grpcmetrics.Factory) Option {
 	}
 }
 
-// aclConfig is the published payload: the accepted rule document with
-// its fwstate-map object names, and the compile metadata captured when
-// the module was built, so metrics never call into a handle.
+// aclConfig retains the immutable request and compile metadata for readers.
+// The decoded rules live only until the backend builds the module.
 type aclConfig struct {
-	rules      []*aclpb.Rule
-	fw4MapName string
-	fw6MapName string
-	info       aclshm.ConfigInfo
-}
-
-// Rules returns the rules held by the config.
-func (m *aclConfig) Rules() []*aclpb.Rule {
-	return m.rules
-}
-
-// Info returns the compile metadata of the config's module.
-func (m *aclConfig) Info() aclshm.ConfigInfo {
-	return m.info
-}
-
-// Fw4MapName returns the name of the referenced v4 fwstate-map object.
-func (m *aclConfig) Fw4MapName() string {
-	return m.fw4MapName
-}
-
-// Fw6MapName returns the name of the referenced v6 fwstate-map object.
-func (m *aclConfig) Fw6MapName() string {
-	return m.fw6MapName
-}
-
-// CaptureInfo copies the compile metadata out of the published module,
-// so reads never call into a handle.
-func (m *aclConfig) CaptureInfo(handle ModuleHandle) {
-	m.info = *handle.GetInfo()
+	Snapshot *aclsnapshot.Snapshot
+	Rules    []aclshm.ACLRule
+	Info     aclshm.ConfigInfo
 }
 
 // publishBackend adapts the two-phase compile and publish seam of the ACL
@@ -132,14 +103,9 @@ type publishBackend struct {
 }
 
 func (m *publishBackend) Update(name string, payload *aclConfig) (crud.Handle, error) {
-	rules, err := convertRules(payload.Rules())
-	if err != nil {
-		return nil, err
-	}
-
-	handle, err := m.backend.NewModule(
-		name, rules, payload.Fw4MapName(), payload.Fw6MapName(),
-	)
+	map4, map6 := payload.Snapshot.MapNames()
+	handle, err := m.backend.NewModule(name, payload.Rules, map4, map6)
+	payload.Rules = nil
 	if err != nil {
 		return nil, err
 	}
@@ -152,7 +118,7 @@ func (m *publishBackend) Update(name string, payload *aclConfig) (crud.Handle, e
 		return nil, fmt.Errorf("failed to update module: %w", err)
 	}
 
-	payload.CaptureInfo(handle)
+	payload.Info = *handle.GetInfo()
 	return handle, nil
 }
 
@@ -162,8 +128,6 @@ func (m *publishBackend) Delete(name string) error {
 
 // ACLService implements the gRPC ACL service.
 type ACLService struct {
-	aclpb.UnimplementedACLServiceServer
-
 	backend Backend
 	core    *crud.Core[*aclConfig]
 	metrics *grpcmetrics.ServerMetrics
@@ -239,177 +203,94 @@ func (m *ACLService) configInfos() map[string]aclshm.ConfigInfo {
 	infos := make(map[string]aclshm.ConfigInfo, len(names))
 	for _, name := range names {
 		if config, ok := m.core.Get(name); ok {
-			infos[name] = config.Info()
+			infos[name] = config.Info
 		}
 	}
 
 	return infos
 }
 
-func labeler(fullMethod string, req any) metrics.Labels {
-	switch r := req.(type) {
-	case *aclpb.UpdateConfigRequest:
-		return metrics.Labels{"config": r.GetName()}
-	case *aclpb.DeleteConfigRequest:
-		return metrics.Labels{"config": r.GetName()}
-	case *aclpb.ShowConfigRequest:
-		return metrics.Labels{"config": r.GetName()}
+func labeler(fullMethod string, request any) metrics.Labels {
+	switch message := request.(type) {
+	case *aclfb.UpdateConfigRequest:
+		return metrics.Labels{"config": string(message.Name())}
+	case *aclfb.DeleteConfigRequest:
+		return metrics.Labels{"config": string(message.Name())}
+	case *aclfb.ShowConfigRequest:
+		return metrics.Labels{"config": string(message.Name())}
 	default:
 		return nil
 	}
 }
 
-func convertRules(reqRules []*aclpb.Rule) ([]aclshm.ACLRule, error) {
-	transportCount := 0
-	for _, reqRule := range reqRules {
-		transportCount += len(reqRule.Transports)
-	}
-	transportStorage := make([]aclshm.Transport, transportCount)
-	rules := make([]aclshm.ACLRule, 0, len(reqRules))
-	for idx, reqRule := range reqRules {
-		devices, err := filterpbconv.ToDevices(reqRule.Devices)
-		if err != nil {
-			return nil, err
-		}
-		src4s, err := filterpbconv.ToNet4sFromNetworks(reqRule.Sources4)
-		if err != nil {
-			return nil, err
-		}
-		dst4s, err := filterpbconv.ToNet4sFromNetworks(reqRule.Destinations4)
-		if err != nil {
-			return nil, err
-		}
-		src6s, err := filterpbconv.ToNet6sFromNetworks(reqRule.Sources6)
-		if err != nil {
-			return nil, err
-		}
-		dst6s, err := filterpbconv.ToNet6sFromNetworks(reqRule.Destinations6)
-		if err != nil {
-			return nil, err
-		}
-		protoRanges, err := filterpbconv.ToProtoRanges(reqRule.ProtoRanges)
-		if err != nil {
-			return nil, err
-		}
-		srcPortRanges, err := filterpbconv.ToPortRanges(reqRule.SrcPortRanges)
-		if err != nil {
-			return nil, err
-		}
-		dstPortRanges, err := filterpbconv.ToPortRanges(reqRule.DstPortRanges)
-		if err != nil {
-			return nil, err
-		}
-		transports, err := aclconv.Transports(
-			reqRule.Transports,
-			transportStorage,
-		)
-		if err != nil {
-			return nil, err
-		}
-		transportStorage = transportStorage[len(transports):]
-		actions, err := toActions(reqRule.Actions)
-		if err != nil {
-			return nil, status.Errorf(codes.InvalidArgument, "invalid actions in rule: %v", err)
-		}
-		fragment, err := filterpbconv.ToFragment(reqRule.Fragment)
-		if err != nil {
-			return nil, err
-		}
-		rule := aclshm.ACLRule{
-			Actions:       actions,
-			Counter:       reqRule.GetCounter(),
-			Devices:       devices,
-			Src4s:         src4s,
-			Dst4s:         dst4s,
-			Src6s:         src6s,
-			Dst6s:         dst6s,
-			ProtoRanges:   protoRanges,
-			Transports:    transports,
-			SrcPortRanges: srcPortRanges,
-			DstPortRanges: dstPortRanges,
-			Fragment:      fragment,
-			Kind:          aclshm.RuleKind(reqRule.GetKind()),
-		}
-		if err := rule.ValidateKind(); err != nil {
-			return nil, status.Errorf(codes.InvalidArgument, "rule %d: %v", idx, err)
-		}
-		rules = append(rules, rule)
-	}
-	return rules, nil
-}
-
 func (m *ACLService) UpdateConfig(
 	ctx context.Context,
-	req *aclpb.UpdateConfigRequest,
-) (*aclpb.UpdateConfigResponse, error) {
-	name := req.GetName()
-	fw4MapName := req.GetFwtableNameV4()
-	fw6MapName := req.GetFwtableNameV6()
-	rules := req.GetRules()
-
-	for idx, rule := range rules {
-		if err := rule.ValidateConditions(); err != nil {
-			return nil, status.Errorf(codes.InvalidArgument, "rules[%d]: %v", idx, err)
-		}
+	request *aclfb.UpdateConfigRequest,
+) (*xgrpc.FlatBuffer[aclfb.UpdateConfigResponse], error) {
+	snapshot, rules, err := aclsnapshot.TakeRequest(request)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-
-	err := m.core.Mutate(name, func(current *aclConfig, ok bool) (*aclConfig, error) {
-		if ok && current.Fw4MapName() == fw4MapName && current.Fw6MapName() == fw6MapName &&
-			slices.EqualFunc(current.Rules(), rules, equalRule) {
+	name := snapshot.Name()
+	err = m.core.Mutate(name, func(current *aclConfig, ok bool) (*aclConfig, error) {
+		if ok && current.Snapshot.Equal(snapshot) {
 			return nil, crud.ErrUnchanged
 		}
-
-		return &aclConfig{
-			rules:      proto.CloneOf(req).GetRules(),
-			fw4MapName: fw4MapName,
-			fw6MapName: fw6MapName,
-		}, nil
+		return &aclConfig{Snapshot: snapshot, Rules: rules}, nil
 	})
 	if err != nil {
 		return nil, crud.PublishError(name, err, aclshm.ErrInvalidRule, classify.ErrInvalidRule)
 	}
 
-	return &aclpb.UpdateConfigResponse{}, nil
+	builder := flatbuffers.NewBuilder(16)
+	aclfb.UpdateConfigResponseStart(builder)
+	builder.Finish(aclfb.UpdateConfigResponseEnd(builder))
+	return xgrpc.TakeFlatBuffer[aclfb.UpdateConfigResponse](builder), nil
 }
 
 func (m *ACLService) ShowConfig(
 	ctx context.Context,
-	req *aclpb.ShowConfigRequest,
-) (*aclpb.ShowConfigResponse, error) {
-	name := req.GetName()
+	request *aclfb.ShowConfigRequest,
+) (*xgrpc.FlatBuffer[aclfb.ShowConfigResponse], error) {
+	name := string(request.Name())
 	config, ok := m.core.Get(name)
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "config %q not found", name)
 	}
-
-	response := &aclpb.ShowConfigResponse{
-		Name:          name,
-		Rules:         config.Rules(),
-		FwtableNameV4: config.Fw4MapName(),
-		FwtableNameV6: config.Fw6MapName(),
-	}
-
-	return proto.CloneOf(response), nil
+	return config.Snapshot.ShowConfig(), nil
 }
 
 func (m *ACLService) ListConfigs(
 	ctx context.Context,
-	req *aclpb.ListConfigsRequest,
-) (*aclpb.ListConfigsResponse, error) {
-	return &aclpb.ListConfigsResponse{Configs: m.core.List()}, nil
+	request *aclfb.ListConfigsRequest,
+) (*xgrpc.FlatBuffer[aclfb.ListConfigsResponse], error) {
+	builder := flatbuffers.NewBuilder(0)
+	names := m.core.List()
+	offsets := make([]flatbuffers.UOffsetT, len(names))
+	for idx, name := range names {
+		offsets[idx] = builder.CreateString(name)
+	}
+	configs := builder.CreateVectorOfTables(offsets)
+	aclfb.ListConfigsResponseStart(builder)
+	aclfb.ListConfigsResponseAddConfigs(builder, configs)
+	builder.Finish(aclfb.ListConfigsResponseEnd(builder))
+	return xgrpc.TakeFlatBuffer[aclfb.ListConfigsResponse](builder), nil
 }
 
 func (m *ACLService) DeleteConfig(
 	ctx context.Context,
-	req *aclpb.DeleteConfigRequest,
-) (*aclpb.DeleteConfigResponse, error) {
-	name := req.GetName()
+	request *aclfb.DeleteConfigRequest,
+) (*xgrpc.FlatBuffer[aclfb.DeleteConfigResponse], error) {
+	name := string(request.Name())
 	if err := m.core.Delete(name); err != nil {
 		return nil, crud.DeleteError(name, err)
 	}
 	m.log.Info("successfully deleted ACL module config", zap.String("name", name))
 
-	return &aclpb.DeleteConfigResponse{}, nil
+	builder := flatbuffers.NewBuilder(16)
+	aclfb.DeleteConfigResponseStart(builder)
+	builder.Finish(aclfb.DeleteConfigResponseEnd(builder))
+	return xgrpc.TakeFlatBuffer[aclfb.DeleteConfigResponse](builder), nil
 }
 
 // GetRulesCounters returns the per-rule counters of the named config, or of
@@ -421,9 +302,9 @@ func (m *ACLService) DeleteConfig(
 // omitted, matching the metrics read.
 func (m *ACLService) GetRulesCounters(
 	ctx context.Context,
-	req *aclpb.GetRulesCountersRequest,
-) (*aclpb.GetRulesCountersResponse, error) {
-	name := req.GetName()
+	request *aclfb.GetRulesCountersRequest,
+) (*xgrpc.FlatBuffer[aclfb.GetRulesCountersResponse], error) {
+	name := string(request.Name())
 
 	if name != "" {
 		if _, ok := m.core.Get(name); !ok {
@@ -441,13 +322,15 @@ func (m *ACLService) GetRulesCounters(
 		)
 	}
 
-	result := make([]*aclpb.RuleCounter, 0)
+	builder := flatbuffers.NewBuilder(0)
+	var offsets []flatbuffers.UOffsetT
 	for _, group := range groups {
 		location := groupLocation(group.Tags)
 		if name != "" && location["module_name"] != name {
 			continue
 		}
 
+		var config, device, pipeline, function, chain flatbuffers.UOffsetT
 		for _, counter := range group.Counters {
 			var packets, bytes uint64
 			for _, workerVals := range counter.Values {
@@ -463,18 +346,30 @@ func (m *ACLService) GetRulesCounters(
 				continue
 			}
 
-			result = append(result, &aclpb.RuleCounter{
-				Config:   location["module_name"],
-				Device:   location["device"],
-				Pipeline: location["pipeline"],
-				Function: location["function"],
-				Chain:    location["chain"],
-				Counter:  counter.Name,
-				Packets:  packets,
-				Bytes:    bytes,
-			})
+			if config == 0 {
+				config = builder.CreateSharedString(location["module_name"])
+				device = builder.CreateSharedString(location["device"])
+				pipeline = builder.CreateSharedString(location["pipeline"])
+				function = builder.CreateSharedString(location["function"])
+				chain = builder.CreateSharedString(location["chain"])
+			}
+			counterName := builder.CreateString(counter.Name)
+			aclfb.RuleCounterStart(builder)
+			aclfb.RuleCounterAddConfig(builder, config)
+			aclfb.RuleCounterAddDevice(builder, device)
+			aclfb.RuleCounterAddPipeline(builder, pipeline)
+			aclfb.RuleCounterAddFunction(builder, function)
+			aclfb.RuleCounterAddChain(builder, chain)
+			aclfb.RuleCounterAddCounter(builder, counterName)
+			aclfb.RuleCounterAddPackets(builder, packets)
+			aclfb.RuleCounterAddBytes(builder, bytes)
+			offsets = append(offsets, aclfb.RuleCounterEnd(builder))
 		}
 	}
 
-	return &aclpb.GetRulesCountersResponse{Counters: result}, nil
+	counters := builder.CreateVectorOfTables(offsets)
+	aclfb.GetRulesCountersResponseStart(builder)
+	aclfb.GetRulesCountersResponseAddCounters(builder, counters)
+	builder.Finish(aclfb.GetRulesCountersResponseEnd(builder))
+	return xgrpc.TakeFlatBuffer[aclfb.GetRulesCountersResponse](builder), nil
 }

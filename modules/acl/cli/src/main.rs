@@ -1,20 +1,26 @@
 use core::fmt::Write;
 use std::collections::HashMap;
 
+use ::commonpb::pb as commonpb;
 use aclpb::{
-    DeleteConfigRequest, GetMetricsRulesRequest, GetRulesCountersRequest, ListConfigsRequest, Rule, RuleCounter,
-    ShowConfigRequest, UpdateConfigRequest, acl_service_client::AclServiceClient,
-    acl_service_server::SERVICE_NAME as ACL_SERVICE_NAME, metrics_service_client::MetricsServiceClient,
+    GetMetricsRulesRequest, metrics_service_client::MetricsServiceClient,
     metrics_service_server::SERVICE_NAME as METRICS_SERVICE_NAME,
 };
 use args::{CountersMode, DeleteCmd, MetricsRulesCmd, ModeCmd, RuleCountersCmd, ShowCmd, UpdateCmd};
 use clap::{CommandFactory, Parser, error::ErrorKind};
 use clap_complete::engine::CompletionCandidate;
+use config::{ACLConfig, Rule};
 use ipfw::RuleLine;
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use rpc::RuleCounter;
 use tabled::Tabled;
 use tokio::try_join;
 use tonic::codec::CompressionEncoding;
+use wire::{
+    acl_service_client::AclServiceClient,
+    acl_service_server::SERVICE_NAME as ACL_SERVICE_NAME,
+    common::{commonfb::v_1 as net, filterfb::v_1 as filter},
+    modules::acl::controlplane::aclfb::v_1 as fb,
+};
 use ync::{
     GlobalArgs,
     client::{Connection, ConnectionArgs, LayeredChannel, Service, resolve_label},
@@ -26,87 +32,17 @@ use ync::{
 };
 
 mod args;
+mod config;
 mod ipfw;
+mod rpc;
 
-use ::commonpb::{pb as commonpb, serde_with};
+mod wire {
+    include!(concat!(env!("OUT_DIR"), "/acl_client.rs"));
+}
 
 #[allow(clippy::std_instead_of_core, non_snake_case)]
 pub mod aclpb {
     tonic::include_proto!("modules.acl.controlplane.aclpb.v1");
-}
-
-// A transport is a single-key map in both YAML and JSON.
-impl Serialize for aclpb::Transport {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use aclpb::transport::Protocol;
-        use serde::ser::SerializeMap;
-        let mut map = serializer.serialize_map(Some(1))?;
-        match &self.protocol {
-            Some(Protocol::Tcp(tcp)) => map.serialize_entry("tcp", tcp)?,
-            Some(Protocol::Udp(udp)) => map.serialize_entry("udp", udp)?,
-            Some(Protocol::Icmp(icmp)) => map.serialize_entry("icmp", icmp)?,
-            Some(Protocol::Icmpv6(icmp)) => map.serialize_entry("icmpv6", icmp)?,
-            None => return Err(serde::ser::Error::custom("transport protocol required")),
-        }
-        map.end()
-    }
-}
-
-impl<'de> Deserialize<'de> for aclpb::Transport {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        use aclpb::transport::Protocol;
-        #[derive(Deserialize)]
-        #[serde(untagged, deny_unknown_fields)]
-        enum Condition {
-            Tcp { tcp: aclpb::Tcp },
-            Udp { udp: aclpb::Udp },
-            Icmp { icmp: aclpb::Icmp },
-            Icmpv6 { icmpv6: aclpb::Icmp },
-        }
-        let protocol = match Condition::deserialize(deserializer)? {
-            Condition::Tcp { tcp } => Protocol::Tcp(tcp),
-            Condition::Udp { udp } => Protocol::Udp(udp),
-            Condition::Icmp { icmp } => Protocol::Icmp(icmp),
-            Condition::Icmpv6 { icmpv6 } => Protocol::Icmpv6(icmpv6),
-        };
-        if let Protocol::Icmp(i) | Protocol::Icmpv6(i) = &protocol
-            && i.types.as_ref().is_some_and(|t| t.values.iter().any(|v| *v > 255))
-        {
-            return Err(de::Error::custom("ICMP type outside 0..255"));
-        }
-        Ok(Self { protocol: Some(protocol) })
-    }
-}
-
-/// Serializes an action kind as its declared name, an undeclared number as
-/// the number itself, so one unknown kind cannot hide the rest of a ruleset.
-fn serialize_action_kind<S: Serializer>(kind: &i32, serializer: S) -> Result<S::Ok, S::Error> {
-    serde_with::declared_name(kind, serializer, aclpb::ActionKind::as_str_name)
-}
-
-/// Deserializes an action kind from its declared name only: a null or a
-/// number is refused, because the zero kind would silently read as PASS.
-fn deserialize_action_kind<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i32, D::Error> {
-    let name = String::deserialize(deserializer)?;
-    let kind = aclpb::ActionKind::from_str_name(&name)
-        .ok_or_else(|| de::Error::custom(format!("unknown ActionKind name `{name}`")))?;
-
-    Ok(kind as i32)
-}
-
-/// Serializes a rule kind as its declared name, an undeclared number as
-/// the number itself, so one unknown kind cannot hide the rest of a ruleset.
-fn serialize_rule_kind<S: Serializer>(kind: &i32, serializer: S) -> Result<S::Ok, S::Error> {
-    serde_with::declared_name(kind, serializer, aclpb::RuleKind::as_str_name)
-}
-
-/// Deserializes a rule kind from its declared name.
-fn deserialize_rule_kind<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i32, D::Error> {
-    let name = String::deserialize(deserializer)?;
-    let kind = aclpb::RuleKind::from_str_name(&name)
-        .ok_or_else(|| de::Error::custom(format!("unknown RuleKind name `{name}`")))?;
-
-    Ok(kind as i32)
 }
 
 #[derive(Tabled)]
@@ -253,52 +189,9 @@ fn print_rule_counter_groups(rows: &[RuleCounterRow]) {
     }
 }
 
-/// Rejects a missing or unspecified layer before opening a connection.
-fn deserialize_rules<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Rule>, D::Error> {
-    let rules = Vec::<Rule>::deserialize(deserializer)?;
-    if let Some(idx) = rules
-        .iter()
-        .position(|rule| rule.kind == aclpb::RuleKind::Unspecified as i32)
-    {
-        return Err(de::Error::custom(format!(
-            "rules[{idx}] requires an explicit L2, L3 or L4 kind"
-        )));
-    }
-    for (idx, rule) in rules.iter().enumerate() {
-        let ip = !rule.proto_ranges.is_empty() || rule.fragment.is_some();
-        let transport =
-            !rule.transports.is_empty() || !rule.src_port_ranges.is_empty() || !rule.dst_port_ranges.is_empty();
-        let networks = !rule.sources4.is_empty()
-            || !rule.destinations4.is_empty()
-            || !rule.sources6.is_empty()
-            || !rule.destinations6.is_empty();
-        if (ip && rule.kind != aclpb::RuleKind::L3 as i32)
-            || (transport && rule.kind != aclpb::RuleKind::L4 as i32)
-            || (networks && rule.kind == aclpb::RuleKind::L2 as i32)
-            || rule.proto_ranges.iter().any(|r| r.from > r.to || r.to > 255)
-            || rule.fragment.as_ref().is_some_and(|f| !(0..=2).contains(&f.kind))
-        {
-            return Err(de::Error::custom(format!("rules[{idx}] invalid layer conditions")));
-        }
-    }
-    Ok(rules)
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ACLConfig {
-    #[serde(default)]
-    name: String,
-    #[serde(deserialize_with = "deserialize_rules")]
-    rules: Vec<aclpb::Rule>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    fwtable_name_v4: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    fwtable_name_v6: Option<String>,
-}
-
 /// Prints numbered `add` lines, with counters summed over positions: `-` for
 /// a rule no count action moves, only counted rules in the nonzero mode.
-fn print_rules(rules: &[Rule], counters: Option<(&[RuleCounter], CountersMode)>) {
+fn print_rules(rules: &[Rule], counters: Option<(&[RuleCounter<'_>], CountersMode)>) {
     let colored = output::is_colored() && output::stdout_is_terminal();
     let width = digits(rules.len().saturating_sub(1) as u64);
 
@@ -315,7 +208,7 @@ fn print_rules(rules: &[Rule], counters: Option<(&[RuleCounter], CountersMode)>)
 
     let mut totals: HashMap<&str, (u64, u64)> = HashMap::new();
     for counter in counters {
-        let total = totals.entry(counter.counter.as_str()).or_default();
+        let total = totals.entry(counter.counter).or_default();
         total.0 = total.0.saturating_add(counter.packets);
         total.1 = total.1.saturating_add(counter.bytes);
     }
@@ -439,16 +332,17 @@ impl ACLService {
     pub async fn list_configs(&mut self) -> Result<(), Error> {
         let response = self
             .service
-            .unary("list", ListConfigsRequest {}, async |client, request| {
+            .unary("list", rpc::list(), async |client, request| {
                 client.list_configs(request).await
             })
             .await?;
 
+        let configs = rpc::names(response.root());
         output::data(
-            || &response.configs,
+            || &configs,
             || {
                 display::print_names_with_hint(
-                    &response.configs,
+                    &configs,
                     format_args!("No ACL configurations found."),
                     format_args!("create one with 'yanet-cli-acl update --name <name> <path>'"),
                 )
@@ -474,7 +368,7 @@ impl ACLService {
         let not_found = service.not_found("show", &format!("config '{}'", cmd.config_name));
         let config = service.unary_with(
             "show",
-            ShowConfigRequest { name: cmd.config_name.clone() },
+            rpc::show(&cmd.config_name),
             not_found,
             async |client, request| client.show_config(request).await,
         );
@@ -483,19 +377,21 @@ impl ACLService {
                 return Ok(None);
             }
 
-            let request = GetRulesCountersRequest { name: cmd.config_name.clone() };
+            let request = rpc::counters(&cmd.config_name);
             let not_found = concurrent.not_found("show", &format!("config '{}'", cmd.config_name));
             concurrent
                 .unary_with("show", request, not_found, async |client, request| {
                     client.get_rules_counters(request).await
                 })
                 .await
-                .map(|response| Some(response.counters))
+                .map(Some)
         };
 
         let loaded = try_join!(config, counters);
         drop(progress);
         let (response, counters) = loaded?;
+        let counters = counters.as_ref().map(|message| rpc::read_counters(message.root()));
+        let response = ACLConfig::from(response.root());
 
         output::paged(
             || &response,
@@ -516,7 +412,7 @@ impl ACLService {
     }
 
     pub async fn delete_config(&mut self, cmd: DeleteCmd) -> Result<(), Error> {
-        let request = DeleteConfigRequest { name: cmd.config_name.clone() };
+        let request = rpc::delete(&cmd.config_name);
         self.service
             .unary_with(
                 "delete",
@@ -539,22 +435,17 @@ impl ACLService {
         // explicit empty value: an empty map name declares no link, so
         // `--map-name-v4 ''` clears a name the YAML carries. Absent
         // flags fall back to the YAML fields.
-        let fwtable_name_v4 = cmd
-            .map_name_v4
-            .clone()
-            .or(config.fwtable_name_v4.clone())
-            .unwrap_or_default();
-        let fwtable_name_v6 = cmd
-            .map_name_v6
-            .clone()
-            .or(config.fwtable_name_v6.clone())
-            .unwrap_or_default();
-        let request = UpdateConfigRequest {
-            name: cmd.config_name.clone(),
-            rules: config.rules,
-            fwtable_name_v4,
-            fwtable_name_v6,
-        };
+        let request = rpc::update(
+            &config,
+            cmd.map_name_v4
+                .as_deref()
+                .or(config.fwtable_name_v4.as_deref())
+                .unwrap_or_default(),
+            cmd.map_name_v6
+                .as_deref()
+                .or(config.fwtable_name_v6.as_deref())
+                .unwrap_or_default(),
+        );
         self.service
             .unary("update", request, async |client, request| {
                 client.update_config(request).await
@@ -570,9 +461,7 @@ impl ACLService {
     }
 
     pub async fn rule_counters(&mut self, cmd: RuleCountersCmd) -> Result<(), Error> {
-        let request = GetRulesCountersRequest {
-            name: cmd.config_name.clone().unwrap_or_default(),
-        };
+        let request = rpc::counters(cmd.config_name.as_deref().unwrap_or_default());
         let resource = cmd.config_name.as_ref().map(|name| format!("config '{name}'"));
         let response = self
             .service
@@ -585,10 +474,11 @@ impl ACLService {
             )
             .await?;
 
+        let counters = rpc::read_counters(response.root());
         output::data(
-            || &response.counters,
+            || &counters,
             || {
-                if response.counters.is_empty() {
+                if counters.is_empty() {
                     match cmd.config_name.as_deref() {
                         Some(name) => output::empty(format_args!("No rule counters found for '{name}'.")),
                         None => output::empty(format_args!("No rule counters found.")),
@@ -596,18 +486,17 @@ impl ACLService {
                     return;
                 }
 
-                let rows: Vec<RuleCounterRow> = response
-                    .counters
+                let rows: Vec<RuleCounterRow> = counters
                     .iter()
                     .map(|entry| RuleCounterRow {
                         location: (
-                            entry.config.clone(),
-                            entry.device.clone(),
-                            entry.pipeline.clone(),
-                            entry.function.clone(),
-                            entry.chain.clone(),
+                            entry.config.to_owned(),
+                            entry.device.to_owned(),
+                            entry.pipeline.to_owned(),
+                            entry.function.to_owned(),
+                            entry.chain.to_owned(),
                         ),
-                        counter: entry.counter.clone(),
+                        counter: entry.counter.to_owned(),
                         packets: Some(entry.packets),
                         bytes: Some(entry.bytes),
                     })
@@ -707,12 +596,14 @@ fn main() -> std::process::ExitCode {
 
 fn config_candidates() -> Vec<CompletionCandidate> {
     completion::candidates(Cmd::command, client, async move |mut client| {
-        Ok(client.list_configs(ListConfigsRequest {}).await?.into_inner().configs)
+        Ok(rpc::names(client.list_configs(rpc::list()).await?.into_inner().root()))
     })
 }
 
 #[cfg(test)]
 mod test {
+    use core::assert_matches;
+
     use super::*;
 
     fn rule_metric(name: &str, config: &str, counter: &str, value: u64) -> commonpb::Metric {
@@ -820,7 +711,7 @@ rules:
         let restored: ACLConfig = serde_yaml::from_str(&saved).unwrap();
         assert_eq!(config.rules, restored.rules);
         for invalid in ["{udp: {}, tcp: {}}", "{any: {}}", "{icmp: {types: {values: [256]}}}"] {
-            assert!(serde_yaml::from_str::<aclpb::Transport>(invalid).is_err());
+            assert_matches!(serde_yaml::from_str::<config::Transport>(invalid), Err(_));
         }
     }
 
@@ -855,7 +746,7 @@ rules:
     #[test]
     fn test_rules_yaml_requires_explicit_kind() {
         for text in ["rules: [{}]", "rules: [{kind: RULE_KIND_UNSPECIFIED}]"] {
-            assert!(serde_yaml::from_str::<ACLConfig>(text).is_err());
+            assert_matches!(serde_yaml::from_str::<ACLConfig>(text), Err(_));
         }
     }
 

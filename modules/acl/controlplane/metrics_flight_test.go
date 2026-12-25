@@ -15,7 +15,9 @@ import (
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
+	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
+	"github.com/yanet-platform/yanet2/modules/acl/tests/acltest"
 )
 
 // waiterContext signals through Parked when the waiter using it enters
@@ -630,13 +632,13 @@ func Test_ACLMetrics_RulesCountersShareRuleScrapeRead(t *testing.T) {
 	}
 
 	waiterCtx := newWaiterContext(t.Context())
-	countersDone := make(chan []*aclpb.RuleCounter, 1)
+	countersDone := make(chan *aclfb.GetRulesCountersResponse, 1)
 	group.Go(func() error {
-		response, err := service.GetRulesCounters(waiterCtx, &aclpb.GetRulesCountersRequest{})
+		response, err := service.GetRulesCounters(waiterCtx, acltest.Counters(""))
 		if err != nil {
 			return err
 		}
-		countersDone <- response.GetCounters()
+		countersDone <- acltest.Receive(response)
 		return nil
 	})
 
@@ -663,16 +665,17 @@ func Test_ACLMetrics_RulesCountersShareRuleScrapeRead(t *testing.T) {
 	), "rule scrape must receive the full result")
 
 	counters := <-countersDone
-	require.Len(t, counters, 2)
-	first := counters[0]
-	require.Equal(t, "acl0", first.GetConfig())
-	require.Equal(t, "port0", first.GetDevice())
-	require.Equal(t, "pipeline0", first.GetPipeline())
-	require.Equal(t, "function0", first.GetFunction())
-	require.Equal(t, "chain0", first.GetChain())
-	require.Equal(t, "rule_a", first.GetCounter())
-	require.Equal(t, uint64(7), first.GetPackets())
-	require.Equal(t, uint64(70), first.GetBytes())
+	require.Equal(t, 2, counters.CountersLength())
+	var first aclfb.RuleCounter
+	require.True(t, counters.Counters(&first, 0))
+	require.Equal(t, "acl0", string(first.Config()))
+	require.Equal(t, "port0", string(first.Device()))
+	require.Equal(t, "pipeline0", string(first.Pipeline()))
+	require.Equal(t, "function0", string(first.Function()))
+	require.Equal(t, "chain0", string(first.Chain()))
+	require.Equal(t, "rule_a", string(first.Counter()))
+	require.Equal(t, uint64(7), first.Packets())
+	require.Equal(t, uint64(70), first.Bytes())
 }
 
 // Test_ACLService_DrainMetricsReads_WaitsForRulesCounters verifies that
@@ -689,15 +692,15 @@ func Test_ACLService_DrainMetricsReads_WaitsForRulesCounters(t *testing.T) {
 	t.Cleanup(release)
 
 	type countersResult struct {
-		counters []*aclpb.RuleCounter
+		counters *aclfb.GetRulesCountersResponse
 		err      error
 	}
 	leaderDone := make(chan countersResult, 1)
 	go func() {
-		response, err := service.GetRulesCounters(t.Context(), &aclpb.GetRulesCountersRequest{})
-		var counters []*aclpb.RuleCounter
+		response, err := service.GetRulesCounters(t.Context(), acltest.Counters(""))
+		var counters *aclfb.GetRulesCountersResponse
 		if err == nil {
-			counters = response.GetCounters()
+			counters = acltest.Receive(response)
 		}
 		leaderDone <- countersResult{counters: counters, err: err}
 	}()
@@ -731,7 +734,7 @@ func Test_ACLService_DrainMetricsReads_WaitsForRulesCounters(t *testing.T) {
 	select {
 	case leader := <-leaderDone:
 		require.NoError(t, leader.err)
-		require.Len(t, leader.counters, 2)
+		require.Equal(t, 2, leader.counters.CountersLength())
 	case <-time.After(metricsConcurrencyTestTimeout):
 		t.Fatal("rules-counters request did not finish after the release")
 	}
