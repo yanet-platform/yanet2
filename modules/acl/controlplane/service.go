@@ -262,7 +262,13 @@ func labeler(fullMethod string, req any) metrics.Labels {
 // ConvertRules builds native classifier inputs shared by pipeline and embedded ACLs.
 func ConvertRules(reqRules []*aclpb.Rule) ([]aclshm.ACLRule, error) {
 	transportCount := 0
-	for _, reqRule := range reqRules {
+	for idx, reqRule := range reqRules {
+		if reqRule == nil {
+			return nil, fmt.Errorf("rules[%d]: missing rule", idx)
+		}
+		if err := aclpb.ValidateTransports(reqRule.Transports); err != nil {
+			return nil, fmt.Errorf("rules[%d]: %w", idx, err)
+		}
 		transportCount += len(reqRule.Transports)
 	}
 	transportStorage := make([]aclshm.Transport, transportCount)

@@ -940,6 +940,23 @@ func TestUpdateConfig_RuleKind(t *testing.T) {
 	}
 }
 
+// Embedded ACL callers can bypass request validation.
+func TestConvertRules_RejectsMalformedRules(t *testing.T) {
+	for name, rule := range map[string]*aclpb.Rule{
+		"missing rule":      nil,
+		"missing transport": {Transports: []*aclpb.Transport{nil}},
+		"missing protocol":  {Transports: []*aclpb.Transport{{}}},
+		"nil wrapper":       {Transports: []*aclpb.Transport{{Protocol: (*aclpb.Transport_Tcp)(nil)}}},
+		"missing condition": {Transports: []*aclpb.Transport{{Protocol: &aclpb.Transport_Tcp{}}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rules, err := acl.ConvertRules([]*aclpb.Rule{rule})
+			require.Error(t, err)
+			require.Nil(t, rules)
+		})
+	}
+}
+
 // TestConvertRules_RejectsUnknownActionKind ensures unrecognized action kinds
 // become a client error rather than silently mapping to ALLOW.
 func TestConvertRules_RejectsUnknownActionKind(t *testing.T) {
