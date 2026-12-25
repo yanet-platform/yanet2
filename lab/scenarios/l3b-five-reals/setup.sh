@@ -12,6 +12,10 @@ namespace=l3b-reals
 vip=198.51.100.10
 vips6=(2001:db8:10::10 2001:db8:10::11)
 listeners6=(2001:db8:20::1 2001:db8:20::2)
+if [[ ${1:-} != bgp ]]; then
+    vips6+=(2001:db8:10::12)
+    listeners6+=(2001:db8:20::3)
+fi
 client6=2001:db8:1::14
 ip netns add "$namespace"
 sysctl -qw net.ipv4.tcp_tw_reuse=1

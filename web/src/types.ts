@@ -7,6 +7,7 @@ export const PAGE_IDS = [
     'builtin/pipelines',
     'builtin/devices',
     'modules/forward',
+    'modules/l3b-live',
     'modules/decap',
     'modules/acl',
     'modules/fwstate',

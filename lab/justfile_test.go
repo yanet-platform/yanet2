@@ -50,7 +50,7 @@ func TestLabRecipePreservesArguments(t *testing.T) {
 
 // Test_FiveReals_Walkthrough verifies that incomplete measurements fail the demo.
 func Test_FiveReals_Walkthrough(t *testing.T) {
-	for _, tool := range []string{"python3", "bash", "jq"} {
+	for _, tool := range []string{"python3", "bash"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Skipf("%s is not installed", tool)
 		}
@@ -97,20 +97,29 @@ def run(argv):
             assert data['targets'] == [{'real': {'destination': '192.0.2.15', 'incarnation': 'fifth='}, 'enabled': False}]
         elif action == 'vs':
             assert data['parent'] == {'name':'l3b-demo', 'incarnation':'id-l3b-demo='}
-            assert len(data['reals']['members']['items']) == 5
+            assert len(data['reals']['members']) == 5
+            assert data['reals']['members'] == [dict(destination=ip, initial_weight=1) for ip in demo.REALS]
             bindings.append({'name':name, 'incarnation':'id-' + name + '='})
         else:
-            assert action == 'module-config' and len(bindings) == 3 and data == dict(services=dict(members=dict(items=[dict(
-                service=dict(name='l3b-demo', incarnation='id-l3b-demo='), membership_revision='rev=')])))
+            assert action == 'module-config' and len(bindings) == len(expected) and data == dict(services=dict(members=[dict(
+                service=dict(name='l3b-demo', incarnation='id-l3b-demo='), membership_revision='rev=')]))
     return '{"message":"accepted"}'
 
 with patch('subprocess.check_output', side_effect=run) as calls, patch('demo.health') as health:
+    expected = demo.VIPS
     demo.publish()
     assert calls.call_count == 10 and health.call_count == 3
     rows = [{'real': {'key': {'destination_address': 'wAACDw=='}, 'incarnation': 'fifth='}}]
     with patch('demo.status', return_value={'accepted_token':'fresh==', 'reals':rows}):
         demo.state('l3b-demo', '192.0.2.15', False)
     assert calls.call_count == 11
+
+    bindings.clear()
+    health.reset_mock()
+    expected = demo.ALL_VIPS
+    demo.publish(expected)
+    assert {item['name'] for item in bindings} == {*demo.VIPS, 'l3b-demo-v6-wlc'}
+    assert [call.args[0] for call in health.call_args_list] == list(expected)
 
 page = {'vs': {'name':'l3b-demo'}, 'vs_state': {'health_activation_id':'active'}, 'reals':rows}
 with patch('demo.status', return_value=page), patch('demo.rpc') as rpc, patch('subprocess.check_output') as probe:
