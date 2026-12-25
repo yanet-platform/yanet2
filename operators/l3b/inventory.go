@@ -137,6 +137,7 @@ func (m *acceptedService) Matches(want *pb.VirtualService) bool {
 		}
 	}
 	for _, service := range []*pb.VirtualService{previous, next} {
+		service.NormalizeMetadata()
 		service.Ops = new(service.GetOps())
 		service.WlcPower = new(service.GetWlcPower())
 		if service.Encapsulation == nil {
@@ -349,7 +350,7 @@ func (m *process) applyModule(ctx context.Context, name string, snapshot *Servic
 		if err != nil {
 			return err
 		}
-		config := &pb.ModuleConfig{Name: name, Metadata: desired.Metadata, Services: &pb.ServiceList{}}
+		config := &pb.ModuleConfig{Name: name, Metadata: desired.MetadataPointer(), Services: &pb.ServiceList{}}
 		created, err := m.client.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequest{Config: config, Permit: permit})
 		if err != nil {
 			return err
@@ -425,8 +426,8 @@ func (m *process) applyModule(ctx context.Context, name string, snapshot *Servic
 		}
 	}
 	next := proto.CloneOf(module)
-	if keep {
-		next.Metadata = desired.Metadata
+	if keep && module.GetMetadata() != desired.Metadata {
+		next.Metadata = desired.MetadataPointer()
 	}
 	for vip := range removed {
 		if !slices.ContainsFunc(next.ExcludedVips, func(v []byte) bool { return bytes.Equal(v, vip.AsSlice()) }) {

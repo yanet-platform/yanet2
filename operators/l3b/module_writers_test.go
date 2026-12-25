@@ -284,7 +284,7 @@ func checkModuleWriters(t *testing.T, shared bool) {
 			descriptor, _, _, err := pb.DecodeVirtualServiceExport(current.Chunk)
 			require.NoError(t, err)
 			require.Equal(t, "desired", descriptor.GetMetadata())
-			descriptor.Metadata = "concurrent"
+			descriptor.Metadata = new("concurrent")
 			updated, err := client.UpdateVirtualService(ctx, &pb.UpdateVirtualServiceRequest{Vs: descriptor, ExpectedToken: current.Accepted.Token})
 			require.NoError(t, err)
 			competing = updated.Accepted

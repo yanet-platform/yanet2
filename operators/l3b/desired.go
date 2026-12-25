@@ -28,6 +28,13 @@ type desiredModule struct {
 	Metadata string
 }
 
+func (m desiredModule) MetadataPointer() *string {
+	if m.Metadata == "" {
+		return nil
+	}
+	return new(m.Metadata)
+}
+
 // Consume fields once so a typo cannot turn an omitted setting into a default.
 type fields map[string]*yaml.Node
 
@@ -158,6 +165,7 @@ func (m fields) Service(name string) (*desiredService, error) {
 		out.Reals = append(out.Reals, state)
 	}
 	service.Reals = &pb.RealList{Members: members}
+	service.NormalizeMetadata()
 	if len(m) != 0 || service.GetScheduler() != pb.Scheduler_SCHEDULER_WLC && weight > 100*uint64(len(out.Reals)) {
 		return nil, errIncomplete
 	}
@@ -199,7 +207,7 @@ func (m *ServicesSnapshot) LoadInventory(virtual, modules *yaml.Node, orders map
 		if !ok || values == nil || scalar(values, "metadata", "!!str", &metadata) != nil || len(values) != 0 {
 			return errIncomplete
 		}
-		module := &pb.ModuleConfig{Name: name, Metadata: metadata, Services: &pb.ServiceList{}}
+		module := &pb.ModuleConfig{Name: name, Metadata: new(metadata), Services: &pb.ServiceList{}}
 		if err := module.Validate(); err != nil {
 			return err
 		}

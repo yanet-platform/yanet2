@@ -419,7 +419,7 @@ func checkInventoryTransition(t *testing.T, fixture inventoryGateway, via pb.L3B
 			drain(config.Interval, 0)
 			// A2 is still owned but retiring. The following X1 is not owned.
 			body, err := pb.EncodeModuleConfigExport(&pb.ModuleConfig{
-				Name: "test", Metadata: "shared",
+				Name: "test", Metadata: new("shared"),
 				Services: &pb.ServiceList{}, Confirmed: &pb.BindingList{Members: []*pb.ObjectRef{
 					fixture.refs["A2"], {Name: "X1", Incarnation: fixture.refs["A2"].Incarnation},
 					fixture.refs["A1"], fixture.refs["B1"],

@@ -59,7 +59,7 @@ func Test_Gateway_L3BWorkerOrder(t *testing.T) {
 	require.NoError(t, err)
 	module := fixture.check()
 	_, err = client.UpdateModuleConfig(ctx, &pb.UpdateModuleConfigRequest{
-		Config: &pb.ModuleConfig{Name: "test", Metadata: "shared", Services: fixtureLinks(t, fixture.client)}, ExpectedToken: module.Token,
+		Config: &pb.ModuleConfig{Name: "test", Metadata: new("shared"), Services: fixtureLinks(t, fixture.client)}, ExpectedToken: module.Token,
 	})
 	require.NoError(t, err)
 	healthPipeline(t, fixture.dataplane)

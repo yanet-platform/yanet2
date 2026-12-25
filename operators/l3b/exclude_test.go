@@ -221,7 +221,7 @@ func TestExcludeVIPRetiringSibling(t *testing.T) {
 func TestExcludeVIPOnce(t *testing.T) {
 	for _, fault := range []string{"ok", "pending sibling", "last VIP", "lost reply", "conflict", "lagging worker", "publication changed", "recreated VS", "intent changed"} {
 		t.Run(fault, func(t *testing.T) {
-			mod := &pb.ModuleConfig{Name: "module", Metadata: "preserve", Services: &pb.ServiceList{}, Confirmed: &pb.BindingList{}}
+			mod := &pb.ModuleConfig{Name: "module", Metadata: new("preserve"), Services: &pb.ServiceList{}, Confirmed: &pb.BindingList{}}
 			for _, name := range []string{"keep2", "drop1", "keep1", "drop2"} {
 				if fault != "last VIP" || name == "drop1" || name == "drop2" {
 					mod.Confirmed.Members = append(mod.Confirmed.Members, &pb.ObjectRef{Name: name, Incarnation: []byte(name)})

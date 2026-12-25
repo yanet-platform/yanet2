@@ -30,7 +30,7 @@ func Test_Gateway_L3BRename(t *testing.T) {
 	fixture.health("B1")
 	module := fixture.check()
 	_, err := fixture.client.UpdateModuleConfig(fixture.ctx, &pb.UpdateModuleConfigRequest{
-		Config: &pb.ModuleConfig{Name: "test", Metadata: "shared", Services: fixtureLinks(t, fixture.client)}, ExpectedToken: module.Token,
+		Config: &pb.ModuleConfig{Name: "test", Metadata: new("shared"), Services: fixtureLinks(t, fixture.client)}, ExpectedToken: module.Token,
 	})
 	require.NoError(t, err)
 	healthPipeline(t, fixture.dataplane)
@@ -40,7 +40,7 @@ func Test_Gateway_L3BRename(t *testing.T) {
 	links := fixtureLinks(t, fixture.client)
 	require.NoError(t, pass())
 	checkAcceptedModule(t, fixture.client, &pb.ModuleConfig{
-		Name: "test", Metadata: "shared", Services: links,
+		Name: "test", Metadata: new("shared"), Services: links,
 		Confirmed:    &pb.BindingList{Members: []*pb.ObjectRef{fixture.refs["B1"]}},
 		ExcludedVips: [][]byte{{192, 0, 2, 20}},
 	})
@@ -131,7 +131,7 @@ func Test_Gateway_L3BRetiredDesiredAgain(t *testing.T) {
 	f.health("B1")
 	module := f.check()
 	_, err := f.client.UpdateModuleConfig(f.ctx, &pb.UpdateModuleConfigRequest{
-		Config: &pb.ModuleConfig{Name: "test", Metadata: "shared", Services: fixtureLinks(t, f.client)}, ExpectedToken: module.Token,
+		Config: &pb.ModuleConfig{Name: "test", Metadata: new("shared"), Services: fixtureLinks(t, f.client)}, ExpectedToken: module.Token,
 	})
 	require.NoError(t, err)
 	healthPipeline(t, f.dataplane)
@@ -144,6 +144,6 @@ func Test_Gateway_L3BRetiredDesiredAgain(t *testing.T) {
 	require.NotEqual(t, old.Incarnation, fresh.Incarnation)
 	pass()
 	require.True(t, proto.Equal(fresh, f.read("A1").Accepted))
-	checkAcceptedModule(t, f.client, &pb.ModuleConfig{Name: "test", Metadata: "shared", Services: links,
+	checkAcceptedModule(t, f.client, &pb.ModuleConfig{Name: "test", Metadata: new("shared"), Services: links,
 		Confirmed: &pb.BindingList{Members: []*pb.ObjectRef{f.refs["B1"]}}, ExcludedVips: [][]byte{{192, 0, 2, 20}}})
 }

@@ -230,7 +230,7 @@ func checkModuleLifecycle(t *testing.T, detachFirst bool) {
 		case removed && !restored && withdrawals != 0 && last[neighbour].Serial == 2:
 			if !detachFirst {
 				checkAcceptedModule(t, client, &pb.ModuleConfig{
-					Name: "test", Metadata: "shared", Services: &pb.ServiceList{}, Confirmed: &pb.BindingList{},
+					Name: "test", Metadata: new("shared"), Services: &pb.ServiceList{}, Confirmed: &pb.BindingList{},
 					ExcludedVips: [][]byte{{192, 0, 2, 20}, {192, 0, 2, 21}},
 				})
 				wire(false)

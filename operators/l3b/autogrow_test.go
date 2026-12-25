@@ -232,7 +232,7 @@ func Test_AutoGrowOnce_LostReply(t *testing.T) {
 					case "recreated service":
 						version.Incarnation = []byte("other")
 					case "changed descriptor":
-						service.Metadata = "changed"
+						service.Metadata = new("changed")
 					}
 					return tc.slots
 				},
