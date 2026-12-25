@@ -174,13 +174,13 @@ func Compare(expected, actual *Snapshot, options CompareOptions) []string {
 		}
 	}
 
-	compareObjects("config", indexConfigs(expected), indexConfigs(actual), options, note)
-	compareObjects("function", indexFunctions(expected), indexFunctions(actual), options, note)
-	compareObjects("pipeline", indexPipelines(expected), indexPipelines(actual), options, note)
+	compareObjects("config", indexConfigs(expected), indexConfigs(actual), equalConfig, options, note)
+	compareObjects("function", indexFunctions(expected), indexFunctions(actual), proto.Equal, options, note)
+	compareObjects("pipeline", indexPipelines(expected), indexPipelines(actual), proto.Equal, options, note)
 	// A device one instance lacks is reported once, by its bindings.
 	both := devicesInBoth(expected, actual)
-	compareObjects("device", indexDeviceMessages(expected, both), indexDeviceMessages(actual, both), options, note)
-	compareObjects("frames", indexFrames(expected, both), indexFrames(actual, both), options, note)
+	compareObjects("device", indexDeviceMessages(expected, both), indexDeviceMessages(actual, both), proto.Equal, options, note)
+	compareObjects("frames", indexFrames(expected, both), indexFrames(actual, both), proto.Equal, options, note)
 
 	compareRead("fwstate map", indexMaps(expected, options.Messages), indexMaps(actual, options.Messages), note)
 	compareRead("ring", indexRings(expected), indexRings(actual), note)
@@ -206,12 +206,14 @@ func moduleTypes(snapshot *Snapshot) []string {
 //
 // An object the capture holds no message for cannot be vouched for: a read
 // that failed leaves nothing to compare the target with.
-func compareObjects(
+func compareObjects[Value comparable](
 	kind string,
-	expected, actual map[string]proto.Message,
+	expected, actual map[string]Value,
+	equal func(Value, Value) bool,
 	options CompareOptions,
 	note func(object, format string, args ...any),
 ) {
+	var missing Value
 	for _, name := range sortedKeys(expected) {
 		captured, ok := actual[name]
 		if !ok {
@@ -222,11 +224,11 @@ func compareObjects(
 			continue
 		}
 		switch {
-		case expected[name] == nil:
+		case expected[name] == missing:
 			note(kind+" "+name, "%s %s was not captured", kind, name)
-		case captured == nil:
+		case captured == missing:
 			note(kind+" "+name, "%s %s could not be read from the target", kind, name)
-		case !proto.Equal(expected[name], captured):
+		case !equal(expected[name], captured):
 			note(kind+" "+name, "%s %s differs", kind, name)
 		}
 	}
@@ -283,16 +285,28 @@ func sortedKeys[Value any](objects map[string]Value) []string {
 	return keys
 }
 
-// indexConfigs names every config the registry holds, beside the message
-// its read returned where the capture holds one.
-func indexConfigs(snapshot *Snapshot) map[string]proto.Message {
-	configs := map[string]proto.Message{}
-	for _, config := range snapshot.Instance.GetCpConfigs() {
-		configs[config.GetType()+"/"+config.GetName()] = canonicalConfig(
-			snapshot.ConfigResponse(config.GetType(), config.GetName()),
-		)
+// indexConfigs includes every published config and leaves a nil entry
+// for each one the capture missed.
+func indexConfigs(snapshot *Snapshot) map[string]*Config {
+	configs := map[string]*Config{}
+	for _, info := range snapshot.Instance.GetCpConfigs() {
+		configs[info.GetType()+"/"+info.GetName()] = nil
+	}
+	for idx := range snapshot.Configs {
+		config := &snapshot.Configs[idx]
+		key := config.Type + "/" + config.Name
+		if _, ok := configs[key]; ok && (config.Response != nil || config.Binary != nil) {
+			configs[key] = config
+		}
 	}
 	return configs
+}
+
+func equalConfig(left, right *Config) bool {
+	if left.Binary != nil {
+		return right.Binary != nil && left.Binary.Equal(right.Binary)
+	}
+	return right.Binary == nil && proto.Equal(canonicalConfig(left.Response), canonicalConfig(right.Response))
 }
 
 // canonicalConfig returns the read of a config of multipoint labels with

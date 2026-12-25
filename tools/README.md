@@ -25,8 +25,8 @@ tools/yanet-replay.sh ~/snapshots/fw3 --serve 127.0.0.1:8080
 Both wrapper scripts build their command and run it; the build cache of
 Go keeps that short.
 
-`yanet-snapshot` is plain Go. Beside the toolchain it needs the generated
-protobuf code of the tree, which `make proto-go` writes once.
+`yanet-snapshot` is plain Go. Run `make proto-go flatbuffers-go` once to
+generate its Go bindings. It needs no dataplane build.
 
 `yanet-replay` is a test of the tree: the dataplane runs on the harness
 of the tests, in a helper process that only test code drives. The tree
@@ -70,11 +70,15 @@ run another configuration than the captured one. The views of the devices
 and the services are a record of the capture beside the instance
 description: a missed one is listed and replayed past. The view of the
 workers names the port a replay enters by, so a missed one counts.
-Every document is read back before it is stored: a message that does not
-read back as itself is reported as missed, never stored half.
 
-A snapshot directory holds one JSON document per object, readable and
-diffable, beside `manifest.json`:
+Each module type uses the same contract for capture and replay. The
+manifest records the source RPC and the path of each object. Protobuf
+responses are saved as JSON after a round-trip check. For a FlatBuffers
+module, the capture writes the verified response directly to a `.fb`
+file. Loading verifies that file before replay starts. The `--compact`
+option affects JSON only.
+
+The shipped modules currently use JSON. A snapshot has this layout:
 
 ```
 instance.json  devices.json  services.json  workers.json  manifest.json
@@ -83,11 +87,10 @@ devices/<device type>/<name>.json   frames/<device type>/<name>.json
 objects/fwstatemap/<name>.json      objects/ring/<name>.json
 ```
 
-A document is the JSON form of its message: the field names as the proto
-declares them, an address or a network as its text, an enum as its
-declared name, defaults left out. It edits by hand: a snapshot with a
-changed rule file is a scenario. A member the message does not declare
-fails the read instead of being skipped.
+JSON documents use the field names declared in the proto, text for
+addresses and networks, and names for enums. Default values are omitted.
+You can edit these documents to create replay scenarios. Unknown members
+fail the read.
 
 A name with a byte a file name does not take, such as a slash, becomes an
 underscore and carries a digest of itself; a name that already reads that

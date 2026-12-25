@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Runs yanet-snapshot, building it first.
 #
-# The tool is plain Go. Beside the toolchain it needs the generated
-# protobuf code of the tree, which `make proto-go` writes once.
+# Generate the Go bindings once with `make proto-go flatbuffers-go` before
+# building the tool. No dataplane build is needed.
 set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)

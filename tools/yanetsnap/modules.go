@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"time"
 
@@ -55,12 +56,23 @@ const (
 	orderLast      = 1000
 )
 
-// moduleKind is how one module type is read back and rewritten.
-type moduleKind struct {
+// Modules maps each dataplane type to one capture and replay contract.
+type Modules map[string]Module
+
+// BuiltinModules returns a private copy of the contracts shipped together.
+func BuiltinModules() Modules {
+	return maps.Clone(moduleKinds)
+}
+
+// Module describes a module's read, storage and replay operations.
+type Module struct {
 	// Service is the fully-qualified name of the control plane service.
 	Service string
 	// Order places the type at replay.
 	Order int
+	// FlatBuffers handles binary snapshots. The remaining fields describe
+	// the protobuf contract for modules that use JSON.
+	FlatBuffers FlatBuffersModule
 	// NewRead returns an empty response of the read of one config, or nil
 	// for a type whose read returns less than its configuration.
 	NewRead  func() proto.Message
@@ -74,7 +86,7 @@ type moduleKind struct {
 // moduleKinds maps the module type of the dataplane registry to its kind.
 // Every type the bundle ships is listed; a type absent here cannot be
 // captured or replayed.
-var moduleKinds = map[string]moduleKind{
+var moduleKinds = Modules{
 	"acl": showUpdate(
 		aclpb.ACLService_ServiceDesc.ServiceName, orderACL, "name",
 		func(name string) *aclpb.ShowConfigRequest { return &aclpb.ShowConfigRequest{Name: name} },
@@ -229,8 +241,8 @@ func showUpdate[
 	showRequest func(name string) *ShowRequest,
 	show func(grpc.ClientConnInterface, context.Context, *ShowRequest) (ShowResponse, error),
 	update func(grpc.ClientConnInterface, context.Context, WriteRequest) (WriteResponse, error),
-) moduleKind {
-	return moduleKind{
+) Module {
+	return Module{
 		Service:   service,
 		Order:     order,
 		NameField: nameField,
