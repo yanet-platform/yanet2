@@ -11,7 +11,6 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
-	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 )
 
@@ -28,9 +27,9 @@ func Test_NewConfig_ProtocolLayers(t *testing.T) {
 		{"TCP number", aclshm.ACLRule{Kind: aclshm.RuleKindL3, ProtoRanges: tcp}, true, true},
 		{"TCP non-initial", aclshm.ACLRule{Kind: aclshm.RuleKindL3, ProtoRanges: tcp, Fragment: filter.FragmentFrag}, false, true},
 		{"TCP offset zero", aclshm.ACLRule{Kind: aclshm.RuleKindL3, ProtoRanges: tcp, Fragment: filter.FragmentNone}, true, false},
-		{"TCP header", aclshm.ACLRule{Kind: aclshm.RuleKindL4, Transports: []*aclpb.Transport{tcpHeader}, SrcPortRanges: anyPorts, DstPortRanges: anyPorts}, true, false},
-		{"adjacent ranges", aclshm.ACLRule{Kind: aclshm.RuleKindL4, Transports: []*aclpb.Transport{tcpHeader}, SrcPortRanges: anyPorts, DstPortRanges: filter.PortRanges{{To: 32767}, {From: 32768, To: 65535}}}, true, false},
-		{"full range last", aclshm.ACLRule{Kind: aclshm.RuleKindL4, Transports: []*aclpb.Transport{tcpHeader}, SrcPortRanges: anyPorts, DstPortRanges: filter.PortRanges{{From: 80, To: 80}, {To: 65535}}}, true, false},
+		{"TCP header", aclshm.ACLRule{Kind: aclshm.RuleKindL4, Transports: []aclshm.Transport{tcpHeader}, SrcPortRanges: anyPorts, DstPortRanges: anyPorts}, true, false},
+		{"adjacent ranges", aclshm.ACLRule{Kind: aclshm.RuleKindL4, Transports: []aclshm.Transport{tcpHeader}, SrcPortRanges: anyPorts, DstPortRanges: filter.PortRanges{{To: 32767}, {From: 32768, To: 65535}}}, true, false},
+		{"full range last", aclshm.ACLRule{Kind: aclshm.RuleKindL4, Transports: []aclshm.Transport{tcpHeader}, SrcPortRanges: anyPorts, DstPortRanges: filter.PortRanges{{From: 80, To: 80}, {To: 65535}}}, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dataplane := newACLDataplane(t)

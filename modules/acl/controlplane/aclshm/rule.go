@@ -9,7 +9,6 @@ import (
 	"github.com/yanet-platform/xnetip"
 
 	"github.com/yanet-platform/yanet2/common/go/filter"
-	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 )
 
 // The action kinds of a rule.
@@ -25,6 +24,33 @@ const (
 // ACLAction is a single action applied to a matched packet.
 type ACLAction struct {
 	Kind uint32
+}
+
+// TransportProtocol identifies the header condition an L4 alternative tests.
+type TransportProtocol uint8
+
+const (
+	TransportUnspecified TransportProtocol = iota
+	TransportTCP
+	TransportUDP
+	TransportICMPv4
+	TransportICMPv6
+)
+
+// TCPFlags contains the required values and the bits participating in a match.
+type TCPFlags struct {
+	Value uint8
+	Mask  uint8
+}
+
+// Transport is one typed L4 alternative.
+//
+// A nil ICMPTypes slice accepts every type, while a non-nil empty slice accepts
+// no type. TCP flags use Mask to distinguish an omitted flag from false.
+type Transport struct {
+	Protocol  TransportProtocol
+	TCPFlags  TCPFlags
+	ICMPTypes []uint32
 }
 
 // ACLRule describes a single ACL rule composed of match criteria and actions.
@@ -44,7 +70,7 @@ type ACLRule struct {
 	// Dst6s is the bi-contiguous IPv6 destination match set.
 	Dst6s []xnetip.BiContiguous
 	// Transports holds the typed L4 alternatives.
-	Transports []*aclpb.Transport
+	Transports []Transport
 	Kind       RuleKind
 	// ProtoRanges is the L3 set of IP protocol numbers (0..255).
 	ProtoRanges filter.ProtoRanges

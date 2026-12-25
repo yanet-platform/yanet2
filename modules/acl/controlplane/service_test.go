@@ -39,6 +39,12 @@ import (
 
 const metricsConcurrencyTestTimeout = 5 * time.Second
 
+// Test_MaxActions_MatchesC verifies that the request action bound matches the
+// dataplane target capacity.
+func Test_MaxActions_MatchesC(t *testing.T) {
+	require.Equal(t, aclpb.MaxActions, len(layout.AclTarget{}.Actions))
+}
+
 // concurrencyWaitTimeout bounds the wait for a channel signal in a
 // concurrency test. Reaching it means the operation under test stalled
 // where it must not, so the test fails instead of hanging forever.
@@ -880,6 +886,24 @@ func TestUpdateConfig_RuleKind(t *testing.T) {
 			message: "unknown rule kind",
 		},
 		{
+			name: "a kind above the enum range is a client error",
+			rule: &aclpb.Rule{
+				Kind:    aclpb.RuleKind(257),
+				Actions: pass,
+			},
+			code:    codes.InvalidArgument,
+			message: "unknown rule kind",
+		},
+		{
+			name: "a negative kind is a client error",
+			rule: &aclpb.Rule{
+				Kind:    aclpb.RuleKind(-254),
+				Actions: pass,
+			},
+			code:    codes.InvalidArgument,
+			message: "unknown rule kind",
+		},
+		{
 			name: "l2 matches non-ip packets of its devices",
 			rule: &aclpb.Rule{
 				Kind:    aclpb.RuleKind_RULE_KIND_L2,
@@ -938,12 +962,12 @@ func mustV6Network(s string) *commonpb.IPv6Network {
 	return commonpb.NewIPv6NetworkFrom6(xnetip.MustParseNetwork6(s))
 }
 
-// TestUpdateConfig_TypedNetworkLists verifies that a rule carrying only
-// typed network lists decodes into the per-family filter values.
+// Test_ACLService_TypedNetworkAndTransportLists verifies that typed network
+// and transport conditions decode into the domain values without protobuf types.
 //
 // The IPv6 destination uses a mask with a hole exactly at the /64
 // boundary, which the CIDR form cannot express.
-func TestUpdateConfig_TypedNetworkLists(t *testing.T) {
+func Test_ACLService_TypedNetworkAndTransportLists(t *testing.T) {
 	backend := newFakeBackend()
 	svc := newTestService(backend)
 
@@ -951,29 +975,53 @@ func TestUpdateConfig_TypedNetworkLists(t *testing.T) {
 	destination4 := mustV4Network("198.51.100.0/24")
 	source6 := mustV6Network("2001:db8::/32")
 	destination6 := mustV6Network("2001:db8:1::/ffff:ffff:ffff:0:ffff::")
+	tcp := &aclpb.Transport{Protocol: &aclpb.Transport_Tcp{Tcp: &aclpb.Tcp{Syn: new(true), Ack: new(false)}}}
+	udp := &aclpb.Transport{Protocol: &aclpb.Transport_Udp{Udp: &aclpb.Udp{}}}
+	icmpEmpty := &aclpb.Transport{Protocol: &aclpb.Transport_Icmp{Icmp: &aclpb.Icmp{Types: &aclpb.IcmpTypes{}}}}
+	icmpAny := &aclpb.Transport{Protocol: &aclpb.Transport_Icmpv6{Icmpv6: &aclpb.Icmp{}}}
 
 	_, err := svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{
 		Name: "acl0",
-		Rules: []*aclpb.Rule{{
-			Kind:          aclpb.RuleKind_RULE_KIND_L4,
-			Actions:       []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}},
-			Sources4:      []*commonpb.IPv4Network{source4},
-			Sources6:      []*commonpb.IPv6Network{source6},
-			Destinations4: []*commonpb.IPv4Network{destination4},
-			Destinations6: []*commonpb.IPv6Network{destination6},
-		}},
+		Rules: []*aclpb.Rule{
+			{
+				Kind:          aclpb.RuleKind_RULE_KIND_L4,
+				Actions:       []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}},
+				Sources4:      []*commonpb.IPv4Network{source4},
+				Sources6:      []*commonpb.IPv6Network{source6},
+				Destinations4: []*commonpb.IPv4Network{destination4},
+				Destinations6: []*commonpb.IPv6Network{destination6},
+				Transports:    []*aclpb.Transport{tcp, udp},
+			},
+			{
+				Kind:          aclpb.RuleKind_RULE_KIND_L4,
+				Actions:       []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}},
+				Sources4:      []*commonpb.IPv4Network{source4},
+				Sources6:      []*commonpb.IPv6Network{source6},
+				Destinations4: []*commonpb.IPv4Network{destination4},
+				Destinations6: []*commonpb.IPv6Network{destination6},
+				Transports:    []*aclpb.Transport{icmpEmpty, icmpAny},
+			},
+		},
 	})
 	require.NoError(t, err)
 
 	handles := backend.CreatedHandles()
 	require.Len(t, handles, 1)
 	rules := handles[0].Rules()
-	require.Len(t, rules, 1)
+	require.Len(t, rules, 2)
 
 	assert.Equal(t, []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("192.0.2.0/24")}, rules[0].Src4s)
 	assert.Equal(t, []xnetip.BiContiguous{xnetip.MustParseBiContiguous("2001:db8::/32")}, rules[0].Src6s)
 	assert.Equal(t, []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("198.51.100.0/24")}, rules[0].Dst4s)
 	assert.Equal(t, []xnetip.BiContiguous{xnetip.MustParseBiContiguous("2001:db8:1::/ffff:ffff:ffff:0:ffff::")}, rules[0].Dst6s)
+	assert.Equal(t, []aclshm.Transport{
+		{Protocol: aclshm.TransportTCP, TCPFlags: aclshm.TCPFlags{Value: 1 << 1, Mask: 1<<1 | 1<<4}},
+		{Protocol: aclshm.TransportUDP},
+	}, rules[0].Transports)
+	assert.Equal(t, []aclshm.Transport{
+		{Protocol: aclshm.TransportICMPv4, ICMPTypes: []uint32{}},
+		{Protocol: aclshm.TransportICMPv6},
+	}, rules[1].Transports)
 }
 
 // TestUpdateConfig_RejectsTypedOutOfClassMasks verifies that masks outside
@@ -1687,7 +1735,8 @@ func Test_ACLService_TransportRoundTrip(t *testing.T) {
 	clearACK := tcp(&aclpb.Tcp{Ack: new(false)})
 	rst := tcp(&aclpb.Tcp{Rst: new(true)})
 	udpHeader := &aclpb.Transport{Protocol: &aclpb.Transport_Udp{Udp: &aclpb.Udp{}}}
-	for _, alternatives := range [][]*aclpb.Transport{{ack, rst}, {ack, clearACK}, {udpHeader}, {ack, udpHeader}} {
+	emptyICMP := &aclpb.Transport{Protocol: &aclpb.Transport_Icmp{Icmp: &aclpb.Icmp{Types: &aclpb.IcmpTypes{}}}}
+	for _, alternatives := range [][]*aclpb.Transport{{ack, rst}, {ack, clearACK}, {udpHeader}, {ack, udpHeader}, {emptyICMP}} {
 		rule := &aclpb.Rule{Kind: aclpb.RuleKind_RULE_KIND_L4, Sources4: network4, Destinations4: network4, Counter: "before", Transports: alternatives}
 		update(t, rule)
 		shown := readRules(t)
@@ -1709,6 +1758,25 @@ func Test_ACLService_TransportRoundTrip(t *testing.T) {
 
 		update(t, readRules(t)...)
 		require.Equal(t, published, backend.PublishCalls())
+	})
+
+	t.Run("explicitly empty ICMP types stay equivalent after reordering", func(t *testing.T) {
+		v4 := &aclpb.Transport{Protocol: &aclpb.Transport_Icmp{Icmp: &aclpb.Icmp{Types: &aclpb.IcmpTypes{}}}}
+		v6 := &aclpb.Transport{Protocol: &aclpb.Transport_Icmpv6{Icmpv6: &aclpb.Icmp{Types: &aclpb.IcmpTypes{}}}}
+		rule := &aclpb.Rule{
+			Kind:          aclpb.RuleKind_RULE_KIND_L4,
+			Sources4:      network4,
+			Destinations4: network4,
+			Transports:    []*aclpb.Transport{v4, v6},
+		}
+		update(t, rule)
+		published := backend.PublishCalls()
+		slices.Reverse(rule.Transports)
+		update(t, rule)
+		require.Equal(t, published, backend.PublishCalls())
+		v4.GetIcmp().Types = nil
+		update(t, rule)
+		require.Greater(t, backend.PublishCalls(), published)
 	})
 
 	t.Run("invalid layer combination preserves previous config", func(t *testing.T) {

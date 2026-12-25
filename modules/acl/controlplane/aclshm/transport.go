@@ -1,10 +1,10 @@
 package aclshm
 
 import (
+	"fmt"
 	"slices"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/classify"
-	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 )
 
 // transportSet collects the union of the alternatives in a validated rule.
@@ -15,23 +15,53 @@ type transportSet struct {
 	ICMPv6Types byteSet
 }
 
-func collectTransports(transports []*aclpb.Transport) transportSet {
+func validateTransports(transports []Transport) error {
+	for idx, transport := range transports {
+		switch transport.Protocol {
+		case TransportTCP:
+			if transport.TCPFlags.Value&^transport.TCPFlags.Mask != 0 {
+				return fmt.Errorf("transports[%d]: tcp flag value exceeds its mask", idx)
+			}
+			if transport.ICMPTypes != nil {
+				return fmt.Errorf("transports[%d]: tcp condition carries icmp types", idx)
+			}
+		case TransportUDP:
+			if transport.TCPFlags != (TCPFlags{}) || transport.ICMPTypes != nil {
+				return fmt.Errorf("transports[%d]: udp condition carries extra fields", idx)
+			}
+		case TransportICMPv4, TransportICMPv6:
+			if transport.TCPFlags != (TCPFlags{}) {
+				return fmt.Errorf("transports[%d]: icmp condition carries tcp flags", idx)
+			}
+			for typeIdx, value := range transport.ICMPTypes {
+				if value > 255 {
+					return fmt.Errorf("transports[%d]: icmp types[%d] must be in 0..255", idx, typeIdx)
+				}
+			}
+		default:
+			return fmt.Errorf("transports[%d]: protocol is required", idx)
+		}
+	}
+	return nil
+}
+
+func collectTransports(transports []Transport) transportSet {
 	var set transportSet
 	for _, transport := range transports {
-		switch protocol := transport.GetProtocol().(type) {
-		case *aclpb.Transport_Tcp:
-			value, mask := protocol.Tcp.Flags()
+		switch transport.Protocol {
+		case TransportTCP:
+			value, mask := transport.TCPFlags.Value, transport.TCPFlags.Mask
 			for flags := range set.TCPFlags {
 				if uint8(flags)&mask == value {
 					set.TCPFlags[flags] = true
 				}
 			}
-		case *aclpb.Transport_Udp:
+		case TransportUDP:
 			set.UDP = true
-		case *aclpb.Transport_Icmp:
-			set.ICMPv4Types.AddICMPTypes(protocol.Icmp)
-		case *aclpb.Transport_Icmpv6:
-			set.ICMPv6Types.AddICMPTypes(protocol.Icmpv6)
+		case TransportICMPv4:
+			set.ICMPv4Types.AddICMPTypes(transport.ICMPTypes)
+		case TransportICMPv6:
+			set.ICMPv6Types.AddICMPTypes(transport.ICMPTypes)
 		}
 	}
 	return set
@@ -55,21 +85,21 @@ func (m *transportSet) Protocols(lines *[]classify.LineRange) []classify.LineRan
 }
 
 // EqualTransports reports whether two validated lists select the same headers.
-func EqualTransports(left, right []*aclpb.Transport) bool {
+func EqualTransports(left, right []Transport) bool {
 	return collectTransports(left) == collectTransports(right)
 }
 
 type byteSet [256]bool
 
-func (m *byteSet) AddICMPTypes(icmp *aclpb.Icmp) {
-	if icmp.Types == nil {
+func (m *byteSet) AddICMPTypes(types []uint32) {
+	if types == nil {
 		for idx := range m {
 			m[idx] = true
 		}
 		return
 	}
-	for _, value := range icmp.Types.Values {
-		m[value] = true
+	for _, value := range types {
+		m[uint8(value)] = true
 	}
 }
 

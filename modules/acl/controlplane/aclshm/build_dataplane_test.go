@@ -20,7 +20,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
-	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 )
 
@@ -240,7 +239,7 @@ func Test_NewConfig_MergesShadowedAddresses(t *testing.T) {
 	first := aclshm.ACLRule{
 		Kind: aclshm.RuleKindL4, Actions: counted(aclshm.ActionAllow), Counter: "clients",
 		Src4s: clients4, Dst4s: servers4, Src6s: clients6, Dst6s: servers6,
-		Transports: []*aclpb.Transport{udpHeader}, SrcPortRanges: anyPorts, DstPortRanges: anyPorts,
+		Transports: []aclshm.Transport{udpHeader}, SrcPortRanges: anyPorts, DstPortRanges: anyPorts,
 	}
 	shadow := first
 	shadow.Counter = "shadow"
@@ -321,7 +320,7 @@ func Test_NewConfig_MergesAcrossPaths(t *testing.T) {
 	dataplane := newACLDataplane(t)
 	earlier := aclshm.ACLRule{
 		Kind: aclshm.RuleKindL4, Actions: counted(aclshm.ActionAllow), Counter: "dns",
-		Src4s: any4, Dst4s: any4, Transports: []*aclpb.Transport{udpHeader},
+		Src4s: any4, Dst4s: any4, Transports: []aclshm.Transport{udpHeader},
 		SrcPortRanges: anyPorts, DstPortRanges: filter.PortRanges{{From: 53, To: 53}},
 	}
 	plain := aclshm.ACLRule{
@@ -342,7 +341,7 @@ func Test_NewConfig_MergesAcrossPaths(t *testing.T) {
 	unrestricted.DstPortRanges = anyPorts
 	tcp := earlier
 	tcp.Counter = "tcp"
-	tcp.Transports = []*aclpb.Transport{tcpHeader}
+	tcp.Transports = []aclshm.Transport{tcpHeader}
 	tcp.DstPortRanges = anyPorts
 
 	rules := []aclshm.ACLRule{earlier, plain, fragments, restricted, unrestricted, tcp}
@@ -468,7 +467,7 @@ func benchmarkRules(count int) []aclshm.ACLRule {
 			Dst4s:      servers4,
 			Src6s:      []xnetip.BiContiguous{xnetip.MustParseBiContiguous(fmt.Sprintf("2001:db8:%x::/48", idx))},
 			Dst6s:      servers6,
-			Transports: []*aclpb.Transport{tcpHeader},
+			Transports: []aclshm.Transport{tcpHeader},
 		}
 		// The unrestricted sides are spelled explicitly: an empty
 		// condition set matches nothing and the benchmark must keep
@@ -537,12 +536,18 @@ func Test_NewConfig_FlagRanges(t *testing.T) {
 	rules := make([]aclshm.ACLRule, 20)
 	for idx := range rules {
 		port := uint16(1000 + idx)
-		tcp := &aclpb.Tcp{Syn: new(idx%2 == 0)}
+		var value uint8
+		if idx%2 == 0 {
+			value = 1 << 1
+		}
 		rules[idx] = aclshm.ACLRule{
 			Kind: aclshm.RuleKindL4, Actions: counted(aclshm.ActionAllow),
 			Counter: fmt.Sprintf("port%d", port), Src4s: any4, Dst4s: any4,
 			SrcPortRanges: anyPorts, DstPortRanges: filter.PortRanges{{From: port, To: port}},
-			Transports: []*aclpb.Transport{{Protocol: &aclpb.Transport_Tcp{Tcp: tcp}}},
+			Transports: []aclshm.Transport{{
+				Protocol: aclshm.TransportTCP,
+				TCPFlags: aclshm.TCPFlags{Value: value, Mask: 1 << 1},
+			}},
 		}
 	}
 	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "")
@@ -570,8 +575,8 @@ func Test_NewConfig_ExplicitLayers(t *testing.T) {
 		{Kind: aclshm.RuleKindL3, Counter: "empty family"},
 		{Kind: aclshm.RuleKindL3, Counter: "crossed", Src4s: any4, Dst6s: any6},
 		{Kind: aclshm.RuleKindL4, Counter: "empty protocol", Src4s: any4, Dst4s: any4, SrcPortRanges: anyPorts, DstPortRanges: anyPorts},
-		{Kind: aclshm.RuleKindL4, Counter: "empty ports", Src4s: any4, Dst4s: any4, Transports: []*aclpb.Transport{udpHeader}, DstPortRanges: anyPorts},
-		{Kind: aclshm.RuleKindL4, Counter: "udp", Src4s: any4, Dst4s: any4, Transports: []*aclpb.Transport{udpHeader}, SrcPortRanges: anyPorts, DstPortRanges: anyPorts},
+		{Kind: aclshm.RuleKindL4, Counter: "empty ports", Src4s: any4, Dst4s: any4, Transports: []aclshm.Transport{udpHeader}, DstPortRanges: anyPorts},
+		{Kind: aclshm.RuleKindL4, Counter: "udp", Src4s: any4, Dst4s: any4, Transports: []aclshm.Transport{udpHeader}, SrcPortRanges: anyPorts, DstPortRanges: anyPorts},
 		{Kind: aclshm.RuleKindL3, Counter: "gre", Src4s: any4, Dst4s: any4, ProtoRanges: filter.ProtoRanges{{From: 47, To: 47}}},
 		{Kind: aclshm.RuleKindL3, Counter: "network", ProtoRanges: anyProtos, Src6s: any6, Dst6s: any6},
 		{Kind: aclshm.RuleKindL2, Counter: "fallback"},
