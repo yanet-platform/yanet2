@@ -314,6 +314,9 @@ static inline uint32_t
 lpm_lookup_page(struct lpm_page *page, uint8_t key_size, const uint8_t *key) {
 	union lpm_value *value = NULL;
 
+	// An IPv6 half takes at most eight hops. Unrolling removes the loop
+	// branch while keeping the early exit for shorter prefixes.
+#pragma GCC unroll 8
 	for (uint8_t hop = 0; hop < key_size; ++hop) {
 		value = page->values + key[hop];
 		if (value->value & LPM_VALUE_FLAG) {
