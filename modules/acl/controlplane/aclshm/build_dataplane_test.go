@@ -620,7 +620,7 @@ func Test_NewConfig_PrunesShadowedFamilies(t *testing.T) {
 		Kind: aclshm.RuleKindL4, Actions: counted(aclshm.ActionAllow), Devices: filter.Devices{{Name: "port1"}},
 		Src4s: []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.1.0.0/16")}, Dst4s: resolver4,
 		Src6s: []xnetip.BiContiguous{xnetip.MustParseBiContiguous("2001:db8:1:1:abcd::1/128")}, Dst6s: servers6,
-		Transports: []*aclpb.Transport{udpHeader}, SrcPortRanges: anyPorts, DstPortRanges: filter.PortRanges{{From: 53, To: 53}},
+		Transports: []aclshm.Transport{udpHeader}, SrcPortRanges: anyPorts, DstPortRanges: filter.PortRanges{{From: 53, To: 53}},
 	}
 	partial := later
 	partial.Src6s = []xnetip.BiContiguous{later.Src6s[0], xnetip.MustParseBiContiguous("2001:db8:1:1:abcd::/64")}
