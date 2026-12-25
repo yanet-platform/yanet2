@@ -28,6 +28,10 @@ def ident(tag):
     return base64.b64encode((tag.encode() + b'\x00' * 32)[:32]).decode()
 
 def fake_l3b(argv, **kwargs):
+    assert argv[argv.index('--endpoint')+1] == 'grpcs://127.0.0.1:9443'
+    assert argv[argv.index('--ca')+1] == '/run/l3b/ca.pem'
+    assert argv[argv.index('--client-cert')+1] == '/run/l3b/l3b-operator.pem'
+    assert argv[argv.index('--client-key')+1] == '/run/l3b/l3b-operator.key'
     action = argv[2]
     if action == 'prepare-create':
         tag = {'virtual-service': 'vs', 'module-config': 'mod'}[argv[3]]
