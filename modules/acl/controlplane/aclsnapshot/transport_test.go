@@ -65,16 +65,37 @@ func Test_Snapshot_UnknownCondition(t *testing.T) {
 	aclfb.RuleStart(builder)
 	aclfb.RuleAddKind(builder, aclfb.RuleKindL4)
 	aclfb.RuleAddTransports(builder, transports)
-	rules := builder.CreateVectorOfTables([]flatbuffers.UOffsetT{aclfb.RuleEnd(builder)})
-	name := builder.CreateString("edge")
-	aclfb.UpdateConfigRequestStart(builder)
-	aclfb.UpdateConfigRequestAddRules(builder, rules)
-	aclfb.UpdateConfigRequestAddName(builder, name)
-	builder.Finish(aclfb.UpdateConfigRequestEnd(builder))
-
-	var request aclfb.UpdateConfigRequest
-	require.True(t, request.InitFlatBuffer(builder.FinishedBytes()))
+	request := repeatedRuleRequest(t, builder, aclfb.RuleEnd(builder), 1)
 	_, _, err := aclsnapshot.TakeRequest(&request)
 	require.ErrorContains(t, err, "unknown TCP condition")
 	require.Nil(t, request.Table().Bytes)
+}
+
+// Test_Snapshot_SharedICMPTypes verifies that nested type lists count toward
+// the same budget as the rules that reference them.
+func Test_Snapshot_SharedICMPTypes(t *testing.T) {
+	builder := flatbuffers.NewBuilder(0)
+	const count = 32
+	aclfb.IcmpTypesStartValuesVector(builder, count)
+	for idx := range uint32(count) {
+		builder.PrependUint32(idx)
+	}
+	values := builder.EndVector(count)
+	aclfb.IcmpTypesStart(builder)
+	aclfb.IcmpTypesAddValues(builder, values)
+	types := aclfb.IcmpTypesEnd(builder)
+	aclfb.IcmpStart(builder)
+	aclfb.IcmpAddTypes(builder, types)
+	header := aclfb.IcmpEnd(builder)
+	aclfb.TransportStart(builder)
+	aclfb.TransportAddProtocolType(builder, aclfb.ProtocolIcmp)
+	aclfb.TransportAddProtocol(builder, header)
+	transports := builder.CreateVectorOfTables([]flatbuffers.UOffsetT{aclfb.TransportEnd(builder)})
+	aclfb.RuleStart(builder)
+	aclfb.RuleAddKind(builder, aclfb.RuleKindL4)
+	aclfb.RuleAddTransports(builder, transports)
+	request := repeatedRuleRequest(t, builder, aclfb.RuleEnd(builder), 4)
+	_, _, err := aclsnapshot.TakeRequest(&request)
+	require.ErrorIs(t, err, aclshm.ErrInvalidRule)
+	require.ErrorContains(t, err, "transports[0]")
 }

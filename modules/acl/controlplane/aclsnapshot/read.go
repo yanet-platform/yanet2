@@ -13,28 +13,61 @@ import (
 	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	filterfb "github.com/yanet-platform/yanet2/common/filterfb/v1"
 	"github.com/yanet-platform/yanet2/common/go/filter"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 )
 
+// Each ACL vector element occupies at least one 32-bit word on the wire.
+// Charge shared elements each time they need separate compiler storage.
+type vectorBudget int
+
+// Reserve permits a nil budget when comparing already validated snapshots.
+func (m *vectorBudget) Reserve(count int) error {
+	if m == nil {
+		return nil
+	}
+	if count > int(*m) {
+		return fmt.Errorf("%w: expanded vectors exceed the message size", aclshm.ErrInvalidRule)
+	}
+	*m -= vectorBudget(count)
+	return nil
+}
+
 // Decoding checks the ACL constraints before returning working data for the
 // compiler.
 func (m *Snapshot) decodeRules() ([]aclshm.ACLRule, error) {
+	ruleCount := m.root.RulesLength()
+	budget := vectorBudget(len(m.root.Table().Bytes) / flatbuffers.SizeUint32)
+	var source aclfb.Rule
+	var actions, devices, transports, ports, protocols int
+	for idx := range ruleCount {
+		m.root.Rules(&source, idx)
+		actionCount := source.ActionsLength()
+		if err := aclshm.CheckActionCount(idx, actionCount); err != nil {
+			return nil, err
+		}
+		deviceCount := source.DevicesLength()
+		transportCount := source.TransportsLength()
+		portCount := source.SrcPortRangesLength() + source.DstPortRangesLength()
+		protocolCount := source.ProtoRangesLength()
+		elements := 1 + actionCount + deviceCount + transportCount + portCount + protocolCount
+		if err := budget.Reserve(elements); err != nil {
+			return nil, fmt.Errorf("rules[%d]: %w", idx, err)
+		}
+		actions += actionCount
+		devices += deviceCount
+		transports += transportCount
+		ports += portCount
+		protocols += protocolCount
+	}
 	reader := ruleReader{
+		budget:    budget,
 		networks4: map[flatbuffers.UOffsetT][]xnetip.Contiguous[xnetip.Network4]{},
 		networks6: map[flatbuffers.UOffsetT][]xnetip.BiContiguous{},
 	}
-	rules := make([]aclshm.ACLRule, m.root.RulesLength())
-	var source aclfb.Rule
-	var actions, devices, transports, ports, protocols int
-	for idx := range rules {
-		m.root.Rules(&source, idx)
-		actions += source.ActionsLength()
-		devices += source.DevicesLength()
-		transports += source.TransportsLength()
-		ports += source.SrcPortRangesLength() + source.DstPortRangesLength()
-		protocols += source.ProtoRangesLength()
-	}
+	rules := make([]aclshm.ACLRule, ruleCount)
 	actionStorage := make([]aclshm.ACLAction, actions)
 	deviceStorage := make(filter.Devices, devices)
 	transportStorage := make([]aclshm.Transport, transports)
@@ -70,6 +103,7 @@ func split[T any](storage []T, count int) ([]T, []T) {
 // Keep the generated views in one place. Passing a new view to an indirect
 // accessor for every vector would allocate it on the heap each time.
 type ruleReader struct {
+	budget    vectorBudget
 	names     stringArena
 	network4  commonfb.IPv4Network
 	network6  commonfb.IPv6Network
@@ -80,7 +114,11 @@ type ruleReader struct {
 
 func (m *ruleReader) Read(source *aclfb.Rule, rule *aclshm.ACLRule) error {
 	rule.Kind = aclshm.RuleKind(source.Kind())
-	rule.Counter = m.names.Store(source.Counter())
+	counter := source.Counter()
+	if len(counter) >= len(layout.Counter{}.Name) {
+		return fmt.Errorf("%w: counter name too long", cpconfig.ErrInvalidName)
+	}
+	rule.Counter = m.names.Store(counter)
 	for idx := range rule.Actions {
 		var action aclfb.Action
 		source.Actions(&action, idx)
@@ -93,7 +131,11 @@ func (m *ruleReader) Read(source *aclfb.Rule, rule *aclshm.ACLRule) error {
 	for idx := range rule.Devices {
 		var device filterfb.Device
 		source.Devices(&device, idx)
-		rule.Devices[idx].Name = m.names.Store(device.Name())
+		name := device.Name()
+		if len(name) >= len(layout.CpModuleDevice{}.Name) {
+			return fmt.Errorf("%w: devices[%d]: name too long", cpconfig.ErrInvalidName, idx)
+		}
+		rule.Devices[idx].Name = m.names.Store(name)
 	}
 	var fragment filterfb.Fragment
 	if source.Fragment(&fragment) != nil {
@@ -111,7 +153,7 @@ func (m *ruleReader) Read(source *aclfb.Rule, rule *aclshm.ACLRule) error {
 		rule.ProtoRanges[idx] = filter.ProtoRange{From: uint16(span.From()), To: uint16(span.To())}
 	}
 	var err error
-	if rule.Transports, err = readTransports(source, rule.Transports); err != nil {
+	if rule.Transports, err = readTransports(source, rule.Transports, &m.budget); err != nil {
 		return err
 	}
 	if err = m.readPorts(rule.SrcPortRanges, source.SrcPortRanges); err != nil {
@@ -157,6 +199,9 @@ func (m *ruleReader) ipv4(count int, get func(*commonfb.IPv4Network, int) bool) 
 	if networks, ok := m.networks4[start]; ok {
 		return networks, nil
 	}
+	if err := m.budget.Reserve(count); err != nil {
+		return nil, err
+	}
 	networks := make([]xnetip.Contiguous[xnetip.Network4], count)
 	var address, mask commonfb.IPv4Address
 	for idx := range networks {
@@ -190,6 +235,9 @@ func (m *ruleReader) ipv6(count int, get func(*commonfb.IPv6Network, int) bool) 
 	start := source.Table().Pos
 	if networks, ok := m.networks6[start]; ok {
 		return networks, nil
+	}
+	if err := m.budget.Reserve(count); err != nil {
+		return nil, err
 	}
 	networks := make([]xnetip.BiContiguous, count)
 	var address, mask commonfb.IPv6Address

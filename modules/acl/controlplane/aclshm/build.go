@@ -161,13 +161,21 @@ func NewConfig(owner *agent.Agent, name string, rules []ACLRule, fw4MapName, fw6
 	return &config.CpModule, nil
 }
 
+// CheckActionCount checks the target capacity before allocating action storage.
+func CheckActionCount(ruleIndex, count int) error {
+	if count > maxActions {
+		return fmt.Errorf("%w: rule %d holds %d actions, at most %d", ErrInvalidRule, ruleIndex, count, maxActions)
+	}
+	return nil
+}
+
 // CheckRequest refuses rules and map names the build cannot take, before
 // it allocates anything.
 func CheckRequest(rules []ACLRule, fw4MapName, fw6MapName string) error {
 	for idx := range rules {
 		rule := &rules[idx]
-		if len(rule.Actions) > maxActions {
-			return fmt.Errorf("%w: rule %d holds %d actions, at most %d", ErrInvalidRule, idx, len(rule.Actions), maxActions)
+		if err := CheckActionCount(idx, len(rule.Actions)); err != nil {
+			return err
 		}
 		for _, action := range rule.Actions {
 			if _, ok := targetActions[action.Kind]; !ok {

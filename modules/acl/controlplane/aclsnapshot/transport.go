@@ -69,7 +69,7 @@ func unknownCondition(table flatbuffers.Table, fields int) bool {
 	return false
 }
 
-func readTransports(rule *aclfb.Rule, storage []aclshm.Transport) ([]aclshm.Transport, error) {
+func readTransports(rule *aclfb.Rule, storage []aclshm.Transport, budget *vectorBudget) ([]aclshm.Transport, error) {
 	out := slices.Grow(storage[:0], rule.TransportsLength())
 	for idx := range rule.TransportsLength() {
 		var source aclfb.Transport
@@ -120,7 +120,11 @@ func readTransports(rule *aclfb.Rule, storage []aclshm.Transport) ([]aclshm.Tran
 				if unknownCondition(types.Table(), 1) {
 					return nil, fmt.Errorf("transports[%d]: unknown ICMP type condition", idx)
 				}
-				transport.ICMPTypes = make([]uint32, types.ValuesLength())
+				count := types.ValuesLength()
+				if err := budget.Reserve(count); err != nil {
+					return nil, fmt.Errorf("transports[%d]: %w", idx, err)
+				}
+				transport.ICMPTypes = make([]uint32, count)
 				for typeIdx := range transport.ICMPTypes {
 					value := types.Values(typeIdx)
 					if value > 255 {

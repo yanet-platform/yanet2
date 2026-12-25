@@ -42,11 +42,11 @@ func (m *Snapshot) Equal(other *Snapshot) bool {
 			continue
 		}
 		var err error
-		firstTransports, err = readTransports(&first, firstTransports)
+		firstTransports, err = readTransports(&first, firstTransports, nil)
 		if err != nil {
 			return false
 		}
-		secondTransports, err = readTransports(&second, secondTransports)
+		secondTransports, err = readTransports(&second, secondTransports, nil)
 		if err != nil || !aclshm.EqualTransports(firstTransports, secondTransports) {
 			return false
 		}
