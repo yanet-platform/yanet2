@@ -315,6 +315,10 @@ func Test_NewConfig_RefusesOversizedGraph(t *testing.T) {
 	requireAgentAsFound(t, owner, free)
 }
 
+func classifiers() []aclshm.Classifier {
+	return []aclshm.Classifier{aclshm.ClassifierRFC, aclshm.ClassifierDAG, aclshm.ClassifierLanes}
+}
+
 // Test_NewConfig_ExhaustionFreesEverything verifies that a build the
 // agent's memory runs out for at any of its allocations fails as
 // exhausted and gives the agent back every byte, unlinks its memory
@@ -323,7 +327,7 @@ func Test_NewConfig_RefusesOversizedGraph(t *testing.T) {
 // Every allocation fails in turn until the build succeeds, and the built
 // configuration's free does the same.
 func Test_NewConfig_ExhaustionFreesEverything(t *testing.T) {
-	for _, classifier := range []aclshm.Classifier{aclshm.ClassifierRFC, aclshm.ClassifierDAG} {
+	for _, classifier := range classifiers() {
 		t.Run(string(classifier), func(t *testing.T) {
 			checkClassifierCleanup(t, classifier)
 		})
@@ -543,7 +547,7 @@ func Test_NewConfig_GraphPortClasses(t *testing.T) {
 // Test_NewConfig_NamesMemoryContexts verifies that each classifier
 // charges its memory to the corresponding family and role.
 func Test_NewConfig_NamesMemoryContexts(t *testing.T) {
-	for _, classifier := range []aclshm.Classifier{aclshm.ClassifierRFC, aclshm.ClassifierDAG} {
+	for _, classifier := range classifiers() {
 		t.Run(string(classifier), func(t *testing.T) {
 			config := newConfig(t, newOwner(), mixedRules(), "", "", aclshm.WithClassifier(classifier))
 			want := []string{
@@ -552,9 +556,12 @@ func Test_NewConfig_NamesMemoryContexts(t *testing.T) {
 				"ip6:net6_src:hi", "ip6:net6_src:lo", "ip6:net6_dst:hi", "ip6:net6_dst:lo",
 			}
 			roles := []string{"device:line", "ipproto:line", "src_port:line", "dst_port:line"}
-			if classifier == aclshm.ClassifierDAG {
+			switch classifier {
+			case aclshm.ClassifierLanes:
+				roles = append(roles, "lanes")
+			case aclshm.ClassifierDAG:
 				roles = append(roles, "graph")
-			} else {
+			default:
 				roles = append(roles,
 					"nets_joint:table", "mid_joint:table", "proto_joint:table",
 					"plain_ipproto:line", "plain_proto_joint:table", "ipfrag:table", "root_joint:table",
