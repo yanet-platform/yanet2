@@ -46,12 +46,25 @@ func mustNetwork(t *testing.T, s string) *commonpb.IPPrefix {
 // summary sent when the stream reaches its end.
 type feedRIBTestStream struct {
 	grpc.ServerStream
-	updates []*operatorpb.FeedRIBRequest
-	index   int
+	ctx           context.Context
+	updates       []*operatorpb.FeedRIBRequest
+	index         int
+	terminalErr   error
+	cancelOnError context.CancelFunc
+}
+
+func (m *feedRIBTestStream) Context() context.Context {
+	return m.ctx
 }
 
 func (m *feedRIBTestStream) Recv() (*operatorpb.FeedRIBRequest, error) {
 	if m.index == len(m.updates) {
+		if m.terminalErr != nil {
+			if m.cancelOnError != nil {
+				m.cancelOnError()
+			}
+			return nil, m.terminalErr
+		}
 		return nil, io.EOF
 	}
 
@@ -64,25 +77,40 @@ func (m *feedRIBTestStream) SendAndClose(*operatorpb.UpdateSummary) error {
 	return nil
 }
 
-// channelFeedRIBStream serves updates pushed onto a channel, blocking Recv
-// until one arrives or the channel is closed, so a test can interleave two
-// concurrent FeedRIB calls in a controlled order.
+// channelFeedRIBStream lets tests control when a reader receives each
+// message. Closing the channel or canceling the stream unblocks a read.
 //
-// recvCount counts completed Recv calls, so a test can assert that an
-// update already sent to the channel was never consumed.
+// Only delivered messages count toward the read-ahead bound.
 type channelFeedRIBStream struct {
 	grpc.ServerStream
+	ctx       context.Context
 	updates   chan *operatorpb.FeedRIBRequest
 	recvCount int
 }
 
-func (m *channelFeedRIBStream) Recv() (*operatorpb.FeedRIBRequest, error) {
-	update, ok := <-m.updates
-	if !ok {
-		return nil, io.EOF
+// newChannelFeedRIBStream bounds the updates a test can queue before a read.
+func newChannelFeedRIBStream(ctx context.Context, capacity int) *channelFeedRIBStream {
+	return &channelFeedRIBStream{
+		ctx:     ctx,
+		updates: make(chan *operatorpb.FeedRIBRequest, capacity),
 	}
-	m.recvCount++
-	return update, nil
+}
+
+func (m *channelFeedRIBStream) Context() context.Context {
+	return m.ctx
+}
+
+func (m *channelFeedRIBStream) Recv() (*operatorpb.FeedRIBRequest, error) {
+	select {
+	case <-m.ctx.Done():
+		return nil, m.ctx.Err()
+	case update, ok := <-m.updates:
+		if !ok {
+			return nil, io.EOF
+		}
+		m.recvCount++
+		return update, nil
+	}
 }
 
 func (m *channelFeedRIBStream) SendAndClose(*operatorpb.UpdateSummary) error {
@@ -224,7 +252,7 @@ func TestLookupRoute_ThreeWay(t *testing.T) {
 func Test_RouteService_FeedRIB_FirstNameOwnsSession(t *testing.T) {
 	svc := NewRouteService(neigh.NewNeighTable())
 
-	stream := &feedRIBTestStream{updates: []*operatorpb.FeedRIBRequest{
+	stream := &feedRIBTestStream{ctx: t.Context(), updates: []*operatorpb.FeedRIBRequest{
 		{
 			Name: "route0",
 			Updates: []*operatorpb.FeedRIBRequest_Update{{
@@ -271,7 +299,7 @@ func Test_RouteService_FeedRIB_HeartbeatStartsSession(t *testing.T) {
 		require.NoError(t, svc.Close())
 	}()
 
-	stream := &feedRIBTestStream{updates: []*operatorpb.FeedRIBRequest{
+	stream := &feedRIBTestStream{ctx: t.Context(), updates: []*operatorpb.FeedRIBRequest{
 		{Name: "route0", Heartbeat: true},
 		{Name: "route0", Heartbeat: true},
 	}}
@@ -296,8 +324,8 @@ func Test_RouteService_FeedRIB_NewSessionSweepsOpenPredecessor(t *testing.T) {
 			Peer:    commonpb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
 			Source:  operatorpb.RouteSourceID_ROUTE_SOURCE_ID_BIRD,
 		}
-		streamA := &channelFeedRIBStream{updates: make(chan *operatorpb.FeedRIBRequest)}
-		streamB := &channelFeedRIBStream{updates: make(chan *operatorpb.FeedRIBRequest)}
+		streamA := newChannelFeedRIBStream(t.Context(), 0)
+		streamB := newChannelFeedRIBStream(t.Context(), 0)
 		var feeds errgroup.Group
 		feeds.Go(func() error { return svc.FeedRIB(streamA) })
 		feeds.Go(func() error { return svc.FeedRIB(streamB) })
@@ -344,7 +372,7 @@ func Test_RouteService_FeedRIB_HeartbeatChangesNoRoutes(t *testing.T) {
 		WithRouteServiceOnRIBUpdate(func(n int) { updates += n }),
 	)
 
-	stream := &feedRIBTestStream{updates: []*operatorpb.FeedRIBRequest{
+	stream := &feedRIBTestStream{ctx: t.Context(), updates: []*operatorpb.FeedRIBRequest{
 		{Name: "route0", Updates: []*operatorpb.FeedRIBRequest_Update{{Route: route}}},
 		{Name: "route0"},
 		{Name: "route0", Heartbeat: true, Updates: []*operatorpb.FeedRIBRequest_Update{{IsDelete: true, Route: route}}},
@@ -398,7 +426,7 @@ func Test_RouteService_FeedRIB_OrderedChanges(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			svc := NewRouteService(neigh.NewNeighTable())
-			stream := &feedRIBTestStream{updates: []*operatorpb.FeedRIBRequest{tc.update, {Name: "route0"}}}
+			stream := &feedRIBTestStream{ctx: t.Context(), updates: []*operatorpb.FeedRIBRequest{tc.update, {Name: "route0"}}}
 			require.NoError(t, svc.FeedRIB(stream))
 
 			response, err := svc.ShowRoutes(t.Context(), &operatorpb.ShowRoutesRequest{Name: "route0"})
@@ -412,6 +440,184 @@ func Test_RouteService_FeedRIB_OrderedChanges(t *testing.T) {
 			require.Equal(t, tc.expected, prefixes)
 		})
 	}
+}
+
+// Test_RouteService_FeedRIB_ReadAhead verifies that a blocked writer permits
+// one queued message and one more receive, regardless of message type.
+func Test_RouteService_FeedRIB_ReadAhead(t *testing.T) {
+	flush := &operatorpb.FeedRIBRequest{Name: "route0"}
+	heartbeat := &operatorpb.FeedRIBRequest{Name: "route0", Heartbeat: true}
+	for _, tc := range []struct {
+		name    string
+		between []*operatorpb.FeedRIBRequest
+	}{
+		{name: "consecutive batches"},
+		{name: "intervening flush", between: []*operatorpb.FeedRIBRequest{flush}},
+		{name: "consecutive flushes", between: []*operatorpb.FeedRIBRequest{flush, flush}},
+		{name: "intervening heartbeat", between: []*operatorpb.FeedRIBRequest{heartbeat}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				resume := make(chan struct{})
+				service := NewRouteService(neigh.NewNeighTable(),
+					WithRouteServiceOnRIBSessionStart(func(string, uint64) { <-resume }),
+				)
+				defer service.Close()
+				stream := newChannelFeedRIBStream(t.Context(), 4+len(tc.between))
+				stream.updates <- mplsUpdate(t, "10.0.0.0/24", "192.0.2.1", 100)
+				for _, message := range tc.between {
+					stream.updates <- message
+				}
+				stream.updates <- mplsUpdate(t, "10.0.1.0/24", "192.0.2.1", 100)
+				stream.updates <- mplsUpdate(t, "10.0.2.0/24", "192.0.2.1", 100)
+				stream.updates <- mplsUpdate(t, "10.0.3.0/24", "192.0.2.1", 100)
+				close(stream.updates)
+
+				var workers errgroup.Group
+				workers.Go(func() error { return service.FeedRIB(stream) })
+				synctest.Wait()
+				read := stream.recvCount
+				close(resume)
+				require.NoError(t, workers.Wait())
+				require.Equal(t, 3, read)
+				require.Len(t, mplsPrefixes(t, service), 4)
+			})
+		})
+	}
+}
+
+// Test_RouteService_FeedRIB_CanceledStream verifies that cancellation
+// ends an idle stream and reaches the caller.
+func Test_RouteService_FeedRIB_CanceledStream(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		service := NewRouteService(neigh.NewNeighTable())
+		defer service.Close()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		stream := newChannelFeedRIBStream(ctx, 0)
+		var workers errgroup.Group
+		workers.Go(func() error { return service.FeedRIB(stream) })
+		synctest.Wait()
+		cancel()
+		require.ErrorIs(t, workers.Wait(), context.Canceled)
+	})
+}
+
+// Test_RouteService_FeedRIB_FlushBeforeIdle verifies that a flush reaches
+// the publisher even while the next receive is blocked.
+func Test_RouteService_FeedRIB_FlushBeforeIdle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		changes := 0
+		service := NewRouteService(neigh.NewNeighTable(),
+			WithRouteServiceOnMPLSChanged(func() { changes++ }),
+		)
+		defer service.Close()
+		stream := newChannelFeedRIBStream(t.Context(), 0)
+		var workers errgroup.Group
+		workers.Go(func() error { return service.FeedRIB(stream) })
+		stream.updates <- mplsUpdate(t, "10.0.0.0/24", "192.0.2.1", 100)
+		stream.updates <- &operatorpb.FeedRIBRequest{Name: "route0"}
+		synctest.Wait()
+		beforeClose := changes
+		close(stream.updates)
+		require.NoError(t, workers.Wait())
+		require.Equal(t, 1, beforeClose)
+	})
+}
+
+// Test_RouteService_FeedRIB_ReceiveError verifies that the final
+// receive error follows all earlier changes and flushes.
+func Test_RouteService_FeedRIB_ReceiveError(t *testing.T) {
+	mplsChanges, changesAtSessionEnd := 0, -1
+	service := NewRouteService(neigh.NewNeighTable(),
+		WithRouteServiceOnMPLSChanged(func() { mplsChanges++ }),
+		WithRouteServiceOnRIBSessionEnd(func(string, uint64) {
+			changesAtSessionEnd = mplsChanges
+		}),
+	)
+	defer service.Close()
+	first := mplsUpdate(t, "10.0.0.0/24", "192.0.2.1", 100)
+	second := mplsUpdate(t, "10.0.1.0/24", "192.0.2.1", 200)
+	stream := &feedRIBTestStream{
+		ctx:         t.Context(),
+		terminalErr: io.ErrUnexpectedEOF,
+		updates: []*operatorpb.FeedRIBRequest{
+			first,
+			{Name: "route0", Heartbeat: true},
+			second,
+			{Name: "route0"},
+		},
+	}
+	require.ErrorIs(t, service.FeedRIB(stream), io.ErrUnexpectedEOF)
+	require.Equal(t, 1, changesAtSessionEnd)
+	require.ElementsMatch(t, []netip.Prefix{
+		netip.MustParsePrefix("10.0.0.0/24"),
+		netip.MustParsePrefix("10.0.1.0/24"),
+	}, mplsPrefixes(t, service))
+}
+
+// Test_RouteService_FeedRIB_ReceiveErrorAfterCancellation verifies that
+// a transport error survives stream cancellation with a full queue.
+func Test_RouteService_FeedRIB_ReceiveErrorAfterCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		resume := make(chan struct{})
+		service := NewRouteService(neigh.NewNeighTable(),
+			WithRouteServiceOnRIBSessionStart(func(string, uint64) { <-resume }),
+		)
+		defer service.Close()
+		stream := &feedRIBTestStream{
+			ctx:           ctx,
+			terminalErr:   status.Error(codes.ResourceExhausted, "message too large"),
+			cancelOnError: cancel,
+			updates: []*operatorpb.FeedRIBRequest{
+				mplsUpdate(t, "10.0.0.0/24", "192.0.2.1", 100),
+				mplsUpdate(t, "10.0.1.0/24", "192.0.2.1", 200),
+			},
+		}
+		var workers errgroup.Group
+		workers.Go(func() error { return service.FeedRIB(stream) })
+		synctest.Wait()
+		canceled := ctx.Err()
+		close(resume)
+		err := workers.Wait()
+		require.ErrorIs(t, canceled, context.Canceled)
+		require.Equal(t, codes.ResourceExhausted, status.Code(err))
+		require.Len(t, mplsPrefixes(t, service), 2)
+	})
+}
+
+// Test_RouteService_FeedRIB_SupersededBatch verifies that a pending
+// batch cannot overwrite a newer session or strand the reader.
+func Test_RouteService_FeedRIB_SupersededBatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		resume := make(chan struct{})
+		service := NewRouteService(neigh.NewNeighTable(),
+			WithRouteServiceRIBTTL(time.Hour),
+			WithRouteServiceOnRIBSessionStart(func(_ string, session uint64) {
+				if session == 1 {
+					<-resume
+				}
+			}),
+		)
+		defer service.Close()
+		older := newChannelFeedRIBStream(t.Context(), 3)
+		older.updates <- mplsUpdate(t, "10.0.0.0/24", "192.0.2.1", 100)
+		older.updates <- &operatorpb.FeedRIBRequest{Name: "route0"}
+		older.updates <- mplsUpdate(t, "10.0.1.0/24", "192.0.2.1", 100)
+		var workers errgroup.Group
+		workers.Go(func() error { return service.FeedRIB(older) })
+		synctest.Wait()
+		newer := &feedRIBTestStream{ctx: t.Context(), updates: []*operatorpb.FeedRIBRequest{
+			mplsUpdate(t, "10.1.0.0/24", "192.0.2.2", 200),
+		}}
+		err := service.FeedRIB(newer)
+		close(resume)
+		require.NoError(t, err)
+		require.NoError(t, workers.Wait())
+		require.Equal(t, []netip.Prefix{netip.MustParsePrefix("10.1.0.0/24")}, mplsPrefixes(t, service))
+	})
 }
 
 // Test_RouteService_FeedRIB_SupersededSessionUpdateRejected verifies that
@@ -468,9 +674,9 @@ func Test_RouteService_FeedRIB_SupersededSessionUpdateRejected(t *testing.T) {
 					Source:  operatorpb.RouteSourceID_ROUTE_SOURCE_ID_BIRD,
 				}
 
-				// Buffer the extra batch so a rejected write can end the stream.
-				streamA := &channelFeedRIBStream{updates: make(chan *operatorpb.FeedRIBRequest, 3)}
-				streamB := &channelFeedRIBStream{updates: make(chan *operatorpb.FeedRIBRequest)}
+				// Queue three more batches to check the read-ahead bound.
+				streamA := newChannelFeedRIBStream(t.Context(), 5)
+				streamB := newChannelFeedRIBStream(t.Context(), 0)
 
 				// Closing is idempotent and also runs at cleanup, so a failed
 				// require partway through cannot leave either FeedRIB call
@@ -504,11 +710,15 @@ func Test_RouteService_FeedRIB_SupersededSessionUpdateRejected(t *testing.T) {
 				// A's session is already superseded by the time this reaches the
 				// service, so this send is rejected by the RIB's own fence.
 				streamA.updates <- &operatorpb.FeedRIBRequest{Name: "route0", Updates: []*operatorpb.FeedRIBRequest_Update{{Route: fromA, IsDelete: tc.isDelete}}}
-				streamA.updates <- &operatorpb.FeedRIBRequest{Name: "route0", Updates: []*operatorpb.FeedRIBRequest_Update{{Route: fromA}}}
+				for range 3 {
+					streamA.updates <- &operatorpb.FeedRIBRequest{Name: "route0", Updates: []*operatorpb.FeedRIBRequest_Update{{Route: fromA}}}
+				}
 				closeStreamA()
 				require.NoError(t, groupA.Wait(), "A's FeedRIB call must end cleanly despite the rejection")
 
-				require.Equal(t, 2, streamA.recvCount, "a rejected message must end the stream before the next receive")
+				synctest.Wait()
+				require.GreaterOrEqual(t, streamA.recvCount, 2)
+				require.LessOrEqual(t, streamA.recvCount, 4, "at most two messages may be read ahead")
 
 				ribRef, ribExists := svc.getRib("route0")
 				require.True(t, ribExists, "the RIB must already exist after FeedRIB created it")
@@ -536,13 +746,9 @@ func Test_RouteService_FeedRIB_SupersededSessionUpdateRejected(t *testing.T) {
 }
 
 // Test_RouteService_FeedRIB_SupersededSessionNonWritingUpdateRejected
-// verifies that a superseded stream's late non-writing message — a flush, a
-// heartbeat or a route the converter rejects — is rejected.
+// verifies that a late flush, heartbeat or invalid route ends a stale stream.
 //
-// The rejection mirrors how a route write is rejected by the fence in
-// Update: the stream ends cleanly without waking the reconcile loop, a
-// further queued update on that stream is never read, and the second
-// stream's own FeedRIB call still ends cleanly too.
+// Only stream cleanup wakes the reconcile loop. Both streams end cleanly.
 func Test_RouteService_FeedRIB_SupersededSessionNonWritingUpdateRejected(t *testing.T) {
 	cases := []struct {
 		name          string
@@ -599,9 +805,9 @@ func Test_RouteService_FeedRIB_SupersededSessionNonWritingUpdateRejected(t *test
 					}}}
 				}
 
-				// Buffer the extra batch so a rejected write can end the stream.
-				streamA := &channelFeedRIBStream{updates: make(chan *operatorpb.FeedRIBRequest, 3)}
-				streamB := &channelFeedRIBStream{updates: make(chan *operatorpb.FeedRIBRequest)}
+				// Queue three more batches to check the read-ahead bound.
+				streamA := newChannelFeedRIBStream(t.Context(), 5)
+				streamB := newChannelFeedRIBStream(t.Context(), 0)
 
 				closeStreamA := sync.OnceFunc(func() { close(streamA.updates) })
 				closeStreamB := sync.OnceFunc(func() { close(streamB.updates) })
@@ -633,11 +839,15 @@ func Test_RouteService_FeedRIB_SupersededSessionNonWritingUpdateRejected(t *test
 				// the service, so this send is the late non-writing message
 				// under test.
 				streamA.updates <- lateUpdate
-				streamA.updates <- &operatorpb.FeedRIBRequest{Name: "route0", Updates: []*operatorpb.FeedRIBRequest_Update{{Route: fromA}}}
+				for range 3 {
+					streamA.updates <- &operatorpb.FeedRIBRequest{Name: "route0", Updates: []*operatorpb.FeedRIBRequest_Update{{Route: fromA}}}
+				}
 				closeStreamA()
 				require.NoError(t, groupA.Wait(), "A's FeedRIB call must end cleanly despite the rejected message")
 
-				require.Equal(t, 2, streamA.recvCount, "a rejected message must end the stream before the next receive")
+				synctest.Wait()
+				require.GreaterOrEqual(t, streamA.recvCount, 2)
+				require.LessOrEqual(t, streamA.recvCount, 4, "at most two messages may be read ahead")
 				require.Equal(t, onChangedBefore+1, onChangedCount.Load(),
 					"A's rejected message must not wake the reconcile loop itself, only its own stream-end epilogue may")
 
@@ -1139,7 +1349,7 @@ func Test_RouteService_FeedRIB_VPNRoutesGoToMPLSRIB(t *testing.T) {
 		WithRouteServiceOnRIBUpdate(func(n int) { updates += n }),
 	)
 
-	stream := &feedRIBTestStream{updates: []*operatorpb.FeedRIBRequest{
+	stream := &feedRIBTestStream{ctx: t.Context(), updates: []*operatorpb.FeedRIBRequest{
 		mplsUpdate(t, "10.0.0.0/24", "192.0.2.1", 100),
 		{
 			Name: "route0",
@@ -1248,7 +1458,7 @@ func Test_RouteService_FeedRIB_FlushReportsOnlyChangedKind(t *testing.T) {
 				require.NoError(t, svc.Close())
 			}()
 
-			require.NoError(t, svc.FeedRIB(&feedRIBTestStream{updates: tc.updates}))
+			require.NoError(t, svc.FeedRIB(&feedRIBTestStream{ctx: t.Context(), updates: tc.updates}))
 			require.Equal(t, tc.l3Changes, l3Changes, "L3 changes, the end of the stream included")
 			require.Equal(t, tc.mplsChanges, mplsChanges, "MPLS changes, the end of the stream included")
 		})
@@ -1261,7 +1471,7 @@ func Test_RouteService_FeedRIB_FlushReportsOnlyChangedKind(t *testing.T) {
 func Test_RouteService_FeedRIB_VPNLabelOutOfRangeWithdraws(t *testing.T) {
 	svc := NewRouteService(neigh.NewNeighTable())
 
-	stream := &feedRIBTestStream{updates: []*operatorpb.FeedRIBRequest{
+	stream := &feedRIBTestStream{ctx: t.Context(), updates: []*operatorpb.FeedRIBRequest{
 		mplsUpdate(t, "10.0.0.0/24", "192.0.2.1", 100),
 		mplsUpdate(t, "10.0.0.0/24", "192.0.2.1", 1<<20),
 	}}
@@ -1277,7 +1487,7 @@ func Test_RouteService_FeedRIB_SupersededSessionVPNRouteRejected(t *testing.T) {
 	svc := NewRouteService(neigh.NewNeighTable(), WithRouteServiceRIBTTL(time.Hour))
 	t.Cleanup(func() { require.NoError(t, svc.Close()) })
 
-	older := &channelFeedRIBStream{updates: make(chan *operatorpb.FeedRIBRequest, 2)}
+	older := newChannelFeedRIBStream(t.Context(), 2)
 	var workers errgroup.Group
 	workers.Go(func() error {
 		return svc.FeedRIB(older)
@@ -1288,12 +1498,13 @@ func Test_RouteService_FeedRIB_SupersededSessionVPNRouteRejected(t *testing.T) {
 		return ok && len(mplsRib.Best()) == 1
 	}, time.Second, time.Millisecond)
 
-	newer := &feedRIBTestStream{updates: []*operatorpb.FeedRIBRequest{
+	newer := &feedRIBTestStream{ctx: t.Context(), updates: []*operatorpb.FeedRIBRequest{
 		mplsUpdate(t, "10.1.0.0/24", "192.0.2.2", 200),
 	}}
 	require.NoError(t, svc.FeedRIB(newer))
 
 	older.updates <- mplsUpdate(t, "10.2.0.0/24", "192.0.2.3", 300)
+	close(older.updates)
 	require.NoError(t, workers.Wait())
 
 	require.ElementsMatch(t, []netip.Prefix{
@@ -1309,7 +1520,7 @@ func Test_RouteService_FeedRIB_EndedSessionVPNRoutesCleanedUp(t *testing.T) {
 		svc := NewRouteService(neigh.NewNeighTable(), WithRouteServiceRIBTTL(time.Minute))
 		t.Cleanup(func() { require.NoError(t, svc.Close()) })
 
-		stream := &feedRIBTestStream{updates: []*operatorpb.FeedRIBRequest{
+		stream := &feedRIBTestStream{ctx: t.Context(), updates: []*operatorpb.FeedRIBRequest{
 			mplsUpdate(t, "10.0.0.0/24", "192.0.2.1", 100),
 		}}
 		require.NoError(t, svc.FeedRIB(stream))
