@@ -108,8 +108,8 @@ build_eth_ip6(struct packet *p, uint16_t headroom) {
 	ip6->payload_len = rte_cpu_to_be_16(INNER_PAYLOAD_LEN);
 	ip6->proto = IPPROTO_UDP;
 	ip6->hop_limits = INNER_TTL;
-	memcpy(ip6->src_addr, inner_src6, NET6_LEN);
-	memcpy(ip6->dst_addr, inner_dst6, NET6_LEN);
+	memcpy(ip6->src_addr.a, inner_src6, NET6_LEN);
+	memcpy(ip6->dst_addr.a, inner_dst6, NET6_LEN);
 
 	memcpy(ip6 + 1, inner_payload, INNER_PAYLOAD_LEN);
 
@@ -397,11 +397,11 @@ test_v6_in_v4(void) {
 
 	struct rte_ipv6_hdr *inner = (struct rte_ipv6_hdr *)(gre + 1);
 	TEST_ASSERT(
-		memcmp(inner->src_addr, inner_src6, NET6_LEN) == 0,
+		memcmp(inner->src_addr.a, inner_src6, NET6_LEN) == 0,
 		"inner src preserved"
 	);
 	TEST_ASSERT(
-		memcmp(inner->dst_addr, inner_dst6, NET6_LEN) == 0,
+		memcmp(inner->dst_addr.a, inner_dst6, NET6_LEN) == 0,
 		"inner dst preserved"
 	);
 	TEST_ASSERT_SUCCESS(
@@ -470,10 +470,12 @@ test_v4_in_v6(void) {
 		"payload_len = gre + inner"
 	);
 	TEST_ASSERT(
-		memcmp(outer->src_addr, outer_src6, NET6_LEN) == 0, "outer src"
+		memcmp(outer->src_addr.a, outer_src6, NET6_LEN) == 0,
+		"outer src"
 	);
 	TEST_ASSERT(
-		memcmp(outer->dst_addr, outer_dst6, NET6_LEN) == 0, "outer dst"
+		memcmp(outer->dst_addr.a, outer_dst6, NET6_LEN) == 0,
+		"outer dst"
 	);
 
 	struct rte_gre_hdr *gre = pkt_gre_after_ip6(&p);
@@ -546,10 +548,12 @@ test_v6_in_v6(void) {
 		"payload_len = gre + inner"
 	);
 	TEST_ASSERT(
-		memcmp(outer->src_addr, outer_src6, NET6_LEN) == 0, "outer src"
+		memcmp(outer->src_addr.a, outer_src6, NET6_LEN) == 0,
+		"outer src"
 	);
 	TEST_ASSERT(
-		memcmp(outer->dst_addr, outer_dst6, NET6_LEN) == 0, "outer dst"
+		memcmp(outer->dst_addr.a, outer_dst6, NET6_LEN) == 0,
+		"outer dst"
 	);
 
 	struct rte_gre_hdr *gre = pkt_gre_after_ip6(&p);
@@ -562,11 +566,11 @@ test_v6_in_v6(void) {
 
 	struct rte_ipv6_hdr *inner = (struct rte_ipv6_hdr *)(gre + 1);
 	TEST_ASSERT(
-		memcmp(inner->src_addr, inner_src6, NET6_LEN) == 0,
+		memcmp(inner->src_addr.a, inner_src6, NET6_LEN) == 0,
 		"inner src preserved"
 	);
 	TEST_ASSERT(
-		memcmp(inner->dst_addr, inner_dst6, NET6_LEN) == 0,
+		memcmp(inner->dst_addr.a, inner_dst6, NET6_LEN) == 0,
 		"inner dst preserved"
 	);
 	TEST_ASSERT_SUCCESS(

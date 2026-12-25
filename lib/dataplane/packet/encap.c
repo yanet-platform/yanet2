@@ -376,7 +376,7 @@ packet_ip4_encap_gre(
 	struct {
 		struct rte_ipv4_hdr ip;
 		struct rte_gre_hdr gre;
-	} __rte_packed outer;
+	} outer;
 
 	memset(&outer.gre, 0, sizeof(outer.gre));
 
@@ -411,12 +411,12 @@ packet_ip6_encap_gre(
 	struct {
 		struct rte_ipv6_hdr ip;
 		struct rte_gre_hdr gre;
-	} __rte_packed outer;
+	} outer;
 
 	memset(&outer.gre, 0, sizeof(outer.gre));
 
-	rte_memcpy(&outer.ip.src_addr, src, NET6_LEN);
-	rte_memcpy(&outer.ip.dst_addr, dst, NET6_LEN);
+	rte_memcpy(&outer.ip.src_addr.a, src, NET6_LEN);
+	rte_memcpy(&outer.ip.dst_addr.a, dst, NET6_LEN);
 
 	int inner_size = fill_outer_ip6_from_inner(&outer.ip, packet);
 	if (inner_size < 0) {

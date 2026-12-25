@@ -24,7 +24,7 @@ FILTER_ATTR_QUERY_FUNC(net6_dst)(
 			packets[idx]->network_header.offset
 		);
 
-		const uint8_t *daddr = (const uint8_t *)ipv6_hdr->dst_addr;
+		const uint8_t *daddr = ipv6_hdr->dst_addr.a;
 
 		uint32_t hi = lpm8_lookup(&c->hi, daddr);
 		uint32_t lo = lpm8_lookup(&c->lo, daddr + 8);
@@ -47,7 +47,7 @@ FILTER_ATTR_QUERY_FUNC(net6_src)(
 			packets[idx]->network_header.offset
 		);
 
-		const uint8_t *saddr = (const uint8_t *)ipv6_hdr->src_addr;
+		const uint8_t *saddr = ipv6_hdr->src_addr.a;
 
 		uint32_t hi = lpm8_lookup(&c->hi, saddr);
 		uint32_t lo = lpm8_lookup(&c->lo, saddr + 8);

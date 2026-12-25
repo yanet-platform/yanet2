@@ -331,8 +331,8 @@ generate_packet_info(
 		);
 		ip6->proto = proto;
 		ip6->hop_limits = 64;
-		memcpy(ip6->src_addr, src_ip, 16);
-		memcpy(ip6->dst_addr, dst_ip, 16);
+		memcpy(ip6->src_addr.a, src_ip, 16);
+		memcpy(ip6->dst_addr.a, dst_ip, 16);
 
 		// Fill L4 header
 		if (proto == IPPROTO_UDP) {

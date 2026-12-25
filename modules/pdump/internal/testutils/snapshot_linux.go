@@ -2,7 +2,6 @@ package testutils
 
 /*
 #cgo CFLAGS: -I../../../../
-#cgo LDFLAGS: -Wl,--wrap=rte_zmalloc
 #cgo LDFLAGS: -Wl,-E
 #include <stdlib.h>
 #include "snapshot.h"

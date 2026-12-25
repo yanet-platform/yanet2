@@ -68,17 +68,6 @@ pdump_test_set_worker_time(struct agent *agent, uint64_t timestamp) {
 	__atomic_store_n(&worker->current_time, timestamp, __ATOMIC_RELAXED);
 }
 
-// Match the native BPF allocator's ABI without requiring an EAL heap.
-//
-// The production Go-host shim takes one argument, but the converter calls the
-// three-argument DPDK ABI. Its result is released by the production libc free.
-void *
-__wrap_rte_zmalloc(const char *type, size_t size, unsigned alignment) {
-	(void)type;
-	(void)alignment;
-	return calloc(1, size);
-}
-
 int
 pdump_test_read_rate(
 	struct agent *agent,

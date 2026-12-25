@@ -8,6 +8,7 @@
 #include <rte_eal.h>
 #include <rte_errno.h>
 #include <rte_ether.h>
+#include <rte_pci.h>
 
 #include <rte_eth_ring.h>
 #include <rte_ethdev.h>
@@ -177,6 +178,17 @@ dpdk_add_ring_port(const char *port_name) {
 	return 0;
 }
 
+const char *
+dpdk_port_lookup_name(const char *name, char *canonical, size_t size) {
+	struct rte_pci_addr addr;
+
+	if (rte_pci_addr_parse(name, &addr) != 0) {
+		return name;
+	}
+	rte_pci_device_name(&addr, canonical, size);
+	return canonical;
+}
+
 int
 dpdk_port_init(
 	const char *name,
@@ -188,7 +200,11 @@ dpdk_port_init(
 	uint16_t max_lro_packet_size
 ) {
 	int rc;
-	if ((rc = rte_eth_dev_get_port_by_name(name, port_id))) {
+	char canonical[PCI_PRI_STR_SIZE];
+	if ((rc = rte_eth_dev_get_port_by_name(
+		     dpdk_port_lookup_name(name, canonical, sizeof(canonical)),
+		     port_id
+	     ))) {
 		LOG(ERROR, "failed to get port id for %s: %d", name, rc);
 		return -1;
 	}

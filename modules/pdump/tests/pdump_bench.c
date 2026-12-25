@@ -621,8 +621,8 @@ main(int argc, char **argv) {
 
 	yanet_error *err = NULL;
 	uint32_t filter_ins_count = 0;
-	struct ebpf_insn *filter_ins = pdump_test_compile_accept_ip_filter(
-		BENCH_SNAPLEN, &filter_ins_count, &err
+	struct ebpf_insn *filter_ins = pdump_test_compile_filter(
+		"ip", BENCH_SNAPLEN, &filter_ins_count, &err
 	);
 	if (filter_ins == NULL) {
 		bench_die(
@@ -631,11 +631,16 @@ main(int argc, char **argv) {
 		);
 	}
 
+	// The module type is loaded for the configs the fixtures publish;
+	// the handler under measurement is the one built below.
+	const char *modules[] = {"pdump"};
 	const char *objs_to_load[] = {RING_OBJECT_TYPE};
 	struct dataplane_ut_config cfg = {
 		.cp_memory = 1u << 26,
 		.dp_memory = 1u << 20,
 		.worker_count = 1,
+		.modules = modules,
+		.module_count = 1,
 		.objects_to_load = objs_to_load,
 		.objects_to_load_count = 1,
 	};

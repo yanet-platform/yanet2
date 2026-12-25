@@ -218,8 +218,8 @@ parse_ipv6_header(struct packet *packet, uint16_t *type, uint16_t *offset) {
 	}
 	*offset = (uint16_t)offset32;
 
-	packet->hash = crc32(ipv6_hdr->src_addr, 16, packet->hash);
-	packet->hash = crc32(ipv6_hdr->dst_addr, 16, packet->hash);
+	packet->hash = crc32(ipv6_hdr->src_addr.a, 16, packet->hash);
+	packet->hash = crc32(ipv6_hdr->dst_addr.a, 16, packet->hash);
 
 	*type = ext_type;
 

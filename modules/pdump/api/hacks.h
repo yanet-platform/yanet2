@@ -1,5 +1,6 @@
 #pragma once
 
+#include <rte_malloc.h>
 #include <rte_mbuf.h>
 #include <stdio.h>
 
@@ -43,9 +44,18 @@ rte_log_register_type_and_pick_level(const char *name, uint32_t level_def) {
 
 // HACK: Provide custom implementations for EAL-guarded external functions
 
+// The converter's result comes from the C heap, and the release below
+// returns it there. The alignment DPDK's callers ask for is at most the C
+// heap's.
 void *
-rte_zmalloc(size_t size) {
+rte_zmalloc(const char *type, size_t size, unsigned align) {
+	(void)type, (void)align;
 	return calloc(1, size);
+}
+
+void
+rte_free(void *ptr) {
+	free(ptr);
 }
 
 int

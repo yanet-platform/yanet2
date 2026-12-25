@@ -122,7 +122,7 @@ mirror_packet_get_net6_src_batch(
 		// packet; the absent address classifies as zero.
 		if (rte_pktmbuf_data_len(mbuf) >=
 		    packet->network_header.offset + NET6_LEN) {
-			rte_mov16(addrs + idx * NET6_LEN, ipv6_hdr->src_addr);
+			rte_mov16(addrs + idx * NET6_LEN, ipv6_hdr->src_addr.a);
 		} else {
 			memset(addrs + idx * NET6_LEN, 0, NET6_LEN);
 		}
@@ -145,7 +145,7 @@ mirror_packet_get_net6_dst_batch(
 		// packet; the absent address classifies as zero.
 		if (rte_pktmbuf_data_len(mbuf) >=
 		    packet->network_header.offset + NET6_LEN) {
-			rte_mov16(addrs + idx * NET6_LEN, ipv6_hdr->dst_addr);
+			rte_mov16(addrs + idx * NET6_LEN, ipv6_hdr->dst_addr.a);
 		} else {
 			memset(addrs + idx * NET6_LEN, 0, NET6_LEN);
 		}

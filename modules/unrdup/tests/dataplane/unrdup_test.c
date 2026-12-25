@@ -248,8 +248,8 @@ build_icmp6(
 	inner->vtc_flow = rte_cpu_to_be_32(0x6u << 28);
 	inner->proto = inner_proto;
 	inner->hop_limits = 64;
-	memcpy(inner->src_addr, inner_src, NET6_LEN);
-	memcpy(inner->dst_addr, client6, NET6_LEN);
+	memcpy(inner->src_addr.a, inner_src, NET6_LEN);
+	memcpy(inner->dst_addr.a, client6, NET6_LEN);
 
 	if (with_ext) {
 		struct yanet_ipv6_ext_2byte *ext =
@@ -288,8 +288,8 @@ build_icmp6(
 	);
 	outer->proto = IPPROTO_ICMPV6;
 	outer->hop_limits = 64;
-	memcpy(outer->src_addr, router6, NET6_LEN);
-	memcpy(outer->dst_addr, vip6, NET6_LEN);
+	memcpy(outer->src_addr.a, router6, NET6_LEN);
+	memcpy(outer->dst_addr.a, vip6, NET6_LEN);
 
 	struct yanet_icmp6_hdr *icmp = (struct yanet_icmp6_hdr *)(outer + 1);
 	icmp->icmp6_type = icmp_type;
@@ -1046,10 +1046,10 @@ test_fanout_v6(void) {
 
 	TEST_ASSERT_EQUAL(outer->proto, IPPROTO_IPIP, "ipv4 in ipv6 tunnel");
 	TEST_ASSERT(
-		memcmp(outer->dst_addr, peer6, NET6_LEN) == 0, "peer address"
+		memcmp(outer->dst_addr.a, peer6, NET6_LEN) == 0, "peer address"
 	);
 	TEST_ASSERT(
-		memcmp(outer->src_addr, source6, NET6_LEN / 2) == 0,
+		memcmp(outer->src_addr.a, source6, NET6_LEN / 2) == 0,
 		"the masked half of the source is the configured prefix"
 	);
 	TEST_ASSERT_EQUAL(
@@ -1381,7 +1381,7 @@ test_fanout_v6_error(void) {
 
 	TEST_ASSERT_EQUAL(outer6->proto, IPPROTO_IPV6, "ipv6 in ipv6 tunnel");
 	TEST_ASSERT(
-		memcmp(outer6->dst_addr, peer6, NET6_LEN) == 0, "peer address"
+		memcmp(outer6->dst_addr.a, peer6, NET6_LEN) == 0, "peer address"
 	);
 	TEST_ASSERT_EQUAL(
 		packet_data_len(v6_clone),
@@ -1826,8 +1826,8 @@ build_tunneled_icmp6_ext(struct packet *packet) {
 	);
 	inner->proto = IPPROTO_HOPOPTS;
 	inner->hop_limits = 64;
-	memcpy(inner->src_addr, router6, NET6_LEN);
-	memcpy(inner->dst_addr, vip6, NET6_LEN);
+	memcpy(inner->src_addr.a, router6, NET6_LEN);
+	memcpy(inner->dst_addr.a, vip6, NET6_LEN);
 
 	struct yanet_ipv6_ext_2byte *ext =
 		(struct yanet_ipv6_ext_2byte *)(inner + 1);

@@ -493,13 +493,13 @@ build_sync_packet(
 	ipv6->hop_limits = 64;
 
 	// Source: all zeros for internal, or use fuzzer data for external
-	memset(ipv6->src_addr, 0, 16);
+	memset(ipv6->src_addr.a, 0, 16);
 
 	// Destination: ff02::1 (multicast)
-	memset(ipv6->dst_addr, 0, 16);
-	ipv6->dst_addr[0] = 0xff;
-	ipv6->dst_addr[1] = 0x02;
-	ipv6->dst_addr[15] = 0x01;
+	memset(ipv6->dst_addr.a, 0, 16);
+	ipv6->dst_addr.a[0] = 0xff;
+	ipv6->dst_addr.a[1] = 0x02;
+	ipv6->dst_addr.a[15] = 0x01;
 
 	// UDP header
 	struct rte_udp_hdr *udp = (struct rte_udp_hdr *)(ipv6 + 1);

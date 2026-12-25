@@ -68,20 +68,23 @@ dataplane_ut_new(const struct dataplane_ut_config *cfg) {
 		return NULL;
 	}
 
-	// Allocate the shared arena. calloc zeros the struct so every pointer
-	// field is NULL until explicitly set — partial-init free is safe.
 	ut->arena_size = cfg->cp_memory + cfg->dp_memory;
-	// aligned_alloc takes only a multiple of the alignment, so odd zone
-	// sizes round the allocation up; the arena keeps its own size.
-	ut->arena = aligned_alloc(64, (ut->arena_size + 63) & ~(size_t)63);
+	ut->arena = cfg->storage;
 	if (ut->arena == NULL) {
-		LOG(ERROR,
-		    "dataplane_ut_new: failed to allocate %zu-byte arena",
-		    ut->arena_size);
-		dataplane_ut_free(ut);
-		return NULL;
+		ut->owns_arena = 1;
+		// Round the allocation up to a whole cache line.
+		ut->arena =
+			aligned_alloc(64, (ut->arena_size + 63) & ~(size_t)63);
+		if (ut->arena == NULL) {
+			LOG(ERROR,
+			    "dataplane_ut_new: failed to allocate %zu-byte "
+			    "arena",
+			    ut->arena_size);
+			dataplane_ut_free(ut);
+			return NULL;
+		}
+		memset(ut->arena, 0, ut->arena_size);
 	}
-	memset(ut->arena, 0, ut->arena_size);
 	ut->shm.base = ut->arena;
 	ut->shm.size = ut->arena_size;
 
@@ -462,7 +465,7 @@ dataplane_ut_free(struct dataplane_ut *ut) {
 		memory_context_fini(&ut->dp_config->memory_context);
 	}
 
-	if (ut->arena != NULL) {
+	if (ut->owns_arena) {
 		free(ut->arena);
 		ut->arena = NULL;
 	}

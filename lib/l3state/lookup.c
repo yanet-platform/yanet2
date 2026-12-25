@@ -53,6 +53,6 @@ l3s_key_of_packet(struct packet *packet, struct l3s_key *key) {
 			packet->network_header.offset
 		);
 		key->family = 6;
-		memcpy(key->src_addr, ipv6_hdr->src_addr, 16);
+		memcpy(key->src_addr, ipv6_hdr->src_addr.a, 16);
 	}
 }

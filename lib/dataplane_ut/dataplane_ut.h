@@ -54,6 +54,10 @@ struct dataplane_ut_config {
 	// must point to exactly worker_count entries, and entry idx configures
 	// worker idx.
 	const struct dataplane_ut_worker_spec *workers;
+
+	// Optional caller-owned, zeroed, cache-line aligned arena covering
+	// both zones. The caller keeps it live until the harness is freed.
+	void *storage;
 };
 
 // Construct an in-process dataplane harness.

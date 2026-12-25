@@ -115,8 +115,8 @@ build_ip6_payload(
 	ip6->payload_len = rte_cpu_to_be_16(total_payload);
 	ip6->proto = with_fragment ? IPPROTO_FRAGMENT : IPPROTO_UDP;
 	ip6->hop_limits = TTL;
-	memcpy(ip6->src_addr, src6, NET6_LEN);
-	memcpy(ip6->dst_addr, dst6, NET6_LEN);
+	memcpy(ip6->src_addr.a, src6, NET6_LEN);
+	memcpy(ip6->dst_addr.a, dst6, NET6_LEN);
 
 	if (with_fragment) {
 		struct yanet_ipv6_ext_fragment *ext =
@@ -398,8 +398,8 @@ build_ip6_fragmented_gre_outer(struct packet *p) {
 	ip6->payload_len = rte_cpu_to_be_16(total_payload);
 	ip6->proto = IPPROTO_HOPOPTS;
 	ip6->hop_limits = TTL;
-	memcpy(ip6->src_addr, src6, NET6_LEN);
-	memcpy(ip6->dst_addr, dst6, NET6_LEN);
+	memcpy(ip6->src_addr.a, src6, NET6_LEN);
+	memcpy(ip6->dst_addr.a, dst6, NET6_LEN);
 
 	uint8_t *hbh = (uint8_t *)(ip6 + 1);
 	memset(hbh, 0, hbh_len);
@@ -619,8 +619,8 @@ test_ip6_fragment_dstopts_noninitial(void) {
 	ip6->payload_len = rte_cpu_to_be_16(total_payload);
 	ip6->proto = IPPROTO_FRAGMENT;
 	ip6->hop_limits = TTL;
-	memcpy(ip6->src_addr, src6, NET6_LEN);
-	memcpy(ip6->dst_addr, dst6, NET6_LEN);
+	memcpy(ip6->src_addr.a, src6, NET6_LEN);
+	memcpy(ip6->dst_addr.a, dst6, NET6_LEN);
 
 	struct yanet_ipv6_ext_fragment *frag =
 		(struct yanet_ipv6_ext_fragment *)(ip6 + 1);
@@ -669,8 +669,8 @@ test_ip6_fragment_dstopts_initial(void) {
 	ip6->payload_len = rte_cpu_to_be_16(total_payload);
 	ip6->proto = IPPROTO_FRAGMENT;
 	ip6->hop_limits = TTL;
-	memcpy(ip6->src_addr, src6, NET6_LEN);
-	memcpy(ip6->dst_addr, dst6, NET6_LEN);
+	memcpy(ip6->src_addr.a, src6, NET6_LEN);
+	memcpy(ip6->dst_addr.a, dst6, NET6_LEN);
 
 	struct yanet_ipv6_ext_fragment *frag =
 		(struct yanet_ipv6_ext_fragment *)(ip6 + 1);
@@ -716,8 +716,8 @@ test_ip6_hbh_then_noninitial_parses(void) {
 	ip6->payload_len = rte_cpu_to_be_16(total_payload);
 	ip6->proto = IPPROTO_HOPOPTS;
 	ip6->hop_limits = TTL;
-	memcpy(ip6->src_addr, src6, NET6_LEN);
-	memcpy(ip6->dst_addr, dst6, NET6_LEN);
+	memcpy(ip6->src_addr.a, src6, NET6_LEN);
+	memcpy(ip6->dst_addr.a, dst6, NET6_LEN);
 
 	uint8_t *hbh = (uint8_t *)(ip6 + 1);
 	memset(hbh, 0, hbh_len);

@@ -244,7 +244,7 @@ pdump_module_config_set_filter(
 	if (params->nb_xsym != 0) {
 		// params are allocated in contiguous memory for the struct
 		// and for the instructions
-		free(params);
+		rte_free(params);
 		pdump_log(
 			RTE_LOG_ERR, "eBPF external symbols are not supported"
 		);
@@ -261,7 +261,7 @@ pdump_module_config_set_filter(
 	// descriptor around it.
 	struct rte_bpf *bpf_on_heap = rte_bpf_load(params);
 	if (bpf_on_heap == NULL) {
-		free(params);
+		rte_free(params);
 		pdump_log(RTE_LOG_ERR, "failed to load bpf");
 		errno = per_lcore__rte_errno;
 		return -1;
@@ -272,7 +272,7 @@ pdump_module_config_set_filter(
 	size_t ins_size = (size_t)ins_count * sizeof(struct ebpf_insn);
 	struct ebpf_insn *ins = memory_balloc(&agent->memory_context, ins_size);
 	if (ins == NULL) {
-		free(params);
+		rte_free(params);
 		pdump_log(
 			RTE_LOG_ERR, "failed to ballocate memory for eBPF code"
 		);
@@ -280,7 +280,7 @@ pdump_module_config_set_filter(
 		return -1;
 	}
 	memcpy(ins, params->ins, ins_size);
-	free(params);
+	rte_free(params);
 
 	if (pdump_module_config_update_filter_str(module, filter) == -1) {
 		memory_bfree(&agent->memory_context, ins, ins_size);

@@ -95,6 +95,7 @@ mod attach;
 pub mod batch;
 pub mod cx;
 pub mod fields;
+mod mbuf;
 pub mod module;
 pub mod object;
 mod rt;

@@ -236,9 +236,9 @@ l3b_icmp_echo_reply(struct packet *packet) {
 			rte_cpu_to_be_16((uint16_t)RTE_ICMP6_ECHO_REPLY << 8);
 
 		uint8_t tmp[16];
-		memcpy(tmp, ip6->src_addr, sizeof(tmp));
-		memcpy(ip6->src_addr, ip6->dst_addr, sizeof(tmp));
-		memcpy(ip6->dst_addr, tmp, sizeof(tmp));
+		memcpy(tmp, ip6->src_addr.a, sizeof(tmp));
+		memcpy(ip6->src_addr.a, ip6->dst_addr.a, sizeof(tmp));
+		memcpy(ip6->dst_addr.a, tmp, sizeof(tmp));
 		ip6->hop_limits = 65;
 
 		uint16_t sum = l3b_csum_add(~icmp6->icmp6_cksum, ~before);

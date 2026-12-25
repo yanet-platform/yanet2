@@ -134,7 +134,7 @@ is_fw_state_sync_packet(
 		const struct fwstate_sync_listen_endpoint *listener =
 			&listeners[idx];
 		if (udp_hdr->dst_port == listener->port &&
-		    memcmp(ipv6_hdr->dst_addr, listener->dst_addr, 16) == 0) {
+		    memcmp(ipv6_hdr->dst_addr.a, listener->dst_addr, 16) == 0) {
 			listener_matched = true;
 			break;
 		}

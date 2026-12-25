@@ -65,11 +65,19 @@ fwstate_fill_sync_frame(
 		sync_frame->addr_type = FW_STATE_ADDR_TYPE_IP6;
 		// Swap src/dst for EGRESS to match initial 5-tuple
 		if (direction == SYNC_EGRESS) {
-			rte_memcpy(sync_frame->src_ip6, ipv6_hdr->dst_addr, 16);
-			rte_memcpy(sync_frame->dst_ip6, ipv6_hdr->src_addr, 16);
+			rte_memcpy(
+				sync_frame->src_ip6, ipv6_hdr->dst_addr.a, 16
+			);
+			rte_memcpy(
+				sync_frame->dst_ip6, ipv6_hdr->src_addr.a, 16
+			);
 		} else {
-			rte_memcpy(sync_frame->src_ip6, ipv6_hdr->src_addr, 16);
-			rte_memcpy(sync_frame->dst_ip6, ipv6_hdr->dst_addr, 16);
+			rte_memcpy(
+				sync_frame->src_ip6, ipv6_hdr->src_addr.a, 16
+			);
+			rte_memcpy(
+				sync_frame->dst_ip6, ipv6_hdr->dst_addr.a, 16
+			);
 		}
 		sync_frame->flow_id6 =
 			rte_be_to_cpu_32(ipv6_hdr->vtc_flow) & 0x000FFFFF;
@@ -244,8 +252,8 @@ fwstate_sync_set_destination(
 	struct rte_ipv6_hdr *ipv6_hdr = rte_pktmbuf_mtod_offset(
 		mbuf, struct rte_ipv6_hdr *, packet->network_header.offset
 	);
-	rte_memcpy(ipv6_hdr->src_addr, src_addr, 16);
-	rte_memcpy(ipv6_hdr->dst_addr, dst_addr, 16);
+	rte_memcpy(ipv6_hdr->src_addr.a, src_addr, 16);
+	rte_memcpy(ipv6_hdr->dst_addr.a, dst_addr, 16);
 
 	struct rte_udp_hdr *udp_hdr = rte_pktmbuf_mtod_offset(
 		mbuf, struct rte_udp_hdr *, packet->transport_header.offset

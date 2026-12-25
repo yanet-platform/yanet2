@@ -245,6 +245,18 @@ if (cc.get_id() == 'clang' and b_sanitize.contains('undefined')
   )
 endif
 
+# The undefined behaviour checks leave alignment out: the base declares the
+# packet headers two bytes aligned, and the dataplane reads them where a
+# packet puts them, odd offsets included.
+#
+# The check would stop the helper at the first such header, in the dataplane
+# or in an inline function of the base it calls, and nothing can exempt the
+# header types alone. Every C source goes without it, the fuzzing build
+# included, until the headers are read through views aligned to a byte.
+if yanet_sanitizers.contains('undefined')
+  add_global_arguments('-fno-sanitize=alignment', language: 'c')
+endif
+
 libdpdk = subproject(
   'dpdk',
   default_options: libdpdk_default_options,

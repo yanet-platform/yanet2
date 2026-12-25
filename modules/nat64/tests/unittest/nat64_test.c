@@ -120,7 +120,7 @@ static struct {
 		uint32_t ip4;	 /**< IPv4 address in network byte order */
 		uint32_t ip6[4]; /**< IPv6 address as 4 32-bit segments */
 	} mapping[8];		 /**< Array of address mappings */
-} __rte_packed config_data =
+} config_data =
 	{.count = 8,
 	 .mapping = {
 		 {
@@ -1276,11 +1276,11 @@ compare_ipv6_headers(struct rte_ipv6_hdr *ipv6_hdr, struct upkt *upkt) {
 		RTE_LOG(ERR,
 			NAT64_TEST,
 			"UPKT: " IPv6_BYTES_FMT "\n",
-			IPv6_BYTES(upkt->ip.ipv6.src_addr));
+			IPv6_BYTES(upkt->ip.ipv6.src_addr.a));
 		RTE_LOG(ERR,
 			NAT64_TEST,
 			"MBUF: " IPv6_BYTES_FMT "\n",
-			IPv6_BYTES(ipv6_hdr->src_addr));
+			IPv6_BYTES(ipv6_hdr->src_addr.a));
 	}
 
 	if (memcmp(&ipv6_hdr->dst_addr,
@@ -1293,11 +1293,11 @@ compare_ipv6_headers(struct rte_ipv6_hdr *ipv6_hdr, struct upkt *upkt) {
 		RTE_LOG(ERR,
 			NAT64_TEST,
 			"UPKT: " IPv6_BYTES_FMT "\n",
-			IPv6_BYTES(upkt->ip.ipv6.dst_addr));
+			IPv6_BYTES(upkt->ip.ipv6.dst_addr.a));
 		RTE_LOG(ERR,
 			NAT64_TEST,
 			"MBUF: " IPv6_BYTES_FMT "\n",
-			IPv6_BYTES(ipv6_hdr->dst_addr));
+			IPv6_BYTES(ipv6_hdr->dst_addr.a));
 	}
 
 	if (ipv6_hdr->payload_len != upkt->ip.ipv6.payload_len) {
@@ -2395,7 +2395,7 @@ append_test_cases_from_mappings(struct test_case **test_case) {
 				{
 					.hop_limits = DEFAULT_TTL,
 					.proto = IPPROTO_UDP,
-					.src_addr = {0},
+					.src_addr.a = {0},
 					.vtc_flow = RTE_BE32(0x60000000),
 					.payload_len = RTE_BE16(
 						sizeof(struct rte_udp_hdr) + 10
@@ -2420,7 +2420,7 @@ append_test_cases_from_mappings(struct test_case **test_case) {
 		);
 
 		SET_IPV4_MAPPED_IPV6(
-			&pkt_expected.ip.ipv6.src_addr,
+			&pkt_expected.ip.ipv6.src_addr.a,
 			ADDR_OF(&nat64_config->prefixes.prefixes)[0].prefix,
 			&outer_ip4
 		);
@@ -2430,14 +2430,14 @@ append_test_cases_from_mappings(struct test_case **test_case) {
 			1023,
 			"v4 -> v6 " IPv4_BYTES_FMT " -> " IPv6_BYTES_FMT,
 			IPv4_BYTES(RTE_BE32(outer_ip4)),
-			IPv6_BYTES(pkt_expected.ip.ipv6.dst_addr)
+			IPv6_BYTES(pkt_expected.ip.ipv6.dst_addr.a)
 		);
 		append_test_case(test_case, pkt, pkt_expected, buf);
 		snprintf(
 			buf,
 			1023,
 			"v6 -> v4 " IPv6_BYTES_FMT " -> " IPv4_BYTES_FMT,
-			IPv6_BYTES(pkt_expected.ip.ipv6.src_addr),
+			IPv6_BYTES(pkt_expected.ip.ipv6.src_addr.a),
 			IPv4_BYTES(RTE_BE32(outer_ip4))
 		);
 		// Swap src and dst ip for the second test case
@@ -2567,7 +2567,7 @@ create_icmp_packet(
 				16
 			);
 			SET_IPV4_MAPPED_IPV6(
-				&pkt->ip.ipv6.src_addr, prefix, &outer_ip4
+				&pkt->ip.ipv6.src_addr.a, prefix, &outer_ip4
 			);
 		} else {
 			rte_memcpy(
@@ -2576,7 +2576,7 @@ create_icmp_packet(
 				16
 			);
 			SET_IPV4_MAPPED_IPV6(
-				&pkt->ip.ipv6.dst_addr, prefix, &outer_ip4
+				&pkt->ip.ipv6.dst_addr.a, prefix, &outer_ip4
 			);
 		}
 	} else {
@@ -2672,12 +2672,12 @@ create_icmp_packet(
 			ip6->hop_limits = 64;
 			rte_memcpy(
 				&ip6->src_addr,
-				pkt->ip.ipv6.dst_addr,
+				pkt->ip.ipv6.dst_addr.a,
 				sizeof(struct in6_addr)
 			);
 			rte_memcpy(
 				&ip6->dst_addr,
-				pkt->ip.ipv6.src_addr,
+				pkt->ip.ipv6.src_addr.a,
 				sizeof(struct in6_addr)
 			);
 
@@ -3786,7 +3786,7 @@ append_test_cases_from_mappings_icmp_more(struct test_case **test_case) {
 				sizeof(buf_name),
 				"%s " IPv6_BYTES_FMT " -> v4",
 				info->name,
-				IPv6_BYTES(pkt_v6->ip.ipv6.src_addr)
+				IPv6_BYTES(pkt_v6->ip.ipv6.src_addr.a)
 			);
 			append_test_case(test_case, *pkt_v6, *pkt_v4, buf_name);
 		}
@@ -3891,7 +3891,7 @@ append_test_cases_from_mappings_icmp(struct test_case **test_case) {
 				{
 					.hop_limits = DEFAULT_TTL,
 					.proto = IPPROTO_ICMPV6,
-					.src_addr = {0},
+					.src_addr.a = {0},
 					.vtc_flow = RTE_BE32(0x60000000),
 					.payload_len = RTE_BE16(
 						sizeof(struct icmp6_hdr) + 10
@@ -3911,7 +3911,7 @@ append_test_cases_from_mappings_icmp(struct test_case **test_case) {
 			16
 		);
 		SET_IPV4_MAPPED_IPV6(
-			&pkt_expected.ip.ipv6.src_addr,
+			&pkt_expected.ip.ipv6.src_addr.a,
 			ADDR_OF(&nat64_config->prefixes.prefixes)[0].prefix,
 			&outer_ip4
 		);
@@ -3921,7 +3921,7 @@ append_test_cases_from_mappings_icmp(struct test_case **test_case) {
 			1023,
 			"v4 -> v6 " IPv4_BYTES_FMT " -> " IPv6_BYTES_FMT,
 			IPv4_BYTES_LE(outer_ip4),
-			IPv6_BYTES(pkt_expected.ip.ipv6.dst_addr)
+			IPv6_BYTES(pkt_expected.ip.ipv6.dst_addr.a)
 		);
 		append_test_case(test_case, pkt, pkt_expected, buf);
 
@@ -3929,7 +3929,7 @@ append_test_cases_from_mappings_icmp(struct test_case **test_case) {
 			buf,
 			1023,
 			"v6 -> v4 " IPv6_BYTES_FMT " -> " IPv4_BYTES_FMT,
-			IPv6_BYTES(pkt_expected.ip.ipv6.src_addr),
+			IPv6_BYTES(pkt_expected.ip.ipv6.src_addr.a),
 			IPv4_BYTES_LE(outer_ip4)
 		);
 		// Swap src and dst ip for the second test case
@@ -4072,7 +4072,7 @@ test_nat64_udp_checksum() {
 		&pkt_expected.ip.ipv6.dst_addr, config_data.mapping[0].ip6, 16
 	);
 	SET_IPV4_MAPPED_IPV6(
-		&pkt_expected.ip.ipv6.src_addr,
+		&pkt_expected.ip.ipv6.src_addr.a,
 		ADDR_OF(&nat64_config->prefixes.prefixes)[0].prefix,
 		&outer_ip4
 	);
@@ -4296,7 +4296,7 @@ append_test_cases_unknown_handling(struct test_case **test_case) {
 			 .hop_limits = DEFAULT_TTL,
 			 // Unknown prefix 2001:db9::/96 (different from
 			 // configured 2001:db8::/96)
-			 .src_addr =
+			 .src_addr.a =
 				 {0x20,
 				  0x01,
 				  0x0d,
@@ -4313,7 +4313,7 @@ append_test_cases_unknown_handling(struct test_case **test_case) {
 				  0,
 				  0,
 				  1},
-			 .dst_addr =
+			 .dst_addr.a =
 				 {0x20,
 				  0x01,
 				  0x0d,
@@ -4710,7 +4710,7 @@ append_test_cases_from_mappings_tcp(struct test_case **test_case) {
 			16
 		);
 		SET_IPV4_MAPPED_IPV6(
-			&pkt_expected.ip.ipv6.src_addr,
+			&pkt_expected.ip.ipv6.src_addr.a,
 			ADDR_OF(&nat64_config->prefixes.prefixes)[0].prefix,
 			&outer_ip4
 		);
@@ -4721,7 +4721,7 @@ append_test_cases_from_mappings_tcp(struct test_case **test_case) {
 			1023,
 			"v4 -> v6 " IPv4_BYTES_FMT " -> " IPv6_BYTES_FMT,
 			IPv4_BYTES_LE(outer_ip4),
-			IPv6_BYTES(pkt_expected.ip.ipv6.dst_addr)
+			IPv6_BYTES(pkt_expected.ip.ipv6.dst_addr.a)
 		);
 		append_test_case(test_case, pkt, pkt_expected, buf);
 
@@ -4729,7 +4729,7 @@ append_test_cases_from_mappings_tcp(struct test_case **test_case) {
 			buf,
 			1023,
 			"v6 -> v4 " IPv6_BYTES_FMT " -> " IPv4_BYTES_FMT,
-			IPv6_BYTES(pkt_expected.ip.ipv6.src_addr),
+			IPv6_BYTES(pkt_expected.ip.ipv6.src_addr.a),
 			IPv4_BYTES_LE(outer_ip4)
 		);
 
@@ -5049,7 +5049,9 @@ test_nat64_icmp_embedded_overflow(void) {
 		0x00
 	};
 	SET_IPV4_MAPPED_IPV6(
-		&outer_ipv6->dst_addr, outer_prefix, &config_data.mapping[0].ip4
+		&outer_ipv6->dst_addr.a,
+		outer_prefix,
+		&config_data.mapping[0].ip4
 	);
 
 	// ICMPv6 Destination Unreachable header
@@ -5081,7 +5083,7 @@ test_nat64_icmp_embedded_overflow(void) {
 		0x00
 	};
 	SET_IPV4_MAPPED_IPV6(
-		&embedded_ipv6->src_addr,
+		&embedded_ipv6->src_addr.a,
 		embed_prefix,
 		&config_data.mapping[0].ip4
 	);
@@ -5496,7 +5498,7 @@ test_nat64_icmp_v6tov4_empty_embedded_transport(void) {
 	};
 	uint8_t prefix[12] = {0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0};
 	SET_IPV4_MAPPED_IPV6(
-		&emb_ipv6.src_addr, prefix, &config_data.mapping[0].ip4
+		&emb_ipv6.src_addr.a, prefix, &config_data.mapping[0].ip4
 	);
 	rte_memcpy(&emb_ipv6.dst_addr, &config_data.mapping[1].ip6, 16);
 
@@ -5529,7 +5531,7 @@ test_nat64_icmp_v6tov4_empty_embedded_transport(void) {
 	};
 	rte_memcpy(&pkt.ip.ipv6.src_addr, &config_data.mapping[0].ip6, 16);
 	SET_IPV4_MAPPED_IPV6(
-		&pkt.ip.ipv6.dst_addr, prefix, &config_data.mapping[0].ip4
+		&pkt.ip.ipv6.dst_addr.a, prefix, &config_data.mapping[0].ip4
 	);
 
 	TEST_ASSERT_SUCCESS(
@@ -5936,7 +5938,7 @@ test_nat64_icmp_v6tov4_truncated_embedded_tcp(void) {
 	embedded.hdr.hop_limits = 64;
 	uint8_t prefix[12] = {0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0};
 	SET_IPV4_MAPPED_IPV6(
-		&embedded.hdr.src_addr, prefix, &config_data.mapping[0].ip4
+		&embedded.hdr.src_addr.a, prefix, &config_data.mapping[0].ip4
 	);
 	rte_memcpy(&embedded.hdr.dst_addr, &config_data.mapping[1].ip6, 16);
 
@@ -5969,7 +5971,7 @@ test_nat64_icmp_v6tov4_truncated_embedded_tcp(void) {
 	};
 	rte_memcpy(&pkt.ip.ipv6.src_addr, &config_data.mapping[0].ip6, 16);
 	SET_IPV4_MAPPED_IPV6(
-		&pkt.ip.ipv6.dst_addr, prefix, &config_data.mapping[0].ip4
+		&pkt.ip.ipv6.dst_addr.a, prefix, &config_data.mapping[0].ip4
 	);
 
 	TEST_ASSERT_SUCCESS(
@@ -6156,7 +6158,7 @@ test_nat64_icmp_v6tov4_nested_icmp_zero_payload(void) {
 	};
 	uint8_t prefix[12] = {0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0};
 	SET_IPV4_MAPPED_IPV6(
-		&emb_ipv6.src_addr, prefix, &config_data.mapping[0].ip4
+		&emb_ipv6.src_addr.a, prefix, &config_data.mapping[0].ip4
 	);
 	rte_memcpy(&emb_ipv6.dst_addr, &config_data.mapping[1].ip6, 16);
 
@@ -6189,7 +6191,7 @@ test_nat64_icmp_v6tov4_nested_icmp_zero_payload(void) {
 	};
 	rte_memcpy(&pkt.ip.ipv6.src_addr, &config_data.mapping[0].ip6, 16);
 	SET_IPV4_MAPPED_IPV6(
-		&pkt.ip.ipv6.dst_addr, prefix, &config_data.mapping[0].ip4
+		&pkt.ip.ipv6.dst_addr.a, prefix, &config_data.mapping[0].ip4
 	);
 
 	TEST_ASSERT_SUCCESS(
@@ -6279,7 +6281,7 @@ test_nat64_icmp_v6tov4_nontransport_embedded_translated(void) {
 	};
 	uint8_t prefix[12] = {0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0};
 	SET_IPV4_MAPPED_IPV6(
-		&embedded.src_addr, prefix, &config_data.mapping[0].ip4
+		&embedded.src_addr.a, prefix, &config_data.mapping[0].ip4
 	);
 	rte_memcpy(&embedded.dst_addr, &config_data.mapping[1].ip6, 16);
 
@@ -6312,7 +6314,7 @@ test_nat64_icmp_v6tov4_nontransport_embedded_translated(void) {
 	};
 	rte_memcpy(&pkt.ip.ipv6.src_addr, &config_data.mapping[0].ip6, 16);
 	SET_IPV4_MAPPED_IPV6(
-		&pkt.ip.ipv6.dst_addr, prefix, &config_data.mapping[0].ip4
+		&pkt.ip.ipv6.dst_addr.a, prefix, &config_data.mapping[0].ip4
 	);
 
 	TEST_ASSERT_SUCCESS(

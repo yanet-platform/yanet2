@@ -169,8 +169,8 @@ impl CFlags {
         &self.warnings
     }
 
-    /// The sanitizer options of the dataplane's C sources, for the shim of a
-    /// Rust build that is sanitized itself.
+    /// The sanitizer options of the dataplane's C sources, the checks switched
+    /// off among them, for the shim of a Rust build that is sanitized itself.
     ///
     /// The block allocator lays out red zones when its C is instrumented, so
     /// the shim's inline copy of it must be instrumented too; an
@@ -245,7 +245,7 @@ fn reduce(directory: &Path, tokens: impl Iterator<Item = String>) -> (Vec<String
         let Some((option, joined)) = option else {
             if ABI_OPTIONS.iter().any(|&option| token.starts_with(option)) {
                 args.push(token);
-            } else if token.starts_with("-fsanitize=") {
+            } else if token.starts_with("-fsanitize=") || token.starts_with("-fno-sanitize=") {
                 sanitizers.push(token);
             } else if token.starts_with("-W") && !TOOL_OPTIONS.iter().any(|tool| token.starts_with(tool)) {
                 warnings.push(token);

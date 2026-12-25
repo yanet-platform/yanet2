@@ -20,6 +20,7 @@ use crate::{
     dp::{
         attach::{DeviceTarget, ModuleEctx, PacketFront, PhysicalPort, WorkerRef},
         cx::Cx,
+        mbuf,
         module::Module,
     },
 };
@@ -598,12 +599,12 @@ unsafe fn concat(dst: *mut bindings::packet_list, src: *mut bindings::packet_lis
 unsafe fn grow_front(mbuf: *mut bindings::rte_mbuf, len: u16) -> bool {
     // SAFETY: guaranteed by the caller.
     unsafe {
-        if usize::from((*mbuf).data_off) < size_of::<bindings::packet>() + usize::from(len) {
+        if usize::from(*mbuf::data_off(mbuf)) < size_of::<bindings::packet>() + usize::from(len) {
             return false;
         }
-        (*mbuf).data_off -= len;
-        (*mbuf).data_len += len;
-        (*mbuf).pkt_len += u32::from(len);
+        *mbuf::data_off(mbuf) -= len;
+        *mbuf::data_len(mbuf) += len;
+        *mbuf::pkt_len(mbuf) += u32::from(len);
     }
     true
 }
@@ -619,8 +620,8 @@ unsafe fn segment(mbuf: *mut bindings::rte_mbuf) -> (*mut u8, usize) {
     // SAFETY: guaranteed by the caller.
     unsafe {
         (
-            (*mbuf).buf_addr.cast::<u8>().add(usize::from((*mbuf).data_off)),
-            usize::from((*mbuf).data_len),
+            (*mbuf).buf_addr.cast::<u8>().add(usize::from(*mbuf::data_off(mbuf))),
+            usize::from(*mbuf::data_len(mbuf)),
         )
     }
 }
@@ -642,10 +643,9 @@ unsafe fn segments<'a>(mbuf: *mut bindings::rte_mbuf) -> impl Iterator<Item = &'
         // SAFETY: a segment of a valid chain spans its data length from its
         // data offset, unwritten while `'a` lasts (caller contract).
         unsafe {
-            core::slice::from_raw_parts(
-                (*segment).buf_addr.cast::<u8>().add(usize::from((*segment).data_off)),
-                usize::from((*segment).data_len),
-            )
+            let data_off = usize::from(*mbuf::data_off(segment));
+            let start = (*segment).buf_addr.cast::<u8>().add(data_off);
+            core::slice::from_raw_parts(start, usize::from(*mbuf::data_len(segment)))
         }
     })
 }
@@ -752,7 +752,7 @@ impl<'id> Packet<'id> {
                 return Err(ResizeError);
             }
             // `packet_refresh_data_len`: the packet is on no counted list.
-            (*raw).data_len = (*(*raw).mbuf).data_len;
+            (*raw).data_len = *mbuf::data_len((*raw).mbuf);
             move_parsed(raw, 0, |offset| offset + len16);
             let (start, _) = segment((*raw).mbuf);
             Ok(core::slice::from_raw_parts_mut(start, len))
@@ -775,14 +775,14 @@ impl<'id> Packet<'id> {
             if !(*mbuf).next.is_null() {
                 return Err(ResizeError);
             }
-            let used = usize::from((*mbuf).data_off) + usize::from((*mbuf).data_len);
-            if len > usize::from((*mbuf).buf_len) - used {
+            let used = usize::from(*mbuf::data_off(mbuf)) + usize::from(*mbuf::data_len(mbuf));
+            if len > usize::from(*mbuf::buf_len(mbuf)) - used {
                 return Err(ResizeError);
             }
             let (start, old_len) = segment(mbuf);
-            (*mbuf).data_len += len as u16;
-            (*mbuf).pkt_len += len as u32;
-            (*raw).data_len = (*mbuf).data_len;
+            *mbuf::data_len(mbuf) += len as u16;
+            *mbuf::pkt_len(mbuf) += len as u32;
+            (*raw).data_len = *mbuf::data_len(mbuf);
             Ok(core::slice::from_raw_parts_mut(start.add(old_len), len))
         }
     }
@@ -802,13 +802,13 @@ impl<'id> Packet<'id> {
         // SAFETY: as for prepending.
         unsafe {
             let mbuf = (*raw).mbuf;
-            let data_len = usize::from((*mbuf).data_len);
+            let data_len = usize::from(*mbuf::data_len(mbuf));
             if !(*mbuf).next.is_null() || len > data_len || data_len - len < self.parsed_end() {
                 return Err(ResizeError);
             }
-            (*mbuf).data_len -= len as u16;
-            (*mbuf).pkt_len -= len as u32;
-            (*raw).data_len = (*mbuf).data_len;
+            *mbuf::data_len(mbuf) -= len as u16;
+            *mbuf::pkt_len(mbuf) -= len as u32;
+            (*raw).data_len = *mbuf::data_len(mbuf);
         }
         Ok(())
     }
@@ -920,9 +920,9 @@ impl<'id> Packet<'id> {
         // the grown frame, inside the buffer.
         unsafe {
             let mbuf = (*raw).mbuf;
-            let data_off = usize::from((*mbuf).data_off);
+            let data_off = usize::from(*mbuf::data_off(mbuf));
             let front_room = data_off >= size_of::<bindings::packet>() + len;
-            let tail_room = usize::from((*mbuf).buf_len) - data_off - data_len >= len;
+            let tail_room = usize::from(*mbuf::buf_len(mbuf)) - data_off - data_len >= len;
             let front = match (at <= data_len - at, front_room, tail_room) {
                 (_, false, false) => return Err(ResizeError),
                 (true, true, _) | (false, true, false) => true,
@@ -931,14 +931,14 @@ impl<'id> Packet<'id> {
             let (start, _) = segment(mbuf);
             if front {
                 core::ptr::copy(start, start.sub(len), at);
-                (*mbuf).data_off -= len16;
+                *mbuf::data_off(mbuf) -= len16;
             } else {
                 core::ptr::copy(start.add(at), start.add(at + len), data_len - at);
             }
-            (*mbuf).data_len += len16;
-            (*mbuf).pkt_len += u32::from(len16);
+            *mbuf::data_len(mbuf) += len16;
+            *mbuf::pkt_len(mbuf) += u32::from(len16);
             // `packet_refresh_data_len`: the packet is on no counted list.
-            (*raw).data_len = (*mbuf).data_len;
+            (*raw).data_len = *mbuf::data_len(mbuf);
             move_parsed(raw, at, |offset| offset + len16);
         }
         Ok(())
@@ -1023,13 +1023,13 @@ impl<'id> Packet<'id> {
             let (start, _) = segment(mbuf);
             if at <= data_len - end {
                 core::ptr::copy(start, start.add(len), at);
-                (*mbuf).data_off += len16;
+                *mbuf::data_off(mbuf) += len16;
             } else {
                 core::ptr::copy(start.add(end), start.add(at), data_len - end);
             }
-            (*mbuf).data_len -= len16;
-            (*mbuf).pkt_len -= u32::from(len16);
-            (*raw).data_len = (*mbuf).data_len;
+            *mbuf::data_len(mbuf) -= len16;
+            *mbuf::pkt_len(mbuf) -= u32::from(len16);
+            (*raw).data_len = *mbuf::data_len(mbuf);
             move_parsed(raw, end, |offset| offset - len16);
         }
     }
@@ -1433,7 +1433,7 @@ impl PacketMeta {
     pub fn frame_len(&self) -> usize {
         let Self(packet) = self;
         // SAFETY: as for the first segment.
-        unsafe { (*packet.mbuf).pkt_len as usize }
+        unsafe { *mbuf::pkt_len(packet.mbuf) as usize }
     }
 
     /// Ether type of the network header the parser found, host order.

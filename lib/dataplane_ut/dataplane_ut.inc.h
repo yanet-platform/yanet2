@@ -14,6 +14,7 @@ struct dataplane_ut_stage_round {
 
 struct dataplane_ut {
 	void *arena;
+	int owns_arena;
 	size_t arena_size;
 	// Shared-memory handle over the arena, handed out to agents.
 	//
