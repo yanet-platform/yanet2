@@ -800,6 +800,10 @@ func checkExplicitLayers(t *testing.T, classifier aclshm.Classifier) {
 			Transports:    []aclshm.Transport{icmpHeader(layers.ICMPv4TypeEchoRequest), tcpHeader},
 			SrcPortRanges: anyPorts, DstPortRanges: filter.PortRanges{{From: 443, To: 443}},
 		},
+		{
+			Kind: aclshm.RuleKindL4, Counter: "echo reply", Src4s: any4, Dst4s: any4,
+			Transports: []aclshm.Transport{icmpHeader(layers.ICMPv4TypeEchoReply)},
+		},
 		{Kind: aclshm.RuleKindL3, Counter: "network", ProtoRanges: anyProtos, Src6s: any6, Dst6s: any6},
 		{Kind: aclshm.RuleKindL2, Counter: "fallback"},
 	}
@@ -814,6 +818,7 @@ func checkExplicitLayers(t *testing.T, classifier aclshm.Classifier) {
 	udp6 := udpFrame(t, ipv6("2001:db8::1", "2001:db8::2", layers.IPProtocolUDP), 100, 200)
 	gre := payloadFrame(t, ipv4("10.1.1.1", "192.0.2.1", layers.IPProtocolGRE))
 	echo := icmpFrame(t, ipv4("10.1.1.1", "192.0.2.1", layers.IPProtocolICMPv4), layers.ICMPv4TypeEchoRequest)
+	reply := icmpFrame(t, ipv4("10.1.1.1", "192.0.2.1", layers.IPProtocolICMPv4), layers.ICMPv4TypeEchoReply)
 	https := tcpFrame(t, ipv4("10.1.1.1", "192.0.2.1", layers.IPProtocolTCP), 100, 443, true)
 	other := tcpFrame(t, ipv4("10.1.1.1", "192.0.2.1", layers.IPProtocolTCP), 100, 200, true)
 	for _, tc := range []struct {
@@ -826,6 +831,7 @@ func checkExplicitLayers(t *testing.T, classifier aclshm.Classifier) {
 		{"GRE matches by IP protocol number", gre, "gre"},
 		{"ICMP ignores the TCP port constraint", echo, "echo or https"},
 		{"TCP matches the same rule on port 443", https, "echo or https"},
+		{"rule following two alternatives retains its own counter", reply, "echo reply"},
 		{"TCP on another port falls through", other, "fallback"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -840,6 +846,16 @@ func checkExplicitLayers(t *testing.T, classifier aclshm.Classifier) {
 // Test_NewConfig_PrunesShadowedFamilies verifies that an earlier plain
 // rule removes port distinctions only where both address halves match.
 func Test_NewConfig_PrunesShadowedFamilies(t *testing.T) {
+	for _, classifier := range []aclshm.Classifier{aclshm.ClassifierRFC, aclshm.ClassifierDAG} {
+		t.Run(string(classifier), func(t *testing.T) {
+			checkShadowedFamilies(t, classifier)
+		})
+	}
+}
+
+// checkShadowedFamilies checks port classes and first-match counters after pruning.
+func checkShadowedFamilies(t *testing.T, classifier aclshm.Classifier) {
+	t.Helper()
 	dataplane := newACLDataplane(t)
 	first := aclshm.ACLRule{
 		Kind: aclshm.RuleKindL3, Actions: counted(aclshm.ActionDeny), Counter: "first",
@@ -855,13 +871,22 @@ func Test_NewConfig_PrunesShadowedFamilies(t *testing.T) {
 	partial := later
 	partial.Src6s = []xnetip.BiContiguous{later.Src6s[0], xnetip.MustParseBiContiguous("2001:db8:1:1:abcd::/64")}
 	partial.DstPortRanges = filter.PortRanges{{From: 54, To: 54}}
-	module, err := aclshm.NewConfig(dataplane.owner, "acl0", []aclshm.ACLRule{first, later, partial}, "", "")
+	rules := []aclshm.ACLRule{first, later, partial}
+	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "", aclshm.WithClassifier(classifier))
 	require.NoError(t, err)
 	config := configOf(module)
 	require.EqualValues(t, 3, config.TargetCount)
 	require.EqualValues(t, 1, config.ClassifierCore4.DevAttr.Line.Size)
-	require.EqualValues(t, 1, config.ClassifierPorts4.Joint.HDim)
-	require.EqualValues(t, 2, config.ClassifierPorts6.Joint.HDim)
+	if classifier == aclshm.ClassifierRFC {
+		require.EqualValues(t, 1, config.ClassifierPorts4.Joint.HDim)
+		require.EqualValues(t, 2, config.ClassifierPorts6.Joint.HDim)
+	}
+	ports4 := classifytest.Values(&config.ClassifierPorts4.DstAttr.Line)
+	ports6 := classifytest.Values(&config.ClassifierPorts6.DstAttr.Line)
+	require.Equal(t, ports4[0], ports4[53])
+	require.Equal(t, ports4[0], ports4[54])
+	require.Equal(t, ports6[0], ports6[53])
+	require.NotEqual(t, ports6[0], ports6[54])
 	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
 	dataplane.publishTopology(t)
 	for _, tc := range []struct {

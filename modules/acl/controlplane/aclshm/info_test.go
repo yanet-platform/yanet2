@@ -4,11 +4,9 @@ package aclshm_test
 
 import (
 	"testing"
-	"unsafe"
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 )
 
@@ -16,13 +14,7 @@ import (
 // configuration reports the rules of each projection it was built over,
 // counted over the whole ruleset, whatever the rules' families.
 func Test_Info_ReportsProjectionRuleCounts(t *testing.T) {
-	config := newConfig(t, newOwner(), mixedRules(), "", "")
-
-	info := aclshm.Info((*layout.CpModule)(unsafe.Pointer(config)))
-
-	require.NotZero(t, info.CompilationTimeNs)
-	info.CompilationTimeNs = 0
-	require.Equal(t, aclshm.ConfigInfo{
+	want := aclshm.ConfigInfo{
 		FilterRuleCountL2:      1,
 		FilterRuleCountIp4:     3,
 		FilterRuleCountIp4Tcp:  3,
@@ -32,5 +24,14 @@ func Test_Info_ReportsProjectionRuleCounts(t *testing.T) {
 		FilterRuleCountIp6Tcp:  3,
 		FilterRuleCountIp6Udp:  2,
 		FilterRuleCountIp6Icmp: 1,
-	}, info)
+	}
+	for _, classifier := range []aclshm.Classifier{aclshm.ClassifierRFC, aclshm.ClassifierDAG} {
+		t.Run(string(classifier), func(t *testing.T) {
+			config := newConfig(t, newOwner(), mixedRules(), "", "", aclshm.WithClassifier(classifier))
+			info := aclshm.Info(&config.CpModule)
+			require.NotZero(t, info.CompilationTimeNs)
+			info.CompilationTimeNs = 0
+			require.Equal(t, want, info)
+		})
+	}
 }

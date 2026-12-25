@@ -17,17 +17,18 @@ type match = [len(decision.Classes{})][]uint32
 
 // lookup reads each level by its dataplane index, independently of the
 // order in which the compiler created the pages.
-func lookup(graph decision.Graph, classes, key decision.Classes) uint32 {
+func lookup(graph decision.Graph, key decision.Classes) uint32 {
+	classes := graph.Classes
 	const pageSize = uint32(layout.AclGraphPageSize)
 	row := key[decision.Device]*classes[decision.Protocol] + key[decision.Protocol]
 	root := row*classes[decision.SourcePort] + key[decision.SourcePort]
 	destination, source := key[decision.Destination], key[decision.Source]
-	offset := graph[layout.AclGraphRoot][root]
-	offset = graph[layout.AclGraphDstPort][offset+key[decision.DestinationPort]]
-	offset = graph[layout.AclGraphDstHigh][offset+destination/pageSize]
-	offset = graph[layout.AclGraphDstLow][offset+destination%pageSize]
-	offset = graph[layout.AclGraphSrcHigh][offset+source/pageSize]
-	return graph[layout.AclGraphSrcLow][offset+source%pageSize]
+	offset := graph.Levels[layout.AclGraphRoot][root]
+	offset = graph.Levels[layout.AclGraphDstPort][offset+key[decision.DestinationPort]]
+	offset = graph.Levels[layout.AclGraphDstHigh][offset+destination/pageSize]
+	offset = graph.Levels[layout.AclGraphDstLow][offset+destination%pageSize]
+	offset = graph.Levels[layout.AclGraphSrcHigh][offset+source/pageSize]
+	return graph.Levels[layout.AclGraphSrcLow][offset+source%pageSize]
 }
 
 // firstMatch scans the rules independently of their input order.
@@ -65,6 +66,7 @@ func Test_Classes_FirstMatch(t *testing.T) {
 	}
 	graph, err := classes.Compile(rules)
 	require.NoError(t, err)
+	require.Equal(t, classes, graph.Classes)
 	for device := range classes[decision.Device] {
 		for protocol := range classes[decision.Protocol] {
 			for sourcePort := range classes[decision.SourcePort] {
@@ -72,7 +74,7 @@ func Test_Classes_FirstMatch(t *testing.T) {
 					for _, destination := range []uint32{0, 1, 255, 256} {
 						for _, source := range []uint32{0, 1, 255, 256, 257, 511, 512} {
 							key := decision.Classes{device, protocol, sourcePort, destinationPort, destination, source}
-							require.Equal(t, firstMatch(rules, key), lookup(graph, classes, key), "classes %v", key)
+							require.Equal(t, firstMatch(rules, key), lookup(graph, key), "classes %v", key)
 						}
 					}
 				}
@@ -100,7 +102,7 @@ func Test_Classes_WideAddresses(t *testing.T) {
 		for _, destination := range []uint32{0, last - 1, last} {
 			for _, source := range []uint32{0, last - 1, last} {
 				key := decision.Classes{0, 0, 0, port, destination, source}
-				require.Equal(t, firstMatch(rules, key), lookup(graph, classes, key), "classes %v", key)
+				require.Equal(t, firstMatch(rules, key), lookup(graph, key), "classes %v", key)
 			}
 		}
 	}
@@ -116,7 +118,7 @@ func Test_Classes_Compact(t *testing.T) {
 	}
 	graph, err := classes.Compile(rules)
 	require.NoError(t, err)
-	want := [len(graph)]int{
+	want := [len(graph.Levels)]int{
 		layout.AclGraphRoot:    4,
 		layout.AclGraphDstPort: 1,
 		layout.AclGraphDstHigh: 2,
@@ -125,7 +127,7 @@ func Test_Classes_Compact(t *testing.T) {
 		layout.AclGraphSrcLow:  int(layout.AclGraphPageSize),
 	}
 	for level, size := range want {
-		require.Len(t, graph[level], size)
+		require.Len(t, graph.Levels[level], size)
 	}
 }
 
@@ -165,7 +167,7 @@ func Test_Classes_PageSharing(t *testing.T) {
 			})
 			graph, err := classes.Compile(rules)
 			require.NoError(t, err)
-			root := graph[layout.AclGraphRoot]
+			root := graph.Levels[layout.AclGraphRoot]
 			require.Equal(t, root[0], root[tc.paths])
 			for port := range classes[decision.SourcePort] {
 				for _, key := range []decision.Classes{
@@ -177,7 +179,7 @@ func Test_Classes_PageSharing(t *testing.T) {
 					require.Equal(
 						t,
 						firstMatch(rules, key),
-						lookup(graph, classes, key),
+						lookup(graph, key),
 						"classes %v", key,
 					)
 				}

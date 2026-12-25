@@ -1,6 +1,6 @@
 //go:build linux && (amd64 || arm64)
 
-package aclshm
+package decision
 
 import (
 	"fmt"
@@ -8,19 +8,13 @@ import (
 
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
+	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
-	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm/internal/decision"
 )
 
-// storeGraph writes one virtual slice per family. Class counts and level lengths
-// precede the pages, all measured in 32-bit words.
-func storeGraph(
-	entity *layout.CpEntity,
-	target *layout.AclGraphConfig,
-	name string,
-	classes decision.Classes,
-	graph decision.Graph,
-) error {
+// Commit writes the graph header and levels into a single virtual slice.
+// The header records the class counts and the length of each level in words.
+func (m *Graph) Commit(target *layout.AclGraphConfig, entity *layout.CpEntity, name string) error {
 	context := shmalloc.AllocNode[layout.MemoryContext](&entity.MemoryContext, 0)
 	if context == nil {
 		return fmt.Errorf("graph %q: memory context: %w", name, shmalloc.ErrNoMemory)
@@ -29,21 +23,22 @@ func storeGraph(
 	target.MemoryContext.Set(context)
 
 	const headerWords = unsafe.Sizeof(layout.AclGraphHeader{}) / unsafe.Sizeof(uint32(0))
-	header := layout.AclGraphHeader{Classes: classes}
+	header := layout.AclGraphHeader{Classes: m.Classes}
 	count := uint64(headerWords)
-	for level, words := range graph {
+	for level, words := range m.Levels {
 		header.Lengths[level] = uint32(len(words))
 		count += uint64(len(words))
 	}
 	cells := graphWords(&target.Words)
 	if err := build.BuildZeroedVSlice(cells, count); err != nil {
+		FreeGraph(target)
 		return err
 	}
 
 	// Copy the header in its native field order, even across extents.
-	var parts [1 + len(graph)][]uint32
+	var parts [1 + levels][]uint32
 	parts[0] = unsafe.Slice((*uint32)(unsafe.Pointer(&header)), headerWords)
-	copy(parts[1:], graph[:])
+	copy(parts[1:], m.Levels[:])
 	remaining := parts[:]
 	for extent := range sdk.VSliceExtents(cells) {
 		remaining = copyGraphWords(extent, remaining)
@@ -63,4 +58,22 @@ func copyGraphWords(extent []uint32, parts [][]uint32) [][]uint32 {
 		}
 	}
 	return parts
+}
+
+// graphWords interprets the shared descriptor as a vector of graph words.
+func graphWords(target *layout.ShmVmapDesc) *shm.VSlice[uint32] {
+	return (*shm.VSlice[uint32])(unsafe.Pointer(target))
+}
+
+// FreeGraph releases the graph and its memory context. A zero graph is safe.
+func FreeGraph(graph *layout.AclGraphConfig) {
+	context := graph.MemoryContext.Get()
+	if context == nil {
+		return
+	}
+	sdk.FreeVSlice(context, graphWords(&graph.Words))
+	parent := context.Parent.Get()
+	shmalloc.ContextFini(context)
+	shmalloc.FreeNode(parent, context, 0)
+	graph.MemoryContext.Set(nil)
 }

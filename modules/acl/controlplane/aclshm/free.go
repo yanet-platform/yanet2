@@ -8,9 +8,8 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/classify"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
-	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
-	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
+	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm/internal/decision"
 )
 
 // FreeConfig frees an ACL configuration no generation holds.
@@ -48,24 +47,14 @@ func destroy(config *layout.AclModuleConfig) {
 	}
 
 	classify.FreeDecode(&config.FilterL2.RuleMap)
-	freeGraph(&config.Graph4)
-	freeGraph(&config.Graph6)
+	decision.FreeGraph(&config.Graph4)
+	decision.FreeGraph(&config.Graph6)
 
-	classify.FreeJoin(&config.FilterIp4.RootJoint)
-	classify.FreeJoin(&config.FilterIp4.PlainProtoJoint)
-	classify.FreeRuleTable(&config.FilterIp4Tcp.RootJoint)
-	classify.FreeRuleTable(&config.FilterIp4Tcp.VacJoint)
-	classify.FreeRuleTable(&config.FilterIp4Udp.RootJoint)
-	classify.FreeDecode(&config.FilterIp4Udp.VacRuleMap)
-	classify.FreeRuleTable(&config.FilterIp4Icmp.RootJoint)
-
-	classify.FreeJoin(&config.FilterIp6.RootJoint)
-	classify.FreeJoin(&config.FilterIp6.PlainProtoJoint)
-	classify.FreeRuleTable(&config.FilterIp6Tcp.RootJoint)
-	classify.FreeRuleTable(&config.FilterIp6Tcp.VacJoint)
-	classify.FreeRuleTable(&config.FilterIp6Udp.RootJoint)
-	classify.FreeDecode(&config.FilterIp6Udp.VacRuleMap)
-	classify.FreeRuleTable(&config.FilterIp6Icmp.RootJoint)
+	ip4, ip6 := rfcTables4(config), rfcTables6(config)
+	ip4.FreeFilters()
+	ip6.FreeFilters()
+	ip4.FreeClassifiers()
+	ip6.FreeClassifiers()
 
 	classify.FreeDevice(&config.ClassifierL2.DevAttr)
 
@@ -74,61 +63,46 @@ func destroy(config *layout.AclModuleConfig) {
 	classify.FreeNet4(&core4.Net4SrcAttr)
 	classify.FreeNet4(&core4.Net4DstAttr)
 	classify.FreeLine(&core4.IpprotoAttr)
-	classify.FreeJoin(&core4.NetsJoint)
-	classify.FreeJoin(&core4.MidJoint)
-	classify.FreeJoin(&core4.ProtoJoint)
-	classify.FreeFragment(&config.ClassifierFrag4.FragAttr)
-	classify.FreeLine(&config.ClassifierPlain4.IpprotoAttr)
 	freePorts(&config.ClassifierPorts4)
-	freeTCP(&config.ClassifierTcp4)
-	classify.FreeLine(&config.ClassifierIcmp4.TypeAttr)
 
 	core6 := &config.ClassifierCore6
 	classify.FreeDevice(&core6.DevAttr)
 	classify.FreeNet6(&core6.Net6SrcAttr)
 	classify.FreeNet6(&core6.Net6DstAttr)
 	classify.FreeLine(&core6.IpprotoAttr)
-	classify.FreeJoin(&core6.NetsJoint)
-	classify.FreeJoin(&core6.MidJoint)
-	classify.FreeJoin(&core6.ProtoJoint)
-	classify.FreeFragment(&config.ClassifierFrag6.FragAttr)
-	classify.FreeLine(&config.ClassifierPlain6.IpprotoAttr)
 	freePorts(&config.ClassifierPorts6)
-	freeTCP(&config.ClassifierTcp6)
-	classify.FreeLine(&config.ClassifierIcmp6.TypeAttr)
 
 	owner := config.CpModule.Entity.Agent.Get()
 	cpconfig.FiniModule(&config.CpModule)
 	shmalloc.ContextFree(&owner.MemoryContext, unsafe.Pointer(config), configSize)
 }
 
-// graphWords interprets the shared descriptor as a vector of graph words.
-func graphWords(target *layout.ShmVmapDesc) *shm.VSlice[uint32] {
-	return (*shm.VSlice[uint32])(unsafe.Pointer(target))
-}
-
-// freeGraph also handles a failed build with only a context allocated.
-func freeGraph(graph *layout.AclGraphConfig) {
-	context := graph.MemoryContext.Get()
-	if context == nil {
-		return
-	}
-	sdk.FreeVSlice(context, graphWords(&graph.Words))
-	parent := context.Parent.Get()
-	shmalloc.ContextFini(context)
-	shmalloc.FreeNode(parent, context, 0)
-	graph.MemoryContext.Set(nil)
-}
-
 // freePorts frees a family's ports pair and its joint.
 func freePorts(ports *layout.AclClassifierPorts) {
+	classify.FreeJoin(&ports.Joint)
 	classify.FreePort(&ports.SrcAttr)
 	classify.FreePort(&ports.DstAttr)
-	classify.FreeJoin(&ports.Joint)
 }
 
-// freeTCP frees a family's TCP flags leaf and its joint.
-func freeTCP(tcp *layout.AclClassifierTcp) {
-	classify.FreeLine(&tcp.FlagsAttr)
-	classify.FreeJoin(&tcp.FlagsJoint)
+// FreeFilters releases the final rule tables before their input classifiers.
+func (m *rfcTables) FreeFilters() {
+	classify.FreeJoin(m.Root)
+	classify.FreeJoin(m.PlainMid)
+	classify.FreeRuleTable(m.TCPRoot)
+	classify.FreeRuleTable(m.TCPVac)
+	classify.FreeRuleTable(m.UDPRoot)
+	classify.FreeDecode(m.UDPVacMap)
+	classify.FreeRuleTable(m.ICMPRoot)
+}
+
+// FreeClassifiers releases the joints and attributes specific to RFC.
+func (m *rfcTables) FreeClassifiers() {
+	classify.FreeJoin(m.Proto)
+	classify.FreeJoin(m.Mid)
+	classify.FreeJoin(m.Nets)
+	classify.FreeFragment(m.Fragment)
+	classify.FreeLine(m.PlainProto)
+	classify.FreeJoin(&m.TCP.FlagsJoint)
+	classify.FreeLine(&m.TCP.FlagsAttr)
+	classify.FreeLine(&m.ICMP.TypeAttr)
 }
