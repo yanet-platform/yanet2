@@ -118,7 +118,16 @@ var targetActions = map[uint32]uint64{
 // contexts; an exhausted agent fails with the allocator's out-of-memory
 // error.
 func NewConfig(owner *agent.Agent, name string, rules []ACLRule, fw4MapName, fw6MapName string) (_ *layout.CpModule, err error) {
-	if err := cpconfig.CheckModuleNames(moduleType, name); err != nil {
+	return newConfig(owner, moduleType, name, rules, fw4MapName, fw6MapName)
+}
+
+// NewPolicy compiles a private classifier without requiring a standalone ACL module.
+func NewPolicy(owner *agent.Agent, parentType, name string, rules []ACLRule) (*layout.CpModule, error) {
+	return newConfig(owner, parentType, name, rules, "", "")
+}
+
+func newConfig(owner *agent.Agent, ownerType, name string, rules []ACLRule, fw4MapName, fw6MapName string) (_ *layout.CpModule, err error) {
+	if err := cpconfig.CheckModuleNames(ownerType, name); err != nil {
 		return nil, err
 	}
 	if err := CheckRequest(rules, fw4MapName, fw6MapName); err != nil {
@@ -131,7 +140,7 @@ func NewConfig(owner *agent.Agent, name string, rules []ACLRule, fw4MapName, fw6
 		return nil, fmt.Errorf("allocate acl module %q: %w", name, shmalloc.ErrNoMemory)
 	}
 	*config = layout.AclModuleConfig{}
-	if err := cpconfig.InitModule(&config.CpModule, owner, moduleType, name); err != nil {
+	if err := cpconfig.InitModule(&config.CpModule, owner, ownerType, name); err != nil {
 		shmalloc.ContextFree(context, unsafe.Pointer(config), configSize)
 		return nil, err
 	}
@@ -144,6 +153,10 @@ func NewConfig(owner *agent.Agent, name string, rules []ACLRule, fw4MapName, fw6
 		}
 	}()
 
+	if ownerType != moduleType {
+		// Embedded policies have no independent dataplane mount.
+		config.CpModule.Entity.Vmaps.PageSize = 0
+	}
 	config.V4ObjectLinkIdx = layout.AclObjectLinkNone
 	config.V6ObjectLinkIdx = layout.AclObjectLinkNone
 	ids := moduleCounterIDs(config)

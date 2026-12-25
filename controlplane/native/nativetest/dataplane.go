@@ -549,8 +549,7 @@ func (m *Dataplane) Instance() *zone.Instance {
 
 // UseAllocatorMapping selects another mapping of this same storage instance.
 //
-// Call once on fresh storage, immediately after the sole allocator attaches,
-// before publication or rounds. The caller keeps the alias alive through the
+// Call once on fresh storage before publication or rounds. The caller keeps the alias alive through the
 // last request. Linux mapping identity and geometry are checked before its
 // allocator is read. Offsets then follow the borrowed alias.
 func (m *Dataplane) UseAllocatorMapping(instance *zone.Instance) error {
@@ -586,6 +585,21 @@ func (m *Dataplane) UseAllocatorMapping(instance *zone.Instance) error {
 	m.allocatorMemory = memory
 	m.counterReader = NewCounterReader(instance)
 	return nil
+}
+
+// BindAllocatorMapping borrows the allocator mapping until the caller detaches
+// the workers. Stop all rounds before detaching, including on startup failure.
+func (m *Dataplane) BindAllocatorMapping(instance *zone.Instance) (func(), error) {
+	if err := m.UseAllocatorMapping(instance); err != nil {
+		return nil, err
+	}
+	return func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.allocatorInstance = nil
+		m.allocatorMemory = nil
+		m.counterReader = NewCounterReader(m.Instance())
+	}, nil
 }
 
 // mappingIdentity checks a complete shared writable interval against Linux's VMA.
@@ -699,12 +713,11 @@ func (m *Dataplane) allocationMemory() []byte {
 	return m.memory.Bytes[:m.cpEnd]
 }
 
-// Deliver prepares a generation this process proposes and, once the
-// dataplane accepts it, hands it to the workers, as the proposal to a
-// dataplane without workers of its own does. It is a cpconfig.Deliver.
+// Deliver prepares a pending proposal or switches workers to a published
+// generation. It is a cpconfig.Deliver.
 //
 // The helper runs the commit handlers, prepares every worker's context
-// and, on acceptance, leaves every worker holding its context. A refusal
+// and, on publication, leaves every worker holding its context. A refusal
 // returns as an error wrapping ErrRefused and its errno, with the workers
 // left as they were. Any other failed delivery is kept as well: the next
 // request returns it and the test fails with it at its end.

@@ -700,7 +700,14 @@ counter_storage_spawn(
 			// The slot last served a name that left the registry a
 			// replacement ago, so no worker of a published
 			// generation writes it; the new name starts from zero.
-			memset(values, 0, name->size * sizeof(uint64_t));
+			// Readers can still hold a retired generation.
+			uint64_t *words = (uint64_t *)values;
+			for (uint64_t word = 0; word < (1ULL << pool_idx);
+			     ++word) {
+				__atomic_store_n(
+					words + word, 0, __ATOMIC_RELAXED
+				);
+			}
 		}
 
 		SET_OFFSET_OF(

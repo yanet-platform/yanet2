@@ -118,7 +118,9 @@ func Test_NewSessionTable_Geometry(t *testing.T) {
 			counters[0].MaxDeadline = 19
 			require.Zero(t, counters[1].MaxDeadline)
 			context := &object.CpObject.Entity.MemoryContext
-			require.Equal(t, statemap.LayerStats(layer).MemoryUsed, context.BallocSize-context.BfreeSize)
+			require.Equal(t, uint16(2), object.WorkerCount)
+			require.Equal(t, []uint64{0, 0}, unsafe.Slice(object.WorkerCursors.Get(), object.WorkerCount))
+			require.Equal(t, statemap.LayerStats(layer).MemoryUsed+16, context.BallocSize-context.BfreeSize)
 			require.Equal(t, uint64(unsafe.Sizeof(*object)), snapshotOwner(owner).Bytes-before.Bytes)
 			require.NoError(t, table.Free())
 			require.Nil(t, table.Object())

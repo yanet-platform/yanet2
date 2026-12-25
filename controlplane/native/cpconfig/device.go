@@ -214,8 +214,8 @@ func FiniDevice(device *layout.CpDevice) {
 func TryDestroyDevice(device *layout.CpDevice) error {
 	// The identity is read before the gate, as for a module.
 	deviceType, name := shm.String(device.Type[:]), shm.String(device.Name[:])
-	if !tryDestroy(&device.Entity) {
-		return fmt.Errorf("device %s:%s: %w", deviceType, name, ErrStillReferenced)
+	if err := TryDestroyEntity(nil, &device.Entity); err != nil {
+		return fmt.Errorf("device %s:%s: %w", deviceType, name, err)
 	}
 	return nil
 }

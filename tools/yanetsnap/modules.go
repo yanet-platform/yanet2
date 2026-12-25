@@ -27,7 +27,7 @@ import (
 	dscppb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscppb/v1"
 	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
 	fwstatepb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
-	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
+	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 	mirrorpb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorpb/v1"
 	nat64pb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64pb/v1"
 	pdumppb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
@@ -123,7 +123,25 @@ var moduleKinds = Modules{
 			return unrduppb.NewUnrdupServiceClient(connection).ShowConfig(ctx, request)
 		},
 		func(connection grpc.ClientConnInterface, ctx context.Context, request *unrduppb.UpdateConfigRequest) (*unrduppb.UpdateConfigResponse, error) {
-			return unrduppb.NewUnrdupServiceClient(connection).UpdateConfig(ctx, request)
+			client := unrduppb.NewUnrdupServiceClient(connection)
+			current, err := client.ShowConfig(ctx, &unrduppb.ShowConfigRequest{Name: request.Name})
+			if err != nil && status.Code(err) != codes.NotFound {
+				return nil, err
+			}
+			if err == nil && proto.Equal(current.Config, request.Config) {
+				return &unrduppb.UpdateConfigResponse{Revision: current.Revision}, nil
+			}
+			request.ExpectedRevision = current.GetRevision()
+			desired := map[string]bool{}
+			for _, service := range request.GetConfig().GetServices() {
+				desired[string(service.GetIncarnation())] = true
+			}
+			for _, service := range current.GetConfig().GetServices() {
+				if !desired[string(service.GetIncarnation())] {
+					request.Retire = append(request.Retire, service.GetIncarnation())
+				}
+			}
+			return client.UpdateConfig(ctx, request)
 		},
 	),
 	"dscp": showUpdate(
@@ -208,8 +226,7 @@ var moduleKinds = Modules{
 			return err
 		},
 	},
-	// The load balancer returns neither its module configs nor the filters
-	// of its services; what it does return is too little to replay.
+	// Replaying a module alone cannot restore its services and live health.
 	"l3b": {
 		Service: l3bpb.L3BService_ServiceDesc.ServiceName,
 		Order:   orderLast,

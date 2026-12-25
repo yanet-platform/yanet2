@@ -38,10 +38,13 @@ enum cp_config_gen_verdict_state {
 	CP_CONFIG_GEN_VERDICT_NONE = 0,
 	// Submitted and awaiting completion.
 	CP_CONFIG_GEN_VERDICT_PENDING = 1,
-	// Published, with the old contexts released.
+	// Prepared for installation, or published for a single-step submission.
 	CP_CONFIG_GEN_VERDICT_ACCEPTED = 2,
 	// Refused, with nothing of it left in the dataplane.
 	CP_CONFIG_GEN_VERDICT_REFUSED = 3,
+	// A staged publisher revalidates ownership before switching workers.
+	CP_CONFIG_GEN_VERDICT_PREPARE = 4,
+	CP_CONFIG_GEN_VERDICT_ABORT = 5,
 };
 
 // What a refusal names: the whole generation or an individual configuration
@@ -74,9 +77,9 @@ struct cp_config_gen_verdict {
 
 _Static_assert(
 	CP_MODULE_TYPE_LEN == CP_OBJECT_TYPE_LEN &&
-		CP_MODULE_NAME_LEN == CP_OBJECT_NAME_LEN &&
+		CP_MODULE_NAME_LEN >= CP_OBJECT_NAME_LEN &&
 		CP_MODULE_TYPE_LEN == CP_DEVICE_TYPE_LEN &&
-		CP_MODULE_NAME_LEN == CP_DEVICE_NAME_LEN,
+		CP_OBJECT_NAME_LEN == CP_DEVICE_NAME_LEN,
 	"all item kinds must fit the verdict"
 );
 
@@ -86,11 +89,13 @@ cp_config_gen_verdict_name(
 	struct cp_config_gen_verdict *verdict,
 	uint32_t kind,
 	const char type[CP_MODULE_TYPE_LEN],
-	const char name[CP_MODULE_NAME_LEN]
+	const char *name
 ) {
 	verdict->kind = kind;
 	memcpy(verdict->type, type, sizeof(verdict->type));
-	memcpy(verdict->name, name, sizeof(verdict->name));
+	size_t len = kind == CP_CONFIG_GEN_VERDICT_MODULE ? CP_MODULE_NAME_LEN
+							  : CP_OBJECT_NAME_LEN;
+	memcpy(verdict->name, name, len);
 }
 
 /*
@@ -139,6 +144,9 @@ struct cp_config_gen {
 	// The dataplane's verdict on the generation as its publisher
 	// proposed it.
 	struct cp_config_gen_verdict verdict;
+
+	// High word of the publication number.
+	uint64_t publication_wraps;
 };
 
 /*

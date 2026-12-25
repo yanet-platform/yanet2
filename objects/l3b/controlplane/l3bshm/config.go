@@ -26,6 +26,10 @@ type RealServer struct {
 	Type               IPFamily
 	DestinationAddress netip.Addr
 	SourceNet          xnetip.Network
+	SourceOffset       uint8
+	Port               *uint16
+	Incarnation        [32]byte
+	EligibleUntilMs    uint64
 }
 
 // SourceFilterRule admits client networks and destination service ports.
@@ -35,9 +39,10 @@ type SourceFilterRule struct {
 	PortRanges filter.PortRanges
 }
 
-// SessionTimeouts holds milliseconds. Each zero field selects 60,000 ms.
+// SessionTimeouts holds milliseconds. Resolved durations include explicit zero.
 type SessionTimeouts struct {
 	TCP, TCPSyn, TCPSynAck, TCPFin, UDP, Other uint32
+	Resolved                                   bool
 }
 
 // VirtualServiceConfig is copied into an unpublished shared-memory service.
@@ -45,10 +50,9 @@ type VirtualServiceConfig struct {
 	SourceFilterRules                 []SourceFilterRule
 	RealServers                       []RealServer
 	HashMask, IndexMask, RingCapacity uint32
-	// SchedulerFlags selects the scheduling mode; SchedulerCounter takes
-	// the ring slot from the module link's packet counter.
+	// SchedulerFlags selects the scheduling mode.
 	SchedulerFlags uint32
-	// Flags holds the service behavior flags; FixMSS and PureL3.
+	// Flags controls session lookup and persistence.
 	Flags uint32
 	// DSCPFlags holds the outer-header DSCP marking, (dscp << 2) | mode;
 	// zero inherits the inner DSCP.
@@ -56,12 +60,14 @@ type VirtualServiceConfig struct {
 	SessionTimeouts SessionTimeouts
 }
 
-// FixMSS is the service flag clamping the TCP MSS option of SYN packets.
-const FixMSS = uint32(layout.L3bFlagFixMss)
-
-// PureL3 is the service flag keeping the client's ports out of the session
-// identity: every flow of one source address shares a single pin.
+// PureL3 excludes both ports from each transport's session key.
 const PureL3 = uint32(layout.L3bFlagPureL3)
+
+// UDPOps selects a real independently on each ordinary UDP packet.
+const UDPOps = uint32(layout.L3bFlagUdpOps)
+
+// GRE selects a four-byte GRE v0 tunnel instead of IPIP.
+const GRE = uint32(layout.L3bFlagGre)
 
 // DSCP marking modes combined with a 6-bit DSCP value into DSCPFlags.
 const (
@@ -73,14 +79,20 @@ const (
 	DSCPMarkAlways = uint32(layout.L3bDscpMarkAlways)
 )
 
-// SchedulerCounter is the scheduling mode taking the ring slot from the
-// module link's per-worker packet counter instead of the packet hash.
+// SchedulerCounter selects the worker's WRR cursor for this VS.
 const SchedulerCounter = uint32(layout.L3bSchedulerCounter)
 
 // Session is an owned observation whose deadline uses the dataplane clock.
 type Session struct {
-	SourceAddress netip.Addr
-	SourcePort    uint16
-	RealAddress   netip.Addr
-	ExpiresAt     uint64
+	Transport       byte
+	PortsPresent    bool
+	VIPAddress      netip.Addr
+	VIPPort         uint16
+	RealPortPresent bool
+	RealPort        uint16
+	RealIncarnation [32]byte
+	SourceAddress   netip.Addr
+	SourcePort      uint16
+	RealAddress     netip.Addr
+	ExpiresAt       uint64
 }

@@ -1,24 +1,120 @@
 package yanetsnap_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/yanet-platform/xnetip"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	plainpb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
 	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
 	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
+	unrduppb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrduppb/v1"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
 )
+
+type fakeUnrdup struct {
+	unrduppb.UnimplementedUnrdupServiceServer
+	current  *unrduppb.ShowConfigResponse
+	readErr  error
+	writeErr error
+	write    atomic.Pointer[unrduppb.UpdateConfigRequest]
+}
+
+func (m *fakeUnrdup) ShowConfig(ctx context.Context, request *unrduppb.ShowConfigRequest) (*unrduppb.ShowConfigResponse, error) {
+	if request.Name != "reverse" {
+		return nil, status.Error(codes.InvalidArgument, "unexpected name")
+	}
+	return m.current, m.readErr
+}
+
+func (m *fakeUnrdup) UpdateConfig(ctx context.Context, request *unrduppb.UpdateConfigRequest) (*unrduppb.UpdateConfigResponse, error) {
+	m.write.Store(request)
+	return &unrduppb.UpdateConfigResponse{}, m.writeErr
+}
+
+// Test_Restore_UnrdupRevision verifies that replay creates a missing config
+// and replaces it using the target revision rather than the captured one.
+func Test_Restore_UnrdupRevision(t *testing.T) {
+	instance := &ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{
+		CpConfigs: []*ynpb.CPConfigInfo{{Type: "unrdup", Name: "reverse"}},
+	}}
+	retained := bytes.Repeat([]byte{3}, 32)
+	removed := bytes.Repeat([]byte{4}, 32)
+	captured := &unrduppb.Config{
+		SourceV4: commonpb.NewIPv4NetworkFrom4(xnetip.MustParseNetwork4("203.0.113.2/32")),
+		Services: []*unrduppb.Service{{Incarnation: retained}, {Incarnation: bytes.Repeat([]byte{5}, 32)}},
+	}
+	snapshot := writeSnapshot(t, instance, func(writer *yanetsnap.Writer) {
+		require.NoError(t, writer.Capture(yanetsnap.Entry{
+			Kind: yanetsnap.KindConfig, Type: "unrdup", Name: "reverse", Path: "configs/unrdup/reverse.json",
+		}, &unrduppb.ShowConfigResponse{Config: captured, Revision: bytes.Repeat([]byte{2}, 32)}))
+	})
+	revision := bytes.Repeat([]byte{1}, 32)
+	previous := &unrduppb.ShowConfigResponse{
+		Config:   &unrduppb.Config{Services: []*unrduppb.Service{{Incarnation: removed}, {Incarnation: retained}}},
+		Revision: revision,
+	}
+	for _, tc := range []struct {
+		name     string
+		current  *unrduppb.ShowConfigResponse
+		readErr  error
+		writeErr error
+		retire   [][]byte
+		write    bool
+	}{
+		{name: "create missing", readErr: status.Error(codes.NotFound, "missing"), write: true},
+		{name: "replace different", current: &unrduppb.ShowConfigResponse{Config: &unrduppb.Config{}, Revision: revision}, write: true},
+		{name: "retire only absent services", current: previous, write: true, retire: [][]byte{removed}},
+		{name: "reject stale revision", current: previous, write: true, retire: [][]byte{removed}, writeErr: status.Error(codes.Aborted, "revision changed")},
+		{name: "keep identical", current: &unrduppb.ShowConfigResponse{Config: captured, Revision: revision}},
+		{name: "read failed", readErr: status.Error(codes.Unavailable, "revision unavailable")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := &fakeUnrdup{current: tc.current, readErr: tc.readErr, writeErr: tc.writeErr}
+			connection := dialFake(t, instance, func(server *grpc.Server) {
+				unrduppb.RegisterUnrdupServiceServer(server, target)
+			})
+			report, err := snapshot.Restore(t.Context(), connection, yanetsnap.RestoreOptions{})
+			failure := tc.writeErr
+			if status.Code(tc.readErr) == codes.Unavailable {
+				failure = tc.readErr
+			}
+			if failure != nil {
+				require.Error(t, err)
+				require.Zero(t, report.Applied)
+				require.Len(t, report.Failures, 1)
+				require.Equal(t, "unrdup/reverse", report.Failures[0].Object)
+				require.Contains(t, report.Failures[0].Err, status.Convert(failure).Message())
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, 1, report.Applied)
+			}
+			request := target.write.Load()
+			if !tc.write {
+				require.Nil(t, request)
+				return
+			}
+			require.NotNil(t, request)
+			require.Equal(t, "reverse", request.Name)
+			require.Equal(t, tc.current.GetRevision(), request.ExpectedRevision)
+			require.True(t, proto.Equal(captured, request.Config))
+			require.Equal(t, tc.retire, request.Retire)
+		})
+	}
+}
 
 // Test_Restore_LeavesADeviceWithoutACapturedConfiguration verifies that a
 // device the instance description names and the capture holds no

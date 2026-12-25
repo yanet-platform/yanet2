@@ -972,7 +972,12 @@ func (f *TestFramework) getDumpFilePaths() (string, string) {
 
 // StartYANET launches managed services and waits for interface and API readiness.
 // Failures retain process state and bounded logs outside the VM work directory.
-func (f *TestFramework) StartYANET(dataplaneConfig string, controlplaneConfig string) (startError error) {
+func (f *TestFramework) StartYANET(dataplaneConfig string, controlplaneConfig string) error {
+	return f.StartYANETWithProbe(dataplaneConfig, controlplaneConfig, nil)
+}
+
+// StartYANETWithProbe checks the running dataplane before starting the control plane.
+func (f *TestFramework) StartYANETWithProbe(dataplaneConfig, controlplaneConfig string, probe func() error) (startError error) {
 	stage := "prepare YANET"
 	var services []guest.Service
 	defer func() {
@@ -1068,6 +1073,12 @@ func (f *TestFramework) StartYANET(dataplaneConfig string, controlplaneConfig st
 	stop()
 	if err != nil {
 		return err
+	}
+	if probe != nil {
+		stage = "check dataplane readiness"
+		if err := probe(); err != nil {
+			return err
+		}
 	}
 	stage = "launch controlplane"
 	controlplane, err := f.startGuestService(ctx, "yanet-controlplane", p.BuildDir+"/controlplane/yanet-controlplane", "-c", p.ConfigDir+"/controlplane.yaml")

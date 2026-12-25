@@ -3,6 +3,7 @@
 package cpconfig
 
 import (
+	"bytes"
 	"fmt"
 	"math/bits"
 
@@ -107,11 +108,16 @@ func carryCounters(fresh, old *layout.CounterRegistry) error {
 	}
 	for idx := range old.Count {
 		carried := old.Counter(idx)
-		name := shm.String(carried.Name[:])
-		if index := counterLookup(fresh, name); index != registry.Invalid {
-			counter := fresh.Counter(uint64(index))
+		// Stable registration order needs no string allocation or hash probe.
+		key := shm.Bytes(carried.Name[:])
+		position := uint32(idx)
+		if idx >= fresh.Count || !bytes.Equal(shm.Bytes(fresh.Counter(idx).Name[:]), key) {
+			position = counterLookup(fresh, string(key))
+		}
+		if position != registry.Invalid {
+			counter := fresh.Counter(uint64(position))
 			if counter.Size != carried.Size {
-				return fmt.Errorf("counter %q: size %d, registered as %d", name, counter.Size, carried.Size)
+				return fmt.Errorf("counter %q: size %d, registered as %d", key, counter.Size, carried.Size)
 			}
 			counter.Offset = carried.Offset
 			continue
@@ -122,7 +128,7 @@ func carryCounters(fresh, old *layout.CounterRegistry) error {
 			}
 			continue
 		}
-		index, err := counterInsert(fresh, name, carried.Size, carried.Age+1)
+		index, err := counterInsert(fresh, string(key), carried.Size, carried.Age+1)
 		if err != nil {
 			return err
 		}
@@ -190,12 +196,24 @@ func (m *build) upsertModule(module *layout.CpModule) error {
 	return nil
 }
 
+// NextGenerationNumber predicts the publication number under the same base
+// check as the writer.
+func NextGenerationNumber(old *layout.CpConfigGen) (wraps, number uint64, ok bool) {
+	number, carry := bits.Add64(old.Gen, 1, 0)
+	wraps, overflow := bits.Add64(old.PublicationWraps, 0, carry)
+	return wraps, number, overflow == 0
+}
+
 // copyGeneration copies the generation the build replaces into the one
 // it builds, numbered after it, as cp_config_gen_new_from does.
 //
 // Every registry holds the same items with one more reference each. A
 // failed copy frees the generation, its registries copied part-way.
 func (m *build) copyGeneration() (err error) {
+	wraps, number, ok := NextGenerationNumber(m.old)
+	if !ok {
+		return fmt.Errorf("publication number exhausted")
+	}
 	context := &m.cp.MemoryContext
 	gen := newNode[layout.CpConfigGen](context, 0)
 	if gen == nil {
@@ -208,7 +226,8 @@ func (m *build) copyGeneration() (err error) {
 	}()
 	m.gen = gen
 	old := m.old
-	gen.Gen = old.Gen + 1
+	gen.Gen = number
+	gen.PublicationWraps = wraps
 	// The new generation starts with the reference its publication
 	// holds.
 	gen.Refcnt = 1

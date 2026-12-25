@@ -1,5 +1,6 @@
 subdir('common')
 subdir('controlplane')
+subdir('functional')
 subdir('fwstate')
 subdir('fuzzing')
 subdir('native')

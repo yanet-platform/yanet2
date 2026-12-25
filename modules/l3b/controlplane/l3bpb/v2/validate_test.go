@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
@@ -24,9 +26,7 @@ func validVirtualService() *l3bpb.VirtualService {
 			Name:        "service-1",
 			Incarnation: []byte("inc"),
 		},
-		Reals: &l3bpb.RealList{
-			Members: []*l3bpb.Real{},
-		},
+		Reals:           &l3bpb.RealList{},
 		SessionTimeouts: &l3bpb.SessionTimeouts{},
 		Scheduler:       l3bpb.Scheduler_SCHEDULER_WRR.Enum(),
 	}
@@ -62,10 +62,10 @@ func Test_Validate_VirtualService_IPv4Source(t *testing.T) {
 			service.SourceBaseIpv6 = []byte{0: 0x20, 1: 1, 15: 1}
 			service.SourceOverrideIpv4 = tc.override
 			for _, destination := range tc.members {
-				service.Reals.Members = append(service.Reals.Members, &l3bpb.Real{
+				service.Reals = &l3bpb.RealList{Members: append(service.Reals.GetMembers(), &l3bpb.Real{
 					Key:           &l3bpb.RealKey{DestinationAddress: destination},
 					InitialWeight: proto.Uint32(0),
-				})
+				})}
 			}
 			err := service.Validate()
 			if tc.valid {
@@ -128,7 +128,7 @@ func Test_Validate_VirtualService_IPv6Source(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			service := validVirtualService()
 			service.SourceBaseIpv4 = []byte{192, 0, 2, 1}
-			service.Reals.Members = []*l3bpb.Real{{Key: &l3bpb.RealKey{DestinationAddress: []byte{192, 0, 2, 2}}}}
+			service.Reals = &l3bpb.RealList{Members: []*l3bpb.Real{{Key: &l3bpb.RealKey{DestinationAddress: []byte{192, 0, 2, 2}}}}}
 			service.SourceBaseIpv6 = tc.base
 			if tc.address != nil {
 				service.SourceTemplateIpv6 = &l3bpb.Ipv6SourceTemplate{
@@ -137,10 +137,10 @@ func Test_Validate_VirtualService_IPv6Source(t *testing.T) {
 				}
 			}
 			require.NoError(t, service.Validate())
-			service.Reals.Members = append(service.Reals.Members, &l3bpb.Real{
+			service.Reals = &l3bpb.RealList{Members: append(service.Reals.GetMembers(), &l3bpb.Real{
 				Key:           &l3bpb.RealKey{DestinationAddress: unicast},
 				InitialWeight: proto.Uint32(0),
-			})
+			})}
 			before := proto.CloneOf(service)
 			err := service.Validate()
 			require.True(t, proto.Equal(before, service))
@@ -149,7 +149,7 @@ func Test_Validate_VirtualService_IPv6Source(t *testing.T) {
 			} else {
 				require.ErrorContains(t, err, tc.wantError)
 			}
-			service.Reals.Members = service.Reals.Members[:1]
+			service.Reals = &l3bpb.RealList{Members: service.Reals.GetMembers()[:1]}
 			require.NoError(t, service.Validate())
 		})
 	}
@@ -477,22 +477,100 @@ func Test_Validate_Resize_Domain(t *testing.T) {
 	require.ErrorContains(t, valid((1<<30)+1).Validate(), "must be at most")
 }
 
+// Test_Validate_ExplicitClear verifies that only a present wrapper clears a list.
+func Test_Validate_ExplicitClear(t *testing.T) {
+	for _, input := range []string{`{}`, `{"members":[]}`, `{"members":null}`} {
+		for _, collection := range []proto.Message{&l3bpb.RealList{}, &l3bpb.ServiceList{}} {
+			require.NoError(t, protojson.Unmarshal([]byte(input), collection))
+			wire, err := proto.Marshal(collection)
+			require.NoError(t, err)
+			require.NoError(t, proto.Unmarshal(wire, collection))
+			switch list := collection.(type) {
+			case *l3bpb.RealList:
+				require.Empty(t, list.Members)
+				require.NoError(t, list.Validate())
+			case *l3bpb.ServiceList:
+				require.Empty(t, list.Members)
+				require.NoError(t, (&l3bpb.ModuleConfig{Name: "edge", Services: list}).Validate())
+			}
+		}
+	}
+	for _, input := range []string{`{"members":{}}`, `{"members":[null]}`, `{"members":{"items":null}}`,
+		`{"members":{"items":[]}}`, `{"members":{"items":[null]}}`, `{"empty":null}`, `{"empty":{}}`} {
+		require.Error(t, protojson.Unmarshal([]byte(input), &l3bpb.RealList{}), input)
+		require.Error(t, protojson.Unmarshal([]byte(input), &l3bpb.ServiceList{}), input)
+	}
+	for _, input := range []string{`{}`, `{"services":null}`} {
+		config := &l3bpb.ModuleConfig{Name: "edge"}
+		require.NoError(t, protojson.Unmarshal([]byte(input), config))
+		config.Name = "edge"
+		require.ErrorContains(t, config.Validate(), "services is required")
+	}
+	require.Error(t, (*l3bpb.RealList)(nil).Validate())
+	real, err := proto.Marshal(&l3bpb.Real{Key: &l3bpb.RealKey{DestinationAddress: []byte{192, 0, 2, 1}}})
+	require.NoError(t, err)
+	binding, err := proto.Marshal(&l3bpb.ServiceBinding{
+		Service:            &l3bpb.ObjectRef{Name: "svc", Incarnation: []byte("inc")},
+		MembershipRevision: []byte("revision"),
+	})
+	require.NoError(t, err)
+	for _, tag := range []protowire.Number{1, 2, 3} {
+		var payload []byte
+		if tag == 2 {
+			payload = protowire.AppendBytes(protowire.AppendTag(nil, 1, protowire.BytesType), nil)
+		}
+		wire := protowire.AppendBytes(protowire.AppendTag(nil, tag, protowire.BytesType), payload)
+		reals := &l3bpb.RealList{}
+		require.NoError(t, proto.Unmarshal(wire, reals))
+		require.ErrorContains(t, reals.Validate(), "unknown fields")
+		config := &l3bpb.ModuleConfig{Name: "edge", Services: &l3bpb.ServiceList{}}
+		require.NoError(t, proto.Unmarshal(wire, config.Services))
+		require.ErrorContains(t, config.Validate(), "unknown fields")
+
+		mixed := protowire.AppendTag(wire, 4, protowire.BytesType)
+		require.NoError(t, proto.Unmarshal(protowire.AppendBytes(mixed, real), reals))
+		require.Len(t, reals.Members, 1)
+		require.NoError(t, reals.Members[0].Validate())
+		require.ErrorContains(t, reals.Validate(), "unknown fields")
+		require.NoError(t, proto.Unmarshal(protowire.AppendBytes(mixed, binding), config.Services))
+		require.Len(t, config.Services.Members, 1)
+		require.ErrorContains(t, config.Validate(), "unknown fields")
+	}
+	require.Error(t, (&l3bpb.RealList{Members: []*l3bpb.Real{nil}}).Validate())
+	require.Error(t, (&l3bpb.ModuleConfig{Name: "edge", Services: &l3bpb.ServiceList{Members: []*l3bpb.ServiceBinding{nil}}}).Validate())
+}
+
+func Test_Validate_ModuleConfigLegacyWire(t *testing.T) {
+	legacy, err := proto.Marshal(&l3bpb.BindingList{Members: []*l3bpb.ObjectRef{
+		{Name: "vs-1", Incarnation: []byte("inc")},
+	}})
+	require.NoError(t, err)
+	for _, services := range []*l3bpb.ServiceList{nil, {}} {
+		body, err := proto.Marshal(&l3bpb.ModuleConfig{Name: "config-1", Services: services})
+		require.NoError(t, err)
+		body = protowire.AppendBytes(protowire.AppendTag(body, 18, protowire.BytesType), legacy)
+		var config l3bpb.ModuleConfig
+		require.NoError(t, proto.Unmarshal(body, &config))
+		require.ErrorContains(t, config.Validate(), "unknown fields")
+	}
+}
+
 // Test_Validate_ModuleConfigBindings_Unique verifies that a configuration
-// cannot bind the same virtual service twice.
+// cannot bind the same Service twice.
 func Test_Validate_ModuleConfigBindings_Unique(t *testing.T) {
 	config := &l3bpb.ModuleConfig{
 		Name: "config-1",
-		Bindings: &l3bpb.BindingList{
-			Members: []*l3bpb.ObjectRef{
-				{Name: "vs-1", Incarnation: []byte("inc")},
-				{Name: "vs-1", Incarnation: []byte("inc")},
-			},
-		},
+		Services: &l3bpb.ServiceList{Members: []*l3bpb.ServiceBinding{
+			{Service: &l3bpb.ObjectRef{Name: "vs-1", Incarnation: []byte("inc")}, MembershipRevision: []byte("revision")},
+			{Service: &l3bpb.ObjectRef{Name: "vs-1", Incarnation: []byte("inc")}, MembershipRevision: []byte("revision")},
+		}},
 	}
-	require.ErrorContains(t, config.Validate(), "duplicates an earlier binding")
+	require.ErrorContains(t, config.Validate(), "duplicate service")
 
-	// The same name under another incarnation is a different binding.
-	config.Bindings.Members[1].Incarnation = []byte("other")
+	// A second incarnation does not make the name unique.
+	config.Services.GetMembers()[1].Service.Incarnation = []byte("other")
+	require.ErrorContains(t, config.Validate(), "duplicate service")
+	config.Services.GetMembers()[1].Service.Name = "vs-2"
 	require.NoError(t, config.Validate())
 }
 
@@ -675,13 +753,13 @@ func Test_Validate_RPCNameStorageLimit(t *testing.T) {
 		Key: &l3bpb.RealKey{DestinationAddress: []byte{192, 0, 2, 1}}, Incarnation: identity,
 	}
 	type validator interface{ Validate() error }
-	check := func(label, fieldError string, request validator, name *string) {
+	check := func(limit int, label, fieldError string, request validator, name *string) {
 		t.Run(label, func(t *testing.T) {
 			for _, length := range []int{1, 79, 80, 255, 256} {
 				t.Run(strconv.Itoa(length), func(t *testing.T) {
 					*name = string(makeName(length))
-					if length == 256 {
-						require.EqualError(t, request.Validate(), fieldError+"name must be at most 255 bytes")
+					if length > limit {
+						require.EqualError(t, request.Validate(), fieldError+"name must be at most "+strconv.Itoa(limit)+" bytes")
 						return
 					}
 					require.NoError(t, request.Validate())
@@ -704,7 +782,7 @@ func Test_Validate_RPCNameStorageLimit(t *testing.T) {
 	deleteConfig := &l3bpb.DeleteModuleConfigRequest{ExpectedToken: identity}
 	statusVS := &l3bpb.GetVirtualServiceStatusRequest{}
 	statusConfig := &l3bpb.GetModuleConfigStatusRequest{}
-	createService := &l3bpb.CreateServiceRequest{Permit: identity}
+	createService := &l3bpb.CreateServiceRequest{PolicyRef: &l3bpb.PolicyRef{Source: "test", Key: "allow"}, Permit: identity}
 	deleteService := &l3bpb.DeleteServiceRequest{ExpectedToken: identity}
 	getService := &l3bpb.GetServiceRequest{}
 	statusService := &l3bpb.GetServiceStatusRequest{}
@@ -719,18 +797,21 @@ func Test_Validate_RPCNameStorageLimit(t *testing.T) {
 		{"UpdateRealServerWeight", weight, &weight.Name},
 		{"GetVirtualService", getVS, &getVS.Name},
 		{"ListSessions", sessions, &sessions.Name},
-		{"GetModuleConfig", getConfig, &getConfig.Name},
 		{"ResizeVirtualServiceSessions", resize, &resize.Name},
-		{"DeleteModuleConfig", deleteConfig, &deleteConfig.Name},
 		{"GetVirtualServiceStatus", statusVS, &statusVS.Name},
-		{"GetModuleConfigStatus", statusConfig, &statusConfig.Name},
 		{"CreateService", createService, &createService.Name},
 		{"DeleteService", deleteService, &deleteService.Name},
 		{"GetService", getService, &getService.Name},
 		{"GetServiceStatus", statusService, &statusService.Name},
 	} {
-		check(tc.method+"/name", "", tc.request, tc.name)
+		check(255, tc.method+"/name", "", tc.request, tc.name)
 	}
+
+	prepare.Kind = l3bpb.Kind_KIND_MODULE_CONFIG.Enum()
+	check(79, "PrepareCreate/module.name", "", prepare, &prepare.Name)
+	check(79, "GetModuleConfig/name", "", getConfig, &getConfig.Name)
+	check(79, "DeleteModuleConfig/name", "", deleteConfig, &deleteConfig.Name)
+	check(79, "GetModuleConfigStatus/name", "", statusConfig, &statusConfig.Name)
 
 	createVS := &l3bpb.CreateVirtualServiceRequest{Vs: validVirtualService(), Permit: identity}
 	updateVS := &l3bpb.UpdateVirtualServiceRequest{Vs: validVirtualService(), ExpectedToken: identity}
@@ -743,14 +824,12 @@ func Test_Validate_RPCNameStorageLimit(t *testing.T) {
 		{"CreateVirtualService", createVS, createVS.Vs},
 		{"UpdateVirtualService", updateVS, updateVS.Vs},
 	} {
-		check(tc.method+"/vs.name", "vs: ", tc.request, &tc.service.Name)
+		check(255, tc.method+"/vs.name", "vs: ", tc.request, &tc.service.Name)
 		tc.service.Name = "vs"
-		check(tc.method+"/vs.parent.name", "vs: parent: ", tc.request, &tc.service.Parent.Name)
+		check(255, tc.method+"/vs.parent.name", "vs: parent: ", tc.request, &tc.service.Parent.Name)
 	}
 
-	config := &l3bpb.ModuleConfig{Bindings: &l3bpb.BindingList{
-		Members: []*l3bpb.ObjectRef{{Name: "vs", Incarnation: identity}},
-	}}
+	config := &l3bpb.ModuleConfig{Services: &l3bpb.ServiceList{Members: []*l3bpb.ServiceBinding{{Service: &l3bpb.ObjectRef{Name: "vs", Incarnation: identity}, MembershipRevision: []byte("revision")}}}}
 	for _, tc := range []struct {
 		method  string
 		request validator
@@ -758,14 +837,14 @@ func Test_Validate_RPCNameStorageLimit(t *testing.T) {
 		{"CreateModuleConfig", &l3bpb.CreateModuleConfigRequest{Config: config, Permit: identity}},
 		{"UpdateModuleConfig", &l3bpb.UpdateModuleConfigRequest{Config: config, ExpectedToken: identity}},
 	} {
-		config.Bindings.Members[0].Name = "vs"
-		check(tc.method+"/config.name", "config: ", tc.request, &config.Name)
+		config.Services.GetMembers()[0].Service.Name = "vs"
+		check(79, tc.method+"/config.name", "config: ", tc.request, &config.Name)
 		config.Name = "module"
-		check(tc.method+"/config.bindings.members[0].name", "config: members[0]: ", tc.request, &config.Bindings.Members[0].Name)
+		check(255, tc.method+"/config.services.members[0].service.name", "config: members[0]: ", tc.request, &config.Services.GetMembers()[0].Service.Name)
 	}
 
 	list := &l3bpb.ListVirtualServicesRequest{Parent: &l3bpb.ObjectRef{Incarnation: identity}}
-	check("ListVirtualServices/parent.name", "parent: ", list, &list.Parent.Name)
+	check(255, "ListVirtualServices/parent.name", "parent: ", list, &list.Parent.Name)
 	context := &l3bpb.HealthContext{
 		AssignmentId: identity, ActivationId: identity, StreamId: identity,
 		ConfigRevision: identity, Seq: 1,
@@ -773,10 +852,10 @@ func Test_Validate_RPCNameStorageLimit(t *testing.T) {
 	checks := []*l3bpb.CheckerEvidence{{
 		Vs: &l3bpb.ObjectRef{Incarnation: identity}, Real: real, CheckerId: identity, ProbeId: identity,
 	}}
-	check("SubmitHealthView/checks[0].vs.name", "checks[0]: vs: ",
+	check(255, "SubmitHealthView/checks[0].vs.name", "checks[0]: vs: ",
 		&l3bpb.SubmitHealthViewRequest{Context: context, Checks: checks}, &checks[0].Vs.Name,
 	)
-	check("SubmitHealthDelta/checks[0].vs.name", "checks[0]: vs: ",
+	check(255, "SubmitHealthDelta/checks[0].vs.name", "checks[0]: vs: ",
 		&l3bpb.SubmitHealthDeltaRequest{Context: context, Checks: checks}, &checks[0].Vs.Name,
 	)
 }
@@ -830,7 +909,7 @@ func Test_Validate_Metadata(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			vs := validVirtualService()
-			vs.Metadata = &tc.metadata
+			vs.Metadata = new(tc.metadata)
 			require.ErrorContains(t, vs.Validate(), tc.want)
 		})
 	}

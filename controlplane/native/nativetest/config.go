@@ -13,6 +13,30 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 )
 
+// BindModule keeps the allocator mapping alive until the test stops its
+// workers. Pass a borrowed service to the gateway so it cannot close it early.
+func (m *Dataplane) BindModule(t testing.TB, module interface {
+	NativeAgent() *agent.Agent
+	Close() error
+}) {
+	t.Helper()
+	t.Cleanup(func() { require.NoError(t, module.Close()) })
+	unbind, err := m.BindAllocatorMapping(module.NativeAgent().Instance)
+	require.NoError(t, err)
+	t.Cleanup(unbind)
+}
+
+// BeforeSwitch observes the published generation while workers still run
+// its predecessor. Preparation itself never invokes the observer.
+func (m *Dataplane) BeforeSwitch(observe func(*layout.DpConfig, *layout.CpConfigGen)) cpconfig.Deliver {
+	return func(dp *layout.DpConfig, gen *layout.CpConfigGen) error {
+		if gen.Verdict.State == layout.CpConfigGenVerdictAccepted {
+			observe(dp, gen)
+		}
+		return m.Deliver(dp, gen)
+	}
+}
+
 // AttachAgent reserves the named agent's arena in the shared instance.
 func (m *Dataplane) AttachAgent(t testing.TB, name string, memoryLimit uint64) *agent.Agent {
 	t.Helper()

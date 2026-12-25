@@ -27,9 +27,6 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use commonpb as _;
-use filterpb as _;
-use tabled as _;
 use tokio::{process::Command, time::timeout};
 use tonic::{
     body::Body,
@@ -241,6 +238,10 @@ struct ListVirtualServicesResponse {
 
 #[derive(Clone, PartialEq, prost::Message)]
 struct InventoryPage {
+    #[prost(string, repeated, tag = "5")]
+    retiring: Vec<String>,
+    #[prost(bytes = "vec", tag = "4")]
+    membership_revision: Vec<u8>,
     #[prost(message, repeated, tag = "1")]
     members: Vec<ObjectRef>,
     #[prost(bool, tag = "2")]
@@ -357,7 +358,7 @@ async fn test_prepare_create_distinguishes_grant_and_resolution() {
     let config = directory.path().join("cli.yaml");
     fs::write(&config, "{}").unwrap();
     let planned = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
-    let prepare = vec!["prepare-create", "service", "dns"];
+    let prepare = vec!["prepare-create", "module-config", "dns"];
     let mut resolve = prepare.clone();
     resolve.extend(["--resolve-incarnation", planned]);
     // O01 tags 1..3 issue a grant; tags 4..5 resolve that attempt.
@@ -392,7 +393,7 @@ async fn test_prepare_create_distinguishes_grant_and_resolution() {
 }
 
 /// Runs the binary against a single successful RPC with a scripted body.
-async fn json_reply(response: Vec<u8>, args: &[&str], success: bool) -> serde_json::Value {
+async fn scripted_reply(response: Vec<u8>, args: &[&str], format: &str) -> std::process::Output {
     let directory = tempfile::tempdir().unwrap();
     let config = directory.path().join("cli.yaml");
     fs::write(&config, "{}").unwrap();
@@ -401,10 +402,14 @@ async fn json_reply(response: Vec<u8>, args: &[&str], success: bool) -> serde_js
     let server = Server::builder()
         .add_service(Page(Arc::new(response)))
         .serve_with_incoming(incoming);
-    let output = tokio::select! {
+    tokio::select! {
         result = server => panic!("server stopped: {result:?}"),
-        result = run_v2(&config, &endpoint, args, "json") => result,
-    };
+        result = run_v2(&config, &endpoint, args, format) => result,
+    }
+}
+
+async fn json_reply(response: Vec<u8>, args: &[&str], success: bool) -> serde_json::Value {
+    let output = scripted_reply(response, args, "json").await;
     assert_eq!(success, output.status.success(), "{output:?}");
     serde_json::from_slice(&output.stdout).unwrap()
 }
@@ -437,8 +442,8 @@ async fn test_json_status_suppresses_unobserved_fields() {
 
 #[tokio::test]
 async fn test_malformed_receipt_is_data_loss() {
-    let args = ["service", "create", "--name", "dns", "--permit", "AQ=="];
-    for response in [vec![], vec![138, 1, 3, 10, 1, 1]] {
+    let args = ["vs", "retire", "--name", "dns", "--expected-token", "AQ=="];
+    for response in [vec![], vec![10, 3, 10, 1, 1]] {
         let data = json_reply(response, &args, false).await;
         assert_eq!(false, data["ok"]);
         assert_eq!("DataLoss", data["error"]["code"]);
@@ -457,7 +462,13 @@ async fn test_lab_reads_return_structured_identities() {
     let present = [closed.as_slice(), &[42, 32], &[2; 32]].concat();
     let resolved = json_reply(
         present,
-        &["prepare-create", "service", "dns", "--resolve-incarnation", planned],
+        &[
+            "prepare-create",
+            "module-config",
+            "dns",
+            "--resolve-incarnation",
+            planned,
+        ],
         true,
     )
     .await;
@@ -470,11 +481,21 @@ async fn test_lab_reads_return_structured_identities() {
     let publication = vec![
         10, 22, 10, 8, 10, 3, 100, 110, 115, 18, 1, 1, 18, 1, 2, 26, 1, 3, 40, 1, 66, 2, 8, 1,
     ];
+    let mut service = publication.clone();
+    service.extend([74, 1, 4, 82, 1, 5]);
+    service[1] += 6;
     for (response, args) in [
-        (grant, vec!["prepare-create", "service", "dns"]),
+        (service, vec!["service", "status", "--name", "dns"]),
+        (grant, vec!["prepare-create", "module-config", "dns"]),
         (
             closed,
-            vec!["prepare-create", "service", "dns", "--resolve-incarnation", planned],
+            vec![
+                "prepare-create",
+                "module-config",
+                "dns",
+                "--resolve-incarnation",
+                planned,
+            ],
         ),
         (publication, vec!["module-config", "status", "--name", "dns"]),
     ] {
@@ -487,7 +508,21 @@ async fn test_lab_reads_return_structured_identities() {
             let output = run_v2(&config, &endpoint, &args, "json").await;
             assert!(output.status.success(), "{output:?}");
             let data: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-            if args[0] == "module-config" {
+            if args[0] == "service" {
+                let human = run_v2(&config, &endpoint, &args, "human").await;
+                assert!(human.status.success(), "{human:?}");
+                let report = String::from_utf8_lossy(&human.stdout);
+                for (field, value) in [
+                    ("accepted_token", "Ag=="),
+                    ("target_publication", "Aw=="),
+                    ("policy_token", "BA=="),
+                    ("policy_publication", "BQ=="),
+                ] {
+                    assert_eq!(value, data[field], "{field}");
+                    let pair = format!("{field}={value}");
+                    assert!(report.split_whitespace().any(|item| item == pair), "{report}");
+                }
+            } else if args[0] == "module-config" {
                 assert_eq!("Aw==", data["target_publication"]);
                 assert_eq!(1, data["adoption"]);
                 let human = run_v2(&config, &endpoint, &args, "human").await;
@@ -952,17 +987,102 @@ async fn test_a_token_page_with_pending_cleanup_still_blanks_its_runtime() {
 }
 
 #[tokio::test]
+async fn test_vs_list_keeps_membership_on_empty_and_populated_pages() {
+    use prost::Message as _;
+    let page = |p| ListVirtualServicesResponse { page: Some(p) }.encode_to_vec();
+    let empty = page(InventoryPage { complete: true, ..Default::default() });
+    let rejected = json_reply(empty, &["vs", "list"], false).await;
+    assert_eq!(rejected["ok"], false);
+    let empty = page(InventoryPage {
+        complete: true,
+        membership_revision: vec![5],
+        ..Default::default()
+    });
+    let vs = json_reply(empty, &["vs", "list"], true).await;
+    assert_eq!(
+        vs,
+        serde_json::json!({"complete":true, "membership_revision":"BQ==", "next_cursor":null, "members":[], "retiring":[]})
+    );
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct ParentList {
+        #[prost(message, optional, tag = "17")]
+        page: Option<InventoryPage>,
+    }
+    let mut parent = ParentList {
+        page: Some(InventoryPage {
+            complete: true,
+            members: vec![ObjectRef {
+                name: "p".to_owned(),
+                incarnation: vec![4],
+            }],
+            ..Default::default()
+        }),
+    };
+    for kind in ["service", "module-config"] {
+        assert_eq!(
+            json_reply(parent.encode_to_vec(), &[kind, "list"], true).await,
+            serde_json::json!({"name":"p","incarnation":"BA=="})
+        );
+    }
+    let long = "s".repeat(80);
+    parent.page.as_mut().unwrap().members.push(ObjectRef {
+        name: long.clone(),
+        incarnation: vec![6],
+    });
+    let parent = parent.encode_to_vec();
+    let rejected = scripted_reply(parent.clone(), &["module-config", "list"], "human").await;
+    assert!(!rejected.status.success());
+    assert!(rejected.stdout.is_empty(), "{rejected:?}");
+    let accepted = scripted_reply(parent, &["service", "list"], "human").await;
+    assert!(accepted.status.success(), "{accepted:?}");
+    assert!(String::from_utf8_lossy(&accepted.stdout).contains(&long));
+
+    let full = page(InventoryPage {
+        membership_revision: vec![5],
+        complete: true,
+        members: vec![ObjectRef {
+            name: "vs0".to_owned(),
+            incarnation: vec![4],
+        }],
+        retiring: vec!["vs0".to_owned()],
+        ..Default::default()
+    });
+    let partial = page(InventoryPage {
+        membership_revision: vec![5],
+        next_cursor: vec![9],
+        members: vec![ObjectRef {
+            name: "vs0".to_owned(),
+            incarnation: vec![4],
+        }],
+        ..Default::default()
+    });
+    let partial = json_reply(partial, &["vs", "list"], true).await;
+    assert_eq!(partial["next_cursor"], "CQ==");
+    let vs = json_reply(full, &["vs", "list"], true).await;
+    assert_eq!(vs["membership_revision"], "BQ==");
+    assert_eq!(vs["retiring"], serde_json::json!(["vs0"]));
+    assert_eq!(vs["members"][0]["incarnation"], "BA==");
+}
+
+#[tokio::test]
 async fn test_a_filtered_inventory_keeps_its_filter_in_the_hint() {
     use prost::Message as _;
 
-    // The hint is the only place a script learns how to continue, so a dropped
-    // filter would silently continue a different inventory.
+    // A dropped filter would silently continue a different inventory.
     let page = ListVirtualServicesResponse {
         page: Some(InventoryPage {
-            members: vec![ObjectRef {
-                name: "vs0".to_owned(),
-                incarnation: vec![4],
-            }],
+            membership_revision: vec![5],
+            retiring: vec!["vs0".to_owned()],
+            members: vec![
+                ObjectRef {
+                    name: "vs0".to_owned(),
+                    incarnation: vec![4],
+                },
+                ObjectRef {
+                    name: "vs1".to_owned(),
+                    incarnation: vec![6],
+                },
+            ],
             complete: false,
             next_cursor: vec![9],
         }),
@@ -990,6 +1110,8 @@ async fn test_a_filtered_inventory_keeps_its_filter_in_the_hint() {
         assert_eq!(Some(0), output.status.code(), "{stderr}");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(stdout.contains("vs0"), "{stdout}");
+        assert!(stdout.contains("vs0\tBA==\tretiring=true"), "{stdout}");
+        assert!(stdout.contains("vs1\tBg==\tretiring=false"), "{stdout}");
         assert!(stderr.contains("--cursor=CQ=="), "{stderr}");
         assert!(stderr.contains("--parent=parent --parent-incarnation=BQ=="), "{stderr}");
     };
@@ -1317,11 +1439,11 @@ async fn test_every_operation_reaches_its_own_rpc() {
     let vs_document = directory.path().join("vs.yaml");
     fs::write(
         &vs_document,
-        "key:\n  vip: 192.0.2.10\nparent:\n  name: parent\n  incarnation: AQ==\nreals: []\n",
+        "key:\n  vip: 192.0.2.10\nparent:\n  name: parent\n  incarnation: AQ==\nreals: {}\n",
     )
     .unwrap();
     let bindings_document = directory.path().join("bindings.yaml");
-    fs::write(&bindings_document, "bindings: []\n").unwrap();
+    fs::write(&bindings_document, "services: {}\n").unwrap();
     let targets_document = directory.path().join("targets.yaml");
     fs::write(&targets_document, "targets: []\n").unwrap();
 
@@ -1329,7 +1451,7 @@ async fn test_every_operation_reaches_its_own_rpc() {
     let bindings = bindings_document.to_str().expect("a bindings path").to_owned();
     let targets = targets_document.to_str().expect("a targets path").to_owned();
 
-    let cases: [(&[&str], &str); 22] = [
+    let cases: [(&[&str], &str); 21] = [
         (&["prepare-create", "virtual-service", "vs0"], "PrepareCreate"),
         (
             &["vs", "create", "--name", "vs0", "--file", &vs, "--permit", "AQ=="],
@@ -1429,12 +1551,8 @@ async fn test_every_operation_reaches_its_own_rpc() {
         (&["module-config", "get", "--name", "mc0"], "GetModuleConfig"),
         (&["module-config", "status", "--name", "mc0"], "GetModuleConfigStatus"),
         (
-            &["service", "create", "--name", "svc0", "--permit", "AQ=="],
-            "CreateService",
-        ),
-        (
-            &["service", "delete", "--name", "svc0", "--expected-token", "AQ=="],
-            "DeleteService",
+            &["vs", "retire", "--name", "vs0", "--expected-token", "AQ=="],
+            "RetireVirtualService",
         ),
         (&["service", "list"], "ListServices"),
         (&["service", "get", "--name", "svc0"], "GetService"),
@@ -1442,9 +1560,25 @@ async fn test_every_operation_reaches_its_own_rpc() {
     ];
 
     let run = async {
+        let refused: &[&[&str]] = &[
+            &["prepare-create", "service", "svc0"],
+            &["service", "create", "--name", "svc0", "--permit", "AQ=="],
+            &["service", "update", "--name", "svc0", "--expected-token", "AQ=="],
+            &["service", "delete", "--name", "svc0", "--expected-token", "AQ=="],
+        ];
+        for args in refused {
+            let output = run_v2(&config, &endpoint, args, "human").await;
+            assert_eq!(Some(2), output.status.code(), "{args:?}: {output:?}");
+            assert!(paths.lock().expect("the path recorder").is_empty(), "{args:?}");
+        }
+
         for (args, method) in cases {
             let output = run_v2(&config, &endpoint, args, "human").await;
-            if method.starts_with("Create") || method.starts_with("Update") || method.starts_with("Resize") {
+            if method.starts_with("Create")
+                || method.starts_with("Update")
+                || method.starts_with("Resize")
+                || method == "RetireVirtualService"
+            {
                 assert!(!output.status.success(), "{method}");
                 assert!(output.stdout.is_empty(), "{method}");
                 assert!(
@@ -1462,7 +1596,7 @@ async fn test_every_operation_reaches_its_own_rpc() {
                 String::from_utf8_lossy(&output.stderr)
             );
         }
-        assert_eq!(22, paths.lock().expect("the path recorder").len());
+        assert_eq!(cases.len(), paths.lock().expect("the path recorder").len());
     };
 
     tokio::select! {

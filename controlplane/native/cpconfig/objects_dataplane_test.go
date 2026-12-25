@@ -335,6 +335,28 @@ func Test_UpdateObjects_UnlinkedObjectGetsNoContext(t *testing.T) {
 	}
 }
 
+func Test_CreateObjectWithModule_CompetingCreators(t *testing.T) {
+	memory := newRichFixture(t)
+	first := newObject(t, memory, memory.owner.Agent, "state")
+	second := newObject(t, memory, memory.owner.Agent, "state")
+	winner := newBlackhole(t, memory, "winner")
+	loser := newBlackhole(t, memory, "loser")
+	for _, module := range []*layout.CpModule{winner, loser} {
+		_, err := cpconfig.LinkObject(module, "ring", "state")
+		require.NoError(t, err)
+	}
+
+	require.NoError(t, cpconfig.CreateObjectWithModule(memory.Instance(), first, winner, memory.deliver()))
+	before := publishedModules(t, memory)
+	require.ErrorIs(t, cpconfig.CreateObjectWithModule(memory.Instance(), second, loser, memory.deliver()), cpconfig.ErrObjectReplaced)
+	require.Equal(t, before, publishedModules(t, memory))
+	require.Same(t, first, publishedObject(memory, "state"))
+	freeObject(t, second)
+	require.NoError(t, updateModules(t, memory, loser))
+	require.Same(t, first, publishedObject(memory, "state"))
+	require.Same(t, loser, publishedModule(t, memory.Instance().Cp.CpConfigGen.Get(), "loser"))
+}
+
 // Test_UpdateModules_ObjectContextFollowsTheLink verifies that an object no
 // module links gets its context with the link, and loses it without.
 //

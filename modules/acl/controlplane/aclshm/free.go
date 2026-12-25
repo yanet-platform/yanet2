@@ -26,6 +26,12 @@ func FreeConfig(module *layout.CpModule) error {
 	return nil
 }
 
+// FreePolicy releases an unregistered NewPolicy classifier under its
+// parent's owner hold, after the last parent reader has drained.
+func FreePolicy(config *layout.AclModuleConfig) {
+	destroy(config)
+}
+
 // configOf returns the ACL configuration a module header opens.
 func configOf(module *layout.CpModule) *layout.AclModuleConfig {
 	offset := unsafe.Offsetof(layout.AclModuleConfig{}.CpModule)

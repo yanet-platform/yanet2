@@ -17,12 +17,12 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	nativeagent "github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	decap "github.com/yanet-platform/yanet2/modules/decap/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/tests/forwardtest"
-	unrdup "github.com/yanet-platform/yanet2/modules/unrdup/controlplane"
 	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupshm"
 )
 
@@ -90,7 +90,7 @@ func setupServices(
 	t.Helper()
 
 	harness, agent := newHarness(t, withDecap...)
-	publishServices(t, newBackend(t, harness, agent), sources, services)
+	require.NoError(t, publishServices(t, harness, agent, sources, services))
 	if len(withDecap) != 0 && withDecap[0] {
 		backend := decap.NewBackend(agent, cpconfig.WithDelivery(harness.Deliver))
 		module, err := backend.Update("decap", decap.PrefixSets{
@@ -127,40 +127,34 @@ func newHarness(t testing.TB, withDecap ...bool) (*nativetest.Dataplane, *native
 	return harness, agent
 }
 
-// newBackend returns an unrdup backend publishing natively through the
-// agent, delivering each generation to the harness's workers.
-func newBackend(t testing.TB, harness *nativetest.Dataplane, agent *nativeagent.Agent) unrdup.Backend {
-	t.Helper()
-	return unrdup.NewBackend(agent, cpconfig.WithDelivery(harness.Deliver))
-}
-
-// moduleConfig returns the configuration of the sources, each taken as
-// its family's, and the services.
-func moduleConfig(sources []xnetip.Network, services []unrdupshm.Service) *unrdup.ModuleConfig {
-	config := &unrdup.ModuleConfig{Services: services}
-	for _, source := range sources {
-		if source.Addr().Is4() {
-			config.SourceV4 = source
-		} else {
-			config.SourceV6 = source
-		}
-	}
-	return config
-}
-
-// publishServices publishes the configuration of the sources and services
-// under the test's name through the backend.
+// Only this isolated dataplane fixture uses unbound services without revisions.
 func publishServices(
 	t testing.TB,
-	backend unrdup.Backend,
+	harness *nativetest.Dataplane,
+	owner *nativeagent.Agent,
 	sources []xnetip.Network,
 	services []unrdupshm.Service,
-) {
+) error {
 	t.Helper()
-
-	module, err := backend.Update(configName, moduleConfig(sources, services))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = module.Free() })
+	var source4 xnetip.Network4
+	var source6 xnetip.Network6
+	for _, source := range sources {
+		if network, ok := source.IPv4(); ok {
+			source4 = network
+		} else if network, ok := source.IPv6(); ok {
+			source6 = network
+		}
+	}
+	module, err := unrdupshm.NewConfig(owner, configName, source4, source6, services)
+	if err != nil {
+		return err
+	}
+	if err := cpconfig.UpdateModules(owner.Instance, []*layout.CpModule{module}, cpconfig.WithDelivery(harness.Deliver)); err != nil {
+		require.NoError(t, unrdupshm.FreeConfig(module))
+		return err
+	}
+	t.Cleanup(func() { _ = unrdupshm.FreeConfig(module) })
+	return nil
 }
 
 func bothSources() []xnetip.Network {
@@ -1086,20 +1080,19 @@ func Test_Unrdup_ClassifiesTheQuotedEndpoint(t *testing.T) {
 // configuration keeps serving.
 func Test_Unrdup_FailedUpdateKeepsThePublishedConfig(t *testing.T) {
 	harness, agent := newHarness(t)
-	backend := newBackend(t, harness, agent)
 	sources := []xnetip.Network{mustNetwork(sourceV4)}
 	services := []unrdupshm.Service{{
 		VIP:       vip,
 		Peers:     []netip.Addr{peerV4},
 		Endpoints: []unrdupshm.Endpoint{{Port: servicePort, Proto: ipprotoTCP}},
 	}}
-	publishServices(t, backend, sources, services)
+	require.NoError(t, publishServices(t, harness, agent, sources, services))
 	wirePipeline(t, harness, agent)
 	allocator := &agent.Agent.BlockAllocator
 	free := agent.FreeSize()
 
 	restore := nativetest.LeaveOnly(t, allocator)
-	_, err := backend.Update(configName, moduleConfig(sources, services))
+	err := publishServices(t, harness, agent, sources, services)
 	restore()
 
 	require.ErrorIs(t, err, shmalloc.ErrNoMemory)
@@ -1114,22 +1107,19 @@ func Test_Unrdup_FailedUpdateKeepsThePublishedConfig(t *testing.T) {
 // replaces a live service set, not just an initially empty configuration.
 func Test_Unrdup_EmptyUpdateClearsPublishedServices(t *testing.T) {
 	harness, agent := newHarness(t)
-	backend := newBackend(t, harness, agent)
 	sources := []xnetip.Network{mustNetwork(sourceV4)}
-	publishServices(t, backend, sources, []unrdupshm.Service{{
+	require.NoError(t, publishServices(t, harness, agent, sources, []unrdupshm.Service{{
 		VIP:       vip,
 		Peers:     []netip.Addr{peerV4},
 		Endpoints: []unrdupshm.Endpoint{{Port: servicePort, Proto: ipprotoTCP}},
-	}})
+	}}))
 	wirePipeline(t, harness, agent)
 	frame := servedError().frame()
 	before := runFrame(t, harness, frame)
 	require.Len(t, before.Output, 1, "the published service clones")
 	require.Len(t, before.Drop, 1, "the published service consumes the error")
 
-	module, err := backend.Update(configName, moduleConfig(sources, nil))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = module.Free() })
+	require.NoError(t, publishServices(t, harness, agent, sources, nil))
 
 	after := runFrame(t, harness, frame)
 	require.Equal(t, [][]byte{frame}, after.Output, "the removed endpoint passes unchanged without clones")

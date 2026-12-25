@@ -94,6 +94,29 @@ func CheckConfig(config Config) error {
 	return err
 }
 
+// MatchesLayer checks immutable layout fields before a retained layer is used.
+func MatchesLayer(layer *layout.Fwmap, config Config) bool {
+	if layer == nil || config.KeySize == 0 || config.ValueSize == 0 {
+		return false
+	}
+	shape, err := layerGeometry(config)
+	if err != nil {
+		return false
+	}
+	setDefaults(&config)
+	return layer.IndexSize == shape.IndexSize && layer.WorkerCount == config.WorkerCount &&
+		layer.KeySize == config.KeySize && layer.ValueSize == config.ValueSize &&
+		layer.IndexMask == shape.IndexSize/uint32(layout.FwmapBucketEntries)-1 &&
+		layer.BucketsChunkShift == uint16(bits.OnesCount32(chunkIndexMask)) &&
+		layer.ExtraSize == shape.ExtraSize && layer.ExtraBuckets.IsNil() == (shape.ExtraSize == 0) &&
+		layer.KeysInChunk == min(shape.IndexSize, shape.KeysPerChunk) && layer.KeysChunkCnt == shape.KeysChunks &&
+		layer.ValuesInChunk == min(shape.IndexSize, shape.ValuesPerChunk) && layer.ValuesChunkCnt == shape.ValuesChunks &&
+		!layer.Buckets.IsNil() && !layer.KeyStore.IsNil() && !layer.ValueStore.IsNil() &&
+		uint64(layer.HashFnId) == config.HashFunction && uint64(layer.KeyEqualFnId) == config.KeyEqualFunction &&
+		uint64(layer.CopyKeyFnId) == config.CopyKeyFunction && uint64(layer.UpdateValueFnId) == config.UpdateValueFunction &&
+		uint64(layer.PromoteValueFnId) == config.PromoteValueFunction
+}
+
 // layerGeometry rounds a configuration's sizes as fwmap_new does, or
 // refuses them.
 func layerGeometry(config Config) (geometry, error) {

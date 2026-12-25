@@ -73,10 +73,20 @@ weight composition changes; scheduling weights and administrative state remain
 separate. CP retains authoritative health expiry and effective-state publication;
 no operator health timer or active-state cache is introduced.
 
-Failure, hang or restart of Monalive, l3b operator or announcer must withdraw all
-managed VIPs. This is an MVP obligation, not a deferred guarantee. The selected
-mechanism is BIRD `protocol monalive`: periodic state requests and prefix
-confirmation over Unix datagram sockets; BIRD independently removes unconfirmed
+After shared director loss, withdraw all node prefixes before restarting all
+YANET pods with fresh dataplane storage and an empty operator runtime directory.
+Replay the current snapshot and require fresh health and quorum, ACL adoption
+and worker confirmation before reannouncement. An operator-only restart keeps
+the checkpoint and pending operations.
+
+The [manual MVP](lab.md) uses `birdc` to withdraw the lab VIPs and check local
+routes and export views. It requires no peer acknowledgement and does not
+implement automatic expiry.
+
+In production, failure, hang or restart of Monalive, l3b operator or announcer
+must withdraw all managed VIPs. The selected mechanism is BIRD `protocol monalive`:
+periodic state requests and prefix confirmation over Unix datagram sockets.
+BIRD must independently remove unconfirmed
 routes without relying on sender liveness. Announcer, not Monalive, is the sender
 in the target integration: only announcer applies current final operator
 readiness including health.
@@ -88,7 +98,9 @@ Ready or live RPC without fresh results cannot renew permission. An include-only
 backend without independent BIRD expiry does not meet this contract. Integration
 is not implemented.
 
-Even a restart shorter than TTL requires withdrawal before reannouncement.
+A restart shorter than TTL can leave routes in BIRD. Confirm removal or
+absence of the current VIP set before reannouncement. Retired VIPs remain
+withdraw-only and drain independently of current VIP readiness.
 Distinguish process incarnations, fence the old sender and prove
 withdraw→reannounce ordering. BIRD's periodic timer alone does not prove it.
 Fresh health/serving readiness is mandatory after
@@ -196,7 +208,7 @@ withdrawal application: lease alone is not an upper bound. Renewal and removal
 must fit health/readiness budgets. Unproved bounds or invalid combinations fail
 announcement closed; reducing a budget does not refresh old observations.
 For a fixed checker/activation, each published checker deadline derives from
-accepted probe evidence; descriptor replacement, takeover or worker restart does
+accepted probe evidence; descriptor replacement, operator restart or worker restart does
 not refresh it. Extending it requires a genuinely newer accepted observation,
 not a new publication timestamp. Renewing stream liveness cannot extend a checker
 deadline. Recovery must preserve these provenance and non-renewal invariants.
@@ -244,7 +256,7 @@ reject accepted observations. New observation admission remains bounded by reser
 resources and must report exhaustion before acceptance. Worker adoption is separate:
 this does not promise every worker saw
 the intermediate state or a global traffic stop. Preserve the obligation across
-takeover and outcome-cache eviction; bounded retention/admission is part of the
+operator restart and outcome-cache eviction; bounded retention/admission is part of the
 publisher proof, not permission to silently discard it. Other partial-batch
 supersession/coalescing and equal-result provenance details remain to be specified.
 
@@ -284,7 +296,7 @@ publication predating that transition, an accepted observation, attempted
 publication, lost reply alone, outcome-cache eviction, deadline expiry, worker
 pin invalidation, route withdrawal or a new real's disabled start is not that
 proof. A lost publication reply is reconciled to the actual outcome; uncertainty
-does not discharge the obligation or authorize destructive retry. Takeover
+does not discharge the obligation or authorize destructive retry. An operator restart
 preserves pending obligations and established settlement evidence. Once covered
 by a proven successful disable publication, the obligation does not require a
 second publication merely for removal; a later independent transition can create
@@ -295,26 +307,21 @@ is required between the successful disable publication and structural acceptance
 Retained readers and worker-enforced health expiry keep their existing separate
 rules. Failed publication can block removal indefinitely; this is not permission
 to invent a timeout exemption or silently discard accepted state. The concrete
-bounded admission, retention, enrollment/settlement and crash-recovery proof
+bounded admission, retention, enrollment/settlement and lost-reply proof
 remains D01/D05 work; no unbounded per-address history or new public flag is selected.
 
 ## Capabilities and RPC hops
 
-- Authenticate and authorize the operation and object scope **before**
-  mutation or protected-status disclosure. Derive source identity from the
-  authenticated principal plus approved assignment, not a submitted name.
-- A source may initialize, submit deltas, heartbeat and query outcomes only
-  for its assigned objects. A status reader can read authorized status but
-  cannot write or inspect sessions. Operator authority to manage assignments
-  and administrative state does not itself grant observation-source authority.
+- The Gateway authorizes RPC methods. A grant for a health method applies
+  to every configured assignment. Without RBAC all methods are allowed.
+  Validate assignment existence, activation and stream state in the receiver.
+  Grant health writes separately from status reads and administration.
 - Initial views and deltas must validate the **current** configuration and
   real incarnation. A new epoch or reused address grants no inherited rights.
-  Outcome queries require source authority; unknown or unauthorized targets
+  Outcome queries require the corresponding RPC grant; unknown or unauthorized targets
   must not leak diagnostics through status or errors.
-- Reuse platform authentication/authorization under #2735 and prove trusted
-  principal delivery across actual Gateway/registration/backend RPC hops.
-  Gateway-local identity alone is not evidence that the receiving service
-  authenticates a caller. Fixture credentials are not production grants.
+- Use platform authentication and RBAC at the Gateway. The backend does
+  not receive a trusted caller identity. Fixture credentials are not production grants.
 
 ## Operator metadata boundary
 
@@ -326,7 +333,8 @@ uniqueness or inheritance. Full create/replace writes submitted/default
 strings for surviving reals while preserving manual weight, administrative
 state, incarnation and pins. Equality includes strings; metadata-only changes
 advance the owning CAS once (real metadata uses VS CAS); stale CAS is Aborted.
-Partial/admin/weight/resize/runtime operations and recovery preserve strings.
+Partial/admin/weight/resize/runtime operations and operator restarts preserve
+strings. After director loss, replay supplies the strings for the new instance.
 
 F39 is **not** an epoch, checker revision, anti-ABA identity, freshness evidence,
 authorization, publisher generation or adoption proof. Replacing the former
@@ -356,7 +364,7 @@ register's accountable approval or the cross-process publisher proof.
 | Contract and deployment owners / #2775 | Approve age evidence, uncertainty and clock-jump/restart rules, independent freshness/liveness/deadline bounds. |
 | Resource owner / #2775 | Approve recovery-window capacity, exhaustion/eviction and stale exclusion after eviction. |
 | Publication / #2725/#2762/#2775 | Specify the current target and prove publication, including intermediate disable. |
-| Trust-policy owner / #2735/#2775 | Approve actual principals, assignments, trusted identity delivery and grants. |
+| Trust-policy owner / #2735/#2775 | Approve Gateway principals and method grants covering all configured assignments. |
 | Health-integration owner / #2775 | Verify selected empty-checker ineligibility and validate timing/lease ownership while preserving AND and fail-closed semantics for required checkers. |
 | Operator Q/H / #2775 | Weight encoding and numeric bounds; proof of freshness and quorum reset. |
 
@@ -377,14 +385,14 @@ eligibility **is already a requirement**, not a pending owner decision.
 | Worker expiry | Equality with the earliest required checker/stream deadline rejects eligibility for both new selection and pin use. Repeat with failed disable publication, an old enabled descriptor, idle/resumed worker and unverifiable clock mapping. A later successful probe cannot extend the deadline in an immutable older descriptor. |
 | Authority | Health cannot override admin disable/drain; weight0 excludes new choice but does not invalidate an enabled/healthy stateful pin outside bypass. One healthy checker cannot override another's unknown; empty required-checker set remains ineligible even if admin-enabled. |
 | Q/H and weights | Test first startup and restart separately. Start the restart case with quorum up and the VIP advertised. Verify withdrawal and no reannouncement with fresh in-band W. Fresh W at the up threshold raises quorum, but reannouncement also requires the other readiness checks. Test prior up/down inside the band,W=0,Q−H,Q+H, and loss of the last contributor. For the remaining membership cases, start up and keep fresh, nonzero W inside the hysteresis band through the decision. Recreation of a contributing VS, entry into the set, and exit that leaves the set nonempty reset quorum to down. Changing a VS that stays outside the unchanged set, or changing only metadata, leaves quorum up. Verify dynamic weight expiry on omission with unchanged scheduling weight. Check provenance without inventing missing defaults. |
-| Intermediate disable | Accept disable then recovery before publication; recovery-enable publication cannot overtake or absorb the successful disabled-state publication. Repeat with failed publication, lost acknowledgement, takeover and outcome-cache eviction; no implicit all-worker adoption wait. |
+| Intermediate disable | Accept disable then recovery before publication; recovery-enable publication cannot overtake or absorb the successful disabled-state publication. Repeat with failed publication, lost acknowledgement, operator restart and outcome-cache eviction; no implicit all-worker adoption wait. |
 | Disable versus recreation | Accept disable for i1, fail publication, then attempt O03 real removal (including explicit empty and a changed port/key) or O04 VS deletion: FailedPrecondition, whole request unchanged, no queued deletion. Repeat transfer-by-recreation. After proven successful disabled-state publication, retry under valid CAS may remove; recreate as fresh i2/VS, never alias another port/incarnation. No all-worker adoption wait. |
-| Removal ordering and recovery | Race accepted disable with final structural acceptance in both orders; delayed prevalidated observations cannot attach to removed/recreated identities. Inject lost publication reply, takeover, outcome-cache eviction and uncertain settlement state: pending remains FailedPrecondition, uncertain authority/provenance Unavailable, proven settlement permits normal removal checks. An old disable publication predating the transition is not coverage. Test stale CAS before pending-precondition failure and a valid no-op/survivor-preserving replacement while pending; unrelated reals never partially remove. Bound retained resources before admission, not by erasing an accepted obligation. |
+| Removal ordering and recovery | Race accepted disable with final structural acceptance in both orders; delayed prevalidated observations cannot attach to removed/recreated identities. Inject lost publication reply, operator restart, outcome-cache eviction and uncertain settlement state: pending remains FailedPrecondition, uncertain authority/provenance Unavailable, proven settlement permits normal removal checks. An old disable publication predating the transition is not coverage. Test stale CAS before pending-precondition failure and a valid no-op/survivor-preserving replacement while pending; unrelated reals never partially remove. Bound retained resources before admission, not by erasing an accepted obligation. |
 | Recreation with worker lag | Satisfy any pending-disable obligation by successful disabled publication before removal; retain an earlier enabled i1 descriptor on a lagging worker while removal/readdition commits elsewhere. With other eligibility conditions unchanged, test both removal-adoption-before-expiry and retained-i1-deadline-before-adoption: i1 becomes invalid at the first boundary, including expiry before adoption, and follows existing invalid-pin disposition. A worker adopting removal cannot alias an i1 pin to i2. Include recently healthy i1 with substantial remaining lifetime within the approved age budget, not an impermissible future observation. Assert forwarding-decision eligibility, not a wall-time TX cutoff; i2's disabled start alone does not remove the old-worker exposure. |
 | Admission exhaustion | Exhaust reserved observation/publication-obligation capacity before accepting a new transition: reject without new accepted state or publication effects; preserve all previously accepted disable obligations. Distinguish this from eviction of an already accepted result's outcome cache. |
 | Publication | Accepted versus published versus adopted; failed and lost expiry acknowledgement; actual generation/scope; approved equal-result/supersession/coalescing. |
 | Cancellation | Before/after acceptance for view, delta and heartbeat; response loss, bounded recovery, cache exhaustion and post-eviction uncertainty without replay. |
-| Trust | Unauthorized writes leave state unchanged; forbidden status/error does not disclose protected data; scope and principal survive actual RPC hops. |
+| Trust | Unauthorized writes leave state unchanged; forbidden status/error does not disclose protected data; verify method grants at Gateway ingress and assignment validation at the receiver. |
 | Metadata | Equal, changed and reused F39 values never validate stale health or certify adoption. |
 
 These vectors are approval and implementation obligations, not passing tests.

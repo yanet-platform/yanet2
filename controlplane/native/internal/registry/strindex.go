@@ -3,13 +3,15 @@
 package registry
 
 import (
+	"bytes"
 	"math/bits"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
-// KeyReader returns the stored key without its terminating zero.
+// KeyReader returns the stored key without its terminating zero,
+// or nil for an invalid value.
 type KeyReader func(value uint32) []byte
 
 func strValues(index *layout.StrIndex) []uint32 {
@@ -42,16 +44,51 @@ func StrFini(index *layout.StrIndex) {
 
 // StrLookup returns the value stored under a key, or Invalid.
 func StrLookup(index *layout.StrIndex, key string, keySize int, read KeyReader) uint32 {
-	if index.Capacity == 0 {
+	if index.Size == 0 || index.Size > index.Capacity/sparseFactor ||
+		index.Capacity > shmalloc.MaxSize/4 || index.Values.IsNil() {
 		return Invalid
 	}
 	values := strValues(index)
 	want := FieldKey(key, keySize)
 	slot := strSlot(index, want)
-	for values[slot] != Invalid && string(read(values[slot])) != want {
+	for range index.Size {
+		value := values[slot]
+		if value == Invalid {
+			break
+		}
+		if actual := read(value); actual != nil && string(actual) == want {
+			return value
+		}
 		slot = (slot + 1) % index.Capacity
 	}
-	return values[slot]
+	return Invalid
+}
+
+// StrAppendGroup indexes consecutive distinct names in a reserved private
+// index. A failure leaves any successfully inserted prefix in place.
+func StrAppendGroup(index *layout.StrIndex, prefix []byte, end uint64, read KeyReader) bool {
+	if end > uint64(index.Capacity)/sparseFactor || index.Values.IsNil() {
+		return false
+	}
+	values := strValues(index)
+	prefix = prefix[:len(prefix)&^3]
+	hash := FNV1a(prefix, 0)
+	for uint64(index.Size) < end {
+		key := read(index.Size)
+		if !bytes.HasPrefix(key, prefix) {
+			return false
+		}
+		slot := uint32(extendFNV1a(key[len(prefix):], hash)) % index.Capacity
+		for values[slot] != Invalid {
+			if bytes.Equal(read(values[slot]), key) {
+				return false
+			}
+			slot = (slot + 1) % index.Capacity
+		}
+		values[slot] = index.Size
+		index.Size++
+	}
+	return true
 }
 
 // StrPlace stores a new key in an index with room reserved for it.

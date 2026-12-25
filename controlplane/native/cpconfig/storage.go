@@ -14,6 +14,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
 const (
@@ -39,6 +40,7 @@ const (
 	// storageRegistryPrealloc is the initial capacity of a worker's
 	// counter storage registry (COUNTER_REGISTRY_PREALLOC).
 	storageRegistryPrealloc = 8
+	maxStorageCapacity      = shmalloc.MaxSize / uint64(unsafe.Sizeof(layout.CpCounterStorage{}))
 )
 
 // spawnStorage returns the worker's storage of a counter registry's
@@ -90,11 +92,14 @@ func (m *build) spawnStorage(old *layout.CounterStorage, counters *layout.Counte
 		// address when another generation continues the pages.
 		at := lines[pool] + counter.Offset
 		page := blocks[at/counterPageSize].Get().Pages.Get()
-		values := page.Values[at%counterPageSize/8:][:counter.Size]
+		values := page.Values[at%counterPageSize/8:][:1<<pool]
 		if counter.Flags&counterFlagClearSlot != 0 {
 			// No published worker writes a released slot any more: the
 			// new name starts from zero.
-			clear(values)
+			// A pinned reader may still inspect the retired name.
+			for word := range values {
+				atomic.StoreUint64(&values[word], 0)
+			}
 		}
 		handles[idx].Set(byteView(&values[0]))
 	}
@@ -220,6 +225,43 @@ func byteView(value *uint64) *byte {
 	return (*byte)(unsafe.Pointer(value))
 }
 
+// CounterValue checks the cached handle against the pinned storage's page.
+func CounterValue(storage *layout.CounterStorage, index uint64) *byte {
+	counters := storage.Registry.Get()
+	if counters == nil || index >= counters.Count || counters.Count > counters.NameChunkCount*layout.CounterNameChunkLen ||
+		!validCounterChunks(counters) || storage.CounterValueHandles.IsNil() {
+		return nil
+	}
+	counter := counters.Counter(index)
+	power := logUp(counter.Size)
+	if power >= len(storage.Pools) || counter.Offset%(8<<power) != 0 {
+		return nil
+	}
+	pool := &storage.Pools[power]
+	if pool.BlockCount == 0 || pool.Blocks.IsNil() || pool.BlockCount > shmalloc.MaxSize/8 {
+		return nil
+	}
+	blocks := registry.Slice(pool.Blocks.Get(), pool.BlockCount)
+	first := blocks[0].Get()
+	if first == nil || first.Pages.IsNil() {
+		return nil
+	}
+	at := poolLine(first.Pages.Get(), power) + counter.Offset
+	idx := at / counterPageSize
+	if at < counter.Offset || idx >= pool.BlockCount {
+		return nil
+	}
+	block := blocks[idx].Get()
+	if block == nil || block.Pages.IsNil() {
+		return nil
+	}
+	value := byteView(&block.Pages.Get().Values[at%counterPageSize/8])
+	if registry.Slice(storage.CounterValueHandles.Get(), counters.Count)[index].Get() != value {
+		return nil
+	}
+	return value
+}
+
 func storageItems(storages *layout.CpConfigCounterStorageRegistry) []layout.CpCounterStorage {
 	return registry.Slice(storages.Items.Get(), storages.Capacity)
 }
@@ -248,8 +290,64 @@ func (m *build) initStorages(storages *layout.CpConfigCounterStorageRegistry) er
 func storageIndex(storages *layout.CpConfigCounterStorageRegistry, tags *tagSet, hash uint32) uint32 {
 	items := storageItems(storages)
 	return registry.IndexLookup(&storages.TagIndex, hash, func(value uint32) bool {
-		return tags.Equal(&items[value])
+		return uint64(value) < storages.Count && tags.Equal(&items[value])
 	})
+}
+
+// LookupModuleStorage borrows the storage for one position on a pinned worker.
+func LookupModuleStorage(worker *layout.ConfigGenEctx, position zone.ModulePosition) *layout.CpCounterStorage {
+	item := lookupStorage(worker, moduleTags(modulePathTags(
+		position.Device, position.Pipeline, position.Function, position.Chain, position.ModuleType, position.ModuleName,
+	)))
+	if item == nil || item.Storage.IsNil() {
+		return nil
+	}
+	return item
+}
+
+// LookupObjectStorage borrows the storage for a named object on a pinned worker.
+func LookupObjectStorage(worker *layout.ConfigGenEctx, objectType, name string) *layout.CounterStorage {
+	item := lookupStorage(worker, objectTags(objectType, name))
+	if item == nil || worker.Objects.IsNil() || worker.CpConfigGen.IsNil() {
+		return nil
+	}
+	gen := worker.CpConfigGen.Get()
+	idx, found := registry.LookupObjectIndex(&gen.ObjectRegistry, objectType, name)
+	if !found || idx >= worker.ObjectCount || gen.ConfigGenEctxs.IsNil() ||
+		worker.ObjectCount != gen.ObjectRegistry.EntityRegistry.Registry.Capacity {
+		return nil
+	}
+	// The label lookup and the worker's execution context must identify one storage.
+	view := registry.Slice(worker.Objects.Get(), worker.ObjectCount)[idx].Get()
+	if view == nil || view.WorkerIdx >= gen.ConfigGenEctxCount ||
+		registry.Slice(gen.ConfigGenEctxs.Get(), gen.ConfigGenEctxCount)[view.WorkerIdx].Get() != worker ||
+		view.CpObject.Get() != registry.Container[layout.CpObject](registry.Item(&gen.ObjectRegistry.EntityRegistry.Registry, idx), 0) ||
+		view.CounterStorage.Get() != item.Storage.Get() {
+		return nil
+	}
+	return view.CounterStorage.Get()
+}
+
+func validStorages(registered *layout.CpConfigCounterStorageRegistry) bool {
+	return registered != nil && !registered.Items.IsNil() && registered.Count <= registered.Capacity &&
+		registered.Capacity >= storageRegistryPrealloc && registered.Capacity <= maxStorageCapacity &&
+		registered.Capacity&(registered.Capacity-1) == 0 && !registered.TagIndex.Entries.IsNil() &&
+		uint64(registered.TagIndex.Capacity) == registered.Capacity && uint64(registered.TagIndex.Count) == registered.Count
+}
+
+func lookupStorage(worker *layout.ConfigGenEctx, tags tagSet) *layout.CpCounterStorage {
+	if worker == nil {
+		return nil
+	}
+	registered := worker.CounterStorageRegistry.Get()
+	if !validStorages(registered) {
+		return nil
+	}
+	index := storageIndex(registered, &tags, tags.Hash())
+	if uint64(index) >= registered.Count {
+		return nil
+	}
+	return &storageItems(registered)[index]
 }
 
 // registerStorage registers a storage under the tags in the worker's
@@ -263,6 +361,9 @@ func (m *build) registerStorage(tags *tagSet, hash uint32, storage *layout.Count
 		return ErrStorageRegistered
 	}
 	if storages.Count == storages.Capacity {
+		if storages.Capacity > maxStorageCapacity/2 {
+			return fmt.Errorf("grow counter storage registry: %w", errZoneMemory)
+		}
 		context := storages.MemoryContext.Get()
 		grown, ok := allocArray[layout.CpCounterStorage](context, storages.Capacity*2, stale)
 		if !ok {
@@ -286,8 +387,9 @@ func (m *build) registerStorage(tags *tagSet, hash uint32, storage *layout.Count
 	item.Storage.Set(storage)
 	item.TagCount = uint64(tags.Count)
 	tags.Store(item)
-	// The index was grown to hold every item.
-	_ = registry.IndexInsert(&storages.TagIndex, hash, uint32(storages.Count))
+	if !registry.IndexInsert(&storages.TagIndex, hash, uint32(storages.Count)) {
+		return fmt.Errorf("insert counter storage index: %w", errZoneMemory)
+	}
 	storages.Count++
 	return nil
 }

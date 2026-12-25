@@ -23,14 +23,14 @@ import (
 
 // Reference bodies, from the F30 format's reference-bytes.json.
 const (
-	referenceVsExport = "0a3f8a01037673309201060a04c000020a9a010b0a06706172656e74120101a2011f0a0d0a090a04c000021410903f10640a0e0a090a04c633640710913f10c8011080201a150a0f0a090a04c000021410903f1202a1a2106418011a170a100a090a04c633640710913f1203b1b2b310c8011800"
+	referenceVsExport = "0a3f8a01037673309201060a04c000020a9a010b0a06706172656e74120101a2011f220d0a090a04c000021410903f1064220e0a090a04c633640710913f10c8011080201a150a0f0a090a04c000021410903f1202a1a2106418011a170a100a090a04c633640710913f1203b1b2b310c8011800"
 
-	referenceVsExportUnknownAdmin = "0a3f8a01037673309201060a04c000020a9a010b0a06706172656e74120101a2011f0a0d0a090a04c000021410903f10640a0e0a090a04c633640710913f10c8011080201a150a0f0a090a04c000021410903f1202a1a2106418011a150a100a090a04c633640710913f1203b1b2b310c801"
+	referenceVsExportUnknownAdmin = "0a3f8a01037673309201060a04c000020a9a010b0a06706172656e74120101a2011f220d0a090a04c000021410903f1064220e0a090a04c633640710913f10c8011080201a150a0f0a090a04c000021410903f1202a1a2106418011a150a100a090a04c633640710913f1203b1b2b310c801"
 
-	referenceModuleConfigExport = "0a1e8a01036d63309201150a080a037673301201010a090a0376733112020202"
+	referenceModuleConfigExport = "0a318a01036d6330a20110220e0a090a0473766330120101120102aa01150a080a037673301201010a090a0376733112020202"
 
 	// A service export carries its name only: field 1 holds the name.
-	referenceServiceExport = "0a0473766330"
+	referenceServiceExport = "0a0473766330120d0a04746573741205616c6c6f77"
 )
 
 //go:fix inline
@@ -69,8 +69,8 @@ func secondReal() *l3bpb.RealRef {
 
 func moduleConfig() *l3bpb.ModuleConfig {
 	return &l3bpb.ModuleConfig{
-		Name: "mc0",
-		Bindings: &l3bpb.BindingList{Members: []*l3bpb.ObjectRef{
+		Name:     "mc0",
+		Services: &l3bpb.ServiceList{Members: []*l3bpb.ServiceBinding{{Service: &l3bpb.ObjectRef{Name: "svc0", Incarnation: []byte{1}}, MembershipRevision: []byte{2}}}}, Confirmed: &l3bpb.BindingList{Members: []*l3bpb.ObjectRef{
 			{Name: "vs0", Incarnation: []byte{0x01}},
 			{Name: "vs1", Incarnation: []byte{0x02, 0x02}},
 		}},
@@ -414,6 +414,23 @@ func Test_ModuleConfigExport_Reference(t *testing.T) {
 	checkReference(t, "module-config", referenceModuleConfigExport, body, err)
 }
 
+// Test_Export_EmptyMetadata verifies that empty strings leave the canonical bytes unchanged.
+func Test_Export_EmptyMetadata(t *testing.T) {
+	vs := virtualService(t)
+	vs.Metadata = new("")
+	vs.Reals.Members[0].Metadata = new("")
+	body, err := l3bpb.EncodeVirtualServiceExport(vs, 4096, []l3bpb.AcceptedRealState{
+		{Real: firstReal(), ConfiguredWeight: 100, AdminEnabled: new(true)},
+		{Real: secondReal(), ConfiguredWeight: 200, AdminEnabled: new(false)},
+	})
+	checkReference(t, "virtual-service", referenceVsExport, body, err)
+
+	config := moduleConfig()
+	config.Metadata = new("")
+	body, err = l3bpb.EncodeModuleConfigExport(config)
+	checkReference(t, "module-config", referenceModuleConfigExport, body, err)
+}
+
 // Test_ModuleConfigExport_KeepsBindingOrder verifies that reversing the input
 // bindings reverses their order in the exported descriptor.
 func Test_ModuleConfigExport_KeepsBindingOrder(t *testing.T) {
@@ -422,8 +439,8 @@ func Test_ModuleConfigExport_KeepsBindingOrder(t *testing.T) {
 	// already ascending, which is why this test reverses it: an encoder that sorted
 	// the members would still reproduce the fixture.
 	config := moduleConfig()
-	members := config.GetBindings().GetMembers()
-	config.Bindings.Members = []*l3bpb.ObjectRef{members[1], members[0]}
+	members := config.GetConfirmed().GetMembers()
+	config.Confirmed.Members = []*l3bpb.ObjectRef{members[1], members[0]}
 
 	body, err := l3bpb.EncodeModuleConfigExport(config)
 	if err != nil {
@@ -433,7 +450,7 @@ func Test_ModuleConfigExport_KeepsBindingOrder(t *testing.T) {
 	if err := proto.Unmarshal(fieldBytes(t, body, 1), published); err != nil {
 		t.Fatalf("unmarshal the module configuration: %v", err)
 	}
-	got := published.GetBindings().GetMembers()
+	got := published.GetConfirmed().GetMembers()
 	if len(got) != 2 {
 		t.Fatalf("the body carries %d bindings, expected 2", len(got))
 	}
@@ -451,7 +468,7 @@ func Test_ModuleConfigExport_KeepsBindingOrder(t *testing.T) {
 // Test_ServiceExport_Reference verifies that the service export carries the
 // service name and nothing else.
 func Test_ServiceExport_Reference(t *testing.T) {
-	body, err := l3bpb.EncodeServiceExport("svc0")
+	body, err := l3bpb.EncodeServiceExport(&l3bpb.ServiceState{Name: "svc0", PolicyRef: &l3bpb.PolicyRef{Source: "test", Key: "allow"}})
 	checkReference(t, "service", referenceServiceExport, body, err)
 }
 
@@ -468,7 +485,7 @@ func Test_VirtualServiceExport_KeepsDescriptorOrder(t *testing.T) {
 	members[0].Metadata = new("weight-a")
 	members[1].InitialWeight = uint32Ptr(22)
 	members[1].Metadata = new("weight-b")
-	vs.Reals.Members = []*l3bpb.Real{members[1], members[0]}
+	vs.Reals = &l3bpb.RealList{Members: []*l3bpb.Real{members[1], members[0]}}
 
 	body, err := l3bpb.EncodeVirtualServiceExport(vs, 4096, nil)
 	if err != nil {
@@ -496,7 +513,7 @@ func Test_VirtualServiceExport_KeepsDescriptorOrder(t *testing.T) {
 // cannot be exported without its name.
 func Test_ServiceExport_RejectsMissingName(t *testing.T) {
 	// The name identifies the service a page carries, so it cannot be empty.
-	_, err := l3bpb.EncodeServiceExport("")
+	_, err := l3bpb.EncodeServiceExport(&l3bpb.ServiceState{Name: "", PolicyRef: &l3bpb.PolicyRef{Source: "test", Key: "allow"}})
 	if err == nil {
 		t.Fatal("the encoder accepted a service export without a name")
 	}
@@ -505,7 +522,7 @@ func Test_ServiceExport_RejectsMissingName(t *testing.T) {
 func Test_ServiceExport_PreservesFullName(t *testing.T) {
 	for _, suffix := range []string{"A", "a", "."} {
 		name := strings.Repeat("x", 254) + suffix
-		body, err := l3bpb.EncodeServiceExport(name)
+		body, err := l3bpb.EncodeServiceExport(&l3bpb.ServiceState{Name: name, PolicyRef: &l3bpb.PolicyRef{Source: "test", Key: "allow"}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -518,7 +535,7 @@ func Test_ServiceExport_PreservesFullName(t *testing.T) {
 
 func Test_ServiceExport_RejectsInvalidPublicNames(t *testing.T) {
 	for _, name := range []string{strings.Repeat("a", 256), "svc/name", "svc\x00", "é"} {
-		if _, err := l3bpb.EncodeServiceExport(name); err == nil {
+		if _, err := l3bpb.EncodeServiceExport(&l3bpb.ServiceState{Name: name, PolicyRef: &l3bpb.PolicyRef{Source: "test", Key: "allow"}}); err == nil {
 			t.Errorf("encoded invalid service name %q", name)
 		}
 		body := protowire.AppendString(protowire.AppendTag(nil, 1, protowire.BytesType), name)
