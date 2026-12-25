@@ -141,6 +141,7 @@ func (m *compiler) reserve(size int) error {
 	return nil
 }
 
+// reserveCache charges reusable buffers and cached decisions until compaction.
 func (m *compiler) reserveCache(size int) error {
 	if err := m.reserve(size); err != nil {
 		return err
@@ -149,19 +150,20 @@ func (m *compiler) reserveCache(size int) error {
 	return nil
 }
 
-// fill budgets the live class lists before expanding any rule.
+// fill keeps one candidate buffer per axis across sibling branches.
 func (m *compiler) fill(axis int, active, words []uint32) error {
 	var count int
 	for _, idx := range active {
 		count += len(m.Rules[idx].Match[axis])
 	}
-	size := wordBytes * count
-	if err := m.reserve(size); err != nil {
-		return err
-	}
-	defer func() { m.Remaining += size }()
-
 	lists := &m.Columns[axis]
+	if growth := count - cap(lists.Items); growth > 0 {
+		if err := m.reserveCache(growth * wordBytes); err != nil {
+			return err
+		}
+		// Allocate exactly the charged capacity. Grouping rewrites every entry.
+		lists.Items = make([]uint32, count)
+	}
 	lists.Group(m.Rules, axis, active)
 	switch axis {
 	case Device:

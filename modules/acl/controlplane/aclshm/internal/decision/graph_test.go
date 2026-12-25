@@ -225,6 +225,51 @@ func Test_Classes_PageSharing(t *testing.T) {
 	}
 }
 
+// Test_Classes_RetainedColumnBudget verifies that sibling device branches
+// can reuse one port buffer but must pay for two distinct buffers.
+func Test_Classes_RetainedColumnBudget(t *testing.T) {
+	// Each device expands 256 rules across 64 classes into a 64 KiB list.
+	// The budget leaves room for one list and the rest of the graph.
+	const (
+		rulesPerDevice = 256
+		portCount      = 64
+		budget         = 96 << 10
+	)
+	classes := decision.Classes{2, 1, portCount + 1, portCount + 1, 1, 1}
+	ports := make([]uint32, portCount)
+	for idx := range ports {
+		ports[idx] = uint32(idx + 1)
+	}
+	for _, tc := range []struct {
+		name string
+		axes []int
+		fits bool
+	}{
+		{"source ports alone", []int{decision.SourcePort}, true},
+		{"destination ports alone", []int{decision.DestinationPort}, true},
+		{"devices reuse one buffer", []int{decision.SourcePort, decision.SourcePort}, true},
+		{"devices retain both buffers", []int{decision.SourcePort, decision.DestinationPort}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rules := make([]decision.Rule, 0, len(tc.axes)*rulesPerDevice)
+			for device, axis := range tc.axes {
+				fields := match{decision.Device: {uint32(device)}}
+				fields[axis] = ports
+				for range rulesPerDevice {
+					rules = append(rules, decision.Rule{Index: uint32(len(rules)), Match: fields})
+				}
+			}
+			graph, err := classes.CompileWithBudget(rules, budget)
+			if tc.fits {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			require.Equal(t, decision.Graph{}, graph)
+		})
+	}
+}
+
 // Test_Classes_RefusesOversizedLists verifies that repeated references
 // to a wide class set count toward the budget before expansion.
 func Test_Classes_RefusesOversizedLists(t *testing.T) {

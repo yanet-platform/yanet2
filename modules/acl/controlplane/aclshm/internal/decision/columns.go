@@ -12,7 +12,7 @@ type ruleColumns struct {
 	Common  []uint32
 }
 
-// Group lists the candidates for each class, keeping wildcards separate.
+// Group fills the reserved candidate buffer, keeping wildcards separate.
 func (m *ruleColumns) Group(rules []Rule, axis int, active []uint32) {
 	clear(m.Offsets)
 	m.Common = slices.Grow(m.Common[:0], len(active))
@@ -29,8 +29,6 @@ func (m *ruleColumns) Group(rules []Rule, axis int, active []uint32) {
 	for column := range m.Count() {
 		m.Offsets[column+1] += m.Offsets[column]
 	}
-	count := m.Offsets[m.Count()]
-	m.Items = slices.Grow(m.Items[:0], count)[:count]
 
 	// Filling backwards turns each end into its start and keeps rule order.
 	for _, idx := range slices.Backward(active) {
