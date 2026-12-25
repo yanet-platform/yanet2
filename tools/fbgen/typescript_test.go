@@ -7,7 +7,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/yanet-platform/yanet2/tools/fbgen/internal/reflection"
+	"github.com/yanet-platform/yanet2/common/go/xflatbuffers/reflection"
 )
 
 // Test_GenerateTypeScript_BrowserMethods verifies that browser bindings use

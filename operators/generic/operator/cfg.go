@@ -142,8 +142,8 @@ type ModuleConfig struct {
 	// File is the path to the module config file, the method's request in
 	// YAML.
 	File xcfg.NonEmptyString `yaml:"file"`
-	// Descriptors is the path to the module's descriptor set, which the
-	// module's package installs.
+	// Descriptors names a FlatBuffers binary schema (.bfbs) or protobuf
+	// descriptor set installed by the module package.
 	//
 	// When set, the method, its request and its reply are resolved from
 	// the set, even for a module linked into this binary, so a module built

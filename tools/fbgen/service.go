@@ -6,7 +6,7 @@ import (
 	"strings"
 	"text/template"
 
-	"github.com/yanet-platform/yanet2/tools/fbgen/internal/reflection"
+	"github.com/yanet-platform/yanet2/common/go/xflatbuffers/reflection"
 )
 
 var serviceTemplate = template.Must(template.New("service").Parse(serviceSource))

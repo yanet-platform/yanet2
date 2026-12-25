@@ -23,7 +23,7 @@ func NewOperator(cfg *Config, options ...Option) (operator.Runnable, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	source, err := newFileSource(cfg)
+	source, err := newFileSource(cfg, opts.Schemas)
 	if err != nil {
 		return nil, err
 	}

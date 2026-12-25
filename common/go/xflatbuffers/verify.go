@@ -3,6 +3,9 @@ package xflatbuffers
 
 import "encoding/binary"
 
+// MaxTableDepth bounds the number of tables on a path, including the root.
+const MaxTableDepth = 64
+
 // Table lists the fields the generated accessors can read.
 type Table []Field
 
@@ -53,8 +56,7 @@ func (m *verifier) follow(position uint64) (uint64, bool) {
 }
 
 func (m *verifier) table(fields Table, position uint64, depth int) bool {
-	const maxDepth = 64
-	if depth >= maxDepth || m.remaining == 0 {
+	if depth >= MaxTableDepth || m.remaining == 0 {
 		return false
 	}
 	m.remaining--

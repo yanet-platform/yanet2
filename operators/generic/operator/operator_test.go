@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -26,7 +27,9 @@ import (
 
 	commonoperator "github.com/yanet-platform/yanet2/common/go/operator"
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	decappb "github.com/yanet-platform/yanet2/modules/decap/controlplane/decappb/v1"
 	"github.com/yanet-platform/yanet2/operators/generic/operator"
 
@@ -216,10 +219,11 @@ type pollingGateway struct {
 	ynpb.UnimplementedFunctionServiceServer
 	decappb.UnimplementedDecapServiceServer
 
-	mu        sync.Mutex
-	requests  []proto.Message
-	functions map[string]*ynpb.Function
-	failure   error
+	mu         sync.Mutex
+	requests   []proto.Message
+	aclUpdates []aclUpdate
+	functions  map[string]*ynpb.Function
+	failure    error
 }
 
 func (m *pollingGateway) Register(ctx context.Context, req *ynpb.RegisterRequest) (*ynpb.RegisterResponse, error) {
@@ -270,6 +274,47 @@ func (m *pollingGateway) SetFailure(err error) {
 	m.failure = err
 }
 
+type aclUpdate struct {
+	Name   string
+	Action aclfb.ActionKind
+}
+
+// aclServer records the single-rule updates sent alongside decap requests.
+type aclServer struct {
+	aclfb.ACLServiceServer
+	Gateway *pollingGateway
+}
+
+func (m aclServer) UpdateConfig(
+	ctx context.Context, req *aclfb.UpdateConfigRequest,
+) (*xgrpc.FlatBuffer[aclfb.UpdateConfigResponse], error) {
+	var rule aclfb.Rule
+	var action aclfb.Action
+	if req.RulesLength() != 1 || !req.Rules(&rule, 0) || rule.Kind() != aclfb.RuleKindL2 ||
+		rule.ActionsLength() != 1 || !rule.Actions(&action, 0) {
+		return nil, status.Error(codes.InvalidArgument, "expected one L2 rule with one action")
+	}
+	m.Gateway.RecordACL(aclUpdate{Name: string(req.Name()), Action: action.Kind()})
+	builder := flatbuffers.NewBuilder(0)
+	aclfb.UpdateConfigResponseStart(builder)
+	builder.Finish(aclfb.UpdateConfigResponseEnd(builder))
+	return xgrpc.TakeFlatBuffer[aclfb.UpdateConfigResponse](builder), nil
+}
+
+// RecordACL remembers the name and action observed by the FlatBuffers service.
+func (m *pollingGateway) RecordACL(update aclUpdate) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.aclUpdates = append(m.aclUpdates, update)
+}
+
+// ACLUpdates returns the history of FlatBuffers updates on this gateway.
+func (m *pollingGateway) ACLUpdates() []aclUpdate {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.aclUpdates)
+}
+
 // startPollingGateway serves linked modules and an optional unlinked schema.
 func startPollingGateway(t *testing.T, files *protoregistry.Files) (*pollingGateway, string) {
 	t.Helper()
@@ -296,6 +341,7 @@ func startPollingGateway(t *testing.T, files *protoregistry.Files) (*pollingGate
 	ynpb.RegisterGatewayServer(server, gateway)
 	ynpb.RegisterFunctionServiceServer(server, gateway)
 	decappb.RegisterDecapServiceServer(server, gateway)
+	aclfb.RegisterACLServiceServer(server, aclServer{Gateway: gateway})
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.Stop)
 	return gateway, listener.Addr().String()
@@ -497,4 +543,71 @@ func Test_NewOperator_PollingPreemptsGatewayBackoff(t *testing.T) {
 	requests := waitForRequests(t, gateway, 2)
 	decap := requests[1].(*decappb.UpdateConfigRequest)
 	require.Equal(t, "2001:db8:2::/48", decap.GetPrefixes6()[0].AsLogValue())
+}
+
+// Test_NewOperator_MixedSchemas verifies that a bad FlatBuffers name holds
+// back a simultaneous protobuf change, then both update together on repair.
+func Test_NewOperator_MixedSchemas(t *testing.T) {
+	for _, source := range []string{"linked", "external"} {
+		t.Run(source, func(t *testing.T) {
+			first := writeModuleConfig(t, "prefixes6: [2001:db8:1::/48]\n")
+			second := writeModuleConfig(t, "rules: [{kind: L2, actions: [{kind: Deny}]}]\n")
+			gateway, endpoint := startPollingGateway(t, nil)
+			cfg := pollConfig(decodeConfig(t, decapInstance(first)), endpoint)
+			config := operator.ModuleConfig{
+				Name:   xcfg.MustNonEmptyString("edge"),
+				Method: xcfg.MustNonEmptyString(aclfb.ACLService_UpdateConfig_FullMethodName),
+				File:   xcfg.MustNonEmptyString(second),
+			}
+			core, observed := observer.New(zap.WarnLevel)
+			options := []operator.Option{operator.WithLog(zap.New(core))}
+			if source == "external" {
+				config.Descriptors = filepath.Join(t.TempDir(), "acl.bfbs")
+				require.NoError(t, os.WriteFile(config.Descriptors, []byte(aclfb.ACLService_BinarySchema), 0o600))
+			} else {
+				options = append(options, operator.WithFlatBuffers(aclfb.ACLService_BinarySchema))
+			}
+			cfg.Configs = append(cfg.Configs, config)
+			runnable, err := operator.NewOperator(cfg, options...)
+			require.NoError(t, err)
+			// A single pass must deliver both formats before any file changes.
+			runPollingOperator(t, runnable)
+			require.Eventually(t, func() bool {
+				return len(gateway.Requests()) == 1 && len(gateway.ACLUpdates()) == 1
+			}, 5*time.Second, 5*time.Millisecond)
+			initial := aclUpdate{Name: "edge", Action: aclfb.ActionKindDeny}
+			require.Equal(t, []aclUpdate{initial}, gateway.ACLUpdates())
+			require.Equal(t, "2001:db8:1::/48", gateway.Requests()[0].(*decappb.UpdateConfigRequest).GetPrefixes6()[0].AsLogValue())
+
+			const updated = "rules: [{kind: L2, actions: [{kind: Pass}]}]\n"
+			replaceConfig(t, second, "name: other\n"+updated)
+			replaceConfig(t, first, "prefixes6: [2001:db8:2::/48]\n")
+			require.Eventually(t, func() bool {
+				return observed.Len() >= 2
+			}, 5*time.Second, 5*time.Millisecond)
+			require.Len(t, gateway.Requests(), 1)
+			require.Equal(t, []aclUpdate{initial}, gateway.ACLUpdates())
+			replaceConfig(t, second, "name: edge\n"+updated)
+			require.Eventually(t, func() bool {
+				return len(gateway.Requests()) == 2 && len(gateway.ACLUpdates()) == 2
+			}, 5*time.Second, 5*time.Millisecond)
+			require.Equal(t, []aclUpdate{initial, {Name: "edge", Action: aclfb.ActionKindPass}}, gateway.ACLUpdates())
+			require.Equal(t, "2001:db8:2::/48", gateway.Requests()[1].(*decappb.UpdateConfigRequest).GetPrefixes6()[0].AsLogValue())
+		})
+	}
+}
+
+// Test_NewOperator_ExternalSchemaWins verifies that an explicit schema
+// cannot silently fall back to a linked method.
+func Test_NewOperator_ExternalSchemaWins(t *testing.T) {
+	cfg := decodeConfig(t, decapInstance(writeModuleConfig(t, "{}")))
+	path := filepath.Join(t.TempDir(), "external.bfbs")
+	cfg.Configs[0].Descriptors = path
+	require.NoError(t, os.WriteFile(path, []byte(aclfb.ACLService_BinarySchema), 0o600))
+	_, err := operator.NewOperator(cfg)
+	require.ErrorContains(t, err, "not in schema")
+	cfg.Configs[0].Method = xcfg.MustNonEmptyString(aclfb.ACLService_UpdateConfig_FullMethodName)
+	require.NoError(t, os.WriteFile(path, []byte("truncated"), 0o600))
+	_, err = operator.NewOperator(cfg, operator.WithFlatBuffers(aclfb.ACLService_BinarySchema))
+	require.ErrorContains(t, err, "invalid FlatBuffers binary schema")
 }

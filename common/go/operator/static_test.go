@@ -178,6 +178,14 @@ func Test_NewStaticModuleOperator_RejectsInvalidTargets(t *testing.T) {
 			wantErr: "at least one target",
 		},
 		{
+			name: "prepared call and protobuf method",
+			targets: []operator.StaticTarget{{
+				Method: ynpb.PipelineService_Update_FullMethodName,
+				Call:   func(context.Context, grpc.ClientConnInterface) error { return nil },
+			}},
+			wantErr: "prepared call conflicts",
+		},
+		{
 			name:    "method without a slash",
 			targets: []operator.StaticTarget{{Method: "controlplane.ynpb.v1.PipelineService.Update"}},
 			wantErr: "package.Service/Method",

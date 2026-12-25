@@ -1,0 +1,246 @@
+package dynamic
+
+import (
+	"fmt"
+	"slices"
+
+	flatbuffers "github.com/google/flatbuffers/go"
+
+	"github.com/yanet-platform/yanet2/common/go/xflatbuffers"
+	"github.com/yanet-platform/yanet2/common/go/xflatbuffers/reflection"
+)
+
+// Build writes one request from a decoded YAML mapping. Fields are visited
+// in schema order so equivalent mappings produce identical messages.
+func (m *Method) Build(values map[string]any) (*flatbuffers.Builder, error) {
+	builder := flatbuffers.NewBuilder(1024)
+	writer := encoder{Builder: builder, schema: m.schema}
+	root, err := writer.Table(&m.request, values)
+	if err != nil {
+		return nil, err
+	}
+	builder.Finish(root)
+	return builder, nil
+}
+
+type encoder struct {
+	*flatbuffers.Builder
+	schema *reflection.Schema
+	depth  int
+}
+
+// A vector and a single value share the same element representation.
+// Size is zero for values written through a relative offset.
+type element struct {
+	Kind        reflection.BaseType
+	Object      *reflection.Object
+	Enum        *reflection.Enum
+	Size, Align int
+}
+
+func (m *encoder) element(dataType *reflection.Type) (element, error) {
+	kind := dataType.BaseType()
+	if kind == reflection.BaseTypeVector {
+		kind = dataType.Element()
+	}
+	width := int(reflection.ScalarSize(kind))
+	result := element{Kind: kind, Size: width, Align: width}
+	index := int(dataType.Index())
+	if kind == reflection.BaseTypeObj {
+		var object reflection.Object
+		if index < 0 || index >= m.schema.ObjectsLength() {
+			return element{}, fmt.Errorf("invalid object index %d", index)
+		}
+		m.schema.Objects(&object, index)
+		result.Object = &object
+		if object.IsStruct() {
+			result.Size, result.Align = int(object.Bytesize()), int(object.Minalign())
+		}
+	} else if index >= 0 {
+		var enumeration reflection.Enum
+		if index >= m.schema.EnumsLength() {
+			return element{}, fmt.Errorf("invalid enum index %d", index)
+		}
+		m.schema.Enums(&enumeration, index)
+		result.Enum = &enumeration
+	}
+	return result, nil
+}
+
+// Table builds every referenced value before opening the table. Inline
+// values are written only after the table starts.
+func (m encoder) Table(object *reflection.Object, input any) (flatbuffers.UOffsetT, error) {
+	if m.depth >= xflatbuffers.MaxTableDepth {
+		return 0, fmt.Errorf("table nesting exceeds %d", xflatbuffers.MaxTableDepth)
+	}
+	m.depth++
+	values, ok := input.(map[string]any)
+	if !ok {
+		return 0, fmt.Errorf("expected a mapping for %s", object.Name())
+	}
+	type reference struct {
+		Offset flatbuffers.UOffsetT
+		Tag    byte
+	}
+	offsets := make([]reference, object.FieldsLength())
+	for idx := range object.FieldsLength() {
+		var field reflection.Field
+		object.Fields(&field, idx)
+		if field.Deprecated() {
+			continue
+		}
+		name := field.Name()
+		value := values[string(name)]
+		if value == nil && field.Required() {
+			return 0, fmt.Errorf("%s is required", name)
+		}
+		dataType := field.Type(&reflection.Type{})
+		kind := dataType.BaseType()
+		if kind == reflection.BaseTypeUType || (value == nil && kind != reflection.BaseTypeUnion) {
+			continue
+		}
+		item, err := m.element(dataType)
+		if err != nil {
+			return 0, err
+		}
+		switch {
+		case kind == reflection.BaseTypeVector:
+			offsets[idx].Offset, err = m.vector(item, value)
+		case item.Kind == reflection.BaseTypeUnion:
+			offsets[idx].Offset, offsets[idx].Tag, err = m.union(item.Enum, values[string(name)+"_type"], value)
+		case item.Size == 0:
+			offsets[idx].Offset, err = m.reference(item, value)
+		}
+		if err != nil {
+			return 0, fmt.Errorf("%s: %w", name, err)
+		}
+	}
+
+	m.StartObject(object.FieldsLength())
+	for idx, entry := range offsets {
+		var field reflection.Field
+		object.Fields(&field, idx)
+		if field.Deprecated() {
+			continue
+		}
+		if entry.Offset != 0 {
+			m.PrependUOffsetTSlot(int(field.Id()), entry.Offset, 0)
+			if entry.Tag != 0 {
+				m.PrependByteSlot(int(field.Id())-1, entry.Tag, 0)
+			}
+			continue
+		}
+		value := values[string(field.Name())]
+		if value == nil {
+			continue
+		}
+		dataType := field.Type(&reflection.Type{})
+		if dataType.BaseType() == reflection.BaseTypeUType {
+			continue
+		}
+		item, err := m.element(dataType)
+		if err != nil {
+			return 0, err
+		}
+		if err := m.inline(item, value); err != nil {
+			return 0, fmt.Errorf("%s: %w", field.Name(), err)
+		}
+		m.Slot(int(field.Id()))
+	}
+	return m.EndObject(), nil
+}
+
+func (m *encoder) reference(item element, value any) (flatbuffers.UOffsetT, error) {
+	if item.Object != nil {
+		return m.Table(item.Object, value)
+	}
+	text, ok := value.(string)
+	if !ok || item.Kind != reflection.BaseTypeString {
+		return 0, fmt.Errorf("expected a string")
+	}
+	return m.CreateString(text), nil
+}
+
+func (m *encoder) union(union *reflection.Enum, tag, value any) (flatbuffers.UOffsetT, byte, error) {
+	if tag == nil && value == nil {
+		return 0, 0, nil
+	}
+	variant, err := enumValue(union, tag)
+	if err != nil {
+		return 0, 0, err
+	}
+	if variant.Value() == 0 {
+		if value != nil {
+			return 0, 0, fmt.Errorf("unexpected payload for %s", variant.Name())
+		}
+		return 0, 0, nil
+	}
+	var object reflection.Object
+	m.schema.Objects(&object, int(variant.UnionType(&reflection.Type{}).Index()))
+	offset, err := m.Table(&object, value)
+	return offset, byte(variant.Value()), err
+}
+
+func (m *encoder) vector(item element, value any) (flatbuffers.UOffsetT, error) {
+	list, ok := value.([]any)
+	if !ok {
+		return 0, fmt.Errorf("expected a sequence")
+	}
+	if item.Size == 0 {
+		offsets := make([]flatbuffers.UOffsetT, len(list))
+		for idx, entry := range list {
+			offset, err := m.reference(item, entry)
+			if err != nil {
+				return 0, fmt.Errorf("[%d]: %w", idx, err)
+			}
+			offsets[idx] = offset
+		}
+		return m.CreateVectorOfTables(offsets), nil
+	}
+	m.StartVector(item.Size, len(list), item.Align)
+	for idx, entry := range slices.Backward(list) {
+		if err := m.inline(item, entry); err != nil {
+			return 0, fmt.Errorf("[%d]: %w", idx, err)
+		}
+	}
+	return m.EndVector(len(list)), nil
+}
+
+// Reserve one aligned region so field offsets include the compiler's
+// padding, even for nested structs in a vector.
+func (m *encoder) inline(item element, value any) error {
+	m.Prep(item.Align, item.Size)
+	m.Pad(item.Size)
+	return m.write(m.Bytes[m.Head():][:item.Size], item, value)
+}
+
+func (m *encoder) write(data []byte, item element, value any) error {
+	if item.Object == nil {
+		return writeScalar(data, item, value)
+	}
+	fields, ok := value.(map[string]any)
+	if !ok {
+		return fmt.Errorf("expected a mapping for %s", item.Object.Name())
+	}
+	for idx := range item.Object.FieldsLength() {
+		var field reflection.Field
+		item.Object.Fields(&field, idx)
+		dataType := field.Type(&reflection.Type{})
+		child, err := m.element(dataType)
+		if err != nil {
+			return err
+		}
+		start := int(field.Offset())
+		if child.Size == 0 || start+child.Size > len(data) || dataType.BaseType() == reflection.BaseTypeVector {
+			return fmt.Errorf("%s: invalid inline type", field.Name())
+		}
+		value := fields[string(field.Name())]
+		if value == nil {
+			continue
+		}
+		if err := m.write(data[start:start+child.Size], child, value); err != nil {
+			return fmt.Errorf("%s: %w", field.Name(), err)
+		}
+	}
+	return nil
+}

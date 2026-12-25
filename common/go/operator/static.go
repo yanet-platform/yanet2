@@ -21,6 +21,10 @@ import (
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 )
 
+// StaticCall applies an immutable request on any of the operator's gateway
+// connections. Reconcile passes on different gateways can run concurrently.
+type StaticCall func(context.Context, grpc.ClientConnInterface) error
+
 // StaticTarget is one module config pushed to every gateway on each
 // reconcile pass, or one function published after every config, or both.
 type StaticTarget struct {
@@ -37,6 +41,9 @@ type StaticTarget struct {
 	Descriptors *protoregistry.Files
 	// Request is the message the method receives, sent as is.
 	Request proto.Message
+	// Call is a prepared RPC for a target with its own wire format.
+	// It is mutually exclusive with the protobuf method and request.
+	Call StaticCall
 	// Function is published after the configs, nil when the target owns
 	// none.
 	Function *ynpb.Function
@@ -206,17 +213,31 @@ func staticTargets(targets []StaticTarget) ([]StaticTarget, error) {
 	functions := map[string]bool{}
 	out := make([]StaticTarget, 0, len(targets))
 	for idx, target := range targets {
-		if target.Method == "" && target.Request == nil {
+		switch {
+		case target.Call != nil:
+			if target.Method != "" || target.Request != nil || target.Descriptors != nil {
+				return nil, fmt.Errorf("target %d: prepared call conflicts with protobuf method", idx)
+			}
+		case target.Method == "" && target.Request == nil:
 			if target.Function == nil {
 				return nil, fmt.Errorf("target %d: neither a method nor a function", idx)
 			}
-		} else if _, err := resolveMethod(target.Method, target.Request, target.Descriptors); err != nil {
-			return nil, fmt.Errorf("target %d: %w", idx, err)
+		default:
+			method, err := resolveMethod(target.Method, target.Request, target.Descriptors)
+			if err != nil {
+				return nil, fmt.Errorf("target %d: %w", idx, err)
+			}
+			request := proto.Clone(target.Request)
+			target.Call = func(ctx context.Context, conn grpc.ClientConnInterface) error {
+				return conn.Invoke(ctx, method.Full, request, method.Reply.New().Interface())
+			}
+			target.Method = ""
+			target.Request = nil
+			target.Descriptors = nil
 		}
 		if target.Name == "" {
 			target.Name = fmt.Sprintf("target %d", idx)
 		}
-		target.Request = proto.Clone(target.Request)
 		if target.Function != nil {
 			name := target.Function.GetId().GetName()
 			if name == "" {
@@ -368,16 +389,10 @@ type staticGatewayActuator struct {
 func (m *staticGatewayActuator) Apply(ctx context.Context, targets []StaticTarget) error {
 	var err error
 	for _, target := range targets {
-		if target.Method == "" && target.Request == nil {
+		if target.Call == nil {
 			continue
 		}
-		method, e := resolveMethod(target.Method, target.Request, target.Descriptors)
-		if e != nil {
-			err = errors.Join(err, e)
-			continue
-		}
-		reply := method.Reply.New().Interface()
-		if e := m.conn.Invoke(ctx, method.Full, target.Request, reply); e != nil {
+		if e := target.Call(ctx, m.conn); e != nil {
 			err = errors.Join(err, fmt.Errorf(
 				"failed to apply %s to gateway %q: %w", target.Name, m.name, e,
 			))
