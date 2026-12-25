@@ -160,7 +160,7 @@ services:
 	}
 	var excluded [][]byte
 	bindings := func(names ...string) *pb.ModuleConfig {
-		value := &pb.ModuleConfig{Name: "test", Metadata: "shared", Services: &pb.ServiceList{}, ExcludedVips: excluded}
+		value := &pb.ModuleConfig{Name: "test", Metadata: new("shared"), Services: &pb.ServiceList{}, ExcludedVips: excluded}
 		for _, name := range names {
 			value.Services.Members = append(value.Services.Members, links[name])
 		}

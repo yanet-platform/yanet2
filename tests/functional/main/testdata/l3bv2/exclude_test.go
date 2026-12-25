@@ -47,7 +47,7 @@ func checkVIPExclusion(t *testing.T, ctx context.Context, client pb.L3BServiceCl
 			{Name: vs.Name, Incarnation: udp.Accepted.Incarnation},
 			{Name: other.Name, Incarnation: tcp.Accepted.Incarnation},
 		}},
-		Metadata: "",
+		Metadata: new(""),
 	}
 	read := func(want *pb.ModuleConfig) *pb.AcceptedVersion {
 		t.Helper()

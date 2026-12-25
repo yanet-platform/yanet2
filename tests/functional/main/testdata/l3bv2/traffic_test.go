@@ -143,7 +143,7 @@ func Test_L3B_Traffic(t *testing.T) {
 	if step == "create" || step == "cold-bound" {
 		parent, err := client.GetService(ctx, &pb.GetServiceRequest{Name: name})
 		require.NoError(t, err)
-		module := &pb.ModuleConfig{Name: "l3b_0", Metadata: "", Services: &pb.ServiceList{}, Confirmed: &pb.BindingList{}}
+		module := &pb.ModuleConfig{Name: "l3b_0", Metadata: new(""), Services: &pb.ServiceList{}, Confirmed: &pb.BindingList{}}
 		stored, err := client.GetModuleConfig(ctx, &pb.GetModuleConfigRequest{Name: module.Name})
 		require.NoError(t, err)
 		empty, err := pb.EncodeModuleConfigExport(module)
@@ -248,7 +248,7 @@ func Test_L3B_Traffic(t *testing.T) {
 	if step == "rebind-udp" {
 		stored, err := client.GetModuleConfig(ctx, &pb.GetModuleConfigRequest{Name: "l3b_0"})
 		require.NoError(t, err)
-		module := &pb.ModuleConfig{Name: "l3b_0", Metadata: "", Services: trafficServices(t, ctx, client), ExcludedVips: [][]byte{netip.MustParseAddr("2001:db8:1::10").AsSlice()}}
+		module := &pb.ModuleConfig{Name: "l3b_0", Metadata: new(""), Services: trafficServices(t, ctx, client), ExcludedVips: [][]byte{netip.MustParseAddr("2001:db8:1::10").AsSlice()}}
 		require.True(t, state.Reals[0].GetEffectiveEnabled())
 		require.NotNil(t, state.Reals[0].DeadlineMs)
 		updated, err := client.UpdateModuleConfig(ctx, &pb.UpdateModuleConfigRequest{

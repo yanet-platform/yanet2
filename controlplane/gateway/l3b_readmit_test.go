@@ -75,7 +75,7 @@ func checkGatewayReadmit(t *testing.T, ctx context.Context, client pb.L3BService
 	row.BindingOrder = []string{service.Name, other.Name}
 	full := &pb.ModuleConfig{
 		Name:     row.Module,
-		Metadata: "retained",
+		Metadata: new("retained"),
 		Services: gatewayLinks(t, client, service.Parent),
 	}
 	initial, err := op.ReadServingTarget(ctx, client, row)
@@ -190,7 +190,7 @@ func checkGatewayReadmit(t *testing.T, ctx context.Context, client pb.L3BService
 	}
 	// An intervening edit must win even if it only changes metadata.
 	guard.before = func(request *pb.UpdateModuleConfigRequest) {
-		remaining.Metadata = "neighbour changed"
+		remaining.Metadata = new("neighbour changed")
 		result, err := client.UpdateModuleConfig(ctx, &pb.UpdateModuleConfigRequest{Config: remaining, ExpectedToken: request.ExpectedToken})
 		require.NoError(t, err)
 		blocked = result.Accepted
@@ -231,7 +231,7 @@ func checkGatewayReadmit(t *testing.T, ctx context.Context, client pb.L3BService
 	guard.after = func(version *pb.AcceptedVersion) {
 		committed = version
 		edited := proto.CloneOf(service)
-		edited.Metadata = "changed after readmission"
+		edited.Metadata = new("changed after readmission")
 		result, err := client.UpdateVirtualService(ctx, &pb.UpdateVirtualServiceRequest{Vs: edited, ExpectedToken: restored.Services[0].Token})
 		require.NoError(t, err)
 		updated = result.Accepted
