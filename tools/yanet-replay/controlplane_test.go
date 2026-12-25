@@ -31,6 +31,7 @@ import (
 	"github.com/yanet-platform/yanet2/devices/vxlan/controlplane"
 	vxlanpb "github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanpb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane"
+	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	"github.com/yanet-platform/yanet2/modules/blackhole/controlplane"
 	blackholepb "github.com/yanet-platform/yanet2/modules/blackhole/controlplane/blackholepb/v1"
@@ -164,8 +165,8 @@ var moduleBuilders = map[string]moduleBuilder{
 	"acl": func(owner *agent.Agent, deliver cpconfig.Deliver, options buildOptions) *moduleService {
 		service := acl.NewACLService(acl.NewBackend(owner, cpconfig.WithDelivery(deliver)), acl.WithLog(options.Log))
 		return newModuleService("acl",
-			registration{aclpb.ACLService_ServiceDesc.ServiceName, func(server *grpc.Server) {
-				aclpb.RegisterACLServiceServer(server, service)
+			registration{aclfb.ACLService_ServiceDesc.ServiceName, func(server *grpc.Server) {
+				aclfb.RegisterACLServiceServer(server, service)
 			}},
 			registration{aclpb.MetricsService_ServiceDesc.ServiceName, func(server *grpc.Server) {
 				aclpb.RegisterMetricsServiceServer(server, acl.NewMetricsService(service))

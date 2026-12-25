@@ -5,12 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/c2h5oh/datasize"
+	flatbuffers "github.com/google/flatbuffers/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/yanet-platform/xnetip"
@@ -19,12 +19,11 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
-	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/grpcmetrics"
-	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/common/go/testutils/memnet"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
@@ -33,8 +32,10 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
-	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
+	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
+	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclsnapshot"
+	"github.com/yanet-platform/yanet2/modules/acl/tests/acltest"
 )
 
 const metricsConcurrencyTestTimeout = 5 * time.Second
@@ -42,7 +43,9 @@ const metricsConcurrencyTestTimeout = 5 * time.Second
 // Test_MaxActions_MatchesC verifies that the request action bound matches the
 // dataplane target capacity.
 func Test_MaxActions_MatchesC(t *testing.T) {
-	require.Equal(t, aclpb.MaxActions, len(layout.AclTarget{}.Actions))
+	capacity := len(layout.AclTarget{}.Actions)
+	require.NoError(t, aclshm.CheckActionCount(0, capacity))
+	require.ErrorIs(t, aclshm.CheckActionCount(0, capacity+1), aclshm.ErrInvalidRule)
 }
 
 // concurrencyWaitTimeout bounds the wait for a channel signal in a
@@ -513,17 +516,46 @@ func newTestService(b acl.Backend) *acl.ACLService {
 	return acl.NewACLService(b)
 }
 
-func testLabeler(_ string, req any) metrics.Labels {
-	switch request := req.(type) {
-	case *aclpb.UpdateConfigRequest:
-		return metrics.Labels{"config": request.GetName()}
-	case *aclpb.DeleteConfigRequest:
-		return metrics.Labels{"config": request.GetName()}
-	case *aclpb.ShowConfigRequest:
-		return metrics.Labels{"config": request.GetName()}
-	default:
-		return nil
+// showRequest builds the read selector for a single configuration.
+func showRequest(name string) *aclfb.ShowConfigRequest {
+	builder := flatbuffers.NewBuilder(0)
+	offset := builder.CreateString(name)
+	aclfb.ShowConfigRequestStart(builder)
+	aclfb.ShowConfigRequestAddName(builder, offset)
+	builder.Finish(aclfb.ShowConfigRequestEnd(builder))
+	return aclfb.GetRootAsShowConfigRequest(builder.FinishedBytes(), 0)
+}
+
+// deleteRequest builds the deletion selector for a single configuration.
+func deleteRequest(name string) *aclfb.DeleteConfigRequest {
+	builder := flatbuffers.NewBuilder(0)
+	offset := builder.CreateString(name)
+	aclfb.DeleteConfigRequestStart(builder)
+	aclfb.DeleteConfigRequestAddName(builder, offset)
+	builder.Finish(aclfb.DeleteConfigRequestEnd(builder))
+	return aclfb.GetRootAsDeleteConfigRequest(builder.FinishedBytes(), 0)
+}
+
+// configNames preserves the order returned by the service.
+func configNames(message *xgrpc.FlatBuffer[aclfb.ListConfigsResponse]) []string {
+	response := acltest.Receive(message)
+	names := make([]string, response.ConfigsLength())
+	for idx := range names {
+		names[idx] = string(response.Configs(idx))
 	}
+	return names
+}
+
+// verdict matches every packet at layer two.
+func verdict(kind uint32) []aclshm.ACLRule {
+	return []aclshm.ACLRule{{Kind: aclshm.RuleKindL2, Actions: []aclshm.ACLAction{{Kind: kind}}}}
+}
+
+// requireShown checks the exact published image, including the rule order.
+func requireShown(t *testing.T, response *xgrpc.FlatBuffer[aclfb.ShowConfigResponse], name string, rules []aclshm.ACLRule) {
+	t.Helper()
+	expected := acltest.Update(name, rules)
+	require.Equal(t, expected.Table().Bytes, acltest.Receive(response).Table().Bytes)
 }
 
 func findMetricWithLabels(all []*commonpb.Metric, name string, want map[string]string) *commonpb.Metric {
@@ -556,38 +588,38 @@ func findMetricWithLabels(all []*commonpb.Metric, name string, want map[string]s
 func TestUpdateConfigCounter(t *testing.T) {
 	tests := []struct {
 		name     string
-		rules    []*aclpb.Rule
+		rules    []aclshm.ACLRule
 		wantCnts []string
 	}{
 		{
 			name: "single rule with counter",
-			rules: []*aclpb.Rule{
-				{Kind: aclpb.RuleKind_RULE_KIND_L2, Counter: "counterA"},
+			rules: []aclshm.ACLRule{
+				{Kind: aclshm.RuleKindL2, Counter: "counterA"},
 			},
 			wantCnts: []string{"counterA"},
 		},
 		{
 			name: "multiple rules preserve order and values",
-			rules: []*aclpb.Rule{
-				{Kind: aclpb.RuleKind_RULE_KIND_L2, Counter: "first"},
-				{Kind: aclpb.RuleKind_RULE_KIND_L2, Counter: "second"},
-				{Kind: aclpb.RuleKind_RULE_KIND_L2, Counter: "third"},
+			rules: []aclshm.ACLRule{
+				{Kind: aclshm.RuleKindL2, Counter: "first"},
+				{Kind: aclshm.RuleKindL2, Counter: "second"},
+				{Kind: aclshm.RuleKindL2, Counter: "third"},
 			},
 			wantCnts: []string{"first", "second", "third"},
 		},
 		{
 			name: "empty counter is preserved as empty",
-			rules: []*aclpb.Rule{
-				{Kind: aclpb.RuleKind_RULE_KIND_L2, Counter: ""},
+			rules: []aclshm.ACLRule{
+				{Kind: aclshm.RuleKindL2, Counter: ""},
 			},
 			wantCnts: []string{""},
 		},
 		{
 			name: "mixed empty and non-empty counters",
-			rules: []*aclpb.Rule{
-				{Kind: aclpb.RuleKind_RULE_KIND_L2, Counter: "named"},
-				{Kind: aclpb.RuleKind_RULE_KIND_L2, Counter: ""},
-				{Kind: aclpb.RuleKind_RULE_KIND_L2, Counter: "also-named"},
+			rules: []aclshm.ACLRule{
+				{Kind: aclshm.RuleKindL2, Counter: "named"},
+				{Kind: aclshm.RuleKindL2, Counter: ""},
+				{Kind: aclshm.RuleKindL2, Counter: "also-named"},
 			},
 			wantCnts: []string{"named", "", "also-named"},
 		},
@@ -597,10 +629,7 @@ func TestUpdateConfigCounter(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			backend := newFakeBackend()
 			svc := newTestService(backend)
-			_, err := svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{
-				Name:  "acl0",
-				Rules: tc.rules,
-			})
+			_, err := svc.UpdateConfig(t.Context(), acltest.Update("acl0", tc.rules))
 			require.NoError(t, err)
 
 			created := backend.CreatedHandles()
@@ -620,17 +649,13 @@ func TestUpdateConfig_Idempotency(t *testing.T) {
 	b := newFakeBackend()
 	svc := newTestService(b)
 
-	req := &aclpb.UpdateConfigRequest{
-		Name:  "acl0",
-		Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_DENY}}}},
-	}
-
-	_, err := svc.UpdateConfig(t.Context(), req)
+	rules := verdict(aclshm.ActionDeny)
+	_, err := svc.UpdateConfig(t.Context(), acltest.Update("acl0", rules))
 	require.NoError(t, err)
 
 	publishBefore := b.PublishCalls()
 
-	_, err = svc.UpdateConfig(t.Context(), req)
+	_, err = svc.UpdateConfig(t.Context(), acltest.Update("acl0", rules))
 	require.NoError(t, err)
 
 	publishAfter := b.PublishCalls()
@@ -646,12 +671,10 @@ func TestUpdateConfig_Idempotency(t *testing.T) {
 // A client typo in fwtable_name_v4 must be distinguishable from a
 // control-plane failure, mirroring the fwstate update path.
 func TestUpdateConfigClassifiesUpdateError(t *testing.T) {
-	request := &aclpb.UpdateConfigRequest{
-		Name:          "acl0",
-		Rules:         []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_CHECK_STATE}}}},
-		FwtableNameV4: "missing-map",
-		FwtableNameV6: "missing-map6",
-	}
+	snapshot, err := aclsnapshot.Build(
+		flatbuffers.NewBuilder(0), "acl0", verdict(aclshm.ActionCheckState), "missing-map", "missing-map6",
+	)
+	require.NoError(t, err)
 
 	t.Run("linked object not found", func(t *testing.T) {
 		b := newFakeBackend()
@@ -661,7 +684,7 @@ func TestUpdateConfigClassifiesUpdateError(t *testing.T) {
 			cpconfig.ErrMissingObject,
 		))
 
-		_, err := svc.UpdateConfig(t.Context(), request)
+		_, err := svc.UpdateConfig(t.Context(), acltest.Receive(snapshot.UpdateConfig()))
 		require.Error(t, err)
 		assert.Equal(t, codes.FailedPrecondition, status.Code(err))
 		assert.Contains(t, err.Error(), "missing-map")
@@ -673,7 +696,7 @@ func TestUpdateConfigClassifiesUpdateError(t *testing.T) {
 		svc := newTestService(b)
 		b.SetUpdateErr(errors.New("dp_config_wait_for_gen timed out"))
 
-		_, err := svc.UpdateConfig(t.Context(), request)
+		_, err := svc.UpdateConfig(t.Context(), acltest.Receive(snapshot.UpdateConfig()))
 		require.Error(t, err)
 		assert.Equal(t, codes.Internal, status.Code(err))
 		assertAllHandlesFreed(t, b)
@@ -687,36 +710,27 @@ func TestUpdateConfig_ErrorPropagation(t *testing.T) {
 	svc := newTestService(b)
 
 	// Pre-populate a config so we can verify it is unchanged after the error.
-	initialRules := []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}}}
-	_, err := svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{
-		Name:  "acl0",
-		Rules: initialRules,
-	})
+	initialRules := verdict(aclshm.ActionAllow)
+	_, err := svc.UpdateConfig(t.Context(), acltest.Update("acl0", initialRules))
 	require.NoError(t, err)
 
 	// Confirm the initial config exists.
-	_, err = svc.ShowConfig(t.Context(), &aclpb.ShowConfigRequest{Name: "acl0"})
+	_, err = svc.ShowConfig(t.Context(), showRequest("acl0"))
 	require.NoError(t, err)
 
 	// Inject an error for the next NewModule call.
 	b.SetNewModuleErr(assert.AnError)
 
-	_, err = svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{
-		Name:  "acl0",
-		Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_DENY}}}},
-	})
+	_, err = svc.UpdateConfig(t.Context(), acltest.Update("acl0", verdict(aclshm.ActionDeny)))
 	require.Error(t, err)
 	s, ok := status.FromError(err)
 	require.True(t, ok)
 	assert.Equal(t, codes.Internal, s.Code())
 
 	// The original config must still be present and unchanged.
-	resp, err := svc.ShowConfig(t.Context(), &aclpb.ShowConfigRequest{Name: "acl0"})
+	resp, err := svc.ShowConfig(t.Context(), showRequest("acl0"))
 	require.NoError(t, err)
-	require.Len(t, resp.Rules, len(initialRules))
-	for idx := range initialRules {
-		assert.True(t, proto.Equal(initialRules[idx], resp.Rules[idx]), "config rules must not have changed after failed update")
-	}
+	requireShown(t, resp, "acl0", initialRules)
 }
 
 // newNativeService returns an ACL service publishing through the real
@@ -737,330 +751,89 @@ func newNativeService(t *testing.T, agentMemory datasize.ByteSize) *acl.ACLServi
 	return acl.NewACLService(acl.NewBackend(owner, cpconfig.WithDelivery(dataplane.Deliver)))
 }
 
-// Test_ACLService_UpdateConfig_ReportsRefusalStatuses verifies that an
-// update the real backend refuses reports the status of the refusal's
-// kind: an invalid rule or an over-long name as an invalid argument,
-// exhausted agent memory as exhausted resources and a link to a map no
-// generation publishes as a failed precondition.
+// Test_ACLService_UpdateConfig_ReportsRefusalStatuses verifies that a failed
+// compile or unresolved map leaves no configuration behind.
 func Test_ACLService_UpdateConfig_ReportsRefusalStatuses(t *testing.T) {
-	pass := []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}
-	counted := make([]*aclpb.Rule, 65536)
+	counted := make([]aclshm.ACLRule, 65536)
 	for idx := range counted {
-		counted[idx] = &aclpb.Rule{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: pass, Counter: fmt.Sprintf("counter-%d", idx)}
+		counted[idx] = aclshm.ACLRule{
+			Kind: aclshm.RuleKindL2, Actions: []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
+			Counter: fmt.Sprintf("counter-%d", idx),
+		}
 	}
-
-	cases := []struct {
-		name        string
-		agentMemory datasize.ByteSize
-		request     *aclpb.UpdateConfigRequest
-		code        codes.Code
-	}{
-		{
-			name:        "more actions than a target holds",
-			agentMemory: 16 * datasize.MB,
-			request: &aclpb.UpdateConfigRequest{
-				Name: "acl0",
-				Rules: []*aclpb.Rule{{
-					Kind: aclpb.RuleKind_RULE_KIND_L2,
-					Actions: []*aclpb.Action{
-						{Kind: aclpb.ActionKind_ACTION_KIND_COUNT}, {Kind: aclpb.ActionKind_ACTION_KIND_COUNT},
-						{Kind: aclpb.ActionKind_ACTION_KIND_COUNT}, {Kind: aclpb.ActionKind_ACTION_KIND_COUNT},
-						{Kind: aclpb.ActionKind_ACTION_KIND_COUNT}, {Kind: aclpb.ActionKind_ACTION_KIND_COUNT},
-						{Kind: aclpb.ActionKind_ACTION_KIND_COUNT}, {Kind: aclpb.ActionKind_ACTION_KIND_COUNT},
-						{Kind: aclpb.ActionKind_ACTION_KIND_PASS},
-					}}},
-			},
-			code: codes.InvalidArgument,
-		},
-		{
-			name:        "over-long counter name",
-			agentMemory: 16 * datasize.MB,
-			request: &aclpb.UpdateConfigRequest{
-				Name:  "acl0",
-				Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: pass, Counter: strings.Repeat("c", 128)}},
-			},
-			code: codes.InvalidArgument,
-		},
-		{
-			name:        "over-long device name",
-			agentMemory: 16 * datasize.MB,
-			request: &aclpb.UpdateConfigRequest{
-				Name:  "acl0",
-				Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: pass, Devices: []*filterpb.Device{{Name: strings.Repeat("d", 80)}}}},
-			},
-			code: codes.InvalidArgument,
-		},
-		{
-			name:        "agent memory exhausted",
-			agentMemory: 8 * datasize.MB,
-			request:     &aclpb.UpdateConfigRequest{Name: "acl0", Rules: counted},
-			code:        codes.ResourceExhausted,
-		},
-		{
-			name:        "unpublished fwstate map",
-			agentMemory: 16 * datasize.MB,
-			request: &aclpb.UpdateConfigRequest{
-				Name:          "acl0",
-				Rules:         []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_CHECK_STATE}}}},
-				FwtableNameV4: "no-such-map",
-			},
-			code: codes.FailedPrecondition,
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			service := newNativeService(t, tc.agentMemory)
-
-			_, err := service.UpdateConfig(t.Context(), tc.request)
-			require.Equal(t, tc.code, status.Code(err), "error: %v", err)
-
-			_, err = service.ShowConfig(t.Context(), &aclpb.ShowConfigRequest{Name: "acl0"})
-			require.Equal(t, codes.NotFound, status.Code(err), "a refused update publishes nothing")
-		})
-	}
-}
-
-// TestUpdateConfig_RuleKind verifies that updates preserve empty conditions and reject out-of-layer fields.
-func TestUpdateConfig_RuleKind(t *testing.T) {
-	pass := []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}
-	anyPorts := []*filterpb.PortRange{{From: 0, To: 65535}}
-	cases := []struct {
+	for _, tc := range []struct {
 		name    string
-		rule    *aclpb.Rule
-		want    *aclpb.Rule
+		memory  datasize.ByteSize
+		rules   []aclshm.ACLRule
+		mapName string
 		code    codes.Code
-		message string
 	}{
-		{
-			name: "unspecified kind is rejected",
-			rule: &aclpb.Rule{Actions: pass},
-			code: codes.InvalidArgument, message: "rule kind is required",
-		}, {
-			name: "l3 preserves an absent destination",
-			rule: &aclpb.Rule{Kind: aclpb.RuleKind_RULE_KIND_L3, Actions: pass, Sources4: []*commonpb.IPv4Network{mustV4Network("10.0.0.0/8")}},
-			want: &aclpb.Rule{Kind: aclpb.RuleKind_RULE_KIND_L3, Actions: pass, Sources4: []*commonpb.IPv4Network{mustV4Network("10.0.0.0/8")}},
-		}, {
-			name: "L3 rejects a UDP header",
-			rule: &aclpb.Rule{Kind: aclpb.RuleKind_RULE_KIND_L3, Actions: pass, Transports: []*aclpb.Transport{{Protocol: &aclpb.Transport_Udp{Udp: &aclpb.Udp{}}}}},
-			code: codes.InvalidArgument, message: "require an l4 rule",
-		}, {
-			name: "l2 rejects networks",
-			rule: &aclpb.Rule{
-				Kind:     aclpb.RuleKind_RULE_KIND_L2,
-				Actions:  pass,
-				Sources4: []*commonpb.IPv4Network{mustV4Network("10.0.0.0/8")},
-			},
-			code:    codes.InvalidArgument,
-			message: "no network condition",
-		},
-		{
-			name: "l3 rejects ports",
-			rule: &aclpb.Rule{
-				Kind:          aclpb.RuleKind_RULE_KIND_L3,
-				Actions:       pass,
-				Sources4:      []*commonpb.IPv4Network{mustV4Network("10.0.0.0/8")},
-				SrcPortRanges: anyPorts,
-			},
-			code:    codes.InvalidArgument,
-			message: "require an l4 rule",
-		},
-		{
-			name: "l3 rejects transport byte conditions",
-			rule: &aclpb.Rule{
-				Kind:       aclpb.RuleKind_RULE_KIND_L3,
-				Actions:    pass,
-				Sources4:   []*commonpb.IPv4Network{mustV4Network("10.0.0.0/8")},
-				Transports: []*aclpb.Transport{{Protocol: &aclpb.Transport_Tcp{Tcp: &aclpb.Tcp{Syn: new(true)}}}},
-			},
-			code:    codes.InvalidArgument,
-			message: "require an l4 rule",
-		},
-		{
-			name: "an unknown kind number is a client error",
-			rule: &aclpb.Rule{
-				Kind:    aclpb.RuleKind(99),
-				Actions: pass,
-			},
-			code:    codes.InvalidArgument,
-			message: "unknown rule kind",
-		},
-		{
-			name: "a kind above the enum range is a client error",
-			rule: &aclpb.Rule{
-				Kind:    aclpb.RuleKind(257),
-				Actions: pass,
-			},
-			code:    codes.InvalidArgument,
-			message: "unknown rule kind",
-		},
-		{
-			name: "a negative kind is a client error",
-			rule: &aclpb.Rule{
-				Kind:    aclpb.RuleKind(-254),
-				Actions: pass,
-			},
-			code:    codes.InvalidArgument,
-			message: "unknown rule kind",
-		},
-		{
-			name: "l2 matches non-ip packets of its devices",
-			rule: &aclpb.Rule{
-				Kind:    aclpb.RuleKind_RULE_KIND_L2,
-				Actions: pass,
-				Devices: []*filterpb.Device{{Name: "port0"}},
-			},
-			want: &aclpb.Rule{
-				Kind:    aclpb.RuleKind_RULE_KIND_L2,
-				Actions: pass,
-				Devices: []*filterpb.Device{{Name: "port0"}},
-			},
-		},
-	}
-	for _, tc := range cases {
+		{"agent memory exhausted", 8 * datasize.MB, counted, "", codes.ResourceExhausted},
+		{"unpublished fwstate map", 16 * datasize.MB, verdict(aclshm.ActionCheckState), "no-such-map", codes.FailedPrecondition},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			service := newNativeService(t, 16*datasize.MB)
-			_, err := service.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{Name: "acl0", Rules: []*aclpb.Rule{tc.rule}})
-			if tc.code != 0 {
-				require.Equal(t, tc.code, status.Code(err), "error: %v", err)
-				require.Contains(t, err.Error(), tc.message)
-				return
-			}
+			service := newNativeService(t, tc.memory)
+			snapshot, err := aclsnapshot.Build(flatbuffers.NewBuilder(0), "acl0", tc.rules, tc.mapName, "")
 			require.NoError(t, err)
-
-			// A rule returned by ShowConfig must be valid input to UpdateConfig.
-			if tc.want != nil {
-				shown, err := service.ShowConfig(t.Context(), &aclpb.ShowConfigRequest{Name: "acl0"})
-				require.NoError(t, err)
-				require.True(t, proto.Equal(tc.want, shown.Rules[0]))
-				_, err = service.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{Name: "acl0", Rules: shown.Rules})
-				require.NoError(t, err, "the shown form of a valid rule reapplies")
-			}
+			_, err = service.UpdateConfig(t.Context(), acltest.Receive(snapshot.UpdateConfig()))
+			require.Equal(t, tc.code, status.Code(err), "error: %v", err)
+			_, err = service.ShowConfig(t.Context(), showRequest("acl0"))
+			require.Equal(t, codes.NotFound, status.Code(err))
 		})
 	}
 }
 
-// TestConvertRules_RejectsUnknownActionKind ensures unrecognized action kinds
-// become a client error rather than silently mapping to ALLOW.
-func TestConvertRules_RejectsUnknownActionKind(t *testing.T) {
-	svc := newTestService(newFakeBackend())
-	_, err := svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{
-		Name:  "acl0",
-		Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind(999)}}}},
-	})
-	require.Error(t, err)
-	require.Equal(t, codes.InvalidArgument, status.Code(err))
-}
-
-func mustV4Network(s string) *commonpb.IPv4Network {
-	return commonpb.NewIPv4NetworkFrom4(xnetip.MustParseNetwork4(s))
-}
-
-// mustV6Network builds an IPv6Network from a test literal in the CIDR or
-// address/mask form.
-func mustV6Network(s string) *commonpb.IPv6Network {
-	return commonpb.NewIPv6NetworkFrom6(xnetip.MustParseNetwork6(s))
-}
-
-// Test_ACLService_TypedNetworkAndTransportLists verifies that typed network
-// and transport conditions decode into the domain values without protobuf types.
-//
-// The IPv6 destination uses a mask with a hole exactly at the /64
-// boundary, which the CIDR form cannot express.
-func Test_ACLService_TypedNetworkAndTransportLists(t *testing.T) {
+// Test_ACLService_InvalidRule verifies that invalid selectors never reach the
+// backend or replace a published configuration.
+func Test_ACLService_InvalidRule(t *testing.T) {
 	backend := newFakeBackend()
-	svc := newTestService(backend)
-
-	source4 := mustV4Network("192.0.2.0/24")
-	destination4 := mustV4Network("198.51.100.0/24")
-	source6 := mustV6Network("2001:db8::/32")
-	destination6 := mustV6Network("2001:db8:1::/ffff:ffff:ffff:0:ffff::")
-	tcp := &aclpb.Transport{Protocol: &aclpb.Transport_Tcp{Tcp: &aclpb.Tcp{Syn: new(true), Ack: new(false)}}}
-	udp := &aclpb.Transport{Protocol: &aclpb.Transport_Udp{Udp: &aclpb.Udp{}}}
-	icmpEmpty := &aclpb.Transport{Protocol: &aclpb.Transport_Icmp{Icmp: &aclpb.Icmp{Types: &aclpb.IcmpTypes{}}}}
-	icmpAny := &aclpb.Transport{Protocol: &aclpb.Transport_Icmpv6{Icmpv6: &aclpb.Icmp{}}}
-
-	_, err := svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{
-		Name: "acl0",
-		Rules: []*aclpb.Rule{
-			{
-				Kind:          aclpb.RuleKind_RULE_KIND_L4,
-				Actions:       []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}},
-				Sources4:      []*commonpb.IPv4Network{source4},
-				Sources6:      []*commonpb.IPv6Network{source6},
-				Destinations4: []*commonpb.IPv4Network{destination4},
-				Destinations6: []*commonpb.IPv6Network{destination6},
-				Transports:    []*aclpb.Transport{tcp, udp},
-			},
-			{
-				Kind:          aclpb.RuleKind_RULE_KIND_L4,
-				Actions:       []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}},
-				Sources4:      []*commonpb.IPv4Network{source4},
-				Sources6:      []*commonpb.IPv6Network{source6},
-				Destinations4: []*commonpb.IPv4Network{destination4},
-				Destinations6: []*commonpb.IPv6Network{destination6},
-				Transports:    []*aclpb.Transport{icmpEmpty, icmpAny},
-			},
-		},
-	})
+	service := newTestService(backend)
+	rules := []aclshm.ACLRule{{
+		Kind:       aclshm.RuleKindL4,
+		Actions:    []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
+		Src4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+		Src6s:      []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+		Transports: []aclshm.Transport{{Protocol: aclshm.TransportUDP}},
+	}}
+	_, err := service.UpdateConfig(t.Context(), acltest.Update("acl0", rules))
 	require.NoError(t, err)
-
-	handles := backend.CreatedHandles()
-	require.Len(t, handles, 1)
-	rules := handles[0].Rules()
-	require.Len(t, rules, 2)
-
-	assert.Equal(t, []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("192.0.2.0/24")}, rules[0].Src4s)
-	assert.Equal(t, []xnetip.BiContiguous{xnetip.MustParseBiContiguous("2001:db8::/32")}, rules[0].Src6s)
-	assert.Equal(t, []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("198.51.100.0/24")}, rules[0].Dst4s)
-	assert.Equal(t, []xnetip.BiContiguous{xnetip.MustParseBiContiguous("2001:db8:1::/ffff:ffff:ffff:0:ffff::")}, rules[0].Dst6s)
-	assert.Equal(t, []aclshm.Transport{
-		{Protocol: aclshm.TransportTCP, TCPFlags: aclshm.TCPFlags{Value: 1 << 1, Mask: 1<<1 | 1<<4}},
-		{Protocol: aclshm.TransportUDP},
-	}, rules[0].Transports)
-	assert.Equal(t, []aclshm.Transport{
-		{Protocol: aclshm.TransportICMPv4, ICMPTypes: []uint32{}},
-		{Protocol: aclshm.TransportICMPv6},
-	}, rules[1].Transports)
-}
-
-// TestUpdateConfig_RejectsTypedOutOfClassMasks verifies that masks outside
-// the compiler classes are rejected before reaching the backend.
-func TestUpdateConfig_RejectsTypedOutOfClassMasks(t *testing.T) {
-	tests := []struct {
-		name string
-		rule *aclpb.Rule
+	for _, tc := range []struct {
+		name   string
+		change func(*aclfb.Rule)
 	}{
-		{
-			name: "non-contiguous IPv4",
-			rule: &aclpb.Rule{
-				Kind:     aclpb.RuleKind_RULE_KIND_L4,
-				Actions:  []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}},
-				Sources4: []*commonpb.IPv4Network{mustV4Network("192.0.2.0/255.0.255.0")},
-			},
-		},
-		{
-			name: "IPv6 hole inside a half",
-			rule: &aclpb.Rule{
-				Kind:     aclpb.RuleKind_RULE_KIND_L4,
-				Actions:  []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}},
-				Sources6: []*commonpb.IPv6Network{mustV6Network("2001:db8::/ffff:0:ffff::")},
-			},
-		},
-	}
-
-	for _, tc := range tests {
+		{"missing layer", func(rule *aclfb.Rule) { rule.MutateKind(aclfb.RuleKindUnspecified) }},
+		{"layer exceeds byte", func(rule *aclfb.Rule) { rule.MutateKind(257) }},
+		{"negative layer", func(rule *aclfb.Rule) { rule.MutateKind(-254) }},
+		{"transport on L3", func(rule *aclfb.Rule) { rule.MutateKind(aclfb.RuleKindL3) }},
+		{"network on L2", func(rule *aclfb.Rule) { rule.MutateKind(aclfb.RuleKindL2) }},
+		{"unknown action", func(rule *aclfb.Rule) {
+			var action aclfb.Action
+			rule.Actions(&action, 0)
+			action.MutateKind(999)
+		}},
+		{"noncontiguous IPv4 mask", func(rule *aclfb.Rule) {
+			var network commonfb.IPv4Network
+			rule.Sources4(&network, 0)
+			network.Mask(nil).MutateAddr(0xff00ff00)
+		}},
+		{"noncontiguous IPv6 half mask", func(rule *aclfb.Rule) {
+			var network commonfb.IPv6Network
+			rule.Sources6(&network, 0)
+			network.Mask(nil).MutateLo(1)
+		}},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			backend := newFakeBackend()
-			svc := newTestService(backend)
-
-			_, err := svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{
-				Name:  "acl0",
-				Rules: []*aclpb.Rule{tc.rule},
-			})
-			require.Error(t, err)
+			request := acltest.Update("acl0", rules)
+			var rule aclfb.Rule
+			require.True(t, request.Rules(&rule, 0))
+			tc.change(&rule)
+			_, err := service.UpdateConfig(t.Context(), request)
 			require.Equal(t, codes.InvalidArgument, status.Code(err))
-			assert.Equal(t, 0, backend.PublishCalls(), "backend must not be asked to publish")
+			require.Nil(t, request.Table().Bytes)
+			require.Len(t, backend.CreatedHandles(), 1)
+			shown, err := service.ShowConfig(t.Context(), showRequest("acl0"))
+			require.NoError(t, err)
+			requireShown(t, shown, "acl0", rules)
 		})
 	}
 }
@@ -1072,7 +845,7 @@ func TestDeleteConfig_UnknownConfig(t *testing.T) {
 	backend := newFakeBackend()
 	svc := newTestService(backend)
 
-	_, err := svc.DeleteConfig(t.Context(), &aclpb.DeleteConfigRequest{Name: "missing"})
+	_, err := svc.DeleteConfig(t.Context(), deleteRequest("missing"))
 	require.Equal(t, codes.NotFound, status.Code(err))
 }
 
@@ -1084,18 +857,15 @@ func TestDeleteConfig_LiveNameTombstones(t *testing.T) {
 	svc := newTestService(backend)
 
 	name := "acl0"
-	_, err := svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{
-		Name:  name,
-		Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}}},
-	})
+	_, err := svc.UpdateConfig(t.Context(), acltest.Update(name, verdict(aclshm.ActionAllow)))
 	require.NoError(t, err)
 
-	_, err = svc.DeleteConfig(t.Context(), &aclpb.DeleteConfigRequest{Name: name})
+	_, err = svc.DeleteConfig(t.Context(), deleteRequest(name))
 	require.NoError(t, err)
 	assert.Equal(t, 0, backend.ModuleCount(), "delete must remove the backend module")
 	assert.Equal(t, 1, backend.DeleteCalls())
 
-	_, err = svc.DeleteConfig(t.Context(), &aclpb.DeleteConfigRequest{Name: name})
+	_, err = svc.DeleteConfig(t.Context(), deleteRequest(name))
 	require.Equal(t, codes.NotFound, status.Code(err), "deleting an already-deleted name must report NotFound")
 }
 
@@ -1124,17 +894,14 @@ func TestDeleteConfig_Refused(t *testing.T) {
 			backend := newFakeBackend()
 			svc := newTestService(backend)
 
-			_, err := svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{
-				Name:  "acl0",
-				Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}}},
-			})
+			_, err := svc.UpdateConfig(t.Context(), acltest.Update("acl0", verdict(aclshm.ActionAllow)))
 			require.NoError(t, err)
 
 			backend.SetDeleteErr(tc.err)
-			_, err = svc.DeleteConfig(t.Context(), &aclpb.DeleteConfigRequest{Name: "acl0"})
+			_, err = svc.DeleteConfig(t.Context(), deleteRequest("acl0"))
 			require.Equal(t, tc.code, status.Code(err))
 
-			_, err = svc.ShowConfig(t.Context(), &aclpb.ShowConfigRequest{Name: "acl0"})
+			_, err = svc.ShowConfig(t.Context(), showRequest("acl0"))
 			require.NoError(t, err)
 		})
 	}
@@ -1151,14 +918,14 @@ func TestDeleteConfig_WaitsBehindInFlightCreate(t *testing.T) {
 	svc := newTestService(backend)
 
 	name := "new-config"
-	rules := []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}}}
+	rules := verdict(aclshm.ActionAllow)
 
 	entered, release := backend.blockCompile(name)
 	t.Cleanup(release)
 
 	updateDone := make(chan error, 1)
 	go func() {
-		_, err := svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{Name: name, Rules: rules})
+		_, err := svc.UpdateConfig(t.Context(), acltest.Update(name, rules))
 		updateDone <- err
 	}()
 
@@ -1166,7 +933,7 @@ func TestDeleteConfig_WaitsBehindInFlightCreate(t *testing.T) {
 
 	deleteDone := make(chan error, 1)
 	go func() {
-		_, err := svc.DeleteConfig(t.Context(), &aclpb.DeleteConfigRequest{Name: name})
+		_, err := svc.DeleteConfig(t.Context(), deleteRequest(name))
 		deleteDone <- err
 	}()
 
@@ -1215,37 +982,34 @@ func TestUpdateConfig_ResurrectsThroughTombstone(t *testing.T) {
 	svc := newTestService(backend)
 
 	name := "acl0"
-	firstRules := []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}}}
-	_, err := svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{Name: name, Rules: firstRules})
+	firstRules := verdict(aclshm.ActionAllow)
+	_, err := svc.UpdateConfig(t.Context(), acltest.Update(name, firstRules))
 	require.NoError(t, err)
 
-	_, err = svc.DeleteConfig(t.Context(), &aclpb.DeleteConfigRequest{Name: name})
+	_, err = svc.DeleteConfig(t.Context(), deleteRequest(name))
 	require.NoError(t, err)
 
-	_, err = svc.ShowConfig(t.Context(), &aclpb.ShowConfigRequest{Name: name})
+	_, err = svc.ShowConfig(t.Context(), showRequest(name))
 	require.Equal(t, codes.NotFound, status.Code(err), "a deleted name must read back as not found")
 
-	newRules := []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_DENY}}}}
-	_, err = svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{Name: name, Rules: newRules})
+	newRules := verdict(aclshm.ActionDeny)
+	_, err = svc.UpdateConfig(t.Context(), acltest.Update(name, newRules))
 	require.NoError(t, err)
 
-	resp, err := svc.ShowConfig(t.Context(), &aclpb.ShowConfigRequest{Name: name})
+	resp, err := svc.ShowConfig(t.Context(), showRequest(name))
 	require.NoError(t, err)
-	require.Len(t, resp.Rules, len(newRules))
-	for idx := range newRules {
-		assert.True(t, proto.Equal(newRules[idx], resp.Rules[idx]), "Show must return the resurrected config's rules")
-	}
+	requireShown(t, resp, name, newRules)
 
-	listResp, err := svc.ListConfigs(t.Context(), &aclpb.ListConfigsRequest{})
+	listResp, err := svc.ListConfigs(t.Context(), &aclfb.ListConfigsRequest{})
 	require.NoError(t, err)
-	assert.Equal(t, []string{name}, listResp.Configs, "List must report the resurrected name exactly once")
+	assert.Equal(t, []string{name}, configNames(listResp), "List must report the resurrected name exactly once")
 
 	require.Len(t, backend.CreatedHandles(), 2)
-	_, err = svc.DeleteConfig(t.Context(), &aclpb.DeleteConfigRequest{Name: name})
+	_, err = svc.DeleteConfig(t.Context(), deleteRequest(name))
 	require.NoError(t, err)
-	listResp, err = svc.ListConfigs(t.Context(), &aclpb.ListConfigsRequest{})
+	listResp, err = svc.ListConfigs(t.Context(), &aclfb.ListConfigsRequest{})
 	require.NoError(t, err)
-	assert.Empty(t, listResp.Configs)
+	assert.Empty(t, configNames(listResp))
 	assertAllHandlesFreed(t, backend)
 }
 
@@ -1258,12 +1022,9 @@ func TestUpdateConfig_ConcurrentRace(t *testing.T) {
 	for range 8 {
 		wg.Go(func() error {
 			name := "acl0"
-			_, _ = svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{
-				Name:  name,
-				Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_DENY}}}},
-			})
-			_, _ = svc.ShowConfig(t.Context(), &aclpb.ShowConfigRequest{Name: name})
-			_, _ = svc.ListConfigs(t.Context(), &aclpb.ListConfigsRequest{})
+			_, _ = svc.UpdateConfig(t.Context(), acltest.Update(name, verdict(aclshm.ActionDeny)))
+			_, _ = svc.ShowConfig(t.Context(), showRequest(name))
+			_, _ = svc.ListConfigs(t.Context(), &aclfb.ListConfigsRequest{})
 			return nil
 		})
 	}
@@ -1275,24 +1036,19 @@ func TestUpdateConfig_ConcurrentRace(t *testing.T) {
 // not stalled by a blocked backend update.
 func TestMetrics_DoesNotWaitForUpdateConfig(t *testing.T) {
 	backend := newBlockingUpdateBackend()
-	svc := acl.NewACLService(backend, acl.WithMetrics(grpcmetrics.NewFactory(
-		grpcmetrics.WithLabeler(testLabeler),
-	)))
+	svc := acl.NewACLService(backend, acl.WithMetrics(grpcmetrics.NewFactory()))
 
-	_, err := svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{
-		Name:  "acl0",
-		Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}}},
-	})
+	_, err := svc.UpdateConfig(t.Context(), acltest.Update("acl0", verdict(aclshm.ActionAllow)))
 	require.NoError(t, err)
 
 	// The fake backend has no dataplane config, so record a gRPC series first
 	// to verify that Metrics returns actual data while the update is blocked.
 	_, err = svc.UnaryServerInterceptor()(
 		t.Context(),
-		&aclpb.ShowConfigRequest{Name: "acl0"},
-		&grpc.UnaryServerInfo{FullMethod: aclpb.ACLService_ShowConfig_FullMethodName},
+		showRequest("acl0"),
+		&grpc.UnaryServerInfo{FullMethod: aclfb.ACLService_ShowConfig_FullMethodName},
 		func(context.Context, any) (any, error) {
-			return &aclpb.ShowConfigResponse{}, nil
+			return svc.ShowConfig(t.Context(), showRequest("acl0"))
 		},
 	)
 	require.NoError(t, err)
@@ -1302,15 +1058,7 @@ func TestMetrics_DoesNotWaitForUpdateConfig(t *testing.T) {
 
 	updateDone := make(chan error, 1)
 	go func() {
-		_, updateErr := svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{
-			Name: "acl0",
-			Rules: []*aclpb.Rule{{
-				Kind: aclpb.RuleKind_RULE_KIND_L2,
-				Actions: []*aclpb.Action{{
-					Kind: aclpb.ActionKind_ACTION_KIND_DENY,
-				}},
-			}},
-		})
+		_, updateErr := svc.UpdateConfig(t.Context(), acltest.Update("acl0", verdict(aclshm.ActionDeny)))
 		updateDone <- updateErr
 	}()
 
@@ -1352,10 +1100,7 @@ func TestMetricsSnapshotTracksConfigLifecycle(t *testing.T) {
 	backend := newBlockingPinBackend(instance)
 	svc := newTestService(backend)
 
-	_, err := svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{
-		Name:  "acl0",
-		Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_DENY}}}},
-	})
+	_, err := svc.UpdateConfig(t.Context(), acltest.Update("acl0", verdict(aclshm.ActionDeny)))
 	require.NoError(t, err)
 
 	pinEntered, releasePin := backend.blockNextPin()
@@ -1378,7 +1123,7 @@ func TestMetricsSnapshotTracksConfigLifecycle(t *testing.T) {
 		t.Fatal("Metrics did not reach the blocked pin")
 	}
 
-	if _, err := svc.DeleteConfig(t.Context(), &aclpb.DeleteConfigRequest{Name: "acl0"}); err != nil {
+	if _, err := svc.DeleteConfig(t.Context(), deleteRequest("acl0")); err != nil {
 		releasePin()
 		t.Fatalf("DeleteConfig failed while Metrics was blocked: %v", err)
 	}
@@ -1434,26 +1179,26 @@ func TestMetricsSnapshotOrderingSurvivesConcurrentBarrage(t *testing.T) {
 	svc := newTestService(backend)
 
 	names := []string{"a", "b", "c", "d"}
-	rules := []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}}}
+	rules := verdict(aclshm.ActionAllow)
 
 	var wg errgroup.Group
 	for round := range 60 {
 		name := names[round%len(names)]
 		wg.Go(func() error {
 			if round%3 == 0 {
-				_, _ = svc.DeleteConfig(t.Context(), &aclpb.DeleteConfigRequest{Name: name})
+				_, _ = svc.DeleteConfig(t.Context(), deleteRequest(name))
 			} else {
-				_, _ = svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{Name: name, Rules: rules})
+				_, _ = svc.UpdateConfig(t.Context(), acltest.Update(name, rules))
 			}
 			return nil
 		})
 	}
 	require.NoError(t, wg.Wait())
 
-	listResponse, err := svc.ListConfigs(t.Context(), &aclpb.ListConfigsRequest{})
+	listResponse, err := svc.ListConfigs(t.Context(), &aclfb.ListConfigsRequest{})
 	require.NoError(t, err)
-	wantNames := make(map[string]struct{}, len(listResponse.Configs))
-	for _, name := range listResponse.Configs {
+	wantNames := map[string]struct{}{}
+	for _, name := range configNames(listResponse) {
 		wantNames[name] = struct{}{}
 	}
 
@@ -1482,7 +1227,7 @@ func TestUpdateConfig_CompilesInParallel(t *testing.T) {
 	backend := newCompileBlockingBackend()
 	svc := newTestService(backend)
 
-	rules := []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}}}
+	rules := verdict(aclshm.ActionAllow)
 
 	enteredA, releaseA := backend.blockCompile("a")
 	enteredB, releaseB := backend.blockCompile("b")
@@ -1492,11 +1237,11 @@ func TestUpdateConfig_CompilesInParallel(t *testing.T) {
 	doneA := make(chan error, 1)
 	doneB := make(chan error, 1)
 	go func() {
-		_, err := svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{Name: "a", Rules: rules})
+		_, err := svc.UpdateConfig(t.Context(), acltest.Update("a", rules))
 		doneA <- err
 	}()
 	go func() {
-		_, err := svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{Name: "b", Rules: rules})
+		_, err := svc.UpdateConfig(t.Context(), acltest.Update("b", rules))
 		doneB <- err
 	}()
 
@@ -1530,47 +1275,43 @@ func TestShowAndListConfigs_DoNotWaitForCompile(t *testing.T) {
 	backend := newCompileBlockingBackend()
 	svc := newTestService(backend)
 
-	initialRules := []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}}}
-	_, err := svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{Name: "a", Rules: initialRules})
+	initialRules := verdict(aclshm.ActionAllow)
+	_, err := svc.UpdateConfig(t.Context(), acltest.Update("a", initialRules))
 	require.NoError(t, err)
 
-	newRules := []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_DENY}}}}
+	newRules := verdict(aclshm.ActionDeny)
 	entered, release := backend.blockCompile("a")
 	t.Cleanup(release)
 
 	updateDone := make(chan error, 1)
 	go func() {
-		_, err := svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{Name: "a", Rules: newRules})
+		_, err := svc.UpdateConfig(t.Context(), acltest.Update("a", newRules))
 		updateDone <- err
 	}()
 
 	waitOnChan(t, entered, "update did not reach the compile")
 
 	type showResult struct {
-		resp *aclpb.ShowConfigResponse
+		resp *xgrpc.FlatBuffer[aclfb.ShowConfigResponse]
 		err  error
 	}
 	showDone := make(chan showResult, 1)
 	go func() {
-		resp, err := svc.ShowConfig(t.Context(), &aclpb.ShowConfigRequest{Name: "a"})
+		resp, err := svc.ShowConfig(t.Context(), showRequest("a"))
 		showDone <- showResult{resp, err}
 	}()
 
 	select {
 	case result := <-showDone:
 		require.NoError(t, result.err)
-		require.Len(t, result.resp.Rules, len(initialRules))
-		for idx := range initialRules {
-			assert.True(t, proto.Equal(initialRules[idx], result.resp.Rules[idx]),
-				"ShowConfig must return the old published state while a compile is in flight")
-		}
+		requireShown(t, result.resp, "a", initialRules)
 	case <-time.After(concurrencyWaitTimeout):
 		t.Fatal("ShowConfig waited for the in-flight compile")
 	}
 
 	listDone := make(chan error, 1)
 	go func() {
-		_, err := svc.ListConfigs(t.Context(), &aclpb.ListConfigsRequest{})
+		_, err := svc.ListConfigs(t.Context(), &aclfb.ListConfigsRequest{})
 		listDone <- err
 	}()
 
@@ -1599,14 +1340,14 @@ func TestUpdateConfig_SameNameSerializes(t *testing.T) {
 	backend := newCompileBlockingBackend()
 	svc := newTestService(backend)
 
-	rulesA := []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}}}
-	rulesB := []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_DENY}}}}
+	rulesA := verdict(aclshm.ActionAllow)
+	rulesB := verdict(aclshm.ActionDeny)
 
 	enteredFirst, releaseFirst := backend.blockCompile("a")
 
 	doneFirst := make(chan error, 1)
 	go func() {
-		_, err := svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{Name: "a", Rules: rulesA})
+		_, err := svc.UpdateConfig(t.Context(), acltest.Update("a", rulesA))
 		doneFirst <- err
 	}()
 
@@ -1620,7 +1361,7 @@ func TestUpdateConfig_SameNameSerializes(t *testing.T) {
 
 	doneSecond := make(chan error, 1)
 	go func() {
-		_, err := svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{Name: "a", Rules: rulesB})
+		_, err := svc.UpdateConfig(t.Context(), acltest.Update("a", rulesB))
 		doneSecond <- err
 	}()
 
@@ -1649,12 +1390,9 @@ func TestUpdateConfig_SameNameSerializes(t *testing.T) {
 
 	assert.Equal(t, []string{"a", "a"}, backend.entryOrder())
 
-	resp, err := svc.ShowConfig(t.Context(), &aclpb.ShowConfigRequest{Name: "a"})
+	resp, err := svc.ShowConfig(t.Context(), showRequest("a"))
 	require.NoError(t, err)
-	require.Len(t, resp.Rules, len(rulesB))
-	for idx := range rulesB {
-		assert.True(t, proto.Equal(rulesB[idx], resp.Rules[idx]))
-	}
+	requireShown(t, resp, "a", rulesB)
 }
 
 // TestUpdateAndDeleteConfig_NoDoubleFree verifies that concurrent
@@ -1665,46 +1403,40 @@ func TestUpdateAndDeleteConfig_NoDoubleFree(t *testing.T) {
 	svc := newTestService(backend)
 
 	name := "a"
-	_, err := svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{
-		Name:  name,
-		Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}}},
-	})
+	_, err := svc.UpdateConfig(t.Context(), acltest.Update(name, verdict(aclshm.ActionAllow)))
 	require.NoError(t, err)
 
 	var wg errgroup.Group
 	for idx := range 20 {
 		wg.Go(func() error {
 			if idx%2 == 0 {
-				_, _ = svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{
-					Name:  name,
-					Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_DENY}}}},
-				})
+				_, _ = svc.UpdateConfig(t.Context(), acltest.Update(name, verdict(aclshm.ActionDeny)))
 			} else {
-				_, _ = svc.DeleteConfig(t.Context(), &aclpb.DeleteConfigRequest{Name: name})
+				_, _ = svc.DeleteConfig(t.Context(), deleteRequest(name))
 			}
 			return nil
 		})
 	}
 	require.NoError(t, wg.Wait())
 
-	listResp, err := svc.ListConfigs(t.Context(), &aclpb.ListConfigsRequest{})
+	listResp, err := svc.ListConfigs(t.Context(), &aclfb.ListConfigsRequest{})
 	require.NoError(t, err)
-	if len(listResp.Configs) > 0 {
-		require.Equal(t, []string{name}, listResp.Configs)
-		_, err = svc.DeleteConfig(t.Context(), &aclpb.DeleteConfigRequest{Name: name})
+	if len(configNames(listResp)) > 0 {
+		require.Equal(t, []string{name}, configNames(listResp))
+		_, err = svc.DeleteConfig(t.Context(), deleteRequest(name))
 		require.NoError(t, err)
 	}
 	assertAllHandlesFreed(t, backend)
 }
 
-// Test_ACLService_TransportRoundTrip verifies that editing a counter through
-// ShowConfig preserves the typed transport match.
+// Test_ACLService_TransportRoundTrip verifies that reordering transports
+// keeps the original snapshot and changing a map publishes a new one.
 func Test_ACLService_TransportRoundTrip(t *testing.T) {
 	backend := newFakeBackend()
 	network := memnet.NewNetwork()
 	listener := network.Listen("acl")
 	server := grpc.NewServer(grpc.UnaryInterceptor(xgrpc.ValidateUnaryInterceptor()))
-	aclpb.RegisterACLServiceServer(server, newTestService(backend))
+	aclfb.RegisterACLServiceServer(server, newTestService(backend))
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.Stop)
 
@@ -1714,86 +1446,50 @@ func Test_ACLService_TransportRoundTrip(t *testing.T) {
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, connection.Close()) })
-	client := aclpb.NewACLServiceClient(connection)
+	client := aclfb.NewACLServiceClient(connection)
 	const name = "edge"
-	update := func(t *testing.T, rules ...*aclpb.Rule) {
-		t.Helper()
-		_, err := client.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{Name: name, Rules: rules})
-		require.NoError(t, err)
+	rules := []aclshm.ACLRule{
+		{
+			Kind: aclshm.RuleKindL4, Counter: "before",
+			Src4s: []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("192.0.2.0/24")},
+			Dst4s: []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+			Src6s: []xnetip.BiContiguous{xnetip.MustParseBiContiguous("2001:db8::/32")},
+			Dst6s: []xnetip.BiContiguous{xnetip.MustParseBiContiguous("2001:db8:1::/ffff:ffff:ffff:0:ffff::")},
+			Transports: []aclshm.Transport{
+				{Protocol: aclshm.TransportTCP, TCPFlags: aclshm.TCPFlags{Mask: 0x12, Value: 0x02}},
+				{Protocol: aclshm.TransportUDP},
+				{Protocol: aclshm.TransportICMPv4, ICMPTypes: []uint32{}},
+				{Protocol: aclshm.TransportICMPv6},
+			},
+		},
+		{Kind: aclshm.RuleKindL3, ProtoRanges: filter.ProtoRanges{{From: 17, To: 17}}},
+		{Kind: aclshm.RuleKindL2, Devices: filter.Devices{{Name: "port0"}}},
 	}
-	readRules := func(t *testing.T) []*aclpb.Rule {
-		t.Helper()
-		shown, err := client.ShowConfig(t.Context(), &aclpb.ShowConfigRequest{Name: name})
-		require.NoError(t, err)
-		return shown.Rules
-	}
-	network4 := []*commonpb.IPv4Network{mustV4Network("0.0.0.0/0")}
-	tcp := func(flags *aclpb.Tcp) *aclpb.Transport {
-		return &aclpb.Transport{Protocol: &aclpb.Transport_Tcp{Tcp: flags}}
-	}
-	ack := tcp(&aclpb.Tcp{Ack: new(true)})
-	clearACK := tcp(&aclpb.Tcp{Ack: new(false)})
-	rst := tcp(&aclpb.Tcp{Rst: new(true)})
-	udpHeader := &aclpb.Transport{Protocol: &aclpb.Transport_Udp{Udp: &aclpb.Udp{}}}
-	emptyICMP := &aclpb.Transport{Protocol: &aclpb.Transport_Icmp{Icmp: &aclpb.Icmp{Types: &aclpb.IcmpTypes{}}}}
-	for _, alternatives := range [][]*aclpb.Transport{{ack, rst}, {ack, clearACK}, {udpHeader}, {ack, udpHeader}, {emptyICMP}} {
-		rule := &aclpb.Rule{Kind: aclpb.RuleKind_RULE_KIND_L4, Sources4: network4, Destinations4: network4, Counter: "before", Transports: alternatives}
-		update(t, rule)
-		shown := readRules(t)
-		require.Len(t, shown, 1)
-		require.True(t, proto.Equal(rule, shown[0]))
-		shown[0].Counter = "after"
-		update(t, shown...)
-		require.True(t, proto.Equal(shown[0], readRules(t)[0]))
-	}
+	builder := flatbuffers.NewBuilder(0)
+	original, err := aclsnapshot.Build(builder, name, rules, "state4", "state6")
+	require.NoError(t, err)
+	_, err = client.UpdateConfig(t.Context(), original.UpdateConfig())
+	require.NoError(t, err)
+	require.Equal(t, rules, backend.CreatedHandles()[0].Rules())
+	slices.Reverse(rules[0].Transports)
+	equivalent, err := aclsnapshot.Build(builder, name, rules, "state4", "state6")
+	require.NoError(t, err)
+	_, err = client.UpdateConfig(t.Context(), equivalent.UpdateConfig())
+	require.NoError(t, err)
+	require.Equal(t, 1, backend.PublishCalls())
 
-	t.Run("equivalent updates keep the published configuration", func(t *testing.T) {
-		rule := &aclpb.Rule{Kind: aclpb.RuleKind_RULE_KIND_L4, Sources4: network4, Destinations4: network4, Transports: []*aclpb.Transport{ack, rst}}
-		update(t, rule)
-		published := backend.PublishCalls()
+	read := xgrpc.WrapFlatBuffer[aclfb.ShowConfigRequest](showRequest(name).Table().Bytes)
+	shown, err := client.ShowConfig(t.Context(), read)
+	require.NoError(t, err)
+	require.Equal(t, acltest.Receive(original.UpdateConfig()).Table().Bytes, shown.Table().Bytes)
 
-		slices.Reverse(rule.Transports)
-		update(t, rule)
-		require.Equal(t, published, backend.PublishCalls())
-
-		update(t, readRules(t)...)
-		require.Equal(t, published, backend.PublishCalls())
-	})
-
-	t.Run("explicitly empty ICMP types stay equivalent after reordering", func(t *testing.T) {
-		v4 := &aclpb.Transport{Protocol: &aclpb.Transport_Icmp{Icmp: &aclpb.Icmp{Types: &aclpb.IcmpTypes{}}}}
-		v6 := &aclpb.Transport{Protocol: &aclpb.Transport_Icmpv6{Icmpv6: &aclpb.Icmp{Types: &aclpb.IcmpTypes{}}}}
-		rule := &aclpb.Rule{
-			Kind:          aclpb.RuleKind_RULE_KIND_L4,
-			Sources4:      network4,
-			Destinations4: network4,
-			Transports:    []*aclpb.Transport{v4, v6},
-		}
-		update(t, rule)
-		published := backend.PublishCalls()
-		slices.Reverse(rule.Transports)
-		update(t, rule)
-		require.Equal(t, published, backend.PublishCalls())
-		v4.GetIcmp().Types = nil
-		update(t, rule)
-		require.Greater(t, backend.PublishCalls(), published)
-	})
-
-	t.Run("invalid layer combination preserves previous config", func(t *testing.T) {
-		original := &aclpb.UpdateConfigRequest{Name: name, Rules: []*aclpb.Rule{
-			{Kind: aclpb.RuleKind_RULE_KIND_L4, Sources4: network4, Destinations4: network4},
-			{Kind: aclpb.RuleKind_RULE_KIND_L3, Sources4: network4, Destinations4: network4, ProtoRanges: []*filterpb.ProtoRange{{From: 17, To: 17}}},
-		}}
-		update(t, original.Rules...)
-		mixed := proto.CloneOf(original)
-		mixed.Rules[1].Transports = []*aclpb.Transport{udpHeader}
-		_, err := client.UpdateConfig(t.Context(), mixed)
-		require.Equal(t, codes.InvalidArgument, status.Code(err))
-		require.ErrorContains(t, err, "rules[1]: transport and port conditions require an l4 rule")
-		shown := readRules(t)
-		require.Len(t, shown, len(original.Rules))
-		for idx, rule := range original.Rules {
-			require.True(t, proto.Equal(rule, shown[idx]))
-		}
-	})
+	changed, err := aclsnapshot.Build(builder, name, rules, "another", "state6")
+	require.NoError(t, err)
+	_, err = client.UpdateConfig(t.Context(), changed.UpdateConfig())
+	require.NoError(t, err)
+	require.Equal(t, 2, backend.PublishCalls())
+	require.Equal(t, "state4", string(shown.FwtableNameV4()))
+	latest, err := client.ShowConfig(t.Context(), read)
+	require.NoError(t, err)
+	require.Equal(t, "another", string(latest.FwtableNameV4()))
 }

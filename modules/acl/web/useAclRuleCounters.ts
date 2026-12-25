@@ -29,6 +29,7 @@ export const useAclRuleCounters = (
         configName,
         rules,
         moduleType: 'acl',
+        counterKind: 'runtime',
         enabled,
         counterNames,
         getCounterName: (r) => effectiveCounterName(r.rule, r.index),

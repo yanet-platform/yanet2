@@ -13,20 +13,25 @@ import (
 	"testing"
 	"time"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
 	"github.com/gopacket/gopacket/pcapgo"
 	"github.com/stretchr/testify/require"
+	"github.com/yanet-platform/xnetip"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	plainpb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
 	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
 	vlanpb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanpb/v1"
-	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
+	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
+	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
+	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclsnapshot"
 	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
 	fwstatepb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
 	pdumppb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
@@ -48,24 +53,6 @@ const (
 	seedFirewallState = `{"name":"fw0","map_name_v4":"fw4","map_name_v6":"fw6",
 		"sync_config":{"tcp_syn_ack":1000000000,"tcp_syn":2000000000,"tcp":3600000000000,"udp":60000000000}}`
 
-	// An IP rule names its source and its destination network and its
-	// protocols. HTTPS requires a TCP header. The other IP rules also match later fragments.
-	seedACL = `{"name":"acl0","fwtable_name_v4":"fw4","fwtable_name_v6":"fw6","rules":[
-		{"kind":"RULE_KIND_L4","devices":[{"name":"vlan100"}],"sources4":["10.0.0.0/8"],"destinations4":["192.0.2.0/24"],
-		 "transports":[{"tcp":{}}],
-		 "src_port_ranges":[{"from":0,"to":65535}],"dst_port_ranges":[{"from":443,"to":443}],
-		 "actions":[{"kind":"ACTION_KIND_COUNT"},{"kind":"ACTION_KIND_PASS"}],"counter":"https"},
-		{"kind":"RULE_KIND_L3","devices":[{"name":"vlan100"}],"sources4":["10.0.0.0/8"],"destinations4":["0.0.0.0/0"],
-		 "proto_ranges":[{"from":17,"to":17}],
-		 "actions":[{"kind":"ACTION_KIND_COUNT"},{"kind":"ACTION_KIND_DENY"}],"counter":"udp"},
-		{"kind":"RULE_KIND_L3","devices":[{"name":"vlan100"}],"sources4":["172.16.0.0/12"],"destinations4":["0.0.0.0/0"],
-		 "proto_ranges":[{"from":0,"to":255}],
-		 "actions":[{"kind":"ACTION_KIND_COUNT"},{"kind":"ACTION_KIND_CREATE_STATE"},{"kind":"ACTION_KIND_PASS"}],"counter":"outbound"},
-		{"kind":"RULE_KIND_L3","devices":[{"name":"vlan100"}],"sources4":["0.0.0.0/0"],"destinations4":["172.16.0.0/12"],
-		 "proto_ranges":[{"from":0,"to":255}],
-		 "actions":[{"kind":"ACTION_KIND_COUNT"},{"kind":"ACTION_KIND_CHECK_STATE"},{"kind":"ACTION_KIND_DENY"}],"counter":"inbound"},
-		{"kind":"RULE_KIND_L2","devices":[{"name":"vlan100"}],
-		 "actions":[{"kind":"ACTION_KIND_COUNT"},{"kind":"ACTION_KIND_DENY"}],"counter":"default"}]}`
 	seedRoute = `{"module_name":"route0","entries":[
 		{"range":{"start":"0.0.0.0","end":"255.255.255.255"},
 		 "nexthops":[{"dst_mac":"52:54:00:6b:ff:a5","src_mac":"52:54:00:6b:ff:01","device":"port0"}]}]}`
@@ -924,6 +911,42 @@ func captureOf(t *testing.T, ctx context.Context, firewall *instance) *yanetsnap
 	return snapshot
 }
 
+// firewallRules passes HTTPS, drops UDP and tracks outbound connections.
+//
+// HTTPS requires a TCP header. The other IP rules also match later fragments.
+func firewallRules() []aclshm.ACLRule {
+	devices := filter.Devices{{Name: "vlan100"}}
+	clients := []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.0/8")}
+	private := []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("172.16.0.0/12")}
+	any4 := []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}
+	all := filter.ProtoRanges{{To: 255}}
+	count := aclshm.ACLAction{Kind: aclshm.ActionCount}
+	allow := aclshm.ACLAction{Kind: aclshm.ActionAllow}
+	deny := aclshm.ACLAction{Kind: aclshm.ActionDeny}
+	return []aclshm.ACLRule{
+		{
+			Kind: aclshm.RuleKindL4, Devices: devices, Counter: "https",
+			Src4s: clients, Dst4s: []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("192.0.2.0/24")},
+			Transports:    []aclshm.Transport{{Protocol: aclshm.TransportTCP}},
+			SrcPortRanges: filter.PortRanges{{To: 65535}}, DstPortRanges: filter.PortRanges{{From: 443, To: 443}},
+			Actions: []aclshm.ACLAction{count, allow},
+		},
+		{
+			Kind: aclshm.RuleKindL3, Devices: devices, Counter: "udp", Src4s: clients, Dst4s: any4,
+			ProtoRanges: filter.ProtoRanges{{From: 17, To: 17}}, Actions: []aclshm.ACLAction{count, deny},
+		},
+		{
+			Kind: aclshm.RuleKindL3, Devices: devices, Counter: "outbound", Src4s: private, Dst4s: any4,
+			ProtoRanges: all, Actions: []aclshm.ACLAction{count, {Kind: aclshm.ActionCreateState}, allow},
+		},
+		{
+			Kind: aclshm.RuleKindL3, Devices: devices, Counter: "inbound", Src4s: any4, Dst4s: private,
+			ProtoRanges: all, Actions: []aclshm.ACLAction{count, {Kind: aclshm.ActionCheckState}, deny},
+		},
+		{Kind: aclshm.RuleKindL2, Devices: devices, Counter: "default", Actions: []aclshm.ACLAction{count, deny}},
+	}
+}
+
 // seedFirewall configures the stateful firewall of the test through the
 // gateway, the way a client does.
 func seedFirewall(ctx context.Context, t *testing.T, connection grpc.ClientConnInterface) {
@@ -945,11 +968,10 @@ func seedFirewall(ctx context.Context, t *testing.T, connection grpc.ClientConnI
 		return err
 	})
 
-	rules := aclpb.NewACLServiceClient(connection)
-	apply(t, seedACL, &aclpb.UpdateConfigRequest{}, func(request *aclpb.UpdateConfigRequest) error {
-		_, err := rules.UpdateConfig(ctx, request)
-		return err
-	})
+	snapshot, err := aclsnapshot.Build(flatbuffers.NewBuilder(0), "acl0", firewallRules(), "fw4", "fw6")
+	require.NoError(t, err)
+	_, err = aclfb.NewACLServiceClient(connection).UpdateConfig(ctx, snapshot.UpdateConfig())
+	require.NoError(t, err)
 
 	routes := routepb.NewRouteServiceClient(connection)
 	apply(t, seedRoute, &routepb.UpdateFIBRequest{}, func(request *routepb.UpdateFIBRequest) error {

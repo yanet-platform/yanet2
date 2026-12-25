@@ -10,7 +10,6 @@ import (
 	"testing"
 
 	"github.com/c2h5oh/datasize"
-	flatbuffers "github.com/google/flatbuffers/go"
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/assert"
@@ -18,14 +17,11 @@ import (
 	"github.com/yanet-platform/xnetip"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/encoding"
 	"google.golang.org/grpc/status"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
-	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
-	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	nativeagent "github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
@@ -35,7 +31,7 @@ import (
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
-	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclsnapshot"
+	"github.com/yanet-platform/yanet2/modules/acl/tests/acltest"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 	"github.com/yanet-platform/yanet2/modules/forward/tests/forwardtest"
 	"github.com/yanet-platform/yanet2/tests/functional/framework"
@@ -55,12 +51,11 @@ var (
 		Protocol: aclshm.TransportTCP,
 		TCPFlags: aclshm.TCPFlags{Value: 1 << 1, Mask: 1<<1 | 1<<4},
 	}}
-	icmp4Proto      = []aclshm.Transport{{Protocol: aclshm.TransportICMPv4, ICMPTypes: []uint32{layers.ICMPv4TypeEchoRequest}}}
-	icmp6Proto      = []aclshm.Transport{{Protocol: aclshm.TransportICMPv6, ICMPTypes: []uint32{layers.ICMPv6TypeEchoRequest}}}
-	udpProtoMessage = []*aclpb.Transport{{Protocol: &aclpb.Transport_Udp{Udp: &aclpb.Udp{}}}}
-	allPorts        = filter.PortRanges{{To: 65535}}
-	allProtos       = filter.ProtoRanges{{To: 255}}
-	greProto        = filter.ProtoRanges{{From: 47, To: 47}}
+	icmp4Proto = []aclshm.Transport{{Protocol: aclshm.TransportICMPv4, ICMPTypes: []uint32{layers.ICMPv4TypeEchoRequest}}}
+	icmp6Proto = []aclshm.Transport{{Protocol: aclshm.TransportICMPv6, ICMPTypes: []uint32{layers.ICMPv6TypeEchoRequest}}}
+	allPorts   = filter.PortRanges{{To: 65535}}
+	allProtos  = filter.ProtoRanges{{To: 255}}
+	greProto   = filter.ProtoRanges{{From: 47, To: 47}}
 )
 
 // ip4Rule selects IP numbers even on packets without a transport header.
@@ -319,21 +314,20 @@ func TestACL_NoMatch_Drop(t *testing.T) {
 // Test_ACLService_UpdateConfig_ConcurrentCompiles verifies that two configs
 // compiled at the same time on one agent each publish their own verdict.
 func Test_ACLService_UpdateConfig_ConcurrentCompiles(t *testing.T) {
-	udpRules := func(kind aclpb.ActionKind) []*aclpb.Rule {
-		return []*aclpb.Rule{{
-			Kind:    aclpb.RuleKind_RULE_KIND_L4,
-			Actions: []*aclpb.Action{{Kind: kind}},
-			Devices: []*filterpb.Device{{Name: "port0"}},
-			// 0.0.0.0/0.0.0.0: the explicit zero address and zero mask match all.
-			Sources4:      []*commonpb.IPv4Network{{Addr: &commonpb.IPv4Address{}, Mask: &commonpb.IPv4Address{}}},
-			Destinations4: []*commonpb.IPv4Network{{Addr: &commonpb.IPv4Address{}, Mask: &commonpb.IPv4Address{}}},
-			Transports:    udpProtoMessage,
-			SrcPortRanges: []*filterpb.PortRange{{From: 0, To: 65535}},
-			DstPortRanges: []*filterpb.PortRange{{From: 0, To: 65535}},
+	udpRules := func(kind uint32) []aclshm.ACLRule {
+		return []aclshm.ACLRule{{
+			Kind:          aclshm.RuleKindL4,
+			Actions:       []aclshm.ACLAction{{Kind: kind}},
+			Devices:       filter.Devices{{Name: "port0"}},
+			Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+			Dst4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+			Transports:    udpProto,
+			SrcPortRanges: allPorts,
+			DstPortRanges: allPorts,
 		}}
 	}
-	pass := udpRules(aclpb.ActionKind_ACTION_KIND_PASS)
-	deny := udpRules(aclpb.ActionKind_ACTION_KIND_DENY)
+	pass := udpRules(aclshm.ActionAllow)
+	deny := udpRules(aclshm.ActionDeny)
 
 	eth := layers.Ethernet{
 		SrcMAC:       xerror.Unwrap(net.ParseMAC("aa:bb:cc:dd:ee:ff")),
@@ -376,11 +370,11 @@ func Test_ACLService_UpdateConfig_ConcurrentCompiles(t *testing.T) {
 
 		var group errgroup.Group
 		group.Go(func() error {
-			_, err := svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{Name: "a", Rules: rulesA})
+			_, err := svc.UpdateConfig(t.Context(), acltest.Update("a", rulesA))
 			return err
 		})
 		group.Go(func() error {
-			_, err := svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{Name: "b", Rules: rulesB})
+			_, err := svc.UpdateConfig(t.Context(), acltest.Update("b", rulesB))
 			return err
 		})
 		require.NoError(t, group.Wait())
@@ -1471,20 +1465,16 @@ func TestACL_Counters(t *testing.T) {
 	t.Run("rules_counters_via_service", func(t *testing.T) {
 		// GetRulesCounters serves the per-rule counters of a config applied
 		// through the service, while Metrics reports no per-rule counters.
-		pbRules := []*aclpb.Rule{{
-			Kind: aclpb.RuleKind_RULE_KIND_L4,
-			Actions: []*aclpb.Action{
-				{Kind: aclpb.ActionKind_ACTION_KIND_COUNT},
-				{Kind: aclpb.ActionKind_ACTION_KIND_PASS},
-			},
-			Counter: "svc_counter",
-			Devices: []*filterpb.Device{{Name: "port0"}},
-			// 0.0.0.0/0.0.0.0: the explicit zero address and zero mask match all.
-			Sources4:      []*commonpb.IPv4Network{{Addr: &commonpb.IPv4Address{}, Mask: &commonpb.IPv4Address{}}},
-			Destinations4: []*commonpb.IPv4Network{{Addr: &commonpb.IPv4Address{}, Mask: &commonpb.IPv4Address{}}},
-			Transports:    udpProtoMessage,
-			SrcPortRanges: []*filterpb.PortRange{{From: 0, To: 65535}},
-			DstPortRanges: []*filterpb.PortRange{{From: 0, To: 65535}},
+		rules := []aclshm.ACLRule{{
+			Kind:          aclshm.RuleKindL4,
+			Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionCount}, {Kind: aclshm.ActionAllow}},
+			Counter:       "svc_counter",
+			Devices:       filter.Devices{{Name: "port0"}},
+			Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+			Dst4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+			Transports:    udpProto,
+			SrcPortRanges: allPorts,
+			DstPortRanges: allPorts,
 		}}
 
 		eth := layers.Ethernet{
@@ -1506,10 +1496,7 @@ func TestACL_Counters(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		svc := acl.NewACLService(backend)
-		_, err := svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{
-			Name:  "test",
-			Rules: pbRules,
-		})
+		_, err := svc.UpdateConfig(t.Context(), acltest.Update("test", rules))
 		require.NoError(t, err)
 		wireACLPipeline(t, h, agent, "port0", "test")
 
@@ -1519,22 +1506,24 @@ func TestACL_Counters(t *testing.T) {
 			require.Len(t, result.Output, 1)
 		}
 
-		named, err := svc.GetRulesCounters(t.Context(), &aclpb.GetRulesCountersRequest{Name: "test"})
+		named, err := svc.GetRulesCounters(t.Context(), acltest.Counters("test"))
 		require.NoError(t, err)
-		require.Len(t, named.GetCounters(), 1)
-		got := named.GetCounters()[0]
-		require.Equal(t, "test", got.GetConfig())
-		require.Equal(t, "port0", got.GetDevice())
-		require.Equal(t, "test", got.GetPipeline())
-		require.Equal(t, "test", got.GetFunction())
-		require.Equal(t, "test_chain", got.GetChain())
-		require.Equal(t, "svc_counter", got.GetCounter())
-		require.Equal(t, uint64(3), got.GetPackets())
-		require.Equal(t, 3*pktSize, got.GetBytes())
+		response := acltest.Receive(named)
+		require.Equal(t, 1, response.CountersLength())
+		var got aclfb.RuleCounter
+		require.True(t, response.Counters(&got, 0))
+		require.Equal(t, "test", string(got.Config()))
+		require.Equal(t, "port0", string(got.Device()))
+		require.Equal(t, "test", string(got.Pipeline()))
+		require.Equal(t, "test", string(got.Function()))
+		require.Equal(t, "test_chain", string(got.Chain()))
+		require.Equal(t, "svc_counter", string(got.Counter()))
+		require.Equal(t, uint64(3), got.Packets())
+		require.Equal(t, 3*pktSize, got.Bytes())
 
-		all, err := svc.GetRulesCounters(t.Context(), &aclpb.GetRulesCountersRequest{})
+		all, err := svc.GetRulesCounters(t.Context(), acltest.Counters(""))
 		require.NoError(t, err)
-		require.Len(t, all.GetCounters(), 1)
+		require.Equal(t, 1, acltest.Receive(all).CountersLength())
 
 		// ModuleCounters returns the predefined counters only; the
 		// rule counter is served through the runtime-kind tag query.
@@ -1621,7 +1610,7 @@ func TestACL_Counters(t *testing.T) {
 			)
 		}
 
-		_, err = svc.GetRulesCounters(t.Context(), &aclpb.GetRulesCountersRequest{Name: "missing"})
+		_, err = svc.GetRulesCounters(t.Context(), acltest.Counters("missing"))
 		require.Equal(t, codes.NotFound, status.Code(err))
 	})
 
@@ -2737,93 +2726,43 @@ func Test_ACL_NoProtoRanges_MatchesNothing(t *testing.T) {
 	})
 }
 
-// snapshotBackend passes the service's compiler input through a FlatBuffer.
-type snapshotBackend struct {
-	acl.Backend
-}
-
-// NewModule uses the same native compiler and publication path as the service.
-func (m snapshotBackend) NewModule(
-	name string, rules []aclshm.ACLRule, mapName4, mapName6 string,
-) (acl.ModuleHandle, error) {
-	snapshot, err := aclsnapshot.Build(flatbuffers.NewBuilder(0), name, rules, mapName4, mapName6)
-	if err != nil {
-		return nil, err
-	}
-	codec := encoding.GetCodecV2(xgrpc.FlatBuffersName)
-	data, err := codec.Marshal(snapshot.UpdateConfig())
-	if err != nil {
-		return nil, err
-	}
-	defer data.Free()
-	var request aclfb.UpdateConfigRequest
-	if err := codec.Unmarshal(data, &request); err != nil {
-		return nil, err
-	}
-	received, decoded, err := aclsnapshot.TakeRequest(&request)
-	if err != nil {
-		return nil, err
-	}
-	mapName4, mapName6 = received.MapNames()
-	return m.Backend.NewModule(received.Name(), decoded, mapName4, mapName6)
-}
-
-// Test_ACL_SnapshotDecisions verifies that compiling the same rules through
-// a snapshot preserves dual-stack forwarding, drops and both rule counters.
+// Test_ACL_SnapshotDecisions verifies that the published rules forward or
+// drop dual-stack traffic and count each match under the right name.
 func Test_ACL_SnapshotDecisions(t *testing.T) {
-	any4 := []*commonpb.IPv4Network{commonpb.NewIPv4NetworkFrom4(filter.UnspecifiedIPv4.Network())}
-	any6 := []*commonpb.IPv6Network{commonpb.NewIPv6NetworkFrom6(filter.UnspecifiedIPv6.Network())}
-	devices := []*filterpb.Device{{Name: "port0"}}
-	request := &aclpb.UpdateConfigRequest{Name: "edge", Rules: []*aclpb.Rule{
+	any4 := []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}
+	any6 := []xnetip.BiContiguous{filter.UnspecifiedIPv6}
+	devices := filter.Devices{{Name: "port0"}}
+	rules := []aclshm.ACLRule{
 		{
-			Kind: aclpb.RuleKind_RULE_KIND_L4, Devices: devices, Counter: "allowed",
-			Actions:  []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_COUNT}, {Kind: aclpb.ActionKind_ACTION_KIND_PASS}},
-			Sources4: any4, Destinations4: any4, Sources6: any6, Destinations6: any6,
-			SrcPortRanges: []*filterpb.PortRange{{To: 65535}},
-			DstPortRanges: []*filterpb.PortRange{{To: 65535}},
-			Transports: []*aclpb.Transport{
-				{Protocol: &aclpb.Transport_Tcp{Tcp: &aclpb.Tcp{Syn: new(true), Ack: new(false)}}},
-				{Protocol: &aclpb.Transport_Icmpv6{Icmpv6: &aclpb.Icmp{
-					Types: &aclpb.IcmpTypes{Values: []uint32{layers.ICMPv6TypeEchoRequest}},
-				}}},
-			},
+			Kind: aclshm.RuleKindL4, Devices: devices, Counter: "allowed",
+			Actions: []aclshm.ACLAction{{Kind: aclshm.ActionCount}, {Kind: aclshm.ActionAllow}},
+			Src4s:   any4, Dst4s: any4, Src6s: any6, Dst6s: any6,
+			SrcPortRanges: allPorts, DstPortRanges: allPorts,
+			Transports: []aclshm.Transport{tcpSYN[0], icmp6Proto[0]},
 		},
 		{
-			Kind: aclpb.RuleKind_RULE_KIND_L3, Devices: devices, Counter: "denied",
-			Actions:  []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_COUNT}, {Kind: aclpb.ActionKind_ACTION_KIND_DENY}},
-			Sources4: any4, Destinations4: any4, Sources6: any6, Destinations6: any6,
-			ProtoRanges: []*filterpb.ProtoRange{{To: 255}},
+			Kind: aclshm.RuleKindL3, Devices: devices, Counter: "denied",
+			Actions: []aclshm.ACLAction{{Kind: aclshm.ActionCount}, {Kind: aclshm.ActionDeny}},
+			Src4s:   any4, Dst4s: any4, Src6s: any6, Dst6s: any6,
+			ProtoRanges: allProtos,
 		},
-	}}
+	}
 	ipv4 := framework.IPv4(framework.IPSrc("192.0.2.1"), framework.IPDst("198.51.100.1"))
 	ipv6 := framework.IPv6(framework.IPv6Src("2001:db8::1"), framework.IPv6Dst("2001:db8::2"))
 	syn := newACLEthernetPacket(t, ipv4, framework.TCP(framework.TCPFlags("S"))).Data()
 	synAck := newACLEthernetPacket(t, ipv4, framework.TCP(framework.TCPFlags("SA"))).Data()
 	echo := newACLEthernetPacket(t, ipv6, framework.ICMPv6EchoRequest()).Data()
 	reply := newACLEthernetPacket(t, ipv6, framework.ICMPv6EchoReply()).Data()
-	for _, tc := range []struct {
-		name     string
-		snapshot bool
-	}{
-		{"current service", false},
-		{"compiled from snapshot", true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			harness, agent, backend := setupACLHarness(t, []string{"port0"})
-			if tc.snapshot {
-				backend = snapshotBackend{Backend: backend}
-			}
-			service := acl.NewACLService(backend)
-			_, err := service.UpdateConfig(t.Context(), request)
-			require.NoError(t, err)
-			wireACLPipeline(t, harness, agent, "port0", request.Name)
-			result, err := harness.Round(0, 0, syn, synAck, echo, reply)
-			require.NoError(t, err)
-			require.ElementsMatch(t, [][]byte{syn, echo}, result.Output)
-			require.ElementsMatch(t, [][]byte{synAck, reply}, result.Drop)
-			path := aclCounterPath("port0", request.Name)
-			harness.RequireRuleCounter(t, path, "allowed", 2, uint64(len(syn)+len(echo)))
-			harness.RequireRuleCounter(t, path, "denied", 2, uint64(len(synAck)+len(reply)))
-		})
-	}
+	harness, agent, backend := setupACLHarness(t, []string{"port0"})
+	service := acl.NewACLService(backend)
+	_, err := service.UpdateConfig(t.Context(), acltest.Update("edge", rules))
+	require.NoError(t, err)
+	wireACLPipeline(t, harness, agent, "port0", "edge")
+	result, err := harness.Round(0, 0, syn, synAck, echo, reply)
+	require.NoError(t, err)
+	require.ElementsMatch(t, [][]byte{syn, echo}, result.Output)
+	require.ElementsMatch(t, [][]byte{synAck, reply}, result.Drop)
+	path := aclCounterPath("port0", "edge")
+	harness.RequireRuleCounter(t, path, "allowed", 2, uint64(len(syn)+len(echo)))
+	harness.RequireRuleCounter(t, path, "denied", 2, uint64(len(synAck)+len(reply)))
 }

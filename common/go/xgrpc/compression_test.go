@@ -49,11 +49,12 @@ func unpack(t *testing.T, data []byte) []byte {
 	return unpacked
 }
 
-// Test_ZstdCompressor_RoundTripAtLevelThree verifies that messages of any size
+// Test_ZstdCompressor_RoundTripAtLevelTwo verifies that messages of any size
 // come back unchanged when callers share the pooled coders, and that a message
-// of one block is written as the reference level 3 encoder writes it.
-func Test_ZstdCompressor_RoundTripAtLevelThree(t *testing.T) {
-	for _, count := range []int{1, 3000, 100000} {
+// of one block is written as the reference level 2 encoder writes it.
+func Test_ZstdCompressor_RoundTripAtLevelTwo(t *testing.T) {
+	const singleBlock = 1500 // 51,000 bytes fit in a level 2 block of 64 KiB.
+	for _, count := range []int{1, singleBlock, 100000} {
 		t.Run(fmt.Sprintf("%d lines", count), func(t *testing.T) {
 			t.Parallel()
 
@@ -61,8 +62,8 @@ func Test_ZstdCompressor_RoundTripAtLevelThree(t *testing.T) {
 			packed := pack(t, data)
 			require.True(t, bytes.Equal(data, unpack(t, packed)))
 
-			if count == 3000 {
-				reference, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(3)))
+			if count == singleBlock {
+				reference, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(2)))
 				require.NoError(t, err)
 				require.Equal(t, reference.EncodeAll(data, nil), packed)
 			}

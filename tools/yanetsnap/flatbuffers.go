@@ -25,16 +25,7 @@ type BinaryConfig interface {
 	Equal(other BinaryConfig) bool
 }
 
-// FlatBuffersACL uses the identical layouts of the ACL read response and
-// update request so replay can submit the captured bytes unchanged.
-func FlatBuffersACL() Module {
-	return Module{
-		Service:     aclfb.ACLService_ServiceDesc.ServiceName,
-		Order:       orderACL,
-		FlatBuffers: aclModule{},
-	}
-}
-
+// The identical ACL read and update layouts allow replay to reuse the bytes.
 type aclModule struct{}
 
 func (m aclModule) Show(ctx context.Context, connection grpc.ClientConnInterface, name string) ([]byte, error) {

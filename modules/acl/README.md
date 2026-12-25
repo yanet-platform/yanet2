@@ -1,5 +1,27 @@
 # ACL
 
+## Upgrading the ACL service
+
+The five configuration and rule counter RPCs now use
+`modules.acl.controlplane.aclfb.v1.ACLService` and
+[acl.fbs](controlplane/aclfb/v1/acl.fbs). Send `application/grpc+flatbuffers`
+over gRPC or `application/flatbuffers` through the HTTP gateway.
+The former protobuf RPCs and HTTP JSON requests are no longer accepted.
+`modules.acl.controlplane.aclpb.v1.MetricsService` still uses protobuf.
+
+1. Save the desired rules with the current CLI before upgrading. Keep the
+   old binaries and snapshots together for rollback.
+2. Upgrade the control plane, gateway, CLI, web UI, generic operator,
+   snapshot tools and external rule publishers together. Change any method
+   names in access policies and operator targets from `aclpb` to `aclfb`.
+   The generic operator bundles the new schema. Remove an old ACL descriptor
+   set and use the schema's YAML spelling, for example
+   `rules: [{kind: L2, actions: [{kind: Deny}]}]`.
+3. Reapply the saved rules through the CLI. Its YAML and JSON document
+   formats are unchanged. Check the rules and counters, then take a new
+   [snapshot](../../tools/README.md). ACL snapshot files now end in `.fb`.
+   To roll back, restore the previous set of binaries and its saved configuration.
+
 ## Control plane
 
 The control plane builds ACL configurations in shared memory without cgo.
@@ -16,8 +38,8 @@ A configuration links the fwstate maps by type (`fwstate_map_v4`,
 its generation, whichever agent published the maps, so a map the fwstate
 service replaces under the same name takes over at the next publication.
 
-A refused update reports its status; the first two refusals come before
-anything is allocated:
+The service validates rule limits and names before allocating shared memory.
+A refused update leaves the last published configuration active.
 
 | Request | Status |
 | --- | --- |

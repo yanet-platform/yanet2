@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"reflect"
 	"time"
 
@@ -22,7 +21,7 @@ import (
 	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
 	vlanpb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanpb/v1"
 	vxlanpb "github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanpb/v1"
-	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
+	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	blackholepb "github.com/yanet-platform/yanet2/modules/blackhole/controlplane/blackholepb/v1"
 	decappb "github.com/yanet-platform/yanet2/modules/decap/controlplane/decappb/v1"
 	dscppb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscppb/v1"
@@ -59,11 +58,6 @@ const (
 // Modules maps each dataplane type to one capture and replay contract.
 type Modules map[string]Module
 
-// BuiltinModules returns a private copy of the contracts shipped together.
-func BuiltinModules() Modules {
-	return maps.Clone(moduleKinds)
-}
-
 // Module describes a module's read, storage and replay operations.
 type Module struct {
 	// Service is the fully-qualified name of the control plane service.
@@ -87,16 +81,11 @@ type Module struct {
 // Every type the bundle ships is listed; a type absent here cannot be
 // captured or replayed.
 var moduleKinds = Modules{
-	"acl": showUpdate(
-		aclpb.ACLService_ServiceDesc.ServiceName, orderACL, "name",
-		func(name string) *aclpb.ShowConfigRequest { return &aclpb.ShowConfigRequest{Name: name} },
-		func(connection grpc.ClientConnInterface, ctx context.Context, request *aclpb.ShowConfigRequest) (*aclpb.ShowConfigResponse, error) {
-			return aclpb.NewACLServiceClient(connection).ShowConfig(ctx, request)
-		},
-		func(connection grpc.ClientConnInterface, ctx context.Context, request *aclpb.UpdateConfigRequest) (*aclpb.UpdateConfigResponse, error) {
-			return aclpb.NewACLServiceClient(connection).UpdateConfig(ctx, request)
-		},
-	),
+	"acl": {
+		Service:     aclfb.ACLService_ServiceDesc.ServiceName,
+		Order:       orderACL,
+		FlatBuffers: aclModule{},
+	},
 	"forward": showUpdate(
 		forwardpb.ForwardService_ServiceDesc.ServiceName, orderForward, "name",
 		func(name string) *forwardpb.ShowConfigRequest { return &forwardpb.ShowConfigRequest{Name: name} },

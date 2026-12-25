@@ -16,6 +16,7 @@ export interface ModuleRuleCountersParams<T> {
     configName: string;
     rules: T[];
     moduleType: string;
+    counterKind: 'module' | 'runtime';
     enabled: boolean;
     /** Counter names to poll; caller derives this list. */
     counterNames: string[];
@@ -40,6 +41,7 @@ export const useModuleRuleCounters = <T extends { id: string }>(
         configName,
         rules,
         moduleType,
+        counterKind,
         enabled,
         counterNames,
         getCounterName,
@@ -63,7 +65,7 @@ export const useModuleRuleCounters = <T extends { id: string }>(
                 tags: [
                     { key: 'module_type', value: moduleType },
                     { key: 'module_name', value: configName },
-                    { key: 'kind', value: 'module' },
+                    { key: 'kind', value: counterKind },
                 ],
                 query: counterNames.map((name) => name.replace(/[\\*?\[\]]/g, '\\$&')),
             });
@@ -79,7 +81,7 @@ export const useModuleRuleCounters = <T extends { id: string }>(
         }
 
         return result;
-    }, [configName, moduleType, counterNames]); // eslint-disable-line react-hooks/exhaustive-deps
+    }, [configName, moduleType, counterKind, counterNames]); // eslint-disable-line react-hooks/exhaustive-deps
 
     const { counters } = useInterpolatedCounters({
         keys: counterNames,

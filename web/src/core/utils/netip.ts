@@ -252,7 +252,7 @@ const parseStrictUint = (str: string, maxValue: number, radix: 10 | 16 = 10): nu
  * them too, so a padded mask cannot pass validation here and then fail when
  * the control plane reparses the prefix string.
  */
-const parseStrictPrefixLength = (maskStr: string, maxMask: number): number | undefined => {
+export const parseStrictPrefixLength = (maskStr: string, maxMask: number): number | undefined => {
     if (maskStr.length > 1 && maskStr.startsWith('0')) {
         return undefined;
     }
@@ -703,7 +703,7 @@ export const stringToIPAddress = (s: string): string | undefined => {
 };
 
 // Convert an IP bytes array to a BigInt.
-const bytesToBigInt = (bytes: number[]): bigint => {
+export const bytesToBigInt = (bytes: number[]): bigint => {
     let result = 0n;
     for (const b of bytes) {
         result = (result << 8n) | BigInt(b);
@@ -712,7 +712,7 @@ const bytesToBigInt = (bytes: number[]): bigint => {
 };
 
 // Convert a BigInt back to a bytes array of the given length.
-const bigIntToBytes = (value: bigint, length: number): number[] => {
+export const bigIntToBytes = (value: bigint, length: number): number[] => {
     const bytes: number[] = new Array(length).fill(0);
     for (let i = length - 1; i >= 0; i--) {
         bytes[i] = Number(value & 0xffn);

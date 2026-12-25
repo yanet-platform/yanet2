@@ -3,7 +3,7 @@
 use core::{future::Future, marker::PhantomData};
 
 use bytes::Bytes;
-use flatbuffers::{FlatBufferBuilder, Follow, Verifiable, WIPOffset};
+use flatbuffers::{FlatBufferBuilder, Follow, Verifiable, VerifierOptions, WIPOffset};
 use futures_util::{StreamExt, stream::BoxStream};
 use http::HeaderValue;
 use tonic::{IntoStreamingRequest, Request, Response, Status, body::Body};
@@ -111,7 +111,14 @@ pub struct FlatResponse<T> {
 
 impl<T: FlatTable> Decode for FlatResponse<T> {
     fn decode_message(bytes: Bytes) -> Result<Self, Status> {
-        flatbuffers::root::<T::View<'_>>(&bytes).map_err(|err| Status::internal(err.to_string()))?;
+        // Large rule sets can exceed a million tables. Bound visits to
+        // shared tables by the message length, as in the Go and web codecs.
+        let options = VerifierOptions {
+            max_tables: bytes.len(),
+            ..Default::default()
+        };
+        flatbuffers::root_with_opts::<T::View<'_>>(&options, &bytes)
+            .map_err(|err| Status::internal(err.to_string()))?;
 
         Ok(Self { bytes, table: PhantomData })
     }
