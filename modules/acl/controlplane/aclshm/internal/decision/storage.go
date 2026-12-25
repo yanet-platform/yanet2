@@ -15,6 +15,36 @@ import (
 // Commit writes the graph header and levels into a single virtual slice.
 // The header records the class counts and the length of each level in words.
 func (m *Graph) Commit(target *layout.AclGraphConfig, entity *layout.CpEntity, name string) error {
+	const headerWords = unsafe.Sizeof(layout.AclGraphHeader{}) / unsafe.Sizeof(uint32(0))
+	header := layout.AclGraphHeader{Classes: m.Classes}
+	for level, words := range m.Levels {
+		header.Lengths[level] = uint32(len(words))
+	}
+
+	// Copy the header in its native field order, even across extents.
+	var parts [1 + levels][]uint32
+	parts[0] = unsafe.Slice((*uint32)(unsafe.Pointer(&header)), headerWords)
+	copy(parts[1:], m.Levels[:])
+	return commitWords(target, entity, name, parts[:])
+}
+
+// Commit writes the four lane tables in lookup order to one virtual slice.
+func (m *Lanes) Commit(target *layout.AclGraphConfig, entity *layout.CpEntity, name string) error {
+	target.Lanes = layout.AclLanesLayout{
+		Devices:          uint32(len(m.Services)) / m.ServiceWidth,
+		ServiceWidth:     m.ServiceWidth,
+		DestinationRows:  uint32(len(m.Destinations)) / m.DestinationWidth,
+		DestinationWidth: m.DestinationWidth,
+		Sources:          uint32(len(m.Codes)) / m.CodeWords,
+		CodeWords:        m.CodeWords,
+		Answers:          uint32(len(m.Answers)),
+	}
+	return commitWords(target, entity, name, [][]uint32{
+		m.Services, m.Destinations, m.Codes, m.Answers,
+	})
+}
+
+func commitWords(target *layout.AclGraphConfig, entity *layout.CpEntity, name string, parts [][]uint32) error {
 	context := shmalloc.AllocNode[layout.MemoryContext](&entity.MemoryContext, 0)
 	if context == nil {
 		return fmt.Errorf("graph %q: memory context: %w", name, shmalloc.ErrNoMemory)
@@ -22,11 +52,8 @@ func (m *Graph) Commit(target *layout.AclGraphConfig, entity *layout.CpEntity, n
 	build := sdk.ForEntity(entity).InitChild(context, name)
 	target.MemoryContext.Set(context)
 
-	const headerWords = unsafe.Sizeof(layout.AclGraphHeader{}) / unsafe.Sizeof(uint32(0))
-	header := layout.AclGraphHeader{Classes: m.Classes}
-	count := uint64(headerWords)
-	for level, words := range m.Levels {
-		header.Lengths[level] = uint32(len(words))
+	var count uint64
+	for _, words := range parts {
 		count += uint64(len(words))
 	}
 	cells := graphWords(&target.Words)
@@ -34,12 +61,7 @@ func (m *Graph) Commit(target *layout.AclGraphConfig, entity *layout.CpEntity, n
 		FreeGraph(target)
 		return err
 	}
-
-	// Copy the header in its native field order, even across extents.
-	var parts [1 + levels][]uint32
-	parts[0] = unsafe.Slice((*uint32)(unsafe.Pointer(&header)), headerWords)
-	copy(parts[1:], m.Levels[:])
-	remaining := parts[:]
+	remaining := parts
 	for extent := range sdk.VSliceExtents(cells) {
 		remaining = copyGraphWords(extent, remaining)
 	}

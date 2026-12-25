@@ -19,6 +19,7 @@ type family struct {
 	ICMPProto uint8
 
 	Device, Source, Destination *classify.Stage
+	DeviceAttr                  *layout.ClassifyAttrDevice
 	IPProto                     *layout.ClassifyAttrLine
 	Ports                       *layout.AclClassifierPorts
 }
@@ -30,10 +31,19 @@ type addressRemap struct {
 
 // Build selects how the family's address and transport classes are combined.
 func (m *family) Build(classifier Classifier, graph *layout.AclGraphConfig, tables rfcTables) (addressRemap, error) {
-	if classifier == ClassifierDAG {
-		return addressRemap{}, m.buildDAG(graph)
+	switch classifier {
+	case ClassifierDAG, ClassifierLanes:
+		dag, err := m.buildDAG()
+		if err != nil {
+			return addressRemap{}, err
+		}
+		if classifier == ClassifierLanes {
+			return m.buildLanes(&dag, graph)
+		}
+		return addressRemap{}, dag.Commit(graph, m.Entity, m.Prefix+":graph")
+	default:
+		return m.buildRFC(&tables)
 	}
-	return m.buildRFC(&tables)
 }
 
 // buildDevice stores the lookup and returns the stage for the same projection.
@@ -87,6 +97,7 @@ func buildIP4(config *layout.AclModuleConfig, set *ruleset, classifier Classifie
 		Prefix:      "ip4",
 		ICMPProto:   ipProtoICMPv4,
 		Device:      device,
+		DeviceAttr:  &core.DevAttr,
 		Source:      source.Stage(),
 		Destination: destination.Stage(),
 		IPProto:     &core.IpprotoAttr,
@@ -132,6 +143,7 @@ func buildIP6(config *layout.AclModuleConfig, set *ruleset, classifier Classifie
 		Prefix:      "ip6",
 		ICMPProto:   ipProtoICMPv6,
 		Device:      device,
+		DeviceAttr:  &core.DevAttr,
 		Source:      source.Stage(),
 		Destination: destination.Stage(),
 		IPProto:     &core.IpprotoAttr,
