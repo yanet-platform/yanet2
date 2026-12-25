@@ -2,6 +2,7 @@ package l3boperator
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -316,9 +317,36 @@ func installFile(path string, data []byte, publish func(string, string) error) e
 	return directory.Sync()
 }
 
+func (m *process) LockCheckpoint() func() {
+	m.checkpoint <- struct{}{}
+	return func() { <-m.checkpoint }
+}
+
 func (m *process) Accept(stamp intent) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	release := m.LockCheckpoint()
+	defer release()
+	return m.acceptLocked(stamp)
+}
+
+// The parent reconciler persists new versions. A live VIP must be able to
+// return to its lease timer while that write is blocked.
+func (m *vipLoop) acceptIntent(ctx context.Context, stamp intent) error {
+	if !m.parentReconciler {
+		return m.Accept(stamp)
+	}
+	select {
+	case m.checkpoint <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-m.checkpoint }()
+	if stamp.Version() != m.state.Version {
+		return errIncomplete
+	}
+	return m.acceptLocked(stamp)
+}
+
+func (m *process) acceptLocked(stamp intent) error {
 	// Only the inventory writer can settle a deletion from a previous owner.
 	if pending := m.state.DeletePending; pending != nil && !pending.Managed(m.config) {
 		return errIncomplete

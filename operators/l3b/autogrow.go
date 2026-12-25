@@ -13,10 +13,10 @@ import (
 // AutoGrowOnce makes at most one resize request. A nil version and nil error
 // mean no growth was needed. After an error start a fresh cycle, never replay O14.
 func AutoGrowOnce(ctx context.Context, client pb.L3BServiceClient, name string, incarnation []byte, percent uint32) (*pb.AcceptedVersion, error) {
-	return autoGrowOnce(ctx, client, &pb.ObjectRef{Name: name, Incarnation: incarnation}, nil, percent)
+	return autoGrowOnce(ctx, client, &pb.ObjectRef{Name: name, Incarnation: incarnation}, nil, percent, nil, nil)
 }
 
-func autoGrowOnce(ctx context.Context, client pb.L3BServiceClient, ref *pb.ObjectRef, expected []byte, percent uint32) (*pb.AcceptedVersion, error) {
+func autoGrowOnce(ctx context.Context, client pb.L3BServiceClient, ref *pb.ObjectRef, expected []byte, percent uint32, beforeResize func() error, afterResize func()) (*pb.AcceptedVersion, error) {
 	if err := ref.Validate(); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
@@ -73,11 +73,19 @@ func autoGrowOnce(ctx context.Context, client pb.L3BServiceClient, ref *pb.Objec
 	if target > ceiling {
 		return nil, nil
 	}
+	if beforeResize != nil {
+		if err := beforeResize(); err != nil {
+			return nil, err
+		}
+	}
 	result, err := client.ResizeVirtualServiceSessions(ctx, &pb.ResizeVirtualServiceSessionsRequest{
 		Name:          name,
 		ExpectedToken: page.GetAcceptedToken(),
 		NewSlots:      &target,
 	})
+	if afterResize != nil {
+		afterResize()
+	}
 	accepted := result.GetAccepted()
 	if err == nil && accepted == nil {
 		err = status.Error(codes.DataLoss, "missing resize version")

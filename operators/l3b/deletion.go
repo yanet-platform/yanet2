@@ -27,8 +27,8 @@ func (m *PendingDeletion) Managed(config *Config) bool {
 }
 
 func (m *process) StageDeletion(pending *PendingDeletion) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.checkpoint <- struct{}{}
+	defer func() { <-m.checkpoint }()
 	previous := m.state.DeletePending
 	if pending != nil {
 		if previous != nil && (previous.Kind != pending.Kind || previous.Name != pending.Name ||
@@ -37,11 +37,14 @@ func (m *process) StageDeletion(pending *PendingDeletion) error {
 		}
 		if pending.Kind == pb.Kind_KIND_MODULE_CONFIG {
 			// The VIP loops retain unconfirmed withdrawals independently of this module.
+			m.routesMu.Lock()
 			for address := range m.advertised {
 				if m.config.Managed[address.String()] == pending.Name {
+					m.routesMu.Unlock()
 					return errIncomplete
 				}
 			}
+			m.routesMu.Unlock()
 		}
 		pending.Version, pending.Digest = m.state.Version, m.state.Digest
 	}
@@ -91,10 +94,10 @@ func (m *process) DeleteOwned(ctx context.Context, kind pb.Kind, name string, ve
 }
 
 func (m *process) resolveDeletion(ctx context.Context, snapshot *ServicesSnapshot, current func() bool) error {
-	m.mu.Lock()
+	m.checkpoint <- struct{}{}
 	pending := m.state.DeletePending
 	version, digest := m.state.Version, m.state.Digest
-	m.mu.Unlock()
+	<-m.checkpoint
 	if pending == nil {
 		return nil
 	}

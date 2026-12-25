@@ -32,8 +32,8 @@ func (m *PendingCreation) Request() *pb.PrepareCreateRequest {
 }
 
 func (m *process) StageCreation(pending *PendingCreation) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.checkpoint <- struct{}{}
+	defer func() { <-m.checkpoint }()
 	if m.state.CreatePending != nil || m.state.DeletePending != nil || !pending.Managed(m.config) {
 		return errIncomplete
 	}
@@ -91,8 +91,8 @@ func (m *process) resolveCreation(ctx context.Context, current func() bool) erro
 
 // Only the creator can add an incarnation to the local ownership set.
 func (m *process) remember(kind pb.Kind, name string, incarnation []byte) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.checkpoint <- struct{}{}
+	defer func() { <-m.checkpoint }()
 	index := &m.state.Parents
 	switch kind {
 	case pb.Kind_KIND_VIRTUAL_SERVICE:
@@ -234,9 +234,9 @@ func (m *process) ReconcileOnce(parent context.Context) error {
 		return err
 	}
 	m.progress.Unaffected = 0
-	m.mu.Lock()
+	m.checkpoint <- struct{}{}
 	owned := maps.Clone(m.state.Parents)
-	m.mu.Unlock()
+	<-m.checkpoint
 	var failures error
 	for idx, name := range slices.Sorted(maps.Keys(snapshot.Parents)) {
 		id := owned[name]

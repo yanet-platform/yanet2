@@ -15,6 +15,10 @@ import (
 // ExcludeVIPOnce requires a serialized writer. current must validate the same
 // full exclusion intent on every call. Retry by starting a new read cycle.
 func ExcludeVIPOnce(ctx context.Context, client pb.L3BServiceClient, module *pb.ObjectRef, vip netip.Addr, current func() bool) (*pb.AcceptedVersion, error) {
+	return excludeVIPOnce(ctx, client, module, vip, current, nil, nil)
+}
+
+func excludeVIPOnce(ctx context.Context, client pb.L3BServiceClient, module *pb.ObjectRef, vip netip.Addr, current func() bool, beforeWrite func() error, afterWrite func()) (*pb.AcceptedVersion, error) {
 	if module == nil || module.Validate() != nil || !vip.IsValid() || vip.Is4In6() || vip.Zone() != "" || current == nil || !current() {
 		return nil, errIncomplete
 	}
@@ -90,10 +94,18 @@ func ExcludeVIPOnce(ctx context.Context, client pb.L3BServiceClient, module *pb.
 		if err != nil {
 			return nil, err
 		}
-		if !current() {
+		if beforeWrite != nil {
+			if err := beforeWrite(); err != nil {
+				return nil, err
+			}
+		}
+		if !current() || ctx.Err() != nil {
 			return nil, errIncomplete
 		}
 		result, err := client.UpdateModuleConfig(ctx, &pb.UpdateModuleConfigRequest{Config: intent, ExpectedToken: version.Token, ExcludeOnly: true})
+		if afterWrite != nil {
+			afterWrite()
+		}
 		if err != nil {
 			return nil, err
 		}

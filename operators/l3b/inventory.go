@@ -75,9 +75,13 @@ func (m *process) parentRef(ctx context.Context, name string) (*pb.ObjectRef, er
 	if err != nil {
 		return nil, err
 	}
-	m.mu.Lock()
+	select {
+	case m.checkpoint <- struct{}{}:
+	default:
+		return nil, ErrCheckpointBusy
+	}
 	id := m.state.Parents[name]
-	m.mu.Unlock()
+	<-m.checkpoint
 	if id != nil && !bytes.Equal(id, version.Incarnation) {
 		return nil, errIncomplete
 	}
@@ -99,8 +103,8 @@ func explicitTCP(values *pb.SessionTimeouts) uint8 {
 }
 
 func (m *process) rememberTCP(name string, mask uint8) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.checkpoint <- struct{}{}
+	defer func() { <-m.checkpoint }()
 	if previous, ok := m.state.ExplicitTCP[name]; ok && previous == mask {
 		return nil
 	}
@@ -179,23 +183,45 @@ func (m *process) reconcileVirtual(ctx context.Context, desired *desiredService,
 	previous, known := m.state.ExplicitTCP[name]
 	resolve := !known || previous&^mask != 0
 	var expected *pb.AcceptedVersion
-	var writer chan struct{}
+	var writer *moduleWriter
+	var mutation *moduleWriter
+	defer func() {
+		if writer != nil {
+			writer.Changed()
+		}
+		if mutation != nil {
+			<-mutation.Mutations
+		}
+	}()
+	acquire := func() error {
+		if writer != nil {
+			return nil
+		}
+		address, _ := netip.AddrFromSlice(want.Key.Vip)
+		module := m.writers[m.config.Managed[address.String()]]
+		if module == nil {
+			return errIncomplete
+		}
+		select {
+		case module.Mutations <- struct{}{}:
+			mutation = module
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		service := module.Virtual[address.String()]
+		if service == nil {
+			return errIncomplete
+		}
+		select {
+		case service.Gate <- struct{}{}:
+			writer = service
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		return ctx.Err()
+	}
 	// Each successful step must advance the token and be visible on readback.
 	for range 7 {
-		// Creation can stall independently. Serialize all subsequent changes with lease checks.
-		if owned != nil && writer == nil {
-			address, _ := netip.AddrFromSlice(want.Key.Vip)
-			writer = m.writers[m.config.Managed[address.String()]]
-			if writer == nil {
-				return errIncomplete
-			}
-			select {
-			case writer <- struct{}{}:
-				defer func() { <-writer }()
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		}
 		actual, err := m.readVirtual(ctx, name)
 		if status.Code(err) == codes.NotFound && expected == nil && owned == nil {
 			permit, err := m.permit(ctx, pb.Kind_KIND_VIRTUAL_SERVICE, name, current)
@@ -224,6 +250,9 @@ func (m *process) reconcileVirtual(ctx context.Context, desired *desiredService,
 			return errIncomplete
 		}
 		if actual.Descriptor.Retiring {
+			if err := acquire(); err != nil {
+				return err
+			}
 			if err := m.DeleteOwned(ctx, pb.Kind_KIND_VIRTUAL_SERVICE, name, actual.Version, current); err != nil {
 				return err
 			}
@@ -264,6 +293,9 @@ func (m *process) reconcileVirtual(ctx context.Context, desired *desiredService,
 		replace := resolve || !actual.Matches(want)
 		if !replace && len(disable)+len(enable)+len(weights) == 0 {
 			return m.rememberTCP(name, mask)
+		}
+		if err := acquire(); err != nil {
+			return err
 		}
 		if !current() {
 			return errIncomplete
@@ -330,11 +362,30 @@ func (m *process) applyModule(ctx context.Context, name string, snapshot *Servic
 	if writer == nil {
 		return errIncomplete
 	}
-	select {
-	case writer <- struct{}{}:
-		defer func() { <-writer }()
-	case <-ctx.Done():
-		return ctx.Err()
+	epoch := writer.Epoch.Load()
+	begin := func() error {
+		select {
+		case writer.Mutations <- struct{}{}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		select {
+		case writer.Gate <- struct{}{}:
+		case <-ctx.Done():
+			<-writer.Mutations
+			return ctx.Err()
+		}
+		if writer.Epoch.Load() != epoch || !current() {
+			<-writer.Gate
+			<-writer.Mutations
+			return errIncomplete
+		}
+		return nil
+	}
+	end := func() {
+		epoch = writer.Epoch.Add(1)
+		<-writer.Gate
+		<-writer.Mutations
 	}
 	desired, keep := snapshot.Modules()[name]
 	owned := m.state.Modules[name]
@@ -351,7 +402,11 @@ func (m *process) applyModule(ctx context.Context, name string, snapshot *Servic
 			return err
 		}
 		config := &pb.ModuleConfig{Name: name, Metadata: desired.MetadataPointer(), Services: &pb.ServiceList{}}
+		if err := begin(); err != nil {
+			return err
+		}
 		created, err := m.client.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequest{Config: config, Permit: permit})
+		end()
 		if err != nil {
 			return err
 		}
@@ -448,7 +503,11 @@ func (m *process) applyModule(ctx context.Context, name string, snapshot *Servic
 		if err != nil || !current() {
 			return errors.Join(err, errIncomplete)
 		}
+		if err := begin(); err != nil {
+			return err
+		}
 		updated, err := m.client.UpdateModuleConfig(ctx, &pb.UpdateModuleConfigRequest{Config: intent, ExpectedToken: version.Token})
+		end()
 		if err != nil {
 			return err
 		}
@@ -478,9 +537,17 @@ func (m *process) applyModule(ctx context.Context, name string, snapshot *Servic
 			return errIncomplete
 		}
 		next.Confirmed = nil
+		if err := begin(); err != nil {
+			return err
+		}
+		// Compaction preserves all bindings and only removes VIPs without a VS.
+		// Keep mutations serialized, but allow renewals on the existing order.
+		<-writer.Gate
 		_, err := m.client.UpdateModuleConfig(ctx, &pb.UpdateModuleConfigRequest{
 			Config: next, ExpectedToken: version.Token, CompactExcludedVips: candidates,
 		})
+		writer.Epoch.Add(1)
+		<-writer.Mutations
 		return err
 	}
 	if !keep {
@@ -488,6 +555,10 @@ func (m *process) applyModule(ctx context.Context, name string, snapshot *Servic
 		if err != nil {
 			return err
 		}
+		if err := begin(); err != nil {
+			return err
+		}
+		defer end()
 		return m.DeleteOwned(ctx, pb.Kind_KIND_MODULE_CONFIG, name, confirmed, current)
 	}
 	observed, err := m.client.GetModuleConfigStatus(ctx, &pb.GetModuleConfigStatusRequest{Name: name})
@@ -658,12 +729,18 @@ func (m *process) inventoryOnce(ctx context.Context, snapshot *ServicesSnapshot,
 	return nil
 }
 
-func (m *process) projection(ctx context.Context, snapshot *ServicesSnapshot, row VIPService) (BindingIdentity, QuorumPolicy, error) {
+var ErrCheckpointBusy = errors.New("checkpoint busy")
+
+func (m *process) Projection(ctx context.Context, snapshot *ServicesSnapshot, row VIPService) (BindingIdentity, QuorumPolicy, error) {
 	// remember replaces maps rather than changing them in place.
-	m.mu.Lock()
+	select {
+	case m.checkpoint <- struct{}{}:
+	default:
+		return BindingIdentity{}, QuorumPolicy{}, ErrCheckpointBusy
+	}
 	owned, virtual, masks := m.state.Modules[row.Module], m.state.Virtual, m.state.ExplicitTCP
 	pending := m.state.DeletePending
-	m.mu.Unlock()
+	<-m.checkpoint
 	if pending != nil && (pending.Kind == pb.Kind_KIND_MODULE_CONFIG && pending.Name == row.Module ||
 		pending.Kind == pb.Kind_KIND_VIRTUAL_SERVICE && slices.Contains(row.VirtualServices, pending.Name)) {
 		return BindingIdentity{}, QuorumPolicy{}, errIncomplete

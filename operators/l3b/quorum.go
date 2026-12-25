@@ -44,6 +44,19 @@ type Quorum struct {
 	up      map[string]bool
 }
 
+func (m Quorum) Snapshot() Quorum {
+	m.up = maps.Clone(m.up)
+	return m
+}
+
+func (m *Quorum) Restore(prior Quorum) {
+	if maps.Equal(m.members, prior.members) {
+		*m = prior
+	} else {
+		*m = Quorum{}
+	}
+}
+
 // ObserveMembership invalidates prior evidence even if the next read fails.
 func (m *Quorum) ObserveMembership(names []string) {
 	if len(names) != len(m.members) {

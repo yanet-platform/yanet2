@@ -86,7 +86,7 @@ func inventoryWithPolicy(t *testing.T, dynamic bool, defaults *l3b.TCPTimeoutCon
 		Devices:     []string{"port0"},
 		DeviceTypes: []string{"plain"},
 		Modules:     []string{"l3b", "forward"},
-		ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table"},
+		ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table", "l3b_ownership"},
 	})
 	files, err := filepath.Glob(filepath.Join(directory, "*"))
 	require.NoError(t, err)
@@ -805,6 +805,118 @@ func (m *secondPolicyMismatch) GetServiceStatus(ctx context.Context, req *pb.Get
 		}
 	}
 	return result, err
+}
+
+func Test_Gateway_L3BSiblingRenewDuringReadmission(t *testing.T) {
+	checkSiblingRenew(t, false)
+}
+
+func Test_Gateway_L3BSiblingRenewDuringCompaction(t *testing.T) {
+	checkSiblingRenew(t, true)
+}
+
+func checkSiblingRenew(t *testing.T, compact bool) {
+	t.Helper()
+	f := newInventoryGateway(t)
+	f.config.Owner = 1
+	f.publish("A1", "A2", "B1")
+	entered, resume := make(chan struct{}), make(chan struct{})
+	defer close(resume)
+	pause := false
+	client := readmitClient{L3BServiceClient: f.client, before: func(request *pb.UpdateModuleConfigRequest) {
+		if pause && compact == (len(request.CompactExcludedVips) != 0) {
+			close(entered)
+			select {
+			case <-resume:
+			case <-f.ctx.Done():
+			}
+		}
+	}}
+	process := op.NewProcess(f.config, client)
+	release, err := process.Claim()
+	require.NoError(t, err)
+	defer release()
+	require.NoError(t, process.ReconcileOnce(f.ctx))
+	if compact {
+		before := f.check()
+		_, err := f.client.UpdateModuleConfig(f.ctx, &pb.UpdateModuleConfigRequest{
+			Config: &pb.ModuleConfig{Name: "test", Metadata: new("shared"), Services: &pb.ServiceList{},
+				ExcludedVips: [][]byte{{192, 0, 2, 99}}},
+			ExpectedToken: before.Token,
+		})
+		require.NoError(t, err)
+	}
+	f.applyACL(t)
+	healthPipeline(t, f.dataplane)
+	f.health("A1")
+	f.health("A2")
+	f.health("B1")
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: f.config.Socket, Net: "unix"})
+	require.NoError(t, err)
+	defer listener.Close()
+	const prefix = "192.0.2.20/32"
+	controller := op.NewRouteController(prefix)
+	loop := process.NewVIPLoop(netip.MustParseAddr("192.0.2.20"), "test", controller)
+	cycle := func(action string) error {
+		t.Helper()
+		done := make(chan error, 1)
+		go func() { done <- loop.Cycle(f.ctx) }()
+		require.NoError(t, listener.SetDeadline(time.Now().Add(2*f.config.Timeout)))
+		connection, err := listener.Accept()
+		require.NoError(t, err)
+		defer connection.Close()
+		require.NoError(t, connection.SetDeadline(time.Now().Add(f.config.Timeout)))
+		var command op.RouteCommand
+		require.NoError(t, json.NewDecoder(connection).Decode(&command))
+		require.Equal(t, prefix, command.VIP)
+		require.Equal(t, action, command.Action)
+		if action == "withdraw" {
+			require.NoError(t, json.NewEncoder(connection).Encode(command.WithdrawalID))
+		}
+		require.NoError(t, connection.Close())
+		return <-done
+	}
+	require.NoError(t, cycle("withdraw"))
+	require.NoError(t, cycle("announce"))
+	require.Positive(t, controller.LeaseUntil())
+	other := process.NewVIPLoop(netip.MustParseAddr("192.0.2.21"), "test", op.NewRouteController("192.0.2.21/32"))
+	first := make(chan error, 1)
+	go func() { first <- other.Cycle(f.ctx) }()
+	conn, err := listener.Accept()
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, conn.SetDeadline(time.Now().Add(f.config.Timeout)))
+	var command op.RouteCommand
+	require.NoError(t, json.NewDecoder(conn).Decode(&command))
+	require.Equal(t, "withdraw", command.Action)
+	require.NoError(t, json.NewEncoder(conn).Encode(command.WithdrawalID))
+	require.NoError(t, conn.Close())
+	require.NoError(t, <-first)
+	pause = true
+	ctx, cancel := context.WithCancel(f.ctx)
+	defer cancel()
+	go func() {
+		if compact {
+			first <- process.ReconcileOnce(ctx)
+		} else {
+			first <- other.Cycle(ctx)
+		}
+	}()
+	select {
+	case <-entered:
+	case err := <-first:
+		t.Fatalf("no module update: %v", err)
+	case <-f.ctx.Done():
+		t.Fatal(f.ctx.Err())
+	}
+	require.NoError(t, cycle("renew"))
+	cancel()
+	select {
+	case resume <- struct{}{}:
+	case <-f.ctx.Done():
+		t.Fatal(f.ctx.Err())
+	}
+	<-first
 }
 
 func Test_Gateway_L3BSecondPolicyWithdrawal(t *testing.T) {

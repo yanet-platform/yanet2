@@ -90,6 +90,10 @@ func (m ServingTarget) SameContributors(other ServingTarget) bool {
 // ReadmitVIPOnce verifies an unlinked projection before CAS and reads the
 // actual publication afterwards. The adapter holds the opposing intent lock.
 func ReadmitVIPOnce(ctx context.Context, client pb.L3BServiceClient, row VIPService, identity BindingIdentity, quorum *Quorum, policy QuorumPolicy, clock func() uint64, current func() bool, check PolicyCheck) (ServingTarget, error) {
+	return readmitVIPOnce(ctx, client, row, identity, quorum, policy, clock, current, check, nil, nil)
+}
+
+func readmitVIPOnce(ctx context.Context, client pb.L3BServiceClient, row VIPService, identity BindingIdentity, quorum *Quorum, policy QuorumPolicy, clock func() uint64, current func() bool, check PolicyCheck, beforeWrite func() error, afterWrite func()) (ServingTarget, error) {
 	if check == nil || current == nil || !current() || clock == nil || quorum == nil || len(row.VirtualServices) == 0 || len(identity.Services) != len(row.VirtualServices) {
 		return ServingTarget{}, errIncomplete
 	}
@@ -168,7 +172,19 @@ func ReadmitVIPOnce(ctx context.Context, client pb.L3BServiceClient, row VIPServ
 	if !current() || clock() >= deadline {
 		return ServingTarget{}, errIncomplete
 	}
+	if beforeWrite != nil {
+		if err := beforeWrite(); err != nil {
+			return ServingTarget{}, err
+		}
+		if !current() || clock() >= deadline {
+			afterWrite()
+			return ServingTarget{}, errIncomplete
+		}
+	}
 	result, err := client.UpdateModuleConfig(ctx, &pb.UpdateModuleConfigRequest{Config: intent, ExpectedToken: version.Token, ExpectedPublication: target.Publication, AdmitBeforeMs: &deadline})
+	if afterWrite != nil {
+		afterWrite()
+	}
 	if err != nil {
 		return ServingTarget{}, err
 	}

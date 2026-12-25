@@ -84,9 +84,10 @@ type process struct {
 	ownerFile   *os.File
 	checksum    [32]byte
 	failed      bool
-	mu          sync.Mutex
+	checkpoint  chan struct{}
 	state       Checkpoint
-	writers     map[string]chan struct{}
+	writers     map[string]*moduleWriter
+	routesMu    sync.Mutex
 	advertised  map[netip.Addr]bool
 	config      *Config
 	connection  *grpc.ClientConn
@@ -106,18 +107,31 @@ func NewProcess(config *Config, client pb.L3BServiceClient, opts ...Option) *pro
 	if settings.Log == nil {
 		settings.Log = zap.NewNop()
 	}
-	return &process{config: config, client: client, log: settings.Log}
+	return &process{checkpoint: make(chan struct{}, 1), config: config, client: client, log: settings.Log}
 }
 
-func newWriters(managed map[string]string, state *Checkpoint) map[string]chan struct{} {
-	writers := map[string]chan struct{}{}
+type moduleWriter struct {
+	Virtual   map[string]*moduleWriter
+	Mutations chan struct{}
+	Gate      chan struct{}
+	Epoch     atomic.Uint64
+}
+
+func (m *moduleWriter) Changed() {
+	m.Epoch.Add(1)
+	<-m.Gate
+}
+
+func newWriters(managed map[string]string, state *Checkpoint) map[string]*moduleWriter {
+	writers := map[string]*moduleWriter{}
 	add := func(module string) {
 		if writers[module] == nil {
-			writers[module] = make(chan struct{}, 1)
+			writers[module] = &moduleWriter{Gate: make(chan struct{}, 1), Mutations: make(chan struct{}, 1), Virtual: map[string]*moduleWriter{}}
 		}
 	}
-	for _, module := range managed {
+	for vip, module := range managed {
 		add(module)
+		writers[module].Virtual[vip] = &moduleWriter{Gate: make(chan struct{}, 1)}
 	}
 	// Retired modules still need a writer until inventory removes them.
 	for module := range state.Modules {
@@ -249,6 +263,7 @@ func (m *process) Run(ctx context.Context) (failure error) {
 		module := m.config.Managed[address]
 		group.Go(func() error {
 			loop := m.NewVIPLoop(vip, module, NewRouteController(netip.PrefixFrom(vip, vip.BitLen()).String()))
+			loop.UseParentReconciler(m.config.ManageParents)
 			return loop.Run(ctx, confirmed, arrive)
 		})
 	}
@@ -284,8 +299,8 @@ func (m *process) withdrawAll(routes map[string]bool) error {
 
 // Each former VIP queues one ACK. The next writer persists all queued ACKs.
 func (m *process) retireRoutes(confirmed <-chan string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.checkpoint <- struct{}{}
+	defer func() { <-m.checkpoint }()
 	count := len(confirmed)
 	if count == 0 {
 		return nil
@@ -385,10 +400,29 @@ func (m *Config) Snapshot() (*ServicesSnapshot, intent, error) {
 
 type vipLoop struct {
 	*process
-	vip    netip.Addr
-	module string
-	route  *RouteController
-	quorum Quorum
+	vip              netip.Addr
+	module           string
+	route            *RouteController
+	quorum           Quorum
+	parentReconciler bool
+}
+
+func (m *vipLoop) UseParentReconciler(enabled bool) { m.parentReconciler = enabled }
+
+func (m *process) SetAdvertised(vip netip.Addr, active bool) {
+	m.routesMu.Lock()
+	defer m.routesMu.Unlock()
+	if active {
+		m.advertised[vip] = true
+	} else {
+		delete(m.advertised, vip)
+	}
+}
+
+func (m *process) Advertised(vip netip.Addr) bool {
+	m.routesMu.Lock()
+	defer m.routesMu.Unlock()
+	return m.advertised[vip]
 }
 
 func BootTime() (time.Duration, error) {
@@ -468,13 +502,7 @@ func (m *vipLoop) stepWithRelease(ctx context.Context, input RouteInput, release
 	err = m.route.Step(input, func(command RouteCommand) error {
 		// A failed send may already have reached the receiver. The VIP loop owns retries.
 		if m.config.ManageInventory {
-			m.mu.Lock()
-			if command.Action == "withdraw" {
-				delete(m.advertised, m.vip)
-			} else {
-				m.advertised[m.vip] = true
-			}
-			m.mu.Unlock()
+			m.SetAdvertised(m.vip, command.Action != "withdraw")
 		}
 		if command.Action == "withdraw" && release != nil {
 			release()
@@ -557,40 +585,119 @@ func (m *vipLoop) Cycle(parent context.Context) error {
 	}
 	ctx, cancel := m.readContext(parent, budget)
 	defer cancel()
+	// A sibling can change the module during collection. Re-read all evidence
+	// under the original lease deadline, including on an inconsistent read.
+	for attempt := 0; ; attempt++ {
+		prior := m.quorum.Snapshot()
+		err := m.observeCycle(parent, ctx)
+		if errors.Is(err, errWriterChanged) || errors.Is(err, errPolicyPending) || ctx.Err() != nil {
+			m.quorum.Restore(prior)
+		}
+		if err != nil && ctx.Err() != nil && m.route.LeaseUntil() != 0 {
+			return errors.Join(err, ctx.Err(), m.Step(parent, RouteInput{Emergency: true}))
+		}
+		if !errors.Is(err, errWriterChanged) || attempt == 2 || ctx.Err() != nil {
+			return err
+		}
+	}
+}
+
+var errWriterChanged = errors.New("module changed during observation")
+
+func (m *vipLoop) observeCycle(parent, ctx context.Context) error {
 	writer := m.writers[m.module]
-	select {
-	case writer <- struct{}{}:
-	case <-ctx.Done():
+	if writer == nil {
+		return errIncomplete
+	}
+	virtual := writer.Virtual[m.vip.String()]
+	var serviceEpoch uint64
+	if virtual != nil {
+		serviceEpoch = virtual.Epoch.Load()
+	}
+	epoch := writer.Epoch.Load()
+	held, writing, heldVirtual := false, false, false
+	acquire := func() error {
+		select {
+		case writer.Gate <- struct{}{}:
+			held = true
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if writer.Epoch.Load() != epoch {
+			return errWriterChanged
+		}
 		return ctx.Err()
+	}
+	// A VIP edit preserves its siblings. Serialize mutations with inventory,
+	// but leave the announcement gate available during the RPC.
+	beginMutation := func() error {
+		if writer.Epoch.Load() != epoch || (virtual != nil && virtual.Epoch.Load() != serviceEpoch) {
+			<-writer.Mutations
+			return errWriterChanged
+		}
+		writing = true
+		return nil
+	}
+	beforeWrite := func() error {
+		select {
+		case writer.Mutations <- struct{}{}:
+			return beginMutation()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	// Growth is optional. A sibling mutation must not consume the renewal budget.
+	beforeGrowth := func() error {
+		select {
+		case writer.Mutations <- struct{}{}:
+			return beginMutation()
+		default:
+			return unix.EBUSY
+		}
+	}
+	afterWrite := func() {
+		epoch = writer.Epoch.Add(1)
+		writing = false
+		<-writer.Mutations
 	}
 	lock, err := LockIntent(m.config.Services)
 	if err != nil {
-		<-writer
 		return err
 	}
-	// An unresponsive receiver must not stall other VIPs or the snapshot writer.
 	release := sync.OnceFunc(func() {
 		_ = lock.Close()
-		<-writer
+		if writing {
+			afterWrite()
+		}
+		if held {
+			<-writer.Gate
+		}
+		if heldVirtual {
+			<-virtual.Gate
+		}
 	})
 	defer release()
 	snapshot, stamp, err := m.config.Snapshot()
 	if err != nil {
 		return err
 	}
-	if err := m.Accept(stamp); err != nil {
+	if err := m.acceptIntent(ctx, stamp); err != nil {
 		return err
 	}
 	current := func() bool {
 		_, latest, err := m.config.Snapshot()
-		return ctx.Err() == nil && err == nil && latest == stamp && sameFile(lock) && m.Accept(stamp) == nil
+		return ctx.Err() == nil && err == nil && latest == stamp && sameFile(lock) && m.acceptIntent(ctx, stamp) == nil
 	}
 	identity := m.config.Bindings[m.vip.String()]
 	policy := m.config.Quorum
 	if m.config.ManageInventory {
-		m.mu.Lock()
+		select {
+		case m.checkpoint <- struct{}{}:
+		default:
+			return errIncomplete
+		}
 		identity.Module = hex.EncodeToString(m.state.Modules[m.module])
-		m.mu.Unlock()
+		<-m.checkpoint
 		if identity.Module == "" {
 			m.quorum = Quorum{}
 			if _, present := snapshot.Modules()[m.module]; !present && m.route.LeaseUntil() == 0 {
@@ -622,7 +729,10 @@ func (m *vipLoop) Cycle(parent context.Context) error {
 		var target ServingTarget
 		stage := "inventory"
 		if m.config.ManageInventory {
-			identity, policy, err = m.projection(ctx, snapshot, row)
+			identity, policy, err = m.Projection(ctx, snapshot, row)
+			if errors.Is(err, ErrCheckpointBusy) {
+				return err
+			}
 			if m.route.LeaseUntil() != 0 {
 				identity.ApplyTransition(&row)
 			}
@@ -658,14 +768,14 @@ func (m *vipLoop) Cycle(parent context.Context) error {
 				if decodeErr != nil {
 					return decodeErr
 				}
-				if _, failure := ExcludeVIPOnce(ctx, m.client, &pb.ObjectRef{Name: m.module, Incarnation: incarnation}, m.vip, current); failure != nil {
+				if _, failure := excludeVIPOnce(ctx, m.client, &pb.ObjectRef{Name: m.module, Incarnation: incarnation}, m.vip, current, beforeWrite, afterWrite); failure != nil {
 					return failure
 				}
 				release()
 				return m.Step(parent, RouteInput{Emergency: true})
 			}
 			stage = "readmission"
-			target, err = ReadmitVIPOnce(ctx, m.client, row, identity, &m.quorum, policy, clock, current, checkPolicy)
+			target, err = readmitVIPOnce(ctx, m.client, row, identity, &m.quorum, policy, clock, current, checkPolicy, beforeWrite, afterWrite)
 			if failure := lockEvidence(lock, unix.F_UNLCK); failure != nil {
 				return failure
 			}
@@ -685,7 +795,7 @@ func (m *vipLoop) Cycle(parent context.Context) error {
 			return nil
 		}
 		if err == nil {
-			grown, failure := m.growSessions(ctx, &target, &identity, current)
+			grown, failure := m.growSessions(ctx, &target, &identity, current, beforeGrowth, afterWrite)
 			if failure != nil {
 				return failure
 			}
@@ -726,6 +836,22 @@ func (m *vipLoop) Cycle(parent context.Context) error {
 			if errors.Is(err, errPolicyPending) {
 				return err
 			}
+			if err == nil {
+				if virtual != nil {
+					select {
+					case virtual.Gate <- struct{}{}:
+						heldVirtual = true
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+					if virtual.Epoch.Load() != serviceEpoch {
+						return errWriterChanged
+					}
+				}
+				if failure := acquire(); failure != nil {
+					return failure
+				}
+			}
 			if err == nil && current() && ctx.Err() == nil {
 				// Check live health during removal, but never extend a lease on the old order.
 				if row.HasRetiring() || identity.Reordering() {
@@ -746,6 +872,25 @@ func (m *vipLoop) Cycle(parent context.Context) error {
 		if err == nil {
 			return errIncomplete
 		}
+		if errors.Is(err, errWriterChanged) {
+			return err
+		}
+		if !held {
+			if virtual != nil {
+				select {
+				case virtual.Gate <- struct{}{}:
+					heldVirtual = true
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				if virtual.Epoch.Load() != serviceEpoch {
+					return errWriterChanged
+				}
+			}
+			if failure := acquire(); failure != nil {
+				return failure
+			}
+		}
 		release()
 		return errors.Join(fmt.Errorf("%s (generation %d): %w", stage, stamp.Version(), err), m.Step(parent, RouteInput{Emergency: true}))
 	}
@@ -761,21 +906,39 @@ func (m *vipLoop) Cycle(parent context.Context) error {
 	if err != nil {
 		return err
 	}
-	_, err = ExcludeVIPOnce(ctx, m.client, &pb.ObjectRef{Name: m.module, Incarnation: incarnation}, m.vip, current)
+	_, err = excludeVIPOnce(ctx, m.client, &pb.ObjectRef{Name: m.module, Incarnation: incarnation}, m.vip, current, beforeWrite, afterWrite)
 	if err != nil {
 		return err
+	}
+	if err := acquire(); err != nil {
+		return err
+	}
+	if !current() {
+		return errIncomplete
 	}
 	release()
 	return m.Step(parent, RouteInput{BlockPublished: true, Generation: stamp.Version()})
 }
 
-func (m *vipLoop) growSessions(ctx context.Context, target *ServingTarget, identity *BindingIdentity, current func() bool) (bool, error) {
+func (m *vipLoop) growSessions(ctx context.Context, target *ServingTarget, identity *BindingIdentity, current func() bool, beforeResize func() error, afterResize func()) (bool, error) {
 	for idx, service := range target.Services {
 		if !current() {
 			return false, errIncomplete
 		}
-		grown, failure := autoGrowOnce(ctx, m.client, service.Ref, service.Token, m.config.GrowPercent)
+		grown, failure := autoGrowOnce(ctx, m.client, service.Ref, service.Token, m.config.GrowPercent, func() error {
+			if err := beforeResize(); err != nil {
+				return err
+			}
+			if !current() {
+				afterResize()
+				return errWriterChanged
+			}
+			return nil
+		}, afterResize)
 		if failure != nil {
+			if errors.Is(failure, errWriterChanged) {
+				return false, failure
+			}
 			m.log.Warn("session growth failed", zap.Error(failure))
 		}
 		if grown != nil {
