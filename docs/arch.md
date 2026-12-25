@@ -155,10 +155,24 @@ Start the dataplane first. It recreates the shared-memory file, so stop all
 Once the dataplane is running, enable and start the default instance with
 `systemctl enable --now yanet2-controlplane@default`.
 
-For an external module, the generic operator reads `configs[].descriptors`
-at startup. Point it at a `FileDescriptorSet` from `protoc --descriptor_set_out`.
-Include `--include_imports` for dependencies not linked into the operator.
-The supplied descriptors take precedence over built-in ones.
+The generic operator resolves each unary `configs[].method` at startup.
+An explicit `configs[].descriptors` file takes precedence over linked schemas.
+
+- For FlatBuffers, give the file a `.bfbs` extension. Generate it with
+  `flatc -b --schema --bfbs-builtins` so the schema preserves streaming
+  attributes. The operator reads the binary schema directly.
+- For protobuf, supply a `FileDescriptorSet` from `protoc --descriptor_set_out`.
+  Include `--include_imports` for dependencies not linked into the operator.
+
+A single instance can push both formats. Use FlatBuffers field names in
+YAML, mappings for structs and tables, and sequences for vectors. For a
+union, set the discriminator and payload together, for example
+`protocol_type: Tcp` and `protocol: {syn: true, ack: false}`.
+The operator fills a missing top-level `name`, `module_name` or `config_name`
+from the entry and rejects a conflicting name.
+
+With `poll_interval` enabled, a failed file reload preserves the entire
+previous set of requests. Restart the operator to change schemas.
 
 ### Gateway access
 

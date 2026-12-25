@@ -194,7 +194,8 @@ FLATC_VERSION = $(file <common/commonfb/flatc-version)
 COMMON_FB := common/commonfb/v1
 YANET_BUILD_DIR ?= build
 FB_BUILD_DIR ?= $(YANET_BUILD_DIR)/common
-FB_REFLECTION := tools/fbgen/internal/reflection
+FB_REFLECTION := common/go/xflatbuffers/reflection
+FB_DYNAMIC := common/go/xflatbuffers/dynamic
 FB_MESSAGES := common/go/xflatbuffers/testdata/messages
 FB_MESSAGE_INPUTS := $(FB_MESSAGES)/messages.fbs $(COMMON_FB)/ipv4addr.fbs common/commonfb/flatc-version Makefile
 FILTER_FB := common/filterfb/v1
@@ -203,13 +204,14 @@ ACL_FB_INPUTS := $(ACL_FB)/acl.fbs $(ACL_FB)/transport.fbs $(FILTER_FB)/filter.f
 	$(COMMON_FB)/ipv4addr.fbs $(COMMON_FB)/ipv4network.fbs \
 	$(COMMON_FB)/ipv6addr.fbs $(COMMON_FB)/ipv6network.fbs common/commonfb/flatc-version Makefile
 FB_WEB := $(FB_BUILD_DIR)/web
-FBGEN_SOURCES := $(filter-out %_test.go,$(wildcard tools/fbgen/*.go))
+FBGEN_SOURCES := $(filter-out %_test.go,$(wildcard tools/fbgen/*.go)) $(FB_REFLECTION)/layout.go
 
 check-flatc:
 	@test "$$(flatc --version)" = "flatc version $(FLATC_VERSION)" || \
 		{ echo "ERROR: flatc $(FLATC_VERSION) is required" >&2; exit 1; }
 
 flatbuffers-go: $(COMMON_FB)/all.fb.go $(FB_MESSAGES)/messages.fb.go $(FB_MESSAGES)/verify.fb.go \
+	$(FB_DYNAMIC)/verify.fb.go \
 	$(FILTER_FB)/filter.fb.go $(ACL_FB)/transport.fb.go $(ACL_FB)/acl.fb.go $(ACL_FB)/verify.fb.go
 
 # Compile flatc output separately. Its union helpers include unused imports
@@ -241,6 +243,13 @@ $(COMMON_FB)/all.fb.go: $(wildcard $(COMMON_FB)/*.fbs) $(COMMON_FB) common/commo
 
 %/common/all.bfbs: $(COMMON_FB)/all.fb.go
 	flatc -b --schema --bfbs-builtins -o "$*/common" $(COMMON_FB)/all.fbs
+
+$(FB_BUILD_DIR)/reflection.bfbs: go.mod common/commonfb/flatc-version Makefile | check-flatc
+	@module=$$(go list -f '{{.Module.Dir}}' github.com/google/flatbuffers/go) && \
+		flatc -b --schema --bfbs-builtins -o "$(FB_BUILD_DIR)" "$$module/reflection/reflection.fbs"
+
+$(FB_DYNAMIC)/verify.fb.go: $(FB_BUILD_DIR)/reflection.bfbs $(FB_REFLECTION)/reflection.fb.go $(FBGEN_SOURCES)
+	go run ./tools/fbgen -verify-root -package dynamic -out $@ $<
 
 # Read the compiler schema from the pinned Go dependency.
 $(FB_REFLECTION)/reflection.fb.go: go.mod common/commonfb/flatc-version Makefile | check-flatc

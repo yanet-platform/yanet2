@@ -6,6 +6,7 @@ on:
     paths: &inputs
       - "web/**"
       - "tools/fbgen/**"
+      - "common/go/xflatbuffers/reflection/**"
       - "Makefile"
       - "go.mod"
       - "go.sum"
@@ -53,7 +54,8 @@ jobs:
           path: ${{ env.FB_BUILD_DIR }}/web
           key: >-
             web-flatbuffers-${{ hashFiles('**/*.fbs', 'common/commonfb/flatc-version',
-            'tools/fbgen/*.go', 'go.mod', 'go.sum', 'Makefile', 'package.json',
+            'tools/fbgen/*.go', 'common/go/xflatbuffers/reflection/layout.go',
+            'go.mod', 'go.sum', 'Makefile', 'package.json',
             'web/package.json', 'package-lock.json', '.github/workflows/web-check.yml') }}
       - run: npm ci
       - run: npm run flatbuffers -w web
