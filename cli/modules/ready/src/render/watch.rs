@@ -7,13 +7,13 @@ use core::time::Duration;
 use std::collections::BTreeMap;
 
 use chrono::Local;
-use readinesspb::pb::{Scope, State};
 use ync::{
     display::{self, Mark},
     output,
 };
 
 use super::{Symbols, dim, state_mark};
+use crate::rpc::{Scope, State};
 
 /// Gap between the transition line's prefix and the reason text that follows
 /// it on the same line.
@@ -69,8 +69,8 @@ pub fn record_transition(snapshot: &mut BTreeMap<(String, String), Scope>, servi
         return Transition::FirstSeen;
     };
 
-    let previous_state = State::try_from(previous.state).unwrap_or_default();
-    let next_state = State::try_from(scope.state).unwrap_or_default();
+    let previous_state = previous.state;
+    let next_state = scope.state;
 
     if previous_state != next_state {
         return Transition::StateChanged { previous: previous_state };
@@ -197,7 +197,7 @@ pub fn print_transition_line(service: ServiceColumn, scope: &Scope, name_width: 
     let colored = output::is_colored();
     let wrap_width = display::terminal_width();
     let timestamp = Local::now().format("%H:%M:%S").to_string();
-    let state = State::try_from(scope.state).unwrap_or_default();
+    let state = scope.state;
     let name = format!("{:<width$}", scope.name, width = name_width);
 
     let prefix = transition_prefix(&timestamp, service, &name, state, transition, colored);
@@ -490,13 +490,13 @@ mod test {
     fn record_transition_is_unchanged_when_state_and_reasons_match() {
         let mut snapshot = BTreeMap::new();
         let mut previous = scope_with_reason("rib", State::Degraded, "BIRD_DOWN");
-        previous.observed_at = Some(prost_types::Timestamp { seconds: 1, nanos: 0 });
+        previous.observed_at = Some(crate::rpc::SecondsNanos { seconds: 1, nanos: 0 });
         snapshot.insert(("route".to_owned(), "rib".to_owned()), previous);
 
         // Same state and reason, but `observed_at` advanced — a pure
         // heartbeat must not be classified as a change.
         let mut next = scope_with_reason("rib", State::Degraded, "BIRD_DOWN");
-        next.observed_at = Some(prost_types::Timestamp { seconds: 2, nanos: 0 });
+        next.observed_at = Some(crate::rpc::SecondsNanos { seconds: 2, nanos: 0 });
 
         let transition = record_transition(&mut snapshot, "route", &next);
 
@@ -550,9 +550,6 @@ mod test {
 
         record_transition(&mut snapshot, "route", &scope("rib", State::NotReady));
 
-        assert_eq!(
-            State::NotReady as i32,
-            snapshot[&("route".to_owned(), "rib".to_owned())].state
-        );
+        assert_eq!(State::NotReady, snapshot[&("route".to_owned(), "rib".to_owned())].state);
     }
 }

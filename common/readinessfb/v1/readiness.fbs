@@ -1,0 +1,45 @@
+namespace common.readinessfb.v1;
+
+/// An empty list selects every scope. Unknown names are ignored.
+table ReadyRequest {
+  scopes:[string];
+}
+
+table ReadyResponse {
+  scopes:[Scope];
+}
+
+enum State:int {
+  STATE_UNSPECIFIED = 0,
+  STATE_READY = 1,
+  STATE_DEGRADED = 2,
+  STATE_NOT_READY = 3,
+  STATE_UNKNOWN = 4
+}
+
+table Reason {
+  code:string;
+  message:string;
+}
+
+/// Seconds since the Unix epoch and the fractional part of the second.
+struct Timestamp {
+  seconds:long;
+  nanos:int;
+}
+
+struct Duration {
+  seconds:long;
+  nanos:int;
+}
+
+table Scope {
+  name:string;
+  state:State;
+  reasons:[Reason];
+  /// Timestamps are absent until the first observation.
+  observed_at:Timestamp;
+  last_transition_time:Timestamp;
+  /// Nominal freshness cadence, absent for scopes without a heartbeat.
+  expected_observation_interval:Duration;
+}

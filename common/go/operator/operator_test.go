@@ -19,7 +19,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/common/metricsfb/metricstest"
 	metricsfb "github.com/yanet-platform/yanet2/common/metricsfb/v1"
-	readinesspb "github.com/yanet-platform/yanet2/common/readinesspb/v1"
+	readinessfb "github.com/yanet-platform/yanet2/common/readinessfb/v1"
 )
 
 // probeResult is what an apply cut off by the shutdown read from the
@@ -44,9 +44,15 @@ func (m *probingActuator) Apply(ctx context.Context, state int) error {
 
 	probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	response := &readinesspb.ReadyResponse{}
-	err := m.conn.Invoke(probeCtx, "/"+m.service+"/Ready", &readinesspb.ReadyRequest{}, response)
-	m.results <- probeResult{Reasons: reasonCodes(response), Err: err}
+	response := &readinessfb.ReadyResponse{}
+	err := m.conn.Invoke(probeCtx, "/"+m.service+"/Ready", readinessfb.NewRequest(), response,
+		grpc.CallContentSubtype(xgrpc.FlatBuffersName),
+	)
+	result := probeResult{Err: err}
+	if err == nil {
+		result.Reasons = reasonCodes(response)
+	}
+	m.results <- result
 
 	return ctx.Err()
 }
@@ -56,11 +62,11 @@ func (m *probingActuator) Close() error {
 }
 
 // reasonCodes lists the reason codes of every scope in the response.
-func reasonCodes(response *readinesspb.ReadyResponse) []string {
+func reasonCodes(response *readinessfb.ReadyResponse) []string {
 	codes := []string{}
-	for _, scope := range response.GetScopes() {
-		for _, reason := range scope.GetReasons() {
-			codes = append(codes, reason.GetCode())
+	for _, scope := range response.UnPack().Scopes {
+		for _, reason := range scope.Reasons {
+			codes = append(codes, reason.Code)
 		}
 	}
 	return codes

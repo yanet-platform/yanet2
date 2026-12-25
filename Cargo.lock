@@ -2594,7 +2594,6 @@ dependencies = [
  "humantime",
  "libc",
  "log",
- "prost",
  "prost-types",
  "rustls",
  "serde",
@@ -2610,7 +2609,6 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tonic-health",
- "tonic-prost",
  "tower",
  "uuid",
  "yanet-cli-rpc",
@@ -3038,12 +3036,14 @@ dependencies = [
  "clap",
  "clap_complete",
  "colored",
+ "flatbuffers 26.12.11",
  "humantime",
- "prost-types",
  "serde",
+ "serde_json",
  "tokio",
+ "tonic",
  "yanet-cli",
- "yanet-readinesspb",
+ "yanet-cli-build",
 ]
 
 [[package]]
@@ -3171,19 +3171,6 @@ dependencies = [
  "serde_json",
  "tonic",
  "tonic-prost-build",
-]
-
-[[package]]
-name = "yanet-readinesspb"
-version = "0.8.0"
-dependencies = [
- "prost",
- "prost-types",
- "serde",
- "serde_json",
- "tonic",
- "tonic-prost-build",
- "yanet-commonpb",
 ]
 
 [[package]]

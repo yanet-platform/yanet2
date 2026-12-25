@@ -18,6 +18,5 @@ if not dataplane_only
   )
   subdir('commonpb')
   subdir('filterpb')
-  subdir('readinesspb')
 endif
 

@@ -38,7 +38,9 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
-	readinesspb "github.com/yanet-platform/yanet2/common/readinesspb/v1"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	readinessfb "github.com/yanet-platform/yanet2/common/readinessfb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"google.golang.org/grpc"
@@ -365,7 +367,7 @@ const gatewayScopeName = "gateway"
 // says, then as ready or with the status the test says. A scope it is not
 // asked for, or any scope at all when mute, it leaves out.
 type servingReadiness struct {
-	ynpb.UnimplementedReadinessServiceServer
+	ynfb.ReadinessServiceServer
 	notReady atomic.Int64
 	// ending is the status the service answers once it waits no more; nil
 	// has it answer ready.
@@ -377,24 +379,24 @@ type servingReadiness struct {
 
 func (m *servingReadiness) Ready(
 	ctx context.Context,
-	request *readinesspb.ReadyRequest,
-) (*readinesspb.ReadyResponse, error) {
+	request *readinessfb.ReadyRequest,
+) (*xgrpc.FlatBuffer[readinessfb.ReadyResponse], error) {
 	m.calls.Add(1)
-	state := readinesspb.State_STATE_READY
+	state := readinessfb.StateSTATE_READY
 	if m.notReady.Add(-1) >= 0 {
-		state = readinesspb.State_STATE_NOT_READY
+		state = readinessfb.StateSTATE_NOT_READY
 	} else if m.ending != nil {
 		return nil, m.ending
 	}
-	response := &readinesspb.ReadyResponse{}
+	response := &readinessfb.ReadyResponseT{}
 	if !m.mute {
-		for _, name := range request.GetScopes() {
+		for _, name := range request.UnPack().Scopes {
 			if name == gatewayScopeName {
-				response.Scopes = append(response.Scopes, &readinesspb.Scope{Name: name, State: state})
+				response.Scopes = append(response.Scopes, &readinessfb.ScopeT{Name: name, State: state})
 			}
 		}
 	}
-	return response, nil
+	return response.Encode()
 }
 
 // Test_WaitReady_WaitsForTheGatewayToSaySo verifies that the wait for a
@@ -411,7 +413,7 @@ func Test_WaitReady_WaitsForTheGatewayToSaySo(t *testing.T) {
 
 		listener := bufconn.Listen(1 << 20)
 		server := grpc.NewServer()
-		ynpb.RegisterReadinessServiceServer(server, readiness)
+		ynfb.RegisterReadinessServiceServer(server, readiness)
 		served := make(chan error, 1)
 		go func() { served <- server.Serve(listener) }()
 		t.Cleanup(func() {

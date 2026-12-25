@@ -4,7 +4,7 @@ The route operator exposes four readiness dimensions, each as its own scope:
 FIB apply and configured static-path resolution per gateway, neighbour
 observations, the RIB content, and (optionally) the BIRD FeedRIB transport session.
 
-- gRPC FQN: `operators.route.operatorpb.v1.ReadinessService`
+- gRPC FQN: `operators.route.operatorfb.v1.ReadinessService`
 - Service implementation: the operator framework (`common/go/operator`)
   serves the shared readiness contract under the operator's name.
 - Scope logic: `operator.go` (tracker construction and the FIB/neighbour

@@ -3,7 +3,13 @@
 use core::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use prost_types::{Duration as ProstDuration, Timestamp};
+use crate::rpc::SecondsNanos;
+
+/// A missing instant or the zero sentinel has no display age.
+pub fn format_age(instant: Option<&SecondsNanos>, now: SystemTime) -> Option<String> {
+    let instant = instant.filter(|value| value.seconds != 0 || value.nanos != 0)?;
+    Some(ync::humanfmt::age_since(instant.seconds, now))
+}
 
 /// Returns whether a scope's staleness tag should be shown.
 ///
@@ -11,8 +17,8 @@ use prost_types::{Duration as ProstDuration, Timestamp};
 /// last observation exceeds the contract times the configured multiplier. A
 /// scope without a contract has no natural heartbeat and is never judged stale.
 pub fn is_stale(
-    observed_at: Option<&Timestamp>,
-    expected_interval: Option<&ProstDuration>,
+    observed_at: Option<&SecondsNanos>,
+    expected_interval: Option<&SecondsNanos>,
     now: SystemTime,
     multiple: u32,
 ) -> bool {
@@ -46,7 +52,7 @@ pub fn is_stale(
 }
 
 /// A non-positive observation contract disables staleness detection.
-fn observation_threshold(expected_interval: &ProstDuration, multiple: u32) -> Duration {
+fn observation_threshold(expected_interval: &SecondsNanos, multiple: u32) -> Duration {
     let seconds = expected_interval.seconds;
     let nanos = expected_interval.nanos;
     if seconds < 0 || nanos < 0 {
@@ -76,17 +82,17 @@ mod test {
     }
 
     // Returns a timestamp at the requested age before the reference time.
-    fn observed_at(age: Duration) -> Timestamp {
+    fn observed_at(age: Duration) -> SecondsNanos {
         let observed = now().duration_since(UNIX_EPOCH).unwrap() - age;
-        Timestamp {
+        SecondsNanos {
             seconds: observed.as_secs() as i64,
             nanos: observed.subsec_nanos() as i32,
         }
     }
 
     // Returns a whole-second observation contract.
-    fn interval(seconds: i64) -> ProstDuration {
-        ProstDuration { seconds, nanos: 0 }
+    fn interval(seconds: i64) -> SecondsNanos {
+        SecondsNanos { seconds, nanos: 0 }
     }
 
     #[test]

@@ -7,10 +7,8 @@ import (
 	"time"
 
 	"go.uber.org/zap"
-	"google.golang.org/protobuf/types/known/durationpb"
-	"google.golang.org/protobuf/types/known/timestamppb"
 
-	readinesspb "github.com/yanet-platform/yanet2/common/readinesspb/v1"
+	readinessfb "github.com/yanet-platform/yanet2/common/readinessfb/v1"
 )
 
 // readinessWatchBuffer is the per-subscriber channel capacity.
@@ -22,8 +20,8 @@ var errSlowConsumer = errors.New("readiness watch subscriber too slow")
 // scopeState holds the mutable readiness state for one scope.
 type scopeState struct {
 	name                        string
-	state                       readinesspb.State
-	reason                      *readinesspb.Reason
+	state                       readinessfb.State
+	reason                      *readinessfb.ReasonT
 	observedAt                  time.Time
 	lastTransitionTime          time.Time
 	expectedObservationInterval time.Duration
@@ -35,27 +33,27 @@ func (m *scopeState) Name() string {
 }
 
 // State returns the scope's current state.
-func (m *scopeState) State() readinesspb.State {
+func (m *scopeState) State() readinessfb.State {
 	return m.state
 }
 
-// ToProto converts the scope to its wire representation.
-func (m *scopeState) ToProto() *readinesspb.Scope {
-	var reasons []*readinesspb.Reason
+// Snapshot captures one observation before releasing the tracker lock.
+func (m *scopeState) Snapshot() *readinessfb.ScopeT {
+	var reasons []*readinessfb.ReasonT
 	if m.reason != nil {
-		reasons = []*readinesspb.Reason{m.reason}
+		reasons = []*readinessfb.ReasonT{m.reason}
 	}
-	scope := &readinesspb.Scope{
+	scope := &readinessfb.ScopeT{
 		Name:    m.name,
 		State:   m.state,
 		Reasons: reasons,
 	}
 	if !m.observedAt.IsZero() {
-		scope.ObservedAt = timestamppb.New(m.observedAt)
-		scope.LastTransitionTime = timestamppb.New(m.lastTransitionTime)
+		scope.ObservedAt = readinessfb.NewTimestamp(m.observedAt)
+		scope.LastTransitionTime = readinessfb.NewTimestamp(m.lastTransitionTime)
 	}
 	if m.expectedObservationInterval > 0 {
-		scope.ExpectedObservationInterval = durationpb.New(m.expectedObservationInterval)
+		scope.ExpectedObservationInterval = readinessfb.NewDuration(m.expectedObservationInterval)
 	}
 	return scope
 }
@@ -73,10 +71,10 @@ func (m *scopeState) Touch(now time.Time) {
 // It reports the state the scope held prior to the call, and whether the
 // call actually changed state or reason.
 func (m *scopeState) Apply(
-	next readinesspb.State,
-	reason *readinesspb.Reason,
+	next readinessfb.State,
+	reason *readinessfb.ReasonT,
 	now time.Time,
-) (prevState readinesspb.State, changed bool) {
+) (prevState readinessfb.State, changed bool) {
 	prevState = m.state
 	prevReason := m.reason
 	if m.observedAt.IsZero() || m.state != next {
@@ -93,7 +91,7 @@ func (m *scopeState) Apply(
 type subscriber struct {
 	// filter is the set of scope names this subscriber wants. Empty means all.
 	filter  map[string]struct{}
-	ch      chan *readinesspb.ReadyResponse
+	ch      chan *readinessfb.ReadyResponseT
 	dropped chan struct{}
 }
 
@@ -112,7 +110,7 @@ func (m *subscriber) Matches(name string) bool {
 //
 // It reports false when the subscriber's buffer is full. The caller is
 // responsible for dropping the subscriber in that case.
-func (m *subscriber) Send(resp *readinesspb.ReadyResponse) bool {
+func (m *subscriber) Send(resp *readinessfb.ReadyResponseT) bool {
 	select {
 	case m.ch <- resp:
 		return true
@@ -135,7 +133,7 @@ func (m *subscriber) Dropped() <-chan struct{} {
 
 // Events returns the channel of readiness updates delivered to the
 // subscriber.
-func (m *subscriber) Events() <-chan *readinesspb.ReadyResponse {
+func (m *subscriber) Events() <-chan *readinessfb.ReadyResponseT {
 	return m.ch
 }
 
@@ -210,7 +208,7 @@ func NewTracker(specs []ScopeSpec, options ...Option) *Tracker {
 		interval := max(spec.ExpectedObservationInterval, 0)
 		scopes[spec.Name] = &scopeState{
 			name:                        spec.Name,
-			state:                       readinesspb.State_STATE_UNKNOWN,
+			state:                       readinessfb.StateSTATE_UNKNOWN,
 			expectedObservationInterval: interval,
 		}
 	}
@@ -225,7 +223,7 @@ func NewTracker(specs []ScopeSpec, options ...Option) *Tracker {
 
 // logTransition logs a state change for a scope at Info level when prev and
 // next differ. The reason code and message are included when reason is non-nil.
-func (m *Tracker) logTransition(name string, prev, next readinesspb.State, reason *readinesspb.Reason) {
+func (m *Tracker) logTransition(name string, prev, next readinessfb.State, reason *readinessfb.ReasonT) {
 	if prev == next {
 		return
 	}
@@ -236,38 +234,31 @@ func (m *Tracker) logTransition(name string, prev, next readinesspb.State, reaso
 		zap.String("to", next.String()),
 	}
 	if reason != nil {
-		fields = append(fields, zap.String("reason", reason.GetCode()))
-		if reason.GetMessage() != "" {
-			fields = append(fields, zap.String("reason_message", reason.GetMessage()))
+		fields = append(fields, zap.String("reason", reason.Code))
+		if reason.Message != "" {
+			fields = append(fields, zap.String("reason_message", reason.Message))
 		}
 	}
 	m.log.Info("readiness scope transitioned", fields...)
 }
 
-// reasonEqual reports whether two Reason values are equal by Code and Message.
-func reasonEqual(a, b *readinesspb.Reason) bool {
-	if a == nil && b == nil {
-		return true
-	}
-	if a == nil || b == nil {
-		return false
-	}
-	return a.GetCode() == b.GetCode() && a.GetMessage() == b.GetMessage()
+func reasonEqual(a, b *readinessfb.ReasonT) bool {
+	return a == b || a != nil && b != nil && *a == *b
 }
 
 // snapshotLocked builds a ReadyResponse from the current state of all scopes
 // matching filter. An empty filter returns all scopes. Caller must hold m.mu.
-func (m *Tracker) snapshotLocked(filter map[string]struct{}) *readinesspb.ReadyResponse {
-	var out []*readinesspb.Scope
+func (m *Tracker) snapshotLocked(filter map[string]struct{}) *readinessfb.ReadyResponseT {
+	var out []*readinessfb.ScopeT
 	for _, s := range m.scopes {
 		if len(filter) > 0 {
 			if _, ok := filter[s.Name()]; !ok {
 				continue
 			}
 		}
-		out = append(out, s.ToProto())
+		out = append(out, s.Snapshot())
 	}
-	return &readinesspb.ReadyResponse{Scopes: out}
+	return &readinessfb.ReadyResponseT{Scopes: out}
 }
 
 // notifySubscribersLocked fans out changed scopes to all registered subscribers.
@@ -276,13 +267,13 @@ func (m *Tracker) snapshotLocked(filter map[string]struct{}) *readinesspb.ReadyR
 // filter. The send is non-blocking: a subscriber whose channel is full is
 // dropped (its dropped channel is closed and it is removed from the registry).
 // Caller must hold m.mu.
-func (m *Tracker) notifySubscribersLocked(changed []*readinesspb.Scope) {
+func (m *Tracker) notifySubscribersLocked(changed []*readinessfb.ScopeT) {
 	if len(m.subscribers) == 0 || len(changed) == 0 {
 		return
 	}
 
 	for sub := range m.subscribers {
-		var matching []*readinesspb.Scope
+		var matching []*readinessfb.ScopeT
 		for _, sc := range changed {
 			if sub.Matches(sc.Name) {
 				matching = append(matching, sc)
@@ -291,7 +282,7 @@ func (m *Tracker) notifySubscribersLocked(changed []*readinesspb.Scope) {
 		if len(matching) == 0 {
 			continue
 		}
-		resp := &readinesspb.ReadyResponse{Scopes: matching}
+		resp := &readinessfb.ReadyResponseT{Scopes: matching}
 		if !sub.Send(resp) {
 			sub.Drop()
 			delete(m.subscribers, sub)
@@ -302,13 +293,13 @@ func (m *Tracker) notifySubscribersLocked(changed []*readinesspb.Scope) {
 // subscribe registers a new subscriber and atomically captures the initial
 // snapshot. It returns the subscriber and the snapshot to send as the first
 // streamed message.
-func (m *Tracker) subscribe(filter map[string]struct{}) (*subscriber, *readinesspb.ReadyResponse) {
+func (m *Tracker) subscribe(filter map[string]struct{}) (*subscriber, *readinessfb.ReadyResponseT) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	sub := &subscriber{
 		filter:  filter,
-		ch:      make(chan *readinesspb.ReadyResponse, readinessWatchBuffer),
+		ch:      make(chan *readinessfb.ReadyResponseT, readinessWatchBuffer),
 		dropped: make(chan struct{}),
 	}
 	m.subscribers[sub] = struct{}{}
@@ -329,11 +320,11 @@ func (m *Tracker) unsubscribe(sub *subscriber) {
 //
 // Subscribers are notified only when the apply actually changed state or
 // reason. Must be called with m.mu held.
-func (m *Tracker) applyLocked(s *scopeState, next readinesspb.State, reason *readinesspb.Reason) {
+func (m *Tracker) applyLocked(s *scopeState, next readinessfb.State, reason *readinessfb.ReasonT) {
 	prevState, changed := s.Apply(next, reason, time.Now())
 	m.logTransition(s.Name(), prevState, next, reason)
 	if changed {
-		m.notifySubscribersLocked([]*readinesspb.Scope{s.ToProto()})
+		m.notifySubscribersLocked([]*readinessfb.ScopeT{s.Snapshot()})
 	}
 }
 
@@ -342,16 +333,16 @@ func (m *Tracker) applyLocked(s *scopeState, next readinesspb.State, reason *rea
 //
 // A nil err yields READY. A failure holds a previously-applied scope at
 // DEGRADED and drops a never-applied scope to NOT_READY.
-func observeOutcome(current readinesspb.State, err error) (readinesspb.State, *readinesspb.Reason) {
+func observeOutcome(current readinessfb.State, err error) (readinessfb.State, *readinessfb.ReasonT) {
 	if err == nil {
-		return readinesspb.State_STATE_READY, nil
+		return readinessfb.StateSTATE_READY, nil
 	}
-	reason := &readinesspb.Reason{Code: "APPLY_FAILED", Message: err.Error()}
+	reason := &readinessfb.ReasonT{Code: "APPLY_FAILED", Message: err.Error()}
 	switch current {
-	case readinesspb.State_STATE_READY, readinesspb.State_STATE_DEGRADED:
-		return readinesspb.State_STATE_DEGRADED, reason
+	case readinessfb.StateSTATE_READY, readinessfb.StateSTATE_DEGRADED:
+		return readinessfb.StateSTATE_DEGRADED, reason
 	default:
-		return readinesspb.State_STATE_NOT_READY, reason
+		return readinessfb.StateSTATE_NOT_READY, reason
 	}
 }
 
@@ -381,7 +372,7 @@ func (m *Tracker) Observe(gatewayID string, err error) {
 //
 // It creates the scope if absent. last_transition_time is updated only when
 // the state value changes.
-func (m *Tracker) Set(scope string, state readinesspb.State) {
+func (m *Tracker) Set(scope string, state readinessfb.State) {
 	m.set(scope, state, nil)
 }
 
@@ -390,12 +381,12 @@ func (m *Tracker) Set(scope string, state readinesspb.State) {
 //
 // It creates the scope if absent. last_transition_time is updated only when
 // the state value changes.
-func (m *Tracker) SetWithReason(scope string, state readinesspb.State, reason *readinesspb.Reason) {
+func (m *Tracker) SetWithReason(scope string, state readinessfb.State, reason *readinessfb.ReasonT) {
 	m.set(scope, state, reason)
 }
 
 // set is the shared implementation for Set and SetWithReason.
-func (m *Tracker) set(scope string, state readinesspb.State, reason *readinesspb.Reason) {
+func (m *Tracker) set(scope string, state readinessfb.State, reason *readinessfb.ReasonT) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -440,14 +431,14 @@ func (m *Tracker) Drain() {
 	defer m.mu.Unlock()
 
 	now := time.Now()
-	reason := &readinesspb.Reason{Code: "SHUTTING_DOWN"}
+	reason := &readinessfb.ReasonT{Code: "SHUTTING_DOWN"}
 
-	var changedScopes []*readinesspb.Scope
+	var changedScopes []*readinessfb.ScopeT
 	for _, s := range m.scopes {
-		prevState, changed := s.Apply(readinesspb.State_STATE_NOT_READY, reason, now)
-		m.logTransition(s.Name(), prevState, readinesspb.State_STATE_NOT_READY, reason)
+		prevState, changed := s.Apply(readinessfb.StateSTATE_NOT_READY, reason, now)
+		m.logTransition(s.Name(), prevState, readinessfb.StateSTATE_NOT_READY, reason)
 		if changed {
-			changedScopes = append(changedScopes, s.ToProto())
+			changedScopes = append(changedScopes, s.Snapshot())
 		}
 	}
 
@@ -458,14 +449,13 @@ func (m *Tracker) Drain() {
 	}
 }
 
-// Ready builds a ReadyResponse for the given request, honoring the scope
-// filter. An empty scopes list in the request returns all known scopes.
-func (m *Tracker) Ready(req *readinesspb.ReadyRequest) *readinesspb.ReadyResponse {
+// Ready returns the selected scopes, or all scopes when no names are given.
+func (m *Tracker) Ready(names ...string) *readinessfb.ReadyResponseT {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	filter := map[string]struct{}{}
-	for _, name := range req.GetScopes() {
+	for _, name := range names {
 		filter[name] = struct{}{}
 	}
 
@@ -485,11 +475,11 @@ func (m *Tracker) Ready(req *readinesspb.ReadyRequest) *readinesspb.ReadyRespons
 // overflows.
 func (m *Tracker) Watch(
 	ctx context.Context,
-	req *readinesspb.ReadyRequest,
-	send func(*readinesspb.ReadyResponse) error,
+	names []string,
+	send func(*readinessfb.ReadyResponseT) error,
 ) error {
 	filter := map[string]struct{}{}
-	for _, name := range req.GetScopes() {
+	for _, name := range names {
 		filter[name] = struct{}{}
 	}
 

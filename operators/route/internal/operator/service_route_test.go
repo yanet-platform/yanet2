@@ -24,7 +24,7 @@ import (
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/readiness"
 	"github.com/yanet-platform/yanet2/common/go/testutils/memnet"
-	readinesspb "github.com/yanet-platform/yanet2/common/readinesspb/v1"
+	readinessfb "github.com/yanet-platform/yanet2/common/readinessfb/v1"
 	birdadapter "github.com/yanet-platform/yanet2/operators/bird-adapter"
 	adapterpb "github.com/yanet-platform/yanet2/operators/bird-adapter/adapterpb/v1"
 	"github.com/yanet-platform/yanet2/operators/route/internal/rib"
@@ -1171,22 +1171,22 @@ func Test_RouteService_FeedRIB_IdleBirdImportReplaysAfterTransportRestart(t *tes
 		})
 		require.NoError(t, err)
 
-		birdSessionState := func() readinesspb.State {
-			return requireScope(t, tracker, "bird-session").GetState()
+		birdSessionState := func() readinessfb.State {
+			return requireScope(t, tracker, "bird-session").State
 		}
 		synctest.Wait()
 		require.Equal(t, []netip.Prefix{kept, withdrawn}, ribPrefixes(store, "route0"))
-		require.Equal(t, readinesspb.State_STATE_READY, birdSessionState())
+		require.Equal(t, readinessfb.StateSTATE_READY, birdSessionState())
 
 		server.Stop()
 		synctest.Wait()
 		sessionEnded := time.Now()
-		require.NotEqual(t, readinesspb.State_STATE_READY, birdSessionState())
+		require.NotEqual(t, readinessfb.StateSTATE_READY, birdSessionState())
 		serveFeedRIB(t, network.Listen("route-operator"), svc)
 
 		time.Sleep(5 * time.Second)
 		synctest.Wait()
-		require.Equal(t, readinesspb.State_STATE_READY, birdSessionState(),
+		require.Equal(t, readinessfb.StateSTATE_READY, birdSessionState(),
 			"the idle import did not start a new session within five seconds",
 		)
 		time.Sleep(time.Until(sessionEnded.Add(DefaultRIBTTL)) - time.Nanosecond)

@@ -13,7 +13,7 @@ import (
 
 	"github.com/yanet-platform/yanet2/common/go/operator"
 	"github.com/yanet-platform/yanet2/common/go/readiness"
-	readinesspb "github.com/yanet-platform/yanet2/common/readinesspb/v1"
+	readinessfb "github.com/yanet-platform/yanet2/common/readinessfb/v1"
 	"github.com/yanet-platform/yanet2/operators/route/internal/rib"
 	"github.com/yanet-platform/yanet2/operators/route/neigh"
 	"github.com/yanet-platform/yanet2/operators/route/operatorpb/v1"
@@ -91,28 +91,28 @@ func NewOperator(cfg *Config, options ...Option) (*Operator, error) {
 	// construct the monitor itself only when it is enabled.
 	var neighMonitor *neigh.NeighMonitor
 	if cfg.NetlinkMonitor.Disabled {
-		tracker.Set("neighbours", readinesspb.State_STATE_READY)
+		tracker.Set("neighbours", readinessfb.StateSTATE_READY)
 	} else {
 		// Seed the neighbours scope at NOT_READY(SYNCING) before the monitor starts.
 		tracker.SetWithReason("neighbours",
-			readinesspb.State_STATE_NOT_READY,
-			&readinesspb.Reason{Code: "SYNCING"},
+			readinessfb.StateSTATE_NOT_READY,
+			&readinessfb.ReasonT{Code: "SYNCING"},
 		)
 		neighOpts := []neigh.Option{
 			neigh.WithLog(log),
 			neigh.WithOnSynced(func() {
-				tracker.Set("neighbours", readinesspb.State_STATE_READY)
+				tracker.Set("neighbours", readinessfb.StateSTATE_READY)
 				metrics.OnNeighbourSynced()
 			}),
 			neigh.WithOnError(func(err error) {
 				tracker.SetWithReason("neighbours",
-					readinesspb.State_STATE_DEGRADED,
-					&readinesspb.Reason{Code: "RESYNC", Message: err.Error()},
+					readinessfb.StateSTATE_DEGRADED,
+					&readinessfb.ReasonT{Code: "RESYNC", Message: err.Error()},
 				)
 				metrics.OnNeighbourError(err)
 			}),
 			neigh.WithOnResynced(func() {
-				tracker.Set("neighbours", readinesspb.State_STATE_READY)
+				tracker.Set("neighbours", readinessfb.StateSTATE_READY)
 				metrics.OnNeighbourResynced()
 			}),
 			neigh.WithOnHealthy(func() {

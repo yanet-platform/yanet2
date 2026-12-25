@@ -82,7 +82,7 @@ impl Method {
     }
 }
 
-enum UnaryTarget {
+enum Target {
     Generated(&'static Method),
     Discovered(PathAndQuery),
 }
@@ -141,7 +141,7 @@ impl Client {
         Req: Encode,
         Resp: Decode,
     {
-        let call = self.unary_bytes(Req::encode_request(request), UnaryTarget::Generated(method));
+        let call = self.unary_bytes(Req::encode_request(request), Target::Generated(method));
         async move { decode_response(call.await?) }
     }
 
@@ -155,7 +155,7 @@ impl Client {
         Req: Encode,
         Resp: Decode,
     {
-        let call = self.unary_bytes(Req::encode_request(request), UnaryTarget::Discovered(path));
+        let call = self.unary_bytes(Req::encode_request(request), Target::Discovered(path));
         async move { decode_response(call.await?) }
     }
 
@@ -169,7 +169,22 @@ impl Client {
         Req: Encode,
         Resp: Decode,
     {
-        let call = self.server_streaming_bytes(Req::encode_request(request), method);
+        let call = self.server_streaming_bytes(Req::encode_request(request), Target::Generated(method));
+
+        async move { Ok(call.await?.map(Streaming::new)) }
+    }
+
+    /// Calls a server-streaming method discovered at runtime.
+    pub fn server_streaming_at<Req, Resp>(
+        &mut self,
+        request: Request<Req>,
+        path: PathAndQuery,
+    ) -> impl Future<Output = Result<Response<Streaming<Resp>>, Status>> + Send + '_
+    where
+        Req: Encode,
+        Resp: Decode,
+    {
+        let call = self.server_streaming_bytes(Req::encode_request(request), Target::Discovered(path));
 
         async move { Ok(call.await?.map(Streaming::new)) }
     }
@@ -180,19 +195,11 @@ impl Client {
     fn unary_bytes(
         &mut self,
         mut request: Request<Bytes>,
-        target: UnaryTarget,
+        target: Target,
     ) -> BoxFuture<'_, Result<Response<Bytes>, Status>> {
         Box::pin(async move {
-            let path = match target {
-                UnaryTarget::Generated(method) => self.prepare(request.extensions_mut(), method).await?,
-                UnaryTarget::Discovered(path) => {
-                    self.grpc
-                        .ready()
-                        .await
-                        .map_err(|err| Status::unavailable(err.to_string()))?;
-                    path
-                }
-            };
+            let path = self.prepare(request.extensions_mut(), target).await?;
+
             self.grpc.unary(request, path, BytesCodec).await
         })
     }
@@ -200,26 +207,29 @@ impl Client {
     fn server_streaming_bytes(
         &mut self,
         mut request: Request<Bytes>,
-        method: &'static Method,
+        target: Target,
     ) -> BoxFuture<'_, Result<Response<tonic::Streaming<Bytes>>, Status>> {
         Box::pin(async move {
-            let path = self.prepare(request.extensions_mut(), method).await?;
+            let path = self.prepare(request.extensions_mut(), target).await?;
 
             self.grpc.server_streaming(request, path, BytesCodec).await
         })
     }
 
-    /// Waits for the channel to be ready and tags the request with its method,
-    /// as tonic's generated clients do.
-    async fn prepare(&mut self, extensions: &mut Extensions, method: &'static Method) -> Result<PathAndQuery, Status> {
-        self.grpc
-            .ready()
-            .await
-            .map_err(|err| Status::unknown(format!("Service was not ready: {err}")))?;
-
-        extensions.insert(GrpcMethod::new(method.service, method.name));
-
-        Ok(PathAndQuery::from_static(method.path))
+    /// Only generated methods have static names for tonic's method metadata.
+    async fn prepare(&mut self, extensions: &mut Extensions, target: Target) -> Result<PathAndQuery, Status> {
+        let ready = self.grpc.ready().await;
+        match target {
+            Target::Generated(method) => {
+                ready.map_err(|err| Status::unknown(format!("Service was not ready: {err}")))?;
+                extensions.insert(GrpcMethod::new(method.service, method.name));
+                Ok(PathAndQuery::from_static(method.path))
+            }
+            Target::Discovered(path) => {
+                ready.map_err(|err| Status::unavailable(err.to_string()))?;
+                Ok(path)
+            }
+        }
     }
 }
 

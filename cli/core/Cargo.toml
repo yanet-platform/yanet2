@@ -17,10 +17,8 @@ colored.workspace = true
 tabled.workspace = true
 terminal_size = "0.4"
 tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time"] }
-prost.workspace = true
 prost-types.workspace = true
 tonic = { workspace = true, features = ["tls-aws-lc", "tls-native-roots"] }
-tonic-prost.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
 ynpb.workspace = true
 ync-rpc.workspace = true

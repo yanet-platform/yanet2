@@ -1,0 +1,10 @@
+include "common/readinessfb/v1/readiness.fbs";
+
+namespace controlplane.ynfb.v1;
+
+rpc_service ReadinessService {
+  Ready(common.readinessfb.v1.ReadyRequest):common.readinessfb.v1.ReadyResponse;
+  /// The first message contains every selected scope. Later messages
+  /// contain only scopes whose state or reasons changed.
+  Watch(common.readinessfb.v1.ReadyRequest):common.readinessfb.v1.ReadyResponse (streaming: "server");
+}

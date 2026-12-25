@@ -3,7 +3,7 @@
 The pipeline operator exposes one readiness scope per configured gateway,
 covering the whole device list pushed to that gateway.
 
-- gRPC FQN: `operators.pipeline.operatorpb.v1.ReadinessService`
+- gRPC FQN: `operators.pipeline.operatorfb.v1.ReadinessService`
 - Service implementation: the operator framework (`common/go/operator`)
   serves the shared readiness contract under the operator's name.
 - Scope logic: `operator.go` names a scope for each gateway target; the

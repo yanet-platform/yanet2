@@ -1,14 +1,15 @@
 //! The scopes and reports the crate's tests build their cases from.
 
-use readinesspb::pb::{Reason, Scope, State};
-
-use crate::ServiceReport;
+use crate::{
+    ServiceReport,
+    rpc::{Reason, Scope, State},
+};
 
 /// A reason-less scope in `state`.
 pub fn scope(name: &str, state: State) -> Scope {
     Scope {
         name: name.to_owned(),
-        state: state as i32,
+        state,
         reasons: Vec::new(),
         observed_at: None,
         last_transition_time: None,

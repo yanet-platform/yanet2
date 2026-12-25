@@ -11,14 +11,16 @@ import (
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/encoding"
 	"google.golang.org/grpc/health"
 	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/gateway"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 )
 
 // healthService is a Service exposing the standard gRPC health checker
@@ -112,15 +114,18 @@ func Test_InProcessServiceRunner_Run_ShutsDownWithOpenStream(t *testing.T) {
 		t.Fatal("service runner did not become ready")
 	}
 
-	backend, release, ok := registry.GetBackend(ynpbReadinessServiceName)
+	backend, release, ok := registry.GetBackend(ynfbReadinessServiceName)
 	require.True(t, ok)
 	defer release()
 
-	streamCtx, conn, err := backend.GetConnection(t.Context(), "/"+ynpbReadinessServiceName+"/Watch")
+	streamCtx, conn, err := backend.GetConnection(t.Context(), "/"+ynfbReadinessServiceName+"/Watch")
 	require.NoError(t, err)
 
-	// The stream is deliberately left open across shutdown.
-	_ = watchUntilOpen(t, streamCtx, ynpb.NewReadinessServiceClient(conn))
+	// This client uses the proxy connection directly, so it must override
+	// the opaque frame codec. Leave the stream open across shutdown.
+	_ = watchUntilOpen(t, streamCtx, ynfb.NewReadinessServiceClient(conn),
+		grpc.ForceCodecV2(encoding.GetCodecV2(xgrpc.FlatBuffersName)),
+	)
 
 	cancel()
 

@@ -239,6 +239,25 @@ async fn test_discovered_methods_select_their_own_codec() {
 }
 
 #[tokio::test]
+async fn test_discovered_watch_verifies_each_message() {
+    let path = "/custom.v1.Probe/Watch";
+    let replies = [response(42, fb::ProbeResult::Total), vec![0; 4]];
+    let mut client = Client::new(channel(path, 1, FLATBUFFERS, replies));
+    let mut stream = client
+        .server_streaming_at::<_, FlatResponse<fb::Response<'static>>>(
+            Request::new(request("edge")),
+            path.parse().unwrap(),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+
+    let first = stream.message().await.unwrap().unwrap();
+    assert_eq!(Code::Internal, stream.message().await.unwrap_err().code());
+    assert_eq!(42, first.root().result_as_total().unwrap().value());
+}
+
+#[tokio::test]
 async fn test_lookup_rejects_protobuf_response() {
     let channel = channel(
         "/messages.v1.Probe/Lookup",

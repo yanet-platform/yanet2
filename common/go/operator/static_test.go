@@ -19,8 +19,10 @@ import (
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/operator"
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
-	readinesspb "github.com/yanet-platform/yanet2/common/readinesspb/v1"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	readinessfb "github.com/yanet-platform/yanet2/common/readinessfb/v1"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
 )
 
 // fakeGateway accepts registrations, records pipeline updates as the module
@@ -204,7 +206,7 @@ func Test_NewStaticModuleOperator_RejectsInvalidTargets(t *testing.T) {
 		},
 		{
 			name:    "streaming method",
-			targets: []operator.StaticTarget{{Method: "controlplane.ynpb.v1.ReadinessService/Watch"}},
+			targets: []operator.StaticTarget{{Method: ringpb.RingService_ReadRecords_FullMethodName}},
 			wantErr: "is streaming",
 		},
 		{
@@ -403,23 +405,25 @@ func Test_StaticModuleOperator_ReadinessUnderInstanceName(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
 	service := operator.ReadinessServiceName("forward")
-	require.Equal(t, "operators.forward.operatorpb.v1.ReadinessService", service)
-	response := &readinesspb.ReadyResponse{}
+	require.Equal(t, "operators.forward.operatorfb.v1.ReadinessService", service)
+	response := &readinessfb.ReadyResponse{}
 	require.Eventually(t, func() bool {
-		err := conn.Invoke(ctx, "/"+service+"/Ready", &readinesspb.ReadyRequest{}, response)
+		err := conn.Invoke(ctx, "/"+service+"/Ready", readinessfb.NewRequest(), response,
+			grpc.CallContentSubtype(xgrpc.FlatBuffersName),
+		)
 		if err != nil {
 			return false
 		}
-		for _, scope := range response.GetScopes() {
-			if scope.GetName() == "config:gw0" && scope.GetState() == readinesspb.State_STATE_READY {
+		for _, scope := range response.UnPack().Scopes {
+			if scope.Name == "config:gw0" && scope.State == readinessfb.StateSTATE_READY {
 				return true
 			}
 		}
 		return false
 	}, 5*time.Second, 10*time.Millisecond, "got %v", response)
-	for _, scope := range response.GetScopes() {
-		interval := scope.GetExpectedObservationInterval().AsDuration()
-		require.Equal(t, 20*time.Millisecond, interval, scope.GetName())
+	for _, scope := range response.UnPack().Scopes {
+		interval := scope.ExpectedObservationInterval.AsDuration()
+		require.Equal(t, 20*time.Millisecond, interval, scope.Name)
 	}
 
 	cancel()

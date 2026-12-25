@@ -421,19 +421,18 @@ mod test {
     use super::*;
 
     fn services(suffix: &str) -> Vec<String> {
-        let codec = if suffix == "MetricsService" { "fb" } else { "pb" };
         vec![
-            format!("controlplane.yn{codec}.v1.{suffix}"),
-            format!("operators.decap.operator{codec}.v1.{suffix}"),
-            format!("operators.forward.operator{codec}.v1.{suffix}"),
-            format!("operators.pipeline.operator{codec}.v1.{suffix}"),
-            format!("operators.route.operator{codec}.v1.{suffix}"),
+            format!("controlplane.ynfb.v1.{suffix}"),
+            format!("operators.decap.operatorfb.v1.{suffix}"),
+            format!("operators.forward.operatorfb.v1.{suffix}"),
+            format!("operators.pipeline.operatorfb.v1.{suffix}"),
+            format!("operators.route.operatorfb.v1.{suffix}"),
         ]
     }
 
     #[test]
     fn service_is_recognised_by_its_last_segment() {
-        assert!(has_suffix("controlplane.ynpb.v1.ReadinessService", "ReadinessService"));
+        assert!(has_suffix("controlplane.ynfb.v1.ReadinessService", "ReadinessService"));
         assert!(has_suffix(
             "operators.route.operatorfb.v1.MetricsService",
             "MetricsService"
@@ -453,7 +452,7 @@ mod test {
             "ReadinessService"
         ));
         assert!(!has_suffix(
-            "operators.route.operatorpb.v1.ReadinessServiceV2",
+            "operators.route.operatorfb.v1.ReadinessServiceV2",
             "ReadinessService"
         ));
         assert!(!has_suffix("ReadinessService.operators.route", "ReadinessService"));
@@ -464,7 +463,7 @@ mod test {
         let services = services("ReadinessService");
 
         assert_eq!(
-            Resolution::Resolved("operators.route.operatorpb.v1.ReadinessService".to_owned()),
+            Resolution::Resolved("operators.route.operatorfb.v1.ReadinessService".to_owned()),
             resolve_alias("route", &services)
         );
     }
@@ -484,7 +483,7 @@ mod test {
         let services = services("ReadinessService");
 
         assert_eq!(
-            Resolution::Resolved("controlplane.ynpb.v1.ReadinessService".to_owned()),
+            Resolution::Resolved("controlplane.ynfb.v1.ReadinessService".to_owned()),
             resolve_alias("controlplane", &services)
         );
     }
@@ -541,15 +540,15 @@ mod test {
     fn derive_alias_drops_version_and_codec_segments() {
         assert_eq!("route", derive_alias("operators.route.operatorfb.v1.MetricsService"));
         assert_eq!("controlplane", derive_alias("controlplane.ynfb.v1.MetricsService"));
-        assert_eq!("controlplane", derive_alias("controlplane.ynpb.v1.ReadinessService"));
-        assert_eq!("route", derive_alias("operators.route.operatorpb.v1.ReadinessService"));
+        assert_eq!("controlplane", derive_alias("controlplane.ynfb.v1.ReadinessService"));
+        assert_eq!("route", derive_alias("operators.route.operatorfb.v1.ReadinessService"));
     }
 
     #[test]
     fn derive_alias_preserves_instance_names_ending_in_codec_suffixes() {
         assert_eq!(
             "probefb",
-            derive_alias("operators.probefb.operatorpb.v1.ReadinessService")
+            derive_alias("operators.probefb.operatorfb.v1.ReadinessService")
         );
         assert_eq!(
             "probefb",
@@ -563,7 +562,7 @@ mod test {
 
     #[test]
     fn derive_alias_handles_double_digit_versions() {
-        assert_eq!("route", derive_alias("operators.route.operatorpb.v12.ReadinessService"));
+        assert_eq!("route", derive_alias("operators.route.operatorfb.v12.ReadinessService"));
     }
 
     #[test]
@@ -575,8 +574,8 @@ mod test {
     #[test]
     fn alias_map_uses_the_derived_alias_when_unique() {
         let services = vec![
-            "controlplane.ynpb.v1.ReadinessService".to_owned(),
-            "operators.route.operatorpb.v1.ReadinessService".to_owned(),
+            "controlplane.ynfb.v1.ReadinessService".to_owned(),
+            "operators.route.operatorfb.v1.ReadinessService".to_owned(),
         ];
 
         let aliases = alias_map(&services);
@@ -617,7 +616,7 @@ mod test {
             .resolve_among("grpc://[::1]:8080", "route", &services)
             .expect("a single match resolves");
 
-        assert_eq!("operators.route.operatorpb.v1.ReadinessService", resolved);
+        assert_eq!("operators.route.operatorfb.v1.ReadinessService", resolved);
     }
 
     #[test]
@@ -625,8 +624,8 @@ mod test {
         let services = services("ReadinessService");
 
         let err = READINESS
-            .resolve_among("grpc://[::1]:8080", "operatorpb", &services)
-            .expect_err("several services share the operatorpb segment");
+            .resolve_among("grpc://[::1]:8080", "operatorfb", &services)
+            .expect_err("several services share the operatorfb segment");
 
         assert_eq!(ErrorKind::InvalidArgument, err.kind());
         let hint = err.hint().expect("an ambiguous alias carries a hint");
