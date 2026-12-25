@@ -1375,6 +1375,7 @@ dataplane_drop_packets(
 		packet = packet->next;
 
 		mbufs[count] = packet_to_mbuf(drop_packet);
+		rte_mbuf_prefetch_part2(mbufs[count]);
 		count += 1;
 
 		if (count == DROPPED_MBUF_CHUNK) {
