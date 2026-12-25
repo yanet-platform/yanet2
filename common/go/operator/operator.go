@@ -2,6 +2,7 @@ package operator
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"slices"
@@ -66,6 +67,8 @@ type options struct {
 	Workers []Runner
 	// PreRun initializes state before concurrent work starts.
 	PreRun PreRun
+	// Finalizer is nil unless bounded post-quiescence work is enabled.
+	Finalizer *operatorFinalizer
 	// Metrics is nil when the operator serves no metrics.
 	Metrics *metricsOption
 	// GRPCServer is nil when the embedded server is disabled.
@@ -238,6 +241,7 @@ type Operator[T any] struct {
 	reconciler        *Reconciler[T]
 	actuator          Actuator[T]
 	preRun            PreRun
+	finalizer         *operatorFinalizer
 	workers           []Runner
 	gateways          []GatewayConfig
 	register          RegisterConfig
@@ -329,6 +333,7 @@ func NewOperator[T any](
 		reconciler:         reconciler,
 		actuator:           actuator,
 		preRun:             opts.PreRun,
+		finalizer:          opts.Finalizer,
 		workers:            opts.Workers,
 		gateways:           opts.Gateways,
 		register:           opts.Register,
@@ -341,6 +346,9 @@ func NewOperator[T any](
 
 // Close releases resources owned by the Operator.
 func (m *Operator[T]) Close() error {
+	if m.finalizer != nil {
+		return m.finalizer.Close(m.actuator.Close)
+	}
 	return m.actuator.Close()
 }
 
@@ -392,7 +400,16 @@ func newOperatorMetrics[T any](option *metricsOption, targets []Target[T]) opera
 // Either way the shutdown drains the readiness first, stops the reconciler,
 // the workers and the registration next, and stops the server last, so its
 // clients see the drain while it still answers.
-func (m *Operator[T]) Run(ctx context.Context) error {
+func (m *Operator[T]) Run(ctx context.Context) (err error) {
+	if m.finalizer != nil {
+		if err := m.finalizer.Start(); err != nil {
+			return err
+		}
+		defer func(ctx context.Context) {
+			err = errors.Join(err, m.finalizer.Finish(ctx))
+		}(ctx)
+	}
+
 	if len(m.gateways) > 0 && m.server == nil {
 		m.log.Warn(
 			"gateways configured but gRPC server is disabled; registration loop will not run",
