@@ -1015,6 +1015,8 @@ func Test_Operator_MPLS_LastRouteWithdrawnKeepsTable(t *testing.T) {
 		cfg.Register.Interval = xcfg.MustNonZero(time.Hour)
 		cfg.MPLS = testMPLSSources
 		connection := runMemoryOperator(t, network, cfg)
+		settle()
+		require.Empty(t, gateway.receivedMPLSTables(), "no MPLS table before a VPN route")
 
 		prefix, err := commonpb.NewIPPrefixFromPrefix(netip.MustParsePrefix("10.0.0.0/24"))
 		require.NoError(t, err)
@@ -1048,7 +1050,9 @@ func Test_Operator_MPLS_LastRouteWithdrawnKeepsTable(t *testing.T) {
 		require.NoError(t, feed.Send(vpnRoute(false)))
 		require.NoError(t, feed.Send(&operatorpb.FeedRIBRequest{Name: "route0"}))
 		settle()
-		require.Len(t, gateway.receivedMPLSTables(), 1)
+		tables := gateway.receivedMPLSTables()
+		require.Len(t, tables, 1)
+		require.Len(t, tables[0].GetRules(), 1)
 		require.Equal(t, readinesspb.State_STATE_READY, mplsState())
 
 		require.NoError(t, feed.Send(vpnRoute(true)))
