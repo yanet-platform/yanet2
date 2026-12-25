@@ -47,10 +47,10 @@ def fake_l3b(argv, **kwargs):
         return json.dumps(dict(complete=True, members=[dict(name='l3b-lab-vs', incarnation=ident('vs'))], retiring=[], membership_revision=ident('revision'))).encode()
     if action == 'vs' and argv[3] == 'create':
         document = json.loads(pathlib.Path(argv[argv.index('--file')+1]).read_text())
-        assert document['reals'] == dict(members=dict(items=[dict(destination='192.0.2.11', initial_weight=1)]))
+        assert document['reals'] == dict(members=[dict(destination='192.0.2.11', initial_weight=1)])
     if action == 'module-config' and argv[3] == 'create':
         document = json.loads(pathlib.Path(argv[argv.index('--file')+1]).read_text())
-        assert document == dict(services=dict(members=dict(items=[dict(service=dict(name='l3b-lab-svc', incarnation=ident('svc')), membership_revision=ident('revision'))])))
+        assert document == dict(services=dict(members=[dict(service=dict(name='l3b-lab-svc', incarnation=ident('svc')), membership_revision=ident('revision'))]))
     if action in ('vs', 'module-config'):
         if 'status' in argv:
             return adopted_status()

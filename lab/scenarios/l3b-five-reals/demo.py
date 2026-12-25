@@ -100,13 +100,13 @@ def publish():
         document = dict(parent=parent, key=dict(vip=vip, protocol='tcp', port=18080),
                         scheduler=scheduler, source_base_ipv4='192.0.2.1', encapsulation='ipip',
                         session_timeouts=dict(tcp=120000, tcp_time_wait=120000),
-                        reals=dict(members=dict(items=[dict(destination=ip, initial_weight=1) for ip in REALS])))
+                        reals=dict(members=[dict(destination=ip, initial_weight=1) for ip in REALS]))
         created.append(create('virtual-service', name, document))
     page = cli('vs', 'list', '--parent', parent['name'], '--parent-incarnation', parent['incarnation'])
     if not page['complete'] or page['members'] != sorted(created, key=lambda member: member['name']) or page['retiring']:
         raise SystemExit(f"unexpected Service membership: {page}")
     link = dict(service=parent, membership_revision=page['membership_revision'])
-    create('module-config', 'l3b-demo', dict(services=dict(members=dict(items=[link]))))
+    create('module-config', 'l3b-demo', dict(services=dict(members=[link])))
     for name in VIPS:
         health(name)
 

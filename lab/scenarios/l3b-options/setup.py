@@ -62,13 +62,13 @@ def publish():
     document = dict(parent=parent,
                     key=dict(vip='192.0.2.1', protocol='tcp', port=443),
                     scheduler='wrr', source_base_ipv4='203.0.113.2',
-                    reals=dict(members=dict(items=[dict(destination='192.0.2.11', initial_weight=1)])))
+                    reals=dict(members=[dict(destination='192.0.2.11', initial_weight=1)]))
     virtual_service = create('virtual-service', VIRTUAL_SERVICE, document)
     page = cli('vs', 'list', '--parent', parent['name'], '--parent-incarnation', parent['incarnation'])
     if not page['complete'] or page['members'] != [virtual_service] or page['retiring']:
         raise SystemExit(f"unexpected Service membership: {page}")
     link = dict(service=parent, membership_revision=page['membership_revision'])
-    module = create('module-config', MODULE, dict(services=dict(members=dict(items=[link]))))
+    module = create('module-config', MODULE, dict(services=dict(members=[link])))
     EXPECTED.write_text(module['incarnation'])
 
 

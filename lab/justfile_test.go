@@ -97,11 +97,11 @@ def run(argv):
             assert data['targets'] == [{'real': {'destination': '192.0.2.15', 'incarnation': 'fifth='}, 'enabled': False}]
         elif action == 'vs':
             assert data['parent'] == {'name':'l3b-demo', 'incarnation':'id-l3b-demo='}
-            assert len(data['reals']['members']['items']) == 5
+            assert len(data['reals']['members']) == 5
             bindings.append({'name':name, 'incarnation':'id-' + name + '='})
         else:
-            assert action == 'module-config' and len(bindings) == 3 and data == dict(services=dict(members=dict(items=[dict(
-                service=dict(name='l3b-demo', incarnation='id-l3b-demo='), membership_revision='rev=')])))
+            assert action == 'module-config' and len(bindings) == 3 and data == dict(services=dict(members=[dict(
+                service=dict(name='l3b-demo', incarnation='id-l3b-demo='), membership_revision='rev=')]))
     return '{"message":"accepted"}'
 
 with patch('subprocess.check_output', side_effect=run) as calls, patch('demo.health') as health:
