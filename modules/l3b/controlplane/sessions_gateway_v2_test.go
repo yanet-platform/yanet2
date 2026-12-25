@@ -6,6 +6,8 @@ import (
 	"context"
 	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -55,7 +57,11 @@ type slotRetryContext struct {
 }
 
 func (m slotRetryContext) Done() <-chan struct{} {
-	m.onRetry()
+	// Pinning also calls Done before the scan reaches the contended slot.
+	pc, _, _, ok := runtime.Caller(1)
+	if ok && runtime.FuncForPC(pc).Entry() == reflect.ValueOf(objectshm.ReadStableSlot).Pointer() {
+		m.onRetry()
+	}
 	return m.Context.Done()
 }
 
@@ -247,7 +253,10 @@ func Test_L3BModule_ListSessionsThroughGateway(t *testing.T) {
 		require.ErrorIs(t, err, context.Canceled)
 		require.Zero(t, key)
 		require.Zero(t, value)
-		result, err := publisher.ListSessions(cancelled, request)
+		scanning, cancelScan := context.WithCancel(ctx)
+		defer cancelScan()
+		result, err := publisher.ListSessions(slotRetryContext{scanning, cancelScan}, request)
+		require.ErrorIs(t, scanning.Err(), context.Canceled)
 		require.Equal(t, codes.Canceled, status.Code(err))
 		require.Nil(t, result)
 
