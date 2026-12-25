@@ -1,0 +1,30 @@
+namespace modules.acl.controlplane.aclfb.v1;
+
+/// A missing flag matches both values. An explicit false matches a clear bit.
+table Tcp {
+  fin:bool = null;
+  syn:bool = null;
+  rst:bool = null;
+  psh:bool = null;
+  ack:bool = null;
+  urg:bool = null;
+  ece:bool = null;
+  cwr:bool = null;
+}
+
+table Udp {}
+
+table IcmpTypes {
+  values:[uint];
+}
+
+table Icmp {
+  /// Absent matches every type. A present empty list matches none.
+  types:IcmpTypes;
+}
+
+union Protocol { Tcp, Udp, Icmp, Icmpv6:Icmp }
+
+table Transport {
+  protocol:Protocol (required);
+}

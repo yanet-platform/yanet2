@@ -121,7 +121,7 @@ func NewConfig(owner *agent.Agent, name string, rules []ACLRule, fw4MapName, fw6
 	if err := cpconfig.CheckModuleNames(moduleType, name); err != nil {
 		return nil, err
 	}
-	if err := checkRequest(rules, fw4MapName, fw6MapName); err != nil {
+	if err := CheckRequest(rules, fw4MapName, fw6MapName); err != nil {
 		return nil, fmt.Errorf("acl module %q: %w", name, err)
 	}
 
@@ -161,13 +161,21 @@ func NewConfig(owner *agent.Agent, name string, rules []ACLRule, fw4MapName, fw6
 	return &config.CpModule, nil
 }
 
-// checkRequest refuses rules and map names the build cannot take, before
+// CheckActionCount checks the target capacity before allocating action storage.
+func CheckActionCount(ruleIndex, count int) error {
+	if count > maxActions {
+		return fmt.Errorf("%w: rule %d holds %d actions, at most %d", ErrInvalidRule, ruleIndex, count, maxActions)
+	}
+	return nil
+}
+
+// CheckRequest refuses rules and map names the build cannot take, before
 // it allocates anything.
-func checkRequest(rules []ACLRule, fw4MapName, fw6MapName string) error {
+func CheckRequest(rules []ACLRule, fw4MapName, fw6MapName string) error {
 	for idx := range rules {
 		rule := &rules[idx]
-		if len(rule.Actions) > maxActions {
-			return fmt.Errorf("%w: rule %d holds %d actions, at most %d", ErrInvalidRule, idx, len(rule.Actions), maxActions)
+		if err := CheckActionCount(idx, len(rule.Actions)); err != nil {
+			return err
 		}
 		for _, action := range rule.Actions {
 			if _, ok := targetActions[action.Kind]; !ok {

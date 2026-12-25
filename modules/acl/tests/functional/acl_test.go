@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/c2h5oh/datasize"
+	flatbuffers "github.com/google/flatbuffers/go"
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/assert"
@@ -17,20 +18,24 @@ import (
 	"github.com/yanet-platform/xnetip"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/encoding"
 	"google.golang.org/grpc/status"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	nativeagent "github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
+	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
+	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclsnapshot"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 	"github.com/yanet-platform/yanet2/modules/forward/tests/forwardtest"
 	"github.com/yanet-platform/yanet2/tests/functional/framework"
@@ -2730,4 +2735,95 @@ func Test_ACL_NoProtoRanges_MatchesNothing(t *testing.T) {
 		require.Len(t, result.Output, 1)
 		assert.Empty(t, result.Drop)
 	})
+}
+
+// snapshotBackend passes the service's compiler input through a FlatBuffer.
+type snapshotBackend struct {
+	acl.Backend
+}
+
+// NewModule uses the same native compiler and publication path as the service.
+func (m snapshotBackend) NewModule(
+	name string, rules []aclshm.ACLRule, mapName4, mapName6 string,
+) (acl.ModuleHandle, error) {
+	snapshot, err := aclsnapshot.Build(flatbuffers.NewBuilder(0), name, rules, mapName4, mapName6)
+	if err != nil {
+		return nil, err
+	}
+	codec := encoding.GetCodecV2(xgrpc.FlatBuffersName)
+	data, err := codec.Marshal(snapshot.UpdateConfig())
+	if err != nil {
+		return nil, err
+	}
+	defer data.Free()
+	var request aclfb.UpdateConfigRequest
+	if err := codec.Unmarshal(data, &request); err != nil {
+		return nil, err
+	}
+	received, decoded, err := aclsnapshot.TakeRequest(&request)
+	if err != nil {
+		return nil, err
+	}
+	mapName4, mapName6 = received.MapNames()
+	return m.Backend.NewModule(received.Name(), decoded, mapName4, mapName6)
+}
+
+// Test_ACL_SnapshotDecisions verifies that compiling the same rules through
+// a snapshot preserves dual-stack forwarding, drops and both rule counters.
+func Test_ACL_SnapshotDecisions(t *testing.T) {
+	any4 := []*commonpb.IPv4Network{commonpb.NewIPv4NetworkFrom4(filter.UnspecifiedIPv4.Network())}
+	any6 := []*commonpb.IPv6Network{commonpb.NewIPv6NetworkFrom6(filter.UnspecifiedIPv6.Network())}
+	devices := []*filterpb.Device{{Name: "port0"}}
+	request := &aclpb.UpdateConfigRequest{Name: "edge", Rules: []*aclpb.Rule{
+		{
+			Kind: aclpb.RuleKind_RULE_KIND_L4, Devices: devices, Counter: "allowed",
+			Actions:  []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_COUNT}, {Kind: aclpb.ActionKind_ACTION_KIND_PASS}},
+			Sources4: any4, Destinations4: any4, Sources6: any6, Destinations6: any6,
+			SrcPortRanges: []*filterpb.PortRange{{To: 65535}},
+			DstPortRanges: []*filterpb.PortRange{{To: 65535}},
+			Transports: []*aclpb.Transport{
+				{Protocol: &aclpb.Transport_Tcp{Tcp: &aclpb.Tcp{Syn: new(true), Ack: new(false)}}},
+				{Protocol: &aclpb.Transport_Icmpv6{Icmpv6: &aclpb.Icmp{
+					Types: &aclpb.IcmpTypes{Values: []uint32{layers.ICMPv6TypeEchoRequest}},
+				}}},
+			},
+		},
+		{
+			Kind: aclpb.RuleKind_RULE_KIND_L3, Devices: devices, Counter: "denied",
+			Actions:  []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_COUNT}, {Kind: aclpb.ActionKind_ACTION_KIND_DENY}},
+			Sources4: any4, Destinations4: any4, Sources6: any6, Destinations6: any6,
+			ProtoRanges: []*filterpb.ProtoRange{{To: 255}},
+		},
+	}}
+	ipv4 := framework.IPv4(framework.IPSrc("192.0.2.1"), framework.IPDst("198.51.100.1"))
+	ipv6 := framework.IPv6(framework.IPv6Src("2001:db8::1"), framework.IPv6Dst("2001:db8::2"))
+	syn := newACLEthernetPacket(t, ipv4, framework.TCP(framework.TCPFlags("S"))).Data()
+	synAck := newACLEthernetPacket(t, ipv4, framework.TCP(framework.TCPFlags("SA"))).Data()
+	echo := newACLEthernetPacket(t, ipv6, framework.ICMPv6EchoRequest()).Data()
+	reply := newACLEthernetPacket(t, ipv6, framework.ICMPv6EchoReply()).Data()
+	for _, tc := range []struct {
+		name     string
+		snapshot bool
+	}{
+		{"current service", false},
+		{"compiled from snapshot", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			harness, agent, backend := setupACLHarness(t, []string{"port0"})
+			if tc.snapshot {
+				backend = snapshotBackend{Backend: backend}
+			}
+			service := acl.NewACLService(backend)
+			_, err := service.UpdateConfig(t.Context(), request)
+			require.NoError(t, err)
+			wireACLPipeline(t, harness, agent, "port0", request.Name)
+			result, err := harness.Round(0, 0, syn, synAck, echo, reply)
+			require.NoError(t, err)
+			require.ElementsMatch(t, [][]byte{syn, echo}, result.Output)
+			require.ElementsMatch(t, [][]byte{synAck, reply}, result.Drop)
+			path := aclCounterPath("port0", request.Name)
+			harness.RequireRuleCounter(t, path, "allowed", 2, uint64(len(syn)+len(echo)))
+			harness.RequireRuleCounter(t, path, "denied", 2, uint64(len(synAck)+len(reply)))
+		})
+	}
 }
