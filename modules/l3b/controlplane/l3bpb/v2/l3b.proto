@@ -235,7 +235,7 @@ message Ipv6SourceTemplate {
 message Real {
   RealKey key = 1;
   optional uint32 initial_weight = 2;
-  string metadata = 3;
+  optional string metadata = 3;
 }
 
 // RealList is required and preserves member order. A present wrapper
@@ -290,7 +290,7 @@ message VirtualService {
   optional bytes source_override_ipv4 = 27;
   Ipv6SourceTemplate source_template_ipv6 = 28;
   optional Encapsulation encapsulation = 29;
-  string metadata = 30;
+  optional string metadata = 30;
   optional uint32 max_session_slots = 31;
   bool retiring = 32;
 }
@@ -319,7 +319,7 @@ message ModuleConfig {
   ServiceList services = 20;
   BindingList confirmed = 21;
   repeated bytes excluded_vips = 22;
-  string metadata = 19;
+  optional string metadata = 19;
 }
 
 // SetState is one requested administrative state change of a real.

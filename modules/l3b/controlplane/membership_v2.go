@@ -23,6 +23,9 @@ func (m *ModulePublisher) membership(parent *pb.ObjectRef) *nameInventory {
 
 func (m *ModulePublisher) confirmMembership(ctx context.Context, g *zone.Generation, intent *pb.ModuleConfig, prior *pb.BindingList) (*pb.ModuleConfig, error) {
 	config := proto.CloneOf(intent)
+	if config.GetMetadata() == "" {
+		config.Metadata = nil
+	}
 	config.Confirmed = &pb.BindingList{}
 	excluded := make(map[string]bool, len(config.ExcludedVips))
 	for _, vip := range config.ExcludedVips {
@@ -83,6 +86,9 @@ func (m *ModulePublisher) confirmMembership(ctx context.Context, g *zone.Generat
 // retiring VS keeps its VIP blocked until deletion passes unbound.
 func (m *ModulePublisher) compactExclusions(ctx context.Context, g *zone.Generation, current *pb.ModuleConfig, request *pb.UpdateModuleConfigRequest) (*pb.ModuleConfig, error) {
 	next := proto.CloneOf(request.Config)
+	if next.GetMetadata() == "" {
+		next.Metadata = nil
+	}
 	next.Confirmed = current.Confirmed
 	if !proto.Equal(next, current) {
 		return nil, status.Error(codes.InvalidArgument, "compaction requires the unchanged module")

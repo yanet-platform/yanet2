@@ -218,7 +218,7 @@ func Test_Gateway_ColdStart(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, expected, stored.GetPage().GetChunk())
 	require.NotEqual(t, token, stored.GetPage().GetAccepted().GetToken())
-	config.Metadata = "updated"
+	config.Metadata = new("updated")
 	update := &pb.UpdateModuleConfigRequest{
 		Config: config, ExpectedToken: token,
 	}
@@ -517,7 +517,7 @@ func boundModule(t *testing.T, ctx context.Context, client pb.L3BServiceClient) 
 	require.NoError(t, err)
 	require.True(t, list.Page.Complete)
 	require.Len(t, list.Page.Members, 1)
-	return &pb.ModuleConfig{Name: "empty", Metadata: "linked", Services: &pb.ServiceList{Members: []*pb.ServiceBinding{{Service: target, MembershipRevision: list.Page.MembershipRevision}}}}
+	return &pb.ModuleConfig{Name: "empty", Metadata: new("linked"), Services: &pb.ServiceList{Members: []*pb.ServiceBinding{{Service: target, MembershipRevision: list.Page.MembershipRevision}}}}
 }
 
 func checkVirtualService(t *testing.T, ctx context.Context, client pb.L3BServiceClient) {
@@ -646,7 +646,7 @@ func checkVirtualService(t *testing.T, ctx context.Context, client pb.L3BService
 	replay, err := client.UpdateVirtualService(ctx, replace)
 	require.NoError(t, err)
 	require.Equal(t, replace.ExpectedToken, replay.GetAccepted().GetToken())
-	service.Metadata = "updated"
+	service.Metadata = new("updated")
 	changed, err := client.UpdateVirtualService(ctx, replace)
 	require.NoError(t, err)
 	require.NotEqual(t, replace.ExpectedToken, changed.GetAccepted().GetToken())

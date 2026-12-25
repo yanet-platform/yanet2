@@ -112,6 +112,4 @@ struct module_config {
 	uint8_t mutation_token[32];
 
 	uint8_t admission_required;
-
-
 };

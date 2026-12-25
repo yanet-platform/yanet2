@@ -509,10 +509,16 @@ l3b_handle_packets(
 				uint64_t real = ADDR_OF(
 					&virtual_service->real_counter_ids
 				)[selected];
-				l3b_single(service, real + L3B_REAL_INCOMING, input);
+				l3b_single(
+					service, real + L3B_REAL_INCOMING, input
+				);
 				l3b_single(service, real + outcome, output);
 				if (drop) {
-					l3b_single(service, real + L3B_REAL_DROP, input);
+					l3b_single(
+						service,
+						real + L3B_REAL_DROP,
+						input
+					);
 				}
 			}
 		}

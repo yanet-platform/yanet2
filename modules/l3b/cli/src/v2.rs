@@ -848,7 +848,7 @@ impl VirtualServiceDocument {
                     port: real.port,
                 }),
                 initial_weight: real.initial_weight,
-                metadata: real.metadata,
+                metadata: (!real.metadata.is_empty()).then_some(real.metadata),
             })
             .collect();
 
@@ -892,7 +892,7 @@ impl VirtualServiceDocument {
                 EncapsulationDocument::Ipip => pb::Encapsulation::Ipip as i32,
                 EncapsulationDocument::Gre => pb::Encapsulation::Gre as i32,
             }),
-            metadata: self.metadata,
+            metadata: (!self.metadata.is_empty()).then_some(self.metadata),
             max_session_slots: self.max_session_slots,
             retiring: false,
         })
@@ -917,7 +917,7 @@ impl ModuleConfigDocument {
             services: Some(pb::ServiceList { members }),
             excluded_vips: self.excluded_vips.into_iter().map(octets).collect(),
             confirmed: None,
-            metadata: self.metadata,
+            metadata: (!self.metadata.is_empty()).then_some(self.metadata),
         })
     }
 }
@@ -1409,7 +1409,7 @@ impl VirtualServiceDocument {
                         destination: ip_address("real.destination_address", &key.destination_address)?,
                         port: key.port,
                         initial_weight: real.initial_weight,
-                        metadata: real.metadata,
+                        metadata: real.metadata.unwrap_or_default(),
                     })
                 })
                 .collect::<Result<_, String>>()?,
@@ -1449,7 +1449,7 @@ impl VirtualServiceDocument {
                 })
                 .transpose()?,
             encapsulation: vs.encapsulation.map(EncapsulationDocument::try_from).transpose()?,
-            metadata: vs.metadata,
+            metadata: vs.metadata.unwrap_or_default(),
             max_session_slots: vs.max_session_slots,
         })
     }
@@ -1482,7 +1482,7 @@ impl ModuleConfigDocument {
                 .into_iter()
                 .map(|ip| address_text(&ip).parse().map_err(|_| "invalid excluded vip"))
                 .collect::<Result<_, _>>()?,
-            metadata: config.metadata,
+            metadata: config.metadata.unwrap_or_default(),
         })
     }
 }

@@ -217,7 +217,7 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 	_, err = client.UpdateModuleConfig(ctx, &pb.UpdateModuleConfigRequest{Config: obsolete, ExpectedToken: firstStatus.Page.AcceptedToken})
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
 	t.Log("legacy field 18 mixed with valid Service bindings: InvalidArgument")
-	cfg.Metadata = "changed"
+	cfg.Metadata = new("changed")
 	updated, err := client.UpdateModuleConfig(ctx, &pb.UpdateModuleConfigRequest{
 		Config:        cfg,
 		ExpectedToken: firstStatus.Page.AcceptedToken,
@@ -434,7 +434,7 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 		require.NotEmpty(t, first.NextCursor)
 		previous := read(first.NextCursor, 1)
 		require.Len(t, previous.Records, 1)
-		descriptor.Metadata = "updated"
+		descriptor.Metadata = new("updated")
 		descriptor.SessionTimeouts = &pb.SessionTimeouts{
 			Tcp:            new(uint32(9000)),
 			TcpSyn:         new(uint32(0)),

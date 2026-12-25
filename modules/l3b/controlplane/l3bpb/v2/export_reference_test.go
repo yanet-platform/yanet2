@@ -414,6 +414,23 @@ func Test_ModuleConfigExport_Reference(t *testing.T) {
 	checkReference(t, "module-config", referenceModuleConfigExport, body, err)
 }
 
+// Test_Export_EmptyMetadata verifies that empty strings leave the canonical bytes unchanged.
+func Test_Export_EmptyMetadata(t *testing.T) {
+	vs := virtualService(t)
+	vs.Metadata = new("")
+	vs.Reals.Members[0].Metadata = new("")
+	body, err := l3bpb.EncodeVirtualServiceExport(vs, 4096, []l3bpb.AcceptedRealState{
+		{Real: firstReal(), ConfiguredWeight: 100, AdminEnabled: new(true)},
+		{Real: secondReal(), ConfiguredWeight: 200, AdminEnabled: new(false)},
+	})
+	checkReference(t, "virtual-service", referenceVsExport, body, err)
+
+	config := moduleConfig()
+	config.Metadata = new("")
+	body, err = l3bpb.EncodeModuleConfigExport(config)
+	checkReference(t, "module-config", referenceModuleConfigExport, body, err)
+}
+
 // Test_ModuleConfigExport_KeepsBindingOrder verifies that reversing the input
 // bindings reverses their order in the exported descriptor.
 func Test_ModuleConfigExport_KeepsBindingOrder(t *testing.T) {
@@ -465,9 +482,9 @@ func Test_VirtualServiceExport_KeepsDescriptorOrder(t *testing.T) {
 	vs := virtualService(t)
 	members := vs.GetReals().GetMembers()
 	members[0].InitialWeight = uint32Ptr(11)
-	members[0].Metadata = "weight-a"
+	members[0].Metadata = new("weight-a")
 	members[1].InitialWeight = uint32Ptr(22)
-	members[1].Metadata = "weight-b"
+	members[1].Metadata = new("weight-b")
 	vs.Reals = &l3bpb.RealList{Members: []*l3bpb.Real{members[1], members[0]}}
 
 	body, err := l3bpb.EncodeVirtualServiceExport(vs, 4096, nil)

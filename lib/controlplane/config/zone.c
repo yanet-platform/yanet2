@@ -145,8 +145,7 @@ cp_config_gen_new_from(
 
 	new_config_gen->gen = old_config_gen->gen + 1;
 	new_config_gen->publication_wraps =
-		old_config_gen->publication_wraps +
-		(new_config_gen->gen == 0);
+		old_config_gen->publication_wraps + (new_config_gen->gen == 0);
 	new_config_gen->config_gen_ectx_count = 0;
 	new_config_gen->config_gen_ectxs = NULL;
 	// Starts pinned by its own eventual current-published status, the

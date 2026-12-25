@@ -909,7 +909,7 @@ func Test_Validate_Metadata(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			vs := validVirtualService()
-			vs.Metadata = tc.metadata
+			vs.Metadata = new(tc.metadata)
 			require.ErrorContains(t, vs.Validate(), tc.want)
 		})
 	}

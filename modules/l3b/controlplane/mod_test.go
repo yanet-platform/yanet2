@@ -331,7 +331,7 @@ func Test_L3BModule_NativeV2ThroughGateway(t *testing.T) {
 	require.Equal(t, int32(1), checks.Load())
 	require.Equal(t, int32(1), deliveries.Load())
 
-	update.Config.Metadata = "replacement"
+	update.Config.Metadata = new("replacement")
 	replaced, err := client.UpdateModuleConfig(ctx, update)
 	require.NoError(t, err)
 	next := replaced.GetAccepted()

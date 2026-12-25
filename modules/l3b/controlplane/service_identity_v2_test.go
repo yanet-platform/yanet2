@@ -77,7 +77,7 @@ func Test_CheckVirtualServiceReplacement_Immutable(t *testing.T) {
 		change func(*pb.VirtualService)
 		want   codes.Code
 	}{
-		{"mutable metadata", func(next *pb.VirtualService) { next.Metadata = "new" }, codes.OK},
+		{"mutable metadata", func(next *pb.VirtualService) { next.Metadata = new("new") }, codes.OK},
 		{"recreated parent", func(next *pb.VirtualService) { next.Parent.Incarnation[0]++ }, codes.FailedPrecondition},
 		{"case change", func(next *pb.VirtualService) { next.Parent.Name = "web" }, codes.FailedPrecondition},
 		{"new VIP", func(next *pb.VirtualService) { next.Key.Vip[3]++ }, codes.FailedPrecondition},

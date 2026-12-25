@@ -88,7 +88,7 @@ fn test_service_document_maps_the_writable_block() {
     assert_eq!(reals[0].key.as_ref().unwrap().destination_address, vec![10, 0, 0, 1]);
     assert_eq!(reals[0].key.as_ref().unwrap().port, Some(8080));
     assert_eq!(reals[0].initial_weight, Some(100));
-    assert_eq!(reals[0].metadata, "first");
+    assert_eq!(Some("first"), reals[0].metadata.as_deref());
 
     let timeouts = message.session_timeouts.unwrap();
     assert_eq!(timeouts.tcp, Some(60000));
@@ -340,7 +340,7 @@ metadata: fixture
     let members = message.services.unwrap().members;
     assert_eq!(members.len(), 2);
     assert_eq!(members[1].service.as_ref().unwrap().incarnation, vec![0x0c]);
-    assert_eq!(message.metadata, "fixture");
+    assert_eq!(Some("fixture"), message.metadata.as_deref());
 }
 
 #[test]
@@ -2654,7 +2654,7 @@ fn test_an_accepted_export_is_held_to_the_same_domains_as_a_page() {
                 members: vec![pb::Real {
                     key: Some(pb::RealKey { destination_address: address, port }),
                     initial_weight: None,
-                    metadata: String::new(),
+                    metadata: None,
                 }],
             }),
             ..Default::default()

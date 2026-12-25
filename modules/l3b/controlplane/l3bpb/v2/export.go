@@ -24,6 +24,7 @@ package l3bpb
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -44,6 +45,18 @@ type AcceptedRealState struct {
 	AdminEnabled *bool
 }
 
+// NormalizeMetadata treats empty metadata as omitted on the service and its reals.
+func (m *VirtualService) NormalizeMetadata() {
+	if m.GetMetadata() == "" {
+		m.Metadata = nil
+	}
+	for _, real := range m.GetReals().GetMembers() {
+		if real != nil && real.GetMetadata() == "" {
+			real.Metadata = nil
+		}
+	}
+}
+
 // EncodeVirtualServiceExport returns the version 1 body for one accepted
 // virtual service.
 //
@@ -56,6 +69,12 @@ type AcceptedRealState struct {
 func EncodeVirtualServiceExport(vs *VirtualService, actualSlots uint32, reals []AcceptedRealState) ([]byte, error) {
 	if vs == nil {
 		return nil, errors.New("the virtual service export carries no descriptor")
+	}
+	if vs.Metadata != nil && vs.GetMetadata() == "" || slices.ContainsFunc(vs.GetReals().GetMembers(), func(real *Real) bool {
+		return real != nil && real.Metadata != nil && real.GetMetadata() == ""
+	}) {
+		vs = proto.CloneOf(vs)
+		vs.NormalizeMetadata()
 	}
 	rawDescriptor, err := proto.Marshal(vs)
 	if err != nil {
@@ -101,6 +120,10 @@ func EncodeModuleConfigExport(config *ModuleConfig) ([]byte, error) {
 	}
 	if err := config.Validate(); err != nil {
 		return nil, err
+	}
+	if config.Metadata != nil && config.GetMetadata() == "" {
+		config = proto.CloneOf(config)
+		config.Metadata = nil
 	}
 	raw, err := proto.Marshal(config)
 	if err != nil {

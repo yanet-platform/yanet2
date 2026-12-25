@@ -982,6 +982,7 @@ func (m *ModulePublisher) CreateVirtualService(ctx context.Context, request *pb.
 		return nil, err
 	}
 	service := proto.CloneOf(request.GetVs())
+	service.NormalizeMetadata()
 	resolveSourceDefaults(service)
 	m.policy.InheritTCP(service)
 	parentName := service.GetParent().GetName()
@@ -1140,6 +1141,7 @@ func (m *ModulePublisher) replaceVirtualService(base RealUpdateBase, request *pb
 		return nil, err
 	}
 	next := proto.CloneOf(request.GetVs())
+	next.NormalizeMetadata()
 	resolveSourceDefaults(next)
 	m.policy.InheritTCP(next)
 	if next.GetMaxSessionSlots() < slots {
