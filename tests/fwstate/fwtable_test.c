@@ -1,5 +1,5 @@
-// Regression tests for the fwtable layer chain: head-miss lock discipline,
-// the expired-entry shadow, reclamation, and the layer an insert reports.
+// Regression tests for the fwtable layer chain: lock discipline, the
+// expired-entry shadow, reclamation, and what an insert writes, gated or not.
 //
 // A lookup that misses the head layer and probes deeper layers must
 // release the head bucket's read lock before the deeper probes store
@@ -604,6 +604,754 @@ test_insert_reports_the_layer_it_wrote_to(void *arena) {
 	fprintf(stderr, "OK\n");
 }
 
+// Looks the key up at the instant, storing the value the table answers
+// with and the layer it came from.
+//
+// Returns what the lookup returned, with the lookup's lock released.
+static int64_t
+lookup_value(
+	fwtable_t *table,
+	uint64_t now,
+	const int *key,
+	bool *from_stale,
+	int *value
+) {
+	void *found = NULL;
+	rwlock_t *lock = NULL;
+	int64_t ret =
+		fwtable_lookup(table, now, key, &found, &lock, from_stale);
+	if (lock) {
+		rwlock_read_unlock(lock);
+	}
+	if (ret >= 0 && value != NULL) {
+		*value = *(int *)found;
+	}
+	return ret;
+}
+
+// The update of the gated insert tests: the value written, a thousand more
+// where the entry was not empty.
+//
+// A gated insert is a first write into a vacant slot and a refresh of a
+// live entry, and the update of a session record clears latches on the
+// first alone.
+static void
+insert_if_test_update_value(
+	void *dst, const void *src, bool dst_empty, size_t size
+) {
+	(void)size;
+	*(int *)dst = *(const int *)src + (dst_empty ? 0 : 1000);
+}
+
+// Swaps the tests' update in for the default one, which it returns for
+// insert_if_test_update_restore.
+static fwmap_update_value_fn_t
+insert_if_test_update_install(void) {
+	fwmap_update_value_fn_t saved = (fwmap_update_value_fn_t
+	)fwmap_func_registry[FWMAP_UPDATE_VALUE_DEFAULT];
+	fwmap_func_registry[FWMAP_UPDATE_VALUE_DEFAULT] =
+		(void *)insert_if_test_update_value;
+	return saved;
+}
+
+static void
+insert_if_test_update_restore(fwmap_update_value_fn_t saved) {
+	fwmap_func_registry[FWMAP_UPDATE_VALUE_DEFAULT] = (void *)saved;
+}
+
+// The judge of the gated insert tests: takes the entry whose value is the
+// one it was given, under the head bucket's write lock, and counts its asks.
+//
+// The lock checked is the one the gated insert hands its caller. A call
+// that asks for no lock leaves the judge nothing to check.
+struct insert_if_judge {
+	int accepted;
+	int asked;
+	rwlock_t **lock;
+};
+
+static bool
+insert_if_test_allowed(void *ctx, const void *stored) {
+	struct insert_if_judge *judge = ctx;
+	judge->asked += 1;
+	if (judge->lock != NULL) {
+		assert(*judge->lock != NULL);
+		assert(atomic_load(&(*judge->lock)->cnt) == YANET_RWLOCK_WRITE);
+	}
+	return *(const int *)stored == judge->accepted;
+}
+
+// A vacant slot is written as a first write, unasked: on the timeout given,
+// with the lock held and the layer reported as an insert leaves them.
+static void
+test_insert_if_takes_a_vacant_slot_unasked(void *arena) {
+	fprintf(stderr,
+		"Testing a gated insert takes a vacant slot unasked...\n");
+
+	struct memory_context *ctx =
+		init_context_from_arena(arena, ARENA_SIZE, "fwtable_insert_if");
+	fwmap_config_t config = table_test_config();
+	fwtable_t table = {0};
+	assert(fwtable_insert_layer_cp(&table, &config, ctx) == 0);
+	fwmap_t *written_to = ADDR_OF(&table.head);
+
+	fwmap_update_value_fn_t saved_update = insert_if_test_update_install();
+
+	// A judge that takes no entry: a vacant slot is not asked.
+	int key = 5, value = 55;
+	fwmap_t *head = (fwmap_t *)1;
+	rwlock_t *lock = (rwlock_t *)1;
+	struct insert_if_judge judge = {.accepted = 77, .lock = &lock};
+	int64_t idx = fwtable_insert_in_head_if(
+		&table,
+		0,
+		now_time,
+		60,
+		&key,
+		&value,
+		&lock,
+		&head,
+		insert_if_test_allowed,
+		&judge
+	);
+	assert(idx >= 0);
+	assert(judge.asked == 0);
+	assert(head == written_to);
+	// The bucket lock stays with the caller, for a read-back.
+	assert(lock != NULL);
+	// A first write: the value alone, not a thousand more.
+	assert(((int *)fwmap_get_value(head, (uint32_t)idx))[0] == 55);
+	rwlock_write_unlock(lock);
+	insert_if_test_update_restore(saved_update);
+
+	bool from_stale = true;
+	int found = 0;
+	assert(lookup_value(&table, now_time + 59, &key, &from_stale, &found) >=
+	       0);
+	assert(!from_stale);
+	assert(found == 55);
+	assert(lookup_value(&table, now_time + 60, &key, &from_stale, &found) <
+	       0);
+
+	free_layers(&table, ctx);
+	verify_memory_leaks(ctx, "fwtable_insert_if");
+	fprintf(stderr, "OK\n");
+}
+
+// A key the head holds live is left as it is, value and deadline, where
+// the judge refuses the write.
+//
+// The judge is asked once under the lock, and the refusal leaves no lock
+// taken and reports no layer: the next insert on that bucket returns.
+static void
+test_insert_if_leaves_a_refused_key_of_the_head_alone(void *arena) {
+	fprintf(stderr,
+		"Testing a gated insert leaves a refused key of the head "
+		"alone...\n");
+
+	struct memory_context *ctx = init_context_from_arena(
+		arena, ARENA_SIZE, "fwtable_insert_if_refused"
+	);
+	fwmap_config_t config = table_test_config();
+	fwtable_t table = {0};
+	assert(fwtable_insert_layer_cp(&table, &config, ctx) == 0);
+
+	int key = 7, value = 77, fresh = 9;
+	assert(fwtable_insert(&table, 0, now_time, 1000, &key, &value, NULL) >=
+	       0);
+
+	fwmap_t *head = (fwmap_t *)1;
+	rwlock_t *lock = (rwlock_t *)1;
+	struct insert_if_judge judge = {.accepted = 78, .lock = &lock};
+	assert(fwtable_insert_in_head_if(
+		       &table,
+		       0,
+		       now_time + 10,
+		       5,
+		       &key,
+		       &fresh,
+		       &lock,
+		       &head,
+		       insert_if_test_allowed,
+		       &judge
+	       ) == FWTABLE_INSERT_REFUSED);
+	assert(judge.asked == 1);
+	assert(head == NULL);
+	assert(lock == NULL);
+	// A caller with no use for the outputs is refused all the same, and
+	// hands the judge no lock to check.
+	judge.lock = NULL;
+	assert(fwtable_insert_in_head_if(
+		       &table,
+		       0,
+		       now_time + 10,
+		       5,
+		       &key,
+		       &fresh,
+		       NULL,
+		       NULL,
+		       insert_if_test_allowed,
+		       &judge
+	       ) == FWTABLE_INSERT_REFUSED);
+
+	bool from_stale = true;
+	int found = 0;
+	// The deadline stays the insert's thousand, not the write's five.
+	assert(lookup_value(
+		       &table, now_time + 999, &key, &from_stale, &found
+	       ) >= 0);
+	assert(found == 77);
+	assert(lookup_value(
+		       &table, now_time + 1000, &key, &from_stale, &found
+	       ) < 0);
+
+	int next = 78;
+	assert(fwtable_insert(
+		       &table, 0, now_time + 10, 60, &key, &next, NULL
+	       ) >= 0);
+
+	free_layers(&table, ctx);
+	verify_memory_leaks(ctx, "fwtable_insert_if_refused");
+	fprintf(stderr, "OK\n");
+}
+
+// A key the head holds live is refreshed where the judge takes the write
+// as its own: merged into the entry, and on the write's timeout.
+static void
+test_insert_if_refreshes_an_accepted_key_of_the_head(void *arena) {
+	fprintf(stderr,
+		"Testing a gated insert refreshes an accepted key of the "
+		"head...\n");
+
+	struct memory_context *ctx = init_context_from_arena(
+		arena, ARENA_SIZE, "fwtable_insert_if_accepted"
+	);
+	fwmap_config_t config = table_test_config();
+	fwtable_t table = {0};
+	assert(fwtable_insert_layer_cp(&table, &config, ctx) == 0);
+
+	int key = 7, value = 77, fresh = 9;
+	assert(fwtable_insert(&table, 0, now_time, 1000, &key, &value, NULL) >=
+	       0);
+
+	fwmap_update_value_fn_t saved_update = insert_if_test_update_install();
+	fwmap_t *head = (fwmap_t *)1;
+	rwlock_t *lock = (rwlock_t *)1;
+	struct insert_if_judge judge = {.accepted = 77, .lock = &lock};
+	int64_t idx = fwtable_insert_in_head_if(
+		&table,
+		0,
+		now_time + 10,
+		5,
+		&key,
+		&fresh,
+		&lock,
+		&head,
+		insert_if_test_allowed,
+		&judge
+	);
+	assert(idx >= 0);
+	assert(judge.asked == 1);
+	assert(head == ADDR_OF(&table.head));
+	assert(lock != NULL);
+	// A refresh: the write lands on the entry, not in place of it.
+	assert(((int *)fwmap_get_value(head, (uint32_t)idx))[0] == 1009);
+	rwlock_write_unlock(lock);
+	insert_if_test_update_restore(saved_update);
+
+	bool from_stale = true;
+	int found = 0;
+	assert(lookup_value(&table, now_time + 14, &key, &from_stale, &found) >=
+	       0);
+	assert(found == 1009);
+	assert(lookup_value(&table, now_time + 15, &key, &from_stale, &found) <
+	       0);
+
+	free_layers(&table, ctx);
+	verify_memory_leaks(ctx, "fwtable_insert_if_accepted");
+	fprintf(stderr, "OK\n");
+}
+
+// A key the head holds at its deadline is vacant: the write takes its slot
+// as a fresh one, unasked.
+static void
+test_insert_if_takes_a_key_expired_in_the_head(void *arena) {
+	fprintf(stderr,
+		"Testing a gated insert takes a key expired in the head...\n");
+
+	struct memory_context *ctx = init_context_from_arena(
+		arena, ARENA_SIZE, "fwtable_insert_if_dead"
+	);
+	fwmap_config_t config = table_test_config();
+	fwtable_t table = {0};
+	assert(fwtable_insert_layer_cp(&table, &config, ctx) == 0);
+
+	int key = 7, value = 77, fresh = 9;
+	assert(fwtable_insert(&table, 0, now_time, 60, &key, &value, NULL) >= 0
+	);
+
+	// The deadline itself: the key is gone from then on.
+	fwmap_update_value_fn_t saved_update = insert_if_test_update_install();
+	fwmap_t *head = NULL;
+	rwlock_t *lock = NULL;
+	struct insert_if_judge judge = {.accepted = 78, .lock = &lock};
+	int64_t idx = fwtable_insert_in_head_if(
+		&table,
+		0,
+		now_time + 60,
+		60,
+		&key,
+		&fresh,
+		&lock,
+		&head,
+		insert_if_test_allowed,
+		&judge
+	);
+	assert(idx >= 0);
+	assert(judge.asked == 0);
+	assert(((int *)fwmap_get_value(head, (uint32_t)idx))[0] == 9);
+	rwlock_write_unlock(lock);
+	insert_if_test_update_restore(saved_update);
+
+	bool from_stale = true;
+	int found = 0;
+	assert(lookup_value(&table, now_time + 60, &key, &from_stale, &found) >=
+	       0);
+	assert(found == 9);
+	assert(lookup_value(
+		       &table, now_time + 119, &key, &from_stale, &found
+	       ) >= 0);
+	assert(lookup_value(&table, now_time + 120, &key, &from_stale, &found) <
+	       0);
+
+	free_layers(&table, ctx);
+	verify_memory_leaks(ctx, "fwtable_insert_if_dead");
+	fprintf(stderr, "OK\n");
+}
+
+// A key the head holds at its deadline is vacant over a live copy behind
+// it: the write promotes nothing and asks nobody.
+//
+// The expired entry hides the copy, as it hides it from a lookup.
+static void
+test_insert_if_takes_a_key_expired_over_a_live_copy(void *arena) {
+	fprintf(stderr,
+		"Testing a gated insert takes a key expired over a live "
+		"copy...\n");
+
+	struct memory_context *ctx = init_context_from_arena(
+		arena, ARENA_SIZE, "fwtable_insert_if_shadow"
+	);
+	fwmap_config_t config = table_test_config();
+	config.promote_value_fn_id = FWMAP_PROMOTE_VALUE_KEEP_OLD;
+
+	fwtable_t table = {0};
+	assert(fwtable_insert_layer_cp(&table, &config, ctx) == 0);
+
+	int key = 7, value = 77, fresh = 9;
+	assert(fwtable_insert(&table, 0, now_time, 1000, &key, &value, NULL) >=
+	       0);
+
+	// Rotation, then the head takes the key with a shorter lifetime, as a
+	// closing connection's does.
+	assert(fwtable_insert_layer_cp(&table, &config, ctx) == 0);
+	int shorter = 7;
+	assert(fwtable_insert(&table, 0, now_time, 60, &key, &shorter, NULL) >=
+	       0);
+
+	// At the head's deadline the copy behind has most of its lifetime
+	// left, and a judge that would take it is not asked.
+	fwmap_t *head = NULL;
+	rwlock_t *lock = NULL;
+	struct insert_if_judge judge = {.accepted = 77, .lock = &lock};
+	int64_t idx = fwtable_insert_in_head_if(
+		&table,
+		0,
+		now_time + 60,
+		60,
+		&key,
+		&fresh,
+		&lock,
+		&head,
+		insert_if_test_allowed,
+		&judge
+	);
+	assert(idx >= 0);
+	assert(judge.asked == 0);
+	assert(head == ADDR_OF(&table.head));
+	// The slot holds the write alone: the copy behind it stays where it
+	// is, at its value.
+	assert(((int *)fwmap_get_value(head, (uint32_t)idx))[0] == 9);
+	rwlock_write_unlock(lock);
+
+	bool from_stale = true;
+	int found = 0;
+	assert(lookup_value(&table, now_time + 60, &key, &from_stale, &found) >=
+	       0);
+	assert(!from_stale);
+	assert(found == 9);
+
+	free_layers(&table, ctx);
+	verify_memory_leaks(ctx, "fwtable_insert_if_shadow");
+	fprintf(stderr, "OK\n");
+}
+
+// A key a layer behind the head holds live is left as it is where the judge
+// refuses the write.
+//
+// Nothing is written into the head, and no lock stays taken in either
+// layer.
+static void
+test_insert_if_leaves_a_refused_key_behind_the_head_alone(void *arena) {
+	fprintf(stderr,
+		"Testing a gated insert leaves a refused key behind the head "
+		"alone...\n");
+
+	struct memory_context *ctx = init_context_from_arena(
+		arena, ARENA_SIZE, "fwtable_insert_if_refused_stale"
+	);
+	fwmap_config_t config = table_test_config();
+	config.promote_value_fn_id = FWMAP_PROMOTE_VALUE_KEEP_OLD;
+
+	fwtable_t table = {0};
+	assert(fwtable_insert_layer_cp(&table, &config, ctx) == 0);
+
+	int key = 7, value = 77, fresh = 9;
+	assert(fwtable_insert(&table, 0, now_time, 1000, &key, &value, NULL) >=
+	       0);
+
+	// Rotation: the entry lives one layer down.
+	assert(fwtable_insert_layer_cp(&table, &config, ctx) == 0);
+	fwmap_t *head_layer = ADDR_OF(&table.head);
+
+	fwmap_t *head = (fwmap_t *)1;
+	rwlock_t *lock = (rwlock_t *)1;
+	struct insert_if_judge judge = {.accepted = 78, .lock = &lock};
+	assert(fwtable_insert_in_head_if(
+		       &table,
+		       0,
+		       now_time + 10,
+		       60,
+		       &key,
+		       &fresh,
+		       &lock,
+		       &head,
+		       insert_if_test_allowed,
+		       &judge
+	       ) == FWTABLE_INSERT_REFUSED);
+	assert(judge.asked == 1);
+	assert(head == NULL);
+	assert(lock == NULL);
+
+	// The head holds nothing of the key, and the copy behind still answers.
+	void *found = NULL;
+	assert(fwmap_find_value_and_deadline(
+		       head_layer, now_time + 10, &key, &found, NULL, NULL
+	       ) == -1);
+	bool from_stale = false;
+	int held = 0;
+	assert(lookup_value(&table, now_time + 10, &key, &from_stale, &held) >=
+	       0);
+	assert(from_stale);
+	assert(held == 77);
+
+	// Both layers are writable: the next insert returns and promotes the
+	// copy, which keeps its value.
+	assert_stale_buckets_writable(&table, &key);
+	int next = 78;
+	head = NULL;
+	lock = NULL;
+	assert(fwtable_insert_in_head(
+		       &table, 0, now_time + 10, 60, &key, &next, &lock, &head
+	       ) >= 0);
+	assert(head == head_layer);
+	rwlock_write_unlock(lock);
+	assert(lookup_value(&table, now_time + 10, &key, &from_stale, &held) >=
+	       0);
+	assert(!from_stale);
+	assert(held == 77);
+
+	free_layers(&table, ctx);
+	verify_memory_leaks(ctx, "fwtable_insert_if_refused_stale");
+	fprintf(stderr, "OK\n");
+}
+
+// A key a layer behind the head holds live is promoted where the judge
+// takes the write as its own.
+//
+// The table is told to keep the old value on a promotion, so the entry the
+// write puts into the head shows the copy's 77, not the write's 9.
+static void
+test_insert_if_promotes_an_accepted_key_behind_the_head(void *arena) {
+	fprintf(stderr,
+		"Testing a gated insert promotes an accepted key behind the "
+		"head...\n");
+
+	struct memory_context *ctx = init_context_from_arena(
+		arena, ARENA_SIZE, "fwtable_insert_if_promoted"
+	);
+	fwmap_config_t config = table_test_config();
+	config.promote_value_fn_id = FWMAP_PROMOTE_VALUE_KEEP_OLD;
+
+	fwtable_t table = {0};
+	assert(fwtable_insert_layer_cp(&table, &config, ctx) == 0);
+
+	int key = 7, value = 77, fresh = 9;
+	assert(fwtable_insert(&table, 0, now_time, 1000, &key, &value, NULL) >=
+	       0);
+
+	// Rotation: the entry lives one layer down.
+	assert(fwtable_insert_layer_cp(&table, &config, ctx) == 0);
+
+	fwmap_t *head = NULL;
+	rwlock_t *lock = NULL;
+	struct insert_if_judge judge = {.accepted = 77, .lock = &lock};
+	int64_t idx = fwtable_insert_in_head_if(
+		&table,
+		0,
+		now_time + 10,
+		60,
+		&key,
+		&fresh,
+		&lock,
+		&head,
+		insert_if_test_allowed,
+		&judge
+	);
+	assert(idx >= 0);
+	assert(judge.asked == 1);
+	assert(head == ADDR_OF(&table.head));
+	assert(lock != NULL);
+	assert(((int *)fwmap_get_value(head, (uint32_t)idx))[0] == 77);
+	rwlock_write_unlock(lock);
+	// The layer behind is writable: the promotion left no read lock there.
+	assert_stale_buckets_writable(&table, &key);
+
+	bool from_stale = true;
+	int found = 0;
+	assert(lookup_value(&table, now_time + 10, &key, &from_stale, &found) >=
+	       0);
+	assert(!from_stale);
+	assert(found == 77);
+
+	free_layers(&table, ctx);
+	verify_memory_leaks(ctx, "fwtable_insert_if_promoted");
+	fprintf(stderr, "OK\n");
+}
+
+// A key a layer behind the head held to its deadline is vacant too: the
+// write takes the head unasked, promoting nothing.
+static void
+test_insert_if_takes_a_key_expired_behind_the_head(void *arena) {
+	fprintf(stderr,
+		"Testing a gated insert takes a key expired behind the "
+		"head...\n");
+
+	struct memory_context *ctx = init_context_from_arena(
+		arena, ARENA_SIZE, "fwtable_insert_if_stale_dead"
+	);
+	fwmap_config_t config = table_test_config();
+	config.promote_value_fn_id = FWMAP_PROMOTE_VALUE_KEEP_OLD;
+
+	fwtable_t table = {0};
+	assert(fwtable_insert_layer_cp(&table, &config, ctx) == 0);
+
+	int key = 7, value = 77, fresh = 9;
+	assert(fwtable_insert(&table, 0, now_time, 60, &key, &value, NULL) >= 0
+	);
+
+	// Rotation: the entry lives one layer down, to its deadline.
+	assert(fwtable_insert_layer_cp(&table, &config, ctx) == 0);
+
+	fwmap_t *head = NULL;
+	rwlock_t *lock = NULL;
+	struct insert_if_judge judge = {.accepted = 78, .lock = &lock};
+	int64_t idx = fwtable_insert_in_head_if(
+		&table,
+		0,
+		now_time + 60,
+		60,
+		&key,
+		&fresh,
+		&lock,
+		&head,
+		insert_if_test_allowed,
+		&judge
+	);
+	assert(idx >= 0);
+	assert(judge.asked == 0);
+	assert(head == ADDR_OF(&table.head));
+	assert(((int *)fwmap_get_value(head, (uint32_t)idx))[0] == 9);
+	rwlock_write_unlock(lock);
+
+	bool from_stale = true;
+	int found = 0;
+	assert(lookup_value(&table, now_time + 60, &key, &from_stale, &found) >=
+	       0);
+	assert(!from_stale);
+	assert(found == 9);
+
+	free_layers(&table, ctx);
+	verify_memory_leaks(ctx, "fwtable_insert_if_stale_dead");
+	fprintf(stderr, "OK\n");
+}
+
+// A head with no room left over a layer that holds the key live fails the
+// write as an insert does.
+//
+// The head's bucket lock stays with the caller, as on any full layer; the
+// read lock the search took behind is released.
+static void
+test_insert_if_fails_with_no_room_over_a_live_copy(void *arena) {
+	fprintf(stderr,
+		"Testing a gated insert fails with no room over a live "
+		"copy...\n");
+
+	struct memory_context *ctx = init_context_from_arena(
+		arena, ARENA_SIZE, "fwtable_insert_if_over"
+	);
+	fwmap_config_t config = table_test_config();
+	fwtable_t table = {0};
+	assert(fwtable_insert_layer_cp(&table, &config, ctx) == 0);
+
+	int key = 7, value = 77, fresh = 9;
+	assert(fwtable_insert(&table, 0, now_time, 1000, &key, &value, NULL) >=
+	       0);
+
+	// Rotation, then the head fills with other keys to its last slot.
+	assert(fwtable_insert_layer_cp(&table, &config, ctx) == 0);
+	for (int other = 1000; other < 1000 + (int)config.index_size; ++other) {
+		assert(fwtable_insert(
+			       &table, 0, now_time, 1000, &other, &value, NULL
+		       ) >= 0);
+	}
+
+	// The write finds the live copy behind, which the judge takes, and no
+	// slot to promote it into.
+	fwmap_t *head = (fwmap_t *)1;
+	rwlock_t *lock = NULL;
+	struct insert_if_judge judge = {.accepted = 77, .lock = &lock};
+	assert(fwtable_insert_in_head_if(
+		       &table,
+		       0,
+		       now_time,
+		       60,
+		       &key,
+		       &fresh,
+		       &lock,
+		       &head,
+		       insert_if_test_allowed,
+		       &judge
+	       ) == -1);
+	assert(judge.asked == 1);
+	assert(head == NULL);
+	// The head's bucket lock is the caller's to release: it is still held.
+	assert(atomic_load(&lock->cnt) == YANET_RWLOCK_WRITE);
+	rwlock_write_unlock(lock);
+
+	// Neither layer keeps a lock: the one behind is writable, and so is
+	// the head, where an insert on a key it holds returns.
+	assert_stale_buckets_writable(&table, &key);
+	int standing = 1000, again = 78;
+	assert(fwtable_insert(
+		       &table, 0, now_time, 1000, &standing, &again, NULL
+	       ) >= 0);
+
+	free_layers(&table, ctx);
+	verify_memory_leaks(ctx, "fwtable_insert_if_over");
+	fprintf(stderr, "OK\n");
+}
+
+// A table with no head layer, or a head with no room left, fails a gated
+// insert as an insert.
+//
+// Nothing is refused and no layer is reported; a full layer keeps its
+// bucket locked for the caller.
+static void
+test_insert_if_fails_with_nothing_vacant(void *arena) {
+	fprintf(stderr,
+		"Testing a gated insert fails with nothing vacant...\n");
+
+	struct memory_context *ctx = init_context_from_arena(
+		arena, ARENA_SIZE, "fwtable_insert_if_full"
+	);
+
+	int key = 5, value = 55;
+	fwtable_t empty = {0};
+	fwmap_t *head = (fwmap_t *)1;
+	rwlock_t *lock = NULL;
+	struct insert_if_judge judge = {.accepted = 55, .lock = &lock};
+	assert(fwtable_insert_in_head_if(
+		       &empty,
+		       0,
+		       now_time,
+		       60,
+		       &key,
+		       &value,
+		       &lock,
+		       &head,
+		       insert_if_test_allowed,
+		       &judge
+	       ) == -1);
+	assert(head == NULL);
+	assert(lock == NULL);
+	assert(judge.asked == 0);
+
+	// A head layer with no room left fails the same way, with the bucket
+	// lock still held by the caller.
+	//
+	// Every insert before that one reports the layer it filled.
+	fwmap_config_t config = table_test_config();
+	fwtable_t full = {0};
+	assert(fwtable_insert_layer_cp(&full, &config, ctx) == 0);
+	int inserted = 0;
+	for (; inserted <= (int)config.index_size; ++inserted) {
+		head = NULL;
+		lock = NULL;
+		if (fwtable_insert_in_head(
+			    &full,
+			    0,
+			    now_time,
+			    60,
+			    &inserted,
+			    &value,
+			    &lock,
+			    &head
+		    ) < 0) {
+			break;
+		}
+		assert(head == ADDR_OF(&full.head));
+		rwlock_write_unlock(lock);
+	}
+	assert(head == NULL);
+	rwlock_write_unlock(lock);
+
+	int missing = 100000;
+	head = (fwmap_t *)1;
+	lock = NULL;
+	assert(fwtable_insert_in_head_if(
+		       &full,
+		       0,
+		       now_time,
+		       60,
+		       &missing,
+		       &value,
+		       &lock,
+		       &head,
+		       insert_if_test_allowed,
+		       &judge
+	       ) == -1);
+	assert(head == NULL);
+	assert(judge.asked == 0);
+	// The bucket lock is the caller's to release: it is still held.
+	assert(atomic_load(&lock->cnt) == YANET_RWLOCK_WRITE);
+	rwlock_write_unlock(lock);
+
+	free_layers(&full, ctx);
+	verify_memory_leaks(ctx, "fwtable_insert_if_full");
+	fprintf(stderr, "OK\n");
+}
+
 int
 main(void) {
 	printf("%s%s=== FWTable Lock Tests ===%s\n\n", C_BOLD, C_WHITE, C_RESET
@@ -623,6 +1371,16 @@ main(void) {
 	test_expired_active_entry_shadows_stale_copy(arena);
 	test_expired_stale_entry_shadows_older_copies(arena);
 	test_insert_reports_the_layer_it_wrote_to(arena);
+	test_insert_if_takes_a_vacant_slot_unasked(arena);
+	test_insert_if_leaves_a_refused_key_of_the_head_alone(arena);
+	test_insert_if_refreshes_an_accepted_key_of_the_head(arena);
+	test_insert_if_takes_a_key_expired_in_the_head(arena);
+	test_insert_if_takes_a_key_expired_over_a_live_copy(arena);
+	test_insert_if_leaves_a_refused_key_behind_the_head_alone(arena);
+	test_insert_if_promotes_an_accepted_key_behind_the_head(arena);
+	test_insert_if_takes_a_key_expired_behind_the_head(arena);
+	test_insert_if_fails_with_nothing_vacant(arena);
+	test_insert_if_fails_with_no_room_over_a_live_copy(arena);
 
 	free_arena(arena, ARENA_SIZE);
 

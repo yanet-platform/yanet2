@@ -127,6 +127,13 @@ translate them.
 - A session that finds every probed port taken is dropped, and nothing is
   recorded: a flow shared with another session would hand one client's
   return traffic to another. The drop is counted.
+- A port the probes found free may be taken by the time the packet records
+  its session. A client's packet writes its wan entry into a vacant slot
+  alone, and refreshes the entry on its tuple only where that entry is its
+  session's own: one of another session is left as it is, neither refreshed
+  nor restarted, and the packet is dropped as above. Another packet of the
+  same session, racing on a second worker, refreshes the entry the first one
+  wrote.
 - An empty pool drops the packet. Nothing is allocated from the IPv4 side.
 - Nothing keeps a client's external identity once its sessions are gone.
   The first version keeps no bindings, as the deviations from RFC 6146

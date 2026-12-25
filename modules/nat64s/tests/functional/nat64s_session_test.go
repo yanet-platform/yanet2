@@ -268,6 +268,85 @@ func Test_NAT64s_Session_WanEntryLeftAloneExpiresWithinTheSecond(t *testing.T) {
 	nat64s.requireMissed(t, remoteDatagram(t))
 }
 
+// Test_NAT64s_Session_WanTableFullDropsTheFirstPacket verifies that a first
+// packet finding no room in the wan table is dropped and records nothing.
+//
+// The wan table fills while the lan table has no layer to write to, so the
+// lan table keeps room for the late flow and the wan table alone stops it. A
+// full layer keeps its bucket locked for the caller: the packet releases it,
+// and the next one of its flow reaches the table again.
+func Test_NAT64s_Session_WanTableFullDropsTheFirstPacket(t *testing.T) {
+	// The first port of the flows, and a window wide enough to keep the
+	// port of each of them as the session's external one.
+	const firstPort = 1024
+
+	config := sessionConfig()
+	config.PortLo, config.PortHi = firstPort, firstPort+4*sessionMapIndexSize
+	nat64s := setupNAT64s(t, config)
+	client := netip.MustParseAddr(clientAddress)
+	remoteUnderPrefix := synthesized(nat64Prefix, remoteAddress)
+
+	// Each flow writes its wan entry and is dropped for the lan entry it
+	// cannot write: the flows take a wan slot each until none is left.
+	lan := nat64s.sessions.Tables()[0]
+	layer := takeLanLayerOff(nat64s)
+	frames := make([][]byte, 0, sessionMapIndexSize)
+	for offset := 0; offset < sessionMapIndexSize; offset++ {
+		frames = append(frames, udpFrame(t, client, remoteUnderPrefix, uint16(firstPort+offset), remotePort, nil))
+	}
+	allDropped(t, nat64s.lanRound(t, frames...), sessionMapIndexSize)
+	require.Equal(t, sessionMapIndexSize, entries(nat64s.sessions.Tables()[1]), "the wan table is full")
+	lan.Head.Set(layer)
+
+	late := udpFrame(t, client, remoteUnderPrefix, uint16(firstPort+sessionMapIndexSize), remotePort, nil)
+	for round := uint64(1); round <= 2; round++ {
+		allDropped(t, nat64s.lanRound(t, late), 1)
+		require.Equal(t, uint64(sessionMapIndexSize)+round, nat64s.moduleCounter(t, "nat64s_insert_failed"), "the round %d", round)
+	}
+	// The lan table has room: that the late flow is recorded nowhere is the
+	// wan table's doing.
+	require.Zero(t, entries(lan), "the late flow is recorded nowhere")
+	require.Equal(t, sessionMapIndexSize, entries(nat64s.sessions.Tables()[1]))
+}
+
+// Test_NAT64s_Session_WanEntryOfAnotherSessionIsLeftAlone verifies that a
+// packet finding its tuple held by another session leaves that entry as it is.
+//
+// The state is put in place between two rounds: another client's session on
+// the tuple while this client's lan entry still names it, as it stands once
+// another client's first packet took a tuple whose wan entry had expired. The
+// client's next datagram reaches the wan table without probing again, and is
+// dropped for the wan entry alone.
+func Test_NAT64s_Session_WanEntryOfAnotherSessionIsLeftAlone(t *testing.T) {
+	nat64s := setupNAT64s(t, sessionConfig())
+	oneOutput(t, nat64s.lanRound(t, clientDatagram(t)))
+
+	// The other client's session on the tuple, dated as this one's: a write
+	// that took the entry for its session's would land on it whole.
+	const otherPort = uint16(50001)
+	remote := netip.MustParseAddr(remoteAddress)
+	wan := nat64s.sessions.Tables()[1]
+	wanKey := wanKeyOf(clientPort, remote, remotePort, protocolUDP)
+	value := wanValue(wan, wanKey)
+	require.NotNil(t, value, "the wan entry")
+	value.CliPort = otherPort
+	value.Src6 = netip.MustParseAddr(otherClientAddress).As16()
+	foreign := *value
+
+	lan := nat64s.sessions.Tables()[0]
+	lanKey := lanKeyOf(netip.MustParseAddr(clientAddress), clientPort, synthesized(nat64Prefix, remoteAddress), remotePort, protocolUDP)
+	stored := lanValue(lan, lanKey)
+	require.NotNil(t, stored, "the lan entry")
+	// A copy, read again after the round.
+	lanBefore := *stored
+
+	nat64s.advanceTo(t, startTime.Add(time.Second))
+	allDropped(t, nat64s.lanRound(t, clientDatagram(t)), 1)
+	require.Equal(t, uint64(1), nat64s.moduleCounter(t, "nat64s_insert_failed"))
+	require.Equal(t, foreign, *wanValue(wan, wanKey), "the other session's entry is as it was")
+	require.Equal(t, lanBefore, *lanValue(lan, lanKey), "a packet dropped at its wan entry refreshes no lan entry")
+}
+
 // Test_NAT64s_Session_RetransmissionWithinTheSecondCompletesThePair verifies
 // that a retransmission within the second completes the pair again.
 //
