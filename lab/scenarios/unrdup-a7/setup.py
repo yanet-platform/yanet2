@@ -23,7 +23,11 @@ def l3b_cli(*args, document=None):
             json.dump(document, f)
             f.flush()
             args += ('--file', f.name)
-        command = [L3B_CLI, 'v2', *args, '--format', 'json']
+        command = [
+            L3B_CLI, 'v2', *args, '--format', 'json',
+            '--endpoint', 'grpcs://127.0.0.1:9443', '--ca', '/run/l3b/ca.pem',
+            '--client-cert', '/run/l3b/l3b-operator.pem', '--client-key', '/run/l3b/l3b-operator.key',
+        ]
         try:
             output = subprocess.check_output(command)
         except subprocess.CalledProcessError as error:
