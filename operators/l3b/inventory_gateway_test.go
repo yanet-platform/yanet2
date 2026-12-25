@@ -782,12 +782,22 @@ func Test_Gateway_L3BPolicyEvidenceBudget(t *testing.T) {
 
 type secondPolicyMismatch struct {
 	pb.L3BServiceClient
+	pending  bool
 	renewing bool
 	checked  []string
 }
 
 func (m *secondPolicyMismatch) GetServiceStatus(ctx context.Context, req *pb.GetServiceStatusRequest, opts ...grpc.CallOption) (*pb.GetServiceStatusResponse, error) {
 	result, err := m.L3BServiceClient.GetServiceStatus(ctx, req, opts...)
+	if err == nil && m.pending && len(req.Cursor) == 0 {
+		m.pending = false
+		result.Page.TargetPublication = []byte("next")
+		result.Page.Adoption = pb.Adoption_ADOPTION_PENDING
+		for _, worker := range result.Page.Workers {
+			worker.Adoption = pb.Adoption_ADOPTION_PENDING
+			worker.Publication = nil
+		}
+	}
 	if err == nil && m.renewing && len(req.Cursor) == 0 {
 		m.checked = append(m.checked, req.Name)
 		if req.Name == "parent-A2" {
@@ -839,6 +849,9 @@ func Test_Gateway_L3BSecondPolicyWithdrawal(t *testing.T) {
 	require.NoError(t, cycle("withdraw"))
 	require.NoError(t, cycle("announce"))
 	require.Positive(t, controller.LeaseUntil())
+	client.pending = true
+	require.NoError(t, cycle("renew"))
+	require.False(t, client.pending)
 	client.renewing = true
 	require.ErrorIs(t, cycle("withdraw"), op.ErrIncomplete)
 	require.Equal(t, []string{"parent-A1", "parent-A2"}, client.checked)
