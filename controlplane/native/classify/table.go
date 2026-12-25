@@ -155,6 +155,27 @@ func (m *cellCursor) Next(count int) []uint32 {
 	return run
 }
 
+// Read borrows a contiguous run, copying only across extent boundaries.
+func (m *cellCursor) Read(count int) []uint32 {
+	run := m.Next(count)
+	if len(run) == count {
+		return run
+	}
+	cells := make([]uint32, count)
+	for filled := copy(cells, run); filled < count; {
+		filled += copy(cells[filled:], m.Next(count-filled))
+	}
+	return cells
+}
+
+// Write copies consecutive words into the slice across extent boundaries.
+func (m *cellCursor) Write(words []uint32) {
+	for len(words) != 0 {
+		run := m.Next(len(words))
+		words = words[copy(run, words):]
+	}
+}
+
 // freeValueTable releases a table's cells and its memory context. It is safe
 // on a zeroed table.
 func freeValueTable(table *layout.ValueTable) {

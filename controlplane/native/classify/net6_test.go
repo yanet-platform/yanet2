@@ -151,7 +151,9 @@ func Test_PrepareNet6_MergedClasses(t *testing.T) {
 			require.Equal(t, compiled.Stage().MaxValue(), pending.Stage().MaxValue())
 			outputs := make([]uint32, compiled.Stage().MaxValue()+1)
 			for idx := range outputs {
-				outputs[idx] = uint32(idx % (1 + int(seed%5)))
+				// A uniform row must retain its nonzero class even
+				// when the entire join disappears.
+				outputs[idx] = uint32(1 + idx%(1+int(seed%5)))
 			}
 			require.NoError(t, pending.Commit(outputs))
 
@@ -162,6 +164,9 @@ func Test_PrepareNet6_MergedClasses(t *testing.T) {
 				}
 			}
 			if seed%5 == 0 {
+				require.Zero(t, merged.Rows)
+				require.Zero(t, merged.Columns)
+				require.Zero(t, merged.PageCount)
 				require.Zero(t, merged.Comb.Words.ElemLen)
 			}
 			classify.FreeNet6(merged)
@@ -182,7 +187,8 @@ func Test_PrepareNet6_ClassMap(t *testing.T) {
 		{name: "missing class", classes: []uint32{}, invalid: true},
 		{name: "largest direct class", classes: []uint32{classify.Net6RowMark - 1}},
 		{name: "row tag", classes: []uint32{classify.Net6RowMark}, invalid: true},
-		{name: "leaf tag", classes: []uint32{1 << 31}, invalid: true},
+		{name: "leaf tag", classes: []uint32{layout.Net6Leaf}, invalid: true},
+		{name: "child tag", classes: []uint32{layout.Net6Child}, invalid: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			memory := layOut(make([]byte, memorySize))

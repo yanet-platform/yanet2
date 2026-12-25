@@ -73,6 +73,8 @@ func appendEnds(keys []uint64, network classify.Net6Network, offset int) []uint6
 	return append(keys, from, from-1, to, to+1)
 }
 
+const net6PageSize = int(layout.Net6PageSize)
+
 // Net6Classes is a snapshot of the two interval indexes and join table
 // of a committed IPv6 network attribute.
 type Net6Classes struct {
@@ -86,7 +88,7 @@ type Net6Classes struct {
 // ReadNet6 reads a committed IPv6 network attribute.
 func ReadNet6(attr *layout.ClassifyAttrNet6) Net6Classes {
 	cells := sliceCells(&attr.Comb.Words)
-	size := int(attr.PageCount) * 128
+	size := int(attr.PageCount) * net6PageSize
 	if attr.WideClasses == 0 {
 		size /= 2
 	}
@@ -95,7 +97,7 @@ func ReadNet6(attr *layout.ClassifyAttrNet6) Net6Classes {
 		lo:          sliceCells(&attr.Lo.Words),
 		hiShift:     attr.HiShift,
 		loShift:     attr.LoShift,
-		stride:      (int(attr.Columns) + 127) / 128,
+		stride:      (int(attr.Columns) + net6PageSize - 1) / net6PageSize,
 		directory:   cells[size:],
 		pool:        cells[:size],
 		widePages:   attr.WidePages != 0,
@@ -106,14 +108,14 @@ func ReadNet6(attr *layout.ClassifyAttrNet6) Net6Classes {
 // net6Half follows an index to a direct value or the boundaries in a leaf.
 func net6Half(words []uint32, shift byte, key uint64) uint32 {
 	slot := words[key>>shift]
-	for slot >= 0xc0000000 {
+	for slot >= layout.Net6Child {
 		shift -= 8
-		slot = words[slot&0x3fffffff+uint32(byte(key>>shift))]
+		slot = words[slot&layout.Net6Offset+uint32(byte(key>>shift))]
 	}
-	if slot < 0x80000000 {
+	if slot < layout.Net6Leaf {
 		return slot
 	}
-	leaf := words[slot&0x3fffffff:]
+	leaf := words[slot&layout.Net6Offset:]
 	for idx := range 2 {
 		start := uint64(leaf[2*idx]) | uint64(leaf[2*idx+1])<<32
 		if key < start {
@@ -138,13 +140,13 @@ func (m Net6Classes) Class(key Net6Key) uint32 {
 	if value&classify.Net6RowMark == 0 {
 		return value
 	}
-	row := int(value &^ classify.Net6RowMark)
+	row := int(value & layout.Net6Offset)
 	column := int(net6Half(m.lo, m.loShift, key.Lo))
-	page := net6Entry(m.directory, row*m.stride+column/128, m.widePages)
-	pageWords := 128
+	page := net6Entry(m.directory, row*m.stride+column/net6PageSize, m.widePages)
+	pageWords := net6PageSize
 	if !m.wideClasses {
 		pageWords /= 2
 	}
 	start := len(m.pool) - (int(page)+1)*pageWords
-	return net6Entry(m.pool[start:], column%128, m.wideClasses)
+	return net6Entry(m.pool[start:], column%net6PageSize, m.wideClasses)
 }
