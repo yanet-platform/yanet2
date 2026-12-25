@@ -65,6 +65,10 @@ use syn::{DeriveInput, parse_macro_input};
 /// implementation, not the declaration. A type argument used only to identify
 /// an external key needs no shared representation of its own.
 ///
+/// The type is `AddressFree` too when every field is, so a `VSlice` of it
+/// resolves to a shared slice. A field that holds a relative pointer, such as a
+/// `ShmBox`, leaves the type without that trait.
+///
 /// ```
 /// use yanet_sdk::{ShmBox, ShmLayout};
 ///
@@ -183,9 +187,12 @@ pub fn derive_shm_layout(input: TokenStream) -> TokenStream {
 /// worker state, is a view of its own, nested in another. The view and its
 /// prepared type need no added trait bounds on their declarations. Mutable
 /// reference and slice payloads require `Copy + ShmLayout`, inferred
-/// recursively through `Option`, arrays and tuples. Shared references impose no
-/// `Copy` requirement on their referents. Copied fields require `Copy`. These
-/// bounds apply only to the generated `Open` implementation.
+/// recursively through `Option`, arrays and tuples. The record that
+/// `derive(Storage)` generates requires `Copy + AddressFree` of a slice's
+/// values, since the dataplane may map them at a second address. Shared
+/// references impose no `Copy` requirement on their referents. Copied fields
+/// require `Copy`. These bounds apply only to the generated `Open`
+/// implementation.
 ///
 /// For nested generic views or type aliases, add a struct attribute such as
 /// `#[open(bound(T: Copy + ShmLayout, U: Copy))]`. Its predicates extend only
@@ -271,7 +278,9 @@ pub fn derive_open(input: TokenStream) -> TokenStream {
 ///
 /// ```
 /// #![forbid(unsafe_code)]
-/// use yanet_sdk::{Batch, CommitCx, Cx, Module, PerWorker, Refusal, ShmLayout, Storage, Verdict};
+/// use yanet_sdk::{
+///     AddressFree, Batch, CommitCx, Cx, Module, PerWorker, Refusal, ShmLayout, Storage, Verdict,
+/// };
 ///
 /// #[derive(Clone, Copy, Default, ShmLayout)]
 /// #[repr(C)]
@@ -297,7 +306,7 @@ pub fn derive_open(input: TokenStream) -> TokenStream {
 /// }
 ///
 /// #[derive(Storage)]
-/// #[open(bound(T: Copy + ShmLayout))]
+/// #[open(bound(T: Copy + AddressFree))]
 /// pub struct Pair<'a, T> {
 ///     left: Slab<'a, T>,
 ///     right: Slab<'a, T>,
@@ -558,7 +567,9 @@ mod doctests {
     ///
     /// ```
     /// #![forbid(unsafe_code)]
-    /// use yanet_sdk::{Open, PerWorker, PrepareCx, RecordOf, Refusal, ShmLayout, Storage, VSlice};
+    /// use yanet_sdk::{
+    ///     AddressFree, Open, PerWorker, PrepareCx, RecordOf, Refusal, ShmLayout, Storage, VSlice,
+    /// };
     ///
     /// #[derive(Storage)]
     /// struct Child<'a, T> {
@@ -569,7 +580,7 @@ mod doctests {
     /// type Alias<'a, T> = Child<'a, T>;
     ///
     /// #[derive(Storage)]
-    /// #[open(bound(T: Copy + ShmLayout))]
+    /// #[open(bound(T: Copy + AddressFree))]
     /// struct Parent<'a, T> {
     ///     first: Child<'a, T>,
     ///     second: Alias<'a, T>,
@@ -593,7 +604,7 @@ mod doctests {
     ///     &parent.second
     /// }
     ///
-    /// fn prepare<'p, T: Copy + ShmLayout>(
+    /// fn prepare<'p, T: Copy + AddressFree>(
     ///     parents: &'p PerWorker<ParentStorage<T>>,
     ///     roots: &'p PerWorker<RootStorage>,
     ///     cx: &impl PrepareCx<'p>,
@@ -708,11 +719,11 @@ mod doctests {
     /// A bound in a where clause of the declaration is refused.
     ///
     /// ```compile_fail
-    /// use yanet_sdk::{ShmLayout, Storage};
+    /// use yanet_sdk::{AddressFree, Storage};
     /// #[derive(Storage)]
     /// struct Pool<'a, T>
     /// where
-    ///     T: Copy + ShmLayout,
+    ///     T: Copy + AddressFree,
     /// {
     ///     items: &'a mut [T],
     /// }
@@ -722,9 +733,9 @@ mod doctests {
     /// A bound on a parameter of the declaration is refused.
     ///
     /// ```compile_fail
-    /// use yanet_sdk::{ShmLayout, Storage};
+    /// use yanet_sdk::{AddressFree, Storage};
     /// #[derive(Storage)]
-    /// struct Pool<'a, T: Copy + ShmLayout> {
+    /// struct Pool<'a, T: Copy + AddressFree> {
     ///     items: &'a mut [T],
     /// }
     /// ```
@@ -807,13 +818,13 @@ mod doctests {
     ///
     /// ```
     /// #![forbid(unsafe_code)]
-    /// use yanet_sdk::{PerWorker, PrepareCx, Refusal, ShmLayout, Storage, VSlice};
+    /// use yanet_sdk::{AddressFree, PerWorker, PrepareCx, Refusal, Storage, VSlice};
     ///
     /// type Slot<'a, T> = &'a mut T;
     /// type Cells<'a, T> = &'a mut [T];
     ///
     /// #[derive(Storage)]
-    /// #[open(bound(T: Copy + ShmLayout, Cells<'a, T>: Send))]
+    /// #[open(bound(T: Copy + AddressFree, Cells<'a, T>: Send))]
     /// struct Pool<'a, T> {
     ///     slot: Slot<'a, T>,
     ///     cells: Cells<'a, T>,
@@ -823,7 +834,7 @@ mod doctests {
     ///     let _: (&T, &VSlice<T>) = (&pool.slot, &pool.cells);
     /// }
     ///
-    /// fn prepare<'p, T: Copy + ShmLayout + Send>(
+    /// fn prepare<'p, T: Copy + AddressFree + Send>(
     ///     pools: &'p PerWorker<PoolStorage<T>>,
     ///     cx: &impl PrepareCx<'p>,
     /// ) -> Result<PoolPrepared<'p, T>, Refusal> {
@@ -837,12 +848,12 @@ mod doctests {
     /// component above.
     ///
     /// ```compile_fail
-    /// use yanet_sdk::{ShmLayout, Storage};
+    /// use yanet_sdk::{AddressFree, Storage};
     ///
     /// type Cells<'a, T> = &'a mut [T];
     ///
     /// #[derive(Storage)]
-    /// #[open(bound(T: Copy + ShmLayout, for<'x> Cells<'a, T>: Send))]
+    /// #[open(bound(T: Copy + AddressFree, for<'x> Cells<'a, T>: Send))]
     /// struct Pool<'a, T> {
     ///     cells: Cells<'a, T>,
     /// }
@@ -1232,7 +1243,7 @@ mod doctests {
     /// or of a run of values in any number of blocks.
     ///
     /// ```
-    /// use yanet_sdk::{Open, PerWorker, PrepareCx, Refusal, ShmLayout, VSlice};
+    /// use yanet_sdk::{AddressFree, Open, PerWorker, PrepareCx, Refusal, ShmLayout, VSlice};
     ///
     /// #[derive(Open)]
     /// struct View<'cx, T> {
@@ -1247,7 +1258,7 @@ mod doctests {
     ///     let _: Option<ViewPrepared<'_, T>> = None;
     /// }
     ///
-    /// fn prepare<'p, T: Copy + ShmLayout>(
+    /// fn prepare<'p, T: Copy + AddressFree>(
     ///     slot: &'p PerWorker<T>,
     ///     fixed: &'p PerWorker<[T; 8]>,
     ///     slice: &'p PerWorker<[T]>,
@@ -1355,7 +1366,7 @@ mod doctests {
     /// imposing `'static` on a shared referent.
     ///
     /// ```
-    /// use yanet_sdk::{Open, ShmLayout};
+    /// use yanet_sdk::{AddressFree, Open, ShmLayout};
     ///
     /// #[derive(Clone, Copy, ShmLayout)]
     /// #[repr(C)]
@@ -1377,7 +1388,7 @@ mod doctests {
     /// type Cells<'cx, T> = &'cx mut [Cell<T>];
     ///
     /// #[derive(Open)]
-    /// #[open(bound(T: Copy + ShmLayout))]
+    /// #[open(bound(T: Copy + AddressFree))]
     /// struct Parent<'cx, T, U> {
     ///     storage: View<'cx, T>,
     ///     extra: Cells<'cx, T>,
@@ -1394,7 +1405,7 @@ mod doctests {
     /// }
     ///
     /// fn is_open<P: Open>() {}
-    /// fn supported<'p, T: Copy + ShmLayout, U>(_: &'p U) {
+    /// fn supported<'p, T: Copy + AddressFree, U>(_: &'p U) {
     ///     is_open::<ViewPrepared<'p, T>>();
     ///     is_open::<ParentPrepared<'p, T, U>>();
     ///     is_open::<WrappedPrepared<'p, T, 2>>();

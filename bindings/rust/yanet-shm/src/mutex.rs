@@ -9,7 +9,7 @@ use core::{
 };
 
 use crate::{
-    shm::ShmLayout,
+    shm::{AddressFree, ShmLayout},
     spinlock::{Spinlock, SpinlockGuard},
 };
 
@@ -111,6 +111,10 @@ unsafe impl<T> Sync for Mutex<T> where T: Copy + ShmLayout + Send {}
 // payload; padding is never accessed as data, and the whole value has the
 // payload's permitted alignment.
 unsafe impl<T> ShmLayout for Mutex<T> where T: Copy + ShmLayout {}
+
+// SAFETY: the lock word is an atomic, which orders its holders through each of
+// its addresses, and the payload names no other memory.
+unsafe impl<T> AddressFree for Mutex<T> where T: Copy + AddressFree {}
 
 /// An exclusive borrow that releases the mutex when dropped.
 ///

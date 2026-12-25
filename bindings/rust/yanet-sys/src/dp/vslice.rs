@@ -4,7 +4,10 @@
 
 use core::{marker::PhantomData, ptr::NonNull};
 
-use yanet_shm::{rel::RelPtr, shm::ShmLayout};
+use yanet_shm::{
+    rel::RelPtr,
+    shm::{AddressFree, ShmLayout},
+};
 
 use crate::{
     bindings,
@@ -40,17 +43,21 @@ pub struct VMapExtent {
 /// preparation reads one address and a length, so an element lookup is the
 /// same.
 ///
-/// The values hold no relative pointers, raw pointers or owned blocks, as a
-/// range they open over lies at other addresses than the blocks behind it:
-/// they are plain `Copy + ShmLayout` values. A `ShmBox<[T]>` keeps values in
-/// one block of their own when they need that.
+/// The values are [`AddressFree`]: they hold no relative pointers, raw pointers
+/// or owned blocks, as a range they open over lies at other addresses than the
+/// blocks behind it. A `ShmBox<[T]>` keeps values in one block of their own
+/// when they need that.
 ///
 /// A record placed for a worker, as by [`PerWorker`](crate::dp::PerWorker),
 /// holds its own descriptor, so each worker's values are its own. Its handle
 /// is a [`WorkerSlice`], which opens to `&mut [T]`, and claims the blocks
 /// behind the range, so two handles over one block refuse the generation even
-/// when the dataplane maps them at distinct addresses. A descriptor in a
-/// configuration resolves to a shared `&[T]` with [`VSlice::resolve`].
+/// when the dataplane maps them at distinct addresses. Its values are plain
+/// `Copy` ones.
+///
+/// A descriptor in a configuration or object resolves to a `&[T]` that every
+/// worker shares, with [`VSlice::resolve`]. Its values may hold atomics and
+/// mutexes, which the workers change together.
 ///
 /// Preparation refuses the generation with `EINVAL` for a descriptor whose
 /// blocks do not hold its values, and for one of values without an address,
@@ -67,17 +74,14 @@ pub struct VSlice<T> {
     abs_view: *mut T,
 }
 
-impl<T> VSlice<T>
-where
-    T: Copy + ShmLayout,
-{
+impl<T> VSlice<T> {
     /// The values of a configuration's descriptor for the context's prepared
     /// value, shared by every worker.
     ///
     /// The prepared value keeps the slice, which claims nothing: the values
-    /// are frozen with the configuration. Refuses the generation with
-    /// `EINVAL` for a descriptor whose blocks do not hold its values or whose
-    /// values have no address.
+    /// are frozen with the configuration, except for atomics and what a mutex
+    /// guards. Refuses the generation with `EINVAL` for a descriptor whose
+    /// blocks do not hold its values or whose values have no address.
     ///
     /// ```
     /// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, Refusal, VSlice, Verdict};
@@ -113,7 +117,7 @@ where
     #[inline]
     pub fn resolve<'p>(&'p self, cx: &impl PrepareCx<'p>) -> Result<&'p [T], Refusal>
     where
-        T: Sync,
+        T: AddressFree + Sync,
     {
         // The table of blocks lies outside the descriptor the reference
         // covers, so the reads go through the mapping's root.
@@ -124,8 +128,11 @@ where
         let (first, len) = unsafe { Self::lend(record) }?;
         // SAFETY: as many aligned values as the length, written by the
         // control plane before publication and frozen with the configuration
-        // for `'p`. No handle lends them, as a configuration's descriptor is
-        // no worker's record. An empty run is a dangling, aligned address.
+        // for `'p`, except through a shared reference, which `Sync` values
+        // allow from every worker. They work at the range's address as in
+        // their blocks (`AddressFree`). No handle lends them, as a
+        // configuration's descriptor is no worker's record. An empty run is a
+        // dangling, aligned address.
         Ok(unsafe { core::slice::from_raw_parts(first.as_ptr(), len) })
     }
 
@@ -205,25 +212,25 @@ where
 // SAFETY: frozen relative pointers, an unsigned count and a raw pointer, which
 // accept every bit pattern, with word alignment and no drop. The blocks belong
 // to the descriptor, and its values cannot own further storage.
-unsafe impl<T> ShmLayout for VSlice<T> where T: Copy + ShmLayout {}
+unsafe impl<T> ShmLayout for VSlice<T> where T: AddressFree {}
 
 // SAFETY: the descriptor is frozen. A worker's record opens to that worker
 // alone, and a call cannot leave the worker's thread. A configuration's values
 // are shared only with `Sync` values. The values can move from the
 // initializing thread to the worker.
-unsafe impl<T> Sync for VSlice<T> where T: Copy + ShmLayout + Send {}
+unsafe impl<T> Sync for VSlice<T> where T: AddressFree + Send {}
 
 // SAFETY: the descriptor is addresses and a length and touches nothing by
 // itself. Its values move to the worker that opens them, so it moves only when
 // they can.
-unsafe impl<T> Send for VSlice<T> where T: Copy + ShmLayout + Send {}
+unsafe impl<T> Send for VSlice<T> where T: AddressFree + Send {}
 
 // SAFETY: preparation reads the frozen words of the descriptor and of its
 // table of blocks through raw pointers and touches nothing else. The handle
 // claims every block it lends.
 unsafe impl<T> Record for VSlice<T>
 where
-    T: Copy + ShmLayout,
+    T: Copy + AddressFree,
 {
     type Prepared<'p> = WorkerSlice<'p, T>;
 

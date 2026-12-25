@@ -1,8 +1,8 @@
 //! `#[derive(ShmLayout)]`.
 
-use proc_macro2::TokenStream;
+use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote, quote_spanned};
-use syn::{Data, DataEnum, DeriveInput, Fields, Generics, Ident, LitInt, spanned::Spanned};
+use syn::{Data, DataEnum, DeriveInput, Fields, Generics, Ident, Lifetime, LitInt, Type, spanned::Spanned};
 
 /// Checks the representation: `C`, optionally with alignments, which it
 /// returns; the expansion bounds each by the maximum shared-memory alignment.
@@ -57,6 +57,33 @@ fn bind_generics(input: &DeriveInput) -> syn::Result<Generics> {
     Ok(bound)
 }
 
+/// Implements `AddressFree` for the type where every one of its fields does.
+///
+/// The bounds name a lifetime no field has. The compiler refuses a bound
+/// without parameters that does not hold, but leaves one over a lifetime to
+/// whoever asks for the trait. So a type that holds a relative pointer still
+/// derives its layout and is only not address-free.
+fn expand_address_free<'a>(
+    ty: &TokenStream,
+    layout: &Generics,
+    fields: impl Iterator<Item = &'a Type>,
+    p: &TokenStream,
+) -> TokenStream {
+    let mut generics = layout.clone();
+    let any = Lifetime::new("'__any", Span::mixed_site());
+    for field in fields {
+        generics.make_where_clause().predicates.push(syn::parse_quote_spanned! {
+            field.span()=> for<#any> #field: #p::AddressFree
+        });
+    }
+    let (impl_generics, _, where_clause) = generics.split_for_impl();
+    quote! {
+        // SAFETY: the fields hold no relative pointer (the bounds), and the
+        // type adds only padding and the tag of an enum to them.
+        unsafe impl #impl_generics #p::AddressFree for #ty #where_clause {}
+    }
+}
+
 pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     let name = &input.ident;
     let data = match &input.data {
@@ -95,6 +122,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     }
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let ty = quote!(#name #ty_generics);
+    let address_free = expand_address_free(&ty, &generics, fields.named.iter().map(|field| &field.ty), &p);
 
     let bounds = fields.named.iter().map(|field| {
         let field_ty = &field.ty;
@@ -146,6 +174,8 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         // every alignment hint of the repr is bounded likewise, so the struct
         // is too. Padding is never accessed as data.
         unsafe impl #impl_generics #p::ShmLayout for #ty #where_clause {}
+
+        #address_free
     })
 }
 
@@ -226,6 +256,7 @@ fn expand_enum(input: &DeriveInput, data: &DataEnum) -> syn::Result<TokenStream>
 
     let mut tags = Vec::new();
     let mut bounds = Vec::new();
+    let mut held = Vec::new();
     for variant in &data.variants {
         let ident = &variant.ident;
         let fields: Vec<_> = match &variant.fields {
@@ -250,10 +281,12 @@ fn expand_enum(input: &DeriveInput, data: &DataEnum) -> syn::Result<TokenStream>
             bounds.push(quote_spanned! {ty.span()=>
                 __field_is_shm_layout::<#ty>();
             });
+            held.push(ty);
         }
     }
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let enum_ty = quote!(#name #ty_generics);
+    let address_free = expand_address_free(&enum_ty, &generics, held.into_iter(), &p);
     let variant_tags = data.variants.iter().map(|variant| &variant.ident);
     let count = data.variants.len();
 
@@ -313,5 +346,7 @@ fn expand_enum(input: &DeriveInput, data: &DataEnum) -> syn::Result<TokenStream>
         // its producers write, which are the variants' tags, and for zero
         // (asserted above). Padding is never accessed as data.
         unsafe impl #impl_generics #p::ShmLayout for #enum_ty #where_clause {}
+
+        #address_free
     })
 }

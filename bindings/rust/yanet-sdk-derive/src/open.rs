@@ -100,28 +100,32 @@ fn ungroup(ty: &Type) -> &Type {
 }
 
 /// Infers payload bounds only where the field syntax names worker memory.
-fn bound_payloads(ty: &Type, sdk: &Ident, generics: &mut Generics) {
+///
+/// The values of a slice take the given trait: a record stores a descriptor,
+/// whose values the dataplane may map at a second address, and a view only
+/// borrows them.
+fn bound_payloads(ty: &Type, sdk: &Ident, values: &TokenStream, generics: &mut Generics) {
     let ty = ungroup(ty);
     match ty {
         Type::Reference(reference) if reference.mutability.is_some() => {
-            let payload = match ungroup(&reference.elem) {
-                Type::Slice(slice) => &*slice.elem,
-                payload => payload,
+            let predicate = match ungroup(&reference.elem) {
+                Type::Slice(slice) => {
+                    let payload = &slice.elem;
+                    syn::parse_quote!(#payload: ::core::marker::Copy + #values)
+                }
+                payload => syn::parse_quote!(#payload: ::core::marker::Copy + #sdk::ShmLayout),
             };
-            generics
-                .make_where_clause()
-                .predicates
-                .push(syn::parse_quote!(#payload: ::core::marker::Copy + #sdk::ShmLayout));
+            generics.make_where_clause().predicates.push(predicate);
         }
-        Type::Array(array) => bound_payloads(&array.elem, sdk, generics),
+        Type::Array(array) => bound_payloads(&array.elem, sdk, values, generics),
         Type::Tuple(tuple) => {
             for elem in &tuple.elems {
-                bound_payloads(elem, sdk, generics);
+                bound_payloads(elem, sdk, values, generics);
             }
         }
         Type::Path(_) if optional(ty) => {
             for ty in type_arguments(ty) {
-                bound_payloads(ty, sdk, generics);
+                bound_payloads(ty, sdk, values, generics);
             }
         }
         _ => {}
@@ -408,7 +412,7 @@ pub fn expand(input: &DeriveInput, derive: Derive) -> syn::Result<TokenStream> {
                     to: &Lifetime::new("'static", span),
                 }
                 .visit_type_mut(&mut lent);
-                bound_payloads(&lent, &sdk, &mut record_bounds);
+                bound_payloads(&lent, &sdk, &quote!(#sdk::AddressFree), &mut record_bounds);
             } else {
                 let doc = format!("Copied to {viewed} at preparation.");
                 record_fields.push(quote!(#[doc = #doc] #field_vis #prefix #field_ty));
@@ -422,7 +426,7 @@ pub fn expand(input: &DeriveInput, derive: Derive) -> syn::Result<TokenStream> {
         let (stored, value, about) = match handle {
             Some((stored, about)) => {
                 if object.is_none() {
-                    bound_payloads(&ty, &sdk, &mut generics);
+                    bound_payloads(&ty, &sdk, &quote!(#sdk::ShmLayout), &mut generics);
                 }
                 claims.push(quote!(#private::Open::claims(&self.#member, claim);));
                 (stored, quote!(unsafe { #private::Open::open(#binding) }), about)

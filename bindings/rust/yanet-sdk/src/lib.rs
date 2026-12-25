@@ -165,7 +165,7 @@ pub use yanet_shm::{
     mutex::{Mutex, MutexGuard},
     rel::ShmBox,
     resolve::{Graph, Resolve},
-    shm::ShmLayout,
+    shm::{AddressFree, ShmLayout},
 };
 pub use yanet_sys::{
     classify::{
@@ -197,7 +197,7 @@ pub mod prelude {
 /// Paths the derive expands to; not part of the API.
 #[doc(hidden)]
 pub mod __private {
-    pub use yanet_shm::shm::{MAX_ALIGN, ShmLayout};
+    pub use yanet_shm::shm::{AddressFree, MAX_ALIGN, ShmLayout};
     pub use yanet_sys::dp::{ObjectRef, Open, Record, View};
 }
 
@@ -261,6 +261,69 @@ mod doctests {
     /// }
     /// ```
     struct PerWorkerVSliceEdgeRefused;
+
+    /// A shared run of values refuses owned edges, also those inside a struct:
+    /// an edge names its block relative to its own address, which the range
+    /// changes.
+    ///
+    /// ```compile_fail,E0277
+    /// use yanet_sdk::{ShmBox, ShmLayout, VSlice};
+    /// #[derive(ShmLayout)]
+    /// #[repr(C)]
+    /// struct Row {
+    ///     cells: ShmBox<[u64]>,
+    /// }
+    /// #[derive(ShmLayout)]
+    /// #[repr(C)]
+    /// struct Config {
+    ///     rows: VSlice<Row>,
+    /// }
+    /// ```
+    struct SharedVSliceEdgeRefused;
+
+    /// A shared run accepts state that workers change together, atomics and
+    /// mutexes, inside structs, enums and generic types too.
+    ///
+    /// ```
+    /// #![forbid(unsafe_code)]
+    /// use core::sync::atomic::AtomicU32;
+    ///
+    /// use yanet_sdk::{AddressFree, Mutex, PrepareCx, Refusal, ShmLayout, VSlice};
+    /// #[derive(ShmLayout)]
+    /// #[repr(C)]
+    /// enum Owner {
+    ///     Free,
+    ///     Worker { index: AtomicU32 },
+    /// }
+    /// #[derive(ShmLayout)]
+    /// #[repr(C)]
+    /// struct Row<T> {
+    ///     lock: AtomicU32,
+    ///     owner: Owner,
+    ///     words: [T; 4],
+    /// }
+    /// #[derive(ShmLayout)]
+    /// #[repr(C)]
+    /// struct Config {
+    ///     rows: VSlice<Row<AtomicU32>>,
+    ///     totals: VSlice<Mutex<[u64; 2]>>,
+    /// }
+    /// fn open<'p>(config: &'p Config, cx: &impl PrepareCx<'p>) -> Result<(), Refusal> {
+    ///     let _: &'p [Row<AtomicU32>] = config.rows.resolve(cx)?;
+    ///     let _: &'p [Mutex<[u64; 2]>] = config.totals.resolve(cx)?;
+    ///     Ok(())
+    /// }
+    /// fn generic<'p, T>(
+    ///     rows: &'p VSlice<Row<T>>,
+    ///     cx: &impl PrepareCx<'p>,
+    /// ) -> Result<&'p [Row<T>], Refusal>
+    /// where
+    ///     T: AddressFree + Sync,
+    /// {
+    ///     rows.resolve(cx)
+    /// }
+    /// ```
+    struct SharedVSliceAtomicsAccepted;
 
     /// A per-worker region accepts plain values.
     ///
