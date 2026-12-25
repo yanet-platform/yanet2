@@ -4,6 +4,11 @@ package classify
 
 import "slices"
 
+// foldID folds a numeric identifier into a list's hash.
+func foldID(hash, id uint32) uint32 {
+	return hash*31 + id
+}
+
 // groupRules returns the group of every rule, numbering the distinct item
 // lists in the order they first appear, and the first rule of every
 // group. An absent rule has no group.

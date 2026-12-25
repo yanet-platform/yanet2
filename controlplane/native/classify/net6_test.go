@@ -209,6 +209,38 @@ func Test_PrepareNet6_ClassMap(t *testing.T) {
 	}
 }
 
+// Test_PrepareNet6_MergedRows verifies that duplicate and constant rows
+// leave the page numbers of distinct rows intact when all columns survive.
+func Test_PrepareNet6_MergedRows(t *testing.T) {
+	rules := []classify.Net6Rule{
+		{Networks: []classify.Net6Network{net6Network(1, 64, 1, 64)}},
+		{Networks: []classify.Net6Network{net6Network(2, 64, 1, 64)}},
+		{Networks: []classify.Net6Network{net6Network(3, 64, 1, 64)}},
+		{Networks: []classify.Net6Network{net6Network(4, 64, 2, 64)}},
+	}
+	memory := layOut(make([]byte, memorySize))
+	attr := alloc[layout.ClassifyAttrNet6](memory)
+	pending, err := classify.PrepareNet6(rules, attr, &memory.Entity, "net6")
+	require.NoError(t, err)
+	stage := pending.Stage()
+	outputs := make([]uint32, stage.MaxValue()+1)
+	for idx, group := range stage.RuleGroups() {
+		outputs[stage.Group(group)[0]] = []uint32{7, 7, 0, 1 << 16}[idx]
+	}
+	require.NoError(t, pending.Commit(outputs))
+	defer classify.FreeNet6(attr)
+	require.EqualValues(t, 2, attr.Rows)
+	require.EqualValues(t, 3, attr.Columns)
+	require.EqualValues(t, 2, attr.PageCount)
+	classes := classifytest.ReadNet6(attr)
+	for high, row := range [][3]uint32{{}, {0, 7, 0}, {0, 7, 0}, {}, {0, 0, 1 << 16}} {
+		for low, want := range row {
+			key := classifytest.Net6Key{Hi: uint64(high), Lo: uint64(low)}
+			require.Equal(t, want, classes.Class(key), "address %v", key)
+		}
+	}
+}
+
 // Test_PrepareNet6_MergedPages verifies that each pair of rows and
 // columns becomes one representative, including the last partial page.
 func Test_PrepareNet6_MergedPages(t *testing.T) {

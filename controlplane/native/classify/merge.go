@@ -123,6 +123,17 @@ func numberColumns(representatives []uint32) partition {
 	return result
 }
 
+// Project keeps the representative columns in place. Their ascending
+// order ensures each source is read before it can be overwritten.
+func (m partition) Project(row []uint32) []uint32 {
+	if len(row) != len(m.First) {
+		for column, original := range m.First {
+			row[column] = row[original]
+		}
+	}
+	return row[:len(m.First)]
+}
+
 // Representatives replaces compact numbers with the original inputs
 // so the downstream table keeps its existing numbering.
 func (m partition) Representatives() []uint32 {
@@ -145,11 +156,11 @@ func RowRepresentatives(table *layout.ValueTable, outputs []uint32) []uint32 {
 // place before comparison.
 func ColumnRepresentatives(table *layout.ValueTable, outputs []uint32) []uint32 {
 	cursor := jointCursor(table, outputs)
-	rows := make([][]uint32, table.VDim)
-	for idx := range rows {
-		rows[idx] = cursor.Read(int(table.HDim))
+	var intersection classIntersection
+	for range table.VDim {
+		intersection.Add(cursor.Read(int(table.HDim)))
 	}
-	return IntersectClasses(rows...)
+	return intersection.First
 }
 
 // MergeJoint merges interchangeable inputs of a network joint before
@@ -166,12 +177,7 @@ func MergeJoint(table *layout.ValueTable, outputs []uint32) ([]uint32, []uint32)
 	// can never overtake a cell that still needs to be read.
 	cells := cellSlice(&table.Values)
 	for number, row := range rows {
-		if len(horizontal.First) != len(row) {
-			for column, original := range horizontal.First {
-				row[column] = row[original]
-			}
-		}
-		rows[number] = row[:len(horizontal.First)]
+		rows[number] = horizontal.Project(row)
 	}
 	commitSliceRows(newCellCursor(cells), rows)
 	table.VDim, table.HDim = uint32(len(vertical.First)), uint32(len(horizontal.First))

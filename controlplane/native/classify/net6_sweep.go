@@ -7,78 +7,56 @@ import (
 	"slices"
 )
 
-// treeNet is a masked network as the sweep reads it: the high and the
-// low intervals it covers, the network it is, and the nearest network of
-// its high interval enclosing its low one.
+// treeNet links a network to the enclosing low prefix with the same
+// high span. Enclosing prefixes precede their children.
 type treeNet struct {
-	Hi       intervalSpan
-	Lo       intervalSpan
-	Net      uint32
-	LoParent uint32
+	Hi, Lo        intervalSpan
+	Net, LoParent uint32
 }
 
-// sweepLevel is an entered high interval: its networks and the first
-// class it made.
-type sweepLevel struct {
-	First      uint32
-	End        uint32
-	FirstClass uint32
-}
-
-// net6Class is a set of networks covering a cell: the networks of its
-// parent class plus a tree network and the networks of its high interval
-// enclosing it. Region is numbered when the sweep first writes the
-// class; Child is the class the parent moved into under the network
-// applied last.
+// net6Class extends a parent set by one network and its enclosing low
+// prefixes. Only sets reached by an address receive a region number.
 type net6Class struct {
-	Parent uint32
-	Net    uint32
-	Region uint32
-	Child  uint32
+	Parent, Net, Region uint32
+	Child               uint32
 }
 
-// net6Sweep walks the high intervals of the networks, nested ones
-// inside, keeping the class of every low class.
-//
-// Class 0 is the empty set. While no entered network has a partial low
-// half every low class shares the uniform class; otherwise the vector
-// holds the class of every low class, and only the ones under the levels
-// entered since it was filled may hold another class than the uniform.
+// net6Sweep keeps the geometry and the numbering from the first pass.
+// Each pass borrows the same stack and column buffer.
 type net6Sweep struct {
-	// Nets holds the masked networks, the enclosing intervals first.
-	Nets      []treeNet
-	LoClasses []uint32
-	LoCount   uint32
-	// Columns is the count of low classes, the width of a table row.
-	Columns uint32
-	// Levels holds the entered high intervals, the innermost last.
-	Levels      []sweepLevel
-	Uniform     uint32
-	VectorLevel uint32
-	Vector      []uint32
-	// Moved counts the low intervals under the levels from the vector
-	// one.
-	Moved       uint32
-	Classes     classList[net6Class]
-	RegionCount uint32
-	RowCount    uint32
+	net6Walk
+	Nets                  []treeNet
+	High, Low             []uint32
+	Rows, Vector          []uint32
+	Levels                []sweepLevel
+	Classes               classList[net6Class]
+	RegionCount, RowCount uint32
 }
 
-func newNet6Sweep(nets []network6, hiSpans, loSpans []intervalSpan, lo *intervals[uint64]) *net6Sweep {
+type sweepLevel struct {
+	First, End, FirstClass uint32
+}
+
+// net6Walk tracks the nested high prefixes in one pass. The first
+// partial low prefix turns the uniform class into a vector of columns.
+type net6Walk struct {
+	Uniform, VectorLevel, Moved uint32
+	NextClass                   uint32
+}
+
+func newNet6Sweep(hi, lo intervals[uint64]) *net6Sweep {
 	m := &net6Sweep{
-		Nets:      make([]treeNet, 0, len(nets)),
-		LoClasses: lo.Classes,
-		LoCount:   uint32(len(lo.Starts)),
-		Columns:   lo.ClassCount,
-		Vector:    make([]uint32, lo.ClassCount),
+		Nets:        make([]treeNet, len(hi.Spans)),
+		High:        hi.Classes,
+		Low:         lo.Classes,
+		Rows:        make([]uint32, hi.ClassCount),
+		Vector:      make([]uint32, lo.ClassCount),
+		RegionCount: 1,
 	}
-	for idx, net := range nets {
-		if !net.IsAny() {
-			m.Nets = append(m.Nets, treeNet{Hi: hiSpans[idx], Lo: loSpans[idx], Net: uint32(idx)})
-		}
+	m.Classes.Add(net6Class{Parent: none, Net: none})
+	for idx := range m.Nets {
+		m.Nets[idx] = treeNet{Hi: hi.Spans[idx], Lo: lo.Spans[idx], Net: uint32(idx)}
 	}
-	// Enclosing intervals precede the ones they enclose: first ascending,
-	// end descending, the high half first.
 	slices.SortFunc(m.Nets, func(left, right treeNet) int {
 		return cmp.Or(
 			cmp.Compare(left.Hi.First, right.Hi.First),
@@ -87,8 +65,6 @@ func newNet6Sweep(nets []network6, hiSpans, loSpans []intervalSpan, lo *interval
 			cmp.Compare(right.Lo.End, left.Lo.End),
 		)
 	})
-	// The nearest low interval enclosing a network of a high interval is
-	// the previous network or one of the networks enclosing it.
 	for idx := range m.Nets {
 		parent := none
 		if idx > 0 && m.Nets[idx-1].Hi == m.Nets[idx].Hi {
@@ -102,28 +78,27 @@ func newNet6Sweep(nets []network6, hiSpans, loSpans []intervalSpan, lo *interval
 	return m
 }
 
-// partial reports whether a network leaves part of the low half out.
-func (m *net6Sweep) partial(net *treeNet) bool {
-	return net.Lo.First != 0 || net.Lo.End != m.LoCount
-}
-
-// newClass adds the class of a parent class plus a network; the classes
-// stay below the row mark.
+// newClass visits parent/network pairs in the same order on every
+// pass. Only the child cache belongs to the current walk.
 func (m *net6Sweep) newClass(parent, net uint32) (uint32, error) {
-	if m.Classes.Count == Net6RowMark {
-		return none, errNet6Classes
+	number := m.NextClass
+	if number == m.Classes.Count {
+		if number == Net6RowMark {
+			return none, errNet6Classes
+		}
+		m.Classes.Add(net6Class{Parent: parent, Net: net, Region: none})
+	} else {
+		m.Classes.Get(number).Child = 0
 	}
-	return m.Classes.Add(net6Class{Parent: parent, Net: net, Region: none}), nil
+	m.NextClass++
+	return number, nil
 }
 
-// move moves the low classes of the low intervals from up to to into
-// the classes of a network of the level entered last. A low class
-// repeats only in the gaps around a nested low interval, where the
-// innermost network is the same, so one the level already moved keeps
-// its class.
+// move visits the gaps between nested low prefixes. A column repeated
+// on both sides of a gap moves just once at this level.
 func (m *net6Sweep) move(net, from, to, firstClass uint32) error {
-	for idx := from; idx < to; idx++ {
-		class := &m.Vector[m.LoClasses[idx]]
+	for _, column := range m.Low[from:to] {
+		class := &m.Vector[column]
 		if *class >= firstClass {
 			continue
 		}
@@ -140,34 +115,34 @@ func (m *net6Sweep) move(net, from, to, firstClass uint32) error {
 	return nil
 }
 
-// Push enters the high interval of the networks from first: every low
-// class under them moves into a class of its own for the level, the
-// class of the innermost network over it. The networks nested in one
-// follow it, so a network moves the gaps between the networks directly
-// nested in it.
-func (m *net6Sweep) Push(first uint32) error {
-	level := sweepLevel{First: first, End: first, FirstClass: m.Classes.Count}
-	partial := false
+// fillNet6 doubles the initialized prefix of a nonempty row with each
+// copy. The last copy stops at the end of the row.
+func fillNet6(cells []uint32, value uint32) {
+	cells[0] = value
+	for filled := 1; filled < len(cells); filled *= 2 {
+		copy(cells[filled:], cells[:filled])
+	}
+}
+
+// push moves every covered column into its innermost matching prefix.
+func (m *net6Sweep) push(first uint32) error {
+	level := sweepLevel{First: first, End: first + 1, FirstClass: m.NextClass}
 	for level.End < uint32(len(m.Nets)) && m.Nets[level.End].Hi == m.Nets[first].Hi {
-		if m.partial(&m.Nets[level.End]) {
-			partial = true
-		}
 		level.End++
 	}
 	depth := uint32(len(m.Levels))
 	m.Levels = append(m.Levels, level)
-	if m.VectorLevel == none && partial {
-		for column := range m.Vector {
-			m.Vector[column] = m.Uniform
+	if m.VectorLevel == none {
+		// At most one distinct network can cover the entire low half.
+		low := m.Nets[first].Lo
+		if level.End == first+1 && low.First == 0 && low.End == uint32(len(m.Low)) {
+			uniform, err := m.newClass(m.Uniform, first)
+			m.Uniform = uniform
+			return err
 		}
+		fillNet6(m.Vector, m.Uniform)
 		m.VectorLevel = depth
 		m.Moved = 0
-	}
-	if m.VectorLevel == none {
-		// The only network of the level covers the whole low half.
-		uniform, err := m.newClass(m.Uniform, first)
-		m.Uniform = uniform
-		return err
 	}
 
 	for net := first; net < level.End; net++ {
@@ -194,9 +169,8 @@ func (m *net6Sweep) Push(first uint32) error {
 	return nil
 }
 
-// Pop leaves the innermost level: every low class it moved returns to
-// the parent of its class.
-func (m *net6Sweep) Pop() {
+// pop restores the parent class of each column moved by this level.
+func (m *net6Sweep) pop() {
 	depth := uint32(len(m.Levels) - 1)
 	level := m.Levels[depth]
 	m.Levels = m.Levels[:depth]
@@ -205,7 +179,6 @@ func (m *net6Sweep) Pop() {
 		return
 	}
 	if m.VectorLevel == depth {
-		// The vector dies with the level that filled it.
 		m.VectorLevel = none
 		return
 	}
@@ -216,7 +189,7 @@ func (m *net6Sweep) Pop() {
 		span := m.Nets[net].Lo
 		m.Moved -= span.End - span.First
 		for idx := span.First; idx < span.End; idx++ {
-			class := &m.Vector[m.LoClasses[idx]]
+			class := &m.Vector[m.Low[idx]]
 			if *class >= level.FirstClass {
 				*class = m.Classes.Get(*class).Parent
 			}
@@ -224,7 +197,6 @@ func (m *net6Sweep) Pop() {
 	}
 }
 
-// region numbers a class the first time the sweep writes it.
 func (m *net6Sweep) region(class uint32) uint32 {
 	region := &m.Classes.Get(class).Region
 	if *region == none {
@@ -234,84 +206,83 @@ func (m *net6Sweep) region(class uint32) uint32 {
 	return *region
 }
 
-// writeRow numbers the regions of a split row in traversal order. On the
-// first pass the caller needs only their numbers and supplies no cells.
-func (m *net6Sweep) writeRow(cells, values []uint32) {
-	if uint64(m.Moved)*8 >= uint64(m.Columns) {
-		for column, class := range m.Vector {
-			region := m.region(class)
-			if cells != nil {
-				cells[column] = values[region]
-			}
+// fillRow numbers regions on the first pass and writes their final
+// values on later passes. Sparse rows only need to patch the exceptions.
+func (m *net6Sweep) fillRow(cells, values []uint32) {
+	set := func(column uint32) {
+		region := m.region(m.Vector[column])
+		if cells != nil {
+			cells[column] = values[region]
+		}
+	}
+	if uint64(m.Moved)*8 >= uint64(len(m.Vector)) {
+		for column := range m.Vector {
+			set(uint32(column))
 		}
 		return
 	}
 	uniform := m.region(m.Uniform)
-	for column := range cells {
-		cells[column] = values[uniform]
+	if cells != nil {
+		fillNet6(cells, values[uniform])
 	}
-	for depth := uint32(len(m.Levels)); depth > m.VectorLevel; {
-		depth--
-		level := m.Levels[depth]
-		for net := level.First; net < level.End; net++ {
-			if m.Nets[net].LoParent != none {
-				continue
-			}
-			span := m.Nets[net].Lo
-			for idx := span.First; idx < span.End; idx++ {
-				column := m.LoClasses[idx]
-				region := m.region(m.Vector[column])
-				if cells != nil {
-					cells[column] = values[region]
+	for _, level := range slices.Backward(m.Levels[m.VectorLevel:]) {
+		for _, net := range m.Nets[level.First:level.End] {
+			if net.LoParent == none {
+				for _, column := range m.Low[net.Lo.First:net.Lo.End] {
+					set(column)
 				}
 			}
 		}
 	}
 }
 
-// SweepRows numbers regions and split rows in interval order on every pass.
-//
-// A high class repeats only in gaps around nested networks. The same
-// networks cover it each time, so its first visit fixes the entire row.
-func (m *net6Sweep) SweepRows(rows, hiClasses, values []uint32, write func([]uint32) error) error {
-	clear(rows)
+// Walk numbers regions on the first pass. Later passes stream split
+// rows in that order, reusing one row for all visits.
+func (m *net6Sweep) Walk(values []uint32, visit func(uint32, []uint32) error) error {
+	m.net6Walk = net6Walk{VectorLevel: none, NextClass: 1}
 	m.Levels = m.Levels[:0]
-	m.Uniform = 0
-	m.VectorLevel = none
-	m.Classes.Count = 0
-	m.Classes.Add(net6Class{Parent: none, Net: none})
-	m.RegionCount = 1
-	m.RowCount = 0
+	m.Classes.Get(0).Child = 0
 	var cells []uint32
-	if write != nil {
-		cells = make([]uint32, m.Columns)
+	if visit != nil {
+		cells = make([]uint32, len(m.Vector))
 	}
-	next := uint32(0)
-	for interval, class := range hiClasses {
-		for len(m.Levels) != 0 && m.Nets[m.Levels[len(m.Levels)-1].First].Hi.End <= uint32(interval) {
-			m.Pop()
+	var next, seen uint32
+	for interval, class := range m.High {
+		for len(m.Levels) != 0 {
+			top := m.Levels[len(m.Levels)-1]
+			if m.Nets[top.First].Hi.End > uint32(interval) {
+				break
+			}
+			m.pop()
 		}
 		for next < uint32(len(m.Nets)) && m.Nets[next].Hi.First == uint32(interval) {
-			if err := m.Push(next); err != nil {
+			if err := m.push(next); err != nil {
 				return err
 			}
 			next = m.Levels[len(m.Levels)-1].End
 		}
+		// High classes are numbered on first appearance. A gap after a
+		// nested prefix repeats the same row.
+		if class < seen {
+			continue
+		}
+		seen++
 		if m.VectorLevel == none {
-			rows[class] = m.region(m.Uniform)
+			if visit == nil {
+				m.Rows[class] = m.region(m.Uniform)
+			}
 			continue
 		}
-		if rows[class]&Net6RowMark != 0 {
-			continue
+		if visit == nil {
+			if m.RowCount == Net6RowMark {
+				return errNet6Classes
+			}
+			m.Rows[class] = Net6RowMark | m.RowCount
+			m.RowCount++
 		}
-		if m.RowCount == Net6RowMark {
-			return errNet6Classes
-		}
-		rows[class] = Net6RowMark | m.RowCount
-		m.RowCount++
-		m.writeRow(cells, values)
-		if write != nil {
-			if err := write(cells); err != nil {
+		m.fillRow(cells, values)
+		if visit != nil {
+			if err := visit(m.Rows[class]&^Net6RowMark, cells); err != nil {
 				return err
 			}
 		}
@@ -319,10 +290,9 @@ func (m *net6Sweep) SweepRows(rows, hiClasses, values []uint32, write func([]uin
 	return nil
 }
 
-// NetRegions lists the regions of the classes holding each of count
-// networks, in the order of the classes. A network without a mask lists
-// none.
-func (m *net6Sweep) NetRegions(count int) lists {
+// NetRegions lists each network's regions in class creation order.
+func (m *net6Sweep) NetRegions() lists {
+	count := len(m.Nets)
 	visit := func(each func(net, region uint32)) {
 		for first := uint32(1); first < m.Classes.Count; first++ {
 			region := m.Classes.Get(first).Region
