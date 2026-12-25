@@ -30,17 +30,21 @@ func (m *Graph) Commit(target *layout.AclGraphConfig, entity *layout.CpEntity, n
 
 // Commit writes the four lane tables in lookup order to one virtual slice.
 func (m *Lanes) Commit(target *layout.AclGraphConfig, entity *layout.CpEntity, name string) error {
+	destinations := ShareRuns(m.Destinations)
+	answers := ShareRuns(m.Answers)
 	target.Lanes = layout.AclLanesLayout{
 		Devices:          uint32(len(m.Services)) / m.ServiceWidth,
 		ServiceWidth:     m.ServiceWidth,
 		DestinationRows:  uint32(len(m.Destinations)) / m.DestinationWidth,
 		DestinationWidth: m.DestinationWidth,
+		DestinationWords: uint32(len(destinations)),
 		Sources:          uint32(len(m.Codes)) / m.CodeWords,
 		CodeWords:        m.CodeWords,
 		Answers:          uint32(len(m.Answers)),
+		AnswerWords:      uint32(len(answers)),
 	}
 	return commitWords(target, entity, name, [][]uint32{
-		m.Services, m.Destinations, m.Codes, m.Answers,
+		m.Services, destinations, m.Codes, answers,
 	})
 }
 

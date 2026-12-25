@@ -253,6 +253,50 @@ func checkClassifier(t *testing.T, classifier aclshm.Classifier) {
 	}
 }
 
+// Test_NewConfig_SharedRuns verifies that the worker follows packed
+// destination and answer tables for matches and misses.
+func Test_NewConfig_SharedRuns(t *testing.T) {
+	rules := make([]aclshm.ACLRule, 33)
+	for idx := range rules {
+		src := fmt.Sprintf("10.0.0.%d/32", idx)
+		dst := fmt.Sprintf("192.0.2.%d/32", idx)
+		port := uint16(1000 + idx)
+		rules[idx] = aclshm.ACLRule{
+			Kind: aclshm.RuleKindL4, Transports: []aclshm.Transport{udpHeader},
+			Src4s:         []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4(src)},
+			Dst4s:         []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4(dst)},
+			SrcPortRanges: anyPorts, DstPortRanges: filter.PortRanges{{From: port, To: port}},
+			Actions: counted(aclshm.ActionAllow), Counter: fmt.Sprintf("rule%d", idx),
+		}
+	}
+	dataplane := newACLDataplane(t)
+	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "", aclshm.WithClassifier(aclshm.ClassifierLanes))
+	require.NoError(t, err)
+	lanes := configOf(module).Graph4.Lanes
+	require.Less(t, lanes.DestinationWords, lanes.DestinationRows*lanes.DestinationWidth)
+	require.Less(t, lanes.AnswerWords, lanes.Answers)
+	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
+	dataplane.publishTopology(t)
+
+	for _, tc := range []struct {
+		src, dst string
+		port     uint16
+		counter  string
+	}{
+		{"10.0.0.0", "192.0.2.0", 1000, "rule0"},
+		{"10.0.0.31", "192.0.2.31", 1031, "rule31"},
+		{"10.0.0.32", "192.0.2.32", 1032, "rule32"},
+		{"10.0.0.31", "192.0.2.32", 1032, "acl_no_match"},
+		{"10.0.0.32", "192.0.2.31", 1032, "acl_no_match"},
+	} {
+		frame := udpFrame(t, ipv4(tc.src, tc.dst, layers.IPProtocolUDP), 100, tc.port)
+		before := dataplane.ruleCount(t, tc.counter)
+		_, err := dataplane.Round(0, 0, frame)
+		require.NoError(t, err)
+		require.Equal(t, before+1, dataplane.ruleCount(t, tc.counter), tc)
+	}
+}
+
 // Test_NewConfig_WideLaneCodes verifies that the worker reads a 32-bit
 // source code when one row distinguishes 65536 hosts and a miss.
 func Test_NewConfig_WideLaneCodes(t *testing.T) {
@@ -470,6 +514,10 @@ func Test_UpdateModules_RefusesInvalidLanes(t *testing.T) {
 		{"empty service", func(m *layout.AclLanesLayout) { m.ServiceWidth = 0 }},
 		{"overflowing grid", func(m *layout.AclLanesLayout) { m.DestinationRows = 1 << 31; m.DestinationWidth = 2 }},
 		{"missing answer", func(m *layout.AclLanesLayout) { m.Answers-- }},
+		{"missing destination word", func(m *layout.AclLanesLayout) { m.DestinationWords-- }},
+		{"short destination headers", func(m *layout.AclLanesLayout) { m.DestinationWidth = 1 << 24 }},
+		{"short answer headers", func(m *layout.AclLanesLayout) { m.Answers = 1 << 24 }},
+		{"truncated answer table", func(m *layout.AclLanesLayout) { m.AnswerWords-- }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			saved := graph.Lanes

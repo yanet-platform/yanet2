@@ -121,6 +121,7 @@ enum native_layout_modules {
 		ACL_GRAPH_MAX_DIRECT_CLASSES,
 	native_layout_acl_graph_page_size = ACL_GRAPH_PAGE_SIZE,
 	native_layout_acl_lane_count = ACL_LANE_COUNT,
+	native_layout_acl_run_block_size = ACL_RUN_BLOCK_SIZE,
 	native_layout_acl_graph_axis_device = ACL_GRAPH_AXIS_DEVICE,
 	native_layout_acl_graph_axis_protocol = ACL_GRAPH_AXIS_PROTOCOL,
 	native_layout_acl_graph_axis_src_port = ACL_GRAPH_AXIS_SRC_PORT,

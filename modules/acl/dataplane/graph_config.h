@@ -92,6 +92,19 @@ acl_graph_prepare(
 		graph->source_ports;
 }
 
+// A packed table needs two header words per block and at least one value.
+//
+// As with graph pages, the control plane supplies valid internal offsets.
+static inline bool
+acl_lane_table_valid(uint64_t entries, uint32_t words) {
+	if (entries == 0 || entries > UINT32_MAX || words > entries) {
+		return false;
+	}
+	uint64_t blocks =
+		(entries + ACL_RUN_BLOCK_SIZE - 1) / ACL_RUN_BLOCK_SIZE;
+	return words == entries || words > 2 * blocks;
+}
+
 // Check the extents and the row boundaries before binding any pointers.
 static inline int
 acl_lanes_check(const struct acl_graph_config *config) {
@@ -104,14 +117,17 @@ acl_lanes_check(const struct acl_graph_config *config) {
 	uint64_t destinations =
 		(uint64_t)layout->destination_rows * layout->destination_width;
 	uint64_t codes = (uint64_t)layout->sources * layout->code_words;
-	if (services == 0 || services > UINT32_MAX || destinations == 0 ||
-	    destinations > UINT32_MAX || codes == 0 || codes > UINT32_MAX ||
+	if (services == 0 || services > UINT32_MAX ||
+	    !acl_lane_table_valid(destinations, layout->destination_words) ||
+	    codes == 0 || codes > UINT32_MAX ||
 	    (layout->code_words != ACL_LANE_COUNT / 2 &&
 	     layout->code_words != ACL_LANE_COUNT) ||
-	    layout->answers == 0 || layout->answers % ACL_LANE_COUNT != 0) {
+	    layout->answers % ACL_LANE_COUNT != 0 ||
+	    !acl_lane_table_valid(layout->answers, layout->answer_words)) {
 		return -EINVAL;
 	}
-	uint64_t total = services + destinations + codes + layout->answers;
+	uint64_t total = services + layout->destination_words + codes +
+			 layout->answer_words;
 	return total == config->words.elem_len ? 0 : -EINVAL;
 }
 
@@ -125,8 +141,11 @@ acl_lanes_prepare(
 	const uint32_t *words = config->words.abs_view;
 	lanes->services = words + device * layout->service_width;
 	lanes->destinations = words + layout->devices * layout->service_width;
-	lanes->codes = lanes->destinations +
-		       layout->destination_rows * layout->destination_width;
+	lanes->codes = lanes->destinations + layout->destination_words;
 	lanes->answers = lanes->codes + layout->sources * layout->code_words;
 	lanes->code_words = layout->code_words;
+	lanes->shared_destinations =
+		layout->destination_words <
+		layout->destination_rows * layout->destination_width;
+	lanes->shared_answers = layout->answer_words < layout->answers;
 }
