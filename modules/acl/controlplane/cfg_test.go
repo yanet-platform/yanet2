@@ -21,6 +21,7 @@ func Test_Config_Classifier(t *testing.T) {
 		{name: "omitted", want: aclshm.ClassifierRFC},
 		{name: "RFC tables", classifier: "rfc", want: aclshm.ClassifierRFC},
 		{name: "decision graph", classifier: "dag", want: aclshm.ClassifierDAG},
+		{name: "lanes", classifier: "lanes", want: aclshm.ClassifierLanes},
 		{name: "unknown classifier", classifier: "unknown"},
 	}
 	for _, tc := range cases {

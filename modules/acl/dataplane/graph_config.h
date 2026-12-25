@@ -91,3 +91,42 @@ acl_graph_prepare(
 		device * header->classes[ACL_GRAPH_AXIS_PROTOCOL] *
 		graph->source_ports;
 }
+
+// Check the extents and the row boundaries before binding any pointers.
+static inline int
+acl_lanes_check(const struct acl_graph_config *config) {
+	const struct acl_lanes_layout *layout = &config->lanes;
+	int rc = dp_vmap_check(&config->words, sizeof(uint32_t));
+	if (rc != 0) {
+		return rc;
+	}
+	uint64_t services = (uint64_t)layout->devices * layout->service_width;
+	uint64_t destinations =
+		(uint64_t)layout->destination_rows * layout->destination_width;
+	uint64_t codes = (uint64_t)layout->sources * layout->code_words;
+	if (services == 0 || services > UINT32_MAX || destinations == 0 ||
+	    destinations > UINT32_MAX || codes == 0 || codes > UINT32_MAX ||
+	    (layout->code_words != ACL_LANE_COUNT / 2 &&
+	     layout->code_words != ACL_LANE_COUNT) ||
+	    layout->answers == 0 || layout->answers % ACL_LANE_COUNT != 0) {
+		return -EINVAL;
+	}
+	uint64_t total = services + destinations + codes + layout->answers;
+	return total == config->words.elem_len ? 0 : -EINVAL;
+}
+
+static inline void
+acl_lanes_prepare(
+	struct acl_lanes *lanes,
+	const struct acl_graph_config *config,
+	uint32_t device
+) {
+	const struct acl_lanes_layout *layout = &config->lanes;
+	const uint32_t *words = config->words.abs_view;
+	lanes->services = words + device * layout->service_width;
+	lanes->destinations = words + layout->devices * layout->service_width;
+	lanes->codes = lanes->destinations +
+		       layout->destination_rows * layout->destination_width;
+	lanes->answers = lanes->codes + layout->sources * layout->code_words;
+	lanes->code_words = layout->code_words;
+}

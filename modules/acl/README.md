@@ -65,19 +65,18 @@ and `GetRulesCounters` serve the per-rule counters.
 
 The control plane setting `modules.acl.classifier` selects one classifier
 for all ACLs of the service and both IP families. It defaults to `rfc`.
-To build a decision graph, set it to `dag`.
+Set it to `dag` for a decision graph or `lanes` for direct table lookups.
 
 ```yaml
 modules:
   acl:
     instance_id: 0
-    classifier: dag
+    classifier: lanes
 ```
 
-Both classifiers return the first matching rule. `rfc` materializes the
-intermediate joins. `dag` compiles the answers into a graph for each IP
-family. The dataplane binds the packet handler when it publishes the
-configuration.
+All three classifiers return the first matching rule. `rfc` materializes
+the intermediate joins. `dag` and `lanes` compile a graph for each IP
+family. The dataplane binds the packet handler at publication.
 
 The graph has four logical steps. The device, protocol and source port
 select a row of destination ports. Each port selects a row of destination
@@ -91,9 +90,25 @@ once per row. It combines that answer with each class-specific answer
 by taking the earlier rule for every remaining combination of fields.
 Identical pages are stored once.
 
-Address classes use 32-bit indices. Each address lookup selects a page
-with the upper bits and a slot with the low byte. Device, protocol and
-port fields support up to 65,536 classes each.
+`lanes` groups the source rows of the temporary graph into up to 16 lanes.
+Two sources share a code in a lane exactly when every row in that lane
+gives them the same winning rule, including a miss. Codes use 16 bits,
+or 32 bits if any lane in the family distinguishes more than 65,536 sources.
+
+The control plane publishes four lane tables in one virtual slice per
+family. The device selects a service table at publication. The packet's
+protocol and ports select a destination row. The destination selects an
+answer row and a lane. The source address class selects a column through
+the code for that lane.
+
+The dense service table can grow with the product of the device, protocol
+and port class counts. All four tables share a budget set by the agent's
+available memory. The compiler checks the remaining budget before each
+allocation.
+
+Both graph modes use 32-bit address classes. In the graph, each address
+lookup selects a page with the upper bits and a slot with the low byte.
+Device, protocol and port fields support up to 65,536 classes each.
 
 Each family has a 4 GiB build budget for graph words, cache entries,
 group indices, class set complements, candidate lists and workspace
@@ -103,6 +118,9 @@ use additional memory.
 
 A failed graph build rejects the update and leaves the previous
 generation active. There is no automatic switch to RFC.
+
+The shared ACL layout changes for all modes. Upgrade and restart the
+control plane and dataplane together, then republish the configuration.
 
 ### Rule kinds and empty sets
 

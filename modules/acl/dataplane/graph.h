@@ -29,6 +29,27 @@ acl_graph_protocol(const struct packet *packet, uint8_t path) {
 					    : protocol;
 }
 
+// A packet without a transport header selects the zero port classes.
+static inline uint32_t
+acl_graph_service(
+	const struct classify_attr_line *protocol,
+	const struct acl_classifier_ports *ports,
+	const struct packet *packet,
+	uint8_t path,
+	uint32_t *src_port,
+	uint32_t *dst_port
+) {
+	*src_port = 0;
+	*dst_port = 0;
+	if (path == ACL_PATH_TCP || path == ACL_PATH_UDP) {
+		acl_lookup_port_pair(ports, packet, src_port, dst_port);
+	}
+	return vline_get(
+		(struct vline *)&protocol->line,
+		acl_graph_protocol(packet, path)
+	);
+}
+
 // Walk one level for the whole batch before following dependent offsets.
 static inline void
 acl_classify_graph(
@@ -46,18 +67,14 @@ acl_classify_graph(
 	uint32_t count = batch->count;
 
 	for (uint32_t idx = 0; idx < count; ++idx) {
-		const struct packet *packet = batch->packets[idx];
-		uint8_t path = batch->path[idx];
-		uint32_t src_port = 0;
-		dst_port[idx] = 0;
-		if (path == ACL_PATH_TCP || path == ACL_PATH_UDP) {
-			acl_lookup_port_pair(
-				ports, packet, &src_port, &dst_port[idx]
-			);
-		}
-		uint32_t selector = vline_get(
-			(struct vline *)&protocol->line,
-			acl_graph_protocol(packet, path)
+		uint32_t src_port;
+		uint32_t selector = acl_graph_service(
+			protocol,
+			ports,
+			batch->packets[idx],
+			batch->path[idx],
+			&src_port,
+			&dst_port[idx]
 		);
 		uint32_t root = selector * graph->source_ports + src_port;
 		offset[idx] = level[ACL_GRAPH_ROOT][root];
@@ -82,5 +99,66 @@ acl_classify_graph(
 		uint32_t slot = src[idx] % ACL_GRAPH_PAGE_SIZE;
 		rules[batch->at[idx]] =
 			level[ACL_GRAPH_SRC_LOW][offset[idx] + slot];
+	}
+}
+
+// A descriptor selects an aligned answer row and a lane. The lane maps
+// the source to the local column shared by all rows in that group.
+static inline __attribute__((always_inline)) void
+acl_lane_answers(
+	const struct acl_lanes *lanes,
+	struct acl_family_batch *batch,
+	uint32_t *rules,
+	bool wide
+) {
+	const uint32_t mask = ACL_LANE_COUNT - 1;
+	uint32_t *offset = batch->core;
+	for (uint32_t idx = 0; idx < batch->count; ++idx) {
+		uint32_t descriptor = offset[idx];
+		uint32_t lane = descriptor & mask;
+		size_t slot = (size_t)batch->left[idx] * ACL_LANE_COUNT + lane;
+		uint32_t code;
+		if (wide) {
+			code = lanes->codes[slot];
+		} else {
+			uint32_t pair = lanes->codes[slot / 2];
+			code = (pair >> (16 * (slot % 2))) & UINT16_MAX;
+		}
+		offset[idx] = (descriptor & ~mask) + code;
+	}
+	for (uint32_t idx = 0; idx < batch->count; ++idx) {
+		rules[batch->at[idx]] = lanes->answers[offset[idx]];
+	}
+}
+
+static inline void
+acl_classify_lanes(
+	const struct acl_lanes *lanes,
+	const struct classify_attr_line *protocol,
+	const struct acl_classifier_ports *ports,
+	struct acl_family_batch *batch,
+	uint32_t *rules
+) {
+	uint32_t *offset = batch->core;
+	for (uint32_t idx = 0; idx < batch->count; ++idx) {
+		uint32_t src, dst;
+		uint32_t selector = acl_graph_service(
+			protocol,
+			ports,
+			batch->packets[idx],
+			batch->path[idx],
+			&src,
+			&dst
+		);
+		offset[idx] = lanes->services[selector + src + dst];
+	}
+	for (uint32_t idx = 0; idx < batch->count; ++idx) {
+		offset[idx] =
+			lanes->destinations[offset[idx] + batch->right[idx]];
+	}
+	if (lanes->code_words == ACL_LANE_COUNT) {
+		acl_lane_answers(lanes, batch, rules, true);
+	} else {
+		acl_lane_answers(lanes, batch, rules, false);
 	}
 }
