@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 ync.workspace = true
+metrics-client.workspace = true
 flatbuffers.workspace = true
 netip.workspace = true
 clap = { workspace = true, features = ["wrap_help"] }

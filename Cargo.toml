@@ -26,6 +26,7 @@ members = [
     "cli/rpc",
     "cli/rpc/tests/flatbuffers",
     "cli/core",
+    "cli/metrics",
     "cli/modules/common",
     "cli/modules/inspect",
     "cli/modules/pipeline",
@@ -79,6 +80,7 @@ filterpb = { path = "common/rust/filterpb", package = "yanet-filterpb" }
 readinesspb = { path = "common/rust/readinesspb", package = "yanet-readinesspb" }
 ync = { path = "cli/core", package = "yanet-cli" }
 ync-build = { path = "cli/ync-build", package = "yanet-cli-build" }
+metrics-client = { path = "cli/metrics", package = "yanet-cli-metrics-client" }
 ync-rpc = { path = "cli/rpc", package = "yanet-cli-rpc" }
 ynpb = { path = "common/rust/ynpb", package = "yanet-ynpb" }
 
@@ -149,6 +151,7 @@ yanet-cli-gateway = { opt-level = "s", codegen-units = 1 }
 yanet-cli-inspect = { opt-level = "s", codegen-units = 1 }
 yanet-cli-l3b = { opt-level = "s", codegen-units = 1 }
 yanet-cli-metrics = { opt-level = "s", codegen-units = 1 }
+yanet-cli-metrics-client = { opt-level = "s" }
 yanet-cli-mirror = { opt-level = "s", codegen-units = 1 }
 yanet-cli-nat64 = { opt-level = "s", codegen-units = 1 }
 yanet-cli-operator-neighbour = { opt-level = "s", codegen-units = 1 }

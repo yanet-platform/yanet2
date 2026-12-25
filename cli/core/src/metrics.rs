@@ -13,14 +13,24 @@ pub struct Label<'a> {
     pub value: &'a str,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct Metric<'a> {
     pub name: &'a str,
     pub labels: Vec<Label<'a>>,
     pub value: Value,
 }
 
-#[derive(Serialize)]
+impl<'a> Metric<'a> {
+    /// Returns the first matching label, including an explicitly empty value.
+    pub fn label_value(&self, name: &str) -> Option<&'a str> {
+        self.labels
+            .iter()
+            .find(|label| label.name == name)
+            .map(|label| label.value)
+    }
+}
+
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Value {
     Counter(u64),
@@ -28,13 +38,13 @@ pub enum Value {
     Histogram(Histogram),
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct Histogram {
     pub buckets: Vec<Bucket>,
     pub total_count: u64,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct Bucket {
     pub count: u64,
     pub upper_bound: f64,
