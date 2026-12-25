@@ -236,6 +236,10 @@ func (m *build) newFunction(config FunctionConfig) (*layout.CpFunction, error) {
 		}
 		*counter.ID = id
 	}
+	if _, err := RegisterCounter(&function.CounterRegistry, "cycles", 2); err != nil {
+		teardown.FreeFunction(function)
+		return nil, fmt.Errorf("register cycles counter: %w", err)
+	}
 
 	chains := function.Chains(int(count))
 	for idx, weighted := range config.Chains {
@@ -278,6 +282,10 @@ func newChain(context *layout.MemoryContext, config ChainConfig) (*layout.CpChai
 			return nil, fmt.Errorf("register %q counter: %w", counter.Name, err)
 		}
 		*counter.ID = id
+	}
+	if _, err := RegisterCounter(&chain.CounterRegistry, "cycles", 2); err != nil {
+		teardown.FreeChain(chain)
+		return nil, fmt.Errorf("register cycles counter: %w", err)
 	}
 
 	modules := chain.Modules(int(length))

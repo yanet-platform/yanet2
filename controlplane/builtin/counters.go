@@ -181,7 +181,12 @@ func (m *Counters) Workers(
 			})
 		}
 
+		stageTicks := make([]*ynpb.WorkerStageTicks, 0, len(worker.StageTicks))
+		for _, stage := range worker.StageTicks {
+			stageTicks = append(stageTicks, &ynpb.WorkerStageTicks{Stage: stage.Stage, Ticks: stage.Ticks})
+		}
 		response.Workers = append(response.Workers, &ynpb.WorkerCounter{
+			StageTicks:      stageTicks,
 			WorkerIdx:       worker.WorkerIdx,
 			CoreId:          worker.CoreID,
 			DeviceId:        worker.DeviceID,
@@ -338,6 +343,11 @@ func workerMetrics(workers []zone.WorkerCounter, instanceID uint32) []*commonpb.
 			commonpb.NewMetricCounter("worker_rx_chained_drops", worker.RxChainedDrops, labels...),
 			commonpb.NewMetricCounter("worker_disposed", worker.Disposed, labels...),
 		)
+
+		for _, stage := range worker.StageTicks {
+			stageLabels := append([]*commonpb.Label{{Name: "stage", Value: stage.Stage}}, labels...)
+			metrics = append(metrics, commonpb.NewMetricCounter("worker_stage_ticks", stage.Ticks, stageLabels...))
+		}
 
 		// The pool gauges are the only worker series keyed by
 		// instance: a pool identity only exists inside its instance,

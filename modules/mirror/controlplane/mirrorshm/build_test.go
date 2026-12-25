@@ -254,11 +254,17 @@ func counterNames(registry *layout.CounterRegistry) []string {
 // registry, after the counters every module has, a repeated name sharing
 // one counter.
 func Test_NewConfig_RegistersRuleCounters(t *testing.T) {
-	config := newConfig(t, newOwner(), mixedRules())
+	rules := mixedRules()
+	rules[0].Counter = "cycles"
+	config := newConfig(t, newOwner(), rules)
 
+	require.Equal(t, uint64(1), config.CpModule.RuntimeCounterRegistryCount)
+	timing := config.CpModule.RuntimeCounterRegistries.Get().Get()
+	require.Equal(t, "timing", shm.String(timing.Tag[:]))
+	require.Equal(t, []string{"cycles/2"}, counterNames(&timing.Registry))
 	require.Equal(t, []string{
 		"rx/2", "tx/2", "drop/2", "reschedule/2",
-		"vlan/2", "web/2", "web6/2", "tunnels/2", "one side/2",
+		"cycles/2", "web/2", "web6/2", "tunnels/2", "one side/2",
 	}, counterNames(&config.CpModule.CounterRegistry))
 	var ids []uint64
 	for _, target := range unsafe.Slice(config.Targets.Get(), config.TargetCount) {

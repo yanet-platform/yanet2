@@ -99,6 +99,7 @@ struct dataplane_worker {
 	// counter storage. Bound before the instance becomes visible; state
 	// is dataplane-local on purpose (see the sampler header).
 	struct worker_rx_pool_sampler rx_pool_sampler;
+	uint64_t *stage_ticks;
 
 	// Global device id -> the worker's designated transmit assignment
 	// for that device, or assignment_count when the worker does not own

@@ -131,6 +131,14 @@ cp_function_init(
 		);
 		goto err_out;
 	}
+	if (counter_registry_register(
+		    &self->counter_registry, "cycles", 2, err
+	    ) == COUNTER_INVALID) {
+		yanet_error_add(
+			err, "failed to register 'cycles' counter for function"
+		);
+		goto err_out;
+	}
 
 	for (uint64_t idx = 0; idx < cp_function_config->chain_count; ++idx) {
 		struct cp_chain *new_chain = cp_chain_new(

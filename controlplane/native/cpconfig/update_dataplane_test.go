@@ -947,8 +947,8 @@ func publishCarried(t *testing.T, memory *publishedFixture) {
 // whose counter link exhausts its agent's memory fails at the link.
 //
 // The configuration carries twelve names of the one it replaces, and the
-// index of the registry that receives them grows twice, to 32 and then
-// 64 slots, before the names outgrow its first chunk. The agent keeps no
+// index of the registry that receives them grows twice, to 64 and then
+// 128 slots, before the names outgrow its first chunk. The agent keeps no
 // block, or one for the first growth only, so the link fails at the first
 // growth or at the second. The zone's blocks and every reference go back,
 // the module keeps what its link grew until it is freed, and the
@@ -960,8 +960,8 @@ func Test_UpdateModules_AgentMemoryFailureFreesCopy(t *testing.T) {
 		// indexSlots is the index capacity the failed link leaves.
 		indexSlots uint64
 	}{
-		{"no room for the first index growth", nil, 16},
-		{"room for the first index growth only", []uintptr{kilobyte / 4}, 32},
+		{"no room for the first index growth", nil, 32},
+		{"room for the first index growth only", []uintptr{kilobyte / 4}, 64},
 	}
 	for _, budget := range budgets {
 		t.Run(budget.name, func(t *testing.T) {

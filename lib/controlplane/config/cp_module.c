@@ -103,6 +103,22 @@ cp_module_init(
 		);
 		goto fail;
 	}
+	struct counter_registry *timing = &cp_module->counter_registry;
+	if (cp_module_separate_timing(module_type)) {
+		timing = cp_module_counter_registry(
+			cp_module, "timing", NULL, err
+		);
+		if (timing == NULL) {
+			goto fail;
+		}
+	}
+	if (counter_registry_register(timing, "cycles", 2, err) ==
+	    COUNTER_INVALID) {
+		yanet_error_add(
+			err, "failed to register 'cycles' counter for module"
+		);
+		goto fail;
+	}
 
 	uint64_t any_idx;
 	if (cp_module_link_device(cp_module, "", &any_idx, err)) {

@@ -18,6 +18,40 @@ gateway, so no gateway identity belongs on them:
 
     /controlplane.ynpb.v1.PortMetricsService/GetMetrics
 
+## Pipeline execution counters
+
+Use the tagged counter service to read cumulative timestamp counter ticks
+for each placement and worker. Device entries have separate input and
+output totals. Pipelines, functions, chains and modules each expose a
+single `cycles` counter. Each timing pair contains elapsed TSC ticks first
+and the number of invocations second. Divide the tick delta by the call
+delta for average ticks per invocation when the call delta is positive.
+
+```sh
+yanet-cli-counters --kind device input_cycles output_cycles
+yanet-cli-counters --kind pipeline cycles
+yanet-cli-counters --kind function cycles
+yanet-cli-counters --kind chain cycles
+yanet-cli-counters --kind module cycles
+yanet-cli-counters --kind runtime --module-type forward cycles
+yanet-cli-counters --kind runtime --module-type mirror cycles
+```
+
+Forward and Mirror expose timing under `kind=runtime, config=timing`.
+For these two modules, `kind=module` can return a rule named `cycles`
+whose values are packets and bytes.
+
+Each invocation includes its children, even when the batch is empty.
+For example, a function includes the chains it runs. Compare deltas over
+the same interval and avoid adding parent and child totals together.
+Divide a delta by the TSC frequency to get seconds. These elapsed ticks
+include timestamp overhead and time descheduled. Idle worker polls that
+run no entry add nothing.
+
+The ACL and FWState metrics services also sum module timing across workers
+for each placement. They expose `acl_cycles` and `acl_invocations`, and
+`fwstate_cycles` and `fwstate_invocations`, respectively.
+
 ## Worker metrics
 
 One series per dataplane worker thread. Cumulative counters carry the
@@ -37,6 +71,30 @@ since the counters were reset:
   `worker_rx_chained_drops` counts multi-segment mbufs refused at ingress
   under the single-segment pipeline invariant.
 - `worker_rx_bursts` (histogram) — RX poll size distribution.
+
+### Worker stage timing
+
+`worker_stage_ticks` counts elapsed timestamp counter (TSC) ticks per
+worker and `stage`. Each round includes empty polls. Older dataplanes omit
+this metric. The workers CLI and API report the same cumulative values.
+
+| Stage | Work |
+| --- | --- |
+| `prepare` | Update time, sample pools when due and acknowledge the configuration. |
+| `ingress` | Parse and schedule the previous batch, or discard it before configuration. |
+| `pipeline` | Check deadlines and run ready entries. |
+| `rx` | Poll queues and prefetch the next batch. |
+| `tx` | Reclaim outgoing pipes, transmit local packets and flush remote batches. |
+| `remote` | Drain incoming pipes and transmit their packets. |
+| `cleanup` | Ask the driver to reclaim completed TX descriptors. |
+| `dispose` | Free dropped packets and recycle the packet front. |
+
+Before configuration, workers skip `pipeline` and `dispose`. Divide a
+stage's tick delta by the worker's iteration delta for average ticks per
+round, or by the sum of all stage deltas for its share of elapsed time.
+Use the TSC frequency to convert ticks to seconds. Timings include
+instrumentation and time spent descheduled. Adjacent stages share an
+unfenced timestamp, so short stages can include overlapping work.
 
 ### RX packet pool gauges
 

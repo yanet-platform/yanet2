@@ -344,6 +344,24 @@ cp_device_init(
 		);
 		goto err_out;
 	}
+	if (counter_registry_register(
+		    &self->counter_registry, "input_cycles", 2, err
+	    ) == COUNTER_INVALID) {
+		yanet_error_add(
+			err,
+			"failed to register 'input_cycles' counter for device"
+		);
+		goto err_out;
+	}
+	if (counter_registry_register(
+		    &self->counter_registry, "output_cycles", 2, err
+	    ) == COUNTER_INVALID) {
+		yanet_error_add(
+			err,
+			"failed to register 'output_cycles' counter for device"
+		);
+		goto err_out;
+	}
 
 	return 0;
 

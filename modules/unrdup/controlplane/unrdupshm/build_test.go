@@ -203,12 +203,12 @@ func Test_NewConfig_RegistersModuleCounters(t *testing.T) {
 	config := newConfig(t, mixedServices())
 
 	require.Equal(t, []string{
-		"rx/2", "tx/2", "drop/2", "reschedule/2",
+		"rx/2", "tx/2", "drop/2", "reschedule/2", "cycles/2",
 		"unrdup_redistributed/2", "unrdup_tunneled_received/2", "unrdup_clones_sent/2",
 		"unrdup_clone_failed/1", "unrdup_encap_failed/1", "unrdup_peer_no_source/1",
 		"unrdup_unserved/1", "unrdup_misaddressed/1", "unrdup_malformed/1",
 	}, counterNames(&config.CpModule.CounterRegistry))
-	require.Equal(t, []uint64{4, 5, 6, 7, 8, 9, 10, 11, 12}, []uint64{
+	require.Equal(t, []uint64{5, 6, 7, 8, 9, 10, 11, 12, 13}, []uint64{
 		config.RedistributedCounterId, config.TunneledReceivedCounterId, config.ClonesSentCounterId,
 		config.CloneFailedCounterId, config.EncapFailedCounterId, config.PeerNoSourceCounterId,
 		config.UnservedCounterId, config.MisaddressedCounterId, config.MalformedCounterId,

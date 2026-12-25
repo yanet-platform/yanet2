@@ -34,9 +34,8 @@
 #define LOCK_TEST_AGENT_MEMORY (16u * 1024u * 1024u)
 #define LOCK_TEST_WORKER_COUNT 4
 #define LOCK_TEST_PIPELINE_COUNT 1000
-// Each length-0 pipeline registers 5 counters: input, output, drop,
-// input histogram, reschedule.
-#define LOCK_TEST_COUNTERS_PER_PIPELINE 5
+// An empty pipeline still registers its packet, histogram and timing counters.
+#define LOCK_TEST_COUNTERS_PER_PIPELINE 6
 // Number of separate reads the lock-hold test performs, so a poller that
 // starts watching one cycle too late still gets another chance instead of
 // failing the test outright.

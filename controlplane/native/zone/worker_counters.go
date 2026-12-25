@@ -24,6 +24,12 @@ type WorkerAssignment struct {
 	Weight   uint32
 }
 
+// WorkerStageTicks holds cumulative elapsed TSC ticks for one round stage.
+type WorkerStageTicks struct {
+	Stage string
+	Ticks uint64
+}
+
 // WorkerCounter owns one worker's metadata, traffic and pool snapshot.
 //
 // The worker index is its instance slot. Legacy device and queue fields
@@ -48,6 +54,7 @@ type WorkerCounter struct {
 	Disposed        uint64
 	RxMempool       *WorkerRxMempool
 	Assignments     []WorkerAssignment
+	StageTicks      []WorkerStageTicks
 }
 
 const (
@@ -63,6 +70,7 @@ const (
 	workerDisposed
 	workerRxMempoolCapacity
 	workerRxMempoolAvailable
+	workerStageTicks
 )
 
 // WorkerCounters reads the dataplane-owned worker storages without a pin.
@@ -70,11 +78,14 @@ const (
 // Required schema names and sizes are resolved once per call. Missing
 // storage or metadata and invalid pool gauges fail the entire snapshot.
 func (m *Instance) WorkerCounters() ([]WorkerCounter, error) {
+	// Slot order follows the dataplane worker stage enumeration.
+	stages := [...]string{"prepare", "ingress", "pipeline", "rx", "tx", "remote", "cleanup", "dispose"}
 	schema := [...]struct {
 		Name  string
 		Size  uint64
 		Index int
 	}{
+		workerStageTicks:         {Name: "stage_ticks", Size: uint64(len(stages))},
 		workerRxBursts:           {Name: "rx_bursts"},
 		workerIterations:         {Name: "iterations", Size: 1},
 		workerRx:                 {Name: "rx", Size: 2},
@@ -100,6 +111,11 @@ func (m *Instance) WorkerCounters() ([]WorkerCounter, error) {
 				field.Index = int(counterIdx)
 				break
 			}
+		}
+		if field.Index < 0 && idx == workerStageTicks {
+			// Older dataplanes publish traffic counters without timing.
+			field.Size = 0
+			continue
 		}
 		if field.Index < 0 {
 			return nil, fmt.Errorf("worker counter %q not found", field.Name)
@@ -160,7 +176,15 @@ func (m *Instance) WorkerCounters() ([]WorkerCounter, error) {
 				Weight:   raw[assignmentIdx].Weight,
 			}
 		}
+		var stageTicks []WorkerStageTicks
+		if ticks := values[workerStageTicks]; ticks != nil {
+			stageTicks = make([]WorkerStageTicks, len(ticks))
+			for stageIdx, value := range ticks {
+				stageTicks[stageIdx] = WorkerStageTicks{Stage: stages[stageIdx], Ticks: value}
+			}
+		}
 		result[idx] = WorkerCounter{
+			StageTicks:      stageTicks,
 			WorkerIdx:       uint32(idx),
 			CoreID:          worker.CoreId,
 			DeviceID:        assignments[0].DeviceID,

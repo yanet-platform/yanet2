@@ -1,5 +1,6 @@
 dependencies = [
   lib_common_dep,
+  libdpdk_inc_dep,
 ]
 
 sources = files(

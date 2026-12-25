@@ -86,7 +86,9 @@ worker_counters_register(
 	    )) {
 		return -1;
 	}
-	return 0;
+	return register_one(
+		registry, "stage_ticks", WORKER_STAGE_COUNT, &ids->stage_ticks
+	);
 }
 
 static void

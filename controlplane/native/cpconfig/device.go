@@ -169,6 +169,12 @@ func initDevice(device *layout.CpDevice, owner *agent.Agent, deviceType string, 
 			*counter.ID = id
 		}
 	}
+	for _, name := range []string{"input_cycles", "output_cycles"} {
+		if _, err := RegisterCounter(&device.CounterRegistry, name, 2); err != nil {
+			FiniDevice(device)
+			return fmt.Errorf("register %q counter for device %q: %w", name, config.Name, err)
+		}
+	}
 	return nil
 }
 

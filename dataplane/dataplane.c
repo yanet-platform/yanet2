@@ -1175,6 +1175,15 @@ dataplane_init(
 			}
 
 			uint64_t worker_idx = worker->dp_worker->idx;
+			worker->stage_ticks = worker_counter_slot(
+				dp_config, worker_idx, counter_ids.stage_ticks
+			);
+			if (worker->stage_ticks == NULL) {
+				LOG(ERROR,
+				    "missing stage counters for worker %u",
+				    wrk_idx);
+				return -1;
+			}
 			if (worker_rx_pool_sampler_init(
 				    &worker->rx_pool_sampler,
 				    worker->assignment_count,

@@ -70,7 +70,7 @@ func (m *MetricsService) GetMetricsRules(ctx context.Context, req *aclpb.GetMetr
 // A per-rule counter is anything not in this set; the metrics read keeps
 // only these names, so per-rule counters are never read for metrics.
 var aclStructuralCounters = slices.Concat(
-	[]string{"rx", "tx", "drop", "reschedule"},
+	[]string{"rx", "tx", "drop", "reschedule", "cycles"},
 	moduleCounterNames(),
 )
 
@@ -392,6 +392,11 @@ func (m *ACLService) collectDataplaneMetrics() ([]*commonpb.Metric, error) {
 				result = append(result,
 					commonpb.NewMetricCounter("acl_drop_packets", packets, baseLabels...),
 					commonpb.NewMetricCounter("acl_drop_bytes", bytes, baseLabels...),
+				)
+			case "cycles":
+				result = append(result,
+					commonpb.NewMetricCounter("acl_cycles", packets, baseLabels...),
+					commonpb.NewMetricCounter("acl_invocations", bytes, baseLabels...),
 				)
 			case "reschedule":
 				result = append(result,

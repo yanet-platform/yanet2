@@ -155,8 +155,19 @@ func TestEmitCounterMetricsKnownCounters(t *testing.T) {
 	}
 }
 
+// Test_EmitCounterMetrics_StageTiming verifies that timing totals retain
+// their units across workers.
+func Test_EmitCounterMetrics_StageTiming(t *testing.T) {
+	metrics := emitCounterMetrics(zone.Counter{
+		Name: "cycles", Values: [][]uint64{{120, 1}, {200, 3}},
+	}, baseLabels())
+	require.Len(t, metrics, 2)
+	require.Equal(t, uint64(320), findMetric(t, metrics, "fwstate_cycles").GetCounter())
+	require.Equal(t, uint64(4), findMetric(t, metrics, "fwstate_invocations").GetCounter())
+}
+
 // TestEmitCounterMetricsGenericModuleCounters checks that the generic
-// per-module counters every module registers (rx, tx, drop, reschedule)
+// per-module traffic counters every module registers (rx, tx, drop, reschedule)
 // are exported under their own dedicated metric
 // names as [packets, bytes] pairs and without a "counter" label.
 func TestEmitCounterMetricsGenericModuleCounters(t *testing.T) {
