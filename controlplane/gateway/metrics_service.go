@@ -10,13 +10,13 @@ import (
 
 // metricsCollector provides collected metrics.
 type metricsCollector interface {
-	Collect() []*commonpb.Metric
+	Collect() []metrics.Sample
 }
 
 // portMetricsCollector provides collected metrics that describe the ports
 // rather than the dataplane instance the gateway serves.
 type portMetricsCollector interface {
-	CollectPortMetrics() []*commonpb.Metric
+	CollectPortMetrics() []metrics.Sample
 }
 
 // MetricsService exposes gateway gRPC server metrics and service-specific
@@ -38,12 +38,15 @@ func (m *MetricsService) GetMetrics(
 	ctx context.Context,
 	req *commonpb.GetMetricsRequest,
 ) (*commonpb.GetMetricsResponse, error) {
-	all := make([]*commonpb.Metric, 0)
+	batches := make([][]metrics.Sample, 0, len(m.collectors))
 	for _, collector := range m.collectors {
-		all = append(all, collector.Collect()...)
+		batches = append(batches, collector.Collect())
 	}
 
-	return &commonpb.GetMetricsResponse{Metrics: metrics.Filter(all, req.GetTags())}, nil
+	tags := commonpb.MetricTagsFromProto(req.GetTags())
+	return &commonpb.GetMetricsResponse{
+		Metrics: commonpb.MetricSamplesToProtoBatches(batches, tags),
+	}, nil
 }
 
 // PortMetricsService serves hardware port counters over its own gRPC
@@ -67,12 +70,15 @@ func (m *PortMetricsService) GetMetrics(
 	ctx context.Context,
 	req *commonpb.GetMetricsRequest,
 ) (*commonpb.GetMetricsResponse, error) {
-	all := make([]*commonpb.Metric, 0)
+	batches := make([][]metrics.Sample, 0, len(m.collectors))
 	for _, collector := range m.collectors {
-		all = append(all, collector.CollectPortMetrics()...)
+		batches = append(batches, collector.CollectPortMetrics())
 	}
 
-	return &commonpb.GetMetricsResponse{Metrics: metrics.Filter(all, req.GetTags())}, nil
+	tags := commonpb.MetricTagsFromProto(req.GetTags())
+	return &commonpb.GetMetricsResponse{
+		Metrics: commonpb.MetricSamplesToProtoBatches(batches, tags),
+	}, nil
 }
 
 func metricsCollectors(server metricsCollector, entries []serviceEntry) []metricsCollector {

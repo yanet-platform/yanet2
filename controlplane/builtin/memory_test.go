@@ -14,7 +14,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/controlplane/builtin"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
@@ -26,20 +26,20 @@ import (
 )
 
 // findMetric returns the named series with the exact, unordered label set.
-func findMetric(t *testing.T, metrics []*commonpb.Metric, name string, labels map[string]string) *commonpb.Metric {
+func findMetric(t *testing.T, metrics []metrics.Sample, name string, labels map[string]string) *metrics.Sample {
 	t.Helper()
 
 	for _, metric := range metrics {
-		if metric.GetName() != name {
+		if metric.Name != name {
 			continue
 		}
 
 		actualLabels := map[string]string{}
-		for _, label := range metric.GetLabels() {
-			actualLabels[label.GetName()] = label.GetValue()
+		for _, label := range metric.Labels {
+			actualLabels[label.Name] = label.Value
 		}
-		if len(metric.GetLabels()) == len(labels) && maps.Equal(actualLabels, labels) {
-			return metric
+		if len(metric.Labels) == len(labels) && maps.Equal(actualLabels, labels) {
+			return &metric
 		}
 	}
 
@@ -47,12 +47,12 @@ func findMetric(t *testing.T, metrics []*commonpb.Metric, name string, labels ma
 }
 
 // gaugeValue rejects other metric kinds even when their default value is zero.
-func gaugeValue(t *testing.T, metric *commonpb.Metric) float64 {
+func gaugeValue(t *testing.T, metric *metrics.Sample) float64 {
 	t.Helper()
 
 	require.NotNil(t, metric)
-	require.IsType(t, &commonpb.Metric_Gauge{}, metric.GetValue())
-	return metric.GetGauge()
+	require.Equal(t, metrics.SampleTypeGauge, metric.Type)
+	return metric.Gauge
 }
 
 // Test_CPAllocatorMetrics_AllocatorCapacity verifies that shared capacity is
@@ -94,7 +94,7 @@ func Test_MemoryMetrics_AllocatorUsesLiveGeneration(t *testing.T) {
 	assertAllocatorMetrics(t, metrics, "agent", "route", stats)
 	var allocatorCount int
 	for _, metric := range metrics {
-		if strings.HasPrefix(metric.GetName(), "memory_allocator_") {
+		if strings.HasPrefix(metric.Name, "memory_allocator_") {
 			allocatorCount++
 		}
 	}
@@ -103,7 +103,7 @@ func Test_MemoryMetrics_AllocatorUsesLiveGeneration(t *testing.T) {
 
 // assertAllocatorMetrics checks exact labels and raw size-class counts
 // without introducing PID or generation labels into monitoring.
-func assertAllocatorMetrics(t *testing.T, metrics []*commonpb.Metric, scope string, agent string, stats zone.AllocatorStats) {
+func assertAllocatorMetrics(t *testing.T, metrics []metrics.Sample, scope string, agent string, stats zone.AllocatorStats) {
 	t.Helper()
 	labels := map[string]string{"scope": scope, "agent": agent}
 	require.Equal(t, float64(stats.FreeBytes), gaugeValue(t,
@@ -272,7 +272,7 @@ func TestMemoryMetricsNonDecreasingParentResolvesToRoot(t *testing.T) {
 		},
 	}
 
-	var metrics []*commonpb.Metric
+	var metrics []metrics.Sample
 	require.NotPanics(t, func() {
 		metrics = builtin.MemoryMetrics(agents)
 	})
@@ -318,7 +318,7 @@ func TestMemoryMetricsContextAggregatesDuplicateLabels(t *testing.T) {
 
 	var seriesCount int
 	for _, metric := range metrics {
-		if metric.GetName() == "memory_context_used_bytes" {
+		if metric.Name == "memory_context_used_bytes" {
 			seriesCount++
 		}
 	}
@@ -626,15 +626,15 @@ func Test_Memory_ExtendAgent_Rejects(t *testing.T) {
 
 // limitGauges returns the arena limit gauge of every agent, keyed by the
 // agent name.
-func limitGauges(metrics []*commonpb.Metric) map[string]float64 {
+func limitGauges(metrics []metrics.Sample) map[string]float64 {
 	limits := map[string]float64{}
 	for _, metric := range metrics {
-		if metric.GetName() != "memory_arena_limit_bytes" {
+		if metric.Name != "memory_arena_limit_bytes" {
 			continue
 		}
-		for _, label := range metric.GetLabels() {
-			if label.GetName() == "agent" {
-				limits[label.GetValue()] = metric.GetGauge()
+		for _, label := range metric.Labels {
+			if label.Name == "agent" {
+				limits[label.Value] = metric.Gauge
 			}
 		}
 	}

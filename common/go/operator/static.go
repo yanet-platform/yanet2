@@ -14,7 +14,7 @@ import (
 	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/dynamicpb"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/common/go/readiness"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	readinesspb "github.com/yanet-platform/yanet2/common/readinesspb/v1"
@@ -194,7 +194,7 @@ func NewStaticModuleOperator(
 		WithMetrics(MetricsConfig{
 			Name:   name,
 			Prefix: "generic_operator",
-			Labels: []*commonpb.Label{commonpb.NewLabel("operator", name)},
+			Labels: []metrics.Label{{Name: "operator", Value: name}},
 		}),
 		WithGateways(cfg.Register, cfg.Gateways...),
 		WithLog(log),

@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	route "github.com/yanet-platform/yanet2/modules/route/controlplane"
 	routepb "github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
@@ -466,20 +467,20 @@ func counterView(name string, values [][]uint64) route.CounterView {
 }
 
 // labelsOf returns the metric's labels as a name-to-value map.
-func labelsOf(metric *commonpb.Metric) map[string]string {
+func labelsOf(metric metrics.Sample) map[string]string {
 	result := map[string]string{}
-	for _, label := range metric.GetLabels() {
-		result[label.GetName()] = label.GetValue()
+	for _, label := range metric.Labels {
+		result[label.Name] = label.Value
 	}
 
 	return result
 }
 
 // findMetrics returns every emitted series carrying the given metric name.
-func findMetrics(all []*commonpb.Metric, name string) []*commonpb.Metric {
-	var result []*commonpb.Metric
+func findMetrics(all []metrics.Sample, name string) []metrics.Sample {
+	var result []metrics.Sample
 	for _, metric := range all {
-		if metric.GetName() == name {
+		if metric.Name == name {
 			result = append(result, metric)
 		}
 	}
@@ -489,10 +490,10 @@ func findMetrics(all []*commonpb.Metric, name string) []*commonpb.Metric {
 
 // requireMetric returns the single series with the given name whose labels
 // contain every entry of want.
-func requireMetric(t *testing.T, all []*commonpb.Metric, name string, want map[string]string) *commonpb.Metric {
+func requireMetric(t *testing.T, all []metrics.Sample, name string, want map[string]string) metrics.Sample {
 	t.Helper()
 
-	var matches []*commonpb.Metric
+	var matches []metrics.Sample
 	for _, metric := range findMetrics(all, name) {
 		labels := labelsOf(metric)
 		matched := true
@@ -558,10 +559,10 @@ func TestDataplaneCounterMapping(t *testing.T) {
 			}
 
 			packets := requireMetric(t, all, test.metricName+"_packets", wantLabels)
-			require.Equal(t, uint64(7), packets.GetCounter())
+			require.Equal(t, uint64(7), packets.Counter)
 
 			bytes := requireMetric(t, all, test.metricName+"_bytes", wantLabels)
-			require.Equal(t, uint64(700), bytes.GetCounter())
+			require.Equal(t, uint64(700), bytes.Counter)
 
 			// A forwarded counter carries no drop reason at all,
 			// rather than an empty one.
@@ -618,12 +619,12 @@ func TestDataplaneMetricsEmitZeroCounters(t *testing.T) {
 		"reason": "empty_route_list",
 		"family": "v4",
 	})
-	require.Equal(t, uint64(0), drop.GetCounter())
+	require.Equal(t, uint64(0), drop.Counter)
 
 	forwarded := requireMetric(t, all, "route_forwarded_bytes", map[string]string{
 		"family": "v6",
 	})
-	require.Equal(t, uint64(0), forwarded.GetCounter())
+	require.Equal(t, uint64(0), forwarded.Counter)
 }
 
 // TestDataplaneMetricsSumWorkerInstances verifies that the per-worker slots of
@@ -640,10 +641,10 @@ func TestDataplaneMetricsSumWorkerInstances(t *testing.T) {
 	require.NoError(t, err)
 
 	packets := requireMetric(t, all, "route_forwarded_packets", map[string]string{"family": "v4"})
-	require.Equal(t, uint64(6), packets.GetCounter())
+	require.Equal(t, uint64(6), packets.Counter)
 
 	bytes := requireMetric(t, all, "route_forwarded_bytes", map[string]string{"family": "v4"})
-	require.Equal(t, uint64(600), bytes.GetCounter())
+	require.Equal(t, uint64(600), bytes.Counter)
 }
 
 // requireConfigGauges asserts the three per-config gauges of "cfg" read back
@@ -655,21 +656,21 @@ func requireConfigGauges(t *testing.T, service *route.RouteService, rangesV4, ra
 	require.NoError(t, err)
 
 	v4 := requireMetric(t, all, "route_fib_entries", map[string]string{"config": "cfg", "family": "v4"})
-	require.Equal(t, rangesV4, v4.GetGauge())
+	require.Equal(t, rangesV4, v4.Gauge)
 
 	v6 := requireMetric(t, all, "route_fib_entries", map[string]string{"config": "cfg", "family": "v6"})
-	require.Equal(t, rangesV6, v6.GetGauge())
+	require.Equal(t, rangesV6, v6.Gauge)
 
 	nexthops := requireMetric(t, all, "route_nexthops", map[string]string{"config": "cfg"})
-	require.Equal(t, nexthopCount, nexthops.GetGauge())
+	require.Equal(t, nexthopCount, nexthops.Gauge)
 }
 
 // requireHostGauges checks the published host counts for both families.
-func requireHostGauges(t *testing.T, all []*commonpb.Metric, v4, v6 float64) {
+func requireHostGauges(t *testing.T, all []metrics.Sample, v4, v6 float64) {
 	t.Helper()
 	for family, want := range map[string]float64{"v4": v4, "v6": v6} {
 		metric := requireMetric(t, all, "route_fib_hosts", map[string]string{"config": "cfg", "family": family})
-		require.Equal(t, want, metric.GetGauge(), family)
+		require.Equal(t, want, metric.Gauge, family)
 	}
 }
 
@@ -748,7 +749,7 @@ func TestConfigGaugesFollowConfigLifetime(t *testing.T) {
 	all, err = service.Metrics()
 	require.NoError(t, err)
 	updated := requireMetric(t, all, "route_config_updated_timestamp_seconds", map[string]string{"config": "cfg"})
-	require.Positive(t, updated.GetGauge())
+	require.Positive(t, updated.Gauge)
 
 	_, err = service.DeleteConfig(t.Context(), &routepb.DeleteConfigRequest{Name: "cfg"})
 	require.NoError(t, err)
@@ -1042,10 +1043,10 @@ func TestNexthopMetricsSumWorkerInstances(t *testing.T) {
 	}
 
 	packets := requireMetric(t, all, "route_nexthop_packets", wantLabels)
-	require.Equal(t, uint64(3), packets.GetCounter())
+	require.Equal(t, uint64(3), packets.Counter)
 
 	bytes := requireMetric(t, all, "route_nexthop_bytes", wantLabels)
-	require.Equal(t, uint64(300), bytes.GetCounter())
+	require.Equal(t, uint64(300), bytes.Counter)
 }
 
 // Test_RouteService_Metrics_ReportsFailedCounterRead verifies that a scrape
@@ -1097,7 +1098,7 @@ func TestNexthopMetricsExactTagNeverReadsForeignCounter(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	tag := &commonpb.MetricTag{Name: "counter", Value: "route_forwarded_v4"}
+	tag := metrics.Label{Name: "counter", Value: "route_forwarded_v4"}
 	all, err := service.Metrics(tag)
 	require.NoError(t, err)
 

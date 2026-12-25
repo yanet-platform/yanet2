@@ -13,6 +13,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/common/go/operator"
 	"github.com/yanet-platform/yanet2/common/go/readiness"
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
@@ -167,8 +168,8 @@ func (m *failingActuator) Close() error {
 // fixedCollector serves one metric of the operator's own.
 type fixedCollector struct{}
 
-func (fixedCollector) Collect() []*commonpb.Metric {
-	return []*commonpb.Metric{commonpb.NewMetricCounter("test_operator_own_total", 1)}
+func (fixedCollector) Collect() []metrics.Sample {
+	return []metrics.Sample{metrics.NewCounterSample("test_operator_own_total", 1)}
 }
 
 // metricLabels flattens the labels of a metric for comparison.
@@ -202,7 +203,7 @@ func Test_Operator_WithMetrics_ServesFamilies(t *testing.T) {
 			operator.MetricsConfig{
 				Name:   "test",
 				Prefix: "test_operator",
-				Labels: []*commonpb.Label{commonpb.NewLabel("operator", "test")},
+				Labels: []metrics.Label{{Name: "operator", Value: "test"}},
 			},
 			fixedCollector{},
 		),

@@ -3,6 +3,7 @@ package acl
 import (
 	"context"
 	"errors"
+	"iter"
 	"slices"
 
 	"google.golang.org/grpc/codes"
@@ -17,8 +18,8 @@ import (
 
 // metricsSource provides the module's metrics, filtered by tags.
 type metricsSource interface {
-	Metrics(ctx context.Context, tags ...*commonpb.MetricTag) ([]*commonpb.Metric, error)
-	RuleMetrics(ctx context.Context, req *aclpb.GetMetricsRulesRequest) ([]*commonpb.Metric, error)
+	Metrics(ctx context.Context, tags ...metrics.Label) ([]metrics.Sample, error)
+	RuleCounters(ctx context.Context, selector RulePosition) (iter.Seq[RuleCounter], error)
 }
 
 type moduleCounterReader interface {
@@ -44,22 +45,59 @@ func NewMetricsService(source metricsSource) *MetricsService {
 // GetMetrics returns a snapshot of ACL module metrics matching the
 // request's tags.
 func (m *MetricsService) GetMetrics(ctx context.Context, req *commonpb.GetMetricsRequest) (*commonpb.GetMetricsResponse, error) {
-	all, err := m.source.Metrics(ctx, req.GetTags()...)
+	all, err := m.source.Metrics(ctx, commonpb.MetricTagsFromProto(req.GetTags())...)
 	if err != nil {
 		return nil, err
 	}
 
-	return &commonpb.GetMetricsResponse{Metrics: all}, nil
+	return &commonpb.GetMetricsResponse{Metrics: commonpb.MetricSamplesToProto(all)}, nil
 }
 
 // GetMetricsRules returns the per-rule counter metrics GetMetrics leaves out.
 func (m *MetricsService) GetMetricsRules(ctx context.Context, req *aclpb.GetMetricsRulesRequest) (*commonpb.GetMetricsResponse, error) {
-	all, err := m.source.RuleMetrics(ctx, req)
+	counters, err := m.source.RuleCounters(ctx, RulePosition{
+		Config:   req.GetConfig(),
+		Device:   req.GetDevice(),
+		Pipeline: req.GetPipeline(),
+		Function: req.GetFunction(),
+		Chain:    req.GetChain(),
+	})
 	if err != nil {
 		return nil, err
 	}
 
-	return &commonpb.GetMetricsResponse{Metrics: all}, nil
+	var previous *RulePosition
+	var base [5]*commonpb.Label
+	result := make([]*commonpb.Metric, 0)
+	for counter := range counters {
+		// Rules in a group share five labels. The packets and bytes
+		// series for one rule also share the counter label.
+		position := counter.Position
+		if position != previous {
+			base = [...]*commonpb.Label{
+				{Name: "config", Value: position.Config},
+				{Name: "device", Value: position.Device},
+				{Name: "pipeline", Value: position.Pipeline},
+				{Name: "function", Value: position.Function},
+				{Name: "chain", Value: position.Chain},
+			}
+			previous = position
+		}
+		labels := make([]*commonpb.Label, len(base)+1)
+		copy(labels, base[:])
+		labels[len(base)] = &commonpb.Label{Name: "counter", Value: counter.Name}
+		result = append(result,
+			&commonpb.Metric{
+				Name: "acl_rule_packets", Labels: labels,
+				Value: &commonpb.Metric_Counter{Counter: counter.Packets},
+			},
+			&commonpb.Metric{
+				Name: "acl_rule_bytes", Labels: labels,
+				Value: &commonpb.Metric_Counter{Counter: counter.Bytes},
+			},
+		)
+	}
+	return &commonpb.GetMetricsResponse{Metrics: result}, nil
 }
 
 // aclStructuralCounters lists the fixed ACL counters whose metrics carry no
@@ -84,34 +122,19 @@ func moduleCounterNames() []string {
 	return names
 }
 
-// Metrics returns ACL module metrics matching tags: per-pipeline packet
-// counters, ACL compilation info, and gRPC call metrics.
+// Metrics returns structural counters, compilation statistics and gRPC
+// call metrics matching all requested tags.
 //
-// Concurrent scrapes are coalesced into one shared collection of the
-// per-position packet-counter reads, and every concurrent caller
-// receives the same values filtered by its own tags.
-//
-// Per-rule counters are served by RuleMetrics and GetRulesCounters, not
-// here. Counter metrics are omitted when all worker values are zero to
-// reduce output noise.
-//
-// Labels:
-//   - config:        ACL config name (all counter metrics)
-//   - device:        dataplane device name (all counter metrics)
-//   - pipeline:      pipeline name (all counter metrics)
-//   - function:      pipeline function name (all counter metrics)
-//   - chain:         pipeline chain name (all counter metrics)
-//   - grpc_type:     always "unary" (gRPC metrics)
-//   - grpc_service:  fully-qualified gRPC service name (gRPC metrics)
-//   - grpc_method:   RPC name (gRPC metrics)
-//   - grpc_code:     gRPC status code string (grpc_server_handled_total only)
-func (m *ACLService) Metrics(ctx context.Context, tags ...*commonpb.MetricTag) ([]*commonpb.Metric, error) {
+// Concurrent scrapes share the read of per-position counters and filter
+// the result independently. Packet and byte series with both totals at
+// zero are omitted. High-cardinality rule counters have a separate RPC.
+func (m *ACLService) Metrics(ctx context.Context, tags ...metrics.Label) ([]metrics.Sample, error) {
 	collected, err := m.moduleMetricsFlight.Do(ctx, m.collectDataplaneMetrics)
 	if err != nil {
 		return nil, err
 	}
 
-	var grpcMetrics []*commonpb.Metric
+	var grpcMetrics []metrics.Sample
 	if m.metrics != nil {
 		grpcMetrics = m.metrics.Collect()
 	}
@@ -119,29 +142,38 @@ func (m *ACLService) Metrics(ctx context.Context, tags ...*commonpb.MetricTag) (
 	return metrics.Filter(all, tags), nil
 }
 
-// RuleMetrics returns ACL per-rule counter metrics for the selected
-// positions: one packets and one bytes counter for every rule counter.
+// RulePosition identifies a configuration at one place in the pipeline.
+type RulePosition struct {
+	Config   string
+	Device   string
+	Pipeline string
+	Function string
+	Chain    string
+}
+
+// Matches compares non-empty selector fields literally.
+func (m RulePosition) Matches(selector RulePosition) bool {
+	return (selector.Config == "" || selector.Config == m.Config) &&
+		(selector.Device == "" || selector.Device == m.Device) &&
+		(selector.Pipeline == "" || selector.Pipeline == m.Pipeline) &&
+		(selector.Function == "" || selector.Function == m.Function) &&
+		(selector.Chain == "" || selector.Chain == m.Chain)
+}
+
+// RuleCounter holds the totals across all workers for one active rule.
+type RuleCounter struct {
+	// All counters from the same group share an immutable position.
+	Position *RulePosition
+	Name     string
+	Packets  uint64
+	Bytes    uint64
+}
+
+// RuleCounters coalesces the shared-memory read across both rule RPCs.
 //
-// One merged shared-memory read serves every selector: concurrent
-// scrapes are coalesced into it, and selection of each caller's
-// positions happens on its shared result.
-//
-// These are the counters Metrics leaves out, read from the runtime-kind
-// storages it never touches. An empty request field matches every value.
-// One read serves every position, and each metric's position comes from
-// the tags its counter group carries. Requests received over gRPC reject
-// selector values the fixed-size counter-tag fields cannot carry. Counter
-// metrics are omitted when all worker values are zero to reduce output
-// noise.
-//
-// Labels:
-//   - config:    ACL config name
-//   - device:    dataplane device name
-//   - pipeline:  pipeline name
-//   - function:  pipeline function name
-//   - chain:     pipeline chain name
-//   - counter:   rule counter name
-func (m *ACLService) RuleMetrics(ctx context.Context, req *aclpb.GetMetricsRulesRequest) ([]*commonpb.Metric, error) {
+// Each caller filters the snapshot independently and streams the totals
+// into its response. Rules with zero packets and zero bytes are omitted.
+func (m *ACLService) RuleCounters(ctx context.Context, selector RulePosition) (iter.Seq[RuleCounter], error) {
 	groups, err := m.readRuleCounterGroups(ctx)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -152,51 +184,55 @@ func (m *ACLService) RuleMetrics(ctx context.Context, req *aclpb.GetMetricsRules
 		)
 	}
 
-	result := make([]*commonpb.Metric, 0)
-	for _, group := range groups {
-		location := groupLocation(group.Tags)
-		if !locationSelected(location, req) {
-			continue
-		}
-
-		base := []*commonpb.Label{
-			{Name: "config", Value: location["module_name"]},
-			{Name: "device", Value: location["device"]},
-			{Name: "pipeline", Value: location["pipeline"]},
-			{Name: "function", Value: location["function"]},
-			{Name: "chain", Value: location["chain"]},
-		}
-
-		for _, counter := range group.Counters {
-			var packets, bytes uint64
-			for _, workerVals := range counter.Values {
-				if len(workerVals) > 0 {
-					packets += workerVals[0]
-				}
-				if len(workerVals) > 1 {
-					bytes += workerVals[1]
-				}
-			}
-
-			if packets == 0 && bytes == 0 {
+	return func(yield func(RuleCounter) bool) {
+		for _, group := range groups {
+			position := rulePosition(group.Tags)
+			if !position.Matches(selector) {
 				continue
 			}
+			for _, counter := range group.Counters {
+				packets, bytes := counterTotals(counter)
+				if packets == 0 && bytes == 0 {
+					continue
+				}
+				if !yield(RuleCounter{Position: &position, Name: counter.Name, Packets: packets, Bytes: bytes}) {
+					return
+				}
+			}
+		}
+	}, nil
+}
 
-			labels := make([]*commonpb.Label, 0, len(base)+1)
-			labels = append(labels, base...)
-			labels = append(labels, &commonpb.Label{
-				Name:  "counter",
-				Value: counter.Name,
-			})
-
-			result = append(result,
-				commonpb.NewMetricCounter("acl_rule_packets", packets, labels...),
-				commonpb.NewMetricCounter("acl_rule_bytes", bytes, labels...),
-			)
+func rulePosition(tags []zone.CounterTag) RulePosition {
+	var position RulePosition
+	for _, tag := range tags {
+		switch tag.Key {
+		case "module_name":
+			position.Config = tag.Value
+		case "device":
+			position.Device = tag.Value
+		case "pipeline":
+			position.Pipeline = tag.Value
+		case "function":
+			position.Function = tag.Value
+		case "chain":
+			position.Chain = tag.Value
 		}
 	}
+	return position
+}
 
-	return result, nil
+func counterTotals(counter zone.Counter) (uint64, uint64) {
+	var packets, bytes uint64
+	for _, values := range counter.Values {
+		if len(values) > 0 {
+			packets += values[0]
+		}
+		if len(values) > 1 {
+			bytes += values[1]
+		}
+	}
+	return packets, bytes
 }
 
 // DrainMetricsReads blocks until every in-flight metrics collection has
@@ -241,41 +277,11 @@ func ruleCounterBaseTags() []zone.CounterTag {
 	}
 }
 
-func locationSelected(location map[string]string, req *aclpb.GetMetricsRulesRequest) bool {
-	for _, selector := range requestSelectors(req) {
-		key, value := selector[0], selector[1]
-		if value != "" && value != location[key] {
-			return false
-		}
-	}
-
-	return true
-}
-
-func requestSelectors(req *aclpb.GetMetricsRulesRequest) [][2]string {
-	return [][2]string{
-		{"module_name", req.GetConfig()},
-		{"device", req.GetDevice()},
-		{"pipeline", req.GetPipeline()},
-		{"function", req.GetFunction()},
-		{"chain", req.GetChain()},
-	}
-}
-
-func groupLocation(tags []zone.CounterTag) map[string]string {
-	location := make(map[string]string, len(tags))
-	for _, tag := range tags {
-		location[tag.Key] = tag.Value
-	}
-
-	return location
-}
-
 // collectDataplaneMetrics reads the structural counters of every position
 // the dataplane's current generation runs an ACL configuration at, all
 // from one pin of that generation, and the compile metadata of each
 // configuration it runs.
-func (m *ACLService) collectDataplaneMetrics() ([]*commonpb.Metric, error) {
+func (m *ACLService) collectDataplaneMetrics() ([]metrics.Sample, error) {
 	// Taken before the generation is pinned, so a config deleted while
 	// the scrape runs still reports the metadata it was published with.
 	infos := m.configInfos()
@@ -288,12 +294,12 @@ func (m *ACLService) collectDataplaneMetrics() ([]*commonpb.Metric, error) {
 
 	names := aclStructuralCounters
 
-	result := make([]*commonpb.Metric, 0)
+	result := make([]metrics.Sample, 0)
 	gaugesEmitted := make(map[string]struct{})
 	for pos := range generation.ModulePositions(moduleType) {
 		configName := pos.ModuleName
 
-		baseLabels := []*commonpb.Label{
+		baseLabels := []metrics.Label{
 			{Name: "config", Value: configName},
 			{Name: "device", Value: pos.Device},
 			{Name: "pipeline", Value: pos.Pipeline},
@@ -312,16 +318,7 @@ func (m *ACLService) collectDataplaneMetrics() ([]*commonpb.Metric, error) {
 		}
 
 		for _, counter := range counters {
-			var packets, bytes uint64
-			for _, workerVals := range counter.Values {
-				if len(workerVals) > 0 {
-					packets += workerVals[0]
-				}
-				if len(workerVals) > 1 {
-					bytes += workerVals[1]
-				}
-			}
-
+			packets, bytes := counterTotals(counter)
 			if packets == 0 && bytes == 0 {
 				continue
 			}
@@ -329,74 +326,74 @@ func (m *ACLService) collectDataplaneMetrics() ([]*commonpb.Metric, error) {
 			switch counter.Name {
 			case "acl_no_match":
 				result = append(result,
-					commonpb.NewMetricCounter("acl_no_match_packets", packets, baseLabels...),
-					commonpb.NewMetricCounter("acl_no_match_bytes", bytes, baseLabels...),
+					metrics.NewCounterSample("acl_no_match_packets", packets, baseLabels...),
+					metrics.NewCounterSample("acl_no_match_bytes", bytes, baseLabels...),
 				)
 			case "acl_action_allow":
 				result = append(result,
-					commonpb.NewMetricCounter("acl_action_allow_packets", packets, baseLabels...),
-					commonpb.NewMetricCounter("acl_action_allow_bytes", bytes, baseLabels...),
+					metrics.NewCounterSample("acl_action_allow_packets", packets, baseLabels...),
+					metrics.NewCounterSample("acl_action_allow_bytes", bytes, baseLabels...),
 				)
 			case "acl_action_deny":
 				result = append(result,
-					commonpb.NewMetricCounter("acl_action_deny_packets", packets, baseLabels...),
-					commonpb.NewMetricCounter("acl_action_deny_bytes", bytes, baseLabels...),
+					metrics.NewCounterSample("acl_action_deny_packets", packets, baseLabels...),
+					metrics.NewCounterSample("acl_action_deny_bytes", bytes, baseLabels...),
 				)
 			case "acl_action_check_pass":
 				result = append(result,
-					commonpb.NewMetricCounter("acl_action_check_pass_packets", packets, baseLabels...),
-					commonpb.NewMetricCounter("acl_action_check_pass_bytes", bytes, baseLabels...),
+					metrics.NewCounterSample("acl_action_check_pass_packets", packets, baseLabels...),
+					metrics.NewCounterSample("acl_action_check_pass_bytes", bytes, baseLabels...),
 				)
 			case "acl_action_check_miss":
 				result = append(result,
-					commonpb.NewMetricCounter("acl_action_check_miss_packets", packets, baseLabels...),
-					commonpb.NewMetricCounter("acl_action_check_miss_bytes", bytes, baseLabels...),
+					metrics.NewCounterSample("acl_action_check_miss_packets", packets, baseLabels...),
+					metrics.NewCounterSample("acl_action_check_miss_bytes", bytes, baseLabels...),
 				)
 			case "acl_action_create_state":
 				result = append(result,
-					commonpb.NewMetricCounter("acl_action_create_state_packets", packets, baseLabels...),
-					commonpb.NewMetricCounter("acl_action_create_state_bytes", bytes, baseLabels...),
+					metrics.NewCounterSample("acl_action_create_state_packets", packets, baseLabels...),
+					metrics.NewCounterSample("acl_action_create_state_bytes", bytes, baseLabels...),
 				)
 			case "acl_action_invalid":
 				result = append(result,
-					commonpb.NewMetricCounter("acl_action_invalid_packets", packets, baseLabels...),
-					commonpb.NewMetricCounter("acl_action_invalid_bytes", bytes, baseLabels...),
+					metrics.NewCounterSample("acl_action_invalid_packets", packets, baseLabels...),
+					metrics.NewCounterSample("acl_action_invalid_bytes", bytes, baseLabels...),
 				)
 			case "acl_action_non_term":
 				result = append(result,
-					commonpb.NewMetricCounter("acl_action_non_term_packets", packets, baseLabels...),
-					commonpb.NewMetricCounter("acl_action_non_term_bytes", bytes, baseLabels...),
+					metrics.NewCounterSample("acl_action_non_term_packets", packets, baseLabels...),
+					metrics.NewCounterSample("acl_action_non_term_bytes", bytes, baseLabels...),
 				)
 			case "acl_sync_sent":
 				result = append(result,
-					commonpb.NewMetricCounter("acl_sync_sent_packets", packets, baseLabels...),
-					commonpb.NewMetricCounter("acl_sync_sent_bytes", bytes, baseLabels...),
+					metrics.NewCounterSample("acl_sync_sent_packets", packets, baseLabels...),
+					metrics.NewCounterSample("acl_sync_sent_bytes", bytes, baseLabels...),
 				)
 			case "acl_sync_overflow":
 				// Counts sync records discarded because the worker's
 				// stash slot was full; it carries no bytes.
 				result = append(result,
-					commonpb.NewMetricCounter("acl_sync_overflow_records", packets, baseLabels...),
+					metrics.NewCounterSample("acl_sync_overflow_records", packets, baseLabels...),
 				)
 			case "rx":
 				result = append(result,
-					commonpb.NewMetricCounter("acl_rx_packets", packets, baseLabels...),
-					commonpb.NewMetricCounter("acl_rx_bytes", bytes, baseLabels...),
+					metrics.NewCounterSample("acl_rx_packets", packets, baseLabels...),
+					metrics.NewCounterSample("acl_rx_bytes", bytes, baseLabels...),
 				)
 			case "tx":
 				result = append(result,
-					commonpb.NewMetricCounter("acl_tx_packets", packets, baseLabels...),
-					commonpb.NewMetricCounter("acl_tx_bytes", bytes, baseLabels...),
+					metrics.NewCounterSample("acl_tx_packets", packets, baseLabels...),
+					metrics.NewCounterSample("acl_tx_bytes", bytes, baseLabels...),
 				)
 			case "drop":
 				result = append(result,
-					commonpb.NewMetricCounter("acl_drop_packets", packets, baseLabels...),
-					commonpb.NewMetricCounter("acl_drop_bytes", bytes, baseLabels...),
+					metrics.NewCounterSample("acl_drop_packets", packets, baseLabels...),
+					metrics.NewCounterSample("acl_drop_bytes", bytes, baseLabels...),
 				)
 			case "reschedule":
 				result = append(result,
-					commonpb.NewMetricCounter("acl_reschedule_packets", packets, baseLabels...),
-					commonpb.NewMetricCounter("acl_reschedule_bytes", bytes, baseLabels...),
+					metrics.NewCounterSample("acl_reschedule_packets", packets, baseLabels...),
+					metrics.NewCounterSample("acl_reschedule_bytes", bytes, baseLabels...),
 				)
 			}
 		}
@@ -404,50 +401,50 @@ func (m *ACLService) collectDataplaneMetrics() ([]*commonpb.Metric, error) {
 		if _, ok := gaugesEmitted[configName]; !ok {
 			gaugesEmitted[configName] = struct{}{}
 
-			configLabels := []*commonpb.Label{
+			configLabels := []metrics.Label{
 				{Name: "config", Value: configName},
 			}
 
 			if info, ok := infos[configName]; ok {
 				result = append(
 					result,
-					commonpb.NewMetricGauge(
+					metrics.NewGaugeSample(
 						"acl_compilation_time_ns",
 						float64(info.CompilationTimeNs),
 						configLabels...),
-					commonpb.NewMetricGauge(
+					metrics.NewGaugeSample(
 						"acl_filter_rule_count_l2",
 						float64(info.FilterRuleCountL2),
 						configLabels...),
-					commonpb.NewMetricGauge(
+					metrics.NewGaugeSample(
 						"acl_filter_rule_count_ip4",
 						float64(info.FilterRuleCountIp4),
 						configLabels...),
-					commonpb.NewMetricGauge(
+					metrics.NewGaugeSample(
 						"acl_filter_rule_count_ip4_tcp",
 						float64(info.FilterRuleCountIp4Tcp),
 						configLabels...),
-					commonpb.NewMetricGauge(
+					metrics.NewGaugeSample(
 						"acl_filter_rule_count_ip4_udp",
 						float64(info.FilterRuleCountIp4Udp),
 						configLabels...),
-					commonpb.NewMetricGauge(
+					metrics.NewGaugeSample(
 						"acl_filter_rule_count_ip4_icmp",
 						float64(info.FilterRuleCountIp4Icmp),
 						configLabels...),
-					commonpb.NewMetricGauge(
+					metrics.NewGaugeSample(
 						"acl_filter_rule_count_ip6",
 						float64(info.FilterRuleCountIp6),
 						configLabels...),
-					commonpb.NewMetricGauge(
+					metrics.NewGaugeSample(
 						"acl_filter_rule_count_ip6_tcp",
 						float64(info.FilterRuleCountIp6Tcp),
 						configLabels...),
-					commonpb.NewMetricGauge(
+					metrics.NewGaugeSample(
 						"acl_filter_rule_count_ip6_udp",
 						float64(info.FilterRuleCountIp6Udp),
 						configLabels...),
-					commonpb.NewMetricGauge(
+					metrics.NewGaugeSample(
 						"acl_filter_rule_count_ip6_icmp",
 						float64(info.FilterRuleCountIp6Icmp),
 						configLabels...),

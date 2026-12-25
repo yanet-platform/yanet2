@@ -13,6 +13,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
@@ -244,7 +245,7 @@ func Test_ACLMetrics_ConcurrentScrapesShareOneCounterRead(t *testing.T) {
 	t.Cleanup(release)
 
 	var group errgroup.Group
-	var first, second []*commonpb.Metric
+	var first, second []metrics.Sample
 	group.Go(func() error {
 		collected, err := service.Metrics(t.Context())
 		first = collected
@@ -277,6 +278,16 @@ func Test_ACLMetrics_ConcurrentScrapesShareOneCounterRead(t *testing.T) {
 	require.Equal(t, 5, backend.Reads())
 }
 
+// scrapeRules returns the wire metrics from one in-process rule scrape.
+func scrapeRules(
+	ctx context.Context,
+	service *acl.ACLService,
+	req *aclpb.GetMetricsRulesRequest,
+) ([]*commonpb.Metric, error) {
+	response, err := acl.NewMetricsService(service).GetMetricsRules(ctx, req)
+	return response.GetMetrics(), err
+}
+
 // Test_ACLMetrics_ConcurrentRuleScrapesShareOneCounterRead verifies that
 // two rule scrapes with different selectors share one read and each
 // receives its own selection of the same values.
@@ -293,7 +304,7 @@ func Test_ACLMetrics_ConcurrentRuleScrapesShareOneCounterRead(t *testing.T) {
 	var group errgroup.Group
 	var all, selected []*commonpb.Metric
 	group.Go(func() error {
-		collected, err := service.RuleMetrics(t.Context(), &aclpb.GetMetricsRulesRequest{})
+		collected, err := scrapeRules(t.Context(), service, &aclpb.GetMetricsRulesRequest{})
 		all = collected
 		return err
 	})
@@ -306,7 +317,7 @@ func Test_ACLMetrics_ConcurrentRuleScrapesShareOneCounterRead(t *testing.T) {
 
 	waiterCtx := newWaiterContext(t.Context())
 	group.Go(func() error {
-		collected, err := service.RuleMetrics(waiterCtx, &aclpb.GetMetricsRulesRequest{Config: "acl0"})
+		collected, err := scrapeRules(waiterCtx, service, &aclpb.GetMetricsRulesRequest{Config: "acl0"})
 		selected = collected
 		return err
 	})
@@ -356,9 +367,9 @@ func Test_ACLMetrics_RequestAfterCompletedFlightStartsNewRead(t *testing.T) {
 	})
 	service := acl.NewACLService(backend)
 
-	first, err := service.RuleMetrics(t.Context(), &aclpb.GetMetricsRulesRequest{})
+	first, err := scrapeRules(t.Context(), service, &aclpb.GetMetricsRulesRequest{})
 	require.NoError(t, err)
-	second, err := service.RuleMetrics(t.Context(), &aclpb.GetMetricsRulesRequest{})
+	second, err := scrapeRules(t.Context(), service, &aclpb.GetMetricsRulesRequest{})
 	require.NoError(t, err)
 
 	require.Equal(t, 2, backend.Reads())
@@ -392,7 +403,7 @@ func Test_ACLMetrics_ErrorReachesAllWaiters(t *testing.T) {
 
 	scraper := func(ctx context.Context) func() error {
 		return func() error {
-			_, err := service.RuleMetrics(ctx, &aclpb.GetMetricsRulesRequest{})
+			_, err := scrapeRules(ctx, service, &aclpb.GetMetricsRulesRequest{})
 			return err
 		}
 	}
@@ -462,7 +473,7 @@ func Test_ACLService_DrainMetricsReads_WaitsForInFlightCollection(t *testing.T) 
 	}
 	leaderDone := make(chan ruleResult, 1)
 	go func() {
-		collected, err := service.RuleMetrics(t.Context(), &aclpb.GetMetricsRulesRequest{})
+		collected, err := scrapeRules(t.Context(), service, &aclpb.GetMetricsRulesRequest{})
 		leaderDone <- ruleResult{metrics: collected, err: err}
 	}()
 
@@ -477,7 +488,7 @@ func Test_ACLService_DrainMetricsReads_WaitsForInFlightCollection(t *testing.T) 
 	waiterCtx := newWaiterContext(waiterParent)
 	waiterDone := make(chan error, 1)
 	go func() {
-		_, err := service.RuleMetrics(waiterCtx, &aclpb.GetMetricsRulesRequest{})
+		_, err := scrapeRules(waiterCtx, service, &aclpb.GetMetricsRulesRequest{})
 		waiterDone <- err
 	}()
 
@@ -544,7 +555,7 @@ func Test_ACLMetrics_CancelledWaiterDoesNotAbortFlight(t *testing.T) {
 	}
 	leaderDone := make(chan ruleResult, 1)
 	go func() {
-		collected, err := service.RuleMetrics(t.Context(), &aclpb.GetMetricsRulesRequest{})
+		collected, err := scrapeRules(t.Context(), service, &aclpb.GetMetricsRulesRequest{})
 		leaderDone <- ruleResult{metrics: collected, err: err}
 	}()
 
@@ -559,7 +570,7 @@ func Test_ACLMetrics_CancelledWaiterDoesNotAbortFlight(t *testing.T) {
 	waiterCtx := newWaiterContext(waiterParent)
 	waiterDone := make(chan error, 1)
 	go func() {
-		_, err := service.RuleMetrics(waiterCtx, &aclpb.GetMetricsRulesRequest{})
+		_, err := scrapeRules(waiterCtx, service, &aclpb.GetMetricsRulesRequest{})
 		waiterDone <- err
 	}()
 
@@ -593,7 +604,7 @@ func Test_ACLMetrics_CancelledWaiterDoesNotAbortFlight(t *testing.T) {
 		map[string]string{"config": "acl0", "counter": "rule_a"},
 	), "leader scrape must receive the full result")
 
-	third, err := service.RuleMetrics(t.Context(), &aclpb.GetMetricsRulesRequest{})
+	third, err := scrapeRules(t.Context(), service, &aclpb.GetMetricsRulesRequest{})
 	require.NoError(t, err)
 	require.Equal(t, 2, backend.Reads())
 	require.NotNil(t, findMetricWithLabels(
@@ -620,7 +631,7 @@ func Test_ACLMetrics_RulesCountersShareRuleScrapeRead(t *testing.T) {
 	var group errgroup.Group
 	rulesDone := make(chan []*commonpb.Metric, 1)
 	group.Go(func() error {
-		collected, err := service.RuleMetrics(t.Context(), &aclpb.GetMetricsRulesRequest{})
+		collected, err := scrapeRules(t.Context(), service, &aclpb.GetMetricsRulesRequest{})
 		rulesDone <- collected
 		return err
 	})

@@ -22,7 +22,7 @@ const reconcilerMetricStateUnknown ReconcilerState = -1
 
 // MetricsCollector exposes operator metrics to a metrics service.
 type MetricsCollector interface {
-	Collect() []*commonpb.Metric
+	Collect() []metrics.Sample
 }
 
 func makeMetricName(prefix, suffix string) string {
@@ -35,7 +35,7 @@ func makeMetricName(prefix, suffix string) string {
 // ReconcilerMetrics records the standard reconcile lifecycle metrics.
 type ReconcilerMetrics struct {
 	prefix string
-	labels []*commonpb.Label
+	labels []metrics.Label
 
 	total  metrics.Counter
 	errors metrics.Counter
@@ -48,7 +48,7 @@ type ReconcilerMetrics struct {
 // reconcile lifecycle metric families.
 func NewReconcilerMetrics(
 	prefix string,
-	labels ...*commonpb.Label,
+	labels ...metrics.Label,
 ) *ReconcilerMetrics {
 	collector := &ReconcilerMetrics{
 		prefix: prefix,
@@ -81,23 +81,23 @@ func (m *ReconcilerMetrics) OnStateChanged(state ReconcilerState) {
 	m.state.Store(int32(state))
 }
 
-func (m *ReconcilerMetrics) Collect() []*commonpb.Metric {
+func (m *ReconcilerMetrics) Collect() []metrics.Sample {
 	// Load errors first because updates publish the attempt first. This keeps
 	// a concurrent snapshot from reporting more errors than attempts.
 	errors := m.errors.Load()
 	total := m.total.Load()
-	metricList := []*commonpb.Metric{
-		commonpb.NewMetricCounter(
+	metricList := []metrics.Sample{
+		metrics.NewCounterSample(
 			makeMetricName(m.prefix, "reconcile_total"),
 			total,
 			m.labels...,
 		),
-		commonpb.NewMetricCounter(
+		metrics.NewCounterSample(
 			makeMetricName(m.prefix, "reconcile_errors_total"),
 			errors,
 			m.labels...,
 		),
-		commonpb.NewMetricGauge(
+		metrics.NewGaugeSample(
 			makeMetricName(m.prefix, "backoff_seconds"),
 			m.backoffSeconds.Load(),
 			m.labels...,
@@ -110,10 +110,10 @@ func (m *ReconcilerMetrics) Collect() []*commonpb.Metric {
 		if state == currentState {
 			value = 1
 		}
-		labels := make([]*commonpb.Label, 0, len(m.labels)+1)
+		labels := make([]metrics.Label, 0, len(m.labels)+1)
 		labels = append(labels, m.labels...)
-		labels = append(labels, commonpb.NewLabel("state", reconcilerStateName(state)))
-		metricList = append(metricList, commonpb.NewMetricGauge(
+		labels = append(labels, metrics.Label{Name: "state", Value: reconcilerStateName(state)})
+		metricList = append(metricList, metrics.NewGaugeSample(
 			makeMetricName(m.prefix, "state"),
 			value,
 			labels...,
@@ -130,7 +130,7 @@ type MetricsConfig struct {
 	// Prefix starts the name of every reconcile and gateway apply family.
 	Prefix string
 	// Labels go on every reconcile and gateway apply series.
-	Labels []*commonpb.Label
+	Labels []metrics.Label
 }
 
 // applyDurationBounds are the histogram bucket upper bounds, in seconds, of
@@ -143,7 +143,7 @@ var applyDurationBounds = []float64{
 // gateway.
 type applyMetrics struct {
 	prefix string
-	labels []*commonpb.Label
+	labels []metrics.Label
 
 	total    metrics.Counter
 	errors   metrics.Counter
@@ -151,7 +151,7 @@ type applyMetrics struct {
 }
 
 // newApplyMetrics constructs a collector for apply outcomes.
-func newApplyMetrics(prefix string, labels ...*commonpb.Label) *applyMetrics {
+func newApplyMetrics(prefix string, labels ...metrics.Label) *applyMetrics {
 	return &applyMetrics{
 		prefix:   prefix,
 		labels:   labels,
@@ -168,27 +168,27 @@ func (m *applyMetrics) Observe(duration time.Duration, err error) {
 	m.duration.Observe(duration.Seconds())
 }
 
-func (m *applyMetrics) Collect() []*commonpb.Metric {
+func (m *applyMetrics) Collect() []metrics.Sample {
 	// Load errors first because updates publish the attempt first. This keeps
 	// a concurrent snapshot from reporting more errors than attempts.
 	errors := m.errors.Load()
 	total := m.total.Load()
-	return []*commonpb.Metric{
-		commonpb.NewMetricCounter(
+	return []metrics.Sample{
+		metrics.NewCounterSample(
 			makeMetricName(m.prefix, "apply_total"),
 			total,
 			m.labels...,
 		),
-		commonpb.NewMetricCounter(
+		metrics.NewCounterSample(
 			makeMetricName(m.prefix, "apply_errors_total"),
 			errors,
 			m.labels...,
 		),
-		{
-			Name:   makeMetricName(m.prefix, "apply_duration_seconds"),
-			Labels: m.labels,
-			Value:  commonpb.MetricValueToProto(m.duration),
-		},
+		metrics.NewHistogramSample(
+			makeMetricName(m.prefix, "apply_duration_seconds"),
+			m.duration.Snapshot(),
+			m.labels...,
+		),
 	}
 }
 
@@ -216,13 +216,14 @@ func (m *metricsService) GetMetrics(
 	ctx context.Context,
 	req *commonpb.GetMetricsRequest,
 ) (*commonpb.GetMetricsResponse, error) {
-	metricList := []*commonpb.Metric{}
+	batches := make([][]metrics.Sample, 0, len(m.collectors))
 	for _, collector := range m.collectors {
-		metricList = append(metricList, collector.Collect()...)
+		batches = append(batches, collector.Collect())
 	}
 
+	tags := commonpb.MetricTagsFromProto(req.GetTags())
 	return &commonpb.GetMetricsResponse{
-		Metrics: metrics.Filter(metricList, req.GetTags()),
+		Metrics: commonpb.MetricSamplesToProtoBatches(batches, tags),
 	}, nil
 }
 

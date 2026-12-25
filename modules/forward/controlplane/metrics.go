@@ -13,7 +13,7 @@ import (
 
 // metricsSource provides the module's metrics, filtered by tags.
 type metricsSource interface {
-	Metrics(tags ...*commonpb.MetricTag) ([]*commonpb.Metric, error)
+	Metrics(tags ...metrics.Label) ([]metrics.Sample, error)
 }
 
 // MetricsService exposes Forward module per-rule metrics over its own gRPC service.
@@ -31,17 +31,17 @@ func NewMetricsService(source metricsSource) *MetricsService {
 // GetMetrics returns a snapshot of Forward per-rule metrics matching the
 // request's tags.
 func (m *MetricsService) GetMetrics(ctx context.Context, req *commonpb.GetMetricsRequest) (*commonpb.GetMetricsResponse, error) {
-	all, err := m.source.Metrics(req.GetTags()...)
+	all, err := m.source.Metrics(commonpb.MetricTagsFromProto(req.GetTags())...)
 	if err != nil {
 		return nil, err
 	}
 
-	return &commonpb.GetMetricsResponse{Metrics: all}, nil
+	return &commonpb.GetMetricsResponse{Metrics: commonpb.MetricSamplesToProto(all)}, nil
 }
 
 // Metrics returns Forward per-rule metrics matching tags, collected from the
 // dataplane.
-func (m *ForwardService) Metrics(tags ...*commonpb.MetricTag) ([]*commonpb.Metric, error) {
+func (m *ForwardService) Metrics(tags ...metrics.Label) ([]metrics.Sample, error) {
 	all, err := m.collectDataplaneMetrics(tags)
 	if err != nil {
 		return nil, err
@@ -58,8 +58,8 @@ func (m *ForwardService) Metrics(tags ...*commonpb.MetricTag) ([]*commonpb.Metri
 // naming anything outside a config's own rule set — including a generic
 // per-module counter such as "rx" — leaves that config with nothing to
 // read.
-func (m *ForwardService) collectDataplaneMetrics(tags []*commonpb.MetricTag) ([]*commonpb.Metric, error) {
-	result := make([]*commonpb.Metric, 0)
+func (m *ForwardService) collectDataplaneMetrics(tags []metrics.Label) ([]metrics.Sample, error) {
+	result := make([]metrics.Sample, 0)
 	for _, configName := range m.core.List() {
 		// A config deleted since the listing has no counters to read.
 		ruleSet, ok := m.core.Get(configName)
@@ -86,7 +86,7 @@ func (m *ForwardService) collectDataplaneMetrics(tags []*commonpb.MetricTag) ([]
 				}
 			}
 
-			labels := []*commonpb.Label{
+			labels := []metrics.Label{
 				{Name: "config", Value: configName},
 				{Name: "device", Value: counter.Device},
 				{Name: "pipeline", Value: counter.Pipeline},
@@ -96,8 +96,8 @@ func (m *ForwardService) collectDataplaneMetrics(tags []*commonpb.MetricTag) ([]
 			}
 
 			result = append(result,
-				commonpb.NewMetricCounter("forward_rule_packets", packets, labels...),
-				commonpb.NewMetricCounter("forward_rule_bytes", bytes, labels...),
+				metrics.NewCounterSample("forward_rule_packets", packets, labels...),
+				metrics.NewCounterSample("forward_rule_bytes", bytes, labels...),
 			)
 		}
 	}

@@ -2,7 +2,6 @@ package acl
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
 	flatbuffers "github.com/google/flatbuffers/go"
@@ -11,7 +10,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/grpcmetrics"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
@@ -135,7 +133,7 @@ type ACLService struct {
 	// moduleMetricsFlight coalesces concurrent structural counter
 	// scrapes into one shared collection of per-position reads, run
 	// without holding a config lock like every shared-memory read.
-	moduleMetricsFlight metricsFlight[[]*commonpb.Metric]
+	moduleMetricsFlight metricsFlight[[]metrics.Sample]
 	// ruleMetricsFlight coalesces concurrent per-rule counter reads of
 	// both rule RPCs into one shared-memory read, equally without
 	// holding a config lock.
@@ -157,7 +155,7 @@ func NewACLService(backend Backend, options ...Option) *ACLService {
 			backend: backend,
 			log:     opts.Log,
 		}),
-		moduleMetricsFlight: newMetricsFlight[[]*commonpb.Metric]("module_metrics"),
+		moduleMetricsFlight: newMetricsFlight[[]metrics.Sample]("module_metrics"),
 		ruleMetricsFlight:   newMetricsFlight[[]zone.CounterGroup]("rule_metrics"),
 		log:                 opts.Log,
 	}
@@ -312,59 +310,36 @@ func (m *ACLService) GetRulesCounters(
 		}
 	}
 
-	groups, err := m.readRuleCounterGroups(ctx)
+	rules, err := m.RuleCounters(ctx, RulePosition{Config: name})
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return nil, err
-		}
-		return nil, status.Errorf(
-			codes.Internal, "failed to read rule counters: %v", err,
-		)
+		return nil, err
 	}
 
 	builder := flatbuffers.NewBuilder(0)
 	var offsets []flatbuffers.UOffsetT
-	for _, group := range groups {
-		location := groupLocation(group.Tags)
-		if name != "" && location["module_name"] != name {
-			continue
+	var previous *RulePosition
+	var config, device, pipeline, function, chain flatbuffers.UOffsetT
+	for rule := range rules {
+		position := rule.Position
+		if position != previous {
+			config = builder.CreateSharedString(position.Config)
+			device = builder.CreateSharedString(position.Device)
+			pipeline = builder.CreateSharedString(position.Pipeline)
+			function = builder.CreateSharedString(position.Function)
+			chain = builder.CreateSharedString(position.Chain)
+			previous = position
 		}
-
-		var config, device, pipeline, function, chain flatbuffers.UOffsetT
-		for _, counter := range group.Counters {
-			var packets, bytes uint64
-			for _, workerVals := range counter.Values {
-				if len(workerVals) > 0 {
-					packets += workerVals[0]
-				}
-				if len(workerVals) > 1 {
-					bytes += workerVals[1]
-				}
-			}
-
-			if packets == 0 && bytes == 0 {
-				continue
-			}
-
-			if config == 0 {
-				config = builder.CreateSharedString(location["module_name"])
-				device = builder.CreateSharedString(location["device"])
-				pipeline = builder.CreateSharedString(location["pipeline"])
-				function = builder.CreateSharedString(location["function"])
-				chain = builder.CreateSharedString(location["chain"])
-			}
-			counterName := builder.CreateString(counter.Name)
-			aclfb.RuleCounterStart(builder)
-			aclfb.RuleCounterAddConfig(builder, config)
-			aclfb.RuleCounterAddDevice(builder, device)
-			aclfb.RuleCounterAddPipeline(builder, pipeline)
-			aclfb.RuleCounterAddFunction(builder, function)
-			aclfb.RuleCounterAddChain(builder, chain)
-			aclfb.RuleCounterAddCounter(builder, counterName)
-			aclfb.RuleCounterAddPackets(builder, packets)
-			aclfb.RuleCounterAddBytes(builder, bytes)
-			offsets = append(offsets, aclfb.RuleCounterEnd(builder))
-		}
+		counterName := builder.CreateString(rule.Name)
+		aclfb.RuleCounterStart(builder)
+		aclfb.RuleCounterAddConfig(builder, config)
+		aclfb.RuleCounterAddDevice(builder, device)
+		aclfb.RuleCounterAddPipeline(builder, pipeline)
+		aclfb.RuleCounterAddFunction(builder, function)
+		aclfb.RuleCounterAddChain(builder, chain)
+		aclfb.RuleCounterAddCounter(builder, counterName)
+		aclfb.RuleCounterAddPackets(builder, rule.Packets)
+		aclfb.RuleCounterAddBytes(builder, rule.Bytes)
+		offsets = append(offsets, aclfb.RuleCounterEnd(builder))
 	}
 
 	counters := builder.CreateVectorOfTables(offsets)

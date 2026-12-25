@@ -31,104 +31,91 @@ func (m *Bucket) MarshalJSON() ([]byte, error) {
 	return json.Marshal(s)
 }
 
-func MetricValueToProto[T metrics.Counter | metrics.Gauge | metrics.Histogram](
-	v *T,
-) isMetric_Value {
-	switch v := any(v).(type) {
-	case *metrics.Counter:
-		return &Metric_Counter{
-			Counter: v.Load(),
-		}
-	case *metrics.Gauge:
-		return &Metric_Gauge{
-			Gauge: v.Load(),
-		}
-	case *metrics.Histogram:
-		bucketSnapshots := v.Snapshot()
-
-		// NOTE: The buckets are populated with raw per-bucket counts, not cumulative counts.
-		// This is a deliberate divergence from Prometheus/OpenTelemetry semantics where each
-		// bucket count is cumulative (includes all observations ≤ upper bound).
-		// Here, each bucket contains only the count of observations that fall within its
-		// specific range (previous_bound < value ≤ upper_bound).
-		buckets := make([]*Bucket, len(bucketSnapshots))
-		var totalCount uint64
-
-		for i := range bucketSnapshots {
-			bucket := &bucketSnapshots[i]
-			totalCount += bucket.Count
-			buckets[i] = &Bucket{
-				Count:      bucket.Count,
-				UpperBound: bucket.UpperBound,
-			}
-		}
-
-		return &Metric_Histogram{
-			Histogram: &Histogram{
-				Buckets:    buckets,
-				TotalCount: totalCount,
-			},
-		}
+// MetricTagsFromProto preserves repeated predicates on the same label.
+func MetricTagsFromProto(tags []*MetricTag) []metrics.Label {
+	result := make([]metrics.Label, 0, len(tags))
+	for _, tag := range tags {
+		result = append(result, metrics.Label{Name: tag.GetName(), Value: tag.GetValue()})
 	}
-
-	return nil
+	return result
 }
 
-// MetricLabelsToProto converts map-based labels to proto labels with deterministic ordering.
-func MetricLabelsToProto(labels metrics.Labels) []*Label {
-	keys := make([]string, 0, len(labels))
-	for k := range labels {
-		keys = append(keys, k)
+func metricLabelsToProto(labels []metrics.Label) []*Label {
+	values := make([]Label, len(labels))
+	result := make([]*Label, len(labels))
+	for idx, label := range labels {
+		values[idx] = Label{Name: label.Name, Value: label.Value}
+		result[idx] = &values[idx]
 	}
-	slices.Sort(keys)
-
-	res := make([]*Label, 0, len(keys))
-	for _, k := range keys {
-		res = append(res, &Label{
-			Name:  k,
-			Value: labels[k],
-		})
-	}
-
-	return res
+	return result
 }
 
-func MetricRefsToProto[T metrics.Counter | metrics.Gauge | metrics.Histogram](
-	refs []metrics.Metric[*T],
+// MetricSamplesToProto encodes samples in collection order.
+func MetricSamplesToProto(samples []metrics.Sample) []*Metric {
+	return MetricSamplesToProtoBatches([][]metrics.Sample{samples}, nil)
+}
+
+// MetricSamplesToProtoBatches filters and encodes batches in collection order.
+//
+// Filtering happens before protobuf values are built, while each collector's
+// sample slice remains owned by that collector.
+func MetricSamplesToProtoBatches(
+	batches [][]metrics.Sample,
+	tags []metrics.Label,
 ) []*Metric {
-	res := make([]*Metric, 0, len(refs))
-	for _, ref := range refs {
-		res = append(res, &Metric{
-			Name:   ref.ID.Name,
-			Labels: MetricLabelsToProto(ref.ID.Labels),
-			Value:  MetricValueToProto(ref.Value),
-		})
+	metricCount := 0
+	for _, batch := range batches {
+		metricCount += len(batch)
 	}
-	return res
+
+	values := make([]*metrics.Sample, 0, metricCount)
+	for _, batch := range batches {
+		for sampleIdx := range batch {
+			sample := &batch[sampleIdx]
+			if len(tags) != 0 && !metrics.Matches(sample.Labels, tags) {
+				continue
+			}
+			values = append(values, sample)
+		}
+	}
+	return metricSamplePointersToProto(values)
 }
 
-// NewMetricCounter builds a Metric carrying a Counter value.
-func NewMetricCounter(name string, value uint64, labels ...*Label) *Metric {
-	return &Metric{
-		Name:   name,
-		Labels: labels,
-		Value:  &Metric_Counter{Counter: value},
+func metricSamplePointersToProto(samples []*metrics.Sample) []*Metric {
+	values := make([]Metric, len(samples))
+	result := make([]*Metric, len(samples))
+	var previousSample *metrics.Sample
+	var previousLabels []*Label
+	for idx, sample := range samples {
+		labels := previousLabels
+		if previousSample == nil || !slices.Equal(sample.Labels, previousSample.Labels) {
+			labels = metricLabelsToProto(sample.Labels)
+		}
+		metricSampleToProto(&values[idx], sample, labels)
+		result[idx] = &values[idx]
+		previousSample = sample
+		previousLabels = labels
 	}
+	return result
 }
 
-// NewMetricGauge builds a Metric carrying a Gauge value.
-func NewMetricGauge(name string, value float64, labels ...*Label) *Metric {
-	return &Metric{
-		Name:   name,
-		Labels: labels,
-		Value:  &Metric_Gauge{Gauge: value},
-	}
-}
-
-// NewLabel builds a Label from a name/value pair.
-func NewLabel(name, value string) *Label {
-	return &Label{
-		Name:  name,
-		Value: value,
+func metricSampleToProto(metric *Metric, sample *metrics.Sample, labels []*Label) {
+	metric.Name = sample.Name
+	metric.Labels = labels
+	switch sample.Type {
+	case metrics.SampleTypeCounter:
+		metric.Value = &Metric_Counter{Counter: sample.Counter}
+	case metrics.SampleTypeGauge:
+		metric.Value = &Metric_Gauge{Gauge: sample.Gauge}
+	case metrics.SampleTypeHistogram:
+		buckets := make([]*Bucket, len(sample.Histogram))
+		var totalCount uint64
+		for idx, bucket := range sample.Histogram {
+			totalCount += bucket.Count
+			buckets[idx] = &Bucket{Count: bucket.Count, UpperBound: bucket.UpperBound}
+		}
+		metric.Value = &Metric_Histogram{
+			Histogram: &Histogram{Buckets: buckets, TotalCount: totalCount},
+		}
 	}
 }

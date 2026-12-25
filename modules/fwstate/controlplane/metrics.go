@@ -11,7 +11,7 @@ import (
 
 // metricsSource provides the module's metrics, filtered by tags.
 type metricsSource interface {
-	Metrics(tags ...*commonpb.MetricTag) ([]*commonpb.Metric, error)
+	Metrics(tags ...metrics.Label) ([]metrics.Sample, error)
 }
 
 // MetricsService exposes FWState module metrics over its own gRPC service.
@@ -37,16 +37,17 @@ func (m *MetricsService) GetMetrics(
 	ctx context.Context,
 	req *commonpb.GetMetricsRequest,
 ) (*commonpb.GetMetricsResponse, error) {
-	all := make([]*commonpb.Metric, 0)
+	tags := commonpb.MetricTagsFromProto(req.GetTags())
+	var all []metrics.Sample
 	for _, source := range m.sources {
-		collected, err := source.Metrics(req.GetTags()...)
+		collected, err := source.Metrics(tags...)
 		if err != nil {
 			return nil, err
 		}
 		all = append(all, collected...)
 	}
 
-	return &commonpb.GetMetricsResponse{Metrics: all}, nil
+	return &commonpb.GetMetricsResponse{Metrics: commonpb.MetricSamplesToProto(all)}, nil
 }
 
 // fwstateStructuralCounters lists the fixed fwstate counters whose metrics
@@ -75,7 +76,7 @@ var fwstateStructuralCounters = []string{
 //   - grpc_service:  fully-qualified gRPC service name (gRPC metrics)
 //   - grpc_method:   RPC name (gRPC metrics)
 //   - grpc_code:     gRPC status code string (grpc_server_handled_total only)
-func (m *FWStateService) Metrics(tags ...*commonpb.MetricTag) ([]*commonpb.Metric, error) {
+func (m *FWStateService) Metrics(tags ...metrics.Label) ([]metrics.Sample, error) {
 	result, err := m.collectDataplaneMetrics(tags)
 	if err != nil {
 		return nil, err
@@ -102,13 +103,13 @@ func (m *FWStateService) Metrics(tags ...*commonpb.MetricTag) ([]*commonpb.Metri
 //   - chain:    pipeline chain name
 //   - counter:  dataplane counter name (fwstate_counter_packets /
 //     fwstate_counter_bytes only)
-func (m *FWStateService) collectDataplaneMetrics(tags []*commonpb.MetricTag) ([]*commonpb.Metric, error) {
+func (m *FWStateService) collectDataplaneMetrics(tags []metrics.Label) ([]metrics.Sample, error) {
 	names, read := metrics.Query(tags,
 		metrics.WithStructuralCounters(fwstateStructuralCounters),
 		metrics.WithUnknownEntryCounters(),
 	)
 	if !read {
-		return []*commonpb.Metric{}, nil
+		return []metrics.Sample{}, nil
 	}
 
 	views, err := m.backend.ModuleCounters(names)
@@ -116,10 +117,10 @@ func (m *FWStateService) collectDataplaneMetrics(tags []*commonpb.MetricTag) ([]
 		return nil, err
 	}
 
-	result := make([]*commonpb.Metric, 0)
+	result := make([]metrics.Sample, 0)
 	for _, view := range views {
 		position := view.Position
-		baseLabels := []*commonpb.Label{
+		baseLabels := []metrics.Label{
 			{Name: "config", Value: position.ModuleName},
 			{Name: "device", Value: position.Device},
 			{Name: "pipeline", Value: position.Pipeline},
@@ -144,7 +145,7 @@ func (m *FWStateService) collectDataplaneMetrics(tags []*commonpb.MetricTag) ([]
 //
 // Counter series are omitted when all worker values are zero to reduce output
 // noise.
-func emitCounterMetrics(counter zone.Counter, baseLabels []*commonpb.Label) []*commonpb.Metric {
+func emitCounterMetrics(counter zone.Counter, baseLabels []metrics.Label) []metrics.Sample {
 	var packets, bytes uint64
 	for _, workerVals := range counter.Values {
 		if len(workerVals) > 0 {
@@ -161,14 +162,14 @@ func emitCounterMetrics(counter zone.Counter, baseLabels []*commonpb.Label) []*c
 
 	switch counter.Name {
 	case "fwstate_sync":
-		return []*commonpb.Metric{
-			commonpb.NewMetricCounter("fwstate_sync_packets", packets, baseLabels...),
-			commonpb.NewMetricCounter("fwstate_sync_bytes", bytes, baseLabels...),
+		return []metrics.Sample{
+			metrics.NewCounterSample("fwstate_sync_packets", packets, baseLabels...),
+			metrics.NewCounterSample("fwstate_sync_bytes", bytes, baseLabels...),
 		}
 	case "fwstate_passthrough":
-		return []*commonpb.Metric{
-			commonpb.NewMetricCounter("fwstate_passthrough_packets", packets, baseLabels...),
-			commonpb.NewMetricCounter("fwstate_passthrough_bytes", bytes, baseLabels...),
+		return []metrics.Sample{
+			metrics.NewCounterSample("fwstate_passthrough_packets", packets, baseLabels...),
+			metrics.NewCounterSample("fwstate_passthrough_bytes", bytes, baseLabels...),
 		}
 	// The *_inserted / *_insert_failed counters track state-table
 	// entries (sync frames), not packets: a single sync packet
@@ -176,67 +177,67 @@ func emitCounterMetrics(counter zone.Counter, baseLabels []*commonpb.Label) []*c
 	// Export them with an _entries suffix so they are not rendered
 	// under a packet/byte column.
 	case "fwstate_sync_v4_inserted":
-		return []*commonpb.Metric{
-			commonpb.NewMetricCounter("fwstate_sync_v4_inserted_entries", packets, baseLabels...),
+		return []metrics.Sample{
+			metrics.NewCounterSample("fwstate_sync_v4_inserted_entries", packets, baseLabels...),
 		}
 	case "fwstate_sync_v6_inserted":
-		return []*commonpb.Metric{
-			commonpb.NewMetricCounter("fwstate_sync_v6_inserted_entries", packets, baseLabels...),
+		return []metrics.Sample{
+			metrics.NewCounterSample("fwstate_sync_v6_inserted_entries", packets, baseLabels...),
 		}
 	case "fwstate_sync_v4_insert_failed":
-		return []*commonpb.Metric{
-			commonpb.NewMetricCounter("fwstate_sync_v4_insert_failed_entries", packets, baseLabels...),
+		return []metrics.Sample{
+			metrics.NewCounterSample("fwstate_sync_v4_insert_failed_entries", packets, baseLabels...),
 		}
 	case "fwstate_sync_v6_insert_failed":
-		return []*commonpb.Metric{
-			commonpb.NewMetricCounter("fwstate_sync_v6_insert_failed_entries", packets, baseLabels...),
+		return []metrics.Sample{
+			metrics.NewCounterSample("fwstate_sync_v6_insert_failed_entries", packets, baseLabels...),
 		}
 	case "fwstate_sync_v4_suppressed":
-		return []*commonpb.Metric{
-			commonpb.NewMetricCounter("fwstate_sync_v4_suppressed_entries", packets, baseLabels...),
+		return []metrics.Sample{
+			metrics.NewCounterSample("fwstate_sync_v4_suppressed_entries", packets, baseLabels...),
 		}
 	case "fwstate_sync_v6_suppressed":
-		return []*commonpb.Metric{
-			commonpb.NewMetricCounter("fwstate_sync_v6_suppressed_entries", packets, baseLabels...),
+		return []metrics.Sample{
+			metrics.NewCounterSample("fwstate_sync_v6_suppressed_entries", packets, baseLabels...),
 		}
 	case "fwstate_external_dropped":
-		return []*commonpb.Metric{
-			commonpb.NewMetricCounter("fwstate_external_dropped_packets", packets, baseLabels...),
-			commonpb.NewMetricCounter("fwstate_external_dropped_bytes", bytes, baseLabels...),
+		return []metrics.Sample{
+			metrics.NewCounterSample("fwstate_external_dropped_packets", packets, baseLabels...),
+			metrics.NewCounterSample("fwstate_external_dropped_bytes", bytes, baseLabels...),
 		}
 	case "fwstate_internal_forwarded":
-		return []*commonpb.Metric{
-			commonpb.NewMetricCounter("fwstate_internal_forwarded_packets", packets, baseLabels...),
-			commonpb.NewMetricCounter("fwstate_internal_forwarded_bytes", bytes, baseLabels...),
+		return []metrics.Sample{
+			metrics.NewCounterSample("fwstate_internal_forwarded_packets", packets, baseLabels...),
+			metrics.NewCounterSample("fwstate_internal_forwarded_bytes", bytes, baseLabels...),
 		}
 	case "fwstate_sync_alloc_failed":
-		return []*commonpb.Metric{
-			commonpb.NewMetricCounter("fwstate_sync_alloc_failed_packets", packets, baseLabels...),
+		return []metrics.Sample{
+			metrics.NewCounterSample("fwstate_sync_alloc_failed_packets", packets, baseLabels...),
 		}
 	// Generic per-module counters registered for every module.
 	case "rx":
-		return []*commonpb.Metric{
-			commonpb.NewMetricCounter("fwstate_rx_packets", packets, baseLabels...),
-			commonpb.NewMetricCounter("fwstate_rx_bytes", bytes, baseLabels...),
+		return []metrics.Sample{
+			metrics.NewCounterSample("fwstate_rx_packets", packets, baseLabels...),
+			metrics.NewCounterSample("fwstate_rx_bytes", bytes, baseLabels...),
 		}
 	case "tx":
-		return []*commonpb.Metric{
-			commonpb.NewMetricCounter("fwstate_tx_packets", packets, baseLabels...),
-			commonpb.NewMetricCounter("fwstate_tx_bytes", bytes, baseLabels...),
+		return []metrics.Sample{
+			metrics.NewCounterSample("fwstate_tx_packets", packets, baseLabels...),
+			metrics.NewCounterSample("fwstate_tx_bytes", bytes, baseLabels...),
 		}
 	// The drop metric counts packets the module dropped itself. For fwstate,
 	// this is meaningful: external sync packets are dropped when they cannot be
 	// inserted, so it deserves a dedicated pair like the others rather than
 	// falling through to the generic arm.
 	case "drop":
-		return []*commonpb.Metric{
-			commonpb.NewMetricCounter("fwstate_drop_packets", packets, baseLabels...),
-			commonpb.NewMetricCounter("fwstate_drop_bytes", bytes, baseLabels...),
+		return []metrics.Sample{
+			metrics.NewCounterSample("fwstate_drop_packets", packets, baseLabels...),
+			metrics.NewCounterSample("fwstate_drop_bytes", bytes, baseLabels...),
 		}
 	case "reschedule":
-		return []*commonpb.Metric{
-			commonpb.NewMetricCounter("fwstate_reschedule_packets", packets, baseLabels...),
-			commonpb.NewMetricCounter("fwstate_reschedule_bytes", bytes, baseLabels...),
+		return []metrics.Sample{
+			metrics.NewCounterSample("fwstate_reschedule_packets", packets, baseLabels...),
+			metrics.NewCounterSample("fwstate_reschedule_bytes", bytes, baseLabels...),
 		}
 	default:
 		// Any counter not listed above (e.g. one added in the future) is
@@ -244,11 +245,11 @@ func emitCounterMetrics(counter zone.Counter, baseLabels []*commonpb.Label) []*c
 		// is never silently dropped.
 		counterLabels := append(
 			baseLabels,
-			&commonpb.Label{Name: "counter", Value: counter.Name},
+			metrics.Label{Name: "counter", Value: counter.Name},
 		)
-		return []*commonpb.Metric{
-			commonpb.NewMetricCounter("fwstate_counter_packets", packets, counterLabels...),
-			commonpb.NewMetricCounter("fwstate_counter_bytes", bytes, counterLabels...),
+		return []metrics.Sample{
+			metrics.NewCounterSample("fwstate_counter_packets", packets, counterLabels...),
+			metrics.NewCounterSample("fwstate_counter_bytes", bytes, counterLabels...),
 		}
 	}
 }

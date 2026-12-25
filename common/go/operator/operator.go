@@ -11,7 +11,7 @@ import (
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/common/go/readiness"
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 )
@@ -370,7 +370,7 @@ func newOperatorMetrics[T any](option *metricsOption, targets []Target[T]) opera
 		recorded.Collectors = append(recorded.Collectors, reconciler)
 	}
 	for idx, target := range targets {
-		labels := append(slices.Clip(config.Labels), commonpb.NewLabel("gateway", target.Name))
+		labels := append(slices.Clip(config.Labels), metrics.Label{Name: "gateway", Value: target.Name})
 		recorded.Targets[idx] = newApplyMetrics(makeMetricName(config.Prefix, "gateway"), labels...)
 		recorded.Collectors = append(recorded.Collectors, recorded.Targets[idx])
 	}

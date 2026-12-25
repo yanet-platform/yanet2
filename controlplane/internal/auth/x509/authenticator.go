@@ -14,7 +14,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/controlplane/internal/auth/core"
 )
@@ -191,7 +190,7 @@ func (m *Authenticator) ClientCAs() *x509.CertPool {
 
 // Collect reports the revocation list and refresh metrics of the store and
 // the expiry of the certificates each user recently presented.
-func (m *Authenticator) Collect() []*commonpb.Metric {
+func (m *Authenticator) Collect() []metrics.Sample {
 	return append(m.store.Collect(), m.collectPresented(time.Now())...)
 }
 
@@ -261,7 +260,7 @@ func (m *Authenticator) recordPresented(user string, leaf *x509.Certificate, now
 // A certificate unused for longer is dropped first, so a user whose every
 // connection presents a renewed certificate moves on to its expiry once
 // the window has passed.
-func (m *Authenticator) collectPresented(now time.Time) []*commonpb.Metric {
+func (m *Authenticator) collectPresented(now time.Time) []metrics.Sample {
 	m.evictPresented(now.Add(-presentedRetention))
 
 	earliest := map[string]time.Time{}
@@ -272,12 +271,12 @@ func (m *Authenticator) collectPresented(now time.Time) []*commonpb.Metric {
 		}
 	}
 
-	out := make([]*commonpb.Metric, 0, len(earliest))
+	out := make([]metrics.Sample, 0, len(earliest))
 	for _, user := range slices.Sorted(maps.Keys(earliest)) {
-		out = append(out, commonpb.NewMetricGauge(
+		out = append(out, metrics.NewGaugeSample(
 			metricClientCertificateNotAfter,
 			float64(earliest[user].Unix()),
-			commonpb.NewLabel(labelUser, user),
+			metrics.Label{Name: labelUser, Value: user},
 		))
 	}
 

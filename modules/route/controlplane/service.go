@@ -642,7 +642,7 @@ func extendDeviceTable(table []string, request *routepb.UpdateFIBRequest) ([]str
 //   - grpc_service: fully-qualified gRPC service name (gRPC metrics)
 //   - grpc_method:  RPC name (gRPC metrics)
 //   - grpc_code:    gRPC status code string (grpc_server_handled_total only)
-func (m *RouteService) Metrics(tags ...*commonpb.MetricTag) ([]*commonpb.Metric, error) {
+func (m *RouteService) Metrics(tags ...metrics.Label) ([]metrics.Sample, error) {
 	result := m.collectConfigMetrics()
 	dataplane, err := m.collectDataplaneMetrics(tags)
 	if err != nil {
@@ -666,37 +666,37 @@ func (m *RouteService) Metrics(tags ...*commonpb.MetricTag) ([]*commonpb.Metric,
 // The FIB size is reported per address family, so the combined total stays
 // derivable as a sum over the family label. Every value was measured when
 // the config was applied, so a scrape costs no shared-memory traversal.
-func (m *RouteService) collectConfigMetrics() []*commonpb.Metric {
+func (m *RouteService) collectConfigMetrics() []metrics.Sample {
 	names := m.configs.Names()
-	result := make([]*commonpb.Metric, 0, 6*len(names))
+	result := make([]metrics.Sample, 0, 6*len(names))
 	for _, name := range names {
 		entry, ok := m.configs.Get(name)
 		if !ok {
 			continue
 		}
-		configLabels := []*commonpb.Label{
+		configLabels := []metrics.Label{
 			{Name: "config", Value: name},
 		}
-		v4Labels := []*commonpb.Label{
+		v4Labels := []metrics.Label{
 			{Name: "config", Value: name},
 			{Name: "family", Value: "v4"},
 		}
-		v6Labels := []*commonpb.Label{
+		v6Labels := []metrics.Label{
 			{Name: "config", Value: name},
 			{Name: "family", Value: "v6"},
 		}
 
 		result = append(result,
-			commonpb.NewMetricGauge("route_fib_entries", float64(entry.FIBRangeCountV4), v4Labels...),
-			commonpb.NewMetricGauge("route_fib_entries", float64(entry.FIBRangeCountV6), v6Labels...),
-			commonpb.NewMetricGauge("route_fib_hosts", float64(entry.HostCountV4), v4Labels...),
-			commonpb.NewMetricGauge("route_fib_hosts", float64(entry.HostCountV6), v6Labels...),
-			commonpb.NewMetricGauge("route_nexthops", float64(entry.NexthopCount), configLabels...),
+			metrics.NewGaugeSample("route_fib_entries", float64(entry.FIBRangeCountV4), v4Labels...),
+			metrics.NewGaugeSample("route_fib_entries", float64(entry.FIBRangeCountV6), v6Labels...),
+			metrics.NewGaugeSample("route_fib_hosts", float64(entry.HostCountV4), v4Labels...),
+			metrics.NewGaugeSample("route_fib_hosts", float64(entry.HostCountV6), v6Labels...),
+			metrics.NewGaugeSample("route_nexthops", float64(entry.NexthopCount), configLabels...),
 		)
 		// A table applied by an earlier process has no apply time to
 		// report.
 		if !entry.UpdatedAt.IsZero() {
-			result = append(result, commonpb.NewMetricGauge(
+			result = append(result, metrics.NewGaugeSample(
 				"route_config_updated_timestamp_seconds",
 				float64(entry.UpdatedAt.Unix()),
 				configLabels...,

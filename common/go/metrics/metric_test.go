@@ -3,6 +3,8 @@ package metrics_test
 import (
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/yanet-platform/yanet2/common/go/metrics"
 )
 
@@ -63,4 +65,15 @@ func TestMetricIDEquals(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Test_LabelsFromMap_Order verifies that label order is deterministic.
+func Test_LabelsFromMap_Order(t *testing.T) {
+	labels := metrics.Labels{"z": "last", "a": "first", "m": "middle"}
+	require.Equal(t, []metrics.Label{
+		{Name: "a", Value: "first"},
+		{Name: "m", Value: "middle"},
+		{Name: "z", Value: "last"},
+	}, metrics.LabelsFromMap(labels))
+	require.Empty(t, metrics.LabelsFromMap(nil))
 }

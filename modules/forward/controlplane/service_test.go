@@ -19,6 +19,7 @@ import (
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
@@ -339,11 +340,11 @@ func TestMetricsExactTagNeverReadsForeignCounter(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	all, err := svc.Metrics(&commonpb.MetricTag{Name: "counter", Value: "rx"})
+	all, err := svc.Metrics(metrics.Label{Name: "counter", Value: "rx"})
 	require.NoError(t, err)
 
 	for _, metric := range all {
-		require.NotContains(t, metric.GetName(), "forward_rule")
+		require.NotContains(t, metric.Name, "forward_rule")
 	}
 	require.Empty(t, backend.queries, "rx is not one of the config's own rule counters, so ModuleCounters must never be called")
 }

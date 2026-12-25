@@ -13,7 +13,7 @@ import (
 
 // metricsSource provides the module's metrics, filtered by tags.
 type metricsSource interface {
-	Metrics(tags ...*commonpb.MetricTag) ([]*commonpb.Metric, error)
+	Metrics(tags ...metrics.Label) ([]metrics.Sample, error)
 }
 
 // MetricsService exposes route module metrics over its own gRPC service.
@@ -31,12 +31,12 @@ func NewMetricsService(source metricsSource) *MetricsService {
 // GetMetrics returns a snapshot of route module metrics matching the
 // request's tags.
 func (m *MetricsService) GetMetrics(ctx context.Context, req *commonpb.GetMetricsRequest) (*commonpb.GetMetricsResponse, error) {
-	all, err := m.source.Metrics(req.GetTags()...)
+	all, err := m.source.Metrics(commonpb.MetricTagsFromProto(req.GetTags())...)
 	if err != nil {
 		return nil, err
 	}
 
-	return &commonpb.GetMetricsResponse{Metrics: all}, nil
+	return &commonpb.GetMetricsResponse{Metrics: commonpb.MetricSamplesToProto(all)}, nil
 }
 
 // counterMapping projects one route dataplane counter onto the metric family
@@ -92,8 +92,8 @@ var counterNames = slices.Sorted(maps.Keys(counterMappings))
 // exact tag naming anything outside a config's own reachable names leaves
 // that config with nothing to read — a module-level or foreign-config
 // counter can never surface under this family.
-func (m *RouteService) collectNexthopMetrics(tags []*commonpb.MetricTag) ([]*commonpb.Metric, error) {
-	result := make([]*commonpb.Metric, 0)
+func (m *RouteService) collectNexthopMetrics(tags []metrics.Label) ([]metrics.Sample, error) {
+	result := make([]metrics.Sample, 0)
 	for _, configName := range m.configs.Names() {
 		entry, ok := m.configs.Get(configName)
 		if !ok {
@@ -119,7 +119,7 @@ func (m *RouteService) collectNexthopMetrics(tags []*commonpb.MetricTag) ([]*com
 				}
 			}
 
-			labels := []*commonpb.Label{
+			labels := []metrics.Label{
 				{Name: "config", Value: configName},
 				{Name: "device", Value: counter.Device},
 				{Name: "pipeline", Value: counter.Pipeline},
@@ -129,8 +129,8 @@ func (m *RouteService) collectNexthopMetrics(tags []*commonpb.MetricTag) ([]*com
 			}
 
 			result = append(result,
-				commonpb.NewMetricCounter("route_nexthop_packets", packets, labels...),
-				commonpb.NewMetricCounter("route_nexthop_bytes", bytes, labels...),
+				metrics.NewCounterSample("route_nexthop_packets", packets, labels...),
+				metrics.NewCounterSample("route_nexthop_bytes", bytes, labels...),
 			)
 		}
 	}
@@ -147,13 +147,13 @@ func (m *RouteService) collectNexthopMetrics(tags []*commonpb.MetricTag) ([]*com
 // disappears and reappears breaks rate() in Prometheus, and the empty
 // route list counters are invariant canaries expected to read zero
 // forever, which only works if they are visible.
-func (m *RouteService) collectDataplaneMetrics(tags []*commonpb.MetricTag) ([]*commonpb.Metric, error) {
+func (m *RouteService) collectDataplaneMetrics(tags []metrics.Label) ([]metrics.Sample, error) {
 	names, read := metrics.Query(tags, metrics.WithStructuralCounters(counterNames))
 	if !read {
-		return []*commonpb.Metric{}, nil
+		return []metrics.Sample{}, nil
 	}
 
-	result := make([]*commonpb.Metric, 0)
+	result := make([]metrics.Sample, 0)
 	for _, configName := range m.configs.Names() {
 		counters, err := m.backend.ModuleCounters(configName, names)
 		if err != nil {
@@ -175,7 +175,7 @@ func (m *RouteService) collectDataplaneMetrics(tags []*commonpb.MetricTag) ([]*c
 				}
 			}
 
-			labels := []*commonpb.Label{
+			labels := []metrics.Label{
 				{Name: "config", Value: configName},
 				{Name: "device", Value: counter.Device},
 				{Name: "pipeline", Value: counter.Pipeline},
@@ -184,12 +184,12 @@ func (m *RouteService) collectDataplaneMetrics(tags []*commonpb.MetricTag) ([]*c
 				{Name: "family", Value: mapping.Family},
 			}
 			if mapping.Reason != "" {
-				labels = append(labels, &commonpb.Label{Name: "reason", Value: mapping.Reason})
+				labels = append(labels, metrics.Label{Name: "reason", Value: mapping.Reason})
 			}
 
 			result = append(result,
-				commonpb.NewMetricCounter(mapping.Metric+"_packets", packets, labels...),
-				commonpb.NewMetricCounter(mapping.Metric+"_bytes", bytes, labels...),
+				metrics.NewCounterSample(mapping.Metric+"_packets", packets, labels...),
+				metrics.NewCounterSample(mapping.Metric+"_bytes", bytes, labels...),
 			)
 		}
 	}

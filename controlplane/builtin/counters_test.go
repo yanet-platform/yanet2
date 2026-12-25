@@ -19,6 +19,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/builtin"
 	"github.com/yanet-platform/yanet2/controlplane/gateway"
@@ -67,23 +68,23 @@ func setWorkerCounter(t *testing.T, instance *zone.Instance, worker int, name st
 // with renamed or dropped labels cannot slip through a subset match.
 func metricByExactLabels(
 	t *testing.T,
-	metrics []*commonpb.Metric,
+	metrics []metrics.Sample,
 	name string,
 	want map[string]string,
-) *commonpb.Metric {
+) *metrics.Sample {
 	t.Helper()
 
 	for _, metric := range metrics {
-		if metric.GetName() != name {
+		if metric.Name != name {
 			continue
 		}
 
-		got := make(map[string]string, len(metric.GetLabels()))
-		for _, label := range metric.GetLabels() {
-			got[label.GetName()] = label.GetValue()
+		got := make(map[string]string, len(metric.Labels))
+		for _, label := range metric.Labels {
+			got[label.Name] = label.Value
 		}
 		if maps.Equal(got, want) {
-			return metric
+			return &metric
 		}
 	}
 
@@ -152,7 +153,7 @@ func Test_Counters_CollectEmitsPoolGauges(t *testing.T) {
 			"capacity gauge with exactly the labels %v is missing",
 			labels,
 		)
-		require.Equal(t, float64(1024), capacity.GetGauge())
+		require.Equal(t, float64(1024), capacity.Gauge)
 
 		available := metricByExactLabels(t, metrics, "worker_rx_mempool_available", labels)
 		require.NotNil(
@@ -161,7 +162,7 @@ func Test_Counters_CollectEmitsPoolGauges(t *testing.T) {
 			"availability gauge with exactly the labels %v is missing",
 			labels,
 		)
-		require.Equal(t, float64(1024), available.GetGauge())
+		require.Equal(t, float64(1024), available.Gauge)
 	}
 
 	disposed := metricByExactLabels(t, metrics, "worker_disposed", map[string]string{
@@ -191,7 +192,7 @@ func Test_Counters_CollectEmitsChainedDrops(t *testing.T) {
 		"queue_id":   "0",
 	})
 	require.NotNil(t, chained, "the chained drops series is missing")
-	require.Equal(t, uint64(7), chained.GetCounter())
+	require.Equal(t, uint64(7), chained.Counter)
 }
 
 // Test_Counters_WorkersRejectsInvalidPoolSnapshot verifies that a pool
@@ -226,9 +227,9 @@ func Test_Counters_CollectOmitsWorkerFamilyOnInvalidPoolSnapshot(t *testing.T) {
 	for _, metric := range metrics {
 		require.False(
 			t,
-			strings.HasPrefix(metric.GetName(), "worker_"),
+			strings.HasPrefix(metric.Name, "worker_"),
 			"%s must be absent from the snapshot",
-			metric.GetName(),
+			metric.Name,
 		)
 	}
 
@@ -395,19 +396,19 @@ func Test_Counters_WorkerFieldsAndMetrics(t *testing.T) {
 	} {
 		metric := metricByExactLabels(t, metrics, "worker_"+name, labels)
 		require.NotNil(t, metric, name)
-		require.Equal(t, value, metric.GetCounter(), name)
+		require.Equal(t, value, metric.Counter, name)
 	}
-	histogram := metricByExactLabels(t, metrics, "worker_rx_bursts", labels).GetHistogram()
+	histogram := metricByExactLabels(t, metrics, "worker_rx_bursts", labels).Histogram
 	require.NotNil(t, histogram)
-	require.Equal(t, uint64(8), histogram.TotalCount)
-	require.Len(t, histogram.Buckets, len(burstValues)+1)
+	require.Len(t, histogram, len(burstValues)+1)
+	require.Zero(t, histogram[len(burstValues)].Count)
 	for idx, count := range burstValues {
-		require.Equal(t, count, histogram.Buckets[idx].Count)
-		require.Equal(t, float64(idx), histogram.Buckets[idx].UpperBound)
+		require.Equal(t, count, histogram[idx].Count)
+		require.Equal(t, float64(idx), histogram[idx].UpperBound)
 	}
-	require.True(t, math.IsInf(histogram.Buckets[len(burstValues)].UpperBound, 1))
+	require.True(t, math.IsInf(histogram[len(burstValues)].UpperBound, 1))
 	setWorkerCounter(t, instance, 0, "iterations", 22)
-	require.Equal(t, uint64(22), metricByExactLabels(t, service.Collect(), "worker_iterations", labels).GetCounter())
+	require.Equal(t, uint64(22), metricByExactLabels(t, service.Collect(), "worker_iterations", labels).Counter)
 	require.Equal(t, uint64(10), response.Workers[0].Iterations)
 }
 
@@ -451,7 +452,7 @@ func Test_Counters_PortsAndMetrics(t *testing.T) {
 		"port_id": "9", "port_name": "port-nine", "counter": "rx_bytes",
 	})
 	require.NotNil(t, metric)
-	require.Equal(t, uint64(19), metric.GetCounter())
+	require.Equal(t, uint64(19), metric.Counter)
 	require.Equal(t, uint64(17), response.Ports[0].Counters[0].Value)
 	fixture.Dataplane.PortCounters.Set(nil)
 	_, err = service.Ports(t.Context(), &ynpb.PortCountersRequest{})

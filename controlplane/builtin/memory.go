@@ -9,7 +9,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
@@ -107,42 +107,42 @@ func (m *Memory) ExtendAgent(
 // request up to a pool size, and an out-of-order module teardown can
 // drop a live subtree from the tree walk, so the tree is attribution
 // only.
-func (m *Memory) Collect() []*commonpb.Metric {
-	metrics := MemoryMetrics(m.instance.AgentMemory())
-	metrics = append(metrics, CPMemoryMetrics(m.instance.CPMemory())...)
-	return append(metrics, CPAllocatorMetrics(m.instance.CPAllocatorStats())...)
+func (m *Memory) Collect() []metrics.Sample {
+	samples := MemoryMetrics(m.instance.AgentMemory())
+	samples = append(samples, CPMemoryMetrics(m.instance.CPMemory())...)
+	return append(samples, CPAllocatorMetrics(m.instance.CPAllocatorStats())...)
 }
 
 // CPAllocatorMetrics reports shared control-plane capacity independently of
 // whether any agent has attached.
-func CPAllocatorMetrics(stats zone.AllocatorStats) []*commonpb.Metric {
+func CPAllocatorMetrics(stats zone.AllocatorStats) []metrics.Sample {
 	return allocatorMetrics("cp", "", stats)
 }
 
-func allocatorMetrics(scope string, agent string, stats zone.AllocatorStats) []*commonpb.Metric {
-	labels := []*commonpb.Label{
-		commonpb.NewLabel("scope", scope),
-		commonpb.NewLabel("agent", agent),
+func allocatorMetrics(scope string, agent string, stats zone.AllocatorStats) []metrics.Sample {
+	labels := []metrics.Label{
+		{Name: "scope", Value: scope},
+		{Name: "agent", Value: agent},
 	}
-	metrics := []*commonpb.Metric{
-		commonpb.NewMetricGauge("memory_allocator_free_bytes", float64(stats.FreeBytes), labels...),
-		commonpb.NewMetricGauge("memory_allocator_largest_free_block_bytes", float64(stats.LargestFreeBlockBytes), labels...),
+	samples := []metrics.Sample{
+		metrics.NewGaugeSample("memory_allocator_free_bytes", float64(stats.FreeBytes), labels...),
+		metrics.NewGaugeSample("memory_allocator_largest_free_block_bytes", float64(stats.LargestFreeBlockBytes), labels...),
 	}
 	for _, pool := range stats.Pools {
-		metrics = append(metrics, commonpb.NewMetricGauge(
+		samples = append(samples, metrics.NewGaugeSample(
 			"memory_allocator_free_blocks",
 			float64(pool.FreeBlocks),
 			labels[0],
 			labels[1],
-			commonpb.NewLabel("block_size_bytes", strconv.FormatUint(pool.BlockSizeBytes, 10)),
+			metrics.Label{Name: "block_size_bytes", Value: strconv.FormatUint(pool.BlockSizeBytes, 10)},
 		))
 	}
-	return metrics
+	return samples
 }
 
 // MemoryMetrics converts a shared-memory agent snapshot into gauges.
-func MemoryMetrics(agents []zone.AgentMemory) []*commonpb.Metric {
-	metrics := make([]*commonpb.Metric, 0)
+func MemoryMetrics(agents []zone.AgentMemory) []metrics.Sample {
+	samples := make([]metrics.Sample, 0)
 
 	for _, agent := range agents {
 		if len(agent.Instances) == 0 {
@@ -150,23 +150,23 @@ func MemoryMetrics(agents []zone.AgentMemory) []*commonpb.Metric {
 		}
 
 		live := agent.Instances[0]
-		agentLabel := commonpb.NewLabel("agent", agent.Name)
+		agentLabel := metrics.Label{Name: "agent", Value: agent.Name}
 
 		var retiredBytes uint64
 		for _, instance := range agent.Instances[1:] {
 			retiredBytes += instance.MemoryLimit
 		}
 
-		metrics = append(metrics,
-			commonpb.NewMetricGauge("memory_arena_limit_bytes", float64(live.MemoryLimit), agentLabel),
-			commonpb.NewMetricGauge("memory_arena_free_bytes", float64(live.FreeBytes), agentLabel),
-			commonpb.NewMetricGauge("memory_retired_arena_bytes", float64(retiredBytes), agentLabel),
+		samples = append(samples,
+			metrics.NewGaugeSample("memory_arena_limit_bytes", float64(live.MemoryLimit), agentLabel),
+			metrics.NewGaugeSample("memory_arena_free_bytes", float64(live.FreeBytes), agentLabel),
+			metrics.NewGaugeSample("memory_retired_arena_bytes", float64(retiredBytes), agentLabel),
 		)
-		metrics = append(metrics, contextUsedMetrics(agent.Name, live.MemoryTree)...)
-		metrics = append(metrics, allocatorMetrics("agent", agent.Name, live.Allocator)...)
+		samples = append(samples, contextUsedMetrics(agent.Name, live.MemoryTree)...)
+		samples = append(samples, allocatorMetrics("agent", agent.Name, live.Allocator)...)
 	}
 
-	return metrics
+	return samples
 }
 
 // contextUsedMetrics builds the per-context-path attribution gauge from
@@ -177,20 +177,20 @@ func MemoryMetrics(agents []zone.AgentMemory) []*commonpb.Metric {
 // stay distinguishable. Nodes that still resolve to an identical path
 // are summed into one series instead of being emitted as duplicates,
 // which a scraper would otherwise reject.
-func contextUsedMetrics(agent string, tree []zone.MemoryNode) []*commonpb.Metric {
+func contextUsedMetrics(agent string, tree []zone.MemoryNode) []metrics.Sample {
 	usage := contextPathUsed(tree)
 
-	metrics := make([]*commonpb.Metric, 0, len(usage))
+	samples := make([]metrics.Sample, 0, len(usage))
 	for _, entry := range usage {
-		metrics = append(metrics, commonpb.NewMetricGauge(
+		samples = append(samples, metrics.NewGaugeSample(
 			"memory_context_used_bytes",
 			float64(entry.Used),
-			commonpb.NewLabel("agent", agent),
-			commonpb.NewLabel("path", entry.Path),
+			metrics.Label{Name: "agent", Value: agent},
+			metrics.Label{Name: "path", Value: entry.Path},
 		))
 	}
 
-	return metrics
+	return samples
 }
 
 // CPMemoryMetrics converts the controlplane zone's own memory snapshot
@@ -199,22 +199,22 @@ func contextUsedMetrics(agent string, tree []zone.MemoryNode) []*commonpb.Metric
 // The zone is not an agent arena, and a path key alone cannot separate it
 // from an agent of the same name, so its gauges live under memory_cp_*
 // names instead of the agent-labelled memory_* ones.
-func CPMemoryMetrics(cp zone.CPMemory) []*commonpb.Metric {
+func CPMemoryMetrics(cp zone.CPMemory) []metrics.Sample {
 	usage := contextPathUsed(cp.MemoryTree)
 
-	metrics := make([]*commonpb.Metric, 0, len(usage)+1)
-	metrics = append(metrics,
-		commonpb.NewMetricGauge("memory_cp_free_bytes", float64(cp.FreeBytes)),
+	samples := make([]metrics.Sample, 0, len(usage)+1)
+	samples = append(samples,
+		metrics.NewGaugeSample("memory_cp_free_bytes", float64(cp.FreeBytes)),
 	)
 	for _, entry := range usage {
-		metrics = append(metrics, commonpb.NewMetricGauge(
+		samples = append(samples, metrics.NewGaugeSample(
 			"memory_cp_context_used_bytes",
 			float64(entry.Used),
-			commonpb.NewLabel("path", entry.Path),
+			metrics.Label{Name: "path", Value: entry.Path},
 		))
 	}
 
-	return metrics
+	return samples
 }
 
 // contextUsage is one summed per-path live-byte total.

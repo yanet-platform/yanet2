@@ -12,7 +12,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/controlplane/internal/auth/loader"
 )
@@ -190,21 +189,21 @@ func (m *Store) Reload() error {
 //
 // A source is labeled without the credentials and query its URL may carry,
 // since metrics are read more widely than the configuration.
-func (m *Store) Collect() []*commonpb.Metric {
-	var out []*commonpb.Metric
+func (m *Store) Collect() []metrics.Sample {
+	var out []metrics.Sample
 	for _, info := range m.RevocationLists() {
-		out = append(out, commonpb.NewMetricGauge(
+		out = append(out, metrics.NewGaugeSample(
 			metricCRLNextUpdate,
 			float64(info.NextUpdate.Unix()),
-			commonpb.MetricLabelsToProto(metrics.Labels{labelSource: sourceLabel(info.Source)})...,
+			metrics.Label{Name: labelSource, Value: sourceLabel(info.Source)},
 		))
 	}
 	for _, sources := range [][]loader.Loader{m.caSources, m.crlSources} {
 		for _, source := range sources {
-			out = append(out, commonpb.NewMetricCounter(
+			out = append(out, metrics.NewCounterSample(
 				metricRefreshErrors,
 				m.refreshErrors[source.Source()].Load(),
-				commonpb.MetricLabelsToProto(metrics.Labels{labelSource: sourceLabel(source.Source())})...,
+				metrics.Label{Name: labelSource, Value: sourceLabel(source.Source())},
 			))
 		}
 	}
