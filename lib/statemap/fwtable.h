@@ -410,3 +410,121 @@ fwtable_insert(
 		table, worker_idx, now, ttl, key, value, lock, NULL
 	);
 }
+
+// What fwtable_insert_in_head_if returns where the entry holding the key
+// live refused the write.
+#define FWTABLE_INSERT_REFUSED -2
+
+// Whether a write is the refresh of the entry that holds its key live: the
+// writer's context, and the entry as it stands.
+typedef bool (*fwmap_insert_allowed_fn_t)(void *ctx, const void *stored);
+
+// Insert or update as fwtable_insert_in_head does, an entry that holds the
+// key live deciding first whether the write is its refresh.
+//
+// The entry, in the head layer or the copy behind it that a first write
+// would promote, is asked under the head bucket's lock and before anything
+// is written. On a refusal it is left as it is, no lock is left taken, and
+// FWTABLE_INSERT_REFUSED is returned. A vacant slot takes the value as a
+// first write unasked; a key expired in a slot of the head layer is vacant.
+// The lock and the layer outputs follow fwtable_insert_in_head.
+static inline int64_t
+fwtable_insert_in_head_if(
+	fwtable_t *table,
+	uint16_t worker_idx,
+	uint64_t now,
+	uint64_t ttl,
+	const void *key,
+	const void *value,
+	rwlock_t **lock,
+	fwmap_t **head_out,
+	fwmap_insert_allowed_fn_t allowed,
+	void *ctx
+) {
+	if (head_out != NULL) {
+		*head_out = NULL;
+	}
+	fwmap_t *active = ATOMIC_ADDR_OF(&table->head);
+	if (!active) {
+		return -1;
+	}
+
+	fwmap_copy_key_fn_t copy_key_fn = (fwmap_copy_key_fn_t
+	)fwmap_func_registry[active->copy_key_fn_id];
+	fwmap_update_value_fn_t update_value_fn = (fwmap_update_value_fn_t
+	)fwmap_func_registry[active->update_value_fn_id];
+	fwmap_promote_value_fn_t promote_value_fn = (fwmap_promote_value_fn_t
+	)fwmap_func_registry[active->promote_value_fn_id];
+
+	struct fwmap_entry_discovery discovery =
+		fwmap_entry_discover(active, now, key, lock);
+	// The live entry the write would refresh, none for a vacant slot.
+	//
+	// A key at its deadline is gone from the head, and hides the layers
+	// behind it, where an insert would otherwise promote from.
+	void *refreshed = NULL;
+	rwlock_t *read_lock = NULL;
+	if (discovery.matched) {
+		if (discovery.bucket->deadline[discovery.slot] > now) {
+			refreshed = fwmap_get_value(active, discovery.idx);
+		}
+	} else {
+		fwmap_t *next_layer = (fwmap_t *)ATOMIC_ADDR_OF(&active->next);
+		if (next_layer) {
+			bool from_stale = false;
+			if (fwtable_lookup_internal(
+				    next_layer,
+				    now,
+				    key,
+				    &refreshed,
+				    &read_lock,
+				    NULL,
+				    &from_stale
+			    ) < 0) {
+				refreshed = NULL;
+			}
+		}
+	}
+	if (refreshed != NULL && !allowed(ctx, refreshed)) {
+		if (read_lock) {
+			rwlock_read_unlock(read_lock);
+		}
+		if (lock != NULL) {
+			rwlock_write_unlock(*lock);
+			*lock = NULL;
+		}
+		return FWTABLE_INSERT_REFUSED;
+	}
+
+	fwmap_entry_t entry =
+		fwmap_entry_commit(active, worker_idx, now, ttl, discovery);
+	if (!entry.key) {
+		if (read_lock) {
+			rwlock_read_unlock(read_lock);
+		}
+		return -1;
+	}
+	if (head_out != NULL) {
+		*head_out = active;
+	}
+
+	if (entry.empty) {
+		copy_key_fn(entry.key, key, active->key_size);
+
+		if (refreshed != NULL) {
+			promote_value_fn(
+				entry.value,
+				value,
+				refreshed,
+				active->value_size
+			);
+			if (read_lock) {
+				rwlock_read_unlock(read_lock);
+			}
+			return (int64_t)entry.idx;
+		}
+	}
+
+	update_value_fn(entry.value, value, entry.empty, active->value_size);
+	return (int64_t)entry.idx;
+}

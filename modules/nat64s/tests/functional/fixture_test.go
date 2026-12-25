@@ -45,6 +45,9 @@ const (
 	sessionMapName = "sessions"
 	configName     = "nat64s-0"
 
+	// The slots of a table of the session map: as many sessions as it holds.
+	sessionMapIndexSize = 1024
+
 	// The device each side of the scenarios receives on.
 	lanDevice = uint16(0)
 	wanDevice = uint16(1)
@@ -135,7 +138,7 @@ func setupNAT64sPrepared(
 	// The default sizing takes about 240 MiB, far beyond the agent's arena of
 	// this fixture.
 	sessions, err := fwstatemapshm.NewMap(owner, sessionMapName, fwstatemapshm.KindNAT64,
-		fwstatemapshm.Config{IndexSize: 1024, ExtraBucketCount: 64, WorkerCount: 1})
+		fwstatemapshm.Config{IndexSize: sessionMapIndexSize, ExtraBucketCount: 64, WorkerCount: 1})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sessions.Free() })
 	require.NoError(t, cpconfig.UpdateObjects(harness.Instance(), []*layout.CpObject{sessions.Object()}, cpconfig.WithDelivery(harness.Deliver)))

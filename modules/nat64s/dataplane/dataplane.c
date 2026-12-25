@@ -990,6 +990,52 @@ nat64s_written_unlock(struct nat64s_written *written) {
 	written->lock = NULL;
 }
 
+// Whether the wan entry a client's packet would refresh is its session's.
+static inline bool
+nat64s_wan_entry_is_clients(void *identity, const void *stored) {
+	return nat64s_entry_is_clients(
+		(const struct nat64state_value *)stored,
+		(const struct nat64s_session_identity *)identity
+	);
+}
+
+// Open the wan entry of a session, or refresh the entry of the session
+// that holds the tuple.
+//
+// Another session's first packet may take a tuple the probes found free
+// before this packet writes. The entry holding the tuple is asked, under
+// the head bucket's lock and before anything is written, whether the packet
+// is its session's: another's is left as it is and the packet is dropped,
+// as one that found no room. No lock is left taken on a drop.
+static inline bool
+nat64s_open_wan(
+	fwtable_t *table,
+	const struct nat64state_wan_key *key,
+	const struct nat64state_value *refresh,
+	const struct nat64s_write *write,
+	struct nat64s_written *written,
+	const struct nat64s_session_identity *identity
+) {
+	*written = (struct nat64s_written){0};
+	written->idx = fwtable_insert_in_head_if(
+		table,
+		write->worker_idx,
+		write->now,
+		refresh->last_ttl,
+		key,
+		refresh,
+		&written->lock,
+		&written->layer,
+		nat64s_wan_entry_is_clients,
+		(void *)identity
+	);
+	if (written->idx < 0) {
+		nat64s_insert_unlock(written->lock);
+		return false;
+	}
+	return true;
+}
+
 // Whether a lan entry lacks what its session holds, as a remote's packet
 // read it in the wan entry.
 //
@@ -1405,29 +1451,22 @@ nat64s_handle_v6(
 		return -1;
 	}
 
+	// Two first packets can race onto a tuple both found free: the loser
+	// publishes no lan entry of its own.
+	//
+	// Between two client endpoints that entry would send the second
+	// client's packets under the first one's external tuple, and between
+	// two prefixes of one endpoint its replies would return under the
+	// winner's prefix, to a flow that never opened.
 	struct nat64s_written written;
-	if (!nat64s_put_refresh(
+	if (!nat64s_open_wan(
 		    prepared->wan.table,
 		    &wan_key,
 		    &wan_refresh,
 		    &write,
-		    &written
+		    &written,
+		    &identity
 	    )) {
-		nat64s_stats_bump(prepared, NAT64S_INSERT_FAILED);
-		return -1;
-	}
-	// Two first packets can race onto a tuple both found free: the loser,
-	// merged into the winner's entry, publishes no lan entry of its own.
-	//
-	// Between two client endpoints that entry would send the second
-	// client's packets under the first one's external tuple; between two
-	// prefixes of one endpoint its replies would return under the winner's
-	// prefix, to a flow that never opened.
-	bool owned = nat64s_entry_is_clients(
-		nat64s_written_entry(&written), &identity
-	);
-	if (!owned) {
-		nat64s_written_unlock(&written);
 		nat64s_stats_bump(prepared, NAT64S_INSERT_FAILED);
 		return -1;
 	}

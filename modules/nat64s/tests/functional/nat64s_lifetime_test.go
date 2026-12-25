@@ -234,6 +234,34 @@ func Test_NAT64s_Lifetime_TCP_SecondFinReturnsToTheTransitory(t *testing.T) {
 	nat64s.requireMissed(t, remoteSegment(t, tcpFlags{ack: true}))
 }
 
+// Test_NAT64s_Lifetime_TCP_StrayClientSegmentMovesNoWanDeadline verifies that
+// a stray client segment on a closed session moves no wan deadline.
+//
+// The segment resets no timer and asks for the time left to the entry's
+// deadline: the slot of the wan entry takes that time and no more, so the
+// remote is cut off at the deadline the second FIN set although the client
+// came a hundred seconds into it.
+func Test_NAT64s_Lifetime_TCP_StrayClientSegmentMovesNoWanDeadline(t *testing.T) {
+	nat64s := setupNAT64s(t, lifetimeConfig())
+	nat64s.openTCPSession(t)
+
+	nat64s.advanceTo(t, startTime.Add(100*time.Second))
+	oneOutput(t, nat64s.lanRound(t, clientSegment(t, tcpFlags{fin: true, ack: true})))
+	shutAt := startTime.Add(200 * time.Second)
+	nat64s.advanceTo(t, shutAt)
+	oneOutput(t, nat64s.wanRound(t, remoteSegment(t, tcpFlags{fin: true, ack: true})))
+	expires := shutAt.Add(4 * time.Minute)
+
+	// The client's stray segment on the closed session passes.
+	nat64s.advanceTo(t, shutAt.Add(100*time.Second))
+	nat64s.requireWentOut(t, clientSegment(t, tcpFlags{ack: true}))
+
+	// The remote's next segment finds the session gone at its deadline: no
+	// packet of the remote came since to time the entry anew.
+	nat64s.advanceTo(t, expires)
+	nat64s.requireMissed(t, remoteSegment(t, tcpFlags{ack: true}))
+}
+
 // Test_NAT64s_Lifetime_TCP_SecondFinFromTheClientReturnsToTheTransitory
 // verifies that the second FIN does the same from the client.
 //
