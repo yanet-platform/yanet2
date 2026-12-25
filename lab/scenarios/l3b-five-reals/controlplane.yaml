@@ -89,7 +89,6 @@ modules:
       - id: l3b-demo-v6-wlc
         vs: l3b-demo-v6-wlc
         revision: v2
-        principal: checker
         clock_domain: "GUEST_CLOCK"
         lease_ms: 3600000
         checks: *probes
