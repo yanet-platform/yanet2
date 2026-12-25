@@ -225,7 +225,7 @@ func WithLockTimeout(timeout time.Duration) UpdateOption {
 	}
 }
 
-func (m updateOptions) lockContext() (context.Context, context.CancelFunc) {
+func (m updateOptions) LockContext() (context.Context, context.CancelFunc) {
 	if m.LockTimeout <= 0 {
 		return m.Context, func() {}
 	}
@@ -446,7 +446,7 @@ func publish(instance *zone.Instance, options []UpdateOption, update change) err
 		return fmt.Errorf("instance %d runs worker rounds on request: %w", instance.Index, ErrNeedsDelivery)
 	}
 
-	ctx, cancel := opts.lockContext()
+	ctx, cancel := opts.LockContext()
 	defer cancel()
 	lock := instance.LockConfig(ctx)
 	if lock == nil {
@@ -454,7 +454,7 @@ func publish(instance *zone.Instance, options []UpdateOption, update change) err
 	}
 	defer lock.Unlock()
 	defer func() {
-		ctx, cancel := opts.lockContext()
+		ctx, cancel := opts.LockContext()
 		defer cancel()
 		if instance.LockContext(ctx, &cp.AgentLock.Locked) {
 			teardown.SweepAgentsLocked(cp)
@@ -465,7 +465,7 @@ func publish(instance *zone.Instance, options []UpdateOption, update change) err
 	var owners []*layout.Agent
 	if update.Entity != nil {
 		var err error
-		ctx, cancel := opts.lockContext()
+		ctx, cancel := opts.LockContext()
 		defer cancel()
 		if owners, err = holdEntities(ctx, instance, update.Kind, update.Count, update.Entity); err != nil {
 			return err
@@ -482,7 +482,7 @@ func publish(instance *zone.Instance, options []UpdateOption, update change) err
 	if update.Cut != nil && opts.GenerationCheck == nil &&
 		len(opts.InstallChecks) == 0 && len(opts.Reservations) == 0 && len(opts.Installs) == 0 && len(opts.Published) == 0 &&
 		(update.Cuttable == nil || update.Cuttable(old)) {
-		ctx, cancel := opts.lockContext()
+		ctx, cancel := opts.LockContext()
 		defer cancel()
 		cut, err := unpinned(ctx, instance, old, update.Cut)
 		if cut || err != nil {
@@ -667,7 +667,7 @@ func install(instance *zone.Instance, gen, old *layout.CpConfigGen, opts updateO
 		return err
 	}
 
-	ctx, cancel := opts.lockContext()
+	ctx, cancel := opts.LockContext()
 	defer cancel()
 	if instance.LockContext(ctx, &cp.GenLock.Locked) {
 		err = commitGeneration(instance, gen, opts)

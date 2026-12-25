@@ -408,7 +408,7 @@ func (m *ModulePublisher) CreateModuleConfig(ctx context.Context, request *pb.Cr
 	if err := m.checkCreate(generation, pb.Kind_KIND_MODULE_CONFIG, name, request.GetPermit()); err != nil {
 		return nil, err
 	}
-	if err := m.policy.checkModuleSize(config); err != nil {
+	if err := m.policy.CheckModuleSize(config); err != nil {
 		return nil, err
 	}
 	config, err = m.confirmMembership(ctx, generation, config, nil)
@@ -721,7 +721,7 @@ func (m *ModulePublisher) UpdateModuleConfig(ctx context.Context, request *pb.Up
 			return nil, err
 		}
 	}
-	if err := m.policy.checkModuleSize(config); err != nil {
+	if err := m.policy.CheckModuleSize(config); err != nil {
 		return nil, err
 	}
 	compact := len(request.CompactExcludedVips) != 0
@@ -767,7 +767,7 @@ func (m *ModulePublisher) ListModuleConfigs(ctx context.Context, request *pb.Lis
 	return &pb.ListModuleConfigsResponse{Page: page}, nil
 }
 
-func (m operationPolicy) checkModuleSize(config *pb.ModuleConfig) error {
+func (m operationPolicy) CheckModuleSize(config *pb.ModuleConfig) error {
 	if max(len(config.GetServices().GetMembers()), len(config.GetConfirmed().GetMembers())) > m.MaxBindings {
 		return status.Error(codes.ResourceExhausted, "module binding budget exceeded")
 	}

@@ -23,7 +23,7 @@ func (m RealUpdateBase) ApplyState(request *l3bpb.UpdateRealServerStateRequest) 
 	if err := request.Validate(); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	return m.apply(request.GetName(), request.GetExpectedToken(), request.GetTargets(), nil)
+	return applyRealUpdate(m, request.GetName(), request.GetExpectedToken(), request.GetTargets(), nil)
 }
 
 // ApplyWeight returns one replacement export, or nil for a valid no-op.
@@ -31,7 +31,7 @@ func (m RealUpdateBase) ApplyWeight(request *l3bpb.UpdateRealServerWeightRequest
 	if err := request.Validate(); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	return m.apply(request.GetName(), request.GetExpectedToken(), nil, request.GetTargets())
+	return applyRealUpdate(m, request.GetName(), request.GetExpectedToken(), nil, request.GetTargets())
 }
 
 type endpointKey struct {
@@ -104,9 +104,9 @@ func ReconcileRealStates(
 	return result, nil
 }
 
-func (m RealUpdateBase) apply(name string, token []byte, states []*l3bpb.SetState, weights []*l3bpb.SetWeight) ([]byte, error) {
-	service, slots, reals, err := l3bpb.DecodeVirtualServiceExport(m.Export)
-	if err != nil || len(m.Token) == 0 || len(m.Token) > 256 ||
+func applyRealUpdate(base RealUpdateBase, name string, token []byte, states []*l3bpb.SetState, weights []*l3bpb.SetWeight) ([]byte, error) {
+	service, slots, reals, err := l3bpb.DecodeVirtualServiceExport(base.Export)
+	if err != nil || len(base.Token) == 0 || len(base.Token) > 256 ||
 		service.GetName() != name || service.Validate() != nil ||
 		len(service.GetReals().GetMembers()) != len(reals) {
 		return nil, status.Error(codes.Unavailable, "inconsistent accepted virtual service")
@@ -120,7 +120,7 @@ func (m RealUpdateBase) apply(name string, token []byte, states []*l3bpb.SetStat
 			return nil, status.Error(codes.Unavailable, "accepted membership differs from real state")
 		}
 	}
-	if !bytes.Equal(token, m.Token) {
+	if !bytes.Equal(token, base.Token) {
 		return nil, status.Error(codes.Aborted, "stale virtual service token")
 	}
 	// Only the freshly decoded copy is edited. Resolve in request order.
@@ -151,7 +151,7 @@ func (m RealUpdateBase) apply(name string, token []byte, states []*l3bpb.SetStat
 	if err != nil {
 		return nil, status.Error(codes.Unavailable, "cannot encode virtual service")
 	}
-	if bytes.Equal(candidate, m.Export) {
+	if bytes.Equal(candidate, base.Export) {
 		return nil, nil
 	}
 	return candidate, nil

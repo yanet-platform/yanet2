@@ -1218,7 +1218,7 @@ func (m *ModulePublisher) UpdateRealServerState(ctx context.Context, request *pb
 		return nil, err
 	}
 	accepted, err := m.updateVirtual(ctx, request.GetName(), func(base RealUpdateBase) ([]byte, error) {
-		return base.apply(request.Name, request.ExpectedToken, request.Targets, nil)
+		return applyRealUpdate(base, request.Name, request.ExpectedToken, request.Targets, nil)
 	})
 	if err != nil {
 		return nil, err
@@ -1231,7 +1231,7 @@ func (m *ModulePublisher) UpdateRealServerWeight(ctx context.Context, request *p
 		return nil, err
 	}
 	accepted, err := m.updateVirtual(ctx, request.GetName(), func(base RealUpdateBase) ([]byte, error) {
-		return base.apply(request.Name, request.ExpectedToken, nil, request.Targets)
+		return applyRealUpdate(base, request.Name, request.ExpectedToken, nil, request.Targets)
 	})
 	if err != nil {
 		return nil, err

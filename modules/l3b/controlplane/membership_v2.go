@@ -76,7 +76,7 @@ func (m *ModulePublisher) confirmMembership(ctx context.Context, g *zone.Generat
 			}
 		}
 	}
-	return config, m.policy.checkModuleSize(config)
+	return config, m.policy.CheckModuleSize(config)
 }
 
 // Compaction preserves the adopted links verbatim. Even an unlinked or
