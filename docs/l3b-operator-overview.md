@@ -13,8 +13,8 @@ Each VS has exactly one Service for its incarnation; moving requires
 delete/recreate and does not migrate sessions. Absent VS port means every port
 of the selected protocols; explicit0 means only port0.
 
-ModuleConfig links VSes into packet processing. Deletion is not cascading:
-Service deletion rejects while it has live VSes; referenced VS/ModuleConfig
+ModuleConfig confirms a revision of each bound Service and retains the exact VS set. Deletion is not cascading:
+Service deletion rejects while it has live VSes or module references; referenced VS/ModuleConfig
 objects cannot be deleted. A ModuleConfig's own outgoing VS links do not block
 its deletion: those links disappear,not the VSes. Accepted deletion removes the
 object from accepted configuration. Physical release can await old readers.
@@ -22,18 +22,28 @@ If authority confirms the name is absent, a fresh O17 lookup returns `NotFound`.
 report reclamation of the deleted ModuleConfig.
 
 VS,real and ModuleConfig optional operator metadata participates in configuration
-equality but not selection. Resize,traffic and CP recovery preserve it;
-delete/recreate does not promise inheritance. Names/references are exact
-1..255 ASCII bytes from letters,digits,`_`,`.` and `-`. FQDN spelling is an
-identifier,not DNS lookup: case and trailing dot distinguish names.
+equality but not selection. Resize and traffic preserve it;
+delete/recreate does not promise inheritance. Names and references use
+ASCII letters, digits, `_`, `.` and `-`. ModuleConfig names and references
+must be 1–79 bytes long. Service and VirtualService names and references
+must be 1–255 bytes long. Names are exact identifiers, not DNS lookups:
+case and trailing dots distinguish names.
 
 ## Component ownership
+
+The diagram shows the target integration. The current operator sends commands
+to a Unix stream socket. This is not the BIRD `protocol monalive` interface:
+that design uses periodic state requests and confirmations over Unix datagrams,
+with withdrawal on missing confirmation rather than on stream closure.
 
 ```mermaid
 flowchart LR
     M["Management system"] --> A["l3b adapter"]
     A -->|"atomic single-writer publication"| D[("Local desired snapshot")]
     D -->|"Service / VS / reals"| O["l3b operator"]
+    D -->|"Service / policy reference"| ACL["ACL operator"]
+    R["ACL adapter"] -->|"revision / rules"| ACL
+    ACL -->|"ApplyServicePolicy"| G
     O -->|"check membership"| H["Monalive"]
     H -->|"results, failure history, freshness"| O
     O -->|"Service / VS / reals / ModuleConfig / health / resize"| G["Gateway"]
@@ -54,13 +64,70 @@ flowchart LR
 | Management system | External desired Service/VS/real configuration |
 | l3b adapter | Sole writer of complete,durable,versioned local desired snapshots for the l3b operator |
 | Monalive | Checks reals,keeps failure history,sends results/freshness; operator controls check membership. No authoritative Q/H decision or direct Gateway/shared-memory access |
-| l3b operator | Owns Service create,delete,VS/reals/ModuleConfig,health integration,autogrow,Q/H,hysteresis,contributing ports/VS and final readiness. Confirms CP publication |
+| ACL operator | Applies policy to an exact Service incarnation and publishes the confirmed result. |
+| l3b operator | Owns Service create, reference update, delete,VS/reals/ModuleConfig,health integration,autogrow,Q/H,hysteresis,contributing ports/VS and final readiness. Confirms CP publication |
 | Gateway | API entry and platform authorization,not health owner |
 | l3b CP | Validates configuration/freshness,combines admin AND health; sole configuration/effective-state publisher |
 | Dataplane | Processes packets and session writes; workers check health expiry before forwarding |
 | yanet-announcer | Polls operator Ready,applies its routing policy/hysteresis and confirms VIPs to BIRD; BIRD independently expires unconfirmed routes. Existing no-op/include behavior is not proof of this not-yet-delivered integration |
 
 Adapter and operator are node-local. The operator reads durable publications.
+The adapter publishes one complete, versioned inventory to both operators.
+For example, the following snapshot requests an empty parent:
+
+```yaml
+version: 1
+parents: [{name: web, policy_ref: {source: local, key: ingress}}]
+services: []
+```
+
+Before migrating, check each module's `binding_order` against the VS-to-parent
+mapping. Each parent must occupy one contiguous run, with its VS names in
+ASCII lexical order. For example, if `web` owns `http` and `https` and `dns`
+owns `udp`, this order is representable:
+
+```yaml
+binding_order: {edge: [http, https, udp]}
+```
+
+Walk the existing order once. Reject a missing or duplicate VS, a parent
+that reappears after its run ends, or a name that sorts before its previous
+sibling. Compare the result with the full module inventory before rollout.
+Resolve any mismatch explicitly: changing the order can change precedence.
+
+Configure `yanet-acl-operator` with the same `services` path, its own Gateway
+identity, `interval`, `timeout` and a `rules` path. The ACL adapter replaces
+that file atomically with a complete PolicySnapshot in ProtoJSON:
+
+```json
+{"complete":true,"policies":[{"policyRef":{"source":"local","key":"ingress"},"revision":"42","denyAll":true}]}
+```
+
+The ACL operator reconciles through Gateway and atomically records results
+next to the snapshot in `<services>.acl`. A lost reply requires readback.
+The evidence file has its own 4 MiB limit. A valid 4 MiB inventory can
+exceed it after JSON escaping of keys and revisions and base64 encoding
+of binary identities, tokens and publications. Size the complete encoded
+results, including all parents. On overflow the ACL operator reports
+`ACL evidence exceeds snapshot budget; confirmation revoked` and persists
+an empty result map. All VIPs using this snapshot lose confirmation:
+no announcements or renewals until the evidence fits and is confirmed
+again. Reduce the inventory or shorten keys and revisions, republish the
+affected inputs and check that reconciliation restores the results.
+
+Before issuing or renewing a route, compare generation and digest, Service
+incarnation, reference, required revision, both tokens, publication and
+adoption on every relevant worker, including idle workers. Also check
+module adoption, serving and quorum. A pending result for the new generation
+blocks announcements and renewals. It does not extend an existing lease.
+Protective denial and emergency withdrawal do not wait for worker adoption.
+
+An unreadable or invalid rules file is not a removal. Retain the last
+confirmed policy without a time limit while the other checks still pass.
+A complete snapshot missing a required entry installs protective denial
+and withdraws the affected route. Intentional denial is a valid policy;
+it satisfies only the policy check.
+
 Operators and Monalive do not write shared memory. External common ACL precedes
 l3b. Ready polling is an existing announcer pattern.
 
@@ -70,31 +137,90 @@ Monalive restart starts health-disabled until fresh trusted results are accepted
 Checker-configuration provenance and CP ownership of expiry/effective publication
 remain unchanged. This selects no new configuration transport or message schema.
 
-### Restarting the dataplane
+Monalive runs the probes locally on the dataplane host. The director's
+health assignment lists the checker IDs and evidence requirements once per VS.
+Set `principal` to the checker's authenticated Gateway username (printable
+ASCII, excluding `anonymous`). Only that identity may open a stream, submit observations, send
+heartbeats or read outcomes. Run the dataplane, director, Monalive, operator
+and announcer on the same host, boot and Linux time namespace. Health deadlines
+and unrdup budgets use absolute CLOCK_BOOTTIME values. Deployment must enforce
+this: the director does not compare the processes' time namespaces.
 
-Stop the control plane and other users of the shared mapping before restarting
-the dataplane, even after a crash. Start the dataplane first, then the control
-plane. A control-plane-only restart can reuse a running dataplane.
-Registration fences the previous writer. If startup fails after registration,
-correct the error and restart the control plane. The previous writer cannot
-resume publication.
+Within one run, unrdup remembers up to 131072 retired service IDs across all
+configuration names. Deleting a configuration does not restore its budget.
+An update or deletion that exceeds this limit fails with `ResourceExhausted`
+and leaves the current configuration in place. Only a cold start clears the IDs.
 
-Upgrade or roll back both binaries together with all mappings closed. The new
-control plane requires a storage lock that older dataplanes do not hold. An
-older dataplane can truncate the file despite a live mapping. Never unlink
-the storage file to bypass a lock.
+If `GetHealthOutcome` cannot recover a lost acknowledgement because the result
+has expired, the checker must open a new stream and submit a complete view.
+The lookup itself leaves the stream unchanged. Replaying an evicted sequence
+blocks further updates on that stream.
+The director takes real addresses and ports from the current VS membership.
+Adding or removing a real requires no director restart.
+
+After a membership change, the checker must read the new `health_activation_id`,
+open a stream and submit fresh results for every real/checker pair, including
+administratively disabled reals. Until then the whole VS is health-disabled.
+An empty VS has no activation. If a checker supplies quorum weights, configure
+that source for every real in the VS.
+
+### Recovering a node after shared control-plane failure
+
+Treat loss, hang or restart of the shared director as a node failure. A new
+director can report ready while route, ACL and L3B disagree. Do not let it
+write to the surviving dataplane or renew announcement permissions. The
+deployment must detect even a restart between probes and keep this block
+outside the failed process. This is an operating requirement, not an
+automatic action provided by the L3B operator.
+
+1. Block reannouncement and withdraw all node prefixes independently of the
+   director. Check BIRD removal and withdrawal on every affected export.
+   If the outcome is unknown, escalate and keep the block in place. Do not
+   assume traffic has stopped. Use the same drain before a planned upgrade.
+2. Once drained, stop both the director and dataplane and close all mappings.
+   Prevent automatic restarts until both have stopped. Starting a dataplane
+   truncates its storage before taking the liveness lock. Upgrade or roll back
+   both binaries together. Pod recreation alone does not prove fresh storage.
+3. Supply fresh dataplane storage and a new, empty runtime directory for
+   the operator and snapshot publisher. Start the dataplane and director.
+   Publish the current complete snapshot from its authoritative source with
+   previous version zero. The publisher creates the lock on first publication;
+   do not copy a bare services file into the directory. Start the operator as
+   a first owner. Carry over no checkpoint, identities, versions, pending
+   operations or withdrawal history.
+4. Before permitting announcements, verify the new instance, routes,
+   pipelines, per-service ACL adoption, L3B configuration, worker application
+   and fresh health with quorum. Keep the node blocked if any evidence is missing.
+   Local sessions do not transfer across the restart.
+
+If only the L3B operator restarts, reuse the same runtime directory, including
+locks, checkpoint, snapshot, pending operations and withdrawal history. Advance
+the operator owner. BIRD can outlive the operator. Confirm withdrawal of the
+current VIP set before readmission. If BIRD already has no announcements,
+confirm absence. Retry removal of retired VIPs independently: they cannot
+be announced and do not block the current set.
+Unexpected absence or replacement of a managed object blocks reconciliation.
+Never infer a reset from missing objects or remove live files.
+
+If a snapshot write stops after the adapter records the selected header digest,
+retry the exact same snapshot. A truncated or mismatched digest cannot prove
+which snapshot was selected. Stop publication and preserve the runtime files
+for recovery. If their integrity cannot be established, drain the node and
+follow the full restart procedure above.
 
 ### Desired snapshot delivery
 
 Desired snapshots contain the full managed inventory.
-CP,not adapter,assigns Service incarnation on creation.
+Перед созданием оператор сохраняет вид, имя и идентификатор `planned_incarnation` в `CreatePending`. Если запись не удалась, оператор не отправляет запрос. Оператор проверяет исход через O01 до согласования нового состава, даже если имя исчезло из снимка. Оператор сохраняет владение только при точном совпадении идентификаторов. Оператор удаляет намерение той же записью. При смене имени оператор сначала снимает привязки и удаляет выбывшую собственную VS. Новая VS получает отдельную таблицу сеансов.
+
 The operator rereads snapshots on start and reconciles accepted CP state.
 GetService/ListServices are not desired inventory. Atomic snapshot publication
 does not imply simultaneous application. A read failure is not empty inventory
 or deletion. At startup, absent usable retained state or an eligible source, wait.
 
-For removal,l3b operator unlinks/deletes VSes first and
-deletes the empty Service. CP's live-member guard does not solve
+For removal, the L3B operator retires the VSes, confirms their removal from
+each affected module and waits for worker adoption. It then deletes the
+retired VSes and the empty, unbound Service. CP's live-member guard does not solve
 stale reconcile versus new intent returning a Service.
 
 Use the deployment’s designated primary source. Allow a configured fallback
@@ -106,10 +232,8 @@ without a source guarantee. A boot fallback does not resume after the primary
 source has been accepted, including after restart. Do not merge sources.
 
 Recover by reconciling current intent and accepted CP state.
-Snapshot encoding, fencing and recovery details remain technical work.
-No age-only snapshot TTL is chosen.
-This split replaces a single-process preparation/reload arrangement with two
-independent consumers; it is target integration,not delivered code.
+The two consumers share a versioned snapshot and its publication lock.
+Neither treats the age of a confirmed snapshot as a reason for deletion.
 
 ## Applying a change
 
@@ -136,7 +260,9 @@ flowchart TB
     P["TCP/UDP to VIP"] --> A["External common ACL"]
     A --> M["Optional set_mss: TCP/IPv6 only"]
     M --> V["VS classification: IP, protocol, port"]
-    V --> B{"Branch"}
+    V --> ACL{"Current parent policy permits this packet?"}
+    ACL -->|"no or unavailable"| Drop["Drop before session access"]
+    ACL -->|"yes"| B{"Branch"}
     B -->|"initial SYN"| N["New selection without lookup; write required"]
     B -->|"UDP OPS"| O["New selection without sessions"]
     B -->|"other"| L["Stateful lookup or selection"]
@@ -210,6 +336,7 @@ eligible weights WRR matches IPVS's GCD-threshold order,not a promised traffic
 share. WLC periodically adapts a hash selector from complete logical-session
 counts; IPVS WLC's per-new-connection weighted overhead is different. WLC power
 above100 rejects; requested0 is retained with effective10.
+If eligibility expires and a probe restores it, WLC uses fallback weights of `min(configured, 100)` for eligible reals until successful activation or confirmation of a new complete sample. A failed sample blocks WLC and serving readiness while a worker still owns its slot.
 Weight0 excludes new selection but preserves eligible enabled/healthy pins
 outside explicit bypass. Scheduler changes preserve sessions,weights and WRR
 cursors; survivor weights/admin state survive full replacement. Separate weight
@@ -308,10 +435,18 @@ without another Q/H calculation. Normal disable publishes before withdrawal;
 emergency withdrawal/permit expiry never waits for CP or disable publication,
 whose obligation remains. Recovery requires publication and serving readiness.
 Monalive,operator or announcer crash/hang/restart withdraws **all managed VIPs**.
-BIRD protocol monalive requests state and receives announcer confirmations over
-Unix datagrams,independently removing unconfirmed routes. No separate watchdog
-is required; include-only does not suffice. Fast restart before expiry still
-requires fencing and confirmed withdraw before reannounce,not merely a timer.
+The operator opens a Unix stream per command to an external announcer.
+Closing it is normal even after an announce. A withdrawal needs a matching
+VIP, owner and serial reply followed by EOF. The announcer must independently
+expire permissions and confirm removal and export before replying. Neither
+a static include nor the BIRD-to-route import stream provides this guarantee.
+
+In the manual HA lab, run `./export.sh withdraw` in the staged scenario
+directory. It disables `vip4` and `vip6` and checks for zero routes from both
+protocols and in the local `client4` and `client6` export views. This covers
+only the three lab VIPs. It does not detect director failure or prove delivery
+to a peer. Use `./show.sh down` for the separate lab observation.
+
 Unknown withdrawal outcome blocks recovery; fresh health/serving are required.
 
 Permit expiry,BIRD removal and peer application differ. The online barrier is
@@ -337,7 +472,7 @@ precede deltas and every observation uses current identities. In all four paths
 operator computes Q/H for current membership and combines l3b gates. Management
 changes arrive through adapter desired snapshots. These are normal paths,not a
 crash-protocol implementation. Any Monalive/operator/announcer crash/hang/restart
-interrupts permission and requires independent withdrawal of all managed VIPs before recovery.
+interrupts permission and requires independent withdrawal of all managed VIPs. Only current VIPs gate readmission.
 Unconfirmed outcomes stop dependent steps; independent expiry continues. Backend
 invocation alone is not successful route application.
 
@@ -359,20 +494,25 @@ sequenceDiagram
     participant A as l3b adapter
     participant D as Desired snapshot
     participant O as l3b operator
+    participant P as ACL operator
     participant H as Monalive
     participant C as l3b CP via Gateway
     participant N as yanet-announcer
     M->>A: Desired Service, VS, reals
     A->>D: Atomically publish Service and VS/reals
     D-->>O: Service, VS/reals and parent Services
-    O->>C: Create Service
+    D-->>P: Same generation and policy reference
+    O->>C: Create Service with required policy reference
     C-->>O: Accepted incarnation and token
     O->>C: Verify accepted Service
     C-->>O: Current Service confirmed
+    P->>C: Apply rules for the current incarnation and reference
+    P->>C: Read back accepted policy and publication
+    P->>D: Persist the per-generation result in the ACL sidecar
     O->>C: Create VS with parent incarnation, reals disabled
     C-->>O: Accepted VS incarnation and token
-    O->>C: Link VS in ModuleConfig
-    C-->>O: Link confirmed
+    O->>C: Check exact membership, then bind the Service revision in ModuleConfig
+    C-->>O: Confirmed expansion
     O->>C: Read accepted VS through O11
     C-->>O: Coherent snapshot with VS and real identities
     O->>O: Confirm current VS and real incarnations
@@ -382,7 +522,8 @@ sequenceDiagram
         O->>C: Initial health for current incarnations
         C-->>O: Accepted, publication not yet proved
         O->>C: Administratively enable reals
-        O->>C: Confirm publications and cohort
+        O->>D: Read the matching ACL result
+        O->>C: Confirm policy and module publications for the current cohort
         C-->>O: Publications and serving readiness confirmed
         N->>O: Poll Ready
         alt Whole contributing prefix ready and permission fresh
