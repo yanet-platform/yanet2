@@ -1,10 +1,10 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stdout
 import io
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
@@ -14,12 +14,67 @@ import unittest
 from unittest.mock import patch
 
 import demo
+import live
 import traffic
+import web
 
 
 HERE = Path(__file__).resolve().parent
 BODY = b"real-1 (127.0.0.1:18081)\n"
 OK = b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n" % len(BODY) + BODY
+
+
+class Live(unittest.TestCase):
+    def test_refused_listener_only_reports_down_in_live_drill(self):
+        page = dict(vs={}, vs_state={'health_activation_id': 'active'},
+                    reals=[{'real': {'key': {'destination_address': 'wAACCw=='}}}])
+        with patch.object(demo, 'status', return_value=page), \
+                patch.object(demo, 'rpc', return_value={'stream_id': 'stream'}) as rpc, \
+                patch('subprocess.check_output', side_effect=subprocess.CalledProcessError(7, 'curl')):
+            with self.assertRaises(subprocess.CalledProcessError):
+                demo.health(live.SERVICE)
+            self.assertEqual(rpc.call_count, 1)
+            demo.health(live.SERVICE, allow_refused=True)
+            self.assertIs(rpc.call_args.kwargs['checks'][0]['success'], False)
+
+    def test_web_probe_preserves_other_failures(self):
+        rows = [dict(ip=ip, health_eligible=True) for ip in reversed(demo.REALS)]
+        blocked = set()
+
+        def fence(action, listener, index):
+            ip = demo.REALS[index - 1]
+            if action == '-I':
+                blocked.add(ip)
+            else:
+                blocked.remove(ip)
+
+        def health(service, *, allow_refused):
+            for row in rows:
+                row['health_eligible'] = row['ip'] not in blocked
+
+        first, third = demo.REALS[0], demo.REALS[2]
+        with patch.object(demo, 'status', return_value=dict(reals=rows)), \
+                patch.object(demo, 'address', side_effect=lambda row: row['ip']), \
+                patch.object(live, 'fence', side_effect=fence), patch.object(demo, 'health', side_effect=health):
+            for index, fail, expected in [(1, True, {first}), (3, True, {first, third}), (1, False, {third})]:
+                web.probe(live.SERVICE, live.LISTENER, index, fail)
+                self.assertFalse(blocked)
+                self.assertEqual({row['ip'] for row in rows if not row['health_eligible']}, expected)
+
+    def test_interrupt_during_failure_restores_listener_admin_and_weights(self):
+        initial = [dict(configured_weight=i, admin_enabled=False) for i in range(1, 6)]
+        with patch.object(live, 'rows', return_value=initial), \
+                patch.object(live, 'sample', return_value=dict(counts=[8] * 5, errors=0)), \
+                patch.object(live, 'draw'), patch('select.select', return_value=([1], [], [])), \
+                patch('os.read', return_value=b'4'), patch.object(sys, 'stdin'), \
+                patch.object(live, 'fence') as fence, patch.object(demo, 'state') as state, \
+                patch.object(live, 'set_weights') as weights, \
+                patch.object(demo, 'health', side_effect=[None, KeyboardInterrupt, None]):
+            with self.assertRaises(KeyboardInterrupt):
+                live.run()
+            self.assertEqual([call.args[0] for call in fence.call_args_list], ['-I', '-D'])
+            state.assert_called_with(live.SERVICE, demo.REALS[0], False)
+            weights.assert_called_with([1, 2, 3, 4, 5])
 
 
 class Traffic(unittest.TestCase):
@@ -34,13 +89,13 @@ class Traffic(unittest.TestCase):
 
     def test_known_vip_requires_matching_listener(self):
         expanded = ("2001:0db8:0010:0000:0000:0000:0000:0011", "wrr", "[2001:db8:20::2]")
-        for vip, _, listener in (*demo.VIPS.values(), expanded):
+        for vip, _, listener in (*demo.ALL_VIPS.values(), expanded):
             good = f"real-1 ({listener}:18081)\n".encode()
             other = BODY if good != BODY else b"real-1 ([2001:db8:20::2]:18081)\n"
             with patch.object(traffic, "send_one", side_effect=[good, other]), \
-                    redirect_stdout(io.StringIO()) as output, patch("sys.stderr", io.StringIO()):
-                asyncio.run(traffic.measure(vip, 18080, 2, 1, 1))
-            self.assertEqual(json.loads(output.getvalue())["errors"], 1)
+                    patch("sys.stderr", io.StringIO()):
+                report = asyncio.run(traffic.measure(vip, 18080, 2, 1, 1))
+            self.assertEqual(report["errors"], 1)
 
     def test_completed_responses_and_tty_progress(self):
         replies = [OK, BODY, OK.replace(b"200", b"500"), OK[:-1],
@@ -139,6 +194,7 @@ source "$1"
 '''
 
 
+@unittest.skipUnless(shutil.which("jq"), "show.sh requires jq")
 class Walkthrough(unittest.TestCase):
     def test_short_cycle_and_failure_cleanup(self):
         for fault in ("short", "cycle", "initial", "total", "elapsed", "drain", "recovery", "reset"):

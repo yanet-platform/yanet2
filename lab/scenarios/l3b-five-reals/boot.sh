@@ -5,6 +5,13 @@ mkdir -p /run/l3b
 cd /run/l3b
 # The lab runner combines stdout and stderr. Keep certificate diagnostics out of YAML.
 exec 2>cert.log
+# A restored guest can still have the snapshot date when we issue one-day certificates.
+if [[ -r /sys/class/rtc/rtc0/since_epoch ]]; then
+    rtc=$(cat /sys/class/rtc/rtc0/since_epoch)
+    if (( rtc - $(date +%s) >= 86400 )); then
+        date -u -s "@$rtc" >/dev/null
+    fi
+fi
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
     -subj /CN=lab-ca -keyout ca.key -out ca.pem
 for name in server checker l3b-operator acl-operator; do

@@ -1,4 +1,4 @@
-# The default Lab boot omits L3B. Start its agent for the three demo services
+# The default Lab boot omits L3B. Start its agent for the four demo services
 # and their session tables.
 logging:
   level: debug
@@ -65,7 +65,7 @@ modules:
   l3b:
     instance_id: 0
     memory_requirements: 64MB
-    policy: {session_default_slots: 65536, max_session_slots: 65536}
+    policy: {session_default_slots: 32768, max_session_slots: 65536}
     health:
       - id: l3b-demo
         vs: l3b-demo
@@ -83,6 +83,13 @@ modules:
       - id: l3b-demo-v6-wrr
         vs: l3b-demo-v6-wrr
         revision: v2
+        clock_domain: "GUEST_CLOCK"
+        lease_ms: 3600000
+        checks: *probes
+      - id: l3b-demo-v6-wlc
+        vs: l3b-demo-v6-wlc
+        revision: v2
+        principal: checker
         clock_domain: "GUEST_CLOCK"
         lease_ms: 3600000
         checks: *probes
