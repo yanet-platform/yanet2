@@ -38,15 +38,18 @@ import (
 	"google.golang.org/protobuf/types/known/wrapperspb"
 	"gopkg.in/yaml.v3"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/common/go/operator"
 	"github.com/yanet-platform/yanet2/common/go/testutils/tlscert"
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	"github.com/yanet-platform/yanet2/common/go/xflatbuffers/testdata/messages"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	"github.com/yanet-platform/yanet2/common/metricsfb/metricstest"
+	metricsfb "github.com/yanet-platform/yanet2/common/metricsfb/v1"
 	readinesspb "github.com/yanet-platform/yanet2/common/readinesspb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/gateway"
 	"github.com/yanet-platform/yanet2/controlplane/internal/auth/sshcert"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 )
 
@@ -2049,8 +2052,8 @@ func Test_Gateway_HTTPProxy_KeepsLoopbackWhenTakeoverIsRejected(t *testing.T) {
 		ynpb.Gateway_ServiceDesc.ServiceName,
 		ynpb.AuthService_ServiceDesc.ServiceName,
 		ynpb.ReadinessService_ServiceDesc.ServiceName,
-		ynpb.MetricsService_ServiceDesc.ServiceName,
-		ynpb.PortMetricsService_ServiceDesc.ServiceName,
+		ynfb.MetricsService_ServiceDesc.ServiceName,
+		ynfb.PortMetricsService_ServiceDesc.ServiceName,
 	} {
 		_, err := client.Register(t.Context(), &ynpb.RegisterRequest{
 			Backend: &ynpb.BackendDesc{Name: service, Endpoint: foreignEndpoint},
@@ -2189,7 +2192,7 @@ func Test_Gateway_HTTPProxy_CountsRefusedCall(t *testing.T) {
 	conn := dialGateway(t, grpcAddress, insecure.NewCredentials())
 	token := "basic " + base64.StdEncoding.EncodeToString([]byte("alice:s3cret"))
 	ctx := metadata.AppendToOutgoingContext(t.Context(), "x-yanet-authentication", token)
-	metrics, err := ynpb.NewMetricsServiceClient(conn).GetMetrics(ctx, &commonpb.GetMetricsRequest{})
+	snapshot, err := ynfb.NewMetricsServiceClient(conn).GetMetrics(ctx, metricsfb.NewRequest())
 	require.NoError(t, err)
 
 	want := map[string]string{
@@ -2198,16 +2201,16 @@ func Test_Gateway_HTTPProxy_CountsRefusedCall(t *testing.T) {
 		"grpc_method":  "Register",
 		"grpc_code":    codes.PermissionDenied.String(),
 	}
-	require.True(t, slices.ContainsFunc(metrics.GetMetrics(), func(metric *commonpb.Metric) bool {
-		if metric.GetName() != "grpc_server_handled_total" || len(metric.GetLabels()) != len(want) {
+	require.True(t, slices.ContainsFunc(metricstest.Samples(snapshot), func(metric metrics.Sample) bool {
+		if metric.Name != "grpc_server_handled_total" || len(metric.Labels) != len(want) {
 			return false
 		}
-		for _, label := range metric.GetLabels() {
-			if want[label.GetName()] != label.GetValue() {
+		for _, label := range metric.Labels {
+			if want[label.Name] != label.Value {
 				return false
 			}
 		}
-		return metric.GetCounter() == 1
+		return metric.Counter == 1
 	}), "no handled series %v counting the refusal", want)
 }
 

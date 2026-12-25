@@ -277,26 +277,17 @@ pub fn resolve_alias(alias: &str, services: &[String]) -> Resolution {
     }
 }
 
-/// Derives a short display alias from a service FQN — the inverse of
-/// [`resolve_alias`].
+/// Derives a short display alias from a service name.
 ///
-/// Drops the trailing segment (the service name itself, e.g.
-/// `ReadinessService`), then discards any remaining segment that is a bare
-/// version marker (`v1`, `v2`, …) or ends in `pb` (`operatorpb`, `ynpb`,
-/// …), and takes the last segment left. `controlplane.ynpb.v1.ReadinessService`
-/// becomes `controlplane`; `operators.route.operatorpb.v1.ReadinessService`
-/// becomes `route`. Falls back to the full `fqn` when nothing remains, e.g.
-/// a bare `ReadinessService` with no package at all.
+/// Only the last non-version package component can denote the codec. An
+/// operator instance ending in the same suffix keeps its full name.
 pub fn derive_alias(fqn: &str) -> String {
-    let segments: Vec<&str> = fqn.split('.').collect();
-    let package = &segments[..segments.len().saturating_sub(1)];
-
-    package
-        .iter()
-        .rev()
-        .find(|segment| !is_version_segment(segment) && !segment.ends_with("pb"))
-        .map(|segment| (*segment).to_owned())
-        .unwrap_or_else(|| fqn.to_owned())
+    let mut package = fqn.rsplit('.').skip(1).filter(|part| !is_version_segment(part));
+    let alias = match package.next() {
+        Some(part) if part.ends_with("pb") || part.ends_with("fb") => package.next(),
+        part => part,
+    };
+    alias.unwrap_or(fqn).to_owned()
 }
 
 /// Reports whether `segment` is a bare version marker: `v` followed by one
@@ -430,12 +421,13 @@ mod test {
     use super::*;
 
     fn services(suffix: &str) -> Vec<String> {
+        let codec = if suffix == "MetricsService" { "fb" } else { "pb" };
         vec![
-            format!("controlplane.ynpb.v1.{suffix}"),
-            format!("operators.decap.operatorpb.v1.{suffix}"),
-            format!("operators.forward.operatorpb.v1.{suffix}"),
-            format!("operators.pipeline.operatorpb.v1.{suffix}"),
-            format!("operators.route.operatorpb.v1.{suffix}"),
+            format!("controlplane.yn{codec}.v1.{suffix}"),
+            format!("operators.decap.operator{codec}.v1.{suffix}"),
+            format!("operators.forward.operator{codec}.v1.{suffix}"),
+            format!("operators.pipeline.operator{codec}.v1.{suffix}"),
+            format!("operators.route.operator{codec}.v1.{suffix}"),
         ]
     }
 
@@ -443,21 +435,21 @@ mod test {
     fn service_is_recognised_by_its_last_segment() {
         assert!(has_suffix("controlplane.ynpb.v1.ReadinessService", "ReadinessService"));
         assert!(has_suffix(
-            "operators.route.operatorpb.v1.MetricsService",
+            "operators.route.operatorfb.v1.MetricsService",
             "MetricsService"
         ));
     }
 
     #[test]
     fn test_has_suffix_accepts_a_qualified_service_name() {
-        assert!(has_suffix("controlplane.ynpb.v1.PortMetricsService", "MetricsService"));
+        assert!(has_suffix("controlplane.ynfb.v1.PortMetricsService", "MetricsService"));
     }
 
     #[test]
     fn other_services_do_not_match() {
         assert!(!has_suffix("controlplane.ynpb.v1.Gateway", "ReadinessService"));
         assert!(!has_suffix(
-            "operators.route.operatorpb.v1.MetricsService",
+            "operators.route.operatorfb.v1.MetricsService",
             "ReadinessService"
         ));
         assert!(!has_suffix(
@@ -482,7 +474,7 @@ mod test {
         let services = services("MetricsService");
 
         assert_eq!(
-            Resolution::Resolved("operators.decap.operatorpb.v1.MetricsService".to_owned()),
+            Resolution::Resolved("operators.decap.operatorfb.v1.MetricsService".to_owned()),
             resolve_alias("DeCap", &services)
         );
     }
@@ -503,12 +495,12 @@ mod test {
 
         assert_eq!(
             Resolution::Ambiguous(vec![
-                "operators.decap.operatorpb.v1.MetricsService".to_owned(),
-                "operators.forward.operatorpb.v1.MetricsService".to_owned(),
-                "operators.pipeline.operatorpb.v1.MetricsService".to_owned(),
-                "operators.route.operatorpb.v1.MetricsService".to_owned(),
+                "operators.decap.operatorfb.v1.MetricsService".to_owned(),
+                "operators.forward.operatorfb.v1.MetricsService".to_owned(),
+                "operators.pipeline.operatorfb.v1.MetricsService".to_owned(),
+                "operators.route.operatorfb.v1.MetricsService".to_owned(),
             ]),
-            resolve_alias("operatorpb", &services)
+            resolve_alias("operatorfb", &services)
         );
     }
 
@@ -546,9 +538,27 @@ mod test {
     }
 
     #[test]
-    fn derive_alias_drops_version_and_pb_segments() {
+    fn derive_alias_drops_version_and_codec_segments() {
+        assert_eq!("route", derive_alias("operators.route.operatorfb.v1.MetricsService"));
+        assert_eq!("controlplane", derive_alias("controlplane.ynfb.v1.MetricsService"));
         assert_eq!("controlplane", derive_alias("controlplane.ynpb.v1.ReadinessService"));
         assert_eq!("route", derive_alias("operators.route.operatorpb.v1.ReadinessService"));
+    }
+
+    #[test]
+    fn derive_alias_preserves_instance_names_ending_in_codec_suffixes() {
+        assert_eq!(
+            "probefb",
+            derive_alias("operators.probefb.operatorpb.v1.ReadinessService")
+        );
+        assert_eq!(
+            "probefb",
+            derive_alias("operators.probefb.operatorfb.v1.MetricsService")
+        );
+        assert_eq!(
+            "probepb",
+            derive_alias("operators.probepb.operatorfb.v1.MetricsService")
+        );
     }
 
     #[test]

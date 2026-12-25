@@ -203,7 +203,15 @@ ACL_FB := modules/acl/controlplane/aclfb/v1
 ACL_FB_INPUTS := $(ACL_FB)/acl.fbs $(ACL_FB)/transport.fbs $(FILTER_FB)/filter.fbs \
 	$(COMMON_FB)/ipv4addr.fbs $(COMMON_FB)/ipv4network.fbs \
 	$(COMMON_FB)/ipv6addr.fbs $(COMMON_FB)/ipv6network.fbs common/commonfb/flatc-version Makefile
+METRICS_FB := common/metricsfb/v1
+METRICS_SERVICES := controlplane/ynfb/v1 $(ACL_FB) modules/forward/controlplane/forwardfb/v1 \
+	modules/fwstate/controlplane/fwstatefb/v1 modules/route/controlplane/routefb/v1 \
+	operators/pipeline/operatorfb/v1 operators/route/operatorfb/v1
+METRICS_INPUTS := $(METRICS_FB)/metric.fbs common/commonfb/flatc-version Makefile
+METRICS_SCHEMAS := $(addprefix $(FB_BUILD_DIR)/,$(addsuffix /metrics.bfbs,$(METRICS_SERVICES)))
+METRICS_BINDINGS := $(addsuffix /metrics_rpc.fb.go,$(METRICS_SERVICES))
 FB_WEB := $(FB_BUILD_DIR)/web
+FBGEN := $(FB_BUILD_DIR)/fbgen
 FBGEN_SOURCES := $(filter-out %_test.go,$(wildcard tools/fbgen/*.go)) $(FB_REFLECTION)/layout.go
 
 check-flatc:
@@ -212,11 +220,12 @@ check-flatc:
 
 flatbuffers-go: $(COMMON_FB)/all.fb.go $(FB_MESSAGES)/messages.fb.go $(FB_MESSAGES)/verify.fb.go \
 	$(FB_DYNAMIC)/verify.fb.go \
-	$(FILTER_FB)/filter.fb.go $(ACL_FB)/transport.fb.go $(ACL_FB)/acl.fb.go $(ACL_FB)/verify.fb.go
+	$(FILTER_FB)/filter.fb.go $(ACL_FB)/transport.fb.go $(ACL_FB)/acl.fb.go $(ACL_FB)/verify.fb.go \
+	$(METRICS_FB)/metric.fb.go $(METRICS_FB)/verify.fb.go $(ACL_FB)/metrics_rules.fb.go $(METRICS_BINDINGS)
 
 # Compile flatc output separately. Its union helpers include unused imports
 # and type parameters, while handwritten web sources forbid both.
-flatbuffers-ts: $(FB_BUILD_DIR)/messages.bfbs $(FB_BUILD_DIR)/acl.bfbs $(FB_REFLECTION)/reflection.fb.go | check-flatc
+flatbuffers-ts: $(FB_BUILD_DIR)/messages.bfbs $(FB_BUILD_DIR)/acl.bfbs $(FBGEN) | check-flatc
 	flatc --ts --ts-omit-entrypoint -I . -o "$(FB_BUILD_DIR)/ts" $(FB_MESSAGES)/messages.fbs
 	flatc --ts --gen-all -I . -o "$(FB_BUILD_DIR)/ts" $(ACL_FB)/acl.fbs
 	flatc --ts --gen-all -o "$(FB_BUILD_DIR)/ts" $(COMMON_FB)/all.fbs
@@ -225,8 +234,8 @@ flatbuffers-ts: $(FB_BUILD_DIR)/messages.bfbs $(FB_BUILD_DIR)/acl.bfbs $(FB_REFL
 		"$(FB_BUILD_DIR)/ts/common/commonfb/v1.ts" "$(FB_BUILD_DIR)/ts/common/filterfb/v1.ts" \
 		"$(FB_BUILD_DIR)/ts/modules/acl/controlplane/aclfb/v1.ts" \
 		"$(FB_BUILD_DIR)/ts/messages/v1/request.ts" "$(FB_BUILD_DIR)/ts/messages/v1/response.ts"
-	go run ./tools/fbgen -ts -out "$(FB_WEB)/messages.ts" "$<"
-	go run ./tools/fbgen -ts -out "$(FB_WEB)/acl.ts" "$(FB_BUILD_DIR)/acl.bfbs"
+	"$(FBGEN)" -ts -out "$(FB_WEB)/messages.ts" "$<"
+	"$(FBGEN)" -ts -out "$(FB_WEB)/acl.ts" "$(FB_BUILD_DIR)/acl.bfbs"
 	$(MAKE) flatbuffers-ts-link
 
 # tsconfig.json cannot read the build directory from the environment.
@@ -251,8 +260,12 @@ $(FB_BUILD_DIR)/reflection.bfbs: go.mod common/commonfb/flatc-version Makefile |
 	@module=$$(go list -f '{{.Module.Dir}}' github.com/google/flatbuffers/go) && \
 		flatc -b --schema --bfbs-builtins -o "$(FB_BUILD_DIR)" "$$module/reflection/reflection.fbs"
 
-$(FB_DYNAMIC)/verify.fb.go: $(FB_BUILD_DIR)/reflection.bfbs $(FB_REFLECTION)/reflection.fb.go $(FBGEN_SOURCES)
-	go run ./tools/fbgen -verify-root -package dynamic -out $@ $<
+# Compile the generator once for all service schemas.
+$(FBGEN): $(FB_REFLECTION)/reflection.fb.go $(FBGEN_SOURCES) go.mod go.sum
+	go build -buildvcs=false -o "$@" ./tools/fbgen
+
+$(FB_DYNAMIC)/verify.fb.go: $(FB_BUILD_DIR)/reflection.bfbs $(FBGEN)
+	"$(FBGEN)" -verify-root -package dynamic -out $@ $<
 
 # Read the compiler schema from the pinned Go dependency.
 $(FB_REFLECTION)/reflection.fb.go: go.mod common/commonfb/flatc-version Makefile | check-flatc
@@ -273,8 +286,27 @@ $(ACL_FB)/transport.fb.go $(ACL_FB)/acl.fb.go:
 $(FB_BUILD_DIR)/acl.bfbs: $(ACL_FB_INPUTS) | check-flatc
 	flatc -b --schema --bfbs-builtins -I . -o "$(FB_BUILD_DIR)" $<
 
-$(ACL_FB)/verify.fb.go: $(FB_BUILD_DIR)/acl.bfbs $(FB_REFLECTION)/reflection.fb.go $(FBGEN_SOURCES)
-	go run ./tools/fbgen -package aclfb -out $@ $<
+$(ACL_FB)/verify.fb.go: $(FB_BUILD_DIR)/acl.bfbs $(FBGEN)
+	"$(FBGEN)" -package aclfb -out $@ $<
+
+$(METRICS_FB)/metric.fb.go: $(METRICS_INPUTS) | check-flatc
+	flatc --go --gen-onefile --go-namespace metricsfb --filename-suffix .fb -o $(@D) $<
+
+$(FB_BUILD_DIR)/$(ACL_FB)/metrics.bfbs: $(ACL_FB)/metrics_rules.fbs
+
+$(ACL_FB)/metrics_rules.fb.go: $(ACL_FB)/metrics_rules.fbs common/commonfb/flatc-version Makefile | check-flatc
+	flatc --go --gen-onefile --go-namespace aclfb --filename-suffix .fb -I . -o $(@D) $<
+
+# Keep equally named schemas from different owners in separate directories.
+$(METRICS_SCHEMAS): $(FB_BUILD_DIR)/%/metrics.bfbs: %/metrics.fbs $(METRICS_INPUTS) | check-flatc
+	flatc -b --schema --bfbs-builtins -I . -o "$(@D)" $<
+
+# Both gateway methods use only the shared request and response.
+$(METRICS_FB)/verify.fb.go: $(FB_BUILD_DIR)/controlplane/ynfb/v1/metrics.bfbs $(FBGEN)
+	"$(FBGEN)" -roots-only -shared $(METRICS_FB) -package metricsfb -out $@ $<
+
+$(METRICS_BINDINGS): %/metrics_rpc.fb.go: $(FB_BUILD_DIR)/%/metrics.bfbs $(FBGEN)
+	"$(FBGEN)" -package $(notdir $(patsubst %/v1,%,$*)) -shared $(METRICS_FB) -out $@ $<
 
 $(FB_MESSAGES)/messages.fb.go: $(FB_MESSAGE_INPUTS) | check-flatc
 	flatc --go --gen-onefile --go-namespace messages --filename-suffix .fb \
@@ -283,8 +315,8 @@ $(FB_MESSAGES)/messages.fb.go: $(FB_MESSAGE_INPUTS) | check-flatc
 $(FB_BUILD_DIR)/messages.bfbs: $(FB_MESSAGE_INPUTS) | check-flatc
 	flatc -b --schema --bfbs-builtins -I . -o "$(FB_BUILD_DIR)" $<
 
-$(FB_MESSAGES)/verify.fb.go: $(FB_BUILD_DIR)/messages.bfbs $(FB_REFLECTION)/reflection.fb.go $(FBGEN_SOURCES)
-	go run ./tools/fbgen -package messages -out $@ $<
+$(FB_MESSAGES)/verify.fb.go: $(FB_BUILD_DIR)/messages.bfbs $(FBGEN)
+	"$(FBGEN)" -package messages -out $@ $<
 
 lint-go:
 	go test ./lint/style/cmd/stylelint/

@@ -19,7 +19,7 @@ use tonic::{
 };
 use tonic_health::pb::{HealthCheckRequest, health_check_response::ServingStatus, health_client::HealthClient};
 use tower::{ServiceExt, service_fn, util::BoxCloneSyncService};
-use ync_rpc::{Channel, Client, FlatRequest, Method};
+use ync_rpc::{Channel, Client, FlatRequest, FlatResponse, Method};
 
 include!(concat!(env!("OUT_DIR"), "/messages_client.rs"));
 
@@ -212,6 +212,28 @@ async fn test_lookup_selects_flatbuffers_for_one_call() {
 
     Client::new(channel)
         .unary::<_, ()>(Request::new(()), &PROTO)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_discovered_methods_select_their_own_codec() {
+    let path = "/custom.v1.Probe/Lookup";
+    let mut client = Client::new(channel(
+        path,
+        1,
+        FLATBUFFERS,
+        [response(u64::MAX, fb::ProbeResult::Total)],
+    ));
+    let reply = client
+        .unary_at::<_, FlatResponse<fb::Response<'static>>>(Request::new(request("edge")), path.parse().unwrap())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(u64::MAX, reply.root().result_as_total().unwrap().value());
+
+    client
+        .unary_at::<_, ()>(Request::new(()), "/test.Empty/Check".parse().unwrap())
         .await
         .unwrap();
 }

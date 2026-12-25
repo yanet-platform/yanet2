@@ -1,0 +1,9 @@
+include "common/metricsfb/v1/metric.fbs";
+include "modules/acl/controlplane/aclfb/v1/metrics_rules.fbs";
+
+namespace modules.acl.controlplane.aclfb.v1;
+
+rpc_service MetricsService {
+  GetMetrics(common.metricsfb.v1.GetMetricsRequest):common.metricsfb.v1.GetMetricsResponse;
+  GetMetricsRules(GetMetricsRulesRequest):common.metricsfb.v1.GetMetricsResponse;
+}

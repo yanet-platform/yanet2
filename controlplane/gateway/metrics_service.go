@@ -3,9 +3,9 @@ package gateway
 import (
 	"context"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	metricsfb "github.com/yanet-platform/yanet2/common/metricsfb/v1"
 )
 
 // metricsCollector provides collected metrics.
@@ -22,8 +22,6 @@ type portMetricsCollector interface {
 // MetricsService exposes gateway gRPC server metrics and service-specific
 // metrics over its own gRPC service.
 type MetricsService struct {
-	ynpb.UnimplementedMetricsServiceServer
-
 	collectors []metricsCollector
 }
 
@@ -36,17 +34,14 @@ func NewMetricsService(collectors ...metricsCollector) *MetricsService {
 // service-specific metrics.
 func (m *MetricsService) GetMetrics(
 	ctx context.Context,
-	req *commonpb.GetMetricsRequest,
-) (*commonpb.GetMetricsResponse, error) {
+	req *metricsfb.GetMetricsRequest,
+) (*xgrpc.FlatBuffer[metricsfb.GetMetricsResponse], error) {
 	batches := make([][]metrics.Sample, 0, len(m.collectors))
 	for _, collector := range m.collectors {
 		batches = append(batches, collector.Collect())
 	}
 
-	tags := commonpb.MetricTagsFromProto(req.GetTags())
-	return &commonpb.GetMetricsResponse{
-		Metrics: commonpb.MetricSamplesToProtoBatches(batches, tags),
-	}, nil
+	return metricsfb.Encode(req.Predicates(), batches...)
 }
 
 // PortMetricsService serves hardware port counters over its own gRPC
@@ -55,8 +50,6 @@ func (m *MetricsService) GetMetrics(
 // Every gateway returns the same values, so scraping any one of them
 // records a port's counters once.
 type PortMetricsService struct {
-	ynpb.UnimplementedPortMetricsServiceServer
-
 	collectors []portMetricsCollector
 }
 
@@ -68,17 +61,14 @@ func NewPortMetricsService(collectors ...portMetricsCollector) *PortMetricsServi
 // GetMetrics returns a snapshot of all port metrics.
 func (m *PortMetricsService) GetMetrics(
 	ctx context.Context,
-	req *commonpb.GetMetricsRequest,
-) (*commonpb.GetMetricsResponse, error) {
+	req *metricsfb.GetMetricsRequest,
+) (*xgrpc.FlatBuffer[metricsfb.GetMetricsResponse], error) {
 	batches := make([][]metrics.Sample, 0, len(m.collectors))
 	for _, collector := range m.collectors {
 		batches = append(batches, collector.CollectPortMetrics())
 	}
 
-	tags := commonpb.MetricTagsFromProto(req.GetTags())
-	return &commonpb.GetMetricsResponse{
-		Metrics: commonpb.MetricSamplesToProtoBatches(batches, tags),
-	}, nil
+	return metricsfb.Encode(req.Predicates(), batches...)
 }
 
 func metricsCollectors(server metricsCollector, entries []serviceEntry) []metricsCollector {

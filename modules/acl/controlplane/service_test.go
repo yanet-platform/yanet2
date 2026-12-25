@@ -21,11 +21,14 @@ import (
 	"google.golang.org/grpc/status"
 
 	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/grpcmetrics"
+	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/common/go/testutils/memnet"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
+	"github.com/yanet-platform/yanet2/common/metricsfb/metricstest"
+	metricsfb "github.com/yanet-platform/yanet2/common/metricsfb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
@@ -538,7 +541,7 @@ func deleteRequest(name string) *aclfb.DeleteConfigRequest {
 
 // configNames preserves the order returned by the service.
 func configNames(message *xgrpc.FlatBuffer[aclfb.ListConfigsResponse]) []string {
-	response := acltest.Receive(message)
+	response := fbtest.Receive(message)
 	names := make([]string, response.ConfigsLength())
 	for idx := range names {
 		names[idx] = string(response.Configs(idx))
@@ -555,18 +558,19 @@ func verdict(kind uint32) []aclshm.ACLRule {
 func requireShown(t *testing.T, response *xgrpc.FlatBuffer[aclfb.ShowConfigResponse], name string, rules []aclshm.ACLRule) {
 	t.Helper()
 	expected := acltest.Update(name, rules)
-	require.Equal(t, expected.Table().Bytes, acltest.Receive(response).Table().Bytes)
+	require.Equal(t, expected.Table().Bytes, fbtest.Receive(response).Table().Bytes)
 }
 
-func findMetricWithLabels(all []*commonpb.Metric, name string, want map[string]string) *commonpb.Metric {
-	for _, metric := range all {
-		if metric.GetName() != name {
+func findMetricWithLabels(all []metrics.Sample, name string, want map[string]string) *metrics.Sample {
+	for idx := range all {
+		metric := &all[idx]
+		if metric.Name != name {
 			continue
 		}
 
 		labels := map[string]string{}
-		for _, label := range metric.GetLabels() {
-			labels[label.GetName()] = label.GetValue()
+		for _, label := range metric.Labels {
+			labels[label.Name] = label.Value
 		}
 
 		matches := true
@@ -684,7 +688,7 @@ func TestUpdateConfigClassifiesUpdateError(t *testing.T) {
 			cpconfig.ErrMissingObject,
 		))
 
-		_, err := svc.UpdateConfig(t.Context(), acltest.Receive(snapshot.UpdateConfig()))
+		_, err := svc.UpdateConfig(t.Context(), fbtest.Receive(snapshot.UpdateConfig()))
 		require.Error(t, err)
 		assert.Equal(t, codes.FailedPrecondition, status.Code(err))
 		assert.Contains(t, err.Error(), "missing-map")
@@ -696,7 +700,7 @@ func TestUpdateConfigClassifiesUpdateError(t *testing.T) {
 		svc := newTestService(b)
 		b.SetUpdateErr(errors.New("dp_config_wait_for_gen timed out"))
 
-		_, err := svc.UpdateConfig(t.Context(), acltest.Receive(snapshot.UpdateConfig()))
+		_, err := svc.UpdateConfig(t.Context(), fbtest.Receive(snapshot.UpdateConfig()))
 		require.Error(t, err)
 		assert.Equal(t, codes.Internal, status.Code(err))
 		assertAllHandlesFreed(t, b)
@@ -775,7 +779,7 @@ func Test_ACLService_UpdateConfig_ReportsRefusalStatuses(t *testing.T) {
 			service := newNativeService(t, tc.memory)
 			snapshot, err := aclsnapshot.Build(flatbuffers.NewBuilder(0), "acl0", tc.rules, tc.mapName, "")
 			require.NoError(t, err)
-			_, err = service.UpdateConfig(t.Context(), acltest.Receive(snapshot.UpdateConfig()))
+			_, err = service.UpdateConfig(t.Context(), fbtest.Receive(snapshot.UpdateConfig()))
 			require.Equal(t, tc.code, status.Code(err), "error: %v", err)
 			_, err = service.ShowConfig(t.Context(), showRequest("acl0"))
 			require.Equal(t, codes.NotFound, status.Code(err))
@@ -1107,13 +1111,17 @@ func TestMetricsSnapshotTracksConfigLifecycle(t *testing.T) {
 	t.Cleanup(releasePin)
 
 	type metricsResult struct {
-		metrics []*commonpb.Metric
+		metrics []metrics.Sample
 		err     error
 	}
 	metricsDone := make(chan metricsResult, 1)
 	go func() {
-		response, metricsErr := acl.NewMetricsService(svc).GetMetrics(t.Context(), &commonpb.GetMetricsRequest{})
-		metricsDone <- metricsResult{metrics: response.GetMetrics(), err: metricsErr}
+		response, metricsErr := acl.NewMetricsService(svc).GetMetrics(t.Context(), fbtest.Receive(metricsfb.NewRequest()))
+		if metricsErr != nil {
+			metricsDone <- metricsResult{err: metricsErr}
+			return
+		}
+		metricsDone <- metricsResult{metrics: metricstest.Samples(fbtest.Receive(response))}
 	}()
 
 	select {
@@ -1143,19 +1151,19 @@ func TestMetricsSnapshotTracksConfigLifecycle(t *testing.T) {
 		map[string]string{"config": "acl0"},
 	)
 	require.NotNil(t, compilationTime)
-	assert.Equal(t, float64(42), compilationTime.GetGauge())
+	assert.Equal(t, float64(42), compilationTime.Gauge)
 	ruleCount := findMetricWithLabels(
 		result.metrics,
 		"acl_filter_rule_count_ip4",
 		map[string]string{"config": "acl0"},
 	)
 	require.NotNil(t, ruleCount)
-	assert.Equal(t, float64(7), ruleCount.GetGauge())
+	assert.Equal(t, float64(7), ruleCount.Gauge)
 
-	afterDelete, err := acl.NewMetricsService(svc).GetMetrics(t.Context(), &commonpb.GetMetricsRequest{})
+	afterDelete, err := acl.NewMetricsService(svc).GetMetrics(t.Context(), fbtest.Receive(metricsfb.NewRequest()))
 	require.NoError(t, err)
 	assert.Nil(t, findMetricWithLabels(
-		afterDelete.GetMetrics(),
+		metricstest.Samples(fbtest.Receive(afterDelete)),
 		"acl_compilation_time_ns",
 		map[string]string{"config": "acl0"},
 	))
@@ -1481,7 +1489,7 @@ func Test_ACLService_TransportRoundTrip(t *testing.T) {
 	read := xgrpc.WrapFlatBuffer[aclfb.ShowConfigRequest](showRequest(name).Table().Bytes)
 	shown, err := client.ShowConfig(t.Context(), read)
 	require.NoError(t, err)
-	require.Equal(t, acltest.Receive(original.UpdateConfig()).Table().Bytes, shown.Table().Bytes)
+	require.Equal(t, fbtest.Receive(original.UpdateConfig()).Table().Bytes, shown.Table().Bytes)
 
 	changed, err := aclsnapshot.Build(builder, name, rules, "another", "state6")
 	require.NoError(t, err)

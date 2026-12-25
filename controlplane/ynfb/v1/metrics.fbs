@@ -1,0 +1,12 @@
+include "common/metricsfb/v1/metric.fbs";
+
+namespace controlplane.ynfb.v1;
+
+rpc_service MetricsService {
+  GetMetrics(common.metricsfb.v1.GetMetricsRequest):common.metricsfb.v1.GetMetricsResponse;
+}
+
+/// Hardware counters describe the port and are identical on every instance.
+rpc_service PortMetricsService {
+  GetMetrics(common.metricsfb.v1.GetMetricsRequest):common.metricsfb.v1.GetMetricsResponse;
+}

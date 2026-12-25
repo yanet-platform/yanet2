@@ -177,7 +177,10 @@ func handle{{$.Name}}_{{.Name}}(server any, ctx context.Context, decode func(any
 	if err := decode(request); err != nil { return nil, err }
 	method := server.({{$.Name}}Server).{{.Name}}
 	if interceptor == nil { return method(ctx, request) }
-	info := &grpc.UnaryServerInfo{Server: server, FullMethod: {{$.Name}}_{{.Name}}_FullMethodName}
+	// Operators can register the same handler under an instance-specific name.
+	fullMethod, ok := grpc.Method(ctx)
+	if !ok { fullMethod = {{$.Name}}_{{.Name}}_FullMethodName }
+	info := &grpc.UnaryServerInfo{Server: server, FullMethod: fullMethod}
 	return interceptor(ctx, request, info, func(ctx context.Context, value any) (any, error) {
 		return method(ctx, value.(*{{.Request}}))
 	})

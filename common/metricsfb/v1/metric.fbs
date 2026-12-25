@@ -1,0 +1,45 @@
+namespace common.metricsfb.v1;
+
+/// Every tag must match. An empty list selects all metrics.
+table GetMetricsRequest {
+  tags:[MetricTag];
+}
+
+/// An empty value requires an absent label, "*" requires a present label.
+/// Other values must match the label exactly.
+table MetricTag {
+  name:string;
+  value:string;
+}
+
+table GetMetricsResponse {
+  metrics:[Metric];
+}
+
+union Value { Counter, Gauge, Histogram }
+
+table Metric {
+  name:string;
+  labels:[Label];
+  value:Value (required);
+}
+
+table Label {
+  name:string;
+  value:string;
+}
+
+table Counter { value:ulong; }
+
+table Gauge { value:double; }
+
+table Histogram {
+  buckets:[Bucket];
+  total_count:ulong;
+}
+
+/// Counts are per bucket. The final bucket has an infinite upper bound.
+struct Bucket {
+  count:ulong;
+  upper_bound:double;
+}

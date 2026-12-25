@@ -8,6 +8,7 @@ import (
 
 	"github.com/yanet-platform/yanet2/common/go/grpcmetrics"
 	"github.com/yanet-platform/yanet2/controlplane/modulebase"
+	routefb "github.com/yanet-platform/yanet2/modules/route/controlplane/routefb/v1"
 	"github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
 )
 
@@ -67,8 +68,8 @@ func NewRouteModule(cfg *Config, options ...Option) (*RouteModule, error) {
 	base.AddService(routepb.RouteService_ServiceDesc.ServiceName, func(server *grpc.Server) {
 		routepb.RegisterRouteServiceServer(server, service)
 	})
-	base.AddService(routepb.MetricsService_ServiceDesc.ServiceName, func(server *grpc.Server) {
-		routepb.RegisterMetricsServiceServer(server, metricsService)
+	base.AddService(routefb.MetricsService_ServiceDesc.ServiceName, func(server *grpc.Server) {
+		routefb.RegisterMetricsServiceServer(server, metricsService)
 	})
 
 	return &RouteModule{Base: base, service: service}, nil

@@ -11,6 +11,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/grpcmetrics"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
+	fwstatefb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatefb/v1"
 	"github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
 	"github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstateshm"
 )
@@ -103,7 +104,7 @@ const (
 // services when several modules share a single [grpc.Server].
 var (
 	FWStateServiceName        = fwstatepb.FWStateService_ServiceDesc.ServiceName
-	FWStateMetricsServiceName = fwstatepb.MetricsService_ServiceDesc.ServiceName
+	FWStateMetricsServiceName = fwstatefb.MetricsService_ServiceDesc.ServiceName
 )
 
 // crudObserver forwards the shared core's mutation lifecycle to this

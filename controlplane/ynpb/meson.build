@@ -11,8 +11,6 @@ ynpb_gen = custom_target(
     meson.current_source_dir() / 'v1/counters.proto',
     meson.current_source_dir() / 'v1/auth.proto',
     meson.current_source_dir() / 'v1/readiness.proto',
-    meson.current_source_dir() / 'v1/metrics.proto',
-    meson.current_source_dir() / 'v1/port.proto',
     meson.current_source_dir() / 'v1/memory.proto',
   ],
   command: go_protoc + ['@INPUT@'],

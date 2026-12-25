@@ -48,6 +48,39 @@ rpc_service Second { Lookup(SecondRequest):SecondResponse; }
 	require.NoError(t, err, string(output))
 }
 
+// Test_Generate_SharedRoots verifies that only the defining package owns
+// the common request and response verifiers.
+func Test_Generate_SharedRoots(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "metrics.fbs")
+	require.NoError(t, os.WriteFile(path, []byte(`
+namespace shared.v1;
+table Request { name:string; }
+table Response { count:ulong; }
+namespace owner.v1;
+table Selector { config:string; }
+rpc_service Metrics {
+  Get(shared.v1.Request):shared.v1.Response;
+  Select(Selector):shared.v1.Response;
+}
+`), 0o644))
+	runFlatc(t, "-b", "--schema", "--bfbs-builtins", "-o", dir, path)
+	data, err := os.ReadFile(filepath.Join(dir, "metrics.bfbs"))
+	require.NoError(t, err)
+	schema, err := readSchema(reflection.GetRootAsSchema(data, 0))
+	require.NoError(t, err)
+	owner, err := generate(schema, "owner", data, "shared/v1", false)
+	require.NoError(t, err)
+	require.Contains(t, string(owner), "type Response = shared.Response")
+	require.Contains(t, string(owner), "func VerifySelector(")
+	require.NotContains(t, string(owner), "func VerifyResponse(")
+	shared, err := generate(schema, "shared", data, "shared/v1", true)
+	require.NoError(t, err)
+	require.Contains(t, string(shared), "func VerifyResponse(")
+	require.NotContains(t, string(shared), "func VerifySelector(")
+	require.NotContains(t, string(shared), "MetricsClient")
+}
+
 // Test_Generate_RPCMethodNames verifies that an unexported or invalid method
 // name is rejected before bindings are emitted and valid paths are preserved.
 func Test_Generate_RPCMethodNames(t *testing.T) {
@@ -90,7 +123,7 @@ func compileSchema(t *testing.T, temporaryDirectory, name, source string) ([]byt
 	if err != nil {
 		return nil, err
 	}
-	return generate(schema, "messages", data)
+	return generate(schema, "messages", data, "", false)
 }
 
 // runFlatc invokes the pinned FlatBuffers compiler for a temporary fixture.

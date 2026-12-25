@@ -8,12 +8,14 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
+	"github.com/yanet-platform/yanet2/common/metricsfb/metricstest"
+	metricsfb "github.com/yanet-platform/yanet2/common/metricsfb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
-	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
+	"github.com/yanet-platform/yanet2/modules/acl/tests/acltest"
 )
 
 // spyMetricsSource records the tags it receives and returns a fixed slice
@@ -218,7 +220,7 @@ func TestMetricsServiceGetMetricsForwardsTags(t *testing.T) {
 
 	tests := []struct {
 		name string
-		tags []*commonpb.MetricTag
+		tags []metrics.Label
 	}{
 		{
 			name: "no tags",
@@ -226,7 +228,7 @@ func TestMetricsServiceGetMetricsForwardsTags(t *testing.T) {
 		},
 		{
 			name: "counter tag",
-			tags: []*commonpb.MetricTag{{Name: "counter", Value: ""}},
+			tags: []metrics.Label{{Name: "counter", Value: ""}},
 		},
 	}
 
@@ -235,16 +237,17 @@ func TestMetricsServiceGetMetricsForwardsTags(t *testing.T) {
 			source := &spyMetricsSource{metrics: samples}
 			service := acl.NewMetricsService(source)
 
-			response, err := service.GetMetrics(t.Context(), &commonpb.GetMetricsRequest{Tags: test.tags})
+			response, err := service.GetMetrics(t.Context(), fbtest.Receive(metricsfb.NewRequest(test.tags...)))
 
 			require.NoError(t, err)
 			require.Len(t, source.receivedTags, len(test.tags))
 			for idx, tag := range test.tags {
 				require.Equal(t, metrics.Label{Name: tag.Name, Value: tag.Value}, source.receivedTags[idx])
 			}
-			require.Len(t, response.GetMetrics(), 1)
-			require.Equal(t, "acl_action_allow_packets", response.GetMetrics()[0].GetName())
-			require.Equal(t, uint64(42), response.GetMetrics()[0].GetCounter())
+			got := metricstest.Samples(fbtest.Receive(response))
+			require.Len(t, got, 1)
+			require.Equal(t, "acl_action_allow_packets", got[0].Name)
+			require.Equal(t, uint64(42), got[0].Counter)
 		})
 	}
 }
@@ -258,19 +261,18 @@ func TestMetricsServiceGetMetricsRulesUsesRuleSource(t *testing.T) {
 		{Position: &position, Name: "rule", Packets: 7, Bytes: 128},
 	}}
 	service := acl.NewMetricsService(source)
-	response, err := service.GetMetricsRules(t.Context(), &aclpb.GetMetricsRulesRequest{
-		Config: "test", Device: "port0", Pipeline: "pipe", Function: "fn", Chain: "chain",
-	})
+	response, err := service.GetMetricsRules(t.Context(), acltest.RuleSelector(position).Request())
 	require.NoError(t, err)
 	require.Equal(t, position, source.receivedRule)
 	require.Nil(t, source.receivedTags)
-	require.Len(t, response.Metrics, 2)
-	require.Equal(t, "acl_rule_packets", response.Metrics[0].Name)
-	require.Equal(t, uint64(7), response.Metrics[0].GetCounter())
-	require.Equal(t, "acl_rule_bytes", response.Metrics[1].Name)
-	require.Equal(t, uint64(128), response.Metrics[1].GetCounter())
-	for _, metric := range response.Metrics {
-		require.Equal(t, []*commonpb.Label{
+	got := metricstest.Samples(fbtest.Receive(response))
+	require.Len(t, got, 2)
+	require.Equal(t, "acl_rule_packets", got[0].Name)
+	require.Equal(t, uint64(7), got[0].Counter)
+	require.Equal(t, "acl_rule_bytes", got[1].Name)
+	require.Equal(t, uint64(128), got[1].Counter)
+	for _, metric := range got {
+		require.Equal(t, []metrics.Label{
 			{Name: "config", Value: "test"}, {Name: "device", Value: "port0"},
 			{Name: "pipeline", Value: "pipe"}, {Name: "function", Value: "fn"},
 			{Name: "chain", Value: "chain"}, {Name: "counter", Value: "rule"},

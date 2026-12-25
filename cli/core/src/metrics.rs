@@ -5,111 +5,39 @@
 
 use core::fmt::NumBuffer;
 
-use commonpb::pb::metric::Value;
 use serde::Serialize;
 
-#[derive(Serialize, Clone, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub enum Kind {
-    Counter,
-    Gauge,
-    Histogram,
-    Unknown,
+#[derive(Debug, Serialize)]
+pub struct Label<'a> {
+    pub name: &'a str,
+    pub value: &'a str,
 }
 
 #[derive(Serialize)]
-pub struct Bucket {
-    pub upper_bound: f64,
-    pub count: u64,
+pub struct Metric<'a> {
+    pub name: &'a str,
+    pub labels: Vec<Label<'a>>,
+    pub value: Value,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Value {
+    Counter(u64),
+    Gauge(f64),
+    Histogram(Histogram),
 }
 
 #[derive(Serialize)]
 pub struct Histogram {
-    pub total_count: u64,
     pub buckets: Vec<Bucket>,
+    pub total_count: u64,
 }
 
 #[derive(Serialize)]
-pub struct Label {
-    pub name: String,
-    pub value: String,
-}
-
-#[derive(Serialize)]
-pub struct Metric {
-    pub name: String,
-    pub labels: Vec<Label>,
-    pub kind: Kind,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub value: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub histogram: Option<Histogram>,
-}
-
-impl Metric {
-    pub fn from_proto(m: commonpb::pb::Metric) -> Self {
-        let kind = proto_kind(&m);
-        let labels = m
-            .labels
-            .into_iter()
-            .map(|l| Label { name: l.name, value: l.value })
-            .collect();
-
-        match m.value {
-            Some(Value::Counter(c)) => Self {
-                name: m.name,
-                labels,
-                kind,
-                value: Some(c as f64),
-                histogram: None,
-            },
-            Some(Value::Gauge(g)) => Self {
-                name: m.name,
-                labels,
-                kind,
-                value: Some(g),
-                histogram: None,
-            },
-            Some(Value::Histogram(h)) => Self {
-                name: m.name,
-                labels,
-                kind,
-                value: None,
-                histogram: Some(Histogram {
-                    total_count: h.total_count,
-                    buckets: h
-                        .buckets
-                        .into_iter()
-                        .map(|b| Bucket {
-                            upper_bound: b.upper_bound,
-                            count: b.count,
-                        })
-                        .collect(),
-                }),
-            },
-            None => Self {
-                name: m.name,
-                labels,
-                kind,
-                value: None,
-                histogram: None,
-            },
-        }
-    }
-
-    pub fn label_value(&self, key: &str) -> Option<&str> {
-        self.labels.iter().find(|l| l.name == key).map(|l| l.value.as_str())
-    }
-}
-
-/// Returns the [`Kind`] of a wire metric from its `value` oneof.
-pub fn proto_kind(m: &commonpb::pb::Metric) -> Kind {
-    match &m.value {
-        Some(Value::Counter(_)) => Kind::Counter,
-        Some(Value::Gauge(_)) => Kind::Gauge,
-        Some(Value::Histogram(_)) => Kind::Histogram,
-        None => Kind::Unknown,
-    }
+pub struct Bucket {
+    pub count: u64,
+    pub upper_bound: f64,
 }
 
 /// Formats `n` with thousands separators, e.g. `1234567` -> `1,234,567`.
@@ -131,29 +59,24 @@ mod test {
     use super::*;
 
     #[test]
-    fn proto_kind_matches_from_proto_mapping() {
-        let wire = |value| commonpb::pb::Metric {
-            name: "m".to_string(),
-            labels: Vec::new(),
-            value,
+    fn metric_json_preserves_counter_precision_and_histogram_bounds() {
+        let metric = Metric {
+            name: "rx",
+            labels: vec![Label { name: "port", value: "p0" }],
+            value: Value::Counter(u64::MAX),
         };
-        let cases = [
-            (wire(Some(Value::Counter(1))), Kind::Counter),
-            (wire(Some(Value::Gauge(1.0))), Kind::Gauge),
-            (
-                wire(Some(Value::Histogram(commonpb::pb::Histogram {
-                    buckets: Vec::new(),
-                    total_count: 0,
-                }))),
-                Kind::Histogram,
-            ),
-            (wire(None), Kind::Unknown),
-        ];
-
-        for (m, expected) in cases {
-            assert!(proto_kind(&m) == expected);
-            assert!(Metric::from_proto(m).kind == expected);
-        }
+        assert_eq!(
+            r#"{"name":"rx","labels":[{"name":"port","value":"p0"}],"value":{"counter":18446744073709551615}}"#,
+            serde_json::to_string(&metric).unwrap()
+        );
+        let value = Value::Histogram(Histogram {
+            buckets: vec![Bucket { count: 1, upper_bound: f64::INFINITY }],
+            total_count: 1,
+        });
+        assert_eq!(
+            r#"{"histogram":{"buckets":[{"count":1,"upper_bound":null}],"total_count":1}}"#,
+            serde_json::to_string(&value).unwrap()
+        );
     }
 
     #[test]

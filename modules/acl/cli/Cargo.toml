@@ -10,12 +10,10 @@ workspace = true
 
 [dependencies]
 ync.workspace = true
-commonpb.workspace = true
 flatbuffers.workspace = true
 netip.workspace = true
 clap = { workspace = true, features = ["wrap_help"] }
 clap_complete.workspace = true
-prost.workspace = true
 tonic.workspace = true
 tabled = { workspace = true, features = ["derive"] }
 serde = { workspace = true, features = ["derive"] }

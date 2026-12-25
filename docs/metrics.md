@@ -11,12 +11,36 @@ metrics describe the dataplane instance behind the gateway that answers,
 and one gateway runs per instance, so a collector may record which
 gateway it scraped them from:
 
-    /controlplane.ynpb.v1.MetricsService/GetMetrics
+    /controlplane.ynfb.v1.MetricsService/GetMetrics
 
 Port metrics describe the hardware itself and read the same from every
 gateway, so no gateway identity belongs on them:
 
-    /controlplane.ynpb.v1.PortMetricsService/GetMetrics
+    /controlplane.ynfb.v1.PortMetricsService/GetMetrics
+
+## Upgrading metrics clients
+
+Upgrade the gateway, modules, operators, CLI and collectors together. The
+protobuf metrics services have been removed. Change the service names in
+scrape targets and access policies, including any method-specific rules.
+
+| Scope | New service |
+| --- | --- |
+| Gateway | `controlplane.ynfb.v1.MetricsService` |
+| Ports | `controlplane.ynfb.v1.PortMetricsService` |
+| ACL, forward, fwstate, route | `modules.<name>.controlplane.<name>fb.v1.MetricsService` |
+| Operators | `operators.<instance>.operatorfb.v1.MetricsService` |
+
+All eight `GetMetrics` methods use the [shared request and response](../common/metricsfb/v1/metric.fbs).
+Send `application/grpc+flatbuffers` over gRPC or `application/flatbuffers`
+through the HTTP gateway. The CLI keeps its JSON output and tag syntax.
+Each tag must match. A blank value requires an absent label, and `*`
+requires a present label. Keep counters as unsigned 64-bit integers.
+Histogram counts are per bucket, with a final upper bound of positive infinity.
+
+ACL's `GetMetricsRules` uses [five position selectors](../modules/acl/controlplane/aclfb/v1/metrics_rules.fbs)
+and the same response. An empty selector matches any position. Other values
+match literally, including `*`.
 
 ## Worker metrics
 
