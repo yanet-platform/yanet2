@@ -517,7 +517,7 @@ func Test_L3b_EncapBuffer_SetMSSRefusal(t *testing.T) {
 		Devices:     []string{"port0"},
 		Modules:     []string{"set_mss", "l3b", "forward"},
 		DeviceTypes: []string{"plain"},
-		ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table"},
+		ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table", "l3b_ownership"},
 	})
 	agent := attachTestAgent(t, harness, "l3b-buffer-mss", l3bMemSize)
 	clamp, err := moduleshm.NewSetMSS(agent.Native, "clamp", 1220)

@@ -69,7 +69,7 @@ func checkPublishedSelector(t *testing.T, checkWLC, checkSwitch bool) {
 	t.Helper()
 	directory := t.TempDir()
 	t.Setenv(nativetest.KeepEnv, directory)
-	dataplane := nativetest.NewDataplane(t, nativetest.Config{Workers: 2, CPMemory: uint64(128 * datasize.MB), Devices: []string{"port0"}, DeviceTypes: []string{"plain"}, Modules: []string{"l3b", "forward"}, ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table"}})
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{Workers: 2, CPMemory: uint64(128 * datasize.MB), Devices: []string{"port0"}, DeviceTypes: []string{"plain"}, Modules: []string{"l3b", "forward"}, ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table", "l3b_ownership"}})
 	files, err := filepath.Glob(filepath.Join(directory, "*"))
 	require.NoError(t, err)
 	require.Len(t, files, 1)

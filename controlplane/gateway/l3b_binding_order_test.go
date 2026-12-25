@@ -65,7 +65,7 @@ services:
 		Devices:     []string{"port0"},
 		DeviceTypes: []string{"plain"},
 		Modules:     []string{"l3b", "forward"},
-		ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table"},
+		ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table", "l3b_ownership"},
 	})
 	files, err := filepath.Glob(filepath.Join(directory, "*"))
 	require.NoError(t, err)

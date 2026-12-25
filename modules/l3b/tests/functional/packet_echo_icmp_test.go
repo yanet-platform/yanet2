@@ -53,7 +53,7 @@ func icmpPipeline(t *testing.T, family icmpFamily, state string) (*nativetest.Da
 	harness := nativetest.NewDataplane(t, nativetest.Config{
 		Devices: []string{"port0"}, DeviceTypes: []string{"plain"},
 		Modules:     []string{"unrdup", "l3b", "forward", "route"},
-		ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table", "route_fib"},
+		ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table", "l3b_ownership", "route_fib"},
 	})
 	owner := attachTestAgent(t, harness, "l3b-test", 2*l3bMemSize)
 	vip := netip.MustParseAddr(family.vip)
@@ -136,7 +136,14 @@ func icmpPipeline(t *testing.T, family icmpFamily, state string) (*nativetest.Da
 		sink, err = forwardshm.NewConfig(owner.Native, "sink", catchAllForwardRules("port0"))
 		require.NoError(t, err)
 	}
-	require.NoError(t, owner.UpdateModules([]*layout.CpModule{reverse, module, sink}))
+	for _, candidate := range []*layout.CpModule{reverse, module} {
+		generation, err := owner.Native.Instance.Pin()
+		require.NoError(t, err)
+		err = objectshm.PublishLinked(t.Context(), owner.Native, generation, candidate, owner.Delivery)
+		generation.Release()
+		require.NoError(t, err)
+	}
+	require.NoError(t, owner.UpdateModules([]*layout.CpModule{sink}))
 	harness.WireInput(t, owner.Native, "port0", "test", []cpconfig.ChainModuleConfig{
 		{Type: "unrdup", Name: "reverse"}, {Type: "l3b", Name: "test"}, {Type: sinkType, Name: "sink"},
 	})

@@ -33,7 +33,7 @@ func newMSSDSCHarness(t *testing.T, outer4 bool, limit uint16, dscpConfig dscpsh
 		Devices:     []string{"port0"},
 		Modules:     []string{"set_mss", "l3b", "dscp", "forward"},
 		DeviceTypes: []string{"plain"},
-		ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table"},
+		ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table", "l3b_ownership"},
 	})
 	agent := attachTestAgent(t, harness, "l3b-mss-dscp", l3bMemSize)
 	publishBufferService(t, agent, "svc", outer4, false)
