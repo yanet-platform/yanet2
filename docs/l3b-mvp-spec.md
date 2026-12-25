@@ -6,7 +6,7 @@ pilot. It does not close an issue, select production grants or authorize a run.
 
 ## Document authority
 
-The [representation contract](l3b-contract.md) owns F01–F41, O01–O23 and C01–C08;
+The [representation contract](l3b-contract.md) owns F01–F41, O01–O30 and C01–C08;
 the [packet contract](l3b-packet-contract.md) owns packet admission/disposition;
 the [observation contract](l3b-observations-contract.md) owns external health.
 Those requirements remain binding target semantics. Engineering proposals below
@@ -40,7 +40,7 @@ traffic-share, progress or churn guarantees.
 | M02 | Atomic structural publication, last-valid state, recoverable ownership and reader-safe retirement. Given failure before acceptance, no candidate becomes authoritative; after acceptance, recovery settles that same outcome without a second publication. | #2723–#2727, #2729/#2730, #3243 |
 | M03 | VS-owned sessions,complete transport-aware keys,concurrent authority,grow-only front/back,no resurrection and bounded inspection. l3b operator initiates autogrow through O14 with CAS/admission/back limits; parameters remain open. Front supersession followed by expiry/reuse never restores old back authority. | #2724/#2728,#2743–#2747,#2623 |
 | M04 | WRR/HASH/WLC, zero-weight and health eligibility, complete all-worker WLC samples and guarded publication/confirmation. Given one missing required worker, no partial sample is published. | #2762–#2765; reuse calculator #3125 |
-| M05 | External common ACL and one first-class Service grouping VSes; one immutable parent per VS. l3b operator owns Service create,delete. | #2736–#2740 |
+| M05 | External common ACL and one first-class Service grouping VSes; one immutable parent per VS. The L3B operator owns Service lifecycle and policy references. The ACL operator publishes rules. | #2736–#2740 |
 | M06 | Ordinary packets,sources,IPIP/GRE,Echo/ICMP,safe buffers,lengths,metadata and explicit RFC deviations. Separate set_mss before l3b clamps an existing TCP/IPv6 MSS(default1220),never inserts. Preparation failure writes no session. | #2742/#2748/#2749/#2750–#2755/#2760/#2761 |
 | M07 | Read-only ownership query, unique ingress/service association and bounded unrdup fanout. Given indeterminate ownership, no clone or token spend occurs. | #2756–#2759; shared #2011 |
 | M08 | Accepted readback versus live status,all-worker adoption,counter identity/arithmetic and cleanup visibility. An idle lagging relevant worker prevents ADOPTED. | #2731–#2734/#2746/#3121 |
@@ -254,96 +254,24 @@ primitive semantics, memory ordering and crash cut-points before implementation.
 
 ### Publisher, sessions and recovery
 
-Reuse the instance registry and C/shared-memory ownership boundary. Do not add a
-second Go-map authority or a second health publisher. A VS handle survives
-same-incarnation replacement and points at a coherent descriptor; accepted inputs,
-tokens and publication provenance must be recoverable with that descriptor.
+One control plane serves one instance. The native generation is the single
+publication authority. Keep immutable accepted exports in the Go publisher,
+indexed by native entity, not by name. Install the export before publishing
+the candidate. A pinned generation selects the matching version even during
+worker adoption, after replacement, or after deletion and recreation.
+Reject a missing export for a live entity as unavailable. Release a rejected
+candidate without consuming the grant. After acceptance, release old exports
+only after the corresponding native reader rights end.
 
-The proposed implementation sequence is:
+The dataplane owns the working configuration, selectors, counters and sessions
+in shared memory. It never dereferences Go pointers. During control-plane
+absence, workers continue using their valid generation and enforce health
+deadlines. An operator restart preserves accepted state, grants, publication
+evidence and outstanding disable obligations. Control-plane loss instead
+requires emergency withdrawal and a cold start with fresh storage; never
+attach a replacement director to a live instance or infer an empty catalogue.
 
-1. Safely enroll mutation ownership and acquire the current protected handle and
-   descriptor. Validate recovery, structure, existence, CAS and target predicates
-   in the contract's order; normalized equality exits without preparation.
-2. Privately prepare descriptor/selector and reserve all retained resources,
-   including session suppression, staging, guard/cursor and retirement obligations.
-   No active resource is rollback scratch.
-3. Publish recoverable ready intent, then under the fenced final ordering recheck
-   owner, predecessor allocation identity, input/sample context and permits/CAS.
-   The root switch is the sole irreversible acceptance for a live handle.
-4. Settle or transfer obligations before acknowledgement/next interfering mutation.
-   Do not wait for worker adoption or a hazard scan in the authoritative commit.
-5. Detach retired roots, scan stable participant-incarnation guard slots with the
-   required cutoff, and reclaim only after every structural and reader right ends.
-   A zero hazard count alone does not release a structurally reachable object.
-6. On takeover, fence all conflicting admitted effects, including helpers and
-   allocator/retirement work. Reconcile ready intent/root/settlement before reopening
-   management. Inconsistent evidence stays unavailable; do not clear a dead owner's
-   lock and infer that interrupted writes are repaired.
-
-Given a crash before ready intent, the candidate cannot accept; given a current
-candidate root without settlement, acceptance already occurred and recovery settles
-it without republishing. Given ambiguous protected evidence, management is
-unavailable. This must be proved against the actual allocator and parent registries,
-not just the VS root. Existing `lib/controlplane/config/zone.c` supplies configuration
-locking/generation infrastructure, not this whole proof by itself.
-
-### Concrete authority and recovery construction (D01/D05)
-
-Accept each related change once, by switching its owning protected, immutable
-CP root. Failure before that switch preserves the previous state. Unprovable
-recovery fails closed for affected writes and must not substitute an empty
-registry for authoritative state. Sessions belong to the VS incarnation.
-
-This construction specifies required new seams, not implemented primitives.
-At the pinned baseline, `lib/controlplane/config/zone.c:273–316` publishes a
-generation, waits for every worker, then releases its predecessor. It is not the
-target no-adoption-wait live-handle commit or a health settlement receipt.
-The PID-valued lock (`:24–100`), `reclaim.h` single-live-holder assumption and
-`cp_object.h` generation references do not provide incarnation-fenced recovery
-or protection of independently replaced descriptors. Preserve these existing
-rights and add a typed-handle publication seam.
-
-The construction survives process interruption in surviving shared memory, not
-power loss or destruction of that memory. Attach checks ABI, instance incarnation,
-aligned lock-free shared atomics and offset-pointer domain before exposing handles.
-All gate, guard, root and ownership-state operations below initially use SC atomics;
-immutable payload initialization precedes publication and acquisition precedes use.
-
-| Shared record | Required contents and authority |
-| --- | --- |
-| Instance header | ABI/incarnation, fixed participant/guard rosters, pool geometry, non-reused identity high-watermarks and admission epoch. No process-local map is authoritative. |
-| Typed handle | Kind/name/incarnation, immutable VS parent reference, atomic descriptor locator, domain gate and fixed mutation-slot roster. Deletion freezes rather than reuses a reachable handle. |
-| Descriptor | Allocation/predecessor/operation identities, accepted configuration/token, runtime input/sample/result context, protected resource references and outcome provenance. VS descriptor owns matching session/cursor/counter references. |
-| Mutation slot | Pre-associated participant incarnation, domain/owner epoch, operation/predecessor, reserved block set, sealed READY intent and settlement obligations. No reuse while any former claimant/helper can write it. |
-| Observation authority | Exact activation/stream, sequence high-watermark, checker history/deadlines, pending-disable serials and protected publication receipts, independently of outcome cache. |
-| Pool block | Fixed pool/block identity and sole atomic claim token, FREE or a non-reused immutable claim-record locator. RESERVED/OWNED/RETIRED are derived from protected operation/root evidence, not independently written authority. |
-
-Use bounded preallocated block pools for the new seam, not an assertion of crash
-repair for general `memory_balloc`. Attach-time checked geometry supplies descriptor,
-selector, session-growth and retirement capacity; this is not a new public VS
-knob. Publish an immutable claim record binding participant/slot incarnation,
-allocation identity and operation, then CAS the block token from FREE to that
-record before writing the block. The slot's block list is reconstructible from
-a fixed token scan, not a second authority. Claim records use pre-associated slot
-cells and cannot be reused until all tokens and readers release their incarnation.
-A pre-CAS crash leaves no claim; post-CAS leaves complete owner context reachable.
-Ownership transfer retains that token and derives state from committed intent/root
-evidence. Release CASes the exact token to FREE only after every right ends; a
-stale release cannot free a newer token. Burn identities from a protected reserved range;
-advance its high-watermark before issuing any member and never return unused IDs.
-Reserve every candidate/retirement dependency before acceptance. Recovery scans the
-fixed metadata, quarantines uncertain claims, and releases unused reservations only
-after non-resumption and proven nonacceptance. OWNED is not permission to reclaim:
-structural references and reader protection still govern release.
-
-Enrollment: claim a pre-associated participant slot; read OPEN epoch; publish HELD
-with that epoch; recheck OPEN/epoch; only then perform shared effects. Gate closure
-precedes a complete SC slot scan. A HELD publication after the scan must fail the
-final gate check; an enrollee that passed that check is visible to the scan. An
-owner seals and hands off its slot as its final shared action after all helpers
-finish. Takeover requires handoff or reliable non-resumption of the exact participant
-and helpers, never timeout/PID reuse. Interrupted state is reconciled before reopening;
-unknown ownership keeps the domain unavailable without stopping unrelated ready VSes.
+### Publication and observation ordering (D01/D05)
 
 One bounded VS final section serializes observation acceptance, publisher settlement
 and destructive O03/O04. Allocate outside it; inside, recheck owner epoch,
@@ -394,14 +322,10 @@ removed incarnation in the same section: pending rejects the whole request, unce
 authority/receipt returns Unavailable. Failure retains obligation and publication
 target indefinitely; bounded exhaustion rejects new admission before acceptance.
 
-| Crash cut-point | Recovery after closure and non-resumption proof |
-| --- | --- |
-| Before READY | No authority to switch. Recover claims from fixed slot/block metadata; release only proven unused reservations. |
-| READY, protected predecessor current | Not accepted. Discard candidate; do not invent token or publication receipt. |
-| Candidate root current, settlement incomplete | Already accepted. Match operation/allocation/predecessor; complete the same ownership/receipt transfers once, without republishing or reapplying observation history. |
-| Settled, reply lost | Preserve result/provenance. Outcome-cache eviction cannot change sequence fencing or pending obligations. |
-| Inconsistent or inaccessible root/intent/block evidence | Quarantine dependent allocations, return Unavailable; neither rollback nor guessed removal is permitted. |
-| Catalogue switch interrupted | Apply the same predecessor/candidate test to that one root; settle parent rights before reopening, never repair membership and existence independently. |
+A lost reply does not authorize replay. Reconcile against the accepted root
+and protected receipts while the publisher is live. Missing or inconsistent
+evidence means unavailable. Neither a worker acknowledgement nor a cached
+outcome is the acceptance point.
 
 Reader acquisition starts with the instance-resident catalogue root: protect its
 allocation, resolve a typed handle while that protection remains held, then protect
@@ -429,12 +353,7 @@ Only READY permits attachment; legacy attachers cannot access the new ABI. A cra
 in INITIALIZING is detected as incomplete bootstrap and refuses ordinary attach.
 After proving creator/participants cannot resume, an explicitly authorized fresh
 instance restart may replace the mapping; automatic in-place salvage is not promised.
-READY-to-CLOSED follows the roster protocol. No registry mutator enters before fixed
-anchors exist. For later parent integration, close affected attach/registry admission, drain or fence
-parent mutators, reserve fixed anchors in surviving instance storage, and install
-one recoverable catalogue intent before exposing handles. A crash in general parent
-allocator/registry work isolates that domain until outcome is established; local-pool
-recovery does not repair it. The existing PID lock is insufficient. ABI migration
+No registry mutator enters before the instance is ready. ABI migration
 creates a new instance with coordinated detach/restart, never reinterprets old live
 objects. Missing bootstrap evidence refuses attach. This integration is required,
 not claimed present in the baseline.
@@ -519,8 +438,8 @@ leaves the stripe unavailable, not automatically unlocked. After exact worker
 non-resumption proof, READY without COMMITTED restores the recorded old references
 and bit; COMMITTED finishes the new references/bit. Old resources remain reserved
 until intent settlement, so rollback never reads reused storage. A live preempted
-holder may resume; management must not repair its intent. Independent control-plane
-owner takeover does not terminate lawful worker transactions.
+holder may resume; management must not repair its intent. Control-plane
+absence does not terminate lawful worker transactions.
 
 The stable VS handle's current descriptor root is also the sole authoritative
 session-chain/capacity/token root. Even a packet retaining old configuration
@@ -554,12 +473,12 @@ capacity/token. Candidate and abort race on the same exact root value; only one
 wins. A delayed helper's CAS cannot change a later root. All helper effects are
 idempotent atomics against this immutable operation/allocation identity; settlement
 records are pre-reserved, never packet-path allocation or identity issuance.
-Helpers are enrolled in the fixed worker-incarnation roster; takeover must fence
+Helpers are enrolled in the fixed worker-incarnation roster; reclamation must respect
 their rights too. A stalled worker may prevent growth, not force a dead control
 plane to hold session admission closed. Missing quiescence never authorizes
 clearing a live writer. Candidate CAS selects one prepared VS descriptor containing new front,
 old-front-as-back, suppression cells, capacity and accepted token together. A
-chain index is derived only, never a second acceptance root. Crash recovery and
+chain index is derived only, never a second acceptance root. Live reconciliation and
 readback use the VS root/intent test above. Recheck no crossing old-front writer
 before this switch; helpers reopen admission for the chosen generation after
 idempotent settlement. The READY/abort envelopes retain the prior accepted snapshot
@@ -630,9 +549,10 @@ second writer or hidden aliases. Attach state only after identity and ABI versio
 checks. If migration requires draining and recreation, document session loss.
 The exact schema and migration matrix remain technical work.
 
-The implementation inventory includes `modules/l3b/controlplane/l3bpb/v1/l3b.proto`,
-`service.go`, `backend.go`, `modules/l3b/controlplane/l3bshm/`, `modules/l3b/dataplane/`,
-`objects/l3b/controlplane/l3bshm/` and the CLI.
+The implementation inventory includes `modules/l3b/controlplane/l3bpb/v2/l3b.proto`,
+`modules/l3b/controlplane/service_v2.go`, `modules/l3b/controlplane/module_publisher.go`,
+`modules/l3b/controlplane/l3bshm/`, `modules/l3b/dataplane/`,
+`objects/l3b/controlplane/l3bshm/` and `modules/l3b/cli/`.
 Final versioned package/tags and shared layout require an explicit reviewed schema
 and migration matrix; no implicit reuse of old tags, old mutation bypass, rolling
 upgrade or transparent fallback is allowed. Record field presence, full-key and
@@ -652,7 +572,7 @@ uncertain mutation results use readback, never implicit retry or destructive rec
 Service is a public API object distinct from VS and ModuleConfig. One Service
 groups explicitly referenced member VSes, for example
 TCP `192.0.2.1:80`, TCP `192.0.2.1:443` and TCP `192.0.2.2:80`. A VS belongs
-to exactly one Service for its entire incarnation. Moving requires unlink,
+to exactly one Service for its entire incarnation. Moving requires retirement, unlink,
 delete and create, not an in-place parent change; sessions do not migrate.
 Member schedulers, real pools, health and sessions remain independent.
 
@@ -662,23 +582,52 @@ operate on VSes, not Service groups.
 
 D01 must prove create/delete enrollment ordering,
 bounded retained memory and crash recovery of the one Service/token decision.
-The existing per-VS root sketches do not supply these additional proofs. Empty
-Services and old readers after last-member deletion must be included. This is a
-selected target model, not evidence of an implemented Service object.
+Include empty Services and readers retained after last-member deletion.
+Each ModuleConfig confirms a membership revision and keeps the accepted VS set
+until its next explicit update. The parent policy has an independent token.
+Ordinary traffic fails closed before session lookup until a matching ACL
+is available. A policy change preserves existing pins.
 The ordinary packet path remains separate from Echo, ICMP
 delivery and the external distributor's projected-service budget identity.
 
 <a id="operator-acl-integration"></a>
 #### Operator integration of Service
 
-The selected local integration has one writer: l3b adapter atomically publishes
-a complete,durable,versioned desired snapshot containing Service,
-VS/reals and balancing settings for one reader, the l3b operator.
-CP assigns incarnation on CreateService.
+The adapter publishes one complete, versioned inventory to both operators.
+For example, the following snapshot requests an empty parent:
 
-l3b operator owns O18/O20(Service creation,
+```yaml
+version: 1
+parents: [{name: web, policy_ref: {source: local, key: ingress}}]
+services: []
+```
+
+Configure `yanet-acl-operator` with the same `services` path, its own Gateway
+identity, `interval`, `timeout` and a `rules` path. The ACL adapter replaces
+that file atomically with a complete PolicySnapshot in ProtoJSON:
+
+```json
+{"complete":true,"policies":[{"policyRef":{"source":"local","key":"ingress"},"revision":"42","denyAll":true}]}
+```
+
+The ACL operator reconciles through Gateway and atomically records results
+next to the snapshot in `<services>.acl`. A lost reply requires readback.
+Before issuing or renewing a route, compare generation and digest, Service
+incarnation, reference, required revision, both tokens, publication and
+adoption on every relevant worker, including idle workers. Also check
+module adoption, serving and quorum. A pending result for the new generation
+blocks announcements and renewals. It does not extend an existing lease.
+Protective denial and emergency withdrawal do not wait for worker adoption.
+
+An unreadable or invalid rules file is not a removal. Retain the last
+confirmed policy without a time limit while the other checks still pass.
+A complete snapshot missing a required entry installs protective denial
+and withdraws the affected route. Intentional denial is a valid policy;
+it satisfies only the policy check.
+
+The L3B operator owns O18–O20 (Service creation, reference updates and
 deletion), obtains the created parent incarnation and owns VS/reals/ModuleConfig,
-health,table growth and final readiness. It unlinks/deletes VSes before it
+health,table growth and final readiness. It retires, unlinks and deletes VSes before it
 deletes an unwanted empty Service. O20's live-member prohibition does not solve
 every new-intent race.
 
@@ -759,9 +708,8 @@ production sampler or C ordering/lifetime proof. Specify construction/update/tie
 and continuation with actual selected selector code before activation; equal output
 needs active-selector provenance, not empty-patch success.
 
-Observations expose exact `uint64` totals for one accumulation period, including
-aggregates. [#3121](https://github.com/yanet-platform/yanet2/issues/3121) defines
-the rollover mechanism and conformance evidence. Never sum a shared cell twice.
+Observations follow the per-worker packet and byte counters in section 6 of
+the main contract. Count a shared cell once.
 
 ### Deterministic selector and sampling construction (D02 proposal)
 
@@ -842,7 +790,7 @@ surviving head. Zero→zero preserves continuation. Empty→nonempty Update enab
 existing heads and fills their intervals, never calls Make. Membership change uses
 Make; authored reorder is Update with stable full-key/incarnation identities.
 No active state is rollback scratch; commit heap continuation only after proven
-publication. Takeover still rebuilds capped base. No bit-identical historical
+publication. Cold start rebuilds capped base. No bit-identical historical
 placement, exact shares, restoration or churn bound is promised.
 Adapt the pinned Lookup::Init statistics defect by counting the trailing interval:
 N1/weight100 requires Stats[A]=1600, not the source's1599. After each completed
@@ -899,36 +847,27 @@ REQUESTED/RUNNING/COMPLETE/CANCELED with that serial; cancel stops admission, no
 running writer. Late replies cannot overwrite a different serial. Adjudicate each
 attempt once; a lost completion never repeats streak charging/reset. An empty
 required roster is an unavailable sample, not a zero-total valid sample or modulo0.
-Assign each exact-key stripe to exactly one captured worker by stripe index modulo
-roster length; this is scan ownership, not packet/session ownership. Every worker
-services its request from the worker control loop even without RX, not an empty
-l3b packet handler. Each enumerates every physical front/back slot once in immutable
-layer/bucket/slot order and processes only keys assigned to its stripes. For each
-candidate permit a finite positive retry budget R; count at most once after a
-validated read, and never restart the enumeration cursor. Reserve exact-key scratch
-for at most S=front_slots+back_slots candidates and work <=S*(R+1) validations per
-worker; exhaustion invalidates the whole attempt. S is checked <=uint64 maximum at
-attach, so each shard's uint64 count cannot overflow even under slot reuse; retries
-do not add counted candidates. Enumerate every physical front/back key, including
-suppressed back slots; suppression affects authority resolution, not candidate
-discovery. Revalidate exact
-key/slot identity, and deduplicate keys within its admitted bounded scratch space.
-For each resolved logical key sample session time at protected authority read; count
-only live authority whose stored real key/incarnation belongs to the sample's eligible
-set. Front suppresses back even if expired/ineligible. Different stripes may have
-different observation times; this is a complete bounded scan, not a global instant.
-Return per-real exact counts, observation interval, identities and complete/failure
-status. No partial reply, omitted worker or missing real is interpreted as zero.
-A continuously live back key copied into an already-scanned front slot remains a
-candidate through its immutable back slot: resolve its current front authority
-under the stripe and count it once. Required vector: scan front, copy back→front
-and suppress back, then scan back; expected live count1, not0 or2. If the new front
-has expired before that protected read, count0 without reviving the suppressed back.
+Every worker services its request from the worker control loop even without RX.
+With one layer, worker i scans physical slots i, i+worker_count, ... . During
+resize, worker 0 scans the back layer before the front; the other workers
+acknowledge the same generation with empty shards. This orders the scan against
+promotion: a live key copied after its back slot was visited is already counted;
+if suppression was observed, its replacement is still ahead of the cursor.
+Never revive a suppressed back copy, even if the front has expired.
 
-Pin the captured chain for the whole scan; a chain change before adjudication
-invalidates the attempt rather than mixing generations. Disjoint stripe assignment
-plus exact-key dedup counts each observed logical authority at most once; current
-stripe revalidation prevents physical front/back copies from double counting.
+Validate the slot sequence across the key and value read. Retry an unstable
+slot at most three times without restarting the cursor. For S physical slots
+across both layers, the whole roster performs at most 4S candidate reads.
+Reserve one shared set per VS: S immutable key slots and a 2S-entry index.
+Each worker writes only its physical slots and atomically publishes their
+one-based indexes. Resolve collisions by comparing full keys. Only the first
+observation of a live, unsuppressed key can contribute to a real's count;
+check the stored real identity and eligibility at observation time.
+An incomplete scan, exhausted retry budget or chain change invalidates the
+attempt. Observations need not share one instant. Pin the chain through
+adjudication and reuse scratch only after all writers have finished or been fenced.
+Return per-real counts, observation interval, identities and complete/failure
+status. No partial reply, omitted worker or missing real is interpreted as zero.
 Use exact integer counts: shard counts are bounded by admitted physical slots and
 use a proved sufficient width; if that width cannot represent the admitted geometry,
 reject geometry at attach, not a mathematically valid sample later. Aggregate and
@@ -940,54 +879,22 @@ result/continuation under the existing final guards; failed activation never bec
 confirmation. Provision/measure scan scratch, per-worker service and full duration;
 none is established by the sequential model or calculator tests.
 
-Physical counters use independent producer-owned semantic cells with immutable
-counter/storage incarnation. Packet/session producers use one non-reentrant worker
-incarnation; management/health/publisher/sampler producers use separate serialized
-owner-executor shards, never write a worker shard. Helpers require their own fixed
-shards. Migration fences the former writer before transfer; raw shared uint64
-increments are not permitted. Multiple handlers are safe only when sequential on
-that same executor. Shard admission exhaustion makes the corresponding counter group
-unavailable, never blocks forwarding/configuration. Store uint64 low word plus
-uint64 wrap word under an atomic sequence protocol: writer sets odd, increments
-with carry, then publishes even; reader accepts only matching even sequence reads.
-All concurrently accessed words are atomics, not a C data race disguised as seqlock.
-Sequence and wrap exhaustion mark the storage unavailable before reuse/wrap; never
-silently reset or saturate into a plausible value. A stopped odd writer requires
-non-resumption/recovery or unavailable, not guessed zero. Compute exact internal
-values without truncation; aggregate/deduplicate by immutable semantic/storage/
-producer-executor incarnation, not per link or array position. Public readback
-uses the main contract’s `uint64` period rollover and group `UNAVAILABLE` rules.
-Gauge/session counts are sampled authority, not event-counter differences. Reset
-creates a new storage incarnation only under existing reset/accumulation rules;
-same-incarnation takeover preserves values. Tests must force low-word carry, torn
-reads, writer interruption, incarnation change, duplicate links and aggregate >2^64.
-This physical design and all new builder/sampler vectors remain **NOT RUN**.
-
-Counter protocol is SC throughout. Sequence is uint64, initialized 0 before exposure;
-AVAILABLE state is a separate atomic. For delta in 0..uint64_max compute low'=low+delta
-mod2^64 and carry=(low'>=low ? 0 : 1), wrap'=wrap+carry, with checked wrap arithmetic.
-Value is wrap*2^64+low. Before changing payload require sequence <=uint64_max-3 and
-representable wrap'; otherwise publish UNAVAILABLE without wrapping. Publish odd
-sequence+1, low'/wrap', then even sequence+2. Reader checks AVAILABLE, matching even
-sequence around payload reads, then AVAILABLE again, within a finite positive
-attempt budget; exhausted reads return only that observation group unavailable.
-An interrupted odd update is not reconstructed from guessed increments: after
-non-resumption leave the storage unavailable unless a separate exact intent proves
-completion. This cannot stop packet/configuration progress. Internal carry vector:
-(wrap=7,low=2^64-2)+3 → (8,1), aggregate exact value 8*2^64+1; sequence2^64-2
-cannot accept another update. Two producer shards with values 5 and7 aggregate12,
-whereas two links to the same shard with value5 still contribute5.
+Workers own their packet and byte pairs. Read each distinct current cell
+once. Two workers with 5 and 7 packets contribute 12; two links to the same
+cell with 5 packets contribute 5. The cell budget limits sampled values,
+not traversal of the published topology. Gauge and session counts come
+from sampled state, not event-counter differences.
 
 ### Observation fencing proposal
 
 This proposal addresses repeated configuration content, without treating F39 or
 a content revision as fencing. It requires owner/publisher approval and actual
-shared-memory recovery proof before #2776.
+publication and reader-lifetime proof before #2776.
 
 1. The authoritative receiver owns an assignment activation identity. Every
    activation, including A→B→A, remove/re-add or assignment transfer, issues a
    fresh identity even when content is byte-identical. It binds actual instance,
-   VS/real incarnations, authenticated source assignment and checker configuration.
+   VS/real incarnations, configured source assignment and checker configuration.
    Identity issuance is recoverable, never returned to a pool and never wraps;
    exhaustion rejects activation before mutation. A restarted receiver unable to
    recover/fence issuance stays unavailable instead of resetting it.
@@ -1023,7 +930,7 @@ on non-reused issuance, authoritative final checks and fencing of obsolete recei
 packet fields, process-local counters and opaque metadata do not establish them.
 
 Required counterexamples: owner crashes around activation issuance/installation;
-an old admitted validator resumes after takeover; source restart resets sequence;
+an old admitted validator resumes after stream replacement; source restart resets sequence;
 configuration A→B→A occurs while a batch is prepared; real address/slot reused;
 cache exhaustion/eviction; both initialization and ACK are lost. Every case must
 retain prior valid publication or report unavailable/unknown without stale enable.
@@ -1067,46 +974,25 @@ direct-kernel-read proposal below.
 For the first correct implementation, use Linux CLOCK_BOOTTIME in the receiver
 and enforcing workers within the same identified boot/time namespace. Read it
 at the final eligibility check rather than using a cached round timestamp.
-Recovery must verify that domain identity; a reboot, namespace mismatch, read
-failure or unrepresentable conversion does not authorize forwarding. Suspend
+Deployment must enforce this domain before launch. A reboot or namespace
+change requires a cold start. A clock read failure or unrepresentable
+conversion does not authorize forwarding. Suspend
 counts toward expiry. This intentionally chooses correctness before an optimized
 TSC mapping; the cost must be measured before qualification, not assumed negligible.
 Absolute deadlines are not re-armed at descriptor installation or worker restart:
 delayed adoption cannot add the transport/install delay to their lifetime. This
 proposal applies only to the owner and workers on one host in the same verified
-clock domain. Remote workers require a separately approved deadline-mapping proof;
-a challenge to a remote probe source does not provide that worker-clock proof.
+clock domain. Monalive runs on that node in the same time namespace.
+Remote probe sources are outside the MVP.
 
-For a checker embedded in the source operator in that same trusted domain,
-capture a fresh BOOTTIME
-anchor immediately before the actual probe, and bind it to each completed result,
-checker configuration and activation. This is the preferred local path: no network
-challenge service is needed. A state-change-only callback is insufficient because
-unchanged successful checks must also supply fresh evidence. A later status poll
-or serialized wall-clock timestamp cannot stand in for that probe anchor.
-This is planned operator integration, not an assertion that embedding exists,
-nor a proposal to embed the checker into the owning control plane. The operator
-still sends observations across the authenticated source-to-owner boundary and
-cannot write effective state or shared memory. The owner validates anchor-domain,
-activation and checker provenance before using the timestamp.
+Monalive captures a fresh BOOTTIME anchor immediately before each probe and
+binds it to the result, checker configuration and activation. Unchanged
+successes need fresh evidence too. A heartbeat, later status poll or wall-clock
+timestamp cannot replace the probe anchor. The owner checks the configured
+assignment, activation and evidence before accepting observations.
+The deployment must ensure the shared clock domain; RPC cannot prove it.
 
-For a remote source only, a proposal avoiding an unproved clock offset is
-receiver-owned single-use probe
-challenges bound to activation/stream/checker identity. Record receiver send time
-`s`; the trusted assigned checker must start and complete a fresh probe after
-receiving that challenge, and bind the result to it. Cached/unsolicited results
-cannot claim this proof. Since observation time `o >= s`, a deadline `s + A` for
-approved maximum observation age `A` is conservative: whenever `t < s + A`,
-`t - o <= t - s < A`. Delay consumes lifetime rather than granting new time.
-Here `o` denotes the actual probe event expressed conceptually in the receiver's
-time domain, not a remote timestamp to compare numerically. Fresh-probe causality
-and authenticated context are required; a checker stamping a cached result later
-does not satisfy them.
-At receipt, expired challenges cannot establish eligibility. The active stream
-deadline is checked independently; use the earliest required deadline. Challenges
-do not fabricate success, reset hysteresis or refresh evidence on a heartbeat.
-
-Represent deadlines in uint64 milliseconds with checked addition. Round the send
+Represent deadlines in uint64 milliseconds with checked addition. Round the probe
 anchor down and the enforcing current time up; account for clock-read/quantization
 uncertainty conservatively. This may expire early but never grants an extra
 millisecond by rounding. Exhaustion rejects before issuance; replay exclusion
@@ -1115,10 +1001,7 @@ An older descriptor retains its own earlier deadline and cannot be renewed by
 new evidence without a new publication. Loss of clock/activation authority closes
 admission until reinitialization; restoring wall-clock bytes does not restore it.
 
-The remote variant requires protocol/schema, trusted checker behavior and admission/
-recovery implementation; it is not a proof that the existing transport supports
-challenges. Specify bounded outstanding challenge admission, persistence/fencing
-and response-loss recovery before adoption. Capacity and age/stream budgets remain
+Capacity and age/stream budgets remain
 deployment inputs. Also prove the eligibility check's packet commit boundary:
 already-transferred packets are not recalled, while a preempted worker may not
 reuse an old check for a later forwarding decision. A clock optimization must
@@ -1136,33 +1019,22 @@ Required vector: health expires while publication fails and an old worker keeps
 processing pinned and new traffic; assert the approved cutoff semantics at the
 worker, not just an unknown status or route withdrawal.
 
-At baseline `controlplane/gateway/backend.go:130–140` copies incoming metadata and
-removes token/admission fields before proxying. This does not prove delivery of an
-authenticated user principal to an arbitrary backend. Trace registration, service
-transport and enforcement for the actual deployment before binding assignments.
-Reusing platform auth is required; a new unverified source_id header is not a fix.
+The Gateway applies platform RBAC to each RPC. A health RPC permission
+covers every configured assignment, including assignments introduced later.
+The receiver validates the assignment, activation and stream. It does not
+authenticate the caller again or trust a forwarded identity header.
+PrepareCreate covers every object kind. Grant Service and ACL mutations
+separately. With no RBAC policy the Gateway allows all methods.
 
-For the engineering proposal, use the existing gateway-hosted builtin registration
-path for the observation receiver, not a transparently proxied remote backend.
-`gateway.go:519–576` installs platform auth interceptors and registers builtin
-handlers on the same servers. Supply the receiver a composition-root principal
-resolver over the authenticated server context; do not copy credentials into a new
-header or import an inaccessible Go `internal` package into the module. The resolver
-returns authenticated principal/group/auth-method facts or unavailable, never trusts
-payload identity. Enforce auth-enabled/nonanonymous admission for this receiver;
-platform method permission alone is not an assignment. A protected assignment table
-binds that principal to exact instance/VS/real/checker activation scope. Check it on
-initialization and again at final acceptance; delegated work retains the same scope,
-not ambient gateway privilege. Operator-to-gateway uses the already configured
-platform credential/transport; concrete principal names and grants remain D06.
-Reject direct backend exposure or auth-disabled deployment for trusted observations.
-If deployment requires a remote receiver instead, this proposal does not certify
-that hop: it stays unavailable until an authenticated principal-delivery mechanism
-is independently reviewed. No new homegrown delegation token is selected.
+Run one control plane at a time. Stop its callers and drain all in-flight
+work before releasing the mapping and starting a replacement. A dataplane
+must be alive to process publication and worker handoff. Cancellation can
+stop a caller waiting for a lock; a timeout alone does not release a
+proposal already handed to the dataplane.
 
 Bounded protocol state is provisioned per assigned checker, current activation and
 current stream. Reserve initial-view validation space, one accepted-history slot,
-one pending-disable coverage record and bounded result-cache/challenge slots before
+one pending-disable coverage record and bounded result-cache slots before
 acceptance; batch admission reserves the entire batch first. Retire obsolete stream
 payloads only after admitted validators end, while current-identity/high-watermark
 state continues fencing them. No per-historical-stream tombstone list is needed:
@@ -1172,19 +1044,10 @@ rejects without partial acceptance, sequence advance or lease renewal. Missing
 recovery evidence fences the stream and initializes unknown; pending-disable records
 remain attached to the surviving target until their exact publication settles.
 
-For remote challenges in the conditional clock proposal, each slot binds a fresh
-non-reused challenge identity, activation/stream/checker, send anchor and expiry.
-Accept one result exactly once under sequence/assignment ordering, then release the
-slot only after its acceptance outcome is settled. Lost replies do not make it
-reusable; retries reconcile by message identity. Expired unanswered slots may retire
-after fencing their identities and ending validators; delayed responses fail current
-slot/identity/expiry checks. Restart either recovers the same slot/domain evidence
-or fences the whole stream; it never restamps send time. Outstanding-slot limits
-and cache retention are D06 resource parameters, not unbounded queues.
-
-Conditional BOOTTIME qualification has explicit pass predicates: owner/operator/
-workers report the same verified boot and time-namespace identity; injected domain
-mismatch/read error/checked-add overflow fails closed; suspend/resume consumes age;
+Conditional BOOTTIME qualification has explicit pass predicates: the deployment
+verifies the same boot and time namespace for owner, operator and workers
+and rejects a mismatch before startup; read errors and checked-add overflow
+fail closed; suspend/resume consumes age;
 wall-clock jumps do not renew it; delayed descriptor adoption and worker restart
 preserve absolute deadlines; every new-selection, pin-hit, OPS and reverse-delivery
 path checks required deadlines at its forwarding decision. Packet preparation and
@@ -1231,10 +1094,22 @@ remain engineering work, not solved merely by selecting this ordering.
 Health and publication/serving readiness are joint gates; successful RPC or old
 Ready is insufficient.
 
-MVP requires withdrawal on Monalive,l3b operator or announcer crash/hang/restart,
+On shared director failure, hang or restart, revoke permission for every
+node prefix independently of the director. Confirm BIRD removal and export
+before replacing all YANET pods. Block replacement writes to old storage.
+Pair fresh dataplane storage with an empty operator runtime directory. Replay
+the current snapshot from source and require full node readiness before
+announcing. An operator-only restart keeps the directory and checkpoint.
+There is no in-instance control-plane takeover.
+
+The manual MVP checks local BIRD route removal and export views with `birdc`.
+Peer observation is a separate lab check, not a prerequisite for the command.
+Local views do not prove that BIRD sent a withdrawal or that a peer applied it.
+
+Production integration requires withdrawal on Monalive,l3b operator or announcer crash/hang/restart,
 and no reannouncement before confirmed withdrawal and fresh final readiness.
-Selected BIRD `protocol monalive` periodically requests prefix confirmation and
-independently removes unconfirmed routes. Announcer sends according to operator
+The selected BIRD `protocol monalive` must periodically request prefix confirmation
+and independently remove unconfirmed routes. The announcer sends according to operator
 Ready covering current health and l3b. Include-only does not provide
 this guarantee; no separate watchdog process is mandatory. Fast restart before
 expiry still requires incarnation fencing and confirmed withdraw→reannounce.
@@ -1253,7 +1128,7 @@ Failure-injection acceptance(**NOT RUN**):
 | Monalive crash/hang | Old health cannot renew; withdraw every managed VIP | Configured health/stream freshness and total bound; new trusted evidence before recovery |
 | Operator crash/hang or RPC serving stale Ready | Announcer stops all managed confirmations; withdraw every managed VIP | Ready timeout/staleness and total bound; current l3b/health result |
 | Announcer crash/hang with BIRD alive | BIRD independently removes all managed VIPs and exports withdrawal | Configured scan/check and measured cleanup bound,not BGP hold time |
-| Fast restart of any of the three before expiry | Withdraw all managed VIPs before reannounce; old process cannot restore them | Incarnation,fencing,removal confirmation; TTL alone is no proof |
+| Fast restart of any of the three before expiry | Confirm withdrawal of current VIPs before reannouncement; retired VIPs drain independently | Incarnation,fencing,removal confirmation; TTL alone is no proof |
 | Lost protocol requests/confirmations | Unconfirmed routes expire; datagram is not application ACK | Include BIRD cadence/application; unproved outcome blocks recovery |
 | Delayed,duplicate,reordered confirmations across restart | Old messages cannot renew/restore withdrawn routes | Fence already-sent messages,not only live senders |
 | CP unavailable or disable publication fails | Emergency withdrawal/expiry proceeds; disable obligation persists | Independent BIRD cleanup; recovery waits for publication/serving |
@@ -1306,7 +1181,7 @@ cannot produce the verdict.
 | D01 | Concrete authority/block-claim/history/catalogue/bootstrap/guard and session-journal/suppression/helpable-resize constructions supplied, with crash predicates and Service parent rights. Required new primitives and ABI/attach migration are explicit; approved wire schema, implementation and executable cross-process proof remain downstream, not established by these documents. | #2725/#2728/#2719/#2736 |
 | D02 | HASH bytes/CRC/metadata, pinned-source WLC builder/ties/statistics repair, bounded all-worker sampler and producer-counter arithmetic supplied with reference vectors. Port implementation, independent vector reproduction and runtime/timing qualification remain unverified. | #2764/#2765/#3121 |
 | D03 | Ordinary checksum/UDP-length semantics selected; verify S5 IPv4-header checking, structural bounds, preservation, counter attribution and measured cost. | #2742 and packet owner |
-| D04 | Activation/stream/history acceptance, builtin authenticated-context assignment enforcement and bounded retention/challenge construction supplied. Protocol approval, deployment principals/grants and implementation proof remain outstanding; remote proxy metadata is not certified principal delivery. | #2735/#2775 |
+| D04 | Activation/stream/history acceptance, Gateway method authorization and bounded retention supplied. Protocol approval, deployment principals/grants and implementation proof remain outstanding; remote proxy metadata is not certified principal delivery. | #2735/#2775 |
 | D05 | Empty checker set ineligible and disable-before-recovery/removal selected; serialized history/publication/structural decisions, exact coverage receipts, retention and crash recovery specified. Implement and qualify without terminal-discharge shortcuts or all-worker adoption barriers; failed publication can block removal indefinitely. | Health/publisher owners |
 | D06 | Numerical observation, stream, route and recovery budgets. Resource limits, workload, target profile and SLOs. | Deployment and qualification contributors prepare the manifest. The MVP owner approves it and separately authorizes each run. Verification remains independent. |
 | D07 | Pinned scheduler/session sources, stated RFC boundaries and all17H/14N fixture-tree assertions reconciled with retained/deviating/external dispositions and source discrepancies. Bilingual parity and candidate-specific independent review are separate receipts; source inspection/fixture counts do not qualify target execution or every unrelated RFC/NAT subsystem. | Contract and compatibility reviewers |
