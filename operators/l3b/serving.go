@@ -36,6 +36,7 @@ type ServingVS struct {
 
 var ErrIncomplete = errors.New("incomplete or inconsistent serving evidence")
 var errIncomplete = ErrIncomplete
+var errModuleChanged = fmt.Errorf("module token changed: %w", errIncomplete)
 var errPublicationChanged = fmt.Errorf("publication changed: %w", errIncomplete)
 
 func (m *ServingVS) MarkBeforeBind() { m.beforeBind = true }
@@ -126,6 +127,9 @@ func (m ServingTarget) ReadWorkers(ctx context.Context, client pb.L3BServiceClie
 			return nil, err
 		}
 		p := reply.GetPage()
+		if proto.Equal(p.GetObject(), m.Module) && len(p.GetAcceptedToken()) != 0 && !bytes.Equal(p.AcceptedToken, m.ModuleToken) {
+			return nil, errModuleChanged
+		}
 		if proto.Equal(p.GetObject(), m.Module) && bytes.Equal(p.GetAcceptedToken(), m.ModuleToken) && len(p.GetTargetPublication()) != 0 &&
 			(p.Adoption == pb.Adoption_ADOPTION_PENDING && len(p.Cohort) != 0 || p.Adoption == pb.Adoption_ADOPTION_ADOPTED && !bytes.Equal(p.TargetPublication, m.Publication)) {
 			return nil, errPublicationChanged

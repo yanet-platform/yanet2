@@ -755,7 +755,7 @@ func (m *vipLoop) observeCycle(parent, ctx context.Context) error {
 				target, err = ReadServingTarget(ctx, m.client, row)
 			}
 			if err == nil && !identity.MatchesModuleToken(target.ModuleToken) {
-				err = errIncomplete
+				err = errModuleChanged
 			}
 		}
 		checkPolicy := func(target ServingTarget, workers map[string]bool, cohort []byte) error {
@@ -788,7 +788,10 @@ func (m *vipLoop) observeCycle(parent, ctx context.Context) error {
 			if failure != nil {
 				return failure
 			}
-			if !identity.Matches(fresh) || !bytes.Equal(target.ModuleToken, fresh.ModuleToken) || !target.SameContributors(fresh) {
+			if !bytes.Equal(target.ModuleToken, fresh.ModuleToken) {
+				return errModuleChanged
+			}
+			if !identity.Matches(fresh) || !target.SameContributors(fresh) {
 				return errIncomplete
 			}
 			target = fresh
@@ -871,6 +874,10 @@ func (m *vipLoop) observeCycle(parent, ctx context.Context) error {
 		}
 		if err == nil {
 			return errIncomplete
+		}
+		// A sibling's CAS can be visible before its RPC returns and advances Epoch.
+		if errors.Is(err, errModuleChanged) && len(writer.Mutations) != 0 && !writing {
+			return errWriterChanged
 		}
 		if errors.Is(err, errWriterChanged) {
 			return err

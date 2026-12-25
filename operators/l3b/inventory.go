@@ -237,6 +237,11 @@ func (m *process) reconcileVirtual(ctx context.Context, desired *desiredService,
 				return errIncomplete
 			}
 			owned = expected.Incarnation
+			// Creation changes the publication before the new VS is linked.
+			address, _ := netip.AddrFromSlice(want.Key.Vip)
+			if module := m.writers[m.config.Managed[address.String()]]; module != nil {
+				module.Epoch.Add(1)
+			}
 			resolve = false
 			if err := m.remember(pb.Kind_KIND_VIRTUAL_SERVICE, name, owned); err != nil {
 				return err

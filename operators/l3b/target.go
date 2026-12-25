@@ -191,6 +191,9 @@ func readServingTarget(ctx context.Context, client pb.L3BServiceClient, service 
 	if err != nil {
 		return ServingTarget{}, err
 	}
+	if bytes.Equal(mv.Incarnation, current.Incarnation) && !bytes.Equal(mv.Token, current.Token) {
+		return ServingTarget{}, errModuleChanged
+	}
 	if !proto.Equal(mod, last) || !proto.Equal(mv, current) || ctx.Err() != nil {
 		return ServingTarget{}, errIncomplete
 	}
