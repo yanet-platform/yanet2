@@ -17,3 +17,4 @@ mod lpm;
 mod per_worker;
 mod records;
 mod tagged;
+mod vslice;

@@ -11,19 +11,24 @@ import (
 )
 
 // NewShelfObject builds a shelf object named name in the agent's memory,
-// which holds the cells, filled through a mapping of their own.
+// which holds the cells, filled through a mapping of their own, and a zeroed
+// sum of each.
 //
 // Cells that a page-aligned split serves with fewer pages than one block
-// span several extents, which the dataplane maps into one range. A name its
-// field cannot hold is refused before anything is allocated. A failure
-// frees what the build took.
+// span several extents, which the dataplane maps into one range, and so do
+// their sums, which are of the same size. A name its field cannot hold is
+// refused before anything is allocated. A failure frees what the build took.
 func NewShelfObject(owner *agent.Agent, name string, cells []Cell) (*ShelfHandle, error) {
 	if err := cpconfig.CheckObjectName(name); err != nil {
 		return nil, err
 	}
 	return sdk.BuildObject(owner, name, func(object *ShelfObject) error {
+		build := sdk.ForEntity(&object.Header.Entity)
+		if err := build.BuildZeroedVSlice(&object.Body.Sums, uint64(len(cells))); err != nil {
+			return fmt.Errorf("sums: %w", err)
+		}
 		field := &object.Body.Cells
-		if err := sdk.ForEntity(&object.Header.Entity).BuildZeroedVSlice(field, uint64(len(cells))); err != nil {
+		if err := build.BuildZeroedVSlice(field, uint64(len(cells))); err != nil {
 			return fmt.Errorf("cells: %w", err)
 		}
 		view, err := sdk.MapVSlice(owner.Instance, field)

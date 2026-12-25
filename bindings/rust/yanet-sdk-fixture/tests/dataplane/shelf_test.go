@@ -10,6 +10,7 @@ import (
 
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
 	"github.com/yanet-platform/yanet2/controlplane/native/sdk/sdkfixture"
 )
 
@@ -23,6 +24,22 @@ func shelfFrame(cell int, value sdkfixture.Cell) []byte {
 	return frame
 }
 
+// servePeek publishes a shelf object of the table and a peek configuration
+// linking it before a forwarding instance, and returns the object.
+func (m *bed) servePeek(table []sdkfixture.Cell) *sdkfixture.ShelfHandle {
+	m.t.Helper()
+
+	shelf, err := sdkfixture.NewShelfObject(m.agent, "shelf", table)
+	require.NoError(m.t, err)
+	m.freeAtEnd(shelf)
+	require.NoError(m.t, cpconfig.UpdateObjects(m.instance, []*layout.CpObject{shelf.Header()}, m.deliver()))
+	peek, err := sdkfixture.NewPeekConfig(m.agent, "peek", "shelf")
+	require.NoError(m.t, err)
+	m.freeAtEnd(peek)
+	m.serveBeforeForward(&instance{moduleType: "peek", name: "peek", config: peek})
+	return shelf
+}
+
 // Test_Peek_Shelf_EveryWorkerReadsEachCell verifies that a module linking a
 // shelf object, whose cells span two extents, reads each cell on every
 // worker through the view the object prepares, and drops a packet that
@@ -30,15 +47,8 @@ func shelfFrame(cell int, value sdkfixture.Cell) []byte {
 func Test_Peek_Shelf_EveryWorkerReadsEachCell(t *testing.T) {
 	table := replicaTable(replicaCells)
 	bed := newReplicaBed(t)
-	shelf, err := sdkfixture.NewShelfObject(bed.agent, "shelf", table)
-	require.NoError(t, err)
-	bed.freeAtEnd(shelf)
+	shelf := bed.servePeek(table)
 	require.Len(t, shelf.Body().Cells.ExtentTable(), 2)
-	require.NoError(t, cpconfig.UpdateObjects(bed.instance, []*layout.CpObject{shelf.Header()}, bed.deliver()))
-	peek, err := sdkfixture.NewPeekConfig(bed.agent, "peek", "shelf")
-	require.NoError(t, err)
-	bed.freeAtEnd(peek)
-	bed.serveBeforeForward(&instance{moduleType: "peek", name: "peek", config: peek})
 	frames := make([][]byte, 0, replicaCells)
 	for cell := range replicaCells {
 		frames = append(frames, shelfFrame(cell, table[cell]))
@@ -51,4 +61,31 @@ func Test_Peek_Shelf_EveryWorkerReadsEachCell(t *testing.T) {
 		require.ElementsMatch(t, frames, result.Output, "worker %d", worker)
 		require.Equal(t, [][]byte{other}, result.Drop, "worker %d", worker)
 	}
+}
+
+// Test_Peek_Shelf_WorkersAddToTheSameSums verifies that the atomics of a
+// shelf object, which span two extents, are one memory for every worker and
+// for the control plane, which reads there what all of them added.
+func Test_Peek_Shelf_WorkersAddToTheSameSums(t *testing.T) {
+	table := replicaTable(replicaCells)
+	bed := newReplicaBed(t)
+	shelf := bed.servePeek(table)
+	require.Len(t, shelf.Body().Sums.ExtentTable(), 2)
+	frames := make([][]byte, 0, replicaCells)
+	want := make([]sdkfixture.Sums, replicaCells)
+	for cell := range replicaCells {
+		frames = append(frames, shelfFrame(cell, table[cell]))
+		for word, value := range table[cell].Words {
+			want[cell].Words[word].Store(replicaWorkers * value)
+		}
+	}
+
+	for worker := range replicaWorkers {
+		require.ElementsMatch(t, frames, bed.run(worker, frames...).Output, "worker %d", worker)
+	}
+
+	view, err := sdk.MapVSlice(bed.instance, &shelf.Body().Sums)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, view.Close()) }()
+	require.Equal(t, want, view.Slice())
 }

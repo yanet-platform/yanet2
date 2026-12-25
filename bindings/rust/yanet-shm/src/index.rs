@@ -13,7 +13,7 @@
 
 use core::net::{Ipv4Addr, Ipv6Addr};
 
-use crate::shm::ShmLayout;
+use crate::shm::{AddressFree, ShmLayout};
 
 /// The position of a slot that holds no key.
 const FREE: u32 = u32::MAX;
@@ -78,6 +78,9 @@ impl<K: HashIndexKey> HashIndexSlot<K> {
 // accepts, and a 32-bit word, valid for every bit pattern, neither needing
 // drop, aligned as the larger of the two.
 unsafe impl<K: ShmLayout> ShmLayout for HashIndexSlot<K> {}
+
+// SAFETY: a key that names no other memory, and an integer.
+unsafe impl<K: AddressFree> AddressFree for HashIndexSlot<K> {}
 
 /// An exact-match index resolved for the batch of one handler call.
 #[derive(Clone, Copy)]

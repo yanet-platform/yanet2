@@ -17,7 +17,7 @@ builds, publishes and reads the configurations is the native Go one
 | `yanet-sdk-fixture-layout` | `std` | the layout target of the fixture modules: an executable that retains their roots, whose DWARF shmgen generates the Go views from |
 | `yanet-sdk-plugin` | `no_std` | a dataplane plugin's runtime: the panic handler (C `abort`), `export_module!` and `export_object!`, so a plugin is a `#![no_std]` cdylib of one line (a module's line lists the object types its plugin carries; an object type that ships without a module is a plugin of its own), built under `--profile plugin` (`panic = "abort"`) |
 | `yanet-sdk-testing` | `std`, dev-only | the block arena (one region, as one mapping) and resolving context of the tests that lay dataplane memory by hand, Miri included |
-| `yanet-sdk-fixture` | library `no_std`, `forbid(unsafe_code)` | minimal modules, `Fixture` (a test program whose mode word selects what it does with a batch), `Tally` (a prepared value and counters, those of tagged registries included, by id among them), `Fib` (forwards by a route FIB of two C LPM tables), `Assign` (classify), `Hosts` (counts by an exact-match `HashIndex`), `Stash` (writes a linked `State`), `Sweep` (writes a slice of linked `State`s, past the claims the commit's check keeps at once), `Replica` (adds the cells of a configuration's `VSlice` table to each worker's own run of 152-byte cells, both spanning several extents) and `Peek` (compares packets with the cells of a linked `Shelf`), and the object types `State` (atomic slots and their prepared seed, and a counter of its own that `Stash` keeps as a gauge) and `Shelf` (cells in a `VSlice` spanning several extents, which its prepare step resolves), with no Rust tests: its Go tests are in `tests/dataplane`; their plugins `lib{fixture,tally,fib,assign,hosts,fixture_state,stash,sweep,replica,peek}_dp.so` and `libstash_state_plugin.so` (`Stash` with `State`, named outside the loader's pattern) are examples of one line over `yanet-sdk-plugin`, built on request (`--features plugin`, `--profile plugin`) |
+| `yanet-sdk-fixture` | library `no_std`, `forbid(unsafe_code)` | minimal modules, `Fixture` (a test program whose mode word selects what it does with a batch), `Tally` (a prepared value and counters, those of tagged registries included, by id among them), `Fib` (forwards by a route FIB of two C LPM tables), `Assign` (classify), `Hosts` (counts by an exact-match `HashIndex`), `Stash` (writes a linked `State`), `Sweep` (writes a slice of linked `State`s, past the claims the commit's check keeps at once), `Replica` (adds the cells of a configuration's `VSlice` table to each worker's own run of 152-byte cells, both spanning several extents) and `Peek` (compares packets with the cells of a linked `Shelf` and adds those that match to its sums), and the object types `State` (atomic slots and their prepared seed, and a counter of its own that `Stash` keeps as a gauge) and `Shelf` (cells and atomic sums in `VSlice`s spanning several extents, which its prepare step resolves), with no Rust tests: its Go tests are in `tests/dataplane`; their plugins `lib{fixture,tally,fib,assign,hosts,fixture_state,stash,sweep,replica,peek}_dp.so` and `libstash_state_plugin.so` (`Stash` with `State`, named outside the loader's pattern) are examples of one line over `yanet-sdk-plugin`, built on request (`--features plugin`, `--profile plugin`) |
 | `yanet-packet` | `no_std` | packet header views, extractable to its own repository |
 
 ## Building modules and linked objects
@@ -112,7 +112,7 @@ matching `shmgen`.
 When a component's borrows supply every input, declare the algorithm once:
 
 ```rust
-use yanet_sdk::{ShmLayout, Storage};
+use yanet_sdk::{AddressFree, Storage};
 
 #[derive(Storage)]
 pub struct Pool<'a, T> {
@@ -122,7 +122,7 @@ pub struct Pool<'a, T> {
 }
 
 #[derive(Storage)]
-#[open(bound(T: Copy + ShmLayout))]
+#[open(bound(T: Copy + AddressFree))]
 pub struct Pair<'a, T> {
     left: Pool<'a, T>,
     right: Pool<'a, T>,
@@ -136,7 +136,13 @@ so `PairStorage<T>` holds two `PoolStorage<T>`. The values of a `VSlice<T>`
 lie in one block, or in several that the dataplane maps into one contiguous
 range, so the handler indexes a plain slice either way. A configuration or
 object field may be a `VSlice<T>` too, which a prepare step resolves to
-`&'p [T]`. A parent chooses the placement: a configuration's
+`&'p [T]`, one slice that every worker shares. Its values are `AddressFree`:
+they hold no relative pointer, so they work in the mapped range as in their
+blocks. They may hold atomics and `Mutex`es, which the workers change
+together. `#[derive(ShmLayout)]` implements the trait for a type whose fields
+all have it, and a type with a hand-written `ShmLayout` states it by hand.
+
+A parent chooses the placement: a configuration's
 `pairs: PerWorker<PairStorage<u64>>` holds one whole record per worker.
 
 Fields that do not use the loan, such as `limit`, live in the record and are

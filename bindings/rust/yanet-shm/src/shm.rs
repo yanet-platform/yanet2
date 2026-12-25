@@ -45,11 +45,39 @@ pub const MAX_ALIGN: usize = 64;
 /// object representation as an initialized byte slice.
 pub unsafe trait ShmLayout: Sized + 'static {}
 
+/// Marks shared-memory data that works the same at every address it is mapped
+/// at.
+///
+/// The dataplane maps the blocks of a long run into one range, so a value of
+/// the run has two addresses: one in its block and one in the range. Plain
+/// values, atomics and mutexes work at both, because they name no other memory.
+/// A relative pointer does not: it names its target by the distance from its
+/// own address, which leads elsewhere from the range.
+///
+/// `#[derive(ShmLayout)]` implements it for a type exactly when every field
+/// implements it. A type that implements [`ShmLayout`] by hand implements this
+/// trait by hand too.
+///
+/// # Safety
+///
+/// Nothing a value does depends on its own address. It holds no relative
+/// pointer and owns no block through one, directly or in a field.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` does not work at every address it is mapped at",
+    label = "holds a relative pointer, or does not state that it holds none",
+    note = "`#[derive(ShmLayout)]` states it for a type whose fields hold no `ShmBox`, `VSlice` or other relative pointer"
+)]
+pub unsafe trait AddressFree: ShmLayout {}
+
 macro_rules! plain_leaf {
     ($($ty:ty),*) => {$(
         // SAFETY: the leaf accepts every bit pattern, has no padding, needs
         // no drop and is aligned to at most 8.
         unsafe impl ShmLayout for $ty {}
+
+        // SAFETY: an integer, or an atomic one, whose operations reach the
+        // same memory through each of its addresses.
+        unsafe impl AddressFree for $ty {}
     )*};
 }
 
@@ -62,9 +90,15 @@ plain_leaf!(
 // padding and no drop, and is aligned to 1.
 unsafe impl ShmLayout for () {}
 
+// SAFETY: the unit type names no memory.
+unsafe impl AddressFree for () {}
+
 // SAFETY: PhantomData has size zero and alignment one for every T. It holds
 // no value of T, accepts the empty bit pattern and never runs T's destructor.
 unsafe impl<T> ShmLayout for PhantomData<T> where T: ?Sized + 'static {}
+
+// SAFETY: a marker holds no value of T, so no pointer of one either.
+unsafe impl<T> AddressFree for PhantomData<T> where T: ?Sized + 'static {}
 
 // The build proves the layout of an address that the leaves below rely on.
 //
@@ -96,12 +130,21 @@ const _: () = {
 // bit pattern is a value, with no padding, no drop and an alignment of 1.
 unsafe impl ShmLayout for Ipv4Addr {}
 
+// SAFETY: an address is its octets alone.
+unsafe impl AddressFree for Ipv4Addr {}
+
 // SAFETY: as for the IPv4 address.
 unsafe impl ShmLayout for Ipv6Addr {}
+
+// SAFETY: as for the IPv4 address.
+unsafe impl AddressFree for Ipv6Addr {}
 
 // SAFETY: an array of layout elements has no padding between elements and
 // accepts every bit pattern its elements accept.
 unsafe impl<T: ShmLayout, const N: usize> ShmLayout for [T; N] {}
+
+// SAFETY: an array holds its elements alone.
+unsafe impl<T: AddressFree, const N: usize> AddressFree for [T; N] {}
 
 // SAFETY: an offset accepts every bit pattern; the block it names is owned
 // by the graph and aligned for `T` by the control plane.

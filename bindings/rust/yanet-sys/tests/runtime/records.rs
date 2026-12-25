@@ -13,7 +13,7 @@ use core::{
     mem::offset_of,
 };
 
-use yanet_sdk::{Open, ShmLayout, Storage};
+use yanet_sdk::{AddressFree, Open, ShmLayout, Storage};
 use yanet_sdk_testing::BlockArena;
 use yanet_sys::dp::{__private::CommitRefusal, Batch, CommitCx, Cx, Module, PerWorker, Refusal, Verdict};
 
@@ -73,7 +73,7 @@ impl<T> Ring<'_, T> {
 
 /// A log of at most `limit` values and a ring of the latest ones.
 #[derive(Storage)]
-#[open(bound(T: Copy + ShmLayout))]
+#[open(bound(T: Copy + AddressFree))]
 struct Parent<'a, T> {
     log: Log<'a, T>,
     ring: Ring<'a, T>,
