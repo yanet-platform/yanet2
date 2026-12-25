@@ -105,6 +105,9 @@ func Test_ModulePublisher_RetiresModuleAfterReader(t *testing.T) {
 	defer reader.Release()
 	old := (*layout.ModuleConfig)(unsafe.Pointer(reader.LookupModule("l3b", "test")))
 	require.NotNil(t, old)
+	ownership := reader.LookupObject("l3b_ownership", "reverse")
+	require.NotNil(t, ownership)
+	require.EqualValues(t, 1, old.CpModule.ObjectCount)
 	config.Metadata = new("second")
 	bodyBefore, ok := inventoryStore.Bodies.Load(&old.CpModule.Entity)
 	require.True(t, ok)
@@ -118,6 +121,10 @@ func Test_ModulePublisher_RetiresModuleAfterReader(t *testing.T) {
 	changed, err := publisher.UpdateModuleConfig(ctx, &pb.UpdateModuleConfigRequest{Config: config, ExpectedToken: created.GetAccepted().GetToken()})
 	require.NoError(t, err)
 	require.Greater(t, used(), one)
+	published, err := instance.Pin()
+	require.NoError(t, err)
+	require.Same(t, ownership, published.LookupObject("l3b_ownership", "reverse"))
+	published.Release()
 	body, ok := inventoryStore.Bodies.Load(&old.CpModule.Entity)
 	require.True(t, ok)
 	var previous pb.ModuleConfig
@@ -148,7 +155,7 @@ func Test_ModulePublisher_RetiresModuleAfterReader(t *testing.T) {
 func Test_ModulePublisher_ServiceStatus(t *testing.T) {
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
 		Workers: 2, CPMemory: 128 << 20, Devices: []string{"port0"}, DeviceTypes: []string{"plain"},
-		Modules: []string{"l3b"}, ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table"},
+		Modules: []string{"l3b"}, ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table", "l3b_ownership"},
 	})
 	instance := dataplane.Instance()
 	delivery := cpconfig.WithDelivery(dataplane.Deliver)

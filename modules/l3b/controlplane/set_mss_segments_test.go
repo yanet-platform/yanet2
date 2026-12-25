@@ -28,7 +28,7 @@ func Test_L3BModule_SetMSSSegments(t *testing.T) {
 		Devices:     []string{"port0"},
 		DeviceTypes: []string{"plain"},
 		Modules:     []string{"set_mss", "l3b"},
-		ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table"},
+		ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table", "l3b_ownership"},
 	})
 	owner, err := agent.Attach(dataplane.Instance(), "l3b", 16<<20)
 	require.NoError(t, err)

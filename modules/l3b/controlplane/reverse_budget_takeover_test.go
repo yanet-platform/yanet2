@@ -34,7 +34,7 @@ func Test_L3B_ReverseBudgetTakeover(t *testing.T) {
 
 // Test_L3B_BudgetLate verifies two debits by one worker across rejection, cancellation and transfer.
 func Test_L3B_BudgetLate(t *testing.T) {
-	for _, phase := range []string{"generation", "first check", "last check", "reservation", "cancel before", "cancel after", "success"} {
+	for _, phase := range []string{"generation", "first check", "last check", "reservation", "cancel generation", "cancel before", "cancel after", "success"} {
 		t.Run(phase, func(t *testing.T) { checkLateBudget(t, phase) })
 	}
 }
@@ -201,7 +201,7 @@ func checkLateBudget(t *testing.T, phase string) {
 	var debit, balance uint64
 	var candidate *layout.CpConfigGen
 	var checks int
-	var reserved, installed, published, released, delivered bool
+	var proposed, reserved, installed, published, released, delivered bool
 	oldFree := func() bool {
 		return atomic.LoadUint32(&bucket.Locked) == 0 && bucket.Active == 1 && instance.Cp.CpConfigGen.Load() == reader.Gen
 	}
@@ -216,6 +216,12 @@ func checkLateBudget(t *testing.T, phase string) {
 			return nil
 		})
 	}
+	deliver := dataplane.BeforeSwitch(func(_ *layout.DpConfig, generation *layout.CpConfigGen) {
+		delivered = published && released && generation == candidate && bucket.Active == 0 && atomic.LoadUint32(&bucket.Locked) == 0
+		if phase == "cancel after" {
+			cancel()
+		}
+	})
 	current := unrdup.NewUnrdupService(unrdup.NewBackend(owner,
 		cpconfig.WithGenerationCheck(func(previous, next *layout.CpConfigGen) error {
 			if previous == reader.Gen && oldFree() {
@@ -235,6 +241,9 @@ func checkLateBudget(t *testing.T, phase string) {
 		check("first check"), check("last check"),
 		cpconfig.WithInstallReservation(func() error {
 			reserved = oldFree() && checks == 2
+			if phase == "cancel before" {
+				cancel()
+			}
 			if phase == "reservation" {
 				return refused
 			}
@@ -248,12 +257,10 @@ func checkLateBudget(t *testing.T, phase string) {
 		cpconfig.WithPublished(func() {
 			published = installed && instance.Cp.CpConfigGen.Load() == candidate && atomic.LoadUint32(&bucket.Locked) == 1 && bucket.Active == 1
 		}),
-		cpconfig.WithDelivery(dataplane.BeforeSwitch(func(_ *layout.DpConfig, generation *layout.CpConfigGen) {
-			delivered = published && released && generation == candidate && bucket.Active == 0 && atomic.LoadUint32(&bucket.Locked) == 0
-			if phase == "cancel after" {
-				cancel()
-			}
-		})),
+		cpconfig.WithDelivery(func(dp *layout.DpConfig, generation *layout.CpConfigGen) error {
+			proposed = true
+			return deliver(dp, generation)
+		}),
 	))
 	updated := proto.CloneOf(config)
 	updated.Services[0].FanoutRate, updated.Services[0].FanoutBurst = 5, 8
@@ -299,7 +306,7 @@ func checkLateBudget(t *testing.T, phase string) {
 	require.Equal(t, balance, bucket.Credit)
 	require.Equal(t, debit, bucket.LastMs)
 	after(debit)
-	if phase == "cancel before" {
+	if phase == "cancel generation" {
 		cancel()
 	}
 	close(resume)
@@ -309,7 +316,8 @@ func checkLateBudget(t *testing.T, phase string) {
 	require.Equal(t, balance, bucket.Credit)
 	require.Equal(t, debit, bucket.LastMs)
 	wantChecks := 2
-	if phase == "generation" {
+	if phase == "generation" || phase == "cancel generation" {
+		require.False(t, proposed)
 		wantChecks = 0
 	} else if phase == "first check" {
 		wantChecks = 1
@@ -318,7 +326,7 @@ func checkLateBudget(t *testing.T, phase string) {
 	require.Equal(t, phase == "reservation" || phase == "cancel before" || phase == "cancel after" || phase == "success", reserved)
 	require.Equal(t, reserved, released)
 	if phase != "success" && phase != "cancel after" {
-		if phase == "cancel before" {
+		if phase == "cancel before" || phase == "cancel generation" {
 			require.Equal(t, codes.Canceled, status.Code(failure), "%v", failure)
 		} else {
 			require.ErrorIs(t, failure, refused)

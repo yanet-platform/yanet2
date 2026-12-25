@@ -6,7 +6,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
-	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
+	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -22,6 +23,8 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/shm"
+	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
@@ -37,6 +40,13 @@ func Test_ModulePublisher_WLCTableIdentity(t *testing.T) {
 // worker notifications without mixing their samples or losing either request.
 func Test_ModulePublisher_WLCSharedWorkers(t *testing.T) {
 	checkWLCTables(t, 2, pb.Scheduler_SCHEDULER_WLC)
+}
+
+type sampleRejection func()
+
+func (m sampleRejection) Error() string {
+	m()
+	return "reject sample"
 }
 
 // checkWLCTables creates two services with one and three live sessions.
@@ -197,6 +207,28 @@ func checkWLCTables(t *testing.T, workers int, neighbor pb.Scheduler) {
 		beforeNeighbor = response.Page
 	}
 	if neighbor != pb.Scheduler_SCHEDULER_WLC {
+		gen := instance.Cp.CpConfigGen.Load()
+		refs := atomic.LoadUint64(&gen.Refcnt)
+		checked := make(chan struct{})
+		// The error is converted after publication unlocks, before rollback.
+		blockRollback := sync.OnceFunc(func() {
+			lock := shm.LockPid(&instance.Cp.ConfigLock, int32(os.Getpid()))
+			go func() {
+				defer close(checked)
+				defer lock.Unlock()
+				if !assert.Eventually(t, func() bool {
+					return atomic.LoadUint64(&gen.Refcnt) == refs
+				}, time.Second, time.Millisecond) {
+					return
+				}
+				read, cancel := context.WithTimeout(ctx, time.Second)
+				defer cancel()
+				_, err := publisher.GetVirtualServiceStatus(read, request)
+				assert.NoError(t, err)
+				_, err = publisher.GetHealthOutcome(read, &pb.GetHealthOutcomeRequest{Context: first})
+				assert.NoError(t, err)
+			}()
+		})
 		reject = func() error {
 			current, err := publisher.GetVirtualServiceStatus(ctx, request)
 			if assert.NoError(t, err) {
@@ -208,9 +240,10 @@ func checkWLCTables(t *testing.T, workers int, neighbor pb.Scheduler) {
 			}
 			_, err = publisher.PrepareCreate(ctx, &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_SERVICE.Enum(), Name: "blocked"})
 			assert.Equal(t, codes.Unavailable, status.Code(err))
-			return status.Error(codes.Aborted, "reject sample")
+			return sampleRejection(blockRollback)
 		}
 		require.ErrorContains(t, sample(), "reject sample")
+		<-checked
 		reject = nil
 		current, err := publisher.GetVirtualServiceStatus(ctx, request)
 		require.NoError(t, err)

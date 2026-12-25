@@ -96,7 +96,13 @@ func installReverseService(t *testing.T, dataplane *nativetest.Dataplane, config
 	}
 	distributor, err := unrdupshm.NewConfig(owner, "reverse", xnetip.MustParseNetwork4("203.0.113.2/32"), xnetip.MustParseNetwork6("2001:db8:f::2/128"), []unrdupshm.Service{projected})
 	require.NoError(t, err)
-	require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{distributor, module}, delivery))
+	for _, candidate := range []*layout.CpModule{distributor, module} {
+		generation, err := owner.Instance.Pin()
+		require.NoError(t, err)
+		err = objectshm.PublishLinked(t.Context(), owner, generation, candidate, delivery)
+		generation.Release()
+		require.NoError(t, err)
+	}
 	return service, (*layout.L3bSessionTableObject)(unsafe.Pointer(table.Object()))
 }
 
@@ -563,7 +569,7 @@ func Test_L3B_ReverseCloneLabel(t *testing.T) {
 		Workers: 1, CPMemory: 128 << 20,
 		Devices: []string{"port0", "port1"}, DeviceTypes: []string{"plain"},
 		Modules:     []string{"decap", "forward", "unrdup", "l3b"},
-		ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table"},
+		ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table", "l3b_ownership"},
 	})
 	instance := dataplane.Instance()
 	delivery := cpconfig.WithDelivery(dataplane.Deliver)

@@ -31,7 +31,7 @@ func Test_L3BModule_PositionTraffic(t *testing.T) {
 		Devices:     []string{"port0", "port1"},
 		DeviceTypes: []string{"plain"},
 		Modules:     []string{"l3b"},
-		ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table"},
+		ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table", "l3b_ownership"},
 	})
 	instance := dataplane.Instance()
 	delivery := cpconfig.WithDelivery(dataplane.Deliver)

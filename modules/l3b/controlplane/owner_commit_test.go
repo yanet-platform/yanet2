@@ -290,7 +290,13 @@ func ownerCommitPipeline(t *testing.T, dataplane *nativetest.Dataplane, owner *a
 	}
 	distributor, err := unrdupshm.NewConfig(owner, "reverse", xnetip.MustParseNetwork4("203.0.113.2/32"), xnetip.MustParseNetwork6("2001:db8:f::2/128"), []unrdupshm.Service{projected})
 	require.NoError(t, err)
-	require.NoError(t, cpconfig.UpdateModules(owner.Instance, []*layout.CpModule{distributor, module}, delivery))
+	for _, candidate := range []*layout.CpModule{module, distributor} {
+		generation, err := owner.Instance.Pin()
+		require.NoError(t, err)
+		err = objectshm.PublishLinked(t.Context(), owner, generation, candidate, delivery)
+		generation.Release()
+		require.NoError(t, err)
+	}
 	nativePipeline(t, dataplane, cpconfig.ChainModuleConfig{Type: "unrdup", Name: "reverse"})
 	return service
 }

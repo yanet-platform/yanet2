@@ -39,7 +39,7 @@ func selectorLinks(t *testing.T, config objectshm.VirtualServiceConfig, ring []u
 		Devices:     []string{"port0", "port1"},
 		DeviceTypes: []string{"plain"},
 		Modules:     modules,
-		ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table"},
+		ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table", "l3b_ownership"},
 	})
 	instance := dataplane.Instance()
 	delivery := cpconfig.WithDelivery(dataplane.Deliver)

@@ -19,22 +19,31 @@ import (
 	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
 )
 
-// Test_L3B_ReverseProjectionMiss verifies that an absent endpoint requires an authoritative adjacent position.
+// Test_L3B_ReverseProjectionMiss verifies that a projected miss is independent of pipeline placement.
 func Test_L3B_ReverseProjectionMiss(t *testing.T) {
 	client := netip.MustParseAddr("198.51.100.7")
 	vip := netip.MustParseAddr("192.0.2.20")
 	router := netip.MustParseAddr("203.0.113.9")
-	_, message := reverseICMPFrames(t, client, vip, router, layers.IPProtocolTCP, 53001, 443)
+	request, message := reverseICMPFrames(t, client, vip, router, layers.IPProtocolTCP, 53001, 443)
 	for _, tc := range []struct {
-		name       string
-		adjacent   bool
-		unprovable uint64
+		name            string
+		adjacent, owned bool
 	}{
-		{"UDP only", true, 0},
-		{"UDP only without adjacent balancer", false, 1},
+		{"UDP only", true, false},
+		{"UDP only without adjacent balancer", false, false},
+		{"live session without balancer in chain", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dp, _, table := reverseDeliveryPipeline(t, sessionConfig(), vip, layers.IPProtocolUDP)
+			protocol := layers.IPProtocolUDP
+			if tc.owned {
+				protocol = layers.IPProtocolTCP
+			}
+			dp, _, table := reverseDeliveryPipeline(t, sessionConfig(), vip, protocol)
+			if tc.owned {
+				result, err := dp.Round(0, 0, request)
+				require.NoError(t, err)
+				require.Len(t, result.Output, 1)
+			}
 			if !tc.adjacent {
 				chain := cpconfig.ChainConfig{Name: "test", Modules: []cpconfig.ChainModuleConfig{
 					{Type: "unrdup", Name: "reverse"}, {Type: "forward", Name: "sink"},
@@ -49,10 +58,16 @@ func Test_L3B_ReverseProjectionMiss(t *testing.T) {
 			require.Len(t, positions, 1)
 			result, err := dp.Round(0, 0, message)
 			require.NoError(t, err)
-			require.Empty(t, result.Output)
-			require.Equal(t, [][]byte{message}, result.Drop)
-			require.Zero(t, table.Table.Head.Load().KeyCursor)
-			want := map[string]uint64{"unrdup_unserved": 1 - tc.unprovable, "unrdup_unprovable": tc.unprovable, "unrdup_owned": 0, "unrdup_not_owned": 0, "unrdup_indeterminate": 0}
+			want := map[string]uint64{"unrdup_unserved": 1, "unrdup_unprovable": 0, "unrdup_owned": 0, "unrdup_not_owned": 0, "unrdup_indeterminate": 0}
+			if tc.owned {
+				require.Equal(t, [][]byte{message}, result.Output)
+				require.Empty(t, result.Drop)
+				want["unrdup_unserved"], want["unrdup_owned"] = 0, 1
+			} else {
+				require.Empty(t, result.Output)
+				require.Equal(t, [][]byte{message}, result.Drop)
+				require.Zero(t, table.Table.Head.Load().KeyCursor)
+			}
 			counts, err := generation.ModuleCounters(positions[0], nil)
 			require.NoError(t, err)
 			for _, counter := range counts {
@@ -77,7 +92,10 @@ func Test_L3B_ReverseAssociation(t *testing.T) {
 		{"recreated module", "unrdup_stale"},
 		{"recreated VS", "unrdup_stale"},
 		{"missing projected identity", "unrdup_unprovable"},
-		{"missing binding index", "unrdup_unprovable"},
+		{"missing binding index", ""},
+		{"explicit zero port", "unrdup_unserved"},
+		{"absent port", ""},
+		{"wildcard protocol", ""},
 		{"other service port", "unrdup_unserved"},
 		{"other binding protocol", "unrdup_unserved"},
 		{"other quoted protocol", "unrdup_unserved"},
@@ -126,6 +144,11 @@ func Test_L3B_ReverseAssociation(t *testing.T) {
 			}
 			clone := reverseICMPClone(t, attempt, peer, local)
 
+			prepare := func() error {
+				return cpconfig.UpdatePipelines(dataplane.Instance(), []cpconfig.PipelineConfig{
+					{Name: "test", Functions: []string{"test"}}, {Name: "out"},
+				}, cpconfig.WithDelivery(dataplane.Deliver))
+			}
 			// The synchronous harness is idle on both sides of this single round.
 			func() {
 				moduleID, serviceID := module.Incarnation, virtual.Incarnation
@@ -144,6 +167,17 @@ func Test_L3B_ReverseAssociation(t *testing.T) {
 				case "missing binding index":
 					defer module.Bindings.Set(binding)
 					module.Bindings.Set(nil)
+					require.Error(t, prepare())
+					published, err := dataplane.Instance().PublishedGeneration()
+					require.NoError(t, err)
+					require.Equal(t, generation.Gen.Gen, published)
+					return
+				case "explicit zero port":
+					binding.Port = 0
+				case "absent port":
+					binding.Port, binding.PortPresent = 0, 0
+				case "wildcard protocol":
+					binding.Protocol = 0
 				case "other service port":
 					binding.Port++
 				case "other binding protocol":
@@ -156,6 +190,13 @@ func Test_L3B_ReverseAssociation(t *testing.T) {
 					bindings, ok := shmalloc.AllocArray[layout.L3bBinding](context, 2)
 					require.True(t, ok)
 					defer shmalloc.FreeArray(context, bindings)
+					indices, ok := shmalloc.AllocArray[uint64](context, 2)
+					require.True(t, ok)
+					defer shmalloc.FreeArray(context, indices)
+					original := module.RuleObjectLinks.Get()
+					defer module.RuleObjectLinks.Set(original)
+					indices[0], indices[1] = *original, *original
+					module.RuleObjectLinks.Set(&indices[0])
 					bindings[0], bindings[1] = *binding, *binding
 					bindings[0].Next = 1
 					bindings[1].Protocol = 0
@@ -176,6 +217,10 @@ func Test_L3B_ReverseAssociation(t *testing.T) {
 					endpoint.ProtoMask |= uint32(layout.UnrdupProtoTcpBit)
 					endpoint.TcpIncarnation = serviceID
 				}
+				require.NoError(t, prepare())
+				if tc.reason == "" {
+					return
+				}
 				result, err := dataplane.Round(0, 0, clone)
 				require.NoError(t, err)
 				require.Empty(t, result.Output)
@@ -194,31 +239,34 @@ func Test_L3B_ReverseAssociation(t *testing.T) {
 			require.Equal(t, maximum, statemap.MaxDeadline(front))
 			require.EqualValues(t, 1, front.KeyCursor)
 			require.EqualValues(t, 1, atomic.LoadUint64(table.WorkerCursors.Get()))
-			want := map[string][]uint64{
-				"unrdup_unserved": {0}, "unrdup_unprovable": {0}, "unrdup_stale": {0}, "unrdup_ambiguous": {0},
-				"unrdup_owned": {0}, "unrdup_not_owned": {0}, "unrdup_indeterminate": {0}, "unrdup_clone_miss": {0},
-				"unrdup_not_ready": {0}, "unrdup_redistributed": {0, 0}, "unrdup_clones_sent": {0, 0},
-				"unrdup_misaddressed": {0}, "unrdup_malformed": {0}, "unrdup_tunneled_received": {1, uint64(len(clone))},
-			}
-			want[tc.reason] = []uint64{1}
-			if tc.reason == "unrdup_clone_miss" {
-				want["unrdup_not_owned"] = []uint64{1}
-			}
-			counts, err := generation.ModuleCounters(distributor[0], nil)
-			require.NoError(t, err)
-			for _, counter := range counts {
-				if values, ok := want[counter.Name]; ok {
-					require.Equal(t, [][]uint64{values}, counter.Values, counter.Name)
-					delete(want, counter.Name)
+			if tc.reason != "" {
+				want := map[string][]uint64{
+					"unrdup_unserved": {0}, "unrdup_unprovable": {0}, "unrdup_stale": {0}, "unrdup_ambiguous": {0},
+					"unrdup_owned": {0}, "unrdup_not_owned": {0}, "unrdup_indeterminate": {0}, "unrdup_clone_miss": {0},
+					"unrdup_not_ready": {0}, "unrdup_redistributed": {0, 0}, "unrdup_clones_sent": {0, 0},
+					"unrdup_misaddressed": {0}, "unrdup_malformed": {0}, "unrdup_tunneled_received": {1, uint64(len(clone))},
 				}
-			}
-			require.Empty(t, want)
-			dataplane.RequireModuleCounter(t, distributor[0], "drop", 1, uint64(len(clone)))
-			dataplane.RequireModuleCounter(t, balancer[0], "rx", 1, uint64(len(request)))
-			dataplane.RequireModuleCounter(t, balancer[0], "tx", 1, uint64(len(first.Output[0])))
-			dataplane.RequireModuleCounter(t, balancer[0], "drop", 0, 0)
+				want[tc.reason] = []uint64{1}
+				if tc.reason == "unrdup_clone_miss" {
+					want["unrdup_not_owned"] = []uint64{1}
+				}
+				counts, err := generation.ModuleCounters(distributor[0], nil)
+				require.NoError(t, err)
+				for _, counter := range counts {
+					if values, ok := want[counter.Name]; ok {
+						require.Equal(t, [][]uint64{values}, counter.Values, counter.Name)
+						delete(want, counter.Name)
+					}
+				}
+				require.Empty(t, want)
+				dataplane.RequireModuleCounter(t, distributor[0], "drop", 1, uint64(len(clone)))
+				dataplane.RequireModuleCounter(t, balancer[0], "rx", 1, uint64(len(request)))
+				dataplane.RequireModuleCounter(t, balancer[0], "tx", 1, uint64(len(first.Output[0])))
+				dataplane.RequireModuleCounter(t, balancer[0], "drop", 0, 0)
 
-			// Restoring the association must make the original pin usable again.
+				// Restoring the association must make the original pin usable again.
+				require.NoError(t, prepare())
+			}
 			retry, err := dataplane.Round(0, 0, reverseICMPClone(t, message, peer, local))
 			require.NoError(t, err)
 			require.Empty(t, retry.Drop)
