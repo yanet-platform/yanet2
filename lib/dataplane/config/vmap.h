@@ -9,6 +9,21 @@
 
 struct cp_entity;
 struct dp_config;
+struct dp_vmap_entity;
+
+// Mount a list whose lifetime is independent of its enclosing entity.
+int32_t
+dp_vmap_mount_list(
+	struct dp_config *dp,
+	struct shm_vmap_list *list,
+	struct dp_vmap_entity **reservation
+);
+
+// Release only after the last reader of this list has left.
+void
+dp_vmap_release_list(
+	struct shm_vmap_list *list, struct dp_vmap_entity **reservation
+);
 
 // Register the backing shared-memory file for one dataplane instance and
 // publish its virtual mapping page size.

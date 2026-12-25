@@ -23,8 +23,11 @@ translate them.
   call named it.
 - Storage is charged to the fwstate module's agent arena, the same arena
   the firewall state maps use. A map of the default sizing, an index of
-  2^20 slots in each table, takes about 240 MiB. The limit is the fwstate
-  `memory_requirements` in the controlplane config, 8 GB in `default.yaml`.
+  2^20 slots in each table, takes about 216 MiB with 4 KiB pages, 220 MiB
+  with 2 MiB pages and 272 MiB when remapping is unavailable. The LAN and
+  WAN keys take 40 and 16 MiB respectively. Values take 64 MiB per table.
+  Without remapping, each array must fit a single 64 MiB block.
+  The fwstate `memory_requirements` limit is 8 GB in `default.yaml`.
   A create that would go over the limit fails.
 - A stateful NAT64 config links exactly one map by name. The name resolves
   when the config is published, and the dataplane reaches both tables

@@ -71,6 +71,7 @@ type fixture struct {
 	harness  *nativetest.Dataplane
 	owner    *agent.Agent
 	sessions *fwstatemapshm.Map
+	views    statemap.Views
 }
 
 // sessionConfig returns a whole configuration under the scenarios' prefix,
@@ -130,10 +131,7 @@ func setupNAT64sPrepared(
 	})
 	owner := harness.AttachAgent(t, "nat64s-functional", uint64(16*datasize.MB))
 
-	// The map is created small.
-	//
-	// The default sizing takes about 240 MiB, far beyond the agent's arena of
-	// this fixture.
+	// The default map exceeds the fixture's agent arena.
 	sessions, err := fwstatemapshm.NewMap(owner, sessionMapName, fwstatemapshm.KindNAT64,
 		fwstatemapshm.Config{IndexSize: 1024, ExtraBucketCount: 64, WorkerCount: 1})
 	require.NoError(t, err)
@@ -146,6 +144,11 @@ func setupNAT64sPrepared(
 		prepare(module)
 	}
 	m := &fixture{harness: harness, owner: owner, sessions: sessions}
+	t.Cleanup(func() {
+		for _, table := range sessions.Tables() {
+			m.views.Release(table.Head.Get())
+		}
+	})
 	m.publish(t, module)
 
 	for _, side := range []struct{ device, pipeline string }{{"lan", "lan-in"}, {"wan", "wan-in"}} {
@@ -518,14 +521,18 @@ func decodeSession(value *layout.Nat64stateValue) *session {
 	}
 }
 
-// lanValue returns the lan entry of the flow as stored, the one the newest
-// layer holds, or nil when no layer holds it.
-func lanValue(table *layout.Fwtable, key layout.Nat64stateLanKey) *layout.Nat64stateValue {
+// sessionValue returns the newest matching entry. Its mapping remains open
+// while the fixture inspects or edits the entry between worker rounds.
+func sessionValue[K layout.Nat64stateLanKey | layout.Nat64stateWanKey](
+	t testing.TB, nat64s *fixture, table *layout.Fwtable, key K,
+) *layout.Nat64stateValue {
+	t.Helper()
 	for layer := table.Head.Get(); layer != nil; layer = layer.Next.Get() {
-		for idx := range atomic.LoadUint32(&layer.KeyCursor) {
-			stored := (*layout.Nat64stateLanKey)(statemap.Key(layer, idx))
-			if *stored == key {
-				return (*layout.Nat64stateValue)(statemap.Value(layer, idx))
+		view, err := nat64s.views.Open(nat64s.harness.Instance(), layer)
+		require.NoError(t, err)
+		for idx := range min(atomic.LoadUint32(&layer.KeyCursor), layer.IndexSize) {
+			if *(*K)(view.Key(idx)) == key {
+				return (*layout.Nat64stateValue)(view.Value(idx))
 			}
 		}
 	}
@@ -534,9 +541,9 @@ func lanValue(table *layout.Fwtable, key layout.Nat64stateLanKey) *layout.Nat64s
 
 // lanSession returns the lan entry of the flow, the one the newest layer
 // holds, or nil when no layer holds it.
-func lanSession(t testing.TB, table *layout.Fwtable, key layout.Nat64stateLanKey) *session {
+func (m *fixture) lanSession(t testing.TB, key layout.Nat64stateLanKey) *session {
 	t.Helper()
-	value := lanValue(table, key)
+	value := sessionValue(t, m, m.sessions.Tables()[0], key)
 	if value == nil {
 		return nil
 	}
@@ -556,30 +563,17 @@ func lanSession(t testing.TB, table *layout.Fwtable, key layout.Nat64stateLanKey
 func forgetLanClosed(t testing.TB, nat64s *fixture) {
 	t.Helper()
 	key := lanKeyOf(netip.MustParseAddr(clientAddress), clientPort, synthesized(nat64Prefix, remoteAddress), remotePort, protocolTCP)
-	value := lanValue(nat64s.sessions.Tables()[0], key)
+	value := sessionValue(t, nat64s, nat64s.sessions.Tables()[0], key)
 	require.NotNil(t, value, "the lan entry")
 	const lanClosed = 1 << 52
 	word := binary.LittleEndian.Uint64(value.Bits16[:])
 	binary.LittleEndian.PutUint64(value.Bits16[:], word&^lanClosed)
 }
 
-// wanValue is lanValue for the wan entry of a translated flow.
-func wanValue(table *layout.Fwtable, key layout.Nat64stateWanKey) *layout.Nat64stateValue {
-	for layer := table.Head.Get(); layer != nil; layer = layer.Next.Get() {
-		for idx := range atomic.LoadUint32(&layer.KeyCursor) {
-			stored := (*layout.Nat64stateWanKey)(statemap.Key(layer, idx))
-			if *stored == key {
-				return (*layout.Nat64stateValue)(statemap.Value(layer, idx))
-			}
-		}
-	}
-	return nil
-}
-
 // wanSession is lanSession for the wan entry of a translated flow.
-func wanSession(t testing.TB, table *layout.Fwtable, key layout.Nat64stateWanKey) *session {
+func (m *fixture) wanSession(t testing.TB, key layout.Nat64stateWanKey) *session {
 	t.Helper()
-	value := wanValue(table, key)
+	value := sessionValue(t, m, m.sessions.Tables()[1], key)
 	if value == nil {
 		return nil
 	}
@@ -619,14 +613,14 @@ func wanKeyOf(externalPort uint16, remote netip.Addr, remotePort uint16, protoco
 func (m *fixture) clientSession(t testing.TB, protocol uint16, destinationPort uint16) *session {
 	t.Helper()
 	client := netip.MustParseAddr(clientAddress)
-	return lanSession(t, m.sessions.Tables()[0], lanKeyOf(client, clientPort, synthesized(nat64Prefix, remoteAddress), destinationPort, protocol))
+	return m.lanSession(t, lanKeyOf(client, clientPort, synthesized(nat64Prefix, remoteAddress), destinationPort, protocol))
 }
 
 // remoteSession returns the wan entry of the client flow translated to the
 // external port, or nil without one.
 func (m *fixture) remoteSession(t testing.TB, externalPort uint16, protocol uint16, destinationPort uint16) *session {
 	t.Helper()
-	return wanSession(t, m.sessions.Tables()[1], wanKeyOf(externalPort, netip.MustParseAddr(remoteAddress), destinationPort, protocol))
+	return m.wanSession(t, wanKeyOf(externalPort, netip.MustParseAddr(remoteAddress), destinationPort, protocol))
 }
 
 // echoSession returns the entry of the client's echo: the lan entry under the
@@ -636,11 +630,10 @@ func (m *fixture) remoteSession(t testing.TB, externalPort uint16, protocol uint
 // left with.
 func (m *fixture) echoSession(t testing.TB, external bool, identifier uint16) *session {
 	t.Helper()
-	tables := m.sessions.Tables()
 	if external {
-		return wanSession(t, tables[1], wanKeyOf(identifier, netip.MustParseAddr(remoteAddress), identifier, protocolICMP))
+		return m.wanSession(t, wanKeyOf(identifier, netip.MustParseAddr(remoteAddress), identifier, protocolICMP))
 	}
-	return lanSession(t, tables[0], lanKeyOf(netip.MustParseAddr(clientAddress), identifier, synthesized(nat64Prefix, remoteAddress), identifier, protocolICMP))
+	return m.lanSession(t, lanKeyOf(netip.MustParseAddr(clientAddress), identifier, synthesized(nat64Prefix, remoteAddress), identifier, protocolICMP))
 }
 
 // tupleHash returns the module's hash of a client's transport identity.

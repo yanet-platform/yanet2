@@ -17,15 +17,16 @@ import (
 
 const objectType = "l3b_session_table"
 
-// SessionTable owns its legacy table allocation through publication.
+// SessionTable owns its layer and the mappings borrowed by session readers.
 //
 // The caller keeps its owner and backing alive, does not copy the handle, and
 // serializes use, publication and destruction. Readers stop before teardown.
 type SessionTable struct {
 	object *layout.L3bSessionTableObject
+	views  statemap.Views
 }
 
-// NewSessionTable builds a table whose zero sizes select the C defaults.
+// NewSessionTable builds a table whose zero sizes select the L3B defaults.
 //
 // Names and geometry are checked before allocation. A failed build releases
 // every allocation without acquiring or releasing a destruction hold.
@@ -66,6 +67,7 @@ func NewSessionTable(owner *agent.Agent, name string, workerCount uint16, indexS
 		shmalloc.ContextFree(context, unsafe.Pointer(object), size)
 		return nil, err
 	}
+	config.PageSize = object.CpObject.Entity.Vmaps.PageSize
 	if err := statemap.InsertLayer(&object.Table, &object.CpObject.Entity.MemoryContext, config); err != nil {
 		cpconfig.FiniObject(&object.CpObject)
 		shmalloc.ContextFree(context, unsafe.Pointer(object), size)
@@ -95,6 +97,8 @@ func (m *SessionTable) Free() error {
 	}
 	owner := m.object.CpObject.Entity.Agent.Get()
 	context := &m.object.CpObject.Entity.MemoryContext
+	m.views.Release(m.object.Table.Stale.Get())
+	m.views.Release(m.object.Table.Head.Get())
 	statemap.FreeStale(&m.object.Table, context)
 	for layer := m.object.Table.Head.Get(); layer != nil; {
 		next := layer.Next.Get()

@@ -365,7 +365,7 @@ func GetStateDeadline(config *testConfig, protocol layers.IPProtocol, sourcePort
 // InsertNewLayer rotates both real maps without replacing their stashes.
 func InsertNewLayer(config *testConfig) {
 	for _, object := range config.Fixture.Maps {
-		require.NoError(config.Fixture.Testing, object.InsertLayer(1024, 64, 2))
+		require.NoError(config.Fixture.Testing, object.InsertLayer(1024, 64, 2, config.Fixture.deliver()))
 	}
 }
 
@@ -379,6 +379,7 @@ func GetLayerCount(config *testConfig) (uint32, uint32) {
 func TrimStaleLayers(config *testConfig, now uint64) {
 	for _, object := range config.Fixture.Maps {
 		object.UnlinkStaleLayers(now)
+		require.NoError(config.Fixture.Testing, cpconfig.UpdateObjects(config.Fixture.Agent.Instance, []*layout.CpObject{object.Object()}, config.Fixture.deliver()))
 		object.FreeStaleLayers()
 	}
 }

@@ -29,19 +29,25 @@ func Test_VirtualService_ReadSessionsPaging(t *testing.T) {
 	config := statemap.Config{KeySize: uint16(unsafe.Sizeof(layout.L3sKey{})), ValueSize: uint16(unsafe.Sizeof(layout.L3sValue{})), WorkerCount: 2, IndexSize: 16, ExtraBucketCount: 4, HashSeed: 1}
 	require.NoError(t, statemap.InsertLayer(&object.Table, &object.CpObject.Entity.MemoryContext, config))
 	newer := object.Table.Head.Get()
-	for _, layer := range []*layout.Fwmap{newer, older} {
+	var views statemap.Views
+	newView, err := views.Open(owner.Instance, newer)
+	require.NoError(t, err)
+	oldView, err := views.Open(owner.Instance, older)
+	require.NoError(t, err)
+	for _, view := range []*statemap.View{newView, oldView} {
 		for idx := range uint32(4) {
-			*(*layout.L3sKey)(statemap.Key(layer, idx)) = layout.L3sKey{Family: 4, SrcPort: uint16(1000 + idx), SrcAddr: [16]byte{10, 0, 0, byte(idx + 1)}}
-			*(*layout.L3sValue)(statemap.Value(layer, idx)) = layout.L3sValue{Family: 4, ExpiresAt: 200, Destination: [16]byte{192, 0, 2, 1}}
+			*(*layout.L3sKey)(view.Key(idx)) = layout.L3sKey{Family: 4, SrcPort: uint16(1000 + idx), SrcAddr: [16]byte{10, 0, 0, byte(idx + 1)}}
+			*(*layout.L3sValue)(view.Value(idx)) = layout.L3sValue{Family: 4, ExpiresAt: 200, Destination: [16]byte{192, 0, 2, 1}}
 		}
-		layer.KeyCursor = 4
+
 	}
-	(*layout.L3sValue)(statemap.Value(newer, 0)).ExpiresAt = 100
-	(*layout.L3sValue)(statemap.Value(newer, 1)).Family = 0
-	(*layout.L3sKey)(statemap.Key(newer, 2)).Family = 0
+	newer.KeyCursor = 4
+	(*layout.L3sValue)(newView.Value(0)).ExpiresAt = 100
+	(*layout.L3sValue)(newView.Value(1)).Family = 0
+	(*layout.L3sKey)(newView.Key(2)).Family = 0
 	older.KeyCursor = 1
-	*(*layout.L3sKey)(statemap.Key(older, 0)) = layout.L3sKey{Family: 6, SrcPort: 4321, SrcAddr: netip.MustParseAddr("2001:db8::1").As16()}
-	*(*layout.L3sValue)(statemap.Value(older, 0)) = layout.L3sValue{Family: 6, ExpiresAt: 300, Destination: netip.MustParseAddr("2001:db8:2::1").As16()}
+	*(*layout.L3sKey)(oldView.Key(0)) = layout.L3sKey{Family: 6, SrcPort: 4321, SrcAddr: netip.MustParseAddr("2001:db8::1").As16()}
+	*(*layout.L3sValue)(oldView.Value(0)) = layout.L3sValue{Family: 6, ExpiresAt: 300, Destination: netip.MustParseAddr("2001:db8:2::1").As16()}
 	first, cursor, now, err := service.ReadSessions(owner.Instance, 0, 0)
 	require.NoError(t, err)
 	require.EqualValues(t, 100, now)
@@ -51,7 +57,8 @@ func Test_VirtualService_ReadSessionsPaging(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, next)
 	require.Equal(t, []l3bshm.Session{{SourceAddress: netip.MustParseAddr("2001:db8::1"), SourcePort: 4321, RealAddress: netip.MustParseAddr("2001:db8:2::1"), ExpiresAt: 300}}, second)
-	(*layout.L3sKey)(statemap.Key(newer, 3)).SrcAddr = [16]byte{}
+	(*layout.L3sKey)(newView.Key(3)).SrcAddr = [16]byte{}
+	views.Release(newer)
 	require.Equal(t, netip.MustParseAddr("10.0.0.4"), first[0].SourceAddress)
 	for _, cursor := range []uint64{^uint64(0), uint64(9) << 32, uint64(1)<<32 | 100} {
 		page, next, _, err := service.ReadSessions(owner.Instance, cursor, 2)

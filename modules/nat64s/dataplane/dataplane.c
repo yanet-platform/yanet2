@@ -952,7 +952,7 @@ struct nat64s_written {
 // released and reports false.
 static inline bool
 nat64s_put_refresh(
-	fwtable_t *table,
+	const fwtable_view_t *table,
 	const void *key,
 	const struct nat64state_value *refresh,
 	const struct nat64s_write *write,
@@ -1040,7 +1040,7 @@ nat64s_take_session(
 // that insert, and timed as that insert leaves it.
 static inline bool
 nat64s_settle_refresh(
-	fwtable_t *table,
+	const fwtable_view_t *table,
 	const void *key,
 	const struct nat64state_value *refresh,
 	const struct nat64s_write *write,
@@ -1776,17 +1776,16 @@ nat64s_module_commit_ectx(
 
 	// The link index of a configuration that links no map lies past every
 	// link, and resolves to none.
-	const struct cp_object *map_object = NULL;
 	struct module_object_link_ectx *link = object_link_get_address(
 		module_ectx, config->map_object_link_idx
 	);
-	if (link != NULL) {
-		map_object = link->abs_object_ectx->abs_cp_object;
-	}
 
 	uint64_t worker_idx = fwstate_stash_worker_idx(module_ectx);
 	fwstate_map_nat64_object_link(
-		map_object, worker_idx, &prepared->lan, &prepared->wan
+		link == NULL ? NULL : link->abs_object_ectx,
+		worker_idx,
+		&prepared->lan,
+		&prepared->wan
 	);
 	return 0;
 }

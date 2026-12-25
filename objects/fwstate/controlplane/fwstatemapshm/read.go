@@ -167,37 +167,42 @@ func (m *Map) read(
 	if layer == nil {
 		return nil, 0, false, fmt.Errorf("%w: map %q has no layer %d", ErrInvalidMap, m.name, layerIndex)
 	}
-	if count == 0 {
+	if count == 0 || position < 0 {
 		return nil, position, false, nil
 	}
 	count = min(count, MaxCursorBatch)
 
+	view, err := m.views.Open(m.instance, layer)
+	if err != nil {
+		return nil, position, false, err
+	}
 	var entries []CursorEntry
-	limit := int64(atomic.LoadUint32(&layer.KeyCursor))
+	// A worker can briefly reserve a slot past the end before rolling back.
+	limit := int64(min(atomic.LoadUint32(&layer.KeyCursor), layer.IndexSize))
 	switch {
 	case limit == 0:
 	case backward:
 		for position = min(position, limit-1); uint32(len(entries)) < count && position >= 0; position-- {
-			entries = m.appendEntry(entries, layer, position, includeExpired, now)
+			entries = m.appendEntry(entries, view, position, includeExpired, now)
 		}
 	default:
 		for ; uint32(len(entries)) < count && position < limit; position++ {
-			entries = m.appendEntry(entries, layer, position, includeExpired, now)
+			entries = m.appendEntry(entries, view, position, includeExpired, now)
 		}
 	}
 
 	if backward {
 		return entries, position, position > -1, nil
 	}
-	return entries, position, position < int64(atomic.LoadUint32(&layer.KeyCursor)), nil
+	return entries, position, position < int64(min(atomic.LoadUint32(&layer.KeyCursor), layer.IndexSize)), nil
 }
 
 // appendEntry appends the state at a slot, unless the slot is past the
 // layer or was never written or holds a state expired at that time that
 // is not asked for, as fwstate_cursor_read_entry does.
-func (m *Map) appendEntry(entries []CursorEntry, layer *layout.Fwmap, position int64, includeExpired bool, now uint64) []CursorEntry {
+func (m *Map) appendEntry(entries []CursorEntry, view *statemap.View, position int64, includeExpired bool, now uint64) []CursorEntry {
 	idx := uint32(position)
-	slot := statemap.Value(layer, idx)
+	slot := view.Value(idx)
 	if slot == nil {
 		return entries
 	}
@@ -210,7 +215,7 @@ func (m *Map) appendEntry(entries []CursorEntry, layer *layout.Fwmap, position i
 	if expired && !includeExpired {
 		return entries
 	}
-	return append(entries, CursorEntry{Key: m.decodeKey(statemap.Key(layer, idx)), Value: decoded, Idx: idx, Expired: expired})
+	return append(entries, CursorEntry{Key: m.decodeKey(view.Key(idx)), Value: decoded, Idx: idx, Expired: expired})
 }
 
 // decodeKey copies a state's key of the map's family.

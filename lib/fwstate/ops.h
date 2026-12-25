@@ -111,7 +111,10 @@ fwmap_promote_value_fwstate(
 	// Merge: TCP flags are OR-combined and per-direction packet counters
 	// are summed across the two layers.
 	d->flags.raw = new_v->flags.raw | old_v->flags.raw;
-	d->packets_backward = new_v->packets_backward + old_v->packets_backward;
+	// Return traffic also updates the old counter under a shared lock.
+	d->packets_backward =
+		new_v->packets_backward +
+		__atomic_load_n(&old_v->packets_backward, __ATOMIC_RELAXED);
 	d->packets_forward = new_v->packets_forward + old_v->packets_forward;
 }
 

@@ -107,9 +107,12 @@ func Test_NewSessionTable_Geometry(t *testing.T) {
 			require.Equal(t, uint8(layout.FwmapUpdateValueDefault), layer.UpdateValueFnId)
 			require.Equal(t, uint8(layout.FwmapPromoteValueKeepOld), layer.PromoteValueFnId)
 			require.Zero(t, uintptr(unsafe.Pointer(layer))%uintptr(layout.FwmapAlign))
-			require.Zero(t, uintptr(unsafe.Pointer(layer.Buckets.Get().Get()))%uintptr(layout.FwmapBucketAlign))
-			require.Zero(t, uintptr(unsafe.Pointer(layer.KeyStore.Get().Get()))%uintptr(layout.L3sKeyAlign))
-			require.Zero(t, uintptr(unsafe.Pointer(layer.ValueStore.Get().Get()))%uintptr(layout.L3sValueAlign))
+			var views statemap.Views
+			view, err := views.Open(owner.Instance, layer)
+			require.NoError(t, err)
+			require.Zero(t, uintptr(view.Key(0))%uintptr(layout.L3sKeyAlign))
+			require.Zero(t, uintptr(view.Value(0))%uintptr(layout.L3sValueAlign))
+			views.Release(layer)
 			counters := layer.Counters(2)
 			for idx := range counters {
 				require.Equal(t, layout.FwmapCounter{}, counters[idx])

@@ -277,7 +277,7 @@ fwstate_should_suppress_sync(
 // never emitted.
 static bool
 fwstate_process_sync_v4(
-	fwtable_t *fw4table,
+	const fwtable_view_t *fw4table,
 	uint16_t worker_idx,
 	struct fw_state_sync_frame *sync_frame,
 	bool is_external,
@@ -373,7 +373,7 @@ fwstate_process_sync_v4(
 
 static bool
 fwstate_process_sync_v6(
-	fwtable_t *fw6table,
+	const fwtable_view_t *fw6table,
 	uint16_t worker_idx,
 	struct fw_state_sync_frame *sync_frame,
 	bool is_external,
@@ -617,7 +617,7 @@ fwstate_sync_batch_add(
 // Apply one frame of a family to its table, counting into the family's
 // counters; see fwstate_process_sync_v4.
 typedef bool (*fwstate_process_sync_fn)(
-	fwtable_t *table,
+	const fwtable_view_t *table,
 	uint16_t worker_idx,
 	struct fw_state_sync_frame *sync_frame,
 	bool is_external,
@@ -641,7 +641,7 @@ fwstate_consume_records(
 	struct fwstate_emitter *emitter,
 	const struct fwstate_stash_link *stash,
 	uint32_t *processed,
-	fwtable_t *table,
+	const fwtable_view_t *table,
 	uint64_t now,
 	fwstate_process_sync_fn process,
 	const struct fwstate_family_counters *counters
@@ -681,7 +681,7 @@ fwstate_consume_stash(
 	struct fwstate_emitter *emitter,
 	const struct fwstate_stash_link *stash,
 	uint32_t *processed,
-	fwtable_t *table,
+	const fwtable_view_t *table,
 	bool is_ipv6,
 	uint64_t now
 ) {
@@ -711,7 +711,7 @@ fwstate_consume_stash(
 }
 
 // Resolve the linked map object of one family, or NULL without a link.
-static struct cp_object *
+static struct object_ectx *
 fwstate_linked_object(struct module_ectx *module_ectx, uint64_t link_idx) {
 	if (link_idx == FWSTATE_OBJECT_LINK_NONE) {
 		return NULL;
@@ -721,8 +721,7 @@ fwstate_linked_object(struct module_ectx *module_ectx, uint64_t link_idx) {
 	if (link == NULL) {
 		return NULL;
 	}
-	struct object_ectx *oectx = link->abs_object_ectx;
-	return oectx->abs_cp_object;
+	return link->abs_object_ectx;
 }
 
 // Apply every frame of an external sync packet, then drop the packet.
@@ -730,8 +729,8 @@ static void
 fwstate_receive_external(
 	struct fwstate_emitter *emitter,
 	struct packet *packet,
-	fwtable_t *fw4table,
-	fwtable_t *fw6table,
+	const fwtable_view_t *fw4table,
+	const fwtable_view_t *fw6table,
 	uint64_t now
 ) {
 	const struct fwstate_counters *counters = emitter->counters;
@@ -825,8 +824,8 @@ fwstate_handle_packets(
 	// stash.
 	struct fwstate_prepared *prepared = module_ectx->abs_module_prepared;
 	const struct fwstate_counters *counters = &prepared->counters;
-	fwtable_t *fw4table = prepared->map[0].table;
-	fwtable_t *fw6table = prepared->map[1].table;
+	const fwtable_view_t *fw4table = prepared->map[0].table;
+	const fwtable_view_t *fw6table = prepared->map[1].table;
 
 	uint64_t now = dp_worker->current_time;
 

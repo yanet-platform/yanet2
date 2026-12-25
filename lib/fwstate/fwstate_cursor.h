@@ -19,19 +19,19 @@ typedef struct fwstate_cursor_entry {
 	bool expired;
 } fwstate_cursor_entry_t;
 
-static inline int
+static inline uint32_t
 fwstate_cursor_read_entry(
 	fwmap_t *map,
 	fwstate_cursor_t *cursor,
 	uint64_t now,
 	fwstate_cursor_entry_t *entry
 ) {
+	if ((uint64_t)cursor->key_pos >= map->index_size) {
+		return 0;
+	}
 	struct fw_state_value *value = (struct fw_state_value *)fwmap_get_value(
 		map, (uint32_t)cursor->key_pos
 	);
-	if (value == NULL) {
-		return 0;
-	}
 
 	// Skip uninitialized entries
 	if (value->updated_at == 0) {
@@ -39,9 +39,6 @@ fwstate_cursor_read_entry(
 	}
 
 	void *key = fwmap_get_key(map, (uint32_t)cursor->key_pos);
-	if (key == NULL) {
-		return 0;
-	}
 
 	bool expired = fwstate_value_is_expired(value, now);
 
@@ -56,6 +53,14 @@ fwstate_cursor_read_entry(
 	return 1;
 }
 
+// A failed concurrent reservation can transiently advance key_cursor
+// beyond the end of the arrays.
+static inline uint32_t
+fwstate_cursor_limit(const fwmap_t *map) {
+	uint32_t limit = __atomic_load_n(&map->key_cursor, __ATOMIC_RELAXED);
+	return limit < map->index_size ? limit : map->index_size;
+}
+
 /// Read up to `count` entries in the forward direction (ascending key index).
 /// Returns the number of entries written to `out`.
 /// Returns 0 when there are no more entries.
@@ -68,9 +73,8 @@ fwstate_cursor_read_forward(
 	fwstate_cursor_entry_t *out,
 	uint32_t count
 ) {
-	uint32_t key_limit =
-		__atomic_load_n(&map->key_cursor, __ATOMIC_RELAXED);
-	if (key_limit == 0) {
+	uint32_t key_limit = fwstate_cursor_limit(map);
+	if (cursor->key_pos < 0 || key_limit == 0) {
 		return 0;
 	}
 
@@ -96,8 +100,7 @@ fwstate_cursor_read_backward(
 	fwstate_cursor_entry_t *out,
 	uint32_t count
 ) {
-	uint32_t key_limit =
-		__atomic_load_n(&map->key_cursor, __ATOMIC_RELAXED);
+	uint32_t key_limit = fwstate_cursor_limit(map);
 	if (key_limit == 0) {
 		return 0;
 	}

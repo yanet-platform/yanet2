@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/modules/nat64s/controlplane/nat64shm"
@@ -108,7 +109,7 @@ func Test_NAT64s_Translation_UsesThePrefixOfTheDestination(t *testing.T) {
 
 	oneOutput(t, nat64s.lanRound(t, udpFrame(t, client, remoteUnderOther, clientPort, remotePort, nil)))
 
-	entry := lanSession(t, nat64s.sessions.Tables()[0], lanKeyOf(client, clientPort, remoteUnderOther, remotePort, protocolUDP))
+	entry := nat64s.lanSession(t, lanKeyOf(client, clientPort, remoteUnderOther, remotePort, protocolUDP))
 	require.NotNil(t, entry, "the lan entry under the second prefix")
 	require.Equal(t, netip.MustParsePrefix(otherNat64Prefix), entry.prefix)
 
@@ -189,15 +190,36 @@ func Test_NAT64s_Translation_IdentificationsContinueAcrossAGeneration(t *testing
 	}
 }
 
-// takeLanLayerOff removes the newest layer of the lan table, so that a
-// packet finds no lan entry and cannot write one.
-//
-// The layer is returned for the caller to put back.
-func takeLanLayerOff(nat64s *fixture) *layout.Fwmap {
-	lan := nat64s.sessions.Tables()[0]
-	layer := lan.Head.Get()
-	lan.Head.Set(nil)
-	return layer
+// Test_NAT64s_Session_RotationPromotesBothEntries verifies that return
+// traffic finds the previous pair and refreshes it in both new heads.
+func Test_NAT64s_Session_RotationPromotesBothEntries(t *testing.T) {
+	nat64s := setupNAT64s(t, sessionConfig())
+	oneOutput(t, nat64s.lanRound(t, clientDatagram(t)))
+	requireNewPair(t, nat64s, startTime, startTime)
+
+	deliver := cpconfig.WithDelivery(nat64s.harness.Deliver)
+	require.NoError(t, nat64s.sessions.InsertLayer(1024, 64, 1, deliver))
+	for _, table := range nat64s.sessions.Tables() {
+		require.Zero(t, table.Head.Get().KeyCursor)
+	}
+
+	answeredAt := startTime.Add(time.Second)
+	nat64s.advanceTo(t, answeredAt)
+	nat64s.requireReached(t, remoteDatagram(t))
+	for _, table := range nat64s.sessions.Tables() {
+		require.Equal(t, uint32(1), table.Head.Get().KeyCursor)
+	}
+	requireNewPair(t, nat64s, startTime, answeredAt)
+}
+
+// setLanHead publishes the test's change between rounds. Each worker
+// keeps its list of layers until the next generation is delivered.
+func (m *fixture) setLanHead(t testing.TB, layer *layout.Fwmap) {
+	t.Helper()
+	m.sessions.Table().Head.Set(layer)
+	require.NoError(t, cpconfig.RefreshObject(
+		m.harness.Instance(), m.sessions.Object(), nil, cpconfig.WithDelivery(m.harness.Deliver),
+	))
 }
 
 // strandFirstPacket takes the layer off the lan table while the client's
@@ -209,8 +231,9 @@ func takeLanLayerOff(nat64s *fixture) *layout.Fwmap {
 // and has the wan entry alone to complete the pair from.
 func strandFirstPacket(t *testing.T, nat64s *fixture, frame []byte, protocol uint16) {
 	t.Helper()
-	lan := nat64s.sessions.Tables()[0]
-	layer := takeLanLayerOff(nat64s)
+	layer := nat64s.sessions.Table().Head.Get()
+	nat64s.setLanHead(t, nil)
+	defer nat64s.setLanHead(t, layer)
 
 	allDropped(t, nat64s.lanRound(t, frame), 1)
 
@@ -219,8 +242,6 @@ func strandFirstPacket(t *testing.T, nat64s *fixture, frame []byte, protocol uin
 	entry := nat64s.remoteSession(t, clientPort, protocol, remotePort)
 	require.NotNil(t, entry, "the wan entry")
 	require.Equal(t, startTime.Add(time.Second), entry.deadline(), "the wan entry is cut short")
-
-	lan.Head.Set(layer)
 }
 
 // withoutLan runs a round at an offset from the start while the lan table
@@ -235,11 +256,11 @@ func withoutLan(
 	round func() *nativetest.RoundResult,
 ) {
 	t.Helper()
-	lan := nat64s.sessions.Tables()[0]
-	layer := takeLanLayerOff(nat64s)
+	layer := nat64s.sessions.Table().Head.Get()
+	nat64s.setLanHead(t, nil)
+	defer nat64s.setLanHead(t, layer)
 	nat64s.advanceTo(t, startTime.Add(offset))
 	allDropped(t, round(), 1)
-	lan.Head.Set(layer)
 }
 
 // remoteWithoutLan runs the remote's segment through withoutLan.
@@ -258,7 +279,9 @@ func remoteWithoutLan(t *testing.T, nat64s *fixture, offset time.Duration, flags
 func Test_NAT64s_Session_WanEntryLeftAloneExpiresWithinTheSecond(t *testing.T) {
 	nat64s := setupNAT64s(t, sessionConfig())
 	oneOutput(t, nat64s.lanRound(t, clientDatagram(t)))
-	nat64s.sessions.Tables()[0].Head.Set(nil)
+	layer := nat64s.sessions.Table().Head.Get()
+	nat64s.setLanHead(t, nil)
+	defer nat64s.setLanHead(t, layer)
 
 	allDropped(t, nat64s.lanRound(t, clientDatagram(t)), 1)
 	require.Equal(t, uint64(1), nat64s.moduleCounter(t, "nat64s_insert_failed"))
@@ -471,7 +494,7 @@ func Test_NAT64s_Session_ClientAloneKeepsTheLanEntryWrittenLate(t *testing.T) {
 // wanSnapshot returns the wan entry of the scenarios' TCP flow as stored.
 func wanSnapshot(t *testing.T, nat64s *fixture) *layout.Nat64stateValue {
 	t.Helper()
-	value := wanValue(nat64s.sessions.Tables()[1], wanKeyOf(clientPort, netip.MustParseAddr(remoteAddress), remotePort, protocolTCP))
+	value := sessionValue(t, nat64s, nat64s.sessions.Tables()[1], wanKeyOf(clientPort, netip.MustParseAddr(remoteAddress), remotePort, protocolTCP))
 	require.NotNil(t, value, "the wan entry")
 	return value
 }

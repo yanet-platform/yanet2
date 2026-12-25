@@ -1,5 +1,6 @@
 dp_dependencies = [
   lib_common_dep,
+  lib_dp_zone_dep,
 ]
 
 sources = files(

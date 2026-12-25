@@ -179,6 +179,8 @@ struct virtual_service {
 	// Hash index of client flows pinned to real servers; supplied at
 	// creation and owned outside the service object.
 	struct l3b_session_table_object *session_table;
+	// Resolved once while this service holds the session layer.
+	struct fwmap *abs_session_layer;
 };
 
 /*

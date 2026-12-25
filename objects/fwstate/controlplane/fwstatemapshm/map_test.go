@@ -412,23 +412,29 @@ func Test_NewMap_BuildsNat64Layers(t *testing.T) {
 	require.Greater(t, statemap.LayerStats(lan).MemoryUsed, statemap.LayerStats(wan).MemoryUsed)
 }
 
-// Test_NewMap_DefaultSizingOfANAT64Map_TakesTheDocumentedRoom verifies that
-// a nat64 map of the default sizing takes about 240 MiB of its agent's
-// zone, the room the packaged configuration and the upgrade note name for
-// one map.
-func Test_NewMap_DefaultSizingOfANAT64Map_TakesTheDocumentedRoom(t *testing.T) {
+// Test_NewMap_DefaultNAT64Charge verifies that a default session map
+// pays for the two dense arrays of keys and values and one rounded tail
+// per array, at each supported page size.
+func Test_NewMap_DefaultNAT64Charge(t *testing.T) {
 	owner := newOwner(512 * datasize.MB)
-	free := shmalloc.FreeSize(&owner.Agent.BlockAllocator)
-
-	// A zero sizing selects the defaults; the map is freed with the test.
-	newMap(t, owner, "sessions", fwstatemapshm.KindNAT64, fwstatemapshm.Config{WorkerCount: 1})
-
-	used := uint64(free - shmalloc.FreeSize(&owner.Agent.BlockAllocator))
-	t.Logf("a default-sized map takes %s of its agent's zone", datasize.ByteSize(used))
-	// About 240 MiB: its two tables are 216 MiB, and the allocator rounds
-	// a map up to its blocks.
-	require.GreaterOrEqual(t, used, uint64(224*datasize.MB))
-	require.Less(t, used, uint64(256*datasize.MB))
+	cases := []struct {
+		name     string
+		pageSize uint64
+		wantMiB  uint64
+	}{
+		{name: "4 KiB pages", pageSize: 4096, wantMiB: 216},
+		{name: "2 MiB pages", pageSize: 2 << 20, wantMiB: 220},
+		{name: "single blocks without remapping", wantMiB: 272},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			owner.Instance.Dp.VmapPageSize = tc.pageSize
+			free := shmalloc.FreeSize(&owner.Agent.BlockAllocator)
+			newMap(t, owner, "sessions", fwstatemapshm.KindNAT64, fwstatemapshm.Config{WorkerCount: 1})
+			used := uint64(free - shmalloc.FreeSize(&owner.Agent.BlockAllocator))
+			require.Equal(t, tc.wantMiB, used>>20)
+		})
+	}
 }
 
 // Test_Map_InsertLayer_OfANAT64Map_LandsInBothTables verifies that a layer

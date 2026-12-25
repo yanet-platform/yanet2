@@ -58,9 +58,8 @@ const (
 // BuildContext is what slices are built from: the memory context they allocate
 // from and the virtual slice list of the configuration item they belong to.
 //
-// It lives in Go memory only and is passed by value. It comes from an item, so
-// one item's memory never pairs with another's list. The zero value belongs to
-// no item, and a build from it is refused.
+// It lives in Go memory only and is passed by value. A build from the
+// zero value is refused.
 type BuildContext struct {
 	memory *layout.MemoryContext
 	vmaps  *layout.ShmVmapList
@@ -70,6 +69,14 @@ type BuildContext struct {
 // device, which allocates from the item's own memory context.
 func ForEntity(entity *layout.CpEntity) BuildContext {
 	return BuildContext{memory: &entity.MemoryContext, vmaps: &entity.Vmaps}
+}
+
+// ForVMapList builds slices with a lifetime independent of the enclosing entity.
+//
+// The caller keeps the list and its memory context alive until the last
+// dataplane user has released the mappings.
+func ForVMapList(memory *layout.MemoryContext, list *layout.ShmVmapList) BuildContext {
+	return BuildContext{memory: memory, vmaps: list}
 }
 
 // InitChild initializes a memory context under this one, with the given name,
@@ -115,7 +122,7 @@ func (m BuildContext) BuildZeroedVSlice[T any](field *shm.VSlice[T], elemLen uin
 		return fmt.Errorf("%w: missing target descriptor", ErrInvalidArgument)
 	}
 	*field = shm.VSlice[T]{}
-	if m.memory == nil {
+	if m.memory == nil || m.vmaps == nil {
 		return errZeroBuildContext()
 	}
 	if elemLen == 0 {

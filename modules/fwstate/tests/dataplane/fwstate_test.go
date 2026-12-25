@@ -940,11 +940,19 @@ func Test_FWState_Stash_LayerInsertionKeepsRecords(t *testing.T) {
 
 	InsertNewLayer(cpModule)
 
-	require.Equal(t, 1, stashSlotCount(cpModule, true, 0))
+	records := xerror.Unwrap(familyMap(cpModule, true).StashRecords(0))
+	require.Len(t, records, 1)
+	require.Equal(t, event.frame, records[0].Frame)
+
+	// Publication ends the open round. Only the next round's records
+	// are eligible for emission by its workers.
+	nextRound(worker)
+	fresh := v6Event(9201)
+	require.Equal(t, 1, stashEvents(cpModule, worker, fresh))
 	result := runConfig(cpModule, worker, false)
 	require.Len(t, result.Output, 1)
 	_, _, payload := syncPayload(result.Output[0])
-	require.Equal(t, event.frame, payload)
+	require.Equal(t, fresh.frame, payload)
 }
 
 // Test_FWState_StashEmission_AllocationFailureKeepsState verifies that state

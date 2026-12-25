@@ -51,7 +51,7 @@ dp_vmap_attach_storage(
 	    storage_size == 0) {
 		return -EINVAL;
 	}
-	long page_size = file_page_size(storage_fd);
+	int64_t page_size = file_page_size(storage_fd);
 	if (page_size <= 0 || (page_size & (page_size - 1)) != 0) {
 		return -EINVAL;
 	}
@@ -106,7 +106,7 @@ dp_vmap_file_offset(
 // Without attached storage there are no bounds to check an address against,
 // and a single extent is all that can be served. Returns 0, or the negative
 // errno refusing the generation.
-static int
+static int32_t
 dp_vmap_measure_desc(
 	const struct dp_vmap_zone *zone,
 	const struct shm_vmap_desc *desc,
@@ -161,14 +161,14 @@ dp_vmap_measure_desc(
 // A descriptor names the one link that leads to it. A cyclic list reaches
 // some descriptor through a second link, which ends the walk there. Returns
 // 0, or the negative errno refusing the generation.
-static int
+static int32_t
 dp_vmap_measure(
 	const struct dp_vmap_zone *zone,
-	struct cp_entity *entity,
+	struct shm_vmap_list *list,
 	size_t *reservation_bytes
 ) {
 	*reservation_bytes = 0;
-	struct shm_vmap_desc **link = &entity->vmaps.first;
+	struct shm_vmap_desc **link = &list->first;
 	for (struct shm_vmap_desc *desc = ADDR_OF(link); desc != NULL;
 	     desc = ADDR_OF(link)) {
 		if (zone != NULL &&
@@ -178,7 +178,8 @@ dp_vmap_measure(
 		if (ADDR_OF(&desc->back) != link) {
 			return -EINVAL;
 		}
-		int rc = dp_vmap_measure_desc(zone, desc, reservation_bytes);
+		int32_t rc =
+			dp_vmap_measure_desc(zone, desc, reservation_bytes);
 		if (rc != 0) {
 			return rc;
 		}
@@ -215,7 +216,7 @@ dp_vmap_run(
 // order, from the address the cursor holds, and moves it past them.
 //
 // Returns 0, or the negative errno of the call that failed.
-static int
+static int32_t
 dp_vmap_map_extents(
 	const struct dp_vmap_zone *zone,
 	const struct shm_vmap_extent *extents,
@@ -246,9 +247,11 @@ dp_vmap_map_extents(
 // Reserves the address range of an item's multi-extent descriptors.
 //
 // Returns 0, or the negative errno refusing the generation.
-static int
+static int32_t
 dp_vmap_reserve(
-	const struct dp_vmap_zone *zone, struct cp_entity *entity, size_t bytes
+	const struct dp_vmap_zone *zone,
+	struct dp_vmap_entity **reservation,
+	size_t bytes
 ) {
 	struct dp_vmap_entity *entry = malloc(sizeof(*entry));
 	if (entry == NULL) {
@@ -271,32 +274,35 @@ dp_vmap_reserve(
 	}
 	entry->vbase = reserve;
 	entry->reservation_bytes = bytes;
-	entity->abs_vmap = entry;
+	*reservation = entry;
 	return 0;
 }
 
-int
-dp_vmap_mount(struct dp_config *dp, struct cp_entity *entity) {
+int32_t
+dp_vmap_mount_list(
+	struct dp_config *dp,
+	struct shm_vmap_list *list,
+	struct dp_vmap_entity **reservation
+) {
 	const struct dp_vmap_zone *zone = dp->abs_vmap_zone;
-	if (entity->abs_vmap != NULL) {
+	if (*reservation != NULL) {
 		return -EINVAL;
 	}
 	size_t bytes = 0;
-	int rc = dp_vmap_measure(zone, entity, &bytes);
+	int32_t rc = dp_vmap_measure(zone, list, &bytes);
 	if (rc != 0) {
 		return rc;
 	}
 	uintptr_t cursor = 0;
 	if (bytes != 0) {
-		rc = dp_vmap_reserve(zone, entity, bytes);
+		rc = dp_vmap_reserve(zone, reservation, bytes);
 		if (rc != 0) {
 			return rc;
 		}
-		cursor = (uintptr_t)entity->abs_vmap->vbase;
+		cursor = (uintptr_t)(*reservation)->vbase;
 	}
 
-	for (struct shm_vmap_desc *desc = ADDR_OF(&entity->vmaps.first);
-	     desc != NULL;
+	for (struct shm_vmap_desc *desc = ADDR_OF(&list->first); desc != NULL;
 	     desc = ADDR_OF(&desc->next)) {
 		const struct shm_vmap_extent *extents = ADDR_OF(&desc->extents);
 		if (extents[0].extent_count == 1) {
@@ -306,30 +312,41 @@ dp_vmap_mount(struct dp_config *dp, struct cp_entity *entity) {
 		desc->abs_view = (void *)cursor;
 		rc = dp_vmap_map_extents(zone, extents, &cursor);
 		if (rc != 0) {
-			dp_vmap_release(entity);
+			dp_vmap_release_list(list, reservation);
 			return rc;
 		}
 	}
 	if (bytes != 0) {
 		// Keeps this second view of the extents out of core dumps. A
 		// failure costs only dump size.
-		madvise(entity->abs_vmap->vbase, bytes, MADV_DONTDUMP);
+		madvise((*reservation)->vbase, bytes, MADV_DONTDUMP);
 	}
 	return 0;
 }
 
 void
-dp_vmap_release(struct cp_entity *entity) {
-	for (struct shm_vmap_desc *desc = ADDR_OF(&entity->vmaps.first);
-	     desc != NULL;
+dp_vmap_release_list(
+	struct shm_vmap_list *list, struct dp_vmap_entity **reservation
+) {
+	for (struct shm_vmap_desc *desc = ADDR_OF(&list->first); desc != NULL;
 	     desc = ADDR_OF(&desc->next)) {
 		desc->abs_view = NULL;
 	}
-	struct dp_vmap_entity *entry = entity->abs_vmap;
+	struct dp_vmap_entity *entry = *reservation;
 	if (entry == NULL) {
 		return;
 	}
-	entity->abs_vmap = NULL;
+	*reservation = NULL;
 	munmap(entry->vbase, entry->reservation_bytes);
 	free(entry);
+}
+
+int
+dp_vmap_mount(struct dp_config *dp, struct cp_entity *entity) {
+	return dp_vmap_mount_list(dp, &entity->vmaps, &entity->abs_vmap);
+}
+
+void
+dp_vmap_release(struct cp_entity *entity) {
+	dp_vmap_release_list(&entity->vmaps, &entity->abs_vmap);
 }

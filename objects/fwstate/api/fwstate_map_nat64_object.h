@@ -42,12 +42,12 @@ struct fwstate_map_nat64_object {
 };
 
 // Link both of the map object's tables and one worker's stash for a
-// module's execution context. A NULL cp_object links neither; the stash
+// module's execution context. A missing context links neither; the stash
 // links stay empty when the object has no stash or worker_idx is outside
 // its workers.
 void
 fwstate_map_nat64_object_link(
-	const struct cp_object *cp_object,
+	const struct object_ectx *ctx,
 	uint64_t worker_idx,
 	struct fwstate_map_link *lan,
 	struct fwstate_map_link *wan

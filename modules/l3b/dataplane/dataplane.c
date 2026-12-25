@@ -14,11 +14,13 @@
 #include "lib/dataplane/object/object.h"
 #include "lib/dataplane/packet/packet.h"
 #include "lib/dataplane/pipeline/pipeline.h"
+#include "lib/statemap/fwmap_view.h"
 
 #include "config.h"
 #include "dataplane.h"
 #include "filter_lookup.h"
 #include "process.h"
+#include "session_table.h"
 
 // The roots of the destination trees a worker's lookups walk from and the
 // rows of the root joints they read, resolved once per generation into the
@@ -353,10 +355,43 @@ l3b_virtual_service_commit_ectx(
 	);
 }
 
+// Services borrow a fixed session table. Pin its layer once per active
+// service, even when several services share the same table.
+static int
+l3b_service_commit(struct dp_config *dp, struct cp_object *object) {
+	struct l3b_virtual_service_object *service = container_of(
+		object, struct l3b_virtual_service_object, cp_object
+	);
+	struct l3b_session_table_object *sessions =
+		ADDR_OF(&service->virtual_service.session_table);
+	fwmap_t *layer =
+		sessions == NULL ? NULL : ADDR_OF(&sessions->table.head);
+	if (layer == NULL || layer->next != NULL) {
+		return -EINVAL;
+	}
+	int32_t rc = fwmap_acquire_view(dp, layer);
+	if (rc == 0) {
+		service->virtual_service.abs_session_layer = layer;
+	}
+	return rc;
+}
+
+static void
+l3b_service_release(struct dp_config *dp, struct cp_object *object) {
+	(void)dp;
+	struct l3b_virtual_service_object *service = container_of(
+		object, struct l3b_virtual_service_object, cp_object
+	);
+	fwmap_release_view(service->virtual_service.abs_session_layer);
+	service->virtual_service.abs_session_layer = NULL;
+}
+
 struct object *
 new_object_l3b_virtual_service(void) {
 	struct object *object = l3b_object(L3B_VIRTUAL_SERVICE_OBJECT_TYPE);
 	if (object != NULL) {
+		object->commit_handler = l3b_service_commit;
+		object->release_handler = l3b_service_release;
 		object->commit_ectx_handler = l3b_virtual_service_commit_ectx;
 		object->prepared_size =
 			sizeof(struct l3b_virtual_service_prepared);

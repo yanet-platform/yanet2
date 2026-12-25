@@ -1,5 +1,6 @@
 dp_dependencies = [
   lib_common_dep,
+  lib_dp_zone_dep,
   lib_packet_dp_dep,
   lib_l3state_dep,
   lib_statemap_dep,

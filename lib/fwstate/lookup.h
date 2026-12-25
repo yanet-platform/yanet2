@@ -27,7 +27,7 @@ struct packet;
  */
 bool
 fwstate_check_state_table(
-	fwtable_t *table,
+	const fwtable_view_t *table,
 	struct packet *packet,
 	uint64_t now,
 	enum sync_packet_direction *sync_required

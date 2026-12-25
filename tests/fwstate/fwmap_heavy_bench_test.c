@@ -1,4 +1,4 @@
-#include "lib/statemap/fwmap.h"
+#include "fwmap_fixture.h"
 #include "test_utils.h"
 #include <pthread.h>
 #include <stdlib.h>
@@ -18,13 +18,13 @@ const uint64_t ttl = 50000;
 static bool
 bench_key_equal(const void *a, const void *b, size_t size) {
 	(void)size;
-	return *(const int *)a == *(const int *)b;
+	return *(const int32_t *)a == *(const int32_t *)b;
 }
 
 static void
 bench_copy_key(void *dst, const void *src, size_t size) {
 	(void)size;
-	*(int *)dst = *(const int *)src;
+	*(int32_t *)dst = *(const int32_t *)src;
 }
 
 static void
@@ -49,12 +49,12 @@ bench_copy_value(void *dst, const void *src, size_t size) {
 typedef struct {
 	fwmap_t *map;
 	uint16_t thread_id;
-	int value_seed;
+	int32_t value_seed;
 	double elapsed_time;
 	uint64_t write_checksum;
 	uint64_t read_checksum;
-	int successful_writes;
-	int successful_reads;
+	int32_t successful_writes;
+	int32_t successful_reads;
 } mt_thread_data_t;
 
 static void *
@@ -63,12 +63,12 @@ writer_thread(void *arg) {
 
 	data->write_checksum = 0;
 	double start_time = get_time();
-	int successful = 0;
+	int32_t successful = 0;
 
 	size_t j = 0;
 	for (; j < NUM_REPETITIONS; j++) {
 		for (size_t i = 0; i < TOTAL_VALUES; i++) {
-			int key = (int)i;
+			int32_t key = (int32_t)i;
 			size_t id = key % NUM_THREADS;
 
 			/* Use entry API for zero-copy writes */
@@ -84,7 +84,7 @@ writer_thread(void *arg) {
 
 			if (entry.key) {
 				if (entry.empty) {
-					*(int *)entry.key = key;
+					*(int32_t *)entry.key = key;
 				}
 				memset(entry.value, data->value_seed, VALUE_SIZE
 				);
@@ -126,16 +126,16 @@ reader_thread_benchmark(void *arg) {
 
 	data->read_checksum = 0;
 	double start_time = get_time();
-	int successful = 0;
+	int32_t successful = 0;
 
-	int j = 0;
+	int32_t j = 0;
 	for (; j < NUM_REPETITIONS; j++) {
 		for (size_t i = 0; i < TOTAL_VALUES; i++) {
-			int key = i;
+			int32_t key = i;
 
 			rwlock_t *lock = NULL;
 			uint8_t *value;
-			int ret = fwmap_get(
+			int64_t ret = fwmap_get(
 				data->map, now, &key, (void **)&value, &lock
 			);
 			if (ret >= 0) {
@@ -185,9 +185,6 @@ test_multithreaded_benchmark(void *mt_arena) {
 	       numfmt(index_size));
 	printf("\n");
 
-	struct memory_context *ctx =
-		init_context_from_arena(mt_arena, MT_ARENA_SIZE, "benchmark");
-
 	static bool registered = false;
 	if (!registered) {
 		fwmap_func_registry[FWMAP_KEY_EQUAL_DEFAULT] =
@@ -199,36 +196,33 @@ test_multithreaded_benchmark(void *mt_arena) {
 		registered = true;
 	}
 
-	fwmap_config_t config = {
-		.key_size = sizeof(int),
-		.value_size = VALUE_SIZE,
-		.hash_seed = 0,
-		.worker_count = NUM_THREADS,
-		.hash_fn_id = FWMAP_HASH_FNV1A,
-		.key_equal_fn_id = FWMAP_KEY_EQUAL_DEFAULT,
-		.rand_fn_id = FWMAP_RAND_LCG,
-		.copy_key_fn_id = FWMAP_COPY_KEY_DEFAULT,
-		.update_value_fn_id = FWMAP_UPDATE_VALUE_DEFAULT,
-		.index_size = index_size,
-		// The benchmark fills all index_size keys, but the map has only
-		// index_size / FWMAP_BUCKET_ENTRIES primary buckets, so the
-		// mean load is FWMAP_BUCKET_ENTRIES keys per bucket. With a
-		// Poisson spread about 0.39 overflow buckets are needed per
-		// primary one; index_size / 8 gives 0.5 per primary bucket.
-		.extra_bucket_count = index_size / 8,
-	};
-
-	fwmap_t *map = fwmap_new(&config, ctx);
-	if (!map) {
-		if (errno != 0) {
-			perror("failed to create FWMap: ");
-		} else {
-			printf("Failed to create FWMap (unknown error)\n");
-		}
-		free_arena(mt_arena, MT_ARENA_SIZE);
-		assert(false);
-		exit(1);
-	}
+	typedef struct {
+		fwmap_bucket_t
+			buckets[TOTAL_VALUES / FWMAP_BUCKET_ENTRIES +
+				TOTAL_VALUES / 8];
+		int32_t keys[TOTAL_VALUES];
+		uint8_t values[TOTAL_VALUES][VALUE_SIZE];
+	} bench_arrays;
+	static_assert(
+		sizeof(bench_arrays) <= MT_ARENA_SIZE,
+		"benchmark arrays exceed the arena"
+	);
+	bench_arrays *arrays = mt_arena;
+	memset(arrays, 0, sizeof(*arrays));
+	union {
+		uint8_t
+			storage[sizeof(fwmap_t) +
+				NUM_THREADS * sizeof(fwmap_counter_t)];
+		fwmap_t layer;
+	} header = {0};
+	fwmap_t *map = &header.layer;
+	*map = fwmap_test_defaults;
+	map->worker_count = NUM_THREADS;
+	map->index_size = TOTAL_VALUES;
+	map->extra_size = TOTAL_VALUES / 8;
+	map->key_size = sizeof(arrays->keys[0]);
+	map->value_size = sizeof(arrays->values[0]);
+	fwmap_test_bind(map, arrays->buckets, arrays->keys, arrays->values);
 
 	uint8_t value_seed = (uint8_t)rand();
 
@@ -237,7 +231,7 @@ test_multithreaded_benchmark(void *mt_arena) {
 
 	double write_start = get_time();
 
-	for (int i = 0; i < NUM_THREADS; i++) {
+	for (int32_t i = 0; i < NUM_THREADS; i++) {
 		thread_data[i].map = map;
 		thread_data[i].thread_id = i;
 		thread_data[i].value_seed = value_seed;
@@ -250,7 +244,7 @@ test_multithreaded_benchmark(void *mt_arena) {
 		}
 	}
 
-	for (int i = 0; i < NUM_THREADS; i++) {
+	for (int32_t i = 0; i < NUM_THREADS; i++) {
 		pthread_join(threads[i], NULL);
 	}
 
@@ -259,7 +253,7 @@ test_multithreaded_benchmark(void *mt_arena) {
 	double total_write_elapsed_time = 0.0;
 
 	uint64_t total_successful_writes = 0;
-	for (int i = 0; i < NUM_THREADS; i++) {
+	for (int32_t i = 0; i < NUM_THREADS; i++) {
 		total_successful_writes += thread_data[i].successful_writes;
 		total_write_elapsed_time += thread_data[i].elapsed_time;
 	}
@@ -282,7 +276,7 @@ test_multithreaded_benchmark(void *mt_arena) {
 	       stats.memory_used / (1024.0 * 1024.0));
 
 	double read_start = get_time();
-	for (int i = 0; i < NUM_THREADS; i++) {
+	for (int32_t i = 0; i < NUM_THREADS; i++) {
 		thread_data[i].map = map;
 		thread_data[i].thread_id = i;
 		thread_data[i].value_seed = value_seed;
@@ -299,7 +293,7 @@ test_multithreaded_benchmark(void *mt_arena) {
 		}
 	}
 
-	for (int i = 0; i < NUM_THREADS; i++) {
+	for (int32_t i = 0; i < NUM_THREADS; i++) {
 		pthread_join(threads[i], NULL);
 	}
 
@@ -308,7 +302,7 @@ test_multithreaded_benchmark(void *mt_arena) {
 
 	uint64_t total_successful_reads = 0;
 	double total_read_elapsed_time = 0.0;
-	for (int i = 0; i < NUM_THREADS; i++) {
+	for (int32_t i = 0; i < NUM_THREADS; i++) {
 		total_successful_reads += thread_data[i].successful_reads;
 		total_read_elapsed_time += thread_data[i].elapsed_time;
 	}
@@ -347,7 +341,7 @@ test_multithreaded_benchmark(void *mt_arena) {
 		assert(false);
 		exit(1);
 	}
-	for (int i = 0; i < NUM_THREADS; i++) {
+	for (int32_t i = 0; i < NUM_THREADS; i++) {
 		if (thread_data[i].read_checksum !=
 		    thread_data[i].write_checksum) {
 			printf("L%d: Read checksum mismatch for %d: "
@@ -361,10 +355,6 @@ test_multithreaded_benchmark(void *mt_arena) {
 			exit(1);
 		}
 	}
-
-	fwmap_free(map, ctx);
-	verify_memory_leaks(ctx, "benchmark");
-	memory_context_fini(ctx);
 
 	printf("\n%s%sMulti-threaded benchmark test PASSED%s\n",
 	       C_BLUE,
