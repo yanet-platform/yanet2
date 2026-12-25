@@ -71,7 +71,7 @@ func Test_ModulePublisher_CancelDuringPreparation(t *testing.T) {
 	})
 	current, err := publisher.GetModuleConfig(ctx, &pb.GetModuleConfigRequest{Name: config.Name})
 	require.NoError(t, err)
-	config.Metadata = "change"
+	config.Metadata = new("change")
 	update := &pb.UpdateModuleConfigRequest{Config: config, ExpectedToken: current.GetPage().GetAccepted().GetToken()}
 	check(func(ctx context.Context) error {
 		_, err := publisher.UpdateModuleConfig(ctx, update)
@@ -92,7 +92,7 @@ func Test_ModulePublisher_RetiresModuleAfterReader(t *testing.T) {
 	ctx := t.Context()
 	grant, err := publisher.PrepareCreate(ctx, &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_MODULE_CONFIG.Enum(), Name: "test"})
 	require.NoError(t, err)
-	config := &pb.ModuleConfig{Name: "test", Services: &pb.ServiceList{}, Metadata: "first"}
+	config := &pb.ModuleConfig{Name: "test", Services: &pb.ServiceList{}, Metadata: new("first")}
 	memory := &owner.Agent.MemoryContext
 	used := func() uint64 { return memory.BallocSize - memory.BfreeSize }
 	empty := used()
@@ -105,7 +105,7 @@ func Test_ModulePublisher_RetiresModuleAfterReader(t *testing.T) {
 	defer reader.Release()
 	old := (*layout.ModuleConfig)(unsafe.Pointer(reader.LookupModule("l3b", "test")))
 	require.NotNil(t, old)
-	config.Metadata = "second"
+	config.Metadata = new("second")
 	bodyBefore, ok := inventoryStore.Bodies.Load(&old.CpModule.Entity)
 	require.True(t, ok)
 	// Either version fits alone, but publication must retain both.
@@ -126,7 +126,7 @@ func Test_ModulePublisher_RetiresModuleAfterReader(t *testing.T) {
 
 	// Two versions fit, but the reader still pins the first.
 	current := instance.Cp.CpConfigGen.Load()
-	config.Metadata = "third!"
+	config.Metadata = new("third!")
 	atomic.StoreUint64(&owner.Agent.MemoryLimit, inventoryStore.Bytes+1)
 	_, err = publisher.UpdateModuleConfig(ctx, &pb.UpdateModuleConfigRequest{Config: config, ExpectedToken: changed.GetAccepted().GetToken()})
 	atomic.StoreUint64(&owner.Agent.MemoryLimit, limit)

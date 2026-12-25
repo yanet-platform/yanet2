@@ -185,7 +185,7 @@ func Test_L3BModule_ListSessionsThroughGateway(t *testing.T) {
 	checkRow(first.Records[0], &pb.SessionKey{
 		Protocol: pb.Transport_TRANSPORT_UDP, Client: []byte{10, 0, 0, 1}, Vip: service.Key.Vip,
 	}, states[0].Real, deadline)
-	service.Metadata = "updated"
+	service.Metadata = new("updated")
 	replaced, err := client.UpdateVirtualService(ctx, &pb.UpdateVirtualServiceRequest{Vs: service, ExpectedToken: version.GetToken()})
 	require.NoError(t, err)
 	require.NotEqual(t, version.GetToken(), replaced.GetAccepted().GetToken())

@@ -100,7 +100,7 @@ func Test_L3BModule_ServiceLifecycleThroughGateway(t *testing.T) {
 	for _, state := range states {
 		require.Equal(t, new(false), state.AdminEnabled)
 	}
-	next.Metadata = "updated"
+	next.Metadata = new("updated")
 	update := &pb.UpdateVirtualServiceRequest{Vs: next, ExpectedToken: created.Accepted.Token}
 	changed, err := client.UpdateVirtualService(ctx, update)
 	require.NoError(t, err)

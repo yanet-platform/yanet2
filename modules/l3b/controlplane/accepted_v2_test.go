@@ -163,7 +163,7 @@ func Test_ModulePublisher_RetiresObjects(t *testing.T) {
 	reader, err := instance.Pin()
 	require.NoError(t, err)
 	defer reader.Release()
-	service.Metadata = "next"
+	service.Metadata = new("next")
 	updated, err := publisher.UpdateVirtualService(ctx, &pb.UpdateVirtualServiceRequest{
 		Vs: service, ExpectedToken: created.GetAccepted().GetToken(),
 	})
@@ -341,7 +341,7 @@ func Test_ModulePublisher_AcceptedVirtualService(t *testing.T) {
 	moduleGrant, err := publisher.PrepareCreate(ctx, &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_MODULE_CONFIG.Enum(), Name: moduleName})
 	require.NoError(t, err)
 	target := &pb.ObjectRef{Name: name, Incarnation: []byte("stale")}
-	config := &pb.ModuleConfig{Name: moduleName, Services: &pb.ServiceList{Members: []*pb.ServiceBinding{{Service: target, MembershipRevision: members.Page.MembershipRevision}}}, Metadata: "first"}
+	config := &pb.ModuleConfig{Name: moduleName, Services: &pb.ServiceList{Members: []*pb.ServiceBinding{{Service: target, MembershipRevision: members.Page.MembershipRevision}}}, Metadata: new("first")}
 	createModule := &pb.CreateModuleConfigRequest{Config: config, Permit: moduleGrant.GetPermit()}
 	_, err = publisher.CreateModuleConfig(ctx, createModule)
 	require.Equal(t, codes.Aborted, status.Code(err))
@@ -455,7 +455,7 @@ func Test_ModulePublisher_AcceptedVirtualService(t *testing.T) {
 	equal, err := publisher.UpdateModuleConfig(ctx, update)
 	require.NoError(t, err)
 	require.True(t, proto.Equal(refreshed.Accepted, equal.GetAccepted()))
-	config.Metadata = "second"
+	config.Metadata = new("second")
 	changed, err := publisher.UpdateModuleConfig(ctx, update)
 	require.NoError(t, err)
 	require.NotEqual(t, update.GetExpectedToken(), changed.GetAccepted().GetToken())
@@ -734,7 +734,7 @@ func Test_ModulePublisher_InventoryByParent(t *testing.T) {
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
 	require.Nil(t, response)
 
-	first.Vs.Metadata = "updated"
+	first.Vs.Metadata = new("updated")
 	updated, err := publisher.UpdateVirtualService(ctx, &pb.UpdateVirtualServiceRequest{Vs: first.Vs, ExpectedToken: token})
 	require.NoError(t, err)
 	require.NotEqual(t, token, updated.Accepted.Token)
@@ -991,7 +991,7 @@ func Test_ModulePublisher_ConfirmedMembership(t *testing.T) {
 	compact := func() *pb.SnapshotPage {
 		t.Helper()
 		before := get("isolated")
-		cfg := &pb.ModuleConfig{Name: "isolated", Metadata: "", Services: remaining, ExcludedVips: [][]byte{baseVIP}}
+		cfg := &pb.ModuleConfig{Name: "isolated", Metadata: new(""), Services: remaining, ExcludedVips: [][]byte{baseVIP}}
 		_, err := p.UpdateModuleConfig(ctx, &pb.UpdateModuleConfigRequest{
 			Config: cfg, ExpectedToken: before.Accepted.Token, CompactExcludedVips: [][]byte{baseVIP},
 		})
@@ -1022,7 +1022,7 @@ func Test_ModulePublisher_ConfirmedMembership(t *testing.T) {
 	require.NotEqual(t, retiringGlobal.MembershipRevision, final.MembershipRevision)
 	require.True(t, proto.Equal(final, global()))
 	pruned := compact()
-	cfg := &pb.ModuleConfig{Name: "isolated", Metadata: "", Services: remaining, Confirmed: &pb.BindingList{}}
+	cfg := &pb.ModuleConfig{Name: "isolated", Metadata: new(""), Services: remaining, Confirmed: &pb.BindingList{}}
 	body, err := pb.EncodeModuleConfigExport(cfg)
 	require.NoError(t, err)
 	require.Equal(t, body, pruned.Chunk)

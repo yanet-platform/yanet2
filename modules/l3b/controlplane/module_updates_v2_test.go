@@ -40,7 +40,7 @@ func Test_ModuleUpdateBase_Changed(t *testing.T) {
 	missing.Service.Name = "gone"
 	recreated.Service.Incarnation = second.Service.Incarnation
 	stale.MembershipRevision = []byte("old")
-	base := &l3bpb.ModuleConfig{Name: "edge", Services: &l3bpb.ServiceList{Members: ordered}, Metadata: ""}
+	base := &l3bpb.ModuleConfig{Name: "edge", Services: &l3bpb.ServiceList{Members: ordered}, Metadata: new("")}
 	before := proto.CloneOf(base)
 	current := createUpdateBase(t, publisher, base)
 	for _, tc := range []struct {
@@ -67,7 +67,7 @@ func Test_ModuleUpdateBase_Changed(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			request := &l3bpb.UpdateModuleConfigRequest{
 				ExpectedToken: current.Token,
-				Config:        &l3bpb.ModuleConfig{Name: base.Name, Services: &l3bpb.ServiceList{Members: tc.members}, Metadata: tc.metadata},
+				Config:        &l3bpb.ModuleConfig{Name: base.Name, Services: &l3bpb.ServiceList{Members: tc.members}, Metadata: new(tc.metadata)},
 			}
 			if tc.oldToken {
 				request.ExpectedToken = []byte("old")
@@ -123,7 +123,7 @@ func Test_ModuleUpdateBase_Changed(t *testing.T) {
 func Test_ModuleUpdateBase_MetadataReset(t *testing.T) {
 	ctx := t.Context()
 	_, _, publisher := sessionGatewayWithPublisher(t)
-	base := &l3bpb.ModuleConfig{Name: "edge", Services: &l3bpb.ServiceList{}, Metadata: "previous"}
+	base := &l3bpb.ModuleConfig{Name: "edge", Services: &l3bpb.ServiceList{}, Metadata: new("previous")}
 	current := createUpdateBase(t, publisher, base)
 	request := &l3bpb.UpdateModuleConfigRequest{
 		ExpectedToken: current.Token,

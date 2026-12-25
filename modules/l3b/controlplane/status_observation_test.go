@@ -128,7 +128,7 @@ func Test_L3BModule_StatusObservation(t *testing.T) {
 	require.Len(t, first.Groups, 2)
 	require.EqualValues(t, 1, first.Groups[0].Values[0].GetPackets())
 	require.EqualValues(t, len(frame), first.Groups[0].Values[0].GetBytes())
-	config.Metadata = "changed"
+	config.Metadata = new("changed")
 	_, err = client.UpdateModuleConfig(ctx, &pb.UpdateModuleConfigRequest{Config: config, ExpectedToken: module.Accepted.Token})
 	require.NoError(t, err)
 	second := vsPage(first.End.NextCursor)

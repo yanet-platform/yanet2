@@ -158,7 +158,7 @@ func checkGenerationWrap(t *testing.T, detach bool) {
 	current.Gen = math.MaxUint64
 	previous = read(pb.Adoption_ADOPTION_ADOPTED, true, initial+1)
 	update := &pb.UpdateModuleConfigRequest{
-		Config:              &pb.ModuleConfig{Name: "test", Services: &pb.ServiceList{}, Metadata: "changed"},
+		Config:              &pb.ModuleConfig{Name: "test", Services: &pb.ServiceList{}, Metadata: new("changed")},
 		ExpectedToken:       expectedToken,
 		ExpectedPublication: before,
 		AdmitBeforeMs:       new(uint64(math.MaxUint64)),

@@ -52,7 +52,7 @@ func Test_L3BModule_VIPCounterPeriod(t *testing.T) {
 	update := func(metadata string, members ...*pb.ObjectRef) {
 		t.Helper()
 		restore := len(config.Services.GetMembers()) == 0 && len(members) != 0
-		config.Metadata, config.Services = metadata, checkedService(t, client, service.Parent, members...)
+		config.Metadata, config.Services = new(metadata), checkedService(t, client, service.Parent, members...)
 		request := &pb.UpdateModuleConfigRequest{Config: config, ExpectedToken: token}
 		if restore {
 			_, err := client.UpdateModuleConfig(ctx, request)

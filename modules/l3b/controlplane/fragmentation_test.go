@@ -120,7 +120,7 @@ func Test_ModulePublisher_FragmentedArena(t *testing.T) {
 			generation, err := instance.Pin()
 			require.NoError(t, err)
 			defer generation.Release()
-			service.Metadata = "updated"
+			service.Metadata = new("updated")
 			request := &pb.UpdateVirtualServiceRequest{Vs: service, ExpectedToken: before.GetAccepted().GetToken()}
 
 			// Reserve one intact block for the retry and leave alternating holes.

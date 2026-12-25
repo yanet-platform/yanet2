@@ -39,7 +39,7 @@ func Test_L3BModule_ResizeSessionsThroughGateway(t *testing.T) {
 	service, _, _, err := pb.DecodeVirtualServiceExport(fixture.Export)
 	require.NoError(t, err)
 	service.Parent.Incarnation = parent.GetAccepted().GetIncarnation()
-	service.Metadata = "preserve across growth"
+	service.Metadata = new("preserve across growth")
 	service.MaxSessionSlots = new(uint32(1024))
 	name := service.Name
 	created, err := client.CreateVirtualService(ctx, &pb.CreateVirtualServiceRequest{
@@ -48,7 +48,7 @@ func Test_L3BModule_ResizeSessionsThroughGateway(t *testing.T) {
 	require.NoError(t, err)
 	original := created.GetAccepted()
 	ref := &pb.ObjectRef{Name: name, Incarnation: original.GetIncarnation()}
-	config := &pb.ModuleConfig{Name: "test", Services: checkedService(t, client, service.Parent, ref), Metadata: "bound"}
+	config := &pb.ModuleConfig{Name: "test", Services: checkedService(t, client, service.Parent, ref), Metadata: new("bound")}
 	bound, err := client.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequest{Config: config, Permit: prepare(pb.Kind_KIND_MODULE_CONFIG, config.Name)})
 	require.NoError(t, err)
 	confirmed := proto.CloneOf(config)
