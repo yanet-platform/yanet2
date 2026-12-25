@@ -33,10 +33,46 @@ func l3bGatewayConfig(t *testing.T, machine *framework.TestFramework) string {
       permissions:
         - "/controlplane.ynpb.v1.Gateway/ListServices"
         - "/modules.blackhole.controlplane.blackholepb.v1.BlackholeService/*"
-        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/*"
         - "/modules.unrdup.controlplane.unrduppb.v1.UnrdupService/*"
         - "/controlplane.ynpb.v1.CountersService/ByTags"
   users:
+    - username: acl-operator
+      permissions:
+        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/GetService"
+        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/GetServiceStatus"
+        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/ApplyServicePolicy"
+        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/ListServices"
+    - username: l3b-operator
+      permissions:
+        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/PrepareCreate"
+        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/CreateVirtualService"
+        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/UpdateVirtualService"
+        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/RetireVirtualService"
+        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/DeleteVirtualService"
+        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/ListVirtualServices"
+        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/CreateModuleConfig"
+        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/UpdateModuleConfig"
+        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/ListModuleConfigs"
+        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/UpdateRealServerState"
+        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/UpdateRealServerWeight"
+        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/GetVirtualService"
+        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/ListSessions"
+        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/GetModuleConfig"
+        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/ResizeVirtualServiceSessions"
+        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/DeleteModuleConfig"
+        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/GetVirtualServiceStatus"
+        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/GetModuleConfigStatus"
+        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/CreateService"
+        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/UpdateService"
+        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/DeleteService"
+        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/ListServices"
+        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/GetService"
+        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/GetServiceStatus"
+        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/OpenHealthStream"
+        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/SubmitHealthView"
+        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/SubmitHealthDelta"
+        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/HeartbeatHealth"
+        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/GetHealthOutcome"
     - username: anonymous
       permissions:
         - "/controlplane.ynpb.v1.ReadinessService/*"
