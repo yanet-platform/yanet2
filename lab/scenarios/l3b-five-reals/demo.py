@@ -32,9 +32,11 @@ def cli(*args, document=None):
 
 
 def create(kind, name, document=None):
-    permit = cli('prepare-create', kind, name)
+    operator = ('--endpoint', 'grpcs://127.0.0.1:9443', '--ca', '/run/l3b/ca.pem',
+                '--client-cert', '/run/l3b/l3b-operator.pem', '--client-key', '/run/l3b/l3b-operator.key')
+    permit = cli('prepare-create', kind, name, *operator)
     command = 'vs' if kind == 'virtual-service' else kind
-    cli(command, 'create', '--name', name, '--permit', permit['permit'], document=document)
+    cli(command, 'create', '--name', name, '--permit', permit['permit'], *operator, document=document)
     return {'name': name, 'incarnation': permit['planned_incarnation']}
 
 
