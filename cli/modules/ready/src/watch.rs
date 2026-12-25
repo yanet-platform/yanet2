@@ -16,7 +16,6 @@ use std::{
     time::SystemTime,
 };
 
-use readinesspb::pb::{ReadyRequest, ReadyResponse, Scope};
 use serde::Serialize;
 use tokio::{sync::mpsc, task::AbortHandle};
 use ync::{client::Connection, discovery, errors::Error, output};
@@ -24,6 +23,7 @@ use ync::{client::Connection, discovery, errors::Error, output};
 use crate::{
     Cmd, READINESS, ServiceReport, print_report, probe,
     render::{self, ServiceColumn, Transition},
+    rpc::{self, Scope},
 };
 
 /// Initial delay before a supervisor's first reconnect attempt, doubling on
@@ -413,26 +413,19 @@ async fn supervise(connection: Arc<Connection>, service: String, alias: String, 
     loop {
         let mut opened_this_attempt = false;
 
-        let result = connection
-            .invoke_server_stream::<ReadyRequest, ReadyResponse, _>(
-                "ready",
-                &service,
-                "Watch",
-                ReadyRequest { scopes: Vec::new() },
-                |resp: ReadyResponse| {
-                    if !opened_this_attempt {
-                        opened_this_attempt = true;
-                        backoff = INITIAL_BACKOFF;
+        let result = rpc::watch(&connection, &service, &[], |scopes| {
+            if !opened_this_attempt {
+                opened_this_attempt = true;
+                backoff = INITIAL_BACKOFF;
 
-                        if state.opened() {
-                            let _ = sender.send(Event::reattached(&service, &alias));
-                        }
-                    }
+                if state.opened() {
+                    let _ = sender.send(Event::reattached(&service, &alias));
+                }
+            }
 
-                    let _ = sender.send(Event::message(&service, &alias, resp.scopes));
-                },
-            )
-            .await;
+            let _ = sender.send(Event::message(&service, &alias, scopes));
+        })
+        .await;
 
         let message = stream_error_message(&result);
         let should_emit = if opened_this_attempt {
@@ -916,10 +909,11 @@ fn render_event(event: Event, aggregate: &mut Aggregate, scope_width: usize, ali
 
 #[cfg(test)]
 mod test {
-    use readinesspb::pb::State;
-
     use super::*;
-    use crate::fixtures::{failed_report, report, scope};
+    use crate::{
+        fixtures::{failed_report, report, scope},
+        rpc::State,
+    };
 
     #[test]
     fn grow_widths_widens_alias_width_from_a_service_event_and_never_shrinks_it() {
@@ -1070,7 +1064,7 @@ mod test {
     fn assign_alias_uses_the_derived_alias_when_no_collision() {
         let aliases = BTreeMap::new();
 
-        let alias = assign_alias("operators.forward.operatorpb.v1.ReadinessService", &aliases);
+        let alias = assign_alias("operators.forward.operatorfb.v1.ReadinessService", &aliases);
 
         assert_eq!("forward", alias);
     }
@@ -1079,13 +1073,13 @@ mod test {
     fn assign_alias_falls_back_to_the_fqn_on_collision() {
         let mut aliases = BTreeMap::new();
         aliases.insert(
-            "operators.route.operatorpb.v1.ReadinessService".to_owned(),
+            "operators.route.operatorfb.v1.ReadinessService".to_owned(),
             "route".to_owned(),
         );
 
-        let alias = assign_alias("operators.route.operatorpb.v2.ReadinessService", &aliases);
+        let alias = assign_alias("operators.route.operatorfb.v2.ReadinessService", &aliases);
 
-        assert_eq!("operators.route.operatorpb.v2.ReadinessService", alias);
+        assert_eq!("operators.route.operatorfb.v2.ReadinessService", alias);
     }
 
     #[test]
@@ -1096,17 +1090,17 @@ mod test {
         // against these already-rewritten values.
         let mut aliases = BTreeMap::new();
         aliases.insert(
-            "operators.route.operatorpb.v1.ReadinessService".to_owned(),
-            "operators.route.operatorpb.v1.ReadinessService".to_owned(),
+            "operators.route.operatorfb.v1.ReadinessService".to_owned(),
+            "operators.route.operatorfb.v1.ReadinessService".to_owned(),
         );
         aliases.insert(
-            "operators.route.operatorpb.v2.ReadinessService".to_owned(),
-            "operators.route.operatorpb.v2.ReadinessService".to_owned(),
+            "operators.route.operatorfb.v2.ReadinessService".to_owned(),
+            "operators.route.operatorfb.v2.ReadinessService".to_owned(),
         );
 
-        let alias = assign_alias("operators.route.operatorpb.v3.ReadinessService", &aliases);
+        let alias = assign_alias("operators.route.operatorfb.v3.ReadinessService", &aliases);
 
-        assert_eq!("operators.route.operatorpb.v3.ReadinessService", alias);
+        assert_eq!("operators.route.operatorfb.v3.ReadinessService", alias);
     }
 
     #[test]
@@ -1115,8 +1109,8 @@ mod test {
         // sweep that discovers them together, rather than picking two
         // synthetic names.
         let discovered = vec![
-            "operators.route.operatorpb.v1.ReadinessService".to_owned(),
-            "operators.route.neighbourpb.v1.ReadinessService".to_owned(),
+            "operators.route.operatorfb.v1.ReadinessService".to_owned(),
+            "operators.route.neighbourfb.v1.ReadinessService".to_owned(),
         ];
         let mut aliases = BTreeMap::new();
 

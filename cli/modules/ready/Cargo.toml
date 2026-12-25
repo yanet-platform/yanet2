@@ -10,12 +10,18 @@ workspace = true
 
 [dependencies]
 ync.workspace = true
-readinesspb.workspace = true
+flatbuffers.workspace = true
+tonic.workspace = true
 clap = { workspace = true, features = ["wrap_help"] }
 clap_complete.workspace = true
-prost-types.workspace = true
 serde = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
 colored.workspace = true
 chrono = "0.4"
 humantime.workspace = true
+
+[build-dependencies]
+ync-build.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

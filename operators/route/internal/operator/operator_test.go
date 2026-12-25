@@ -27,7 +27,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	"github.com/yanet-platform/yanet2/common/metricsfb/metricstest"
 	metricsfb "github.com/yanet-platform/yanet2/common/metricsfb/v1"
-	readinesspb "github.com/yanet-platform/yanet2/common/readinesspb/v1"
+	readinessfb "github.com/yanet-platform/yanet2/common/readinessfb/v1"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	"github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 	"github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
@@ -494,24 +494,22 @@ func Test_Operator_StaticResolution_ReadinessLifecycle(t *testing.T) {
 		}}
 
 		conn := runMemoryOperator(t, network, cfg)
-		readiness := operatorpb.NewReadinessServiceClient(conn)
+		readiness := operatorfb.NewReadinessServiceClient(conn)
 		expected := map[string][]neigh.HardwareRoute{
 			prefix.String(): {{
 				SourceMAC:      [6]byte{0x00, 0x11, 0x22, 0x33, 0x44, 0x55},
 				DestinationMAC: [6]byte{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF}, Device: "eth0",
 			}},
 		}
-		waitForState := func(state readinesspb.State, paths map[string][]neigh.HardwareRoute) {
+		waitForState := func(state readinessfb.State, paths map[string][]neigh.HardwareRoute) {
 			t.Helper()
 			settle()
-			response, err := readiness.Ready(requestContext(t), &readinesspb.ReadyRequest{
-				Scopes: []string{"fib:gw0:" + module},
-			}, grpc.WaitForReady(true))
+			response, err := readiness.Ready(requestContext(t), readinessfb.NewRequest("fib:gw0:"+module), grpc.WaitForReady(true))
 			require.NoError(t, err)
-			require.Len(t, response.GetScopes(), 1)
-			scope := response.GetScopes()[0]
-			require.Equal(t, "fib:gw0:"+module, scope.GetName())
-			require.Equal(t, state, scope.GetState())
+			require.Equal(t, 1, response.ScopesLength())
+			scope := response.UnPack().Scopes[0]
+			require.Equal(t, "fib:gw0:"+module, scope.Name)
+			require.Equal(t, state, scope.State)
 			if paths == nil {
 				writes, functionUpdates := gateway.receivedWrites()
 				require.Empty(t, writes)
@@ -521,16 +519,17 @@ func Test_Operator_StaticResolution_ReadinessLifecycle(t *testing.T) {
 				require.Equal(t, []string{module}, gateway.functionModules(cfg.Function.Name.Unwrap()))
 			}
 		}
-		waitForState(readinesspb.State_STATE_NOT_READY, nil)
-		response, err := readiness.Ready(requestContext(t), &readinesspb.ReadyRequest{Scopes: []string{"fib:gw0:" + module}})
+		waitForState(readinessfb.StateSTATE_NOT_READY, nil)
+		response, err := readiness.Ready(requestContext(t), readinessfb.NewRequest("fib:gw0:"+module))
 		require.NoError(t, err)
-		require.Len(t, response.GetScopes(), 1)
-		require.Len(t, response.GetScopes()[0].GetReasons(), 1)
-		reason := response.GetScopes()[0].GetReasons()[0]
-		require.Equal(t, "APPLY_FAILED", reason.GetCode())
-		require.Contains(t, reason.GetMessage(), "gw0")
-		require.Contains(t, reason.GetMessage(), module)
-		require.Contains(t, reason.GetMessage(), prefix.String())
+		require.Equal(t, 1, response.ScopesLength())
+		reasons := response.UnPack().Scopes[0].Reasons
+		require.Len(t, reasons, 1)
+		reason := reasons[0]
+		require.Equal(t, "APPLY_FAILED", reason.Code)
+		require.Contains(t, reason.Message, "gw0")
+		require.Contains(t, reason.Message, module)
+		require.Contains(t, reason.Message, prefix.String())
 
 		neighbours := operatorpb.NewNeighbourServiceClient(conn)
 		publication := &operatorpb.SwapNeighboursRequest{
@@ -546,14 +545,14 @@ func Test_Operator_StaticResolution_ReadinessLifecycle(t *testing.T) {
 			Table: "static", Entries: publication.GetEntries(),
 		})
 		require.NoError(t, err)
-		waitForState(readinesspb.State_STATE_READY, expected)
+		waitForState(readinessfb.StateSTATE_READY, expected)
 
 		_, err = neighbours.SwapNeighbours(requestContext(t), &operatorpb.SwapNeighboursRequest{Table: "static"})
 		require.NoError(t, err)
-		waitForState(readinesspb.State_STATE_DEGRADED, expected)
+		waitForState(readinessfb.StateSTATE_DEGRADED, expected)
 		_, err = neighbours.SwapNeighbours(requestContext(t), publication)
 		require.NoError(t, err)
-		waitForState(readinesspb.State_STATE_READY, expected)
+		waitForState(readinessfb.StateSTATE_READY, expected)
 
 		wirePrefix, err := commonpb.NewIPPrefixFromPrefix(prefix)
 		require.NoError(t, err)
@@ -564,7 +563,7 @@ func Test_Operator_StaticResolution_ReadinessLifecycle(t *testing.T) {
 			SourceId:     operatorpb.RouteSourceID_ROUTE_SOURCE_ID_STATIC, DoFlush: true,
 		})
 		require.NoError(t, err)
-		waitForState(readinesspb.State_STATE_DEGRADED, expected)
+		waitForState(readinessfb.StateSTATE_DEGRADED, expected)
 		publication.Entries[0].LinkAddr = commonpb.NewMACAddressEUI48([6]byte{2, 0, 0, 0, 0, 42})
 		_, err = neighbours.SwapNeighbours(requestContext(t), publication)
 		require.NoError(t, err)
@@ -576,7 +575,7 @@ func Test_Operator_StaticResolution_ReadinessLifecycle(t *testing.T) {
 			SourceId:     operatorpb.RouteSourceID_ROUTE_SOURCE_ID_STATIC, DoFlush: true,
 		})
 		require.NoError(t, err)
-		waitForState(readinesspb.State_STATE_READY, expected)
+		waitForState(readinessfb.StateSTATE_READY, expected)
 	})
 }
 
@@ -599,7 +598,7 @@ func Test_Operator_StaticResolution_IndependentGateways(t *testing.T) {
 		config.Reconcile.Interval = xcfg.MustNonZero(time.Hour)
 		connection := runMemoryOperator(t, network, config)
 		neighbours := operatorpb.NewNeighbourServiceClient(connection)
-		readiness := operatorpb.NewReadinessServiceClient(connection)
+		readiness := operatorfb.NewReadinessServiceClient(connection)
 		metrics := operatorfb.NewMetricsServiceClient(connection)
 		first := entryRequest("192.0.2.1", [6]byte{2, 0, 0, 0, 0, 1}, "eth0").GetEntries()
 		second := entryRequest("192.0.2.2", [6]byte{2, 0, 0, 0, 0, 2}, "eth1").GetEntries()
@@ -609,29 +608,29 @@ func Test_Operator_StaticResolution_IndependentGateways(t *testing.T) {
 		for idx, tc := range []struct {
 			name        string
 			entries     []*operatorpb.NeighbourEntry
-			state       readinesspb.State
+			state       readinessfb.State
 			firstReady  bool
 			destination [6]byte
 		}{
 			{
 				name: "only second gateway resolves", entries: second,
-				state: readinesspb.State_STATE_NOT_READY, destination: [6]byte{2, 0, 0, 0, 0, 2},
+				state: readinessfb.StateSTATE_NOT_READY, destination: [6]byte{2, 0, 0, 0, 0, 2},
 			},
 			{
 				name: "healthy gateway updates its destination while first remains unresolved", entries: changedSecond,
-				state: readinesspb.State_STATE_NOT_READY, destination: [6]byte{2, 0, 0, 0, 0, 22},
+				state: readinessfb.StateSTATE_NOT_READY, destination: [6]byte{2, 0, 0, 0, 0, 22},
 			},
 			{
 				name: "first gateway recovers", entries: append(first, changedSecond...),
-				state: readinesspb.State_STATE_READY, firstReady: true, destination: [6]byte{2, 0, 0, 0, 0, 22},
+				state: readinessfb.StateSTATE_READY, firstReady: true, destination: [6]byte{2, 0, 0, 0, 0, 22},
 			},
 			{
 				name: "first gateway loses its last local path", entries: changedSecond,
-				state: readinesspb.State_STATE_DEGRADED, destination: [6]byte{2, 0, 0, 0, 0, 22},
+				state: readinessfb.StateSTATE_DEGRADED, destination: [6]byte{2, 0, 0, 0, 0, 22},
 			},
 			{
 				name: "healthy gateway updates its destination while first remains degraded", entries: latestSecond,
-				state: readinesspb.State_STATE_DEGRADED, destination: [6]byte{2, 0, 0, 0, 0, 33},
+				state: readinessfb.StateSTATE_DEGRADED, destination: [6]byte{2, 0, 0, 0, 0, 33},
 			},
 		} {
 			t.Logf("step %d: %s", idx+1, tc.name)
@@ -641,14 +640,14 @@ func Test_Operator_StaticResolution_IndependentGateways(t *testing.T) {
 			require.NoError(t, err)
 			settle()
 			ctx := requestContext(t)
-			response, err := readiness.Ready(ctx, &readinesspb.ReadyRequest{})
+			response, err := readiness.Ready(ctx, readinessfb.NewRequest())
 			require.NoError(t, err)
-			states := map[string]readinesspb.State{}
-			for _, scope := range response.GetScopes() {
-				states[scope.GetName()] = scope.GetState()
+			states := map[string]readinessfb.State{}
+			for _, scope := range response.UnPack().Scopes {
+				states[scope.Name] = scope.State
 			}
 			require.Equal(t, tc.state, states["fib:gw0:route0"])
-			require.Equal(t, readinesspb.State_STATE_READY, states["fib:gw1:route0"])
+			require.Equal(t, readinessfb.StateSTATE_READY, states["fib:gw1:route0"])
 			firstPaths := map[string][]neigh.HardwareRoute{}
 			if tc.firstReady || firstRequest != nil {
 				firstPaths["10.10.0.0/24"] = []neigh.HardwareRoute{{
@@ -703,15 +702,13 @@ func Test_Operator_StaticResolution_IndependentGateways(t *testing.T) {
 		for _, gateway := range []string{"gw0", "gw1"} {
 			requireFIBClassifications(t, collected, gateway, "route0", 0, 0)
 		}
-		readinessResponse, err := readiness.Ready(ctx, &readinesspb.ReadyRequest{
-			Scopes: []string{"fib:gw0:route0", "fib:gw1:route0"},
-		})
+		readinessResponse, err := readiness.Ready(ctx, readinessfb.NewRequest("fib:gw0:route0", "fib:gw1:route0"))
 		require.NoError(t, err)
-		require.Len(t, readinessResponse.GetScopes(), 2)
-		for _, scope := range readinessResponse.GetScopes() {
-			require.Equal(t, readinesspb.State_STATE_DEGRADED, scope.GetState())
-			require.Len(t, scope.GetReasons(), 1)
-			require.Contains(t, scope.GetReasons()[0].GetMessage(), "no route records")
+		require.Equal(t, 2, readinessResponse.ScopesLength())
+		for _, scope := range readinessResponse.UnPack().Scopes {
+			require.Equal(t, readinessfb.StateSTATE_DEGRADED, scope.State)
+			require.Len(t, scope.Reasons, 1)
+			require.Contains(t, scope.Reasons[0].Message, "no route records")
 		}
 		require.True(t, proto.Equal(firstRequest, firstGateway.lastFIBRequest()))
 		require.True(t, proto.Equal(secondRequest, secondGateway.lastFIBRequest()))
@@ -746,10 +743,10 @@ func Test_Operator_ExternalNeighbours_RefreshesAcceptedObservations(t *testing.T
 				time.Sleep(time.Second)
 				publisher.Publish(t, tc.entries)
 				current := publisher.ReadScope(t)
-				require.Equal(t, readinesspb.State_STATE_READY, current.GetState())
-				require.True(t, current.GetObservedAt().AsTime().After(previous.GetObservedAt().AsTime()),
+				require.Equal(t, readinessfb.StateSTATE_READY, current.State)
+				require.True(t, current.ObservedAt.AsTime().After(previous.ObservedAt.AsTime()),
 					"accepted publication must advance its observation timestamp")
-				require.True(t, proto.Equal(previous.GetLastTransitionTime(), current.GetLastTransitionTime()),
+				require.Equal(t, previous.LastTransitionTime, current.LastTransitionTime,
 					"a fresh observation must not create a state transition")
 			})
 		})
@@ -788,7 +785,7 @@ func Test_Operator_ExternalNeighbours_RefusedPublicationKeepsObservation(t *test
 				defer cancel()
 				_, err := publisher.Neighbours.SwapNeighbours(ctx, tc.request)
 				require.Equal(t, tc.code, status.Code(err))
-				require.True(t, proto.Equal(previous, publisher.ReadScope(t)),
+				require.Equal(t, previous, publisher.ReadScope(t),
 					"a refused publication must not refresh readiness")
 			})
 		})
@@ -799,7 +796,7 @@ func Test_Operator_ExternalNeighbours_RefusedPublicationKeepsObservation(t *test
 // neighbour table publisher an external publisher owns on it.
 type neighbourPublisher struct {
 	Neighbours operatorpb.NeighbourServiceClient
-	readiness  operatorpb.ReadinessServiceClient
+	readiness  *operatorfb.ReadinessServiceClient
 }
 
 // startNeighbourPublisher runs an operator in the bubble and creates the
@@ -821,15 +818,15 @@ func startNeighbourPublisher(t *testing.T) *neighbourPublisher {
 	connection := runMemoryOperator(t, network, config)
 	publisher := &neighbourPublisher{
 		Neighbours: operatorpb.NewNeighbourServiceClient(connection),
-		readiness:  operatorpb.NewReadinessServiceClient(connection),
+		readiness:  operatorfb.NewReadinessServiceClient(connection),
 	}
 
 	previous := publisher.ReadScope(t)
-	require.Equal(t, readinesspb.State_STATE_READY, previous.GetState())
+	require.Equal(t, readinessfb.StateSTATE_READY, previous.State)
 	time.Sleep(time.Second)
 	_, err := publisher.Neighbours.CreateTable(requestContext(t), &operatorpb.CreateNeighbourTableRequest{Name: "publisher"})
 	require.NoError(t, err)
-	require.True(t, proto.Equal(previous, publisher.ReadScope(t)), "table metadata is not an observation")
+	require.Equal(t, previous, publisher.ReadScope(t), "table metadata is not an observation")
 
 	return publisher
 }
@@ -847,13 +844,13 @@ func (m *neighbourPublisher) Publish(t *testing.T, entries []*operatorpb.Neighbo
 }
 
 // ReadScope returns the neighbours readiness scope.
-func (m *neighbourPublisher) ReadScope(t *testing.T) *readinesspb.Scope {
+func (m *neighbourPublisher) ReadScope(t *testing.T) *readinessfb.ScopeT {
 	t.Helper()
 
-	response, err := m.readiness.Ready(requestContext(t), &readinesspb.ReadyRequest{}, grpc.WaitForReady(true))
+	response, err := m.readiness.Ready(requestContext(t), readinessfb.NewRequest(), grpc.WaitForReady(true))
 	require.NoError(t, err)
-	for _, scope := range response.GetScopes() {
-		if scope.GetName() == "neighbours" {
+	for _, scope := range response.UnPack().Scopes {
+		if scope.Name == "neighbours" {
 			return scope
 		}
 	}
@@ -926,12 +923,10 @@ func Test_Operator_MPLS_LoopApartFromL3(t *testing.T) {
 		require.Greater(t, len(writes), len(fibWrites), "an L3 flush must republish the FIB")
 		require.Len(t, gateway.receivedMPLSTables(), 1, "an L3 flush must not republish the MPLS table")
 
-		response, err := operatorpb.NewReadinessServiceClient(connection).Ready(requestContext(t), &readinesspb.ReadyRequest{
-			Scopes: []string{"mpls:gw0"},
-		})
+		response, err := operatorfb.NewReadinessServiceClient(connection).Ready(requestContext(t), readinessfb.NewRequest("mpls:gw0"))
 		require.NoError(t, err)
-		require.Len(t, response.GetScopes(), 1)
-		require.Equal(t, readinesspb.State_STATE_READY, response.GetScopes()[0].GetState())
+		require.Equal(t, 1, response.ScopesLength())
+		require.Equal(t, readinessfb.StateSTATE_READY, response.UnPack().Scopes[0].State)
 
 		_, err = feed.CloseAndRecv()
 		require.NoError(t, err)
@@ -1042,13 +1037,11 @@ func Test_Operator_MPLS_LastRouteWithdrawnKeepsTable(t *testing.T) {
 				}},
 			}
 		}
-		mplsState := func() readinesspb.State {
-			response, err := operatorpb.NewReadinessServiceClient(connection).Ready(requestContext(t), &readinesspb.ReadyRequest{
-				Scopes: []string{"mpls:gw0"},
-			})
+		mplsState := func() readinessfb.State {
+			response, err := operatorfb.NewReadinessServiceClient(connection).Ready(requestContext(t), readinessfb.NewRequest("mpls:gw0"))
 			require.NoError(t, err)
-			require.Len(t, response.GetScopes(), 1)
-			return response.GetScopes()[0].GetState()
+			require.Equal(t, 1, response.ScopesLength())
+			return response.UnPack().Scopes[0].State
 		}
 
 		feed, err := operatorpb.NewRouteServiceClient(connection).FeedRIB(t.Context())
@@ -1059,13 +1052,13 @@ func Test_Operator_MPLS_LastRouteWithdrawnKeepsTable(t *testing.T) {
 		tables := gateway.receivedMPLSTables()
 		require.Len(t, tables, 1)
 		require.Len(t, tables[0].GetRules(), 1)
-		require.Equal(t, readinesspb.State_STATE_READY, mplsState())
+		require.Equal(t, readinessfb.StateSTATE_READY, mplsState())
 
 		require.NoError(t, feed.Send(vpnRoute(true)))
 		require.NoError(t, feed.Send(&operatorpb.FeedRIBRequest{Name: "route0"}))
 		settle()
 		require.Len(t, gateway.receivedMPLSTables(), 1, "an empty MPLS table must not be published")
-		require.NotEqual(t, readinesspb.State_STATE_READY, mplsState())
+		require.NotEqual(t, readinessfb.StateSTATE_READY, mplsState())
 
 		_, err = feed.CloseAndRecv()
 		require.NoError(t, err)
@@ -1130,10 +1123,10 @@ func Test_Operator_MPLS_DisabledWithoutSources(t *testing.T) {
 			require.NotEqual(t, netip.MustParsePrefix("10.0.0.0/24"), shownPrefix, "the VPN route must stay out of the L3 RIB")
 		}
 
-		readiness, err := operatorpb.NewReadinessServiceClient(connection).Ready(requestContext(t), &readinesspb.ReadyRequest{})
+		readiness, err := operatorfb.NewReadinessServiceClient(connection).Ready(requestContext(t), readinessfb.NewRequest())
 		require.NoError(t, err)
-		for _, scope := range readiness.GetScopes() {
-			require.NotEqual(t, "mpls:gw0", scope.GetName())
+		for _, scope := range readiness.UnPack().Scopes {
+			require.NotEqual(t, "mpls:gw0", scope.Name)
 		}
 
 		_, err = feed.CloseAndRecv()

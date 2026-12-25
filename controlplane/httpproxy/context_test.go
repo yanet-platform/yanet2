@@ -13,9 +13,9 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
-	readinesspb "github.com/yanet-platform/yanet2/common/readinesspb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/httpproxy"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
 )
 
 // ctxObservation is what a probe handler saw once the context it was given
@@ -39,15 +39,15 @@ func (m *workersProbeServer) Workers(ctx context.Context, _ *ynpb.WorkerCounters
 	return nil, ctx.Err()
 }
 
-// watchProbeServer blocks ReadinessService.Watch on the stream context,
+// recordsProbeServer blocks RingService.ReadRecords on the stream context,
 // signaling entry and then publishing the context's terminal state.
-type watchProbeServer struct {
-	ynpb.UnimplementedReadinessServiceServer
+type recordsProbeServer struct {
+	ringpb.UnimplementedRingServiceServer
 	entered chan struct{}
 	results chan ctxObservation
 }
 
-func (m *watchProbeServer) Watch(_ *readinesspb.ReadyRequest, stream ynpb.ReadinessService_WatchServer) error {
+func (m *recordsProbeServer) ReadRecords(request *ringpb.ReadRecordsRequest, stream ringpb.RingService_ReadRecordsServer) error {
 	ctx := stream.Context()
 	m.entered <- struct{}{}
 	<-ctx.Done()
@@ -134,11 +134,7 @@ func TestServeHTTP_ClientAbortPropagatesToBackendCtx(t *testing.T) {
 }
 
 // TestServeHTTP_ClientAbortPropagatesToBackendCtx_Streaming verifies that
-// aborting an in-flight server-streaming HTTP request cancels the backend
-// gRPC handler's context, covering handleServerStreaming's own r.Context()
-// use alongside the unary path above. ReadinessService.Watch is the
-// server-streaming RPC already used as the streaming fixture elsewhere in
-// this package.
+// aborting an HTTP stream cancels the backend gRPC handler's context.
 func TestServeHTTP_ClientAbortPropagatesToBackendCtx_Streaming(t *testing.T) {
 	t.Parallel()
 
@@ -149,7 +145,7 @@ func TestServeHTTP_ClientAbortPropagatesToBackendCtx_Streaming(t *testing.T) {
 	results := make(chan ctxObservation, 1)
 
 	grpcServer := grpc.NewServer()
-	ynpb.RegisterReadinessServiceServer(grpcServer, &watchProbeServer{entered: entered, results: results})
+	ringpb.RegisterRingServiceServer(grpcServer, &recordsProbeServer{entered: entered, results: results})
 	go func() { _ = grpcServer.Serve(listener) }()
 	t.Cleanup(grpcServer.Stop)
 
@@ -166,7 +162,7 @@ func TestServeHTTP_ClientAbortPropagatesToBackendCtx_Streaming(t *testing.T) {
 
 	req, err := http.NewRequestWithContext(
 		reqCtx, http.MethodPost,
-		server.URL+"/api"+ynpb.ReadinessService_Watch_FullMethodName,
+		server.URL+"/api"+ringpb.RingService_ReadRecords_FullMethodName,
 		strings.NewReader("{}"),
 	)
 	require.NoError(t, err)

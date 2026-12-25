@@ -9,7 +9,7 @@ use http::HeaderValue;
 use tonic::{IntoStreamingRequest, Request, Response, Status, body::Body};
 use tower::BoxError;
 
-use super::{BoxFuture, BytesCodec, Client, Decode, Encode, Method, Streaming, decode_response};
+use super::{BoxFuture, BytesCodec, Client, Decode, Encode, Method, Streaming, Target, decode_response};
 
 #[derive(Clone)]
 pub struct FlatBuffers;
@@ -175,7 +175,9 @@ impl Client {
         method: &'static Method,
     ) -> BoxFuture<'_, Result<Response<Bytes>, Status>> {
         Box::pin(async move {
-            let path = self.prepare(request.extensions_mut(), method).await?;
+            let path = self
+                .prepare(request.extensions_mut(), Target::Generated(method))
+                .await?;
 
             self.grpc.client_streaming(request, path, BytesCodec).await
         })
@@ -187,7 +189,9 @@ impl Client {
         method: &'static Method,
     ) -> BoxFuture<'_, Result<Response<tonic::Streaming<Bytes>>, Status>> {
         Box::pin(async move {
-            let path = self.prepare(request.extensions_mut(), method).await?;
+            let path = self
+                .prepare(request.extensions_mut(), Target::Generated(method))
+                .await?;
 
             self.grpc.streaming(request, path, BytesCodec).await
         })

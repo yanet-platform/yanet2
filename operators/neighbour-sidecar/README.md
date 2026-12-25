@@ -54,7 +54,7 @@ probes. The announcer evaluates forwarding readiness through the YANET gRPC
 readiness APIs. A running sidecar or an acknowledged neighbour update alone does
 not establish that FIB application or forwarding has completed.
 
-The sidecar exposes `operators.neighbour_sidecar.operatorpb.v1.ReadinessService`
+The sidecar exposes `operators.neighbour_sidecar.operatorfb.v1.ReadinessService`
 with the shared YANET `Ready` and `Watch` messages on `server.endpoint`, defaulting
 to `[::]:9903`. The common environment override is `YANET_SERVER_ENDPOINT`.
 The server uses the common operator lifecycle and does not register with gateways;

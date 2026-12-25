@@ -40,13 +40,14 @@ import (
 
 	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/common/go/operator"
+	"github.com/yanet-platform/yanet2/common/go/readiness"
 	"github.com/yanet-platform/yanet2/common/go/testutils/tlscert"
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	"github.com/yanet-platform/yanet2/common/go/xflatbuffers/testdata/messages"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/common/metricsfb/metricstest"
 	metricsfb "github.com/yanet-platform/yanet2/common/metricsfb/v1"
-	readinesspb "github.com/yanet-platform/yanet2/common/readinesspb/v1"
+	readinessfb "github.com/yanet-platform/yanet2/common/readinessfb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/gateway"
 	"github.com/yanet-platform/yanet2/controlplane/internal/auth/sshcert"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
@@ -865,38 +866,20 @@ func NewTestListener(t *testing.T) net.Listener {
 	return listener
 }
 
-// ynpbReadinessServiceName is the full name the readiness service is
-// registered under.
-var ynpbReadinessServiceName = ynpb.ReadinessService_ServiceDesc.ServiceName
+var ynfbReadinessServiceName = ynfb.ReadinessService_ServiceDesc.ServiceName
 
-// blockingReadinessService is a fake Service whose Watch handler blocks on
-// the stream context instead of returning, reproducing a server-streaming
-// RPC that only ends once the client disconnects.
-type blockingReadinessService struct {
-	ynpb.UnimplementedReadinessServiceServer
-}
+// blockingReadinessService keeps a stream open until its caller disconnects.
+type blockingReadinessService struct{}
 
 func (m *blockingReadinessService) Name() string     { return "blocking-readiness" }
 func (m *blockingReadinessService) Endpoint() string { return "" }
 
 func (m *blockingReadinessService) ServicesNames() []string {
-	return []string{ynpbReadinessServiceName}
+	return []string{ynfbReadinessServiceName}
 }
 
 func (m *blockingReadinessService) RegisterService(server *grpc.Server) {
-	ynpb.RegisterReadinessServiceServer(server, m)
-}
-
-func (m *blockingReadinessService) Watch(
-	req *readinesspb.ReadyRequest,
-	stream ynpb.ReadinessService_WatchServer,
-) error {
-	if err := stream.Send(&readinesspb.ReadyResponse{}); err != nil {
-		return err
-	}
-
-	<-stream.Context().Done()
-	return stream.Context().Err()
+	ynfb.RegisterReadinessServiceServer(server, readiness.NewService(readiness.NewTracker(nil)))
 }
 
 // watchUntilOpen retries opening a ReadinessService.Watch stream and
@@ -912,14 +895,15 @@ func (m *blockingReadinessService) Watch(
 func watchUntilOpen(
 	t *testing.T,
 	ctx context.Context,
-	client ynpb.ReadinessServiceClient,
-) ynpb.ReadinessService_WatchClient {
+	client *ynfb.ReadinessServiceClient,
+	options ...grpc.CallOption,
+) grpc.ServerStreamingClient[readinessfb.ReadyResponse] {
 	t.Helper()
 
-	var stream ynpb.ReadinessService_WatchClient
+	var stream grpc.ServerStreamingClient[readinessfb.ReadyResponse]
 	require.Eventually(t, func() bool {
 		var watchErr error
-		stream, watchErr = client.Watch(ctx, &readinesspb.ReadyRequest{})
+		stream, watchErr = client.Watch(ctx, readinessfb.NewRequest(), options...)
 		if watchErr != nil {
 			return false
 		}
@@ -959,7 +943,7 @@ func TestGateway_Run_ShutsDownWithOpenStream(t *testing.T) {
 	// The stream is deliberately left open: the client never calls
 	// CloseSend or cancels its context, matching the reproduction where an
 	// open readiness watch wedges GracefulStop forever.
-	_ = watchUntilOpen(t, t.Context(), ynpb.NewReadinessServiceClient(conn))
+	_ = watchUntilOpen(t, t.Context(), ynfb.NewReadinessServiceClient(conn))
 
 	cancel()
 
@@ -998,22 +982,22 @@ func TestGateway_Run_DrainsReadinessOnShutdown(t *testing.T) {
 	conn, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
-	readinessClient := ynpb.NewReadinessServiceClient(conn)
+	readinessClient := ynfb.NewReadinessServiceClient(conn)
 	require.Eventually(t, func() bool {
-		resp, readyErr := readinessClient.Ready(t.Context(), &readinesspb.ReadyRequest{})
+		resp, readyErr := readinessClient.Ready(t.Context(), readinessfb.NewRequest())
 		if readyErr != nil {
 			return false
 		}
-		if len(resp.GetScopes()) != 1 {
+		if resp.ScopesLength() != 1 {
 			return false
 		}
-		return resp.GetScopes()[0].GetState() == readinesspb.State_STATE_READY
+		return resp.UnPack().Scopes[0].State == readinessfb.StateSTATE_READY
 	}, 5*time.Second, 50*time.Millisecond, "gateway did not become ready")
 
 	watchCtx, watchCancel := context.WithCancel(t.Context())
 	t.Cleanup(watchCancel)
 
-	stream := watchUntilOpen(t, watchCtx, ynpb.NewReadinessServiceClient(conn))
+	stream := watchUntilOpen(t, watchCtx, ynfb.NewReadinessServiceClient(conn))
 
 	cancel()
 
@@ -1021,7 +1005,7 @@ func TestGateway_Run_DrainsReadinessOnShutdown(t *testing.T) {
 	// drain reached subscribers while the server was still serving: with
 	// the drain moved past the stop, this stream would instead only see
 	// the connection drop once GracefulStop's grace period expires.
-	drained := make(chan *readinesspb.ReadyResponse, 1)
+	drained := make(chan *readinessfb.ReadyResponse, 1)
 	go func() {
 		resp, recvErr := stream.Recv()
 		if recvErr == nil {
@@ -1031,11 +1015,11 @@ func TestGateway_Run_DrainsReadinessOnShutdown(t *testing.T) {
 
 	select {
 	case resp := <-drained:
-		require.Len(t, resp.GetScopes(), 1)
-		scope := resp.GetScopes()[0]
-		require.Equal(t, readinesspb.State_STATE_NOT_READY, scope.GetState())
-		require.Len(t, scope.GetReasons(), 1)
-		require.Equal(t, "SHUTTING_DOWN", scope.GetReasons()[0].GetCode())
+		require.Equal(t, 1, resp.ScopesLength())
+		scope := resp.UnPack().Scopes[0]
+		require.Equal(t, readinessfb.StateSTATE_NOT_READY, scope.State)
+		require.Len(t, scope.Reasons, 1)
+		require.Equal(t, "SHUTTING_DOWN", scope.Reasons[0].Code)
 	case <-time.After(5 * time.Second):
 		t.Fatal("readiness watch did not observe a shutting-down state before the server stopped")
 	}
@@ -2051,7 +2035,7 @@ func Test_Gateway_HTTPProxy_KeepsLoopbackWhenTakeoverIsRejected(t *testing.T) {
 	for _, service := range []string{
 		ynpb.Gateway_ServiceDesc.ServiceName,
 		ynpb.AuthService_ServiceDesc.ServiceName,
-		ynpb.ReadinessService_ServiceDesc.ServiceName,
+		ynfb.ReadinessService_ServiceDesc.ServiceName,
 		ynfb.MetricsService_ServiceDesc.ServiceName,
 		ynfb.PortMetricsService_ServiceDesc.ServiceName,
 	} {

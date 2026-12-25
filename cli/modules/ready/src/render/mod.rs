@@ -12,13 +12,12 @@ mod watch;
 use std::time::SystemTime;
 
 use colored::Colorize;
-use readinesspb::pb::{Reason, Scope, State};
 use ync::{
     display::{self, Mark},
-    humanfmt, output,
+    output,
 };
 
-use self::age::is_stale;
+use self::age::{format_age, is_stale};
 pub use self::{
     layout::name_width,
     watch::{
@@ -26,6 +25,7 @@ pub use self::{
         print_transition_line, record_transition,
     },
 };
+use crate::rpc::{Reason, Scope, State};
 
 /// Fixed width of the state label cell (`len("NOT_READY")`).
 const STATE_WIDTH: usize = 9;
@@ -187,10 +187,10 @@ fn print_scope_row(
     colored: bool,
     wrap_width: Option<usize>,
 ) {
-    let state = State::try_from(scope.state).unwrap_or_default();
+    let state = scope.state;
     let (mark, label_cell) = state_cells(state, colored);
     let name = format!("{:<width$}", scope.name, width = name_width);
-    let age = humanfmt::format_age(scope.last_transition_time.as_ref(), now);
+    let age = format_age(scope.last_transition_time.as_ref(), now);
     let time = time_cell(age.as_deref());
 
     let mut line = format!("{mark} {name} {label_cell} {time}");
@@ -201,7 +201,7 @@ fn print_scope_row(
         now,
         stale_multiple,
     ) {
-        let stale_age = humanfmt::format_age(scope.observed_at.as_ref(), now).unwrap_or_default();
+        let stale_age = format_age(scope.observed_at.as_ref(), now).unwrap_or_default();
         let tag = format!("stale {stale_age}");
         let tag = if colored {
             let (r, g, b) = STALE_TAG_COLOR;
@@ -332,7 +332,7 @@ fn summary_line(scopes: &[Scope], separator: &str) -> String {
     let mut unknown = 0usize;
 
     for scope in scopes {
-        match State::try_from(scope.state).unwrap_or_default() {
+        match scope.state {
             State::Ready => ready += 1,
             State::Degraded => degraded += 1,
             State::NotReady => not_ready += 1,

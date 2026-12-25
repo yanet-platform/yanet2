@@ -15,7 +15,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/operator"
 	"github.com/yanet-platform/yanet2/common/go/readiness"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
-	readinesspb "github.com/yanet-platform/yanet2/common/readinesspb/v1"
+	readinessfb "github.com/yanet-platform/yanet2/common/readinessfb/v1"
 	"github.com/yanet-platform/yanet2/operators/route/neigh"
 	operatorpb "github.com/yanet-platform/yanet2/operators/route/operatorpb/v1"
 )
@@ -114,7 +114,7 @@ func (m *Publisher) Apply(ctx context.Context, snapshot neigh.NexthopCacheView) 
 		}
 		cancel()
 		if err == nil {
-			m.tracker.Set(publicationScope, readinesspb.State_STATE_READY)
+			m.tracker.Set(publicationScope, readinessfb.StateSTATE_READY)
 			return nil
 		}
 		failures = errors.Join(failures, fmt.Errorf("gateway %q: %w", target.Name, err))

@@ -9,7 +9,8 @@ import (
 	"testing"
 	"time"
 
-	readinesspb "github.com/yanet-platform/yanet2/common/readinesspb/v1"
+	readinessfb "github.com/yanet-platform/yanet2/common/readinessfb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -21,7 +22,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	"github.com/yanet-platform/yanet2/devices/plain/controlplane"
 	plainpb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
 	"github.com/yanet-platform/yanet2/devices/trafgen/controlplane"
@@ -391,9 +391,10 @@ const gatewayScope = "gateway"
 // registered, so a call made before that meets a gateway that does not
 // know it. The scope turns ready when the last of them is in.
 func waitReady(ctx context.Context, connection grpc.ClientConnInterface) error {
-	client := ynpb.NewReadinessServiceClient(connection)
+	client := ynfb.NewReadinessServiceClient(connection)
+	request := readinessfb.NewRequest(gatewayScope)
 	for {
-		response, err := client.Ready(ctx, &readinesspb.ReadyRequest{Scopes: []string{gatewayScope}})
+		response, err := client.Ready(ctx, request)
 		if err != nil {
 			// A call reports the end of its context a moment before the
 			// context itself does.
@@ -405,13 +406,13 @@ func waitReady(ctx context.Context, connection grpc.ClientConnInterface) error {
 			}
 			return fmt.Errorf("read the readiness of the gateway: %w", err)
 		}
-		scopes := response.GetScopes()
-		if len(scopes) != 1 || scopes[0].GetName() != gatewayScope {
+		var scope readinessfb.Scope
+		if response.ScopesLength() != 1 || !response.Scopes(&scope, 0) || string(scope.Name()) != gatewayScope {
 			// Asked for the one scope, the gateway names another or none:
 			// there is nothing here to wait for.
 			return fmt.Errorf("the gateway reports no scope %q of its own", gatewayScope)
 		}
-		if scopes[0].GetState() == readinesspb.State_STATE_READY {
+		if scope.State() == readinessfb.StateSTATE_READY {
 			return nil
 		}
 		select {

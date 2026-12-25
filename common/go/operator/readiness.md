@@ -3,9 +3,9 @@
 A static module operator exposes one readiness scope per configured gateway,
 covering every module config and function pushed to that gateway.
 
-- gRPC FQN: `operators.<name>.operatorpb.v1.ReadinessService`, where `<name>`
+- gRPC FQN: `operators.<name>.operatorfb.v1.ReadinessService`, where `<name>`
   is the operator's own name (`forward`, `decap`, ...). The service is the
-  `controlplane.ynpb.v1.ReadinessService` contract registered under that name,
+  `controlplane.ynfb.v1.ReadinessService` contract registered under that name,
   so several operators can share one gateway.
 - Service implementation: the operator framework, which records every apply
   outcome in the gateway's scope; scope naming: `static.go`.

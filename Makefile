@@ -210,6 +210,11 @@ METRICS_SERVICES := controlplane/ynfb/v1 $(ACL_FB) modules/forward/controlplane/
 METRICS_INPUTS := $(METRICS_FB)/metric.fbs common/commonfb/flatc-version Makefile
 METRICS_SCHEMAS := $(addprefix $(FB_BUILD_DIR)/,$(addsuffix /metrics.bfbs,$(METRICS_SERVICES)))
 METRICS_BINDINGS := $(addsuffix /metrics_rpc.fb.go,$(METRICS_SERVICES))
+READINESS_FB := common/readinessfb/v1
+READINESS_SERVICES := controlplane/ynfb/v1 operators/pipeline/operatorfb/v1 operators/route/operatorfb/v1
+READINESS_INPUTS := $(READINESS_FB)/readiness.fbs common/commonfb/flatc-version Makefile
+READINESS_SCHEMAS := $(addprefix $(FB_BUILD_DIR)/,$(addsuffix /readiness.bfbs,$(READINESS_SERVICES)))
+READINESS_BINDINGS := $(addsuffix /readiness_rpc.fb.go,$(READINESS_SERVICES))
 FB_WEB := $(FB_BUILD_DIR)/web
 FBGEN := $(FB_BUILD_DIR)/fbgen
 FBGEN_SOURCES := $(filter-out %_test.go,$(wildcard tools/fbgen/*.go)) $(FB_REFLECTION)/layout.go
@@ -221,7 +226,8 @@ check-flatc:
 flatbuffers-go: $(COMMON_FB)/all.fb.go $(FB_MESSAGES)/messages.fb.go $(FB_MESSAGES)/verify.fb.go \
 	$(FB_DYNAMIC)/verify.fb.go \
 	$(FILTER_FB)/filter.fb.go $(ACL_FB)/transport.fb.go $(ACL_FB)/acl.fb.go $(ACL_FB)/verify.fb.go \
-	$(METRICS_FB)/metric.fb.go $(METRICS_FB)/verify.fb.go $(ACL_FB)/metrics_rules.fb.go $(METRICS_BINDINGS)
+	$(METRICS_FB)/metric.fb.go $(METRICS_FB)/verify.fb.go $(ACL_FB)/metrics_rules.fb.go $(METRICS_BINDINGS) \
+	$(READINESS_FB)/readiness.fb.go $(READINESS_FB)/verify.fb.go $(READINESS_BINDINGS)
 
 # Compile flatc output separately. Its union helpers include unused imports
 # and type parameters, while handwritten web sources forbid both.
@@ -307,6 +313,18 @@ $(METRICS_FB)/verify.fb.go: $(FB_BUILD_DIR)/controlplane/ynfb/v1/metrics.bfbs $(
 
 $(METRICS_BINDINGS): %/metrics_rpc.fb.go: $(FB_BUILD_DIR)/%/metrics.bfbs $(FBGEN)
 	"$(FBGEN)" -package $(notdir $(patsubst %/v1,%,$*)) -shared $(METRICS_FB) -out $@ $<
+
+$(READINESS_FB)/readiness.fb.go: $(READINESS_INPUTS) | check-flatc
+	flatc --go --gen-onefile --gen-object-api --go-namespace readinessfb --filename-suffix .fb -o $(@D) $<
+
+$(READINESS_SCHEMAS): $(FB_BUILD_DIR)/%/readiness.bfbs: %/readiness.fbs $(READINESS_INPUTS) | check-flatc
+	flatc -b --schema --bfbs-builtins -I . -o "$(@D)" $<
+
+$(READINESS_FB)/verify.fb.go: $(FB_BUILD_DIR)/controlplane/ynfb/v1/readiness.bfbs $(FBGEN)
+	"$(FBGEN)" -roots-only -shared $(READINESS_FB) -package readinessfb -out $@ $<
+
+$(READINESS_BINDINGS): %/readiness_rpc.fb.go: $(FB_BUILD_DIR)/%/readiness.bfbs $(FBGEN)
+	"$(FBGEN)" -package $(notdir $(patsubst %/v1,%,$*)) -shared $(READINESS_FB) -out $@ $<
 
 $(FB_MESSAGES)/messages.fb.go: $(FB_MESSAGE_INPUTS) | check-flatc
 	flatc --go --gen-onefile --go-namespace messages --filename-suffix .fb \

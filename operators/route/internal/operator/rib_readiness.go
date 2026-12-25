@@ -9,7 +9,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/yanet-platform/yanet2/common/go/readiness"
-	readinesspb "github.com/yanet-platform/yanet2/common/readinesspb/v1"
+	readinessfb "github.com/yanet-platform/yanet2/common/readinessfb/v1"
 )
 
 type ribReadinessOption func(*ribReadinessOptions)
@@ -137,12 +137,12 @@ func newBirdRIBReadiness(
 	// Seed initial states: bird-session starts DEGRADED(NO_SESSION),
 	// rib starts NOT_READY(SYNCING).
 	tracker.SetWithReason("bird-session",
-		readinesspb.State_STATE_DEGRADED,
-		&readinesspb.Reason{Code: "NO_SESSION"},
+		readinessfb.StateSTATE_DEGRADED,
+		&readinessfb.ReasonT{Code: "NO_SESSION"},
 	)
 	tracker.SetWithReason("rib",
-		readinesspb.State_STATE_NOT_READY,
-		&readinesspb.Reason{Code: "SYNCING"},
+		readinessfb.StateSTATE_NOT_READY,
+		&readinessfb.ReasonT{Code: "SYNCING"},
 	)
 
 	return m
@@ -160,11 +160,11 @@ func (m *birdRIBReadiness) hasRoutes() bool {
 //
 // While routes are present the rib is DEGRADED (announcer keeps serving the
 // still-valid routes). An empty RIB reports NOT_READY.
-func (m *birdRIBReadiness) ribSyncingState() readinesspb.State {
+func (m *birdRIBReadiness) ribSyncingState() readinessfb.State {
 	if m.hasRoutes() {
-		return readinesspb.State_STATE_DEGRADED
+		return readinessfb.StateSTATE_DEGRADED
 	}
-	return readinesspb.State_STATE_NOT_READY
+	return readinessfb.StateSTATE_NOT_READY
 }
 
 // OnSessionStart is called by FeedRIB after a new BIRD import stream opens
@@ -189,9 +189,9 @@ func (m *birdRIBReadiness) OnSessionStart(name string, sessionID uint64) {
 	m.bulkSettled = false
 	m.belowSince = time.Time{}
 
-	m.tracker.Set("bird-session", readinesspb.State_STATE_READY)
+	m.tracker.Set("bird-session", readinessfb.StateSTATE_READY)
 	m.tracker.SetWithReason("rib", m.ribSyncingState(),
-		&readinesspb.Reason{Code: "SYNCING"},
+		&readinessfb.ReasonT{Code: "SYNCING"},
 	)
 }
 
@@ -224,12 +224,12 @@ func (m *birdRIBReadiness) OnSessionEnd(name string, sessionID uint64) {
 	m.lastSessionEnd = time.Now()
 
 	m.tracker.SetWithReason("bird-session",
-		readinesspb.State_STATE_DEGRADED,
-		&readinesspb.Reason{Code: "RECONNECTING"},
+		readinessfb.StateSTATE_DEGRADED,
+		&readinessfb.ReasonT{Code: "RECONNECTING"},
 	)
 	m.tracker.SetWithReason("rib",
-		readinesspb.State_STATE_DEGRADED,
-		&readinesspb.Reason{Code: "SESSION_ENDED"},
+		readinessfb.StateSTATE_DEGRADED,
+		&readinessfb.ReasonT{Code: "SESSION_ENDED"},
 	)
 }
 
@@ -289,8 +289,8 @@ func (m *birdRIBReadiness) tick(now time.Time, rate float64) {
 		// Update the bird-session reason when the reconnect grace elapses.
 		if !m.lastSessionEnd.IsZero() && now.Sub(m.lastSessionEnd) >= m.reconnectGrace {
 			m.tracker.SetWithReason("bird-session",
-				readinesspb.State_STATE_DEGRADED,
-				&readinesspb.Reason{Code: "DOWN"},
+				readinessfb.StateSTATE_DEGRADED,
+				&readinessfb.ReasonT{Code: "DOWN"},
 			)
 		}
 
@@ -298,32 +298,32 @@ func (m *birdRIBReadiness) tick(now time.Time, rate float64) {
 		// empties the RIB is reflected without waiting for a new session.
 		if !m.hasRoutes() {
 			m.tracker.SetWithReason("rib",
-				readinesspb.State_STATE_NOT_READY,
-				&readinesspb.Reason{Code: "NO_ROUTES"},
+				readinessfb.StateSTATE_NOT_READY,
+				&readinessfb.ReasonT{Code: "NO_ROUTES"},
 			)
 		} else {
 			m.tracker.SetWithReason("rib",
-				readinesspb.State_STATE_DEGRADED,
-				&readinesspb.Reason{Code: "SESSION_ENDED"},
+				readinessfb.StateSTATE_DEGRADED,
+				&readinessfb.ReasonT{Code: "SESSION_ENDED"},
 			)
 		}
 		return
 	}
 
 	var (
-		nextState readinesspb.State
-		reason    *readinesspb.Reason
+		nextState readinessfb.State
+		reason    *readinessfb.ReasonT
 	)
 
 	switch {
 	case !m.bulkSettled:
 		nextState = m.ribSyncingState()
-		reason = &readinesspb.Reason{Code: "SYNCING"}
+		reason = &readinessfb.ReasonT{Code: "SYNCING"}
 	case !m.hasRoutes():
-		nextState = readinesspb.State_STATE_NOT_READY
-		reason = &readinesspb.Reason{Code: "NO_ROUTES"}
+		nextState = readinessfb.StateSTATE_NOT_READY
+		reason = &readinessfb.ReasonT{Code: "NO_ROUTES"}
 	default:
-		nextState = readinesspb.State_STATE_READY
+		nextState = readinessfb.StateSTATE_READY
 	}
 
 	if reason == nil {
@@ -437,11 +437,11 @@ func (m *staticRIBReadiness) Run(ctx context.Context) error {
 func (m *staticRIBReadiness) evaluate() {
 	r, ok := m.store.Get(m.configName)
 	if ok && r.Stats().Routes > 0 {
-		m.tracker.Set("rib", readinesspb.State_STATE_READY)
+		m.tracker.Set("rib", readinessfb.StateSTATE_READY)
 	} else {
 		m.tracker.SetWithReason("rib",
-			readinesspb.State_STATE_NOT_READY,
-			&readinesspb.Reason{Code: "NO_ROUTES"},
+			readinessfb.StateSTATE_NOT_READY,
+			&readinessfb.ReasonT{Code: "NO_ROUTES"},
 		)
 	}
 }

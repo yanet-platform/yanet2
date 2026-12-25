@@ -14,16 +14,16 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/operator"
 	"github.com/yanet-platform/yanet2/common/go/readiness"
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
-	readinesspb "github.com/yanet-platform/yanet2/common/readinesspb/v1"
+	readinessfb "github.com/yanet-platform/yanet2/common/readinessfb/v1"
 	"github.com/yanet-platform/yanet2/operators/route/internal/rib"
 	"github.com/yanet-platform/yanet2/operators/route/neigh"
 )
 
 // requireScope fetches the named scope from the tracker. Fails the test when
 // the scope is absent.
-func requireScope(t *testing.T, tracker *readiness.Tracker, name string) *readinesspb.Scope {
+func requireScope(t *testing.T, tracker *readiness.Tracker, name string) *readinessfb.ScopeT {
 	t.Helper()
-	resp := tracker.Ready(&readinesspb.ReadyRequest{})
+	resp := tracker.Ready()
 	for _, s := range resp.Scopes {
 		if s.Name == name {
 			return s
@@ -143,21 +143,21 @@ func TestReadiness_NeighboursDisabled_ImmediatelyReady(t *testing.T) {
 
 	// When netlink monitor is disabled, mark neighbours READY immediately.
 	if cfg.NetlinkMonitor.Disabled {
-		tracker.Set("neighbours", readinesspb.State_STATE_READY)
+		tracker.Set("neighbours", readinessfb.StateSTATE_READY)
 	}
 
 	s := requireScope(t, tracker, "neighbours")
-	assert.Equal(t, readinesspb.State_STATE_READY, s.State)
+	assert.Equal(t, readinessfb.StateSTATE_READY, s.State)
 }
 
 func TestReadiness_ExpectBirdFalse_RibImmediatelyReady(t *testing.T) {
 	tracker := readiness.NewTracker(specs("rib"))
 
 	// When BIRD is not expected, mark rib READY immediately.
-	tracker.Set("rib", readinesspb.State_STATE_READY)
+	tracker.Set("rib", readinessfb.StateSTATE_READY)
 
 	s := requireScope(t, tracker, "rib")
-	assert.Equal(t, readinesspb.State_STATE_READY, s.State)
+	assert.Equal(t, readinessfb.StateSTATE_READY, s.State)
 }
 
 func TestReadiness_FIBObserve(t *testing.T) {
@@ -165,32 +165,32 @@ func TestReadiness_FIBObserve(t *testing.T) {
 
 	// Initial state is UNKNOWN.
 	s := requireScope(t, tracker, "fib:gw0:route0")
-	assert.Equal(t, readinesspb.State_STATE_UNKNOWN, s.State)
+	assert.Equal(t, readinessfb.StateSTATE_UNKNOWN, s.State)
 
 	// From UNKNOWN, a failed apply transitions to NOT_READY (never programmed).
 	tracker.Observe("fib:gw0:route0", assert.AnError)
 	s = requireScope(t, tracker, "fib:gw0:route0")
-	assert.Equal(t, readinesspb.State_STATE_NOT_READY, s.State)
+	assert.Equal(t, readinessfb.StateSTATE_NOT_READY, s.State)
 	require.Len(t, s.Reasons, 1)
 	assert.Equal(t, "APPLY_FAILED", s.Reasons[0].Code)
 
 	// Successful apply transitions to READY.
 	tracker.Observe("fib:gw0:route0", nil)
 	s = requireScope(t, tracker, "fib:gw0:route0")
-	assert.Equal(t, readinesspb.State_STATE_READY, s.State)
+	assert.Equal(t, readinessfb.StateSTATE_READY, s.State)
 	assert.Empty(t, s.Reasons)
 
 	// Failed apply from READY transitions to DEGRADED (last-good FIB still live).
 	tracker.Observe("fib:gw0:route0", assert.AnError)
 	s = requireScope(t, tracker, "fib:gw0:route0")
-	assert.Equal(t, readinesspb.State_STATE_DEGRADED, s.State)
+	assert.Equal(t, readinessfb.StateSTATE_DEGRADED, s.State)
 	require.Len(t, s.Reasons, 1)
 	assert.Equal(t, "APPLY_FAILED", s.Reasons[0].Code)
 
 	// Recovery: successful apply from DEGRADED transitions back to READY.
 	tracker.Observe("fib:gw0:route0", nil)
 	s = requireScope(t, tracker, "fib:gw0:route0")
-	assert.Equal(t, readinesspb.State_STATE_READY, s.State)
+	assert.Equal(t, readinessfb.StateSTATE_READY, s.State)
 	assert.Empty(t, s.Reasons)
 }
 
@@ -209,7 +209,7 @@ func TestRIBReadiness_SessionStart_SYNCING(t *testing.T) {
 
 	// Immediately after session start the scope must be NOT_READY SYNCING.
 	s := requireScope(t, tracker, "rib")
-	assert.Equal(t, readinesspb.State_STATE_NOT_READY, s.State)
+	assert.Equal(t, readinessfb.StateSTATE_NOT_READY, s.State)
 	require.NotEmpty(t, s.Reasons)
 	assert.Equal(t, "SYNCING", s.Reasons[0].Code)
 }
@@ -253,7 +253,7 @@ func TestRIBReadiness_HighRate_SYNCING(t *testing.T) {
 		synctest.Sleep(100 * time.Millisecond)
 
 		s := requireScope(t, tracker, "rib")
-		assert.Equal(t, readinesspb.State_STATE_NOT_READY, s.State)
+		assert.Equal(t, readinessfb.StateSTATE_NOT_READY, s.State)
 		require.NotEmpty(t, s.Reasons)
 		assert.Equal(t, "SYNCING", s.Reasons[0].Code)
 
@@ -291,7 +291,7 @@ func TestRIBReadiness_LowRate_READY(t *testing.T) {
 		synctest.Sleep(200 * time.Millisecond)
 
 		s := requireScope(t, tracker, "rib")
-		assert.Equal(t, readinesspb.State_STATE_READY, s.State)
+		assert.Equal(t, readinessfb.StateSTATE_READY, s.State)
 
 		cancel()
 		_ = eg.Wait()
@@ -321,13 +321,13 @@ func Test_BirdRIBReadiness_QuietSessionStartWaitsForFirstUpdate(t *testing.T) {
 
 		synctest.Sleep(10 * time.Second)
 		scope := requireScope(t, tracker, "rib")
-		require.Equal(t, readinesspb.State_STATE_DEGRADED, scope.State)
-		require.Len(t, scope.GetReasons(), 1)
-		require.Equal(t, "SYNCING", scope.GetReasons()[0].GetCode())
+		require.Equal(t, readinessfb.StateSTATE_DEGRADED, scope.State)
+		require.Len(t, scope.Reasons, 1)
+		require.Equal(t, "SYNCING", scope.Reasons[0].Code)
 
 		helper.OnUpdate(1)
 		synctest.Sleep(200 * time.Millisecond)
-		require.Equal(t, readinesspb.State_STATE_READY, requireScope(t, tracker, "rib").State)
+		require.Equal(t, readinessfb.StateSTATE_READY, requireScope(t, tracker, "rib").State)
 
 		cancel()
 		require.NoError(t, workers.Wait())
@@ -367,7 +367,7 @@ func TestRIBReadiness_MidWindowSpike_ResetsBelowSince(t *testing.T) {
 		synctest.Sleep(500 * time.Millisecond)
 
 		s := requireScope(t, tracker, "rib")
-		assert.Equal(t, readinesspb.State_STATE_NOT_READY, s.State)
+		assert.Equal(t, readinessfb.StateSTATE_NOT_READY, s.State)
 		require.Len(t, s.Reasons, 1)
 		assert.Equal(t, "SYNCING", s.Reasons[0].Code)
 
@@ -405,14 +405,14 @@ func TestRIBReadiness_SessionEnd_Degraded(t *testing.T) {
 		// Wait for READY.
 		synctest.Sleep(120 * time.Millisecond)
 		s := requireScope(t, tracker, "rib")
-		assert.Equal(t, readinesspb.State_STATE_READY, s.State)
+		assert.Equal(t, readinessfb.StateSTATE_READY, s.State)
 
 		// Session ends — routes remain in the RIB until TTL cleanup, so the scope
 		// must flip to DEGRADED (not NOT_READY) immediately.
 		helper.OnSessionEnd("route0", 1)
 
 		s = requireScope(t, tracker, "rib")
-		assert.Equal(t, readinesspb.State_STATE_DEGRADED, s.State)
+		assert.Equal(t, readinessfb.StateSTATE_DEGRADED, s.State)
 		require.NotEmpty(t, s.Reasons)
 		assert.Equal(t, "SESSION_ENDED", s.Reasons[0].Code)
 
@@ -439,19 +439,19 @@ func TestRIBReadiness_Syncing(t *testing.T) {
 	tests := []struct {
 		name           string
 		seedRoutes     bool
-		wantState      readinesspb.State
+		wantState      readinessfb.State
 		wantReasonCode string
 	}{
 		{
 			name:           "cold start empty rib",
 			seedRoutes:     false,
-			wantState:      readinesspb.State_STATE_NOT_READY,
+			wantState:      readinessfb.StateSTATE_NOT_READY,
 			wantReasonCode: "SYNCING",
 		},
 		{
 			name:           "resync with routes present",
 			seedRoutes:     true,
-			wantState:      readinesspb.State_STATE_DEGRADED,
+			wantState:      readinessfb.StateSTATE_DEGRADED,
 			wantReasonCode: "SYNCING",
 		},
 	}
@@ -544,7 +544,7 @@ func TestRIBReadiness_SupersededSession(t *testing.T) {
 		helper.OnUpdate(1)
 
 		s := requireScope(t, tracker, "rib")
-		assert.Equal(t, readinesspb.State_STATE_DEGRADED, s.State)
+		assert.Equal(t, readinessfb.StateSTATE_DEGRADED, s.State)
 		require.NotEmpty(t, s.Reasons)
 		assert.Equal(t, "SYNCING", s.Reasons[0].Code)
 
@@ -554,7 +554,7 @@ func TestRIBReadiness_SupersededSession(t *testing.T) {
 		helper.OnUpdate(1)
 
 		s = requireScope(t, tracker, "rib")
-		assert.Equal(t, readinesspb.State_STATE_DEGRADED, s.State)
+		assert.Equal(t, readinessfb.StateSTATE_DEGRADED, s.State)
 		require.NotEmpty(t, s.Reasons)
 		assert.Equal(t, "SYNCING", s.Reasons[0].Code)
 
@@ -563,7 +563,7 @@ func TestRIBReadiness_SupersededSession(t *testing.T) {
 
 		// State must still reflect an active session (SYNCING), not SESSION_ENDED.
 		s = requireScope(t, tracker, "rib")
-		assert.Equal(t, readinesspb.State_STATE_DEGRADED, s.State)
+		assert.Equal(t, readinessfb.StateSTATE_DEGRADED, s.State)
 		require.NotEmpty(t, s.Reasons)
 		assert.Equal(t, "SYNCING", s.Reasons[0].Code)
 
@@ -579,7 +579,7 @@ func TestRIBReadiness_SupersededSession(t *testing.T) {
 		synctest.Sleep(200 * time.Millisecond)
 
 		s = requireScope(t, tracker, "rib")
-		assert.Equal(t, readinesspb.State_STATE_READY, s.State)
+		assert.Equal(t, readinessfb.StateSTATE_READY, s.State)
 
 		cancel()
 		_ = eg.Wait()
@@ -601,7 +601,7 @@ func TestBirdSession_InitialDegraded(t *testing.T) {
 	newBirdRIBReadiness(cfg, store, "route0", tracker)
 
 	s := requireScope(t, tracker, "bird-session")
-	assert.Equal(t, readinesspb.State_STATE_DEGRADED, s.State)
+	assert.Equal(t, readinessfb.StateSTATE_DEGRADED, s.State)
 	require.Len(t, s.Reasons, 1)
 	assert.Equal(t, "NO_SESSION", s.Reasons[0].Code)
 }
@@ -623,7 +623,7 @@ func TestBirdSession_SessionStartReady(t *testing.T) {
 	helper.OnSessionStart("route0", 1)
 
 	s := requireScope(t, tracker, "bird-session")
-	assert.Equal(t, readinesspb.State_STATE_READY, s.State)
+	assert.Equal(t, readinessfb.StateSTATE_READY, s.State)
 	assert.Empty(t, s.Reasons)
 }
 
@@ -645,7 +645,7 @@ func TestBirdSession_SessionEndReconnecting(t *testing.T) {
 	helper.OnSessionEnd("route0", 1)
 
 	s := requireScope(t, tracker, "bird-session")
-	assert.Equal(t, readinesspb.State_STATE_DEGRADED, s.State)
+	assert.Equal(t, readinessfb.StateSTATE_DEGRADED, s.State)
 	require.Len(t, s.Reasons, 1)
 	assert.Equal(t, "RECONNECTING", s.Reasons[0].Code)
 }
@@ -678,7 +678,7 @@ func TestBirdSession_GraceExpiry(t *testing.T) {
 		synctest.Sleep(200 * time.Millisecond)
 
 		s := requireScope(t, tracker, "bird-session")
-		assert.Equal(t, readinesspb.State_STATE_DEGRADED, s.State)
+		assert.Equal(t, readinessfb.StateSTATE_DEGRADED, s.State)
 		require.Len(t, s.Reasons, 1)
 		assert.Equal(t, "DOWN", s.Reasons[0].Code)
 
@@ -715,7 +715,7 @@ func TestBirdSession_NeverNotReady(t *testing.T) {
 		synctest.Sleep(150 * time.Millisecond)
 
 		s := requireScope(t, tracker, "bird-session")
-		assert.NotEqual(t, readinesspb.State_STATE_NOT_READY, s.State,
+		assert.NotEqual(t, readinessfb.StateSTATE_NOT_READY, s.State,
 			"bird-session must never reach NOT_READY")
 
 		cancel()
@@ -756,7 +756,7 @@ func TestBirdSession_ReconnectFromDown(t *testing.T) {
 		helper.OnSessionStart("route0", 2)
 
 		s = requireScope(t, tracker, "bird-session")
-		assert.Equal(t, readinesspb.State_STATE_READY, s.State)
+		assert.Equal(t, readinessfb.StateSTATE_READY, s.State)
 		assert.Empty(t, s.Reasons)
 
 		cancel()
@@ -794,7 +794,7 @@ func TestRIBReadiness_SettledNoRoutes(t *testing.T) {
 		synctest.Sleep(200 * time.Millisecond)
 
 		s := requireScope(t, tracker, "rib")
-		assert.Equal(t, readinesspb.State_STATE_NOT_READY, s.State)
+		assert.Equal(t, readinessfb.StateSTATE_NOT_READY, s.State)
 		require.Len(t, s.Reasons, 1)
 		assert.Equal(t, "NO_ROUTES", s.Reasons[0].Code)
 
@@ -832,12 +832,12 @@ func TestRIBReadiness_SessionEndedWithRoutes(t *testing.T) {
 		// Wait for READY.
 		synctest.Sleep(150 * time.Millisecond)
 		s := requireScope(t, tracker, "rib")
-		assert.Equal(t, readinesspb.State_STATE_READY, s.State)
+		assert.Equal(t, readinessfb.StateSTATE_READY, s.State)
 
 		helper.OnSessionEnd("route0", 1)
 
 		s = requireScope(t, tracker, "rib")
-		assert.Equal(t, readinesspb.State_STATE_DEGRADED, s.State)
+		assert.Equal(t, readinessfb.StateSTATE_DEGRADED, s.State)
 		require.Len(t, s.Reasons, 1)
 		assert.Equal(t, "SESSION_ENDED", s.Reasons[0].Code)
 
@@ -877,13 +877,13 @@ func TestRIBReadiness_TTLPurgeAfterSessionEnd(t *testing.T) {
 		// Wait for READY.
 		synctest.Sleep(150 * time.Millisecond)
 		s := requireScope(t, tracker, "rib")
-		assert.Equal(t, readinesspb.State_STATE_READY, s.State)
+		assert.Equal(t, readinessfb.StateSTATE_READY, s.State)
 
 		// Session ends — routes still present, so rib must be DEGRADED(SESSION_ENDED).
 		helper.OnSessionEnd("route0", 1)
 
 		s = requireScope(t, tracker, "rib")
-		assert.Equal(t, readinesspb.State_STATE_DEGRADED, s.State)
+		assert.Equal(t, readinessfb.StateSTATE_DEGRADED, s.State)
 		require.Len(t, s.Reasons, 1)
 		assert.Equal(t, "SESSION_ENDED", s.Reasons[0].Code)
 
@@ -899,7 +899,7 @@ func TestRIBReadiness_TTLPurgeAfterSessionEnd(t *testing.T) {
 		synctest.Sleep(60 * time.Millisecond)
 
 		s = requireScope(t, tracker, "rib")
-		assert.Equal(t, readinesspb.State_STATE_NOT_READY, s.State)
+		assert.Equal(t, readinessfb.StateSTATE_NOT_READY, s.State)
 		require.Len(t, s.Reasons, 1)
 		assert.Equal(t, "NO_ROUTES", s.Reasons[0].Code)
 
@@ -916,38 +916,38 @@ func TestNeighbours_SyncThenError(t *testing.T) {
 
 	// Seed initial NOT_READY(SYNCING) as operator.go does.
 	tracker.SetWithReason("neighbours",
-		readinesspb.State_STATE_NOT_READY,
-		&readinesspb.Reason{Code: "SYNCING"},
+		readinessfb.StateSTATE_NOT_READY,
+		&readinessfb.ReasonT{Code: "SYNCING"},
 	)
 
 	s := requireScope(t, tracker, "neighbours")
-	assert.Equal(t, readinesspb.State_STATE_NOT_READY, s.State)
+	assert.Equal(t, readinessfb.StateSTATE_NOT_READY, s.State)
 	require.Len(t, s.Reasons, 1)
 	assert.Equal(t, "SYNCING", s.Reasons[0].Code)
 
 	// First sync completes.
-	tracker.Set("neighbours", readinesspb.State_STATE_READY)
+	tracker.Set("neighbours", readinessfb.StateSTATE_READY)
 
 	s = requireScope(t, tracker, "neighbours")
-	assert.Equal(t, readinesspb.State_STATE_READY, s.State)
+	assert.Equal(t, readinessfb.StateSTATE_READY, s.State)
 	assert.Empty(t, s.Reasons)
 
 	// Error after sync transitions to DEGRADED(RESYNC).
 	tracker.SetWithReason("neighbours",
-		readinesspb.State_STATE_DEGRADED,
-		&readinesspb.Reason{Code: "RESYNC"},
+		readinessfb.StateSTATE_DEGRADED,
+		&readinessfb.ReasonT{Code: "RESYNC"},
 	)
 
 	s = requireScope(t, tracker, "neighbours")
-	assert.Equal(t, readinesspb.State_STATE_DEGRADED, s.State)
+	assert.Equal(t, readinessfb.StateSTATE_DEGRADED, s.State)
 	require.Len(t, s.Reasons, 1)
 	assert.Equal(t, "RESYNC", s.Reasons[0].Code)
 
 	// Recovery transitions back to READY.
-	tracker.Set("neighbours", readinesspb.State_STATE_READY)
+	tracker.Set("neighbours", readinessfb.StateSTATE_READY)
 
 	s = requireScope(t, tracker, "neighbours")
-	assert.Equal(t, readinesspb.State_STATE_READY, s.State)
+	assert.Equal(t, readinessfb.StateSTATE_READY, s.State)
 	assert.Empty(t, s.Reasons)
 }
 
@@ -981,31 +981,31 @@ func TestBirdRestartHoldInvariant(t *testing.T) {
 		// Wait for both scopes to reach READY.
 		synctest.Sleep(150 * time.Millisecond)
 		s := requireScope(t, tracker, "rib")
-		assert.Equal(t, readinesspb.State_STATE_READY, s.State)
+		assert.Equal(t, readinessfb.StateSTATE_READY, s.State)
 		s = requireScope(t, tracker, "bird-session")
-		assert.Equal(t, readinesspb.State_STATE_READY, s.State)
+		assert.Equal(t, readinessfb.StateSTATE_READY, s.State)
 
 		// Bird-adapter restarts — session ends. Both scopes must go to DEGRADED, not NOT_READY.
 		helper.OnSessionEnd("route0", 1)
 
 		s = requireScope(t, tracker, "bird-session")
-		assert.Equal(t, readinesspb.State_STATE_DEGRADED, s.State,
+		assert.Equal(t, readinessfb.StateSTATE_DEGRADED, s.State,
 			"bird-session must be DEGRADED after session end, not NOT_READY")
-		assert.NotEqual(t, readinesspb.State_STATE_NOT_READY, s.State)
+		assert.NotEqual(t, readinessfb.StateSTATE_NOT_READY, s.State)
 
 		s = requireScope(t, tracker, "rib")
-		assert.Equal(t, readinesspb.State_STATE_DEGRADED, s.State,
+		assert.Equal(t, readinessfb.StateSTATE_DEGRADED, s.State,
 			"rib must be DEGRADED after session end with live routes")
-		assert.NotEqual(t, readinesspb.State_STATE_NOT_READY, s.State)
+		assert.NotEqual(t, readinessfb.StateSTATE_NOT_READY, s.State)
 
 		// Within grace period — still DEGRADED.
 		synctest.Sleep(50 * time.Millisecond)
 		s = requireScope(t, tracker, "bird-session")
-		assert.NotEqual(t, readinesspb.State_STATE_NOT_READY, s.State,
+		assert.NotEqual(t, readinessfb.StateSTATE_NOT_READY, s.State,
 			"bird-session must not reach NOT_READY within grace period")
 
 		s = requireScope(t, tracker, "rib")
-		assert.NotEqual(t, readinesspb.State_STATE_NOT_READY, s.State,
+		assert.NotEqual(t, readinessfb.StateSTATE_NOT_READY, s.State,
 			"rib must not reach NOT_READY within grace period (routes still live)")
 
 		cancel()
@@ -1029,7 +1029,7 @@ func TestStaticRIBReadiness_ReadyWhenRoutesPresent(t *testing.T) {
 
 		// The constructor must seed rib=READY immediately (route already present).
 		s := requireScope(t, tracker, "rib")
-		assert.Equal(t, readinesspb.State_STATE_READY, s.State)
+		assert.Equal(t, readinessfb.StateSTATE_READY, s.State)
 
 		ctx, cancel := context.WithCancel(t.Context())
 		eg, _ := errgroup.WithContext(ctx)
@@ -1040,7 +1040,7 @@ func TestStaticRIBReadiness_ReadyWhenRoutesPresent(t *testing.T) {
 		// Confirm the polling loop keeps rib READY across several ticks.
 		synctest.Sleep(80 * time.Millisecond)
 		s = requireScope(t, tracker, "rib")
-		assert.Equal(t, readinesspb.State_STATE_READY, s.State)
+		assert.Equal(t, readinessfb.StateSTATE_READY, s.State)
 
 		// Remove the route: next tick must flip to NOT_READY(NO_ROUTES).
 		ribRef := store.GetOrCreate("route0")
@@ -1050,13 +1050,13 @@ func TestStaticRIBReadiness_ReadyWhenRoutesPresent(t *testing.T) {
 
 		synctest.Sleep(80 * time.Millisecond)
 		s = requireScope(t, tracker, "rib")
-		assert.Equal(t, readinesspb.State_STATE_NOT_READY, s.State)
+		assert.Equal(t, readinessfb.StateSTATE_NOT_READY, s.State)
 		require.NotEmpty(t, s.Reasons)
 		assert.Equal(t, "NO_ROUTES", s.Reasons[0].Code)
 
 		// The bird-session scope must never have been set (still UNKNOWN).
 		bs := requireScope(t, tracker, "bird-session")
-		assert.Equal(t, readinesspb.State_STATE_UNKNOWN, bs.State,
+		assert.Equal(t, readinessfb.StateSTATE_UNKNOWN, bs.State,
 			"bird-session must never be touched by staticRIBReadiness")
 
 		cancel()
@@ -1073,7 +1073,7 @@ func TestStaticRIBReadiness_ColdStart(t *testing.T) {
 	newStaticRIBReadiness(store, "route0", tracker, 20*time.Millisecond)
 
 	s := requireScope(t, tracker, "rib")
-	assert.Equal(t, readinesspb.State_STATE_NOT_READY, s.State)
+	assert.Equal(t, readinessfb.StateSTATE_NOT_READY, s.State)
 	require.NotEmpty(t, s.Reasons)
 	assert.Equal(t, "NO_ROUTES", s.Reasons[0].Code)
 }
@@ -1092,7 +1092,7 @@ func TestStaticRIBReadiness_PostPreRunReady(t *testing.T) {
 		helper := newStaticRIBReadiness(store, "route0", tracker, 500*time.Millisecond)
 
 		s := requireScope(t, tracker, "rib")
-		assert.Equal(t, readinesspb.State_STATE_NOT_READY, s.State)
+		assert.Equal(t, readinessfb.StateSTATE_NOT_READY, s.State)
 		require.NotEmpty(t, s.Reasons)
 		assert.Equal(t, "NO_ROUTES", s.Reasons[0].Code)
 
@@ -1111,7 +1111,7 @@ func TestStaticRIBReadiness_PostPreRunReady(t *testing.T) {
 		// readiness change can only come from entry evaluation.
 		synctest.Wait()
 		s = requireScope(t, tracker, "rib")
-		assert.Equal(t, readinesspb.State_STATE_READY, s.State,
+		assert.Equal(t, readinessfb.StateSTATE_READY, s.State,
 			"rib must become READY from entry evaluate before first ticker tick")
 
 		cancel()
@@ -1129,7 +1129,7 @@ func TestStaticRIBReadiness_NoopsIgnored(t *testing.T) {
 	helper := newStaticRIBReadiness(store, "route0", tracker, 20*time.Millisecond)
 
 	s := requireScope(t, tracker, "rib")
-	assert.Equal(t, readinesspb.State_STATE_READY, s.State)
+	assert.Equal(t, readinessfb.StateSTATE_READY, s.State)
 
 	// Calling session callbacks must not change scope state.
 	helper.OnSessionStart("route0", 1)
@@ -1137,5 +1137,5 @@ func TestStaticRIBReadiness_NoopsIgnored(t *testing.T) {
 	helper.OnSessionEnd("route0", 1)
 
 	s = requireScope(t, tracker, "rib")
-	assert.Equal(t, readinesspb.State_STATE_READY, s.State)
+	assert.Equal(t, readinessfb.StateSTATE_READY, s.State)
 }

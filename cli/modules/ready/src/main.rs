@@ -5,7 +5,6 @@ use std::{collections::BTreeMap, process::ExitCode, time::SystemTime};
 use clap::{CommandFactory, Parser};
 use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
 use colored::Colorize;
-use readinesspb::pb::{ReadyRequest, ReadyResponse, Scope, State};
 use serde::Serialize;
 use ync::{
     GlobalArgs,
@@ -15,9 +14,12 @@ use ync::{
     output,
 };
 
+use crate::rpc::{Scope, State};
+
 #[cfg(test)]
 mod fixtures;
 mod render;
+mod rpc;
 mod watch;
 
 /// Exit code used when the RPC succeeds but not all scopes are `STATE_READY`.
@@ -28,17 +30,14 @@ const READINESS: Family = Family::new("ReadinessService", "ready", "readiness");
 
 /// Probes readiness of the gateway services.
 ///
-/// Connects to the gateway and invokes `/<FQN>/Ready` using tonic's low-level
-/// dynamic dispatcher with the shared `readinesspb` message types. No
-/// per-service generated client is needed. The services to probe are
-/// discovered from the gateway registry, so neither the user nor the CLI has
-/// to keep a list of them.
+/// Services are discovered from the gateway registry and share one
+/// FlatBuffers contract, including operators registered at runtime.
 #[derive(Debug, Clone, Parser)]
 #[command(version = ync::version(), about)]
 #[command(flatten_help = true)]
 pub struct Cmd {
     /// Readiness service to probe: either a fully-qualified gRPC service name
-    /// (e.g. `operators.forward.operatorpb.v1.ReadinessService`) or a short
+    /// (e.g. `operators.forward.operatorfb.v1.ReadinessService`) or a short
     /// alias matched against the discovered services (e.g. `forward`).
     ///
     /// Omit it to probe every discovered readiness service.
@@ -150,12 +149,9 @@ async fn run_service(cmd: &Cmd, connection: &Connection, name: &str) -> Result<b
 
 /// Run a single unary `Ready` call and return whether all scopes are ready.
 async fn run_once(cmd: &Cmd, connection: &Connection, name: &str) -> Result<bool, Error> {
-    let response: ReadyResponse = connection
-        .invoke_unary("ready", name, "Ready", ReadyRequest { scopes: cmd.scopes.clone() })
-        .await?;
+    let scopes = rpc::ready(connection, name, &cmd.scopes).await?;
 
-    let returned_names: std::collections::HashSet<&str> =
-        response.scopes.iter().map(|scope| scope.name.as_str()).collect();
+    let returned_names: std::collections::HashSet<&str> = scopes.iter().map(|scope| scope.name.as_str()).collect();
 
     let missing: Vec<&str> = cmd
         .scopes
@@ -164,19 +160,19 @@ async fn run_once(cmd: &Cmd, connection: &Connection, name: &str) -> Result<bool
         .filter(|name| !returned_names.contains(name))
         .collect();
 
-    let all_scopes_ready = response.scopes.iter().all(is_ready);
+    let all_scopes_ready = scopes.iter().all(is_ready);
 
     let all_ready = all_scopes_ready && missing.is_empty();
 
     output::data(
-        || &response.scopes,
+        || &scopes,
         || {
-            if response.scopes.is_empty() && missing.is_empty() {
+            if scopes.is_empty() && missing.is_empty() {
                 output::empty(format_args!("No scopes found for {name}."));
                 return;
             }
 
-            let mut scopes = response.scopes.clone();
+            let mut scopes = scopes.clone();
             scopes.sort_by(|a, b| a.name.cmp(&b.name));
 
             if !scopes.is_empty() {
@@ -201,62 +197,43 @@ async fn run_watch(cmd: &Cmd, connection: &Connection, name: &str) -> Result<(),
     let mut snapshot: BTreeMap<(String, String), Scope> = BTreeMap::new();
     let mut name_width: Option<usize> = None;
 
-    connection
-        .invoke_server_stream::<ReadyRequest, ReadyResponse, _>(
-            "ready",
-            name,
-            "Watch",
-            ReadyRequest { scopes: cmd.scopes.clone() },
-            |resp| {
-                output::data(
-                    || &resp.scopes,
-                    || {
-                        if resp.scopes.is_empty() {
-                            output::empty(format_args!("No scopes found for {name}."));
-                            return;
+    rpc::watch(connection, name, &cmd.scopes, |scopes| {
+        output::data(
+            || &scopes,
+            || {
+                if scopes.is_empty() {
+                    output::empty(format_args!("No scopes found for {name}."));
+                    return;
+                }
+
+                let mut scopes = scopes.clone();
+                scopes.sort_by(|a, b| a.name.cmp(&b.name));
+
+                match name_width {
+                    None => {
+                        let width = render::name_width(scopes.iter().map(|scope| scope.name.as_str()));
+                        name_width = Some(width);
+
+                        for scope in &scopes {
+                            snapshot.insert((name.to_owned(), scope.name.clone()), scope.clone());
                         }
 
-                        let mut scopes = resp.scopes.clone();
-                        scopes.sort_by(|a, b| a.name.cmp(&b.name));
+                        render::print_status_block(name, &scopes, width, cmd.stale_multiple, SystemTime::now(), true);
+                    }
+                    Some(width) => {
+                        for scope in &scopes {
+                            let transition = render::record_transition(&mut snapshot, name, scope);
 
-                        match name_width {
-                            None => {
-                                let width = render::name_width(scopes.iter().map(|scope| scope.name.as_str()));
-                                name_width = Some(width);
-
-                                for scope in &scopes {
-                                    snapshot.insert((name.to_owned(), scope.name.clone()), scope.clone());
-                                }
-
-                                render::print_status_block(
-                                    name,
-                                    &scopes,
-                                    width,
-                                    cmd.stale_multiple,
-                                    SystemTime::now(),
-                                    true,
-                                );
-                            }
-                            Some(width) => {
-                                for scope in &scopes {
-                                    let transition = render::record_transition(&mut snapshot, name, scope);
-
-                                    if transition != render::Transition::Unchanged {
-                                        render::print_transition_line(
-                                            render::ServiceColumn::None,
-                                            scope,
-                                            width,
-                                            transition,
-                                        );
-                                    }
-                                }
+                            if transition != render::Transition::Unchanged {
+                                render::print_transition_line(render::ServiceColumn::None, scope, width, transition);
                             }
                         }
-                    },
-                );
+                    }
+                }
             },
-        )
-        .await
+        );
+    })
+    .await
 }
 
 /// Probes every discovered readiness service over one shared connection.
@@ -309,14 +286,8 @@ async fn run_aggregate(cmd: Cmd) -> Result<bool, Error> {
 
 /// Probes one service's `Ready` over the shared connection.
 async fn probe(connection: &Connection, service: String) -> ServiceReport {
-    let request = ReadyRequest { scopes: Vec::new() };
-
-    match connection
-        .invoke_unary::<_, ReadyResponse>("ready", &service, "Ready", request)
-        .await
-    {
-        Ok(response) => {
-            let mut scopes = response.scopes;
+    match rpc::ready(connection, &service, &[]).await {
+        Ok(mut scopes) => {
             scopes.sort_by(|a, b| a.name.cmp(&b.name));
 
             ServiceReport { service, scopes, error: None }
@@ -343,7 +314,7 @@ fn all_ready(reports: &[ServiceReport]) -> bool {
 
 /// Reports whether `scope` is in `STATE_READY`.
 fn is_ready(scope: &Scope) -> bool {
-    scope.state == State::Ready as i32
+    scope.state == State::Ready
 }
 
 /// Renders one service's block of the aggregate probe.

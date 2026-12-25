@@ -30,7 +30,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/common/go/readiness"
 	commonxgrpc "github.com/yanet-platform/yanet2/common/go/xgrpc"
-	readinesspb "github.com/yanet-platform/yanet2/common/readinesspb/v1"
+	readinessfb "github.com/yanet-platform/yanet2/common/readinessfb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/httpproxy"
 	"github.com/yanet-platform/yanet2/controlplane/internal/auth"
 	"github.com/yanet-platform/yanet2/controlplane/internal/auth/core"
@@ -38,6 +38,8 @@ import (
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 )
+
+const gatewayReadinessScope = "gateway"
 
 // builtinCodec handles only typed messages from registered handlers.
 // The proxy codec passes all other traffic through as opaque frames.
@@ -582,7 +584,7 @@ func NewGateway(cfg Config, options ...GatewayOption) (*Gateway, error) {
 		readiness.WithDrainLatch(),
 		readiness.WithLog(log),
 	)
-	readinessSvc := NewReadinessService(rdTracker)
+	readinessSvc := readiness.NewService(rdTracker)
 	metricsService := NewMetricsService(append(metricsCollectors(serverMetrics, opts.Services), authManager, served)...)
 	portMetricsService := NewPortMetricsService(portMetricsCollectors(opts.Services)...)
 
@@ -599,7 +601,7 @@ func NewGateway(cfg Config, options ...GatewayOption) (*Gateway, error) {
 		server := grpc.NewServer(slices.Concat(serverOpts, options)...)
 		ynpb.RegisterGatewayServer(server, gatewayService)
 		ynpb.RegisterAuthServiceServer(server, authService)
-		ynpb.RegisterReadinessServiceServer(server, readinessSvc)
+		ynfb.RegisterReadinessServiceServer(server, readinessSvc)
 		ynfb.RegisterMetricsServiceServer(server, metricsService)
 		ynfb.RegisterPortMetricsServiceServer(server, portMetricsService)
 		for _, service := range builtins {
@@ -687,7 +689,7 @@ func NewGateway(cfg Config, options ...GatewayOption) (*Gateway, error) {
 	for _, service := range []string{
 		ynpb.Gateway_ServiceDesc.ServiceName,
 		ynpb.AuthService_ServiceDesc.ServiceName,
-		ynpb.ReadinessService_ServiceDesc.ServiceName,
+		ynfb.ReadinessService_ServiceDesc.ServiceName,
 		ynfb.MetricsService_ServiceDesc.ServiceName,
 		ynfb.PortMetricsService_ServiceDesc.ServiceName,
 	} {
@@ -868,12 +870,12 @@ func (m *Gateway) Run(ctx context.Context) error {
 			m.log.Info("all built-in modules ready",
 				zap.Int("count", len(pending)),
 			)
-			m.readinessTracker.Set(gatewayReadinessScope, readinesspb.State_STATE_READY)
+			m.readinessTracker.Set(gatewayReadinessScope, readinessfb.StateSTATE_READY)
 			return nil
 		})
 	} else {
 		m.log.Info("all built-in modules ready", zap.Int("count", 0))
-		m.readinessTracker.Set(gatewayReadinessScope, readinesspb.State_STATE_READY)
+		m.readinessTracker.Set(gatewayReadinessScope, readinessfb.StateSTATE_READY)
 	}
 
 	<-ctx.Done()

@@ -15,16 +15,16 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/yanet-platform/yanet2/common/go/readiness"
-	readinesspb "github.com/yanet-platform/yanet2/common/readinesspb/v1"
+	readinessfb "github.com/yanet-platform/yanet2/common/readinessfb/v1"
 )
 
 func TestTracker_InitialState(t *testing.T) {
 	r := readiness.NewTracker(specs("gw-a", "gw-b"))
-	resp := r.Ready(&readinesspb.ReadyRequest{})
+	resp := r.Ready()
 
 	require.Len(t, resp.Scopes, 2)
 	for _, s := range resp.Scopes {
-		assert.Equal(t, readinesspb.State_STATE_UNKNOWN, s.State)
+		assert.Equal(t, readinessfb.StateSTATE_UNKNOWN, s.State)
 		assert.Nil(t, s.ObservedAt, "never-observed scope must have nil observed_at")
 		assert.Nil(t, s.LastTransitionTime, "never-observed scope must have nil last_transition_time")
 		assert.Empty(t, s.Reasons)
@@ -37,20 +37,20 @@ func TestTracker_Transitions(t *testing.T) {
 	tests := []struct {
 		name          string
 		observeErr    error
-		wantState     readinesspb.State
+		wantState     readinessfb.State
 		wantReasonLen int
 	}{
 		{
 			name:          "success -> READY",
 			observeErr:    nil,
-			wantState:     readinesspb.State_STATE_READY,
+			wantState:     readinessfb.StateSTATE_READY,
 			wantReasonLen: 0,
 		},
 		// From UNKNOWN (never programmed), a failure must yield NOT_READY.
 		{
 			name:          "UNKNOWN + failure -> NOT_READY with APPLY_FAILED",
 			observeErr:    applyErr,
-			wantState:     readinesspb.State_STATE_NOT_READY,
+			wantState:     readinessfb.StateSTATE_NOT_READY,
 			wantReasonLen: 1,
 		},
 	}
@@ -60,7 +60,7 @@ func TestTracker_Transitions(t *testing.T) {
 			r := readiness.NewTracker(specs("gw-a"))
 			r.Observe("gw-a", tt.observeErr)
 
-			resp := r.Ready(&readinesspb.ReadyRequest{})
+			resp := r.Ready()
 			require.Len(t, resp.Scopes, 1)
 
 			s := resp.Scopes[0]
@@ -88,13 +88,13 @@ func TestTracker_ObserveHoldOnRegression(t *testing.T) {
 	tests := []struct {
 		name       string
 		seed       func(r *readiness.Tracker) // sets up pre-condition
-		wantState  readinesspb.State
+		wantState  readinessfb.State
 		wantReason string
 	}{
 		{
 			name:       "UNKNOWN + err -> NOT_READY",
 			seed:       func(_ *readiness.Tracker) {},
-			wantState:  readinesspb.State_STATE_NOT_READY,
+			wantState:  readinessfb.StateSTATE_NOT_READY,
 			wantReason: "APPLY_FAILED",
 		},
 		{
@@ -102,7 +102,7 @@ func TestTracker_ObserveHoldOnRegression(t *testing.T) {
 			seed: func(r *readiness.Tracker) {
 				r.Observe("gw", nil) // UNKNOWN -> READY
 			},
-			wantState:  readinesspb.State_STATE_DEGRADED,
+			wantState:  readinessfb.StateSTATE_DEGRADED,
 			wantReason: "APPLY_FAILED",
 		},
 		{
@@ -111,7 +111,7 @@ func TestTracker_ObserveHoldOnRegression(t *testing.T) {
 				r.Observe("gw", nil)  // UNKNOWN -> READY
 				r.Observe("gw", boom) // READY -> DEGRADED
 			},
-			wantState:  readinesspb.State_STATE_DEGRADED,
+			wantState:  readinessfb.StateSTATE_DEGRADED,
 			wantReason: "APPLY_FAILED",
 		},
 		{
@@ -119,7 +119,7 @@ func TestTracker_ObserveHoldOnRegression(t *testing.T) {
 			seed: func(r *readiness.Tracker) {
 				r.Observe("gw", boom) // UNKNOWN -> NOT_READY
 			},
-			wantState:  readinesspb.State_STATE_NOT_READY,
+			wantState:  readinessfb.StateSTATE_NOT_READY,
 			wantReason: "APPLY_FAILED",
 		},
 		{
@@ -128,7 +128,7 @@ func TestTracker_ObserveHoldOnRegression(t *testing.T) {
 				r.Observe("gw", nil)  // UNKNOWN -> READY
 				r.Observe("gw", boom) // READY -> DEGRADED
 			},
-			wantState:  readinesspb.State_STATE_READY,
+			wantState:  readinessfb.StateSTATE_READY,
 			wantReason: "",
 		},
 		{
@@ -136,7 +136,7 @@ func TestTracker_ObserveHoldOnRegression(t *testing.T) {
 			seed: func(r *readiness.Tracker) {
 				r.Observe("gw", boom) // UNKNOWN -> NOT_READY
 			},
-			wantState:  readinesspb.State_STATE_READY,
+			wantState:  readinessfb.StateSTATE_READY,
 			wantReason: "",
 		},
 	}
@@ -147,12 +147,12 @@ func TestTracker_ObserveHoldOnRegression(t *testing.T) {
 			tt.seed(r)
 
 			var finalErr error
-			if tt.wantState != readinesspb.State_STATE_READY {
+			if tt.wantState != readinessfb.StateSTATE_READY {
 				finalErr = boom
 			}
 			r.Observe("gw", finalErr)
 
-			resp := r.Ready(&readinesspb.ReadyRequest{})
+			resp := r.Ready()
 			require.Len(t, resp.Scopes, 1)
 			s := resp.Scopes[0]
 			assert.Equal(t, tt.wantState, s.State)
@@ -171,14 +171,14 @@ func TestTracker_LastTransitionTime_OnlyChangesOnStateChange(t *testing.T) {
 
 	// First observation: UNKNOWN -> READY.
 	r.Observe("gw-a", nil)
-	resp1 := r.Ready(&readinesspb.ReadyRequest{})
+	resp1 := r.Ready()
 	require.Len(t, resp1.Scopes, 1)
 	ltt1 := resp1.Scopes[0].LastTransitionTime.AsTime()
 	obs1 := resp1.Scopes[0].ObservedAt.AsTime()
 
 	// Second observation with same outcome (READY -> READY): ltt must not change.
 	r.Observe("gw-a", nil)
-	resp2 := r.Ready(&readinesspb.ReadyRequest{})
+	resp2 := r.Ready()
 	require.Len(t, resp2.Scopes, 1)
 	ltt2 := resp2.Scopes[0].LastTransitionTime.AsTime()
 	obs2 := resp2.Scopes[0].ObservedAt.AsTime()
@@ -190,7 +190,7 @@ func TestTracker_LastTransitionTime_OnlyChangesOnStateChange(t *testing.T) {
 
 	// Third observation with failure (READY -> DEGRADED): ltt must change.
 	r.Observe("gw-a", errors.New("boom"))
-	resp3 := r.Ready(&readinesspb.ReadyRequest{})
+	resp3 := r.Ready()
 	require.Len(t, resp3.Scopes, 1)
 	ltt3 := resp3.Scopes[0].LastTransitionTime.AsTime()
 
@@ -203,15 +203,15 @@ func TestTracker_ScopeFilter(t *testing.T) {
 	r.Observe("gw-a", nil)
 	r.Observe("gw-b", errors.New("down"))
 
-	resp := r.Ready(&readinesspb.ReadyRequest{Scopes: []string{"gw-b"}})
+	resp := r.Ready("gw-b")
 	require.Len(t, resp.Scopes, 1)
 	assert.Equal(t, "gw-b", resp.Scopes[0].Name)
-	assert.Equal(t, readinesspb.State_STATE_NOT_READY, resp.Scopes[0].State)
+	assert.Equal(t, readinessfb.StateSTATE_NOT_READY, resp.Scopes[0].State)
 }
 
 func TestTracker_ScopeFilter_Empty_ReturnsAll(t *testing.T) {
 	r := readiness.NewTracker(specs("gw-a", "gw-b"))
-	resp := r.Ready(&readinesspb.ReadyRequest{})
+	resp := r.Ready()
 	assert.Len(t, resp.Scopes, 2)
 }
 
@@ -220,10 +220,10 @@ func TestTracker_UnknownGatewayIgnored(t *testing.T) {
 	// Observe on an unknown id must not panic.
 	r.Observe("gw-x", nil)
 
-	resp := r.Ready(&readinesspb.ReadyRequest{})
+	resp := r.Ready()
 	require.Len(t, resp.Scopes, 1)
 	assert.Equal(t, "gw-a", resp.Scopes[0].Name)
-	assert.Equal(t, readinesspb.State_STATE_UNKNOWN, resp.Scopes[0].State)
+	assert.Equal(t, readinessfb.StateSTATE_UNKNOWN, resp.Scopes[0].State)
 }
 
 func TestTracker_Drain(t *testing.T) {
@@ -234,10 +234,10 @@ func TestTracker_Drain(t *testing.T) {
 
 	r.Drain()
 
-	resp := r.Ready(&readinesspb.ReadyRequest{})
+	resp := r.Ready()
 	require.Len(t, resp.Scopes, 2)
 	for _, s := range resp.Scopes {
-		assert.Equal(t, readinesspb.State_STATE_NOT_READY, s.State)
+		assert.Equal(t, readinessfb.StateSTATE_NOT_READY, s.State)
 		require.Len(t, s.Reasons, 1)
 		assert.Equal(t, "SHUTTING_DOWN", s.Reasons[0].Code)
 		assert.NotNil(t, s.ObservedAt)
@@ -249,12 +249,12 @@ func TestTracker_Drain_TransitionTimeOnlyOnChange(t *testing.T) {
 
 	// Put gw-a in NOT_READY already via a failed observe.
 	r.Observe("gw-a", errors.New("boom"))
-	resp1 := r.Ready(&readinesspb.ReadyRequest{})
+	resp1 := r.Ready()
 	ltt1 := resp1.Scopes[0].LastTransitionTime.AsTime()
 
 	// Drain: already NOT_READY, so last_transition_time must stay the same.
 	r.Drain()
-	resp2 := r.Ready(&readinesspb.ReadyRequest{})
+	resp2 := r.Ready()
 	ltt2 := resp2.Scopes[0].LastTransitionTime.AsTime()
 
 	assert.Equal(t, ltt1, ltt2,
@@ -265,19 +265,19 @@ func TestTracker_Set_UpsertNewScope(t *testing.T) {
 	r := readiness.NewTracker(specs("gw-a"))
 
 	// Set a scope that was not in the initial list.
-	r.Set("rib", readinesspb.State_STATE_READY)
+	r.Set("rib", readinessfb.StateSTATE_READY)
 
-	resp := r.Ready(&readinesspb.ReadyRequest{})
+	resp := r.Ready()
 	require.Len(t, resp.Scopes, 2)
 
-	var ribScope *readinesspb.Scope
+	var ribScope *readinessfb.ScopeT
 	for _, s := range resp.Scopes {
 		if s.Name == "rib" {
 			ribScope = s
 		}
 	}
 	require.NotNil(t, ribScope)
-	assert.Equal(t, readinesspb.State_STATE_READY, ribScope.State)
+	assert.Equal(t, readinessfb.StateSTATE_READY, ribScope.State)
 	assert.NotNil(t, ribScope.ObservedAt)
 	assert.NotNil(t, ribScope.LastTransitionTime)
 }
@@ -285,21 +285,21 @@ func TestTracker_Set_UpsertNewScope(t *testing.T) {
 func TestTracker_Set_TransitionTimeOnlyOnStateChange(t *testing.T) {
 	r := readiness.NewTracker(specs("gw-a"))
 
-	r.Set("gw-a", readinesspb.State_STATE_READY)
-	resp1 := r.Ready(&readinesspb.ReadyRequest{})
+	r.Set("gw-a", readinessfb.StateSTATE_READY)
+	resp1 := r.Ready()
 	ltt1 := resp1.Scopes[0].LastTransitionTime.AsTime()
 
 	// Second Set with same state must not advance last_transition_time.
-	r.Set("gw-a", readinesspb.State_STATE_READY)
-	resp2 := r.Ready(&readinesspb.ReadyRequest{})
+	r.Set("gw-a", readinessfb.StateSTATE_READY)
+	resp2 := r.Ready()
 	ltt2 := resp2.Scopes[0].LastTransitionTime.AsTime()
 
 	assert.Equal(t, ltt1, ltt2, "last_transition_time must not change on same-state Set")
 
 	// Transition to NOT_READY must advance last_transition_time.
-	r.SetWithReason("gw-a", readinesspb.State_STATE_NOT_READY,
-		&readinesspb.Reason{Code: "SYNCING"})
-	resp3 := r.Ready(&readinesspb.ReadyRequest{})
+	r.SetWithReason("gw-a", readinessfb.StateSTATE_NOT_READY,
+		&readinessfb.ReasonT{Code: "SYNCING"})
+	resp3 := r.Ready()
 	ltt3 := resp3.Scopes[0].LastTransitionTime.AsTime()
 
 	assert.True(t, ltt3.Equal(ltt2) || ltt3.After(ltt2),
@@ -309,17 +309,17 @@ func TestTracker_Set_TransitionTimeOnlyOnStateChange(t *testing.T) {
 func TestTracker_Set_ReasonsUpdated(t *testing.T) {
 	r := readiness.NewTracker(specs("gw-a"))
 
-	r.SetWithReason("gw-a", readinesspb.State_STATE_NOT_READY,
-		&readinesspb.Reason{Code: "SYNCING"})
+	r.SetWithReason("gw-a", readinessfb.StateSTATE_NOT_READY,
+		&readinessfb.ReasonT{Code: "SYNCING"})
 
-	resp1 := r.Ready(&readinesspb.ReadyRequest{})
+	resp1 := r.Ready()
 	require.Len(t, resp1.Scopes[0].Reasons, 1)
 	assert.Equal(t, "SYNCING", resp1.Scopes[0].Reasons[0].Code)
 
 	// Transition to READY clears reasons.
-	r.Set("gw-a", readinesspb.State_STATE_READY)
+	r.Set("gw-a", readinessfb.StateSTATE_READY)
 
-	resp2 := r.Ready(&readinesspb.ReadyRequest{})
+	resp2 := r.Ready()
 	assert.Empty(t, resp2.Scopes[0].Reasons)
 }
 
@@ -329,11 +329,11 @@ func TestTracker_Touch_AdvancesObservedAt(t *testing.T) {
 
 		// Drive the scope to a known state.
 		r.SetWithReason("neighbours",
-			readinesspb.State_STATE_READY,
-			&readinesspb.Reason{Code: "SYNCED"},
+			readinessfb.StateSTATE_READY,
+			&readinessfb.ReasonT{Code: "SYNCED"},
 		)
 
-		resp1 := r.Ready(&readinesspb.ReadyRequest{})
+		resp1 := r.Ready()
 		require.Len(t, resp1.Scopes, 1)
 		s1 := resp1.Scopes[0]
 
@@ -347,7 +347,7 @@ func TestTracker_Touch_AdvancesObservedAt(t *testing.T) {
 
 		r.Touch("neighbours")
 
-		resp2 := r.Ready(&readinesspb.ReadyRequest{})
+		resp2 := r.Ready()
 		require.Len(t, resp2.Scopes, 1)
 		s2 := resp2.Scopes[0]
 
@@ -368,7 +368,7 @@ func TestTracker_Touch_UnknownScope_NoOp(t *testing.T) {
 	// Touch an unknown scope must not panic and must not create the scope.
 	r.Touch("bird-session")
 
-	resp := r.Ready(&readinesspb.ReadyRequest{})
+	resp := r.Ready()
 	require.Len(t, resp.Scopes, 1)
 	assert.Equal(t, "neighbours", resp.Scopes[0].Name)
 }
@@ -390,16 +390,16 @@ func TestTracker_Ready_ExpectedObservationIntervalsByScope(t *testing.T) {
 		{Name: "route", ExpectedObservationInterval: 30 * time.Second},
 		{Name: "gateway"},
 	})
-	r.Set("neighbours", readinesspb.State_STATE_READY)
-	r.Set("route", readinesspb.State_STATE_READY)
-	r.Set("gateway", readinesspb.State_STATE_READY)
+	r.Set("neighbours", readinessfb.StateSTATE_READY)
+	r.Set("route", readinessfb.StateSTATE_READY)
+	r.Set("gateway", readinessfb.StateSTATE_READY)
 
-	resp := r.Ready(&readinesspb.ReadyRequest{})
+	resp := r.Ready()
 	require.Len(t, resp.Scopes, 3)
 
-	scopes := map[string]*readinesspb.Scope{}
-	for _, scope := range resp.GetScopes() {
-		scopes[scope.GetName()] = scope
+	scopes := map[string]*readinessfb.ScopeT{}
+	for _, scope := range resp.Scopes {
+		scopes[scope.Name] = scope
 	}
 
 	require.NotNil(t, scopes["neighbours"])
@@ -428,8 +428,8 @@ func newObservedTracker(t *testing.T, scopes []string, operatorName string) (*re
 func TestTracker_Log_SetTransitionLogsEntry(t *testing.T) {
 	r, logs := newObservedTracker(t, []string{"gw-a"}, "route")
 
-	r.SetWithReason("gw-a", readinesspb.State_STATE_READY,
-		&readinesspb.Reason{Code: "SYNCED", Message: "all good"})
+	r.SetWithReason("gw-a", readinessfb.StateSTATE_READY,
+		&readinessfb.ReasonT{Code: "SYNCED", Message: "all good"})
 
 	require.Equal(t, 1, logs.Len())
 	entry := logs.All()[0]
@@ -439,8 +439,8 @@ func TestTracker_Log_SetTransitionLogsEntry(t *testing.T) {
 	fields := entry.ContextMap()
 	assert.Equal(t, "route", fields["operator"])
 	assert.Equal(t, "gw-a", fields["scope"])
-	assert.Equal(t, readinesspb.State_STATE_UNKNOWN.String(), fields["from"])
-	assert.Equal(t, readinesspb.State_STATE_READY.String(), fields["to"])
+	assert.Equal(t, readinessfb.StateSTATE_UNKNOWN.String(), fields["from"])
+	assert.Equal(t, readinessfb.StateSTATE_READY.String(), fields["to"])
 	assert.Equal(t, "SYNCED", fields["reason"])
 	assert.Equal(t, "all good", fields["reason_message"])
 }
@@ -449,24 +449,24 @@ func TestTracker_Log_SetNoopLogs_Nothing(t *testing.T) {
 	r, logs := newObservedTracker(t, []string{"gw-a"}, "route")
 
 	// First Set: UNKNOWN -> READY (transition, will log).
-	r.Set("gw-a", readinesspb.State_STATE_READY)
+	r.Set("gw-a", readinessfb.StateSTATE_READY)
 	require.Equal(t, 1, logs.Len())
 
 	// Second Set: READY -> READY (no state change, must not log).
-	r.Set("gw-a", readinesspb.State_STATE_READY)
+	r.Set("gw-a", readinessfb.StateSTATE_READY)
 	assert.Equal(t, 1, logs.Len(), "no-op Set must not emit a log entry")
 }
 
 func TestTracker_Log_SetReasonOnlyChange_LogsNothing(t *testing.T) {
 	r, logs := newObservedTracker(t, []string{"gw-a"}, "route")
 
-	r.SetWithReason("gw-a", readinesspb.State_STATE_DEGRADED,
-		&readinesspb.Reason{Code: "RECONNECTING"})
+	r.SetWithReason("gw-a", readinessfb.StateSTATE_DEGRADED,
+		&readinessfb.ReasonT{Code: "RECONNECTING"})
 	require.Equal(t, 1, logs.Len())
 
 	// Same state (DEGRADED), different reason — must not log.
-	r.SetWithReason("gw-a", readinesspb.State_STATE_DEGRADED,
-		&readinesspb.Reason{Code: "DOWN"})
+	r.SetWithReason("gw-a", readinessfb.StateSTATE_DEGRADED,
+		&readinessfb.ReasonT{Code: "DOWN"})
 	assert.Equal(t, 1, logs.Len(), "reason-only change must not emit a log entry")
 }
 
@@ -485,8 +485,8 @@ func TestTracker_Log_ObserveReadyToDegraded(t *testing.T) {
 	fields := entry.ContextMap()
 	assert.Equal(t, "forward", fields["operator"])
 	assert.Equal(t, "gw", fields["scope"])
-	assert.Equal(t, readinesspb.State_STATE_READY.String(), fields["from"])
-	assert.Equal(t, readinesspb.State_STATE_DEGRADED.String(), fields["to"])
+	assert.Equal(t, readinessfb.StateSTATE_READY.String(), fields["from"])
+	assert.Equal(t, readinessfb.StateSTATE_DEGRADED.String(), fields["to"])
 }
 
 func TestTracker_Log_ObserveRepeatedFailure_LogsNothing(t *testing.T) {
@@ -541,19 +541,19 @@ func TestTracker_DrainLatch_SetAfterDrainIsNoop(t *testing.T) {
 	tests := []struct {
 		name       string
 		latch      bool
-		wantState  readinesspb.State
+		wantState  readinessfb.State
 		wantReason string
 	}{
 		{
 			name:       "with latch: Set after Drain is no-op",
 			latch:      true,
-			wantState:  readinesspb.State_STATE_NOT_READY,
+			wantState:  readinessfb.StateSTATE_NOT_READY,
 			wantReason: "SHUTTING_DOWN",
 		},
 		{
 			name:       "without latch: Set after Drain takes effect",
 			latch:      false,
-			wantState:  readinesspb.State_STATE_READY,
+			wantState:  readinessfb.StateSTATE_READY,
 			wantReason: "",
 		},
 	}
@@ -567,9 +567,9 @@ func TestTracker_DrainLatch_SetAfterDrainIsNoop(t *testing.T) {
 			r := readiness.NewTracker(specs("gw"), opts...)
 
 			r.Drain()
-			r.Set("gw", readinesspb.State_STATE_READY)
+			r.Set("gw", readinessfb.StateSTATE_READY)
 
-			resp := r.Ready(&readinesspb.ReadyRequest{})
+			resp := r.Ready()
 			require.Len(t, resp.Scopes, 1)
 			s := resp.Scopes[0]
 
@@ -593,14 +593,14 @@ func collectWatch(
 	t *testing.T,
 	ctx context.Context,
 	tracker *readiness.Tracker,
-	req *readinesspb.ReadyRequest,
+	names []string,
 	bufSize int,
-) (<-chan *readinesspb.ReadyResponse, *errgroup.Group) {
+) (<-chan *readinessfb.ReadyResponseT, *errgroup.Group) {
 	t.Helper()
-	ch := make(chan *readinesspb.ReadyResponse, bufSize)
+	ch := make(chan *readinessfb.ReadyResponseT, bufSize)
 	eg, ctx2 := errgroup.WithContext(ctx)
 	eg.Go(func() error {
-		return tracker.Watch(ctx2, req, func(resp *readinesspb.ReadyResponse) error {
+		return tracker.Watch(ctx2, names, func(resp *readinessfb.ReadyResponseT) error {
 			ch <- resp
 			return nil
 		})
@@ -610,9 +610,9 @@ func collectWatch(
 
 // scopeByName finds a Scope by name in a ReadyResponse, returning nil if not
 // present.
-func scopeByName(resp *readinesspb.ReadyResponse, name string) *readinesspb.Scope {
-	for _, s := range resp.GetScopes() {
-		if s.GetName() == name {
+func scopeByName(resp *readinessfb.ReadyResponseT, name string) *readinessfb.ScopeT {
+	for _, s := range resp.Scopes {
+		if s.Name == name {
 			return s
 		}
 	}
@@ -621,7 +621,7 @@ func scopeByName(resp *readinesspb.ReadyResponse, name string) *readinesspb.Scop
 
 // recvTimeout reads one message from ch, failing the test if nothing arrives
 // within the given timeout.
-func recvTimeout(t *testing.T, ch <-chan *readinesspb.ReadyResponse, timeout time.Duration) *readinesspb.ReadyResponse {
+func recvTimeout(t *testing.T, ch <-chan *readinessfb.ReadyResponseT, timeout time.Duration) *readinessfb.ReadyResponseT {
 	t.Helper()
 	select {
 	case msg := <-ch:
@@ -634,7 +634,7 @@ func recvTimeout(t *testing.T, ch <-chan *readinesspb.ReadyResponse, timeout tim
 
 // assertNoMsg asserts that no message is pending on ch once every goroutine
 // in the synctest bubble has blocked, so it must run inside a bubble.
-func assertNoMsg(t *testing.T, ch <-chan *readinesspb.ReadyResponse) {
+func assertNoMsg(t *testing.T, ch <-chan *readinessfb.ReadyResponseT) {
 	t.Helper()
 	synctest.Wait()
 	select {
@@ -648,23 +648,23 @@ const watchTimeout = 200 * time.Millisecond
 
 func TestWatch_InitialSnapshot_AllScopes(t *testing.T) {
 	r := readiness.NewTracker(specs("gw-a", "gw-b"))
-	r.Set("gw-a", readinesspb.State_STATE_READY)
+	r.Set("gw-a", readinessfb.StateSTATE_READY)
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
-	ch, eg := collectWatch(t, ctx, r, &readinesspb.ReadyRequest{}, 8)
+	ch, eg := collectWatch(t, ctx, r, nil, 8)
 
 	snap := recvTimeout(t, ch, watchTimeout)
 	require.Len(t, snap.Scopes, 2)
 
 	sa := scopeByName(snap, "gw-a")
 	require.NotNil(t, sa)
-	assert.Equal(t, readinesspb.State_STATE_READY, sa.State)
+	assert.Equal(t, readinessfb.StateSTATE_READY, sa.State)
 
 	sb := scopeByName(snap, "gw-b")
 	require.NotNil(t, sb)
-	assert.Equal(t, readinesspb.State_STATE_UNKNOWN, sb.State)
+	assert.Equal(t, readinessfb.StateSTATE_UNKNOWN, sb.State)
 
 	cancel()
 	require.NoError(t, eg.Wait())
@@ -672,18 +672,18 @@ func TestWatch_InitialSnapshot_AllScopes(t *testing.T) {
 
 func TestWatch_InitialSnapshot_HonorsFilter(t *testing.T) {
 	r := readiness.NewTracker(specs("gw-a", "gw-b", "gw-c"))
-	r.Set("gw-a", readinesspb.State_STATE_READY)
-	r.Set("gw-b", readinesspb.State_STATE_NOT_READY)
+	r.Set("gw-a", readinessfb.StateSTATE_READY)
+	r.Set("gw-b", readinessfb.StateSTATE_NOT_READY)
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
-	ch, eg := collectWatch(t, ctx, r, &readinesspb.ReadyRequest{Scopes: []string{"gw-a"}}, 8)
+	ch, eg := collectWatch(t, ctx, r, []string{"gw-a"}, 8)
 
 	snap := recvTimeout(t, ch, watchTimeout)
 	require.Len(t, snap.Scopes, 1)
 	assert.Equal(t, "gw-a", snap.Scopes[0].Name)
-	assert.Equal(t, readinesspb.State_STATE_READY, snap.Scopes[0].State)
+	assert.Equal(t, readinessfb.StateSTATE_READY, snap.Scopes[0].State)
 
 	cancel()
 	require.NoError(t, eg.Wait())
@@ -695,17 +695,17 @@ func TestWatch_StateChange_EmitsDelta(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
-	ch, eg := collectWatch(t, ctx, r, &readinesspb.ReadyRequest{}, 8)
+	ch, eg := collectWatch(t, ctx, r, nil, 8)
 
 	// Consume the initial snapshot.
 	recvTimeout(t, ch, watchTimeout)
 
-	r.Set("gw-a", readinesspb.State_STATE_READY)
+	r.Set("gw-a", readinessfb.StateSTATE_READY)
 
 	delta := recvTimeout(t, ch, watchTimeout)
 	require.Len(t, delta.Scopes, 1)
 	assert.Equal(t, "gw-a", delta.Scopes[0].Name)
-	assert.Equal(t, readinesspb.State_STATE_READY, delta.Scopes[0].State)
+	assert.Equal(t, readinessfb.StateSTATE_READY, delta.Scopes[0].State)
 
 	cancel()
 	require.NoError(t, eg.Wait())
@@ -713,23 +713,23 @@ func TestWatch_StateChange_EmitsDelta(t *testing.T) {
 
 func TestWatch_ReasonOnlyChange_EmitsDelta(t *testing.T) {
 	r := readiness.NewTracker(specs("gw-a"))
-	r.SetWithReason("gw-a", readinesspb.State_STATE_DEGRADED, &readinesspb.Reason{Code: "OLD"})
+	r.SetWithReason("gw-a", readinessfb.StateSTATE_DEGRADED, &readinessfb.ReasonT{Code: "OLD"})
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
-	ch, eg := collectWatch(t, ctx, r, &readinesspb.ReadyRequest{}, 8)
+	ch, eg := collectWatch(t, ctx, r, nil, 8)
 
 	// Consume the initial snapshot.
 	recvTimeout(t, ch, watchTimeout)
 
 	// Same state, different reason — must emit.
-	r.SetWithReason("gw-a", readinesspb.State_STATE_DEGRADED, &readinesspb.Reason{Code: "NEW"})
+	r.SetWithReason("gw-a", readinessfb.StateSTATE_DEGRADED, &readinessfb.ReasonT{Code: "NEW"})
 
 	delta := recvTimeout(t, ch, watchTimeout)
 	require.Len(t, delta.Scopes, 1)
 	assert.Equal(t, "gw-a", delta.Scopes[0].Name)
-	assert.Equal(t, readinesspb.State_STATE_DEGRADED, delta.Scopes[0].State)
+	assert.Equal(t, readinessfb.StateSTATE_DEGRADED, delta.Scopes[0].State)
 	require.Len(t, delta.Scopes[0].Reasons, 1)
 	assert.Equal(t, "NEW", delta.Scopes[0].Reasons[0].Code)
 
@@ -742,12 +742,12 @@ func TestWatch_ReasonOnlyChange_EmitsDelta(t *testing.T) {
 func TestWatch_Touch_EmitsNothing(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r := readiness.NewTracker(specs("gw-a"))
-		r.Set("gw-a", readinesspb.State_STATE_READY)
+		r.Set("gw-a", readinessfb.StateSTATE_READY)
 
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 
-		ch, eg := collectWatch(t, ctx, r, &readinesspb.ReadyRequest{}, 8)
+		ch, eg := collectWatch(t, ctx, r, nil, 8)
 
 		snap := recvTimeout(t, ch, watchTimeout)
 		observedBefore := snap.Scopes[0].ObservedAt.AsTime()
@@ -756,7 +756,7 @@ func TestWatch_Touch_EmitsNothing(t *testing.T) {
 		r.Touch("gw-a")
 
 		assertNoMsg(t, ch)
-		resp := r.Ready(&readinesspb.ReadyRequest{})
+		resp := r.Ready()
 		require.Len(t, resp.Scopes, 1)
 		assert.True(t, resp.Scopes[0].ObservedAt.AsTime().After(observedBefore))
 
@@ -770,21 +770,21 @@ func TestWatch_Touch_EmitsNothing(t *testing.T) {
 func TestWatch_NoopSet_EmitsNothing(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r := readiness.NewTracker(specs("gw-a"))
-		r.Set("gw-a", readinesspb.State_STATE_READY)
+		r.Set("gw-a", readinessfb.StateSTATE_READY)
 
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 
-		ch, eg := collectWatch(t, ctx, r, &readinesspb.ReadyRequest{}, 8)
+		ch, eg := collectWatch(t, ctx, r, nil, 8)
 
 		snap := recvTimeout(t, ch, watchTimeout)
 		observedBefore := snap.Scopes[0].ObservedAt.AsTime()
 
 		time.Sleep(2 * time.Millisecond)
-		r.Set("gw-a", readinesspb.State_STATE_READY)
+		r.Set("gw-a", readinessfb.StateSTATE_READY)
 
 		assertNoMsg(t, ch)
-		resp := r.Ready(&readinesspb.ReadyRequest{})
+		resp := r.Ready()
 		require.Len(t, resp.Scopes, 1)
 		assert.True(t, resp.Scopes[0].ObservedAt.AsTime().After(observedBefore))
 
@@ -803,7 +803,7 @@ func TestWatch_NoopObserve_EmitsNothing(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 
-		ch, eg := collectWatch(t, ctx, r, &readinesspb.ReadyRequest{}, 8)
+		ch, eg := collectWatch(t, ctx, r, nil, 8)
 
 		snap := recvTimeout(t, ch, watchTimeout)
 		observedBefore := snap.Scopes[0].ObservedAt.AsTime()
@@ -812,7 +812,7 @@ func TestWatch_NoopObserve_EmitsNothing(t *testing.T) {
 		r.Observe("gw-a", nil)
 
 		assertNoMsg(t, ch)
-		resp := r.Ready(&readinesspb.ReadyRequest{})
+		resp := r.Ready()
 		require.Len(t, resp.Scopes, 1)
 		assert.True(t, resp.Scopes[0].ObservedAt.AsTime().After(observedBefore))
 
@@ -829,17 +829,17 @@ func TestWatch_DeltaFilteredForDifferentScope(t *testing.T) {
 		defer cancel()
 
 		// Watch only gw-b.
-		ch, eg := collectWatch(t, ctx, r, &readinesspb.ReadyRequest{Scopes: []string{"gw-b"}}, 8)
+		ch, eg := collectWatch(t, ctx, r, []string{"gw-b"}, 8)
 
 		recvTimeout(t, ch, watchTimeout)
 
 		// Mutate gw-a — subscriber watches gw-b only, so no message.
-		r.Set("gw-a", readinesspb.State_STATE_READY)
+		r.Set("gw-a", readinessfb.StateSTATE_READY)
 
 		assertNoMsg(t, ch)
 
 		// Mutate gw-b — now a message must arrive.
-		r.Set("gw-b", readinesspb.State_STATE_NOT_READY)
+		r.Set("gw-b", readinessfb.StateSTATE_NOT_READY)
 
 		delta := recvTimeout(t, ch, watchTimeout)
 		require.Len(t, delta.Scopes, 1)
@@ -852,12 +852,12 @@ func TestWatch_DeltaFilteredForDifferentScope(t *testing.T) {
 
 func TestWatch_Drain_EmitsChangedScopes(t *testing.T) {
 	r := readiness.NewTracker(specs("gw-a", "gw-b"))
-	r.Set("gw-a", readinesspb.State_STATE_READY)
+	r.Set("gw-a", readinessfb.StateSTATE_READY)
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
-	ch, eg := collectWatch(t, ctx, r, &readinesspb.ReadyRequest{}, 8)
+	ch, eg := collectWatch(t, ctx, r, nil, 8)
 
 	recvTimeout(t, ch, watchTimeout)
 
@@ -867,7 +867,7 @@ func TestWatch_Drain_EmitsChangedScopes(t *testing.T) {
 	// Both scopes transitioned: gw-a READY->NOT_READY, gw-b UNKNOWN->NOT_READY.
 	require.Len(t, delta.Scopes, 2)
 	for _, s := range delta.Scopes {
-		assert.Equal(t, readinesspb.State_STATE_NOT_READY, s.State)
+		assert.Equal(t, readinessfb.StateSTATE_NOT_READY, s.State)
 		require.Len(t, s.Reasons, 1)
 		assert.Equal(t, "SHUTTING_DOWN", s.Reasons[0].Code)
 	}
@@ -884,7 +884,7 @@ func TestWatch_CtxCancel_ReturnsNil(t *testing.T) {
 
 		eg, ctx2 := errgroup.WithContext(ctx)
 		eg.Go(func() error {
-			return r.Watch(ctx2, &readinesspb.ReadyRequest{}, func(_ *readinesspb.ReadyResponse) error {
+			return r.Watch(ctx2, nil, func(_ *readinessfb.ReadyResponseT) error {
 				return nil
 			})
 		})
@@ -904,29 +904,29 @@ func TestWatch_GatewayStyle_DrainLatch(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 
-		ch, eg := collectWatch(t, ctx, r, &readinesspb.ReadyRequest{}, 8)
+		ch, eg := collectWatch(t, ctx, r, nil, 8)
 
 		// Initial snapshot: gateway is UNKNOWN.
 		snap := recvTimeout(t, ch, watchTimeout)
 		require.Len(t, snap.Scopes, 1)
-		assert.Equal(t, readinesspb.State_STATE_UNKNOWN, snap.Scopes[0].State)
+		assert.Equal(t, readinessfb.StateSTATE_UNKNOWN, snap.Scopes[0].State)
 
 		// Set to READY — delta must arrive.
-		r.Set("gateway", readinesspb.State_STATE_READY)
+		r.Set("gateway", readinessfb.StateSTATE_READY)
 		delta1 := recvTimeout(t, ch, watchTimeout)
 		require.Len(t, delta1.Scopes, 1)
-		assert.Equal(t, readinesspb.State_STATE_READY, delta1.Scopes[0].State)
+		assert.Equal(t, readinessfb.StateSTATE_READY, delta1.Scopes[0].State)
 
 		// Drain — NOT_READY + SHUTTING_DOWN delta.
 		r.Drain()
 		delta2 := recvTimeout(t, ch, watchTimeout)
 		require.Len(t, delta2.Scopes, 1)
-		assert.Equal(t, readinesspb.State_STATE_NOT_READY, delta2.Scopes[0].State)
+		assert.Equal(t, readinessfb.StateSTATE_NOT_READY, delta2.Scopes[0].State)
 		require.Len(t, delta2.Scopes[0].Reasons, 1)
 		assert.Equal(t, "SHUTTING_DOWN", delta2.Scopes[0].Reasons[0].Code)
 
 		// With latch active, Set is a no-op — no more messages.
-		r.Set("gateway", readinesspb.State_STATE_READY)
+		r.Set("gateway", readinessfb.StateSTATE_READY)
 		assertNoMsg(t, ch)
 
 		cancel()
@@ -948,7 +948,7 @@ func TestWatch_ConcurrentSubscribersAndMutators(t *testing.T) {
 	subEg, _ := errgroup.WithContext(t.Context())
 	for range numSubscribers {
 		subEg.Go(func() error {
-			_ = r.Watch(ctx, &readinesspb.ReadyRequest{}, func(_ *readinesspb.ReadyResponse) error {
+			_ = r.Watch(ctx, nil, func(_ *readinessfb.ReadyResponseT) error {
 				return nil
 			})
 			return nil
@@ -959,9 +959,9 @@ func TestWatch_ConcurrentSubscribersAndMutators(t *testing.T) {
 	eg.Go(func() error {
 		for idx := range numMutations {
 			if idx%3 == 0 {
-				r.Set("gw-a", readinesspb.State_STATE_READY)
+				r.Set("gw-a", readinessfb.StateSTATE_READY)
 			} else if idx%3 == 1 {
-				r.Set("gw-b", readinesspb.State_STATE_NOT_READY)
+				r.Set("gw-b", readinessfb.StateSTATE_NOT_READY)
 			} else {
 				r.Touch("gw-a")
 			}

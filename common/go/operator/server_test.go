@@ -18,28 +18,10 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
-	readinesspb "github.com/yanet-platform/yanet2/common/readinesspb/v1"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/readiness"
+	readinessfb "github.com/yanet-platform/yanet2/common/readinessfb/v1"
+	pipelinefb "github.com/yanet-platform/yanet2/operators/pipeline/operatorfb/v1"
 )
-
-// blockingReadinessServer is a fake ReadinessServiceServer whose Watch
-// handler blocks on the stream context instead of returning, reproducing a
-// server-streaming RPC that only ends once the client disconnects.
-type blockingReadinessServer struct {
-	ynpb.UnimplementedReadinessServiceServer
-}
-
-func (m *blockingReadinessServer) Watch(
-	req *readinesspb.ReadyRequest,
-	stream ynpb.ReadinessService_WatchServer,
-) error {
-	if err := stream.Send(&readinesspb.ReadyResponse{}); err != nil {
-		return err
-	}
-
-	<-stream.Context().Done()
-	return stream.Context().Err()
-}
 
 // TestGRPCServer_Run_ShutsDownWithOpenStream verifies that GRPCServer.Run
 // returns within a bounded time after its context is canceled, even while a
@@ -49,13 +31,10 @@ func (m *blockingReadinessServer) Watch(
 func TestGRPCServer_Run_ShutsDownWithOpenStream(t *testing.T) {
 	t.Parallel()
 
-	registrar := func(server *grpc.Server) string {
-		ynpb.RegisterReadinessServiceServer(server, &blockingReadinessServer{})
-		return ynpb.ReadinessService_ServiceDesc.ServiceName
-	}
+	registrar := NewReadinessServiceRegistrar("pipeline", readiness.NewTracker(nil))
 
 	server, serviceNames := NewGRPCServer(GRPCServerConfig{}, []ServiceRegistrar{registrar}, WithGRPCLog(zap.NewNop()))
-	require.Equal(t, []string{ynpb.ReadinessService_ServiceDesc.ServiceName}, serviceNames)
+	require.Equal(t, []string{pipelinefb.ReadinessService_ServiceDesc.ServiceName}, serviceNames)
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -71,15 +50,15 @@ func TestGRPCServer_Run_ShutsDownWithOpenStream(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
 
-	client := ynpb.NewReadinessServiceClient(conn)
+	client := pipelinefb.NewReadinessServiceClient(conn)
 
 	// The stream is deliberately left open: the client never calls
 	// CloseSend or cancels its context, matching the reproduction where an
 	// open readiness watch wedges GracefulStop forever.
-	var stream ynpb.ReadinessService_WatchClient
+	var stream grpc.ServerStreamingClient[readinessfb.ReadyResponse]
 	require.Eventually(t, func() bool {
 		var watchErr error
-		stream, watchErr = client.Watch(t.Context(), &readinesspb.ReadyRequest{})
+		stream, watchErr = client.Watch(t.Context(), readinessfb.NewRequest())
 		if watchErr != nil {
 			return false
 		}

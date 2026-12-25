@@ -20,7 +20,6 @@ members = [
     "common/rust/commonfb",
     "common/rust/commonpb",
     "common/rust/filterpb",
-    "common/rust/readinesspb",
     "common/rust/ynpb",
     "cli/ync-build",
     "cli/rpc",
@@ -77,7 +76,6 @@ publish = false
 [workspace.dependencies]
 commonpb = { path = "common/rust/commonpb", package = "yanet-commonpb" }
 filterpb = { path = "common/rust/filterpb", package = "yanet-filterpb" }
-readinesspb = { path = "common/rust/readinesspb", package = "yanet-readinesspb" }
 ync = { path = "cli/core", package = "yanet-cli" }
 ync-build = { path = "cli/ync-build", package = "yanet-cli-build" }
 metrics-client = { path = "cli/metrics", package = "yanet-cli-metrics-client" }
@@ -104,7 +102,6 @@ tempfile = "3"
 tokio = "1"
 tonic = { version = "0.14", features = ["gzip", "zstd"] }
 tonic-health = "0.14"
-tonic-prost = "0.14"
 tonic-prost-build = { version = "0.14", default-features = false, features = ["transport"] }
 tower = { version = "0.5", features = ["util"] }
 
@@ -167,5 +164,4 @@ yanet-cli-rpc = { opt-level = "s" }
 yanet-cli-unrdup = { opt-level = "s", codegen-units = 1 }
 yanet-commonpb = { opt-level = "s" }
 yanet-filterpb = { opt-level = "s" }
-yanet-readinesspb = { opt-level = "s" }
 yanet-ynpb = { opt-level = "s" }

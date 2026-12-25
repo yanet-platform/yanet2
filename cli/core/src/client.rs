@@ -30,7 +30,6 @@ use std::{
 };
 
 use http::{Uri, uri::PathAndQuery};
-use prost::Message;
 use rustls::{
     DigitallySignedStruct, SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
@@ -40,11 +39,9 @@ use rustls::{
 use tonic::{
     Request, Response, Status,
     body::Body,
-    client::Grpc,
     codec::CompressionEncoding,
     transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity},
 };
-use tonic_prost::ProstCodec;
 use tower::{Layer, ServiceExt, util::BoxCloneSyncService};
 /// Channel type with all interceptors applied.
 ///
@@ -452,20 +449,7 @@ impl Connection {
         Req: ync_rpc::Encode,
         Resp: ync_rpc::Decode,
     {
-        let mut grpc = ync_rpc::Client::new(self.channel.clone())
-            .send_compressed(CompressionEncoding::Zstd)
-            .accept_compressed(CompressionEncoding::Zstd)
-            .accept_compressed(CompressionEncoding::Gzip);
-
-        let path = PathAndQuery::try_from(format!("/{service}/{method}")).map_err(|err| {
-            Error::from_status(
-                Status::invalid_argument(err.to_string()),
-                action,
-                &self.endpoint,
-                service,
-            )
-        })?;
-
+        let (mut grpc, path) = self.dynamic_call(action, service, method)?;
         grpc.unary_at(Request::new(request), path)
             .await
             .map(|response| response.into_inner())
@@ -490,32 +474,13 @@ impl Connection {
         mut on_message: F,
     ) -> Result<(), Error>
     where
-        Req: Message + Send + Sync + 'static,
-        Resp: Message + Default + Send + Sync + 'static,
+        Req: ync_rpc::Encode,
+        Resp: ync_rpc::Decode,
         F: FnMut(Resp),
     {
-        let mut grpc = Grpc::new(self.channel.clone())
-            .send_compressed(CompressionEncoding::Zstd)
-            .accept_compressed(CompressionEncoding::Zstd)
-            .accept_compressed(CompressionEncoding::Gzip);
-
-        let path = PathAndQuery::try_from(format!("/{service}/{method}")).map_err(|err| {
-            Error::from_status(
-                Status::invalid_argument(err.to_string()),
-                action,
-                &self.endpoint,
-                service,
-            )
-        })?;
-
-        grpc.ready()
-            .await
-            .map_err(|err| Error::from_status(Status::unavailable(err.to_string()), action, &self.endpoint, service))?;
-
-        let codec: ProstCodec<Req, Resp> = ProstCodec::default();
-
+        let (mut grpc, path) = self.dynamic_call(action, service, method)?;
         let mut stream = grpc
-            .server_streaming(Request::new(request), path, codec)
+            .server_streaming_at(Request::new(request), path)
             .await
             .map_err(|status| Error::from_status(status, action, &self.endpoint, service))?
             .into_inner();
@@ -529,6 +494,29 @@ impl Connection {
         }
 
         Ok(())
+    }
+
+    fn dynamic_call(
+        &self,
+        action: &str,
+        service: &str,
+        method: &str,
+    ) -> Result<(ync_rpc::Client, PathAndQuery), Error> {
+        let grpc = ync_rpc::Client::new(self.channel.clone())
+            .send_compressed(CompressionEncoding::Zstd)
+            .accept_compressed(CompressionEncoding::Zstd)
+            .accept_compressed(CompressionEncoding::Gzip);
+
+        let path = PathAndQuery::try_from(format!("/{service}/{method}")).map_err(|err| {
+            Error::from_status(
+                Status::invalid_argument(err.to_string()),
+                action,
+                &self.endpoint,
+                service,
+            )
+        })?;
+
+        Ok((grpc, path))
     }
 }
 
