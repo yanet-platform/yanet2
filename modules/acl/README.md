@@ -91,11 +91,19 @@ row. The published configuration holds these four tables in one virtual
 slice per family. Codes use 16 bits, or 32 bits if any lane in the family
 distinguishes more than 65,536 sources.
 
+Lanes packs the destination and answer tables independently when shared
+runs save space. Each block of 32 entries records where the value changes
+and points to the sequence of values. For example, `A A B` and `A B B`
+share the sequence `A B`. The worker counts the changes up to the requested
+entry to index that sequence. Offsets and rule numbers remain 32 bits.
+
 Both graph modes use 32-bit address classes. Device, protocol and port
 fields support up to 65,536 classes each. The dense service table can
 grow with the product of distinct devices, protocol classes and port
-classes. The control plane checks the combined lane table size against
-the agent's available memory before allocating each table.
+classes. The control plane checks the combined uncompressed size against
+the agent's available memory before allocating each table. Sharing runs
+reduces the published size. The original tables must still fit at build
+time.
 
 Each family has a 1 GiB build budget for graph words, cache keys and
 values, the initial rule indices, per-class lists of matching rules and

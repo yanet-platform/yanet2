@@ -72,6 +72,7 @@ enum {
 	ACL_GRAPH_MAX_DIRECT_CLASSES = UINT16_MAX + 1,
 	ACL_GRAPH_PAGE_SIZE = UINT8_MAX + 1,
 	ACL_LANE_COUNT = 16,
+	ACL_RUN_BLOCK_SIZE = 32,
 };
 
 enum acl_graph_axis {
@@ -117,6 +118,8 @@ struct acl_lanes {
 	const uint32_t *codes;
 	const uint32_t *answers;
 	uint32_t code_words;
+	bool shared_destinations;
+	bool shared_answers;
 };
 
 /*
@@ -318,16 +321,19 @@ struct acl_filter_ip6_icmp {
 // A lane keeps only the source distinctions needed by its answer rows.
 //
 // The slice holds services, destination rows, source codes and answers,
-// in that order. Row widths and the answer count are in 32-bit words.
-// Each source has one word per lane or two packed codes per word.
+// in that order. Destinations and answers use shared runs when their
+// stored word count is smaller than their logical entry count. Each
+// source has one word per lane or two packed codes per word.
 struct acl_lanes_layout {
 	uint32_t devices;
 	uint32_t service_width;
 	uint32_t destination_rows;
 	uint32_t destination_width;
+	uint32_t destination_words;
 	uint32_t sources;
 	uint32_t code_words;
 	uint32_t answers;
+	uint32_t answer_words;
 };
 
 // Each family owns a slice of graph words in its own memory context.
@@ -427,6 +433,6 @@ struct acl_module_config {
 };
 
 _Static_assert(
-	sizeof(struct acl_module_config) == 4056,
+	sizeof(struct acl_module_config) == 4072,
 	"the configuration changed size: pin the new one, at most 4096 bytes"
 );

@@ -102,6 +102,23 @@ acl_classify_graph(
 	}
 }
 
+// Translate logical slots to word offsets in a table of shared runs.
+//
+// A set bit marks a change at that slot. Counting changes through the
+// requested slot selects its value in the block's shared sequence.
+static inline void
+acl_lane_run_offsets(const uint32_t *table, uint32_t *offset, uint32_t count) {
+	for (uint32_t idx = 0; idx < count; ++idx) {
+		uint32_t slot = offset[idx];
+		const uint32_t *header =
+			table + 2 * (slot / ACL_RUN_BLOCK_SIZE);
+		uint32_t shift =
+			ACL_RUN_BLOCK_SIZE - 1 - slot % ACL_RUN_BLOCK_SIZE;
+		offset[idx] =
+			header[0] + __builtin_popcount(header[1] << shift);
+	}
+}
+
 // A descriptor selects an aligned answer row and a lane. The lane maps
 // the source to the local column shared by all rows in that group.
 static inline __attribute__((always_inline)) void
@@ -125,6 +142,9 @@ acl_lane_answers(
 			code = (pair >> (16 * (slot % 2))) & UINT16_MAX;
 		}
 		offset[idx] = (descriptor & ~mask) + code;
+	}
+	if (lanes->shared_answers) {
+		acl_lane_run_offsets(lanes->answers, offset, batch->count);
 	}
 	for (uint32_t idx = 0; idx < batch->count; ++idx) {
 		rules[batch->at[idx]] = lanes->answers[offset[idx]];
@@ -150,11 +170,14 @@ acl_classify_lanes(
 			&src,
 			&dst
 		);
-		offset[idx] = lanes->services[selector + src + dst];
+		offset[idx] = lanes->services[selector + src + dst] +
+			      batch->right[idx];
+	}
+	if (lanes->shared_destinations) {
+		acl_lane_run_offsets(lanes->destinations, offset, batch->count);
 	}
 	for (uint32_t idx = 0; idx < batch->count; ++idx) {
-		offset[idx] =
-			lanes->destinations[offset[idx] + batch->right[idx]];
+		offset[idx] = lanes->destinations[offset[idx]];
 	}
 	if (lanes->code_words == ACL_LANE_COUNT) {
 		acl_lane_answers(lanes, batch, rules, true);
