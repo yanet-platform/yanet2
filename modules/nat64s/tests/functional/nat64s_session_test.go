@@ -291,7 +291,7 @@ func Test_NAT64s_Session_WanTableFullDropsTheFirstPacket(t *testing.T) {
 	lan := nat64s.sessions.Tables()[0]
 	layer := takeLanLayerOff(nat64s)
 	frames := make([][]byte, 0, sessionMapIndexSize)
-	for offset := 0; offset < sessionMapIndexSize; offset++ {
+	for offset := range sessionMapIndexSize {
 		frames = append(frames, udpFrame(t, client, remoteUnderPrefix, uint16(firstPort+offset), remotePort, nil))
 	}
 	allDropped(t, nat64s.lanRound(t, frames...), sessionMapIndexSize)
@@ -299,9 +299,9 @@ func Test_NAT64s_Session_WanTableFullDropsTheFirstPacket(t *testing.T) {
 	lan.Head.Set(layer)
 
 	late := udpFrame(t, client, remoteUnderPrefix, uint16(firstPort+sessionMapIndexSize), remotePort, nil)
-	for round := uint64(1); round <= 2; round++ {
+	for round := range 2 {
 		allDropped(t, nat64s.lanRound(t, late), 1)
-		require.Equal(t, uint64(sessionMapIndexSize)+round, nat64s.moduleCounter(t, "nat64s_insert_failed"), "the round %d", round)
+		require.Equal(t, uint64(sessionMapIndexSize+round+1), nat64s.moduleCounter(t, "nat64s_insert_failed"), "the round %d", round+1)
 	}
 	// The lan table has room: that the late flow is recorded nowhere is the
 	// wan table's doing.
