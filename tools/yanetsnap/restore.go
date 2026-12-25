@@ -187,38 +187,42 @@ func (m *Snapshot) restoreConfigs(
 	report *RestoreReport,
 	progress func(string),
 ) error {
-	configs := slices.Clone(m.Configs)
-	sort.SliceStable(configs, func(left, right int) bool {
-		first, second := moduleKinds[configs[left].Type], moduleKinds[configs[right].Type]
-		if first.Order != second.Order {
-			return first.Order < second.Order
-		}
-		return configs[left].Type < configs[right].Type
-	})
-	captured := map[string]proto.Message{}
-	for _, config := range configs {
-		captured[config.Type+"/"+config.Name] = config.Response
+	modules := m.modules
+	if modules == nil {
+		modules = moduleKinds
 	}
-	for _, published := range m.Instance.GetCpConfigs() {
+	captured := indexConfigs(m)
+	configs := slices.Clone(m.Instance.GetCpConfigs())
+	sort.SliceStable(configs, func(left, right int) bool {
+		first, second := configs[left].GetType(), configs[right].GetType()
+		if leftOrder, rightOrder := modules[first].Order, modules[second].Order; leftOrder != rightOrder {
+			return leftOrder < rightOrder
+		}
+		return first < second
+	})
+	for _, published := range configs {
 		object := published.GetType() + "/" + published.GetName()
 		if options.ConfigTypes != nil && !options.ConfigTypes[published.GetType()] {
 			progress("skipped config " + object)
 			continue
 		}
-		response, ok := captured[object]
-		if !ok {
+		config := captured[object]
+		if config == nil {
 			report.Unsupported = append(report.Unsupported, fmt.Sprintf("config %s: the capture holds no configuration", object))
 			continue
 		}
-		kind, known := moduleKinds[published.GetType()]
-		if !known || kind.NewWrite == nil || kind.Write == nil {
+		kind := modules[published.GetType()]
+		if config.Binary == nil && (kind.NewWrite == nil || kind.Write == nil) {
 			report.Unsupported = append(report.Unsupported, fmt.Sprintf(
 				"config %s: this tool replays no configuration of module type %q", object, published.GetType(),
 			))
 			continue
 		}
 		if err := m.apply(ctx, report, progress, SectionConfigs, object, func(ctx context.Context) error {
-			request, err := WriteRequest(response, kind.NewWrite(), kind.NameField, published.GetName())
+			if config.Binary != nil {
+				return config.Binary.Restore(ctx, connection)
+			}
+			request, err := WriteRequest(config.Response, kind.NewWrite(), kind.NameField, published.GetName())
 			if err != nil {
 				return err
 			}

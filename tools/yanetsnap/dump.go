@@ -44,6 +44,11 @@ type DumpOptions struct {
 // manifest is written at the end, and the returned error lists every
 // object that was missed.
 func Dump(ctx context.Context, connection grpc.ClientConnInterface, writer *Writer, options DumpOptions) error {
+	return moduleKinds.Dump(ctx, connection, writer, options)
+}
+
+// Dump captures each config using the module's registered format.
+func (m Modules) Dump(ctx context.Context, connection grpc.ClientConnInterface, writer *Writer, options DumpOptions) error {
 	progress := options.Progress
 	if progress == nil {
 		progress = func(string) {}
@@ -113,26 +118,12 @@ func Dump(ctx context.Context, connection grpc.ClientConnInterface, writer *Writ
 	}
 
 	for _, config := range instance.GetCpConfigs() {
-		entry := Entry{
-			Kind: KindConfig,
-			Path: ObjectPath(KindConfig, config.GetType(), config.GetName()),
-			Type: config.GetType(),
-			Name: config.GetName(),
+		if err := writer.ReadConfig(ctx, connection, m, config); err != nil {
+			progress("missed " + err.Error())
+			problems = append(problems, err.Error())
+			continue
 		}
-		kind, known := moduleKinds[config.GetType()]
-		switch {
-		case !known:
-			missed(writer, &problems, entry, fmt.Errorf("this tool captures no module type %q", config.GetType()))
-		case kind.NewRead == nil:
-			missed(writer, &problems, entry, fmt.Errorf("module type %s returns its configuration by no read", config.GetType()))
-		default:
-			entry.Service, entry.Method = kind.Service, readMethod(kind.NewRead)
-			if _, err := capture(ctx, writer, progress, entry, func(ctx context.Context) (proto.Message, error) {
-				return kind.Read(ctx, connection, config.GetName())
-			}); err != nil {
-				problems = append(problems, err.Error())
-			}
-		}
+		progress(fmt.Sprintf("captured config %s/%s", config.GetType(), config.GetName()))
 	}
 
 	for _, function := range instance.GetFunctions() {
@@ -282,6 +273,46 @@ func Dump(ctx context.Context, connection grpc.ClientConnInterface, writer *Writ
 	return nil
 }
 
+// ReadConfig records one module response in its registered format.
+//
+// The binary response goes to disk unchanged after verification by gRPC.
+// Only JSON needs a round trip through an encoder.
+func (m *Writer) ReadConfig(
+	ctx context.Context,
+	connection grpc.ClientConnInterface,
+	modules Modules,
+	config *ynpb.CPConfigInfo,
+) error {
+	entry := Entry{Kind: KindConfig, Type: config.GetType(), Name: config.GetName()}
+	entry.Path = modules.ObjectPath(entry.Kind, entry.Type, entry.Name)
+	kind, known := modules[entry.Type]
+	var err error
+	switch {
+	case !known:
+		err = fmt.Errorf("this tool captures no module type %q", entry.Type)
+	case kind.FlatBuffers != nil:
+		entry.Service, entry.Method = kind.Service, "ShowConfig"
+		var data []byte
+		data, err = kind.FlatBuffers.Show(ctx, connection, entry.Name)
+		if err == nil {
+			err = m.store(entry, data)
+		}
+	case kind.NewRead == nil || kind.Read == nil:
+		err = fmt.Errorf("module type %s returns its configuration by no read", entry.Type)
+	default:
+		entry.Service, entry.Method = kind.Service, readMethod(kind.NewRead)
+		_, err = m.Read(ctx, entry, func(ctx context.Context) (proto.Message, error) {
+			return kind.Read(ctx, connection, entry.Name)
+		})
+		return err
+	}
+	if err != nil {
+		err = fmt.Errorf("%s %s: %s", entry.Kind, describe(entry), describeError(err))
+		m.Fail(entry, err)
+	}
+	return err
+}
+
 // CaptureProblem reports the objects a capture missed. The snapshot
 // directory still holds everything else, and its manifest names the gaps.
 type CaptureProblem struct {
@@ -317,14 +348,6 @@ func capture(
 func listingMissed(writer *Writer, problems *[]string, entry Entry, class string, err error) {
 	entry.Attributes = map[string]string{"class": class}
 	err = fmt.Errorf("%s: %s", class, describeError(err))
-	writer.Fail(entry, err)
-	*problems = append(*problems, err.Error())
-}
-
-// missed records an object no RPC can return, under the line the manifest
-// and the report share: the kind of object, its name and the reason.
-func missed(writer *Writer, problems *[]string, entry Entry, err error) {
-	err = fmt.Errorf("%s %s: %s", entry.Kind, describe(entry), err)
 	writer.Fail(entry, err)
 	*problems = append(*problems, err.Error())
 }

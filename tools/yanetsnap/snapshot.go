@@ -1,12 +1,9 @@
 // Package yanetsnap captures the runtime configuration a YANET gateway
 // serves and replays it onto another gateway.
 //
-// A snapshot directory keeps every configuration message as the gateway
-// returned it, as a JSON document beside a manifest naming each file and
-// the object it describes. The capture stays lossless and tool
-// independent: replay derives each write request from the stored read at
-// restore time, so one directory restores a live control plane and an
-// in-process one alike.
+// A manifest names each object's file. Protobuf responses are stored as
+// JSON and FlatBuffers responses keep their original wire image. Replay
+// derives each write from the captured read.
 package yanetsnap
 
 import (
@@ -15,6 +12,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -123,9 +121,10 @@ type Manifest struct {
 type Config struct {
 	Type string
 	Name string
-	// Response is the read response of the module type: its write request
-	// is derived from it at replay time.
+	// Exactly one of the protobuf response and the verified binary
+	// configuration is present.
 	Response proto.Message
+	Binary   BinaryConfig
 }
 
 // Device is one device of the registry with the message its read returned.
@@ -164,6 +163,8 @@ type Snapshot struct {
 	// Workers is nil when the worker counters were not captured.
 	Workers *ynpb.WorkerCountersResponse
 	Configs []Config
+	// Keep the replay order and contracts selected at load time.
+	modules Modules
 	// Functions and Pipelines are the messages the typed reads returned,
 	// in the order the instance lists the objects.
 	Functions []*ynpb.Function
@@ -210,8 +211,7 @@ func NewWriter(path, endpoint string) (*Writer, error) {
 
 // Writer captures messages into a snapshot directory.
 type Writer struct {
-	// Compact writes every document as one line, which halves the size of
-	// a ruleset of many thousand rules at the cost of reading it as one.
+	// Compact writes each JSON document as one line.
 	Compact bool
 
 	dir      string
@@ -221,23 +221,23 @@ type Writer struct {
 	written map[string]bool
 }
 
-// Capture stores the message a read returned under the path the entry
-// names, or fails naming the object: a message that has no document, or
-// whose document does not read back as itself, is not stored, and neither
-// is one whose file an object captured before holds.
+// Capture stores a protobuf response only when its JSON representation
+// reads back as the same message.
 func (m *Writer) Capture(entry Entry, message proto.Message) error {
-	if m.written[entry.Path] {
-		return fmt.Errorf("%s %s: %s is the file of an object captured before",
-			entry.Kind, describe(entry), entry.Path)
+	encode := Encode
+	if m.Compact {
+		encode = EncodeCompact
 	}
-	if err := m.capture(entry, message); err != nil {
+	encoded, err := encode(message)
+	if err == nil {
+		err = checkEncoded(encoded, message)
+	}
+	if err != nil {
+		return fmt.Errorf("%s %s: encode: %w", entry.Kind, describe(entry), err)
+	}
+	if err := m.store(entry, append(encoded, '\n')); err != nil {
 		return fmt.Errorf("%s %s: %w", entry.Kind, describe(entry), err)
 	}
-	if m.written == nil {
-		m.written = map[string]bool{}
-	}
-	m.written[entry.Path] = true
-	m.manifest.Files = append(m.manifest.Files, entry)
 	return nil
 }
 
@@ -271,24 +271,15 @@ func (m *Writer) Read(
 	return message, nil
 }
 
-func (m *Writer) capture(entry Entry, message proto.Message) error {
-	encode := Encode
-	if m.Compact {
-		encode = EncodeCompact
-	}
-	encoded, err := encode(message)
-	if err != nil {
-		return fmt.Errorf("encode: %w", err)
-	}
-	if err := checkEncoded(encoded, message); err != nil {
-		return fmt.Errorf("encode: %w", err)
+// store records an entry only after the complete file is in place.
+func (m *Writer) store(entry Entry, encoded []byte) error {
+	if m.written[entry.Path] {
+		return fmt.Errorf("%s is the file of an object captured before", entry.Path)
 	}
 	path := filepath.Join(m.dir, entry.Path)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fmt.Errorf("create %s: %w", filepath.Dir(path), err)
 	}
-	// A document ends with a newline, as a text file does.
-	encoded = append(encoded, '\n')
 	// The file is renamed into place, so an interrupted capture leaves no
 	// half-written message behind.
 	temporary := path + ".tmp"
@@ -298,6 +289,11 @@ func (m *Writer) capture(entry Entry, message proto.Message) error {
 	if err := os.Rename(temporary, path); err != nil {
 		return fmt.Errorf("write %s: %w", entry.Path, err)
 	}
+	if m.written == nil {
+		m.written = map[string]bool{}
+	}
+	m.written[entry.Path] = true
+	m.manifest.Files = append(m.manifest.Files, entry)
 	return nil
 }
 
@@ -325,14 +321,22 @@ func (m *Writer) Finish() (*Manifest, error) {
 	return &m.manifest, nil
 }
 
-// ObjectPath is where the message of a named object of a section lives;
-// a section with object types keeps a directory per type.
+// ObjectPath locates a named object in a snapshot of the built-in modules.
 func ObjectPath(kind, objectType, name string) string {
+	return moduleKinds.ObjectPath(kind, objectType, name)
+}
+
+// ObjectPath chooses the file extension from the registered module type.
+func (m Modules) ObjectPath(kind, objectType, name string) string {
+	extension := ".json"
+	if kind == KindConfig && m[objectType].FlatBuffers != nil {
+		extension = ".fb"
+	}
 	directory := sectionDirectory(kind)
 	if objectType != "" {
 		directory = filepath.Join(directory, escapeName(objectType))
 	}
-	return filepath.ToSlash(filepath.Join(directory, escapeName(name)+".json"))
+	return filepath.ToSlash(filepath.Join(directory, escapeName(name)+extension))
 }
 
 func sectionDirectory(kind string) string {
@@ -410,6 +414,15 @@ func looksEscaped(name string) bool {
 // The objects the capture missed are listed as issues instead of failing
 // the load, so a partly captured snapshot can still be inspected.
 func Load(path string) (*Snapshot, error) {
+	return load(path, moduleKinds)
+}
+
+// Load decodes each config with the module's registered format.
+func (m Modules) Load(path string) (*Snapshot, error) {
+	return load(path, maps.Clone(m))
+}
+
+func load(path string, modules Modules) (*Snapshot, error) {
 	raw, err := os.ReadFile(filepath.Join(path, ManifestName))
 	if err != nil {
 		return nil, fmt.Errorf("read snapshot %s: %w", path, err)
@@ -422,7 +435,7 @@ func Load(path string) (*Snapshot, error) {
 		return nil, fmt.Errorf("snapshot %s has format %d, this tool reads format %d", path, manifest.Format, Format)
 	}
 
-	m := &Snapshot{Dir: path, Manifest: manifest}
+	m := &Snapshot{Dir: path, Manifest: manifest, modules: modules}
 	for _, entry := range manifest.Files {
 		if entry.Error != "" {
 			m.Issues = append(m.Issues, entry.Error)
@@ -469,7 +482,22 @@ func (m *Snapshot) Missed() []string {
 }
 
 func (m *Snapshot) load(entry Entry) error {
-	message, err := readMessage(filepath.Join(m.Dir, entry.Path), newMessage(entry))
+	if kind := m.modules[entry.Type]; entry.Kind == KindConfig && kind.FlatBuffers != nil {
+		if entry.Service != kind.Service || entry.Method != "ShowConfig" {
+			return fmt.Errorf("%s: unexpected RPC %s/%s", entry.Path, entry.Service, entry.Method)
+		}
+		data, err := os.ReadFile(filepath.Join(m.Dir, entry.Path))
+		if err != nil {
+			return fmt.Errorf("read snapshot file: %w", err)
+		}
+		config, err := kind.FlatBuffers.Load(entry.Name, data)
+		if err != nil {
+			return fmt.Errorf("decode %s: %w", entry.Path, err)
+		}
+		m.Configs = append(m.Configs, Config{Type: entry.Type, Name: entry.Name, Binary: config})
+		return nil
+	}
+	message, err := readMessage(filepath.Join(m.Dir, entry.Path), newMessage(entry, m.modules))
 	if err != nil {
 		return err
 	}
@@ -504,7 +532,7 @@ func (m *Snapshot) load(entry Entry) error {
 }
 
 // newMessage returns the empty message an entry holds.
-func newMessage(entry Entry) proto.Message {
+func newMessage(entry Entry, modules Modules) proto.Message {
 	switch entry.Kind {
 	case KindInstance:
 		return &ynpb.InspectResponse{}
@@ -519,7 +547,7 @@ func newMessage(entry Entry) proto.Message {
 	case KindRing:
 		return &ringpb.ShowRingResponse{}
 	case KindConfig:
-		if kind, ok := moduleKinds[entry.Type]; ok && kind.NewRead != nil {
+		if kind, ok := modules[entry.Type]; ok && kind.NewRead != nil {
 			return kind.NewRead()
 		}
 	case KindDevice:
@@ -574,7 +602,7 @@ func describe(entry Entry) string {
 	return entry.Path
 }
 
-// ConfigResponse returns the read response of one module configuration.
+// ConfigResponse returns the protobuf response of one module configuration.
 func (m *Snapshot) ConfigResponse(moduleType, name string) proto.Message {
 	for _, config := range m.Configs {
 		if config.Type == moduleType && config.Name == name {

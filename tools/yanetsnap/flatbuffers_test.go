@@ -1,0 +1,189 @@
+package yanetsnap_test
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+
+	flatbuffers "github.com/google/flatbuffers/go"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
+	fwstatepb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
+	"github.com/yanet-platform/yanet2/tools/yanetsnap"
+)
+
+// binaryACL serves one immutable rule set and records replayed wire images.
+type binaryACL struct {
+	aclfb.ACLServiceServer
+	data   []byte
+	writes chan<- string
+}
+
+func (m *binaryACL) ShowConfig(
+	ctx context.Context, request *aclfb.ShowConfigRequest,
+) (*xgrpc.FlatBuffer[aclfb.ShowConfigResponse], error) {
+	return xgrpc.WrapFlatBuffer[aclfb.ShowConfigResponse](m.data), nil
+}
+
+func (m *binaryACL) UpdateConfig(
+	ctx context.Context, request *aclfb.UpdateConfigRequest,
+) (*xgrpc.FlatBuffer[aclfb.UpdateConfigResponse], error) {
+	m.writes <- string(request.Table().Bytes)
+	builder := flatbuffers.NewBuilder(0)
+	aclfb.UpdateConfigResponseStart(builder)
+	builder.Finish(aclfb.UpdateConfigResponseEnd(builder))
+	return xgrpc.TakeFlatBuffer[aclfb.UpdateConfigResponse](builder), nil
+}
+
+// snapshotFWState records the map link that must precede the ACL update.
+type snapshotFWState struct {
+	fwstatepb.UnimplementedFWStateServiceServer
+	writes chan<- string
+}
+
+func (m *snapshotFWState) ShowConfig(
+	ctx context.Context, request *fwstatepb.ShowConfigRequest,
+) (*fwstatepb.ShowConfigResponse, error) {
+	return &fwstatepb.ShowConfigResponse{Name: request.GetName(), MapNameV4: "state4"}, nil
+}
+
+func (m *snapshotFWState) UpdateConfig(
+	ctx context.Context, request *fwstatepb.UpdateConfigRequest,
+) (*fwstatepb.UpdateConfigResponse, error) {
+	m.writes <- request.GetName() + "/" + request.GetMapNameV4()
+	return &fwstatepb.UpdateConfigResponse{}, nil
+}
+
+// aclImage builds one rule with a shared state map link.
+func aclImage(name string, action aclfb.ActionKind) []byte {
+	builder := flatbuffers.NewBuilder(0)
+	aclfb.RuleStartActionsVector(builder, 1)
+	aclfb.CreateAction(builder, action)
+	actions := builder.EndVector(1)
+	aclfb.RuleStart(builder)
+	aclfb.RuleAddKind(builder, aclfb.RuleKindL2)
+	aclfb.RuleAddActions(builder, actions)
+	rules := builder.CreateVectorOfTables([]flatbuffers.UOffsetT{aclfb.RuleEnd(builder)})
+	module := builder.CreateString(name)
+	state := builder.CreateString("state4")
+	aclfb.ShowConfigResponseStart(builder)
+	aclfb.ShowConfigResponseAddName(builder, module)
+	aclfb.ShowConfigResponseAddRules(builder, rules)
+	aclfb.ShowConfigResponseAddFwtableNameV4(builder, state)
+	builder.Finish(aclfb.ShowConfigResponseEnd(builder))
+	return builder.FinishedBytes()
+}
+
+// Test_FlatBuffers_MixedSnapshot verifies that replay applies state before
+// ACL despite the registry order and preserves every byte across replays.
+func Test_FlatBuffers_MixedSnapshot(t *testing.T) {
+	formats := yanetsnap.BuiltinModules()
+	formats["acl"] = yanetsnap.FlatBuffersACL()
+	inspected := &ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{
+		CpConfigs: []*ynpb.CPConfigInfo{{Type: "acl", Name: "edge"}, {Type: "fwstate", Name: "fw"}},
+	}}
+	image := aclImage("edge", aclfb.ActionKindDeny)
+	writes := make(chan string, 4)
+	connection := dialFake(t, inspected, func(server *grpc.Server) {
+		aclfb.RegisterACLServiceServer(server, &binaryACL{data: image, writes: writes})
+		fwstatepb.RegisterFWStateServiceServer(server, &snapshotFWState{writes: writes})
+	})
+	directory := t.TempDir()
+	writer, err := yanetsnap.NewWriter(directory, "source")
+	require.NoError(t, err)
+	writer.Compact = true
+	require.NoError(t, formats.Dump(t.Context(), connection, writer, yanetsnap.DumpOptions{}))
+	path := filepath.Join(directory, "configs/acl/edge.fb")
+	stored, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, image, stored)
+	document, err := os.ReadFile(filepath.Join(directory, "configs/fwstate/fw.json"))
+	require.NoError(t, err)
+	require.JSONEq(t, `{"name":"fw","map_name_v4":"state4"}`, string(document))
+
+	snapshot, err := formats.Load(directory)
+	require.NoError(t, err)
+	require.True(t, snapshot.Manifest.Complete)
+	require.Empty(t, snapshot.Issues)
+	for range 2 {
+		report, err := snapshot.Restore(t.Context(), connection, yanetsnap.RestoreOptions{})
+		require.NoError(t, err)
+		require.Equal(t, 2, report.Applied)
+		require.Len(t, writes, 2)
+		require.Equal(t, "fw/state4", <-writes)
+		require.Equal(t, image, []byte(<-writes))
+	}
+	require.Equal(t, "acl", snapshot.Instance.GetCpConfigs()[0].GetType())
+
+	other, err := formats.Load(directory)
+	require.NoError(t, err)
+	options := yanetsnap.CompareOptions{Messages: true}
+	require.Empty(t, yanetsnap.Compare(snapshot, other, options))
+	require.NoError(t, os.WriteFile(path, aclImage("edge", aclfb.ActionKindPass), 0o600))
+	other, err = formats.Load(directory)
+	require.NoError(t, err)
+	require.Equal(t, []string{"config acl/edge differs"}, yanetsnap.Compare(snapshot, other, options))
+}
+
+// Test_FlatBuffers_RejectsInvalidConfig verifies that an unreadable or
+// misnamed ACL file leaves no snapshot available for replay.
+func Test_FlatBuffers_RejectsInvalidConfig(t *testing.T) {
+	formats := yanetsnap.BuiltinModules()
+	formats["acl"] = yanetsnap.FlatBuffersACL()
+	inspected := &ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{
+		CpConfigs: []*ynpb.CPConfigInfo{{Type: "acl", Name: "edge"}},
+	}}
+	image := aclImage("edge", aclfb.ActionKindPass)
+	connection := dialFake(t, inspected, func(server *grpc.Server) {
+		aclfb.RegisterACLServiceServer(server, &binaryACL{data: image})
+	})
+	directory := t.TempDir()
+	writer, err := yanetsnap.NewWriter(directory, "source")
+	require.NoError(t, err)
+	require.NoError(t, formats.Dump(t.Context(), connection, writer, yanetsnap.DumpOptions{}))
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"truncated rule", image[:len(image)/2]},
+		{"different name", aclImage("other", aclfb.ActionKindPass)},
+		{"protobuf document", []byte(`{"name":"edge"}`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, os.WriteFile(filepath.Join(directory, "configs/acl/edge.fb"), tc.data, 0o600))
+			snapshot, err := formats.Load(directory)
+			require.ErrorContains(t, err, "configs/acl/edge.fb")
+			require.Nil(t, snapshot)
+		})
+	}
+}
+
+// Test_FlatBuffers_FailedRead verifies that a wrong ACL response is recorded
+// as missing while a later protobuf config is still captured.
+func Test_FlatBuffers_FailedRead(t *testing.T) {
+	formats := yanetsnap.BuiltinModules()
+	formats["acl"] = yanetsnap.FlatBuffersACL()
+	inspected := &ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{
+		CpConfigs: []*ynpb.CPConfigInfo{{Type: "acl", Name: "edge"}, {Type: "fwstate", Name: "fw"}},
+	}}
+	connection := dialFake(t, inspected, func(server *grpc.Server) {
+		aclfb.RegisterACLServiceServer(server, &binaryACL{data: aclImage("other", aclfb.ActionKindPass)})
+		fwstatepb.RegisterFWStateServiceServer(server, &snapshotFWState{})
+	})
+	directory := t.TempDir()
+	writer, err := yanetsnap.NewWriter(directory, "source")
+	require.NoError(t, err)
+	err = formats.Dump(t.Context(), connection, writer, yanetsnap.DumpOptions{})
+	require.ErrorContains(t, err, "config acl/edge")
+	require.NoFileExists(t, filepath.Join(directory, "configs/acl/edge.fb"))
+	snapshot, err := formats.Load(directory)
+	require.NoError(t, err)
+	require.False(t, snapshot.Manifest.Complete)
+	require.Len(t, snapshot.Missed(), 1)
+	require.NotNil(t, snapshot.ConfigResponse("fwstate", "fw"))
+}
