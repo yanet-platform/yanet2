@@ -19,10 +19,10 @@ type Rule struct {
 
 // Budget the root, pages, cache entries, initial rule indices,
 // per-class lists and workspace that scales with address classes.
-const buildBytes = 1 << 30
+const maxBuildBytes = 1 << 30
 
 // The compiler caches subtrees by candidate list, pages by content,
-// and merges by the two input offsets. All caches die after the build.
+// and merges by the two input offsets.
 type compiler struct {
 	Classes   Classes
 	Rules     []Rule
@@ -34,7 +34,9 @@ type compiler struct {
 	Ports     []uint32
 	Addresses []uint32
 	Leaves    [][pageSize]uint32
+	Limit     int
 	Remaining int
+	CacheSize int
 }
 
 // Compile builds one graph for a family. Each field first partitions the
@@ -43,6 +45,12 @@ type compiler struct {
 // Different sets can still produce identical winners. Sharing the resulting
 // pages keeps those subtrees in the graph only once.
 func (m Classes) Compile(rules []Rule) (Graph, error) {
+	return m.CompileWithBudget(rules, maxBuildBytes)
+}
+
+// CompileWithBudget can further restrict the per-family build budget.
+func (m Classes) CompileWithBudget(rules []Rule, buildBytes uint64) (Graph, error) {
+	buildBytes = min(buildBytes, maxBuildBytes)
 	if err := m.validate(); err != nil {
 		return Graph{}, err
 	}
@@ -65,6 +73,7 @@ func (m Classes) Compile(rules []Rule) (Graph, error) {
 	builder := compiler{
 		Classes:   m,
 		Rules:     rules,
+		Limit:     int(buildBytes),
 		Remaining: int(remaining - workspace),
 		Pages: [levels]pageStore{
 			portLevel:       newPageStore(int(m[DestinationPort])),
@@ -103,11 +112,21 @@ func (m *compiler) Build(rootSize int) (Graph, error) {
 	if err := m.fill(Device, active, root); err != nil {
 		return Graph{}, err
 	}
+
+	// Candidate lists and cached decisions are dead before the first copy.
+	clear(m.Columns[:])
+	clear(m.Subtrees[:])
+	clear(m.Merged[:])
+	m.Remaining += m.CacheSize
+
 	graph := Graph{Classes: m.Classes}
 	graph.Levels[rootLevel] = root
 	for level := portLevel; level < levels; level++ {
-		graph.Levels[level] = m.Pages[level].Compact(graph.Levels[level-1])
-		m.Pages[level] = pageStore{}
+		words, err := m.compact(level, graph.Levels[level-1])
+		if err != nil {
+			return Graph{}, err
+		}
+		graph.Levels[level] = words
 	}
 	return graph, nil
 }
@@ -116,9 +135,17 @@ func (m *compiler) Build(rootSize int) (Graph, error) {
 // fixed-size scratch space and allocator overhead are outside it.
 func (m *compiler) reserve(size int) error {
 	if size > m.Remaining {
-		return fmt.Errorf("decision graph exceeds %d-byte build limit", buildBytes)
+		return fmt.Errorf("decision graph exceeds %d-byte build limit", m.Limit)
 	}
 	m.Remaining -= size
+	return nil
+}
+
+func (m *compiler) reserveCache(size int) error {
+	if err := m.reserve(size); err != nil {
+		return err
+	}
+	m.CacheSize += size
 	return nil
 }
 
@@ -209,7 +236,7 @@ func (m *compiler) subtree(axis int, active []uint32) (uint32, error) {
 	if offset, ok := m.Subtrees[axis][string(key)]; ok {
 		return offset, nil
 	}
-	if err := m.reserve(len(key) + wordBytes); err != nil {
+	if err := m.reserveCache(len(key) + wordBytes); err != nil {
 		return 0, err
 	}
 	offset, err := m.buildSubtree(axis, active)

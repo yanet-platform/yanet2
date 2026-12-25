@@ -131,6 +131,43 @@ func Test_Classes_Compact(t *testing.T) {
 	}
 }
 
+// Test_Classes_CompactBudget verifies that the largest level can reuse
+// cache space but must fit alongside the pages it replaces.
+func Test_Classes_CompactBudget(t *testing.T) {
+	// One port overrides the wildcard winner. The build fits in 16 KiB.
+	//
+	// Once the caches are released, the 4 KiB port page and its copy
+	// fit alongside the address pages in 17 KiB.
+	classes := decision.Classes{1, 1, 1, 1024, 1, 1}
+	rules := make([]decision.Rule, 128)
+	for idx := range rules {
+		rules[idx].Index = uint32(idx + 1)
+	}
+	rules[0].Match[decision.DestinationPort] = []uint32{0}
+	want, err := classes.Compile(rules)
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name   string
+		budget uint64
+		fits   bool
+	}{
+		{"reuse cache space and release each original level", 17 << 10, true},
+		{"reject the copy without returning a partial graph", 16 << 10, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := classes.CompileWithBudget(rules, tc.budget)
+			if tc.fits {
+				require.NoError(t, err)
+				require.Equal(t, want, got)
+				return
+			}
+			require.Error(t, err)
+			require.Equal(t, decision.Graph{}, got)
+		})
+	}
+}
+
 // Test_Classes_PageSharing verifies that a page built again after many
 // distinct siblings still shares its original offset and rule decisions.
 func Test_Classes_PageSharing(t *testing.T) {

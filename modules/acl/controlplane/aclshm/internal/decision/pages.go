@@ -51,17 +51,26 @@ func (m *pageStore) Add(words []uint32) uint32 {
 	return uint32(offset)
 }
 
-// Compact copies the reachable pages in insertion order and rewrites
+// compact copies the reachable pages in insertion order and rewrites
 // the parent offsets to point into the resulting level.
-func (m *pageStore) Compact(parents []uint32) []uint32 {
-	offsets := make([]uint32, len(m.Offsets))
+//
+// The relocation table reuses the index's one word per page. Only the
+// current level needs room for both the original and the compact pages.
+func (m *compiler) compact(level int, parents []uint32) ([]uint32, error) {
+	store := &m.Pages[level]
+	count := len(store.Offsets)
+	store.Offsets = nil
+	offsets := make([]uint32, count)
 	var size int
 	for _, offset := range parents {
-		idx := int(offset) / m.Width
+		idx := int(offset) / store.Width
 		if offsets[idx] == 0 {
 			offsets[idx] = 1
-			size += m.Width
+			size += store.Width
 		}
+	}
+	if err := m.reserve(size * wordBytes); err != nil {
+		return nil, err
 	}
 	words := make([]uint32, 0, size)
 	for idx, used := range offsets {
@@ -69,12 +78,14 @@ func (m *pageStore) Compact(parents []uint32) []uint32 {
 			continue
 		}
 		offsets[idx] = uint32(len(words))
-		words = append(words, m.Page(idx*m.Width)...)
+		words = append(words, store.Page(idx*store.Width)...)
 	}
 	for idx, offset := range parents {
-		parents[idx] = offsets[int(offset)/m.Width]
+		parents[idx] = offsets[int(offset)/store.Width]
 	}
-	return words
+	m.Remaining += count * (store.Width + 1) * wordBytes
+	*store = pageStore{}
+	return words, nil
 }
 
 // initPages reserves offset zero for an empty subtree on both address axes.
@@ -103,15 +114,14 @@ func bytesOf(words []uint32) []byte {
 	return unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(words))), wordBytes*len(words))
 }
 
-// intern budgets each unique page once for the build and once for
-// its possible copy in the compact graph.
+// intern charges each distinct page and its index entry once.
 func (m *compiler) intern(level int, words []uint32) (uint32, error) {
 	store := &m.Pages[level]
 	key := bytesOf(words)
 	if offset, ok := store.Offsets[string(key)]; ok {
 		return offset, nil
 	}
-	if err := m.reserve(2*len(key) + wordBytes); err != nil {
+	if err := m.reserve(len(key) + wordBytes); err != nil {
 		return 0, err
 	}
 	return store.Add(words), nil
@@ -130,7 +140,7 @@ func (m *compiler) merge(level int, left, right uint32) (uint32, error) {
 	if offset, ok := m.Merged[level][key]; ok {
 		return offset, nil
 	}
-	if err := m.reserve((len(key) + 1) * wordBytes); err != nil {
+	if err := m.reserveCache((len(key) + 1) * wordBytes); err != nil {
 		return 0, err
 	}
 	store := &m.Pages[level]
