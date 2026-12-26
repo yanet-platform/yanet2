@@ -9,6 +9,7 @@ use core::{
 
 use yanet_shm::resolve::{Graph, Resolve};
 
+pub use self::device::DeviceAttr;
 use crate::{
     bindings,
     counters::counter_handle_value,
@@ -24,6 +25,8 @@ use crate::{
         open::Open,
     },
 };
+
+mod device;
 
 /// Context of one handler call on one worker.
 ///
@@ -969,12 +972,6 @@ impl<'c, M: Module> CommitCx<'c, M> {
             "a module context committed outside its generation's workers"
         );
         idx
-    }
-}
-
-impl<M: Module> crate::Placement for CommitCx<'_, M> {
-    fn module_device(&self) -> u32 {
-        self.ectx.module_device()
     }
 }
 

@@ -275,48 +275,57 @@ impl Module for DeviceClass {
 
 #[test]
 fn test_device_class_uses_the_module_index_and_falls_back_to_the_first_entry() {
-    for (device, expected) in [(0, 1), (1, 0), (2, 2), (3, 1), (65_537, 1)] {
-        // SAFETY: the three initialized classes and the relative pointer to
-        // them are in the same arena. No routing targets are read.
+    let classes: &[u32] = &[1, 0, 2];
+    for (device, values, expected) in [
+        (0, classes, 1),
+        (1, classes, 0),
+        (2, classes, 2),
+        (3, classes, 1),
+        (65_537, classes, 1),
+        (1, &[0], 0),
+    ] {
+        // SAFETY: the initialized classes and the relative pointer to them
+        // are in the same arena. No routing targets are read.
         let ectx = unsafe {
             Ectx::<DeviceClass>::new(&[], |arena, body, context| {
                 context.registry_device_id = 1;
                 context.module_device_id = device;
                 let line = body + core::mem::offset_of!(bindings::classify_attr_device, line);
                 let slot = line + core::mem::offset_of!(bindings::vline, values);
-                let classes = [1u32, 0, 2];
-                let base = arena.alloc(size_of_val(&classes)).as_ptr().addr();
-                write(arena, base, classes);
+                let base = arena.alloc(size_of_val(values)).as_ptr().addr();
+                for (i, &class) in values.iter().enumerate() {
+                    write(arena, base + i * size_of::<u32>(), class);
+                }
                 write(
                     arena,
                     line + core::mem::offset_of!(bindings::vline, size),
-                    classes.len() as u32,
+                    values.len() as u32,
                 );
                 write(arena, slot, base as isize - slot as isize);
             })
         };
         let Lend(class) = ectx.prepared();
-        assert_eq!(expected, *class, "module device {device}");
+        assert_eq!(expected, *class, "module device {device}, classes {values:?}");
     }
 }
 
 #[test]
 fn test_device_class_refuses_empty_or_missing_storage() {
-    for size in [0u32, 1] {
-        // SAFETY: the empty table points to an initialized word. The
-        // nonempty one has a null offset, rejected before the read.
+    for (size, present) in [(0u32, false), (0, true), (1, false)] {
+        // SAFETY: only an empty line points to a word. A null offset must
+        // be rejected before the read regardless of the declared size.
         let (_, status) = unsafe {
             Ectx::<DeviceClass>::hook_status(0, &[], |arena, body, _| {
                 let line = body + core::mem::offset_of!(bindings::classify_attr_device, line);
                 write(arena, line + core::mem::offset_of!(bindings::vline, size), size);
-                if size == 0 {
+                if present {
                     let slot = line + core::mem::offset_of!(bindings::vline, values);
                     let base = arena.alloc(size_of::<u32>()).as_ptr().addr();
                     write(arena, slot, base as isize - slot as isize);
                 }
             })
         };
-        assert_eq!(-(bindings::EINVAL as c_int), status, "size {size}");
+        assert_eq!(-(bindings::EINVAL as c_int), status, "size {size}, storage {present}");
     }
 }
 

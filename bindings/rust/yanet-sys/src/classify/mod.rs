@@ -18,8 +18,8 @@
 //! lookups over those layouts, as the LPM's is: no call into C. Table indices
 //! are checked in debug builds.
 //!
-//! The device is fixed for a module placement. Its [`DeviceAttr`] is outside
-//! the packet tree: the prepare step can select a row once for all packets.
+//! The device is fixed for a module placement. Outside the packet tree,
+//! [`crate::dp::DeviceAttr`] selects a class once during preparation.
 //!
 //! A rule is known by its index in the ruleset. The first match is the rule
 //! of the lowest index, so the order of the ruleset is the precedence.
@@ -27,21 +27,19 @@
 use core::{
     hint::cold_path,
     mem::{align_of, offset_of, size_of},
-    ptr,
 };
 
 use yanet_shm::{
-    opaque::Opaque,
-    rel::RelPtr,
     resolve::Resolve,
     shm::{MAX_ALIGN, ShmLayout},
 };
 
 pub use self::tree::{BURST, Decode, DecodeRef, Join, JoinRef, Node, NodeRef, Rules, RulesRef};
 use crate::{
-    Placement, bindings,
+    bindings,
     common::lpm::{Lpm, LpmRef},
-    dp::{CommitCx, Module, PrepareCx, Refusal, VSlice},
+    dp::{PrepareCx, Refusal, VSlice},
+    value::{ContextSlot, Line},
 };
 
 mod tree;
@@ -70,21 +68,6 @@ impl Default for Rule {
     fn default() -> Self {
         Self::NONE
     }
-}
-
-/// The memory context a C object of the classification allocates its blocks
-/// in, held by offset: C frees it with the object, Rust never follows it.
-type ContextSlot = RelPtr<Opaque<bindings::memory_context>>;
-
-/// C's `struct vline`: a value for each index of a dense domain, in one
-/// block.
-#[repr(C)]
-struct Line {
-    _memory_context: ContextSlot,
-    size: u32,
-    /// The padding of the C layout before the slot of the values.
-    _pad: u32,
-    values: RelPtr<u32>,
 }
 
 /// The cells of a table, the `struct shm_vmap_desc` of C's `value_table`
@@ -174,17 +157,6 @@ impl<'p> TableRef<'p> {
 }
 
 const _: () = {
-    type C = bindings::vline;
-    assert!(size_of::<Line>() == size_of::<C>());
-    assert!(align_of::<Line>() == align_of::<C>());
-    assert!(offset_of!(Line, _memory_context) == offset_of!(C, memory_context));
-    assert!(offset_of!(Line, size) == offset_of!(C, size));
-    assert!(offset_of!(Line, values) == offset_of!(C, values));
-    // The fields leave no padding.
-    assert!(size_of::<Line>() == size_of::<ContextSlot>() + 2 * size_of::<u32>() + size_of::<RelPtr<u32>>());
-};
-
-const _: () = {
     type C = bindings::value_table;
     assert!(size_of::<Table>() == size_of::<C>());
     assert!(align_of::<Table>() == align_of::<C>());
@@ -196,30 +168,16 @@ const _: () = {
     assert!(size_of::<Table>() == size_of::<ContextSlot>() + 2 * size_of::<u32>() + size_of::<Cells>());
 };
 
-// The mirrored fields keep the C types, not only their places.
-const _: fn(&bindings::vline) -> (*mut bindings::memory_context, u32, *mut u32) =
-    |line| (line.memory_context, line.size, line.values);
 const _: fn(&bindings::value_table) -> (*mut bindings::memory_context, u32, u32, &bindings::shm_vmap_desc) =
     |table| (table.memory_context, table.v_dim, table.h_dim, &table.values);
-
-// TCB: the control plane builds the tables and the classes they store.
-//
-// The resolving context keeps storage frozen. These private accessors rely on
-// built dimensions and offsets, not arbitrary caller-supplied metadata.
 
 impl Line {
     #[inline(always)]
     fn get<'g>(&'g self, cx: &impl Resolve<'g>, index: u32) -> u32 {
-        debug_assert!(index < self.size, "index {index} outside a table of {}", self.size);
-        let values: *const u32 = cx
-            .graph()
-            .root()
-            .rel(ptr::from_ref(&self.values).addr(), self.values.offset());
-        // SAFETY: the line covers the sealed node's input domain. For a
-        // device the caller bounds the index by the nonzero line length.
-        let word = unsafe { values.add(index as usize) };
-        // SAFETY: the selected word is initialized and frozen for the call.
-        unsafe { word.read() }
+        debug_assert!(index < self.len(), "index {index} outside a table of {}", self.len());
+        // SAFETY: only the sealed packet tree calls here. The control plane
+        // fills a word for every key or class the corresponding node emits.
+        unsafe { self.get_unchecked(cx, index) }
     }
 }
 
@@ -269,29 +227,6 @@ impl Net6Ref<'_> {
         }
         let column = lpm_value(&self.lo, lo);
         self.comb.get(value & !ROW_MARK, column)
-    }
-}
-
-/// Devices matched by the same set of rules share a class.
-#[repr(C)]
-pub struct DeviceAttr {
-    line: Line,
-}
-
-impl DeviceAttr {
-    /// Class of the device whose pipeline runs this module.
-    ///
-    /// The class belongs to this classifier. An unlinked device or one
-    /// outside the match table uses the first entry, not a fixed class.
-    /// Returns [`Refusal::INVALID`] for an empty table or a null values
-    /// pointer.
-    pub fn class<'p, M: Module>(&'p self, cx: &CommitCx<'p, M>) -> Result<u32, Refusal> {
-        let line = &self.line;
-        if line.size == 0 || line.values.offset() == 0 {
-            return Err(Refusal::INVALID);
-        }
-        let device = cx.module_device();
-        Ok(line.get(cx, if device < line.size { device } else { 0 }))
     }
 }
 
@@ -404,7 +339,6 @@ const _: () = {
     assert!(offset_of!(Net6Attr, hi) == offset_of!(bindings::classify_attr_net6, hi));
     assert!(offset_of!(Net6Attr, lo) == offset_of!(bindings::classify_attr_net6, lo));
     assert!(offset_of!(Net6Attr, comb) == offset_of!(bindings::classify_attr_net6, comb));
-    assert!(core::mem::offset_of!(DeviceAttr, line) == core::mem::offset_of!(bindings::classify_attr_device, line));
     assert!(offset_of!(PortAttr, line) == offset_of!(bindings::classify_attr_port, line));
     assert!(offset_of!(LineAttr, line) == offset_of!(bindings::classify_attr_line, line));
     type C = bindings::rule_table;
@@ -422,7 +356,6 @@ const _: () = {
 const _: fn(&bindings::classify_attr_net4) -> &bindings::lpm = |attr| &attr.lpm;
 const _: fn(&bindings::classify_attr_net6) -> (&bindings::lpm, &bindings::lpm, &bindings::value_table) =
     |attr| (&attr.hi, &attr.lo, &attr.comb);
-const _: fn(&bindings::classify_attr_device) -> &bindings::vline = |attr| &attr.line;
 const _: fn(&bindings::classify_attr_port) -> &bindings::vline = |attr| &attr.line;
 const _: fn(&bindings::classify_attr_line) -> &bindings::vline = |attr| &attr.line;
 const _: fn(&bindings::rule_table) -> (*mut bindings::memory_context, u32, u32, u32, &bindings::shm_vmap_desc) =
@@ -462,7 +395,6 @@ macro_rules! classifiers {
 classifiers! {
     Net4Attr: classify_attr_net4;
     Net6Attr: classify_attr_net6;
-    DeviceAttr: classify_attr_device;
     PortAttr: classify_attr_port;
     LineAttr: classify_attr_line;
     Joint: value_table;

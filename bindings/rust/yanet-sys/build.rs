@@ -135,7 +135,7 @@ fn generate_bindings(flags: &CFlags, shim_dir: &Path, out: &Path) {
         // The parser's flag bits of a packet.
         .allowlist_type("packet_flag")
         .allowlist_type("rte_mbuf")
-        // The C objects of a classifier, which the tree mirrors.
+        // Shared layouts for device and packet classifiers.
         .allowlist_type("classify_attr_(device|line|net4|net6|port)")
         .allowlist_type("rule_table")
         .allowlist_type("value_table")
