@@ -15,6 +15,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
+	"github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64config"
 	"github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64shm"
 )
 
@@ -48,7 +49,7 @@ func (m *nat64Dataplane) deliver() cpconfig.UpdateOption {
 
 // publish publishes a nat64 configuration of the name built of the config
 // and returns it.
-func (m *nat64Dataplane) publish(t *testing.T, name string, config nat64shm.Config) *layout.CpModule {
+func (m *nat64Dataplane) publish(t *testing.T, name string, config nat64config.Config) *layout.CpModule {
 	t.Helper()
 	module, err := nat64shm.NewConfig(m.owner, name, config)
 	require.NoError(t, err)
@@ -84,10 +85,10 @@ func (m *nat64Dataplane) publishTopology(t *testing.T) {
 // malformedFrame returns an ICMPv6 error from the first mapping's IPv6
 // address to the prefix's synthesis of 192.0.2.34, quoting an IPv6 packet
 // of four bytes of UDP header, which the translation drops as malformed.
-func malformedFrame(config nat64shm.Config) []byte {
+func malformedFrame(config nat64config.Config) []byte {
 	source := config.Mappings[0].IPv6.As16()
 	var destination [16]byte
-	copy(destination[:], config.Prefixes[0])
+	copy(destination[:], config.Prefixes[0][:])
 	copy(destination[12:], []byte{192, 0, 2, 34})
 
 	quoted := binary.BigEndian.AppendUint32(nil, 0x60000000)

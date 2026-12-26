@@ -7,7 +7,7 @@ import (
 	"github.com/gopacket/gopacket/layers"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
-	nat64pb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64pb/v1"
+	nat64fb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64fb/v1"
 )
 
 // FuzzNAT64 verifies that the nat64 module puts out or drops every frame
@@ -26,7 +26,7 @@ func FuzzNAT64(f *testing.F) {
 		nat64Mapping("198.51.100.3", "2001:db8::2"),
 		nat64Mapping("198.51.100.4", "2001:db8::1"),
 	)
-	config.Mtu = &nat64pb.MTUConfig{Ipv4Mtu: 1450, Ipv6Mtu: 1280}
+	config.Mtu = &nat64fb.MTUConfigT{Ipv4Mtu: 1450, Ipv6Mtu: 1280}
 	mustUpdateConfig(f, service, "nat64-test", config)
 	seeds := nativetest.FuzzSeeds(
 		nativetest.FuzzFlow{

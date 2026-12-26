@@ -7,7 +7,7 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/yanet-platform/yanet2/controlplane/modulebase"
-	nat64pb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64pb/v1"
+	nat64fb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64fb/v1"
 )
 
 // Option configures the NAT64Module constructor.
@@ -36,9 +36,9 @@ func NewNAT64Module(cfg *Config, options ...Option) (*NAT64Module, error) {
 		return nil, err
 	}
 
-	nat64Service := NewNAT64Service(NewBackend(base.NativeAgent()), WithNAT64ServiceLog(base.Log()))
-	base.AddService(nat64pb.NAT64Service_ServiceDesc.ServiceName, func(server *grpc.Server) {
-		nat64pb.RegisterNAT64ServiceServer(server, nat64Service)
+	nat64Service := NewNAT64Service(NewBackend(base.NativeAgent()))
+	base.AddService(nat64fb.NAT64Service_ServiceDesc.ServiceName, func(server *grpc.Server) {
+		nat64fb.RegisterNAT64ServiceServer(server, nat64Service)
 	})
 
 	return &NAT64Module{Base: base}, nil

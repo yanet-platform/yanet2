@@ -17,6 +17,7 @@ import (
 	dscpfb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpfb/v1"
 	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
 	mirrorfb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorfb/v1"
+	nat64fb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64fb/v1"
 	op "github.com/yanet-platform/yanet2/operators/generic/operator"
 )
 
@@ -40,6 +41,7 @@ func factory(cfg *op.Config, log *zap.Logger) (operator.Runnable, error) {
 			dscpfb.DscpService_BinarySchema,
 			forwardfb.ForwardService_BinarySchema,
 			mirrorfb.MirrorService_BinarySchema,
+			nat64fb.NAT64Service_BinarySchema,
 			plainfb.DevicePlainService_BinarySchema,
 			vlanfb.DeviceVlanService_BinarySchema,
 			vxlanfb.DeviceVxlanService_BinarySchema,

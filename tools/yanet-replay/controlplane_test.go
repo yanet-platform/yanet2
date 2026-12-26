@@ -46,7 +46,7 @@ import (
 	"github.com/yanet-platform/yanet2/modules/mirror/controlplane"
 	mirrorfb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorfb/v1"
 	"github.com/yanet-platform/yanet2/modules/nat64/controlplane"
-	nat64pb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64pb/v1"
+	nat64fb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64fb/v1"
 	"github.com/yanet-platform/yanet2/modules/route-mpls/controlplane"
 	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 	"github.com/yanet-platform/yanet2/modules/route/controlplane"
@@ -193,11 +193,11 @@ var moduleBuilders = map[string]moduleBuilder{
 			}},
 		)
 	},
-	"nat64": func(owner *agent.Agent, deliver cpconfig.Deliver, options buildOptions) *moduleService {
-		service := nat64.NewNAT64Service(nat64.NewBackend(owner, cpconfig.WithDelivery(deliver)), nat64.WithNAT64ServiceLog(options.Log))
+	"nat64": func(owner *agent.Agent, deliver cpconfig.Deliver, _ buildOptions) *moduleService {
+		service := nat64.NewNAT64Service(nat64.NewBackend(owner, cpconfig.WithDelivery(deliver)))
 		return newModuleService("nat64",
-			registration{nat64pb.NAT64Service_ServiceDesc.ServiceName, func(server *grpc.Server) {
-				nat64pb.RegisterNAT64ServiceServer(server, service)
+			registration{nat64fb.NAT64Service_ServiceDesc.ServiceName, func(server *grpc.Server) {
+				nat64fb.RegisterNAT64ServiceServer(server, service)
 			}},
 		)
 	},

@@ -18,7 +18,7 @@ import (
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 	nat64 "github.com/yanet-platform/yanet2/modules/nat64/controlplane"
-	nat64pb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64pb/v1"
+	nat64fb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64fb/v1"
 )
 
 // The scenarios on what a packet carries: the start of the datagram an ICMP
@@ -209,7 +209,7 @@ func setupNAT64HarnessOfMTU(t *testing.T, ipv4, ipv6 uint32) *nativetest.Datapla
 	t.Helper()
 	harness, service := setupNAT64Harness(t)
 	config := nat64EmbeddedConfig(t)
-	config.Mtu = &nat64pb.MTUConfig{Ipv4Mtu: ipv4, Ipv6Mtu: ipv6}
+	config.Mtu = &nat64fb.MTUConfigT{Ipv4Mtu: ipv4, Ipv6Mtu: ipv6}
 	mustUpdateConfig(t, service, "nat64-test", config)
 	return harness
 }

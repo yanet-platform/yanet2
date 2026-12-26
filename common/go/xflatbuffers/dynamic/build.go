@@ -35,12 +35,13 @@ type encoder struct {
 // A vector and a single value share the same element representation.
 // Size is zero for values written through a relative offset.
 type element struct {
-	Kind        reflection.BaseType
-	Object      *reflection.Object
-	Enum        *reflection.Enum
-	Size, Align int
-	PutPrefix   func(*flatbuffers.Builder, netip.Prefix) error
-	PutNetwork  func(*flatbuffers.Builder, string) error
+	Kind          reflection.BaseType
+	Object        *reflection.Object
+	Enum          *reflection.Enum
+	Size, Align   int
+	PutPrefix     func(*flatbuffers.Builder, netip.Prefix) error
+	PutNetwork    func(*flatbuffers.Builder, string) error
+	AddressString bool
 }
 
 func (m *encoder) element(field *reflection.Field) (element, error) {
@@ -63,6 +64,16 @@ func (m *encoder) element(field *reflection.Field) (element, error) {
 			result.Size, result.Align = int(object.Bytesize()), int(object.Minalign())
 			var attribute reflection.KeyValue
 			switch string(object.Name()) {
+			case "common.commonfb.v1.IPv4Address":
+				result.AddressString = field.AttributesByKey(&attribute, "yaml_address_string")
+				if result.AddressString && (result.Size != 4 || result.Align != 4) {
+					return element{}, fmt.Errorf("incompatible IPv4 address layout")
+				}
+			case "common.commonfb.v1.IPv6Address":
+				result.AddressString = field.AttributesByKey(&attribute, "yaml_address_string")
+				if result.AddressString && (result.Size != 16 || result.Align != 8) {
+					return element{}, fmt.Errorf("incompatible IPv6 address layout")
+				}
 			case "common.commonfb.v1.IPv4Prefix":
 				if result.Size != commonfb.IPv4PrefixSize || result.Align != 4 {
 					return element{}, fmt.Errorf("incompatible IPv4 prefix layout")
@@ -300,6 +311,9 @@ func (m *encoder) write(data []byte, item element, value any) error {
 	if item.Object == nil {
 		return writeScalar(data, item, value)
 	}
+	if item.AddressString {
+		return writeAddress(data, value)
+	}
 	fields, ok := value.(map[string]any)
 	if !ok {
 		return fmt.Errorf("expected a mapping for %s", item.Object.Name())
@@ -318,11 +332,41 @@ func (m *encoder) write(data []byte, item element, value any) error {
 		}
 		value := fields[string(field.Name())]
 		if value == nil {
+			// A missing inline address cannot be represented separately from
+			// the valid all-zero address once written.
+			if child.AddressString {
+				return fmt.Errorf("%s is required", field.Name())
+			}
 			continue
 		}
 		if err := m.write(data[start:start+child.Size], child, value); err != nil {
 			return fmt.Errorf("%s: %w", field.Name(), err)
 		}
 	}
+	return nil
+}
+
+func writeAddress(data []byte, value any) error {
+	text, ok := value.(string)
+	if !ok {
+		return fmt.Errorf("expected an IP address string")
+	}
+	address, err := netip.ParseAddr(text)
+	if err != nil {
+		return err
+	}
+	if len(data) == 4 {
+		if !address.Is4() {
+			return fmt.Errorf("expected an IPv4 address")
+		}
+		flatbuffers.WriteUint32(data, commonfb.NewIPv4Address(address.As4()).Addr)
+		return nil
+	}
+	if !address.Is6() || address.Zone() != "" {
+		return fmt.Errorf("expected an unzoned IPv6 address")
+	}
+	ipv6 := commonfb.NewIPv6Address(address.As16())
+	flatbuffers.WriteUint64(data, ipv6.Hi)
+	flatbuffers.WriteUint64(data[8:], ipv6.Lo)
 	return nil
 }

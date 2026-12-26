@@ -214,9 +214,11 @@ DECAP_FB := modules/decap/controlplane/decapfb/v1
 DSCP_FB := modules/dscp/controlplane/dscpfb/v1
 FORWARD_FB := modules/forward/controlplane/forwardfb/v1
 MIRROR_FB := modules/mirror/controlplane/mirrorfb/v1
+NAT64_FB := modules/nat64/controlplane/nat64fb/v1
 FB_SERVICES := $(addprefix $(YN_FB)/,auth counters device function gateway inspect logging memory pipeline) \
 	$(PLAIN_FB)/plain $(VLAN_FB)/vlan $(VXLAN_FB)/vxlan $(TRAFGEN_FB)/trafgen \
-	$(BLACKHOLE_FB)/blackhole $(DECAP_FB)/decap $(DSCP_FB)/dscp $(FORWARD_FB)/forward $(MIRROR_FB)/mirror
+	$(BLACKHOLE_FB)/blackhole $(DECAP_FB)/decap $(DSCP_FB)/dscp $(FORWARD_FB)/forward $(MIRROR_FB)/mirror \
+	$(NAT64_FB)/nat64
 FB_INPUTS := common/commonfb/flatc-version Makefile
 FB_SCHEMAS := $(addprefix $(FB_BUILD_DIR)/,$(addsuffix .bfbs,$(FB_SERVICES)))
 METRICS_FB := common/metricsfb/v1
@@ -347,6 +349,8 @@ $(ACL_FB)/verify.fb.go: $(FB_BUILD_DIR)/acl.bfbs $(FBGEN)
 $(DECAP_FB)/decap.fb.go $(FB_BUILD_DIR)/$(DECAP_FB)/decap.bfbs \
 $(DSCP_FB)/dscp.fb.go $(FB_BUILD_DIR)/$(DSCP_FB)/dscp.bfbs: \
 	$(COMMON_FB)/ipv4addr.fbs $(COMMON_FB)/ipv4prefix.fbs $(COMMON_FB)/ipv6addr.fbs $(COMMON_FB)/ipv6prefix.fbs
+$(NAT64_FB)/nat64.fb.go $(FB_BUILD_DIR)/$(NAT64_FB)/nat64.bfbs: \
+	$(COMMON_FB)/ipv4addr.fbs $(COMMON_FB)/ipv6addr.fbs $(COMMON_FB)/ipv6prefix.fbs
 $(FORWARD_FB)/forward.fb.go $(FB_BUILD_DIR)/$(FORWARD_FB)/forward.bfbs \
 $(MIRROR_FB)/mirror.fb.go $(FB_BUILD_DIR)/$(MIRROR_FB)/mirror.bfbs: $(FILTER_FB_INPUTS)
 $(PLAIN_FB)/plain.fb.go $(FB_BUILD_DIR)/$(PLAIN_FB)/plain.bfbs: $(COMMON_FB)/target.fbs

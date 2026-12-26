@@ -20,7 +20,8 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
-	nat64pb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64pb/v1"
+	"github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64config"
+	nat64fb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64fb/v1"
 	"github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64shm"
 )
 
@@ -36,7 +37,7 @@ func configOf(module *layout.CpModule) *layout.Nat64ModuleConfig {
 
 // newConfig returns the configuration nat64-0 the owner built, freed when
 // the test ends.
-func newConfig(t *testing.T, config nat64shm.Config) *layout.Nat64ModuleConfig {
+func newConfig(t *testing.T, config nat64config.Config) *layout.Nat64ModuleConfig {
 	t.Helper()
 	module, err := nat64shm.NewConfig(newOwner(), "nat64-0", config)
 	require.NoError(t, err)
@@ -54,14 +55,14 @@ func requireAgentAsFound(t *testing.T, owner *agent.Agent, free uintptr) {
 }
 
 // prefix returns the network of the /96 prefix 2001:db8:idx::/96.
-func prefix(idx int) []byte {
-	return []byte{0x20, 0x01, 0x0d, 0xb8, byte(idx >> 8), byte(idx), 0, 0, 0, 0, 0, 0}
+func prefix(idx int) [12]byte {
+	return [12]byte{0x20, 0x01, 0x0d, 0xb8, byte(idx >> 8), byte(idx), 0, 0, 0, 0, 0, 0}
 }
 
 // mapping returns the mapping idx, of 10.0.0.0/8 and 2001:db8:ffff::/48
 // addresses that tell the mappings apart, through the prefix idx%prefixes.
-func mapping(idx, prefixes int) nat64shm.Mapping {
-	return nat64shm.Mapping{
+func mapping(idx, prefixes int) nat64config.Mapping {
+	return nat64config.Mapping{
 		IPv4:        netip.AddrFrom4([4]byte{10, byte(idx >> 16), byte(idx >> 8), byte(idx)}),
 		IPv6:        netip.AddrFrom16([16]byte{0x20, 0x01, 0x0d, 0xb8, 0xff, 0xff, 13: byte(idx >> 16), 14: byte(idx >> 8), 15: byte(idx)}),
 		PrefixIndex: uint32(idx % prefixes),
@@ -71,8 +72,8 @@ func mapping(idx, prefixes int) nat64shm.Mapping {
 // configOfSizes returns a configuration of that many prefixes and
 // mappings, the mappings spread over the prefixes in turn, with the
 // default MTUs.
-func configOfSizes(prefixCount, mappingCount int) nat64shm.Config {
-	config := nat64shm.Config{IPv4MTU: 1450, IPv6MTU: 1280}
+func configOfSizes(prefixCount, mappingCount int) nat64config.Config {
+	config := nat64config.Config{IPv4MTU: 1450, IPv6MTU: 1280}
 	for idx := range prefixCount {
 		config.Prefixes = append(config.Prefixes, prefix(idx))
 	}
@@ -89,7 +90,7 @@ func configOfSizes(prefixCount, mappingCount int) nat64shm.Config {
 // The owner has no agent, so any allocation from it would fault.
 func Test_NewConfig_RefusesInvalidRequest(t *testing.T) {
 	valid := configOfSizes(2, 2)
-	with := func(change func(*nat64shm.Config)) nat64shm.Config {
+	with := func(change func(*nat64config.Config)) nat64config.Config {
 		config := configOfSizes(2, 2)
 		change(&config)
 		return config
@@ -97,7 +98,7 @@ func Test_NewConfig_RefusesInvalidRequest(t *testing.T) {
 	cases := []struct {
 		name   string
 		module string
-		config nat64shm.Config
+		config nat64config.Config
 		want   error
 	}{
 		{
@@ -108,48 +109,38 @@ func Test_NewConfig_RefusesInvalidRequest(t *testing.T) {
 		},
 		{name: "module name with a NUL byte", module: "nat64\x000", config: valid, want: cpconfig.ErrInvalidName},
 		{
-			name:   "prefix of 11 bytes",
-			config: with(func(config *nat64shm.Config) { config.Prefixes[1] = config.Prefixes[1][:11] }),
-			want:   nat64shm.ErrInvalidConfig,
-		},
-		{
-			name:   "prefix of 13 bytes",
-			config: with(func(config *nat64shm.Config) { config.Prefixes[1] = append(config.Prefixes[1], 0) }),
-			want:   nat64shm.ErrInvalidConfig,
-		},
-		{
 			name:   "mapping of no ipv4 address",
-			config: with(func(config *nat64shm.Config) { config.Mappings[1].IPv4 = netip.Addr{} }),
+			config: with(func(config *nat64config.Config) { config.Mappings[1].IPv4 = netip.Addr{} }),
 			want:   nat64shm.ErrInvalidConfig,
 		},
 		{
 			name:   "mapping of a 16-byte ipv4 address",
-			config: with(func(config *nat64shm.Config) { config.Mappings[1].IPv4 = netip.MustParseAddr("2001:db8::1") }),
+			config: with(func(config *nat64config.Config) { config.Mappings[1].IPv4 = netip.MustParseAddr("2001:db8::1") }),
 			want:   nat64shm.ErrInvalidConfig,
 		},
 		{
 			name:   "mapping of a 4-byte ipv6 address",
-			config: with(func(config *nat64shm.Config) { config.Mappings[1].IPv6 = netip.MustParseAddr("192.0.2.1") }),
+			config: with(func(config *nat64config.Config) { config.Mappings[1].IPv6 = netip.MustParseAddr("192.0.2.1") }),
 			want:   nat64shm.ErrInvalidConfig,
 		},
 		{
 			name:   "mapping of an ipv4-mapped ipv6 address",
-			config: with(func(config *nat64shm.Config) { config.Mappings[1].IPv6 = netip.MustParseAddr("::ffff:192.0.2.1") }),
+			config: with(func(config *nat64config.Config) { config.Mappings[1].IPv6 = netip.MustParseAddr("::ffff:192.0.2.1") }),
 			want:   nat64shm.ErrInvalidConfig,
 		},
 		{
 			name:   "mapping of a prefix index equal to the prefix count",
-			config: with(func(config *nat64shm.Config) { config.Mappings[1].PrefixIndex = 2 }),
+			config: with(func(config *nat64config.Config) { config.Mappings[1].PrefixIndex = 2 }),
 			want:   nat64shm.ErrInvalidConfig,
 		},
 		{
 			name:   "ipv4 mtu above its field",
-			config: with(func(config *nat64shm.Config) { config.IPv4MTU = 65536 }),
+			config: with(func(config *nat64config.Config) { config.IPv4MTU = 65536 }),
 			want:   nat64shm.ErrInvalidConfig,
 		},
 		{
 			name:   "ipv6 mtu above its field",
-			config: with(func(config *nat64shm.Config) { config.IPv6MTU = 65536 }),
+			config: with(func(config *nat64config.Config) { config.IPv6MTU = 65536 }),
 			want:   nat64shm.ErrInvalidConfig,
 		},
 	}
@@ -185,21 +176,21 @@ func Test_NewConfig_ExhaustionFreesEverything(t *testing.T) {
 }
 
 // prefixesOf returns the networks the configuration holds, in order.
-func prefixesOf(config *layout.Nat64ModuleConfig) [][]byte {
-	var out [][]byte
+func prefixesOf(config *layout.Nat64ModuleConfig) [][12]byte {
+	var out [][12]byte
 	for _, entry := range unsafe.Slice(config.Prefixes.Prefixes.Get(), config.Prefixes.Count) {
-		out = append(out, slices.Clone(entry.Prefix[:]))
+		out = append(out, entry.Prefix)
 	}
 	return out
 }
 
 // mappingsOf returns the mappings the configuration holds, in order.
-func mappingsOf(config *layout.Nat64ModuleConfig) []nat64shm.Mapping {
-	var out []nat64shm.Mapping
+func mappingsOf(config *layout.Nat64ModuleConfig) []nat64config.Mapping {
+	var out []nat64config.Mapping
 	for _, entry := range unsafe.Slice(config.Mappings.List.Get(), config.Mappings.Count) {
 		var ip4 [4]byte
 		binary.NativeEndian.PutUint32(ip4[:], entry.Ip4)
-		out = append(out, nat64shm.Mapping{
+		out = append(out, nat64config.Mapping{
 			IPv4:        netip.AddrFrom4(ip4),
 			IPv6:        netip.AddrFrom16(entry.Ip6),
 			PrefixIndex: uint32(entry.PrefixIndex),
@@ -276,7 +267,10 @@ func keyEntries(keys [][]byte) []treeEntry {
 // ones.
 func Test_NewConfig_MapsAddressesInTrees(t *testing.T) {
 	want := configOfSizes(5, 9)
-	var ip4s, ip6s [][]byte
+	var prefixes, ip4s, ip6s [][]byte
+	for idx := range want.Prefixes {
+		prefixes = append(prefixes, want.Prefixes[idx][:])
+	}
 	for _, mapping := range want.Mappings {
 		ip4s = append(ip4s, mapping.IPv4.AsSlice())
 		ip6s = append(ip6s, mapping.IPv6.AsSlice())
@@ -284,7 +278,7 @@ func Test_NewConfig_MapsAddressesInTrees(t *testing.T) {
 
 	config := newConfig(t, want)
 
-	require.Equal(t, keyEntries(want.Prefixes), treeEntries(&config.Prefixes.V6Prefixes, 12), "the prefix tree")
+	require.Equal(t, keyEntries(prefixes), treeEntries(&config.Prefixes.V6Prefixes, 12), "the prefix tree")
 	require.Equal(t, keyEntries(ip6s), treeEntries(&config.Mappings.V6ToV4, 16), "the ipv6 tree")
 	require.Equal(t, keyEntries(ip4s), treeEntries(&config.Mappings.V4ToV6, 4), "the ipv4 tree")
 }
@@ -340,7 +334,7 @@ func Test_NewConfig_WritesMTUsAndFlags(t *testing.T) {
 // empty build holds no prefix or mapping, no array of either, no drop and
 // a zero malformed-packet count.
 func Test_NewConfig_HoldsNothingWithoutPrefixesOrMappings(t *testing.T) {
-	config := newConfig(t, nat64shm.Config{})
+	config := newConfig(t, nat64config.Config{})
 
 	require.Zero(t, config.Prefixes.Count, "the prefix count")
 	require.True(t, config.Prefixes.Prefixes.IsNil(), "the prefix array")
@@ -375,7 +369,7 @@ func Test_MaxMTU_MatchesMTUFields(t *testing.T) {
 	var mtu layout.Nat64ModuleConfigMtu
 	require.Equal(t, unsafe.Sizeof(mtu.Ipv4), unsafe.Sizeof(mtu.Ipv6), "the widths of the MTU fields")
 
-	require.EqualValues(t, uint64(1)<<(8*unsafe.Sizeof(mtu.Ipv4))-1, nat64pb.MaxMTU)
+	require.EqualValues(t, uint64(1)<<(8*unsafe.Sizeof(mtu.Ipv4))-1, nat64fb.MaxMTU)
 }
 
 // Benchmark_NewConfig measures building a nat64 configuration of one

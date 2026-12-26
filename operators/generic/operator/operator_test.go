@@ -36,6 +36,7 @@ import (
 	dscpfb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpfb/v1"
 	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
 	mirrorfb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorfb/v1"
+	nat64fb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64fb/v1"
 	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 	"github.com/yanet-platform/yanet2/operators/generic/operator"
 
@@ -231,6 +232,7 @@ type pollingGateway struct {
 	routemplspb.UnimplementedRouteMPLSServiceServer
 
 	forward      forwardServer
+	nat64        nat64Server
 	mu           sync.Mutex
 	requests     []proto.Message
 	aclUpdates   []aclUpdate
@@ -398,6 +400,21 @@ func (m *forwardServer) UpdateConfig(
 	return xgrpc.TakeFlatBuffer[forwardfb.UpdateConfigResponse](builder), nil
 }
 
+// nat64Server records the decoded request with its ordered mappings.
+type nat64Server struct {
+	nat64fb.UnimplementedNAT64ServiceServer
+	update atomic.Pointer[nat64fb.UpdateConfigRequest]
+}
+
+func (m *nat64Server) UpdateConfig(
+	ctx context.Context, request *nat64fb.UpdateConfigRequest,
+) (*xgrpc.FlatBuffer[nat64fb.UpdateConfigResponse], error) {
+	m.update.Store(request)
+	builder := flatbuffers.NewBuilder(32)
+	builder.Finish((&nat64fb.UpdateConfigResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[nat64fb.UpdateConfigResponse](builder), nil
+}
+
 // startPollingGateway serves linked modules and an optional unlinked schema.
 func startPollingGateway(t *testing.T, files *protoregistry.Files) (*pollingGateway, string) {
 	t.Helper()
@@ -427,6 +444,7 @@ func startPollingGateway(t *testing.T, files *protoregistry.Files) (*pollingGate
 	decapfb.RegisterDecapServiceServer(server, decapServer{Gateway: gateway})
 	dscpfb.RegisterDscpServiceServer(server, dscpServer{Gateway: gateway})
 	forwardfb.RegisterForwardServiceServer(server, &gateway.forward)
+	nat64fb.RegisterNAT64ServiceServer(server, &gateway.nat64)
 	aclfb.RegisterACLServiceServer(server, aclServer{Gateway: gateway})
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.Stop)
@@ -862,6 +880,77 @@ rules:
 	runnable, err := operator.NewOperator(config, operator.WithFlatBuffers(mirrorfb.MirrorService_BinarySchema))
 	require.NoError(t, err)
 	require.NoError(t, runnable.Close())
+}
+
+// Test_NewOperator_NAT64Mappings verifies that both schema sources
+// preserve address strings, zero addresses and the explicit MTU pair.
+func Test_NewOperator_NAT64Mappings(t *testing.T) {
+	for _, source := range []string{"linked", "external"} {
+		t.Run(source, func(t *testing.T) {
+			path := writeModuleConfig(t, `
+config:
+  prefixes: ["2001:db8::1/96", "64:ff9b::/96"]
+  mappings:
+    - {ipv4: 192.0.2.1, ipv6: "2001:db8:1:2:3:4:5:6", prefix_index: 1}
+    - {ipv4: 0.0.0.0, ipv6: "::"}
+  mtu: {}
+  drop_unknown_mapping: true
+`)
+			gateway, endpoint := startPollingGateway(t, nil)
+			config := decodeConfig(t, moduleInstance("nat64", nat64fb.NAT64Service_UpdateConfig_FullMethodName, path))
+			var options []operator.Option
+			if source == "external" {
+				schema := filepath.Join(t.TempDir(), "nat64.bfbs")
+				require.NoError(t, os.WriteFile(schema, []byte(nat64fb.NAT64Service_BinarySchema), 0o600))
+				config.Configs[0].Descriptors = schema
+			} else {
+				options = append(options, operator.WithFlatBuffers(nat64fb.NAT64Service_BinarySchema))
+			}
+			runnable, err := operator.NewOperator(pollConfig(config, endpoint), options...)
+			require.NoError(t, err)
+			runPollingOperator(t, runnable)
+			require.Eventually(t, func() bool {
+				return gateway.nat64.update.Load() != nil
+			}, 5*time.Second, 5*time.Millisecond)
+
+			request := gateway.nat64.update.Load()
+			require.Equal(t, "nat640", string(request.Name()))
+			settings, err := nat64fb.ReadConfig(request.Config(nil))
+			require.NoError(t, err)
+			require.Len(t, settings.Mappings, 2)
+			require.Equal(t, netip.MustParseAddr("192.0.2.1"), settings.Mappings[0].IPv4)
+			require.Equal(t, netip.MustParseAddr("2001:db8:1:2:3:4:5:6"), settings.Mappings[0].IPv6)
+			require.Equal(t, uint32(1), settings.Mappings[0].PrefixIndex)
+			require.Equal(t, netip.IPv4Unspecified(), settings.Mappings[1].IPv4)
+			require.Equal(t, netip.IPv6Unspecified(), settings.Mappings[1].IPv6)
+			require.Zero(t, settings.Mappings[1].PrefixIndex)
+			require.Zero(t, settings.IPv4MTU)
+			require.Zero(t, settings.IPv6MTU)
+			require.True(t, settings.DropUnknownMapping)
+		})
+	}
+}
+
+// Test_NewOperator_NAT64InvalidAddress verifies that a missing or invalid
+// address cannot become the valid all-zero address in an inline mapping.
+func Test_NewOperator_NAT64InvalidAddress(t *testing.T) {
+	for _, tc := range []struct {
+		name, mapping, field string
+	}{
+		{"missing IPv4", `ipv6: "::"`, "ipv4"},
+		{"null IPv6", "ipv4: 192.0.2.1, ipv6: null", "ipv6"},
+		{"object in place of text", `ipv4: {}, ipv6: "::"`, "ipv4"},
+		{"wrong IPv4 family", `ipv4: "::ffff:192.0.2.1", ipv6: "::"`, "ipv4"},
+		{"wrong IPv6 family", "ipv4: 192.0.2.1, ipv6: 192.0.2.2", "ipv6"},
+		{"scoped IPv6 address", `ipv4: 192.0.2.1, ipv6: "fe80::1%eth0"`, "ipv6"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeModuleConfig(t, "config: {mappings: [{"+tc.mapping+"}]}")
+			config := decodeConfig(t, moduleInstance("nat64", nat64fb.NAT64Service_UpdateConfig_FullMethodName, path))
+			_, err := operator.NewOperator(config, operator.WithFlatBuffers(nat64fb.NAT64Service_BinarySchema))
+			require.ErrorContains(t, err, "mappings: [0]: "+tc.field)
+		})
+	}
 }
 
 // Test_NewOperator_ACLNetworkMapping verifies that the shared network

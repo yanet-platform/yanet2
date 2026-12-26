@@ -46,9 +46,9 @@ impl FlatBuffers {
     /// structs. Use fully qualified schema names.
     ///
     /// The client crate supplies serde, the FlatBuffers serialize feature and
-    /// any enum mappings. Networks marked with `yaml_network_string` need a
-    /// client-provided string serializer. Absent strings and vectors serialize
-    /// as empty values and absent tables as null.
+    /// any enum mappings. Networks and addresses marked for YAML string
+    /// input need a client-provided string serializer. Absent strings and
+    /// vectors serialize as empty values and absent tables as null.
     pub fn serialize(self, roots: &'static [&'static str]) -> Self {
         Self { serialize: roots, ..self }
     }
@@ -208,7 +208,7 @@ fn serializers(schema: Schema<'_>, roots: &[&str], buf: &mut String) -> Result<(
                     .attributes()
                     .into_iter()
                     .flatten()
-                    .any(|attr| attr.key() == "yaml_network_string")
+                    .any(|attr| matches!(attr.key(), "yaml_network_string" | "yaml_address_string"))
             {
                 pending.push(objects.get(ty.index() as usize));
             }

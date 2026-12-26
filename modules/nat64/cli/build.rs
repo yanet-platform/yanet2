@@ -1,11 +1,7 @@
 use core::error::Error;
 
 fn main() -> Result<(), Box<dyn Error>> {
-    ync_build::client("../../..", &["modules/nat64/controlplane/nat64pb/v1/nat64.proto"])
-        .with(|builder| {
-            builder
-                .message_attribute(".", "#[derive(serde::Serialize, serde::Deserialize)]")
-                .message_attribute(".", "#[serde(default)]")
-        })
+    ync_build::flatbuffers("../../..", "modules/nat64/controlplane/nat64fb/v1/nat64.fbs")
+        .serialize(&["modules.nat64.controlplane.nat64fb.v1.ShowConfigResponse"])
         .compile()
 }
