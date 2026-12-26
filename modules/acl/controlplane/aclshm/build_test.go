@@ -58,6 +58,11 @@ var (
 	}
 )
 
+// icmpHeader matches one ICMPv4 type.
+func icmpHeader(icmpType uint32) aclshm.Transport {
+	return aclshm.Transport{Protocol: aclshm.TransportICMPv4, ICMPTypes: []uint32{icmpType}}
+}
+
 // anyPorts is the explicit whole port domain of an unrestricted side:
 // an empty side matches nothing.
 var anyPorts = filter.PortRanges{{From: 0, To: 65535}}
@@ -69,7 +74,7 @@ var anyProtos = filter.ProtoRanges{{From: 0, To: 255}}
 // mixedRules returns a ruleset of every path the build tells apart.
 //
 // It holds an l2 rule, IPv4 and IPv6 rules with restricted and vacuous
-// ports, TCP flags, an ICMP type, a protocol without a transport byte, a
+// ports, TCP flags, ICMP types, a protocol without a transport byte, a
 // fragment rule, a catch-all, unnamed and repeated counters, and devices
 // shared between rules. Each rule counts the packets it matches.
 func mixedRules() []aclshm.ACLRule {
@@ -91,7 +96,11 @@ func mixedRules() []aclshm.ACLRule {
 		{
 			Kind:    aclshm.RuleKindL4,
 			Actions: counted(aclshm.ActionAllow), Counter: "web", Src4s: any4, Dst4s: servers4,
-			Transports:    []aclshm.Transport{{Protocol: aclshm.TransportICMPv4, ICMPTypes: []uint32{8}}},
+			Src6s: any6, Dst6s: servers6,
+			Transports: []aclshm.Transport{
+				icmpHeader(8),
+				{Protocol: aclshm.TransportICMPv6, ICMPTypes: []uint32{128}},
+			},
 			SrcPortRanges: anyPorts, DstPortRanges: anyPorts,
 		},
 		{
@@ -138,9 +147,9 @@ func configOf(module *layout.CpModule) *layout.AclModuleConfig {
 
 // newConfig returns the configuration acl0 the owner built of the rules,
 // freed when the test ends.
-func newConfig(t *testing.T, owner *agent.Agent, rules []aclshm.ACLRule, fw4MapName, fw6MapName string) *layout.AclModuleConfig {
+func newConfig(t *testing.T, owner *agent.Agent, rules []aclshm.ACLRule, fw4MapName, fw6MapName string, options ...aclshm.Option) *layout.AclModuleConfig {
 	t.Helper()
-	module, err := aclshm.NewConfig(owner, "acl0", rules, fw4MapName, fw6MapName)
+	module, err := aclshm.NewConfig(owner, "acl0", rules, fw4MapName, fw6MapName, options...)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, aclshm.FreeConfig(module)) })
 	return configOf(module)
@@ -172,6 +181,10 @@ func requireAgentAsFound(t *testing.T, owner *agent.Agent, free uintptr) {
 //
 // The owner has no agent, so any allocation from it would fault.
 func Test_NewConfig_RefusesInvalidRequest(t *testing.T) {
+	module, err := aclshm.NewConfig(&agent.Agent{}, "acl0", nil, "", "", aclshm.WithClassifier("unknown"))
+	require.Error(t, err)
+	require.Nil(t, module)
+
 	long := strings.Repeat("x", 128)
 	cases := []struct {
 		name     string
@@ -274,6 +287,34 @@ func Test_NewConfig_RefusesInvalidRequest(t *testing.T) {
 	}
 }
 
+// Test_NewConfig_RefusesOversizedGraph verifies that a policy exceeding
+// the graph build limit is reported as an invalid rule and leaves no state.
+func Test_NewConfig_RefusesOversizedGraph(t *testing.T) {
+	// With 1024 devices and 1024 source ports, 256 ICMP types and TCP
+	// push the root past 1 GiB before any graph pages are allocated.
+	rules := make([]aclshm.ACLRule, 1024)
+	for idx := range rules {
+		port := uint16(idx)
+		rules[idx] = aclshm.ACLRule{
+			Kind:    aclshm.RuleKindL4,
+			Actions: allow, Counter: "shared",
+			Devices: filter.Devices{{Name: fmt.Sprintf("port%d", idx)}},
+			Src4s:   any4, Dst4s: any4,
+			Transports:    []aclshm.Transport{tcpHeader, icmpHeader(uint32(idx % 256))},
+			SrcPortRanges: filter.PortRanges{{From: port, To: port}},
+			DstPortRanges: anyPorts,
+		}
+	}
+	owner := newOwner()
+	free := shmalloc.FreeSize(&owner.Agent.BlockAllocator)
+
+	module, err := aclshm.NewConfig(owner, "acl0", rules, "", "", aclshm.WithClassifier(aclshm.ClassifierDAG))
+
+	require.ErrorIs(t, err, aclshm.ErrInvalidRule)
+	require.Nil(t, module)
+	requireAgentAsFound(t, owner, free)
+}
+
 // Test_NewConfig_ExhaustionFreesEverything verifies that a build the
 // agent's memory runs out for at any of its allocations fails as
 // exhausted and gives the agent back every byte, unlinks its memory
@@ -282,12 +323,22 @@ func Test_NewConfig_RefusesInvalidRequest(t *testing.T) {
 // Every allocation fails in turn until the build succeeds, and the built
 // configuration's free does the same.
 func Test_NewConfig_ExhaustionFreesEverything(t *testing.T) {
+	for _, classifier := range []aclshm.Classifier{aclshm.ClassifierRFC, aclshm.ClassifierDAG} {
+		t.Run(string(classifier), func(t *testing.T) {
+			checkClassifierCleanup(t, classifier)
+		})
+	}
+}
+
+// checkClassifierCleanup fails each allocation in a dual-family build.
+func checkClassifierCleanup(t *testing.T, classifier aclshm.Classifier) {
+	t.Helper()
 	owner := newOwner()
 	rules := mixedRules()
 
 	nativetest.FailEachAllocation(t, &owner.Agent.BlockAllocator, func() error {
 		free := shmalloc.FreeSize(&owner.Agent.BlockAllocator)
-		module, err := aclshm.NewConfig(owner, "acl0", rules, "fw4", "fw6")
+		module, err := aclshm.NewConfig(owner, "acl0", rules, "fw4", "fw6", aclshm.WithClassifier(classifier))
 		if err == nil {
 			err = aclshm.FreeConfig(module)
 			require.NoError(t, err)
@@ -461,28 +512,65 @@ func contextNames(context *layout.MemoryContext) []string {
 	return out
 }
 
-// Test_NewConfig_NamesMemoryContexts verifies that the classifiers and
-// filters of a configuration hold their memory in contexts under the
-// module's, named after the path and the role of each.
-func Test_NewConfig_NamesMemoryContexts(t *testing.T) {
-	config := newConfig(t, newOwner(), mixedRules(), "", "")
+// Test_NewConfig_GraphPortClasses verifies that a restriction in one
+// address family leaves the other family's port class unchanged.
+func Test_NewConfig_GraphPortClasses(t *testing.T) {
+	config := newConfig(t, newOwner(), mixedRules(), "", "", aclshm.WithClassifier(aclshm.ClassifierDAG))
+	source4 := &config.ClassifierPorts4.SrcAttr.Line
+	destination4 := &config.ClassifierPorts4.DstAttr.Line
+	source6 := &config.ClassifierPorts6.SrcAttr.Line
+	destination6 := &config.ClassifierPorts6.DstAttr.Line
 
-	want := []string{"l2:device:line", "l2:rules"}
-	for _, family := range []string{"ip4", "ip6"} {
-		for _, role := range []string{
-			"device:line", "ipproto:line", "nets_joint:table", "mid_joint:table", "proto_joint:table",
-			"plain_ipproto:line", "plain_proto_joint:table", "ipfrag:table", "root_joint:table",
-			"src_port:line", "dst_port:line", "ports_joint:table", "udp_root_joint",
-			"tcp_flags:line", "flags_joint:table", "tcp_root_joint", "icmp_type:line", "icmp_root_joint",
-			"tcp_vac_joint", "udp_vac_rules",
-		} {
-			want = append(want, family+":"+role)
-		}
+	// Only IPv4 restricts destination port 80. Only IPv6 restricts
+	// source port 53.
+	for _, tc := range []struct {
+		name                     string
+		port                     uint16
+		restricted, unrestricted *layout.Vline
+	}{
+		{"destination", 80, destination4, destination6},
+		{"source", 53, source6, source4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			restricted := unsafe.Slice(tc.restricted.Values.Get(), tc.restricted.Size)
+			unrestricted := unsafe.Slice(tc.unrestricted.Values.Get(), tc.unrestricted.Size)
+			require.NotEqual(t, restricted[tc.port], restricted[tc.port+1])
+			require.Equal(t, unrestricted[tc.port], unrestricted[tc.port+1])
+		})
 	}
-	want = append(want, "ip4:net4_src:lpm", "ip4:net4_dst:lpm")
-	want = append(want, "ip6:net6_src:hi", "ip6:net6_src:lo", "ip6:net6_dst:hi", "ip6:net6_dst:lo")
-	slices.Sort(want)
-	require.Equal(t, want, contextNames(&config.CpModule.Entity.MemoryContext))
+}
+
+// Test_NewConfig_NamesMemoryContexts verifies that each classifier
+// charges its memory to the corresponding family and role.
+func Test_NewConfig_NamesMemoryContexts(t *testing.T) {
+	for _, classifier := range []aclshm.Classifier{aclshm.ClassifierRFC, aclshm.ClassifierDAG} {
+		t.Run(string(classifier), func(t *testing.T) {
+			config := newConfig(t, newOwner(), mixedRules(), "", "", aclshm.WithClassifier(classifier))
+			want := []string{
+				"l2:device:line", "l2:rules",
+				"ip4:net4_src:lpm", "ip4:net4_dst:lpm",
+				"ip6:net6_src:hi", "ip6:net6_src:lo", "ip6:net6_dst:hi", "ip6:net6_dst:lo",
+			}
+			roles := []string{"device:line", "ipproto:line", "src_port:line", "dst_port:line"}
+			if classifier == aclshm.ClassifierDAG {
+				roles = append(roles, "graph")
+			} else {
+				roles = append(roles,
+					"nets_joint:table", "mid_joint:table", "proto_joint:table",
+					"plain_ipproto:line", "plain_proto_joint:table", "ipfrag:table", "root_joint:table",
+					"ports_joint:table", "udp_root_joint", "tcp_flags:line", "flags_joint:table",
+					"tcp_root_joint", "icmp_type:line", "icmp_root_joint", "tcp_vac_joint", "udp_vac_rules",
+				)
+			}
+			for _, family := range []string{"ip4", "ip6"} {
+				for _, role := range roles {
+					want = append(want, family+":"+role)
+				}
+			}
+			slices.Sort(want)
+			require.Equal(t, want, contextNames(&config.CpModule.Entity.MemoryContext))
+		})
+	}
 }
 
 // Test_ACLModuleConfig_OverlongCounterReturnsErrorAndAllowsRetry verifies that

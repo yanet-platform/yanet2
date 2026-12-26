@@ -62,6 +62,38 @@ module's `rx`, `tx`, `drop` and `reschedule` totals, and
 the compile time and rule counts of each configuration. `GetMetricsRules`
 and `GetRulesCounters` serve the per-rule counters.
 
+### Classifier
+
+The control plane setting `modules.acl.classifier` selects one classifier
+for all ACLs of the service and both IP families. It defaults to `rfc`.
+To build a decision graph, set it to `dag`.
+
+```yaml
+modules:
+  acl:
+    instance_id: 0
+    classifier: dag
+```
+
+`rfc` materializes the intermediate joins. `dag` partitions candidate
+rules by device, protocol, ports and address classes, then shares identical
+pages of the resulting decision graph. Both preserve the original rule
+order. The dataplane binds the packet handler to each published execution
+context.
+
+Address classes use 32-bit indices. Each address lookup selects a page
+with the upper bits and a slot with the low byte. Device, protocol and
+port fields support up to 65,536 classes each.
+
+Each family has a 1 GiB build budget for graph words, cache keys and
+values, the initial rule indices, per-class lists of matching rules and
+workspace proportional to the address class counts. Input rules and
+their class sets, leaf classifiers, fixed-size scratch buffers, wildcard
+lists and allocator overhead use additional memory.
+
+A failed graph build rejects the update and leaves the previous
+generation active. There is no automatic switch to RFC.
+
 ### Rule kinds and empty sets
 
 Every rule must declare its kind. The first matching rule wins across all

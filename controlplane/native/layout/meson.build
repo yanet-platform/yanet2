@@ -98,6 +98,7 @@ if native_layout_archs.has_key(host_machine.cpu_family()) and import('fs').is_sa
     'decap_module_config',
     'dscp_module_config',
     'acl_module_config',
+    'acl_graph_header',
     'acl_target',
     'forward_module_config',
     'fwstate_module_config',

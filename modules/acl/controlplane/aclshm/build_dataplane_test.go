@@ -7,6 +7,7 @@ import (
 	"net"
 	"syscall"
 	"testing"
+	"unsafe"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/gopacket/gopacket"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
+	"github.com/yanet-platform/yanet2/controlplane/native/classify/classifytest"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
@@ -133,6 +135,13 @@ func icmpFrame(t *testing.T, ip *layers.IPv4, icmpType uint8) []byte {
 	return serialize(t, ethernet(layers.EthernetTypeIPv4), ip, icmp)
 }
 
+// icmp6Frame returns a checksummed ICMPv6 message with a four-byte body.
+func icmp6Frame(t *testing.T, ip *layers.IPv6, icmpType uint8) []byte {
+	icmp := &layers.ICMPv6{TypeCode: layers.CreateICMPv6TypeCode(icmpType, 0)}
+	require.NoError(t, icmp.SetNetworkLayerForChecksum(ip))
+	return serialize(t, ethernet(layers.EthernetTypeIPv6), ip, icmp, gopacket.Payload(make([]byte, 4)))
+}
+
 // payloadFrame returns an IP packet of a protocol without a transport
 // header the build reads.
 func payloadFrame(t *testing.T, ip *layers.IPv4) []byte {
@@ -186,8 +195,18 @@ func (m *aclDataplane) ruleCount(t *testing.T, name string) uint64 {
 // The input entry drops every packet the configuration passes, so the
 // counter of the rule that matched tells the rules apart.
 func Test_NewConfig_DataplaneMatchesRules(t *testing.T) {
+	for _, classifier := range []aclshm.Classifier{aclshm.ClassifierRFC, aclshm.ClassifierDAG} {
+		t.Run(string(classifier), func(t *testing.T) {
+			checkClassifier(t, classifier)
+		})
+	}
+}
+
+// checkClassifier exercises the same packet corpus through each handler.
+func checkClassifier(t *testing.T, classifier aclshm.Classifier) {
+	t.Helper()
 	dataplane := newACLDataplane(t)
-	module, err := aclshm.NewConfig(dataplane.owner, "acl0", mixedRules(), "", "")
+	module, err := aclshm.NewConfig(dataplane.owner, "acl0", mixedRules(), "", "", aclshm.WithClassifier(classifier))
 	require.NoError(t, err)
 	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
 	dataplane.publishTopology(t)
@@ -211,6 +230,8 @@ func Test_NewConfig_DataplaneMatchesRules(t *testing.T) {
 		{"udp to another server", 0, udpFrame(t, ipv4("198.51.100.1", server4, layers.IPProtocolUDP), 1, 2), "rest"},
 		{"icmp echo request", 0, icmpFrame(t, ipv4(client4, server4, layers.IPProtocolICMPv4), layers.ICMPv4TypeEchoRequest), "web"},
 		{"icmp echo reply", 0, icmpFrame(t, ipv4(client4, server4, layers.IPProtocolICMPv4), layers.ICMPv4TypeEchoReply), "rest"},
+		{"icmpv6 echo request", 0, icmp6Frame(t, ipv6(client6, server6, layers.IPProtocolICMPv6), layers.ICMPv6TypeEchoRequest), "web"},
+		{"icmpv6 with the ipv4 echo type", 0, icmp6Frame(t, ipv6(client6, server6, layers.IPProtocolICMPv6), layers.ICMPv4TypeEchoRequest), "rest"},
 		{"ipv6 tcp syn", 0, tcpFrame(t, ipv6(client6, server6, layers.IPProtocolTCP), 40000, 443, true), "rule 4"},
 		{"ipv6 tcp of other flags", 0, tcpFrame(t, ipv6(client6, server6, layers.IPProtocolTCP), 40000, 443, false), "rest"},
 		{"ipv6 udp from the restricted port", 0, udpFrame(t, ipv6(client6, server6, layers.IPProtocolUDP), 53, 40000), "dns6"},
@@ -228,6 +249,183 @@ func Test_NewConfig_DataplaneMatchesRules(t *testing.T) {
 
 			require.NoError(t, err)
 			require.Equal(t, before+1, dataplane.ruleCount(t, tc.counter))
+		})
+	}
+}
+
+// Test_NewConfig_WideGraphAddresses verifies that the worker distinguishes
+// address classes with identical low 16 bits on both sides of a packet.
+func Test_NewConfig_WideGraphAddresses(t *testing.T) {
+	// Each half has 256 exact matches and an unmatched class. The
+	// independent halves give 257 * 257 distinct address classes.
+	// Giving all source rules priority lets destinations share their
+	// decisions for every matched source class.
+	var sourceRules, destinationRules []aclshm.ACLRule
+	for idx := range 256 {
+		for _, pattern := range []string{"2001:db8:0:%x::/64", "::%x/::ffff:ffff:ffff:ffff"} {
+			networks := []xnetip.BiContiguous{xnetip.MustParseBiContiguous(fmt.Sprintf(pattern, idx+1))}
+			sourceRules = append(sourceRules, aclshm.ACLRule{
+				Kind: aclshm.RuleKindL3, ProtoRanges: anyProtos, Src6s: networks, Dst6s: any6,
+				Actions: counted(aclshm.ActionAllow), Counter: "source",
+			})
+			destinationRules = append(destinationRules, aclshm.ACLRule{
+				Kind: aclshm.RuleKindL3, ProtoRanges: anyProtos, Src6s: any6, Dst6s: networks,
+				Actions: counted(aclshm.ActionAllow), Counter: "destination",
+			})
+		}
+	}
+	rules := append(sourceRules, destinationRules...)
+	dataplane := newACLDataplane(t)
+	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "", aclshm.WithClassifier(aclshm.ClassifierDAG))
+	require.NoError(t, err)
+	core := &configOf(module).ClassifierCore6
+	source := wideAddress(t, &core.Net6SrcAttr)
+	destination := wideAddress(t, &core.Net6DstAttr)
+	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
+	dataplane.publishTopology(t)
+
+	const unmatched = "2001:db8::"
+	for _, tc := range []struct {
+		name, source, destination, counter string
+	}{
+		{"neither address matches", unmatched, unmatched, "acl_no_match"},
+		{"only source matches", source, unmatched, "source"},
+		{"only destination matches", unmatched, destination, "destination"},
+		{"source wins when both match", source, destination, "source"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			frame := udpFrame(t, ipv6(tc.source, tc.destination, layers.IPProtocolUDP), 100, 200)
+			before := dataplane.ruleCount(t, tc.counter)
+			_, err := dataplane.Round(0, 0, frame)
+			require.NoError(t, err)
+			require.Equal(t, before+1, dataplane.ruleCount(t, tc.counter))
+		})
+	}
+}
+
+// wideAddress finds the first address class beyond the 16-bit boundary
+// and checks that truncating it would select the unmatched class.
+func wideAddress(t *testing.T, attribute *layout.ClassifyAttrNet6) string {
+	t.Helper()
+	classes := classifytest.ReadNet6(attribute)
+	const prefix = 0x2001_0db8_0000_0000
+	require.Zero(t, classes.Class(classifytest.Net6Key{Hi: prefix}))
+	for upper := range uint64(257) {
+		for lower := range uint64(257) {
+			if classes.Class(classifytest.Net6Key{Hi: prefix + upper, Lo: lower}) == 65536 {
+				return fmt.Sprintf("2001:db8:0:%x::%x", upper, lower)
+			}
+		}
+	}
+	t.Fatal("no address has class 65536")
+	return ""
+}
+
+// Test_UpdateModules_SwitchesClassifiers verifies that a replacement
+// binds the handler to the published configuration for both families.
+func Test_UpdateModules_SwitchesClassifiers(t *testing.T) {
+	dataplane := newACLDataplane(t)
+	instance := dataplane.Instance()
+	web := tcpFrame(t, ipv4("10.1.1.1", "192.0.2.10", layers.IPProtocolTCP), 40000, 80, false)
+	dns := udpFrame(t, ipv6("2001:db8:1::1", "2001:db8:2::1", layers.IPProtocolUDP), 53, 40000)
+	var previous *layout.CpModule
+	for _, classifier := range []aclshm.Classifier{aclshm.ClassifierRFC, aclshm.ClassifierDAG, aclshm.ClassifierRFC} {
+		module, err := aclshm.NewConfig(dataplane.owner, "acl0", mixedRules(), "", "", aclshm.WithClassifier(classifier))
+		require.NoError(t, err)
+		config := configOf(module)
+		graph := classifier == aclshm.ClassifierDAG
+		require.Equal(t, graph, config.Graph4.Words.ElemLen != 0)
+		require.Equal(t, graph, config.Graph6.Words.ElemLen != 0)
+		require.Equal(t, !graph, config.ClassifierCore4.NetsJoint.Values.ElemLen != 0)
+		require.Equal(t, !graph, config.ClassifierCore6.NetsJoint.Values.ElemLen != 0)
+		require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{module}, dataplane.deliver()))
+		if previous == nil {
+			dataplane.publishTopology(t)
+		} else {
+			require.NoError(t, aclshm.FreeConfig(previous))
+		}
+		previous = module
+		for counter, frame := range map[string][]byte{"web": web, "dns6": dns} {
+			before := dataplane.ruleCount(t, counter)
+			_, err = dataplane.Round(0, 0, frame)
+			require.NoError(t, err)
+			require.Equal(t, before+1, dataplane.ruleCount(t, counter))
+		}
+	}
+}
+
+// Test_UpdateModules_RefusesInvalidGraph verifies that inconsistent
+// dimensions or a truncated slice leave the previous classifier active.
+func Test_UpdateModules_RefusesInvalidGraph(t *testing.T) {
+	dataplane := newACLDataplane(t)
+	instance := dataplane.Instance()
+	published, err := aclshm.NewConfig(dataplane.owner, "acl0", mixedRules(), "", "")
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{published}, dataplane.deliver()))
+	dataplane.publishTopology(t)
+
+	rejected, err := aclshm.NewConfig(dataplane.owner, "acl0", mixedRules(), "", "", aclshm.WithClassifier(aclshm.ClassifierDAG))
+	require.NoError(t, err)
+	slice := &configOf(rejected).Graph6.Words
+	extent := slice.Extents.Get()
+	require.NotNil(t, extent)
+	require.GreaterOrEqual(t, uintptr(extent.Bytes), unsafe.Sizeof(layout.AclGraphHeader{}))
+	header := (*layout.AclGraphHeader)(unsafe.Pointer(extent.Block.Get()))
+
+	for _, tc := range []struct {
+		name   string
+		damage func()
+	}{
+		{name: "truncated slice", damage: func() { slice.ElemLen-- }},
+		{name: "missing IPv6 graph", damage: func() { slice.ElemLen = 0 }},
+		{name: "empty source address axis", damage: func() { header.Classes[layout.AclGraphAxisSrc] = 0 }},
+		{name: "too many port classes", damage: func() {
+			header.Classes[layout.AclGraphAxisDstPort] = uint32(layout.AclGraphMaxDirectClasses) + 1
+		}},
+		{name: "partial address page", damage: func() {
+			header.Lengths[layout.AclGraphDstLow]--
+			header.Lengths[layout.AclGraphSrcLow]++
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			length, original := slice.ElemLen, *header
+			t.Cleanup(func() { slice.ElemLen, *header = length, original })
+			tc.damage()
+			err := cpconfig.UpdateModules(instance, []*layout.CpModule{rejected}, dataplane.deliver())
+			var refusal *cpconfig.PrepareError
+			require.ErrorAs(t, err, &refusal)
+			require.Equal(t, syscall.EINVAL, refusal.Errno)
+			require.Zero(t, slice.AbsView)
+		})
+	}
+	require.NoError(t, aclshm.FreeConfig(rejected))
+
+	before := dataplane.ruleCount(t, "dns6")
+	frame := udpFrame(t, ipv6("2001:db8:1::1", "2001:db8:2::1", layers.IPProtocolUDP), 53, 40000)
+	_, err = dataplane.Round(0, 0, frame)
+	require.NoError(t, err)
+	require.Equal(t, before+1, dataplane.ruleCount(t, "dns6"))
+}
+
+// Test_UpdateModules_EmptyClassifiers verifies that a policy without
+// rules counts every packet in both families as a miss.
+func Test_UpdateModules_EmptyClassifiers(t *testing.T) {
+	for _, classifier := range []aclshm.Classifier{aclshm.ClassifierRFC, aclshm.ClassifierDAG} {
+		t.Run(string(classifier), func(t *testing.T) {
+			dataplane := newACLDataplane(t)
+			module, err := aclshm.NewConfig(dataplane.owner, "acl0", nil, "", "", aclshm.WithClassifier(classifier))
+			require.NoError(t, err)
+			require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
+			dataplane.publishTopology(t)
+			for _, frame := range [][]byte{
+				udpFrame(t, ipv4("10.1.1.1", "192.0.2.1", layers.IPProtocolUDP), 100, 200),
+				udpFrame(t, ipv6("2001:db8::1", "2001:db8::2", layers.IPProtocolUDP), 100, 200),
+			} {
+				before := dataplane.ruleCount(t, "acl_no_match")
+				_, err := dataplane.Round(0, 0, frame)
+				require.NoError(t, err)
+				require.Equal(t, before+1, dataplane.ruleCount(t, "acl_no_match"))
+			}
 		})
 	}
 }
@@ -391,7 +589,6 @@ func Test_UpdateModules_RefusesMissingFwstateMap(t *testing.T) {
 // refuses a configuration when any one of its tables and trees
 // is longer than its extents hold.
 func Test_UpdateModules_RefusesSlicePastItsExtents(t *testing.T) {
-	dataplane := newACLDataplane(t)
 	// Only IPv6 networks longer than 64 bits fill the table that joins the
 	// halves of an address.
 	host6 := []xnetip.BiContiguous{xnetip.MustParseBiContiguous("2001:db8:1::1/128")}
@@ -399,10 +596,20 @@ func Test_UpdateModules_RefusesSlicePastItsExtents(t *testing.T) {
 	rules := append([]aclshm.ACLRule{{
 		Kind: aclshm.RuleKindL3, ProtoRanges: anyProtos, Actions: counted(aclshm.ActionAllow), Src6s: host6, Dst6s: host6,
 	}}, mixedRules()...)
-	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "")
-	require.NoError(t, err)
-
-	dataplane.RequireModuleSliceChecks(t, dataplane.owner, module, 32)
+	for _, tc := range []struct {
+		classifier aclshm.Classifier
+		slices     int
+	}{
+		{aclshm.ClassifierRFC, 32},
+		{aclshm.ClassifierDAG, 10},
+	} {
+		t.Run(string(tc.classifier), func(t *testing.T) {
+			dataplane := newACLDataplane(t)
+			module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "", aclshm.WithClassifier(tc.classifier))
+			require.NoError(t, err)
+			dataplane.RequireModuleSliceChecks(t, dataplane.owner, module, tc.slices)
+		})
+	}
 }
 
 // Test_UpdateModules_RefusesRuleTableOfOtherDimensions verifies that a
@@ -570,6 +777,16 @@ func Test_NewConfig_FlagRanges(t *testing.T) {
 // Test_NewConfig_ExplicitLayers verifies that empty sets cannot win a
 // first match across L2, L3 and L4 rules.
 func Test_NewConfig_ExplicitLayers(t *testing.T) {
+	for _, classifier := range []aclshm.Classifier{aclshm.ClassifierRFC, aclshm.ClassifierDAG} {
+		t.Run(string(classifier), func(t *testing.T) {
+			checkExplicitLayers(t, classifier)
+		})
+	}
+}
+
+// checkExplicitLayers exercises the same ordered rules in each classifier.
+func checkExplicitLayers(t *testing.T, classifier aclshm.Classifier) {
+	t.Helper()
 	dataplane := newACLDataplane(t)
 	rules := []aclshm.ACLRule{
 		{Kind: aclshm.RuleKindL3, Counter: "empty family"},
@@ -578,27 +795,46 @@ func Test_NewConfig_ExplicitLayers(t *testing.T) {
 		{Kind: aclshm.RuleKindL4, Counter: "empty ports", Src4s: any4, Dst4s: any4, Transports: []aclshm.Transport{udpHeader}, DstPortRanges: anyPorts},
 		{Kind: aclshm.RuleKindL4, Counter: "udp", Src4s: any4, Dst4s: any4, Transports: []aclshm.Transport{udpHeader}, SrcPortRanges: anyPorts, DstPortRanges: anyPorts},
 		{Kind: aclshm.RuleKindL3, Counter: "gre", Src4s: any4, Dst4s: any4, ProtoRanges: filter.ProtoRanges{{From: 47, To: 47}}},
+		{
+			Kind: aclshm.RuleKindL4, Counter: "echo or https", Src4s: any4, Dst4s: any4,
+			Transports:    []aclshm.Transport{icmpHeader(layers.ICMPv4TypeEchoRequest), tcpHeader},
+			SrcPortRanges: anyPorts, DstPortRanges: filter.PortRanges{{From: 443, To: 443}},
+		},
+		{
+			Kind: aclshm.RuleKindL4, Counter: "echo reply", Src4s: any4, Dst4s: any4,
+			Transports: []aclshm.Transport{icmpHeader(layers.ICMPv4TypeEchoReply)},
+		},
 		{Kind: aclshm.RuleKindL3, Counter: "network", ProtoRanges: anyProtos, Src6s: any6, Dst6s: any6},
 		{Kind: aclshm.RuleKindL2, Counter: "fallback"},
 	}
 	for idx := range rules {
 		rules[idx].Actions = counted(aclshm.ActionAllow)
 	}
-	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "")
+	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "", aclshm.WithClassifier(classifier))
 	require.NoError(t, err)
 	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
 	dataplane.publishTopology(t)
 	udp := udpFrame(t, ipv4("10.1.1.1", "192.0.2.1", layers.IPProtocolUDP), 100, 200)
 	udp6 := udpFrame(t, ipv6("2001:db8::1", "2001:db8::2", layers.IPProtocolUDP), 100, 200)
 	gre := payloadFrame(t, ipv4("10.1.1.1", "192.0.2.1", layers.IPProtocolGRE))
+	echo := icmpFrame(t, ipv4("10.1.1.1", "192.0.2.1", layers.IPProtocolICMPv4), layers.ICMPv4TypeEchoRequest)
+	reply := icmpFrame(t, ipv4("10.1.1.1", "192.0.2.1", layers.IPProtocolICMPv4), layers.ICMPv4TypeEchoReply)
+	https := tcpFrame(t, ipv4("10.1.1.1", "192.0.2.1", layers.IPProtocolTCP), 100, 443, true)
+	other := tcpFrame(t, ipv4("10.1.1.1", "192.0.2.1", layers.IPProtocolTCP), 100, 200, true)
 	for _, tc := range []struct {
+		name    string
 		frame   []byte
 		counter string
 	}{
-		{udp, "udp"}, {udp6, "network"}, {gre, "gre"},
-		{tcpFrame(t, ipv4("10.1.1.1", "192.0.2.1", layers.IPProtocolTCP), 100, 200, true), "fallback"},
+		{"empty port set does not catch UDP", udp, "udp"},
+		{"IPv6 matches the network rule", udp6, "network"},
+		{"GRE matches by IP protocol number", gre, "gre"},
+		{"ICMP ignores the TCP port constraint", echo, "echo or https"},
+		{"TCP matches the same rule on port 443", https, "echo or https"},
+		{"rule following two alternatives retains its own counter", reply, "echo reply"},
+		{"TCP on another port falls through", other, "fallback"},
 	} {
-		t.Run(tc.counter, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			before := dataplane.ruleCount(t, tc.counter)
 			_, err := dataplane.Round(0, 0, tc.frame)
 			require.NoError(t, err)
@@ -610,6 +846,16 @@ func Test_NewConfig_ExplicitLayers(t *testing.T) {
 // Test_NewConfig_PrunesShadowedFamilies verifies that an earlier plain
 // rule removes port distinctions only where both address halves match.
 func Test_NewConfig_PrunesShadowedFamilies(t *testing.T) {
+	for _, classifier := range []aclshm.Classifier{aclshm.ClassifierRFC, aclshm.ClassifierDAG} {
+		t.Run(string(classifier), func(t *testing.T) {
+			checkShadowedFamilies(t, classifier)
+		})
+	}
+}
+
+// checkShadowedFamilies checks port classes and first-match counters after pruning.
+func checkShadowedFamilies(t *testing.T, classifier aclshm.Classifier) {
+	t.Helper()
 	dataplane := newACLDataplane(t)
 	first := aclshm.ACLRule{
 		Kind: aclshm.RuleKindL3, Actions: counted(aclshm.ActionDeny), Counter: "first",
@@ -625,13 +871,22 @@ func Test_NewConfig_PrunesShadowedFamilies(t *testing.T) {
 	partial := later
 	partial.Src6s = []xnetip.BiContiguous{later.Src6s[0], xnetip.MustParseBiContiguous("2001:db8:1:1:abcd::/64")}
 	partial.DstPortRanges = filter.PortRanges{{From: 54, To: 54}}
-	module, err := aclshm.NewConfig(dataplane.owner, "acl0", []aclshm.ACLRule{first, later, partial}, "", "")
+	rules := []aclshm.ACLRule{first, later, partial}
+	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "", aclshm.WithClassifier(classifier))
 	require.NoError(t, err)
 	config := configOf(module)
 	require.EqualValues(t, 3, config.TargetCount)
 	require.EqualValues(t, 1, config.ClassifierCore4.DevAttr.Line.Size)
-	require.EqualValues(t, 1, config.ClassifierPorts4.Joint.HDim)
-	require.EqualValues(t, 2, config.ClassifierPorts6.Joint.HDim)
+	if classifier == aclshm.ClassifierRFC {
+		require.EqualValues(t, 1, config.ClassifierPorts4.Joint.HDim)
+		require.EqualValues(t, 2, config.ClassifierPorts6.Joint.HDim)
+	}
+	ports4 := classifytest.Values(&config.ClassifierPorts4.DstAttr.Line)
+	ports6 := classifytest.Values(&config.ClassifierPorts6.DstAttr.Line)
+	require.Equal(t, ports4[0], ports4[53])
+	require.Equal(t, ports4[0], ports4[54])
+	require.Equal(t, ports6[0], ports6[53])
+	require.NotEqual(t, ports6[0], ports6[54])
 	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
 	dataplane.publishTopology(t)
 	for _, tc := range []struct {
