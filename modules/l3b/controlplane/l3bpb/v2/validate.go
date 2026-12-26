@@ -2,13 +2,23 @@ package l3bpb
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/bits"
+	"net/netip"
+	"strconv"
+	"strings"
 	"unicode/utf8"
 
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protopath"
+	"google.golang.org/protobuf/reflect/protorange"
+
+	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
+	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 )
 
 // maxNameLength bounds the public name in a v2 catalogue row.
@@ -48,6 +58,14 @@ func validateUnknown(field string, message proto.Message) error {
 // ValidateObjectName checks a name before a direct call to the authority.
 func ValidateObjectName(name string) error {
 	return validateName("name", name)
+}
+
+// ValidateModuleName checks F01 syntax and reserves the native trailing NUL.
+func ValidateModuleName(name string) error {
+	if len(name) >= commonpb.MaxModuleNameLen {
+		return fmt.Errorf("name must be at most %d bytes", commonpb.MaxModuleNameLen-1)
+	}
+	return ValidateObjectName(name)
 }
 
 // validateName checks the v2 public name grammar.
@@ -98,7 +116,7 @@ func validateOptionalIdentity(field string, value []byte) error {
 	return validateIdentity(field, value)
 }
 
-// validateMetadata checks an optional operator metadata string.
+// validateMetadata checks an operator metadata string.
 //
 // Omission and empty stay empty; the bound is on decoded UTF-8 bytes and a NUL
 // is refused because it cannot survive the C hand-off.
@@ -409,6 +427,9 @@ func (m *Real) Validate() error {
 	if err := m.GetKey().Validate(); err != nil {
 		return fmt.Errorf("key: %w", err)
 	}
+	if len(m.AssignmentId) != 0 && len(m.AssignmentId) != 32 {
+		return errors.New("assignment_id must be 32 bytes")
+	}
 	if err := validateWeight("initial_weight", m.InitialWeight); err != nil {
 		return err
 	}
@@ -420,6 +441,9 @@ func (m *Real) Validate() error {
 
 // Validate checks that the wrapper and each member are present and unique.
 func (m *RealList) Validate() error {
+	if m == nil {
+		return errors.New("reals is required")
+	}
 	if err := validateUnknown("reals", m); err != nil {
 		return err
 	}
@@ -430,6 +454,9 @@ func (m *RealList) Validate() error {
 		}
 		if err := member.Validate(); err != nil {
 			return fmt.Errorf("members[%d]: %w", idx, err)
+		}
+		if (len(member.AssignmentId) == 0) != (len(m.Members[0].AssignmentId) == 0) {
+			return errors.New("mixed real assignment sources")
 		}
 		identity := realKeyIdentity(member.GetKey())
 		if keys[identity] {
@@ -590,14 +617,46 @@ func (m *ModuleConfig) Validate() error {
 	if err := validateUnknown("config", m); err != nil {
 		return err
 	}
-	if err := validateName("name", m.GetName()); err != nil {
+	if err := ValidateModuleName(m.GetName()); err != nil {
 		return err
 	}
-	if m.GetBindings() == nil {
-		return errors.New("bindings is required")
+	if m.GetServices() == nil {
+		return errors.New("services is required")
 	}
-	if err := m.GetBindings().Validate(); err != nil {
+	if err := validateUnknown("services", m.Services); err != nil {
 		return err
+	}
+	seen := map[string]bool{}
+	for idx, binding := range m.Services.GetMembers() {
+		if binding == nil {
+			return fmt.Errorf("members[%d] is required", idx)
+		}
+		if err := validateUnknown("binding", binding); err != nil {
+			return err
+		}
+		if err := binding.GetService().Validate(); err != nil {
+			return fmt.Errorf("members[%d]: %w", idx, err)
+		}
+		if err := validateIdentity("membership_revision", binding.MembershipRevision); err != nil {
+			return err
+		}
+		if seen[binding.Service.Name] {
+			return errors.New("duplicate service")
+		}
+		seen[binding.Service.Name] = true
+	}
+	if m.Confirmed != nil {
+		if err := m.Confirmed.Validate(); err != nil {
+			return err
+		}
+	}
+	excluded := map[netip.Addr]bool{}
+	for _, raw := range m.ExcludedVips {
+		addr, ok := netip.AddrFromSlice(raw)
+		if !ok || addr.Is4In6() || excluded[addr] {
+			return errors.New("invalid or duplicate excluded vip")
+		}
+		excluded[addr] = true
 	}
 	return validateMetadata("metadata", m.GetMetadata())
 }
@@ -617,23 +676,6 @@ func (m *SetState) Validate() error {
 		return errors.New("enabled is required")
 	}
 	return nil
-}
-
-// Validate checks the real server weight change and its operation value.
-func (m *SetWeight) Validate() error {
-	if err := validateUnknown("target", m); err != nil {
-		return err
-	}
-	if m.GetReal() == nil {
-		return errors.New("real is required")
-	}
-	if err := m.GetReal().Validate(); err != nil {
-		return fmt.Errorf("real: %w", err)
-	}
-	if m.Weight == nil {
-		return errors.New("weight is required")
-	}
-	return validateWeight("weight", m.Weight)
 }
 
 // Validate checks the session key family, transport and port pairing.
@@ -743,7 +785,11 @@ func (m *PrepareCreateRequest) Validate() error {
 	if err := validateUnknown("prepare_create", m); err != nil {
 		return err
 	}
-	if err := validateName("name", m.GetName()); err != nil {
+	checkName := ValidateObjectName
+	if m.GetKind() == Kind_KIND_MODULE_CONFIG {
+		checkName = ValidateModuleName
+	}
+	if err := checkName(m.GetName()); err != nil {
 		return err
 	}
 	if m.Kind == nil {
@@ -769,6 +815,9 @@ func (m *CreateVirtualServiceRequest) Validate() error {
 	}
 	if m.GetVs() == nil {
 		return errors.New("vs is required")
+	}
+	if m.GetVs().GetRetiring() {
+		return errors.New("retiring is read-only")
 	}
 	if err := m.GetVs().Validate(); err != nil {
 		return fmt.Errorf("vs: %w", err)
@@ -803,6 +852,9 @@ func (m *UpdateVirtualServiceRequest) Validate() error {
 	}
 	if m.GetVs() == nil {
 		return errors.New("vs is required")
+	}
+	if m.GetVs().GetRetiring() {
+		return errors.New("retiring is read-only")
 	}
 	if err := m.GetVs().Validate(); err != nil {
 		return fmt.Errorf("vs: %w", err)
@@ -845,6 +897,9 @@ func (m *CreateModuleConfigRequest) Validate() error {
 	if m.GetConfig() == nil {
 		return errors.New("config is required")
 	}
+	if m.Config.Confirmed != nil {
+		return errors.New("confirmed is read-only")
+	}
 	if err := m.GetConfig().Validate(); err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
@@ -856,6 +911,24 @@ func (m *UpdateModuleConfigRequest) Validate() error {
 	if err := validateUnknown("update_module_config", m); err != nil {
 		return err
 	}
+	if m.ExcludeOnly && (m.AdmitBeforeMs != nil || len(m.CompactExcludedVips) != 0 || len(m.GetConfig().GetExcludedVips()) == 0) {
+		return errors.New("exclusion requires blocked VIPs without admission or compaction")
+	}
+	if len(m.CompactExcludedVips) != 0 {
+		if m.AdmitBeforeMs != nil {
+			return errors.New("compaction cannot admit VIPs")
+		}
+		candidates := make(map[string]bool, len(m.GetConfig().GetExcludedVips()))
+		for _, vip := range m.GetConfig().GetExcludedVips() {
+			candidates[string(vip)] = true
+		}
+		for _, vip := range m.CompactExcludedVips {
+			if !candidates[string(vip)] {
+				return errors.New("unknown or duplicate compaction candidate")
+			}
+			delete(candidates, string(vip))
+		}
+	}
 	if m.GetExpectedPublication() != nil || m.AdmitBeforeMs != nil {
 		if len(m.GetExpectedPublication()) != 32 || m.GetAdmitBeforeMs() == 0 {
 			return errors.New("admission requires publication and deadline")
@@ -863,6 +936,9 @@ func (m *UpdateModuleConfigRequest) Validate() error {
 	}
 	if m.GetConfig() == nil {
 		return errors.New("config is required")
+	}
+	if m.Config.Confirmed != nil {
+		return errors.New("confirmed is read-only")
 	}
 	if err := m.GetConfig().Validate(); err != nil {
 		return fmt.Errorf("config: %w", err)
@@ -881,34 +957,6 @@ func (m *ListModuleConfigsRequest) Validate() error {
 // Validate checks the state change request and its targets.
 func (m *UpdateRealServerStateRequest) Validate() error {
 	if err := validateUnknown("update_real_server_state", m); err != nil {
-		return err
-	}
-	if err := validateName("name", m.GetName()); err != nil {
-		return err
-	}
-	if len(m.GetTargets()) == 0 {
-		return errors.New("targets must not be empty")
-	}
-	keys := map[string]bool{}
-	for idx, target := range m.GetTargets() {
-		if target == nil {
-			return fmt.Errorf("targets[%d] is required", idx)
-		}
-		if err := target.Validate(); err != nil {
-			return fmt.Errorf("targets[%d]: %w", idx, err)
-		}
-		identity := realKeyIdentity(target.GetReal().GetKey())
-		if keys[identity] {
-			return fmt.Errorf("targets[%d] duplicates an earlier key", idx)
-		}
-		keys[identity] = true
-	}
-	return validateIdentity("expected_token", m.GetExpectedToken())
-}
-
-// Validate checks the weight change request and its targets.
-func (m *UpdateRealServerWeightRequest) Validate() error {
-	if err := validateUnknown("update_real_server_weight", m); err != nil {
 		return err
 	}
 	if err := validateName("name", m.GetName()); err != nil {
@@ -961,7 +1009,7 @@ func (m *GetModuleConfigRequest) Validate() error {
 	if err := validateUnknown("get_module_config", m); err != nil {
 		return err
 	}
-	if err := validateName("name", m.GetName()); err != nil {
+	if err := ValidateModuleName(m.GetName()); err != nil {
 		return err
 	}
 	return validateCursor(m.GetCursor())
@@ -989,7 +1037,7 @@ func (m *DeleteModuleConfigRequest) Validate() error {
 	if err := validateUnknown("delete_module_config", m); err != nil {
 		return err
 	}
-	if err := validateName("name", m.GetName()); err != nil {
+	if err := ValidateModuleName(m.GetName()); err != nil {
 		return err
 	}
 	return validateIdentity("expected_token", m.GetExpectedToken())
@@ -1014,7 +1062,7 @@ func (m *GetModuleConfigStatusRequest) Validate() error {
 	if err := validateUnknown("get_module_config_status", m); err != nil {
 		return err
 	}
-	if err := validateName("name", m.GetName()); err != nil {
+	if err := ValidateModuleName(m.GetName()); err != nil {
 		return err
 	}
 	return validateCursor(m.GetCursor())
@@ -1022,6 +1070,9 @@ func (m *GetModuleConfigStatusRequest) Validate() error {
 
 // Validate checks the create request and its permit.
 func (m *CreateServiceRequest) Validate() error {
+	if err := m.GetPolicyRef().Validate(); err != nil {
+		return err
+	}
 	if err := validateUnknown("create_service", m); err != nil {
 		return err
 	}
@@ -1061,6 +1112,31 @@ func (m *GetServiceRequest) Validate() error {
 	return validateCursor(m.GetCursor())
 }
 
+// Validate checks the requested Service names.
+func (m *BatchGetServicePoliciesRequest) Validate() error {
+	if err := validateUnknown("request", m); err != nil {
+		return err
+	}
+	if len(m.GetNames()) == 0 {
+		return errors.New("names are required")
+	}
+	for _, name := range m.Names {
+		if err := ValidateObjectName(name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Digest identifies a normalized policy, including its rules and revision.
+func (m *PolicyBinding) Digest() ([32]byte, error) {
+	body, err := (proto.MarshalOptions{Deterministic: true}).Marshal(m)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	return sha256.Sum256(body), nil
+}
+
 // Validate checks the status query and its cursor.
 func (m *GetServiceStatusRequest) Validate() error {
 	if err := validateUnknown("get_service_status", m); err != nil {
@@ -1072,131 +1148,198 @@ func (m *GetServiceStatusRequest) Validate() error {
 	return validateCursor(m.GetCursor())
 }
 
-// Validate checks the health context identity and its sequence.
-func (m *HealthContext) Validate() error {
-	if err := validateUnknown("context", m); err != nil {
+func (m *PolicyRef) Validate() error {
+	if err := validateUnknown("policy_ref", m); err != nil {
 		return err
 	}
-	if err := validateIdentity("assignment_id", m.GetAssignmentId()); err != nil {
+	if err := validateName("source", m.GetSource()); err != nil {
 		return err
 	}
-	if err := validateIdentity("activation_id", m.GetActivationId()); err != nil {
-		return err
-	}
-	if err := validateIdentity("stream_id", m.GetStreamId()); err != nil {
-		return err
-	}
-	if err := validateIdentity("config_revision", m.GetConfigRevision()); err != nil {
-		return err
-	}
-	if m.GetSeq() == 0 {
-		return errors.New("seq starts at 1")
+	return validatePolicyText("key", m.GetKey())
+}
+
+func validatePolicyText(field, value string) error {
+	if len(value) == 0 || len(value) > maxNameLength || !utf8.ValidString(value) || strings.TrimSpace(value) != value || strings.ContainsAny(value, "\x00\r\n") {
+		return fmt.Errorf("invalid %s", field)
 	}
 	return nil
 }
 
-// Validate checks the checker evidence identities and its time window.
-func (m *CheckerEvidence) Validate() error {
-	if err := validateUnknown("checks", m); err != nil {
+// Normalize removes explicit default fragment matches before comparison.
+func (m *PolicyBinding) Normalize() {
+	for _, rule := range m.Rules {
+		if rule.GetFragment().GetKind() == filterpb.FragmentKind_Any {
+			rule.Fragment = nil
+		}
+	}
+}
+
+func (m *PolicyBinding) Protective() bool {
+	return strings.HasPrefix(m.GetRevision(), "missing:")
+}
+
+func (m *PolicyBinding) Validate() error {
+	if err := validateUnknown("policy", m); err != nil {
 		return err
 	}
-	if m.GetVs() == nil {
-		return errors.New("vs is required")
+	if err := m.GetPolicyRef().Validate(); err != nil {
+		return err
+	}
+	if err := validatePolicyText("revision", m.GetRevision()); err != nil {
+		return err
+	}
+	deny := m.GetDenyAll()
+	if m.Protective() {
+		generation := strings.TrimPrefix(m.Revision, "missing:")
+		n, err := strconv.ParseUint(generation, 10, 64)
+		if !deny || err != nil || n == 0 || strconv.FormatUint(n, 10) != generation {
+			return errors.New("reserved protective policy revision")
+		}
+	}
+	if m.DenyAll != nil && !deny || (len(m.Rules) == 0) != deny {
+		return errors.New("choose nonempty rules or deny_all: true")
+	}
+	for idx, rule := range m.Rules {
+		if rule == nil || len(rule.Actions) == 0 || len(rule.Devices) != 0 {
+			return fmt.Errorf("invalid embedded rule %d", idx)
+		}
+		// Networkless rules use the device-only L2 lookup.
+		if len(rule.Sources4)+len(rule.Destinations4)+len(rule.Sources6)+len(rule.Destinations6) == 0 &&
+			(len(rule.SrcPortRanges)+len(rule.DstPortRanges)+len(rule.ProtoRanges) != 0 || rule.Fragment.GetKind() != filterpb.FragmentKind_Any) {
+			return fmt.Errorf("rules[%d]: packet constraints require an IP network", idx)
+		}
+		if err := protorange.Range(rule.ProtoReflect(), func(v protopath.Values) error {
+			if v.Index(-1).Step.Kind() == protopath.UnknownAccessStep {
+				return errors.New("unknown policy rule field")
+			}
+			return nil
+		}); err != nil {
+			return fmt.Errorf("rules[%d]: %w", idx, err)
+		}
+		if err := rule.Validate(); err != nil {
+			return fmt.Errorf("rules[%d]: %w", idx, err)
+		}
+		for _, a := range rule.Actions {
+			if a == nil {
+				return errors.New("invalid policy action")
+			}
+			switch a.Kind {
+			case aclpb.ActionKind_ACTION_KIND_COUNT, aclpb.ActionKind_ACTION_KIND_PASS, aclpb.ActionKind_ACTION_KIND_DENY:
+			default:
+				return errors.New("unsupported policy action")
+			}
+		}
+	}
+	return nil
+}
+
+func (m *UpdateServiceRequest) Validate() error {
+	if err := validateUnknown("update_service", m); err != nil {
+		return err
+	}
+	if err := validateName("name", m.GetName()); err != nil {
+		return err
+	}
+	if err := validateIdentity("expected_token", m.GetExpectedToken()); err != nil {
+		return err
+	}
+	return m.GetPolicyRef().Validate()
+}
+
+func (m *ApplyServicePolicyRequest) Validate() error {
+	if err := validateUnknown("apply_policy", m); err != nil {
+		return err
+	}
+	if err := m.GetService().Validate(); err != nil {
+		return err
+	}
+	if err := validateIdentity("expected_token", m.GetExpectedToken()); err != nil {
+		return err
+	}
+	if len(m.GetExpectedPolicyToken()) > maxIdentityLength {
+		return errors.New("invalid policy token")
+	}
+	return m.GetPolicy().Validate()
+}
+
+func (m *RetireVirtualServiceRequest) Validate() error {
+	if err := validateUnknown("retire", m); err != nil {
+		return err
+	}
+	if err := validateName("name", m.GetName()); err != nil {
+		return err
+	}
+	return validateIdentity("expected_token", m.GetExpectedToken())
+}
+
+// Validate checks a single-service read and its continuation.
+func (m *ListRealServerStatesRequest) Validate() error {
+	if err := validateUnknown("list_real_server_states", m); err != nil {
+		return err
 	}
 	if err := m.GetVs().Validate(); err != nil {
 		return fmt.Errorf("vs: %w", err)
 	}
-	if m.GetReal() == nil {
-		return errors.New("real is required")
+	return validateCursor(m.GetCursor())
+}
+
+// MaxRealTargets bounds all real groups combined, including failed groups.
+const MaxRealTargets = 1000
+
+// Only the envelope can fail the whole RPC. Group data is checked by the
+// publisher so a malformed address cannot block an independent service.
+func validateGroups[T any, G interface {
+	GetVs() *ObjectRef
+	GetTargets() []T
+}](request proto.Message, groups []G) error {
+	if err := validateUnknown("request", request); err != nil {
+		return err
+	}
+	if len(groups) == 0 {
+		return errors.New("groups must not be empty")
+	}
+	names := map[string]bool{}
+	count := 0
+	for idx, group := range groups {
+		count += max(1, len(group.GetTargets()))
+		if count > MaxRealTargets {
+			return errors.New("too many real targets")
+		}
+		name := group.GetVs().GetName()
+		if name != "" && names[name] {
+			return fmt.Errorf("groups[%d] duplicates an earlier virtual service", idx)
+		}
+		names[name] = true
+	}
+	return nil
+}
+
+func (m *BatchUpdateRealServerStateRequest) Validate() error { return validateGroups(m, m.GetGroups()) }
+
+// Validate checks the group envelope, leaving each target to the publisher.
+func (m *BatchUpdateRealServerStateGroup) Validate() error {
+	if err := validateUnknown("group", m); err != nil {
+		return err
+	}
+	if err := m.GetVs().Validate(); err != nil {
+		return err
+	}
+	if len(m.GetTargets()) == 0 {
+		return errors.New("targets must not be empty")
+	}
+	return nil
+}
+
+// Validate checks the complete operational input, including a zero weight.
+func (m *SetOperationalState) Validate() error {
+	if err := validateUnknown("target", m); err != nil {
+		return err
 	}
 	if err := m.GetReal().Validate(); err != nil {
-		return fmt.Errorf("real: %w", err)
-	}
-	if err := validateIdentity("checker_id", m.GetCheckerId()); err != nil {
 		return err
 	}
-	if err := validateIdentity("probe_id", m.GetProbeId()); err != nil {
-		return err
+	if len(m.AssignmentId) != 32 || m.Sequence == 0 || len(m.ExpectedToken) != 32 || m.Enabled == nil || m.ValidUntilMs == nil || m.Weight == nil || m.GetEnabled() != (m.GetValidUntilMs() != 0) {
+		return errors.New("invalid operational input")
 	}
-	if m.GetProbeCompletedMs() < m.GetProbeStartedMs() {
-		return errors.New("probe_completed_ms precedes probe_started_ms")
-	}
-	return nil
-}
-
-// Validate checks the stream open request identities.
-func (m *OpenHealthStreamRequest) Validate() error {
-	if err := validateUnknown("open_health_stream", m); err != nil {
-		return err
-	}
-	if err := validateIdentity("assignment_id", m.GetAssignmentId()); err != nil {
-		return err
-	}
-	return validateIdentity("activation_id", m.GetActivationId())
-}
-
-// Validate checks the complete view submission.
-func (m *SubmitHealthViewRequest) Validate() error {
-	if err := validateUnknown("submit_health_view", m); err != nil {
-		return err
-	}
-	if m.GetContext() == nil {
-		return errors.New("context is required")
-	}
-	if err := m.GetContext().Validate(); err != nil {
-		return fmt.Errorf("context: %w", err)
-	}
-	for idx, check := range m.GetChecks() {
-		if check == nil {
-			return fmt.Errorf("checks[%d] is required", idx)
-		}
-		if err := check.Validate(); err != nil {
-			return fmt.Errorf("checks[%d]: %w", idx, err)
-		}
-	}
-	return nil
-}
-
-// Validate checks the delta submission.
-func (m *SubmitHealthDeltaRequest) Validate() error {
-	if err := validateUnknown("submit_health_delta", m); err != nil {
-		return err
-	}
-	if m.GetContext() == nil {
-		return errors.New("context is required")
-	}
-	if err := m.GetContext().Validate(); err != nil {
-		return fmt.Errorf("context: %w", err)
-	}
-	for idx, check := range m.GetChecks() {
-		if check == nil {
-			return fmt.Errorf("checks[%d] is required", idx)
-		}
-		if err := check.Validate(); err != nil {
-			return fmt.Errorf("checks[%d]: %w", idx, err)
-		}
-	}
-	return nil
-}
-
-// Validate checks the heartbeat context.
-func (m *HeartbeatHealthRequest) Validate() error {
-	if err := validateUnknown("heartbeat_health", m); err != nil {
-		return err
-	}
-	if m.GetContext() == nil {
-		return errors.New("context is required")
-	}
-	return m.GetContext().Validate()
-}
-
-// Validate checks the outcome query context.
-func (m *GetHealthOutcomeRequest) Validate() error {
-	if err := validateUnknown("get_health_outcome", m); err != nil {
-		return err
-	}
-	if m.GetContext() == nil {
-		return errors.New("context is required")
-	}
-	return m.GetContext().Validate()
+	return validateWeight("weight", m.Weight)
 }

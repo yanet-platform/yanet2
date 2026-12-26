@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"syscall"
 	"testing"
 
 	"github.com/gopacket/gopacket"
@@ -26,7 +27,6 @@ import (
 	decap "github.com/yanet-platform/yanet2/modules/decap/controlplane"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
-	controlplane "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
 	moduleshm "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bshm"
 	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
 
@@ -73,7 +73,7 @@ func (m *compatEnv) compatService(
 	t.Helper()
 
 	realServers := make([]objectshm.RealServer, 0, len(reals))
-	var weights []uint32
+	var maximum uint32
 	for _, real := range reals {
 		address := xerror.Unwrap(netip.ParseAddr(real.ip))
 		family := objectshm.IPv6
@@ -90,7 +90,7 @@ func (m *compatEnv) compatService(
 			DestinationAddress: address,
 			SourceNet:          sourceNet,
 		})
-		weights = append(weights, real.weight)
+		maximum = max(maximum, real.weight)
 	}
 
 	service, _ := newVirtualService(t, m.agent, name, objectshm.VirtualServiceConfig{
@@ -104,7 +104,16 @@ func (m *compatEnv) compatService(
 		SchedulerFlags: objectshm.SchedulerCounter,
 		IndexMask:      0xFFFFFFFF,
 	})
-	require.NoError(t, service.UpdateRing(controlplane.RingFromWeights(weights)))
+	// These YANET1 vectors have unit GCD.
+	var ring []uint32
+	for threshold := maximum; threshold > 0; threshold-- {
+		for idx, real := range reals {
+			if real.weight >= threshold {
+				ring = append(ring, uint32(idx))
+			}
+		}
+	}
+	require.NoError(t, service.UpdateRing(ring))
 	require.NoError(t, service.Publish())
 	return service
 }
@@ -151,7 +160,7 @@ type compatRoute struct {
 	service string
 }
 
-// maxCompatWeight bounds the ring capacity like the production clamp.
+// maxCompatWeight bounds the fixture's ring capacity.
 const maxCompatWeight = 1000
 
 // flow describes one old-suite client flow.
@@ -284,18 +293,18 @@ func Test_CompatBalancerWrr(t *testing.T) {
 		chosen = append(chosen, env.send(t, "10.1.0.2", 6, flow, 443))
 	}
 
-	// Sixteen one-packet selections over the interleaved 4/3/2/1 ring
-	// distribute 6/5/3/2 — the weighted proportions of the old suite.
+	// The first ten selections cover the complete cycle. The next six
+	// visit A,B,A,B,C,A, unlike the former smooth WRR fixture.
 	counts := map[string]int{}
 	for _, real := range chosen {
 		counts[real]++
 	}
 	require.Len(t, counts, 4, "every real must serve traffic")
 	require.Equal(t, map[string]int{
-		"2443::1": 6,
+		"2443::1": 7,
 		"2443::2": 5,
 		"2443::3": 3,
-		"2443::4": 2,
+		"2443::4": 1,
 	}, counts, "the distribution must follow the 4/3/2/1 weights")
 
 	// Sessions pin: resending a flow keeps its real.
@@ -372,12 +381,7 @@ func Test_CompatBalancerRealIpv4(t *testing.T) {
 	require.Len(t, v6Seen, 4, "the v6 reals must all serve")
 }
 
-// Test_CompatBalancerOuterSourceNetwork ports the /32 half of
-// 068_balancer_outer_source_network: with a host-sized outer source
-// network the outer source is fixed to the network's address for every
-// flow — the first-generation semantics our derivation reproduces on /32.
-// The shorter prefixes of the old suite diverge by design: l3b folds the
-// client's address into the outer source instead of using the base alone.
+// A /32 leaves no host bits for the client address or packet hash.
 func Test_CompatBalancerOuterSourceNetwork(t *testing.T) {
 	env := setupCompatEnv(t)
 
@@ -412,12 +416,26 @@ func Test_CompatBalancerOuterSourceNetwork(t *testing.T) {
 		outer := env.send(t, "10.0.0.42", 6, flow, 80)
 		require.Equal(t, "100.0.0.42", outer, "the real must be the tunnel destination")
 
-		result, err := env.h.HandlePackets(compatPacket(t, "10.0.0.42", 6, flow, 80))
+		packet := compatPacket(t, "10.0.0.42", 6, flow, 80)
+		result, err := env.h.HandlePacketsWithHashes([]uint32{^uint32(idx)}, packet)
 		require.NoError(t, err)
 		info, err := framework.NewPacketParser().ParsePacket(result.Output[0].RawData)
 		require.NoError(t, err)
 		require.Equal(t, "123.0.0.12", info.SrcIP.String(),
 			"a /32 outer source network pins the outer source to its address")
+		frame := packet.Data()
+		seg, err := env.h.WholeSegmentedRound(0, 0, [][]byte{frame[:len(frame)-1], frame[len(frame)-1:]})
+		require.ErrorIs(t, err, nativetest.ErrRefused)
+		require.ErrorIs(t, err, syscall.EINVAL)
+		require.Nil(t, seg)
+		seg, err = env.h.WholeSegmentedRound(0, 0, [][]byte{frame})
+		require.NoError(t, err)
+		require.Len(t, seg.Output, 1)
+		require.Equal(t, []byte{123, 0, 0, 12}, seg.Output[0][26:30])
+		indirect, err := env.h.IndirectRound(frame)
+		require.NoError(t, err)
+		require.Empty(t, indirect.Output)
+		require.Len(t, indirect.Drop, 1)
 	}
 }
 
@@ -556,8 +574,8 @@ func Test_CompatACLBalancerRoute(t *testing.T) {
 	info, err := framework.NewPacketParser().ParsePacket(result.Output[0].RawData)
 	require.NoError(t, err)
 	require.Equal(t, "2000::1", info.DstIP.String())
-	require.Equal(t, "2000:51b::", info.SrcIP.String(),
-		"a /64 source network derives the outer source from its base for a v4 inner")
+	require.Equal(t, "2000:51b::101:b:0:0", info.SrcIP.String(),
+		"the IPv4 client occupies bytes 8 through 11 of the IPv6 source")
 }
 
 // Test_CompatMetabalancerDecap ports 049_metabalancer_decap: packets arrive
@@ -570,7 +588,7 @@ func Test_CompatMetabalancerDecap(t *testing.T) {
 	h := nativetest.NewDataplane(t, nativetest.Config{
 		Devices:     []string{"port0"},
 		Modules:     []string{"decap", "l3b", "forward"},
-		ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table"},
+		ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table", "l3b_ownership"},
 		DeviceTypes: []string{"plain"},
 	})
 

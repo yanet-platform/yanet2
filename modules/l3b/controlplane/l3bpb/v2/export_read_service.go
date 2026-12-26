@@ -3,60 +3,23 @@ package l3bpb
 import (
 	"bytes"
 	"errors"
-	"fmt"
-
-	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 )
 
-// DecodeServiceExport reads one version 1 service body written by
-// EncodeServiceExport.
-//
-// The body is read strictly and proved canonical by re-encoding: field 1 is the
-// name. A body this package cannot reproduce byte for byte is refused, because
-// an accepted service whose export is not the canonical encoding of its own
-// contents cannot be proved, rewritten or published as if it were understood.
-func DecodeServiceExport(body []byte) (string, error) {
-	original := body
-	var name string
-	for len(body) > 0 {
-		number, wire, length := protowire.ConsumeTag(body)
-		if length < 0 {
-			return "", errors.New(
-				"the service export carries no readable field tag",
-			)
-		}
-		body = body[length:]
-		switch number {
-		case 1:
-			if wire != protowire.BytesType {
-				return "", errors.New(
-					"the service export name is not a byte field",
-				)
-			}
-			raw, read := protowire.ConsumeBytes(body)
-			if read < 0 {
-				return "", errors.New("the service export name is truncated")
-			}
-			name = string(raw)
-			body = body[read:]
-		default:
-			return "", fmt.Errorf(
-				"the service export carries unknown field %d", number,
-			)
-		}
+// DecodeServiceState verifies the complete canonical v2 export before use.
+func DecodeServiceState(body []byte) (*ServiceState, error) {
+	s := new(ServiceState)
+	if err := proto.Unmarshal(body, s); err != nil {
+		return nil, err
 	}
-	if name == "" {
-		return "", errors.New("the service export carries no name")
+	encoded, err := EncodeServiceExport(s)
+	if err != nil || !bytes.Equal(encoded, body) {
+		return nil, errors.New("invalid canonical service export")
 	}
-	canonical, err := EncodeServiceExport(name)
-	if err != nil {
-		return "", err
-	}
-	if !bytes.Equal(canonical, original) {
-		return "", errors.New(
-			"the service export body is not the canonical encoding of its own contents",
-		)
-	}
+	return s, nil
+}
 
-	return name, nil
+func DecodeServiceExport(body []byte) (string, error) {
+	s, err := DecodeServiceState(body)
+	return s.GetName(), err
 }

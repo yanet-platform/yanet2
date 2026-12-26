@@ -51,6 +51,25 @@ var moduleCounters = []moduleCounter{
 	{Name: "unrdup_unserved", Size: 1},
 	{Name: "unrdup_misaddressed", Size: 1},
 	{Name: "unrdup_malformed", Size: 1},
+	{Name: "unrdup_unprovable", Size: 1},
+	{Name: "unrdup_ambiguous", Size: 1},
+	{Name: "unrdup_stale", Size: 1},
+	{Name: "unrdup_owned", Size: 1},
+	{Name: "unrdup_not_owned", Size: 1},
+	{Name: "unrdup_indeterminate", Size: 1},
+	{Name: "unrdup_clone_miss", Size: 1},
+	{Name: "unrdup_not_ready", Size: 1},
+	{Name: "unrdup_exhausted", Size: 1},
+	{Name: "unrdup_untrusted", Size: 1},
+	{Name: "unrdup_budget_unavailable", Size: 1},
+	{Name: "unrdup_above_burst", Size: 1},
+	{Name: "unrdup_unsupported_icmp", Size: 2},
+	{Name: "unrdup_bad_ipv4_checksum", Size: 2},
+	{Name: "unrdup_bad_icmp4_checksum", Size: 2},
+	{Name: "unrdup_bad_icmp6_checksum", Size: 2},
+	{Name: "unrdup_malformed_quote", Size: 2},
+	{Name: "unrdup_quote_fragment", Size: 2},
+	{Name: "unrdup_quote_ports", Size: 2},
 }
 
 // moduleCounterIDs returns where a configuration keeps the index of each
@@ -66,6 +85,12 @@ func moduleCounterIDs(config *layout.UnrdupModuleConfig) []*uint64 {
 		&config.UnservedCounterId,
 		&config.MisaddressedCounterId,
 		&config.MalformedCounterId,
+		&config.Unprovable, &config.Ambiguous, &config.Stale,
+		&config.Owned, &config.NotOwned, &config.Indeterminate,
+		&config.CloneMiss, &config.NotReady,
+		&config.Exhausted, &config.Untrusted, &config.BudgetUnavailable, &config.AboveBurst,
+		&config.UnsupportedIcmp, &config.BadIpv4Checksum, &config.BadIcmp4Checksum, &config.BadIcmp6Checksum,
+		&config.MalformedQuote, &config.QuoteFragment, &config.QuotePorts,
 	}
 }
 
@@ -85,6 +110,17 @@ func NewConfig(owner *agent.Agent, name string, source4 xnetip.Network4, source6
 	}
 	if err := checkServices(services); err != nil {
 		return nil, fmt.Errorf("unrdup module %q: %w", name, err)
+	}
+	if len(services) > 0 && services[0].Incarnation != [32]byte{} {
+		for _, source := range []xnetip.Network{xnetip.NetworkFrom4(source4), xnetip.NetworkFrom6(source6)} {
+			if source.Addr().IsUnspecified() && source.Mask().IsUnspecified() {
+				continue
+			}
+			prefix, ok := source.Prefix()
+			if !ok || prefix.Bits() != source.Addr().BitLen() || !ValidSource(source.Addr()) {
+				return nil, fmt.Errorf("%w: invalid fixed clone source", ErrInvalidService)
+			}
+		}
 	}
 
 	context := &owner.Agent.MemoryContext
@@ -132,8 +168,45 @@ func NewConfig(owner *agent.Agent, name string, source4 xnetip.Network4, source6
 // checkServices refuses services the build cannot take, before it
 // allocates anything.
 func checkServices(services []Service) error {
+	bound := len(services) > 0 && services[0].Incarnation != [32]byte{}
+	type address struct {
+		vip  netip.Addr
+		port uint16
+	}
+	seen := map[address]uint32{}
+	owners := map[address]int{}
+	identities := map[[32]byte]bool{}
 	for idx := range services {
 		service := &services[idx]
+		if (service.Incarnation != [32]byte{}) != bound || (service.ModuleIncarnation != [32]byte{}) != bound {
+			return fmt.Errorf("%w: inconsistent service association %d", ErrInvalidService, idx)
+		}
+		if bound {
+			if identities[service.Incarnation] || service.Ingress == "" || len(service.Endpoints) == 0 || !validDestination(service.VIP) {
+				return fmt.Errorf("%w: invalid projection %d", ErrInvalidService, idx)
+			}
+			identities[service.Incarnation] = true
+			if err := cpconfig.CheckDeviceName(service.Ingress); err != nil {
+				return err
+			}
+			if _, _, err := membership(service); err != nil {
+				return err
+			}
+		}
+		for _, endpoint := range service.Endpoints {
+			if (endpoint.VSIncarnation != [32]byte{}) != bound {
+				return fmt.Errorf("%w: inconsistent endpoint association %d", ErrInvalidService, idx)
+			}
+			if bound {
+				key := address{service.VIP.Unmap(), endpoint.Port}
+				bit := protoBit(endpoint.Proto)
+				if bit == 0 || seen[key]&bit != 0 || (seen[key] != 0 && owners[key] != idx) {
+					return fmt.Errorf("%w: invalid or ambiguous endpoint %d", ErrInvalidService, idx)
+				}
+				seen[key] |= bit
+				owners[key] = idx
+			}
+		}
 		if !service.VIP.IsValid() {
 			return fmt.Errorf("%w: service %d: the vip is no ipv4 or ipv6 address", ErrInvalidService, idx)
 		}
@@ -171,6 +244,47 @@ func setAddr(dst *layout.NetAddr, addr netip.Addr) layout.IpFamily {
 	return layout.IpFamilyIp6
 }
 
+// ValidateProjection checks all original addresses, including excluded peers.
+func ValidateProjection(services []Service) error {
+	if len(services) > 0 && services[0].Incarnation == [32]byte{} {
+		return ErrInvalidService
+	}
+	return checkServices(services)
+}
+
+func validDestination(address netip.Addr) bool {
+	return address.IsValid() && address.Zone() == "" && !address.Is4In6() && !address.IsUnspecified() && (!address.Is4() || address.As4()[0] != 0)
+}
+
+// ValidSource excludes multicast and limited broadcast even for dormant families.
+func ValidSource(address netip.Addr) bool {
+	return validDestination(address) && !address.IsMulticast() && (!address.Is4() || address.As4() != [4]byte{255, 255, 255, 255})
+}
+
+// membership validates every address before removing duplicates or local peers.
+func membership(service *Service) ([]netip.Addr, []netip.Addr, error) {
+	if service.Peers == nil || service.Locals == nil || service.FanoutRate == 0 || service.FanoutBurst == 0 {
+		return nil, nil, fmt.Errorf("%w: missing membership or budget", ErrInvalidService)
+	}
+	seen := map[netip.Addr]bool{}
+	var unique [2][]netip.Addr
+	for idx, addresses := range [][]netip.Addr{service.Locals, service.Peers} {
+		for _, address := range addresses {
+			if !validDestination(address) {
+				return nil, nil, fmt.Errorf("%w: invalid endpoint %s", ErrInvalidService, address)
+			}
+			if !seen[address] {
+				unique[idx] = append(unique[idx], address)
+				seen[address] = true
+			}
+		}
+	}
+	if uint64(len(unique[1])) > uint64(service.FanoutBurst) {
+		return nil, nil, fmt.Errorf("%w: peer count exceeds burst", ErrInvalidService)
+	}
+	return unique[1], unique[0], nil
+}
+
 // buildServices writes the services and the peers of each, a service
 // without peers holding none.
 func buildServices(config *layout.UnrdupModuleConfig, services []Service) error {
@@ -188,8 +302,43 @@ func buildServices(config *layout.UnrdupModuleConfig, services []Service) error 
 	config.ServiceCount = uint64(len(services))
 
 	built := unsafe.Slice(config.Services.Get(), len(services))
+	if services[0].Incarnation != [32]byte{} {
+		config.Bound = 1
+	}
 	for idx := range services {
+		built[idx].Incarnation = services[idx].Incarnation
+		built[idx].ModuleIncarnation = services[idx].ModuleIncarnation
 		peers := services[idx].Peers
+		if config.Bound != 0 {
+			service := &services[idx]
+			stored := &built[idx]
+			ingress, err := cpconfig.LinkDevice(&config.CpModule, service.Ingress)
+			if err != nil {
+				return err
+			}
+			stored.Ingress = ingress
+			stored.FanoutRate = service.FanoutRate
+			stored.FanoutBurst = service.FanoutBurst
+			stored.Credit = uint64(service.FanoutBurst) * 1000
+			stored.Active = 1
+			var locals []netip.Addr
+			peers, locals, err = membership(service)
+			if err != nil {
+				return err
+			}
+			if len(locals) != 0 {
+				addresses, ok := shmalloc.AllocArray[layout.UnrdupPeer](context, uint64(len(locals)))
+				if !ok {
+					return shmalloc.ErrNoMemory
+				}
+				clear(addresses)
+				stored.Locals.Set(&addresses[0])
+				stored.LocalCount = uint64(len(locals))
+				for idx, address := range locals {
+					addresses[idx].Family = setAddr(&addresses[idx].Addr, address)
+				}
+			}
+		}
 		if len(peers) == 0 {
 			continue
 		}
@@ -254,16 +403,19 @@ func familyRules(services []Service, is4 bool) []endpointRule {
 				continue
 			}
 			at := key{VIP: vip, Port: endpoint.Port}
-			if rule, ok := index[at]; ok {
-				rules[rule].Endpoint.ProtoMask |= bit
-				continue
+			rule, ok := index[at]
+			if !ok {
+				rule = len(rules)
+				index[at] = rule
+				rules = append(rules, endpointRule{VIP: vip, Port: endpoint.Port, Endpoint: layout.UnrdupEndpoint{ServiceIdx: uint64(idx)}})
 			}
-			index[at] = len(rules)
-			rules = append(rules, endpointRule{
-				VIP:      vip,
-				Port:     endpoint.Port,
-				Endpoint: layout.UnrdupEndpoint{ServiceIdx: uint64(idx), ProtoMask: bit},
-			})
+			stored := &rules[rule].Endpoint
+			stored.ProtoMask |= bit
+			if endpoint.Proto == unix.IPPROTO_TCP {
+				stored.TcpIncarnation = endpoint.VSIncarnation
+			} else {
+				stored.UdpIncarnation = endpoint.VSIncarnation
+			}
 		}
 	}
 	return rules
@@ -281,8 +433,7 @@ func newEndpoints(context *layout.MemoryContext, rules []endpointRule) (*layout.
 	endpoints := (*layout.UnrdupEndpoint)(block)
 	written := unsafe.Slice(endpoints, len(rules))
 	for idx := range rules {
-		written[idx].ServiceIdx = rules[idx].Endpoint.ServiceIdx
-		written[idx].ProtoMask = rules[idx].Endpoint.ProtoMask
+		written[idx] = rules[idx].Endpoint
 	}
 	return endpoints, nil
 }

@@ -197,7 +197,7 @@ func counterNames(registry *layout.CounterRegistry) []string {
 	return out
 }
 
-// Test_NewConfig_RegistersModuleCounters verifies that the nine counters
+// Test_NewConfig_RegistersModuleCounters verifies that the counters
 // follow every module's own, each index kept where the dataplane reads it.
 func Test_NewConfig_RegistersModuleCounters(t *testing.T) {
 	config := newConfig(t, mixedServices())
@@ -207,11 +207,21 @@ func Test_NewConfig_RegistersModuleCounters(t *testing.T) {
 		"unrdup_redistributed/2", "unrdup_tunneled_received/2", "unrdup_clones_sent/2",
 		"unrdup_clone_failed/1", "unrdup_encap_failed/1", "unrdup_peer_no_source/1",
 		"unrdup_unserved/1", "unrdup_misaddressed/1", "unrdup_malformed/1",
+		"unrdup_unprovable/1", "unrdup_ambiguous/1", "unrdup_stale/1",
+		"unrdup_owned/1", "unrdup_not_owned/1", "unrdup_indeterminate/1",
+		"unrdup_clone_miss/1", "unrdup_not_ready/1",
+		"unrdup_exhausted/1", "unrdup_untrusted/1", "unrdup_budget_unavailable/1", "unrdup_above_burst/1",
+		"unrdup_unsupported_icmp/2", "unrdup_bad_ipv4_checksum/2", "unrdup_bad_icmp4_checksum/2", "unrdup_bad_icmp6_checksum/2",
+		"unrdup_malformed_quote/2", "unrdup_quote_fragment/2", "unrdup_quote_ports/2",
 	}, counterNames(&config.CpModule.CounterRegistry))
-	require.Equal(t, []uint64{4, 5, 6, 7, 8, 9, 10, 11, 12}, []uint64{
+	require.Equal(t, []uint64{4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31}, []uint64{
 		config.RedistributedCounterId, config.TunneledReceivedCounterId, config.ClonesSentCounterId,
 		config.CloneFailedCounterId, config.EncapFailedCounterId, config.PeerNoSourceCounterId,
 		config.UnservedCounterId, config.MisaddressedCounterId, config.MalformedCounterId,
+		config.Unprovable, config.Ambiguous, config.Stale, config.Owned, config.NotOwned, config.Indeterminate, config.CloneMiss, config.NotReady,
+		config.Exhausted, config.Untrusted, config.BudgetUnavailable, config.AboveBurst,
+		config.UnsupportedIcmp, config.BadIpv4Checksum, config.BadIcmp4Checksum, config.BadIcmp6Checksum,
+		config.MalformedQuote, config.QuoteFragment, config.QuotePorts,
 	})
 }
 

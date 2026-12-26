@@ -22,7 +22,7 @@ struct Frame {
 }
 
 /// Decodes one document with bounded, value-free unknown-field diagnostics.
-pub fn parse<'de, T: serde::Deserialize<'de>>(content: &'de str, strict: bool) -> Result<(T, Vec<String>), String> {
+pub fn parse<'de, T: serde::Deserialize<'de>>(content: &'de str) -> Result<T, String> {
     validate(content, None)?;
     let mut ignored = Vec::new();
     let document = serde_ignored::deserialize(serde_yaml::Deserializer::from_str(content), |path| {
@@ -53,18 +53,10 @@ pub fn parse<'de, T: serde::Deserialize<'de>>(content: &'de str, strict: bool) -
     // Unknown subtrees have no numeric schema, but still passed syntax checks.
     let ignored_paths: HashSet<_> = ignored.iter().map(Vec::as_slice).collect();
     validate(content, Some(&ignored_paths))?;
-    if strict && let Some(path) = ignored.first() {
+    if let Some(path) = ignored.first() {
         return Err(format!("unknown field {}", field_path(path)));
     }
-    let mut warnings: Vec<_> = ignored
-        .iter()
-        .take(16)
-        .map(|path| format!("ignoring unknown field {}", field_path(path)))
-        .collect();
-    if ignored.len() > 16 {
-        warnings.push(format!("{} additional unknown fields ignored", ignored.len() - 16));
-    }
-    Ok((document, warnings))
+    Ok(document)
 }
 
 fn field_path(path: &[Component]) -> String {

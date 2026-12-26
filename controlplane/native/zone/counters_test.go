@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
@@ -147,6 +148,41 @@ func craftedGeneration(memory *arena, itemCount int) (*layout.CpConfigGen, []lay
 	registry.Count = uint64(itemCount)
 	registry.Items.Set(&items[0])
 	return gen, items
+}
+
+// Test_Generation_CountersDuringSlotClear verifies that a pinned reader can
+// sample a retired counter while its next owner clears the slot.
+func Test_Generation_CountersDuringSlotClear(t *testing.T) {
+	memory := &arena{memory: make([]uint64, 1<<16)}
+	generation, items := craftedGeneration(memory, 1)
+	craftedCounterStorage(memory, &items[0], "rx", 0)
+	storage := items[0].Storage.Get()
+	words := alloc[uint64](memory, 2)
+	words[0], words[1] = 1, 60
+	storage.Registry.Get().Counter(0).Size = 2
+	storage.CounterValueHandles.Get().Set((*byte)(unsafe.Pointer(&words[0])))
+	pinned := zone.Generation{Gen: generation}
+	read := func() []uint64 {
+		t.Helper()
+		groups, err := pinned.CountersByTags(nil, []string{"rx"})
+		require.NoError(t, err)
+		require.Len(t, groups, 1)
+		return groups[0].Counters[0].Values[0]
+	}
+	require.Equal(t, []uint64{1, 60}, read())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for idx := range words {
+			atomic.StoreUint64(&words[idx], 0)
+		}
+	}()
+	values := read()
+	<-done
+	require.Contains(t, []uint64{0, 1}, values[0])
+	require.Contains(t, []uint64{0, 60}, values[1])
+	require.Equal(t, []uint64{0, 0}, read())
+	runtime.KeepAlive(memory)
 }
 
 // Test_Generation_CountersOfCraftedGeneration verifies how storages of

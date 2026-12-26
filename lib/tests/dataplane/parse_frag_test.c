@@ -222,10 +222,12 @@ run_ip6_case(
 
 static int
 assert_decap_failure_preserves_recirc(struct packet *packet) {
+	packet->flow_label = 0x12345;
 	packet->recirc_remaining = 57;
 	packet->recirc_initialized = 1;
 	int rc = packet_decap(packet);
 	TEST_ASSERT_EQUAL(rc, -1, "rc");
+	TEST_ASSERT_EQUAL(packet->flow_label, 0x12345, "failed decap label");
 	TEST_ASSERT_EQUAL(
 		packet->recirc_remaining,
 		57,
@@ -762,10 +764,12 @@ run_gre_accepted_case(bool inner_v6, uint16_t expect_ether_type) {
 		"outer network type is IPv4"
 	);
 	uint32_t pkt_len_before = rte_pktmbuf_pkt_len(p.mbuf);
+	p.flow_label = 0x12345;
 	p.recirc_remaining = 57;
 	p.recirc_initialized = 1;
 
 	TEST_ASSERT_EQUAL(packet_decap(&p), 0, "rc");
+	TEST_ASSERT_EQUAL(p.flow_label, 0x12345, "IPv4 preserves label");
 	TEST_ASSERT_EQUAL(
 		p.recirc_remaining,
 		57,
@@ -1065,6 +1069,29 @@ test_gre_reject_res3(void) {
 	return TEST_SUCCESS;
 }
 
+// Only successful removal replaces the previous tunnel's label.
+static int
+test_ip6_decap_label(void) {
+	struct packet p;
+	TEST_ASSERT_SUCCESS(build_ip4(&p, 0), "build");
+	TEST_ASSERT_SUCCESS(packet_ip6_encap_gre(&p, dst6, src6), "encap");
+	struct rte_ipv6_hdr *outer = rte_pktmbuf_mtod_offset(
+		p.mbuf, struct rte_ipv6_hdr *, p.network_header.offset
+	);
+	outer->vtc_flow = rte_cpu_to_be_32(0x6B9ABCDE);
+	TEST_ASSERT_SUCCESS(parse_packet(&p), "parse");
+	struct rte_gre_hdr *gre = pkt_gre(&p);
+	gre->proto = 0;
+	TEST_ASSERT_SUCCESS(
+		assert_decap_failure_preserves_recirc(&p), "bad GRE"
+	);
+	gre->proto = rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4);
+	TEST_ASSERT_SUCCESS(packet_decap(&p), "decap");
+	TEST_ASSERT_EQUAL(p.flow_label, 0xABCDE, "removed IPv6 label");
+	free_packet(&p);
+	return TEST_SUCCESS;
+}
+
 int
 main(void) {
 	log_enable_name("info");
@@ -1092,6 +1119,7 @@ main(void) {
 		{"ip6_fragmented_outer_gre",
 		 test_ip6_fragmented_outer_gre_refused},
 		{"ip6_no_extension", test_ip6_no_extension},
+		{"ip6_decap_label", test_ip6_decap_label},
 		{"ip6_mf_only", test_ip6_mf_only},
 		{"ip6_offset_only", test_ip6_offset_only},
 		{"ip6_atomic", test_ip6_atomic},

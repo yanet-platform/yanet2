@@ -83,15 +83,14 @@ func UpdateFunctions(instance *zone.Instance, functions []FunctionConfig, option
 // DeleteFunction removes the named function from the published
 // generation, as cp_config_delete_function does.
 //
-// A function no device runs — no entry of a device runs a pipeline of
-// the generation that runs it — has no execution context, so the
-// workers' contexts stay as they are: with no reader pinning the
-// generation, the function leaves the registry in place and no
-// generation is built. A pinning reader keeps the generation it holds
-// whole, so the delete then publishes one without the function and
-// returns once every worker runs it. A name its field cannot hold whole
-// is refused before the instance is touched, and a name the published
-// generation does not hold, or one a device still runs, before anything
+// A function no device runs through a pipeline leaves the registry in
+// place only if no reader pins the generation and no option requires a
+// check, reservation or publication callback. Otherwise the delete
+// publishes a generation without the function and waits for every worker
+// to run it.
+//
+// An oversized name is refused before the instance is touched. Missing
+// functions and functions a device still runs are refused before anything
 // is built or removed.
 func DeleteFunction(instance *zone.Instance, name string, options ...UpdateOption) error {
 	if err := checkNames("function", nameField{"name", name, len(layout.CpFunction{}.Name)}); err != nil {
