@@ -25,7 +25,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/gateway"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/yncp"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	dscp "github.com/yanet-platform/yanet2/modules/dscp/controlplane"
 	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
 	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
@@ -120,15 +120,15 @@ func Test_Director_L3BNontrafficAdmission(t *testing.T) {
 			)
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, connection.Close()) })
-			discovery, err := ynpb.NewGatewayClient(connection).ListServices(ctx,
-				&ynpb.ListServicesRequest{}, grpc.WaitForReady(true),
+			discovery, err := ynfb.NewGatewayClient(connection).ListServices(ctx,
+				ynfb.NewListServicesRequest(), grpc.WaitForReady(true),
 			)
 			require.NoError(t, err)
 			serviceName := l3bpb.L3BService_ServiceDesc.ServiceName
 			var modules []string
-			for _, service := range discovery.GetServices() {
-				if service.GetKind() == ynpb.BackendKind_BACKEND_KIND_IN_PROCESS {
-					modules = append(modules, service.GetBackend().GetName())
+			for _, service := range discovery.UnPack().Services {
+				if service.Kind == ynfb.BackendKindBACKEND_KIND_IN_PROCESS {
+					modules = append(modules, service.Backend.Name)
 				}
 			}
 			require.Equal(t, []string{serviceName}, modules)

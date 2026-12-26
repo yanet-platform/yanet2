@@ -2,7 +2,6 @@ ynpb_gen = custom_target(
   'ynpb-protoc',
   output: 'ynpb.protoset',
   input: [
-    meson.current_source_dir() / 'v1/gateway.proto',
     meson.current_source_dir() / 'v1/logging.proto',
     meson.current_source_dir() / 'v1/inspect.proto',
     meson.current_source_dir() / 'v1/function.proto',

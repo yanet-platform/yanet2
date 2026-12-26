@@ -28,6 +28,7 @@ import (
 	commonoperator "github.com/yanet-platform/yanet2/common/go/operator"
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	decappb "github.com/yanet-platform/yanet2/modules/decap/controlplane/decappb/v1"
@@ -215,7 +216,7 @@ func Test_NewOperator_RejectsUnreadableDescriptorSet(t *testing.T) {
 
 // pollingGateway records module requests and holds published functions.
 type pollingGateway struct {
-	ynpb.UnimplementedGatewayServer
+	ynfb.UnimplementedGatewayServer
 	ynpb.UnimplementedFunctionServiceServer
 	decappb.UnimplementedDecapServiceServer
 
@@ -226,8 +227,8 @@ type pollingGateway struct {
 	failure    error
 }
 
-func (m *pollingGateway) Register(ctx context.Context, req *ynpb.RegisterRequest) (*ynpb.RegisterResponse, error) {
-	return &ynpb.RegisterResponse{}, nil
+func (m *pollingGateway) Register(ctx context.Context, req *ynfb.RegisterRequest) (*xgrpc.FlatBuffer[ynfb.RegisterResponse], error) {
+	return ynfb.NewRegisterResponse(ynfb.RegistrationStatusREGISTRATION_STATUS_REGISTERED), nil
 }
 
 func (m *pollingGateway) UpdateConfig(ctx context.Context, req *decappb.UpdateConfigRequest) (*decappb.UpdateConfigResponse, error) {
@@ -338,7 +339,7 @@ func startPollingGateway(t *testing.T, files *protoregistry.Files) (*pollingGate
 		}
 		return stream.SendMsg(&emptypb.Empty{})
 	}))
-	ynpb.RegisterGatewayServer(server, gateway)
+	ynfb.RegisterGatewayServer(server, gateway)
 	ynpb.RegisterFunctionServiceServer(server, gateway)
 	decappb.RegisterDecapServiceServer(server, gateway)
 	aclfb.RegisterACLServiceServer(server, aclServer{Gateway: gateway})

@@ -1,6 +1,7 @@
 package gateway_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -108,17 +109,17 @@ func TestNewGateway_DeclaredKindsWired(t *testing.T) {
 	// The module probe is registered by its runner after Run starts, so the
 	// listing is polled until both probes are present, not merely until the
 	// gateway answers.
-	client := ynpb.NewGatewayClient(conn)
-	kinds := map[string]ynpb.BackendKind{}
+	client := ynfb.NewGatewayClient(conn)
+	kinds := map[string]ynfb.BackendKind{}
 	require.Eventually(t, func() bool {
-		response, listErr := client.ListServices(t.Context(), &ynpb.ListServicesRequest{})
+		response, listErr := client.ListServices(t.Context(), ynfb.NewListServicesRequest())
 		if listErr != nil {
 			return false
 		}
 
-		kinds = map[string]ynpb.BackendKind{}
-		for _, entry := range response.GetServices() {
-			kinds[entry.GetBackend().GetName()] = entry.GetKind()
+		kinds = map[string]ynfb.BackendKind{}
+		for _, entry := range response.UnPack().Services {
+			kinds[entry.Backend.Name] = entry.Kind
 		}
 
 		_, builtinSeen := kinds["test.BuiltinService"]
@@ -127,13 +128,13 @@ func TestNewGateway_DeclaredKindsWired(t *testing.T) {
 	}, 5*time.Second, 50*time.Millisecond, "gateway did not register both probes")
 
 	// Framework services registered with WithBuiltinService must be built-in.
-	require.Equal(t, ynpb.BackendKind_BACKEND_KIND_BUILTIN, kinds[ynpb.Gateway_ServiceDesc.ServiceName], "Gateway must be built-in")
-	require.Equal(t, ynpb.BackendKind_BACKEND_KIND_BUILTIN, kinds[ynpb.AuthService_ServiceDesc.ServiceName], "AuthService must be built-in")
+	require.Equal(t, ynfb.BackendKindBACKEND_KIND_BUILTIN, kinds[ynfb.Gateway_ServiceDesc.ServiceName], "Gateway must be built-in")
+	require.Equal(t, ynfb.BackendKindBACKEND_KIND_BUILTIN, kinds[ynpb.AuthService_ServiceDesc.ServiceName], "AuthService must be built-in")
 	require.NotContains(t, kinds, "controlplane.ynpb.v1.Auth", "stale Auth identity must be absent")
-	require.Equal(t, ynpb.BackendKind_BACKEND_KIND_BUILTIN, kinds["test.BuiltinService"], "WithBuiltinService must yield built-in kind")
+	require.Equal(t, ynfb.BackendKindBACKEND_KIND_BUILTIN, kinds["test.BuiltinService"], "WithBuiltinService must yield built-in kind")
 
 	// Module/device services registered with WithService must be in-process.
-	require.Equal(t, ynpb.BackendKind_BACKEND_KIND_IN_PROCESS, kinds["test.InProcessService"], "WithService must yield in-process kind")
+	require.Equal(t, ynfb.BackendKindBACKEND_KIND_IN_PROCESS, kinds["test.InProcessService"], "WithService must yield in-process kind")
 
 	cancel()
 	require.NoError(t, group.Wait())
@@ -201,24 +202,7 @@ func Test_Gateway_HTTPProxy_ReachesBuiltinOverTLS(t *testing.T) {
 		},
 		Timeout: 5 * time.Second,
 	}
-	url := "https://" + cfg.Server.HTTPEndpoint + "/api/controlplane.ynpb.v1.Gateway/ListServices"
-
-	var body []byte
-	var statusCode int
-	require.Eventually(t, func() bool {
-		response, postErr := client.Post(url, "application/json", strings.NewReader("{}"))
-		if postErr != nil {
-			return false
-		}
-		defer func() { _ = response.Body.Close() }()
-
-		body, postErr = io.ReadAll(response.Body)
-		statusCode = response.StatusCode
-		return postErr == nil
-	}, 5*time.Second, 50*time.Millisecond, "HTTP proxy did not answer")
-
-	require.Equal(t, http.StatusOK, statusCode, string(body))
-	require.Contains(t, string(body), "controlplane.ynpb.v1.Gateway")
+	requireHTTPListServices(t, client, "https://"+cfg.Server.HTTPEndpoint)
 }
 
 // newClientTLSCredentials returns client transport credentials trusting
@@ -309,33 +293,29 @@ func requireListServices(t *testing.T, conn *grpc.ClientConn) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
-	_, err := ynpb.NewGatewayClient(conn).ListServices(ctx, &ynpb.ListServicesRequest{}, grpc.WaitForReady(true))
+	_, err := ynfb.NewGatewayClient(conn).ListServices(ctx, ynfb.NewListServicesRequest(), grpc.WaitForReady(true))
 	require.NoError(t, err)
 }
 
-// requireHTTPListServices fails the test unless the HTTP surface at baseURL
-// answers the gateway's own service listing within a bounded wait.
+// listServicesBody builds the binary request for the HTTP registry endpoint.
+func listServicesBody() []byte {
+	builder := flatbuffers.NewBuilder(16)
+	builder.Finish((&ynfb.ListServicesRequestT{}).Pack(builder))
+	return builder.FinishedBytes()
+}
+
+// requireHTTPListServices verifies that the HTTP registry reports itself.
 func requireHTTPListServices(t *testing.T, client *http.Client, baseURL string) {
 	t.Helper()
 
-	url := baseURL + "/api/controlplane.ynpb.v1.Gateway/ListServices"
-
-	var body []byte
-	var statusCode int
-	require.Eventually(t, func() bool {
-		response, postErr := client.Post(url, "application/json", strings.NewReader("{}"))
-		if postErr != nil {
-			return false
-		}
-		defer func() { _ = response.Body.Close() }()
-
-		body, postErr = io.ReadAll(response.Body)
-		statusCode = response.StatusCode
-		return postErr == nil
-	}, 5*time.Second, 50*time.Millisecond, "HTTP proxy did not answer")
-
-	require.Equal(t, http.StatusOK, statusCode, string(body))
-	require.Contains(t, string(body), "controlplane.ynpb.v1.Gateway")
+	response, body := postUntilAnswered(t, client, baseURL+"/api"+ynfb.Gateway_ListServices_FullMethodName,
+		"application/flatbuffers", listServicesBody(),
+	)
+	require.Equal(t, http.StatusOK, response.StatusCode, string(body))
+	require.Equal(t, "application/flatbuffers", response.Header.Get("Content-Type"))
+	var listing ynfb.ListServicesResponse
+	require.True(t, listing.InitFlatBuffer(body))
+	require.True(t, hasService(listing.UnPack().Services, ynfb.Gateway_ServiceDesc.ServiceName))
 }
 
 // Test_Gateway_DedicatedTLS_ServesEveryBackendKindOnBothListeners verifies
@@ -359,13 +339,10 @@ func Test_Gateway_DedicatedTLS_ServesEveryBackendKindOnBothListeners(t *testing.
 	plaintext := dialGateway(t, plaintextListener.Addr().String(), insecure.NewCredentials())
 	secure := dialGateway(t, tlsListener.Addr().String(), newClientTLSCredentials(pool))
 
-	request := &ynpb.RegisterRequest{Backend: &ynpb.BackendDesc{
-		Name:     cancelProbeServiceName,
-		Endpoint: backendListener.Addr().String(),
-	}}
+	request := ynfb.NewRegisterRequest(cancelProbeServiceName, backendListener.Addr().String())
 	registerCtx, cancelRegister := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancelRegister()
-	_, err := ynpb.NewGatewayClient(plaintext).Register(registerCtx, request, grpc.WaitForReady(true))
+	_, err := ynfb.NewGatewayClient(plaintext).Register(registerCtx, request, grpc.WaitForReady(true))
 	require.NoError(t, err)
 
 	clients := []struct {
@@ -440,8 +417,8 @@ func Test_Gateway_DedicatedTLS_TLSListenerRefusesPlaintextClient(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
-	client := ynpb.NewGatewayClient(dialGateway(t, tlsAddress, insecure.NewCredentials()))
-	_, err := client.ListServices(ctx, &ynpb.ListServicesRequest{})
+	client := ynfb.NewGatewayClient(dialGateway(t, tlsAddress, insecure.NewCredentials()))
+	_, err := client.ListServices(ctx, ynfb.NewListServicesRequest())
 	require.Equal(t, codes.Unavailable, status.Code(err), "%v", err)
 }
 
@@ -1193,21 +1170,19 @@ func TestGateway_RunRegistrySweeper_PreserveModeKeepsStaleExternal(t *testing.T)
 	conn, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
-	client := ynpb.NewGatewayClient(conn)
+	client := ynfb.NewGatewayClient(conn)
 	require.Eventually(t, func() bool {
-		_, err = client.ListServices(t.Context(), &ynpb.ListServicesRequest{})
+		_, err = client.ListServices(t.Context(), ynfb.NewListServicesRequest())
 		return err == nil
 	}, 5*time.Second, 50*time.Millisecond, "gateway did not become reachable")
 
-	_, err = client.Register(t.Context(), &ynpb.RegisterRequest{Backend: &ynpb.BackendDesc{
-		Name: cancelProbeServiceName, Endpoint: backendAddr,
-	}})
+	_, err = client.Register(t.Context(), ynfb.NewRegisterRequest(cancelProbeServiceName, backendAddr))
 	require.NoError(t, err)
 
 	time.Sleep(50 * time.Millisecond)
-	response, err := client.ListServices(t.Context(), &ynpb.ListServicesRequest{})
+	response, err := client.ListServices(t.Context(), ynfb.NewListServicesRequest())
 	require.NoError(t, err)
-	services := response.GetServices()
+	services := response.UnPack().Services
 	require.True(t, hasService(services, cancelProbeServiceName), "preserved entry must remain registered")
 
 	invokeCtx, invokeCancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -1265,20 +1240,18 @@ func TestGateway_RunRegistrySweeper_EvictsStaleExternal(t *testing.T) {
 	conn, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
-	client := ynpb.NewGatewayClient(conn)
+	client := ynfb.NewGatewayClient(conn)
 	require.Eventually(t, func() bool {
-		_, err = client.ListServices(t.Context(), &ynpb.ListServicesRequest{})
+		_, err = client.ListServices(t.Context(), ynfb.NewListServicesRequest())
 		return err == nil
 	}, 5*time.Second, 50*time.Millisecond, "gateway did not become reachable")
 
-	_, err = client.Register(t.Context(), &ynpb.RegisterRequest{Backend: &ynpb.BackendDesc{
-		Name: "svc.Foo", Endpoint: "127.0.0.1:9000",
-	}})
+	_, err = client.Register(t.Context(), ynfb.NewRegisterRequest("svc.Foo", "127.0.0.1:9000"))
 	require.NoError(t, err)
 
 	require.Eventually(t, func() bool {
-		response, listErr := client.ListServices(t.Context(), &ynpb.ListServicesRequest{})
-		return listErr == nil && !hasService(response.GetServices(), "svc.Foo")
+		response, listErr := client.ListServices(t.Context(), ynfb.NewListServicesRequest())
+		return listErr == nil && !hasService(response.UnPack().Services, "svc.Foo")
 	}, time.Second, 5*time.Millisecond, "stale external backend must be evicted")
 
 	cancel()
@@ -1331,21 +1304,19 @@ func TestGateway_RunRegistrySweeper_ZeroTTLFallsBack(t *testing.T) {
 	conn, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
-	client := ynpb.NewGatewayClient(conn)
+	client := ynfb.NewGatewayClient(conn)
 	require.Eventually(t, func() bool {
-		_, err = client.ListServices(t.Context(), &ynpb.ListServicesRequest{})
+		_, err = client.ListServices(t.Context(), ynfb.NewListServicesRequest())
 		return err == nil
 	}, 5*time.Second, 50*time.Millisecond, "gateway did not become reachable")
 
-	_, err = client.Register(t.Context(), &ynpb.RegisterRequest{Backend: &ynpb.BackendDesc{
-		Name: "svc.Foo", Endpoint: "127.0.0.1:9000",
-	}})
+	_, err = client.Register(t.Context(), ynfb.NewRegisterRequest("svc.Foo", "127.0.0.1:9000"))
 	require.NoError(t, err)
 	time.Sleep(50 * time.Millisecond)
 
-	response, err := client.ListServices(t.Context(), &ynpb.ListServicesRequest{})
+	response, err := client.ListServices(t.Context(), ynfb.NewListServicesRequest())
 	require.NoError(t, err)
-	require.True(t, hasService(response.GetServices(), "svc.Foo"), "live entry must survive the fallback ttl")
+	require.True(t, hasService(response.UnPack().Services, "svc.Foo"), "live entry must survive the fallback ttl")
 
 	cancel()
 	require.NoError(t, group.Wait())
@@ -1353,9 +1324,9 @@ func TestGateway_RunRegistrySweeper_ZeroTTLFallsBack(t *testing.T) {
 
 // findRegisteredService looks up a service by name in a ListServices
 // response, returning the entry and whether it was found.
-func findRegisteredService(response *ynpb.ListServicesResponse, name string) (*ynpb.RegisteredBackend, bool) {
-	for _, entry := range response.GetServices() {
-		if entry.GetBackend().GetName() == name {
+func findRegisteredService(response *ynfb.ListServicesResponse, name string) (*ynfb.RegisteredBackendT, bool) {
+	for _, entry := range response.UnPack().Services {
+		if entry.Backend.Name == name {
 			return entry, true
 		}
 	}
@@ -1397,10 +1368,10 @@ func Test_Gateway_RunRegistrySweeper_SparesHeartbeatRegistration(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = connection.Close() })
 
-	client := ynpb.NewGatewayClient(connection)
+	client := ynfb.NewGatewayClient(connection)
 
 	require.Eventually(t, func() bool {
-		_, listErr := client.ListServices(t.Context(), &ynpb.ListServicesRequest{})
+		_, listErr := client.ListServices(t.Context(), ynfb.NewListServicesRequest())
 		return listErr == nil
 	}, 5*time.Second, 50*time.Millisecond, "failed to reach the gateway's ListServices RPC")
 
@@ -1413,10 +1384,7 @@ func Test_Gateway_RunRegistrySweeper_SparesHeartbeatRegistration(t *testing.T) {
 	loopedBackendAddr := "192.0.2.1:0"
 	oneShotBackendAddr := "192.0.2.2:0"
 
-	_, err = client.Register(t.Context(), &ynpb.RegisterRequest{Backend: &ynpb.BackendDesc{
-		Name:     oneShotServiceName,
-		Endpoint: oneShotBackendAddr,
-	}})
+	_, err = client.Register(t.Context(), ynfb.NewRegisterRequest(oneShotServiceName, oneShotBackendAddr))
 	require.NoError(t, err)
 
 	heartbeat := operator.NewGatewayRegRunner(
@@ -1438,7 +1406,7 @@ func Test_Gateway_RunRegistrySweeper_SparesHeartbeatRegistration(t *testing.T) {
 	// sweeper never considers.
 	var firstLoopedLastSeenAt time.Time
 	require.Eventually(t, func() bool {
-		response, listErr := client.ListServices(t.Context(), &ynpb.ListServicesRequest{})
+		response, listErr := client.ListServices(t.Context(), ynfb.NewListServicesRequest())
 		if listErr != nil {
 			return false
 		}
@@ -1448,14 +1416,14 @@ func Test_Gateway_RunRegistrySweeper_SparesHeartbeatRegistration(t *testing.T) {
 		if !loopedFound || !oneShotFound {
 			return false
 		}
-		if loopedEntry.GetKind() != ynpb.BackendKind_BACKEND_KIND_EXTERNAL {
+		if loopedEntry.Kind != ynfb.BackendKindBACKEND_KIND_EXTERNAL {
 			return false
 		}
-		if oneShotEntry.GetKind() != ynpb.BackendKind_BACKEND_KIND_EXTERNAL {
+		if oneShotEntry.Kind != ynfb.BackendKindBACKEND_KIND_EXTERNAL {
 			return false
 		}
 
-		firstLoopedLastSeenAt = loopedEntry.GetLastSeenAt().AsTime()
+		firstLoopedLastSeenAt = time.Unix(loopedEntry.LastSeenAt.Seconds, int64(loopedEntry.LastSeenAt.Nanos))
 		return true
 	}, 5*time.Second, 20*time.Millisecond, "both services must register as external backends before the eviction race begins")
 
@@ -1463,7 +1431,7 @@ func Test_Gateway_RunRegistrySweeper_SparesHeartbeatRegistration(t *testing.T) {
 	// the sweeper must evict it once the TTL elapses. This also proves the
 	// sweeper is alive and that at least one TTL window has passed.
 	require.Eventually(t, func() bool {
-		response, listErr := client.ListServices(t.Context(), &ynpb.ListServicesRequest{})
+		response, listErr := client.ListServices(t.Context(), ynfb.NewListServicesRequest())
 		if listErr != nil {
 			return false
 		}
@@ -1475,7 +1443,7 @@ func Test_Gateway_RunRegistrySweeper_SparesHeartbeatRegistration(t *testing.T) {
 	// looped service must survive many further sweep ticks, because its
 	// registration heartbeat keeps refreshing the last-seen timestamp.
 	require.Never(t, func() bool {
-		response, listErr := client.ListServices(ctx, &ynpb.ListServicesRequest{})
+		response, listErr := client.ListServices(ctx, ynfb.NewListServicesRequest())
 		if listErr != nil {
 			return true
 		}
@@ -1483,7 +1451,7 @@ func Test_Gateway_RunRegistrySweeper_SparesHeartbeatRegistration(t *testing.T) {
 		return !found
 	}, 1500*time.Millisecond, 5*time.Millisecond, "a service kept alive by the registration heartbeat must not be evicted by the sweeper")
 
-	finalResponse, err := client.ListServices(t.Context(), &ynpb.ListServicesRequest{})
+	finalResponse, err := client.ListServices(t.Context(), ynfb.NewListServicesRequest())
 	require.NoError(t, err)
 
 	// Refresh, not a frozen entry: presence alone would also hold for an
@@ -1491,7 +1459,7 @@ func Test_Gateway_RunRegistrySweeper_SparesHeartbeatRegistration(t *testing.T) {
 	// must have advanced past the first observation.
 	loopedEntry, found := findRegisteredService(finalResponse, loopedServiceName)
 	require.True(t, found, "looped service must still be present at the end of the test")
-	require.True(t, loopedEntry.GetLastSeenAt().AsTime().After(firstLoopedLastSeenAt),
+	require.True(t, time.Unix(loopedEntry.LastSeenAt.Seconds, int64(loopedEntry.LastSeenAt.Nanos)).After(firstLoopedLastSeenAt),
 		"looped service's last-seen timestamp must have advanced across sweeps, not stayed frozen")
 
 	// The control stays gone, so the earlier eviction assertion cannot be
@@ -1500,9 +1468,9 @@ func Test_Gateway_RunRegistrySweeper_SparesHeartbeatRegistration(t *testing.T) {
 	require.False(t, oneShotStillFound, "one-shot registration must remain evicted")
 }
 
-func hasService(services []*ynpb.RegisteredBackend, name string) bool {
+func hasService(services []*ynfb.RegisteredBackendT, name string) bool {
 	for _, service := range services {
-		if service.GetBackend().GetName() == name {
+		if service.Backend.Name == name {
 			return true
 		}
 	}
@@ -1627,6 +1595,37 @@ func Test_Gateway_ProxiedRPC_RejectsInvalidProbe(t *testing.T) {
 	}
 }
 
+// Test_Gateway_Register_TracksEndpointChanges verifies that a heartbeat
+// renews a registration and moving it replaces the address in discovery.
+func Test_Gateway_Register_TracksEndpointChanges(t *testing.T) {
+	listener := NewTestListener(t)
+	runGateway(t, gateway.DefaultConfig(), gateway.WithListener(listener))
+	connection := dialGateway(t, listener.Addr().String(), insecure.NewCredentials())
+	client := ynfb.NewGatewayClient(connection)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	const name = "test.ExternalService"
+	for _, tc := range []struct {
+		endpoint string
+		want     ynfb.RegistrationStatus
+	}{
+		{"127.0.0.1:9000", ynfb.RegistrationStatusREGISTRATION_STATUS_REGISTERED},
+		{"127.0.0.1:9000", ynfb.RegistrationStatusREGISTRATION_STATUS_RENEWED},
+		{"127.0.0.1:9001", ynfb.RegistrationStatusREGISTRATION_STATUS_UPDATED},
+	} {
+		response, err := client.Register(ctx, ynfb.NewRegisterRequest(name, tc.endpoint), grpc.WaitForReady(true))
+		require.NoError(t, err)
+		require.Equal(t, tc.want, response.Status())
+		listing, err := client.ListServices(ctx, ynfb.NewListServicesRequest())
+		require.NoError(t, err)
+		entry, found := findRegisteredService(listing, name)
+		require.True(t, found)
+		require.Equal(t, tc.endpoint, entry.Backend.Endpoint)
+		require.Equal(t, ynfb.BackendKindBACKEND_KIND_EXTERNAL, entry.Kind)
+	}
+}
+
 // Test_GatewayService_Register_RejectsInvalidRequest verifies that malformed
 // registration requests receive InvalidArgument before reaching the handler.
 func Test_GatewayService_Register_RejectsInvalidRequest(t *testing.T) {
@@ -1635,30 +1634,28 @@ func Test_GatewayService_Register_RejectsInvalidRequest(t *testing.T) {
 	conn := startValidateProbeGateway(t, gateway.WithBuiltinService(&validateProbeGatewayService{
 		probe: &recordingValidateProbeServer{},
 	}))
-	client := ynpb.NewGatewayClient(conn)
+	client := ynfb.NewGatewayClient(conn)
 
+	builder := flatbuffers.NewBuilder(16)
+	builder.Finish((&ynfb.RegisterRequestT{}).Pack(builder))
 	cases := []struct {
 		name    string
-		request *ynpb.RegisterRequest
+		request *xgrpc.FlatBuffer[ynfb.RegisterRequest]
 		message string
 	}{
 		{
 			name:    "missing backend",
-			request: &ynpb.RegisterRequest{},
+			request: xgrpc.TakeFlatBuffer[ynfb.RegisterRequest](builder),
 			message: "backend is required",
 		},
 		{
-			name: "empty backend name",
-			request: &ynpb.RegisterRequest{Backend: &ynpb.BackendDesc{
-				Endpoint: "passthrough:test-endpoint",
-			}},
+			name:    "empty backend name",
+			request: ynfb.NewRegisterRequest("", "passthrough:test-endpoint"),
 			message: "backend: name is required",
 		},
 		{
-			name: "empty backend endpoint",
-			request: &ynpb.RegisterRequest{Backend: &ynpb.BackendDesc{
-				Name: "svc.InvalidEndpoint",
-			}},
+			name:    "empty backend endpoint",
+			request: ynfb.NewRegisterRequest("svc.InvalidEndpoint", ""),
 			message: "backend: endpoint is required",
 		},
 	}
@@ -1745,8 +1742,9 @@ func Test_Gateway_Audit_LogsVerifiedAndAnonymousRPCOutcomes(t *testing.T) {
 	connection, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, connection.Close()) })
-	client := ynpb.NewGatewayClient(connection)
-	_, err = client.Register(t.Context(), &ynpb.RegisterRequest{Backend: &ynpb.BackendDesc{Name: cancelProbeServiceName, Endpoint: backendListener.Addr().String()}}, grpc.WaitForReady(true))
+	client := ynfb.NewGatewayClient(connection)
+	request := ynfb.NewRegisterRequest(cancelProbeServiceName, backendListener.Addr().String())
+	_, err = client.Register(t.Context(), request, grpc.WaitForReady(true))
 	require.NoError(t, err)
 
 	for _, tc := range []struct {
@@ -1760,7 +1758,7 @@ func Test_Gateway_Audit_LogsVerifiedAndAnonymousRPCOutcomes(t *testing.T) {
 		{name: "malformed credential", kind: "malformed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, method := range []string{ynpb.Gateway_ListServices_FullMethodName, cancelProbeFullMethod} {
+			for _, method := range []string{ynfb.Gateway_ListServices_FullMethodName, cancelProbeFullMethod} {
 				token := signAuditToken(t, authority, signer, method)
 				switch tc.kind {
 				case "missing":
@@ -1776,7 +1774,7 @@ func Test_Gateway_Audit_LogsVerifiedAndAnonymousRPCOutcomes(t *testing.T) {
 					err = connection.Invoke(callContext, method, &emptypb.Empty{}, &emptypb.Empty{})
 					require.Equal(t, codes.FailedPrecondition, status.Code(err))
 				} else {
-					_, err = client.ListServices(callContext, &ynpb.ListServicesRequest{})
+					_, err = client.ListServices(callContext, ynfb.NewListServicesRequest())
 					require.NoError(t, err)
 				}
 				require.Eventually(t, func() bool {
@@ -1937,12 +1935,8 @@ func Test_Gateway_HTTPProxy_AuthorizesEveryBackendKind(t *testing.T) {
 				require.NoError(t, err)
 				t.Cleanup(func() { _ = connection.Close() })
 				registerContext := metadata.AppendToOutgoingContext(t.Context(), "x-yanet-authentication", operatorToken)
-				_, err = ynpb.NewGatewayClient(connection).Register(registerContext, &ynpb.RegisterRequest{
-					Backend: &ynpb.BackendDesc{
-						Name:     grpc_health_v1.Health_ServiceDesc.ServiceName,
-						Endpoint: backendListener.Addr().String(),
-					},
-				}, grpc.WaitForReady(true))
+				request := ynfb.NewRegisterRequest(grpc_health_v1.Health_ServiceDesc.ServiceName, backendListener.Addr().String())
+				_, err = ynfb.NewGatewayClient(connection).Register(registerContext, request, grpc.WaitForReady(true))
 				require.NoError(t, err)
 			}
 
@@ -2030,43 +2024,25 @@ func Test_Gateway_HTTPProxy_KeepsLoopbackWhenTakeoverIsRejected(t *testing.T) {
 	connection, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = connection.Close() })
-	client := ynpb.NewGatewayClient(connection)
+	client := ynfb.NewGatewayClient(connection)
 	foreignEndpoint := NewTestListener(t).Addr().String()
 	for _, service := range []string{
-		ynpb.Gateway_ServiceDesc.ServiceName,
+		ynfb.Gateway_ServiceDesc.ServiceName,
 		ynpb.AuthService_ServiceDesc.ServiceName,
 		ynfb.ReadinessService_ServiceDesc.ServiceName,
 		ynfb.MetricsService_ServiceDesc.ServiceName,
 		ynfb.PortMetricsService_ServiceDesc.ServiceName,
 	} {
-		_, err := client.Register(t.Context(), &ynpb.RegisterRequest{
-			Backend: &ynpb.BackendDesc{Name: service, Endpoint: foreignEndpoint},
-		}, grpc.WaitForReady(true))
+		_, err := client.Register(t.Context(), ynfb.NewRegisterRequest(service, foreignEndpoint), grpc.WaitForReady(true))
 		require.Equal(t, codes.PermissionDenied, status.Code(err), "takeover of %s must be rejected", service)
 	}
 
-	response, err := client.ListServices(t.Context(), &ynpb.ListServicesRequest{})
+	response, err := client.ListServices(t.Context(), ynfb.NewListServicesRequest())
 	require.NoError(t, err, "the gateway service must keep serving after rejected takeovers")
-	require.NotEmpty(t, response.GetServices())
+	require.NotEmpty(t, response.UnPack().Services)
 
 	httpClient := &http.Client{Timeout: 5 * time.Second}
-	url := "http://" + httpAddress + "/api" + ynpb.Gateway_ListServices_FullMethodName
-
-	var body []byte
-	var statusCode int
-	require.Eventually(t, func() bool {
-		response, postErr := httpClient.Post(url, "application/json", strings.NewReader("{}"))
-		if postErr != nil {
-			return false
-		}
-		defer func() { _ = response.Body.Close() }()
-
-		body, postErr = io.ReadAll(response.Body)
-		statusCode = response.StatusCode
-		return postErr == nil
-	}, 5*time.Second, 50*time.Millisecond, "HTTP server did not answer")
-
-	require.Equal(t, http.StatusOK, statusCode, string(body))
+	requireHTTPListServices(t, httpClient, "http://"+httpAddress)
 }
 
 // startEnforcingHTTPGateway runs a gateway enforcing the x509 test policy
@@ -2093,8 +2069,7 @@ func startEnforcingHTTPGateway(t *testing.T) (string, string) {
 	)
 
 	url := "http://" + httpListener.Addr().String()
-	response, body := postUntilAnswered(t, &http.Client{Timeout: 5 * time.Second}, url+"/api"+ynpb.Gateway_ListServices_FullMethodName)
-	require.Equal(t, http.StatusOK, response.StatusCode, string(body))
+	requireHTTPListServices(t, &http.Client{Timeout: 5 * time.Second}, url)
 
 	return url, grpcListener.Addr().String()
 }
@@ -2114,7 +2089,7 @@ func Test_Gateway_HTTPProxy_RefusesCallBeforeItsBody(t *testing.T) {
 	defer cancel()
 	stop := context.AfterFunc(ctx, func() { _ = writer.CloseWithError(ctx.Err()) })
 	defer stop()
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, url+"/api"+ynpb.Gateway_Register_FullMethodName, body)
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, url+"/api"+ynfb.Gateway_Register_FullMethodName, body)
 	require.NoError(t, err)
 
 	response, err := http.DefaultClient.Do(request)
@@ -2131,7 +2106,7 @@ func Test_Gateway_HTTPProxy_BoundsAnonymousBody(t *testing.T) {
 	t.Parallel()
 
 	url, _ := startEnforcingHTTPGateway(t)
-	body := "{}" + strings.Repeat(" ", 1<<20)
+	body := append(listServicesBody(), make([]byte, 1<<20)...)
 
 	for _, tc := range []struct {
 		name   string
@@ -2144,8 +2119,9 @@ func Test_Gateway_HTTPProxy_BoundsAnonymousBody(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			request, err := http.NewRequest(http.MethodPost, url+"/api"+ynpb.Gateway_ListServices_FullMethodName, strings.NewReader(body))
+			request, err := http.NewRequest(http.MethodPost, url+"/api"+ynfb.Gateway_ListServices_FullMethodName, bytes.NewReader(body))
 			require.NoError(t, err)
+			request.Header.Set("Content-Type", "application/flatbuffers")
 			if tc.token != "" {
 				request.Header.Set("X-Yanet-Authentication", tc.token)
 			}
@@ -2166,7 +2142,7 @@ func Test_Gateway_HTTPProxy_CountsRefusedCall(t *testing.T) {
 	t.Parallel()
 
 	url, grpcAddress := startEnforcingHTTPGateway(t)
-	response, err := http.Post(url+"/api"+ynpb.Gateway_Register_FullMethodName, "application/json", strings.NewReader("{}"))
+	response, err := http.Post(url+"/api"+ynfb.Gateway_Register_FullMethodName, "application/flatbuffers", http.NoBody)
 	require.NoError(t, err)
 	_, err = io.Copy(io.Discard, response.Body)
 	require.NoError(t, err)
@@ -2181,7 +2157,7 @@ func Test_Gateway_HTTPProxy_CountsRefusedCall(t *testing.T) {
 
 	want := map[string]string{
 		"grpc_type":    "unary",
-		"grpc_service": ynpb.Gateway_ServiceDesc.ServiceName,
+		"grpc_service": ynfb.Gateway_ServiceDesc.ServiceName,
 		"grpc_method":  "Register",
 		"grpc_code":    codes.PermissionDenied.String(),
 	}
@@ -2318,8 +2294,8 @@ func Test_Gateway_FlatBuffers_MixedCalls(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			require.Eventually(t, func() bool {
-				list, err := ynpb.NewGatewayClient(connection).ListServices(ctx, &ynpb.ListServicesRequest{})
-				return err == nil && hasService(list.GetServices(), messages.Probe_ServiceDesc.ServiceName)
+				list, err := ynfb.NewGatewayClient(connection).ListServices(ctx, ynfb.NewListServicesRequest())
+				return err == nil && hasService(list.UnPack().Services, messages.Probe_ServiceDesc.ServiceName)
 			}, 5*time.Second, 10*time.Millisecond)
 
 			client := messages.NewProbeClient(connection)
@@ -2364,12 +2340,8 @@ func Test_Gateway_FlatBuffers_ProxiedStreams(t *testing.T) {
 	connection := dialGateway(t, listener.Addr().String(), insecure.NewCredentials())
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	_, err := ynpb.NewGatewayClient(connection).Register(ctx, &ynpb.RegisterRequest{
-		Backend: &ynpb.BackendDesc{
-			Name:     messages.Probe_ServiceDesc.ServiceName,
-			Endpoint: backendListener.Addr().String(),
-		},
-	}, grpc.WaitForReady(true))
+	registration := ynfb.NewRegisterRequest(messages.Probe_ServiceDesc.ServiceName, backendListener.Addr().String())
+	_, err := ynfb.NewGatewayClient(connection).Register(ctx, registration, grpc.WaitForReady(true))
 	require.NoError(t, err)
 	client := messages.NewProbeClient(connection)
 

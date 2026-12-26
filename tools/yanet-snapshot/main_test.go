@@ -103,7 +103,7 @@ func Test_RunRestore_RefusesWhatWasNotCaptured(t *testing.T) {
 		},
 		{
 			name:   "a view kept as a record",
-			missed: yanetsnap.Entry{Kind: yanetsnap.KindServices, Path: "services.json"},
+			missed: yanetsnap.Entry{Kind: yanetsnap.KindServices, Path: "services.fb"},
 		},
 		{
 			name:   "the view of the workers",

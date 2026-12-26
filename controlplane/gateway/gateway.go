@@ -599,7 +599,7 @@ func NewGateway(cfg Config, options ...GatewayOption) (*Gateway, error) {
 	// the services, and adds only transport options of its own.
 	newServer := func(options ...grpc.ServerOption) *grpc.Server {
 		server := grpc.NewServer(slices.Concat(serverOpts, options)...)
-		ynpb.RegisterGatewayServer(server, gatewayService)
+		ynfb.RegisterGatewayServer(server, gatewayService)
 		ynpb.RegisterAuthServiceServer(server, authService)
 		ynfb.RegisterReadinessServiceServer(server, readinessSvc)
 		ynfb.RegisterMetricsServiceServer(server, metricsService)
@@ -687,7 +687,7 @@ func NewGateway(cfg Config, options ...GatewayOption) (*Gateway, error) {
 	}
 
 	for _, service := range []string{
-		ynpb.Gateway_ServiceDesc.ServiceName,
+		ynfb.Gateway_ServiceDesc.ServiceName,
 		ynpb.AuthService_ServiceDesc.ServiceName,
 		ynfb.ReadinessService_ServiceDesc.ServiceName,
 		ynfb.MetricsService_ServiceDesc.ServiceName,
@@ -704,7 +704,7 @@ func NewGateway(cfg Config, options ...GatewayOption) (*Gateway, error) {
 
 	// The gateway holds a lease of its own on the loopback, which the HTTP
 	// surface needs even once external backends take over all its names.
-	_, releaseLoopback, _ := registry.GetBackend(ynpb.Gateway_ServiceDesc.ServiceName)
+	_, releaseLoopback, _ := registry.GetBackend(ynfb.Gateway_ServiceDesc.ServiceName)
 
 	var runners []serviceRunner
 

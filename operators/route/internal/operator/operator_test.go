@@ -25,9 +25,11 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/operator"
 	"github.com/yanet-platform/yanet2/common/go/testutils/memnet"
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/common/metricsfb/metricstest"
 	metricsfb "github.com/yanet-platform/yanet2/common/metricsfb/v1"
 	readinessfb "github.com/yanet-platform/yanet2/common/readinessfb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	"github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 	"github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
@@ -40,7 +42,7 @@ import (
 // fakeGateway accepts registrations, holds functions the way the real
 // gateway does, and records every forwarding table pushed to it.
 type fakeGateway struct {
-	ynpb.UnimplementedGatewayServer
+	ynfb.UnimplementedGatewayServer
 
 	mu              sync.Mutex
 	fibs            []*routepb.UpdateFIBRequest
@@ -132,9 +134,9 @@ func (m *fakeGateway) storeFunction(function *ynpb.Function) error {
 // Register accepts every operator that asks.
 func (m *fakeGateway) Register(
 	ctx context.Context,
-	req *ynpb.RegisterRequest,
-) (*ynpb.RegisterResponse, error) {
-	return &ynpb.RegisterResponse{Status: ynpb.RegistrationStatus_REGISTRATION_STATUS_REGISTERED}, nil
+	req *ynfb.RegisterRequest,
+) (*xgrpc.FlatBuffer[ynfb.RegisterResponse], error) {
+	return ynfb.NewRegisterResponse(ynfb.RegistrationStatusREGISTRATION_STATUS_REGISTERED), nil
 }
 
 // lastFIBRequest exposes the latest recorded request for read-only assertions.
@@ -259,7 +261,7 @@ func serveFakeGateway(t *testing.T, listener net.Listener) *fakeGateway {
 
 	gateway := &fakeGateway{functions: map[string]*ynpb.Function{}}
 	server := grpc.NewServer()
-	ynpb.RegisterGatewayServer(server, gateway)
+	ynfb.RegisterGatewayServer(server, gateway)
 	ynpb.RegisterFunctionServiceServer(server, &gatewayFunctionServer{gateway: gateway})
 	routepb.RegisterRouteServiceServer(server, &gatewayRouteServer{gateway: gateway})
 	routemplspb.RegisterRouteMPLSServiceServer(server, &gatewayRouteMPLSServer{gateway: gateway})

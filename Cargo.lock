@@ -2589,6 +2589,7 @@ dependencies = [
  "clap_complete",
  "colored",
  "erased-serde",
+ "flatbuffers 26.12.11",
  "http",
  "http-body",
  "humantime",
@@ -2611,6 +2612,7 @@ dependencies = [
  "tonic-health",
  "tower",
  "uuid",
+ "yanet-cli-build",
  "yanet-cli-rpc",
  "yanet-ynpb",
 ]
@@ -2864,11 +2866,8 @@ name = "yanet-cli-gateway"
 version = "0.8.0"
 dependencies = [
  "clap",
- "prost-types",
  "tabled",
- "tonic",
  "yanet-cli",
- "yanet-ynpb",
 ]
 
 [[package]]
@@ -3178,7 +3177,6 @@ name = "yanet-ynpb"
 version = "0.8.0"
 dependencies = [
  "prost",
- "prost-types",
  "serde",
  "tonic",
  "yanet-cli-build",

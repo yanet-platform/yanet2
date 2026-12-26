@@ -20,12 +20,12 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/testutils/tlscert"
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 )
 
 // recordingGateway is a fake gateway reporting the endpoints it is sent.
 type recordingGateway struct {
-	ynpb.UnimplementedGatewayServer
+	ynfb.UnimplementedGatewayServer
 
 	endpoints chan string
 }
@@ -37,15 +37,15 @@ func newRecordingGateway() *recordingGateway {
 }
 
 func (m *recordingGateway) Register(
-	_ context.Context,
-	request *ynpb.RegisterRequest,
-) (*ynpb.RegisterResponse, error) {
+	ctx context.Context,
+	request *ynfb.RegisterRequest,
+) (*xgrpc.FlatBuffer[ynfb.RegisterResponse], error) {
 	select {
-	case m.endpoints <- request.GetBackend().GetEndpoint():
+	case m.endpoints <- string(request.Backend(nil).Endpoint()):
 	default:
 	}
 
-	return &ynpb.RegisterResponse{}, nil
+	return ynfb.NewRegisterResponse(ynfb.RegistrationStatusREGISTRATION_STATUS_REGISTERED), nil
 }
 
 // rejectingGateway is a fake gateway counting registration requests and
@@ -54,7 +54,7 @@ func (m *recordingGateway) Register(
 // A negative failure count rejects every request. A non-negative one rejects
 // exactly that many leading requests and then accepts.
 type rejectingGateway struct {
-	ynpb.UnimplementedGatewayServer
+	ynfb.UnimplementedGatewayServer
 
 	code     codes.Code
 	failures int64
@@ -62,31 +62,29 @@ type rejectingGateway struct {
 }
 
 func (m *rejectingGateway) Register(
-	_ context.Context,
-	_ *ynpb.RegisterRequest,
-) (*ynpb.RegisterResponse, error) {
+	ctx context.Context,
+	request *ynfb.RegisterRequest,
+) (*xgrpc.FlatBuffer[ynfb.RegisterResponse], error) {
 	call := m.calls.Add(1)
 	if m.failures < 0 || call <= m.failures {
 		return nil, status.Error(m.code, "fake rejection")
 	}
 
-	return &ynpb.RegisterResponse{
-		Status: ynpb.RegistrationStatus_REGISTRATION_STATUS_REGISTERED,
-	}, nil
+	return ynfb.NewRegisterResponse(ynfb.RegistrationStatusREGISTRATION_STATUS_REGISTERED), nil
 }
 
 // hungGateway is a fake gateway counting registration requests and answering
 // none of them before the caller gives up.
 type hungGateway struct {
-	ynpb.UnimplementedGatewayServer
+	ynfb.UnimplementedGatewayServer
 
 	calls atomic.Int64
 }
 
 func (m *hungGateway) Register(
 	ctx context.Context,
-	_ *ynpb.RegisterRequest,
-) (*ynpb.RegisterResponse, error) {
+	request *ynfb.RegisterRequest,
+) (*xgrpc.FlatBuffer[ynfb.RegisterResponse], error) {
 	m.calls.Add(1)
 	<-ctx.Done()
 	return nil, ctx.Err()
@@ -94,14 +92,14 @@ func (m *hungGateway) Register(
 
 // serveGateway serves a fake gateway on a loopback port until the test ends
 // and returns the endpoint to dial.
-func serveGateway(t *testing.T, service ynpb.GatewayServer, options ...grpc.ServerOption) string {
+func serveGateway(t *testing.T, service ynfb.GatewayServer, options ...grpc.ServerOption) string {
 	t.Helper()
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 
 	server := grpc.NewServer(options...)
-	ynpb.RegisterGatewayServer(server, service)
+	ynfb.RegisterGatewayServer(server, service)
 
 	go func() {
 		_ = server.Serve(listener)

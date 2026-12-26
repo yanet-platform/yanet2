@@ -23,7 +23,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	"github.com/yanet-platform/yanet2/controlplane/gateway"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
 	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
 )
@@ -119,15 +119,15 @@ func Test_L3BModule_NontrafficAdmission(t *testing.T) {
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, connection.Close()) })
-	discovery, err := ynpb.NewGatewayClient(connection).ListServices(ctx,
-		&ynpb.ListServicesRequest{}, grpc.WaitForReady(true),
+	discovery, err := ynfb.NewGatewayClient(connection).ListServices(ctx,
+		ynfb.NewListServicesRequest(), grpc.WaitForReady(true),
 	)
 	require.NoError(t, err)
 	var matches int
-	for _, service := range discovery.GetServices() {
-		if service.GetBackend().GetName() == serviceName {
+	for _, service := range discovery.UnPack().Services {
+		if service.Backend.Name == serviceName {
 			matches++
-			require.Equal(t, ynpb.BackendKind_BACKEND_KIND_IN_PROCESS, service.GetKind())
+			require.Equal(t, ynfb.BackendKindBACKEND_KIND_IN_PROCESS, service.Kind)
 		}
 	}
 	require.Equal(t, 1, matches)

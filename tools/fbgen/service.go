@@ -125,16 +125,28 @@ func (m *{{$.Name}}Client) {{.Name}}(ctx context.Context,
 }
 {{end}}
 
-type {{.Name}}Server interface {
-	{{- range .Methods}}
-	{{.Name}}(
+{{define "serverMethod"}}{{.Name}}(
 		{{if and .ClientStream .ServerStream}}grpc.BidiStreamingServer[{{.Request}}, xgrpc.FlatBuffer[{{.Response}}]]
 		{{- else if .ClientStream}}grpc.ClientStreamingServer[{{.Request}}, xgrpc.FlatBuffer[{{.Response}}]]
 		{{- else if .ServerStream}}*{{.Request}}, grpc.ServerStreamingServer[xgrpc.FlatBuffer[{{.Response}}]]
 		{{- else}}context.Context, *{{.Request}}{{end}},
 	) {{if or .ClientStream .ServerStream}}error{{else}}(*xgrpc.FlatBuffer[{{.Response}}], error){{end}}
+{{- end}}
+
+type {{.Name}}Server interface {
+	{{- range .Methods}}
+	{{template "serverMethod" .}}
 	{{- end}}
 }
+
+// Unimplemented{{.Name}}Server rejects any methods a partial server omits.
+type Unimplemented{{.Name}}Server struct{}
+
+{{range .Methods}}
+func (Unimplemented{{$.Name}}Server) {{template "serverMethod" .}} {
+	return {{if not (or .ClientStream .ServerStream)}}nil, {{end}}status.Error(codes.Unimplemented, "method {{.Name}} not implemented")
+}
+{{end}}
 
 func Register{{.Name}}Server(registrar grpc.ServiceRegistrar, server {{.Name}}Server) {
 	registrar.RegisterService(&{{.Name}}_ServiceDesc, server)

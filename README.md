@@ -52,8 +52,8 @@ YANET employs a multi-language approach to leverage the strengths of different p
 - **Rust** - CLI tools.
 - **DPDK** - Kernel-bypass networking for high-performance packet processing.
 - **gRPC** - Communication framework for inter-component messaging.
-- **FlatBuffers** - [ACL configuration and per-rule counters](modules/acl/README.md#upgrading-the-acl-service).
-- **Protocol Buffers** - ACL metrics and the other services. Protobuf API compatibility policy: see [docs/proto-compatibility.md](docs/proto-compatibility.md).
+- **FlatBuffers** - [Gateway registry](docs/arch.md#upgrading-the-gateway-registry), [ACL](modules/acl/README.md#upgrading-the-acl-service), [metrics](docs/metrics.md) and [readiness](controlplane/gateway/readiness.md).
+- **Protocol Buffers** - The remaining services. Protobuf API compatibility policy: see [docs/proto-compatibility.md](docs/proto-compatibility.md).
 - **Meson** - Build system for core components.
 
 ## 🔧 Building & Requirements

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"github.com/siderolabs/grpc-proxy/proxy"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -16,7 +17,7 @@ import (
 
 	"github.com/yanet-platform/yanet2/controlplane/gateway"
 	"github.com/yanet-platform/yanet2/controlplane/internal/auth/core"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 )
 
 // fakeBackend is a test double for the Backend interface.
@@ -430,15 +431,18 @@ func TestBackendRegistry_LeaseReleaseIsIdempotent(t *testing.T) {
 	require.Equal(t, 1, b.CloseCount(), "releasing a lease twice must close once")
 }
 
+// registrationRequest builds the view normally decoded by the RPC transport.
+func registrationRequest(name, endpoint string) *ynfb.RegisterRequest {
+	builder := flatbuffers.NewBuilder(128)
+	request := ynfb.RegisterRequestT{Backend: &ynfb.BackendDescT{Name: name, Endpoint: endpoint}}
+	builder.Finish(request.Pack(builder))
+	return ynfb.GetRootAsRegisterRequest(builder.FinishedBytes(), 0)
+}
+
 func TestBackend_CloseIdempotent(t *testing.T) {
 	registry := gateway.NewBackendRegistry()
 	service := gateway.NewGatewayService(registry)
-	_, err := service.Register(t.Context(), &ynpb.RegisterRequest{
-		Backend: &ynpb.BackendDesc{
-			Name:     "svc.Foo",
-			Endpoint: "passthrough:x",
-		},
-	})
+	_, err := service.Register(t.Context(), registrationRequest("svc.Foo", "passthrough:x"))
 	require.NoError(t, err)
 
 	backend := getBackendEntry(t, registry, "svc.Foo").GetBackend()
@@ -734,9 +738,9 @@ func TestBackendRegistry_EvictStaleCutoffOlderThanAllEntriesRemovesNothing(t *te
 func TestBackendRegistry_RenewCannotArmSweeperAgainstSharedBackend(t *testing.T) {
 	reg := gateway.NewBackendRegistry()
 	shared := &fakeBackend{endpoint: "127.0.0.1:8080"}
-	mustRegister(t, reg, "controlplane.ynpb.v1.Gateway", shared, gateway.BackendKindBuiltin)
+	mustRegister(t, reg, "controlplane.ynfb.v1.Gateway", shared, gateway.BackendKindBuiltin)
 
-	ok := reg.Renew("controlplane.ynpb.v1.Gateway", "127.0.0.1:8080")
+	ok := reg.Renew("controlplane.ynfb.v1.Gateway", "127.0.0.1:8080")
 	require.True(t, ok)
 
 	after := time.Now().UTC()
@@ -745,7 +749,7 @@ func TestBackendRegistry_RenewCannotArmSweeperAgainstSharedBackend(t *testing.T)
 	require.Empty(t, evicted, "a builtin entry must never be evicted, even after a spoofed renewal")
 	require.False(t, shared.Closed(), "shared backend must not be closed")
 
-	entry := getBackendEntry(t, reg, "controlplane.ynpb.v1.Gateway")
+	entry := getBackendEntry(t, reg, "controlplane.ynfb.v1.Gateway")
 	require.Equal(t, gateway.BackendKindBuiltin, entry.Kind(), "entry must keep its original kind")
 }
 
@@ -781,12 +785,7 @@ func Test_GatewayService_Register_AlwaysExternal(t *testing.T) {
 	t.Cleanup(func() { _ = reg.Close() })
 	svc := gateway.NewGatewayService(reg)
 
-	_, err := svc.Register(t.Context(), &ynpb.RegisterRequest{
-		Backend: &ynpb.BackendDesc{
-			Name:     "svc.Test",
-			Endpoint: "passthrough:test-endpoint",
-		},
-	})
+	_, err := svc.Register(t.Context(), registrationRequest("svc.Test", "passthrough:test-endpoint"))
 	require.NoError(t, err)
 
 	entry := getBackendEntry(t, reg, "svc.Test")
@@ -816,9 +815,7 @@ func Test_GatewayService_Register_RejectsInProcessName(t *testing.T) {
 	mustRegister(t, reg, "svc.Foo", original, gateway.BackendKindInProcess)
 
 	svc := gateway.NewGatewayService(reg)
-	_, err := svc.Register(t.Context(), &ynpb.RegisterRequest{
-		Backend: &ynpb.BackendDesc{Name: "svc.Foo", Endpoint: "127.0.0.1:9001"},
-	})
+	_, err := svc.Register(t.Context(), registrationRequest("svc.Foo", "127.0.0.1:9001"))
 	require.Equal(t, codes.PermissionDenied, status.Code(err))
 
 	entry := getBackendEntry(t, reg, "svc.Foo")
@@ -867,9 +864,7 @@ func Test_GatewayService_Register_UnixEndpointRequiresPermission(t *testing.T) {
 			t.Cleanup(func() { _ = reg.Close() })
 			svc := gateway.NewGatewayService(reg, gateway.WithGatewayServiceAuthorizer(tc.authorizer))
 
-			_, err := svc.Register(t.Context(), &ynpb.RegisterRequest{
-				Backend: &ynpb.BackendDesc{Name: "svc.Foo", Endpoint: tc.endpoint},
-			})
+			_, err := svc.Register(t.Context(), registrationRequest("svc.Foo", tc.endpoint))
 			require.Equal(t, tc.wantCode, status.Code(err))
 
 			require.Equal(t, tc.wantQueried, len(tc.authorizer.methods) > 0)
@@ -888,8 +883,6 @@ func Test_GatewayService_Register_UnixEndpointOpenWithoutAuthorizer(t *testing.T
 	t.Cleanup(func() { _ = reg.Close() })
 	svc := gateway.NewGatewayService(reg)
 
-	_, err := svc.Register(t.Context(), &ynpb.RegisterRequest{
-		Backend: &ynpb.BackendDesc{Name: "svc.Foo", Endpoint: "/tmp/svc.sock"},
-	})
+	_, err := svc.Register(t.Context(), registrationRequest("svc.Foo", "/tmp/svc.sock"))
 	require.NoError(t, err)
 }

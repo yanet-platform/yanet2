@@ -1,11 +1,12 @@
-package ynpb_test
+package ynfb_test
 
 import (
 	"testing"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"github.com/stretchr/testify/require"
 
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 )
 
 // Test_RegisterRequest_Validate verifies that registration reports a missing
@@ -13,12 +14,12 @@ import (
 func Test_RegisterRequest_Validate(t *testing.T) {
 	cases := []struct {
 		name    string
-		request *ynpb.RegisterRequest
+		request *ynfb.RegisterRequestT
 		message string
 	}{
 		{
 			name:    "missing backend",
-			request: &ynpb.RegisterRequest{},
+			request: &ynfb.RegisterRequestT{},
 			message: "backend is required",
 		},
 		{
@@ -28,21 +29,21 @@ func Test_RegisterRequest_Validate(t *testing.T) {
 		},
 		{
 			name: "empty backend name",
-			request: &ynpb.RegisterRequest{Backend: &ynpb.BackendDesc{
+			request: &ynfb.RegisterRequestT{Backend: &ynfb.BackendDescT{
 				Endpoint: "passthrough:test-endpoint",
 			}},
 			message: "backend: name is required",
 		},
 		{
 			name: "empty backend endpoint",
-			request: &ynpb.RegisterRequest{Backend: &ynpb.BackendDesc{
+			request: &ynfb.RegisterRequestT{Backend: &ynfb.BackendDescT{
 				Name: "svc.Test",
 			}},
 			message: "backend: endpoint is required",
 		},
 		{
 			name: "valid backend",
-			request: &ynpb.RegisterRequest{Backend: &ynpb.BackendDesc{
+			request: &ynfb.RegisterRequestT{Backend: &ynfb.BackendDescT{
 				Name: "svc.Test", Endpoint: "passthrough:test-endpoint",
 			}},
 		},
@@ -50,7 +51,13 @@ func Test_RegisterRequest_Validate(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := tc.request.Validate()
+			var request *ynfb.RegisterRequest
+			if tc.request != nil {
+				builder := flatbuffers.NewBuilder(128)
+				builder.Finish(tc.request.Pack(builder))
+				request = ynfb.GetRootAsRegisterRequest(builder.FinishedBytes(), 0)
+			}
+			err := request.Validate()
 			if tc.message == "" {
 				require.NoError(t, err)
 			} else {
@@ -66,12 +73,12 @@ func Test_RegisterRequest_Validate(t *testing.T) {
 func Test_BackendDesc_Validate(t *testing.T) {
 	cases := []struct {
 		name    string
-		backend *ynpb.BackendDesc
+		backend *ynfb.BackendDescT
 		message string
 	}{
 		{
 			name:    "empty name",
-			backend: &ynpb.BackendDesc{Endpoint: "passthrough:test-endpoint"},
+			backend: &ynfb.BackendDescT{Endpoint: "passthrough:test-endpoint"},
 			message: "name is required",
 		},
 		{
@@ -81,36 +88,52 @@ func Test_BackendDesc_Validate(t *testing.T) {
 		},
 		{
 			name:    "empty endpoint",
-			backend: &ynpb.BackendDesc{Name: "svc.Test"},
+			backend: &ynfb.BackendDescT{Name: "svc.Test"},
 			message: "endpoint is required",
 		},
 		{
+			name:    "invalid UTF-8 in the service name",
+			backend: &ynfb.BackendDescT{Name: "\xff", Endpoint: ":9000"},
+			message: "name must be valid UTF-8",
+		},
+		{
+			name:    "invalid UTF-8 in the endpoint",
+			backend: &ynfb.BackendDescT{Name: "svc.Test", Endpoint: "/\xff"},
+			message: "endpoint must be valid UTF-8",
+		},
+		{
 			name:    "endpoint without port",
-			backend: &ynpb.BackendDesc{Name: "svc.Test", Endpoint: "127.0.0.1"},
+			backend: &ynfb.BackendDescT{Name: "svc.Test", Endpoint: "127.0.0.1"},
 			message: "endpoint: address 127.0.0.1: missing port in address",
 		},
 		{
 			name:    "endpoint as bare word",
-			backend: &ynpb.BackendDesc{Name: "svc.Test", Endpoint: "passthrough"},
+			backend: &ynfb.BackendDescT{Name: "svc.Test", Endpoint: "passthrough"},
 			message: "endpoint: address passthrough: missing port in address",
 		},
 		{
 			name:    "valid backend",
-			backend: &ynpb.BackendDesc{Name: "svc.Test", Endpoint: "passthrough:test-endpoint"},
+			backend: &ynfb.BackendDescT{Name: "svc.Test", Endpoint: "passthrough:test-endpoint"},
 		},
 		{
 			name:    "valid backend with empty host",
-			backend: &ynpb.BackendDesc{Name: "svc.Test", Endpoint: ":9000"},
+			backend: &ynfb.BackendDescT{Name: "svc.Test", Endpoint: ":9000"},
 		},
 		{
 			name:    "valid backend with absolute path endpoint",
-			backend: &ynpb.BackendDesc{Name: "svc.Test", Endpoint: "/run/module.sock"},
+			backend: &ynfb.BackendDescT{Name: "svc.Test", Endpoint: "/run/module.sock"},
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := tc.backend.Validate()
+			var backend *ynfb.BackendDesc
+			if tc.backend != nil {
+				builder := flatbuffers.NewBuilder(128)
+				builder.Finish(tc.backend.Pack(builder))
+				backend = ynfb.GetRootAsBackendDesc(builder.FinishedBytes(), 0)
+			}
+			err := backend.Validate()
 			if tc.message == "" {
 				require.NoError(t, err)
 			} else {

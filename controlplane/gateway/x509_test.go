@@ -1,6 +1,7 @@
 package gateway_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/base64"
@@ -63,7 +64,7 @@ func newX509AuthConfig(t *testing.T, ca *tlscert.CA) auth.Config {
 		"  groups:\n    - name: operators\n      permissions: [\"/*/*\"]\n"+
 		"  users:\n    - username: anonymous\n      permissions:\n"+
 		"        - \"/controlplane.ynpb.v1.AuthService/IntrospectToken\"\n"+
-		"        - \"/controlplane.ynpb.v1.Gateway/ListServices\"\n")
+		"        - \"/controlplane.ynfb.v1.Gateway/ListServices\"\n")
 	credentials := writeTestFile(t, "basic_auth.yaml", "credentials:\n"+
 		"  - username: alice\n    password_hash: "+string(hash)+"\n")
 
@@ -313,15 +314,14 @@ func Test_Gateway_X509_UntrustedCertificateFailsHandshake(t *testing.T) {
 	require.Equal(t, codes.Unavailable, status.Code(err))
 }
 
-// postUntilAnswered posts an empty JSON body to the given URL until the
-// gateway answers, returning the response with its body read out.
-func postUntilAnswered(t *testing.T, client *http.Client, url string) (*http.Response, []byte) {
+// postUntilAnswered retries until the HTTP gateway responds and reads its body.
+func postUntilAnswered(t *testing.T, client *http.Client, url, contentType string, payload []byte) (*http.Response, []byte) {
 	t.Helper()
 
 	var answer *http.Response
 	var body []byte
 	require.Eventually(t, func() bool {
-		response, err := client.Post(url, "application/json", strings.NewReader("{}"))
+		response, err := client.Post(url, contentType, bytes.NewReader(payload))
 		if err != nil {
 			return false
 		}
@@ -374,10 +374,7 @@ func Test_Gateway_HTTPS_RequestsClientCertificateOnlyForX509(t *testing.T) {
 				},
 				Timeout: 5 * time.Second,
 			}
-			url := "https://" + cfg.Server.HTTPEndpoint + "/api/controlplane.ynpb.v1.Gateway/ListServices"
-
-			response, body := postUntilAnswered(t, client, url)
-			require.Equal(t, http.StatusOK, response.StatusCode, string(body))
+			requireHTTPListServices(t, client, "https://"+cfg.Server.HTTPEndpoint)
 			require.Equal(t, tc.x509, requested.Load(), "whether the HTTPS listener asked for a client certificate")
 		})
 	}
@@ -443,7 +440,7 @@ func Test_Gateway_HTTPS_ClientCertificateBecomesPrincipal(t *testing.T) {
 			}
 			url := tc.origin + "/api" + ynpb.AuthService_IntrospectToken_FullMethodName
 
-			response, body := postUntilAnswered(t, httpClient, url)
+			response, body := postUntilAnswered(t, httpClient, url, "application/json", []byte("{}"))
 			require.Equal(t, http.StatusOK, response.StatusCode, string(body))
 			require.Equal(t, tc.http2, response.ProtoMajor == 2, "whether the call went over HTTP/2")
 
@@ -494,7 +491,7 @@ func Test_Gateway_HTTPS_ConnectionsShareTheLoopback(t *testing.T) {
 	}
 
 	// The first call opens the shared way into the loopback server.
-	response, body := postUntilAnswered(t, newClient(nil), url)
+	response, body := postUntilAnswered(t, newClient(nil), url, "application/json", []byte("{}"))
 	require.Equal(t, http.StatusOK, response.StatusCode, string(body))
 
 	for _, tc := range []struct {

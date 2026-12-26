@@ -10,7 +10,6 @@ workspace = true
 
 [dependencies]
 prost.workspace = true
-prost-types.workspace = true
 serde = { workspace = true, features = ["derive"] }
 tonic.workspace = true
 commonpb.workspace = true

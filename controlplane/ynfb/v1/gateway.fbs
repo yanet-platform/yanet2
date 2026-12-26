@@ -1,0 +1,61 @@
+namespace controlplane.ynfb.v1;
+
+rpc_service Gateway {
+  ListServices(ListServicesRequest):ListServicesResponse;
+  /// Stop retrying an unchanged registration after InvalidArgument,
+  /// Unauthenticated or PermissionDenied from the gateway. This contract
+  /// does not cover transport or framework errors.
+  Register(RegisterRequest):RegisterResponse;
+}
+
+table ListServicesRequest {}
+
+table BackendDesc {
+  /// Fully qualified gRPC service name.
+  name:string;
+  endpoint:string;
+}
+
+enum BackendKind:int {
+  BACKEND_KIND_UNSPECIFIED = 0,
+  /// Shares the gateway's gRPC server.
+  BACKEND_KIND_BUILTIN = 1,
+  /// Runs in the gateway process with its own listener.
+  BACKEND_KIND_IN_PROCESS = 2,
+  /// Runs in a separate process and renews its registration periodically.
+  BACKEND_KIND_EXTERNAL = 3
+}
+
+/// Seconds since the Unix epoch and the fractional part of the second.
+struct Timestamp {
+  seconds:long;
+  nanos:int;
+}
+
+table RegisteredBackend {
+  backend:BackendDesc;
+  /// Only external backends refresh this timestamp on a heartbeat.
+  last_seen_at:Timestamp;
+  kind:BackendKind;
+}
+
+table ListServicesResponse {
+  services:[RegisteredBackend];
+}
+
+enum RegistrationStatus:int {
+  REGISTRATION_STATUS_UNSPECIFIED = 0,
+  REGISTRATION_STATUS_REGISTERED = 1,
+  /// The service renewed the same endpoint.
+  REGISTRATION_STATUS_RENEWED = 2,
+  /// The endpoint changed.
+  REGISTRATION_STATUS_UPDATED = 3
+}
+
+table RegisterRequest {
+  backend:BackendDesc;
+}
+
+table RegisterResponse {
+  status:RegistrationStatus;
+}

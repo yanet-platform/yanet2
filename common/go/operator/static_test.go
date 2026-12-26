@@ -21,6 +21,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	readinessfb "github.com/yanet-platform/yanet2/common/readinessfb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
 )
@@ -28,7 +29,7 @@ import (
 // fakeGateway accepts registrations, records pipeline updates as the module
 // config stand-in, and holds functions the way the real gateway does.
 type fakeGateway struct {
-	ynpb.UnimplementedGatewayServer
+	ynfb.UnimplementedGatewayServer
 
 	mu        sync.Mutex
 	pipelines []*ynpb.UpdatePipelineRequest
@@ -37,9 +38,9 @@ type fakeGateway struct {
 
 func (m *fakeGateway) Register(
 	ctx context.Context,
-	req *ynpb.RegisterRequest,
-) (*ynpb.RegisterResponse, error) {
-	return &ynpb.RegisterResponse{Status: ynpb.RegistrationStatus_REGISTRATION_STATUS_REGISTERED}, nil
+	req *ynfb.RegisterRequest,
+) (*xgrpc.FlatBuffer[ynfb.RegisterResponse], error) {
+	return ynfb.NewRegisterResponse(ynfb.RegistrationStatusREGISTRATION_STATUS_REGISTERED), nil
 }
 
 // pipelineServer records every pipeline update the fake gateway receives.
@@ -110,7 +111,7 @@ func startFakeGateway(t *testing.T) (*fakeGateway, string) {
 	require.NoError(t, err)
 
 	server := grpc.NewServer()
-	ynpb.RegisterGatewayServer(server, gateway)
+	ynfb.RegisterGatewayServer(server, gateway)
 	ynpb.RegisterPipelineServiceServer(server, &pipelineServer{gateway: gateway})
 	ynpb.RegisterFunctionServiceServer(server, &functionServer{gateway: gateway})
 	go func() { _ = server.Serve(listener) }()

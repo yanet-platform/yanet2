@@ -17,7 +17,6 @@ import (
 	metricsfb "github.com/yanet-platform/yanet2/common/metricsfb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/gateway"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 )
 
 const largeCounter uint64 = 1<<53 + 1
@@ -93,17 +92,17 @@ func Test_NewGateway_PortMetricsServiceReachable(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
 
-	registered := ynpb.NewGatewayClient(conn)
-	kinds := map[string]ynpb.BackendKind{}
+	registered := ynfb.NewGatewayClient(conn)
+	kinds := map[string]ynfb.BackendKind{}
 	require.Eventually(t, func() bool {
-		response, listErr := registered.ListServices(t.Context(), &ynpb.ListServicesRequest{})
+		response, listErr := registered.ListServices(t.Context(), ynfb.NewListServicesRequest())
 		if listErr != nil {
 			return false
 		}
 
-		kinds = map[string]ynpb.BackendKind{}
-		for _, entry := range response.GetServices() {
-			kinds[entry.GetBackend().GetName()] = entry.GetKind()
+		kinds = map[string]ynfb.BackendKind{}
+		for _, entry := range response.UnPack().Services {
+			kinds[entry.Backend.Name] = entry.Kind
 		}
 
 		_, seen := kinds[ynfb.PortMetricsService_ServiceDesc.ServiceName]
@@ -112,7 +111,7 @@ func Test_NewGateway_PortMetricsServiceReachable(t *testing.T) {
 
 	require.Equal(
 		t,
-		ynpb.BackendKind_BACKEND_KIND_BUILTIN,
+		ynfb.BackendKindBACKEND_KIND_BUILTIN,
 		kinds[ynfb.PortMetricsService_ServiceDesc.ServiceName],
 	)
 
