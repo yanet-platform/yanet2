@@ -25,6 +25,8 @@
 #include "objects/fwstate/api/fwstate_map_v6_object.h"
 
 #include "filter_lookup.h"
+#include "graph.h"
+#include "graph_config.h"
 
 struct acl_module {
 	struct module module;
@@ -83,11 +85,14 @@ acl_family_state(const struct acl_prepared *prepared, uint8_t family) {
 	}
 }
 
-static void
-acl_handle_packets(
+// Each handler specializes the batch loop at compile time. The context
+// selects the handler once, before it reaches any worker.
+static inline __attribute__((always_inline)) void
+acl_handle(
 	struct dp_worker *dp_worker,
 	struct module_ectx *module_ectx,
-	struct packet_front *packet_front
+	struct packet_front *packet_front,
+	bool graph
 ) {
 	struct acl_module_config *acl_config = container_of(
 		module_ectx->abs_cp_module, struct acl_module_config, cp_module
@@ -162,14 +167,18 @@ acl_handle_packets(
 			++family->count;
 		}
 
-		// The family filters share their core classification: the core
-		// classes are computed once per family batch, the plain
-		// protocol and fragment suffixes are evaluated on their own
-		// and combined with the core classes through the joints of the
-		// final filters. The protocol paths combine the classes of
-		// their transport attributes with the core classes the same
-		// way.
-		if (ip4.count != 0) {
+		// Each family looks up the addresses once per batch. The table
+		// paths share the resulting core classes across protocols.
+		if (ip4.count != 0 && graph) {
+			acl_lookup_addresses4(prepared, &ip4);
+			acl_classify_graph(
+				&prepared->graph4,
+				&acl_config->classifier_core4.ipproto_attr,
+				&acl_config->classifier_ports4,
+				&ip4,
+				rules
+			);
+		} else if (ip4.count != 0) {
 			acl_classify_core4(
 				&acl_config->classifier_core4, prepared, &ip4
 			);
@@ -205,7 +214,16 @@ acl_handle_packets(
 			);
 		}
 
-		if (ip6.count != 0) {
+		if (ip6.count != 0 && graph) {
+			acl_lookup_addresses6(prepared, &ip6);
+			acl_classify_graph(
+				&prepared->graph6,
+				&acl_config->classifier_core6.ipproto_attr,
+				&acl_config->classifier_ports6,
+				&ip6,
+				rules
+			);
+		} else if (ip6.count != 0) {
 			acl_classify_core6(
 				&acl_config->classifier_core6, prepared, &ip6
 			);
@@ -392,12 +410,29 @@ acl_handle_packets(
 	}
 }
 
-// Fill the execution context's prepared buffer for the worker that runs
-// the context: the counters, the state table links, the classes that hold
-// for every packet of the context, the rows of the joints and the roots of
-// the network trees. An unknown worker links no stash, so no sync record is
-// written on that context. The module's commit has checked every table and
-// tree by then, so none can refuse the context.
+static void
+acl_handle_packets(
+	struct dp_worker *dp_worker,
+	struct module_ectx *module_ectx,
+	struct packet_front *packet_front
+) {
+	acl_handle(dp_worker, module_ectx, packet_front, false);
+}
+
+static void
+acl_handle_graph(
+	struct dp_worker *dp_worker,
+	struct module_ectx *module_ectx,
+	struct packet_front *packet_front
+) {
+	acl_handle(dp_worker, module_ectx, packet_front, true);
+}
+
+// Bind the packet handler and prepare its counters, state links and lookups.
+//
+// The device class holds for every packet of the context. It selects a
+// device-specific graph root or a row of the middle joint for each family.
+// An unknown worker links no stash and writes no sync records.
 static int
 acl_module_commit_ectx(
 	struct module_ectx *module_ectx, struct cp_module *cp_module
@@ -486,6 +521,34 @@ acl_module_commit_ectx(
 		&acl_config->classifier_core4;
 	const struct acl_classifier_core6 *core6 =
 		&acl_config->classifier_core6;
+	prepared->src4 = classify_net4_root_of(&core4->net4_src_attr);
+	prepared->dst4 = classify_net4_root_of(&core4->net4_dst_attr);
+	prepared->src6 = classify_net6_roots_of(&core6->net6_src_attr);
+	prepared->dst6 = classify_net6_roots_of(&core6->net6_dst_attr);
+
+	uint32_t device_id = module_ectx->module_device_id;
+	prepared->l2_rule = vline_get(
+		(struct vline *)&acl_config->filter_l2.rule_map,
+		acl_lookup_device(
+			&acl_config->classifier_l2.dev_attr, device_id
+		)
+	);
+	if (acl_config->graph4.words.elem_len != 0) {
+		acl_graph_prepare(
+			&prepared->graph4,
+			&acl_config->graph4.words,
+			acl_lookup_device(&core4->dev_attr, device_id)
+		);
+		acl_graph_prepare(
+			&prepared->graph6,
+			&acl_config->graph6.words,
+			acl_lookup_device(&core6->dev_attr, device_id)
+		);
+		module_ectx->handler = acl_handle_graph;
+		return 0;
+	}
+
+	module_ectx->handler = acl_handle_packets;
 	const struct acl_filter_ip4 *filter4 = &acl_config->filter_ip4;
 	const struct acl_filter_ip6 *filter6 = &acl_config->filter_ip6;
 	// The TCP vacuous joint of a ruleset without vacuous port rules is
@@ -532,23 +595,6 @@ acl_module_commit_ectx(
 			rule_table_rows(&acl_config->filter_ip6_icmp.root_joint
 			),
 	};
-	prepared->src4 = classify_net4_root_of(&core4->net4_src_attr);
-	prepared->dst4 = classify_net4_root_of(&core4->net4_dst_attr);
-	prepared->src6 = classify_net6_roots_of(&core6->net6_src_attr);
-	prepared->dst6 = classify_net6_roots_of(&core6->net6_dst_attr);
-
-	// The device attribute is one class for the whole context, so the
-	// filters read everything that follows from it alone once here:
-	// the rule of the rules without networks, the row of the middle
-	// joint of each family core, and the fragment classes of each
-	// family, which no attribute of the context varies.
-	uint32_t device_id = module_ectx->module_device_id;
-	prepared->l2_rule = vline_get(
-		(struct vline *)&acl_config->filter_l2.rule_map,
-		acl_lookup_device(
-			&acl_config->classifier_l2.dev_attr, device_id
-		)
-	);
 	const struct value_rows mid4 = value_table_rows(&core4->mid_joint);
 	const struct value_rows mid6 = value_table_rows(&core6->mid_joint);
 	prepared->mid4_row = value_rows_row(
@@ -618,19 +664,44 @@ acl_module_check(const struct acl_module_config *config) {
 			return rc;
 		}
 	}
-	int rc = classify_net4_check(&config->classifier_core4.net4_src_attr);
+	const struct acl_classifier_core4 *core4 = &config->classifier_core4;
+	const struct acl_classifier_core6 *core6 = &config->classifier_core6;
+
+	// Both families share one handler. Each family must supply exactly
+	// one of a graph and an RFC network joint.
+	bool graph4 = config->graph4.words.elem_len != 0;
+	bool graph6 = config->graph6.words.elem_len != 0;
+	if (graph4 != graph6) {
+		return -EINVAL;
+	}
+	bool joint4 = core4->nets_joint.values.elem_len != 0;
+	bool joint6 = core6->nets_joint.values.elem_len != 0;
+	if (graph4 == joint4 || graph6 == joint6) {
+		return -EINVAL;
+	}
+	if (graph4) {
+		int rc = acl_graph_check(&config->graph4.words);
+		if (rc != 0) {
+			return rc;
+		}
+		rc = acl_graph_check(&config->graph6.words);
+		if (rc != 0) {
+			return rc;
+		}
+	}
+	int rc = classify_net4_check(&core4->net4_src_attr);
 	if (rc != 0) {
 		return rc;
 	}
-	rc = classify_net4_check(&config->classifier_core4.net4_dst_attr);
+	rc = classify_net4_check(&core4->net4_dst_attr);
 	if (rc != 0) {
 		return rc;
 	}
-	rc = classify_net6_check(&config->classifier_core6.net6_src_attr);
+	rc = classify_net6_check(&core6->net6_src_attr);
 	if (rc != 0) {
 		return rc;
 	}
-	return classify_net6_check(&config->classifier_core6.net6_dst_attr);
+	return classify_net6_check(&core6->net6_dst_attr);
 }
 
 static int

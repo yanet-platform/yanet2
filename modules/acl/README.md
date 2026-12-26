@@ -62,6 +62,49 @@ module's `rx`, `tx`, `drop` and `reschedule` totals, and
 the compile time and rule counts of each configuration. `GetMetricsRules`
 and `GetRulesCounters` serve the per-rule counters.
 
+### Classifier
+
+The control plane setting `modules.acl.classifier` selects one classifier
+for all ACLs of the service and both IP families. It defaults to `rfc`.
+To build a decision graph, set it to `dag`.
+
+```yaml
+modules:
+  acl:
+    instance_id: 0
+    classifier: dag
+```
+
+Both classifiers return the first matching rule. `rfc` materializes the
+intermediate joins. `dag` compiles the answers into a graph for each IP
+family. The dataplane binds the packet handler when it publishes the
+configuration.
+
+The graph has four logical steps. The device, protocol and source port
+select a row of destination ports. Each port selects a row of destination
+addresses. Each destination selects a row of source addresses. The source
+address selects the original rule index or a miss.
+
+One rule can contribute several alternatives. For example, an ICMP type
+and a TCP port can lead to the same rule. At the destination port and
+destination address steps, the compiler computes the wildcard answer
+once per row. It combines that answer with each class-specific answer
+by taking the earlier rule for every remaining combination of fields.
+Identical pages are stored once.
+
+Address classes use 32-bit indices. Each address lookup selects a page
+with the upper bits and a slot with the low byte. Device, protocol and
+port fields support up to 65,536 classes each.
+
+Each family has a 1 GiB build budget for graph words, cache keys and
+values, the initial alternative indices, per-class candidate lists and
+workspace proportional to the address class counts. Input rules and
+their class sets, leaf classifiers, fixed-size scratch buffers, wildcard
+lists and allocator overhead use additional memory.
+
+A failed graph build rejects the update and leaves the previous
+generation active. There is no automatic switch to RFC.
+
 ### Rule kinds and empty sets
 
 Every rule must declare its kind. The first matching rule wins across all
