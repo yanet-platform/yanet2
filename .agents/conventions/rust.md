@@ -14,7 +14,9 @@ Loaded by path in Claude Code and on demand elsewhere, for the agent writing or 
 - Proto compilation needs `protobuf-compiler` in CI.
 - **Proto crates**: tonic-include crates expose `pub mod pb`, never `pub mod <crate>`; consume shared `common/rust/` crates through `extern_path`.
 - **Orphan rule**: never implement a foreign trait for a foreign type. Give the CLI a local enum/wrapper, implement the foreign trait there, then `From<Local> for Foreign`; free functions are not a substitute.
-- **Visibility**: avoid `pub(crate)`; items are `pub` or private. Conceptual type API methods are `pub`, even in binaries.
+- **Visibility**: keep modules and fields private by default. Give each type a small `pub` API for its operations; re-export only what callers need. Do not use `pub(crate)` or `pub(super)` to share internals or widen visibility for tests.
+- **Source layout**: keep a type and its implementations together. Put inherent implementations immediately after the declaration, then trait implementations. Import children with `self::`, other items in the same crate with `crate::`. Keep private tests under their owner.
+- **Layout expressions**: use `core::mem::size_of`, `core::mem::align_of` and `core::mem::offset_of!` at the call site instead of importing them. Where a crate denies redundant qualification, use the prelude names for size and alignment.
 - **Wire vs domain types**: parse and check invariants in the domain type; wire types get `From<Domain>` and use `TryFrom` only when fallible. Confirm module-specific validation (ACL permits non-contiguous masks, forward/decap do not) before generalising.
 - **`Display`/`Serialize`**: own types implement `Display`; `Serialize` uses `serializer.collect_str(self)`. Never blanket-derive `Serialize` for a proto module with a manual implementation.
 - **`fmt` imports**: `use core::fmt::{self, Display, Formatter};` with explicit `Result<(), fmt::Error>` (not `fmt::Result` alias).
@@ -38,3 +40,13 @@ Loaded by path in Claude Code and on demand elsewhere, for the agent writing or 
   change first. Do not propagate those bounds into enclosing structs.
 - **Struct literals**: follow declaration order, including generated protos; rustfmt/clippy do not check this.
 - **Tests**: follow `.agents/conventions/tests.md` (naming `fn test_<what_to_test>_<case>`, one-brief `verifies that` doc comment, self-describing `#[case]` names). Reference: `objects/ring/cli/src/printer.rs`.
+
+## Dataplane modules
+
+- Keep `dataplane/src/lib.rs` short. Declare the module and its immutable configuration there, normally as one `#[repr(C)]` type implementing `Module` with `type Config = Self`. Keep SDK preparation and batch ownership in the adapter. Put classification, packet parsing, counters and actions with their owners in `src/`, not in the crate root.
+- Resolve placement-specific state in `prepare`, not per packet. Name the usable view `XView`; add `XViewPrepared` only if a separate value must be opened or bound. Avoid a layer that only forwards calls.
+- Put registration in `dataplane/examples/`. Select the target with `[[example]]` and `required-features`, without a `path` override. Use `staticlib` for a built-in worker. For a loadable `cdylib`, use `<name>_dp.rs` so Cargo produces the loader's required `lib<name>_dp.so` filename. Both use the same library code as host tests.
+- Put the DWARF root and constants in a sibling `layout/` crate with `Cargo.toml`, `src/main.rs` and `meson.build`, not in `dataplane/src/bin/`. Generate Go views from the actual Rust configuration using the worker's target and profile. Do not maintain a second C layout.
+- Set `unsafe_code = "forbid"` in each module crate's Cargo lints, including the layout crate, so the rule covers examples and tests too. Keep reusable unsafe boundaries in the SDK behind safe operations. Do not relax safety or specialize by burst size to improve a benchmark.
+- Deny missing docs, raw borrows via references and wildcard enum arms. In the packet path, forbid `std` where `core` suffices, indexing and slicing that can panic, explicit panics, `unwrap`, `expect`, `unreachable!` and `unimplemented!`.
+- Deny unused crate dependencies per target. When only a registration example needs the optional plugin runtime, check the library without the plugin feature (`cargo clippy --lib -- -D unused_crate_dependencies`) and lint the example separately with its feature and profile. Do not add dummy imports.
