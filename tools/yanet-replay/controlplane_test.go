@@ -37,7 +37,7 @@ import (
 	"github.com/yanet-platform/yanet2/modules/decap/controlplane"
 	decapfb "github.com/yanet-platform/yanet2/modules/decap/controlplane/decapfb/v1"
 	"github.com/yanet-platform/yanet2/modules/dscp/controlplane"
-	dscppb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscppb/v1"
+	dscpfb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpfb/v1"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
 	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
@@ -221,8 +221,8 @@ var moduleBuilders = map[string]moduleBuilder{
 	"dscp": func(owner *agent.Agent, deliver cpconfig.Deliver, _ buildOptions) *moduleService {
 		service := dscp.NewDscpService(dscp.NewBackend(owner, cpconfig.WithDelivery(deliver)))
 		return newModuleService("dscp",
-			registration{dscppb.DscpService_ServiceDesc.ServiceName, func(server *grpc.Server) {
-				dscppb.RegisterDscpServiceServer(server, service)
+			registration{dscpfb.DscpService_ServiceDesc.ServiceName, func(server *grpc.Server) {
+				dscpfb.RegisterDscpServiceServer(server, service)
 			}},
 		)
 	},

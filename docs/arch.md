@@ -198,6 +198,28 @@ networks. Recapture [snapshots](../tools/README.md) containing
 `configs/decap/*.json`. Keep the previous clients, gateway, operator
 configuration and snapshots together for rollback.
 
+## Upgrading DSCP clients
+
+Upgrade the control plane, gateway, generic operator, CLI and snapshot
+tools together. In external clients, access policies and generic operator
+method paths, replace `modules.dscp.controlplane.dscppb.v1.DscpService`
+with `modules.dscp.controlplane.dscpfb.v1.DscpService`.
+[All four methods](../modules/dscp/controlplane/dscpfb/v1/dscp.fbs)
+require `application/grpc+flatbuffers` over gRPC and `application/flatbuffers`
+over HTTP. Use the built-in schema or replace an external descriptor set
+with the matching `dscp.bfbs`. The [YAML keys and CIDR lists](../modules/dscp/README.md)
+stay the same.
+
+The retired `AddPrefixes`, `RemovePrefixes` and `SetDscpMarking` calls
+previously returned `Unimplemented`. Use `UpdateConfig` with the complete
+source and destination sets and the desired marking. Omitted settings
+revert to their defaults.
+
+Check the result with `ync dscp list` and `ync dscp show --name <name>`.
+Recapture [snapshots](../tools/README.md) containing `configs/dscp/*.json`.
+For rollback, keep the old binaries, operator configuration and snapshots
+together.
+
 ## Rebuilding Go clients
 
 When rebuilding an existing checkout, remove the obsolete Go bindings
@@ -221,6 +243,7 @@ rm -f devices/vxlan/controlplane/vxlanpb/v1/vxlan.pb.go devices/vxlan/controlpla
 rm -f devices/trafgen/controlplane/trafgenpb/v1/trafgen.pb.go devices/trafgen/controlplane/trafgenpb/v1/trafgen_grpc.pb.go
 rm -f modules/blackhole/controlplane/blackholepb/v1/blackhole.pb.go modules/blackhole/controlplane/blackholepb/v1/blackhole_grpc.pb.go
 rm -f modules/decap/controlplane/decappb/v1/decap.pb.go modules/decap/controlplane/decappb/v1/decap_grpc.pb.go
+rm -f modules/dscp/controlplane/dscppb/v1/dscp.pb.go modules/dscp/controlplane/dscppb/v1/dscp_grpc.pb.go
 rm -f operators/pipeline/operatorpb/v1/operator.pb.go operators/pipeline/operatorpb/v1/operator_grpc.pb.go
 make proto-go flatbuffers-go
 ```

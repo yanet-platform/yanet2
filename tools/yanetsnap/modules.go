@@ -16,7 +16,7 @@ import (
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	blackholefb "github.com/yanet-platform/yanet2/modules/blackhole/controlplane/blackholefb/v1"
 	decapfb "github.com/yanet-platform/yanet2/modules/decap/controlplane/decapfb/v1"
-	dscppb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscppb/v1"
+	dscpfb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpfb/v1"
 	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
 	fwstatepb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
 	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
@@ -118,16 +118,11 @@ var moduleKinds = Modules{
 			return unrduppb.NewUnrdupServiceClient(connection).UpdateConfig(ctx, request)
 		},
 	),
-	"dscp": showUpdate(
-		dscppb.DscpService_ServiceDesc.ServiceName, orderDSCP, "name",
-		func(name string) *dscppb.ShowConfigRequest { return &dscppb.ShowConfigRequest{Name: name} },
-		func(connection grpc.ClientConnInterface, ctx context.Context, request *dscppb.ShowConfigRequest) (*dscppb.ShowConfigResponse, error) {
-			return dscppb.NewDscpServiceClient(connection).ShowConfig(ctx, request)
-		},
-		func(connection grpc.ClientConnInterface, ctx context.Context, request *dscppb.UpdateConfigRequest) (*dscppb.UpdateConfigResponse, error) {
-			return dscppb.NewDscpServiceClient(connection).UpdateConfig(ctx, request)
-		},
-	),
+	"dscp": {
+		Service:     dscpfb.DscpService_ServiceDesc.ServiceName,
+		Order:       orderDSCP,
+		FlatBuffers: dscpModule{},
+	},
 	"decap": {
 		Service:     decapfb.DecapService_ServiceDesc.ServiceName,
 		Order:       orderDecap,

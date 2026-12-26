@@ -98,7 +98,6 @@ testpkg:devices/trafgen/controlplane/service_test.go:trafgen:1  # legacy: migrat
 testpkg:devices/vlan/controlplane/service_test.go:vlan:1  # legacy: migrate to the external test package
 testpkg:modules/blackhole/controlplane/service_test.go:blackhole:1  # legacy: migrate to the external test package
 testpkg:modules/decap/controlplane/service_test.go:decap:1  # legacy: migrate to the external test package
-testpkg:modules/dscp/controlplane/service_test.go:dscp:1  # legacy: migrate to the external test package
 testpkg:modules/fwstate/controlplane/fwstatepb/v1/convert_test.go:fwstatepb:1  # legacy: migrate to the external test package
 testpkg:modules/fwstate/controlplane/fwstatepb/v1/fwstate_test.go:fwstatepb:1  # legacy: migrate to the external test package
 testpkg:modules/fwstate/controlplane/metrics_test.go:fwstate:1  # legacy: migrate to the external test package

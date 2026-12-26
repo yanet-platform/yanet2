@@ -15,14 +15,12 @@ import (
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	commonoperator "github.com/yanet-platform/yanet2/common/go/operator"
-	dscppb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscppb/v1"
 	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 	"github.com/yanet-platform/yanet2/operators/generic/operator"
 )
 
 const (
 	routeMPLSCreateMethod = "modules.route_mpls.controlplane.routemplspb.v1.RouteMPLSService/CreateConfig"
-	dscpUpdateMethod      = "modules.dscp.controlplane.dscppb.v1.DscpService/UpdateConfig"
 	// unlinkedUpdateMethod is the method of a module that only its
 	// descriptor set describes.
 	unlinkedUpdateMethod = "operators.generic.operator.unlinkedpb.UnlinkedService/UpdateConfig"
@@ -130,73 +128,26 @@ rules:
 	require.Equal(t, "10.0.0.0/8", tunnel.GetRules()[0].GetPrefix().AsLogValue())
 }
 
-// Test_LoadRequest_IgnoresUnknownKeys verifies that newer module fields
-// do not prevent an operator from publishing the fields it understands.
-func Test_LoadRequest_IgnoresUnknownKeys(t *testing.T) {
-	path := writeModuleConfig(t, `
-name: dscp0
-future: true
-config:
-  prefixes4: [192.0.2.0/24]
-  future: {prefixes: [198.51.100.0/24]}
-  dscp_config: {flag: 2, mark: 46, future: null}
-`)
-	request, err := operator.LoadRequest(dscpUpdateMethod, path, nil)
-	require.NoError(t, err)
-	dscp := request.(*dscppb.UpdateConfigRequest)
-	require.Equal(t, "dscp0", dscp.GetName())
-	require.Len(t, dscp.GetConfig().GetDestinationPrefixes4(), 1)
-	require.Equal(t, "192.0.2.0/24", dscp.GetConfig().GetDestinationPrefixes4()[0].AsLogValue())
-	require.Equal(t, uint32(2), dscp.GetConfig().GetDscpConfig().GetFlag())
-	require.Equal(t, uint32(46), dscp.GetConfig().GetDscpConfig().GetMark())
-}
-
-// Test_LoadRequest_DescriptorSetMatchesLinkedTypes verifies that a request
-// decoded through its module's descriptor set equals, byte for byte, the
-// one the linked types decode, with address types, a config with a JSON
-// form of its own and unknown keys at every depth.
+// Test_LoadRequest_DescriptorSetMatchesLinkedTypes verifies that both
+// decoders preserve CIDR strings and ignore unknown keys at each depth.
 func Test_LoadRequest_DescriptorSetMatchesLinkedTypes(t *testing.T) {
-	cases := []struct {
-		name     string
-		method   string
-		request  proto.Message
-		document string
-	}{
-		{
-			name:     "route-mpls",
-			method:   routeMPLSCreateMethod,
-			request:  &routemplspb.CreateConfigRequest{},
-			document: "name: tunnel0\nfuture: 1\nrules: [{prefix: 10.0.0.0/8}, {prefix: 2001:db8::/32}]\n",
-		},
-		{
-			name:    "dscp",
-			method:  dscpUpdateMethod,
-			request: &dscppb.UpdateConfigRequest{},
-			document: `
-name: dscp0
+	path := writeModuleConfig(t, `
+name: tunnel0
 future: true
-config:
-  prefixes4: [192.0.2.0/24]
-  future: {prefixes: [198.51.100.0/24]}
-  dscp_config: {flag: 2, mark: 46, future: null}
-`,
-		},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			path := writeModuleConfig(t, c.document)
-			module := protodesc.ToFileDescriptorProto(c.request.ProtoReflect().Descriptor().ParentFile())
+rules:
+  - prefix: 10.0.0.0/8
+    future: 1
+  - prefix: 2001:db8::/32
+    nexthop: {weight: 1, future: null}
+`)
+	module := protodesc.ToFileDescriptorProto((&routemplspb.CreateConfigRequest{}).ProtoReflect().Descriptor().ParentFile())
+	linked, err := operator.LoadRequest(routeMPLSCreateMethod, path, nil)
+	require.NoError(t, err)
+	described, err := operator.LoadRequest(routeMPLSCreateMethod, path, loadDescriptorSet(t, module))
+	require.NoError(t, err)
 
-			linked, err := operator.LoadRequest(c.method, path, nil)
-			require.NoError(t, err)
-			described, err := operator.LoadRequest(c.method, path, loadDescriptorSet(t, module))
-			require.NoError(t, err)
-
-			_, ok := described.(*dynamicpb.Message)
-			require.True(t, ok, "got %T", described)
-			require.Equal(t, deterministic(t, linked), deterministic(t, described))
-		})
-	}
+	require.IsType(t, &dynamicpb.Message{}, described)
+	require.Equal(t, deterministic(t, linked), deterministic(t, described))
 }
 
 // Test_LoadRequest_DecodesRequestOfUnlinkedModule verifies that a module
@@ -232,22 +183,19 @@ func Test_LoadRequest_RefusesWrongKindThroughDescriptorSet(t *testing.T) {
 // module's set has for an older binary, is refused with the field named
 // rather than published without it.
 func Test_LoadRequest_RefusesJSONFormOlderThanTheSet(t *testing.T) {
-	module := protodesc.ToFileDescriptorProto((&dscppb.UpdateConfigRequest{}).ProtoReflect().Descriptor().ParentFile())
-	for _, message := range module.GetMessageType() {
-		if message.GetName() == "Config" {
-			message.Field = append(message.Field, &descriptorpb.FieldDescriptorProto{
-				Name:   new("future_prefixes"),
-				Number: proto.Int32(99),
-				Label:  descriptorpb.FieldDescriptorProto_LABEL_REPEATED.Enum(),
-				Type:   descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
-			})
-		}
-	}
-	path := writeModuleConfig(t, "name: dscp0\nconfig:\n  prefixes4: [192.0.2.0/24]\n")
+	address := protodesc.ToFileDescriptorProto((&commonpb.IPAddress{}).ProtoReflect().Descriptor().ParentFile())
+	message := address.GetMessageType()[0]
+	message.Field = append(message.Field, &descriptorpb.FieldDescriptorProto{
+		Name:   new("zone"),
+		Number: proto.Int32(99),
+		Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+		Type:   descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+	})
+	path := writeModuleConfig(t, "source: 192.0.2.1\n")
 
-	_, err := operator.LoadRequest(dscpUpdateMethod, path, loadDescriptorSet(t, module))
+	_, err := operator.LoadRequest(unlinkedUpdateMethod, path, loadDescriptorSet(t, unlinkedModule(), address))
 
-	require.ErrorContains(t, err, "the JSON form of modules.dscp.controlplane.dscppb.v1.Config in this binary "+
-		"does not read field modules.dscp.controlplane.dscppb.v1.Config.future_prefixes of the descriptor set")
-	require.ErrorContains(t, err, `within "/config"`)
+	require.ErrorContains(t, err, "the JSON form of common.commonpb.v1.IPAddress in this binary "+
+		`does not read field common.commonpb.v1.IPAddress.zone of the descriptor set within "/source"`,
+	)
 }

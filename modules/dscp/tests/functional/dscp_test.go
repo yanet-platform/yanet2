@@ -3,8 +3,6 @@ package dscp_test
 import (
 	"net"
 	"net/netip"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -17,9 +15,12 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/filter"
+	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
+	"github.com/yanet-platform/yanet2/common/go/xflatbuffers/dynamic"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
@@ -28,10 +29,9 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	dscp "github.com/yanet-platform/yanet2/modules/dscp/controlplane"
-	dscppb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscppb/v1"
+	dscpfb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpfb/v1"
 	"github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpshm"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
-	"github.com/yanet-platform/yanet2/operators/generic/operator"
 	"github.com/yanet-platform/yanet2/tests/functional/framework"
 )
 
@@ -469,15 +469,16 @@ func Test_DSCP_ResultsSurviveNextRound(t *testing.T) {
 func setupDSCPYAMLHarness(t *testing.T, document string) *nativetest.Dataplane {
 	t.Helper()
 
-	path := filepath.Join(t.TempDir(), "dscp.yaml")
-	require.NoError(t, os.WriteFile(path, []byte(document), 0o600))
-	message, err := operator.LoadRequest(
-		"modules.dscp.controlplane.dscppb.v1.DscpService/UpdateConfig",
-		path,
-		nil,
-	)
+	schema, err := dynamic.Parse([]byte(dscpfb.DscpService_BinarySchema))
 	require.NoError(t, err)
-	request := message.(*dscppb.UpdateConfigRequest)
+	method, err := schema.Lookup(dscpfb.DscpService_UpdateConfig_FullMethodName)
+	require.NoError(t, err)
+	require.NotNil(t, method)
+	values, err := xcfg.DecodeDocument([]byte(document))
+	require.NoError(t, err)
+	builder, err := method.Build(values.(map[string]any))
+	require.NoError(t, err)
+	request := fbtest.Receive(xgrpc.TakeFlatBuffer[dscpfb.UpdateConfigRequest](builder))
 	require.NoError(t, request.Validate())
 	harness, owner := newDSCPHarness(t)
 	service := newDSCPService(harness, owner)
@@ -738,21 +739,16 @@ func newDSCPService(harness *nativetest.Dataplane, owner *agent.Agent) *dscp.Dsc
 
 // updateRequest returns the request replacing the configuration name with
 // one marking the destinations 1.1.0.0/32 and 1:2:3:4::/64.
-func updateRequest(t *testing.T, name string, flag, mark uint32) *dscppb.UpdateConfigRequest {
+func updateRequest(t *testing.T, name string, flag, mark uint32) *dscpfb.UpdateConfigRequest {
 	t.Helper()
 
-	destinations4, err := commonpb.NewIPv4PrefixesFromPrefixes([]netip.Prefix{netip.MustParsePrefix("1.1.0.0/32")})
+	request, err := dscpfb.NewUpdateConfigRequest(name, dscpfb.Settings{
+		DestinationPrefixes4: []netip.Prefix{netip.MustParsePrefix("1.1.0.0/32")},
+		DestinationPrefixes6: []netip.Prefix{netip.MustParsePrefix("1:2:3:4::/64")},
+		Flag:                 flag, Mark: mark,
+	})
 	require.NoError(t, err)
-	destinations6, err := commonpb.NewIPv6PrefixesFromPrefixes([]netip.Prefix{netip.MustParsePrefix("1:2:3:4::/64")})
-	require.NoError(t, err)
-	return &dscppb.UpdateConfigRequest{
-		Name: name,
-		Config: &dscppb.Config{
-			DestinationPrefixes4: destinations4,
-			DestinationPrefixes6: destinations6,
-			DscpConfig:           &dscppb.DscpConfig{Flag: flag, Mark: mark},
-		},
-	}
+	return fbtest.Receive(request)
 }
 
 // Test_DSCP_RefusesInvalidUpdates verifies that the service refuses an

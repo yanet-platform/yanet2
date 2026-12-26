@@ -113,17 +113,19 @@ unchanged to `UpdateConfig`. Verification compares the bytes exactly.
 Recapture snapshots containing JSON files for either module after
 upgrading the gateway and tools together.
 
-Decap stores both prefix sets from the binary `ShowConfig` response. On
-load, replay checks their prefix lengths and builds one `UpdateConfig`
-request using the name from the manifest. Repeated restores reuse that
-request. Recapture snapshots containing `configs/decap/*.json`.
+Decap and DSCP store binary `ShowConfig` responses. On load, replay checks
+the prefix lengths and, for DSCP, the marking mode and value. It builds
+one `UpdateConfig` request per configuration using the name from the
+manifest. Repeated restores reuse that request. Recapture snapshots
+containing `configs/decap/*.json` or `configs/dscp/*.json`.
 
 A snapshot has this layout:
 
 ```
 instance.fb    devices.fb    services.fb  workers.fb  manifest.json
 configs/acl/<name>.fb               configs/blackhole/<name>.fb
-configs/decap/<name>.fb             configs/<other module type>/<name>.json
+configs/decap/<name>.fb             configs/dscp/<name>.fb
+configs/<other module type>/<name>.json
 functions/<name>.fb                 pipelines/<name>.fb
 devices/plain/<name>.fb             devices/vlan/<name>.fb
 devices/vxlan/<name>.fb             devices/trafgen/<name>.fb

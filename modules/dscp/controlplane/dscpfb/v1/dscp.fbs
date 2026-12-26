@@ -1,0 +1,52 @@
+include "common/commonfb/v1/ipv4prefix.fbs";
+include "common/commonfb/v1/ipv6prefix.fbs";
+
+namespace modules.dscp.controlplane.dscpfb.v1;
+
+attribute "yaml_vector_alias";
+
+rpc_service DscpService {
+  ListConfigs(ListConfigsRequest):ListConfigsResponse;
+  ShowConfig(ShowConfigRequest):ShowConfigResponse;
+  /// Replace both directions and the marking in a single publication.
+  UpdateConfig(UpdateConfigRequest):UpdateConfigResponse;
+  /// A pipeline that still references the configuration prevents deletion.
+  DeleteConfig(DeleteConfigRequest):DeleteConfigResponse;
+}
+
+/// Each nonempty direction must match the packet's address family and address.
+/// Two empty directions select no packets. An omitted marking never marks.
+table Config {
+  source_prefixes4:[common.commonfb.v1.IPv4Prefix];
+  source_prefixes6:[common.commonfb.v1.IPv6Prefix];
+  destination_prefixes4:[common.commonfb.v1.IPv4Prefix] (yaml_vector_alias: "prefixes4");
+  destination_prefixes6:[common.commonfb.v1.IPv6Prefix] (yaml_vector_alias: "prefixes6");
+  dscp_config:DscpConfig;
+}
+
+table ListConfigsRequest {}
+
+table ListConfigsResponse { configs:[string]; }
+
+table ShowConfigRequest { name:string; }
+
+table DscpConfig {
+  /// 0 never marks, 1 marks only an incoming DSCP of zero, 2 always marks.
+  flag:uint;
+  /// Six-bit code point, from 0 to 63.
+  mark:uint;
+}
+
+table ShowConfigResponse { config:Config; }
+
+table UpdateConfigRequest {
+  name:string;
+  /// An empty configuration clears all prefixes. A missing one is invalid.
+  config:Config;
+}
+
+table UpdateConfigResponse {}
+
+table DeleteConfigRequest { name:string; }
+
+table DeleteConfigResponse {}

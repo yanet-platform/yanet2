@@ -32,6 +32,7 @@ import (
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	decapfb "github.com/yanet-platform/yanet2/modules/decap/controlplane/decapfb/v1"
+	dscpfb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpfb/v1"
 	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 	"github.com/yanet-platform/yanet2/operators/generic/operator"
 
@@ -230,6 +231,7 @@ type pollingGateway struct {
 	requests     []proto.Message
 	aclUpdates   []aclUpdate
 	decapUpdates []*decapfb.UpdateConfigRequest
+	dscpUpdates  []*dscpfb.UpdateConfigRequest
 	functions    map[string]*ynfb.Function
 	failure      error
 }
@@ -350,6 +352,33 @@ func (m *pollingGateway) DecapUpdates() []*decapfb.UpdateConfigRequest {
 	return slices.Clone(m.decapUpdates)
 }
 
+// dscpServer records the complete updates sent after each file change.
+type dscpServer struct {
+	dscpfb.UnimplementedDscpServiceServer
+	Gateway *pollingGateway
+}
+
+func (m dscpServer) UpdateConfig(
+	ctx context.Context, request *dscpfb.UpdateConfigRequest,
+) (*xgrpc.FlatBuffer[dscpfb.UpdateConfigResponse], error) {
+	m.Gateway.RecordDSCP(request)
+	builder := flatbuffers.NewBuilder(32)
+	builder.Finish((&dscpfb.UpdateConfigResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[dscpfb.UpdateConfigResponse](builder), nil
+}
+
+func (m *pollingGateway) RecordDSCP(request *dscpfb.UpdateConfigRequest) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.dscpUpdates = append(m.dscpUpdates, request)
+}
+
+func (m *pollingGateway) DSCPUpdates() []*dscpfb.UpdateConfigRequest {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.dscpUpdates)
+}
+
 // startPollingGateway serves linked modules and an optional unlinked schema.
 func startPollingGateway(t *testing.T, files *protoregistry.Files) (*pollingGateway, string) {
 	t.Helper()
@@ -377,6 +406,7 @@ func startPollingGateway(t *testing.T, files *protoregistry.Files) (*pollingGate
 	ynfb.RegisterFunctionServiceServer(server, gateway)
 	routemplspb.RegisterRouteMPLSServiceServer(server, gateway)
 	decapfb.RegisterDecapServiceServer(server, decapServer{Gateway: gateway})
+	dscpfb.RegisterDscpServiceServer(server, dscpServer{Gateway: gateway})
 	aclfb.RegisterACLServiceServer(server, aclServer{Gateway: gateway})
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.Stop)
@@ -628,6 +658,97 @@ func Test_NewOperator_DecapInvalidPrefixes(t *testing.T) {
 			config := decodeConfig(t, moduleInstance("decap", decapfb.DecapService_UpdateConfig_FullMethodName, path))
 			_, err := operator.NewOperator(config, operator.WithFlatBuffers(decapfb.DecapService_BinarySchema))
 			require.ErrorContains(t, err, tc.field+": [0]")
+		})
+	}
+}
+
+// Test_NewOperator_DSCPPrefixes verifies that both schema sources accept
+// legacy and explicit destination names and ignore unknown YAML keys.
+func Test_NewOperator_DSCPPrefixes(t *testing.T) {
+	for _, source := range []string{"linked", "external"} {
+		t.Run(source, func(t *testing.T) {
+			path := writeModuleConfig(t, `
+future: true
+config:
+  source_prefixes4: [10.0.0.1/8]
+  source_prefixes6: [2001:db8:1::1/48]
+  prefixes4: [192.0.2.1/24]
+  destination_prefixes6: ['::ffff:192.0.2.1/120']
+  future: {prefixes: [198.51.100.0/24]}
+  dscp_config: {flag: 2, mark: 46, future: null}
+`)
+			gateway, endpoint := startPollingGateway(t, nil)
+			config := decodeConfig(t, moduleInstance("dscp", dscpfb.DscpService_UpdateConfig_FullMethodName, path))
+			var options []operator.Option
+			if source == "external" {
+				schema := filepath.Join(t.TempDir(), "dscp.bfbs")
+				require.NoError(t, os.WriteFile(schema, []byte(dscpfb.DscpService_BinarySchema), 0o600))
+				config.Configs[0].Descriptors = schema
+			} else {
+				options = append(options, operator.WithFlatBuffers(dscpfb.DscpService_BinarySchema))
+			}
+			runnable, err := operator.NewOperator(pollConfig(config, endpoint), options...)
+			require.NoError(t, err)
+			runPollingOperator(t, runnable)
+
+			waitForUpdate := func(count int) dscpfb.Settings {
+				t.Helper()
+				require.Eventually(t, func() bool { return len(gateway.DSCPUpdates()) == count }, 5*time.Second, 5*time.Millisecond)
+				request := gateway.DSCPUpdates()[count-1]
+				require.Equal(t, "dscp0", string(request.Name()))
+				settings, err := dscpfb.ReadConfig(request.Config(nil))
+				require.NoError(t, err)
+				return settings
+			}
+			first := waitForUpdate(1)
+			require.Equal(t, dscpfb.Settings{
+				SourcePrefixes4:      []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")},
+				SourcePrefixes6:      []netip.Prefix{netip.MustParsePrefix("2001:db8:1::/48")},
+				DestinationPrefixes4: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")},
+				DestinationPrefixes6: []netip.Prefix{netip.MustParsePrefix("::ffff:192.0.2.0/120")},
+				Flag:                 2, Mark: 46,
+			}, first)
+			replaceConfig(t, path, `
+name: dscp0
+config:
+  destination_prefixes4: [198.51.100.0/24]
+  prefixes6: [2001:db8:2::/48]
+`)
+			second := waitForUpdate(2)
+			require.Empty(t, second.SourcePrefixes4)
+			require.Empty(t, second.SourcePrefixes6)
+			require.Equal(t, []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")}, second.DestinationPrefixes4)
+			require.Equal(t, []netip.Prefix{netip.MustParsePrefix("2001:db8:2::/48")}, second.DestinationPrefixes6)
+			require.Zero(t, second.Flag)
+			require.Zero(t, second.Mark)
+		})
+	}
+}
+
+// Test_NewOperator_DSCPInvalidAliases verifies that destination keys
+// cannot overlap, even with empty values, or bypass CIDR validation.
+func Test_NewOperator_DSCPInvalidAliases(t *testing.T) {
+	for _, tc := range []struct {
+		name, fields, message string
+	}{
+		{
+			"empty explicit destination", "prefixes4: [192.0.2.0/24], destination_prefixes4: []",
+			`both "prefixes4" and "destination_prefixes4" are specified`,
+		},
+		{
+			"null legacy destination", "prefixes6: null, destination_prefixes6: [2001:db8::/32]",
+			`both "prefixes6" and "destination_prefixes6" are specified`,
+		},
+		{"IPv6 in IPv4 alias", "prefixes4: [2001:db8::/32]", "destination_prefixes4: [0]"},
+		{"IPv4 in IPv6 alias", "prefixes6: [192.0.2.0/24]", "destination_prefixes6: [0]"},
+		{"scalar as list", "prefixes4: 17", "destination_prefixes4: expected a sequence"},
+		{"null in list", "prefixes6: [null]", "config.prefixes6[0] is null"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeModuleConfig(t, "config: {"+tc.fields+"}\n")
+			config := decodeConfig(t, moduleInstance("dscp", dscpfb.DscpService_UpdateConfig_FullMethodName, path))
+			_, err := operator.NewOperator(config, operator.WithFlatBuffers(dscpfb.DscpService_BinarySchema))
+			require.ErrorContains(t, err, tc.message)
 		})
 	}
 }

@@ -19,9 +19,10 @@ config:
 ```
 
 The method is
-`modules.dscp.controlplane.dscppb.v1.DscpService/UpdateConfig`.
+`modules.dscp.controlplane.dscpfb.v1.DscpService/UpdateConfig`.
 Each update replaces the whole named configuration, including both prefix
-sets and marking settings.
+sets and marking settings. An empty `config: {}` clears both directions
+and disables marking. Omitting `config` rejects the update.
 
 `source_prefixes4` and `source_prefixes6` select sources.
 `destination_prefixes4` and `destination_prefixes6` select destinations.
@@ -60,12 +61,10 @@ aliases for `--destination-prefix`.
 The generic operator accepts the legacy YAML keys `prefixes4` and `prefixes6`
 as aliases for `destination_prefixes4` and `destination_prefixes6`. Specify only
 one spelling per address family; providing both is an error. Existing YAML
-keeps its destination-only behavior without adding source fields. New API
-clients use the explicit direction names; protobuf field numbers are unchanged.
-
-When a configuration must also be read by older code, use the legacy YAML
-destination aliases. Older permissive readers ignore source fields and keep
-destination-only behavior; a source-only config selects no packets there.
+keeps its destination-only behavior without adding source fields.
+[FlatBuffers clients](controlplane/dscpfb/v1/dscp.fbs) use the explicit
+direction names. See the [upgrade instructions](../../docs/arch.md#upgrading-dscp-clients)
+for changes to RPC paths, external schemas and snapshots.
 
 ## Control plane
 
@@ -77,12 +76,11 @@ marking. Each prefix is inserted with its host bits cleared. The service
 attaches its agent natively, publishes and deletes configurations through the
 native control plane and frees a replaced one once no generation holds it.
 
-A refused update reports its status through the gRPC API; the first two
-refusals come before anything is allocated:
+The gRPC service rejects invalid inputs before allocating shared memory.
 
 | Request | Status |
 | --- | --- |
-| A prefix of the other family, a mode above `2` or a mark above `63` | InvalidArgument |
+| A prefix length outside its family, a mode above `2` or a mark above `63` | InvalidArgument |
 | A module name its field cannot hold whole | InvalidArgument |
 | Agent memory exhausted | ResourceExhausted |
 

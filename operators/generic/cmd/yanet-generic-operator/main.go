@@ -14,6 +14,7 @@ import (
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	blackholefb "github.com/yanet-platform/yanet2/modules/blackhole/controlplane/blackholefb/v1"
 	decapfb "github.com/yanet-platform/yanet2/modules/decap/controlplane/decapfb/v1"
+	dscpfb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpfb/v1"
 	op "github.com/yanet-platform/yanet2/operators/generic/operator"
 )
 
@@ -34,6 +35,7 @@ func factory(cfg *op.Config, log *zap.Logger) (operator.Runnable, error) {
 			aclfb.ACLService_BinarySchema,
 			blackholefb.BlackholeService_BinarySchema,
 			decapfb.DecapService_BinarySchema,
+			dscpfb.DscpService_BinarySchema,
 			plainfb.DevicePlainService_BinarySchema,
 			vlanfb.DeviceVlanService_BinarySchema,
 			vxlanfb.DeviceVxlanService_BinarySchema,

@@ -1,7 +1,7 @@
 use core::error::Error;
 
 fn main() -> Result<(), Box<dyn Error>> {
-    ync_build::client("../../..", &["modules/dscp/controlplane/dscppb/v1/dscp.proto"])
-        .serialize()
+    ync_build::flatbuffers("../../..", "modules/dscp/controlplane/dscpfb/v1/dscp.fbs")
+        .serialize(&["modules.dscp.controlplane.dscpfb.v1.DscpConfig"])
         .compile()
 }

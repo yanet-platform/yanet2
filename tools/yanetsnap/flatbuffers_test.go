@@ -19,6 +19,7 @@ import (
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	blackholefb "github.com/yanet-platform/yanet2/modules/blackhole/controlplane/blackholefb/v1"
 	decapfb "github.com/yanet-platform/yanet2/modules/decap/controlplane/decapfb/v1"
+	dscpfb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpfb/v1"
 	fwstatepb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
@@ -349,6 +350,97 @@ func Test_FlatBuffers_Decap(t *testing.T) {
 			require.NoError(t, os.WriteFile(path, tc.data, 0o600))
 			snapshot, err := yanetsnap.Load(directory)
 			require.ErrorContains(t, err, "configs/decap/tunnel.fb")
+			require.Nil(t, snapshot)
+		})
+	}
+}
+
+// binaryDSCP returns an unnamed configuration and records replayed writes.
+type binaryDSCP struct {
+	dscpfb.UnimplementedDscpServiceServer
+	settings dscpfb.Settings
+	writes   chan *dscpfb.UpdateConfigRequest
+}
+
+func (m *binaryDSCP) ShowConfig(
+	ctx context.Context, request *dscpfb.ShowConfigRequest,
+) (*xgrpc.FlatBuffer[dscpfb.ShowConfigResponse], error) {
+	return dscpfb.NewShowConfigResponse(m.settings)
+}
+
+func (m *binaryDSCP) UpdateConfig(
+	ctx context.Context, request *dscpfb.UpdateConfigRequest,
+) (*xgrpc.FlatBuffer[dscpfb.UpdateConfigResponse], error) {
+	m.writes <- request
+	builder := flatbuffers.NewBuilder(32)
+	builder.Finish((&dscpfb.UpdateConfigResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[dscpfb.UpdateConfigResponse](builder), nil
+}
+
+// Test_FlatBuffers_DSCP verifies that replay binds the manifest name to
+// both directions and the marking, and refuses invalid or missing settings.
+func Test_FlatBuffers_DSCP(t *testing.T) {
+	inspected := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
+		CpConfigs: []*ynfb.CPConfigInfoT{{Type: "dscp", Name: "mark"}},
+	}}
+	settings := dscpfb.Settings{
+		SourcePrefixes4:      []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")},
+		SourcePrefixes6:      []netip.Prefix{netip.MustParsePrefix("::ffff:192.0.2.0/120")},
+		DestinationPrefixes4: []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")},
+		DestinationPrefixes6: []netip.Prefix{netip.MustParsePrefix("2001:db8::/32")},
+		Flag:                 2, Mark: 46,
+	}
+	service := &binaryDSCP{settings: settings, writes: make(chan *dscpfb.UpdateConfigRequest, 1)}
+	connection := dialFake(t, inspected, func(server *grpc.Server) {
+		dscpfb.RegisterDscpServiceServer(server, service)
+	})
+	directory := t.TempDir()
+	writer, err := yanetsnap.NewWriter(directory, "source")
+	require.NoError(t, err)
+	require.NoError(t, yanetsnap.Dump(t.Context(), connection, writer, yanetsnap.DumpOptions{}))
+	snapshot, err := yanetsnap.Load(directory)
+	require.NoError(t, err)
+	for range 2 {
+		report, err := snapshot.Restore(t.Context(), connection, yanetsnap.RestoreOptions{})
+		require.NoError(t, err)
+		require.Equal(t, 1, report.Applied)
+		require.Len(t, service.writes, 1)
+		request := <-service.writes
+		require.Equal(t, "mark", string(request.Name()))
+		got, err := dscpfb.ReadConfig(request.Config(nil))
+		require.NoError(t, err)
+		require.Equal(t, settings, got)
+	}
+
+	path := filepath.Join(directory, "configs/dscp/mark.fb")
+	stored, err := os.ReadFile(path)
+	require.NoError(t, err)
+	var response dscpfb.ShowConfigResponse
+	require.True(t, response.InitFlatBuffer(stored))
+	marking := response.Config(nil).DscpConfig(nil)
+	require.True(t, marking.MutateMark(42))
+	require.NoError(t, os.WriteFile(path, stored, 0o600))
+	other, err := yanetsnap.Load(directory)
+	require.NoError(t, err)
+	require.Equal(t, []string{"config dscp/mark differs"},
+		yanetsnap.Compare(snapshot, other, yanetsnap.CompareOptions{Messages: true}),
+	)
+	builder := flatbuffers.NewBuilder(32)
+	builder.Finish((&dscpfb.ShowConfigResponseT{}).Pack(builder))
+	require.True(t, marking.MutateMark(256))
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"truncated response", stored[:len(stored)/2]},
+		{"missing configuration", builder.FinishedBytes()},
+		{"mark exceeds six bits", stored},
+		{"obsolete protobuf document", []byte(`{"config":{}}`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, os.WriteFile(path, tc.data, 0o600))
+			snapshot, err := yanetsnap.Load(directory)
+			require.ErrorContains(t, err, "configs/dscp/mark.fb")
 			require.Nil(t, snapshot)
 		})
 	}
