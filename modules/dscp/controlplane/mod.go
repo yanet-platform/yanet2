@@ -7,7 +7,7 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/yanet-platform/yanet2/controlplane/modulebase"
-	"github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscppb/v1"
+	dscpfb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpfb/v1"
 )
 
 // Option configures the DscpModule constructor.
@@ -37,8 +37,8 @@ func NewDSCPModule(cfg *Config, options ...Option) (*DscpModule, error) {
 	}
 
 	dscpService := NewDscpService(NewBackend(base.NativeAgent()))
-	base.AddService(dscppb.DscpService_ServiceDesc.ServiceName, func(server *grpc.Server) {
-		dscppb.RegisterDscpServiceServer(server, dscpService)
+	base.AddService(dscpfb.DscpService_ServiceDesc.ServiceName, func(server *grpc.Server) {
+		dscpfb.RegisterDscpServiceServer(server, dscpService)
 	})
 
 	return &DscpModule{Base: base}, nil

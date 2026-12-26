@@ -105,12 +105,23 @@ func (m encoder) Table(object *reflection.Object, input any) (flatbuffers.UOffse
 			continue
 		}
 		name := field.Name()
-		value := values[string(name)]
+		value, present := values[string(name)]
+		dataType := field.Type(&reflection.Type{})
+		kind := dataType.BaseType()
+		// Only vectors accept YAML aliases. Both spellings together are
+		// ambiguous even when one is null or empty.
+		var alias reflection.KeyValue
+		if kind == reflection.BaseTypeVector && field.AttributesByKey(&alias, "yaml_vector_alias") {
+			if legacy, ok := values[string(alias.Value())]; ok {
+				if present {
+					return 0, fmt.Errorf("both %q and %q are specified", alias.Value(), name)
+				}
+				value = legacy
+			}
+		}
 		if value == nil && field.Required() {
 			return 0, fmt.Errorf("%s is required", name)
 		}
-		dataType := field.Type(&reflection.Type{})
-		kind := dataType.BaseType()
 		if kind == reflection.BaseTypeUType || (value == nil && kind != reflection.BaseTypeUnion) {
 			continue
 		}

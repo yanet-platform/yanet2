@@ -7,6 +7,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	dscpfb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpfb/v1"
 	"github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpshm"
 )
 
@@ -32,14 +33,14 @@ func NewBackend(owner *agent.Agent, options ...cpconfig.UpdateOption) *backend {
 	}
 }
 
-func (m *backend) Update(name string, payload *config) (crud.Handle, error) {
+func (m *backend) Update(name string, payload *dscpfb.Settings) (crud.Handle, error) {
 	module, err := dscpshm.NewConfig(m.agent, name, dscpshm.Config{
 		SourcePrefixes4:      payload.SourcePrefixes4,
 		SourcePrefixes6:      payload.SourcePrefixes6,
 		DestinationPrefixes4: payload.DestinationPrefixes4,
 		DestinationPrefixes6: payload.DestinationPrefixes6,
-		Flag:                 payload.Config.Flag,
-		Mark:                 payload.Config.Mark,
+		Flag:                 uint8(payload.Flag),
+		Mark:                 uint8(payload.Mark),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to create module config: %w", err)

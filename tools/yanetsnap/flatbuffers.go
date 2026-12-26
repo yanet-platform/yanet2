@@ -16,6 +16,7 @@ import (
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	blackholefb "github.com/yanet-platform/yanet2/modules/blackhole/controlplane/blackholefb/v1"
 	decapfb "github.com/yanet-platform/yanet2/modules/decap/controlplane/decapfb/v1"
+	dscpfb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpfb/v1"
 )
 
 // FlatBuffersModule captures a verified response and decodes a file into
@@ -164,6 +165,56 @@ func (m decapConfig) Restore(ctx context.Context, connection grpc.ClientConnInte
 
 func (m decapConfig) Equal(other BinaryConfig) bool {
 	config, ok := other.(decapConfig)
+	return ok && bytes.Equal(m, config)
+}
+
+type dscpModule struct{}
+
+func (m dscpModule) Show(ctx context.Context, connection grpc.ClientConnInterface, name string) ([]byte, error) {
+	response, err := dscpfb.NewDscpServiceClient(connection).ShowConfig(ctx, dscpfb.NewShowConfigRequest(name))
+	if err != nil {
+		return nil, err
+	}
+	if response.Config(nil) == nil {
+		return nil, fmt.Errorf("DSCP module %q has no configuration", name)
+	}
+	return response.Table().Bytes, nil
+}
+
+// The manifest supplies the name missing from a read. Prepare a single
+// validated update for all subsequent replays.
+func (m dscpModule) Load(name string, data []byte) (BinaryConfig, error) {
+	var response dscpfb.ShowConfigResponse
+	if !response.InitFlatBuffer(data) {
+		return nil, fmt.Errorf("invalid DSCP FlatBuffer")
+	}
+	if err := commonfb.ValidateTargetName("name", []byte(name), commonfb.MaxModuleNameLen); err != nil {
+		return nil, err
+	}
+	config := response.Config(nil)
+	if err := config.Validate(); err != nil {
+		return nil, err
+	}
+	settings, err := dscpfb.ReadConfig(config)
+	if err != nil {
+		return nil, err
+	}
+	request, err := dscpfb.MarshalUpdateConfig(name, settings)
+	if err != nil {
+		return nil, err
+	}
+	return dscpConfig(request), nil
+}
+
+type dscpConfig []byte
+
+func (m dscpConfig) Restore(ctx context.Context, connection grpc.ClientConnInterface) error {
+	_, err := dscpfb.NewDscpServiceClient(connection).UpdateConfig(ctx, xgrpc.WrapFlatBuffer[dscpfb.UpdateConfigRequest](m))
+	return err
+}
+
+func (m dscpConfig) Equal(other BinaryConfig) bool {
+	config, ok := other.(dscpConfig)
 	return ok && bytes.Equal(m, config)
 }
 

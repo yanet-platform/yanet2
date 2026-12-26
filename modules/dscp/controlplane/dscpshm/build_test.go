@@ -22,7 +22,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
-	"github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscppb/v1"
+	dscpfb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpfb/v1"
 	"github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpshm"
 )
 
@@ -372,8 +372,8 @@ func Test_NewConfig_NamesMemoryContexts(t *testing.T) {
 // Test_MarkLimits_MatchDataplane verifies that the API's largest mode and
 // mark are the dataplane's.
 func Test_MarkLimits_MatchDataplane(t *testing.T) {
-	require.EqualValues(t, layout.DscpMarkAlways, dscppb.MaxFlag)
-	require.EqualValues(t, layout.DscpMarkMask>>layout.DscpMarkShift, dscppb.MaxMark)
+	require.EqualValues(t, layout.DscpMarkAlways, dscpfb.MaxFlag)
+	require.EqualValues(t, layout.DscpMarkMask>>layout.DscpMarkShift, dscpfb.MaxMark)
 }
 
 // benchmarkConfig returns a configuration of 256 prefixes per direction,

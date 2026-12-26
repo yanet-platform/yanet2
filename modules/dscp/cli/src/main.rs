@@ -1,11 +1,13 @@
+use core::{
+    fmt::{self, Display, Formatter},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+};
+
 use clap::{CommandFactory, Parser, ValueEnum, value_parser};
 use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
-use commonpb::partition_prefixes;
-use dscppb::{
-    Config, DeleteConfigRequest, DscpConfig, ShowConfigRequest, UpdateConfigRequest,
-    dscp_service_client::DscpServiceClient, dscp_service_server::SERVICE_NAME,
-};
+use flatbuffers::{FlatBufferBuilder, Vector, WIPOffset};
 use netip::{Contiguous, IpNetwork};
+use serde::{Serialize, Serializer, ser::SerializeStruct};
 use tonic::codec::CompressionEncoding;
 use ync::{
     GlobalArgs,
@@ -13,14 +15,17 @@ use ync::{
     completion, display,
     errors::Error,
     output,
+    rpc::FlatRequest,
 };
 
-use crate::dscppb::ListConfigsRequest;
-
-#[allow(clippy::std_instead_of_core, non_snake_case)]
-pub mod dscppb {
-    tonic::include_proto!("modules.dscp.controlplane.dscppb.v1");
+mod wire {
+    include!(concat!(env!("OUT_DIR"), "/dscp_client.rs"));
 }
+
+use self::wire::{
+    common::commonfb::v_1 as net, dscp_service_client::DscpServiceClient, dscp_service_server::SERVICE_NAME,
+    modules::dscp::controlplane::dscpfb::v_1 as fb,
+};
 
 /// How to create a config: an update carries the whole config, its marking
 /// included.
@@ -87,6 +92,70 @@ pub struct UpdateConfigCmd {
     pub mark: u32,
 }
 
+impl UpdateConfigCmd {
+    fn pack<'a>(&self, builder: &mut FlatBufferBuilder<'a>) -> WIPOffset<fb::UpdateConfigRequest<'a>> {
+        let (source4, source6) = pack_prefixes(builder, &self.source_prefixes);
+        let (destination4, destination6) = pack_prefixes(builder, &self.destination_prefixes);
+        let marking = fb::DscpConfig::create(
+            builder,
+            &fb::DscpConfigArgs {
+                flag: self.flag.into(),
+                mark: self.mark,
+            },
+        );
+        let config = fb::Config::create(
+            builder,
+            &fb::ConfigArgs {
+                source_prefixes4: Some(source4),
+                source_prefixes6: Some(source6),
+                destination_prefixes4: Some(destination4),
+                destination_prefixes6: Some(destination6),
+                dscp_config: Some(marking),
+            },
+        );
+        let name = builder.create_string(&self.config_name);
+        fb::UpdateConfigRequest::create(
+            builder,
+            &fb::UpdateConfigRequestArgs {
+                name: Some(name),
+                config: Some(config),
+            },
+        )
+    }
+}
+
+type PrefixVectors<'a> = (
+    WIPOffset<Vector<'a, net::IPv4Prefix>>,
+    WIPOffset<Vector<'a, net::IPv6Prefix>>,
+);
+
+fn pack_prefixes<'a>(builder: &mut FlatBufferBuilder<'a>, prefixes: &[Contiguous<IpNetwork>]) -> PrefixVectors<'a> {
+    // Write the two vectors backwards, preserving order within each family
+    // without staging a second copy of the input.
+    let count4 = prefixes.iter().filter(|prefix| prefix.addr().is_ipv4()).count();
+    let count6 = prefixes.len() - count4;
+    builder.start_vector::<net::IPv4Prefix>(count4);
+    for prefix in prefixes.iter().rev() {
+        if let IpAddr::V4(address) = prefix.addr() {
+            let address = net::IPv4Address::new(address.to_bits());
+            builder.push(net::IPv4Prefix::new(&address, u32::from(prefix.prefix())));
+        }
+    }
+    let prefixes4 = builder.end_vector(count4);
+
+    builder.start_vector::<net::IPv6Prefix>(count6);
+    for prefix in prefixes.iter().rev() {
+        if let IpAddr::V6(address) = prefix.addr() {
+            let bits = address.to_bits();
+            let address = net::IPv6Address::new((bits >> 64) as u64, bits as u64);
+            builder.push(net::IPv6Prefix::new(&address, u32::from(prefix.prefix())));
+        }
+    }
+    let prefixes6 = builder.end_vector(count6);
+
+    (prefixes4, prefixes6)
+}
+
 /// The marking mode of a DSCP config, carried on the wire as its number.
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum MarkingFlag {
@@ -104,26 +173,6 @@ impl From<MarkingFlag> for u32 {
             MarkingFlag::Never => 0,
             MarkingFlag::Default => 1,
             MarkingFlag::Always => 2,
-        }
-    }
-}
-
-impl From<UpdateConfigCmd> for UpdateConfigRequest {
-    fn from(cmd: UpdateConfigCmd) -> Self {
-        let (source_prefixes4, source_prefixes6) = partition_prefixes(cmd.source_prefixes);
-        let (destination_prefixes4, destination_prefixes6) = partition_prefixes(cmd.destination_prefixes);
-        Self {
-            name: cmd.config_name,
-            config: Some(Config {
-                source_prefixes4,
-                source_prefixes6,
-                destination_prefixes4,
-                destination_prefixes6,
-                dscp_config: Some(DscpConfig {
-                    flag: cmd.flag.into(),
-                    mark: cmd.mark,
-                }),
-            }),
         }
     }
 }
@@ -160,18 +209,25 @@ async fn run(cmd: Cmd) -> Result<(), Error> {
 
 type DscpService = Service<DscpServiceClient<LayeredChannel>>;
 
+fn list_request() -> FlatRequest<fb::ListConfigsRequest<'static>> {
+    let mut builder = FlatBufferBuilder::new();
+    let root = fb::ListConfigsRequest::create(&mut builder, &fb::ListConfigsRequestArgs {});
+    FlatRequest::finish(builder, root)
+}
+
 async fn list_configs(service: &mut DscpService) -> Result<(), Error> {
     let response = service
-        .unary("list", ListConfigsRequest {}, async |client, request| {
+        .unary("list", list_request(), async |client, request| {
             client.list_configs(request).await
         })
         .await?;
 
+    let configs = response.root().configs().unwrap_or_default();
     output::data(
-        || &response.configs,
+        || configs,
         || {
             display::print_names_with_hint(
-                &response.configs,
+                configs.iter(),
                 format_args!("No DSCP configurations found."),
                 format_args!("{CREATE_CONFIG_HINT}"),
             )
@@ -182,20 +238,23 @@ async fn list_configs(service: &mut DscpService) -> Result<(), Error> {
 }
 
 async fn show_config(service: &mut DscpService, cmd: ShowConfigCmd) -> Result<(), Error> {
-    let request = ShowConfigRequest { name: cmd.config_name.to_owned() };
+    let mut builder = FlatBufferBuilder::new();
+    let name = Some(builder.create_string(&cmd.config_name));
+    let root = fb::ShowConfigRequest::create(&mut builder, &fb::ShowConfigRequestArgs { name });
     let response = service
         .unary_with(
             "show",
-            request,
+            FlatRequest::finish(builder, root),
             service.not_found("show", &format!("config '{}'", cmd.config_name)),
             async |client, request| client.show_config(request).await,
         )
         .await?;
 
+    let response = response.root();
     output::data(
-        || &response,
+        || response,
         || {
-            let Some(config) = &response.config else {
+            let Some(config) = response.config() else {
                 output::empty_with_hint(
                     format_args!("No DSCP configuration found for '{}'.", cmd.config_name),
                     format_args!("{CREATE_CONFIG_HINT}"),
@@ -211,25 +270,27 @@ async fn show_config(service: &mut DscpService, cmd: ShowConfigCmd) -> Result<()
 }
 
 async fn update_config(service: &mut DscpService, cmd: UpdateConfigCmd) -> Result<(), Error> {
-    let name = cmd.config_name.clone();
-    let request = UpdateConfigRequest::from(cmd);
+    let mut builder = FlatBufferBuilder::new();
+    let root = cmd.pack(&mut builder);
     service
-        .unary("update", request, async |client, request| {
+        .unary("update", FlatRequest::finish(builder, root), async |client, request| {
             client.update_config(request).await
         })
         .await?;
 
-    output::success("update", format_args!("Updated config '{name}'."));
+    output::success("update", format_args!("Updated config '{}'.", cmd.config_name));
 
     Ok(())
 }
 
 async fn delete_config(service: &mut DscpService, cmd: DeleteConfigCmd) -> Result<(), Error> {
-    let request = DeleteConfigRequest { name: cmd.config_name.clone() };
+    let mut builder = FlatBufferBuilder::new();
+    let name = Some(builder.create_string(&cmd.config_name));
+    let root = fb::DeleteConfigRequest::create(&mut builder, &fb::DeleteConfigRequestArgs { name });
     service
         .unary_with(
             "delete",
-            request,
+            FlatRequest::finish(builder, root),
             service.not_found("delete", &format!("config '{}'", cmd.config_name)),
             async |client, request| client.delete_config(request).await,
         )
@@ -240,30 +301,35 @@ async fn delete_config(service: &mut DscpService, cmd: DeleteConfigCmd) -> Resul
     Ok(())
 }
 
-fn config_block(config: &Config) -> display::KeyValue {
+fn config_block(config: fb::Config<'_>) -> display::KeyValue {
     let mut block = display::KeyValue::new();
 
-    if let Some(marking) = config.dscp_config {
+    if let Some(marking) = config.dscp_config() {
         block = block
-            .row("flag", flag_to_string(marking.flag))
-            .row("mark", format!("{} (0x{:02x})", marking.mark, marking.mark));
+            .row("flag", flag_to_string(marking.flag()))
+            .row("mark", format!("{} (0x{:02x})", marking.mark(), marking.mark()));
     }
 
-    let source_prefixes = config
-        .source_prefixes4
-        .iter()
-        .map(ToString::to_string)
-        .chain(config.source_prefixes6.iter().map(ToString::to_string));
-
-    let destination_prefixes = config
-        .destination_prefixes4
-        .iter()
-        .map(ToString::to_string)
-        .chain(config.destination_prefixes6.iter().map(ToString::to_string));
-
     block
-        .rows("source prefixes", source_prefixes)
-        .rows("destination prefixes", destination_prefixes)
+        .rows(
+            "source prefixes",
+            display_prefixes(config.source_prefixes4(), config.source_prefixes6()),
+        )
+        .rows(
+            "destination prefixes",
+            display_prefixes(config.destination_prefixes4(), config.destination_prefixes6()),
+        )
+}
+
+fn display_prefixes<'a>(
+    prefixes4: Option<Vector<'a, net::IPv4Prefix>>,
+    prefixes6: Option<Vector<'a, net::IPv6Prefix>>,
+) -> impl Iterator<Item = String> + 'a {
+    prefixes4
+        .unwrap_or_default()
+        .iter()
+        .map(ToString::to_string)
+        .chain(prefixes6.unwrap_or_default().iter().map(ToString::to_string))
 }
 
 fn flag_to_string(flag: u32) -> String {
@@ -277,61 +343,173 @@ fn flag_to_string(flag: u32) -> String {
 
 fn config_candidates() -> Vec<CompletionCandidate> {
     completion::candidates(Cmd::command, client, async move |mut client| {
-        Ok(client.list_configs(ListConfigsRequest {}).await?.into_inner().configs)
+        let response = client.list_configs(list_request()).await?.into_inner();
+        Ok(response
+            .root()
+            .configs()
+            .unwrap_or_default()
+            .iter()
+            .map(str::to_owned)
+            .collect())
     })
 }
 
+impl Serialize for fb::ShowConfigResponse<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut response = serializer.serialize_struct("ShowConfigResponse", 1)?;
+        response.serialize_field("config", &self.config())?;
+        response.end()
+    }
+}
+
+impl Serialize for fb::Config<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut config = serializer.serialize_struct("Config", 5)?;
+        config.serialize_field("source_prefixes4", &self.source_prefixes4().unwrap_or_default())?;
+        config.serialize_field("source_prefixes6", &self.source_prefixes6().unwrap_or_default())?;
+        config.serialize_field(
+            "destination_prefixes4",
+            &self.destination_prefixes4().unwrap_or_default(),
+        )?;
+        config.serialize_field(
+            "destination_prefixes6",
+            &self.destination_prefixes6().unwrap_or_default(),
+        )?;
+        config.serialize_field("dscp_config", &self.dscp_config())?;
+        config.end()
+    }
+}
+
+fn display_prefix(f: &mut Formatter<'_>, address: IpAddr, length: u32) -> Result<(), fmt::Error> {
+    match u8::try_from(length)
+        .ok()
+        .and_then(|length| Contiguous::<IpNetwork>::from_prefix(address, length))
+    {
+        Some(network) => network.fmt(f),
+        None => f.write_str("invalid"),
+    }
+}
+
+impl Display for net::IPv4Prefix {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), fmt::Error> {
+        display_prefix(f, Ipv4Addr::from_bits(self.addr().addr()).into(), self.prefix_len())
+    }
+}
+
+impl Serialize for net::IPv4Prefix {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.collect_str(self)
+    }
+}
+
+impl Display for net::IPv6Prefix {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), fmt::Error> {
+        let bits = (u128::from(self.addr().hi()) << 64) | u128::from(self.addr().lo());
+        display_prefix(f, Ipv6Addr::from_bits(bits).into(), self.prefix_len())
+    }
+}
+
+impl Serialize for net::IPv6Prefix {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.collect_str(self)
+    }
+}
+
 #[cfg(test)]
-mod test {
-    use commonpb::pb::{IPv4Prefix, IPv6Prefix};
+mod tests {
+    use serde_json::json;
 
     use super::*;
 
     #[test]
     fn test_update_config_partitions_directions_and_families() {
-        let request = UpdateConfigRequest::from(UpdateConfigCmd {
-            config_name: "mark".into(),
-            source_prefixes: vec!["2001:db8:1::/48".parse().unwrap(), "192.0.2.0/24".parse().unwrap()],
-            destination_prefixes: vec!["198.51.100.0/24".parse().unwrap(), "2001:db8:2::/48".parse().unwrap()],
-            flag: MarkingFlag::Always,
-            mark: 46,
-        });
-        let config = request.config.unwrap();
-        assert_eq!("mark", request.name);
+        let command = UpdateConfigCmd::parse_from([
+            "update",
+            "--name",
+            "mark",
+            "--source-prefix",
+            "2001:db8:1::1/48",
+            "192.0.2.1/24",
+            "10.0.0.0/8",
+            "--destination-prefix",
+            "198.51.100.0/24",
+            "::ffff:192.0.2.9/120",
+            "--flag",
+            "always",
+            "--mark",
+            "46",
+        ]);
+        let mut builder = FlatBufferBuilder::new();
+        let root = command.pack(&mut builder);
+        builder.finish_minimal(root);
+        let request = flatbuffers::root::<fb::UpdateConfigRequest>(builder.finished_data()).unwrap();
+        assert_eq!(Some("mark"), request.name());
         assert_eq!(
-            vec!["192.0.2.0/24".parse::<IPv4Prefix>().unwrap()],
-            config.source_prefixes4
+            json!({
+                "source_prefixes4": ["192.0.2.0/24", "10.0.0.0/8"],
+                "source_prefixes6": ["2001:db8:1::/48"],
+                "destination_prefixes4": ["198.51.100.0/24"],
+                "destination_prefixes6": ["::ffff:192.0.2.0/120"],
+                "dscp_config": {"flag": 2, "mark": 46}
+            }),
+            serde_json::to_value(request.config()).unwrap()
         );
-        assert_eq!(
-            vec!["2001:db8:1::/48".parse::<IPv6Prefix>().unwrap()],
-            config.source_prefixes6
-        );
-        assert_eq!(
-            vec!["198.51.100.0/24".parse::<IPv4Prefix>().unwrap()],
-            config.destination_prefixes4
-        );
-        assert_eq!(
-            vec!["2001:db8:2::/48".parse::<IPv6Prefix>().unwrap()],
-            config.destination_prefixes6
-        );
-        assert_eq!(Some(DscpConfig { flag: 2, mark: 46 }), config.dscp_config);
     }
 
     #[test]
-    fn test_update_config_sources_are_optional() {
-        let request = UpdateConfigRequest::from(UpdateConfigCmd {
-            config_name: "mark".into(),
-            source_prefixes: vec![],
-            destination_prefixes: vec!["198.51.100.0/24".parse().unwrap()],
-            flag: MarkingFlag::Default,
-            mark: 46,
-        });
-        let config = request.config.unwrap();
-        assert!(config.source_prefixes4.is_empty());
-        assert!(config.source_prefixes6.is_empty());
+    fn test_update_config_legacy_prefixes_select_destinations() {
+        for alias in ["--prefix", "-p"] {
+            let command = UpdateConfigCmd::parse_from([
+                "update",
+                "-n",
+                "mark",
+                alias,
+                "198.51.100.0/24",
+                "--flag",
+                "default",
+                "--mark",
+                "0",
+            ]);
+            let mut builder = FlatBufferBuilder::new();
+            let root = command.pack(&mut builder);
+            builder.finish_minimal(root);
+            let request = flatbuffers::root::<fb::UpdateConfigRequest>(builder.finished_data()).unwrap();
+            let config = request.config().unwrap();
+            assert!(config.source_prefixes4().unwrap().is_empty());
+            assert!(config.source_prefixes6().unwrap().is_empty());
+            assert_eq!(
+                json!(["198.51.100.0/24"]),
+                serde_json::to_value(config.destination_prefixes4()).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn test_show_omitted_lists_and_marking() {
+        let mut builder = FlatBufferBuilder::new();
+        let config = Some(fb::Config::create(&mut builder, &fb::ConfigArgs::default()));
+        let root = fb::ShowConfigResponse::create(&mut builder, &fb::ShowConfigResponseArgs { config });
+        builder.finish_minimal(root);
+        let response = flatbuffers::root::<fb::ShowConfigResponse>(builder.finished_data()).unwrap();
         assert_eq!(
-            vec!["198.51.100.0/24".parse::<IPv4Prefix>().unwrap()],
-            config.destination_prefixes4
+            json!({"config": {
+                "source_prefixes4": [], "source_prefixes6": [],
+                "destination_prefixes4": [], "destination_prefixes6": [],
+                "dscp_config": null
+            }}),
+            serde_json::to_value(response).unwrap()
         );
     }
 }
