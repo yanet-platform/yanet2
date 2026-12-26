@@ -28,7 +28,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	plainpb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
+	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
 	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
 	vlanpb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanpb/v1"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
@@ -71,7 +71,6 @@ const (
 	// A device may not bind one pipeline as its input and as its output:
 	// the counter storage of a bound pipeline is keyed by the device and
 	// the pipeline alone.
-	seedDevicePort    = `{"name":"port0","device":{"input":[{"name":"classify","weight":1}],"output":[{"name":"egress","weight":1}]}}`
 	seedDeviceVLAN100 = `{"name":"vlan100","vlan":100,"device":{"input":[{"name":"in","weight":1}],"output":[]}}`
 	seedDeviceVLAN200 = `{"name":"vlan200","vlan":0,"device":{"input":[{"name":"untag","weight":1}],"output":[{"name":"egress","weight":1}]}}`
 )
@@ -370,14 +369,7 @@ func Test_Replay_Restore_FailsForAPipelineOverAHeldOutConfig(t *testing.T) {
 			},
 			binary: snaptest.Pipeline("in", "fn:dump"),
 		},
-		snapshotEntry{
-			entry: yanetsnap.Entry{
-				Kind: yanetsnap.KindDevice, Type: "plain", Name: "port0", Path: "devices/plain/port0.json",
-			},
-			message: &plainpb.ShowDevicePlainResponse{Device: &commonpb.Device{
-				Input: []*commonpb.DevicePipeline{{Name: "in", Weight: 1}},
-			}},
-		},
+		portSnapshot(&commonfb.DeviceT{Input: []*commonfb.DevicePipelineT{{Name: "in", Weight: 1}}}),
 	)
 
 	plan := planHarness(snapshot, nil, 0)
@@ -406,12 +398,18 @@ type snapshotEntry struct {
 	binary  []byte
 }
 
-// unboundPort is the captured configuration of a port that binds no
-// pipeline.
-var unboundPort = snapshotEntry{
-	entry:   yanetsnap.Entry{Kind: yanetsnap.KindDevice, Type: "plain", Name: "port0", Path: "devices/plain/port0.json"},
-	message: &plainpb.ShowDevicePlainResponse{Device: &commonpb.Device{}},
+// portSnapshot binds a port name to its captured pipeline assignments.
+func portSnapshot(device *commonfb.DeviceT) snapshotEntry {
+	return snapshotEntry{
+		entry: yanetsnap.Entry{
+			Kind: yanetsnap.KindDevice, Type: "plain", Name: "port0", Path: "devices/plain/port0.fb",
+			Service: plainfb.DevicePlainService_ServiceDesc.ServiceName, Method: "ShowDevice",
+		},
+		binary: snaptest.Plain(device),
+	}
 }
+
+var unboundPort = portSnapshot(&commonfb.DeviceT{})
 
 // writeSnapshot writes the snapshot of an instance description and of the
 // entries given, and loads it.
@@ -1012,11 +1010,12 @@ func seedFirewall(ctx context.Context, t *testing.T, connection grpc.ClientConnI
 		})
 	}
 
-	ports := plainpb.NewDevicePlainServiceClient(connection)
-	apply(t, seedDevicePort, &plainpb.UpdateDevicePlainRequest{}, func(request *plainpb.UpdateDevicePlainRequest) error {
-		_, err := ports.UpdateDevice(ctx, request)
-		return err
+	port := plainfb.NewUpdateDevicePlainRequest("port0", &commonfb.DeviceT{
+		Input:  []*commonfb.DevicePipelineT{{Name: "classify", Weight: 1}},
+		Output: []*commonfb.DevicePipelineT{{Name: "egress", Weight: 1}},
 	})
+	_, err = plainfb.NewDevicePlainServiceClient(connection).UpdateDevice(ctx, port)
+	require.NoError(t, err)
 }
 
 // firewallFunction gives every module the same single processing path.

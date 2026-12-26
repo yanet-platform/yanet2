@@ -10,7 +10,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/operator"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	"github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
+	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
 	"github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanpb/v1"
 )
 
@@ -30,7 +30,7 @@ type GatewayActuator struct {
 	name      string
 	conn      *grpc.ClientConn
 	pipelines *ynfb.PipelineServiceClient
-	plain     plainpb.DevicePlainServiceClient
+	plain     *plainfb.DevicePlainServiceClient
 	vlan      vlanpb.DeviceVlanServiceClient
 
 	metrics GatewayActuatorMetricsObserver
@@ -58,7 +58,7 @@ func NewGatewayActuator(
 		name:      cfg.Name,
 		conn:      conn,
 		pipelines: ynfb.NewPipelineServiceClient(conn),
-		plain:     plainpb.NewDevicePlainServiceClient(conn),
+		plain:     plainfb.NewDevicePlainServiceClient(conn),
 		vlan:      vlanpb.NewDeviceVlanServiceClient(conn),
 		metrics:   opts.Metrics,
 		log:       log,
@@ -150,7 +150,7 @@ func (m *GatewayActuator) applyPipeline(
 func (m *GatewayActuator) applyDevice(ctx context.Context, device DeviceConfig) error {
 	switch device.Kind {
 	case DeviceKindPlain:
-		_, err := m.plain.UpdateDevice(ctx, plainDeviceToProto(device))
+		_, err := m.plain.UpdateDevice(ctx, plainfb.NewUpdateDevicePlainRequest(device.Name, deviceBindings(device)))
 		m.metrics.OnResourceUpdated(kindDevicePlain, err)
 		if err != nil {
 			return fmt.Errorf("update plain device %q: %w", device.Name, err)

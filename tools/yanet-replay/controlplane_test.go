@@ -23,7 +23,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/devices/plain/controlplane"
-	plainpb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
+	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
 	"github.com/yanet-platform/yanet2/devices/trafgen/controlplane"
 	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
 	"github.com/yanet-platform/yanet2/devices/vlan/controlplane"
@@ -283,8 +283,8 @@ var moduleBuilders = map[string]moduleBuilder{
 	"plain": func(owner *agent.Agent, deliver cpconfig.Deliver, _ buildOptions) *moduleService {
 		service := plain.NewDevicePlainService(plain.NewBackend(owner, cpconfig.WithDelivery(deliver)))
 		return newModuleService("plain",
-			registration{plainpb.DevicePlainService_ServiceDesc.ServiceName, func(server *grpc.Server) {
-				plainpb.RegisterDevicePlainServiceServer(server, service)
+			registration{plainfb.DevicePlainService_ServiceDesc.ServiceName, func(server *grpc.Server) {
+				plainfb.RegisterDevicePlainServiceServer(server, service)
 			}},
 		)
 	},

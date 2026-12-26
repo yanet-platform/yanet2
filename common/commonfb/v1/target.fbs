@@ -12,3 +12,15 @@ table FunctionId {
 table PipelineId {
   name:string;
 }
+
+table Device {
+  /// Each direction has an independent weight budget of 65535.
+  input:[DevicePipeline];
+  output:[DevicePipeline];
+}
+
+table DevicePipeline {
+  name:string;
+  /// Zero disables the binding.
+  weight:ulong;
+}

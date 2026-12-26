@@ -132,11 +132,25 @@ In clients and access policies, replace `controlplane.ynpb.v1.DeviceService`
 with `controlplane.ynfb.v1.DeviceService`.
 [List and Delete](../controlplane/ynfb/v1/device.fbs) require
 `application/grpc+flatbuffers` over gRPC and `application/flatbuffers` over HTTP.
-The plain, VLAN, VXLAN and traffic generator services keep their existing APIs.
 
 Run `ync device list` to check the registry indices and names. New
 [snapshots](../tools/README.md) store the listing in `devices.fb` for
 inspection. Keep previous snapshots with their matching tools for rollback.
+
+## Upgrading plain device clients
+
+Upgrade the plain adapter, gateway, pipeline and generic operators, CLI,
+web UI and snapshot tools together. Replace
+`devices.plain.controlplane.plainpb.v1.DevicePlainService`
+with `devices.plain.controlplane.plainfb.v1.DevicePlainService` in clients,
+access policies and generic operator method paths. The
+[plain device RPCs](../devices/plain/controlplane/plainfb/v1/plain.fbs)
+use `application/grpc+flatbuffers` over gRPC and `application/flatbuffers`
+over HTTP. VLAN, VXLAN and traffic generators still use protobuf.
+
+Check both directions with `ync device plain show NAME`. Recapture
+[snapshots](../tools/README.md) that contain plain device JSON files.
+Keep the previous clients, gateway and snapshots together for rollback.
 
 ## Rebuilding Go clients
 
@@ -154,6 +168,7 @@ rm -f controlplane/ynpb/v1/counters.pb.go controlplane/ynpb/v1/counters_grpc.pb.
 rm -f controlplane/ynpb/v1/function.pb.go controlplane/ynpb/v1/function_grpc.pb.go
 rm -f controlplane/ynpb/v1/pipeline.pb.go controlplane/ynpb/v1/pipeline_grpc.pb.go
 rm -f controlplane/ynpb/v1/device.pb.go controlplane/ynpb/v1/device_grpc.pb.go
+rm -f devices/plain/controlplane/plainpb/v1/plain.pb.go devices/plain/controlplane/plainpb/v1/plain_grpc.pb.go
 rm -f operators/pipeline/operatorpb/v1/operator.pb.go operators/pipeline/operatorpb/v1/operator_grpc.pb.go
 make proto-go flatbuffers-go
 ```

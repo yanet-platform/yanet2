@@ -1,6 +1,9 @@
 import { Builder, Encoding } from 'flatbuffers';
+import * as common from '@yanet/flatbuffers/common/commonfb/v1';
 import * as fb from '@yanet/flatbuffers/controlplane/ynfb/v1';
 import { DeviceService } from '@yanet/flatbuffers/device';
+import * as plain from '@yanet/flatbuffers/devices/plain/controlplane/plainfb/v1';
+import { DevicePlainService } from '@yanet/flatbuffers/plain';
 import { createService, type CallOptions } from './client';
 import { call, decodeString } from './fb';
 
@@ -16,7 +19,7 @@ export const deviceIdentity = (device: fb.DeviceInfo | fb.DeviceId) => ({
 
 export interface DevicePipeline {
     name?: string;
-    // The editor keeps decimal text. The gateway expects a JSON number.
+    // The editor keeps decimal text until the request is built.
     weight?: string | number;
 }
 
@@ -25,13 +28,10 @@ export interface Device {
     output?: DevicePipeline[];
 }
 
-// Plain device update request/response
 export interface UpdateDevicePlainRequest {
     name?: string;
     device?: Device;
 }
-
-export interface UpdateDevicePlainResponse {}
 
 // VLAN device update request/response
 export interface UpdateDeviceVlanRequest {
@@ -92,7 +92,16 @@ export const toDevicePayload = (
     output: outputPipelines.map(toPipelinePayload),
 });
 
-const plainService = createService('devices.plain.controlplane.plainpb.v1.DevicePlainService');
+const packDevice = (builder: Builder, device: Device) => {
+    const binding = (pipeline: DevicePipeline) => {
+        const { name, weight } = toPipelinePayload(pipeline);
+        return common.DevicePipeline.createDevicePipeline(builder, builder.createString(name ?? ''), BigInt(weight ?? 0));
+    };
+    const input = common.Device.createInputVector(builder, (device.input ?? []).map(binding));
+    const output = common.Device.createOutputVector(builder, (device.output ?? []).map(binding));
+    return common.Device.createDevice(builder, input, output);
+};
+
 const vlanService = createService('devices.vlan.controlplane.vlanpb.v1.DeviceVlanService');
 const vxlanService = createService('devices.vxlan.controlplane.vxlanpb.v1.DeviceVxlanService');
 
@@ -102,8 +111,15 @@ export const devices = {
         builder.finish(fb.ListDevicesRequest.createListDevicesRequest(builder));
         return call(DeviceService.List, builder.asUint8Array(), options);
     },
-    updatePlain: (request: UpdateDevicePlainRequest, options?: CallOptions): Promise<UpdateDevicePlainResponse> => {
-        return plainService.callWithBody<UpdateDevicePlainResponse>('UpdateDevice', request, options);
+    updatePlain: async (request: UpdateDevicePlainRequest, options?: CallOptions): Promise<void> => {
+        const builder = new Builder();
+        const name = builder.createString(request.name ?? '');
+        const device = request.device ? packDevice(builder, request.device) : 0;
+        plain.UpdateDevicePlainRequest.startUpdateDevicePlainRequest(builder);
+        plain.UpdateDevicePlainRequest.addName(builder, name);
+        plain.UpdateDevicePlainRequest.addDevice(builder, device);
+        builder.finish(plain.UpdateDevicePlainRequest.endUpdateDevicePlainRequest(builder));
+        await call(DevicePlainService.UpdateDevice, builder.asUint8Array(), options);
     },
     updateVlan: (request: UpdateDeviceVlanRequest, options?: CallOptions): Promise<UpdateDeviceVlanResponse> => {
         return vlanService.callWithBody<UpdateDeviceVlanResponse>('UpdateDevice', request, options);

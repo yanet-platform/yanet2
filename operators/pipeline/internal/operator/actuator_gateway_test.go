@@ -22,7 +22,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	"github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
+	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
 	"github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanpb/v1"
 	op "github.com/yanet-platform/yanet2/operators/pipeline/internal/operator"
 )
@@ -40,7 +40,7 @@ type fakeGateway struct {
 	mu        sync.Mutex
 	calls     []string
 	pipelines map[string]*ynfb.Pipeline
-	plain     map[string]*commonpb.Device
+	plain     map[string]*commonfb.DeviceT
 	vlan      map[string]*vlanpb.UpdateDeviceVlanRequest
 }
 
@@ -60,7 +60,7 @@ func (m *fakePipelineService) Update(
 
 // fakePlainService adapts the shared fakeGateway to DevicePlainService.
 type fakePlainService struct {
-	plainpb.UnimplementedDevicePlainServiceServer
+	plainfb.UnimplementedDevicePlainServiceServer
 	gateway *fakeGateway
 }
 
@@ -68,8 +68,8 @@ type fakePlainService struct {
 // failure.
 func (m *fakePlainService) UpdateDevice(
 	ctx context.Context,
-	req *plainpb.UpdateDevicePlainRequest,
-) (*plainpb.UpdateDevicePlainResponse, error) {
+	req *plainfb.UpdateDevicePlainRequest,
+) (*xgrpc.FlatBuffer[plainfb.UpdateDevicePlainResponse], error) {
 	return m.gateway.updatePlainDevice(req)
 }
 
@@ -105,14 +105,15 @@ func (m *fakeGateway) updatePipeline(
 }
 
 func (m *fakeGateway) updatePlainDevice(
-	req *plainpb.UpdateDevicePlainRequest,
-) (*plainpb.UpdateDevicePlainResponse, error) {
+	req *plainfb.UpdateDevicePlainRequest,
+) (*xgrpc.FlatBuffer[plainfb.UpdateDevicePlainResponse], error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	m.calls = append(m.calls, "plain:"+req.GetName())
-	m.plain[req.GetName()] = req.GetDevice()
-	return &plainpb.UpdateDevicePlainResponse{}, m.plainFailures[req.GetName()]
+	name := string(req.Name())
+	m.calls = append(m.calls, "plain:"+name)
+	m.plain[name] = req.Device(nil).UnPack()
+	return plainfb.NewUpdateDevicePlainResponse(), m.plainFailures[name]
 }
 
 func (m *fakeGateway) updateVlanDevice(
@@ -144,7 +145,7 @@ func (m *fakeGateway) receivedPipeline(name string) *ynfb.Pipeline {
 
 // receivedPlainDevice returns the plain device bindings as last received,
 // or nil.
-func (m *fakeGateway) receivedPlainDevice(name string) *commonpb.Device {
+func (m *fakeGateway) receivedPlainDevice(name string) *commonfb.DeviceT {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -173,13 +174,13 @@ func startFakeGateway(t *testing.T) (*fakeGateway, operator.GatewayConfig) {
 		plainFailures:    map[string]error{},
 		vlanFailures:     map[string]error{},
 		pipelines:        map[string]*ynfb.Pipeline{},
-		plain:            map[string]*commonpb.Device{},
+		plain:            map[string]*commonfb.DeviceT{},
 		vlan:             map[string]*vlanpb.UpdateDeviceVlanRequest{},
 	}
 	server := grpc.NewServer()
 	ynfb.RegisterGatewayServer(server, gateway)
 	ynfb.RegisterPipelineServiceServer(server, &fakePipelineService{gateway: gateway})
-	plainpb.RegisterDevicePlainServiceServer(server, &fakePlainService{gateway: gateway})
+	plainfb.RegisterDevicePlainServiceServer(server, &fakePlainService{gateway: gateway})
 	vlanpb.RegisterDeviceVlanServiceServer(server, &fakeVlanService{gateway: gateway})
 	var workers errgroup.Group
 	workers.Go(func() error {
@@ -400,9 +401,9 @@ func Test_GatewayActuator_Apply_SendsConfiguredPayloads(t *testing.T) {
 	}
 	require.Equal(t, []string{"fn:decap", "fn:route"}, functions)
 
-	bindings := &commonpb.Device{
-		Input:  []*commonpb.DevicePipeline{{Name: "main", Weight: 1}},
-		Output: []*commonpb.DevicePipeline{{Name: "bypass", Weight: 2}},
+	bindings := &commonfb.DeviceT{
+		Input:  []*commonfb.DevicePipelineT{{Name: "main", Weight: 1}},
+		Output: []*commonfb.DevicePipelineT{{Name: "bypass", Weight: 2}},
 	}
 	require.Equal(t, bindings, gateway.receivedPlainDevice("eth0"))
 

@@ -1,11 +1,11 @@
-import { devices, toDevicePayload } from '@yanet/core/api';
+import { devices } from '@yanet/core/api';
 import type { BaseDevice, DeviceTypeManifest } from '@yanet/core/registry';
 import { IconPlain } from './icon';
 
 const save = async (device: BaseDevice): Promise<Record<string, unknown>> => {
     await devices.updatePlain({
         name: device.id.name,
-        device: toDevicePayload(device.inputPipelines, device.outputPipelines),
+        device: { input: device.inputPipelines, output: device.outputPipelines },
     });
     return {};
 };

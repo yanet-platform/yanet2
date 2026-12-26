@@ -8,7 +8,6 @@ import (
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
-	plainpb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
 	vlanpb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanpb/v1"
 	fwstatepb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
@@ -85,7 +84,7 @@ func Test_WriteRequest_RefusesAFieldOfAnotherShape(t *testing.T) {
 func Test_WriteRequest_RefusesANameFieldTheWriteLacks(t *testing.T) {
 	_, err := yanetsnap.WriteRequest(
 		&vlanpb.ShowDeviceVlanResponse{},
-		&plainpb.ShowDevicePlainResponse{},
+		&vlanpb.ShowDeviceVlanResponse{},
 		"name",
 		"vlan100",
 	)

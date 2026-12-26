@@ -9,34 +9,28 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	"github.com/yanet-platform/yanet2/controlplane/configstore"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
-	"github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
+	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
 	vlan "github.com/yanet-platform/yanet2/devices/vlan/controlplane"
 	"github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanpb/v1"
 )
 
-// TestUpdateDevice_ReclaimsSupersededDevice verifies that repeated
-// UpdateDevice calls do not leak shared-memory arena space.
-//
-// Each update after the first supersedes the previous generation's device;
-// freeing that handle destroys it once it is dangling, so the arena must
-// settle after the first supersede instead of decreasing indefinitely.
-func TestUpdateDevice_ReclaimsSupersededDevice(t *testing.T) {
+// Test_Plain_ReclaimsSupersededDevice verifies that repeated publications
+// stop consuming arena space after the first replacement.
+func Test_Plain_ReclaimsSupersededDevice(t *testing.T) {
 	dataplane := newDataplane(t, nil, "plain")
 	owner := attachAgent(t, dataplane, "plain")
 
 	service := NewDevicePlainService(NewBackend(owner, cpconfig.WithDelivery(dataplane.Deliver)))
-	request := &plainpb.UpdateDevicePlainRequest{
-		Name:   "d0",
-		Device: &commonpb.Device{},
-	}
+	request := fbtest.Receive(plainfb.NewUpdateDevicePlainRequest("d0", nil))
 
 	const updateCount = 32
 
@@ -64,13 +58,9 @@ func TestUpdateDevice_ReclaimsSupersededDevice(t *testing.T) {
 	}
 }
 
-// TestUpdateDevice_ReclaimsAcrossMultipleNames verifies that tracking and
-// retiring superseded handles works independently per device name.
-//
-// Two names are created and then updated for two more rounds: every
-// update destroys the device it supersedes for its own name, so after
-// the first superseding round the arena stops shrinking.
-func TestUpdateDevice_ReclaimsAcrossMultipleNames(t *testing.T) {
+// Test_Plain_ReclaimsAcrossMultipleNames verifies that replacing two
+// ports reclaims the previous allocation of each port independently.
+func Test_Plain_ReclaimsAcrossMultipleNames(t *testing.T) {
 	dataplane := newDataplane(t, nil, "plain")
 	owner := attachAgent(t, dataplane, "plain")
 
@@ -80,10 +70,7 @@ func TestUpdateDevice_ReclaimsAcrossMultipleNames(t *testing.T) {
 	var previousFreeBytes uintptr
 	for round := range 3 {
 		for _, name := range names {
-			_, err := service.UpdateDevice(t.Context(), &plainpb.UpdateDevicePlainRequest{
-				Name:   name,
-				Device: &commonpb.Device{},
-			})
+			_, err := service.UpdateDevice(t.Context(), fbtest.Receive(plainfb.NewUpdateDevicePlainRequest(name, nil)))
 			require.NoError(t, err)
 		}
 
@@ -106,7 +93,7 @@ func TestUpdateDevice_ReclaimsAcrossMultipleNames(t *testing.T) {
 	}
 }
 
-// Test_DevicePlainService_ShowDevice_UnknownName verifies that ShowDevice
+// Test_DevicePlainService_ShowDevice_UnknownName verifies that a read
 // reports NotFound for a name absent from the dataplane device registry.
 func Test_DevicePlainService_ShowDevice_UnknownName(t *testing.T) {
 	dataplane := newDataplane(t, nil, "plain")
@@ -114,17 +101,14 @@ func Test_DevicePlainService_ShowDevice_UnknownName(t *testing.T) {
 
 	service := NewDevicePlainService(NewBackend(owner, cpconfig.WithDelivery(dataplane.Deliver)))
 
-	resp, err := service.ShowDevice(t.Context(), &plainpb.ShowDevicePlainRequest{Name: "absent"})
+	resp, err := service.ShowDevice(t.Context(), fbtest.Receive(plainfb.NewShowDevicePlainRequest("absent")))
 
 	require.Nil(t, resp)
 	require.Equal(t, codes.NotFound, status.Code(err))
 }
 
 // Test_DevicePlainService_ShowDevice_ReportsLiveBindings verifies that
-// ShowDevice follows the latest published generation.
-//
-// The device is republished with a different binding set between two
-// reads, so the second read must report the replacement.
+// reads follow replacements and a missing device table clears both sides.
 func Test_DevicePlainService_ShowDevice_ReportsLiveBindings(t *testing.T) {
 	dataplane := newDataplane(t, nil, "plain")
 	owner := attachAgent(t, dataplane, "plain")
@@ -137,40 +121,34 @@ func Test_DevicePlainService_ShowDevice_ReportsLiveBindings(t *testing.T) {
 
 	service := NewDevicePlainService(NewBackend(owner, cpconfig.WithDelivery(dataplane.Deliver)))
 
-	_, err := service.UpdateDevice(t.Context(), &plainpb.UpdateDevicePlainRequest{
-		Name: "d0",
-		Device: &commonpb.Device{
-			Input:  []*commonpb.DevicePipeline{{Name: "p-in", Weight: 3}},
-			Output: []*commonpb.DevicePipeline{{Name: "p-out", Weight: 1}},
+	for _, device := range []*commonfb.DeviceT{
+		{
+			Input:  []*commonfb.DevicePipelineT{{Name: "p-in", Weight: 3}},
+			Output: []*commonfb.DevicePipelineT{{Name: "p-out", Weight: 1}},
 		},
-	})
-	require.NoError(t, err)
+		{Output: []*commonfb.DevicePipelineT{{Name: "p-out", Weight: 5}}},
+		nil,
+	} {
+		update := fbtest.Receive(plainfb.NewUpdateDevicePlainRequest("d0", device))
+		_, err := service.UpdateDevice(t.Context(), update)
+		require.NoError(t, err)
 
-	resp, err := service.ShowDevice(t.Context(), &plainpb.ShowDevicePlainRequest{Name: "d0"})
-	require.NoError(t, err)
-	require.True(t, proto.Equal(&commonpb.Device{
-		Input:  []*commonpb.DevicePipeline{{Name: "p-in", Weight: 3}},
-		Output: []*commonpb.DevicePipeline{{Name: "p-out", Weight: 1}},
-	}, resp.GetDevice()))
-
-	_, err = service.UpdateDevice(t.Context(), &plainpb.UpdateDevicePlainRequest{
-		Name: "d0",
-		Device: &commonpb.Device{
-			Output: []*commonpb.DevicePipeline{{Name: "p-out", Weight: 5}},
-		},
-	})
-	require.NoError(t, err)
-
-	resp, err = service.ShowDevice(t.Context(), &plainpb.ShowDevicePlainRequest{Name: "d0"})
-	require.NoError(t, err)
-	require.True(t, proto.Equal(&commonpb.Device{
-		Output: []*commonpb.DevicePipeline{{Name: "p-out", Weight: 5}},
-	}, resp.GetDevice()))
+		request := fbtest.Receive(plainfb.NewShowDevicePlainRequest("d0"))
+		response, err := service.ShowDevice(t.Context(), request)
+		require.NoError(t, err)
+		actual := fbtest.Receive(response).Device(nil)
+		require.NotNil(t, actual)
+		if device == nil {
+			require.Zero(t, actual.InputLength())
+			require.Zero(t, actual.OutputLength())
+		} else {
+			require.Equal(t, update.Device(nil).UnPack(), actual.UnPack())
+		}
+	}
 }
 
 // Test_DevicePlainService_ShowDevice_IgnoresOtherDeviceTypes verifies that
-// ShowDevice reports NotFound for a name registered by a device of a
-// different type, exercising the registry type filter.
+// a lookup by name alone cannot expose a device of another type.
 func Test_DevicePlainService_ShowDevice_IgnoresOtherDeviceTypes(t *testing.T) {
 	dataplane := newDataplane(t, nil, "plain", "vlan")
 
@@ -187,48 +165,45 @@ func Test_DevicePlainService_ShowDevice_IgnoresOtherDeviceTypes(t *testing.T) {
 
 	service := NewDevicePlainService(NewBackend(plainAgent, cpconfig.WithDelivery(dataplane.Deliver)))
 
-	resp, err := service.ShowDevice(t.Context(), &plainpb.ShowDevicePlainRequest{Name: "v0"})
+	resp, err := service.ShowDevice(t.Context(), fbtest.Receive(plainfb.NewShowDevicePlainRequest("v0")))
 
 	require.Nil(t, resp)
 	require.Equal(t, codes.NotFound, status.Code(err))
 }
 
-// TestDeleteDevice_ReleasesPublishedDevice verifies that deleting a
-// device removes it from the dataplane registry and forgets the published
-// entry, so the handle is reclaimed rather than left for a later update
-// under the same name.
-func TestDeleteDevice_ReleasesPublishedDevice(t *testing.T) {
+// Test_Plain_DeleteDevice_ReleasesPublishedDevice verifies that a deletion
+// removes the port from the registry and releases its handle.
+func Test_Plain_DeleteDevice_ReleasesPublishedDevice(t *testing.T) {
 	dataplane := newDataplane(t, nil, "plain")
 	owner := attachAgent(t, dataplane, "plain")
 
 	service := NewDevicePlainService(NewBackend(owner, cpconfig.WithDelivery(dataplane.Deliver)))
 	_, err := service.UpdateDevice(
 		t.Context(),
-		&plainpb.UpdateDevicePlainRequest{Name: "extra", Device: &commonpb.Device{}},
+		fbtest.Receive(plainfb.NewUpdateDevicePlainRequest("extra", nil)),
 	)
 	require.NoError(t, err)
-	_, err = service.ShowDevice(t.Context(), &plainpb.ShowDevicePlainRequest{Name: "extra"})
+	_, err = service.ShowDevice(t.Context(), fbtest.Receive(plainfb.NewShowDevicePlainRequest("extra")))
 	require.NoError(t, err)
 
 	require.NoError(t, service.DeleteDevice("extra"))
 
-	_, err = service.ShowDevice(t.Context(), &plainpb.ShowDevicePlainRequest{Name: "extra"})
+	_, err = service.ShowDevice(t.Context(), fbtest.Receive(plainfb.NewShowDevicePlainRequest("extra")))
 	require.Equal(t, codes.NotFound, status.Code(err))
 	err = service.DeleteDevice("extra")
 	require.ErrorIs(t, err, configstore.ErrNotFound)
 }
 
-// TestDeleteDevice_RefusedDeleteKeepsEntry verifies that a delete the
-// dataplane refuses leaves the published entry in place: the registry
-// delete runs before the entry is withdrawn.
-func TestDeleteDevice_RefusedDeleteKeepsEntry(t *testing.T) {
+// Test_Plain_DeleteDevice_RefusedDeleteKeepsEntry verifies that a refused
+// deletion preserves the published port.
+func Test_Plain_DeleteDevice_RefusedDeleteKeepsEntry(t *testing.T) {
 	dataplane := newDataplane(t, []string{"d0"}, "plain")
 	owner := attachAgent(t, dataplane, "plain")
 
 	service := NewDevicePlainService(NewBackend(owner, cpconfig.WithDelivery(dataplane.Deliver)))
 	_, err := service.UpdateDevice(
 		t.Context(),
-		&plainpb.UpdateDevicePlainRequest{Name: "d0", Device: &commonpb.Device{}},
+		fbtest.Receive(plainfb.NewUpdateDevicePlainRequest("d0", nil)),
 	)
 	require.NoError(t, err)
 
@@ -237,7 +212,7 @@ func TestDeleteDevice_RefusedDeleteKeepsEntry(t *testing.T) {
 	err = service.DeleteDevice("d0")
 	require.ErrorIs(t, err, cpconfig.ErrTopologyDevice)
 
-	_, err = service.ShowDevice(t.Context(), &plainpb.ShowDevicePlainRequest{Name: "d0"})
+	_, err = service.ShowDevice(t.Context(), fbtest.Receive(plainfb.NewShowDevicePlainRequest("d0")))
 	require.NoError(t, err)
 }
 
@@ -268,16 +243,16 @@ func attachAgent(t *testing.T, dataplane *nativetest.Dataplane, name string) *ag
 // argument, a pipeline no generation holds a failed precondition and
 // exhausted agent memory exhausted resources.
 func Test_DevicePlainService_UpdateDevice_ReportsRefusalStatuses(t *testing.T) {
-	many := make([]*commonpb.DevicePipeline, 4096)
+	many := make([]*commonfb.DevicePipelineT, 4096)
 	for idx := range many {
-		many[idx] = &commonpb.DevicePipeline{Name: fmt.Sprintf("pipeline-%d", idx), Weight: 1}
+		many[idx] = &commonfb.DevicePipelineT{Name: fmt.Sprintf("pipeline-%d", idx), Weight: 1}
 	}
 
 	cases := []struct {
 		name        string
 		agentMemory datasize.ByteSize
 		device      string
-		pipelines   []*commonpb.DevicePipeline
+		pipelines   []*commonfb.DevicePipelineT
 		code        codes.Code
 	}{
 		{
@@ -290,14 +265,14 @@ func Test_DevicePlainService_UpdateDevice_ReportsRefusalStatuses(t *testing.T) {
 			name:        "weight past the bound",
 			agentMemory: 2 * datasize.MB,
 			device:      "d0",
-			pipelines:   []*commonpb.DevicePipeline{{Name: "p0", Weight: 65536}},
+			pipelines:   []*commonfb.DevicePipelineT{{Name: "p0", Weight: 65536}},
 			code:        codes.InvalidArgument,
 		},
 		{
 			name:        "missing pipeline",
 			agentMemory: 2 * datasize.MB,
 			device:      "d0",
-			pipelines:   []*commonpb.DevicePipeline{{Name: "absent", Weight: 1}},
+			pipelines:   []*commonfb.DevicePipelineT{{Name: "absent", Weight: 1}},
 			code:        codes.FailedPrecondition,
 		},
 		{
@@ -315,13 +290,12 @@ func Test_DevicePlainService_UpdateDevice_ReportsRefusalStatuses(t *testing.T) {
 			require.NoError(t, err)
 			service := NewDevicePlainService(NewBackend(owner, cpconfig.WithDelivery(dataplane.Deliver)))
 
-			_, err = service.UpdateDevice(t.Context(), &plainpb.UpdateDevicePlainRequest{
-				Name:   tc.device,
-				Device: &commonpb.Device{Input: tc.pipelines},
-			})
+			_, err = service.UpdateDevice(t.Context(), fbtest.Receive(
+				plainfb.NewUpdateDevicePlainRequest(tc.device, &commonfb.DeviceT{Input: tc.pipelines}),
+			))
 			require.Equal(t, tc.code, status.Code(err), "error: %v", err)
 
-			_, err = service.ShowDevice(t.Context(), &plainpb.ShowDevicePlainRequest{Name: tc.device})
+			_, err = service.ShowDevice(t.Context(), fbtest.Receive(plainfb.NewShowDevicePlainRequest(tc.device)))
 			require.Equal(t, codes.NotFound, status.Code(err), "a refused update publishes nothing")
 		})
 	}

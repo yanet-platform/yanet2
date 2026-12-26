@@ -12,13 +12,14 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	"github.com/yanet-platform/yanet2/controlplane/configstore"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	plain "github.com/yanet-platform/yanet2/devices/plain/controlplane"
-	"github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
+	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
 	"github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanpb/v1"
 )
 
@@ -139,10 +140,8 @@ func Test_DeviceVlanService_ShowDevice_IgnoresOtherDeviceTypes(t *testing.T) {
 
 	plainAgent := attachAgent(t, dataplane, "plain")
 
-	_, err := plain.NewDevicePlainService(plain.NewBackend(plainAgent, cpconfig.WithDelivery(dataplane.Deliver))).UpdateDevice(t.Context(), &plainpb.UpdateDevicePlainRequest{
-		Name:   "p0",
-		Device: &commonpb.Device{},
-	})
+	port := plain.NewDevicePlainService(plain.NewBackend(plainAgent, cpconfig.WithDelivery(dataplane.Deliver)))
+	_, err := port.UpdateDevice(t.Context(), fbtest.Receive(plainfb.NewUpdateDevicePlainRequest("p0", nil)))
 	require.NoError(t, err)
 
 	vlanAgent := attachAgent(t, dataplane, "vlan")
