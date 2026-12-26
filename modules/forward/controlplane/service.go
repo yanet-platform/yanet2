@@ -3,23 +3,20 @@ package forward
 import (
 	"context"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	filterpbconv "github.com/yanet-platform/yanet2/common/go/filterpbconv/v1"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
-	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
+	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 )
 
-// RuleSet is the published payload: the accepted rule document together
-// with its shared-memory representation.
+// RuleSet holds the compiler input and the immutable response for readers.
 type RuleSet struct {
-	// Rules is the rule document exactly as accepted, echoed by reads.
-	Rules []*forwardpb.Rule
-	// Compiled is the rule document in the representation shared memory
-	// publishes.
 	Compiled []forwardshm.ForwardRule
+	Response *xgrpc.FlatBuffer[forwardfb.ShowConfigResponse]
 }
 
 // Backend abstracts shared memory operations.
@@ -35,7 +32,7 @@ type Backend interface {
 }
 
 type ForwardService struct {
-	forwardpb.UnimplementedForwardServiceServer
+	forwardfb.UnimplementedForwardServiceServer
 
 	backend Backend
 	core    *crud.Core[RuleSet]
@@ -49,110 +46,52 @@ func NewForwardService(backend Backend) *ForwardService {
 }
 
 func (m *ForwardService) ListConfigs(
-	ctx context.Context, request *forwardpb.ListConfigsRequest,
-) (*forwardpb.ListConfigsResponse, error) {
-	return &forwardpb.ListConfigsResponse{Configs: m.core.List()}, nil
+	ctx context.Context,
+	request *forwardfb.ListConfigsRequest,
+) (*xgrpc.FlatBuffer[forwardfb.ListConfigsResponse], error) {
+	builder := flatbuffers.NewBuilder(256)
+	builder.Finish((&forwardfb.ListConfigsResponseT{Configs: m.core.List()}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[forwardfb.ListConfigsResponse](builder), nil
 }
 
-func (m *ForwardService) ShowConfig(ctx context.Context, req *forwardpb.ShowConfigRequest) (*forwardpb.ShowConfigResponse, error) {
-	ruleSet, ok := m.core.Get(req.GetName())
+func (m *ForwardService) ShowConfig(
+	ctx context.Context,
+	request *forwardfb.ShowConfigRequest,
+) (*xgrpc.FlatBuffer[forwardfb.ShowConfigResponse], error) {
+	name := string(request.Name())
+	rules, ok := m.core.Get(name)
 	if !ok {
-		return nil, status.Errorf(codes.NotFound, "config %q not found", req.GetName())
+		return nil, status.Errorf(codes.NotFound, "config %q not found", name)
 	}
-
-	return &forwardpb.ShowConfigResponse{Name: req.Name, Rules: ruleSet.Rules}, nil
+	return rules.Response, nil
 }
 
-// UpdateConfig replaces the rule set for a named forward module config and
-// publishes it to the dataplane.
-//
-// A rule that leaves its counter empty is stored with "to_" plus its
-// target, so ShowConfig never returns an empty name for a rule applied here.
-// The request validation keeps a target within a device name, so the derived
-// name always fits a counter name. A non-empty counter is passed through
-// verbatim.
-func (m *ForwardService) UpdateConfig(ctx context.Context, req *forwardpb.UpdateConfigRequest) (*forwardpb.UpdateConfigResponse, error) {
-	name := req.GetName()
-	reqRules := req.Rules
-
-	rules := make([]forwardshm.ForwardRule, 0, len(reqRules))
-	for _, reqRule := range reqRules {
-		action := reqRule.GetAction()
-
-		// Assign onto the request's own action message: the ForwardRule
-		// built below and the reqRules published as the payload after
-		// the backend call both read this same action, so one assignment
-		// here keeps the shared-memory write and ShowConfig in agreement.
-		if action.Counter == "" {
-			action.Counter = "to_" + action.Target
-		}
-
-		devices, err := filterpbconv.ToDevices(reqRule.Devices)
-		if err != nil {
-			return nil, err
-		}
-		vlanRanges, err := filterpbconv.ToVlanRanges(reqRule.VlanRanges)
-		if err != nil {
-			return nil, err
-		}
-		src4s, err := filterpbconv.ToNet4sFromNetworks(reqRule.Sources4)
-		if err != nil {
-			return nil, err
-		}
-		dst4s, err := filterpbconv.ToNet4sFromNetworks(reqRule.Destinations4)
-		if err != nil {
-			return nil, err
-		}
-		src6s, err := filterpbconv.ToNet6sFromNetworks(reqRule.Sources6)
-		if err != nil {
-			return nil, err
-		}
-		dst6s, err := filterpbconv.ToNet6sFromNetworks(reqRule.Destinations6)
-		if err != nil {
-			return nil, err
-		}
-
-		rule := forwardshm.ForwardRule{
-			Target:     action.Target,
-			Mode:       ruleMode(action.Mode),
-			Counter:    action.Counter,
-			Devices:    devices,
-			VlanRanges: vlanRanges,
-			Src4s:      src4s,
-			Dst4s:      dst4s,
-			Src6s:      src6s,
-			Dst6s:      dst6s,
-		}
-
-		rules = append(rules, rule)
+func (m *ForwardService) UpdateConfig(
+	ctx context.Context,
+	request *forwardfb.UpdateConfigRequest,
+) (*xgrpc.FlatBuffer[forwardfb.UpdateConfigResponse], error) {
+	name := string(request.Name())
+	rules, err := readRules(request)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-
-	if err := m.core.Replace(name, RuleSet{Rules: reqRules, Compiled: rules}); err != nil {
+	if err := m.core.Replace(name, rules); err != nil {
 		return nil, crud.PublishError(name, err, forwardshm.ErrInvalidRule)
 	}
-
-	return &forwardpb.UpdateConfigResponse{}, nil
+	builder := flatbuffers.NewBuilder(32)
+	builder.Finish((&forwardfb.UpdateConfigResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[forwardfb.UpdateConfigResponse](builder), nil
 }
 
-func (m *ForwardService) DeleteConfig(ctx context.Context, req *forwardpb.DeleteConfigRequest) (*forwardpb.DeleteConfigResponse, error) {
-	name := req.GetName()
+func (m *ForwardService) DeleteConfig(
+	ctx context.Context,
+	request *forwardfb.DeleteConfigRequest,
+) (*xgrpc.FlatBuffer[forwardfb.DeleteConfigResponse], error) {
+	name := string(request.Name())
 	if err := m.core.Delete(name); err != nil {
 		return nil, crud.DeleteError(name, err)
 	}
-
-	return &forwardpb.DeleteConfigResponse{}, nil
-}
-
-// ruleMode returns the shared-memory mode of a request's mode; an unknown
-// mode passes through for the build to refuse.
-func ruleMode(mode forwardpb.ForwardMode) forwardshm.ForwardMode {
-	switch mode {
-	case forwardpb.ForwardMode_NONE:
-		return forwardshm.ModeNone
-	case forwardpb.ForwardMode_IN:
-		return forwardshm.ModeIn
-	case forwardpb.ForwardMode_OUT:
-		return forwardshm.ModeOut
-	}
-	return forwardshm.ForwardMode(mode)
+	builder := flatbuffers.NewBuilder(32)
+	builder.Finish((&forwardfb.DeleteConfigResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[forwardfb.DeleteConfigResponse](builder), nil
 }

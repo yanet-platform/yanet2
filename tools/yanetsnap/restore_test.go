@@ -16,7 +16,7 @@ import (
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
 	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
-	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
+	mirrorpb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorpb/v1"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
@@ -182,7 +182,7 @@ func Test_Restore_ReplaysAGeneratorHoldingNoFrame(t *testing.T) {
 // them, reporting each failure.
 func Test_Restore_KeepGoing_AttemptsEveryObject(t *testing.T) {
 	instance := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
-		CpConfigs: []*ynfb.CPConfigInfoT{{Type: "forward", Name: "a0"}, {Type: "forward", Name: "a1"}},
+		CpConfigs: []*ynfb.CPConfigInfoT{{Type: "mirror", Name: "a0"}, {Type: "mirror", Name: "a1"}},
 		Functions: []*ynfb.FunctionInfoT{{Name: "fn:one"}, {Name: "fn:two"}},
 		Pipelines: []*ynfb.PipelineInfoT{{Name: "in"}, {Name: "out"}},
 		Devices: []*ynfb.DeviceInfoT{
@@ -212,9 +212,9 @@ func Test_Restore_KeepGoing_AttemptsEveryObject(t *testing.T) {
 		}
 		for _, name := range []string{"a0", "a1"} {
 			require.NoError(t, writer.Capture(yanetsnap.Entry{
-				Kind: yanetsnap.KindConfig, Type: "forward", Name: name,
-				Path: yanetsnap.ObjectPath(yanetsnap.KindConfig, "forward", name),
-			}, &forwardpb.ShowConfigResponse{}))
+				Kind: yanetsnap.KindConfig, Type: "mirror", Name: name,
+				Path: yanetsnap.ObjectPath(yanetsnap.KindConfig, "mirror", name),
+			}, &mirrorpb.ShowConfigResponse{}))
 		}
 		for _, name := range []string{"fn:one", "fn:two"} {
 			entry := yanetsnap.Entry{

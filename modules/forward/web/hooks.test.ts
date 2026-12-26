@@ -17,7 +17,7 @@ describe('effectiveCounterName', () => {
 });
 
 describe('rulesToNgItems', () => {
-    it('reads a numeric mode from an older gateway as the named mode', () => {
+    it('reads a numeric mode as the named mode', () => {
         const [item] = rulesToNgItems([{ action: { target: 'eth0', mode: 2 } }]);
         expect(item.mode).toBe(ForwardMode.OUT);
     });

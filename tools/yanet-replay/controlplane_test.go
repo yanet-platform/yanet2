@@ -40,7 +40,6 @@ import (
 	dscpfb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpfb/v1"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
-	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
 	"github.com/yanet-platform/yanet2/modules/fwstate/controlplane"
 	fwstatefb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatefb/v1"
 	fwstatepb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
@@ -178,8 +177,8 @@ var moduleBuilders = map[string]moduleBuilder{
 	"forward": func(owner *agent.Agent, deliver cpconfig.Deliver, _ buildOptions) *moduleService {
 		service := forward.NewForwardService(forward.NewBackend(owner, cpconfig.WithDelivery(deliver)))
 		return newModuleService("forward",
-			registration{forwardpb.ForwardService_ServiceDesc.ServiceName, func(server *grpc.Server) {
-				forwardpb.RegisterForwardServiceServer(server, service)
+			registration{forwardfb.ForwardService_ServiceDesc.ServiceName, func(server *grpc.Server) {
+				forwardfb.RegisterForwardServiceServer(server, service)
 			}},
 			registration{forwardfb.MetricsService_ServiceDesc.ServiceName, func(server *grpc.Server) {
 				forwardfb.RegisterMetricsServiceServer(server, forward.NewMetricsService(service))

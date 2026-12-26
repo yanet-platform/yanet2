@@ -15,23 +15,23 @@ import (
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
+	mirrorpb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorpb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
 )
 
-// forwardResponse returns the read of a ruleset that covers the forms a
+// mirrorResponse returns the read of a ruleset that covers the forms a
 // document takes: a declared enum, an enum number no build declares, a
 // network and a range.
-func forwardResponse() *forwardpb.ShowConfigResponse {
-	return &forwardpb.ShowConfigResponse{Name: "forward0", Rules: []*forwardpb.Rule{{
-		Action: &forwardpb.Action{Mode: forwardpb.ForwardMode_OUT},
+func mirrorResponse() *mirrorpb.ShowConfigResponse {
+	return &mirrorpb.ShowConfigResponse{Name: "mirror0", Rules: []*mirrorpb.Rule{{
+		Action: &mirrorpb.Action{Mode: mirrorpb.MirrorMode_OUT},
 		Sources4: []*commonpb.IPv4Network{
 			commonpb.NewIPv4NetworkFrom4(xnetip.MustParseNetwork4("10.0.0.0/8")),
 		},
 		VlanRanges: []*filterpb.VlanRange{{From: 6, To: 6}},
 	}, {
-		Action: &forwardpb.Action{Mode: forwardpb.ForwardMode(99)},
+		Action: &mirrorpb.Action{Mode: mirrorpb.MirrorMode(99)},
 	}}}
 }
 
@@ -39,11 +39,11 @@ func forwardResponse() *forwardpb.ShowConfigResponse {
 // by its name, an enum number no build declares as the number, and a
 // network as its text, with one member per line.
 func Test_Encode_DocumentForm(t *testing.T) {
-	document, err := yanetsnap.Encode(forwardResponse())
+	document, err := yanetsnap.Encode(mirrorResponse())
 	require.NoError(t, err)
 
 	for _, fragment := range []string{
-		"{\n  \"name\": \"forward0\",\n  \"rules\": [",
+		"{\n  \"name\": \"mirror0\",\n  \"rules\": [",
 		"\"mode\": \"OUT\"",
 		"\"mode\": 99",
 		"\"sources4\": [\n        \"10.0.0.0/8\"",
@@ -57,7 +57,7 @@ func Test_Encode_DocumentForm(t *testing.T) {
 // Test_EncodeCompact_SingleLine verifies that the compact form holds the
 // same members on one line.
 func Test_EncodeCompact_SingleLine(t *testing.T) {
-	document, err := yanetsnap.EncodeCompact(forwardResponse())
+	document, err := yanetsnap.EncodeCompact(mirrorResponse())
 	require.NoError(t, err)
 
 	lines := strings.Split(strings.TrimSpace(string(document)), "\n")
@@ -72,7 +72,7 @@ func Test_EncodeCompact_SingleLine(t *testing.T) {
 func Test_RoundTrip_Message(t *testing.T) {
 	prefix, err := commonpb.NewIPPrefixFromPrefix(netip.MustParsePrefix("10.1.2.0/24"))
 	require.NoError(t, err)
-	messages := []proto.Message{forwardResponse(), prefix}
+	messages := []proto.Message{mirrorResponse(), prefix}
 	for _, message := range messages {
 		for _, encode := range []func(proto.Message) ([]byte, error){yanetsnap.Encode, yanetsnap.EncodeCompact} {
 			document, err := encode(message)
@@ -89,11 +89,11 @@ func Test_RoundTrip_Message(t *testing.T) {
 // which the Go encoder and the decoder refuse, is an empty object both
 // ways and takes no member.
 func Test_RoundTrip_FieldlessMessage(t *testing.T) {
-	document, err := yanetsnap.Encode(&forwardpb.UpdateConfigResponse{})
+	document, err := yanetsnap.Encode(&mirrorpb.UpdateConfigResponse{})
 	require.NoError(t, err)
 	require.Equal(t, "{}", strings.TrimSpace(string(document)))
 
-	target := &forwardpb.UpdateConfigResponse{}
+	target := &mirrorpb.UpdateConfigResponse{}
 	require.NoError(t, yanetsnap.Decode([]byte(`{}`), target))
 	require.ErrorContains(t, yanetsnap.Decode([]byte(`{"member": 1}`), target), "takes an empty object")
 }
@@ -105,23 +105,23 @@ func Test_Decode_Enum(t *testing.T) {
 	cases := []struct {
 		name      string
 		document  string
-		want      forwardpb.ForwardMode
+		want      mirrorpb.MirrorMode
 		wantError string
 	}{
 		{
 			name:     "declared name",
 			document: `{"rules": [{"action": {"mode": "IN"}}]}`,
-			want:     forwardpb.ForwardMode_IN,
+			want:     mirrorpb.MirrorMode_IN,
 		},
 		{
 			name:     "number",
 			document: `{"rules": [{"action": {"mode": 2}}]}`,
-			want:     forwardpb.ForwardMode_OUT,
+			want:     mirrorpb.MirrorMode_OUT,
 		},
 		{
 			name:     "number no build declares",
 			document: `{"rules": [{"action": {"mode": 77}}]}`,
-			want:     forwardpb.ForwardMode(77),
+			want:     mirrorpb.MirrorMode(77),
 		},
 		{
 			name:      "misspelled name",
@@ -131,7 +131,7 @@ func Test_Decode_Enum(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			target := &forwardpb.ShowConfigResponse{}
+			target := &mirrorpb.ShowConfigResponse{}
 			err := yanetsnap.Decode([]byte(tc.document), target)
 			if tc.wantError != "" {
 				require.ErrorContains(t, err, tc.wantError)
@@ -146,7 +146,7 @@ func Test_Decode_Enum(t *testing.T) {
 // Test_Decode_UnknownMember verifies that a member the type does not
 // declare fails the read and names its place in the document.
 func Test_Decode_UnknownMember(t *testing.T) {
-	err := yanetsnap.Decode([]byte(`{"name": "forward0", "rules": [{"nmae": "vlan100"}]}`), &forwardpb.ShowConfigResponse{})
+	err := yanetsnap.Decode([]byte(`{"name": "mirror0", "rules": [{"nmae": "vlan100"}]}`), &mirrorpb.ShowConfigResponse{})
 	require.ErrorContains(t, err, `unknown object member name "nmae" within "/rules/0"`)
 }
 
@@ -168,16 +168,16 @@ func Test_Writer_Capture_StoresNormalizedNetwork(t *testing.T) {
 		Addr: &commonpb.IPv4Address{Addr: 0x0a010203},
 		Mask: &commonpb.IPv4Address{Addr: 0xffffff00},
 	}
-	message := &forwardpb.ShowConfigResponse{Name: "forward0", Rules: []*forwardpb.Rule{{Sources4: []*commonpb.IPv4Network{network}}}}
+	message := &mirrorpb.ShowConfigResponse{Name: "mirror0", Rules: []*mirrorpb.Rule{{Sources4: []*commonpb.IPv4Network{network}}}}
 	require.NoError(t, writer.Capture(yanetsnap.Entry{
-		Kind: yanetsnap.KindConfig, Type: "forward", Name: "forward0", Path: "configs/forward/forward0.json",
+		Kind: yanetsnap.KindConfig, Type: "mirror", Name: "mirror0", Path: "configs/mirror/mirror0.json",
 	}, message))
 	_, err = writer.Finish()
 	require.NoError(t, err)
 
 	snapshot, err := yanetsnap.Load(directory)
 	require.NoError(t, err)
-	stored := snapshot.ConfigResponse("forward", "forward0").(*forwardpb.ShowConfigResponse).GetRules()[0].GetSources4()[0]
+	stored := snapshot.ConfigResponse("mirror", "mirror0").(*mirrorpb.ShowConfigResponse).GetRules()[0].GetSources4()[0]
 	require.Equal(t, uint32(0x0a010200), stored.GetAddr().GetAddr())
 	require.Equal(t, uint32(0xffffff00), stored.GetMask().GetAddr())
 }
@@ -189,10 +189,10 @@ func Test_Writer_Capture_RefusesWhatDoesNotEncode(t *testing.T) {
 	writer, err := yanetsnap.NewWriter(directory, "test")
 	require.NoError(t, err)
 
-	entry := yanetsnap.Entry{Kind: yanetsnap.KindConfig, Type: "forward", Name: "forward0", Path: "configs/forward/forward0.json"}
-	message := &forwardpb.ShowConfigResponse{Rules: []*forwardpb.Rule{{Sources4: []*commonpb.IPv4Network{{}}}}}
+	entry := yanetsnap.Entry{Kind: yanetsnap.KindConfig, Type: "mirror", Name: "mirror0", Path: "configs/mirror/mirror0.json"}
+	message := &mirrorpb.ShowConfigResponse{Rules: []*mirrorpb.Rule{{Sources4: []*commonpb.IPv4Network{{}}}}}
 	err = writer.Capture(entry, message)
-	require.ErrorContains(t, err, "config forward/forward0: encode")
+	require.ErrorContains(t, err, "config mirror/mirror0: encode")
 	manifest, err := writer.Finish()
 	require.NoError(t, err)
 	require.Empty(t, manifest.Files)
@@ -203,13 +203,13 @@ func Test_Writer_Capture_RefusesWhatDoesNotEncode(t *testing.T) {
 // Test_Encode_KeepsASetEmptyMessage verifies that an explicitly present
 // empty action survives JSON encoding and decoding.
 func Test_Encode_KeepsASetEmptyMessage(t *testing.T) {
-	message := &forwardpb.Rule{Action: &forwardpb.Action{}}
+	message := &mirrorpb.Rule{Action: &mirrorpb.Action{}}
 
 	document, err := yanetsnap.Encode(message)
 	require.NoError(t, err)
 	require.Equal(t, "{\n  \"action\": {}\n}", string(document))
 
-	fresh := &forwardpb.Rule{}
+	fresh := &mirrorpb.Rule{}
 	require.NoError(t, yanetsnap.Decode(document, fresh))
 	require.NotNil(t, fresh.GetAction())
 	require.True(t, proto.Equal(message, fresh))
@@ -241,7 +241,7 @@ func Test_Writer_Capture_RefusesAFieldThisBuildDoesNotKnow(t *testing.T) {
 		{
 			name: "at the top",
 			message: func(t *testing.T) proto.Message {
-				response := &forwardpb.ShowConfigResponse{Name: "forward0"}
+				response := &mirrorpb.ShowConfigResponse{Name: "mirror0"}
 				withUnknownField(t, response)
 				return response
 			},
@@ -249,9 +249,9 @@ func Test_Writer_Capture_RefusesAFieldThisBuildDoesNotKnow(t *testing.T) {
 		{
 			name: "inside a list",
 			message: func(t *testing.T) proto.Message {
-				rule := &forwardpb.Rule{}
+				rule := &mirrorpb.Rule{}
 				withUnknownField(t, rule)
-				return &forwardpb.ShowConfigResponse{Name: "forward0", Rules: []*forwardpb.Rule{rule}}
+				return &mirrorpb.ShowConfigResponse{Name: "mirror0", Rules: []*mirrorpb.Rule{rule}}
 			},
 		},
 		{
@@ -262,9 +262,9 @@ func Test_Writer_Capture_RefusesAFieldThisBuildDoesNotKnow(t *testing.T) {
 					Mask: &commonpb.IPv4Address{Addr: 0xffffff00},
 				}
 				withUnknownField(t, network)
-				return &forwardpb.ShowConfigResponse{
-					Name:  "forward0",
-					Rules: []*forwardpb.Rule{{Sources4: []*commonpb.IPv4Network{network}}},
+				return &mirrorpb.ShowConfigResponse{
+					Name:  "mirror0",
+					Rules: []*mirrorpb.Rule{{Sources4: []*commonpb.IPv4Network{network}}},
 				}
 			},
 		},
@@ -274,11 +274,11 @@ func Test_Writer_Capture_RefusesAFieldThisBuildDoesNotKnow(t *testing.T) {
 			directory := t.TempDir()
 			writer, err := yanetsnap.NewWriter(directory, "test")
 			require.NoError(t, err)
-			entry := yanetsnap.Entry{Kind: yanetsnap.KindConfig, Type: "forward", Name: "forward0", Path: "configs/forward/forward0.json"}
+			entry := yanetsnap.Entry{Kind: yanetsnap.KindConfig, Type: "mirror", Name: "mirror0", Path: "configs/mirror/mirror0.json"}
 
 			err = writer.Capture(entry, tc.message(t))
 
-			require.ErrorContains(t, err, "config forward/forward0: encode: the document does not read back as the same message")
+			require.ErrorContains(t, err, "config mirror/mirror0: encode: the document does not read back as the same message")
 			manifest, err := writer.Finish()
 			require.NoError(t, err)
 			require.Empty(t, manifest.Files)

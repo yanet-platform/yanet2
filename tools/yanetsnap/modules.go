@@ -17,7 +17,7 @@ import (
 	blackholefb "github.com/yanet-platform/yanet2/modules/blackhole/controlplane/blackholefb/v1"
 	decapfb "github.com/yanet-platform/yanet2/modules/decap/controlplane/decapfb/v1"
 	dscpfb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpfb/v1"
-	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
+	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
 	fwstatepb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
 	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
 	mirrorpb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorpb/v1"
@@ -78,16 +78,11 @@ var moduleKinds = Modules{
 		Order:       orderACL,
 		FlatBuffers: aclModule{},
 	},
-	"forward": showUpdate(
-		forwardpb.ForwardService_ServiceDesc.ServiceName, orderForward, "name",
-		func(name string) *forwardpb.ShowConfigRequest { return &forwardpb.ShowConfigRequest{Name: name} },
-		func(connection grpc.ClientConnInterface, ctx context.Context, request *forwardpb.ShowConfigRequest) (*forwardpb.ShowConfigResponse, error) {
-			return forwardpb.NewForwardServiceClient(connection).ShowConfig(ctx, request)
-		},
-		func(connection grpc.ClientConnInterface, ctx context.Context, request *forwardpb.UpdateConfigRequest) (*forwardpb.UpdateConfigResponse, error) {
-			return forwardpb.NewForwardServiceClient(connection).UpdateConfig(ctx, request)
-		},
-	),
+	"forward": {
+		Service:     forwardfb.ForwardService_ServiceDesc.ServiceName,
+		Order:       orderForward,
+		FlatBuffers: forwardModule{},
+	},
 	"mirror": showUpdate(
 		mirrorpb.MirrorService_ServiceDesc.ServiceName, orderMirror, "name",
 		func(name string) *mirrorpb.ShowConfigRequest { return &mirrorpb.ShowConfigRequest{Name: name} },

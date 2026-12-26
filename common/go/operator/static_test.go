@@ -23,17 +23,17 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	readinessfb "github.com/yanet-platform/yanet2/common/readinessfb/v1"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
+	mirrorpb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorpb/v1"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
 )
 
-// fakeGateway accepts registrations and records forward configurations
+// fakeGateway accepts registrations and records mirror configurations
 // alongside the functions that use them.
 type fakeGateway struct {
 	ynfb.UnimplementedGatewayServer
 
 	mu        sync.Mutex
-	configs   []*forwardpb.UpdateConfigRequest
+	configs   []*mirrorpb.UpdateConfigRequest
 	functions map[string]*ynfb.Function
 }
 
@@ -44,21 +44,21 @@ func (m *fakeGateway) Register(
 	return ynfb.NewRegisterResponse(ynfb.RegistrationStatusREGISTRATION_STATUS_REGISTERED), nil
 }
 
-// forwardServer records all configurations in publication order.
-type forwardServer struct {
-	forwardpb.UnimplementedForwardServiceServer
+// mirrorServer records all configurations in publication order.
+type mirrorServer struct {
+	mirrorpb.UnimplementedMirrorServiceServer
 
 	gateway *fakeGateway
 }
 
-func (m *forwardServer) UpdateConfig(
+func (m *mirrorServer) UpdateConfig(
 	ctx context.Context,
-	req *forwardpb.UpdateConfigRequest,
-) (*forwardpb.UpdateConfigResponse, error) {
+	req *mirrorpb.UpdateConfigRequest,
+) (*mirrorpb.UpdateConfigResponse, error) {
 	m.gateway.mu.Lock()
 	defer m.gateway.mu.Unlock()
-	m.gateway.configs = append(m.gateway.configs, proto.Clone(req).(*forwardpb.UpdateConfigRequest))
-	return &forwardpb.UpdateConfigResponse{}, nil
+	m.gateway.configs = append(m.gateway.configs, proto.Clone(req).(*mirrorpb.UpdateConfigRequest))
+	return &mirrorpb.UpdateConfigResponse{}, nil
 }
 
 // functionServer serves the functions the fake gateway holds.
@@ -93,10 +93,10 @@ func (m *functionServer) Update(
 }
 
 // snapshot returns all published configurations and the latest functions.
-func (m *fakeGateway) snapshot() ([]*forwardpb.UpdateConfigRequest, map[string]*ynfb.Function) {
+func (m *fakeGateway) snapshot() ([]*mirrorpb.UpdateConfigRequest, map[string]*ynfb.Function) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return append([]*forwardpb.UpdateConfigRequest(nil), m.configs...), maps.Clone(m.functions)
+	return append([]*mirrorpb.UpdateConfigRequest(nil), m.configs...), maps.Clone(m.functions)
 }
 
 // startFakeGateway serves the fake on a loopback port until the test ends
@@ -109,7 +109,7 @@ func startFakeGateway(t *testing.T) (*fakeGateway, string) {
 
 	server := grpc.NewServer()
 	ynfb.RegisterGatewayServer(server, gateway)
-	forwardpb.RegisterForwardServiceServer(server, &forwardServer{gateway: gateway})
+	mirrorpb.RegisterMirrorServiceServer(server, &mirrorServer{gateway: gateway})
 	ynfb.RegisterFunctionServiceServer(server, &functionServer{gateway: gateway})
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.Stop)
@@ -143,17 +143,17 @@ func staticConfig(gateway, server string) operator.StaticConfig {
 	}
 }
 
-// forwardTarget describes a forward configuration and a function that uses it.
-func forwardTarget(function string) operator.StaticTarget {
+// mirrorTarget describes a mirror configuration and a function that uses it.
+func mirrorTarget(function string) operator.StaticTarget {
 	return operator.StaticTarget{
-		Method:  forwardpb.ForwardService_UpdateConfig_FullMethodName,
-		Request: &forwardpb.UpdateConfigRequest{Name: "main"},
+		Method:  mirrorpb.MirrorService_UpdateConfig_FullMethodName,
+		Request: &mirrorpb.UpdateConfigRequest{Name: "main"},
 		Function: &ynfb.FunctionT{
 			Id: &commonfb.FunctionIdT{Name: function},
 			Chains: []*ynfb.FunctionChainT{{
 				Chain: &ynfb.ChainT{
 					Name:    "default",
-					Modules: []*commonfb.ModuleIdT{{Type: "forward", Name: "main"}},
+					Modules: []*commonfb.ModuleIdT{{Type: "mirror", Name: "main"}},
 				},
 				Weight: 1,
 			}},
@@ -177,14 +177,14 @@ func Test_NewStaticModuleOperator_RejectsInvalidTargets(t *testing.T) {
 		{
 			name: "prepared call and protobuf method",
 			targets: []operator.StaticTarget{{
-				Method: forwardpb.ForwardService_UpdateConfig_FullMethodName,
+				Method: mirrorpb.MirrorService_UpdateConfig_FullMethodName,
 				Call:   func(context.Context, grpc.ClientConnInterface) error { return nil },
 			}},
 			wantErr: "prepared call conflicts",
 		},
 		{
 			name:    "method without a slash",
-			targets: []operator.StaticTarget{{Method: "modules.forward.controlplane.forwardpb.v1.ForwardService.UpdateConfig"}},
+			targets: []operator.StaticTarget{{Method: "modules.mirror.controlplane.mirrorpb.v1.MirrorService.UpdateConfig"}},
 			wantErr: "package.Service/Method",
 		},
 		{
@@ -196,7 +196,7 @@ func Test_NewStaticModuleOperator_RejectsInvalidTargets(t *testing.T) {
 		},
 		{
 			name:    "unknown method",
-			targets: []operator.StaticTarget{{Method: "modules.forward.controlplane.forwardpb.v1.ForwardService/Replace"}},
+			targets: []operator.StaticTarget{{Method: "modules.mirror.controlplane.mirrorpb.v1.MirrorService/Replace"}},
 			wantErr: `has no method "Replace"`,
 		},
 		{
@@ -207,24 +207,24 @@ func Test_NewStaticModuleOperator_RejectsInvalidTargets(t *testing.T) {
 		{
 			name: "request of another type",
 			targets: []operator.StaticTarget{{
-				Method:  forwardpb.ForwardService_UpdateConfig_FullMethodName,
-				Request: &forwardpb.ShowConfigRequest{},
+				Method:  mirrorpb.MirrorService_UpdateConfig_FullMethodName,
+				Request: &mirrorpb.ShowConfigRequest{},
 			}},
-			wantErr: "takes modules.forward.controlplane.forwardpb.v1.UpdateConfigRequest, not " +
-				"modules.forward.controlplane.forwardpb.v1.ShowConfigRequest",
+			wantErr: "takes modules.mirror.controlplane.mirrorpb.v1.UpdateConfigRequest, not " +
+				"modules.mirror.controlplane.mirrorpb.v1.ShowConfigRequest",
 		},
 		{
 			name: "typed nil request",
 			targets: []operator.StaticTarget{{
-				Method:  forwardpb.ForwardService_UpdateConfig_FullMethodName,
-				Request: (*forwardpb.UpdateConfigRequest)(nil),
+				Method:  mirrorpb.MirrorService_UpdateConfig_FullMethodName,
+				Request: (*mirrorpb.UpdateConfigRequest)(nil),
 			}},
 			wantErr: "has no request",
 		},
 		{
 			name: "function without a name",
 			targets: func() []operator.StaticTarget {
-				target := forwardTarget("fn:one")
+				target := mirrorTarget("fn:one")
 				target.Function.Id = nil
 				return []operator.StaticTarget{target}
 			}(),
@@ -233,7 +233,7 @@ func Test_NewStaticModuleOperator_RejectsInvalidTargets(t *testing.T) {
 		{
 			name: "function without chains",
 			targets: func() []operator.StaticTarget {
-				target := forwardTarget("fn:one")
+				target := mirrorTarget("fn:one")
 				target.Function.Chains = nil
 				return []operator.StaticTarget{target}
 			}(),
@@ -246,7 +246,7 @@ func Test_NewStaticModuleOperator_RejectsInvalidTargets(t *testing.T) {
 		},
 		{
 			name:    "function declared twice",
-			targets: []operator.StaticTarget{forwardTarget("fn:one"), forwardTarget("fn:one")},
+			targets: []operator.StaticTarget{mirrorTarget("fn:one"), mirrorTarget("fn:one")},
 			wantErr: `function "fn:one" is declared twice`,
 		},
 	}
@@ -264,14 +264,14 @@ func Test_NewStaticModuleOperator_RejectsInvalidTargets(t *testing.T) {
 // Test_NewStaticModuleOperator_DetachesMessages verifies that a request or
 // function mutated by the caller after construction is not what gets pushed.
 func Test_NewStaticModuleOperator_DetachesMessages(t *testing.T) {
-	target := forwardTarget("fn:one")
+	target := mirrorTarget("fn:one")
 	gateway, endpoint := startFakeGateway(t)
 	op, err := operator.NewStaticModuleOperator(
 		"test", staticConfig(endpoint, freeEndpoint(t)), []operator.StaticTarget{target},
 	)
 	require.NoError(t, err)
 	target.Function.Chains[0].Weight = 7
-	target.Request.(*forwardpb.UpdateConfigRequest).Name = "mutated"
+	target.Request.(*mirrorpb.UpdateConfigRequest).Name = "mutated"
 
 	configs, functions := runUntilPushed(t, op, gateway)
 
@@ -297,7 +297,7 @@ func Test_NewStaticModuleOperator_RejectsInvalidReload(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := operator.NewStaticModuleOperator(
-				"test", staticConfig("127.0.0.1:1", "127.0.0.1:0"), []operator.StaticTarget{forwardTarget("fn:one")},
+				"test", staticConfig("127.0.0.1:1", "127.0.0.1:0"), []operator.StaticTarget{mirrorTarget("fn:one")},
 				operator.WithStaticReload(tc.interval, tc.load),
 			)
 			require.ErrorContains(t, err, "reload requires a positive interval and a loader")
@@ -311,11 +311,11 @@ func Test_StaticModuleOperator_ReloadRecoversAfterInvalidSnapshots(t *testing.T)
 	gateway, endpoint := startFakeGateway(t)
 	cfg := staticConfig(endpoint, freeEndpoint(t))
 	cfg.Reconcile.Interval = xcfg.MustNonZero(time.Hour)
-	updated := forwardTarget("fn:one")
-	updated.Request.(*forwardpb.UpdateConfigRequest).Name = "updated"
+	updated := mirrorTarget("fn:one")
+	updated.Request.(*mirrorpb.UpdateConfigRequest).Name = "updated"
 	attempts := 0
 	op, err := operator.NewStaticModuleOperator(
-		"test", cfg, []operator.StaticTarget{forwardTarget("fn:one")},
+		"test", cfg, []operator.StaticTarget{mirrorTarget("fn:one")},
 		operator.WithStaticReload(20*time.Millisecond, func() ([]operator.StaticTarget, error) {
 			attempts++
 			switch attempts {
@@ -343,7 +343,7 @@ func runUntilPushed(
 	t *testing.T,
 	op operator.Runnable,
 	gateway *fakeGateway,
-) ([]*forwardpb.UpdateConfigRequest, map[string]*ynfb.Function) {
+) ([]*mirrorpb.UpdateConfigRequest, map[string]*ynfb.Function) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	var group errgroup.Group
@@ -366,7 +366,7 @@ func runUntilPushed(
 // sends the request as given and the function reaches the gateway as declared.
 func Test_StaticModuleOperator_PushesConfigAndFunction(t *testing.T) {
 	gateway, endpoint := startFakeGateway(t)
-	target := forwardTarget("fn:one")
+	target := mirrorTarget("fn:one")
 	op, err := operator.NewStaticModuleOperator(
 		"test", staticConfig(endpoint, freeEndpoint(t)), []operator.StaticTarget{target},
 	)
@@ -386,7 +386,7 @@ func Test_StaticModuleOperator_ReadinessUnderInstanceName(t *testing.T) {
 	gateway, endpoint := startFakeGateway(t)
 	server := freeEndpoint(t)
 	op, err := operator.NewStaticModuleOperator(
-		"forward", staticConfig(endpoint, server), []operator.StaticTarget{forwardTarget("fn:one")},
+		"mirror", staticConfig(endpoint, server), []operator.StaticTarget{mirrorTarget("fn:one")},
 	)
 	require.NoError(t, err)
 
@@ -401,8 +401,8 @@ func Test_StaticModuleOperator_ReadinessUnderInstanceName(t *testing.T) {
 	conn, err := grpc.NewClient(server, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
-	service := operator.ReadinessServiceName("forward")
-	require.Equal(t, "operators.forward.operatorfb.v1.ReadinessService", service)
+	service := operator.ReadinessServiceName("mirror")
+	require.Equal(t, "operators.mirror.operatorfb.v1.ReadinessService", service)
 	response := &readinessfb.ReadyResponse{}
 	require.Eventually(t, func() bool {
 		err := conn.Invoke(ctx, "/"+service+"/Ready", readinessfb.NewRequest(), response,
@@ -432,12 +432,12 @@ func Test_StaticModuleOperator_ReadinessUnderInstanceName(t *testing.T) {
 // Test_NewStaticModuleOperator_AcceptsFunctionOnlyTarget verifies that a
 // target may publish only a function, with no module config of its own.
 func Test_NewStaticModuleOperator_AcceptsFunctionOnlyTarget(t *testing.T) {
-	target := forwardTarget("fn:one")
+	target := mirrorTarget("fn:one")
 	target.Method = ""
 	target.Request = nil
 
 	op, err := operator.NewStaticModuleOperator(
-		"forward",
+		"mirror",
 		operator.StaticConfig{
 			Server:   operator.GRPCServerConfig{Endpoint: xcfg.MustNonEmptyString("[::1]:0")},
 			Gateways: []operator.GatewayConfig{{Name: "gw0", Endpoint: xcfg.MustNonEmptyString("[::1]:0")}},
@@ -457,12 +457,12 @@ func Test_NewStaticModuleOperator_AcceptsFunctionOnlyTarget(t *testing.T) {
 // Test_NewMethodRequest_BuildsTypedRequest verifies that the spelled
 // method yields an empty request of the method's own input type.
 func Test_NewMethodRequest_BuildsTypedRequest(t *testing.T) {
-	request, err := operator.NewMethodRequest(forwardpb.ForwardService_UpdateConfig_FullMethodName, nil)
+	request, err := operator.NewMethodRequest(mirrorpb.MirrorService_UpdateConfig_FullMethodName, nil)
 	require.NoError(t, err)
 
-	typed, ok := request.(*forwardpb.UpdateConfigRequest)
+	typed, ok := request.(*mirrorpb.UpdateConfigRequest)
 	require.True(t, ok, "got %T", request)
-	require.True(t, proto.Equal(typed, &forwardpb.UpdateConfigRequest{}))
+	require.True(t, proto.Equal(typed, &mirrorpb.UpdateConfigRequest{}))
 }
 
 // Test_NewMethodRequest_RejectsUnlinkedService verifies that a method of a

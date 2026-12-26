@@ -22,8 +22,18 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
+	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 )
+
+// Test_ForwardRule_WireLimits verifies that the accepted names and modes
+// fit the representation used by the native builder.
+func Test_ForwardRule_WireLimits(t *testing.T) {
+	require.Equal(t, len(layout.Counter{}.Name), forwardfb.MaxCounterNameLen)
+	require.Equal(t, forwardshm.ModeNone, forwardshm.ForwardMode(forwardfb.ForwardModeNONE))
+	require.Equal(t, forwardshm.ModeIn, forwardshm.ForwardMode(forwardfb.ForwardModeIN))
+	require.Equal(t, forwardshm.ModeOut, forwardshm.ForwardMode(forwardfb.ForwardModeOUT))
+}
 
 // The networks the rules of the tests match.
 var (

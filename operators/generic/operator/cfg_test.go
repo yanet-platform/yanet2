@@ -11,9 +11,8 @@ import (
 
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	decapfb "github.com/yanet-platform/yanet2/modules/decap/controlplane/decapfb/v1"
+	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
 	"github.com/yanet-platform/yanet2/operators/generic/operator"
-
-	_ "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
 )
 
 // shippedInstanceConfigs lists the instance configs the package installs
@@ -85,7 +84,9 @@ func Test_ShippedInstanceConfigs_ConstructEndToEnd(t *testing.T) {
 				))
 			}
 
-			runnable, err := operator.NewOperator(cfg, operator.WithFlatBuffers(decapfb.DecapService_BinarySchema))
+			runnable, err := operator.NewOperator(cfg,
+				operator.WithFlatBuffers(decapfb.DecapService_BinarySchema, forwardfb.ForwardService_BinarySchema),
+			)
 			require.NoError(t, err)
 			require.NoError(t, runnable.Close())
 		})

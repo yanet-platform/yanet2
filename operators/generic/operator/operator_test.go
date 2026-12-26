@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -33,6 +34,7 @@ import (
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	decapfb "github.com/yanet-platform/yanet2/modules/decap/controlplane/decapfb/v1"
 	dscpfb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpfb/v1"
+	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
 	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 	"github.com/yanet-platform/yanet2/operators/generic/operator"
 
@@ -227,6 +229,7 @@ type pollingGateway struct {
 	ynfb.UnimplementedFunctionServiceServer
 	routemplspb.UnimplementedRouteMPLSServiceServer
 
+	forward      forwardServer
 	mu           sync.Mutex
 	requests     []proto.Message
 	aclUpdates   []aclUpdate
@@ -379,6 +382,21 @@ func (m *pollingGateway) DSCPUpdates() []*dscpfb.UpdateConfigRequest {
 	return slices.Clone(m.dscpUpdates)
 }
 
+// forwardServer retains the most recent request sent by the operator.
+type forwardServer struct {
+	forwardfb.UnimplementedForwardServiceServer
+	update atomic.Pointer[forwardfb.UpdateConfigRequest]
+}
+
+func (m *forwardServer) UpdateConfig(
+	ctx context.Context, request *forwardfb.UpdateConfigRequest,
+) (*xgrpc.FlatBuffer[forwardfb.UpdateConfigResponse], error) {
+	m.update.Store(request)
+	builder := flatbuffers.NewBuilder(32)
+	builder.Finish((&forwardfb.UpdateConfigResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[forwardfb.UpdateConfigResponse](builder), nil
+}
+
 // startPollingGateway serves linked modules and an optional unlinked schema.
 func startPollingGateway(t *testing.T, files *protoregistry.Files) (*pollingGateway, string) {
 	t.Helper()
@@ -407,6 +425,7 @@ func startPollingGateway(t *testing.T, files *protoregistry.Files) (*pollingGate
 	routemplspb.RegisterRouteMPLSServiceServer(server, gateway)
 	decapfb.RegisterDecapServiceServer(server, decapServer{Gateway: gateway})
 	dscpfb.RegisterDscpServiceServer(server, dscpServer{Gateway: gateway})
+	forwardfb.RegisterForwardServiceServer(server, &gateway.forward)
 	aclfb.RegisterACLServiceServer(server, aclServer{Gateway: gateway})
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.Stop)
@@ -751,6 +770,93 @@ func Test_NewOperator_DSCPInvalidAliases(t *testing.T) {
 			require.ErrorContains(t, err, tc.message)
 		})
 	}
+}
+
+// Test_NewOperator_ForwardNetworks verifies that both schema sources
+// preserve host, CIDR and explicit mask syntax in the YAML rule list.
+func Test_NewOperator_ForwardNetworks(t *testing.T) {
+	for _, source := range []string{"linked", "external"} {
+		t.Run(source, func(t *testing.T) {
+			path := writeModuleConfig(t, `
+defaults: &action {target: port1, mode: OUT}
+rules:
+  - action: {<<: *action, counter: picked}
+    sources4: [192.0.2.9/24, 198.51.100.1]
+    sources6: ["2001:db8:0:0:1234::/ffff:ffff:0:0:ffff::"]
+    destinations4: [10.1.1.1/255.0.0.0]
+    destinations6: ["::/0"]
+  - action: {mode: 1}
+`)
+			gateway, endpoint := startPollingGateway(t, nil)
+			config := decodeConfig(t, moduleInstance("forward", forwardfb.ForwardService_UpdateConfig_FullMethodName, path))
+			var options []operator.Option
+			if source == "external" {
+				schema := filepath.Join(t.TempDir(), "forward.bfbs")
+				require.NoError(t, os.WriteFile(schema, []byte(forwardfb.ForwardService_BinarySchema), 0o600))
+				config.Configs[0].Descriptors = schema
+			} else {
+				options = append(options, operator.WithFlatBuffers(forwardfb.ForwardService_BinarySchema))
+			}
+			runnable, err := operator.NewOperator(pollConfig(config, endpoint), options...)
+			require.NoError(t, err)
+			runPollingOperator(t, runnable)
+			require.Eventually(t, func() bool {
+				return gateway.forward.update.Load() != nil
+			}, 5*time.Second, 5*time.Millisecond)
+
+			request := gateway.forward.update.Load().UnPack()
+			require.Equal(t, "forward0", request.Name)
+			require.Len(t, request.Rules, 2)
+			rule := request.Rules[0]
+			require.Equal(t, &forwardfb.ActionT{
+				Target: "port1", Mode: forwardfb.ForwardModeOUT, Counter: "picked",
+			}, rule.Action)
+			require.Len(t, rule.Sources4, 2)
+			require.Equal(t, uint32(0xc0000200), rule.Sources4[0].Addr.Addr)
+			require.Equal(t, uint32(0xffffffff), rule.Sources4[1].Mask.Addr)
+			require.Len(t, rule.Sources6, 1)
+			require.Equal(t, uint64(0xffff000000000000), rule.Sources6[0].Mask.Lo)
+			require.Len(t, rule.Destinations4, 1)
+			require.Equal(t, uint32(0xff000000), rule.Destinations4[0].Mask.Addr)
+			require.Len(t, rule.Destinations6, 1)
+			require.Zero(t, rule.Destinations6[0].Mask.Hi)
+			require.Equal(t, forwardfb.ForwardModeIN, request.Rules[1].Action.Mode)
+		})
+	}
+}
+
+// Test_NewOperator_ForwardInvalidRule verifies that an empty mapping
+// cannot silently turn into a match-all network.
+func Test_NewOperator_ForwardInvalidRule(t *testing.T) {
+	for _, tc := range []struct {
+		name, rule, field string
+	}{
+		{"empty mapping", "sources4: [{}]", "sources4: [0]"},
+		{"wrong family", "destinations6: [192.0.2.1]", "destinations6: [0]"},
+		{"unknown mode", "action: {mode: 3}", "mode"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeModuleConfig(t, "rules: [{"+tc.rule+"}]")
+			config := decodeConfig(t, moduleInstance("forward", forwardfb.ForwardService_UpdateConfig_FullMethodName, path))
+			_, err := operator.NewOperator(config, operator.WithFlatBuffers(forwardfb.ForwardService_BinarySchema))
+			require.ErrorContains(t, err, tc.field)
+		})
+	}
+}
+
+// Test_NewOperator_ACLNetworkMapping verifies that the shared network
+// struct still accepts mappings on fields without a YAML string attribute.
+func Test_NewOperator_ACLNetworkMapping(t *testing.T) {
+	path := writeModuleConfig(t, `
+rules:
+  - kind: L3
+    actions: [{kind: Pass}]
+    sources4: [{addr: {addr: 3221225984}, mask: {addr: 4294967040}}]
+`)
+	config := decodeConfig(t, moduleInstance("acl", aclfb.ACLService_UpdateConfig_FullMethodName, path))
+	runnable, err := operator.NewOperator(config, operator.WithFlatBuffers(aclfb.ACLService_BinarySchema))
+	require.NoError(t, err)
+	require.NoError(t, runnable.Close())
 }
 
 // Test_NewOperator_MixedSchemas verifies that a bad FlatBuffers name holds

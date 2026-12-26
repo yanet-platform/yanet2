@@ -55,10 +55,10 @@ poll_interval: 0s
 
 configs:
   - name: vlan-phy
-    method: modules.forward.controlplane.forwardpb.v1.ForwardService/UpdateConfig
+    method: modules.forward.controlplane.forwardfb.v1.ForwardService/UpdateConfig
     file: /etc/yanet2/forward.d/vlan-phy-default.yaml
   - name: phy-vlan
-    method: modules.forward.controlplane.forwardpb.v1.ForwardService/UpdateConfig
+    method: modules.forward.controlplane.forwardfb.v1.ForwardService/UpdateConfig
     file: /etc/yanet2/forward.d/phy-vlan-default.yaml
 
 functions:
