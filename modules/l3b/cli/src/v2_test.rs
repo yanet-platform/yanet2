@@ -1602,3 +1602,17 @@ fn test_accepted_export_checks_real_addresses_and_ports() {
         }
     }
 }
+
+#[test]
+fn test_tunnel_unsupported_documents() {
+    let gre = SERVICE.replace("encapsulation: ipip", "encapsulation: gre");
+    document::parse::<VirtualServiceDocument>(&gre, true).unwrap();
+    for document in [
+        gre.replace("encapsulation: gre", "encapsulation: nat"),
+        format!("{gre}gre_key: 42"),
+        format!("{gre}gre_checksum: true"),
+        format!("{gre}gre_sequence: 1"),
+    ] {
+        assert!(document::parse::<VirtualServiceDocument>(&document, true).is_err());
+    }
+}
