@@ -26,6 +26,7 @@ type manifestRuntime struct {
 	commandCount     int
 	failStep         int
 	stepCount        int
+	renderedConfig   string
 	startYANETArgs   []string
 	failRestore      bool
 	failStartYANET   bool
@@ -48,7 +49,7 @@ func (m *manifestRuntime) ExecuteCommandWithTimeout(string, time.Duration) (stri
 	if m.stepCount >= m.failStep && m.failStep > 0 {
 		return "", errors.New("step failed")
 	}
-	return "", nil
+	return m.renderedConfig, nil
 }
 func (m *manifestRuntime) ExecuteCommands(...string) ([]string, error) { return nil, nil }
 func (m *manifestRuntime) ResetConnections()                           {}
@@ -661,4 +662,15 @@ func TestTruncateOutputBoundary(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestL3BBootRendersGuestConfigBeforeStartup(t *testing.T) {
+	const path = "scenarios/l3b-five-reals/manifest.yaml"
+	runtime := &manifestRuntime{renderedConfig: "guest clock domain"}
+	report := lab.RunManifest(runtime, path)
+	require.True(t, report.Success, "%+v", report.Results)
+	require.Equal(t, runtime.renderedConfig, runtime.startYANETArgs[1])
+	failed := &manifestRuntime{failStep: 1}
+	require.False(t, lab.RunManifest(failed, path).Success)
+	require.Empty(t, failed.startYANETArgs)
 }
