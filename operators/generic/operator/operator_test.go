@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -30,7 +31,8 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
-	decappb "github.com/yanet-platform/yanet2/modules/decap/controlplane/decappb/v1"
+	decapfb "github.com/yanet-platform/yanet2/modules/decap/controlplane/decapfb/v1"
+	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 	"github.com/yanet-platform/yanet2/operators/generic/operator"
 
 	_ "github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
@@ -45,35 +47,40 @@ func decodeConfig(t *testing.T, raw string) *operator.Config {
 	return cfg
 }
 
-// decapInstance spells a one-gateway decap instance pushing one module
+// routeMPLSInstance spells a one-gateway route-mpls instance pushing one module
 // config, with a one-chain function referencing it.
-func decapInstance(path string) string {
+func routeMPLSInstance(path string) string {
+	return moduleInstance("route-mpls", routeMPLSCreateMethod, path)
+}
+
+// moduleInstance binds a single module to a one-chain function.
+func moduleInstance(module, method, path string) string {
 	return fmt.Sprintf(`
-name: decap
+name: %[1]s
 gateways:
   - name: gw0
     endpoint: "[::1]:0"
 configs:
-  - name: decap0
-    method: %s
-    file: %s
+  - name: %[1]s0
+    method: %[2]s
+    file: %[3]s
 functions:
-  - name: fn:decap
+  - name: fn:%[1]s
     chains:
       - chain:
           name: default
           modules:
-            - type: decap
-              name: decap0
+            - type: %[1]s
+              name: %[1]s0
         weight: 1
-`, decapUpdateMethod, path)
+`, module, method, path)
 }
 
 // Test_NewOperator_BindsNameFromEntry verifies that a payload file without
 // a name constructs, the entry's name bound into the request.
 func Test_NewOperator_BindsNameFromEntry(t *testing.T) {
-	path := writeModuleConfig(t, "prefixes6: [2001:db8::/32]\n")
-	cfg := decodeConfig(t, decapInstance(path))
+	path := writeModuleConfig(t, "rules: [{prefix: 2001:db8::/32}]\n")
+	cfg := decodeConfig(t, routeMPLSInstance(path))
 
 	runnable, err := operator.NewOperator(cfg)
 	require.NoError(t, err)
@@ -83,12 +90,12 @@ func Test_NewOperator_BindsNameFromEntry(t *testing.T) {
 // Test_NewOperator_RejectsMismatchedFileName verifies that a file naming
 // another config than its entry is refused, not rebound.
 func Test_NewOperator_RejectsMismatchedFileName(t *testing.T) {
-	path := writeModuleConfig(t, "name: decap1\nprefixes6: [2001:db8::/32]\n")
-	cfg := decodeConfig(t, decapInstance(path))
+	path := writeModuleConfig(t, "name: route-mpls1\nrules: [{prefix: 2001:db8::/32}]\n")
+	cfg := decodeConfig(t, routeMPLSInstance(path))
 
 	_, err := operator.NewOperator(cfg)
 
-	require.ErrorContains(t, err, `names config "decap1", but the entry is named "decap0"`)
+	require.ErrorContains(t, err, `names config "route-mpls1", but the entry is named "route-mpls0"`)
 }
 
 // Test_NewOperator_ReadsModuleNameField verifies that a request naming
@@ -191,13 +198,13 @@ func Test_NewOperator_ConstructsForUnlinkedModule(t *testing.T) {
 // without the entry's service is refused with the service named, although
 // this binary links it.
 func Test_NewOperator_RejectsSetWithoutMethod(t *testing.T) {
-	cfg := decodeConfig(t, decapInstance(writeModuleConfig(t, "prefixes6: [2001:db8::/32]\n")))
+	cfg := decodeConfig(t, routeMPLSInstance(writeModuleConfig(t, "rules: [{prefix: 2001:db8::/32}]\n")))
 	cfg.Configs[0].Descriptors = writeDescriptorSet(t, unlinkedModule())
 
 	_, err := operator.NewOperator(cfg)
 
 	require.ErrorContains(t, err,
-		`configs[0]: service "modules.decap.controlplane.decappb.v1.DecapService" is not in the descriptor set`)
+		`configs[0]: service "modules.route_mpls.controlplane.routemplspb.v1.RouteMPLSService" is not in the descriptor set`)
 }
 
 // Test_NewOperator_RejectsUnreadableDescriptorSet verifies that a missing
@@ -217,21 +224,22 @@ func Test_NewOperator_RejectsUnreadableDescriptorSet(t *testing.T) {
 type pollingGateway struct {
 	ynfb.UnimplementedGatewayServer
 	ynfb.UnimplementedFunctionServiceServer
-	decappb.UnimplementedDecapServiceServer
+	routemplspb.UnimplementedRouteMPLSServiceServer
 
-	mu         sync.Mutex
-	requests   []proto.Message
-	aclUpdates []aclUpdate
-	functions  map[string]*ynfb.Function
-	failure    error
+	mu           sync.Mutex
+	requests     []proto.Message
+	aclUpdates   []aclUpdate
+	decapUpdates []*decapfb.UpdateConfigRequest
+	functions    map[string]*ynfb.Function
+	failure      error
 }
 
 func (m *pollingGateway) Register(ctx context.Context, req *ynfb.RegisterRequest) (*xgrpc.FlatBuffer[ynfb.RegisterResponse], error) {
 	return ynfb.NewRegisterResponse(ynfb.RegistrationStatusREGISTRATION_STATUS_REGISTERED), nil
 }
 
-func (m *pollingGateway) UpdateConfig(ctx context.Context, req *decappb.UpdateConfigRequest) (*decappb.UpdateConfigResponse, error) {
-	return &decappb.UpdateConfigResponse{}, m.Record(req)
+func (m *pollingGateway) CreateConfig(ctx context.Context, req *routemplspb.CreateConfigRequest) (*routemplspb.CreateConfigResponse, error) {
+	return &routemplspb.CreateConfigResponse{}, m.Record(req)
 }
 
 func (m *pollingGateway) Get(ctx context.Context, req *ynfb.GetFunctionRequest) (*xgrpc.FlatBuffer[ynfb.GetFunctionResponse], error) {
@@ -279,7 +287,7 @@ type aclUpdate struct {
 	Action aclfb.ActionKind
 }
 
-// aclServer records the single-rule updates sent alongside decap requests.
+// aclServer records the single-rule updates sent alongside protobuf requests.
 type aclServer struct {
 	aclfb.ACLServiceServer
 	Gateway *pollingGateway
@@ -315,6 +323,33 @@ func (m *pollingGateway) ACLUpdates() []aclUpdate {
 	return slices.Clone(m.aclUpdates)
 }
 
+// decapServer keeps the verified updates so the caller can check both families.
+type decapServer struct {
+	decapfb.UnimplementedDecapServiceServer
+	Gateway *pollingGateway
+}
+
+func (m decapServer) UpdateConfig(
+	ctx context.Context, request *decapfb.UpdateConfigRequest,
+) (*xgrpc.FlatBuffer[decapfb.UpdateConfigResponse], error) {
+	m.Gateway.RecordDecap(request)
+	builder := flatbuffers.NewBuilder(32)
+	builder.Finish((&decapfb.UpdateConfigResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[decapfb.UpdateConfigResponse](builder), nil
+}
+
+func (m *pollingGateway) RecordDecap(request *decapfb.UpdateConfigRequest) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.decapUpdates = append(m.decapUpdates, request)
+}
+
+func (m *pollingGateway) DecapUpdates() []*decapfb.UpdateConfigRequest {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.decapUpdates)
+}
+
 // startPollingGateway serves linked modules and an optional unlinked schema.
 func startPollingGateway(t *testing.T, files *protoregistry.Files) (*pollingGateway, string) {
 	t.Helper()
@@ -340,7 +375,8 @@ func startPollingGateway(t *testing.T, files *protoregistry.Files) (*pollingGate
 	}))
 	ynfb.RegisterGatewayServer(server, gateway)
 	ynfb.RegisterFunctionServiceServer(server, gateway)
-	decappb.RegisterDecapServiceServer(server, gateway)
+	routemplspb.RegisterRouteMPLSServiceServer(server, gateway)
+	decapfb.RegisterDecapServiceServer(server, decapServer{Gateway: gateway})
 	aclfb.RegisterACLServiceServer(server, aclServer{Gateway: gateway})
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.Stop)
@@ -398,9 +434,9 @@ func Test_NewOperator_PollsAtomicReplacement(t *testing.T) {
 			name = "module loaded from descriptors"
 		}
 		t.Run(name, func(t *testing.T) {
-			path := writeModuleConfig(t, "prefixes6: [2001:db8:1::/48]\n")
-			cfg := decodeConfig(t, decapInstance(path))
-			replacement := "prefixes6: [2001:db8:2::/48]\n"
+			path := writeModuleConfig(t, "rules: [{prefix: 2001:db8:1::/48}]\n")
+			cfg := decodeConfig(t, routeMPLSInstance(path))
+			replacement := "rules: [{prefix: 2001:db8:2::/48}]\n"
 			var files *protoregistry.Files
 			if described {
 				require.NoError(t, os.WriteFile(path, []byte("hop_limit: 64\n"), 0o644))
@@ -434,17 +470,17 @@ func Test_NewOperator_PollsAtomicReplacement(t *testing.T) {
 // Test_NewOperator_PollingSkipsEquivalentFiles verifies that unchanged bytes
 // and formatting-only changes do not trigger extra gateway applies.
 func Test_NewOperator_PollingSkipsEquivalentFiles(t *testing.T) {
-	path := writeModuleConfig(t, "prefixes6: [2001:db8::/32]\n")
+	path := writeModuleConfig(t, "rules: [{prefix: 2001:db8::/32}]\n")
 	gateway, endpoint := startPollingGateway(t, nil)
-	cfg := pollConfig(decodeConfig(t, decapInstance(path)), endpoint)
+	cfg := pollConfig(decodeConfig(t, routeMPLSInstance(path)), endpoint)
 	runnable, err := operator.NewOperator(cfg)
 	require.NoError(t, err)
 	runPollingOperator(t, runnable)
 	waitForRequests(t, gateway, 1)
 
 	for _, data := range []string{
-		"prefixes6: [2001:db8::/32]\n",
-		"# Formatting only.\nprefixes6:\n  - 2001:db8::/32\n",
+		"rules: [{prefix: 2001:db8::/32}]\n",
+		"# Formatting only.\nrules:\n  - prefix: 2001:db8::/32\n",
 	} {
 		replaceConfig(t, path, data)
 		require.Never(t, func() bool { return len(gateway.Requests()) > 1 }, 5*cfg.PollInterval, 5*time.Millisecond)
@@ -454,19 +490,19 @@ func Test_NewOperator_PollingSkipsEquivalentFiles(t *testing.T) {
 // Test_NewOperator_PollingDisabled verifies that the default keeps applying
 // the startup request after the file changes.
 func Test_NewOperator_PollingDisabled(t *testing.T) {
-	path := writeModuleConfig(t, "prefixes6: [2001:db8:1::/48]\n")
+	path := writeModuleConfig(t, "rules: [{prefix: 2001:db8:1::/48}]\n")
 	gateway, endpoint := startPollingGateway(t, nil)
-	cfg := decodeConfig(t, decapInstance(path))
+	cfg := decodeConfig(t, routeMPLSInstance(path))
 	cfg.Gateways[0].Endpoint = xcfg.MustNonEmptyString(endpoint)
 	cfg.Reconcile.Interval = xcfg.MustNonZero(20 * time.Millisecond)
 	runnable, err := operator.NewOperator(cfg)
 	require.NoError(t, err)
-	replaceConfig(t, path, "prefixes6: [2001:db8:2::/48]\n")
+	replaceConfig(t, path, "rules: [{prefix: 2001:db8:2::/48}]\n")
 	runPollingOperator(t, runnable)
 
 	for _, request := range waitForRequests(t, gateway, 4) {
-		decap := request.(*decappb.UpdateConfigRequest)
-		require.Equal(t, "2001:db8:1::/48", decap.GetPrefixes6()[0].AsLogValue())
+		tunnel := request.(*routemplspb.CreateConfigRequest)
+		require.Equal(t, "2001:db8:1::/48", tunnel.GetRules()[0].GetPrefix().AsLogValue())
 	}
 }
 
@@ -477,25 +513,25 @@ func Test_NewOperator_PollingPreservesSnapshotOnFailure(t *testing.T) {
 		name string
 		data string
 	}{
-		{name: "malformed YAML", data: "prefixes6: ["},
-		{name: "invalid address", data: "prefixes6: [not-a-prefix]"},
+		{name: "malformed YAML", data: "rules: ["},
+		{name: "invalid address", data: "rules: [{prefix: not-a-prefix}]"},
 		{name: "different config name", data: "name: another\n"},
 		{name: "file absent"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			first := writeModuleConfig(t, "prefixes6: [2001:db8:1::/48]\n")
-			second := writeModuleConfig(t, "prefixes6: [2001:db8:1::/48]\n")
+			first := writeModuleConfig(t, "rules: [{prefix: 2001:db8:1::/48}]\n")
+			second := writeModuleConfig(t, "rules: [{prefix: 2001:db8:1::/48}]\n")
 			gateway, endpoint := startPollingGateway(t, nil)
-			cfg := pollConfig(decodeConfig(t, decapInstance(first)), endpoint)
+			cfg := pollConfig(decodeConfig(t, routeMPLSInstance(first)), endpoint)
 			cfg.Reconcile.Interval = xcfg.MustNonZero(20 * time.Millisecond)
 			cfg.Configs = append(cfg.Configs, operator.ModuleConfig{
-				Name: xcfg.MustNonEmptyString("decap1"), Method: cfg.Configs[0].Method, File: xcfg.MustNonEmptyString(second),
+				Name: xcfg.MustNonEmptyString("route-mpls1"), Method: cfg.Configs[0].Method, File: xcfg.MustNonEmptyString(second),
 			})
 			core, observed := observer.New(zap.WarnLevel)
 			runnable, err := operator.NewOperator(cfg, operator.WithLog(zap.New(core)))
 			require.NoError(t, err)
-			replaceConfig(t, first, "prefixes6: [2001:db8:2::/48]\n")
+			replaceConfig(t, first, "rules: [{prefix: 2001:db8:2::/48}]\n")
 			if tc.data == "" {
 				require.NoError(t, os.Remove(second))
 			} else {
@@ -504,21 +540,21 @@ func Test_NewOperator_PollingPreservesSnapshotOnFailure(t *testing.T) {
 			runPollingOperator(t, runnable)
 			require.Eventually(t, func() bool { return observed.Len() > 0 }, 5*time.Second, 5*time.Millisecond)
 			for _, request := range waitForRequests(t, gateway, 4) {
-				decap := request.(*decappb.UpdateConfigRequest)
-				require.Equal(t, "2001:db8:1::/48", decap.GetPrefixes6()[0].AsLogValue())
+				tunnel := request.(*routemplspb.CreateConfigRequest)
+				require.Equal(t, "2001:db8:1::/48", tunnel.GetRules()[0].GetPrefix().AsLogValue())
 			}
 
-			require.NoError(t, os.WriteFile(second+".next", []byte("prefixes6: [2001:db8:2::/48]\n"), 0o644))
+			require.NoError(t, os.WriteFile(second+".next", []byte("rules: [{prefix: 2001:db8:2::/48}]\n"), 0o644))
 			require.NoError(t, os.Rename(second+".next", second))
 			require.Eventually(t, func() bool {
 				changed := map[string]bool{}
 				for _, request := range gateway.Requests() {
-					decap := request.(*decappb.UpdateConfigRequest)
-					if decap.GetPrefixes6()[0].AsLogValue() == "2001:db8:2::/48" {
-						changed[decap.GetName()] = true
+					tunnel := request.(*routemplspb.CreateConfigRequest)
+					if tunnel.GetRules()[0].GetPrefix().AsLogValue() == "2001:db8:2::/48" {
+						changed[tunnel.GetName()] = true
 					}
 				}
-				return changed["decap0"] && changed["decap1"]
+				return changed["route-mpls0"] && changed["route-mpls1"]
 			}, 5*time.Second, 5*time.Millisecond)
 		})
 	}
@@ -527,10 +563,10 @@ func Test_NewOperator_PollingPreservesSnapshotOnFailure(t *testing.T) {
 // Test_NewOperator_PollingPreemptsGatewayBackoff verifies that a file update
 // reaches a recovered gateway without waiting for its scheduled retry.
 func Test_NewOperator_PollingPreemptsGatewayBackoff(t *testing.T) {
-	path := writeModuleConfig(t, "prefixes6: [2001:db8:1::/48]\n")
+	path := writeModuleConfig(t, "rules: [{prefix: 2001:db8:1::/48}]\n")
 	gateway, endpoint := startPollingGateway(t, nil)
 	gateway.SetFailure(status.Error(codes.Unavailable, "gateway unavailable"))
-	cfg := pollConfig(decodeConfig(t, decapInstance(path)), endpoint)
+	cfg := pollConfig(decodeConfig(t, routeMPLSInstance(path)), endpoint)
 	core, observed := observer.New(zap.WarnLevel)
 	runnable, err := operator.NewOperator(cfg, operator.WithLog(zap.New(core)))
 	require.NoError(t, err)
@@ -539,10 +575,61 @@ func Test_NewOperator_PollingPreemptsGatewayBackoff(t *testing.T) {
 	require.Eventually(t, func() bool { return observed.Len() > 0 }, 5*time.Second, 5*time.Millisecond)
 
 	gateway.SetFailure(nil)
-	replaceConfig(t, path, "prefixes6: [2001:db8:2::/48]\n")
+	replaceConfig(t, path, "rules: [{prefix: 2001:db8:2::/48}]\n")
 	requests := waitForRequests(t, gateway, 2)
-	decap := requests[1].(*decappb.UpdateConfigRequest)
-	require.Equal(t, "2001:db8:2::/48", decap.GetPrefixes6()[0].AsLogValue())
+	tunnel := requests[1].(*routemplspb.CreateConfigRequest)
+	require.Equal(t, "2001:db8:2::/48", tunnel.GetRules()[0].GetPrefix().AsLogValue())
+}
+
+// Test_NewOperator_DecapPrefixes verifies that polling accepts CIDR strings
+// for both families and preserves the previous update on a family mismatch.
+func Test_NewOperator_DecapPrefixes(t *testing.T) {
+	path := writeModuleConfig(t, "prefixes4: [192.0.2.1/24]\nprefixes6: ['::ffff:192.0.2.9/120']\n")
+	gateway, endpoint := startPollingGateway(t, nil)
+	config := decodeConfig(t, moduleInstance("decap", decapfb.DecapService_UpdateConfig_FullMethodName, path))
+	core, observed := observer.New(zap.WarnLevel)
+	runnable, err := operator.NewOperator(
+		pollConfig(config, endpoint), operator.WithLog(zap.New(core)), operator.WithFlatBuffers(decapfb.DecapService_BinarySchema),
+	)
+	require.NoError(t, err)
+	runPollingOperator(t, runnable)
+
+	checkUpdate := func(count int, network4, network6 string) {
+		t.Helper()
+		require.Eventually(t, func() bool { return len(gateway.DecapUpdates()) == count }, 5*time.Second, 5*time.Millisecond)
+		request := gateway.DecapUpdates()[count-1]
+		require.Equal(t, "decap0", string(request.Name()))
+		prefixes4, prefixes6, err := decapfb.ReadPrefixes(request)
+		require.NoError(t, err)
+		require.Equal(t, []netip.Prefix{netip.MustParsePrefix(network4)}, prefixes4)
+		require.Equal(t, []netip.Prefix{netip.MustParsePrefix(network6)}, prefixes6)
+	}
+	checkUpdate(1, "192.0.2.0/24", "::ffff:192.0.2.0/120")
+	replaceConfig(t, path, "prefixes4: ['::ffff:192.0.2.1/128']\n")
+	require.Eventually(t, func() bool { return observed.Len() > 0 }, 5*time.Second, 5*time.Millisecond)
+	require.Len(t, gateway.DecapUpdates(), 1)
+	replaceConfig(t, path, "name: decap0\nprefixes4: [10.0.0.0/8]\nprefixes6: [2001:db8:1::ab/48]\n")
+	checkUpdate(2, "10.0.0.0/8", "2001:db8:1::/48")
+}
+
+// Test_NewOperator_DecapInvalidPrefixes verifies that malformed entries
+// cannot silently turn into default routes during startup.
+func Test_NewOperator_DecapInvalidPrefixes(t *testing.T) {
+	for _, tc := range []struct {
+		name, data, field string
+	}{
+		{"empty mapping", "prefixes4: [{}]", "prefixes4"},
+		{"IPv4 in IPv6 list", "prefixes6: [192.0.2.0/24]", "prefixes6"},
+		{"IPv6 without length", "prefixes6: [2001:db8::1]", "prefixes6"},
+		{"prefix length too large", "prefixes4: [192.0.2.0/33]", "prefixes4"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeModuleConfig(t, tc.data)
+			config := decodeConfig(t, moduleInstance("decap", decapfb.DecapService_UpdateConfig_FullMethodName, path))
+			_, err := operator.NewOperator(config, operator.WithFlatBuffers(decapfb.DecapService_BinarySchema))
+			require.ErrorContains(t, err, tc.field+": [0]")
+		})
+	}
 }
 
 // Test_NewOperator_MixedSchemas verifies that a bad FlatBuffers name holds
@@ -550,10 +637,10 @@ func Test_NewOperator_PollingPreemptsGatewayBackoff(t *testing.T) {
 func Test_NewOperator_MixedSchemas(t *testing.T) {
 	for _, source := range []string{"linked", "external"} {
 		t.Run(source, func(t *testing.T) {
-			first := writeModuleConfig(t, "prefixes6: [2001:db8:1::/48]\n")
+			first := writeModuleConfig(t, "rules: [{prefix: 2001:db8:1::/48}]\n")
 			second := writeModuleConfig(t, "rules: [{kind: L2, actions: [{kind: Deny}]}]\n")
 			gateway, endpoint := startPollingGateway(t, nil)
-			cfg := pollConfig(decodeConfig(t, decapInstance(first)), endpoint)
+			cfg := pollConfig(decodeConfig(t, routeMPLSInstance(first)), endpoint)
 			config := operator.ModuleConfig{
 				Name:   xcfg.MustNonEmptyString("edge"),
 				Method: xcfg.MustNonEmptyString(aclfb.ACLService_UpdateConfig_FullMethodName),
@@ -577,11 +664,11 @@ func Test_NewOperator_MixedSchemas(t *testing.T) {
 			}, 5*time.Second, 5*time.Millisecond)
 			initial := aclUpdate{Name: "edge", Action: aclfb.ActionKindDeny}
 			require.Equal(t, []aclUpdate{initial}, gateway.ACLUpdates())
-			require.Equal(t, "2001:db8:1::/48", gateway.Requests()[0].(*decappb.UpdateConfigRequest).GetPrefixes6()[0].AsLogValue())
+			require.Equal(t, "2001:db8:1::/48", gateway.Requests()[0].(*routemplspb.CreateConfigRequest).GetRules()[0].GetPrefix().AsLogValue())
 
 			const updated = "rules: [{kind: L2, actions: [{kind: Pass}]}]\n"
 			replaceConfig(t, second, "name: other\n"+updated)
-			replaceConfig(t, first, "prefixes6: [2001:db8:2::/48]\n")
+			replaceConfig(t, first, "rules: [{prefix: 2001:db8:2::/48}]\n")
 			require.Eventually(t, func() bool {
 				return observed.Len() >= 2
 			}, 5*time.Second, 5*time.Millisecond)
@@ -592,7 +679,7 @@ func Test_NewOperator_MixedSchemas(t *testing.T) {
 				return len(gateway.Requests()) == 2 && len(gateway.ACLUpdates()) == 2
 			}, 5*time.Second, 5*time.Millisecond)
 			require.Equal(t, []aclUpdate{initial, {Name: "edge", Action: aclfb.ActionKindPass}}, gateway.ACLUpdates())
-			require.Equal(t, "2001:db8:2::/48", gateway.Requests()[1].(*decappb.UpdateConfigRequest).GetPrefixes6()[0].AsLogValue())
+			require.Equal(t, "2001:db8:2::/48", gateway.Requests()[1].(*routemplspb.CreateConfigRequest).GetRules()[0].GetPrefix().AsLogValue())
 		})
 	}
 }
@@ -600,7 +687,7 @@ func Test_NewOperator_MixedSchemas(t *testing.T) {
 // Test_NewOperator_ExternalSchemaWins verifies that an explicit schema
 // cannot silently fall back to a linked method.
 func Test_NewOperator_ExternalSchemaWins(t *testing.T) {
-	cfg := decodeConfig(t, decapInstance(writeModuleConfig(t, "{}")))
+	cfg := decodeConfig(t, routeMPLSInstance(writeModuleConfig(t, "{}")))
 	path := filepath.Join(t.TempDir(), "external.bfbs")
 	cfg.Configs[0].Descriptors = path
 	require.NoError(t, os.WriteFile(path, []byte(aclfb.ACLService_BinarySchema), 0o600))

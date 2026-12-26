@@ -7,7 +7,7 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/yanet-platform/yanet2/controlplane/modulebase"
-	"github.com/yanet-platform/yanet2/modules/decap/controlplane/decappb/v1"
+	decapfb "github.com/yanet-platform/yanet2/modules/decap/controlplane/decapfb/v1"
 )
 
 // Option configures the DecapModule constructor.
@@ -37,8 +37,8 @@ func NewDecapModule(cfg *Config, options ...Option) (*DecapModule, error) {
 	}
 
 	decapService := NewDecapService(NewBackend(base.NativeAgent()))
-	base.AddService(decappb.DecapService_ServiceDesc.ServiceName, func(server *grpc.Server) {
-		decappb.RegisterDecapServiceServer(server, decapService)
+	base.AddService(decapfb.DecapService_ServiceDesc.ServiceName, func(server *grpc.Server) {
+		decapfb.RegisterDecapServiceServer(server, decapService)
 	})
 
 	return &DecapModule{Base: base}, nil

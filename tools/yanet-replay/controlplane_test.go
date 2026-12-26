@@ -35,7 +35,7 @@ import (
 	"github.com/yanet-platform/yanet2/modules/blackhole/controlplane"
 	blackholefb "github.com/yanet-platform/yanet2/modules/blackhole/controlplane/blackholefb/v1"
 	"github.com/yanet-platform/yanet2/modules/decap/controlplane"
-	decappb "github.com/yanet-platform/yanet2/modules/decap/controlplane/decappb/v1"
+	decapfb "github.com/yanet-platform/yanet2/modules/decap/controlplane/decapfb/v1"
 	"github.com/yanet-platform/yanet2/modules/dscp/controlplane"
 	dscppb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscppb/v1"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane"
@@ -213,8 +213,8 @@ var moduleBuilders = map[string]moduleBuilder{
 	"decap": func(owner *agent.Agent, deliver cpconfig.Deliver, _ buildOptions) *moduleService {
 		service := decap.NewDecapService(decap.NewBackend(owner, cpconfig.WithDelivery(deliver)))
 		return newModuleService("decap",
-			registration{decappb.DecapService_ServiceDesc.ServiceName, func(server *grpc.Server) {
-				decappb.RegisterDecapServiceServer(server, service)
+			registration{decapfb.DecapService_ServiceDesc.ServiceName, func(server *grpc.Server) {
+				decapfb.RegisterDecapServiceServer(server, service)
 			}},
 		)
 	},

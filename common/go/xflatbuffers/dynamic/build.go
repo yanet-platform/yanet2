@@ -2,10 +2,12 @@ package dynamic
 
 import (
 	"fmt"
+	"net/netip"
 	"slices"
 
 	flatbuffers "github.com/google/flatbuffers/go"
 
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	"github.com/yanet-platform/yanet2/common/go/xflatbuffers"
 	"github.com/yanet-platform/yanet2/common/go/xflatbuffers/reflection"
 )
@@ -36,6 +38,7 @@ type element struct {
 	Object      *reflection.Object
 	Enum        *reflection.Enum
 	Size, Align int
+	PutPrefix   func(*flatbuffers.Builder, netip.Prefix) error
 }
 
 func (m *encoder) element(dataType *reflection.Type) (element, error) {
@@ -55,6 +58,18 @@ func (m *encoder) element(dataType *reflection.Type) (element, error) {
 		result.Object = &object
 		if object.IsStruct() {
 			result.Size, result.Align = int(object.Bytesize()), int(object.Minalign())
+			switch string(object.Name()) {
+			case "common.commonfb.v1.IPv4Prefix":
+				if result.Size != commonfb.IPv4PrefixSize || result.Align != 4 {
+					return element{}, fmt.Errorf("incompatible IPv4 prefix layout")
+				}
+				result.PutPrefix = commonfb.PutIPv4Prefix
+			case "common.commonfb.v1.IPv6Prefix":
+				if result.Size != commonfb.IPv6PrefixSize || result.Align != 8 {
+					return element{}, fmt.Errorf("incompatible IPv6 prefix layout")
+				}
+				result.PutPrefix = commonfb.PutIPv6Prefix
+			}
 		}
 	} else if index >= 0 {
 		var enumeration reflection.Enum
@@ -209,6 +224,17 @@ func (m *encoder) vector(item element, value any) (flatbuffers.UOffsetT, error) 
 // Reserve one aligned region so field offsets include the compiler's
 // padding, even for nested structs in a vector.
 func (m *encoder) inline(item element, value any) error {
+	if item.PutPrefix != nil {
+		text, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("expected a CIDR string")
+		}
+		prefix, err := netip.ParsePrefix(text)
+		if err != nil {
+			return err
+		}
+		return item.PutPrefix(m.Builder, prefix)
+	}
 	m.Prep(item.Align, item.Size)
 	m.Pad(item.Size)
 	return m.write(m.Bytes[m.Head():][:item.Size], item, value)

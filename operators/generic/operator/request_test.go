@@ -15,14 +15,14 @@ import (
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	commonoperator "github.com/yanet-platform/yanet2/common/go/operator"
-	decappb "github.com/yanet-platform/yanet2/modules/decap/controlplane/decappb/v1"
 	dscppb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscppb/v1"
+	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 	"github.com/yanet-platform/yanet2/operators/generic/operator"
 )
 
 const (
-	decapUpdateMethod = "modules.decap.controlplane.decappb.v1.DecapService/UpdateConfig"
-	dscpUpdateMethod  = "modules.dscp.controlplane.dscppb.v1.DscpService/UpdateConfig"
+	routeMPLSCreateMethod = "modules.route_mpls.controlplane.routemplspb.v1.RouteMPLSService/CreateConfig"
+	dscpUpdateMethod      = "modules.dscp.controlplane.dscppb.v1.DscpService/UpdateConfig"
 	// unlinkedUpdateMethod is the method of a module that only its
 	// descriptor set describes.
 	unlinkedUpdateMethod = "operators.generic.operator.unlinkedpb.UnlinkedService/UpdateConfig"
@@ -115,19 +115,19 @@ func writeModuleConfig(t *testing.T, data string) string {
 // decodes into the request type the spelled method takes.
 func Test_LoadRequest_DecodesSpelledMethodRequest(t *testing.T) {
 	path := writeModuleConfig(t, `
-name: decap0
-prefixes4:
-  - 10.0.0.0/8
+name: tunnel0
+rules:
+  - prefix: 10.0.0.0/8
 `)
 
-	request, err := operator.LoadRequest(decapUpdateMethod, path, nil)
+	request, err := operator.LoadRequest(routeMPLSCreateMethod, path, nil)
 	require.NoError(t, err)
 
-	decap, ok := request.(*decappb.UpdateConfigRequest)
+	tunnel, ok := request.(*routemplspb.CreateConfigRequest)
 	require.True(t, ok)
-	require.Equal(t, "decap0", decap.GetName())
-	require.Len(t, decap.GetPrefixes4(), 1)
-	require.Equal(t, "10.0.0.0/8", decap.GetPrefixes4()[0].AsLogValue())
+	require.Equal(t, "tunnel0", tunnel.GetName())
+	require.Len(t, tunnel.GetRules(), 1)
+	require.Equal(t, "10.0.0.0/8", tunnel.GetRules()[0].GetPrefix().AsLogValue())
 }
 
 // Test_LoadRequest_IgnoresUnknownKeys verifies that newer module fields
@@ -163,10 +163,10 @@ func Test_LoadRequest_DescriptorSetMatchesLinkedTypes(t *testing.T) {
 		document string
 	}{
 		{
-			name:     "decap",
-			method:   decapUpdateMethod,
-			request:  &decappb.UpdateConfigRequest{},
-			document: "name: decap0\nfuture: 1\nprefixes4: [10.0.0.0/8]\nprefixes6: [2001:db8::/32]\n",
+			name:     "route-mpls",
+			method:   routeMPLSCreateMethod,
+			request:  &routemplspb.CreateConfigRequest{},
+			document: "name: tunnel0\nfuture: 1\nrules: [{prefix: 10.0.0.0/8}, {prefix: 2001:db8::/32}]\n",
 		},
 		{
 			name:    "dscp",

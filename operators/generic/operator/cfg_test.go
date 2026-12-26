@@ -10,9 +10,9 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
+	decapfb "github.com/yanet-platform/yanet2/modules/decap/controlplane/decapfb/v1"
 	"github.com/yanet-platform/yanet2/operators/generic/operator"
 
-	_ "github.com/yanet-platform/yanet2/modules/decap/controlplane/decappb/v1"
 	_ "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
 )
 
@@ -41,7 +41,7 @@ func Test_Config_PollInterval(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := operator.DefaultConfig()
-			err := xcfg.Decode([]byte(tc.setting+decapInstance("unused.yaml")), cfg, xcfg.WithKnownFields())
+			err := xcfg.Decode([]byte(tc.setting+routeMPLSInstance("unused.yaml")), cfg, xcfg.WithKnownFields())
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
 				return
@@ -85,7 +85,7 @@ func Test_ShippedInstanceConfigs_ConstructEndToEnd(t *testing.T) {
 				))
 			}
 
-			runnable, err := operator.NewOperator(cfg)
+			runnable, err := operator.NewOperator(cfg, operator.WithFlatBuffers(decapfb.DecapService_BinarySchema))
 			require.NoError(t, err)
 			require.NoError(t, runnable.Close())
 		})
@@ -199,7 +199,7 @@ func Test_Config_UnknownFunctionKeyIsCaught(t *testing.T) {
 name: decap
 configs:
   - name: decap0
-    method: modules.decap.controlplane.decappb.v1.DecapService/UpdateConfig
+    method: modules.decap.controlplane.decapfb.v1.DecapService/UpdateConfig
     file: /etc/yanet2/decap.d/default.yaml
 functions:
   - name: fn:decap
@@ -221,7 +221,7 @@ gateways:
     endpoint: "[::1]:8082"
 configs:
   - name: decap0
-    method: modules.decap.controlplane.decappb.v1.DecapService/UpdateConfig
+    method: modules.decap.controlplane.decapfb.v1.DecapService/UpdateConfig
     file: /etc/yanet2/decap.d/default.yaml
 `
 	cfg := operator.DefaultConfig()
@@ -242,10 +242,10 @@ gateways:
     endpoint: "[::1]:8080"
 configs:
   - name: decap0
-    method: modules.decap.controlplane.decappb.v1.DecapService/UpdateConfig
+    method: modules.decap.controlplane.decapfb.v1.DecapService/UpdateConfig
     file: /etc/yanet2/decap.d/default.yaml
   - name: decap0
-    method: /modules.decap.controlplane.decappb.v1.DecapService/UpdateConfig
+    method: /modules.decap.controlplane.decapfb.v1.DecapService/UpdateConfig
     file: /etc/yanet2/decap.d/other.yaml
 `
 	cfg := operator.DefaultConfig()
@@ -263,7 +263,7 @@ gateways:
     endpoint: "[::1]:8080"
 configs:
   - name: decap0
-    method: modules.decap.controlplane.decappb.v1.DecapService/UpdateConfig
+    method: modules.decap.controlplane.decapfb.v1.DecapService/UpdateConfig
     file: /etc/yanet2/decap.d/default.yaml
 functions:
   - name: fn:decap

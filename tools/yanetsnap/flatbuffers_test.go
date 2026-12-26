@@ -2,6 +2,7 @@ package yanetsnap_test
 
 import (
 	"context"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
@@ -17,6 +18,7 @@ import (
 	vxlanfb "github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanfb/v1"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	blackholefb "github.com/yanet-platform/yanet2/modules/blackhole/controlplane/blackholefb/v1"
+	decapfb "github.com/yanet-platform/yanet2/modules/decap/controlplane/decapfb/v1"
 	fwstatepb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
@@ -262,6 +264,91 @@ func Test_FlatBuffers_Blackhole(t *testing.T) {
 			require.NoError(t, os.WriteFile(path, tc.data, 0o600))
 			snapshot, err := yanetsnap.Load(directory)
 			require.ErrorContains(t, err, "configs/blackhole/drop.fb")
+			require.Nil(t, snapshot)
+		})
+	}
+}
+
+// binaryDecap returns both families without a name and records replayed writes.
+type binaryDecap struct {
+	decapfb.UnimplementedDecapServiceServer
+	writes chan *decapfb.UpdateConfigRequest
+}
+
+func (m *binaryDecap) ShowConfig(
+	ctx context.Context, request *decapfb.ShowConfigRequest,
+) (*xgrpc.FlatBuffer[decapfb.ShowConfigResponse], error) {
+	return decapfb.NewShowConfigResponse(
+		[]netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")},
+		[]netip.Prefix{netip.MustParsePrefix("::ffff:192.0.2.0/120")},
+	)
+}
+
+func (m *binaryDecap) UpdateConfig(
+	ctx context.Context, request *decapfb.UpdateConfigRequest,
+) (*xgrpc.FlatBuffer[decapfb.UpdateConfigResponse], error) {
+	m.writes <- request
+	builder := flatbuffers.NewBuilder(32)
+	builder.Finish((&decapfb.UpdateConfigResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[decapfb.UpdateConfigResponse](builder), nil
+}
+
+// Test_FlatBuffers_Decap verifies that each replay binds the manifest
+// name to both prefix sets and corrupt prefixes fail before replay.
+func Test_FlatBuffers_Decap(t *testing.T) {
+	inspected := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
+		CpConfigs: []*ynfb.CPConfigInfoT{{Type: "decap", Name: "tunnel"}},
+	}}
+	service := &binaryDecap{writes: make(chan *decapfb.UpdateConfigRequest, 1)}
+	connection := dialFake(t, inspected, func(server *grpc.Server) {
+		decapfb.RegisterDecapServiceServer(server, service)
+	})
+	directory := t.TempDir()
+	writer, err := yanetsnap.NewWriter(directory, "source")
+	require.NoError(t, err)
+	require.NoError(t, yanetsnap.Dump(t.Context(), connection, writer, yanetsnap.DumpOptions{}))
+	snapshot, err := yanetsnap.Load(directory)
+	require.NoError(t, err)
+	for range 2 {
+		report, err := snapshot.Restore(t.Context(), connection, yanetsnap.RestoreOptions{})
+		require.NoError(t, err)
+		require.Equal(t, 1, report.Applied)
+		require.Len(t, service.writes, 1)
+		request := <-service.writes
+		require.Equal(t, "tunnel", string(request.Name()))
+		prefixes4, prefixes6, err := decapfb.ReadPrefixes(request)
+		require.NoError(t, err)
+		require.Equal(t, []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}, prefixes4)
+		require.Equal(t, []netip.Prefix{netip.MustParsePrefix("::ffff:192.0.2.0/120")}, prefixes6)
+	}
+
+	path := filepath.Join(directory, "configs/decap/tunnel.fb")
+	stored, err := os.ReadFile(path)
+	require.NoError(t, err)
+	var response decapfb.ShowConfigResponse
+	require.True(t, response.InitFlatBuffer(stored))
+	var network commonfb.IPv6Prefix
+	require.True(t, response.Prefixes6(&network, 0))
+	require.True(t, network.MutatePrefixLen(128))
+	require.NoError(t, os.WriteFile(path, stored, 0o600))
+	other, err := yanetsnap.Load(directory)
+	require.NoError(t, err)
+	require.Equal(t, []string{"config decap/tunnel differs"},
+		yanetsnap.Compare(snapshot, other, yanetsnap.CompareOptions{Messages: true}),
+	)
+	require.True(t, network.MutatePrefixLen(129))
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"truncated response", stored[:len(stored)/2]},
+		{"invalid IPv6 length", stored},
+		{"obsolete protobuf document", []byte(`{"prefixes4":[]}`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, os.WriteFile(path, tc.data, 0o600))
+			snapshot, err := yanetsnap.Load(directory)
+			require.ErrorContains(t, err, "configs/decap/tunnel.fb")
 			require.Nil(t, snapshot)
 		})
 	}

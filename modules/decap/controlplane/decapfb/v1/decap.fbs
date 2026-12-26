@@ -1,0 +1,37 @@
+include "common/commonfb/v1/ipv4prefix.fbs";
+include "common/commonfb/v1/ipv6prefix.fbs";
+
+namespace modules.decap.controlplane.decapfb.v1;
+
+rpc_service DecapService {
+  ListConfigs(ListConfigsRequest):ListConfigsResponse;
+  ShowConfig(ShowConfigRequest):ShowConfigResponse;
+  /// Atomically replace both prefix sets of the named configuration.
+  UpdateConfig(UpdateConfigRequest):UpdateConfigResponse;
+  /// A pipeline that still references the configuration prevents deletion.
+  DeleteConfig(DeleteConfigRequest):DeleteConfigResponse;
+}
+
+table ListConfigsRequest {}
+
+table ListConfigsResponse { configs:[string]; }
+
+table ShowConfigRequest { name:string; }
+
+/// Each family is sorted by network address and prefix length, without duplicates.
+table ShowConfigResponse {
+  prefixes4:[common.commonfb.v1.IPv4Prefix];
+  prefixes6:[common.commonfb.v1.IPv6Prefix];
+}
+
+table UpdateConfigRequest {
+  name:string;
+  prefixes4:[common.commonfb.v1.IPv4Prefix];
+  prefixes6:[common.commonfb.v1.IPv6Prefix];
+}
+
+table UpdateConfigResponse {}
+
+table DeleteConfigRequest { name:string; }
+
+table DeleteConfigResponse {}

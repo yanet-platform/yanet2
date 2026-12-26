@@ -433,7 +433,7 @@ gateways: [{name: numa0, endpoint: "[::1]:8080"}]
 register: {interval: 1s}
 reconcile: {interval: 1s, initial_backoff: 100ms, max_backoff: 1s}
 configs:
-  - {name: decap0, method: modules.decap.controlplane.decappb.v1.DecapService/UpdateConfig, file: /tmp/yanet/config/operators/decap-prefixes.yaml}
+  - {name: decap0, method: modules.decap.controlplane.decapfb.v1.DecapService/UpdateConfig, file: /tmp/yanet/config/operators/decap-prefixes.yaml}
 functions:
   - name: "fn:decap"
     chains:
