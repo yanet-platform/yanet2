@@ -162,7 +162,7 @@ type Snapshot struct {
 	// pipelines, agents and devices.
 	Instance *ynfb.InstanceInfo
 	// Workers is nil when the worker counters were not captured.
-	Workers *ynpb.WorkerCountersResponse
+	Workers *ynfb.WorkerCountersResponse
 	Configs []Config
 	// Keep the replay order and contracts selected at load time.
 	modules Modules
@@ -482,14 +482,23 @@ func (m *Snapshot) Missed() []string {
 	return missed
 }
 
+// readBinary checks which RPC produced the file before decoding its root.
+func (m *Snapshot) readBinary(entry Entry, service, method string) ([]byte, error) {
+	if entry.Service != service || entry.Method != method {
+		return nil, fmt.Errorf("%s: unexpected RPC %s/%s", entry.Path, entry.Service, entry.Method)
+	}
+	data, err := os.ReadFile(filepath.Join(m.Dir, entry.Path))
+	if err != nil {
+		return nil, fmt.Errorf("read snapshot file: %w", err)
+	}
+	return data, nil
+}
+
 func (m *Snapshot) load(entry Entry) error {
 	if entry.Kind == KindInstance {
-		if entry.Service != ynfb.InspectService_ServiceDesc.ServiceName || entry.Method != "Inspect" {
-			return fmt.Errorf("%s: unexpected RPC %s/%s", entry.Path, entry.Service, entry.Method)
-		}
-		data, err := os.ReadFile(filepath.Join(m.Dir, entry.Path))
+		data, err := m.readBinary(entry, ynfb.InspectService_ServiceDesc.ServiceName, "Inspect")
 		if err != nil {
-			return fmt.Errorf("read snapshot file: %w", err)
+			return err
 		}
 		var response ynfb.InspectResponse
 		if !response.InitFlatBuffer(data) {
@@ -501,13 +510,22 @@ func (m *Snapshot) load(entry Entry) error {
 		}
 		return nil
 	}
-	if kind := m.modules[entry.Type]; entry.Kind == KindConfig && kind.FlatBuffers != nil {
-		if entry.Service != kind.Service || entry.Method != "ShowConfig" {
-			return fmt.Errorf("%s: unexpected RPC %s/%s", entry.Path, entry.Service, entry.Method)
-		}
-		data, err := os.ReadFile(filepath.Join(m.Dir, entry.Path))
+	if entry.Kind == KindWorkers {
+		data, err := m.readBinary(entry, ynfb.CountersService_ServiceDesc.ServiceName, "Workers")
 		if err != nil {
-			return fmt.Errorf("read snapshot file: %w", err)
+			return err
+		}
+		var response ynfb.WorkerCountersResponse
+		if !response.InitFlatBuffer(data) {
+			return fmt.Errorf("decode %s: invalid Workers FlatBuffer", entry.Path)
+		}
+		m.Workers = &response
+		return nil
+	}
+	if kind := m.modules[entry.Type]; entry.Kind == KindConfig && kind.FlatBuffers != nil {
+		data, err := m.readBinary(entry, kind.Service, "ShowConfig")
+		if err != nil {
+			return err
 		}
 		config, err := kind.FlatBuffers.Load(entry.Name, data)
 		if err != nil {
@@ -521,8 +539,6 @@ func (m *Snapshot) load(entry Entry) error {
 		return err
 	}
 	switch typed := message.(type) {
-	case *ynpb.WorkerCountersResponse:
-		m.Workers = typed
 	case *ynpb.GetFunctionResponse:
 		m.Functions = append(m.Functions, typed.GetFunction())
 	case *ynpb.GetPipelineResponse:
@@ -551,8 +567,6 @@ func (m *Snapshot) load(entry Entry) error {
 // newMessage returns the empty message an entry holds.
 func newMessage(entry Entry, modules Modules) proto.Message {
 	switch entry.Kind {
-	case KindWorkers:
-		return &ynpb.WorkerCountersResponse{}
 	case KindFunction:
 		return &ynpb.GetFunctionResponse{}
 	case KindPipeline:

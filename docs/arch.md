@@ -82,6 +82,19 @@ Run `ync common memory list` to check the live limit before retrying a timed-out
 extension. Each successful call adds the requested bytes, rounded up to a
 multiple of eight.
 
+## Upgrading counter clients
+
+Upgrade the control plane, CLI, web UI and snapshot tools together. Replace
+`controlplane.ynpb.v1.CountersService` with `controlplane.ynfb.v1.CountersService`
+in external clients and access policies. The old service name is no longer
+registered. [ByTags, Workers and Ports](../controlplane/ynfb/v1/counters.fbs)
+require `application/grpc+flatbuffers` over gRPC and `application/flatbuffers`
+over HTTP.
+
+Run `ync counters`, `ync counters workers` and `ync counters ports` to check
+the three reads. Recapture [snapshots](../tools/README.md) that contain
+`workers.json` before replay. Keep the old snapshots and tools for rollback.
+
 ## Rebuilding Go clients
 
 When rebuilding an existing checkout, remove the obsolete Go bindings
@@ -94,6 +107,7 @@ rm -f controlplane/ynpb/v1/auth.pb.go controlplane/ynpb/v1/auth_grpc.pb.go
 rm -f controlplane/ynpb/v1/logging.pb.go controlplane/ynpb/v1/logging_grpc.pb.go
 rm -f controlplane/ynpb/v1/inspect.pb.go controlplane/ynpb/v1/inspect_grpc.pb.go
 rm -f controlplane/ynpb/v1/memory.pb.go controlplane/ynpb/v1/memory_grpc.pb.go
+rm -f controlplane/ynpb/v1/counters.pb.go controlplane/ynpb/v1/counters_grpc.pb.go
 make proto-go flatbuffers-go
 ```
 

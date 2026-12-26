@@ -7,14 +7,14 @@ import (
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 )
 
 // Test_CounterTagLengths_MatchC verifies that the pure-Go counter-tag
 // bounds match the fixed-size C buffers, including their terminating bytes.
 func Test_CounterTagLengths_MatchC(t *testing.T) {
-	require.Equal(t, ynpb.MaxCounterTagKeyLen, len(layout.CounterTag{}.Key))
-	require.Equal(t, ynpb.MaxCounterTagValueLen, len(layout.CounterTag{}.Value))
+	require.Equal(t, ynfb.MaxCounterTagKeyLen, len(layout.CounterTag{}.Key))
+	require.Equal(t, ynfb.MaxCounterTagValueLen, len(layout.CounterTag{}.Value))
 }
 
 // Test_CounterNameLen_MatchesC verifies that the pure-Go counter name bound

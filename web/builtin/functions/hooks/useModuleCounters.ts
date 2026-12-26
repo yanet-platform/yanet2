@@ -44,7 +44,7 @@ export const useModuleCounters = (
                 query: ['rx'],
             });
             const grouped = groupCounterPacketsAndBytes(
-                response.groups,
+                response,
                 ['function', 'chain', 'module_type', 'module_name'],
             );
 

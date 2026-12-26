@@ -318,7 +318,7 @@ func Test_Whole_RefusesASnapshotThatMissesAnObject(t *testing.T) {
 			Error: "rings ring0: away"},
 		yanetsnap.Entry{Kind: yanetsnap.KindRing, Path: "objects/ring",
 			Attributes: map[string]string{"class": "rings"}, Error: "rings: away"},
-		yanetsnap.Entry{Kind: yanetsnap.KindWorkers, Path: "workers.json", Error: "workers: away"},
+		yanetsnap.Entry{Kind: yanetsnap.KindWorkers, Path: "workers.fb", Error: "workers: away"},
 	)
 
 	require.ErrorContains(t, whole(snapshot), "3 objects of the configuration were not captured")
@@ -992,10 +992,12 @@ func automaticIngress(snapshot *yanetsnap.Snapshot, registry []zone.Device) stri
 	for _, info := range registry {
 		replayed[info.Type+"/"+info.Name] = true
 	}
-	for _, worker := range snapshot.Workers.GetWorkers() {
-		for _, assignment := range worker.GetAssignments() {
-			if name := captured[assignment.GetDeviceId()]; replayed["plain/"+name] {
-				return name
+	if snapshot.Workers != nil {
+		for worker := range snapshot.Workers.AllWorkers() {
+			for assignment := range worker.AllAssignments() {
+				if name := captured[assignment.DeviceId()]; replayed["plain/"+name] {
+					return name
+				}
 			}
 		}
 	}

@@ -14,7 +14,6 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/yanet-platform/yanet2/controlplane/httpproxy"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
 )
 
@@ -24,15 +23,15 @@ type ctxObservation struct {
 	err error
 }
 
-// workersProbeServer blocks CountersService.Workers on the request context,
+// ringsProbeServer blocks the unary call on the request context,
 // signaling entry and then publishing the context's terminal state.
-type workersProbeServer struct {
-	ynpb.UnimplementedCountersServiceServer
+type ringsProbeServer struct {
+	ringpb.UnimplementedRingServiceServer
 	entered chan struct{}
 	results chan ctxObservation
 }
 
-func (m *workersProbeServer) Workers(ctx context.Context, _ *ynpb.WorkerCountersRequest) (*ynpb.WorkerCountersResponse, error) {
+func (m *ringsProbeServer) ListRings(ctx context.Context, request *ringpb.ListRingsRequest) (*ringpb.ListRingsResponse, error) {
 	m.entered <- struct{}{}
 	<-ctx.Done()
 	m.results <- ctxObservation{err: ctx.Err()}
@@ -78,7 +77,7 @@ func TestServeHTTP_ClientAbortPropagatesToBackendCtx(t *testing.T) {
 	results := make(chan ctxObservation, 1)
 
 	grpcServer := grpc.NewServer()
-	ynpb.RegisterCountersServiceServer(grpcServer, &workersProbeServer{entered: entered, results: results})
+	ringpb.RegisterRingServiceServer(grpcServer, &ringsProbeServer{entered: entered, results: results})
 	go func() { _ = grpcServer.Serve(listener) }()
 	t.Cleanup(grpcServer.Stop)
 
@@ -99,7 +98,7 @@ func TestServeHTTP_ClientAbortPropagatesToBackendCtx(t *testing.T) {
 
 	req, err := http.NewRequestWithContext(
 		reqCtx, http.MethodPost,
-		server.URL+"/api"+ynpb.CountersService_Workers_FullMethodName,
+		server.URL+"/api"+ringpb.RingService_ListRings_FullMethodName,
 		strings.NewReader("{}"),
 	)
 	require.NoError(t, err)

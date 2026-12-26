@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 )
 
 // Test_CounterQuery_WholeNameGlobs verifies that whole-name
@@ -88,7 +88,7 @@ func Test_CounterQuery_RejectsInvalidPatterns(t *testing.T) {
 			var generation zone.Generation
 			_, err := generation.CountersByTags(nil, tc.query)
 			require.ErrorIs(t, err, zone.ErrInvalidQuery)
-			require.Error(t, (&ynpb.CountersByTagsRequest{Query: tc.query}).Validate())
+			require.Error(t, validateCounterRequest(&ynfb.CountersByTagsRequestT{Query: tc.query}))
 			require.ErrorContains(t, err, tc.message)
 		})
 	}
@@ -99,7 +99,7 @@ func Test_CounterQuery_AcceptsLimits(t *testing.T) {
 	var generation zone.Generation
 	query := make([]string, 64)
 	query[0] = strings.Repeat("x", 512)
-	require.NoError(t, (&ynpb.CountersByTagsRequest{Query: query}).Validate())
+	require.NoError(t, validateCounterRequest(&ynfb.CountersByTagsRequestT{Query: query}))
 	_, err := generation.CountersByTags(nil, query)
 	require.NoError(t, err)
 }

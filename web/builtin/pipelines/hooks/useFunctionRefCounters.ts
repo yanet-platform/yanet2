@@ -54,7 +54,7 @@ export const useFunctionRefCounters = (
                     ],
                     query: ['input'],
                 });
-                const grouped = groupCounterPacketsAndBytes(response.groups, ['pipeline', 'function']);
+                const grouped = groupCounterPacketsAndBytes(response, ['pipeline', 'function']);
 
                 for (const ref of refs) {
                     const tagValues = [pipelineName, ref.functionName];
@@ -76,7 +76,7 @@ export const useFunctionRefCounters = (
                     ],
                     query: ['input'],
                 });
-                const grouped = groupCounterPacketsAndBytes(response.groups, ['pipeline']);
+                const grouped = groupCounterPacketsAndBytes(response, ['pipeline']);
                 newValues.set(PIPELINE_COUNTER_KEY,
                     grouped.get(makeGroupedCounterKey([pipelineName], 'input')) ?? { packets: BigInt(0), bytes: BigInt(0) }
                 );

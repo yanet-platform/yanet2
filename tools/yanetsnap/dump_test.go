@@ -73,12 +73,11 @@ func (m *fakePorts) ShowDevice(
 	return &plainpb.ShowDevicePlainResponse{Device: &commonpb.Device{}}, nil
 }
 
-// fakeRegistries answers the registry views a capture keeps as a record
-// with nothing in them.
+// fakeRegistries reports one service, one worker and no devices.
 type fakeRegistries struct {
 	ynpb.UnimplementedDeviceServiceServer
 	ynfb.UnimplementedGatewayServer
-	ynpb.UnimplementedCountersServiceServer
+	ynfb.UnimplementedCountersServiceServer
 }
 
 func (m *fakeRegistries) List(
@@ -102,9 +101,15 @@ func (m *fakeRegistries) ListServices(
 
 func (m *fakeRegistries) Workers(
 	ctx context.Context,
-	request *ynpb.WorkerCountersRequest,
-) (*ynpb.WorkerCountersResponse, error) {
-	return &ynpb.WorkerCountersResponse{}, nil
+	request *ynfb.WorkerCountersRequest,
+) (*xgrpc.FlatBuffer[ynfb.WorkerCountersResponse], error) {
+	builder := flatbuffers.NewBuilder(128)
+	response := ynfb.WorkerCountersResponseT{Workers: []*ynfb.WorkerCounterT{{
+		Iterations:  1<<54 + 1,
+		Assignments: []*ynfb.WorkerAssignmentT{{DeviceId: 7, QueueId: 2, Weight: 3}},
+	}}}
+	builder.Finish(response.Pack(builder))
+	return xgrpc.TakeFlatBuffer[ynfb.WorkerCountersResponse](builder), nil
 }
 
 // fakeMaps answers the listing with the maps the test gives or with the
@@ -151,7 +156,7 @@ func (m *fakeRings) ListRings(
 // dialFake starts a gRPC server that answers the reads a capture makes as
 // far as the fake services go: the instance description given, a function
 // for every function it names, a port that binds no pipeline for every
-// plain device it names and the registry views empty, beside the services
+// plain device it names and the registry views, beside the services
 // a test registers. Every other call fails the way a gateway fails a
 // method it does not serve. It returns a connection to the server.
 func dialFake(
@@ -170,7 +175,7 @@ func dialFake(
 		func(server *grpc.Server) {
 			ynpb.RegisterDeviceServiceServer(server, &fakeRegistries{})
 			ynfb.RegisterGatewayServer(server, &fakeRegistries{})
-			ynpb.RegisterCountersServiceServer(server, &fakeRegistries{})
+			ynfb.RegisterCountersServiceServer(server, &fakeRegistries{})
 		},
 	}
 	return dialServices(t, nil, append(builtin, services...)...)
@@ -320,6 +325,22 @@ func Test_Dump_CapturesServiceRegistry(t *testing.T) {
 	entries := listing.UnPack().Services
 	require.Len(t, entries, 1)
 	require.Equal(t, "test.Service", entries[0].Backend.Name)
+}
+
+// Test_Dump_CapturesWorkerCounters verifies that replay gets the full binary
+// snapshot including the queue assignments and all bits of the counters.
+func Test_Dump_CapturesWorkerCounters(t *testing.T) {
+	snapshot, _ := captureFrom(t, &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{}})
+	data, err := os.ReadFile(filepath.Join(snapshot.Dir, "workers.fb"))
+	require.NoError(t, err)
+	require.NotNil(t, snapshot.Workers)
+	require.Equal(t, data, snapshot.Workers.Table().Bytes)
+	var worker ynfb.WorkerCounter
+	require.True(t, snapshot.Workers.Workers(&worker, 0))
+	require.Equal(t, uint64(1<<54+1), worker.Iterations())
+	var assignment ynfb.WorkerAssignment
+	require.True(t, worker.Assignments(&assignment, 0))
+	require.Equal(t, uint32(7), assignment.DeviceId())
 }
 
 // Test_Dump_CapturesAnUnboundDevice verifies that a device which binds no

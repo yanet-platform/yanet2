@@ -44,6 +44,29 @@ func Test_Load_RejectsInvalidInstance(t *testing.T) {
 	}
 }
 
+// Test_Load_RejectsInvalidWorkers verifies that unreadable worker assignments
+// cannot silently change the ingress port selected for replay.
+func Test_Load_RejectsInvalidWorkers(t *testing.T) {
+	snapshot, _ := captureFrom(t, &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{}})
+	path := filepath.Join(snapshot.Dir, "workers.fb")
+	image, err := os.ReadFile(path)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"truncated assignments", image[:len(image)/2]},
+		{"protobuf document", []byte(`{"workers":[]}`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, os.WriteFile(path, tc.data, 0o600))
+			loaded, err := yanetsnap.Load(snapshot.Dir)
+			require.ErrorContains(t, err, "workers.fb")
+			require.Nil(t, loaded)
+		})
+	}
+}
+
 // loadMapSnapshot writes a snapshot of one map whose manifest entry names
 // the kind given, and loads it back.
 func loadMapSnapshot(t *testing.T, kind string) (*yanetsnap.Snapshot, error) {

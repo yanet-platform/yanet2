@@ -56,14 +56,22 @@ func (m Modules) Dump(ctx context.Context, connection grpc.ClientConnInterface, 
 	}
 	problems := []string{}
 
-	inspection := Entry{
+	captureBinary := func(entry Entry, read func(context.Context) ([]byte, error)) error {
+		if err := writer.ReadFlatBuffer(ctx, entry, read); err != nil {
+			progress("missed " + err.Error())
+			return err
+		}
+		progress(fmt.Sprintf("captured %s %s", entry.Kind, entry.Path))
+		return nil
+	}
+
+	var instance *ynfb.InstanceInfo
+	if err := captureBinary(Entry{
 		Kind:    KindInstance,
 		Path:    "instance.fb",
 		Service: ynfb.InspectService_ServiceDesc.ServiceName,
 		Method:  "Inspect",
-	}
-	var instance *ynfb.InstanceInfo
-	if err := writer.ReadFlatBuffer(ctx, inspection, func(ctx context.Context) ([]byte, error) {
+	}, func(ctx context.Context) ([]byte, error) {
 		response, err := ynfb.NewInspectServiceClient(connection).Inspect(ctx, ynfb.NewInspectRequest())
 		if err != nil {
 			return nil, err
@@ -74,68 +82,48 @@ func (m Modules) Dump(ctx context.Context, connection grpc.ClientConnInterface, 
 		}
 		return response.Table().Bytes, nil
 	}); err != nil {
-		progress("missed " + err.Error())
 		return err
 	}
-	progress(fmt.Sprintf("captured %s %s", inspection.Kind, inspection.Path))
 
-	// The registry views cost nothing and are kept as a record of the
-	// capture beside the instance description: the devices the device
-	// service lists, the services the gateway serves and the workers with
-	// the ports they poll.
-	for _, whole := range []struct {
-		Kind    string
-		Path    string
-		Service string
-		Method  string
-		Read    func(ctx context.Context) (proto.Message, error)
-	}{
-		{
-			Kind:    KindDevices,
-			Path:    "devices.json",
-			Service: ynpb.DeviceService_ServiceDesc.ServiceName,
-			Method:  "List",
-			Read: func(ctx context.Context) (proto.Message, error) {
-				return ynpb.NewDeviceServiceClient(connection).List(ctx, &ynpb.ListDevicesRequest{})
-			},
-		},
-		{
-			Kind:    KindWorkers,
-			Path:    "workers.json",
-			Service: ynpb.CountersService_ServiceDesc.ServiceName,
-			Method:  "Workers",
-			Read: func(ctx context.Context) (proto.Message, error) {
-				return ynpb.NewCountersServiceClient(connection).Workers(ctx, &ynpb.WorkerCountersRequest{})
-			},
-		},
-	} {
-		if _, err := capture(ctx, writer, progress, Entry{
-			Kind:    whole.Kind,
-			Path:    whole.Path,
-			Service: whole.Service,
-			Method:  whole.Method,
-		}, whole.Read); err != nil {
-			problems = append(problems, err.Error())
-		}
+	if _, err := capture(ctx, writer, progress, Entry{
+		Kind:    KindDevices,
+		Path:    "devices.json",
+		Service: ynpb.DeviceService_ServiceDesc.ServiceName,
+		Method:  "List",
+	}, func(ctx context.Context) (proto.Message, error) {
+		return ynpb.NewDeviceServiceClient(connection).List(ctx, &ynpb.ListDevicesRequest{})
+	}); err != nil {
+		problems = append(problems, err.Error())
 	}
 
-	services := Entry{
+	if err := captureBinary(Entry{
+		Kind:    KindWorkers,
+		Path:    "workers.fb",
+		Service: ynfb.CountersService_ServiceDesc.ServiceName,
+		Method:  "Workers",
+	}, func(ctx context.Context) ([]byte, error) {
+		workers, err := ynfb.NewCountersServiceClient(connection).Workers(ctx, ynfb.NewWorkerCountersRequest())
+		if err != nil {
+			return nil, err
+		}
+		return workers.Table().Bytes, nil
+	}); err != nil {
+		problems = append(problems, err.Error())
+	}
+
+	if err := captureBinary(Entry{
 		Kind:    KindServices,
 		Path:    "services.fb",
 		Service: ynfb.Gateway_ServiceDesc.ServiceName,
 		Method:  "ListServices",
-	}
-	if err := writer.ReadFlatBuffer(ctx, services, func(ctx context.Context) ([]byte, error) {
+	}, func(ctx context.Context) ([]byte, error) {
 		listing, err := ynfb.NewGatewayClient(connection).ListServices(ctx, ynfb.NewListServicesRequest())
 		if err != nil {
 			return nil, err
 		}
 		return listing.Table().Bytes, nil
 	}); err != nil {
-		progress("missed " + err.Error())
 		problems = append(problems, err.Error())
-	} else {
-		progress(fmt.Sprintf("captured %s %s", services.Kind, services.Path))
 	}
 
 	for config := range instance.AllCpConfigs() {
