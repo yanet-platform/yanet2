@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Encoding } from 'flatbuffers';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
     Button,
@@ -15,11 +16,13 @@ import { CircleInfo, Plus } from '@gravity-ui/icons';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useConfigListCache, useSearchParamHelpers, usePageContribution, useContainerHeight, useTabCycle, useUnsavedChangesBlocker } from '@yanet/core/hooks';
 import { API, inventoryConfigNames, loadKnownConfigs, unionConfigNames } from '@yanet/core/api';
+import { decodeString } from '@yanet/core/api/fb';
+import { formatSyncAddress } from '@yanet/core/api/fwstate';
 import {
     Direction, formatStateAddress, MapKind, type FwStateEntry, type ListEntriesRequest, type MapStats,
 } from '@yanet/core/api/fwstatemap';
 import { ConfigTabStrip, PageLayout, PageLoader, EmptyPagePlaceholder } from '@yanet/core/components';
-import { isValidIPAddress, parseIPToBytes, stringToIPAddress } from '@yanet/core/utils/netip';
+import { isValidIPAddress, parseIPToBytes } from '@yanet/core/utils/netip';
 import { formatBytes, toaster, compareNatural, warnConfigsUnknown } from '@yanet/core/utils';
 import { AddConfigModal, CommandPaletteHeader, ConfirmModal, DeleteConfigModal } from '@yanet/core/components';
 import { SaveIcon, TrashIcon } from '@yanet/core/components/draft';
@@ -61,12 +64,12 @@ interface DraftConfig {
 }
 
 const DEFAULT_NS = {
-    tcpSynAck: 120_000_000_000,
-    tcpSyn: 120_000_000_000,
-    tcpFin: 120_000_000_000,
-    tcp: 120_000_000_000,
-    udp: 30_000_000_000,
-    defaultTimeout: 16_000_000_000,
+    tcpSynAck: 120_000_000_000n,
+    tcpSyn: 120_000_000_000n,
+    tcpFin: 120_000_000_000n,
+    tcp: 120_000_000_000n,
+    udp: 30_000_000_000n,
+    defaultTimeout: 16_000_000_000n,
 };
 
 const STATES_TABLE_ROW_HEIGHT = 38;
@@ -75,32 +78,19 @@ const STATES_TABLE_LOAD_THRESHOLD = 60;
 const STATES_TABLE_MAX_BATCH_SIZE = 10000;
 const STATES_CURSORBAR_HEIGHT = 41;
 
-const formatDurationNsAsSeconds = (value: number): string => {
-    if (!Number.isFinite(value) || value < 0) return '';
-    const seconds = value / 1_000_000_000;
-    if (Number.isInteger(seconds)) return String(seconds);
-    return seconds.toFixed(9).replace(/\.?0+$/, '');
+const formatDurationNsAsSeconds = (value: bigint): string => {
+    const seconds = value / 1_000_000_000n;
+    const remainder = value % 1_000_000_000n;
+    if (remainder === 0n) return String(seconds);
+    return seconds + '.' + String(remainder).padStart(9, '0').replace(/0+$/, '');
 };
 
-const parseDurationToNs = (value: string): number | null => {
-    const trimmed = value.trim().toLowerCase();
-    if (!trimmed) return null;
-    const numberOnly = trimmed.match(/^\d+(?:\.\d+)?$/);
-    if (numberOnly) {
-        const seconds = Number(trimmed);
-        if (!Number.isFinite(seconds) || seconds < 0) return null;
-        return Math.round(seconds * 1_000_000_000);
-    }
-    const unitMatch = trimmed.match(/^(\d+(?:\.\d+)?)(ns|ms|s|m|h)$/);
-    if (!unitMatch) return null;
-    const amount = Number(unitMatch[1]);
-    if (!Number.isFinite(amount) || amount < 0) return null;
-    const unit = unitMatch[2];
-    if (unit === 'ns') return Math.round(amount);
-    if (unit === 'ms') return Math.round(amount * 1_000_000);
-    if (unit === 's') return Math.round(amount * 1_000_000_000);
-    if (unit === 'm') return Math.round(amount * 60 * 1_000_000_000);
-    return Math.round(amount * 3600 * 1_000_000_000);
+const parseDurationToNs = (value: string): bigint | null => {
+    const match = value.trim().toLowerCase().match(/^(\d+(?:\.\d+)?)(ns|ms|s|m|h)?$/);
+    if (!match) return null;
+    const units: Record<string, number> = { ns: 1, ms: 1e6, s: 1e9, m: 60e9, h: 3600e9 };
+    const ns = Math.round(Number(match[1]) * units[match[2] ?? 's']);
+    return Number.isSafeInteger(ns) ? BigInt(ns) : null;
 };
 
 const isValidIPv6Address = (value: string): boolean => {
@@ -192,26 +182,29 @@ const parseStashSizeInput = (value: string): bigint | undefined => {
 };
 
 const toDraftConfig = (config: Awaited<ReturnType<typeof API.fwstate.showConfig>> | null, isLocalOnly: boolean): DraftConfig => {
-    const sync = config?.sync_config;
+    const sync = config?.syncConfig();
     return {
-        mapNameV4: config?.map_name_v4 ?? '',
-        mapNameV6: config?.map_name_v6 ?? '',
-        endpoints: (sync?.endpoints ?? []).map((endpoint) => ({
-            src: endpoint.src_addr ?? '',
-            dst: endpoint.dst_addr ?? '',
-            port: endpoint.port != null ? String(endpoint.port) : '',
-        })),
-        listeners: (sync?.listeners ?? []).map((listener) => ({
-            dst: listener.dst_addr ?? '',
-            port: listener.port != null ? String(listener.port) : '',
-        })),
-        tcpSynAck: formatDurationNsAsSeconds(sync?.tcp_syn_ack ?? DEFAULT_NS.tcpSynAck),
-        tcpSyn: formatDurationNsAsSeconds(sync?.tcp_syn ?? DEFAULT_NS.tcpSyn),
-        tcpFin: formatDurationNsAsSeconds(sync?.tcp_fin ?? DEFAULT_NS.tcpFin),
-        tcp: formatDurationNsAsSeconds(sync?.tcp ?? DEFAULT_NS.tcp),
-        udp: formatDurationNsAsSeconds(sync?.udp ?? DEFAULT_NS.udp),
-        defaultTimeout: formatDurationNsAsSeconds(sync?.default ?? DEFAULT_NS.defaultTimeout),
-        syncMtu: String(sync?.sync_mtu ?? 1500),
+        mapNameV4: decodeString(config?.mapNameV4(Encoding.UTF8_BYTES)),
+        mapNameV6: decodeString(config?.mapNameV6(Encoding.UTF8_BYTES)),
+        endpoints: sync ? Array.from({ length: sync.endpointsLength() }, (_, idx) => {
+            const endpoint = sync.endpoints(idx)!;
+            return {
+                src: formatSyncAddress(endpoint.srcAddr()!),
+                dst: formatSyncAddress(endpoint.dstAddr()!),
+                port: String(endpoint.port()),
+            };
+        }) : [],
+        listeners: sync ? Array.from({ length: sync.listenersLength() }, (_, idx) => {
+            const listener = sync.listeners(idx)!;
+            return { dst: formatSyncAddress(listener.dstAddr()!), port: String(listener.port()) };
+        }) : [],
+        tcpSynAck: formatDurationNsAsSeconds(sync?.tcpSynAck() ?? DEFAULT_NS.tcpSynAck),
+        tcpSyn: formatDurationNsAsSeconds(sync?.tcpSyn() ?? DEFAULT_NS.tcpSyn),
+        tcpFin: formatDurationNsAsSeconds(sync?.tcpFin() ?? DEFAULT_NS.tcpFin),
+        tcp: formatDurationNsAsSeconds(sync?.tcp() ?? DEFAULT_NS.tcp),
+        udp: formatDurationNsAsSeconds(sync?.udp() ?? DEFAULT_NS.udp),
+        defaultTimeout: formatDurationNsAsSeconds(sync?.default_() ?? DEFAULT_NS.defaultTimeout),
+        syncMtu: String(sync?.syncMtu() ?? 1500),
         isLocalOnly,
     };
 };
@@ -1297,11 +1290,11 @@ const FWStatePage: React.FC = () => {
     const loadAll = useCallback(async (options?: { preserveDirty?: boolean; skipDirtyNames?: Set<string> }): Promise<void> => {
         setLoading(true);
         try {
-            const [fwConfigsResp, inventoryNames] = await Promise.all([
+            const [fwConfigs, inventoryNames] = await Promise.all([
                 API.fwstate.listConfigs(),
                 inventoryConfigNames('fwstate'),
             ]);
-            const fwNames = unionConfigNames(fwConfigsResp.configs ?? [], inventoryNames);
+            const fwNames = unionConfigNames(fwConfigs, inventoryNames);
             const fwFull = await loadKnownConfigs(
                 fwNames,
                 async (name) => ({ name, config: await API.fwstate.showConfig({ name }) }),
@@ -1312,8 +1305,8 @@ const FWStatePage: React.FC = () => {
             fwFull.forEach(({ name, config }) => {
                 nextConfigs[name] = toDraftConfig(config, false);
                 nextServerMapNames[name] = {
-                    v4: config.map_name_v4 ?? '',
-                    v6: config.map_name_v6 ?? '',
+                    v4: nextConfigs[name].mapNameV4,
+                    v6: nextConfigs[name].mapNameV6,
                 };
             });
             // Replace the record wholesale so configs absent from this load drop out.
@@ -1565,12 +1558,12 @@ const FWStatePage: React.FC = () => {
         // the server.
         const syncConfig = {
             endpoints: configuredEndpoints.map((endpoint) => ({
-                src_addr: stringToIPAddress(endpoint.src),
-                dst_addr: stringToIPAddress(endpoint.dst),
+                src_addr: endpoint.src,
+                dst_addr: endpoint.dst,
                 port: parseEndpointPort(endpoint.port) ?? 0,
             })),
             listeners: configuredListeners.map((listener) => ({
-                dst_addr: stringToIPAddress(listener.dst),
+                dst_addr: listener.dst,
                 port: parseEndpointPort(listener.port) ?? 0,
             })),
             tcp_syn_ack: parseDurationToNs(current.tcpSynAck) ?? undefined,

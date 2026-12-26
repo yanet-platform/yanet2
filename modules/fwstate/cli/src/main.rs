@@ -1,14 +1,9 @@
-use core::net::Ipv6Addr;
+use core::{net::Ipv6Addr, time::Duration};
 
-use args::{DeleteCmd, ModeCmd, ShowCmd, UpdateCmd};
 use clap::{CommandFactory, Parser};
 use clap_complete::engine::CompletionCandidate;
-use commonpb::pb::IPv6Address;
-use fwstatepb::{
-    DeleteConfigRequest, ListConfigsRequest, ShowConfigRequest, ShowConfigResponse, SyncConfig, SyncEndpoint,
-    SyncListenEndpoint, UpdateConfigRequest, fw_state_service_client::FwStateServiceClient,
-    fw_state_service_server::SERVICE_NAME,
-};
+use flatbuffers::FlatBufferBuilder;
+use serde::{Serialize, Serializer};
 use tonic::codec::CompressionEncoding;
 use ync::{
     GlobalArgs,
@@ -16,13 +11,52 @@ use ync::{
     completion, display,
     errors::Error,
     output,
+    rpc::FlatRequest,
 };
 
 mod args;
 
-#[allow(clippy::std_instead_of_core, non_snake_case)]
-pub mod fwstatepb {
-    tonic::include_proto!("modules.fwstate.controlplane.fwstatepb.v1");
+mod wire {
+    include!(concat!(env!("OUT_DIR"), "/fwstate_client.rs"));
+}
+
+use self::{
+    args::{DeleteCmd, ModeCmd, ShowCmd, UpdateCmd},
+    wire::{
+        common::commonfb::v_1::IPv6Address, fw_state_service_client::FwStateServiceClient,
+        fw_state_service_server::SERVICE_NAME, modules::fwstate::controlplane::fwstatefb::v_1 as fb,
+    },
+};
+
+impl From<Ipv6Addr> for IPv6Address {
+    fn from(address: Ipv6Addr) -> Self {
+        let bits = address.to_bits();
+        Self::new((bits >> 64) as u64, bits as u64)
+    }
+}
+
+impl From<&IPv6Address> for Ipv6Addr {
+    fn from(address: &IPv6Address) -> Self {
+        Self::from_bits(u128::from(address.hi()) << 64 | u128::from(address.lo()))
+    }
+}
+
+impl Serialize for IPv6Address {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&Ipv6Addr::from(self))
+    }
+}
+
+impl From<&args::SyncEndpoint> for fb::SyncEndpoint {
+    fn from(endpoint: &args::SyncEndpoint) -> Self {
+        Self::new(&endpoint.src.into(), &endpoint.dst.into(), u32::from(endpoint.port))
+    }
+}
+
+impl From<&args::SyncListenEndpoint> for fb::SyncListenEndpoint {
+    fn from(listener: &args::SyncListenEndpoint) -> Self {
+        Self::new(&listener.dst.into(), u32::from(listener.port))
+    }
 }
 
 fn client(channel: LayeredChannel) -> FwStateServiceClient<LayeredChannel> {
@@ -61,37 +95,36 @@ fn format_timeout_millis(nanos: u64) -> String {
 }
 
 /// Lays out one stored configuration for a human reader.
-fn config_block(response: &ShowConfigResponse) -> display::KeyValue {
+fn config_block(response: &fb::ShowConfigResponse<'_>) -> display::KeyValue {
     let mut block = display::KeyValue::new()
-        .row("name", &response.name)
-        .row("map name v4", &response.map_name_v4)
-        .row("map name v6", &response.map_name_v6);
+        .row("name", response.name().unwrap_or_default())
+        .row("map name v4", response.map_name_v4().unwrap_or_default())
+        .row("map name v6", response.map_name_v6().unwrap_or_default());
 
-    let Some(sync_config) = response.sync_config.as_ref() else {
+    let Some(sync_config) = response.sync_config() else {
         return block;
     };
 
-    let v6 = |addr: Option<&IPv6Address>| addr.map_or_else(|| "-".to_string(), |addr| Ipv6Addr::from(addr).to_string());
-    for (idx, endpoint) in sync_config.endpoints.iter().enumerate() {
+    for (idx, endpoint) in sync_config.endpoints().unwrap_or_default().iter().enumerate() {
         block = block
-            .row(&format!("endpoint {idx} src addr"), v6(endpoint.src_addr.as_ref()))
-            .row(&format!("endpoint {idx} dst addr"), v6(endpoint.dst_addr.as_ref()))
-            .row(&format!("endpoint {idx} port"), endpoint.port.unwrap_or_default());
+            .row(&format!("endpoint {idx} src addr"), Ipv6Addr::from(endpoint.src_addr()))
+            .row(&format!("endpoint {idx} dst addr"), Ipv6Addr::from(endpoint.dst_addr()))
+            .row(&format!("endpoint {idx} port"), endpoint.port());
     }
-    for (idx, listener) in sync_config.listeners.iter().enumerate() {
+    for (idx, listener) in sync_config.listeners().unwrap_or_default().iter().enumerate() {
         block = block
-            .row(&format!("listener {idx} dst addr"), v6(listener.dst_addr.as_ref()))
-            .row(&format!("listener {idx} port"), listener.port.unwrap_or_default());
+            .row(&format!("listener {idx} dst addr"), Ipv6Addr::from(listener.dst_addr()))
+            .row(&format!("listener {idx} port"), listener.port());
     }
 
     for (setting, nanos) in [
-        ("tcp syn-ack timeout", sync_config.tcp_syn_ack),
-        ("tcp syn timeout", sync_config.tcp_syn),
-        ("tcp fin timeout", sync_config.tcp_fin),
-        ("tcp timeout", sync_config.tcp),
-        ("udp timeout", sync_config.udp),
-        ("default timeout", sync_config.default),
-        ("sync suppress timeout", sync_config.sync_suppress_timeout),
+        ("tcp syn-ack timeout", sync_config.tcp_syn_ack()),
+        ("tcp syn timeout", sync_config.tcp_syn()),
+        ("tcp fin timeout", sync_config.tcp_fin()),
+        ("tcp timeout", sync_config.tcp()),
+        ("udp timeout", sync_config.udp()),
+        ("default timeout", sync_config.default()),
+        ("sync suppress timeout", sync_config.sync_suppress_timeout()),
     ] {
         block = block.row(
             setting,
@@ -99,7 +132,7 @@ fn config_block(response: &ShowConfigResponse) -> display::KeyValue {
         );
     }
 
-    block.row("sync mtu", effective_sync_mtu(sync_config.sync_mtu))
+    block.row("sync mtu", effective_sync_mtu(sync_config.sync_mtu()))
 }
 
 /// Sync MTU the dataplane applies: an absent or zero value selects 1500.
@@ -112,86 +145,60 @@ fn effective_sync_mtu(sync_mtu: Option<u32>) -> u32 {
     }
 }
 
-/// Builds a partial update carrying only the fields the caller supplied.
-fn update_request(cmd: &UpdateCmd) -> Result<UpdateConfigRequest, String> {
-    let mut request = UpdateConfigRequest {
-        name: cmd.config_name.clone(),
-        map_name_v4: cmd.map_name_v4.clone(),
-        map_name_v6: cmd.map_name_v6.clone(),
-        ..Default::default()
-    };
-    // The getter generated for the optional default timeout shadows the
-    // associated constructor, so the trait method is reached through inference.
-    let mut sync_config: fwstatepb::SyncConfig = Default::default();
-    update_sync_endpoints(&mut sync_config, cmd)?;
-    if let Some(value) = cmd.tcp_syn_ack {
-        sync_config.tcp_syn_ack = Some(value.as_nanos() as u64);
-    }
-    if let Some(value) = cmd.tcp_syn {
-        sync_config.tcp_syn = Some(value.as_nanos() as u64);
-    }
-    if let Some(value) = cmd.tcp_fin {
-        sync_config.tcp_fin = Some(value.as_nanos() as u64);
-    }
-    if let Some(value) = cmd.tcp {
-        sync_config.tcp = Some(value.as_nanos() as u64);
-    }
-    if let Some(value) = cmd.udp {
-        sync_config.udp = Some(value.as_nanos() as u64);
-    }
-    if let Some(value) = cmd.default {
-        sync_config.default = Some(value.as_nanos() as u64);
-    }
-    if let Some(value) = cmd.sync_suppress_timeout {
-        sync_config.sync_suppress_timeout = Some(value.as_nanos() as u64);
-    }
-    if let Some(value) = cmd.sync_mtu {
-        sync_config.sync_mtu = Some(u32::from(value));
-    }
-    request.sync_config = Some(sync_config);
-    Ok(request)
+fn timeout(value: Option<Duration>) -> Result<Option<u64>, String> {
+    value
+        .map(|duration| u64::try_from(duration.as_nanos()))
+        .transpose()
+        .map_err(|_| "timeout exceeds 64 bits".to_owned())
 }
 
-/// Fills in the endpoint and listener lists the caller supplied.
-///
-/// Every update carries both lists whole: `--sync-endpoint` and
-/// `--listen-endpoint` name their entries, and an update naming none
-/// clears that list on the server.
-fn update_sync_endpoints(sync_config: &mut SyncConfig, cmd: &UpdateCmd) -> Result<(), String> {
-    sync_config.endpoints = cmd
-        .sync_endpoint
-        .iter()
-        .map(|endpoint| SyncEndpoint {
-            src_addr: Some(IPv6Address::from(endpoint.src)),
-            dst_addr: Some(IPv6Address::from(endpoint.dst)),
-            port: Some(u32::from(endpoint.port)),
-        })
-        .collect();
-    sync_config.listeners = cmd
-        .listen_endpoint
-        .iter()
-        .map(|listener| SyncListenEndpoint {
-            dst_addr: Some(IPv6Address::from(listener.dst)),
-            port: Some(u32::from(listener.port)),
-        })
-        .collect();
-    Ok(())
+/// The CLI always replaces both lists. Omitted scalar flags and map names
+/// keep their stored values, while an explicit empty name unlinks a map.
+fn update_request(cmd: &UpdateCmd) -> Result<FlatRequest<fb::UpdateConfigRequest<'static>>, String> {
+    let mut builder = FlatBufferBuilder::new();
+    let settings = fb::SyncConfigArgs {
+        endpoints: Some(builder.create_vector_from_iter(cmd.sync_endpoint.iter().map(fb::SyncEndpoint::from))),
+        listeners: Some(builder.create_vector_from_iter(cmd.listen_endpoint.iter().map(fb::SyncListenEndpoint::from))),
+        tcp_syn_ack: timeout(cmd.tcp_syn_ack)?,
+        tcp_syn: timeout(cmd.tcp_syn)?,
+        tcp_fin: timeout(cmd.tcp_fin)?,
+        tcp: timeout(cmd.tcp)?,
+        udp: timeout(cmd.udp)?,
+        default: timeout(cmd.default)?,
+        sync_suppress_timeout: timeout(cmd.sync_suppress_timeout)?,
+        sync_mtu: cmd.sync_mtu.map(u32::from),
+    };
+    let request = fb::UpdateConfigRequestArgs {
+        name: Some(builder.create_string(&cmd.config_name)),
+        map_name_v4: cmd.map_name_v4.as_deref().map(|name| builder.create_string(name)),
+        map_name_v6: cmd.map_name_v6.as_deref().map(|name| builder.create_string(name)),
+        sync_config: Some(fb::SyncConfig::create(&mut builder, &settings)),
+    };
+    let root = fb::UpdateConfigRequest::create(&mut builder, &request);
+    Ok(FlatRequest::finish(builder, root))
+}
+
+fn list_request() -> FlatRequest<fb::ListConfigsRequest<'static>> {
+    let mut builder = FlatBufferBuilder::new();
+    let root = fb::ListConfigsRequest::create(&mut builder, &fb::ListConfigsRequestArgs {});
+    FlatRequest::finish(builder, root)
 }
 
 type FWStateService = Service<FwStateServiceClient<LayeredChannel>>;
 
 async fn list_configs(service: &mut FWStateService) -> Result<(), Error> {
     let response = service
-        .unary("list", ListConfigsRequest {}, async |client, request| {
+        .unary("list", list_request(), async |client, request| {
             client.list_configs(request).await
         })
         .await?;
 
+    let configs = response.root().configs().unwrap_or_default();
     output::data(
-        || &response.configs,
+        || configs,
         || {
             display::print_names_with_hint(
-                &response.configs,
+                configs.iter(),
                 format_args!("No FWState configurations found."),
                 format_args!(
                     "provision maps with 'yanet-cli-fwstatemap create --name <map> --kind <v4|v6>', then create a config with 'yanet-cli-fwstate update --name <name> --map-name-v4 <map> --map-name-v6 <map>'"
@@ -204,30 +211,35 @@ async fn list_configs(service: &mut FWStateService) -> Result<(), Error> {
 }
 
 async fn show_config(service: &mut FWStateService, cmd: ShowCmd) -> Result<(), Error> {
-    let request = ShowConfigRequest {
-        name: cmd.config_name.clone(),
-        ok_if_not_found: false,
-    };
+    let mut builder = FlatBufferBuilder::new();
+    let name = Some(builder.create_string(&cmd.config_name));
+    let root = fb::ShowConfigRequest::create(
+        &mut builder,
+        &fb::ShowConfigRequestArgs { name, ok_if_not_found: false },
+    );
     let response = service
         .unary_with(
             "show",
-            request,
+            FlatRequest::finish(builder, root),
             service.not_found("show", &format!("config '{}'", cmd.config_name)),
             async |client, request| client.show_config(request).await,
         )
         .await?;
 
-    output::data(|| &response, || config_block(&response).print());
+    let response = response.root();
+    output::data(|| response, || config_block(&response).print());
 
     Ok(())
 }
 
 async fn delete_config(service: &mut FWStateService, cmd: DeleteCmd) -> Result<(), Error> {
-    let request = DeleteConfigRequest { name: cmd.config_name.clone() };
+    let mut builder = FlatBufferBuilder::new();
+    let name = Some(builder.create_string(&cmd.config_name));
+    let root = fb::DeleteConfigRequest::create(&mut builder, &fb::DeleteConfigRequestArgs { name });
     service
         .unary_with(
             "delete",
-            request,
+            FlatRequest::finish(builder, root),
             service.not_found("delete", &format!("config '{}'", cmd.config_name)),
             async |client, request| client.delete_config(request).await,
         )
@@ -269,13 +281,31 @@ fn main() -> std::process::ExitCode {
 
 fn config_candidates() -> Vec<CompletionCandidate> {
     completion::candidates(Cmd::command, client, async move |mut client| {
-        Ok(client.list_configs(ListConfigsRequest {}).await?.into_inner().configs)
+        let response = client.list_configs(list_request()).await?.into_inner();
+        Ok(response
+            .root()
+            .configs()
+            .unwrap_or_default()
+            .iter()
+            .map(str::to_owned)
+            .collect())
     })
 }
 
 #[cfg(test)]
 mod tests {
+    use core::assert_matches;
+
+    use serde_json::json;
+    use tonic::Request;
+    use ync::rpc::Encode;
+
     use super::*;
+
+    /// Returns the request bytes the gRPC client would send.
+    fn encoded(cmd: &UpdateCmd) -> impl AsRef<[u8]> + use<> {
+        FlatRequest::encode_request(Request::new(update_request(cmd).unwrap())).into_inner()
+    }
 
     /// Update command carrying only the config name and optional map names.
     fn update_cmd(config_name: &str, map_name_v4: Option<&str>, map_name_v6: Option<&str>) -> UpdateCmd {
@@ -296,14 +326,18 @@ mod tests {
         }
     }
 
-    /// Reply for the given config name and its two linked map objects.
-    fn show_response(name: &str, map_name_v4: &str, map_name_v6: &str) -> ShowConfigResponse {
-        ShowConfigResponse {
-            name: name.to_string(),
-            map_name_v4: map_name_v4.to_string(),
-            map_name_v6: map_name_v6.to_string(),
+    /// Reply with two named maps and no sync settings.
+    fn show_response(name: &str, map_name_v4: &str, map_name_v6: &str) -> FlatBufferBuilder<'static> {
+        let mut builder = FlatBufferBuilder::new();
+        let response = fb::ShowConfigResponseArgs {
+            name: Some(builder.create_string(name)),
+            map_name_v4: Some(builder.create_string(map_name_v4)),
+            map_name_v6: Some(builder.create_string(map_name_v6)),
             sync_config: None,
-        }
+        };
+        let root = fb::ShowConfigResponse::create(&mut builder, &response);
+        builder.finish_minimal(root);
+        builder
     }
 
     #[test]
@@ -333,27 +367,23 @@ mod tests {
 
     #[test]
     fn test_config_block_carries_endpoints_and_converted_timeouts() {
-        let response = ShowConfigResponse {
-            name: "fwstate0".to_string(),
-            sync_config: Some(fwstatepb::SyncConfig {
-                endpoints: vec![
-                    SyncEndpoint {
-                        src_addr: Some(IPv6Address::from(core::net::Ipv6Addr::LOCALHOST)),
-                        dst_addr: Some(IPv6Address::from(core::net::Ipv6Addr::UNSPECIFIED)),
-                        port: Some(9999),
-                    },
-                    SyncEndpoint {
-                        src_addr: Some(IPv6Address::from(core::net::Ipv6Addr::LOCALHOST)),
-                        dst_addr: Some(IPv6Address::from(core::net::Ipv6Addr::LOCALHOST)),
-                        port: Some(10000),
-                    },
-                ],
-                tcp: Some(60_000_000_000),
-                sync_suppress_timeout: Some(0),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
+        let mut cmd = update_cmd("fwstate0", Some("map4"), None);
+        cmd.sync_endpoint = vec![
+            args::SyncEndpoint {
+                src: Ipv6Addr::LOCALHOST,
+                dst: Ipv6Addr::UNSPECIFIED,
+                port: 9999,
+            },
+            args::SyncEndpoint {
+                src: Ipv6Addr::LOCALHOST,
+                dst: Ipv6Addr::LOCALHOST,
+                port: 10000,
+            },
+        ];
+        cmd.tcp = Some(Duration::from_secs(60));
+        cmd.sync_suppress_timeout = Some(Duration::ZERO);
+        let bytes = encoded(&cmd);
+        let response = flatbuffers::root::<fb::ShowConfigResponse>(bytes.as_ref()).unwrap();
 
         let block = config_block(&response);
         let rows = block.entries();
@@ -382,7 +412,7 @@ mod tests {
     #[test]
     fn test_config_block_without_sync_config_omits_timeouts() {
         let response = show_response("fwstate0", "map4", "map6");
-
+        let response = flatbuffers::root::<fb::ShowConfigResponse>(response.finished_data()).unwrap();
         let block = config_block(&response);
         let settings: Vec<&str> = block.entries().iter().map(|(key, _)| key.as_str()).collect();
         assert_eq!(vec!["name", "map name v4", "map name v6"], settings);
@@ -391,111 +421,86 @@ mod tests {
     #[test]
     fn test_config_block_escapes_names() {
         let response = show_response("fw\nstate0", "map\u{1b}4", "map6");
-
+        let response = flatbuffers::root::<fb::ShowConfigResponse>(response.finished_data()).unwrap();
         let block = config_block(&response);
         let values: Vec<&str> = block.entries().iter().map(|(_, lines)| lines[0].as_str()).collect();
         assert_eq!(vec!["fw\\nstate0", "map\\u{1b}4", "map6"], values);
     }
 
     #[test]
-    fn test_update_request_no_flags_leaves_every_optional_field_absent() {
-        let request = update_request(&update_cmd("cfg", None, None)).unwrap();
-
-        assert_eq!(None, request.map_name_v4);
-        assert_eq!(None, request.map_name_v6);
-        let sync_config = request.sync_config.unwrap();
-        assert_eq!(SyncConfig { ..Default::default() }, sync_config);
+    fn test_update_request_without_flags_replaces_both_lists_and_omits_scalars() {
+        let bytes = encoded(&update_cmd("cfg", None, None));
+        let request = flatbuffers::root::<fb::UpdateConfigRequest>(bytes.as_ref()).unwrap();
+        assert_eq!(None, request.map_name_v4());
+        assert_eq!(None, request.map_name_v6());
+        let sync = request.sync_config().unwrap();
+        assert!(sync.endpoints().unwrap().is_empty());
+        assert!(sync.listeners().unwrap().is_empty());
+        assert_eq!(None, sync.tcp_syn_ack());
+        assert_eq!(None, sync.tcp_syn());
+        assert_eq!(None, sync.tcp_fin());
+        assert_eq!(None, sync.tcp());
+        assert_eq!(None, sync.udp());
+        assert_eq!(None, sync.default());
+        assert_eq!(None, sync.sync_suppress_timeout());
+        assert_eq!(None, sync.sync_mtu());
     }
 
     #[test]
-    fn test_update_request_endpoints_replace_the_list() {
-        let mut cmd = update_cmd("cfg", None, None);
+    fn test_show_json_keeps_ordered_addresses_nanoseconds_and_nulls() {
+        let mut cmd = update_cmd("cfg", None, Some("map6"));
         cmd.sync_endpoint = vec![
-            args::SyncEndpoint {
-                src: "fd00::1".parse().unwrap(),
-                dst: "ff02::1".parse().unwrap(),
-                port: 9999,
-            },
-            args::SyncEndpoint {
-                src: "fd00::1".parse().unwrap(),
-                dst: "2001:db8::2".parse().unwrap(),
-                port: 10000,
-            },
+            args::parse_sync_endpoint("fd00::1@ff02::1:9999").unwrap(),
+            args::parse_sync_endpoint("fd00::1@2001:db8::2:10000").unwrap(),
         ];
-
-        let request = update_request(&cmd).unwrap();
-
-        let sync_config = request.sync_config.unwrap();
-        assert_eq!(
-            vec![
-                SyncEndpoint {
-                    src_addr: Some(IPv6Address::from("fd00::1".parse::<core::net::Ipv6Addr>().unwrap())),
-                    dst_addr: Some(IPv6Address::from("ff02::1".parse::<core::net::Ipv6Addr>().unwrap())),
-                    port: Some(9999),
-                },
-                SyncEndpoint {
-                    src_addr: Some(IPv6Address::from("fd00::1".parse::<core::net::Ipv6Addr>().unwrap())),
-                    dst_addr: Some(IPv6Address::from("2001:db8::2".parse::<core::net::Ipv6Addr>().unwrap())),
-                    port: Some(10000),
-                },
-            ],
-            sync_config.endpoints
-        );
-    }
-
-    #[test]
-    fn test_update_request_listen_endpoints_replace_the_list() {
-        let mut cmd = update_cmd("cfg", None, None);
         cmd.listen_endpoint = vec![
-            args::SyncListenEndpoint {
-                dst: "ff02::1".parse().unwrap(),
-                port: 9999,
-            },
-            args::SyncListenEndpoint {
-                dst: "2001:db8::4".parse().unwrap(),
-                port: 10001,
-            },
+            args::parse_sync_listen_endpoint("ff02::1:9999").unwrap(),
+            args::parse_sync_listen_endpoint("2001:db8::4:10001").unwrap(),
         ];
-
-        let request = update_request(&cmd).unwrap();
-
-        let sync_config = request.sync_config.unwrap();
+        cmd.udp = Some(Duration::from_secs(45));
+        cmd.default = Some(Duration::ZERO);
+        cmd.sync_mtu = Some(9000);
+        let bytes = encoded(&cmd);
+        let response = flatbuffers::root::<fb::ShowConfigResponse>(bytes.as_ref()).unwrap();
         assert_eq!(
-            vec![
-                SyncListenEndpoint {
-                    dst_addr: Some(IPv6Address::from("ff02::1".parse::<core::net::Ipv6Addr>().unwrap())),
-                    port: Some(9999),
-                },
-                SyncListenEndpoint {
-                    dst_addr: Some(IPv6Address::from("2001:db8::4".parse::<core::net::Ipv6Addr>().unwrap())),
-                    port: Some(10001),
-                },
-            ],
-            sync_config.listeners
+            json!({
+                "name": "cfg", "map_name_v4": "", "map_name_v6": "map6",
+                "sync_config": {
+                    "endpoints": [
+                        {"src_addr":"fd00::1","dst_addr":"ff02::1","port":9999},
+                        {"src_addr":"fd00::1","dst_addr":"2001:db8::2","port":10000}
+                    ],
+                    "listeners": [
+                        {"dst_addr":"ff02::1","port":9999},
+                        {"dst_addr":"2001:db8::4","port":10001}
+                    ],
+                    "tcp_syn_ack":null, "tcp_syn":null, "tcp_fin":null, "tcp":null,
+                    "udp":45_000_000_000_u64, "default":0, "sync_suppress_timeout":null, "sync_mtu":9000
+                }
+            }),
+            serde_json::to_value(response).unwrap()
         );
-    }
-
-    #[test]
-    fn test_update_request_without_lists_carries_both_empty() {
-        let cmd = update_cmd("cfg", None, None);
-
-        let request = update_request(&cmd).unwrap();
-
-        let sync_config = request.sync_config.unwrap();
-        assert!(sync_config.endpoints.is_empty());
-        assert!(sync_config.listeners.is_empty());
     }
 
     #[test]
     fn test_update_request_explicit_zero_and_empty_are_carried_as_present() {
         let mut cmd = update_cmd("cfg", Some(""), None);
-        cmd.sync_suppress_timeout = Some(core::time::Duration::ZERO);
+        cmd.sync_suppress_timeout = Some(Duration::ZERO);
+        cmd.sync_mtu = Some(0);
+        let bytes = encoded(&cmd);
+        let request = flatbuffers::root::<fb::UpdateConfigRequest>(bytes.as_ref()).unwrap();
+        assert_eq!(Some(""), request.map_name_v4());
+        assert_eq!(None, request.map_name_v6());
+        let sync = request.sync_config().unwrap();
+        assert_eq!(Some(0), sync.sync_suppress_timeout());
+        assert_eq!(Some(0), sync.sync_mtu());
+    }
 
-        let request = update_request(&cmd).unwrap();
-
-        assert_eq!(Some(String::new()), request.map_name_v4);
-        assert_eq!(None, request.map_name_v6);
-        assert_eq!(Some(0), request.sync_config.unwrap().sync_suppress_timeout);
+    #[test]
+    fn test_update_rejects_timeout_above_u64_instead_of_wrapping() {
+        let mut cmd = update_cmd("cfg", None, None);
+        cmd.tcp = Some(Duration::MAX);
+        assert_matches!(update_request(&cmd), Err(_));
     }
 
     #[test]
@@ -503,30 +508,6 @@ mod tests {
         assert_eq!(1500, effective_sync_mtu(None));
         assert_eq!(1500, effective_sync_mtu(Some(0)));
         assert_eq!(9000, effective_sync_mtu(Some(9000)));
-    }
-
-    #[test]
-    fn test_update_request_sync_mtu_is_carried() {
-        let mut cmd = update_cmd("cfg", None, None);
-        cmd.sync_mtu = Some(9000);
-
-        let request = update_request(&cmd).unwrap();
-
-        assert_eq!(Some(9000), request.sync_config.unwrap().sync_mtu);
-    }
-
-    #[test]
-    fn test_update_request_independent_flags_set_only_their_own_fields() {
-        let mut cmd = update_cmd("cfg", None, Some("map6"));
-        cmd.udp = Some(core::time::Duration::from_secs(45));
-
-        let request = update_request(&cmd).unwrap();
-
-        assert_eq!(None, request.map_name_v4);
-        assert_eq!(Some("map6".to_string()), request.map_name_v6);
-        let sync_config = request.sync_config.unwrap();
-        assert_eq!(Some(45_000_000_000), sync_config.udp);
-        assert_eq!(None, sync_config.tcp);
     }
 
     #[test]
@@ -555,22 +536,20 @@ mod tests {
         };
         assert_eq!(Ok(expected.clone()), args::parse_sync_listen_endpoint("[ff02::1]:9999"));
         assert_eq!(Ok(expected), args::parse_sync_listen_endpoint("ff02::1:9999"));
-        assert!(args::parse_sync_listen_endpoint("ff02::1").is_err(), "missing port");
-        assert!(args::parse_sync_listen_endpoint("ff02::1:0").is_err(), "zero port");
+        assert_matches!(args::parse_sync_listen_endpoint("ff02::1"), Err(_));
+        assert_matches!(args::parse_sync_listen_endpoint("ff02::1:0"), Err(_));
     }
 
     #[test]
     fn test_parse_sync_endpoint_rejects_incomplete_values() {
-        assert!(args::parse_sync_endpoint("ff02::1:9999").is_err(), "missing source");
-        assert!(args::parse_sync_endpoint("fd00::1@ff02::1").is_err(), "missing port");
-        assert!(args::parse_sync_endpoint("fd00::1@ff02::1:0").is_err(), "zero port");
-        assert!(
-            args::parse_sync_endpoint("fd00::1@ff02::1:99999").is_err(),
-            "port above 65535"
-        );
-        assert!(
-            args::parse_sync_endpoint("fd00::1@not-an-addr:9999").is_err(),
-            "bad destination"
-        );
+        for input in [
+            "ff02::1:9999",
+            "fd00::1@ff02::1",
+            "fd00::1@ff02::1:0",
+            "fd00::1@ff02::1:99999",
+            "fd00::1@not-an-addr:9999",
+        ] {
+            assert_matches!(args::parse_sync_endpoint(input), Err(_));
+        }
     }
 }

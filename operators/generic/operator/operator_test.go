@@ -36,6 +36,7 @@ import (
 	decapfb "github.com/yanet-platform/yanet2/modules/decap/controlplane/decapfb/v1"
 	dscpfb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpfb/v1"
 	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
+	fwstatefb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatefb/v1"
 	mirrorfb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorfb/v1"
 	nat64fb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64fb/v1"
 	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
@@ -236,6 +237,7 @@ type pollingGateway struct {
 	forward      forwardServer
 	nat64        nat64Server
 	unrdup       unrdupServer
+	fwstate      fwstateServer
 	mu           sync.Mutex
 	requests     []proto.Message
 	aclUpdates   []aclUpdate
@@ -433,6 +435,21 @@ func (m *unrdupServer) UpdateConfig(
 	return xgrpc.TakeFlatBuffer[unrdupfb.UpdateConfigResponse](builder), nil
 }
 
+// fwstateServer records a partial update without losing field presence.
+type fwstateServer struct {
+	fwstatefb.UnimplementedFWStateServiceServer
+	update atomic.Pointer[fwstatefb.UpdateConfigRequest]
+}
+
+func (m *fwstateServer) UpdateConfig(
+	ctx context.Context, request *fwstatefb.UpdateConfigRequest,
+) (*xgrpc.FlatBuffer[fwstatefb.UpdateConfigResponse], error) {
+	m.update.Store(request)
+	builder := flatbuffers.NewBuilder(32)
+	builder.Finish((&fwstatefb.UpdateConfigResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[fwstatefb.UpdateConfigResponse](builder), nil
+}
+
 // startPollingGateway serves linked modules and an optional unlinked schema.
 func startPollingGateway(t *testing.T, files *protoregistry.Files) (*pollingGateway, string) {
 	t.Helper()
@@ -464,6 +481,7 @@ func startPollingGateway(t *testing.T, files *protoregistry.Files) (*pollingGate
 	forwardfb.RegisterForwardServiceServer(server, &gateway.forward)
 	nat64fb.RegisterNAT64ServiceServer(server, &gateway.nat64)
 	unrdupfb.RegisterUnrdupServiceServer(server, &gateway.unrdup)
+	fwstatefb.RegisterFWStateServiceServer(server, &gateway.fwstate)
 	aclfb.RegisterACLServiceServer(server, aclServer{Gateway: gateway})
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.Stop)
@@ -970,6 +988,53 @@ func Test_NewOperator_NAT64InvalidAddress(t *testing.T) {
 			require.ErrorContains(t, err, "mappings: [0]: "+tc.field)
 		})
 	}
+}
+
+// Test_NewOperator_FWStatePartialUpdate verifies that explicit zeroes
+// and empty map names survive alongside omitted settings.
+func Test_NewOperator_FWStatePartialUpdate(t *testing.T) {
+	path := writeModuleConfig(t, `
+map_name_v4: ""
+sync_config:
+  endpoints:
+    - {src_addr: "2001:db8::1", dst_addr: "ff02::1", port: 9999}
+  listeners:
+    - {dst_addr: "2001:db8::2", port: 10000}
+  tcp: 0
+  udp: 60000000000
+  default: 10
+  sync_mtu: 0
+`)
+	gateway, endpoint := startPollingGateway(t, nil)
+	config := decodeConfig(t, moduleInstance("fwstate", fwstatefb.FWStateService_UpdateConfig_FullMethodName, path))
+	runnable, err := operator.NewOperator(pollConfig(config, endpoint), operator.WithFlatBuffers(fwstatefb.FWStateService_BinarySchema))
+	require.NoError(t, err)
+	runPollingOperator(t, runnable)
+	require.Eventually(t, func() bool {
+		return gateway.fwstate.update.Load() != nil
+	}, 5*time.Second, 5*time.Millisecond)
+
+	request := gateway.fwstate.update.Load()
+	require.NoError(t, request.Validate())
+	require.Equal(t, "fwstate0", string(request.Name()))
+	require.NotNil(t, request.MapNameV4())
+	require.Empty(t, request.MapNameV4())
+	require.Nil(t, request.MapNameV6())
+	settings := request.SyncConfig(nil)
+	require.Equal(t, new(uint64(0)), settings.Tcp())
+	require.Equal(t, new(uint64(60e9)), settings.Udp())
+	require.Equal(t, new(uint64(10)), settings.Default())
+	require.Equal(t, new(uint32(0)), settings.SyncMtu())
+	require.Nil(t, settings.SyncSuppressTimeout())
+	var destination fwstatefb.SyncEndpoint
+	require.True(t, settings.Endpoints(&destination, 0))
+	require.Equal(t, netip.MustParseAddr("2001:db8::1"), destination.SrcAddr(nil).ToAddr())
+	require.Equal(t, netip.MustParseAddr("ff02::1"), destination.DstAddr(nil).ToAddr())
+	require.Equal(t, uint32(9999), destination.Port())
+	var listener fwstatefb.SyncListenEndpoint
+	require.True(t, settings.Listeners(&listener, 0))
+	require.Equal(t, netip.MustParseAddr("2001:db8::2"), listener.DstAddr(nil).ToAddr())
+	require.Equal(t, uint32(10000), listener.Port())
 }
 
 // Test_NewOperator_UnrdupServices verifies that linked and external schemas

@@ -18,7 +18,7 @@ import (
 	decapfb "github.com/yanet-platform/yanet2/modules/decap/controlplane/decapfb/v1"
 	dscpfb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpfb/v1"
 	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
-	fwstatepb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
+	fwstatefb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatefb/v1"
 	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
 	mirrorfb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorfb/v1"
 	nat64fb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64fb/v1"
@@ -113,16 +113,11 @@ var moduleKinds = Modules{
 		Order:       orderBlackhole,
 		FlatBuffers: blackholeModule{},
 	},
-	"fwstate": showUpdate(
-		fwstatepb.FWStateService_ServiceDesc.ServiceName, orderFWState, "name",
-		func(name string) *fwstatepb.ShowConfigRequest { return &fwstatepb.ShowConfigRequest{Name: name} },
-		func(connection grpc.ClientConnInterface, ctx context.Context, request *fwstatepb.ShowConfigRequest) (*fwstatepb.ShowConfigResponse, error) {
-			return fwstatepb.NewFWStateServiceClient(connection).ShowConfig(ctx, request)
-		},
-		func(connection grpc.ClientConnInterface, ctx context.Context, request *fwstatepb.UpdateConfigRequest) (*fwstatepb.UpdateConfigResponse, error) {
-			return fwstatepb.NewFWStateServiceClient(connection).UpdateConfig(ctx, request)
-		},
-	),
+	"fwstate": {
+		Service:     fwstatefb.FWStateService_ServiceDesc.ServiceName,
+		Order:       orderFWState,
+		FlatBuffers: fwstateModule{},
+	},
 	// The packet dump changes only the fields a request carries, so the
 	// replay sends every field the capture holds.
 	"pdump": showUpdate(
@@ -254,12 +249,9 @@ var deviceKinds = map[string]deviceKind{
 //
 // Each protobuf module writes what its read returns under the same
 // field names, so the request is the response with its name bound. A
-// field the write takes with a presence the read returns without is
-// written whatever the read holds: left out, such a field keeps what the
-// target holds, and a captured link to no map is an empty link, not the
-// link the target came with. A field of the write the read never returns
-// stays unset, and a field the two shape differently refuses the replay
-// rather than publishing something else than what was captured.
+// default returned without presence becomes an explicit value on an
+// incremental write. Fields absent from the read schema stay unset.
+// Incompatible field types prevent replay.
 func WriteRequest(response proto.Message, request proto.Message, nameField, name string) (proto.Message, error) {
 	source := response.ProtoReflect()
 	target := request.ProtoReflect()

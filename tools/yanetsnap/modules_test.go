@@ -8,7 +8,6 @@ import (
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
-	fwstatepb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
 	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
 )
@@ -23,21 +22,6 @@ func Test_WriteRequest_CopiesWhatTheReadHolds(t *testing.T) {
 	require.NoError(t, err)
 	expected := &routemplspb.CreateConfigRequest{Name: "mpls0", Rules: rules}
 	require.True(t, proto.Equal(expected, request))
-}
-
-// Test_WriteRequest_SetsALinkTheReadLeavesOut verifies that a field the
-// write takes with a presence is written whatever the read holds: a
-// stateful firewall captured with no table of one family is replayed with
-// that family unlinked, not with the link the target came with.
-func Test_WriteRequest_SetsALinkTheReadLeavesOut(t *testing.T) {
-	response := &fwstatepb.ShowConfigResponse{Name: "fw0", MapNameV6: "fw6"}
-
-	request, err := yanetsnap.WriteRequest(response, &fwstatepb.UpdateConfigRequest{}, "name", "fw0")
-	require.NoError(t, err)
-	written, ok := request.(*fwstatepb.UpdateConfigRequest)
-	require.True(t, ok)
-	require.Equal(t, new(""), written.MapNameV4)
-	require.Equal(t, new("fw6"), written.MapNameV6)
 }
 
 // Test_WriteRequest_RefusesAFieldOfAnotherShape verifies that a field the

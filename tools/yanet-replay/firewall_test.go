@@ -35,7 +35,7 @@ import (
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclsnapshot"
 	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
-	fwstatepb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
+	fwstatefb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatefb/v1"
 	pdumppb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
 	routepb "github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
 	fwstatemapfb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapfb/v1"
@@ -44,20 +44,10 @@ import (
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
 )
 
-// The writes a stateful firewall of two VLANs takes, in the form a
-// snapshot stores its documents. Every frame enters the port, whose
-// classifier hands it to the device of its VLAN: the traffic of VLAN 100
-// passes the access control, the stateful firewall and the router on its
-// way back to the port, and the traffic of VLAN 200 bypasses them, loses
-// its tag on the way out and ends at a device no port backs.
-const (
-	seedFirewallState = `{"name":"fw0","map_name_v4":"fw4","map_name_v6":"fw6",
-		"sync_config":{"tcp_syn_ack":1000000000,"tcp_syn":2000000000,"tcp":3600000000000,"udp":60000000000}}`
-
-	seedRoute = `{"module_name":"route0","entries":[
+// VLAN 100 traverses the stateful firewall. VLAN 200 bypasses it.
+const seedRoute = `{"module_name":"route0","entries":[
 		{"range":{"start":"0.0.0.0","end":"255.255.255.255"},
 		 "nexthops":[{"dst_mac":"52:54:00:6b:ff:a5","src_mac":"52:54:00:6b:ff:01","device":"port0"}]}]}`
-)
 
 // Test_Replay_SnapshotRoundTrip verifies that a configuration captured
 // from one dataplane of this build and replayed onto another sends the
@@ -171,10 +161,8 @@ func Test_Replay_Restore_ClearsAMapLinkTheSnapshotHasNone(t *testing.T) {
 	// unlinks a family where an absent field would keep the link.
 	original := newFirewall(t)
 	seedFirewall(ctx, t, original.Connection())
-	states := fwstatepb.NewFWStateServiceClient(original.Connection())
-	unlinked := &fwstatepb.UpdateConfigRequest{}
-	require.NoError(t, yanetsnap.Decode([]byte(seedFirewallState), unlinked))
-	unlinked.MapNameV4 = new("")
+	states := fwstatefb.NewFWStateServiceClient(original.Connection())
+	unlinked := fwstatefb.NewUpdateConfigRequest("fw0", new(""), nil, nil)
 	_, err := states.UpdateConfig(ctx, unlinked)
 	require.NoError(t, err)
 	snapshot := captureOf(t, ctx, original)
@@ -185,11 +173,12 @@ func Test_Replay_Restore_ClearsAMapLinkTheSnapshotHasNone(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, report.Unsupported)
 
-	config, err := fwstatepb.NewFWStateServiceClient(target.Connection()).ShowConfig(ctx,
-		&fwstatepb.ShowConfigRequest{Name: "fw0"})
+	config, err := fwstatefb.NewFWStateServiceClient(target.Connection()).ShowConfig(
+		ctx, fwstatefb.NewShowConfigRequest("fw0", false),
+	)
 	require.NoError(t, err)
-	require.Empty(t, config.GetMapNameV4(), "the table the target came with is unlinked")
-	require.Equal(t, "fw6", config.GetMapNameV6())
+	require.Empty(t, config.MapNameV4(), "the table the target came with is unlinked")
+	require.Equal(t, "fw6", string(config.MapNameV6()))
 	require.Empty(t, yanetsnap.Compare(snapshot, captureOf(t, ctx, target),
 		yanetsnap.CompareOptions{Messages: true}))
 }
@@ -944,11 +933,11 @@ func seedFirewall(ctx context.Context, t *testing.T, connection grpc.ClientConnI
 		require.NoError(t, err)
 	}
 
-	states := fwstatepb.NewFWStateServiceClient(connection)
-	apply(t, seedFirewallState, &fwstatepb.UpdateConfigRequest{}, func(request *fwstatepb.UpdateConfigRequest) error {
-		_, err := states.UpdateConfig(ctx, request)
-		return err
-	})
+	states := fwstatefb.NewFWStateServiceClient(connection)
+	_, err := states.UpdateConfig(ctx, fwstatefb.NewUpdateConfigRequest("fw0", new("fw4"), new("fw6"), &fwstatefb.SyncConfigT{
+		TcpSynAck: new(uint64(1e9)), TcpSyn: new(uint64(2e9)), Tcp: new(uint64(3600e9)), Udp: new(uint64(60e9)),
+	}))
+	require.NoError(t, err)
 
 	snapshot, err := aclsnapshot.Build(flatbuffers.NewBuilder(0), "acl0", firewallRules(), "fw4", "fw6")
 	require.NoError(t, err)

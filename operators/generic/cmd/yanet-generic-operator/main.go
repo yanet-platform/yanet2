@@ -16,6 +16,7 @@ import (
 	decapfb "github.com/yanet-platform/yanet2/modules/decap/controlplane/decapfb/v1"
 	dscpfb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpfb/v1"
 	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
+	fwstatefb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatefb/v1"
 	mirrorfb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorfb/v1"
 	nat64fb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64fb/v1"
 	unrdupfb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupfb/v1"
@@ -41,6 +42,7 @@ func factory(cfg *op.Config, log *zap.Logger) (operator.Runnable, error) {
 			decapfb.DecapService_BinarySchema,
 			dscpfb.DscpService_BinarySchema,
 			forwardfb.ForwardService_BinarySchema,
+			fwstatefb.FWStateService_BinarySchema,
 			mirrorfb.MirrorService_BinarySchema,
 			nat64fb.NAT64Service_BinarySchema,
 			unrdupfb.UnrdupService_BinarySchema,
