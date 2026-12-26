@@ -145,7 +145,7 @@ export const useDeviceCounters = (
                 query: DEVICE_COUNTER_FIELDS.map(({ name }) => name),
             });
 
-            const grouped = groupCounterPacketsAndBytes(response.groups, ['device']);
+            const grouped = groupCounterPacketsAndBytes(response, ['device']);
 
             for (const deviceName of deviceNames) {
                 for (const { field, name } of DEVICE_COUNTER_FIELDS) {

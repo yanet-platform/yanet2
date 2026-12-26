@@ -21,20 +21,26 @@ import (
 // loggingClient connects to the built-in service through request validation.
 func loggingClient(t *testing.T, service *builtin.Logging) *ynfb.LoggingClient {
 	t.Helper()
+	return ynfb.NewLoggingClient(builtinConnection(t, service.RegisterService))
+}
+
+// builtinConnection connects to an in-process service through request validation.
+func builtinConnection(t *testing.T, register func(*grpc.Server)) *grpc.ClientConn {
+	t.Helper()
 	network := memnet.NewNetwork()
-	listener := network.Listen("logging")
+	listener := network.Listen("builtin")
 	server := grpc.NewServer(grpc.UnaryInterceptor(xgrpc.ValidateUnaryInterceptor()))
-	service.RegisterService(server)
+	register(server)
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.Stop)
 
-	connection, err := grpc.NewClient("passthrough:///logging",
+	connection, err := grpc.NewClient("passthrough:///builtin",
 		grpc.WithContextDialer(network.Dial),
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, connection.Close()) })
-	return ynfb.NewLoggingClient(connection)
+	return connection
 }
 
 // getLevelRequest encodes an empty table for the process-wide query.

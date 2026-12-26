@@ -1,116 +1,57 @@
+import { Builder } from 'flatbuffers';
 import { describe, expect, it } from 'vitest';
-import {
-    getCounterGroupTagValue,
-    groupCounterGroupsByTagsAndName,
-    groupCounterPacketsAndBytes,
-    makeGroupedCounterKey,
-    sumCounterInfoValuesAtIndex,
-} from './counterGroups';
-import type { CounterGroup, CounterInfo } from '../api';
+import * as fb from '@yanet/flatbuffers/controlplane/ynfb/v1';
+import { groupCounterPacketsAndBytes, makeGroupedCounterKey } from './counterGroups';
 
-describe('getCounterGroupTagValue', () => {
-    it('reads an existing tag value', () => {
-        const group: CounterGroup = {
-            tags: [{ key: 'device', value: 'eth0' }],
-        };
+/** Build one counter with a value vector per worker. */
+const counter = (builder: Builder, name: string, ...workers: bigint[][]) => {
+    const instances = workers.map(values => fb.CounterInstanceInfo.createCounterInstanceInfo(
+        builder, fb.CounterInstanceInfo.createValuesVector(builder, values),
+    ));
+    return fb.CounterInfo.createCounterInfo(
+        builder, builder.createString(name), fb.CounterInfo.createInstancesVector(builder, instances),
+    );
+};
 
-        expect(getCounterGroupTagValue(group, 'device')).toBe('eth0');
-        expect(getCounterGroupTagValue(group, 'pipeline')).toBeUndefined();
+/** Group the given counters under one device. */
+const group = (builder: Builder, device: string, ...counters: number[]) => {
+    const tag = fb.CounterTag.createCounterTag(builder, builder.createString('device'), builder.createString(device));
+    return fb.CounterGroup.createCounterGroup(
+        builder, fb.CounterGroup.createTagsVector(builder, [tag]), fb.CounterGroup.createCountersVector(builder, counters),
+    );
+};
+
+/** Return a local response in the supplied group order. */
+const response = (builder: Builder, ...groups: number[]) => {
+    const vector = fb.CountersByTagsResponse.createGroupsVector(builder, groups);
+    builder.finish(fb.CountersByTagsResponse.createCountersByTagsResponse(builder, vector));
+    return fb.CountersByTagsResponse.deserialize(builder.asUint8Array());
+};
+
+describe('Counter totals by tag and name', () => {
+    it('sums full-width packet and byte values across workers and separates names and devices', () => {
+        const builder = new Builder();
+        const max = (1n << 64n) - 1n;
+        const reply = response(builder,
+            group(builder, 'eth0', counter(builder, 'rx', [max, 1000n], [5n, max])),
+            group(builder, 'eth0', counter(builder, 'tx', [3n, 300n])),
+            group(builder, 'eth1', counter(builder, 'rx', [7n, 700n])),
+        );
+        const grouped = groupCounterPacketsAndBytes(reply, ['device']);
+        expect(grouped.get(makeGroupedCounterKey(['eth0'], 'rx'))).toEqual({ packets: max + 5n, bytes: max + 1000n });
+        expect(grouped.get(makeGroupedCounterKey(['eth0'], 'tx'))).toEqual({ packets: 3n, bytes: 300n });
+        expect(grouped.get(makeGroupedCounterKey(['eth1'], 'rx'))).toEqual({ packets: 7n, bytes: 700n });
     });
-});
 
-describe('sumCounterInfoValuesAtIndex', () => {
-    it('sums values across all instances by index', () => {
-        const counter: CounterInfo = {
-            name: 'rx',
-            instances: [
-                { values: [1, 2] },
-                { values: [3, 4] },
-            ],
-        };
-
-        expect(sumCounterInfoValuesAtIndex(counter, 0)).toBe(BigInt(4));
-        expect(sumCounterInfoValuesAtIndex(counter, 1)).toBe(BigInt(6));
-    });
-});
-
-describe('groupCounterGroupsByTagsAndName', () => {
-    it('merges duplicate groups and duplicate counter names by selected tags', () => {
-        const groups: CounterGroup[] = [
-            {
-                tags: [{ key: 'pipeline', value: 'p1' }],
-                counters: [
-                    { name: 'input', instances: [{ values: [10] }] },
-                    { name: 'input', instances: [{ values: [5] }] },
-                ],
-            },
-            {
-                tags: [{ key: 'pipeline', value: 'p1' }],
-                counters: [
-                    { name: 'input', instances: [{ values: [7] }] },
-                ],
-            },
-            {
-                tags: [{ key: 'pipeline', value: 'p2' }],
-                counters: [
-                    { name: 'input', instances: [{ values: [100] }] },
-                ],
-            },
-        ];
-
-        const grouped = groupCounterGroupsByTagsAndName(groups, ['pipeline'], 0);
-        expect(grouped.get(makeGroupedCounterKey(['p1'], 'input'))?.value).toBe(BigInt(22));
-        expect(grouped.get(makeGroupedCounterKey(['p2'], 'input'))?.value).toBe(BigInt(100));
-    });
-});
-
-describe('groupCounterPacketsAndBytes', () => {
-    it('groups size-2 counters into {packets, bytes} per tag+name key', () => {
-        const groups: CounterGroup[] = [
-            {
-                tags: [{ key: 'device', value: 'eth0' }],
-                counters: [
-                    {
-                        name: 'rx',
-                        instances: [
-                            { values: [10, 1000] },
-                            { values: [5, 500] },
-                        ],
-                    },
-                ],
-            },
-            {
-                tags: [{ key: 'device', value: 'eth0' }],
-                counters: [
-                    {
-                        name: 'tx',
-                        instances: [{ values: [3, 300] }],
-                    },
-                ],
-            },
-            {
-                tags: [{ key: 'device', value: 'eth1' }],
-                counters: [
-                    {
-                        name: 'rx',
-                        instances: [{ values: [7, 700] }],
-                    },
-                ],
-            },
-        ];
-
-        const grouped = groupCounterPacketsAndBytes(groups, ['device']);
-        expect(grouped.get(makeGroupedCounterKey(['eth0'], 'rx'))).toEqual({
-            packets: BigInt(15),
-            bytes: BigInt(1500),
-        });
-        expect(grouped.get(makeGroupedCounterKey(['eth0'], 'tx'))).toEqual({
-            packets: BigInt(3),
-            bytes: BigInt(300),
-        });
-        expect(grouped.get(makeGroupedCounterKey(['eth1'], 'rx'))).toEqual({
-            packets: BigInt(7),
-            bytes: BigInt(700),
-        });
+    it('merges duplicate names and groups without reading missing byte counts or tags', () => {
+        const builder = new Builder();
+        const reply = response(builder,
+            group(builder, 'eth0', counter(builder, 'input', [10n]), counter(builder, 'input', [5n])),
+            group(builder, 'eth0', counter(builder, 'input', [7n], [])),
+            group(builder, 'eth1', counter(builder, 'input', [100n])),
+        );
+        const grouped = groupCounterPacketsAndBytes(reply, ['device', 'pipeline']);
+        expect(grouped.get(makeGroupedCounterKey(['eth0', ''], 'input'))).toEqual({ packets: 22n, bytes: 0n });
+        expect(grouped.get(makeGroupedCounterKey(['eth1', ''], 'input'))).toEqual({ packets: 100n, bytes: 0n });
     });
 });

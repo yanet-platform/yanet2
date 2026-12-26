@@ -78,9 +78,11 @@ module, the capture writes the verified response directly to a `.fb`
 file. Loading verifies that file before replay starts. The `--compact`
 option affects JSON only.
 
-The full Inspect response is stored as `instance.fb`. Replay verifies it
-on load and uses its registry order, device bindings and memory limits.
-Recapture older snapshots that contain `instance.json`.
+The full Inspect and Workers responses are stored as `instance.fb` and
+`workers.fb`. Replay verifies each file on load. It uses the instance
+registry, device bindings and memory limits, and reads the worker queue
+assignments to select the ingress port. Recapture older snapshots that
+contain `instance.json` or `workers.json`.
 
 The gateway registry is stored as `services.fb` for inspection only.
 ACL uses FlatBuffers. Verification compares its stored bytes exactly.
@@ -90,7 +92,7 @@ Older JSON rule files cannot be replayed as binary ACL configurations.
 A snapshot has this layout:
 
 ```
-instance.fb    devices.json  services.fb  workers.json  manifest.json
+instance.fb    devices.json  services.fb  workers.fb  manifest.json
 configs/acl/<name>.fb               configs/<other module type>/<name>.json
 functions/<name>.json               pipelines/<name>.json
 devices/<device type>/<name>.json   frames/<device type>/<name>.json

@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"unicode/utf8"
 
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 )
 
 func (m *GetMetricsRulesRequest) Validate() error {
@@ -34,11 +34,11 @@ func (m *GetMetricsRulesRequest) Validate() error {
 		if bytes.IndexByte(value, 0) != -1 {
 			return fmt.Errorf("%s must not contain NUL", field)
 		}
-		if len(value) >= ynpb.MaxCounterTagValueLen {
+		if len(value) >= ynfb.MaxCounterTagValueLen {
 			return fmt.Errorf(
 				"%s must be shorter than %d bytes",
 				field,
-				ynpb.MaxCounterTagValueLen,
+				ynfb.MaxCounterTagValueLen,
 			)
 		}
 	}

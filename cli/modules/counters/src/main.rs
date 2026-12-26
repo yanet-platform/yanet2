@@ -2,19 +2,19 @@
 
 use bytesize::ByteSize;
 use clap::Parser;
+use flatbuffers::FlatBufferBuilder;
+use serde::Serialize;
 use tabled::Tabled;
 use tonic::codec::CompressionEncoding;
-use ync::{
-    GlobalArgs,
-    client::{LayeredChannel, Service},
-    display,
-    errors::Error,
-    metrics, output,
-};
-use ynpb::pb::{
-    CounterTag, CountersByTagsRequest, CountersByTagsResponse, PortCountersRequest, PortCountersResponse,
-    WorkerCounter, WorkerCountersRequest, WorkerCountersResponse, WorkerRxMempool,
-    counters_service_client::CountersServiceClient, counters_service_server::SERVICE_NAME as COUNTERS_SERVICE,
+use ync::{GlobalArgs, client::Service, display, errors::Error, metrics, output, rpc::FlatRequest};
+
+mod wire {
+    include!(concat!(env!("OUT_DIR"), "/counters_client.rs"));
+}
+
+use self::wire::{
+    controlplane::ynfb::v_1 as fb, counters_service_client::CountersServiceClient,
+    counters_service_server::SERVICE_NAME as COUNTERS_SERVICE,
 };
 
 /// Displays dataplane counters.
@@ -64,39 +64,37 @@ pub struct ByTagsCmd {
     pub kind: Option<String>,
 }
 
-impl From<ByTagsCmd> for CountersByTagsRequest {
+impl From<ByTagsCmd> for FlatRequest<fb::CountersByTagsRequest<'static>> {
     fn from(cmd: ByTagsCmd) -> Self {
-        let mut tags = Vec::new();
-
-        if let Some(value) = cmd.device {
-            tags.push(CounterTag { key: "device".to_string(), value });
+        let mut builder = FlatBufferBuilder::new();
+        let predicates = [
+            ("device", cmd.device),
+            ("pipeline", cmd.pipeline),
+            ("function", cmd.function),
+            ("chain", cmd.chain),
+            ("module_type", cmd.module_type),
+            ("module_name", cmd.module_name),
+            ("kind", cmd.kind),
+        ];
+        let mut tags = Vec::with_capacity(predicates.len());
+        for (key, value) in predicates {
+            if let Some(value) = value {
+                let key = builder.create_string(key);
+                let value = builder.create_string(&value);
+                tags.push(fb::CounterTag::create(
+                    &mut builder,
+                    &fb::CounterTagArgs { key: Some(key), value: Some(value) },
+                ));
+            }
         }
-        if let Some(value) = cmd.pipeline {
-            tags.push(CounterTag { key: "pipeline".to_string(), value });
-        }
-        if let Some(value) = cmd.function {
-            tags.push(CounterTag { key: "function".to_string(), value });
-        }
-        if let Some(value) = cmd.chain {
-            tags.push(CounterTag { key: "chain".to_string(), value });
-        }
-        if let Some(value) = cmd.module_type {
-            tags.push(CounterTag {
-                key: "module_type".to_string(),
-                value,
-            });
-        }
-        if let Some(value) = cmd.module_name {
-            tags.push(CounterTag {
-                key: "module_name".to_string(),
-                value,
-            });
-        }
-        if let Some(value) = cmd.kind {
-            tags.push(CounterTag { key: "kind".to_string(), value });
-        }
-
-        Self { tags, query: cmd.names }
+        let tags = builder.create_vector(&tags);
+        let query: Vec<_> = cmd.names.iter().map(|name| builder.create_string(name)).collect();
+        let query = builder.create_vector(&query);
+        let root = fb::CountersByTagsRequest::create(
+            &mut builder,
+            &fb::CountersByTagsRequestArgs { tags: Some(tags), query: Some(query) },
+        );
+        Self::finish(builder, root)
     }
 }
 
@@ -135,41 +133,47 @@ async fn run(cmd: Cmd) -> Result<(), Error> {
 
     match cmd.mode {
         Some(ModeCmd::Workers) => {
-            let response = workers(&mut service, action).await?;
-            output::data(
-                || &response,
-                || {
-                    format_worker_counters(&response);
-                },
-            );
+            let response = service
+                .unary(action, (), async |client, ()| {
+                    let mut builder = FlatBufferBuilder::new();
+                    let root = fb::WorkerCountersRequest::create(&mut builder, &fb::WorkerCountersRequestArgs {});
+                    client.workers(FlatRequest::finish(builder, root)).await
+                })
+                .await?;
+            let response = response.root();
+            output::data(|| response, || format_worker_counters(response));
         }
         Some(ModeCmd::Ports) => {
-            let response = ports(&mut service, action).await?;
+            let response = service
+                .unary(action, (), async |client, ()| {
+                    let mut builder = FlatBufferBuilder::new();
+                    let root = fb::PortCountersRequest::create(&mut builder, &fb::PortCountersRequestArgs {});
+                    client.ports(FlatRequest::finish(builder, root)).await
+                })
+                .await?;
+            let response = response.root();
             output::data(
-                || &response,
+                || response,
                 || {
-                    print!(
-                        "{}",
-                        serde_yaml::to_string(&response).expect("counters YAML serialization must not fail")
-                    );
-
-                    if response.ports.is_empty() {
+                    print_yaml(&response);
+                    if response.ports().unwrap_or_default().is_empty() {
                         output::empty(format_args!("No port counters found."));
                     }
                 },
             );
         }
         None => {
-            let response = by_tags(&mut service, action, cmd.by_tags.into()).await?;
+            let response = service
+                .unary(action, cmd.by_tags, async |client, filters| {
+                    client.by_tags(FlatRequest::from(filters)).await
+                })
+                .await?;
+            let response = response.root();
             output::data(
-                || &response,
+                || response,
                 || {
-                    print!(
-                        "{}",
-                        serde_yaml::to_string(&response).expect("counters YAML serialization must not fail")
-                    );
-
-                    if response.groups.is_empty() {
+                    print_yaml(&response);
+                    if response.groups().unwrap_or_default().is_empty() {
                         output::empty(format_args!("No counters found."));
                     }
                 },
@@ -180,32 +184,11 @@ async fn run(cmd: Cmd) -> Result<(), Error> {
     Ok(())
 }
 
-type CountersService = Service<CountersServiceClient<LayeredChannel>>;
-
-async fn by_tags(
-    service: &mut CountersService,
-    action: &'static str,
-    request: CountersByTagsRequest,
-) -> Result<CountersByTagsResponse, Error> {
-    service
-        .unary(action, request, async |client, request| client.by_tags(request).await)
-        .await
-}
-
-async fn workers(service: &mut CountersService, action: &'static str) -> Result<WorkerCountersResponse, Error> {
-    service
-        .unary(action, WorkerCountersRequest {}, async |client, request| {
-            client.workers(request).await
-        })
-        .await
-}
-
-async fn ports(service: &mut CountersService, action: &'static str) -> Result<PortCountersResponse, Error> {
-    service
-        .unary(action, PortCountersRequest {}, async |client, request| {
-            client.ports(request).await
-        })
-        .await
+fn print_yaml(response: &impl Serialize) {
+    print!(
+        "{}",
+        serde_yaml::to_string(response).expect("counters YAML serialization must not fail")
+    );
 }
 
 /// A displayable summary row for one worker in the workers table.
@@ -247,10 +230,11 @@ struct WorkerRow {
     rx_pool_free: String,
 }
 
-impl From<&WorkerCounter> for WorkerRow {
-    fn from(w: &WorkerCounter) -> Self {
-        let total_polls: u64 = w.rx_bursts.iter().sum();
-        let empty_polls = w.rx_bursts.first().copied().unwrap_or(0);
+impl From<fb::WorkerCounter<'_>> for WorkerRow {
+    fn from(worker: fb::WorkerCounter<'_>) -> Self {
+        let bursts = worker.rx_bursts().unwrap_or_default();
+        let total_polls: u128 = bursts.iter().map(u128::from).sum();
+        let empty_polls = u128::from(bursts.iter().next().unwrap_or(0));
         let non_empty_polls = total_polls - empty_polls;
 
         let empty_pct = if total_polls > 0 {
@@ -260,117 +244,104 @@ impl From<&WorkerCounter> for WorkerRow {
         };
 
         let avg_burst = if non_empty_polls > 0 {
-            format!("{:.1}", w.rx_packets as f64 / non_empty_polls as f64)
+            format!("{:.1}", worker.rx_packets() as f64 / non_empty_polls as f64)
         } else {
             "n/a".to_string()
         };
 
         Self {
-            worker: w.worker_idx,
-            core: w.core_id,
-            device: w.device_id,
-            queue: w.queue_id,
-            weight: w.assignments.first().map(|a| display_weight(a.weight)).unwrap_or(1),
-            iterations: format_compact(w.iterations),
-            rx: if w.rx_bytes > 0 {
-                format!("{} ({})", format_compact(w.rx_packets), ByteSize::b(w.rx_bytes))
-            } else {
-                format_compact(w.rx_packets)
-            },
-            tx: if w.tx_bytes > 0 {
-                format!("{} ({})", format_compact(w.tx_packets), ByteSize::b(w.tx_bytes))
-            } else {
-                format_compact(w.tx_packets)
-            },
+            worker: worker.worker_idx(),
+            core: worker.core_id(),
+            device: worker.device_id(),
+            queue: worker.queue_id(),
+            weight: worker
+                .assignments()
+                .unwrap_or_default()
+                .iter()
+                .next()
+                .map_or(1, |assignment| assignment.weight().max(1)),
+            iterations: format_compact(worker.iterations()),
+            rx: format_traffic(worker.rx_packets(), worker.rx_bytes()),
+            tx: format_traffic(worker.tx_packets(), worker.tx_bytes()),
             empty_pct,
             avg_burst,
-            remote_rx: format_compact(w.remote_rx_packets),
-            remote_tx: format_compact(w.remote_tx_packets),
-            local_tx_drops: format_compact(w.local_tx_drops),
-            remote_tx_drops: format_compact(w.remote_tx_drops),
-            rx_chained_drops: format_compact(w.rx_chained_drops),
-            disposed: format_compact(w.disposed),
-            rx_pool_free: format_rx_pool_free(w.rx_mempool.as_ref()),
+            remote_rx: format_compact(worker.remote_rx_packets()),
+            remote_tx: format_compact(worker.remote_tx_packets()),
+            local_tx_drops: format_compact(worker.local_tx_drops()),
+            remote_tx_drops: format_compact(worker.remote_tx_drops()),
+            rx_chained_drops: format_compact(worker.rx_chained_drops()),
+            disposed: format_compact(worker.disposed()),
+            rx_pool_free: format_rx_pool_free(worker.rx_mempool()),
         }
     }
 }
 
-/// Renders one worker's RX pool free objects as `available/capacity`.
-///
-/// An absent pool stays `n/a`: the serving side predates pool gauges,
-/// which presence on the wire distinguishes from any real occupancy.
-fn format_rx_pool_free(pool: Option<&WorkerRxMempool>) -> String {
+fn format_traffic(packets: u64, bytes: u64) -> String {
+    let packets = format_compact(packets);
+    if bytes == 0 {
+        return packets;
+    }
+    format!("{packets} ({})", ByteSize::b(bytes))
+}
+
+fn format_rx_pool_free(pool: Option<&fb::WorkerRxMempool>) -> String {
     match pool {
         None => "n/a".to_string(),
-        Some(pool) => format!("{}/{}", pool.available, pool.capacity),
+        Some(pool) => format!("{}/{}", pool.available(), pool.capacity()),
     }
 }
 
-/// Renders the worker counters summary table and per-worker rx-burst
-/// histograms.
-fn format_worker_counters(response: &WorkerCountersResponse) {
-    if response.workers.is_empty() {
+fn format_worker_counters(response: fb::WorkerCountersResponse<'_>) {
+    let workers = response.workers().unwrap_or_default();
+    if workers.is_empty() {
         output::empty(format_args!("No worker counters found."));
         return;
     }
 
-    let rows: Vec<WorkerRow> = response.workers.iter().map(WorkerRow::from).collect();
-    display::print_table_from_entries(rows);
+    display::print_table_from_entries(workers.iter().map(WorkerRow::from));
 
-    for worker in &response.workers {
+    for worker in workers {
         print_worker_assignments(worker);
         print_worker_histogram(worker);
     }
 }
 
-/// Renders an assignment's rx service weight.
-///
-/// A control plane from before the field existed leaves it absent, which
-/// arrives as zero; every valid configuration carries at least one burst
-/// per round.
-fn display_weight(weight: u32) -> u32 {
-    weight.max(1)
-}
-
-/// Prints one worker's device assignments when it polls more than one
-/// queue; a single-assignment worker is already fully described by the
-/// table's Device and Queue columns.
-fn print_worker_assignments(worker: &WorkerCounter) {
-    if worker.assignments.len() <= 1 {
+/// A single queue is already fully described by the summary row.
+fn print_worker_assignments(worker: fb::WorkerCounter<'_>) {
+    let assignments = worker.assignments().unwrap_or_default();
+    if assignments.len() <= 1 {
         return;
     }
 
-    let parts: Vec<String> = worker
-        .assignments
-        .iter()
-        .map(|a| {
-            format!(
-                "device {} queue {} weight {}",
-                a.device_id,
-                a.queue_id,
-                display_weight(a.weight)
-            )
-        })
-        .collect();
-    println!("worker {} assignments: {}", worker.worker_idx, parts.join("; "));
+    print!("worker {} assignments: ", worker.worker_idx());
+    for (idx, assignment) in assignments.iter().enumerate() {
+        if idx != 0 {
+            print!("; ");
+        }
+        print!(
+            "device {} queue {} weight {}",
+            assignment.device_id(),
+            assignment.queue_id(),
+            assignment.weight().max(1),
+        );
+    }
+    println!();
 }
 
-/// Prints the rx-burst histogram for one worker in the metrics style.
-fn print_worker_histogram(worker: &WorkerCounter) {
-    let bursts = &worker.rx_bursts;
+fn print_worker_histogram(worker: fb::WorkerCounter<'_>) {
+    let bursts = worker.rx_bursts().unwrap_or_default();
     if bursts.is_empty() {
         return;
     }
 
-    println!("worker {} rx bursts", worker.worker_idx);
+    println!("worker {} rx bursts", worker.worker_idx());
 
-    let wl = bursts.len().saturating_sub(1).to_string().len().max("0".len());
-
+    let width = (bursts.len() - 1).to_string().len();
     display::print_bars(
         bursts
             .iter()
             .enumerate()
-            .map(|(idx, &count)| (format!("{idx:>wl$}"), count)),
+            .map(|(idx, count)| (format!("{idx:>width$}"), count)),
     );
 
     println!();
@@ -402,32 +373,154 @@ fn format_compact(n: u64) -> String {
 }
 
 #[cfg(test)]
-mod test {
-    use ynpb::pb::WorkerRxMempool;
+mod tests {
+    use clap::Parser;
+    use flatbuffers::FlatBufferBuilder;
+    use serde_json::json;
+    use ync::rpc::{Decode, Encode, FlatRequest, FlatResponse};
 
-    use super::format_rx_pool_free;
-
-    fn pool(available: u32, capacity: u32) -> Option<WorkerRxMempool> {
-        Some(WorkerRxMempool { capacity, available })
-    }
+    use super::{Cmd, WorkerRow, fb, format_rx_pool_free};
 
     #[test]
     fn test_format_rx_pool_free_absent_pool_is_na() {
-        assert_eq!(format_rx_pool_free(None), "n/a");
+        assert_eq!("n/a", format_rx_pool_free(None));
     }
 
     #[test]
     fn test_format_rx_pool_free_full_pool() {
-        assert_eq!(format_rx_pool_free(pool(16384, 16384).as_ref()), "16384/16384");
+        assert_eq!(
+            "16384/16384",
+            format_rx_pool_free(Some(&fb::WorkerRxMempool::new(16384, 16384)))
+        );
     }
 
     #[test]
     fn test_format_rx_pool_free_partially_used_pool() {
-        assert_eq!(format_rx_pool_free(pool(9728, 16384).as_ref()), "9728/16384");
+        assert_eq!(
+            "9728/16384",
+            format_rx_pool_free(Some(&fb::WorkerRxMempool::new(16384, 9728)))
+        );
     }
 
     #[test]
     fn test_format_rx_pool_free_exhausted_pool() {
-        assert_eq!(format_rx_pool_free(pool(0, 16384).as_ref()), "0/16384");
+        assert_eq!(
+            "0/16384",
+            format_rx_pool_free(Some(&fb::WorkerRxMempool::new(16384, 0)))
+        );
+    }
+
+    #[test]
+    fn test_by_tags_sends_module_name_and_positional_globs_in_order() {
+        let cmd = Cmd::try_parse_from(["counters", "--module-name", "edge", "input", "rx*"]).unwrap();
+        let request = FlatRequest::from(cmd.by_tags);
+        let bytes = FlatRequest::encode_request(tonic::Request::new(request)).into_inner();
+        let request = flatbuffers::root::<fb::CountersByTagsRequest<'_>>(&bytes).unwrap();
+        let tags = request.tags().unwrap();
+        assert_eq!(1, tags.len());
+        assert_eq!(Some("module_name"), tags.get(0).key());
+        assert_eq!(Some("edge"), tags.get(0).value());
+        assert_eq!(
+            ["input", "rx*"],
+            request.query().unwrap().iter().collect::<Vec<_>>().as_slice()
+        );
+    }
+
+    #[test]
+    fn test_by_tags_json_preserves_packet_and_byte_counts_and_empty_vectors() {
+        let mut builder = FlatBufferBuilder::new();
+        let values = builder.create_vector(&[u64::MAX, (1 << 54) + 1]);
+        let instance =
+            fb::CounterInstanceInfo::create(&mut builder, &fb::CounterInstanceInfoArgs { values: Some(values) });
+        let instances = builder.create_vector(&[instance]);
+        let name = builder.create_string("input");
+        let counter = fb::CounterInfo::create(
+            &mut builder,
+            &fb::CounterInfoArgs {
+                name: Some(name),
+                instances: Some(instances),
+            },
+        );
+        let counters = builder.create_vector(&[counter]);
+        let group = fb::CounterGroup::create(
+            &mut builder,
+            &fb::CounterGroupArgs { tags: None, counters: Some(counters) },
+        );
+        let groups = builder.create_vector(&[group]);
+        let root =
+            fb::CountersByTagsResponse::create(&mut builder, &fb::CountersByTagsResponseArgs { groups: Some(groups) });
+        builder.finish_minimal(root);
+        let response = FlatResponse::<fb::CountersByTagsResponse<'static>>::decode_message(
+            builder.finished_data().to_vec().into(),
+        )
+        .unwrap();
+        assert_eq!(
+            json!({"groups": [{"tags": [], "counters": [{"name": "input", "instances": [{"values": [u64::MAX, (1u64 << 54) + 1]}]}]}]}),
+            serde_json::to_value(response.root()).unwrap(),
+        );
+    }
+
+    #[test]
+    fn test_ports_json_preserves_port_identity_and_unsigned_counters() {
+        let mut builder = FlatBufferBuilder::new();
+        let name = builder.create_string("rx_bytes");
+        let counter = fb::PortCounter::create(&mut builder, &fb::PortCounterArgs { name: Some(name), value: u64::MAX });
+        let counters = builder.create_vector(&[counter]);
+        let name = builder.create_string("eth0");
+        let port = fb::PortCountersGroup::create(
+            &mut builder,
+            &fb::PortCountersGroupArgs {
+                port_id: 7,
+                port_name: Some(name),
+                counters: Some(counters),
+            },
+        );
+        let ports = builder.create_vector(&[port]);
+        let root = fb::PortCountersResponse::create(&mut builder, &fb::PortCountersResponseArgs { ports: Some(ports) });
+        builder.finish_minimal(root);
+        let response =
+            FlatResponse::<fb::PortCountersResponse<'static>>::decode_message(builder.finished_data().to_vec().into())
+                .unwrap();
+        assert_eq!(
+            json!({"ports": [{"port_id": 7, "port_name": "eth0", "counters": [{"name": "rx_bytes", "value": u64::MAX}]}]}),
+            serde_json::to_value(response.root()).unwrap(),
+        );
+    }
+
+    #[test]
+    fn test_worker_row_reads_histogram_and_first_assignment_without_losing_large_counts() {
+        let mut builder = FlatBufferBuilder::new();
+        let bursts = builder.create_vector(&[u64::MAX, u64::MAX]);
+        let assignments =
+            builder.create_vector(&[fb::WorkerAssignment::new(3, 4, 2), fb::WorkerAssignment::new(5, 6, 9)]);
+        let worker = fb::WorkerCounter::create(
+            &mut builder,
+            &fb::WorkerCounterArgs {
+                rx_bursts: Some(bursts),
+                rx_packets: u64::MAX,
+                assignments: Some(assignments),
+                ..Default::default()
+            },
+        );
+        let workers = builder.create_vector(&[worker]);
+        let root = fb::WorkerCountersResponse::create(
+            &mut builder,
+            &fb::WorkerCountersResponseArgs { workers: Some(workers) },
+        );
+        builder.finish_minimal(root);
+        let response = FlatResponse::<fb::WorkerCountersResponse<'static>>::decode_message(
+            builder.finished_data().to_vec().into(),
+        )
+        .unwrap();
+        let row = WorkerRow::from(response.root().workers().unwrap().get(0));
+        assert_eq!(2, row.weight);
+        assert_eq!("50.0%", row.empty_pct);
+        assert_eq!("1.0", row.avg_burst);
+        let json = serde_json::to_value(response.root()).unwrap();
+        assert_eq!(json!([u64::MAX, u64::MAX]), json["workers"][0]["rx_bursts"]);
+        assert_eq!(
+            json!({"device_id": 5, "queue_id": 6, "weight": 9}),
+            json["workers"][0]["assignments"][1]
+        );
     }
 }

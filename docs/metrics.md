@@ -109,13 +109,11 @@ Semantics:
   slow rounds stretch the spacing further. A scrape between resamples
   returns the previous value, so short spikes may be missed.
 - The same values are exposed per worker through the
-  `controlplane.ynpb.v1.CountersService/Workers` RPC as the
-  presence-bearing `rx_mempool` field. Compatibility across versions:
-  a client newer than the server sees the field absent (`n/a` in the
-  `RX pool free` column of `yanet-cli-counters workers`); a control
-  plane newer than the dataplane gets a missing-counter error instead —
-  the whole `Workers` call fails and `Collect()` omits the worker
-  family — so a version skew can never masquerade as a real occupancy.
+  `controlplane.ynfb.v1.CountersService/Workers` RPC as the
+  `rx_mempool` field. The `RX pool free` column of `ync counters workers`
+  shows `available/capacity` or `n/a` if the field is absent. If the
+  dataplane lacks a required pool gauge, the whole `Workers` call fails
+  and the metrics collector omits the worker family.
 
 ## Shared-memory allocator capacity
 
@@ -187,7 +185,7 @@ instance endpoint alone gets no port series and no error saying so, and a
 deployment that grants metrics access per method has to grant this one.
 
 The same values are exposed per port through the
-`controlplane.ynpb.v1.CountersService/Ports` RPC, which reports every port
+`controlplane.ynfb.v1.CountersService/Ports` RPC, which reports every port
 from whichever instance is asked.
 
 ## Gateway TLS metrics

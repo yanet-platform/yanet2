@@ -5,23 +5,24 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"github.com/yanet-platform/yanet2/common/go/metrics"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 )
 
 // Counters is an in-process gRPC service for retrieving counters.
 type Counters struct {
-	ynpb.UnimplementedCountersServiceServer
-
 	instance *zone.Instance
 	log      *zap.Logger
 }
@@ -67,52 +68,37 @@ func (m *Counters) Endpoint() string { return "" }
 
 // ServicesNames returns the gRPC service names served by this service.
 func (m *Counters) ServicesNames() []string {
-	return []string{ynpb.CountersService_ServiceDesc.ServiceName}
+	return []string{ynfb.CountersService_ServiceDesc.ServiceName}
 }
 
 // RegisterService registers the service on the given gRPC server.
 func (m *Counters) RegisterService(server *grpc.Server) {
-	ynpb.RegisterCountersServiceServer(server, m)
+	ynfb.RegisterCountersServiceServer(server, m)
 }
 
-func (m *Counters) encodeCounters(
-	counterValues []zone.Counter,
-) []*ynpb.CounterInfo {
-	res := make([]*ynpb.CounterInfo, 0, len(counterValues))
-
-	for _, counter := range counterValues {
-		out := &ynpb.CounterInfo{
-			Name: counter.Name,
-		}
-
-		for iidx := range counter.Values {
-			out.Instances = append(
-				out.Instances,
-				&ynpb.CounterInstanceInfo{
-					Values: counter.Values[iidx],
-				},
-			)
-		}
-
-		res = append(res, out)
+// Empty selections need only the response table and its root offset.
+func newCounterBuilder(entries int) *flatbuffers.Builder {
+	if entries == 0 {
+		return flatbuffers.NewBuilder(16)
 	}
-
-	return res
+	return flatbuffers.NewBuilder(4096)
 }
 
 // ByTags returns counters grouped by tag set, filtered by the request's
 // tag predicates and name patterns.
 func (m *Counters) ByTags(
 	ctx context.Context,
-	request *ynpb.CountersByTagsRequest,
-) (*ynpb.CountersByTagsResponse, error) {
-	reqTags := request.GetTags()
-	tags := make([]zone.CounterTag, len(reqTags))
-	for idx, tag := range reqTags {
-		tags[idx] = zone.CounterTag{
-			Key:   tag.GetKey(),
-			Value: tag.GetValue(),
-		}
+	request *ynfb.CountersByTagsRequest,
+) (*xgrpc.FlatBuffer[ynfb.CountersByTagsResponse], error) {
+	tags := make([]zone.CounterTag, request.TagsLength())
+	var tag ynfb.CounterTag
+	for idx := range tags {
+		request.Tags(&tag, idx)
+		tags[idx] = zone.CounterTag{Key: string(tag.Key()), Value: string(tag.Value())}
+	}
+	query := make([]string, request.QueryLength())
+	for idx := range query {
+		query[idx] = string(request.Query(idx))
 	}
 
 	generation, err := m.instance.Pin()
@@ -120,7 +106,7 @@ func (m *Counters) ByTags(
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	defer generation.Release()
-	groups, err := generation.CountersByTags(tags, request.GetQuery())
+	groups, err := generation.CountersByTags(tags, query)
 	if err != nil {
 		if errors.Is(err, zone.ErrInvalidQuery) ||
 			errors.Is(err, zone.ErrInvalidTag) {
@@ -129,112 +115,128 @@ func (m *Counters) ByTags(
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 
-	response := &ynpb.CountersByTagsResponse{
-		Groups: make([]*ynpb.CounterGroup, 0, len(groups)),
-	}
-	for _, group := range groups {
-		pbTags := make([]*ynpb.CounterTag, 0, len(group.Tags))
-		for _, tag := range group.Tags {
-			pbTags = append(pbTags, &ynpb.CounterTag{
-				Key:   tag.Key,
-				Value: tag.Value,
-			})
-		}
-		response.Groups = append(response.Groups, &ynpb.CounterGroup{
-			Tags:     pbTags,
-			Counters: m.encodeCounters(group.Counters),
-		})
-	}
-
-	return response, nil
+	builder := newCounterBuilder(len(groups))
+	offset := packTables(builder, groups, packCounterGroup)
+	ynfb.CountersByTagsResponseStart(builder)
+	ynfb.CountersByTagsResponseAddGroups(builder, offset)
+	builder.Finish(ynfb.CountersByTagsResponseEnd(builder))
+	return xgrpc.TakeFlatBuffer[ynfb.CountersByTagsResponse](builder), nil
 }
 
-// Workers returns a per-worker snapshot: cumulative polling and traffic
-// counters plus the RX pool occupancy gauges.
+func packCounterGroup(builder *flatbuffers.Builder, group zone.CounterGroup) flatbuffers.UOffsetT {
+	tags := packTables(builder, group.Tags, packCounterTag)
+	counters := packTables(builder, group.Counters, packCounter)
+	ynfb.CounterGroupStart(builder)
+	ynfb.CounterGroupAddTags(builder, tags)
+	ynfb.CounterGroupAddCounters(builder, counters)
+	return ynfb.CounterGroupEnd(builder)
+}
+
+func packCounterTag(builder *flatbuffers.Builder, tag zone.CounterTag) flatbuffers.UOffsetT {
+	info := ynfb.CounterTagT{Key: tag.Key, Value: tag.Value}
+	return info.Pack(builder)
+}
+
+func packCounter(builder *flatbuffers.Builder, counter zone.Counter) flatbuffers.UOffsetT {
+	name := builder.CreateString(counter.Name)
+	instances := packTables(builder, counter.Values, packCounterValues)
+	ynfb.CounterInfoStart(builder)
+	ynfb.CounterInfoAddName(builder, name)
+	ynfb.CounterInfoAddInstances(builder, instances)
+	return ynfb.CounterInfoEnd(builder)
+}
+
+func packCounterValues(builder *flatbuffers.Builder, values []uint64) flatbuffers.UOffsetT {
+	info := ynfb.CounterInstanceInfoT{Values: values}
+	return info.Pack(builder)
+}
+
+// Workers returns polling and traffic counters and RX pool occupancy gauges.
 func (m *Counters) Workers(
 	ctx context.Context,
-	request *ynpb.WorkerCountersRequest,
-) (*ynpb.WorkerCountersResponse, error) {
+	request *ynfb.WorkerCountersRequest,
+) (*xgrpc.FlatBuffer[ynfb.WorkerCountersResponse], error) {
 	workers, err := m.instance.WorkerCounters()
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 
-	response := &ynpb.WorkerCountersResponse{
-		Workers: make([]*ynpb.WorkerCounter, 0, len(workers)),
-	}
-	for _, worker := range workers {
-		var pool *ynpb.WorkerRxMempool
-		if worker.RxMempool != nil {
-			pool = &ynpb.WorkerRxMempool{
-				Capacity:  worker.RxMempool.Capacity,
-				Available: worker.RxMempool.Available,
-			}
-		}
-
-		assignments := make([]*ynpb.WorkerAssignment, 0, len(worker.Assignments))
-		for _, assignment := range worker.Assignments {
-			assignments = append(assignments, &ynpb.WorkerAssignment{
-				DeviceId: assignment.DeviceID,
-				QueueId:  assignment.QueueID,
-				Weight:   assignment.Weight,
-			})
-		}
-
-		response.Workers = append(response.Workers, &ynpb.WorkerCounter{
-			WorkerIdx:       worker.WorkerIdx,
-			CoreId:          worker.CoreID,
-			DeviceId:        worker.DeviceID,
-			QueueId:         worker.QueueID,
-			MaxBurstSize:    worker.MaxBurstSize,
-			RxBursts:        worker.RxBursts,
-			Iterations:      worker.Iterations,
-			RxPackets:       worker.RxPackets,
-			RxBytes:         worker.RxBytes,
-			TxPackets:       worker.TxPackets,
-			TxBytes:         worker.TxBytes,
-			RemoteRxPackets: worker.RemoteRxPackets,
-			RemoteTxPackets: worker.RemoteTxPackets,
-			LocalTxDrops:    worker.LocalTxDrops,
-			RemoteTxDrops:   worker.RemoteTxDrops,
-			RxChainedDrops:  worker.RxChainedDrops,
-			Disposed:        worker.Disposed,
-			RxMempool:       pool,
-			Assignments:     assignments,
-		})
-	}
-
-	return response, nil
+	builder := newCounterBuilder(len(workers))
+	offset := packTables(builder, workers, packWorkerCounter)
+	ynfb.WorkerCountersResponseStart(builder)
+	ynfb.WorkerCountersResponseAddWorkers(builder, offset)
+	builder.Finish(ynfb.WorkerCountersResponseEnd(builder))
+	return xgrpc.TakeFlatBuffer[ynfb.WorkerCountersResponse](builder), nil
 }
 
+func packWorkerCounter(builder *flatbuffers.Builder, worker zone.WorkerCounter) flatbuffers.UOffsetT {
+	ynfb.WorkerCounterStartRxBurstsVector(builder, len(worker.RxBursts))
+	for _, count := range slices.Backward(worker.RxBursts) {
+		builder.PrependUint64(count)
+	}
+	bursts := builder.EndVector(len(worker.RxBursts))
+	ynfb.WorkerCounterStartAssignmentsVector(builder, len(worker.Assignments))
+	for _, assignment := range slices.Backward(worker.Assignments) {
+		ynfb.CreateWorkerAssignment(builder, assignment.DeviceID, assignment.QueueID, assignment.Weight)
+	}
+	assignments := builder.EndVector(len(worker.Assignments))
+
+	ynfb.WorkerCounterStart(builder)
+	ynfb.WorkerCounterAddWorkerIdx(builder, worker.WorkerIdx)
+	ynfb.WorkerCounterAddCoreId(builder, worker.CoreID)
+	ynfb.WorkerCounterAddDeviceId(builder, worker.DeviceID)
+	ynfb.WorkerCounterAddQueueId(builder, worker.QueueID)
+	ynfb.WorkerCounterAddMaxBurstSize(builder, worker.MaxBurstSize)
+	ynfb.WorkerCounterAddRxBursts(builder, bursts)
+	ynfb.WorkerCounterAddIterations(builder, worker.Iterations)
+	ynfb.WorkerCounterAddRxPackets(builder, worker.RxPackets)
+	ynfb.WorkerCounterAddRxBytes(builder, worker.RxBytes)
+	ynfb.WorkerCounterAddTxPackets(builder, worker.TxPackets)
+	ynfb.WorkerCounterAddTxBytes(builder, worker.TxBytes)
+	ynfb.WorkerCounterAddRemoteRxPackets(builder, worker.RemoteRxPackets)
+	ynfb.WorkerCounterAddRemoteTxPackets(builder, worker.RemoteTxPackets)
+	ynfb.WorkerCounterAddLocalTxDrops(builder, worker.LocalTxDrops)
+	ynfb.WorkerCounterAddRemoteTxDrops(builder, worker.RemoteTxDrops)
+	ynfb.WorkerCounterAddRxChainedDrops(builder, worker.RxChainedDrops)
+	ynfb.WorkerCounterAddDisposed(builder, worker.Disposed)
+	if pool := worker.RxMempool; pool != nil {
+		ynfb.WorkerCounterAddRxMempool(builder, ynfb.CreateWorkerRxMempool(builder, pool.Capacity, pool.Available))
+	}
+	ynfb.WorkerCounterAddAssignments(builder, assignments)
+	return ynfb.WorkerCounterEnd(builder)
+}
+
+// Ports returns cumulative extended statistics for every physical port.
 func (m *Counters) Ports(
 	ctx context.Context,
-	request *ynpb.PortCountersRequest,
-) (*ynpb.PortCountersResponse, error) {
-	counters, err := m.instance.PortCounters()
+	request *ynfb.PortCountersRequest,
+) (*xgrpc.FlatBuffer[ynfb.PortCountersResponse], error) {
+	ports, err := m.instance.PortCounters()
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 
-	response := &ynpb.PortCountersResponse{
-		Ports: make([]*ynpb.PortCountersGroup, 0, len(counters)),
-	}
-	for _, group := range counters {
-		counterValues := make([]*ynpb.PortCounter, 0, len(group.Counters))
-		for _, counter := range group.Counters {
-			counterValues = append(counterValues, &ynpb.PortCounter{
-				Name:  counter.Name,
-				Value: counter.Value,
-			})
-		}
-		response.Ports = append(response.Ports, &ynpb.PortCountersGroup{
-			PortId:   uint32(group.PortID),
-			PortName: group.PortName,
-			Counters: counterValues,
-		})
-	}
+	builder := newCounterBuilder(len(ports))
+	offset := packTables(builder, ports, packPortCounters)
+	ynfb.PortCountersResponseStart(builder)
+	ynfb.PortCountersResponseAddPorts(builder, offset)
+	builder.Finish(ynfb.PortCountersResponseEnd(builder))
+	return xgrpc.TakeFlatBuffer[ynfb.PortCountersResponse](builder), nil
+}
 
-	return response, nil
+func packPortCounters(builder *flatbuffers.Builder, port zone.PortGroup) flatbuffers.UOffsetT {
+	name := builder.CreateString(port.PortName)
+	counters := packTables(builder, port.Counters, packPortCounter)
+	ynfb.PortCountersGroupStart(builder)
+	ynfb.PortCountersGroupAddPortId(builder, uint32(port.PortID))
+	ynfb.PortCountersGroupAddPortName(builder, name)
+	ynfb.PortCountersGroupAddCounters(builder, counters)
+	return ynfb.PortCountersGroupEnd(builder)
+}
+
+func packPortCounter(builder *flatbuffers.Builder, counter zone.PortCounter) flatbuffers.UOffsetT {
+	info := ynfb.PortCounterT{Name: counter.Name, Value: counter.Value}
+	return info.Pack(builder)
 }
 
 // Collect returns a generic metrics snapshot for worker counters.

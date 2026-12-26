@@ -1,7 +1,6 @@
 package builtin_test
 
 import (
-	"context"
 	"fmt"
 	"maps"
 	"math"
@@ -10,13 +9,13 @@ import (
 	"testing"
 	"unsafe"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
@@ -28,6 +27,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 )
 
@@ -44,6 +44,19 @@ func newCountersHarness(t *testing.T, workers int) *nativetest.Dataplane {
 		DPMemory: 1 << 20,
 		Workers:  workers,
 	})
+}
+
+// countersClient connects to the same instance read by the metrics collector.
+func countersClient(t *testing.T, service *builtin.Counters) *ynfb.CountersServiceClient {
+	t.Helper()
+	return ynfb.NewCountersServiceClient(builtinConnection(t, service.RegisterService))
+}
+
+// byTagsRequest builds a query with the supplied predicates in wire order.
+func byTagsRequest(request *ynfb.CountersByTagsRequestT) *xgrpc.FlatBuffer[ynfb.CountersByTagsRequest] {
+	builder := flatbuffers.NewBuilder(128)
+	builder.Finish(request.Pack(builder))
+	return xgrpc.TakeFlatBuffer[ynfb.CountersByTagsRequest](builder)
 }
 
 // setWorkerCounter writes a named counter while the helper is idle.
@@ -97,21 +110,16 @@ func metricByExactLabels(
 func Test_Counters_WorkersReportsPoolGauges(t *testing.T) {
 	harness := newCountersHarness(t, 2)
 
-	svc := builtin.NewCounters(harness.Instance())
-
-	response, err := svc.Workers(t.Context(), &ynpb.WorkerCountersRequest{})
+	client := countersClient(t, builtin.NewCounters(harness.Instance()))
+	response, err := client.Workers(t.Context(), ynfb.NewWorkerCountersRequest())
 
 	require.NoError(t, err)
-	require.Len(t, response.GetWorkers(), 2)
-	for _, worker := range response.GetWorkers() {
-		require.NotNil(
-			t,
-			worker.GetRxMempool(),
-			"worker %d pool must be present",
-			worker.GetWorkerIdx(),
-		)
-		require.Equal(t, uint32(1024), worker.GetRxMempool().GetCapacity())
-		require.Equal(t, uint32(1024), worker.GetRxMempool().GetAvailable())
+	require.Equal(t, 2, response.WorkersLength())
+	for worker := range response.AllWorkers() {
+		pool := worker.RxMempool(nil)
+		require.NotNil(t, pool, "worker %d pool must be present", worker.WorkerIdx())
+		require.Equal(t, uint32(1024), pool.Capacity())
+		require.Equal(t, uint32(1024), pool.Available())
 	}
 }
 
@@ -202,9 +210,8 @@ func Test_Counters_WorkersRejectsInvalidPoolSnapshot(t *testing.T) {
 	harness := newCountersHarness(t, 1)
 	setWorkerCounter(t, harness.Instance(), 0, "rx_mempool_available", 5000)
 
-	svc := builtin.NewCounters(harness.Instance())
-
-	response, err := svc.Workers(t.Context(), &ynpb.WorkerCountersRequest{})
+	client := countersClient(t, builtin.NewCounters(harness.Instance()))
+	response, err := client.Workers(t.Context(), ynfb.NewWorkerCountersRequest())
 
 	require.Nil(t, response)
 	require.Equal(t, codes.Internal, status.Code(err))
@@ -240,49 +247,47 @@ func Test_Counters_CollectOmitsWorkerFamilyOnInvalidPoolSnapshot(t *testing.T) {
 // Test_Counters_ByTagsValidationReleasesPin verifies that invalid filters report
 // InvalidArgument and never leave a generation reference behind.
 func Test_Counters_ByTagsValidationReleasesPin(t *testing.T) {
-	tooManyTags := make([]*ynpb.CounterTag, len(layout.CpCounterStorage{}.Tags)+1)
+	tooManyTags := make([]*ynfb.CounterTagT, len(layout.CpCounterStorage{}.Tags)+1)
 	for idx := range tooManyTags {
-		tooManyTags[idx] = &ynpb.CounterTag{Key: fmt.Sprintf("key%d", idx)}
+		tooManyTags[idx] = &ynfb.CounterTagT{Key: fmt.Sprintf("key%d", idx)}
 	}
 	harness := newCountersHarness(t, 1)
 	service := builtin.NewCounters(harness.Instance())
+	client := countersClient(t, service)
 	cases := []struct {
 		name    string
-		request *ynpb.CountersByTagsRequest
+		request *ynfb.CountersByTagsRequestT
 	}{
-		{"malformed glob after catch all", &ynpb.CountersByTagsRequest{Query: []string{"*", "["}}},
-		{"NUL pattern", &ynpb.CountersByTagsRequest{Query: []string{"a\x00b"}}},
-		{"overlong pattern", &ynpb.CountersByTagsRequest{Query: []string{strings.Repeat("x", 513)}}},
-		{"too many patterns", &ynpb.CountersByTagsRequest{Query: make([]string, 65)}},
-		{"too many tags", &ynpb.CountersByTagsRequest{Tags: tooManyTags}},
-		{"duplicate tags", &ynpb.CountersByTagsRequest{Tags: []*ynpb.CounterTag{{Key: "kind"}, {Key: "kind"}}}},
-		{"overlong tag", &ynpb.CountersByTagsRequest{Tags: []*ynpb.CounterTag{{Key: strings.Repeat("x", 80)}}}},
-		{"NUL tag", &ynpb.CountersByTagsRequest{Tags: []*ynpb.CounterTag{{Value: "a\x00b"}}}},
+		{"malformed glob after catch all", &ynfb.CountersByTagsRequestT{Query: []string{"*", "["}}},
+		{"NUL pattern", &ynfb.CountersByTagsRequestT{Query: []string{"a\x00b"}}},
+		{"overlong pattern", &ynfb.CountersByTagsRequestT{Query: []string{strings.Repeat("x", 513)}}},
+		{"too many patterns", &ynfb.CountersByTagsRequestT{Query: make([]string, 65)}},
+		{"too many tags", &ynfb.CountersByTagsRequestT{Tags: tooManyTags}},
+		{"duplicate tags", &ynfb.CountersByTagsRequestT{Tags: []*ynfb.CounterTagT{{Key: "kind"}, {Key: "kind"}}}},
+		{"overlong tag", &ynfb.CountersByTagsRequestT{Tags: []*ynfb.CounterTagT{{Key: strings.Repeat("x", 80)}}}},
+		{"NUL tag", &ynfb.CountersByTagsRequestT{Tags: []*ynfb.CounterTagT{{Value: "a\x00b"}}}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			response, err := requireReadReleasesPin(t, harness, func() (*ynpb.CountersByTagsResponse, error) {
-				return service.ByTags(t.Context(), tc.request)
+			builder := flatbuffers.NewBuilder(128)
+			builder.Finish(tc.request.Pack(builder))
+			request := ynfb.GetRootAsCountersByTagsRequest(builder.FinishedBytes(), 0)
+			response, err := requireReadReleasesPin(t, harness, func() (*xgrpc.FlatBuffer[ynfb.CountersByTagsResponse], error) {
+				return service.ByTags(t.Context(), request)
 			})
 			require.Nil(t, response)
 			require.Equal(t, codes.InvalidArgument, status.Code(err))
-			called := false
-			_, err = xgrpc.ValidateUnaryInterceptor()(
-				t.Context(), tc.request, nil,
-				func(ctx context.Context, request any) (any, error) {
-					called = true
-					return service.ByTags(ctx, request.(*ynpb.CountersByTagsRequest))
-				},
-			)
+
+			_, err = client.ByTags(t.Context(), xgrpc.TakeFlatBuffer[ynfb.CountersByTagsRequest](builder))
 			require.Equal(t, codes.InvalidArgument, status.Code(err))
-			require.False(t, called, "invalid RPC must be rejected before pinning")
+			require.EqualError(t, request.Validate(), status.Convert(err).Message())
 		})
 	}
-	response, err := requireReadReleasesPin(t, harness, func() (*ynpb.CountersByTagsResponse, error) {
-		return service.ByTags(t.Context(), &ynpb.CountersByTagsRequest{})
+	response, err := requireReadReleasesPin(t, harness, func() (*ynfb.CountersByTagsResponse, error) {
+		return client.ByTags(t.Context(), byTagsRequest(&ynfb.CountersByTagsRequestT{}))
 	})
 	require.NoError(t, err)
-	require.Empty(t, response.Groups)
+	require.Zero(t, response.GroupsLength())
 }
 
 // Test_Counters_ByTagsRereadsValuesAndPublications verifies that filtered responses
@@ -290,34 +295,44 @@ func Test_Counters_ByTagsValidationReleasesPin(t *testing.T) {
 func Test_Counters_ByTagsRereadsValuesAndPublications(t *testing.T) {
 	topology := newServiceTopology(t)
 	harness := topology.Dataplane
-	service := builtin.NewCounters(harness.Instance())
-	request := &ynpb.CountersByTagsRequest{
-		Tags:  []*ynpb.CounterTag{{Key: "kind", Value: "function"}, {Key: "function", Value: "live"}},
+	client := countersClient(t, builtin.NewCounters(harness.Instance()))
+	request := byTagsRequest(&ynfb.CountersByTagsRequestT{
+		Tags:  []*ynfb.CounterTagT{{Key: "kind", Value: "function"}, {Key: "function", Value: "live"}},
 		Query: []string{"inp*t", "input"},
-	}
-	read := func() *ynpb.CountersByTagsResponse {
-		response, err := requireReadReleasesPin(t, harness, func() (*ynpb.CountersByTagsResponse, error) {
-			return service.ByTags(t.Context(), request)
+	})
+	read := func() *ynfb.CountersByTagsResponse {
+		response, err := requireReadReleasesPin(t, harness, func() (*ynfb.CountersByTagsResponse, error) {
+			return client.ByTags(t.Context(), request)
 		})
 		require.NoError(t, err)
 		return response
 	}
+	inputPackets := func(response *ynfb.CountersByTagsResponse) uint64 {
+		t.Helper()
+		require.Equal(t, 1, response.GroupsLength())
+		var group ynfb.CounterGroup
+		response.Groups(&group, 0)
+		require.Equal(t, 1, group.CountersLength())
+		var counter ynfb.CounterInfo
+		group.Counters(&counter, 0)
+		require.Equal(t, "input", string(counter.Name()))
+		var instance ynfb.CounterInstanceInfo
+		require.True(t, counter.Instances(&instance, 0))
+		require.Equal(t, 2, instance.ValuesLength())
+		return instance.Values(0)
+	}
 	requireForwarding(t, topology, 1)
 	first := read()
-	require.Len(t, first.Groups, 1)
-	require.Len(t, first.Groups[0].Counters, 1)
-	require.Equal(t, "input", first.Groups[0].Counters[0].Name)
-	require.Equal(t, uint64(1), first.Groups[0].Counters[0].Instances[0].Values[0])
+	require.Equal(t, uint64(1), inputPackets(first))
 	requireForwarding(t, topology, 2)
-	require.Equal(t, uint64(2), read().Groups[0].Counters[0].Instances[0].Values[0])
-	require.Equal(t, uint64(1), first.Groups[0].Counters[0].Instances[0].Values[0])
+	require.Equal(t, uint64(2), inputPackets(read()))
+	require.Equal(t, uint64(1), inputPackets(first))
 	_, err := topology.Pipeline.Update(t.Context(), &ynpb.UpdatePipelineRequest{
 		Pipeline: &ynpb.Pipeline{Id: &commonpb.PipelineId{Name: "live"}},
 	})
 	require.NoError(t, err)
-	require.Empty(t, read().Groups)
-	require.Equal(t, "input", first.Groups[0].Counters[0].Name)
-	require.Equal(t, uint64(1), first.Groups[0].Counters[0].Instances[0].Values[0])
+	require.Zero(t, read().GroupsLength())
+	require.Equal(t, uint64(1), inputPackets(first))
 }
 
 // Test_Counters_ByTagsReadFailureIsInternal verifies that an invalid publication
@@ -330,7 +345,8 @@ func Test_Counters_ByTagsReadFailureIsInternal(t *testing.T) {
 	foreign := other.Instance().Cp.CpConfigGen.Get()
 	instance.Cp.CpConfigGen.Set(foreign)
 	defer instance.Cp.CpConfigGen.Set(published)
-	response, err := builtin.NewCounters(instance).ByTags(t.Context(), &ynpb.CountersByTagsRequest{})
+	client := countersClient(t, builtin.NewCounters(instance))
+	response, err := client.ByTags(t.Context(), byTagsRequest(&ynfb.CountersByTagsRequestT{}))
 	require.Nil(t, response)
 	require.Equal(t, codes.Internal, status.Code(err))
 }
@@ -368,22 +384,25 @@ func Test_Counters_WorkerFieldsAndMetrics(t *testing.T) {
 		shmalloc.ContextFree(&instance.Dp.MemoryContext, allocation, assignmentBytes)
 	}()
 	service := builtin.NewCounters(instance)
-	response, err := service.Workers(t.Context(), &ynpb.WorkerCountersRequest{})
+	client := countersClient(t, service)
+	response, err := client.Workers(t.Context(), ynfb.NewWorkerCountersRequest())
 	require.NoError(t, err)
-	require.Len(t, response.Workers, 1)
-	want := &ynpb.WorkerCounter{
+	require.Equal(t, 1, response.WorkersLength())
+	want := &ynfb.WorkerCounterT{
 		WorkerIdx: 0, CoreId: 7, DeviceId: 3, QueueId: 4,
 		MaxBurstSize: worker.RxBurstSize,
 		RxBursts:     make([]uint64, worker.RxBurstSize+1),
 		Iterations:   10, RxPackets: 11, RxBytes: 12, TxPackets: 13, TxBytes: 14,
 		RemoteRxPackets: 15, RemoteTxPackets: 16,
 		LocalTxDrops: 17, RemoteTxDrops: 18, RxChainedDrops: 19, Disposed: 20,
-		RxMempool: &ynpb.WorkerRxMempool{Capacity: 100, Available: 40},
-		Assignments: []*ynpb.WorkerAssignment{
+		RxMempool: &ynfb.WorkerRxMempoolT{Capacity: 100, Available: 40},
+		Assignments: []*ynfb.WorkerAssignmentT{
 			{DeviceId: 3, QueueId: 4, Weight: 2}, {DeviceId: 5, QueueId: 6, Weight: 9},
 		},
 	}
-	require.True(t, proto.Equal(want, response.Workers[0]), "%v", response.Workers[0])
+	var snapshot ynfb.WorkerCounter
+	response.Workers(&snapshot, 0)
+	require.Equal(t, want, snapshot.UnPack())
 	burstValues := make([]uint64, worker.RxBurstSize+1)
 	burstValues[0], burstValues[1] = 3, 5
 	setWorkerCounter(t, instance, 0, "rx_bursts", burstValues...)
@@ -409,7 +428,7 @@ func Test_Counters_WorkerFieldsAndMetrics(t *testing.T) {
 	require.True(t, math.IsInf(histogram[len(burstValues)].UpperBound, 1))
 	setWorkerCounter(t, instance, 0, "iterations", 22)
 	require.Equal(t, uint64(22), metricByExactLabels(t, service.Collect(), "worker_iterations", labels).Counter)
-	require.Equal(t, uint64(10), response.Workers[0].Iterations)
+	require.Equal(t, uint64(10), snapshot.Iterations())
 }
 
 // Test_Counters_PortsAndMetrics verifies that RPC values and physical identity
@@ -439,29 +458,33 @@ func Test_Counters_PortsAndMetrics(t *testing.T) {
 	copy(fixture.Names[0].Name[:], "rx_bytes")
 	fixture.Names[0].Size = 1
 	fixture.Handle.Set((*byte)(unsafe.Pointer(&fixture.Value)))
-	fixture.Value = 17
+	fixture.Value = math.MaxUint64
 	core, logs := observer.New(zapcore.WarnLevel)
 	service := builtin.NewCounters(&zone.Instance{Dp: &fixture.Dataplane}, builtin.WithCountersLog(zap.New(core)))
-	response, err := service.Ports(t.Context(), &ynpb.PortCountersRequest{})
+	client := countersClient(t, service)
+	builder := flatbuffers.NewBuilder(16)
+	builder.Finish((&ynfb.PortCountersRequestT{}).Pack(builder))
+	request := xgrpc.TakeFlatBuffer[ynfb.PortCountersRequest](builder)
+	response, err := client.Ports(t.Context(), request)
 	require.NoError(t, err)
-	require.True(t, proto.Equal(&ynpb.PortCountersResponse{Ports: []*ynpb.PortCountersGroup{{
-		PortId: 9, PortName: "port-nine", Counters: []*ynpb.PortCounter{{Name: "rx_bytes", Value: 17}},
-	}}}, response))
+	require.Equal(t, &ynfb.PortCountersResponseT{Ports: []*ynfb.PortCountersGroupT{{
+		PortId: 9, PortName: "port-nine", Counters: []*ynfb.PortCounterT{{Name: "rx_bytes", Value: math.MaxUint64}},
+	}}}, response.UnPack())
 	fixture.Value = 19
 	metric := metricByExactLabels(t, service.CollectPortMetrics(), "port_counter_value", map[string]string{
 		"port_id": "9", "port_name": "port-nine", "counter": "rx_bytes",
 	})
 	require.NotNil(t, metric)
 	require.Equal(t, uint64(19), metric.Counter)
-	require.Equal(t, uint64(17), response.Ports[0].Counters[0].Value)
+	require.Equal(t, uint64(math.MaxUint64), response.UnPack().Ports[0].Counters[0].Value)
 	fixture.Dataplane.PortCounters.Set(nil)
-	_, err = service.Ports(t.Context(), &ynpb.PortCountersRequest{})
+	_, err = client.Ports(t.Context(), request)
 	require.Equal(t, codes.Internal, status.Code(err))
 	require.Empty(t, service.CollectPortMetrics())
 	require.Equal(t, 1, logs.FilterMessage("failed to collect port counters").Len())
 	fixture.Dataplane.PortCount = 0
-	empty, err := service.Ports(t.Context(), &ynpb.PortCountersRequest{})
+	empty, err := client.Ports(t.Context(), request)
 	require.NoError(t, err)
-	require.Empty(t, empty.Ports)
+	require.Zero(t, empty.PortsLength())
 	runtime.KeepAlive(fixture)
 }

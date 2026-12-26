@@ -1,0 +1,111 @@
+namespace controlplane.ynfb.v1;
+
+rpc_service CountersService {
+  /// Select counters by storage tags and counter name.
+  ByTags(CountersByTagsRequest):CountersByTagsResponse;
+  /// Snapshot polling, traffic and RX pool occupancy for each worker.
+  Workers(WorkerCountersRequest):WorkerCountersResponse;
+  /// Read cumulative extended statistics for every DPDK port.
+  Ports(PortCountersRequest):PortCountersResponse;
+}
+
+table CounterTag {
+  key:string;
+  value:string;
+}
+
+table CountersByTagsRequest {
+  /// Up to 16 distinct keys. An empty value selects an absent tag and
+  /// a single asterisk matches any value of a present tag.
+  tags:[CounterTag];
+  /// Whole-name globs in Go path.Match syntax. Any match selects the
+  /// counter. An empty list selects all names. All patterns must be valid,
+  /// including those after a catch-all. At most 64 patterns of 512 bytes each.
+  query:[string];
+}
+
+table CounterGroup {
+  tags:[CounterTag];
+  counters:[CounterInfo];
+}
+
+table CountersByTagsResponse {
+  groups:[CounterGroup];
+}
+
+table CounterInstanceInfo {
+  values:[ulong];
+}
+
+table CounterInfo {
+  name:string;
+  /// One entry per worker in worker index order.
+  instances:[CounterInstanceInfo];
+}
+
+table WorkerCountersRequest {}
+
+table WorkerCountersResponse {
+  workers:[WorkerCounter];
+}
+
+/// Object counts summed over the RX pools of all queues the worker polls.
+struct WorkerRxMempool {
+  capacity:uint;
+  /// Last dataplane sample. The worker samples at most once per 10 ms.
+  available:uint;
+}
+
+struct WorkerAssignment {
+  device_id:uint;
+  queue_id:uint;
+  /// Maximum bursts per round. A short burst ends service for this queue.
+  weight:uint;
+}
+
+table WorkerCounter {
+  worker_idx:uint;
+  core_id:uint;
+  /// Device and queue of the first assignment.
+  device_id:uint;
+  queue_id:uint;
+  max_burst_size:uint;
+  /// Polls by packet count, starting with empty polls.
+  rx_bursts:[ulong];
+  iterations:ulong;
+  rx_packets:ulong;
+  rx_bytes:ulong;
+  tx_packets:ulong;
+  tx_bytes:ulong;
+  remote_rx_packets:ulong;
+  remote_tx_packets:ulong;
+  /// Packets the local NIC could not accept.
+  local_tx_drops:ulong;
+  /// Packets dropped because the inter-worker pipe was full or absent.
+  remote_tx_drops:ulong;
+  /// Chained packets rejected at ingress by the single-segment pipeline.
+  rx_chained_drops:ulong;
+  /// Packets freed by the worker, including policy drops and all three
+  /// drop counts above.
+  disposed:ulong;
+  rx_mempool:WorkerRxMempool;
+  /// Every polled queue in configuration order.
+  assignments:[WorkerAssignment];
+}
+
+table PortCountersRequest {}
+
+table PortCountersResponse {
+  ports:[PortCountersGroup];
+}
+
+table PortCountersGroup {
+  port_id:uint;
+  port_name:string;
+  counters:[PortCounter];
+}
+
+table PortCounter {
+  name:string;
+  value:ulong;
+}

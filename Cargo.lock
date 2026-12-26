@@ -2681,11 +2681,14 @@ version = "0.8.0"
 dependencies = [
  "bytesize",
  "clap",
+ "flatbuffers 26.12.11",
+ "serde",
+ "serde_json",
  "serde_yaml",
  "tabled",
  "tonic",
  "yanet-cli",
- "yanet-ynpb",
+ "yanet-cli-build",
 ]
 
 [[package]]

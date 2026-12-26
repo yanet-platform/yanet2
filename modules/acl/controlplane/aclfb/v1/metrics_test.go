@@ -6,7 +6,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/tests/acltest"
 )
@@ -15,7 +15,7 @@ import (
 // values that cannot fit in its fixed counter-tag value field.
 func Test_GetMetricsRulesRequest_Validate(t *testing.T) {
 	require.NoError(t, (*aclfb.GetMetricsRulesRequest)(nil).Validate())
-	overlong := strings.Repeat("a", ynpb.MaxCounterTagValueLen)
+	overlong := strings.Repeat("a", ynfb.MaxCounterTagValueLen)
 	cases := []struct {
 		name    string
 		request acltest.RuleSelector
@@ -88,7 +88,7 @@ func Test_GetMetricsRulesRequest_Validate(t *testing.T) {
 			request: acltest.RuleSelector{
 				Config: strings.Repeat(
 					"a",
-					ynpb.MaxCounterTagValueLen-1,
+					ynfb.MaxCounterTagValueLen-1,
 				),
 			},
 		},

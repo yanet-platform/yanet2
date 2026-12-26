@@ -3,7 +3,7 @@ import { API } from '../api';
 import { useInterpolatedCounters } from './useInterpolatedCounters';
 import { useRollingWindow } from './useRollingWindow';
 import { HISTORY_SIZE } from './useCounterHistory';
-import { groupCounterGroupsByTagsAndName, makeGroupedCounterKey } from '../utils';
+import { groupCounterPacketsAndBytes, makeGroupedCounterKey } from '../utils';
 
 /** Per-rule rate data: rolling history for the sparkline and the latest interpolated pps. */
 export interface RuleRate {
@@ -69,10 +69,10 @@ export const useModuleRuleCounters = <T extends { id: string }>(
                 ],
                 query: counterNames.map((name) => name.replace(/[\\*?\[\]]/g, '\\$&')),
             });
-            const grouped = groupCounterGroupsByTagsAndName(response.groups, [], 0);
+            const grouped = groupCounterPacketsAndBytes(response, []);
             for (const counterName of counterNames) {
                 result.set(counterName, {
-                    packets: grouped.get(makeGroupedCounterKey([], counterName))?.value ?? BigInt(0),
+                    packets: grouped.get(makeGroupedCounterKey([], counterName))?.packets ?? BigInt(0),
                     bytes: BigInt(0),
                 });
             }

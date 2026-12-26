@@ -12,6 +12,7 @@ import (
 	"time"
 	"unsafe"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/require"
 
@@ -22,8 +23,15 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 )
+
+// validateCounterRequest applies the public request rules to a local message.
+func validateCounterRequest(request *ynfb.CountersByTagsRequestT) error {
+	builder := flatbuffers.NewBuilder(128)
+	builder.Finish(request.Pack(builder))
+	return ynfb.GetRootAsCountersByTagsRequest(builder.FinishedBytes(), 0).Validate()
+}
 
 // Test_Generation_CountersRefusesPredicates verifies that predicates the
 // fixed-size C tags cannot carry, or that name a key twice, are refused
@@ -52,11 +60,11 @@ func Test_Generation_CountersRefusesPredicates(t *testing.T) {
 			var generation zone.Generation
 			_, err := generation.Counters(tc.predicates)
 			require.ErrorContains(t, err, tc.message)
-			request := &ynpb.CountersByTagsRequest{}
+			request := &ynfb.CountersByTagsRequestT{}
 			for _, tag := range tc.predicates {
-				request.Tags = append(request.Tags, &ynpb.CounterTag{Key: tag.Key, Value: tag.Value})
+				request.Tags = append(request.Tags, &ynfb.CounterTagT{Key: tag.Key, Value: tag.Value})
 			}
-			require.Error(t, request.Validate())
+			require.Error(t, validateCounterRequest(request))
 		})
 	}
 }
@@ -75,14 +83,14 @@ func Test_Generation_CountersAcceptsLongestTags(t *testing.T) {
 // Test_Generation_CounterTagLimitsMatchRequest verifies that the RPC accepts
 // every tag slot and the usable bytes in each native tag field.
 func Test_Generation_CounterTagLimitsMatchRequest(t *testing.T) {
-	request := &ynpb.CountersByTagsRequest{}
+	request := &ynfb.CountersByTagsRequestT{}
 	for idx := range len(layout.CpCounterStorage{}.Tags) {
-		request.Tags = append(request.Tags, &ynpb.CounterTag{
+		request.Tags = append(request.Tags, &ynfb.CounterTagT{
 			Key:   strings.Repeat(string(rune('a'+idx)), len(layout.CounterTag{}.Key)-1),
 			Value: strings.Repeat("v", len(layout.CounterTag{}.Value)-1),
 		})
 	}
-	require.NoError(t, request.Validate())
+	require.NoError(t, validateCounterRequest(request))
 }
 
 // arena is Go memory laid out as a crafted shared-memory image: relative
