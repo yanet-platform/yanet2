@@ -2,3 +2,4 @@
 include "device.fbs";
 include "devices/plain/controlplane/plainfb/v1/plain.fbs";
 include "devices/vlan/controlplane/vlanfb/v1/vlan.fbs";
+include "devices/vxlan/controlplane/vxlanfb/v1/vxlan.fbs";

@@ -12,6 +12,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
 	vlanfb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanfb/v1"
+	vxlanfb "github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanfb/v1"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 )
 
@@ -165,7 +166,7 @@ func (m vlanConfig) Equal(other BinaryConfig) bool {
 	return ok && bytes.Equal(m, config)
 }
 
-// A missing table in a capture must never become an update that clears both directions.
+// Plain and VLAN always return a table, even when both directions are empty.
 func unpackDeviceBindings(name string, device *commonfb.Device) (*commonfb.DeviceT, error) {
 	if err := commonfb.ValidateTargetName("name", []byte(name), commonfb.MaxDeviceNameLen); err != nil {
 		return nil, err
@@ -177,4 +178,47 @@ func unpackDeviceBindings(name string, device *commonfb.Device) (*commonfb.Devic
 		return nil, fmt.Errorf("device: %w", err)
 	}
 	return device.UnPack(), nil
+}
+
+type vxlanDevice struct{}
+
+func (m vxlanDevice) Show(ctx context.Context, connection grpc.ClientConnInterface, name string) ([]byte, error) {
+	response, err := vxlanfb.NewDeviceVxlanServiceClient(connection).GetDevice(ctx, vxlanfb.NewGetDeviceVxlanRequest(name))
+	if err != nil {
+		return nil, err
+	}
+	if string(response.Name()) != name {
+		return nil, fmt.Errorf("received VXLAN device %q, expected %q", response.Name(), name)
+	}
+	return response.Table().Bytes, nil
+}
+
+// The tunnel read and update have identical layouts. Verify the file once
+// against the update that replay will send unchanged.
+func (m vxlanDevice) Load(name string, data []byte) (BinaryConfig, error) {
+	var request vxlanfb.UpdateDeviceVxlanRequest
+	if !request.InitFlatBuffer(data) {
+		return nil, fmt.Errorf("invalid VXLAN device FlatBuffer")
+	}
+	if err := request.Validate(); err != nil {
+		return nil, err
+	}
+	if string(request.Name()) != name {
+		return nil, fmt.Errorf("file contains VXLAN device %q, expected %q", request.Name(), name)
+	}
+	return vxlanConfig(data), nil
+}
+
+type vxlanConfig []byte
+
+func (m vxlanConfig) Restore(ctx context.Context, connection grpc.ClientConnInterface) error {
+	_, err := vxlanfb.NewDeviceVxlanServiceClient(connection).UpdateDevice(
+		ctx, xgrpc.WrapFlatBuffer[vxlanfb.UpdateDeviceVxlanRequest](m),
+	)
+	return err
+}
+
+func (m vxlanConfig) Equal(other BinaryConfig) bool {
+	config, ok := other.(vxlanConfig)
+	return ok && bytes.Equal(m, config)
 }

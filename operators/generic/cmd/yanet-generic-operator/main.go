@@ -9,6 +9,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/operator"
 	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
 	vlanfb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanfb/v1"
+	vxlanfb "github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanfb/v1"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	op "github.com/yanet-platform/yanet2/operators/generic/operator"
 )
@@ -30,6 +31,7 @@ func factory(cfg *op.Config, log *zap.Logger) (operator.Runnable, error) {
 			aclfb.ACLService_BinarySchema,
 			plainfb.DevicePlainService_BinarySchema,
 			vlanfb.DeviceVlanService_BinarySchema,
+			vxlanfb.DeviceVxlanService_BinarySchema,
 		),
 		op.WithLog(log),
 	)

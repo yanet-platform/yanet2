@@ -557,7 +557,7 @@ func (m *Snapshot) load(entry Entry) error {
 		return m.loadConfig(entry, kind.Service, "ShowConfig", kind.FlatBuffers)
 	}
 	if kind := deviceKinds[entry.Type]; entry.Kind == KindDevice && kind.FlatBuffers != nil {
-		return m.loadConfig(entry, deviceServiceName(entry.Type), "ShowDevice", kind.FlatBuffers)
+		return m.loadConfig(entry, kind.Service, kind.Method, kind.FlatBuffers)
 	}
 	message, err := readMessage(filepath.Join(m.Dir, entry.Path), newMessage(entry, m.modules))
 	if err != nil {

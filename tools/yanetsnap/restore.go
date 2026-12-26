@@ -269,8 +269,7 @@ func (m *Snapshot) restoreDevices(
 			continue
 		}
 		kind, known := deviceKinds[deviceType]
-		request := newDeviceWriteRequest(deviceType)
-		if !known || kind.FlatBuffers == nil && (request == nil || kind.Write == nil) {
+		if !known || kind.FlatBuffers == nil && (kind.NewWrite == nil || kind.Write == nil) {
 			report.Unsupported = append(report.Unsupported, fmt.Sprintf("device %s: this tool replays no device of type %q", object, deviceType))
 			continue
 		}
@@ -294,7 +293,7 @@ func (m *Snapshot) restoreDevices(
 			if config.Binary != nil {
 				return config.Binary.Restore(ctx, connection)
 			}
-			write, err := m.deviceRequest(info, config.Response, request)
+			write, err := m.deviceRequest(info, config.Response, kind.NewWrite())
 			if err != nil {
 				return err
 			}

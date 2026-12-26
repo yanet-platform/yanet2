@@ -15,10 +15,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
 	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
-	vlanfb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanfb/v1"
-	vxlanpb "github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanpb/v1"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
 )
@@ -199,10 +196,10 @@ func (m Modules) Dump(ctx context.Context, connection grpc.ClientConnInterface, 
 			Path:    ObjectPath(KindDevice, deviceType, name),
 			Type:    deviceType,
 			Name:    name,
-			Service: deviceServiceName(deviceType),
+			Service: kind.Service,
+			Method:  kind.Method,
 		}
 		if kind.FlatBuffers != nil {
-			entry.Method = "ShowDevice"
 			if err := captureBinary(entry, func(ctx context.Context) ([]byte, error) {
 				return kind.FlatBuffers.Show(ctx, connection, name)
 			}); err != nil {
@@ -210,7 +207,6 @@ func (m Modules) Dump(ctx context.Context, connection grpc.ClientConnInterface, 
 			}
 			continue
 		}
-		entry.Method = readMethod(kind.NewRead)
 		if _, err := capture(ctx, writer, progress, entry, func(ctx context.Context) (proto.Message, error) {
 			return kind.Read(ctx, connection, name)
 		}); err != nil {
@@ -226,7 +222,7 @@ func (m Modules) Dump(ctx context.Context, connection grpc.ClientConnInterface, 
 			Path:    ObjectPath(KindFrames, deviceType, name),
 			Type:    deviceType,
 			Name:    name,
-			Service: deviceServiceName(deviceType),
+			Service: kind.Service,
 			Method:  "ShowPackets",
 		}, func(ctx context.Context) (proto.Message, error) {
 			frames, err := kind.ReadFrames(ctx, connection, name)
@@ -445,19 +441,4 @@ func describeError(err error) string {
 func readMethod(newRead func() proto.Message) string {
 	name := string(newRead().ProtoReflect().Descriptor().Name())
 	return strings.TrimSuffix(name, "Response")
-}
-
-// deviceServiceName is the service of a device type.
-func deviceServiceName(deviceType string) string {
-	switch deviceType {
-	case "plain":
-		return plainfb.DevicePlainService_ServiceDesc.ServiceName
-	case "vlan":
-		return vlanfb.DeviceVlanService_ServiceDesc.ServiceName
-	case "vxlan":
-		return vxlanpb.DeviceVxlanService_ServiceDesc.ServiceName
-	case "trafgen":
-		return trafgenpb.TrafgenService_ServiceDesc.ServiceName
-	}
-	return ""
 }

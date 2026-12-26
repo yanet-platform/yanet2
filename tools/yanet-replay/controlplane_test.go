@@ -29,7 +29,7 @@ import (
 	"github.com/yanet-platform/yanet2/devices/vlan/controlplane"
 	vlanfb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanfb/v1"
 	"github.com/yanet-platform/yanet2/devices/vxlan/controlplane"
-	vxlanpb "github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanpb/v1"
+	vxlanfb "github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanfb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	"github.com/yanet-platform/yanet2/modules/blackhole/controlplane"
@@ -299,8 +299,8 @@ var moduleBuilders = map[string]moduleBuilder{
 	"vxlan": func(owner *agent.Agent, deliver cpconfig.Deliver, _ buildOptions) *moduleService {
 		service := vxlan.NewDeviceVxlanService(vxlan.NewBackend(owner, cpconfig.WithDelivery(deliver)))
 		return newModuleService("vxlan",
-			registration{vxlanpb.DeviceVxlanService_ServiceDesc.ServiceName, func(server *grpc.Server) {
-				vxlanpb.RegisterDeviceVxlanServiceServer(server, service)
+			registration{vxlanfb.DeviceVxlanService_ServiceDesc.ServiceName, func(server *grpc.Server) {
+				vxlanfb.RegisterDeviceVxlanServiceServer(server, service)
 			}},
 		)
 	},
