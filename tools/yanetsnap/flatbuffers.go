@@ -14,6 +14,7 @@ import (
 	vlanfb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanfb/v1"
 	vxlanfb "github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanfb/v1"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
+	blackholefb "github.com/yanet-platform/yanet2/modules/blackhole/controlplane/blackholefb/v1"
 )
 
 // FlatBuffersModule captures a verified response and decodes a file into
@@ -74,6 +75,49 @@ func (m aclConfig) Restore(ctx context.Context, connection grpc.ClientConnInterf
 
 func (m aclConfig) Equal(other BinaryConfig) bool {
 	config, ok := other.(aclConfig)
+	return ok && bytes.Equal(m, config)
+}
+
+type blackholeModule struct{}
+
+func (m blackholeModule) Show(ctx context.Context, connection grpc.ClientConnInterface, name string) ([]byte, error) {
+	response, err := blackholefb.NewBlackholeServiceClient(connection).ShowConfig(ctx, blackholefb.NewShowConfigRequest(name))
+	if err != nil {
+		return nil, err
+	}
+	if string(response.Name()) != name {
+		return nil, fmt.Errorf("received blackhole %q, expected %q", response.Name(), name)
+	}
+	return response.Table().Bytes, nil
+}
+
+// The read and update share a layout. Check the file against the update
+// once so every replay can forward the captured bytes.
+func (m blackholeModule) Load(name string, data []byte) (BinaryConfig, error) {
+	var request blackholefb.UpdateConfigRequest
+	if !request.InitFlatBuffer(data) {
+		return nil, fmt.Errorf("invalid blackhole FlatBuffer")
+	}
+	if err := request.Validate(); err != nil {
+		return nil, err
+	}
+	if string(request.Name()) != name {
+		return nil, fmt.Errorf("file contains blackhole %q, expected %q", request.Name(), name)
+	}
+	return blackholeConfig(data), nil
+}
+
+type blackholeConfig []byte
+
+func (m blackholeConfig) Restore(ctx context.Context, connection grpc.ClientConnInterface) error {
+	_, err := blackholefb.NewBlackholeServiceClient(connection).UpdateConfig(
+		ctx, xgrpc.WrapFlatBuffer[blackholefb.UpdateConfigRequest](m),
+	)
+	return err
+}
+
+func (m blackholeConfig) Equal(other BinaryConfig) bool {
+	config, ok := other.(blackholeConfig)
 	return ok && bytes.Equal(m, config)
 }
 

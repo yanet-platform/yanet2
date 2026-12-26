@@ -1,0 +1,28 @@
+namespace modules.blackhole.controlplane.blackholefb.v1;
+
+rpc_service BlackholeService {
+  ListConfigs(ListConfigsRequest):ListConfigsResponse;
+  ShowConfig(ShowConfigRequest):ShowConfigResponse;
+  /// Create or replace the named configuration and publish it to the dataplane.
+  UpdateConfig(UpdateConfigRequest):UpdateConfigResponse;
+  /// A pipeline that still references the configuration prevents deletion.
+  DeleteConfig(DeleteConfigRequest):DeleteConfigResponse;
+}
+
+table ListConfigsRequest {}
+
+table ListConfigsResponse { configs:[string]; }
+
+table ShowConfigRequest { name:string; }
+
+table ShowConfigResponse { name:string; }
+
+/// Blackhole drops every packet, so the name is the entire configuration.
+/// Keep the same slots as ShowConfigResponse for snapshot replay.
+table UpdateConfigRequest { name:string; }
+
+table UpdateConfigResponse {}
+
+table DeleteConfigRequest { name:string; }
+
+table DeleteConfigResponse {}

@@ -7,7 +7,6 @@ package main
 // set its instance entry names, with no bundle of its own. The fwstate
 // and fwstate map packages are not linked here.
 import (
-	_ "github.com/yanet-platform/yanet2/modules/blackhole/controlplane/blackholepb/v1"
 	_ "github.com/yanet-platform/yanet2/modules/decap/controlplane/decappb/v1"
 	_ "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscppb/v1"
 	_ "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"

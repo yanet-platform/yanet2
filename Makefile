@@ -208,8 +208,10 @@ PLAIN_FB := devices/plain/controlplane/plainfb/v1
 VLAN_FB := devices/vlan/controlplane/vlanfb/v1
 VXLAN_FB := devices/vxlan/controlplane/vxlanfb/v1
 TRAFGEN_FB := devices/trafgen/controlplane/trafgenfb/v1
+BLACKHOLE_FB := modules/blackhole/controlplane/blackholefb/v1
 FB_SERVICES := $(addprefix $(YN_FB)/,auth counters device function gateway inspect logging memory pipeline) \
-	$(PLAIN_FB)/plain $(VLAN_FB)/vlan $(VXLAN_FB)/vxlan $(TRAFGEN_FB)/trafgen
+	$(PLAIN_FB)/plain $(VLAN_FB)/vlan $(VXLAN_FB)/vxlan $(TRAFGEN_FB)/trafgen \
+	$(BLACKHOLE_FB)/blackhole
 FB_INPUTS := common/commonfb/flatc-version Makefile
 FB_SCHEMAS := $(addprefix $(FB_BUILD_DIR)/,$(addsuffix .bfbs,$(FB_SERVICES)))
 METRICS_FB := common/metricsfb/v1

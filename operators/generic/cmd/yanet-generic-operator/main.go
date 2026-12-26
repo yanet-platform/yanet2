@@ -12,6 +12,7 @@ import (
 	vlanfb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanfb/v1"
 	vxlanfb "github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanfb/v1"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
+	blackholefb "github.com/yanet-platform/yanet2/modules/blackhole/controlplane/blackholefb/v1"
 	op "github.com/yanet-platform/yanet2/operators/generic/operator"
 )
 
@@ -30,6 +31,7 @@ func factory(cfg *op.Config, log *zap.Logger) (operator.Runnable, error) {
 	return op.NewOperator(cfg,
 		op.WithFlatBuffers(
 			aclfb.ACLService_BinarySchema,
+			blackholefb.BlackholeService_BinarySchema,
 			plainfb.DevicePlainService_BinarySchema,
 			vlanfb.DeviceVlanService_BinarySchema,
 			vxlanfb.DeviceVxlanService_BinarySchema,

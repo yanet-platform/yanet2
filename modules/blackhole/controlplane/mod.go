@@ -8,7 +8,7 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/yanet-platform/yanet2/controlplane/modulebase"
-	blackholepb "github.com/yanet-platform/yanet2/modules/blackhole/controlplane/blackholepb/v1"
+	blackholefb "github.com/yanet-platform/yanet2/modules/blackhole/controlplane/blackholefb/v1"
 )
 
 const (
@@ -43,8 +43,8 @@ func NewBlackholeModule(cfg *Config, options ...Option) (*BlackholeModule, error
 	}
 
 	blackholeService := NewBlackholeService(NewBackend(base.NativeAgent()))
-	base.AddService(blackholepb.BlackholeService_ServiceDesc.ServiceName, func(server *grpc.Server) {
-		blackholepb.RegisterBlackholeServiceServer(server, blackholeService)
+	base.AddService(blackholefb.BlackholeService_ServiceDesc.ServiceName, func(server *grpc.Server) {
+		blackholefb.RegisterBlackholeServiceServer(server, blackholeService)
 	})
 
 	return &BlackholeModule{Base: base}, nil
