@@ -1,6 +1,7 @@
 """Publish the lab VIPs and submit real HTTP observations through the guest gateway."""
 import base64
 import json
+import secrets
 import socket
 import ssl
 import subprocess
@@ -42,9 +43,9 @@ def create(kind, name, document=None):
     return {'name': name, 'incarnation': permit['planned_incarnation']}
 
 
-def rpc(method, **body):
+def rpc(method, owner='checker', **body):
     context = ssl.create_default_context(cafile='/run/l3b/ca.pem')
-    context.load_cert_chain('/run/l3b/checker.pem', '/run/l3b/checker.key')
+    context.load_cert_chain(f'/run/l3b/{owner}.pem', f'/run/l3b/{owner}.key')
     url = 'https://127.0.0.1:8443/api/modules.l3b.controlplane.l3bpb.v2.L3bService/' + method
     request = urllib.request.Request(url, json.dumps(body).encode(), {'Content-Type': 'application/json'})
     with urllib.request.urlopen(request, context=context, timeout=10) as response:
@@ -62,32 +63,22 @@ def status(name):
     return page
 
 
-def encoded(value):
-    return base64.b64encode(value.encode()).decode()
-
-
 def now():
     return time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000000
 
 
 def health(name):
     page = status(name)
-    header = dict(assignment_id=encoded(name), activation_id=page['vs_state']['health_activation_id'])
-    stream = rpc('OpenHealthStream', **header)
-    header.update(stream_id=stream['stream_id'], seq=1, config_revision=encoded('v2'))
-    checks = []
+    weights = {}
     for row in page['reals']:
         index = REALS.index(address(row)) + 1
         endpoint = f'{VIPS[name][2]}:{18080 + index}'
-        started = now()
         answer = subprocess.check_output(['ip', 'netns', 'exec', 'l3b-reals', 'curl', '--noproxy', '*',
                                           '-gfsS', '--max-time', '5', f'http://{endpoint}/'], text=True)
         if answer.strip() != f'real-{index} ({endpoint})':
             raise ValueError(answer)
-        checks.append(dict(vs=page['vs'], real=row['real'], checker_id=encoded('http'),
-                           probe_id=encoded(f'{started}-{index}'), probe_started_ms=started,
-                           probe_completed_ms=now(), success=True))
-    rpc('SubmitHealthView', context=header, checks=checks)
+        weights[address(row)] = row['configured_weight']
+    update(page, weights, now() + 3600000)
 
 
 def publish():
@@ -100,10 +91,13 @@ def publish():
         document = dict(parent=parent, key=dict(vip=vip, protocol='tcp', port=18080),
                         scheduler=scheduler, source_base_ipv4='192.0.2.1', encapsulation='ipip',
                         session_timeouts=dict(tcp=120000, tcp_time_wait=120000),
-                        reals=dict(members=[dict(destination=ip, initial_weight=1) for ip in REALS]))
+                        reals=dict(members=[dict(destination=ip, initial_weight=1, assignment_id=base64.b64encode(secrets.token_bytes(32)).decode()) for ip in REALS]))
         created.append(create('virtual-service', name, document))
     page = cli('vs', 'list', '--parent', parent['name'], '--parent-incarnation', parent['incarnation'])
-    if not page['complete'] or page['members'] != sorted(created, key=lambda member: member['name']) or page['retiring']:
+    members = [dict(name=row['name'], incarnation=row['incarnation']) for row in page['members']
+               if row['token'] and not row['retiring']]
+    if (not page['complete'] or len(page['members']) != len(created)
+            or members != sorted(created, key=lambda member: member['name'])):
         raise SystemExit(f"unexpected Service membership: {page}")
     link = dict(service=parent, membership_revision=page['membership_revision'])
     create('module-config', 'l3b-demo', dict(services=dict(members=[link])))
@@ -120,17 +114,38 @@ def state(name, destination, enabled):
 
 
 def weights(name, *assignments):
-    page = status(name)
+    update(status(name), dict(item.split('=', 1) for item in assignments))
+
+
+def update(page, weights, deadline=None):
+    ref = page['vs']
+    current = rpc('ListRealServerStates', vs=ref)
+    if not current['end'].get('complete'):
+        raise ValueError('incomplete real state page')
+    rows = {address(row): row for row in current['states']}
     targets = []
-    for assignment in assignments:
-        destination, value = assignment.split('=', 1)
-        row = next(row for row in page['reals'] if address(row) == destination)
-        targets.append(dict(
-            real=dict(destination=destination, incarnation=row['real']['incarnation']),
-            weight=int(value),
-        ))
-    cli('vs', 'set-real-weight', '--name', name, '--expected-token', page['accepted_token'],
-        document=dict(targets=targets))
+    for ip, weight in weights.items():
+        row = rows[ip]
+        targets.append(dict(real=row['real'], assignment_id=row['assignment_id'], expected_token=row['token'],
+                            sequence=int(row.get('sequence', 0)) + 1, weight=int(weight),
+                            enabled=deadline is not None or row.get('enabled', False),
+                            valid_until_ms=deadline if deadline is not None else row.get('valid_until_ms', 0)))
+    result, = rpc('BatchUpdateRealServerState', groups=[dict(vs=ref, targets=targets)])['results']
+    if result.get('error') or len(result.get('targets', [])) != len(targets) or not all(
+            item['Outcome'].get('Token') for item in result['targets']):
+        raise RuntimeError(result)
+
+
+def policy(name='l3b-demo'):
+    ref = dict(source='lab', key='http')
+    # The HTTP gateway uses Go JSON: numeric enums and exported oneof fields.
+    service_kind, l2, allow = 1, 1, 0
+    permit = rpc('PrepareCreate', owner='l3b-operator', kind=service_kind, name=name)
+    service = rpc('CreateService', owner='l3b-operator', name=name, policy_ref=ref, permit=permit['permit'])
+    accepted = service['accepted']
+    rule = dict(kind=l2, actions=[dict(kind=allow)])
+    rpc('ApplyServicePolicy', owner='acl-operator', service=dict(name=name, incarnation=accepted['incarnation']),
+        expected_token=accepted['token'], policy=dict(policy_ref=ref, revision='1', rules=[rule]))
 
 
 def snapshot(name):
@@ -156,7 +171,9 @@ def snapshot(name):
 
 if __name__ == '__main__':
     command, *args = sys.argv[1:]
-    if command == 'publish':
+    if command == 'policy':
+        policy(*args)
+    elif command == 'publish':
         publish()
     elif command == 'snapshot':
         snapshot(*args)
@@ -167,4 +184,4 @@ if __name__ == '__main__':
     elif command == 'weights':
         weights(*args)
     else:
-        raise SystemExit('expected publish, snapshot, health, enable, disable or weights')
+        raise SystemExit('expected policy, publish, snapshot, health, enable, disable or weights')

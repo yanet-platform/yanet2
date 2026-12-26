@@ -91,10 +91,6 @@ func Attach(config *Config, options ...Option) (*Attachment, error) {
 	if err != nil {
 		return nil, err
 	}
-	health, err := configureHealth(config.Health)
-	if err != nil {
-		return nil, err
-	}
 	opts := &moduleOptions{}
 	for _, option := range options {
 		option(opts)
@@ -105,7 +101,6 @@ func Attach(config *Config, options ...Option) (*Attachment, error) {
 		return nil, err
 	}
 	m := newPublisher(base.NativeAgent(), policy, opts.UpdateOptions)
-	m.health = health
 	return &Attachment{&moduleStartup{base: base, publisher: m, steps: steps}}, nil
 }
 

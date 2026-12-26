@@ -30,6 +30,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 	"github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bshm"
+	"github.com/yanet-platform/yanet2/modules/l3b/internal/identity"
 	"github.com/yanet-platform/yanet2/modules/l3b/internal/wlc"
 	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
 )
@@ -45,7 +46,7 @@ type modulePermit struct {
 type ModulePublisher struct {
 	pb.UnimplementedL3BServiceServer
 	// Publication takes writer then state. WLC releases state for status
-	// reads and health admission while workers switch generations.
+	// reads and operational updates while workers switch generations.
 	writer         *semaphore.Weighted
 	state          *semaphore.Weighted
 	publishingView *virtualView
@@ -64,7 +65,6 @@ type ModulePublisher struct {
 	retiredObjects []*layout.CpObject
 	policies       map[*layout.CpObject]policyRevision
 	cleanupPages   map[*layout.CpObject]*pb.VsStatusPage
-	health         map[string]*healthStream
 	selectors      map[string]*wlc.Selector
 	adaptive       map[string]*adaptiveState
 	serial         uint64
@@ -107,7 +107,7 @@ func newPublisher(owner *agent.Agent, policy operationPolicy, options []cpconfig
 		policies:     map[*layout.CpObject]policyRevision{},
 		cleanupPages: map[*layout.CpObject]*pb.VsStatusPage{},
 		selectors:    map[string]*wlc.Selector{}, adaptive: map[string]*adaptiveState{},
-		cursorKey: newIdentity(),
+		cursorKey: identity.NewToken(),
 		writer:    semaphore.NewWeighted(1), state: semaphore.NewWeighted(1),
 	}
 }
@@ -188,17 +188,6 @@ func (m *ModulePublisher) admit(ctx context.Context, lock func(context.Context) 
 		return status.Error(codes.Unavailable, "module publisher busy")
 	}
 	return nil
-}
-
-// NewHealthPublisher binds the attachment to its trusted observation sources.
-func NewHealthPublisher(owner *agent.Agent, assignments []HealthAssignment, options ...cpconfig.UpdateOption) (*ModulePublisher, error) {
-	health, err := configureHealth(assignments)
-	if err != nil {
-		return nil, err
-	}
-	m := NewModulePublisher(owner, options...)
-	m.health = health
-	return m, nil
 }
 
 // Bind client tokens to this owner without rewriting the accepted objects.
@@ -391,7 +380,7 @@ func (m *ModulePublisher) PrepareCreate(ctx context.Context, request *pb.Prepare
 	if len(m.permits) >= 16384 {
 		return nil, status.Error(codes.ResourceExhausted, "permit registry full")
 	}
-	grant, planned := newIdentity(), newIdentity()
+	grant, planned := identity.NewToken(), identity.NewToken()
 	// Elapsed milliseconds fit in 44 bits, so adding a uint32 lifetime fits in uint64.
 	m.permits[string(grant)] = modulePermit{Kind: kind, Name: name, Expires: now + uint64(lifetime), Planned: planned}
 	return &pb.PrepareCreateResponse{Permit: grant, ValidForMs: lifetime, PlannedIncarnation: bytes.Clone(planned)}, nil
@@ -412,7 +401,7 @@ func (m *ModulePublisher) CreateModuleConfig(ctx context.Context, request *pb.Cr
 	if err := m.checkCreate(generation, pb.Kind_KIND_MODULE_CONFIG, name, request.GetPermit()); err != nil {
 		return nil, err
 	}
-	if err := m.policy.CheckModuleSize(config); err != nil {
+	if err := m.checkModuleSize(config); err != nil {
 		return nil, err
 	}
 	config, err = m.confirmMembership(ctx, generation, config, nil)
@@ -431,7 +420,7 @@ func (m *ModulePublisher) CreateModuleConfig(ctx context.Context, request *pb.Cr
 	if err != nil {
 		return nil, err
 	}
-	m.changeMembership(pb.Kind_KIND_MODULE_CONFIG, nil, name, accepted.Incarnation)
+	m.changeMembership(pb.Kind_KIND_MODULE_CONFIG, nil, name, accepted.Incarnation, nil)
 	return &pb.CreateModuleConfigResponse{Accepted: accepted}, nil
 }
 
@@ -731,7 +720,7 @@ func (m *ModulePublisher) UpdateModuleConfig(ctx context.Context, request *pb.Up
 			return nil, err
 		}
 	}
-	if err := m.policy.CheckModuleSize(config); err != nil {
+	if err := m.checkModuleSize(config); err != nil {
 		return nil, err
 	}
 	compact := len(request.CompactExcludedVips) != 0
@@ -777,15 +766,15 @@ func (m *ModulePublisher) ListModuleConfigs(ctx context.Context, request *pb.Lis
 	return &pb.ListModuleConfigsResponse{Page: page}, nil
 }
 
-func (m operationPolicy) CheckModuleSize(config *pb.ModuleConfig) error {
-	if max(len(config.GetServices().GetMembers()), len(config.GetConfirmed().GetMembers())) > m.MaxBindings {
+func (m *ModulePublisher) checkModuleSize(config *pb.ModuleConfig) error {
+	if max(len(config.GetServices().GetMembers()), len(config.GetConfirmed().GetMembers())) > m.policy.MaxBindings {
 		return status.Error(codes.ResourceExhausted, "module binding budget exceeded")
 	}
 	body, err := pb.EncodeModuleConfigExport(config)
 	if err != nil {
 		return publicationError(err)
 	}
-	if len(body) > m.ExportBytes {
+	if len(body) > m.policy.ExportBytes {
 		return status.Error(codes.ResourceExhausted, "module export budget exceeded")
 	}
 	return nil
@@ -816,11 +805,8 @@ type inventoryScope struct {
 	parent string
 }
 
-func (m inventoryScope) IsGlobal() bool { return m.parent == "" }
-
 type nameInventory struct {
-	Retiring map[string]bool
-	Members  []*pb.ObjectRef
+	Members  []*pb.ObjectSummary
 	Revision []byte
 }
 
@@ -834,71 +820,68 @@ func membershipScopes(kind pb.Kind, parent *pb.ObjectRef) []inventoryScope {
 
 // The writer holds the same admission permit as list readers until the
 // successful publication and its index change are both visible.
-func (m *ModulePublisher) changeMembership(kind pb.Kind, parent *pb.ObjectRef, name string, incarnation []byte) {
+func (m *ModulePublisher) changeMembership(kind pb.Kind, parent *pb.ObjectRef, name string, incarnation []byte, key *pb.VsKey) {
 	for _, scope := range membershipScopes(kind, parent) {
 		index := m.inventories[scope]
 		if index == nil {
 			index = &nameInventory{}
 			m.inventories[scope] = index
 		}
-		position, found := slices.BinarySearchFunc(index.Members, name, func(member *pb.ObjectRef, target string) int { return strings.Compare(member.Name, target) })
+		position, found := slices.BinarySearchFunc(index.Members, name, func(member *pb.ObjectSummary, target string) int { return strings.Compare(member.Ref.Name, target) })
 		if found != (incarnation == nil) {
 			m.unavailable.Store(true)
 			return
 		}
 		if found {
-			delete(index.Retiring, name)
+
 			index.Members = slices.Delete(index.Members, position, position+1)
 		} else {
-			index.Members = slices.Insert(index.Members, position, &pb.ObjectRef{Name: name, Incarnation: bytes.Clone(incarnation)})
+			index.Members = slices.Insert(index.Members, position, &pb.ObjectSummary{Ref: &pb.ObjectRef{Name: name, Incarnation: bytes.Clone(incarnation)}, Parent: proto.CloneOf(parent), Key: proto.CloneOf(key)})
 		}
-		if len(index.Members) == 0 && scope.IsGlobal() && kind != pb.Kind_KIND_VIRTUAL_SERVICE {
-			delete(m.inventories, scope)
-		} else {
-			index.Revision = newIdentity()
-		}
+		index.Revision = identity.NewToken()
 	}
 }
 
-func (m *ModulePublisher) inventory(kind pb.Kind, parent *pb.ObjectRef, cursor []byte, limit int, release func()) (*pb.InventoryPage, error) {
-	var members []*pb.ObjectRef
-	var revision []byte
-	index := m.inventories[inventoryScope{kind: kind, parent: string(parent.GetIncarnation())}]
-	if kind == pb.Kind_KIND_VIRTUAL_SERVICE {
-		index = m.membership(parent)
-	}
-	if index != nil {
-		members, revision = index.Members, index.Revision
-	}
+func (m *ModulePublisher) inventory(g *zone.Generation, kind pb.Kind, parent *pb.ObjectRef, cursor []byte, limit int, release func()) (*pb.InventoryPage, error) {
+	index := m.inventoryIndex(kind, parent)
+	members, revision := index.Members, index.Revision
 	start, err := cursorPosition(cursor, revision, len(members))
 	if err != nil {
 		return nil, err
 	}
 	total := len(members)
 	members = slices.Clone(members[start : start+min(total-start, limit, m.policy.ScanSteps)])
-	retiring := make([]bool, len(members))
-	for idx, member := range members {
-		retiring[idx] = index.Retiring[member.Name]
-	}
 	release()
-
-	page := &pb.InventoryPage{}
-	if kind == pb.Kind_KIND_VIRTUAL_SERVICE {
-		page.MembershipRevision = bytes.Clone(revision)
-	}
+	page := &pb.InventoryPage{MembershipRevision: bytes.Clone(revision)}
 	remaining := m.policy.ResponseBytes - cursorOverhead - positionSize - 52
-	for idx, member := range members {
-		remaining -= proto.Size(member) + 6
-		if retiring[idx] {
-			remaining -= len(member.Name) + 4
+	for _, member := range members {
+		row := proto.CloneOf(member)
+		var accepted *pb.AcceptedVersion
+		if kind == pb.Kind_KIND_MODULE_CONFIG {
+			record, err := moduleRecord(g, row.Ref.Name)
+			if err != nil {
+				return nil, err
+			}
+			accepted = m.version(record.Incarnation[:], record.MutationToken[:])
+		} else {
+			snapshot, err := m.pinnedExport(g, kind, row.Ref.Name)
+			if err != nil {
+				return nil, err
+			}
+			accepted = snapshot.Accepted
 		}
+		if !bytes.Equal(accepted.Incarnation, row.Ref.Incarnation) {
+			return nil, status.Error(codes.Unavailable, "inconsistent inventory")
+		}
+		row.Token = accepted.Token
+		remaining -= statusField(proto.Size(row))
 		if remaining < 0 {
+			if len(page.Members) == 0 {
+				return nil, status.Error(codes.ResourceExhausted, "inventory row exceeds response budget")
+			}
 			break
 		}
-		if retiring[idx] {
-			page.Retiring = append(page.Retiring, member.Name)
-		}
-		page.Members = append(page.Members, proto.CloneOf(member))
+		page.Members = append(page.Members, row)
 	}
 	end := start + len(page.Members)
 	page.Complete = end == total

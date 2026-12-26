@@ -3,7 +3,6 @@
 package l3b_test
 
 import (
-	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	"path/filepath"
 	"testing"
 
@@ -13,6 +12,7 @@ import (
 
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 )

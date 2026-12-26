@@ -65,7 +65,9 @@ def publish():
                     reals=dict(members=[dict(destination='192.0.2.11', initial_weight=1)]))
     virtual_service = create('virtual-service', VIRTUAL_SERVICE, document)
     page = cli('vs', 'list', '--parent', parent['name'], '--parent-incarnation', parent['incarnation'])
-    if not page['complete'] or page['members'] != [virtual_service] or page['retiring']:
+    if (not page['complete'] or len(page['members']) != 1
+            or page['members'][0]['retiring'] or not page['members'][0]['token']
+            or not virtual_service.items() <= page['members'][0].items()):
         raise SystemExit(f"unexpected Service membership: {page}")
     link = dict(service=parent, membership_revision=page['membership_revision'])
     module = create('module-config', MODULE, dict(services=dict(members=[link])))

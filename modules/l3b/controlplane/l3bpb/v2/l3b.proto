@@ -12,6 +12,12 @@ option go_package = "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l
 // Object names carry incarnations, mutations require explicit expectations,
 // and reads return bounded pages.
 service L3bService {
+  // ListRealServerStates reads operational inputs, independently of topology.
+  rpc ListRealServerStates(ListRealServerStatesRequest) returns (ListRealServerStatesResponse);
+
+  // BatchUpdateRealServerState commits each VS separately.
+  rpc BatchUpdateRealServerState(BatchUpdateRealServerStateRequest) returns (BatchUpdateRealServerStateResponse);
+
   // PrepareCreate issues a permit for a create that does not exist yet.
   rpc PrepareCreate(PrepareCreateRequest) returns (PrepareCreateResponse);
 
@@ -41,10 +47,6 @@ service L3bService {
 
   // UpdateRealServerState enables or disables reals of a virtual service.
   rpc UpdateRealServerState(UpdateRealServerStateRequest) returns (UpdateRealServerStateResponse);
-
-  // UpdateRealServerWeight sets the configured weights of reals of a virtual
-  // service.
-  rpc UpdateRealServerWeight(UpdateRealServerWeightRequest) returns (UpdateRealServerWeightResponse);
 
   // GetVirtualService pages through the accepted export of a virtual service.
   rpc GetVirtualService(GetVirtualServiceRequest) returns (GetVirtualServiceResponse);
@@ -87,23 +89,11 @@ service L3bService {
   // GetService pages through the accepted export of a service.
   rpc GetService(GetServiceRequest) returns (GetServiceResponse);
 
+  // BatchGetServicePolicies reads policy summaries from one generation.
+  rpc BatchGetServicePolicies(BatchGetServicePoliciesRequest) returns (BatchGetServicePoliciesResponse);
+
   // GetServiceStatus reports publication status without counter groups.
   rpc GetServiceStatus(GetServiceStatusRequest) returns (GetServiceStatusResponse);
-
-  // OpenHealthStream opens the outcome stream of one assignment activation.
-  rpc OpenHealthStream(OpenHealthStreamRequest) returns (OpenHealthStreamResponse);
-
-  // SubmitHealthView submits the first complete view of an activation.
-  rpc SubmitHealthView(SubmitHealthViewRequest) returns (SubmitHealthViewResponse);
-
-  // SubmitHealthDelta submits the changes since the accepted sequence.
-  rpc SubmitHealthDelta(SubmitHealthDeltaRequest) returns (SubmitHealthDeltaResponse);
-
-  // HeartbeatHealth keeps an activation alive without checker evidence.
-  rpc HeartbeatHealth(HeartbeatHealthRequest) returns (HeartbeatHealthResponse);
-
-  // GetHealthOutcome re-reads the outcome of an accepted submission.
-  rpc GetHealthOutcome(GetHealthOutcomeRequest) returns (GetHealthOutcomeResponse);
 }
 
 // Transport selects the transport protocol of a virtual service key.
@@ -236,6 +226,8 @@ message Real {
   RealKey key = 1;
   optional uint32 initial_weight = 2;
   optional string metadata = 3;
+  optional bool initial_admin_enabled = 4;
+  bytes assignment_id = 5;
 }
 
 // RealList is required and preserves member order. A present wrapper
@@ -328,12 +320,6 @@ message SetState {
   optional bool enabled = 2;
 }
 
-// SetWeight is one requested configured weight change of a real.
-message SetWeight {
-  RealRef real = 1;
-  optional uint32 weight = 2;
-}
-
 // SnapshotPage is one bounded chunk of a canonical export.
 message SnapshotPage {
   AcceptedVersion accepted = 1;
@@ -345,11 +331,19 @@ message SnapshotPage {
   bytes next_cursor = 7;
 }
 
-// InventoryPage is one bounded page of object names.
+// ObjectSummary includes immutable selector fields only for virtual services.
+message ObjectSummary {
+  ObjectRef ref = 1;
+  bytes token = 2;
+  ObjectRef parent = 3;
+  VsKey key = 4;
+  bool retiring = 5;
+}
+
+// InventoryPage is one bounded page of object versions.
 message InventoryPage {
   bytes membership_revision = 4;
-  repeated string retiring = 5;
-  repeated ObjectRef members = 1;
+  repeated ObjectSummary members = 1;
   bool complete = 2;
   bytes next_cursor = 3;
 }
@@ -460,15 +454,6 @@ message WlcStatus {
   bytes cohort = 10;
 }
 
-// QuorumObservation identifies the designated weight source even when its value has expired.
-message QuorumObservation {
-  bytes assignment_id = 1;
-  bytes config_revision = 2;
-  bytes checker_id = 3;
-  optional uint32 weight = 4;
-  optional uint64 deadline_ms = 5;
-}
-
 // RealRuntime is the runtime state of one real server.
 message RealRuntime {
   RealRef real = 1;
@@ -480,7 +465,7 @@ message RealRuntime {
   optional uint32 selector_weight = 7;
   bytes publication = 8;
   optional uint64 deadline_ms = 9;
-  QuorumObservation quorum = 10;
+  reserved 10;
 }
 
 // VsRuntime is the runtime state of one virtual service.
@@ -492,8 +477,7 @@ message VsRuntime {
   optional uint32 back_slots = 5;
   WlcStatus wlc = 6;
   optional uint32 front_occupied_slots = 7;
-  // Empty until the configured assignment matches the current real incarnations.
-  bytes health_activation_id = 8;
+  reserved 8;
 }
 
 // VsStatusPage is the status of one virtual service.
@@ -535,6 +519,7 @@ message CreateVirtualServiceRequest {
 // CreateVirtualServiceResponse returns the accepted version.
 message CreateVirtualServiceResponse {
   AcceptedVersion accepted = 1;
+  repeated RealServerState created_reals = 2;
 }
 
 // UpdateVirtualServiceRequest replaces a virtual service under its token.
@@ -546,6 +531,7 @@ message UpdateVirtualServiceRequest {
 // UpdateVirtualServiceResponse returns the accepted version.
 message UpdateVirtualServiceResponse {
   AcceptedVersion accepted = 1;
+  repeated RealServerState created_reals = 2;
 }
 
 // DeleteVirtualServiceRequest deletes a virtual service under its token.
@@ -625,21 +611,6 @@ message UpdateRealServerStateRequest {
 
 // UpdateRealServerStateResponse returns the accepted version.
 message UpdateRealServerStateResponse {
-  reserved 1 to 16;
-  AcceptedVersion accepted = 17;
-}
-
-// UpdateRealServerWeightRequest changes configured weights of reals.
-message UpdateRealServerWeightRequest {
-  reserved 1 to 16;
-  reserved "service", "real_server_index", "weight";
-  string name = 17;
-  bytes expected_token = 18;
-  repeated SetWeight targets = 19;
-}
-
-// UpdateRealServerWeightResponse returns the accepted version.
-message UpdateRealServerWeightResponse {
   reserved 1 to 16;
   AcceptedVersion accepted = 17;
 }
@@ -785,6 +756,38 @@ message GetServiceResponse {
   SnapshotPage page = 17;
 }
 
+message BatchGetServicePoliciesRequest {
+  repeated string names = 1;
+}
+
+enum PolicyKind {
+  POLICY_KIND_UNSPECIFIED = 0;
+  POLICY_KIND_UNBOUND = 1;
+  POLICY_KIND_RULES = 2;
+  POLICY_KIND_DENY_ALL = 3;
+  POLICY_KIND_PROTECTIVE = 4;
+}
+
+message ServicePolicyStatus {
+  string name = 1;
+  // Absent if the Service does not exist.
+  AcceptedVersion accepted = 2;
+  PolicyRef policy_ref = 3;
+  PolicyKind kind = 4;
+  string revision = 5;
+  bytes policy_token = 6;
+  bytes policy_publication = 7;
+  bytes policy_digest = 8;
+}
+
+message BatchGetServicePoliciesResponse {
+  // One entry per requested name, in request order.
+  repeated ServicePolicyStatus services = 1;
+  bytes target_publication = 2;
+  Adoption adoption = 3;
+  bytes cohort = 4;
+}
+
 // GetServiceStatusRequest pages through the service status.
 message GetServiceStatusRequest {
   string name = 1;
@@ -795,89 +798,6 @@ message GetServiceStatusRequest {
 // GetServiceStatusResponse returns one status page without counter groups.
 message GetServiceStatusResponse {
   PublicationStatusPage page = 1;
-}
-
-// HealthContext identifies one submitted health input.
-message HealthContext {
-  bytes assignment_id = 1;
-  bytes activation_id = 2;
-  bytes stream_id = 3;
-  uint64 seq = 4;
-  bytes config_revision = 5;
-}
-
-// CheckerEvidence is one finished probe of one checker.
-message CheckerEvidence {
-  ObjectRef vs = 1;
-  RealRef real = 2;
-  bytes checker_id = 3;
-  bytes probe_id = 4;
-  uint64 probe_started_ms = 5;
-  uint64 probe_completed_ms = 6;
-  optional bool success = 7;
-  optional uint32 quorum_weight = 8;
-}
-
-// HealthOutcome is the publication state of an accepted input.
-message HealthOutcome {
-  uint64 accepted_sequence = 1;
-  OutcomeState state = 2;
-  bytes target_publication = 3;
-  bytes predecessor_publication = 4;
-}
-
-// OpenHealthStreamRequest opens the outcome stream of an activation.
-message OpenHealthStreamRequest {
-  bytes assignment_id = 1;
-  bytes activation_id = 2;
-}
-
-// OpenHealthStreamResponse returns the stream identity and its lifetime.
-message OpenHealthStreamResponse {
-  bytes stream_id = 1;
-  uint32 valid_for_ms = 2;
-}
-
-// SubmitHealthViewRequest submits the first complete view of an activation.
-message SubmitHealthViewRequest {
-  HealthContext context = 1;
-  repeated CheckerEvidence checks = 2;
-}
-
-// SubmitHealthViewResponse returns the resulting outcome.
-message SubmitHealthViewResponse {
-  HealthOutcome outcome = 1;
-}
-
-// SubmitHealthDeltaRequest submits the changes since the accepted sequence.
-message SubmitHealthDeltaRequest {
-  HealthContext context = 1;
-  repeated CheckerEvidence checks = 2;
-}
-
-// SubmitHealthDeltaResponse returns the resulting outcome.
-message SubmitHealthDeltaResponse {
-  HealthOutcome outcome = 1;
-}
-
-// HeartbeatHealthRequest keeps an activation alive.
-message HeartbeatHealthRequest {
-  HealthContext context = 1;
-}
-
-// HeartbeatHealthResponse returns the resulting outcome.
-message HeartbeatHealthResponse {
-  HealthOutcome outcome = 1;
-}
-
-// GetHealthOutcomeRequest re-reads the outcome of an accepted submission.
-message GetHealthOutcomeRequest {
-  HealthContext context = 1;
-}
-
-// GetHealthOutcomeResponse returns the stored outcome.
-message GetHealthOutcomeResponse {
-  HealthOutcome outcome = 1;
 }
 
 message PolicyRef {
@@ -932,4 +852,86 @@ message RetireVirtualServiceRequest {
 
 message RetireVirtualServiceResponse {
   AcceptedVersion accepted = 1;
+}
+
+// SetOperationalState requires the full operational triple, including zero weight.
+message SetOperationalState {
+  RealRef real = 1;
+  optional bool enabled = 2;
+  // Absolute CLOCK_BOOTTIME milliseconds, zero when disabled.
+  optional uint64 valid_until_ms = 3;
+  optional uint32 weight = 4;
+  bytes expected_token = 5;
+  bytes assignment_id = 6;
+  uint64 sequence = 7;
+}
+
+// RealServerState reports published inputs, including expired deadlines.
+message RealServerState {
+  RealRef real = 1;
+  bool admin_enabled = 2;
+  bool enabled = 3;
+  uint32 weight = 4;
+  uint64 valid_until_ms = 5;
+  bytes token = 6;
+  bytes assignment_id = 7;
+  uint64 sequence = 8;
+}
+
+// RealServerError reports a refusal using a canonical gRPC status code.
+message RealServerError {
+  int32 code = 1;
+  string reason = 2;
+}
+
+// RealServerUpdateTarget reports one target in request order.
+message RealServerUpdateTarget {
+  // Absent if the request reference was malformed.
+  RealRef real = 1;
+  oneof outcome {
+    bytes token = 2;
+    RealServerState conflict = 3;
+    RealServerError error = 4;
+    // True when the group error prevented this target from applying.
+    bool not_applied = 5;
+  }
+}
+
+// RealServerUpdateResult identifies the requested VS and its target outcomes.
+message RealServerUpdateResult {
+  ObjectRef vs = 1;
+  repeated RealServerUpdateTarget targets = 2;
+  RealServerError error = 3;
+}
+
+// ListRealServerStatesRequest continues across operational updates; edits to VS configuration can invalidate the cursor.
+message ListRealServerStatesRequest {
+  ObjectRef vs = 1;
+  bytes cursor = 2;
+  uint32 limit = 3;
+}
+
+// ListRealServerStatesResponse returns one bounded page of published inputs.
+message ListRealServerStatesResponse {
+  repeated RealServerState states = 1;
+  PageEnd end = 2;
+}
+
+// BatchUpdateRealServerStateGroup processes targets independently in one VS.
+message BatchUpdateRealServerStateGroup {
+  ObjectRef vs = 1;
+  repeated SetOperationalState targets = 2;
+}
+
+// BatchUpdateRealServerStateRequest allows one independent group per VS name.
+message BatchUpdateRealServerStateRequest {
+  reserved 1 to 16;
+  reserved "service", "real_server_index", "enabled";
+  repeated BatchUpdateRealServerStateGroup groups = 17;
+}
+
+// BatchUpdateRealServerStateResponse returns one result per group in request order.
+message BatchUpdateRealServerStateResponse {
+  reserved 1 to 16;
+  repeated RealServerUpdateResult results = 17;
 }

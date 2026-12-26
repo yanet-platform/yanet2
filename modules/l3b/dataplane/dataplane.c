@@ -18,10 +18,10 @@
 #include "config.h"
 #include "dataplane.h"
 #include "filter_lookup.h"
+#include "lib/controlplane/config/zone.h"
+#include "objects/l3b/dataplane/ownership.h"
 #include "policy.h"
 #include "process.h"
-#include "objects/l3b/dataplane/ownership.h"
-#include "lib/controlplane/config/zone.h"
 #include "sample.h"
 #include "set_mss.h"
 
@@ -230,8 +230,10 @@ l3b_take_reverse(
 		return false;
 	}
 	const struct l3b_binding *bindings = ADDR_OF(&config->bindings);
-	struct cp_config_gen *gen = ADDR_OF(&context->abs_config_gen_ectx->cp_config_gen);
-	struct registry *modules = &gen->module_registry.entity_registry.registry;
+	struct cp_config_gen *gen =
+		ADDR_OF(&context->abs_config_gen_ectx->cp_config_gen);
+	struct registry *modules =
+		&gen->module_registry.entity_registry.registry;
 	if (proof->rule >= config->destination_filter_rule_count ||
 	    proof->module >= modules->capacity ||
 	    registry_get(modules, proof->module) !=

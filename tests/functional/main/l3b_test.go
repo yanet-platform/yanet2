@@ -105,7 +105,7 @@ func l3bGatewayConfig(t *testing.T, machine *framework.TestFramework) string {
         - "/modules.l3b.controlplane.l3bpb.v2.L3bService/UpdateModuleConfig"
         - "/modules.l3b.controlplane.l3bpb.v2.L3bService/ListModuleConfigs"
         - "/modules.l3b.controlplane.l3bpb.v2.L3bService/UpdateRealServerState"
-        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/UpdateRealServerWeight"
+        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/BatchUpdateRealServerState"
         - "/modules.l3b.controlplane.l3bpb.v2.L3bService/GetVirtualService"
         - "/modules.l3b.controlplane.l3bpb.v2.L3bService/ListSessions"
         - "/modules.l3b.controlplane.l3bpb.v2.L3bService/GetModuleConfig"
@@ -119,11 +119,7 @@ func l3bGatewayConfig(t *testing.T, machine *framework.TestFramework) string {
         - "/modules.l3b.controlplane.l3bpb.v2.L3bService/ListServices"
         - "/modules.l3b.controlplane.l3bpb.v2.L3bService/GetService"
         - "/modules.l3b.controlplane.l3bpb.v2.L3bService/GetServiceStatus"
-        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/OpenHealthStream"
-        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/SubmitHealthView"
-        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/SubmitHealthDelta"
-        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/HeartbeatHealth"
-        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/GetHealthOutcome"
+        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/ListRealServerStates"
     - username: anonymous
       permissions:
         - "/controlplane.ynpb.v1.ReadinessService/*"
@@ -131,7 +127,7 @@ func l3bGatewayConfig(t *testing.T, machine *framework.TestFramework) string {
         - "/controlplane.ynpb.v1.CountersService/*"
         - "/controlplane.ynpb.v1.FunctionService/*"
         - "/controlplane.ynpb.v1.PipelineService/*"
-        - "/modules.acl.controlplane.aclpb.v1.ACLService/*"
+        - "/modules.acl.controlplane.aclfb.v1.ACLService/UpdateConfig"
         - "/modules.route.controlplane.routepb.v1.RouteService/*"
         - "/modules.forward.controlplane.forwardpb.v1.ForwardService/*"
         - "/devices.plain.controlplane.plainpb.v1.DevicePlainService/*"
@@ -166,36 +162,12 @@ func l3bTrafficConfig(t *testing.T, machine *framework.TestFramework) string {
 	t.Helper()
 	config := l3bGatewayConfig(t, machine)
 	config = strings.Replace(config, "      create_permit_lifetime_ms:", "      admission_wait_ms: 1000\n      create_permit_lifetime_ms:", 1)
-	boot, err := machine.ExecuteCommand("cat /proc/sys/kernel/random/boot_id")
-	require.NoError(t, err)
-	namespace, err := machine.ExecuteCommand("readlink /proc/self/ns/time")
-	require.NoError(t, err)
-	return strings.Replace(config, "  l3b:\n", fmt.Sprintf(`  unrdup:
+	return strings.Replace(config, "  l3b:\n", `  unrdup:
     instance_id: 0
     memory_requirements: 4MB
   l3b:
     set_mss: [{name: clamp}]
-    health:
-      - id: local
-        vs: l3b-svc
-        revision: v2
-        clock_domain: "CLOCK_BOOTTIME:%s:%s"
-        lease_ms: 300000
-        checks:
-          - id: probe
-            quorum_source: true
-            retries: 0
-            max_age_ms: 300000
-      - id: tcp6
-        vs: tcp6
-        revision: v2
-        clock_domain: "CLOCK_BOOTTIME:%[1]s:%[2]s"
-        lease_ms: 300000
-        checks:
-          - id: probe
-            retries: 0
-            max_age_ms: 300000
-`, strings.TrimSpace(boot), strings.TrimSpace(namespace)), 1)
+`, 1)
 }
 
 func runTrafficStep(machine *framework.TestFramework, step string) (string, error) {
@@ -424,7 +396,6 @@ func checkShortIPv4(t *testing.T, machine *framework.TestFramework, request []by
 // testL3B restarts the VM's YANET with L3B attached, then sends an admitted
 // and a refused datagram through it.
 func testL3B(testFramework *framework.TestFramework) {
-	var inventoryDirectory string
 	testFramework.Run("Attach_L3B", func(testFramework *framework.TestFramework, t *testing.T) {
 		testFramework.AdoptRunningConfig(l3bTrafficDataplane(), l3bTrafficConfig(t, testFramework))
 		require.NoError(t, testFramework.RestartYANET())
@@ -474,7 +445,7 @@ func testL3B(testFramework *framework.TestFramework) {
 `))
 		_, err := testFramework.ExecuteCommand("install -m 700 /mnt/build/tests/functional/l3b-functional-guest /run/traffic")
 		require.NoError(t, err)
-		inventoryDirectory = bootstrapInventory(t, testFramework, func() {
+		{
 			trafficStep(t, testFramework, "create")
 			paths := testFramework.Paths
 			outputs, err := testFramework.ExecuteCommands(
@@ -485,7 +456,7 @@ func testL3B(testFramework *framework.TestFramework) {
 				paths.CLI("yanet-cli-device-plain")+" update --name=02:00.0 --input test:1 --output dummy:1",
 			)
 			require.NoError(t, err, "guest command outputs: %q", outputs)
-		})
+		}
 		trafficStep(t, testFramework, "cold-reset")
 		checkDeniedUDP(t, testFramework, "before-health")
 		request := createNAT64Packet(net.ParseIP(l3bClientIP), net.ParseIP(l3bVirtualIP),
@@ -787,7 +758,6 @@ func testL3B(testFramework *framework.TestFramework) {
 	})
 	testFramework.Run("Grow_with_live_pin", func(machine *framework.TestFramework, t *testing.T) {
 		trafficStep(t, machine, "wlc")
-		trafficStep(t, machine, "lost-rpc")
 		trafficStep(t, machine, "resize")
 		frame, err := machine.SendPacketAndCapture(0, 0, l3bDatagram(l3bClientIP, "after-growth"), 2*time.Second)
 		require.NoError(t, err)
@@ -800,8 +770,6 @@ func testL3B(testFramework *framework.TestFramework) {
 		trafficStep(t, machine, "both-unchanged")
 		trafficStep(t, machine, "enable")
 		trafficStep(t, machine, "tcp6-refresh")
-		trafficStep(t, machine, "read-target")
-		checkL3BOperatorProcess(t, machine, inventoryDirectory)
 		trafficStep(t, machine, "exclude")
 		trafficStep(t, machine, "reverse-before")
 		acl := func() map[string][]uint64 {

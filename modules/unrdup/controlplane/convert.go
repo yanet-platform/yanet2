@@ -1,6 +1,7 @@
 package unrdup
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -78,7 +79,7 @@ func serviceFromProto(
 	return unrdupshm.Service{
 		VIP:   vip,
 		Peers: lists[0], Locals: lists[1], Ingress: service.Ingress,
-		Incarnation: [32]byte(service.Incarnation), ModuleIncarnation: [32]byte(service.ModuleIncarnation),
+		Incarnation: sha256.Sum256(vip.Unmap().AsSlice()), ModuleIncarnation: [32]byte(service.ModuleIncarnation),
 		FanoutRate: service.FanoutRate, FanoutBurst: service.FanoutBurst,
 		Endpoints: endpoints,
 	}, nil
@@ -180,8 +181,8 @@ func serviceToProto(service *unrdupshm.Service) *unrduppb.Service {
 	return &unrduppb.Service{
 		Vip:   commonpb.NewIPAddressFromAddr(service.VIP),
 		Peers: addresses(service.Peers), Locals: addresses(service.Locals), Ingress: service.Ingress,
-		Incarnation: service.Incarnation[:], ModuleIncarnation: service.ModuleIncarnation[:],
-		FanoutRate: service.FanoutRate, FanoutBurst: service.FanoutBurst,
+		ModuleIncarnation: service.ModuleIncarnation[:],
+		FanoutRate:        service.FanoutRate, FanoutBurst: service.FanoutBurst,
 		Endpoints: endpoints,
 	}
 }

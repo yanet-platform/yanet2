@@ -15,6 +15,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
+	"github.com/yanet-platform/yanet2/modules/l3b/internal/identity"
 	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
 )
 
@@ -99,7 +100,7 @@ func (m *ModulePublisher) ApplyServicePolicy(ctx context.Context, r *pb.ApplySer
 		return &pb.ApplyServicePolicyResponse{PolicyToken: s.PolicyToken}, nil
 	}
 	s.Policy = policy
-	s.PolicyToken = newIdentity()
+	s.PolicyToken = identity.NewToken()
 	body, err := pb.EncodeServiceExport(s)
 	if err != nil {
 		return nil, publicationError(err)
@@ -111,8 +112,11 @@ func (m *ModulePublisher) ApplyServicePolicy(ctx context.Context, r *pb.ApplySer
 }
 
 type policyRevision struct {
-	Key    [32]byte
-	Digest [32]byte
+	Key      [32]byte
+	Digest   [32]byte
+	Ref      *pb.PolicyRef
+	Revision string
+	Kind     pb.PolicyKind
 }
 
 func (m *ModulePublisher) checkRevision(ctx context.Context, p *pb.PolicyBinding) (policyRevision, error) {
@@ -122,11 +126,16 @@ func (m *ModulePublisher) checkRevision(ctx context.Context, p *pb.PolicyBinding
 	if err != nil {
 		return revision, publicationError(err)
 	}
-	body, err := encode.Marshal(p)
+	digest, err := p.Digest()
 	if err != nil {
 		return revision, publicationError(err)
 	}
-	revision = policyRevision{Key: sha256.Sum256(key), Digest: sha256.Sum256(body)}
+	revision = policyRevision{Key: sha256.Sum256(key), Digest: digest, Revision: p.Revision, Kind: pb.PolicyKind_POLICY_KIND_RULES}
+	if p.Protective() {
+		revision.Kind = pb.PolicyKind_POLICY_KIND_PROTECTIVE
+	} else if p.GetDenyAll() {
+		revision.Kind = pb.PolicyKind_POLICY_KIND_DENY_ALL
+	}
 	for _, retained := range m.policies {
 		if err := ctx.Err(); err != nil {
 			return revision, status.FromContextError(err).Err()

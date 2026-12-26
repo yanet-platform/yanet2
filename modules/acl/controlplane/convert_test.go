@@ -1,10 +1,12 @@
 package acl_test
 
 import (
+	"testing"
+
 	"github.com/stretchr/testify/require"
+
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
 	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
-	"testing"
 )
 
 // Embedded ACL callers can bypass request validation.

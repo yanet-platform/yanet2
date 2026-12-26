@@ -42,15 +42,20 @@ func Test_Unrdup_ProjectionScope(t *testing.T) {
 			policy := budgetConfig(1)
 			created, err := service.UpdateConfig(t.Context(), &pb.UpdateConfigRequest{Name: "alpha", Config: policy})
 			require.NoError(t, err)
-			retire := [][]byte{policy.Services[0].Incarnation}
+
+			pin, err := instance.Pin()
+			require.NoError(t, err)
+			defer pin.Release()
+			old := (*layout.UnrdupModuleConfig)(unsafe.Pointer(pin.LookupModule("unrdup", "alpha"))).Services.Get()
+			old.Credit = 71
 			if tc.retire {
 				_, err = service.UpdateConfig(t.Context(), &pb.UpdateConfigRequest{
-					Name: "alpha", Config: budgetConfig(2), ExpectedRevision: created.Revision, Retire: retire,
+					Name: "alpha", Config: budgetConfig(2), ExpectedRevision: created.Revision,
 				})
 				require.NoError(t, err)
 			} else if tc.remove {
 				_, err = service.DeleteConfig(t.Context(), &pb.DeleteConfigRequest{
-					Name: "alpha", ExpectedRevision: created.Revision, Retire: retire,
+					Name: "alpha", ExpectedRevision: created.Revision,
 				})
 				require.NoError(t, err)
 			}
@@ -60,18 +65,25 @@ func Test_Unrdup_ProjectionScope(t *testing.T) {
 			request := &pb.UpdateConfigRequest{Name: "beta", Config: proto.CloneOf(policy)}
 			require.NoError(t, request.Validate())
 			response, err := current.UpdateConfig(t.Context(), request)
+			if tc.retire || tc.remove {
+				require.NoError(t, err)
+				shown, err := current.ShowConfig(t.Context(), &pb.ShowConfigRequest{Name: "beta"})
+				require.NoError(t, err)
+				budget := shown.Observed.Budgets[0]
+				require.True(t, budget.Available)
+				require.Equal(t, min(uint64(4000), 71+3*(budget.GetLastMs()-old.LastMs)), budget.GetCreditMilli())
+				return
+			}
 			require.Equal(t, codes.FailedPrecondition, status.Code(err))
 			require.Nil(t, response)
 			require.Same(t, before, instance.Cp.CpConfigGen.Load())
 			require.Equal(t, free, shmalloc.FreeSize(&owner.Agent.BlockAllocator))
 			_, err = current.ShowConfig(t.Context(), &pb.ShowConfigRequest{Name: "beta"})
 			require.Equal(t, codes.NotFound, status.Code(err))
-			// Keep the VIP, VS, module and ingress fixed.
-			request.Config.Services[0].Incarnation[31] = 1
+			request.Config = budgetConfig(2)
 			accepted, err := current.UpdateConfig(t.Context(), request)
 			require.NoError(t, err)
 			request.ExpectedRevision = accepted.Revision
-			request.Retire = [][]byte{request.Config.Services[0].Incarnation}
 			request.Config = policy
 			before = instance.Cp.CpConfigGen.Load()
 			free = shmalloc.FreeSize(&owner.Agent.BlockAllocator)
@@ -107,10 +119,10 @@ func Test_Unrdup_RevisionRequired(t *testing.T) {
 			created, err := service.UpdateConfig(t.Context(), &pb.UpdateConfigRequest{Name: "alpha", Config: policy})
 			require.NoError(t, err)
 			stale := created.Revision
-			retire := [][]byte{policy.Services[0].Incarnation}
+
 			if tc.archived {
 				_, err = service.DeleteConfig(t.Context(), &pb.DeleteConfigRequest{
-					Name: "alpha", ExpectedRevision: stale, Retire: retire,
+					Name: "alpha", ExpectedRevision: stale,
 				})
 				require.NoError(t, err)
 			} else {
@@ -125,11 +137,11 @@ func Test_Unrdup_RevisionRequired(t *testing.T) {
 			before := owner.Instance.Cp.CpConfigGen.Load()
 			if tc.remove {
 				_, err = service.DeleteConfig(t.Context(), &pb.DeleteConfigRequest{
-					Name: "alpha", ExpectedRevision: stale, Retire: retire,
+					Name: "alpha", ExpectedRevision: stale,
 				})
 			} else {
 				_, err = service.UpdateConfig(t.Context(), &pb.UpdateConfigRequest{
-					Name: "alpha", ExpectedRevision: stale, Config: &pb.Config{}, Retire: retire,
+					Name: "alpha", ExpectedRevision: stale, Config: &pb.Config{},
 				})
 			}
 			require.Equal(t, tc.want, status.Code(err))
@@ -139,7 +151,7 @@ func Test_Unrdup_RevisionRequired(t *testing.T) {
 			if tc.archived {
 				require.Equal(t, codes.NotFound, status.Code(err))
 				_, err = service.UpdateConfig(t.Context(), &pb.UpdateConfigRequest{Name: "alpha", Config: policy})
-				require.Equal(t, codes.FailedPrecondition, status.Code(err))
+				require.NoError(t, err)
 				return
 			}
 			require.NoError(t, err)

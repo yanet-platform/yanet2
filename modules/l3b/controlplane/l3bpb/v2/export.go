@@ -191,10 +191,10 @@ func encodeAcceptedReal(real AcceptedRealState) ([]byte, *RealRef, error) {
 	return body, real.Real, nil
 }
 
-// compareRealKeys orders one real key the way the format requires: the
+// CompareRealKeys orders one real key the way the format requires: the
 // destination address by length and then bytes, the port with absence before a
 // value and then by value.
-func compareRealKeys(left, right *RealKey) int {
+func CompareRealKeys(left, right *RealKey) int {
 	if cmp := compareBytes(left.GetDestinationAddress(), right.GetDestinationAddress()); cmp != 0 {
 		return cmp
 	}
@@ -218,7 +218,7 @@ func compareRealKeys(left, right *RealKey) int {
 // incarnation by length and then bytes, so an observation of the same
 // destination under two incarnations is two ordered elements.
 func compareRealRefs(left, right *RealRef) int {
-	if cmp := compareRealKeys(left.GetKey(), right.GetKey()); cmp != 0 {
+	if cmp := CompareRealKeys(left.GetKey(), right.GetKey()); cmp != 0 {
 		return cmp
 	}
 	return compareBytes(left.GetIncarnation(), right.GetIncarnation())

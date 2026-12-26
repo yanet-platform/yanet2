@@ -336,7 +336,7 @@ func Test_ModulePublisher_AcceptedVirtualService(t *testing.T) {
 	members, err := publisher.ListVirtualServices(ctx, &pb.ListVirtualServicesRequest{Parent: service.GetParent()})
 	require.NoError(t, err)
 	require.Len(t, members.GetPage().GetMembers(), 1)
-	require.Equal(t, created.GetAccepted().GetIncarnation(), members.GetPage().GetMembers()[0].GetIncarnation())
+	require.Equal(t, created.GetAccepted().GetIncarnation(), members.GetPage().GetMembers()[0].GetRef().GetIncarnation())
 	moduleName := strings.Repeat("q", 78) + "Q"
 	moduleGrant, err := publisher.PrepareCreate(ctx, &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_MODULE_CONFIG.Enum(), Name: moduleName})
 	require.NoError(t, err)
@@ -368,17 +368,15 @@ func Test_ModulePublisher_AcceptedVirtualService(t *testing.T) {
 	after, err := dataplane.Instance().PublishedGeneration()
 	require.NoError(t, err)
 	require.Equal(t, before, after)
-	weighted, err := publisher.UpdateRealServerWeight(ctx, &pb.UpdateRealServerWeightRequest{Name: name, ExpectedToken: state.ExpectedToken, Targets: []*pb.SetWeight{{Real: states[0].Real, Weight: new(uint32(17))}}})
-	require.NoError(t, err)
-	require.Equal(t, created.GetAccepted().GetIncarnation(), weighted.GetAccepted().GetIncarnation())
+	require.Equal(t, created.GetAccepted().GetIncarnation(), enabled.GetAccepted().GetIncarnation())
 	current := read()
-	require.True(t, proto.Equal(weighted.GetAccepted(), current.GetAccepted()))
+	require.True(t, proto.Equal(enabled.GetAccepted(), current.GetAccepted()))
 	descriptor, _, states, err = pb.DecodeVirtualServiceExport(current.GetChunk())
 	require.NoError(t, err)
 	require.True(t, proto.Equal(materialized, descriptor))
 	require.False(t, *states[0].AdminEnabled)
 	require.True(t, *states[1].AdminEnabled)
-	require.Equal(t, uint32(17), states[0].ConfiguredWeight)
+	require.Equal(t, uint32(1), states[0].ConfiguredWeight)
 	require.Equal(t, uint32(1), states[1].ConfiguredWeight)
 	require.Same(t, original, lookupTable())
 	getModule := func() *pb.SnapshotPage {
@@ -387,7 +385,7 @@ func Test_ModulePublisher_AcceptedVirtualService(t *testing.T) {
 		return result.GetPage()
 	}
 	confirmed := proto.CloneOf(config)
-	confirmed.Confirmed = &pb.BindingList{Members: members.Page.Members}
+	confirmed.Confirmed = &pb.BindingList{Members: members.Page.References()}
 	expected, err := pb.EncodeModuleConfigExport(confirmed)
 	require.NoError(t, err)
 	require.Equal(t, expected, getModule().GetChunk())
@@ -448,7 +446,7 @@ func Test_ModulePublisher_AcceptedVirtualService(t *testing.T) {
 	config.Services.GetMembers()[0].MembershipRevision = []byte("stale")
 	_, err = publisher.UpdateModuleConfig(ctx, update)
 	require.Equal(t, codes.Aborted, status.Code(err))
-	config.Services = checkedService(t, publisher, target, members.Page.Members...)
+	config.Services = checkedService(t, publisher, target, members.Page.References()...)
 	refreshed, err := publisher.UpdateModuleConfig(ctx, update)
 	require.NoError(t, err)
 	update.ExpectedToken = refreshed.Accepted.Token
@@ -477,7 +475,7 @@ func Test_ModulePublisher_AcceptedVirtualService(t *testing.T) {
 	remove := &pb.DeleteVirtualServiceRequest{Name: name, ExpectedToken: created.GetAccepted().GetToken()}
 	_, err = publisher.DeleteVirtualService(ctx, remove)
 	require.Equal(t, codes.Aborted, status.Code(err))
-	remove.ExpectedToken = weighted.GetAccepted().GetToken()
+	remove.ExpectedToken = enabled.GetAccepted().GetToken()
 	_, err = publisher.DeleteVirtualService(ctx, remove)
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 	config.Services = &pb.ServiceList{}
@@ -548,12 +546,7 @@ func checkRealContinuity(t *testing.T, publisher *l3b.ModulePublisher, initial *
 	}
 	enabled, err := publisher.UpdateRealServerState(ctx, change)
 	require.NoError(t, err)
-	weighted, err := publisher.UpdateRealServerWeight(ctx, &pb.UpdateRealServerWeightRequest{
-		Name: service.Name, ExpectedToken: enabled.GetAccepted().GetToken(),
-		Targets: []*pb.SetWeight{{Real: portZero, Weight: new(uint32(7))}},
-	})
-	require.NoError(t, err)
-	update := &pb.UpdateVirtualServiceRequest{Vs: service, ExpectedToken: weighted.GetAccepted().GetToken()}
+	update := &pb.UpdateVirtualServiceRequest{Vs: service, ExpectedToken: enabled.GetAccepted().GetToken()}
 	replace := func() []pb.AcceptedRealState {
 		result, err := publisher.UpdateVirtualService(ctx, update)
 		require.NoError(t, err)
@@ -574,7 +567,7 @@ func checkRealContinuity(t *testing.T, publisher *l3b.ModulePublisher, initial *
 	require.False(t, *reordered[0].AdminEnabled)
 	require.True(t, proto.Equal(portZero, reordered[1].Real))
 	require.True(t, *reordered[1].AdminEnabled)
-	require.Equal(t, uint32(7), reordered[1].ConfiguredWeight)
+	require.Equal(t, uint32(1), reordered[1].ConfiguredWeight)
 	service.Reals = &pb.RealList{Members: []*pb.Real{withoutPort}}
 	require.True(t, proto.Equal(states[0].Real, replace()[0].Real))
 	service.Reals = &pb.RealList{Members: []*pb.Real{withPort, withoutPort}}
@@ -611,7 +604,7 @@ func Test_ModulePublisher_InventoryContinuation(t *testing.T) {
 	first, err := publisher.ListServices(ctx, &pb.ListServicesRequest{Limit: 1})
 	require.NoError(t, err)
 	require.Len(t, first.GetPage().GetMembers(), 1)
-	require.Equal(t, "Service", first.GetPage().GetMembers()[0].GetName())
+	require.Equal(t, "Service", first.GetPage().GetMembers()[0].GetRef().GetName())
 	cursor := first.GetPage().GetNextCursor()
 	require.NotEmpty(t, cursor)
 	_, err = other.ListServices(ctx, &pb.ListServicesRequest{Cursor: cursor})
@@ -633,7 +626,7 @@ func Test_ModulePublisher_InventoryContinuation(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, second.GetPage().GetComplete())
 	require.Len(t, second.GetPage().GetMembers(), 1)
-	require.Equal(t, "service", second.GetPage().GetMembers()[0].GetName())
+	require.Equal(t, "service", second.GetPage().GetMembers()[0].GetRef().GetName())
 	create("another")
 	_, err = publisher.ListServices(ctx, &pb.ListServicesRequest{Cursor: cursor})
 	require.Equal(t, codes.Aborted, status.Code(err))
@@ -711,7 +704,7 @@ func Test_ModulePublisher_InventoryByParent(t *testing.T) {
 		require.NotNil(t, got)
 		require.Len(t, got.Members, len(names))
 		for idx, name := range names {
-			require.True(t, proto.Equal(members[name], got.Members[idx]), "want %s, got %v", name, got.Members[idx])
+			require.True(t, proto.Equal(members[name], got.Members[idx].Ref), "want %s, got %v", name, got.Members[idx])
 		}
 		require.Equal(t, limit == 0, got.Complete)
 		require.Equal(t, got.Complete, len(got.NextCursor) == 0)
@@ -802,9 +795,8 @@ func Test_ModulePublisher_InventoryByParent(t *testing.T) {
 	reject(nil, nil, codes.Unavailable)
 	reject(left, leftCursor, codes.Unavailable)
 	require.Error(t, l3b.NewModulePublisher(successor, delivery).AvailabilityError())
-	health, err := l3b.NewHealthPublisher(successor, nil, delivery)
-	require.NoError(t, err)
-	_, err = health.ListServices(ctx, &pb.ListServicesRequest{})
+	successorPublisher := l3b.NewModulePublisher(successor, delivery)
+	_, err = successorPublisher.ListServices(ctx, &pb.ListServicesRequest{})
 	require.Equal(t, codes.Unavailable, status.Code(err))
 }
 
@@ -977,7 +969,14 @@ func Test_ModulePublisher_ConfirmedMembership(t *testing.T) {
 	require.Equal(t, codes.Aborted, status.Code(err))
 	_, err = p.ListVirtualServices(ctx, &pb.ListVirtualServicesRequest{Parent: ref, Cursor: page.NextCursor, Limit: 1})
 	require.Equal(t, codes.Aborted, status.Code(err))
-	require.Equal(t, []string{"http"}, list().Retiring)
+	rows := global().Members
+	require.Len(t, rows, 2)
+	require.Equal(t, "http", rows[0].Ref.Name)
+	require.True(t, rows[0].Retiring)
+	require.Equal(t, retired.Accepted.Token, rows[0].Token)
+	require.True(t, proto.Equal(ref, rows[0].Parent))
+	require.True(t, proto.Equal(descriptor.Key, rows[0].Key))
+	require.False(t, rows[1].Retiring)
 	remaining := checkedService(t, p, ref, https)
 	_, err = p.UpdateModuleConfig(ctx, &pb.UpdateModuleConfigRequest{Config: &pb.ModuleConfig{Name: "isolated", Services: remaining, ExcludedVips: [][]byte{baseVIP}}, ExpectedToken: isolated.Accepted.Token})
 	require.NoError(t, err)
@@ -990,7 +989,7 @@ func Test_ModulePublisher_ConfirmedMembership(t *testing.T) {
 	_, err = p.DeleteVirtualService(ctx, remove)
 	require.NoError(t, err)
 	require.Equal(t, confirmed.Chunk, get("right").Chunk)
-	require.True(t, proto.Equal(https, list().Members[0]))
+	require.True(t, proto.Equal(https, list().Members[0].Ref))
 	compact := func() *pb.SnapshotPage {
 		t.Helper()
 		before := get("isolated")

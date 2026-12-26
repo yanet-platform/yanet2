@@ -8,8 +8,8 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
-	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
+	"github.com/yanet-platform/yanet2/modules/l3b/internal/identity"
 )
 
 // identityFixture binds a mixed-protocol selector to one parent incarnation.
@@ -47,9 +47,11 @@ func Test_CheckVirtualServiceCreate_Intersection(t *testing.T) {
 			service := identityFixture()
 			request := &pb.CreateVirtualServiceRequest{Vs: service, Permit: []byte{1}}
 			service.Key = tc.left
-			require.Equal(t, tc.want, status.Code(l3b.CheckVirtualServiceCreate(request, service.Parent, []*pb.VsKey{tc.right})))
+			require.NoError(t, request.Validate())
+			require.Equal(t, tc.want, status.Code(identity.CheckCreate(request.Vs, service.Parent, []*pb.VsKey{tc.right})))
 			service.Key = tc.right
-			require.Equal(t, tc.want, status.Code(l3b.CheckVirtualServiceCreate(request, service.Parent, []*pb.VsKey{tc.left})))
+			require.NoError(t, request.Validate())
+			require.Equal(t, tc.want, status.Code(identity.CheckCreate(request.Vs, service.Parent, []*pb.VsKey{tc.left})))
 		})
 	}
 }
@@ -59,12 +61,13 @@ func Test_CheckVirtualServiceCreate_Intersection(t *testing.T) {
 func Test_CheckVirtualServiceCreate_Parent(t *testing.T) {
 	service := identityFixture()
 	request := &pb.CreateVirtualServiceRequest{Vs: service, Permit: []byte{1}}
+	require.NoError(t, request.Validate())
 	empty := []*pb.VsKey{}
-	require.NoError(t, l3b.CheckVirtualServiceCreate(request, service.Parent, empty))
-	require.Equal(t, codes.NotFound, status.Code(l3b.CheckVirtualServiceCreate(request, nil, empty)))
+	require.NoError(t, identity.CheckCreate(request.Vs, service.Parent, empty))
+	require.Equal(t, codes.NotFound, status.Code(identity.CheckCreate(request.Vs, nil, empty)))
 	recreated := &pb.ObjectRef{Name: "Web", Incarnation: []byte{2}}
-	require.Equal(t, codes.Aborted, status.Code(l3b.CheckVirtualServiceCreate(request, recreated, empty)))
-	require.Equal(t, codes.Unavailable, status.Code(l3b.CheckVirtualServiceCreate(request, service.Parent, nil)))
+	require.Equal(t, codes.Aborted, status.Code(identity.CheckCreate(request.Vs, recreated, empty)))
+	require.Equal(t, codes.Unavailable, status.Code(identity.CheckCreate(request.Vs, service.Parent, nil)))
 }
 
 // Test_CheckVirtualServiceReplacement_Immutable verifies that stale tokens
@@ -87,9 +90,11 @@ func Test_CheckVirtualServiceReplacement_Immutable(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			request := &pb.UpdateVirtualServiceRequest{Vs: proto.CloneOf(current), ExpectedToken: []byte{2}}
 			tc.change(request.Vs)
-			require.Equal(t, codes.Aborted, status.Code(l3b.CheckVirtualServiceReplacement(request, current, token)))
+			require.NoError(t, request.Validate())
+			require.Equal(t, codes.Aborted, status.Code(identity.CheckReplacement(request, current, token)))
 			request.ExpectedToken = token
-			require.Equal(t, tc.want, status.Code(l3b.CheckVirtualServiceReplacement(request, current, token)))
+			require.NoError(t, request.Validate())
+			require.Equal(t, tc.want, status.Code(identity.CheckReplacement(request, current, token)))
 		})
 	}
 }

@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "clock.h"
 #include "common/container_of.h"
 #include "common/strutils.h"
 #include "lib/controlplane/config/zone.h"
@@ -16,7 +17,6 @@
 #include "modules/l3b/dataplane/config.h"
 #include "modules/l3b/dataplane/session_table.h"
 #include "modules/l3b/dataplane/virtual_service.h"
-#include "clock.h"
 
 struct entry {
 	struct l3b_virtual_service_object *object;
@@ -41,8 +41,11 @@ ownership_get(const struct module_ectx *source) {
 	if (!source->object_link_count || !source->abs_object_links) {
 		return NULL;
 	}
-	struct object_ectx *ctx = source->abs_object_links[source->object_link_count - 1].abs_object_ectx;
-	if (!ctx || !ctx->abs_cp_object || strcmp(ctx->abs_cp_object->type, "l3b_ownership") ||
+	struct object_ectx *ctx =
+		source->abs_object_links[source->object_link_count - 1]
+			.abs_object_ectx;
+	if (!ctx || !ctx->abs_cp_object ||
+	    strcmp(ctx->abs_cp_object->type, "l3b_ownership") ||
 	    strcmp(ctx->abs_cp_object->name, "reverse")) {
 		return NULL;
 	}
@@ -77,7 +80,8 @@ l3b_prepare_ownership(struct module_ectx *source, struct cp_module *module) {
 	if (!lookup || lookup->prepared) {
 		return 0;
 	}
-	struct cp_config_gen *gen = ADDR_OF(&source->abs_config_gen_ectx->cp_config_gen);
+	struct cp_config_gen *gen =
+		ADDR_OF(&source->abs_config_gen_ectx->cp_config_gen);
 	uint64_t count = cp_module_registry_size(&gen->module_registry);
 	for (uint64_t i = 0; i < count; i++) {
 		struct cp_module *item = cp_config_gen_get_module(gen, i);
@@ -86,21 +90,27 @@ l3b_prepare_ownership(struct module_ectx *source, struct cp_module *module) {
 		}
 		struct cp_module_object *links = ADDR_OF(&item->objects);
 		if (!links || !item->object_count ||
-		    strcmp(links[item->object_count-1].type, "l3b_ownership") ||
-		    strcmp(links[item->object_count-1].name, "reverse")) {
+		    strcmp(links[item->object_count - 1].type,
+			   "l3b_ownership") ||
+		    strcmp(links[item->object_count - 1].name, "reverse")) {
 			continue;
 		}
-		struct module_config *config = container_of(item, struct module_config, cp_module);
+		struct module_config *config =
+			container_of(item, struct module_config, cp_module);
 		uint32_t rules = config->destination_filter_rule_count;
 		const struct l3b_binding *bindings = ADDR_OF(&config->bindings);
-		const struct l3b_echo_group *groups = ADDR_OF(&config->echo_groups);
+		const struct l3b_echo_group *groups =
+			ADDR_OF(&config->echo_groups);
 		const uint64_t *indices = ADDR_OF(&config->rule_object_links);
 		size_t slots = rules ? rules : 1;
-		if ((rules && (!bindings || !groups || !indices)) || i > UINT32_MAX ||
+		if ((rules && (!bindings || !groups || !indices)) ||
+		    i > UINT32_MAX ||
 		    slots > SIZE_MAX / sizeof(struct entry) - lookup->count) {
 			return -EINVAL;
 		}
-		struct entry *entries = realloc(lookup->entries, (lookup->count + slots) * sizeof(*entries));
+		struct entry *entries =
+			realloc(lookup->entries,
+				(lookup->count + slots) * sizeof(*entries));
 		if (!entries) {
 			return -ENOMEM;
 		}
@@ -108,25 +118,36 @@ l3b_prepare_ownership(struct module_ectx *source, struct cp_module *module) {
 		if (!rules) {
 			struct entry *empty = entries + lookup->count++;
 			*empty = (struct entry){.module = i};
-			memcpy(empty->incarnation, config->incarnation, sizeof(empty->incarnation));
+			memcpy(empty->incarnation,
+			       config->incarnation,
+			       sizeof(empty->incarnation));
 		}
 		for (uint32_t j = 0; j < rules; j++) {
 			const struct l3b_binding *binding = bindings + j;
-			if (binding->group >= config->echo_group_count || indices[j] >= item->object_count) {
+			if (binding->group >= config->echo_group_count ||
+			    indices[j] >= item->object_count) {
 				return -EINVAL;
 			}
-			const struct l3b_echo_group *group = groups + binding->group;
+			const struct l3b_echo_group *group =
+				groups + binding->group;
 			struct cp_module_object *link = links + indices[j];
-			if (strcmp(link->type, L3B_VIRTUAL_SERVICE_OBJECT_TYPE)) {
+			if (strcmp(link->type,
+				   L3B_VIRTUAL_SERVICE_OBJECT_TYPE)) {
 				return -EINVAL;
 			}
-			struct cp_object *service = cp_config_gen_lookup_object(gen, link->type, link->name);
+			struct cp_object *service = cp_config_gen_lookup_object(
+				gen, link->type, link->name
+			);
 			if (!service) {
 				return -EINVAL;
 			}
 			struct entry *entry = entries + lookup->count++;
 			*entry = (struct entry){
-				.object = container_of(service, struct l3b_virtual_service_object, cp_object),
+				.object = container_of(
+					service,
+					struct l3b_virtual_service_object,
+					cp_object
+				),
 				.module = i,
 				.rule = j,
 				.family = group->family,
@@ -134,8 +155,12 @@ l3b_prepare_ownership(struct module_ectx *source, struct cp_module *module) {
 				.port = binding->port,
 				.port_present = binding->port_present,
 			};
-			memcpy(entry->address, group->address, sizeof(entry->address));
-			memcpy(entry->incarnation, config->incarnation, sizeof(entry->incarnation));
+			memcpy(entry->address,
+			       group->address,
+			       sizeof(entry->address));
+			memcpy(entry->incarnation,
+			       config->incarnation,
+			       sizeof(entry->incarnation));
 		}
 	}
 	lookup->prepared = true;
@@ -188,7 +213,8 @@ l3b_distribute_error(
 		if (!entry->object || entry->family != quote->family ||
 		    memcmp(entry->address, quote->vip, width) ||
 		    (entry->protocol && entry->protocol != quote->protocol) ||
-		    (entry->port_present && entry->port != quote->service_port)) {
+		    (entry->port_present && entry->port != quote->service_port
+		    )) {
 			continue;
 		}
 		if (match) {

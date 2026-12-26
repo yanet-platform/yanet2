@@ -66,26 +66,6 @@ modules:
     instance_id: 0
     memory_requirements: 64MB
     policy: {session_default_slots: 65536, max_session_slots: 65536}
-    health:
-      - id: l3b-demo
-        vs: l3b-demo
-        revision: v2
-        clock_domain: "GUEST_CLOCK"
-        lease_ms: 3600000
-        checks: &probes
-          - {id: http, retries: 0, attempt_timeout_ms: 10000, max_age_ms: 3600000}
-      - id: l3b-demo-v6-hash
-        vs: l3b-demo-v6-hash
-        revision: v2
-        clock_domain: "GUEST_CLOCK"
-        lease_ms: 3600000
-        checks: *probes
-      - id: l3b-demo-v6-wrr
-        vs: l3b-demo-v6-wrr
-        revision: v2
-        clock_domain: "GUEST_CLOCK"
-        lease_ms: 3600000
-        checks: *probes
 
 devices:
   plain:

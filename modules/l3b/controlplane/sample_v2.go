@@ -18,6 +18,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
+	"github.com/yanet-platform/yanet2/modules/l3b/internal/identity"
 	"github.com/yanet-platform/yanet2/modules/l3b/internal/wlc"
 	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
 )
@@ -369,7 +370,6 @@ func (m *sampleContext) Counts() ([]big.Int, error) {
 // RecomputeWLC samples only active WLC services. External rounds must run
 // concurrently with this call, including on workers without input packets.
 func (m *ModulePublisher) RecomputeWLC(ctx context.Context) error {
-	domain, domainErr := dataplaneClockDomain()
 	if !m.tryAcquire() {
 		return errIncomplete
 	}
@@ -396,16 +396,12 @@ func (m *ModulePublisher) RecomputeWLC(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if m.health[name] != nil && domainErr != nil {
-			failures = errors.Join(failures, domainErr)
-			continue
-		}
-		failures = errors.Join(failures, m.recompute(ctx, name, domain))
+		failures = errors.Join(failures, m.recompute(ctx, name))
 	}
 	return failures
 }
 
-func (m *ModulePublisher) recompute(ctx context.Context, name, domain string) error {
+func (m *ModulePublisher) recompute(ctx context.Context, name string) error {
 	generation, err := m.pin(ctx, true)
 	if err != nil {
 		return err
@@ -437,11 +433,10 @@ func (m *ModulePublisher) recompute(ctx context.Context, name, domain string) er
 	var attempt *sampleContext
 	publish := func(next *adaptiveState) error {
 		body := view.Export
-		_, err := m.publishVirtual(ctx, generation, name, record.Incarnation[:], body, virtualUpdate{Sample: next, Attempt: attempt, Domain: domain})
+		_, err := m.publishVirtual(ctx, generation, name, record.Incarnation[:], body, virtualUpdate{Sample: next, Attempt: attempt})
 		return err
 	}
 	prior := m.adaptive[name]
-	stream := m.health[name]
 	if !prior.Matches(record, m.selectors[name]) || !prior.HasInput(input) || record.CpObject.Entity.Agent.Get() != m.owner.Agent {
 		return publish(&adaptiveState{input: input, inputPublication: nextPublicationID(m.owner.Instance.Dp.InstanceIdx, gen)})
 	}
@@ -480,7 +475,7 @@ func (m *ModulePublisher) recompute(ctx context.Context, name, domain string) er
 			m.serial++
 		}
 	}
-	if errors.Is(sampleErr, errSampleObsolete) || m.health[name] != stream || m.adaptive[name] != prior || !prior.Matches(record, m.selectors[name]) {
+	if errors.Is(sampleErr, errSampleObsolete) || m.adaptive[name] != prior || !prior.Matches(record, m.selectors[name]) {
 		return errIncomplete
 	}
 	if ctx.Err() == nil && (errors.Is(sampleErr, errIncomplete) || errors.Is(sampleErr, errSamplePending)) {
@@ -587,10 +582,10 @@ func (m *adaptiveState) FallbackFailed() { m.invalid, m.activationFailed = 3, tr
 func (m adaptiveState) ValidSample(result *wlc.Result, cohort []byte) (*adaptiveState, bool) {
 	m.invalid, m.activationFailed = 0, false
 	m.FailedTicket = 0
-	m.sample = newIdentity()
+	m.sample = identity.NewToken()
 	m.cohort = cohort
 	if sameWeights(m.weights, result.Weights) {
-		m.confirmation = newIdentity()
+		m.confirmation = identity.NewToken()
 		return &m, true
 	}
 	m.weights = make(map[string]uint32, len(result.Weights))

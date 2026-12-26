@@ -27,7 +27,7 @@ type fakeBackend struct {
 	services []unrdupshm.Service
 }
 
-func (m *fakeBackend) Apply(_ context.Context, name string, payload *unrdup.ModuleConfig, _ []byte, _ [][]byte) ([]byte, error) {
+func (m *fakeBackend) Apply(_ context.Context, name string, payload *unrdup.ModuleConfig, _ []byte) ([]byte, error) {
 	if payload == nil {
 		return nil, status.Error(codes.NotFound, name)
 	}
@@ -71,7 +71,7 @@ func validConfig() *unrduppb.Config {
 			{
 				Vip:    ipAddr("192.0.2.1"),
 				Peers:  &unrduppb.AddressList{Members: []*commonpb.IPAddress{ipAddr("10.0.0.10")}},
-				Locals: &unrduppb.AddressList{}, Ingress: "port0", Incarnation: identity(1), ModuleIncarnation: identity(2), FanoutRate: 1, FanoutBurst: 2,
+				Locals: &unrduppb.AddressList{}, Ingress: "port0", ModuleIncarnation: identity(2), FanoutRate: 1, FanoutBurst: 2,
 				Endpoints: []*unrduppb.Endpoint{
 					{Port: 443, Protocol: unrduppb.Protocol_PROTOCOL_TCP, VsIncarnation: identity(3)},
 				},
@@ -177,7 +177,7 @@ func Test_UnrdupService_UpdateConfig_RejectsInvalidConfig(t *testing.T) {
 			name: "same vip and port in two services",
 			request: withConfig(func(config *unrduppb.Config) {
 				second := validConfig().Services[0]
-				second.Incarnation = identity(5)
+
 				second.Endpoints[0].Protocol = unrduppb.Protocol_PROTOCOL_UDP
 				config.Services = append(config.Services, second)
 			}),
@@ -251,7 +251,7 @@ func Test_UnrdupService_UpdateConfig_RejectsInvalidConfig(t *testing.T) {
 			name: "endpoint served twice",
 			request: withConfig(func(config *unrduppb.Config) {
 				second := validConfig().Services[0]
-				second.Incarnation = identity(6)
+
 				config.Services = append(config.Services, second)
 			}),
 		},

@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	"net"
 	"net/netip"
 	"testing"
@@ -25,6 +24,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 	moduleshm "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bshm"
@@ -308,16 +308,11 @@ func Test_L3bBackend_AllocationFailurePreservesActiveState(t *testing.T) {
 			// The harness bootstrap has no accepted v2 identity.
 			require.NoError(t, cpconfig.DeleteModule(harness.Instance(), "l3b", "bootstrap", agent.Delivery))
 			ctx := t.Context()
-			domain, err := objectshm.ClockDomain()
-			require.NoError(t, err)
-			assignment := l3b.HealthAssignment{ID: "local", VS: "svc", Revision: "v2", ClockDomain: domain, LeaseMs: 30000}
 			request := &pb.VirtualService{Name: "svc", Key: &pb.VsKey{Vip: []byte{192, 168, 1, 1}, Port: new(uint32(80))}, Scheduler: pb.Scheduler_SCHEDULER_HASH.Enum(), MaxSessionSlots: new(uint32(64)), SourceBaseIpv4: []byte{192, 0, 2, 1}, Reals: &pb.RealList{}}
-			assignment.Checks = []l3b.HealthCheck{{ID: "probe", Retries: new(uint8(0)), MaxAgeMs: 30000}}
 			for idx, addr := range []string{"172.16.0.10", "172.16.0.11"} {
-				request.Reals.Members = append(request.Reals.Members, &pb.Real{Key: &pb.RealKey{DestinationAddress: netip.MustParseAddr(addr).AsSlice()}, InitialWeight: new(uint32(1 - idx))})
+				request.Reals.Members = append(request.Reals.Members, &pb.Real{Key: &pb.RealKey{DestinationAddress: netip.MustParseAddr(addr).AsSlice()}, AssignmentId: make([]byte, 32), InitialWeight: new(uint32(1 - idx))})
 			}
-			backend, err := l3b.NewHealthPublisher(agent.Native, []l3b.HealthAssignment{assignment}, agent.Delivery)
-			require.NoError(t, err)
+			backend := l3b.NewModulePublisher(agent.Native, agent.Delivery)
 			permit := func(kind pb.Kind, name string) []byte {
 				t.Helper()
 				grant, err := backend.PrepareCreate(ctx, &pb.PrepareCreateRequest{Kind: kind.Enum(), Name: name})
@@ -335,25 +330,26 @@ func Test_L3bBackend_AllocationFailurePreservesActiveState(t *testing.T) {
 			runtime, err := backend.GetVirtualServiceStatus(ctx, &pb.GetVirtualServiceStatusRequest{Name: "svc"})
 			require.NoError(t, err)
 
-			header := &pb.HealthContext{AssignmentId: []byte("local"), ActivationId: runtime.Page.VsState.HealthActivationId, ConfigRevision: []byte("v2"), Seq: 1}
 			update := &pb.UpdateRealServerStateRequest{Name: "svc", ExpectedToken: created.Accepted.Token}
-			checks := &pb.SubmitHealthViewRequest{Context: header}
-			stream, err := backend.OpenHealthStream(ctx, &pb.OpenHealthStreamRequest{AssignmentId: header.AssignmentId, ActivationId: header.ActivationId})
-			require.NoError(t, err)
-			header.StreamId = stream.StreamId
+			group := &pb.BatchUpdateRealServerStateGroup{Vs: ref}
 			now, err := objectshm.MonotonicMillis()
 			require.NoError(t, err)
 			for idx, row := range runtime.Page.Reals {
 				update.Targets = append(update.Targets, &pb.SetState{Real: row.Real, Enabled: new(true)})
-				checks.Checks = append(checks.Checks, &pb.CheckerEvidence{Vs: ref, Real: row.Real, CheckerId: []byte("probe"), ProbeId: []byte{byte(idx + 1)}, ProbeStartedMs: now, ProbeCompletedMs: now, Success: new(true)})
+				input := created.CreatedReals[idx]
+				group.Targets = append(group.Targets, &pb.SetOperationalState{Real: input.Real, AssignmentId: input.AssignmentId, ExpectedToken: input.Token, Sequence: 1, Enabled: new(true), ValidUntilMs: new(now + 30000), Weight: &input.Weight})
 			}
 			enabled, err := backend.UpdateRealServerState(ctx, update)
 			require.NoError(t, err)
-			_, err = backend.SubmitHealthView(ctx, checks)
+			batch, err := backend.BatchUpdateRealServerState(ctx, &pb.BatchUpdateRealServerStateRequest{Groups: []*pb.BatchUpdateRealServerStateGroup{group}})
 			require.NoError(t, err)
+			require.Nil(t, batch.Results[0].Error)
+			for _, target := range batch.Results[0].Targets {
+				require.NotEmpty(t, target.GetToken())
+			}
 			inventory, err := backend.ListVirtualServices(ctx, &pb.ListVirtualServicesRequest{Parent: request.Parent})
 			require.NoError(t, err)
-			require.Equal(t, ref.Name, inventory.Page.Members[0].Name)
+			require.Equal(t, ref.Name, inventory.Page.Members[0].Ref.Name)
 			_, err = backend.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequest{Config: &pb.ModuleConfig{Name: "test", Services: &pb.ServiceList{Members: []*pb.ServiceBinding{{Service: request.Parent, MembershipRevision: inventory.Page.MembershipRevision}}}}, Permit: permit(pb.Kind_KIND_MODULE_CONFIG, "test")})
 			require.NoError(t, err)
 			wirePipeline(t, harness, agent, "port0", "test")
@@ -419,7 +415,7 @@ func Test_L3bBackend_AllocationFailurePreservesActiveState(t *testing.T) {
 				members, err := backend.ListVirtualServices(ctx, &pb.ListVirtualServicesRequest{})
 				require.NoError(t, err)
 				require.Len(t, members.Page.Members, 1)
-				require.True(t, proto.Equal(ref, members.Page.Members[0]))
+				require.True(t, proto.Equal(ref, members.Page.Members[0].Ref))
 				preserved := list()
 				require.Len(t, preserved, len(sessions))
 				for idx, row := range sessions {

@@ -60,7 +60,7 @@ func accepted(record *layout.UnrdupModuleConfig) (*pb.Config, error) {
 }
 
 func observeBudget(bucket *layout.UnrdupService, config *pb.Config, service *pb.Service, active, clock bool) *pb.Budget {
-	result := &pb.Budget{Incarnation: bytes.Clone(bucket.Incarnation[:])}
+	result := &pb.Budget{Vip: proto.CloneOf(service.Vip)}
 	if !clock || !atomic.CompareAndSwapUint32(&bucket.Locked, 0, 1) {
 		return result
 	}

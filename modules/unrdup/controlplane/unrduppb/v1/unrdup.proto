@@ -48,7 +48,7 @@ message Service {
   common.commonpb.v1.IPAddress vip = 1;
   reserved 2;
   repeated Endpoint endpoints = 3;
-  bytes incarnation = 4;
+  reserved 4;
   bytes module_incarnation = 5;
   string ingress = 6;
   AddressList peers = 7;
@@ -87,7 +87,7 @@ message Observation {
 }
 
 message Budget {
-  bytes incarnation = 1;
+  common.commonpb.v1.IPAddress vip = 1;
   bool available = 2;
   bool fanout_ready = 3;
   optional uint64 credit_milli = 4;
@@ -110,8 +110,7 @@ message UpdateConfigRequest {
   Config config = 2;
   // Empty only for first creation. Replacements must match ShowConfig.
   bytes expected_revision = 3;
-  // Only permanent retirement may discard the balance of a removed service.
-  repeated bytes retire = 4;
+  reserved 4;
 }
 
 message UpdateConfigResponse { bytes revision = 1; }
@@ -120,7 +119,7 @@ message UpdateConfigResponse { bytes revision = 1; }
 message DeleteConfigRequest {
   string name = 1;
   bytes expected_revision = 2;
-  repeated bytes retire = 3;
+  reserved 3;
 }
 
 // DeleteConfigResponse is the response to a DeleteConfig call.

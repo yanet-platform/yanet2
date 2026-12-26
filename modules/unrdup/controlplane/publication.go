@@ -87,33 +87,19 @@ func buckets(record *layout.UnrdupModuleConfig) []layout.UnrdupService {
 }
 
 // Match by projected service, never by position, VS or L3B module.
-func transfers(previous, next *layout.UnrdupModuleConfig, retire [][]byte) ([]transfer, error) {
+func transfers(previous, next *layout.UnrdupModuleConfig) []transfer {
 	targets := map[[32]byte]*layout.UnrdupService{}
 	for idx := range buckets(next) {
 		service := &buckets(next)[idx]
 		targets[service.Incarnation] = service
 	}
-	retired := map[[32]byte]bool{}
-	for _, id := range retire {
-		if len(id) != 32 || retired[[32]byte(id)] {
-			return nil, status.Error(codes.InvalidArgument, "invalid retirement")
-		}
-		retired[[32]byte(id)] = true
-	}
 	changes := make([]transfer, 0, len(buckets(previous)))
 	for idx := range buckets(previous) {
 		old := &buckets(previous)[idx]
 		target := targets[old.Incarnation]
-		if (target == nil) != retired[old.Incarnation] {
-			return nil, status.Error(codes.FailedPrecondition, "retire must exactly identify removed services")
-		}
-		delete(retired, old.Incarnation)
 		changes = append(changes, transfer{old: old, next: target})
 	}
-	if len(retired) > 0 {
-		return nil, status.Error(codes.FailedPrecondition, "unknown retirement")
-	}
-	return changes, nil
+	return changes
 }
 
 func (m *transfer) TryLock() bool {
@@ -137,33 +123,36 @@ func (m *transfer) Accrue(now uint64) error {
 	if old.Active != 1 || old.LastMs > now || old.Credit > capacity || capacity == 0 || rate == 0 {
 		return errBudget
 	}
-	elapsed, gap := now-old.LastMs, capacity-old.Credit
-	m.credit = capacity
-	if elapsed < (gap+rate-1)/rate {
-		m.credit = old.Credit + elapsed*rate
-	}
+	m.credit = (balance{old.Credit, old.LastMs, rate, capacity}).at(now)
 	if m.next != nil {
 		m.credit = min(m.credit, uint64(m.next.FanoutBurst)*1000)
 	}
 	return nil
 }
 
-// Each control plane run tracks up to 131072 retired service IDs.
-// A control plane restart or cold start clears this history.
-//
-// On warm attach, active services retain their budgets in shared memory.
-const maxRetired = exportLimit / 32
+// Removed VIPs keep earning credit at their last installed rate.
+type balance struct {
+	credit, last, rate, capacity uint64
+}
 
-// An incarnation identifies one budget across all names in the instance.
+func (b balance) at(now uint64) uint64 {
+	if now <= b.last {
+		return b.credit
+	}
+	if now-b.last >= (b.capacity-b.credit+b.rate-1)/b.rate {
+		return b.capacity
+	}
+	return b.credit + (now-b.last)*b.rate
+}
+
+const maxRetired = 131072
+
 func (m *backend) checkIdentities(gen *zone.Generation, name string, payload *ModuleConfig) error {
 	if len(payload.Services) == 0 {
 		return nil
 	}
 	wanted := map[[32]byte]bool{}
 	for _, service := range payload.Services {
-		if m.withdrawn[service.Incarnation] {
-			return status.Error(codes.FailedPrecondition, "projection permanently retired")
-		}
 		wanted[service.Incarnation] = true
 	}
 	for _, entry := range gen.Modules() {
@@ -185,7 +174,7 @@ func (m *backend) checkIdentities(gen *zone.Generation, name string, payload *Mo
 }
 
 // Apply replaces an entire deployment. A nil payload is permanent deletion.
-func (m *backend) Apply(ctx context.Context, name string, payload *ModuleConfig, expected []byte, retire [][]byte) ([]byte, error) {
+func (m *backend) Apply(ctx context.Context, name string, payload *ModuleConfig, expected []byte) ([]byte, error) {
 	if err := m.writer.Acquire(ctx, 1); err != nil {
 		return nil, status.FromContextError(err).Err()
 	}
@@ -239,12 +228,32 @@ func (m *backend) Apply(ctx context.Context, name string, payload *ModuleConfig,
 		}()
 		revision = bytes.Clone(next.Revision[:])
 	}
-	changes, err := transfers(previous, next, retire)
-	if err != nil {
-		return nil, err
-	}
-	if len(retire) > maxRetired-len(m.withdrawn) {
-		return nil, status.Error(codes.ResourceExhausted, "retirement history full")
+	changes := transfers(previous, next)
+	// Workers can still debit every departing VIP until the install fence.
+	if len(m.history)+len(changes) > maxRetired {
+		now, err := l3bshm.MonotonicMillis()
+		if err != nil {
+			return nil, errBudget
+		}
+		for id, saved := range m.history {
+			if saved.at(now) == saved.capacity {
+				delete(m.history, id)
+			}
+		}
+		size := len(m.history)
+		for _, change := range changes {
+			if change.next == nil {
+				size++
+			}
+		}
+		for idx := range buckets(next) {
+			if _, ok := m.history[buckets(next)[idx].Incarnation]; ok {
+				size--
+			}
+		}
+		if size > maxRetired {
+			return nil, status.Error(codes.ResourceExhausted, "retirement history full")
+		}
 	}
 	locked := 0
 	unlock := func() {
@@ -279,6 +288,14 @@ func (m *backend) Apply(ctx context.Context, name string, payload *ModuleConfig,
 				return err
 			}
 		}
+		for idx := range buckets(next) {
+			target := &buckets(next)[idx]
+			if saved, ok := m.history[target.Incarnation]; ok {
+				if credit := saved.at(now); credit < saved.capacity {
+					target.Credit = min(credit, uint64(target.FanoutBurst)*1000)
+				}
+			}
+		}
 		if err := ctx.Err(); err != nil {
 			return status.FromContextError(err).Err()
 		}
@@ -302,6 +319,9 @@ func (m *backend) Apply(ctx context.Context, name string, payload *ModuleConfig,
 		err = cpconfig.UpdateModules(m.agent.Instance, []*layout.CpModule{&next.CpModule}, options...)
 	} else {
 		err = l3bshm.PublishLinked(ctx, m.agent, generation, &next.CpModule, options...)
+		if errors.Is(err, cpconfig.ErrObjectReplaced) {
+			return nil, status.Error(codes.Aborted, "publication changed")
+		}
 	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -318,8 +338,15 @@ func (m *backend) Apply(ctx context.Context, name string, payload *ModuleConfig,
 		}
 		return nil, crud.PublishError(name, err, unrdupshm.ErrInvalidService)
 	}
-	for _, id := range retire {
-		m.withdrawn[[32]byte(id)] = true
+	for idx := range buckets(next) {
+		delete(m.history, buckets(next)[idx].Incarnation)
+	}
+	for _, change := range changes {
+		old := change.old
+		capacity := uint64(old.FanoutBurst) * 1000
+		if change.next == nil && change.credit < capacity {
+			m.history[old.Incarnation] = balance{change.credit, now, uint64(old.FanoutRate), capacity}
+		}
 	}
 	if previous != nil && previous.CpModule.Entity.Agent.Get() == m.agent.Agent {
 		m.retired = append(m.retired, &previous.CpModule)

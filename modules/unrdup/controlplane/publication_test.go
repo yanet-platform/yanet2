@@ -3,10 +3,14 @@
 package unrdup_test
 
 import (
+	"context"
 	"crypto/sha256"
 	"math"
 	"net/netip"
+	"runtime"
+	"sync/atomic"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/stretchr/testify/require"
@@ -20,6 +24,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	unrdup "github.com/yanet-platform/yanet2/modules/unrdup/controlplane"
 	pb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrduppb/v1"
 	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupshm"
@@ -51,7 +56,7 @@ func publishBudgets(t *testing.T, wire bool, options ...cpconfig.UpdateOption) (
 	return publishWithHistory(t, wire, nil, options...)
 }
 
-func publishWithHistory(t *testing.T, wire bool, ids map[[32]byte]bool, options ...cpconfig.UpdateOption) (*unrdup.UnrdupService, *agent.Agent, *layout.UnrdupModuleConfig) {
+func publishWithHistory(t *testing.T, wire bool, ids map[[32]byte]unrdup.SavedBalance, options ...cpconfig.UpdateOption) (*unrdup.UnrdupService, *agent.Agent, *layout.UnrdupModuleConfig) {
 	t.Helper()
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
 		CPMemory: 64 << 20,
@@ -62,7 +67,11 @@ func publishWithHistory(t *testing.T, wire bool, ids map[[32]byte]bool, options 
 	owner, err := agent.Attach(dataplane.Instance(), "unrdup", 16<<20)
 	require.NoError(t, err)
 	options = append(options, cpconfig.WithDelivery(dataplane.Deliver))
-	service := unrdup.NewUnrdupService(unrdup.NewBackendWithHistory(owner, ids, options...))
+	backend := unrdup.NewBackend(owner, options...)
+	if ids != nil {
+		backend.SetHistory(ids)
+	}
+	service := unrdup.NewUnrdupService(backend)
 	created, err := service.UpdateConfig(t.Context(), &pb.UpdateConfigRequest{Name: "reverse", Config: budgetConfig(1, 2)})
 	require.NoError(t, err)
 	if wire {
@@ -196,36 +205,20 @@ func Test_Unrdup_BudgetRollback(t *testing.T) {
 // Test_Unrdup_ExactRetirement verifies that only removed identities may be
 // retired and stale revisions cannot remove the surviving service.
 func Test_Unrdup_ExactRetirement(t *testing.T) {
-	service, owner, record := publishBudgets(t, false)
-	current := owner.Instance.Cp.CpConfigGen.Load()
+	service, _, record := publishBudgets(t, false)
 	old := unsafe.Slice(record.Services.Get(), 2)
-	first, second, unknown := old[0].Incarnation[:], old[1].Incarnation[:], budgetConfig(3).Services[0].Incarnation
 	revision := record.Revision
 	request := &pb.UpdateConfigRequest{Name: "reverse", Config: budgetConfig(2), ExpectedRevision: revision[:]}
-	for _, retire := range [][][]byte{nil, {second}, {first, second}, {first, unknown}} {
-		request.Retire = retire
-		_, err := service.UpdateConfig(t.Context(), request)
-		require.Equal(t, codes.FailedPrecondition, status.Code(err))
-		require.Same(t, current, owner.Instance.Cp.CpConfigGen.Load())
-		for idx := range old {
-			require.EqualValues(t, 1, old[idx].Active)
-			require.Zero(t, old[idx].Locked)
-		}
-	}
-	request.Retire = [][]byte{first}
 	accepted, err := service.UpdateConfig(t.Context(), request)
 	require.NoError(t, err)
 	require.Zero(t, old[0].Active)
 	require.Zero(t, old[1].Active)
 	_, err = service.UpdateConfig(t.Context(), request)
 	require.Equal(t, codes.Aborted, status.Code(err))
-	remove := &pb.DeleteConfigRequest{Name: "reverse", ExpectedRevision: revision[:], Retire: [][]byte{second}}
+	remove := &pb.DeleteConfigRequest{Name: "reverse", ExpectedRevision: revision[:]}
 	_, err = service.DeleteConfig(t.Context(), remove)
 	require.Equal(t, codes.Aborted, status.Code(err))
-	remove.ExpectedRevision, remove.Retire = accepted.Revision, nil
-	_, err = service.DeleteConfig(t.Context(), remove)
-	require.Equal(t, codes.FailedPrecondition, status.Code(err))
-	remove.Retire = [][]byte{second}
+	remove.ExpectedRevision = accepted.Revision
 	_, err = service.DeleteConfig(t.Context(), remove)
 	require.NoError(t, err)
 	_, err = service.ShowConfig(t.Context(), &pb.ShowConfigRequest{Name: "reverse"})
@@ -242,12 +235,17 @@ func Test_Unrdup_RetiredIdentity(t *testing.T) {
 		Name:             "reverse",
 		Config:           budgetConfig(2),
 		ExpectedRevision: record.Revision[:],
-		Retire:           [][]byte{first.Incarnation[:]},
 	})
 	require.NoError(t, err)
 	restore := &pb.UpdateConfigRequest{Name: "reverse", Config: budgetConfig(1, 2), ExpectedRevision: removed.Revision}
 	_, err = service.UpdateConfig(t.Context(), restore)
-	require.Error(t, err, "a permanently retired identity cannot be created again")
+	require.NoError(t, err)
+	read, err := service.ShowConfig(t.Context(), &pb.ShowConfigRequest{Name: "reverse"})
+	require.NoError(t, err)
+	budget := read.Observed.Budgets[0]
+	require.True(t, budget.Available)
+	require.Equal(t, min(uint64(4000), 3*(budget.GetLastMs()-first.LastMs)), budget.GetCreditMilli())
+	restore.ExpectedRevision = read.Revision
 	restore.Config = budgetConfig(3, 2)
 	_, err = service.UpdateConfig(t.Context(), restore)
 	require.NoError(t, err)
@@ -269,7 +267,7 @@ func Test_Unrdup_BudgetObservation(t *testing.T) {
 	for idx, budget := range baseline.Observed.Budgets {
 		require.True(t, budget.Available)
 		require.True(t, budget.FanoutReady)
-		require.Equal(t, buckets[idx].Incarnation[:], budget.Incarnation)
+		require.True(t, proto.Equal(baseline.Config.Services[idx].Vip, budget.Vip))
 		require.Equal(t, &buckets[idx].Credit, budget.CreditMilli)
 		require.Equal(t, &buckets[idx].LastMs, budget.LastMs)
 	}
@@ -321,7 +319,7 @@ func Test_Unrdup_BudgetObservation(t *testing.T) {
 					require.True(t, proto.Equal(baseline.Observed.Budgets[idx], budget))
 					continue
 				}
-				require.Equal(t, buckets[idx].Incarnation[:], budget.Incarnation)
+				require.True(t, proto.Equal(baseline.Config.Services[idx].Vip, budget.Vip))
 				require.False(t, budget.Available)
 				require.False(t, budget.FanoutReady)
 				require.Nil(t, budget.CreditMilli)
@@ -356,7 +354,7 @@ func Test_Unrdup_InconsistentProjection(t *testing.T) {
 				record.ExportSize = 0
 			case "short incarnation":
 				config := budgetConfig(1, 2)
-				config.Services[0].Incarnation = config.Services[0].Incarnation[:31]
+				config.Services[0].ModuleIncarnation = config.Services[0].ModuleIncarnation[:31]
 				data, err := proto.Marshal(config)
 				require.NoError(t, err)
 				export := unsafe.Slice(record.AcceptedExport.Get(), size)
@@ -384,4 +382,65 @@ func Test_Unrdup_InconsistentProjection(t *testing.T) {
 	response, err := service.ShowConfig(t.Context(), request)
 	require.NoError(t, err)
 	require.True(t, proto.Equal(budgetConfig(1, 2), response.Config))
+}
+
+// Test_Unrdup_FirstLinkConflict verifies that a stale first link aborts
+// and a fresh attempt reuses the winning object.
+func Test_Unrdup_FirstLinkConflict(t *testing.T) {
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{
+		CPMemory: 64 << 20, Modules: []string{"unrdup"}, ObjectTypes: []string{l3bshm.OwnershipType},
+		Devices: []string{"port0"}, DeviceTypes: []string{"plain"},
+	})
+	instance := dataplane.Instance()
+	first, err := agent.Attach(instance, "first", 16<<20)
+	require.NoError(t, err)
+	second, err := agent.Attach(instance, "second", 16<<20)
+	require.NoError(t, err)
+	delivery := cpconfig.WithDelivery(dataplane.Deliver)
+	service := unrdup.NewUnrdupService(unrdup.NewBackend(second, delivery))
+	request := &pb.UpdateConfigRequest{Name: "second", Config: budgetConfig(2)}
+	done := make(chan error, 1)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	// Keep the configuration lock until the second writer pins the old generation.
+	var object *layout.CpObject
+	started := false
+	check := cpconfig.WithGenerationCheck(func(_, next *layout.CpConfigGen) error {
+		object = (&zone.Generation{Gen: next}).LookupObject(l3bshm.OwnershipType, l3bshm.OwnershipName)
+		started = true
+		go func() {
+			_, err := service.UpdateConfig(ctx, request)
+			done <- err
+		}()
+		for atomic.LoadUint64(&second.Agent.LoadedEntityCount) == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			runtime.Gosched()
+		}
+		return nil
+	})
+	winner := unrdup.NewUnrdupService(unrdup.NewBackend(first, delivery, check))
+	_, err = winner.UpdateConfig(ctx, &pb.UpdateConfigRequest{Name: "first", Config: budgetConfig(1)})
+	if err != nil && started {
+		cancel()
+		<-done
+	}
+	require.NoError(t, err)
+	err = <-done
+	require.Equal(t, codes.Aborted, status.Code(err), "%v", err)
+	before, err := instance.Pin()
+	require.NoError(t, err)
+	defer before.Release()
+	require.NotNil(t, object)
+	require.Same(t, object, before.LookupObject(l3bshm.OwnershipType, l3bshm.OwnershipName))
+	require.Nil(t, before.LookupModule("unrdup", "second"))
+	_, err = service.UpdateConfig(ctx, request)
+	require.NoError(t, err)
+	after, err := instance.Pin()
+	require.NoError(t, err)
+	defer after.Release()
+	require.Same(t, object, after.LookupObject(l3bshm.OwnershipType, l3bshm.OwnershipName))
+	require.NotNil(t, after.LookupModule("unrdup", "second"))
 }

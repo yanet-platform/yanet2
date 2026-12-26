@@ -105,6 +105,74 @@ func (m *ModulePublisher) statusFits(size, end, total int) bool {
 	return statusField(size+statusField(completion)) <= m.policy.ResponseBytes
 }
 
+func (m *ModulePublisher) policyPublication(name string, accepted *pb.AcceptedVersion, token []byte) []byte {
+	sum := sha256.Sum256(append(m.objectRevision(name, accepted, 0), token...))
+	return sum[:]
+}
+
+// BatchGetServicePolicies samples adoption once for all requested Services.
+func (m *ModulePublisher) BatchGetServicePolicies(ctx context.Context, r *pb.BatchGetServicePoliciesRequest) (*pb.BatchGetServicePoliciesResponse, error) {
+	if err := m.validateRequest(r); err != nil {
+		return nil, err
+	}
+	if len(r.Names) > min(m.policy.MaxRecords, m.policy.ScanSteps) {
+		return nil, status.Error(codes.ResourceExhausted, "too many Service names")
+	}
+	if err := m.acquire(ctx); err != nil {
+		return nil, err
+	}
+	defer m.release()
+	g, err := m.pinPublished(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	defer g.ReleaseContext(ctx)
+	if g.Gen == nil {
+		return nil, status.Error(codes.Unavailable, "no published generation")
+	}
+	config := m.owner.Instance.Dp
+	reply := &pb.BatchGetServicePoliciesResponse{TargetPublication: publicationID(config.InstanceIdx, g.Gen)}
+	reply.Adoption, reply.Cohort = observeWorkers(config, g.Gen, nil)
+	size := proto.Size(reply)
+	for _, name := range r.Names {
+		if err := ctx.Err(); err != nil {
+			return nil, status.FromContextError(err).Err()
+		}
+		row := &pb.ServicePolicyStatus{Name: name}
+		object := g.LookupObject(acceptedType, acceptedKey(pb.Kind_KIND_SERVICE, name))
+		if object != nil {
+			meta, ok := m.policies[object]
+			record := (*layout.L3bVirtualServiceObject)(unsafe.Pointer(object))
+			token := servicePolicyToken(record)
+			if !ok || (len(token) == 0) != (meta.Kind == pb.PolicyKind_POLICY_KIND_UNBOUND) || (meta.Kind == pb.PolicyKind_POLICY_KIND_RULES) != (!record.PolicyConfig.IsNil()) {
+				return nil, status.Error(codes.Unavailable, "inconsistent Service policy")
+			}
+			snapshot, err := m.pinnedExport(g, pb.Kind_KIND_SERVICE, name)
+			if err != nil {
+				return nil, err
+			}
+			row.Accepted = snapshot.Accepted
+			row.PolicyRef = proto.CloneOf(meta.Ref)
+			row.Kind = meta.Kind
+			row.Revision = meta.Revision
+			if len(token) != 0 {
+				row.PolicyToken = token
+				row.PolicyPublication = m.policyPublication(name, row.Accepted, token)
+				row.PolicyDigest = meta.Digest[:]
+			}
+		}
+		size += statusField(proto.Size(row))
+		if size > m.policy.ResponseBytes {
+			return nil, status.Error(codes.ResourceExhausted, "Service policy response too large")
+		}
+		reply.Services = append(reply.Services, row)
+	}
+	if m.owner.Instance.Cp.CpConfigGen.Load() != g.Gen {
+		return nil, pb.ErrPublicationChanged
+	}
+	return reply, nil
+}
+
 // GetServiceStatus reports adoption of the generation holding the Service.
 //
 // Native publication builds an object context for every worker, including
@@ -196,8 +264,7 @@ func (m *ModulePublisher) publicationStatus(ctx context.Context, kind pb.Kind, n
 	}
 	revision := m.objectRevision(name, accepted, 0)
 	if kind == pb.Kind_KIND_SERVICE {
-		sum := sha256.Sum256(append(revision, policyToken...))
-		revision = sum[:]
+		revision = m.policyPublication(name, accepted, policyToken)
 	}
 	config := m.owner.Instance.Dp
 	count := int(config.WorkerCount)
@@ -470,12 +537,6 @@ func (m *ModulePublisher) GetVirtualServiceStatus(ctx context.Context, request *
 		result = nil
 	}
 	result.SetReadiness(runtime, view.SelectionActive(now), adoption)
-	// Observations replace Checks, but a sequence gap changes the stream in place.
-	var health *healthStream
-	if stream := m.health[name]; stream != nil {
-		snapshot := *stream
-		health = &snapshot
-	}
 	stateHeld = false
 	m.state.Release(1)
 	left := m.policy.CounterCells
@@ -494,7 +555,7 @@ func (m *ModulePublisher) GetVirtualServiceStatus(ctx context.Context, request *
 		if !fits {
 			break
 		}
-		row := view.RealStatus(end, now, publication, published, health)
+		row := view.RealStatus(end, now, publication, published)
 		group := source.Real(row.Real)
 		used += statusField(proto.Size(row)) + statusField(proto.Size(group))
 		if !m.statusFits(used, end+1, total) {
@@ -537,13 +598,13 @@ func (m *adaptiveState) SelectorWeight(real *pb.RealRef, configured uint32) uint
 }
 
 func (m *virtualView) StatusPage(name string, accepted *pb.AcceptedVersion, publication []byte) *pb.VsStatusPage {
-	runtime := &pb.VsRuntime{Publication: publication, FrontSlots: m.slots, HealthActivationId: bytes.Clone(m.activation),
+	runtime := &pb.VsRuntime{Publication: publication, FrontSlots: m.slots,
 		Cleanup: &pb.CleanupStatus{Availability: pb.Availability_AVAILABILITY_NOT_APPLICABLE},
 		Wlc:     &pb.WlcStatus{Mode: m.scheduler, Availability: pb.Availability_AVAILABILITY_NOT_APPLICABLE}}
 	return &pb.VsStatusPage{Vs: &pb.ObjectRef{Name: name, Incarnation: accepted.GetIncarnation()}, Parent: proto.CloneOf(m.parent), AcceptedToken: accepted.GetToken(), VsState: runtime}
 }
 
-func (m *virtualView) RealStatus(idx int, now uint64, publication []byte, result *adaptiveState, health *healthStream) *pb.RealRuntime {
+func (m *virtualView) RealStatus(idx int, now uint64, publication []byte, result *adaptiveState) *pb.RealRuntime {
 	state := m.states[idx]
 	deadline := m.deadlines[idx]
 	healthy := deadline > now
@@ -563,7 +624,6 @@ func (m *virtualView) RealStatus(idx int, now uint64, publication []byte, result
 	if healthy {
 		row.DeadlineMs = &deadline
 	}
-	row.Quorum = health.Quorum(endpoint(row.Real.Key), m.activation, now)
 	return row
 }
 

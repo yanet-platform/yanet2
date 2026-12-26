@@ -8,7 +8,6 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"errors"
-	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	"math"
 	"net"
 	"path/filepath"
@@ -36,10 +35,10 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/statemap"
+	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
-	"github.com/yanet-platform/yanet2/operators/l3b"
 )
 
 // Test_Gateway_L3BSelectorGrowth checks WRR continuity across growth with worker-written sessions.
@@ -73,29 +72,25 @@ func checkPublishedSelector(t *testing.T, checkWLC, checkSwitch bool) {
 	files, err := filepath.Glob(filepath.Join(directory, "*"))
 	require.NoError(t, err)
 	require.Len(t, files, 1)
-	domain, err := objectshm.ClockDomain()
-	require.NoError(t, err)
-	assignment := l3b.HealthAssignment{ID: "checks", VS: "edge", ClockDomain: domain, Revision: "r1", LeaseMs: 30000}
+	age := uint64(20000)
 	members := make([]*pb.Real, 3)
-	assignment.Checks = []l3b.HealthCheck{{ID: "http", Retries: new(uint8(0)), MaxAgeMs: 20000}}
 	for idx := range members {
 		address := net.IP{192, 0, 2, byte(idx + 1)}
-		members[idx] = &pb.Real{Key: &pb.RealKey{DestinationAddress: address}}
+		members[idx] = &pb.Real{AssignmentId: make([]byte, 32), Key: &pb.RealKey{DestinationAddress: address}}
 	}
 	if checkWLC && checkSwitch {
-		assignment.Checks[0].MaxAgeMs = 10000
+		age = 10000
 	}
 	config := l3b.DefaultConfig()
 	config.MemoryPath = xcfg.MustNonEmptyString(files[0])
 	config.InstanceID = xcfg.NewRequired(uint32(0))
-	config.Health = []l3b.HealthAssignment{assignment}
 	var publisher *l3b.ModulePublisher
 	var observe atomic.Bool
 	var during *pb.VsStatusPage
 	var readErr error
 	capture := func() {
 		if observe.Swap(false) {
-			response, err := publisher.GetVirtualServiceStatus(t.Context(), &pb.GetVirtualServiceStatusRequest{Name: assignment.VS})
+			response, err := publisher.GetVirtualServiceStatus(t.Context(), &pb.GetVirtualServiceStatusRequest{Name: "edge"})
 			during, readErr = response.GetPage(), err
 		}
 	}
@@ -146,7 +141,7 @@ func checkPublishedSelector(t *testing.T, checkWLC, checkSwitch bool) {
 	require.NoError(t, err)
 	_, err = client.ApplyServicePolicy(ctx, &pb.ApplyServicePolicyRequest{Service: &pb.ObjectRef{Name: "parent", Incarnation: parent.Accepted.Incarnation}, ExpectedToken: parent.Accepted.Token, Policy: &pb.PolicyBinding{PolicyRef: &pb.PolicyRef{Source: "test", Key: "allow"}, Revision: "1", Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}}}}})
 	require.NoError(t, err)
-	service := &pb.VirtualService{Name: assignment.VS, Parent: &pb.ObjectRef{Name: "parent", Incarnation: parent.GetAccepted().GetIncarnation()}, Key: &pb.VsKey{Vip: []byte{192, 0, 2, 20}, Protocol: pb.Transport_TRANSPORT_UDP.Enum(), Port: new(uint32(80))}, Scheduler: pb.Scheduler_SCHEDULER_WRR.Enum(), SourceBaseIpv4: []byte{192, 0, 2, 30}, MaxSessionSlots: new(uint32(1024)), Reals: &pb.RealList{Members: members}}
+	service := &pb.VirtualService{Name: "edge", Parent: &pb.ObjectRef{Name: "parent", Incarnation: parent.GetAccepted().GetIncarnation()}, Key: &pb.VsKey{Vip: []byte{192, 0, 2, 20}, Protocol: pb.Transport_TRANSPORT_UDP.Enum(), Port: new(uint32(80))}, Scheduler: pb.Scheduler_SCHEDULER_WRR.Enum(), SourceBaseIpv4: []byte{192, 0, 2, 30}, MaxSessionSlots: new(uint32(1024)), Reals: &pb.RealList{Members: members}}
 	created, err := client.CreateVirtualService(ctx, &pb.CreateVirtualServiceRequest{Vs: service, Permit: prepare(pb.Kind_KIND_VIRTUAL_SERVICE, service.Name), InitialSessionSlots: new(uint32(64))})
 	require.NoError(t, err)
 	ref := &pb.ObjectRef{Name: service.Name, Incarnation: created.GetAccepted().GetIncarnation()}
@@ -160,7 +155,6 @@ func checkPublishedSelector(t *testing.T, checkWLC, checkSwitch bool) {
 		return result.GetPage()
 	}
 	page := read()
-	activation := page.GetVsState().GetHealthActivationId()
 	refs := make([]*pb.RealRef, 3)
 	states := &pb.UpdateRealServerStateRequest{Name: ref.Name, ExpectedToken: token}
 	for _, row := range page.Reals {
@@ -170,9 +164,6 @@ func checkPublishedSelector(t *testing.T, checkWLC, checkSwitch bool) {
 	enabled, err := client.UpdateRealServerState(ctx, states)
 	require.NoError(t, err)
 	token = enabled.Accepted.Token
-	stream, err := client.OpenHealthStream(ctx, &pb.OpenHealthStreamRequest{AssignmentId: []byte(assignment.ID), ActivationId: activation})
-	require.NoError(t, err)
-	view := &pb.SubmitHealthViewRequest{Context: &pb.HealthContext{AssignmentId: []byte(assignment.ID), ActivationId: activation, StreamId: stream.StreamId, Seq: 1, ConfigRevision: []byte(assignment.Revision)}}
 	now, err := objectshm.MonotonicMillis()
 	require.NoError(t, err)
 	started := []uint64{now, now, now}
@@ -183,11 +174,8 @@ func checkPublishedSelector(t *testing.T, checkWLC, checkSwitch bool) {
 		require.NoError(t, err)
 		started[0], started[2] = later, later
 	}
-	for idx, real := range refs {
-		view.Checks = append(view.Checks, &pb.CheckerEvidence{Vs: ref, Real: real, CheckerId: []byte("http"), ProbeId: []byte{byte(idx + 1)}, ProbeStartedMs: started[idx], ProbeCompletedMs: started[idx], Success: new(true)})
-	}
-	_, err = client.SubmitHealthView(ctx, view)
-	require.NoError(t, err)
+	deadlines := []uint64{started[0] + age, started[1] + age, started[2] + age}
+	applyBatch(t, client, gatewayBatch(t, client, ref, deadlines, 1, 1, 1))
 	_, err = client.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequest{Config: &pb.ModuleConfig{Name: "test", Services: gatewayLinks(t, client, service.Parent)}, Permit: prepare(pb.Kind_KIND_MODULE_CONFIG, "test")})
 	require.NoError(t, err)
 	healthPipeline(t, dataplane)
@@ -195,13 +183,7 @@ func checkPublishedSelector(t *testing.T, checkWLC, checkSwitch bool) {
 	set := func(a, b, c uint32) {
 		t.Helper()
 		weights = []uint32{a, b, c}
-		request := &pb.UpdateRealServerWeightRequest{Name: ref.Name, ExpectedToken: token}
-		for idx, real := range refs {
-			request.Targets = append(request.Targets, &pb.SetWeight{Real: real, Weight: &weights[idx]})
-		}
-		result, err := client.UpdateRealServerWeight(ctx, request)
-		require.NoError(t, err)
-		token = result.Accepted.Token
+		applyBatch(t, client, gatewayBatch(t, client, ref, deadlines, weights...))
 	}
 	replace := func(mode pb.Scheduler, order string) {
 		t.Helper()
@@ -218,12 +200,11 @@ func checkPublishedSelector(t *testing.T, checkWLC, checkSwitch bool) {
 	ring := func(expected string) {
 		t.Helper()
 		status := read()
-		require.Equal(t, activation, status.VsState.HealthActivationId)
 		for idx, row := range status.Reals {
 			require.True(t, proto.Equal(refs[idx], row.Real))
 			require.True(t, row.AdminEnabled)
 			require.True(t, row.GetHealthEligible())
-			require.Equal(t, started[idx]+uint64(assignment.Checks[0].MaxAgeMs), row.GetDeadlineMs())
+			require.Equal(t, started[idx]+age, row.GetDeadlineMs())
 			require.Equal(t, weights[idx], row.ConfiguredWeight)
 		}
 		generation, err := dataplane.Instance().Pin()
@@ -346,13 +327,9 @@ func checkPublishedSelector(t *testing.T, checkWLC, checkSwitch bool) {
 	}
 	checkTable(3, false)
 	require.Equal(t, new(uint32(3)), read().VsState.FrontOccupiedSlots)
-	// Three slots out of 64 cross 4%, but not 5%.
-	skipped, err := l3boperator.AutoGrowOnce(ctx, client, ref.Name, ref.Incarnation, 5)
+	resized, err := client.ResizeVirtualServiceSessions(ctx, &pb.ResizeVirtualServiceSessionsRequest{Name: ref.Name, ExpectedToken: token, NewSlots: new(uint32(128))})
 	require.NoError(t, err)
-	require.Nil(t, skipped)
-	growth, err := l3boperator.AutoGrowOnce(ctx, client, ref.Name, ref.Incarnation, 4)
-	require.NoError(t, err)
-	require.NotNil(t, growth)
+	growth := resized.Accepted
 	require.NotEqual(t, token, growth.Token)
 	token = growth.Token
 	checkTable(3, true)
@@ -1016,15 +993,11 @@ func checkPublishedSelector(t *testing.T, checkWLC, checkSwitch bool) {
 			}, 11*time.Second, 50*time.Millisecond)
 			now, err := objectshm.MonotonicMillis()
 			require.NoError(t, err)
-			view.Context.Seq++
-			for idx, check := range view.Checks {
-				check.ProbeId = []byte{byte(idx + 4)}
-				check.ProbeStartedMs, check.ProbeCompletedMs = now, now
-			}
-			renewal := &pb.SubmitHealthDeltaRequest{Context: view.Context, Checks: view.Checks}
+			renewal := gatewayBatch(t, client, ref, []uint64{now + age, now + age, now + age}, weights...)
 			expireAt.Store(deadline)
-			_, err = client.SubmitHealthDelta(ctx, renewal)
-			require.ErrorContains(t, err, "incomplete WLC observation")
+			rejected, err := client.BatchUpdateRealServerState(ctx, renewal)
+			require.NoError(t, err)
+			require.Contains(t, rejected.Results[0].GetError().GetReason(), "incomplete WLC observation")
 			require.Zero(t, expireAt.Load())
 			expired := read()
 			require.False(t, expired.Reals[1].GetHealthEligible())
@@ -1034,8 +1007,7 @@ func checkPublishedSelector(t *testing.T, checkWLC, checkSwitch bool) {
 			checkUnavailable(expired)
 			require.True(t, expired.Reals[0].GetEffectiveEnabled())
 			require.Equal(t, before.Reals[0].SelectorWeight, expired.Reals[0].SelectorWeight)
-			_, err = client.SubmitHealthDelta(ctx, renewal)
-			require.NoError(t, err)
+			applyBatch(t, client, renewal)
 			restored := read()
 			require.True(t, restored.Reals[1].GetHealthEligible())
 			require.Equal(t, pb.WlcFreshness_WLC_FRESHNESS_FALLBACK, restored.VsState.Wlc.Freshness)

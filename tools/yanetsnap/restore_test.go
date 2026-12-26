@@ -55,7 +55,7 @@ func Test_Restore_UnrdupRevision(t *testing.T) {
 	removed := bytes.Repeat([]byte{4}, 32)
 	captured := &unrduppb.Config{
 		SourceV4: commonpb.NewIPv4NetworkFrom4(xnetip.MustParseNetwork4("203.0.113.2/32")),
-		Services: []*unrduppb.Service{{Incarnation: retained}, {Incarnation: bytes.Repeat([]byte{5}, 32)}},
+		Services: []*unrduppb.Service{{ModuleIncarnation: retained}, {ModuleIncarnation: bytes.Repeat([]byte{5}, 32)}},
 	}
 	snapshot := writeSnapshot(t, instance, func(writer *yanetsnap.Writer) {
 		require.NoError(t, writer.Capture(yanetsnap.Entry{
@@ -64,7 +64,7 @@ func Test_Restore_UnrdupRevision(t *testing.T) {
 	})
 	revision := bytes.Repeat([]byte{1}, 32)
 	previous := &unrduppb.ShowConfigResponse{
-		Config:   &unrduppb.Config{Services: []*unrduppb.Service{{Incarnation: removed}, {Incarnation: retained}}},
+		Config:   &unrduppb.Config{Services: []*unrduppb.Service{{ModuleIncarnation: removed}, {ModuleIncarnation: retained}}},
 		Revision: revision,
 	}
 	for _, tc := range []struct {
@@ -72,13 +72,12 @@ func Test_Restore_UnrdupRevision(t *testing.T) {
 		current  *unrduppb.ShowConfigResponse
 		readErr  error
 		writeErr error
-		retire   [][]byte
 		write    bool
 	}{
 		{name: "create missing", readErr: status.Error(codes.NotFound, "missing"), write: true},
 		{name: "replace different", current: &unrduppb.ShowConfigResponse{Config: &unrduppb.Config{}, Revision: revision}, write: true},
-		{name: "retire only absent services", current: previous, write: true, retire: [][]byte{removed}},
-		{name: "reject stale revision", current: previous, write: true, retire: [][]byte{removed}, writeErr: status.Error(codes.Aborted, "revision changed")},
+		{name: "replace changed services", current: previous, write: true},
+		{name: "reject stale revision", current: previous, write: true, writeErr: status.Error(codes.Aborted, "revision changed")},
 		{name: "keep identical", current: &unrduppb.ShowConfigResponse{Config: captured, Revision: revision}},
 		{name: "read failed", readErr: status.Error(codes.Unavailable, "revision unavailable")},
 	} {
@@ -111,7 +110,6 @@ func Test_Restore_UnrdupRevision(t *testing.T) {
 			require.Equal(t, "reverse", request.Name)
 			require.Equal(t, tc.current.GetRevision(), request.ExpectedRevision)
 			require.True(t, proto.Equal(captured, request.Config))
-			require.Equal(t, tc.retire, request.Retire)
 		})
 	}
 }

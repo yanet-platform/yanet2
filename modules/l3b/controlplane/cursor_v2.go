@@ -18,6 +18,7 @@ const (
 	inventoryCursor
 	statusCursor
 	sessionCursor
+	realCursor
 
 	cursorHeader   = 2
 	cursorOverhead = cursorHeader + sha256.Size + crc32.Size

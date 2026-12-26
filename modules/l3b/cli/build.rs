@@ -40,9 +40,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                     "cohort",
                 ],
             ),
-            ("QuorumObservation", &["assignment_id", "config_revision", "checker_id"]),
             ("RealRuntime", &["publication"]),
-            ("VsRuntime", &["publication", "health_activation_id"]),
+            ("VsRuntime", &["publication"]),
             ("VsStatusPage", &["accepted_token"]),
         ] {
             builder = builder.message_attribute(message, "#[derive(serde::Serialize)]");

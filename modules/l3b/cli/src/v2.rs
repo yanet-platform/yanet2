@@ -70,8 +70,6 @@ pub enum VsSurface {
     Status(VirtualServiceStatusCmd),
     /// Enable or disable reals of a virtual service.
     SetRealState(StateCmd),
-    /// Set the configured weights of reals of a virtual service.
-    SetRealWeight(WeightCmd),
     /// Grow the session capacity of a virtual service.
     ResizeSessions(ResizeSessionsCmd),
     /// Page through the logical sessions of a virtual service.
@@ -129,7 +127,6 @@ enum Operation {
     GetModuleConfig(ReadCmd),
     GetModuleConfigStatus(ModuleConfigStatusCmd),
     UpdateRealServerState(StateCmd),
-    UpdateRealServerWeight(WeightCmd),
     ListServices(ListCmd),
     GetService(ReadCmd),
     GetServiceStatus(ServiceStatusCmd),
@@ -158,7 +155,6 @@ impl Surface {
                 VsSurface::Get(cmd) => Operation::GetVirtualService(cmd),
                 VsSurface::Status(cmd) => Operation::GetVirtualServiceStatus(cmd),
                 VsSurface::SetRealState(cmd) => Operation::UpdateRealServerState(cmd),
-                VsSurface::SetRealWeight(cmd) => Operation::UpdateRealServerWeight(cmd),
                 VsSurface::ResizeSessions(cmd) => Operation::ResizeVirtualServiceSessions(cmd),
                 VsSurface::ListSessions(cmd) => Operation::ListSessions(cmd),
             },
@@ -190,7 +186,6 @@ impl VsSurface {
             Self::Get(..) => "get-virtual-service",
             Self::Status(..) => "get-virtual-service-status",
             Self::SetRealState(..) => "update-real-server-state",
-            Self::SetRealWeight(..) => "update-real-server-weight",
             Self::ResizeSessions(..) => "resize-virtual-service-sessions",
             Self::ListSessions(..) => "list-sessions",
         }
@@ -419,19 +414,6 @@ pub struct StateCmd {
 }
 
 #[derive(Debug, Clone, Parser)]
-pub struct WeightCmd {
-    /// Virtual service name.
-    #[arg(long, short = 'n')]
-    pub name: String,
-    /// Accepted token of the version being changed, base64 encoded.
-    #[arg(long)]
-    pub expected_token: String,
-    /// YAML document listing the reals and their requested weights.
-    #[arg(long, value_name = "PATH")]
-    pub file: std::path::PathBuf,
-}
-
-#[derive(Debug, Clone, Parser)]
 pub struct ServiceStatusCmd {
     /// Service name.
     #[arg(long, short = 'n')]
@@ -553,6 +535,10 @@ pub struct RealDocument {
         skip_serializing_if = "Option::is_none"
     )]
     pub initial_weight: Option<u32>,
+    #[serde(default, deserialize_with = "document::scalar", skip_serializing_if = "Option::is_none")]
+    pub initial_admin_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub assignment_id: String,
     #[serde(default, deserialize_with = "metadata", skip_serializing_if = "String::is_empty")]
     pub metadata: String,
 }
@@ -673,18 +659,6 @@ pub struct RealRefDocument {
     /// Incarnation of the real, base64 encoded.
     #[serde(deserialize_with = "crate::deserialize_required_string")]
     pub incarnation: String,
-}
-
-#[derive(Debug, serde::Deserialize)]
-pub struct WeightTargetsDocument {
-    pub targets: Vec<WeightTargetDocument>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-pub struct WeightTargetDocument {
-    pub real: RealRefDocument,
-    #[serde(deserialize_with = "document::scalar")]
-    pub weight: u32,
 }
 
 /// Builds the inventory request of one virtual service page.
@@ -842,15 +816,17 @@ impl VirtualServiceDocument {
         let reals: Vec<_> = self
             .reals
             .into_iter()
-            .map(|real| pb::Real {
+            .map(|real| Ok(pb::Real {
                 key: Some(pb::RealKey {
                     destination_address: octets(real.destination),
                     port: real.port,
                 }),
                 initial_weight: real.initial_weight,
+                initial_admin_enabled: real.initial_admin_enabled,
+                assignment_id: decode_bytes("assignment_id", &real.assignment_id)?,
                 metadata: (!real.metadata.is_empty()).then_some(real.metadata),
-            })
-            .collect();
+            }))
+            .collect::<Result<_, String>>()?;
 
         let template = self.source_template_ipv6.map(|template| pb::Ipv6SourceTemplate {
             address: octets(template.address),
@@ -1409,6 +1385,8 @@ impl VirtualServiceDocument {
                         destination: ip_address("real.destination_address", &key.destination_address)?,
                         port: key.port,
                         initial_weight: real.initial_weight,
+                        initial_admin_enabled: real.initial_admin_enabled,
+                        assignment_id: encode_bytes(&real.assignment_id),
                         metadata: real.metadata.unwrap_or_default(),
                     })
                 })
@@ -2086,36 +2064,6 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
                 .into_inner();
             accepted(action, response.accepted).map_err(service.service.status(action))?;
         }
-        Operation::UpdateRealServerWeight(cmd) => {
-            let document = read_document::<WeightTargetsDocument>(&cmd.file).map_err(invalid)?;
-            let mut service = connect.await?;
-            let targets = document
-                .targets
-                .into_iter()
-                .map(|target| {
-                    Ok(pb::SetWeight {
-                        real: Some(real_ref(target.real)?),
-                        weight: Some(target.weight),
-                    })
-                })
-                .collect::<Result<Vec<_>, String>>()
-                .map_err(|err| service.invalid(action, err))?;
-            let request = pb::UpdateRealServerWeightRequest {
-                name: cmd.name.clone(),
-                expected_token: decode_bytes("expected_token", &cmd.expected_token)
-                    .map_err(|err| service.invalid(action, err))?,
-                targets,
-            };
-            log::trace!("update real server weight request: {request:?}");
-            let response = service
-                .service
-                .client()
-                .update_real_server_weight(request)
-                .await
-                .map_err(service.service.status(action))?
-                .into_inner();
-            accepted(action, response.accepted).map_err(service.service.status(action))?;
-        }
         Operation::ListServices(cmd) => {
             let mut service = connect.await?;
             let request = list_services_request(&cmd).map_err(|err| service.invalid(action, err))?;
@@ -2259,6 +2207,8 @@ pub fn accepted(action: &'static str, accepted: Option<pb::AcceptedVersion>) -> 
 
 #[derive(serde::Serialize)]
 pub(crate) struct InventoryRow<'a> {
+    token: String,
+    retiring: bool,
     pub(crate) name: &'a str,
     pub(crate) incarnation: String,
 }
@@ -2299,14 +2249,16 @@ pub(crate) fn inventory(
                     "next_cursor": continuation,
                     "complete": page.complete,
                     "members": members,
-                    "retiring": page.retiring,
                 })
             },
             || {
                 println!("Membership revision: {revision}");
                 for member in &members {
-                    let retiring = page.retiring.iter().any(|name| name == member.name);
-                    println!("{}\t{}\tretiring={retiring}", member.name, member.incarnation);
+                    let retiring = member.retiring;
+                    println!(
+                        "{}\t{}\t{}\tretiring={retiring}",
+                        member.name, member.incarnation, member.token
+                    );
                 }
             },
         );
@@ -2316,8 +2268,8 @@ pub(crate) fn inventory(
         return Ok(());
     }
     let mut rows = output::rows(
-        || println!("NAME\tINCARNATION"),
-        |row: &InventoryRow| println!("{}\t{}", row.name, row.incarnation),
+        || println!("NAME\tINCARNATION\tTOKEN"),
+        |row: &InventoryRow| println!("{}\t{}\t{}", row.name, row.incarnation, row.token),
     );
     for row in &members {
         rows.push(row);
@@ -2429,6 +2381,12 @@ pub(crate) fn inventory_rows(page: &pb::InventoryPage) -> Result<Vec<InventoryRo
         .enumerate()
         .map(|(index, member)| {
             let position = index + 1;
+            let row = member;
+            page_identity("token", &row.token, "inventory")?;
+            let member = row
+                .r#ref
+                .as_ref()
+                .ok_or_else(|| format!("missing inventory reference at position {position}"))?;
             name_identity(&member.name, &format!("inventory page at position {position}"))?;
             page_identity(
                 &format!("object {position} incarnation"),
@@ -2436,6 +2394,8 @@ pub(crate) fn inventory_rows(page: &pb::InventoryPage) -> Result<Vec<InventoryRo
                 "inventory",
             )?;
             Ok(InventoryRow {
+                token: encode_bytes(&row.token),
+                retiring: row.retiring,
                 name: &member.name,
                 incarnation: encode_bytes(&member.incarnation),
             })

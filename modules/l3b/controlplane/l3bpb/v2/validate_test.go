@@ -663,43 +663,6 @@ func Test_Validate_AcceptedDomains(t *testing.T) {
 	})
 }
 
-// Test_Validate_HealthContext_SequenceStartsAtOne verifies that the initial
-// view cannot be submitted with sequence zero.
-func Test_Validate_HealthContext_SequenceStartsAtOne(t *testing.T) {
-	ctx := &l3bpb.HealthContext{
-		AssignmentId:   []byte("assignment"),
-		ActivationId:   []byte("activation"),
-		StreamId:       []byte("stream"),
-		ConfigRevision: []byte("revision"),
-	}
-	require.ErrorContains(t, ctx.Validate(), "seq starts at 1")
-
-	ctx.Seq = 1
-	require.NoError(t, ctx.Validate())
-}
-
-// Test_Validate_CheckerEvidence_WindowOrder verifies that a probe which ends
-// before it starts is refused.
-func Test_Validate_CheckerEvidence_WindowOrder(t *testing.T) {
-	evidence := &l3bpb.CheckerEvidence{
-		Vs: &l3bpb.ObjectRef{
-			Name:        "vs-1",
-			Incarnation: []byte("inc"),
-		},
-		Real: &l3bpb.RealRef{
-			Key: &l3bpb.RealKey{
-				DestinationAddress: []byte{10, 0, 0, 3},
-			},
-			Incarnation: []byte("real-inc"),
-		},
-		CheckerId:        []byte("checker"),
-		ProbeId:          []byte("probe"),
-		ProbeStartedMs:   200,
-		ProbeCompletedMs: 100,
-	}
-	require.ErrorContains(t, evidence.Validate(), "precedes")
-}
-
 // Test_Validate_NameDomain verifies that v2 names use the F01 ASCII alphabet
 // and accept both endpoints of the 1..255 byte range.
 func Test_Validate_NameDomain(t *testing.T) {
@@ -772,9 +735,6 @@ func Test_Validate_RPCNameStorageLimit(t *testing.T) {
 	state := &l3bpb.UpdateRealServerStateRequest{
 		Targets: []*l3bpb.SetState{{Real: real, Enabled: new(true)}}, ExpectedToken: identity,
 	}
-	weight := &l3bpb.UpdateRealServerWeightRequest{
-		Targets: []*l3bpb.SetWeight{{Real: real, Weight: proto.Uint32(1)}}, ExpectedToken: identity,
-	}
 	getVS := &l3bpb.GetVirtualServiceRequest{}
 	sessions := &l3bpb.ListSessionsRequest{}
 	getConfig := &l3bpb.GetModuleConfigRequest{}
@@ -794,7 +754,6 @@ func Test_Validate_RPCNameStorageLimit(t *testing.T) {
 		{"PrepareCreate", prepare, &prepare.Name},
 		{"DeleteVirtualService", deleteVS, &deleteVS.Name},
 		{"UpdateRealServerState", state, &state.Name},
-		{"UpdateRealServerWeight", weight, &weight.Name},
 		{"GetVirtualService", getVS, &getVS.Name},
 		{"ListSessions", sessions, &sessions.Name},
 		{"ResizeVirtualServiceSessions", resize, &resize.Name},
@@ -845,19 +804,6 @@ func Test_Validate_RPCNameStorageLimit(t *testing.T) {
 
 	list := &l3bpb.ListVirtualServicesRequest{Parent: &l3bpb.ObjectRef{Incarnation: identity}}
 	check(255, "ListVirtualServices/parent.name", "parent: ", list, &list.Parent.Name)
-	context := &l3bpb.HealthContext{
-		AssignmentId: identity, ActivationId: identity, StreamId: identity,
-		ConfigRevision: identity, Seq: 1,
-	}
-	checks := []*l3bpb.CheckerEvidence{{
-		Vs: &l3bpb.ObjectRef{Incarnation: identity}, Real: real, CheckerId: identity, ProbeId: identity,
-	}}
-	check(255, "SubmitHealthView/checks[0].vs.name", "checks[0]: vs: ",
-		&l3bpb.SubmitHealthViewRequest{Context: context, Checks: checks}, &checks[0].Vs.Name,
-	)
-	check(255, "SubmitHealthDelta/checks[0].vs.name", "checks[0]: vs: ",
-		&l3bpb.SubmitHealthDeltaRequest{Context: context, Checks: checks}, &checks[0].Vs.Name,
-	)
 }
 
 // makeName returns a domain-conforming name of the requested length.
@@ -944,9 +890,9 @@ func Test_Validate_RealList_DuplicateKeyRefused(t *testing.T) {
 	require.ErrorContains(t, list.Validate(), "duplicates")
 }
 
-// Test_Validate_SetStateAndWeight_OperationValueRequired verifies that the
+// Test_Validate_SetState_OperationValueRequired verifies that the
 // operation value has to be present, because omission is not a valid state.
-func Test_Validate_SetStateAndWeight_OperationValueRequired(t *testing.T) {
+func Test_Validate_SetState_OperationValueRequired(t *testing.T) {
 	real := &l3bpb.RealRef{
 		Key: &l3bpb.RealKey{
 			DestinationAddress: []byte{10, 0, 0, 3},
@@ -959,20 +905,11 @@ func Test_Validate_SetStateAndWeight_OperationValueRequired(t *testing.T) {
 		(&l3bpb.SetState{Real: real}).Validate(),
 		"enabled is required",
 	)
-	require.ErrorContains(
-		t,
-		(&l3bpb.SetWeight{Real: real}).Validate(),
-		"weight is required",
-	)
 
 	enabled := false
 	require.NoError(t, (&l3bpb.SetState{
 		Real:    real,
 		Enabled: &enabled,
-	}).Validate())
-	require.NoError(t, (&l3bpb.SetWeight{
-		Real:   real,
-		Weight: proto.Uint32(0),
 	}).Validate())
 }
 
@@ -1122,7 +1059,6 @@ func Test_Validate_RequestsImplementValidator(t *testing.T) {
 		&l3bpb.UpdateModuleConfigRequest{},
 		&l3bpb.ListModuleConfigsRequest{},
 		&l3bpb.UpdateRealServerStateRequest{},
-		&l3bpb.UpdateRealServerWeightRequest{},
 		&l3bpb.GetVirtualServiceRequest{},
 		&l3bpb.ListSessionsRequest{},
 		&l3bpb.GetModuleConfigRequest{},
@@ -1135,13 +1071,14 @@ func Test_Validate_RequestsImplementValidator(t *testing.T) {
 		&l3bpb.ListServicesRequest{},
 		&l3bpb.GetServiceRequest{},
 		&l3bpb.GetServiceStatusRequest{},
-		&l3bpb.OpenHealthStreamRequest{},
-		&l3bpb.SubmitHealthViewRequest{},
-		&l3bpb.SubmitHealthDeltaRequest{},
-		&l3bpb.HeartbeatHealthRequest{},
-		&l3bpb.GetHealthOutcomeRequest{},
+		&l3bpb.BatchGetServicePoliciesRequest{},
+		&l3bpb.UpdateServiceRequest{},
+		&l3bpb.ApplyServicePolicyRequest{},
+		&l3bpb.RetireVirtualServiceRequest{},
+		&l3bpb.ListRealServerStatesRequest{},
+		&l3bpb.BatchUpdateRealServerStateRequest{},
 	}
-	require.Len(t, requests, 27)
+	require.Len(t, requests, len(l3bpb.L3BService_ServiceDesc.Methods))
 }
 
 // Test_Validate_RealDestination_DestSet verifies that a real outside DestSet is
@@ -1202,7 +1139,4 @@ func Test_Validate_RealDestination_LoopbackAllowed(t *testing.T) {
 func Test_Validate_UpdateRealServer_StructuralPrecedesToken(t *testing.T) {
 	state := &l3bpb.UpdateRealServerStateRequest{Name: "vs-1"}
 	require.ErrorContains(t, state.Validate(), "targets must not be empty")
-
-	weight := &l3bpb.UpdateRealServerWeightRequest{Name: "vs-1"}
-	require.ErrorContains(t, weight.Validate(), "targets must not be empty")
 }

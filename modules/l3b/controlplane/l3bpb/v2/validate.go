@@ -2,6 +2,7 @@ package l3bpb
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -426,6 +427,9 @@ func (m *Real) Validate() error {
 	if err := m.GetKey().Validate(); err != nil {
 		return fmt.Errorf("key: %w", err)
 	}
+	if len(m.AssignmentId) != 0 && len(m.AssignmentId) != 32 {
+		return errors.New("assignment_id must be 32 bytes")
+	}
 	if err := validateWeight("initial_weight", m.InitialWeight); err != nil {
 		return err
 	}
@@ -450,6 +454,9 @@ func (m *RealList) Validate() error {
 		}
 		if err := member.Validate(); err != nil {
 			return fmt.Errorf("members[%d]: %w", idx, err)
+		}
+		if (len(member.AssignmentId) == 0) != (len(m.Members[0].AssignmentId) == 0) {
+			return errors.New("mixed real assignment sources")
 		}
 		identity := realKeyIdentity(member.GetKey())
 		if keys[identity] {
@@ -669,23 +676,6 @@ func (m *SetState) Validate() error {
 		return errors.New("enabled is required")
 	}
 	return nil
-}
-
-// Validate checks the real server weight change and its operation value.
-func (m *SetWeight) Validate() error {
-	if err := validateUnknown("target", m); err != nil {
-		return err
-	}
-	if m.GetReal() == nil {
-		return errors.New("real is required")
-	}
-	if err := m.GetReal().Validate(); err != nil {
-		return fmt.Errorf("real: %w", err)
-	}
-	if m.Weight == nil {
-		return errors.New("weight is required")
-	}
-	return validateWeight("weight", m.Weight)
 }
 
 // Validate checks the session key family, transport and port pairing.
@@ -992,34 +982,6 @@ func (m *UpdateRealServerStateRequest) Validate() error {
 	return validateIdentity("expected_token", m.GetExpectedToken())
 }
 
-// Validate checks the weight change request and its targets.
-func (m *UpdateRealServerWeightRequest) Validate() error {
-	if err := validateUnknown("update_real_server_weight", m); err != nil {
-		return err
-	}
-	if err := validateName("name", m.GetName()); err != nil {
-		return err
-	}
-	if len(m.GetTargets()) == 0 {
-		return errors.New("targets must not be empty")
-	}
-	keys := map[string]bool{}
-	for idx, target := range m.GetTargets() {
-		if target == nil {
-			return fmt.Errorf("targets[%d] is required", idx)
-		}
-		if err := target.Validate(); err != nil {
-			return fmt.Errorf("targets[%d]: %w", idx, err)
-		}
-		identity := realKeyIdentity(target.GetReal().GetKey())
-		if keys[identity] {
-			return fmt.Errorf("targets[%d] duplicates an earlier key", idx)
-		}
-		keys[identity] = true
-	}
-	return validateIdentity("expected_token", m.GetExpectedToken())
-}
-
 // Validate checks the object name and the page cursor.
 func (m *GetVirtualServiceRequest) Validate() error {
 	if err := validateUnknown("get_virtual_service", m); err != nil {
@@ -1150,6 +1112,31 @@ func (m *GetServiceRequest) Validate() error {
 	return validateCursor(m.GetCursor())
 }
 
+// Validate checks the requested Service names.
+func (m *BatchGetServicePoliciesRequest) Validate() error {
+	if err := validateUnknown("request", m); err != nil {
+		return err
+	}
+	if len(m.GetNames()) == 0 {
+		return errors.New("names are required")
+	}
+	for _, name := range m.Names {
+		if err := ValidateObjectName(name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Digest identifies a normalized policy, including its rules and revision.
+func (m *PolicyBinding) Digest() ([32]byte, error) {
+	body, err := (proto.MarshalOptions{Deterministic: true}).Marshal(m)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	return sha256.Sum256(body), nil
+}
+
 // Validate checks the status query and its cursor.
 func (m *GetServiceStatusRequest) Validate() error {
 	if err := validateUnknown("get_service_status", m); err != nil {
@@ -1159,135 +1146,6 @@ func (m *GetServiceStatusRequest) Validate() error {
 		return err
 	}
 	return validateCursor(m.GetCursor())
-}
-
-// Validate checks the health context identity and its sequence.
-func (m *HealthContext) Validate() error {
-	if err := validateUnknown("context", m); err != nil {
-		return err
-	}
-	if err := validateIdentity("assignment_id", m.GetAssignmentId()); err != nil {
-		return err
-	}
-	if err := validateIdentity("activation_id", m.GetActivationId()); err != nil {
-		return err
-	}
-	if err := validateIdentity("stream_id", m.GetStreamId()); err != nil {
-		return err
-	}
-	if err := validateIdentity("config_revision", m.GetConfigRevision()); err != nil {
-		return err
-	}
-	if m.GetSeq() == 0 {
-		return errors.New("seq starts at 1")
-	}
-	return nil
-}
-
-// Validate checks the checker evidence identities and its time window.
-func (m *CheckerEvidence) Validate() error {
-	if err := validateUnknown("checks", m); err != nil {
-		return err
-	}
-	if m.GetVs() == nil {
-		return errors.New("vs is required")
-	}
-	if err := m.GetVs().Validate(); err != nil {
-		return fmt.Errorf("vs: %w", err)
-	}
-	if m.GetReal() == nil {
-		return errors.New("real is required")
-	}
-	if err := m.GetReal().Validate(); err != nil {
-		return fmt.Errorf("real: %w", err)
-	}
-	if err := validateIdentity("checker_id", m.GetCheckerId()); err != nil {
-		return err
-	}
-	if err := validateIdentity("probe_id", m.GetProbeId()); err != nil {
-		return err
-	}
-	if m.GetProbeCompletedMs() < m.GetProbeStartedMs() {
-		return errors.New("probe_completed_ms precedes probe_started_ms")
-	}
-	return nil
-}
-
-// Validate checks the stream open request identities.
-func (m *OpenHealthStreamRequest) Validate() error {
-	if err := validateUnknown("open_health_stream", m); err != nil {
-		return err
-	}
-	if err := validateIdentity("assignment_id", m.GetAssignmentId()); err != nil {
-		return err
-	}
-	return validateIdentity("activation_id", m.GetActivationId())
-}
-
-// Validate checks the complete view submission.
-func (m *SubmitHealthViewRequest) Validate() error {
-	if err := validateUnknown("submit_health_view", m); err != nil {
-		return err
-	}
-	if m.GetContext() == nil {
-		return errors.New("context is required")
-	}
-	if err := m.GetContext().Validate(); err != nil {
-		return fmt.Errorf("context: %w", err)
-	}
-	for idx, check := range m.GetChecks() {
-		if check == nil {
-			return fmt.Errorf("checks[%d] is required", idx)
-		}
-		if err := check.Validate(); err != nil {
-			return fmt.Errorf("checks[%d]: %w", idx, err)
-		}
-	}
-	return nil
-}
-
-// Validate checks the delta submission.
-func (m *SubmitHealthDeltaRequest) Validate() error {
-	if err := validateUnknown("submit_health_delta", m); err != nil {
-		return err
-	}
-	if m.GetContext() == nil {
-		return errors.New("context is required")
-	}
-	if err := m.GetContext().Validate(); err != nil {
-		return fmt.Errorf("context: %w", err)
-	}
-	for idx, check := range m.GetChecks() {
-		if check == nil {
-			return fmt.Errorf("checks[%d] is required", idx)
-		}
-		if err := check.Validate(); err != nil {
-			return fmt.Errorf("checks[%d]: %w", idx, err)
-		}
-	}
-	return nil
-}
-
-// Validate checks the heartbeat context.
-func (m *HeartbeatHealthRequest) Validate() error {
-	if err := validateUnknown("heartbeat_health", m); err != nil {
-		return err
-	}
-	if m.GetContext() == nil {
-		return errors.New("context is required")
-	}
-	return m.GetContext().Validate()
-}
-
-// Validate checks the outcome query context.
-func (m *GetHealthOutcomeRequest) Validate() error {
-	if err := validateUnknown("get_health_outcome", m); err != nil {
-		return err
-	}
-	if m.GetContext() == nil {
-		return errors.New("context is required")
-	}
-	return m.GetContext().Validate()
 }
 
 func (m *PolicyRef) Validate() error {
@@ -1412,4 +1270,76 @@ func (m *RetireVirtualServiceRequest) Validate() error {
 		return err
 	}
 	return validateIdentity("expected_token", m.GetExpectedToken())
+}
+
+// Validate checks a single-service read and its continuation.
+func (m *ListRealServerStatesRequest) Validate() error {
+	if err := validateUnknown("list_real_server_states", m); err != nil {
+		return err
+	}
+	if err := m.GetVs().Validate(); err != nil {
+		return fmt.Errorf("vs: %w", err)
+	}
+	return validateCursor(m.GetCursor())
+}
+
+// MaxRealTargets bounds all real groups combined, including failed groups.
+const MaxRealTargets = 1000
+
+// Only the envelope can fail the whole RPC. Group data is checked by the
+// publisher so a malformed address cannot block an independent service.
+func validateGroups[T any, G interface {
+	GetVs() *ObjectRef
+	GetTargets() []T
+}](request proto.Message, groups []G) error {
+	if err := validateUnknown("request", request); err != nil {
+		return err
+	}
+	if len(groups) == 0 {
+		return errors.New("groups must not be empty")
+	}
+	names := map[string]bool{}
+	count := 0
+	for idx, group := range groups {
+		count += max(1, len(group.GetTargets()))
+		if count > MaxRealTargets {
+			return errors.New("too many real targets")
+		}
+		name := group.GetVs().GetName()
+		if name != "" && names[name] {
+			return fmt.Errorf("groups[%d] duplicates an earlier virtual service", idx)
+		}
+		names[name] = true
+	}
+	return nil
+}
+
+func (m *BatchUpdateRealServerStateRequest) Validate() error { return validateGroups(m, m.GetGroups()) }
+
+// Validate checks the group envelope, leaving each target to the publisher.
+func (m *BatchUpdateRealServerStateGroup) Validate() error {
+	if err := validateUnknown("group", m); err != nil {
+		return err
+	}
+	if err := m.GetVs().Validate(); err != nil {
+		return err
+	}
+	if len(m.GetTargets()) == 0 {
+		return errors.New("targets must not be empty")
+	}
+	return nil
+}
+
+// Validate checks the complete operational input, including a zero weight.
+func (m *SetOperationalState) Validate() error {
+	if err := validateUnknown("target", m); err != nil {
+		return err
+	}
+	if err := m.GetReal().Validate(); err != nil {
+		return err
+	}
+	if len(m.AssignmentId) != 32 || m.Sequence == 0 || len(m.ExpectedToken) != 32 || m.Enabled == nil || m.ValidUntilMs == nil || m.Weight == nil || m.GetEnabled() != (m.GetValidUntilMs() != 0) {
+		return errors.New("invalid operational input")
+	}
+	return validateWeight("weight", m.Weight)
 }

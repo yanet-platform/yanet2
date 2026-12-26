@@ -287,7 +287,7 @@ func Test_ModulePublisher_WaitsForWorkerAdoption(t *testing.T) {
 	list, err := publisher.ListModuleConfigs(ctx, &pb.ListModuleConfigsRequest{})
 	require.NoError(t, err)
 	require.Len(t, list.GetPage().GetMembers(), 1)
-	require.Equal(t, created.GetAccepted().GetIncarnation(), list.GetPage().GetMembers()[0].GetIncarnation())
+	require.Equal(t, created.GetAccepted().GetIncarnation(), list.GetPage().GetMembers()[0].GetRef().GetIncarnation())
 	_, err = publisher.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequest{Config: config, Permit: permit})
 	require.NoError(t, err)
 }

@@ -73,7 +73,7 @@ func Test_L3BModule_ServiceLifecycleThroughGateway(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, result.GetPage().GetComplete())
 		require.Empty(t, result.Page.NextCursor)
-		return result.Page.Members
+		return result.Page.References()
 	}
 	require.Empty(t, list())
 	// An O02 enrollment can occur after an empty O05 without changing the Service token.

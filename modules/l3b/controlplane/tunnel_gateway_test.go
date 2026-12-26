@@ -3,7 +3,6 @@
 package l3b_test
 
 import (
-	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	"net"
 	"path/filepath"
 	"sync/atomic"
@@ -19,9 +18,9 @@ import (
 
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
-	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
 )
 
 func Test_L3B_TunnelFirstInsertFailure(t *testing.T) {
@@ -58,22 +57,17 @@ func Test_L3B_TunnelGatewayPin(t *testing.T) {
 	files, err := filepath.Glob(filepath.Join(directory, "*"))
 	require.NoError(t, err)
 	require.Len(t, files, 1)
-	domain, err := objectshm.ClockDomain()
-	require.NoError(t, err)
-	assignment := l3b.HealthAssignment{ID: "checks", VS: "edge", ClockDomain: domain, Revision: "r1", LeaseMs: 30000}
 	service := &pb.VirtualService{
-		Name: assignment.VS, Key: &pb.VsKey{Vip: []byte{192, 0, 2, 20}, Protocol: pb.Transport_TRANSPORT_TCP.Enum(), Port: new(uint32(80))},
+		Name: "edge", Key: &pb.VsKey{Vip: []byte{192, 0, 2, 20}, Protocol: pb.Transport_TRANSPORT_TCP.Enum(), Port: new(uint32(80))},
 		Scheduler: pb.Scheduler_SCHEDULER_HASH.Enum(), Encapsulation: pb.Encapsulation_ENCAPSULATION_GRE.Enum(),
 		SourceBaseIpv4: []byte{192, 0, 2, 30}, MaxSessionSlots: new(uint32(1024)), Reals: &pb.RealList{},
 	}
-	assignment.Checks = []l3b.HealthCheck{{ID: "probe", Retries: new(uint8(0)), MaxAgeMs: 20000}}
 	for _, address := range []net.IP{{192, 0, 2, 1}, {192, 0, 2, 2}} {
 		service.Reals.Members = append(service.Reals.Members, &pb.Real{Key: &pb.RealKey{DestinationAddress: address}})
 	}
 	config := l3b.DefaultConfig()
 	config.MemoryPath = xcfg.MustNonEmptyString(files[0])
 	config.InstanceID = xcfg.NewRequired(uint32(0))
-	config.Health = []l3b.HealthAssignment{assignment}
 	connection, _ := startConfiguredGateway(t, config, dataplane)
 	client := pb.NewL3BServiceClient(connection)
 	ctx := t.Context()
@@ -88,6 +82,7 @@ func Test_L3B_TunnelGatewayPin(t *testing.T) {
 	_, err = client.ApplyServicePolicy(ctx, &pb.ApplyServicePolicyRequest{Service: &pb.ObjectRef{Name: "parent", Incarnation: parent.Accepted.Incarnation}, ExpectedToken: parent.Accepted.Token, Policy: &pb.PolicyBinding{PolicyRef: &pb.PolicyRef{Source: "test", Key: "allow"}, Revision: "1", Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}}}}})
 	require.NoError(t, err)
 	service.Parent = &pb.ObjectRef{Name: "parent", Incarnation: parent.Accepted.Incarnation}
+	assignReals(service)
 	created, err := client.CreateVirtualService(ctx, &pb.CreateVirtualServiceRequest{
 		Vs: service, Permit: permit(pb.Kind_KIND_VIRTUAL_SERVICE, service.Name), InitialSessionSlots: new(uint32(64)),
 	})
@@ -107,23 +102,7 @@ func Test_L3B_TunnelGatewayPin(t *testing.T) {
 		token = reply.Accepted.Token
 	}
 	enable(first)
-	open := &pb.OpenHealthStreamRequest{AssignmentId: []byte(assignment.ID), ActivationId: state.Page.VsState.HealthActivationId}
-	stream, err := client.OpenHealthStream(ctx, open)
-	require.NoError(t, err)
-	now, err := objectshm.MonotonicMillis()
-	require.NoError(t, err)
-	view := &pb.SubmitHealthViewRequest{Context: &pb.HealthContext{
-		AssignmentId: open.AssignmentId, ActivationId: open.ActivationId,
-		StreamId: stream.StreamId, Seq: 1, ConfigRevision: []byte(assignment.Revision),
-	}}
-	for idx, real := range []*pb.RealRef{first, second} {
-		view.Checks = append(view.Checks, &pb.CheckerEvidence{
-			Vs: ref, Real: real, CheckerId: []byte("probe"), ProbeId: []byte{byte(idx + 1)},
-			Success: new(true), ProbeStartedMs: now, ProbeCompletedMs: now,
-		})
-	}
-	_, err = client.SubmitHealthView(ctx, view)
-	require.NoError(t, err)
+	publishReals(t, client, ref, 1, 1)
 	_, err = client.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequest{
 		Config: &pb.ModuleConfig{Name: "test", Services: checkedService(t, client, service.Parent, ref)}, Permit: permit(pb.Kind_KIND_MODULE_CONFIG, "test"),
 	})
@@ -146,11 +125,7 @@ func Test_L3B_TunnelGatewayPin(t *testing.T) {
 	original := send(12345, first)
 	enable(second)
 	require.Equal(t, original, send(12345, first))
-	weighted, err := client.UpdateRealServerWeight(ctx, &pb.UpdateRealServerWeightRequest{
-		Name: service.Name, ExpectedToken: token, Targets: []*pb.SetWeight{{Real: first, Weight: new(uint32(0))}},
-	})
-	require.NoError(t, err)
-	token = weighted.Accepted.Token
+	publishReals(t, client, ref, 0, 1)
 	require.Equal(t, original, send(12345, first))
 	send(12346, second)
 	for _, fault := range []string{"stale token", "unknown mode", "unknown GRE extension", "invalid source"} {

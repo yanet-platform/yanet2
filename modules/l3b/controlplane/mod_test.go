@@ -90,10 +90,6 @@ func Test_L3BModule_V2ThroughGateway(t *testing.T) {
 	request.Name = "bad/name"
 	_, err = client.PrepareCreate(ctx, request)
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
-	_, err = client.OpenHealthStream(ctx, &l3bpbv2.OpenHealthStreamRequest{
-		AssignmentId: []byte("assignment"),
-	})
-	require.Equal(t, codes.InvalidArgument, status.Code(err))
 }
 
 func nativeOwnerConfig(t *testing.T) *l3b.Config {
@@ -235,12 +231,9 @@ func Test_ModulePublisher_CancelDuringPin(t *testing.T) {
 			waiting := false
 			for time.Now().Before(deadline) {
 				if blockGeneration {
-					// Only the pending resolution holds state. Without contention a
-					// publisher with no assignments immediately returns Unavailable.
+					// Only the pending resolution holds state.
 					ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
-					_, err := publisher.OpenHealthStream(ctx, &l3bpbv2.OpenHealthStreamRequest{
-						AssignmentId: []byte("probe"), ActivationId: []byte("epoch"),
-					})
+					_, err := publisher.ListServices(ctx, &l3bpbv2.ListServicesRequest{})
 					cancel()
 					waiting = status.Code(err) == codes.DeadlineExceeded
 				} else {
@@ -319,7 +312,7 @@ func Test_L3BModule_NativeV2ThroughGateway(t *testing.T) {
 	list, err := client.ListModuleConfigs(ctx, &l3bpbv2.ListModuleConfigsRequest{})
 	require.NoError(t, err)
 	require.Len(t, list.GetPage().GetMembers(), 1)
-	require.Equal(t, version.GetIncarnation(), list.GetPage().GetMembers()[0].GetIncarnation())
+	require.Equal(t, version.GetIncarnation(), list.GetPage().GetMembers()[0].GetRef().GetIncarnation())
 	update := &l3bpbv2.UpdateModuleConfigRequest{Config: empty, ExpectedToken: []byte("old")}
 	_, err = client.UpdateModuleConfig(ctx, update)
 	require.Equal(t, codes.Aborted, status.Code(err))

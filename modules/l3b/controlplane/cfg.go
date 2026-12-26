@@ -20,7 +20,6 @@ type Config struct {
 	agent.AttachConfig `yaml:",inline"`
 
 	Endpoint xcfg.NonEmptyString `yaml:"endpoint"`
-	Health   []HealthAssignment  `yaml:"health"`
 	SetMSS   []MSSStep           `yaml:"set_mss"`
 	Policy   PolicyConfig        `yaml:"policy"`
 }
@@ -145,37 +144,6 @@ func (m operationPolicy) Records(requested uint32) (int, error) {
 		return m.DefaultRecords, nil
 	}
 	return int(requested), nil
-}
-
-// HealthAssignment defines the checks for one virtual service.
-type HealthAssignment struct {
-	ID          string        `yaml:"id"`
-	VS          string        `yaml:"vs"`
-	Revision    string        `yaml:"revision"`
-	ClockDomain string        `yaml:"clock_domain"`
-	LeaseMs     uint32        `yaml:"lease_ms"`
-	Checks      []HealthCheck `yaml:"checks"`
-}
-
-// HealthCheck defines the evidence expected from an external checker for each real in the VS.
-type HealthCheck struct {
-	QuorumSource     bool    `yaml:"quorum_source"`
-	ID               string  `yaml:"id"`
-	Retries          *uint8  `yaml:"retries"`
-	MaxAgeMs         uint32  `yaml:"max_age_ms"`
-	AttemptTimeoutMs *uint32 `yaml:"attempt_timeout_ms"`
-}
-
-// UnmarshalYAML prevents fractional leases from being rounded down.
-func (m *HealthAssignment) UnmarshalYAML(node *yaml.Node) error {
-	type fields HealthAssignment
-	return decodeFields(node, (*fields)(m))
-}
-
-// UnmarshalYAML keeps the configured retry threshold and timeouts exact.
-func (m *HealthCheck) UnmarshalYAML(node *yaml.Node) error {
-	type fields HealthCheck
-	return decodeFields(node, (*fields)(m))
 }
 
 func decodeFields[T any](node *yaml.Node, target *T) error {

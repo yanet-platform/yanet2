@@ -1,5 +1,10 @@
 # l3b Representation and Operation Contract
 
+> The [current operator overview](l3b-operator-overview.md) supersedes this
+> document for operator ownership, Service ACL delivery, real updates,
+> health, quorum and UNRDUP budgets. Use the [v2 schema](../modules/l3b/controlplane/l3bpb/v2/l3b.proto)
+> for the current RPCs.
+
 Normative contract for [#2718](https://github.com/yanet-platform/yanet2/issues/2718).
 This specifies target behavior, not implemented behavior or executed evidence.
 Accountable approval is outstanding. The [full MVP specification](l3b-mvp-spec.md)

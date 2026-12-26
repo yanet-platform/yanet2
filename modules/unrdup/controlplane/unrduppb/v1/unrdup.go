@@ -29,33 +29,26 @@ func (m *UpdateConfigRequest) Validate() error {
 		return fmt.Errorf("config: %w", err)
 	}
 
-	return validateRevision(m.GetExpectedRevision(), m.GetRetire(), true)
+	return validateRevision(m.GetExpectedRevision(), true)
 }
 
 func (m *DeleteConfigRequest) Validate() error {
 	if err := commonpb.ValidateModuleName("name", m.GetName()); err != nil {
 		return err
 	}
-	return validateRevision(m.GetExpectedRevision(), m.GetRetire(), false)
+	return validateRevision(m.GetExpectedRevision(), false)
 }
 
 func validIdentity(value []byte) bool {
 	return len(value) == 32 && [32]byte(value) != [32]byte{}
 }
 
-func validateRevision(revision []byte, retire [][]byte, create bool) error {
-	if create && len(revision) == 0 && len(retire) == 0 {
+func validateRevision(revision []byte, create bool) error {
+	if create && len(revision) == 0 {
 		return nil
 	}
 	if !validIdentity(revision) {
 		return errors.New("expected_revision must be a nonzero 32-byte value")
-	}
-	seen := map[string]bool{}
-	for _, identity := range retire {
-		if !validIdentity(identity) || seen[string(identity)] {
-			return errors.New("invalid or duplicate retirement")
-		}
-		seen[string(identity)] = true
 	}
 	return nil
 }
@@ -94,8 +87,8 @@ func (m *Service) Validate() error {
 	if m.Locals == nil || m.Ingress == "" || m.FanoutRate == 0 || m.FanoutBurst == 0 {
 		return errors.New("locals, ingress and positive rate and burst are required")
 	}
-	if !validIdentity(m.Incarnation) || !validIdentity(m.ModuleIncarnation) {
-		return errors.New("invalid service or module incarnation")
+	if !validIdentity(m.ModuleIncarnation) {
+		return errors.New("invalid module incarnation")
 	}
 
 	return nil

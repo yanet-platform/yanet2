@@ -40,13 +40,11 @@ func Test_Unrdup_RetirementAfterReconnect(t *testing.T) {
 		Name:             name,
 		Config:           budgetConfig(2),
 		ExpectedRevision: created.Revision,
-		Retire:           [][]byte{initial.Services[0].Incarnation},
 	})
 	require.NoError(t, err)
 	remove := &pb.DeleteConfigRequest{
 		Name:             name,
 		ExpectedRevision: replaced.Revision,
-		Retire:           [][]byte{initial.Services[1].Incarnation},
 	}
 	topology, err := agent.Attach(instance, "topology", 4<<20)
 	require.NoError(t, err)
@@ -81,22 +79,8 @@ func Test_Unrdup_RetirementAfterReconnect(t *testing.T) {
 	before := instance.Cp.CpConfigGen.Load()
 	require.ErrorIs(t, chain(modules), cpconfig.ErrPrecondition)
 	require.Same(t, before, instance.Cp.CpConfigGen.Load())
-	for _, retired := range initial.Services {
-		replay := &pb.UpdateConfigRequest{Name: name, Config: &pb.Config{
-			SourceV4: initial.SourceV4,
-			Services: []*pb.Service{retired},
-		}}
-		require.NoError(t, replay.Validate())
-		response, err := service.UpdateConfig(t.Context(), replay)
-		require.Error(t, err, "retired incarnation %x", retired.Incarnation)
-		require.Nil(t, response)
-		require.Same(t, before, instance.Cp.CpConfigGen.Load())
-		checkAbsent()
-	}
-
-	// Changing only the projected identity permits reuse of the name and VIP.
 	fresh := budgetConfig(2)
-	fresh.Services[0].Incarnation[31] = 1
+	fresh.Services[0].Endpoints[0].VsIncarnation[31] = 1
 	next, err := service.UpdateConfig(t.Context(), &pb.UpdateConfigRequest{Name: name, Config: fresh})
 	require.NoError(t, err)
 	require.NotEqual(t, replaced.Revision, next.Revision)
@@ -109,7 +93,7 @@ func Test_Unrdup_RetirementAfterReconnect(t *testing.T) {
 	require.True(t, proto.Equal(fresh, visible.Config))
 	require.Len(t, visible.GetObserved().GetBudgets(), 1)
 	budget := visible.Observed.Budgets[0]
-	require.Equal(t, fresh.Services[0].Incarnation, budget.Incarnation)
+	require.True(t, proto.Equal(fresh.Services[0].Vip, budget.Vip))
 	require.True(t, budget.Available)
 	require.EqualValues(t, 4000, budget.GetCreditMilli())
 }

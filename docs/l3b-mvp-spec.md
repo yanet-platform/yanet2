@@ -1,5 +1,10 @@
 # l3b Full MVP Specification
 
+> The [current operator overview](l3b-operator-overview.md) supersedes this
+> document for operator ownership, Service ACL delivery, real updates,
+> health, quorum and UNRDUP budgets. Use the [v2 schema](../modules/l3b/controlplane/l3bpb/v2/l3b.proto)
+> for the current RPCs.
+
 Status: **candidate; accountable approval outstanding; runtime evidence NOT RUN**.
 This is the integration spine, not a smaller fixed-topology MVP or a production
 pilot. It does not close an issue, select production grants or authorize a run.

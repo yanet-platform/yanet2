@@ -111,7 +111,7 @@ func checkLateBudget(t *testing.T, phase string) {
 		require.True(t, response.GetObserved().GetAdopted())
 		require.Len(t, response.Observed.Budgets, 1)
 		budget := response.Observed.Budgets[0]
-		require.Equal(t, policy.Services[0].Incarnation, budget.Incarnation)
+		require.True(t, proto.Equal(policy.Services[0].Vip, budget.Vip))
 		require.True(t, budget.Available)
 		require.True(t, budget.FanoutReady)
 		require.NotNil(t, budget.CreditMilli)
@@ -159,7 +159,6 @@ func checkLateBudget(t *testing.T, phase string) {
 		_, err = current.DeleteConfig(t.Context(), &pb.DeleteConfigRequest{
 			Name:             name,
 			ExpectedRevision: created.Revision,
-			Retire:           [][]byte{config.Services[0].Incarnation},
 		})
 		require.Equal(t, codes.Aborted, status.Code(err))
 		require.Equal(t, 1, deliveries)

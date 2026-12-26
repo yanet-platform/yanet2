@@ -21,7 +21,7 @@ steps:
     argv: [bash, /tmp/yanet/l3b-ha/setup.sh]
     timeout: 5m
   - name: publish-service-policy
-    argv: [bash, /mnt/yanet2/lab/scenarios/l3b-five-reals/policy.sh, l3b-demo]
+    argv: [python3, /tmp/yanet/l3b-demo/demo.py, policy]
     timeout: 45s
   - name: publish-vips
     argv: [python3, /tmp/yanet/l3b-demo/demo.py, publish]

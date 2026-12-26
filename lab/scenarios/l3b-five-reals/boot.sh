@@ -55,7 +55,6 @@ permissions:
         - "/modules.l3b.controlplane.l3bpb.v2.L3bService/CreateModuleConfig"
         - "/modules.l3b.controlplane.l3bpb.v2.L3bService/UpdateModuleConfig"
         - "/modules.l3b.controlplane.l3bpb.v2.L3bService/UpdateRealServerState"
-        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/UpdateRealServerWeight"
         - "/modules.l3b.controlplane.l3bpb.v2.L3bService/ResizeVirtualServiceSessions"
         - "/modules.l3b.controlplane.l3bpb.v2.L3bService/DeleteModuleConfig"
         - "/modules.l3b.controlplane.l3bpb.v2.L3bService/CreateService"
@@ -63,11 +62,8 @@ permissions:
         - "/modules.l3b.controlplane.l3bpb.v2.L3bService/DeleteService"
     - username: checker
       permissions:
-        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/OpenHealthStream"
-        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/SubmitHealthView"
-        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/SubmitHealthDelta"
-        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/HeartbeatHealth"
-        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/GetHealthOutcome"
+        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/ListRealServerStates"
+        - "/modules.l3b.controlplane.l3bpb.v2.L3bService/BatchUpdateRealServerState"
     - username: anonymous
       permissions:
         - "/controlplane.ynpb.v1.ReadinessService/*"
@@ -90,5 +86,4 @@ permissions:
         - "/modules.l3b.controlplane.l3bpb.v2.L3bService/GetService"
         - "/modules.l3b.controlplane.l3bpb.v2.L3bService/GetServiceStatus"
 YAML
-clock="CLOCK_BOOTTIME:$(cat /proc/sys/kernel/random/boot_id):$(readlink /proc/self/ns/time)"
-sed "s/GUEST_CLOCK/$clock/g"
+cat

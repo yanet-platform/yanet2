@@ -35,7 +35,7 @@ func (m *ModuleConfig) Sources() []xnetip.Network {
 type projectionStore interface {
 	List(ctx context.Context) ([]string, error)
 	Show(ctx context.Context, name string) (*unrduppb.ShowConfigResponse, error)
-	Apply(ctx context.Context, name string, config *ModuleConfig, expected []byte, retire [][]byte) ([]byte, error)
+	Apply(ctx context.Context, name string, config *ModuleConfig, expected []byte) ([]byte, error)
 }
 
 type UnrdupService struct {
@@ -84,7 +84,7 @@ func (m *UnrdupService) UpdateConfig(
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
-	revision, err := m.store.Apply(ctx, request.Name, updated, request.ExpectedRevision, request.Retire)
+	revision, err := m.store.Apply(ctx, request.Name, updated, request.ExpectedRevision)
 	if err != nil {
 		return nil, err
 	}
@@ -100,7 +100,7 @@ func (m *UnrdupService) DeleteConfig(
 	if err := request.Validate(); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	if _, err := m.store.Apply(ctx, request.Name, nil, request.ExpectedRevision, request.Retire); err != nil {
+	if _, err := m.store.Apply(ctx, request.Name, nil, request.ExpectedRevision); err != nil {
 		return nil, err
 	}
 

@@ -169,9 +169,9 @@ func (m *ModulePublisher) ListSessions(ctx context.Context, request *pb.ListSess
 	if err := scan.Start(&table.Table, m.owner.Instance.Dp.InstanceIdx, ref.Incarnation, cursor); err != nil {
 		return nil, err
 	}
-	domain, err := dataplaneClockDomain()
+	domain, err := objectshm.ClockDomain()
 	if err != nil {
-		return nil, err
+		return nil, status.Error(codes.Unavailable, "unknown dataplane clock domain")
 	}
 	now, err := objectshm.MonotonicMillis()
 	if err != nil {

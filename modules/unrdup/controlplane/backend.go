@@ -15,11 +15,11 @@ const moduleType = "unrdup"
 
 // backend publishes revisioned projections in shared memory without cgo.
 type backend struct {
-	writer    *semaphore.Weighted
-	retired   []*layout.CpModule
-	withdrawn map[[32]byte]bool
-	agent     *agent.Agent
-	options   []cpconfig.UpdateOption
+	writer  *semaphore.Weighted
+	retired []*layout.CpModule
+	history map[[32]byte]balance
+	agent   *agent.Agent
+	options []cpconfig.UpdateOption
 }
 
 // NewBackend creates a backend that operates on real shared memory
@@ -28,19 +28,11 @@ type backend struct {
 // The update options reach every publication and delete; a dataplane
 // whose workers take their contexts themselves needs none.
 func NewBackend(owner *agent.Agent, options ...cpconfig.UpdateOption) *backend {
-	return NewBackendWithHistory(owner, nil, options...)
-}
-
-// NewBackendWithHistory takes exclusive ownership of the instance's retired IDs.
-func NewBackendWithHistory(owner *agent.Agent, history map[[32]byte]bool, options ...cpconfig.UpdateOption) *backend {
-	if history == nil {
-		history = map[[32]byte]bool{}
-	}
 	return &backend{
-		agent:     owner,
-		writer:    semaphore.NewWeighted(1),
-		withdrawn: history,
-		options:   options,
+		agent:   owner,
+		writer:  semaphore.NewWeighted(1),
+		history: make(map[[32]byte]balance),
+		options: options,
 	}
 }
 

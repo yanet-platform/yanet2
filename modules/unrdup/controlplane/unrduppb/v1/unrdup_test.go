@@ -75,7 +75,6 @@ func projectedService() *unrduppb.Service {
 			{Port: 443, Protocol: unrduppb.Protocol_PROTOCOL_TCP, VsIncarnation: identity(1)},
 			{Port: 443, Protocol: unrduppb.Protocol_PROTOCOL_UDP, VsIncarnation: identity(2)},
 		},
-		Incarnation:       identity(3),
 		ModuleIncarnation: identity(4),
 		Ingress:           "port0",
 		Peers:             &unrduppb.AddressList{},
@@ -250,50 +249,30 @@ func Test_DeleteConfigRequest_Validate(t *testing.T) {
 	}
 }
 
-// Test_ConfigMutation_ValidateRevision verifies that only creation without
-// retirements can omit the revision and each retirement names a distinct service.
+// Test_ConfigMutation_ValidateRevision verifies that only creation may omit the revision.
 func Test_ConfigMutation_ValidateRevision(t *testing.T) {
 	const invalidRevision = "expected_revision"
-	const invalidRetirement = "retirement"
-	revision := identity(5)
-	first, second := identity(6), identity(7)
-	short := bytes.Repeat([]byte{1}, 31)
-	long := bytes.Repeat([]byte{1}, 33)
 	for _, tc := range []struct {
-		name     string
-		revision []byte
-		retire   [][]byte
-		update   string
-		delete   string
+		name           string
+		revision       []byte
+		update, delete string
 	}{
-		{"no revision", nil, nil, "", invalidRevision},
-		{"empty revision and list", []byte{}, [][]byte{}, "", invalidRevision},
-		{"retirement without revision", nil, [][]byte{first}, invalidRevision, invalidRevision},
-		{"bad revision before bad retirement", short, [][]byte{nil}, invalidRevision, invalidRevision},
-		{"short revision", short, nil, invalidRevision, invalidRevision},
-		{"long revision", long, nil, invalidRevision, invalidRevision},
-		{"zero revision", identity(0), nil, invalidRevision, invalidRevision},
-		{"revision alone", revision, nil, "", ""},
-		{"one retirement", revision, [][]byte{first}, "", ""},
-		{"distinct final bytes", revision, [][]byte{first, second}, "", ""},
-		{"nil retirement", revision, [][]byte{nil}, invalidRetirement, invalidRetirement},
-		{"empty retirement", revision, [][]byte{{}}, invalidRetirement, invalidRetirement},
-		{"short retirement", revision, [][]byte{short}, invalidRetirement, invalidRetirement},
-		{"long retirement", revision, [][]byte{long}, invalidRetirement, invalidRetirement},
-		{"zero after valid retirement", revision, [][]byte{first, identity(0)}, invalidRetirement, invalidRetirement},
-		{"nonadjacent duplicate", revision, [][]byte{first, second, bytes.Clone(first)}, invalidRetirement, invalidRetirement},
+		{"no revision", nil, "", invalidRevision},
+		{"empty revision", []byte{}, "", invalidRevision},
+		{"short revision", bytes.Repeat([]byte{1}, 31), invalidRevision, invalidRevision},
+		{"long revision", bytes.Repeat([]byte{1}, 33), invalidRevision, invalidRevision},
+		{"zero revision", identity(0), invalidRevision, invalidRevision},
+		{"revision", identity(5), "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			update := &unrduppb.UpdateConfigRequest{
 				Name:             "unrdup0",
 				Config:           &unrduppb.Config{},
 				ExpectedRevision: tc.revision,
-				Retire:           tc.retire,
 			}
 			remove := &unrduppb.DeleteConfigRequest{
 				Name:             "unrdup0",
 				ExpectedRevision: tc.revision,
-				Retire:           tc.retire,
 			}
 			if tc.update == "" {
 				require.NoError(t, update.Validate())
@@ -434,9 +413,6 @@ func Test_UpdateConfigRequest_ValidateIncarnations(t *testing.T) {
 				require.ErrorContains(t, err, path)
 				require.ErrorContains(t, err, "incarnation")
 			}
-			service.Incarnation = tc.value
-			check("config: services[0]")
-			service.Incarnation = identity(3)
 			service.ModuleIncarnation = tc.value
 			check("config: services[0]")
 			service.ModuleIncarnation = identity(4)

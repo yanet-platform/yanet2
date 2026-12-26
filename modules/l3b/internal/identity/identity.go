@@ -1,4 +1,4 @@
-package l3b
+package identity
 
 import (
 	"bytes"
@@ -10,22 +10,11 @@ import (
 	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 )
 
-// CheckVirtualServiceCreate checks the resolved parent and instance-wide selectors.
+// CheckCreate checks a validated service against its parent and all selectors.
 //
 // The publisher supplies the parent looked up by exact name and all accepted
 // selectors, including unlinked services. A nil inventory means unavailable.
-func CheckVirtualServiceCreate(
-	request *l3bpb.CreateVirtualServiceRequest,
-	parent *l3bpb.ObjectRef,
-	selectors []*l3bpb.VsKey,
-) error {
-	if err := request.Validate(); err != nil {
-		return status.Error(codes.InvalidArgument, err.Error())
-	}
-	return checkVirtualServiceCreate(request.Vs, parent, selectors)
-}
-
-func checkVirtualServiceCreate(service *l3bpb.VirtualService, parent *l3bpb.ObjectRef, selectors []*l3bpb.VsKey) error {
+func CheckCreate(service *l3bpb.VirtualService, parent *l3bpb.ObjectRef, selectors []*l3bpb.VsKey) error {
 	requested := service.GetParent()
 	if parent == nil {
 		return status.Error(codes.NotFound, "parent service not found")
@@ -53,19 +42,8 @@ func checkVirtualServiceCreate(service *l3bpb.VirtualService, parent *l3bpb.Obje
 	return nil
 }
 
-// CheckVirtualServiceReplacement checks the token before the immutable fields.
-func CheckVirtualServiceReplacement(
-	request *l3bpb.UpdateVirtualServiceRequest,
-	current *l3bpb.VirtualService,
-	token []byte,
-) error {
-	if err := request.Validate(); err != nil {
-		return status.Error(codes.InvalidArgument, err.Error())
-	}
-	return checkVirtualServiceReplacement(request, current, token)
-}
-
-func checkVirtualServiceReplacement(request *l3bpb.UpdateVirtualServiceRequest, current *l3bpb.VirtualService, token []byte) error {
+// CheckReplacement checks a validated request against the current token and immutable fields.
+func CheckReplacement(request *l3bpb.UpdateVirtualServiceRequest, current *l3bpb.VirtualService, token []byte) error {
 	if current == nil {
 		return status.Error(codes.NotFound, "virtual service not found")
 	}

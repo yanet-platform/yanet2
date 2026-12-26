@@ -6,15 +6,18 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
+	"github.com/yanet-platform/yanet2/modules/l3b/internal/identity"
 	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
 )
 
 // The accepted export owns the state. This immutable index is local to one attachment.
 type virtualView struct {
+	inputs                     map[string]*pb.RealServerState
 	Export                     []byte
 	record                     *layout.L3bVirtualServiceObject
 	incarnation, revision      [32]byte
@@ -23,7 +26,6 @@ type virtualView struct {
 	power, slots               uint32
 	states                     []pb.AcceptedRealState
 	order                      []int // worker index to canonical state index
-	activation                 []byte
 	deadlines                  []uint64
 	selectionUntil, inputUntil uint64
 	input                      [32]byte
@@ -55,39 +57,50 @@ func (m *ModulePublisher) virtualView(generation *zone.Generation, name string) 
 	return view, record, nil
 }
 
-func (m *ModulePublisher) projectVirtual(service *pb.VirtualService, slots uint32, states []pb.AcceptedRealState, incarnation []byte, stream *healthStream, domain string) (*virtualView, error) {
-	byKey, err := indexRealStates(states)
+func (m *ModulePublisher) projectVirtual(service *pb.VirtualService, slots uint32, states []pb.AcceptedRealState, inputs map[string]*pb.RealServerState) (*virtualView, error) {
+	byKey, err := identity.IndexRealStates(states)
 	if err != nil || len(byKey) != len(service.GetReals().GetMembers()) {
 		return nil, status.Error(codes.Unavailable, "inconsistent accepted real states")
 	}
 	view := &virtualView{parent: service.Parent, scheduler: service.GetScheduler(), power: service.GetWlcPower(), slots: slots,
 		states: states, order: make([]int, len(states)), deadlines: make([]uint64, len(states))}
-	return view.Project(service, byKey, stream, domain, m.views[service.Name].ActivationFor(m.health[service.Name], incarnation, byKey))
+	if inputs == nil && m.views[service.Name] != nil {
+		inputs = m.views[service.Name].inputs
+	}
+	view.inputs = make(map[string]*pb.RealServerState, len(states))
+	for _, member := range service.GetReals().GetMembers() {
+		state := byKey[identity.Endpoint(member.Key)]
+		if state == nil {
+			return nil, status.Error(codes.Unavailable, "missing accepted real")
+		}
+		id := string(state.Real.Incarnation)
+		row := inputs[id]
+		if row == nil || !bytes.Equal(row.AssignmentId, member.AssignmentId) {
+			row = &pb.RealServerState{Real: state.Real, AdminEnabled: *state.AdminEnabled, Weight: state.ConfiguredWeight, AssignmentId: member.AssignmentId, Token: identity.NewToken()}
+		} else if row.AdminEnabled != *state.AdminEnabled {
+			row = proto.CloneOf(row)
+			row.AdminEnabled = *state.AdminEnabled
+		}
+		view.inputs[id] = row
+		state.ConfiguredWeight = row.Weight
+	}
+	return view.Project(service, byKey)
 }
 
-func (m *virtualView) Project(service *pb.VirtualService, byKey map[endpointKey]*pb.AcceptedRealState, stream *healthStream, domain string, activation []byte) (*virtualView, error) {
-	m.activation = activation
+func (m *virtualView) Project(service *pb.VirtualService, byKey map[identity.EndpointKey]*pb.AcceptedRealState) (*virtualView, error) {
 	states := m.states
-	if stream != nil && (len(m.activation) == 0 || !bytes.Equal(stream.Activation, m.activation)) {
-		stream = nil
+	now, err := objectshm.MonotonicMillis()
+	if err != nil {
+		return nil, publicationError(err)
 	}
-	var now uint64
-	if stream != nil {
-		var err error
-		if domain != stream.Domain {
-			return nil, status.Error(codes.Unavailable, "health clock domain changed")
-		}
-		now, err = objectshm.MonotonicMillis()
-		if err != nil {
-			return nil, publicationError(err)
-		}
-	}
-	deadlines := stream.Deadlines(now)
 	positions := make(map[*pb.AcceptedRealState]int, len(states))
 	for idx := range states {
 		state := &states[idx]
 		positions[state] = idx
-		deadline := deadlines[endpoint(state.Real.Key)]
+		var deadline uint64
+		if row := m.inputs[string(state.Real.Incarnation)]; row != nil && row.Enabled && row.ValidUntilMs > now {
+			deadline = row.ValidUntilMs
+		}
 		m.deadlines[idx] = deadline
 		if deadline == 0 || !*state.AdminEnabled || state.ConfiguredWeight == 0 {
 			continue
@@ -99,7 +112,7 @@ func (m *virtualView) Project(service *pb.VirtualService, byKey map[endpointKey]
 		}
 	}
 	for idx, member := range service.GetReals().GetMembers() {
-		state := byKey[endpoint(member.Key)]
+		state := byKey[identity.Endpoint(member.Key)]
 		if state == nil || len(state.Real.Incarnation) != 32 {
 			return nil, status.Error(codes.Unavailable, "missing native real identity")
 		}

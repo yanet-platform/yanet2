@@ -2,8 +2,8 @@
 
 #include "config.h"
 
-#include <string.h>
 #include "objects/l3b/dataplane/clock.h"
+#include <string.h>
 
 #include <netinet/ip_icmp.h>
 

@@ -18,6 +18,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	unrdup "github.com/yanet-platform/yanet2/modules/unrdup/controlplane"
 	pb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrduppb/v1"
 )
 
@@ -28,7 +29,7 @@ func Test_Unrdup_HistoryCapacity(t *testing.T) {
 	const limit = historyBytes / 32
 	var checks int
 	var failure error
-	ids := make(map[[32]byte]bool, limit)
+	ids := make(map[[32]byte]unrdup.SavedBalance, limit)
 	service, owner, old := publishWithHistory(t, false, ids, cpconfig.WithInstallCheck(func() error {
 		checks++
 		return failure
@@ -39,7 +40,7 @@ func Test_Unrdup_HistoryCapacity(t *testing.T) {
 	for idx := range limit - 1 {
 		var id [32]byte
 		binary.BigEndian.PutUint64(id[24:], uint64(idx+1))
-		ids[id] = true
+		ids[id] = unrdup.PendingBalance()
 	}
 	want := maps.Clone(ids)
 	buckets := unsafe.Slice(old.Services.Get(), 2)
@@ -68,7 +69,6 @@ func Test_Unrdup_HistoryCapacity(t *testing.T) {
 		Name:             "reverse",
 		ExpectedRevision: revision[:],
 		Config:           budgetConfig(2),
-		Retire:           [][]byte{before[0].Incarnation[:]},
 	}
 	request.Config.Services[0].FanoutRate = 11
 	request.Config.Services[0].FanoutBurst = 8
@@ -87,9 +87,6 @@ func Test_Unrdup_HistoryCapacity(t *testing.T) {
 		require.Equal(t, before, snapshot())
 		require.True(t, maps.Equal(want, ids))
 	}
-	control := proto.CloneOf(request)
-	control.Retire = nil
-	refuse(control, codes.FailedPrecondition, "retire must exactly identify removed services")
 	func() {
 		// Drain large pools first: freeing split blocks cannot coalesce them.
 		type allocation struct {
@@ -114,7 +111,6 @@ func Test_Unrdup_HistoryCapacity(t *testing.T) {
 	}()
 	overflow := proto.CloneOf(request)
 	overflow.Config = &pb.Config{}
-	overflow.Retire = append(overflow.Retire, before[1].Incarnation[:])
 	refuse(overflow, codes.ResourceExhausted, "retirement history full")
 	require.Zero(t, checks)
 
@@ -133,7 +129,8 @@ func Test_Unrdup_HistoryCapacity(t *testing.T) {
 	require.NotNil(t, next)
 	require.Equal(t, accepted.Revision, next.Revision[:])
 	require.NotEqual(t, revision, next.Revision)
-	want[before[0].Incarnation] = true
+	require.Contains(t, ids, before[0].Incarnation)
+	want[before[0].Incarnation] = ids[before[0].Incarnation]
 	require.Len(t, ids, limit)
 	require.True(t, maps.Equal(want, ids))
 	for idx := range buckets {
@@ -155,13 +152,14 @@ func Test_Unrdup_HistoryCapacity(t *testing.T) {
 // creation leaves the archive intact and the next creation inherits it.
 func Test_Unrdup_HistoryRecreation(t *testing.T) {
 	var failure error
-	ids := map[[32]byte]bool{}
+	ids := map[[32]byte]unrdup.SavedBalance{}
 	service, owner, original := publishWithHistory(t, false, ids, cpconfig.WithInstallCheck(func() error { return failure }))
-	policy := budgetConfig(1, 2)
+	for idx := range unsafe.Slice(original.Services.Get(), 2) {
+		unsafe.Slice(original.Services.Get(), 2)[idx].Credit = 0
+	}
 	_, err := service.DeleteConfig(t.Context(), &pb.DeleteConfigRequest{
 		Name:             "reverse",
 		ExpectedRevision: original.Revision[:],
-		Retire:           [][]byte{policy.Services[0].Incarnation, policy.Services[1].Incarnation},
 	})
 	require.NoError(t, err)
 	reader, err := owner.Instance.Pin()
@@ -172,10 +170,10 @@ func Test_Unrdup_HistoryRecreation(t *testing.T) {
 	deleted, err := inspect.Inspect(t.Context(), &ynpb.InspectRequest{})
 	require.NoError(t, err)
 	require.Empty(t, deleted.InstanceInfo.CpConfigs)
-	want := map[[32]byte]bool{[32]byte(policy.Services[0].Incarnation): true, [32]byte(policy.Services[1].Incarnation): true}
-	require.Equal(t, want, ids)
+	want := maps.Clone(ids)
+	require.Len(t, want, 2)
 	fresh := budgetConfig(1)
-	fresh.Services[0].Incarnation[31] = 1
+	fresh.Services[0].Endpoints[0].VsIncarnation[31] = 1
 	create := &pb.UpdateConfigRequest{Name: "reverse", Config: fresh}
 	free := shmalloc.FreeSize(&owner.Agent.BlockAllocator)
 	failure = status.Error(codes.Unavailable, "installation refused")
@@ -190,18 +188,13 @@ func Test_Unrdup_HistoryRecreation(t *testing.T) {
 	accepted, err := service.UpdateConfig(t.Context(), create)
 	require.NoError(t, err)
 	reader.Release()
-	for _, identity := range []byte{1, 2} {
-		_, err := service.UpdateConfig(t.Context(), &pb.UpdateConfigRequest{
-			Name:             "reverse",
-			Config:           budgetConfig(identity),
-			ExpectedRevision: accepted.Revision,
-			Retire:           [][]byte{fresh.Services[0].Incarnation},
-		})
-		require.Equal(t, codes.FailedPrecondition, status.Code(err))
-	}
+	require.Len(t, ids, 1)
 	visible, err := service.ShowConfig(t.Context(), &pb.ShowConfigRequest{Name: "reverse"})
 	require.NoError(t, err)
 	require.Equal(t, accepted.Revision, visible.Revision)
+	budget := visible.Observed.Budgets[0]
+	require.True(t, budget.Available)
+	require.Equal(t, min(uint64(4000), 3*(budget.GetLastMs()-original.Services.Get().LastMs)), budget.GetCreditMilli())
 	recreated, err := inspect.Inspect(t.Context(), &ynpb.InspectRequest{})
 	require.NoError(t, err)
 	require.Len(t, recreated.InstanceInfo.CpConfigs, 1)

@@ -30,6 +30,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
+	"github.com/yanet-platform/yanet2/modules/l3b/internal/identity"
 	"github.com/yanet-platform/yanet2/modules/l3b/internal/wlc"
 	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
 )
@@ -45,12 +46,6 @@ func acceptedKey(kind pb.Kind, name string) string {
 		prefix = "group-"
 	}
 	return prefix + hex.EncodeToString(digest[:])
-}
-
-func newIdentity() []byte {
-	identity := make([]byte, 32)
-	rand.Read(identity)
-	return identity
 }
 
 func servicePolicyToken(record *layout.L3bVirtualServiceObject) []byte {
@@ -231,7 +226,7 @@ func (m *ModulePublisher) listAccepted(ctx context.Context, kind pb.Kind, parent
 			return nil, status.Error(codes.Aborted, "stale service filter")
 		}
 	}
-	return m.inventory(kind, parent, cursor, records, release)
+	return m.inventory(generation, kind, parent, cursor, records, release)
 }
 
 func validSessionLayers(table *layout.L3bSessionTableObject, front *layout.Fwmap, workers uint64, slots uint32) bool {
@@ -391,7 +386,7 @@ func (m *ModulePublisher) deleteAccepted(ctx context.Context, kind pb.Kind, name
 	if err != nil {
 		return publicationError(err)
 	}
-	m.changeMembership(kind, parent, name, nil)
+	m.changeMembership(kind, parent, name, nil, nil)
 	return nil
 }
 
@@ -593,11 +588,10 @@ type recordCandidate struct {
 }
 
 type virtualUpdate struct {
-	Domain      string
-	Grant       []byte
-	Observation *healthStream
-	Sample      *adaptiveState
-	Attempt     *sampleContext
+	Inputs  map[string]*pb.RealServerState
+	Grant   []byte
+	Sample  *adaptiveState
+	Attempt *sampleContext
 }
 
 func (m *ModulePublisher) checkExport(ctx context.Context, body []byte) error {
@@ -672,7 +666,11 @@ func (m *ModulePublisher) publishService(ctx context.Context, generation *zone.G
 	}))
 	candidate.KeepToken = policyWrite
 	accepted, err := m.installRecord(generation, pb.Kind_KIND_SERVICE, name, incarnation, body, record, candidate)
-	if err == nil && policyWrite {
+	if err == nil {
+		revision.Ref = state.PolicyRef
+		if !policyWrite {
+			revision.Kind = pb.PolicyKind_POLICY_KIND_UNBOUND
+		}
 		m.policies[&record.CpObject] = revision
 	}
 	return accepted, err
@@ -703,20 +701,7 @@ func (m *ModulePublisher) publishVirtual(ctx context.Context, generation *zone.G
 	if buildErr != nil {
 		return nil, buildErr
 	}
-	stream := update.Observation
-	if stream == nil {
-		stream = m.health[name]
-	}
-	if stream != nil && update.Domain == "" {
-		m.state.Release(1)
-		domain, err := dataplaneClockDomain()
-		_ = m.state.Acquire(context.Background(), 1)
-		if err != nil {
-			return nil, err
-		}
-		update.Domain = domain
-	}
-	view, buildErr := m.projectVirtual(service, slots, states, incarnation, stream, update.Domain)
+	view, buildErr := m.projectVirtual(service, slots, states, update.Inputs)
 	if buildErr != nil {
 		return nil, buildErr
 	}
@@ -818,7 +803,7 @@ func (m *ModulePublisher) publishVirtual(ctx context.Context, generation *zone.G
 		}
 	}
 	if layer.IndexSize < slots {
-		if update.Observation != nil || update.Grant != nil {
+		if update.Inputs != nil || update.Grant != nil {
 			return nil, status.Error(codes.Unavailable, "inconsistent session capacity")
 		}
 		if layer.Next.Load() != nil || !objectshm.Settled(table) || table.Table.Stale.Load() != nil {
@@ -849,7 +834,7 @@ func (m *ModulePublisher) publishVirtual(ctx context.Context, generation *zone.G
 
 	previous := m.selectors[name]
 	if attempt != nil {
-		// Health may supersede this sample while its private ring is built.
+		// Operational updates may supersede this sample while its private ring is built.
 		m.release()
 	} else if update.Sample != nil {
 		m.state.Release(1)
@@ -860,7 +845,7 @@ func (m *ModulePublisher) publishVirtual(ctx context.Context, generation *zone.G
 	}
 	if attempt != nil {
 		_ = m.lock(context.Background())
-		if m.adaptive[name] != attempt.Prior() || m.selectors[name] != previous || m.health[name] != stream {
+		if m.adaptive[name] != attempt.Prior() || m.selectors[name] != previous {
 			return nil, errIncomplete
 		}
 		if err := attempt.Check(ctx); err != nil {
@@ -880,7 +865,7 @@ func (m *ModulePublisher) publishVirtual(ctx context.Context, generation *zone.G
 	}
 	candidate.View, candidate.Selector, candidate.Adaptive = view, selector, adaptive
 	candidate.Sampling = update.Sample != nil
-	candidate.KeepToken = update.Observation != nil || candidate.Sampling
+	candidate.KeepToken = update.Inputs != nil || candidate.Sampling
 	return m.installRecord(generation, pb.Kind_KIND_VIRTUAL_SERVICE, name, incarnation, body, record, candidate)
 }
 
@@ -961,7 +946,7 @@ func (m *ModulePublisher) CreateService(ctx context.Context, request *pb.CreateS
 	if err != nil {
 		return nil, err
 	}
-	m.changeMembership(pb.Kind_KIND_SERVICE, nil, name, accepted.Incarnation)
+	m.changeMembership(pb.Kind_KIND_SERVICE, nil, name, accepted.Incarnation, nil)
 	return &pb.CreateServiceResponse{Accepted: accepted}, nil
 }
 
@@ -1021,7 +1006,7 @@ func (m *ModulePublisher) CreateVirtualService(ctx context.Context, request *pb.
 	if err != nil {
 		return nil, err
 	}
-	if err := checkVirtualServiceCreate(request.Vs, resolved, selectors); err != nil {
+	if err := identity.CheckCreate(request.Vs, resolved, selectors); err != nil {
 		return nil, err
 	}
 	slots := request.GetInitialSessionSlots()
@@ -1041,7 +1026,7 @@ func (m *ModulePublisher) CreateVirtualService(ctx context.Context, request *pb.
 	if ceiling := service.GetMaxSessionSlots(); ceiling != 0 && slots > ceiling {
 		return nil, status.Error(codes.InvalidArgument, "initial capacity exceeds ceiling")
 	}
-	reals, err := ReconcileRealStates(service, nil)
+	reals, err := identity.ReconcileRealStates(service, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1054,8 +1039,8 @@ func (m *ModulePublisher) CreateVirtualService(ctx context.Context, request *pb.
 	if err != nil {
 		return nil, err
 	}
-	m.changeMembership(pb.Kind_KIND_VIRTUAL_SERVICE, resolved, name, accepted.Incarnation)
-	return &pb.CreateVirtualServiceResponse{Accepted: accepted}, nil
+	m.changeMembership(pb.Kind_KIND_VIRTUAL_SERVICE, resolved, name, accepted.Incarnation, service.Key)
+	return &pb.CreateVirtualServiceResponse{Accepted: accepted, CreatedReals: m.views[name].createdStates(nil)}, nil
 }
 
 // ResizeVirtualServiceSessions orders capacity changes with VS replacement.
@@ -1063,7 +1048,7 @@ func (m *ModulePublisher) ResizeVirtualServiceSessions(ctx context.Context, requ
 	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
-	accepted, err := m.updateVirtual(ctx, request.GetName(), func(base RealUpdateBase) ([]byte, error) {
+	accepted, err := m.updateVirtual(ctx, request.GetName(), nil, func(base identity.RealUpdateBase) ([]byte, error) {
 		if !bytes.Equal(base.Token, request.GetExpectedToken()) {
 			return nil, status.Error(codes.Aborted, "stale session resize token")
 		}
@@ -1149,12 +1134,12 @@ func normalizeForComparison(service *pb.VirtualService) {
 	}
 }
 
-func (m *ModulePublisher) replaceVirtualService(base RealUpdateBase, request *pb.UpdateVirtualServiceRequest) ([]byte, error) {
+func (m *ModulePublisher) replaceVirtualService(base identity.RealUpdateBase, request *pb.UpdateVirtualServiceRequest) ([]byte, error) {
 	current, slots, states, err := pb.DecodeVirtualServiceExport(base.Export)
 	if err != nil {
 		return nil, status.Error(codes.Unavailable, "invalid accepted service")
 	}
-	if err := checkVirtualServiceReplacement(request, current, base.Token); err != nil {
+	if err := identity.CheckReplacement(request, current, base.Token); err != nil {
 		return nil, err
 	}
 	if current.GetRetiring() {
@@ -1170,26 +1155,27 @@ func (m *ModulePublisher) replaceVirtualService(base RealUpdateBase, request *pb
 	if next.GetMaxSessionSlots() < slots {
 		return nil, status.Error(codes.FailedPrecondition, "ceiling below current capacity")
 	}
-	previous := map[endpointKey]*pb.Real{}
+	previous := map[identity.EndpointKey]*pb.Real{}
 	for _, member := range current.GetReals().GetMembers() {
-		previous[endpoint(member.GetKey())] = member
+		previous[identity.Endpoint(member.GetKey())] = member
 	}
 	if len(previous) != len(states) {
 		return nil, status.Error(codes.Unavailable, "inconsistent real membership")
 	}
 	for _, state := range states {
 		key := state.Real.GetKey()
-		if key == nil || previous[endpoint(key)] == nil {
+		if key == nil || previous[identity.Endpoint(key)] == nil {
 			return nil, status.Error(codes.Unavailable, "unexpected accepted real")
 		}
 	}
-	updated, err := ReconcileRealStates(next, states)
+	updated, err := identity.ReconcileRealStates(next, states)
 	if err != nil {
 		return nil, err
 	}
 	for _, member := range next.GetReals().GetMembers() {
-		if survivor := previous[endpoint(member.GetKey())]; survivor != nil {
+		if survivor := previous[identity.Endpoint(member.GetKey())]; survivor != nil {
 			member.InitialWeight = survivor.InitialWeight
+			member.InitialAdminEnabled = survivor.InitialAdminEnabled
 		}
 	}
 	comparison := proto.CloneOf(next)
@@ -1210,14 +1196,18 @@ func (m *ModulePublisher) UpdateVirtualService(ctx context.Context, request *pb.
 	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
-	accepted, err := m.updateVirtual(ctx, request.GetVs().GetName(), func(base RealUpdateBase) ([]byte, error) { return m.replaceVirtualService(base, request) })
+	response := &pb.UpdateVirtualServiceResponse{}
+	accepted, err := m.updateVirtual(ctx, request.GetVs().GetName(), response, func(base identity.RealUpdateBase) ([]byte, error) {
+		return m.replaceVirtualService(base, request)
+	})
 	if err != nil {
 		return nil, err
 	}
-	return &pb.UpdateVirtualServiceResponse{Accepted: accepted}, nil
+	response.Accepted = accepted
+	return response, nil
 }
 
-func (m *ModulePublisher) updateVirtual(ctx context.Context, name string, apply func(RealUpdateBase) ([]byte, error)) (*pb.AcceptedVersion, error) {
+func (m *ModulePublisher) updateVirtual(ctx context.Context, name string, response *pb.UpdateVirtualServiceResponse, apply func(identity.RealUpdateBase) ([]byte, error)) (*pb.AcceptedVersion, error) {
 	generation, err := m.beginWrite(ctx)
 	if err != nil {
 		return nil, err
@@ -1228,40 +1218,32 @@ func (m *ModulePublisher) updateVirtual(ctx context.Context, name string, apply 
 	if err != nil {
 		return nil, err
 	}
-	candidate, err := apply(RealUpdateBase{Token: page.GetAccepted().GetToken(), Export: page.GetChunk()})
+	candidate, err := apply(identity.RealUpdateBase{Token: page.GetAccepted().GetToken(), Export: page.GetChunk()})
 	if err != nil {
 		return nil, err
 	}
 	if candidate == nil {
 		return page.GetAccepted(), nil
 	}
-	return m.publishVirtual(ctx, generation, name, page.GetAccepted().GetIncarnation(), candidate, virtualUpdate{})
+	previous := m.views[name]
+	accepted, err := m.publishVirtual(ctx, generation, name, page.GetAccepted().GetIncarnation(), candidate, virtualUpdate{})
+	if err == nil && response != nil {
+		response.CreatedReals = m.views[name].createdStates(previous)
+	}
+	return accepted, err
 }
 
 func (m *ModulePublisher) UpdateRealServerState(ctx context.Context, request *pb.UpdateRealServerStateRequest) (*pb.UpdateRealServerStateResponse, error) {
 	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
-	accepted, err := m.updateVirtual(ctx, request.GetName(), func(base RealUpdateBase) ([]byte, error) {
-		return applyRealUpdate(base, request.Name, request.ExpectedToken, request.Targets, nil)
+	accepted, err := m.updateVirtual(ctx, request.GetName(), nil, func(base identity.RealUpdateBase) ([]byte, error) {
+		return identity.ApplyRealUpdate(base, request.Name, request.ExpectedToken, request.Targets)
 	})
 	if err != nil {
 		return nil, err
 	}
 	return &pb.UpdateRealServerStateResponse{Accepted: accepted}, nil
-}
-
-func (m *ModulePublisher) UpdateRealServerWeight(ctx context.Context, request *pb.UpdateRealServerWeightRequest) (*pb.UpdateRealServerWeightResponse, error) {
-	if err := m.validateRequest(request); err != nil {
-		return nil, err
-	}
-	accepted, err := m.updateVirtual(ctx, request.GetName(), func(base RealUpdateBase) ([]byte, error) {
-		return applyRealUpdate(base, request.Name, request.ExpectedToken, nil, request.Targets)
-	})
-	if err != nil {
-		return nil, err
-	}
-	return &pb.UpdateRealServerWeightResponse{Accepted: accepted}, nil
 }
 
 func (m adaptiveState) WithDeadline(until uint64) *adaptiveState {

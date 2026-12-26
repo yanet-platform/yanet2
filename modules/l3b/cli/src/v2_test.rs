@@ -8,7 +8,7 @@ use prost::Message;
 use super::v2::{
     AcceptedReal, EncapsulationDocument, ListCmd, ListVirtualServicesCmd, ModuleConfigDocument, ModuleConfigStatusCmd,
     SchedulerDocument, ServiceExport, ServiceStatusCmd, SessionsCmd, SnapshotChain, StateTargetsDocument,
-    TransportDocument, V2Cmd, VirtualServiceDocument, VirtualServiceStatusCmd, VsExport, WeightTargetsDocument,
+    TransportDocument, V2Cmd, VirtualServiceDocument, VirtualServiceStatusCmd, VsExport,
     address_text, cleanup_text, comment_text, continuation, cursor, decode_bytes, encode_bytes, inventory,
     inventory_hint, inventory_rows, list_hint, list_module_configs_request, list_services_request,
     list_virtual_services_request, module_config_status_request, name_identity, page_object, parent_filter, port_text,
@@ -72,7 +72,8 @@ max_session_slots: 65536
 
 #[test]
 fn test_service_document_maps_the_writable_block() {
-    let parsed = document::parse::<VirtualServiceDocument>(SERVICE).unwrap();
+    let input = SERVICE.replace("metadata: first", "metadata: first\n      assignment_id: AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=");
+    let parsed = document::parse::<VirtualServiceDocument>(&input).unwrap();
 
     let message = parsed.into_message("vs-a").unwrap();
 
@@ -88,6 +89,7 @@ fn test_service_document_maps_the_writable_block() {
     assert_eq!(reals[0].key.as_ref().unwrap().destination_address, vec![10, 0, 0, 1]);
     assert_eq!(reals[0].key.as_ref().unwrap().port, Some(8080));
     assert_eq!(reals[0].initial_weight, Some(100));
+    assert_eq!(reals[0].assignment_id, vec![1; 32]);
     assert_eq!(Some("first"), reals[0].metadata.as_deref());
 
     let timeouts = message.session_timeouts.unwrap();
@@ -362,20 +364,6 @@ targets:
         "Cg=="
     );
 
-    let weight = "\
-targets:
-  - real: {destination: 10.0.0.1, incarnation: Cw==}
-    weight: 0
-";
-    for invalid in [
-        weight.replace("weight: 0", "weight: !!str 1"),
-        weight.replace("incarnation:", "port: !!str 1, incarnation:"),
-    ] {
-        assert!(document::parse::<WeightTargetsDocument>(&invalid).is_err());
-    }
-    let parsed = document::parse::<WeightTargetsDocument>(weight).unwrap();
-    assert_eq!(parsed.targets[0].weight, 0);
-    assert_eq!(parsed.targets[0].real.port, None);
 }
 
 #[test]
@@ -902,20 +890,6 @@ fn test_v2_surface_groups_operations_under_their_object() {
                 "f.yaml",
             ],
             "update-real-server-state",
-        ),
-        (
-            &[
-                "v2",
-                "vs",
-                "set-real-weight",
-                "--name",
-                "vs-a",
-                "--expected-token",
-                "AA==",
-                "--file",
-                "f.yaml",
-            ],
-            "update-real-server-weight",
         ),
         (
             &[
@@ -1651,15 +1625,22 @@ fn test_inventory_rows_refuse_a_member_without_an_identity() {
     // with a blank identity is refused instead of printed as a blank column.
     let page = pb::InventoryPage {
         membership_revision: vec![3],
-        retiring: Vec::new(),
         members: vec![
-            pb::ObjectRef {
-                name: "vs0".to_owned(),
-                incarnation: vec![1],
+            pb::ObjectSummary {
+                r#ref: Some(pb::ObjectRef {
+                    name: "vs0".to_owned(),
+                    incarnation: vec![1],
+                }),
+                token: vec![3],
+                ..Default::default()
             },
-            pb::ObjectRef {
-                name: "vs1".to_owned(),
-                incarnation: vec![2],
+            pb::ObjectSummary {
+                r#ref: Some(pb::ObjectRef {
+                    name: "vs1".to_owned(),
+                    incarnation: vec![2],
+                }),
+                token: vec![3],
+                ..Default::default()
             },
         ],
         complete: true,
@@ -1671,21 +1652,21 @@ fn test_inventory_rows_refuse_a_member_without_an_identity() {
     assert_eq!(rows[1].incarnation, "Ag==");
 
     let mut unnamed = page.clone();
-    unnamed.members[1].name = String::new();
+    unnamed.members[1].r#ref.as_mut().unwrap().name = String::new();
     let Err(error) = inventory_rows(&unnamed) else {
         panic!("an unnamed member was accepted");
     };
     assert!(error.contains("position 2"), "{error}");
 
     let mut blank = page.clone();
-    blank.members[1].incarnation = Vec::new();
+    blank.members[1].r#ref.as_mut().unwrap().incarnation = Vec::new();
     let Err(error) = inventory_rows(&blank) else {
         panic!("a member without an incarnation was accepted");
     };
     assert!(error.contains("empty object 2 incarnation"), "{error}");
 
     let mut oversized = page.clone();
-    oversized.members[0].incarnation = vec![7; 257];
+    oversized.members[0].r#ref.as_mut().unwrap().incarnation = vec![7; 257];
     let Err(error) = inventory_rows(&oversized) else {
         panic!("an oversized incarnation was accepted");
     };
@@ -1693,7 +1674,7 @@ fn test_inventory_rows_refuse_a_member_without_an_identity() {
 
     // 256 bytes is the largest accepted identity.
     let mut longest = page;
-    longest.members[0].incarnation = vec![7; 256];
+    longest.members[0].r#ref.as_mut().unwrap().incarnation = vec![7; 256];
     assert_eq!(inventory_rows(&longest).expect("256 bytes is valid").len(), 2);
 }
 
@@ -2654,6 +2635,8 @@ fn test_an_accepted_export_is_held_to_the_same_domains_as_a_page() {
                 members: vec![pb::Real {
                     key: Some(pb::RealKey { destination_address: address, port }),
                     initial_weight: None,
+                    initial_admin_enabled: None,
+                    assignment_id: Vec::new(),
                     metadata: None,
                 }],
             }),

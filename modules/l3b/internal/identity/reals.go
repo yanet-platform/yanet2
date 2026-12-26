@@ -1,7 +1,8 @@
-package l3b
+package identity
 
 import (
 	"bytes"
+	"crypto/rand"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -9,6 +10,13 @@ import (
 
 	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 )
+
+// NewToken returns a fresh incarnation or mutation token.
+func NewToken() []byte {
+	identity := make([]byte, 32)
+	rand.Read(identity)
+	return identity
+}
 
 // RealUpdateBase is the accepted export and token held by the owning publisher.
 //
@@ -18,40 +26,27 @@ type RealUpdateBase struct {
 	Export []byte
 }
 
-// ApplyState returns one replacement export, or nil for a valid no-op.
-func (m RealUpdateBase) ApplyState(request *l3bpb.UpdateRealServerStateRequest) ([]byte, error) {
-	if err := request.Validate(); err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
-	}
-	return applyRealUpdate(m, request.GetName(), request.GetExpectedToken(), request.GetTargets(), nil)
-}
-
-// ApplyWeight returns one replacement export, or nil for a valid no-op.
-func (m RealUpdateBase) ApplyWeight(request *l3bpb.UpdateRealServerWeightRequest) ([]byte, error) {
-	if err := request.Validate(); err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
-	}
-	return applyRealUpdate(m, request.GetName(), request.GetExpectedToken(), nil, request.GetTargets())
-}
-
-type endpointKey struct {
+// EndpointKey distinguishes an absent port from an explicit zero.
+type EndpointKey struct {
 	address string
 	port    uint32
 	hasPort bool
 }
 
-func endpoint(key *l3bpb.RealKey) endpointKey {
-	return endpointKey{string(key.GetDestinationAddress()), key.GetPort(), key.Port != nil}
+// Endpoint keys a real by destination address and optional port.
+func Endpoint(key *l3bpb.RealKey) EndpointKey {
+	return EndpointKey{string(key.GetDestinationAddress()), key.GetPort(), key.Port != nil}
 }
 
-func indexRealStates(reals []l3bpb.AcceptedRealState) (map[endpointKey]*l3bpb.AcceptedRealState, error) {
-	byKey := make(map[endpointKey]*l3bpb.AcceptedRealState, len(reals))
+// IndexRealStates rejects malformed or duplicate accepted endpoints.
+func IndexRealStates(reals []l3bpb.AcceptedRealState) (map[EndpointKey]*l3bpb.AcceptedRealState, error) {
+	byKey := make(map[EndpointKey]*l3bpb.AcceptedRealState, len(reals))
 	for idx := range reals {
 		real := &reals[idx]
 		if real.Real == nil || real.Real.Validate() != nil || real.AdminEnabled == nil || real.ConfiguredWeight > 16777215 {
 			return nil, status.Error(codes.Unavailable, "invalid accepted real state")
 		}
-		key := endpoint(real.Real.GetKey())
+		key := Endpoint(real.Real.GetKey())
 		if byKey[key] != nil {
 			return nil, status.Error(codes.Unavailable, "duplicate accepted real key")
 		}
@@ -71,14 +66,14 @@ func ReconcileRealStates(
 	if err := next.Validate(); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	byKey, err := indexRealStates(current)
+	byKey, err := IndexRealStates(current)
 	if err != nil {
 		return nil, err
 	}
 	members := next.GetReals().GetMembers()
 	result := make([]l3bpb.AcceptedRealState, len(members))
 	for idx, member := range members {
-		if previous := byKey[endpoint(member.GetKey())]; previous != nil {
+		if previous := byKey[Endpoint(member.GetKey())]; previous != nil {
 			result[idx] = l3bpb.AcceptedRealState{
 				Real:             proto.CloneOf(previous.Real),
 				AdminEnabled:     new(*previous.AdminEnabled),
@@ -90,7 +85,7 @@ func ReconcileRealStates(
 		if member.InitialWeight != nil {
 			weight = member.GetInitialWeight()
 		}
-		result[idx] = l3bpb.AcceptedRealState{AdminEnabled: new(false), ConfiguredWeight: weight}
+		result[idx] = l3bpb.AcceptedRealState{AdminEnabled: new(member.GetInitialAdminEnabled()), ConfiguredWeight: weight}
 	}
 	if err := checkRealReservation(next.GetScheduler(), result); err != nil {
 		return nil, err
@@ -99,24 +94,25 @@ func ReconcileRealStates(
 		if result[idx].Real != nil {
 			continue
 		}
-		result[idx].Real = &l3bpb.RealRef{Key: proto.CloneOf(members[idx].GetKey()), Incarnation: newIdentity()}
+		result[idx].Real = &l3bpb.RealRef{Key: proto.CloneOf(members[idx].GetKey()), Incarnation: NewToken()}
 	}
 	return result, nil
 }
 
-func applyRealUpdate(base RealUpdateBase, name string, token []byte, states []*l3bpb.SetState, weights []*l3bpb.SetWeight) ([]byte, error) {
+// ApplyRealUpdate applies validated administrative targets to one accepted version.
+func ApplyRealUpdate(base RealUpdateBase, name string, token []byte, states []*l3bpb.SetState) ([]byte, error) {
 	service, slots, reals, err := l3bpb.DecodeVirtualServiceExport(base.Export)
 	if err != nil || len(base.Token) == 0 || len(base.Token) > 256 ||
 		service.GetName() != name || service.Validate() != nil ||
 		len(service.GetReals().GetMembers()) != len(reals) {
 		return nil, status.Error(codes.Unavailable, "inconsistent accepted virtual service")
 	}
-	byKey, err := indexRealStates(reals)
+	byKey, err := IndexRealStates(reals)
 	if err != nil {
 		return nil, err
 	}
 	for _, member := range service.GetReals().GetMembers() {
-		if byKey[endpoint(member.GetKey())] == nil {
+		if byKey[Endpoint(member.GetKey())] == nil {
 			return nil, status.Error(codes.Unavailable, "accepted membership differs from real state")
 		}
 	}
@@ -124,25 +120,16 @@ func applyRealUpdate(base RealUpdateBase, name string, token []byte, states []*l
 		return nil, status.Error(codes.Aborted, "stale virtual service token")
 	}
 	// Only the freshly decoded copy is edited. Resolve in request order.
-	for idx := range len(states) + len(weights) {
-		var target *l3bpb.RealRef
-		if states != nil {
-			target = states[idx].GetReal()
-		} else {
-			target = weights[idx].GetReal()
-		}
-		real := byKey[endpoint(target.GetKey())]
+	for idx, change := range states {
+		target := change.GetReal()
+		real := byKey[Endpoint(target.GetKey())]
 		if real == nil {
 			return nil, status.Errorf(codes.NotFound, "targets[%d]: real not found", idx)
 		}
 		if !bytes.Equal(real.Real.GetIncarnation(), target.GetIncarnation()) {
 			return nil, status.Errorf(codes.Aborted, "targets[%d]: stale real incarnation", idx)
 		}
-		if states != nil {
-			real.AdminEnabled = new(states[idx].GetEnabled())
-		} else {
-			real.ConfiguredWeight = weights[idx].GetWeight()
-		}
+		real.AdminEnabled = new(change.GetEnabled())
 	}
 	if err := checkRealReservation(service.GetScheduler(), reals); err != nil {
 		return nil, err

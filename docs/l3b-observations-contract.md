@@ -1,5 +1,10 @@
 # l3b External Observation Contract (Candidate)
 
+> The [current operator overview](l3b-operator-overview.md) supersedes this
+> document for operator ownership, Service ACL delivery, real updates,
+> health, quorum and UNRDUP budgets. Use the [v2 schema](../modules/l3b/controlplane/l3bpb/v2/l3b.proto)
+> for the current RPCs.
+
 Status: **not approved, not implemented, NOT RUN**. This public candidate
 records the service-side requirements of [#2775](https://github.com/yanet-platform/yanet2/issues/2775).
 It does not select a protobuf, an ABI, production principals, deployment

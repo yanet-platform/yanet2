@@ -60,27 +60,6 @@ func Test_Config_Policy(t *testing.T) {
 	require.Equal(t, new(^uint32(0)), config.Policy.SessionTimeouts.Syn)
 }
 
-func Test_Config_HealthIntegers(t *testing.T) {
-	var cfg struct {
-		Health []l3b.HealthAssignment `yaml:"health"`
-		Policy l3b.PolicyConfig       `yaml:"policy"`
-	}
-	require.NoError(t, xcfg.Decode([]byte(`health:
-  - &defaults {lease_ms: &lease 200}
-  - {<<: *defaults, checks: [{max_age_ms: *lease}]}
-policy: {list_max_records: *lease, session_timeouts: {tcp: *lease}}`), &cfg))
-	require.EqualValues(t, 200, cfg.Health[1].LeaseMs)
-	require.EqualValues(t, 200, cfg.Health[1].Checks[0].MaxAgeMs)
-	require.Equal(t, new(uint32(200)), cfg.Policy.SessionTimeouts.TCP)
-	for _, field := range []string{"unknown: 1", "lease_ms: 2.5", "checks: [{port: 80.5}]", "checks: [{port: 80}]", "checks: [{address: 192.0.2.1}]", "checks: [{all_reals: true}]"} {
-		require.Error(t, xcfg.Decode([]byte("health: [{<<: {"+field+"}}]"), &cfg))
-	}
-	for _, field := range []string{"lease_ms: 2.5", "checks: [{retries: 1.5}]", "checks: [{max_age_ms: 20.5}]", "checks: [{attempt_timeout_ms: 2.5}]"} {
-		err := xcfg.Decode([]byte("instance_id: 0\nhealth: [{"+field+"}]"), l3b.DefaultConfig())
-		require.ErrorContains(t, err, "expected integer field", field)
-	}
-}
-
 // Test_L3BModule_Policy verifies that reads remain complete under small
 // budgets and that a successor cannot activate incompatible export limits.
 func Test_L3BModule_Policy(t *testing.T) {
@@ -397,6 +376,21 @@ func Test_L3BModule_PolicyCursors(t *testing.T) {
 	require.NotEmpty(t, first.Page.NextCursor)
 	workers, err := client.GetServiceStatus(ctx, &pb.GetServiceStatusRequest{Name: "a", Limit: 1})
 	require.NoError(t, err)
+	batch, err := client.BatchGetServicePolicies(ctx, &pb.BatchGetServicePoliciesRequest{Names: []string{"b", "missing", "a"}})
+	require.NoError(t, err)
+	require.Len(t, batch.Services, 3)
+	require.Equal(t, pb.PolicyKind_POLICY_KIND_UNBOUND, batch.Services[0].Kind)
+	require.Nil(t, batch.Services[1].Accepted)
+	row := batch.Services[2]
+	require.Equal(t, pb.PolicyKind_POLICY_KIND_RULES, row.Kind)
+	require.True(t, proto.Equal(ref, row.PolicyRef))
+	require.Equal(t, applied.PolicyToken, row.PolicyToken)
+	require.Equal(t, workers.Page.PolicyPublication, row.PolicyPublication)
+	require.Equal(t, workers.Page.TargetPublication, batch.TargetPublication)
+	require.Equal(t, workers.Page.Adoption, batch.Adoption)
+	digest, err := a.Policy.Digest()
+	require.NoError(t, err)
+	require.Equal(t, digest[:], row.PolicyDigest)
 	cursor := workers.Page.End.NextCursor
 	require.NotEmpty(t, cursor)
 	generation, err := dataplane.Instance().Pin()

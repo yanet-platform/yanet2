@@ -5,13 +5,7 @@ package gateway_test
 import (
 	"context"
 	"crypto/tls"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials"
-	"google.golang.org/grpc/status"
-
 	"errors"
-	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	"net"
 	"path/filepath"
 	"testing"
@@ -21,7 +15,10 @@ import (
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/require"
-
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/yanet-platform/yanet2/common/go/testutils/tlscert"
@@ -31,6 +28,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
@@ -88,13 +86,6 @@ func Test_Gateway_L3BOwnerHealth(t *testing.T) {
 		}
 		return dataplane.Deliver(instance.Dp, current)
 	})
-	domain, err := objectshm.ClockDomain()
-	require.NoError(t, err)
-	check := l3b.HealthCheck{ID: "http", Retries: new(uint8(0)), MaxAgeMs: 3000}
-	assignment := l3b.HealthAssignment{
-		ID: "edge-checks", VS: "edge", Revision: "r1",
-		ClockDomain: domain, LeaseMs: 30000, Checks: []l3b.HealthCheck{check},
-	}
 	authority := tlscert.NewCA(t)
 	config := l3b.DefaultConfig()
 	config.InstanceID = xcfg.NewRequired(uint32(0))
@@ -103,7 +94,6 @@ func Test_Gateway_L3BOwnerHealth(t *testing.T) {
 	var aclClient pb.L3BServiceClient
 	attach := func(t *testing.T) pb.L3BServiceClient {
 		t.Helper()
-		config.Health = []l3b.HealthAssignment{assignment}
 		service, err := l3b.NewL3BModule(config, l3b.WithUpdateOptions(delivery))
 		require.NoError(t, err)
 		settings := gateway.DefaultConfig()
@@ -191,25 +181,6 @@ func Test_Gateway_L3BOwnerHealth(t *testing.T) {
 		require.Equal(t, "192.0.2.1", decoded.NetworkLayer().NetworkFlow().Dst().String())
 		return true
 	}
-	open := func(t *testing.T, activation []byte) *pb.HealthContext {
-		t.Helper()
-		stream, err := client.OpenHealthStream(ctx, &pb.OpenHealthStreamRequest{AssignmentId: []byte(assignment.ID), ActivationId: activation})
-		require.NoError(t, err)
-		return &pb.HealthContext{AssignmentId: []byte(assignment.ID), ActivationId: activation, StreamId: stream.StreamId, Seq: 1, ConfigRevision: []byte(assignment.Revision)}
-	}
-	submit := func(t *testing.T, header *pb.HealthContext, id string) *pb.VsStatusPage {
-		t.Helper()
-		started := now(t)
-		_, err := client.SubmitHealthView(ctx, &pb.SubmitHealthViewRequest{Context: header, Checks: []*pb.CheckerEvidence{{
-			Vs: reference, Real: real, CheckerId: []byte(check.ID), ProbeId: []byte(id),
-			ProbeStartedMs: started, ProbeCompletedMs: started, Success: new(true),
-		}}})
-		require.NoError(t, err)
-		page := read(t)
-		require.True(t, page.Reals[0].GetHealthEligible())
-		require.Equal(t, started+uint64(check.MaxAgeMs), page.Reals[0].GetDeadlineMs())
-		return page
-	}
 	const pinned = 12345
 	var previous *pb.VsStatusPage
 	var initial map[uint32]uint64
@@ -228,13 +199,13 @@ func Test_Gateway_L3BOwnerHealth(t *testing.T) {
 		_, err = aclClient.ApplyServicePolicy(ctx, &pb.ApplyServicePolicyRequest{Service: &pb.ObjectRef{Name: "parent", Incarnation: parent.Accepted.Incarnation}, ExpectedToken: parent.Accepted.Token, Policy: &pb.PolicyBinding{PolicyRef: &pb.PolicyRef{Source: "test", Key: "allow"}, Revision: "1", Rules: []*aclpb.Rule{{Kind: aclpb.RuleKind_RULE_KIND_L2, Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}}}}})
 		require.NoError(t, err)
 		service := &pb.VirtualService{
-			Name:            assignment.VS,
+			Name:            "edge",
 			Parent:          &pb.ObjectRef{Name: "parent", Incarnation: parent.Accepted.Incarnation},
 			Key:             &pb.VsKey{Vip: []byte{192, 0, 2, 20}, Protocol: pb.Transport_TRANSPORT_UDP.Enum(), Port: new(uint32(80))},
 			Scheduler:       pb.Scheduler_SCHEDULER_HASH.Enum(),
 			SourceBaseIpv4:  []byte{192, 0, 2, 30},
 			MaxSessionSlots: new(uint32(1024)),
-			Reals:           &pb.RealList{Members: []*pb.Real{{Key: &pb.RealKey{DestinationAddress: []byte{192, 0, 2, 1}}}}},
+			Reals:           &pb.RealList{Members: []*pb.Real{{AssignmentId: make([]byte, 32), Key: &pb.RealKey{DestinationAddress: []byte{192, 0, 2, 1}}}}},
 		}
 		created, err := client.CreateVirtualService(ctx, &pb.CreateVirtualServiceRequest{
 			Vs: service, Permit: permit(pb.Kind_KIND_VIRTUAL_SERVICE, service.Name), InitialSessionSlots: new(uint32(64)),
@@ -252,15 +223,16 @@ func Test_Gateway_L3BOwnerHealth(t *testing.T) {
 		})
 		require.NoError(t, err)
 		healthPipeline(t, dataplane)
-		activation := read(t).VsState.HealthActivationId
-		_, err = aclClient.OpenHealthStream(ctx, &pb.OpenHealthStreamRequest{AssignmentId: []byte(assignment.ID), ActivationId: activation})
+		deadline := now(t) + 3000
+		batch := gatewayBatch(t, client, reference, []uint64{deadline}, 1)
+		_, err = aclClient.BatchUpdateRealServerState(ctx, batch)
 		require.Equal(t, codes.PermissionDenied, status.Code(err))
-		header := open(t, activation)
-		_, err = aclClient.HeartbeatHealth(ctx, &pb.HeartbeatHealthRequest{Context: header})
+		_, err = aclClient.ListRealServerStates(ctx, &pb.ListRealServerStatesRequest{Vs: reference})
 		require.Equal(t, codes.PermissionDenied, status.Code(err))
-		previous = submit(t, header, "initial")
-		_, err = aclClient.GetHealthOutcome(ctx, &pb.GetHealthOutcomeRequest{Context: header})
-		require.Equal(t, codes.PermissionDenied, status.Code(err))
+		applyBatch(t, client, batch)
+		previous = read(t)
+		require.True(t, previous.Reals[0].GetHealthEligible())
+		require.Equal(t, deadline, previous.Reals[0].GetDeadlineMs())
 		require.True(t, packet(t, pinned))
 		require.True(t, packet(t, pinned))
 		initial = sessions(t)

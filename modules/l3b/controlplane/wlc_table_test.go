@@ -20,7 +20,6 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
@@ -61,22 +60,7 @@ func checkWLCTables(t *testing.T, workers int, neighbor pb.Scheduler) {
 	defer unbind()
 	delivery := cpconfig.WithDelivery(dataplane.Deliver)
 	require.NoError(t, cpconfig.UpdateModules(instance, nil, delivery))
-	domain, err := objectshm.ClockDomain()
-	require.NoError(t, err)
 	names := []string{"target", "neighbor"}
-	var assignments []l3b.HealthAssignment
-	for _, name := range names {
-		assignments = append(assignments, l3b.HealthAssignment{
-			ID: name, VS: name, Revision: "revision",
-			ClockDomain: domain, LeaseMs: 30000,
-			Checks: []l3b.HealthCheck{{ID: "probe", Retries: new(uint8(0)), MaxAgeMs: 30000}},
-		})
-	}
-	const maxAge = 2000
-	if neighbor == pb.Scheduler_SCHEDULER_HASH {
-		assignments[1].Checks[0].MaxAgeMs = maxAge
-		assignments[1].Checks[0].Retries = new(uint8(1))
-	}
 	var reject func() error
 	check := cpconfig.WithGenerationCheck(func(_, _ *layout.CpConfigGen) error {
 		if reject != nil {
@@ -85,12 +69,11 @@ func checkWLCTables(t *testing.T, workers int, neighbor pb.Scheduler) {
 		return nil
 	})
 	var observe func()
-	publisher, err := l3b.NewHealthPublisher(owner, assignments, check, cpconfig.WithDelivery(dataplane.BeforeSwitch(func(*layout.DpConfig, *layout.CpConfigGen) {
+	publisher := l3b.NewModulePublisher(owner, check, cpconfig.WithDelivery(dataplane.BeforeSwitch(func(*layout.DpConfig, *layout.CpConfigGen) {
 		if observe != nil {
 			observe()
 		}
 	})))
-	require.NoError(t, err)
 	permit := func(kind pb.Kind, name string) []byte {
 		t.Helper()
 		grant, err := publisher.PrepareCreate(ctx, &pb.PrepareCreateRequest{Kind: kind.Enum(), Name: name})
@@ -103,7 +86,6 @@ func checkWLCTables(t *testing.T, workers int, neighbor pb.Scheduler) {
 	require.NoError(t, err)
 
 	var bindings []*pb.ObjectRef
-	var first, heartbeat *pb.HealthContext
 	for idx, name := range names {
 		scheduler := neighbor
 		if idx == 0 {
@@ -118,6 +100,7 @@ func checkWLCTables(t *testing.T, workers int, neighbor pb.Scheduler) {
 			SourceBaseIpv4:  []byte{192, 0, 2, 30},
 			Reals:           &pb.RealList{Members: []*pb.Real{{Key: &pb.RealKey{DestinationAddress: []byte{192, 0, 2, 1}}}}},
 		}
+		assignReals(service)
 		created, err := publisher.CreateVirtualService(ctx, &pb.CreateVirtualServiceRequest{
 			Vs: service, Permit: permit(pb.Kind_KIND_VIRTUAL_SERVICE, name), InitialSessionSlots: new(uint32(64)),
 		})
@@ -132,22 +115,13 @@ func checkWLCTables(t *testing.T, workers int, neighbor pb.Scheduler) {
 			Name: name, ExpectedToken: created.Accepted.Token, Targets: []*pb.SetState{{Real: real, Enabled: new(true)}},
 		})
 		require.NoError(t, err)
-		open := &pb.OpenHealthStreamRequest{AssignmentId: []byte(name), ActivationId: initial.Page.VsState.HealthActivationId}
-		stream, err := publisher.OpenHealthStream(ctx, open)
-		require.NoError(t, err)
-		header := &pb.HealthContext{AssignmentId: open.AssignmentId, ActivationId: open.ActivationId, StreamId: stream.StreamId, Seq: 1, ConfigRevision: []byte("revision")}
-		if name == "neighbor" {
-			first = header
-			heartbeat = proto.CloneOf(header)
-			heartbeat.Seq++
-		}
+		row := created.CreatedReals[0]
 		now, err := objectshm.MonotonicMillis()
 		require.NoError(t, err)
-		_, err = publisher.SubmitHealthView(ctx, &pb.SubmitHealthViewRequest{
-			Context: header,
-			Checks:  []*pb.CheckerEvidence{{Vs: ref, Real: real, CheckerId: []byte("probe"), ProbeId: []byte("first"), Success: new(true), ProbeStartedMs: now, ProbeCompletedMs: now}},
-		})
+		res, err := publisher.BatchUpdateRealServerState(ctx, operationalBatch(ref, []*pb.RealServerState{row}, now+60000, 1))
 		require.NoError(t, err)
+		require.Nil(t, res.Results[0].Error)
+		require.NotEmpty(t, res.Results[0].Targets[0].GetToken())
 	}
 	_, err = publisher.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequest{
 		Config: &pb.ModuleConfig{Name: "test", Services: checkedService(t, publisher, &pb.ObjectRef{Name: "parent", Incarnation: parent.Accepted.Incarnation}, bindings...)},
@@ -225,7 +199,7 @@ func checkWLCTables(t *testing.T, workers int, neighbor pb.Scheduler) {
 				defer cancel()
 				_, err := publisher.GetVirtualServiceStatus(read, request)
 				assert.NoError(t, err)
-				_, err = publisher.GetHealthOutcome(read, &pb.GetHealthOutcomeRequest{Context: first})
+				_, err = publisher.ListRealServerStates(read, &pb.ListRealServerStatesRequest{Vs: bindings[1]})
 				assert.NoError(t, err)
 			}()
 		})
@@ -472,65 +446,6 @@ func checkWLCTables(t *testing.T, workers int, neighbor pb.Scheduler) {
 	require.Greater(t, atomic.LoadUint64(&slot.Ticket), before)
 	require.EqualValues(t, 1, slot.Valid)
 	require.Equal(t, 1, seen())
-
-	// Hold the switch past the admission budget of the other service.
-	disabled, err := publisher.UpdateRealServerState(ctx, &pb.UpdateRealServerStateRequest{
-		Name: names[0], ExpectedToken: adopted.Page.AcceptedToken,
-		Targets: []*pb.SetState{{Real: adopted.Page.Reals[0].Real, Enabled: new(false)}},
-	})
-	require.NoError(t, err)
-	wait, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	finished := make(chan struct{})
-	var response *pb.HeartbeatHealthResponse
-	var heartbeatErr error
-	observe = func() {
-		observe = nil
-		go func() {
-			defer close(finished)
-			response, heartbeatErr = publisher.HeartbeatHealth(wait, &pb.HeartbeatHealthRequest{Context: heartbeat})
-		}()
-		select {
-		case <-finished:
-			t.Errorf("neighbor heartbeat returned before worker switch: %v", heartbeatErr)
-		case <-time.After(200 * time.Millisecond):
-		}
-		assertHealthWriterBusy(t, wait, publisher, first)
-		_, err := publisher.GetHealthOutcome(wait, &pb.GetHealthOutcomeRequest{Context: first})
-		assert.NoError(t, err)
-		_, err = publisher.GetHealthOutcome(wait, &pb.GetHealthOutcomeRequest{Context: heartbeat})
-		assert.Equal(t, codes.Unavailable, status.Code(err))
-	}
-	require.NoError(t, sample())
-	select {
-	case <-finished:
-		require.NoError(t, heartbeatErr)
-	case <-wait.Done():
-		t.Fatal(wait.Err())
-	}
-	receipt, err := publisher.GetHealthOutcome(ctx, &pb.GetHealthOutcomeRequest{Context: heartbeat})
-	require.NoError(t, err)
-	require.NotEmpty(t, response.Outcome.TargetPublication)
-	require.Equal(t, response.Outcome.TargetPublication, receipt.Outcome.TargetPublication)
-
-	token := disabled.Accepted.Token
-	enabled := true
-	checkQueuedHealth(t, publisher, owner, heartbeat, maxAge, func(hold func()) {
-		t.Helper()
-		updated, err := publisher.UpdateRealServerState(ctx, &pb.UpdateRealServerStateRequest{
-			Name: names[0], ExpectedToken: token,
-			Targets: []*pb.SetState{{Real: adopted.Page.Reals[0].Real, Enabled: &enabled}},
-		})
-		require.NoError(t, err)
-		token = updated.Accepted.Token
-		enabled = !enabled
-		observe = func() {
-			observe = nil
-			hold()
-		}
-		require.NoError(t, sample())
-	})
-
 	// A delayed worker keeps its slot until completion, without holding the sampler.
 	require.NoError(t, sample())
 	late, err := instance.Pin()
@@ -586,183 +501,4 @@ func checkWLCTables(t *testing.T, workers int, neighbor pb.Scheduler) {
 	require.NoError(t, capture.Err())
 	require.Error(t, sampleErr)
 	require.Same(t, current.Gen, instance.Cp.CpConfigGen.Load())
-}
-
-// A replay takes the stream writer before checking the committed sequence.
-func assertHealthWriterBusy(t *testing.T, ctx context.Context, publisher *l3b.ModulePublisher, header *pb.HealthContext) {
-	t.Helper()
-	assert.Eventually(t, func() bool {
-		_, err := publisher.HeartbeatHealth(ctx, &pb.HeartbeatHealthRequest{Context: header})
-		return status.Code(err) == codes.Unavailable
-	}, time.Second, time.Millisecond)
-}
-
-// A receipt read holds state while the next observation waits for the writer.
-// Cancelling the observation must not require the reader to finish first.
-func checkHealthCancellation(t *testing.T, ctx context.Context, publisher *l3b.ModulePublisher, owner *agent.Agent, heartbeat *pb.HealthContext, delta *pb.SubmitHealthDeltaRequest) {
-	t.Helper()
-	pending, cancel := context.WithCancel(ctx)
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		_, err := publisher.SubmitHealthDelta(pending, delta)
-		done <- err
-	}()
-	assertHealthWriterBusy(t, ctx, publisher, heartbeat)
-	control := owner.Instance.Cp
-	gen := control.CpConfigGen.Load()
-	refs := atomic.LoadUint64(&gen.Refcnt)
-	if !assert.True(t, atomic.CompareAndSwapUint32(&control.AgentLock.Locked, 0, 1)) {
-		cancel()
-		<-done
-		return
-	}
-	read := make(chan error, 1)
-	go func() {
-		_, err := publisher.GetHealthOutcome(ctx, &pb.GetHealthOutcomeRequest{Context: heartbeat})
-		read <- err
-	}()
-	assert.Eventually(t, func() bool {
-		return atomic.LoadUint64(&gen.Refcnt) > refs
-	}, time.Second, time.Millisecond)
-	cancel()
-	select {
-	case err := <-done:
-		assert.Equal(t, codes.Canceled, status.Code(err))
-	case <-time.After(time.Second):
-		t.Error("cancelled observation still waiting for the receipt reader")
-		defer func() { <-done }()
-	}
-	atomic.StoreUint32(&control.AgentLock.Locked, 0)
-	assert.NoError(t, <-read)
-}
-
-// The first switch outlives the incoming probe. The second outlives only
-// the previous success, so a failed probe cannot extend its eligibility.
-func checkQueuedHealth(t *testing.T, publisher *l3b.ModulePublisher, owner *agent.Agent, heartbeat *pb.HealthContext, maxAge uint64, switchWorkers func(func())) {
-	t.Helper()
-	ctx := t.Context()
-	request := &pb.GetVirtualServiceStatusRequest{Name: "neighbor"}
-	current, err := publisher.GetVirtualServiceStatus(ctx, request)
-	require.NoError(t, err)
-	header := proto.CloneOf(heartbeat)
-	header.Seq++
-	check := &pb.CheckerEvidence{
-		Vs: current.Page.Vs, Real: current.Page.Reals[0].Real, CheckerId: []byte("probe"),
-		ProbeId: []byte("next"), Success: new(true),
-	}
-	delta := &pb.SubmitHealthDeltaRequest{Context: header, Checks: []*pb.CheckerEvidence{check}}
-	now, err := objectshm.MonotonicMillis()
-	require.NoError(t, err)
-	check.ProbeStartedMs, check.ProbeCompletedMs = now, now
-	stale := proto.CloneOf(delta)
-	stale.Checks[0].Real.Incarnation[0] ^= 1
-	_, err = publisher.SubmitHealthDelta(ctx, stale)
-	require.Equal(t, codes.PermissionDenied, status.Code(err))
-
-	generation := func() uint64 { return owner.Instance.Cp.CpConfigGen.Load().Gen }
-	var held uint64
-	queue := func(expiry uint64) error {
-		t.Helper()
-		wait, cancel := context.WithTimeout(ctx, 3*time.Second)
-		defer cancel()
-		done := make(chan error, 1)
-		switchWorkers(func() {
-			held = generation()
-			if header.Seq == heartbeat.Seq+1 {
-				checkHealthCancellation(t, wait, publisher, owner, heartbeat, delta)
-			}
-			// A future completion must fail before waiting for the writer.
-			future := proto.CloneOf(delta)
-			started, err := objectshm.MonotonicMillis()
-			assert.NoError(t, err)
-			completion := started + uint64(time.Minute.Milliseconds())
-			future.Checks[0].ProbeStartedMs = completion - 400
-			future.Checks[0].ProbeCompletedMs = completion
-			short, stop := context.WithTimeout(wait, 100*time.Millisecond)
-			_, err = publisher.SubmitHealthDelta(short, future)
-			stop()
-			assert.Equal(t, codes.InvalidArgument, status.Code(err))
-			short, stop = context.WithTimeout(wait, 50*time.Millisecond)
-			_, err = publisher.SubmitHealthDelta(short, delta)
-			stop()
-			assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
-			_, err = publisher.GetHealthOutcome(wait, &pb.GetHealthOutcomeRequest{Context: header})
-			assert.Equal(t, codes.Unavailable, status.Code(err))
-			go func() {
-				_, err := publisher.SubmitHealthDelta(wait, delta)
-				done <- err
-			}()
-			assertHealthWriterBusy(t, wait, publisher, heartbeat)
-			_, err = publisher.GetVirtualServiceStatus(wait, request)
-			assert.NoError(t, err)
-			_, err = publisher.GetHealthOutcome(wait, &pb.GetHealthOutcomeRequest{Context: heartbeat})
-			assert.NoError(t, err)
-			before, err := objectshm.MonotonicMillis()
-			assert.NoError(t, err)
-			if assert.Less(t, before, expiry) {
-				time.Sleep(time.Duration(expiry-before) * time.Millisecond)
-			}
-		})
-		select {
-		case err := <-done:
-			return err
-		case <-wait.Done():
-			t.Fatal(wait.Err())
-			return wait.Err()
-		}
-	}
-	require.Equal(t, codes.InvalidArgument, status.Code(queue(now+maxAge)))
-	require.Equal(t, held, generation())
-	current, err = publisher.GetVirtualServiceStatus(ctx, request)
-	require.NoError(t, err)
-	require.False(t, current.Page.Reals[0].GetHealthEligible())
-	_, err = publisher.GetHealthOutcome(ctx, &pb.GetHealthOutcomeRequest{Context: header})
-	require.Equal(t, codes.Unavailable, status.Code(err))
-
-	now, err = objectshm.MonotonicMillis()
-	require.NoError(t, err)
-	start := now - maxAge/2
-	check.ProbeStartedMs, check.ProbeCompletedMs = start, start
-	retry, err := publisher.SubmitHealthDelta(ctx, delta)
-	require.NoError(t, err)
-	require.Equal(t, held+1, generation())
-	replay, err := publisher.SubmitHealthDelta(ctx, delta)
-	require.NoError(t, err)
-	require.Equal(t, held+1, generation())
-	require.True(t, proto.Equal(retry, replay))
-	// A fresh success tolerates one failure. Recover to reset the retry count.
-	submit := func(id string, at uint64, success bool) {
-		t.Helper()
-		header.Seq++
-		check.ProbeId, check.Success = []byte(id), &success
-		check.ProbeStartedMs, check.ProbeCompletedMs = at, at
-		_, err = publisher.SubmitHealthDelta(ctx, delta)
-		require.NoError(t, err)
-		current, err = publisher.GetVirtualServiceStatus(ctx, request)
-		require.NoError(t, err)
-		require.True(t, current.Page.Reals[0].GetHealthEligible())
-	}
-	submit("transient", start+1, false)
-	submit("recovered", start+2, true)
-	submit("after-recovery", start+3, false)
-	submit("healthy", start+4, true)
-
-	now, err = objectshm.MonotonicMillis()
-	require.NoError(t, err)
-	header.Seq++
-	check.ProbeId, check.Success = []byte("failed"), new(false)
-	check.ProbeStartedMs, check.ProbeCompletedMs = now, now
-	require.NoError(t, queue(current.Page.Reals[0].GetDeadlineMs()))
-	require.Equal(t, held+1, generation())
-	receipt, err := publisher.GetHealthOutcome(ctx, &pb.GetHealthOutcomeRequest{Context: header})
-	require.NoError(t, err)
-	current, err = publisher.GetVirtualServiceStatus(ctx, request)
-	require.NoError(t, err)
-	require.NotEmpty(t, receipt.Outcome.TargetPublication)
-	require.Equal(t, receipt.Outcome.TargetPublication, current.Page.VsState.Publication)
-	observed, err := objectshm.MonotonicMillis()
-	require.NoError(t, err)
-	require.Less(t, observed, now+maxAge)
-	require.False(t, current.Page.Reals[0].GetHealthEligible())
 }

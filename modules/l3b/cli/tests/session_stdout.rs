@@ -237,13 +237,32 @@ struct ListVirtualServicesResponse {
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
+struct ObjectSummary {
+    #[prost(message, optional, tag = "1")]
+    reference: Option<ObjectRef>,
+    #[prost(bytes = "vec", tag = "2")]
+    token: Vec<u8>,
+    #[prost(bool, tag = "5")]
+    retiring: bool,
+}
+
+fn summary(name: &str, incarnation: u8, retiring: bool) -> ObjectSummary {
+    ObjectSummary {
+        reference: Some(ObjectRef {
+            name: name.to_owned(),
+            incarnation: vec![incarnation],
+        }),
+        token: vec![7],
+        retiring,
+    }
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
 struct InventoryPage {
-    #[prost(string, repeated, tag = "5")]
-    retiring: Vec<String>,
     #[prost(bytes = "vec", tag = "4")]
     membership_revision: Vec<u8>,
     #[prost(message, repeated, tag = "1")]
-    members: Vec<ObjectRef>,
+    members: Vec<ObjectSummary>,
     #[prost(bool, tag = "2")]
     complete: bool,
     #[prost(bytes = "vec", tag = "3")]
@@ -1001,7 +1020,7 @@ async fn test_vs_list_keeps_membership_on_empty_and_populated_pages() {
     let vs = json_reply(empty, &["vs", "list"], true).await;
     assert_eq!(
         vs,
-        serde_json::json!({"complete":true, "membership_revision":"BQ==", "next_cursor":null, "members":[], "retiring":[]})
+        serde_json::json!({"complete":true, "membership_revision":"BQ==", "next_cursor":null, "members":[]})
     );
     #[derive(Clone, PartialEq, prost::Message)]
     struct ParentList {
@@ -1011,24 +1030,18 @@ async fn test_vs_list_keeps_membership_on_empty_and_populated_pages() {
     let mut parent = ParentList {
         page: Some(InventoryPage {
             complete: true,
-            members: vec![ObjectRef {
-                name: "p".to_owned(),
-                incarnation: vec![4],
-            }],
+            members: vec![summary("p", 4, false)],
             ..Default::default()
         }),
     };
     for kind in ["service", "module-config"] {
         assert_eq!(
             json_reply(parent.encode_to_vec(), &[kind, "list"], true).await,
-            serde_json::json!({"name":"p","incarnation":"BA=="})
+            serde_json::json!({"name":"p","incarnation":"BA==","token":"Bw==","retiring":false})
         );
     }
     let long = "s".repeat(80);
-    parent.page.as_mut().unwrap().members.push(ObjectRef {
-        name: long.clone(),
-        incarnation: vec![6],
-    });
+    parent.page.as_mut().unwrap().members.push(summary(&long, 6, false));
     let parent = parent.encode_to_vec();
     let rejected = scripted_reply(parent.clone(), &["module-config", "list"], "human").await;
     assert!(!rejected.status.success());
@@ -1040,27 +1053,21 @@ async fn test_vs_list_keeps_membership_on_empty_and_populated_pages() {
     let full = page(InventoryPage {
         membership_revision: vec![5],
         complete: true,
-        members: vec![ObjectRef {
-            name: "vs0".to_owned(),
-            incarnation: vec![4],
-        }],
-        retiring: vec!["vs0".to_owned()],
+        members: vec![summary("vs0", 4, true)],
         ..Default::default()
     });
     let partial = page(InventoryPage {
         membership_revision: vec![5],
         next_cursor: vec![9],
-        members: vec![ObjectRef {
-            name: "vs0".to_owned(),
-            incarnation: vec![4],
-        }],
+        members: vec![summary("vs0", 4, false)],
         ..Default::default()
     });
     let partial = json_reply(partial, &["vs", "list"], true).await;
     assert_eq!(partial["next_cursor"], "CQ==");
     let vs = json_reply(full, &["vs", "list"], true).await;
     assert_eq!(vs["membership_revision"], "BQ==");
-    assert_eq!(vs["retiring"], serde_json::json!(["vs0"]));
+    assert_eq!(vs["members"][0]["retiring"], true);
+    assert_eq!(vs["members"][0]["token"], "Bw==");
     assert_eq!(vs["members"][0]["incarnation"], "BA==");
 }
 
@@ -1072,17 +1079,7 @@ async fn test_a_filtered_inventory_keeps_its_filter_in_the_hint() {
     let page = ListVirtualServicesResponse {
         page: Some(InventoryPage {
             membership_revision: vec![5],
-            retiring: vec!["vs0".to_owned()],
-            members: vec![
-                ObjectRef {
-                    name: "vs0".to_owned(),
-                    incarnation: vec![4],
-                },
-                ObjectRef {
-                    name: "vs1".to_owned(),
-                    incarnation: vec![6],
-                },
-            ],
+            members: vec![summary("vs0", 4, true), summary("vs1", 6, false)],
             complete: false,
             next_cursor: vec![9],
         }),
@@ -1110,8 +1107,8 @@ async fn test_a_filtered_inventory_keeps_its_filter_in_the_hint() {
         assert_eq!(Some(0), output.status.code(), "{stderr}");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(stdout.contains("vs0"), "{stdout}");
-        assert!(stdout.contains("vs0\tBA==\tretiring=true"), "{stdout}");
-        assert!(stdout.contains("vs1\tBg==\tretiring=false"), "{stdout}");
+        assert!(stdout.contains("vs0\tBA==\tBw==\tretiring=true"), "{stdout}");
+        assert!(stdout.contains("vs1\tBg==\tBw==\tretiring=false"), "{stdout}");
         assert!(stderr.contains("--cursor=CQ=="), "{stderr}");
         assert!(stderr.contains("--parent=parent --parent-incarnation=BQ=="), "{stderr}");
     };
@@ -1451,7 +1448,7 @@ async fn test_every_operation_reaches_its_own_rpc() {
     let bindings = bindings_document.to_str().expect("a bindings path").to_owned();
     let targets = targets_document.to_str().expect("a targets path").to_owned();
 
-    let cases: [(&[&str], &str); 21] = [
+    let cases: [(&[&str], &str); 20] = [
         (&["prepare-create", "virtual-service", "vs0"], "PrepareCreate"),
         (
             &["vs", "create", "--name", "vs0", "--file", &vs, "--permit", "AQ=="],
@@ -1503,19 +1500,6 @@ async fn test_every_operation_reaches_its_own_rpc() {
                 &targets,
             ],
             "UpdateRealServerState",
-        ),
-        (
-            &[
-                "vs",
-                "set-real-weight",
-                "--name",
-                "vs0",
-                "--expected-token",
-                "AQ==",
-                "--file",
-                &targets,
-            ],
-            "UpdateRealServerWeight",
         ),
         (
             &[

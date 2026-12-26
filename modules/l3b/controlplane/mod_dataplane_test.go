@@ -4,10 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
-	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
-	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
-	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 	"net"
 	"net/netip"
 	"path/filepath"
@@ -29,6 +25,8 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
+	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
@@ -36,6 +34,8 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
+	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
+	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
@@ -98,8 +98,6 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 	config.MemoryPath = xcfg.MustNonEmptyString(files[0])
 	config.InstanceID = xcfg.NewRequired(uint32(0))
 	originalInstance := dataplane.Instance()
-	domain, err := objectshm.ClockDomain()
-	require.NoError(t, err)
 	type endpoint struct{ name, client, vip, real, source, outside string }
 	families := []endpoint{
 		{"svc4", "10.0.0.1", "192.0.2.100", "192.0.2.1", "198.51.100.1", "198.51.100.200"},
@@ -107,10 +105,6 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 	}
 	joining := families[0]
 	joining.name = "https"
-	for _, tc := range append(families, joining) {
-		config.Health = append(config.Health, l3b.HealthAssignment{ID: tc.name, VS: tc.name, Revision: "revision", ClockDomain: domain, LeaseMs: 30000,
-			Checks: []l3b.HealthCheck{{ID: "probe", Retries: new(uint8(0)), MaxAgeMs: 30000}}})
-	}
 	config.Policy.SessionDefaultSlots = new(uint32(60))
 	config.Policy.MaxSessionSlots = new(uint32(1024))
 	beforeSwitch := make(chan func(), 1)
@@ -164,6 +158,7 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 		} else {
 			service.SourceBaseIpv6 = netip.MustParseAddr(tc.source).AsSlice()
 		}
+		assignReals(service)
 		created, err := client.CreateVirtualService(ctx, &pb.CreateVirtualServiceRequest{Vs: service, Permit: permit(pb.Kind_KIND_VIRTUAL_SERVICE, tc.name)})
 		require.NoError(t, err)
 		ref := &pb.ObjectRef{Name: tc.name, Incarnation: created.GetAccepted().GetIncarnation()}
@@ -174,14 +169,7 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 		real := state.Page.Reals[0].Real
 		_, err = client.UpdateRealServerState(ctx, &pb.UpdateRealServerStateRequest{Name: tc.name, ExpectedToken: created.GetAccepted().GetToken(), Targets: []*pb.SetState{{Real: real, Enabled: new(true)}}})
 		require.NoError(t, err)
-		open := &pb.OpenHealthStreamRequest{AssignmentId: []byte(tc.name), ActivationId: state.Page.VsState.HealthActivationId}
-		stream, err := client.OpenHealthStream(ctx, open)
-		require.NoError(t, err)
-		now, err := objectshm.MonotonicMillis()
-		require.NoError(t, err)
-		_, err = client.SubmitHealthView(ctx, &pb.SubmitHealthViewRequest{Context: &pb.HealthContext{AssignmentId: open.AssignmentId, ActivationId: open.ActivationId, StreamId: stream.StreamId, Seq: 1, ConfigRevision: []byte("revision")},
-			Checks: []*pb.CheckerEvidence{{Vs: ref, Real: real, CheckerId: []byte("probe"), ProbeId: []byte("first"), Success: new(true), ProbeStartedMs: now, ProbeCompletedMs: now}}})
-		require.NoError(t, err)
+		publishReals(t, client, ref, 1)
 	}
 	for _, tc := range families {
 		addVS(tc, 80)
@@ -402,8 +390,7 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 		descriptor, _, _, err := pb.DecodeVirtualServiceExport(current.Page.Chunk)
 		require.NoError(t, err)
 		require.EqualValues(t, 1024, descriptor.GetMaxSessionSlots())
-		weighted, err := client.UpdateRealServerWeight(ctx, &pb.UpdateRealServerWeightRequest{Name: family.name, ExpectedToken: current.Page.Accepted.Token, Targets: []*pb.SetWeight{{Real: page.Records[0].Real, Weight: new(uint32(0))}}})
-		require.NoError(t, err)
+		publishReals(t, client, &pb.ObjectRef{Name: family.name, Incarnation: current.Page.Accepted.Incarnation}, 0)
 		sent := map[string][2]uint64{}
 		traffic := []string{"forwarded", "incoming", realCounter, realCounter + "/incoming"}
 		for _, name := range traffic {
@@ -441,7 +428,7 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 			TcpEstablished: new(uint32(321)),
 			TcpTimeWait:    new(uint32(765)),
 		}
-		replaced, err := client.UpdateVirtualService(ctx, &pb.UpdateVirtualServiceRequest{Vs: descriptor, ExpectedToken: weighted.GetAccepted().GetToken()})
+		replaced, err := client.UpdateVirtualService(ctx, &pb.UpdateVirtualServiceRequest{Vs: descriptor, ExpectedToken: current.Page.Accepted.Token})
 		require.NoError(t, err)
 		second := read(first.NextCursor, 1)
 		require.True(t, second.Complete)
@@ -471,12 +458,7 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 		_, err = client.DeleteVirtualService(ctx, &pb.DeleteVirtualServiceRequest{Name: family.name, ExpectedToken: grown.GetAccepted().GetToken()})
 		require.Equal(t, codes.FailedPrecondition, status.Code(err))
 
-		_, err = client.UpdateRealServerWeight(ctx, &pb.UpdateRealServerWeightRequest{
-			Name:          family.name,
-			ExpectedToken: grown.GetAccepted().GetToken(),
-			Targets:       []*pb.SetWeight{{Real: page.Records[0].Real, Weight: new(uint32(1))}},
-		})
-		require.NoError(t, err)
+		publishReals(t, client, &pb.ObjectRef{Name: family.name, Incarnation: grown.Accepted.Incarnation}, 1)
 		// A separate flow keeps the earlier physical front and back copies out of the comparison.
 		const clientPort = 45678
 		deadline := func() uint64 {
@@ -1072,9 +1054,9 @@ func checkedService(t *testing.T, backend any, parent *pb.ObjectRef, refs ...*pb
 			require.Equal(t, revision, r.Page.MembershipRevision)
 		}
 		revision = r.Page.MembershipRevision
-		for _, ref := range r.Page.Members {
-			if !slices.Contains(r.Page.Retiring, ref.Name) {
-				members = append(members, ref)
+		for _, row := range r.Page.Members {
+			if !row.Retiring {
+				members = append(members, row.Ref)
 			}
 		}
 		if r.Page.Complete {

@@ -5,7 +5,6 @@ package l3b_test
 import (
 	"context"
 	"encoding/binary"
-	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	"math"
 	"net"
 	"net/netip"
@@ -26,9 +25,9 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest/helperproto"
+	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
-	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
 )
 
 // Test_L3BModule_GRESource checks the accepted source policy against the
@@ -84,18 +83,6 @@ func checkGRESource(t *testing.T, mode pb.Encapsulation, source, destination str
 	config.MemoryPath = xcfg.MustNonEmptyString(files[0])
 	config.InstanceID = xcfg.NewRequired(uint32(0))
 	config.MemoryRequirements = xcfg.MustNonZero(32 * datasize.MB)
-	domain, err := objectshm.ClockDomain()
-	require.NoError(t, err)
-	for _, tc := range cases {
-		config.Health = append(config.Health, l3b.HealthAssignment{
-			ID:          tc.name,
-			VS:          tc.name,
-			Revision:    "revision",
-			ClockDomain: domain,
-			LeaseMs:     30000,
-			Checks:      []l3b.HealthCheck{{ID: "probe", Retries: new(uint8(0)), MaxAgeMs: 30000}},
-		})
-	}
 	delivery := cpconfig.WithDelivery(dataplane.Deliver)
 	module, err := l3b.NewL3BModule(config, l3b.WithUpdateOptions(delivery))
 	require.NoError(t, err)
@@ -144,6 +131,7 @@ func checkGRESource(t *testing.T, mode pb.Encapsulation, source, destination str
 		if tc.prefix != nil || tc.name == "omitted" {
 			service.SourceTemplateIpv6 = &pb.Ipv6SourceTemplate{Address: netip.MustParseAddr(raw).AsSlice(), PrefixLength: tc.prefix}
 		}
+		assignReals(service)
 		created, err := client.CreateVirtualService(ctx, &pb.CreateVirtualServiceRequest{
 			Vs:                  service,
 			Permit:              permit(pb.Kind_KIND_VIRTUAL_SERVICE, tc.name),
@@ -162,16 +150,7 @@ func checkGRESource(t *testing.T, mode pb.Encapsulation, source, destination str
 			Targets:       []*pb.SetState{{Real: target, Enabled: new(true)}},
 		})
 		require.NoError(t, err)
-		open := &pb.OpenHealthStreamRequest{AssignmentId: []byte(tc.name), ActivationId: state.Page.VsState.HealthActivationId}
-		stream, err := client.OpenHealthStream(ctx, open)
-		require.NoError(t, err)
-		now, err := objectshm.MonotonicMillis()
-		require.NoError(t, err)
-		_, err = client.SubmitHealthView(ctx, &pb.SubmitHealthViewRequest{
-			Context: &pb.HealthContext{AssignmentId: open.AssignmentId, ActivationId: open.ActivationId, StreamId: stream.StreamId, Seq: 1, ConfigRevision: []byte("revision")},
-			Checks:  []*pb.CheckerEvidence{{Vs: reference, Real: target, CheckerId: []byte("probe"), ProbeId: []byte("first"), Success: new(true), ProbeStartedMs: now, ProbeCompletedMs: now}},
-		})
-		require.NoError(t, err)
+		publishReals(t, client, reference, 1)
 	}
 	_, err = client.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequest{
 		Config: &pb.ModuleConfig{Name: "test", Services: checkedService(t, client, &pb.ObjectRef{Name: "parent", Incarnation: parent.Accepted.Incarnation}, bindings.Members...)},

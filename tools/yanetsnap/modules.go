@@ -132,15 +132,6 @@ var moduleKinds = Modules{
 				return &unrduppb.UpdateConfigResponse{Revision: current.Revision}, nil
 			}
 			request.ExpectedRevision = current.GetRevision()
-			desired := map[string]bool{}
-			for _, service := range request.GetConfig().GetServices() {
-				desired[string(service.GetIncarnation())] = true
-			}
-			for _, service := range current.GetConfig().GetServices() {
-				if !desired[string(service.GetIncarnation())] {
-					request.Retire = append(request.Retire, service.GetIncarnation())
-				}
-			}
 			return client.UpdateConfig(ctx, request)
 		},
 	),

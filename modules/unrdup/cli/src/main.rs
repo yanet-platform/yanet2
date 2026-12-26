@@ -82,9 +82,6 @@ pub struct UpdateConfigCmd {
     /// Revision from show (64 hex digits). Omit only for creation.
     #[arg(long, value_name = "HEX")]
     pub expected_revision: Option<Identity>,
-    /// Permanently discard a removed service's balance. Repeat per incarnation.
-    #[arg(long, value_name = "HEX", requires = "expected_revision")]
-    pub retire: Vec<Identity>,
     /// Path to the YAML file describing the whole configuration.
     #[arg(value_name = "PATH")]
     pub file: PathBuf,
@@ -93,21 +90,10 @@ pub struct UpdateConfigCmd {
 impl UpdateConfigCmd {
     pub fn request(self, config: UnrdupConfig) -> Result<UpdateConfigRequest, String> {
         config.validate()?;
-        if self.expected_revision.is_none() && !self.retire.is_empty() {
-            return Err("--retire requires --expected-revision".into());
-        }
-        if config
-            .services
-            .iter()
-            .any(|service| self.retire.contains(&service.incarnation))
-        {
-            return Err("cannot retire a service still present in the configuration".into());
-        }
         Ok(UpdateConfigRequest {
             name: self.config_name,
             config: Some(config.into()),
             expected_revision: self.expected_revision.map(Vec::from).unwrap_or_default(),
-            retire: retirements(self.retire)?,
         })
     }
 }
@@ -120,29 +106,15 @@ pub struct DeleteConfigCmd {
     /// Revision from show (64 hex digits).
     #[arg(long, value_name = "HEX")]
     pub expected_revision: Identity,
-    /// Permanently discard a service's balance. Repeat per incarnation.
-    #[arg(long, value_name = "HEX")]
-    pub retire: Vec<Identity>,
 }
 
-impl TryFrom<DeleteConfigCmd> for DeleteConfigRequest {
-    type Error = String;
-
-    fn try_from(value: DeleteConfigCmd) -> Result<Self, Self::Error> {
-        Ok(Self {
+impl From<DeleteConfigCmd> for DeleteConfigRequest {
+    fn from(value: DeleteConfigCmd) -> Self {
+        Self {
             name: value.config_name,
             expected_revision: value.expected_revision.into(),
-            retire: retirements(value.retire)?,
-        })
+        }
     }
-}
-
-fn retirements(identities: Vec<Identity>) -> Result<Vec<Vec<u8>>, String> {
-    let mut seen = HashSet::new();
-    if identities.iter().any(|identity| !seen.insert(*identity)) {
-        return Err("duplicate service incarnation in --retire".into());
-    }
-    Ok(identities.into_iter().map(Vec::from).collect())
 }
 
 /// A nonzero revision or incarnation, printed as 64 hexadecimal digits.
@@ -241,7 +213,6 @@ pub struct EndpointConfig {
 pub struct ServiceConfig {
     pub vip: IpAddr,
     pub endpoints: Vec<EndpointConfig>,
-    pub incarnation: Identity,
     pub module_incarnation: Identity,
     pub ingress: String,
     #[serde(deserialize_with = "membership")]
@@ -303,7 +274,6 @@ impl From<ServiceConfig> for Service {
         Self {
             vip: Some(IpAddress::from(value.vip)),
             endpoints: value.endpoints.into_iter().map(Endpoint::from).collect(),
-            incarnation: value.incarnation.into(),
             module_incarnation: value.module_incarnation.into(),
             ingress: value.ingress,
             peers: Some(AddressList::from(value.peers)),
@@ -371,7 +341,6 @@ impl TryFrom<Service> for ServiceConfig {
                 .into_iter()
                 .map(EndpointConfig::try_from)
                 .collect::<Result<_, _>>()?,
-            incarnation: Identity::try_from(value.incarnation.as_slice())?,
             module_incarnation: Identity::try_from(value.module_incarnation.as_slice())?,
             ingress: value.ingress,
             peers: value.peers.ok_or("service carries no peers")?.try_into()?,
@@ -408,7 +377,7 @@ impl TryFrom<Protocol> for TransportProto {
 
 #[derive(Debug, Serialize)]
 struct BudgetView {
-    incarnation: Identity,
+    vip: IpAddr,
     available: bool,
     fanout_ready: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -422,7 +391,7 @@ impl TryFrom<Budget> for BudgetView {
 
     fn try_from(value: Budget) -> Result<Self, Self::Error> {
         Ok(Self {
-            incarnation: Identity::try_from(value.incarnation.as_slice())?,
+            vip: IpAddr::try_from(value.vip.as_ref().ok_or("budget carries no vip")?).map_err(|_| "invalid budget vip")?,
             available: value.available,
             fanout_ready: value.fanout_ready,
             credit_milli: value.credit_milli,
@@ -520,12 +489,7 @@ async fn run(cmd: Cmd) -> Result<(), Error> {
                 .map_err(|err| Error::invalid_argument(action, endpoint, err))?;
             update_config(&mut connect().await?, request).await
         }
-        ModeCmd::Delete(delete) => {
-            let endpoint = resolve_label(&cmd.globals.connection, action)?;
-            let request =
-                DeleteConfigRequest::try_from(delete).map_err(|err| Error::invalid_argument(action, endpoint, err))?;
-            delete_config(&mut connect().await?, request).await
-        }
+        ModeCmd::Delete(delete) => delete_config(&mut connect().await?, delete.into()).await,
     }
 }
 
@@ -630,7 +594,6 @@ source_v4: "10.0.0.1/32"
 source_v6: "2001:db8:a::1/128"
 services:
   - vip: "192.0.2.1"
-    incarnation: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     module_incarnation: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     ingress: port0
     peers: ["10.0.0.10", "2001:db8:b::11"]
@@ -654,7 +617,6 @@ services:
         let command = UpdateConfigCmd::try_parse_from(["update", "-n", "reverse", "input.yaml"]).unwrap();
         let request = command.request(parsed).unwrap();
         assert!(request.expected_revision.is_empty());
-        assert!(request.retire.is_empty());
         let config = request.config.unwrap();
 
         let source_v4 = config.source_v4.expect("source_v4 must be set");
@@ -672,7 +634,6 @@ services:
         assert_eq!(4, peers[0].addr.len());
         assert_eq!(16, peers[1].addr.len());
         assert_eq!(vec![10, 0, 0, 1], service.locals.as_ref().unwrap().members[0].addr);
-        assert_eq!(vec![0xaa; 32], service.incarnation);
         assert_eq!(vec![0xbb; 32], service.module_incarnation);
         assert_eq!("port0", service.ingress);
         assert_eq!((3, 2), (service.fanout_rate, service.fanout_burst));
@@ -772,7 +733,7 @@ services:
             "é".repeat(32),
         ] {
             assert_matches!(invalid.parse::<Identity>(), Err(_));
-            for byte in ["aa", "bb", "cc"] {
+            for byte in ["bb", "cc", "dd"] {
                 let text = SAMPLE.replace(&byte.repeat(32), &invalid);
                 assert_matches!(serde_yaml::from_str::<UnrdupConfig>(&text), Err(_));
             }
@@ -788,79 +749,21 @@ services:
         }
     }
 
-    /// Verifies that replacement and deletion carry only explicit retirements.
+    /// Only the CP owns removed VIP balances.
     #[test]
-    fn test_expected_revision_and_retirements() {
+    fn test_expected_revision() {
         let revision = "01".repeat(32);
-        let first = "02".repeat(32);
-        let second = "03".repeat(32);
-        let flags: [&str; 8] = [
-            "-n",
-            "reverse",
-            "--expected-revision",
-            &revision,
-            "--retire",
-            &first,
-            "--retire",
-            &second,
-        ];
+        let flags = ["-n", "reverse", "--expected-revision", &revision];
         let update = UpdateConfigCmd::try_parse_from(["update", "input.yaml"].into_iter().chain(flags)).unwrap();
         let request = update.request(serde_yaml::from_str(SAMPLE).unwrap()).unwrap();
         assert_eq!(vec![1; 32], request.expected_revision);
-        assert_eq!(vec![vec![2; 32], vec![3; 32]], request.retire);
         let delete = DeleteConfigCmd::try_parse_from(["delete"].into_iter().chain(flags)).unwrap();
-        let delete = DeleteConfigRequest::try_from(delete).unwrap();
-        assert_eq!(request.expected_revision, delete.expected_revision);
-        assert_eq!(request.retire, delete.retire);
-        let replace = UpdateConfigCmd::try_parse_from([
-            "update",
-            "-n",
-            "reverse",
-            "input.yaml",
-            "--expected-revision",
-            &revision,
-        ])
-        .unwrap();
-        let request = replace.request(serde_yaml::from_str("services: []").unwrap()).unwrap();
-        assert!(request.retire.is_empty());
-    }
-
-    /// Verifies that permanent retirement requires a revision and a unique
-    /// removed identity.
-    #[test]
-    fn test_unsafe_retirement_is_rejected() {
-        let revision = "01".repeat(32);
-        let old = "02".repeat(32);
+        assert_eq!(request.expected_revision, DeleteConfigRequest::from(delete).expected_revision);
         assert_matches!(DeleteConfigCmd::try_parse_from(["delete", "-n", "reverse"]), Err(_));
         assert_matches!(
-            UpdateConfigCmd::try_parse_from(["update", "-n", "reverse", "input.yaml", "--retire", &old]),
+            DeleteConfigCmd::try_parse_from(["delete", "--retire", &revision].into_iter().chain(flags)),
             Err(_)
         );
-        let delete = DeleteConfigCmd::try_parse_from([
-            "delete",
-            "-n",
-            "reverse",
-            "--expected-revision",
-            &revision,
-            "--retire",
-            &old,
-            "--retire",
-            &old,
-        ])
-        .unwrap();
-        assert_matches!(DeleteConfigRequest::try_from(delete), Err(_));
-        let update = UpdateConfigCmd::try_parse_from([
-            "update",
-            "-n",
-            "reverse",
-            "input.yaml",
-            "--expected-revision",
-            &revision,
-            "--retire",
-            &"aa".repeat(32),
-        ])
-        .unwrap();
-        assert_matches!(update.request(serde_yaml::from_str(SAMPLE).unwrap()), Err(_));
     }
 
     /// Verifies that unavailable readings remain absent and worker cells keep
@@ -876,14 +779,14 @@ services:
                 adopted: true,
                 budgets: vec![
                     Budget {
-                        incarnation: vec![0xaa; 32],
+                        vip: Some(IpAddress::from("192.0.2.1".parse::<IpAddr>().unwrap())),
                         available: true,
                         fanout_ready: false,
                         credit_milli: Some(0),
                         last_ms: Some(1234),
                     },
                     Budget {
-                        incarnation: vec![0xbb; 32],
+                        vip: Some(IpAddress::from("192.0.2.2".parse::<IpAddr>().unwrap())),
                         ..Default::default()
                     },
                 ],
@@ -915,7 +818,7 @@ services:
         assert_eq!(Some(u64::MAX), counter["values"][1].as_u64());
         assert_matches!(serde_yaml::from_value::<UnrdupConfig>(document), Err(_));
         let mut invalid = response;
-        invalid.observed.as_mut().unwrap().budgets[1].incarnation.fill(0);
+        invalid.observed.as_mut().unwrap().budgets[1].vip = None;
         assert_matches!(ShowView::try_from(invalid), Err(_));
     }
 }

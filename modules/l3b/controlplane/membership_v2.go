@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"slices"
+	"strings"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -11,12 +12,13 @@ import (
 
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
+	"github.com/yanet-platform/yanet2/modules/l3b/internal/identity"
 )
 
-func (m *ModulePublisher) membership(parent *pb.ObjectRef) *nameInventory {
-	scope := inventoryScope{kind: pb.Kind_KIND_VIRTUAL_SERVICE, parent: string(parent.GetIncarnation())}
+func (m *ModulePublisher) inventoryIndex(kind pb.Kind, parent *pb.ObjectRef) *nameInventory {
+	scope := inventoryScope{kind: kind, parent: string(parent.GetIncarnation())}
 	if m.inventories[scope] == nil {
-		m.inventories[scope] = &nameInventory{Revision: newIdentity()}
+		m.inventories[scope] = &nameInventory{Revision: identity.NewToken()}
 	}
 	return m.inventories[scope]
 }
@@ -51,15 +53,16 @@ func (m *ModulePublisher) confirmMembership(ctx context.Context, g *zone.Generat
 		if !bytes.Equal(page.Accepted.Incarnation, parent.Incarnation) {
 			return nil, status.Error(codes.Aborted, "stale Service incarnation")
 		}
-		inventory := m.membership(parent)
+		inventory := m.inventoryIndex(pb.Kind_KIND_VIRTUAL_SERVICE, parent)
 		if !bytes.Equal(inventory.Revision, binding.MembershipRevision) {
 			return nil, status.Error(codes.Aborted, "stale membership revision")
 		}
-		for _, child := range inventory.Members {
+		for _, row := range inventory.Members {
+			child := row.Ref
 			if err := ctx.Err(); err != nil {
 				return nil, status.FromContextError(err).Err()
 			}
-			if inventory.Retiring[child.Name] {
+			if row.Retiring {
 				continue
 			}
 			page, err := m.pinnedExport(g, pb.Kind_KIND_VIRTUAL_SERVICE, child.Name)
@@ -79,7 +82,7 @@ func (m *ModulePublisher) confirmMembership(ctx context.Context, g *zone.Generat
 			}
 		}
 	}
-	return config, m.policy.CheckModuleSize(config)
+	return config, m.checkModuleSize(config)
 }
 
 // Compaction preserves the adopted links verbatim. Even an unlinked or
@@ -113,11 +116,16 @@ func (m *ModulePublisher) compactExclusions(ctx context.Context, g *zone.Generat
 func (m *ModulePublisher) markRetiring(parent *pb.ObjectRef, name string) {
 	for _, scope := range membershipScopes(pb.Kind_KIND_VIRTUAL_SERVICE, parent) {
 		index := m.inventories[scope]
-		if index.Retiring == nil {
-			index.Retiring = map[string]bool{}
+		pos, found := slices.BinarySearchFunc(index.Members, name, func(row *pb.ObjectSummary, name string) int { return strings.Compare(row.Ref.Name, name) })
+		if !found {
+			m.unavailable.Store(true)
+			return
 		}
-		index.Retiring[name] = true
-		index.Revision = newIdentity()
+		// List readers keep immutable rows after releasing the writer lock.
+		row := proto.CloneOf(index.Members[pos])
+		row.Retiring = true
+		index.Members[pos] = row
+		index.Revision = identity.NewToken()
 	}
 }
 

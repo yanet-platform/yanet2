@@ -64,7 +64,7 @@ func Test_FiveReals_Walkthrough(t *testing.T) {
 	}
 }
 
-// Test_FiveReals_V2Arguments verifies that health reports use the active stream and real incarnation.
+// Test_FiveReals_V2Arguments verifies that publication and administrative updates use the current membership and real incarnation.
 func Test_FiveReals_V2Arguments(t *testing.T) {
 	python, err := exec.LookPath("python3")
 	if err != nil {
@@ -85,7 +85,7 @@ def run(argv):
         return json.dumps(dict(accepted=dict(incarnation='id-l3b-demo='), source='lab', key='http', revision='1', policy_mode='rules', policy_token='acl='))
     if action == 'vs' and subcommand == 'list':
         assert args[args.index('--parent-incarnation') + 1] == 'id-l3b-demo='
-        return json.dumps(dict(complete=True, members=sorted(bindings, key=lambda member: member['name']), retiring=[], membership_revision='rev='))
+        return json.dumps(dict(complete=True, members=sorted(bindings, key=lambda member: member['name']), membership_revision='rev='))
     name = args[args.index('--name') + 1]
     if subcommand == 'create':
         assert args[args.index('--permit') + 1] == name + '=='
@@ -98,7 +98,7 @@ def run(argv):
         elif action == 'vs':
             assert data['parent'] == {'name':'l3b-demo', 'incarnation':'id-l3b-demo='}
             assert len(data['reals']['members']) == 5
-            bindings.append({'name':name, 'incarnation':'id-' + name + '='})
+            bindings.append(dict(name=name, incarnation='id-' + name + '=', token='tok=', retiring=False))
         else:
             assert action == 'module-config' and len(bindings) == 3 and data == dict(services=dict(members=[dict(
                 service=dict(name='l3b-demo', incarnation='id-l3b-demo='), membership_revision='rev=')]))
@@ -112,16 +112,18 @@ with patch('subprocess.check_output', side_effect=run) as calls, patch('demo.hea
         demo.state('l3b-demo', '192.0.2.15', False)
     assert calls.call_count == 11
 
-page = {'vs': {'name':'l3b-demo'}, 'vs_state': {'health_activation_id':'active'}, 'reals':rows}
+rows[0].update(configured_weight=1, assignment_id='assignment', token='fresh', sequence='7')
+page = {'vs': {'name':'l3b-demo'}, 'reals':rows}
 with patch('demo.status', return_value=page), patch('demo.rpc') as rpc, patch('subprocess.check_output') as probe:
-    rpc.side_effect = [{'stream_id':'stream'}, {}]
+    rpc.side_effect = [{'states':rows, 'end':{'complete':True}}, {'results':[{'targets':[{'Outcome':{'Token':'new'}}]}]}]
     probe.return_value = 'real-5 (127.0.0.1:18085)\n'
     demo.health('l3b-demo')
-    opened, submitted = rpc.call_args_list
-    assert opened.args == ('OpenHealthStream',) and opened.kwargs['activation_id'] == 'active'
-    assert submitted.args == ('SubmitHealthView',) and submitted.kwargs['context']['stream_id'] == 'stream'
-    assert submitted.kwargs['checks'][0]['real'] == rows[0]['real']
-    assert submitted.kwargs['checks'][0]['success']
+    listed, submitted = rpc.call_args_list
+    assert listed.args == ('ListRealServerStates',) and listed.kwargs['vs'] == page['vs']
+    assert submitted.args == ('BatchUpdateRealServerState',)
+    target, = submitted.kwargs['groups'][0]['targets']
+    assert target['real'] == rows[0]['real'] and target['expected_token'] == 'fresh'
+    assert target['enabled'] and target['sequence'] == 8 and target['weight'] == 1
 `)
 	command.Dir = "scenarios/l3b-five-reals"
 	if output, err := command.CombinedOutput(); err != nil {
