@@ -7,7 +7,7 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/yanet-platform/yanet2/controlplane/modulebase"
-	mirrorpb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorpb/v1"
+	mirrorfb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorfb/v1"
 )
 
 const moduleType = "mirror"
@@ -39,8 +39,8 @@ func NewMirrorModule(cfg *Config, options ...Option) (*MirrorModule, error) {
 	}
 
 	mirrorService := NewMirrorService(NewBackend(base.NativeAgent()))
-	base.AddService(mirrorpb.MirrorService_ServiceDesc.ServiceName, func(server *grpc.Server) {
-		mirrorpb.RegisterMirrorServiceServer(server, mirrorService)
+	base.AddService(mirrorfb.MirrorService_ServiceDesc.ServiceName, func(server *grpc.Server) {
+		mirrorfb.RegisterMirrorServiceServer(server, mirrorService)
 	})
 
 	return &MirrorModule{Base: base}, nil

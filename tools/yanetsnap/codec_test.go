@@ -13,41 +13,37 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
-	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	mirrorpb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorpb/v1"
+	unrduppb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrduppb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
 )
 
-// mirrorResponse returns the read of a ruleset that covers the forms a
-// document takes: a declared enum, an enum number no build declares, a
-// network and a range.
-func mirrorResponse() *mirrorpb.ShowConfigResponse {
-	return &mirrorpb.ShowConfigResponse{Name: "mirror0", Rules: []*mirrorpb.Rule{{
-		Action: &mirrorpb.Action{Mode: mirrorpb.MirrorMode_OUT},
-		Sources4: []*commonpb.IPv4Network{
-			commonpb.NewIPv4NetworkFrom4(xnetip.MustParseNetwork4("10.0.0.0/8")),
-		},
-		VlanRanges: []*filterpb.VlanRange{{From: 6, To: 6}},
-	}, {
-		Action: &mirrorpb.Action{Mode: mirrorpb.MirrorMode(99)},
-	}}}
+// unrdupResponse covers a network, a port, a declared protocol and an
+// unknown protocol number in one document.
+func unrdupResponse() *unrduppb.ShowConfigResponse {
+	return &unrduppb.ShowConfigResponse{Name: "unrdup0", Config: &unrduppb.Config{
+		SourceV4: commonpb.NewIPv4NetworkFrom4(xnetip.MustParseNetwork4("10.0.0.0/8")),
+		Services: []*unrduppb.Service{{Endpoints: []*unrduppb.Endpoint{
+			{Port: 6, Protocol: unrduppb.Protocol_PROTOCOL_UDP},
+			{Protocol: unrduppb.Protocol(99)},
+		}}},
+	}}
 }
 
 // Test_Encode_DocumentForm verifies that a document spells a declared enum
 // by its name, an enum number no build declares as the number, and a
 // network as its text, with one member per line.
 func Test_Encode_DocumentForm(t *testing.T) {
-	document, err := yanetsnap.Encode(mirrorResponse())
+	document, err := yanetsnap.Encode(unrdupResponse())
 	require.NoError(t, err)
 
 	for _, fragment := range []string{
-		"{\n  \"name\": \"mirror0\",\n  \"rules\": [",
-		"\"mode\": \"OUT\"",
-		"\"mode\": 99",
-		"\"sources4\": [\n        \"10.0.0.0/8\"",
-		"\"from\": 6",
+		"{\n  \"name\": \"unrdup0\",\n  \"config\": {",
+		"\"protocol\": \"PROTOCOL_UDP\"",
+		"\"protocol\": 99",
+		"\"source_v4\": \"10.0.0.0/8\"",
+		"\"port\": 6",
 	} {
 		require.Contains(t, string(document), fragment)
 	}
@@ -57,22 +53,22 @@ func Test_Encode_DocumentForm(t *testing.T) {
 // Test_EncodeCompact_SingleLine verifies that the compact form holds the
 // same members on one line.
 func Test_EncodeCompact_SingleLine(t *testing.T) {
-	document, err := yanetsnap.EncodeCompact(mirrorResponse())
+	document, err := yanetsnap.EncodeCompact(unrdupResponse())
 	require.NoError(t, err)
 
 	lines := strings.Split(strings.TrimSpace(string(document)), "\n")
 	require.Len(t, lines, 1)
-	require.Contains(t, lines[0], `"mode":"OUT"`)
-	require.Contains(t, lines[0], `"sources4":["10.0.0.0/8"]`)
+	require.Contains(t, lines[0], `"protocol":"PROTOCOL_UDP"`)
+	require.Contains(t, lines[0], `"source_v4":"10.0.0.0/8"`)
 }
 
 // Test_RoundTrip_Message verifies that a document reads back as the
-// message it was written from, in both layouts, for a ruleset and for a
+// message it was written from, in both layouts, for a config and for a
 // message that keeps its address family in a oneof.
 func Test_RoundTrip_Message(t *testing.T) {
 	prefix, err := commonpb.NewIPPrefixFromPrefix(netip.MustParsePrefix("10.1.2.0/24"))
 	require.NoError(t, err)
-	messages := []proto.Message{mirrorResponse(), prefix}
+	messages := []proto.Message{unrdupResponse(), prefix}
 	for _, message := range messages {
 		for _, encode := range []func(proto.Message) ([]byte, error){yanetsnap.Encode, yanetsnap.EncodeCompact} {
 			document, err := encode(message)
@@ -89,11 +85,11 @@ func Test_RoundTrip_Message(t *testing.T) {
 // which the Go encoder and the decoder refuse, is an empty object both
 // ways and takes no member.
 func Test_RoundTrip_FieldlessMessage(t *testing.T) {
-	document, err := yanetsnap.Encode(&mirrorpb.UpdateConfigResponse{})
+	document, err := yanetsnap.Encode(&unrduppb.UpdateConfigResponse{})
 	require.NoError(t, err)
 	require.Equal(t, "{}", strings.TrimSpace(string(document)))
 
-	target := &mirrorpb.UpdateConfigResponse{}
+	target := &unrduppb.UpdateConfigResponse{}
 	require.NoError(t, yanetsnap.Decode([]byte(`{}`), target))
 	require.ErrorContains(t, yanetsnap.Decode([]byte(`{"member": 1}`), target), "takes an empty object")
 }
@@ -105,40 +101,40 @@ func Test_Decode_Enum(t *testing.T) {
 	cases := []struct {
 		name      string
 		document  string
-		want      mirrorpb.MirrorMode
+		want      unrduppb.Protocol
 		wantError string
 	}{
 		{
 			name:     "declared name",
-			document: `{"rules": [{"action": {"mode": "IN"}}]}`,
-			want:     mirrorpb.MirrorMode_IN,
+			document: `{"protocol": "PROTOCOL_TCP"}`,
+			want:     unrduppb.Protocol_PROTOCOL_TCP,
 		},
 		{
 			name:     "number",
-			document: `{"rules": [{"action": {"mode": 2}}]}`,
-			want:     mirrorpb.MirrorMode_OUT,
+			document: `{"protocol": 2}`,
+			want:     unrduppb.Protocol_PROTOCOL_UDP,
 		},
 		{
 			name:     "number no build declares",
-			document: `{"rules": [{"action": {"mode": 77}}]}`,
-			want:     mirrorpb.MirrorMode(77),
+			document: `{"protocol": 77}`,
+			want:     unrduppb.Protocol(77),
 		},
 		{
 			name:      "misspelled name",
-			document:  `{"rules": [{"action": {"mode": "NOPE"}}]}`,
+			document:  `{"protocol": "NOPE"}`,
 			wantError: `"NOPE" is not a value of`,
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			target := &mirrorpb.ShowConfigResponse{}
+			target := &unrduppb.Endpoint{}
 			err := yanetsnap.Decode([]byte(tc.document), target)
 			if tc.wantError != "" {
 				require.ErrorContains(t, err, tc.wantError)
 				return
 			}
 			require.NoError(t, err)
-			require.Equal(t, tc.want, target.GetRules()[0].GetAction().GetMode())
+			require.Equal(t, tc.want, target.GetProtocol())
 		})
 	}
 }
@@ -146,17 +142,13 @@ func Test_Decode_Enum(t *testing.T) {
 // Test_Decode_UnknownMember verifies that a member the type does not
 // declare fails the read and names its place in the document.
 func Test_Decode_UnknownMember(t *testing.T) {
-	err := yanetsnap.Decode([]byte(`{"name": "mirror0", "rules": [{"nmae": "vlan100"}]}`), &mirrorpb.ShowConfigResponse{})
-	require.ErrorContains(t, err, `unknown object member name "nmae" within "/rules/0"`)
+	err := yanetsnap.Decode([]byte(`{"name": "unrdup0", "config": {"services": [{"nmae": "server"}]}}`), &unrduppb.ShowConfigResponse{})
+	require.ErrorContains(t, err, `unknown object member name "nmae" within "/config/services/0"`)
 }
 
 // Test_Writer_Capture_StoresNormalizedNetwork verifies that a network the
 // gateway holds with host bits is stored masked, as its text spells it,
 // and reads back masked from the snapshot.
-//
-// The access control keeps a network as it was written, and the document
-// of a network is its text, so the host bits cannot be spelled; the
-// dataplane masks them the same way.
 func Test_Writer_Capture_StoresNormalizedNetwork(t *testing.T) {
 	directory := filepath.Join(t.TempDir(), "snapshot")
 	writer, err := yanetsnap.NewWriter(directory, "test")
@@ -168,16 +160,16 @@ func Test_Writer_Capture_StoresNormalizedNetwork(t *testing.T) {
 		Addr: &commonpb.IPv4Address{Addr: 0x0a010203},
 		Mask: &commonpb.IPv4Address{Addr: 0xffffff00},
 	}
-	message := &mirrorpb.ShowConfigResponse{Name: "mirror0", Rules: []*mirrorpb.Rule{{Sources4: []*commonpb.IPv4Network{network}}}}
+	message := &unrduppb.ShowConfigResponse{Name: "unrdup0", Config: &unrduppb.Config{SourceV4: network}}
 	require.NoError(t, writer.Capture(yanetsnap.Entry{
-		Kind: yanetsnap.KindConfig, Type: "mirror", Name: "mirror0", Path: "configs/mirror/mirror0.json",
+		Kind: yanetsnap.KindConfig, Type: "unrdup", Name: "unrdup0", Path: "configs/unrdup/unrdup0.json",
 	}, message))
 	_, err = writer.Finish()
 	require.NoError(t, err)
 
 	snapshot, err := yanetsnap.Load(directory)
 	require.NoError(t, err)
-	stored := snapshot.ConfigResponse("mirror", "mirror0").(*mirrorpb.ShowConfigResponse).GetRules()[0].GetSources4()[0]
+	stored := snapshot.ConfigResponse("unrdup", "unrdup0").(*unrduppb.ShowConfigResponse).GetConfig().GetSourceV4()
 	require.Equal(t, uint32(0x0a010200), stored.GetAddr().GetAddr())
 	require.Equal(t, uint32(0xffffff00), stored.GetMask().GetAddr())
 }
@@ -189,10 +181,10 @@ func Test_Writer_Capture_RefusesWhatDoesNotEncode(t *testing.T) {
 	writer, err := yanetsnap.NewWriter(directory, "test")
 	require.NoError(t, err)
 
-	entry := yanetsnap.Entry{Kind: yanetsnap.KindConfig, Type: "mirror", Name: "mirror0", Path: "configs/mirror/mirror0.json"}
-	message := &mirrorpb.ShowConfigResponse{Rules: []*mirrorpb.Rule{{Sources4: []*commonpb.IPv4Network{{}}}}}
+	entry := yanetsnap.Entry{Kind: yanetsnap.KindConfig, Type: "unrdup", Name: "unrdup0", Path: "configs/unrdup/unrdup0.json"}
+	message := &unrduppb.ShowConfigResponse{Config: &unrduppb.Config{SourceV4: &commonpb.IPv4Network{}}}
 	err = writer.Capture(entry, message)
-	require.ErrorContains(t, err, "config mirror/mirror0: encode")
+	require.ErrorContains(t, err, "config unrdup/unrdup0: encode")
 	manifest, err := writer.Finish()
 	require.NoError(t, err)
 	require.Empty(t, manifest.Files)
@@ -201,17 +193,17 @@ func Test_Writer_Capture_RefusesWhatDoesNotEncode(t *testing.T) {
 }
 
 // Test_Encode_KeepsASetEmptyMessage verifies that an explicitly present
-// empty action survives JSON encoding and decoding.
+// empty config survives JSON encoding and decoding.
 func Test_Encode_KeepsASetEmptyMessage(t *testing.T) {
-	message := &mirrorpb.Rule{Action: &mirrorpb.Action{}}
+	message := &unrduppb.ShowConfigResponse{Config: &unrduppb.Config{}}
 
 	document, err := yanetsnap.Encode(message)
 	require.NoError(t, err)
-	require.Equal(t, "{\n  \"action\": {}\n}", string(document))
+	require.Equal(t, "{\n  \"config\": {}\n}", string(document))
 
-	fresh := &mirrorpb.Rule{}
+	fresh := &unrduppb.ShowConfigResponse{}
 	require.NoError(t, yanetsnap.Decode(document, fresh))
-	require.NotNil(t, fresh.GetAction())
+	require.NotNil(t, fresh.GetConfig())
 	require.True(t, proto.Equal(message, fresh))
 }
 
@@ -241,7 +233,7 @@ func Test_Writer_Capture_RefusesAFieldThisBuildDoesNotKnow(t *testing.T) {
 		{
 			name: "at the top",
 			message: func(t *testing.T) proto.Message {
-				response := &mirrorpb.ShowConfigResponse{Name: "mirror0"}
+				response := &unrduppb.ShowConfigResponse{Name: "unrdup0"}
 				withUnknownField(t, response)
 				return response
 			},
@@ -249,9 +241,9 @@ func Test_Writer_Capture_RefusesAFieldThisBuildDoesNotKnow(t *testing.T) {
 		{
 			name: "inside a list",
 			message: func(t *testing.T) proto.Message {
-				rule := &mirrorpb.Rule{}
-				withUnknownField(t, rule)
-				return &mirrorpb.ShowConfigResponse{Name: "mirror0", Rules: []*mirrorpb.Rule{rule}}
+				service := &unrduppb.Service{}
+				withUnknownField(t, service)
+				return &unrduppb.ShowConfigResponse{Name: "unrdup0", Config: &unrduppb.Config{Services: []*unrduppb.Service{service}}}
 			},
 		},
 		{
@@ -262,9 +254,9 @@ func Test_Writer_Capture_RefusesAFieldThisBuildDoesNotKnow(t *testing.T) {
 					Mask: &commonpb.IPv4Address{Addr: 0xffffff00},
 				}
 				withUnknownField(t, network)
-				return &mirrorpb.ShowConfigResponse{
-					Name:  "mirror0",
-					Rules: []*mirrorpb.Rule{{Sources4: []*commonpb.IPv4Network{network}}},
+				return &unrduppb.ShowConfigResponse{
+					Name:   "unrdup0",
+					Config: &unrduppb.Config{SourceV4: network},
 				}
 			},
 		},
@@ -274,11 +266,11 @@ func Test_Writer_Capture_RefusesAFieldThisBuildDoesNotKnow(t *testing.T) {
 			directory := t.TempDir()
 			writer, err := yanetsnap.NewWriter(directory, "test")
 			require.NoError(t, err)
-			entry := yanetsnap.Entry{Kind: yanetsnap.KindConfig, Type: "mirror", Name: "mirror0", Path: "configs/mirror/mirror0.json"}
+			entry := yanetsnap.Entry{Kind: yanetsnap.KindConfig, Type: "unrdup", Name: "unrdup0", Path: "configs/unrdup/unrdup0.json"}
 
 			err = writer.Capture(entry, tc.message(t))
 
-			require.ErrorContains(t, err, "config mirror/mirror0: encode: the document does not read back as the same message")
+			require.ErrorContains(t, err, "config unrdup/unrdup0: encode: the document does not read back as the same message")
 			manifest, err := writer.Finish()
 			require.NoError(t, err)
 			require.Empty(t, manifest.Files)

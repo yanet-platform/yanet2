@@ -7,7 +7,6 @@ package main
 // set its instance entry names, with no bundle of its own. The fwstate
 // and fwstate map packages are not linked here.
 import (
-	_ "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorpb/v1"
 	_ "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64pb/v1"
 	_ "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
 	_ "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"

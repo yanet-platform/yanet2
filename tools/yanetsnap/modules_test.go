@@ -9,7 +9,7 @@ import (
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
 	fwstatepb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
-	mirrorpb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorpb/v1"
+	unrduppb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrduppb/v1"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
 )
@@ -18,11 +18,11 @@ import (
 // every member its read returned and the name of the object, so what the
 // dataplane compiles is what the gateway was captured holding.
 func Test_WriteRequest_CopiesWhatTheReadHolds(t *testing.T) {
-	rules := []*mirrorpb.Rule{{VlanRanges: []*filterpb.VlanRange{{From: 100, To: 200}}}}
-	response := &mirrorpb.ShowConfigResponse{Rules: rules}
-	request, err := yanetsnap.WriteRequest(response, &mirrorpb.UpdateConfigRequest{}, "name", "mirror0")
+	config := &unrduppb.Config{Services: []*unrduppb.Service{{Endpoints: []*unrduppb.Endpoint{{Port: 100}}}}}
+	response := &unrduppb.ShowConfigResponse{Config: config}
+	request, err := yanetsnap.WriteRequest(response, &unrduppb.UpdateConfigRequest{}, "name", "unrdup0")
 	require.NoError(t, err)
-	expected := &mirrorpb.UpdateConfigRequest{Name: "mirror0", Rules: rules}
+	expected := &unrduppb.UpdateConfigRequest{Name: "unrdup0", Config: config}
 	require.True(t, proto.Equal(expected, request))
 }
 

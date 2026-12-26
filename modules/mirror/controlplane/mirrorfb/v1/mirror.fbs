@@ -1,0 +1,58 @@
+include "common/filterfb/v1/filter.fbs";
+include "common/commonfb/v1/ipv4network.fbs";
+include "common/commonfb/v1/ipv6network.fbs";
+
+namespace modules.mirror.controlplane.mirrorfb.v1;
+
+attribute "yaml_network_string";
+
+enum MirrorMode:int { NONE, IN, OUT }
+
+table Action {
+  target:string;
+  mode:MirrorMode;
+  counter:string;
+}
+
+/// Rules run in document order. An empty device list selects every device.
+/// IPv4 masks must be contiguous and IPv6 masks must be bi-contiguous.
+table Rule {
+  action:Action;
+  devices:[common.filterfb.v1.Device];
+  vlan_ranges:[common.filterfb.v1.VlanRange];
+  sources4:[common.commonfb.v1.IPv4Network] (yaml_network_string);
+  sources6:[common.commonfb.v1.IPv6Network] (yaml_network_string);
+  destinations4:[common.commonfb.v1.IPv4Network] (yaml_network_string);
+  destinations6:[common.commonfb.v1.IPv6Network] (yaml_network_string);
+}
+
+table ListConfigsRequest {}
+
+table ListConfigsResponse { configs:[string]; }
+
+table ShowConfigRequest { name:string; }
+
+/// Keep the same slots as the update so reads and replay can share its bytes.
+table ShowConfigResponse {
+  name:string;
+  rules:[Rule];
+}
+
+/// Each update contains at least one rule, with an action on every rule.
+table UpdateConfigRequest {
+  name:string;
+  rules:[Rule];
+}
+
+table UpdateConfigResponse {}
+
+table DeleteConfigRequest { name:string; }
+
+table DeleteConfigResponse {}
+
+rpc_service MirrorService {
+  ListConfigs(ListConfigsRequest):ListConfigsResponse;
+  ShowConfig(ShowConfigRequest):ShowConfigResponse;
+  UpdateConfig(UpdateConfigRequest):UpdateConfigResponse;
+  DeleteConfig(DeleteConfigRequest):DeleteConfigResponse;
+}

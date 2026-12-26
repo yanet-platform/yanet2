@@ -22,6 +22,7 @@ import (
 	dscpfb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpfb/v1"
 	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
 	fwstatepb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
+	mirrorfb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorfb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
 )
@@ -75,6 +76,32 @@ func (m *binaryForward) UpdateConfig(
 	return xgrpc.TakeFlatBuffer[forwardfb.UpdateConfigResponse](builder), nil
 }
 
+// binaryMirror echoes a rule with an empty counter and records replays.
+type binaryMirror struct {
+	mirrorfb.UnimplementedMirrorServiceServer
+	writes chan<- string
+}
+
+func (m *binaryMirror) ShowConfig(
+	ctx context.Context, request *mirrorfb.ShowConfigRequest,
+) (*xgrpc.FlatBuffer[mirrorfb.ShowConfigResponse], error) {
+	builder := flatbuffers.NewBuilder(128)
+	response := mirrorfb.ShowConfigResponseT{Name: string(request.Name()), Rules: []*mirrorfb.RuleT{
+		{Action: &mirrorfb.ActionT{Target: "port1", Mode: mirrorfb.MirrorModeIN}},
+	}}
+	builder.Finish(response.Pack(builder))
+	return xgrpc.TakeFlatBuffer[mirrorfb.ShowConfigResponse](builder), nil
+}
+
+func (m *binaryMirror) UpdateConfig(
+	ctx context.Context, request *mirrorfb.UpdateConfigRequest,
+) (*xgrpc.FlatBuffer[mirrorfb.UpdateConfigResponse], error) {
+	m.writes <- string(request.Table().Bytes)
+	builder := flatbuffers.NewBuilder(32)
+	builder.Finish((&mirrorfb.UpdateConfigResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[mirrorfb.UpdateConfigResponse](builder), nil
+}
+
 // snapshotFWState records the map link that must precede the ACL update.
 type snapshotFWState struct {
 	fwstatepb.UnimplementedFWStateServiceServer
@@ -119,7 +146,8 @@ func aclImage(name string, action aclfb.ActionKind) []byte {
 func Test_FlatBuffers_MixedSnapshot(t *testing.T) {
 	inspected := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
 		CpConfigs: []*ynfb.CPConfigInfoT{
-			{Type: "acl", Name: "edge"}, {Type: "forward", Name: "out"}, {Type: "fwstate", Name: "fw"},
+			{Type: "acl", Name: "edge"}, {Type: "forward", Name: "out"},
+			{Type: "mirror", Name: "copy"}, {Type: "fwstate", Name: "fw"},
 		},
 	}}
 	image := aclImage("edge", aclfb.ActionKindDeny)
@@ -127,6 +155,7 @@ func Test_FlatBuffers_MixedSnapshot(t *testing.T) {
 	connection := dialFake(t, inspected, func(server *grpc.Server) {
 		aclfb.RegisterACLServiceServer(server, &binaryACL{data: image, writes: writes})
 		forwardfb.RegisterForwardServiceServer(server, &binaryForward{writes: writes})
+		mirrorfb.RegisterMirrorServiceServer(server, &binaryMirror{writes: writes})
 		fwstatepb.RegisterFWStateServiceServer(server, &snapshotFWState{writes: writes})
 	})
 	directory := t.TempDir()
@@ -141,6 +170,8 @@ func Test_FlatBuffers_MixedSnapshot(t *testing.T) {
 	forwardPath := filepath.Join(directory, "configs/forward/out.fb")
 	forwardImage, err := os.ReadFile(forwardPath)
 	require.NoError(t, err)
+	mirrorImage, err := os.ReadFile(filepath.Join(directory, "configs/mirror/copy.fb"))
+	require.NoError(t, err)
 	document, err := os.ReadFile(filepath.Join(directory, "configs/fwstate/fw.json"))
 	require.NoError(t, err)
 	require.JSONEq(t, `{"name":"fw","map_name_v4":"state4"}`, string(document))
@@ -152,11 +183,12 @@ func Test_FlatBuffers_MixedSnapshot(t *testing.T) {
 	for range 2 {
 		report, err := snapshot.Restore(t.Context(), connection, yanetsnap.RestoreOptions{})
 		require.NoError(t, err)
-		require.Equal(t, 3, report.Applied)
-		require.Len(t, writes, 3)
+		require.Equal(t, 4, report.Applied)
+		require.Len(t, writes, 4)
 		require.Equal(t, "fw/state4", <-writes)
 		require.Equal(t, image, []byte(<-writes))
 		require.Equal(t, forwardImage, []byte(<-writes))
+		require.Equal(t, mirrorImage, []byte(<-writes))
 	}
 	var config ynfb.CPConfigInfo
 	require.True(t, snapshot.Instance.CpConfigs(&config, 0))

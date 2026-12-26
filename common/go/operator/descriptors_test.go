@@ -14,13 +14,13 @@ import (
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/operator"
-	mirrorpb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorpb/v1"
+	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 )
 
-// mirrorFile returns a linked service descriptor with imports.
-func mirrorFile() *descriptorpb.FileDescriptorProto {
+// routeMPLSFile returns a linked service descriptor with imports.
+func routeMPLSFile() *descriptorpb.FileDescriptorProto {
 	return protodesc.ToFileDescriptorProto(
-		(&mirrorpb.UpdateConfigRequest{}).ProtoReflect().Descriptor().ParentFile(),
+		(&routemplspb.CreateConfigRequest{}).ProtoReflect().Descriptor().ParentFile(),
 	)
 }
 
@@ -39,27 +39,27 @@ func writeDescriptorSet(t *testing.T, files ...*descriptorpb.FileDescriptorProto
 // written without its imports resolves them among the linked files, and
 // that its method takes a dynamic request of the set's type.
 func Test_LoadDescriptorSet_ResolvesImportsAmongLinkedFiles(t *testing.T) {
-	files, err := operator.LoadDescriptorSet(writeDescriptorSet(t, mirrorFile()))
+	files, err := operator.LoadDescriptorSet(writeDescriptorSet(t, routeMPLSFile()))
 	require.NoError(t, err)
 
-	request, err := operator.NewMethodRequest(mirrorpb.MirrorService_UpdateConfig_FullMethodName, files)
+	request, err := operator.NewMethodRequest(routemplspb.RouteMPLSService_CreateConfig_FullMethodName, files)
 	require.NoError(t, err)
 	dynamic, ok := request.(*dynamicpb.Message)
 	require.True(t, ok, "got %T", request)
 	require.Equal(
-		t, protoreflect.FullName("modules.mirror.controlplane.mirrorpb.v1.UpdateConfigRequest"), dynamic.Descriptor().FullName(),
+		t, protoreflect.FullName("modules.route_mpls.controlplane.routemplspb.v1.CreateConfigRequest"), dynamic.Descriptor().FullName(),
 	)
 }
 
 // Test_LoadDescriptorSet_PrefersFilesOfTheSet verifies that an import the
 // set holds is taken from the set, not from the linked files.
 func Test_LoadDescriptorSet_PrefersFilesOfTheSet(t *testing.T) {
-	mirror := mirrorFile()
-	linked := (&mirrorpb.UpdateConfigRequest{}).ProtoReflect().Descriptor().ParentFile().Imports().Get(0)
+	module := routeMPLSFile()
+	linked := (&routemplspb.CreateConfigRequest{}).ProtoReflect().Descriptor().ParentFile().Imports().Get(0)
 	imported := protodesc.ToFileDescriptorProto(linked.FileDescriptor)
 	imported.MessageType = append(imported.MessageType, &descriptorpb.DescriptorProto{Name: new("SetOnly")})
 
-	files, err := operator.LoadDescriptorSet(writeDescriptorSet(t, mirror, imported))
+	files, err := operator.LoadDescriptorSet(writeDescriptorSet(t, module, imported))
 	require.NoError(t, err)
 
 	_, err = files.FindDescriptorByName(protoreflect.FullName(imported.GetPackage() + ".SetOnly"))
@@ -104,18 +104,18 @@ func Test_NewMethodRequest_RejectsServiceOutsideTheSet(t *testing.T) {
 	files, err := operator.LoadDescriptorSet(writeDescriptorSet(t, common))
 	require.NoError(t, err)
 
-	_, err = operator.NewMethodRequest(mirrorpb.MirrorService_UpdateConfig_FullMethodName, files)
+	_, err = operator.NewMethodRequest(routemplspb.RouteMPLSService_CreateConfig_FullMethodName, files)
 
-	require.ErrorContains(t, err, `service "modules.mirror.controlplane.mirrorpb.v1.MirrorService" is not in the descriptor set`)
+	require.ErrorContains(t, err, `service "modules.route_mpls.controlplane.routemplspb.v1.RouteMPLSService" is not in the descriptor set`)
 }
 
 // Test_StaticModuleOperator_PushesThroughDescriptorSet verifies that a
 // target resolved in a set sends its dynamic request as given, its reply
 // read into a dynamic message.
 func Test_StaticModuleOperator_PushesThroughDescriptorSet(t *testing.T) {
-	files, err := operator.LoadDescriptorSet(writeDescriptorSet(t, mirrorFile()))
+	files, err := operator.LoadDescriptorSet(writeDescriptorSet(t, routeMPLSFile()))
 	require.NoError(t, err)
-	target := mirrorTarget("fn:one")
+	target := routeMPLSTarget("fn:one")
 	want := target.Request
 	request, err := operator.NewMethodRequest(target.Method, files)
 	require.NoError(t, err)

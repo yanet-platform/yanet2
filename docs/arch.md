@@ -237,6 +237,23 @@ published rules and counters. Recapture [snapshots](../tools/README.md)
 containing `configs/forward/*.json`. Keep the old binaries, operator
 configuration and snapshots together for rollback.
 
+## Upgrading Mirror clients
+
+Upgrade the control plane, gateway, generic operator, CLI and
+snapshot tools together. Replace `modules.mirror.controlplane.mirrorpb.v1.MirrorService`
+with `modules.mirror.controlplane.mirrorfb.v1.MirrorService` in clients,
+access policies and generic operator method paths.
+[All four methods](../modules/mirror/controlplane/mirrorfb/v1/mirror.fbs)
+use `application/grpc+flatbuffers` over gRPC and `application/flatbuffers`
+over HTTP. Use the built-in schema or replace an external descriptor set
+with the matching `mirror.bfbs`. The [rule documents](../modules/mirror/README.md)
+keep their YAML and JSON format.
+
+Run `ync mirror list` and `ync mirror show --name <name>` to check the
+published rules and their order. Recapture [snapshots](../tools/README.md)
+containing `configs/mirror/*.json`. Keep the old binaries, operator
+configuration and snapshots together for rollback.
+
 ## Rebuilding Go clients
 
 When rebuilding an existing checkout, remove the obsolete Go bindings
@@ -262,6 +279,7 @@ rm -f modules/blackhole/controlplane/blackholepb/v1/blackhole.pb.go modules/blac
 rm -f modules/decap/controlplane/decappb/v1/decap.pb.go modules/decap/controlplane/decappb/v1/decap_grpc.pb.go
 rm -f modules/dscp/controlplane/dscppb/v1/dscp.pb.go modules/dscp/controlplane/dscppb/v1/dscp_grpc.pb.go
 rm -f modules/forward/controlplane/forwardpb/v1/forward.pb.go modules/forward/controlplane/forwardpb/v1/forward_grpc.pb.go
+rm -f modules/mirror/controlplane/mirrorpb/v1/mirror.pb.go modules/mirror/controlplane/mirrorpb/v1/mirror_grpc.pb.go
 rm -f operators/pipeline/operatorpb/v1/operator.pb.go operators/pipeline/operatorpb/v1/operator_grpc.pb.go
 make proto-go flatbuffers-go
 ```

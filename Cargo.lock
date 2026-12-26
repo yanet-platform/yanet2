@@ -2819,6 +2819,7 @@ dependencies = [
  "tonic",
  "yanet-cli",
  "yanet-cli-build",
+ "yanet-filter",
 ]
 
 [[package]]
@@ -2947,14 +2948,15 @@ version = "0.8.0"
 dependencies = [
  "clap",
  "clap_complete",
- "prost",
+ "flatbuffers 26.12.11",
+ "netip",
  "serde",
+ "serde_json",
  "serde_yaml",
  "tonic",
  "yanet-cli",
  "yanet-cli-build",
- "yanet-commonpb",
- "yanet-filterpb",
+ "yanet-filter",
 ]
 
 [[package]]
@@ -3174,6 +3176,15 @@ dependencies = [
  "serde_json",
  "tonic",
  "tonic-prost-build",
+]
+
+[[package]]
+name = "yanet-filter"
+version = "0.8.0"
+dependencies = [
+ "netip",
+ "serde",
+ "serde_yaml",
 ]
 
 [[package]]

@@ -32,15 +32,15 @@ breaking:
     # under the gate.
     RPC_NO_DELETE:
       - modules/pdump/controlplane/pdumppb/v1/pdump.proto
-    # Remove these exceptions once the Forward migration reaches the base.
+    # Remove these exceptions once the Mirror migration reaches the base.
     PACKAGE_NO_DELETE:
-      - modules/forward/controlplane/forwardpb/v1/forward.proto
+      - modules/mirror/controlplane/mirrorpb/v1/mirror.proto
     PACKAGE_ENUM_NO_DELETE:
-      - modules/forward/controlplane/forwardpb/v1/forward.proto
+      - modules/mirror/controlplane/mirrorpb/v1/mirror.proto
     PACKAGE_SERVICE_NO_DELETE:
-      - modules/forward/controlplane/forwardpb/v1/forward.proto
+      - modules/mirror/controlplane/mirrorpb/v1/mirror.proto
     PACKAGE_MESSAGE_NO_DELETE:
-      - modules/forward/controlplane/forwardpb/v1/forward.proto
+      - modules/mirror/controlplane/mirrorpb/v1/mirror.proto
       - modules/pdump/controlplane/pdumppb/v1/pdump.proto
       # FeedRIB replaces single-route updates with batches.
       - operators/route/operatorpb/v1/route.proto

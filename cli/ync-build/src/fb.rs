@@ -46,8 +46,9 @@ impl FlatBuffers {
     /// structs. Use fully qualified schema names.
     ///
     /// The client crate supplies serde, the FlatBuffers serialize feature and
-    /// any enum mappings. Absent strings and vectors serialize as empty
-    /// values and absent tables as null.
+    /// any enum mappings. Networks marked with `yaml_network_string` need a
+    /// client-provided string serializer. Absent strings and vectors serialize
+    /// as empty values and absent tables as null.
     pub fn serialize(self, roots: &'static [&'static str]) -> Self {
         Self { serialize: roots, ..self }
     }
@@ -202,7 +203,13 @@ fn serializers(schema: Schema<'_>, roots: &[&str], buf: &mut String) -> Result<(
             let name = field.name();
             let accessor = if name == "type" { "type_" } else { name };
             let ty = field.type_();
-            if ty.base_type() == BaseType::Obj || ty.element() == BaseType::Obj {
+            if (ty.base_type() == BaseType::Obj || ty.element() == BaseType::Obj)
+                && !field
+                    .attributes()
+                    .into_iter()
+                    .flatten()
+                    .any(|attr| attr.key() == "yaml_network_string")
+            {
                 pending.push(objects.get(ty.index() as usize));
             }
             let default = match ty.base_type() {

@@ -21,8 +21,17 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
+	mirrorfb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorfb/v1"
 	"github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorshm"
 )
+
+// Test_MirrorRule_WireModes verifies that the wire directions match the
+// native builder's modes.
+func Test_MirrorRule_WireModes(t *testing.T) {
+	require.Equal(t, mirrorshm.ModeNone, mirrorshm.MirrorMode(mirrorfb.MirrorModeNONE))
+	require.Equal(t, mirrorshm.ModeIn, mirrorshm.MirrorMode(mirrorfb.MirrorModeIN))
+	require.Equal(t, mirrorshm.ModeOut, mirrorshm.MirrorMode(mirrorfb.MirrorModeOUT))
+}
 
 // The networks the rules of the tests match.
 var (

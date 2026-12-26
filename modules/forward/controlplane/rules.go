@@ -1,9 +1,7 @@
 package forward
 
 import (
-	"encoding/binary"
 	"fmt"
-	"net/netip"
 	"slices"
 	"strings"
 
@@ -178,27 +176,15 @@ func (m *ruleReader) ipv4(
 	forwardfb.RuleStartSources4Vector(m.builder, len(networks))
 	for idx := range slices.Backward(networks) {
 		read(&m.network4, idx)
-		var address, mask commonfb.IPv4Address
-		m.network4.Addr(&address)
-		m.network4.Mask(&mask)
-		network, err := xnetip.Network4From(address4(address.Addr()), address4(mask.Addr()))
+		block, err := m.network4.ToContiguous()
 		if err != nil {
 			return 0, fmt.Errorf("network %d: %w", idx, err)
 		}
-		block, ok := xnetip.ContiguousFrom(network)
-		if !ok {
-			return 0, fmt.Errorf("network %d: mask must be contiguous", idx)
-		}
 		networks[idx] = block
+		address, mask := m.network4.Addr(nil), m.network4.Mask(nil)
 		commonfb.CreateIPv4Network(m.builder, address.Addr(), mask.Addr())
 	}
 	return m.builder.EndVector(len(networks)), nil
-}
-
-func address4(value uint32) netip.Addr {
-	var data [4]byte
-	binary.BigEndian.PutUint32(data[:], value)
-	return netip.AddrFrom4(data)
 }
 
 func (m *ruleReader) ipv6(
@@ -210,26 +196,13 @@ func (m *ruleReader) ipv6(
 	forwardfb.RuleStartSources6Vector(m.builder, len(networks))
 	for idx := range slices.Backward(networks) {
 		read(&m.network6, idx)
-		var address, mask commonfb.IPv6Address
-		m.network6.Addr(&address)
-		m.network6.Mask(&mask)
-		network, err := xnetip.Network6From(address6(&address), address6(&mask))
+		block, err := m.network6.ToBiContiguous()
 		if err != nil {
 			return 0, fmt.Errorf("network %d: %w", idx, err)
 		}
-		block, ok := xnetip.BiContiguousFrom6(network)
-		if !ok {
-			return 0, fmt.Errorf("network %d: mask must be bi-contiguous", idx)
-		}
 		networks[idx] = block
+		address, mask := m.network6.Addr(nil), m.network6.Mask(nil)
 		commonfb.CreateIPv6Network(m.builder, address.Hi(), address.Lo(), mask.Hi(), mask.Lo())
 	}
 	return m.builder.EndVector(len(networks)), nil
-}
-
-func address6(value *commonfb.IPv6Address) netip.Addr {
-	var data [16]byte
-	binary.BigEndian.PutUint64(data[:], value.Hi())
-	binary.BigEndian.PutUint64(data[8:], value.Lo())
-	return netip.AddrFrom16(data)
 }

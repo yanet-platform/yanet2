@@ -35,6 +35,7 @@ import (
 	decapfb "github.com/yanet-platform/yanet2/modules/decap/controlplane/decapfb/v1"
 	dscpfb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpfb/v1"
 	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
+	mirrorfb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorfb/v1"
 	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 	"github.com/yanet-platform/yanet2/operators/generic/operator"
 
@@ -842,6 +843,25 @@ func Test_NewOperator_ForwardInvalidRule(t *testing.T) {
 			require.ErrorContains(t, err, tc.field)
 		})
 	}
+}
+
+// Test_NewOperator_MirrorNetworks verifies that all four network fields
+// in the linked schema accept the text printed by the CLI.
+func Test_NewOperator_MirrorNetworks(t *testing.T) {
+	path := writeModuleConfig(t, `
+rules:
+  - action: {target: port1, mode: OUT}
+    devices: [{name: port0}]
+    vlan_ranges: [{from: 0, to: 4095}]
+    sources4: [192.0.2.0/24]
+    sources6: ["2001:db8::/ffff:ffff:ffff:0:ffff::"]
+    destinations4: [0.0.0.0/0]
+    destinations6: ["::/0"]
+`)
+	config := decodeConfig(t, moduleInstance("mirror", mirrorfb.MirrorService_UpdateConfig_FullMethodName, path))
+	runnable, err := operator.NewOperator(config, operator.WithFlatBuffers(mirrorfb.MirrorService_BinarySchema))
+	require.NoError(t, err)
+	require.NoError(t, runnable.Close())
 }
 
 // Test_NewOperator_ACLNetworkMapping verifies that the shared network

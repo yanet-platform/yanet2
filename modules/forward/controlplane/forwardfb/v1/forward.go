@@ -11,9 +11,6 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 )
 
-// MaxCounterNameLen includes the terminating NUL in the native counter.
-const MaxCounterNameLen = 128
-
 func NewListConfigsRequest() *xgrpc.FlatBuffer[ListConfigsRequest] {
 	builder := flatbuffers.NewBuilder(32)
 	builder.Finish((&ListConfigsRequestT{}).Pack(builder))
@@ -99,7 +96,7 @@ func (m *Action) Validate() error {
 		return fmt.Errorf("mode unknown value %d", mode)
 	}
 	if counter := m.Counter(); len(counter) != 0 {
-		return commonfb.ValidateTargetName("counter", counter, MaxCounterNameLen)
+		return commonfb.ValidateTargetName("counter", counter, commonfb.MaxCounterNameLen)
 	}
 	return nil
 }

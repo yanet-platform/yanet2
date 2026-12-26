@@ -2,6 +2,8 @@ package commonfb
 
 import (
 	"encoding/binary"
+	"errors"
+	"net/netip"
 
 	flatbuffers "github.com/google/flatbuffers/go"
 
@@ -42,4 +44,40 @@ func NewIPv6Network(network xnetip.Network6) *IPv6NetworkT {
 func PutIPv6Network(builder *flatbuffers.Builder, network xnetip.Network6) {
 	address, mask := ipv6NetworkParts(network)
 	CreateIPv6Network(builder, address.Hi, address.Lo, mask.Hi, mask.Lo)
+}
+
+// ToContiguous masks host bits and enforces the IPv4 filter's mask class.
+func (m *IPv4Network) ToContiguous() (xnetip.Contiguous[xnetip.Network4], error) {
+	var address, mask [4]byte
+	binary.BigEndian.PutUint32(address[:], m.Addr(nil).Addr())
+	binary.BigEndian.PutUint32(mask[:], m.Mask(nil).Addr())
+	network, err := xnetip.Network4From(netip.AddrFrom4(address), netip.AddrFrom4(mask))
+	if err != nil {
+		return xnetip.Contiguous[xnetip.Network4]{}, err
+	}
+	block, ok := xnetip.ContiguousFrom(network)
+	if !ok {
+		return block, errors.New("mask must be contiguous")
+	}
+	return block, nil
+}
+
+// ToBiContiguous accepts a separate prefix in each half of an IPv6 mask.
+func (m *IPv6Network) ToBiContiguous() (xnetip.BiContiguous, error) {
+	network, err := xnetip.Network6From(address6(m.Addr(nil)), address6(m.Mask(nil)))
+	if err != nil {
+		return xnetip.BiContiguous{}, err
+	}
+	block, ok := xnetip.BiContiguousFrom6(network)
+	if !ok {
+		return block, errors.New("mask must be bi-contiguous")
+	}
+	return block, nil
+}
+
+func address6(value *IPv6Address) netip.Addr {
+	var data [16]byte
+	binary.BigEndian.PutUint64(data[:8], value.Hi())
+	binary.BigEndian.PutUint64(data[8:], value.Lo())
+	return netip.AddrFrom16(data)
 }
