@@ -97,6 +97,8 @@ pub enum VsSurface {
     Create(CreateVirtualServiceCmd),
     /// Replace the writable block of a virtual service.
     Update(UpdateVirtualServiceCmd),
+    /// Retire a virtual service before confirming its removal.
+    Retire(TokenNameCmd),
     /// Delete a virtual service.
     Delete(TokenNameCmd),
     /// Page through the virtual services, optionally of one parent.
@@ -107,8 +109,6 @@ pub enum VsSurface {
     Status(VirtualServiceStatusCmd),
     /// Enable or disable reals of a virtual service.
     SetRealState(StateCmd),
-    /// Set the configured weights of reals of a virtual service.
-    SetRealWeight(WeightCmd),
     /// Grow the session capacity of a virtual service.
     ResizeSessions(ResizeSessionsCmd),
     /// Page through the logical sessions of a virtual service.
@@ -118,10 +118,6 @@ pub enum VsSurface {
 /// Operations on one service.
 #[derive(Debug, Clone, Parser)]
 pub enum ServiceSurface {
-    /// Create a service under a permit.
-    Create(CreateServiceCmd),
-    /// Delete a service.
-    Delete(TokenNameCmd),
     /// Page through the service names.
     List(ListCmd),
     /// Page through the accepted export of a service.
@@ -156,6 +152,7 @@ enum Operation {
     PrepareCreate(PrepareCreateCmd),
     CreateVirtualService(CreateVirtualServiceCmd),
     UpdateVirtualService(UpdateVirtualServiceCmd),
+    RetireVirtualService(TokenNameCmd),
     DeleteVirtualService(TokenNameCmd),
     ListVirtualServices(ListVirtualServicesCmd),
     GetVirtualService(ReadCmd),
@@ -169,9 +166,6 @@ enum Operation {
     GetModuleConfig(ReadCmd),
     GetModuleConfigStatus(ModuleConfigStatusCmd),
     UpdateRealServerState(StateCmd),
-    UpdateRealServerWeight(WeightCmd),
-    CreateService(CreateServiceCmd),
-    DeleteService(TokenNameCmd),
     ListServices(ListCmd),
     GetService(ReadCmd),
     GetServiceStatus(ServiceStatusCmd),
@@ -194,18 +188,16 @@ impl Surface {
             Self::Vs(cmd) => match cmd {
                 VsSurface::Create(cmd) => Operation::CreateVirtualService(cmd),
                 VsSurface::Update(cmd) => Operation::UpdateVirtualService(cmd),
+                VsSurface::Retire(cmd) => Operation::RetireVirtualService(cmd),
                 VsSurface::Delete(cmd) => Operation::DeleteVirtualService(cmd),
                 VsSurface::List(cmd) => Operation::ListVirtualServices(cmd),
                 VsSurface::Get(cmd) => Operation::GetVirtualService(cmd),
                 VsSurface::Status(cmd) => Operation::GetVirtualServiceStatus(cmd),
                 VsSurface::SetRealState(cmd) => Operation::UpdateRealServerState(cmd),
-                VsSurface::SetRealWeight(cmd) => Operation::UpdateRealServerWeight(cmd),
                 VsSurface::ResizeSessions(cmd) => Operation::ResizeVirtualServiceSessions(cmd),
                 VsSurface::ListSessions(cmd) => Operation::ListSessions(cmd),
             },
             Self::Service(cmd) => match cmd {
-                ServiceSurface::Create(cmd) => Operation::CreateService(cmd),
-                ServiceSurface::Delete(cmd) => Operation::DeleteService(cmd),
                 ServiceSurface::List(cmd) => Operation::ListServices(cmd),
                 ServiceSurface::Get(cmd) => Operation::GetService(cmd),
                 ServiceSurface::Status(cmd) => Operation::GetServiceStatus(cmd),
@@ -227,12 +219,12 @@ impl VsSurface {
         match self {
             Self::Create(..) => "create-virtual-service",
             Self::Update(..) => "update-virtual-service",
+            Self::Retire(..) => "retire-virtual-service",
             Self::Delete(..) => "delete-virtual-service",
             Self::List(..) => "list-virtual-services",
             Self::Get(..) => "get-virtual-service",
             Self::Status(..) => "get-virtual-service-status",
             Self::SetRealState(..) => "update-real-server-state",
-            Self::SetRealWeight(..) => "update-real-server-weight",
             Self::ResizeSessions(..) => "resize-virtual-service-sessions",
             Self::ListSessions(..) => "list-sessions",
         }
@@ -242,8 +234,6 @@ impl VsSurface {
 impl ServiceSurface {
     fn action(&self) -> &'static str {
         match self {
-            Self::Create(..) => "create-service",
-            Self::Delete(..) => "delete-service",
             Self::List(..) => "list-services",
             Self::Get(..) => "get-service",
             Self::Status(..) => "get-service-status",
@@ -465,29 +455,6 @@ pub struct StateCmd {
 }
 
 #[derive(Debug, Clone, Parser)]
-pub struct WeightCmd {
-    /// Virtual service name.
-    #[arg(long, short = 'n')]
-    pub name: String,
-    /// Accepted token of the version being changed, base64 encoded.
-    #[arg(long)]
-    pub expected_token: String,
-    /// YAML document listing the reals and their requested weights.
-    #[arg(long, value_name = "PATH")]
-    pub file: std::path::PathBuf,
-}
-
-#[derive(Debug, Clone, Parser)]
-pub struct CreateServiceCmd {
-    /// Service name.
-    #[arg(long, short = 'n')]
-    pub name: String,
-    /// Permit issued by `prepare-create`, base64 encoded.
-    #[arg(long)]
-    pub permit: String,
-}
-
-#[derive(Debug, Clone, Parser)]
 pub struct ServiceStatusCmd {
     /// Service name.
     #[arg(long, short = 'n')]
@@ -500,11 +467,39 @@ pub struct ServiceStatusCmd {
     pub limit: u32,
 }
 
+mod collection {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+
+    pub fn deserialize<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+    where
+        D: Deserializer<'de>,
+        T: Deserialize<'de>,
+    {
+        let mut fields = BTreeMap::<String, Vec<T>>::deserialize(deserializer)?;
+        let members = fields.remove("members").unwrap_or_default();
+        if !fields.is_empty() {
+            return Err(D::Error::custom("expected only members"));
+        }
+        Ok(members)
+    }
+
+    pub fn serialize<S, T>(items: &[T], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+        T: Serialize,
+    {
+        BTreeMap::from([("members", items)]).serialize(serializer)
+    }
+}
+
 /// Writable block of a virtual service, without its name.
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
 pub struct VirtualServiceDocument {
     pub key: VirtualServiceKeyDocument,
     pub parent: ObjectRefDocument,
+    #[serde(with = "collection")]
     pub reals: Vec<RealDocument>,
     #[serde(default, deserialize_with = "document_enum", skip_serializing_if = "Option::is_none")]
     pub scheduler: Option<SchedulerDocument>,
@@ -566,6 +561,14 @@ pub struct RealDocument {
         deserialize_with = "document::scalar",
         skip_serializing_if = "Option::is_none"
     )]
+    pub initial_admin_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub assignment_id: String,
+    #[serde(
+        default,
+        deserialize_with = "document::scalar",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub metadata: Option<String>,
 }
 
@@ -620,10 +623,20 @@ pub struct TemplateDocument {
     pub prefix_length: Option<u32>,
 }
 
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+pub struct ServiceBindingDocument {
+    pub service: ObjectRefDocument,
+    #[serde(deserialize_with = "crate::deserialize_required_string")]
+    pub membership_revision: String,
+}
+
 /// Writable block of a module configuration, without its name.
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
 pub struct ModuleConfigDocument {
-    pub bindings: Vec<ObjectRefDocument>,
+    #[serde(with = "collection")]
+    pub services: Vec<ServiceBindingDocument>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_vips: Vec<IpAddr>,
     #[serde(
         default,
         deserialize_with = "document::scalar",
@@ -651,17 +664,6 @@ pub struct RealRefDocument {
     /// Incarnation of the real, base64 encoded.
     #[serde(deserialize_with = "crate::deserialize_required_string")]
     pub incarnation: String,
-}
-
-#[derive(Debug, serde::Deserialize)]
-pub struct WeightTargetsDocument {
-    pub targets: Vec<WeightTargetDocument>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-pub struct WeightTargetDocument {
-    pub real: RealRefDocument,
-    pub weight: u32,
 }
 
 /// A virtual service inventory is either unfiltered or pinned to one parent.
@@ -786,6 +788,8 @@ impl VirtualServiceDocument {
             let args = fb::RealArgs {
                 key: Some(key),
                 initial_weight: real.initial_weight,
+                initial_admin_enabled: real.initial_admin_enabled,
+                assignment_id: Some(builder.create_vector(&decode_bytes("assignment_id", &real.assignment_id)?)),
                 metadata: real.metadata.as_deref().map(|value| builder.create_string(value)),
             };
             members.push(fb::Real::create(builder, &args));
@@ -827,6 +831,7 @@ impl VirtualServiceDocument {
             encapsulation: self.encapsulation.map(Into::into),
             metadata: self.metadata.as_deref().map(|value| builder.create_string(value)),
             max_session_slots: self.max_session_slots,
+            retiring: false,
         };
         Ok(fb::VirtualService::create(builder, &args))
     }
@@ -838,15 +843,27 @@ impl ModuleConfigDocument {
         builder: &mut FlatBufferBuilder<'a>,
         name: &str,
     ) -> Result<WIPOffset<fb::ModuleConfig<'a>>, String> {
-        let members = self
-            .bindings
-            .iter()
-            .map(|reference| reference.pack(builder))
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut members = Vec::new();
+        for link in &self.services {
+            let args = fb::ServiceBindingArgs {
+                service: Some(link.service.pack(builder)?),
+                membership_revision: Some(
+                    builder.create_vector(&decode_bytes("membership_revision", &link.membership_revision)?),
+                ),
+            };
+            members.push(fb::ServiceBinding::create(builder, &args));
+        }
         let members = Some(builder.create_vector(&members));
+        let mut excluded = Vec::new();
+        for ip in &self.excluded_vips {
+            let args = fb::VipArgs { address: Some(address(builder, *ip)) };
+            excluded.push(fb::Vip::create(builder, &args));
+        }
         let args = fb::ModuleConfigArgs {
             name: Some(builder.create_string(name)),
-            bindings: Some(fb::BindingList::create(builder, &fb::BindingListArgs { members })),
+            services: Some(fb::ServiceList::create(builder, &fb::ServiceListArgs { members })),
+            confirmed: None,
+            excluded_vips: Some(builder.create_vector(&excluded)),
             metadata: self.metadata.as_deref().map(|value| builder.create_string(value)),
         };
         Ok(fb::ModuleConfig::create(builder, &args))
@@ -1003,10 +1020,16 @@ struct ModuleConfigDescriptor<'a> {
     name: &'a str,
     accepted: &'a AcceptedIdentity,
     document: &'a ModuleConfigDocument,
+    confirmed: &'a [ObjectRefDocument],
 }
 
 #[derive(serde::Serialize)]
 struct ServiceDescriptor<'a> {
+    policy_mode: &'static str,
+    source: &'a str,
+    key: &'a str,
+    revision: Option<&'a str>,
+    policy_token: &'a str,
     name: &'a str,
     accepted: &'a AcceptedIdentity,
 }
@@ -1263,6 +1286,8 @@ impl VirtualServiceDocument {
                         destination: ip_address("real.destination_address", bytes(key.destination_address()))?,
                         port: key.port(),
                         initial_weight: real.initial_weight(),
+                        initial_admin_enabled: real.initial_admin_enabled(),
+                        assignment_id: encode_bytes(bytes(real.assignment_id())),
                         metadata: real.metadata().map(str::to_owned),
                     })
                 })
@@ -1315,26 +1340,39 @@ impl VirtualServiceDocument {
 impl ModuleConfigDocument {
     /// Rebuilds the writable block from an accepted export.
     fn from_message(config: fb::ModuleConfig<'_>) -> Result<Self, String> {
-        let bindings = config
-            .bindings()
-            .ok_or("the accepted module configuration has no bindings")?;
-
+        let services = config.services().ok_or("missing services")?;
         Ok(Self {
-            bindings: bindings
+            services: services
                 .members()
                 .unwrap_or_default()
                 .iter()
-                .map(|member| {
+                .map(|link| {
+                    let member = link.service().ok_or("missing service")?;
                     let name = member.name().unwrap_or_default();
                     name_identity(name, "accepted binding")?;
                     let incarnation = bytes(member.incarnation());
                     export_identity("binding incarnation", incarnation)?;
-                    Ok(ObjectRefDocument {
-                        name: name.to_owned(),
-                        incarnation: encode_bytes(incarnation),
+                    let revision = bytes(link.membership_revision());
+                    export_identity("membership_revision", revision)?;
+                    Ok(ServiceBindingDocument {
+                        service: ObjectRefDocument {
+                            name: name.to_owned(),
+                            incarnation: encode_bytes(incarnation),
+                        },
+                        membership_revision: encode_bytes(revision),
                     })
                 })
                 .collect::<Result<_, String>>()?,
+            excluded_vips: config
+                .excluded_vips()
+                .unwrap_or_default()
+                .iter()
+                .map(|ip| {
+                    address_text(bytes(ip.address()))
+                        .parse()
+                        .map_err(|_| "invalid excluded vip")
+                })
+                .collect::<Result<_, _>>()?,
             metadata: config.metadata().map(str::to_owned),
         })
     }
@@ -1633,6 +1671,23 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
                 .await?;
             accepted(action, response.root().accepted()).map_err(service.status(action))?;
         }
+        Operation::RetireVirtualService(cmd) => {
+            let mut builder = FlatBufferBuilder::new();
+            let args = fb::RetireVirtualServiceRequestArgs {
+                name: Some(builder.create_string(&cmd.name)),
+                expected_token: Some(
+                    builder.create_vector(&decode_bytes("expected_token", &cmd.expected_token).map_err(invalid)?),
+                ),
+            };
+            let root = fb::RetireVirtualServiceRequest::create(&mut builder, &args);
+            let mut service = connect.await?;
+            let response = service
+                .unary(action, FlatRequest::finish(builder, root), async |client, request| {
+                    client.retire_virtual_service(request).await
+                })
+                .await?;
+            accepted(action, response.root().accepted()).map_err(service.status(action))?;
+        }
         Operation::DeleteVirtualService(cmd) => {
             let mut builder = FlatBufferBuilder::new();
             let args = fb::DeleteVirtualServiceRequestArgs {
@@ -1661,7 +1716,8 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
                 })
                 .await?;
 
-            inventory(response.root().page(), parent.as_ref()).map_err(|err| service.invalid(action, err))?;
+            inventory(response.root().page(), fb::Kind::VirtualService, parent.as_ref())
+                .map_err(|err| service.invalid(action, err))?;
         }
         Operation::GetVirtualService(cmd) => {
             let mut service = connect.await?;
@@ -1824,7 +1880,8 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
                 })
                 .await?;
 
-            inventory(response.root().page(), None).map_err(|err| service.invalid(action, err))?;
+            inventory(response.root().page(), fb::Kind::ModuleConfig, None)
+                .map_err(|err| service.invalid(action, err))?;
         }
         Operation::GetModuleConfig(cmd) => {
             let mut service = connect.await?;
@@ -1862,13 +1919,37 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
             let yaml = serde_yaml::to_string(&document)
                 .map_err(|err| service.invalid(action, format!("cannot render the descriptor: {err}")))?;
 
+            let confirmed = descriptor
+                .confirmed()
+                .ok_or_else(|| service.invalid(action, "missing confirmed membership"))?
+                .members()
+                .unwrap_or_default()
+                .iter()
+                .map(|member| {
+                    let name = member.name().unwrap_or_default();
+                    name_identity(name, "confirmed member")?;
+                    let incarnation = bytes(member.incarnation());
+                    export_identity("confirmed incarnation", incarnation)?;
+                    Ok(ObjectRefDocument {
+                        name: name.to_owned(),
+                        incarnation: encode_bytes(incarnation),
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()
+                .map_err(|err| service.invalid(action, err))?;
             output::data(
                 || ModuleConfigDescriptor {
                     name: &cmd.name,
                     accepted: &accepted,
                     document: &document,
+                    confirmed: &confirmed,
                 },
-                || render_module_config(&cmd.name, &accepted, &yaml),
+                || {
+                    render_module_config(&cmd.name, &accepted, &yaml);
+                    for member in &confirmed {
+                        println!("# confirmed {} {}", member.name, member.incarnation);
+                    }
+                },
             );
         }
         Operation::GetModuleConfigStatus(cmd) => {
@@ -1910,65 +1991,6 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
                 .await?;
             accepted(action, response.root().accepted()).map_err(service.status(action))?;
         }
-        Operation::UpdateRealServerWeight(cmd) => {
-            let document = read_document::<WeightTargetsDocument>(&cmd.file).map_err(invalid)?;
-            let mut builder = FlatBufferBuilder::new();
-            let mut targets = Vec::with_capacity(document.targets.len());
-            for target in document.targets {
-                let args = fb::SetWeightArgs {
-                    real: Some(target.real.pack(&mut builder).map_err(invalid)?),
-                    weight: Some(target.weight),
-                };
-                targets.push(fb::SetWeight::create(&mut builder, &args));
-            }
-            let args = fb::UpdateRealServerWeightRequestArgs {
-                name: Some(builder.create_string(&cmd.name)),
-                expected_token: Some(
-                    builder.create_vector(&decode_bytes("expected_token", &cmd.expected_token).map_err(invalid)?),
-                ),
-                targets: Some(builder.create_vector(&targets)),
-            };
-            let root = fb::UpdateRealServerWeightRequest::create(&mut builder, &args);
-            let mut service = connect.await?;
-            let response = service
-                .unary(action, FlatRequest::finish(builder, root), async |client, request| {
-                    client.update_real_server_weight(request).await
-                })
-                .await?;
-            accepted(action, response.root().accepted()).map_err(service.status(action))?;
-        }
-        Operation::CreateService(cmd) => {
-            let mut builder = FlatBufferBuilder::new();
-            let args = fb::CreateServiceRequestArgs {
-                name: Some(builder.create_string(&cmd.name)),
-                permit: Some(builder.create_vector(&decode_bytes("permit", &cmd.permit).map_err(invalid)?)),
-            };
-            let root = fb::CreateServiceRequest::create(&mut builder, &args);
-            let mut service = connect.await?;
-            let response = service
-                .unary(action, FlatRequest::finish(builder, root), async |client, request| {
-                    client.create_service(request).await
-                })
-                .await?;
-            accepted(action, response.root().accepted()).map_err(service.status(action))?;
-        }
-        Operation::DeleteService(cmd) => {
-            let mut builder = FlatBufferBuilder::new();
-            let args = fb::DeleteServiceRequestArgs {
-                name: Some(builder.create_string(&cmd.name)),
-                expected_token: Some(
-                    builder.create_vector(&decode_bytes("expected_token", &cmd.expected_token).map_err(invalid)?),
-                ),
-            };
-            let root = fb::DeleteServiceRequest::create(&mut builder, &args);
-            let mut service = connect.await?;
-            service
-                .unary(action, FlatRequest::finish(builder, root), async |client, request| {
-                    client.delete_service(request).await
-                })
-                .await?;
-            output::success(action, format_args!("Deleted service {}.", cmd.name));
-        }
         Operation::ListServices(cmd) => {
             let mut builder = FlatBufferBuilder::new();
             let root = list_services_request(&mut builder, &cmd).map_err(invalid)?;
@@ -1979,7 +2001,7 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
                 })
                 .await?;
 
-            inventory(response.root().page(), None).map_err(|err| service.invalid(action, err))?;
+            inventory(response.root().page(), fb::Kind::Service, None).map_err(|err| service.invalid(action, err))?;
         }
         Operation::GetService(cmd) => {
             let mut service = connect.await?;
@@ -2011,9 +2033,50 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
             if export.name() != cmd.name {
                 return Err(service.invalid(action, "snapshot names another service"));
             }
+            let reference = export
+                .policy_ref()
+                .ok_or_else(|| service.invalid(action, "missing policy ref"))?;
+            let source = reference.source().unwrap_or_default();
+            let key = reference.key().unwrap_or_default();
+            name_identity(source, "policy source").map_err(|err| service.invalid(action, err))?;
+            let policy_token = encode_bytes(bytes(export.policy_token()));
+            let revision = export.policy().and_then(|p| p.revision());
+            if key.is_empty()
+                || key.len() > 255
+                || key.trim() != key
+                || key.contains(['\0', '\n', '\r'])
+                || export.policy().is_some() == policy_token.is_empty()
+                || export.policy().is_some_and(|p| {
+                    p.policy_ref()
+                        .is_none_or(|r| r.key() != reference.key() || r.source() != reference.source())
+                        || revision.unwrap_or_default().is_empty()
+                })
+            {
+                return Err(service.invalid(action, "inconsistent policy identity"));
+            }
+            let policy_mode = match export.policy() {
+                None => "unbound",
+                Some(p) if p.deny_all() == Some(true) && p.rules().unwrap_or_default().is_empty() => "deny_all",
+                Some(p) if p.deny_all().is_none() && !p.rules().unwrap_or_default().is_empty() => "rules",
+                _ => return Err(service.invalid(action, "inconsistent service policy mode")),
+            };
             output::data(
-                || ServiceDescriptor { name: &cmd.name, accepted: &accepted },
-                || render_service(&cmd.name, &accepted),
+                || ServiceDescriptor {
+                    policy_mode,
+                    source,
+                    key,
+                    revision,
+                    policy_token: &policy_token,
+                    name: &cmd.name,
+                    accepted: &accepted,
+                },
+                || {
+                    render_service(&cmd.name, &accepted);
+                    println!(
+                        "Policy: {source}/{key}  Mode: {policy_mode}  Revision: {}  Token: {policy_token}",
+                        revision.unwrap_or("-")
+                    );
+                },
             );
         }
         Operation::GetServiceStatus(cmd) => {
@@ -2076,6 +2139,8 @@ fn accepted(action: &'static str, accepted: Option<fb::AcceptedVersion<'_>>) -> 
 struct InventoryRow<'a> {
     name: &'a str,
     incarnation: String,
+    token: String,
+    retiring: bool,
 }
 
 /// Prints the continuation instruction for a truncated page.
@@ -2089,7 +2154,11 @@ fn continuation_hint(hint: &str) {
     eprintln!("    hint: {}", output::dim(hint));
 }
 
-fn inventory(page: Option<fb::InventoryPage<'_>>, parent: Option<&ParentFilter<'_>>) -> Result<(), String> {
+fn inventory(
+    page: Option<fb::InventoryPage<'_>>,
+    kind: fb::Kind,
+    parent: Option<&ParentFilter<'_>>,
+) -> Result<(), String> {
     let Some(page) = page else {
         return Err("the object inventory response carries no page".to_owned());
     };
@@ -2097,9 +2166,40 @@ fn inventory(page: Option<fb::InventoryPage<'_>>, parent: Option<&ParentFilter<'
     // Every member is checked before the first row is written, so a page with
     // one unusable identity is refused instead of half-shown.
     let members = inventory_rows(page)?;
+    if kind == fb::Kind::ModuleConfig && members.iter().any(|row| row.name.len() > 79) {
+        return Err("the inventory carries an oversized module name".to_owned());
+    }
+    if kind == fb::Kind::VirtualService {
+        page_identity("membership_revision", bytes(page.membership_revision()), "inventory")?;
+        let revision = encode_bytes(bytes(page.membership_revision()));
+        output::data(
+            || {
+                serde_json::json!({
+                    "membership_revision": revision,
+                    "next_cursor": continuation,
+                    "complete": page.complete(),
+                    "members": members,
+                })
+            },
+            || {
+                println!("Membership revision: {revision}");
+                for member in &members {
+                    let retiring = member.retiring;
+                    println!(
+                        "{}\t{}\t{}\tretiring={retiring}",
+                        member.name, member.incarnation, member.token
+                    );
+                }
+            },
+        );
+        if let Some(cursor) = continuation {
+            continuation_hint(&inventory_hint(&cursor, parent));
+        }
+        return Ok(());
+    }
     let mut rows = output::rows(
-        || println!("NAME\tINCARNATION"),
-        |row: &InventoryRow| println!("{}\t{}", row.name, row.incarnation),
+        || println!("NAME\tINCARNATION\tTOKEN"),
+        |row: &InventoryRow| println!("{}\t{}\t{}", row.name, row.incarnation, row.token),
     );
     for row in &members {
         rows.push(row);
@@ -2166,6 +2266,10 @@ fn inventory_rows(page: fb::InventoryPage<'_>) -> Result<Vec<InventoryRow<'_>>, 
         .enumerate()
         .map(|(index, member)| {
             let position = index + 1;
+            let token = bytes(member.token());
+            page_identity(&format!("object {position} token"), token, "inventory")?;
+            let retiring = member.retiring();
+            let member = member.ref_().ok_or_else(|| format!("missing object {position}"))?;
             name_identity(
                 member.name().unwrap_or_default(),
                 &format!("inventory page at position {position}"),
@@ -2176,6 +2280,8 @@ fn inventory_rows(page: fb::InventoryPage<'_>) -> Result<Vec<InventoryRow<'_>>, 
                 "inventory",
             )?;
             Ok(InventoryRow {
+                token: encode_bytes(token),
+                retiring,
                 name: member.name().unwrap_or_default(),
                 incarnation: encode_bytes(bytes(member.incarnation())),
             })

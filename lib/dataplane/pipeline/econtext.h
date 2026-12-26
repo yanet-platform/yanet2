@@ -697,6 +697,8 @@ struct config_gen_ectx {
 	// links stays empty.
 	uint64_t object_count;
 	struct object_ectx **objects;
+	// One-based index into this generation's objects. Zero means idle.
+	uint64_t pending_object;
 
 	// Per-worker scratch front reused across worker rounds.
 	//

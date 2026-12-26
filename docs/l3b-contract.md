@@ -1,5 +1,10 @@
 # l3b Representation and Operation Contract
 
+> For current ownership, policy publication, operational updates, health,
+> quorum and UNRDUP, see the [operator overview](l3b-operator-overview.md).
+> The [FlatBuffers v2 schema](../modules/l3b/controlplane/l3bfb/v2/l3b_v2.fbs)
+> defines the sole registered L3B service. Legacy health RPCs are superseded.
+
 Normative contract for [#2718](https://github.com/yanet-platform/yanet2/issues/2718).
 This specifies target behavior, not implemented behavior or executed evidence.
 Accountable approval is outstanding. The [full MVP specification](l3b-mvp-spec.md)
@@ -7,9 +12,7 @@ records integration work, source comparisons and remaining decision boundaries;
 the [observation companion](l3b-observations-contract.md) refines health provenance.
 
 The [FlatBuffers v2 schema](../modules/l3b/controlplane/l3bfb/v2/l3b_v2.fbs)
-defines the wire format of the 27 operations, including the five health RPCs.
-The built-in server currently registers v1 only. The v2 client and the Go
-validators use the same schema.
+defines the wire format used by the built-in server, CLI and validators.
 
 ## Contents
 

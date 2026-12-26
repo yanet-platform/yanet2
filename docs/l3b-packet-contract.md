@@ -1,5 +1,10 @@
 # l3b Packet Contract
 
+> For current ownership, policy publication, operational updates, health,
+> quorum and UNRDUP, see the [operator overview](l3b-operator-overview.md).
+> The [FlatBuffers v2 schema](../modules/l3b/controlplane/l3bfb/v2/l3b_v2.fbs)
+> defines the sole registered L3B service. Legacy health RPCs are superseded.
+
 Normative packet companion to the [main l3b contract](l3b-contract.md).
 This is the complete normative content formerly in its section 12, including
 the vectors embedded there. The main contract retains section 12's navigation

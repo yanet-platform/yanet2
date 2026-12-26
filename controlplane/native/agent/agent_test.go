@@ -285,3 +285,30 @@ func Test_Attach_FailureReturnsWhatItTook(t *testing.T) {
 		})
 	}
 }
+
+func Test_AttachHeld_ConcurrentCreators(t *testing.T) {
+	instance := newDataplane(t, 0).Instance()
+	start := make(chan struct{})
+	type result struct {
+		owner *agent.Agent
+		err   error
+	}
+	results := make(chan result, 2)
+	for range 2 {
+		go func() {
+			<-start
+			owner, err := agent.AttachHeldContext(t.Context(), instance, "shared", 4096)
+			results <- result{owner, err}
+		}()
+	}
+	close(start)
+	a, b := <-results, <-results
+	require.NoError(t, a.err)
+	require.NoError(t, b.err)
+	require.Same(t, a.owner.Agent, b.owner.Agent)
+	require.Same(t, a.owner.Agent, registered(instance, "shared"))
+	require.Equal(t, uint64(2), a.owner.Agent.LoadedEntityCount)
+	cpconfig.DestroyReleasedIn(instance, a.owner.Agent)
+	cpconfig.DestroyReleasedIn(instance, b.owner.Agent)
+	require.Zero(t, a.owner.Agent.LoadedEntityCount)
+}

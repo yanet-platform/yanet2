@@ -23,19 +23,25 @@ enum Protocol:int {
 
 /// The port is in host byte order. TCP and UDP can share a port within
 /// one service.
-struct Endpoint {
+table Endpoint {
   port:uint;
   protocol:Protocol;
+  vs_incarnation:[ubyte];
 }
 
-/// One service owns each VIP and port pair across both transports.
+/// One service owns a VIP. Empty peers and locals are explicit memberships.
 table Service {
   vip:common.commonfb.v1.IPAddress (yaml_address_string);
   peers:[common.commonfb.v1.IPAddress] (yaml_address_string);
   endpoints:[Endpoint];
+  locals:[common.commonfb.v1.IPAddress] (yaml_address_string);
+  module_incarnation:[ubyte];
+  ingress:string;
+  fanout_rate:uint;
+  fanout_burst:uint;
 }
 
-/// Each peer requires a source network of its own family.
+/// A missing source disables fanout to that address family.
 table Config {
   source_v4:common.commonfb.v1.IPv4Network (yaml_network_string);
   source_v6:common.commonfb.v1.IPv6Network (yaml_network_string);
@@ -46,22 +52,49 @@ table ListConfigsRequest {}
 
 table ListConfigsResponse { configs:[string]; }
 
-table ShowConfigRequest { name:string; }
+table ShowConfigRequest { name:string; config_only:bool; }
 
-/// The update has the same layout so a snapshot can be replayed directly.
 table ShowConfigResponse {
   name:string;
   config:Config;
+  revision:[ubyte];
+  observed:Observation;
+}
+
+table Observation {
+  generation:ulong;
+  adopted:bool;
+  budgets:[Budget];
+  counters:[Counter];
+}
+
+table Budget {
+  vip:common.commonfb.v1.IPAddress;
+  available:bool;
+  fanout_ready:bool;
+  credit_milli:ulong = null;
+  last_ms:ulong = null;
+}
+
+table Counter {
+  device:string;
+  pipeline:string;
+  function:string;
+  chain:string;
+  worker:ulong;
+  name:string;
+  values:[ulong];
 }
 
 table UpdateConfigRequest {
   name:string;
-  /// An empty configuration clears the services. A missing one is invalid.
   config:Config;
+  /// Omit only on creation. A replacement must match the current revision.
+  expected_revision:[ubyte];
 }
 
-table UpdateConfigResponse {}
+table UpdateConfigResponse { revision:[ubyte]; }
 
-table DeleteConfigRequest { name:string; }
+table DeleteConfigRequest { name:string; expected_revision:[ubyte]; }
 
 table DeleteConfigResponse {}

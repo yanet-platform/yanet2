@@ -70,20 +70,32 @@ c0 00 02 0a 00 00 00 00 03 00 00 00 76 73 30 00
 
 	moduleConfigExport = `
 0c 00 00 00 08 00 0c 00 0b 00 04 00 08 00 00 00
-08 00 00 00 00 00 00 02 ea ff ff ff 04 00 00 00
-bc ff ff ff 10 00 00 00 60 00 00 00 00 00 06 00
-08 00 04 00 06 00 00 00 04 00 00 00 02 00 00 00
-2c 00 00 00 04 00 00 00 e4 ff ff ff 08 00 00 00
-0c 00 00 00 02 00 00 00 02 02 00 00 03 00 00 00
-76 73 31 00 08 00 0c 00 08 00 04 00 08 00 00 00
+08 00 00 00 00 00 00 02 8e ff ff ff 10 00 00 00
+0c 00 10 00 0c 00 08 00 00 00 04 00 0c 00 00 00
+0c 00 00 00 5c 00 00 00 d4 00 00 00 b2 ff ff ff
+04 00 00 00 02 00 00 00 24 00 00 00 04 00 00 00
+68 ff ff ff 08 00 00 00 0c 00 00 00 02 00 00 00
+02 02 00 00 03 00 00 00 76 73 31 00 84 ff ff ff
 08 00 00 00 0c 00 00 00 01 00 00 00 01 00 00 00
-03 00 00 00 76 73 30 00 03 00 00 00 6d 63 30 00
+03 00 00 00 76 73 30 00 00 00 06 00 08 00 04 00
+06 00 00 00 04 00 00 00 02 00 00 00 38 00 00 00
+04 00 00 00 bc ff ff ff 08 00 00 00 0c 00 00 00
+01 00 00 00 03 00 00 00 d0 ff ff ff 08 00 00 00
+0c 00 00 00 02 00 00 00 02 02 00 00 03 00 00 00
+76 73 31 00 ec ff ff ff 08 00 00 00 14 00 00 00
+01 00 00 00 03 00 00 00 08 00 0c 00 08 00 04 00
+08 00 00 00 08 00 00 00 0c 00 00 00 01 00 00 00
+01 00 00 00 03 00 00 00 76 73 30 00 03 00 00 00
+6d 63 30 00
 `
 
 	serviceExport = `
-0c 00 00 00 08 00 0a 00 09 00 04 00 08 00 00 00
-0c 00 00 00 00 03 06 00 08 00 04 00 06 00 00 00
-04 00 00 00 04 00 00 00 73 76 63 30 00 00 00 00
+0c 00 00 00 08 00 0c 00 0b 00 04 00 08 00 00 00
+08 00 00 00 00 00 00 03 f4 ff ff ff 10 00 00 00
+2c 00 00 00 08 00 0c 00 08 00 04 00 08 00 00 00
+08 00 00 00 10 00 00 00 04 00 00 00 73 76 63 30
+00 00 00 00 03 00 00 00 73 6c 62 00 04 00 00 00
+73 76 63 30 00 00 00 00
 `
 )
 
@@ -249,7 +261,7 @@ func Test_VirtualServiceExport_InvalidDiagnostics(t *testing.T) {
 // Test_ModuleConfigExport_Bindings verifies that reversing the binding
 // order changes the snapshot and the order in the writable document.
 func Test_ModuleConfigExport_Bindings(t *testing.T) {
-	config := &l3bfb.ModuleConfigT{Name: "mc0", Bindings: &l3bfb.BindingListT{
+	config := &l3bfb.ModuleConfigT{Name: "mc0", Services: &l3bfb.ServiceListT{Members: []*l3bfb.ServiceBindingT{{Service: &l3bfb.ObjectRefT{Name: "vs0", Incarnation: []byte{1}}, MembershipRevision: []byte{3}}, {Service: &l3bfb.ObjectRefT{Name: "vs1", Incarnation: []byte{2, 2}}, MembershipRevision: []byte{3}}}}, Confirmed: &l3bfb.BindingListT{
 		Members: []*l3bfb.ObjectRefT{
 			{Name: "vs0", Incarnation: []byte{1}},
 			{Name: "vs1", Incarnation: []byte{2, 2}},
@@ -258,19 +270,19 @@ func Test_ModuleConfigExport_Bindings(t *testing.T) {
 	body, err := l3bfb.EncodeModuleConfigExport(config)
 	require.NoError(t, err)
 	require.Equal(t, reference(t, moduleConfigExport), body)
-	slices.Reverse(config.Bindings.Members)
+	slices.Reverse(config.Confirmed.Members)
 	other, err := l3bfb.EncodeModuleConfigExport(config)
 	require.NoError(t, err)
 	require.NotEqual(t, body, other)
 	decoded, err := l3bfb.DecodeModuleConfigExport(other)
 	require.NoError(t, err)
-	require.Equal(t, config, decoded.UnPack())
+	require.Equal(t, config.Confirmed, decoded.UnPack().Confirmed)
 }
 
 // Test_ServiceExport_Reference verifies that membership stays outside the
 // token-stable service snapshot.
 func Test_ServiceExport_Reference(t *testing.T) {
-	body, err := l3bfb.EncodeServiceExport("svc0")
+	body, err := l3bfb.EncodeServiceState(&l3bfb.ServiceExportT{Name: "svc0", PolicyRef: &l3bfb.PolicyRefT{Source: "slb", Key: "svc0"}})
 	require.NoError(t, err)
 	require.Equal(t, reference(t, serviceExport), body)
 }

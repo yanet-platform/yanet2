@@ -1,5 +1,10 @@
 # l3b External Observation Contract (Candidate)
 
+> For current ownership, policy publication, operational updates, health,
+> quorum and UNRDUP, see the [operator overview](l3b-operator-overview.md).
+> The [FlatBuffers v2 schema](../modules/l3b/controlplane/l3bfb/v2/l3b_v2.fbs)
+> defines the sole registered L3B service. Legacy health RPCs are superseded.
+
 Status: **not approved, not implemented, NOT RUN**. This public candidate
 records the service-side requirements of [#2775](https://github.com/yanet-platform/yanet2/issues/2775).
 It does not select a protobuf, an ABI, production principals, deployment

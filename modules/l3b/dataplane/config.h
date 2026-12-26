@@ -34,14 +34,29 @@ struct l3b_destination_classifier_ip6 {
 	struct vline rule_map;
 };
 
-/*
- * Top-level l3b module configuration published into shared memory.
- *
- * The classifiers select a destination rule whose object link resolves the
- * named virtual service in the worker's execution context. They stay zeroed
- * until a rule is installed and must not be queried without rules: their
- * relative pointers have no compiled targets yet.
- */
+// Exact bindings for the same VIP form a chain in authored order.
+struct l3b_binding {
+	uint32_t next;
+	uint32_t group;
+	uint16_t port;
+	uint8_t port_present;
+	uint8_t protocol;
+};
+
+struct l3b_echo_group {
+	uint64_t replied;
+	uint8_t family;
+	uint8_t address[16];
+};
+
+struct set_mss_config {
+	struct cp_module cp_module;
+	uint64_t malformed_mss;
+	uint64_t mss_buffer;
+	uint16_t limit;
+};
+
+// The classifiers have no compiled targets until a rule is installed.
 struct module_config {
 	struct cp_module cp_module;
 
@@ -51,7 +66,50 @@ struct module_config {
 	// Each rule counts link packets only if the service publishes that
 	// counter.
 	uint64_t *rule_link_counter_ids;
+	struct l3b_binding *bindings;
+	struct l3b_echo_group *echo_groups;
+	uint32_t echo_group_count;
+	uint64_t counter_no_match;
+	uint64_t counter_acquisition;
+	uint64_t counter_policy_denied;
+	uint64_t counter_preparation;
+	uint64_t counter_echo_inactive;
+	uint64_t counter_echo_vip;
+	uint64_t counter_echo_client;
+	uint64_t counter_forwarding_errors;
+	uint64_t counter_echo_replied;
+	uint64_t malformed_ip;
+	uint64_t malformed_icmp;
+	uint64_t malformed_transport;
+	uint64_t ipv4_checksum;
+	uint64_t fragment;
+	uint64_t unsupported_protocol;
+	uint64_t unsupported_ah;
+	uint64_t unsupported_esp;
+	uint64_t no_next_header;
+	uint64_t malformed_option;
+	uint64_t malformed_route;
+	uint64_t remaining_route;
+	uint64_t extension_length;
+	uint64_t extension_limit;
+	uint64_t misplaced_hbh;
+	uint64_t repeated_hbh;
+	uint64_t malformed_tlv;
+	uint64_t option_action_01;
+	uint64_t option_action_10;
+	uint64_t option_action_11;
+	uint64_t segments_left;
+	uint64_t icmp_envelope_checksum;
+	uint64_t icmp4_checksum;
+	uint64_t icmp6_checksum;
+	uint64_t unsupported_icmp;
 
 	struct l3b_destination_classifier_ip6 classifier_ip6;
 	struct l3b_destination_classifier_ip4 classifier_ip4;
+
+	// The accepted identity travels with the immutable configuration.
+	uint8_t incarnation[32];
+	uint8_t mutation_token[32];
+
+	uint8_t admission_required;
 };

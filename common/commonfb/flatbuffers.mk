@@ -26,7 +26,6 @@ RING_FB := objects/ring/controlplane/ringfb/v1
 PDUMP_FB := modules/pdump/controlplane/pdumpfb/v1
 ROUTEMPLS_FB := modules/route-mpls/controlplane/routemplsfb/v1
 ROUTE_FB := modules/route/controlplane/routefb/v1
-L3B_FB := modules/l3b/controlplane/l3bfb/v1
 L3B_V2_FB := modules/l3b/controlplane/l3bfb/v2
 ROUTE_OPERATOR_FB := operators/route/operatorfb/v1
 BIRD_ADAPTER_FB := operators/bird-adapter/adapterfb/v1
@@ -34,7 +33,7 @@ FB_SERVICES := $(addprefix $(YN_FB)/,auth counters device function gateway inspe
 	$(PLAIN_FB)/plain $(VLAN_FB)/vlan $(VXLAN_FB)/vxlan $(TRAFGEN_FB)/trafgen \
 	$(BLACKHOLE_FB)/blackhole $(DECAP_FB)/decap $(DSCP_FB)/dscp $(FORWARD_FB)/forward $(MIRROR_FB)/mirror \
 	$(NAT64_FB)/nat64 $(UNRDUP_FB)/unrdup $(FWSTATEMAP_FB)/fwstatemap $(FWSTATE_FB)/fwstate \
-	$(RING_FB)/ring $(PDUMP_FB)/pdump $(ROUTEMPLS_FB)/routempls $(ROUTE_FB)/route $(L3B_FB)/l3b $(L3B_V2_FB)/l3b_v2 \
+	$(RING_FB)/ring $(PDUMP_FB)/pdump $(ROUTEMPLS_FB)/routempls $(ROUTE_FB)/route $(L3B_V2_FB)/l3b_v2 \
 	$(ROUTE_OPERATOR_FB)/neighbour $(ROUTE_OPERATOR_FB)/operator $(ROUTE_OPERATOR_FB)/route \
 	$(BIRD_ADAPTER_FB)/bird_import
 FB_SCHEMAS := $(addprefix $(FB_BUILD_DIR)/,$(addsuffix .bfbs,$(FB_SERVICES)))
@@ -62,7 +61,7 @@ fb_inputs = $(1).fbs $(FB_DEP_DIR)/$(1).d
 
 flatbuffers-go: $(COMMON_FB)/all.fb.go $(FB_MESSAGES)/messages.fb.go $(FB_MESSAGES)/verify.fb.go \
 	$(FB_DYNAMIC)/verify.fb.go \
-	$(FILTER_FB)/filter.fb.go $(ACL_FB)/transport.fb.go $(ACL_FB)/acl.fb.go $(ACL_FB)/verify.fb.go \
+	$(FILTER_FB)/filter.fb.go $(ACL_FB)/transport.fb.go $(ACL_FB)/rule.fb.go $(ACL_FB)/acl.fb.go $(ACL_FB)/verify.fb.go \
 	$(METRICS_FB)/metric.fb.go $(METRICS_FB)/verify.fb.go $(ACL_FB)/metrics_rules.fb.go $(METRICS_BINDINGS) \
 	$(READINESS_FB)/readiness.fb.go $(READINESS_FB)/verify.fb.go $(READINESS_BINDINGS) \
 	$(addsuffix .fb.go,$(FB_SERVICES)) $(addsuffix _rpc.fb.go,$(FB_SERVICES))
@@ -173,11 +172,13 @@ $(FILTER_FB)/filter.fb.go: $(call fb_inputs,$(FILTER_FB)/filter)
 	flatc --go --gen-all --gen-onefile --gen-object-api --go-namespace filterfb --filename-suffix .fb \
 		--go-module-name github.com/yanet-platform/yanet2 -I . -o $(@D) $<
 
+$(ACL_FB)/rule.fb.go: $(call fb_inputs,$(ACL_FB)/rule)
 $(ACL_FB)/transport.fb.go: $(call fb_inputs,$(ACL_FB)/transport)
 $(ACL_FB)/acl.fb.go: $(call fb_inputs,$(ACL_FB)/acl)
-$(ACL_FB)/transport.fb.go $(ACL_FB)/acl.fb.go:
-	flatc --go --gen-onefile --go-namespace aclfb --filename-suffix .fb \
+$(ACL_FB)/transport.fb.go $(ACL_FB)/rule.fb.go $(ACL_FB)/acl.fb.go:
+	flatc --go --gen-onefile --gen-object-api --go-namespace aclfb --filename-suffix .fb \
 		--go-module-name github.com/yanet-platform/yanet2 -I . -o $(@D) $<
+	@if [ "$@" = "$(ACL_FB)/acl.fb.go" ]; then sed -i '/^[[:space:]]*"strconv"$$/d' "$@"; fi
 
 $(FB_BUILD_DIR)/acl.bfbs: $(call fb_inputs,$(ACL_FB)/acl)
 	flatc -b --schema --bfbs-builtins -I . -o "$(FB_BUILD_DIR)" $<

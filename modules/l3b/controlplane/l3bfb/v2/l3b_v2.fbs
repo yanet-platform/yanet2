@@ -1,3 +1,5 @@
+include "modules/acl/controlplane/aclfb/v1/rule.fbs";
+
 namespace modules.l3b.controlplane.l3bfb.v2;
 
 // Full replacements and exports may not silently lose fields at any depth.
@@ -129,6 +131,8 @@ table Real (reject_unknown_fields) {
   key:RealKey;
   initial_weight:uint = null;
   metadata:string;
+  initial_admin_enabled:bool = null;
+  assignment_id:[ubyte];
 }
 
 /// An empty list clears the set. Omitting the list is an error.
@@ -169,12 +173,15 @@ table VirtualService (reject_unknown_fields) {
   encapsulation:Encapsulation = null;
   metadata:string;
   max_session_slots:uint = null;
+  retiring:bool;
 }
 
 table ModuleConfig (reject_unknown_fields) {
   name:string;
-  bindings:BindingList;
+  services:ServiceList;
   metadata:string;
+  confirmed:BindingList;
+  excluded_vips:[Vip];
 }
 
 /// A false decision disables the real. Omitting the decision is invalid.
@@ -184,11 +191,6 @@ table SetState {
 }
 
 /// A zero weight is explicit. Omitting the weight is invalid.
-table SetWeight {
-  real:RealRef;
-  weight:uint = null;
-}
-
 /// A missing administrative observation differs from a recorded false.
 table AcceptedReal (reject_unknown_fields) {
   real:RealRef (required);
@@ -210,7 +212,12 @@ table VsExport (reject_unknown_fields) {
 table ModuleConfigExport (reject_unknown_fields) { config:ModuleConfig (required); }
 
 /// Membership has its own revision and can change under the same service token.
-table ServiceExport (reject_unknown_fields) { name:string (required); }
+table ServiceExport (reject_unknown_fields) {
+  name:string (required);
+  policy_ref:PolicyRef;
+  policy:PolicyBinding;
+  policy_token:[ubyte];
+}
 
 union Export { VsExport, ModuleConfigExport, ServiceExport }
 
@@ -235,9 +242,10 @@ table SnapshotPage {
 }
 
 table InventoryPage {
-  members:[ObjectRef];
+  members:[ObjectSummary];
   complete:bool;
   next_cursor:[ubyte];
+  membership_revision:[ubyte];
 }
 
 /// Sessions record the actual transport even for a mixed virtual service.
@@ -308,6 +316,8 @@ table PublicationStatusPage {
   workers:[WorkerStatus];
   groups:[CounterGroup];
   end:PageEnd;
+  policy_token:[ubyte];
+  policy_publication:[ubyte];
 }
 
 table ReadinessGroup {
@@ -341,14 +351,6 @@ table WlcStatus {
 }
 
 /// The designated weight source remains identifiable after its value expires.
-table QuorumObservation {
-  assignment_id:[ubyte];
-  config_revision:[ubyte];
-  checker_id:[ubyte];
-  weight:uint = null;
-  deadline_ms:ulong = null;
-}
-
 table RealRuntime {
   real:RealRef;
   admin_enabled:bool;
@@ -359,7 +361,6 @@ table RealRuntime {
   selector_weight:uint = null;
   publication:[ubyte];
   deadline_ms:ulong = null;
-  quorum:QuorumObservation;
 }
 
 table VsRuntime {
@@ -371,7 +372,6 @@ table VsRuntime {
   wlc:WlcStatus;
   front_occupied_slots:uint = null;
   /// Empty until the configured assignment matches the current real incarnations.
-  health_activation_id:[ubyte];
 }
 
 /// The parent and virtual service have distinct incarnations. A cleanup page
@@ -413,14 +413,20 @@ table CreateVirtualServiceRequest (reject_unknown_fields) {
   initial_session_slots:uint = null;
 }
 
-table CreateVirtualServiceResponse { accepted:AcceptedVersion; }
+table CreateVirtualServiceResponse {
+  accepted:AcceptedVersion;
+  created_reals:[RealServerState];
+}
 
 table UpdateVirtualServiceRequest (reject_unknown_fields) {
   vs:VirtualService;
   expected_token:[ubyte];
 }
 
-table UpdateVirtualServiceResponse { accepted:AcceptedVersion; }
+table UpdateVirtualServiceResponse {
+  accepted:AcceptedVersion;
+  created_reals:[RealServerState];
+}
 
 table DeleteVirtualServiceRequest (reject_unknown_fields) {
   name:string;
@@ -451,6 +457,8 @@ table UpdateModuleConfigRequest (reject_unknown_fields) {
   expected_token:[ubyte];
   expected_publication:[ubyte];
   admit_before_ms:ulong = null;
+  compact_excluded_vips:[Vip];
+  exclude_only:bool;
 }
 
 table UpdateModuleConfigResponse { accepted:AcceptedVersion; }
@@ -469,14 +477,6 @@ table UpdateRealServerStateRequest (reject_unknown_fields) {
 }
 
 table UpdateRealServerStateResponse { accepted:AcceptedVersion; }
-
-table UpdateRealServerWeightRequest (reject_unknown_fields) {
-  name:string;
-  expected_token:[ubyte];
-  targets:[SetWeight];
-}
-
-table UpdateRealServerWeightResponse { accepted:AcceptedVersion; }
 
 table GetVirtualServiceRequest (reject_unknown_fields) {
   name:string;
@@ -536,6 +536,7 @@ table GetModuleConfigStatusResponse { page:PublicationStatusPage; }
 table CreateServiceRequest (reject_unknown_fields) {
   name:string;
   permit:[ubyte];
+  policy_ref:PolicyRef;
 }
 
 table CreateServiceResponse { accepted:AcceptedVersion; }
@@ -571,105 +572,187 @@ table GetServiceStatusResponse { page:PublicationStatusPage; }
 
 /// Each submission belongs to one assignment activation and stream.
 /// Sequence numbers start at one.
-table HealthContext {
-  assignment_id:[ubyte];
-  activation_id:[ubyte];
-  stream_id:[ubyte];
-  seq:ulong;
-  config_revision:[ubyte];
+
+table Vip (reject_unknown_fields) { address:[ubyte]; }
+
+enum PolicyKind:int { Unspecified, Unbound, Rules, DenyAll, Protective }
+
+table ServiceBinding (reject_unknown_fields) {
+  service:ObjectRef;
+  membership_revision:[ubyte];
 }
 
-/// A completed probe identifies the observed incarnations of both the
-/// virtual service and its real.
-table CheckerEvidence {
-  vs:ObjectRef;
-  real:RealRef;
-  checker_id:[ubyte];
-  probe_id:[ubyte];
-  probe_started_ms:ulong;
-  probe_completed_ms:ulong;
-  success:bool = null;
-  quorum_weight:uint = null;
+table ServiceList (reject_unknown_fields) {
+  members:[ServiceBinding];
 }
 
-table HealthOutcome {
-  accepted_sequence:ulong;
-  state:OutcomeState;
+table ObjectSummary (reject_unknown_fields) {
+  ref:ObjectRef;
+  token:[ubyte];
+  parent:ObjectRef;
+  key:VsKey;
+  retiring:bool;
+}
+
+table BatchGetServicePoliciesRequest (reject_unknown_fields) {
+  names:[string];
+}
+
+table ServicePolicyStatus (reject_unknown_fields) {
+  name:string;
+  accepted:AcceptedVersion;
+  policy_ref:PolicyRef;
+  kind:PolicyKind;
+  revision:string;
+  policy_token:[ubyte];
+  policy_publication:[ubyte];
+  policy_digest:[ubyte];
+}
+
+table BatchGetServicePoliciesResponse (reject_unknown_fields) {
+  services:[ServicePolicyStatus];
   target_publication:[ubyte];
-  predecessor_publication:[ubyte];
+  adoption:Adoption;
+  cohort:[ubyte];
 }
 
-table OpenHealthStreamRequest (reject_unknown_fields) {
+table PolicyRef (reject_unknown_fields) {
+  source:string;
+  key:string;
+}
+
+table PolicySnapshot (reject_unknown_fields) {
+  complete:bool;
+  policies:[PolicyBinding];
+}
+
+table PolicyBinding (reject_unknown_fields) {
+  policy_ref:PolicyRef;
+  revision:string;
+  rules:[modules.acl.controlplane.aclfb.v1.Rule];
+  deny_all:bool = null;
+}
+
+table UpdateServiceRequest (reject_unknown_fields) {
+  name:string;
+  expected_token:[ubyte];
+  policy_ref:PolicyRef;
+}
+
+table UpdateServiceResponse (reject_unknown_fields) {
+  accepted:AcceptedVersion;
+}
+
+table ApplyServicePolicyRequest (reject_unknown_fields) {
+  service:ObjectRef;
+  expected_token:[ubyte];
+  expected_policy_token:[ubyte];
+  policy:PolicyBinding;
+}
+
+table ApplyServicePolicyResponse (reject_unknown_fields) {
+  policy_token:[ubyte];
+}
+
+table RetireVirtualServiceRequest (reject_unknown_fields) {
+  name:string;
+  expected_token:[ubyte];
+}
+
+table RetireVirtualServiceResponse (reject_unknown_fields) {
+  accepted:AcceptedVersion;
+}
+
+table SetOperationalState (reject_unknown_fields) {
+  real:RealRef;
+  enabled:bool = null;
+  valid_until_ms:ulong = null;
+  weight:uint = null;
+  expected_token:[ubyte];
   assignment_id:[ubyte];
-  activation_id:[ubyte];
+  sequence:ulong;
 }
 
-table OpenHealthStreamResponse {
-  stream_id:[ubyte];
-  valid_for_ms:uint;
+table RealServerState (reject_unknown_fields) {
+  real:RealRef;
+  admin_enabled:bool;
+  enabled:bool;
+  weight:uint;
+  valid_until_ms:ulong;
+  token:[ubyte];
+  assignment_id:[ubyte];
+  sequence:ulong;
 }
 
-table SubmitHealthViewRequest (reject_unknown_fields) {
-  context:HealthContext;
-  checks:[CheckerEvidence];
+table RealServerError (reject_unknown_fields) {
+  code:int;
+  reason:string;
 }
 
-table SubmitHealthViewResponse { outcome:HealthOutcome; }
-
-table SubmitHealthDeltaRequest (reject_unknown_fields) {
-  context:HealthContext;
-  checks:[CheckerEvidence];
+table RealServerUpdateTarget (reject_unknown_fields) {
+  real:RealRef;
+  token:[ubyte];
+  conflict:RealServerState;
+  error:RealServerError;
+  not_applied:bool;
 }
 
-table SubmitHealthDeltaResponse { outcome:HealthOutcome; }
+table RealServerUpdateResult (reject_unknown_fields) {
+  vs:ObjectRef;
+  targets:[RealServerUpdateTarget];
+  error:RealServerError;
+}
 
-table HeartbeatHealthRequest (reject_unknown_fields) { context:HealthContext; }
+table ListRealServerStatesRequest (reject_unknown_fields) {
+  vs:ObjectRef;
+  cursor:[ubyte];
+  limit:uint;
+}
 
-table HeartbeatHealthResponse { outcome:HealthOutcome; }
+table ListRealServerStatesResponse (reject_unknown_fields) {
+  states:[RealServerState];
+  end:PageEnd;
+}
 
-table GetHealthOutcomeRequest (reject_unknown_fields) { context:HealthContext; }
+table BatchUpdateRealServerStateGroup (reject_unknown_fields) {
+  vs:ObjectRef;
+  targets:[SetOperationalState];
+}
 
-table GetHealthOutcomeResponse { outcome:HealthOutcome; }
+table BatchUpdateRealServerStateRequest (reject_unknown_fields) {
+  groups:[BatchUpdateRealServerStateGroup];
+}
 
-/// Object names carry incarnations. Creates require permits, subsequent writes
-/// require the accepted token, and reads return bounded pages.
+table BatchUpdateRealServerStateResponse (reject_unknown_fields) {
+  results:[RealServerUpdateResult];
+}
+
 rpc_service L3bService {
+  ListRealServerStates(ListRealServerStatesRequest):ListRealServerStatesResponse;
+  BatchUpdateRealServerState(BatchUpdateRealServerStateRequest):BatchUpdateRealServerStateResponse;
   PrepareCreate(PrepareCreateRequest):PrepareCreateResponse;
   CreateVirtualService(CreateVirtualServiceRequest):CreateVirtualServiceResponse;
-  /// Replace the complete writable block under the current token.
   UpdateVirtualService(UpdateVirtualServiceRequest):UpdateVirtualServiceResponse;
+  RetireVirtualService(RetireVirtualServiceRequest):RetireVirtualServiceResponse;
   DeleteVirtualService(DeleteVirtualServiceRequest):DeleteVirtualServiceResponse;
   ListVirtualServices(ListVirtualServicesRequest):ListVirtualServicesResponse;
   CreateModuleConfig(CreateModuleConfigRequest):CreateModuleConfigResponse;
   UpdateModuleConfig(UpdateModuleConfigRequest):UpdateModuleConfigResponse;
   ListModuleConfigs(ListModuleConfigsRequest):ListModuleConfigsResponse;
-  /// Apply the complete set of administrative decisions atomically.
   UpdateRealServerState(UpdateRealServerStateRequest):UpdateRealServerStateResponse;
-  /// Apply all configured weight changes to the same accepted version.
-  UpdateRealServerWeight(UpdateRealServerWeightRequest):UpdateRealServerWeightResponse;
-  /// Read the accepted descriptor and diagnostics in byte order across pages.
   GetVirtualService(GetVirtualServiceRequest):GetVirtualServiceResponse;
   ListSessions(ListSessionsRequest):ListSessionsResponse;
   GetModuleConfig(GetModuleConfigRequest):GetModuleConfigResponse;
   ResizeVirtualServiceSessions(ResizeVirtualServiceSessionsRequest):ResizeVirtualServiceSessionsResponse;
   DeleteModuleConfig(DeleteModuleConfigRequest):DeleteModuleConfigResponse;
-  /// Observe live state or pending cleanup of a pinned incarnation.
   GetVirtualServiceStatus(GetVirtualServiceStatusRequest):GetVirtualServiceStatusResponse;
   GetModuleConfigStatus(GetModuleConfigStatusRequest):GetModuleConfigStatusResponse;
   CreateService(CreateServiceRequest):CreateServiceResponse;
-  /// Deletion requires an empty service. Adoption and reclamation are separate.
+  UpdateService(UpdateServiceRequest):UpdateServiceResponse;
+  ApplyServicePolicy(ApplyServicePolicyRequest):ApplyServicePolicyResponse;
   DeleteService(DeleteServiceRequest):DeleteServiceResponse;
   ListServices(ListServicesRequest):ListServicesResponse;
   GetService(GetServiceRequest):GetServiceResponse;
+  BatchGetServicePolicies(BatchGetServicePoliciesRequest):BatchGetServicePoliciesResponse;
   GetServiceStatus(GetServiceStatusRequest):GetServiceStatusResponse;
-  /// Open the outcome stream for one assignment activation.
-  OpenHealthStream(OpenHealthStreamRequest):OpenHealthStreamResponse;
-  /// Submit the first complete view of this activation.
-  SubmitHealthView(SubmitHealthViewRequest):SubmitHealthViewResponse;
-  /// Submit changes since the accepted sequence.
-  SubmitHealthDelta(SubmitHealthDeltaRequest):SubmitHealthDeltaResponse;
-  /// Keep an activation alive without supplying checker evidence.
-  HeartbeatHealth(HeartbeatHealthRequest):HeartbeatHealthResponse;
-  /// Re-read the stored outcome of an accepted submission.
-  GetHealthOutcome(GetHealthOutcomeRequest):GetHealthOutcomeResponse;
 }

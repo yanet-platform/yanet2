@@ -2904,19 +2904,16 @@ dependencies = [
  "flatbuffers 26.12.11",
  "http-body",
  "log",
- "netip",
  "serde",
  "serde_ignored",
  "serde_json",
  "serde_yaml",
- "tabled",
  "tempfile",
  "tokio",
  "tonic",
  "unsafe-libyaml",
  "yanet-cli",
  "yanet-cli-build",
- "yanet-filter",
 ]
 
 [[package]]

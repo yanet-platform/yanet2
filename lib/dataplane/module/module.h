@@ -140,7 +140,10 @@
 // the rows, where it kept the map in a struct vline of one block. Its
 // class_count lies before the descriptor, and the table shrank from 88 to 64
 // bytes. Readers still go through rule_table_rows and rule_table_check.
-#define YANET_MODULE_ABI_VERSION 78
+// 80: L3B v2 changes session records, real bindings and packet metadata.
+// Workers process object requests through the new dp_object handler and
+// config_gen_ectx.pending_object. Reverse ownership uses an object link.
+#define YANET_MODULE_ABI_VERSION 80
 
 // Symbol name a module .so exports carrying its compiled-against
 // YANET_MODULE_ABI_VERSION, as a uint32_t global.

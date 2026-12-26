@@ -503,22 +503,22 @@ func Test_Validate_Resize_Domain(t *testing.T) {
 }
 
 // Test_Validate_ModuleConfigBindings_Unique verifies that a configuration
-// cannot bind the same virtual service twice.
+// cannot bind the same Service twice.
 func Test_Validate_ModuleConfigBindings_Unique(t *testing.T) {
 	config := &l3bfb.ModuleConfigT{
 		Name: "config-1",
-		Bindings: &l3bfb.BindingListT{
-			Members: []*l3bfb.ObjectRefT{
-				{Name: "vs-1", Incarnation: []byte("inc")},
-				{Name: "vs-1", Incarnation: []byte("inc")},
-			},
-		},
+		Services: &l3bfb.ServiceListT{Members: []*l3bfb.ServiceBindingT{
+			{Service: &l3bfb.ObjectRefT{Name: "vs-1", Incarnation: []byte("inc")}, MembershipRevision: []byte("revision")},
+			{Service: &l3bfb.ObjectRefT{Name: "vs-1", Incarnation: []byte("inc")}, MembershipRevision: []byte("revision")},
+		}},
 	}
-	require.ErrorContains(t, validate(config, &l3bfb.ModuleConfig{}), "duplicates an earlier binding")
+	require.ErrorContains(t, config.Validate(), "duplicate service")
 
-	// The same name under another incarnation is a different binding.
-	config.Bindings.Members[1].Incarnation = []byte("other")
-	require.NoError(t, validate(config, &l3bfb.ModuleConfig{}))
+	// A second incarnation does not make the name unique.
+	config.Services.Members[1].Service.Incarnation = []byte("other")
+	require.ErrorContains(t, config.Validate(), "duplicate service")
+	config.Services.Members[1].Service.Name = "vs-2"
+	require.NoError(t, config.Validate())
 }
 
 // Test_Validate_ListSessions_LimitBound verifies that a deployment can raise
@@ -610,43 +610,6 @@ func Test_Validate_AcceptedDomains(t *testing.T) {
 	})
 }
 
-// Test_Validate_HealthContext_SequenceStartsAtOne verifies that the initial
-// view cannot be submitted with sequence zero.
-func Test_Validate_HealthContext_SequenceStartsAtOne(t *testing.T) {
-	ctx := &l3bfb.HealthContextT{
-		AssignmentId:   []byte("assignment"),
-		ActivationId:   []byte("activation"),
-		StreamId:       []byte("stream"),
-		ConfigRevision: []byte("revision"),
-	}
-	require.ErrorContains(t, validate(ctx, &l3bfb.HealthContext{}), "seq starts at 1")
-
-	ctx.Seq = 1
-	require.NoError(t, validate(ctx, &l3bfb.HealthContext{}))
-}
-
-// Test_Validate_CheckerEvidence_WindowOrder verifies that a probe which ends
-// before it starts is refused.
-func Test_Validate_CheckerEvidence_WindowOrder(t *testing.T) {
-	evidence := &l3bfb.CheckerEvidenceT{
-		Vs: &l3bfb.ObjectRefT{
-			Name:        "vs-1",
-			Incarnation: []byte("inc"),
-		},
-		Real: &l3bfb.RealRefT{
-			Key: &l3bfb.RealKeyT{
-				DestinationAddress: []byte{10, 0, 0, 3},
-			},
-			Incarnation: []byte("real-inc"),
-		},
-		CheckerId:        []byte("checker"),
-		ProbeId:          []byte("probe"),
-		ProbeStartedMs:   200,
-		ProbeCompletedMs: 100,
-	}
-	require.ErrorContains(t, validate(evidence, &l3bfb.CheckerEvidence{}), "precedes")
-}
-
 // Test_Validate_NameDomain verifies that v2 names use the F01 ASCII alphabet
 // and accept both endpoints of the 1..255 byte range.
 func Test_Validate_NameDomain(t *testing.T) {
@@ -699,16 +662,17 @@ func Test_Validate_RPCNameStorageLimit(t *testing.T) {
 	real := &l3bfb.RealRefT{
 		Key: &l3bfb.RealKeyT{DestinationAddress: []byte{192, 0, 2, 1}}, Incarnation: identity,
 	}
-	check := func(label, fieldError string, request packable, view validator, name *string) {
+	type validator interface{ Validate() error }
+	check := func(limit int, label, fieldError string, request interface{ Validate() error }, name *string) {
 		t.Run(label, func(t *testing.T) {
 			for _, length := range []int{1, 79, 80, 255, 256} {
 				t.Run(strconv.Itoa(length), func(t *testing.T) {
 					*name = string(makeName(length))
-					if length == 256 {
-						require.EqualError(t, validate(request, view), fieldError+"name must be at most 255 bytes")
+					if length > limit {
+						require.EqualError(t, request.Validate(), fieldError+"name must be at most "+strconv.Itoa(limit)+" bytes")
 						return
 					}
-					require.NoError(t, validate(request, view))
+					require.NoError(t, request.Validate())
 				})
 			}
 		})
@@ -718,9 +682,6 @@ func Test_Validate_RPCNameStorageLimit(t *testing.T) {
 	state := &l3bfb.UpdateRealServerStateRequestT{
 		Targets: []*l3bfb.SetStateT{{Real: real, Enabled: new(true)}}, ExpectedToken: identity,
 	}
-	weight := &l3bfb.UpdateRealServerWeightRequestT{
-		Targets: []*l3bfb.SetWeightT{{Real: real, Weight: new(uint32(1))}}, ExpectedToken: identity,
-	}
 	getVS := &l3bfb.GetVirtualServiceRequestT{}
 	sessions := &l3bfb.ListSessionsRequestT{}
 	getConfig := &l3bfb.GetModuleConfigRequestT{}
@@ -728,84 +689,68 @@ func Test_Validate_RPCNameStorageLimit(t *testing.T) {
 	deleteConfig := &l3bfb.DeleteModuleConfigRequestT{ExpectedToken: identity}
 	statusVS := &l3bfb.GetVirtualServiceStatusRequestT{}
 	statusConfig := &l3bfb.GetModuleConfigStatusRequestT{}
-	createService := &l3bfb.CreateServiceRequestT{Permit: identity}
+	createService := &l3bfb.CreateServiceRequestT{PolicyRef: &l3bfb.PolicyRefT{Source: "test", Key: "allow"}, Permit: identity}
 	deleteService := &l3bfb.DeleteServiceRequestT{ExpectedToken: identity}
 	getService := &l3bfb.GetServiceRequestT{}
 	statusService := &l3bfb.GetServiceStatusRequestT{}
 	for _, tc := range []struct {
 		method  string
-		request packable
-		view    validator
+		request interface{ Validate() error }
 		name    *string
 	}{
-		{"PrepareCreate", prepare, &l3bfb.PrepareCreateRequest{}, &prepare.Name},
-		{"DeleteVirtualService", deleteVS, &l3bfb.DeleteVirtualServiceRequest{}, &deleteVS.Name},
-		{"UpdateRealServerState", state, &l3bfb.UpdateRealServerStateRequest{}, &state.Name},
-		{"UpdateRealServerWeight", weight, &l3bfb.UpdateRealServerWeightRequest{}, &weight.Name},
-		{"GetVirtualService", getVS, &l3bfb.GetVirtualServiceRequest{}, &getVS.Name},
-		{"ListSessions", sessions, &l3bfb.ListSessionsRequest{}, &sessions.Name},
-		{"GetModuleConfig", getConfig, &l3bfb.GetModuleConfigRequest{}, &getConfig.Name},
-		{"ResizeVirtualServiceSessions", resize, &l3bfb.ResizeVirtualServiceSessionsRequest{}, &resize.Name},
-		{"DeleteModuleConfig", deleteConfig, &l3bfb.DeleteModuleConfigRequest{}, &deleteConfig.Name},
-		{"GetVirtualServiceStatus", statusVS, &l3bfb.GetVirtualServiceStatusRequest{}, &statusVS.Name},
-		{"GetModuleConfigStatus", statusConfig, &l3bfb.GetModuleConfigStatusRequest{}, &statusConfig.Name},
-		{"CreateService", createService, &l3bfb.CreateServiceRequest{}, &createService.Name},
-		{"DeleteService", deleteService, &l3bfb.DeleteServiceRequest{}, &deleteService.Name},
-		{"GetService", getService, &l3bfb.GetServiceRequest{}, &getService.Name},
-		{"GetServiceStatus", statusService, &l3bfb.GetServiceStatusRequest{}, &statusService.Name},
+		{"PrepareCreate", prepare, &prepare.Name},
+		{"DeleteVirtualService", deleteVS, &deleteVS.Name},
+		{"UpdateRealServerState", state, &state.Name},
+		{"GetVirtualService", getVS, &getVS.Name},
+		{"ListSessions", sessions, &sessions.Name},
+		{"ResizeVirtualServiceSessions", resize, &resize.Name},
+		{"GetVirtualServiceStatus", statusVS, &statusVS.Name},
+		{"CreateService", createService, &createService.Name},
+		{"DeleteService", deleteService, &deleteService.Name},
+		{"GetService", getService, &getService.Name},
+		{"GetServiceStatus", statusService, &statusService.Name},
 	} {
-		check(tc.method+"/name", "", tc.request, tc.view, tc.name)
+		check(255, tc.method+"/name", "", tc.request, tc.name)
 	}
+
+	prepare.Kind = new(l3bfb.KindModuleConfig)
+	check(79, "PrepareCreate/module.name", "", prepare, &prepare.Name)
+	check(79, "GetModuleConfig/name", "", getConfig, &getConfig.Name)
+	check(79, "DeleteModuleConfig/name", "", deleteConfig, &deleteConfig.Name)
+	check(79, "GetModuleConfigStatus/name", "", statusConfig, &statusConfig.Name)
 
 	createVS := &l3bfb.CreateVirtualServiceRequestT{Vs: validVirtualService(), Permit: identity}
 	updateVS := &l3bfb.UpdateVirtualServiceRequestT{Vs: validVirtualService(), ExpectedToken: identity}
 	updateVS.Vs.MaxSessionSlots = new(uint32(16))
 	for _, tc := range []struct {
 		method  string
-		request packable
-		view    validator
+		request interface{ Validate() error }
 		service *l3bfb.VirtualServiceT
 	}{
-		{"CreateVirtualService", createVS, &l3bfb.CreateVirtualServiceRequest{}, createVS.Vs},
-		{"UpdateVirtualService", updateVS, &l3bfb.UpdateVirtualServiceRequest{}, updateVS.Vs},
+		{"CreateVirtualService", createVS, createVS.Vs},
+		{"UpdateVirtualService", updateVS, updateVS.Vs},
 	} {
-		check(tc.method+"/vs.name", "vs: ", tc.request, tc.view, &tc.service.Name)
+		check(255, tc.method+"/vs.name", "vs: ", tc.request, &tc.service.Name)
 		tc.service.Name = "vs"
-		check(tc.method+"/vs.parent.name", "vs: parent: ", tc.request, tc.view, &tc.service.Parent.Name)
+		check(255, tc.method+"/vs.parent.name", "vs: parent: ", tc.request, &tc.service.Parent.Name)
 	}
 
-	config := &l3bfb.ModuleConfigT{Bindings: &l3bfb.BindingListT{
-		Members: []*l3bfb.ObjectRefT{{Name: "vs", Incarnation: identity}},
-	}}
+	config := &l3bfb.ModuleConfigT{Services: &l3bfb.ServiceListT{Members: []*l3bfb.ServiceBindingT{{Service: &l3bfb.ObjectRefT{Name: "vs", Incarnation: identity}, MembershipRevision: []byte("revision")}}}}
 	for _, tc := range []struct {
 		method  string
-		request packable
-		view    validator
+		request interface{ Validate() error }
 	}{
-		{"CreateModuleConfig", &l3bfb.CreateModuleConfigRequestT{Config: config, Permit: identity}, &l3bfb.CreateModuleConfigRequest{}},
-		{"UpdateModuleConfig", &l3bfb.UpdateModuleConfigRequestT{Config: config, ExpectedToken: identity}, &l3bfb.UpdateModuleConfigRequest{}},
+		{"CreateModuleConfig", &l3bfb.CreateModuleConfigRequestT{Config: config, Permit: identity}},
+		{"UpdateModuleConfig", &l3bfb.UpdateModuleConfigRequestT{Config: config, ExpectedToken: identity}},
 	} {
-		config.Bindings.Members[0].Name = "vs"
-		check(tc.method+"/config.name", "config: ", tc.request, tc.view, &config.Name)
+		config.Services.Members[0].Service.Name = "vs"
+		check(79, tc.method+"/config.name", "config: ", tc.request, &config.Name)
 		config.Name = "module"
-		check(tc.method+"/config.bindings.members[0].name", "config: members[0]: ", tc.request, tc.view, &config.Bindings.Members[0].Name)
+		check(255, tc.method+"/config.services.members[0].service.name", "config: members[0]: ", tc.request, &config.Services.Members[0].Service.Name)
 	}
 
 	list := &l3bfb.ListVirtualServicesRequestT{Parent: &l3bfb.ObjectRefT{Incarnation: identity}}
-	check("ListVirtualServices/parent.name", "parent: ", list, &l3bfb.ListVirtualServicesRequest{}, &list.Parent.Name)
-	context := &l3bfb.HealthContextT{
-		AssignmentId: identity, ActivationId: identity, StreamId: identity,
-		ConfigRevision: identity, Seq: 1,
-	}
-	checks := []*l3bfb.CheckerEvidenceT{{
-		Vs: &l3bfb.ObjectRefT{Incarnation: identity}, Real: real, CheckerId: identity, ProbeId: identity,
-	}}
-	check("SubmitHealthView/checks[0].vs.name", "checks[0]: vs: ",
-		&l3bfb.SubmitHealthViewRequestT{Context: context, Checks: checks}, &l3bfb.SubmitHealthViewRequest{}, &checks[0].Vs.Name,
-	)
-	check("SubmitHealthDelta/checks[0].vs.name", "checks[0]: vs: ",
-		&l3bfb.SubmitHealthDeltaRequestT{Context: context, Checks: checks}, &l3bfb.SubmitHealthDeltaRequest{}, &checks[0].Vs.Name,
-	)
+	check(255, "ListVirtualServices/parent.name", "parent: ", list, &list.Parent.Name)
 }
 
 // makeName returns a domain-conforming name of the requested length.
@@ -907,21 +852,20 @@ func Test_Validate_SetStateAndWeight_OperationValueRequired(t *testing.T) {
 		validate(&l3bfb.SetStateT{Real: real}, &l3bfb.SetState{}),
 		"enabled is required",
 	)
-	require.ErrorContains(
-		t,
-		validate(&l3bfb.SetWeightT{Real: real}, &l3bfb.SetWeight{}),
-		"weight is required",
-	)
-
 	enabled := false
 	require.NoError(t, validate(&l3bfb.SetStateT{
 		Real:    real,
 		Enabled: &enabled,
 	}, &l3bfb.SetState{}))
-	require.NoError(t, validate(&l3bfb.SetWeightT{
-		Real:   real,
-		Weight: new(uint32(0)),
-	}, &l3bfb.SetWeight{}))
+	target := &l3bfb.SetOperationalStateT{Real: real, Enabled: &enabled, Sequence: 1, ExpectedToken: make([]byte, 32), AssignmentId: make([]byte, 32), ValidUntilMs: new(uint64(0))}
+	require.Error(t, target.Validate())
+	target.Weight = new(uint32(0))
+	require.NoError(t, validate(target, &l3bfb.SetOperationalState{}))
+	target.Sequence = 0
+	require.Error(t, target.Validate())
+	target.Sequence = 1
+	target.Enabled = nil
+	require.Error(t, target.Validate())
 }
 
 // Test_Validate_UpdateRealServerTargets verifies that an empty vector and a
@@ -1058,16 +1002,18 @@ func Test_Validate_IdentityWidth(t *testing.T) {
 // a rename.
 func Test_Validate_RequestsImplementValidator(t *testing.T) {
 	requests := []validator{
+		&l3bfb.ListRealServerStatesRequest{},
+		&l3bfb.BatchUpdateRealServerStateRequest{},
 		&l3bfb.PrepareCreateRequest{},
 		&l3bfb.CreateVirtualServiceRequest{},
 		&l3bfb.UpdateVirtualServiceRequest{},
+		&l3bfb.RetireVirtualServiceRequest{},
 		&l3bfb.DeleteVirtualServiceRequest{},
 		&l3bfb.ListVirtualServicesRequest{},
 		&l3bfb.CreateModuleConfigRequest{},
 		&l3bfb.UpdateModuleConfigRequest{},
 		&l3bfb.ListModuleConfigsRequest{},
 		&l3bfb.UpdateRealServerStateRequest{},
-		&l3bfb.UpdateRealServerWeightRequest{},
 		&l3bfb.GetVirtualServiceRequest{},
 		&l3bfb.ListSessionsRequest{},
 		&l3bfb.GetModuleConfigRequest{},
@@ -1076,15 +1022,13 @@ func Test_Validate_RequestsImplementValidator(t *testing.T) {
 		&l3bfb.GetVirtualServiceStatusRequest{},
 		&l3bfb.GetModuleConfigStatusRequest{},
 		&l3bfb.CreateServiceRequest{},
+		&l3bfb.UpdateServiceRequest{},
+		&l3bfb.ApplyServicePolicyRequest{},
 		&l3bfb.DeleteServiceRequest{},
 		&l3bfb.ListServicesRequest{},
 		&l3bfb.GetServiceRequest{},
+		&l3bfb.BatchGetServicePoliciesRequest{},
 		&l3bfb.GetServiceStatusRequest{},
-		&l3bfb.OpenHealthStreamRequest{},
-		&l3bfb.SubmitHealthViewRequest{},
-		&l3bfb.SubmitHealthDeltaRequest{},
-		&l3bfb.HeartbeatHealthRequest{},
-		&l3bfb.GetHealthOutcomeRequest{},
 	}
 	require.Len(t, requests, 27)
 }
@@ -1148,8 +1092,8 @@ func Test_Validate_UpdateRealServer_StructuralPrecedesToken(t *testing.T) {
 	state := &l3bfb.UpdateRealServerStateRequestT{Name: "vs-1"}
 	require.ErrorContains(t, validate(state, &l3bfb.UpdateRealServerStateRequest{}), "targets must not be empty")
 
-	weight := &l3bfb.UpdateRealServerWeightRequestT{Name: "vs-1"}
-	require.ErrorContains(t, validate(weight, &l3bfb.UpdateRealServerWeightRequest{}), "targets must not be empty")
+	group := &l3bfb.BatchUpdateRealServerStateGroupT{Vs: &l3bfb.ObjectRefT{Name: "vs-1", Incarnation: []byte{1}}}
+	require.ErrorContains(t, group.Validate(), "targets")
 }
 
 // Test_SnapshotPage_Validate verifies that a terminal chunk exhausts the
@@ -1191,31 +1135,14 @@ func Test_SnapshotPage_Validate(t *testing.T) {
 	}
 }
 
-// Test_HealthSubmission_Presence verifies that a failed probe with zero
-// weight survives receipt with a full-width sequence and timestamp.
-func Test_HealthSubmission_Presence(t *testing.T) {
-	context := &l3bfb.HealthContextT{
-		AssignmentId: []byte{1}, ActivationId: []byte{2}, StreamId: []byte{3},
-		Seq: ^uint64(0), ConfigRevision: []byte{4},
-	}
-	checks := []*l3bfb.CheckerEvidenceT{{
-		Vs:        &l3bfb.ObjectRefT{Name: "vs", Incarnation: []byte{5}},
-		Real:      &l3bfb.RealRefT{Key: &l3bfb.RealKeyT{DestinationAddress: []byte{192, 0, 2, 1}}, Incarnation: []byte{6}},
-		CheckerId: []byte{7}, ProbeId: []byte{8}, ProbeCompletedMs: ^uint64(0),
-		Success: new(false), QuorumWeight: new(uint32(0)),
-	}}
-	request := &l3bfb.SubmitHealthDeltaRequestT{Context: context, Checks: checks}
-	var delta l3bfb.SubmitHealthDeltaRequest
-	require.True(t, delta.InitFlatBuffer(pack(request)))
-	require.NoError(t, delta.Validate())
-	require.Equal(t, request, delta.UnPack())
-	checks[0].Success = nil
-	checks[0].QuorumWeight = nil
-	var view l3bfb.SubmitHealthViewRequest
-	require.True(t, view.InitFlatBuffer(pack(&l3bfb.SubmitHealthViewRequestT{Context: context, Checks: checks})))
-	require.NoError(t, view.Validate())
-	var check l3bfb.CheckerEvidence
-	require.True(t, view.Checks(&check, 0))
-	require.Nil(t, check.Success())
-	require.Nil(t, check.QuorumWeight())
+func Test_Validate_ExplicitClear(t *testing.T) {
+	config := &l3bfb.ModuleConfigT{Name: "module"}
+	require.Error(t, validate(config, &l3bfb.ModuleConfig{}))
+	config.Services = &l3bfb.ServiceListT{}
+	require.NoError(t, validate(config, &l3bfb.ModuleConfig{}))
+	vs := validVirtualService()
+	vs.Reals = nil
+	require.Error(t, validate(vs, &l3bfb.VirtualService{}))
+	vs.Reals = &l3bfb.RealListT{}
+	require.NoError(t, validate(vs, &l3bfb.VirtualService{}))
 }

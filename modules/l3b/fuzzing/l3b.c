@@ -8,7 +8,7 @@
  * queried, and the zeroed execution context resolves no linked virtual
  * service. Parsed inputs therefore exercise the module's own guards —
  * fragment exclusion, transport eligibility, head residency, the
- * unmatched-transport drop and the unmatched-Echo pass-through — while
+ * unmatched transport and Echo drops — while
  * destination classification and service dispatch, which need a
  * published generation carrying rules and a linked service, stay out
  * of this target's reach.
