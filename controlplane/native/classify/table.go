@@ -62,28 +62,35 @@ func cellSlice(desc *layout.ShmVmapDesc) *shm.VSlice[uint32] {
 	return (*shm.VSlice[uint32])(unsafe.Pointer(desc))
 }
 
-// initValueTable allocates a table of vDim rows of hDim values in a child
-// memory context of the entity's named name: its cells one virtual slice
-// of the entity, row after row. It returns the rows of sliceRows for the
-// caller to write every value of, then to pass to commitSliceRows.
-//
-// A failure frees what the call allocated.
-func initValueTable(table *layout.ValueTable, entity *layout.CpEntity, name string, vDim, hDim uint32) ([][]uint32, error) {
+// initCells allocates the words of a classifier in a child context.
+// A failed allocation leaves neither a slice nor a child to free.
+func initCells(
+	slot *shm.Ptr[layout.MemoryContext], cells *layout.ShmVmapDesc,
+	entity *layout.CpEntity, name string, words uint64,
+) (cellCursor, error) {
 	context := shmalloc.AllocNode[layout.MemoryContext](&entity.MemoryContext, 0)
 	if context == nil {
-		return nil, fmt.Errorf("value table %q of %d by %d: memory context: %w", name, vDim, hDim, shmalloc.ErrNoMemory)
+		return cellCursor{}, fmt.Errorf("table %q: memory context: %w", name, shmalloc.ErrNoMemory)
 	}
 	build := sdk.ForEntity(entity).InitChild(context, name)
-	table.MemoryContext.Set(context)
-	table.VDim = vDim
-	table.HDim = hDim
-
-	slice := cellSlice(&table.Values)
-	if err := build.BuildZeroedVSlice(slice, uint64(vDim)*uint64(hDim)); err != nil {
-		freeValueTable(table)
-		return nil, fmt.Errorf("value table %q of %d by %d: %w", name, vDim, hDim, err)
+	slot.Set(context)
+	slice := cellSlice(cells)
+	if err := build.BuildZeroedVSlice(slice, words); err != nil {
+		freeTable(slot, slice)
+		return cellCursor{}, fmt.Errorf("table %q of %d words: %w", name, words, err)
 	}
-	return sliceRows(newCellCursor(slice), vDim, hDim), nil
+	return newCellCursor(slice), nil
+}
+
+// initValueTable returns rows ready to fill, staging only those that
+// cross an extent boundary.
+func initValueTable(table *layout.ValueTable, entity *layout.CpEntity, name string, vDim, hDim uint32) ([][]uint32, error) {
+	cursor, err := initCells(&table.MemoryContext, &table.Values, entity, name, uint64(vDim)*uint64(hDim))
+	if err != nil {
+		return nil, err
+	}
+	table.VDim, table.HDim = vDim, hDim
+	return sliceRows(cursor, vDim, hDim), nil
 }
 
 // sliceRows returns the vDim rows of hDim cells after a cursor, in order,
@@ -109,9 +116,9 @@ func sliceRows(cursor cellCursor, vDim, hDim uint32) [][]uint32 {
 	return rows
 }
 
-// commitSliceRows copies the rows sliceRows staged on the Go heap into their
-// cells after the same cursor, across every extent bound each crosses.
-func commitSliceRows(cursor cellCursor, rows [][]uint32) {
+// commitSliceRows copies staged rows across extent boundaries and returns
+// the cursor just past the last row.
+func commitSliceRows(cursor cellCursor, rows [][]uint32) cellCursor {
 	for _, row := range rows {
 		for len(row) > 0 {
 			run := cursor.Next(len(row))
@@ -121,6 +128,7 @@ func commitSliceRows(cursor cellCursor, rows [][]uint32) {
 			row = row[len(run):]
 		}
 	}
+	return cursor
 }
 
 // cellCursor walks the cells of a slice's extents in order.
@@ -152,6 +160,27 @@ func (m *cellCursor) Next(count int) []uint32 {
 	run := m.Cells[:count:count]
 	m.Cells = m.Cells[count:]
 	return run
+}
+
+// Read borrows a contiguous run, copying only across extent boundaries.
+func (m *cellCursor) Read(count int) []uint32 {
+	run := m.Next(count)
+	if len(run) == count {
+		return run
+	}
+	cells := make([]uint32, count)
+	for filled := copy(cells, run); filled < count; {
+		filled += copy(cells[filled:], m.Next(count-filled))
+	}
+	return cells
+}
+
+// Write copies consecutive words into the slice across extent boundaries.
+func (m *cellCursor) Write(words []uint32) {
+	for len(words) != 0 {
+		run := m.Next(len(words))
+		words = words[copy(run, words):]
+	}
 }
 
 // freeValueTable releases a table's cells and its memory context. It is safe

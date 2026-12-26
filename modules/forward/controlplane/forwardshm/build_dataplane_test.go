@@ -38,13 +38,19 @@ type forwardDataplane struct {
 // published.
 func newForwardDataplane(t testing.TB) *forwardDataplane {
 	t.Helper()
+	return newForwardDataplaneWithMemory(t, 32*datasize.MB)
+}
+
+// newForwardDataplaneWithMemory reserves the requested space for the owner.
+func newForwardDataplaneWithMemory(t testing.TB, size datasize.ByteSize) *forwardDataplane {
+	t.Helper()
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
-		CPMemory:    uint64(128 * datasize.MB),
+		CPMemory:    uint64(96*datasize.MB + size),
 		Devices:     devices,
 		Modules:     []string{"forward"},
 		DeviceTypes: []string{"plain"},
 	})
-	owner, err := agent.Attach(dataplane.Instance(), "owner", uint64(32*datasize.MB))
+	owner, err := agent.Attach(dataplane.Instance(), "owner", uint64(size))
 	require.NoError(t, err)
 	return &forwardDataplane{Dataplane: dataplane, owner: owner}
 }
@@ -231,6 +237,110 @@ func Test_NewConfig_DataplaneForwardsByRules(t *testing.T) {
 			require.Equal(t, entries, dataplane.entryCounts(t), "the device entries")
 		})
 	}
+}
+
+// Test_NewConfig_IPv6HostPages verifies that the worker distinguishes
+// hosts on both sides of a page boundary from other addresses in the row.
+func Test_NewConfig_IPv6HostPages(t *testing.T) {
+	dataplane := newForwardDataplane(t)
+	rules := make([]forwardshm.ForwardRule, 257)
+	for idx := range rules {
+		prefix := fmt.Sprintf("2001:db8:%x::%x/128", idx, idx)
+		rules[idx] = forwardshm.ForwardRule{
+			VlanRanges: filter.VlanRanges{{To: 4095}},
+			Src6s:      []xnetip.BiContiguous{xnetip.MustParseBiContiguous(prefix)},
+			Dst6s:      any6,
+			Target:     "port1",
+			Mode:       forwardshm.ModeOut,
+			Counter:    fmt.Sprintf("host%d", idx),
+		}
+	}
+	module, err := forwardshm.NewConfig(dataplane.owner, "forward0", rules)
+	require.NoError(t, err)
+	require.NotZero(t, configOf(module).ClassifierNet6.SrcAttr.PageCount)
+	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
+	dataplane.publishTopology(t)
+
+	want := map[string]uint64{}
+	for _, host := range []int{0, 126, 127, 128, 255, 256} {
+		for _, low := range []int{host, host + 1} {
+			source := fmt.Sprintf("2001:db8:%x::%x", host, low)
+			_, err := dataplane.Round(0, 0, udp6(t, source, "2001:db8:ffff::1"))
+			require.NoError(t, err)
+			if low == host {
+				want[rules[host].Counter]++
+			}
+		}
+	}
+	counts := dataplane.counts(t, zone.CounterTag{Key: "module_name", Value: "forward0"})
+	for _, rule := range rules {
+		require.Equal(t, want[rule.Counter], counts[rule.Counter], rule.Counter)
+	}
+}
+
+// Test_NewConfig_WideIPv6Pages verifies that the worker keeps the high
+// bits of both a page number and the class it selects.
+func Test_NewConfig_WideIPv6Pages(t *testing.T) {
+	dataplane := newForwardDataplaneWithMemory(t, 96*datasize.MB)
+	rules := make([]forwardshm.ForwardRule, 1<<16)
+	for idx := range rules {
+		prefix := fmt.Sprintf("2001:db8:0:%x::1/128", idx)
+		rules[idx] = forwardshm.ForwardRule{
+			VlanRanges: filter.VlanRanges{{To: 4095}},
+			Src6s:      []xnetip.BiContiguous{xnetip.MustParseBiContiguous(prefix)},
+			Dst6s:      any6,
+			Target:     "port1",
+			Mode:       forwardshm.ModeOut,
+			Counter:    "other",
+		}
+	}
+	// Each first page holds a different class. The extra columns make
+	// the second pages of the other rows share a page of misses.
+	for low := range 192 {
+		prefix := fmt.Sprintf("2001:db8:1::%x/128", low)
+		rules[0].Src6s = append(rules[0].Src6s, xnetip.MustParseBiContiguous(prefix))
+	}
+	rules[len(rules)-1].Counter = "last"
+	module, err := forwardshm.NewConfig(dataplane.owner, "forward0", rules)
+	require.NoError(t, err)
+	source := &configOf(module).ClassifierNet6.SrcAttr
+	require.EqualValues(t, 1, source.WidePages)
+	require.EqualValues(t, 1, source.WideClasses)
+	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
+	dataplane.publishTopology(t)
+
+	for _, source := range []string{"2001:db8::1", "2001:db8:0:ffff::1", "2001:db8:0:ffff::2"} {
+		_, err := dataplane.Round(0, 0, udp6(t, source, "2001:db8:ffff::1"))
+		require.NoError(t, err)
+	}
+	counts := dataplane.counts(t, zone.CounterTag{Key: "module_name", Value: "forward0"})
+	require.EqualValues(t, 1, counts["last"])
+	require.EqualValues(t, 1, counts["other"])
+}
+
+// Test_UpdateModules_RefusesInvalidIPv6Index verifies that a root asking
+// for more bytes than its storage holds cannot enter the dataplane.
+func Test_UpdateModules_RefusesInvalidIPv6Index(t *testing.T) {
+	dataplane := newForwardDataplane(t)
+	published, err := forwardshm.NewConfig(dataplane.owner, "forward0", mixedRules())
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{published}, dataplane.deliver()))
+	dataplane.publishTopology(t)
+
+	module, err := forwardshm.NewConfig(dataplane.owner, "forward0", mixedRules())
+	require.NoError(t, err)
+	source := &configOf(module).ClassifierNet6.SrcAttr
+	require.EqualValues(t, 56, source.HiShift)
+	source.HiShift = 48
+
+	err = cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver())
+
+	var refusal *cpconfig.PrepareError
+	require.ErrorAs(t, err, &refusal)
+	require.Equal(t, syscall.EINVAL, refusal.Errno)
+	require.Zero(t, source.Hi.Words.AbsView)
+	source.HiShift = 56
+	require.NoError(t, forwardshm.FreeConfig(module))
 }
 
 // Test_UpdateModules_RefusesTableOfOtherDimensions verifies that a

@@ -280,9 +280,9 @@ func Test_NewConfig_MergesShadowedAddresses(t *testing.T) {
 	require.EqualValues(t, 2, core4.NetsJoint.HDim)
 	require.EqualValues(t, 4, core6.NetsJoint.VDim)
 	require.EqualValues(t, 2, core6.NetsJoint.HDim)
-	require.EqualValues(t, 3, core6.Net6SrcAttr.Comb.VDim)
-	require.EqualValues(t, 4, core6.Net6SrcAttr.Comb.HDim)
-	require.Zero(t, core6.Net6DstAttr.Comb.Values.ElemLen)
+	require.EqualValues(t, 3, core6.Net6SrcAttr.Rows)
+	require.EqualValues(t, 4, core6.Net6SrcAttr.Columns)
+	require.Zero(t, core6.Net6DstAttr.Comb.Words.ElemLen)
 	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
 	dataplane.publishTopology(t)
 

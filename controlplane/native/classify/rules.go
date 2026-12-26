@@ -240,9 +240,7 @@ func commitRuleTable(build sdk.BuildContext, table *layout.RuleTable, painter *r
 	table.ClassCount = classCount
 
 	cursor := newCellCursor(slice)
-	for len(classMap) > 0 {
-		classMap = classMap[copy(cursor.Next(len(classMap)), classMap):]
-	}
+	cursor.Write(classMap)
 	rows := sliceRows(cursor, classCount, table.HDim)
 	var row ruleRow
 	for number, value := range firstValues {
