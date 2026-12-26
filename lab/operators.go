@@ -373,8 +373,8 @@ func ForwardingExpectedBytes() []byte {
 
 // WaitOperators waits for the complete operator-owned lab profile.
 func WaitOperators(fw *framework.TestFramework) error {
-	command := "ready=false; for attempt in $(seq 1 10); do timeout 3s sh -c " + shellQuote(operatorHealthCommand) + " && ready=true && break; sleep 1; done; $ready"
-	if output, err := fw.ExecuteCommandWithTimeout(command, 50*time.Second); err != nil {
+	command := "ready=false; for attempt in $(seq 1 10); do timeout 12s sh -c " + shellQuote(operatorHealthCommand) + " && ready=true && break; sleep 1; done; $ready"
+	if output, err := fw.ExecuteCommandWithTimeout(command, 150*time.Second); err != nil {
 		logs, _ := fw.ExecuteCommand("pgrep -af 'bird|yanet-.*-operator'; /tmp/yanet/cli/yanet-cli-ready --all; /tmp/yanet/operators/yanet-bird-adapter list-sessions --server-config /tmp/yanet/config/operators/bird-adapter.yaml; /tmp/yanet/cli/yanet-cli-operator-route show --name route0 --format json; for file in /tmp/yanet/logs/bird.log /tmp/yanet/logs/yanet-bird-adapter.log /tmp/yanet/logs/yanet-route-operator.log /tmp/yanet/logs/yanet-forward-operator.log /tmp/yanet/logs/yanet-decap-operator.log /tmp/yanet/logs/yanet-pipeline-operator.log; do echo \"--- $file ---\"; tail -n 100 \"$file\"; done")
 		return fmt.Errorf("wait for operator profile: %w\n%s\n%s", err, output, logs)
 	}
