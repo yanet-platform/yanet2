@@ -3,6 +3,8 @@
 use bytesize::ByteSize;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
+use flatbuffers::FlatBufferBuilder;
+use serde::Serialize;
 use tabled::Tabled;
 use tonic::codec::CompressionEncoding;
 use ync::{
@@ -12,11 +14,19 @@ use ync::{
     display::{self, print_table_from_entries},
     errors::Error,
     output,
+    rpc::FlatRequest,
 };
 use ynpb::pb::{
-    ArenaInfo, ExtendAgentRequest, GetLevelRequest, ListArenasRequest, UpdateLevelRequest,
-    logging_client::LoggingClient, logging_server::SERVICE_NAME as LOGGING_SERVICE,
-    memory_service_client::MemoryServiceClient, memory_service_server::SERVICE_NAME as MEMORY_SERVICE,
+    ArenaInfo, ExtendAgentRequest, ListArenasRequest, memory_service_client::MemoryServiceClient,
+    memory_service_server::SERVICE_NAME as MEMORY_SERVICE,
+};
+
+mod wire {
+    include!(concat!(env!("OUT_DIR"), "/logging_client.rs"));
+}
+
+use self::wire::{
+    controlplane::ynfb::v_1 as fb, logging_client::LoggingClient, logging_server::SERVICE_NAME as LOGGING_SERVICE,
 };
 
 fn memory_client(channel: LayeredChannel) -> MemoryServiceClient<LayeredChannel> {
@@ -87,7 +97,7 @@ fn parse_size(raw: &str) -> Result<ByteSize, String> {
 }
 
 /// Log level for the logging service.
-#[derive(Debug, Clone, ValueEnum)]
+#[derive(Debug, Clone, Copy, ValueEnum)]
 enum LogLevel {
     Debug,
     Info,
@@ -95,13 +105,28 @@ enum LogLevel {
     Error,
 }
 
-impl From<LogLevel> for ynpb::pb::LogLevel {
+impl From<LogLevel> for fb::LogLevel {
     fn from(level: LogLevel) -> Self {
         match level {
-            LogLevel::Debug => Self::Debug,
-            LogLevel::Info => Self::Info,
-            LogLevel::Warn => Self::Warn,
-            LogLevel::Error => Self::Error,
+            LogLevel::Debug => Self::DEBUG,
+            LogLevel::Info => Self::INFO,
+            LogLevel::Warn => Self::WARN,
+            LogLevel::Error => Self::ERROR,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct LogLevelReport {
+    level: String,
+}
+
+impl From<fb::LogLevel> for LogLevelReport {
+    fn from(level: fb::LogLevel) -> Self {
+        Self {
+            level: level
+                .variant_name()
+                .map_or_else(|| level.0.to_string(), str::to_ascii_lowercase),
         }
     }
 }
@@ -147,12 +172,13 @@ async fn run_logging(connection: &ConnectionArgs, mode: LoggingCmd) -> Result<()
 
     match mode {
         LoggingCmd::SetLevel(cmd) => {
-            let request = UpdateLevelRequest {
-                level: ynpb::pb::LogLevel::from(cmd.level.clone()).into(),
-            };
             service
-                .unary(action, request, async |client, request| {
-                    client.update_level(request).await
+                .unary(action, cmd.level, async |client, level| {
+                    let mut builder = FlatBufferBuilder::new();
+                    let args = fb::UpdateLevelRequestArgs { level: level.into() };
+                    let root = fb::UpdateLevelRequest::create(&mut builder, &args);
+                    let response = client.update_level(FlatRequest::finish(builder, root)).await?;
+                    Ok(response.map(|_| ()))
                 })
                 .await?;
 
@@ -164,18 +190,17 @@ async fn run_logging(connection: &ConnectionArgs, mode: LoggingCmd) -> Result<()
         }
         LoggingCmd::Show => {
             let response = service
-                .unary(action, GetLevelRequest {}, async |client, request| {
-                    client.get_level(request).await
+                .unary(action, (), async |client, ()| {
+                    let mut builder = FlatBufferBuilder::new();
+                    let root = fb::GetLevelRequest::create(&mut builder, &fb::GetLevelRequestArgs {});
+                    let response = client.get_level(FlatRequest::finish(builder, root)).await?;
+                    Ok(response.map(|message| LogLevelReport::from(message.root().level())))
                 })
                 .await?;
 
             output::data(
                 || &response,
-                || {
-                    display::KeyValue::new()
-                        .row("level", ynpb::log_level_name(response.level))
-                        .print()
-                },
+                || display::KeyValue::new().row("level", &response.level).print(),
             );
         }
     }
@@ -292,4 +317,28 @@ fn agent_candidates() -> Vec<CompletionCandidate> {
 
         Ok(names)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_log_level_report_known_values() {
+        for (level, expected) in [
+            (LogLevel::Debug, "debug"),
+            (LogLevel::Info, "info"),
+            (LogLevel::Warn, "warn"),
+            (LogLevel::Error, "error"),
+        ] {
+            let report = LogLevelReport::from(fb::LogLevel::from(level));
+            assert_eq!(expected, report.level);
+        }
+    }
+
+    #[test]
+    fn test_log_level_report_unknown_number_is_a_json_string() {
+        let report = LogLevelReport::from(fb::LogLevel(7));
+        assert_eq!(r#"{"level":"7"}"#, serde_json::to_string(&report).unwrap());
+    }
 }

@@ -1,0 +1,26 @@
+namespace controlplane.ynfb.v1;
+
+/// The minimum logging level applies to the whole control plane process.
+rpc_service Logging {
+  UpdateLevel(UpdateLevelRequest):UpdateLevelResponse;
+  GetLevel(GetLevelRequest):GetLevelResponse;
+}
+
+enum LogLevel:int {
+  DEBUG = -1,
+  INFO = 0,
+  WARN = 3,
+  ERROR = 4
+}
+
+table UpdateLevelRequest {
+  level:LogLevel = INFO;
+}
+
+table UpdateLevelResponse {}
+
+table GetLevelRequest {}
+
+table GetLevelResponse {
+  level:LogLevel = INFO;
+}

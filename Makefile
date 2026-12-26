@@ -204,7 +204,7 @@ ACL_FB_INPUTS := $(ACL_FB)/acl.fbs $(ACL_FB)/transport.fbs $(FILTER_FB)/filter.f
 	$(COMMON_FB)/ipv4addr.fbs $(COMMON_FB)/ipv4network.fbs \
 	$(COMMON_FB)/ipv6addr.fbs $(COMMON_FB)/ipv6network.fbs common/commonfb/flatc-version Makefile
 YN_FB := controlplane/ynfb/v1
-YN_SERVICES := $(addprefix $(YN_FB)/,auth gateway)
+YN_SERVICES := $(addprefix $(YN_FB)/,auth gateway logging)
 YN_INPUTS := common/commonfb/flatc-version Makefile
 YN_SCHEMAS := $(addprefix $(FB_BUILD_DIR)/,$(addsuffix .bfbs,$(YN_SERVICES)))
 METRICS_FB := common/metricsfb/v1
