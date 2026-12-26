@@ -5,9 +5,8 @@ import (
 	"net/netip"
 	"time"
 
-	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
-
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	fwstatemapfb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapfb/v1"
 )
 
 const (
@@ -106,7 +105,7 @@ func validateOptionalMapName(field, name string) error {
 	if name == "" {
 		return nil
 	}
-	return fwstatemappb.ValidateMapNameField(field, name)
+	return fwstatemapfb.ValidateMapNameField(field, []byte(name))
 }
 
 // ValidateTimeouts rejects timeout values that do not fit in

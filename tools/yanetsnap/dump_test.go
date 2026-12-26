@@ -22,7 +22,7 @@ import (
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
 	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
-	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
+	fwstatemapfb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapfb/v1"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
@@ -140,8 +140,8 @@ func (m *fakeRegistries) Workers(
 // refusal the test gives, beside the trailer the test gives, and refuses
 // to read a map with the refusal of its own.
 type fakeMaps struct {
-	fwstatemappb.UnimplementedFWStateMapServiceServer
-	listed  *fwstatemappb.ListMapsResponse
+	fwstatemapfb.UnimplementedFWStateMapServiceServer
+	listed  *fwstatemapfb.ListMapsResponseT
 	refusal error
 	unread  error
 	trailer metadata.MD
@@ -149,18 +149,23 @@ type fakeMaps struct {
 
 func (m *fakeMaps) ListMaps(
 	ctx context.Context,
-	request *fwstatemappb.ListMapsRequest,
-) (*fwstatemappb.ListMapsResponse, error) {
+	request *fwstatemapfb.ListMapsRequest,
+) (*xgrpc.FlatBuffer[fwstatemapfb.ListMapsResponse], error) {
 	if m.trailer != nil {
 		grpc.SetTrailer(ctx, m.trailer)
 	}
-	return m.listed, m.refusal
+	if m.refusal != nil {
+		return nil, m.refusal
+	}
+	builder := flatbuffers.NewBuilder(128)
+	builder.Finish(m.listed.Pack(builder))
+	return xgrpc.TakeFlatBuffer[fwstatemapfb.ListMapsResponse](builder), nil
 }
 
 func (m *fakeMaps) GetMapStats(
 	ctx context.Context,
-	request *fwstatemappb.GetMapStatsRequest,
-) (*fwstatemappb.GetMapStatsResponse, error) {
+	request *fwstatemapfb.GetMapStatsRequest,
+) (*xgrpc.FlatBuffer[fwstatemapfb.GetMapStatsResponse], error) {
 	return nil, m.unread
 }
 
@@ -431,7 +436,7 @@ func Test_Dump_RecordsAClassItCouldNotList(t *testing.T) {
 		{
 			name: "fwstate maps",
 			register: func(server *grpc.Server) {
-				fwstatemappb.RegisterFWStateMapServiceServer(server, &fakeMaps{refusal: refusal})
+				fwstatemapfb.RegisterFWStateMapServiceServer(server, &fakeMaps{refusal: refusal})
 			},
 			want: "fwstate maps: Unavailable: away",
 		},
@@ -504,6 +509,20 @@ func Test_Dump_KeepsTwoObjectsWhoseNamesEscapeAlike(t *testing.T) {
 	require.Len(t, paths, 2)
 }
 
+// Test_Dump_RejectsIncompleteMapKinds verifies that a name without its kind
+// cannot be replayed as a default IPv4 map.
+func Test_Dump_RejectsIncompleteMapKinds(t *testing.T) {
+	inspected := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{}}
+	snapshot, _ := captureFrom(t, inspected, func(server *grpc.Server) {
+		fwstatemapfb.RegisterFWStateMapServiceServer(server, &fakeMaps{
+			listed: &fwstatemapfb.ListMapsResponseT{Maps: []string{"fw9"}},
+		})
+	})
+	require.Empty(t, snapshot.Maps)
+	require.Len(t, snapshot.ListingMisses, 1)
+	require.Equal(t, yanetsnap.ClassMaps, snapshot.ListingMisses[0].Class)
+}
+
 // Test_Dump_NamesAMapItCouldNotRead verifies that a map the gateway
 // lists and then refuses to read is named in the manifest with the
 // reason. The snapshot then says what it does not hold, so a replay
@@ -512,10 +531,10 @@ func Test_Dump_KeepsTwoObjectsWhoseNamesEscapeAlike(t *testing.T) {
 func Test_Dump_NamesAMapItCouldNotRead(t *testing.T) {
 	inspected := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{}}
 	snapshot, _ := captureFrom(t, inspected, func(server *grpc.Server) {
-		fwstatemappb.RegisterFWStateMapServiceServer(server, &fakeMaps{
-			listed: &fwstatemappb.ListMapsResponse{
+		fwstatemapfb.RegisterFWStateMapServiceServer(server, &fakeMaps{
+			listed: &fwstatemapfb.ListMapsResponseT{
 				Maps:  []string{"fw9"},
-				Kinds: map[string]fwstatemappb.Kind{"fw9": fwstatemappb.Kind_V4},
+				Kinds: []fwstatemapfb.Kind{fwstatemapfb.KindV4},
 			},
 			unread: status.Error(codes.Unavailable, "away"),
 		})
@@ -576,7 +595,7 @@ func Test_Dump_TellsAnUnservedServiceFromARefusedRead(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			snapshot, problems := captureFrom(t, inspected, func(server *grpc.Server) {
-				fwstatemappb.RegisterFWStateMapServiceServer(server,
+				fwstatemapfb.RegisterFWStateMapServiceServer(server,
 					&fakeMaps{refusal: tc.refusal, trailer: tc.trailer})
 			})
 

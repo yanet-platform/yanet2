@@ -12,7 +12,7 @@ import (
 	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
 	pdumppb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
 	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
-	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
+	fwstatemapfb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapfb/v1"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
@@ -44,11 +44,9 @@ func capturedSnapshot(t *testing.T) *yanetsnap.Snapshot {
 		Devices: []yanetsnap.Config{vlanSnapshot(t, 100).Devices[0], generator.Devices[0]},
 		Frames:  generator.Frames,
 		Maps: []yanetsnap.Map{{
-			Name: "fw4",
-			Kind: fwstatemappb.Kind_V4,
-			Stats: &fwstatemappb.GetMapStatsResponse{
-				Stats: &fwstatemappb.MapStats{IndexSize: 1024, ExtraBucketCount: 64},
-			},
+			Name:  "fw4",
+			Kind:  fwstatemapfb.KindV4,
+			Stats: mapStats(1024, 64),
 		}},
 	}
 }
@@ -122,14 +120,14 @@ func Test_Compare_ReportsWhatDiffers(t *testing.T) {
 			name:     "another sizing of the table",
 			messages: true,
 			change: func(_ *yanetsnap.Snapshot, actual *yanetsnap.Snapshot) {
-				actual.Maps[0].Stats.Stats.IndexSize = 2048
+				actual.Maps[0].Stats = mapStats(2048, 64)
 			},
 			want: []string{"fwstate map fw4 differs: snapshot V4/1024/64, target V4/2048/64"},
 		},
 		{
 			name: "another sizing of the table, kind alone",
 			change: func(_ *yanetsnap.Snapshot, actual *yanetsnap.Snapshot) {
-				actual.Maps[0].Stats.Stats.IndexSize = 2048
+				actual.Maps[0].Stats = mapStats(2048, 64)
 			},
 			want: []string{},
 		},
@@ -283,8 +281,8 @@ func Test_Compare_ReportsAnObjectOneSideCouldNotRead(t *testing.T) {
 				return &yanetsnap.Snapshot{
 					Instance: snaptest.Instance(&ynfb.InstanceInfoT{}),
 					Maps: []yanetsnap.Map{{
-						Name: "fw9", Kind: fwstatemappb.Kind_V4,
-						Stats: &fwstatemappb.GetMapStatsResponse{Stats: &fwstatemappb.MapStats{IndexSize: 1024}},
+						Name: "fw9", Kind: fwstatemapfb.KindV4,
+						Stats: mapStats(1024, 0),
 					}},
 				}
 			},
@@ -292,7 +290,7 @@ func Test_Compare_ReportsAnObjectOneSideCouldNotRead(t *testing.T) {
 				return &yanetsnap.Snapshot{
 					Instance: snaptest.Instance(&ynfb.InstanceInfoT{}),
 					Manifest: yanetsnap.Manifest{Files: []yanetsnap.Entry{{
-						Kind: yanetsnap.KindMap, Name: "fw9", Path: "objects/fwstatemap/fw9.json",
+						Kind: yanetsnap.KindMap, Name: "fw9", Path: "objects/fwstatemap/fw9.fb",
 						Error: "fwstate map fw9: away",
 					}}},
 				}

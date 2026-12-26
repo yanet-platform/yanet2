@@ -38,7 +38,7 @@ import (
 	fwstatepb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
 	pdumppb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
 	routepb "github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
-	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
+	fwstatemapfb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapfb/v1"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
@@ -51,8 +51,6 @@ import (
 // way back to the port, and the traffic of VLAN 200 bypasses them, loses
 // its tag on the way out and ends at a device no port backs.
 const (
-	seedMap4          = `{"name":"fw4","kind":"V4","index_size":1024,"extra_bucket_count":64}`
-	seedMap6          = `{"name":"fw6","kind":"V6","index_size":1024,"extra_bucket_count":64}`
 	seedFirewallState = `{"name":"fw0","map_name_v4":"fw4","map_name_v6":"fw6",
 		"sync_config":{"tcp_syn_ack":1000000000,"tcp_syn":2000000000,"tcp":3600000000000,"udp":60000000000}}`
 
@@ -120,10 +118,10 @@ func Test_Replay_SnapshotRoundTrip_NAT64Map(t *testing.T) {
 	ctx := t.Context()
 	original := newFirewall(t, "nat64state_map")
 	seedFirewall(ctx, t, original.Connection())
-	maps := fwstatemappb.NewFWStateMapServiceClient(original.Connection())
-	_, err := maps.CreateMap(ctx, &fwstatemappb.CreateMapRequest{
-		Name: "nat0", Kind: fwstatemappb.Kind_NAT64, IndexSize: 1024, ExtraBucketCount: 64,
-	})
+	maps := fwstatemapfb.NewFWStateMapServiceClient(original.Connection())
+	_, err := maps.CreateMap(ctx, fwstatemapfb.NewCreateMapRequest(&fwstatemapfb.CreateMapRequestT{
+		Name: "nat0", Kind: fwstatemapfb.KindNAT64, IndexSize: 1024, ExtraBucketCount: 64,
+	}))
 	require.NoError(t, err)
 
 	snapshot := captureOf(t, ctx, original)
@@ -147,10 +145,10 @@ func Test_Replay_Restore_OtherMapFails(t *testing.T) {
 	snapshot := captureOf(t, ctx, original)
 
 	other := newFirewall(t)
-	maps := fwstatemappb.NewFWStateMapServiceClient(other.Connection())
-	_, err := maps.CreateMap(ctx, &fwstatemappb.CreateMapRequest{
-		Name: "fw4", Kind: fwstatemappb.Kind_V4, IndexSize: 4096, ExtraBucketCount: 64,
-	})
+	maps := fwstatemapfb.NewFWStateMapServiceClient(other.Connection())
+	_, err := maps.CreateMap(ctx, fwstatemapfb.NewCreateMapRequest(&fwstatemapfb.CreateMapRequestT{
+		Name: "fw4", Kind: fwstatemapfb.KindV4, IndexSize: 4096, ExtraBucketCount: 64,
+	}))
 	require.NoError(t, err)
 
 	report, restoreErr := snapshot.Restore(ctx, other.Connection(), yanetsnap.RestoreOptions{})
@@ -772,7 +770,7 @@ func Test_PlanHarness_LoadsObjectsOfTheCapture(t *testing.T) {
 			DpModules: []*ynfb.DPModuleInfoT{{Name: "acl"}, {Name: "forward"}},
 			Devices:   []*ynfb.DeviceInfoT{{Type: "plain", Name: "port0", Index: 0}},
 		}),
-		Maps:  []yanetsnap.Map{{Name: "nat0", Kind: fwstatemappb.Kind_NAT64}},
+		Maps:  []yanetsnap.Map{{Name: "nat0", Kind: fwstatemapfb.KindNAT64}},
 		Rings: []*ringpb.RingInfo{{Name: "ring0"}},
 	}
 
@@ -937,15 +935,14 @@ func firewallRules() []aclshm.ACLRule {
 func seedFirewall(ctx context.Context, t *testing.T, connection grpc.ClientConnInterface) {
 	t.Helper()
 
-	maps := fwstatemappb.NewFWStateMapServiceClient(connection)
-	apply(t, seedMap4, &fwstatemappb.CreateMapRequest{}, func(request *fwstatemappb.CreateMapRequest) error {
-		_, err := maps.CreateMap(ctx, request)
-		return err
-	})
-	apply(t, seedMap6, &fwstatemappb.CreateMapRequest{}, func(request *fwstatemappb.CreateMapRequest) error {
-		_, err := maps.CreateMap(ctx, request)
-		return err
-	})
+	maps := fwstatemapfb.NewFWStateMapServiceClient(connection)
+	for _, request := range []fwstatemapfb.CreateMapRequestT{
+		{Name: "fw4", Kind: fwstatemapfb.KindV4, IndexSize: 1024, ExtraBucketCount: 64},
+		{Name: "fw6", Kind: fwstatemapfb.KindV6, IndexSize: 1024, ExtraBucketCount: 64},
+	} {
+		_, err := maps.CreateMap(ctx, fwstatemapfb.NewCreateMapRequest(&request))
+		require.NoError(t, err)
+	}
 
 	states := fwstatepb.NewFWStateServiceClient(connection)
 	apply(t, seedFirewallState, &fwstatepb.UpdateConfigRequest{}, func(request *fwstatepb.UpdateConfigRequest) error {

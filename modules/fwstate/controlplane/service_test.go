@@ -16,6 +16,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
@@ -23,7 +24,7 @@ import (
 	fwstate "github.com/yanet-platform/yanet2/modules/fwstate/controlplane"
 	"github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
 	fwstatemap "github.com/yanet-platform/yanet2/objects/fwstate/controlplane"
-	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
+	fwstatemapfb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapfb/v1"
 	"github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapshm"
 )
 
@@ -526,14 +527,16 @@ func Test_FWStateService_UpdateConfig_AfterRestart(t *testing.T) {
 		MapNameV6:  new("state-v6"),
 		SyncConfig: &fwstatepb.SyncConfig{Listeners: []*fwstatepb.SyncListenEndpoint{syncListener}},
 	}
-	createMaps := func(owner *agent.Agent) {
+	createMaps := func(owner *agent.Agent) *fwstatemap.FWStateMapService {
 		maps := fwstatemap.NewFWStateMapService(owner, fwstatemap.WithUpdateOptions(harness.deliver()))
-		for _, kind := range []fwstatemappb.Kind{fwstatemappb.Kind_V4, fwstatemappb.Kind_V6} {
-			_, err := maps.CreateMap(t.Context(), &fwstatemappb.CreateMapRequest{
+		for _, kind := range []fwstatemapfb.Kind{fwstatemapfb.KindV4, fwstatemapfb.KindV6} {
+			create := fwstatemapfb.NewCreateMapRequest(&fwstatemapfb.CreateMapRequestT{
 				Name: "state-" + strings.ToLower(kind.String()), Kind: kind, IndexSize: 1024, ExtraBucketCount: 64,
 			})
+			_, err := maps.CreateMap(t.Context(), fbtest.Receive(create))
 			require.NoError(t, err)
 		}
+		return maps
 	}
 	createMaps(earlier)
 	publishConfig(t, newTestService(harness, earlier), request)
@@ -567,8 +570,27 @@ func Test_FWStateService_UpdateConfig_AfterRestart(t *testing.T) {
 	require.Equal(t, uint64(3), insertedStates(t, restarted), "the update links the earlier maps and continues the counters")
 	require.Equal(t, 1, supersededCount(restarted, "fwstate"), "the earlier maps hold their agent")
 
-	createMaps(restarted)
+	maps := createMaps(restarted)
 	require.Zero(t, supersededCount(restarted, "fwstate"), "the earlier agent is reclaimed once its maps are replaced")
 	receive(1003)
 	require.Equal(t, uint64(4), insertedStates(t, restarted))
+
+	// Only the last packet reached the replacement map.
+	list := fwstatemapfb.NewListEntriesRequest(&fwstatemapfb.ListEntriesRequestT{
+		MapName: request.GetMapNameV4(), IncludeExpired: true,
+	})
+	response, err := maps.ListEntries(t.Context(), fbtest.Receive(list))
+	require.NoError(t, err)
+	page := fbtest.Receive(response)
+	require.Equal(t, 1, page.EntriesLength())
+	require.False(t, page.HasMore())
+	var entry fwstatemapfb.FwStateEntry
+	require.True(t, page.Entries(&entry, 0))
+	key := entry.Key(nil)
+	require.Equal(t, []byte{192, 0, 2, 1}, key.SrcAddr(nil).AddrBytes())
+	require.Equal(t, []byte{192, 0, 2, 2}, key.DstAddr(nil).AddrBytes())
+	require.Equal(t, uint32(1003), key.SrcPort())
+	require.Equal(t, uint32(53), key.DstPort())
+	require.Equal(t, uint32(layers.IPProtocolUDP), key.Proto())
+	require.True(t, entry.Value(nil).External())
 }

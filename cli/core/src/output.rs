@@ -346,35 +346,41 @@ pub fn progress(message: impl Display) -> Progress {
 }
 
 /// Opens a stream of rows, see [`Rows`].
-pub fn rows<'a, R, Header, Render>(header: Header, render: Render) -> Rows<'a, R>
+pub fn rows<Header, Render>(header: Header, render: Render) -> Rows<Header, Render>
 where
-    R: Serialize,
-    Header: FnOnce() + 'a,
-    Render: FnMut(&R) + 'a,
+    Header: FnOnce(),
 {
     Rows::new(current().serializes(), header, render)
 }
 
 /// Rows that leave one at a time: under a serializing backend each is one
 /// JSON line, otherwise a header goes out once before the first row.
-pub struct Rows<'a, R> {
+pub struct Rows<Header, Render> {
     serializes: bool,
     printed: usize,
-    header: Option<Box<dyn FnOnce() + 'a>>,
-    render: Box<dyn FnMut(&R) + 'a>,
+    header: Option<Header>,
+    render: Render,
 }
 
-impl<'a, R: Serialize> Rows<'a, R> {
-    fn new(serializes: bool, header: impl FnOnce() + 'a, render: impl FnMut(&R) + 'a) -> Self {
+impl<Header, Render> Rows<Header, Render>
+where
+    Header: FnOnce(),
+{
+    fn new(serializes: bool, header: Header, render: Render) -> Self {
         Self {
             serializes,
             printed: 0,
-            header: Some(Box::new(header)),
-            render: Box::new(render),
+            header: Some(header),
+            render,
         }
     }
 
-    pub fn push(&mut self, row: &R) {
+    /// The row can borrow a page that is released before the next call.
+    pub fn push<R>(&mut self, row: &R)
+    where
+        R: Serialize,
+        Render: FnMut(&R),
+    {
         if self.serializes {
             let json = serde_json::to_string(row).expect("row serialization must not fail");
             println!("{json}");
@@ -707,6 +713,16 @@ mod test {
         assert_eq!(2, rows.printed());
         assert_eq!(1, headers.get());
         assert_eq!(vec![1, 2], *rendered.borrow());
+    }
+
+    #[test]
+    fn test_rows_borrow_each_page_for_one_call() {
+        let mut rows = Rows::new(false, || {}, |line: &&str| assert_eq!("entry", *line));
+        for _ in 0..2 {
+            let page = String::from("entry");
+            rows.push(&page.as_str());
+        }
+        assert_eq!(2, rows.printed());
     }
 
     #[test]

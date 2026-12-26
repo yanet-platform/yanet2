@@ -2859,15 +2859,15 @@ dependencies = [
  "bytesize",
  "clap",
  "clap_complete",
+ "flatbuffers 26.12.11",
  "humantime",
  "log",
- "prost",
  "serde",
+ "serde_json",
  "tabled",
  "tonic",
  "yanet-cli",
  "yanet-cli-build",
- "yanet-commonpb",
 ]
 
 [[package]]

@@ -15,7 +15,9 @@ import { CircleInfo, Plus } from '@gravity-ui/icons';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useConfigListCache, useSearchParamHelpers, usePageContribution, useContainerHeight, useTabCycle, useUnsavedChangesBlocker } from '@yanet/core/hooks';
 import { API, inventoryConfigNames, loadKnownConfigs, unionConfigNames } from '@yanet/core/api';
-import { Direction, MapKind, type FwStateEntry, type ListEntriesRequest, type MapStats } from '@yanet/core/api/fwstatemap';
+import {
+    Direction, formatStateAddress, MapKind, type FwStateEntry, type ListEntriesRequest, type MapStats,
+} from '@yanet/core/api/fwstatemap';
 import { ConfigTabStrip, PageLayout, PageLoader, EmptyPagePlaceholder } from '@yanet/core/components';
 import { isValidIPAddress, parseIPToBytes, stringToIPAddress } from '@yanet/core/utils/netip';
 import { formatBytes, toaster, compareNatural, warnConfigsUnknown } from '@yanet/core/utils';
@@ -71,7 +73,6 @@ const STATES_TABLE_ROW_HEIGHT = 38;
 const STATES_TABLE_OVERSCAN = 12;
 const STATES_TABLE_LOAD_THRESHOLD = 60;
 const STATES_TABLE_MAX_BATCH_SIZE = 10000;
-const BACKWARD_RESET_CURSOR = Number.MAX_SAFE_INTEGER;
 const STATES_CURSORBAR_HEIGHT = 41;
 
 const formatDurationNsAsSeconds = (value: number): string => {
@@ -184,10 +185,10 @@ const isValidStashSizeInput = (value: string): boolean => {
     return /^\d+$/.test(trimmed) && Number.isSafeInteger(Number(trimmed));
 };
 
-const parseStashSizeInput = (value: string): number | undefined => {
+const parseStashSizeInput = (value: string): bigint | undefined => {
     const trimmed = value.trim();
     if (trimmed === '' || !isValidStashSizeInput(trimmed)) return undefined;
-    return Number(trimmed);
+    return BigInt(trimmed);
 };
 
 const toDraftConfig = (config: Awaited<ReturnType<typeof API.fwstate.showConfig>> | null, isLocalOnly: boolean): DraftConfig => {
@@ -215,73 +216,28 @@ const toDraftConfig = (config: Awaited<ReturnType<typeof API.fwstate.showConfig>
     };
 };
 
-const normalizeUnsignedInt = (value: number | string | null | undefined): string | null => {
-    if (value === undefined || value === null) return null;
-    if (typeof value === 'number') {
-        if (!Number.isFinite(value) || !Number.isInteger(value) || value < 0) {
-            return null;
-        }
-        return String(value);
-    }
-    const trimmed = value.trim();
-    if (!trimmed) return null;
-    if (!/^\d+$/.test(trimmed)) return null;
-    return trimmed.replace(/^0+(?=\d)/, '');
-};
-
-const normalizeUnsignedIntToNumber = (value: number | string | null | undefined): number => {
-    const normalized = normalizeUnsignedInt(value);
-    if (!normalized) return 0;
-    const parsed = Number(normalized);
-    if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 0) return 0;
-    if (parsed > Number.MAX_SAFE_INTEGER) return Number.MAX_SAFE_INTEGER;
-    return parsed;
+const parseLayerIndex = (value: string | null): number => {
+    const trimmed = value?.trim();
+    if (!trimmed || !/^\d+$/.test(trimmed)) return 0;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? Math.min(parsed, Number.MAX_SAFE_INTEGER) : 0;
 };
 
 const fmtInt = (n: number): string => n.toLocaleString('en-US');
 
-const fmtCompact = (n: number): string => {
+const fmtCompact = (value: bigint): string => {
+    const n = Number(value);
     if (n >= 1e6) return (n / 1e6).toFixed(n >= 1e7 ? 1 : 2) + 'M';
     if (n >= 1e3) return (n / 1e3).toFixed(n >= 1e4 ? 1 : 2) + 'k';
     return String(n);
 };
 
-const formatNsUtc = (value: number | string | null | undefined): string => {
-    const ns = normalizeUnsignedInt(value);
-    if (!ns || ns === '0') return '-';
-    try {
-        const millis = Number(BigInt(ns) / 1_000_000n);
-        const date = new Date(millis);
-        if (!Number.isFinite(date.getTime())) {
-            return '-';
-        }
-        return date.toISOString();
-    } catch {
-        return '-';
-    }
+const formatNsUtc = (value?: bigint): string => {
+    if (!value) return '-';
+    return new Date(Number(value / 1_000_000n)).toISOString();
 };
 
-const formatStateIdx = (idx: number | string | null | undefined): string => {
-    if (idx === undefined || idx === null) return '0';
-    return normalizeUnsignedInt(idx) ?? '-';
-};
-
-const formatMemoryBytes = (value: number | string | null | undefined): string => {
-    try {
-        if (value === undefined || value === null) return '-';
-        if (typeof value === 'number') {
-            if (!Number.isFinite(value) || !Number.isInteger(value) || !Number.isSafeInteger(value) || value < 0) {
-                return '-';
-            }
-            return formatBytes(BigInt(value));
-        }
-        const trimmed = value.trim();
-        if (!trimmed || !/^\d+$/.test(trimmed)) return '-';
-        return formatBytes(BigInt(trimmed));
-    } catch {
-        return '-';
-    }
-};
+const formatMemoryBytes = (value?: bigint): string => value === undefined ? '-' : formatBytes(value);
 
 const FLAG_TONES: Array<{ bit: number; label: string }> = [
     { bit: 0x01, label: 'FIN' },
@@ -312,11 +268,7 @@ const getStatesQuery = (params: URLSearchParams): StatesQuery => {
 
     const isIpv6 = familyValue === 'ipv4' ? false : true;
     const direction = directionValue === 'backward' ? Direction.BACKWARD : Direction.FORWARD;
-    const layerIndex = (() => {
-        const normalized = normalizeUnsignedInt(layerValue);
-        if (!normalized) return 0;
-        return normalizeUnsignedIntToNumber(normalized);
-    })();
+    const layerIndex = parseLayerIndex(layerValue);
     const includeExpired = expiredValue === '1';
 
     return {
@@ -441,57 +393,38 @@ const fmtAgeDuration = (ms: number): string => {
 
 const isoTimeOnly = (isoStr: string): string => isoStr.slice(11, 23);
 
-interface EnrichedRow extends FwStateEntry {
+interface EnrichedRow {
+    entry: FwStateEntry;
     _ageMs: number;
     _health: 'ok' | 'expired' | 'oneway' | 'halfopen';
     _proto: number | undefined;
     _srcFlags: string[];
     _dstFlags: string[];
-    _pktFwd: number;
-    _pktBwd: number;
-    _pktFwdExact: string;
-    _pktBwdExact: string;
 }
 
-const enrichRow = (row: FwStateEntry): EnrichedRow => {
-    const updatedNs = row.value?.updated_at;
-    const nowMs = Date.now();
-    let ageMs = 0;
-    if (updatedNs) {
-        try {
-            const updatedMs = Number(BigInt(String(updatedNs)) / 1_000_000n);
-            ageMs = Math.max(0, nowMs - updatedMs);
-        } catch {
-            ageMs = 0;
-        }
-    }
-    const { source: srcFlags, destination: dstFlags } = decodeFlags(row.value?.flags);
-    const pktFwd = normalizeUnsignedIntToNumber(row.value?.packets_forward);
-    const pktBwd = normalizeUnsignedIntToNumber(row.value?.packets_backward);
-    const pktFwdExact = normalizeUnsignedInt(row.value?.packets_forward) ?? '0';
-    const pktBwdExact = normalizeUnsignedInt(row.value?.packets_backward) ?? '0';
-    const proto = row.key?.proto;
+const enrichRow = (entry: FwStateEntry): EnrichedRow => {
+    const value = entry.value();
+    const updatedNs = value?.updatedAt();
+    const ageMs = updatedNs ? Math.max(0, Date.now() - Number(updatedNs / 1_000_000n)) : 0;
+    const { source: srcFlags, destination: dstFlags } = decodeFlags(value?.flags());
+    const proto = entry.key()?.proto();
 
     let health: EnrichedRow['_health'] = 'ok';
-    if (row.expired) {
+    if (entry.expired()) {
         health = 'expired';
     } else if (proto === 6 && srcFlags.includes('SYN') && !srcFlags.includes('ACK') && dstFlags.length === 0) {
         health = 'halfopen';
-    } else if (pktBwd === 0 && (proto === 6 || proto === 17)) {
+    } else if (!value?.packetsBackward() && (proto === 6 || proto === 17)) {
         health = 'oneway';
     }
 
     return {
-        ...row,
+        entry,
         _ageMs: ageMs,
         _health: health,
         _proto: proto,
         _srcFlags: srcFlags,
         _dstFlags: dstFlags,
-        _pktFwd: pktFwd,
-        _pktBwd: pktBwd,
-        _pktFwdExact: pktFwdExact,
-        _pktBwdExact: pktBwdExact,
     };
 };
 
@@ -570,7 +503,13 @@ interface FlatStateRowProps {
 }
 
 const FlatStateRow: React.FC<FlatStateRowProps> = ({ row, start, isExpired }) => {
-    const updatedIso = formatNsUtc(row.value?.updated_at);
+    const key = row.entry.key();
+    const value = row.entry.value();
+    const source = key?.srcAddr()?.addrArray();
+    const destination = key?.dstAddr()?.addrArray();
+    const forward = value?.packetsForward() ?? 0n;
+    const backward = value?.packetsBackward() ?? 0n;
+    const updatedIso = formatNsUtc(value?.updatedAt());
     return (
         <div
             className={`fws-strow${isExpired ? ' fws-strow--expired' : ''}`}
@@ -587,28 +526,28 @@ const FlatStateRow: React.FC<FlatStateRowProps> = ({ row, start, isExpired }) =>
             }}
         >
             <div style={colCellStyle(0)}><StatusDot health={row._health} /></div>
-            <div style={{ ...colCellStyle(1), color: 'var(--fws-text-3)', fontFamily: 'var(--fws-mono)', fontSize: 11.5 }}>{formatStateIdx(row.idx)}</div>
-            <div style={colCellStyle(2)}><span className="fws-pill fws-pill--src">{row.key?.src_addr || '—'}</span></div>
-            <div style={colCellStyle(3)}><span className="fws-pill fws-pill--dst">{row.key?.dst_addr || '—'}</span></div>
+            <div style={{ ...colCellStyle(1), color: 'var(--fws-text-3)', fontFamily: 'var(--fws-mono)', fontSize: 11.5 }}>{row.entry.idx()}</div>
+            <div style={colCellStyle(2)}><span className="fws-pill fws-pill--src">{formatStateAddress(source) || '—'}</span></div>
+            <div style={colCellStyle(3)}><span className="fws-pill fws-pill--dst">{formatStateAddress(destination) || '—'}</span></div>
             <div style={colCellStyle(4)}><span className={protoClass(row._proto)}>{protoLabel(row._proto)}</span></div>
             <div style={colCellStyle(5)}>{renderFlagChips(row._srcFlags)}</div>
             <div style={colCellStyle(6)}>{renderFlagChips(row._dstFlags)}</div>
             <div style={colCellStyle(7)}>
-                {row.value?.external
+                {value?.external()
                     ? <span className="fws-badge fws-badge--dim">sync</span>
                     : <span className="fws-badge fws-badge--green">local</span>}
             </div>
             <div style={colCellStyle(8)}>
-                <span className="fws-pktcell" title={row._pktFwdExact}>
-                    <span className="fws-arrow">→</span>{fmtCompact(row._pktFwd)}
+                <span className="fws-pktcell" title={String(forward)}>
+                    <span className="fws-arrow">→</span>{fmtCompact(forward)}
                 </span>
             </div>
             <div style={colCellStyle(9)}>
                 <span
-                    className={`fws-pktcell${row._pktBwd === 0 ? ' fws-pktcell--zero' : ''}`}
-                    title={row._pktBwdExact}
+                    className={`fws-pktcell${backward === 0n ? ' fws-pktcell--zero' : ''}`}
+                    title={String(backward)}
                 >
-                    <span className="fws-arrow">←</span>{fmtCompact(row._pktBwd)}
+                    <span className="fws-arrow">←</span>{fmtCompact(backward)}
                 </span>
             </div>
             <div style={colCellStyle(10)}>
@@ -628,7 +567,7 @@ const FlatStateRow: React.FC<FlatStateRowProps> = ({ row, start, isExpired }) =>
 
 interface DistributionStripProps {
     dist: DistStats;
-    mapTotal: number;
+    mapTotal: bigint;
     collapsed: boolean;
     onToggle: () => void;
 }
@@ -742,8 +681,8 @@ const StatesTabBody: React.FC<StatesTabBodyProps> = ({
     const rowsRef = useRef<EnrichedRow[]>([]);
     const stateLoadingRef = useRef(false);
     const stateHasMoreRef = useRef(true);
-    const stateCursorRef = useRef(0);
-    const stateGenerationRef = useRef<string | null>(null);
+    const stateCursorRef = useRef(0n);
+    const stateGenerationRef = useRef<bigint | null>(null);
     const abortRef = useRef<AbortController | null>(null);
     const requestIdRef = useRef(0);
     const inFlightKeyRef = useRef<string | null>(null);
@@ -762,9 +701,7 @@ const StatesTabBody: React.FC<StatesTabBodyProps> = ({
         includeExpired: statesQuery.includeExpired,
     }), [currentName, mapName, statesQuery]);
 
-    const mapTotal = statesQuery.isIpv6
-        ? normalizeUnsignedIntToNumber(stats?.ipv6?.total_elements)
-        : normalizeUnsignedIntToNumber(stats?.ipv4?.total_elements);
+    const mapTotal = stats?.[statesQuery.isIpv6 ? 'ipv6' : 'ipv4']?.totalElements() ?? 0n;
 
     const resetView = useCallback((clearLoading = false): void => {
         abortRef.current?.abort();
@@ -774,7 +711,7 @@ const StatesTabBody: React.FC<StatesTabBodyProps> = ({
         stateGenerationRef.current = null;
         setRows([]);
         rowsRef.current = [];
-        stateCursorRef.current = 0;
+        stateCursorRef.current = 0n;
         setStateHasMore(true);
         stateHasMoreRef.current = true;
         if (clearLoading) {
@@ -807,16 +744,14 @@ const StatesTabBody: React.FC<StatesTabBodyProps> = ({
             include_expired: statesQuery.includeExpired,
             direction: statesQuery.direction,
             batch_size: STATES_TABLE_MAX_BATCH_SIZE,
-            index: reset
-                ? (statesQuery.direction === Direction.BACKWARD ? BACKWARD_RESET_CURSOR : 0)
-                : stateCursorRef.current,
+            index: reset ? 0n : stateCursorRef.current,
         };
 
         let shouldMarkLoaded = true;
         try {
             const res = await API.fwstatemap.listEntriesPage(request, { signal: abort.signal });
             if (requestIdRef.current !== requestId) return;
-            const generation = normalizeUnsignedInt(res.generation) ?? '0';
+            const generation = res.generation();
             if (stateGenerationRef.current !== null && generation !== stateGenerationRef.current) {
                 shouldMarkLoaded = false;
                 resetView(true);
@@ -825,10 +760,10 @@ const StatesTabBody: React.FC<StatesTabBodyProps> = ({
                 toaster.warning('fwstate-generation', 'State generation changed. Reload from start.');
             } else {
                 stateGenerationRef.current = generation;
-                const newEntries = (res.entries ?? []).map(enrichRow);
+                const newEntries = Array.from({ length: res.entriesLength() }, (_, idx) => enrichRow(res.entries(idx)!));
                 const nextRows = reset ? newEntries : [...rowsRef.current, ...newEntries];
-                const nextCursor = normalizeUnsignedIntToNumber(res.index);
-                const nextHasMore = Boolean(res.has_more);
+                const nextCursor = res.index();
+                const nextHasMore = res.hasMore();
                 setRows(nextRows);
                 rowsRef.current = nextRows;
                 stateCursorRef.current = nextCursor;
@@ -956,7 +891,7 @@ const StatesTabBody: React.FC<StatesTabBodyProps> = ({
                         size="m"
                         type="number"
                         value={String(statesQuery.layerIndex)}
-                        onUpdate={(v) => updateStatesQuery({ ...statesQuery, layerIndex: normalizeUnsignedIntToNumber(v) })}
+                        onUpdate={(v) => updateStatesQuery({ ...statesQuery, layerIndex: parseLayerIndex(v) })}
                     />
                 </div>
                 <div className="fws-qfield">
@@ -1070,10 +1005,10 @@ const StatesTabBody: React.FC<StatesTabBodyProps> = ({
                                     if (!row) return null;
                                     return (
                                         <FlatStateRow
-                                            key={String(row.idx)}
+                                            key={row.entry.idx()}
                                             row={row}
                                             start={virtualRow.start}
-                                            isExpired={Boolean(row.expired)}
+                                            isExpired={row.entry.expired()}
                                         />
                                     );
                                 })}
@@ -1087,7 +1022,7 @@ const StatesTabBody: React.FC<StatesTabBodyProps> = ({
                 <div className="fws-pulled">
                     <span>Pulled <b>{fmtInt(pulledCount)}</b> states</span>
                     <span className="fws-hint">of</span>
-                    <span>≈ <b>{fmtCompact(mapTotal || 0)}</b> in map</span>
+                    <span>≈ <b>{fmtCompact(mapTotal)}</b> in map</span>
                     {presetHealth && (
                         <span className="fws-showing">
                             · showing <b>{fmtInt(displayRows.length)}</b> {ANOMALY_PRESETS.find((p) => p.id === preset)?.label?.toLowerCase()}
@@ -1130,7 +1065,7 @@ interface MapNameFieldProps {
     /** Names of this field's family only, feeding the suggestions. */
     familyMapNames: string[];
     /** Every known map's kind keyed by name, scoping existence checks. */
-    mapKinds: Record<string, MapKind>;
+    mapKinds: ReadonlyMap<string, MapKind>;
     busy: boolean;
     error?: string;
     placeholder: string;
@@ -1138,7 +1073,7 @@ interface MapNameFieldProps {
     /** Stash size in bytes; empty selects the service default. */
     stashSize: string;
     onStashSizeUpdate: (value: string) => void;
-    onCreate: (name: string, kind: MapKind, stashSize?: number) => void;
+    onCreate: (name: string, kind: MapKind, stashSize?: bigint) => void;
     onDeleteRequest: (name: string, kind: MapKind) => void;
 }
 
@@ -1167,7 +1102,7 @@ const MapNameField: React.FC<MapNameFieldProps> = ({
 }) => {
     const trimmed = value.trim();
     const stashSizeError = isValidStashSizeInput(stashSize) ? undefined : 'a byte count';
-    const knownKind = trimmed !== '' ? mapKinds[trimmed] : undefined;
+    const knownKind = trimmed !== '' ? mapKinds.get(trimmed) : undefined;
     const exists = knownKind === kind;
     const existsOtherKind = knownKind !== undefined && knownKind !== kind;
     // How the titles name the map of another kind that holds the name,
@@ -1281,8 +1216,8 @@ const FWStatePage: React.FC = () => {
     // Names of every standalone map the service knows, with each name's
     // kind: the per-family views feed the two name fields' suggestions
     // and family-scoped existence checks.
-    const [mapNames, setMapNames] = useState<string[]>([]);
-    const [mapKinds, setMapKinds] = useState<Record<string, MapKind>>({});
+    const [mapKinds, setMapKinds] = useState<Map<string, MapKind>>(new Map());
+    const mapNames = useMemo(() => Array.from(mapKinds.keys()).sort(compareNatural), [mapKinds]);
     const [mapMutationBusy, setMapMutationBusy] = useState(false);
     const [deleteMapTarget, setDeleteMapTarget] = useState<{ name: string; kind: MapKind } | null>(null);
     // Per-family draft for the optional stash-size input beside each
@@ -1430,7 +1365,7 @@ const FWStatePage: React.FC = () => {
         const readStats = (name: string): Promise<{ stats: MapStats | undefined; failed: boolean }> =>
             name
                 ? API.fwstatemap.getMapStats({ name })
-                    .then((res) => ({ stats: res.stats, failed: false }))
+                    .then((res) => ({ stats: res.stats() ?? undefined, failed: false }))
                     .catch(() => ({ stats: undefined, failed: true }))
                 : Promise.resolve({ stats: undefined, failed: false });
         Promise.all([
@@ -1451,9 +1386,7 @@ const FWStatePage: React.FC = () => {
     // drafts and dirty flags are never touched here.
     const refreshMapNames = useCallback(async (): Promise<void> => {
         try {
-            const response = await API.fwstatemap.listMaps();
-            setMapNames([...(response.maps ?? [])].sort(compareNatural));
-            setMapKinds(response.kinds ?? {});
+            setMapKinds(await API.fwstatemap.listMaps());
         } catch (err) {
             toaster.error('fwstate-map-list', 'Failed to load fwstate-map list', err);
         }
@@ -1468,7 +1401,7 @@ const FWStatePage: React.FC = () => {
 
     // Creating a map provisions the object only: the name field already
     // holds the value, so the config draft stays clean until saved apart.
-    const handleCreateMap = async (name: string, kind: MapKind, stashSize?: number): Promise<void> => {
+    const handleCreateMap = async (name: string, kind: MapKind, stashSize?: bigint): Promise<void> => {
         setMapMutationBusy(true);
         try {
             await API.fwstatemap.createMap({ name, kind, stash_size: stashSize });
@@ -1813,21 +1746,21 @@ const FWStatePage: React.FC = () => {
             ipv6: getter(stats?.ipv6),
         });
         return [
-            row('Index slots', (s) => s?.index_size ?? '-'),
-            row('Overflow buckets', (s) => s?.extra_bucket_count ?? '-'),
-            row('Max chain', (s) => s?.max_chain_length ?? '-'),
-            row('Layers', (s) => s?.layer_count ?? '-'),
-            row('Parked layers', (s) => s?.stale_layer_count ?? '-'),
-            row('State entries', (s) => s?.total_elements ?? '-'),
-            row('Max deadline', (s) => formatNsUtc(s?.max_deadline)),
-            row('Memory used', (s) => formatMemoryBytes(s?.memory_used)),
+            row('Index slots', (s) => s?.indexSize() ?? '-'),
+            row('Overflow buckets', (s) => s?.extraBucketCount() ?? '-'),
+            row('Max chain', (s) => s?.maxChainLength() ?? '-'),
+            row('Layers', (s) => s?.layerCount() ?? '-'),
+            row('Parked layers', (s) => s?.staleLayerCount() ?? '-'),
+            row('State entries', (s) => s?.totalElements().toString() ?? '-'),
+            row('Max deadline', (s) => formatNsUtc(s?.maxDeadline())),
+            row('Memory used', (s) => formatMemoryBytes(s?.memoryUsed())),
         ];
     }, [stats]);
 
-    const statsNote = stats?.ipv4?.note || stats?.ipv6?.note || '';
+    const statsNote = stats?.ipv4?.note() || stats?.ipv6?.note() || '';
 
-    const totalStatesV4 = normalizeUnsignedIntToNumber(stats?.ipv4?.total_elements);
-    const totalStatesV6 = normalizeUnsignedIntToNumber(stats?.ipv6?.total_elements);
+    const totalStatesV4 = stats?.ipv4?.totalElements() ?? 0n;
+    const totalStatesV6 = stats?.ipv6?.totalElements() ?? 0n;
     const totalStates = totalStatesV4 + totalStatesV6;
 
     const subTabHeaderAction = activeSubTab === 'configuration' ? (
@@ -1910,7 +1843,7 @@ const FWStatePage: React.FC = () => {
                                 inputId="fwstate-map-name-v4"
                                 datalistId="fwstate-map-options-v4"
                                 value={current.mapNameV4}
-                                familyMapNames={mapNames.filter((name) => mapKinds[name] === MapKind.V4)}
+                                familyMapNames={mapNames.filter((name) => mapKinds.get(name) === MapKind.V4)}
                                 mapKinds={mapKinds}
                                 busy={mapMutationBusy}
                                 error={mapNameV4Error}
@@ -1927,7 +1860,7 @@ const FWStatePage: React.FC = () => {
                                 inputId="fwstate-map-name-v6"
                                 datalistId="fwstate-map-options-v6"
                                 value={current.mapNameV6}
-                                familyMapNames={mapNames.filter((name) => mapKinds[name] === MapKind.V6)}
+                                familyMapNames={mapNames.filter((name) => mapKinds.get(name) === MapKind.V6)}
                                 mapKinds={mapKinds}
                                 busy={mapMutationBusy}
                                 error={mapNameV6Error}
@@ -2099,21 +2032,21 @@ const FWStatePage: React.FC = () => {
                 <div className="fws-statcard">
                     <div className="fws-statcard__lbl">Memory used</div>
                     <div className="fws-statcard__val">
-                        {stats ? formatMemoryBytes((normalizeUnsignedIntToNumber(stats.ipv4?.memory_used) + normalizeUnsignedIntToNumber(stats.ipv6?.memory_used))) : '—'}
+                        {stats ? formatMemoryBytes((stats.ipv4?.memoryUsed() ?? 0n) + (stats.ipv6?.memoryUsed() ?? 0n)) : '—'}
                     </div>
                     <div className="fws-statcard__meta">IPv4 + IPv6 maps</div>
                 </div>
                 <div className="fws-statcard">
                     <div className="fws-statcard__lbl">Max chain</div>
                     <div className="fws-statcard__val">
-                        {stats ? `v4: ${stats.ipv4?.max_chain_length ?? '—'} · v6: ${stats.ipv6?.max_chain_length ?? '—'}` : '—'}
+                        {stats ? `v4: ${stats.ipv4?.maxChainLength() ?? '—'} · v6: ${stats.ipv6?.maxChainLength() ?? '—'}` : '—'}
                     </div>
                     <div className="fws-statcard__meta">hash collision depth</div>
                 </div>
                 <div className="fws-statcard">
                     <div className="fws-statcard__lbl">Max deadline</div>
                     <div className="fws-statcard__val fws-statcard__val--mono">
-                        {formatNsUtc(stats?.ipv6?.max_deadline ?? stats?.ipv4?.max_deadline)}
+                        {formatNsUtc(stats?.ipv6?.maxDeadline() ?? stats?.ipv4?.maxDeadline())}
                     </div>
                     <div className="fws-statcard__meta">latest state expiry</div>
                 </div>

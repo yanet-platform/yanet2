@@ -32,15 +32,15 @@ breaking:
     # under the gate.
     RPC_NO_DELETE:
       - modules/pdump/controlplane/pdumppb/v1/pdump.proto
-    # Remove these exceptions once the UNRDUP migration reaches the base.
+    # Remove these exceptions once the fwstate map migration reaches the base.
     PACKAGE_NO_DELETE:
-      - modules/unrdup/controlplane/unrduppb/v1/unrdup.proto
+      - objects/fwstate/controlplane/fwstatemappb/v1/fwstatemap.proto
     PACKAGE_ENUM_NO_DELETE:
-      - modules/unrdup/controlplane/unrduppb/v1/unrdup.proto
+      - objects/fwstate/controlplane/fwstatemappb/v1/fwstatemap.proto
     PACKAGE_SERVICE_NO_DELETE:
-      - modules/unrdup/controlplane/unrduppb/v1/unrdup.proto
+      - objects/fwstate/controlplane/fwstatemappb/v1/fwstatemap.proto
     PACKAGE_MESSAGE_NO_DELETE:
-      - modules/unrdup/controlplane/unrduppb/v1/unrdup.proto
+      - objects/fwstate/controlplane/fwstatemappb/v1/fwstatemap.proto
       - modules/pdump/controlplane/pdumppb/v1/pdump.proto
       # FeedRIB replaces single-route updates with batches.
       - operators/route/operatorpb/v1/route.proto

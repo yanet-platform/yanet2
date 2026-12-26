@@ -122,6 +122,12 @@ per configuration using the name from the manifest. Repeated restores
 reuse that request. Recapture snapshots containing `configs/decap/*.json`,
 `configs/dscp/*.json` or `configs/nat64/*.json`.
 
+Each fwstate map file stores the binary `GetMapStats` response. Replay
+uses the name and kind from the manifest and the index size and extra
+bucket count from the captured statistics. Live entries and NAT64 sessions
+stay out of the snapshot. Recapture snapshots containing
+`objects/fwstatemap/*.json` after upgrading the gateway and tools together.
+
 A snapshot has this layout:
 
 ```
@@ -135,7 +141,7 @@ functions/<name>.fb                 pipelines/<name>.fb
 devices/plain/<name>.fb             devices/vlan/<name>.fb
 devices/vxlan/<name>.fb             devices/trafgen/<name>.fb
 frames/trafgen/<name>.fb
-objects/fwstatemap/<name>.json      objects/ring/<name>.json
+objects/fwstatemap/<name>.fb        objects/ring/<name>.json
 ```
 
 JSON documents use the field names declared in the proto, text for

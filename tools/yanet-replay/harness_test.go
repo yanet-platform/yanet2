@@ -13,7 +13,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	routepb "github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
-	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
+	fwstatemapfb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapfb/v1"
 	"github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapshm"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
 )
@@ -153,11 +153,11 @@ func capturedWithoutNexthopCounters(snapshot *yanetsnap.Snapshot) bool {
 }
 
 // mapObjectType is the type the dataplane publishes a map of the kind as.
-func mapObjectType(kind fwstatemappb.Kind) string {
+func mapObjectType(kind fwstatemapfb.Kind) string {
 	switch kind {
-	case fwstatemappb.Kind_V6:
+	case fwstatemapfb.KindV6:
 		return fwstatemapshm.KindV6.ObjectType()
-	case fwstatemappb.Kind_NAT64:
+	case fwstatemapfb.KindNAT64:
 		return fwstatemapshm.KindNAT64.ObjectType()
 	}
 	return fwstatemapshm.KindV4.ObjectType()
@@ -270,7 +270,7 @@ func objectsOf(moduleTypes []string) []string {
 	has := func(moduleType string) bool { return slices.Contains(moduleTypes, moduleType) }
 	var objects []string
 	if has("acl") || has("fwstate") {
-		objects = append(objects, mapObjectType(fwstatemappb.Kind_V4), mapObjectType(fwstatemappb.Kind_V6))
+		objects = append(objects, mapObjectType(fwstatemapfb.KindV4), mapObjectType(fwstatemapfb.KindV6))
 	}
 	if has("route") {
 		objects = append(objects, "route_fib")

@@ -22,7 +22,7 @@ import (
 
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
-	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
+	fwstatemapfb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapfb/v1"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
 )
 
@@ -129,9 +129,19 @@ type Config struct {
 // Map is one fwstate-map object.
 type Map struct {
 	Name string
-	Kind fwstatemappb.Kind
+	Kind fwstatemapfb.Kind
 	// Stats is nil when the statistics of the map were not captured.
-	Stats *fwstatemappb.GetMapStatsResponse
+	Stats *fwstatemapfb.GetMapStatsResponse
+}
+
+// mapSizing leaves missing dimensions to the target dataplane.
+func mapSizing(response *fwstatemapfb.GetMapStatsResponse) (uint32, uint32) {
+	if response != nil {
+		if statistics := response.Stats(nil); statistics != nil {
+			return statistics.IndexSize(), statistics.ExtraBucketCount()
+		}
+	}
+	return 0, 0
 }
 
 // Snapshot is a loaded snapshot directory.
@@ -310,7 +320,7 @@ func ObjectPath(kind, objectType, name string) string {
 func (m Modules) ObjectPath(kind, objectType, name string) string {
 	extension := ".json"
 	if kind == KindFunction || kind == KindPipeline ||
-		kind == KindDevice || kind == KindFrames ||
+		kind == KindDevice || kind == KindFrames || kind == KindMap ||
 		kind == KindConfig && m[objectType].FlatBuffers != nil {
 		extension = ".fb"
 	}
@@ -567,17 +577,27 @@ func (m *Snapshot) load(entry Entry) error {
 		m.Frames[entry.Name] = &frames
 		return nil
 	}
+	if entry.Kind == KindMap {
+		kind, ok := fwstatemapfb.EnumValuesKind[entry.Attributes["kind"]]
+		if !ok {
+			return fmt.Errorf("%s: the manifest names no kind of table", entry.Path)
+		}
+		data, err := m.readBinary(entry, fwstatemapfb.FWStateMapService_ServiceDesc.ServiceName, "GetMapStats")
+		if err != nil {
+			return err
+		}
+		var stats fwstatemapfb.GetMapStatsResponse
+		if !stats.InitFlatBuffer(data) {
+			return fmt.Errorf("decode %s: invalid map statistics FlatBuffer", entry.Path)
+		}
+		m.Maps = append(m.Maps, Map{Name: entry.Name, Kind: kind, Stats: &stats})
+		return nil
+	}
 	message, err := readMessage(filepath.Join(m.Dir, entry.Path), newMessage(entry, m.modules))
 	if err != nil {
 		return err
 	}
 	switch typed := message.(type) {
-	case *fwstatemappb.GetMapStatsResponse:
-		kind, ok := attributeKind(entry)
-		if !ok {
-			return fmt.Errorf("%s: the manifest names no kind of table", entry.Path)
-		}
-		m.Maps = append(m.Maps, Map{Name: entry.Name, Kind: kind, Stats: typed})
 	case *ringpb.ShowRingResponse:
 		m.Rings = append(m.Rings, typed.GetRing())
 	default:
@@ -611,8 +631,6 @@ func (m *Snapshot) loadConfig(
 // newMessage returns the empty message an entry holds.
 func newMessage(entry Entry, modules Modules) proto.Message {
 	switch entry.Kind {
-	case KindMap:
-		return &fwstatemappb.GetMapStatsResponse{}
 	case KindRing:
 		return &ringpb.ShowRingResponse{}
 	case KindConfig:
@@ -641,14 +659,6 @@ func readMessage(path string, target proto.Message) (proto.Message, error) {
 		return nil, fmt.Errorf("decode %s: %w", path, err)
 	}
 	return target, nil
-}
-
-// attributeKind returns the kind of tables a manifest entry recorded, by
-// the name the capture spelled it with; a kind this build does not declare
-// reads as none.
-func attributeKind(entry Entry) (fwstatemappb.Kind, bool) {
-	number, ok := fwstatemappb.Kind_value[entry.Attributes["kind"]]
-	return fwstatemappb.Kind(number), ok
 }
 
 func describe(entry Entry) string {

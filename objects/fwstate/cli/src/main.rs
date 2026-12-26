@@ -4,15 +4,10 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use args::{CreateCmd, DeleteCmd, DirectionArg, EntriesCmd, InsertLayerCmd, ListCmd, ModeCmd, StatsCmd};
 use clap::{CommandFactory, Parser};
 use clap_complete::engine::CompletionCandidate;
-use commonpb::pb::IpAddress;
-use fwstatemappb::{
-    CreateMapRequest, DeleteMapRequest, Direction, GetMapStatsRequest, InsertLayerRequest, Kind, ListEntriesRequest,
-    ListMapsRequest, fw_state_map_service_client::FwStateMapServiceClient, fw_state_map_service_server::SERVICE_NAME,
-};
-use serde::Serialize;
+use flatbuffers::FlatBufferBuilder;
+use serde::{Serialize, Serializer};
 use tabled::Tabled;
 use tonic::codec::CompressionEncoding;
 use ync::{
@@ -21,14 +16,28 @@ use ync::{
     completion, display,
     errors::{Error, ErrorKind},
     humanfmt, output,
+    rpc::FlatRequest,
 };
 
 mod args;
 
-#[allow(clippy::std_instead_of_core, non_snake_case)]
-pub mod fwstatemappb {
-    tonic::include_proto!("objects.fwstate.controlplane.fwstatemappb.v1");
+#[expect(
+    clippy::unnecessary_cast,
+    reason = "flatc 26.12.11 emits identity pointer casts for the external bool in FwStateValue"
+)]
+mod wire {
+    include!(concat!(env!("OUT_DIR"), "/fwstatemap_client.rs"));
 }
+
+use self::{
+    args::{CreateCmd, DeleteCmd, DirectionArg, EntriesCmd, InsertLayerCmd, ListCmd, ModeCmd, StatsCmd},
+    wire::{
+        common::commonfb::v_1::IPAddress,
+        fw_state_map_service_client::FwStateMapServiceClient,
+        fw_state_map_service_server::SERVICE_NAME,
+        objects::fwstate::controlplane::fwstatemapfb::v_1::{self as fb, Direction, Kind},
+    },
+};
 
 fn client(channel: LayeredChannel) -> FwStateMapServiceClient<LayeredChannel> {
     FwStateMapServiceClient::new(channel)
@@ -73,7 +82,7 @@ impl From<args::MapKind> for Kind {
         match kind {
             args::MapKind::V4 => Kind::V4,
             args::MapKind::V6 => Kind::V6,
-            args::MapKind::Nat64 => Kind::Nat64,
+            args::MapKind::Nat64 => Kind::NAT64,
         }
     }
 }
@@ -83,21 +92,27 @@ fn kind_name(kind: Kind) -> &'static str {
     match kind {
         Kind::V4 => "v4",
         Kind::V6 => "v6",
-        Kind::Nat64 => "nat64",
+        Kind::NAT64 => "nat64",
+        _ => "unknown",
     }
 }
 
 async fn map_create(service: &mut FWStateMapService, cmd: CreateCmd) -> Result<(), Error> {
-    let request = CreateMapRequest {
-        name: cmd.map_name.clone(),
-        kind: Kind::from(cmd.kind).into(),
-        index_size: cmd.index_size.unwrap_or(0),
-        extra_bucket_count: cmd.extra_bucket_count.unwrap_or(0),
-        worker_count: cmd.worker_count.unwrap_or(0),
-        stash_size: cmd.stash_size.unwrap_or(0),
-    };
+    let mut builder = FlatBufferBuilder::new();
+    let name = Some(builder.create_string(&cmd.map_name));
+    let root = fb::CreateMapRequest::create(
+        &mut builder,
+        &fb::CreateMapRequestArgs {
+            name,
+            kind: cmd.kind.into(),
+            index_size: cmd.index_size.unwrap_or(0),
+            extra_bucket_count: cmd.extra_bucket_count.unwrap_or(0),
+            worker_count: cmd.worker_count.unwrap_or(0),
+            stash_size: cmd.stash_size.unwrap_or(0),
+        },
+    );
     service
-        .unary("create", request, async |client, request| {
+        .unary("create", FlatRequest::finish(builder, root), async |client, request| {
             client.create_map(request).await
         })
         .await?;
@@ -108,11 +123,13 @@ async fn map_create(service: &mut FWStateMapService, cmd: CreateCmd) -> Result<(
 }
 
 async fn map_delete(service: &mut FWStateMapService, cmd: DeleteCmd) -> Result<(), Error> {
-    let request = DeleteMapRequest { name: cmd.map_name.clone() };
+    let mut builder = FlatBufferBuilder::new();
+    let name = Some(builder.create_string(&cmd.map_name));
+    let root = fb::DeleteMapRequest::create(&mut builder, &fb::DeleteMapRequestArgs { name });
     service
         .unary_with(
             "delete",
-            request,
+            FlatRequest::finish(builder, root),
             service.not_found("delete", &format!("map '{}'", cmd.map_name)),
             async |client, request| client.delete_map(request).await,
         )
@@ -123,31 +140,35 @@ async fn map_delete(service: &mut FWStateMapService, cmd: DeleteCmd) -> Result<(
     Ok(())
 }
 
+fn list_request() -> FlatRequest<fb::ListMapsRequest<'static>> {
+    let mut builder = FlatBufferBuilder::new();
+    let root = fb::ListMapsRequest::create(&mut builder, &fb::ListMapsRequestArgs {});
+    FlatRequest::finish(builder, root)
+}
+
+impl<'a> fb::ListMapsResponse<'a> {
+    fn pairs(self) -> Result<impl Iterator<Item = (&'a str, Kind)>, &'static str> {
+        let names = self.maps().unwrap_or_default();
+        let kinds = self.kinds().unwrap_or_default();
+        if names.len() != kinds.len() {
+            return Err("map names and kinds have different lengths");
+        }
+        Ok(names.iter().zip(kinds))
+    }
+}
+
 async fn map_list(service: &mut FWStateMapService, _cmd: ListCmd) -> Result<(), Error> {
     let response = service
-        .unary("list", ListMapsRequest {}, async |client, request| {
+        .unary("list", list_request(), async |client, request| {
             client.list_maps(request).await
         })
         .await?;
 
-    // The wire response's kinds map has no defined iteration order, and
-    // HashMap serialization is keyed by name only.
-    //
-    // So a stable payload pairs each name with its kind, sorted by name. A
-    // name absent from the map, or of a kind the enum does not know (a
-    // server ahead of this CLI), reads as "unknown" rather than pretending
-    // to be a kind it is not.
-    let mut listed: Vec<ListedMap> = response
-        .maps
-        .iter()
-        .map(|name| ListedMap {
-            name,
-            kind: response
-                .kinds
-                .get(name)
-                .and_then(|raw| Kind::try_from(*raw).ok())
-                .map_or("unknown", kind_name),
-        })
+    let mut listed: Vec<_> = response
+        .root()
+        .pairs()
+        .map_err(|message| Error::new(ErrorKind::Rpc, "list", service.endpoint(), message))?
+        .map(|(name, kind)| ListedMap { name, kind: kind_name(kind) })
         .collect();
     listed.sort_by(|a, b| a.name.cmp(b.name));
 
@@ -195,17 +216,20 @@ impl Tabled for ListedMap<'_> {
 }
 
 async fn map_stats(service: &mut FWStateMapService, cmd: StatsCmd) -> Result<(), Error> {
-    let request = GetMapStatsRequest { name: cmd.map_name.clone() };
+    let mut builder = FlatBufferBuilder::new();
+    let name = Some(builder.create_string(&cmd.map_name));
+    let root = fb::GetMapStatsRequest::create(&mut builder, &fb::GetMapStatsRequestArgs { name });
     let response = service
         .unary_with(
             "stats",
-            request,
+            FlatRequest::finish(builder, root),
             service.not_found("stats", &format!("map '{}'", cmd.map_name)),
             async |client, request| client.get_map_stats(request).await,
         )
         .await?;
 
-    let Some(stats) = &response.stats else {
+    let response = response.root();
+    let Some(stats) = response.stats() else {
         return Err(Error::new(
             ErrorKind::Rpc,
             "stats",
@@ -218,7 +242,7 @@ async fn map_stats(service: &mut FWStateMapService, cmd: StatsCmd) -> Result<(),
         || &response,
         || {
             // A nat64 map reports two tables, each under its name.
-            match &response.wan_stats {
+            match response.wan_stats() {
                 Some(wan) => {
                     println!("{}", output::dim("lan table:"));
                     stats_block(stats).print();
@@ -234,18 +258,18 @@ async fn map_stats(service: &mut FWStateMapService, cmd: StatsCmd) -> Result<(),
 }
 
 /// The rows of one table's statistics.
-fn stats_block(stats: &fwstatemappb::MapStats) -> display::KeyValue {
+fn stats_block(stats: fb::MapStats<'_>) -> display::KeyValue {
     let mut block = display::KeyValue::new()
-        .row("index size", stats.index_size)
-        .row("extra buckets", stats.extra_bucket_count)
-        .row("max chain length", stats.max_chain_length)
-        .row("layers", stats.layer_count)
-        .row("stale layers", stats.stale_layer_count)
-        .row("elements", stats.total_elements)
-        .row("max deadline", format_deadline(stats.max_deadline, SystemTime::now()))
-        .row("memory used", bytesize::ByteSize::b(stats.memory_used));
-    if !stats.note.is_empty() {
-        block = block.row("note", &stats.note);
+        .row("index size", stats.index_size())
+        .row("extra buckets", stats.extra_bucket_count())
+        .row("max chain length", stats.max_chain_length())
+        .row("layers", stats.layer_count())
+        .row("stale layers", stats.stale_layer_count())
+        .row("elements", stats.total_elements())
+        .row("max deadline", format_deadline(stats.max_deadline(), SystemTime::now()))
+        .row("memory used", bytesize::ByteSize::b(stats.memory_used()));
+    if let Some(note) = stats.note().filter(|text| !text.is_empty()) {
+        block = block.row("note", note);
     }
     block
 }
@@ -286,19 +310,22 @@ fn format_age_ns(timestamp_ns: u64, now: SystemTime) -> String {
 }
 
 async fn map_insert_layer(service: &mut FWStateMapService, cmd: InsertLayerCmd) -> Result<(), Error> {
-    // The map object carries its own kind; the request's kind
-    // field is redundant with it, so it is left at the default.
-    let request = InsertLayerRequest {
-        name: cmd.map_name.clone(),
-        index_size: cmd.index_size.unwrap_or(0),
-        extra_bucket_count: cmd.extra_bucket_count.unwrap_or(0),
-        worker_count: cmd.worker_count.unwrap_or(0),
-        ..Default::default()
-    };
+    let mut builder = FlatBufferBuilder::new();
+    let name = Some(builder.create_string(&cmd.map_name));
+    let root = fb::InsertLayerRequest::create(
+        &mut builder,
+        &fb::InsertLayerRequestArgs {
+            name,
+            index_size: cmd.index_size.unwrap_or(0),
+            extra_bucket_count: cmd.extra_bucket_count.unwrap_or(0),
+            worker_count: cmd.worker_count.unwrap_or(0),
+            ..Default::default()
+        },
+    );
     service
         .unary_with(
             "insert-layer",
-            request,
+            FlatRequest::finish(builder, root),
             service.not_found("insert-layer", &format!("map '{}'", cmd.map_name)),
             async |client, request| client.insert_layer(request).await,
         )
@@ -314,51 +341,57 @@ async fn map_insert_layer(service: &mut FWStateMapService, cmd: InsertLayerCmd) 
 
 async fn map_entries(service: &mut FWStateMapService, cmd: EntriesCmd) -> Result<(), Error> {
     let direction = match cmd.direction {
-        DirectionArg::Forward => Direction::Forward,
-        DirectionArg::Backward => Direction::Backward,
+        DirectionArg::Forward => Direction::FORWARD,
+        DirectionArg::Backward => Direction::BACKWARD,
     };
 
     let limit = usize::try_from(cmd.count).expect("a count fits usize");
     let mut generation = None;
-    let mut rows = output::rows(print_entries_header, |entry| print_entry(entry, SystemTime::now()));
+    let mut rows = output::rows(print_entries_header, print_entry);
 
     // Plain cursor pagination: each request carries the full cursor
     // and the response's index feeds the next call until has_more is
     // false, so a failed page is one failed call rather than a torn
     // stream.
-    let mut index = cmd.index as i64;
+    let mut index = i64::from(cmd.index);
     loop {
-        let request = ListEntriesRequest {
-            map_name: cmd.map_name.clone(),
-            layer_index: cmd.layer,
-            include_expired: cmd.include_expired,
-            direction: direction as i32,
-            batch_size: cmd.batch,
-            index,
-        };
-        let resp = service
+        let mut builder = FlatBufferBuilder::new();
+        let map_name = Some(builder.create_string(&cmd.map_name));
+        let root = fb::ListEntriesRequest::create(
+            &mut builder,
+            &fb::ListEntriesRequestArgs {
+                map_name,
+                layer_index: cmd.layer,
+                include_expired: cmd.include_expired,
+                direction,
+                batch_size: cmd.batch,
+                index,
+            },
+        );
+        let response = service
             .unary_with(
                 "entries",
-                request,
+                FlatRequest::finish(builder, root),
                 service.not_found("entries", &format!("map '{}'", cmd.map_name)),
                 async |client, request| client.list_entries(request).await,
             )
             .await?;
 
-        note_generation(&mut generation, resp.generation);
+        let response = response.root();
+        note_generation(&mut generation, response.generation());
 
-        for entry in &resp.entries {
+        for entry in response.entries().unwrap_or_default() {
             if limit > 0 && rows.printed() >= limit {
                 break;
             }
 
-            rows.push(entry);
+            rows.push(&entry);
         }
 
-        if (limit > 0 && rows.printed() >= limit) || !resp.has_more {
+        if (limit > 0 && rows.printed() >= limit) || !response.has_more() {
             break;
         }
-        index = resp.index;
+        index = response.index();
     }
 
     rows.finish(format_args!(
@@ -369,21 +402,39 @@ async fn map_entries(service: &mut FWStateMapService, cmd: EntriesCmd) -> Result
     Ok(())
 }
 
-/// Formats an address and port as an endpoint, bracketing IPv6.
-///
-/// Without brackets the port merges into the trailing hextet: `2001:db8::2`
-/// on port 80 would read as `2001:db8::2:80`. An IPv4-mapped IPv6 address is
-/// unmapped first, and a malformed one reads as `invalid`, both as
-/// `IpAddress` renders them on its own. An absent address reads as `?`.
-fn format_endpoint(addr: Option<&IpAddress>, port: u32) -> String {
-    let Some(addr) = addr else {
+impl TryFrom<IPAddress<'_>> for IpAddr {
+    type Error = &'static str;
+
+    fn try_from(address: IPAddress<'_>) -> Result<Self, Self::Error> {
+        let bytes = address.addr().unwrap_or_default().bytes();
+        if let Ok(octets) = <[u8; 4]>::try_from(bytes) {
+            return Ok(Self::from(octets));
+        }
+        if let Ok(octets) = <[u8; 16]>::try_from(bytes) {
+            return Ok(Self::from(octets));
+        }
+        Err("invalid")
+    }
+}
+
+impl Serialize for IPAddress<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match IpAddr::try_from(*self) {
+            Ok(address) => serializer.collect_str(&address),
+            Err(message) => serializer.serialize_str(message),
+        }
+    }
+}
+
+/// Human output unmaps IPv4-mapped addresses. JSON retains the wire family.
+fn format_endpoint(address: Option<IPAddress<'_>>, port: u32) -> String {
+    let Some(address) = address else {
         return format!("?:{port}");
     };
-
-    match IpAddr::try_from(addr).map(|addr| addr.to_canonical()) {
+    match IpAddr::try_from(address).map(|address| address.to_canonical()) {
         Ok(IpAddr::V4(v4)) => format!("{v4}:{port}"),
         Ok(IpAddr::V6(v6)) => format!("[{v6}]:{port}"),
-        Err(..) => format!("invalid:{port}"),
+        Err(message) => format!("{message}:{port}"),
     }
 }
 
@@ -429,10 +480,6 @@ impl fmt::Display for TcpNibble {
 
 /// Firewall state flags byte containing src (lower nibble) and dst
 /// (upper nibble) TCP flag sets.
-///
-/// The raw byte is stored in `fw_state_value.flags` and transmitted
-/// via protobuf as `FwStateValue.flags`.
-/// See `struct fw_state_flags` (from `lib/fwstate/types.h`)
 struct FwStateFlags(u32);
 
 impl FwStateFlags {
@@ -458,32 +505,33 @@ fn print_entries_header() {
     );
 }
 
-/// Prints one entry, its age and idle time counted to `now`.
-fn print_entry(entry: &fwstatemappb::FwStateEntry, now: SystemTime) {
-    let (src, dst, proto) = match &entry.key {
+fn print_entry(entry: &fb::FwStateEntry<'_>) {
+    let now = SystemTime::now();
+    let (src, dst, proto) = match entry.key() {
         Some(key) => (
-            format_endpoint(key.src_addr.as_ref(), key.src_port),
-            format_endpoint(key.dst_addr.as_ref(), key.dst_port),
-            key.proto,
+            format_endpoint(key.src_addr(), key.src_port()),
+            format_endpoint(key.dst_addr(), key.dst_port()),
+            key.proto(),
         ),
         None => (format_endpoint(None, 0), format_endpoint(None, 0), 0),
     };
 
-    let value = entry.value.unwrap_or_default();
+    let default = fb::FwStateValue::default();
+    let value = entry.value().unwrap_or(&default);
 
     println!(
         "{:<6} {:<48} {:<48} {:<8} {:<9} {:<14} {:<14} {:>12} {:>12} {:<3} {:<5}",
-        entry.idx,
+        entry.idx(),
         src,
         dst,
         format_proto(proto),
-        FwStateFlags(value.flags),
-        format_age_ns(value.created_at, now),
-        format_age_ns(value.updated_at, now),
-        value.packets_forward,
-        value.packets_backward,
-        if value.external { "yes" } else { "no" },
-        if entry.expired { "yes" } else { "no" },
+        FwStateFlags(value.flags()),
+        format_age_ns(value.created_at(), now),
+        format_age_ns(value.updated_at(), now),
+        value.packets_forward(),
+        value.packets_backward(),
+        if value.external() { "yes" } else { "no" },
+        if entry.expired() { "yes" } else { "no" },
     );
 }
 
@@ -507,12 +555,20 @@ fn main() -> std::process::ExitCode {
 
 fn map_candidates() -> Vec<CompletionCandidate> {
     completion::candidates(Cmd::command, client, async move |mut client| {
-        Ok(client.list_maps(ListMapsRequest {}).await?.into_inner().maps)
+        let response = client.list_maps(list_request()).await?.into_inner();
+        Ok(response
+            .root()
+            .pairs()
+            .map_err(tonic::Status::data_loss)?
+            .map(|(name, _)| name.to_owned())
+            .collect())
     })
 }
 
 #[cfg(test)]
 mod tests {
+    use core::assert_matches;
+
     use super::*;
 
     #[test]
@@ -525,31 +581,65 @@ mod tests {
 
     #[test]
     fn test_parse_stash_size_rejects_garbage() {
-        assert!(args::parse_stash_size("lots").is_err());
+        assert_matches!(args::parse_stash_size("lots"), Err(_));
     }
 
     #[test]
-    fn format_endpoint_brackets_ipv6_only() {
-        let v4: IpAddress = "192.0.2.10".parse().unwrap();
-        let v6: IpAddress = "2001:db8::2".parse().unwrap();
+    fn test_pairs_reject_names_without_kinds() {
+        let mut builder = FlatBufferBuilder::new();
+        let name = builder.create_string("edge");
+        let maps = Some(builder.create_vector(&[name]));
+        let root = fb::ListMapsResponse::create(&mut builder, &fb::ListMapsResponseArgs { maps, kinds: None });
+        builder.finish_minimal(root);
+        let response = flatbuffers::root::<fb::ListMapsResponse>(builder.finished_data()).unwrap();
 
-        assert_eq!("192.0.2.10:10000", format_endpoint(Some(&v4), 10000));
-        assert_eq!("[2001:db8::2]:80", format_endpoint(Some(&v6), 80));
+        assert_matches!(response.pairs().map(Iterator::count), Err(_));
+    }
+
+    /// Build a wire address with exactly the supplied octets.
+    fn address(bytes: &[u8]) -> FlatBufferBuilder<'static> {
+        let mut builder = FlatBufferBuilder::new();
+        let addr = Some(builder.create_vector(bytes));
+        let root = IPAddress::create(
+            &mut builder,
+            &super::wire::common::commonfb::v_1::IPAddressArgs { addr },
+        );
+        builder.finish_minimal(root);
+        builder
     }
 
     #[test]
-    fn format_endpoint_leaves_ipv4_mapped_bare() {
-        let mapped: IpAddress = "::ffff:192.0.2.10".parse().unwrap();
+    fn test_format_endpoint_brackets_ipv6_only() {
+        let v4 = address(&[192, 0, 2, 10]);
+        let v6 = address(&"2001:db8::2".parse::<core::net::Ipv6Addr>().unwrap().octets());
 
-        assert_eq!("192.0.2.10:80", format_endpoint(Some(&mapped), 80));
+        assert_eq!(
+            "192.0.2.10:10000",
+            format_endpoint(Some(flatbuffers::root::<IPAddress>(v4.finished_data()).unwrap()), 10000)
+        );
+        assert_eq!(
+            "[2001:db8::2]:80",
+            format_endpoint(Some(flatbuffers::root::<IPAddress>(v6.finished_data()).unwrap()), 80)
+        );
     }
 
     #[test]
-    fn format_endpoint_renders_absent_and_malformed() {
-        let malformed = IpAddress { addr: vec![0u8; 5] };
+    fn test_format_endpoint_unmaps_ipv4_only_for_humans() {
+        let mapped = address(&"::ffff:192.0.2.10".parse::<core::net::Ipv6Addr>().unwrap().octets());
+        let mapped = flatbuffers::root::<IPAddress>(mapped.finished_data()).unwrap();
+
+        assert_eq!("192.0.2.10:80", format_endpoint(Some(mapped), 80));
+        assert_eq!(r#""::ffff:192.0.2.10""#, serde_json::to_string(&mapped).unwrap());
+    }
+
+    #[test]
+    fn test_format_endpoint_renders_absent_and_malformed() {
+        let malformed = address(&[0; 5]);
+        let malformed = flatbuffers::root::<IPAddress>(malformed.finished_data()).unwrap();
 
         assert_eq!("?:0", format_endpoint(None, 0));
-        assert_eq!("invalid:80", format_endpoint(Some(&malformed), 80));
+        assert_eq!("invalid:80", format_endpoint(Some(malformed), 80));
+        assert_eq!(r#""invalid""#, serde_json::to_string(&malformed).unwrap());
     }
 
     #[test]

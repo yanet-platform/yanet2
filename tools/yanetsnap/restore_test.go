@@ -17,7 +17,7 @@ import (
 	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
 	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
 	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
-	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
+	fwstatemapfb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapfb/v1"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
@@ -194,15 +194,7 @@ func Test_Restore_KeepGoing_AttemptsEveryObject(t *testing.T) {
 	}}
 	snapshot := writeSnapshot(t, instance, func(writer *yanetsnap.Writer) {
 		for _, name := range []string{"m0", "m1"} {
-			stats := &fwstatemappb.GetMapStatsResponse{
-				Stats: &fwstatemappb.MapStats{IndexSize: 1024, ExtraBucketCount: 64},
-			}
-			require.NoError(t, writer.Capture(yanetsnap.Entry{
-				Kind:       yanetsnap.KindMap,
-				Name:       name,
-				Path:       yanetsnap.ObjectPath(yanetsnap.KindMap, "", name),
-				Attributes: map[string]string{"kind": fwstatemappb.Kind_V4.String()},
-			}, stats))
+			captureMap(t, writer, name, fwstatemapfb.KindV4.String())
 		}
 		for _, name := range []string{"r0", "r1"} {
 			ring := &ringpb.ShowRingResponse{Ring: &ringpb.RingInfo{Name: name, Capacity: 1024}}

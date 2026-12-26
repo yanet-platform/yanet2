@@ -1,10 +1,13 @@
 use core::error::Error;
 
 fn main() -> Result<(), Box<dyn Error>> {
-    ync_build::client(
+    ync_build::flatbuffers(
         "../../..",
-        &["objects/fwstate/controlplane/fwstatemappb/v1/fwstatemap.proto"],
+        "objects/fwstate/controlplane/fwstatemapfb/v1/fwstatemap.fbs",
     )
-    .serialize()
+    .serialize(&[
+        "objects.fwstate.controlplane.fwstatemapfb.v1.GetMapStatsResponse",
+        "objects.fwstate.controlplane.fwstatemapfb.v1.FwStateEntry",
+    ])
     .compile()
 }
