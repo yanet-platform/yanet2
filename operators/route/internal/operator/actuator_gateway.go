@@ -13,10 +13,11 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/yanet-platform/xnetip"
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/operator"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	"github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
 	"github.com/yanet-platform/yanet2/operators/route/internal/rib"
 	"github.com/yanet-platform/yanet2/operators/route/neigh"
@@ -28,7 +29,7 @@ type GatewayActuator struct {
 	name             string
 	conn             *grpc.ClientConn
 	routes           routepb.RouteServiceClient
-	function         *ynpb.Function
+	function         *ynfb.UpdateFunctionRequest
 	functionActuator *operator.FunctionActuator
 	devices          neigh.DeviceScope
 	module           string
@@ -77,12 +78,12 @@ func NewGatewayActuator(
 	}
 
 	fn := opts.Function
-	function := &ynpb.Function{
-		Id: &commonpb.FunctionId{Name: fn.Name.Unwrap()},
-		Chains: []*ynpb.FunctionChain{{
-			Chain: &ynpb.Chain{
+	function := &ynfb.FunctionT{
+		Id: &commonfb.FunctionIdT{Name: fn.Name.Unwrap()},
+		Chains: []*ynfb.FunctionChainT{{
+			Chain: &ynfb.ChainT{
 				Name: fn.Chain.Unwrap(),
-				Modules: []*commonpb.ModuleId{{
+				Modules: []*commonfb.ModuleIdT{{
 					Type: "route",
 					Name: fn.Module.Unwrap(),
 				}},
@@ -100,8 +101,8 @@ func NewGatewayActuator(
 		name:             cfg.Name,
 		conn:             conn,
 		routes:           routepb.NewRouteServiceClient(conn),
-		function:         function,
-		functionActuator: operator.NewFunctionActuator(ynpb.NewFunctionServiceClient(conn), actuatorOptions...),
+		function:         ynfb.NewFunctionUpdate(function),
+		functionActuator: operator.NewFunctionActuator(ynfb.NewFunctionServiceClient(conn), actuatorOptions...),
 		devices:          neigh.NewDeviceScope(opts.Devices),
 		module:           fn.Module.Unwrap(),
 		staticRoutes:     staticRoutes,

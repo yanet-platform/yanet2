@@ -166,9 +166,8 @@ type Snapshot struct {
 	Configs []Config
 	// Keep the replay order and contracts selected at load time.
 	modules Modules
-	// Functions and Pipelines are the messages the typed reads returned,
-	// in the order the instance lists the objects.
-	Functions []*ynpb.Function
+	// Functions and Pipelines follow the instance registry order.
+	Functions []*ynfb.UpdateFunctionRequest
 	Pipelines []*ynpb.Pipeline
 	Devices   []Device
 	Frames    []Frames
@@ -330,7 +329,7 @@ func ObjectPath(kind, objectType, name string) string {
 // ObjectPath chooses the file extension from the registered module type.
 func (m Modules) ObjectPath(kind, objectType, name string) string {
 	extension := ".json"
-	if kind == KindConfig && m[objectType].FlatBuffers != nil {
+	if kind == KindFunction || kind == KindConfig && m[objectType].FlatBuffers != nil {
 		extension = ".fb"
 	}
 	directory := sectionDirectory(kind)
@@ -510,6 +509,26 @@ func (m *Snapshot) load(entry Entry) error {
 		}
 		return nil
 	}
+	if entry.Kind == KindFunction {
+		data, err := m.readBinary(entry, ynfb.FunctionService_ServiceDesc.ServiceName, "Get")
+		if err != nil {
+			return err
+		}
+		// The read response and update request share the same envelope.
+		// Verify once against the layout replay will send.
+		var request ynfb.UpdateFunctionRequest
+		if !request.InitFlatBuffer(data) {
+			return fmt.Errorf("decode %s: invalid function FlatBuffer", entry.Path)
+		}
+		if err := request.Validate(); err != nil {
+			return fmt.Errorf("decode %s: %w", entry.Path, err)
+		}
+		if name := string(request.Function(nil).Id(nil).Name()); name != entry.Name {
+			return fmt.Errorf("%s: file contains function %q, expected %q", entry.Path, name, entry.Name)
+		}
+		m.Functions = append(m.Functions, &request)
+		return nil
+	}
 	if entry.Kind == KindWorkers {
 		data, err := m.readBinary(entry, ynfb.CountersService_ServiceDesc.ServiceName, "Workers")
 		if err != nil {
@@ -539,8 +558,6 @@ func (m *Snapshot) load(entry Entry) error {
 		return err
 	}
 	switch typed := message.(type) {
-	case *ynpb.GetFunctionResponse:
-		m.Functions = append(m.Functions, typed.GetFunction())
 	case *ynpb.GetPipelineResponse:
 		m.Pipelines = append(m.Pipelines, typed.GetPipeline())
 	case *fwstatemappb.GetMapStatsResponse:
@@ -567,8 +584,6 @@ func (m *Snapshot) load(entry Entry) error {
 // newMessage returns the empty message an entry holds.
 func newMessage(entry Entry, modules Modules) proto.Message {
 	switch entry.Kind {
-	case KindFunction:
-		return &ynpb.GetFunctionResponse{}
 	case KindPipeline:
 		return &ynpb.GetPipelineResponse{}
 	case KindMap:

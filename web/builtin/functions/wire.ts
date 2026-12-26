@@ -1,61 +1,46 @@
-import type { NetworkFunction, Chain, Module } from './types';
-import type { Function as APIFunction, FunctionChain, ModuleId } from '@yanet/core/api/functions';
+import { Encoding } from 'flatbuffers';
+import { decodeString } from '@yanet/core/api/fb';
+import type { FunctionConfig, GetFunctionResponse } from '@yanet/core/api/functions';
+import type { Chain, NetworkFunction } from './types';
 
-/** Synthesize a stable chain id from function/chain names and position. */
-const makeChainId = (fnName: string, chainName: string, chainIdx: number): string =>
-    `fn:${fnName}::ch:${chainName}::idx:${chainIdx}`;
-
-/** Synthesize a stable module id from function/chain/module identity. */
-const makeModuleId = (fnName: string, chainName: string, moduleIdx: number, type: string, name: string): string =>
-    `fn:${fnName}::ch:${chainName}::m:${moduleIdx}::${type}/${name}`;
-
-/** Convert a single API FunctionChain into local Chain. */
-const apiChainToLocal = (fnName: string, fc: FunctionChain, chainIdx: number): Chain => {
-    const chainName = fc.chain?.name ?? `chain${chainIdx}`;
-    const modules: Module[] = (fc.chain?.modules ?? []).map((m: ModuleId, modIdx: number) => ({
-        id: makeModuleId(fnName, chainName, modIdx, m.type ?? '', m.name ?? ''),
-        type: m.type ?? '',
-        name: m.name ?? '',
-    }));
-    return {
-        id: makeChainId(fnName, chainName, chainIdx),
-        name: chainName,
-        weight: Number(fc.weight ?? 0),
-        modules,
-    };
-};
-
-/** Derive a function's display type from the first non-empty module type. */
-const deriveFnType = (chains: FunctionChain[]): string => {
-    for (const fc of chains) {
-        for (const m of fc.chain?.modules ?? []) {
-            if (m.type) {
-                return m.type;
-            }
+/** Local ids keep repeated references distinct during drag and drop. */
+export const apiToLocal = (response: GetFunctionResponse): NetworkFunction | undefined => {
+    const fn = response.function_();
+    if (!fn) return undefined;
+    const id = decodeString(fn.id()?.name(Encoding.UTF8_BYTES));
+    const chains: Chain[] = [];
+    let type = '';
+    for (let idx = 0; idx < fn.chainsLength(); idx++) {
+        const weighted = fn.chains(idx)!;
+        const chain = weighted.chain();
+        const name = decodeString(chain?.name(Encoding.UTF8_BYTES) ?? `chain${idx}`);
+        const modules = [];
+        for (let pos = 0; chain && pos < chain.modulesLength(); pos++) {
+            const module = chain.modules(pos)!;
+            const moduleType = decodeString(module.type(Encoding.UTF8_BYTES));
+            const moduleName = decodeString(module.name(Encoding.UTF8_BYTES));
+            type ||= moduleType;
+            modules.push({
+                id: `fn:${id}::ch:${name}::m:${pos}::${moduleType}/${moduleName}`,
+                type: moduleType,
+                name: moduleName,
+            });
         }
+        // Published weights are bounded by the 16-bit selection table.
+        chains.push({
+            id: `fn:${id}::ch:${name}::idx:${idx}`,
+            name,
+            weight: Number(weighted.weight()),
+            modules,
+        });
     }
-    return 'forward';
+    return { id, type: type || 'forward', chains };
 };
 
-/** Convert an API Function into the local NetworkFunction model. */
-export const apiToLocal = (fn: APIFunction): NetworkFunction => {
-    const fnName = fn.id?.name ?? '';
-    const chains = (fn.chains ?? []).map((fc: FunctionChain, idx: number) => apiChainToLocal(fnName, fc, idx));
-    return {
-        id: fnName,
-        type: deriveFnType(fn.chains ?? []),
-        chains,
-    };
-};
-
-/** Convert the local NetworkFunction back into API shape for save. */
-export const localToApi = (fn: NetworkFunction): APIFunction => ({
-    id: { name: fn.id },
-    chains: fn.chains.map((c): FunctionChain => ({
-        chain: {
-            name: c.name,
-            modules: c.modules.map((m): ModuleId => ({ type: m.type, name: m.name })),
-        },
-        weight: c.weight,
+export const localToApi = (fn: NetworkFunction): FunctionConfig => ({
+    name: fn.id,
+    chains: fn.chains.map(({ name, modules, weight }) => ({
+        chain: { name, modules: modules.map(({ type, name }) => ({ type, name })) },
+        weight,
     })),
 });

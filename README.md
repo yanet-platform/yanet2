@@ -52,7 +52,7 @@ YANET employs a multi-language approach to leverage the strengths of different p
 - **Rust** - CLI tools.
 - **DPDK** - Kernel-bypass networking for high-performance packet processing.
 - **gRPC** - Communication framework for inter-component messaging.
-- **FlatBuffers** - [Gateway registry](docs/arch.md#upgrading-the-gateway-registry), [authentication](docs/arch.md#upgrading-authentication-clients), [logging](docs/arch.md#upgrading-logging-clients), [ACL](modules/acl/README.md#upgrading-the-acl-service), [metrics](docs/metrics.md) and [readiness](controlplane/gateway/readiness.md).
+- **FlatBuffers** - [Gateway registry](docs/arch.md#upgrading-the-gateway-registry), [authentication](docs/arch.md#upgrading-authentication-clients), [logging](docs/arch.md#upgrading-logging-clients), [functions](docs/arch.md#upgrading-function-clients), [ACL](modules/acl/README.md#upgrading-the-acl-service), [metrics](docs/metrics.md) and [readiness](controlplane/gateway/readiness.md).
 - **Protocol Buffers** - The remaining services. Protobuf API compatibility policy: see [docs/proto-compatibility.md](docs/proto-compatibility.md).
 - **Meson** - Build system for core components.
 
@@ -115,8 +115,8 @@ go test -count=1 ./modules/route/...
 The root `make test`, `make test-asan` and `make bench` targets prepare these
 dependencies automatically and reuse the Go build cache.
 
-The shared FlatBuffers definitions in `common/commonfb/v1` mirror the network
-types in `common/commonpb/v1`. Meson generates the Go package and binary schema
+The shared FlatBuffers definitions in `common/commonfb/v1` include network
+types and target identifiers. Meson generates the Go package and binary schema
 from `all.fbs`. Cargo generates the Rust types in its build directory.
 
 Run `make flatbuffers-go` to generate Go types, verifiers and grpc-go bindings

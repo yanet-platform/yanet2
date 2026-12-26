@@ -182,7 +182,7 @@ func Compare(expected, actual *Snapshot, options CompareOptions) []string {
 	}
 
 	compareObjects("config", indexConfigs(expected), indexConfigs(actual), equalConfig, options, note)
-	compareObjects("function", indexFunctions(expected), indexFunctions(actual), proto.Equal, options, note)
+	compareObjects("function", indexFunctions(expected), indexFunctions(actual), (*ynfb.Function).Equal, options, note)
 	compareObjects("pipeline", indexPipelines(expected), indexPipelines(actual), proto.Equal, options, note)
 	// A device one instance lacks is reported once, by its bindings.
 	both := devicesInBoth(expected, actual)
@@ -336,17 +336,17 @@ func canonicalConfig(message proto.Message) proto.Message {
 
 // indexFunctions names every function the registry holds, beside the
 // message its read returned where the capture holds one.
-func indexFunctions(snapshot *Snapshot) map[string]proto.Message {
-	captured := map[string]proto.Message{}
-	for _, function := range snapshot.Functions {
-		if function.GetId() != nil {
-			captured[function.GetId().GetName()] = function
-		}
-	}
-	functions := map[string]proto.Message{}
+func indexFunctions(snapshot *Snapshot) map[string]*ynfb.Function {
+	functions := map[string]*ynfb.Function{}
 	for info := range snapshot.Instance.AllFunctions() {
-		name := string(info.Name())
-		functions[name] = captured[name]
+		functions[string(info.Name())] = nil
+	}
+	for _, request := range snapshot.Functions {
+		function := request.Function(nil)
+		name := string(function.Id(nil).Name())
+		if _, ok := functions[name]; ok {
+			functions[name] = function
+		}
 	}
 	return functions
 }

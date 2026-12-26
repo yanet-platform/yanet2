@@ -1,0 +1,59 @@
+include "common/commonfb/v1/target.fbs";
+
+namespace controlplane.ynfb.v1;
+
+rpc_service FunctionService {
+  /// List the functions configured in the dataplane.
+  List(ListFunctionsRequest):ListFunctionsResponse;
+  /// Read a function with its chains and their module configurations.
+  Get(GetFunctionRequest):GetFunctionResponse;
+  /// Create or atomically replace a function, including all its chains.
+  Update(UpdateFunctionRequest):UpdateFunctionResponse;
+  /// Active pipelines must release the function before deletion.
+  Delete(DeleteFunctionRequest):DeleteFunctionResponse;
+}
+
+table ListFunctionsRequest {}
+
+table ListFunctionsResponse {
+  ids:[common.commonfb.v1.FunctionId];
+}
+
+table GetFunctionRequest {
+  id:common.commonfb.v1.FunctionId;
+}
+
+table GetFunctionResponse {
+  function:Function;
+}
+
+table UpdateFunctionRequest {
+  function:Function;
+}
+
+table UpdateFunctionResponse {}
+
+table Function {
+  id:common.commonfb.v1.FunctionId;
+  /// The sum of the relative chain weights must be in 0..65535.
+  chains:[FunctionChain];
+}
+
+table FunctionChain {
+  chain:Chain;
+  /// Zero disables this chain without removing it.
+  weight:ulong;
+}
+
+table Chain {
+  /// Unique within the function.
+  name:string;
+  /// Module configurations in packet processing order.
+  modules:[common.commonfb.v1.ModuleId];
+}
+
+table DeleteFunctionRequest {
+  id:common.commonfb.v1.FunctionId;
+}
+
+table DeleteFunctionResponse {}

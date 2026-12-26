@@ -30,7 +30,6 @@ import (
 	metricsfb "github.com/yanet-platform/yanet2/common/metricsfb/v1"
 	readinessfb "github.com/yanet-platform/yanet2/common/readinessfb/v1"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	"github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 	"github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
 	op "github.com/yanet-platform/yanet2/operators/route/internal/operator"
@@ -46,7 +45,7 @@ type fakeGateway struct {
 
 	mu              sync.Mutex
 	fibs            []*routepb.UpdateFIBRequest
-	functions       map[string]*ynpb.Function
+	functions       map[string]*ynfb.Function
 	fibError        error
 	functionError   error
 	functionUpdates int
@@ -120,14 +119,14 @@ func (m *fakeGateway) recordFIB(request *routepb.UpdateFIBRequest) error {
 }
 
 // storeFunction records attempts and retains only successfully published functions.
-func (m *fakeGateway) storeFunction(function *ynpb.Function) error {
+func (m *fakeGateway) storeFunction(function *ynfb.Function) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.functionUpdates++
 	if m.functionError != nil {
 		return m.functionError
 	}
-	m.functions[function.GetId().GetName()] = proto.Clone(function).(*ynpb.Function)
+	m.functions[string(function.Id(nil).Name())] = function
 	return nil
 }
 
@@ -155,9 +154,13 @@ func (m *fakeGateway) functionModules(name string) []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var modules []string
-	for _, chain := range m.functions[name].GetChains() {
-		for _, module := range chain.GetChain().GetModules() {
-			modules = append(modules, module.GetName())
+	function := m.functions[name]
+	if function == nil {
+		return nil
+	}
+	for chain := range function.AllChains() {
+		for module := range chain.Chain(nil).AllModules() {
+			modules = append(modules, string(module.Name()))
 		}
 	}
 	return modules
@@ -204,7 +207,7 @@ func (m *gatewayRouteMPLSServer) CreateConfig(
 
 // gatewayFunctionServer serves the functions the fake gateway holds.
 type gatewayFunctionServer struct {
-	ynpb.UnimplementedFunctionServiceServer
+	ynfb.UnimplementedFunctionServiceServer
 
 	gateway *fakeGateway
 }
@@ -212,24 +215,24 @@ type gatewayFunctionServer struct {
 // Get returns a held function, or reports it missing.
 func (m *gatewayFunctionServer) Get(
 	ctx context.Context,
-	req *ynpb.GetFunctionRequest,
-) (*ynpb.GetFunctionResponse, error) {
+	req *ynfb.GetFunctionRequest,
+) (*xgrpc.FlatBuffer[ynfb.GetFunctionResponse], error) {
 	m.gateway.mu.Lock()
 	defer m.gateway.mu.Unlock()
 
-	function, ok := m.gateway.functions[req.GetId().GetName()]
+	function, ok := m.gateway.functions[string(req.Id(nil).Name())]
 	if !ok {
 		return nil, status.Error(codes.NotFound, "no such function")
 	}
-	return &ynpb.GetFunctionResponse{Function: function}, nil
+	return xgrpc.WrapFlatBuffer[ynfb.GetFunctionResponse](function.Table().Bytes), nil
 }
 
 // Update stores the published function.
 func (m *gatewayFunctionServer) Update(
 	ctx context.Context,
-	req *ynpb.UpdateFunctionRequest,
-) (*ynpb.UpdateFunctionResponse, error) {
-	return &ynpb.UpdateFunctionResponse{}, m.gateway.storeFunction(req.GetFunction())
+	req *ynfb.UpdateFunctionRequest,
+) (*xgrpc.FlatBuffer[ynfb.UpdateFunctionResponse], error) {
+	return ynfb.NewUpdateFunctionResponse(), m.gateway.storeFunction(req.Function(nil))
 }
 
 // startFakeGateway serves a fake gateway on a loopback port until the test
@@ -259,10 +262,10 @@ func startMemoryGateway(t *testing.T, network *memnet.Network, name string) (*fa
 func serveFakeGateway(t *testing.T, listener net.Listener) *fakeGateway {
 	t.Helper()
 
-	gateway := &fakeGateway{functions: map[string]*ynpb.Function{}}
+	gateway := &fakeGateway{functions: map[string]*ynfb.Function{}}
 	server := grpc.NewServer()
 	ynfb.RegisterGatewayServer(server, gateway)
-	ynpb.RegisterFunctionServiceServer(server, &gatewayFunctionServer{gateway: gateway})
+	ynfb.RegisterFunctionServiceServer(server, &gatewayFunctionServer{gateway: gateway})
 	routepb.RegisterRouteServiceServer(server, &gatewayRouteServer{gateway: gateway})
 	routemplspb.RegisterRouteMPLSServiceServer(server, &gatewayRouteMPLSServer{gateway: gateway})
 	var workers errgroup.Group

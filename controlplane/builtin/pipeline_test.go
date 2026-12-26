@@ -14,6 +14,7 @@ import (
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/builtin"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 )
 
@@ -268,7 +269,7 @@ func Test_Pipeline_LiveTopology_PreservesForwarding(t *testing.T) {
 	topology := newServiceTopology(t)
 	second := forwardingFunction()
 	second.Id.Name = "second"
-	_, err := topology.Function.Update(t.Context(), &ynpb.UpdateFunctionRequest{Function: second})
+	_, err := topology.Function.Update(t.Context(), ynfb.NewFunctionUpdate(second))
 	require.NoError(t, err)
 	agents := topology.Dataplane.Instance().Agents()
 	requireForwarding(t, topology, 1)

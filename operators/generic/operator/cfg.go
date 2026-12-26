@@ -9,12 +9,12 @@ import (
 	"go.uber.org/zap/zapcore"
 	"gopkg.in/yaml.v3"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	"github.com/yanet-platform/yanet2/common/go/debugserver"
 	"github.com/yanet-platform/yanet2/common/go/logging"
 	"github.com/yanet-platform/yanet2/common/go/operator"
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 )
 
 // Config is the top-level YAML configuration for one yanet-generic-operator
@@ -178,27 +178,27 @@ func (m *FunctionConfig) UnmarshalYAML(value *yaml.Node) error {
 	return nil
 }
 
-// AsFunction converts the spelled function to its proto form.
-func (m *FunctionConfig) AsFunction() *ynpb.Function {
-	chains := make([]*ynpb.FunctionChain, 0, len(m.Chains))
+// AsFunction prepares a function for publication.
+func (m *FunctionConfig) AsFunction() *ynfb.FunctionT {
+	chains := make([]*ynfb.FunctionChainT, 0, len(m.Chains))
 	for _, chain := range m.Chains {
-		modules := make([]*commonpb.ModuleId, 0, len(chain.Chain.Modules))
+		modules := make([]*commonfb.ModuleIdT, 0, len(chain.Chain.Modules))
 		for _, module := range chain.Chain.Modules {
-			modules = append(modules, &commonpb.ModuleId{
+			modules = append(modules, &commonfb.ModuleIdT{
 				Type: module.Type.Unwrap(),
 				Name: module.Name.Unwrap(),
 			})
 		}
-		chains = append(chains, &ynpb.FunctionChain{
-			Chain: &ynpb.Chain{
+		chains = append(chains, &ynfb.FunctionChainT{
+			Chain: &ynfb.ChainT{
 				Name:    chain.Chain.Name.Unwrap(),
 				Modules: modules,
 			},
 			Weight: chain.Weight.Unwrap(),
 		})
 	}
-	return &ynpb.Function{
-		Id:     &commonpb.FunctionId{Name: m.Name.Unwrap()},
+	return &ynfb.FunctionT{
+		Id:     &commonfb.FunctionIdT{Name: m.Name.Unwrap()},
 		Chains: chains,
 	}
 }

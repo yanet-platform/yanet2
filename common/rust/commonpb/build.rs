@@ -12,7 +12,6 @@ use core::error::Error;
 /// a single message, so every other message is listed here individually
 /// instead.
 const SERDE_MESSAGES: &[&str] = &[
-    ".common.commonpb.v1.ModuleId",
     ".common.commonpb.v1.FunctionId",
     ".common.commonpb.v1.PipelineId",
     ".common.commonpb.v1.Device",

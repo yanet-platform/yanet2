@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/c2h5oh/datasize"
+	flatbuffers "github.com/google/flatbuffers/go"
 	"github.com/google/go-cmp/cmp"
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
@@ -20,15 +21,18 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/testing/protocmp"
 
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	"github.com/yanet-platform/yanet2/controlplane/builtin"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 )
@@ -81,16 +85,43 @@ func requireReadReleasesPin[Response any](
 	return response, err
 }
 
+// listFunctionsRequest builds the empty listing request.
+func listFunctionsRequest() *xgrpc.FlatBuffer[ynfb.ListFunctionsRequest] {
+	builder := flatbuffers.NewBuilder(16)
+	builder.Finish((&ynfb.ListFunctionsRequestT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[ynfb.ListFunctionsRequest](builder)
+}
+
+// getFunctionWithoutID omits the lookup identity entirely.
+func getFunctionWithoutID() *xgrpc.FlatBuffer[ynfb.GetFunctionRequest] {
+	builder := flatbuffers.NewBuilder(16)
+	builder.Finish((&ynfb.GetFunctionRequestT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[ynfb.GetFunctionRequest](builder)
+}
+
+// updateFunctionRequest preserves missing nested fields for validation.
+func updateFunctionRequest(function *ynfb.FunctionT) *xgrpc.FlatBuffer[ynfb.UpdateFunctionRequest] {
+	request := ynfb.NewFunctionUpdate(function)
+	return xgrpc.WrapFlatBuffer[ynfb.UpdateFunctionRequest](request.Table().Bytes)
+}
+
+// deleteFunctionRequest permits an omitted identity.
+func deleteFunctionRequest(id *commonfb.FunctionIdT) *xgrpc.FlatBuffer[ynfb.DeleteFunctionRequest] {
+	builder := flatbuffers.NewBuilder(64)
+	builder.Finish((&ynfb.DeleteFunctionRequestT{Id: id}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[ynfb.DeleteFunctionRequest](builder)
+}
+
 // functionDefinition returns an idle function with ordered weighted chains.
-func functionDefinition(name string) *ynpb.Function {
-	return &ynpb.Function{
-		Id: &commonpb.FunctionId{Name: name},
-		Chains: []*ynpb.FunctionChain{
-			{Weight: 3, Chain: &ynpb.Chain{Name: "first", Modules: []*commonpb.ModuleId{
+func functionDefinition(name string) *ynfb.FunctionT {
+	return &ynfb.FunctionT{
+		Id: &commonfb.FunctionIdT{Name: name},
+		Chains: []*ynfb.FunctionChainT{
+			{Weight: 3, Chain: &ynfb.ChainT{Name: "first", Modules: []*commonfb.ModuleIdT{
 				{Type: "forward", Name: "second"}, {Type: "blackhole", Name: "first"},
 			}}},
-			{Weight: 7, Chain: &ynpb.Chain{Name: "second"}},
-			{Weight: 0, Chain: &ynpb.Chain{Name: "idle"}},
+			{Weight: 7, Chain: &ynfb.ChainT{Name: "second"}},
+			{Weight: 0, Chain: &ynfb.ChainT{Name: "idle"}},
 		},
 	}
 }
@@ -123,7 +154,7 @@ func newServiceTopology(t *testing.T) *serviceTopology {
 	require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{module}, deliver))
 	functions := builtin.NewFunction(instance, builtin.WithFunctionDelivery(dataplane.Deliver))
 	pipelines := builtin.NewPipeline(instance, builtin.WithPipelineDelivery(dataplane.Deliver))
-	_, err = functions.Update(t.Context(), &ynpb.UpdateFunctionRequest{Function: forwardingFunction()})
+	_, err = functions.Update(t.Context(), ynfb.NewFunctionUpdate(forwardingFunction()))
 	require.NoError(t, err)
 	for _, pipeline := range []*ynpb.Pipeline{
 		{Id: &commonpb.PipelineId{Name: "live"}, Functions: []*commonpb.FunctionId{{Name: "live"}}},
@@ -152,11 +183,11 @@ func newServiceTopology(t *testing.T) *serviceTopology {
 }
 
 // forwardingFunction returns one weighted chain forwarding through the module.
-func forwardingFunction() *ynpb.Function {
-	return &ynpb.Function{
-		Id: &commonpb.FunctionId{Name: "live"},
-		Chains: []*ynpb.FunctionChain{{Weight: 1, Chain: &ynpb.Chain{
-			Name: "forward", Modules: []*commonpb.ModuleId{{Type: "forward", Name: "forward"}},
+func forwardingFunction() *ynfb.FunctionT {
+	return &ynfb.FunctionT{
+		Id: &commonfb.FunctionIdT{Name: "live"},
+		Chains: []*ynfb.FunctionChainT{{Weight: 1, Chain: &ynfb.ChainT{
+			Name: "forward", Modules: []*commonfb.ModuleIdT{{Type: "forward", Name: "forward"}},
 		}}},
 	}
 }
@@ -219,19 +250,19 @@ func countedInputPackets(groups []zone.CounterGroup) uint64 {
 // chains, and that no read keeps a generation pinned.
 func Test_Function_UpdateGet_Roundtrip(t *testing.T) {
 	dataplane := newTopologyDataplane(t)
-	client := ynpb.NewFunctionServiceClient(topologyClient(t, dataplane))
+	client := ynfb.NewFunctionServiceClient(topologyClient(t, dataplane))
 
-	for _, definition := range []*ynpb.Function{
+	for _, definition := range []*ynfb.FunctionT{
 		functionDefinition("idle"),
-		{Id: &commonpb.FunctionId{Name: "idle"}},
+		{Id: &commonfb.FunctionIdT{Name: "idle"}},
 	} {
-		_, err := client.Update(t.Context(), &ynpb.UpdateFunctionRequest{Function: definition})
+		_, err := client.Update(t.Context(), updateFunctionRequest(definition))
 		require.NoError(t, err)
-		got, err := requireReadReleasesPin(t, dataplane, func() (*ynpb.GetFunctionResponse, error) {
-			return client.Get(t.Context(), &ynpb.GetFunctionRequest{Id: definition.Id})
+		got, err := requireReadReleasesPin(t, dataplane, func() (*ynfb.GetFunctionResponse, error) {
+			return client.Get(t.Context(), ynfb.NewGetFunctionRequest(definition.Id.Name))
 		})
 		require.NoError(t, err)
-		require.Empty(t, cmp.Diff(definition, got.GetFunction(), protocmp.Transform()))
+		require.True(t, ynfb.NewFunctionUpdate(definition).Function(nil).Equal(got.Function(nil)))
 	}
 	require.Empty(t, dataplane.Instance().Agents())
 }
@@ -240,27 +271,29 @@ func Test_Function_UpdateGet_Roundtrip(t *testing.T) {
 // registry order, a function created after a delete taking the freed slot.
 func Test_Function_List_ReusesDeletedSlot(t *testing.T) {
 	dataplane := newTopologyDataplane(t)
-	client := ynpb.NewFunctionServiceClient(topologyClient(t, dataplane))
+	client := ynfb.NewFunctionServiceClient(topologyClient(t, dataplane))
 	listNames := func() []string {
-		response, err := requireReadReleasesPin(t, dataplane, func() (*ynpb.ListFunctionsResponse, error) {
-			return client.List(t.Context(), &ynpb.ListFunctionsRequest{})
+		response, err := requireReadReleasesPin(t, dataplane, func() (*ynfb.ListFunctionsResponse, error) {
+			return client.List(t.Context(), listFunctionsRequest())
 		})
 		require.NoError(t, err)
 		var names []string
-		for _, id := range response.GetIds() {
-			names = append(names, id.GetName())
+		var id commonfb.FunctionId
+		for idx := range response.IdsLength() {
+			response.Ids(&id, idx)
+			names = append(names, string(id.Name()))
 		}
 		return names
 	}
 
 	require.Empty(t, listNames())
 	for _, name := range []string{"first", "middle", "last"} {
-		_, err := client.Update(t.Context(), &ynpb.UpdateFunctionRequest{Function: functionDefinition(name)})
+		_, err := client.Update(t.Context(), updateFunctionRequest(functionDefinition(name)))
 		require.NoError(t, err)
 	}
-	_, err := client.Delete(t.Context(), &ynpb.DeleteFunctionRequest{Id: &commonpb.FunctionId{Name: "middle"}})
+	_, err := client.Delete(t.Context(), deleteFunctionRequest(&commonfb.FunctionIdT{Name: "middle"}))
 	require.NoError(t, err)
-	_, err = client.Update(t.Context(), &ynpb.UpdateFunctionRequest{Function: functionDefinition("recreated")})
+	_, err = client.Update(t.Context(), updateFunctionRequest(functionDefinition("recreated")))
 	require.NoError(t, err)
 	require.Equal(t, []string{"first", "recreated", "last"}, listNames())
 }
@@ -269,8 +302,8 @@ func Test_Function_List_ReusesDeletedSlot(t *testing.T) {
 // NotFound and a malformed request InvalidArgument.
 func Test_Function_Refusals_Statuses(t *testing.T) {
 	dataplane := newTopologyDataplane(t)
-	client := ynpb.NewFunctionServiceClient(topologyClient(t, dataplane))
-	absent := &commonpb.FunctionId{Name: "absent"}
+	client := ynfb.NewFunctionServiceClient(topologyClient(t, dataplane))
+	absent := &commonfb.FunctionIdT{Name: "absent"}
 	cases := []struct {
 		name string
 		call func() error
@@ -279,7 +312,7 @@ func Test_Function_Refusals_Statuses(t *testing.T) {
 		{
 			name: "absent get",
 			call: func() error {
-				_, err := client.Get(t.Context(), &ynpb.GetFunctionRequest{Id: absent})
+				_, err := client.Get(t.Context(), ynfb.NewGetFunctionRequest(absent.Name))
 				return err
 			},
 			want: codes.NotFound,
@@ -287,7 +320,7 @@ func Test_Function_Refusals_Statuses(t *testing.T) {
 		{
 			name: "absent delete",
 			call: func() error {
-				_, err := client.Delete(t.Context(), &ynpb.DeleteFunctionRequest{Id: absent})
+				_, err := client.Delete(t.Context(), deleteFunctionRequest(absent))
 				return err
 			},
 			want: codes.NotFound,
@@ -295,7 +328,7 @@ func Test_Function_Refusals_Statuses(t *testing.T) {
 		{
 			name: "missing update payload",
 			call: func() error {
-				_, err := client.Update(t.Context(), &ynpb.UpdateFunctionRequest{})
+				_, err := client.Update(t.Context(), updateFunctionRequest(nil))
 				return err
 			},
 			want: codes.InvalidArgument,
@@ -303,7 +336,7 @@ func Test_Function_Refusals_Statuses(t *testing.T) {
 		{
 			name: "missing get identity",
 			call: func() error {
-				_, err := client.Get(t.Context(), &ynpb.GetFunctionRequest{})
+				_, err := client.Get(t.Context(), getFunctionWithoutID())
 				return err
 			},
 			want: codes.InvalidArgument,
@@ -311,7 +344,7 @@ func Test_Function_Refusals_Statuses(t *testing.T) {
 		{
 			name: "missing delete identity",
 			call: func() error {
-				_, err := client.Delete(t.Context(), &ynpb.DeleteFunctionRequest{})
+				_, err := client.Delete(t.Context(), deleteFunctionRequest(nil))
 				return err
 			},
 			want: codes.InvalidArgument,
@@ -343,20 +376,20 @@ func Test_Function_UpdateAndDelete_Concurrent(t *testing.T) {
 			definition := functionDefinition(fmt.Sprintf("entry%d", caller))
 			<-gate
 			for range rounds {
-				if _, err := service.Update(ctx, &ynpb.UpdateFunctionRequest{Function: definition}); err != nil {
+				if _, err := service.Update(ctx, ynfb.NewFunctionUpdate(definition)); err != nil {
 					return err
 				}
-				got, err := service.Get(ctx, &ynpb.GetFunctionRequest{Id: definition.Id})
+				got, err := service.Get(ctx, fbtest.Receive(ynfb.NewGetFunctionRequest(definition.Id.Name)))
 				if err != nil {
 					return err
 				}
-				if diff := cmp.Diff(definition, got.GetFunction(), protocmp.Transform()); diff != "" {
-					return fmt.Errorf("incomplete definition for %q: %s", definition.Id.Name, diff)
+				if !ynfb.NewFunctionUpdate(definition).Function(nil).Equal(fbtest.Receive(got).Function(nil)) {
+					return fmt.Errorf("incomplete definition for %q", definition.Id.Name)
 				}
-				if _, err := service.List(ctx, &ynpb.ListFunctionsRequest{}); err != nil {
+				if _, err := service.List(ctx, &ynfb.ListFunctionsRequest{}); err != nil {
 					return err
 				}
-				if _, err := service.Delete(ctx, &ynpb.DeleteFunctionRequest{Id: definition.Id}); err != nil {
+				if _, err := service.Delete(ctx, fbtest.Receive(deleteFunctionRequest(definition.Id))); err != nil {
 					return err
 				}
 			}
@@ -366,9 +399,9 @@ func Test_Function_UpdateAndDelete_Concurrent(t *testing.T) {
 	close(gate)
 	require.NoError(t, group.Wait())
 
-	response, err := service.List(t.Context(), &ynpb.ListFunctionsRequest{})
+	response, err := service.List(t.Context(), &ynfb.ListFunctionsRequest{})
 	require.NoError(t, err)
-	require.Empty(t, response.GetIds())
+	require.Zero(t, fbtest.Receive(response).IdsLength())
 	require.Empty(t, dataplane.Instance().Agents())
 }
 
@@ -383,7 +416,7 @@ func Test_Function_Exhaustion_StatusesWithoutAgents(t *testing.T) {
 	instance := dataplane.Instance()
 	service := builtin.NewFunction(instance, builtin.WithFunctionDelivery(dataplane.Deliver))
 	definition := functionDefinition("kept")
-	_, err := service.Update(t.Context(), &ynpb.UpdateFunctionRequest{Function: definition})
+	_, err := service.Update(t.Context(), ynfb.NewFunctionUpdate(definition))
 	require.NoError(t, err)
 	agentRegistry := instance.Cp.AgentRegistry.Get()
 	published := instance.Cp.CpConfigGen.Get()
@@ -398,7 +431,7 @@ func Test_Function_Exhaustion_StatusesWithoutAgents(t *testing.T) {
 		{
 			name: "absent delete",
 			call: func() error {
-				_, err := service.Delete(t.Context(), &ynpb.DeleteFunctionRequest{Id: &commonpb.FunctionId{Name: "absent"}})
+				_, err := service.Delete(t.Context(), fbtest.Receive(deleteFunctionRequest(&commonfb.FunctionIdT{Name: "absent"})))
 				return err
 			},
 			want: codes.NotFound,
@@ -406,7 +439,7 @@ func Test_Function_Exhaustion_StatusesWithoutAgents(t *testing.T) {
 		{
 			name: "update without room",
 			call: func() error {
-				_, err := service.Update(t.Context(), &ynpb.UpdateFunctionRequest{Function: functionDefinition("new")})
+				_, err := service.Update(t.Context(), ynfb.NewFunctionUpdate(functionDefinition("new")))
 				return err
 			},
 			want: codes.ResourceExhausted,
@@ -418,9 +451,9 @@ func Test_Function_Exhaustion_StatusesWithoutAgents(t *testing.T) {
 			require.Same(t, published, instance.Cp.CpConfigGen.Get())
 			require.Empty(t, instance.Agents())
 			require.Same(t, agentRegistry, instance.Cp.AgentRegistry.Get())
-			got, err := service.Get(t.Context(), &ynpb.GetFunctionRequest{Id: definition.Id})
+			got, err := service.Get(t.Context(), fbtest.Receive(ynfb.NewGetFunctionRequest(definition.Id.Name)))
 			require.NoError(t, err)
-			require.Empty(t, cmp.Diff(definition, got.GetFunction(), protocmp.Transform()))
+			require.True(t, ynfb.NewFunctionUpdate(definition).Function(nil).Equal(fbtest.Receive(got).Function(nil)))
 		})
 	}
 }
@@ -434,18 +467,18 @@ func Test_Function_Exhaustion_DeleteWithoutRoomRemovesInPlace(t *testing.T) {
 	instance := dataplane.Instance()
 	service := builtin.NewFunction(instance, builtin.WithFunctionDelivery(dataplane.Deliver))
 	definition := functionDefinition("kept")
-	_, err := service.Update(t.Context(), &ynpb.UpdateFunctionRequest{Function: definition})
+	_, err := service.Update(t.Context(), ynfb.NewFunctionUpdate(definition))
 	require.NoError(t, err)
 	published := instance.Cp.CpConfigGen.Get()
 	restore := nativetest.LeaveOnly(t, &instance.Cp.BlockAllocator)
 	defer restore()
 
-	_, err = service.Delete(t.Context(), &ynpb.DeleteFunctionRequest{Id: definition.Id})
+	_, err = service.Delete(t.Context(), fbtest.Receive(deleteFunctionRequest(definition.Id)))
 
 	require.NoError(t, err)
 	require.Same(t, published, instance.Cp.CpConfigGen.Get(), "no generation is built")
 	require.Empty(t, instance.Agents())
-	_, err = service.Get(t.Context(), &ynpb.GetFunctionRequest{Id: definition.Id})
+	_, err = service.Get(t.Context(), fbtest.Receive(ynfb.NewGetFunctionRequest(definition.Id.Name)))
 	require.Equal(t, codes.NotFound, status.Code(err))
 }
 
@@ -460,22 +493,22 @@ func Test_Function_LiveTopology_PreservesForwarding(t *testing.T) {
 
 	replacement := forwardingFunction()
 	replacement.Chains[0].Weight = 5
-	_, err := topology.Function.Update(t.Context(), &ynpb.UpdateFunctionRequest{Function: replacement})
+	_, err := topology.Function.Update(t.Context(), ynfb.NewFunctionUpdate(replacement))
 	require.NoError(t, err)
-	response, err := topology.Function.Get(t.Context(), &ynpb.GetFunctionRequest{Id: replacement.Id})
+	response, err := topology.Function.Get(t.Context(), fbtest.Receive(ynfb.NewGetFunctionRequest(replacement.Id.Name)))
 	require.NoError(t, err)
-	require.Empty(t, cmp.Diff(replacement, response.GetFunction(), protocmp.Transform()))
+	require.True(t, ynfb.NewFunctionUpdate(replacement).Function(nil).Equal(fbtest.Receive(response).Function(nil)))
 	requireForwarding(t, topology, 2)
 
 	published := topology.Dataplane.Instance().Cp.CpConfigGen.Get()
 	missing := forwardingFunction()
 	missing.Chains[0].Chain.Modules[0].Name = "absent"
-	_, err = topology.Function.Update(t.Context(), &ynpb.UpdateFunctionRequest{Function: missing})
+	_, err = topology.Function.Update(t.Context(), ynfb.NewFunctionUpdate(missing))
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 	require.Same(t, published, topology.Dataplane.Instance().Cp.CpConfigGen.Get())
 	requireForwarding(t, topology, 3)
 
-	_, err = topology.Function.Delete(t.Context(), &ynpb.DeleteFunctionRequest{Id: replacement.Id})
+	_, err = topology.Function.Delete(t.Context(), fbtest.Receive(deleteFunctionRequest(replacement.Id)))
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 	require.Same(t, published, topology.Dataplane.Instance().Cp.CpConfigGen.Get())
 	requireForwarding(t, topology, 4)
@@ -488,7 +521,7 @@ func Test_Function_Delete_IdlePipelineAllowsMissingChild(t *testing.T) {
 	dataplane := newTopologyDataplane(t)
 	functions := builtin.NewFunction(dataplane.Instance(), builtin.WithFunctionDelivery(dataplane.Deliver))
 	pipelines := builtin.NewPipeline(dataplane.Instance(), builtin.WithPipelineDelivery(dataplane.Deliver))
-	_, err := functions.Update(t.Context(), &ynpb.UpdateFunctionRequest{Function: functionDefinition("idle")})
+	_, err := functions.Update(t.Context(), ynfb.NewFunctionUpdate(functionDefinition("idle")))
 	require.NoError(t, err)
 	pipeline := &ynpb.Pipeline{
 		Id:        &commonpb.PipelineId{Name: "idle"},
@@ -497,7 +530,7 @@ func Test_Function_Delete_IdlePipelineAllowsMissingChild(t *testing.T) {
 	_, err = pipelines.Update(t.Context(), &ynpb.UpdatePipelineRequest{Pipeline: pipeline})
 	require.NoError(t, err)
 
-	_, err = functions.Delete(t.Context(), &ynpb.DeleteFunctionRequest{Id: &commonpb.FunctionId{Name: "idle"}})
+	_, err = functions.Delete(t.Context(), fbtest.Receive(deleteFunctionRequest(&commonfb.FunctionIdT{Name: "idle"})))
 	require.NoError(t, err)
 	response, err := pipelines.Get(t.Context(), &ynpb.GetPipelineRequest{Id: pipeline.Id})
 	require.NoError(t, err)

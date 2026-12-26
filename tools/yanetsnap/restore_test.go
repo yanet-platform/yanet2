@@ -10,6 +10,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
@@ -183,10 +184,14 @@ func Test_Restore_KeepGoing_AttemptsEveryObject(t *testing.T) {
 			}, &forwardpb.ShowConfigResponse{}))
 		}
 		for _, name := range []string{"fn:one", "fn:two"} {
-			function := &ynpb.GetFunctionResponse{Function: &ynpb.Function{Id: &commonpb.FunctionId{Name: name}}}
-			require.NoError(t, writer.Capture(yanetsnap.Entry{
+			entry := yanetsnap.Entry{
 				Kind: yanetsnap.KindFunction, Name: name, Path: yanetsnap.ObjectPath(yanetsnap.KindFunction, "", name),
-			}, function))
+				Service: ynfb.FunctionService_ServiceDesc.ServiceName, Method: "Get",
+			}
+			require.NoError(t, writer.ReadFlatBuffer(t.Context(), entry, func(ctx context.Context) ([]byte, error) {
+				request := ynfb.NewFunctionUpdate(&ynfb.FunctionT{Id: &commonfb.FunctionIdT{Name: name}})
+				return request.Table().Bytes, nil
+			}))
 		}
 		for _, name := range []string{"in", "out"} {
 			pipeline := &ynpb.GetPipelineResponse{Pipeline: &ynpb.Pipeline{Id: &commonpb.PipelineId{Name: name}}}

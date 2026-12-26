@@ -8,6 +8,11 @@ interface Method<T, Streaming extends boolean> {
 
 const streamType = 'application/x-flatbuffers-stream';
 const maxMessageSize = 256 << 20;
+const stringDecoder = new TextDecoder('utf-8', { ignoreBOM: true });
+
+/** A leading U+FEFF is part of the field value. */
+export const decodeString = (value: string | Uint8Array | null | undefined): string =>
+    value instanceof Uint8Array ? stringDecoder.decode(value) : value ?? '';
 
 /** Preserve the gRPC status when a stream fails after its HTTP headers. */
 export class StreamError extends Error {

@@ -18,7 +18,6 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/readiness"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 )
 
 // StaticCall applies an immutable request on any of the operator's gateway
@@ -46,7 +45,7 @@ type StaticTarget struct {
 	Call StaticCall
 	// Function is published after the configs, nil when the target owns
 	// none.
-	Function *ynpb.Function
+	Function *ynfb.FunctionT
 	// IgnorePdump leaves pdump modules on both sides out of the function
 	// comparison.
 	IgnorePdump bool
@@ -135,7 +134,7 @@ func NewStaticModuleOperator(
 		readiness.WithDrainLatch(),
 		readiness.WithLog(log),
 	)
-	gateways := make([]Target[[]StaticTarget], 0, len(cfg.Gateways))
+	gateways := make([]Target[[]preparedTarget], 0, len(cfg.Gateways))
 	for _, gw := range cfg.Gateways {
 		gatewayLog := log.With(zap.String("gateway", gw.Name))
 		conn, err := DialGateway(gw, xgrpc.WithCertificateStoreLog(gatewayLog))
@@ -145,19 +144,19 @@ func NewStaticModuleOperator(
 			}
 			return nil, err
 		}
-		gateways = append(gateways, Target[[]StaticTarget]{
+		gateways = append(gateways, Target[[]preparedTarget]{
 			Name: gw.Name,
 			Actuator: &staticGatewayActuator{
 				name:      gw.Name,
 				conn:      conn,
-				functions: ynpb.NewFunctionServiceClient(conn),
+				functions: ynfb.NewFunctionServiceClient(conn),
 				log:       gatewayLog,
 			},
 			Scope: staticScope(gw.Name),
 		})
 	}
 
-	desired := NewLatest[[]StaticTarget]()
+	desired := NewLatest[[]preparedTarget]()
 	desired.Publish(state)
 	var workers []Runner
 	if opts.Reload != nil {
@@ -171,15 +170,16 @@ func NewStaticModuleOperator(
 				case <-ticker.C:
 				}
 				targets, err := opts.Reload.Load()
+				var prepared []preparedTarget
 				if err == nil && targets != nil {
-					targets, err = staticTargets(targets)
+					prepared, err = staticTargets(targets)
 				}
 				if err != nil {
 					log.Warn("failed to reload module configs", zap.Error(err))
 					continue
 				}
-				if targets != nil {
-					desired.Publish(targets)
+				if prepared != nil {
+					desired.Publish(prepared)
 					log.Info("reloaded module configs")
 				}
 			}
@@ -203,15 +203,22 @@ func NewStaticModuleOperator(
 	), nil
 }
 
+type preparedTarget struct {
+	Name        string
+	Call        StaticCall
+	Function    *ynfb.UpdateFunctionRequest
+	IgnorePdump bool
+}
+
 // staticTargets checks every target against its descriptors and returns
 // the copy the operator keeps, messages detached from the caller.
-func staticTargets(targets []StaticTarget) ([]StaticTarget, error) {
+func staticTargets(targets []StaticTarget) ([]preparedTarget, error) {
 	if len(targets) == 0 {
 		return nil, errors.New("at least one target must be configured")
 	}
 
 	functions := map[string]bool{}
-	out := make([]StaticTarget, 0, len(targets))
+	out := make([]preparedTarget, 0, len(targets))
 	for idx, target := range targets {
 		switch {
 		case target.Call != nil:
@@ -231,28 +238,26 @@ func staticTargets(targets []StaticTarget) ([]StaticTarget, error) {
 			target.Call = func(ctx context.Context, conn grpc.ClientConnInterface) error {
 				return conn.Invoke(ctx, method.Full, request, method.Reply.New().Interface())
 			}
-			target.Method = ""
-			target.Request = nil
-			target.Descriptors = nil
 		}
 		if target.Name == "" {
 			target.Name = fmt.Sprintf("target %d", idx)
 		}
+		prepared := preparedTarget{Name: target.Name, Call: target.Call, IgnorePdump: target.IgnorePdump}
 		if target.Function != nil {
-			name := target.Function.GetId().GetName()
-			if name == "" {
+			if target.Function.Id == nil || target.Function.Id.Name == "" {
 				return nil, fmt.Errorf("target %d: the function has no name", idx)
 			}
-			if len(target.Function.GetChains()) == 0 {
+			name := target.Function.Id.Name
+			if len(target.Function.Chains) == 0 {
 				return nil, fmt.Errorf("target %d: function %q has no chains", idx, name)
 			}
 			if functions[name] {
 				return nil, fmt.Errorf("target %d: function %q is declared twice", idx, name)
 			}
 			functions[name] = true
-			target.Function = proto.Clone(target.Function).(*ynpb.Function)
+			prepared.Function = ynfb.NewFunctionUpdate(target.Function)
 		}
-		out = append(out, target)
+		out = append(out, prepared)
 	}
 	return out, nil
 }
@@ -380,13 +385,13 @@ func resolveMethod(
 type staticGatewayActuator struct {
 	name      string
 	conn      *grpc.ClientConn
-	functions ynpb.FunctionServiceClient
+	functions *ynfb.FunctionServiceClient
 	log       *zap.Logger
 }
 
 // Apply tries every target regardless of partial failures and joins the
 // errors, leaving the retry to the reconcile loop.
-func (m *staticGatewayActuator) Apply(ctx context.Context, targets []StaticTarget) error {
+func (m *staticGatewayActuator) Apply(ctx context.Context, targets []preparedTarget) error {
 	var err error
 	for _, target := range targets {
 		if target.Call == nil {
@@ -409,7 +414,7 @@ func (m *staticGatewayActuator) Apply(ctx context.Context, targets []StaticTarge
 		}
 		if e := NewFunctionActuator(m.functions, options...).Apply(ctx, target.Function); e != nil {
 			err = errors.Join(err, fmt.Errorf(
-				"failed to update function %q on gateway %q: %w", target.Function.GetId().GetName(), m.name, e,
+				"failed to update function %q on gateway %q: %w", target.Function.Function(nil).Id(nil).Name(), m.name, e,
 			))
 		}
 	}

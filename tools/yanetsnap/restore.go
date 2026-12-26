@@ -16,6 +16,7 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
@@ -149,10 +150,12 @@ func (m *Snapshot) restoreSection(
 	case SectionConfigs:
 		return m.restoreConfigs(ctx, connection, options, report, progress)
 	case SectionFunctions:
-		for _, function := range m.Functions {
-			request := &ynpb.UpdateFunctionRequest{Function: function}
-			err := m.apply(ctx, report, progress, section, function.GetId().GetName(), func(ctx context.Context) error {
-				_, err := ynpb.NewFunctionServiceClient(connection).Update(ctx, request)
+		client := ynfb.NewFunctionServiceClient(connection)
+		for _, update := range m.Functions {
+			name := string(update.Function(nil).Id(nil).Name())
+			request := xgrpc.WrapFlatBuffer[ynfb.UpdateFunctionRequest](update.Table().Bytes)
+			err := m.apply(ctx, report, progress, section, name, func(ctx context.Context) error {
+				_, err := client.Update(ctx, request)
 				return err
 			})
 			if err != nil && !options.KeepGoing {

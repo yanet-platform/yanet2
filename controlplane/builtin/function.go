@@ -4,22 +4,22 @@ import (
 	"context"
 	"errors"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 )
 
 // Function is an in-process gRPC service for managing functions.
 type Function struct {
-	ynpb.UnimplementedFunctionServiceServer
-
 	instance *zone.Instance
 	// options reach every update and delete the service runs.
 	options []cpconfig.UpdateOption
@@ -77,136 +77,133 @@ func (m *Function) Endpoint() string { return "" }
 
 // ServicesNames returns the gRPC service names served by this service.
 func (m *Function) ServicesNames() []string {
-	return []string{ynpb.FunctionService_ServiceDesc.ServiceName}
+	return []string{ynfb.FunctionService_ServiceDesc.ServiceName}
 }
 
 // RegisterService registers the service on the given gRPC server.
 func (m *Function) RegisterService(server *grpc.Server) {
-	ynpb.RegisterFunctionServiceServer(server, m)
+	ynfb.RegisterFunctionServiceServer(server, m)
 }
 
 // List returns all function IDs.
 func (m *Function) List(
 	ctx context.Context,
-	request *ynpb.ListFunctionsRequest,
-) (*ynpb.ListFunctionsResponse, error) {
+	request *ynfb.ListFunctionsRequest,
+) (*xgrpc.FlatBuffer[ynfb.ListFunctionsResponse], error) {
 	functions, err := m.functions()
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 
-	response := &ynpb.ListFunctionsResponse{
-		Ids: make([]*commonpb.FunctionId, len(functions)),
-	}
-	for idx, function := range functions {
-		response.Ids[idx] = &commonpb.FunctionId{
-			Name: function.Name,
-		}
-	}
+	builder := flatbuffers.NewBuilder(256)
+	ids := packTables(builder, functions, packFunctionID)
+	ynfb.ListFunctionsResponseStart(builder)
+	ynfb.ListFunctionsResponseAddIds(builder, ids)
+	builder.Finish(ynfb.ListFunctionsResponseEnd(builder))
+	return xgrpc.TakeFlatBuffer[ynfb.ListFunctionsResponse](builder), nil
+}
 
-	return response, nil
+func packFunctionID(builder *flatbuffers.Builder, function zone.Function) flatbuffers.UOffsetT {
+	id := commonfb.FunctionIdT{Name: function.Name}
+	return id.Pack(builder)
 }
 
 // Get returns the function with the given ID.
 func (m *Function) Get(
 	ctx context.Context,
-	request *ynpb.GetFunctionRequest,
-) (*ynpb.GetFunctionResponse, error) {
-	reqId := request.GetId()
+	request *ynfb.GetFunctionRequest,
+) (*xgrpc.FlatBuffer[ynfb.GetFunctionResponse], error) {
+	name := string(request.Id(nil).Name())
 	functions, err := m.functions()
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	for _, function := range functions {
-		if reqId.Name == function.Name {
-			respChains := make([]*ynpb.FunctionChain, len(function.Chains))
-			for idx, chain := range function.Chains {
-				respModules := make([]*commonpb.ModuleId, len(chain.Modules))
-				for idx, module := range chain.Modules {
-					respModules[idx] = &commonpb.ModuleId{
-						Type: module.Type,
-						Name: module.Name,
-					}
-				}
-
-				respChain := &ynpb.Chain{
-					Name:    chain.Name,
-					Modules: respModules,
-				}
-
-				respChains[idx] = &ynpb.FunctionChain{
-					Chain:  respChain,
-					Weight: chain.Weight,
-				}
-			}
-
-			respFunction := ynpb.Function{
-				Id: &commonpb.FunctionId{
-					Name: function.Name,
-				},
-				Chains: respChains,
-			}
-
-			return &ynpb.GetFunctionResponse{
-				Function: &respFunction,
-			}, nil
+		if name != function.Name {
+			continue
 		}
+		builder := flatbuffers.NewBuilder(256)
+		id := packFunctionID(builder, function)
+		chains := packTables(builder, function.Chains, packFunctionChain)
+		ynfb.FunctionStart(builder)
+		ynfb.FunctionAddId(builder, id)
+		ynfb.FunctionAddChains(builder, chains)
+		definition := ynfb.FunctionEnd(builder)
+		ynfb.GetFunctionResponseStart(builder)
+		ynfb.GetFunctionResponseAddFunction(builder, definition)
+		builder.Finish(ynfb.GetFunctionResponseEnd(builder))
+		return xgrpc.TakeFlatBuffer[ynfb.GetFunctionResponse](builder), nil
 	}
 
-	return nil, status.Errorf(codes.NotFound, "function %q not found", reqId.GetName())
+	return nil, status.Errorf(codes.NotFound, "function %q not found", name)
+}
+
+func packFunctionChain(builder *flatbuffers.Builder, chain zone.FunctionChain) flatbuffers.UOffsetT {
+	name := builder.CreateString(chain.Name)
+	modules := packTables(builder, chain.Modules, packModuleID)
+	ynfb.ChainStart(builder)
+	ynfb.ChainAddName(builder, name)
+	ynfb.ChainAddModules(builder, modules)
+	definition := ynfb.ChainEnd(builder)
+	ynfb.FunctionChainStart(builder)
+	ynfb.FunctionChainAddChain(builder, definition)
+	ynfb.FunctionChainAddWeight(builder, chain.Weight)
+	return ynfb.FunctionChainEnd(builder)
+}
+
+func packModuleID(builder *flatbuffers.Builder, module zone.ChainModule) flatbuffers.UOffsetT {
+	id := commonfb.ModuleIdT{Type: module.Type, Name: module.Name}
+	return id.Pack(builder)
 }
 
 // Update updates or inserts a function.
 func (m *Function) Update(
 	ctx context.Context,
-	request *ynpb.UpdateFunctionRequest,
-) (*ynpb.UpdateFunctionResponse, error) {
-	reqFunction := request.GetFunction()
+	request *ynfb.UpdateFunctionRequest,
+) (*xgrpc.FlatBuffer[ynfb.UpdateFunctionResponse], error) {
+	definition := request.Function(nil)
 	function := cpconfig.FunctionConfig{
-		Name: reqFunction.Id.Name,
+		Name:   string(definition.Id(nil).Name()),
+		Chains: make([]cpconfig.FunctionChainConfig, 0, definition.ChainsLength()),
 	}
-	for _, reqFunctionChain := range reqFunction.Chains {
-		reqChain := reqFunctionChain.GetChain()
-
-		modules := make([]cpconfig.ChainModuleConfig, 0, len(reqChain.Modules))
-		for _, reqChainModule := range reqChain.Modules {
+	for weighted := range definition.AllChains() {
+		chain := weighted.Chain(nil)
+		modules := make([]cpconfig.ChainModuleConfig, 0, chain.ModulesLength())
+		for module := range chain.AllModules() {
 			modules = append(modules, cpconfig.ChainModuleConfig{
-				Type: reqChainModule.Type,
-				Name: reqChainModule.Name,
+				Type: string(module.Type()),
+				Name: string(module.Name()),
 			})
 		}
-		chain := cpconfig.ChainConfig{
-			Name:    reqChain.Name,
-			Modules: modules,
-		}
-
-		functionChain := cpconfig.FunctionChainConfig{
-			Weight: reqFunctionChain.Weight,
-			Chain:  chain,
-		}
-		function.Chains = append(function.Chains, functionChain)
+		function.Chains = append(function.Chains, cpconfig.FunctionChainConfig{
+			Weight: weighted.Weight(),
+			Chain: cpconfig.ChainConfig{
+				Name:    string(chain.Name()),
+				Modules: modules,
+			},
+		})
 	}
 
 	if err := cpconfig.UpdateFunctions(m.instance, []cpconfig.FunctionConfig{function}, m.options...); err != nil {
 		return nil, topologyError(err)
 	}
 
-	return &ynpb.UpdateFunctionResponse{}, nil
+	return ynfb.NewUpdateFunctionResponse(), nil
 }
 
 // Delete deletes the function with the given name.
 func (m *Function) Delete(
 	ctx context.Context,
-	request *ynpb.DeleteFunctionRequest,
-) (*ynpb.DeleteFunctionResponse, error) {
-	reqId := request.GetId()
-	functionName := reqId.Name
-
-	if err := cpconfig.DeleteFunction(m.instance, functionName, m.options...); err != nil {
+	request *ynfb.DeleteFunctionRequest,
+) (*xgrpc.FlatBuffer[ynfb.DeleteFunctionResponse], error) {
+	name := string(request.Id(nil).Name())
+	if err := cpconfig.DeleteFunction(m.instance, name, m.options...); err != nil {
 		return nil, topologyError(err)
 	}
 
-	return &ynpb.DeleteFunctionResponse{}, nil
+	builder := flatbuffers.NewBuilder(16)
+	builder.Finish((&ynfb.DeleteFunctionResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[ynfb.DeleteFunctionResponse](builder), nil
 }
 
 // functions returns the functions the dataplane publishes now.

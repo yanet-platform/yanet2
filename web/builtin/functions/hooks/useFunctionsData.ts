@@ -1,5 +1,5 @@
 import { useCallback } from 'react';
-import { API } from '@yanet/core/api';
+import { API, functionNames } from '@yanet/core/api';
 import type { NetworkFunction, FunctionsAction } from '../types';
 import { functionsReducer, initialState } from '../reducer';
 import { apiToLocal, localToApi } from '../wire';
@@ -26,14 +26,10 @@ export const useFunctionsData = (): UseFunctionsDataResult => {
         reducer: functionsReducer,
         initialState,
         api: API.functions,
-        getIds: resp => resp.ids ?? [],
-        idName: id => id.name ?? '',
-        getEntity: resp => resp.function,
+        getNames: functionNames,
         apiToLocal,
         localToApi,
-        makeUpdateRequest: fn => ({ function: fn }),
-        makeDeleteRequest: name => ({ id: { name } }),
-        makeCreateRequest: name => ({ function: { id: { name }, chains: [] } }),
+        makeCreateRequest: name => ({ name, chains: [] }),
         toastPrefix: 'fn-ng',
         entityLabel: 'Function',
     });

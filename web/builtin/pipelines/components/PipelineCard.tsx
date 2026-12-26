@@ -7,7 +7,6 @@ import { PipelineCardHeader } from './PipelineCardHeader';
 import { LaneTrack } from './LaneTrack';
 import { Drawer } from './Drawer';
 import { DiffModal } from './DiffModal';
-import type { FunctionId } from '@yanet/core/api/pipelines';
 import type { DragState } from '../../_shared/lane-editor';
 
 interface PipelineCardProps {
@@ -21,7 +20,7 @@ interface PipelineCardProps {
     onSave: () => Promise<void>;
     onDiscard: () => void;
     onDelete: () => Promise<boolean>;
-    loadFunctionList: () => Promise<FunctionId[]>;
+    loadFunctionList: () => Promise<string[]>;
     diffOpen: boolean;
     onOpenDiff: () => void;
     onCloseDiff: () => void;

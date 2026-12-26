@@ -2,5 +2,3 @@
 pub mod pb {
     tonic::include_proto!("controlplane.ynpb.v1");
 }
-
-mod function;

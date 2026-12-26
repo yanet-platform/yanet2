@@ -6,6 +6,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
@@ -232,8 +233,10 @@ func Test_Compare_NamesWhatTheRegistriesHold(t *testing.T) {
 			object: "function fn:route",
 			holds: func() *yanetsnap.Snapshot {
 				return &yanetsnap.Snapshot{
-					Instance:  snaptest.Instance(&ynfb.InstanceInfoT{Functions: []*ynfb.FunctionInfoT{{Name: "fn:route"}}}),
-					Functions: []*ynpb.Function{{Id: &commonpb.FunctionId{Name: "fn:route"}}},
+					Instance: snaptest.Instance(&ynfb.InstanceInfoT{Functions: []*ynfb.FunctionInfoT{{Name: "fn:route"}}}),
+					Functions: []*ynfb.UpdateFunctionRequest{
+						ynfb.NewFunctionUpdate(&ynfb.FunctionT{Id: &commonfb.FunctionIdT{Name: "fn:route"}}),
+					},
 				}
 			},
 			unread: func() *yanetsnap.Snapshot {

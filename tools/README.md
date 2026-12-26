@@ -84,6 +84,11 @@ registry, device bindings and memory limits, and reads the worker queue
 assignments to select the ingress port. Recapture older snapshots that
 contain `instance.json` or `workers.json`.
 
+Function files store the complete binary read response. Replay checks
+the name against the manifest and reuses the bytes for the update.
+Recapture snapshots that contain JSON function files. Verification compares
+chain order, weights and module references.
+
 The gateway registry is stored as `services.fb` for inspection only.
 ACL uses FlatBuffers. Verification compares its stored bytes exactly.
 Capture a new snapshot after upgrading the gateway and tools together.
@@ -94,7 +99,7 @@ A snapshot has this layout:
 ```
 instance.fb    devices.json  services.fb  workers.fb  manifest.json
 configs/acl/<name>.fb               configs/<other module type>/<name>.json
-functions/<name>.json               pipelines/<name>.json
+functions/<name>.fb                 pipelines/<name>.json
 devices/<device type>/<name>.json   frames/<device type>/<name>.json
 objects/fwstatemap/<name>.json      objects/ring/<name>.json
 ```

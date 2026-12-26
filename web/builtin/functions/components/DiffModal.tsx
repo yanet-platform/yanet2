@@ -12,11 +12,7 @@ interface DiffModalProps {
     onApply: () => Promise<void>;
 }
 
-const toYaml = (fn: NetworkFunction): string =>
-    dumpYamlDoc((() => {
-        const { id, ...fnBody } = localToApi(fn);
-        return { name: id?.name ?? '', ...fnBody };
-    })());
+const toYaml = (fn: NetworkFunction): string => dumpYamlDoc(localToApi(fn));
 
 /** Modal showing a side-by-side YAML diff of server vs local function edits. */
 export const DiffModal: React.FC<DiffModalProps> = ({

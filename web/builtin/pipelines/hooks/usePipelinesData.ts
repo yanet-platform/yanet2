@@ -1,8 +1,7 @@
 import { useCallback } from 'react';
-import { API } from '@yanet/core/api';
+import { API, functionNames } from '@yanet/core/api';
 import { toaster } from '@yanet/core/utils';
 import type { Pipeline, PipelinesAction } from '../types';
-import type { FunctionId } from '@yanet/core/api/pipelines';
 import { pipelinesReducer, initialState } from '../reducer';
 import { apiToLocal, localToApi } from '../wire';
 import { useEditableEntityStore } from '../../_shared/editableEntityStore';
@@ -17,7 +16,7 @@ export interface UsePipelinesDataResult {
     discardPipeline: (pipelineId: string) => void;
     createPipeline: (name: string) => Promise<boolean>;
     deletePipeline: (pipelineId: string) => Promise<boolean>;
-    loadFunctionList: () => Promise<FunctionId[]>;
+    loadFunctionList: () => Promise<string[]>;
 }
 
 /**
@@ -28,14 +27,15 @@ export const usePipelinesData = (): UsePipelinesDataResult => {
     const store = useEditableEntityStore({
         reducer: pipelinesReducer,
         initialState,
-        api: API.pipelines,
-        getIds: resp => resp.ids ?? [],
-        idName: id => id.name ?? '',
-        getEntity: resp => resp.pipeline,
-        apiToLocal,
-        localToApi,
-        makeUpdateRequest: pl => ({ pipeline: pl }),
-        makeDeleteRequest: name => ({ id: { name } }),
+        api: {
+            list: () => API.pipelines.list({}),
+            get: name => API.pipelines.get({ id: { name } }),
+            update: API.pipelines.update,
+            delete: name => API.pipelines.delete({ id: { name } }),
+        },
+        getNames: resp => (resp.ids ?? []).map(id => id.name ?? ''),
+        apiToLocal: resp => resp.pipeline && apiToLocal(resp.pipeline),
+        localToApi: pl => ({ pipeline: localToApi(pl) }),
         makeCreateRequest: name => ({ pipeline: { id: { name }, functions: [] } }),
         toastPrefix: 'pl',
         entityLabel: 'Pipeline',
@@ -71,10 +71,9 @@ export const usePipelinesData = (): UsePipelinesDataResult => {
         [store.remove],
     );
 
-    const loadFunctionList = useCallback(async (): Promise<FunctionId[]> => {
+    const loadFunctionList = useCallback(async (): Promise<string[]> => {
         try {
-            const resp = await API.functions.list({});
-            return resp.ids ?? [];
+            return functionNames(await API.functions.list());
         } catch (err) {
             toaster.error('pl-fn-list', 'Failed to load function list', err);
             return [];

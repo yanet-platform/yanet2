@@ -20,7 +20,10 @@ use crate::pager;
 ///
 /// Call it from the render closure of [`output::data`], like every other
 /// human renderer.
-pub fn print_names(names: &[String], empty: Arguments) {
+pub fn print_names<T>(names: impl IntoIterator<Item = T>, empty: Arguments)
+where
+    T: AsRef<str> + Ord,
+{
     print_sorted(names, || output::empty(empty));
 }
 

@@ -22,8 +22,10 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/filter"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
@@ -67,10 +69,6 @@ const (
 		{"vlan_ranges":[{"from":200,"to":200}],"action":{"target":"vlan200","mode":"IN"}}]}`
 	seedUntag = `{"name":"untag","rules":[{"vlan_ranges":[{"from":0,"to":4095}],"devices":[{"name":"vlan200"}],"action":{"target":"vlan200","mode":"OUT"}}]}`
 
-	seedFunctionClassify = `{"function":{"id":{"name":"fn:classify"},"chains":[{"chain":{"name":"default","modules":[{"type":"forward","name":"split"}]},"weight":1}]}}`
-	seedFunctionUntag    = `{"function":{"id":{"name":"fn:untag"},"chains":[{"chain":{"name":"default","modules":[{"type":"forward","name":"untag"}]},"weight":1}]}}`
-	seedFunctionACL      = `{"function":{"id":{"name":"fn:acl"},"chains":[{"chain":{"name":"default","modules":[{"type":"acl","name":"acl0"},{"type":"fwstate","name":"fw0"}]},"weight":1}]}}`
-	seedFunctionRoute    = `{"function":{"id":{"name":"fn:route"},"chains":[{"chain":{"name":"default","modules":[{"type":"route","name":"route0"}]},"weight":1}]}}`
 	seedPipelineClassify = `{"pipeline":{"id":{"name":"classify"},"functions":[{"name":"fn:classify"}]}}`
 	seedPipelineUntag    = `{"pipeline":{"id":{"name":"untag"},"functions":[{"name":"fn:untag"}]}}`
 	seedPipelineIn       = `{"pipeline":{"id":{"name":"in"},"functions":[{"name":"fn:acl"},{"name":"fn:route"}]}}`
@@ -367,19 +365,18 @@ func Test_Replay_Restore_FailsForAPipelineOverAHeldOutConfig(t *testing.T) {
 			InputPipelines: []*ynfb.DevicePipelineInfoT{{Name: "in", Weight: 1}},
 		}},
 	}}
-	function := &ynpb.GetFunctionResponse{}
-	require.NoError(t, yanetsnap.Decode([]byte(
-		`{"function":{"id":{"name":"fn:dump"},"chains":[{"chain":{"name":"default",`+
-			`"modules":[{"type":"pdump","name":"capture0"}]},"weight":1}]}}`,
-	), function))
+	function := firewallFunction("fn:dump", &commonfb.ModuleIdT{Type: "pdump", Name: "capture0"})
 	pipeline := &ynpb.GetPipelineResponse{}
 	require.NoError(t, yanetsnap.Decode([]byte(
 		`{"pipeline":{"id":{"name":"in"},"functions":[{"name":"fn:dump"}]}}`,
 	), pipeline))
 	snapshot := writeSnapshot(t, instance,
 		snapshotEntry{
-			entry:   yanetsnap.Entry{Kind: yanetsnap.KindFunction, Name: "fn:dump", Path: "functions/fn:dump.json"},
-			message: function,
+			entry: yanetsnap.Entry{
+				Kind: yanetsnap.KindFunction, Name: "fn:dump", Path: "functions/fn:dump.fb",
+				Service: ynfb.FunctionService_ServiceDesc.ServiceName, Method: "Get",
+			},
+			binary: function.Table().Bytes,
 		},
 		snapshotEntry{
 			entry:   yanetsnap.Entry{Kind: yanetsnap.KindPipeline, Name: "in", Path: "pipelines/in.json"},
@@ -418,6 +415,7 @@ func Test_Replay_Restore_FailsForAPipelineOverAHeldOutConfig(t *testing.T) {
 type snapshotEntry struct {
 	entry   yanetsnap.Entry
 	message proto.Message
+	binary  []byte
 }
 
 // unboundPort is the captured configuration of a port that binds no
@@ -437,6 +435,12 @@ func writeSnapshot(t *testing.T, instance *ynfb.InspectResponseT, entries ...sna
 	require.NoError(t, err)
 	snaptest.CaptureInstance(t, writer, instance)
 	for _, captured := range entries {
+		if captured.binary != nil {
+			require.NoError(t, writer.ReadFlatBuffer(t.Context(), captured.entry, func(ctx context.Context) ([]byte, error) {
+				return captured.binary, nil
+			}))
+			continue
+		}
 		require.NoError(t, writer.Capture(captured.entry, captured.message))
 	}
 	_, err = writer.Finish()
@@ -991,12 +995,15 @@ func seedFirewall(ctx context.Context, t *testing.T, connection grpc.ClientConnI
 		})
 	}
 
-	functions := ynpb.NewFunctionServiceClient(connection)
-	for _, document := range []string{seedFunctionClassify, seedFunctionUntag, seedFunctionACL, seedFunctionRoute} {
-		apply(t, document, &ynpb.UpdateFunctionRequest{}, func(request *ynpb.UpdateFunctionRequest) error {
-			_, err := functions.Update(ctx, request)
-			return err
-		})
+	functions := ynfb.NewFunctionServiceClient(connection)
+	for _, request := range []*ynfb.UpdateFunctionRequest{
+		firewallFunction("fn:classify", &commonfb.ModuleIdT{Type: "forward", Name: "split"}),
+		firewallFunction("fn:untag", &commonfb.ModuleIdT{Type: "forward", Name: "untag"}),
+		firewallFunction("fn:acl", &commonfb.ModuleIdT{Type: "acl", Name: "acl0"}, &commonfb.ModuleIdT{Type: "fwstate", Name: "fw0"}),
+		firewallFunction("fn:route", &commonfb.ModuleIdT{Type: "route", Name: "route0"}),
+	} {
+		_, err := functions.Update(ctx, xgrpc.WrapFlatBuffer[ynfb.UpdateFunctionRequest](request.Table().Bytes))
+		require.NoError(t, err)
 	}
 
 	pipelines := ynpb.NewPipelineServiceClient(connection)
@@ -1019,6 +1026,16 @@ func seedFirewall(ctx context.Context, t *testing.T, connection grpc.ClientConnI
 	apply(t, seedDevicePort, &plainpb.UpdateDevicePlainRequest{}, func(request *plainpb.UpdateDevicePlainRequest) error {
 		_, err := ports.UpdateDevice(ctx, request)
 		return err
+	})
+}
+
+// firewallFunction gives every module the same single processing path.
+func firewallFunction(name string, modules ...*commonfb.ModuleIdT) *ynfb.UpdateFunctionRequest {
+	return ynfb.NewFunctionUpdate(&ynfb.FunctionT{
+		Id: &commonfb.FunctionIdT{Name: name},
+		Chains: []*ynfb.FunctionChainT{{
+			Chain: &ynfb.ChainT{Name: "default", Modules: modules}, Weight: 1,
+		}},
 	})
 }
 

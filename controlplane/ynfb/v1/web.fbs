@@ -1,3 +1,4 @@
 // Generate one TypeScript entry point for the shared service namespace.
 include "counters.fbs";
+include "function.fbs";
 include "inspect.fbs";
