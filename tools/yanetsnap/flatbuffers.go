@@ -19,6 +19,7 @@ import (
 	dscpfb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpfb/v1"
 	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
 	mirrorfb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorfb/v1"
+	nat64fb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64fb/v1"
 )
 
 // FlatBuffersModule captures a verified response and decodes a file into
@@ -299,6 +300,56 @@ func (m dscpConfig) Restore(ctx context.Context, connection grpc.ClientConnInter
 
 func (m dscpConfig) Equal(other BinaryConfig) bool {
 	config, ok := other.(dscpConfig)
+	return ok && bytes.Equal(m, config)
+}
+
+type nat64Module struct{}
+
+func (m nat64Module) Show(ctx context.Context, connection grpc.ClientConnInterface, name string) ([]byte, error) {
+	response, err := nat64fb.NewNAT64ServiceClient(connection).ShowConfig(ctx, nat64fb.NewShowConfigRequest(name))
+	if err != nil {
+		return nil, err
+	}
+	if response.Config(nil) == nil {
+		return nil, fmt.Errorf("NAT64 module %q has no configuration", name)
+	}
+	return response.Table().Bytes, nil
+}
+
+// Reads omit the name. Bind it once and compare canonical updates, keeping
+// the order of the prefixes and the mappings that reference them.
+func (m nat64Module) Load(name string, data []byte) (BinaryConfig, error) {
+	var response nat64fb.ShowConfigResponse
+	if !response.InitFlatBuffer(data) {
+		return nil, fmt.Errorf("invalid NAT64 FlatBuffer")
+	}
+	if err := commonfb.ValidateTargetName("name", []byte(name), commonfb.MaxModuleNameLen); err != nil {
+		return nil, err
+	}
+	config := response.Config(nil)
+	if err := config.Validate(); err != nil {
+		return nil, err
+	}
+	settings, err := nat64fb.ReadConfig(config)
+	if err != nil {
+		return nil, err
+	}
+	request, err := nat64fb.MarshalUpdateConfig(name, settings)
+	if err != nil {
+		return nil, err
+	}
+	return nat64Config(request), nil
+}
+
+type nat64Config []byte
+
+func (m nat64Config) Restore(ctx context.Context, connection grpc.ClientConnInterface) error {
+	_, err := nat64fb.NewNAT64ServiceClient(connection).UpdateConfig(ctx, xgrpc.WrapFlatBuffer[nat64fb.UpdateConfigRequest](m))
+	return err
+}
+
+func (m nat64Config) Equal(other BinaryConfig) bool {
+	config, ok := other.(nat64Config)
 	return ok && bytes.Equal(m, config)
 }
 

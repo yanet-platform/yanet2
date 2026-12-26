@@ -10,21 +10,23 @@ import (
 	"testing"
 
 	"github.com/c2h5oh/datasize"
+	flatbuffers "github.com/google/flatbuffers/go"
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	nativeagent "github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/modules/forward/tests/forwardtest"
 	nat64 "github.com/yanet-platform/yanet2/modules/nat64/controlplane"
-	nat64pb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64pb/v1"
+	nat64fb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64fb/v1"
 	"github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64shm"
 )
 
@@ -41,7 +43,7 @@ func setupNAT64Harness(t testing.TB) (*nativetest.Dataplane, *nat64.NAT64Service
 
 	h, agent := newNAT64Harness(t)
 	svc := nat64.NewNAT64Service(newNAT64Backend(t, h, agent))
-	mustUpdateConfig(t, svc, "nat64-test", &nat64pb.Config{})
+	mustUpdateConfig(t, svc, "nat64-test", &nat64fb.ConfigT{})
 	wireNAT64Pipeline(t, h, agent, "nat64-test")
 	return h, svc
 }
@@ -93,36 +95,39 @@ func wireNAT64Pipeline(t testing.TB, h *nativetest.Dataplane, agent *nativeagent
 
 // nat64Config returns a config of the test /96 prefix and the given
 // mappings into it, every other field left to its default.
-func nat64Config(t testing.TB, mappings ...*nat64pb.Mapping) *nat64pb.Config {
+func nat64Config(t testing.TB, mappings ...*nat64fb.MappingT) *nat64fb.ConfigT {
 	t.Helper()
 
-	prefix, err := commonpb.NewIPv6PrefixFromPrefix(nat64Prefix96)
-	require.NoError(t, err)
-
-	return &nat64pb.Config{
-		Prefixes: []*commonpb.IPv6Prefix{prefix},
+	return &nat64fb.ConfigT{
+		Prefixes: []*commonfb.IPv6PrefixT{{
+			Addr: commonfb.NewIPv6Address(nat64Prefix96.Addr().As16()), PrefixLen: 96,
+		}},
 		Mappings: mappings,
 	}
 }
 
 // nat64Mapping returns the mapping of valid address text through the first
 // prefix of the config.
-func nat64Mapping(ip4, ip6 string) *nat64pb.Mapping {
-	return &nat64pb.Mapping{
-		Ipv4: commonpb.NewIPv4Address(netip.MustParseAddr(ip4).As4()),
-		Ipv6: commonpb.NewIPv6Address(netip.MustParseAddr(ip6).As16()),
+func nat64Mapping(ip4, ip6 string) *nat64fb.MappingT {
+	return &nat64fb.MappingT{
+		Ipv4: commonfb.NewIPv4Address(netip.MustParseAddr(ip4).As4()),
+		Ipv6: commonfb.NewIPv6Address(netip.MustParseAddr(ip6).As16()),
 	}
 }
 
 // mustUpdateConfig replaces the whole named config with the given one.
-func mustUpdateConfig(t testing.TB, svc *nat64.NAT64Service, name string, config *nat64pb.Config) {
+func mustUpdateConfig(t testing.TB, svc *nat64.NAT64Service, name string, config *nat64fb.ConfigT) {
 	t.Helper()
 
-	_, err := svc.UpdateConfig(t.Context(), &nat64pb.UpdateConfigRequest{
-		Name:   name,
-		Config: config,
-	})
+	_, err := svc.UpdateConfig(t.Context(), updateRequest(name, config))
 	require.NoError(t, err)
+}
+
+// updateRequest builds a complete wire request, including an optional MTU.
+func updateRequest(name string, config *nat64fb.ConfigT) *nat64fb.UpdateConfigRequest {
+	builder := flatbuffers.NewBuilder(0)
+	builder.Finish((&nat64fb.UpdateConfigRequestT{Name: name, Config: config}).Pack(builder))
+	return nat64fb.GetRootAsUpdateConfigRequest(builder.FinishedBytes(), 0)
 }
 
 func parseOneOutput(t *testing.T, result *nativetest.Result) gopacket.Packet {
@@ -744,7 +749,7 @@ func TestNAT64_IPv6RoutingHeaderType0_Dropped(t *testing.T) {
 func TestNAT64_ICMPv4FragNeededToICMPv6PacketTooBig(t *testing.T) {
 	h, svc := setupNAT64Harness(t)
 	config := nat64Config(t, nat64Mapping("192.0.2.30", "2001:db8::30"))
-	config.Mtu = &nat64pb.MTUConfig{Ipv4Mtu: 1400, Ipv6Mtu: 1500}
+	config.Mtu = &nat64fb.MTUConfigT{Ipv4Mtu: 1400, Ipv6Mtu: 1500}
 	mustUpdateConfig(t, svc, "nat64-test", config)
 
 	innerIP4 := layers.IPv4{
@@ -799,7 +804,7 @@ func TestNAT64_ICMPv4FragNeededToICMPv6PacketTooBig(t *testing.T) {
 func TestNAT64_ICMPv6PacketTooBigToICMPv4FragNeeded(t *testing.T) {
 	h, svc := setupNAT64Harness(t)
 	config := nat64Config(t, nat64Mapping("192.0.2.30", "2001:db8::30"))
-	config.Mtu = &nat64pb.MTUConfig{Ipv4Mtu: 1450, Ipv6Mtu: 1280}
+	config.Mtu = &nat64fb.MTUConfigT{Ipv4Mtu: 1450, Ipv6Mtu: 1280}
 	mustUpdateConfig(t, svc, "nat64-test", config)
 
 	innerIP6 := layers.IPv6{
@@ -878,7 +883,7 @@ func TestNAT64_ICMPv6PacketTooBigMTUFloor(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			h, svc := setupNAT64Harness(t)
 			config := nat64Config(t, nat64Mapping("192.0.2.30", "2001:db8::30"))
-			config.Mtu = &nat64pb.MTUConfig{Ipv4Mtu: tt.cfg4, Ipv6Mtu: tt.cfg6}
+			config.Mtu = &nat64fb.MTUConfigT{Ipv4Mtu: tt.cfg4, Ipv6Mtu: tt.cfg6}
 			mustUpdateConfig(t, svc, "nat64-test", config)
 
 			innerIP6 := layers.IPv6{
@@ -958,7 +963,7 @@ func setupNAT64EmbeddedHarness(t *testing.T) (*nativetest.Dataplane, *nat64.NAT6
 
 // nat64EmbeddedConfig returns the documentation prefix with the eight
 // embedded-test mappings into it.
-func nat64EmbeddedConfig(t *testing.T) *nat64pb.Config {
+func nat64EmbeddedConfig(t *testing.T) *nat64fb.ConfigT {
 	t.Helper()
 	config := nat64Config(t)
 	for _, mapping := range nat64EmbeddedMappings {
@@ -1260,7 +1265,7 @@ func Test_NAT64_MalformedDiagnosticFollowsPublishedConfig(t *testing.T) {
 	generation, err := harness.Instance().PublishedGeneration()
 	require.NoError(t, err)
 	config := nat64EmbeddedConfig(t)
-	config.Mtu = &nat64pb.MTUConfig{Ipv4Mtu: 1500, Ipv6Mtu: 1500}
+	config.Mtu = &nat64fb.MTUConfigT{Ipv4Mtu: 1500, Ipv6Mtu: 1500}
 	mustUpdateConfig(t, service, "nat64-test", config)
 	replacement, err := harness.Instance().PublishedGeneration()
 	require.NoError(t, err)
@@ -1465,20 +1470,20 @@ func Test_NAT64_IPv6NoNextHeaderEndingDeclaredPayload(t *testing.T) {
 
 // nat64ConfigOfSizes returns a config of the given counts of /96 prefixes
 // and mappings, the mappings spread over the prefixes in turn.
-func nat64ConfigOfSizes(t *testing.T, prefixCount, mappingCount int) *nat64pb.Config {
+func nat64ConfigOfSizes(t *testing.T, prefixCount, mappingCount int) *nat64fb.ConfigT {
 	t.Helper()
 
-	config := &nat64pb.Config{}
+	config := &nat64fb.ConfigT{}
 	for idx := range prefixCount {
 		address := [16]byte{0x20, 0x01, 0x0d, 0xb8, 4: byte(idx)}
-		prefix, err := commonpb.NewIPv6PrefixFromPrefix(netip.PrefixFrom(netip.AddrFrom16(address), 96))
-		require.NoError(t, err)
-		config.Prefixes = append(config.Prefixes, prefix)
+		config.Prefixes = append(config.Prefixes, &commonfb.IPv6PrefixT{
+			Addr: commonfb.NewIPv6Address(address), PrefixLen: 96,
+		})
 	}
 	for idx := range mappingCount {
-		config.Mappings = append(config.Mappings, &nat64pb.Mapping{
-			Ipv4:        commonpb.NewIPv4Address([4]byte{198, 51, 100, byte(idx + 1)}),
-			Ipv6:        commonpb.NewIPv6Address([16]byte{0x20, 0x01, 0x0d, 0xb8, 0xff, 15: byte(idx + 1)}),
+		config.Mappings = append(config.Mappings, &nat64fb.MappingT{
+			Ipv4:        commonfb.NewIPv4Address([4]byte{198, 51, 100, byte(idx + 1)}),
+			Ipv6:        commonfb.NewIPv6Address([16]byte{0x20, 0x01, 0x0d, 0xb8, 0xff, 15: byte(idx + 1)}),
 			PrefixIndex: uint32(idx % prefixCount),
 		})
 	}
@@ -1499,7 +1504,7 @@ func Test_NAT64_ReplaceAndDeleteGiveBackEveryByte(t *testing.T) {
 
 	mustUpdateConfig(t, service, "nat64-test", config)
 	mustUpdateConfig(t, service, "nat64-test", config)
-	_, err := service.DeleteConfig(t.Context(), &nat64pb.DeleteConfigRequest{Name: "nat64-test"})
+	_, err := service.DeleteConfig(t.Context(), fbtest.Receive(nat64fb.NewDeleteConfigRequest("nat64-test")))
 	require.NoError(t, err)
 
 	require.Equal(t, free, agent.FreeSize(), "the agent's free bytes")
@@ -1519,7 +1524,7 @@ func Test_NAT64_FailedUpdateKeepsThePublishedConfig(t *testing.T) {
 	free := agent.FreeSize()
 
 	restore := nativetest.LeaveOnly(t, &agent.Agent.BlockAllocator)
-	_, err := service.UpdateConfig(t.Context(), &nat64pb.UpdateConfigRequest{Name: "nat64-test", Config: config})
+	_, err := service.UpdateConfig(t.Context(), updateRequest("nat64-test", config))
 	restore()
 
 	require.Equal(t, codes.ResourceExhausted, status.Code(err), "%v", err)

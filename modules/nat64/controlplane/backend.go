@@ -7,11 +7,12 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64config"
 	"github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64shm"
 )
 
 type Backend interface {
-	Update(name string, config *NAT64Config) (crud.Handle, error)
+	Update(name string, config *nat64config.Config) (crud.Handle, error)
 	// Delete removes a module config.
 	Delete(name string) error
 }
@@ -38,8 +39,8 @@ func NewBackend(owner *agent.Agent, options ...cpconfig.UpdateOption) *backend {
 	}
 }
 
-func (m *backend) Update(name string, config *NAT64Config) (crud.Handle, error) {
-	module, err := nat64shm.NewConfig(m.agent, name, shmConfig(config))
+func (m *backend) Update(name string, config *nat64config.Config) (crud.Handle, error) {
+	module, err := nat64shm.NewConfig(m.agent, name, *config)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create module config: %w", err)
 	}
@@ -62,27 +63,6 @@ func (m *backend) Delete(name string) error {
 		return fmt.Errorf("failed to delete module config type %q name %q: %w", moduleType, name, err)
 	}
 	return nil
-}
-
-// shmConfig returns the configuration the builder takes for a service
-// config.
-func shmConfig(config *NAT64Config) nat64shm.Config {
-	mappings := make([]nat64shm.Mapping, 0, len(config.Mappings))
-	for _, mapping := range config.Mappings {
-		mappings = append(mappings, nat64shm.Mapping{
-			IPv4:        mapping.IPv4,
-			IPv6:        mapping.IPv6,
-			PrefixIndex: mapping.PrefixIndex,
-		})
-	}
-	return nat64shm.Config{
-		Prefixes:           config.Prefixes,
-		Mappings:           mappings,
-		IPv4MTU:            config.MTU.IPv4MTU,
-		IPv6MTU:            config.MTU.IPv6MTU,
-		DropUnknownPrefix:  config.DropUnknownPrefix,
-		DropUnknownMapping: config.DropUnknownMapping,
-	}
 }
 
 // moduleHandle owns a nat64 configuration the backend built until its

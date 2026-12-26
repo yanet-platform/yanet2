@@ -114,11 +114,12 @@ the bytes exactly.
 Recapture snapshots containing JSON files for these modules after
 upgrading the gateway and tools together.
 
-Decap and DSCP store binary `ShowConfig` responses. On load, replay checks
-the prefix lengths and, for DSCP, the marking mode and value. It builds
-one `UpdateConfig` request per configuration using the name from the
-manifest. Repeated restores reuse that request. Recapture snapshots
-containing `configs/decap/*.json` or `configs/dscp/*.json`.
+Decap, DSCP and NAT64 store binary `ShowConfig` responses. On load, replay
+checks the prefix lengths, the DSCP marking mode and value, and the NAT64
+mappings, prefix indices and MTUs. It builds one `UpdateConfig` request
+per configuration using the name from the manifest. Repeated restores
+reuse that request. Recapture snapshots containing `configs/decap/*.json`,
+`configs/dscp/*.json` or `configs/nat64/*.json`.
 
 A snapshot has this layout:
 
@@ -127,6 +128,7 @@ instance.fb    devices.fb    services.fb  workers.fb  manifest.json
 configs/acl/<name>.fb               configs/blackhole/<name>.fb
 configs/decap/<name>.fb             configs/dscp/<name>.fb
 configs/forward/<name>.fb            configs/mirror/<name>.fb
+configs/nat64/<name>.fb
 configs/<other module type>/<name>.json
 functions/<name>.fb                 pipelines/<name>.fb
 devices/plain/<name>.fb             devices/vlan/<name>.fb

@@ -13,7 +13,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"net/netip"
 	"unsafe"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
@@ -21,13 +20,12 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/lpm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
+	"github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64config"
 )
 
 const (
 	moduleType = "nat64"
 	configSize = unsafe.Sizeof(layout.Nat64ModuleConfig{})
-	// prefixSize is the length of the network of a /96 prefix.
-	prefixSize = len(layout.Nat64Prefix{}.Prefix)
 	// maxMTU is the largest value the MTU fields hold.
 	maxMTU = 1<<(8*unsafe.Sizeof(layout.Nat64ModuleConfigMtu{}.Ipv4)) - 1
 )
@@ -35,41 +33,17 @@ const (
 // ErrInvalidConfig marks a configuration the build cannot take.
 var ErrInvalidConfig = errors.New("invalid nat64 configuration")
 
-// Config is what a nat64 configuration translates by.
-type Config struct {
-	// Prefixes are the 12-byte networks of the /96 prefixes, in the order
-	// the mappings name them by.
-	Prefixes [][]byte
-	Mappings []Mapping
-	IPv4MTU  uint32
-	IPv6MTU  uint32
-	// DropUnknownPrefix drops an IPv6 packet whose unmapped source lies
-	// in no prefix.
-	DropUnknownPrefix bool
-	// DropUnknownMapping drops a packet whose address no mapping holds.
-	DropUnknownMapping bool
-}
-
-// Mapping maps an IPv4 address to an IPv6 one, synthesizing the other
-// side's addresses in the prefix of its index.
-type Mapping struct {
-	IPv4        netip.Addr
-	IPv6        netip.Addr
-	PrefixIndex uint32
-}
-
 // NewConfig builds a nat64 configuration in the agent's memory: the
 // prefixes, then the mappings, each grown into its array and mapped in
 // Go memory into its trees, then the trees at their final size.
 //
 // A module name its field cannot hold whole is refused as an invalid name,
-// a prefix not of 12 bytes, a mapping of no IPv4 address, of no IPv6 or an
-// IPv4-mapped one or naming no prefix, and an MTU its field cannot hold as
-// an invalid configuration, all before anything is allocated. An IPv6
+// and a mapping with invalid addresses or prefix index or an oversized
+// MTU as an invalid configuration, all before allocation. An IPv6
 // address in two mappings maps back to the later one's IPv4 address. A
 // later failure frees what the build took and unlinks its memory contexts;
 // an exhausted agent fails with the allocator's out-of-memory error.
-func NewConfig(owner *agent.Agent, name string, config Config) (_ *layout.CpModule, err error) {
+func NewConfig(owner *agent.Agent, name string, config nat64config.Config) (_ *layout.CpModule, err error) {
 	if err := cpconfig.CheckModuleNames(moduleType, name); err != nil {
 		return nil, err
 	}
@@ -123,12 +97,7 @@ func NewConfig(owner *agent.Agent, name string, config Config) (_ *layout.CpModu
 
 // checkConfig refuses a configuration the build cannot take, before it
 // allocates anything.
-func checkConfig(config *Config) error {
-	for idx, prefix := range config.Prefixes {
-		if len(prefix) != prefixSize {
-			return fmt.Errorf("%w: prefix %d is %d bytes, not %d", ErrInvalidConfig, idx, len(prefix), prefixSize)
-		}
-	}
+func checkConfig(config *nat64config.Config) error {
 	for idx, mapping := range config.Mappings {
 		if !mapping.IPv4.Is4() {
 			return fmt.Errorf("%w: mapping %d: %s is no ipv4 address", ErrInvalidConfig, idx, mapping.IPv4)
@@ -165,14 +134,14 @@ type nat64Trees struct {
 
 // insertTrees maps every prefix to its index and every mapping's
 // addresses to its index, the IPv6 one first, in Go memory.
-func insertTrees(config *Config) (*nat64Trees, error) {
+func insertTrees(config *nat64config.Config) (*nat64Trees, error) {
 	trees := &nat64Trees{
 		V4ToV6:     lpm.NewBuilder(),
 		V6ToV4:     lpm.NewBuilder(),
 		V6Prefixes: lpm.NewBuilder(),
 	}
 	for idx, prefix := range config.Prefixes {
-		if err := trees.V6Prefixes.Insert(prefix, prefix, uint32(idx)); err != nil {
+		if err := trees.V6Prefixes.Insert(prefix[:], prefix[:], uint32(idx)); err != nil {
 			return nil, fmt.Errorf("add prefix %d: %w", idx, err)
 		}
 	}
@@ -210,7 +179,7 @@ func (m *nat64Trees) Build(config *layout.Nat64ModuleConfig) error {
 }
 
 // addPrefix appends a 12-byte network to the prefixes.
-func addPrefix(config *layout.Nat64ModuleConfig, prefix []byte) error {
+func addPrefix(config *layout.Nat64ModuleConfig, prefix [12]byte) error {
 	prefixes := config.Prefixes.Prefixes.Get()
 	if !shmalloc.ExpandArray(&config.CpModule.Entity.MemoryContext, &prefixes, &config.Prefixes.Count) {
 		return fmt.Errorf("grow the prefixes: %w", shmalloc.ErrNoMemory)
@@ -218,12 +187,12 @@ func addPrefix(config *layout.Nat64ModuleConfig, prefix []byte) error {
 	config.Prefixes.Prefixes.Set(prefixes)
 	index := config.Prefixes.Count - 1
 	entry := &unsafe.Slice(prefixes, config.Prefixes.Count)[index]
-	*entry = layout.Nat64Prefix{Prefix: [prefixSize]byte(prefix)}
+	*entry = layout.Nat64Prefix{Prefix: prefix}
 	return nil
 }
 
 // addMapping appends a mapping.
-func addMapping(config *layout.Nat64ModuleConfig, mapping *Mapping) error {
+func addMapping(config *layout.Nat64ModuleConfig, mapping *nat64config.Mapping) error {
 	list := config.Mappings.List.Get()
 	if !shmalloc.ExpandArray(&config.CpModule.Entity.MemoryContext, &list, &config.Mappings.Count) {
 		return fmt.Errorf("grow the mappings: %w", shmalloc.ErrNoMemory)

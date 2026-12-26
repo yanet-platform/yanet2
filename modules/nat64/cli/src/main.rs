@@ -2,23 +2,27 @@ use std::path::PathBuf;
 
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
-use nat64pb::{
-    DeleteConfigRequest, ListConfigsRequest, ShowConfigRequest, UpdateConfigRequest,
-    nat64_service_client::Nat64ServiceClient, nat64_service_server::SERVICE_NAME,
-};
+use flatbuffers::FlatBufferBuilder;
 use tonic::codec::CompressionEncoding;
 use ync::{
     GlobalArgs,
     client::{self, LayeredChannel, Service},
     completion, display,
     errors::Error,
-    output, yaml,
+    output,
+    rpc::FlatRequest,
+    yaml,
 };
 
-#[allow(clippy::std_instead_of_core, non_snake_case)]
-pub mod nat64pb {
-    tonic::include_proto!("modules.nat64.controlplane.nat64pb.v1");
+mod config;
+mod wire {
+    include!(concat!(env!("OUT_DIR"), "/nat64_client.rs"));
 }
+
+use self::wire::{
+    common::commonfb::v_1 as net, modules::nat_64::controlplane::nat_64fb::v_1 as fb,
+    nat64_service_client::Nat64ServiceClient, nat64_service_server::SERVICE_NAME,
+};
 
 fn client(channel: LayeredChannel) -> Nat64ServiceClient<LayeredChannel> {
     Nat64ServiceClient::new(channel)
@@ -106,11 +110,11 @@ async fn run(cmd: Cmd) -> Result<(), Error> {
     let update = match &cmd.mode {
         ModeCmd::Update(update) => {
             let endpoint = client::resolve_label(&cmd.globals.connection, action)?;
-            let mut request: UpdateConfigRequest = yaml::load_document(&update.file)
+            let mut request: config::Update = yaml::load_document(&update.file)
                 .map_err(|err| Error::invalid_argument("update", endpoint.clone(), err.to_string()))?;
             yaml::bind_name(&mut request.name, &update.config_name)
                 .map_err(|err| Error::invalid_argument("update", endpoint, err))?;
-            Some(request)
+            Some(request.pack())
         }
         _ => None,
     };
@@ -130,18 +134,25 @@ async fn run(cmd: Cmd) -> Result<(), Error> {
 
 type NAT64Service = Service<Nat64ServiceClient<LayeredChannel>>;
 
+fn list_request() -> FlatRequest<fb::ListConfigsRequest<'static>> {
+    let mut builder = FlatBufferBuilder::new();
+    let root = fb::ListConfigsRequest::create(&mut builder, &fb::ListConfigsRequestArgs {});
+    FlatRequest::finish(builder, root)
+}
+
 async fn list_configs(service: &mut NAT64Service) -> Result<(), Error> {
     let response = service
-        .unary("list", ListConfigsRequest {}, async |client, request| {
+        .unary("list", list_request(), async |client, request| {
             client.list_configs(request).await
         })
         .await?;
 
+    let configs = response.root().configs().unwrap_or_default();
     output::data(
-        || &response.configs,
+        || configs,
         || {
             display::print_names_with_hint(
-                &response.configs,
+                configs.iter(),
                 format_args!("No NAT64 configurations found."),
                 format_args!("create one with 'yanet-cli-nat64 update --name <name> <path>'"),
             )
@@ -152,18 +163,21 @@ async fn list_configs(service: &mut NAT64Service) -> Result<(), Error> {
 }
 
 async fn show_config(service: &mut NAT64Service, cmd: ShowConfigCmd) -> Result<(), Error> {
-    let request = ShowConfigRequest { name: cmd.config_name.clone() };
+    let mut builder = FlatBufferBuilder::new();
+    let name = Some(builder.create_string(&cmd.config_name));
+    let root = fb::ShowConfigRequest::create(&mut builder, &fb::ShowConfigRequestArgs { name });
     let response = service
         .unary_with(
             "show",
-            request,
+            FlatRequest::finish(builder, root),
             service.not_found("show", &format!("config '{}'", cmd.config_name)),
             async |client, request| client.show_config(request).await,
         )
         .await?;
 
+    let response = response.root();
     output::data(
-        || &response,
+        || response,
         || {
             // The document is printed even without prefixes, so a
             // redirected show yields a file update accepts.
@@ -172,7 +186,12 @@ async fn show_config(service: &mut NAT64Service, cmd: ShowConfigCmd) -> Result<(
                 serde_yaml::to_string(&response).expect("nat64 config YAML serialization must not fail")
             );
 
-            if response.config.as_ref().is_none_or(|config| config.prefixes.is_empty()) {
+            if response
+                .config()
+                .and_then(|config| config.prefixes())
+                .unwrap_or_default()
+                .is_empty()
+            {
                 output::empty_with_hint(
                     format_args!("No NAT64 prefixes found for '{}'.", cmd.config_name),
                     format_args!("create one with 'yanet-cli-nat64 update --name <name> <path>'"),
@@ -187,7 +206,7 @@ async fn show_config(service: &mut NAT64Service, cmd: ShowConfigCmd) -> Result<(
 async fn update_config(
     service: &mut NAT64Service,
     cmd: UpdateConfigCmd,
-    request: UpdateConfigRequest,
+    request: FlatRequest<fb::UpdateConfigRequest<'static>>,
 ) -> Result<(), Error> {
     service
         .unary("update", request, async |client, request| {
@@ -201,11 +220,13 @@ async fn update_config(
 }
 
 async fn delete_config(service: &mut NAT64Service, cmd: DeleteConfigCmd) -> Result<(), Error> {
-    let request = DeleteConfigRequest { name: cmd.config_name.clone() };
+    let mut builder = FlatBufferBuilder::new();
+    let name = Some(builder.create_string(&cmd.config_name));
+    let root = fb::DeleteConfigRequest::create(&mut builder, &fb::DeleteConfigRequestArgs { name });
     service
         .unary_with(
             "delete",
-            request,
+            FlatRequest::finish(builder, root),
             service.not_found("delete", &format!("config '{}'", cmd.config_name)),
             async |client, request| client.delete_config(request).await,
         )
@@ -218,43 +239,13 @@ async fn delete_config(service: &mut NAT64Service, cmd: DeleteConfigCmd) -> Resu
 
 fn config_candidates() -> Vec<CompletionCandidate> {
     completion::candidates(Cmd::command, client, async move |mut client| {
-        Ok(client.list_configs(ListConfigsRequest {}).await?.into_inner().configs)
+        let response = client.list_configs(list_request()).await?.into_inner();
+        Ok(response
+            .root()
+            .configs()
+            .unwrap_or_default()
+            .iter()
+            .map(str::to_owned)
+            .collect())
     })
-}
-
-#[cfg(test)]
-mod test {
-    use super::*;
-
-    #[test]
-    fn test_shown_config_round_trips_into_the_update_request() {
-        let shown = nat64pb::ShowConfigResponse {
-            config: Some(nat64pb::Config {
-                prefixes: vec!["64:ff9b::/96".parse().expect("valid prefix in test fixture")],
-                mappings: vec![nat64pb::Mapping {
-                    ipv4: Some("192.0.2.1".parse().expect("valid IPv4 address in test fixture")),
-                    ipv6: Some("2001:db8::1".parse().expect("valid IPv6 address in test fixture")),
-                    prefix_index: 0,
-                }],
-                mtu: Some(nat64pb::MtuConfig { ipv4_mtu: 1450, ipv6_mtu: 1280 }),
-                drop_unknown_prefix: true,
-                drop_unknown_mapping: false,
-            }),
-        };
-
-        let yaml = serde_yaml::to_string(&shown).expect("shown config must serialize");
-        let parsed: UpdateConfigRequest = serde_yaml::from_str(&yaml).expect("shown config must parse back");
-
-        assert_eq!(shown.config, parsed.config);
-    }
-
-    #[test]
-    fn test_file_ignores_an_unknown_config_key() {
-        let yaml = "name: nat64\nconfig:\n  future:\n    - 64:ff9b::/96\n";
-
-        let parsed: UpdateConfigRequest = serde_yaml::from_str(yaml).unwrap();
-
-        assert_eq!("nat64", parsed.name);
-        assert_eq!(Some(Default::default()), parsed.config);
-    }
 }

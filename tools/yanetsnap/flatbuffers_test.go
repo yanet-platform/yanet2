@@ -23,6 +23,8 @@ import (
 	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
 	fwstatepb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
 	mirrorfb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorfb/v1"
+	"github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64config"
+	nat64fb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64fb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
 )
@@ -524,6 +526,99 @@ func Test_FlatBuffers_DSCP(t *testing.T) {
 			require.NoError(t, os.WriteFile(path, tc.data, 0o600))
 			snapshot, err := yanetsnap.Load(directory)
 			require.ErrorContains(t, err, "configs/dscp/mark.fb")
+			require.Nil(t, snapshot)
+		})
+	}
+}
+
+// binaryNAT64 serves an unnamed configuration and records replayed writes.
+type binaryNAT64 struct {
+	nat64fb.UnimplementedNAT64ServiceServer
+	settings nat64config.Config
+	writes   chan *nat64fb.UpdateConfigRequest
+}
+
+func (m *binaryNAT64) ShowConfig(
+	ctx context.Context, request *nat64fb.ShowConfigRequest,
+) (*xgrpc.FlatBuffer[nat64fb.ShowConfigResponse], error) {
+	return nat64fb.NewShowConfigResponse(m.settings)
+}
+
+func (m *binaryNAT64) UpdateConfig(
+	ctx context.Context, request *nat64fb.UpdateConfigRequest,
+) (*xgrpc.FlatBuffer[nat64fb.UpdateConfigResponse], error) {
+	m.writes <- request
+	builder := flatbuffers.NewBuilder(32)
+	builder.Finish((&nat64fb.UpdateConfigResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[nat64fb.UpdateConfigResponse](builder), nil
+}
+
+// Test_FlatBuffers_NAT64 verifies that the manifest name is bound on
+// every replay and that a dangling prefix index blocks the entire load.
+func Test_FlatBuffers_NAT64(t *testing.T) {
+	inspected := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
+		CpConfigs: []*ynfb.CPConfigInfoT{{Type: "nat64", Name: "edge"}},
+	}}
+	settings := nat64config.Config{
+		Prefixes: [][12]byte{{0x20, 1, 0x0d, 0xb8}, {0, 0x64, 0xff, 0x9b}},
+		Mappings: []nat64config.Mapping{
+			{IPv4: netip.MustParseAddr("192.0.2.1"), IPv6: netip.MustParseAddr("2001:db8::1"), PrefixIndex: 1},
+			{IPv4: netip.MustParseAddr("192.0.2.2"), IPv6: netip.MustParseAddr("2001:db8::1")},
+		},
+		IPv4MTU: 0, IPv6MTU: 1300, DropUnknownMapping: true,
+	}
+	service := &binaryNAT64{settings: settings, writes: make(chan *nat64fb.UpdateConfigRequest, 1)}
+	connection := dialFake(t, inspected, func(server *grpc.Server) {
+		nat64fb.RegisterNAT64ServiceServer(server, service)
+	})
+	directory := t.TempDir()
+	writer, err := yanetsnap.NewWriter(directory, "source")
+	require.NoError(t, err)
+	require.NoError(t, yanetsnap.Dump(t.Context(), connection, writer, yanetsnap.DumpOptions{}))
+	snapshot, err := yanetsnap.Load(directory)
+	require.NoError(t, err)
+	for range 2 {
+		report, err := snapshot.Restore(t.Context(), connection, yanetsnap.RestoreOptions{})
+		require.NoError(t, err)
+		require.Equal(t, 1, report.Applied)
+		require.Len(t, service.writes, 1)
+		request := <-service.writes
+		require.Equal(t, "edge", string(request.Name()))
+		got, err := nat64fb.ReadConfig(request.Config(nil))
+		require.NoError(t, err)
+		require.Equal(t, settings, got)
+	}
+
+	path := filepath.Join(directory, "configs/nat64/edge.fb")
+	stored, err := os.ReadFile(path)
+	require.NoError(t, err)
+	var response nat64fb.ShowConfigResponse
+	require.True(t, response.InitFlatBuffer(stored))
+	var mapping nat64fb.Mapping
+	require.True(t, response.Config(nil).Mappings(&mapping, 0))
+	require.True(t, mapping.MutatePrefixIndex(0))
+	require.NoError(t, os.WriteFile(path, stored, 0o600))
+	other, err := yanetsnap.Load(directory)
+	require.NoError(t, err)
+	require.Equal(t, []string{"config nat64/edge differs"},
+		yanetsnap.Compare(snapshot, other, yanetsnap.CompareOptions{Messages: true}),
+	)
+	builder := flatbuffers.NewBuilder(32)
+	builder.Finish((&nat64fb.ShowConfigResponseT{}).Pack(builder))
+	require.True(t, mapping.MutatePrefixIndex(2))
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"truncated response", stored[:len(stored)/2]},
+		{"missing configuration", builder.FinishedBytes()},
+		{"invalid prefix index", stored},
+		{"obsolete protobuf document", []byte(`{"config":{}}`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, os.WriteFile(path, tc.data, 0o600))
+			snapshot, err := yanetsnap.Load(directory)
+			require.ErrorContains(t, err, "configs/nat64/edge.fb")
 			require.Nil(t, snapshot)
 		})
 	}

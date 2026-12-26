@@ -254,6 +254,30 @@ published rules and their order. Recapture [snapshots](../tools/README.md)
 containing `configs/mirror/*.json`. Keep the old binaries, operator
 configuration and snapshots together for rollback.
 
+## Upgrading NAT64 clients
+
+Upgrade the control plane, gateway, generic operator, CLI and snapshot
+tools together. In clients, access policies and generic operator method
+paths, replace `modules.nat64.controlplane.nat64pb.v1.NAT64Service` with
+`modules.nat64.controlplane.nat64fb.v1.NAT64Service`.
+[All four methods](../modules/nat64/controlplane/nat64fb/v1/nat64.fbs)
+use `application/grpc+flatbuffers` over gRPC and `application/flatbuffers`
+over HTTP. Use the built-in schema or replace an external descriptor set
+with the matching `nat64.bfbs`.
+
+The retired `AddPrefix`, `RemovePrefix`, `AddMapping`, `RemoveMapping`,
+`SetMTU` and `SetDropUnknown` calls previously returned `Unimplemented`.
+Use `UpdateConfig` with the complete configuration. Existing YAML and JSON
+documents keep the [same format](../lab/scenarios/nat64/nat64_lab.yaml).
+Keep the /96 prefixes in order because each mapping selects one by its
+zero-based `prefix_index`. Omit `mtu` to select 1450 for IPv4 and 1280 for
+IPv6. An explicit `mtu: {}` sets both to zero.
+
+Check the result with `ync nat64 list` and `ync nat64 show --name <name>`.
+Recapture [snapshots](../tools/README.md) containing `configs/nat64/*.json`.
+Keep the old binaries, operator configuration and snapshots together
+for rollback.
+
 ## Rebuilding Go clients
 
 When rebuilding an existing checkout, remove the obsolete Go bindings
@@ -280,6 +304,7 @@ rm -f modules/decap/controlplane/decappb/v1/decap.pb.go modules/decap/controlpla
 rm -f modules/dscp/controlplane/dscppb/v1/dscp.pb.go modules/dscp/controlplane/dscppb/v1/dscp_grpc.pb.go
 rm -f modules/forward/controlplane/forwardpb/v1/forward.pb.go modules/forward/controlplane/forwardpb/v1/forward_grpc.pb.go
 rm -f modules/mirror/controlplane/mirrorpb/v1/mirror.pb.go modules/mirror/controlplane/mirrorpb/v1/mirror_grpc.pb.go
+rm -f modules/nat64/controlplane/nat64pb/v1/nat64.pb.go modules/nat64/controlplane/nat64pb/v1/nat64_grpc.pb.go
 rm -f operators/pipeline/operatorpb/v1/operator.pb.go operators/pipeline/operatorpb/v1/operator_grpc.pb.go
 make proto-go flatbuffers-go
 ```

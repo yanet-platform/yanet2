@@ -1,0 +1,61 @@
+include "common/commonfb/v1/ipv4addr.fbs";
+include "common/commonfb/v1/ipv6addr.fbs";
+include "common/commonfb/v1/ipv6prefix.fbs";
+
+namespace modules.nat64.controlplane.nat64fb.v1;
+
+attribute "yaml_address_string";
+attribute "yaml_network_string";
+
+rpc_service NAT64Service {
+  ListConfigs(ListConfigsRequest):ListConfigsResponse;
+  ShowConfig(ShowConfigRequest):ShowConfigResponse;
+  /// Replace all prefixes, mappings, MTUs and drop policies atomically.
+  UpdateConfig(UpdateConfigRequest):UpdateConfigResponse;
+  /// A pipeline that still references the configuration prevents deletion.
+  DeleteConfig(DeleteConfigRequest):DeleteConfigResponse;
+}
+
+table ListConfigsRequest {}
+
+table ListConfigsResponse { configs:[string]; }
+
+table ShowConfigRequest { name:string; }
+
+/// Each MTU is in the range 0..65535. Explicit zeroes are preserved.
+struct MTUConfig {
+  ipv4_mtu:uint;
+  ipv6_mtu:uint;
+}
+
+/// Both addresses are required. The index selects a prefix in document order.
+struct Mapping {
+  ipv4:common.commonfb.v1.IPv4Address (yaml_address_string);
+  ipv6:common.commonfb.v1.IPv6Address (yaml_address_string);
+  prefix_index:uint;
+}
+
+table Config {
+  /// Unique /96 networks in input order. Host bits are cleared.
+  prefixes:[common.commonfb.v1.IPv6Prefix] (yaml_network_string);
+  /// IPv4 addresses are unique. The last mapping wins for a shared IPv6.
+  mappings:[Mapping];
+  /// An omitted pair selects 1450 for IPv4 and 1280 for IPv6.
+  mtu:MTUConfig;
+  drop_unknown_prefix:bool;
+  drop_unknown_mapping:bool;
+}
+
+table ShowConfigResponse { config:Config; }
+
+table UpdateConfigRequest {
+  name:string;
+  /// An empty configuration clears all translations. A missing one is invalid.
+  config:Config;
+}
+
+table UpdateConfigResponse {}
+
+table DeleteConfigRequest { name:string; }
+
+table DeleteConfigResponse {}
