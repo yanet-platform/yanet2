@@ -241,6 +241,45 @@ func Test_PrepareNet6_MergedRows(t *testing.T) {
 	}
 }
 
+// Test_PrepareNet6_CommonColumns verifies that the low index preserves
+// every distinction made by any row, even when the other rows agree.
+func Test_PrepareNet6_CommonColumns(t *testing.T) {
+	answers := [][4]uint32{
+		{7, 7, 9, 9},
+		{3, 3, 3, 5},
+		{4, 4, 4, 4},
+		{7, 7, 9, 9},
+	}
+	var rules []classify.Net6Rule
+	for high, row := range answers {
+		for column := range row {
+			network := net6Network(uint64(high), 64, uint64(column)<<62, 2)
+			rules = append(rules, classify.Net6Rule{Networks: []classify.Net6Network{network}})
+		}
+	}
+	memory := layOut(make([]byte, memorySize))
+	attr := alloc[layout.ClassifyAttrNet6](memory)
+	pending, err := classify.PrepareNet6(rules, attr, &memory.Entity, "net6")
+	require.NoError(t, err)
+	stage := pending.Stage()
+	outputs := make([]uint32, stage.MaxValue()+1)
+	for idx, group := range stage.RuleGroups() {
+		outputs[stage.Group(group)[0]] = answers[idx/4][idx%4]
+	}
+	require.NoError(t, pending.Commit(outputs))
+	defer classify.FreeNet6(attr)
+
+	require.EqualValues(t, 2, attr.Rows)
+	require.EqualValues(t, 3, attr.Columns)
+	classes := classifytest.ReadNet6(attr)
+	for high, row := range answers {
+		for column, want := range row {
+			key := classifytest.Net6Key{Hi: uint64(high), Lo: uint64(column) << 62}
+			require.Equal(t, want, classes.Class(key), "address %v", key)
+		}
+	}
+}
+
 // Test_PrepareNet6_MergedPages verifies that each pair of rows and
 // columns becomes one representative, including the last partial page.
 func Test_PrepareNet6_MergedPages(t *testing.T) {

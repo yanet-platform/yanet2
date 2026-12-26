@@ -49,6 +49,7 @@ type PendingNet6 struct {
 	name         string
 	hi, lo       intervals[uint64]
 	sweep        *net6Sweep
+	highRegions  []uint32
 	regionValues []uint32
 }
 
@@ -114,7 +115,8 @@ func PrepareNet6(rules []Net6Rule, attr *layout.ClassifyAttrNet6, entity *layout
 	}
 	sweep := newNet6Sweep(hi, lo)
 	hi.Spans, lo.Spans = nil, nil
-	if err := sweep.Walk(nil, nil); err != nil {
+	highRegions := make([]uint32, hi.ClassCount)
+	if err := sweep.NumberRegions(highRegions); err != nil {
 		return nil, err
 	}
 	regions := sweep.NetRegions()
@@ -155,7 +157,8 @@ func PrepareNet6(rules []Net6Rule, attr *layout.ClassifyAttrNet6, entity *layout
 
 	return &PendingNet6{
 		stage: stage, attr: attr, entity: entity, name: name,
-		hi: hi, lo: lo, sweep: sweep, regionValues: regionValues,
+		hi: hi, lo: lo, sweep: sweep,
+		highRegions: highRegions, regionValues: regionValues,
 	}, nil
 }
 
@@ -171,33 +174,42 @@ func (m *PendingNet6) Commit(classes []uint32) (err error) {
 		}
 	}()
 	if classes != nil {
-		for idx, value := range m.regionValues {
-			if int(value) >= len(classes) || classes[value] >= Net6RowMark {
-				return fmt.Errorf("invalid IPv6 mapping for class %d: %w", value, ErrInvalidRule)
-			}
-			m.regionValues[idx] = classes[value]
+		if err := m.remap(classes); err != nil {
+			return err
 		}
 	}
-	plan, err := m.buildJoin(classes != nil)
+	join, err := m.buildJoin(classes != nil)
 	if err != nil {
 		return err
 	}
-	for idx, row := range m.sweep.Rows {
-		if row&Net6RowMark == 0 {
-			m.sweep.Rows[idx] = m.regionValues[row]
-		} else if plan.Rows.Classes != nil {
-			m.sweep.Rows[idx] = plan.Rows.Classes[row&layout.Net6Offset]
+	return m.publish(join)
+}
+
+func (m *PendingNet6) remap(classes []uint32) error {
+	for idx, value := range m.regionValues {
+		if int(value) >= len(classes) || classes[value] >= Net6RowMark {
+			return fmt.Errorf("invalid IPv6 mapping for class %d: %w", value, ErrInvalidRule)
 		}
+		m.regionValues[idx] = classes[value]
 	}
+	return nil
+}
+
+func (m *PendingNet6) publish(join net6Join) error {
 	attr := m.attr
-	attr.HiShift, err = buildNet6Index(&attr.Hi, m.entity, leafName(m.name, "hi"), m.hi, m.sweep.Rows)
+	if err := join.Table.Commit(attr, m.entity, leafName(m.name, "comb")); err != nil {
+		return err
+	}
+	var err error
+	attr.HiShift, err = buildNet6Index(&attr.Hi, m.entity, leafName(m.name, "hi"), m.hi, join.High)
 	if err != nil {
 		return err
 	}
 	if attr.Rows == 0 {
 		m.lo.Starts, m.lo.Classes = m.lo.Starts[:1], []uint32{0}
+		join.Low = nil
 	}
-	attr.LoShift, err = buildNet6Index(&attr.Lo, m.entity, leafName(m.name, "lo"), m.lo, plan.Columns.Classes)
+	attr.LoShift, err = buildNet6Index(&attr.Lo, m.entity, leafName(m.name, "lo"), m.lo, join.Low)
 	return err
 }
 

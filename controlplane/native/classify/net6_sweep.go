@@ -27,7 +27,7 @@ type net6Sweep struct {
 	net6Walk
 	Nets                  []treeNet
 	High, Low             []uint32
-	Rows, Vector          []uint32
+	Vector                []uint32
 	Levels                []sweepLevel
 	Classes               classList[net6Class]
 	RegionCount, RowCount uint32
@@ -49,7 +49,6 @@ func newNet6Sweep(hi, lo intervals[uint64]) *net6Sweep {
 		Nets:        make([]treeNet, len(hi.Spans)),
 		High:        hi.Classes,
 		Low:         lo.Classes,
-		Rows:        make([]uint32, hi.ClassCount),
 		Vector:      make([]uint32, lo.ClassCount),
 		RegionCount: 1,
 	}
@@ -206,46 +205,11 @@ func (m *net6Sweep) region(class uint32) uint32 {
 	return *region
 }
 
-// fillRow numbers regions on the first pass and writes their final
-// values on later passes. Sparse rows only need to patch the exceptions.
-func (m *net6Sweep) fillRow(cells, values []uint32) {
-	set := func(column uint32) {
-		region := m.region(m.Vector[column])
-		if cells != nil {
-			cells[column] = values[region]
-		}
-	}
-	if uint64(m.Moved)*8 >= uint64(len(m.Vector)) {
-		for column := range m.Vector {
-			set(uint32(column))
-		}
-		return
-	}
-	uniform := m.region(m.Uniform)
-	if cells != nil {
-		fillNet6(cells, values[uniform])
-	}
-	for _, level := range slices.Backward(m.Levels[m.VectorLevel:]) {
-		for _, net := range m.Nets[level.First:level.End] {
-			if net.LoParent == none {
-				for _, column := range m.Low[net.Lo.First:net.Lo.End] {
-					set(column)
-				}
-			}
-		}
-	}
-}
-
-// Walk numbers regions on the first pass. Later passes stream split
-// rows in that order, reusing one row for all visits.
-func (m *net6Sweep) Walk(values []uint32, visit func(uint32, []uint32) error) error {
+// walk visits each high class once, with its covering prefixes active.
+func (m *net6Sweep) walk(visit func(high uint32) error) error {
 	m.net6Walk = net6Walk{VectorLevel: none, NextClass: 1}
 	m.Levels = m.Levels[:0]
 	m.Classes.Get(0).Child = 0
-	var cells []uint32
-	if visit != nil {
-		cells = make([]uint32, len(m.Vector))
-	}
 	var next, seen uint32
 	for interval, class := range m.High {
 		for len(m.Levels) != 0 {
@@ -267,27 +231,94 @@ func (m *net6Sweep) Walk(values []uint32, visit func(uint32, []uint32) error) er
 			continue
 		}
 		seen++
-		if m.VectorLevel == none {
-			if visit == nil {
-				m.Rows[class] = m.region(m.Uniform)
-			}
-			continue
-		}
-		if visit == nil {
-			if m.RowCount == Net6RowMark {
-				return errNet6Classes
-			}
-			m.Rows[class] = Net6RowMark | m.RowCount
-			m.RowCount++
-		}
-		m.fillRow(cells, values)
-		if visit != nil {
-			if err := visit(m.Rows[class]&^Net6RowMark, cells); err != nil {
-				return err
-			}
+		if err := visit(class); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// sparse reports whether the uncovered columns dominate the row.
+// The number of covered intervals bounds the number of exceptions.
+func (m *net6Sweep) sparse() bool {
+	return uint64(m.Moved)*8 < uint64(len(m.Vector))
+}
+
+// exceptions visits the columns covered by any active low prefix.
+// Overlapping prefixes can repeat a column with the same final class.
+func (m *net6Sweep) exceptions(yield func(uint32) bool) {
+	for _, level := range slices.Backward(m.Levels[m.VectorLevel:]) {
+		for _, net := range m.Nets[level.First:level.End] {
+			if net.LoParent != none {
+				continue
+			}
+			for _, column := range m.Low[net.Lo.First:net.Lo.End] {
+				if !yield(column) {
+					return
+				}
+			}
+		}
+	}
+}
+
+// NumberRegions numbers only reachable sets of covering networks.
+//
+// Each high class gets a direct region number when the low half is
+// immaterial. The other entries stay unset for the split rows.
+func (m *net6Sweep) NumberRegions(highRegions []uint32) error {
+	return m.walk(func(high uint32) error {
+		if m.VectorLevel == none {
+			highRegions[high] = m.region(m.Uniform)
+			return nil
+		}
+		if m.RowCount == Net6RowMark {
+			return errNet6Classes
+		}
+		highRegions[high] = none
+		m.RowCount++
+		if m.sparse() {
+			m.region(m.Uniform)
+			for column := range m.exceptions {
+				m.region(m.Vector[column])
+			}
+		} else {
+			for _, class := range m.Vector {
+				m.region(class)
+			}
+		}
+		return nil
+	})
+}
+
+// fillRow writes every column of a split row, either directly or by
+// filling the background once and patching the covered columns.
+func (m *net6Sweep) fillRow(row, values []uint32) {
+	value := func(class uint32) uint32 {
+		return values[m.Classes.Get(class).Region]
+	}
+	if m.sparse() {
+		fillNet6(row, value(m.Uniform))
+		for column := range m.exceptions {
+			row[column] = value(m.Vector[column])
+		}
+		return
+	}
+	for column, class := range m.Vector {
+		row[column] = value(class)
+	}
+}
+
+// SplitRows emits one row for each high class that depends on the low
+// half. The caller may modify the row until the next visit.
+func (m *net6Sweep) SplitRows(values []uint32, visit func(high uint32, row []uint32) error) error {
+	row := make([]uint32, len(m.Vector))
+	return m.walk(func(high uint32) error {
+		if m.VectorLevel == none {
+			return nil
+		}
+		m.fillRow(row, values)
+		return visit(high, row)
+	})
 }
 
 // NetRegions lists each network's regions in class creation order.
