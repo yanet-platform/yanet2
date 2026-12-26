@@ -17,7 +17,7 @@ import (
 // Test_NewConfig_ProtocolLayers verifies that L4 requires a header for
 // every spelling of the full port domain. L3 only needs the IP header.
 func Test_NewConfig_ProtocolLayers(t *testing.T) {
-	for _, classifier := range []aclshm.Classifier{aclshm.ClassifierRFC, aclshm.ClassifierDAG} {
+	for _, classifier := range classifiers() {
 		t.Run(string(classifier), func(t *testing.T) {
 			checkProtocolLayers(t, classifier)
 		})

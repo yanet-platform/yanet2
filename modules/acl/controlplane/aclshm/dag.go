@@ -77,22 +77,18 @@ func (m *ruleset) GraphSelectors(idx int, icmp uint8) (plain, restricted []class
 
 // buildDAG limits port classes to this family. Each source class
 // multiplies the root and each destination class widens a page.
-func (m *family) buildDAG(target *layout.AclGraphConfig) error {
+func (m *family) buildDAG() (decision.Graph, error) {
 	ports := make([]bool, len(m.Members))
 	for idx, member := range m.Members {
 		ports[idx] = member && m.Set.PortsRestricted.Members[idx]
 	}
 	sourcePort, destinationPort, err := m.buildPorts(ports)
 	if err != nil {
-		return err
+		return decision.Graph{}, err
 	}
 
 	var projection graphProjection
-	graph, err := projection.Build(m, sourcePort, destinationPort)
-	if err != nil {
-		return err
-	}
-	return graph.Commit(target, m.Entity, m.Prefix+":graph")
+	return projection.Build(m, sourcePort, destinationPort)
 }
 
 // A graphProjection keeps one protocol condition per candidate. A rule can

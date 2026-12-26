@@ -85,6 +85,12 @@ acl_family_state(const struct acl_prepared *prepared, uint8_t family) {
 	}
 }
 
+enum acl_lookup_kind {
+	ACL_LOOKUP_RFC,
+	ACL_LOOKUP_DAG,
+	ACL_LOOKUP_LANES,
+};
+
 // Each handler specializes the batch loop at compile time. The context
 // selects the handler once, before it reaches any worker.
 static inline __attribute__((always_inline)) void
@@ -92,7 +98,7 @@ acl_handle(
 	struct dp_worker *dp_worker,
 	struct module_ectx *module_ectx,
 	struct packet_front *packet_front,
-	bool graph
+	enum acl_lookup_kind kind
 ) {
 	struct acl_module_config *acl_config = container_of(
 		module_ectx->abs_cp_module, struct acl_module_config, cp_module
@@ -169,7 +175,16 @@ acl_handle(
 
 		// Each family looks up the addresses once per batch. The table
 		// paths share the resulting core classes across protocols.
-		if (ip4.count != 0 && graph) {
+		if (ip4.count != 0 && kind == ACL_LOOKUP_LANES) {
+			acl_lookup_addresses4(prepared, &ip4);
+			acl_classify_lanes(
+				&prepared->lanes4,
+				&acl_config->classifier_core4.ipproto_attr,
+				&acl_config->classifier_ports4,
+				&ip4,
+				rules
+			);
+		} else if (ip4.count != 0 && kind == ACL_LOOKUP_DAG) {
 			acl_lookup_addresses4(prepared, &ip4);
 			acl_classify_graph(
 				&prepared->graph4,
@@ -214,7 +229,16 @@ acl_handle(
 			);
 		}
 
-		if (ip6.count != 0 && graph) {
+		if (ip6.count != 0 && kind == ACL_LOOKUP_LANES) {
+			acl_lookup_addresses6(prepared, &ip6);
+			acl_classify_lanes(
+				&prepared->lanes6,
+				&acl_config->classifier_core6.ipproto_attr,
+				&acl_config->classifier_ports6,
+				&ip6,
+				rules
+			);
+		} else if (ip6.count != 0 && kind == ACL_LOOKUP_DAG) {
 			acl_lookup_addresses6(prepared, &ip6);
 			acl_classify_graph(
 				&prepared->graph6,
@@ -416,7 +440,7 @@ acl_handle_packets(
 	struct module_ectx *module_ectx,
 	struct packet_front *packet_front
 ) {
-	acl_handle(dp_worker, module_ectx, packet_front, false);
+	acl_handle(dp_worker, module_ectx, packet_front, ACL_LOOKUP_RFC);
 }
 
 static void
@@ -425,13 +449,22 @@ acl_handle_graph(
 	struct module_ectx *module_ectx,
 	struct packet_front *packet_front
 ) {
-	acl_handle(dp_worker, module_ectx, packet_front, true);
+	acl_handle(dp_worker, module_ectx, packet_front, ACL_LOOKUP_DAG);
+}
+
+static void
+acl_handle_lanes(
+	struct dp_worker *dp_worker,
+	struct module_ectx *module_ectx,
+	struct packet_front *packet_front
+) {
+	acl_handle(dp_worker, module_ectx, packet_front, ACL_LOOKUP_LANES);
 }
 
 // Bind the packet handler and prepare its counters, state links and lookups.
 //
 // The device class holds for every packet of the context. It selects a
-// device-specific graph root or a row of the middle joint for each family.
+// graph root, service row or middle joint row for each family.
 // An unknown worker links no stash and writes no sync records.
 static int
 acl_module_commit_ectx(
@@ -533,6 +566,20 @@ acl_module_commit_ectx(
 			&acl_config->classifier_l2.dev_attr, device_id
 		)
 	);
+	if (acl_config->graph4.lanes.code_words != 0) {
+		acl_lanes_prepare(
+			&prepared->lanes4,
+			&acl_config->graph4,
+			acl_lookup_device(&core4->dev_attr, device_id)
+		);
+		acl_lanes_prepare(
+			&prepared->lanes6,
+			&acl_config->graph6,
+			acl_lookup_device(&core6->dev_attr, device_id)
+		);
+		module_ectx->handler = acl_handle_lanes;
+		return 0;
+	}
 	if (acl_config->graph4.words.elem_len != 0) {
 		acl_graph_prepare(
 			&prepared->graph4,
@@ -671,7 +718,9 @@ acl_module_check(const struct acl_module_config *config) {
 	// one of a graph and an RFC network joint.
 	bool graph4 = config->graph4.words.elem_len != 0;
 	bool graph6 = config->graph6.words.elem_len != 0;
-	if (graph4 != graph6) {
+	bool lanes4 = config->graph4.lanes.code_words != 0;
+	bool lanes6 = config->graph6.lanes.code_words != 0;
+	if (graph4 != graph6 || lanes4 != lanes6 || (lanes4 && !graph4)) {
 		return -EINVAL;
 	}
 	bool joint4 = core4->nets_joint.values.elem_len != 0;
@@ -679,7 +728,16 @@ acl_module_check(const struct acl_module_config *config) {
 	if (graph4 == joint4 || graph6 == joint6) {
 		return -EINVAL;
 	}
-	if (graph4) {
+	if (lanes4) {
+		int rc = acl_lanes_check(&config->graph4);
+		if (rc != 0) {
+			return rc;
+		}
+		rc = acl_lanes_check(&config->graph6);
+		if (rc != 0) {
+			return rc;
+		}
+	} else if (graph4) {
 		int rc = acl_graph_check(&config->graph4.words);
 		if (rc != 0) {
 			return rc;

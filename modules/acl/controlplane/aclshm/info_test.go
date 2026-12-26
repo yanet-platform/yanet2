@@ -25,7 +25,7 @@ func Test_Info_ReportsProjectionRuleCounts(t *testing.T) {
 		FilterRuleCountIp6Udp:  2,
 		FilterRuleCountIp6Icmp: 1,
 	}
-	for _, classifier := range []aclshm.Classifier{aclshm.ClassifierRFC, aclshm.ClassifierDAG} {
+	for _, classifier := range classifiers() {
 		t.Run(string(classifier), func(t *testing.T) {
 			config := newConfig(t, newOwner(), mixedRules(), "", "", aclshm.WithClassifier(classifier))
 			info := aclshm.Info(&config.CpModule)

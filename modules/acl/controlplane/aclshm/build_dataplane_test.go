@@ -195,7 +195,7 @@ func (m *aclDataplane) ruleCount(t *testing.T, name string) uint64 {
 // The input entry drops every packet the configuration passes, so the
 // counter of the rule that matched tells the rules apart.
 func Test_NewConfig_DataplaneMatchesRules(t *testing.T) {
-	for _, classifier := range []aclshm.Classifier{aclshm.ClassifierRFC, aclshm.ClassifierDAG} {
+	for _, classifier := range classifiers() {
 		t.Run(string(classifier), func(t *testing.T) {
 			checkClassifier(t, classifier)
 		})
@@ -250,6 +250,39 @@ func checkClassifier(t *testing.T, classifier aclshm.Classifier) {
 			require.NoError(t, err)
 			require.Equal(t, before+1, dataplane.ruleCount(t, tc.counter))
 		})
+	}
+}
+
+// Test_NewConfig_WideLaneCodes verifies that the worker reads a 32-bit
+// source code when one row distinguishes 65536 hosts and a miss.
+func Test_NewConfig_WideLaneCodes(t *testing.T) {
+	rules := make([]aclshm.ACLRule, 1<<16)
+	for idx := range rules {
+		host := fmt.Sprintf("10.0.%d.%d/32", idx>>8, idx&255)
+		rules[idx] = aclshm.ACLRule{
+			Kind: aclshm.RuleKindL3, ProtoRanges: anyProtos,
+			Src4s: []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4(host)}, Dst4s: any4,
+			Actions: counted(aclshm.ActionAllow), Counter: "hosts",
+		}
+	}
+	rules[len(rules)-1].Counter = "last"
+	dataplane := newACLDataplane(t)
+	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "", aclshm.WithClassifier(aclshm.ClassifierLanes))
+	require.NoError(t, err)
+	require.EqualValues(t, layout.AclLaneCount, configOf(module).Graph4.Lanes.CodeWords)
+	require.EqualValues(t, layout.AclLaneCount/2, configOf(module).Graph6.Lanes.CodeWords)
+	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
+	dataplane.publishTopology(t)
+	for _, tc := range []struct{ source, counter string }{
+		{"10.0.0.0", "hosts"},
+		{"10.0.255.255", "last"},
+		{"10.1.0.0", "acl_no_match"},
+	} {
+		frame := udpFrame(t, ipv4(tc.source, "192.0.2.1", layers.IPProtocolUDP), 100, 200)
+		before := dataplane.ruleCount(t, tc.counter)
+		_, err := dataplane.Round(0, 0, frame)
+		require.NoError(t, err)
+		require.Equal(t, before+1, dataplane.ruleCount(t, tc.counter), tc.source)
 	}
 }
 
@@ -328,12 +361,16 @@ func Test_UpdateModules_SwitchesClassifiers(t *testing.T) {
 	instance := dataplane.Instance()
 	web := tcpFrame(t, ipv4("10.1.1.1", "192.0.2.10", layers.IPProtocolTCP), 40000, 80, false)
 	dns := udpFrame(t, ipv6("2001:db8:1::1", "2001:db8:2::1", layers.IPProtocolUDP), 53, 40000)
+	syn := tcpFrame(t, ipv6("2001:db8:1::1", "2001:db8:2::1", layers.IPProtocolTCP), 40000, 443, true)
 	var previous *layout.CpModule
-	for _, classifier := range []aclshm.Classifier{aclshm.ClassifierRFC, aclshm.ClassifierDAG, aclshm.ClassifierRFC} {
+	for _, classifier := range append(classifiers(), aclshm.ClassifierRFC) {
 		module, err := aclshm.NewConfig(dataplane.owner, "acl0", mixedRules(), "", "", aclshm.WithClassifier(classifier))
 		require.NoError(t, err)
 		config := configOf(module)
-		graph := classifier == aclshm.ClassifierDAG
+		lanes := classifier == aclshm.ClassifierLanes
+		require.Equal(t, lanes, config.Graph4.Lanes.CodeWords != 0)
+		require.Equal(t, lanes, config.Graph6.Lanes.CodeWords != 0)
+		graph := classifier != aclshm.ClassifierRFC
 		require.Equal(t, graph, config.Graph4.Words.ElemLen != 0)
 		require.Equal(t, graph, config.Graph6.Words.ElemLen != 0)
 		require.Equal(t, !graph, config.ClassifierCore4.NetsJoint.Values.ElemLen != 0)
@@ -345,12 +382,16 @@ func Test_UpdateModules_SwitchesClassifiers(t *testing.T) {
 			require.NoError(t, aclshm.FreeConfig(previous))
 		}
 		previous = module
-		for counter, frame := range map[string][]byte{"web": web, "dns6": dns} {
-			before := dataplane.ruleCount(t, counter)
-			_, err = dataplane.Round(0, 0, frame)
-			require.NoError(t, err)
-			require.Equal(t, before+1, dataplane.ruleCount(t, counter))
-		}
+		// Interleave the families so both sub-batches scatter their
+		// answers back to nonconsecutive packet positions.
+		webBefore := dataplane.ruleCount(t, "web")
+		dnsBefore := dataplane.ruleCount(t, "dns6")
+		synBefore := dataplane.ruleCount(t, "rule 4")
+		_, err = dataplane.Round(0, 0, web, dns, web, syn)
+		require.NoError(t, err)
+		require.Equal(t, webBefore+2, dataplane.ruleCount(t, "web"))
+		require.Equal(t, dnsBefore+1, dataplane.ruleCount(t, "dns6"))
+		require.Equal(t, synBefore+1, dataplane.ruleCount(t, "rule 4"))
 	}
 }
 
@@ -407,10 +448,47 @@ func Test_UpdateModules_RefusesInvalidGraph(t *testing.T) {
 	require.Equal(t, before+1, dataplane.ruleCount(t, "dns6"))
 }
 
+// Test_UpdateModules_RefusesInvalidLanes verifies that publication rejects
+// inconsistent dimensions and releases the failed mapping.
+func Test_UpdateModules_RefusesInvalidLanes(t *testing.T) {
+	dataplane := newACLDataplane(t)
+	instance := dataplane.Instance()
+	published, err := aclshm.NewConfig(dataplane.owner, "acl0", mixedRules(), "", "")
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{published}, dataplane.deliver()))
+	dataplane.publishTopology(t)
+
+	module, err := aclshm.NewConfig(dataplane.owner, "acl0", mixedRules(), "", "", aclshm.WithClassifier(aclshm.ClassifierLanes))
+	require.NoError(t, err)
+	graph := &configOf(module).Graph6
+	for _, tc := range []struct {
+		name   string
+		damage func(*layout.AclLanesLayout)
+	}{
+		{"different classifiers", func(m *layout.AclLanesLayout) { m.CodeWords = 0 }},
+		{"inconsistent code width", func(m *layout.AclLanesLayout) { m.CodeWords = uint32(layout.AclLaneCount) }},
+		{"empty service", func(m *layout.AclLanesLayout) { m.ServiceWidth = 0 }},
+		{"overflowing grid", func(m *layout.AclLanesLayout) { m.DestinationRows = 1 << 31; m.DestinationWidth = 2 }},
+		{"missing answer", func(m *layout.AclLanesLayout) { m.Answers-- }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			saved := graph.Lanes
+			t.Cleanup(func() { graph.Lanes = saved })
+			tc.damage(&graph.Lanes)
+			err := cpconfig.UpdateModules(instance, []*layout.CpModule{module}, dataplane.deliver())
+			var refusal *cpconfig.PrepareError
+			require.ErrorAs(t, err, &refusal)
+			require.Equal(t, syscall.EINVAL, refusal.Errno)
+			require.Zero(t, graph.Words.AbsView)
+		})
+	}
+	require.NoError(t, aclshm.FreeConfig(module))
+}
+
 // Test_UpdateModules_EmptyClassifiers verifies that a policy without
 // rules counts every packet in both families as a miss.
 func Test_UpdateModules_EmptyClassifiers(t *testing.T) {
-	for _, classifier := range []aclshm.Classifier{aclshm.ClassifierRFC, aclshm.ClassifierDAG} {
+	for _, classifier := range classifiers() {
 		t.Run(string(classifier), func(t *testing.T) {
 			dataplane := newACLDataplane(t)
 			module, err := aclshm.NewConfig(dataplane.owner, "acl0", nil, "", "", aclshm.WithClassifier(classifier))
@@ -602,6 +680,7 @@ func Test_UpdateModules_RefusesSlicePastItsExtents(t *testing.T) {
 	}{
 		{aclshm.ClassifierRFC, 32},
 		{aclshm.ClassifierDAG, 10},
+		{aclshm.ClassifierLanes, 10},
 	} {
 		t.Run(string(tc.classifier), func(t *testing.T) {
 			dataplane := newACLDataplane(t)
@@ -777,7 +856,7 @@ func Test_NewConfig_FlagRanges(t *testing.T) {
 // Test_NewConfig_ExplicitLayers verifies that empty sets cannot win a
 // first match across L2, L3 and L4 rules.
 func Test_NewConfig_ExplicitLayers(t *testing.T) {
-	for _, classifier := range []aclshm.Classifier{aclshm.ClassifierRFC, aclshm.ClassifierDAG} {
+	for _, classifier := range classifiers() {
 		t.Run(string(classifier), func(t *testing.T) {
 			checkExplicitLayers(t, classifier)
 		})
