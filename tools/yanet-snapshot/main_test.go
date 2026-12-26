@@ -108,7 +108,7 @@ func Test_RunRestore_RefusesWhatWasNotCaptured(t *testing.T) {
 		},
 		{
 			name:   "the view of the workers",
-			missed: yanetsnap.Entry{Kind: yanetsnap.KindWorkers, Path: "workers.json"},
+			missed: yanetsnap.Entry{Kind: yanetsnap.KindWorkers, Path: "workers.fb"},
 			want:   "1 objects of the configuration were not captured",
 		},
 	}

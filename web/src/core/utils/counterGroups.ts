@@ -1,98 +1,49 @@
-import type { CounterGroup, CounterInfo } from '../api';
+import * as fb from '@yanet/flatbuffers/controlplane/ynfb/v1';
 
-export interface GroupedCounterValue {
-    counterName: string;
-    tagValues: string[];
-    value: bigint;
-}
-
-export const getCounterGroupTagValue = (group: CounterGroup, key: string): string | undefined => {
-    return group.tags?.find((tag) => tag.key === key)?.value;
-};
-
-export const sumCounterInfoValuesAtIndex = (counter: CounterInfo | undefined, index: number): bigint => {
-    if (!counter?.instances) {
-        return BigInt(0);
+const tagValue = (group: fb.CounterGroup, key: string): string => {
+    const tag = new fb.CounterTag();
+    for (let idx = 0; idx < group.tagsLength(); idx++) {
+        group.tags(idx, tag);
+        if (tag.key() === key) return tag.value() ?? '';
     }
-
-    return counter.instances.reduce((sum, instance) => {
-        return sum + BigInt(instance.values?.[index] ?? 0);
-    }, BigInt(0));
+    return '';
 };
 
-export const makeGroupedCounterKey = (tagValues: string[], counterName: string): string => {
-    return JSON.stringify([...tagValues, counterName]);
-};
+export const makeGroupedCounterKey = (tagValues: string[], counterName: string): string =>
+    JSON.stringify([...tagValues, counterName]);
 
 export interface GroupedPacketsAndBytes {
     packets: bigint;
     bytes: bigint;
 }
 
-/**
- * Group counter groups by tag values + counter name and sum both the
- * packets (values[0]) and bytes (values[1]) dimensions.
- *
- * For size-2 counters where values[0] = packets and values[1] = bytes.
- */
+/** Sum across workers and repeated groups. Single-value counters carry only packets. */
 export const groupCounterPacketsAndBytes = (
-    groups: CounterGroup[] | undefined,
+    response: fb.CountersByTagsResponse,
     tagKeys: string[],
 ): Map<string, GroupedPacketsAndBytes> => {
     const result = new Map<string, GroupedPacketsAndBytes>();
+    const group = new fb.CounterGroup();
+    const counter = new fb.CounterInfo();
+    const instance = new fb.CounterInstanceInfo();
+    for (let idx = 0; idx < response.groupsLength(); idx++) {
+        response.groups(idx, group);
+        const tagValues = tagKeys.map(key => tagValue(group, key));
+        for (let counterIdx = 0; counterIdx < group.countersLength(); counterIdx++) {
+            group.counters(counterIdx, counter);
+            const name = counter.name();
+            if (!name) continue;
 
-    for (const group of groups ?? []) {
-        const tagValues = tagKeys.map((tagKey) => getCounterGroupTagValue(group, tagKey) ?? '');
-        for (const counter of group.counters ?? []) {
-            const counterName = counter.name ?? '';
-            if (!counterName) {
-                continue;
+            const key = makeGroupedCounterKey(tagValues, name);
+            const totals = result.get(key) ?? { packets: 0n, bytes: 0n };
+            for (let worker = 0; worker < counter.instancesLength(); worker++) {
+                counter.instances(worker, instance);
+                const length = instance.valuesLength();
+                if (length > 0) totals.packets += instance.values(0)!;
+                if (length > 1) totals.bytes += instance.values(1)!;
             }
-
-            const key = makeGroupedCounterKey(tagValues, counterName);
-            const packets = sumCounterInfoValuesAtIndex(counter, 0);
-            const bytes = sumCounterInfoValuesAtIndex(counter, 1);
-            const existing = result.get(key);
-            if (!existing) {
-                result.set(key, { packets, bytes });
-            } else {
-                result.set(key, {
-                    packets: existing.packets + packets,
-                    bytes: existing.bytes + bytes,
-                });
-            }
+            result.set(key, totals);
         }
     }
-
-    return result;
-};
-
-export const groupCounterGroupsByTagsAndName = (
-    groups: CounterGroup[] | undefined,
-    tagKeys: string[],
-    valueIndex: number
-): Map<string, GroupedCounterValue> => {
-    const result = new Map<string, GroupedCounterValue>();
-
-    for (const group of groups ?? []) {
-        const tagValues = tagKeys.map((tagKey) => getCounterGroupTagValue(group, tagKey) ?? '');
-        for (const counter of group.counters ?? []) {
-            const counterName = counter.name ?? '';
-            if (!counterName) {
-                continue;
-            }
-
-            const key = makeGroupedCounterKey(tagValues, counterName);
-            const current = result.get(key);
-            const increment = sumCounterInfoValuesAtIndex(counter, valueIndex);
-            if (!current) {
-                result.set(key, { counterName, tagValues, value: increment });
-                continue;
-            }
-
-            result.set(key, { ...current, value: current.value + increment });
-        }
-    }
-
     return result;
 };

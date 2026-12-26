@@ -121,7 +121,7 @@ const useTagCounterSeries = (
                 tags: filterTags,
                 query: COUNTER_QUERY,
             });
-            const grouped = groupCounterPacketsAndBytes(response.groups, groupTagKeys);
+            const grouped = groupCounterPacketsAndBytes(response, groupTagKeys);
             for (const k of keys) {
                 totals.set(k,
                     grouped.get(makeGroupedCounterKey([k], 'input')) ?? { packets: BigInt(0), bytes: BigInt(0) }

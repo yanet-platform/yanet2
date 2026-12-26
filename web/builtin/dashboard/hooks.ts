@@ -28,13 +28,9 @@ export const useWorkerCount = (deviceNames: string[]): number | null => {
                     ],
                     query: ['input_rx'],
                 });
-                const counter = resp.groups?.[0]?.counters?.[0];
-                if (!counter?.instances) {
-                    if (!cancelled) setCount(null);
-                    return;
-                }
-                let total = counter.instances.length;
-                if (!cancelled) setCount(total > 0 ? total : null);
+                const group = resp.groupsLength() ? resp.groups(0) : null;
+                const counter = group?.countersLength() ? group.counters(0) : null;
+                if (!cancelled) setCount(counter?.instancesLength() || null);
             } catch {
                 if (!cancelled) setCount(null);
             }

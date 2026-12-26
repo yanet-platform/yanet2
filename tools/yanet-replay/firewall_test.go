@@ -807,6 +807,11 @@ func Test_PlanHarness_LoadsObjectsOfTheCapture(t *testing.T) {
 // capture may number its devices in another order than the replay does, so
 // an index of the capture can name another device there.
 func Test_Replay_AutomaticIngress_FollowsTheCapturedName(t *testing.T) {
+	builder := flatbuffers.NewBuilder(128)
+	workers := ynfb.WorkerCountersResponseT{Workers: []*ynfb.WorkerCounterT{{
+		Assignments: []*ynfb.WorkerAssignmentT{{DeviceId: 2, QueueId: 0, Weight: 1}},
+	}}}
+	builder.Finish(workers.Pack(builder))
 	// The capture numbers a device of a VLAN first and the polled port
 	// last; the replay numbers its ports first.
 	snapshot := &yanetsnap.Snapshot{
@@ -815,9 +820,7 @@ func Test_Replay_AutomaticIngress_FollowsTheCapturedName(t *testing.T) {
 			{Type: "plain", Name: "port0", Index: 1},
 			{Type: "plain", Name: "port1", Index: 2},
 		}}),
-		Workers: &ynpb.WorkerCountersResponse{Workers: []*ynpb.WorkerCounter{{
-			Assignments: []*ynpb.WorkerAssignment{{DeviceId: 2, QueueId: 0, Weight: 1}},
-		}}},
+		Workers: ynfb.GetRootAsWorkerCountersResponse(builder.FinishedBytes(), 0),
 	}
 	registry := []zone.Device{
 		{Type: "plain", Name: "port0", Index: 0},

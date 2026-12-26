@@ -29,7 +29,6 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/httpproxy"
 	"github.com/yanet-platform/yanet2/controlplane/internal/auth"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
 )
 
@@ -172,7 +171,7 @@ func TestServeHTTP_BackendUnreachable(t *testing.T) {
 	}{
 		{
 			name: "unary",
-			path: "/api" + ynpb.CountersService_Workers_FullMethodName,
+			path: "/api" + ringpb.RingService_ListRings_FullMethodName,
 		},
 		{
 			name: "streaming",
@@ -215,27 +214,19 @@ func Test_RingService_ReadRecordsIsServerStreaming(t *testing.T) {
 	require.True(t, methodDesc.IsStreamingServer())
 }
 
-// workersRecorder answers CountersService.Workers at once, publishing the
-// incoming metadata of each call.
-type workersRecorder struct {
-	ynpb.UnimplementedCountersServiceServer
-	calls chan metadata.MD
-}
-
-func (m *workersRecorder) Workers(ctx context.Context, request *ynpb.WorkerCountersRequest) (*ynpb.WorkerCountersResponse, error) {
-	md, _ := metadata.FromIncomingContext(ctx)
-	m.calls <- md
-	return &ynpb.WorkerCountersResponse{}, nil
-}
-
-// recordsRecorder ends RingService.ReadRecords at once, publishing the incoming
-// metadata of each call.
-type recordsRecorder struct {
+// ringRecorder records incoming metadata for unary and streaming calls.
+type ringRecorder struct {
 	ringpb.UnimplementedRingServiceServer
 	calls chan metadata.MD
 }
 
-func (m *recordsRecorder) ReadRecords(request *ringpb.ReadRecordsRequest, stream ringpb.RingService_ReadRecordsServer) error {
+func (m *ringRecorder) ListRings(ctx context.Context, request *ringpb.ListRingsRequest) (*ringpb.ListRingsResponse, error) {
+	incoming, _ := metadata.FromIncomingContext(ctx)
+	m.calls <- incoming
+	return &ringpb.ListRingsResponse{}, nil
+}
+
+func (m *ringRecorder) ReadRecords(request *ringpb.ReadRecordsRequest, stream ringpb.RingService_ReadRecordsServer) error {
 	md, _ := metadata.FromIncomingContext(stream.Context())
 	m.calls <- md
 	return nil
@@ -289,8 +280,7 @@ func newRecordingProxy(t *testing.T) (string, chan metadata.MD) {
 	calls := make(chan metadata.MD, 1)
 	grpcServer := grpc.NewServer()
 	messages.RegisterProbeServer(grpcServer, binaryRecorder{calls: calls})
-	ynpb.RegisterCountersServiceServer(grpcServer, &workersRecorder{calls: calls})
-	ringpb.RegisterRingServiceServer(grpcServer, &recordsRecorder{calls: calls})
+	ringpb.RegisterRingServiceServer(grpcServer, &ringRecorder{calls: calls})
 	go func() { _ = grpcServer.Serve(listener) }()
 	t.Cleanup(grpcServer.Stop)
 
@@ -344,7 +334,7 @@ func Test_TransparentWebGRPCProxy_ForwardsOnlyAdmissionMetadata(t *testing.T) {
 		name   string
 		method string
 	}{
-		{name: "unary call", method: ynpb.CountersService_Workers_FullMethodName},
+		{name: "unary call", method: ringpb.RingService_ListRings_FullMethodName},
 		{name: "server-streaming call", method: ringpb.RingService_ReadRecords_FullMethodName},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -388,7 +378,7 @@ func Test_TransparentWebGRPCProxy_RefusedCallReadsNoBody(t *testing.T) {
 	}{
 		{
 			name:   "unary call of an unauthenticated caller",
-			method: ynpb.CountersService_Workers_FullMethodName,
+			method: ringpb.RingService_ListRings_FullMethodName,
 			code:   codes.Unauthenticated,
 			status: http.StatusUnauthorized,
 		},
@@ -400,7 +390,7 @@ func Test_TransparentWebGRPCProxy_RefusedCallReadsNoBody(t *testing.T) {
 		},
 		{
 			name:     "compressed call of a caller without permission",
-			method:   ynpb.CountersService_Workers_FullMethodName,
+			method:   ringpb.RingService_ListRings_FullMethodName,
 			encoding: "gzip",
 			code:     codes.PermissionDenied,
 			status:   http.StatusForbidden,
@@ -454,20 +444,20 @@ func Test_TransparentWebGRPCProxy_BoundsBodyByAdmission(t *testing.T) {
 	}{
 		{
 			name:    "unary call with a body at the bound",
-			method:  ynpb.CountersService_Workers_FullMethodName,
+			method:  ringpb.RingService_ListRings_FullMethodName,
 			body:    padded,
 			status:  http.StatusServiceUnavailable,
 			reached: true,
 		},
 		{
 			name:   "unary call with a body past the bound",
-			method: ynpb.CountersService_Workers_FullMethodName,
+			method: ringpb.RingService_ListRings_FullMethodName,
 			body:   padded + " ",
 			status: http.StatusRequestEntityTooLarge,
 		},
 		{
 			name:     "unary call with a gzip body past the bound once decompressed",
-			method:   ynpb.CountersService_Workers_FullMethodName,
+			method:   ringpb.RingService_ListRings_FullMethodName,
 			body:     compressed.String(),
 			encoding: "gzip",
 			status:   http.StatusRequestEntityTooLarge,
@@ -527,7 +517,7 @@ func Test_TransparentWebGRPCProxy_ReleasesAdmission(t *testing.T) {
 			backend := unreachableBackend{err: errors.New("connection refused"), called: &called}
 			handler := httpproxy.NewHTTPHandler(backend, everyServiceRegistry{}, admit)
 
-			request := httptest.NewRequest(http.MethodPost, "/api"+ynpb.CountersService_Workers_FullMethodName, strings.NewReader(tc.body))
+			request := httptest.NewRequest(http.MethodPost, "/api"+ringpb.RingService_ListRings_FullMethodName, strings.NewReader(tc.body))
 			handler.ServeHTTP(httptest.NewRecorder(), request)
 
 			require.Equal(t, 1, released)
@@ -683,7 +673,7 @@ func Test_TransparentWebGRPCProxy_FlatBuffers(t *testing.T) {
 func Test_TransparentWebGRPCProxy_ProtobufMethodRejectsBinary(t *testing.T) {
 	t.Parallel()
 	handler := httpproxy.NewHTTPHandler(nil, everyServiceRegistry{}, admitAll)
-	request := httptest.NewRequest(http.MethodPost, "/api"+ynpb.CountersService_Workers_FullMethodName, nil)
+	request := httptest.NewRequest(http.MethodPost, "/api"+ringpb.RingService_ListRings_FullMethodName, nil)
 	request.Header.Set("Content-Type", "application/flatbuffers")
 	recorder := httptest.NewRecorder()
 	handler.ServeHTTP(recorder, request)

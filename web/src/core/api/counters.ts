@@ -1,38 +1,30 @@
-import { createService, type CallOptions } from './client';
-
-// Counter types
-export interface CounterInstanceInfo {
-    values?: (string | number)[]; // uint64[] - serialized as string in JSON
-}
-
-export interface CounterInfo {
-    name?: string;
-    instances?: CounterInstanceInfo[];
-}
+import { Builder } from 'flatbuffers';
+import { CountersService } from '@yanet/flatbuffers/counters';
+import * as fb from '@yanet/flatbuffers/controlplane/ynfb/v1';
+import type { CallOptions } from './client';
+import { call } from './fb';
 
 export interface CounterTag {
-    key?: string;
-    value?: string;
+    key: string;
+    value: string;
 }
 
-export interface CountersByTagsRequest {
-    tags?: CounterTag[];
-    query?: string[];
+interface CounterFilters {
+    tags?: readonly CounterTag[];
+    query?: readonly string[];
 }
-
-export interface CounterGroup {
-    tags?: CounterTag[];
-    counters?: CounterInfo[];
-}
-
-export interface CountersByTagsResponse {
-    groups?: CounterGroup[];
-}
-
-const countersService = createService('controlplane.ynpb.v1.CountersService');
 
 export const counters = {
-    byTags: (request: CountersByTagsRequest, options?: CallOptions): Promise<CountersByTagsResponse> => {
-        return countersService.callWithBody<CountersByTagsResponse>('ByTags', request, options);
+    byTags: ({ tags = [], query = [] }: CounterFilters, options?: CallOptions): Promise<fb.CountersByTagsResponse> => {
+        const builder = new Builder();
+        const predicates = tags.map(({ key, value }) =>
+            fb.CounterTag.createCounterTag(builder, builder.createString(key), builder.createString(value)),
+        );
+        const patterns = query.map(pattern => builder.createString(pattern));
+        const request = fb.CountersByTagsRequest;
+        builder.finish(request.createCountersByTagsRequest(
+            builder, request.createTagsVector(builder, predicates), request.createQueryVector(builder, patterns),
+        ));
+        return call(CountersService.ByTags, builder.asUint8Array(), options);
     },
 };
