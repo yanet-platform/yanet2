@@ -32,7 +32,8 @@ use crate::{
 /// A slot with the flag holds a value shifted past it. One without holds the
 /// index of its child page shifted past it, counted from the first page,
 /// whichever root the walk started from.
-type Page = [u32; 256];
+type Page = [u32; PAGE_LEN];
+const PAGE_LEN: usize = 256;
 
 /// The flag of a slot that holds a value.
 const FLAG: u32 = bindings::LPM_VALUE_FLAG;
@@ -199,9 +200,15 @@ impl<'p, const K: usize> LpmRef<'p, K> {
             if slot & FLAG != 0 || hop + 1 == K {
                 break;
             }
-            // A slot with the flag clear is an intermediate node whose child
-            // page is the slot's index.
-            let Some(child) = self.pages.get((slot >> 1) as usize) else {
+            // A child slot encodes twice the page index. Scale that even
+            // word directly so the next dependent load needs only one shift.
+            let start = slot as usize * (PAGE_LEN / 2);
+            let Some(child) = self
+                .pages
+                .as_flattened()
+                .get(start..start + PAGE_LEN)
+                .and_then(|words| words.try_into().ok())
+            else {
                 cold_path();
                 return None;
             };
