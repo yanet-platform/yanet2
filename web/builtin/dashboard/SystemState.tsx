@@ -26,7 +26,7 @@ export const SystemState: React.FC<SystemStateProps> = ({ workerCount, memTotals
                         <span style={{ color: 'var(--iv-mute)' }}>{' / '}{fmtIEC(memTotals.memLimit)}</span>
                     </div>
                     <div style={{ color: 'var(--iv-text-dim)' }}>
-                        {(memTotals.memUsed / memTotals.memLimit * 100).toFixed(2)}% used
+                        {(Number(memTotals.memUsed) / Number(memTotals.memLimit) * 100).toFixed(2)}% used
                     </div>
                     {memTotals.hot != null && (
                         <div>

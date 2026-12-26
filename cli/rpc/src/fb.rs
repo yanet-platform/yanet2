@@ -1,6 +1,10 @@
 //! Owned FlatBuffers messages on the shared gRPC byte transport.
 
-use core::{future::Future, marker::PhantomData};
+use core::{
+    fmt::{self, Debug, Formatter},
+    future::Future,
+    marker::PhantomData,
+};
 
 use bytes::Bytes;
 use flatbuffers::{FlatBufferBuilder, Follow, Verifiable, VerifierOptions, WIPOffset};
@@ -103,10 +107,20 @@ pub trait FlatTable {
 
 /// One verified response, independent of the stream and its subsequent
 /// messages.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct FlatResponse<T> {
     bytes: Bytes,
     table: PhantomData<fn() -> T>,
+}
+
+impl<T> Debug for FlatResponse<T>
+where
+    T: FlatTable,
+    for<'a> T::View<'a>: Debug,
+{
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> Result<(), fmt::Error> {
+        self.root().fmt(formatter)
+    }
 }
 
 impl<T: FlatTable> Decode for FlatResponse<T> {

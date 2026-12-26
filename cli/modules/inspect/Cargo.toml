@@ -9,10 +9,17 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-ynpb.workspace = true
 ync.workspace = true
+flatbuffers = { workspace = true, features = ["serialize"] }
+serde.workspace = true
 clap = { workspace = true, features = ["wrap_help"] }
 tonic.workspace = true
 bytesize.workspace = true
 unicode-segmentation = "1"
 unicode-width = "0.2"
+
+[build-dependencies]
+ync-build.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

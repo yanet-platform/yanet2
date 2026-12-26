@@ -12,7 +12,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
+	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
 )
 
@@ -67,8 +68,8 @@ func Test_Parse_RefusesABrokenCommandLine(t *testing.T) {
 func Test_RunRestore_FailsForWhatWasNotReplayed(t *testing.T) {
 	// The load balancer returns no configuration a read could capture, so
 	// its config is the object nothing writes.
-	snapshot := writeSnapshotOf(t, &ynpb.InstanceInfo{
-		CpConfigs: []*ynpb.CPConfigInfo{{Type: "l3b", Name: "vip0"}},
+	snapshot := writeSnapshotOf(t, &ynfb.InstanceInfoT{
+		CpConfigs: []*ynfb.CPConfigInfoT{{Type: "l3b", Name: "vip0"}},
 	})
 
 	var output bytes.Buffer
@@ -116,10 +117,7 @@ func Test_RunRestore_RefusesWhatWasNotCaptured(t *testing.T) {
 			directory := filepath.Join(t.TempDir(), "snapshot")
 			writer, err := yanetsnap.NewWriter(directory, "test")
 			require.NoError(t, err)
-			require.NoError(t, writer.Capture(
-				yanetsnap.Entry{Kind: yanetsnap.KindInstance, Path: "instance.json"},
-				&ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{}},
-			))
+			snaptest.CaptureInstance(t, writer, &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{}})
 			writer.Fail(tc.missed, errors.New(tc.missed.Path+": away"))
 			_, err = writer.Finish()
 			require.NoError(t, err)
@@ -142,7 +140,7 @@ func Test_RunRestore_RefusesWhatWasNotCaptured(t *testing.T) {
 // Test_RunRestore_SucceedsWithNothingToReplay verifies that a snapshot of
 // an instance that holds nothing replays without a failure.
 func Test_RunRestore_SucceedsWithNothingToReplay(t *testing.T) {
-	snapshot := writeSnapshotOf(t, &ynpb.InstanceInfo{})
+	snapshot := writeSnapshotOf(t, &ynfb.InstanceInfoT{})
 
 	var output bytes.Buffer
 	err := runRestore([]string{"--quiet", "--endpoint", serveNothing(t), snapshot}, &output)
@@ -153,14 +151,13 @@ func Test_RunRestore_SucceedsWithNothingToReplay(t *testing.T) {
 
 // writeSnapshotOf writes the snapshot of an instance description and
 // returns the directory it is in.
-func writeSnapshotOf(t *testing.T, instance *ynpb.InstanceInfo) string {
+func writeSnapshotOf(t *testing.T, instance *ynfb.InstanceInfoT) string {
 	t.Helper()
 
 	directory := filepath.Join(t.TempDir(), "snapshot")
 	writer, err := yanetsnap.NewWriter(directory, "test")
 	require.NoError(t, err)
-	instanceEntry := yanetsnap.Entry{Kind: yanetsnap.KindInstance, Path: "instance.json"}
-	require.NoError(t, writer.Capture(instanceEntry, &ynpb.InspectResponse{InstanceInfo: instance}))
+	snaptest.CaptureInstance(t, writer, &ynfb.InspectResponseT{InstanceInfo: instance})
 	_, err = writer.Finish()
 	require.NoError(t, err)
 	return directory

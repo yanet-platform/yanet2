@@ -5,9 +5,9 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"google.golang.org/protobuf/proto"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
 	vlanpb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanpb/v1"
@@ -16,6 +16,7 @@ import (
 	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
+	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
 )
 
@@ -27,19 +28,19 @@ import (
 // comparison without touching the other.
 func capturedSnapshot() *yanetsnap.Snapshot {
 	return &yanetsnap.Snapshot{
-		Instance: &ynpb.InstanceInfo{
-			DpModules: []*ynpb.DPModuleInfo{{Name: "forward"}},
-			Devices: []*ynpb.DeviceInfo{
+		Instance: snaptest.Instance(&ynfb.InstanceInfoT{
+			DpModules: []*ynfb.DPModuleInfoT{{Name: "forward"}},
+			Devices: []*ynfb.DeviceInfoT{
 				{
 					Type: "vlan", Name: "vlan100", Index: 0,
-					InputPipelines: []*ynpb.DevicePipelineInfo{{Name: "in", Weight: 1}},
+					InputPipelines: []*ynfb.DevicePipelineInfoT{{Name: "in", Weight: 1}},
 				},
 				{
 					Type: "trafgen", Name: "tg0", Index: 1,
-					InputPipelines: []*ynpb.DevicePipelineInfo{{Name: "gen", Weight: 1}},
+					InputPipelines: []*ynfb.DevicePipelineInfoT{{Name: "gen", Weight: 1}},
 				},
 			},
-		},
+		}),
 		Devices: []yanetsnap.Device{
 			{
 				Type: "vlan", Name: "vlan100",
@@ -178,7 +179,9 @@ func Test_Compare_ReportsADeviceOneInstanceLacksOnce(t *testing.T) {
 	expected, actual := capturedSnapshot(), capturedSnapshot()
 
 	// The target holds neither the device of the VLAN nor its messages.
-	actual.Instance.Devices = actual.Instance.Devices[1:]
+	instance := actual.Instance.UnPack()
+	instance.Devices = instance.Devices[1:]
+	actual.Instance = snaptest.Instance(instance)
 	actual.Devices = actual.Devices[1:]
 
 	require.Equal(t, []string{"device vlan/vlan100 is missing"}, compare(expected, actual, true))
@@ -186,7 +189,9 @@ func Test_Compare_ReportsADeviceOneInstanceLacksOnce(t *testing.T) {
 
 	// A generator goes the same way, its frames included.
 	expected, actual = capturedSnapshot(), capturedSnapshot()
-	actual.Instance.Devices = actual.Instance.Devices[:1]
+	instance = actual.Instance.UnPack()
+	instance.Devices = instance.Devices[:1]
+	actual.Instance = snaptest.Instance(instance)
 	actual.Devices = actual.Devices[:1]
 	actual.Frames = nil
 	require.Equal(t, []string{"device trafgen/tg0 is missing"}, compare(expected, actual, true))
@@ -198,7 +203,9 @@ func Test_Compare_ReportsADeviceOneInstanceLacksOnce(t *testing.T) {
 // snapshot lacks is reported, and so is one nothing vouches for because a
 // read failed.
 func Test_Compare_NamesWhatTheRegistriesHold(t *testing.T) {
-	lacks := func() *yanetsnap.Snapshot { return &yanetsnap.Snapshot{Instance: &ynpb.InstanceInfo{}} }
+	lacks := func() *yanetsnap.Snapshot {
+		return &yanetsnap.Snapshot{Instance: snaptest.Instance(&ynfb.InstanceInfoT{})}
+	}
 	cases := []struct {
 		name   string
 		object string
@@ -210,13 +217,13 @@ func Test_Compare_NamesWhatTheRegistriesHold(t *testing.T) {
 			object: "config forward/forward0",
 			holds: func() *yanetsnap.Snapshot {
 				return &yanetsnap.Snapshot{
-					Instance: &ynpb.InstanceInfo{CpConfigs: []*ynpb.CPConfigInfo{{Type: "forward", Name: "forward0"}}},
+					Instance: snaptest.Instance(&ynfb.InstanceInfoT{CpConfigs: []*ynfb.CPConfigInfoT{{Type: "forward", Name: "forward0"}}}),
 					Configs:  []yanetsnap.Config{{Type: "forward", Name: "forward0", Response: &forwardpb.ShowConfigResponse{}}},
 				}
 			},
 			unread: func() *yanetsnap.Snapshot {
 				return &yanetsnap.Snapshot{
-					Instance: &ynpb.InstanceInfo{CpConfigs: []*ynpb.CPConfigInfo{{Type: "forward", Name: "forward0"}}},
+					Instance: snaptest.Instance(&ynfb.InstanceInfoT{CpConfigs: []*ynfb.CPConfigInfoT{{Type: "forward", Name: "forward0"}}}),
 				}
 			},
 		},
@@ -225,13 +232,13 @@ func Test_Compare_NamesWhatTheRegistriesHold(t *testing.T) {
 			object: "function fn:route",
 			holds: func() *yanetsnap.Snapshot {
 				return &yanetsnap.Snapshot{
-					Instance:  &ynpb.InstanceInfo{Functions: []*ynpb.FunctionInfo{{Name: "fn:route"}}},
+					Instance:  snaptest.Instance(&ynfb.InstanceInfoT{Functions: []*ynfb.FunctionInfoT{{Name: "fn:route"}}}),
 					Functions: []*ynpb.Function{{Id: &commonpb.FunctionId{Name: "fn:route"}}},
 				}
 			},
 			unread: func() *yanetsnap.Snapshot {
 				return &yanetsnap.Snapshot{
-					Instance: &ynpb.InstanceInfo{Functions: []*ynpb.FunctionInfo{{Name: "fn:route"}}},
+					Instance: snaptest.Instance(&ynfb.InstanceInfoT{Functions: []*ynfb.FunctionInfoT{{Name: "fn:route"}}}),
 				}
 			},
 		},
@@ -240,13 +247,13 @@ func Test_Compare_NamesWhatTheRegistriesHold(t *testing.T) {
 			object: "pipeline in",
 			holds: func() *yanetsnap.Snapshot {
 				return &yanetsnap.Snapshot{
-					Instance:  &ynpb.InstanceInfo{Pipelines: []*ynpb.PipelineInfo{{Name: "in"}}},
+					Instance:  snaptest.Instance(&ynfb.InstanceInfoT{Pipelines: []*ynfb.PipelineInfoT{{Name: "in"}}}),
 					Pipelines: []*ynpb.Pipeline{{Id: &commonpb.PipelineId{Name: "in"}}},
 				}
 			},
 			unread: func() *yanetsnap.Snapshot {
 				return &yanetsnap.Snapshot{
-					Instance: &ynpb.InstanceInfo{Pipelines: []*ynpb.PipelineInfo{{Name: "in"}}},
+					Instance: snaptest.Instance(&ynfb.InstanceInfoT{Pipelines: []*ynfb.PipelineInfoT{{Name: "in"}}}),
 				}
 			},
 		},
@@ -284,7 +291,7 @@ func Test_Compare_ReportsAnObjectOneSideCouldNotRead(t *testing.T) {
 			class:  yanetsnap.ClassMaps,
 			read: func() *yanetsnap.Snapshot {
 				return &yanetsnap.Snapshot{
-					Instance: &ynpb.InstanceInfo{},
+					Instance: snaptest.Instance(&ynfb.InstanceInfoT{}),
 					Maps: []yanetsnap.Map{{
 						Name: "fw9", Kind: fwstatemappb.Kind_V4,
 						Stats: &fwstatemappb.GetMapStatsResponse{Stats: &fwstatemappb.MapStats{IndexSize: 1024}},
@@ -293,7 +300,7 @@ func Test_Compare_ReportsAnObjectOneSideCouldNotRead(t *testing.T) {
 			},
 			unread: func() *yanetsnap.Snapshot {
 				return &yanetsnap.Snapshot{
-					Instance: &ynpb.InstanceInfo{},
+					Instance: snaptest.Instance(&ynfb.InstanceInfoT{}),
 					Manifest: yanetsnap.Manifest{Files: []yanetsnap.Entry{{
 						Kind: yanetsnap.KindMap, Name: "fw9", Path: "objects/fwstatemap/fw9.json",
 						Error: "fwstate map fw9: away",
@@ -307,13 +314,13 @@ func Test_Compare_ReportsAnObjectOneSideCouldNotRead(t *testing.T) {
 			class:  yanetsnap.ClassRings,
 			read: func() *yanetsnap.Snapshot {
 				return &yanetsnap.Snapshot{
-					Instance: &ynpb.InstanceInfo{},
+					Instance: snaptest.Instance(&ynfb.InstanceInfoT{}),
 					Rings:    []*ringpb.RingInfo{{Name: "r9", Capacity: 4096}},
 				}
 			},
 			unread: func() *yanetsnap.Snapshot {
 				return &yanetsnap.Snapshot{
-					Instance: &ynpb.InstanceInfo{},
+					Instance: snaptest.Instance(&ynfb.InstanceInfoT{}),
 					Manifest: yanetsnap.Manifest{Files: []yanetsnap.Entry{{
 						Kind: yanetsnap.KindRing, Name: "r9", Path: "objects/ring/r9.json",
 						Error: "ring r9: away",
@@ -322,7 +329,9 @@ func Test_Compare_ReportsAnObjectOneSideCouldNotRead(t *testing.T) {
 			},
 		},
 	}
-	namesNone := func() *yanetsnap.Snapshot { return &yanetsnap.Snapshot{Instance: &ynpb.InstanceInfo{}} }
+	namesNone := func() *yanetsnap.Snapshot {
+		return &yanetsnap.Snapshot{Instance: snaptest.Instance(&ynfb.InstanceInfoT{})}
+	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, []string{tc.object + " is not in the snapshot"}, compare(namesNone(), tc.unread(), true))
@@ -335,7 +344,7 @@ func Test_Compare_ReportsAnObjectOneSideCouldNotRead(t *testing.T) {
 			// the other side holds: the listing alone is reported.
 			unlisted := func() *yanetsnap.Snapshot {
 				return &yanetsnap.Snapshot{
-					Instance:      &ynpb.InstanceInfo{},
+					Instance:      snaptest.Instance(&ynfb.InstanceInfoT{}),
 					ListingMisses: []yanetsnap.ListingMiss{{Class: tc.class, Reason: "away"}},
 				}
 			}
@@ -358,7 +367,7 @@ func Test_Compare_IgnoresTheOrderOfRulesThatHaveNone(t *testing.T) {
 	}
 	config := func(rules ...*routemplspb.Rule) *yanetsnap.Snapshot {
 		return &yanetsnap.Snapshot{
-			Instance: &ynpb.InstanceInfo{CpConfigs: []*ynpb.CPConfigInfo{{Type: "route-mpls", Name: "m0"}}},
+			Instance: snaptest.Instance(&ynfb.InstanceInfoT{CpConfigs: []*ynfb.CPConfigInfoT{{Type: "route-mpls", Name: "m0"}}}),
 			Configs: []yanetsnap.Config{{
 				Type: "route-mpls", Name: "m0",
 				Response: &routemplspb.ShowConfigResponse{Name: "m0", Rules: rules},
@@ -396,14 +405,14 @@ func Test_Compare_ReportsNothingForTheSameCapture(t *testing.T) {
 func Test_Compare_Except_LeavesObjectsOut(t *testing.T) {
 	// The object is a config the registries name and the capture holds.
 	withConfig := &yanetsnap.Snapshot{
-		Instance: &ynpb.InstanceInfo{
-			CpConfigs: []*ynpb.CPConfigInfo{{Type: "pdump", Name: "capture0"}},
-		},
+		Instance: snaptest.Instance(&ynfb.InstanceInfoT{
+			CpConfigs: []*ynfb.CPConfigInfoT{{Type: "pdump", Name: "capture0"}},
+		}),
 		Configs: []yanetsnap.Config{{
 			Type: "pdump", Name: "capture0", Response: &pdumppb.ShowConfigResponse{},
 		}},
 	}
-	withoutConfig := &yanetsnap.Snapshot{Instance: &ynpb.InstanceInfo{}}
+	withoutConfig := &yanetsnap.Snapshot{Instance: snaptest.Instance(&ynfb.InstanceInfoT{})}
 	except := map[string]bool{"config pdump/capture0": true}
 
 	missing := []string{"config pdump/capture0 is missing"}
@@ -426,45 +435,45 @@ func Test_Compare_Except_LeavesObjectsOut(t *testing.T) {
 // registries of two instances are compared by the devices a side misses
 // and by the type and the bindings of those both hold.
 func Test_CompareRegistries_ReportsDeviceDifferences(t *testing.T) {
-	bound := &ynpb.DeviceInfo{
+	bound := &ynfb.DeviceInfoT{
 		Type: "vlan", Name: "vlan100",
-		InputPipelines: []*ynpb.DevicePipelineInfo{{Name: "in", Weight: 1}},
+		InputPipelines: []*ynfb.DevicePipelineInfoT{{Name: "in", Weight: 1}},
 	}
-	expected := &ynpb.InstanceInfo{Devices: []*ynpb.DeviceInfo{bound, {Type: "plain", Name: "port0"}}}
+	expected := snaptest.Instance(&ynfb.InstanceInfoT{Devices: []*ynfb.DeviceInfoT{bound, {Type: "plain", Name: "port0"}}})
 	cases := []struct {
 		name   string
-		device *ynpb.DeviceInfo
+		device *ynfb.DeviceInfoT
 		want   []string
 	}{
 		{
 			name:   "same type and bindings",
-			device: proto.Clone(bound).(*ynpb.DeviceInfo),
+			device: bound,
 			want:   []string{},
 		},
 		{
 			name: "other weight",
-			device: &ynpb.DeviceInfo{
+			device: &ynfb.DeviceInfoT{
 				Type: "vlan", Name: "vlan100",
-				InputPipelines: []*ynpb.DevicePipelineInfo{{Name: "in", Weight: 2}},
+				InputPipelines: []*ynfb.DevicePipelineInfoT{{Name: "in", Weight: 2}},
 			},
 			want: []string{"device vlan/vlan100 differs: snapshot vlan in [in:1] out [], target vlan in [in:2] out []"},
 		},
 		{
 			name:   "other type",
-			device: &ynpb.DeviceInfo{Type: "vxlan", Name: "vlan100"},
+			device: &ynfb.DeviceInfoT{Type: "vxlan", Name: "vlan100"},
 			want:   []string{"device vlan/vlan100 differs: snapshot vlan in [in:1] out [], target vxlan in [] out []"},
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			actual := &ynpb.InstanceInfo{Devices: []*ynpb.DeviceInfo{tc.device, {Type: "plain", Name: "port0"}}}
+			actual := snaptest.Instance(&ynfb.InstanceInfoT{Devices: []*ynfb.DeviceInfoT{tc.device, {Type: "plain", Name: "port0"}}})
 			require.Equal(t, tc.want, yanetsnap.CompareRegistries(expected, actual, nil))
 		})
 	}
 
 	// A device one instance lacks is reported by the instance that holds
 	// it, whichever side that is.
-	onlyBound := &ynpb.InstanceInfo{Devices: []*ynpb.DeviceInfo{bound}}
+	onlyBound := snaptest.Instance(&ynfb.InstanceInfoT{Devices: []*ynfb.DeviceInfoT{bound}})
 	require.Equal(t, []string{"device plain/port0 is missing"},
 		yanetsnap.CompareRegistries(expected, onlyBound, nil))
 	require.Equal(t, []string{"device plain/port0 is not in the snapshot"},

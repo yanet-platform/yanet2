@@ -178,35 +178,43 @@ export const IsoScene3D: React.FC<IsoScene3DProps> = ({
     absoluteCounters,
     usage,
 }) => {
-    const devices = instance.devices ?? [];
-    const pipelines = instance.pipelines ?? [];
-    const functions = instance.functions ?? [];
-
     const structuralDevices = useMemo((): StructuralDevice[] =>
-        devices.map((d, idx) => ({
-            id: d.name ?? `device-${idx}`,
-            name: d.name ?? `device-${idx}`,
-            kind: d.type === 'vlan' ? 'vlan' : 'plain',
-            pipeIn: d.input_pipelines?.[0]?.name,
-            pipeOut: d.output_pipelines?.[0]?.name,
-        })),
-    [devices]);
+        Array.from({ length: instance.devicesLength() }, (_, idx) => {
+            const device = instance.devices(idx)!;
+            const name = device.name() ?? `device-${idx}`;
+            return {
+                id: name,
+                name,
+                kind: device.type() === 'vlan' ? 'vlan' : 'plain',
+                pipeIn: device.inputPipelinesLength() ? device.inputPipelines(0)!.name() ?? undefined : undefined,
+                pipeOut: device.outputPipelinesLength() ? device.outputPipelines(0)!.name() ?? undefined : undefined,
+            };
+        }),
+    [instance]);
 
     const structuralPipelines = useMemo((): StructuralPipeline[] =>
-        pipelines.map((p, idx) => ({
-            id: p.name ?? `pipeline-${idx}`,
-            name: p.name ?? `pipeline-${idx}`,
-            fns: p.functions ?? [],
-        })),
-    [pipelines]);
+        Array.from({ length: instance.pipelinesLength() }, (_, idx) => {
+            const pipeline = instance.pipelines(idx)!;
+            const name = pipeline.name() ?? `pipeline-${idx}`;
+            return {
+                id: name,
+                name,
+                fns: Array.from({ length: pipeline.functionsLength() }, (_, fn) => pipeline.functions(fn)),
+            };
+        }),
+    [instance]);
 
     const structuralFunctions = useMemo((): StructuralFunction[] =>
-        functions.map((f, idx) => ({
-            id: f.name ?? `function-${idx}`,
-            mod: f.chains?.[0]?.modules?.[0]?.type ?? '',
-            chains: f.chains?.length ?? 0,
-        })),
-    [functions]);
+        Array.from({ length: instance.functionsLength() }, (_, idx) => {
+            const fn = instance.functions(idx)!;
+            const first = fn.chainsLength() ? fn.chains(0) : null;
+            return {
+                id: fn.name() ?? `function-${idx}`,
+                mod: first?.modulesLength() ? first.modules(0)!.type() ?? '' : '',
+                chains: fn.chainsLength(),
+            };
+        }),
+    [instance]);
 
     const deviceNames = useMemo(
         () => structuralDevices.map((d) => d.name),

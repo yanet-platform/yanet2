@@ -1,81 +1,16 @@
-import { createService, type CallOptions } from './client';
+import { Builder } from 'flatbuffers';
+import { InspectService } from '@yanet/flatbuffers/inspect';
+import * as fb from '@yanet/flatbuffers/controlplane/ynfb/v1';
+import type { CallOptions } from './client';
+import { call } from './fb';
 
-// Inspect types
-export interface DPModuleInfo {
-    name: string;
-}
-
-export interface CPConfigInfo {
-    type?: string;
-    name?: string;
-    generation?: string | number; // uint64 - serialized as string in JSON
-}
-
-export interface ChainModuleInfo {
-    type?: string;
-    name?: string;
-}
-
-export interface FunctionChainInfo {
-    name?: string;
-    weight?: string | number; // uint64 - serialized as string in JSON
-    modules?: ChainModuleInfo[];
-}
-
-export interface FunctionInfo {
-    name?: string;
-    chains?: FunctionChainInfo[];
-}
-
-export interface PipelineInfo {
-    name?: string;
-    functions?: string[];
-}
-
-export interface AgentInstanceInfo {
-    pid?: number;
-    memory_limit?: string | number; // uint64 — serialized as string in JSON
-    free_bytes?: string | number; // uint64 — serialized as string in JSON
-    generation?: string | number; // uint64 — serialized as string in JSON
-}
-
-export interface AgentInfo {
-    name?: string;
-    instances?: AgentInstanceInfo[];
-}
-
-export interface DevicePipelineInfo {
-    name?: string;
-    weight?: string | number; // uint64 - serialized as string in JSON
-}
-
-export interface DeviceInfo {
-    type?: string;
-    name?: string;
-    input_pipelines?: DevicePipelineInfo[];
-    output_pipelines?: DevicePipelineInfo[];
-}
-
-export interface InstanceInfo {
-    instance_idx?: number;
-    numa_idx?: number;
-    dp_modules?: DPModuleInfo[];
-    cp_configs?: CPConfigInfo[];
-    functions?: FunctionInfo[];
-    pipelines?: PipelineInfo[];
-    agents?: AgentInfo[];
-    devices?: DeviceInfo[];
-}
-
-export interface InspectResponse {
-    instance_info?: InstanceInfo;
-}
-
-const inspectService = createService('controlplane.ynpb.v1.InspectService');
+export type { DeviceInfo, InstanceInfo } from '@yanet/flatbuffers/controlplane/ynfb/v1';
 
 export const inspect = {
-    inspect: (options?: CallOptions): Promise<InspectResponse> => {
-        return inspectService.call<InspectResponse>('Inspect', options);
+    inspect: (options?: CallOptions): Promise<fb.InspectResponse> => {
+        const builder = new Builder();
+        builder.finish(fb.InspectRequest.createInspectRequest(builder));
+        return call(InspectService.Inspect, builder.asUint8Array(), options);
     },
 };
 
@@ -85,12 +20,16 @@ export const inspect = {
  * that still knows a config the service's in-process map lost.
  */
 export const inventoryConfigNames = async (moduleType: string): Promise<string[]> => {
-    const resp = await inspect.inspect();
-    const cpConfigs = resp.instance_info?.cp_configs ?? [];
-    return cpConfigs
-        .filter((config) => config.type === moduleType)
-        .map((config) => config.name ?? '')
-        .filter(Boolean);
+    const info = (await inspect.inspect()).instanceInfo();
+    const names: string[] = [];
+    if (!info) return names;
+    for (let idx = 0; idx < info.cpConfigsLength(); idx++) {
+        const config = info.cpConfigs(idx)!;
+        if (config.type() !== moduleType) continue;
+        const name = config.name();
+        if (name) names.push(name);
+    }
+    return names;
 };
 
 /** Union of a module service's own config names with the shared-memory inventory.

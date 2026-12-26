@@ -12,11 +12,37 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
+	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
 )
+
+// Test_Load_RejectsInvalidInstance verifies that replay cannot proceed without
+// a verified inspection and its instance description.
+func Test_Load_RejectsInvalidInstance(t *testing.T) {
+	response := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
+		Devices: []*ynfb.DeviceInfoT{{Name: "port0"}},
+	}}
+	snapshot, _ := captureFrom(t, response)
+	image := snaptest.Inspect(response)
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"truncated device", image[:len(image)-4]},
+		{"missing instance", snaptest.Inspect(&ynfb.InspectResponseT{})},
+		{"protobuf document", []byte(`{"instance_info":{}}`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, os.WriteFile(filepath.Join(snapshot.Dir, "instance.fb"), tc.data, 0o600))
+			loaded, err := yanetsnap.Load(snapshot.Dir)
+			require.ErrorContains(t, err, "instance.fb")
+			require.Nil(t, loaded)
+		})
+	}
+}
 
 // loadMapSnapshot writes a snapshot of one map whose manifest entry names
 // the kind given, and loads it back.
@@ -27,8 +53,7 @@ func loadMapSnapshot(t *testing.T, kind string) (*yanetsnap.Snapshot, error) {
 	writer, err := yanetsnap.NewWriter(directory, "test")
 	require.NoError(t, err)
 	// A snapshot is loaded by its instance description.
-	require.NoError(t, writer.Capture(yanetsnap.Entry{Kind: yanetsnap.KindInstance, Path: "instance.json"},
-		&ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{}}))
+	snaptest.CaptureInstance(t, writer, &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{}})
 	require.NoError(t, writer.Capture(yanetsnap.Entry{
 		Kind: yanetsnap.KindMap, Name: "state0", Path: "objects/fwstatemap/state0.json",
 		Attributes: map[string]string{"kind": kind},
@@ -101,9 +126,8 @@ func Test_Writer_Read_RecordsAMiss(t *testing.T) {
 			directory := filepath.Join(t.TempDir(), "snapshot")
 			writer, err := yanetsnap.NewWriter(directory, "test")
 			require.NoError(t, err)
-			instance := &ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{}}
-			instanceEntry := yanetsnap.Entry{Kind: yanetsnap.KindInstance, Path: "instance.json"}
-			require.NoError(t, writer.Capture(instanceEntry, instance))
+			instance := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{}}
+			snaptest.CaptureInstance(t, writer, instance)
 
 			_, missed := writer.Read(t.Context(), tc.entry, tc.read)
 

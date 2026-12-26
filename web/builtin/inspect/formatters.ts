@@ -19,8 +19,8 @@ export const fmtBps = (n: number): string => {
 };
 
 /** Format byte count in IEC binary units (KiB/MiB/GiB), 1024-base. Matches CLI. */
-export const fmtIEC = (n: number): string => {
-    if (!n || !isFinite(n)) return '0 B';
+export const fmtIEC = (bytes: bigint): string => {
+    const n = Number(bytes);
     const KiB = 1024, MiB = KiB * 1024, GiB = MiB * 1024, TiB = GiB * 1024;
     if (n >= TiB) return `${(n / TiB).toFixed(2)} TiB`;
     if (n >= GiB) return `${(n / GiB).toFixed(1)} GiB`;

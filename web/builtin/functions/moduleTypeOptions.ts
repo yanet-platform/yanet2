@@ -1,16 +1,10 @@
-export interface ModuleTypeSource {
-    name?: string | null;
-}
+import type { InstanceInfo } from '@yanet/core/api/inspect';
 
-export const getAvailableModuleTypesFromInspect = (moduleTypes: ModuleTypeSource[]): string[] => {
+export const getAvailableModuleTypesFromInspect = (instance: InstanceInfo): string[] => {
     const types = new Set<string>();
-
-    moduleTypes.forEach(moduleType => {
-        const name = moduleType.name?.trim() ?? '';
-        if (name) {
-            types.add(name);
-        }
-    });
-
+    for (let idx = 0; idx < instance.dpModulesLength(); idx++) {
+        const name = instance.dpModules(idx)!.name()?.trim();
+        if (name) types.add(name);
+    }
     return [...types].sort((a, b) => a.localeCompare(b));
 };

@@ -15,7 +15,7 @@ export interface DeviceTileProps {
 
 /** Single device card in the DeviceWall grid. */
 export const DeviceTile: React.FC<DeviceTileProps> = ({ device, name, rateRow, absRow, trend }) => {
-    const kind = device.type === 'plain' ? 'plain' : 'vlan';
+    const kind = device.type() === 'plain' ? 'plain' : 'vlan';
 
     const status = useMemo((): 'ok' | 'idle' => {
         if (!absRow) return 'idle';

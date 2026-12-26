@@ -1,5 +1,9 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { inventoryConfigNames, unionConfigNames } from './inspect';
+// @vitest-environment node
+import { afterEach, describe, it, expect, vi } from 'vitest';
+import { Builder } from 'flatbuffers';
+import * as fb from '@yanet/flatbuffers/controlplane/ynfb/v1';
+import { decodeInspectRequest } from '@yanet/flatbuffers/inspect';
+import { inspect, inventoryConfigNames, unionConfigNames } from './inspect';
 
 describe('unionConfigNames', () => {
     it('regression: an empty service list plus a non-empty inventory yields the inventory names, so onDropped can fire after a restart', () => {
@@ -23,53 +27,89 @@ describe('unionConfigNames', () => {
     });
 });
 
-describe('inventoryConfigNames', () => {
-    beforeEach(() => {
-        vi.unstubAllGlobals();
+const reply = (builder: Builder, instance: number): void => {
+    builder.finish(fb.InspectResponse.createInspectResponse(builder, instance));
+    respond(builder.asUint8Array());
+};
+
+const respond = (bytes: Uint8Array): void => {
+    const headers = { 'Content-Type': 'application/flatbuffers' };
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(bytes.slice(), { headers })));
+};
+
+afterEach(() => {
+    vi.unstubAllGlobals();
+});
+
+describe('Dataplane inspection', () => {
+    it('sends an empty binary request and preserves 64-bit generations and weights', async () => {
+        const builder = new Builder();
+        const value = (1n << 64n) - 1n;
+        const config = fb.CPConfigInfo.createCPConfigInfo(
+            builder, builder.createString('acl'), builder.createString('acl0'), value,
+        );
+        const configs = fb.InstanceInfo.createCpConfigsVector(builder, [config]);
+        const pipeline = fb.DevicePipelineInfo.createDevicePipelineInfo(builder, builder.createString('p0'), value);
+        const inputs = fb.DeviceInfo.createInputPipelinesVector(builder, [pipeline]);
+        const device = fb.DeviceInfo.createDeviceInfo(builder, 0, builder.createString('eth0'), inputs, 0, 7);
+        const devices = fb.InstanceInfo.createDevicesVector(builder, [device]);
+        fb.InstanceInfo.startInstanceInfo(builder);
+        fb.InstanceInfo.addCpConfigs(builder, configs);
+        fb.InstanceInfo.addDevices(builder, devices);
+        reply(builder, fb.InstanceInfo.endInstanceInfo(builder));
+
+        const response = await inspect.inspect();
+        const [path, options] = vi.mocked(fetch).mock.calls[0];
+        expect(path).toBe('/api/controlplane.ynfb.v1.InspectService/Inspect');
+        expect(options?.headers).toMatchObject({ 'Content-Type': 'application/flatbuffers' });
+        expect(decodeInspectRequest(options?.body as Uint8Array)).toBeInstanceOf(fb.InspectRequest);
+        const instance = response.instanceInfo()!;
+        expect(instance.cpConfigsLength()).toBe(1);
+        const entry = instance.cpConfigs(0)!;
+        expect(entry.type()).toBe('acl');
+        expect(entry.name()).toBe('acl0');
+        expect(entry.generation()).toBe(value);
+        expect(instance.devicesLength()).toBe(1);
+        const port = instance.devices(0)!;
+        expect(port.index()).toBe(7);
+        expect(port.name()).toBe('eth0');
+        expect(port.outputPipelinesLength()).toBe(0);
+        expect(port.inputPipelinesLength()).toBe(1);
+        expect(port.inputPipelines(0)?.weight()).toBe(value);
     });
 
-    const stubInspectResponse = (body: unknown): void => {
-        vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
-            ok: true,
-            status: 200,
-            statusText: 'OK',
-            json: async () => body,
-        }));
-    };
-
-    it('filters cp_configs by the requested module type', async () => {
-        stubInspectResponse({
-            instance_info: {
-                cp_configs: [
-                    { type: 'acl', name: 'acl0' },
-                    { type: 'route', name: 'route0' },
-                ],
-            },
-        });
-        await expect(inventoryConfigNames('acl')).resolves.toEqual(['acl0']);
-    });
-
-    it('drops entries with a missing or empty name', async () => {
-        stubInspectResponse({
-            instance_info: {
-                cp_configs: [
-                    { type: 'acl', name: '' },
-                    { type: 'acl' },
-                    { type: 'acl', name: 'acl0' },
-                ],
-            },
-        });
-        await expect(inventoryConfigNames('acl')).resolves.toEqual(['acl0']);
-    });
-
-    it('returns an empty list when instance_info is absent', async () => {
-        stubInspectResponse({});
-        await expect(inventoryConfigNames('acl')).resolves.toEqual([]);
-    });
-
-    it('returns an empty list when cp_configs is absent', async () => {
-        stubInspectResponse({ instance_info: {} });
-        await expect(inventoryConfigNames('acl')).resolves.toEqual([]);
+    it('rejects a truncated reply before exposing the inventory', async () => {
+        respond(new Uint8Array([12, 0, 0, 0]));
+        await expect(inspect.inspect()).rejects.toThrow('Invalid FlatBuffers');
     });
 });
 
+describe('Shared-memory inventory', () => {
+    it('keeps named configurations of the requested module type in inventory order', async () => {
+        const builder = new Builder();
+        const acl = builder.createString('acl');
+        const configs = fb.InstanceInfo.createCpConfigsVector(builder, [
+            fb.CPConfigInfo.createCPConfigInfo(builder, acl, builder.createString('acl1'), 0n),
+            fb.CPConfigInfo.createCPConfigInfo(builder, builder.createString('route'), builder.createString('r0'), 0n),
+            fb.CPConfigInfo.createCPConfigInfo(builder, acl, builder.createString(''), 0n),
+            fb.CPConfigInfo.createCPConfigInfo(builder, acl, 0, 0n),
+            fb.CPConfigInfo.createCPConfigInfo(builder, acl, builder.createString('acl0'), 0n),
+        ]);
+        fb.InstanceInfo.startInstanceInfo(builder);
+        fb.InstanceInfo.addCpConfigs(builder, configs);
+        reply(builder, fb.InstanceInfo.endInstanceInfo(builder));
+        await expect(inventoryConfigNames('acl')).resolves.toEqual(['acl1', 'acl0']);
+    });
+
+    it('returns an empty list when the instance is absent', async () => {
+        reply(new Builder(), 0);
+        await expect(inventoryConfigNames('acl')).resolves.toEqual([]);
+    });
+
+    it('returns an empty list when the configuration vector is absent', async () => {
+        const builder = new Builder();
+        fb.InstanceInfo.startInstanceInfo(builder);
+        reply(builder, fb.InstanceInfo.endInstanceInfo(builder));
+        await expect(inventoryConfigNames('acl')).resolves.toEqual([]);
+    });
+});

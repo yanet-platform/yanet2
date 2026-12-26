@@ -3,24 +3,29 @@ package yanetsnap
 import (
 	"context"
 	"fmt"
+	"iter"
 	"slices"
 	"strings"
 
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 )
 
 // ReadInstance reads the registries a gateway serves now: the modules,
 // the configs, the functions, the pipelines, the agents and the devices.
-func ReadInstance(ctx context.Context, connection grpc.ClientConnInterface) (*ynpb.InstanceInfo, error) {
-	response, err := ynpb.NewInspectServiceClient(connection).Inspect(ctx, &ynpb.InspectRequest{})
+func ReadInstance(ctx context.Context, connection grpc.ClientConnInterface) (*ynfb.InstanceInfo, error) {
+	response, err := ynfb.NewInspectServiceClient(connection).Inspect(ctx, ynfb.NewInspectRequest())
 	if err != nil {
 		return nil, fmt.Errorf("read instance: %s", describeError(err))
 	}
-	return response.GetInstanceInfo(), nil
+	instance := response.InstanceInfo(nil)
+	if instance == nil {
+		return nil, fmt.Errorf("read instance: missing instance description")
+	}
+	return instance, nil
 }
 
 // CompareRegistries reports how the registries of two instances differ,
@@ -31,7 +36,7 @@ func ReadInstance(ctx context.Context, connection grpc.ClientConnInterface) (*yn
 // Compare reads every message. The objects except names, by the kind of
 // object and the name, are left out on both sides: what a replay reports
 // as not replayed is not reported again as a difference.
-func CompareRegistries(expected, actual *ynpb.InstanceInfo, except map[string]bool) []string {
+func CompareRegistries(expected, actual *ynfb.InstanceInfo, except map[string]bool) []string {
 	differences := []string{}
 	note := func(object, format string, args ...any) {
 		if !except[object] {
@@ -47,56 +52,58 @@ func CompareRegistries(expected, actual *ynpb.InstanceInfo, except map[string]bo
 	}
 
 	expectedConfigs, actualConfigs := map[string]bool{}, map[string]bool{}
-	for _, config := range expected.GetCpConfigs() {
-		expectedConfigs[config.GetType()+"/"+config.GetName()] = true
+	for config := range expected.AllCpConfigs() {
+		expectedConfigs[string(config.Type())+"/"+string(config.Name())] = true
 	}
-	for _, config := range actual.GetCpConfigs() {
-		actualConfigs[config.GetType()+"/"+config.GetName()] = true
+	for config := range actual.AllCpConfigs() {
+		actualConfigs[string(config.Type())+"/"+string(config.Name())] = true
 	}
 	compareNames("config", expectedConfigs, actualConfigs, note)
 
 	expectedFunctions, actualFunctions := map[string]bool{}, map[string]bool{}
-	for _, function := range expected.GetFunctions() {
-		expectedFunctions[function.GetName()] = true
+	for function := range expected.AllFunctions() {
+		expectedFunctions[string(function.Name())] = true
 	}
-	for _, function := range actual.GetFunctions() {
-		actualFunctions[function.GetName()] = true
+	for function := range actual.AllFunctions() {
+		actualFunctions[string(function.Name())] = true
 	}
 	compareNames("function", expectedFunctions, actualFunctions, note)
 
 	expectedPipelines, actualPipelines := map[string]bool{}, map[string]bool{}
-	for _, pipeline := range expected.GetPipelines() {
-		expectedPipelines[pipeline.GetName()] = true
+	for pipeline := range expected.AllPipelines() {
+		expectedPipelines[string(pipeline.Name())] = true
 	}
-	for _, pipeline := range actual.GetPipelines() {
-		actualPipelines[pipeline.GetName()] = true
+	for pipeline := range actual.AllPipelines() {
+		actualPipelines[string(pipeline.Name())] = true
 	}
 	compareNames("pipeline", expectedPipelines, actualPipelines, note)
 
-	expectedDevices, actualDevices := map[string]*ynpb.DeviceInfo{}, map[string]*ynpb.DeviceInfo{}
-	for _, device := range expected.GetDevices() {
-		expectedDevices[device.GetName()] = device
+	expectedDevices, actualDevices := map[string]ynfb.DeviceInfo{}, map[string]ynfb.DeviceInfo{}
+	for device := range expected.AllDevices() {
+		expectedDevices[string(device.Name())] = device
 	}
-	for _, device := range actual.GetDevices() {
-		actualDevices[device.GetName()] = device
+	for device := range actual.AllDevices() {
+		actualDevices[string(device.Name())] = device
 	}
 	for _, name := range sortedKeys(expectedDevices) {
 		captured := expectedDevices[name]
+		deviceType := string(captured.Type())
 		device, ok := actualDevices[name]
 		switch {
 		case !ok:
-			note("device "+captured.GetType()+"/"+name, "device %s/%s is missing", captured.GetType(), name)
-		case device.GetType() != captured.GetType() ||
+			note("device "+deviceType+"/"+name, "device %s/%s is missing", deviceType, name)
+		case string(device.Type()) != deviceType ||
 			describeBindings(device) != describeBindings(captured):
-			note("device "+captured.GetType()+"/"+name, "device %s/%s differs: snapshot %s %s, target %s %s",
-				captured.GetType(), name, captured.GetType(), describeBindings(captured),
-				device.GetType(), describeBindings(device))
+			note("device "+deviceType+"/"+name, "device %s/%s differs: snapshot %s %s, target %s %s",
+				deviceType, name, deviceType, describeBindings(captured),
+				string(device.Type()), describeBindings(device))
 		}
 	}
 	for _, name := range sortedKeys(actualDevices) {
 		if _, ok := expectedDevices[name]; !ok {
-			note("device "+actualDevices[name].GetType()+"/"+name, "device %s/%s is not in the snapshot",
-				actualDevices[name].GetType(), name)
+			device := actualDevices[name]
+			deviceType := string(device.Type())
+			note("device "+deviceType+"/"+name, "device %s/%s is not in the snapshot", deviceType, name)
 		}
 	}
 	return differences
@@ -122,10 +129,10 @@ func compareNames(
 	}
 }
 
-func moduleTypesOf(instance *ynpb.InstanceInfo) []string {
-	types := make([]string, 0, len(instance.GetDpModules()))
-	for _, module := range instance.GetDpModules() {
-		types = append(types, module.GetName())
+func moduleTypesOf(instance *ynfb.InstanceInfo) []string {
+	types := make([]string, 0, instance.DpModulesLength())
+	for module := range instance.AllDpModules() {
+		types = append(types, string(module.Name()))
 	}
 	slices.Sort(types)
 	return types
@@ -289,8 +296,8 @@ func sortedKeys[Value any](objects map[string]Value) []string {
 // for each one the capture missed.
 func indexConfigs(snapshot *Snapshot) map[string]*Config {
 	configs := map[string]*Config{}
-	for _, info := range snapshot.Instance.GetCpConfigs() {
-		configs[info.GetType()+"/"+info.GetName()] = nil
+	for info := range snapshot.Instance.AllCpConfigs() {
+		configs[string(info.Type())+"/"+string(info.Name())] = nil
 	}
 	for idx := range snapshot.Configs {
 		config := &snapshot.Configs[idx]
@@ -337,8 +344,9 @@ func indexFunctions(snapshot *Snapshot) map[string]proto.Message {
 		}
 	}
 	functions := map[string]proto.Message{}
-	for _, info := range snapshot.Instance.GetFunctions() {
-		functions[info.GetName()] = captured[info.GetName()]
+	for info := range snapshot.Instance.AllFunctions() {
+		name := string(info.Name())
+		functions[name] = captured[name]
 	}
 	return functions
 }
@@ -353,8 +361,9 @@ func indexPipelines(snapshot *Snapshot) map[string]proto.Message {
 		}
 	}
 	pipelines := map[string]proto.Message{}
-	for _, info := range snapshot.Instance.GetPipelines() {
-		pipelines[info.GetName()] = captured[info.GetName()]
+	for info := range snapshot.Instance.AllPipelines() {
+		name := string(info.Name())
+		pipelines[name] = captured[name]
 	}
 	return pipelines
 }
@@ -363,12 +372,12 @@ func indexPipelines(snapshot *Snapshot) map[string]proto.Message {
 // by type and name.
 func devicesInBoth(expected, actual *Snapshot) map[string]bool {
 	held := map[string]bool{}
-	for _, info := range actual.Instance.GetDevices() {
-		held[info.GetType()+"/"+info.GetName()] = true
+	for info := range actual.Instance.AllDevices() {
+		held[string(info.Type())+"/"+string(info.Name())] = true
 	}
 	both := map[string]bool{}
-	for _, info := range expected.Instance.GetDevices() {
-		if key := info.GetType() + "/" + info.GetName(); held[key] {
+	for info := range expected.Instance.AllDevices() {
+		if key := string(info.Type()) + "/" + string(info.Name()); held[key] {
 			both[key] = true
 		}
 	}
@@ -381,10 +390,11 @@ func devicesInBoth(expected, actual *Snapshot) map[string]bool {
 // device its read missed.
 func indexDeviceMessages(snapshot *Snapshot, devices map[string]bool) map[string]proto.Message {
 	messages := map[string]proto.Message{}
-	for _, info := range snapshot.Instance.GetDevices() {
-		key := info.GetType() + "/" + info.GetName()
-		if _, known := deviceKinds[info.GetType()]; known && devices[key] {
-			messages[key] = snapshot.DeviceResponse(info.GetType(), info.GetName())
+	for info := range snapshot.Instance.AllDevices() {
+		deviceType, name := string(info.Type()), string(info.Name())
+		key := deviceType + "/" + name
+		if _, known := deviceKinds[deviceType]; known && devices[key] {
+			messages[key] = snapshot.DeviceResponse(deviceType, name)
 		}
 	}
 	return messages
@@ -395,10 +405,11 @@ func indexDeviceMessages(snapshot *Snapshot, devices map[string]bool) map[string
 // frames it missed.
 func indexFrames(snapshot *Snapshot, devices map[string]bool) map[string]proto.Message {
 	messages := map[string]proto.Message{}
-	for _, info := range snapshot.Instance.GetDevices() {
-		key := info.GetType() + "/" + info.GetName()
-		if kind, known := deviceKinds[info.GetType()]; known && kind.NewFrames != nil && devices[key] {
-			messages[key] = snapshot.FramesResponse(info.GetType(), info.GetName())
+	for info := range snapshot.Instance.AllDevices() {
+		deviceType, name := string(info.Type()), string(info.Name())
+		key := deviceType + "/" + name
+		if kind, known := deviceKinds[deviceType]; known && kind.NewFrames != nil && devices[key] {
+			messages[key] = snapshot.FramesResponse(deviceType, name)
 		}
 	}
 	return messages
@@ -473,24 +484,24 @@ func listed(snapshot *Snapshot, class string) bool {
 // which is what a replay restores; the registry index is the target's own.
 func indexDevices(snapshot *Snapshot) map[string]string {
 	devices := map[string]string{}
-	for _, info := range snapshot.Instance.GetDevices() {
-		devices[info.GetType()+"/"+info.GetName()] = describeBindings(info)
+	for info := range snapshot.Instance.AllDevices() {
+		devices[string(info.Type())+"/"+string(info.Name())] = describeBindings(info)
 	}
 	return devices
 }
 
-func describeBindings(info *ynpb.DeviceInfo) string {
+func describeBindings(info ynfb.DeviceInfo) string {
 	return fmt.Sprintf(
 		"in [%s] out [%s]",
-		describePipelines(info.GetInputPipelines()),
-		describePipelines(info.GetOutputPipelines()),
+		describePipelines(info.AllInputPipelines()),
+		describePipelines(info.AllOutputPipelines()),
 	)
 }
 
-func describePipelines(pipelines []*ynpb.DevicePipelineInfo) string {
-	names := make([]string, 0, len(pipelines))
-	for _, pipeline := range pipelines {
-		names = append(names, fmt.Sprintf("%s:%d", pipeline.GetName(), pipeline.GetWeight()))
+func describePipelines(pipelines iter.Seq[ynfb.DevicePipelineInfo]) string {
+	var names []string
+	for pipeline := range pipelines {
+		names = append(names, fmt.Sprintf("%s:%d", pipeline.Name(), pipeline.Weight()))
 	}
 	return strings.Join(names, ", ")
 }

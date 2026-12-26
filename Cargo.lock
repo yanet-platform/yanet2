@@ -611,6 +611,7 @@ checksum = "2b0b29c95a6f9bbe80ede8bc6954f7d58185a9efa2b6de5d37f5fc4234c52a60"
 dependencies = [
  "bitflags",
  "rustc_version",
+ "serde",
 ]
 
 [[package]]
@@ -2879,11 +2880,14 @@ version = "0.8.0"
 dependencies = [
  "bytesize",
  "clap",
+ "flatbuffers 26.12.11",
+ "serde",
+ "serde_json",
  "tonic",
  "unicode-segmentation",
  "unicode-width",
  "yanet-cli",
- "yanet-ynpb",
+ "yanet-cli-build",
 ]
 
 [[package]]

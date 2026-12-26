@@ -1,8 +1,8 @@
 import React from 'react';
 
 export interface MemoryBarProps {
-    used: number;
-    limit: number;
+    used: bigint;
+    limit: bigint;
     height?: number;
     cells?: number;
     color?: string;
@@ -18,7 +18,7 @@ export const MemoryBar: React.FC<MemoryBarProps> = ({
     color = 'var(--iv-accent)',
     muted = 'var(--iv-faint)',
 }) => {
-    const pct = limit > 0 ? Math.min(1, used / limit) : 0;
+    const pct = limit > 0n ? Math.min(1, Number(used) / Number(limit)) : 0;
     const lit = Math.round(pct * cells);
     const fill =
         pct > 0.9

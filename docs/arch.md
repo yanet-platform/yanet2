@@ -56,6 +56,19 @@ Run `ync common logging show` to check the current level. The wire values
 remain `DEBUG = -1`, `INFO = 0`, `WARN = 3` and `ERROR = 4`. Omitting the
 level in an update selects `INFO`.
 
+## Upgrading inspection clients
+
+Upgrade the control plane, CLI, web UI and snapshot tools together.
+In access policies and external clients, replace
+`controlplane.ynpb.v1.InspectService` with `controlplane.ynfb.v1.InspectService`.
+The [Inspect RPC](../controlplane/ynfb/v1/inspect.fbs) requires
+`application/grpc+flatbuffers` over gRPC and `application/flatbuffers` over HTTP.
+Use `ync inspect --memory` to check the configuration and allocator statistics.
+
+Capture a new [snapshot](../tools/README.md) before replay. The updated
+tools read the full binary response from `instance.fb`. For rollback, keep
+the previous snapshots with their matching tools.
+
 ## Rebuilding Go clients
 
 When rebuilding an existing checkout, remove the obsolete Go bindings
@@ -66,6 +79,7 @@ code that imports the old client.
 rm -f controlplane/ynpb/v1/gateway.pb.go controlplane/ynpb/v1/gateway_grpc.pb.go
 rm -f controlplane/ynpb/v1/auth.pb.go controlplane/ynpb/v1/auth_grpc.pb.go
 rm -f controlplane/ynpb/v1/logging.pb.go controlplane/ynpb/v1/logging_grpc.pb.go
+rm -f controlplane/ynpb/v1/inspect.pb.go controlplane/ynpb/v1/inspect_grpc.pb.go
 make proto-go flatbuffers-go
 ```
 

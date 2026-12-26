@@ -11,12 +11,14 @@ import (
 	"google.golang.org/grpc/status"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	plainpb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
 	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
 	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
+	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
 )
 
@@ -27,10 +29,10 @@ import (
 func Test_Restore_LeavesADeviceWithoutACapturedConfiguration(t *testing.T) {
 	// The port is captured as binding a pipeline, but its configuration
 	// was missed, so nothing says which one.
-	instance := &ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{
-		Devices: []*ynpb.DeviceInfo{{
+	instance := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
+		Devices: []*ynfb.DeviceInfoT{{
 			Type: "plain", Name: "port0", Index: 0,
-			InputPipelines: []*ynpb.DevicePipelineInfo{{Name: "in", Weight: 1}},
+			InputPipelines: []*ynfb.DevicePipelineInfoT{{Name: "in", Weight: 1}},
 		}},
 	}}
 	snapshot := writeSnapshot(t, instance, nil)
@@ -49,8 +51,8 @@ func Test_Restore_LeavesADeviceWithoutACapturedConfiguration(t *testing.T) {
 // replayed with the reason and is not written: bound without its frames,
 // it would run another traffic than the one captured.
 func Test_Restore_LeavesAGeneratorWithoutCapturedFrames(t *testing.T) {
-	instance := &ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{
-		Devices: []*ynpb.DeviceInfo{{Type: "trafgen", Name: "tg0", Index: 0}},
+	instance := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
+		Devices: []*ynfb.DeviceInfoT{{Type: "trafgen", Name: "tg0", Index: 0}},
 	}}
 	reason := "the gateway returns only the first frames of the generator"
 	snapshot := writeSnapshot(t, instance, func(writer *yanetsnap.Writer) {
@@ -113,8 +115,8 @@ func (m *fakeTrafgen) SetRate(
 // fresh target: an empty read is a captured state, where a missed one
 // leaves the generator out.
 func Test_Restore_ReplaysAGeneratorHoldingNoFrame(t *testing.T) {
-	instance := &ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{
-		Devices: []*ynpb.DeviceInfo{{Type: "trafgen", Name: "tg0", Index: 0}},
+	instance := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
+		Devices: []*ynfb.DeviceInfoT{{Type: "trafgen", Name: "tg0", Index: 0}},
 	}}
 	snapshot := writeSnapshot(t, instance, func(writer *yanetsnap.Writer) {
 		require.NoError(t, writer.Capture(yanetsnap.Entry{
@@ -145,11 +147,11 @@ func Test_Restore_ReplaysAGeneratorHoldingNoFrame(t *testing.T) {
 // functions, pipelines and devices), a generator its guard refuses among
 // them, reporting each failure.
 func Test_Restore_KeepGoing_AttemptsEveryObject(t *testing.T) {
-	instance := &ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{
-		CpConfigs: []*ynpb.CPConfigInfo{{Type: "forward", Name: "a0"}, {Type: "forward", Name: "a1"}},
-		Functions: []*ynpb.FunctionInfo{{Name: "fn:one"}, {Name: "fn:two"}},
-		Pipelines: []*ynpb.PipelineInfo{{Name: "in"}, {Name: "out"}},
-		Devices: []*ynpb.DeviceInfo{
+	instance := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
+		CpConfigs: []*ynfb.CPConfigInfoT{{Type: "forward", Name: "a0"}, {Type: "forward", Name: "a1"}},
+		Functions: []*ynfb.FunctionInfoT{{Name: "fn:one"}, {Name: "fn:two"}},
+		Pipelines: []*ynfb.PipelineInfoT{{Name: "in"}, {Name: "out"}},
+		Devices: []*ynfb.DeviceInfoT{
 			{Type: "plain", Name: "port0", Index: 0},
 			{Type: "plain", Name: "port1", Index: 1},
 			{Type: "trafgen", Name: "tg0", Index: 2},
@@ -270,7 +272,7 @@ func Test_Restore_KeepGoing_AttemptsEveryObject(t *testing.T) {
 // manifest and loads the snapshot.
 func writeSnapshot(
 	t *testing.T,
-	instance *ynpb.InspectResponse,
+	instance *ynfb.InspectResponseT,
 	add func(*yanetsnap.Writer),
 ) *yanetsnap.Snapshot {
 	t.Helper()
@@ -278,8 +280,7 @@ func writeSnapshot(
 	directory := t.TempDir()
 	writer, err := yanetsnap.NewWriter(directory, "test")
 	require.NoError(t, err)
-	instanceEntry := yanetsnap.Entry{Kind: yanetsnap.KindInstance, Path: "instance.json"}
-	require.NoError(t, writer.Capture(instanceEntry, instance))
+	snaptest.CaptureInstance(t, writer, instance)
 	if add != nil {
 		add(writer)
 	}

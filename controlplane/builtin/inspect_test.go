@@ -9,16 +9,14 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 
-	"github.com/yanet-platform/yanet2/controlplane/builtin"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 )
 
 // Test_Inspect_Inspect_ReportsDevicesWithPipelines verifies that device
@@ -44,32 +42,28 @@ func Test_Inspect_Inspect_ReportsDevicesWithPipelines(t *testing.T) {
 		devicesToPublish = append(devicesToPublish, device)
 	}
 	require.NoError(t, cpconfig.UpdateDevices(instance, devicesToPublish, deliver))
-	service := builtin.NewInspect(instance)
+	client := ynfb.NewInspectServiceClient(topologyClient(t, dataplane))
 
-	response, err := service.Inspect(t.Context(), &ynpb.InspectRequest{})
+	response, err := client.Inspect(t.Context(), ynfb.NewInspectRequest())
 	require.NoError(t, err)
 
-	want := []*ynpb.DeviceInfo{
+	want := []*ynfb.DeviceInfoT{
 		{
 			Type:            "plain",
 			Name:            "d0",
 			Index:           0,
-			InputPipelines:  []*ynpb.DevicePipelineInfo{},
-			OutputPipelines: []*ynpb.DevicePipelineInfo{},
+			InputPipelines:  []*ynfb.DevicePipelineInfoT{},
+			OutputPipelines: []*ynfb.DevicePipelineInfoT{},
 		},
 		{
 			Type:            "plain",
 			Name:            "extra",
 			Index:           1,
-			InputPipelines:  []*ynpb.DevicePipelineInfo{{Name: "in", Weight: 3}},
-			OutputPipelines: []*ynpb.DevicePipelineInfo{{Name: "out", Weight: 1}},
+			InputPipelines:  []*ynfb.DevicePipelineInfoT{{Name: "in", Weight: 3}},
+			OutputPipelines: []*ynfb.DevicePipelineInfoT{{Name: "out", Weight: 1}},
 		},
 	}
-	devices := response.GetInstanceInfo().GetDevices()
-	require.Len(t, devices, len(want))
-	for idx := range want {
-		require.True(t, proto.Equal(want[idx], devices[idx]), "device %d: %v", idx, devices[idx])
-	}
+	require.Equal(t, want, response.InstanceInfo(nil).UnPack().Devices)
 }
 
 // newInspectDataplane returns one plain device with blackhole loaded.
@@ -86,25 +80,25 @@ func newInspectDataplane(t *testing.T) *nativetest.Dataplane {
 // metadata and allocator classes, and leaves no generation reference behind.
 func Test_Inspect_EmptyReleasesPin(t *testing.T) {
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{Modules: []string{"blackhole"}})
-	service := builtin.NewInspect(dataplane.Instance())
-	response, err := requireReadReleasesPin(t, dataplane, func() (*ynpb.InspectResponse, error) {
-		return service.Inspect(t.Context(), &ynpb.InspectRequest{})
+	client := ynfb.NewInspectServiceClient(topologyClient(t, dataplane))
+	response, err := requireReadReleasesPin(t, dataplane, func() (*ynfb.InspectResponse, error) {
+		return client.Inspect(t.Context(), ynfb.NewInspectRequest())
 	})
 	require.NoError(t, err)
-	info := response.GetInstanceInfo()
-	require.Zero(t, info.GetInstanceIdx())
-	require.Zero(t, info.GetNumaIdx())
-	require.Len(t, info.GetDpModules(), 1)
-	require.Equal(t, "blackhole", info.GetDpModules()[0].GetName())
-	require.Empty(t, info.GetCpConfigs())
-	require.Empty(t, info.GetFunctions())
-	require.Empty(t, info.GetPipelines())
-	require.Empty(t, info.GetDevices())
-	require.Empty(t, info.GetAgents())
-	require.NotEmpty(t, info.GetCpMemory().GetMemoryTree())
-	require.Equal(t, uint32(math.MaxUint32), info.GetCpMemory().GetMemoryTree()[0].GetParentIdx())
-	require.Equal(t, info.GetCpAllocator().GetFreeBytes(), info.GetCpMemory().GetFreeBytes())
-	requireAllocatorInfo(t, dataplane.Instance().CPAllocatorStats(), info.GetCpAllocator())
+	info := response.InstanceInfo(nil).UnPack()
+	require.Zero(t, info.InstanceIdx)
+	require.Zero(t, info.NumaIdx)
+	require.Len(t, info.DpModules, 1)
+	require.Equal(t, "blackhole", info.DpModules[0].Name)
+	require.Empty(t, info.CpConfigs)
+	require.Empty(t, info.Functions)
+	require.Empty(t, info.Pipelines)
+	require.Empty(t, info.Devices)
+	require.Empty(t, info.Agents)
+	require.NotEmpty(t, info.CpMemory.MemoryTree)
+	require.Equal(t, uint32(math.MaxUint32), info.CpMemory.MemoryTree[0].ParentIdx)
+	require.Equal(t, info.CpAllocator.FreeBytes, info.CpMemory.FreeBytes)
+	requireAllocatorInfo(t, dataplane.Instance().CPAllocatorStats(), info.CpAllocator)
 }
 
 // Test_Inspect_ConfigurationAndMemory verifies that published values and memory
@@ -122,7 +116,7 @@ func Test_Inspect_ConfigurationAndMemory(t *testing.T) {
 	shmalloc.ContextFree(&owner.Agent.MemoryContext, block, 37)
 	module, err := cpconfig.NewBlackhole(owner, "drop")
 	require.NoError(t, err)
-	module.Gen = 7
+	module.Gen = 1<<54 + 7
 	require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{module}, deliver))
 	functions := []cpconfig.FunctionConfig{{
 		Name: "function",
@@ -132,42 +126,41 @@ func Test_Inspect_ConfigurationAndMemory(t *testing.T) {
 	}}
 	require.NoError(t, cpconfig.UpdateFunctions(instance, functions, deliver))
 	require.NoError(t, cpconfig.UpdatePipelines(instance, []cpconfig.PipelineConfig{{Name: "pipeline", Functions: []string{"function"}}}, deliver))
-	service := builtin.NewInspect(instance)
-	response, err := requireReadReleasesPin(t, dataplane, func() (*ynpb.InspectResponse, error) {
-		return service.Inspect(t.Context(), &ynpb.InspectRequest{})
+	client := ynfb.NewInspectServiceClient(topologyClient(t, dataplane))
+	response, err := requireReadReleasesPin(t, dataplane, func() (*ynfb.InspectResponse, error) {
+		return client.Inspect(t.Context(), ynfb.NewInspectRequest())
 	})
 	require.NoError(t, err)
-	info := response.GetInstanceInfo()
-	require.Len(t, info.GetCpConfigs(), 1)
-	require.True(t, proto.Equal(&ynpb.CPConfigInfo{Type: "blackhole", Name: "drop", Generation: module.Gen}, info.GetCpConfigs()[0]))
-	require.Len(t, info.GetFunctions(), 1)
-	expectedFunction := &ynpb.FunctionInfo{Name: "function", Chains: []*ynpb.FunctionChainInfo{{
-		Name: "chain", Weight: 3, Modules: []*ynpb.ChainModuleInfo{{Type: "blackhole", Name: "drop"}},
+	info := response.InstanceInfo(nil).UnPack()
+	require.Len(t, info.CpConfigs, 1)
+	require.Equal(t, &ynfb.CPConfigInfoT{Type: "blackhole", Name: "drop", Generation: module.Gen}, info.CpConfigs[0])
+	require.Len(t, info.Functions, 1)
+	expectedFunction := &ynfb.FunctionInfoT{Name: "function", Chains: []*ynfb.FunctionChainInfoT{{
+		Name: "chain", Weight: 3, Modules: []*ynfb.ChainModuleInfoT{{Type: "blackhole", Name: "drop"}},
 	}}}
-	require.True(t, proto.Equal(expectedFunction, info.GetFunctions()[0]))
-	require.Len(t, info.GetPipelines(), 1)
-	require.True(t, proto.Equal(&ynpb.PipelineInfo{Name: "pipeline", Functions: []string{"function"}}, info.GetPipelines()[0]))
-	require.Len(t, info.GetAgents(), 1)
-	require.Equal(t, "inspect", info.GetAgents()[0].GetName())
-	require.Len(t, info.GetAgents()[0].GetInstances(), 1)
-	attachment := info.GetAgents()[0].GetInstances()[0]
-	require.Equal(t, uint32(owner.Agent.Pid), attachment.GetPid())
-	require.Equal(t, owner.Agent.MemoryLimit, attachment.GetMemoryLimit())
-	require.Equal(t, owner.Agent.Gen, attachment.GetGeneration())
-	require.Equal(t, attachment.GetAllocator().GetFreeBytes(), attachment.GetFreeBytes())
-	requireAllocatorInfo(t, instance.AgentMemory()[0].Instances[0].Allocator, attachment.GetAllocator())
-	root := attachment.GetMemoryTree()[0]
-	require.NotZero(t, root.GetBfreeCount())
-	require.NotZero(t, root.GetBfreeSize())
-	require.Equal(t, "inspect", root.GetName())
-	require.Equal(t, uint32(math.MaxUint32), root.GetParentIdx())
-	require.Equal(t, atomic.LoadUint64(&owner.Agent.MemoryContext.BallocCount), root.GetBallocCount())
-	require.Equal(t, atomic.LoadUint64(&owner.Agent.MemoryContext.BfreeCount), root.GetBfreeCount())
-	require.Equal(t, atomic.LoadUint64(&owner.Agent.MemoryContext.BallocSize), root.GetBallocSize())
-	require.Equal(t, atomic.LoadUint64(&owner.Agent.MemoryContext.BfreeSize), root.GetBfreeSize())
-	copied := proto.Clone(response)
+	require.Equal(t, expectedFunction, info.Functions[0])
+	require.Len(t, info.Pipelines, 1)
+	require.Equal(t, &ynfb.PipelineInfoT{Name: "pipeline", Functions: []string{"function"}}, info.Pipelines[0])
+	require.Len(t, info.Agents, 1)
+	require.Equal(t, "inspect", info.Agents[0].Name)
+	require.Len(t, info.Agents[0].Instances, 1)
+	attachment := info.Agents[0].Instances[0]
+	require.Equal(t, uint32(owner.Agent.Pid), attachment.Pid)
+	require.Equal(t, owner.Agent.MemoryLimit, attachment.MemoryLimit)
+	require.Equal(t, owner.Agent.Gen, attachment.Generation)
+	require.Equal(t, attachment.Allocator.FreeBytes, attachment.FreeBytes)
+	requireAllocatorInfo(t, instance.AgentMemory()[0].Instances[0].Allocator, attachment.Allocator)
+	root := attachment.MemoryTree[0]
+	require.NotZero(t, root.BfreeCount)
+	require.NotZero(t, root.BfreeSize)
+	require.Equal(t, "inspect", root.Name)
+	require.Equal(t, uint32(math.MaxUint32), root.ParentIdx)
+	require.Equal(t, atomic.LoadUint64(&owner.Agent.MemoryContext.BallocCount), root.BallocCount)
+	require.Equal(t, atomic.LoadUint64(&owner.Agent.MemoryContext.BfreeCount), root.BfreeCount)
+	require.Equal(t, atomic.LoadUint64(&owner.Agent.MemoryContext.BallocSize), root.BallocSize)
+	require.Equal(t, atomic.LoadUint64(&owner.Agent.MemoryContext.BfreeSize), root.BfreeSize)
 	require.NoError(t, cpconfig.UpdatePipelines(instance, []cpconfig.PipelineConfig{{Name: "pipeline"}}, deliver))
-	require.True(t, proto.Equal(copied, response))
+	require.Equal(t, info, response.InstanceInfo(nil).UnPack())
 }
 
 // Test_Inspect_PinRefusalIsInternal verifies that an invalid generation is
@@ -181,26 +174,26 @@ func Test_Inspect_PinRefusalIsInternal(t *testing.T) {
 	references := atomic.LoadUint64(&outside.Refcnt)
 	instance.Cp.CpConfigGen.Set(outside)
 	defer instance.Cp.CpConfigGen.Set(original)
-	service := builtin.NewInspect(instance)
+	client := ynfb.NewInspectServiceClient(topologyClient(t, dataplane))
 	for range 2 {
-		response, err := service.Inspect(t.Context(), &ynpb.InspectRequest{})
+		response, err := client.Inspect(t.Context(), ynfb.NewInspectRequest())
 		require.Nil(t, response)
 		require.Equal(t, codes.Internal, status.Code(err))
 		require.Equal(t, references, atomic.LoadUint64(&outside.Refcnt))
 	}
 	instance.Cp.CpConfigGen.Set(original)
-	_, err := service.Inspect(t.Context(), &ynpb.InspectRequest{})
+	_, err := client.Inspect(t.Context(), ynfb.NewInspectRequest())
 	require.NoError(t, err)
 }
 
-// requireAllocatorInfo checks every field crossing the protobuf boundary.
-func requireAllocatorInfo(t *testing.T, expected zone.AllocatorStats, actual *ynpb.AllocatorInfo) {
+// requireAllocatorInfo checks every field crossing the wire.
+func requireAllocatorInfo(t *testing.T, expected zone.AllocatorStats, actual *ynfb.AllocatorInfoT) {
 	t.Helper()
-	require.Equal(t, expected.FreeBytes, actual.GetFreeBytes())
-	require.Equal(t, expected.LargestFreeBlockBytes, actual.GetLargestFreeBlockBytes())
-	require.Len(t, actual.GetPools(), len(expected.Pools))
+	require.Equal(t, expected.FreeBytes, actual.FreeBytes)
+	require.Equal(t, expected.LargestFreeBlockBytes, actual.LargestFreeBlockBytes)
+	require.Len(t, actual.Pools, len(expected.Pools))
 	for idx, pool := range expected.Pools {
-		require.Equal(t, pool.BlockSizeBytes, actual.GetPools()[idx].GetBlockSizeBytes())
-		require.Equal(t, pool.FreeBlocks, actual.GetPools()[idx].GetFreeBlocks())
+		require.Equal(t, pool.BlockSizeBytes, actual.Pools[idx].BlockSizeBytes)
+		require.Equal(t, pool.FreeBlocks, actual.Pools[idx].FreeBlocks)
 	}
 }

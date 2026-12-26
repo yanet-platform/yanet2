@@ -25,17 +25,18 @@ import (
 	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
+	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
 )
 
 // fakeInspect answers the instance description a capture starts with.
 type fakeInspect struct {
-	ynpb.UnimplementedInspectServiceServer
-	response *ynpb.InspectResponse
+	ynfb.UnimplementedInspectServiceServer
+	response *ynfb.InspectResponseT
 }
 
-func (m *fakeInspect) Inspect(ctx context.Context, request *ynpb.InspectRequest) (*ynpb.InspectResponse, error) {
-	return m.response, nil
+func (m *fakeInspect) Inspect(ctx context.Context, request *ynfb.InspectRequest) (*xgrpc.FlatBuffer[ynfb.InspectResponse], error) {
+	return xgrpc.WrapFlatBuffer[ynfb.InspectResponse](snaptest.Inspect(m.response)), nil
 }
 
 // fakeFunctions returns one function, named as it is asked.
@@ -155,14 +156,14 @@ func (m *fakeRings) ListRings(
 // method it does not serve. It returns a connection to the server.
 func dialFake(
 	t *testing.T,
-	inspected *ynpb.InspectResponse,
+	inspected *ynfb.InspectResponseT,
 	services ...func(*grpc.Server),
 ) *grpc.ClientConn {
 	t.Helper()
 
 	builtin := []func(*grpc.Server){
 		func(server *grpc.Server) {
-			ynpb.RegisterInspectServiceServer(server, &fakeInspect{response: inspected})
+			ynfb.RegisterInspectServiceServer(server, &fakeInspect{response: inspected})
 		},
 		func(server *grpc.Server) { ynpb.RegisterFunctionServiceServer(server, &fakeFunctions{}) },
 		func(server *grpc.Server) { plainpb.RegisterDevicePlainServiceServer(server, &fakePorts{}) },
@@ -214,7 +215,7 @@ func dialServices(
 // snapshot and the problems the capture reported.
 func captureFrom(
 	t *testing.T,
-	inspected *ynpb.InspectResponse,
+	inspected *ynfb.InspectResponseT,
 	services ...func(*grpc.Server),
 ) (*yanetsnap.Snapshot, []string) {
 	t.Helper()
@@ -250,10 +251,10 @@ func linesStartingWith(lines []string, prefix string) []string {
 // reason in place of the file, the capture is marked incomplete, and the
 // objects before it and after it are captured all the same.
 func Test_Dump_RecordsWhatItCouldNotRead(t *testing.T) {
-	inspected := &ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{
-		Functions: []*ynpb.FunctionInfo{{Name: "fn:route"}},
-		Pipelines: []*ynpb.PipelineInfo{{Name: "in"}},
-		Devices:   []*ynpb.DeviceInfo{{Type: "plain", Name: "port0", Index: 0}},
+	inspected := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
+		Functions: []*ynfb.FunctionInfoT{{Name: "fn:route"}},
+		Pipelines: []*ynfb.PipelineInfoT{{Name: "in"}},
+		Devices:   []*ynfb.DeviceInfoT{{Type: "plain", Name: "port0", Index: 0}},
 	}}
 	snapshot, problems := captureFrom(t, inspected)
 
@@ -281,10 +282,28 @@ func Test_Dump_RecordsWhatItCouldNotRead(t *testing.T) {
 	require.Len(t, snapshot.Devices, 1)
 }
 
+// Test_Dump_CapturesInstance verifies that the complete wire response survives
+// capture, including 64-bit counters outside the registry view used for replay.
+func Test_Dump_CapturesInstance(t *testing.T) {
+	inspected := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
+		InstanceIdx: 3,
+		CpMemory:    &ynfb.CPMemoryInfoT{FreeBytes: 1<<60 + 7},
+	}}
+	snapshot, problems := captureFrom(t, inspected)
+	require.Empty(t, problems)
+	require.Equal(t, yanetsnap.Entry{
+		Kind: yanetsnap.KindInstance, Path: "instance.fb",
+		Service: ynfb.InspectService_ServiceDesc.ServiceName, Method: "Inspect",
+	}, snapshot.Manifest.Files[0])
+	require.Equal(t, uint32(3), snapshot.Instance.InstanceIdx())
+	require.Equal(t, uint64(1<<60+7), snapshot.Instance.CpMemory(nil).FreeBytes())
+	require.Equal(t, snaptest.Inspect(inspected), snapshot.Instance.Table().Bytes)
+}
+
 // Test_Dump_CapturesServiceRegistry verifies that the manifest points to a
 // binary listing with the backend the gateway returned.
 func Test_Dump_CapturesServiceRegistry(t *testing.T) {
-	snapshot, _ := captureFrom(t, &ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{}})
+	snapshot, _ := captureFrom(t, &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{}})
 	var services []yanetsnap.Entry
 	for _, entry := range snapshot.Manifest.Files {
 		if entry.Kind == yanetsnap.KindServices {
@@ -307,8 +326,8 @@ func Test_Dump_CapturesServiceRegistry(t *testing.T) {
 // pipeline is captured with its empty bindings and loads back bound to
 // nothing: the document keeps a message that is set and empty.
 func Test_Dump_CapturesAnUnboundDevice(t *testing.T) {
-	inspected := &ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{
-		Devices: []*ynpb.DeviceInfo{{Type: "plain", Name: "port0", Index: 0}},
+	inspected := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
+		Devices: []*ynfb.DeviceInfoT{{Type: "plain", Name: "port0", Index: 0}},
 	}}
 	snapshot, _ := captureFrom(t, inspected)
 
@@ -328,7 +347,7 @@ func Test_Dump_CapturesAnUnboundDevice(t *testing.T) {
 // incomplete: a gateway that holds none and a gateway that could not be
 // read must not load the same.
 func Test_Dump_RecordsAClassItCouldNotList(t *testing.T) {
-	inspected := &ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{}}
+	inspected := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{}}
 	refusal := status.Error(codes.Unavailable, "away")
 	cases := []struct {
 		name     string
@@ -366,7 +385,7 @@ func Test_Dump_RecordsAClassItCouldNotList(t *testing.T) {
 			require.Equal(t, []string{tc.want}, snapshot.Missed())
 			require.Equal(t, []yanetsnap.ListingMiss{{Class: tc.name, Reason: "Unavailable: away"}},
 				snapshot.ListingMisses)
-			empty := &yanetsnap.Snapshot{Instance: &ynpb.InstanceInfo{}}
+			empty := &yanetsnap.Snapshot{Instance: snaptest.Instance(&ynfb.InstanceInfoT{})}
 			require.Equal(t, []string{tc.name + " were not captured: Unavailable: away"},
 				yanetsnap.Compare(snapshot, empty, yanetsnap.CompareOptions{Messages: true}))
 			require.Equal(t, []string{tc.name + " could not be listed on the target: Unavailable: away"},
@@ -383,8 +402,8 @@ func Test_Dump_RecordsAClassItCouldNotList(t *testing.T) {
 func Test_Dump_KeepsTwoObjectsWhoseNamesEscapeAlike(t *testing.T) {
 	escaped := yanetsnap.ObjectPath(yanetsnap.KindConfig, "forward", "a/b")
 	literal := strings.TrimSuffix(strings.TrimPrefix(escaped, "configs/forward/"), ".json")
-	inspected := &ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{
-		CpConfigs: []*ynpb.CPConfigInfo{{Type: "forward", Name: "a/b"}, {Type: "forward", Name: literal}},
+	inspected := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
+		CpConfigs: []*ynfb.CPConfigInfoT{{Type: "forward", Name: "a/b"}, {Type: "forward", Name: literal}},
 	}}
 
 	snapshot, problems := captureFrom(t, inspected, func(server *grpc.Server) {
@@ -417,7 +436,7 @@ func Test_Dump_KeepsTwoObjectsWhoseNamesEscapeAlike(t *testing.T) {
 // refuses it and a comparison reports the map, where one left out would
 // pass for a gateway that holds none.
 func Test_Dump_NamesAMapItCouldNotRead(t *testing.T) {
-	inspected := &ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{}}
+	inspected := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{}}
 	snapshot, _ := captureFrom(t, inspected, func(server *grpc.Server) {
 		fwstatemappb.RegisterFWStateMapServiceServer(server, &fakeMaps{
 			listed: &fwstatemappb.ListMapsResponse{
@@ -430,7 +449,7 @@ func Test_Dump_NamesAMapItCouldNotRead(t *testing.T) {
 
 	require.Empty(t, snapshot.Maps)
 	require.Equal(t, []string{"fwstatemap fw9: Unavailable: away"}, snapshot.Missed())
-	empty := &yanetsnap.Snapshot{Instance: &ynpb.InstanceInfo{}}
+	empty := &yanetsnap.Snapshot{Instance: snaptest.Instance(&ynfb.InstanceInfoT{})}
 	// Nothing vouches for a map the capture could not read: a gateway that
 	// holds none does not match the snapshot.
 	require.Equal(t, []string{"fwstate map fw9 is missing"},
@@ -446,7 +465,7 @@ func Test_Dump_NamesAMapItCouldNotRead(t *testing.T) {
 // service at all. Any other refusal is a problem of the capture and marks
 // it incomplete.
 func Test_Dump_TellsAnUnservedServiceFromARefusedRead(t *testing.T) {
-	inspected := &ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{}}
+	inspected := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{}}
 	unregistered := metadata.Pairs("x-yanet-error-reason", "service-unregistered")
 	cases := []struct {
 		name     string

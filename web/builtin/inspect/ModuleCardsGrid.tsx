@@ -19,7 +19,7 @@ export interface ModuleCardsChrome {
     gridClass: string;
     cardClass: string;
     dotClass: string;
-    memUsedStyle: (used: number) => React.CSSProperties;
+    memUsedStyle: (used: bigint) => React.CSSProperties;
     memLimitClass?: string;
     memLimitStyle?: React.CSSProperties;
 }
@@ -43,7 +43,6 @@ const gridTemplateColumns = (moduleCount: number): string =>
 /** Shared module-card grid renderer used by ModuleStrip and DataplaneModules. */
 export const ModuleCardsGrid: React.FC<ModuleCardsGridProps> = ({ instance, usage, chrome }) => {
     const navigate = useNavigate();
-    const modules = instance.dp_modules ?? [];
     const moduleData = useModuleCards(instance);
 
     return (
@@ -52,7 +51,7 @@ export const ModuleCardsGrid: React.FC<ModuleCardsGridProps> = ({ instance, usag
                 <span className={chrome.labelClass}>
                     DATAPLANE MODULES{' '}
                     <span className={chrome.countClass} style={chrome.countStyle}>
-                        {modules.length}
+                        {moduleData.length}
                     </span>
                 </span>
                 <span className={chrome.legendClass}>
@@ -64,7 +63,7 @@ export const ModuleCardsGrid: React.FC<ModuleCardsGridProps> = ({ instance, usag
             </div>
             <div
                 className={chrome.gridClass}
-                style={{ gridTemplateColumns: gridTemplateColumns(modules.length) }}
+                style={{ gridTemplateColumns: gridTemplateColumns(moduleData.length) }}
             >
                 {moduleData.map((m) => {
                     const href = getModuleRoute(m.name);

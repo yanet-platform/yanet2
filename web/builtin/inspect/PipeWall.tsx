@@ -5,48 +5,41 @@ import { PipelineRow } from './PipelineRow';
 
 export interface PipeWallProps {
     instance: InstanceInfo;
+    deviceNames: string[];
+    pipelineNames: string[];
 }
 
 /** Vertical list of pipeline rows with traffic rates and sparklines. */
-export const PipeWall: React.FC<PipeWallProps> = ({ instance }) => {
-    const devices = instance.devices ?? [];
-    const pipelines = instance.pipelines ?? [];
-
-    const deviceNames = useMemo(
-        () => devices.map((d, idx) => d.name ?? `device-${idx}`),
-        [devices],
-    );
-    const pipelineNames = useMemo(
-        () => pipelines.map((p) => p.name ?? ''),
-        [pipelines],
-    );
+export const PipeWall: React.FC<PipeWallProps> = ({ instance, deviceNames, pipelineNames }) => {
+    const functions = useMemo(() => Array.from({ length: instance.pipelinesLength() }, (_, idx) => {
+        const pipeline = instance.pipelines(idx)!;
+        return Array.from({ length: pipeline.functionsLength() }, (_, fn) => pipeline.functions(fn));
+    }), [instance]);
 
     const { rates, series } = usePipelineCounters(
         deviceNames,
         pipelineNames,
-        devices.length > 0 && pipelines.length > 0,
+        deviceNames.length > 0 && pipelineNames.length > 0,
     );
 
     return (
         <div id="iv-section-pipelines" className="iv-pipe-wall">
             <div className="iv-label iv-pipe-wall__title">
                 PIPELINES{' '}
-                <span className="iv-label__count">{pipelines.length}</span>
+                <span className="iv-label__count">{pipelineNames.length}</span>
             </div>
             <div className="iv-pipe-wall__list iv-scroll">
-                {pipelines.map((p, idx) => {
-                    const name = p.name ?? `pipeline-${idx}`;
+                {pipelineNames.map((name, idx) => {
                     const rate = rates.get(name);
                     const pps = rate?.pps ?? 0;
                     const trend = series.get(name) ?? [];
-                    const fns = p.functions ?? [];
 
                     return (
                         <PipelineRow
                             key={name}
                             name={name}
                             pps={pps}
-                            fns={fns}
+                            fns={functions[idx]}
                             trend={trend}
                         />
                     );

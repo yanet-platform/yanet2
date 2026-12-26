@@ -17,11 +17,11 @@ const JUMP_SECTIONS: ReadonlyArray<{
     anchor: string;
     has: (info: InstanceInfo) => boolean;
 }> = [
-    { key: 'devices',   label: 'Devices',       anchor: 'iv-section-devices',   has: (info) => !!info.devices?.length },
-    { key: 'modules',   label: 'Modules',        anchor: 'iv-section-modules',   has: (info) => !!info.dp_modules?.length },
-    { key: 'agents',    label: 'System agents',  anchor: 'iv-section-agents',    has: (info) => !!info.agents?.length },
-    { key: 'pipelines', label: 'Pipelines',      anchor: 'iv-section-pipelines', has: (info) => !!info.pipelines?.length },
-    { key: 'functions', label: 'Functions',      anchor: 'iv-section-functions', has: (info) => !!info.functions?.length },
+    { key: 'devices',   label: 'Devices',       anchor: 'iv-section-devices',   has: (info) => info.devicesLength() > 0 },
+    { key: 'modules',   label: 'Modules',        anchor: 'iv-section-modules',   has: (info) => info.dpModulesLength() > 0 },
+    { key: 'agents',    label: 'System agents',  anchor: 'iv-section-agents',    has: (info) => info.agentsLength() > 0 },
+    { key: 'pipelines', label: 'Pipelines',      anchor: 'iv-section-pipelines', has: (info) => info.pipelinesLength() > 0 },
+    { key: 'functions', label: 'Functions',      anchor: 'iv-section-functions', has: (info) => info.functionsLength() > 0 },
 ];
 
 /** HUD-style inspect page showing aggregate throughput, devices, modules, pipelines, and functions. */
@@ -33,7 +33,7 @@ const InspectPage = (): React.JSX.Element => {
     const loadInspect = useCallback(async (): Promise<void> => {
         try {
             const data = await API.inspect.inspect();
-            setInstanceInfo(data.instance_info ?? null);
+            setInstanceInfo(data.instanceInfo());
             setLastUpdate(new Date());
         } catch (err) {
             toaster.error('inspect-error', 'Failed to fetch inspect data', err);

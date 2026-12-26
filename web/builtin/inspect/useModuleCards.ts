@@ -16,27 +16,21 @@ export interface ModuleCardData {
 }
 
 /** Derives the per-module card data array from an instance snapshot. */
-export const useModuleCards = (instance: InstanceInfo): ModuleCardData[] => {
-    const modules = instance.dp_modules ?? [];
-    const configs = instance.cp_configs ?? [];
+export const useModuleCards = (instance: InstanceInfo): ModuleCardData[] => useMemo(() => {
+    const pipeUsage = computeModulePipelineUsage(instance);
+    const configs = new Map<string, number>();
+    for (let idx = 0; idx < instance.cpConfigsLength(); idx++) {
+        const key = normalizeModuleName(instance.cpConfigs(idx)!.type() ?? '');
+        configs.set(key, (configs.get(key) ?? 0) + 1);
+    }
 
-    const pipeUsage = useMemo(() => computeModulePipelineUsage(instance), [instance]);
-
-    const moduleData = useMemo(
-        () =>
-            modules.map((m, idx) => {
-                const name = m.name ?? '';
-                const key = name || `module-${idx}`;
-                const moduleKey = normalizeModuleName(name);
-                const cfg = configs.filter(
-                    (c) => normalizeModuleName(c.type ?? '') === moduleKey,
-                ).length;
-                const pipe = pipeUsage.get(moduleKey) ?? 0;
-                const inUse = cfg > 0 || pipe > 0;
-                return { key, name, cfg, pipe, inUse, desc: getModuleDescription(name) };
-            }),
-        [modules, configs, pipeUsage],
-    );
-
-    return moduleData;
-};
+    return Array.from({ length: instance.dpModulesLength() }, (_, idx) => {
+        const name = instance.dpModules(idx)!.name() ?? '';
+        const key = name || `module-${idx}`;
+        const moduleKey = normalizeModuleName(name);
+        const cfg = configs.get(moduleKey) ?? 0;
+        const pipe = pipeUsage.get(moduleKey) ?? 0;
+        const inUse = cfg > 0 || pipe > 0;
+        return { key, name, cfg, pipe, inUse, desc: getModuleDescription(name) };
+    });
+}, [instance]);

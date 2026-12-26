@@ -1,8 +1,8 @@
 import { useState, useCallback, useEffect, useRef } from 'react';
 import { API } from '@yanet/core/api';
-import { parseWeight, type DeviceType } from '@yanet/core/api/devices';
+import type { DeviceType } from '@yanet/core/api/devices';
 import type { PipelineId } from '@yanet/core/api/pipelines';
-import type { InspectResponse, DeviceInfo } from '@yanet/core/api/inspect';
+import type { DeviceInfo } from '@yanet/core/api/inspect';
 import { deviceTypeManifest } from '@yanet/core/registry';
 import { toaster } from '@yanet/core/utils';
 import type { LocalDevice } from './types';
@@ -30,12 +30,12 @@ const pipelinesEqual = (a: LocalDevice, b: LocalDevice): boolean => {
     for (let idx = 0; idx < a.inputPipelines.length; idx++) {
         const pa = a.inputPipelines[idx];
         const pb = b.inputPipelines[idx];
-        if (pa.name !== pb.name || Number(pa.weight) !== Number(pb.weight)) return false;
+        if (pa.name !== pb.name || String(pa.weight) !== String(pb.weight)) return false;
     }
     for (let idx = 0; idx < a.outputPipelines.length; idx++) {
         const pa = a.outputPipelines[idx];
         const pb = b.outputPipelines[idx];
-        if (pa.name !== pb.name || Number(pa.weight) !== Number(pb.weight)) return false;
+        if (pa.name !== pb.name || String(pa.weight) !== String(pb.weight)) return false;
     }
     return true;
 };
@@ -49,18 +49,18 @@ const computeDirty = (device: LocalDevice, snapshot: LocalDevice | undefined): b
 };
 
 const deviceInfoToLocal = (info: DeviceInfo): LocalDevice => {
-    const type = info.type ?? '';
+    const type = info.type() ?? '';
     return {
-        id: { type: info.type, name: info.name },
+        id: { type, name: info.name() ?? '' },
         type,
-        inputPipelines: (info.input_pipelines || []).map(p => ({
-            name: p.name,
-            weight: parseWeight(p.weight),
-        })),
-        outputPipelines: (info.output_pipelines || []).map(p => ({
-            name: p.name,
-            weight: parseWeight(p.weight),
-        })),
+        inputPipelines: Array.from({ length: info.inputPipelinesLength() }, (_, idx) => {
+            const pipeline = info.inputPipelines(idx)!;
+            return { name: pipeline.name() ?? '', weight: pipeline.weight().toString() };
+        }),
+        outputPipelines: Array.from({ length: info.outputPipelinesLength() }, (_, idx) => {
+            const pipeline = info.outputPipelines(idx)!;
+            return { name: pipeline.name() ?? '', weight: pipeline.weight().toString() };
+        }),
         isNew: false,
         isDirty: false,
         loaded: !deviceTypeManifest(type)?.loadData,
@@ -83,10 +83,10 @@ export const useDeviceData = (): UseDeviceDataResult => {
         setError(null);
 
         try {
-            const inspectResponse: InspectResponse = await API.inspect.inspect();
-            const instanceInfo = inspectResponse.instance_info;
-
-            const loadedDevices = instanceInfo?.devices?.map(deviceInfoToLocal) || [];
+            const instance = (await API.inspect.inspect()).instanceInfo();
+            const loadedDevices = instance
+                ? Array.from({ length: instance.devicesLength() }, (_, idx) => deviceInfoToLocal(instance.devices(idx)!))
+                : [];
 
             const snapshot = new Map<string, LocalDevice>();
             for (const d of loadedDevices) {

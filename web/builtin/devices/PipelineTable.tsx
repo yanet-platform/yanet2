@@ -12,12 +12,6 @@ export interface PipelineTableProps {
     onChange: (pipelines: DevicePipeline[]) => void;
 }
 
-const parseWeight = (weight: string | number | undefined): number => {
-    if (weight === undefined) return 0;
-    if (typeof weight === 'number') return weight;
-    return parseInt(weight, 10) || 0;
-};
-
 export const PipelineTable: React.FC<PipelineTableProps> = ({
     pipelineLabel,
     pipelines,
@@ -37,22 +31,11 @@ export const PipelineTable: React.FC<PipelineTableProps> = ({
     }, [pipelines, onChange]);
 
     const handleWeightChange = useCallback((index: number, raw: string) => {
-        if (raw === '') {
-            const next = [...pipelines];
-            next[index] = { ...next[index], weight: 0 };
-            onChange(next);
-            return;
-        }
-        // Reject if the string contains a decimal point or is not a valid integer.
-        if (raw.includes('.') || raw.includes('e') || raw.includes('E')) {
-            return;
-        }
-        const n = parseInt(raw, 10);
-        if (isNaN(n)) {
-            return;
-        }
+        if (!/^\d{0,20}$/.test(raw)) return;
+        const weight = BigInt(raw);
+        if (weight > (1n << 64n) - 1n) return;
         const next = [...pipelines];
-        next[index] = { ...next[index], weight: Math.max(0, n) };
+        next[index] = { ...next[index], weight: weight.toString() };
         onChange(next);
     }, [pipelines, onChange]);
 
@@ -62,7 +45,7 @@ export const PipelineTable: React.FC<PipelineTableProps> = ({
 
     const handleAdd = useCallback(() => {
         const firstName = pipelineOptions[0] || '';
-        onChange([...pipelines, { name: firstName, weight: 1 }]);
+        onChange([...pipelines, { name: firstName, weight: '1' }]);
     }, [pipelines, pipelineOptions, onChange]);
 
     return (
@@ -101,10 +84,9 @@ export const PipelineTable: React.FC<PipelineTableProps> = ({
                         </div>
                         <input
                             className="dv-pipe-weight mono"
-                            type="number"
-                            min={0}
-                            step={1}
-                            value={String(parseWeight(pipe.weight))}
+                            type="text"
+                            inputMode="numeric"
+                            value={pipe.weight ?? '0'}
                             onChange={e => handleWeightChange(idx, e.target.value)}
                         />
                         <button
