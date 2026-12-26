@@ -137,9 +137,9 @@ Run `ync device list` to check the registry indices and names. New
 [snapshots](../tools/README.md) store the listing in `devices.fb` for
 inspection. Keep previous snapshots with their matching tools for rollback.
 
-## Upgrading plain and VLAN device clients
+## Upgrading plain, VLAN and VXLAN device clients
 
-Upgrade both adapters, the gateway, pipeline and generic operators, CLI,
+Upgrade the adapters, gateway, pipeline and generic operators, CLI,
 web UI and snapshot tools together. Replace the service names in clients,
 access policies and generic operator method paths.
 
@@ -147,15 +147,19 @@ access policies and generic operator method paths.
 | --- | --- | --- |
 | [Plain](../devices/plain/controlplane/plainfb/v1/plain.fbs) | `devices.plain.controlplane.plainpb.v1.DevicePlainService` | `devices.plain.controlplane.plainfb.v1.DevicePlainService` |
 | [VLAN](../devices/vlan/controlplane/vlanfb/v1/vlan.fbs) | `devices.vlan.controlplane.vlanpb.v1.DeviceVlanService` | `devices.vlan.controlplane.vlanfb.v1.DeviceVlanService` |
+| [VXLAN](../devices/vxlan/controlplane/vxlanfb/v1/vxlan.fbs) | `devices.vxlan.controlplane.vxlanpb.v1.DeviceVxlanService` | `devices.vxlan.controlplane.vxlanfb.v1.DeviceVxlanService` |
 
-Both adapters use `application/grpc+flatbuffers` over gRPC and
+These adapters use `application/grpc+flatbuffers` over gRPC and
 `application/flatbuffers` over HTTP. The web editor needs `ShowDevice`
-permission to load the VLAN ID before saving pipeline changes. VXLAN and
-traffic generators still use protobuf.
+permission to read the VLAN ID and `GetDevice` to read VXLAN settings.
+The generic operator includes the VXLAN schema. Traffic generators still
+use protobuf.
 
 Check both directions with `ync device plain show NAME` and verify the
-VLAN ID with `ync device vlan show NAME`. Recapture
-[snapshots](../tools/README.md) containing plain or VLAN device JSON files.
+VLAN ID with `ync device vlan show NAME`. Read tunnel settings with
+`ync device vxlan get NAME`. A restarted control plane returns `NotFound`
+until the tunnel is configured again. Recapture [snapshots](../tools/README.md)
+containing plain, VLAN or VXLAN device JSON files.
 Keep the previous clients, gateway and snapshots together for rollback.
 
 ## Rebuilding Go clients
@@ -176,6 +180,7 @@ rm -f controlplane/ynpb/v1/pipeline.pb.go controlplane/ynpb/v1/pipeline_grpc.pb.
 rm -f controlplane/ynpb/v1/device.pb.go controlplane/ynpb/v1/device_grpc.pb.go
 rm -f devices/plain/controlplane/plainpb/v1/plain.pb.go devices/plain/controlplane/plainpb/v1/plain_grpc.pb.go
 rm -f devices/vlan/controlplane/vlanpb/v1/vlan.pb.go devices/vlan/controlplane/vlanpb/v1/vlan_grpc.pb.go
+rm -f devices/vxlan/controlplane/vxlanpb/v1/vxlan.pb.go devices/vxlan/controlplane/vxlanpb/v1/vxlan_grpc.pb.go
 rm -f operators/pipeline/operatorpb/v1/operator.pb.go operators/pipeline/operatorpb/v1/operator_grpc.pb.go
 make proto-go flatbuffers-go
 ```

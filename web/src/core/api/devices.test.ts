@@ -7,6 +7,8 @@ import { UpdateDevicePlainResponse } from '@yanet/flatbuffers/devices/plain/cont
 import { decodeUpdateDevicePlainRequest } from '@yanet/flatbuffers/plain';
 import { ShowDeviceVlanResponse, UpdateDeviceVlanResponse } from '@yanet/flatbuffers/devices/vlan/controlplane/vlanfb/v1';
 import { decodeShowDeviceVlanRequest, decodeUpdateDeviceVlanRequest } from '@yanet/flatbuffers/vlan';
+import { GetDeviceVxlanResponse, UpdateDeviceVxlanResponse } from '@yanet/flatbuffers/devices/vxlan/controlplane/vxlanfb/v1';
+import { decodeGetDeviceVxlanRequest, decodeUpdateDeviceVxlanRequest } from '@yanet/flatbuffers/vxlan';
 import { decodeString } from './fb';
 import { deviceIdentity, devices, toDevicePayload } from './devices';
 
@@ -106,6 +108,55 @@ describe('VLAN device bindings', () => {
     it.each([-1, 0.5, 4095, 65536, 2 ** 32, NaN])('rejects VID %j before serialization', async vlan => {
         await expect(devices.updateVlan({ name: 'port', vlan, device: {} })).rejects.toThrow(RangeError);
     });
+});
+
+describe('VXLAN tunnel settings', () => {
+    const tunnel = {
+        name: '\uFEFFtunnel',
+        device: { input: [{ name: 'in', weight: '65535' }], output: [{ name: 'out', weight: '0' }] },
+        vni: 0xFFFFFF, dstPort: 65535,
+        srcMac: '02:00:00:00:00:01', dstMac: '02:00:00:00:00:02',
+        srcIp: '10.0.0.1', dstIp: '10.0.0.2',
+    };
+
+    it('reads the exact tunnel name and preserves a zero VNI', async () => {
+        const builder = new Builder();
+        GetDeviceVxlanResponse.startGetDeviceVxlanResponse(builder);
+        GetDeviceVxlanResponse.addDstPort(builder, 4789);
+        builder.finish(GetDeviceVxlanResponse.endGetDeviceVxlanResponse(builder));
+        respond(builder.asUint8Array());
+        const response = await devices.getVxlan(tunnel.name);
+        const [path, options] = vi.mocked(fetch).mock.calls[0];
+        expect(path).toBe('/api/devices.vxlan.controlplane.vxlanfb.v1.DeviceVxlanService/GetDevice');
+        const read = decodeGetDeviceVxlanRequest(options?.body as Uint8Array);
+        expect(decodeString(read.name(Encoding.UTF8_BYTES))).toBe(tunnel.name);
+        expect(response.vni()).toBe(0);
+        expect(response.dstPort()).toBe(4789);
+    });
+
+    it('sends both pipeline directions and the whole tunnel in one update', async () => {
+        const builder = new Builder();
+        builder.finish(UpdateDeviceVxlanResponse.createUpdateDeviceVxlanResponse(builder));
+        respond(builder.asUint8Array());
+        await devices.updateVxlan(tunnel);
+        const [path, options] = vi.mocked(fetch).mock.calls[0];
+        expect(path).toBe('/api/devices.vxlan.controlplane.vxlanfb.v1.DeviceVxlanService/UpdateDevice');
+        const request = decodeUpdateDeviceVxlanRequest(options?.body as Uint8Array);
+        expect(decodeString(request.name(Encoding.UTF8_BYTES))).toBe(tunnel.name);
+        expect(request.device()?.input(0)?.weight()).toBe(65535n);
+        expect(request.device()?.output(0)?.weight()).toBe(0n);
+        expect(request.vni()).toBe(tunnel.vni);
+        expect(request.dstPort()).toBe(tunnel.dstPort);
+        expect(request.srcMac()).toBe(tunnel.srcMac);
+        expect(request.dstMac()).toBe(tunnel.dstMac);
+        expect(request.srcIp()).toBe(tunnel.srcIp);
+        expect(request.dstIp()).toBe(tunnel.dstIp);
+    });
+
+    it.each([{ vni: 2 ** 24 }, { vni: 0.5 }, { dstPort: 0 }, { dstPort: 65536 }, { dstPort: 2 ** 32 + 1 }])(
+        'rejects invalid numbers before serialization %j',
+        values => expect(devices.updateVxlan({ ...tunnel, ...values })).rejects.toThrow(RangeError),
+    );
 });
 
 describe('Device registry', () => {

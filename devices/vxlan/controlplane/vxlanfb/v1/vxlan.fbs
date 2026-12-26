@@ -1,0 +1,42 @@
+include "common/commonfb/v1/target.fbs";
+
+namespace devices.vxlan.controlplane.vxlanfb.v1;
+
+rpc_service DeviceVxlanService {
+  /// Replace the tunnel settings and both directions of a device.
+  UpdateDevice(UpdateDeviceVxlanRequest):UpdateDeviceVxlanResponse;
+  /// Read the last configuration applied by this control plane.
+  GetDevice(GetDeviceVxlanRequest):GetDeviceVxlanResponse;
+}
+
+table UpdateDeviceVxlanRequest {
+  name:string;
+  device:common.commonfb.v1.Device;
+  /// The tunnel header carries a 24-bit network identifier.
+  vni:uint;
+  /// Outer UDP destination port in 1..65535.
+  dst_port:uint;
+  src_mac:string;
+  dst_mac:string;
+  /// Both underlay addresses must be IPv4.
+  src_ip:string;
+  dst_ip:string;
+}
+
+table UpdateDeviceVxlanResponse {}
+
+table GetDeviceVxlanRequest {
+  name:string;
+}
+
+/// A snapshot can replay this table as an update without copying it.
+table GetDeviceVxlanResponse {
+  name:string;
+  device:common.commonfb.v1.Device;
+  vni:uint;
+  dst_port:uint;
+  src_mac:string;
+  dst_mac:string;
+  src_ip:string;
+  dst_ip:string;
+}

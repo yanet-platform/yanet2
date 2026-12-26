@@ -1,44 +1,35 @@
 import './vxlan.scss';
-import { ApiError, devices, toDevicePayload } from '@yanet/core/api';
+import { ApiError, devices } from '@yanet/core/api';
 import type { BaseDevice, DeviceTypeManifest } from '@yanet/core/registry';
 import { vxlanExt, isValidExt, resolvedExt, DEFAULT_DST_PORT } from './types';
 import { IconVxlan } from './icon';
 
-// The Save button stays disabled while any editor shows a value the
-// control plane would reject; save itself refuses the same ext, so a
-// programmatic caller cannot submit a stale last-valid number either.
+// Commands can submit edits independently of the Save button.
 const save = async (device: BaseDevice): Promise<Record<string, unknown>> => {
     if (!isValidExt(vxlanExt(device))) {
         throw new Error('tunnel settings are incomplete or invalid');
     }
     const ext = resolvedExt(device);
     await devices.updateVxlan({
-        name: device.id.name,
-        device: toDevicePayload(device.inputPipelines, device.outputPipelines),
-        vni: ext.vni,
-        dst_port: ext.dstPort,
-        src_mac: ext.srcMac,
-        dst_mac: ext.dstMac,
-        src_ip: ext.srcIp,
-        dst_ip: ext.dstIp,
+        name: device.id.name ?? '',
+        device: { input: device.inputPipelines, output: device.outputPipelines },
+        ...ext,
     });
     return { ...ext };
 };
 
-// GetDevice serves only devices configured since this control plane last
-// started, so a 404 is an expected miss: the empty slice leaves the
-// required-field flags to surface what is unknown. Any other failure
-// rejects, keeping the device unloaded instead of blank-hydrated.
+// The control plane forgets tunnel settings on restart. Only a 404
+// allows the operator to enter them again from an empty form.
 const loadData = async (device: BaseDevice): Promise<Record<string, unknown>> => {
     try {
-        const response = await devices.getVxlan({ name: device.id.name });
+        const response = await devices.getVxlan(device.id.name ?? '');
         return {
-            vni: response.vni,
-            dstPort: response.dst_port,
-            srcMac: response.src_mac,
-            dstMac: response.dst_mac,
-            srcIp: response.src_ip,
-            dstIp: response.dst_ip,
+            vni: response.vni(),
+            dstPort: response.dstPort(),
+            srcMac: response.srcMac() ?? '',
+            dstMac: response.dstMac() ?? '',
+            srcIp: response.srcIp() ?? '',
+            dstIp: response.dstIp() ?? '',
         };
     } catch (error) {
         if (error instanceof ApiError && error.status === 404) {

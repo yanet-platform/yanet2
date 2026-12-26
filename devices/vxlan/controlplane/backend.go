@@ -3,7 +3,6 @@ package vxlan
 import (
 	"fmt"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
@@ -36,8 +35,8 @@ func NewBackend(owner *agent.Agent, options ...cpconfig.UpdateOption) *backend {
 func (m *backend) Update(name string, payload DeviceState) (crud.Handle, error) {
 	device, err := vxlanshm.NewDevice(m.agent, cpconfig.DeviceConfig{
 		Name:   name,
-		Input:  devicePipelines(payload.Input),
-		Output: devicePipelines(payload.Output),
+		Input:  payload.Input,
+		Output: payload.Output,
 	}, payload.Settings)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create device config: %w", err)
@@ -61,16 +60,6 @@ func (m *backend) Delete(name string) error {
 		return fmt.Errorf("failed to delete device %q: %w", name, err)
 	}
 	return nil
-}
-
-// devicePipelines converts service pipeline assignments into the pipelines
-// a device entry runs.
-func devicePipelines(pipelines []commonpb.Pipeline) []cpconfig.DevicePipelineConfig {
-	out := make([]cpconfig.DevicePipelineConfig, 0, len(pipelines))
-	for _, pipeline := range pipelines {
-		out = append(out, cpconfig.DevicePipelineConfig{Name: pipeline.Name, Weight: pipeline.Weight})
-	}
-	return out
 }
 
 // deviceHandle owns a vxlan device the backend built until its free

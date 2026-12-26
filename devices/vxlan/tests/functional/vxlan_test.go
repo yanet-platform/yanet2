@@ -15,16 +15,17 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/yanet-platform/xnetip"
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	vxlan "github.com/yanet-platform/yanet2/devices/vxlan/controlplane"
-	"github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanpb/v1"
+	vxlanfb "github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanfb/v1"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 )
@@ -127,11 +128,11 @@ func createTunnelWithPipelines(
 ) {
 	t.Helper()
 
-	request := &vxlanpb.UpdateDeviceVxlanRequest{
+	request := &vxlanfb.UpdateDeviceVxlanRequestT{
 		Name: "tun0",
-		Device: &commonpb.Device{
-			Input:  []*commonpb.DevicePipeline{{Name: inputPipeline, Weight: 1}},
-			Output: []*commonpb.DevicePipeline{{Name: outputPipeline, Weight: 1}},
+		Device: &commonfb.DeviceT{
+			Input:  []*commonfb.DevicePipelineT{{Name: inputPipeline, Weight: 1}},
+			Output: []*commonfb.DevicePipelineT{{Name: outputPipeline, Weight: 1}},
 		},
 		Vni:     tunnelVNI,
 		DstPort: tunnelDstPort,
@@ -141,7 +142,7 @@ func createTunnelWithPipelines(
 		DstIp:   tunnelDstIP,
 	}
 
-	_, err := service.UpdateDevice(t.Context(), request)
+	_, err := service.UpdateDevice(t.Context(), fbtest.Receive(vxlanfb.NewUpdateDeviceVxlanRequest(request)))
 	require.NoError(t, err)
 }
 

@@ -17,8 +17,10 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
+	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
 	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
-	vxlanpb "github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanpb/v1"
+	vlanfb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanfb/v1"
+	vxlanfb "github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanfb/v1"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	blackholepb "github.com/yanet-platform/yanet2/modules/blackhole/controlplane/blackholepb/v1"
 	decappb "github.com/yanet-platform/yanet2/modules/decap/controlplane/decappb/v1"
@@ -258,6 +260,9 @@ func newMessageOf[Message proto.Message]() Message {
 
 // deviceKind is how one device type is read back and rewritten.
 type deviceKind struct {
+	Service     string
+	Method      string
+	NewWrite    func() proto.Message
 	FlatBuffers FlatBuffersModule
 	NewRead     func() proto.Message
 	Read        func(ctx context.Context, connection grpc.ClientConnInterface, name string) (proto.Message, error)
@@ -278,25 +283,29 @@ type deviceKind struct {
 
 // deviceKinds maps the device type of the registry to its kind.
 var deviceKinds = map[string]deviceKind{
-	"plain": {FlatBuffers: plainDevice{}},
-	"vlan":  {FlatBuffers: vlanDevice{}},
-	// The overlay device is read from the control plane's own state, so a
-	// tunnel of a control plane that restarted since is lost.
+	"plain": {
+		Service:     plainfb.DevicePlainService_ServiceDesc.ServiceName,
+		Method:      "ShowDevice",
+		FlatBuffers: plainDevice{},
+	},
+	"vlan": {
+		Service:     vlanfb.DeviceVlanService_ServiceDesc.ServiceName,
+		Method:      "ShowDevice",
+		FlatBuffers: vlanDevice{},
+	},
 	"vxlan": {
-		NewRead: func() proto.Message { return &vxlanpb.GetDeviceVxlanResponse{} },
-		Read: func(ctx context.Context, connection grpc.ClientConnInterface, name string) (proto.Message, error) {
-			return vxlanpb.NewDeviceVxlanServiceClient(connection).GetDevice(ctx, &vxlanpb.GetDeviceVxlanRequest{Name: name})
-		},
-		Write: func(ctx context.Context, connection grpc.ClientConnInterface, request proto.Message) error {
-			_, err := vxlanpb.NewDeviceVxlanServiceClient(connection).UpdateDevice(ctx, request.(*vxlanpb.UpdateDeviceVxlanRequest))
-			return err
-		},
+		Service:     vxlanfb.DeviceVxlanService_ServiceDesc.ServiceName,
+		Method:      "GetDevice",
+		FlatBuffers: vxlanDevice{},
 	},
 	// A generator keeps its pipelines, its frames and its rate apart: the
 	// write binds the pipelines, and two reads return the frames and the
 	// rate.
 	"trafgen": {
-		NewRead: func() proto.Message { return &trafgenpb.ShowConfigResponse{} },
+		Service:  trafgenpb.TrafgenService_ServiceDesc.ServiceName,
+		Method:   "ShowConfig",
+		NewWrite: func() proto.Message { return &trafgenpb.UpdateDeviceRequest{} },
+		NewRead:  func() proto.Message { return &trafgenpb.ShowConfigResponse{} },
 		Read: func(ctx context.Context, connection grpc.ClientConnInterface, name string) (proto.Message, error) {
 			return trafgenpb.NewTrafgenServiceClient(connection).ShowConfig(ctx, &trafgenpb.ShowConfigRequest{Name: name})
 		},
@@ -391,17 +400,6 @@ func captureFile(frames [][]byte) ([]byte, error) {
 		}
 	}
 	return file.Bytes(), nil
-}
-
-// newWriteRequest returns the empty write request of a device type.
-func newDeviceWriteRequest(deviceType string) proto.Message {
-	switch deviceType {
-	case "vxlan":
-		return &vxlanpb.UpdateDeviceVxlanRequest{}
-	case "trafgen":
-		return &trafgenpb.UpdateDeviceRequest{}
-	}
-	return nil
 }
 
 // WriteRequest derives the write that recreates a named object from the

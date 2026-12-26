@@ -31,9 +31,6 @@ const makeDevice = (ext: Record<string, unknown>, isNew = true, loaded = true): 
     ext: { vxlan: ext },
 });
 
-// Renders the detail panel against a mutable device whose ext updates the
-// same way the Devices page merges patches, and captures the latest state.
-// `hydrate` mirrors the merge loadDeviceExt applies when GetDevice resolves.
 const renderDetail = (initial: BaseDevice): {
     device: () => BaseDevice;
     hydrate: (ext: Record<string, unknown>) => void;
@@ -65,7 +62,7 @@ const renderDetail = (initial: BaseDevice): {
 describe('VxlanDetail editors', () => {
     beforeEach(() => {
         updateVxlan.mockReset();
-        updateVxlan.mockResolvedValue({});
+        updateVxlan.mockResolvedValue(undefined);
         getVxlan.mockReset();
     });
 
@@ -102,20 +99,17 @@ describe('VxlanDetail editors', () => {
 
     it('hydrates an existing device via GetDevice and save resubmits the fetched values', async () => {
         getVxlan.mockResolvedValue({
-            name: 'tunnel0',
-            vni: 100,
-            dst_port: 4790,
-            src_mac: 'aa:bb:cc:dd:ee:ff',
-            dst_mac: '11:22:33:44:55:66',
-            src_ip: '10.0.0.1',
-            dst_ip: '10.0.0.2',
+            vni: () => 100,
+            dstPort: () => 4790,
+            srcMac: () => 'aa:bb:cc:dd:ee:ff',
+            dstMac: () => '11:22:33:44:55:66',
+            srcIp: () => '10.0.0.1',
+            dstIp: () => '10.0.0.2',
         });
 
-        // The same merge the Devices page's loadDeviceExt applies when an
-        // existing device is first opened.
         const existing = makeDevice({}, false);
         const loadedExt = await deviceType.loadData!(existing);
-        expect(getVxlan).toHaveBeenCalledWith({ name: 'tunnel0' });
+        expect(getVxlan).toHaveBeenCalledWith('tunnel0');
 
         const { device } = renderDetail({ ...existing, ext: { vxlan: loadedExt } });
         expect(screen.getByLabelText('VNI')).toHaveValue('100');
@@ -125,18 +119,16 @@ describe('VxlanDetail editors', () => {
         expect(screen.getByLabelText('Src IP')).toHaveValue('10.0.0.1');
         expect(screen.getByLabelText('Dst IP')).toHaveValue('10.0.0.2');
 
-        // Saving without touching the editors resubmits the fetched values,
-        // not the blanks a hydrated device would otherwise send.
         await deviceType.save(device(), makeDevice(loadedExt, false));
         expect(updateVxlan).toHaveBeenCalledWith({
             name: 'tunnel0',
             device: { input: [], output: [] },
             vni: 100,
-            dst_port: 4790,
-            src_mac: 'aa:bb:cc:dd:ee:ff',
-            dst_mac: '11:22:33:44:55:66',
-            src_ip: '10.0.0.1',
-            dst_ip: '10.0.0.2',
+            dstPort: 4790,
+            srcMac: 'aa:bb:cc:dd:ee:ff',
+            dstMac: '11:22:33:44:55:66',
+            srcIp: '10.0.0.1',
+            dstIp: '10.0.0.2',
         });
     });
 
@@ -194,11 +186,11 @@ describe('VxlanDetail editors', () => {
             name: 'tunnel0',
             device: { input: [], output: [] },
             vni: 42,
-            dst_port: 4790,
-            src_mac: 'aa:bb:cc:dd:ee:ff',
-            dst_mac: '11:22:33:44:55:66',
-            src_ip: '10.0.0.1',
-            dst_ip: '10.0.0.2',
+            dstPort: 4790,
+            srcMac: 'aa:bb:cc:dd:ee:ff',
+            dstMac: '11:22:33:44:55:66',
+            srcIp: '10.0.0.1',
+            dstIp: '10.0.0.2',
         });
     });
 
@@ -224,11 +216,11 @@ describe('VxlanDetail editors', () => {
             name: 'tunnel0',
             device: { input: [], output: [] },
             vni: 101,
-            dst_port: 4790,
-            src_mac: 'aa:bb:cc:dd:ee:ff',
-            dst_mac: '11:22:33:44:55:66',
-            src_ip: '10.0.0.1',
-            dst_ip: '10.0.0.2',
+            dstPort: 4790,
+            srcMac: 'aa:bb:cc:dd:ee:ff',
+            dstMac: '11:22:33:44:55:66',
+            srcIp: '10.0.0.1',
+            dstIp: '10.0.0.2',
         });
     });
 
@@ -267,7 +259,7 @@ describe('VxlanDetail editors', () => {
         await deviceType.save(device(), undefined);
         expect(updateVxlan).toHaveBeenCalledTimes(1);
         expect(updateVxlan).toHaveBeenCalledWith(
-            expect.objectContaining({ vni: 42, dst_port: 4790, src_ip: '10.0.0.1' }),
+            expect.objectContaining({ vni: 42, dstPort: 4790, srcIp: '10.0.0.1' }),
         );
     });
 

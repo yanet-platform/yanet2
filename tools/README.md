@@ -98,7 +98,12 @@ for inspection only. Replay uses `instance.fb` for registry order and
 per-device files for configuration. Plain and VLAN devices store the
 binary `ShowDevice` response. Replay combines the name from the manifest
 with the captured pipeline bindings and, for VLAN devices, the VLAN ID.
-Recapture snapshots containing `devices/plain/*.json` or `devices/vlan/*.json`.
+For VXLAN the `GetDevice` response already contains the name, pipeline
+bindings and tunnel settings. Replay checks the name against the manifest
+and sends the verified bytes unchanged. Capture VXLAN devices before
+restarting the control plane, which keeps tunnel settings in memory.
+Recapture snapshots containing `devices/plain/*.json`, `devices/vlan/*.json`
+or `devices/vxlan/*.json`.
 
 ACL uses FlatBuffers. Verification compares its stored bytes exactly.
 Capture a new snapshot after upgrading the gateway and tools together.
@@ -111,7 +116,7 @@ instance.fb    devices.fb    services.fb  workers.fb  manifest.json
 configs/acl/<name>.fb               configs/<other module type>/<name>.json
 functions/<name>.fb                 pipelines/<name>.fb
 devices/plain/<name>.fb             devices/vlan/<name>.fb
-devices/<other device type>/<name>.json
+devices/vxlan/<name>.fb             devices/trafgen/<name>.json
 frames/<device type>/<name>.json
 objects/fwstatemap/<name>.json      objects/ring/<name>.json
 ```

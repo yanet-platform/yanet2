@@ -6,24 +6,25 @@ import (
 	"net"
 	"net/netip"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
-	"github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanpb/v1"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	vxlanfb "github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanfb/v1"
 	"github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanshm"
 )
 
-// DeviceState is the published payload: the last applied configuration
-// of one device — its pipeline bindings, tunnel settings, and the
-// request fields served back by GetDevice.
+// DeviceState owns the bindings and tunnel settings of one publication.
 type DeviceState struct {
-	Input    []commonpb.Pipeline
-	Output   []commonpb.Pipeline
+	Input    []cpconfig.DevicePipelineConfig
+	Output   []cpconfig.DevicePipelineConfig
 	Settings vxlanshm.Settings
-	Device   *commonpb.Device
+	// A read distinguishes omitted bindings from an explicitly empty table.
+	HasDevice bool
 }
 
 // Backend abstracts shared memory operations.
@@ -37,7 +38,7 @@ type Backend interface {
 
 // DeviceVxlanService implements the DeviceVxlan gRPC service.
 type DeviceVxlanService struct {
-	vxlanpb.UnimplementedDeviceVxlanServiceServer
+	vxlanfb.UnimplementedDeviceVxlanServiceServer
 
 	core *crud.Core[DeviceState]
 }
@@ -50,124 +51,108 @@ func NewDeviceVxlanService(backend Backend) *DeviceVxlanService {
 	}
 }
 
-// UpdateDevice installs the pipelines and tunnel parameters of one vxlan
-// device.
+// UpdateDevice publishes both pipeline directions and the tunnel atomically.
 func (m *DeviceVxlanService) UpdateDevice(
 	ctx context.Context,
-	request *vxlanpb.UpdateDeviceVxlanRequest,
-) (*vxlanpb.UpdateDeviceVxlanResponse, error) {
-	name := request.GetName()
+	request *vxlanfb.UpdateDeviceVxlanRequest,
+) (*xgrpc.FlatBuffer[vxlanfb.UpdateDeviceVxlanResponse], error) {
+	name := string(request.Name())
 	settings, err := newSettings(request)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
-	state := DeviceState{
-		Input:    commonpb.PipelinesFromProto(request.GetDevice().GetInput()),
-		Output:   commonpb.PipelinesFromProto(request.GetDevice().GetOutput()),
-		Settings: settings,
-		Device:   copyDevice(request.GetDevice()),
-	}
+	device := request.Device(nil)
+	state := DeviceState{Settings: settings, HasDevice: device != nil}
+	state.Input, state.Output = crud.DevicePipelines(device)
 
 	if err := m.core.Replace(name, state); err != nil {
 		return nil, crud.PublishError(name, err, vxlanshm.ErrInvalidDevice)
 	}
 
-	return &vxlanpb.UpdateDeviceVxlanResponse{}, nil
+	builder := flatbuffers.NewBuilder(16)
+	builder.Finish((&vxlanfb.UpdateDeviceVxlanResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[vxlanfb.UpdateDeviceVxlanResponse](builder), nil
 }
 
-// DeleteDevice unpublishes the named device, removing it from the
-// dataplane registry, and releases the handle kept for it.
-//
-// The registry delete runs before the entry is withdrawn, so a delete the
-// dataplane refuses leaves the published device and its handle in place.
+// DeleteDevice forgets the configuration only after the dataplane accepts
+// the deletion.
 func (m *DeviceVxlanService) DeleteDevice(name string) error {
 	return m.core.Delete(name)
 }
 
-// GetDevice returns the last applied configuration of the named device.
+// GetDevice returns the last configuration applied by this service.
 func (m *DeviceVxlanService) GetDevice(
 	ctx context.Context,
-	request *vxlanpb.GetDeviceVxlanRequest,
-) (*vxlanpb.GetDeviceVxlanResponse, error) {
-	state, ok := m.core.Get(request.GetName())
+	request *vxlanfb.GetDeviceVxlanRequest,
+) (*xgrpc.FlatBuffer[vxlanfb.GetDeviceVxlanResponse], error) {
+	name := string(request.Name())
+	state, ok := m.core.Get(name)
 	if !ok {
 		return nil, status.Error(codes.NotFound, "no config found")
 	}
 
-	return state.GetResponse(request.GetName()), nil
-}
-
-// GetResponse renders the state as a GetDevice reply. The state never
-// changes after it is published, so an unlocked reader sees one applied
-// generation whole.
-func (m *DeviceState) GetResponse(name string) *vxlanpb.GetDeviceVxlanResponse {
-	return &vxlanpb.GetDeviceVxlanResponse{
+	response := vxlanfb.GetDeviceVxlanResponseT{
 		Name:    name,
-		Device:  m.Device,
-		SrcMac:  net.HardwareAddr(m.Settings.SrcMAC[:]).String(),
-		DstMac:  net.HardwareAddr(m.Settings.DstMAC[:]).String(),
-		Vni:     m.Settings.VNI,
-		DstPort: uint32(m.Settings.DstPort),
-		SrcIp:   m.Settings.SrcIP.String(),
-		DstIp:   m.Settings.DstIP.String(),
+		Vni:     state.Settings.VNI,
+		DstPort: uint32(state.Settings.DstPort),
+		SrcMac:  net.HardwareAddr(state.Settings.SrcMAC[:]).String(),
+		DstMac:  net.HardwareAddr(state.Settings.DstMAC[:]).String(),
+		SrcIp:   state.Settings.SrcIP.String(),
+		DstIp:   state.Settings.DstIP.String(),
 	}
+	if state.HasDevice {
+		response.Device = &commonfb.DeviceT{
+			Input:  bindings(state.Input),
+			Output: bindings(state.Output),
+		}
+	}
+	builder := flatbuffers.NewBuilder(256)
+	builder.Finish(response.Pack(builder))
+	return xgrpc.TakeFlatBuffer[vxlanfb.GetDeviceVxlanResponse](builder), nil
 }
 
-// copyDevice deep-copies a request's pipeline bindings, so a reused or
-// mutated request cannot change what GetDevice serves.
-func copyDevice(device *commonpb.Device) *commonpb.Device {
-	if device == nil {
-		return nil
+func bindings(pipelines []cpconfig.DevicePipelineConfig) []*commonfb.DevicePipelineT {
+	bindings := make([]*commonfb.DevicePipelineT, len(pipelines))
+	for idx, pipeline := range pipelines {
+		bindings[idx] = &commonfb.DevicePipelineT{Name: pipeline.Name, Weight: pipeline.Weight}
 	}
-
-	return proto.Clone(device).(*commonpb.Device)
+	return bindings
 }
 
-// newSettings validates the tunnel fields of a request and converts them
-// into the Settings representation.
-//
-// Every field is checked before any shared-memory call, so an invalid
-// request never reaches shared memory.
-func newSettings(request *vxlanpb.UpdateDeviceVxlanRequest) (vxlanshm.Settings, error) {
-	vni := request.GetVni()
-	if vni > 0xFFFFFF {
-		return vxlanshm.Settings{}, fmt.Errorf("vni %d exceeds the 24-bit limit", vni)
+// newSettings parses the underlay addresses before publishing the tunnel.
+func newSettings(request *vxlanfb.UpdateDeviceVxlanRequest) (vxlanshm.Settings, error) {
+	if err := request.ValidateVNIAndPort(); err != nil {
+		return vxlanshm.Settings{}, err
 	}
-
-	dstPort := request.GetDstPort()
-	if dstPort == 0 || dstPort > 0xFFFF {
-		return vxlanshm.Settings{}, fmt.Errorf("destination port %d must be in 1..65535", dstPort)
-	}
-
-	srcMAC, err := parseMAC(request.GetSrcMac())
+	srcMAC, err := parseMAC(string(request.SrcMac()))
 	if err != nil {
 		return vxlanshm.Settings{}, fmt.Errorf("invalid source mac: %w", err)
 	}
-	dstMAC, err := parseMAC(request.GetDstMac())
+	dstMAC, err := parseMAC(string(request.DstMac()))
 	if err != nil {
 		return vxlanshm.Settings{}, fmt.Errorf("invalid destination mac: %w", err)
 	}
 
-	srcIP, err := netip.ParseAddr(request.GetSrcIp())
+	srcIP, err := netip.ParseAddr(string(request.SrcIp()))
 	if err != nil {
 		return vxlanshm.Settings{}, fmt.Errorf("invalid source ip: %w", err)
 	}
 	if !srcIP.Is4() {
-		return vxlanshm.Settings{}, fmt.Errorf("source ip %q must be an IPv4 address", request.GetSrcIp())
+		return vxlanshm.Settings{}, fmt.Errorf("source ip %q must be an IPv4 address", string(request.SrcIp()))
 	}
 
-	dstIP, err := netip.ParseAddr(request.GetDstIp())
+	dstIP, err := netip.ParseAddr(string(request.DstIp()))
 	if err != nil {
 		return vxlanshm.Settings{}, fmt.Errorf("invalid destination ip: %w", err)
 	}
 	if !dstIP.Is4() {
-		return vxlanshm.Settings{}, fmt.Errorf("destination ip %q must be an IPv4 address", request.GetDstIp())
+		return vxlanshm.Settings{}, fmt.Errorf("destination ip %q must be an IPv4 address", string(request.DstIp()))
 	}
 
 	return vxlanshm.Settings{
-		VNI:     vni,
-		DstPort: uint16(dstPort),
+		VNI:     request.Vni(),
+		DstPort: uint16(request.DstPort()),
 		SrcMAC:  srcMAC,
 		DstMAC:  dstMAC,
 		SrcIP:   srcIP,
@@ -175,8 +160,7 @@ func newSettings(request *vxlanpb.UpdateDeviceVxlanRequest) (vxlanshm.Settings, 
 	}, nil
 }
 
-// parseMAC parses a colon-separated MAC address into exactly six wire-order
-// bytes, rejecting the longer EUI-64 forms net.ParseMAC also accepts.
+// parseMAC accepts only six-byte Ethernet addresses.
 func parseMAC(value string) ([6]byte, error) {
 	address, err := net.ParseMAC(value)
 	if err != nil {

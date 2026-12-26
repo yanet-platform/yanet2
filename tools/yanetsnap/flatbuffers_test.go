@@ -14,6 +14,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	vlanfb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanfb/v1"
+	vxlanfb "github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanfb/v1"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	fwstatepb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
@@ -276,6 +277,98 @@ func Test_FlatBuffers_RejectsInvalidVLAN(t *testing.T) {
 			require.NoError(t, os.WriteFile(filepath.Join(snapshot.Dir, path), tc.data, 0o600))
 			_, err := yanetsnap.Load(snapshot.Dir)
 			require.ErrorContains(t, err, path)
+		})
+	}
+}
+
+// binaryTunnel records the exact updates sent from a captured read.
+type binaryTunnel struct {
+	vxlanfb.UnimplementedDeviceVxlanServiceServer
+	response vxlanfb.GetDeviceVxlanResponseT
+	writes   chan *vxlanfb.UpdateDeviceVxlanRequest
+}
+
+func (m *binaryTunnel) GetDevice(
+	ctx context.Context, request *vxlanfb.GetDeviceVxlanRequest,
+) (*xgrpc.FlatBuffer[vxlanfb.GetDeviceVxlanResponse], error) {
+	builder := flatbuffers.NewBuilder(256)
+	builder.Finish(m.response.Pack(builder))
+	return xgrpc.TakeFlatBuffer[vxlanfb.GetDeviceVxlanResponse](builder), nil
+}
+
+func (m *binaryTunnel) UpdateDevice(
+	ctx context.Context, request *vxlanfb.UpdateDeviceVxlanRequest,
+) (*xgrpc.FlatBuffer[vxlanfb.UpdateDeviceVxlanResponse], error) {
+	m.writes <- request
+	builder := flatbuffers.NewBuilder(16)
+	builder.Finish((&vxlanfb.UpdateDeviceVxlanResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[vxlanfb.UpdateDeviceVxlanResponse](builder), nil
+}
+
+// Test_FlatBuffers_VXLAN verifies that a captured tunnel is a complete
+// update, including its name, addresses and both pipeline directions.
+func Test_FlatBuffers_VXLAN(t *testing.T) {
+	inspected := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
+		Devices: []*ynfb.DeviceInfoT{{Type: "vxlan", Name: "tun0"}},
+	}}
+	tunnel := &binaryTunnel{
+		response: vxlanfb.GetDeviceVxlanResponseT{
+			Name: "tun0",
+			Device: &commonfb.DeviceT{
+				Input:  []*commonfb.DevicePipelineT{{Name: "in", Weight: 5}},
+				Output: []*commonfb.DevicePipelineT{{Name: "out", Weight: 2}},
+			},
+			Vni: 0xFFFFFF, DstPort: 4789,
+			SrcMac: "02:00:00:00:00:01", DstMac: "02:00:00:00:00:02",
+			SrcIp: "10.0.0.1", DstIp: "10.0.0.2",
+		},
+		writes: make(chan *vxlanfb.UpdateDeviceVxlanRequest, 1),
+	}
+	connection := dialFake(t, inspected, func(server *grpc.Server) {
+		vxlanfb.RegisterDeviceVxlanServiceServer(server, tunnel)
+	})
+	directory := t.TempDir()
+	writer, err := yanetsnap.NewWriter(directory, "source")
+	require.NoError(t, err)
+	require.NoError(t, yanetsnap.Dump(t.Context(), connection, writer, yanetsnap.DumpOptions{}))
+	snapshot, err := yanetsnap.Load(directory)
+	require.NoError(t, err)
+	require.Len(t, snapshot.Devices, 1)
+	for _, entry := range snapshot.Manifest.Files {
+		if entry.Kind == yanetsnap.KindDevice {
+			require.Equal(t, "GetDevice", entry.Method)
+		}
+	}
+	path := filepath.Join(directory, "devices/vxlan/tun0.fb")
+	stored, err := os.ReadFile(path)
+	require.NoError(t, err)
+	for range 2 {
+		report, err := snapshot.Restore(t.Context(), connection, yanetsnap.RestoreOptions{})
+		require.NoError(t, err)
+		require.Equal(t, 1, report.Applied)
+		require.Len(t, tunnel.writes, 1)
+		request := <-tunnel.writes
+		require.Equal(t, stored, request.Table().Bytes)
+		require.Equal(t, vxlanfb.UpdateDeviceVxlanRequestT(tunnel.response), *request.UnPack())
+	}
+
+	other := tunnel.response
+	other.Name = "tun1"
+	badPort := tunnel.response
+	badPort.DstPort = 65537
+	for _, tc := range []struct {
+		name     string
+		response vxlanfb.GetDeviceVxlanResponseT
+	}{
+		{"different tunnel", other},
+		{"port wraps to one", badPort},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builder := flatbuffers.NewBuilder(256)
+			builder.Finish(tc.response.Pack(builder))
+			require.NoError(t, os.WriteFile(path, builder.FinishedBytes(), 0o600))
+			_, err := yanetsnap.Load(directory)
+			require.ErrorContains(t, err, "devices/vxlan/tun0.fb")
 		})
 	}
 }
