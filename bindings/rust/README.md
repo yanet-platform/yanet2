@@ -336,15 +336,15 @@ make test-classify-bench                              # the checks only, unoptim
 
 ## Classifier table checks
 
-Debug builds check every index into a classifier's value line, value table
-and rule table. An invalid index panics with the index and its bound before
-the read.
+Debug builds check every index into a packet classifier's value line, value
+table and rule table. An invalid index panics with the index and its bound
+before the read.
 
 Optimized builds check only that a cell of a value table lies within the
 table's slice, and a cell of a rule table within its class map or its rows,
 not within its row. A cell past them reads as all ones: no rule in a rule
 table, and in a value table a class the next stage looks up. Reads of a value
-line are unchecked.
+line in a packet classifier are unchecked.
 
 The checks rely on the dimensions the control plane writes. A prepare step
 refuses a generation whose table has a slice of another length than its
@@ -353,6 +353,22 @@ checks do not change LPM reads.
 
 The lookups against first-match rulesets are covered from Go, through the
 `assign` fixture (see below).
+
+### Device classification
+
+During module preparation, `DeviceAttr::class` returns the class of the
+device whose pipeline runs the module. An unlinked device or one beyond
+the match table uses the first entry, not necessarily class zero, in both
+debug and optimized builds.
+
+Store the class or the row it selects in the prepared value. A zero-sized
+prepared value skips preparation. Propagate the refusal with `?` to reject
+an empty table or a null values pointer with `EINVAL`.
+
+Compile device rules in Go with the indices from `cpconfig.LinkDevice`,
+not registry IDs. Map `yanet_sys::dp::cx::device::DeviceAttr` to
+`ClassifyAttrDevice` with shmgen's `-extern` and call `classify.FreeDevice`
+from the root's handwritten `ReleaseResources` method.
 
 ## Tests against the C dataplane
 

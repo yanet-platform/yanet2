@@ -9,6 +9,7 @@ use core::{
 
 use yanet_shm::resolve::{Graph, Resolve};
 
+pub use self::device::DeviceAttr;
 use crate::{
     bindings,
     counters::counter_handle_value,
@@ -24,6 +25,8 @@ use crate::{
         open::Open,
     },
 };
+
+mod device;
 
 /// Context of one handler call on one worker.
 ///

@@ -9,6 +9,7 @@ use core::{
     num::NonZeroU16,
 };
 
+use yanet_sdk::{DeviceAttr, Lend};
 use yanet_shm::{rel::RelPtr, shm::ShmLayout};
 use yanet_sys::{
     bindings,
@@ -252,6 +253,79 @@ fn test_worker_values_belong_to_each_callback() {
 
             assert_eq!((worker, now, 7), SEEN.with(Cell::get));
         }
+    }
+}
+
+/// Keeps the placement's device class in the prepared buffer.
+struct DeviceClass;
+
+impl Module for DeviceClass {
+    const NAME: &'static str = "device_class";
+    type Config = DeviceAttr;
+    type Prepared<'p> = Lend<u32>;
+
+    fn handle<'id>(_: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
+        batch.pass_all();
+    }
+
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Result<Lend<u32>, Refusal> {
+        cx.config().class(cx).map(Lend)
+    }
+}
+
+#[test]
+fn test_device_class_uses_the_module_index_and_falls_back_to_the_first_entry() {
+    let classes: &[u32] = &[1, 0, 2];
+    for (device, values, expected) in [
+        (0, classes, 1),
+        (1, classes, 0),
+        (2, classes, 2),
+        (3, classes, 1),
+        (65_537, classes, 1),
+        (1, &[0], 0),
+    ] {
+        // SAFETY: the initialized classes and the relative pointer to them
+        // are in the same arena. No routing targets are read.
+        let ectx = unsafe {
+            Ectx::<DeviceClass>::new(&[], |arena, body, context| {
+                context.registry_device_id = 1;
+                context.module_device_id = device;
+                let line = body + core::mem::offset_of!(bindings::classify_attr_device, line);
+                let slot = line + core::mem::offset_of!(bindings::vline, values);
+                let base = arena.alloc(size_of_val(values)).as_ptr().addr();
+                for (i, &class) in values.iter().enumerate() {
+                    write(arena, base + i * size_of::<u32>(), class);
+                }
+                write(
+                    arena,
+                    line + core::mem::offset_of!(bindings::vline, size),
+                    values.len() as u32,
+                );
+                write(arena, slot, base as isize - slot as isize);
+            })
+        };
+        let Lend(class) = ectx.prepared();
+        assert_eq!(expected, *class, "module device {device}, classes {values:?}");
+    }
+}
+
+#[test]
+fn test_device_class_refuses_empty_or_missing_storage() {
+    for (size, present) in [(0u32, false), (0, true), (1, false)] {
+        // SAFETY: only an empty line points to a word. A null offset must
+        // be rejected before the read regardless of the declared size.
+        let (_, status) = unsafe {
+            Ectx::<DeviceClass>::hook_status(0, &[], |arena, body, _| {
+                let line = body + core::mem::offset_of!(bindings::classify_attr_device, line);
+                write(arena, line + core::mem::offset_of!(bindings::vline, size), size);
+                if present {
+                    let slot = line + core::mem::offset_of!(bindings::vline, values);
+                    let base = arena.alloc(size_of::<u32>()).as_ptr().addr();
+                    write(arena, slot, base as isize - slot as isize);
+                }
+            })
+        };
+        assert_eq!(-(bindings::EINVAL as c_int), status, "size {size}, storage {present}");
     }
 }
 

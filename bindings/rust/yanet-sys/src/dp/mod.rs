@@ -2,11 +2,9 @@
 //!
 //! Holds the module trait, the per-invocation context, the prepare context
 //! with the handles it makes, the packet batch with owned, branded packets,
-//! and the handler runtime the generated plugin exports. Every dataplane
-//! `unsafe` of the SDK lives here, in the shared-memory crate and in the
-//! common and counters modules of this crate. `no_std` without `alloc`:
-//! dataplane memory is shared memory built by the control plane, the prepared
-//! buffer or the stack.
+//! and the handler runtime the generated plugin exports. `no_std` without
+//! `alloc`: dataplane memory is shared memory built by the control plane,
+//! the prepared buffer or the stack.
 //!
 //! # Attach assumptions
 //!
@@ -124,8 +122,8 @@ pub use batch::{
     Batch, DeviceRef, OuterDscp, Packet, PacketMeta, PacketView, ParseError, ResizeError, TunnelError, Verdict,
 };
 pub use cx::{
-    BoundCounter, BoundTaggedCounters, CommitCx, CounterRef, Cx, ModuleCx, ObjectCommitCx, ObjectRef, PrepareCx,
-    TaggedCountersRef,
+    BoundCounter, BoundTaggedCounters, CommitCx, CounterRef, Cx, DeviceAttr, ModuleCx, ObjectCommitCx, ObjectRef,
+    PrepareCx, TaggedCountersRef,
 };
 pub use fields::{
     Counter, CounterLayout, Device, Gauge, ObjectCounter, ObjectLink, TaggedCounter, TaggedCounters, Traffic,

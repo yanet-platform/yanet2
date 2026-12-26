@@ -15,8 +15,11 @@
 //! every edge of the tree once, into a prepared tree of the same shape
 //! ([`RulesRef`], [`DecodeRef`]). The handler looks a packet's fields up
 //! through it, for one packet or a burst of them, with Rust ports of the C
-//! lookups over those layouts, as the LPM's is: no call into C. Classes never
-//! leave the tree. Table indices are checked in debug builds.
+//! lookups over those layouts, as the LPM's is: no call into C. Table indices
+//! are checked in debug builds.
+//!
+//! The device is fixed for a module placement. Outside the packet tree,
+//! [`crate::dp::DeviceAttr`] selects a class once during preparation.
 //!
 //! A rule is known by its index in the ruleset. The first match is the rule
 //! of the lowest index, so the order of the ruleset is the precedence.
@@ -24,12 +27,9 @@
 use core::{
     hint::cold_path,
     mem::{align_of, offset_of, size_of},
-    ptr,
 };
 
 use yanet_shm::{
-    opaque::Opaque,
-    rel::RelPtr,
     resolve::Resolve,
     shm::{MAX_ALIGN, ShmLayout},
 };
@@ -39,6 +39,7 @@ use crate::{
     bindings,
     common::lpm::{Lpm, LpmRef},
     dp::{PrepareCx, Refusal, VSlice},
+    value::{ContextSlot, Line},
 };
 
 mod tree;
@@ -67,21 +68,6 @@ impl Default for Rule {
     fn default() -> Self {
         Self::NONE
     }
-}
-
-/// The memory context a C object of the classification allocates its blocks
-/// in, held by offset: C frees it with the object, Rust never follows it.
-type ContextSlot = RelPtr<Opaque<bindings::memory_context>>;
-
-/// C's `struct vline`: a value for each index of a dense domain, in one
-/// block.
-#[repr(C)]
-struct Line {
-    _memory_context: ContextSlot,
-    size: u32,
-    /// The padding of the C layout before the slot of the values.
-    _pad: u32,
-    values: RelPtr<u32>,
 }
 
 /// The cells of a table, the `struct shm_vmap_desc` of C's `value_table`
@@ -171,17 +157,6 @@ impl<'p> TableRef<'p> {
 }
 
 const _: () = {
-    type C = bindings::vline;
-    assert!(size_of::<Line>() == size_of::<C>());
-    assert!(align_of::<Line>() == align_of::<C>());
-    assert!(offset_of!(Line, _memory_context) == offset_of!(C, memory_context));
-    assert!(offset_of!(Line, size) == offset_of!(C, size));
-    assert!(offset_of!(Line, values) == offset_of!(C, values));
-    // The fields leave no padding.
-    assert!(size_of::<Line>() == size_of::<ContextSlot>() + 2 * size_of::<u32>() + size_of::<RelPtr<u32>>());
-};
-
-const _: () = {
     type C = bindings::value_table;
     assert!(size_of::<Table>() == size_of::<C>());
     assert!(align_of::<Table>() == align_of::<C>());
@@ -193,30 +168,16 @@ const _: () = {
     assert!(size_of::<Table>() == size_of::<ContextSlot>() + 2 * size_of::<u32>() + size_of::<Cells>());
 };
 
-// The mirrored fields keep the C types, not only their places.
-const _: fn(&bindings::vline) -> (*mut bindings::memory_context, u32, *mut u32) =
-    |line| (line.memory_context, line.size, line.values);
 const _: fn(&bindings::value_table) -> (*mut bindings::memory_context, u32, u32, &bindings::shm_vmap_desc) =
     |table| (table.memory_context, table.v_dim, table.h_dim, &table.values);
-
-// TCB: C-built classifier geometry and classes supplied by the sealed tree.
-//
-// The resolving context keeps storage frozen. These private accessors rely on
-// built dimensions and offsets, not arbitrary caller-supplied metadata.
 
 impl Line {
     #[inline(always)]
     fn get<'g>(&'g self, cx: &impl Resolve<'g>, index: u32) -> u32 {
-        debug_assert!(index < self.size, "index {index} outside a table of {}", self.size);
-        let values: *const u32 = cx
-            .graph()
-            .root()
-            .rel(ptr::from_ref(&self.values).addr(), self.values.offset());
-        // SAFETY: the line's built length covers every class its node emits,
-        // checked above in debug builds.
-        let word = unsafe { values.add(index as usize) };
-        // SAFETY: the selected word is initialized and frozen for the call.
-        unsafe { word.read() }
+        debug_assert!(index < self.len(), "index {index} outside a table of {}", self.len());
+        // SAFETY: only the sealed packet tree calls here. The control plane
+        // fills a word for every key or class the corresponding node emits.
+        unsafe { self.get_unchecked(cx, index) }
     }
 }
 
