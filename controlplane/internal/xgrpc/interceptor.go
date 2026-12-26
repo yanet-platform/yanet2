@@ -15,7 +15,7 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"github.com/yanet-platform/yanet2/controlplane/internal/auth/core"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 )
 
 // ProtoLogValue is an interface for custom proto message serialization in logs.
@@ -113,7 +113,7 @@ func logCompletion(
 
 	if err != nil {
 		// Credential parsing errors may contain fragments of the supplied token.
-		if method != ynpb.AuthService_IntrospectToken_FullMethodName {
+		if method != ynfb.AuthService_IntrospectToken_FullMethodName {
 			fields = append(fields, zap.Error(err))
 		}
 		log.Error("failed to execute gRPC", fields...)

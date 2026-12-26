@@ -11,7 +11,6 @@ fn main() -> Result<(), Box<dyn Error>> {
             "controlplane/ynpb/v1/inspect.proto",
             "controlplane/ynpb/v1/memory.proto",
             "controlplane/ynpb/v1/counters.proto",
-            "controlplane/ynpb/v1/auth.proto",
         ],
     )
     .runtime("::ync_rpc")

@@ -28,18 +28,32 @@ grant for Unix sockets. Both `Register` and `ListServices` require
 `application/grpc+flatbuffers` over gRPC and `application/flatbuffers`
 over HTTP. The old service name is no longer registered.
 
-When rebuilding an existing checkout, remove both obsolete Go bindings
+Run `ync gateway list` to check registrations. Heartbeats update the last
+seen time of external services. A changed endpoint replaces the old one.
+`ync ready` and `ync metrics` use the same registry for discovery.
+
+## Upgrading authentication clients
+
+Upgrade the gateway and `ync auth whoami` together. In clients and access
+policies, change the service name from `controlplane.ynpb.v1.AuthService`
+to `controlplane.ynfb.v1.AuthService`. The old path is no longer served.
+
+[`IntrospectToken`](../controlplane/ynfb/v1/auth.fbs) requires
+`application/grpc+flatbuffers` over gRPC and `application/flatbuffers` over
+HTTP. An empty token asks the gateway to identify the caller from the
+request metadata or client certificate.
+
+## Rebuilding Go clients
+
+When rebuilding an existing checkout, remove the obsolete Go bindings
 before regenerating the clients. Otherwise, a local build can still compile
 code that imports the old client.
 
 ```sh
 rm -f controlplane/ynpb/v1/gateway.pb.go controlplane/ynpb/v1/gateway_grpc.pb.go
+rm -f controlplane/ynpb/v1/auth.pb.go controlplane/ynpb/v1/auth_grpc.pb.go
 make proto-go flatbuffers-go
 ```
-
-Run `ync gateway list` to check registrations. Heartbeats update the last
-seen time of external services. A changed endpoint replaces the old one.
-`ync ready` and `ync metrics` use the same registry for discovery.
 
 ## How a route update reaches workers
 

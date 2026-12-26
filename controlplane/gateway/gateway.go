@@ -36,7 +36,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/internal/auth/core"
 	"github.com/yanet-platform/yanet2/controlplane/internal/xgrpc"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 )
 
 const gatewayReadinessScope = "gateway"
@@ -600,7 +599,7 @@ func NewGateway(cfg Config, options ...GatewayOption) (*Gateway, error) {
 	newServer := func(options ...grpc.ServerOption) *grpc.Server {
 		server := grpc.NewServer(slices.Concat(serverOpts, options)...)
 		ynfb.RegisterGatewayServer(server, gatewayService)
-		ynpb.RegisterAuthServiceServer(server, authService)
+		ynfb.RegisterAuthServiceServer(server, authService)
 		ynfb.RegisterReadinessServiceServer(server, readinessSvc)
 		ynfb.RegisterMetricsServiceServer(server, metricsService)
 		ynfb.RegisterPortMetricsServiceServer(server, portMetricsService)
@@ -688,7 +687,7 @@ func NewGateway(cfg Config, options ...GatewayOption) (*Gateway, error) {
 
 	for _, service := range []string{
 		ynfb.Gateway_ServiceDesc.ServiceName,
-		ynpb.AuthService_ServiceDesc.ServiceName,
+		ynfb.AuthService_ServiceDesc.ServiceName,
 		ynfb.ReadinessService_ServiceDesc.ServiceName,
 		ynfb.MetricsService_ServiceDesc.ServiceName,
 		ynfb.PortMetricsService_ServiceDesc.ServiceName,
