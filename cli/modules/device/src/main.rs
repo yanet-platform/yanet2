@@ -6,17 +6,8 @@
 
 use clap::Parser;
 use colored::Colorize;
-use tonic::codec::CompressionEncoding;
-use ync::{
-    GlobalArgs,
-    client::{LayeredChannel, Service},
-    errors::Error,
-    output,
-};
-use ynpb::pb::{
-    ListDevicesRequest, ListDevicesResponse, device_service_client::DeviceServiceClient,
-    device_service_server::SERVICE_NAME as DEVICE_SERVICE,
-};
+use device_client::{SERVICE_NAME, client, list_request};
+use ync::{GlobalArgs, client::Service, errors::Error, output};
 
 /// Lists the configured devices with their registry indices.
 #[derive(Debug, Clone, Parser)]
@@ -32,40 +23,35 @@ fn main() -> std::process::ExitCode {
 }
 
 async fn run(cmd: Cmd) -> Result<(), Error> {
-    let mut service = Service::connect_for(&cmd.globals.connection, "device-list", DEVICE_SERVICE, |channel| {
-        DeviceServiceClient::new(channel)
-            .send_compressed(CompressionEncoding::Zstd)
-            .accept_compressed(CompressionEncoding::Zstd)
-            .accept_compressed(CompressionEncoding::Gzip)
-    })
-    .await?;
-    let response = list(&mut service).await?;
-
-    output::data(|| &response, || render(&response));
-
-    Ok(())
-}
-
-type DeviceService = Service<DeviceServiceClient<LayeredChannel>>;
-
-async fn list(service: &mut DeviceService) -> Result<ListDevicesResponse, Error> {
+    let action = "device-list";
+    let mut service = Service::connect_for(&cmd.globals.connection, action, SERVICE_NAME, client).await?;
     let response = service
-        .unary("device-list", ListDevicesRequest {}, async |client, request| {
+        .unary(action, list_request(), async |client, request| {
             client.list(request).await
         })
         .await?;
+    let response = response.root();
 
-    Ok(response)
-}
+    output::data(
+        || response,
+        || {
+            let ids = response.ids().unwrap_or_default();
+            if ids.is_empty() {
+                output::empty(format_args!("No devices found."));
+                return;
+            }
 
-fn render(response: &ListDevicesResponse) {
-    if response.ids.is_empty() {
-        output::empty(format_args!("No devices found."));
-        return;
-    }
+            println!("{:<8} {:<12} {}", "INDEX".bold(), "TYPE".bold(), "NAME".bold());
+            for device in ids {
+                println!(
+                    "{:<8} {:<12} {}",
+                    device.index(),
+                    device.type_().unwrap_or_default(),
+                    device.name().unwrap_or_default()
+                );
+            }
+        },
+    );
 
-    println!("{:<8} {:<12} {}", "INDEX".bold(), "TYPE".bold(), "NAME".bold());
-    for device in &response.ids {
-        println!("{:<8} {:<12} {}", device.index, device.r#type, device.name);
-    }
+    Ok(())
 }

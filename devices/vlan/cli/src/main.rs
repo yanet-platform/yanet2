@@ -12,11 +12,10 @@ use vlanpb::{
 use ync::{
     GlobalArgs,
     client::{LayeredChannel, Service},
-    completion, display,
+    display,
     errors::Error,
     output,
 };
-use ynpb::pb::{ListDevicesRequest, device_service_client::DeviceServiceClient};
 
 #[allow(clippy::std_instead_of_core, non_snake_case)]
 pub mod vlanpb {
@@ -206,24 +205,7 @@ fn binding_rows(device: &Device) -> Vec<BindingRow> {
 }
 
 fn device_candidates() -> Vec<CompletionCandidate> {
-    completion::candidates(Cmd::command, device_client, async move |mut client| {
-        Ok(client
-            .list(ListDevicesRequest {})
-            .await?
-            .into_inner()
-            .ids
-            .into_iter()
-            .filter(|id| id.r#type == "vlan")
-            .map(|id| id.name)
-            .collect())
-    })
-}
-
-fn device_client(channel: LayeredChannel) -> DeviceServiceClient<LayeredChannel> {
-    DeviceServiceClient::new(channel)
-        .send_compressed(CompressionEncoding::Zstd)
-        .accept_compressed(CompressionEncoding::Zstd)
-        .accept_compressed(CompressionEncoding::Gzip)
+    device_client::candidates(Cmd::command, Some("vlan"))
 }
 
 #[cfg(test)]

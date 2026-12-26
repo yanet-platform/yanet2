@@ -9,8 +9,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-ynpb.workspace = true
+device-client.workspace = true
 ync.workspace = true
 clap = { workspace = true, features = ["wrap_help"] }
 clap_complete.workspace = true
-tonic.workspace = true

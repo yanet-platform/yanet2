@@ -15,7 +15,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	plainpb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
 	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
 	vlanpb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanpb/v1"
@@ -84,13 +83,17 @@ func (m Modules) Dump(ctx context.Context, connection grpc.ClientConnInterface, 
 		return err
 	}
 
-	if _, err := capture(ctx, writer, progress, Entry{
+	if err := captureBinary(Entry{
 		Kind:    KindDevices,
-		Path:    "devices.json",
-		Service: ynpb.DeviceService_ServiceDesc.ServiceName,
+		Path:    "devices.fb",
+		Service: ynfb.DeviceService_ServiceDesc.ServiceName,
 		Method:  "List",
-	}, func(ctx context.Context) (proto.Message, error) {
-		return ynpb.NewDeviceServiceClient(connection).List(ctx, &ynpb.ListDevicesRequest{})
+	}, func(ctx context.Context) ([]byte, error) {
+		listing, err := ynfb.NewDeviceServiceClient(connection).List(ctx, ynfb.NewListDevicesRequest())
+		if err != nil {
+			return nil, err
+		}
+		return listing.Table().Bytes, nil
 	}); err != nil {
 		problems = append(problems, err.Error())
 	}

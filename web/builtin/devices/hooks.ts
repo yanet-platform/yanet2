@@ -1,6 +1,8 @@
+import { Encoding } from 'flatbuffers';
 import { useState, useCallback, useEffect, useRef } from 'react';
 import { API, pipelineNames } from '@yanet/core/api';
-import type { DeviceType } from '@yanet/core/api/devices';
+import { deviceIdentity, type DeviceType } from '@yanet/core/api/devices';
+import { decodeString } from '@yanet/core/api/fb';
 import type { DeviceInfo } from '@yanet/core/api/inspect';
 import { deviceTypeManifest } from '@yanet/core/registry';
 import { toaster } from '@yanet/core/utils';
@@ -48,21 +50,21 @@ const computeDirty = (device: LocalDevice, snapshot: LocalDevice | undefined): b
 };
 
 const deviceInfoToLocal = (info: DeviceInfo): LocalDevice => {
-    const type = info.type() ?? '';
+    const id = deviceIdentity(info);
     return {
-        id: { type, name: info.name() ?? '' },
-        type,
+        id,
+        type: id.type,
         inputPipelines: Array.from({ length: info.inputPipelinesLength() }, (_, idx) => {
             const pipeline = info.inputPipelines(idx)!;
-            return { name: pipeline.name() ?? '', weight: pipeline.weight().toString() };
+            return { name: decodeString(pipeline.name(Encoding.UTF8_BYTES)), weight: pipeline.weight().toString() };
         }),
         outputPipelines: Array.from({ length: info.outputPipelinesLength() }, (_, idx) => {
             const pipeline = info.outputPipelines(idx)!;
-            return { name: pipeline.name() ?? '', weight: pipeline.weight().toString() };
+            return { name: decodeString(pipeline.name(Encoding.UTF8_BYTES)), weight: pipeline.weight().toString() };
         }),
         isNew: false,
         isDirty: false,
-        loaded: !deviceTypeManifest(type)?.loadData,
+        loaded: !deviceTypeManifest(id.type)?.loadData,
         ext: {},
     };
 };

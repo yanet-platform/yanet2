@@ -20,11 +20,11 @@ members = [
     "common/rust/commonfb",
     "common/rust/commonpb",
     "common/rust/filterpb",
-    "common/rust/ynpb",
     "cli/ync-build",
     "cli/rpc",
     "cli/rpc/tests/flatbuffers",
     "cli/core",
+    "cli/device",
     "cli/metrics",
     "cli/modules/common",
     "cli/modules/inspect",
@@ -78,9 +78,9 @@ commonpb = { path = "common/rust/commonpb", package = "yanet-commonpb" }
 filterpb = { path = "common/rust/filterpb", package = "yanet-filterpb" }
 ync = { path = "cli/core", package = "yanet-cli" }
 ync-build = { path = "cli/ync-build", package = "yanet-cli-build" }
+device-client = { path = "cli/device", package = "yanet-cli-device-client" }
 metrics-client = { path = "cli/metrics", package = "yanet-cli-metrics-client" }
 ync-rpc = { path = "cli/rpc", package = "yanet-cli-rpc" }
-ynpb = { path = "common/rust/ynpb", package = "yanet-ynpb" }
 
 bytesize = "2"
 clap = { version = "4.5", features = ["derive"] }
@@ -133,6 +133,7 @@ yanet-cli-blackhole = { opt-level = "s", codegen-units = 1 }
 yanet-cli-common = { opt-level = "s", codegen-units = 1 }
 yanet-cli-counters = { opt-level = "s", codegen-units = 1 }
 yanet-cli-decap = { opt-level = "s", codegen-units = 1 }
+yanet-cli-device-client = { opt-level = "s" }
 yanet-cli-device-delete = { opt-level = "s", codegen-units = 1 }
 yanet-cli-device-list = { opt-level = "s", codegen-units = 1 }
 yanet-cli-device-plain = { opt-level = "s", codegen-units = 1 }
@@ -164,4 +165,3 @@ yanet-cli-rpc = { opt-level = "s" }
 yanet-cli-unrdup = { opt-level = "s", codegen-units = 1 }
 yanet-commonpb = { opt-level = "s" }
 yanet-filterpb = { opt-level = "s" }
-yanet-ynpb = { opt-level = "s" }

@@ -4,15 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"unicode/utf8"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/configstore"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 )
 
 // DeviceOwner is the in-process control plane of one device kind, keeping
@@ -39,8 +42,6 @@ type DeviceOwner interface {
 // Device is an in-process gRPC service for listing and deleting dataplane
 // devices.
 type Device struct {
-	ynpb.UnimplementedDeviceServiceServer
-
 	instance *zone.Instance
 	// options reach every delete the service runs itself.
 	options []cpconfig.UpdateOption
@@ -89,35 +90,42 @@ func (m *Device) Endpoint() string { return "" }
 
 // ServicesNames returns the gRPC service names served by this service.
 func (m *Device) ServicesNames() []string {
-	return []string{ynpb.DeviceService_ServiceDesc.ServiceName}
+	return []string{ynfb.DeviceService_ServiceDesc.ServiceName}
 }
 
 // RegisterService registers the service on the given gRPC server.
 func (m *Device) RegisterService(server *grpc.Server) {
-	ynpb.RegisterDeviceServiceServer(server, m)
+	ynfb.RegisterDeviceServiceServer(server, m)
 }
 
 // List returns all configured devices with their registry indices, read
 // from one generation.
 func (m *Device) List(
 	ctx context.Context,
-	request *ynpb.ListDevicesRequest,
-) (*ynpb.ListDevicesResponse, error) {
+	request *ynfb.ListDevicesRequest,
+) (*xgrpc.FlatBuffer[ynfb.ListDevicesResponse], error) {
 	devices, err := m.devices()
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 
-	ids := make([]*ynpb.DeviceId, len(devices))
+	builder := flatbuffers.NewBuilder(64 + 48*len(devices))
+	offsets := make([]flatbuffers.UOffsetT, len(devices))
 	for idx, device := range devices {
-		ids[idx] = &ynpb.DeviceId{
+		if !utf8.ValidString(device.Type) || !utf8.ValidString(device.Name) {
+			return nil, status.Error(codes.Internal, "device type or name is not valid UTF-8")
+		}
+		offsets[idx] = (&ynfb.DeviceIdT{
 			Type:  device.Type,
 			Name:  device.Name,
 			Index: uint32(device.Index),
-		}
+		}).Pack(builder)
 	}
-
-	return &ynpb.ListDevicesResponse{Ids: ids}, nil
+	ids := builder.CreateVectorOfTables(offsets)
+	ynfb.ListDevicesResponseStart(builder)
+	ynfb.ListDevicesResponseAddIds(builder, ids)
+	builder.Finish(ynfb.ListDevicesResponseEnd(builder))
+	return xgrpc.TakeFlatBuffer[ynfb.ListDevicesResponse](builder), nil
 }
 
 // Delete removes a device by name. A predefined topology device is
@@ -130,9 +138,9 @@ func (m *Device) List(
 // the delete cannot interleave with a concurrent update of the same name.
 func (m *Device) Delete(
 	ctx context.Context,
-	request *ynpb.DeleteDeviceRequest,
-) (*ynpb.DeleteDeviceResponse, error) {
-	name := request.GetName()
+	request *ynfb.DeleteDeviceRequest,
+) (*xgrpc.FlatBuffer[ynfb.DeleteDeviceResponse], error) {
+	name := string(request.Name())
 
 	owner, ok, err := m.ownerOf(name)
 	if err != nil {
@@ -141,7 +149,7 @@ func (m *Device) Delete(
 	if ok {
 		switch err := owner.DeleteDevice(name); {
 		case err == nil:
-			return &ynpb.DeleteDeviceResponse{}, nil
+			return deleteDeviceResponse(), nil
 		case errors.Is(err, configstore.ErrNotFound):
 			// Neither the owner nor the registry holds the name, which
 			// the direct delete below reports as not found.
@@ -154,7 +162,13 @@ func (m *Device) Delete(
 		return nil, deleteError(fmt.Errorf("failed to delete device %q: %w", name, err))
 	}
 
-	return &ynpb.DeleteDeviceResponse{}, nil
+	return deleteDeviceResponse(), nil
+}
+
+func deleteDeviceResponse() *xgrpc.FlatBuffer[ynfb.DeleteDeviceResponse] {
+	builder := flatbuffers.NewBuilder(16)
+	builder.Finish((&ynfb.DeleteDeviceResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[ynfb.DeleteDeviceResponse](builder)
 }
 
 // devices returns the devices the dataplane publishes now.

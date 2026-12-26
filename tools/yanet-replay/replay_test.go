@@ -306,7 +306,7 @@ func Test_Whole_RefusesASnapshotThatMissesAnObject(t *testing.T) {
 		Instance: snaptest.Instance(&ynfb.InstanceInfoT{}),
 		Manifest: yanetsnap.Manifest{Files: []yanetsnap.Entry{
 			{Kind: yanetsnap.KindServices, Path: "services.fb", Error: "services: away"},
-			{Kind: yanetsnap.KindDevices, Path: "devices.json", Error: "devices: away"},
+			{Kind: yanetsnap.KindDevices, Path: "devices.fb", Error: "devices: away"},
 		}},
 	}
 	require.NoError(t, whole(snapshot), "a view kept as a record is no object of the configuration")

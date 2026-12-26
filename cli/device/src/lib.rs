@@ -1,0 +1,95 @@
+//! Device registry client shared by the device commands and shell completion.
+
+use clap::Command;
+use clap_complete::engine::CompletionCandidate;
+use flatbuffers::FlatBufferBuilder;
+use tonic::codec::CompressionEncoding;
+use ync::{client::LayeredChannel, completion, rpc::FlatRequest};
+
+mod wire {
+    include!(concat!(env!("OUT_DIR"), "/device_client.rs"));
+}
+
+pub use self::wire::device_service_server::SERVICE_NAME;
+use self::wire::{controlplane::ynfb::v_1 as fb, device_service_client::DeviceServiceClient};
+
+/// Shares compression settings across interactive and completion requests.
+pub fn client(channel: LayeredChannel) -> DeviceServiceClient<LayeredChannel> {
+    DeviceServiceClient::new(channel)
+        .send_compressed(CompressionEncoding::Zstd)
+        .accept_compressed(CompressionEncoding::Zstd)
+        .accept_compressed(CompressionEncoding::Gzip)
+}
+
+/// Requests the full registry in slot order.
+pub fn list_request() -> FlatRequest<fb::ListDevicesRequest<'static>> {
+    let mut builder = FlatBufferBuilder::new();
+    let root = fb::ListDevicesRequest::create(&mut builder, &fb::ListDevicesRequestArgs {});
+    FlatRequest::finish(builder, root)
+}
+
+/// Addresses the device by its exact registry name.
+pub fn delete_request(name: &str) -> FlatRequest<fb::DeleteDeviceRequest<'static>> {
+    let mut builder = FlatBufferBuilder::new();
+    let name = builder.create_string(name);
+    let root = fb::DeleteDeviceRequest::create(&mut builder, &fb::DeleteDeviceRequestArgs { name: Some(name) });
+    FlatRequest::finish(builder, root)
+}
+
+/// Completes names for one device type or the entire registry.
+pub fn candidates(command: impl FnOnce() -> Command, device_type: Option<&str>) -> Vec<CompletionCandidate> {
+    completion::candidates(command, client, async move |mut client| {
+        let response = client.list(list_request()).await?.into_inner();
+        Ok(names(response.root(), device_type))
+    })
+}
+
+fn names(response: fb::ListDevicesResponse<'_>, device_type: Option<&str>) -> Vec<String> {
+    response
+        .ids()
+        .unwrap_or_default()
+        .iter()
+        .filter(|device| device_type.is_none_or(|kind| device.type_() == Some(kind)))
+        .map(|device| device.name().unwrap_or_default().to_owned())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn test_device_json_and_completion_keep_registry_order_and_exact_names() {
+        let mut builder = FlatBufferBuilder::new();
+        let ids = [("plain", "port", 0), ("vlan", "\u{feff}port", 9)].map(|(kind, name, index)| {
+            let type_ = Some(builder.create_string(kind));
+            let name = Some(builder.create_string(name));
+            fb::DeviceId::create(&mut builder, &fb::DeviceIdArgs { type_, name, index })
+        });
+        let ids = Some(builder.create_vector(&ids));
+        let root = fb::ListDevicesResponse::create(&mut builder, &fb::ListDevicesResponseArgs { ids });
+        builder.finish_minimal(root);
+        let response = flatbuffers::root::<fb::ListDevicesResponse>(builder.finished_data()).unwrap();
+
+        assert_eq!(
+            json!({"ids":[
+                {"type":"plain","name":"port","index":0},
+                {"type":"vlan","name":"\u{feff}port","index":9}
+            ]}),
+            serde_json::to_value(response).unwrap()
+        );
+        assert_eq!(vec!["port", "\u{feff}port"], names(response, None));
+        assert_eq!(vec!["\u{feff}port"], names(response, Some("vlan")));
+    }
+
+    #[test]
+    fn test_device_json_keeps_empty_ids_array() {
+        let mut builder = FlatBufferBuilder::new();
+        let root = fb::ListDevicesResponse::create(&mut builder, &fb::ListDevicesResponseArgs::default());
+        builder.finish_minimal(root);
+        let response = flatbuffers::root::<fb::ListDevicesResponse>(builder.finished_data()).unwrap();
+        assert_eq!(json!({"ids":[]}), serde_json::to_value(response).unwrap());
+    }
+}
