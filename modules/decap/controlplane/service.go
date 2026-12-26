@@ -6,12 +6,13 @@ import (
 	"net/netip"
 	"slices"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
-	"github.com/yanet-platform/yanet2/modules/decap/controlplane/decappb/v1"
+	decapfb "github.com/yanet-platform/yanet2/modules/decap/controlplane/decapfb/v1"
 	"github.com/yanet-platform/yanet2/modules/decap/controlplane/decapshm"
 )
 
@@ -35,7 +36,7 @@ type Backend interface {
 
 // DecapService implements the DecapService gRPC server.
 type DecapService struct {
-	decappb.UnimplementedDecapServiceServer
+	decapfb.UnimplementedDecapServiceServer
 
 	core *crud.Core[PrefixSets]
 }
@@ -50,45 +51,39 @@ func NewDecapService(backend Backend) *DecapService {
 // ListConfigs returns all known config names across all dataplane instances.
 func (m *DecapService) ListConfigs(
 	ctx context.Context,
-	req *decappb.ListConfigsRequest,
-) (*decappb.ListConfigsResponse, error) {
-	return &decappb.ListConfigsResponse{Configs: m.core.List()}, nil
+	request *decapfb.ListConfigsRequest,
+) (*xgrpc.FlatBuffer[decapfb.ListConfigsResponse], error) {
+	builder := flatbuffers.NewBuilder(256)
+	response := decapfb.ListConfigsResponseT{Configs: m.core.List()}
+	builder.Finish(response.Pack(builder))
+	return xgrpc.TakeFlatBuffer[decapfb.ListConfigsResponse](builder), nil
 }
 
 // ShowConfig returns the current prefix set for the named config.
 func (m *DecapService) ShowConfig(
 	ctx context.Context,
-	req *decappb.ShowConfigRequest,
-) (*decappb.ShowConfigResponse, error) {
-	name := req.GetName()
+	request *decapfb.ShowConfigRequest,
+) (*xgrpc.FlatBuffer[decapfb.ShowConfigResponse], error) {
+	name := string(request.Name())
 	entry, ok := m.core.Get(name)
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "config %q not found", name)
 	}
 
-	prefixes4, err := commonpb.NewIPv4PrefixesFromPrefixes(entry.Prefixes4)
+	response, err := decapfb.NewShowConfigResponse(entry.Prefixes4, entry.Prefixes6)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "failed to convert prefixes: %v", err)
 	}
-	prefixes6, err := commonpb.NewIPv6PrefixesFromPrefixes(entry.Prefixes6)
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "failed to convert prefixes: %v", err)
-	}
-
-	return &decappb.ShowConfigResponse{Prefixes4: prefixes4, Prefixes6: prefixes6}, nil
+	return response, nil
 }
 
 // UpdateConfig atomically replaces the whole prefix set of the named config.
 func (m *DecapService) UpdateConfig(
 	ctx context.Context,
-	req *decappb.UpdateConfigRequest,
-) (*decappb.UpdateConfigResponse, error) {
-	name := req.GetName()
-	prefixes4, err := commonpb.PrefixesFromNetworks("prefixes4", req.GetPrefixes4())
-	if err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "failed to convert prefixes: %v", err)
-	}
-	prefixes6, err := commonpb.PrefixesFromNetworks("prefixes6", req.GetPrefixes6())
+	request *decapfb.UpdateConfigRequest,
+) (*xgrpc.FlatBuffer[decapfb.UpdateConfigResponse], error) {
+	name := string(request.Name())
+	prefixes4, prefixes6, err := decapfb.ReadPrefixes(request)
 	if err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "failed to convert prefixes: %v", err)
 	}
@@ -101,21 +96,25 @@ func (m *DecapService) UpdateConfig(
 		return nil, crud.PublishError(name, err, decapshm.ErrInvalidPrefix)
 	}
 
-	return &decappb.UpdateConfigResponse{}, nil
+	builder := flatbuffers.NewBuilder(32)
+	builder.Finish((&decapfb.UpdateConfigResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[decapfb.UpdateConfigResponse](builder), nil
 }
 
 // DeleteConfig removes the named config if it is not referenced by any
 // pipeline.
 func (m *DecapService) DeleteConfig(
 	ctx context.Context,
-	req *decappb.DeleteConfigRequest,
-) (*decappb.DeleteConfigResponse, error) {
-	name := req.GetName()
+	request *decapfb.DeleteConfigRequest,
+) (*xgrpc.FlatBuffer[decapfb.DeleteConfigResponse], error) {
+	name := string(request.Name())
 	if err := m.core.Delete(name); err != nil {
 		return nil, crud.DeleteError(name, err)
 	}
 
-	return &decappb.DeleteConfigResponse{}, nil
+	builder := flatbuffers.NewBuilder(32)
+	builder.Finish((&decapfb.DeleteConfigResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[decapfb.DeleteConfigResponse](builder), nil
 }
 
 func comparePrefixes(first, second netip.Prefix) int {
@@ -127,10 +126,6 @@ func comparePrefixes(first, second netip.Prefix) int {
 
 // normalizePrefixes sorts a prefix set and drops duplicates.
 func normalizePrefixes(prefixes []netip.Prefix) []netip.Prefix {
-	return slices.Compact(
-		slices.SortedFunc(
-			slices.Values(prefixes),
-			comparePrefixes,
-		),
-	)
+	slices.SortFunc(prefixes, comparePrefixes)
+	return slices.Compact(prefixes)
 }

@@ -432,7 +432,7 @@ var versionSegmentRe = regexp.MustCompile(`^v[0-9]+$`)
 //
 // It is ordinarily the last slash-separated segment, but this repository's
 // generated protobuf packages live under a semantic-import-versioning
-// segment (e.g. "modules/decap/controlplane/decappb/v1"), whose actual
+// segment (e.g. "modules/route/controlplane/routepb/v1"), whose actual
 // package name — set by the generated go_package option — is the segment
 // before "v1", not "v1" itself. When the last segment matches that pattern,
 // this function falls back to the segment before it instead.

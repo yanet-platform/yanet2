@@ -15,6 +15,7 @@ import (
 	vxlanfb "github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanfb/v1"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	blackholefb "github.com/yanet-platform/yanet2/modules/blackhole/controlplane/blackholefb/v1"
+	decapfb "github.com/yanet-platform/yanet2/modules/decap/controlplane/decapfb/v1"
 )
 
 // FlatBuffersModule captures a verified response and decodes a file into
@@ -118,6 +119,51 @@ func (m blackholeConfig) Restore(ctx context.Context, connection grpc.ClientConn
 
 func (m blackholeConfig) Equal(other BinaryConfig) bool {
 	config, ok := other.(blackholeConfig)
+	return ok && bytes.Equal(m, config)
+}
+
+type decapModule struct{}
+
+func (m decapModule) Show(ctx context.Context, connection grpc.ClientConnInterface, name string) ([]byte, error) {
+	response, err := decapfb.NewDecapServiceClient(connection).ShowConfig(ctx, decapfb.NewShowConfigRequest(name))
+	if err != nil {
+		return nil, err
+	}
+	return response.Table().Bytes, nil
+}
+
+// The read contains only prefix sets. Bind the manifest name once and
+// compare the resulting updates independently of the read's wire layout.
+func (m decapModule) Load(name string, data []byte) (BinaryConfig, error) {
+	var response decapfb.ShowConfigResponse
+	if !response.InitFlatBuffer(data) {
+		return nil, fmt.Errorf("invalid decap FlatBuffer")
+	}
+	if err := commonfb.ValidateTargetName("name", []byte(name), commonfb.MaxModuleNameLen); err != nil {
+		return nil, err
+	}
+	prefixes4, prefixes6, err := decapfb.ReadPrefixes(&response)
+	if err != nil {
+		return nil, err
+	}
+	request, err := decapfb.MarshalUpdateConfig(name, prefixes4, prefixes6)
+	if err != nil {
+		return nil, err
+	}
+	return decapConfig(request), nil
+}
+
+type decapConfig []byte
+
+func (m decapConfig) Restore(ctx context.Context, connection grpc.ClientConnInterface) error {
+	_, err := decapfb.NewDecapServiceClient(connection).UpdateConfig(
+		ctx, xgrpc.WrapFlatBuffer[decapfb.UpdateConfigRequest](m),
+	)
+	return err
+}
+
+func (m decapConfig) Equal(other BinaryConfig) bool {
+	config, ok := other.(decapConfig)
 	return ok && bytes.Equal(m, config)
 }
 

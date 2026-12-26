@@ -4,55 +4,32 @@ import (
 	"net/netip"
 	"testing"
 
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/google/go-cmp/cmp"
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
-	"github.com/yanet-platform/yanet2/modules/decap/controlplane/decappb/v1"
+	decapfb "github.com/yanet-platform/yanet2/modules/decap/controlplane/decapfb/v1"
 )
 
-// mustPrefixes4 returns family-typed IPv4 prefix messages for valid CIDR
-// test inputs.
-func mustPrefixes4(t *testing.T, cidrs ...string) []*commonpb.IPv4Prefix {
-	t.Helper()
-	networks, err := commonpb.NewIPv4PrefixesFromPrefixes(parsePrefixes(cidrs))
-	require.NoError(t, err)
-	return networks
-}
-
-// mustPrefixes6 is mustPrefixes4 for IPv6 prefix messages.
-func mustPrefixes6(t *testing.T, cidrs ...string) []*commonpb.IPv6Prefix {
-	t.Helper()
-	networks, err := commonpb.NewIPv6PrefixesFromPrefixes(parsePrefixes(cidrs))
-	require.NoError(t, err)
-	return networks
-}
-
-// parsePrefixes parses valid CIDR test inputs.
-func parsePrefixes(cidrs []string) []netip.Prefix {
-	out := make([]netip.Prefix, 0, len(cidrs))
-	for _, cidr := range cidrs {
-		out = append(out, netip.MustParsePrefix(cidr))
+// prefixes parses valid CIDR test inputs.
+func prefixes(networks ...string) []netip.Prefix {
+	result := make([]netip.Prefix, len(networks))
+	for idx, network := range networks {
+		result[idx] = netip.MustParsePrefix(network)
 	}
-	return out
+	return result
 }
 
-// prefixStrings returns canonical CIDR text for valid prefix messages of
-// either family.
-func prefixStrings[T interface{ ToPrefix() (netip.Prefix, error) }](t *testing.T, networks []T) []string {
+// updateRequest creates a verified request for the test configuration.
+func updateRequest(t *testing.T, prefixes4, prefixes6 []netip.Prefix) *decapfb.UpdateConfigRequest {
 	t.Helper()
-	strs := make([]string, 0, len(networks))
-	for _, network := range networks {
-		prefix, err := network.ToPrefix()
-		require.NoError(t, err)
-		strs = append(strs, prefix.String())
-	}
-	return strs
+	request, err := decapfb.NewUpdateConfigRequest("decap0", prefixes4, prefixes6)
+	require.NoError(t, err)
+	return fbtest.Receive(request)
 }
 
 // mockModuleHandle is a shared-memory handle whose release always succeeds.
@@ -74,115 +51,110 @@ func (m *mockBackend) Delete(name string) error {
 	return cpconfig.ErrNotFound
 }
 
+// newTestService starts with an empty store and a successful publisher.
 func newTestService(t *testing.T) *DecapService {
 	t.Helper()
 	return NewDecapService(&mockBackend{})
 }
 
+// Test_DecapService_UpdateAndShow verifies that the service masks host
+// bits before sorting and deduplicating each family independently.
 func Test_DecapService_UpdateAndShow(t *testing.T) {
-	svc := newTestService(t)
-	prefix := "10.0.0.0/24"
+	service := newTestService(t)
+	request := updateRequest(t,
+		prefixes("192.0.2.0/24", "10.0.0.0/24", "10.0.0.0/8", "10.0.0.0/24"),
+		prefixes("2001:db8::/32", "::ffff:192.0.2.0/120", "2001:db8::/32"),
+	)
+	var network4 commonfb.IPv4Prefix
+	require.True(t, request.Prefixes4(&network4, 1))
+	require.True(t, network4.Addr(nil).MutateAddr(0x0a000001))
+	var network6 commonfb.IPv6Prefix
+	require.True(t, request.Prefixes6(&network6, 0))
+	require.True(t, network6.Addr(nil).MutateLo(1))
 
-	resp, err := svc.UpdateConfig(t.Context(), &decappb.UpdateConfigRequest{
-		Name:      "decap0",
-		Prefixes4: mustPrefixes4(t, prefix),
-		Prefixes6: mustPrefixes6(t, "2001:db8::/32"),
-	})
-	require.NotNil(t, resp)
+	response, err := service.UpdateConfig(t.Context(), request)
 	require.NoError(t, err)
+	require.NotNil(t, fbtest.Receive(response))
 
-	show, err := svc.ShowConfig(t.Context(), &decappb.ShowConfigRequest{Name: "decap0"})
-	require.NotNil(t, show)
+	show, err := service.ShowConfig(t.Context(), fbtest.Receive(decapfb.NewShowConfigRequest("decap0")))
 	require.NoError(t, err)
-	require.Len(t, show.Prefixes4, 1)
-	require.Equal(t, uint32(0x0a000000), show.Prefixes4[0].GetAddr().GetAddr())
-	require.Equal(t, uint32(24), show.Prefixes4[0].GetPrefixLen())
-	require.Equal(t, []string{"2001:db8::/32"}, prefixStrings(t, show.Prefixes6))
+	result := fbtest.Receive(show)
+	require.True(t, result.Prefixes4(&network4, 1))
+	require.Equal(t, uint32(0x0a000000), network4.Addr(nil).Addr())
+	require.Equal(t, uint32(24), network4.PrefixLen())
+	prefixes4, prefixes6, err := decapfb.ReadPrefixes(result)
+	require.NoError(t, err)
+	require.Equal(t, prefixes("10.0.0.0/8", "10.0.0.0/24", "192.0.2.0/24"), prefixes4)
+	require.Equal(t, prefixes("::ffff:192.0.2.0/120", "2001:db8::/32"), prefixes6)
 }
 
+// Test_DecapService_UpdateFullyReplaces verifies that an omitted family
+// clears the previous set and the other family loses its old prefixes.
 func Test_DecapService_UpdateFullyReplaces(t *testing.T) {
-	svc := newTestService(t)
-
-	_, err := svc.UpdateConfig(t.Context(), &decappb.UpdateConfigRequest{
-		Name:      "decap0",
-		Prefixes4: mustPrefixes4(t, "10.0.0.0/24", "10.0.1.0/24"),
-		Prefixes6: mustPrefixes6(t, "2001:db8::/32"),
-	})
+	service := newTestService(t)
+	_, err := service.UpdateConfig(t.Context(), updateRequest(t,
+		prefixes("10.0.0.0/24", "10.0.1.0/24"), prefixes("2001:db8::/32"),
+	))
 	require.NoError(t, err)
 
-	_, err = svc.UpdateConfig(t.Context(), &decappb.UpdateConfigRequest{
-		Name:      "decap0",
-		Prefixes4: mustPrefixes4(t, "192.168.0.0/16"),
-	})
+	_, err = service.UpdateConfig(t.Context(), updateRequest(t, prefixes("192.168.0.0/16"), nil))
 	require.NoError(t, err)
-
-	show, err := svc.ShowConfig(t.Context(), &decappb.ShowConfigRequest{Name: "decap0"})
-	require.NotNil(t, show)
+	show, err := service.ShowConfig(t.Context(), fbtest.Receive(decapfb.NewShowConfigRequest("decap0")))
 	require.NoError(t, err)
-	require.Empty(t, cmp.Diff([]string{"192.168.0.0/16"}, prefixStrings(t, show.Prefixes4)))
-	require.Empty(t, show.Prefixes6)
+	prefixes4, prefixes6, err := decapfb.ReadPrefixes(fbtest.Receive(show))
+	require.NoError(t, err)
+	require.Equal(t, prefixes("192.168.0.0/16"), prefixes4)
+	require.Empty(t, prefixes6)
 }
 
+// Test_DecapService_ListUpdateList verifies that an empty prefix set still
+// creates a named configuration.
 func Test_DecapService_ListUpdateList(t *testing.T) {
-	svc := newTestService(t)
+	service := newTestService(t)
 	ctx := t.Context()
-
-	list, err := svc.ListConfigs(ctx, &decappb.ListConfigsRequest{})
-	require.NotNil(t, list)
+	request := fbtest.Receive(decapfb.NewListConfigsRequest())
+	list, err := service.ListConfigs(ctx, request)
 	require.NoError(t, err)
-	assert.Empty(t, list.Configs)
+	require.Zero(t, fbtest.Receive(list).ConfigsLength())
 
-	_, err = svc.UpdateConfig(ctx, &decappb.UpdateConfigRequest{
-		Name:      "decap0",
-		Prefixes4: mustPrefixes4(t, "10.0.0.0/24"),
-	})
+	_, err = service.UpdateConfig(ctx, updateRequest(t, nil, nil))
 	require.NoError(t, err)
-
-	list, err = svc.ListConfigs(ctx, &decappb.ListConfigsRequest{})
-	require.NotNil(t, list)
+	list, err = service.ListConfigs(ctx, request)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"decap0"}, list.Configs)
+	response := fbtest.Receive(list)
+	require.Equal(t, 1, response.ConfigsLength())
+	require.Equal(t, "decap0", string(response.Configs(0)))
 }
 
+// Test_DecapService_InvalidPrefix verifies that out-of-range lengths are
+// rejected before publication, including values that overflow a byte.
 func Test_DecapService_InvalidPrefix(t *testing.T) {
-	tests := []struct {
-		name    string
-		request *decappb.UpdateConfigRequest
+	for _, tc := range []struct {
+		name             string
+		length4, length6 uint32
 	}{
-		{
-			name: "missing IPv4 address",
-			request: &decappb.UpdateConfigRequest{
-				Name:      "decap0",
-				Prefixes4: []*commonpb.IPv4Prefix{{PrefixLen: 24}},
-			},
-		},
-		{
-			name: "IPv4 prefix length exceeds address bit length",
-			request: &decappb.UpdateConfigRequest{
-				Name:      "decap0",
-				Prefixes4: []*commonpb.IPv4Prefix{{Addr: &commonpb.IPv4Address{Addr: 0x0a000000}, PrefixLen: 33}},
-			},
-		},
-		{
-			name: "IPv6 prefix length exceeds address bit length",
-			request: &decappb.UpdateConfigRequest{
-				Name:      "decap0",
-				Prefixes6: []*commonpb.IPv6Prefix{{Addr: &commonpb.IPv6Address{}, PrefixLen: 129}},
-			},
-		},
-	}
+		{"IPv4 prefix length exceeds 32", 33, 128},
+		{"IPv6 prefix length exceeds 128", 32, 129},
+		{"IPv4 prefix length overflows a byte", 256, 128},
+		{"IPv6 prefix length overflows a byte", 32, 256},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service := newTestService(t)
+			request := updateRequest(t, prefixes("0.0.0.0/0"), prefixes("::/0"))
+			var network4 commonfb.IPv4Prefix
+			require.True(t, request.Prefixes4(&network4, 0))
+			require.True(t, network4.MutatePrefixLen(tc.length4))
+			var network6 commonfb.IPv6Prefix
+			require.True(t, request.Prefixes6(&network6, 0))
+			require.True(t, network6.MutatePrefixLen(tc.length6))
+			require.NoError(t, request.Validate())
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			svc := newTestService(t)
-
-			resp, err := svc.UpdateConfig(t.Context(), tt.request)
-			require.Nil(t, resp)
+			response, err := service.UpdateConfig(t.Context(), request)
+			require.Nil(t, response)
 			require.Equal(t, codes.InvalidArgument, status.Code(err))
-
-			list, err := svc.ListConfigs(t.Context(), &decappb.ListConfigsRequest{})
+			list, err := service.ListConfigs(t.Context(), fbtest.Receive(decapfb.NewListConfigsRequest()))
 			require.NoError(t, err)
-			assert.Empty(t, list.Configs)
+			require.Zero(t, fbtest.Receive(list).ConfigsLength())
 		})
 	}
 }
@@ -190,25 +162,8 @@ func Test_DecapService_InvalidPrefix(t *testing.T) {
 // Test_DecapService_DeleteConfig_MissingConfig verifies that deleting a
 // config that was never created returns NotFound.
 func Test_DecapService_DeleteConfig_MissingConfig(t *testing.T) {
-	svc := newTestService(t)
-
-	resp, err := svc.DeleteConfig(t.Context(), &decappb.DeleteConfigRequest{Name: "decap0"})
-	require.Nil(t, resp)
+	service := newTestService(t)
+	response, err := service.DeleteConfig(t.Context(), fbtest.Receive(decapfb.NewDeleteConfigRequest("decap0")))
+	require.Nil(t, response)
 	require.Equal(t, codes.NotFound, status.Code(err))
-}
-
-func Test_DecapService_DeduplicatePrefixes(t *testing.T) {
-	svc := newTestService(t)
-	prefix := "10.0.0.0/24"
-
-	_, err := svc.UpdateConfig(t.Context(), &decappb.UpdateConfigRequest{
-		Name:      "decap0",
-		Prefixes4: mustPrefixes4(t, prefix, prefix, prefix),
-	})
-	require.NoError(t, err)
-
-	show, err := svc.ShowConfig(t.Context(), &decappb.ShowConfigRequest{Name: "decap0"})
-	require.NotNil(t, show)
-	require.NoError(t, err)
-	require.Empty(t, cmp.Diff([]string{prefix}, prefixStrings(t, show.Prefixes4)))
 }

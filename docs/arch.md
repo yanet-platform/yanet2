@@ -182,6 +182,22 @@ the published configurations. Recapture [snapshots](../tools/README.md)
 that contain `configs/blackhole/*.json`. Keep the old snapshots with the
 matching binaries for rollback.
 
+## Upgrading Decap clients
+
+Upgrade the control plane, gateway, generic operator, CLI, web UI and
+snapshot tools together. Replace `modules.decap.controlplane.decappb.v1.DecapService`
+with `modules.decap.controlplane.decapfb.v1.DecapService` in external clients,
+access policies and generic operator method paths.
+[All four methods](../modules/decap/controlplane/decapfb/v1/decap.fbs)
+require `application/grpc+flatbuffers` over gRPC and `application/flatbuffers`
+over HTTP. The generic operator includes the Decap schema. Keep CIDR strings
+in the existing `prefixes4` and `prefixes6` YAML lists.
+
+Run `ync decap list` and `ync decap show --name <name>` to check the published
+networks. Recapture [snapshots](../tools/README.md) containing
+`configs/decap/*.json`. Keep the previous clients, gateway, operator
+configuration and snapshots together for rollback.
+
 ## Rebuilding Go clients
 
 When rebuilding an existing checkout, remove the obsolete Go bindings
@@ -204,6 +220,7 @@ rm -f devices/vlan/controlplane/vlanpb/v1/vlan.pb.go devices/vlan/controlplane/v
 rm -f devices/vxlan/controlplane/vxlanpb/v1/vxlan.pb.go devices/vxlan/controlplane/vxlanpb/v1/vxlan_grpc.pb.go
 rm -f devices/trafgen/controlplane/trafgenpb/v1/trafgen.pb.go devices/trafgen/controlplane/trafgenpb/v1/trafgen_grpc.pb.go
 rm -f modules/blackhole/controlplane/blackholepb/v1/blackhole.pb.go modules/blackhole/controlplane/blackholepb/v1/blackhole_grpc.pb.go
+rm -f modules/decap/controlplane/decappb/v1/decap.pb.go modules/decap/controlplane/decappb/v1/decap_grpc.pb.go
 rm -f operators/pipeline/operatorpb/v1/operator.pb.go operators/pipeline/operatorpb/v1/operator_grpc.pb.go
 make proto-go flatbuffers-go
 ```
@@ -359,6 +376,17 @@ union, set the discriminator and payload together, for example
 `protocol_type: Tcp` and `protocol: {syn: true, ack: false}`.
 The operator fills a missing top-level `name`, `module_name` or `config_name`
 from the entry and rejects a conflicting name.
+
+For table fields and vectors of `common.commonfb.v1.IPv4Prefix` or
+`common.commonfb.v1.IPv6Prefix`, the operator requires CIDR strings. This
+applies to linked and external schemas. A mapping such as `{}` is invalid.
+IPv4-mapped addresses belong in the IPv6 list. Quote values beginning
+with a colon in YAML flow sequences.
+
+```yaml
+prefixes4: [192.0.2.0/24]
+prefixes6: ['2001:db8::/32', '::ffff:192.0.2.0/120']
+```
 
 With `poll_interval` enabled, a failed file reload preserves the entire
 previous set of requests. Restart the operator to change schemas.
