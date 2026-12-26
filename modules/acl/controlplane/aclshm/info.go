@@ -4,6 +4,19 @@ package aclshm
 
 import "github.com/yanet-platform/yanet2/controlplane/native/layout"
 
+// Both families report projection sizes across the entire ruleset.
+func setRuleCounts(config *layout.AclModuleConfig, set *ruleset) {
+	config.FilterRuleCountL2 = set.L2.Count
+	config.FilterRuleCountIp4 = set.Plain.Count
+	config.FilterRuleCountIp4Tcp = set.TCP.Count
+	config.FilterRuleCountIp4Udp = set.UDP.Count
+	config.FilterRuleCountIp4Icmp = set.ICMP.Count
+	config.FilterRuleCountIp6 = set.Plain.Count
+	config.FilterRuleCountIp6Tcp = set.TCP.Count
+	config.FilterRuleCountIp6Udp = set.UDP.Count
+	config.FilterRuleCountIp6Icmp = set.ICMP.Count
+}
+
 // Info returns the compile time and the rule counts of the projections an
 // ACL configuration was built with.
 func Info(module *layout.CpModule) ConfigInfo {
