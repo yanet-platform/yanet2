@@ -21,7 +21,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
-	unrduppb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrduppb/v1"
+	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
@@ -68,17 +68,16 @@ func (m *fakePipelines) Get(
 	return xgrpc.WrapFlatBuffer[ynfb.GetPipelineResponse](image), nil
 }
 
-// fakeUnrdup returns the unrdup configuration it is asked
-// for, named as it is asked.
-type fakeUnrdup struct {
-	unrduppb.UnimplementedUnrdupServiceServer
+// fakeRouteMPLS echoes the requested name so each file identifies its owner.
+type fakeRouteMPLS struct {
+	routemplspb.UnimplementedRouteMPLSServiceServer
 }
 
-func (m *fakeUnrdup) ShowConfig(
+func (m *fakeRouteMPLS) ShowConfig(
 	ctx context.Context,
-	request *unrduppb.ShowConfigRequest,
-) (*unrduppb.ShowConfigResponse, error) {
-	return &unrduppb.ShowConfigResponse{Name: request.GetName()}, nil
+	request *routemplspb.ShowConfigRequest,
+) (*routemplspb.ShowConfigResponse, error) {
+	return &routemplspb.ShowConfigResponse{Name: request.GetName()}, nil
 }
 
 // fakePorts returns a port that binds no pipeline, whatever port is asked.
@@ -475,14 +474,14 @@ func Test_Dump_RecordsAClassItCouldNotList(t *testing.T) {
 // apart: each keeps its own file and its own message, where one file for
 // both would replay one under the name of the other.
 func Test_Dump_KeepsTwoObjectsWhoseNamesEscapeAlike(t *testing.T) {
-	escaped := yanetsnap.ObjectPath(yanetsnap.KindConfig, "unrdup", "a/b")
-	literal := strings.TrimSuffix(strings.TrimPrefix(escaped, "configs/unrdup/"), ".json")
+	escaped := yanetsnap.ObjectPath(yanetsnap.KindConfig, "route-mpls", "a/b")
+	literal := strings.TrimSuffix(strings.TrimPrefix(escaped, "configs/route-mpls/"), ".json")
 	inspected := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
-		CpConfigs: []*ynfb.CPConfigInfoT{{Type: "unrdup", Name: "a/b"}, {Type: "unrdup", Name: literal}},
+		CpConfigs: []*ynfb.CPConfigInfoT{{Type: "route-mpls", Name: "a/b"}, {Type: "route-mpls", Name: literal}},
 	}}
 
 	snapshot, problems := captureFrom(t, inspected, func(server *grpc.Server) {
-		unrduppb.RegisterUnrdupServiceServer(server, &fakeUnrdup{})
+		routemplspb.RegisterRouteMPLSServiceServer(server, &fakeRouteMPLS{})
 	})
 
 	require.Empty(t, problems)
@@ -491,7 +490,7 @@ func Test_Dump_KeepsTwoObjectsWhoseNamesEscapeAlike(t *testing.T) {
 	var names []string
 	for _, config := range snapshot.Configs {
 		names = append(names, config.Name)
-		response, ok := config.Response.(*unrduppb.ShowConfigResponse)
+		response, ok := config.Response.(*routemplspb.ShowConfigResponse)
 		require.True(t, ok)
 		require.Equal(t, config.Name, response.GetName(), "each configuration reads back under its own name")
 	}

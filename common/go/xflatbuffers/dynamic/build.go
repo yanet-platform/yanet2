@@ -60,9 +60,14 @@ func (m *encoder) element(field *reflection.Field) (element, error) {
 		}
 		m.schema.Objects(&object, index)
 		result.Object = &object
-		if object.IsStruct() {
+		var attribute reflection.KeyValue
+		if string(object.Name()) == "common.commonfb.v1.IPAddress" && field.AttributesByKey(&attribute, "yaml_address_string") {
+			if !hasAddressLayout(&object) {
+				return element{}, fmt.Errorf("incompatible IP address layout")
+			}
+			result.AddressString = true
+		} else if object.IsStruct() {
 			result.Size, result.Align = int(object.Bytesize()), int(object.Minalign())
-			var attribute reflection.KeyValue
 			switch string(object.Name()) {
 			case "common.commonfb.v1.IPv4Address":
 				result.AddressString = field.AttributesByKey(&attribute, "yaml_address_string")
@@ -111,6 +116,17 @@ func (m *encoder) element(field *reflection.Field) (element, error) {
 		result.Enum = &enumeration
 	}
 	return result, nil
+}
+
+// An external schema may reuse the name with a different wire layout.
+func hasAddressLayout(object *reflection.Object) bool {
+	var field reflection.Field
+	if object.IsStruct() || object.FieldsLength() != 1 || !object.FieldsByKey(&field, "addr") || field.Deprecated() {
+		return false
+	}
+	octets := field.Type(&reflection.Type{})
+	return octets.BaseType() == reflection.BaseTypeVector &&
+		octets.Element() == reflection.BaseTypeUByte && octets.Index() < 0
 }
 
 // Table builds every referenced value before opening the table. Inline
@@ -208,6 +224,13 @@ func (m encoder) Table(object *reflection.Object, input any) (flatbuffers.UOffse
 }
 
 func (m *encoder) reference(item element, value any) (flatbuffers.UOffsetT, error) {
+	if item.AddressString {
+		address, err := parseAddress(value)
+		if err != nil {
+			return 0, err
+		}
+		return commonfb.PutIPAddress(m.Builder, address), nil
+	}
 	if item.Object != nil {
 		return m.Table(item.Object, value)
 	}
@@ -346,12 +369,23 @@ func (m *encoder) write(data []byte, item element, value any) error {
 	return nil
 }
 
-func writeAddress(data []byte, value any) error {
+func parseAddress(value any) (netip.Addr, error) {
 	text, ok := value.(string)
 	if !ok {
-		return fmt.Errorf("expected an IP address string")
+		return netip.Addr{}, fmt.Errorf("expected an IP address string")
 	}
 	address, err := netip.ParseAddr(text)
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	if address.Zone() != "" {
+		return netip.Addr{}, fmt.Errorf("expected an unzoned IPv6 address")
+	}
+	return address, nil
+}
+
+func writeAddress(data []byte, value any) error {
+	address, err := parseAddress(value)
 	if err != nil {
 		return err
 	}
@@ -362,7 +396,7 @@ func writeAddress(data []byte, value any) error {
 		flatbuffers.WriteUint32(data, commonfb.NewIPv4Address(address.As4()).Addr)
 		return nil
 	}
-	if !address.Is6() || address.Zone() != "" {
+	if !address.Is6() {
 		return fmt.Errorf("expected an unzoned IPv6 address")
 	}
 	ipv6 := commonfb.NewIPv6Address(address.As16())

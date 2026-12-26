@@ -24,7 +24,7 @@ import (
 func Test_FreeConfig_ReturnsEveryByte(t *testing.T) {
 	owner := newOwner()
 	free := shmalloc.FreeSize(&owner.Agent.BlockAllocator)
-	module, err := unrdupshm.NewConfig(owner, "unrdup0", source4, source6, mixedServices())
+	module, err := unrdupshm.NewConfig(owner, "unrdup0", withSources(mixedServices()))
 	require.NoError(t, err)
 
 	require.NoError(t, unrdupshm.FreeConfig(module))
@@ -44,7 +44,7 @@ func Test_FreeConfig_RefusesHeldConfig(t *testing.T) {
 	owner, err := agent.Attach(instance, "owner", uint64(8*datasize.MB))
 	require.NoError(t, err)
 	free := shmalloc.FreeSize(&owner.Agent.BlockAllocator)
-	module, err := unrdupshm.NewConfig(owner, "unrdup0", source4, source6, mixedServices())
+	module, err := unrdupshm.NewConfig(owner, "unrdup0", withSources(mixedServices()))
 	require.NoError(t, err)
 	require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{module}, deliver))
 
@@ -65,7 +65,7 @@ func Test_UpdateModules_RefusesSlicePastItsExtents(t *testing.T) {
 		DeviceTypes: []string{"plain"},
 	})
 	owner := dataplane.AttachAgent(t, "owner", uint64(8*datasize.MB))
-	module, err := unrdupshm.NewConfig(owner, "unrdup0", source4, source6, mixedServices())
+	module, err := unrdupshm.NewConfig(owner, "unrdup0", withSources(mixedServices()))
 	require.NoError(t, err)
 
 	dataplane.RequireModuleSliceChecks(t, owner, module, 6)

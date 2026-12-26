@@ -1,5 +1,6 @@
 //go:build linux && (amd64 || arm64)
 
+// Package unrdupshm builds unrdup configurations in shared memory without cgo.
 package unrdupshm
 
 import (
@@ -16,6 +17,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
+	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupconfig"
 )
 
 const (
@@ -79,10 +81,11 @@ func moduleCounterIDs(config *layout.UnrdupModuleConfig) []*uint64 {
 // hold whole as an invalid name, both before anything is allocated. A
 // later failure frees what the build took and unlinks its memory contexts;
 // an exhausted agent fails with the allocator's out-of-memory error.
-func NewConfig(owner *agent.Agent, name string, source4 xnetip.Network4, source6 xnetip.Network6, services []Service) (_ *layout.CpModule, err error) {
+func NewConfig(owner *agent.Agent, name string, settings unrdupconfig.Config) (_ *layout.CpModule, err error) {
 	if err := cpconfig.CheckModuleNames(moduleType, name); err != nil {
 		return nil, err
 	}
+	services := settings.Services
 	if err := checkServices(services); err != nil {
 		return nil, fmt.Errorf("unrdup module %q: %w", name, err)
 	}
@@ -115,7 +118,7 @@ func NewConfig(owner *agent.Agent, name string, source4 xnetip.Network4, source6
 		}
 		*ids[idx] = id
 	}
-	setSources(config, source4, source6)
+	setSources(config, settings.SourceV4, settings.SourceV6)
 
 	if err := buildServices(config, services); err != nil {
 		return nil, fmt.Errorf("unrdup module %q: %w", name, err)
@@ -131,7 +134,7 @@ func NewConfig(owner *agent.Agent, name string, source4 xnetip.Network4, source6
 
 // checkServices refuses services the build cannot take, before it
 // allocates anything.
-func checkServices(services []Service) error {
+func checkServices(services []unrdupconfig.Service) error {
 	for idx := range services {
 		service := &services[idx]
 		if !service.VIP.IsValid() {
@@ -173,7 +176,7 @@ func setAddr(dst *layout.NetAddr, addr netip.Addr) layout.IpFamily {
 
 // buildServices writes the services and the peers of each, a service
 // without peers holding none.
-func buildServices(config *layout.UnrdupModuleConfig, services []Service) error {
+func buildServices(config *layout.UnrdupModuleConfig, services []unrdupconfig.Service) error {
 	if len(services) == 0 {
 		return nil
 	}
@@ -236,7 +239,7 @@ func protoBit(proto uint8) uint32 {
 // Endpoints of one VIP and port share a rule, the first service's, so a
 // port served over both transports stays one match carrying both bits;
 // an endpoint of another transport makes no rule.
-func familyRules(services []Service, is4 bool) []endpointRule {
+func familyRules(services []unrdupconfig.Service, is4 bool) []endpointRule {
 	type key struct {
 		VIP  netip.Addr
 		Port uint16

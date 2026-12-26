@@ -53,7 +53,7 @@ import (
 	routefb "github.com/yanet-platform/yanet2/modules/route/controlplane/routefb/v1"
 	routepb "github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
 	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane"
-	unrduppb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrduppb/v1"
+	unrdupfb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupfb/v1"
 	fwstatemap "github.com/yanet-platform/yanet2/objects/fwstate/controlplane"
 	"github.com/yanet-platform/yanet2/objects/ring/controlplane"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
@@ -228,8 +228,8 @@ var moduleBuilders = map[string]moduleBuilder{
 	"unrdup": func(owner *agent.Agent, deliver cpconfig.Deliver, _ buildOptions) *moduleService {
 		service := unrdup.NewUnrdupService(unrdup.NewBackend(owner, cpconfig.WithDelivery(deliver)))
 		return newModuleService("unrdup",
-			registration{unrduppb.UnrdupService_ServiceDesc.ServiceName, func(server *grpc.Server) {
-				unrduppb.RegisterUnrdupServiceServer(server, service)
+			registration{unrdupfb.UnrdupService_ServiceDesc.ServiceName, func(server *grpc.Server) {
+				unrdupfb.RegisterUnrdupServiceServer(server, service)
 			}},
 		)
 	},

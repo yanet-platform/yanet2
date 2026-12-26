@@ -20,6 +20,7 @@ import (
 	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
 	mirrorfb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorfb/v1"
 	nat64fb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64fb/v1"
+	unrdupfb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupfb/v1"
 )
 
 // FlatBuffersModule captures a verified response and decodes a file into
@@ -205,6 +206,53 @@ func (m mirrorConfig) Restore(ctx context.Context, connection grpc.ClientConnInt
 
 func (m mirrorConfig) Equal(other BinaryConfig) bool {
 	config, ok := other.(mirrorConfig)
+	return ok && bytes.Equal(m, config)
+}
+
+type unrdupModule struct{}
+
+func (m unrdupModule) Show(ctx context.Context, connection grpc.ClientConnInterface, name string) ([]byte, error) {
+	response, err := unrdupfb.NewUnrdupServiceClient(connection).ShowConfig(ctx, unrdupfb.NewShowConfigRequest(name))
+	if err != nil {
+		return nil, err
+	}
+	if response.Config(nil) == nil {
+		return nil, fmt.Errorf("unrdup module %q has no configuration", name)
+	}
+	if string(response.Name()) != name {
+		return nil, fmt.Errorf("received unrdup %q, expected %q", response.Name(), name)
+	}
+	return response.Table().Bytes, nil
+}
+
+func (m unrdupModule) Load(name string, data []byte) (BinaryConfig, error) {
+	var request unrdupfb.UpdateConfigRequest
+	if !request.InitFlatBuffer(data) {
+		return nil, fmt.Errorf("invalid unrdup FlatBuffer")
+	}
+	if err := request.Validate(); err != nil {
+		return nil, err
+	}
+	if string(request.Name()) != name {
+		return nil, fmt.Errorf("file contains unrdup %q, expected %q", request.Name(), name)
+	}
+	if _, err := unrdupfb.ReadConfig(request.Config(nil)); err != nil {
+		return nil, err
+	}
+	return unrdupConfig(data), nil
+}
+
+type unrdupConfig []byte
+
+func (m unrdupConfig) Restore(ctx context.Context, connection grpc.ClientConnInterface) error {
+	_, err := unrdupfb.NewUnrdupServiceClient(connection).UpdateConfig(
+		ctx, xgrpc.WrapFlatBuffer[unrdupfb.UpdateConfigRequest](m),
+	)
+	return err
+}
+
+func (m unrdupConfig) Equal(other BinaryConfig) bool {
+	config, ok := other.(unrdupConfig)
 	return ok && bytes.Equal(m, config)
 }
 

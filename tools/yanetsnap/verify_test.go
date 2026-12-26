@@ -12,7 +12,6 @@ import (
 	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
 	pdumppb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
 	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
-	unrduppb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrduppb/v1"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
@@ -30,7 +29,7 @@ func capturedSnapshot(t *testing.T) *yanetsnap.Snapshot {
 	generator := generatorSnapshot(t, 1000, 1, 2)
 	return &yanetsnap.Snapshot{
 		Instance: snaptest.Instance(&ynfb.InstanceInfoT{
-			DpModules: []*ynfb.DPModuleInfoT{{Name: "unrdup"}},
+			DpModules: []*ynfb.DPModuleInfoT{{Name: "route-mpls"}},
 			Devices: []*ynfb.DeviceInfoT{
 				{
 					Type: "vlan", Name: "vlan100", Index: 0,
@@ -203,16 +202,16 @@ func Test_Compare_NamesWhatTheRegistriesHold(t *testing.T) {
 	}{
 		{
 			name:   "config",
-			object: "config unrdup/unrdup0",
+			object: "config route-mpls/mpls0",
 			holds: func() *yanetsnap.Snapshot {
 				return &yanetsnap.Snapshot{
-					Instance: snaptest.Instance(&ynfb.InstanceInfoT{CpConfigs: []*ynfb.CPConfigInfoT{{Type: "unrdup", Name: "unrdup0"}}}),
-					Configs:  []yanetsnap.Config{{Type: "unrdup", Name: "unrdup0", Response: &unrduppb.ShowConfigResponse{}}},
+					Instance: snaptest.Instance(&ynfb.InstanceInfoT{CpConfigs: []*ynfb.CPConfigInfoT{{Type: "route-mpls", Name: "mpls0"}}}),
+					Configs:  []yanetsnap.Config{{Type: "route-mpls", Name: "mpls0", Response: &routemplspb.ShowConfigResponse{}}},
 				}
 			},
 			unread: func() *yanetsnap.Snapshot {
 				return &yanetsnap.Snapshot{
-					Instance: snaptest.Instance(&ynfb.InstanceInfoT{CpConfigs: []*ynfb.CPConfigInfoT{{Type: "unrdup", Name: "unrdup0"}}}),
+					Instance: snaptest.Instance(&ynfb.InstanceInfoT{CpConfigs: []*ynfb.CPConfigInfoT{{Type: "route-mpls", Name: "mpls0"}}}),
 				}
 			},
 		},

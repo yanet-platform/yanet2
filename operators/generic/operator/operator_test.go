@@ -29,6 +29,7 @@ import (
 
 	commonoperator "github.com/yanet-platform/yanet2/common/go/operator"
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
+	"github.com/yanet-platform/yanet2/common/go/xflatbuffers/reflection"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
@@ -38,6 +39,7 @@ import (
 	mirrorfb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorfb/v1"
 	nat64fb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64fb/v1"
 	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
+	unrdupfb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupfb/v1"
 	"github.com/yanet-platform/yanet2/operators/generic/operator"
 
 	_ "github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
@@ -233,6 +235,7 @@ type pollingGateway struct {
 
 	forward      forwardServer
 	nat64        nat64Server
+	unrdup       unrdupServer
 	mu           sync.Mutex
 	requests     []proto.Message
 	aclUpdates   []aclUpdate
@@ -415,6 +418,21 @@ func (m *nat64Server) UpdateConfig(
 	return xgrpc.TakeFlatBuffer[nat64fb.UpdateConfigResponse](builder), nil
 }
 
+// unrdupServer records the decoded request with its ordered peers and endpoints.
+type unrdupServer struct {
+	unrdupfb.UnimplementedUnrdupServiceServer
+	update atomic.Pointer[unrdupfb.UpdateConfigRequest]
+}
+
+func (m *unrdupServer) UpdateConfig(
+	ctx context.Context, request *unrdupfb.UpdateConfigRequest,
+) (*xgrpc.FlatBuffer[unrdupfb.UpdateConfigResponse], error) {
+	m.update.Store(request)
+	builder := flatbuffers.NewBuilder(32)
+	builder.Finish((&unrdupfb.UpdateConfigResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[unrdupfb.UpdateConfigResponse](builder), nil
+}
+
 // startPollingGateway serves linked modules and an optional unlinked schema.
 func startPollingGateway(t *testing.T, files *protoregistry.Files) (*pollingGateway, string) {
 	t.Helper()
@@ -445,6 +463,7 @@ func startPollingGateway(t *testing.T, files *protoregistry.Files) (*pollingGate
 	dscpfb.RegisterDscpServiceServer(server, dscpServer{Gateway: gateway})
 	forwardfb.RegisterForwardServiceServer(server, &gateway.forward)
 	nat64fb.RegisterNAT64ServiceServer(server, &gateway.nat64)
+	unrdupfb.RegisterUnrdupServiceServer(server, &gateway.unrdup)
 	aclfb.RegisterACLServiceServer(server, aclServer{Gateway: gateway})
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.Stop)
@@ -951,6 +970,93 @@ func Test_NewOperator_NAT64InvalidAddress(t *testing.T) {
 			require.ErrorContains(t, err, "mappings: [0]: "+tc.field)
 		})
 	}
+}
+
+// Test_NewOperator_UnrdupServices verifies that linked and external schemas
+// preserve the order of mixed-family peers and the selected transports.
+func Test_NewOperator_UnrdupServices(t *testing.T) {
+	for _, source := range []string{"linked", "external"} {
+		t.Run(source, func(t *testing.T) {
+			path := writeModuleConfig(t, `
+config:
+  source_v4: 10.0.0.1/30
+  source_v6: "2001:db8:a::1/96"
+  services:
+    - vip: 192.0.2.1
+      peers: [10.0.0.10, "2001:db8:b::11"]
+      endpoints: [{port: 443, protocol: PROTOCOL_TCP}, {port: 53, protocol: 2}]
+`)
+			gateway, endpoint := startPollingGateway(t, nil)
+			config := decodeConfig(t, moduleInstance("unrdup", unrdupfb.UnrdupService_UpdateConfig_FullMethodName, path))
+			var options []operator.Option
+			if source == "external" {
+				schema := filepath.Join(t.TempDir(), "unrdup.bfbs")
+				require.NoError(t, os.WriteFile(schema, []byte(unrdupfb.UnrdupService_BinarySchema), 0o600))
+				config.Configs[0].Descriptors = schema
+			} else {
+				options = append(options, operator.WithFlatBuffers(unrdupfb.UnrdupService_BinarySchema))
+			}
+			runnable, err := operator.NewOperator(pollConfig(config, endpoint), options...)
+			require.NoError(t, err)
+			runPollingOperator(t, runnable)
+			require.Eventually(t, func() bool {
+				return gateway.unrdup.update.Load() != nil
+			}, 5*time.Second, 5*time.Millisecond)
+
+			request := gateway.unrdup.update.Load()
+			require.Equal(t, "unrdup0", string(request.Name()))
+			settings, err := unrdupfb.ReadConfig(request.Config(nil))
+			require.NoError(t, err)
+			require.Equal(t, "10.0.0.0/30", settings.SourceV4.String())
+			require.Equal(t, "2001:db8:a::/96", settings.SourceV6.String())
+			require.Len(t, settings.Services, 1)
+			service := settings.Services[0]
+			require.Equal(t, netip.MustParseAddr("192.0.2.1"), service.VIP)
+			require.Equal(t, []netip.Addr{
+				netip.MustParseAddr("10.0.0.10"), netip.MustParseAddr("2001:db8:b::11"),
+			}, service.Peers)
+			require.Equal(t, []*unrdupfb.EndpointT{
+				{Port: 443, Protocol: unrdupfb.ProtocolPROTOCOL_TCP}, {Port: 53, Protocol: unrdupfb.ProtocolPROTOCOL_UDP},
+			}, request.Config(nil).UnPack().Services[0].Endpoints)
+		})
+	}
+}
+
+// Test_NewOperator_UnrdupInvalidService verifies that invalid address
+// strings and unknown transports fail at the offending field.
+func Test_NewOperator_UnrdupInvalidService(t *testing.T) {
+	for _, tc := range []struct {
+		name, service, field string
+	}{
+		{"scoped VIP", `vip: "fe80::1%eth0"`, "vip"},
+		{"object in place of text", `vip: {addr: [192, 0, 2, 1]}`, "vip"},
+		{"invalid peer", `peers: [10.0.0.1, 123]`, "peers: [1]"},
+		{"prefix instead of address", `peers: [192.0.2.1/24]`, "peers: [0]"},
+		{"unknown transport", `endpoints: [{port: 443, protocol: 257}]`, "endpoints: [0]: protocol"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeModuleConfig(t, "config: {services: [{"+tc.service+"}]}")
+			config := decodeConfig(t, moduleInstance("unrdup", unrdupfb.UnrdupService_UpdateConfig_FullMethodName, path))
+			_, err := operator.NewOperator(config, operator.WithFlatBuffers(unrdupfb.UnrdupService_BinarySchema))
+			require.ErrorContains(t, err, "services: [0]: "+tc.field)
+		})
+	}
+}
+
+// Test_NewOperator_IncompatibleAddress verifies that a different address
+// type with the same name cannot use the built-in byte vector encoder.
+func Test_NewOperator_IncompatibleAddress(t *testing.T) {
+	data := []byte(unrdupfb.UnrdupService_BinarySchema)
+	schema := reflection.GetRootAsSchema(data, 0)
+	var address reflection.Object
+	require.True(t, schema.ObjectsByKey(&address, "common.commonfb.v1.IPAddress"))
+	var field reflection.Field
+	require.True(t, address.FieldsByKey(&field, "addr"))
+	require.True(t, field.Type(nil).MutateElement(reflection.BaseTypeByte))
+	path := writeModuleConfig(t, "config: {services: [{vip: 192.0.2.1}]}")
+	config := decodeConfig(t, moduleInstance("unrdup", unrdupfb.UnrdupService_UpdateConfig_FullMethodName, path))
+	_, err := operator.NewOperator(config, operator.WithFlatBuffers(string(data)))
+	require.ErrorContains(t, err, "incompatible IP address layout")
 }
 
 // Test_NewOperator_ACLNetworkMapping verifies that the shared network

@@ -23,7 +23,7 @@ import (
 	decap "github.com/yanet-platform/yanet2/modules/decap/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/tests/forwardtest"
 	unrdup "github.com/yanet-platform/yanet2/modules/unrdup/controlplane"
-	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupshm"
+	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupconfig"
 )
 
 const (
@@ -72,10 +72,10 @@ func setupHarnessForVIP(
 ) *nativetest.Dataplane {
 	t.Helper()
 
-	return setupServices(t, sources, []unrdupshm.Service{{
+	return setupServices(t, sources, []unrdupconfig.Service{{
 		VIP:       serviceVIP,
 		Peers:     peers,
-		Endpoints: []unrdupshm.Endpoint{{Port: servicePort, Proto: ipprotoTCP}},
+		Endpoints: []unrdupconfig.Endpoint{{Port: servicePort, Proto: ipprotoTCP}},
 	}}, withDecap...)
 }
 
@@ -84,7 +84,7 @@ func setupHarnessForVIP(
 func setupServices(
 	t testing.TB,
 	sources []xnetip.Network,
-	services []unrdupshm.Service,
+	services []unrdupconfig.Service,
 	withDecap ...bool,
 ) *nativetest.Dataplane {
 	t.Helper()
@@ -136,13 +136,13 @@ func newBackend(t testing.TB, harness *nativetest.Dataplane, agent *nativeagent.
 
 // moduleConfig returns the configuration of the sources, each taken as
 // its family's, and the services.
-func moduleConfig(sources []xnetip.Network, services []unrdupshm.Service) *unrdup.ModuleConfig {
-	config := &unrdup.ModuleConfig{Services: services}
+func moduleConfig(sources []xnetip.Network, services []unrdupconfig.Service) *unrdupconfig.Config {
+	config := &unrdupconfig.Config{Services: services}
 	for _, source := range sources {
-		if source.Addr().Is4() {
-			config.SourceV4 = source
-		} else {
-			config.SourceV6 = source
+		if network, ok := source.IPv4(); ok {
+			config.SourceV4 = network
+		} else if network, ok := source.IPv6(); ok {
+			config.SourceV6 = network
 		}
 	}
 	return config
@@ -154,7 +154,7 @@ func publishServices(
 	t testing.TB,
 	backend unrdup.Backend,
 	sources []xnetip.Network,
-	services []unrdupshm.Service,
+	services []unrdupconfig.Service,
 ) {
 	t.Helper()
 
@@ -961,11 +961,11 @@ func Test_Unrdup_ClassifiesTheQuotedEndpoint(t *testing.T) {
 	const otherPort = 8443
 	const highestPort = 65535
 
-	harness := setupServices(t, bothSources(), []unrdupshm.Service{
+	harness := setupServices(t, bothSources(), []unrdupconfig.Service{
 		{
 			VIP:   vip,
 			Peers: []netip.Addr{peerV4},
-			Endpoints: []unrdupshm.Endpoint{
+			Endpoints: []unrdupconfig.Endpoint{
 				{Port: servicePort, Proto: ipprotoTCP},
 				{Port: servicePort, Proto: ipprotoUDP},
 				{Port: highestPort, Proto: ipprotoTCP},
@@ -974,12 +974,12 @@ func Test_Unrdup_ClassifiesTheQuotedEndpoint(t *testing.T) {
 		{
 			VIP:       vip,
 			Peers:     []netip.Addr{peerV6},
-			Endpoints: []unrdupshm.Endpoint{{Port: otherPort, Proto: ipprotoUDP}},
+			Endpoints: []unrdupconfig.Endpoint{{Port: otherPort, Proto: ipprotoUDP}},
 		},
 		{
 			VIP:   vip6,
 			Peers: []netip.Addr{peerV4, peerV6},
-			Endpoints: []unrdupshm.Endpoint{
+			Endpoints: []unrdupconfig.Endpoint{
 				{Port: servicePort, Proto: ipprotoTCP},
 				{Port: otherPort, Proto: ipprotoUDP},
 			},
@@ -1088,10 +1088,10 @@ func Test_Unrdup_FailedUpdateKeepsThePublishedConfig(t *testing.T) {
 	harness, agent := newHarness(t)
 	backend := newBackend(t, harness, agent)
 	sources := []xnetip.Network{mustNetwork(sourceV4)}
-	services := []unrdupshm.Service{{
+	services := []unrdupconfig.Service{{
 		VIP:       vip,
 		Peers:     []netip.Addr{peerV4},
-		Endpoints: []unrdupshm.Endpoint{{Port: servicePort, Proto: ipprotoTCP}},
+		Endpoints: []unrdupconfig.Endpoint{{Port: servicePort, Proto: ipprotoTCP}},
 	}}
 	publishServices(t, backend, sources, services)
 	wirePipeline(t, harness, agent)
@@ -1116,10 +1116,10 @@ func Test_Unrdup_EmptyUpdateClearsPublishedServices(t *testing.T) {
 	harness, agent := newHarness(t)
 	backend := newBackend(t, harness, agent)
 	sources := []xnetip.Network{mustNetwork(sourceV4)}
-	publishServices(t, backend, sources, []unrdupshm.Service{{
+	publishServices(t, backend, sources, []unrdupconfig.Service{{
 		VIP:       vip,
 		Peers:     []netip.Addr{peerV4},
-		Endpoints: []unrdupshm.Endpoint{{Port: servicePort, Proto: ipprotoTCP}},
+		Endpoints: []unrdupconfig.Endpoint{{Port: servicePort, Proto: ipprotoTCP}},
 	}})
 	wirePipeline(t, harness, agent)
 	frame := servedError().frame()
@@ -1333,9 +1333,9 @@ func (m errorCase) setup(t *testing.T) *nativetest.Dataplane {
 		sources = append(sources, mustNetwork(sourceV6))
 	}
 	peers := []netip.Addr{peerV4, peerV6}[:m.Peers]
-	endpoints := []unrdupshm.Endpoint{{Port: servicePort, Proto: ipprotoTCP}}
+	endpoints := []unrdupconfig.Endpoint{{Port: servicePort, Proto: ipprotoTCP}}
 
-	return setupServices(t, sources, []unrdupshm.Service{
+	return setupServices(t, sources, []unrdupconfig.Service{
 		{VIP: vip, Peers: peers, Endpoints: endpoints},
 		{VIP: errorVIP6, Peers: peers, Endpoints: endpoints},
 	})

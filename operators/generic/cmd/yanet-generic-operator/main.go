@@ -18,6 +18,7 @@ import (
 	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
 	mirrorfb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorfb/v1"
 	nat64fb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64fb/v1"
+	unrdupfb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupfb/v1"
 	op "github.com/yanet-platform/yanet2/operators/generic/operator"
 )
 
@@ -42,6 +43,7 @@ func factory(cfg *op.Config, log *zap.Logger) (operator.Runnable, error) {
 			forwardfb.ForwardService_BinarySchema,
 			mirrorfb.MirrorService_BinarySchema,
 			nat64fb.NAT64Service_BinarySchema,
+			unrdupfb.UnrdupService_BinarySchema,
 			plainfb.DevicePlainService_BinarySchema,
 			vlanfb.DeviceVlanService_BinarySchema,
 			vxlanfb.DeviceVxlanService_BinarySchema,
