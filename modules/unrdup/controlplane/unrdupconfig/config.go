@@ -16,17 +16,29 @@ type Config struct {
 	Services []Service
 }
 
-// Endpoint is a served transport endpoint. Its port is in host byte order.
+// Endpoint is a served transport endpoint; its port is in host byte order.
 type Endpoint struct {
 	Port uint16
 	// Proto is the IP protocol number of the transport.
-	Proto uint8
+	Proto         uint8
+	VSIncarnation [32]byte
 }
 
 // Service is a VIP whose ICMP errors are cloned to its peers when they
 // quote one of its endpoints.
 type Service struct {
-	VIP       netip.Addr
-	Peers     []netip.Addr
-	Endpoints []Endpoint
+	Incarnation       [32]byte
+	ModuleIncarnation [32]byte
+	VIP               netip.Addr
+	Peers             []netip.Addr
+	Locals            []netip.Addr
+	Ingress           string
+	FanoutRate        uint32
+	FanoutBurst       uint32
+	Endpoints         []Endpoint
+}
+
+// ValidSource excludes multicast and limited broadcast even for dormant families.
+func ValidSource(addr netip.Addr) bool {
+	return addr.IsValid() && addr.Zone() == "" && !addr.IsUnspecified() && !addr.Is4In6() && !addr.IsMulticast() && (!addr.Is4() || addr.As4()[0] != 0 && addr.As4() != [4]byte{255, 255, 255, 255})
 }

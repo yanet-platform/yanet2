@@ -11,9 +11,6 @@ workspace = true
 [dependencies]
 ync.workspace = true
 flatbuffers = { workspace = true, features = ["serialize"] }
-netip.workspace = true
-rules.workspace = true
-tabled = { workspace = true, features = ["derive"] }
 log.workspace = true
 clap.workspace = true
 tonic.workspace = true

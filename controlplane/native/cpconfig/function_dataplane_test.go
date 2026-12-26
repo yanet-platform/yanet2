@@ -696,3 +696,30 @@ func Test_UpdateFunctions_ReorderedModules(t *testing.T) {
 		check()
 	}
 }
+
+// Test_UpdateFunctions_StageHandoff verifies that publication freezes the old
+// subtotal until the worker switches and adds its final old round exactly once.
+func Test_UpdateFunctions_StageHandoff(t *testing.T) {
+	memory := newPublishedFixture(t)
+	frames := icmpPackets(t, 2)
+	tags := []zone.CounterTag{{Key: "pipeline", Value: "drop"}, {Key: "kind", Value: "function"}}
+	deliver := cpconfig.WithDelivery(func(dp *layout.DpConfig, gen *layout.CpConfigGen) error {
+		switch gen.Verdict.State {
+		case layout.CpConfigGenVerdictPrepare:
+			if err := memory.Deliver(dp, gen); err != nil {
+				return err
+			}
+			require.Len(t, handlePackets(t, memory, frames), 2)
+			return nil
+		case layout.CpConfigGenVerdictAccepted:
+			require.Len(t, handlePackets(t, memory, frames[:1]), 1)
+			require.Equal(t, uint64(2), counterTotal(t, memory, "drop", tags...))
+		}
+		return memory.Deliver(dp, gen)
+	})
+	err := cpconfig.UpdateFunctions(memory.Instance(), []cpconfig.FunctionConfig{{
+		Name: "drop", Chains: []cpconfig.FunctionChainConfig{chainOf("drop_chain", 1, "b")},
+	}}, deliver)
+	require.NoError(t, err)
+	require.Equal(t, uint64(3), counterTotal(t, memory, "drop", tags...))
+}

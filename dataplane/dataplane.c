@@ -838,6 +838,7 @@ dataplane_init(
 			"trafgen",
 			"vxlan",
 			"l3b",
+			"set_mss",
 			"mirror",
 			"unrdup",
 		};
@@ -887,6 +888,7 @@ dataplane_init(
 			"route_fib",
 			"l3b_virtual_service",
 			"l3b_session_table",
+			"l3b_ownership",
 			"ring",
 		};
 		// Object types the config names beside the built-in ones, such

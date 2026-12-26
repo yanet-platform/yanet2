@@ -8,80 +8,97 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
-	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupconfig"
-	unrdupfb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupfb/v1"
+	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupfb/v1"
 	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupshm"
 )
 
-// Backend abstracts shared memory operations.
-type Backend interface {
-	// Update builds a module config from the sources and services and
-	// publishes it to the dataplane.
-	Update(name string, payload *unrdupconfig.Config) (crud.Handle, error)
-	// Delete removes a module config.
-	Delete(name string) error
+type projectionStore interface {
+	List(ctx context.Context) ([]string, error)
+	Show(ctx context.Context, name string, configOnly bool) (*unrdupfb.ShowConfigResponseT, error)
+	Apply(ctx context.Context, name string, config *unrdupconfig.Config, expected []byte) ([]byte, error)
 }
 
 type UnrdupService struct {
 	unrdupfb.UnimplementedUnrdupServiceServer
 
-	core *crud.Core[*unrdupconfig.Config]
+	store projectionStore
 }
 
-func NewUnrdupService(backend Backend) *UnrdupService {
-	return &UnrdupService{
-		core: crud.NewCore(backend),
-	}
+func NewUnrdupService(store projectionStore) *UnrdupService {
+	return &UnrdupService{store: store}
 }
+
+// ValidatesUnaryRequests tells the interceptor that handlers validate their own inputs.
+func (*UnrdupService) ValidatesUnaryRequests() bool { return true }
 
 func (m *UnrdupService) ListConfigs(
 	ctx context.Context,
 	request *unrdupfb.ListConfigsRequest,
 ) (*xgrpc.FlatBuffer[unrdupfb.ListConfigsResponse], error) {
-	builder := flatbuffers.NewBuilder(256)
-	builder.Finish((&unrdupfb.ListConfigsResponseT{Configs: m.core.List()}).Pack(builder))
-	return xgrpc.TakeFlatBuffer[unrdupfb.ListConfigsResponse](builder), nil
+	names, err := m.store.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return pack[unrdupfb.ListConfigsResponse](&unrdupfb.ListConfigsResponseT{Configs: names}), nil
 }
 
 func (m *UnrdupService) ShowConfig(
 	ctx context.Context,
 	request *unrdupfb.ShowConfigRequest,
 ) (*xgrpc.FlatBuffer[unrdupfb.ShowConfigResponse], error) {
-	name := string(request.Name())
-	config, ok := m.core.Get(name)
-	if !ok {
-		return nil, status.Errorf(codes.NotFound, "config %q not found", name)
+	if err := request.Validate(); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	return unrdupfb.NewShowConfigResponse(name, config), nil
+	response, err := m.store.Show(ctx, string(request.Name()), request.ConfigOnly())
+	if err != nil {
+		return nil, err
+	}
+	return pack[unrdupfb.ShowConfigResponse](response), nil
 }
 
 func (m *UnrdupService) UpdateConfig(
 	ctx context.Context,
 	request *unrdupfb.UpdateConfigRequest,
 ) (*xgrpc.FlatBuffer[unrdupfb.UpdateConfigResponse], error) {
-	name := string(request.Name())
-	config, err := unrdupfb.ReadConfig(request.Config(nil))
+	if err := request.Validate(); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	updated, err := unrdupfb.ReadConfig(request.Config(nil))
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	if err := m.core.Replace(name, config); err != nil {
-		return nil, crud.PublishError(name, err, unrdupshm.ErrInvalidService)
+
+	if err := unrdupshm.ValidateProjection(updated.Services); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	builder := flatbuffers.NewBuilder(32)
-	builder.Finish((&unrdupfb.UpdateConfigResponseT{}).Pack(builder))
-	return xgrpc.TakeFlatBuffer[unrdupfb.UpdateConfigResponse](builder), nil
+	revision, err := m.store.Apply(ctx, string(request.Name()), updated, request.ExpectedRevisionBytes())
+	if err != nil {
+		return nil, err
+	}
+	return pack[unrdupfb.UpdateConfigResponse](&unrdupfb.UpdateConfigResponseT{Revision: revision}), nil
 }
 
+// DeleteConfig removes the named config if it is not referenced by any
+// pipeline.
 func (m *UnrdupService) DeleteConfig(
 	ctx context.Context,
 	request *unrdupfb.DeleteConfigRequest,
 ) (*xgrpc.FlatBuffer[unrdupfb.DeleteConfigResponse], error) {
-	name := string(request.Name())
-	if err := m.core.Delete(name); err != nil {
-		return nil, crud.DeleteError(name, err)
+	if err := request.Validate(); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	builder := flatbuffers.NewBuilder(32)
-	builder.Finish((&unrdupfb.DeleteConfigResponseT{}).Pack(builder))
-	return xgrpc.TakeFlatBuffer[unrdupfb.DeleteConfigResponse](builder), nil
+	if _, err := m.store.Apply(ctx, string(request.Name()), nil, request.ExpectedRevisionBytes()); err != nil {
+		return nil, err
+	}
+
+	return pack[unrdupfb.DeleteConfigResponse](&unrdupfb.DeleteConfigResponseT{}), nil
+}
+
+func pack[T any](message interface {
+	Pack(*flatbuffers.Builder) flatbuffers.UOffsetT
+}) *xgrpc.FlatBuffer[T] {
+	builder := flatbuffers.NewBuilder(256)
+	builder.Finish(message.Pack(builder))
+	return xgrpc.TakeFlatBuffer[T](builder)
 }

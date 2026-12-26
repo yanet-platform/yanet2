@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"unsafe"
 
+	"github.com/yanet-platform/yanet2/controlplane/native/internal/registry"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 )
@@ -317,11 +318,65 @@ func readCounter(group *CounterGroup, index map[string]int, handles []shm.Ptr[by
 	values := make([]uint64, size)
 	if size != 0 && handles != nil {
 		if first := handles[nameIdx].Get(); first != nil {
-			copy(values, unsafe.Slice((*uint64)(unsafe.Pointer(first)), size))
+			// A pin keeps the storage alive, but a new owner can clear a retired slot.
+			words := unsafe.Slice((*uint64)(unsafe.Pointer(first)), size)
+			for idx := range words {
+				values[idx] = atomic.LoadUint64(&words[idx])
+			}
 		}
 	}
 	group.Counters[counter].Values[worker] = values
 	return values
+}
+
+// FreezeStageCounters snapshots changed boundaries under the publication
+// lock. Each worker replaces its snapshot after its last old round.
+func FreezeStageCounters(gen *layout.CpConfigGen) {
+	roots := registry.Slice(gen.ConfigGenEctxs.Get(), gen.ConfigGenEctxCount)
+	for root := range registry.Pointees(roots) {
+		current := root.CounterStorageRegistry.Get()
+		if current == nil || current.FirstChanged == 0 {
+			continue
+		}
+		previous := current.Previous.Get()
+		old := registry.Slice(previous.Items.Get(), previous.Count)
+		items := registry.Slice(current.Items.Get(), current.Count)
+		for at := current.FirstChanged; at != 0; {
+			item := &items[at-1]
+			parent := &old[item.PreviousStage]
+			item.RetiredValues = parent.RetiredValues
+			for offset := uint64(1); offset <= parent.Descendants; offset++ {
+				child := &old[uint64(item.PreviousStage)+offset]
+				for raw, target := range child.StageTargets[parent.StageDepth-1] {
+					if target != 0 {
+						addStagePair(child, raw, item.RetiredValues[2*(target-1):][:2])
+					}
+				}
+			}
+			item.PendingSample = 1
+			at = item.NextChanged
+		}
+	}
+}
+
+func addStagePair(child *layout.CpCounterStorage, raw int, values []uint64) {
+	position := uint64(child.StageSlots[raw])
+	if position == 0 {
+		return
+	}
+	storage := child.Storage.Get()
+	if storage == nil || storage.Registry.IsNil() || position > storage.Registry.Get().Count || storage.CounterValueHandles.IsNil() {
+		return
+	}
+	handles := unsafe.Slice(storage.CounterValueHandles.Get(), storage.Registry.Get().Count)
+	first := handles[position-1].Get()
+	if first == nil {
+		return
+	}
+	pair := unsafe.Slice((*uint64)(unsafe.Pointer(first)), 2)
+	for component := range values {
+		values[component] += atomic.LoadUint64(&pair[component])
+	}
 }
 
 // A parent query includes raw descendant values even when its predicates
@@ -359,23 +414,7 @@ func addStageCounters(subtree []layout.CpCounterStorage, index uint64, values []
 				if int(target) != slot+1 {
 					continue
 				}
-				position := uint64(child.StageSlots[raw])
-				if position == 0 {
-					continue
-				}
-				storage := child.Storage.Get()
-				if storage == nil || storage.Registry.IsNil() || position > storage.Registry.Get().Count || storage.CounterValueHandles.IsNil() {
-					continue
-				}
-				handles := unsafe.Slice(storage.CounterValueHandles.Get(), storage.Registry.Get().Count)
-				first := handles[position-1].Get()
-				if first == nil {
-					continue
-				}
-				pair := unsafe.Slice((*uint64)(unsafe.Pointer(first)), 2)
-				for component := range values {
-					values[component] += atomic.LoadUint64(&pair[component])
-				}
+				addStagePair(child, raw, values)
 			}
 		}
 		return

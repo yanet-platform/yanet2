@@ -1,11 +1,12 @@
 package unrdupfb
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"math"
 	"net/netip"
-	"slices"
+	"unicode/utf8"
 
 	flatbuffers "github.com/google/flatbuffers/go"
 	"github.com/yanet-platform/xnetip"
@@ -29,8 +30,8 @@ func ReadConfig(source *Config) (*unrdupconfig.Config, error) {
 			return nil, fmt.Errorf("source_v4: %w", err)
 		}
 		config.SourceV4 = block.Network()
-		if config.SourceV4.Addr().IsUnspecified() {
-			return nil, errors.New("source_v4 address must not be unspecified")
+		if bits, _ := config.SourceV4.PrefixLen(); bits != 32 || !unrdupconfig.ValidSource(config.SourceV4.Addr()) {
+			return nil, errors.New("invalid source_v4 address or mask")
 		}
 	}
 	if network := source.SourceV6(nil); network != nil {
@@ -41,8 +42,8 @@ func ReadConfig(source *Config) (*unrdupconfig.Config, error) {
 		if _, ok := block.PrefixLen(); !ok {
 			return nil, errors.New("source_v6 mask must be contiguous")
 		}
-		if block.Addr().Is4In6() || block.Addr().IsUnspecified() {
-			return nil, errors.New("source_v6 address must not be IPv4-mapped or unspecified")
+		if bits, _ := block.PrefixLen(); bits != 128 || !unrdupconfig.ValidSource(block.Addr()) {
+			return nil, errors.New("invalid source_v6 address or mask (IPv4-mapped or unspecified)")
 		}
 		config.SourceV6 = block
 	}
@@ -54,7 +55,7 @@ func ReadConfig(source *Config) (*unrdupconfig.Config, error) {
 	var peerCount, endpointCount int
 	for idx := range source.ServicesLength() {
 		source.Services(&service, idx)
-		peerCount += service.PeersLength()
+		peerCount += service.PeersLength() + service.LocalsLength()
 		endpointCount += service.EndpointsLength()
 		if peerCount+endpointCount > budget {
 			return nil, fmt.Errorf("services[%d]: expanded vectors exceed the message size", idx)
@@ -67,8 +68,9 @@ func ReadConfig(source *Config) (*unrdupconfig.Config, error) {
 	for idx := range config.Services {
 		source.Services(&service, idx)
 		target := &config.Services[idx]
-		peerCount, endpointCount := service.PeersLength(), service.EndpointsLength()
-		target.Peers, peers = peers[:peerCount:peerCount], peers[peerCount:]
+		peerCount, endpointCount := service.PeersLength()+service.LocalsLength(), service.EndpointsLength()
+		n := service.PeersLength()
+		target.Peers, target.Locals, peers = peers[:n:n], peers[n:peerCount:peerCount], peers[peerCount:]
 		target.Endpoints, endpoints = endpoints[:endpointCount:endpointCount], endpoints[endpointCount:]
 		if err := readService(&service, config, idx, served); err != nil {
 			return nil, fmt.Errorf("config: services[%d]: %w", idx, err)
@@ -84,9 +86,20 @@ type portOwner struct {
 
 func readService(source *Service, config *unrdupconfig.Config, index int, served map[netip.AddrPort]portOwner) error {
 	target := &config.Services[index]
-	if len(target.Peers) == 0 {
-		return errors.New("peers must contain at least one peer")
+	// FlatBuffers lengths alone cannot distinguish absent and empty lists.
+	table := source.Table()
+	if table.Offset(6) == 0 {
+		return errors.New("peers are required")
 	}
+	if table.Offset(10) == 0 || len(source.Ingress()) == 0 || len(source.Ingress()) > 79 || !utf8.Valid(source.Ingress()) || source.FanoutRate() == 0 || source.FanoutBurst() == 0 {
+		return errors.New("locals, ingress and positive rate and burst are required")
+	}
+	if !validIdentity(source.ModuleIncarnationBytes()) {
+		return errors.New("invalid module incarnation")
+	}
+	target.Ingress = string(source.Ingress())
+	target.ModuleIncarnation = [32]byte(source.ModuleIncarnationBytes())
+	target.FanoutRate, target.FanoutBurst = source.FanoutRate(), source.FanoutBurst()
 	if len(target.Endpoints) == 0 {
 		return errors.New("endpoints must contain at least one endpoint")
 	}
@@ -94,36 +107,33 @@ func readService(source *Service, config *unrdupconfig.Config, index int, served
 	if err != nil {
 		return fmt.Errorf("vip: %w", err)
 	}
-	target.VIP = vip.Unmap()
+	if vip.Is4In6() {
+		return errors.New("vip must not be IPv4-mapped")
+	}
+	target.VIP = vip
+	target.Incarnation = sha256.Sum256(vip.AsSlice())
 	if target.VIP.IsUnspecified() {
 		return errors.New("vip must not be unspecified")
 	}
 
-	seen := map[netip.Addr]struct{}{}
-	var peer commonfb.IPAddress
-	for idx := range target.Peers {
-		source.Peers(&peer, idx)
-		address, err := peer.ToAddr()
-		if err != nil {
-			return fmt.Errorf("peers[%d]: %w", idx, err)
+	var member commonfb.IPAddress
+	for _, list := range []struct {
+		Name      string
+		Addresses []netip.Addr
+		Read      func(*commonfb.IPAddress, int) bool
+	}{{"peers", target.Peers, source.Peers}, {"locals", target.Locals, source.Locals}} {
+		for idx := range list.Addresses {
+			list.Read(&member, idx)
+			address, err := member.ToAddr()
+			if err != nil {
+				return fmt.Errorf("%s[%d]: %w", list.Name, idx, err)
+			}
+			if address.Is4In6() || address.IsUnspecified() {
+				return fmt.Errorf("%s[%d]: address must not be unspecified or IPv4-mapped", list.Name, idx)
+			}
+			list.Addresses[idx] = address
 		}
-		address = address.Unmap()
-		if address.IsUnspecified() {
-			return fmt.Errorf("peers[%d]: address must not be unspecified", idx)
-		}
-		if _, ok := seen[address]; ok {
-			return fmt.Errorf("peers[%d]: peer %s is listed twice", idx, address)
-		}
-		seen[address] = struct{}{}
-		if address.Is4() && config.SourceV4.Addr().IsUnspecified() {
-			return fmt.Errorf("peers[%d]: peer %s needs source_v4 to be set", idx, address)
-		}
-		if address.Is6() && config.SourceV6.Addr().IsUnspecified() {
-			return fmt.Errorf("peers[%d]: peer %s needs source_v6 to be set", idx, address)
-		}
-		target.Peers[idx] = address
 	}
-
 	var endpoint Endpoint
 	for idx := range target.Endpoints {
 		source.Endpoints(&endpoint, idx)
@@ -151,67 +161,67 @@ func readService(source *Service, config *unrdupconfig.Config, index int, served
 		}
 		served[key] = portOwner{Service: index, Protocols: owner.Protocols | bit}
 
-		target.Endpoints[idx] = unrdupconfig.Endpoint{Port: port, Proto: protocol}
+		if !validIdentity(endpoint.VsIncarnationBytes()) {
+			return fmt.Errorf("endpoints[%d]: invalid VS incarnation", idx)
+		}
+		target.Endpoints[idx] = unrdupconfig.Endpoint{VSIncarnation: [32]byte(endpoint.VsIncarnationBytes()), Port: port, Proto: protocol}
 	}
 	return nil
 }
 
-// NewShowConfigResponse returns masked sources and unmapped VIPs and peers.
 func NewShowConfigResponse(name string, config *unrdupconfig.Config) *xgrpc.FlatBuffer[ShowConfigResponse] {
-	// Each IPv6 address needs 16 bytes plus its vector length, table
-	// and reference. Each service also has a VIP and two vectors.
-	const addressSize = 16 + 4 + 8 + 4
-	const serviceSize = addressSize + 16 + 4 + 2*4
-	const endpointSize = 2 * flatbuffers.SizeUint32
-	size := 128 + len(name) + serviceSize*len(config.Services)
-	var maxPeers int
-	for _, service := range config.Services {
-		size += addressSize*len(service.Peers) + endpointSize*len(service.Endpoints)
-		maxPeers = max(maxPeers, len(service.Peers))
-	}
-	builder := flatbuffers.NewBuilder(size)
-	offsets := make([]flatbuffers.UOffsetT, len(config.Services)+maxPeers)
-	services, peers := offsets[:len(config.Services)], offsets[len(config.Services):]
-	for idx, service := range config.Services {
-		vip := commonfb.PutIPAddress(builder, service.VIP)
-		for index, peer := range service.Peers {
-			peers[index] = commonfb.PutIPAddress(builder, peer)
-		}
-		peerVector := builder.CreateVectorOfTables(peers[:len(service.Peers)])
-		ServiceStartEndpointsVector(builder, len(service.Endpoints))
-		for _, endpoint := range slices.Backward(service.Endpoints) {
-			var protocol Protocol
-			switch endpoint.Proto {
-			case unix.IPPROTO_TCP:
-				protocol = ProtocolPROTOCOL_TCP
-			case unix.IPPROTO_UDP:
-				protocol = ProtocolPROTOCOL_UDP
-			}
-			CreateEndpoint(builder, uint32(endpoint.Port), protocol)
-		}
-		endpoints := builder.EndVector(len(service.Endpoints))
-		ServiceStart(builder)
-		ServiceAddVip(builder, vip)
-		ServiceAddPeers(builder, peerVector)
-		ServiceAddEndpoints(builder, endpoints)
-		services[idx] = ServiceEnd(builder)
-	}
-	serviceVector := builder.CreateVectorOfTables(services)
-	ConfigStart(builder)
-	if !config.SourceV4.Addr().IsUnspecified() {
-		commonfb.PutIPv4Network(builder, config.SourceV4)
-		ConfigAddSourceV4(builder, builder.Offset())
-	}
-	if !config.SourceV6.Addr().IsUnspecified() {
-		commonfb.PutIPv6Network(builder, config.SourceV6)
-		ConfigAddSourceV6(builder, builder.Offset())
-	}
-	ConfigAddServices(builder, serviceVector)
-	offset := ConfigEnd(builder)
-	nameOffset := builder.CreateString(name)
-	ShowConfigResponseStart(builder)
-	ShowConfigResponseAddName(builder, nameOffset)
-	ShowConfigResponseAddConfig(builder, offset)
-	builder.Finish(ShowConfigResponseEnd(builder))
+	builder := flatbuffers.NewBuilder(256)
+	builder.Finish((&ShowConfigResponseT{Name: name, Config: ConfigObject(config)}).Pack(builder))
 	return xgrpc.TakeFlatBuffer[ShowConfigResponse](builder)
+}
+
+func ConfigObject(m *unrdupconfig.Config) *ConfigT {
+	services := make([]*ServiceT, 0, len(m.Services))
+	for idx := range m.Services {
+		services = append(services, serviceObject(&m.Services[idx]))
+	}
+
+	config := &ConfigT{Services: services}
+	if !m.SourceV4.Addr().IsUnspecified() {
+		config.SourceV4 = commonfb.NewIPv4Network(m.SourceV4)
+	}
+	if !m.SourceV6.Addr().IsUnspecified() {
+		config.SourceV6 = commonfb.NewIPv6Network(m.SourceV6)
+	}
+	return config
+}
+
+func serviceObject(service *unrdupconfig.Service) *ServiceT {
+	addresses := func(members []netip.Addr) []*commonfb.IPAddressT {
+		list := make([]*commonfb.IPAddressT, 0, len(members))
+		for _, member := range members {
+			list = append(list, commonfb.NewIPAddressFromAddr(member))
+		}
+		return list
+	}
+
+	endpoints := make([]*EndpointT, 0, len(service.Endpoints))
+	for _, endpoint := range service.Endpoints {
+		protocol := ProtocolPROTOCOL_UNSPECIFIED
+		switch endpoint.Proto {
+		case unix.IPPROTO_TCP:
+			protocol = ProtocolPROTOCOL_TCP
+		case unix.IPPROTO_UDP:
+			protocol = ProtocolPROTOCOL_UDP
+		}
+
+		endpoints = append(endpoints, &EndpointT{
+			VsIncarnation: endpoint.VSIncarnation[:],
+			Port:          uint32(endpoint.Port),
+			Protocol:      protocol,
+		})
+	}
+
+	return &ServiceT{
+		Vip:   commonfb.NewIPAddressFromAddr(service.VIP),
+		Peers: addresses(service.Peers), Locals: addresses(service.Locals), Ingress: service.Ingress,
+		ModuleIncarnation: service.ModuleIncarnation[:],
+		FanoutRate:        service.FanoutRate, FanoutBurst: service.FanoutBurst,
+		Endpoints: endpoints,
+	}
 }

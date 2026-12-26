@@ -1,5 +1,10 @@
 # l3b Full MVP Specification
 
+> For current ownership, policy publication, operational updates, health,
+> quorum and UNRDUP, see the [operator overview](l3b-operator-overview.md).
+> The [FlatBuffers v2 schema](../modules/l3b/controlplane/l3bfb/v2/l3b_v2.fbs)
+> defines the sole registered L3B service. Legacy health RPCs are superseded.
+
 Status: **candidate; accountable approval outstanding; runtime evidence NOT RUN**.
 This is the integration spine, not a smaller fixed-topology MVP or a production
 pilot. It does not close an issue, select production grants or authorize a run.

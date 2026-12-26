@@ -22,4 +22,8 @@
 struct l3b_session_table_object {
 	struct cp_object cp_object;
 	fwtable_t table;
+	// Each worker owns one position across all links and replacements.
+	uint64_t *worker_cursors;
+	uint16_t worker_count;
+	uint32_t retirement;
 };

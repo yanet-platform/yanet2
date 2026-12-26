@@ -150,7 +150,10 @@
 // The IPv6 ACL core shares destination decisions across workers.
 // 82: Stage contexts keep only local counter handles. Each worker's
 // counter registry holds the aggregation plan and retired totals.
-#define YANET_MODULE_ABI_VERSION 82
+// 83: L3B v2 changes session records, real bindings and packet metadata.
+// Workers process object requests through the new dp_object handler and
+// config_gen_ectx.pending_object. Reverse ownership uses an object link.
+#define YANET_MODULE_ABI_VERSION 83
 
 // Symbol name a module .so exports carrying its compiled-against
 // YANET_MODULE_ABI_VERSION, as a uint32_t global.

@@ -25,10 +25,7 @@ use std::{
 };
 
 use flatbuffers::FlatBufferBuilder;
-use netip as _;
-use rules as _;
 use support::{GrpcBody, Page, fb, finish, hex, object, real};
-use tabled as _;
 use tokio::{process::Command, time::timeout};
 use tonic::{
     body::Body,
@@ -289,7 +286,7 @@ async fn test_pinned_live_publication_keeps_slots_during_cleanup_and_requires_a_
 
 #[tokio::test]
 async fn test_malformed_receipt_is_data_loss() {
-    let args = ["service", "create", "--name", "dns", "--permit", "AQ=="];
+    let args = ["vs", "retire", "--name", "dns", "--expected-token", "AQ=="];
     for response in [hex(EMPTY_RECEIPT), hex(MISSING_TOKEN)] {
         let data = json_reply(response, &args, false).await;
         assert_eq!(false, data["ok"]);
@@ -726,7 +723,17 @@ async fn test_a_token_page_with_pending_cleanup_still_blanks_its_runtime() {
 async fn test_a_filtered_inventory_keeps_its_filter_in_the_hint() {
     let mut b = FlatBufferBuilder::new();
     let member = object(&mut b, "vs0", &[4]);
+    let token = Some(b.create_vector(&[1u8]));
+    let member = fb::ObjectSummary::create(
+        &mut b,
+        &fb::ObjectSummaryArgs {
+            ref_: Some(member),
+            token,
+            ..Default::default()
+        },
+    );
     let args = fb::InventoryPageArgs {
+        membership_revision: token,
         members: Some(b.create_vector(&[member])),
         complete: false,
         next_cursor: Some(b.create_vector(&[9u8])),
@@ -1084,11 +1091,11 @@ async fn test_every_operation_reaches_its_own_rpc() {
     let vs_document = directory.path().join("vs.yaml");
     fs::write(
         &vs_document,
-        "key:\n  vip: 192.0.2.10\nparent:\n  name: parent\n  incarnation: AQ==\nreals: []\n",
+        "key:\n  vip: 192.0.2.10\nparent:\n  name: parent\n  incarnation: AQ==\nreals: {members: []}\n",
     )
     .unwrap();
     let bindings_document = directory.path().join("bindings.yaml");
-    fs::write(&bindings_document, "bindings: []\n").unwrap();
+    fs::write(&bindings_document, "services: {members: []}\n").unwrap();
     let targets_document = directory.path().join("targets.yaml");
     fs::write(&targets_document, "targets: []\n").unwrap();
 
@@ -1096,7 +1103,7 @@ async fn test_every_operation_reaches_its_own_rpc() {
     let bindings = bindings_document.to_str().expect("a bindings path").to_owned();
     let targets = targets_document.to_str().expect("a targets path").to_owned();
 
-    let cases: [(&[&str], &str); 22] = [
+    let cases: [(&[&str], &str); 20] = [
         (&["prepare-create", "virtual-service", "vs0"], "PrepareCreate"),
         (
             &["vs", "create", "--name", "vs0", "--file", &vs, "--permit", "AQ=="],
@@ -1153,17 +1160,8 @@ async fn test_every_operation_reaches_its_own_rpc() {
             "UpdateRealServerState",
         ),
         (
-            &[
-                "vs",
-                "set-real-weight",
-                "--name",
-                "vs0",
-                "--expected-token",
-                "AQ==",
-                "--file",
-                &targets,
-            ],
-            "UpdateRealServerWeight",
+            &["vs", "retire", "--name", "vs0", "--expected-token", "AQ=="],
+            "RetireVirtualService",
         ),
         (
             &[
@@ -1200,14 +1198,6 @@ async fn test_every_operation_reaches_its_own_rpc() {
         (
             &["module-config", "status", "--name", "mc0", "--limit", "9"],
             "GetModuleConfigStatus",
-        ),
-        (
-            &["service", "create", "--name", "svc0", "--permit", "AQ=="],
-            "CreateService",
-        ),
-        (
-            &["service", "delete", "--name", "svc0", "--expected-token", "AQ=="],
-            "DeleteService",
         ),
         (&["service", "list"], "ListServices"),
         (&["service", "get", "--name", "svc0"], "GetService"),
@@ -1251,7 +1241,7 @@ async fn test_every_operation_reaches_its_own_rpc() {
             assert!(!output.status.success());
             assert!(output.stdout.is_empty());
         }
-        assert_eq!(22, paths.lock().expect("the path recorder").len());
+        assert_eq!(cases.len(), paths.lock().expect("the path recorder").len());
     };
 
     tokio::select! {

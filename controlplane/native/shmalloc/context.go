@@ -223,6 +223,11 @@ func ContextRealloc(context *layout.MemoryContext, data unsafe.Pointer, oldSize,
 	return moved
 }
 
+// MaxArrayLen returns the number of non-zero-sized elements that fit in one block.
+func MaxArrayLen[T any]() uint64 {
+	return MaxSize / uint64(unsafe.Sizeof(*new(T)))
+}
+
 // AllocArray allocates count elements of T from a context, holding the
 // bytes the allocator left, and reports whether it got them.
 //

@@ -12,8 +12,12 @@ const keySeed = 0x9e3779b9
 // A tail of fewer than four bytes is hashed last byte first, as C hashes
 // it: the slot a key lands in is part of the shared format.
 func FNV1a[Key string | []byte](key Key, seed uint32) uint64 {
+	return extendFNV1a(key, uint64(14695981039346656037)^uint64(seed))
+}
+
+// Only complete four-byte blocks can precede a separately hashed tail.
+func extendFNV1a[Key string | []byte](key Key, hash uint64) uint64 {
 	const prime = 1099511628211
-	hash := uint64(14695981039346656037) ^ uint64(seed)
 	whole := len(key) &^ 3
 	for idx := range whole {
 		hash = (hash ^ uint64(key[idx])) * prime

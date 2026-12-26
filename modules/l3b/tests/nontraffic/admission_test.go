@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -23,12 +24,13 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/gateway"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/yncp"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	dscp "github.com/yanet-platform/yanet2/modules/dscp/controlplane"
 	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
-	l3bfb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bfb/v1"
+	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bfb/v2"
 )
 
 // newL3BDirectorConfig creates a ready fixture with one configured module.
@@ -53,6 +55,23 @@ func Test_Director_L3BNontrafficAdmission(t *testing.T) {
 	for _, tc := range []string{"empty read-only runtime", "canceled before startup", "occupied listener"} {
 		t.Run(tc, func(t *testing.T) {
 			config := newL3BDirectorConfig(t)
+			if tc == "empty read-only runtime" {
+				// The attachment-only fixture has no worker to adopt the empty generation.
+				directory := t.TempDir()
+				t.Setenv(nativetest.KeepEnv, directory)
+				dataplane := nativetest.NewDataplane(t, nativetest.Config{
+					CPMemory:    uint64(128 * datasize.MB),
+					Devices:     []string{"port0"},
+					Modules:     []string{"l3b"},
+					ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table", "l3b_ownership"},
+				})
+				require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), nil, cpconfig.WithDelivery(dataplane.Deliver)))
+				files, err := filepath.Glob(filepath.Join(directory, "*"))
+				require.NoError(t, err)
+				require.Len(t, files, 1)
+				config.MemoryPath = files[0]
+				config.Modules.L3B.Unwrap().MemoryPath = xcfg.MustNonEmptyString(files[0])
+			}
 			if tc == "occupied listener" {
 				listener, err := net.Listen("tcp", "127.0.0.1:0")
 				require.NoError(t, err)
@@ -124,27 +143,33 @@ func Test_Director_L3BNontrafficAdmission(t *testing.T) {
 				ynfb.NewListServicesRequest(), grpc.WaitForReady(true),
 			)
 			require.NoError(t, err)
-			serviceName := l3bfb.L3bService_ServiceDesc.ServiceName
+			serviceName := pb.L3bService_ServiceDesc.ServiceName
 			var modules []string
 			for _, service := range discovery.UnPack().Services {
-				if service.Kind == ynfb.BackendKindBACKEND_KIND_IN_PROCESS {
-					modules = append(modules, service.Backend.Name)
+				name := service.Backend.Name
+				if strings.HasPrefix(name, "modules.l3b.") {
+					require.Equal(t, ynfb.BackendKindBACKEND_KIND_IN_PROCESS, service.Kind)
+					modules = append(modules, name)
 				}
 			}
 			require.Equal(t, []string{serviceName}, modules)
 			require.Equal(t, 1, logs.FilterMessage("registered service in registry").
 				FilterField(zap.String("service", serviceName)).Len())
 
-			client := l3bfb.NewL3bServiceClient(connection)
-			services, err := client.ListServices(ctx, l3bfb.NewListServicesRequest())
+			client := pb.NewL3bServiceClient(connection)
+			services, err := pb.Call(ctx, client.ListServices, &pb.ListServicesRequestT{})
 			require.NoError(t, err)
-			require.Zero(t, services.ServicesLength())
-			configs, err := client.ListModuleConfigs(ctx, l3bfb.NewListModuleConfigsRequest())
+			require.True(t, services.Page.Complete)
+			require.Empty(t, services.Page.Members)
+			require.Empty(t, services.Page.NextCursor)
+			configs, err := pb.Call(ctx, client.ListModuleConfigs, &pb.ListModuleConfigsRequestT{})
 			require.NoError(t, err)
-			require.Zero(t, configs.ConfigsLength())
-			_, err = client.GetService(ctx, l3bfb.NewGetServiceRequest("missing"))
+			require.True(t, configs.Page.Complete)
+			require.Empty(t, configs.Page.Members)
+			require.Empty(t, configs.Page.NextCursor)
+			_, err = pb.Call(ctx, client.GetService, &pb.GetServiceRequestT{Name: "missing"})
 			require.Equal(t, codes.NotFound, status.Code(err))
-			_, err = client.ListSessions(ctx, l3bfb.NewListSessionsRequest("missing", 0, 1))
+			_, err = pb.Call(ctx, client.ListSessions, &pb.ListSessionsRequestT{Name: "missing", Limit: 1})
 			require.Equal(t, codes.NotFound, status.Code(err))
 		})
 	}

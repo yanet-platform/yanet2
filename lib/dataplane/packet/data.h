@@ -40,6 +40,7 @@ packet_headroom_prepend(struct rte_mbuf *mbuf, uint16_t len) {
 	if (rte_pktmbuf_headroom(mbuf) < sizeof(struct packet) + len) {
 		return NULL;
 	}
+	packet_invalidate_quote(mbuf_to_packet(mbuf));
 	return rte_pktmbuf_prepend(mbuf, len);
 }
 
@@ -57,5 +58,8 @@ _Static_assert(
 // the packet has been counted would desync that front's cached byte sum.
 static inline void
 packet_refresh_data_len(struct packet *packet) {
+	// Translation can rewrite the quote and decapsulation can strip a peer
+	// tunnel.
+	packet_invalidate_quote(packet);
 	packet->data_len = rte_pktmbuf_data_len(packet_to_mbuf(packet));
 }

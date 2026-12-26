@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <rte_ether.h>
 #include <rte_ip.h>
@@ -29,6 +30,8 @@
 #include "lib/dataplane/worker/worker.h"
 
 #include "filter_lookup.h"
+#include "lib/dataplane/packet/decap.h"
+#include "objects/l3b/dataplane/ownership.h"
 
 #define UNRDUP_TUNNEL_TTL 64
 #define UNRDUP_IPV6_EXTENSION_LIMIT 8
@@ -85,6 +88,7 @@ unrdup_count_packet(
 
 struct unrdup_offending_flow {
 	struct net_addr vip;
+	struct net_addr client;
 	uint8_t ports[2 * sizeof(uint16_t)];
 	enum ip_family family;
 	uint8_t proto;
@@ -394,8 +398,61 @@ unrdup_skip_ipv6_ext(
 	return UNRDUP_HEADER_VALID;
 }
 
+// Validate the complete message before consulting its type, including in a
+// clone.
+static uint64_t
+unrdup_check_icmp(
+	const struct unrdup_module_config *config,
+	struct rte_mbuf *mbuf,
+	uint32_t network,
+	uint32_t offset,
+	uint32_t end,
+	bool ipv4
+) {
+	if (network > offset || offset > end ||
+	    end - offset < sizeof(struct yanet_icmp_hdr)) {
+		return config->malformed_counter_id;
+	}
+	if (ipv4) {
+		uint16_t sum;
+		if (!yanet_icmp_checksum_sum(
+			    mbuf, network, offset - network, &sum
+		    ) ||
+		    sum != UINT16_MAX) {
+			return config->bad_ipv4_checksum;
+		}
+		if (!yanet_icmp_checksum_sum(
+			    mbuf, offset, end - offset, &sum
+		    ) ||
+		    sum != UINT16_MAX) {
+			return config->bad_icmp4_checksum;
+		}
+	} else {
+		struct rte_ipv6_hdr storage;
+		const struct rte_ipv6_hdr *ip = rte_pktmbuf_read(
+			mbuf, network, sizeof(storage), &storage
+		);
+		if (!ip || !yanet_icmp6_checksum_valid(mbuf, ip, offset, end)) {
+			return config->bad_icmp6_checksum;
+		}
+	}
+	uint8_t storage;
+	const uint8_t *type = rte_pktmbuf_read(mbuf, offset, 1, &storage);
+	if (!type) {
+		return config->malformed_counter_id;
+	}
+	bool accepted = ipv4 ? unrdup_icmp4_accepted(*type)
+			     : unrdup_icmp6_accepted(*type);
+	return accepted ? COUNTER_INVALID : config->unsupported_icmp;
+}
+
 static int
-unrdup_is_tunneled_icmp_error(struct packet *packet, uint32_t outer_end) {
+unrdup_is_tunneled_icmp_error(
+	const struct unrdup_module_config *config,
+	struct packet *packet,
+	uint32_t outer_end,
+	uint64_t *failure
+) {
 	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
 	uint32_t offset = packet->transport_header.offset;
 
@@ -432,11 +489,13 @@ unrdup_is_tunneled_icmp_error(struct packet *packet, uint32_t outer_end) {
 		}
 
 		uint32_t icmp_offset = offset + header_len;
-		if (!yanet_icmp4_checksum_valid(
-			    mbuf, offset, icmp_offset, offset + total_len
-		    )) {
+		*failure = unrdup_check_icmp(
+			config, mbuf, offset, icmp_offset, outer_end, true
+		);
+		if (*failure != COUNTER_INVALID) {
 			return 0;
 		}
+		*failure = config->malformed_counter_id;
 
 		struct yanet_icmp_hdr icmp_storage;
 		const struct yanet_icmp_hdr *icmp = rte_pktmbuf_read(
@@ -479,11 +538,13 @@ unrdup_is_tunneled_icmp_error(struct packet *packet, uint32_t outer_end) {
 			return 0;
 		}
 
-		if (!yanet_icmp6_checksum_valid(
-			    mbuf, inner, icmp_offset, inner_end
-		    )) {
+		*failure = unrdup_check_icmp(
+			config, mbuf, offset, icmp_offset, inner_end, false
+		);
+		if (*failure != COUNTER_INVALID) {
 			return 0;
 		}
+		*failure = config->malformed_counter_id;
 
 		struct yanet_icmp6_hdr icmp_storage;
 		const struct yanet_icmp6_hdr *icmp = rte_pktmbuf_read(
@@ -491,69 +552,6 @@ unrdup_is_tunneled_icmp_error(struct packet *packet, uint32_t outer_end) {
 		);
 
 		return icmp != NULL && unrdup_is_icmp6_error(icmp->icmp6_type);
-	}
-
-	return 0;
-}
-
-/*
- * Whether a packet on this module's error path carries an ICMP type the
- * distributor must reject outright (Source Quench and Redirect among them).
- *
- * Non-ICMP traffic bypasses this check; short and corrupt ICMP packets are
- * rejected before quote parsing. Echo travels on untouched for the module
- * that answers it.
- */
-static int
-unrdup_is_unsupported_icmp_type(struct packet *packet, uint32_t outer_end) {
-	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
-	uint16_t offset = packet->transport_header.offset;
-
-	if (packet->network_header.type ==
-	    rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4)) {
-		if (packet->transport_header.type != IPPROTO_ICMP) {
-			return 0;
-		}
-		if (!yanet_icmp4_checksum_valid(
-			    mbuf,
-			    packet->network_header.offset,
-			    offset,
-			    outer_end
-		    )) {
-			return -1;
-		}
-
-		struct yanet_icmp_hdr storage;
-		const struct yanet_icmp_hdr *icmp = rte_pktmbuf_read(
-			mbuf, offset, sizeof(storage), &storage
-		);
-		return icmp == NULL ? -1
-				    : !unrdup_icmp4_accepted(icmp->icmp_type);
-	}
-
-	if (packet->network_header.type ==
-	    rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6)) {
-		if (packet->transport_header.type != IPPROTO_ICMPV6) {
-			return 0;
-		}
-		struct rte_ipv6_hdr ip_storage;
-		const struct rte_ipv6_hdr *ip = rte_pktmbuf_read(
-			mbuf,
-			packet->network_header.offset,
-			sizeof(ip_storage),
-			&ip_storage
-		);
-		if (ip == NULL ||
-		    !yanet_icmp6_checksum_valid(mbuf, ip, offset, outer_end)) {
-			return -1;
-		}
-
-		struct yanet_icmp6_hdr storage;
-		const struct yanet_icmp6_hdr *icmp = rte_pktmbuf_read(
-			mbuf, offset, sizeof(storage), &storage
-		);
-		return icmp == NULL ? -1
-				    : !unrdup_icmp6_accepted(icmp->icmp6_type);
 	}
 
 	return 0;
@@ -605,10 +603,13 @@ unrdup_is_icmp_error(struct packet *packet, uint32_t outer_end) {
 
 static int
 unrdup_parse_offending_flow(
+	const struct unrdup_module_config *config,
 	struct packet *packet,
 	uint32_t outer_end,
-	struct unrdup_offending_flow *flow
+	struct unrdup_offending_flow *flow,
+	uint64_t *failure
 ) {
+	*failure = config->malformed_quote;
 	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
 	uint32_t transport_offset = 0;
 
@@ -671,12 +672,14 @@ unrdup_parse_offending_flow(
 		uint16_t fragment_offset =
 			rte_be_to_cpu_16(inner->fragment_offset);
 		if ((fragment_offset & RTE_IPV4_HDR_OFFSET_MASK) != 0) {
+			*failure = config->quote_fragment;
 			return -1;
 		}
 		first_fragment = (fragment_offset & RTE_IPV4_HDR_MF_FLAG) != 0;
 
 		flow->family = ip_family_ip4;
 		memcpy(flow->vip.v4.bytes, &inner->src_addr, NET4_LEN);
+		memcpy(flow->client.v4.bytes, &inner->dst_addr, NET4_LEN);
 		flow->proto = inner->next_proto_id;
 		transport_offset = inner_offset + header_len;
 
@@ -716,6 +719,7 @@ unrdup_parse_offending_flow(
 
 		flow->family = ip_family_ip6;
 		memcpy(flow->vip.v6.bytes, &inner->src_addr, NET6_LEN);
+		memcpy(flow->client.v6.bytes, &inner->dst_addr, NET6_LEN);
 		flow->proto = inner->proto;
 		transport_offset = inner_offset + sizeof(struct rte_ipv6_hdr);
 
@@ -723,13 +727,17 @@ unrdup_parse_offending_flow(
 		flow->entropy =
 			crc32(&inner->dst_addr, NET6_LEN, flow->entropy);
 
-		if (unrdup_skip_ipv6_ext(
-			    mbuf,
-			    quoted_end,
-			    &flow->proto,
-			    &transport_offset,
-			    &first_fragment
-		    )) {
+		enum unrdup_header_status status = unrdup_skip_ipv6_ext(
+			mbuf,
+			quoted_end,
+			&flow->proto,
+			&transport_offset,
+			&first_fragment
+		);
+		if (status != UNRDUP_HEADER_VALID) {
+			if (status == UNRDUP_HEADER_FRAGMENT) {
+				*failure = config->quote_fragment;
+			}
 			return -1;
 		}
 	}
@@ -750,6 +758,7 @@ unrdup_parse_offending_flow(
 
 	if (transport_offset > quoted_end ||
 	    2 * sizeof(uint16_t) > quoted_end - transport_offset) {
+		*failure = config->quote_ports;
 		return -1;
 	}
 
@@ -806,7 +815,9 @@ static struct unrdup_service *
 unrdup_find_service(
 	struct unrdup_module_config *config,
 	struct packet *packet,
-	const struct unrdup_offending_flow *flow
+	const struct unrdup_offending_flow *flow,
+	const uint8_t **incarnation,
+	uint64_t *failure
 ) {
 	const void *classifier;
 	struct unrdup_endpoint *endpoints;
@@ -825,7 +836,15 @@ unrdup_find_service(
 		network_type = rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6);
 	}
 
-	if (endpoint_count == 0 || classifier == NULL) {
+	*failure = config->unserved_counter_id;
+	if (endpoint_count == 0) {
+		if (classifier || endpoints) {
+			*failure = config->unprovable;
+		}
+		return NULL;
+	}
+	if (!classifier || !endpoints || !ADDR_OF(&config->services)) {
+		*failure = config->unprovable;
 		return NULL;
 	}
 
@@ -862,8 +881,11 @@ unrdup_find_service(
 		endpoint_idx = unrdup_classify_ip6(classifier, &quoted);
 	}
 
-	if (endpoint_idx == CLASSIFY_RULE_INVALID ||
-	    endpoint_idx >= endpoint_count) {
+	if (endpoint_idx == CLASSIFY_RULE_INVALID) {
+		return NULL;
+	}
+	if (endpoint_idx >= endpoint_count) {
+		*failure = config->unprovable;
 		return NULL;
 	}
 
@@ -876,9 +898,12 @@ unrdup_find_service(
 	}
 
 	if (endpoint->service_idx >= config->service_count) {
+		*failure = config->unprovable;
 		return NULL;
 	}
 
+	*incarnation = flow->proto == IPPROTO_TCP ? endpoint->tcp_incarnation
+						  : endpoint->udp_incarnation;
 	return ADDR_OF(&config->services) + endpoint->service_idx;
 }
 
@@ -974,6 +999,34 @@ unrdup_source_is_set(const uint8_t *addr, uint8_t addr_len) {
 	return 0;
 }
 
+// The pipeline already counts the head segment in the module totals.
+static inline void
+unrdup_count_tail(struct counter_value_handle *counter, uint32_t tail) {
+	if (tail) {
+		uint64_t *bytes = counter_handle_get_value(counter) + 1;
+		__atomic_store_n(
+			bytes,
+			__atomic_load_n(bytes, __ATOMIC_RELAXED) + tail,
+			__ATOMIC_RELAXED
+		);
+	}
+}
+
+static inline void
+unrdup_output(
+	const struct unrdup_fanout *fanout,
+	struct module_ectx *context,
+	struct packet *packet
+) {
+	if (fanout->config->bound) {
+		uint32_t length = rte_pktmbuf_pkt_len(packet_to_mbuf(packet));
+		unrdup_count_tail(
+			context->tx_counter, length - packet->data_len
+		);
+	}
+	packet_front_output(fanout->packet_front, packet);
+}
+
 static void
 unrdup_forward_to_peer(
 	const struct unrdup_fanout *fanout,
@@ -1032,9 +1085,17 @@ unrdup_forward_to_peer(
 		return;
 	}
 	uint8_t outer_source[NET6_LEN];
-	unrdup_source_addr(
-		source_addr, source_mask, entropy, addr_len, outer_source
-	);
+	if (config->bound) {
+		memcpy(outer_source, source_addr, addr_len);
+	} else {
+		unrdup_source_addr(
+			source_addr,
+			source_mask,
+			entropy,
+			addr_len,
+			outer_source
+		);
+	}
 
 	int rc = peer->family == ip_family_ip4 ? packet_ip4_encap(
 							 clone,
@@ -1066,6 +1127,9 @@ unrdup_forward_to_peer(
 		(peer->family == ip_family_ip4 ? sizeof(struct rte_ipv4_hdr)
 					       : sizeof(struct rte_ipv6_hdr));
 	clone->hash = entropy;
+	if (config->bound) {
+		clone->flags |= 1u << PACKET_FLAG_PEER_TUNNEL;
+	}
 
 	if (peer->family == ip_family_ip4) {
 		struct rte_ipv4_hdr *outer = rte_pktmbuf_mtod_offset(
@@ -1101,7 +1165,209 @@ unrdup_forward_to_peer(
 		rte_pktmbuf_pkt_len(packet_to_mbuf(clone))
 	);
 
-	packet_front_output(fanout->packet_front, clone);
+	unrdup_output(fanout, module_ectx, clone);
+}
+
+static enum l3b_distribution
+unrdup_distribute(
+	struct module_ectx *context,
+	struct packet *packet,
+	const struct unrdup_offending_flow *flow,
+	const struct unrdup_service *service,
+	const uint8_t *incarnation
+) {
+	static const uint8_t zero[32];
+	if (!incarnation || !memcmp(incarnation, zero, 32) ||
+	    !memcmp(service->module_incarnation, zero, 32) ||
+	    !memcmp(service->incarnation, zero, 32)) {
+		return L3B_UNPROVABLE;
+	}
+	bool ipv4 = flow->family == ip_family_ip4;
+	rte_be16_t ports[2];
+	memcpy(ports, flow->ports, sizeof(ports));
+	struct l3b_quote quote = {
+		.family = ipv4 ? 4 : 6,
+		.protocol = flow->proto,
+		.client_port = rte_be_to_cpu_16(ports[1]),
+		.service_port = rte_be_to_cpu_16(ports[0]),
+		.client = ipv4 ? flow->client.v4.bytes : flow->client.v6.bytes,
+		.vip = ipv4 ? flow->vip.v4.bytes : flow->vip.v6.bytes,
+		.module_incarnation = service->module_incarnation,
+		.vs_incarnation = incarnation,
+	};
+	return l3b_distribute_error(context, packet, &quote);
+}
+
+struct unrdup_origin {
+	enum ip_family family;
+	uint8_t source[16];
+	uint8_t destination[16];
+};
+
+static bool
+unrdup_member(
+	const struct unrdup_peer *members,
+	uint64_t count,
+	enum ip_family family,
+	const uint8_t *address
+) {
+	if (!members) {
+		return false;
+	}
+	for (uint64_t idx = 0; idx < count; idx++) {
+		if (members[idx].family != family) {
+			continue;
+		}
+		if (family == ip_family_ip4
+			    ? !memcmp(members[idx].addr.v4.bytes,
+				      address,
+				      NET4_LEN)
+			    : !memcmp(members[idx].addr.v6.bytes,
+				      address,
+				      NET6_LEN)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// The placement supplies the trusted device. Check the same service again
+// after decoding the quote, before looking up any session.
+static bool
+unrdup_accepts(
+	struct module_ectx *context,
+	const struct unrdup_service *service,
+	const struct unrdup_origin *origin
+) {
+	struct module_device_target *device =
+		module_ectx_device_target(context, service->ingress);
+	if (!device ||
+	    device->device_id != module_ectx_global_device_id(context)) {
+		return false;
+	}
+	if (!origin) {
+		return true;
+	}
+	return unrdup_member(
+		       ADDR_OF(&service->locals),
+		       service->local_count,
+		       origin->family,
+		       origin->destination
+	       ) &&
+	       unrdup_member(
+		       ADDR_OF(&service->peers),
+		       service->peer_count,
+		       origin->family,
+		       origin->source
+	       );
+}
+
+static bool
+unrdup_origin(
+	struct module_ectx *context,
+	struct unrdup_module_config *config,
+	struct packet *packet,
+	struct unrdup_origin *origin
+) {
+	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
+	uint32_t offset = packet->network_header.offset;
+	bool ipv4 = packet->network_header.type ==
+		    rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4);
+	uint32_t width = ipv4 ? NET4_LEN : NET6_LEN;
+	uint32_t length = ipv4 ? sizeof(struct rte_ipv4_hdr)
+			       : sizeof(struct rte_ipv6_hdr);
+	if (offset + length > rte_pktmbuf_data_len(mbuf) ||
+	    packet->transport_header.offset != offset + length) {
+		return false;
+	}
+	const uint8_t *header =
+		rte_pktmbuf_mtod_offset(mbuf, const uint8_t *, offset);
+	if (ipv4 && rte_raw_cksum(header, length) != UINT16_MAX) {
+		return false;
+	}
+	origin->family = ipv4 ? ip_family_ip4 : ip_family_ip6;
+	memcpy(origin->source, header + length - 2 * width, width);
+	memcpy(origin->destination, header + length - width, width);
+	struct unrdup_service *services = ADDR_OF(&config->services);
+	for (uint64_t idx = 0; services && idx < config->service_count; idx++) {
+		if (unrdup_accepts(context, &services[idx], origin)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// Thousandths of a clone retain fractional credit across failed attempts.
+static uint64_t
+unrdup_reserve(
+	struct unrdup_module_config *config, struct unrdup_service *service
+) {
+	struct unrdup_peer *peers = ADDR_OF(&service->peers);
+	if (!service->fanout_rate || !service->fanout_burst ||
+	    (service->peer_count && !peers)) {
+		return config->not_ready;
+	}
+	for (uint64_t idx = 0; idx < service->peer_count; idx++) {
+		if (peers[idx].family == ip_family_ip4
+			    ? !unrdup_source_is_set(
+				      config->source4.v4.addr, NET4_LEN
+			      )
+			    : !unrdup_source_is_set(
+				      config->source6.v6.addr, NET6_LEN
+			      )) {
+			return config->peer_no_source_counter_id;
+		}
+	}
+	if (service->peer_count > service->fanout_burst) {
+		return config->above_burst;
+	}
+	if (!service->peer_count) {
+		return COUNTER_INVALID;
+	}
+	uint64_t result = config->budget_unavailable;
+	for (unsigned attempt = 0; attempt < 64; attempt++) {
+		uint32_t unlocked = 0;
+		if (!__atomic_compare_exchange_n(
+			    &service->locked,
+			    &unlocked,
+			    1,
+			    false,
+			    __ATOMIC_ACQUIRE,
+			    __ATOMIC_RELAXED
+		    )) {
+			continue;
+		}
+		struct timespec time;
+		uint64_t capacity = (uint64_t)service->fanout_burst * 1000;
+		if (service->active == 1 && service->credit <= capacity &&
+		    clock_gettime(CLOCK_BOOTTIME, &time) == 0 &&
+		    time.tv_sec >= 0 &&
+		    (uint64_t)time.tv_sec <= (UINT64_MAX - 999) / 1000) {
+			uint64_t now = (uint64_t)time.tv_sec * 1000 +
+				       time.tv_nsec / 1000000;
+			if (now >= service->last_ms) {
+				uint64_t elapsed = now - service->last_ms;
+				uint64_t gap = capacity - service->credit;
+				uint64_t rate = service->fanout_rate;
+				uint64_t cost = service->peer_count * 1000;
+				// Saturate before multiplying a potentially
+				// long interval.
+				service->credit +=
+					elapsed >= (gap + rate - 1) / rate
+						? gap
+						: elapsed * rate;
+				service->last_ms = now;
+				result = config->exhausted;
+				if (service->credit >= cost) {
+					service->credit -= cost;
+					result = COUNTER_INVALID;
+				}
+			}
+		}
+		__atomic_store_n(&service->locked, 0, __ATOMIC_RELEASE);
+		break;
+	}
+	return result;
 }
 
 void
@@ -1129,6 +1395,22 @@ unrdup_handle_packets(
 	struct packet *packet;
 	while ((packet = packet_list_pop(&packet_front->input)) != NULL) {
 		struct unrdup_service *service = NULL;
+		const uint8_t *incarnation = NULL;
+		bool clone = false;
+		struct unrdup_origin origin;
+		// Match packet_front_input even if decap or delivery changes
+		// the head.
+		const uint16_t input_length = packet->data_len;
+		const uint32_t input_bytes =
+			rte_pktmbuf_pkt_len(packet_to_mbuf(packet));
+		const uint32_t tail =
+			config->bound ? input_bytes - input_length : 0;
+		unrdup_count_tail(module_ectx->rx_counter, tail);
+		if (packet->flags &
+		    ((1u << PACKET_FLAG_PEER_TUNNEL) | PACKET_REVERSE_FLAGS)) {
+			unrdup_output(&fanout, module_ectx, packet);
+			continue;
+		}
 		struct unrdup_offending_flow flow;
 		uint32_t entropy = 0;
 		uint32_t outer_end = 0;
@@ -1152,18 +1434,17 @@ unrdup_handle_packets(
 						sizeof(struct rte_ipv6_hdr);
 		if (!icmp && !tunnel && protocol != IPPROTO_AH &&
 		    !ipv6_extensions) {
-			packet_front_output(packet_front, packet);
+			unrdup_output(&fanout, module_ectx, packet);
 			continue;
 		}
 		enum unrdup_header_status status =
 			unrdup_outer_end(packet, &outer_end);
 		if (status == UNRDUP_HEADER_UNSUPPORTED_AH) {
-			packet_front_drop(packet_front, packet);
-			continue;
+			goto drop;
 		}
 
 		if (status != UNRDUP_HEADER_VALID || (!icmp && !tunnel)) {
-			if (icmp ||
+			if (icmp || (config->bound && tunnel) ||
 			    (ipv4_ah && status == UNRDUP_HEADER_MALFORMED)) {
 				if (status == UNRDUP_HEADER_MALFORMED) {
 					unrdup_count_event(
@@ -1171,45 +1452,73 @@ unrdup_handle_packets(
 						config->malformed_counter_id
 					);
 				}
-				packet_front_drop(packet_front, packet);
-			} else {
-				packet_front_output(packet_front, packet);
+				goto drop;
 			}
+			unrdup_output(&fanout, module_ectx, packet);
 			continue;
 		}
 
-		// Reject invalid ICMP before quote processing or fanout.
-		if (unrdup_is_unsupported_icmp_type(packet, outer_end)) {
-			unrdup_count_event(
-				counter_storage, config->malformed_counter_id
+		uint64_t failure = config->malformed_counter_id;
+		if (icmp) {
+			failure = unrdup_check_icmp(
+				config,
+				packet_to_mbuf(packet),
+				packet->network_header.offset,
+				packet->transport_header.offset,
+				outer_end,
+				ipv4
 			);
-			packet_front_drop(packet_front, packet);
-			continue;
+			if (failure != COUNTER_INVALID) {
+				goto rejected_icmp;
+			}
 		}
 
-		// TODO: query balancer session ownership and drop unowned
-		// clones once a read-only ownership interface is available.
-		//
-		// Run ahead of decap so a clone arrives here still tunnelled.
-		if (unrdup_is_tunneled_icmp_error(packet, outer_end)) {
+		// Keep clone provenance local to this invocation, across
+		// decapsulation.
+		bool tunneled_error =
+			tunnel && unrdup_is_tunneled_icmp_error(
+					  config, packet, outer_end, &failure
+				  );
+		if (config->bound && tunnel && !tunneled_error) {
+			goto rejected_icmp;
+		}
+		if (tunneled_error) {
+			if (config->bound &&
+			    !unrdup_origin(
+				    module_ectx, config, packet, &origin
+			    )) {
+				unrdup_count_event(
+					counter_storage, config->untrusted
+				);
+				goto drop;
+			}
 			unrdup_count_packet(
 				counter_storage,
 				config->tunneled_received_counter_id,
 				rte_pktmbuf_pkt_len(packet_to_mbuf(packet))
 			);
-			packet_front_output(packet_front, packet);
-			continue;
-		}
-
-		if (unrdup_is_icmp_error(packet, outer_end)) {
-			if (unrdup_parse_offending_flow(
-				    packet, outer_end, &flow
-			    )) {
+			if (!config->bound) {
+				unrdup_output(&fanout, module_ectx, packet);
+				continue;
+			}
+			clone = true;
+			if (packet_decap(packet) ||
+			    unrdup_outer_end(packet, &outer_end) !=
+				    UNRDUP_HEADER_VALID ||
+			    !unrdup_is_icmp_error(packet, outer_end)) {
 				unrdup_count_event(
 					counter_storage,
 					config->malformed_counter_id
 				);
-				malformed_or_misaddressed = true;
+				goto drop;
+			}
+		}
+
+		if (unrdup_is_icmp_error(packet, outer_end)) {
+			if (unrdup_parse_offending_flow(
+				    config, packet, outer_end, &flow, &failure
+			    )) {
+				goto rejected_icmp;
 			} else if (!unrdup_is_addressed_to_vip(packet, &flow)) {
 				unrdup_count_event(
 					counter_storage,
@@ -1218,13 +1527,25 @@ unrdup_handle_packets(
 				malformed_or_misaddressed = true;
 			} else {
 				service = unrdup_find_service(
-					config, packet, &flow
+					config,
+					packet,
+					&flow,
+					&incarnation,
+					&failure
 				);
 				if (service == NULL) {
+					if (config->bound &&
+					    failure ==
+						    config->unserved_counter_id &&
+					    !l3b_distribution_ready(module_ectx
+					    )) {
+						failure = config->unprovable;
+					}
 					unrdup_count_event(
-						counter_storage,
-						config->unserved_counter_id
+						counter_storage, failure
 					);
+					malformed_or_misaddressed =
+						config->bound;
 				} else {
 					entropy = flow.entropy;
 				}
@@ -1232,13 +1553,61 @@ unrdup_handle_packets(
 		}
 
 		if (malformed_or_misaddressed) {
-			packet_front_drop(packet_front, packet);
-			continue;
+			goto drop;
 		}
 
 		if (service == NULL) {
-			packet_front_output(packet_front, packet);
+			unrdup_output(&fanout, module_ectx, packet);
 			continue;
+		}
+
+		if (config->bound) {
+			if (!unrdup_accepts(
+				    module_ectx, service, clone ? &origin : NULL
+			    )) {
+				unrdup_count_event(
+					counter_storage, config->untrusted
+				);
+				goto drop;
+			}
+			enum l3b_distribution verdict = unrdup_distribute(
+				module_ectx, packet, &flow, service, incarnation
+			);
+			uint64_t reason = config->unprovable;
+			switch (verdict) {
+			case L3B_ABSENT:
+				reason = config->unserved_counter_id;
+				break;
+			case L3B_STALE:
+				reason = config->stale;
+				break;
+			case L3B_AMBIGUOUS:
+				reason = config->ambiguous;
+				break;
+			case L3B_INDETERMINATE:
+				reason = config->indeterminate;
+				break;
+			case L3B_OWNED:
+				unrdup_count_event(
+					counter_storage, config->owned
+				);
+				unrdup_output(&fanout, module_ectx, packet);
+				continue;
+			case L3B_NOT_OWNED:
+				unrdup_count_event(
+					counter_storage, config->not_owned
+				);
+				reason =
+					clone ? config->clone_miss
+					      : unrdup_reserve(config, service);
+				break;
+			default:
+				break;
+			}
+			if (reason != COUNTER_INVALID) {
+				unrdup_count_event(counter_storage, reason);
+				goto drop;
+			}
 		}
 
 		unrdup_count_packet(
@@ -1259,7 +1628,28 @@ unrdup_handle_packets(
 			);
 		}
 
-		packet_front_drop(packet_front, packet);
+		if (config->bound) {
+			// Return the consumed original to the chain's
+			// reclamation list.
+			packet_list_add(&packet_front->drop, packet);
+			continue;
+		}
+		goto drop;
+	rejected_icmp:
+		if (!config->bound || failure == config->malformed_counter_id) {
+			unrdup_count_event(
+				counter_storage, config->malformed_counter_id
+			);
+		} else {
+			unrdup_count_packet(
+				counter_storage, failure, input_bytes
+			);
+		}
+	drop:
+		unrdup_count_tail(module_ectx->drop_counter, tail);
+		packet_list_add(&packet_front->drop, packet);
+		packet_front->drop_count++;
+		packet_front->drop_bytes += input_length;
 	}
 }
 
@@ -1314,6 +1704,7 @@ new_module_unrdup() {
 	);
 	module->module.handler = unrdup_handle_packets;
 	module->module.commit_handler = unrdup_module_commit;
+	module->module.commit_ectx_handler = l3b_prepare_ownership;
 
 	return &module->module;
 }

@@ -41,6 +41,7 @@ struct dp_object {
 	char name[OBJECT_TYPE_LEN];
 	object_commit_handler commit_handler;
 	object_release_handler release_handler;
+	object_request_handler request_handler;
 	object_commit_ectx_handler commit_ectx_handler;
 	object_release_ectx_handler release_ectx_handler;
 	// Size of the object's private per-context buffer, zero when the
@@ -387,6 +388,11 @@ int
 dp_config_deliver_gen(
 	struct dp_config *dp_config, struct cp_config_gen *config_gen
 );
+
+// Assign prepared contexts without waiting for worker acknowledgements.
+// The caller retains both generations until the switch completes.
+void
+dp_config_switch_worker_ectxs(struct dp_config *, struct cp_config_gen *);
 
 // Deliver each worker of dp_config the execution context built for it in
 // config_gen.
