@@ -20,7 +20,7 @@ tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time"] 
 prost-types.workspace = true
 tonic = { workspace = true, features = ["tls-aws-lc", "tls-native-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
-flatbuffers.workspace = true
+flatbuffers = { workspace = true, features = ["serialize"] }
 ync-rpc.workspace = true
 tower.workspace = true
 http.workspace = true

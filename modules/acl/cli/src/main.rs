@@ -5,12 +5,12 @@ use args::{CountersMode, DeleteCmd, MetricsRulesCmd, ModeCmd, RuleCountersCmd, S
 use clap::{CommandFactory, Parser, error::ErrorKind};
 use clap_complete::engine::CompletionCandidate;
 use config::{ACLConfig, Rule};
+use flatbuffers::{ForwardsUOffset, Vector};
 use ipfw::RuleLine;
 use metric_wire::{
     metrics_service_client::MetricsServiceClient, metrics_service_server::SERVICE_NAME as METRICS_SERVICE_NAME,
 };
-use rpc::RuleCounter;
-use tabled::Tabled;
+use tabled::builder::Builder;
 use tokio::try_join;
 use tonic::codec::CompressionEncoding;
 use wire::{
@@ -42,147 +42,102 @@ mod metric_wire {
     include!(concat!(env!("OUT_DIR"), "/metrics_client.rs"));
 }
 
-#[derive(Tabled)]
-struct CounterRow {
-    #[tabled(rename = "Counter")]
-    counter: String,
-    #[tabled(rename = "Packets")]
-    packets: String,
-    #[tabled(rename = "Bytes")]
-    bytes: String,
-}
-
-fn print_counter_table(rows: Vec<CounterRow>) {
-    let show_packets = rows.iter().any(|r| r.packets != "-");
-    let show_bytes = rows.iter().any(|r| r.bytes != "-");
-
-    if !show_packets && !show_bytes {
-        return;
-    }
-
-    let mut builder = tabled::builder::Builder::new();
-    let mut header = vec!["Counter".to_string()];
-    if show_packets {
-        header.push("Packets".to_string());
-    }
-    if show_bytes {
-        header.push("Bytes".to_string());
-    }
-    builder.push_record(header);
-
-    for r in rows {
-        let mut row = vec![r.counter];
-        if show_packets {
-            row.push(r.packets);
-        }
-        if show_bytes {
-            row.push(r.bytes);
-        }
-        builder.push_record(row);
-    }
-
-    ync::display::print_table(builder.build());
-}
-
-/// A rule counter's location and its packet and byte totals.
-struct RuleCounterRow {
-    location: RuleLocation,
-    counter: String,
+struct RuleCounterRow<'a> {
+    location: [&'a str; 5],
+    counter: &'a str,
     packets: Option<u64>,
     bytes: Option<u64>,
 }
 
-/// The position a rule counter belongs to, kept as raw field values.
-type RuleLocation = (String, String, String, String, String);
-
-fn rule_label(metric: &metrics::Metric, name: &str) -> String {
-    metric.label_value(name).unwrap_or_default().to_owned()
-}
-
-/// Groups `acl_rule_packets` and `acl_rule_bytes` into one row per rule
-/// counter, keyed by the raw location fields and the `counter` label.
-///
-/// The metrics table renderer drops counter-labelled metrics, so rule
-/// metrics need their own pairing. Keep integer totals exact above 2^53.
-fn rule_counter_rows(metrics: &[metrics::Metric]) -> Vec<RuleCounterRow> {
-    let mut order: Vec<(RuleLocation, String)> = Vec::new();
-    let mut rows: HashMap<(RuleLocation, String), RuleCounterRow> = HashMap::new();
+/// Pair packet and byte totals by position and counter in first-seen order.
+fn rule_counter_rows(metrics: metrics_client::Metrics<'_>) -> Vec<RuleCounterRow<'_>> {
+    let mut rows = Vec::new();
+    let mut index = HashMap::new();
 
     for metric in metrics {
-        let counter = rule_label(metric, "counter");
+        let label = |name| metric.label_value(name).unwrap_or_default();
+        let counter = label("counter");
         if counter.is_empty() {
             continue;
         }
 
-        let location: RuleLocation = (
-            rule_label(metric, "config"),
-            rule_label(metric, "device"),
-            rule_label(metric, "pipeline"),
-            rule_label(metric, "function"),
-            rule_label(metric, "chain"),
-        );
-        let key = (location.clone(), counter.clone());
-
-        let row = rows.entry(key.clone()).or_insert_with(|| {
-            order.push(key);
-            RuleCounterRow {
+        let location = ["config", "device", "pipeline", "function", "chain"].map(label);
+        let position = *index.entry((location, counter)).or_insert_with(|| {
+            rows.push(RuleCounterRow {
                 location,
                 counter,
                 packets: None,
                 bytes: None,
-            }
+            });
+            rows.len() - 1
         });
 
-        let metrics::Value::Counter(value) = metric.value else {
-            continue;
-        };
-
-        if metric.name.ends_with("_packets") {
+        let row = &mut rows[position];
+        let value = metric.value_as_counter().expect("expected a rule counter").value();
+        let name = metric.name().unwrap_or_default();
+        if name.ends_with("_packets") {
             row.packets = Some(value);
-        } else if metric.name.ends_with("_bytes") {
+        } else if name.ends_with("_bytes") {
             row.bytes = Some(value);
         }
     }
 
-    order.into_iter().filter_map(|key| rows.remove(&key)).collect()
+    rows
 }
 
-/// Prints the rows as one titled counter table per location, the
-/// locations in order of first appearance.
-fn print_rule_counter_groups(rows: &[RuleCounterRow]) {
-    let mut groups: Vec<(&RuleLocation, Vec<&RuleCounterRow>)> = Vec::new();
-    let mut index: HashMap<&RuleLocation, usize> = HashMap::new();
+/// Group locations in order of first appearance, preserving counter order.
+fn print_rule_counter_groups<'a>(rows: impl IntoIterator<Item = RuleCounterRow<'a>>) {
+    let mut groups = Vec::new();
+    let mut index = HashMap::new();
     for row in rows {
-        let group = *index.entry(&row.location).or_insert_with(|| {
-            groups.push((&row.location, Vec::new()));
+        let group = *index.entry(row.location).or_insert_with(|| {
+            groups.push(Vec::new());
             groups.len() - 1
         });
-        groups[group].1.push(row);
+        groups[group].push(row);
     }
 
-    for (location, rows) in groups {
-        let (config, device, pipeline, function, chain) = location;
+    for rows in groups {
+        let [config, device, pipeline, function, chain] = rows[0].location;
         println!(
             "ACL RULE COUNTERS  config={config} device={device} pipeline={pipeline} function={function} chain={chain}"
         );
         println!();
 
-        let table = rows
-            .iter()
-            .map(|row| CounterRow {
-                counter: row.counter.clone(),
-                packets: row.packets.map_or_else(|| "-".to_string(), metrics::format_number),
-                bytes: row.bytes.map_or_else(|| "-".to_string(), metrics::format_number),
-            })
-            .collect();
-        print_counter_table(table);
+        print_counter_table(&rows);
         println!();
     }
 }
 
+/// Omit a column only when every counter in the group lacks that total.
+fn print_counter_table(rows: &[RuleCounterRow<'_>]) {
+    let packets = rows.iter().any(|row| row.packets.is_some());
+    let bytes = rows.iter().any(|row| row.bytes.is_some());
+    if !packets && !bytes {
+        return;
+    }
+
+    let header = [Some("Counter"), packets.then_some("Packets"), bytes.then_some("Bytes")];
+    let mut builder = Builder::with_capacity(rows.len() + 1, header.iter().flatten().count());
+    builder.push_record(header.into_iter().flatten());
+    let format_total = |total: Option<u64>| total.map_or_else(|| "-".to_owned(), metrics::format_number);
+    for row in rows {
+        let cells = [
+            Some(row.counter.to_owned()),
+            packets.then(|| format_total(row.packets)),
+            bytes.then(|| format_total(row.bytes)),
+        ];
+        builder.push_record(cells.into_iter().flatten());
+    }
+    display::print_table(builder.build());
+}
+
 /// Prints numbered `add` lines, with counters summed over positions: `-` for
 /// a rule no count action moves, only counted rules in the nonzero mode.
-fn print_rules(rules: &[Rule], counters: Option<(&[RuleCounter<'_>], CountersMode)>) {
+fn print_rules(
+    rules: Vector<'_, ForwardsUOffset<fb::Rule<'_>>>,
+    counters: Option<(fb::GetRulesCountersResponse<'_>, CountersMode)>,
+) {
     let colored = output::is_colored() && output::stdout_is_terminal();
     let width = digits(rules.len().saturating_sub(1) as u64);
 
@@ -191,17 +146,17 @@ fn print_rules(rules: &[Rule], counters: Option<(&[RuleCounter<'_>], CountersMod
             println!(
                 "{:>width$}  {}",
                 Paint::Dim.when(colored, idx),
-                RuleLine::new(rule, colored)
+                RuleLine::new(&Rule::from(rule), colored)
             );
         }
         return;
     };
 
     let mut totals: HashMap<&str, (u64, u64)> = HashMap::new();
-    for counter in counters {
-        let total = totals.entry(counter.counter).or_default();
-        total.0 = total.0.saturating_add(counter.packets);
-        total.1 = total.1.saturating_add(counter.bytes);
+    for counter in counters.counters().unwrap_or_default() {
+        let total = totals.entry(counter.counter().unwrap_or_default()).or_default();
+        total.0 = total.0.saturating_add(counter.packets());
+        total.1 = total.1.saturating_add(counter.bytes());
     }
 
     let mut implicit = String::new();
@@ -209,19 +164,21 @@ fn print_rules(rules: &[Rule], counters: Option<(&[RuleCounter<'_>], CountersMod
         .iter()
         .enumerate()
         .map(|(idx, rule)| {
-            let cell = RuleLine::new(rule, colored).counts().then(|| {
-                let name = if rule.counter.is_empty() {
+            let actions = rule.actions().unwrap_or_default();
+            let cell = ipfw::counts(actions.iter().map(|action| action.kind())).then(|| {
+                let name = rule.counter().unwrap_or_default();
+                let name = if name.is_empty() {
                     implicit.clear();
                     write!(implicit, "rule {idx}").expect("writing to a string does not fail");
                     implicit.as_str()
                 } else {
-                    rule.counter.as_str()
+                    name
                 };
                 totals.get(name).copied().unwrap_or_default()
             });
-            (idx, rule, cell)
+            (idx, cell)
         })
-        .filter(|(_, _, cell)| mode == CountersMode::All || cell.is_some_and(|(packets, _)| packets > 0))
+        .filter(|(_, cell)| mode == CountersMode::All || cell.is_some_and(|(packets, _)| packets > 0))
         .collect::<Vec<_>>();
 
     if cells.is_empty() {
@@ -231,12 +188,12 @@ fn print_rules(rules: &[Rule], counters: Option<(&[RuleCounter<'_>], CountersMod
 
     let packets_width = cells
         .iter()
-        .filter_map(|(_, _, cell)| *cell)
+        .filter_map(|(_, cell)| *cell)
         .map(|(packets, _)| digits(packets))
         .fold("packets".len(), usize::max);
     let bytes_width = cells
         .iter()
-        .filter_map(|(_, _, cell)| *cell)
+        .filter_map(|(_, cell)| *cell)
         .map(|(_, bytes)| digits(bytes))
         .fold("bytes".len(), usize::max);
 
@@ -247,8 +204,9 @@ fn print_rules(rules: &[Rule], counters: Option<(&[RuleCounter<'_>], CountersMod
         Paint::Dim.when(colored, "bytes"),
         Paint::Dim.when(colored, "rule"),
     );
-    for (idx, rule, cell) in cells {
-        let line = RuleLine::new(rule, colored);
+    for (idx, cell) in cells {
+        let rule = Rule::from(rules.get(idx));
+        let line = RuleLine::new(&rule, colored);
         match cell {
             None => println!(
                 "{:>width$}  {:>packets_width$}  {:>bytes_width$}  {line}",
@@ -328,12 +286,12 @@ impl ACLService {
             })
             .await?;
 
-        let configs = rpc::names(response.root());
+        let configs = response.root().configs().unwrap_or_default();
         output::data(
-            || &configs,
+            || configs,
             || {
                 display::print_names_with_hint(
-                    &configs,
+                    configs,
                     format_args!("No ACL configurations found."),
                     format_args!("create one with 'yanet-cli-acl update --name <name> <path>'"),
                 )
@@ -381,13 +339,14 @@ impl ACLService {
         let loaded = try_join!(config, counters);
         drop(progress);
         let (response, counters) = loaded?;
-        let counters = counters.as_ref().map(|message| rpc::read_counters(message.root()));
-        let response = ACLConfig::from(response.root());
+        let counters = counters.as_ref().map(|message| message.root());
+        let response = response.root();
 
         output::paged(
-            || &response,
+            || response,
             || {
-                if response.rules.is_empty() {
+                let rules = response.rules().unwrap_or_default();
+                if rules.is_empty() {
                     output::empty_with_hint(
                         format_args!("No ACL rules found for '{}'.", cmd.config_name),
                         format_args!("create one with 'yanet-cli-acl update --name <name> <path>'"),
@@ -395,7 +354,7 @@ impl ACLService {
                     return;
                 }
 
-                print_rules(&response.rules, counters.as_deref().zip(cmd.counters));
+                print_rules(rules, counters.zip(cmd.counters));
             },
         );
 
@@ -465,9 +424,9 @@ impl ACLService {
             )
             .await?;
 
-        let counters = rpc::read_counters(response.root());
+        let counters = response.root().counters().unwrap_or_default();
         output::data(
-            || &counters,
+            || counters,
             || {
                 if counters.is_empty() {
                     match cmd.config_name.as_deref() {
@@ -477,22 +436,18 @@ impl ACLService {
                     return;
                 }
 
-                let rows: Vec<RuleCounterRow> = counters
-                    .iter()
-                    .map(|entry| RuleCounterRow {
-                        location: (
-                            entry.config.to_owned(),
-                            entry.device.to_owned(),
-                            entry.pipeline.to_owned(),
-                            entry.function.to_owned(),
-                            entry.chain.to_owned(),
-                        ),
-                        counter: entry.counter.to_owned(),
-                        packets: Some(entry.packets),
-                        bytes: Some(entry.bytes),
-                    })
-                    .collect();
-                print_rule_counter_groups(&rows);
+                print_rule_counter_groups(counters.iter().map(|entry| RuleCounterRow {
+                    location: [
+                        entry.config().unwrap_or_default(),
+                        entry.device().unwrap_or_default(),
+                        entry.pipeline().unwrap_or_default(),
+                        entry.function().unwrap_or_default(),
+                        entry.chain().unwrap_or_default(),
+                    ],
+                    counter: entry.counter().unwrap_or_default(),
+                    packets: Some(entry.packets()),
+                    bytes: Some(entry.bytes()),
+                }));
             },
         );
 
@@ -513,7 +468,7 @@ impl ACLService {
             .map_err(self.metrics.status("metrics-rules"))?;
 
         output::data(
-            || &metrics,
+            || metrics,
             || {
                 if metrics.is_empty() {
                     match cmd.config_name.as_deref() {
@@ -523,7 +478,7 @@ impl ACLService {
                     return;
                 }
 
-                print_rule_counter_groups(&rule_counter_rows(&metrics))
+                print_rule_counter_groups(rule_counter_rows(metrics))
             },
         );
 
@@ -582,7 +537,14 @@ fn main() -> std::process::ExitCode {
 
 fn config_candidates() -> Vec<CompletionCandidate> {
     completion::candidates(Cmd::command, client, async move |mut client| {
-        Ok(rpc::names(client.list_configs(rpc::list()).await?.into_inner().root()))
+        let response = client.list_configs(rpc::list()).await?.into_inner();
+        Ok(response
+            .root()
+            .configs()
+            .unwrap_or_default()
+            .iter()
+            .map(str::to_owned)
+            .collect())
     })
 }
 
@@ -590,13 +552,19 @@ fn config_candidates() -> Vec<CompletionCandidate> {
 mod test {
     use core::assert_matches;
 
+    use flatbuffers::FlatBufferBuilder;
+    use metrics_client::{Response, counters};
+    use ync::rpc::Decode;
+
     use super::*;
 
-    fn rule_metric<'a>(name: &'a str, config: &'a str, counter: &'a str, value: u64) -> metrics::Metric<'a> {
-        metrics::Metric {
-            name,
-            value: metrics::Value::Counter(value),
-            labels: [
+    /// Builds a verified response with all positions on the same chain.
+    fn rule_metrics<const N: usize>(entries: [(&str, &str, &str, u64); N]) -> Response {
+        use metrics_client::fb;
+
+        let mut builder = FlatBufferBuilder::new();
+        let metrics = entries.map(|(name, config, counter, value)| {
+            let labels = [
                 ("config", config),
                 ("device", "port0"),
                 ("pipeline", "p"),
@@ -604,53 +572,71 @@ mod test {
                 ("chain", "c"),
                 ("counter", counter),
             ]
-            .into_iter()
-            .map(|(name, value)| metrics::Label { name, value })
-            .collect(),
-        }
+            .map(|(name, value)| {
+                let name = builder.create_string(name);
+                let value = builder.create_string(value);
+                fb::Label::create(&mut builder, &fb::LabelArgs { name: Some(name), value: Some(value) })
+            });
+            let name = builder.create_string(name);
+            let labels = builder.create_vector(&labels);
+            let counter = fb::Counter::create(&mut builder, &fb::CounterArgs { value });
+            fb::Metric::create(
+                &mut builder,
+                &fb::MetricArgs {
+                    name: Some(name),
+                    labels: Some(labels),
+                    value_type: fb::Value::Counter,
+                    value: Some(counter.as_union_value()),
+                },
+            )
+        });
+        let metrics = builder.create_vector(&metrics);
+        let root = fb::GetMetricsResponse::create(&mut builder, &fb::GetMetricsResponseArgs { metrics: Some(metrics) });
+        builder.finish_minimal(root);
+        Response::decode_message(builder.finished_data().to_vec().into()).unwrap()
     }
 
     #[test]
-    fn pairs_rule_counters_the_metrics_table_would_drop() {
-        let metrics = vec![
-            rule_metric("acl_rule_packets", "test", "svc_counter", 3),
-            rule_metric("acl_rule_bytes", "test", "svc_counter", 300),
-            rule_metric("acl_rule_packets", "test", "other", 1),
-        ];
+    fn test_rule_counter_rows_pairs_totals_in_first_seen_order() {
+        let response = rule_metrics([
+            ("acl_rule_packets", "test", "svc_counter", 3),
+            ("acl_rule_bytes", "test", "svc_counter", 300),
+            ("acl_rule_packets", "test", "other", 1),
+        ]);
 
-        let rows = rule_counter_rows(&metrics);
+        let rows = rule_counter_rows(counters(&response).unwrap());
 
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].counter, "svc_counter");
-        assert_eq!(rows[0].packets, Some(3));
-        assert_eq!(rows[0].bytes, Some(300));
-        assert_eq!(rows[1].counter, "other");
-        assert_eq!(rows[1].packets, Some(1));
-        assert_eq!(rows[1].bytes, None);
+        assert_eq!(2, rows.len());
+        assert_eq!("svc_counter", rows[0].counter);
+        assert_eq!(Some(3), rows[0].packets);
+        assert_eq!(Some(300), rows[0].bytes);
+        assert_eq!("other", rows[1].counter);
+        assert_eq!(Some(1), rows[1].packets);
+        assert_eq!(None, rows[1].bytes);
     }
 
     #[test]
-    fn keeps_totals_beyond_f64_precision() {
+    fn test_rule_counter_rows_keep_totals_beyond_f64_precision() {
         let exact = (1_u64 << 53) + 1;
-        let metrics = vec![rule_metric("acl_rule_bytes", "test", "svc_counter", exact)];
+        let response = rule_metrics([("acl_rule_bytes", "test", "svc_counter", exact)]);
 
-        let rows = rule_counter_rows(&metrics);
+        let rows = rule_counter_rows(counters(&response).unwrap());
 
-        assert_eq!(rows[0].bytes, Some(exact));
+        assert_eq!(Some(exact), rows[0].bytes);
     }
 
     #[test]
-    fn keeps_positions_whose_names_carry_field_markers() {
-        let metrics = vec![
-            rule_metric("acl_rule_packets", "a device=b", "svc_counter", 1),
-            rule_metric("acl_rule_packets", "a", "svc_counter", 2),
-        ];
+    fn test_rule_counter_rows_keep_positions_whose_names_carry_field_markers() {
+        let response = rule_metrics([
+            ("acl_rule_packets", "a device=b", "svc_counter", 1),
+            ("acl_rule_packets", "a", "svc_counter", 2),
+        ]);
 
-        let rows = rule_counter_rows(&metrics);
+        let rows = rule_counter_rows(counters(&response).unwrap());
 
-        assert_eq!(rows.len(), 2, "two positions must not collapse into one row");
-        assert_eq!(rows[0].packets, Some(1));
-        assert_eq!(rows[1].packets, Some(2));
+        assert_eq!(2, rows.len(), "two positions must not collapse into one row");
+        assert_eq!(Some(1), rows[0].packets);
+        assert_eq!(Some(2), rows[1].packets);
     }
 
     #[test]
@@ -672,6 +658,16 @@ mod test {
         let config = serde_yaml::from_str::<ACLConfig>("rules: []\nsync_config: {}\n").unwrap();
 
         assert!(config.rules.is_empty());
+    }
+
+    #[test]
+    fn test_counts_stops_at_the_first_terminal_action() {
+        use fb::ActionKind;
+
+        assert!(ipfw::counts([ActionKind::Count, ActionKind::Pass].into_iter()));
+        assert!(!ipfw::counts([ActionKind::Deny, ActionKind::Count].into_iter()));
+        assert!(!ipfw::counts([ActionKind::Pass, ActionKind::Count].into_iter()));
+        assert!(!ipfw::counts(core::iter::empty()));
     }
 
     #[test]

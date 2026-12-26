@@ -10,8 +10,12 @@ workspace = true
 
 [dependencies]
 ync.workspace = true
-flatbuffers.workspace = true
+flatbuffers = { workspace = true, features = ["serialize"] }
+serde = { workspace = true, features = ["derive"] }
 tonic.workspace = true
 
 [build-dependencies]
 ync-build.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

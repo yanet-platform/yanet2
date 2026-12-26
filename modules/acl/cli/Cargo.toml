@@ -11,16 +11,17 @@ workspace = true
 [dependencies]
 ync.workspace = true
 metrics-client.workspace = true
-flatbuffers.workspace = true
+flatbuffers = { workspace = true, features = ["serialize"] }
 netip.workspace = true
 clap = { workspace = true, features = ["wrap_help"] }
 clap_complete.workspace = true
 tonic.workspace = true
-tabled = { workspace = true, features = ["derive"] }
+tabled.workspace = true
 serde = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features = ["macros"] }
 
 [dev-dependencies]
+serde_json.workspace = true
 serde_yaml.workspace = true
 
 [build-dependencies]

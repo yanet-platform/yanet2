@@ -53,12 +53,20 @@ pub struct RuleLine<'a> {
     dead: bool,
 }
 
+fn terminates(kind: ActionKind) -> bool {
+    matches!(kind, ActionKind::Pass | ActionKind::Deny)
+}
+
+/// Only a count before the first terminal action moves a rule's counter.
+pub fn counts(actions: impl Iterator<Item = ActionKind>) -> bool {
+    actions
+        .take_while(|&kind| !terminates(kind))
+        .any(|kind| kind == ActionKind::Count)
+}
+
 impl<'a> RuleLine<'a> {
     pub fn new(rule: &'a Rule, colored: bool) -> Self {
-        let terminal = rule
-            .actions
-            .iter()
-            .position(|action| action.kind == ActionKind::Pass || action.kind == ActionKind::Deny);
+        let terminal = rule.actions.iter().position(|action| terminates(action.kind));
 
         let kind = rule.kind;
         let has4 = !rule.sources4.is_empty() && !rule.destinations4.is_empty();
@@ -96,16 +104,6 @@ impl<'a> RuleLine<'a> {
             layer2,
             dead,
         }
-    }
-
-    /// Returns whether the rule reaches a count action, the only one that
-    /// moves its counter.
-    pub fn counts(&self) -> bool {
-        self.rule
-            .actions
-            .iter()
-            .enumerate()
-            .any(|(idx, action)| action.kind == ActionKind::Count && self.reachable(idx))
     }
 
     fn reachable(&self, idx: usize) -> bool {

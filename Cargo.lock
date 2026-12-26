@@ -2626,6 +2626,7 @@ dependencies = [
  "flatbuffers 26.12.11",
  "netip",
  "serde",
+ "serde_json",
  "serde_yaml",
  "tabled",
  "tokio",
@@ -2930,6 +2931,8 @@ name = "yanet-cli-metrics-client"
 version = "0.8.0"
 dependencies = [
  "flatbuffers 26.12.11",
+ "serde",
+ "serde_json",
  "tonic",
  "yanet-cli",
  "yanet-cli-build",

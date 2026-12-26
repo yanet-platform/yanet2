@@ -1,10 +1,11 @@
 //! FlatBuffers requests and verified responses shared by metrics clients.
 
-use flatbuffers::FlatBufferBuilder;
+use flatbuffers::{FlatBufferBuilder, ForwardsUOffset, Vector};
+use serde::{Serialize, Serializer, ser::SerializeStruct};
 use ync::{
     client::Connection,
     errors::Error,
-    metrics::{Bucket, Histogram, Label, Metric, Value},
+    metrics::Label,
     rpc::{FlatRequest, FlatResponse},
 };
 
@@ -17,6 +18,12 @@ pub use self::wire::common::metricsfb::v_1 as fb;
 
 /// Owns the verified buffer borrowed by the metric names and labels.
 pub type Response = FlatResponse<fb::GetMetricsResponse<'static>>;
+
+/// Series in response order, borrowed from the verified buffer.
+pub type Metrics<'a> = Vector<'a, ForwardsUOffset<fb::Metric<'a>>>;
+
+/// Labels in wire order, including duplicates.
+pub type Labels<'a> = Vector<'a, ForwardsUOffset<fb::Label<'a>>>;
 
 /// Reads the metrics of a service resolved at runtime.
 ///
@@ -53,61 +60,56 @@ pub fn request(tags: &[Label<'_>]) -> FlatRequest<fb::GetMetricsRequest<'static>
     FlatRequest::finish(builder, root)
 }
 
-/// Names and label values borrow the buffer verified by the RPC decoder.
-pub fn metrics(response: &Response) -> impl Iterator<Item = Metric<'_>> {
-    wire_metrics(response).map(|series| metric(series, value(series)))
+/// A response without a series vector represents an empty result.
+pub fn metrics(response: &Response) -> Metrics<'_> {
+    response.root().metrics().unwrap_or_default()
 }
 
-/// Returns no result on the first non-counter, before copying its labels or
-/// histogram buckets.
-pub fn counters(response: &Response) -> Option<Vec<Metric<'_>>> {
-    wire_metrics(response)
-        .map(|series| {
-            let counter = series.value_as_counter()?;
-            Some(metric(series, Value::Counter(counter.value())))
-        })
-        .collect()
+/// Rejects the whole response if any series is not a counter.
+pub fn counters(response: &Response) -> Option<Metrics<'_>> {
+    let metrics = metrics(response);
+    metrics
+        .iter()
+        .all(|metric| metric.value_type() == fb::Value::Counter)
+        .then_some(metrics)
 }
 
-fn wire_metrics(response: &Response) -> impl Iterator<Item = fb::Metric<'_>> {
-    response.root().metrics().unwrap_or_default().iter()
-}
-
-fn value(series: fb::Metric<'_>) -> Value {
-    if let Some(counter) = series.value_as_counter() {
-        Value::Counter(counter.value())
-    } else if let Some(gauge) = series.value_as_gauge() {
-        Value::Gauge(gauge.value())
-    } else {
-        let histogram = series.value_as_histogram().expect("verified metric has a known value");
-        Value::Histogram(Histogram {
-            buckets: histogram
-                .buckets()
-                .unwrap_or_default()
-                .iter()
-                .map(|bucket| Bucket {
-                    count: bucket.count(),
-                    upper_bound: bucket.upper_bound(),
-                })
-                .collect(),
-            total_count: histogram.total_count(),
-        })
+impl<'a> fb::Metric<'a> {
+    /// Returns the first matching label, including an explicitly empty value.
+    pub fn label_value(&self, name: &str) -> Option<&'a str> {
+        self.labels()?
+            .iter()
+            .find(|label| label.name().unwrap_or_default() == name)
+            .map(|label| label.value().unwrap_or_default())
     }
 }
 
-fn metric(series: fb::Metric<'_>, value: Value) -> Metric<'_> {
-    Metric {
-        name: series.name().unwrap_or_default(),
-        labels: series
-            .labels()
-            .unwrap_or_default()
-            .iter()
-            .map(|label| Label {
-                name: label.name().unwrap_or_default(),
-                value: label.value().unwrap_or_default(),
-            })
-            .collect(),
-        value,
+impl Serialize for fb::Metric<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        // CLI output tags the value with its kind and flattens scalar tables.
+        #[derive(Serialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Value<'a> {
+            Counter(u64),
+            Gauge(f64),
+            Histogram(fb::Histogram<'a>),
+        }
+
+        let value = if let Some(counter) = self.value_as_counter() {
+            Value::Counter(counter.value())
+        } else if let Some(gauge) = self.value_as_gauge() {
+            Value::Gauge(gauge.value())
+        } else {
+            Value::Histogram(self.value_as_histogram().expect("verified metric has a known value"))
+        };
+        let mut metric = serializer.serialize_struct("Metric", 3)?;
+        metric.serialize_field("name", self.name().unwrap_or_default())?;
+        metric.serialize_field("labels", &self.labels().unwrap_or_default())?;
+        metric.serialize_field("value", &value)?;
+        metric.end()
     }
 }
 
@@ -181,9 +183,11 @@ mod tests {
         let response = sample_response(&[fb::Value::Counter]);
         let counters = counters(&response).unwrap();
         assert_eq!(1, counters.len());
-        assert_eq!("rx", counters[0].name);
-        assert_eq!(Some("eth0"), counters[0].label_value("port"));
-        assert_matches!(counters[0].value, Value::Counter(u64::MAX));
+        let counter = counters.get(0);
+        assert_eq!(Some("rx"), counter.name());
+        assert_eq!(Some("eth0"), counter.label_value("port"));
+        assert_eq!(None, counter.label_value("missing"));
+        assert_eq!(u64::MAX, counter.value_as_counter().unwrap().value());
     }
 
     #[test]
@@ -195,24 +199,64 @@ mod tests {
     }
 
     #[test]
-    fn test_metrics_preserve_labels_and_all_value_kinds() {
+    fn test_label_value_keeps_the_first_empty_value_for_a_repeated_name() {
+        let mut builder = FlatBufferBuilder::new();
+        let name = Some(builder.create_string("port"));
+        let labels = [None, Some(builder.create_string("eth0"))]
+            .map(|value| fb::Label::create(&mut builder, &fb::LabelArgs { name, value }));
+        let labels = builder.create_vector(&labels);
+        let counter = fb::Counter::create(&mut builder, &fb::CounterArgs::default());
+        let metric = fb::Metric::create(
+            &mut builder,
+            &fb::MetricArgs {
+                name: None,
+                labels: Some(labels),
+                value_type: fb::Value::Counter,
+                value: Some(counter.as_union_value()),
+            },
+        );
+        builder.finish_minimal(metric);
+        let metric = flatbuffers::root::<fb::Metric>(builder.finished_data()).unwrap();
+
+        assert_eq!(Some(""), metric.label_value("port"));
+        assert_eq!(
+            r#"[{"name":"port","value":""},{"name":"port","value":"eth0"}]"#,
+            serde_json::to_string(&metric.labels().unwrap()).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_metrics_json_preserves_series_order_and_value_kinds() {
         let response = sample_response(&[fb::Value::Counter, fb::Value::Gauge, fb::Value::Histogram]);
-        let mut series = metrics(&response);
-        let counter = series.next().unwrap();
-        assert_eq!("rx", counter.name);
-        assert_eq!(Some("eth0"), counter.label_value("port"));
-        assert_eq!(None, counter.label_value("missing"));
-        assert_matches!(counter.value, Value::Counter(u64::MAX));
-        assert_matches!(series.next().unwrap().value, Value::Gauge(0.0));
-        let Value::Histogram(histogram) = series.next().unwrap().value else {
-            panic!("expected a histogram");
-        };
-        assert_eq!(6, histogram.total_count);
-        assert_eq!(2, histogram.buckets.len());
-        assert_eq!(4, histogram.buckets[0].count);
-        assert_eq!(1.5, histogram.buckets[0].upper_bound);
-        assert_eq!(2, histogram.buckets[1].count);
-        assert_eq!(f64::INFINITY, histogram.buckets[1].upper_bound);
-        assert!(series.next().is_none());
+        assert_eq!(
+            concat!(
+                r#"[{"name":"rx","labels":[{"name":"port","value":"eth0"}],"value":{"counter":18446744073709551615}},"#,
+                r#"{"name":"depth","labels":[{"name":"port","value":"eth0"}],"value":{"gauge":0.0}},"#,
+                r#"{"name":"latency","labels":[{"name":"port","value":"eth0"}],"value":{"histogram":{"buckets":["#,
+                r#"{"count":4,"upper_bound":1.5},{"count":2,"upper_bound":null}],"total_count":6}}}]"#,
+            ),
+            serde_json::to_string(&metrics(&response)).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_metric_json_preserves_empty_name_labels_and_buckets() {
+        let mut builder = FlatBufferBuilder::new();
+        let histogram = fb::Histogram::create(&mut builder, &fb::HistogramArgs::default());
+        let metric = fb::Metric::create(
+            &mut builder,
+            &fb::MetricArgs {
+                value_type: fb::Value::Histogram,
+                value: Some(histogram.as_union_value()),
+                ..Default::default()
+            },
+        );
+        builder.finish_minimal(metric);
+        let metric = flatbuffers::root::<fb::Metric>(builder.finished_data()).unwrap();
+
+        assert_eq!(
+            r#"{"name":"","labels":[],"value":{"histogram":{"buckets":[],"total_count":0}}}"#,
+            serde_json::to_string(&metric).unwrap()
+        );
     }
 }

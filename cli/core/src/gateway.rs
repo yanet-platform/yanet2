@@ -1,7 +1,7 @@
 //! The service registry shared by discovery and the gateway command.
 
-use flatbuffers::FlatBufferBuilder;
-use serde::Serialize;
+use flatbuffers::{FlatBufferBuilder, ForwardsUOffset, Vector};
+use serde::{Serialize, Serializer};
 use tonic::codec::CompressionEncoding;
 
 use crate::{
@@ -14,6 +14,7 @@ mod wire {
     include!(concat!(env!("OUT_DIR"), "/gateway_client.rs"));
 }
 
+pub use self::fb::{BackendKind, RegisteredBackend, Timestamp};
 use self::wire::{controlplane::ynfb::v_1 as fb, gateway_client::GatewayClient, gateway_server::SERVICE_NAME};
 
 pub async fn list_services(connection: &Connection, action: &'static str) -> Result<Registry, Error> {
@@ -37,67 +38,63 @@ pub async fn list_services(connection: &Connection, action: &'static str) -> Res
 pub struct Registry(FlatResponse<fb::ListServicesResponse<'static>>);
 
 impl Registry {
-    pub fn services(&self) -> impl Iterator<Item = RegisteredBackend<'_>> {
-        self.0
-            .root()
-            .services()
-            .into_iter()
-            .flatten()
-            .map(RegisteredBackend::from)
+    pub fn services(&self) -> Vector<'_, ForwardsUOffset<RegisteredBackend<'_>>> {
+        self.0.root().services().unwrap_or_default()
     }
 }
 
-#[derive(Debug, Serialize)]
-pub struct RegisteredBackend<'a> {
-    pub backend: Option<BackendDesc<'a>>,
-    pub last_seen_at: Option<Timestamp>,
-    pub kind: BackendKind,
-}
-
-#[derive(Debug, Serialize)]
-pub struct BackendDesc<'a> {
-    pub name: &'a str,
-    pub endpoint: &'a str,
-}
-
-#[derive(Debug, Serialize)]
-pub struct Timestamp {
-    pub seconds: i64,
-    pub nanos: i32,
-}
-
-#[derive(Debug, Clone, Copy, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BackendKind {
-    Unspecified,
-    Builtin,
-    InProcess,
-    External,
-}
-
-impl From<fb::BackendKind> for BackendKind {
-    fn from(kind: fb::BackendKind) -> Self {
-        match kind {
-            fb::BackendKind::BACKEND_KIND_BUILTIN => Self::Builtin,
-            fb::BackendKind::BACKEND_KIND_IN_PROCESS => Self::InProcess,
-            fb::BackendKind::BACKEND_KIND_EXTERNAL => Self::External,
-            _ => Self::Unspecified,
-        }
+impl Serialize for BackendKind {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(match *self {
+            Self::BACKEND_KIND_BUILTIN => "builtin",
+            Self::BACKEND_KIND_IN_PROCESS => "in_process",
+            Self::BACKEND_KIND_EXTERNAL => "external",
+            _ => "unspecified",
+        })
     }
 }
 
-impl<'a> From<fb::RegisteredBackend<'a>> for RegisteredBackend<'a> {
-    fn from(entry: fb::RegisteredBackend<'a>) -> Self {
-        Self {
-            backend: entry.backend().map(|backend| BackendDesc {
-                name: backend.name().unwrap_or_default(),
-                endpoint: backend.endpoint().unwrap_or_default(),
-            }),
-            last_seen_at: entry.last_seen_at().map(|instant| Timestamp {
-                seconds: instant.seconds(),
-                nanos: instant.nanos(),
-            }),
-            kind: entry.kind().into(),
-        }
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn test_registry_json_keeps_backend_names_and_unknown_kind_fallback() {
+        let mut builder = FlatBufferBuilder::new();
+        let name = builder.create_string("route");
+        let backend = fb::BackendDesc::create(&mut builder, &fb::BackendDescArgs { name: Some(name), endpoint: None });
+        let known = RegisteredBackend::create(
+            &mut builder,
+            &fb::RegisteredBackendArgs {
+                backend: Some(backend),
+                last_seen_at: Some(&Timestamp::new(1, 2)),
+                kind: BackendKind::BACKEND_KIND_IN_PROCESS,
+            },
+        );
+        let unknown = RegisteredBackend::create(
+            &mut builder,
+            &fb::RegisteredBackendArgs {
+                kind: BackendKind(99),
+                ..Default::default()
+            },
+        );
+        let services = builder.create_vector(&[known, unknown]);
+        let response =
+            fb::ListServicesResponse::create(&mut builder, &fb::ListServicesResponseArgs { services: Some(services) });
+        builder.finish_minimal(response);
+        let response = flatbuffers::root::<fb::ListServicesResponse<'_>>(builder.finished_data()).unwrap();
+
+        assert_eq!(
+            json!([
+                {"backend": {"name": "route", "endpoint": ""}, "last_seen_at": {"seconds": 1, "nanos": 2}, "kind": "in_process"},
+                {"backend": null, "last_seen_at": null, "kind": "unspecified"}
+            ]),
+            serde_json::to_value(response.services().unwrap()).unwrap(),
+        );
     }
 }
