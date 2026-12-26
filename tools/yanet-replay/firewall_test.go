@@ -30,7 +30,7 @@ import (
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
 	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
-	vlanpb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanpb/v1"
+	vlanfb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanfb/v1"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclsnapshot"
@@ -67,12 +67,6 @@ const (
 		{"vlan_ranges":[{"from":100,"to":100}],"action":{"target":"vlan100","mode":"IN"}},
 		{"vlan_ranges":[{"from":200,"to":200}],"action":{"target":"vlan200","mode":"IN"}}]}`
 	seedUntag = `{"name":"untag","rules":[{"vlan_ranges":[{"from":0,"to":4095}],"devices":[{"name":"vlan200"}],"action":{"target":"vlan200","mode":"OUT"}}]}`
-
-	// A device may not bind one pipeline as its input and as its output:
-	// the counter storage of a bound pipeline is keyed by the device and
-	// the pipeline alone.
-	seedDeviceVLAN100 = `{"name":"vlan100","vlan":100,"device":{"input":[{"name":"in","weight":1}],"output":[]}}`
-	seedDeviceVLAN200 = `{"name":"vlan200","vlan":0,"device":{"input":[{"name":"untag","weight":1}],"output":[{"name":"egress","weight":1}]}}`
 )
 
 // Test_Replay_SnapshotRoundTrip verifies that a configuration captured
@@ -1002,12 +996,18 @@ func seedFirewall(ctx context.Context, t *testing.T, connection grpc.ClientConnI
 		require.NoError(t, err)
 	}
 
-	vlans := vlanpb.NewDeviceVlanServiceClient(connection)
-	for _, document := range []string{seedDeviceVLAN100, seedDeviceVLAN200} {
-		apply(t, document, &vlanpb.UpdateDeviceVlanRequest{}, func(request *vlanpb.UpdateDeviceVlanRequest) error {
-			_, err := vlans.UpdateDevice(ctx, request)
-			return err
-		})
+	vlans := vlanfb.NewDeviceVlanServiceClient(connection)
+	for _, request := range []*xgrpc.FlatBuffer[vlanfb.UpdateDeviceVlanRequest]{
+		vlanfb.NewUpdateDeviceVlanRequest("vlan100", &commonfb.DeviceT{
+			Input: []*commonfb.DevicePipelineT{{Name: "in", Weight: 1}},
+		}, 100),
+		vlanfb.NewUpdateDeviceVlanRequest("vlan200", &commonfb.DeviceT{
+			Input:  []*commonfb.DevicePipelineT{{Name: "untag", Weight: 1}},
+			Output: []*commonfb.DevicePipelineT{{Name: "egress", Weight: 1}},
+		}, 0),
+	} {
+		_, err := vlans.UpdateDevice(ctx, request)
+		require.NoError(t, err)
 	}
 
 	port := plainfb.NewUpdateDevicePlainRequest("port0", &commonfb.DeviceT{

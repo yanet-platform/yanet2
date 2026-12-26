@@ -3,20 +3,21 @@ package vlan
 import (
 	"context"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
-	"github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanpb/v1"
+	vlanfb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanfb/v1"
 )
 
-// DevicePipelines is the published payload: the input and output
-// pipeline bindings of the device together with its vlan id.
+// DevicePipelines holds the VLAN ID and the bindings published with it.
 type DevicePipelines struct {
-	Input  []commonpb.Pipeline
-	Output []commonpb.Pipeline
+	Input  []cpconfig.DevicePipelineConfig
+	Output []cpconfig.DevicePipelineConfig
 	VlanID uint16
 }
 
@@ -34,7 +35,7 @@ type Backend interface {
 
 // DeviceVlanService implements the DeviceVlan gRPC service.
 type DeviceVlanService struct {
-	vlanpb.UnimplementedDeviceVlanServiceServer
+	vlanfb.UnimplementedDeviceVlanServiceServer
 
 	backend Backend
 	core    *crud.Core[DevicePipelines]
@@ -49,20 +50,17 @@ func NewDeviceVlanService(backend Backend) *DeviceVlanService {
 
 func (m *DeviceVlanService) UpdateDevice(
 	ctx context.Context,
-	request *vlanpb.UpdateDeviceVlanRequest,
-) (*vlanpb.UpdateDeviceVlanResponse, error) {
-	name := request.GetName()
-	pipelines := DevicePipelines{
-		Input:  commonpb.PipelinesFromProto(request.GetDevice().GetInput()),
-		Output: commonpb.PipelinesFromProto(request.GetDevice().GetOutput()),
-		VlanID: uint16(request.GetVlan()),
-	}
+	request *vlanfb.UpdateDeviceVlanRequest,
+) (*xgrpc.FlatBuffer[vlanfb.UpdateDeviceVlanResponse], error) {
+	name := string(request.Name())
+	pipelines := DevicePipelines{VlanID: uint16(request.Vlan())}
+	pipelines.Input, pipelines.Output = crud.DevicePipelines(request.Device(nil))
 
 	if err := m.core.Replace(name, pipelines); err != nil {
 		return nil, crud.PublishError(name, err)
 	}
 
-	return &vlanpb.UpdateDeviceVlanResponse{}, nil
+	return vlanfb.NewUpdateDeviceVlanResponse(), nil
 }
 
 // DeleteDevice unpublishes the named device, removing it from the
@@ -74,14 +72,12 @@ func (m *DeviceVlanService) DeleteDevice(name string) error {
 	return m.core.Delete(name)
 }
 
-// ShowDevice returns the pipeline bindings and vlan id of the vlan device
-// with the given name, read from one generation of the dataplane's live
-// device registry rather than this service's in-memory state.
+// ShowDevice reads the VLAN ID and bindings from one dataplane generation.
 func (m *DeviceVlanService) ShowDevice(
 	ctx context.Context,
-	request *vlanpb.ShowDeviceVlanRequest,
-) (*vlanpb.ShowDeviceVlanResponse, error) {
-	name := request.GetName()
+	request *vlanfb.ShowDeviceVlanRequest,
+) (*xgrpc.FlatBuffer[vlanfb.ShowDeviceVlanResponse], error) {
+	name := string(request.Name())
 	device, vlan, ok, err := m.backend.Device(name)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "failed to read vlan device '%s': %v", name, err)
@@ -90,5 +86,8 @@ func (m *DeviceVlanService) ShowDevice(
 		return nil, status.Errorf(codes.NotFound, "vlan device '%s' not found", name)
 	}
 
-	return &vlanpb.ShowDeviceVlanResponse{Device: crud.DeviceProto(device), Vlan: uint32(vlan)}, nil
+	builder := flatbuffers.NewBuilder(256)
+	response := vlanfb.ShowDeviceVlanResponseT{Device: crud.DeviceBindings(device), Vlan: uint32(vlan)}
+	builder.Finish(response.Pack(builder))
+	return xgrpc.TakeFlatBuffer[vlanfb.ShowDeviceVlanResponse](builder), nil
 }

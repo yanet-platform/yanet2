@@ -11,6 +11,7 @@ import (
 	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
+	vlanfb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanfb/v1"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 )
 
@@ -95,18 +96,12 @@ func (m plainDevice) Load(name string, data []byte) (BinaryConfig, error) {
 	if !response.InitFlatBuffer(data) {
 		return nil, fmt.Errorf("invalid plain device FlatBuffer")
 	}
-	if err := commonfb.ValidateTargetName("name", []byte(name), commonfb.MaxDeviceNameLen); err != nil {
+	device, err := unpackDeviceBindings(name, response.Device(nil))
+	if err != nil {
 		return nil, err
 	}
-	device := response.Device(nil)
-	if device == nil {
-		return nil, fmt.Errorf("plain device %q has no bindings table", name)
-	}
-	if err := device.Validate(); err != nil {
-		return nil, fmt.Errorf("device: %w", err)
-	}
 	builder := flatbuffers.NewBuilder(256)
-	request := plainfb.UpdateDevicePlainRequestT{Name: name, Device: device.UnPack()}
+	request := plainfb.UpdateDevicePlainRequestT{Name: name, Device: device}
 	builder.Finish(request.Pack(builder))
 	return plainConfig(builder.FinishedBytes()), nil
 }
@@ -123,4 +118,63 @@ func (m plainConfig) Restore(ctx context.Context, connection grpc.ClientConnInte
 func (m plainConfig) Equal(other BinaryConfig) bool {
 	config, ok := other.(plainConfig)
 	return ok && bytes.Equal(m, config)
+}
+
+type vlanDevice struct{}
+
+func (m vlanDevice) Show(ctx context.Context, connection grpc.ClientConnInterface, name string) ([]byte, error) {
+	response, err := vlanfb.NewDeviceVlanServiceClient(connection).ShowDevice(ctx, vlanfb.NewShowDeviceVlanRequest(name))
+	if err != nil {
+		return nil, err
+	}
+	if response.Device(nil) == nil {
+		return nil, fmt.Errorf("VLAN device %q has no bindings table", name)
+	}
+	return response.Table().Bytes, nil
+}
+
+func (m vlanDevice) Load(name string, data []byte) (BinaryConfig, error) {
+	var response vlanfb.ShowDeviceVlanResponse
+	if !response.InitFlatBuffer(data) {
+		return nil, fmt.Errorf("invalid VLAN device FlatBuffer")
+	}
+	if err := vlanfb.ValidateVLAN(response.Vlan()); err != nil {
+		return nil, err
+	}
+	device, err := unpackDeviceBindings(name, response.Device(nil))
+	if err != nil {
+		return nil, err
+	}
+	builder := flatbuffers.NewBuilder(256)
+	request := vlanfb.UpdateDeviceVlanRequestT{Name: name, Device: device, Vlan: response.Vlan()}
+	builder.Finish(request.Pack(builder))
+	return vlanConfig(builder.FinishedBytes()), nil
+}
+
+type vlanConfig []byte
+
+func (m vlanConfig) Restore(ctx context.Context, connection grpc.ClientConnInterface) error {
+	_, err := vlanfb.NewDeviceVlanServiceClient(connection).UpdateDevice(
+		ctx, xgrpc.WrapFlatBuffer[vlanfb.UpdateDeviceVlanRequest](m),
+	)
+	return err
+}
+
+func (m vlanConfig) Equal(other BinaryConfig) bool {
+	config, ok := other.(vlanConfig)
+	return ok && bytes.Equal(m, config)
+}
+
+// A missing table in a capture must never become an update that clears both directions.
+func unpackDeviceBindings(name string, device *commonfb.Device) (*commonfb.DeviceT, error) {
+	if err := commonfb.ValidateTargetName("name", []byte(name), commonfb.MaxDeviceNameLen); err != nil {
+		return nil, err
+	}
+	if device == nil {
+		return nil, fmt.Errorf("device %q has no bindings table", name)
+	}
+	if err := device.Validate(); err != nil {
+		return nil, fmt.Errorf("device: %w", err)
+	}
+	return device.UnPack(), nil
 }

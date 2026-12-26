@@ -205,8 +205,9 @@ ACL_FB_INPUTS := $(ACL_FB)/acl.fbs $(ACL_FB)/transport.fbs $(FILTER_FB)/filter.f
 	$(COMMON_FB)/ipv6addr.fbs $(COMMON_FB)/ipv6network.fbs common/commonfb/flatc-version Makefile
 YN_FB := controlplane/ynfb/v1
 PLAIN_FB := devices/plain/controlplane/plainfb/v1
+VLAN_FB := devices/vlan/controlplane/vlanfb/v1
 FB_SERVICES := $(addprefix $(YN_FB)/,auth counters device function gateway inspect logging memory pipeline) \
-	$(PLAIN_FB)/plain
+	$(PLAIN_FB)/plain $(VLAN_FB)/vlan
 FB_INPUTS := common/commonfb/flatc-version Makefile
 FB_SCHEMAS := $(addprefix $(FB_BUILD_DIR)/,$(addsuffix .bfbs,$(FB_SERVICES)))
 METRICS_FB := common/metricsfb/v1
@@ -240,16 +241,17 @@ flatbuffers-go: $(COMMON_FB)/all.fb.go $(FB_MESSAGES)/messages.fb.go $(FB_MESSAG
 # and type parameters, while handwritten web sources forbid both.
 flatbuffers-ts: $(FB_BUILD_DIR)/messages.bfbs $(FB_BUILD_DIR)/acl.bfbs \
 	$(FB_BUILD_DIR)/$(YN_FB)/inspect.bfbs $(FB_BUILD_DIR)/$(YN_FB)/counters.bfbs \
-	$(FB_BUILD_DIR)/$(YN_FB)/device.bfbs $(FB_BUILD_DIR)/$(PLAIN_FB)/plain.bfbs \
+	$(FB_BUILD_DIR)/$(YN_FB)/device.bfbs \
+	$(FB_BUILD_DIR)/$(PLAIN_FB)/plain.bfbs $(FB_BUILD_DIR)/$(VLAN_FB)/vlan.bfbs \
 	$(FB_BUILD_DIR)/$(YN_FB)/function.bfbs $(FB_BUILD_DIR)/$(YN_FB)/pipeline.bfbs $(FBGEN) | check-flatc
 	flatc --ts --ts-omit-entrypoint -I . -o "$(FB_BUILD_DIR)/ts" $(FB_MESSAGES)/messages.fbs
 	flatc --ts --gen-all -I . -o "$(FB_BUILD_DIR)/ts" $(ACL_FB)/acl.fbs
-	flatc --ts --gen-all -I . -o "$(FB_BUILD_DIR)/ts" $(YN_FB)/web.fbs $(PLAIN_FB)/plain.fbs $(COMMON_FB)/all.fbs
+	flatc --ts --gen-all -I . -o "$(FB_BUILD_DIR)/ts" $(YN_FB)/web.fbs $(PLAIN_FB)/plain.fbs $(VLAN_FB)/vlan.fbs $(COMMON_FB)/all.fbs
 	node_modules/.bin/tsc --target es2020 --module esnext --moduleResolution bundler --baseUrl node_modules \
 		--strict --skipLibCheck --declaration --outDir "$(FB_WEB)" --rootDir "$(FB_BUILD_DIR)/ts" \
 		"$(FB_BUILD_DIR)/ts/common/commonfb/v1.ts" "$(FB_BUILD_DIR)/ts/common/filterfb/v1.ts" \
 		"$(FB_BUILD_DIR)/ts/modules/acl/controlplane/aclfb/v1.ts" "$(FB_BUILD_DIR)/ts/$(YN_FB).ts" \
-		"$(FB_BUILD_DIR)/ts/$(PLAIN_FB).ts" \
+		"$(FB_BUILD_DIR)/ts/$(PLAIN_FB).ts" "$(FB_BUILD_DIR)/ts/$(VLAN_FB).ts" \
 		"$(FB_BUILD_DIR)/ts/messages/v1/request.ts" "$(FB_BUILD_DIR)/ts/messages/v1/response.ts"
 	"$(FBGEN)" -ts -out "$(FB_WEB)/messages.ts" "$<"
 	"$(FBGEN)" -ts -out "$(FB_WEB)/acl.ts" "$(FB_BUILD_DIR)/acl.bfbs"
@@ -257,6 +259,7 @@ flatbuffers-ts: $(FB_BUILD_DIR)/messages.bfbs $(FB_BUILD_DIR)/acl.bfbs \
 	"$(FBGEN)" -ts -out "$(FB_WEB)/counters.ts" "$(FB_BUILD_DIR)/$(YN_FB)/counters.bfbs"
 	"$(FBGEN)" -ts -out "$(FB_WEB)/device.ts" "$(FB_BUILD_DIR)/$(YN_FB)/device.bfbs"
 	"$(FBGEN)" -ts -out "$(FB_WEB)/plain.ts" "$(FB_BUILD_DIR)/$(PLAIN_FB)/plain.bfbs"
+	"$(FBGEN)" -ts -out "$(FB_WEB)/vlan.ts" "$(FB_BUILD_DIR)/$(VLAN_FB)/vlan.bfbs"
 	"$(FBGEN)" -ts -out "$(FB_WEB)/function.ts" "$(FB_BUILD_DIR)/$(YN_FB)/function.bfbs"
 	"$(FBGEN)" -ts -out "$(FB_WEB)/pipeline.ts" "$(FB_BUILD_DIR)/$(YN_FB)/pipeline.bfbs"
 	$(MAKE) flatbuffers-ts-link
@@ -270,6 +273,7 @@ flatbuffers-ts-link:
 		test -f "$(FB_WEB)/counters.ts" && \
 		test -f "$(FB_WEB)/device.ts" && \
 		test -f "$(FB_WEB)/plain.ts" && \
+		test -f "$(FB_WEB)/vlan.ts" && \
 		test -f "$(FB_WEB)/function.ts" && \
 		test -f "$(FB_WEB)/pipeline.ts"
 	mkdir -p web/.cache
@@ -320,6 +324,7 @@ $(ACL_FB)/verify.fb.go: $(FB_BUILD_DIR)/acl.bfbs $(FBGEN)
 	"$(FBGEN)" -package aclfb -out $@ $<
 
 $(PLAIN_FB)/plain.fb.go $(FB_BUILD_DIR)/$(PLAIN_FB)/plain.bfbs: $(COMMON_FB)/target.fbs
+$(VLAN_FB)/vlan.fb.go $(FB_BUILD_DIR)/$(VLAN_FB)/vlan.bfbs: $(COMMON_FB)/target.fbs
 $(YN_FB)/function.fb.go $(FB_BUILD_DIR)/$(YN_FB)/function.bfbs: $(COMMON_FB)/target.fbs
 $(YN_FB)/pipeline.fb.go $(FB_BUILD_DIR)/$(YN_FB)/pipeline.bfbs: $(COMMON_FB)/target.fbs
 

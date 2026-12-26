@@ -1,0 +1,4 @@
+// Generate the Rust device clients together so they share the binding types.
+include "device.fbs";
+include "devices/plain/controlplane/plainfb/v1/plain.fbs";
+include "devices/vlan/controlplane/vlanfb/v1/vlan.fbs";

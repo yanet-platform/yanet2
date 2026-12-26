@@ -11,7 +11,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
-	"github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanpb/v1"
+	vlanfb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanfb/v1"
 )
 
 // GatewayActuatorMetricsObserver receives semantic events from a
@@ -31,7 +31,7 @@ type GatewayActuator struct {
 	conn      *grpc.ClientConn
 	pipelines *ynfb.PipelineServiceClient
 	plain     *plainfb.DevicePlainServiceClient
-	vlan      vlanpb.DeviceVlanServiceClient
+	vlan      *vlanfb.DeviceVlanServiceClient
 
 	metrics GatewayActuatorMetricsObserver
 	log     *zap.Logger
@@ -59,7 +59,7 @@ func NewGatewayActuator(
 		conn:      conn,
 		pipelines: ynfb.NewPipelineServiceClient(conn),
 		plain:     plainfb.NewDevicePlainServiceClient(conn),
-		vlan:      vlanpb.NewDeviceVlanServiceClient(conn),
+		vlan:      vlanfb.NewDeviceVlanServiceClient(conn),
 		metrics:   opts.Metrics,
 		log:       log,
 	}, nil
@@ -162,7 +162,8 @@ func (m *GatewayActuator) applyDevice(ctx context.Context, device DeviceConfig) 
 			zap.Strings("output", devicePipelineRefStrings(device.Output)),
 		)
 	case DeviceKindVlan:
-		_, err := m.vlan.UpdateDevice(ctx, vlanDeviceToProto(device))
+		request := vlanfb.NewUpdateDeviceVlanRequest(device.Name, deviceBindings(device), device.VLAN)
+		_, err := m.vlan.UpdateDevice(ctx, request)
 		m.metrics.OnResourceUpdated(kindDeviceVlan, err)
 		if err != nil {
 			return fmt.Errorf("update vlan device %q: %w", device.Name, err)

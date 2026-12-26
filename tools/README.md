@@ -95,10 +95,10 @@ including duplicates. Recapture snapshots that contain `pipelines/*.json`.
 
 The device and gateway registries are stored as `devices.fb` and `services.fb`
 for inspection only. Replay uses `instance.fb` for registry order and
-per-device files for configuration. Plain devices store the binary
-`ShowDevice` response. Replay binds the name from the manifest to the
-captured input and output pipelines. Recapture snapshots that contain
-`devices/plain/*.json`.
+per-device files for configuration. Plain and VLAN devices store the
+binary `ShowDevice` response. Replay combines the name from the manifest
+with the captured pipeline bindings and, for VLAN devices, the VLAN ID.
+Recapture snapshots containing `devices/plain/*.json` or `devices/vlan/*.json`.
 
 ACL uses FlatBuffers. Verification compares its stored bytes exactly.
 Capture a new snapshot after upgrading the gateway and tools together.
@@ -110,7 +110,8 @@ A snapshot has this layout:
 instance.fb    devices.fb    services.fb  workers.fb  manifest.json
 configs/acl/<name>.fb               configs/<other module type>/<name>.json
 functions/<name>.fb                 pipelines/<name>.fb
-devices/plain/<name>.fb             devices/<other device type>/<name>.json
+devices/plain/<name>.fb             devices/vlan/<name>.fb
+devices/<other device type>/<name>.json
 frames/<device type>/<name>.json
 objects/fwstatemap/<name>.json      objects/ring/<name>.json
 ```

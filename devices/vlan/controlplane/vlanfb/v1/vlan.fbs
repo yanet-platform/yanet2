@@ -1,0 +1,28 @@
+include "common/commonfb/v1/target.fbs";
+
+namespace devices.vlan.controlplane.vlanfb.v1;
+
+rpc_service DeviceVlanService {
+  /// Replace the VLAN ID and both directions of a device.
+  UpdateDevice(UpdateDeviceVlanRequest):UpdateDeviceVlanResponse;
+  /// Read the VLAN ID and bindings from one dataplane generation.
+  ShowDevice(ShowDeviceVlanRequest):ShowDeviceVlanResponse;
+}
+
+table UpdateDeviceVlanRequest {
+  name:string;
+  device:common.commonfb.v1.Device;
+  /// Valid IDs are 0 through 4094. Zero selects untagged output.
+  vlan:uint;
+}
+
+table UpdateDeviceVlanResponse {}
+
+table ShowDeviceVlanRequest {
+  name:string;
+}
+
+table ShowDeviceVlanResponse {
+  device:common.commonfb.v1.Device;
+  vlan:uint;
+}

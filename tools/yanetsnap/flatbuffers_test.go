@@ -13,6 +13,7 @@ import (
 	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
+	vlanfb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanfb/v1"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	fwstatepb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
@@ -227,6 +228,54 @@ func Test_FlatBuffers_RejectsInvalidPlainDevice(t *testing.T) {
 			require.NoError(t, os.WriteFile(path, tc.data, 0o600))
 			_, err := yanetsnap.Load(snapshot.Dir)
 			require.ErrorContains(t, err, "devices/plain/port0.fb")
+		})
+	}
+}
+
+// vlanSnapshot loads a binary device with a known binding and VLAN ID.
+func vlanSnapshot(t *testing.T, id uint32) *yanetsnap.Snapshot {
+	t.Helper()
+	instance := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{}}
+	snapshot := writeSnapshot(t, instance, func(writer *yanetsnap.Writer) {
+		entry := yanetsnap.Entry{
+			Kind: yanetsnap.KindDevice, Type: "vlan", Name: "vlan100", Path: "devices/vlan/vlan100.fb",
+			Service: vlanfb.DeviceVlanService_ServiceDesc.ServiceName, Method: "ShowDevice",
+		}
+		device := &commonfb.DeviceT{Input: []*commonfb.DevicePipelineT{{Name: "in", Weight: 1}}}
+		require.NoError(t, writer.ReadFlatBuffer(t.Context(), entry, func(ctx context.Context) ([]byte, error) {
+			return vlanImage(device, id), nil
+		}))
+	})
+	require.Len(t, snapshot.Devices, 1)
+	return snapshot
+}
+
+func vlanImage(device *commonfb.DeviceT, id uint32) []byte {
+	builder := flatbuffers.NewBuilder(128)
+	response := vlanfb.ShowDeviceVlanResponseT{Device: device, Vlan: id}
+	builder.Finish(response.Pack(builder))
+	return builder.FinishedBytes()
+}
+
+// Test_FlatBuffers_RejectsInvalidVLAN verifies that a bad snapshot cannot
+// silently select untagged output or clear the bindings.
+func Test_FlatBuffers_RejectsInvalidVLAN(t *testing.T) {
+	snapshot := vlanSnapshot(t, 0)
+	const path = "devices/vlan/vlan100.fb"
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"truncated root", []byte{4, 0, 0, 0}},
+		{"absent bindings", vlanImage(nil, 100)},
+		{"reserved ID", vlanImage(&commonfb.DeviceT{}, 4095)},
+		{"ID beyond 16 bits", vlanImage(&commonfb.DeviceT{}, 65536)},
+		{"invalid weight", vlanImage(&commonfb.DeviceT{Output: []*commonfb.DevicePipelineT{{Weight: 65536}}}, 0)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, os.WriteFile(filepath.Join(snapshot.Dir, path), tc.data, 0o600))
+			_, err := yanetsnap.Load(snapshot.Dir)
+			require.ErrorContains(t, err, path)
 		})
 	}
 }

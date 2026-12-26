@@ -1,28 +1,21 @@
-use std::borrow::Cow;
-
 use clap::{CommandFactory, Parser, value_parser};
 use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
-use commonpb::pb::{Device, DevicePipeline};
-use tabled::Tabled;
-use tonic::codec::CompressionEncoding;
-use vlanpb::{
-    ShowDeviceVlanRequest, UpdateDeviceVlanRequest, device_vlan_service_client::DeviceVlanServiceClient,
-    device_vlan_service_server::SERVICE_NAME,
+use device_client::{
+    bindings::{Bindings, binding_rows},
+    vlan::{DeviceVlanServiceClient, SERVICE_NAME, fb},
 };
+use flatbuffers::{FlatBufferBuilder, WIPOffset};
+use tonic::codec::CompressionEncoding;
 use ync::{
     GlobalArgs,
     client::{LayeredChannel, Service},
     display,
     errors::Error,
     output,
+    rpc::FlatRequest,
 };
 
-#[allow(clippy::std_instead_of_core, non_snake_case)]
-pub mod vlanpb {
-    tonic::include_proto!("devices.vlan.controlplane.vlanpb.v1");
-}
-
-/// Manages vlan devices.
+/// Manages VLAN devices.
 #[derive(Debug, Clone, Parser)]
 #[command(version = ync::version(), about)]
 #[command(flatten_help = true)]
@@ -35,7 +28,7 @@ pub struct Cmd {
 
 #[derive(Debug, Clone, Parser)]
 pub enum ModeCmd {
-    /// Show the pipeline bindings and the vlan id of a device.
+    /// Show the pipeline bindings and VLAN ID of a device.
     Show(ShowCmd),
     /// Create or replace a device.
     Update(UpdateCmd),
@@ -62,41 +55,56 @@ pub struct UpdateCmd {
     /// The name of the device.
     #[arg(long, short = 'n')]
     pub name: String,
-    /// Pipeline assignments in format "pipeline_name:weight".
-    #[arg(long, short = 'i')]
-    pub input: Vec<DevicePipeline>,
-    /// Pipeline assignments in format "pipeline_name:weight".
-    #[arg(long, short = 'o')]
-    pub output: Vec<DevicePipeline>,
+    #[command(flatten)]
+    pub bindings: Bindings,
     /// VLAN id in 0..=4094, where 0 makes the device emit untagged frames.
     #[arg(long, value_parser = value_parser!(u16).range(0..=4094))]
     pub vlan: u16,
+}
+
+impl UpdateCmd {
+    fn pack<'a>(&self, builder: &mut FlatBufferBuilder<'a>) -> WIPOffset<fb::UpdateDeviceVlanRequest<'a>> {
+        let device = self.bindings.pack(builder);
+        let name = builder.create_string(&self.name);
+        fb::UpdateDeviceVlanRequest::create(
+            builder,
+            &fb::UpdateDeviceVlanRequestArgs {
+                name: Some(name),
+                device: Some(device),
+                vlan: u32::from(self.vlan),
+            },
+        )
+    }
 }
 
 type DeviceVlanService = Service<DeviceVlanServiceClient<LayeredChannel>>;
 
 async fn show_device(service: &mut DeviceVlanService, cmd: ShowCmd) -> Result<(), Error> {
     let name = cmd.name;
-    let request = ShowDeviceVlanRequest { name: name.clone() };
+    let mut builder = FlatBufferBuilder::new();
+    let offset = builder.create_string(&name);
+    let request =
+        fb::ShowDeviceVlanRequest::create(&mut builder, &fb::ShowDeviceVlanRequestArgs { name: Some(offset) });
 
     let response = service
         .unary_with(
             "show",
-            request,
+            FlatRequest::finish(builder, request),
             service.not_found("show", &format!("vlan device '{name}'")),
             async |client, request| client.show_device(request).await,
         )
         .await?;
 
+    let response = response.root();
     output::data(
-        || &response,
+        || response,
         || {
-            let rows = response.device.as_ref().map(binding_rows).unwrap_or_default();
+            let rows = response.device().map(binding_rows).unwrap_or_default();
 
             if output::is_colored() {
-                println!("{}: {}", output::paint_bold("VLAN"), response.vlan);
+                println!("{}: {}", output::paint_bold("VLAN"), response.vlan());
             } else {
-                println!("VLAN: {}", response.vlan);
+                println!("VLAN: {}", response.vlan());
             }
 
             if rows.is_empty() {
@@ -117,11 +125,9 @@ async fn show_device(service: &mut DeviceVlanService, cmd: ShowCmd) -> Result<()
 }
 
 async fn update_config(service: &mut DeviceVlanService, cmd: UpdateCmd) -> Result<(), Error> {
-    let request = UpdateDeviceVlanRequest {
-        name: cmd.name.clone(),
-        device: Some(Device { input: cmd.input, output: cmd.output }),
-        vlan: cmd.vlan as u32,
-    };
+    let mut builder = FlatBufferBuilder::new();
+    let root = cmd.pack(&mut builder);
+    let request = FlatRequest::finish(builder, root);
 
     service
         .unary("update", request, async |client, request| {
@@ -154,80 +160,29 @@ fn main() -> std::process::ExitCode {
     ync::entrypoint(|cmd: &Cmd| cmd.globals.options(), run)
 }
 
-/// One row of a device's pipeline bindings table.
-struct BindingRow {
-    direction: &'static str,
-    pipeline: String,
-    weight: u64,
-}
-
-impl Tabled for BindingRow {
-    const LENGTH: usize = 3;
-
-    fn fields(&self) -> Vec<Cow<'_, str>> {
-        vec![
-            Cow::Borrowed(self.direction),
-            Cow::Borrowed(self.pipeline.as_str()),
-            Cow::Owned(self.weight.to_string()),
-        ]
-    }
-
-    fn headers() -> Vec<Cow<'static, str>> {
-        vec![
-            Cow::Borrowed("DIRECTION"),
-            Cow::Borrowed("PIPELINE"),
-            Cow::Borrowed("WEIGHT"),
-        ]
-    }
-}
-
-/// Flattens a device's input and output pipeline bindings into rows sorted
-/// by direction, then pipeline name.
-fn binding_rows(device: &Device) -> Vec<BindingRow> {
-    let mut rows: Vec<BindingRow> = device
-        .input
-        .iter()
-        .map(|binding| BindingRow {
-            direction: "input",
-            pipeline: binding.name.clone(),
-            weight: binding.weight,
-        })
-        .chain(device.output.iter().map(|binding| BindingRow {
-            direction: "output",
-            pipeline: binding.name.clone(),
-            weight: binding.weight,
-        }))
-        .collect();
-
-    rows.sort_by(|a, b| a.direction.cmp(b.direction).then_with(|| a.pipeline.cmp(&b.pipeline)));
-
-    rows
-}
-
 fn device_candidates() -> Vec<CompletionCandidate> {
     device_client::candidates(Cmd::command, Some("vlan"))
 }
 
 #[cfg(test)]
-mod test {
+mod tests {
     use super::*;
 
+    /// Verifies that CLI arguments reach the wire without changing binding
+    /// order.
     #[test]
-    fn test_binding_rows_sorts_by_direction_then_pipeline() {
-        let device = Device {
-            input: vec![
-                DevicePipeline { name: "b".to_string(), weight: 2 },
-                DevicePipeline { name: "a".to_string(), weight: 1 },
-            ],
-            output: vec![DevicePipeline { name: "a".to_string(), weight: 3 }],
-        };
-
-        let rows = binding_rows(&device);
-        let got: Vec<(&str, &str, u64)> = rows
-            .iter()
-            .map(|row| (row.direction, row.pipeline.as_str(), row.weight))
-            .collect();
-
-        assert_eq!(vec![("input", "a", 1), ("input", "b", 2), ("output", "a", 3)], got);
+    fn test_update_device_request() {
+        let cmd = UpdateCmd::parse_from([
+            "update", "-n", "port", "-i", "b:2", "-i", "a:1", "-o", "out:3", "--vlan", "4094",
+        ]);
+        let mut builder = FlatBufferBuilder::new();
+        let root = cmd.pack(&mut builder);
+        builder.finish(root, None);
+        let request = flatbuffers::root::<fb::UpdateDeviceVlanRequest>(builder.finished_data()).unwrap();
+        assert_eq!(Some("port"), request.name());
+        assert_eq!(4094, request.vlan());
+        let device = request.device().unwrap();
+        assert_eq!(Some("b"), device.input().unwrap().get(0).name());
+        assert_eq!(3, device.output().unwrap().get(0).weight());
     }
 }
