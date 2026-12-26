@@ -222,4 +222,25 @@ func Test_Unrdup_HistoryRecreation(t *testing.T) {
 	require.Len(t, configs, 1)
 	require.Equal(t, "reverse", configs[0].Name)
 	require.Equal(t, fresh, visible.Config)
+
+	// Age the remaining retired VIP past refill before increasing its burst.
+	for id, saved := range ids {
+		saved.Last = 0
+		ids[id] = saved
+	}
+	both := budgetConfig(1, 2)
+	both.Services[0] = fresh.Services[0]
+	both.Services[1].FanoutBurst = 8
+	_, err = updateConfig(service, t.Context(), &pb.UpdateConfigRequestT{
+		Name: "reverse", Config: both, ExpectedRevision: accepted.Revision,
+	})
+	require.NoError(t, err)
+	reattached, err := showConfig(service, t.Context(), &pb.ShowConfigRequestT{Name: "reverse"})
+	require.NoError(t, err)
+	require.Empty(t, ids)
+	require.Len(t, reattached.Observed.Budgets, 2)
+	recovered := reattached.Observed.Budgets[1]
+	require.Equal(t, both.Services[1].Vip, recovered.Vip)
+	require.True(t, recovered.Available)
+	require.EqualValues(t, 8000, *recovered.CreditMilli)
 }
