@@ -9,10 +9,8 @@ stateful NAT64 module links it by name.
 The map object, its keys, the session record and the rules of its merges are
 in the tree, and the stateful NAT64 module, `nat64s`, drives them as written:
 it carries the flags of its packets into the refreshes and asks the helpers of
-the record for the timeout of each. Three parts are still to come. No service
-publishes a config of the module yet. The module translates no ICMP error
-yet, and hairpins no packet yet: it drops both, counted, where the rules below
-translate them.
+the record for the timeout of each. One part is still to come: no service
+publishes a config of the module yet.
 
 ## Ownership
 
@@ -141,23 +139,67 @@ translate them.
 
 ## Filtering
 
-- A packet from the IPv4 side is matched against the full 5-tuple of a
-  session in the wan table: the pool address and port it is addressed to,
-  and the remote address and port it comes from. A miss is dropped and
-  counted, as an attack on the pool or as a reply to a session that
-  expired.
+- A datagram, a segment or an echo from the IPv4 side is matched against
+  the full 5-tuple of a session in the wan table: the pool address and
+  port it is addressed to, and the remote address and port it comes from;
+  an error, by the packet it quotes. A miss is dropped and counted, as an
+  attack on the pool or as a reply to a session that expired.
 - A SYN from the IPv4 side creates no session. RFC 6146 3.5.2.2 lets the
   security policy drop externally initiated connections silently, and
   this is that policy. A simultaneous open relies on the remote repeating
   its SYN once the client's has opened the session.
 - A client addressing a pool address is hairpinned: once the lan side has
   translated the packet, the same wan lookup decides whether it reaches
-  the client it is addressed to. A hairpinned packet creates no session. A
-  packet whose source lies under one of the configured prefixes is dropped
-  as a hairpin loop.
-- An ICMP error creates no session and refreshes none. It is translated
-  through the session its quote belongs to, and dropped when there is
-  none.
+  the client it is addressed to. That client must hold a session towards
+  the sender's external identity; the hairpin creates none for it. A
+  packet the wan side refuses is counted as translated, by the wan side's
+  reason and as a missed hairpin; one that reaches its peer as translated
+  by both sides and as hairpinned. A segment that returns to the client
+  that sent it establishes nothing: its SYN is no remote's answer. A packet
+  whose source lies under one of the configured prefixes is dropped as a
+  hairpin loop. Two clients that keep one source port on one pool address
+  cannot hairpin to each other: the first to open its session sees its own
+  packets return, and the other's are missed. An echo reaches a peer
+  through the hairpin only where the two hold one external identifier, on
+  different pool addresses: both echo under one inside the window, so that
+  each keeps it, or two outside it derive the same one.
+- No packet off the IPv4 interface carries a pool address: none as the
+  source of a datagram or of an error, and no quote addressed to one. The
+  hairpin alone brings such a packet. Any other finds no session, unless
+  refused before that rule, as any packet is for a transport header cut
+  short or an ICMP message that is neither echo nor error, and as any
+  error is for its quote; it is then counted for the refusal.
+- An ICMP error, of the three ICMPv4 types or the four ICMPv6 ones, creates
+  no session and refreshes none. It is translated through the session its
+  quote belongs to: the quoted port is rewritten and, where the quote holds
+  one, its checksum repaired, a checksum the repair carries to zero written
+  as all ones; a quoted datagram without a checksum keeps none. Towards
+  IPv4 it takes two identifications. From the lan side the error is
+  addressed to the sender of the packet it quotes under a configured
+  prefix and leaves under the public address of its session, whoever sends
+  it: a router on the way to a client reports as well, from an address that
+  side forwards, as any packet of it must. An error about a datagram a peer
+  sent through the hairpin is hairpinned to that peer. From the remote its
+  source is accepted where a remote's address would be, whoever sends it:
+  one a router forwards a packet under, and under the Well-Known Prefix a
+  global one alone.
+- An error is counted as a missed one when no session holds the quoted flow
+  and, off the IPv4 interface, when the packet carries a pool address; as a
+  gone one when the configuration no longer serves it. It is counted as
+  malformed when its quote is cut short, when its IPv4 quote declares a
+  header or a total length too short, when it is addressed to another than
+  the sender of its quote, or when the translation finds it so. It is
+  counted as an unsupported message when its quote is of a fragment, behind
+  an extension header or carrying IP options, of a protocol no session is
+  keyed on or of another error, when its type, code or pointer is one the
+  translation does not carry, when an option of its own header is one the
+  translation does not take, when the message is neither echo nor error, of
+  the other address family or of a reserved type, or else when the
+  translation refuses it. A source or destination no router of the lan side
+  would forward is counted as non-global before the error is read; once a
+  session is found for the quote, a source no remote could have is too. An
+  error from the lan side addressed under no configured prefix is counted
+  as under no prefix, as any packet so addressed is.
 - Every fragment is dropped, the first one included, and counted; so is a
   datagram whose Fragment header carries neither an offset nor the more
   flag, which the parser flags as no fragment.
@@ -179,7 +221,7 @@ translate them.
   in less. That is the floor RFC 5382 REQ-5 sets for a NAT that sends no
   probe.
 - A UDP session and an ICMP query session take their timeout on every
-  packet.
+  packet but an ICMP error, which moves no deadline.
 - A TCP session takes the transitory timeout until the remote's SYN answers
   it, and the established timeout from then on, for as long as fewer than
   both ends have closed it and no reset has parked it.
@@ -235,6 +277,10 @@ translate them.
   session.
 - No manually configured bindings (3.1).
 - Fragments are dropped, where the RFC requires them handled (3.4).
+- An ICMP error quoting a packet behind an extension header or carrying IP
+  options is not translated, where RFC 7915 translates the error and skips
+  the quoted options and extension headers as it does for any packet (4.1,
+  4.3, 5.1, 5.3).
 - No probe is sent at the established timeout (3.5.2.2). The longer minimum
   above stands in for it.
 - No ICMP error is sent for a dropped packet, where the RFC says the NAT64

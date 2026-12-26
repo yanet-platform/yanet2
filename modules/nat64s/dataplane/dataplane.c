@@ -8,8 +8,8 @@
  * both tables of the linked session map: the lan table keyed by the
  * original IPv6 flow, the wan table keyed by the translated IPv4 flow.
  * Return traffic finds its client through the wan table. Every packet of a
- * session refreshes both entries with its own latches and TCP flags; a lan
- * entry that fell behind its wan entry takes what it lacks from it.
+ * session but an ICMP error refreshes both entries with its own latches and
+ * TCP flags; a lan entry that fell behind its wan entry takes what it lacks.
  */
 
 /* System headers */
@@ -160,14 +160,17 @@ nat64s_alloc_port(
 	);
 }
 
-// Byte offsets of the port fields in a transport header, by protocol; the
-// port of an ICMP echo is its identifier.
+// Byte offsets of the port and checksum fields in a transport header, by
+// protocol; the port of an ICMP echo is its identifier.
 enum nat64s_field_off {
 	NAT64S_OFF_TCP_SRC_PORT = 0,
 	NAT64S_OFF_TCP_DST_PORT = 2,
+	NAT64S_OFF_TCP_CKSUM = 16,
 	NAT64S_OFF_UDP_SRC_PORT = 0,
 	NAT64S_OFF_UDP_DST_PORT = 2,
+	NAT64S_OFF_UDP_CKSUM = 6,
 	NAT64S_OFF_ICMP_ID = 4,
+	NAT64S_OFF_ICMP_CKSUM = 2,
 };
 
 // Which port of a transport header is addressed: its source or its
@@ -205,14 +208,20 @@ nat64s_packet_end(struct packet *packet) {
 	return end < data_len ? end : data_len;
 }
 
+// Whether bytes of the packet lie in it whole, from the offset to the
+// length, inside its declared end.
+static inline bool
+nat64s_packet_fits(struct packet *packet, size_t offset, size_t len) {
+	return offset + len <= nat64s_packet_end(packet);
+}
+
 // Whether the first bytes of the transport header lie in the packet as its
 // IP header declares it, in the first segment.
 //
 // Every transport field this module touches is read in that segment.
 static inline bool
 nat64s_transport_fits(struct packet *packet, size_t len) {
-	return (size_t)packet->transport_header.offset + len <=
-	       nat64s_packet_end(packet);
+	return nat64s_packet_fits(packet, packet->transport_header.offset, len);
 }
 
 // Rewrite one port of the packet's transport header, an echo's identifier
@@ -247,6 +256,97 @@ nat64s_rewrite_port(
 		mbuf, rte_be16_t *, packet->transport_header.offset + port_off
 	);
 	*field = rte_cpu_to_be_16(port);
+}
+
+// Rewrite one 16-bit field of a transport header and repair its checksum by
+// the incremental update of RFC 1624.
+//
+// Only UDP treats a zero checksum as omitted (RFC 768, RFC 7915 4.5); TCP and
+// ICMP are repaired all the same. A checksum the packet does not hold, one
+// a quote cut short of it, has nothing to repair. A checksum carried to zero
+// is written as all ones: zero is what a datagram without a checksum carries.
+static inline void
+nat64s_patch_be16(
+	rte_be16_t *field, uint16_t next, rte_be16_t *cksum, bool preserve_zero
+) {
+	uint16_t old = rte_be_to_cpu_16(*field);
+	if (old == next) {
+		return;
+	}
+	*field = rte_cpu_to_be_16(next);
+	if (cksum == NULL || (preserve_zero && *cksum == 0)) {
+		return;
+	}
+	uint32_t sum = (uint32_t)(~rte_be_to_cpu_16(*cksum) & 0xffff) +
+		       (~old & 0xffff) + next;
+	while (sum >> 16) {
+		sum = (sum & 0xffff) + (sum >> 16);
+	}
+	uint16_t carried = (~sum) & 0xffff;
+	*cksum = rte_cpu_to_be_16(carried ? carried : 0xffff);
+}
+
+// The checksum of the transport header quoted in an error, or NULL when the
+// quote is cut short of it.
+static inline rte_be16_t *
+nat64s_quoted_checksum(
+	struct packet *packet, size_t transport_off, uint16_t proto
+) {
+	size_t cksum_off = proto == IPPROTO_TCP	  ? NAT64S_OFF_TCP_CKSUM
+			   : proto == IPPROTO_UDP ? NAT64S_OFF_UDP_CKSUM
+						  : NAT64S_OFF_ICMP_CKSUM;
+	if (!nat64s_packet_fits(
+		    packet, transport_off, cksum_off + sizeof(rte_be16_t)
+	    )) {
+		return NULL;
+	}
+	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
+	return rte_pktmbuf_mtod_offset(
+		mbuf, rte_be16_t *, transport_off + cksum_off
+	);
+}
+
+// Rewrite one port of the transport header quoted in an error.
+//
+// The receiver must see the tuple that existed on its own side of the
+// translator. The identifier of an echo serves as either port. The checksum
+// of the header is repaired for the port it covers, as the translation
+// carries the sender's checksum on from the header as it stands rewritten.
+// The header lies in the packet as far as its ports: they were read.
+static inline void
+nat64s_patch_quoted_port(
+	struct packet *packet,
+	size_t transport_off,
+	uint16_t proto,
+	enum nat64s_port_kind port_kind,
+	uint16_t port
+) {
+	size_t port_off;
+	switch (proto) {
+	case IPPROTO_TCP:
+		port_off = (port_kind == NAT64S_PORT_SOURCE)
+				   ? NAT64S_OFF_TCP_SRC_PORT
+				   : NAT64S_OFF_TCP_DST_PORT;
+		break;
+	case IPPROTO_UDP:
+		port_off = (port_kind == NAT64S_PORT_SOURCE)
+				   ? NAT64S_OFF_UDP_SRC_PORT
+				   : NAT64S_OFF_UDP_DST_PORT;
+		break;
+	default:
+		port_off = NAT64S_OFF_ICMP_ID;
+		break;
+	}
+	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
+	rte_be16_t *field = rte_pktmbuf_mtod_offset(
+		mbuf, rte_be16_t *, transport_off + port_off
+	);
+	nat64s_patch_be16(
+		field,
+		port,
+		nat64s_quoted_checksum(packet, transport_off, proto),
+		proto == IPPROTO_UDP
+	);
 }
 
 // The TCP flags of the packet as they ride the wire; a packet of another
@@ -511,11 +611,14 @@ nat64s_session_served(
 // new datagram under their identification.
 static uint32_t nat64s_identification_blocks;
 
-// See to it that the context holds an identification for its next
-// translation.
+// See to it that the context holds as many identifications as a translation
+// takes.
+//
+// A block holding less is left behind: what remains of it is never used,
+// as the context numbers on from a new one.
 static void
-nat64s_refill_identifications(struct nat64s_prepared *prepared) {
-	if ((uint16_t)(prepared->end - prepared->identification) >= 1) {
+nat64s_refill_identifications(struct nat64s_prepared *prepared, uint16_t need) {
+	if ((uint16_t)(prepared->end - prepared->identification) >= need) {
 		return;
 	}
 	uint16_t block = (uint16_t)(__atomic_add_fetch(
@@ -528,19 +631,21 @@ nat64s_refill_identifications(struct nat64s_prepared *prepared) {
 	prepared->end = (uint16_t)(block + NAT64S_IDENTIFICATION_BLOCK);
 }
 
-// The translation context of a context of the module.
+// The translation context of a context of the module, counting what the
+// translation refuses as malformed into the counter given.
 //
 // The identifications are the context's own and each translation advances
 // them, so its state is written here.
 static inline struct nat64_ctx
 nat64s_ctx(
 	const struct nat64s_module_config *config,
-	struct nat64s_prepared *prepared
+	struct nat64s_prepared *prepared,
+	uint64_t *malformed
 ) {
 	return (struct nat64_ctx){
 		.mtu_ipv4 = config->mtu.ipv4,
 		.mtu_ipv6 = config->mtu.ipv6,
-		.malformed = prepared->stats[NAT64S_MALFORMED],
+		.malformed = malformed,
 		.identification = &prepared->identification,
 	};
 }
@@ -553,9 +658,45 @@ nat64s_translate_to_v4(
 	struct packet *packet,
 	uint32_t src4
 ) {
-	struct nat64_ctx ctx = nat64s_ctx(config, prepared);
-	nat64s_refill_identifications(prepared);
+	struct nat64_ctx ctx =
+		nat64s_ctx(config, prepared, prepared->stats[NAT64S_MALFORMED]);
+	nat64s_refill_identifications(prepared, 1);
 	if (nat64_translate_v6_to_v4(&ctx, packet, src4, NULL) != 0) {
+		return -1;
+	}
+	return 0;
+}
+
+// Count the refusal of an error by the translation.
+//
+// The translation counts a packet it finds malformed itself, into the
+// counter it is given for the time of one translation. Whatever else it
+// refuses, it refuses without counting.
+static void
+nat64s_count_refused_error(struct nat64s_prepared *prepared, uint64_t refused) {
+	nat64s_stats_bump(
+		prepared, refused ? NAT64S_MALFORMED : NAT64S_ICMP_UNSUPPORTED
+	);
+}
+
+// Translate an ICMPv6 error to IPv4 under the public address: 0, or -1 when
+// the translation refuses it, which is counted.
+//
+// An error takes two identifications, its own and the one of the datagram it
+// quotes. Its quote is addressed to the public address, which the
+// translation takes as the quoted destination.
+static int
+nat64s_translate_error_to_v4(
+	const struct nat64s_module_config *config,
+	struct nat64s_prepared *prepared,
+	struct packet *packet,
+	uint32_t src4
+) {
+	uint64_t refused = 0;
+	struct nat64_ctx ctx = nat64s_ctx(config, prepared, &refused);
+	nat64s_refill_identifications(prepared, 2);
+	if (nat64_translate_v6_to_v4(&ctx, packet, src4, &src4) != 0) {
+		nat64s_count_refused_error(prepared, refused);
 		return -1;
 	}
 	return 0;
@@ -570,8 +711,28 @@ nat64s_translate_to_v6(
 	uint8_t *prefix,
 	uint8_t *src6
 ) {
-	struct nat64_ctx ctx = nat64s_ctx(config, prepared);
+	struct nat64_ctx ctx =
+		nat64s_ctx(config, prepared, prepared->stats[NAT64S_MALFORMED]);
 	if (nat64_translate_v4_to_v6(&ctx, packet, prefix, src6) != 0) {
+		return -1;
+	}
+	return 0;
+}
+
+// Translate an ICMPv4 error to IPv6, to the session's client under its
+// prefix: 0, or -1 when the translation refuses it, which is counted.
+static int
+nat64s_translate_error_to_v6(
+	const struct nat64s_module_config *config,
+	struct nat64s_prepared *prepared,
+	struct packet *packet,
+	uint8_t *prefix,
+	uint8_t *src6
+) {
+	uint64_t refused = 0;
+	struct nat64_ctx ctx = nat64s_ctx(config, prepared, &refused);
+	if (nat64_translate_v4_to_v6(&ctx, packet, prefix, src6) != 0) {
+		nat64s_count_refused_error(prepared, refused);
 		return -1;
 	}
 	return 0;
@@ -584,9 +745,8 @@ nat64s_translate_to_v6(
 // declares it, in the first segment, or -1 is returned: the translation
 // reads and rewrites the header's checksum there, so a header cut short
 // or continuing in a later segment is refused, its ports present or not.
-// An ICMP message that is no echo is dropped by the caller right after:
-// an error translates only against the pool address of the session its
-// quote belongs to, which this version does not resolve.
+// An error is told apart by its caller first: it carries no flow of its
+// own.
 static inline int
 nat64s_transport_of(
 	struct packet *packet,
@@ -660,12 +820,12 @@ nat64s_is_icmp(uint16_t proto) {
 	return proto == IPPROTO_ICMPV6 || proto == IPPROTO_ICMP;
 }
 
-// Whether an ICMP packet is an echo, a request or a reply: the one message
-// of its family a session is keyed on.
+// Whether an ICMP packet that is no error is an echo, a request or a reply:
+// the one message besides an error the translation carries.
 //
-// Any other one, an error or a router discovery message, is dropped before
-// it reaches the tables and counted: this version looks up no session for
-// the packet an error quotes.
+// Any other one, a neighbour discovery message among them, is dropped and
+// counted as unsupported by the caller: the translation would refuse it
+// without counting it.
 static inline bool
 nat64s_is_icmp_echo(struct packet *packet) {
 	if (!nat64s_transport_fits(packet, sizeof(struct rte_icmp_hdr))) {
@@ -680,6 +840,108 @@ nat64s_is_icmp_echo(struct packet *packet) {
 		return type == ICMP6_ECHO_REQUEST || type == ICMP6_ECHO_REPLY;
 	}
 	return type == ICMP_ECHO || type == ICMP_ECHOREPLY;
+}
+
+// Whether the packet is an ICMP error of its own IP family: one of the three
+// ICMPv4 types in IPv4, or one of the four ICMPv6 ones in IPv6.
+//
+// An error carries no flow of its own: its session is found through the
+// packet it quotes. A header cut short is none: the packet drops as
+// malformed, as any other whose transport header is not whole. A message of
+// the other family is none either, one the translation would carry through
+// as it stands, and so is one of a type reserved for errors: both are
+// dropped with the messages the translation does not carry.
+static inline bool
+nat64s_is_icmp_error(struct packet *packet) {
+	uint16_t proto = packet->transport_header.type;
+	if (!nat64s_is_icmp(proto)) {
+		return false;
+	}
+	uint16_t family = proto == IPPROTO_ICMP ? RTE_ETHER_TYPE_IPV4
+						: RTE_ETHER_TYPE_IPV6;
+	if (packet->network_header.type != rte_cpu_to_be_16(family)) {
+		return false;
+	}
+	if (!nat64s_transport_fits(packet, sizeof(struct rte_icmp_hdr))) {
+		return false;
+	}
+	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
+	struct yanet_icmp6_hdr *icmp = rte_pktmbuf_mtod_offset(
+		mbuf, struct yanet_icmp6_hdr *, packet->transport_header.offset
+	);
+	if (proto == IPPROTO_ICMP) {
+		return icmp->icmp6_type == ICMP_DEST_UNREACH ||
+		       icmp->icmp6_type == ICMP_TIME_EXCEEDED ||
+		       icmp->icmp6_type == ICMP_PARAMPROB;
+	}
+	return icmp->icmp6_type >= ICMP6_DST_UNREACH &&
+	       icmp->icmp6_type <= ICMP6_PARAM_PROB;
+}
+
+// The ports of the transport header quoted in an error, the identifier of
+// an echo serving as both; false when the quote is cut short of them.
+//
+// The quote is read as far as the error packet declares itself, whatever
+// bytes the frame carries behind that end.
+static inline bool
+nat64s_embedded_ports(
+	struct packet *packet,
+	size_t transport_off,
+	uint16_t proto,
+	uint16_t *src_port,
+	uint16_t *dst_port
+) {
+	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
+	if (nat64s_is_icmp(proto)) {
+		// The identifier sits four bytes into the header.
+		if (!nat64s_packet_fits(
+			    packet,
+			    transport_off,
+			    NAT64S_OFF_ICMP_ID + sizeof(rte_be16_t)
+		    )) {
+			return false;
+		}
+		const rte_be16_t *identifier = rte_pktmbuf_mtod_offset(
+			mbuf,
+			const rte_be16_t *,
+			transport_off + NAT64S_OFF_ICMP_ID
+		);
+		*src_port = rte_be_to_cpu_16(*identifier);
+		*dst_port = *src_port;
+		return true;
+	}
+	// A TCP header and a UDP one both open with their two ports.
+	if (!nat64s_packet_fits(
+		    packet, transport_off, 2 * sizeof(rte_be16_t)
+	    )) {
+		return false;
+	}
+	const struct rte_udp_hdr *ports = rte_pktmbuf_mtod_offset(
+		mbuf, const struct rte_udp_hdr *, transport_off
+	);
+	*src_port = rte_be_to_cpu_16(ports->src_port);
+	*dst_port = rte_be_to_cpu_16(ports->dst_port);
+	return true;
+}
+
+// Whether the ICMP message quoted in an error is an echo, of the family
+// given: the one message of that family a session is keyed on.
+//
+// An error about an error quotes another error, which the translation
+// carries none of. The data bytes of that quoted error, read as an
+// identifier, would else name the session of an echo. Its type byte lies in
+// the packet: the identifier was read four bytes behind it.
+static inline bool
+nat64s_quoted_icmp_is_echo(
+	struct packet *packet, size_t transport_off, uint16_t family
+) {
+	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
+	const uint8_t *type =
+		rte_pktmbuf_mtod_offset(mbuf, const uint8_t *, transport_off);
+	if (family == IPPROTO_ICMP) {
+		return *type == ICMP_ECHO || *type == ICMP_ECHOREPLY;
+	}
+	return *type == ICMP6_ECHO_REQUEST || *type == ICMP6_ECHO_REPLY;
 }
 
 // What the TCP segment of a packet carries that a session keeps: its flags as
@@ -1174,14 +1436,349 @@ nat64s_retire_unpaired_wan(
 	nat64s_insert_unlock(lock);
 }
 
-// The lan side: translate an IPv6 flow to IPv4, creating or refreshing its
-// session in both tables.
+// What the wan side is told of where a packet comes from.
+//
+// A packet off the IPv4 interface brings nothing. One through the hairpin
+// brings its origin: the client that sent a datagram, by address and port,
+// or an error, which names no client: its origin is the unspecified address,
+// which none has, and counts as hairpinned all the same.
+struct nat64s_sender {
+	const uint8_t *src6;
+	uint16_t port;
+};
+
+static const uint8_t nat64s_unspecified[16] = {0};
+
+// The origin of a hairpinned error.
+static const struct nat64s_sender nat64s_error_sender = {
+	.src6 = nat64s_unspecified
+};
+
+// The lan side of an ICMPv6 error: the session of the packet it quotes, and
+// the translation under that session's public address.
+//
+// An error arriving from the lan side was sent to the remote, so the packet
+// it quotes is one the remote sent towards the client, as the client
+// received it; the quote is rewritten to the public tuple the remote sent
+// to. Whoever sends the error, the client or a router on the way to it,
+// it leaves under the public address: the sender's own maps to no IPv4 one.
+// An error creates and refreshes nothing: one about a flow no session holds
+// is dropped, not resurrected.
+static int
+nat64s_handle_v6_error(
+	struct nat64s_module_config *config,
+	struct nat64s_prepared *prepared,
+	uint64_t now,
+	struct packet *packet
+) {
+	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
+	size_t quote_off =
+		packet->transport_header.offset + sizeof(struct rte_icmp_hdr);
+	struct rte_ipv6_hdr *outer = rte_pktmbuf_mtod_offset(
+		mbuf, struct rte_ipv6_hdr *, packet->network_header.offset
+	);
+	// An error is addressed to the sender of the packet it quotes: the
+	// remote, under one of the configured prefixes.
+	if (nat64s_dst_prefix(config, outer->dst_addr.a) == NULL) {
+		nat64s_stats_bump(prepared, NAT64S_NO_PREFIX);
+		return -1;
+	}
+	if (!nat64s_packet_fits(
+		    packet, quote_off, sizeof(struct rte_ipv6_hdr)
+	    )) {
+		nat64s_stats_bump(prepared, NAT64S_MALFORMED);
+		return -1;
+	}
+	struct rte_ipv6_hdr *quoted =
+		rte_pktmbuf_mtod_offset(mbuf, struct rte_ipv6_hdr *, quote_off);
+	if (memcmp(outer->dst_addr.a, quoted->src_addr.a, 16) != 0) {
+		nat64s_stats_bump(prepared, NAT64S_MALFORMED);
+		return -1;
+	}
+	// The quoted ports are read straight behind the fixed header, where
+	// an extension header would lie instead.
+	uint16_t next = quoted->proto;
+	if (next != IPPROTO_TCP && next != IPPROTO_UDP &&
+	    next != IPPROTO_ICMPV6) {
+		nat64s_stats_bump(prepared, NAT64S_ICMP_UNSUPPORTED);
+		return -1;
+	}
+	uint16_t proto = nat64s_session_proto(next);
+	size_t transport_off = quote_off + sizeof(*quoted);
+	uint16_t sport = 0;
+	uint16_t dport = 0;
+	if (!nat64s_embedded_ports(
+		    packet, transport_off, proto, &sport, &dport
+	    )) {
+		nat64s_stats_bump(prepared, NAT64S_MALFORMED);
+		return -1;
+	}
+	if (nat64s_is_icmp(proto) &&
+	    !nat64s_quoted_icmp_is_echo(packet, transport_off, next)) {
+		nat64s_stats_bump(prepared, NAT64S_ICMP_UNSUPPORTED);
+		return -1;
+	}
+
+	// The quoted packet is the remote's answer to a flow of the client's:
+	// its lan key is that flow, which runs the other way.
+	struct nat64state_lan_key key = {
+		.hdr = {.proto = proto, .src_port = dport, .dst_port = sport},
+	};
+	rte_memcpy(key.src_addr, quoted->dst_addr.a, sizeof(key.src_addr));
+	rte_memcpy(key.dst_addr, quoted->src_addr.a, sizeof(key.dst_addr));
+
+	void *found = NULL;
+	rwlock_t *lock = NULL;
+	bool from_stale = false;
+	if (fwtable_lookup(
+		    prepared->lan.table, now, &key, &found, &lock, &from_stale
+	    ) < 0) {
+		nat64s_stats_bump(prepared, NAT64S_WAN_STATE_MISS);
+		return -1;
+	}
+	struct nat64state_value session_entry =
+		*(const struct nat64state_value *)found;
+	nat64s_lookup_unlock(lock);
+	if (!nat64s_session_served(
+		    config, session_entry.ip4, session_entry.prefix
+	    )) {
+		nat64s_stats_bump(prepared, NAT64S_SESSION_GONE);
+		return -1;
+	}
+
+	// The quote shows the tuple the remote sent to: the allocated port,
+	// its checksum repaired for it.
+	//
+	// The translation addresses the quote to the session's public address.
+	nat64s_patch_quoted_port(
+		packet,
+		transport_off,
+		proto,
+		NAT64S_PORT_DEST,
+		session_entry.port
+	);
+
+	if (nat64s_translate_error_to_v4(
+		    config, prepared, packet, session_entry.ip4
+	    ) != 0) {
+		return -1;
+	}
+	nat64s_stats_bump(prepared, NAT64S_TRANSLATED_V6_TO_V4);
+	return 0;
+}
+
+// The wan side of an ICMPv4 error: the session of the outbound packet it
+// quotes, and the translation back to that session's client.
+//
+// An error arriving from the wan side was sent to the session's public
+// address, so the packet it quotes is the client's own, outbound one, with
+// its source port the allocated one. The quote is rewritten to the port the
+// client knows its flow by, and the error translates to the client, from
+// its sender under the session's prefix. An error creates and refreshes
+// nothing.
+static int
+nat64s_handle_v4_error(
+	struct nat64s_module_config *config,
+	struct nat64s_prepared *prepared,
+	uint64_t now,
+	struct packet *packet,
+	bool hairpinned
+) {
+	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
+	size_t quote_off =
+		packet->transport_header.offset + sizeof(struct rte_icmp_hdr);
+	if (!nat64s_packet_fits(
+		    packet, quote_off, sizeof(struct rte_ipv4_hdr)
+	    )) {
+		nat64s_stats_bump(prepared, NAT64S_MALFORMED);
+		return -1;
+	}
+	struct rte_ipv4_hdr *quoted =
+		rte_pktmbuf_mtod_offset(mbuf, struct rte_ipv4_hdr *, quote_off);
+	struct rte_ipv4_hdr *outer = rte_pktmbuf_mtod_offset(
+		mbuf, struct rte_ipv4_hdr *, packet->network_header.offset
+	);
+	// An error is addressed to the sender of the packet it quotes, the
+	// session's public address.
+	if (outer->dst_addr != quoted->src_addr) {
+		nat64s_stats_bump(prepared, NAT64S_MALFORMED);
+		return -1;
+	}
+	size_t header_len = (quoted->version_ihl & RTE_IPV4_HDR_IHL_MASK) *
+			    RTE_IPV4_IHL_MULTIPLIER;
+	// A quote declaring a header shorter than the least one is malformed.
+	//
+	// One with options or one of a fragment is none of a session's: the
+	// translation writes every header a session sends without options, and
+	// the lan side drops every fragment.
+	if (header_len < sizeof(struct rte_ipv4_hdr)) {
+		nat64s_stats_bump(prepared, NAT64S_MALFORMED);
+		return -1;
+	}
+	if (header_len > sizeof(struct rte_ipv4_hdr)) {
+		nat64s_stats_bump(prepared, NAT64S_ICMP_UNSUPPORTED);
+		return -1;
+	}
+	// A quote declaring less than its own header holds no packet.
+	if (rte_be_to_cpu_16(quoted->total_length) < header_len) {
+		nat64s_stats_bump(prepared, NAT64S_MALFORMED);
+		return -1;
+	}
+	if (quoted->fragment_offset &
+	    rte_cpu_to_be_16(RTE_IPV4_HDR_OFFSET_MASK | RTE_IPV4_HDR_MF_FLAG)) {
+		nat64s_stats_bump(prepared, NAT64S_ICMP_UNSUPPORTED);
+		return -1;
+	}
+	uint16_t next = quoted->next_proto_id;
+	if (next != IPPROTO_TCP && next != IPPROTO_UDP &&
+	    next != IPPROTO_ICMP) {
+		nat64s_stats_bump(prepared, NAT64S_ICMP_UNSUPPORTED);
+		return -1;
+	}
+	uint16_t proto = nat64s_session_proto(next);
+	size_t transport_off = quote_off + header_len;
+	uint16_t sport = 0;
+	uint16_t dport = 0;
+	if (!nat64s_embedded_ports(
+		    packet, transport_off, proto, &sport, &dport
+	    )) {
+		nat64s_stats_bump(prepared, NAT64S_MALFORMED);
+		return -1;
+	}
+	if (nat64s_is_icmp(proto) &&
+	    !nat64s_quoted_icmp_is_echo(packet, transport_off, next)) {
+		nat64s_stats_bump(prepared, NAT64S_ICMP_UNSUPPORTED);
+		return -1;
+	}
+	// The addresses of the pool are the module's own: an error off the
+	// IPv4 interface comes from none of them.
+	//
+	// Nor does it quote a hairpin flow, which is addressed to one. The
+	// hairpin alone brings such an error.
+	if (!hairpinned && (nat64s_pool_has(config, outer->src_addr) ||
+			    nat64s_pool_has(config, quoted->dst_addr))) {
+		nat64s_stats_bump(prepared, NAT64S_WAN_STATE_MISS);
+		return -1;
+	}
+
+	struct nat64state_wan_key key = {
+		.hdr = {.proto = proto, .src_port = sport, .dst_port = dport},
+		.local_addr = quoted->src_addr,
+		.remote_addr = quoted->dst_addr,
+	};
+
+	void *found = NULL;
+	rwlock_t *lock = NULL;
+	bool from_stale = false;
+	if (fwtable_lookup(
+		    prepared->wan.table, now, &key, &found, &lock, &from_stale
+	    ) < 0) {
+		nat64s_stats_bump(prepared, NAT64S_WAN_STATE_MISS);
+		return -1;
+	}
+	struct nat64state_value session_entry =
+		*(const struct nat64state_value *)found;
+	nat64s_lookup_unlock(lock);
+	if (!nat64s_session_served(
+		    config, key.local_addr, session_entry.prefix
+	    )) {
+		nat64s_stats_bump(prepared, NAT64S_SESSION_GONE);
+		return -1;
+	}
+
+	// The error's own source is held to what the remote of an outbound
+	// packet is.
+	//
+	// The translation embeds it under the session's prefix as the source
+	// the client sees: no router sends an error from an address it
+	// forwards no packet under, and the well-known prefix stands for global
+	// addresses alone.
+	uint8_t source6[16] = {0};
+	rte_memcpy(source6, session_entry.prefix, NAT64S_PREFIX_LEN);
+	rte_memcpy(
+		source6 + NAT64S_PREFIX_LEN, &outer->src_addr, sizeof(uint32_t)
+	);
+	if (nat64s_wkp_hides_non_global(source6) ||
+	    !nat64s_v4_forwardable(outer->src_addr)) {
+		nat64s_stats_bump(prepared, NAT64S_NON_GLOBAL);
+		return -1;
+	}
+
+	nat64s_patch_quoted_port(
+		packet,
+		transport_off,
+		proto,
+		NAT64S_PORT_SOURCE,
+		session_entry.cli_port
+	);
+	if (nat64s_translate_error_to_v6(
+		    config,
+		    prepared,
+		    packet,
+		    session_entry.prefix,
+		    session_entry.src6
+	    ) != 0) {
+		return -1;
+	}
+	nat64s_stats_bump(prepared, NAT64S_TRANSLATED_V4_TO_V6);
+	return 0;
+}
+
+static int
+nat64s_handle_v4(
+	struct nat64s_module_config *config,
+	struct nat64s_prepared *prepared,
+	uint16_t worker_idx,
+	uint64_t now,
+	struct packet *packet,
+	const struct nat64s_sender *sender
+);
+
+// Hairpin a packet the lan side translated when its destination is one of
+// the pool's addresses (RFC 6146 3.8).
+//
+// Its outgoing tuple becomes an incoming one: the wan side processes it as
+// any packet it receives, which translates it back to the client the
+// address stands for. The rule of that side holds: the client must have a
+// session towards the sender's external tuple, and nothing is created on a
+// packet's behalf. A packet that side refuses is dropped, its refusal
+// counted there and the hairpin counted as missed.
+static int
+nat64s_hairpin(
+	struct nat64s_module_config *config,
+	struct nat64s_prepared *prepared,
+	uint16_t worker_idx,
+	uint64_t now,
+	struct packet *packet,
+	const struct nat64s_sender *sender
+) {
+	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
+	struct rte_ipv4_hdr *ipv4 = rte_pktmbuf_mtod_offset(
+		mbuf, struct rte_ipv4_hdr *, packet->network_header.offset
+	);
+	if (!nat64s_pool_has(config, ipv4->dst_addr)) {
+		return 0;
+	}
+	if (nat64s_handle_v4(
+		    config, prepared, worker_idx, now, packet, sender
+	    )) {
+		nat64s_stats_bump(prepared, NAT64S_HAIRPIN_MISSED);
+		return -1;
+	}
+	nat64s_stats_bump(prepared, NAT64S_HAIRPINNED);
+	return 0;
+}
+
+// The lan side: translate an IPv6 flow to IPv4, creating or refreshing
+// its session in both tables; an ICMP error only takes its quote's session.
 //
 // A new session picks its public address from the pool by a hash of the
 // client endpoint, and its port inside the configured window; an existing
 // one keeps its allocation. The wan entry goes first, as the lan entry
 // records the port the session settles on, and a wan entry left without a
-// lan entry behind it is retired at once.
+// lan entry behind it is retired at once. A packet addressed to one of the
+// pool's addresses is hairpinned: translated like any other, it is then
+// handed to the wan side as if it had arrived there.
 static int
 nat64s_handle_v6(
 	struct nat64s_module_config *config,
@@ -1225,6 +1822,22 @@ nat64s_handle_v6(
 		return -1;
 	}
 
+	if (nat64s_is_icmp_error(packet)) {
+		if (nat64s_handle_v6_error(config, prepared, now, packet)) {
+			return -1;
+		}
+		// An error about a packet a peer sent through the hairpin is
+		// hairpinned too, to that peer.
+		return nat64s_hairpin(
+			config,
+			prepared,
+			worker_idx,
+			now,
+			packet,
+			&nat64s_error_sender
+		);
+	}
+
 	uint16_t proto = 0;
 	uint16_t sport = 0;
 	uint16_t dport = 0;
@@ -1235,11 +1848,8 @@ nat64s_handle_v6(
 		nat64s_stats_bump(prepared, NAT64S_MALFORMED);
 		return -1;
 	}
-	// Of the ICMP messages only an echo of the packet's family passes:
-	// every other one, errors among them, is dropped and counted here.
-	//
-	// The header proves whole first: one cut short is malformed, an
-	// echo's alike.
+	// Of the ICMP messages that are no error only an echo of the packet's
+	// family passes: every other one is dropped and counted here.
 	if (packet->transport_header.type == IPPROTO_ICMP ||
 	    (packet->transport_header.type == IPPROTO_ICMPV6 &&
 	     !nat64s_is_icmp_echo(packet))) {
@@ -1269,15 +1879,6 @@ nat64s_handle_v6(
 	if (nat64s_wkp_hides_non_global(ipv6->dst_addr.a) ||
 	    !nat64s_v4_forwardable(remote_addr)) {
 		nat64s_stats_bump(prepared, NAT64S_NON_GLOBAL);
-		return -1;
-	}
-	// A packet addressed to one of the pool's addresses is to be hairpinned
-	// (RFC 6146 3.8).
-	//
-	// Nothing is hairpinned yet: such a packet is dropped here, rather than
-	// translated out to the pool it is bound for.
-	if (nat64s_pool_has(config, remote_addr)) {
-		nat64s_stats_bump(prepared, NAT64S_HAIRPIN_MISSED);
 		return -1;
 	}
 
@@ -1529,28 +2130,40 @@ nat64s_handle_v6(
 
 	// Both entries stand behind the packet already translated.
 	nat64s_stats_bump(prepared, NAT64S_TRANSLATED_V6_TO_V4);
-	return 0;
+
+	const struct nat64s_sender sender = {.src6 = src6, .port = sport};
+	return nat64s_hairpin(
+		config, prepared, worker_idx, now, packet, &sender
+	);
 }
 
-// The wan side: return traffic finds its client through the wan table,
-// refreshes both entries of the session and translates back.
+// The wan side: return traffic and hairpinned traffic find their client
+// through the wan table, refresh the session and translate back.
 //
-// A miss is an attack on the pool or a reply whose session expired: dropped
-// either way, and nothing is created from this side. The lan entry is
-// refreshed too, since it is what the client's next packet looks up: return
-// traffic alone must keep it alive, or a client that stays silent loses its
-// entry while the remote still talks.
+// A miss is an attack on the pool, a reply whose session expired or, for a
+// hairpin, a client without a session towards the sender: dropped all the
+// same, and nothing is created from this side. The lan entry is refreshed
+// too, since it is what the client's next packet looks up. A hairpinned
+// packet names the client it came from: its own segment coming back
+// establishes nothing. An ICMP error only takes its quote's session.
 static int
 nat64s_handle_v4(
 	struct nat64s_module_config *config,
 	struct nat64s_prepared *prepared,
 	uint16_t worker_idx,
 	uint64_t now,
-	struct packet *packet
+	struct packet *packet,
+	const struct nat64s_sender *sender
 ) {
 	if (prepared->lan.table == NULL || prepared->wan.table == NULL) {
 		nat64s_stats_bump(prepared, NAT64S_NO_STATE_LINK);
 		return -1;
+	}
+
+	if (nat64s_is_icmp_error(packet)) {
+		return nat64s_handle_v4_error(
+			config, prepared, now, packet, sender != NULL
+		);
 	}
 
 	uint16_t proto = 0;
@@ -1563,11 +2176,8 @@ nat64s_handle_v4(
 		nat64s_stats_bump(prepared, NAT64S_MALFORMED);
 		return -1;
 	}
-	// Of the ICMP messages only an echo of the packet's family passes:
-	// every other one, errors among them, is dropped and counted here.
-	//
-	// The header proves whole first: one cut short is malformed, an
-	// echo's alike.
+	// Of the ICMP messages that are no error only an echo of the packet's
+	// family passes: every other one is dropped and counted here.
 	if (packet->transport_header.type == IPPROTO_ICMPV6 ||
 	    (packet->transport_header.type == IPPROTO_ICMP &&
 	     !nat64s_is_icmp_echo(packet))) {
@@ -1581,6 +2191,13 @@ nat64s_handle_v4(
 	struct rte_ipv4_hdr *ipv4 = rte_pktmbuf_mtod_offset(
 		mbuf, struct rte_ipv4_hdr *, packet->network_header.offset
 	);
+
+	// The addresses of the pool are the module's own: no packet off the
+	// IPv4 interface carries one as its source. The hairpin alone does.
+	if (sender == NULL && nat64s_pool_has(config, ipv4->src_addr)) {
+		nat64s_stats_bump(prepared, NAT64S_WAN_STATE_MISS);
+		return -1;
+	}
 
 	struct nat64state_wan_key key = {
 		.hdr = {.proto = session_proto,
@@ -1609,6 +2226,11 @@ nat64s_handle_v4(
 	uint8_t src6[16];
 	uint8_t prefix[NAT64S_PREFIX_LEN];
 	uint16_t cli_port = session->cli_port;
+	// A hairpinned packet finding the session of the client that sent it is
+	// that client's own segment coming back: its SYN establishes nothing.
+	const bool senders_own = sender != NULL &&
+				 session->cli_port == sender->port &&
+				 memcmp(session->src6, sender->src6, 16) == 0;
 	rte_memcpy(src6, session->src6, sizeof(src6));
 	rte_memcpy(prefix, session->prefix, sizeof(prefix));
 	nat64s_lookup_unlock(lock);
@@ -1621,15 +2243,16 @@ nat64s_handle_v4(
 	// The remote's SYN answering the handshake establishes the session;
 	// its FIN closes the remote's half, and its reset parks the session.
 	struct nat64s_segment segment = nat64s_segment_of(packet, proto);
+	const bool establishes = segment.syn && !senders_own;
 	struct nat64state_value refresh =
-		nat64s_remote_refresh(session, &segment, segment.syn, now);
+		nat64s_remote_refresh(session, &segment, establishes, now);
 	struct nat64s_write write = {
 		.worker_idx = worker_idx,
 		.now = now,
 		.proto = session_proto,
 		.timeouts = &config->timeouts,
 		.full_ttl = nat64s_remote_full_ttl(
-			config, session, &segment, segment.syn, session_proto
+			config, session, &segment, establishes, session_proto
 		),
 	};
 
@@ -1768,7 +2391,7 @@ nat64s_handle_packets(
 		} else if (packet->network_header.type ==
 			   rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4)) {
 			result = nat64s_handle_v4(
-				config, prepared, worker_idx, now, packet
+				config, prepared, worker_idx, now, packet, NULL
 			);
 		} else if (packet->network_header.type ==
 			   rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6)) {

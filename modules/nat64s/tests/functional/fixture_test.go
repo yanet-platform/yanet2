@@ -246,7 +246,9 @@ var counterNames = []string{
 // movedCounters returns the sum of the module's counters, over every slot and
 // position.
 //
-// A packet the module drops on one of them moves that sum by one alone.
+// A packet the module drops before it translates anything moves that sum by
+// one alone. A hairpin the wan side refuses moves three: the lan
+// translation, the wan side's reason and the missed hairpin.
 func (m *fixture) movedCounters(t testing.TB) uint64 {
 	t.Helper()
 	total := uint64(0)

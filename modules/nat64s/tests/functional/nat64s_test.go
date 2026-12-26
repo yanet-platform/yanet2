@@ -479,32 +479,6 @@ func Test_NAT64s_UDP_DatagramWithoutChecksumLeavesWithAValidOne(t *testing.T) {
 	requireValidChecksums(t, out)
 }
 
-// Test_NAT64s_ICMP_ErrorIsDroppedThoughASessionMatchesItsBytes verifies that
-// an ICMP error is dropped on the module's own counter, not by a table miss.
-func Test_NAT64s_ICMP_ErrorIsDroppedThoughASessionMatchesItsBytes(t *testing.T) {
-	config := sessionConfig()
-	config.PortLo, config.PortHi = 1024, 1040
-	nat64s := setupNAT64s(t, config)
-	client := netip.MustParseAddr(clientAddress)
-	remote := netip.MustParseAddr(remoteAddress)
-	pool := netip.MustParseAddr(poolAddress)
-
-	request := oneOutput(t, nat64s.lanRound(t, echoFrame(t, client, synthesized(nat64Prefix, remoteAddress), echoID, false)))
-	allocated := request.Layer(layers.LayerTypeICMPv4).(*layers.ICMPv4).Id
-
-	// The datagram the error quotes: the echo as it left, towards the
-	// remote.
-	quotedHeader := &layers.IPv4{Version: 4, TTL: 64, Protocol: layers.IPProtocolICMPv4, SrcIP: net.IP(pool.AsSlice()), DstIP: net.IP(remote.AsSlice())}
-	quoted := serialize(t, append([]gopacket.SerializableLayer{quotedHeader}, checksummed(t, quotedHeader, &layers.ICMPv4{TypeCode: layers.CreateICMPv4TypeCode(uint8(layers.ICMPv4TypeEchoRequest), 0), Id: allocated, Seq: 7})...)...)
-	unreachable := &layers.ICMPv4{TypeCode: layers.CreateICMPv4TypeCode(uint8(layers.ICMPv4TypeDestinationUnreachable), 1), Id: allocated}
-
-	countersBefore := nat64s.movedCounters(t)
-	allDropped(t, nat64s.wanRound(t, ipPacketOf(t, remote, pool, layers.IPProtocolICMPv4, unreachable, gopacket.Payload(quoted))), 1)
-
-	require.Equal(t, uint64(1), nat64s.moduleCounter(t, "nat64s_icmp_unsupported"))
-	require.Equal(t, countersBefore+1, nat64s.movedCounters(t), "the module's own check alone refuses it")
-}
-
 // derivedGroups returns the even client source ports of the range by the
 // external port their flows of the protocol start from in the window.
 func derivedGroups(protocol uint16, windowLo, windowHi uint32) map[uint16][]uint16 {
@@ -700,8 +674,10 @@ func Test_NAT64s_WanLookupNeedsTheWholeTuple(t *testing.T) {
 func Test_NAT64s_Filtering_DropsWhatTakesNoSession(t *testing.T) {
 	client := netip.MustParseAddr(clientAddress)
 	remoteUnderPrefix := synthesized(nat64Prefix, remoteAddress)
-	quoted := ipPacketOf(t, client, remoteUnderPrefix, layers.IPProtocolUDP, &layers.UDP{SrcPort: layers.UDPPort(clientPort), DstPort: layers.UDPPort(remotePort)})
-	unreachable := &layers.ICMPv6{TypeCode: layers.CreateICMPv6TypeCode(uint8(layers.ICMPv6TypeDestinationUnreachable), 0)}
+	// The remote's datagram to the client, as an error from the client
+	// side quotes it: the bytes behind the link header.
+	answered := quotedPacket(t, remoteUnderPrefix, client, layers.IPProtocolUDP,
+		&layers.UDP{SrcPort: layers.UDPPort(remotePort), DstPort: layers.UDPPort(clientPort)})
 	solicitation := &layers.ICMPv6{TypeCode: layers.CreateICMPv6TypeCode(uint8(layers.ICMPv6TypeRouterSolicitation), 0)}
 	// A window the scenarios' client port lies outside of.
 	narrow := sessionConfig()
@@ -731,11 +707,6 @@ func Test_NAT64s_Filtering_DropsWhatTakesNoSession(t *testing.T) {
 			name:    "destination under no configured prefix",
 			frame:   udpFrame(t, client, netip.MustParseAddr("2001:1:2::3"), clientPort, remotePort, nil),
 			counter: "nat64s_no_prefix",
-		},
-		{
-			name:    "client addressing a pool address, which nothing hairpins yet",
-			frame:   udpFrame(t, client, synthesized(nat64Prefix, poolAddress), clientPort, remotePort, nil),
-			counter: "nat64s_hairpin_missed",
 		},
 		{
 			name:    "unspecified source",
@@ -921,9 +892,9 @@ func Test_NAT64s_Filtering_DropsWhatTakesNoSession(t *testing.T) {
 			counter: "nat64s_malformed",
 		},
 		{
-			name:    "icmpv6 error",
-			frame:   ipPacketOf(t, netip.MustParseAddr("2001:db8::ff"), remoteUnderPrefix, layers.IPProtocolICMPv6, unreachable, gopacket.Payload(quoted)),
-			counter: "nat64s_icmp_unsupported",
+			name:    "icmpv6 error about a flow no session holds",
+			frame:   v6ErrorFrame(t, client, remoteUnderPrefix, uint8(layers.ICMPv6TypeDestinationUnreachable), v6PortUnreachable, [4]byte{}, answered),
+			counter: "nat64s_wan_state_miss",
 		},
 		{
 			name:    "icmpv6 message that is no echo",
@@ -931,10 +902,10 @@ func Test_NAT64s_Filtering_DropsWhatTakesNoSession(t *testing.T) {
 			counter: "nat64s_icmp_unsupported",
 		},
 		{
-			name:    "icmpv4 error",
+			name:    "icmpv4 error without its quote",
 			wan:     true,
 			frame:   ipPacketOf(t, netip.MustParseAddr("192.0.2.255"), netip.MustParseAddr(poolAddress), layers.IPProtocolICMPv4, &layers.ICMPv4{TypeCode: layers.CreateICMPv4TypeCode(uint8(layers.ICMPv4TypeDestinationUnreachable), 0)}),
-			counter: "nat64s_icmp_unsupported",
+			counter: "nat64s_malformed",
 		},
 		{
 			name:    "icmpv4 message that is no echo",

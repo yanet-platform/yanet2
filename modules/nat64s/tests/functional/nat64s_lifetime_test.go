@@ -104,7 +104,7 @@ func (m *fixture) lanDeadline(t testing.TB, protocol uint16) time.Time {
 // Test_NAT64s_Lifetime_UDP_ExpiresAtItsTimeout verifies that a UDP session
 // ages out at the UDP lifetime after its last packet.
 //
-// Every packet of the session moves that deadline.
+// Every datagram of the session moves that deadline.
 func Test_NAT64s_Lifetime_UDP_ExpiresAtItsTimeout(t *testing.T) {
 	nat64s := setupNAT64s(t, lifetimeConfig())
 	oneOutput(t, nat64s.lanRound(t, udpFrame(t, netip.MustParseAddr(clientAddress), synthesized(nat64Prefix, remoteAddress), clientPort, remotePort, nil)))
@@ -124,7 +124,7 @@ func Test_NAT64s_Lifetime_UDP_ExpiresAtItsTimeout(t *testing.T) {
 }
 
 // Test_NAT64s_Lifetime_ICMP_ExpiresAtItsTimeout verifies that an ICMP query
-// session ages out at the ICMP lifetime after its last packet.
+// session ages out at the ICMP lifetime after its last echo.
 func Test_NAT64s_Lifetime_ICMP_ExpiresAtItsTimeout(t *testing.T) {
 	nat64s := setupNAT64s(t, lifetimeConfig())
 	pool := netip.MustParseAddr(poolAddress)

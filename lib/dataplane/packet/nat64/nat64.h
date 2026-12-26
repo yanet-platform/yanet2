@@ -91,8 +91,8 @@
  *
  * Holds the per-module knobs the generic translation code needs: the MTU
  * limits used for RFC1191 adjustments, a pointer to the module's
- * malformed-packet counter, bumped whenever a guard rejects a packet, and
- * a pointer to the counter of the identifications.
+ * malformed-packet counter, and a pointer to the counter of the
+ * identifications.
  */
 struct nat64_ctx {
 	uint16_t mtu_ipv4; /**< IPv4 MTU limit, 0 disables the check */
@@ -102,7 +102,9 @@ struct nat64_ctx {
 	 * @brief Malformed-packet counter of the owning module
 	 *
 	 * Updated with relaxed atomics: dataplane workers may run
-	 * concurrently.
+	 * concurrently. A refusal of the translation is not always counted
+	 * here: a message it does not carry, for one, is refused without a
+	 * bump.
 	 */
 	uint64_t *malformed;
 
