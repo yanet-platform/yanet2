@@ -89,6 +89,10 @@ the name against the manifest and reuses the bytes for the update.
 Recapture snapshots that contain JSON function files. Verification compares
 chain order, weights and module references.
 
+Replay verifies each pipeline Get response on load and sends it unchanged
+as an Update request. Verification compares function references in order,
+including duplicates. Recapture snapshots that contain `pipelines/*.json`.
+
 The gateway registry is stored as `services.fb` for inspection only.
 ACL uses FlatBuffers. Verification compares its stored bytes exactly.
 Capture a new snapshot after upgrading the gateway and tools together.
@@ -99,7 +103,7 @@ A snapshot has this layout:
 ```
 instance.fb    devices.json  services.fb  workers.fb  manifest.json
 configs/acl/<name>.fb               configs/<other module type>/<name>.json
-functions/<name>.fb                 pipelines/<name>.json
+functions/<name>.fb                 pipelines/<name>.fb
 devices/<device type>/<name>.json   frames/<device type>/<name>.json
 objects/fwstatemap/<name>.json      objects/ring/<name>.json
 ```

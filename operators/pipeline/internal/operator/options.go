@@ -24,26 +24,6 @@ func WithLog(log *zap.Logger) Option {
 	}
 }
 
-type serviceOptions struct {
-	Log *zap.Logger
-}
-
-func newServiceOptions() *serviceOptions {
-	return &serviceOptions{
-		Log: zap.NewNop(),
-	}
-}
-
-// ServiceOption configures NewService.
-type ServiceOption func(*serviceOptions)
-
-// WithServiceLog sets the logger for the Service.
-func WithServiceLog(log *zap.Logger) ServiceOption {
-	return func(o *serviceOptions) {
-		o.Log = log
-	}
-}
-
 // noopGatewayActuatorMetricsObserver is the default
 // GatewayActuatorMetricsObserver wired into gateway-actuator options
 // when no metrics sink is attached.

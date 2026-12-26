@@ -18,23 +18,22 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/operator"
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	readinessfb "github.com/yanet-platform/yanet2/common/readinessfb/v1"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
 )
 
-// fakeGateway accepts registrations, records pipeline updates as the module
-// config stand-in, and holds functions the way the real gateway does.
+// fakeGateway accepts registrations and records forward configurations
+// alongside the functions that use them.
 type fakeGateway struct {
 	ynfb.UnimplementedGatewayServer
 
 	mu        sync.Mutex
-	pipelines []*ynpb.UpdatePipelineRequest
+	configs   []*forwardpb.UpdateConfigRequest
 	functions map[string]*ynfb.Function
 }
 
@@ -45,21 +44,21 @@ func (m *fakeGateway) Register(
 	return ynfb.NewRegisterResponse(ynfb.RegistrationStatusREGISTRATION_STATUS_REGISTERED), nil
 }
 
-// pipelineServer records every pipeline update the fake gateway receives.
-type pipelineServer struct {
-	ynpb.UnimplementedPipelineServiceServer
+// forwardServer records all configurations in publication order.
+type forwardServer struct {
+	forwardpb.UnimplementedForwardServiceServer
 
 	gateway *fakeGateway
 }
 
-func (m *pipelineServer) Update(
+func (m *forwardServer) UpdateConfig(
 	ctx context.Context,
-	req *ynpb.UpdatePipelineRequest,
-) (*ynpb.UpdatePipelineResponse, error) {
+	req *forwardpb.UpdateConfigRequest,
+) (*forwardpb.UpdateConfigResponse, error) {
 	m.gateway.mu.Lock()
 	defer m.gateway.mu.Unlock()
-	m.gateway.pipelines = append(m.gateway.pipelines, proto.Clone(req).(*ynpb.UpdatePipelineRequest))
-	return &ynpb.UpdatePipelineResponse{}, nil
+	m.gateway.configs = append(m.gateway.configs, proto.Clone(req).(*forwardpb.UpdateConfigRequest))
+	return &forwardpb.UpdateConfigResponse{}, nil
 }
 
 // functionServer serves the functions the fake gateway holds.
@@ -93,11 +92,11 @@ func (m *functionServer) Update(
 	return ynfb.NewUpdateFunctionResponse(), nil
 }
 
-// snapshot returns the pushed pipeline updates and functions under the lock.
-func (m *fakeGateway) snapshot() ([]*ynpb.UpdatePipelineRequest, map[string]*ynfb.Function) {
+// snapshot returns all published configurations and the latest functions.
+func (m *fakeGateway) snapshot() ([]*forwardpb.UpdateConfigRequest, map[string]*ynfb.Function) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return append([]*ynpb.UpdatePipelineRequest(nil), m.pipelines...), maps.Clone(m.functions)
+	return append([]*forwardpb.UpdateConfigRequest(nil), m.configs...), maps.Clone(m.functions)
 }
 
 // startFakeGateway serves the fake on a loopback port until the test ends
@@ -110,7 +109,7 @@ func startFakeGateway(t *testing.T) (*fakeGateway, string) {
 
 	server := grpc.NewServer()
 	ynfb.RegisterGatewayServer(server, gateway)
-	ynpb.RegisterPipelineServiceServer(server, &pipelineServer{gateway: gateway})
+	forwardpb.RegisterForwardServiceServer(server, &forwardServer{gateway: gateway})
 	ynfb.RegisterFunctionServiceServer(server, &functionServer{gateway: gateway})
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.Stop)
@@ -144,20 +143,17 @@ func staticConfig(gateway, server string) operator.StaticConfig {
 	}
 }
 
-// pipelineTarget builds a target whose module config stand-in is a pipeline
-// update, the one unary method the fake gateway records.
-func pipelineTarget(function string) operator.StaticTarget {
+// forwardTarget describes a forward configuration and a function that uses it.
+func forwardTarget(function string) operator.StaticTarget {
 	return operator.StaticTarget{
-		Method: ynpb.PipelineService_Update_FullMethodName,
-		Request: &ynpb.UpdatePipelineRequest{
-			Pipeline: &ynpb.Pipeline{Id: &commonpb.PipelineId{Name: "main"}},
-		},
+		Method:  forwardpb.ForwardService_UpdateConfig_FullMethodName,
+		Request: &forwardpb.UpdateConfigRequest{Name: "main"},
 		Function: &ynfb.FunctionT{
 			Id: &commonfb.FunctionIdT{Name: function},
 			Chains: []*ynfb.FunctionChainT{{
 				Chain: &ynfb.ChainT{
 					Name:    "default",
-					Modules: []*commonfb.ModuleIdT{{Type: "forward", Name: "fwd0"}},
+					Modules: []*commonfb.ModuleIdT{{Type: "forward", Name: "main"}},
 				},
 				Weight: 1,
 			}},
@@ -181,14 +177,14 @@ func Test_NewStaticModuleOperator_RejectsInvalidTargets(t *testing.T) {
 		{
 			name: "prepared call and protobuf method",
 			targets: []operator.StaticTarget{{
-				Method: ynpb.PipelineService_Update_FullMethodName,
+				Method: forwardpb.ForwardService_UpdateConfig_FullMethodName,
 				Call:   func(context.Context, grpc.ClientConnInterface) error { return nil },
 			}},
 			wantErr: "prepared call conflicts",
 		},
 		{
 			name:    "method without a slash",
-			targets: []operator.StaticTarget{{Method: "controlplane.ynpb.v1.PipelineService.Update"}},
+			targets: []operator.StaticTarget{{Method: "modules.forward.controlplane.forwardpb.v1.ForwardService.UpdateConfig"}},
 			wantErr: "package.Service/Method",
 		},
 		{
@@ -200,7 +196,7 @@ func Test_NewStaticModuleOperator_RejectsInvalidTargets(t *testing.T) {
 		},
 		{
 			name:    "unknown method",
-			targets: []operator.StaticTarget{{Method: "controlplane.ynpb.v1.PipelineService/Replace"}},
+			targets: []operator.StaticTarget{{Method: "modules.forward.controlplane.forwardpb.v1.ForwardService/Replace"}},
 			wantErr: `has no method "Replace"`,
 		},
 		{
@@ -211,24 +207,24 @@ func Test_NewStaticModuleOperator_RejectsInvalidTargets(t *testing.T) {
 		{
 			name: "request of another type",
 			targets: []operator.StaticTarget{{
-				Method:  ynpb.PipelineService_Update_FullMethodName,
-				Request: &ynpb.GetPipelineRequest{},
+				Method:  forwardpb.ForwardService_UpdateConfig_FullMethodName,
+				Request: &forwardpb.ShowConfigRequest{},
 			}},
-			wantErr: "takes controlplane.ynpb.v1.UpdatePipelineRequest, not " +
-				"controlplane.ynpb.v1.GetPipelineRequest",
+			wantErr: "takes modules.forward.controlplane.forwardpb.v1.UpdateConfigRequest, not " +
+				"modules.forward.controlplane.forwardpb.v1.ShowConfigRequest",
 		},
 		{
 			name: "typed nil request",
 			targets: []operator.StaticTarget{{
-				Method:  ynpb.PipelineService_Update_FullMethodName,
-				Request: (*ynpb.UpdatePipelineRequest)(nil),
+				Method:  forwardpb.ForwardService_UpdateConfig_FullMethodName,
+				Request: (*forwardpb.UpdateConfigRequest)(nil),
 			}},
 			wantErr: "has no request",
 		},
 		{
 			name: "function without a name",
 			targets: func() []operator.StaticTarget {
-				target := pipelineTarget("fn:one")
+				target := forwardTarget("fn:one")
 				target.Function.Id = nil
 				return []operator.StaticTarget{target}
 			}(),
@@ -237,7 +233,7 @@ func Test_NewStaticModuleOperator_RejectsInvalidTargets(t *testing.T) {
 		{
 			name: "function without chains",
 			targets: func() []operator.StaticTarget {
-				target := pipelineTarget("fn:one")
+				target := forwardTarget("fn:one")
 				target.Function.Chains = nil
 				return []operator.StaticTarget{target}
 			}(),
@@ -250,7 +246,7 @@ func Test_NewStaticModuleOperator_RejectsInvalidTargets(t *testing.T) {
 		},
 		{
 			name:    "function declared twice",
-			targets: []operator.StaticTarget{pipelineTarget("fn:one"), pipelineTarget("fn:one")},
+			targets: []operator.StaticTarget{forwardTarget("fn:one"), forwardTarget("fn:one")},
 			wantErr: `function "fn:one" is declared twice`,
 		},
 	}
@@ -268,21 +264,21 @@ func Test_NewStaticModuleOperator_RejectsInvalidTargets(t *testing.T) {
 // Test_NewStaticModuleOperator_DetachesMessages verifies that a request or
 // function mutated by the caller after construction is not what gets pushed.
 func Test_NewStaticModuleOperator_DetachesMessages(t *testing.T) {
-	target := pipelineTarget("fn:one")
+	target := forwardTarget("fn:one")
 	gateway, endpoint := startFakeGateway(t)
 	op, err := operator.NewStaticModuleOperator(
 		"test", staticConfig(endpoint, freeEndpoint(t)), []operator.StaticTarget{target},
 	)
 	require.NoError(t, err)
 	target.Function.Chains[0].Weight = 7
-	target.Request.(*ynpb.UpdatePipelineRequest).Pipeline.Id.Name = "mutated"
+	target.Request.(*forwardpb.UpdateConfigRequest).Name = "mutated"
 
-	pipelines, functions := runUntilPushed(t, op, gateway)
+	configs, functions := runUntilPushed(t, op, gateway)
 
 	var chain ynfb.FunctionChain
 	require.True(t, functions["fn:one"].Chains(&chain, 0))
 	require.Equal(t, uint64(1), chain.Weight())
-	require.Equal(t, "main", pipelines[0].GetPipeline().GetId().GetName())
+	require.Equal(t, "main", configs[0].GetName())
 }
 
 // Test_NewStaticModuleOperator_RejectsInvalidReload verifies that a polling
@@ -301,7 +297,7 @@ func Test_NewStaticModuleOperator_RejectsInvalidReload(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := operator.NewStaticModuleOperator(
-				"test", staticConfig("127.0.0.1:1", "127.0.0.1:0"), []operator.StaticTarget{pipelineTarget("fn:one")},
+				"test", staticConfig("127.0.0.1:1", "127.0.0.1:0"), []operator.StaticTarget{forwardTarget("fn:one")},
 				operator.WithStaticReload(tc.interval, tc.load),
 			)
 			require.ErrorContains(t, err, "reload requires a positive interval and a loader")
@@ -315,11 +311,11 @@ func Test_StaticModuleOperator_ReloadRecoversAfterInvalidSnapshots(t *testing.T)
 	gateway, endpoint := startFakeGateway(t)
 	cfg := staticConfig(endpoint, freeEndpoint(t))
 	cfg.Reconcile.Interval = xcfg.MustNonZero(time.Hour)
-	updated := pipelineTarget("fn:one")
-	updated.Request.(*ynpb.UpdatePipelineRequest).Pipeline.Id.Name = "updated"
+	updated := forwardTarget("fn:one")
+	updated.Request.(*forwardpb.UpdateConfigRequest).Name = "updated"
 	attempts := 0
 	op, err := operator.NewStaticModuleOperator(
-		"test", cfg, []operator.StaticTarget{pipelineTarget("fn:one")},
+		"test", cfg, []operator.StaticTarget{forwardTarget("fn:one")},
 		operator.WithStaticReload(20*time.Millisecond, func() ([]operator.StaticTarget, error) {
 			attempts++
 			switch attempts {
@@ -336,9 +332,9 @@ func Test_StaticModuleOperator_ReloadRecoversAfterInvalidSnapshots(t *testing.T)
 	)
 	require.NoError(t, err)
 
-	pipelines, _ := runUntilPushed(t, op, gateway)
-	require.Equal(t, "main", pipelines[0].GetPipeline().GetId().GetName())
-	require.Equal(t, "updated", pipelines[len(pipelines)-1].GetPipeline().GetId().GetName())
+	configs, _ := runUntilPushed(t, op, gateway)
+	require.Equal(t, "main", configs[0].GetName())
+	require.Equal(t, "updated", configs[len(configs)-1].GetName())
 }
 
 // runUntilPushed runs the operator until the fake gateway holds the module
@@ -347,15 +343,15 @@ func runUntilPushed(
 	t *testing.T,
 	op operator.Runnable,
 	gateway *fakeGateway,
-) ([]*ynpb.UpdatePipelineRequest, map[string]*ynfb.Function) {
+) ([]*forwardpb.UpdateConfigRequest, map[string]*ynfb.Function) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	var group errgroup.Group
 	group.Go(func() error { return op.Run(ctx) })
 
 	require.Eventually(t, func() bool {
-		pipelines, functions := gateway.snapshot()
-		return len(pipelines) >= 2 && len(functions) == 1
+		configs, functions := gateway.snapshot()
+		return len(configs) >= 2 && len(functions) == 1
 	}, 5*time.Second, 10*time.Millisecond)
 
 	cancel()
@@ -370,15 +366,15 @@ func runUntilPushed(
 // sends the request as given and the function reaches the gateway as declared.
 func Test_StaticModuleOperator_PushesConfigAndFunction(t *testing.T) {
 	gateway, endpoint := startFakeGateway(t)
-	target := pipelineTarget("fn:one")
+	target := forwardTarget("fn:one")
 	op, err := operator.NewStaticModuleOperator(
 		"test", staticConfig(endpoint, freeEndpoint(t)), []operator.StaticTarget{target},
 	)
 	require.NoError(t, err)
 
-	pipelines, functions := runUntilPushed(t, op, gateway)
+	configs, functions := runUntilPushed(t, op, gateway)
 
-	for _, pushed := range pipelines {
+	for _, pushed := range configs {
 		require.True(t, proto.Equal(target.Request, pushed), "got %v", pushed)
 	}
 	require.True(t, ynfb.NewFunctionUpdate(target.Function).Function(nil).Equal(functions["fn:one"]))
@@ -390,7 +386,7 @@ func Test_StaticModuleOperator_ReadinessUnderInstanceName(t *testing.T) {
 	gateway, endpoint := startFakeGateway(t)
 	server := freeEndpoint(t)
 	op, err := operator.NewStaticModuleOperator(
-		"forward", staticConfig(endpoint, server), []operator.StaticTarget{pipelineTarget("fn:one")},
+		"forward", staticConfig(endpoint, server), []operator.StaticTarget{forwardTarget("fn:one")},
 	)
 	require.NoError(t, err)
 
@@ -398,8 +394,8 @@ func Test_StaticModuleOperator_ReadinessUnderInstanceName(t *testing.T) {
 	var group errgroup.Group
 	group.Go(func() error { return op.Run(ctx) })
 	require.Eventually(t, func() bool {
-		pipelines, _ := gateway.snapshot()
-		return len(pipelines) >= 1
+		configs, _ := gateway.snapshot()
+		return len(configs) >= 1
 	}, 5*time.Second, 10*time.Millisecond)
 
 	conn, err := grpc.NewClient(server, grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -436,7 +432,7 @@ func Test_StaticModuleOperator_ReadinessUnderInstanceName(t *testing.T) {
 // Test_NewStaticModuleOperator_AcceptsFunctionOnlyTarget verifies that a
 // target may publish only a function, with no module config of its own.
 func Test_NewStaticModuleOperator_AcceptsFunctionOnlyTarget(t *testing.T) {
-	target := pipelineTarget("fn:one")
+	target := forwardTarget("fn:one")
 	target.Method = ""
 	target.Request = nil
 
@@ -461,12 +457,12 @@ func Test_NewStaticModuleOperator_AcceptsFunctionOnlyTarget(t *testing.T) {
 // Test_NewMethodRequest_BuildsTypedRequest verifies that the spelled
 // method yields an empty request of the method's own input type.
 func Test_NewMethodRequest_BuildsTypedRequest(t *testing.T) {
-	request, err := operator.NewMethodRequest(ynpb.PipelineService_Update_FullMethodName, nil)
+	request, err := operator.NewMethodRequest(forwardpb.ForwardService_UpdateConfig_FullMethodName, nil)
 	require.NoError(t, err)
 
-	typed, ok := request.(*ynpb.UpdatePipelineRequest)
+	typed, ok := request.(*forwardpb.UpdateConfigRequest)
 	require.True(t, ok, "got %T", request)
-	require.True(t, proto.Equal(typed, &ynpb.UpdatePipelineRequest{}))
+	require.True(t, proto.Equal(typed, &forwardpb.UpdateConfigRequest{}))
 }
 
 // Test_NewMethodRequest_RejectsUnlinkedService verifies that a method of a

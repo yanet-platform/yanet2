@@ -4,10 +4,6 @@ package common.commonpb.v1;
 
 option go_package = "github.com/yanet-platform/yanet2/common/commonpb/v1;commonpb";
 
-message FunctionId { string name = 1; }
-
-message PipelineId { string name = 1; }
-
 message Device {
   // Input pipeline weights must sum to 0..65535.
   repeated DevicePipeline input = 2;

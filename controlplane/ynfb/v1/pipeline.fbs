@@ -1,0 +1,46 @@
+include "common/commonfb/v1/target.fbs";
+
+namespace controlplane.ynfb.v1;
+
+rpc_service PipelineService {
+  /// List the pipelines configured in the dataplane.
+  List(ListPipelinesRequest):ListPipelinesResponse;
+  /// Read a pipeline with its functions in packet processing order.
+  Get(GetPipelineRequest):GetPipelineResponse;
+  /// Create or atomically replace a pipeline for subsequent packets.
+  Update(UpdatePipelineRequest):UpdatePipelineResponse;
+  /// Devices must release the pipeline before deletion.
+  Delete(DeletePipelineRequest):DeletePipelineResponse;
+}
+
+table ListPipelinesRequest {}
+
+table ListPipelinesResponse {
+  ids:[common.commonfb.v1.PipelineId];
+}
+
+table GetPipelineRequest {
+  id:common.commonfb.v1.PipelineId;
+}
+
+table GetPipelineResponse {
+  pipeline:Pipeline;
+}
+
+table UpdatePipelineRequest {
+  pipeline:Pipeline;
+}
+
+table UpdatePipelineResponse {}
+
+table Pipeline {
+  id:common.commonfb.v1.PipelineId;
+  /// Functions run in order, including repeated references.
+  functions:[common.commonfb.v1.FunctionId];
+}
+
+table DeletePipelineRequest {
+  id:common.commonfb.v1.PipelineId;
+}
+
+table DeletePipelineResponse {}

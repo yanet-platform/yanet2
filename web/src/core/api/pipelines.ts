@@ -1,58 +1,48 @@
-import { createService, type CallOptions } from './client';
-import type { FunctionId } from './common';
+import { Builder, Encoding } from 'flatbuffers';
+import { FunctionId, PipelineId } from '@yanet/flatbuffers/common/commonfb/v1';
+import * as fb from '@yanet/flatbuffers/controlplane/ynfb/v1';
+import { PipelineService } from '@yanet/flatbuffers/pipeline';
+import type { CallOptions } from './client';
+import { call, decodeString } from './fb';
 
-// Pipeline types based on pipeline.proto
+export type { GetPipelineResponse } from '@yanet/flatbuffers/controlplane/ynfb/v1';
 
-export interface PipelineId {
-    name?: string;
+/** Editable pipeline configuration shared with the YAML preview. */
+export interface PipelineConfig {
+    name: string;
+    functions: { name: string }[];
 }
 
-export type { FunctionId };
+export const pipelineNames = (response: fb.ListPipelinesResponse): string[] =>
+    Array.from({ length: response.idsLength() }, (_, idx) =>
+        decodeString(response.ids(idx)!.name(Encoding.UTF8_BYTES)));
 
-export interface Pipeline {
-    id?: PipelineId;
-    functions?: FunctionId[];
-}
-
-export interface ListPipelinesRequest { }
-
-export interface ListPipelinesResponse {
-    ids?: PipelineId[];
-}
-
-export interface GetPipelineRequest {
-    id?: PipelineId;
-}
-
-export interface GetPipelineResponse {
-    pipeline?: Pipeline;
-}
-
-export interface UpdatePipelineRequest {
-    pipeline?: Pipeline;
-}
-
-export interface UpdatePipelineResponse { }
-
-export interface DeletePipelineRequest {
-    id?: PipelineId;
-}
-
-export interface DeletePipelineResponse { }
-
-const pipelineService = createService('controlplane.ynpb.v1.PipelineService');
+const pipelineId = (builder: Builder, name: string) =>
+    PipelineId.createPipelineId(builder, builder.createString(name));
 
 export const pipelines = {
-    list: (request: ListPipelinesRequest, options?: CallOptions): Promise<ListPipelinesResponse> => {
-        return pipelineService.callWithBody<ListPipelinesResponse>('List', request, options);
+    list: (options?: CallOptions): Promise<fb.ListPipelinesResponse> => {
+        const builder = new Builder();
+        builder.finish(fb.ListPipelinesRequest.createListPipelinesRequest(builder));
+        return call(PipelineService.List, builder.asUint8Array(), options);
     },
-    get: (request: GetPipelineRequest, options?: CallOptions): Promise<GetPipelineResponse> => {
-        return pipelineService.callWithBody<GetPipelineResponse>('Get', request, options);
+    get: (name: string, options?: CallOptions): Promise<fb.GetPipelineResponse> => {
+        const builder = new Builder();
+        builder.finish(fb.GetPipelineRequest.createGetPipelineRequest(builder, pipelineId(builder, name)));
+        return call(PipelineService.Get, builder.asUint8Array(), options);
     },
-    update: (request: UpdatePipelineRequest, options?: CallOptions): Promise<UpdatePipelineResponse> => {
-        return pipelineService.callWithBody<UpdatePipelineResponse>('Update', request, options);
+    update: ({ name, functions }: PipelineConfig, options?: CallOptions): Promise<fb.UpdatePipelineResponse> => {
+        const builder = new Builder();
+        const offsets = functions.map(fn => FunctionId.createFunctionId(builder, builder.createString(fn.name)));
+        const definition = fb.Pipeline.createPipeline(
+            builder, pipelineId(builder, name), fb.Pipeline.createFunctionsVector(builder, offsets),
+        );
+        builder.finish(fb.UpdatePipelineRequest.createUpdatePipelineRequest(builder, definition));
+        return call(PipelineService.Update, builder.asUint8Array(), options);
     },
-    delete: (request: DeletePipelineRequest, options?: CallOptions): Promise<DeletePipelineResponse> => {
-        return pipelineService.callWithBody<DeletePipelineResponse>('Delete', request, options);
+    delete: (name: string, options?: CallOptions): Promise<fb.DeletePipelineResponse> => {
+        const builder = new Builder();
+        builder.finish(fb.DeletePipelineRequest.createDeletePipelineRequest(builder, pipelineId(builder, name)));
+        return call(PipelineService.Delete, builder.asUint8Array(), options);
     },
 };

@@ -28,7 +28,6 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	plainpb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
 	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
 	vlanpb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanpb/v1"
@@ -68,14 +67,6 @@ const (
 		{"vlan_ranges":[{"from":100,"to":100}],"action":{"target":"vlan100","mode":"IN"}},
 		{"vlan_ranges":[{"from":200,"to":200}],"action":{"target":"vlan200","mode":"IN"}}]}`
 	seedUntag = `{"name":"untag","rules":[{"vlan_ranges":[{"from":0,"to":4095}],"devices":[{"name":"vlan200"}],"action":{"target":"vlan200","mode":"OUT"}}]}`
-
-	seedPipelineClassify = `{"pipeline":{"id":{"name":"classify"},"functions":[{"name":"fn:classify"}]}}`
-	seedPipelineUntag    = `{"pipeline":{"id":{"name":"untag"},"functions":[{"name":"fn:untag"}]}}`
-	seedPipelineIn       = `{"pipeline":{"id":{"name":"in"},"functions":[{"name":"fn:acl"},{"name":"fn:route"}]}}`
-	seedPipelineBypass   = `{"pipeline":{"id":{"name":"bypass"},"functions":[]}}`
-	// egress is a pipeline of no function: an entry without a pipeline
-	// drops every packet it is handed.
-	seedPipelineEgress = `{"pipeline":{"id":{"name":"egress"},"functions":[]}}`
 
 	// A device may not bind one pipeline as its input and as its output:
 	// the counter storage of a bound pipeline is keyed by the device and
@@ -234,10 +225,8 @@ func Test_Replay_SnapshotRoundTrip_Generator(t *testing.T) {
 		[]string{"port0"}, nil, []string{"plain", "trafgen"}, nil,
 		func(string) uint64 { return 0 }, 0,
 	), "")
-	pipelines := ynpb.NewPipelineServiceClient(original.Connection())
-	_, err := pipelines.Update(ctx, &ynpb.UpdatePipelineRequest{
-		Pipeline: &ynpb.Pipeline{Id: &commonpb.PipelineId{Name: "gen"}},
-	})
+	pipelines := ynfb.NewPipelineServiceClient(original.Connection())
+	_, err := pipelines.Update(ctx, ynfb.NewUpdatePipelineRequest("gen", nil))
 	require.NoError(t, err)
 	generators := trafgenpb.NewTrafgenServiceClient(original.Connection())
 	_, err = generators.UpdateDevice(ctx, &trafgenpb.UpdateDeviceRequest{
@@ -366,10 +355,6 @@ func Test_Replay_Restore_FailsForAPipelineOverAHeldOutConfig(t *testing.T) {
 		}},
 	}}
 	function := firewallFunction("fn:dump", &commonfb.ModuleIdT{Type: "pdump", Name: "capture0"})
-	pipeline := &ynpb.GetPipelineResponse{}
-	require.NoError(t, yanetsnap.Decode([]byte(
-		`{"pipeline":{"id":{"name":"in"},"functions":[{"name":"fn:dump"}]}}`,
-	), pipeline))
 	snapshot := writeSnapshot(t, instance,
 		snapshotEntry{
 			entry: yanetsnap.Entry{
@@ -379,8 +364,11 @@ func Test_Replay_Restore_FailsForAPipelineOverAHeldOutConfig(t *testing.T) {
 			binary: function.Table().Bytes,
 		},
 		snapshotEntry{
-			entry:   yanetsnap.Entry{Kind: yanetsnap.KindPipeline, Name: "in", Path: "pipelines/in.json"},
-			message: pipeline,
+			entry: yanetsnap.Entry{
+				Kind: yanetsnap.KindPipeline, Name: "in", Path: "pipelines/in.fb",
+				Service: ynfb.PipelineService_ServiceDesc.ServiceName, Method: "Get",
+			},
+			binary: snaptest.Pipeline("in", "fn:dump"),
 		},
 		snapshotEntry{
 			entry: yanetsnap.Entry{
@@ -653,9 +641,7 @@ func Test_Replay_Restore_RefusesAGeneratorHoldingFrames(t *testing.T) {
 	}
 	// The capture holds a generator bound to a pipeline, of a rate and of no frame.
 	original := newInstance(t, plan(), "")
-	_, err := ynpb.NewPipelineServiceClient(original.Connection()).Update(ctx, &ynpb.UpdatePipelineRequest{
-		Pipeline: &ynpb.Pipeline{Id: &commonpb.PipelineId{Name: "gen"}},
-	})
+	_, err := ynfb.NewPipelineServiceClient(original.Connection()).Update(ctx, ynfb.NewUpdatePipelineRequest("gen", nil))
 	require.NoError(t, err)
 	originalGenerators := trafgenpb.NewTrafgenServiceClient(original.Connection())
 	_, err = originalGenerators.UpdateDevice(ctx, &trafgenpb.UpdateDeviceRequest{
@@ -1006,12 +992,16 @@ func seedFirewall(ctx context.Context, t *testing.T, connection grpc.ClientConnI
 		require.NoError(t, err)
 	}
 
-	pipelines := ynpb.NewPipelineServiceClient(connection)
-	for _, document := range []string{seedPipelineClassify, seedPipelineUntag, seedPipelineIn, seedPipelineBypass, seedPipelineEgress} {
-		apply(t, document, &ynpb.UpdatePipelineRequest{}, func(request *ynpb.UpdatePipelineRequest) error {
-			_, err := pipelines.Update(ctx, request)
-			return err
-		})
+	pipelines := ynfb.NewPipelineServiceClient(connection)
+	for _, request := range []*xgrpc.FlatBuffer[ynfb.UpdatePipelineRequest]{
+		ynfb.NewUpdatePipelineRequest("classify", []string{"fn:classify"}),
+		ynfb.NewUpdatePipelineRequest("untag", []string{"fn:untag"}),
+		ynfb.NewUpdatePipelineRequest("in", []string{"fn:acl", "fn:route"}),
+		ynfb.NewUpdatePipelineRequest("bypass", nil),
+		ynfb.NewUpdatePipelineRequest("egress", nil),
+	} {
+		_, err := pipelines.Update(ctx, request)
+		require.NoError(t, err)
 	}
 
 	vlans := vlanpb.NewDeviceVlanServiceClient(connection)

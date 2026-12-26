@@ -5,11 +5,10 @@ import (
 	"fmt"
 
 	"go.uber.org/zap"
-	"google.golang.org/grpc"
 
 	"github.com/yanet-platform/yanet2/common/go/operator"
 	"github.com/yanet-platform/yanet2/common/go/readiness"
-	operatorpb "github.com/yanet-platform/yanet2/operators/pipeline/operatorpb/v1"
+	operatorfb "github.com/yanet-platform/yanet2/operators/pipeline/operatorfb/v1"
 )
 
 // Operator is the pipeline operator's thin wrapper around the generic
@@ -36,8 +35,6 @@ func NewOperator(cfg *Config, options ...Option) (*Operator, error) {
 		gatewayMetrics[idx] = NewGatewayMetrics(cfg.Gateways[idx].Name)
 	}
 	metrics := NewMetrics(gatewayMetrics)
-
-	service := NewService(WithServiceLog(log))
 
 	tracker := readiness.NewTracker(readinessScopeSpecs(cfg),
 		readiness.WithDrainLatch(),
@@ -71,17 +68,10 @@ func NewOperator(cfg *Config, options ...Option) (*Operator, error) {
 		Pipelines: cfg.Pipelines,
 		Devices:   cfg.Devices,
 	}
-	services := []operator.ServiceRegistrar{
-		func(s *grpc.Server) string {
-			operatorpb.RegisterPipelineOperatorServiceServer(s, service)
-			return operatorpb.PipelineOperatorService_ServiceDesc.ServiceName
-		},
-	}
-
 	app := operator.NewOperator(
 		gateways,
 		desired,
-		operator.WithGRPCServer(cfg.Server, services...),
+		operator.WithGRPCServer(cfg.Server, operatorfb.RegisterPipelineOperatorServiceServer),
 		operator.WithReadiness("pipeline", tracker),
 		operator.WithMetrics(operator.MetricsConfig{Name: "pipeline", Prefix: "pipeline_operator"}, metrics),
 		operator.WithReconcile(cfg.Reconcile),

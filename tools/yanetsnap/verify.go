@@ -183,7 +183,7 @@ func Compare(expected, actual *Snapshot, options CompareOptions) []string {
 
 	compareObjects("config", indexConfigs(expected), indexConfigs(actual), equalConfig, options, note)
 	compareObjects("function", indexFunctions(expected), indexFunctions(actual), (*ynfb.Function).Equal, options, note)
-	compareObjects("pipeline", indexPipelines(expected), indexPipelines(actual), proto.Equal, options, note)
+	compareObjects("pipeline", indexPipelines(expected), indexPipelines(actual), (*ynfb.Pipeline).Equal, options, note)
 	// A device one instance lacks is reported once, by its bindings.
 	both := devicesInBoth(expected, actual)
 	compareObjects("device", indexDeviceMessages(expected, both), indexDeviceMessages(actual, both), proto.Equal, options, note)
@@ -353,17 +353,17 @@ func indexFunctions(snapshot *Snapshot) map[string]*ynfb.Function {
 
 // indexPipelines names every pipeline the registry holds, beside the
 // message its read returned where the capture holds one.
-func indexPipelines(snapshot *Snapshot) map[string]proto.Message {
-	captured := map[string]proto.Message{}
-	for _, pipeline := range snapshot.Pipelines {
-		if pipeline.GetId() != nil {
-			captured[pipeline.GetId().GetName()] = pipeline
-		}
-	}
-	pipelines := map[string]proto.Message{}
+func indexPipelines(snapshot *Snapshot) map[string]*ynfb.Pipeline {
+	pipelines := map[string]*ynfb.Pipeline{}
 	for info := range snapshot.Instance.AllPipelines() {
-		name := string(info.Name())
-		pipelines[name] = captured[name]
+		pipelines[string(info.Name())] = nil
+	}
+	for _, request := range snapshot.Pipelines {
+		pipeline := request.Pipeline(nil)
+		name := string(pipeline.Id(nil).Name())
+		if _, ok := pipelines[name]; ok {
+			pipelines[name] = pipeline
+		}
 	}
 	return pipelines
 }

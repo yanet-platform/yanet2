@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 
 	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
@@ -96,6 +97,37 @@ func Test_Load_RejectsInvalidFunction(t *testing.T) {
 			require.NoError(t, os.WriteFile(path, tc.data, 0o600))
 			loaded, err := yanetsnap.Load(snapshot.Dir)
 			require.ErrorContains(t, err, tc.message)
+			require.Nil(t, loaded)
+		})
+	}
+}
+
+// Test_Load_RejectsInvalidPipeline verifies that a corrupt or misnamed file
+// cannot replace a different pipeline during replay.
+func Test_Load_RejectsInvalidPipeline(t *testing.T) {
+	inspected := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
+		Pipelines: []*ynfb.PipelineInfoT{{Name: "main"}},
+	}}
+	snapshot, problems := captureFrom(t, inspected, func(server *grpc.Server) {
+		ynfb.RegisterPipelineServiceServer(server, &fakePipelines{})
+	})
+	require.Empty(t, problems)
+	path := filepath.Join(snapshot.Dir, "pipelines", "main.fb")
+	image, err := os.ReadFile(path)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"truncated functions", image[:len(image)/2]},
+		{"protobuf document", []byte(`{"pipeline":{"id":{"name":"main"}}}`)},
+		{"wrong pipeline", snaptest.Pipeline("other")},
+		{"empty function name", snaptest.Pipeline("main", "")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, os.WriteFile(path, tc.data, 0o600))
+			loaded, err := yanetsnap.Load(snapshot.Dir)
+			require.ErrorContains(t, err, "main.fb")
 			require.Nil(t, loaded)
 		})
 	}

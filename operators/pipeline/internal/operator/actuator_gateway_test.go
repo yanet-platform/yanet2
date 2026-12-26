@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
@@ -15,10 +16,12 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/operator"
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	"github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
 	"github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanpb/v1"
 	op "github.com/yanet-platform/yanet2/operators/pipeline/internal/operator"
@@ -28,28 +31,30 @@ import (
 // order as "pipeline:<name>", "plain:<name>" or "vlan:<name>", keeps the
 // last request per name and fails the updates its failure maps name.
 type fakeGateway struct {
+	ynfb.UnimplementedGatewayServer
+
 	pipelineFailures map[string]error
 	plainFailures    map[string]error
 	vlanFailures     map[string]error
 
 	mu        sync.Mutex
 	calls     []string
-	pipelines map[string]*ynpb.Pipeline
+	pipelines map[string]*ynfb.Pipeline
 	plain     map[string]*commonpb.Device
 	vlan      map[string]*vlanpb.UpdateDeviceVlanRequest
 }
 
 // fakePipelineService adapts the shared fakeGateway to PipelineService.
 type fakePipelineService struct {
-	ynpb.UnimplementedPipelineServiceServer
+	ynfb.UnimplementedPipelineServiceServer
 	gateway *fakeGateway
 }
 
 // Update records the pipeline update and applies the configured failure.
 func (m *fakePipelineService) Update(
 	ctx context.Context,
-	req *ynpb.UpdatePipelineRequest,
-) (*ynpb.UpdatePipelineResponse, error) {
+	req *ynfb.UpdatePipelineRequest,
+) (*xgrpc.FlatBuffer[ynfb.UpdatePipelineResponse], error) {
 	return m.gateway.updatePipeline(req)
 }
 
@@ -84,17 +89,19 @@ func (m *fakeVlanService) UpdateDevice(
 }
 
 func (m *fakeGateway) updatePipeline(
-	req *ynpb.UpdatePipelineRequest,
-) (*ynpb.UpdatePipelineResponse, error) {
-	pipeline := req.GetPipeline()
-	name := pipeline.GetId().GetName()
+	req *ynfb.UpdatePipelineRequest,
+) (*xgrpc.FlatBuffer[ynfb.UpdatePipelineResponse], error) {
+	pipeline := req.Pipeline(nil)
+	name := string(pipeline.Id(nil).Name())
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	m.calls = append(m.calls, "pipeline:"+name)
 	m.pipelines[name] = pipeline
-	return &ynpb.UpdatePipelineResponse{}, m.pipelineFailures[name]
+	builder := flatbuffers.NewBuilder(16)
+	builder.Finish((&ynfb.UpdatePipelineResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[ynfb.UpdatePipelineResponse](builder), m.pipelineFailures[name]
 }
 
 func (m *fakeGateway) updatePlainDevice(
@@ -119,7 +126,7 @@ func (m *fakeGateway) updateVlanDevice(
 	return &vlanpb.UpdateDeviceVlanResponse{}, m.vlanFailures[req.GetName()]
 }
 
-// recorded returns the updates the gateway saw, in arrival order.
+// recorded returns registrations and updates in arrival order.
 func (m *fakeGateway) recorded() []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -128,7 +135,7 @@ func (m *fakeGateway) recorded() []string {
 }
 
 // receivedPipeline returns the pipeline as last received, or nil.
-func (m *fakeGateway) receivedPipeline(name string) *ynpb.Pipeline {
+func (m *fakeGateway) receivedPipeline(name string) *ynfb.Pipeline {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -165,12 +172,13 @@ func startFakeGateway(t *testing.T) (*fakeGateway, operator.GatewayConfig) {
 		pipelineFailures: map[string]error{},
 		plainFailures:    map[string]error{},
 		vlanFailures:     map[string]error{},
-		pipelines:        map[string]*ynpb.Pipeline{},
+		pipelines:        map[string]*ynfb.Pipeline{},
 		plain:            map[string]*commonpb.Device{},
 		vlan:             map[string]*vlanpb.UpdateDeviceVlanRequest{},
 	}
 	server := grpc.NewServer()
-	ynpb.RegisterPipelineServiceServer(server, &fakePipelineService{gateway: gateway})
+	ynfb.RegisterGatewayServer(server, gateway)
+	ynfb.RegisterPipelineServiceServer(server, &fakePipelineService{gateway: gateway})
 	plainpb.RegisterDevicePlainServiceServer(server, &fakePlainService{gateway: gateway})
 	vlanpb.RegisterDeviceVlanServiceServer(server, &fakeVlanService{gateway: gateway})
 	var workers errgroup.Group
@@ -384,8 +392,11 @@ func Test_GatewayActuator_Apply_SendsConfiguredPayloads(t *testing.T) {
 	require.NoError(t, actuator.Apply(requestContext(t), state))
 
 	functions := []string{}
-	for _, function := range gateway.receivedPipeline("main").GetFunctions() {
-		functions = append(functions, function.GetName())
+	pipeline := gateway.receivedPipeline("main")
+	var function commonfb.FunctionId
+	for idx := range pipeline.FunctionsLength() {
+		pipeline.Functions(&function, idx)
+		functions = append(functions, string(function.Name()))
 	}
 	require.Equal(t, []string{"fn:decap", "fn:route"}, functions)
 

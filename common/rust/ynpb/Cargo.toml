@@ -12,7 +12,6 @@ workspace = true
 prost.workspace = true
 serde = { workspace = true, features = ["derive"] }
 tonic.workspace = true
-commonpb.workspace = true
 ync-rpc.workspace = true
 
 [build-dependencies]

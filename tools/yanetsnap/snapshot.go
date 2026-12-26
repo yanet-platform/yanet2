@@ -21,7 +21,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
@@ -168,7 +167,7 @@ type Snapshot struct {
 	modules Modules
 	// Functions and Pipelines follow the instance registry order.
 	Functions []*ynfb.UpdateFunctionRequest
-	Pipelines []*ynpb.Pipeline
+	Pipelines []*ynfb.UpdatePipelineRequest
 	Devices   []Device
 	Frames    []Frames
 	Maps      []Map
@@ -329,7 +328,7 @@ func ObjectPath(kind, objectType, name string) string {
 // ObjectPath chooses the file extension from the registered module type.
 func (m Modules) ObjectPath(kind, objectType, name string) string {
 	extension := ".json"
-	if kind == KindFunction || kind == KindConfig && m[objectType].FlatBuffers != nil {
+	if kind == KindFunction || kind == KindPipeline || kind == KindConfig && m[objectType].FlatBuffers != nil {
 		extension = ".fb"
 	}
 	directory := sectionDirectory(kind)
@@ -541,6 +540,26 @@ func (m *Snapshot) load(entry Entry) error {
 		m.Workers = &response
 		return nil
 	}
+	if entry.Kind == KindPipeline {
+		data, err := m.readBinary(entry, ynfb.PipelineService_ServiceDesc.ServiceName, "Get")
+		if err != nil {
+			return err
+		}
+		// Read and update have identical layouts. Verify the stored bytes
+		// against the request that replay sends unchanged.
+		var request ynfb.UpdatePipelineRequest
+		if !request.InitFlatBuffer(data) {
+			return fmt.Errorf("decode %s: invalid pipeline FlatBuffer", entry.Path)
+		}
+		if err := request.Validate(); err != nil {
+			return fmt.Errorf("decode %s: %w", entry.Path, err)
+		}
+		if name := string(request.Pipeline(nil).Id(nil).Name()); name != entry.Name {
+			return fmt.Errorf("%s: file contains pipeline %q, expected %q", entry.Path, name, entry.Name)
+		}
+		m.Pipelines = append(m.Pipelines, &request)
+		return nil
+	}
 	if kind := m.modules[entry.Type]; entry.Kind == KindConfig && kind.FlatBuffers != nil {
 		data, err := m.readBinary(entry, kind.Service, "ShowConfig")
 		if err != nil {
@@ -558,8 +577,6 @@ func (m *Snapshot) load(entry Entry) error {
 		return err
 	}
 	switch typed := message.(type) {
-	case *ynpb.GetPipelineResponse:
-		m.Pipelines = append(m.Pipelines, typed.GetPipeline())
 	case *fwstatemappb.GetMapStatsResponse:
 		kind, ok := attributeKind(entry)
 		if !ok {
@@ -584,8 +601,6 @@ func (m *Snapshot) load(entry Entry) error {
 // newMessage returns the empty message an entry holds.
 func newMessage(entry Entry, modules Modules) proto.Message {
 	switch entry.Kind {
-	case KindPipeline:
-		return &ynpb.GetPipelineResponse{}
 	case KindMap:
 		return &fwstatemappb.GetMapStatsResponse{}
 	case KindRing:

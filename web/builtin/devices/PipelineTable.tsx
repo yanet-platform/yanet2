@@ -1,12 +1,11 @@
-import React, { useCallback, useMemo } from 'react';
+import React, { useCallback } from 'react';
 import { IconPlus, IconTrash } from './components/Icons';
 import type { DevicePipeline } from '@yanet/core/api/devices';
-import type { PipelineId } from '@yanet/core/api/pipelines';
 
 export interface PipelineTableProps {
     pipelineLabel: string;
     pipelines: DevicePipeline[];
-    availablePipelines: PipelineId[];
+    availablePipelines: string[];
     loadingPipelines?: boolean;
     color?: string;
     onChange: (pipelines: DevicePipeline[]) => void;
@@ -20,10 +19,6 @@ export const PipelineTable: React.FC<PipelineTableProps> = ({
     color = 'var(--teal)',
     onChange,
 }) => {
-    const pipelineOptions = useMemo(() => (
-        availablePipelines.filter(p => p.name).map(p => p.name || '')
-    ), [availablePipelines]);
-
     const handlePipelineChange = useCallback((index: number, value: string) => {
         const next = [...pipelines];
         next[index] = { ...next[index], name: value };
@@ -44,9 +39,9 @@ export const PipelineTable: React.FC<PipelineTableProps> = ({
     }, [pipelines, onChange]);
 
     const handleAdd = useCallback(() => {
-        const firstName = pipelineOptions[0] || '';
+        const firstName = availablePipelines[0] || '';
         onChange([...pipelines, { name: firstName, weight: '1' }]);
-    }, [pipelines, pipelineOptions, onChange]);
+    }, [pipelines, availablePipelines, onChange]);
 
     return (
         <div className="dv-pipe-col">
@@ -56,7 +51,7 @@ export const PipelineTable: React.FC<PipelineTableProps> = ({
                 <button
                     className="dv-pipe-add"
                     onClick={handleAdd}
-                    disabled={loadingPipelines || pipelineOptions.length === 0}
+                    disabled={loadingPipelines || availablePipelines.length === 0}
                 >
                     <IconPlus size={12} /> Add
                 </button>
@@ -74,10 +69,10 @@ export const PipelineTable: React.FC<PipelineTableProps> = ({
                                 onChange={e => handlePipelineChange(idx, e.target.value)}
                                 disabled={loadingPipelines}
                             >
-                                {pipelineOptions.map(name => (
+                                {availablePipelines.map(name => (
                                     <option key={name} value={name}>{name}</option>
                                 ))}
-                                {pipe.name && !pipelineOptions.includes(pipe.name) && (
+                                {pipe.name && !availablePipelines.includes(pipe.name) && (
                                     <option value={pipe.name}>{pipe.name}</option>
                                 )}
                             </select>

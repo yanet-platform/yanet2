@@ -2,7 +2,7 @@
 
 use clap::{CommandFactory, Parser};
 use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
-use commonpb::pb::{FunctionId, PipelineId};
+use flatbuffers::{FlatBufferBuilder, WIPOffset};
 use tonic::codec::CompressionEncoding;
 use ync::{
     GlobalArgs,
@@ -10,10 +10,16 @@ use ync::{
     completion, display,
     errors::Error,
     output,
+    rpc::FlatRequest,
 };
-use ynpb::pb::{
-    DeletePipelineRequest, GetPipelineRequest, ListPipelinesRequest, Pipeline, UpdatePipelineRequest,
-    pipeline_service_client::PipelineServiceClient, pipeline_service_server::SERVICE_NAME as PIPELINE_SERVICE,
+
+mod wire {
+    include!(concat!(env!("OUT_DIR"), "/pipeline_client.rs"));
+}
+
+use self::wire::{
+    common::commonfb::v_1 as common, controlplane::ynfb::v_1 as fb, pipeline_service_client::PipelineServiceClient,
+    pipeline_service_server::SERVICE_NAME as PIPELINE_SERVICE,
 };
 
 fn client(channel: LayeredChannel) -> PipelineServiceClient<LayeredChannel> {
@@ -75,11 +81,44 @@ pub struct UpdateCmd {
     pub functions: Vec<String>,
 }
 
+impl UpdateCmd {
+    fn pack<'a>(&self, builder: &mut FlatBufferBuilder<'a>) -> WIPOffset<fb::Pipeline<'a>> {
+        let id = pipeline_id(builder, &self.name);
+        let functions: Vec<_> = self
+            .functions
+            .iter()
+            .map(|name| {
+                let name = builder.create_string(name);
+                common::FunctionId::create(builder, &common::FunctionIdArgs { name: Some(name) })
+            })
+            .collect();
+        let functions = builder.create_vector(&functions);
+        fb::Pipeline::create(
+            builder,
+            &fb::PipelineArgs {
+                id: Some(id),
+                functions: Some(functions),
+            },
+        )
+    }
+}
+
 #[derive(Debug, Clone, Parser)]
 pub struct DeleteCmd {
     /// Pipeline name.
     #[arg(long, short = 'n', add = ArgValueCandidates::new(pipeline_candidates))]
     pub name: String,
+}
+
+fn list_request() -> FlatRequest<fb::ListPipelinesRequest<'static>> {
+    let mut builder = FlatBufferBuilder::new();
+    let root = fb::ListPipelinesRequest::create(&mut builder, &fb::ListPipelinesRequestArgs {});
+    FlatRequest::finish(builder, root)
+}
+
+fn pipeline_id<'a>(builder: &mut FlatBufferBuilder<'a>, name: &str) -> WIPOffset<common::PipelineId<'a>> {
+    let name = builder.create_string(name);
+    common::PipelineId::create(builder, &common::PipelineIdArgs { name: Some(name) })
 }
 
 fn main() -> std::process::ExitCode {
@@ -92,26 +131,55 @@ async fn run(cmd: Cmd) -> Result<(), Error> {
 
     match cmd.mode {
         ModeCmd::List => {
-            let ids = list_pipelines(&mut service, action).await?;
-            let names: Vec<String> = ids.iter().map(|id| id.name.clone()).collect();
+            let response = service
+                .unary_with(
+                    action,
+                    list_request(),
+                    service.not_found(action, "pipeline service"),
+                    async |client, request| client.list(request).await,
+                )
+                .await?;
+            let ids = response.root().ids().unwrap_or_default();
             output::data(
-                || &ids,
-                || display::print_names(&names, format_args!("No pipelines found.")),
+                || ids,
+                || {
+                    display::print_names(
+                        ids.iter().map(|id| id.name().unwrap_or_default()),
+                        format_args!("No pipelines found."),
+                    )
+                },
             );
         }
-        ModeCmd::Show(show) => {
-            let pipeline = get_pipeline(&mut service, action, &show.name).await?;
+        ModeCmd::Show(ShowCmd { name }) => {
+            let mut builder = FlatBufferBuilder::new();
+            let id = pipeline_id(&mut builder, &name);
+            let root = fb::GetPipelineRequest::create(&mut builder, &fb::GetPipelineRequestArgs { id: Some(id) });
+            let response = service
+                .unary_with(
+                    action,
+                    FlatRequest::finish(builder, root),
+                    service.not_found(action, &format!("pipeline '{name}'")),
+                    async |client, request| client.get(request).await,
+                )
+                .await?;
+            let pipeline = response.root().pipeline().ok_or_else(|| {
+                Error::from_status(
+                    tonic::Status::not_found(format!("pipeline {name} not found")),
+                    action,
+                    service.endpoint(),
+                    PIPELINE_SERVICE,
+                )
+            })?;
             output::data(
-                || &pipeline,
+                || pipeline,
                 || {
                     print!(
                         "{}",
                         serde_yaml::to_string(&pipeline).expect("pipeline YAML serialization must not fail")
                     );
-
-                    if pipeline.functions.is_empty() {
+                    if pipeline.functions().unwrap_or_default().is_empty() {
                         output::empty_with_hint(
-                            format_args!("No functions found for '{}'.", show.name),
+                            format_args!("No functions found for '{name}'."),
                             format_args!(
                                 "create one with 'yanet-cli pipeline update --name <name> --functions <function>'"
                             ),
@@ -121,13 +189,31 @@ async fn run(cmd: Cmd) -> Result<(), Error> {
             );
         }
         ModeCmd::Update(update) => {
-            let name = update.name.clone();
-            update_pipeline(&mut service, action, update).await?;
-            output::success(action, format_args!("Updated pipeline '{name}'."));
+            let mut builder = FlatBufferBuilder::new();
+            let pipeline = update.pack(&mut builder);
+            let root = fb::UpdatePipelineRequest::create(
+                &mut builder,
+                &fb::UpdatePipelineRequestArgs { pipeline: Some(pipeline) },
+            );
+            service
+                .unary(action, FlatRequest::finish(builder, root), async |client, request| {
+                    client.update(request).await
+                })
+                .await?;
+            output::success(action, format_args!("Updated pipeline '{}'.", update.name));
         }
-        ModeCmd::Delete(delete) => {
-            let name = delete.name.clone();
-            delete_pipeline(&mut service, action, delete).await?;
+        ModeCmd::Delete(DeleteCmd { name }) => {
+            let mut builder = FlatBufferBuilder::new();
+            let id = pipeline_id(&mut builder, &name);
+            let root = fb::DeletePipelineRequest::create(&mut builder, &fb::DeletePipelineRequestArgs { id: Some(id) });
+            service
+                .unary_with(
+                    action,
+                    FlatRequest::finish(builder, root),
+                    service.not_found(action, &format!("pipeline '{name}'")),
+                    async |client, request| client.delete(request).await,
+                )
+                .await?;
             output::success(action, format_args!("Deleted pipeline '{name}'."));
         }
     }
@@ -135,97 +221,43 @@ async fn run(cmd: Cmd) -> Result<(), Error> {
     Ok(())
 }
 
-type PipelineService = Service<PipelineServiceClient<LayeredChannel>>;
-
-async fn list_pipelines(service: &mut PipelineService, action: &'static str) -> Result<Vec<PipelineId>, Error> {
-    let response = service
-        .unary_with(
-            action,
-            ListPipelinesRequest {},
-            service.not_found(action, "pipeline service"),
-            async |client, request| client.list(request).await,
-        )
-        .await?;
-
-    Ok(response.ids)
-}
-
-async fn get_pipeline(service: &mut PipelineService, action: &'static str, name: &str) -> Result<Pipeline, Error> {
-    let request = GetPipelineRequest {
-        id: Some(PipelineId { name: name.to_string() }),
-    };
-    let response = service
-        .unary_with(
-            action,
-            request,
-            service.not_found(action, &format!("pipeline '{name}'")),
-            async |client, request| client.get(request).await,
-        )
-        .await?;
-
-    let pipeline = response.pipeline.ok_or_else(|| {
-        Error::from_status(
-            tonic::Status::not_found(format!("pipeline {name} not found")),
-            action,
-            service.endpoint(),
-            PIPELINE_SERVICE,
-        )
-    })?;
-
-    Ok(pipeline)
-}
-
-async fn update_pipeline(service: &mut PipelineService, action: &'static str, cmd: UpdateCmd) -> Result<(), Error> {
-    let pipeline_name = cmd.name;
-    let request = UpdatePipelineRequest {
-        pipeline: Some(Pipeline {
-            id: Some(PipelineId { name: pipeline_name.clone() }),
-            functions: cmd
-                .functions
-                .into_iter()
-                .map(|m| FunctionId { name: m.to_string() })
-                .collect(),
-        }),
-    };
-
-    // Update is an upsert, so a referenced function the live configuration
-    // cannot resolve is a failed precondition, never a missing pipeline.
-    //
-    // The backend message is kept verbatim.
-    service
-        .unary(action, request, async |client, request| client.update(request).await)
-        .await?;
-
-    Ok(())
-}
-
-async fn delete_pipeline(service: &mut PipelineService, action: &'static str, cmd: DeleteCmd) -> Result<(), Error> {
-    let request = DeletePipelineRequest {
-        id: Some(PipelineId { name: cmd.name }),
-    };
-
-    let name = request.id.as_ref().expect("pipeline id").name.clone();
-    service
-        .unary_with(
-            action,
-            request,
-            service.not_found(action, &format!("pipeline '{name}'")),
-            async |client, request| client.delete(request).await,
-        )
-        .await?;
-
-    Ok(())
-}
-
 fn pipeline_candidates() -> Vec<CompletionCandidate> {
     completion::candidates(Cmd::command, client, async move |mut client| {
-        Ok(client
-            .list(ListPipelinesRequest {})
-            .await?
-            .into_inner()
-            .ids
-            .into_iter()
-            .map(|id| id.name)
+        let response = client.list(list_request()).await?.into_inner();
+        Ok(response
+            .root()
+            .ids()
+            .unwrap_or_default()
+            .iter()
+            .map(|id| id.name().unwrap_or_default().to_owned())
             .collect())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn test_pipeline_json_preserves_empty_and_ordered_repeated_functions() {
+        for (functions, expected) in [
+            (vec![], json!([])),
+            (
+                vec!["z".into(), "a".into(), "z".into()],
+                json!([{"name":"z"},{"name":"a"},{"name":"z"}]),
+            ),
+        ] {
+            let update = UpdateCmd { name: "main".into(), functions };
+            let mut builder = FlatBufferBuilder::new();
+            let root = update.pack(&mut builder);
+            builder.finish_minimal(root);
+            let pipeline = flatbuffers::root::<fb::Pipeline>(builder.finished_data()).unwrap();
+            assert_eq!(
+                json!({"id":{"name":"main"},"functions":expected}),
+                serde_json::to_value(pipeline).unwrap()
+            );
+        }
+    }
 }

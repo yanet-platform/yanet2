@@ -1,7 +1,6 @@
 import { useState, useCallback, useEffect, useRef } from 'react';
-import { API } from '@yanet/core/api';
+import { API, pipelineNames } from '@yanet/core/api';
 import type { DeviceType } from '@yanet/core/api/devices';
-import type { PipelineId } from '@yanet/core/api/pipelines';
 import type { DeviceInfo } from '@yanet/core/api/inspect';
 import { deviceTypeManifest } from '@yanet/core/registry';
 import { toaster } from '@yanet/core/utils';
@@ -15,7 +14,7 @@ export interface UseDeviceDataResult {
     createDevice: (name: string, type: DeviceType) => void;
     updateDevice: (deviceName: string, updates: Partial<LocalDevice>) => void;
     saveDevice: (device: LocalDevice) => Promise<boolean>;
-    loadPipelineList: () => Promise<PipelineId[]>;
+    loadPipelineList: () => Promise<string[]>;
     loadDeviceExt: (device: LocalDevice) => Promise<void>;
     getServerDevice: (name: string) => LocalDevice | null;
 }
@@ -210,10 +209,9 @@ export const useDeviceData = (): UseDeviceDataResult => {
         }
     }, []);
 
-    const loadPipelineList = useCallback(async (): Promise<PipelineId[]> => {
+    const loadPipelineList = useCallback(async (): Promise<string[]> => {
         try {
-            const response = await API.pipelines.list({});
-            return response.ids || [];
+            return pipelineNames(await API.pipelines.list()).filter(Boolean);
         } catch (err) {
             toaster.error('pipeline-list-error', 'Failed to load pipeline list', err);
             return [];

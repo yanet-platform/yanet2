@@ -14,7 +14,6 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	plainpb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
@@ -159,18 +158,25 @@ func (m Modules) Dump(ctx context.Context, connection grpc.ClientConnInterface, 
 		}
 	}
 
+	pipelines := ynfb.NewPipelineServiceClient(connection)
 	for pipeline := range instance.AllPipelines() {
 		name := string(pipeline.Name())
-		if _, err := capture(ctx, writer, progress, Entry{
+		if err := captureBinary(Entry{
 			Kind:    KindPipeline,
 			Path:    ObjectPath(KindPipeline, "", name),
 			Name:    name,
-			Service: ynpb.PipelineService_ServiceDesc.ServiceName,
+			Service: ynfb.PipelineService_ServiceDesc.ServiceName,
 			Method:  "Get",
-		}, func(ctx context.Context) (proto.Message, error) {
-			return ynpb.NewPipelineServiceClient(connection).Get(ctx, &ynpb.GetPipelineRequest{
-				Id: &commonpb.PipelineId{Name: name},
-			})
+		}, func(ctx context.Context) ([]byte, error) {
+			response, err := pipelines.Get(ctx, ynfb.NewGetPipelineRequest(name))
+			if err != nil {
+				return nil, err
+			}
+			definition := response.Pipeline(nil)
+			if definition == nil || definition.Id(nil) == nil || string(definition.Id(nil).Name()) != name {
+				return nil, fmt.Errorf("expected pipeline %q", name)
+			}
+			return response.Table().Bytes, nil
 		}); err != nil {
 			problems = append(problems, err.Error())
 		}

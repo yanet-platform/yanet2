@@ -4,22 +4,9 @@ import (
 	"fmt"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	"github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
 	"github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanpb/v1"
 )
-
-func pipelineToProto(p PipelineConfig) *ynpb.Pipeline {
-	functions := make([]*commonpb.FunctionId, len(p.Functions))
-	for idx, name := range p.Functions {
-		functions[idx] = &commonpb.FunctionId{Name: name}
-	}
-
-	return &ynpb.Pipeline{
-		Id:        &commonpb.PipelineId{Name: p.Name},
-		Functions: functions,
-	}
-}
 
 func plainDeviceToProto(d DeviceConfig) *plainpb.UpdateDevicePlainRequest {
 	return &plainpb.UpdateDevicePlainRequest{

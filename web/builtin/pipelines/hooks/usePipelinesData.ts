@@ -1,5 +1,5 @@
 import { useCallback } from 'react';
-import { API, functionNames } from '@yanet/core/api';
+import { API, functionNames, pipelineNames } from '@yanet/core/api';
 import { toaster } from '@yanet/core/utils';
 import type { Pipeline, PipelinesAction } from '../types';
 import { pipelinesReducer, initialState } from '../reducer';
@@ -27,16 +27,11 @@ export const usePipelinesData = (): UsePipelinesDataResult => {
     const store = useEditableEntityStore({
         reducer: pipelinesReducer,
         initialState,
-        api: {
-            list: () => API.pipelines.list({}),
-            get: name => API.pipelines.get({ id: { name } }),
-            update: API.pipelines.update,
-            delete: name => API.pipelines.delete({ id: { name } }),
-        },
-        getNames: resp => (resp.ids ?? []).map(id => id.name ?? ''),
-        apiToLocal: resp => resp.pipeline && apiToLocal(resp.pipeline),
-        localToApi: pl => ({ pipeline: localToApi(pl) }),
-        makeCreateRequest: name => ({ pipeline: { id: { name }, functions: [] } }),
+        api: API.pipelines,
+        getNames: pipelineNames,
+        apiToLocal,
+        localToApi,
+        makeCreateRequest: name => ({ name, functions: [] }),
         toastPrefix: 'pl',
         entityLabel: 'Pipeline',
     });

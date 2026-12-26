@@ -9,7 +9,6 @@ import (
 
 	"github.com/c2h5oh/datasize"
 	flatbuffers "github.com/google/flatbuffers/go"
-	"github.com/google/go-cmp/cmp"
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/require"
@@ -19,10 +18,8 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
-	"google.golang.org/protobuf/testing/protocmp"
 
 	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
@@ -33,7 +30,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 )
 
@@ -130,7 +126,7 @@ func functionDefinition(name string) *ynfb.FunctionT {
 type serviceTopology struct {
 	Dataplane *nativetest.Dataplane
 	Function  *builtin.Function
-	Pipeline  *builtin.Pipeline
+	Pipeline  *ynfb.PipelineServiceClient
 }
 
 // newServiceTopology publishes both topology levels through their services.
@@ -153,15 +149,15 @@ func newServiceTopology(t *testing.T) *serviceTopology {
 	deliver := cpconfig.WithDelivery(dataplane.Deliver)
 	require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{module}, deliver))
 	functions := builtin.NewFunction(instance, builtin.WithFunctionDelivery(dataplane.Deliver))
-	pipelines := builtin.NewPipeline(instance, builtin.WithPipelineDelivery(dataplane.Deliver))
+	pipelines := ynfb.NewPipelineServiceClient(topologyClient(t, dataplane))
 	_, err = functions.Update(t.Context(), ynfb.NewFunctionUpdate(forwardingFunction()))
 	require.NoError(t, err)
-	for _, pipeline := range []*ynpb.Pipeline{
-		{Id: &commonpb.PipelineId{Name: "live"}, Functions: []*commonpb.FunctionId{{Name: "live"}}},
-		{Id: &commonpb.PipelineId{Name: "empty"}},
-		{Id: &commonpb.PipelineId{Name: "empty_output"}},
+	for _, request := range []*xgrpc.FlatBuffer[ynfb.UpdatePipelineRequest]{
+		ynfb.NewUpdatePipelineRequest("live", []string{"live"}),
+		ynfb.NewUpdatePipelineRequest("empty", nil),
+		ynfb.NewUpdatePipelineRequest("empty_output", nil),
 	} {
-		_, err := pipelines.Update(t.Context(), &ynpb.UpdatePipelineRequest{Pipeline: pipeline})
+		_, err := pipelines.Update(t.Context(), request)
 		require.NoError(t, err)
 	}
 	var devices []*layout.CpDevice
@@ -520,20 +516,16 @@ func Test_Function_LiveTopology_PreservesForwarding(t *testing.T) {
 func Test_Function_Delete_IdlePipelineAllowsMissingChild(t *testing.T) {
 	dataplane := newTopologyDataplane(t)
 	functions := builtin.NewFunction(dataplane.Instance(), builtin.WithFunctionDelivery(dataplane.Deliver))
-	pipelines := builtin.NewPipeline(dataplane.Instance(), builtin.WithPipelineDelivery(dataplane.Deliver))
+	pipelines := ynfb.NewPipelineServiceClient(topologyClient(t, dataplane))
 	_, err := functions.Update(t.Context(), ynfb.NewFunctionUpdate(functionDefinition("idle")))
 	require.NoError(t, err)
-	pipeline := &ynpb.Pipeline{
-		Id:        &commonpb.PipelineId{Name: "idle"},
-		Functions: []*commonpb.FunctionId{{Name: "idle"}},
-	}
-	_, err = pipelines.Update(t.Context(), &ynpb.UpdatePipelineRequest{Pipeline: pipeline})
+	_, err = pipelines.Update(t.Context(), ynfb.NewUpdatePipelineRequest("idle", []string{"idle"}))
 	require.NoError(t, err)
 
 	_, err = functions.Delete(t.Context(), fbtest.Receive(deleteFunctionRequest(&commonfb.FunctionIdT{Name: "idle"})))
 	require.NoError(t, err)
-	response, err := pipelines.Get(t.Context(), &ynpb.GetPipelineRequest{Id: pipeline.Id})
+	response, err := pipelines.Get(t.Context(), ynfb.NewGetPipelineRequest("idle"))
 	require.NoError(t, err)
-	require.Empty(t, cmp.Diff(pipeline, response.GetPipeline(), protocmp.Transform()))
+	require.True(t, pipelineMatches(response.Pipeline(nil), "idle", "idle"))
 	require.Empty(t, dataplane.Instance().Agents())
 }

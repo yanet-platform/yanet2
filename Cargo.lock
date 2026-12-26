@@ -3034,11 +3034,13 @@ version = "0.8.0"
 dependencies = [
  "clap",
  "clap_complete",
+ "flatbuffers 26.12.11",
+ "serde",
+ "serde_json",
  "serde_yaml",
  "tonic",
  "yanet-cli",
- "yanet-commonpb",
- "yanet-ynpb",
+ "yanet-cli-build",
 ]
 
 [[package]]
@@ -3195,7 +3197,6 @@ dependencies = [
  "tonic",
  "yanet-cli-build",
  "yanet-cli-rpc",
- "yanet-commonpb",
 ]
 
 [[package]]
