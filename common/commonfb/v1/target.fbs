@@ -1,0 +1,10 @@
+namespace common.commonfb.v1;
+
+table ModuleId {
+  type:string;
+  name:string;
+}
+
+table FunctionId {
+  name:string;
+}

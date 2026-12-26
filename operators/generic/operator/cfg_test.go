@@ -129,9 +129,9 @@ chains:
 	require.False(t, function.IgnorePdump)
 }
 
-// Test_FunctionConfig_ConvertsToProto verifies that a spelled function
-// converts into the whole ynpb.Function.
-func Test_FunctionConfig_ConvertsToProto(t *testing.T) {
+// Test_FunctionConfig_AsFunction verifies that a spelled function
+// retains its chain weight, order and module identity.
+func Test_FunctionConfig_AsFunction(t *testing.T) {
 	raw := `
 name: fn:decap
 chains:
@@ -146,14 +146,14 @@ chains:
 	require.NoError(t, xcfg.Decode([]byte(raw), &function))
 
 	decoded := function.AsFunction()
-	require.Equal(t, "fn:decap", decoded.GetId().GetName())
-	require.Len(t, decoded.GetChains(), 1)
-	require.Equal(t, uint64(2), decoded.GetChains()[0].GetWeight())
-	chain := decoded.GetChains()[0].GetChain()
-	require.Equal(t, "default", chain.GetName())
-	require.Len(t, chain.GetModules(), 1)
-	require.Equal(t, "decap", chain.GetModules()[0].GetType())
-	require.Equal(t, "decap0", chain.GetModules()[0].GetName())
+	require.Equal(t, "fn:decap", decoded.Id.Name)
+	require.Len(t, decoded.Chains, 1)
+	require.Equal(t, uint64(2), decoded.Chains[0].Weight)
+	chain := decoded.Chains[0].Chain
+	require.Equal(t, "default", chain.Name)
+	require.Len(t, chain.Modules, 1)
+	require.Equal(t, "decap", chain.Modules[0].Type)
+	require.Equal(t, "decap0", chain.Modules[0].Name)
 }
 
 // Test_FunctionConfig_RejectsOmittedChainWeight verifies that a chains
@@ -189,7 +189,7 @@ chains:
 `
 	var function operator.FunctionConfig
 	require.NoError(t, xcfg.Decode([]byte(raw), &function))
-	require.Equal(t, uint64(0), function.AsFunction().GetChains()[0].GetWeight())
+	require.Equal(t, uint64(0), function.AsFunction().Chains[0].Weight)
 }
 
 // Test_Config_UnknownFunctionKeyIsCaught verifies that the known-keys walk

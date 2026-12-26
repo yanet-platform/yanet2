@@ -5,7 +5,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         "../../..",
         &[
             "controlplane/ynpb/v1/device.proto",
-            "controlplane/ynpb/v1/function.proto",
             "controlplane/ynpb/v1/pipeline.proto",
         ],
     )

@@ -4,12 +4,11 @@ import { useSparklineHistory, LaneDrawerShell, DrawerAction, DrawerCounterSectio
 import { CloseIcon, TrashIcon } from '../../_shared/icons';
 import { ConfirmDialog } from '@yanet/core/components';
 import type { InterpolatedCounterData } from '@yanet/core/hooks';
-import type { FunctionId } from '@yanet/core/api/pipelines';
 
 interface DrawerProps {
     ref_: FunctionRef;
     counter?: InterpolatedCounterData;
-    loadFunctionList: () => Promise<FunctionId[]>;
+    loadFunctionList: () => Promise<string[]>;
     onClose: () => void;
     onChangeFunction: (name: string) => void;
     onRemove: () => void;
@@ -28,7 +27,7 @@ export const Drawer: React.FC<DrawerProps> = ({
     onRemove,
 }) => {
     const [confirmRemove, setConfirmRemove] = useState(false);
-    const [functionList, setFunctionList] = useState<FunctionId[]>([]);
+    const [functionList, setFunctionList] = useState<string[]>([]);
     const [listLoading, setListLoading] = useState(true);
 
     const sparklineData = useSparklineHistory(ref_.id, counter?.pps ?? 0);
@@ -89,8 +88,8 @@ export const Drawer: React.FC<DrawerProps> = ({
                             {!ref_.name && (
                                 <option value="">(unset)</option>
                             )}
-                            {functionList.map(fn => (
-                                <option key={fn.name} value={fn.name ?? ''}>{fn.name}</option>
+                            {functionList.map(name => (
+                                <option key={name} value={name}>{name}</option>
                             ))}
                         </select>
                     )}

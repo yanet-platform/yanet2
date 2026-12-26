@@ -4,11 +4,6 @@ package common.commonpb.v1;
 
 option go_package = "github.com/yanet-platform/yanet2/common/commonpb/v1;commonpb";
 
-message ModuleId {
-  string type = 1;
-  string name = 2;
-}
-
 message FunctionId { string name = 1; }
 
 message PipelineId { string name = 1; }

@@ -17,6 +17,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
@@ -41,11 +42,19 @@ func (m *fakeInspect) Inspect(ctx context.Context, request *ynfb.InspectRequest)
 
 // fakeFunctions returns one function, named as it is asked.
 type fakeFunctions struct {
-	ynpb.UnimplementedFunctionServiceServer
+	ynfb.UnimplementedFunctionServiceServer
 }
 
-func (m *fakeFunctions) Get(ctx context.Context, request *ynpb.GetFunctionRequest) (*ynpb.GetFunctionResponse, error) {
-	return &ynpb.GetFunctionResponse{Function: &ynpb.Function{Id: request.GetId()}}, nil
+func (m *fakeFunctions) Get(
+	ctx context.Context,
+	request *ynfb.GetFunctionRequest,
+) (*xgrpc.FlatBuffer[ynfb.GetFunctionResponse], error) {
+	builder := flatbuffers.NewBuilder(128)
+	response := ynfb.GetFunctionResponseT{
+		Function: &ynfb.FunctionT{Id: &commonfb.FunctionIdT{Name: string(request.Id(nil).Name())}},
+	}
+	builder.Finish(response.Pack(builder))
+	return xgrpc.TakeFlatBuffer[ynfb.GetFunctionResponse](builder), nil
 }
 
 // fakeForward returns the forwarding configuration it is asked
@@ -170,7 +179,7 @@ func dialFake(
 		func(server *grpc.Server) {
 			ynfb.RegisterInspectServiceServer(server, &fakeInspect{response: inspected})
 		},
-		func(server *grpc.Server) { ynpb.RegisterFunctionServiceServer(server, &fakeFunctions{}) },
+		func(server *grpc.Server) { ynfb.RegisterFunctionServiceServer(server, &fakeFunctions{}) },
 		func(server *grpc.Server) { plainpb.RegisterDevicePlainServiceServer(server, &fakePorts{}) },
 		func(server *grpc.Server) {
 			ynpb.RegisterDeviceServiceServer(server, &fakeRegistries{})
@@ -283,7 +292,7 @@ func Test_Dump_RecordsWhatItCouldNotRead(t *testing.T) {
 
 	// What the gateway does serve is captured, before the refused read
 	// and after it.
-	require.Equal(t, "fn:route", snapshot.Functions[0].GetId().GetName())
+	require.Equal(t, "fn:route", string(snapshot.Functions[0].Function(nil).Id(nil).Name()))
 	require.Len(t, snapshot.Devices, 1)
 }
 

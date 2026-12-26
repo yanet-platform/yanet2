@@ -3,41 +3,31 @@ import { toaster } from '@yanet/core/utils';
 import type { EntityState, BaseEntityAction } from './reducer';
 
 /** API surface required by the generic store. */
-export interface EntityStoreApi<I, L, G> {
+export interface EntityStoreApi<L, G, U> {
     /** List all entity ids. */
-    list: (req: Record<string, never>) => Promise<L>;
+    list: () => Promise<L>;
     /** Fetch a single entity by id. */
-    get: (req: { id: I }) => Promise<G>;
+    get: (name: string) => Promise<G>;
     /** Create or update an entity. */
-    update: (req: Record<string, unknown>) => Promise<unknown>;
+    update: (request: U) => Promise<unknown>;
     /** Delete an entity by id. */
-    delete: (req: { id: I }) => Promise<unknown>;
+    delete: (name: string) => Promise<unknown>;
 }
 
 /** Configuration passed to useEditableEntityStore. */
-export interface EditableEntityStoreConfig<T, W, I, L, G, A> {
+export interface EditableEntityStoreConfig<T, L, G, U, A> {
     /** Reducer that handles both module-specific actions and base entity actions. */
     reducer: (state: EntityState<T>, action: A | BaseEntityAction<T>) => EntityState<T>;
     /** Initial state value. */
     initialState: EntityState<T>;
     /** API module for CRUD operations. */
-    api: EntityStoreApi<I, L, G>;
-    /** Extract entity ids from a list response. */
-    getIds: (resp: L) => I[];
-    /** Extract entity name/key from an id object. */
-    idName: (id: I) => string;
-    /** Extract entity from a get response (may be undefined when not found). */
-    getEntity: (resp: G) => W | undefined;
-    /** Convert API entity to local form. */
-    apiToLocal: (api: W) => T;
-    /** Convert local entity to API form for update. */
-    localToApi: (local: T) => W;
-    /** Build an update request body from the API entity. */
-    makeUpdateRequest: (api: W) => Record<string, unknown>;
-    /** Build a delete request body from the entity name. */
-    makeDeleteRequest: (name: string) => { id: I };
-    /** Build the empty create request body (used for new entity creation). */
-    makeCreateRequest: (name: string) => Record<string, unknown>;
+    api: EntityStoreApi<L, G, U>;
+    /** Entity names in the order returned by the service. */
+    getNames: (response: L) => string[];
+    /** A missing entity leaves the local copy unchanged. */
+    apiToLocal: (response: G) => T | undefined;
+    localToApi: (local: T) => U;
+    makeCreateRequest: (name: string) => U;
     /** Toast key prefix (e.g. "fn-ng" or "pl"). */
     toastPrefix: string;
     /** Human-readable entity label (e.g. "Function" or "Pipeline"). */
@@ -63,8 +53,8 @@ export interface EditableEntityStoreResult<T, A> {
  * Manages list-load, parallel-get, and CRUD operations, delegating
  * state shape to the provided reducer.
  */
-export const useEditableEntityStore = <T, W, I, L, G, A>(
-    config: EditableEntityStoreConfig<T, W, I, L, G, A>,
+export const useEditableEntityStore = <T, L, G, U, A>(
+    config: EditableEntityStoreConfig<T, L, G, U, A>,
 ): EditableEntityStoreResult<T, A> => {
     const configRef = useRef(config);
     configRef.current = config;
@@ -86,30 +76,22 @@ export const useEditableEntityStore = <T, W, I, L, G, A>(
     }, []);
 
     const load = useCallback(async (): Promise<void> => {
-        const { api, getIds, idName, getEntity, apiToLocal, toastPrefix, entityLabel } = configRef.current;
+        const { api, getNames, apiToLocal, toastPrefix, entityLabel } = configRef.current;
         setLoading(true);
         try {
-            const listResp = await api.list({} as Record<string, never>);
-            const ids = getIds(listResp);
-            const names = ids.map(id => idName(id)).filter(Boolean);
+            const names = getNames(await api.list()).filter(Boolean);
             setEntityIds(names);
 
-            await Promise.all(ids.map(async (entityId) => {
+            await Promise.all(names.map(async (id) => {
                 try {
-                    const resp = await api.get({ id: entityId });
-                    const apiEntity = getEntity(resp);
-                    if (apiEntity) {
-                        const local = apiToLocal(apiEntity);
-                        rawDispatch({
-                            type: 'LOAD_ENTITY',
-                            entity: local,
-                            id: idName(entityId),
-                        } as BaseEntityAction<T>);
+                    const entity = apiToLocal(await api.get(id));
+                    if (entity !== undefined) {
+                        rawDispatch({ type: 'LOAD_ENTITY', entity, id } as BaseEntityAction<T>);
                     }
                 } catch (err) {
                     toaster.error(
                         `${toastPrefix}-load`,
-                        `Failed to load ${entityLabel.toLowerCase()} ${idName(entityId)}`,
+                        `Failed to load ${entityLabel.toLowerCase()} ${id}`,
                         err,
                     );
                 }
@@ -126,23 +108,18 @@ export const useEditableEntityStore = <T, W, I, L, G, A>(
     }, [load]);
 
     const save = useCallback(async (id: string): Promise<void> => {
-        const { api, makeUpdateRequest, localToApi, getEntity, apiToLocal, toastPrefix, entityLabel } = configRef.current;
+        const { api, localToApi, apiToLocal, toastPrefix, entityLabel } = configRef.current;
         const entity = stateRef.current.local[id];
         if (!entity) {
             return;
         }
         try {
-            await api.update(makeUpdateRequest(localToApi(entity)));
+            await api.update(localToApi(entity));
             // Fetch the server-authoritative state after save so LOAD_ENTITY
             // reflects any normalisation the backend may have applied.
-            const makeDeleteRequest = configRef.current.makeDeleteRequest;
             let serverEntity: T | undefined;
             try {
-                const resp = await api.get({ id: makeDeleteRequest(id).id });
-                const wire = getEntity(resp);
-                if (wire !== undefined) {
-                    serverEntity = apiToLocal(wire);
-                }
+                serverEntity = apiToLocal(await api.get(id));
             } catch {
                 // Fall back to the local entity so save still clears dirty.
             }
@@ -188,9 +165,9 @@ export const useEditableEntityStore = <T, W, I, L, G, A>(
     }, [load]);
 
     const remove = useCallback(async (id: string): Promise<boolean> => {
-        const { api, makeDeleteRequest, toastPrefix, entityLabel } = configRef.current;
+        const { api, toastPrefix, entityLabel } = configRef.current;
         try {
-            await api.delete(makeDeleteRequest(id));
+            await api.delete(id);
             rawDispatch({ type: 'REMOVE_ENTITY', id } as BaseEntityAction<T>);
             setEntityIds(prev => prev.filter(eid => eid !== id));
             toaster.success(`${toastPrefix}-delete-${id}`, `${entityLabel} "${id}" deleted.`);

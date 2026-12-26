@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
@@ -62,6 +63,39 @@ func Test_Load_RejectsInvalidWorkers(t *testing.T) {
 			require.NoError(t, os.WriteFile(path, tc.data, 0o600))
 			loaded, err := yanetsnap.Load(snapshot.Dir)
 			require.ErrorContains(t, err, "workers.fb")
+			require.Nil(t, loaded)
+		})
+	}
+}
+
+// Test_Load_RejectsInvalidFunction verifies that a corrupt or misnamed file
+// cannot replace a different function during replay.
+func Test_Load_RejectsInvalidFunction(t *testing.T) {
+	snapshot, problems := captureFrom(t, &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
+		Functions: []*ynfb.FunctionInfoT{{Name: "edge"}},
+	}})
+	require.Empty(t, problems)
+	path := filepath.Join(snapshot.Dir, "functions/edge.fb")
+	image, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Len(t, snapshot.Functions, 1)
+	require.Equal(t, image, snapshot.Functions[0].Table().Bytes)
+
+	renamed := ynfb.NewFunctionUpdate(&ynfb.FunctionT{Id: &commonfb.FunctionIdT{Name: "other"}})
+	for _, tc := range []struct {
+		name    string
+		data    []byte
+		message string
+	}{
+		{"truncated response", image[:len(image)/2], "invalid function FlatBuffer"},
+		{"protobuf document", []byte(`{"function":{"id":{"name":"edge"}}}`), "invalid function FlatBuffer"},
+		{"missing function", ynfb.NewFunctionUpdate(nil).Table().Bytes, "function is required"},
+		{"different name", renamed.Table().Bytes, `expected "edge"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, os.WriteFile(path, tc.data, 0o600))
+			loaded, err := yanetsnap.Load(snapshot.Dir)
+			require.ErrorContains(t, err, tc.message)
 			require.Nil(t, loaded)
 		})
 	}
@@ -190,8 +224,8 @@ func Test_ObjectPath_KeepsEveryNameAFileOfItsOwn(t *testing.T) {
 			"name %q always maps to one file", name)
 	}
 	// A name that is a file name already keeps its spelling.
-	require.Equal(t, "functions/fn:a_b.json", yanetsnap.ObjectPath(yanetsnap.KindFunction, "", "fn:a_b"))
-	require.Equal(t, "functions/acl0.json", yanetsnap.ObjectPath(yanetsnap.KindFunction, "", "acl0"))
+	require.Equal(t, "functions/fn:a_b.fb", yanetsnap.ObjectPath(yanetsnap.KindFunction, "", "fn:a_b"))
+	require.Equal(t, "functions/acl0.fb", yanetsnap.ObjectPath(yanetsnap.KindFunction, "", "acl0"))
 }
 
 // Test_ObjectPath_KeepsTheEscapeOfANameFromThatName verifies that a name

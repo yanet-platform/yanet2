@@ -3,6 +3,7 @@ package operator_test
 import (
 	"context"
 	"errors"
+	"maps"
 	"net"
 	"sync"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/operator"
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
@@ -33,7 +35,7 @@ type fakeGateway struct {
 
 	mu        sync.Mutex
 	pipelines []*ynpb.UpdatePipelineRequest
-	functions map[string]*ynpb.Function
+	functions map[string]*ynfb.Function
 }
 
 func (m *fakeGateway) Register(
@@ -62,58 +64,54 @@ func (m *pipelineServer) Update(
 
 // functionServer serves the functions the fake gateway holds.
 type functionServer struct {
-	ynpb.UnimplementedFunctionServiceServer
+	ynfb.UnimplementedFunctionServiceServer
 
 	gateway *fakeGateway
 }
 
 func (m *functionServer) Get(
 	ctx context.Context,
-	req *ynpb.GetFunctionRequest,
-) (*ynpb.GetFunctionResponse, error) {
+	req *ynfb.GetFunctionRequest,
+) (*xgrpc.FlatBuffer[ynfb.GetFunctionResponse], error) {
 	m.gateway.mu.Lock()
 	defer m.gateway.mu.Unlock()
-	function, ok := m.gateway.functions[req.GetId().GetName()]
+	function, ok := m.gateway.functions[string(req.Id(nil).Name())]
 	if !ok {
 		return nil, status.Error(codes.NotFound, "no such function")
 	}
-	return &ynpb.GetFunctionResponse{Function: function}, nil
+	return xgrpc.WrapFlatBuffer[ynfb.GetFunctionResponse](function.Table().Bytes), nil
 }
 
 func (m *functionServer) Update(
 	ctx context.Context,
-	req *ynpb.UpdateFunctionRequest,
-) (*ynpb.UpdateFunctionResponse, error) {
+	req *ynfb.UpdateFunctionRequest,
+) (*xgrpc.FlatBuffer[ynfb.UpdateFunctionResponse], error) {
 	m.gateway.mu.Lock()
 	defer m.gateway.mu.Unlock()
-	function := proto.Clone(req.GetFunction()).(*ynpb.Function)
-	m.gateway.functions[function.GetId().GetName()] = function
-	return &ynpb.UpdateFunctionResponse{}, nil
+	function := req.Function(nil)
+	m.gateway.functions[string(function.Id(nil).Name())] = function
+	return ynfb.NewUpdateFunctionResponse(), nil
 }
 
 // snapshot returns the pushed pipeline updates and functions under the lock.
-func (m *fakeGateway) snapshot() ([]*ynpb.UpdatePipelineRequest, map[string]*ynpb.Function) {
+func (m *fakeGateway) snapshot() ([]*ynpb.UpdatePipelineRequest, map[string]*ynfb.Function) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	functions := map[string]*ynpb.Function{}
-	for name, function := range m.functions {
-		functions[name] = proto.Clone(function).(*ynpb.Function)
-	}
-	return append([]*ynpb.UpdatePipelineRequest(nil), m.pipelines...), functions
+	return append([]*ynpb.UpdatePipelineRequest(nil), m.pipelines...), maps.Clone(m.functions)
 }
 
 // startFakeGateway serves the fake on a loopback port until the test ends
 // and returns its endpoint.
 func startFakeGateway(t *testing.T) (*fakeGateway, string) {
 	t.Helper()
-	gateway := &fakeGateway{functions: map[string]*ynpb.Function{}}
+	gateway := &fakeGateway{functions: map[string]*ynfb.Function{}}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 
 	server := grpc.NewServer()
 	ynfb.RegisterGatewayServer(server, gateway)
 	ynpb.RegisterPipelineServiceServer(server, &pipelineServer{gateway: gateway})
-	ynpb.RegisterFunctionServiceServer(server, &functionServer{gateway: gateway})
+	ynfb.RegisterFunctionServiceServer(server, &functionServer{gateway: gateway})
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.Stop)
 
@@ -154,12 +152,12 @@ func pipelineTarget(function string) operator.StaticTarget {
 		Request: &ynpb.UpdatePipelineRequest{
 			Pipeline: &ynpb.Pipeline{Id: &commonpb.PipelineId{Name: "main"}},
 		},
-		Function: &ynpb.Function{
-			Id: &commonpb.FunctionId{Name: function},
-			Chains: []*ynpb.FunctionChain{{
-				Chain: &ynpb.Chain{
+		Function: &ynfb.FunctionT{
+			Id: &commonfb.FunctionIdT{Name: function},
+			Chains: []*ynfb.FunctionChainT{{
+				Chain: &ynfb.ChainT{
 					Name:    "default",
-					Modules: []*commonpb.ModuleId{{Type: "forward", Name: "fwd0"}},
+					Modules: []*commonfb.ModuleIdT{{Type: "forward", Name: "fwd0"}},
 				},
 				Weight: 1,
 			}},
@@ -281,7 +279,9 @@ func Test_NewStaticModuleOperator_DetachesMessages(t *testing.T) {
 
 	pipelines, functions := runUntilPushed(t, op, gateway)
 
-	require.Equal(t, uint64(1), functions["fn:one"].GetChains()[0].GetWeight())
+	var chain ynfb.FunctionChain
+	require.True(t, functions["fn:one"].Chains(&chain, 0))
+	require.Equal(t, uint64(1), chain.Weight())
 	require.Equal(t, "main", pipelines[0].GetPipeline().GetId().GetName())
 }
 
@@ -347,7 +347,7 @@ func runUntilPushed(
 	t *testing.T,
 	op operator.Runnable,
 	gateway *fakeGateway,
-) ([]*ynpb.UpdatePipelineRequest, map[string]*ynpb.Function) {
+) ([]*ynpb.UpdatePipelineRequest, map[string]*ynfb.Function) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	var group errgroup.Group
@@ -381,7 +381,7 @@ func Test_StaticModuleOperator_PushesConfigAndFunction(t *testing.T) {
 	for _, pushed := range pipelines {
 		require.True(t, proto.Equal(target.Request, pushed), "got %v", pushed)
 	}
-	require.True(t, proto.Equal(target.Function, functions["fn:one"]), "got %v", functions["fn:one"])
+	require.True(t, ynfb.NewFunctionUpdate(target.Function).Function(nil).Equal(functions["fn:one"]))
 }
 
 // Test_StaticModuleOperator_ReadinessUnderInstanceName verifies that readiness

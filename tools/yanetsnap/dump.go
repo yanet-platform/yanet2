@@ -135,18 +135,25 @@ func (m Modules) Dump(ctx context.Context, connection grpc.ClientConnInterface, 
 		progress(fmt.Sprintf("captured config %s/%s", config.Type(), config.Name()))
 	}
 
+	functions := ynfb.NewFunctionServiceClient(connection)
 	for function := range instance.AllFunctions() {
 		name := string(function.Name())
-		if _, err := capture(ctx, writer, progress, Entry{
+		if err := captureBinary(Entry{
 			Kind:    KindFunction,
 			Path:    ObjectPath(KindFunction, "", name),
 			Name:    name,
-			Service: ynpb.FunctionService_ServiceDesc.ServiceName,
+			Service: ynfb.FunctionService_ServiceDesc.ServiceName,
 			Method:  "Get",
-		}, func(ctx context.Context) (proto.Message, error) {
-			return ynpb.NewFunctionServiceClient(connection).Get(ctx, &ynpb.GetFunctionRequest{
-				Id: &commonpb.FunctionId{Name: name},
-			})
+		}, func(ctx context.Context) ([]byte, error) {
+			response, err := functions.Get(ctx, ynfb.NewGetFunctionRequest(name))
+			if err != nil {
+				return nil, err
+			}
+			definition := response.Function(nil)
+			if definition == nil || definition.Id(nil) == nil || string(definition.Id(nil).Name()) != name {
+				return nil, fmt.Errorf("expected function %q", name)
+			}
+			return response.Table().Bytes, nil
 		}); err != nil {
 			problems = append(problems, err.Error())
 		}

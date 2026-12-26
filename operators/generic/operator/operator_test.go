@@ -29,7 +29,6 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	decappb "github.com/yanet-platform/yanet2/modules/decap/controlplane/decappb/v1"
 	"github.com/yanet-platform/yanet2/operators/generic/operator"
@@ -217,13 +216,13 @@ func Test_NewOperator_RejectsUnreadableDescriptorSet(t *testing.T) {
 // pollingGateway records module requests and holds published functions.
 type pollingGateway struct {
 	ynfb.UnimplementedGatewayServer
-	ynpb.UnimplementedFunctionServiceServer
+	ynfb.UnimplementedFunctionServiceServer
 	decappb.UnimplementedDecapServiceServer
 
 	mu         sync.Mutex
 	requests   []proto.Message
 	aclUpdates []aclUpdate
-	functions  map[string]*ynpb.Function
+	functions  map[string]*ynfb.Function
 	failure    error
 }
 
@@ -235,22 +234,22 @@ func (m *pollingGateway) UpdateConfig(ctx context.Context, req *decappb.UpdateCo
 	return &decappb.UpdateConfigResponse{}, m.Record(req)
 }
 
-func (m *pollingGateway) Get(ctx context.Context, req *ynpb.GetFunctionRequest) (*ynpb.GetFunctionResponse, error) {
+func (m *pollingGateway) Get(ctx context.Context, req *ynfb.GetFunctionRequest) (*xgrpc.FlatBuffer[ynfb.GetFunctionResponse], error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	function, ok := m.functions[req.GetId().GetName()]
+	function, ok := m.functions[string(req.Id(nil).Name())]
 	if !ok {
 		return nil, status.Error(codes.NotFound, "function absent")
 	}
-	return &ynpb.GetFunctionResponse{Function: function}, nil
+	return xgrpc.WrapFlatBuffer[ynfb.GetFunctionResponse](function.Table().Bytes), nil
 }
 
-func (m *pollingGateway) Update(ctx context.Context, req *ynpb.UpdateFunctionRequest) (*ynpb.UpdateFunctionResponse, error) {
+func (m *pollingGateway) Update(ctx context.Context, req *ynfb.UpdateFunctionRequest) (*xgrpc.FlatBuffer[ynfb.UpdateFunctionResponse], error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	function := proto.Clone(req.GetFunction()).(*ynpb.Function)
-	m.functions[function.GetId().GetName()] = function
-	return &ynpb.UpdateFunctionResponse{}, nil
+	function := req.Function(nil)
+	m.functions[string(function.Id(nil).Name())] = function
+	return ynfb.NewUpdateFunctionResponse(), nil
 }
 
 // Record keeps an immutable request even when the gateway refuses the apply.
@@ -319,7 +318,7 @@ func (m *pollingGateway) ACLUpdates() []aclUpdate {
 // startPollingGateway serves linked modules and an optional unlinked schema.
 func startPollingGateway(t *testing.T, files *protoregistry.Files) (*pollingGateway, string) {
 	t.Helper()
-	gateway := &pollingGateway{functions: map[string]*ynpb.Function{}}
+	gateway := &pollingGateway{functions: map[string]*ynfb.Function{}}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	server := grpc.NewServer(grpc.UnknownServiceHandler(func(service any, stream grpc.ServerStream) error {
@@ -340,7 +339,7 @@ func startPollingGateway(t *testing.T, files *protoregistry.Files) (*pollingGate
 		return stream.SendMsg(&emptypb.Empty{})
 	}))
 	ynfb.RegisterGatewayServer(server, gateway)
-	ynpb.RegisterFunctionServiceServer(server, gateway)
+	ynfb.RegisterFunctionServiceServer(server, gateway)
 	decappb.RegisterDecapServiceServer(server, gateway)
 	aclfb.RegisterACLServiceServer(server, aclServer{Gateway: gateway})
 	go func() { _ = server.Serve(listener) }()

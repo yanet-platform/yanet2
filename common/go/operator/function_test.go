@@ -6,70 +6,62 @@ import (
 	"fmt"
 	"testing"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 )
 
 type fakeFunctionClient struct {
-	getResp    *ynpb.GetFunctionResponse
+	getResp    *ynfb.GetFunctionResponseT
 	getErr     error
 	updates    int
-	lastUpdate *ynpb.UpdateFunctionRequest
-}
-
-func (m *fakeFunctionClient) List(
-	_ context.Context,
-	_ *ynpb.ListFunctionsRequest,
-	_ ...grpc.CallOption,
-) (*ynpb.ListFunctionsResponse, error) {
-	return nil, errors.New("not implemented")
+	lastUpdate *ynfb.UpdateFunctionRequest
 }
 
 func (m *fakeFunctionClient) Get(
-	_ context.Context,
-	_ *ynpb.GetFunctionRequest,
-	_ ...grpc.CallOption,
-) (*ynpb.GetFunctionResponse, error) {
-	return m.getResp, m.getErr
+	ctx context.Context,
+	request *xgrpc.FlatBuffer[ynfb.GetFunctionRequest],
+	options ...grpc.CallOption,
+) (*ynfb.GetFunctionResponse, error) {
+	if m.getErr != nil {
+		return nil, m.getErr
+	}
+	builder := flatbuffers.NewBuilder(256)
+	builder.Finish(m.getResp.Pack(builder))
+	return ynfb.GetRootAsGetFunctionResponse(builder.FinishedBytes(), 0), nil
 }
 
 func (m *fakeFunctionClient) Update(
-	_ context.Context,
-	req *ynpb.UpdateFunctionRequest,
-	_ ...grpc.CallOption,
-) (*ynpb.UpdateFunctionResponse, error) {
+	ctx context.Context,
+	request *xgrpc.FlatBuffer[ynfb.UpdateFunctionRequest],
+	options ...grpc.CallOption,
+) (*ynfb.UpdateFunctionResponse, error) {
 	m.updates++
-	m.lastUpdate = req
-	return &ynpb.UpdateFunctionResponse{}, nil
+	m.lastUpdate = fbtest.Receive(request)
+	return fbtest.Receive(ynfb.NewUpdateFunctionResponse()), nil
 }
 
-func (m *fakeFunctionClient) Delete(
-	_ context.Context,
-	_ *ynpb.DeleteFunctionRequest,
-	_ ...grpc.CallOption,
-) (*ynpb.DeleteFunctionResponse, error) {
-	return nil, errors.New("not implemented")
-}
-
-func makeGetResp(modules ...*commonpb.ModuleId) *ynpb.GetFunctionResponse {
-	return &ynpb.GetFunctionResponse{
-		Function: &ynpb.Function{
-			Id: &commonpb.FunctionId{Name: "fn:test"},
-			Chains: []*ynpb.FunctionChain{{
-				Chain:  &ynpb.Chain{Name: "default", Modules: modules},
+// makeGetResp builds a single chain with the supplied modules in order.
+func makeGetResp(modules ...*commonfb.ModuleIdT) *ynfb.GetFunctionResponseT {
+	return &ynfb.GetFunctionResponseT{
+		Function: &ynfb.FunctionT{
+			Id: &commonfb.FunctionIdT{Name: "fn:test"},
+			Chains: []*ynfb.FunctionChainT{{
+				Chain:  &ynfb.ChainT{Name: "default", Modules: modules},
 				Weight: 1,
 			}},
 		},
 	}
 }
 
-var functionActuatorSpecModules = []*commonpb.ModuleId{
+var functionActuatorSpecModules = []*commonfb.ModuleIdT{
 	{
 		Type: "forward",
 		Name: "fwd0",
@@ -78,11 +70,11 @@ var functionActuatorSpecModules = []*commonpb.ModuleId{
 
 // functionActuatorSpec builds the single-chain function the legacy cases
 // publish, one forward module under the default chain.
-func functionActuatorSpec() *ynpb.Function {
-	return &ynpb.Function{
-		Id: &commonpb.FunctionId{Name: "fn:test"},
-		Chains: []*ynpb.FunctionChain{{
-			Chain:  &ynpb.Chain{Name: "default", Modules: functionActuatorSpecModules},
+func functionActuatorSpec() *ynfb.FunctionT {
+	return &ynfb.FunctionT{
+		Id: &commonfb.FunctionIdT{Name: "fn:test"},
+		Chains: []*ynfb.FunctionChainT{{
+			Chain:  &ynfb.ChainT{Name: "default", Modules: functionActuatorSpecModules},
 			Weight: 1,
 		}},
 	}
@@ -91,14 +83,14 @@ func functionActuatorSpec() *ynpb.Function {
 func Test_FunctionActuator_Basic(t *testing.T) {
 	c := &fakeFunctionClient{
 		getResp: makeGetResp(
-			&commonpb.ModuleId{
+			&commonfb.ModuleIdT{
 				Type: "forward",
 				Name: "fwd0",
 			},
 		),
 	}
 
-	err := NewFunctionActuator(c).Apply(t.Context(), functionActuatorSpec())
+	err := NewFunctionActuator(c).Apply(t.Context(), ynfb.NewFunctionUpdate(functionActuatorSpec()))
 	require.NoError(t, err)
 	require.Equal(t, 0, c.updates)
 }
@@ -108,7 +100,7 @@ func Test_FunctionActuator_GetErrorAbortsWithoutUpdateDefaultStrategy(t *testing
 		getErr: errors.New("not found"),
 	}
 
-	err := NewFunctionActuator(c).Apply(t.Context(), functionActuatorSpec())
+	err := NewFunctionActuator(c).Apply(t.Context(), ynfb.NewFunctionUpdate(functionActuatorSpec()))
 	require.Error(t, err)
 	require.Equal(t, 0, c.updates)
 }
@@ -116,18 +108,18 @@ func Test_FunctionActuator_GetErrorAbortsWithoutUpdateDefaultStrategy(t *testing
 func Test_FunctionActuator_PdumpPresentExactStrategyNotSkipped(t *testing.T) {
 	c := &fakeFunctionClient{
 		getResp: makeGetResp(
-			&commonpb.ModuleId{
+			&commonfb.ModuleIdT{
 				Type: "pdump",
 				Name: "pd0",
 			},
-			&commonpb.ModuleId{
+			&commonfb.ModuleIdT{
 				Type: "forward",
 				Name: "fwd0",
 			},
 		),
 	}
 
-	err := NewFunctionActuator(c).Apply(t.Context(), functionActuatorSpec())
+	err := NewFunctionActuator(c).Apply(t.Context(), ynfb.NewFunctionUpdate(functionActuatorSpec()))
 	require.NoError(t, err)
 	require.Equal(t, 1, c.updates)
 }
@@ -137,18 +129,18 @@ func Test_FunctionActuator_GetErrorAbortsWithoutUpdate(t *testing.T) {
 		getErr: errors.New("not found"),
 	}
 
-	err := NewFunctionActuator(c, WithIgnorePDump()).Apply(t.Context(), functionActuatorSpec())
+	err := NewFunctionActuator(c, WithIgnorePDump()).Apply(t.Context(), ynfb.NewFunctionUpdate(functionActuatorSpec()))
 	require.Error(t, err)
 	require.Equal(t, 0, c.updates)
 }
 
 func Test_FunctionActuator_ChainMissingNotSkipped(t *testing.T) {
 	c := &fakeFunctionClient{
-		getResp: &ynpb.GetFunctionResponse{
-			Function: &ynpb.Function{
-				Id: &commonpb.FunctionId{Name: "fn:test"},
-				Chains: []*ynpb.FunctionChain{{
-					Chain: &ynpb.Chain{
+		getResp: &ynfb.GetFunctionResponseT{
+			Function: &ynfb.FunctionT{
+				Id: &commonfb.FunctionIdT{Name: "fn:test"},
+				Chains: []*ynfb.FunctionChainT{{
+					Chain: &ynfb.ChainT{
 						Name:    "other",
 						Modules: functionActuatorSpecModules,
 					},
@@ -158,7 +150,7 @@ func Test_FunctionActuator_ChainMissingNotSkipped(t *testing.T) {
 		},
 	}
 
-	err := NewFunctionActuator(c).Apply(t.Context(), functionActuatorSpec())
+	err := NewFunctionActuator(c).Apply(t.Context(), ynfb.NewFunctionUpdate(functionActuatorSpec()))
 	require.NoError(t, err)
 	require.Equal(t, 1, c.updates)
 }
@@ -166,14 +158,14 @@ func Test_FunctionActuator_ChainMissingNotSkipped(t *testing.T) {
 func Test_FunctionActuator_ChainMatchesExactlyNoPdumpSkipped(t *testing.T) {
 	c := &fakeFunctionClient{
 		getResp: makeGetResp(
-			&commonpb.ModuleId{
+			&commonfb.ModuleIdT{
 				Type: "forward",
 				Name: "fwd0",
 			},
 		),
 	}
 
-	err := NewFunctionActuator(c, WithIgnorePDump()).Apply(t.Context(), functionActuatorSpec())
+	err := NewFunctionActuator(c, WithIgnorePDump()).Apply(t.Context(), ynfb.NewFunctionUpdate(functionActuatorSpec()))
 	require.NoError(t, err)
 	require.Equal(t, 0, c.updates)
 }
@@ -181,22 +173,22 @@ func Test_FunctionActuator_ChainMatchesExactlyNoPdumpSkipped(t *testing.T) {
 func Test_FunctionActuator_PdumpBeforeAndAfterMatchingSurvivorsSkipped(t *testing.T) {
 	c := &fakeFunctionClient{
 		getResp: makeGetResp(
-			&commonpb.ModuleId{
+			&commonfb.ModuleIdT{
 				Type: "pdump",
 				Name: "pd0",
 			},
-			&commonpb.ModuleId{
+			&commonfb.ModuleIdT{
 				Type: "forward",
 				Name: "fwd0",
 			},
-			&commonpb.ModuleId{
+			&commonfb.ModuleIdT{
 				Type: "pdump",
 				Name: "pd1",
 			},
 		),
 	}
 
-	err := NewFunctionActuator(c, WithIgnorePDump()).Apply(t.Context(), functionActuatorSpec())
+	err := NewFunctionActuator(c, WithIgnorePDump()).Apply(t.Context(), ynfb.NewFunctionUpdate(functionActuatorSpec()))
 	require.NoError(t, err)
 	require.Equal(t, 0, c.updates)
 }
@@ -204,44 +196,44 @@ func Test_FunctionActuator_PdumpBeforeAndAfterMatchingSurvivorsSkipped(t *testin
 func Test_FunctionActuator_PdumpBetweenModulesAndAtStartSkipped(t *testing.T) {
 	c := &fakeFunctionClient{
 		getResp: makeGetResp(
-			&commonpb.ModuleId{
+			&commonfb.ModuleIdT{
 				Type: "pdump",
 				Name: "pd0",
 			},
-			&commonpb.ModuleId{
+			&commonfb.ModuleIdT{
 				Type: "forward",
 				Name: "fwd0",
 			},
 		),
 	}
 
-	err := NewFunctionActuator(c, WithIgnorePDump()).Apply(t.Context(), functionActuatorSpec())
+	err := NewFunctionActuator(c, WithIgnorePDump()).Apply(t.Context(), ynfb.NewFunctionUpdate(functionActuatorSpec()))
 	require.NoError(t, err)
 	require.Equal(t, 0, c.updates)
 }
 
 func Test_FunctionActuator_WrongModuleTypeNotSkipped(t *testing.T) {
 	c := &fakeFunctionClient{
-		getResp: makeGetResp(&commonpb.ModuleId{
+		getResp: makeGetResp(&commonfb.ModuleIdT{
 			Type: "route",
 			Name: "fwd0",
 		}),
 	}
 
-	err := NewFunctionActuator(c, WithIgnorePDump()).Apply(t.Context(), functionActuatorSpec())
+	err := NewFunctionActuator(c, WithIgnorePDump()).Apply(t.Context(), ynfb.NewFunctionUpdate(functionActuatorSpec()))
 	require.NoError(t, err)
 	require.Equal(t, 1, c.updates)
 }
 
 func Test_FunctionActuator_CorrectTypeWrongOrderNotSkipped(t *testing.T) {
 	c := &fakeFunctionClient{
-		getResp: &ynpb.GetFunctionResponse{
-			Function: &ynpb.Function{
-				Id: &commonpb.FunctionId{Name: "fn:test"},
-				Chains: []*ynpb.FunctionChain{{
-					Chain: &ynpb.Chain{
+		getResp: &ynfb.GetFunctionResponseT{
+			Function: &ynfb.FunctionT{
+				Id: &commonfb.FunctionIdT{Name: "fn:test"},
+				Chains: []*ynfb.FunctionChainT{{
+					Chain: &ynfb.ChainT{
 						Name: "default",
-						Modules: []*commonpb.ModuleId{
+						Modules: []*commonfb.ModuleIdT{
 							{Type: "forward", Name: "fwd1"},
 							{Type: "forward", Name: "fwd0"},
 						},
@@ -252,7 +244,7 @@ func Test_FunctionActuator_CorrectTypeWrongOrderNotSkipped(t *testing.T) {
 		},
 	}
 
-	err := NewFunctionActuator(c, WithIgnorePDump()).Apply(t.Context(), functionActuatorSpec())
+	err := NewFunctionActuator(c, WithIgnorePDump()).Apply(t.Context(), ynfb.NewFunctionUpdate(functionActuatorSpec()))
 	require.NoError(t, err)
 	require.Equal(t, 1, c.updates)
 }
@@ -260,18 +252,18 @@ func Test_FunctionActuator_CorrectTypeWrongOrderNotSkipped(t *testing.T) {
 func Test_FunctionActuator_ExtraNonPdumpModuleNotSkipped(t *testing.T) {
 	c := &fakeFunctionClient{
 		getResp: makeGetResp(
-			&commonpb.ModuleId{
+			&commonfb.ModuleIdT{
 				Type: "forward",
 				Name: "fwd0",
 			},
-			&commonpb.ModuleId{
+			&commonfb.ModuleIdT{
 				Type: "nat64",
 				Name: "nat0",
 			},
 		),
 	}
 
-	err := NewFunctionActuator(c, WithIgnorePDump()).Apply(t.Context(), functionActuatorSpec())
+	err := NewFunctionActuator(c, WithIgnorePDump()).Apply(t.Context(), ynfb.NewFunctionUpdate(functionActuatorSpec()))
 	require.NoError(t, err)
 	require.Equal(t, 1, c.updates)
 }
@@ -279,14 +271,14 @@ func Test_FunctionActuator_ExtraNonPdumpModuleNotSkipped(t *testing.T) {
 func Test_FunctionActuator_ForwardWithWrongNameNotSkipped(t *testing.T) {
 	c := &fakeFunctionClient{
 		getResp: makeGetResp(
-			&commonpb.ModuleId{
+			&commonfb.ModuleIdT{
 				Type: "forward",
 				Name: "fwd99",
 			},
 		),
 	}
 
-	err := NewFunctionActuator(c, WithIgnorePDump()).Apply(t.Context(), functionActuatorSpec())
+	err := NewFunctionActuator(c, WithIgnorePDump()).Apply(t.Context(), ynfb.NewFunctionUpdate(functionActuatorSpec()))
 	require.NoError(t, err)
 	require.Equal(t, 1, c.updates)
 }
@@ -294,32 +286,32 @@ func Test_FunctionActuator_ForwardWithWrongNameNotSkipped(t *testing.T) {
 func Test_FunctionActuator_PdumpxPrefixNotFilteredNotSkipped(t *testing.T) {
 	c := &fakeFunctionClient{
 		getResp: makeGetResp(
-			&commonpb.ModuleId{
+			&commonfb.ModuleIdT{
 				Type: "pdumpx",
 				Name: "pd0",
 			},
-			&commonpb.ModuleId{
+			&commonfb.ModuleIdT{
 				Type: "forward",
 				Name: "fwd0",
 			},
 		),
 	}
 
-	err := NewFunctionActuator(c, WithIgnorePDump()).Apply(t.Context(), functionActuatorSpec())
+	err := NewFunctionActuator(c, WithIgnorePDump()).Apply(t.Context(), ynfb.NewFunctionUpdate(functionActuatorSpec()))
 	require.NoError(t, err)
 	require.Equal(t, 1, c.updates)
 }
 
 // functionDefinition builds a two-chain definition, one chain holding two
 // modules, so weight, chain set and module order are all in play.
-func functionDefinition() *ynpb.Function {
-	return &ynpb.Function{
-		Id: &commonpb.FunctionId{Name: "fn:acl"},
-		Chains: []*ynpb.FunctionChain{
+func functionDefinition() *ynfb.FunctionT {
+	return &ynfb.FunctionT{
+		Id: &commonfb.FunctionIdT{Name: "fn:acl"},
+		Chains: []*ynfb.FunctionChainT{
 			{
-				Chain: &ynpb.Chain{
+				Chain: &ynfb.ChainT{
 					Name: "default",
-					Modules: []*commonpb.ModuleId{
+					Modules: []*commonfb.ModuleIdT{
 						{Type: "acl", Name: "acl-in"},
 						{Type: "fwstate", Name: "fwstate0"},
 					},
@@ -327,9 +319,9 @@ func functionDefinition() *ynpb.Function {
 				Weight: 3,
 			},
 			{
-				Chain: &ynpb.Chain{
+				Chain: &ynfb.ChainT{
 					Name:    "bypass",
-					Modules: []*commonpb.ModuleId{{Type: "forward", Name: "bypass"}},
+					Modules: []*commonfb.ModuleIdT{{Type: "forward", Name: "bypass"}},
 				},
 				Weight: 1,
 			},
@@ -341,10 +333,10 @@ func functionDefinition() *ynpb.Function {
 // gateway holding the same chains, weights and modules is left alone.
 func Test_FunctionActuator_MatchingDefinitionSkipped(t *testing.T) {
 	c := &fakeFunctionClient{
-		getResp: &ynpb.GetFunctionResponse{Function: functionDefinition()},
+		getResp: &ynfb.GetFunctionResponseT{Function: functionDefinition()},
 	}
 
-	err := NewFunctionActuator(c).Apply(t.Context(), functionDefinition())
+	err := NewFunctionActuator(c).Apply(t.Context(), ynfb.NewFunctionUpdate(functionDefinition()))
 	require.NoError(t, err)
 	require.Equal(t, 0, c.updates)
 }
@@ -355,12 +347,31 @@ func Test_FunctionActuator_ChainOrderMatters(t *testing.T) {
 	reordered := functionDefinition()
 	reordered.Chains[0], reordered.Chains[1] = reordered.Chains[1], reordered.Chains[0]
 	c := &fakeFunctionClient{
-		getResp: &ynpb.GetFunctionResponse{Function: reordered},
+		getResp: &ynfb.GetFunctionResponseT{Function: reordered},
 	}
 
-	err := NewFunctionActuator(c).Apply(t.Context(), functionDefinition())
+	err := NewFunctionActuator(c).Apply(t.Context(), ynfb.NewFunctionUpdate(functionDefinition()))
 	require.NoError(t, err)
 	require.Equal(t, 1, c.updates)
+}
+
+// Test_FunctionActuator_MissingIdentity rejects empty updates before a
+// gateway lookup.
+func Test_FunctionActuator_MissingIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		request *ynfb.UpdateFunctionRequest
+	}{
+		{name: "nil request"},
+		{name: "absent function", request: ynfb.NewFunctionUpdate(nil)},
+		{name: "absent id", request: ynfb.NewFunctionUpdate(&ynfb.FunctionT{})},
+		{name: "empty name", request: ynfb.NewFunctionUpdate(&ynfb.FunctionT{Id: &commonfb.FunctionIdT{}})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := NewFunctionActuator(nil).Apply(t.Context(), tc.request)
+			require.ErrorContains(t, err, "function has no name")
+		})
+	}
 }
 
 // Test_FunctionActuator_RejectsChainlessDefinition verifies that a definition
@@ -370,7 +381,7 @@ func Test_FunctionActuator_RejectsChainlessDefinition(t *testing.T) {
 	definition := functionDefinition()
 	definition.Chains = nil
 
-	err := NewFunctionActuator(c).Apply(t.Context(), definition)
+	err := NewFunctionActuator(c).Apply(t.Context(), ynfb.NewFunctionUpdate(definition))
 
 	require.ErrorContains(t, err, "has no chains")
 	require.Equal(t, 0, c.updates)
@@ -381,47 +392,47 @@ func Test_FunctionActuator_RejectsChainlessDefinition(t *testing.T) {
 func Test_FunctionActuator_Drift(t *testing.T) {
 	cases := []struct {
 		name  string
-		drift func(current *ynpb.Function)
+		drift func(current *ynfb.FunctionT)
 	}{
 		{
 			name:  "weight changed",
-			drift: func(current *ynpb.Function) { current.Chains[0].Weight = 1 },
+			drift: func(current *ynfb.FunctionT) { current.Chains[0].Weight = 1 },
 		},
 		{
 			name: "extra chain",
-			drift: func(current *ynpb.Function) {
-				current.Chains = append(current.Chains, &ynpb.FunctionChain{
-					Chain:  &ynpb.Chain{Name: "extra"},
+			drift: func(current *ynfb.FunctionT) {
+				current.Chains = append(current.Chains, &ynfb.FunctionChainT{
+					Chain:  &ynfb.ChainT{Name: "extra"},
 					Weight: 1,
 				})
 			},
 		},
 		{
 			name:  "missing chain",
-			drift: func(current *ynpb.Function) { current.Chains = current.Chains[:1] },
+			drift: func(current *ynfb.FunctionT) { current.Chains = current.Chains[:1] },
 		},
 		{
 			name: "chain renamed",
-			drift: func(current *ynpb.Function) {
+			drift: func(current *ynfb.FunctionT) {
 				current.Chains[1].Chain.Name = "fallback"
 			},
 		},
 		{
 			name: "module order swapped",
-			drift: func(current *ynpb.Function) {
+			drift: func(current *ynfb.FunctionT) {
 				modules := current.Chains[0].Chain.Modules
 				modules[0], modules[1] = modules[1], modules[0]
 			},
 		},
 		{
 			name: "module dropped",
-			drift: func(current *ynpb.Function) {
+			drift: func(current *ynfb.FunctionT) {
 				current.Chains[0].Chain.Modules = current.Chains[0].Chain.Modules[:1]
 			},
 		},
 		{
 			name: "chain duplicated in place of another",
-			drift: func(current *ynpb.Function) {
+			drift: func(current *ynfb.FunctionT) {
 				current.Chains[1] = current.Chains[0]
 			},
 		},
@@ -436,13 +447,13 @@ func Test_FunctionActuator_Drift(t *testing.T) {
 				if ignorePdump {
 					options = append(options, WithIgnorePDump())
 					chain := current.Chains[0].Chain
-					chain.Modules = append([]*commonpb.ModuleId{{Type: "pdump", Name: "pd0"}}, chain.Modules...)
+					chain.Modules = append([]*commonfb.ModuleIdT{{Type: "pdump", Name: "pd0"}}, chain.Modules...)
 				}
 				c := &fakeFunctionClient{
-					getResp: &ynpb.GetFunctionResponse{Function: current},
+					getResp: &ynfb.GetFunctionResponseT{Function: current},
 				}
 
-				err := NewFunctionActuator(c, options...).Apply(t.Context(), functionDefinition())
+				err := NewFunctionActuator(c, options...).Apply(t.Context(), ynfb.NewFunctionUpdate(functionDefinition()))
 				require.NoError(t, err)
 				require.Equal(t, 1, c.updates)
 			})
@@ -456,19 +467,19 @@ func Test_FunctionActuator_PdumpInDefinition(t *testing.T) {
 	cases := []struct {
 		name        string
 		options     []FunctionActuatorOption
-		gateway     []*commonpb.ModuleId
+		gateway     []*commonfb.ModuleIdT
 		wantUpdates int
 	}{
 		{
 			name:        "ignored, gateway lacks pdump",
 			options:     []FunctionActuatorOption{WithIgnorePDump()},
-			gateway:     []*commonpb.ModuleId{{Type: "forward", Name: "fwd0"}},
+			gateway:     []*commonfb.ModuleIdT{{Type: "forward", Name: "fwd0"}},
 			wantUpdates: 0,
 		},
 		{
 			name:    "ignored, gateway holds another pdump",
 			options: []FunctionActuatorOption{WithIgnorePDump()},
-			gateway: []*commonpb.ModuleId{
+			gateway: []*commonfb.ModuleIdT{
 				{Type: "forward", Name: "fwd0"},
 				{Type: "pdump", Name: "pd1"},
 			},
@@ -476,7 +487,7 @@ func Test_FunctionActuator_PdumpInDefinition(t *testing.T) {
 		},
 		{
 			name:        "exact, gateway lacks pdump",
-			gateway:     []*commonpb.ModuleId{{Type: "forward", Name: "fwd0"}},
+			gateway:     []*commonfb.ModuleIdT{{Type: "forward", Name: "fwd0"}},
 			wantUpdates: 1,
 		},
 	}
@@ -484,13 +495,13 @@ func Test_FunctionActuator_PdumpInDefinition(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			definition := functionActuatorSpec()
-			definition.Chains[0].Chain.Modules = []*commonpb.ModuleId{
+			definition.Chains[0].Chain.Modules = []*commonfb.ModuleIdT{
 				{Type: "pdump", Name: "pd0"},
 				{Type: "forward", Name: "fwd0"},
 			}
 			c := &fakeFunctionClient{getResp: makeGetResp(tc.gateway...)}
 
-			err := NewFunctionActuator(c, tc.options...).Apply(t.Context(), definition)
+			err := NewFunctionActuator(c, tc.options...).Apply(t.Context(), ynfb.NewFunctionUpdate(definition))
 			require.NoError(t, err)
 			require.Equal(t, tc.wantUpdates, c.updates)
 		})
@@ -505,8 +516,8 @@ func Test_FunctionActuator_AbsentFunctionPublished(t *testing.T) {
 	}
 	definition := functionDefinition()
 
-	err := NewFunctionActuator(c).Apply(t.Context(), definition)
+	err := NewFunctionActuator(c).Apply(t.Context(), ynfb.NewFunctionUpdate(definition))
 	require.NoError(t, err)
 	require.Equal(t, 1, c.updates)
-	require.True(t, proto.Equal(definition, c.lastUpdate.GetFunction()), "got %v", c.lastUpdate)
+	require.True(t, ynfb.NewFunctionUpdate(definition).Function(nil).Equal(c.lastUpdate.Function(nil)))
 }

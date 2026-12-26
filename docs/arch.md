@@ -95,6 +95,19 @@ Run `ync counters`, `ync counters workers` and `ync counters ports` to check
 the three reads. Recapture [snapshots](../tools/README.md) that contain
 `workers.json` before replay. Keep the old snapshots and tools for rollback.
 
+## Upgrading function clients
+
+Upgrade the control plane, generic and route operators, CLI, web UI and
+snapshot tools together. Replace `controlplane.ynpb.v1.FunctionService`
+with `controlplane.ynfb.v1.FunctionService` in clients and access policies.
+[All four methods](../controlplane/ynfb/v1/function.fbs) require
+`application/grpc+flatbuffers` over gRPC and `application/flatbuffers`
+over HTTP. Existing operator YAML and CLI arguments stay the same.
+
+Run `ync function list` and `ync function show --name <name>` to check the
+chains and weights. Capture a new [snapshot](../tools/README.md) before
+replay. Keep previous snapshots with their matching tools for rollback.
+
 ## Rebuilding Go clients
 
 When rebuilding an existing checkout, remove the obsolete Go bindings
@@ -108,6 +121,7 @@ rm -f controlplane/ynpb/v1/logging.pb.go controlplane/ynpb/v1/logging_grpc.pb.go
 rm -f controlplane/ynpb/v1/inspect.pb.go controlplane/ynpb/v1/inspect_grpc.pb.go
 rm -f controlplane/ynpb/v1/memory.pb.go controlplane/ynpb/v1/memory_grpc.pb.go
 rm -f controlplane/ynpb/v1/counters.pb.go controlplane/ynpb/v1/counters_grpc.pb.go
+rm -f controlplane/ynpb/v1/function.pb.go controlplane/ynpb/v1/function_grpc.pb.go
 make proto-go flatbuffers-go
 ```
 

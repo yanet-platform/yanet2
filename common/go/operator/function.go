@@ -2,27 +2,29 @@ package operator
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"go.uber.org/zap"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 )
 
 type functionActuatorOptions struct {
-	// Compare decides whether the gateway already holds the wanted function.
-	Compare functionCompare
+	// IgnoreModuleType leaves the named module type out of both definitions.
+	IgnoreModuleType string
 	// Log records successful skips and updates.
 	Log *zap.Logger
 }
 
 func newFunctionActuatorOptions() *functionActuatorOptions {
 	return &functionActuatorOptions{
-		Compare: (*ynpb.Function).Equal,
-		Log:     zap.NewNop(),
+		Log: zap.NewNop(),
 	}
 }
 
@@ -40,31 +42,26 @@ func WithFunctionLog(log *zap.Logger) FunctionActuatorOption {
 // whether the gateway already holds the wanted function.
 func WithIgnorePDump() FunctionActuatorOption {
 	return func(o *functionActuatorOptions) {
-		o.Compare = compareFunctionsIgnorePdump
+		o.IgnoreModuleType = "pdump"
 	}
 }
 
-// functionCompare reports whether the function satisfies the wanted
-// definition.
-type functionCompare func(have, want *ynpb.Function) bool
-
-// compareFunctionsIgnorePdump leaves pdump modules on both sides out of the
-// comparison, so a definition carrying pdump itself does not drift forever.
-func compareFunctionsIgnorePdump(have, want *ynpb.Function) bool {
-	return have.WithoutModules("pdump").Equal(want.WithoutModules("pdump"))
+type functionClient interface {
+	Get(context.Context, *xgrpc.FlatBuffer[ynfb.GetFunctionRequest], ...grpc.CallOption) (*ynfb.GetFunctionResponse, error)
+	Update(context.Context, *xgrpc.FlatBuffer[ynfb.UpdateFunctionRequest], ...grpc.CallOption) (*ynfb.UpdateFunctionResponse, error)
 }
 
 // FunctionActuator publishes network functions to a gateway, leaving alone
 // the ones the gateway already holds.
 type FunctionActuator struct {
-	client  ynpb.FunctionServiceClient
-	compare functionCompare
-	log     *zap.Logger
+	client           functionClient
+	ignoreModuleType string
+	log              *zap.Logger
 }
 
 // NewFunctionActuator returns a FunctionActuator publishing through client.
 func NewFunctionActuator(
-	client ynpb.FunctionServiceClient,
+	client functionClient,
 	options ...FunctionActuatorOption,
 ) *FunctionActuator {
 	opts := newFunctionActuatorOptions()
@@ -73,20 +70,25 @@ func NewFunctionActuator(
 	}
 
 	return &FunctionActuator{
-		client:  client,
-		compare: opts.Compare,
-		log:     opts.Log,
+		client:           client,
+		ignoreModuleType: opts.IgnoreModuleType,
+		log:              opts.Log,
 	}
 }
 
 // Apply publishes function to the gateway unless it already holds it.
-func (m *FunctionActuator) Apply(ctx context.Context, function *ynpb.Function) error {
-	name := function.GetId().GetName()
-	if len(function.GetChains()) == 0 {
+func (m *FunctionActuator) Apply(ctx context.Context, request *ynfb.UpdateFunctionRequest) error {
+	var function ynfb.Function
+	var id commonfb.FunctionId
+	if request == nil || request.Function(&function) == nil || function.Id(&id) == nil || len(id.Name()) == 0 {
+		return errors.New("the function has no name")
+	}
+	name := string(id.Name())
+	if function.ChainsLength() == 0 {
 		return fmt.Errorf("function %q has no chains", name)
 	}
 
-	ok, err := m.alreadyCorrect(ctx, function)
+	ok, err := m.alreadyCorrect(ctx, name, &function)
 	if err != nil {
 		return err
 	}
@@ -95,7 +97,7 @@ func (m *FunctionActuator) Apply(ctx context.Context, function *ynpb.Function) e
 		return nil
 	}
 
-	req := &ynpb.UpdateFunctionRequest{Function: function}
+	req := xgrpc.WrapFlatBuffer[ynfb.UpdateFunctionRequest](request.Table().Bytes)
 	if _, err := m.client.Update(ctx, req); err != nil {
 		return fmt.Errorf("failed to update function %q: %w", name, err)
 	}
@@ -110,11 +112,8 @@ func (m *FunctionActuator) Close() error {
 }
 
 // alreadyCorrect reports whether the gateway already holds function.
-func (m *FunctionActuator) alreadyCorrect(ctx context.Context, function *ynpb.Function) (bool, error) {
-	name := function.GetId().GetName()
-	resp, err := m.client.Get(ctx, &ynpb.GetFunctionRequest{
-		Id: &commonpb.FunctionId{Name: name},
-	})
+func (m *FunctionActuator) alreadyCorrect(ctx context.Context, name string, function *ynfb.Function) (bool, error) {
+	resp, err := m.client.Get(ctx, ynfb.NewGetFunctionRequest(name))
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
 			return false, nil
@@ -122,5 +121,5 @@ func (m *FunctionActuator) alreadyCorrect(ctx context.Context, function *ynpb.Fu
 		return false, fmt.Errorf("failed to get function %q: %w", name, err)
 	}
 
-	return m.compare(resp.GetFunction(), function), nil
+	return function.EqualIgnoringModules(resp.Function(nil), m.ignoreModuleType), nil
 }
