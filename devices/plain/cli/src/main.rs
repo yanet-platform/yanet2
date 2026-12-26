@@ -1,12 +1,9 @@
+use core::str::FromStr;
 use std::borrow::Cow;
 
 use clap::{CommandFactory, Parser};
 use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
-use commonpb::pb::{Device, DevicePipeline};
-use plainpb::{
-    ShowDevicePlainRequest, UpdateDevicePlainRequest, device_plain_service_client::DevicePlainServiceClient,
-    device_plain_service_server::SERVICE_NAME,
-};
+use flatbuffers::{FlatBufferBuilder, WIPOffset};
 use tabled::Tabled;
 use tonic::codec::CompressionEncoding;
 use ync::{
@@ -15,12 +12,17 @@ use ync::{
     display,
     errors::Error,
     output,
+    rpc::FlatRequest,
 };
 
-#[allow(clippy::std_instead_of_core, non_snake_case)]
-pub mod plainpb {
-    tonic::include_proto!("devices.plain.controlplane.plainpb.v1");
+mod wire {
+    include!(concat!(env!("OUT_DIR"), "/plain_client.rs"));
 }
+
+use self::wire::{
+    common::commonfb::v_1 as common, device_plain_service_client::DevicePlainServiceClient,
+    device_plain_service_server::SERVICE_NAME, devices::plain::controlplane::plainfb::v_1 as fb,
+};
 
 /// Manages plain devices.
 #[derive(Debug, Clone, Parser)]
@@ -57,6 +59,26 @@ pub struct ShowCmd {
     pub name: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct Binding {
+    name: String,
+    weight: u64,
+}
+
+impl FromStr for Binding {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let (name, weight) = value
+            .split_once(':')
+            .ok_or_else(|| format!("invalid pipeline format '{value}': expected 'name:weight'"))?;
+        let weight = weight
+            .parse()
+            .map_err(|err| format!("invalid weight in '{value}': {err}"))?;
+        Ok(Self { name: name.to_owned(), weight })
+    }
+}
+
 #[derive(Debug, Clone, Parser)]
 pub struct UpdateCmd {
     /// The name of the device.
@@ -64,31 +86,67 @@ pub struct UpdateCmd {
     pub name: String,
     /// Pipeline assignments in format "pipeline_name:weight".
     #[arg(long, short = 'i')]
-    pub input: Vec<DevicePipeline>,
+    pub input: Vec<Binding>,
     /// Pipeline assignments in format "pipeline_name:weight".
     #[arg(long, short = 'o')]
-    pub output: Vec<DevicePipeline>,
+    pub output: Vec<Binding>,
+}
+
+impl UpdateCmd {
+    fn pack<'a>(&self, builder: &mut FlatBufferBuilder<'a>) -> WIPOffset<fb::UpdateDevicePlainRequest<'a>> {
+        let mut bindings = |entries: &[Binding]| {
+            let offsets: Vec<_> = entries
+                .iter()
+                .map(|binding| {
+                    let name = builder.create_string(&binding.name);
+                    common::DevicePipeline::create(
+                        builder,
+                        &common::DevicePipelineArgs {
+                            name: Some(name),
+                            weight: binding.weight,
+                        },
+                    )
+                })
+                .collect();
+            builder.create_vector(&offsets)
+        };
+        let input = Some(bindings(&self.input));
+        let output = Some(bindings(&self.output));
+        let device = common::Device::create(builder, &common::DeviceArgs { input, output });
+        let name = builder.create_string(&self.name);
+        fb::UpdateDevicePlainRequest::create(
+            builder,
+            &fb::UpdateDevicePlainRequestArgs {
+                name: Some(name),
+                device: Some(device),
+            },
+        )
+    }
 }
 
 type DevicePlainService = Service<DevicePlainServiceClient<LayeredChannel>>;
 
 async fn show_device(service: &mut DevicePlainService, cmd: ShowCmd) -> Result<(), Error> {
     let name = cmd.name;
-    let request = ShowDevicePlainRequest { name: name.clone() };
+    let mut builder = FlatBufferBuilder::new();
+    let offset = builder.create_string(&name);
+    let request =
+        fb::ShowDevicePlainRequest::create(&mut builder, &fb::ShowDevicePlainRequestArgs { name: Some(offset) });
 
     let response = service
         .unary_with(
             "show",
-            request,
+            FlatRequest::finish(builder, request),
             service.not_found("show", &format!("plain device '{name}'")),
             async |client, request| client.show_device(request).await,
         )
         .await?;
 
+    let response = response.root();
     output::data(
-        || &response,
+        || response,
         || {
-            let rows = response.device.as_ref().map(binding_rows).unwrap_or_default();
+            let rows = response.device().map(binding_rows).unwrap_or_default();
 
             if rows.is_empty() {
                 output::empty_with_hint(
@@ -108,10 +166,9 @@ async fn show_device(service: &mut DevicePlainService, cmd: ShowCmd) -> Result<(
 }
 
 async fn update_config(service: &mut DevicePlainService, cmd: UpdateCmd) -> Result<(), Error> {
-    let request = UpdateDevicePlainRequest {
-        name: cmd.name.clone(),
-        device: Some(Device { input: cmd.input, output: cmd.output }),
-    };
+    let mut builder = FlatBufferBuilder::new();
+    let root = cmd.pack(&mut builder);
+    let request = FlatRequest::finish(builder, root);
 
     service
         .unary("update", request, async |client, request| {
@@ -145,19 +202,19 @@ fn main() -> std::process::ExitCode {
 }
 
 /// One row of a device's pipeline bindings table.
-struct BindingRow {
+struct BindingRow<'a> {
     direction: &'static str,
-    pipeline: String,
+    pipeline: &'a str,
     weight: u64,
 }
 
-impl Tabled for BindingRow {
+impl Tabled for BindingRow<'_> {
     const LENGTH: usize = 3;
 
     fn fields(&self) -> Vec<Cow<'_, str>> {
         vec![
             Cow::Borrowed(self.direction),
-            Cow::Borrowed(self.pipeline.as_str()),
+            Cow::Borrowed(self.pipeline),
             Cow::Owned(self.weight.to_string()),
         ]
     }
@@ -173,24 +230,16 @@ impl Tabled for BindingRow {
 
 /// Flattens a device's input and output pipeline bindings into rows sorted
 /// by direction, then pipeline name.
-fn binding_rows(device: &Device) -> Vec<BindingRow> {
-    let mut rows: Vec<BindingRow> = device
-        .input
-        .iter()
-        .map(|binding| BindingRow {
-            direction: "input",
-            pipeline: binding.name.clone(),
-            weight: binding.weight,
-        })
-        .chain(device.output.iter().map(|binding| BindingRow {
-            direction: "output",
-            pipeline: binding.name.clone(),
-            weight: binding.weight,
-        }))
-        .collect();
-
-    rows.sort_by(|a, b| a.direction.cmp(b.direction).then_with(|| a.pipeline.cmp(&b.pipeline)));
-
+fn binding_rows(device: common::Device<'_>) -> Vec<BindingRow<'_>> {
+    let mut rows = Vec::new();
+    for (direction, bindings) in [("input", device.input()), ("output", device.output())] {
+        rows.extend(bindings.unwrap_or_default().iter().map(|binding| BindingRow {
+            direction,
+            pipeline: binding.name().unwrap_or_default(),
+            weight: binding.weight(),
+        }));
+    }
+    rows.sort_by_key(|row| (row.direction, row.pipeline));
     rows
 }
 
@@ -204,20 +253,37 @@ mod test {
 
     #[test]
     fn test_binding_rows_sorts_by_direction_then_pipeline() {
-        let device = Device {
-            input: vec![
-                DevicePipeline { name: "b".to_string(), weight: 2 },
-                DevicePipeline { name: "a".to_string(), weight: 1 },
-            ],
-            output: vec![DevicePipeline { name: "a".to_string(), weight: 3 }],
+        let update = UpdateCmd {
+            name: "port".into(),
+            input: vec!["b:2".parse().unwrap(), "a:1".parse().unwrap()],
+            output: vec!["a:3".parse().unwrap()],
         };
-
-        let rows = binding_rows(&device);
-        let got: Vec<(&str, &str, u64)> = rows
+        let mut builder = FlatBufferBuilder::new();
+        let request = update.pack(&mut builder);
+        builder.finish(request, None);
+        let request = flatbuffers::root::<fb::UpdateDevicePlainRequest>(builder.finished_data()).unwrap();
+        assert_eq!(request.name(), Some("port"));
+        let rows = binding_rows(request.device().unwrap());
+        let got: Vec<_> = rows
             .iter()
-            .map(|row| (row.direction, row.pipeline.as_str(), row.weight))
+            .map(|row| (row.direction, row.pipeline, row.weight))
             .collect();
-
         assert_eq!(vec![("input", "a", 1), ("input", "b", 2), ("output", "a", 3)], got);
+    }
+
+    #[test]
+    fn test_show_json_keeps_empty_directions() {
+        let mut builder = FlatBufferBuilder::new();
+        let device = common::Device::create(&mut builder, &common::DeviceArgs::default());
+        let root = fb::ShowDevicePlainResponse::create(
+            &mut builder,
+            &fb::ShowDevicePlainResponseArgs { device: Some(device) },
+        );
+        builder.finish(root, None);
+        let response = flatbuffers::root::<fb::ShowDevicePlainResponse>(builder.finished_data()).unwrap();
+        assert_eq!(
+            serde_json::to_value(response).unwrap(),
+            serde_json::json!({"device":{"input":[],"output":[]}})
+        );
     }
 }

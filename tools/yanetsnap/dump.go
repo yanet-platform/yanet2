@@ -15,7 +15,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	plainpb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
+	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
 	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
 	vlanpb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanpb/v1"
 	vxlanpb "github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanpb/v1"
@@ -194,14 +194,24 @@ func (m Modules) Dump(ctx context.Context, connection grpc.ClientConnInterface, 
 			continue
 		}
 		name := string(device.Name())
-		if _, err := capture(ctx, writer, progress, Entry{
+		entry := Entry{
 			Kind:    KindDevice,
 			Path:    ObjectPath(KindDevice, deviceType, name),
 			Type:    deviceType,
 			Name:    name,
 			Service: deviceServiceName(deviceType),
-			Method:  readMethod(kind.NewRead),
-		}, func(ctx context.Context) (proto.Message, error) {
+		}
+		if kind.FlatBuffers != nil {
+			entry.Method = "ShowDevice"
+			if err := captureBinary(entry, func(ctx context.Context) ([]byte, error) {
+				return kind.FlatBuffers.Show(ctx, connection, name)
+			}); err != nil {
+				problems = append(problems, err.Error())
+			}
+			continue
+		}
+		entry.Method = readMethod(kind.NewRead)
+		if _, err := capture(ctx, writer, progress, entry, func(ctx context.Context) (proto.Message, error) {
 			return kind.Read(ctx, connection, name)
 		}); err != nil {
 			problems = append(problems, err.Error())
@@ -441,7 +451,7 @@ func readMethod(newRead func() proto.Message) string {
 func deviceServiceName(deviceType string) string {
 	switch deviceType {
 	case "plain":
-		return plainpb.DevicePlainService_ServiceDesc.ServiceName
+		return plainfb.DevicePlainService_ServiceDesc.ServiceName
 	case "vlan":
 		return vlanpb.DeviceVlanService_ServiceDesc.ServiceName
 	case "vxlan":

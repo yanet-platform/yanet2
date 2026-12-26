@@ -18,10 +18,9 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 
 	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	plainpb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
+	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
 	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
@@ -84,14 +83,14 @@ func (m *fakeForward) ShowConfig(
 
 // fakePorts returns a port that binds no pipeline, whatever port is asked.
 type fakePorts struct {
-	plainpb.UnimplementedDevicePlainServiceServer
+	plainfb.UnimplementedDevicePlainServiceServer
 }
 
 func (m *fakePorts) ShowDevice(
 	ctx context.Context,
-	request *plainpb.ShowDevicePlainRequest,
-) (*plainpb.ShowDevicePlainResponse, error) {
-	return &plainpb.ShowDevicePlainResponse{Device: &commonpb.Device{}}, nil
+	request *plainfb.ShowDevicePlainRequest,
+) (*xgrpc.FlatBuffer[plainfb.ShowDevicePlainResponse], error) {
+	return xgrpc.WrapFlatBuffer[plainfb.ShowDevicePlainResponse](snaptest.Plain(&commonfb.DeviceT{})), nil
 }
 
 // fakeRegistries reports one service, one worker and its device.
@@ -197,7 +196,7 @@ func dialFake(
 			ynfb.RegisterInspectServiceServer(server, &fakeInspect{response: inspected})
 		},
 		func(server *grpc.Server) { ynfb.RegisterFunctionServiceServer(server, &fakeFunctions{}) },
-		func(server *grpc.Server) { plainpb.RegisterDevicePlainServiceServer(server, &fakePorts{}) },
+		func(server *grpc.Server) { plainfb.RegisterDevicePlainServiceServer(server, &fakePorts{}) },
 		func(server *grpc.Server) {
 			ynfb.RegisterDeviceServiceServer(server, &fakeRegistries{})
 			ynfb.RegisterGatewayServer(server, &fakeRegistries{})
@@ -401,9 +400,8 @@ func Test_Dump_CapturesWorkerCounters(t *testing.T) {
 	require.Equal(t, uint32(7), assignment.DeviceId())
 }
 
-// Test_Dump_CapturesAnUnboundDevice verifies that a device which binds no
-// pipeline is captured with its empty bindings and loads back bound to
-// nothing: the document keeps a message that is set and empty.
+// Test_Dump_CapturesAnUnboundDevice verifies that a port with no bindings
+// still has a complete, replayable configuration.
 func Test_Dump_CapturesAnUnboundDevice(t *testing.T) {
 	inspected := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
 		Devices: []*ynfb.DeviceInfoT{{Type: "plain", Name: "port0", Index: 0}},
@@ -411,14 +409,12 @@ func Test_Dump_CapturesAnUnboundDevice(t *testing.T) {
 	snapshot, _ := captureFrom(t, inspected)
 
 	require.True(t, snapshot.Manifest.Complete)
-	device, ok := snapshot.DeviceResponse("plain", "port0").(*plainpb.ShowDevicePlainResponse)
-	require.True(t, ok)
-	require.NotNil(t, device.GetDevice())
-	require.Empty(t, device.GetDevice().GetInput())
-
-	document, err := os.ReadFile(filepath.Join(snapshot.Dir, "devices/plain/port0.json"))
+	require.Len(t, snapshot.Devices, 1)
+	require.NotNil(t, snapshot.Devices[0].Binary)
+	path := filepath.Join(snapshot.Dir, "devices/plain/port0.fb")
+	data, err := os.ReadFile(path)
 	require.NoError(t, err)
-	require.Contains(t, string(document), `"device": {}`)
+	require.Equal(t, snaptest.Plain(&commonfb.DeviceT{}), data)
 }
 
 // Test_Dump_RecordsAClassItCouldNotList verifies that a class of objects

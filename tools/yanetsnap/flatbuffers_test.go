@@ -10,10 +10,12 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	fwstatepb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
+	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
 )
 
@@ -182,4 +184,49 @@ func Test_FlatBuffers_FailedRead(t *testing.T) {
 	require.False(t, snapshot.Manifest.Complete)
 	require.Len(t, snapshot.Missed(), 1)
 	require.NotNil(t, snapshot.ConfigResponse("fwstate", "fw"))
+}
+
+// Test_FlatBuffers_PlainBindings verifies that the complete device read
+// is compared even when registry views agree.
+func Test_FlatBuffers_PlainBindings(t *testing.T) {
+	inspected := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
+		Devices: []*ynfb.DeviceInfoT{{Type: "plain", Name: "port0"}},
+	}}
+	original, problems := captureFrom(t, inspected)
+	require.Empty(t, problems)
+	path := filepath.Join(original.Dir, "devices/plain/port0.fb")
+
+	bound := &commonfb.DeviceT{Output: []*commonfb.DevicePipelineT{{Name: "out", Weight: 7}}}
+	require.NoError(t, os.WriteFile(path, snaptest.Plain(bound), 0o600))
+	changed, err := yanetsnap.Load(original.Dir)
+	require.NoError(t, err)
+	require.Empty(t, yanetsnap.Compare(original, changed, yanetsnap.CompareOptions{}))
+	require.Equal(t, []string{"device plain/port0 differs"},
+		yanetsnap.Compare(original, changed, yanetsnap.CompareOptions{Messages: true}),
+	)
+}
+
+// Test_FlatBuffers_RejectsInvalidPlainDevice verifies that a corrupt file
+// cannot silently clear a port's bindings on replay.
+func Test_FlatBuffers_RejectsInvalidPlainDevice(t *testing.T) {
+	inspected := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
+		Devices: []*ynfb.DeviceInfoT{{Type: "plain", Name: "port0"}},
+	}}
+	snapshot, problems := captureFrom(t, inspected)
+	require.Empty(t, problems)
+	path := filepath.Join(snapshot.Dir, "devices/plain/port0.fb")
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"truncated root", []byte{4, 0, 0, 0}},
+		{"absent bindings", snaptest.Plain(nil)},
+		{"invalid weight", snaptest.Plain(&commonfb.DeviceT{Input: []*commonfb.DevicePipelineT{{Weight: 65536}}})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, os.WriteFile(path, tc.data, 0o600))
+			_, err := yanetsnap.Load(snapshot.Dir)
+			require.ErrorContains(t, err, "devices/plain/port0.fb")
+		})
+	}
 }

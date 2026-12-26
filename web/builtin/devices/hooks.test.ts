@@ -26,7 +26,7 @@ describe('Device pipeline editor', () => {
         fb.InstanceInfo.addDevices(builder, devices);
         builder.finish(fb.InspectResponse.createInspectResponse(builder, fb.InstanceInfo.endInstanceInfo(builder)));
         vi.spyOn(API.inspect, 'inspect').mockResolvedValue(fb.InspectResponse.getRootAsInspectResponse(builder.dataBuffer()));
-        const update = vi.spyOn(API.devices, 'updatePlain').mockResolvedValue({});
+        const update = vi.spyOn(API.devices, 'updatePlain').mockResolvedValue(undefined);
         vi.spyOn(toaster, 'success').mockImplementation(() => {});
 
         const { result } = renderHook(useDeviceData);
@@ -41,8 +41,8 @@ describe('Device pipeline editor', () => {
         expect(update).toHaveBeenCalledWith({
             name: '\uFEFFport',
             device: {
-                input: [{ name: '\uFEFFin', weight: 3 }],
-                output: [{ name: '\uFEFFout', weight: 2 }],
+                input: [{ name: '\uFEFFin', weight: '3' }],
+                output: [{ name: '\uFEFFout', weight: '2' }],
             },
         });
         expect(result.current.devices[0].inputPipelines[0].weight).toBe('3');

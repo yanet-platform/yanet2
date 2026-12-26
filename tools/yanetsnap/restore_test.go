@@ -11,9 +11,8 @@ import (
 	"google.golang.org/grpc/status"
 
 	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	plainpb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
+	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
 	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
 	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
@@ -201,10 +200,13 @@ func Test_Restore_KeepGoing_AttemptsEveryObject(t *testing.T) {
 			}))
 		}
 		for _, name := range []string{"port0", "port1"} {
-			require.NoError(t, writer.Capture(yanetsnap.Entry{
+			require.NoError(t, writer.ReadFlatBuffer(t.Context(), yanetsnap.Entry{
 				Kind: yanetsnap.KindDevice, Type: "plain", Name: name,
-				Path: yanetsnap.ObjectPath(yanetsnap.KindDevice, "plain", name),
-			}, &plainpb.ShowDevicePlainResponse{Device: &commonpb.Device{}}))
+				Path:    yanetsnap.ObjectPath(yanetsnap.KindDevice, "plain", name),
+				Service: plainfb.DevicePlainService_ServiceDesc.ServiceName, Method: "ShowDevice",
+			}, func(ctx context.Context) ([]byte, error) {
+				return snaptest.Plain(&commonfb.DeviceT{}), nil
+			}))
 		}
 		// The capture read both generators as holding no frame.
 		for _, name := range []string{"tg0", "tg1"} {

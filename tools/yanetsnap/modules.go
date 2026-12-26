@@ -17,7 +17,6 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
-	plainpb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
 	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
 	vlanpb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanpb/v1"
 	vxlanpb "github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanpb/v1"
@@ -260,9 +259,10 @@ func newMessageOf[Message proto.Message]() Message {
 
 // deviceKind is how one device type is read back and rewritten.
 type deviceKind struct {
-	NewRead func() proto.Message
-	Read    func(ctx context.Context, connection grpc.ClientConnInterface, name string) (proto.Message, error)
-	Write   func(ctx context.Context, connection grpc.ClientConnInterface, request proto.Message) error
+	FlatBuffers FlatBuffersModule
+	NewRead     func() proto.Message
+	Read        func(ctx context.Context, connection grpc.ClientConnInterface, name string) (proto.Message, error)
+	Write       func(ctx context.Context, connection grpc.ClientConnInterface, request proto.Message) error
 	// NewFrames returns an empty response of the read of the frames a
 	// device holds; nil for a type whose devices hold none.
 	NewFrames  func() proto.Message
@@ -279,16 +279,7 @@ type deviceKind struct {
 
 // deviceKinds maps the device type of the registry to its kind.
 var deviceKinds = map[string]deviceKind{
-	"plain": {
-		NewRead: func() proto.Message { return &plainpb.ShowDevicePlainResponse{} },
-		Read: func(ctx context.Context, connection grpc.ClientConnInterface, name string) (proto.Message, error) {
-			return plainpb.NewDevicePlainServiceClient(connection).ShowDevice(ctx, &plainpb.ShowDevicePlainRequest{Name: name})
-		},
-		Write: func(ctx context.Context, connection grpc.ClientConnInterface, request proto.Message) error {
-			_, err := plainpb.NewDevicePlainServiceClient(connection).UpdateDevice(ctx, request.(*plainpb.UpdateDevicePlainRequest))
-			return err
-		},
-	},
+	"plain": {FlatBuffers: plainDevice{}},
 	"vlan": {
 		NewRead: func() proto.Message { return &vlanpb.ShowDeviceVlanResponse{} },
 		Read: func(ctx context.Context, connection grpc.ClientConnInterface, name string) (proto.Message, error) {
@@ -415,8 +406,6 @@ func captureFile(frames [][]byte) ([]byte, error) {
 // newWriteRequest returns the empty write request of a device type.
 func newDeviceWriteRequest(deviceType string) proto.Message {
 	switch deviceType {
-	case "plain":
-		return &plainpb.UpdateDevicePlainRequest{}
 	case "vlan":
 		return &vlanpb.UpdateDeviceVlanRequest{}
 	case "vxlan":

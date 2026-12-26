@@ -1,0 +1,25 @@
+include "common/commonfb/v1/target.fbs";
+
+namespace devices.plain.controlplane.plainfb.v1;
+
+rpc_service DevicePlainService {
+  /// Replace both directions of a plain device.
+  UpdateDevice(UpdateDevicePlainRequest):UpdateDevicePlainResponse;
+  /// Read the bindings from the current dataplane generation.
+  ShowDevice(ShowDevicePlainRequest):ShowDevicePlainResponse;
+}
+
+table UpdateDevicePlainRequest {
+  name:string;
+  device:common.commonfb.v1.Device;
+}
+
+table UpdateDevicePlainResponse {}
+
+table ShowDevicePlainRequest {
+  name:string;
+}
+
+table ShowDevicePlainResponse {
+  device:common.commonfb.v1.Device;
+}

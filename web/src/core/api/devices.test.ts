@@ -1,8 +1,11 @@
 // @vitest-environment node
-import { Builder } from 'flatbuffers';
+import { Builder, Encoding } from 'flatbuffers';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as fb from '@yanet/flatbuffers/controlplane/ynfb/v1';
 import { decodeListDevicesRequest } from '@yanet/flatbuffers/device';
+import { UpdateDevicePlainResponse } from '@yanet/flatbuffers/devices/plain/controlplane/plainfb/v1';
+import { decodeUpdateDevicePlainRequest } from '@yanet/flatbuffers/plain';
+import { decodeString } from './fb';
 import { deviceIdentity, devices, toDevicePayload } from './devices';
 
 /** Serve one binary response at the HTTP boundary. */
@@ -31,6 +34,42 @@ describe('Device pipeline updates', () => {
         'rejects invalid weight %j before serialization',
         weight => expect(() => toDevicePayload([], [{ name: 'out', weight }])).toThrow(RangeError),
     );
+});
+
+describe('Plain device updates', () => {
+    it('sends exact names and ordered 64-bit weights in both directions', async () => {
+        const builder = new Builder();
+        builder.finish(UpdateDevicePlainResponse.createUpdateDevicePlainResponse(builder));
+        respond(builder.asUint8Array());
+        await devices.updatePlain({
+            name: '\uFEFFport',
+            device: {
+                input: [{ name: '\uFEFFin', weight: '65535' }, { name: 'off', weight: '0' }],
+                output: [{ name: 'out', weight: '7' }],
+            },
+        });
+
+        const [path, options] = vi.mocked(fetch).mock.calls[0];
+        expect(path).toBe('/api/devices.plain.controlplane.plainfb.v1.DevicePlainService/UpdateDevice');
+        expect(options?.headers).toMatchObject({ 'Content-Type': 'application/flatbuffers' });
+        const request = decodeUpdateDevicePlainRequest(options?.body as Uint8Array);
+        expect(decodeString(request.name(Encoding.UTF8_BYTES))).toBe('\uFEFFport');
+        const device = request.device()!;
+        expect(decodeString(device.input(0)!.name(Encoding.UTF8_BYTES))).toBe('\uFEFFin');
+        expect(device.input(0)?.weight()).toBe(65535n);
+        expect(device.input(1)?.weight()).toBe(0n);
+        expect(device.output(0)?.name()).toBe('out');
+        expect(device.output(0)?.weight()).toBe(7n);
+    });
+
+    it('sends empty bindings and rejects a truncated acknowledgement', async () => {
+        respond(new Uint8Array([12, 0, 0, 0]));
+        await expect(devices.updatePlain({ name: 'port', device: {} })).rejects.toThrow('Invalid FlatBuffers');
+        const [, options] = vi.mocked(fetch).mock.calls[0];
+        const device = decodeUpdateDevicePlainRequest(options?.body as Uint8Array).device()!;
+        expect(device.inputLength()).toBe(0);
+        expect(device.outputLength()).toBe(0);
+    });
 });
 
 describe('Device registry', () => {

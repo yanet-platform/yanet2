@@ -7,7 +7,7 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/yanet-platform/yanet2/controlplane/modulebase"
-	"github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
+	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
 )
 
 // Option configures the DevicePlainDevice constructor.
@@ -40,8 +40,8 @@ func NewDevicePlainDevice(cfg *Config, options ...Option) (*DevicePlainDevice, e
 	}
 
 	service := NewDevicePlainService(NewBackend(base.NativeAgent()))
-	base.AddService(plainpb.DevicePlainService_ServiceDesc.ServiceName, func(server *grpc.Server) {
-		plainpb.RegisterDevicePlainServiceServer(server, service)
+	base.AddService(plainfb.DevicePlainService_ServiceDesc.ServiceName, func(server *grpc.Server) {
+		plainfb.RegisterDevicePlainServiceServer(server, service)
 	})
 
 	return &DevicePlainDevice{Base: base, cfg: cfg, service: service}, nil

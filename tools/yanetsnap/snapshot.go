@@ -116,8 +116,7 @@ type Manifest struct {
 	Files    []Entry `json:"files"`
 }
 
-// Config is one published module configuration with the message its read
-// returned.
+// Config holds a captured module or device configuration.
 type Config struct {
 	Type string
 	Name string
@@ -125,14 +124,6 @@ type Config struct {
 	// configuration is present.
 	Response proto.Message
 	Binary   BinaryConfig
-}
-
-// Device is one device of the registry with the message its read returned.
-type Device struct {
-	Type string
-	Name string
-	// Response is nil for a device whose type has no read of its own.
-	Response proto.Message
 }
 
 // Frames are the frames a generator holds, with the message its read
@@ -168,7 +159,7 @@ type Snapshot struct {
 	// Functions and Pipelines follow the instance registry order.
 	Functions []*ynfb.UpdateFunctionRequest
 	Pipelines []*ynfb.UpdatePipelineRequest
-	Devices   []Device
+	Devices   []Config
 	Frames    []Frames
 	Maps      []Map
 	Rings     []*ringpb.RingInfo
@@ -328,7 +319,9 @@ func ObjectPath(kind, objectType, name string) string {
 // ObjectPath chooses the file extension from the registered module type.
 func (m Modules) ObjectPath(kind, objectType, name string) string {
 	extension := ".json"
-	if kind == KindFunction || kind == KindPipeline || kind == KindConfig && m[objectType].FlatBuffers != nil {
+	if kind == KindFunction || kind == KindPipeline ||
+		kind == KindConfig && m[objectType].FlatBuffers != nil ||
+		kind == KindDevice && deviceKinds[objectType].FlatBuffers != nil {
 		extension = ".fb"
 	}
 	directory := sectionDirectory(kind)
@@ -561,16 +554,10 @@ func (m *Snapshot) load(entry Entry) error {
 		return nil
 	}
 	if kind := m.modules[entry.Type]; entry.Kind == KindConfig && kind.FlatBuffers != nil {
-		data, err := m.readBinary(entry, kind.Service, "ShowConfig")
-		if err != nil {
-			return err
-		}
-		config, err := kind.FlatBuffers.Load(entry.Name, data)
-		if err != nil {
-			return fmt.Errorf("decode %s: %w", entry.Path, err)
-		}
-		m.Configs = append(m.Configs, Config{Type: entry.Type, Name: entry.Name, Binary: config})
-		return nil
+		return m.loadConfig(entry, kind.Service, "ShowConfig", kind.FlatBuffers)
+	}
+	if kind := deviceKinds[entry.Type]; entry.Kind == KindDevice && kind.FlatBuffers != nil {
+		return m.loadConfig(entry, deviceServiceName(entry.Type), "ShowDevice", kind.FlatBuffers)
 	}
 	message, err := readMessage(filepath.Join(m.Dir, entry.Path), newMessage(entry, m.modules))
 	if err != nil {
@@ -592,8 +579,28 @@ func (m *Snapshot) load(entry Entry) error {
 		case KindConfig:
 			m.Configs = append(m.Configs, Config{Type: entry.Type, Name: entry.Name, Response: message})
 		case KindDevice:
-			m.Devices = append(m.Devices, Device{Type: entry.Type, Name: entry.Name, Response: message})
+			m.Devices = append(m.Devices, Config{Type: entry.Type, Name: entry.Name, Response: message})
 		}
+	}
+	return nil
+}
+
+func (m *Snapshot) loadConfig(
+	entry Entry, service, method string, codec FlatBuffersModule,
+) error {
+	data, err := m.readBinary(entry, service, method)
+	if err != nil {
+		return err
+	}
+	config, err := codec.Load(entry.Name, data)
+	if err != nil {
+		return fmt.Errorf("decode %s: %w", entry.Path, err)
+	}
+	captured := Config{Type: entry.Type, Name: entry.Name, Binary: config}
+	if entry.Kind == KindDevice {
+		m.Devices = append(m.Devices, captured)
+	} else {
+		m.Configs = append(m.Configs, captured)
 	}
 	return nil
 }
@@ -610,7 +617,7 @@ func newMessage(entry Entry, modules Modules) proto.Message {
 			return kind.NewRead()
 		}
 	case KindDevice:
-		if kind, ok := deviceKinds[entry.Type]; ok {
+		if kind, ok := deviceKinds[entry.Type]; ok && kind.NewRead != nil {
 			return kind.NewRead()
 		}
 	case KindFrames:
@@ -692,8 +699,7 @@ func (m *Snapshot) FramesMissed(deviceType, name string) string {
 	return ""
 }
 
-// DeviceResponse returns the read response of one device, or nil when the
-// capture holds none.
+// DeviceResponse returns the protobuf response of a device captured as JSON.
 func (m *Snapshot) DeviceResponse(deviceType, name string) proto.Message {
 	for _, device := range m.Devices {
 		if device.Type == deviceType && device.Name == name {

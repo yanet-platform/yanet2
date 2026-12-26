@@ -11,8 +11,8 @@ import (
 	"google.golang.org/grpc/status"
 
 	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	"github.com/yanet-platform/yanet2/controlplane/builtin"
 	"github.com/yanet-platform/yanet2/controlplane/configstore"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
@@ -21,7 +21,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	plain "github.com/yanet-platform/yanet2/devices/plain/controlplane"
-	plainpb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
+	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
 	trafgen "github.com/yanet-platform/yanet2/devices/trafgen/controlplane"
 	vlan "github.com/yanet-platform/yanet2/devices/vlan/controlplane"
 	vxlan "github.com/yanet-platform/yanet2/devices/vxlan/controlplane"
@@ -248,7 +248,7 @@ func newPlainOwnerHarness(t *testing.T, name string) (*nativetest.Dataplane, *pl
 	service := plain.NewDevicePlainService(plain.NewBackend(owner, cpconfig.WithDelivery(harness.Deliver)))
 	_, err := service.UpdateDevice(
 		t.Context(),
-		&plainpb.UpdateDevicePlainRequest{Name: name, Device: &commonpb.Device{}},
+		fbtest.Receive(plainfb.NewUpdateDevicePlainRequest(name, nil)),
 	)
 	require.NoError(t, err)
 

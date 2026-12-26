@@ -204,9 +204,11 @@ ACL_FB_INPUTS := $(ACL_FB)/acl.fbs $(ACL_FB)/transport.fbs $(FILTER_FB)/filter.f
 	$(COMMON_FB)/ipv4addr.fbs $(COMMON_FB)/ipv4network.fbs \
 	$(COMMON_FB)/ipv6addr.fbs $(COMMON_FB)/ipv6network.fbs common/commonfb/flatc-version Makefile
 YN_FB := controlplane/ynfb/v1
-YN_SERVICES := $(addprefix $(YN_FB)/,auth counters device function gateway inspect logging memory pipeline)
-YN_INPUTS := common/commonfb/flatc-version Makefile
-YN_SCHEMAS := $(addprefix $(FB_BUILD_DIR)/,$(addsuffix .bfbs,$(YN_SERVICES)))
+PLAIN_FB := devices/plain/controlplane/plainfb/v1
+FB_SERVICES := $(addprefix $(YN_FB)/,auth counters device function gateway inspect logging memory pipeline) \
+	$(PLAIN_FB)/plain
+FB_INPUTS := common/commonfb/flatc-version Makefile
+FB_SCHEMAS := $(addprefix $(FB_BUILD_DIR)/,$(addsuffix .bfbs,$(FB_SERVICES)))
 METRICS_FB := common/metricsfb/v1
 METRICS_SERVICES := controlplane/ynfb/v1 $(ACL_FB) modules/forward/controlplane/forwardfb/v1 \
 	modules/fwstate/controlplane/fwstatefb/v1 modules/route/controlplane/routefb/v1 \
@@ -232,27 +234,29 @@ flatbuffers-go: $(COMMON_FB)/all.fb.go $(FB_MESSAGES)/messages.fb.go $(FB_MESSAG
 	$(FILTER_FB)/filter.fb.go $(ACL_FB)/transport.fb.go $(ACL_FB)/acl.fb.go $(ACL_FB)/verify.fb.go \
 	$(METRICS_FB)/metric.fb.go $(METRICS_FB)/verify.fb.go $(ACL_FB)/metrics_rules.fb.go $(METRICS_BINDINGS) \
 	$(READINESS_FB)/readiness.fb.go $(READINESS_FB)/verify.fb.go $(READINESS_BINDINGS) \
-	$(addsuffix .fb.go,$(YN_SERVICES)) $(addsuffix _rpc.fb.go,$(YN_SERVICES))
+	$(addsuffix .fb.go,$(FB_SERVICES)) $(addsuffix _rpc.fb.go,$(FB_SERVICES))
 
 # Compile flatc output separately. Its union helpers include unused imports
 # and type parameters, while handwritten web sources forbid both.
 flatbuffers-ts: $(FB_BUILD_DIR)/messages.bfbs $(FB_BUILD_DIR)/acl.bfbs \
 	$(FB_BUILD_DIR)/$(YN_FB)/inspect.bfbs $(FB_BUILD_DIR)/$(YN_FB)/counters.bfbs \
-	$(FB_BUILD_DIR)/$(YN_FB)/device.bfbs \
+	$(FB_BUILD_DIR)/$(YN_FB)/device.bfbs $(FB_BUILD_DIR)/$(PLAIN_FB)/plain.bfbs \
 	$(FB_BUILD_DIR)/$(YN_FB)/function.bfbs $(FB_BUILD_DIR)/$(YN_FB)/pipeline.bfbs $(FBGEN) | check-flatc
 	flatc --ts --ts-omit-entrypoint -I . -o "$(FB_BUILD_DIR)/ts" $(FB_MESSAGES)/messages.fbs
 	flatc --ts --gen-all -I . -o "$(FB_BUILD_DIR)/ts" $(ACL_FB)/acl.fbs
-	flatc --ts --gen-all -I . -o "$(FB_BUILD_DIR)/ts" $(YN_FB)/web.fbs $(COMMON_FB)/all.fbs
+	flatc --ts --gen-all -I . -o "$(FB_BUILD_DIR)/ts" $(YN_FB)/web.fbs $(PLAIN_FB)/plain.fbs $(COMMON_FB)/all.fbs
 	node_modules/.bin/tsc --target es2020 --module esnext --moduleResolution bundler --baseUrl node_modules \
 		--strict --skipLibCheck --declaration --outDir "$(FB_WEB)" --rootDir "$(FB_BUILD_DIR)/ts" \
 		"$(FB_BUILD_DIR)/ts/common/commonfb/v1.ts" "$(FB_BUILD_DIR)/ts/common/filterfb/v1.ts" \
 		"$(FB_BUILD_DIR)/ts/modules/acl/controlplane/aclfb/v1.ts" "$(FB_BUILD_DIR)/ts/$(YN_FB).ts" \
+		"$(FB_BUILD_DIR)/ts/$(PLAIN_FB).ts" \
 		"$(FB_BUILD_DIR)/ts/messages/v1/request.ts" "$(FB_BUILD_DIR)/ts/messages/v1/response.ts"
 	"$(FBGEN)" -ts -out "$(FB_WEB)/messages.ts" "$<"
 	"$(FBGEN)" -ts -out "$(FB_WEB)/acl.ts" "$(FB_BUILD_DIR)/acl.bfbs"
 	"$(FBGEN)" -ts -out "$(FB_WEB)/inspect.ts" "$(FB_BUILD_DIR)/$(YN_FB)/inspect.bfbs"
 	"$(FBGEN)" -ts -out "$(FB_WEB)/counters.ts" "$(FB_BUILD_DIR)/$(YN_FB)/counters.bfbs"
 	"$(FBGEN)" -ts -out "$(FB_WEB)/device.ts" "$(FB_BUILD_DIR)/$(YN_FB)/device.bfbs"
+	"$(FBGEN)" -ts -out "$(FB_WEB)/plain.ts" "$(FB_BUILD_DIR)/$(PLAIN_FB)/plain.bfbs"
 	"$(FBGEN)" -ts -out "$(FB_WEB)/function.ts" "$(FB_BUILD_DIR)/$(YN_FB)/function.bfbs"
 	"$(FBGEN)" -ts -out "$(FB_WEB)/pipeline.ts" "$(FB_BUILD_DIR)/$(YN_FB)/pipeline.bfbs"
 	$(MAKE) flatbuffers-ts-link
@@ -265,6 +269,7 @@ flatbuffers-ts-link:
 		test -f "$(FB_WEB)/inspect.ts" && \
 		test -f "$(FB_WEB)/counters.ts" && \
 		test -f "$(FB_WEB)/device.ts" && \
+		test -f "$(FB_WEB)/plain.ts" && \
 		test -f "$(FB_WEB)/function.ts" && \
 		test -f "$(FB_WEB)/pipeline.ts"
 	mkdir -p web/.cache
@@ -314,18 +319,20 @@ $(FB_BUILD_DIR)/acl.bfbs: $(ACL_FB_INPUTS) | check-flatc
 $(ACL_FB)/verify.fb.go: $(FB_BUILD_DIR)/acl.bfbs $(FBGEN)
 	"$(FBGEN)" -package aclfb -out $@ $<
 
+$(PLAIN_FB)/plain.fb.go $(FB_BUILD_DIR)/$(PLAIN_FB)/plain.bfbs: $(COMMON_FB)/target.fbs
 $(YN_FB)/function.fb.go $(FB_BUILD_DIR)/$(YN_FB)/function.bfbs: $(COMMON_FB)/target.fbs
 $(YN_FB)/pipeline.fb.go $(FB_BUILD_DIR)/$(YN_FB)/pipeline.bfbs: $(COMMON_FB)/target.fbs
 
-$(addsuffix .fb.go,$(YN_SERVICES)): %.fb.go: %.fbs $(YN_INPUTS) | check-flatc
-	flatc --go --gen-onefile --gen-object-api --go-namespace ynfb --filename-suffix .fb \
+$(addsuffix .fb.go,$(FB_SERVICES)): %.fb.go: %.fbs $(FB_INPUTS) | check-flatc
+	flatc --go --gen-onefile --gen-object-api --go-namespace $(notdir $(@D:/v1=)) \
+		--filename-suffix .fb \
 		--go-module-name github.com/yanet-platform/yanet2 -I . -o $(@D) $<
 
-$(YN_SCHEMAS): $(FB_BUILD_DIR)/%.bfbs: %.fbs $(YN_INPUTS) | check-flatc
+$(FB_SCHEMAS): $(FB_BUILD_DIR)/%.bfbs: %.fbs $(FB_INPUTS) | check-flatc
 	flatc -b --schema --bfbs-builtins -I . -o "$(@D)" $<
 
-$(addsuffix _rpc.fb.go,$(YN_SERVICES)): %_rpc.fb.go: $(FB_BUILD_DIR)/%.bfbs $(FBGEN)
-	"$(FBGEN)" -package ynfb -out $@ $<
+$(addsuffix _rpc.fb.go,$(FB_SERVICES)): %_rpc.fb.go: $(FB_BUILD_DIR)/%.bfbs $(FBGEN)
+	"$(FBGEN)" -package $(notdir $(@D:/v1=)) -out $@ $<
 
 $(METRICS_FB)/metric.fb.go: $(METRICS_INPUTS) | check-flatc
 	flatc --go --gen-onefile --go-namespace metricsfb --filename-suffix .fb -o $(@D) $<

@@ -41,7 +41,7 @@ func capturedSnapshot() *yanetsnap.Snapshot {
 				},
 			},
 		}),
-		Devices: []yanetsnap.Device{
+		Devices: []yanetsnap.Config{
 			{
 				Type: "vlan", Name: "vlan100",
 				Response: &vlanpb.ShowDeviceVlanResponse{

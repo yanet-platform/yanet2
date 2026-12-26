@@ -256,6 +256,7 @@ func (m *Snapshot) restoreDevices(
 	report *RestoreReport,
 	progress func(string),
 ) error {
+	captured := indexDeviceMessages(m, nil)
 	infos := slices.Collect(m.Instance.AllDevices())
 	sort.SliceStable(infos, func(left, right int) bool {
 		return infos[left].Index() < infos[right].Index()
@@ -269,11 +270,11 @@ func (m *Snapshot) restoreDevices(
 		}
 		kind, known := deviceKinds[deviceType]
 		request := newDeviceWriteRequest(deviceType)
-		if !known || request == nil || kind.Write == nil {
+		if !known || kind.FlatBuffers == nil && (request == nil || kind.Write == nil) {
 			report.Unsupported = append(report.Unsupported, fmt.Sprintf("device %s: this tool replays no device of type %q", object, deviceType))
 			continue
 		}
-		config := m.DeviceResponse(deviceType, name)
+		config := captured[object]
 		if config == nil {
 			report.Unsupported = append(report.Unsupported, fmt.Sprintf("device %s: the capture holds no configuration", object))
 			continue
@@ -290,7 +291,10 @@ func (m *Snapshot) restoreDevices(
 			continue
 		}
 		if err := m.apply(ctx, report, progress, SectionDevices, object, func(ctx context.Context) error {
-			write, err := m.deviceRequest(info, config, request)
+			if config.Binary != nil {
+				return config.Binary.Restore(ctx, connection)
+			}
+			write, err := m.deviceRequest(info, config.Response, request)
 			if err != nil {
 				return err
 			}
@@ -307,7 +311,7 @@ func (m *Snapshot) restoreDevices(
 			if kind.Restore == nil {
 				return nil
 			}
-			return kind.Restore(ctx, connection, name, config, frames)
+			return kind.Restore(ctx, connection, name, config.Response, frames)
 		}); err != nil && !options.KeepGoing {
 			return err
 		}

@@ -15,7 +15,7 @@ import (
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	plainpb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
+	vlanpb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanpb/v1"
 	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
@@ -206,13 +206,13 @@ func Test_Writer_Capture_RefusesWhatDoesNotEncode(t *testing.T) {
 // written as an empty object and reads back as set: no device at all is
 // another configuration.
 func Test_Encode_KeepsASetEmptyMessage(t *testing.T) {
-	message := &plainpb.ShowDevicePlainResponse{Device: &commonpb.Device{}}
+	message := &vlanpb.ShowDeviceVlanResponse{Device: &commonpb.Device{}}
 
 	document, err := yanetsnap.Encode(message)
 	require.NoError(t, err)
 	require.Equal(t, "{\n  \"device\": {}\n}", string(document))
 
-	fresh := &plainpb.ShowDevicePlainResponse{}
+	fresh := &vlanpb.ShowDeviceVlanResponse{}
 	require.NoError(t, yanetsnap.Decode(document, fresh))
 	require.NotNil(t, fresh.GetDevice())
 	require.True(t, proto.Equal(message, fresh))

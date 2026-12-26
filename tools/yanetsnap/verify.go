@@ -186,7 +186,7 @@ func Compare(expected, actual *Snapshot, options CompareOptions) []string {
 	compareObjects("pipeline", indexPipelines(expected), indexPipelines(actual), (*ynfb.Pipeline).Equal, options, note)
 	// A device one instance lacks is reported once, by its bindings.
 	both := devicesInBoth(expected, actual)
-	compareObjects("device", indexDeviceMessages(expected, both), indexDeviceMessages(actual, both), proto.Equal, options, note)
+	compareObjects("device", indexDeviceMessages(expected, both), indexDeviceMessages(actual, both), equalConfig, options, note)
 	compareObjects("frames", indexFrames(expected, both), indexFrames(actual, both), proto.Equal, options, note)
 
 	compareRead("fwstate map", indexMaps(expected, options.Messages), indexMaps(actual, options.Messages), note)
@@ -299,8 +299,14 @@ func indexConfigs(snapshot *Snapshot) map[string]*Config {
 	for info := range snapshot.Instance.AllCpConfigs() {
 		configs[string(info.Type())+"/"+string(info.Name())] = nil
 	}
-	for idx := range snapshot.Configs {
-		config := &snapshot.Configs[idx]
+	return indexCaptured(configs, snapshot.Configs)
+}
+
+// indexCaptured pairs registry entries with successful reads, leaving
+// missing captures visible to both verification and replay.
+func indexCaptured(configs map[string]*Config, captured []Config) map[string]*Config {
+	for idx := range captured {
+		config := &captured[idx]
 		key := config.Type + "/" + config.Name
 		if _, ok := configs[key]; ok && (config.Response != nil || config.Binary != nil) {
 			configs[key] = config
@@ -384,20 +390,18 @@ func devicesInBoth(expected, actual *Snapshot) map[string]bool {
 	return both
 }
 
-// indexDeviceMessages holds the message each device of a type with a read
-// returned, by device and for the devices given alone: a device one
-// instance lacks is reported by its bindings. The capture holds none for a
-// device its read missed.
-func indexDeviceMessages(snapshot *Snapshot, devices map[string]bool) map[string]proto.Message {
-	messages := map[string]proto.Message{}
+// indexDeviceMessages optionally limits comparison to devices present in
+// both registries. A missing device is reported by its bindings.
+func indexDeviceMessages(snapshot *Snapshot, devices map[string]bool) map[string]*Config {
+	messages := map[string]*Config{}
 	for info := range snapshot.Instance.AllDevices() {
 		deviceType, name := string(info.Type()), string(info.Name())
 		key := deviceType + "/" + name
-		if _, known := deviceKinds[deviceType]; known && devices[key] {
-			messages[key] = snapshot.DeviceResponse(deviceType, name)
+		if _, known := deviceKinds[deviceType]; known && (devices == nil || devices[key]) {
+			messages[key] = nil
 		}
 	}
-	return messages
+	return indexCaptured(messages, snapshot.Devices)
 }
 
 // indexFrames holds the frames each generator returned, by device and for

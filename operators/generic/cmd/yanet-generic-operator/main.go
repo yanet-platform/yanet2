@@ -7,6 +7,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/yanet-platform/yanet2/common/go/operator"
+	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	op "github.com/yanet-platform/yanet2/operators/generic/operator"
 )
@@ -23,5 +24,8 @@ func main() {
 }
 
 func factory(cfg *op.Config, log *zap.Logger) (operator.Runnable, error) {
-	return op.NewOperator(cfg, op.WithFlatBuffers(aclfb.ACLService_BinarySchema), op.WithLog(log))
+	return op.NewOperator(cfg,
+		op.WithFlatBuffers(aclfb.ACLService_BinarySchema, plainfb.DevicePlainService_BinarySchema),
+		op.WithLog(log),
+	)
 }
