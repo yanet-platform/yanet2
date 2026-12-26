@@ -21,23 +21,16 @@ use crate::pager;
 /// Call it from the render closure of [`output::data`], like every other
 /// human renderer.
 pub fn print_names(names: &[String], empty: Arguments) {
-    if names.is_empty() {
-        output::empty(empty);
-        return;
-    }
-
-    print_sorted(names);
+    print_sorted(names, || output::empty(empty));
 }
 
 /// [`print_names`] whose empty report also carries `hint`, see
 /// [`output::empty_with_hint`].
-pub fn print_names_with_hint(names: &[String], empty: Arguments, hint: Arguments) {
-    if names.is_empty() {
-        output::empty_with_hint(empty, hint);
-        return;
-    }
-
-    print_sorted(names);
+pub fn print_names_with_hint<T>(names: impl IntoIterator<Item = T>, empty: Arguments, hint: Arguments)
+where
+    T: AsRef<str> + Ord,
+{
+    print_sorted(names, || output::empty_with_hint(empty, hint));
 }
 
 /// The key/value block of one object: keys dimmed and aligned, a list
@@ -116,17 +109,28 @@ impl KeyValue {
     }
 }
 
-fn print_sorted(names: &[String]) {
-    for name in sorted_names(names) {
+fn print_sorted<T>(names: impl IntoIterator<Item = T>, empty: impl FnOnce())
+where
+    T: AsRef<str> + Ord,
+{
+    let names = sorted_names(names);
+    if names.len() == 0 {
+        empty();
+        return;
+    }
+    for name in names {
         println!("{name}");
     }
 }
 
-fn sorted_names(names: &[String]) -> Vec<String> {
-    let mut names: Vec<&str> = names.iter().map(String::as_str).collect();
+fn sorted_names<T>(names: impl IntoIterator<Item = T>) -> impl ExactSizeIterator<Item = String>
+where
+    T: AsRef<str> + Ord,
+{
+    let mut names: Vec<_> = names.into_iter().collect();
     names.sort_unstable();
 
-    names.into_iter().map(escape_wire_text).collect()
+    names.into_iter().map(|name| escape_wire_text(name.as_ref()))
 }
 
 /// Spells out the non-printable characters, quotes and backslashes of text
@@ -443,7 +447,10 @@ mod test {
     fn test_sorted_names_sorts_the_raw_names_before_escaping() {
         let names = ["de\ncap".to_owned(), "a\u{7f}".to_owned(), "a}".to_owned()];
 
-        assert_eq!(vec!["a}", "a\\u{7f}", "de\\ncap"], sorted_names(&names));
+        assert_eq!(
+            vec!["a}", "a\\u{7f}", "de\\ncap"],
+            sorted_names(&names).collect::<Vec<_>>()
+        );
     }
 
     #[test]

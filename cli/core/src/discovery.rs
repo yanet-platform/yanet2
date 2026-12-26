@@ -214,7 +214,8 @@ pub fn list_services<'a>(connection: &'a Connection, suffix: &'a str) -> Discove
         let registry = gateway::list_services(connection, "discover").await?;
         let mut services: Vec<String> = registry
             .services()
-            .filter_map(|entry| entry.backend.map(|backend| backend.name))
+            .iter()
+            .filter_map(|entry| entry.backend()?.name())
             .filter(|name| has_suffix(name, suffix))
             .map(str::to_owned)
             .collect();

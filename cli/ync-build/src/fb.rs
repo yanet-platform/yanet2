@@ -18,6 +18,7 @@ pub struct FlatBuffers {
     root: PathBuf,
     schema: PathBuf,
     runtime: &'static str,
+    serialize: &'static [&'static str],
     extern_paths: BTreeMap<&'static str, &'static str>,
 }
 
@@ -30,6 +31,7 @@ pub fn flatbuffers(root: impl AsRef<Path>, schema: &str) -> FlatBuffers {
         root: root.as_ref().to_owned(),
         schema: root.as_ref().join(schema),
         runtime: "::ync::rpc",
+        serialize: &[],
         extern_paths: BTreeMap::new(),
     }
 }
@@ -38,6 +40,16 @@ impl FlatBuffers {
     /// Sets the runtime path for crates below `ync`.
     pub fn runtime(self, runtime: &'static str) -> Self {
         Self { runtime, ..self }
+    }
+
+    /// Enables JSON output from the named roots and their nested tables and
+    /// structs. Use fully qualified schema names.
+    ///
+    /// The client crate supplies serde, the FlatBuffers serialize feature and
+    /// any enum mappings. Absent strings and vectors serialize as empty
+    /// values and absent tables as null.
+    pub fn serialize(self, roots: &'static [&'static str]) -> Self {
+        Self { serialize: roots, ..self }
     }
 
     /// Uses an existing Rust module for RPC roots in the given namespace.
@@ -110,6 +122,7 @@ impl FlatBuffers {
              mod generated {{ include!(\"{stem}_generated.rs\"); }}\n\
              pub use generated::*;\n"
         );
+        serializers(schema, self.serialize, &mut buf)?;
         let mut responses = BTreeSet::new();
         for service in schema.services().into_iter().flatten() {
             let name = service.name();
@@ -150,6 +163,58 @@ impl FlatBuffers {
         fs::write(out.join(format!("{stem}_client.rs")), buf)?;
         Ok(())
     }
+}
+
+/// Keep schema names and declaration order even when Rust escapes a field
+/// name and reflection lists fields alphabetically.
+fn serializers(schema: Schema<'_>, roots: &[&str], buf: &mut String) -> Result<(), Box<dyn Error>> {
+    let objects = schema.objects();
+    let mut pending = Vec::new();
+    for &name in roots {
+        let root = objects
+            .iter()
+            .find(|object| object.name() == name)
+            .ok_or_else(|| format!("unknown FlatBuffers serialization root {name}"))?;
+        pending.push(root);
+    }
+
+    let mut seen = BTreeSet::new();
+    while let Some(object) = pending.pop() {
+        if !seen.insert(object.name()) {
+            continue;
+        }
+        let path = table_path(object.name());
+        let name = object.name().rsplit('.').next().unwrap();
+        let lifetime = if object.is_struct() { "" } else { "<'_>" };
+        let mut fields: Vec<_> = object.fields().iter().filter(|field| !field.deprecated()).collect();
+        fields.sort_unstable_by_key(|field| field.id());
+        let binding = if fields.is_empty() { "state" } else { "mut state" };
+        writeln!(
+            buf,
+            r#"impl ::serde::Serialize for {path}{lifetime} {{
+                fn serialize<S>(&self, serializer: S) -> ::core::result::Result<S::Ok, S::Error>
+                where S: ::serde::Serializer {{
+                    use ::serde::ser::SerializeStruct as _;
+                    let {binding} = serializer.serialize_struct({name:?}, {})?;"#,
+            fields.len(),
+        )?;
+        for field in fields {
+            let name = field.name();
+            let accessor = if name == "type" { "type_" } else { name };
+            let ty = field.type_();
+            if ty.base_type() == BaseType::Obj || ty.element() == BaseType::Obj {
+                pending.push(objects.get(ty.index() as usize));
+            }
+            let default = match ty.base_type() {
+                BaseType::Union => return Err(format!("cannot serialize FlatBuffers union {path}.{name}").into()),
+                BaseType::String | BaseType::Vector if !field.required() => ".unwrap_or_default()",
+                _ => "",
+            };
+            writeln!(buf, "state.serialize_field({name:?}, &self.{accessor}(){default})?;")?;
+        }
+        writeln!(buf, "state.end() }} }}")?;
+    }
+    Ok(())
 }
 
 /// Rejects invalid table headers, null table offsets and unknown union

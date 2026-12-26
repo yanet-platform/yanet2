@@ -2,6 +2,7 @@
 
 use clap::{CommandFactory, Parser};
 use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
+use metrics_client::{Labels, Metrics, fb};
 use tabled::Tabled;
 use ync::{
     GlobalArgs,
@@ -9,7 +10,7 @@ use ync::{
     discovery::Family,
     display,
     errors::Error,
-    metrics::{Histogram, Label, Metric, Value},
+    metrics::Label,
     output,
 };
 
@@ -119,49 +120,8 @@ async fn run_probe(connection: &Connection, name: &str, tags: &[Label<'_>]) -> R
         Err(err) => return Err(METRICS.suggest(connection, err).await),
     };
 
-    let metrics = metrics_client::metrics(&response).collect::<Vec<_>>();
-    let total = metrics.len();
-
-    output::data(
-        || &metrics,
-        || {
-            if metrics.is_empty() {
-                output::empty(format_args!("No metrics found for {name}."));
-                return;
-            }
-
-            let mut scalars: Vec<&Metric> = metrics
-                .iter()
-                .filter(|m| !matches!(&m.value, Value::Histogram(_)))
-                .collect();
-            scalars.sort_by(|a, b| a.name.cmp(b.name));
-
-            let mut histograms: Vec<&Metric> = metrics
-                .iter()
-                .filter(|m| matches!(&m.value, Value::Histogram(_)))
-                .collect();
-            histograms.sort_by(|a, b| a.name.cmp(b.name));
-
-            if !scalars.is_empty() {
-                let rows: Vec<MetricRow> = scalars.iter().map(|m| MetricRow::from(*m)).collect();
-                display::print_table_from_entries(rows);
-            }
-
-            if !histograms.is_empty() {
-                println!();
-                println!("Histograms");
-                println!();
-
-                for metric in &histograms {
-                    if let Value::Histogram(h) = &metric.value {
-                        print_histogram(metric.name, &metric.labels, h);
-                    }
-                }
-            }
-
-            println!("summary: {total} metrics");
-        },
-    );
+    let metrics = metrics_client::metrics(&response);
+    output::data(|| metrics, || print_metrics(name, metrics));
 
     Ok(())
 }
@@ -170,49 +130,74 @@ fn service_candidates() -> Vec<CompletionCandidate> {
     METRICS.candidates(Cmd::command)
 }
 
-/// A displayable row for the metrics table.
-#[derive(Debug, Tabled)]
-pub struct MetricRow {
+#[derive(Tabled)]
+struct MetricRow<'a> {
     #[tabled(rename = "Name")]
-    pub name: String,
+    name: &'a str,
     #[tabled(rename = "Labels")]
-    pub labels: String,
+    labels: String,
     #[tabled(rename = "Type")]
-    pub kind: String,
+    kind: &'static str,
     #[tabled(rename = "Value")]
-    pub value: String,
+    value: String,
 }
 
-impl From<&Metric<'_>> for MetricRow {
-    fn from(m: &Metric) -> Self {
-        let labels = {
-            let s = format_labels(&m.labels);
-            if s.is_empty() { "-".to_string() } else { s }
+fn print_metrics(service: &str, metrics: Metrics<'_>) {
+    if metrics.is_empty() {
+        output::empty(format_args!("No metrics found for {service}."));
+        return;
+    }
+
+    let mut rows = Vec::new();
+    let mut histograms = Vec::new();
+    for metric in metrics {
+        let (kind, value) = if let Some(counter) = metric.value_as_counter() {
+            ("counter", counter.value().to_string())
+        } else if let Some(gauge) = metric.value_as_gauge() {
+            ("gauge", gauge.value().to_string())
+        } else {
+            histograms.push(metric);
+            continue;
         };
 
-        let (kind, value) = match &m.value {
-            Value::Counter(c) => ("counter".to_string(), c.to_string()),
-            Value::Gauge(g) => ("gauge".to_string(), g.to_string()),
-            Value::Histogram(h) => ("histogram".to_string(), format!("count={}", h.total_count)),
-        };
+        let name = metric.name().unwrap_or_default();
+        let mut labels = format_labels(metric.labels().unwrap_or_default());
+        if labels.is_empty() {
+            labels.push('-');
+        }
+        rows.push(MetricRow { name, labels, kind, value });
+    }
 
-        Self {
-            name: m.name.to_owned(),
-            labels,
-            kind,
-            value,
+    if !rows.is_empty() {
+        rows.sort_by_key(|row| row.name);
+        display::print_table_from_entries(rows);
+    }
+
+    if !histograms.is_empty() {
+        println!();
+        println!("Histograms");
+        println!();
+
+        histograms.sort_by_key(|metric| metric.name().unwrap_or_default());
+        for metric in histograms {
+            print_histogram(metric);
         }
     }
+
+    println!("summary: {} metrics", metrics.len());
 }
 
-/// Returns the `k=v, k=v` join of `labels`, or an empty string when `labels`
-/// is empty.
-fn format_labels(labels: &[Label]) -> String {
-    labels
-        .iter()
-        .map(|l| format!("{}={}", l.name, l.value))
-        .collect::<Vec<_>>()
-        .join(", ")
+fn format_labels(labels: Labels<'_>) -> String {
+    let mut result = String::new();
+    for label in labels {
+        if !result.is_empty() {
+            result.push_str(", ");
+        }
+        result.push_str(label.name().unwrap_or_default());
+        result.push('=');
+        result.push_str(label.value().unwrap_or_default());
+    }
+    result
 }
 
 /// Formats `value` as a human-readable bound string.
@@ -235,43 +220,32 @@ fn format_bound(value: f64) -> String {
     format!("{value}")
 }
 
-/// Prints a single histogram block to stdout.
-fn print_histogram(name: &str, labels: &[Label], histogram: &Histogram) {
-    let label_str = format_labels(labels);
-    if label_str.is_empty() {
+fn print_histogram(metric: fb::Metric<'_>) {
+    let name = metric.name().unwrap_or_default();
+    let labels = format_labels(metric.labels().unwrap_or_default());
+    if labels.is_empty() {
         println!("{name}");
     } else {
-        println!("{name} {{{label_str}}}");
+        println!("{name} {{{labels}}}");
     }
 
-    let buckets = &histogram.buckets;
+    let histogram = metric.value_as_histogram().expect("verified metric has a known value");
+    let buckets = histogram.buckets().unwrap_or_default();
 
-    if buckets.is_empty() {
-        println!("  count = {}", histogram.total_count);
-        println!();
-        return;
-    }
-
-    let bounds: Vec<(String, String)> = buckets
-        .iter()
-        .enumerate()
-        .map(|(idx, bucket)| {
-            let lower = if idx == 0 { 0.0 } else { buckets[idx - 1].upper_bound };
-            (format_bound(lower), format_bound(bucket.upper_bound))
-        })
-        .collect();
-
-    let wl = bounds.iter().map(|(l, _)| l.len()).max().unwrap_or(0);
-    let wu = bounds.iter().map(|(_, u)| u.len()).max().unwrap_or(0);
+    let mut bounds = Vec::with_capacity(buckets.len() + 1);
+    bounds.push(String::from("0"));
+    bounds.extend(buckets.iter().map(|bucket| format_bound(bucket.upper_bound())));
+    let wl = bounds[..buckets.len()].iter().map(String::len).max().unwrap_or(0);
+    let wu = bounds[1..].iter().map(String::len).max().unwrap_or(0);
 
     display::print_bars(
         buckets
             .iter()
-            .zip(&bounds)
-            .map(|(bucket, (lower, upper))| (format!("{lower:>wl$} .. {upper:>wu$}"), bucket.count)),
+            .zip(bounds.array_windows())
+            .map(|(bucket, [lower, upper])| (format!("{lower:>wl$} .. {upper:>wu$}"), bucket.count())),
     );
 
-    println!("  count = {}", histogram.total_count);
+    println!("  count = {}", histogram.total_count());
     println!();
 }
 

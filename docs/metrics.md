@@ -42,6 +42,18 @@ ACL's `GetMetricsRules` uses [five position selectors](../modules/acl/controlpla
 and the same response. An empty selector matches any position. Other values
 match literally, including `*`.
 
+Rust clients should keep the `metrics_client::Response` alive while reading
+its data. `metrics_client::metrics(&response)` now returns a borrowed vector
+of `metrics_client::fb::Metric` tables. Use `.iter()` for iterator methods or
+pass the vector directly to Serde. `metrics_client::counters(&response)`
+returns the same view if every series is a counter.
+
+Replace `ync::metrics::Metric` field access with `name()`, `labels()` and
+`label_value("config")`. Use `value_as_counter()`, `value_as_gauge()` or
+`value_as_histogram()` to read the matching variant. The first two expose
+`value()` and the last exposes `buckets()` and `total_count()`. Keep using
+`ync::metrics::Label` for request filters.
+
 ## Worker metrics
 
 One series per dataplane worker thread. Cumulative counters carry the

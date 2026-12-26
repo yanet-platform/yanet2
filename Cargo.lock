@@ -611,6 +611,7 @@ checksum = "2b0b29c95a6f9bbe80ede8bc6954f7d58185a9efa2b6de5d37f5fc4234c52a60"
 dependencies = [
  "bitflags",
  "rustc_version",
+ "serde",
 ]
 
 [[package]]
@@ -2625,6 +2626,7 @@ dependencies = [
  "flatbuffers 26.12.11",
  "netip",
  "serde",
+ "serde_json",
  "serde_yaml",
  "tabled",
  "tokio",
@@ -2926,6 +2928,8 @@ name = "yanet-cli-metrics-client"
 version = "0.8.0"
 dependencies = [
  "flatbuffers 26.12.11",
+ "serde",
+ "serde_json",
  "tonic",
  "yanet-cli",
  "yanet-cli-build",

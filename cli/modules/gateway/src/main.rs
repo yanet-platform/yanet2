@@ -43,16 +43,15 @@ async fn run(cmd: Cmd) -> Result<(), Error> {
 async fn list_services(connection: &Connection) -> Result<(), Error> {
     let registry = gateway::list_services(connection, "gateway").await?;
     output::data(
-        || registry.services().collect::<Vec<_>>(),
+        || registry.services(),
         || {
-            let rows: Vec<ServiceRow> = registry.services().map(ServiceRow::from).collect();
-
-            if rows.is_empty() {
+            let services = registry.services();
+            if services.is_empty() {
                 output::empty(format_args!("No services registered."));
                 return;
             }
 
-            ync::display::print_table_from_entries(&rows);
+            ync::display::print_table_from_entries(services.iter().map(ServiceRow::from));
         },
     );
 
@@ -61,40 +60,39 @@ async fn list_services(connection: &Connection) -> Result<(), Error> {
 
 /// A displayable row for the gateway services table.
 #[derive(Debug, Tabled)]
-pub struct ServiceRow {
+pub struct ServiceRow<'a> {
     #[tabled(rename = "Name")]
-    pub name: String,
+    pub name: &'a str,
     #[tabled(rename = "Kind")]
-    pub kind: String,
+    pub kind: &'static str,
     #[tabled(rename = "Endpoint")]
-    pub endpoint: String,
+    pub endpoint: &'a str,
     #[tabled(rename = "Last seen")]
     pub last_seen: String,
 }
 
-impl From<RegisteredBackend<'_>> for ServiceRow {
-    fn from(backend: RegisteredBackend<'_>) -> Self {
+impl<'a> From<RegisteredBackend<'a>> for ServiceRow<'a> {
+    fn from(backend: RegisteredBackend<'a>) -> Self {
         let (name, endpoint) = backend
-            .backend
-            .map(|desc| (desc.name.to_owned(), desc.endpoint.to_owned()))
+            .backend()
+            .map(|desc| (desc.name().unwrap_or_default(), desc.endpoint().unwrap_or_default()))
             .unwrap_or_default();
 
         Self {
             name,
-            kind: kind_display(backend.kind),
+            kind: kind_display(backend.kind()),
             endpoint,
-            last_seen: last_seen_cell(backend.kind, backend.last_seen_at.as_ref()),
+            last_seen: last_seen_cell(backend.kind(), backend.last_seen_at()),
         }
     }
 }
 
-/// Returns the human-readable label for a `BackendKind`.
-fn kind_display(kind: BackendKind) -> String {
+fn kind_display(kind: BackendKind) -> &'static str {
     match kind {
-        BackendKind::Builtin => "built-in".to_string(),
-        BackendKind::InProcess => "in-process".to_string(),
-        BackendKind::External => "external".to_string(),
-        BackendKind::Unspecified => "unspecified".to_string(),
+        BackendKind::BACKEND_KIND_BUILTIN => "built-in",
+        BackendKind::BACKEND_KIND_IN_PROCESS => "in-process",
+        BackendKind::BACKEND_KIND_EXTERNAL => "external",
+        _ => "unspecified",
     }
 }
 
@@ -102,10 +100,10 @@ fn kind_display(kind: BackendKind) -> String {
 /// so a stale external registration remains visible.
 fn last_seen_cell(kind: BackendKind, ts: Option<&Timestamp>) -> String {
     match kind {
-        BackendKind::Builtin | BackendKind::InProcess => "\u{2014}".to_string(),
-        BackendKind::External | BackendKind::Unspecified => ts
-            .filter(|ts| ts.seconds != 0 || ts.nanos != 0)
-            .map(|ts| humanfmt::age_since(ts.seconds, SystemTime::now()))
+        BackendKind::BACKEND_KIND_BUILTIN | BackendKind::BACKEND_KIND_IN_PROCESS => "\u{2014}".to_string(),
+        _ => ts
+            .filter(|ts| ts.seconds() != 0 || ts.nanos() != 0)
+            .map(|ts| humanfmt::age_since(ts.seconds(), SystemTime::now()))
             .unwrap_or_else(|| "-".to_string()),
     }
 }
@@ -116,41 +114,45 @@ mod test {
 
     #[test]
     fn test_kind_display_all_variants() {
-        assert_eq!("built-in", kind_display(BackendKind::Builtin));
-        assert_eq!("in-process", kind_display(BackendKind::InProcess));
-        assert_eq!("external", kind_display(BackendKind::External));
-        assert_eq!("unspecified", kind_display(BackendKind::Unspecified));
+        assert_eq!("built-in", kind_display(BackendKind::BACKEND_KIND_BUILTIN));
+        assert_eq!("in-process", kind_display(BackendKind::BACKEND_KIND_IN_PROCESS));
+        assert_eq!("external", kind_display(BackendKind::BACKEND_KIND_EXTERNAL));
+        assert_eq!("unspecified", kind_display(BackendKind::BACKEND_KIND_UNSPECIFIED));
+        assert_eq!("unspecified", kind_display(BackendKind(99)));
     }
 
     #[test]
     fn test_last_seen_cell_builtin_shows_em_dash() {
-        let ts = Timestamp { seconds: 1_000_000, nanos: 0 };
-        assert_eq!("\u{2014}", last_seen_cell(BackendKind::Builtin, Some(&ts)));
+        let ts = Timestamp::new(1_000_000, 0);
+        assert_eq!("\u{2014}", last_seen_cell(BackendKind::BACKEND_KIND_BUILTIN, Some(&ts)));
     }
 
     #[test]
     fn test_last_seen_cell_in_process_shows_em_dash() {
-        let ts = Timestamp { seconds: 1_000_000, nanos: 0 };
-        assert_eq!("\u{2014}", last_seen_cell(BackendKind::InProcess, Some(&ts)));
+        let ts = Timestamp::new(1_000_000, 0);
+        assert_eq!(
+            "\u{2014}",
+            last_seen_cell(BackendKind::BACKEND_KIND_IN_PROCESS, Some(&ts))
+        );
     }
 
     #[test]
     fn test_last_seen_cell_external_shows_age() {
         let now = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
-        let ts = Timestamp {
-            seconds: now.as_secs() as i64 - 5,
-            nanos: 0,
-        };
-        assert_ne!("\u{2014}", last_seen_cell(BackendKind::External, Some(&ts)));
+        let ts = Timestamp::new(now.as_secs() as i64 - 5, 0);
+        assert_ne!(
+            "\u{2014}",
+            last_seen_cell(BackendKind::BACKEND_KIND_EXTERNAL, Some(&ts))
+        );
     }
 
     #[test]
     fn test_last_seen_cell_unspecified_shows_age() {
         let now = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
-        let ts = Timestamp {
-            seconds: now.as_secs() as i64 - 5,
-            nanos: 0,
-        };
-        assert_ne!("\u{2014}", last_seen_cell(BackendKind::Unspecified, Some(&ts)));
+        let ts = Timestamp::new(now.as_secs() as i64 - 5, 0);
+        assert_ne!(
+            "\u{2014}",
+            last_seen_cell(BackendKind::BACKEND_KIND_UNSPECIFIED, Some(&ts))
+        );
     }
 }

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use flatbuffers::{FlatBufferBuilder, Vector, WIPOffset};
 use netip::{Ipv4Network, Ipv6Network};
-use serde::Serialize;
+use serde::{Serialize, Serializer, ser::SerializeStruct};
 use ync::rpc::FlatRequest;
 
 use crate::{
@@ -33,15 +33,6 @@ pub fn list() -> FlatRequest<fb::ListConfigsRequest<'static>> {
     let mut builder = FlatBufferBuilder::new();
     let root = fb::ListConfigsRequest::create(&mut builder, &fb::ListConfigsRequestArgs {});
     FlatRequest::finish(builder, root)
-}
-
-pub fn names(response: fb::ListConfigsResponse<'_>) -> Vec<String> {
-    response
-        .configs()
-        .unwrap_or_default()
-        .iter()
-        .map(str::to_owned)
-        .collect()
 }
 
 pub fn show(name: &str) -> FlatRequest<fb::ShowConfigRequest<'static>> {
@@ -237,14 +228,26 @@ impl Transport {
     }
 }
 
-impl From<fb::ShowConfigResponse<'_>> for ACLConfig {
-    fn from(response: fb::ShowConfigResponse<'_>) -> Self {
-        Self {
-            name: response.name().unwrap_or_default().to_owned(),
-            rules: response.rules().unwrap_or_default().iter().map(Rule::from).collect(),
-            fwtable_name_v4: Some(response.fwtable_name_v4().unwrap_or_default().to_owned()),
-            fwtable_name_v6: Some(response.fwtable_name_v6().unwrap_or_default().to_owned()),
-        }
+impl Serialize for fb::ShowConfigResponse<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut config = serializer.serialize_struct("ACLConfig", 4)?;
+        config.serialize_field("name", self.name().unwrap_or_default())?;
+        config.serialize_field("rules", &self.rules().unwrap_or_default())?;
+        config.serialize_field("fwtable_name_v4", self.fwtable_name_v4().unwrap_or_default())?;
+        config.serialize_field("fwtable_name_v6", self.fwtable_name_v6().unwrap_or_default())?;
+        config.end()
+    }
+}
+
+impl Serialize for fb::Rule<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        Rule::from(*self).serialize(serializer)
     }
 }
 
@@ -370,40 +373,11 @@ impl From<fb::Icmp<'_>> for Icmp {
     }
 }
 
-#[derive(Serialize)]
-pub struct RuleCounter<'a> {
-    pub config: &'a str,
-    pub device: &'a str,
-    pub pipeline: &'a str,
-    pub function: &'a str,
-    pub chain: &'a str,
-    pub counter: &'a str,
-    pub packets: u64,
-    pub bytes: u64,
-}
-
-pub fn read_counters(response: fb::GetRulesCountersResponse<'_>) -> Vec<RuleCounter<'_>> {
-    response
-        .counters()
-        .unwrap_or_default()
-        .iter()
-        .map(|entry| RuleCounter {
-            config: entry.config().unwrap_or_default(),
-            device: entry.device().unwrap_or_default(),
-            pipeline: entry.pipeline().unwrap_or_default(),
-            function: entry.function().unwrap_or_default(),
-            chain: entry.chain().unwrap_or_default(),
-            counter: entry.counter().unwrap_or_default(),
-            packets: entry.packets(),
-            bytes: entry.bytes(),
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use core::assert_matches;
 
+    use serde_json::json;
     use tonic::Request;
     use ync::rpc::{Decode, Encode, FlatResponse};
 
@@ -435,6 +409,38 @@ mod tests {
         let data = builder.finished_data().to_vec();
         let response = FlatResponse::<fb::ShowConfigResponse<'static>>::decode_message(data.into()).unwrap();
         assert_eq!(1_000_000, response.root().rules().unwrap().len());
+    }
+
+    #[test]
+    fn test_rule_counter_json_preserves_position_defaults_and_full_width_totals() {
+        let mut builder = FlatBufferBuilder::new();
+        let config = builder.create_string("edge");
+        let counter = builder.create_string("accepted");
+        let entry = fb::RuleCounter::create(
+            &mut builder,
+            &fb::RuleCounterArgs {
+                config: Some(config),
+                counter: Some(counter),
+                packets: u64::MAX,
+                bytes: 1 << 60,
+                ..Default::default()
+            },
+        );
+        let counters = builder.create_vector(&[entry]);
+        let response = fb::GetRulesCountersResponse::create(
+            &mut builder,
+            &fb::GetRulesCountersResponseArgs { counters: Some(counters) },
+        );
+        builder.finish_minimal(response);
+        let response = flatbuffers::root::<fb::GetRulesCountersResponse<'_>>(builder.finished_data()).unwrap();
+
+        assert_eq!(
+            json!([{
+                "config": "edge", "device": "", "pipeline": "", "function": "", "chain": "",
+                "counter": "accepted", "packets": u64::MAX, "bytes": 1u64 << 60,
+            }]),
+            serde_json::to_value(response.counters().unwrap()).unwrap(),
+        );
     }
 
     #[test]
@@ -485,7 +491,7 @@ rules:
             first.sources4().unwrap().bytes().as_ptr(),
             second.sources4().unwrap().bytes().as_ptr()
         );
-        let shown = ACLConfig::from(response);
+        let shown: ACLConfig = serde_json::from_value(serde_json::to_value(response).unwrap()).unwrap();
         assert_eq!(config.name, shown.name);
         assert_eq!(config.rules, shown.rules);
         assert_eq!(Some("four"), shown.fwtable_name_v4.as_deref());
