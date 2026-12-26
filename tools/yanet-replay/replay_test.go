@@ -50,7 +50,7 @@ import (
 
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
-	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
+	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
 )
@@ -114,17 +114,16 @@ func silenceGenerators(
 ) {
 	tb.Helper()
 
-	client := trafgenpb.NewTrafgenServiceClient(connection)
+	client := trafgenfb.NewTrafgenServiceClient(connection)
 	for info := range snapshot.Instance.AllDevices() {
 		if string(info.Type()) != "trafgen" {
 			continue
 		}
 		name := string(info.Name())
-		config, _ := snapshot.DeviceResponse("trafgen", name).(*trafgenpb.ShowConfigResponse)
-		if config == nil || config.GetRatePps() == 0 {
+		if snapshot.GeneratorRate(name) == 0 {
 			continue
 		}
-		if _, err := client.SetRate(tb.Context(), &trafgenpb.SetRateRequest{Name: name}); err != nil {
+		if _, err := client.SetRate(tb.Context(), trafgenfb.NewSetRateRequest(name, 0)); err != nil {
 			tb.Fatalf("stop the generator %s: %v", name, err)
 		}
 		fmt.Fprintf(output, "generator %s stopped for the capture: its frames would run beside those of the capture\n", name)

@@ -100,7 +100,7 @@ func Test_LoadDescriptorSet_RefusesUnreadableFile(t *testing.T) {
 // without the spelled service refuses the method, although this binary
 // links it.
 func Test_NewMethodRequest_RejectsServiceOutsideTheSet(t *testing.T) {
-	common := protodesc.ToFileDescriptorProto((&commonpb.Device{}).ProtoReflect().Descriptor().ParentFile())
+	common := protodesc.ToFileDescriptorProto((&commonpb.IPv4Address{}).ProtoReflect().Descriptor().ParentFile())
 	files, err := operator.LoadDescriptorSet(writeDescriptorSet(t, common))
 	require.NoError(t, err)
 

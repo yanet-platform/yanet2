@@ -3,7 +3,6 @@ package trafgen
 import (
 	"fmt"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
@@ -33,9 +32,9 @@ func NewBackend(owner *agent.Agent, options ...cpconfig.UpdateOption) *backend {
 func (m *backend) Update(name string, payload *DeviceState) (crud.Handle, error) {
 	device, err := trafgenshm.NewDevice(m.agent, cpconfig.DeviceConfig{
 		Name:   name,
-		Input:  devicePipelines(payload.Input),
-		Output: devicePipelines(payload.Output),
-	}, flattenFrames(payload.Packets), payload.RatePps)
+		Input:  payload.Input,
+		Output: payload.Output,
+	}, payload.Frames, payload.RatePps)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create device config: %w", err)
 	}
@@ -58,38 +57,6 @@ func (m *backend) Delete(name string) error {
 		return fmt.Errorf("failed to delete device %q: %w", name, err)
 	}
 	return nil
-}
-
-// flattenFrames concatenates the per-packet frames into the frames a
-// device replays: their bytes back to back and the length of each.
-func flattenFrames(packets [][]byte) trafgenshm.Frames {
-	if len(packets) == 0 {
-		return trafgenshm.Frames{}
-	}
-
-	lengths := make([]uint32, len(packets))
-	total := 0
-	for idx, packet := range packets {
-		lengths[idx] = uint32(len(packet))
-		total += len(packet)
-	}
-
-	data := make([]byte, 0, total)
-	for _, packet := range packets {
-		data = append(data, packet...)
-	}
-
-	return trafgenshm.Frames{Data: data, Lengths: lengths}
-}
-
-// devicePipelines converts service pipeline assignments into the pipelines
-// a device entry runs.
-func devicePipelines(pipelines []commonpb.Pipeline) []cpconfig.DevicePipelineConfig {
-	out := make([]cpconfig.DevicePipelineConfig, 0, len(pipelines))
-	for _, pipeline := range pipelines {
-		out = append(out, cpconfig.DevicePipelineConfig{Name: pipeline.Name, Weight: pipeline.Weight})
-	}
-	return out
 }
 
 // deviceHandle owns a trafgen device the backend built until its free

@@ -23,13 +23,12 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
-	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
+	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
 	vlanfb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanfb/v1"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
@@ -221,21 +220,25 @@ func Test_Replay_SnapshotRoundTrip_Generator(t *testing.T) {
 	pipelines := ynfb.NewPipelineServiceClient(original.Connection())
 	_, err := pipelines.Update(ctx, ynfb.NewUpdatePipelineRequest("gen", nil))
 	require.NoError(t, err)
-	generators := trafgenpb.NewTrafgenServiceClient(original.Connection())
-	_, err = generators.UpdateDevice(ctx, &trafgenpb.UpdateDeviceRequest{
-		Name:   "tg0",
-		Device: &commonpb.Device{Input: []*commonpb.DevicePipeline{{Name: "gen", Weight: 1}}},
-	})
+	generators := trafgenfb.NewTrafgenServiceClient(original.Connection())
+	_, err = generators.UpdateDevice(ctx, trafgenfb.NewUpdateDeviceRequest("tg0", &commonfb.DeviceT{
+		Input: []*commonfb.DevicePipelineT{{Name: "gen", Weight: 1}},
+	}))
 	require.NoError(t, err)
-	_, err = generators.UploadPcap(ctx, &trafgenpb.UploadPcapRequest{
-		Name: "tg0", Pcap: captureBytes(t, frames),
-	})
+	_, err = generators.UploadPcap(ctx, trafgenfb.NewUploadPcapRequest("tg0", captureBytes(t, frames)))
 	require.NoError(t, err)
-	_, err = generators.SetRate(ctx, &trafgenpb.SetRateRequest{Name: "tg0", RatePps: 1000})
+	_, err = generators.SetRate(ctx, trafgenfb.NewSetRateRequest("tg0", 1000))
 	require.NoError(t, err)
 
 	snapshot := captureOf(t, ctx, original)
-	require.Equal(t, frames, snapshot.FramesResponse("trafgen", "tg0").(*trafgenpb.ShowPacketsResponse).GetPackets())
+	captured := snapshot.Frames["tg0"]
+	require.NotNil(t, captured)
+	require.Equal(t, len(frames), captured.PacketsLength())
+	var packet trafgenfb.Packet
+	for idx, frame := range frames {
+		require.True(t, captured.Packets(&packet, idx))
+		require.Equal(t, frame, packet.DataBytes())
+	}
 
 	replayed := newInstance(t, planHarness(snapshot, nil, 0), "")
 	// The second replay meets a target that holds the frames of the
@@ -269,6 +272,7 @@ func Test_Replay_SnapshotRoundTrip_Generator(t *testing.T) {
 
 	var output bytes.Buffer
 	silenceGenerators(t, snapshot, replayed.Connection(), &output)
+	require.Equal(t, uint64(1000), snapshot.GeneratorRate("tg0"))
 	require.Zero(t, emitted(start.Add(4*time.Millisecond)))
 	require.Equal(t, "generator tg0 stopped for the capture: its frames would run beside those of the capture\n",
 		output.String())
@@ -635,25 +639,24 @@ func Test_Replay_Restore_RefusesAGeneratorHoldingFrames(t *testing.T) {
 	original := newInstance(t, plan(), "")
 	_, err := ynfb.NewPipelineServiceClient(original.Connection()).Update(ctx, ynfb.NewUpdatePipelineRequest("gen", nil))
 	require.NoError(t, err)
-	originalGenerators := trafgenpb.NewTrafgenServiceClient(original.Connection())
-	_, err = originalGenerators.UpdateDevice(ctx, &trafgenpb.UpdateDeviceRequest{
-		Name:   "tg0",
-		Device: &commonpb.Device{Input: []*commonpb.DevicePipeline{{Name: "gen", Weight: 1}}},
-	})
+	originalGenerators := trafgenfb.NewTrafgenServiceClient(original.Connection())
+	_, err = originalGenerators.UpdateDevice(ctx, trafgenfb.NewUpdateDeviceRequest("tg0", &commonfb.DeviceT{
+		Input: []*commonfb.DevicePipelineT{{Name: "gen", Weight: 1}},
+	}))
 	require.NoError(t, err)
-	_, err = originalGenerators.SetRate(ctx, &trafgenpb.SetRateRequest{Name: "tg0", RatePps: 1000})
+	_, err = originalGenerators.SetRate(ctx, trafgenfb.NewSetRateRequest("tg0", 1000))
 	require.NoError(t, err)
 	snapshot := captureOf(t, ctx, original)
 
 	// The target loaded the generator with frames of its own.
 	target := newInstance(t, plan(), "")
-	generators := trafgenpb.NewTrafgenServiceClient(target.Connection())
-	_, err = generators.UpdateDevice(ctx, &trafgenpb.UpdateDeviceRequest{Name: "tg0"})
+	generators := trafgenfb.NewTrafgenServiceClient(target.Connection())
+	_, err = generators.UpdateDevice(ctx, trafgenfb.NewUpdateDeviceRequest("tg0", nil))
 	require.NoError(t, err)
 	frames := [][]byte{
 		taggedFrame(t, 100, "10.1.2.3", "192.0.2.1", layers.IPProtocolUDP, 40000, 53, tcpFlags{}),
 	}
-	_, err = generators.UploadPcap(ctx, &trafgenpb.UploadPcapRequest{Name: "tg0", Pcap: captureBytes(t, frames)})
+	_, err = generators.UploadPcap(ctx, trafgenfb.NewUploadPcapRequest("tg0", captureBytes(t, frames)))
 	require.NoError(t, err)
 
 	report, err := snapshot.Restore(ctx, target.Connection(), yanetsnap.RestoreOptions{})
@@ -663,12 +666,15 @@ func Test_Replay_Restore_RefusesAGeneratorHoldingFrames(t *testing.T) {
 	require.Equal(t, "trafgen/tg0", report.Failures[0].Object)
 	require.ErrorContains(t, errors.New(report.Failures[0].Err),
 		"the target holds frames of the generator and the capture holds none; delete the device before the replay")
-	held, err := generators.ShowPackets(ctx, &trafgenpb.ShowPacketsRequest{Name: "tg0"})
+	held, err := generators.ShowPackets(ctx, trafgenfb.NewShowPacketsRequest("tg0"))
 	require.NoError(t, err)
-	require.Equal(t, frames, held.GetPackets())
-	config, err := generators.ShowConfig(ctx, &trafgenpb.ShowConfigRequest{Name: "tg0"})
+	require.Equal(t, len(frames), held.PacketsLength())
+	var packet trafgenfb.Packet
+	require.True(t, held.Packets(&packet, 0))
+	require.Equal(t, frames[0], packet.DataBytes())
+	config, err := generators.ShowConfig(ctx, trafgenfb.NewShowConfigRequest("tg0"))
 	require.NoError(t, err)
-	require.Zero(t, config.GetRatePps())
+	require.Zero(t, config.RatePps())
 	live, err := yanetsnap.ReadInstance(ctx, target.Connection())
 	require.NoError(t, err)
 	for device := range live.AllDevices() {

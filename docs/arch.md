@@ -137,7 +137,7 @@ Run `ync device list` to check the registry indices and names. New
 [snapshots](../tools/README.md) store the listing in `devices.fb` for
 inspection. Keep previous snapshots with their matching tools for rollback.
 
-## Upgrading plain, VLAN and VXLAN device clients
+## Upgrading device clients
 
 Upgrade the adapters, gateway, pipeline and generic operators, CLI,
 web UI and snapshot tools together. Replace the service names in clients,
@@ -148,18 +148,23 @@ access policies and generic operator method paths.
 | [Plain](../devices/plain/controlplane/plainfb/v1/plain.fbs) | `devices.plain.controlplane.plainpb.v1.DevicePlainService` | `devices.plain.controlplane.plainfb.v1.DevicePlainService` |
 | [VLAN](../devices/vlan/controlplane/vlanfb/v1/vlan.fbs) | `devices.vlan.controlplane.vlanpb.v1.DeviceVlanService` | `devices.vlan.controlplane.vlanfb.v1.DeviceVlanService` |
 | [VXLAN](../devices/vxlan/controlplane/vxlanfb/v1/vxlan.fbs) | `devices.vxlan.controlplane.vxlanpb.v1.DeviceVxlanService` | `devices.vxlan.controlplane.vxlanfb.v1.DeviceVxlanService` |
+| [Trafgen](../devices/trafgen/controlplane/trafgenfb/v1/trafgen.fbs) | `devices.trafgen.controlplane.trafgenpb.v1.TrafgenService` | `devices.trafgen.controlplane.trafgenfb.v1.TrafgenService` |
 
 These adapters use `application/grpc+flatbuffers` over gRPC and
 `application/flatbuffers` over HTTP. The web editor needs `ShowDevice`
 permission to read the VLAN ID and `GetDevice` to read VXLAN settings.
-The generic operator includes the VXLAN schema. Traffic generators still
-use protobuf.
+The generic operator includes all four device schemas. For Trafgen,
+allow `ShowConfig` and `ShowPackets` to inspect a capture. Grant
+`UpdateDevice`, `UploadPcap` and `SetRate` independently to edit bindings,
+replace frames and change the rate. HTTP uploads carry raw PCAP bytes
+inside the FlatBuffer. In generic operator YAML supply `pcap` as a
+sequence of bytes.
 
 Check both directions with `ync device plain show NAME` and verify the
 VLAN ID with `ync device vlan show NAME`. Read tunnel settings with
 `ync device vxlan get NAME`. A restarted control plane returns `NotFound`
 until the tunnel is configured again. Recapture [snapshots](../tools/README.md)
-containing plain, VLAN or VXLAN device JSON files.
+containing device or generator frame JSON files.
 Keep the previous clients, gateway and snapshots together for rollback.
 
 ## Rebuilding Go clients

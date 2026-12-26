@@ -80,8 +80,8 @@ func Test_WriteRequest_RefusesAFieldOfAnotherShape(t *testing.T) {
 // being sent unnamed.
 func Test_WriteRequest_RefusesANameFieldTheWriteLacks(t *testing.T) {
 	_, err := yanetsnap.WriteRequest(
-		&commonpb.Device{},
-		&commonpb.Device{},
+		&commonpb.IPv4Address{},
+		&commonpb.IPv4Address{},
 		"name",
 		"port0",
 	)

@@ -2,6 +2,7 @@ package trafgen
 
 import (
 	"bytes"
+	"compress/gzip"
 	"errors"
 	"fmt"
 	"net"
@@ -19,7 +20,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/configstore"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
@@ -27,7 +29,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
-	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
+	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
 	"github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenshm"
 )
 
@@ -35,10 +37,10 @@ import (
 // like the dataplane, reports a delete of a device it does not run as not
 // found.
 type recordingBackend struct {
-	packets [][]byte
+	frames  trafgenshm.Frames
 	ratePps uint64
-	input   []commonpb.Pipeline
-	output  []commonpb.Pipeline
+	input   []cpconfig.DevicePipelineConfig
+	output  []cpconfig.DevicePipelineConfig
 	calls   int
 	err     error
 
@@ -61,7 +63,7 @@ func (m *recordingBackend) Delete(name string) error {
 
 func (m *recordingBackend) Update(name string, payload *DeviceState) (crud.Handle, error) {
 	m.calls++
-	m.packets = payload.Packets
+	m.frames = payload.Frames
 	m.ratePps = payload.RatePps
 	m.input = payload.Input
 	m.output = payload.Output
@@ -110,102 +112,93 @@ func Test_TrafgenService_UploadSetRateShow(t *testing.T) {
 		bytes.Repeat([]byte{0xbb}, 30),
 	}
 
-	_, err := svc.UploadPcap(ctx, &trafgenpb.UploadPcapRequest{
-		Name: "trafgen0",
-		Pcap: buildPcap(t, frames),
-	})
+	request := fbtest.Receive(trafgenfb.NewUploadPcapRequest("trafgen0", buildPcap(t, frames)))
+	_, err := svc.UploadPcap(ctx, request)
+	clear(request.PcapBytes())
 	require.NoError(t, err)
-	require.Len(t, backend.packets, 2)
-	require.Len(t, backend.packets[0], 20)
-	require.Len(t, backend.packets[1], 30)
+	require.Equal(t, []uint32{20, 30}, backend.frames.Lengths)
+	require.Equal(t, bytes.Join(frames, nil), backend.frames.Data)
 
-	_, err = svc.SetRate(ctx, &trafgenpb.SetRateRequest{
-		Name:    "trafgen0",
-		RatePps: 1_000_000,
-	})
+	_, err = svc.SetRate(ctx, fbtest.Receive(trafgenfb.NewSetRateRequest("trafgen0", 1_000_000)))
 	require.NoError(t, err)
 	require.Equal(t, uint64(1_000_000), backend.ratePps)
 
-	show, err := svc.ShowConfig(ctx, &trafgenpb.ShowConfigRequest{Name: "trafgen0"})
+	config, err := svc.ShowConfig(ctx, fbtest.Receive(trafgenfb.NewShowConfigRequest("trafgen0")))
 	require.NoError(t, err)
-	require.Equal(t, uint64(1_000_000), show.RatePps)
-	require.Equal(t, uint32(2), show.FrameCount)
-	require.Equal(t, uint64(50), show.TotalBytes)
+	show := fbtest.Receive(config)
+	require.Equal(t, uint64(1_000_000), show.RatePps())
+	require.Equal(t, uint32(2), show.FrameCount())
+	require.Equal(t, uint64(50), show.TotalBytes())
 }
 
 func Test_TrafgenService_SetRateKeepsPcap(t *testing.T) {
 	svc, backend := newTestService()
 	ctx := t.Context()
 
-	_, err := svc.UploadPcap(ctx, &trafgenpb.UploadPcapRequest{
-		Name: "trafgen0",
-		Pcap: buildPcap(t, [][]byte{bytes.Repeat([]byte{0x01}, 64)}),
-	})
+	pcap := buildPcap(t, [][]byte{bytes.Repeat([]byte{0x01}, 64)})
+	_, err := svc.UploadPcap(ctx, fbtest.Receive(trafgenfb.NewUploadPcapRequest("trafgen0", pcap)))
 	require.NoError(t, err)
 
 	// Changing the rate must republish the same frames without a re-upload.
-	_, err = svc.SetRate(ctx, &trafgenpb.SetRateRequest{Name: "trafgen0", RatePps: 500})
+	_, err = svc.SetRate(ctx, fbtest.Receive(trafgenfb.NewSetRateRequest("trafgen0", 500)))
 	require.NoError(t, err)
-	require.Len(t, backend.packets, 1)
-	require.Len(t, backend.packets[0], 64)
+	require.Equal(t, []uint32{64}, backend.frames.Lengths)
+	require.Len(t, backend.frames.Data, 64)
 	require.Equal(t, uint64(500), backend.ratePps)
 
-	show, err := svc.ShowConfig(ctx, &trafgenpb.ShowConfigRequest{Name: "trafgen0"})
+	config, err := svc.ShowConfig(ctx, fbtest.Receive(trafgenfb.NewShowConfigRequest("trafgen0")))
 	require.NoError(t, err)
-	require.Equal(t, uint32(1), show.FrameCount)
-	require.Equal(t, uint64(500), show.RatePps)
+	show := fbtest.Receive(config)
+	require.Equal(t, uint32(1), show.FrameCount())
+	require.Equal(t, uint64(500), show.RatePps())
 }
 
 func Test_TrafgenService_UpdateDeviceKeepsFramesAndRate(t *testing.T) {
 	svc, backend := newTestService()
 	ctx := t.Context()
 
-	_, err := svc.UploadPcap(ctx, &trafgenpb.UploadPcapRequest{
-		Name: "trafgen0",
-		Pcap: buildPcap(t, [][]byte{bytes.Repeat([]byte{0x01}, 64)}),
-	})
+	pcap := buildPcap(t, [][]byte{bytes.Repeat([]byte{0x01}, 64)})
+	_, err := svc.UploadPcap(ctx, fbtest.Receive(trafgenfb.NewUploadPcapRequest("trafgen0", pcap)))
 	require.NoError(t, err)
 
-	_, err = svc.SetRate(ctx, &trafgenpb.SetRateRequest{Name: "trafgen0", RatePps: 700})
+	_, err = svc.SetRate(ctx, fbtest.Receive(trafgenfb.NewSetRateRequest("trafgen0", 700)))
 	require.NoError(t, err)
 
 	// Binding pipelines must republish the same frames and rate.
-	_, err = svc.UpdateDevice(ctx, &trafgenpb.UpdateDeviceRequest{
-		Name: "trafgen0",
-		Device: &commonpb.Device{
-			Input:  []*commonpb.DevicePipeline{{Name: "p0", Weight: 1}},
-			Output: []*commonpb.DevicePipeline{{Name: "p1", Weight: 2}},
-		},
-	})
+	_, err = svc.UpdateDevice(ctx, fbtest.Receive(trafgenfb.NewUpdateDeviceRequest("trafgen0", &commonfb.DeviceT{
+		Input:  []*commonfb.DevicePipelineT{{Name: "p0", Weight: 1}},
+		Output: []*commonfb.DevicePipelineT{{Name: "p1", Weight: 2}},
+	})))
 	require.NoError(t, err)
-	require.Equal(t, []commonpb.Pipeline{{Name: "p0", Weight: 1}}, backend.input)
-	require.Equal(t, []commonpb.Pipeline{{Name: "p1", Weight: 2}}, backend.output)
-	require.Len(t, backend.packets, 1)
-	require.Len(t, backend.packets[0], 64)
+	require.Equal(t, []cpconfig.DevicePipelineConfig{{Name: "p0", Weight: 1}}, backend.input)
+	require.Equal(t, []cpconfig.DevicePipelineConfig{{Name: "p1", Weight: 2}}, backend.output)
+	require.Equal(t, []uint32{64}, backend.frames.Lengths)
+	require.Len(t, backend.frames.Data, 64)
 	require.Equal(t, uint64(700), backend.ratePps)
 
 	// A later rate change must preserve the bound pipelines.
-	_, err = svc.SetRate(ctx, &trafgenpb.SetRateRequest{Name: "trafgen0", RatePps: 900})
+	_, err = svc.SetRate(ctx, fbtest.Receive(trafgenfb.NewSetRateRequest("trafgen0", 900)))
 	require.NoError(t, err)
-	require.Equal(t, []commonpb.Pipeline{{Name: "p0", Weight: 1}}, backend.input)
-	require.Equal(t, []commonpb.Pipeline{{Name: "p1", Weight: 2}}, backend.output)
+	require.Equal(t, []cpconfig.DevicePipelineConfig{{Name: "p0", Weight: 1}}, backend.input)
+	require.Equal(t, []cpconfig.DevicePipelineConfig{{Name: "p1", Weight: 2}}, backend.output)
 }
 
 func Test_TrafgenService_SetRateBeforeUpload(t *testing.T) {
 	svc, _ := newTestService()
 	ctx := t.Context()
 
-	_, err := svc.SetRate(ctx, &trafgenpb.SetRateRequest{Name: "trafgen0", RatePps: 42})
+	_, err := svc.SetRate(ctx, fbtest.Receive(trafgenfb.NewSetRateRequest("trafgen0", 42)))
 	require.NoError(t, err)
 
-	show, err := svc.ShowConfig(ctx, &trafgenpb.ShowConfigRequest{Name: "trafgen0"})
+	config, err := svc.ShowConfig(ctx, fbtest.Receive(trafgenfb.NewShowConfigRequest("trafgen0")))
 	require.NoError(t, err)
-	require.Equal(t, uint64(42), show.RatePps)
-	require.Equal(t, uint32(0), show.FrameCount)
+	show := fbtest.Receive(config)
+	require.Equal(t, uint64(42), show.RatePps())
+	require.Equal(t, uint32(0), show.FrameCount())
 
-	packets, err := svc.ShowPackets(ctx, &trafgenpb.ShowPacketsRequest{Name: "trafgen0"})
+	packets, err := svc.ShowPackets(ctx, fbtest.Receive(trafgenfb.NewShowPacketsRequest("trafgen0")))
 	require.NoError(t, err)
-	require.Empty(t, packets.Packets)
+	require.Empty(t, fbtest.Receive(packets).PacketsLength())
 }
 
 func Test_TrafgenService_ShowPackets(t *testing.T) {
@@ -214,72 +207,94 @@ func Test_TrafgenService_ShowPackets(t *testing.T) {
 
 	frames := [][]byte{
 		bytes.Repeat([]byte{0xaa}, 20),
-		bytes.Repeat([]byte{0xbb}, 30),
+		bytes.Repeat([]byte{0xbb}, maxFrameLen),
 	}
-	_, err := svc.UploadPcap(ctx, &trafgenpb.UploadPcapRequest{
-		Name: "trafgen0",
-		Pcap: buildPcap(t, frames),
-	})
+	_, err := svc.UploadPcap(ctx, fbtest.Receive(trafgenfb.NewUploadPcapRequest("trafgen0", buildPcap(t, frames))))
 	require.NoError(t, err)
 
-	resp, err := svc.ShowPackets(ctx, &trafgenpb.ShowPacketsRequest{Name: "trafgen0"})
+	resp, err := svc.ShowPackets(ctx, fbtest.Receive(trafgenfb.NewShowPacketsRequest("trafgen0")))
 	require.NoError(t, err)
-	require.False(t, resp.Truncated)
-	require.Equal(t, frames, resp.Packets)
+	packets := fbtest.Receive(resp)
+	require.False(t, packets.Truncated())
+	require.Equal(t, len(frames), packets.PacketsLength())
+	var packet trafgenfb.Packet
+	for idx, frame := range frames {
+		require.True(t, packets.Packets(&packet, idx))
+		require.Equal(t, frame, packet.DataBytes())
+	}
 }
 
 func Test_TrafgenService_UploadReplaces(t *testing.T) {
 	svc, backend := newTestService()
 	ctx := t.Context()
 
-	_, err := svc.UploadPcap(ctx, &trafgenpb.UploadPcapRequest{
-		Name: "trafgen0",
-		Pcap: buildPcap(t, [][]byte{bytes.Repeat([]byte{0x01}, 64)}),
-	})
+	pcap := buildPcap(t, [][]byte{bytes.Repeat([]byte{0x01}, 64)})
+	_, err := svc.UploadPcap(ctx, fbtest.Receive(trafgenfb.NewUploadPcapRequest("trafgen0", pcap)))
 	require.NoError(t, err)
 
-	_, err = svc.UploadPcap(ctx, &trafgenpb.UploadPcapRequest{
-		Name: "trafgen0",
-		Pcap: buildPcap(t, [][]byte{bytes.Repeat([]byte{0x02}, 100), bytes.Repeat([]byte{0x03}, 100)}),
-	})
+	pcap = buildPcap(t, [][]byte{bytes.Repeat([]byte{0x02}, 100), bytes.Repeat([]byte{0x03}, 100)})
+	_, err = svc.UploadPcap(ctx, fbtest.Receive(trafgenfb.NewUploadPcapRequest("trafgen0", pcap)))
 	require.NoError(t, err)
 
 	require.Equal(t, 2, backend.calls)
 
-	show, err := svc.ShowConfig(ctx, &trafgenpb.ShowConfigRequest{Name: "trafgen0"})
+	config, err := svc.ShowConfig(ctx, fbtest.Receive(trafgenfb.NewShowConfigRequest("trafgen0")))
 	require.NoError(t, err)
-	require.Equal(t, uint32(2), show.FrameCount)
-	require.Equal(t, uint64(200), show.TotalBytes)
+	show := fbtest.Receive(config)
+	require.Equal(t, uint32(2), show.FrameCount())
+	require.Equal(t, uint64(200), show.TotalBytes())
 }
 
 func Test_TrafgenService_ListConfigs(t *testing.T) {
 	svc, _ := newTestService()
 	ctx := t.Context()
 
-	list, err := svc.ListConfigs(ctx, &trafgenpb.ListConfigsRequest{})
+	list, err := svc.ListConfigs(ctx, fbtest.Receive(trafgenfb.NewListConfigsRequest()))
 	require.NoError(t, err)
-	assert.Empty(t, list.Configs)
+	assert.Empty(t, fbtest.Receive(list).UnPack().Configs)
 
-	_, err = svc.UploadPcap(ctx, &trafgenpb.UploadPcapRequest{
-		Name: "trafgen0",
-		Pcap: buildPcap(t, [][]byte{bytes.Repeat([]byte{0x01}, 64)}),
-	})
+	pcap := buildPcap(t, [][]byte{bytes.Repeat([]byte{0x01}, 64)})
+	_, err = svc.UploadPcap(ctx, fbtest.Receive(trafgenfb.NewUploadPcapRequest("trafgen0", pcap)))
 	require.NoError(t, err)
 
-	list, err = svc.ListConfigs(ctx, &trafgenpb.ListConfigsRequest{})
+	list, err = svc.ListConfigs(ctx, fbtest.Receive(trafgenfb.NewListConfigsRequest()))
 	require.NoError(t, err)
-	assert.Equal(t, []string{"trafgen0"}, list.Configs)
+	assert.Equal(t, []string{"trafgen0"}, fbtest.Receive(list).UnPack().Configs)
 }
 
 func Test_TrafgenService_InvalidPcap(t *testing.T) {
 	svc, _ := newTestService()
 
-	resp, err := svc.UploadPcap(t.Context(), &trafgenpb.UploadPcapRequest{
-		Name: "trafgen0",
-		Pcap: []byte("not a pcap file"),
-	})
+	resp, err := svc.UploadPcap(t.Context(), fbtest.Receive(trafgenfb.NewUploadPcapRequest("trafgen0", []byte("not a pcap file"))))
 	require.Nil(t, resp)
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
+}
+
+// Test_TrafgenService_TruncatedPcap verifies that a record header without
+// its frame does not turn an incomplete upload into a shorter capture.
+func Test_TrafgenService_TruncatedPcap(t *testing.T) {
+	svc, backend := newTestService()
+	pcap := buildPcap(t, [][]byte{{1}, {2}})
+	request := fbtest.Receive(trafgenfb.NewUploadPcapRequest("gen", pcap[:len(pcap)-1]))
+	_, err := svc.UploadPcap(t.Context(), request)
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	require.Zero(t, backend.calls)
+}
+
+// Test_TrafgenService_CompressedPcap verifies that a frame can exceed the
+// size of its compressed file while still fitting the native frame limit.
+func Test_TrafgenService_CompressedPcap(t *testing.T) {
+	svc, backend := newTestService()
+	frame := bytes.Repeat([]byte{0x42}, maxFrameLen)
+	var data bytes.Buffer
+	writer := gzip.NewWriter(&data)
+	_, err := writer.Write(buildPcap(t, [][]byte{frame}))
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+	request := fbtest.Receive(trafgenfb.NewUploadPcapRequest("gen", data.Bytes()))
+	_, err = svc.UploadPcap(t.Context(), request)
+	require.NoError(t, err)
+	require.Equal(t, frame, backend.frames.Data)
 }
 
 func Test_TrafgenService_OversizedFrame(t *testing.T) {
@@ -296,10 +311,7 @@ func Test_TrafgenService_OversizedFrame(t *testing.T) {
 		Length:        len(frame),
 	}, frame))
 
-	resp, err := svc.UploadPcap(t.Context(), &trafgenpb.UploadPcapRequest{
-		Name: "trafgen0",
-		Pcap: buf.Bytes(),
-	})
+	resp, err := svc.UploadPcap(t.Context(), fbtest.Receive(trafgenfb.NewUploadPcapRequest("trafgen0", buf.Bytes())))
 	require.Nil(t, resp)
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
 }
@@ -307,10 +319,7 @@ func Test_TrafgenService_OversizedFrame(t *testing.T) {
 func Test_TrafgenService_EmptyPcap(t *testing.T) {
 	svc, _ := newTestService()
 
-	resp, err := svc.UploadPcap(t.Context(), &trafgenpb.UploadPcapRequest{
-		Name: "trafgen0",
-		Pcap: buildPcap(t, nil),
-	})
+	resp, err := svc.UploadPcap(t.Context(), fbtest.Receive(trafgenfb.NewUploadPcapRequest("trafgen0", buildPcap(t, nil))))
 	require.Nil(t, resp)
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
 }
@@ -326,21 +335,21 @@ func Test_TrafgenService_RefusedWrite(t *testing.T) {
 		{
 			name: "UpdateDevice",
 			call: func(t *testing.T, service *TrafgenService) error {
-				_, err := service.UpdateDevice(t.Context(), &trafgenpb.UpdateDeviceRequest{Name: "trafgen0"})
+				_, err := service.UpdateDevice(t.Context(), fbtest.Receive(trafgenfb.NewUpdateDeviceRequest("trafgen0", nil)))
 				return err
 			},
 		},
 		{
 			name: "UploadPcap",
 			call: func(t *testing.T, service *TrafgenService) error {
-				_, err := service.UploadPcap(t.Context(), &trafgenpb.UploadPcapRequest{Name: "trafgen0", Pcap: pcap})
+				_, err := service.UploadPcap(t.Context(), fbtest.Receive(trafgenfb.NewUploadPcapRequest("trafgen0", pcap)))
 				return err
 			},
 		},
 		{
 			name: "SetRate",
 			call: func(t *testing.T, service *TrafgenService) error {
-				_, err := service.SetRate(t.Context(), &trafgenpb.SetRateRequest{Name: "trafgen0", RatePps: 42})
+				_, err := service.SetRate(t.Context(), fbtest.Receive(trafgenfb.NewSetRateRequest("trafgen0", 42)))
 				return err
 			},
 		},
@@ -386,20 +395,20 @@ func Test_TrafgenService_DeleteDevice_RemovesConfig(t *testing.T) {
 	svc, backend := newTestService()
 	ctx := t.Context()
 
-	_, err := svc.UpdateDevice(ctx, &trafgenpb.UpdateDeviceRequest{Name: "trafgen0"})
+	_, err := svc.UpdateDevice(ctx, fbtest.Receive(trafgenfb.NewUpdateDeviceRequest("trafgen0", nil)))
 	require.NoError(t, err)
 
-	list, err := svc.ListConfigs(ctx, &trafgenpb.ListConfigsRequest{})
+	list, err := svc.ListConfigs(ctx, fbtest.Receive(trafgenfb.NewListConfigsRequest()))
 	require.NoError(t, err)
-	require.Equal(t, []string{"trafgen0"}, list.Configs)
+	require.Equal(t, []string{"trafgen0"}, fbtest.Receive(list).UnPack().Configs)
 
 	require.NoError(t, svc.DeleteDevice("trafgen0"))
 
 	require.Equal(t, []string{"trafgen0"}, backend.deletedNames)
-	list, err = svc.ListConfigs(ctx, &trafgenpb.ListConfigsRequest{})
+	list, err = svc.ListConfigs(ctx, fbtest.Receive(trafgenfb.NewListConfigsRequest()))
 	require.NoError(t, err)
-	require.Empty(t, list.Configs)
-	_, err = svc.ShowConfig(ctx, &trafgenpb.ShowConfigRequest{Name: "trafgen0"})
+	require.Empty(t, fbtest.Receive(list).UnPack().Configs)
+	_, err = svc.ShowConfig(ctx, fbtest.Receive(trafgenfb.NewShowConfigRequest("trafgen0")))
 	require.Equal(t, codes.NotFound, status.Code(err))
 }
 
@@ -419,16 +428,16 @@ func Test_TrafgenService_DeleteDevice_RefusedDeleteKeepsConfig(t *testing.T) {
 	svc, backend := newTestService()
 	ctx := t.Context()
 
-	_, err := svc.UpdateDevice(ctx, &trafgenpb.UpdateDeviceRequest{Name: "trafgen0"})
+	_, err := svc.UpdateDevice(ctx, fbtest.Receive(trafgenfb.NewUpdateDeviceRequest("trafgen0", nil)))
 	require.NoError(t, err)
 
 	backend.deleteErr = cpconfig.ErrTopologyDevice
 	err = svc.DeleteDevice("trafgen0")
 	require.ErrorIs(t, err, cpconfig.ErrTopologyDevice)
 
-	list, err := svc.ListConfigs(ctx, &trafgenpb.ListConfigsRequest{})
+	list, err := svc.ListConfigs(ctx, fbtest.Receive(trafgenfb.NewListConfigsRequest()))
 	require.NoError(t, err)
-	require.Equal(t, []string{"trafgen0"}, list.Configs)
+	require.Equal(t, []string{"trafgen0"}, fbtest.Receive(list).UnPack().Configs)
 }
 
 // udpFrame returns an Ethernet frame of an IPv4 UDP datagram to the port,
@@ -481,17 +490,14 @@ func Test_TrafgenService_DataplaneEmitsUploadedFrames(t *testing.T) {
 	ctx := t.Context()
 	frames := [][]byte{udpFrame(t, 9), udpFrame(t, 7)}
 
-	_, err = svc.UploadPcap(ctx, &trafgenpb.UploadPcapRequest{Name: "gen0", Pcap: buildPcap(t, frames)})
+	_, err = svc.UploadPcap(ctx, fbtest.Receive(trafgenfb.NewUploadPcapRequest("gen0", buildPcap(t, frames))))
 	require.NoError(t, err)
-	_, err = svc.SetRate(ctx, &trafgenpb.SetRateRequest{Name: "gen0", RatePps: 1000})
+	_, err = svc.SetRate(ctx, fbtest.Receive(trafgenfb.NewSetRateRequest("gen0", 1000)))
 	require.NoError(t, err)
-	_, err = svc.UpdateDevice(ctx, &trafgenpb.UpdateDeviceRequest{
-		Name: "gen0",
-		Device: &commonpb.Device{
-			Input:  []*commonpb.DevicePipeline{{Name: "in", Weight: 1}},
-			Output: []*commonpb.DevicePipeline{{Name: "out", Weight: 1}},
-		},
-	})
+	_, err = svc.UpdateDevice(ctx, fbtest.Receive(trafgenfb.NewUpdateDeviceRequest("gen0", &commonfb.DeviceT{
+		Input:  []*commonfb.DevicePipelineT{{Name: "in", Weight: 1}},
+		Output: []*commonfb.DevicePipelineT{{Name: "out", Weight: 1}},
+	})))
 	require.NoError(t, err)
 
 	start := time.Unix(1_700_000_000, 0)
@@ -546,7 +552,7 @@ func Test_TrafgenService_ReportsRefusalStatuses(t *testing.T) {
 			name:   "over-long name",
 			device: strings.Repeat("g", 128),
 			call: func(t *testing.T, service *TrafgenService, device string) error {
-				_, err := service.SetRate(t.Context(), &trafgenpb.SetRateRequest{Name: device, RatePps: 1000})
+				_, err := service.SetRate(t.Context(), fbtest.Receive(trafgenfb.NewSetRateRequest(device, 1000)))
 				return err
 			},
 			code: codes.InvalidArgument,
@@ -555,10 +561,8 @@ func Test_TrafgenService_ReportsRefusalStatuses(t *testing.T) {
 			name:   "weight past the bound",
 			device: "gen0",
 			call: func(t *testing.T, service *TrafgenService, device string) error {
-				_, err := service.UpdateDevice(t.Context(), &trafgenpb.UpdateDeviceRequest{
-					Name:   device,
-					Device: &commonpb.Device{Input: []*commonpb.DevicePipeline{{Name: "in", Weight: 65536}}},
-				})
+				bindings := &commonfb.DeviceT{Input: []*commonfb.DevicePipelineT{{Name: "in", Weight: 65536}}}
+				_, err := service.UpdateDevice(t.Context(), fbtest.Receive(trafgenfb.NewUpdateDeviceRequest(device, bindings)))
 				return err
 			},
 			code: codes.InvalidArgument,
@@ -567,10 +571,8 @@ func Test_TrafgenService_ReportsRefusalStatuses(t *testing.T) {
 			name:   "missing pipeline",
 			device: "gen0",
 			call: func(t *testing.T, service *TrafgenService, device string) error {
-				_, err := service.UpdateDevice(t.Context(), &trafgenpb.UpdateDeviceRequest{
-					Name:   device,
-					Device: &commonpb.Device{Input: []*commonpb.DevicePipeline{{Name: "absent", Weight: 1}}},
-				})
+				bindings := &commonfb.DeviceT{Input: []*commonfb.DevicePipelineT{{Name: "absent", Weight: 1}}}
+				_, err := service.UpdateDevice(t.Context(), fbtest.Receive(trafgenfb.NewUpdateDeviceRequest(device, bindings)))
 				return err
 			},
 			code: codes.FailedPrecondition,
@@ -579,7 +581,7 @@ func Test_TrafgenService_ReportsRefusalStatuses(t *testing.T) {
 			name:   "agent memory exhausted",
 			device: "gen0",
 			call: func(t *testing.T, service *TrafgenService, device string) error {
-				_, err := service.UploadPcap(t.Context(), &trafgenpb.UploadPcapRequest{Name: device, Pcap: buildPcap(t, large)})
+				_, err := service.UploadPcap(t.Context(), fbtest.Receive(trafgenfb.NewUploadPcapRequest(device, buildPcap(t, large))))
 				return err
 			},
 			code: codes.ResourceExhausted,
@@ -598,7 +600,7 @@ func Test_TrafgenService_ReportsRefusalStatuses(t *testing.T) {
 			err = tc.call(t, service, tc.device)
 			require.Equal(t, tc.code, status.Code(err), "error: %v", err)
 
-			_, err = service.ShowConfig(t.Context(), &trafgenpb.ShowConfigRequest{Name: tc.device})
+			_, err = service.ShowConfig(t.Context(), fbtest.Receive(trafgenfb.NewShowConfigRequest(tc.device)))
 			require.Equal(t, codes.NotFound, status.Code(err), "a refused write publishes nothing")
 		})
 	}
@@ -615,7 +617,9 @@ func Test_Backend_Update_ReportsRefusedFramesAsInvalid(t *testing.T) {
 	require.NoError(t, err)
 	backend := NewBackend(owner, cpconfig.WithDelivery(dataplane.Deliver))
 
-	_, err = backend.Update("gen0", &DeviceState{Packets: [][]byte{make([]byte, maxFrameLen+1)}})
+	_, err = backend.Update("gen0", &DeviceState{
+		Frames: trafgenshm.Frames{Data: make([]byte, maxFrameLen+1), Lengths: []uint32{maxFrameLen + 1}},
+	})
 
 	require.ErrorIs(t, err, trafgenshm.ErrInvalidDevice)
 }

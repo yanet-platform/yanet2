@@ -7,14 +7,16 @@ import (
 	"fmt"
 	"io"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"github.com/gopacket/gopacket/layers"
 	"github.com/gopacket/gopacket/pcapgo"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
-	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
 	"github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenshm"
 )
 
@@ -24,16 +26,12 @@ import (
 // this bound would wrap and corrupt the mbuf. Reject such frames at upload.
 const maxFrameLen = 65535
 
-// DeviceState is the published payload: the loaded frames, the target
-// rate and the pipeline bindings of the generator, with the frame
-// statistics the reads report.
+// DeviceState holds the immutable frames and pipeline bindings of a generator.
 type DeviceState struct {
-	RatePps    uint64
-	FrameCount uint32
-	TotalBytes uint64
-	Packets    [][]byte
-	Input      []commonpb.Pipeline
-	Output     []commonpb.Pipeline
+	RatePps uint64
+	Frames  trafgenshm.Frames
+	Input   []cpconfig.DevicePipelineConfig
+	Output  []cpconfig.DevicePipelineConfig
 }
 
 // Backend abstracts shared memory operations.
@@ -47,7 +45,7 @@ type Backend interface {
 
 // TrafgenService implements the TrafgenService gRPC server.
 type TrafgenService struct {
-	trafgenpb.UnimplementedTrafgenServiceServer
+	trafgenfb.UnimplementedTrafgenServiceServer
 
 	core *crud.Core[*DeviceState]
 }
@@ -65,25 +63,19 @@ func NewTrafgenService(backend Backend) *TrafgenService {
 // demultiplexed into the configured input pipelines by the dataplane.
 func (m *TrafgenService) UpdateDevice(
 	ctx context.Context,
-	req *trafgenpb.UpdateDeviceRequest,
-) (*trafgenpb.UpdateDeviceResponse, error) {
-	name := req.GetName()
-	input := commonpb.PipelinesFromProto(req.GetDevice().GetInput())
-	output := commonpb.PipelinesFromProto(req.GetDevice().GetOutput())
-
-	err := m.publish(name, func(current *DeviceState, ok bool) *DeviceState {
-		next := &DeviceState{Input: input, Output: output}
-		if ok {
-			next.Packets = current.Packets
-			next.RatePps = current.RatePps
-		}
-		return next
+	req *trafgenfb.UpdateDeviceRequest,
+) (*xgrpc.FlatBuffer[trafgenfb.UpdateDeviceResponse], error) {
+	input, output := crud.DevicePipelines(req.Device(nil))
+	err := m.publish(string(req.Name()), func(next *DeviceState) {
+		next.Input, next.Output = input, output
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	return &trafgenpb.UpdateDeviceResponse{}, nil
+	builder := flatbuffers.NewBuilder(16)
+	builder.Finish((&trafgenfb.UpdateDeviceResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[trafgenfb.UpdateDeviceResponse](builder), nil
 }
 
 // DeleteDevice unpublishes the named device, removing it from the
@@ -99,111 +91,118 @@ func (m *TrafgenService) DeleteDevice(name string) error {
 // ListConfigs returns all known config names of the dataplane instance.
 func (m *TrafgenService) ListConfigs(
 	ctx context.Context,
-	req *trafgenpb.ListConfigsRequest,
-) (*trafgenpb.ListConfigsResponse, error) {
-	return &trafgenpb.ListConfigsResponse{Configs: m.core.List()}, nil
+	req *trafgenfb.ListConfigsRequest,
+) (*xgrpc.FlatBuffer[trafgenfb.ListConfigsResponse], error) {
+	builder := flatbuffers.NewBuilder(256)
+	response := trafgenfb.ListConfigsResponseT{Configs: m.core.List()}
+	builder.Finish(response.Pack(builder))
+	return xgrpc.TakeFlatBuffer[trafgenfb.ListConfigsResponse](builder), nil
 }
 
 // ShowConfig returns the loaded frame statistics and target rate for a config.
 func (m *TrafgenService) ShowConfig(
 	ctx context.Context,
-	req *trafgenpb.ShowConfigRequest,
-) (*trafgenpb.ShowConfigResponse, error) {
-	state, ok := m.core.Get(req.GetName())
+	req *trafgenfb.ShowConfigRequest,
+) (*xgrpc.FlatBuffer[trafgenfb.ShowConfigResponse], error) {
+	name := string(req.Name())
+	state, ok := m.core.Get(name)
 	if !ok {
-		return nil, status.Errorf(codes.NotFound, "config %q not found", req.GetName())
+		return nil, status.Errorf(codes.NotFound, "config %q not found", name)
 	}
 
-	return &trafgenpb.ShowConfigResponse{
+	builder := flatbuffers.NewBuilder(64)
+	response := trafgenfb.ShowConfigResponseT{
 		RatePps:    state.RatePps,
-		FrameCount: state.FrameCount,
-		TotalBytes: state.TotalBytes,
-	}, nil
+		FrameCount: uint32(len(state.Frames.Lengths)),
+		TotalBytes: uint64(len(state.Frames.Data)),
+	}
+	builder.Finish(response.Pack(builder))
+	return xgrpc.TakeFlatBuffer[trafgenfb.ShowConfigResponse](builder), nil
 }
 
 // ShowPackets returns every loaded frame for the named config.
 func (m *TrafgenService) ShowPackets(
 	ctx context.Context,
-	req *trafgenpb.ShowPacketsRequest,
-) (*trafgenpb.ShowPacketsResponse, error) {
-	state, ok := m.core.Get(req.GetName())
+	req *trafgenfb.ShowPacketsRequest,
+) (*xgrpc.FlatBuffer[trafgenfb.ShowPacketsResponse], error) {
+	name := string(req.Name())
+	state, ok := m.core.Get(name)
 	if !ok {
-		return nil, status.Errorf(codes.NotFound, "config %q not found", req.GetName())
+		return nil, status.Errorf(codes.NotFound, "config %q not found", name)
 	}
 
-	out := make([][]byte, len(state.Packets))
-	copy(out, state.Packets)
-
-	return &trafgenpb.ShowPacketsResponse{Packets: out, Truncated: false}, nil
+	frames := state.Frames
+	// Each frame adds a vector length, a two-word table, a table offset
+	// and at most one word of padding. The packet tables share a vtable.
+	const perFrame = 5 * flatbuffers.SizeUOffsetT
+	builder := flatbuffers.NewBuilder(64 + len(frames.Data) + perFrame*len(frames.Lengths))
+	offsets := make([]flatbuffers.UOffsetT, len(frames.Lengths))
+	data := frames.Data
+	for idx, length := range frames.Lengths {
+		packet := trafgenfb.PacketT{Data: data[:length]}
+		offsets[idx] = packet.Pack(builder)
+		data = data[length:]
+	}
+	packets := builder.CreateVectorOfTables(offsets)
+	trafgenfb.ShowPacketsResponseStart(builder)
+	trafgenfb.ShowPacketsResponseAddPackets(builder, packets)
+	builder.Finish(trafgenfb.ShowPacketsResponseEnd(builder))
+	return xgrpc.TakeFlatBuffer[trafgenfb.ShowPacketsResponse](builder), nil
 }
 
 // UploadPcap loads the frames to replay from a pcap, preserving the rate and
 // the configured pipelines.
 func (m *TrafgenService) UploadPcap(
 	ctx context.Context,
-	req *trafgenpb.UploadPcapRequest,
-) (*trafgenpb.UploadPcapResponse, error) {
-	name := req.GetName()
-	packets, err := parsePcap(req.GetPcap())
+	req *trafgenfb.UploadPcapRequest,
+) (*xgrpc.FlatBuffer[trafgenfb.UploadPcapResponse], error) {
+	frames, err := parsePcap(req.PcapBytes())
 	if err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "failed to parse pcap: %v", err)
 	}
-	if len(packets) == 0 {
+	if len(frames.Lengths) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "pcap contains no packets")
 	}
-
-	err = m.publish(name, func(current *DeviceState, ok bool) *DeviceState {
-		next := &DeviceState{Packets: packets}
-		if ok {
-			next.RatePps = current.RatePps
-			next.Input = current.Input
-			next.Output = current.Output
-		}
-		return next
+	err = m.publish(string(req.Name()), func(next *DeviceState) {
+		next.Frames = frames
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	return &trafgenpb.UploadPcapResponse{}, nil
+	builder := flatbuffers.NewBuilder(16)
+	builder.Finish((&trafgenfb.UploadPcapResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[trafgenfb.UploadPcapResponse](builder), nil
 }
 
 // SetRate sets the target aggregate rate, preserving the loaded pcap and the
 // configured pipelines.
 func (m *TrafgenService) SetRate(
 	ctx context.Context,
-	req *trafgenpb.SetRateRequest,
-) (*trafgenpb.SetRateResponse, error) {
-	name := req.GetName()
-	err := m.publish(name, func(current *DeviceState, ok bool) *DeviceState {
-		next := &DeviceState{RatePps: req.GetRatePps()}
-		if ok {
-			next.Packets = current.Packets
-			next.Input = current.Input
-			next.Output = current.Output
-		}
-		return next
+	req *trafgenfb.SetRateRequest,
+) (*xgrpc.FlatBuffer[trafgenfb.SetRateResponse], error) {
+	err := m.publish(string(req.Name()), func(next *DeviceState) {
+		next.RatePps = req.RatePps()
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	return &trafgenpb.SetRateResponse{}, nil
+	builder := flatbuffers.NewBuilder(16)
+	builder.Finish((&trafgenfb.SetRateResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[trafgenfb.SetRateResponse](builder), nil
 }
 
-// publish builds the next device state from the current one and writes it
-// to the dataplane, recording the frame statistics of the frames it
-// publishes.
-//
-// The caller's builder returns the packets, rate and pipelines of the new
-// state and may carry any of them over from the current state. A refused
-// write is returned as a gRPC status.
-func (m *TrafgenService) publish(name string, next func(current *DeviceState, ok bool) *DeviceState) error {
+// publish replaces only the fields changed by the caller. A rate or
+// binding update shares the previous capture, even if publication fails.
+func (m *TrafgenService) publish(name string, update func(*DeviceState)) error {
 	err := m.core.Mutate(name, func(current *DeviceState, ok bool) (*DeviceState, error) {
-		state := next(current, ok)
-		state.FrameCount = uint32(len(state.Packets))
-		state.TotalBytes = totalBytes(state.Packets)
-		return state, nil
+		var next DeviceState
+		if ok {
+			next = *current
+		}
+		update(&next)
+		return &next, nil
 	})
 	if err != nil {
 		return crud.PublishError(name, err, trafgenshm.ErrInvalidDevice)
@@ -212,46 +211,37 @@ func (m *TrafgenService) publish(name string, next func(current *DeviceState, ok
 	return nil
 }
 
-// totalBytes returns the summed length of the frames.
-func totalBytes(packets [][]byte) uint64 {
-	var total uint64
-	for _, packet := range packets {
-		total += uint64(len(packet))
-	}
-	return total
-}
-
-// parsePcap reads every packet from a pcap file's raw bytes, returning the
-// list of raw L2 frames in capture order.
-func parsePcap(pcap []byte) ([][]byte, error) {
+// parsePcap collects the frames in the order and layout the native builder consumes.
+func parsePcap(pcap []byte) (trafgenshm.Frames, error) {
+	var frames trafgenshm.Frames
 	reader, err := pcapgo.NewReader(bytes.NewReader(pcap))
 	if err != nil {
-		return nil, fmt.Errorf("failed to read pcap header: %w", err)
+		return trafgenshm.Frames{}, fmt.Errorf("failed to read pcap header: %w", err)
 	}
 
 	if linkType := reader.LinkType(); linkType != layers.LinkTypeEthernet {
-		return nil, fmt.Errorf("unsupported link type %s: only ethernet is supported", linkType)
+		return trafgenshm.Frames{}, fmt.Errorf("unsupported link type %s: only ethernet is supported", linkType)
 	}
 
-	var packets [][]byte
+	// The reader allocates its reusable buffer at the declared snap length.
+	// An uncompressed capture also bounds the size of any individual frame.
+	limit := maxFrameLen
+	if !bytes.HasPrefix(pcap, []byte{0x1f, 0x8b}) {
+		limit = min(limit, len(pcap))
+	}
+	reader.SetSnaplen(min(reader.Snaplen(), uint32(limit)))
 	for {
-		data, _, err := reader.ReadPacketData()
-		if errors.Is(err, io.EOF) {
-			break
+		data, info, err := reader.ZeroCopyReadPacketData()
+		if errors.Is(err, io.EOF) && info.CaptureLength == 0 {
+			return frames, nil
 		}
 		if err != nil {
-			return nil, fmt.Errorf("failed to read packet: %w", err)
+			return trafgenshm.Frames{}, fmt.Errorf("failed to read packet: %w", err)
 		}
-		if len(data) > maxFrameLen {
-			return nil, fmt.Errorf(
-				"frame %d is %d bytes, exceeds the %d-byte limit",
-				len(packets), len(data), maxFrameLen,
-			)
+		if frames.Data == nil {
+			frames.Data = make([]byte, 0, len(pcap))
 		}
-		frame := make([]byte, len(data))
-		copy(frame, data)
-		packets = append(packets, frame)
+		frames.Data = append(frames.Data, data...)
+		frames.Lengths = append(frames.Lengths, uint32(len(data)))
 	}
-
-	return packets, nil
 }

@@ -8,7 +8,7 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/yanet-platform/yanet2/controlplane/modulebase"
-	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
+	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
 )
 
 // deviceType identifies the trafgen device to the shared-memory agent,
@@ -45,8 +45,8 @@ func NewTrafgenDevice(cfg *Config, options ...Option) (*TrafgenDevice, error) {
 	}
 
 	service := NewTrafgenService(NewBackend(base.NativeAgent()))
-	base.AddService(trafgenpb.TrafgenService_ServiceDesc.ServiceName, func(server *grpc.Server) {
-		trafgenpb.RegisterTrafgenServiceServer(server, service)
+	base.AddService(trafgenfb.TrafgenService_ServiceDesc.ServiceName, func(server *grpc.Server) {
+		trafgenfb.RegisterTrafgenServiceServer(server, service)
 	})
 
 	return &TrafgenDevice{Base: base, cfg: cfg, service: service}, nil

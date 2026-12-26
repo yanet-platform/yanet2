@@ -15,7 +15,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
+	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
 )
@@ -199,40 +199,32 @@ func (m Modules) Dump(ctx context.Context, connection grpc.ClientConnInterface, 
 			Service: kind.Service,
 			Method:  kind.Method,
 		}
-		if kind.FlatBuffers != nil {
-			if err := captureBinary(entry, func(ctx context.Context) ([]byte, error) {
-				return kind.FlatBuffers.Show(ctx, connection, name)
-			}); err != nil {
-				problems = append(problems, err.Error())
-			}
-			continue
-		}
-		if _, err := capture(ctx, writer, progress, entry, func(ctx context.Context) (proto.Message, error) {
-			return kind.Read(ctx, connection, name)
+		if err := captureBinary(entry, func(ctx context.Context) ([]byte, error) {
+			return kind.FlatBuffers.Show(ctx, connection, name)
 		}); err != nil {
 			problems = append(problems, err.Error())
 		}
-		if kind.ReadFrames == nil {
+		if deviceType != "trafgen" {
 			continue
 		}
 		// The frames of a generator are read whole or not at all: a list
 		// the gateway cut short would replay another generator.
-		if _, err := capture(ctx, writer, progress, Entry{
+		if err := captureBinary(Entry{
 			Kind:    KindFrames,
 			Path:    ObjectPath(KindFrames, deviceType, name),
 			Type:    deviceType,
 			Name:    name,
 			Service: kind.Service,
 			Method:  "ShowPackets",
-		}, func(ctx context.Context) (proto.Message, error) {
-			frames, err := kind.ReadFrames(ctx, connection, name)
+		}, func(ctx context.Context) ([]byte, error) {
+			frames, err := trafgenfb.NewTrafgenServiceClient(connection).ShowPackets(ctx, trafgenfb.NewShowPacketsRequest(name))
 			if err != nil {
 				return nil, err
 			}
-			if frames.(*trafgenpb.ShowPacketsResponse).GetTruncated() {
+			if frames.Truncated() {
 				return nil, errors.New("the gateway returns only the first frames of the generator")
 			}
-			return frames, nil
+			return frames.Table().Bytes, nil
 		}); err != nil {
 			problems = append(problems, err.Error())
 		}

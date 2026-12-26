@@ -2,24 +2,20 @@ use std::path::PathBuf;
 
 use clap::{CommandFactory, Parser};
 use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
-use commonpb::pb::{Device, DevicePipeline};
-use tonic::codec::CompressionEncoding;
-use trafgenpb::{
-    ListConfigsRequest, SetRateRequest, ShowConfigRequest, UpdateDeviceRequest, UploadPcapRequest,
-    trafgen_service_client::TrafgenServiceClient, trafgen_service_server::SERVICE_NAME,
+use device_client::{
+    bindings::Bindings,
+    trafgen::{SERVICE_NAME, TrafgenServiceClient, fb},
 };
+use flatbuffers::FlatBufferBuilder;
+use tonic::codec::CompressionEncoding;
 use ync::{
     GlobalArgs,
     client::{LayeredChannel, Service},
     completion, display,
     errors::Error,
     output,
+    rpc::FlatRequest,
 };
-
-#[allow(clippy::std_instead_of_core, non_snake_case)]
-pub mod trafgenpb {
-    tonic::include_proto!("devices.trafgen.controlplane.trafgenpb.v1");
-}
 
 /// Manages trafgen devices.
 #[derive(Debug, Clone, Parser)]
@@ -63,12 +59,8 @@ pub struct UpdateCmd {
     /// Generator device name to operate on.
     #[arg(long = "name", short = 'n', add = ArgValueCandidates::new(config_candidates))]
     pub config_name: String,
-    /// Input pipeline assignments in "pipeline:weight" format.
-    #[arg(long, short = 'i')]
-    pub input: Vec<DevicePipeline>,
-    /// Output pipeline assignments in "pipeline:weight" format.
-    #[arg(long, short = 'o')]
-    pub output: Vec<DevicePipeline>,
+    #[command(flatten)]
+    pub bindings: Bindings,
 }
 
 #[derive(Debug, Clone, Parser)]
@@ -110,12 +102,14 @@ fn client(channel: LayeredChannel) -> TrafgenServiceClient<LayeredChannel> {
 type TrafgenService = Service<TrafgenServiceClient<LayeredChannel>>;
 
 async fn update_device(service: &mut TrafgenService, cmd: UpdateCmd) -> Result<(), Error> {
-    let request = UpdateDeviceRequest {
-        name: cmd.config_name.clone(),
-        device: Some(Device { input: cmd.input, output: cmd.output }),
+    let mut builder = FlatBufferBuilder::new();
+    let args = fb::UpdateDeviceRequestArgs {
+        name: Some(builder.create_string(&cmd.config_name)),
+        device: Some(cmd.bindings.pack(&mut builder)),
     };
+    let root = fb::UpdateDeviceRequest::create(&mut builder, &args);
     service
-        .unary("update", request, async |client, request| {
+        .unary("update", FlatRequest::finish(builder, root), async |client, request| {
             client.update_device(request).await
         })
         .await?;
@@ -125,18 +119,25 @@ async fn update_device(service: &mut TrafgenService, cmd: UpdateCmd) -> Result<(
     Ok(())
 }
 
+fn list_request() -> FlatRequest<fb::ListConfigsRequest<'static>> {
+    let mut builder = FlatBufferBuilder::new();
+    let root = fb::ListConfigsRequest::create(&mut builder, &fb::ListConfigsRequestArgs {});
+    FlatRequest::finish(builder, root)
+}
+
 async fn list_configs(service: &mut TrafgenService) -> Result<(), Error> {
     let response = service
-        .unary("list", ListConfigsRequest {}, async |client, request| {
+        .unary("list", list_request(), async |client, request| {
             client.list_configs(request).await
         })
         .await?;
 
+    let configs = response.root().configs().unwrap_or_default();
     output::data(
-        || &response.configs,
+        || configs.iter().collect::<Vec<_>>(),
         || {
             display::print_names_with_hint(
-                &response.configs,
+                configs.iter(),
                 format_args!("No trafgen configurations found."),
                 format_args!(
                     "create one with 'yanet-cli-device-trafgen update --name <name> --input <pipeline:weight> --output <pipeline:weight>'"
@@ -149,23 +150,26 @@ async fn list_configs(service: &mut TrafgenService) -> Result<(), Error> {
 }
 
 async fn show_config(service: &mut TrafgenService, cmd: ShowConfigCmd) -> Result<(), Error> {
-    let request = ShowConfigRequest { name: cmd.config_name.clone() };
+    let mut builder = FlatBufferBuilder::new();
+    let name = Some(builder.create_string(&cmd.config_name));
+    let root = fb::ShowConfigRequest::create(&mut builder, &fb::ShowConfigRequestArgs { name });
     let response = service
         .unary_with(
             "show",
-            request,
+            FlatRequest::finish(builder, root),
             service.not_found("show", &format!("device '{}'", cmd.config_name)),
             async |client, request| client.show_config(request).await,
         )
         .await?;
 
+    let response = response.root();
     output::data(
-        || &response,
+        || response,
         || {
             display::KeyValue::new()
-                .row("rate (pps)", response.rate_pps)
-                .row("frame count", response.frame_count)
-                .row("total bytes", response.total_bytes)
+                .row("rate (pps)", response.rate_pps())
+                .row("frame count", response.frame_count())
+                .row("total bytes", response.total_bytes())
                 .print()
         },
     );
@@ -179,10 +183,16 @@ async fn upload_pcap(service: &mut TrafgenService, cmd: UploadPcapCmd) -> Result
 
     // The capture itself must never reach the log, so the upload
     // bypasses the logged call path.
-    let request = UploadPcapRequest { name: cmd.config_name.clone(), pcap };
+    let mut builder = FlatBufferBuilder::with_capacity(pcap.len() + cmd.config_name.len() + 64);
+    let args = fb::UploadPcapRequestArgs {
+        name: Some(builder.create_string(&cmd.config_name)),
+        pcap: Some(builder.create_vector(&pcap)),
+    };
+    drop(pcap);
+    let root = fb::UploadPcapRequest::create(&mut builder, &args);
     service
         .client()
-        .upload_pcap(request)
+        .upload_pcap(FlatRequest::finish(builder, root))
         .await
         .map_err(service.status("upload"))?;
 
@@ -192,12 +202,16 @@ async fn upload_pcap(service: &mut TrafgenService, cmd: UploadPcapCmd) -> Result
 }
 
 async fn set_rate(service: &mut TrafgenService, cmd: SetRateCmd) -> Result<(), Error> {
-    let request = SetRateRequest {
-        name: cmd.config_name.clone(),
+    let mut builder = FlatBufferBuilder::new();
+    let args = fb::SetRateRequestArgs {
+        name: Some(builder.create_string(&cmd.config_name)),
         rate_pps: cmd.rate,
     };
+    let root = fb::SetRateRequest::create(&mut builder, &args);
     service
-        .unary("rate", request, async |client, request| client.set_rate(request).await)
+        .unary("rate", FlatRequest::finish(builder, root), async |client, request| {
+            client.set_rate(request).await
+        })
         .await?;
 
     output::success(
@@ -227,6 +241,13 @@ fn main() -> std::process::ExitCode {
 
 fn config_candidates() -> Vec<CompletionCandidate> {
     completion::candidates(Cmd::command, client, async move |mut client| {
-        Ok(client.list_configs(ListConfigsRequest {}).await?.into_inner().configs)
+        let response = client.list_configs(list_request()).await?.into_inner();
+        Ok(response
+            .root()
+            .configs()
+            .unwrap_or_default()
+            .iter()
+            .map(str::to_owned)
+            .collect())
     })
 }

@@ -12,10 +12,8 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/reflect/protoreflect"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
@@ -268,73 +266,36 @@ func (m *Snapshot) restoreDevices(
 			progress("skipped device " + object)
 			continue
 		}
-		kind, known := deviceKinds[deviceType]
-		if !known || kind.FlatBuffers == nil && (kind.NewWrite == nil || kind.Write == nil) {
+		if _, known := deviceKinds[deviceType]; !known {
 			report.Unsupported = append(report.Unsupported, fmt.Sprintf("device %s: this tool replays no device of type %q", object, deviceType))
 			continue
 		}
 		config := captured[object]
-		if config == nil {
+		if config == nil || config.Binary == nil {
 			report.Unsupported = append(report.Unsupported, fmt.Sprintf("device %s: the capture holds no configuration", object))
 			continue
 		}
-		frames, missed := m.FramesResponse(deviceType, name), m.FramesMissed(deviceType, name)
-		if kind.Restore != nil && frames == nil {
-			// A generator without its frames would run another traffic
-			// than the one captured.
+		frames := m.Frames[name]
+		if deviceType == "trafgen" && frames == nil {
 			reason := "the capture holds no frames"
-			if missed != "" {
+			if missed := m.FramesMissed(deviceType, name); missed != "" {
 				reason += ": " + missed
 			}
 			report.Unsupported = append(report.Unsupported, fmt.Sprintf("device %s: %s", object, reason))
 			continue
 		}
 		if err := m.apply(ctx, report, progress, SectionDevices, object, func(ctx context.Context) error {
-			if config.Binary != nil {
-				return config.Binary.Restore(ctx, connection)
-			}
-			write, err := m.deviceRequest(info, config.Response, kind.NewWrite())
-			if err != nil {
-				return err
-			}
-			// The guard runs before the write, so a device it refuses
-			// stays as the target held it.
-			if kind.Guard != nil {
-				if err := kind.Guard(ctx, connection, name, frames); err != nil {
+			if deviceType == "trafgen" {
+				if err := prepareGenerator(ctx, connection, info, frames); err != nil {
 					return err
 				}
 			}
-			if err := kind.Write(ctx, connection, write); err != nil {
-				return err
-			}
-			if kind.Restore == nil {
-				return nil
-			}
-			return kind.Restore(ctx, connection, name, config.Response, frames)
+			return config.Binary.Restore(ctx, connection)
 		}); err != nil && !options.KeepGoing {
 			return err
 		}
 	}
 	return nil
-}
-
-// deviceRequest builds the write of one device from the configuration
-// the capture holds for it.
-//
-// The pipeline bindings come from the read of the device type wherever it
-// returns them; a type whose read leaves them out, such as the traffic
-// generator, takes them from the instance description.
-func (m *Snapshot) deviceRequest(info ynfb.DeviceInfo, config, request proto.Message) (proto.Message, error) {
-	name := string(info.Name())
-	request, err := WriteRequest(config, request, "name", name)
-	if err != nil {
-		return nil, err
-	}
-	bindings := request.ProtoReflect().Descriptor().Fields().ByName("device")
-	if bindings != nil && !request.ProtoReflect().Has(bindings) {
-		request.ProtoReflect().Set(bindings, protoreflect.ValueOfMessage(deviceBindings(info).ProtoReflect()))
-	}
-	return request, nil
 }
 
 // create applies a write that adds an object, which the target may hold
@@ -431,18 +392,18 @@ func fail(report *RestoreReport, progress func(string), section, object string, 
 
 // deviceBindings is the pipeline bindings of a device as the instance
 // description lists them.
-func deviceBindings(info ynfb.DeviceInfo) *commonpb.Device {
-	convert := func(pipelines iter.Seq[ynfb.DevicePipelineInfo]) []*commonpb.DevicePipeline {
-		var converted []*commonpb.DevicePipeline
+func deviceBindings(info ynfb.DeviceInfo) *commonfb.DeviceT {
+	convert := func(pipelines iter.Seq[ynfb.DevicePipelineInfo]) []*commonfb.DevicePipelineT {
+		var converted []*commonfb.DevicePipelineT
 		for pipeline := range pipelines {
-			converted = append(converted, &commonpb.DevicePipeline{
+			converted = append(converted, &commonfb.DevicePipelineT{
 				Name:   string(pipeline.Name()),
 				Weight: pipeline.Weight(),
 			})
 		}
 		return converted
 	}
-	return &commonpb.Device{
+	return &commonfb.DeviceT{
 		Input:  convert(info.AllInputPipelines()),
 		Output: convert(info.AllOutputPipelines()),
 	}

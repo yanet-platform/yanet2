@@ -11,6 +11,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
+	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
 	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 )
 
@@ -187,7 +188,7 @@ func Compare(expected, actual *Snapshot, options CompareOptions) []string {
 	// A device one instance lacks is reported once, by its bindings.
 	both := devicesInBoth(expected, actual)
 	compareObjects("device", indexDeviceMessages(expected, both), indexDeviceMessages(actual, both), equalConfig, options, note)
-	compareObjects("frames", indexFrames(expected, both), indexFrames(actual, both), proto.Equal, options, note)
+	compareObjects("frames", indexFrames(expected, both), indexFrames(actual, both), equalFrames, options, note)
 
 	compareRead("fwstate map", indexMaps(expected, options.Messages), indexMaps(actual, options.Messages), note)
 	compareRead("ring", indexRings(expected), indexRings(actual), note)
@@ -407,13 +408,13 @@ func indexDeviceMessages(snapshot *Snapshot, devices map[string]bool) map[string
 // indexFrames holds the frames each generator returned, by device and for
 // the devices given alone; the capture holds none for a generator whose
 // frames it missed.
-func indexFrames(snapshot *Snapshot, devices map[string]bool) map[string]proto.Message {
-	messages := map[string]proto.Message{}
+func indexFrames(snapshot *Snapshot, devices map[string]bool) map[string]*trafgenfb.ShowPacketsResponse {
+	messages := map[string]*trafgenfb.ShowPacketsResponse{}
 	for info := range snapshot.Instance.AllDevices() {
 		deviceType, name := string(info.Type()), string(info.Name())
 		key := deviceType + "/" + name
-		if kind, known := deviceKinds[deviceType]; known && kind.NewFrames != nil && devices[key] {
-			messages[key] = snapshot.FramesResponse(deviceType, name)
+		if deviceType == "trafgen" && devices[key] {
+			messages[key] = snapshot.Frames[name]
 		}
 	}
 	return messages

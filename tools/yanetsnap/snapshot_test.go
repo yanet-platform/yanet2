@@ -15,11 +15,28 @@ import (
 	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
+	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
 	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
 )
+
+// Test_Load_RejectsTruncatedGeneratorFrames verifies that even a well-formed
+// frame response cannot be replayed if it omits the end of the capture.
+func Test_Load_RejectsTruncatedGeneratorFrames(t *testing.T) {
+	directory := t.TempDir()
+	writer, err := yanetsnap.NewWriter(directory, "test")
+	require.NoError(t, err)
+	snaptest.CaptureInstance(t, writer, &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
+		Devices: []*ynfb.DeviceInfoT{{Name: "gen", Type: "trafgen"}},
+	}})
+	writeGenerator(t, writer, "gen", &trafgenfb.ShowConfigResponseT{}, &trafgenfb.ShowPacketsResponseT{Truncated: true})
+	_, err = writer.Finish()
+	require.NoError(t, err)
+	_, err = yanetsnap.Load(directory)
+	require.ErrorContains(t, err, "frames/trafgen/gen.fb: incomplete generator frames")
+}
 
 // Test_Load_RejectsInvalidInstance verifies that replay cannot proceed without
 // a verified inspection and its instance description.

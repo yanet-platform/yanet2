@@ -1,11 +1,11 @@
 import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import { PacketTable, PacketInspector } from '@yanet/core/components/packet';
 import type { PacketRow } from '@yanet/core/components/packet';
-import { parsePacket, base64ToUint8Array } from '@yanet/core/utils/packetParser';
+import { parsePacket } from '@yanet/core/utils/packetParser';
 import { parsePcapFile } from '@yanet/core/utils/pcapFile';
 import { toaster } from '@yanet/core/utils';
 import type { DeviceDetailProps } from '@yanet/core/registry';
-import { trafgen } from './api';
+import { framesToPackets, maxRate, trafgen } from './api';
 import { trafgenExt } from './types';
 
 /** A pcap loaded locally for inspection but not yet uploaded to the device. */
@@ -14,21 +14,6 @@ interface PcapPreview {
     bytes: Uint8Array;
     frames: PacketRow[];
 }
-
-/** Encode a Uint8Array as base64 for the UploadPcap request body. */
-const uint8ToBase64 = (bytes: Uint8Array): string => {
-    let binary = '';
-    for (let idx = 0; idx < bytes.length; idx++) {
-        binary += String.fromCharCode(bytes[idx]);
-    }
-    return btoa(binary);
-};
-
-/** Decode base64 L2 frames from ShowPackets into displayable rows. */
-const framesToPackets = (frames: string[] | undefined): PacketRow[] => {
-    let idx = 0;
-    return (frames ?? []).map(b64 => ({ id: idx++, parsed: parsePacket(base64ToUint8Array(b64)) }));
-};
 
 /** Parse raw .pcap file bytes locally into displayable rows for preview. */
 const pcapToPackets = (bytes: Uint8Array): PacketRow[] => {
@@ -69,7 +54,7 @@ const TrafgenDetail = (props: DeviceDetailProps): React.JSX.Element => {
     const [frameDrawerOpen, setFrameDrawerOpen] = useState(false);
     const [frameSearch, setFrameSearch] = useState('');
     const [framesOpen, setFramesOpen] = useState(true);
-    const [rateInput, setRateInput] = useState(String(ext.ratePps ?? 0));
+    const [rateInput, setRateInput] = useState(ext.ratePps);
     const [applyingRate, setApplyingRate] = useState(false);
     const [uploading, setUploading] = useState(false);
     const [preview, setPreview] = useState<PcapPreview | null>(null);
@@ -84,7 +69,7 @@ const TrafgenDetail = (props: DeviceDetailProps): React.JSX.Element => {
 
     // Resync the rate field when the device changes or the server rate loads.
     useEffect(() => {
-        setRateInput(String(ext.ratePps ?? 0));
+        setRateInput(ext.ratePps);
     }, [deviceName, ext.ratePps]);
 
     const deviceFrames = ext.framePackets ?? [];
@@ -92,13 +77,12 @@ const TrafgenDetail = (props: DeviceDetailProps): React.JSX.Element => {
     // frames currently on the device.
     const effectiveFrames = preview ? preview.frames : deviceFrames;
 
-    // Accept any keystrokes but only treat a plain natural number (digits, no
-    // sign/decimal/exponent) as a valid rate; anything else blocks Apply.
+    // Keep the full unsigned range, including zero to stop the generator.
     const trimmedRate = rateInput.trim();
-    const rateValid = /^\d+$/.test(trimmedRate);
-    const parsedRate = rateValid ? Number(trimmedRate) : NaN;
+    const parsedRate = /^\d+$/.test(trimmedRate) ? BigInt(trimmedRate) : null;
+    const rateValid = parsedRate !== null && parsedRate <= maxRate;
     const rateInvalid = trimmedRate.length > 0 && !rateValid;
-    const rateModified = rateValid && parsedRate !== (ext.ratePps ?? 0);
+    const rateModified = rateValid && parsedRate.toString() !== ext.ratePps;
     const canApplyRate = live && rateModified && !applyingRate;
 
     const handleApplyRate = useCallback(async () => {
@@ -107,8 +91,8 @@ const TrafgenDetail = (props: DeviceDetailProps): React.JSX.Element => {
         }
         setApplyingRate(true);
         try {
-            await trafgen.setRate({ name: deviceName, rate_pps: parsedRate });
-            onUpdateExt({ ratePps: parsedRate });
+            await trafgen.setRate(deviceName, parsedRate);
+            onUpdateExt({ ratePps: parsedRate.toString() });
             toaster.success(`trafgen-rate-${deviceName}`, `Rate set to ${parsedRate} pps`);
         } catch (err) {
             toaster.error(`trafgen-rate-${deviceName}`, 'Failed to set rate', err);
@@ -122,11 +106,11 @@ const TrafgenDetail = (props: DeviceDetailProps): React.JSX.Element => {
     const doUploadBytes = useCallback(async (bytes: Uint8Array, name: string) => {
         setUploading(true);
         try {
-            await trafgen.uploadPcap({ name: deviceName, pcap: uint8ToBase64(bytes) });
+            await trafgen.uploadPcap(deviceName, bytes);
             const pkts = await trafgen.showPackets(deviceName);
             onUpdateExt({
-                framePackets: framesToPackets(pkts.packets),
-                truncated: pkts.truncated ?? false,
+                framePackets: framesToPackets(pkts),
+                truncated: pkts.truncated(),
             });
             setPreview(null);
             setSelectedFrameId(null);
@@ -217,7 +201,7 @@ const TrafgenDetail = (props: DeviceDetailProps): React.JSX.Element => {
                                 className={"dv-gen-card-flag" + (rateInvalid ? ' dv-gen-card-flag--err' : '')}
                                 style={{ visibility: rateModified || rateInvalid ? 'visible' : 'hidden' }}
                             >
-                                {rateInvalid ? 'natural number only' : '● modified'}
+                                {rateInvalid ? 'unsigned 64-bit integer only' : '● modified'}
                             </span>
                         </div>
                         <div className="dv-gen-card-row">

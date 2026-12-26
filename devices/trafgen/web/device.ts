@@ -1,21 +1,13 @@
 import './trafgen.scss';
-import { toDevicePayload } from '@yanet/core/api';
-import { base64ToUint8Array, parsePacket } from '@yanet/core/utils/packetParser';
 import type { PacketRow } from '@yanet/core/components/packet';
 import type { BaseDevice, DeviceTypeManifest } from '@yanet/core/registry';
-import { trafgen } from './api';
+import { framesToPackets, trafgen } from './api';
 import { trafgenExt } from './types';
 import { IconGenerator } from './icon';
 
-/** Decode base64 L2 frames into displayable packet rows. */
-const framesToPackets = (frames: string[] | undefined): PacketRow[] => {
-    let idx = 0;
-    return (frames ?? []).map(b64 => ({ id: idx++, parsed: parsePacket(base64ToUint8Array(b64)) }));
-};
-
 const loadData = async (device: BaseDevice): Promise<Record<string, unknown>> => {
     const name = device.id.name ?? '';
-    let ratePps = 0;
+    let ratePps = '0';
     let framePackets: PacketRow[] = [];
     let truncated = false;
     try {
@@ -23,9 +15,9 @@ const loadData = async (device: BaseDevice): Promise<Record<string, unknown>> =>
             trafgen.showConfig(name),
             trafgen.showPackets(name),
         ]);
-        ratePps = Number(cfg.rate_pps ?? '0');
-        framePackets = framesToPackets(pkts.packets);
-        truncated = pkts.truncated ?? false;
+        ratePps = cfg.ratePps().toString();
+        framePackets = framesToPackets(pkts);
+        truncated = pkts.truncated();
     } catch {
         // No server-side config yet; fall through with the empty defaults.
     }
@@ -46,10 +38,7 @@ const save = async (
         || JSON.stringify(device.outputPipelines) !== JSON.stringify(snapshot.outputPipelines);
 
     if (pipelinesDirty) {
-        await trafgen.updateDevice({
-            name,
-            device: toDevicePayload(device.inputPipelines, device.outputPipelines),
-        });
+        await trafgen.updateDevice(name, { input: device.inputPipelines, output: device.outputPipelines });
     }
 
     return {
@@ -79,7 +68,7 @@ export const deviceType: DeviceTypeManifest = {
         ];
     },
     createDefaults: () => ({
-        ratePps: 0,
+        ratePps: '0',
         framePackets: [],
         truncated: false,
     }),

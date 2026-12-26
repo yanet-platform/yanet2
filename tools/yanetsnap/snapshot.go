@@ -21,7 +21,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
+	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
 )
@@ -126,16 +126,6 @@ type Config struct {
 	Binary   BinaryConfig
 }
 
-// Frames are the frames a generator holds, with the message its read
-// returned.
-type Frames struct {
-	Type string
-	Name string
-	// Response is the read of the frames, whole or empty; nil when the
-	// capture missed them.
-	Response proto.Message
-}
-
 // Map is one fwstate-map object.
 type Map struct {
 	Name string
@@ -160,7 +150,7 @@ type Snapshot struct {
 	Functions []*ynfb.UpdateFunctionRequest
 	Pipelines []*ynfb.UpdatePipelineRequest
 	Devices   []Config
-	Frames    []Frames
+	Frames    map[string]*trafgenfb.ShowPacketsResponse
 	Maps      []Map
 	Rings     []*ringpb.RingInfo
 	// Issues lists every object the capture missed, in the order the
@@ -320,8 +310,8 @@ func ObjectPath(kind, objectType, name string) string {
 func (m Modules) ObjectPath(kind, objectType, name string) string {
 	extension := ".json"
 	if kind == KindFunction || kind == KindPipeline ||
-		kind == KindConfig && m[objectType].FlatBuffers != nil ||
-		kind == KindDevice && deviceKinds[objectType].FlatBuffers != nil {
+		kind == KindDevice || kind == KindFrames ||
+		kind == KindConfig && m[objectType].FlatBuffers != nil {
 		extension = ".fb"
 	}
 	directory := sectionDirectory(kind)
@@ -559,6 +549,24 @@ func (m *Snapshot) load(entry Entry) error {
 	if kind := deviceKinds[entry.Type]; entry.Kind == KindDevice && kind.FlatBuffers != nil {
 		return m.loadConfig(entry, kind.Service, kind.Method, kind.FlatBuffers)
 	}
+	if entry.Kind == KindFrames && entry.Type == "trafgen" {
+		data, err := m.readBinary(entry, trafgenfb.TrafgenService_ServiceDesc.ServiceName, "ShowPackets")
+		if err != nil {
+			return err
+		}
+		var frames trafgenfb.ShowPacketsResponse
+		if !frames.InitFlatBuffer(data) {
+			return fmt.Errorf("decode %s: invalid generator frames FlatBuffer", entry.Path)
+		}
+		if frames.Truncated() {
+			return fmt.Errorf("%s: incomplete generator frames", entry.Path)
+		}
+		if m.Frames == nil {
+			m.Frames = map[string]*trafgenfb.ShowPacketsResponse{}
+		}
+		m.Frames[entry.Name] = &frames
+		return nil
+	}
 	message, err := readMessage(filepath.Join(m.Dir, entry.Path), newMessage(entry, m.modules))
 	if err != nil {
 		return err
@@ -572,14 +580,9 @@ func (m *Snapshot) load(entry Entry) error {
 		m.Maps = append(m.Maps, Map{Name: entry.Name, Kind: kind, Stats: typed})
 	case *ringpb.ShowRingResponse:
 		m.Rings = append(m.Rings, typed.GetRing())
-	case *trafgenpb.ShowPacketsResponse:
-		m.Frames = append(m.Frames, Frames{Type: entry.Type, Name: entry.Name, Response: typed})
 	default:
-		switch entry.Kind {
-		case KindConfig:
+		if entry.Kind == KindConfig {
 			m.Configs = append(m.Configs, Config{Type: entry.Type, Name: entry.Name, Response: message})
-		case KindDevice:
-			m.Devices = append(m.Devices, Config{Type: entry.Type, Name: entry.Name, Response: message})
 		}
 	}
 	return nil
@@ -615,14 +618,6 @@ func newMessage(entry Entry, modules Modules) proto.Message {
 	case KindConfig:
 		if kind, ok := modules[entry.Type]; ok && kind.NewRead != nil {
 			return kind.NewRead()
-		}
-	case KindDevice:
-		if kind, ok := deviceKinds[entry.Type]; ok && kind.NewRead != nil {
-			return kind.NewRead()
-		}
-	case KindFrames:
-		if kind, ok := deviceKinds[entry.Type]; ok && kind.NewFrames != nil {
-			return kind.NewFrames()
 		}
 	}
 	return nil
@@ -678,17 +673,6 @@ func (m *Snapshot) ConfigResponse(moduleType, name string) proto.Message {
 	return nil
 }
 
-// FramesResponse returns the read response of the frames of one generator,
-// or nil when the capture holds none for it.
-func (m *Snapshot) FramesResponse(deviceType, name string) proto.Message {
-	for _, frames := range m.Frames {
-		if frames.Type == deviceType && frames.Name == name {
-			return frames.Response
-		}
-	}
-	return nil
-}
-
 // FramesMissed reports why the capture holds no frames of a generator.
 func (m *Snapshot) FramesMissed(deviceType, name string) string {
 	for _, entry := range m.Manifest.Files {
@@ -697,14 +681,4 @@ func (m *Snapshot) FramesMissed(deviceType, name string) string {
 		}
 	}
 	return ""
-}
-
-// DeviceResponse returns the protobuf response of a device captured as JSON.
-func (m *Snapshot) DeviceResponse(deviceType, name string) proto.Message {
-	for _, device := range m.Devices {
-		if device.Type == deviceType && device.Name == name {
-			return device.Response
-		}
-	}
-	return nil
 }
