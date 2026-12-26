@@ -533,7 +533,12 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 		ProtoRanges: []*filterpb.ProtoRange{{To: 255}},
 		Actions:     policyRequest.Policy.Rules[0].Actions,
 	}
-	policyRequest.Policy.Rules = []*aclpb.Rule{rule, pass}
+	synOnly := proto.CloneOf(rule)
+	synOnly.SrcPortRanges = allPorts
+	synOnly.Transports = []*aclpb.Transport{{Protocol: &aclpb.Transport_Tcp{Tcp: &aclpb.Tcp{Syn: new(true), Ack: new(false)}}}}
+	synOnly.Actions = []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_DENY}}
+	synOnly.Counter = ""
+	policyRequest.Policy.Rules = []*aclpb.Rule{rule, synOnly, pass}
 	deny, err := client.ApplyServicePolicy(ctx, policyRequest)
 	require.NoError(t, err)
 	published, err := client.GetServiceStatus(ctx, &pb.GetServiceStatusRequest{Name: "parent"})
@@ -547,6 +552,19 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, deny.PolicyToken, same.PolicyToken)
 	for idx, family := range families {
+		for _, ack := range []bool{false, true} {
+			frame := nativeFrame(t, idx != 0, layers.IPProtocolTCP, family.client, family.vip, 45679, 80)
+			packet := gopacket.NewPacket(frame, layers.LayerTypeEthernet, gopacket.Default)
+			tcp := packet.TransportLayer().(*layers.TCP)
+			tcp.SYN, tcp.ACK = true, ack
+			require.NoError(t, tcp.SetNetworkLayerForChecksum(packet.NetworkLayer()))
+			buffer := gopacket.NewSerializeBuffer()
+			require.NoError(t, gopacket.SerializePacket(buffer, gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}, packet))
+			result, err := dataplane.Round(1, 0, buffer.Bytes())
+			require.NoError(t, err)
+			require.Equal(t, ack, len(result.Output) == 1)
+			require.Equal(t, !ack, len(result.Drop) == 1)
+		}
 		frame := nativeFrame(t, idx != 0, layers.IPProtocolUDP, family.client, family.vip, 12345, 80)
 		before, err := client.ListSessions(ctx, &pb.ListSessionsRequest{Name: family.name})
 		require.NoError(t, err)

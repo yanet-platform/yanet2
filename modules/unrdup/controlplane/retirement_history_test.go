@@ -112,7 +112,8 @@ func Test_Unrdup_HistoryCapacity(t *testing.T) {
 	overflow := proto.CloneOf(request)
 	overflow.Config = &pb.Config{}
 	refuse(overflow, codes.ResourceExhausted, "retirement history full")
-	require.Zero(t, checks)
+	require.Equal(t, 1, checks)
+	checks = 0
 
 	// The history now fits. Refuse after the generation has been built.
 	failure = status.Error(codes.Unavailable, "installation refused")
@@ -146,6 +147,23 @@ func Test_Unrdup_HistoryCapacity(t *testing.T) {
 	require.Zero(t, carried.Locked)
 	require.GreaterOrEqual(t, carried.LastMs, before[1].LastMs)
 	require.Equal(t, min(uint64(4000), 1973+3*(carried.LastMs-before[1].LastMs)), carried.Credit)
+
+	// A full bucket needs no history slot, even at the limit.
+	carried.Credit = 8000
+	_, err = service.DeleteConfig(t.Context(), &pb.DeleteConfigRequest{Name: "reverse", ExpectedRevision: accepted.Revision})
+	require.NoError(t, err)
+	require.True(t, maps.Equal(want, ids))
+	request.ExpectedRevision = nil
+	request.Config.Services[0].FanoutBurst = 100
+	_, err = service.UpdateConfig(t.Context(), request)
+	require.NoError(t, err)
+	shown, err := service.ShowConfig(t.Context(), &pb.ShowConfigRequest{Name: "reverse"})
+	require.NoError(t, err)
+	require.EqualValues(t, 100000, shown.Observed.Budgets[0].GetCreditMilli())
+	inventory, err := service.ShowConfig(t.Context(), &pb.ShowConfigRequest{Name: "reverse", ConfigOnly: true})
+	require.NoError(t, err)
+	shown.Observed = nil
+	require.True(t, proto.Equal(shown, inventory))
 }
 
 // Test_Unrdup_HistoryRecreation verifies that an unsuccessful same-name
@@ -154,6 +172,7 @@ func Test_Unrdup_HistoryRecreation(t *testing.T) {
 	var failure error
 	ids := map[[32]byte]unrdup.SavedBalance{}
 	service, owner, original := publishWithHistory(t, false, ids, cpconfig.WithInstallCheck(func() error { return failure }))
+	last := original.Services.Get().LastMs
 	for idx := range unsafe.Slice(original.Services.Get(), 2) {
 		unsafe.Slice(original.Services.Get(), 2)[idx].Credit = 0
 	}
@@ -187,6 +206,8 @@ func Test_Unrdup_HistoryRecreation(t *testing.T) {
 	failure = nil
 	accepted, err := service.UpdateConfig(t.Context(), create)
 	require.NoError(t, err)
+	require.Equal(t, last, original.Services.Get().LastMs)
+	require.Zero(t, original.Services.Get().Credit)
 	reader.Release()
 	require.Len(t, ids, 1)
 	visible, err := service.ShowConfig(t.Context(), &pb.ShowConfigRequest{Name: "reverse"})
@@ -194,7 +215,7 @@ func Test_Unrdup_HistoryRecreation(t *testing.T) {
 	require.Equal(t, accepted.Revision, visible.Revision)
 	budget := visible.Observed.Budgets[0]
 	require.True(t, budget.Available)
-	require.Equal(t, min(uint64(4000), 3*(budget.GetLastMs()-original.Services.Get().LastMs)), budget.GetCreditMilli())
+	require.Equal(t, min(uint64(4000), 3*(budget.GetLastMs()-last)), budget.GetCreditMilli())
 	recreated, err := inspect.Inspect(t.Context(), &ynpb.InspectRequest{})
 	require.NoError(t, err)
 	require.Len(t, recreated.InstanceInfo.CpConfigs, 1)

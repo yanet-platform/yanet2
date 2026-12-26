@@ -108,6 +108,10 @@ func (m *transfer) TryLock() bool {
 
 func (m *transfer) Unlock() { atomic.StoreUint32(&m.old.Locked, 0) }
 
+func (m *transfer) save() bool {
+	return m.next == nil && m.credit < uint64(m.old.FanoutBurst)*1000
+}
+
 func (m *transfer) Install() {
 	if m.next != nil {
 		m.next.Credit = m.credit
@@ -229,8 +233,8 @@ func (m *backend) Apply(ctx context.Context, name string, payload *ModuleConfig,
 		revision = bytes.Clone(next.Revision[:])
 	}
 	changes := transfers(previous, next)
-	// Workers can still debit every departing VIP until the install fence.
-	if len(m.history)+len(changes) > maxRetired {
+	historySize := len(m.history)
+	if historySize+len(changes) > maxRetired {
 		now, err := l3bshm.MonotonicMillis()
 		if err != nil {
 			return nil, errBudget
@@ -238,21 +242,13 @@ func (m *backend) Apply(ctx context.Context, name string, payload *ModuleConfig,
 		for id, saved := range m.history {
 			if saved.at(now) == saved.capacity {
 				delete(m.history, id)
-			}
-		}
-		size := len(m.history)
-		for _, change := range changes {
-			if change.next == nil {
-				size++
+				historySize--
 			}
 		}
 		for idx := range buckets(next) {
 			if _, ok := m.history[buckets(next)[idx].Incarnation]; ok {
-				size--
+				historySize--
 			}
-		}
-		if size > maxRetired {
-			return nil, status.Error(codes.ResourceExhausted, "retirement history full")
 		}
 	}
 	locked := 0
@@ -284,9 +280,16 @@ func (m *backend) Apply(ctx context.Context, name string, payload *ModuleConfig,
 			return errBudget
 		}
 		for idx := range changes {
-			if err := changes[idx].Accrue(now); err != nil {
+			change := &changes[idx]
+			if err := change.Accrue(now); err != nil {
 				return err
 			}
+			if change.save() {
+				historySize++
+			}
+		}
+		if historySize > maxRetired {
+			return status.Error(codes.ResourceExhausted, "retirement history full")
 		}
 		for idx := range buckets(next) {
 			target := &buckets(next)[idx]
@@ -344,7 +347,7 @@ func (m *backend) Apply(ctx context.Context, name string, payload *ModuleConfig,
 	for _, change := range changes {
 		old := change.old
 		capacity := uint64(old.FanoutBurst) * 1000
-		if change.next == nil && change.credit < capacity {
+		if change.save() {
 			m.history[old.Incarnation] = balance{change.credit, now, uint64(old.FanoutRate), capacity}
 		}
 	}

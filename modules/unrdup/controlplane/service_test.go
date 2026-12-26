@@ -39,7 +39,7 @@ func (m *fakeBackend) Apply(_ context.Context, name string, payload *unrdup.Modu
 }
 
 func (m *fakeBackend) List(context.Context) ([]string, error) { return nil, nil }
-func (m *fakeBackend) Show(_ context.Context, name string) (*unrduppb.ShowConfigResponse, error) {
+func (m *fakeBackend) Show(_ context.Context, name string, configOnly bool) (*unrduppb.ShowConfigResponse, error) {
 	if m.stored == nil {
 		return nil, status.Error(codes.NotFound, name)
 	}

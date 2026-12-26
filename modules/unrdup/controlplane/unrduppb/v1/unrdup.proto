@@ -69,7 +69,11 @@ message ListConfigsRequest {}
 // ListConfigsResponse contains existing configurations.
 message ListConfigsResponse { repeated string configs = 1; }
 
-message ShowConfigRequest { string name = 1; }
+message ShowConfigRequest {
+  string name = 1;
+  // Skip per-worker counters and live budgets for inventory reads.
+  bool config_only = 2;
+}
 
 // ShowConfigResponse contains the configuration details of the unrdup module.
 message ShowConfigResponse {

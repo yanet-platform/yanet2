@@ -1,19 +1,19 @@
 # Managing L3B v2
 
-The L3B operator creates Services from the published snapshot. The ACL operator applies the rules. The CLI has read-only access to Services.
+The L3B operator creates Services from the published snapshot. Its Service ACL publisher applies the rules and checks worker adoption. The CLI has read-only access to Services.
 
 Use the same shared-memory ABI everywhere. Before managing virtual services (VSs) or modules manually, disable inventory management in the operator.
 
 ## Create a virtual service
 
-For a parent such as `parents: [{name: dns, policy_ref: {source: local, key: dns}}]`, check the Service reference, revision and worker adoption:
+For the parent Service `dns`, check the Service reference, revision and worker adoption:
 
 ```sh
 yanet-cli-l3b v2 service get --name dns
 yanet-cli-l3b v2 service status --name dns
 ```
 
-In `vs.yaml`, replace `PARENT_ID` with the Base64 incarnation from `service get`.
+In `vs.yaml`, replace `PARENT_ID` with the Base64 incarnation from `service get`. Replace `ASSIGNMENT_ID` with the Base64 encoding of the 32-byte assignment used by your health publisher.
 
 ```yaml
 parent: {name: dns, incarnation: PARENT_ID}
@@ -26,6 +26,7 @@ reals:
   members:
     - destination: 203.0.113.1
       initial_weight: 1
+      assignment_id: ASSIGNMENT_ID
 ```
 
 UDP sessions default to 60000 ms. Set `session_timeouts.udp` to `0` to disable live bindings.
@@ -38,7 +39,7 @@ yanet-cli-l3b v2 vs create --name dns-udp --file vs.yaml --permit "$VS_PERMIT"
 yanet-cli-l3b v2 vs status --name dns-udp
 ```
 
-To admit a real, enable it with `vs set-real-state`. All mandatory checks must also pass.
+The CLI command `vs set-real-state` only changes administrative permission. For traffic, the health publisher must also send an enabled operational update for the same assignment with a positive weight, current token, increasing sequence and a future deadline. Without that publisher this example stays out of rotation.
 
 ## Create a module
 

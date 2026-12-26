@@ -48,6 +48,7 @@ func Test_Unrdup_ProjectionScope(t *testing.T) {
 			defer pin.Release()
 			old := (*layout.UnrdupModuleConfig)(unsafe.Pointer(pin.LookupModule("unrdup", "alpha"))).Services.Get()
 			old.Credit = 71
+			last := old.LastMs
 			if tc.retire {
 				_, err = service.UpdateConfig(t.Context(), &pb.UpdateConfigRequest{
 					Name: "alpha", Config: budgetConfig(2), ExpectedRevision: created.Revision,
@@ -71,7 +72,9 @@ func Test_Unrdup_ProjectionScope(t *testing.T) {
 				require.NoError(t, err)
 				budget := shown.Observed.Budgets[0]
 				require.True(t, budget.Available)
-				require.Equal(t, min(uint64(4000), 71+3*(budget.GetLastMs()-old.LastMs)), budget.GetCreditMilli())
+				require.Equal(t, min(uint64(4000), 71+3*(budget.GetLastMs()-last)), budget.GetCreditMilli())
+				require.Equal(t, last, old.LastMs)
+				require.EqualValues(t, 71, old.Credit)
 				return
 			}
 			require.Equal(t, codes.FailedPrecondition, status.Code(err))

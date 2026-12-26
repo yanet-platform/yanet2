@@ -242,10 +242,12 @@ policy adoption and BIRD route independently.
 
 ## UNRDUP
 
-The CP owns per-VIP fanout credit. Changing peers or briefly removing and
-re-adding a VIP does not reset its balance within a CP process. Restarting
-the CP clears history for removed VIPs. A returning VIP can then receive
-a full burst. The client supplies neither a retirement list nor a budget ID.
+The CP owns per-VIP fanout credit. A direct update carries the current
+balance up to the new burst. A removed VIP earns credit at its old rate
+until it reaches its old burst. Only partially filled budgets need history.
+A VIP that was full at removal or refilled while absent gets the entire
+new burst on return. Restarting the CP clears this history. The client
+supplies neither a retirement list nor a budget ID.
 
 ## Further reading
 

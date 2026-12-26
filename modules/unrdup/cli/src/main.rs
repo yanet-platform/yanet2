@@ -391,7 +391,8 @@ impl TryFrom<Budget> for BudgetView {
 
     fn try_from(value: Budget) -> Result<Self, Self::Error> {
         Ok(Self {
-            vip: IpAddr::try_from(value.vip.as_ref().ok_or("budget carries no vip")?).map_err(|_| "invalid budget vip")?,
+            vip: IpAddr::try_from(value.vip.as_ref().ok_or("budget carries no vip")?)
+                .map_err(|_| "invalid budget vip")?,
             available: value.available,
             fanout_ready: value.fanout_ready,
             credit_milli: value.credit_milli,
@@ -517,7 +518,10 @@ async fn list_configs(service: &mut UnrdupService) -> Result<(), Error> {
 }
 
 async fn show_config(service: &mut UnrdupService, cmd: ShowConfigCmd) -> Result<(), Error> {
-    let request = ShowConfigRequest { name: cmd.config_name.clone() };
+    let request = ShowConfigRequest {
+        name: cmd.config_name.clone(),
+        config_only: false,
+    };
     let response = service
         .unary_with(
             "show",
@@ -758,7 +762,10 @@ services:
         let request = update.request(serde_yaml::from_str(SAMPLE).unwrap()).unwrap();
         assert_eq!(vec![1; 32], request.expected_revision);
         let delete = DeleteConfigCmd::try_parse_from(["delete"].into_iter().chain(flags)).unwrap();
-        assert_eq!(request.expected_revision, DeleteConfigRequest::from(delete).expected_revision);
+        assert_eq!(
+            request.expected_revision,
+            DeleteConfigRequest::from(delete).expected_revision
+        );
         assert_matches!(DeleteConfigCmd::try_parse_from(["delete", "-n", "reverse"]), Err(_));
         assert_matches!(
             DeleteConfigCmd::try_parse_from(["delete", "--retire", &revision].into_iter().chain(flags)),

@@ -88,7 +88,7 @@ func observeBudget(bucket *layout.UnrdupService, config *pb.Config, service *pb.
 	return result
 }
 
-func (m *backend) Show(ctx context.Context, name string) (*pb.ShowConfigResponse, error) {
+func (m *backend) Show(ctx context.Context, name string, configOnly bool) (*pb.ShowConfigResponse, error) {
 	generation, err := m.pin(ctx, false)
 	if err != nil {
 		return nil, err
@@ -103,6 +103,9 @@ func (m *backend) Show(ctx context.Context, name string) (*pb.ShowConfigResponse
 		return nil, err
 	}
 	response := &pb.ShowConfigResponse{Name: name, Config: config, Revision: bytes.Clone(record.Revision[:])}
+	if configOnly {
+		return response, nil
+	}
 	positions := generation.NamedModulePositions(moduleType, name)
 	observation := &pb.Observation{Generation: generation.Gen.Gen, Adopted: len(positions) > 0 && zone.WorkerAdoption(generation.Gen.DpConfig.Get(), generation.Gen, nil) == zone.WorkersAdopted}
 	devices := map[string]bool{}
