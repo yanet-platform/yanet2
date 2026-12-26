@@ -1443,6 +1443,14 @@ impl PacketMeta {
         unsafe { *mbuf::pkt_len(packet.mbuf) as usize }
     }
 
+    /// VLAN ID recorded in packet metadata, in host order. Zero can mean
+    /// either an untagged frame or a priority tag with VLAN ID zero.
+    #[inline(always)]
+    pub fn vlan(&self) -> u16 {
+        let Self(packet) = self;
+        packet.vlan
+    }
+
     /// Ether type of the network header the parser found, host order.
     #[inline(always)]
     pub fn network_type(&self) -> u16 {

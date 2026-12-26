@@ -512,16 +512,14 @@ struct Parsed {
 }
 
 impl Parsed {
-    /// The results a packet reports, with the VLAN id of its descriptor,
-    /// which has no accessor.
+    /// The parse results visible to a packet reader.
     fn of(frame: &mut Frame) -> Self {
-        let vlan = frame.descriptor().vlan;
         let packet = frame.packet();
         Self {
             network: (packet.network_type(), packet.network_offset()),
             transport: (packet.transport_protocol(), packet.transport_offset()),
             available: packet.transport_header_available(),
-            vlan,
+            vlan: packet.vlan(),
             hash: packet.hash(),
             is_fragment: packet.is_fragment(),
             fragment_offset: packet.fragment_offset(),
@@ -1660,6 +1658,14 @@ fn test_parse_reports_the_headers_and_hash_of_a_built_frame() {
                 transport: (17, 38),
                 vlan: 0x123,
                 hash: ipv4_hash([4789, 4790]),
+                ..Parsed::none()
+            },
+        ),
+        (
+            "priority-tagged ARP",
+            ether(0x8100, &[0xa0, 0, 0x08, 0x06]),
+            Parsed {
+                network: (0x0806, 18),
                 ..Parsed::none()
             },
         ),
