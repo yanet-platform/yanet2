@@ -2664,9 +2664,13 @@ dependencies = [
  "bytesize",
  "clap",
  "clap_complete",
+ "flatbuffers 26.12.11",
+ "serde",
+ "serde_json",
  "tabled",
  "tonic",
  "yanet-cli",
+ "yanet-cli-build",
  "yanet-ynpb",
 ]
 

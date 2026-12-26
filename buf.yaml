@@ -39,11 +39,13 @@ breaking:
     # under the gate.
     RPC_NO_DELETE:
       - modules/pdump/controlplane/pdumppb/v1/pdump.proto
-    # Remove these exceptions once the auth migration reaches the base.
+    # Remove these exceptions once the logging migration reaches the base.
+    PACKAGE_ENUM_NO_DELETE:
+      - controlplane/ynpb/v1/logging.proto
     PACKAGE_SERVICE_NO_DELETE:
-      - controlplane/ynpb/v1/auth.proto
+      - controlplane/ynpb/v1/logging.proto
     PACKAGE_MESSAGE_NO_DELETE:
-      - controlplane/ynpb/v1/auth.proto
+      - controlplane/ynpb/v1/logging.proto
       - modules/pdump/controlplane/pdumppb/v1/pdump.proto
       # FeedRIB replaces single-route updates with batches.
       - operators/route/operatorpb/v1/route.proto

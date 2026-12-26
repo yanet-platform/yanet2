@@ -3,20 +3,20 @@ package builtin
 import (
 	"context"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 )
 
 // Logging is an in-process gRPC service that exposes logging configuration
 // at runtime.
 type Logging struct {
-	ynpb.UnimplementedLoggingServer
-
 	atom     *zap.AtomicLevel
 	observer func(zapcore.Level)
 	log      *zap.Logger
@@ -73,24 +73,24 @@ func (m *Logging) Endpoint() string { return "" }
 
 // ServicesNames returns the gRPC service names served by this service.
 func (m *Logging) ServicesNames() []string {
-	return []string{ynpb.Logging_ServiceDesc.ServiceName}
+	return []string{ynfb.Logging_ServiceDesc.ServiceName}
 }
 
 // RegisterService registers the service on the given gRPC server.
 func (m *Logging) RegisterService(server *grpc.Server) {
-	ynpb.RegisterLoggingServer(server, m)
+	ynfb.RegisterLoggingServer(server, m)
 }
 
 // UpdateLevel updates the minimum logging level.
 func (m *Logging) UpdateLevel(
 	ctx context.Context,
-	req *ynpb.UpdateLevelRequest,
-) (*ynpb.UpdateLevelResponse, error) {
+	request *ynfb.UpdateLevelRequest,
+) (*xgrpc.FlatBuffer[ynfb.UpdateLevelResponse], error) {
 	if m.atom == nil {
 		return nil, status.Errorf(codes.Unimplemented, "service doesn't support setting log level dynamically")
 	}
 
-	level := convertLevel(req.GetLevel())
+	level := convertLevel(request.Level())
 
 	// The observer drives an external gate that must never be stricter
 	// than zap, even momentarily, or a line it drops never reaches zap
@@ -111,14 +111,16 @@ func (m *Logging) UpdateLevel(
 	}
 	m.log.Info("updated log level", zap.Stringer("level", level))
 
-	return &ynpb.UpdateLevelResponse{}, nil
+	builder := flatbuffers.NewBuilder(16)
+	builder.Finish((&ynfb.UpdateLevelResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[ynfb.UpdateLevelResponse](builder), nil
 }
 
 // GetLevel returns the minimum logging level currently in effect.
 func (m *Logging) GetLevel(
 	ctx context.Context,
-	req *ynpb.GetLevelRequest,
-) (*ynpb.GetLevelResponse, error) {
+	request *ynfb.GetLevelRequest,
+) (*xgrpc.FlatBuffer[ynfb.GetLevelResponse], error) {
 	if m.atom == nil {
 		return nil, status.Errorf(codes.Unimplemented, "service doesn't support reading log level dynamically")
 	}
@@ -128,34 +130,37 @@ func (m *Logging) GetLevel(
 		return nil, err
 	}
 
-	return &ynpb.GetLevelResponse{Level: level}, nil
+	builder := flatbuffers.NewBuilder(32)
+	response := ynfb.GetLevelResponseT{Level: level}
+	builder.Finish(response.Pack(builder))
+	return xgrpc.TakeFlatBuffer[ynfb.GetLevelResponse](builder), nil
 }
 
-func convertLevel(v ynpb.LogLevel) zapcore.Level {
-	switch v {
-	case ynpb.LogLevel_DEBUG:
+func convertLevel(level ynfb.LogLevel) zapcore.Level {
+	switch level {
+	case ynfb.LogLevelDEBUG:
 		return zapcore.DebugLevel
-	case ynpb.LogLevel_INFO:
+	case ynfb.LogLevelINFO:
 		return zapcore.InfoLevel
-	case ynpb.LogLevel_WARN:
+	case ynfb.LogLevelWARN:
 		return zapcore.WarnLevel
-	case ynpb.LogLevel_ERROR:
+	case ynfb.LogLevelERROR:
 		return zapcore.ErrorLevel
 	default:
 		panic("logging level was not validated")
 	}
 }
 
-func convertZapLevel(level zapcore.Level) (ynpb.LogLevel, error) {
+func convertZapLevel(level zapcore.Level) (ynfb.LogLevel, error) {
 	switch level {
 	case zapcore.DebugLevel:
-		return ynpb.LogLevel_DEBUG, nil
+		return ynfb.LogLevelDEBUG, nil
 	case zapcore.InfoLevel:
-		return ynpb.LogLevel_INFO, nil
+		return ynfb.LogLevelINFO, nil
 	case zapcore.WarnLevel:
-		return ynpb.LogLevel_WARN, nil
+		return ynfb.LogLevelWARN, nil
 	case zapcore.ErrorLevel:
-		return ynpb.LogLevel_ERROR, nil
+		return ynfb.LogLevelERROR, nil
 	default:
 		// DPanic, Panic and Fatal come only from the startup config, the API enum
 		// has no value for them.

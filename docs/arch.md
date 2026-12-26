@@ -43,6 +43,19 @@ to `controlplane.ynfb.v1.AuthService`. The old path is no longer served.
 HTTP. An empty token asks the gateway to identify the caller from the
 request metadata or client certificate.
 
+## Upgrading logging clients
+
+Upgrade the control plane and `ync common logging` together. Replace
+`controlplane.ynpb.v1.Logging` with `controlplane.ynfb.v1.Logging` in
+custom clients and permission rules. The old service name is no longer
+registered. Both [`UpdateLevel` and `GetLevel`](../controlplane/ynfb/v1/logging.fbs)
+require `application/grpc+flatbuffers` over gRPC and `application/flatbuffers`
+over HTTP.
+
+Run `ync common logging show` to check the current level. The wire values
+remain `DEBUG = -1`, `INFO = 0`, `WARN = 3` and `ERROR = 4`. Omitting the
+level in an update selects `INFO`.
+
 ## Rebuilding Go clients
 
 When rebuilding an existing checkout, remove the obsolete Go bindings
@@ -52,6 +65,7 @@ code that imports the old client.
 ```sh
 rm -f controlplane/ynpb/v1/gateway.pb.go controlplane/ynpb/v1/gateway_grpc.pb.go
 rm -f controlplane/ynpb/v1/auth.pb.go controlplane/ynpb/v1/auth_grpc.pb.go
+rm -f controlplane/ynpb/v1/logging.pb.go controlplane/ynpb/v1/logging_grpc.pb.go
 make proto-go flatbuffers-go
 ```
 
