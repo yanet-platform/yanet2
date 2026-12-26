@@ -1,10 +1,11 @@
-package ynpb
+package ynfb
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math"
-	"strings"
+	"unicode/utf8"
 )
 
 // MaxAgentNameLen mirrors the C agent name buffer size, including the
@@ -18,17 +19,20 @@ const AgentSizeAlignment = 8
 const MaxAgentExtensionSize uint64 = math.MaxUint64 - (AgentSizeAlignment - 1)
 
 func (m *ExtendAgentRequest) Validate() error {
-	agent := m.GetAgent()
-	if agent == "" {
+	if m == nil || len(m.Agent()) == 0 {
 		return errors.New("agent is required")
 	}
-	if strings.IndexByte(agent, 0) != -1 {
+	agent := m.Agent()
+	if !utf8.Valid(agent) {
+		return errors.New("agent must be valid UTF-8")
+	}
+	if bytes.IndexByte(agent, 0) != -1 {
 		return errors.New("agent must not contain NUL")
 	}
 	if len(agent) >= MaxAgentNameLen {
 		return fmt.Errorf("agent must be shorter than %d bytes", MaxAgentNameLen)
 	}
-	size := m.GetSize()
+	size := m.Size()
 	if size == 0 {
 		return errors.New("size must be positive")
 	}

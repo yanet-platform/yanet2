@@ -9,12 +9,13 @@ import (
 	"testing"
 
 	"github.com/c2h5oh/datasize"
+	flatbuffers "github.com/google/flatbuffers/go"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/yanet-platform/yanet2/common/go/metrics"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/builtin"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
@@ -22,7 +23,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 )
 
 // findMetric returns the named series with the exact, unordered label set.
@@ -442,24 +443,44 @@ func newMemoryHarness(t *testing.T) *nativetest.Dataplane {
 	})
 }
 
-// attachModuleAgent attaches an agent with its own arena under the given name.
-func attachModuleAgent(t *testing.T, instance *zone.Instance, name string) {
+// memoryClient connects to a dataplane with a live route agent and leaves
+// enough space in the control plane pool for the agent to grow.
+func memoryClient(t *testing.T) (*ynfb.MemoryServiceClient, *builtin.Memory) {
 	t.Helper()
-	_, err := agent.Attach(instance, name, uint64(moduleAgentSize))
+	dataplane := newMemoryHarness(t)
+	instance := dataplane.Instance()
+	_, err := agent.Attach(instance, "route", uint64(moduleAgentSize))
 	require.NoError(t, err)
+	return ynfb.NewMemoryServiceClient(topologyClient(t, dataplane)), builtin.NewMemory(instance)
 }
 
-// liveArenaLimit returns the memory limit ListArenas reports for the live
-// generation of the named agent.
-func liveArenaLimit(t *testing.T, svc *builtin.Memory, name string) uint64 {
+// listArenasRequest encodes the empty arena query.
+func listArenasRequest() *xgrpc.FlatBuffer[ynfb.ListArenasRequest] {
+	builder := flatbuffers.NewBuilder(16)
+	builder.Finish((&ynfb.ListArenasRequestT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[ynfb.ListArenasRequest](builder)
+}
+
+// extendAgentRequest sends the increment unchanged, including invalid sizes.
+func extendAgentRequest(name string, size uint64) *xgrpc.FlatBuffer[ynfb.ExtendAgentRequest] {
+	builder := flatbuffers.NewBuilder(64 + len(name))
+	request := ynfb.ExtendAgentRequestT{Agent: name, Size: size}
+	builder.Finish(request.Pack(builder))
+	return xgrpc.TakeFlatBuffer[ynfb.ExtendAgentRequest](builder)
+}
+
+// liveArenaLimit returns the listed limit for the named agent's live generation.
+func liveArenaLimit(t *testing.T, client *ynfb.MemoryServiceClient, name string) uint64 {
 	t.Helper()
 
-	response, err := svc.ListArenas(t.Context(), &ynpb.ListArenasRequest{})
+	response, err := client.ListArenas(t.Context(), listArenasRequest())
 	require.NoError(t, err)
 
-	for _, arena := range response.GetArenas() {
-		if arena.GetAgent() == name && !arena.GetRetired() {
-			return arena.GetMemoryLimit()
+	var arena ynfb.ArenaInfo
+	for idx := range response.ArenasLength() {
+		response.Arenas(&arena, idx)
+		if string(arena.Agent()) == name && !arena.Retired() {
+			return arena.MemoryLimit()
 		}
 	}
 
@@ -494,86 +515,95 @@ func Test_Memory_ListArenas_RetainedMetadata(t *testing.T) {
 	currentBlock := shmalloc.ContextAlloc(&current.Agent.MemoryContext, 16)
 	require.NotNil(t, currentBlock)
 	defer shmalloc.ContextFree(&current.Agent.MemoryContext, currentBlock, 16)
-	service := builtin.NewMemory(instance)
-	expected := &ynpb.ListArenasResponse{Arenas: []*ynpb.ArenaInfo{
+	client := ynfb.NewMemoryServiceClient(topologyClient(t, dataplane))
+	expected := []*ynfb.ArenaInfoT{
 		{Agent: "route", Generation: current.Agent.Gen, Pid: 303, MemoryLimit: 256, FreeBytes: 240},
 		{Agent: "route", Generation: previous.Agent.Gen, Pid: 101, MemoryLimit: 64, FreeBytes: 56, Retired: true},
 		{Agent: "acl", Generation: other.Agent.Gen, Pid: 202, MemoryLimit: 128, FreeBytes: 128},
-	}}
+	}
 
-	response, err := service.ListArenas(t.Context(), &ynpb.ListArenasRequest{})
+	response, err := client.ListArenas(t.Context(), listArenasRequest())
 
 	require.NoError(t, err)
-	require.True(t, proto.Equal(expected, response), "expected %v, got %v", expected, response)
+	require.Equal(t, expected, response.UnPack().Arenas)
 	atomic.StoreUint64(&previous.Agent.LoadedEntityCount, 0)
-	service.Collect()
-	response, err = service.ListArenas(t.Context(), &ynpb.ListArenasRequest{})
+	builtin.NewMemory(instance).Collect()
+	response, err = client.ListArenas(t.Context(), listArenasRequest())
 	require.NoError(t, err)
-	require.True(t, proto.Equal(expected, response), "reads must not sweep a retained attachment")
+	require.Equal(t, expected, response.UnPack().Arenas, "reads must not sweep a retained attachment")
+}
+
+// Test_Memory_ListArenas_InvalidName verifies that an agent with a non-UTF-8
+// name cannot produce an unreadable response.
+func Test_Memory_ListArenas_InvalidName(t *testing.T) {
+	dataplane := newMemoryHarness(t)
+	_, err := agent.Attach(dataplane.Instance(), "route\xff", uint64(moduleAgentSize))
+	require.NoError(t, err)
+	client := ynfb.NewMemoryServiceClient(topologyClient(t, dataplane))
+
+	_, err = client.ListArenas(t.Context(), listArenasRequest())
+	require.Equal(t, codes.Internal, status.Code(err))
+}
+
+// Test_Memory_ExtensionLimits verifies that the request limits match the
+// native name buffer and the allocator's minimum block size.
+func Test_Memory_ExtensionLimits(t *testing.T) {
+	require.Equal(t, agent.NameSize, ynfb.MaxAgentNameLen)
+	require.Equal(t, 1<<shmalloc.MinBits, ynfb.AgentSizeAlignment)
+}
+
+// Test_Memory_ExtendAgent_InvalidRequest verifies that an invalid increment
+// is rejected before the allocator can treat it as a successful no-op.
+func Test_Memory_ExtendAgent_InvalidRequest(t *testing.T) {
+	client, _ := memoryClient(t)
+
+	_, err := client.ExtendAgent(t.Context(), extendAgentRequest("route", 0))
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	require.Equal(t, "size must be positive", status.Convert(err).Message())
+	require.Equal(t, uint64(moduleAgentSize), liveArenaLimit(t, client, "route"))
 }
 
 // Test_Memory_ExtendAgent_GrowsModuleAgent verifies that growing a module
 // agent by an aligned size reports the attached size plus exactly that
 // size.
 func Test_Memory_ExtendAgent_GrowsModuleAgent(t *testing.T) {
-	instance := newMemoryHarness(t).Instance()
-	attachModuleAgent(t, instance, "route")
-	svc := builtin.NewMemory(instance)
+	client, _ := memoryClient(t)
 
-	response, err := svc.ExtendAgent(t.Context(), &ynpb.ExtendAgentRequest{
-		Agent: "route",
-		Size:  uint64(datasize.MB),
-	})
+	response, err := client.ExtendAgent(t.Context(), extendAgentRequest("route", uint64(datasize.MB)))
 	require.NoError(t, err)
-	require.Equal(t, uint64(moduleAgentSize+datasize.MB), response.GetMemoryLimit())
+	require.Equal(t, uint64(moduleAgentSize+datasize.MB), response.MemoryLimit())
 }
 
 // Test_Memory_ExtendAgent_ListsGrownLimit verifies that the limit a growth
 // reports is the one the arena listing shows for the live generation.
 func Test_Memory_ExtendAgent_ListsGrownLimit(t *testing.T) {
-	instance := newMemoryHarness(t).Instance()
-	attachModuleAgent(t, instance, "route")
-	svc := builtin.NewMemory(instance)
+	client, _ := memoryClient(t)
 
-	response, err := svc.ExtendAgent(t.Context(), &ynpb.ExtendAgentRequest{
-		Agent: "route",
-		Size:  uint64(datasize.MB),
-	})
+	response, err := client.ExtendAgent(t.Context(), extendAgentRequest("route", uint64(datasize.MB)))
 	require.NoError(t, err)
-	require.Equal(t, response.GetMemoryLimit(), liveArenaLimit(t, svc, "route"))
+	require.Equal(t, response.MemoryLimit(), liveArenaLimit(t, client, "route"))
 }
 
 // Test_Memory_ExtendAgent_ExportsGrownLimit verifies that the limit a
 // growth reports is the one the arena limit gauge exports for the agent.
 func Test_Memory_ExtendAgent_ExportsGrownLimit(t *testing.T) {
-	instance := newMemoryHarness(t).Instance()
-	attachModuleAgent(t, instance, "route")
-	svc := builtin.NewMemory(instance)
+	client, service := memoryClient(t)
 
-	response, err := svc.ExtendAgent(t.Context(), &ynpb.ExtendAgentRequest{
-		Agent: "route",
-		Size:  uint64(datasize.MB),
-	})
+	response, err := client.ExtendAgent(t.Context(), extendAgentRequest("route", uint64(datasize.MB)))
 	require.NoError(t, err)
 
-	limit := findMetric(t, svc.Collect(), "memory_arena_limit_bytes",
-		map[string]string{"agent": "route"})
-	require.Equal(t, float64(response.GetMemoryLimit()), gaugeValue(t, limit))
+	limit := findMetric(t, service.Collect(), "memory_arena_limit_bytes", map[string]string{"agent": "route"})
+	require.Equal(t, float64(response.MemoryLimit()), gaugeValue(t, limit))
 }
 
 // Test_Memory_ExtendAgent_RoundsUpUnalignedSize verifies that a size below
 // the allocator granularity still grows the agent, by more than was asked.
 func Test_Memory_ExtendAgent_RoundsUpUnalignedSize(t *testing.T) {
-	instance := newMemoryHarness(t).Instance()
-	attachModuleAgent(t, instance, "route")
-	svc := builtin.NewMemory(instance)
+	client, _ := memoryClient(t)
 
-	response, err := svc.ExtendAgent(t.Context(), &ynpb.ExtendAgentRequest{
-		Agent: "route",
-		Size:  1,
-	})
+	response, err := client.ExtendAgent(t.Context(), extendAgentRequest("route", 1))
 	require.NoError(t, err)
-	require.Greater(t, response.GetMemoryLimit(), uint64(moduleAgentSize)+1)
+	require.Equal(t, uint64(moduleAgentSize)+ynfb.AgentSizeAlignment, response.MemoryLimit())
 }
 
 // Test_Memory_ExtendAgent_Rejects verifies that backend failures report
@@ -612,10 +642,10 @@ func Test_Memory_ExtendAgent_Rejects(t *testing.T) {
 				defer atomic.StoreUint64(&instance.Dp.ReadyMagic, layout.DpConfigReadyMagic)
 			}
 
-			_, err = service.ExtendAgent(
-				t.Context(),
-				&ynpb.ExtendAgentRequest{Agent: tc.agent, Size: tc.size},
-			)
+			builder := flatbuffers.NewBuilder(64)
+			request := ynfb.ExtendAgentRequestT{Agent: tc.agent, Size: tc.size}
+			builder.Finish(request.Pack(builder))
+			_, err = service.ExtendAgent(t.Context(), ynfb.GetRootAsExtendAgentRequest(builder.FinishedBytes(), 0))
 			require.Equal(t, tc.code, status.Code(err), "error: %v", err)
 			require.Equal(t, limitGauges(before), limitGauges(service.Collect()),
 				"a rejected growth must leave every arena limit as it was",

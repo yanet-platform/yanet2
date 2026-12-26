@@ -6,7 +6,6 @@ ynpb_gen = custom_target(
     meson.current_source_dir() / 'v1/pipeline.proto',
     meson.current_source_dir() / 'v1/device.proto',
     meson.current_source_dir() / 'v1/counters.proto',
-    meson.current_source_dir() / 'v1/memory.proto',
   ],
   command: go_protoc + ['@INPUT@'],
   # protoc refuses --dependency_out with several inputs, so imports from

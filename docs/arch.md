@@ -69,6 +69,19 @@ Capture a new [snapshot](../tools/README.md) before replay. The updated
 tools read the full binary response from `instance.fb`. For rollback, keep
 the previous snapshots with their matching tools.
 
+## Upgrading memory clients
+
+Upgrade the control plane and `ync common memory` together. In custom clients
+and access policies, replace `controlplane.ynpb.v1.MemoryService` with
+`controlplane.ynfb.v1.MemoryService`. The old service name is no longer
+registered. Both [`ListArenas` and `ExtendAgent`](../controlplane/ynfb/v1/memory.fbs)
+require `application/grpc+flatbuffers` over gRPC and `application/flatbuffers`
+over HTTP.
+
+Run `ync common memory list` to check the live limit before retrying a timed-out
+extension. Each successful call adds the requested bytes, rounded up to a
+multiple of eight.
+
 ## Rebuilding Go clients
 
 When rebuilding an existing checkout, remove the obsolete Go bindings
@@ -80,6 +93,7 @@ rm -f controlplane/ynpb/v1/gateway.pb.go controlplane/ynpb/v1/gateway_grpc.pb.go
 rm -f controlplane/ynpb/v1/auth.pb.go controlplane/ynpb/v1/auth_grpc.pb.go
 rm -f controlplane/ynpb/v1/logging.pb.go controlplane/ynpb/v1/logging_grpc.pb.go
 rm -f controlplane/ynpb/v1/inspect.pb.go controlplane/ynpb/v1/inspect_grpc.pb.go
+rm -f controlplane/ynpb/v1/memory.pb.go controlplane/ynpb/v1/memory_grpc.pb.go
 make proto-go flatbuffers-go
 ```
 
