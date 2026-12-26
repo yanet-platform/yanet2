@@ -2,25 +2,8 @@
 
 use clap::{CommandFactory, Parser};
 use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
-use tonic::codec::CompressionEncoding;
-use ync::{
-    GlobalArgs,
-    client::{LayeredChannel, Service},
-    completion,
-    errors::Error,
-    output,
-};
-use ynpb::pb::{
-    DeleteDeviceRequest, ListDevicesRequest, device_service_client::DeviceServiceClient,
-    device_service_server::SERVICE_NAME,
-};
-
-fn client(channel: LayeredChannel) -> DeviceServiceClient<LayeredChannel> {
-    DeviceServiceClient::new(channel)
-        .send_compressed(CompressionEncoding::Zstd)
-        .accept_compressed(CompressionEncoding::Zstd)
-        .accept_compressed(CompressionEncoding::Gzip)
-}
+use device_client::{SERVICE_NAME, client, delete_request};
+use ync::{GlobalArgs, client::Service, errors::Error, output};
 
 /// Deletes a configured device.
 #[derive(Debug, Clone, Parser)]
@@ -46,7 +29,7 @@ async fn run(cmd: Cmd) -> Result<(), Error> {
     service
         .unary_with(
             action,
-            DeleteDeviceRequest { name: name.clone() },
+            delete_request(&name),
             service.not_found(action, &format!("device '{name}'")),
             async |client, request| client.delete(request).await,
         )
@@ -58,14 +41,5 @@ async fn run(cmd: Cmd) -> Result<(), Error> {
 }
 
 fn device_candidates() -> Vec<CompletionCandidate> {
-    completion::candidates(Cmd::command, client, async move |mut client| {
-        Ok(client
-            .list(ListDevicesRequest {})
-            .await?
-            .into_inner()
-            .ids
-            .into_iter()
-            .map(|id| id.name)
-            .collect())
-    })
+    device_client::candidates(Cmd::command, None)
 }

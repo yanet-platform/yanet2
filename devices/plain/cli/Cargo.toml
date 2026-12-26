@@ -10,7 +10,7 @@ workspace = true
 
 [dependencies]
 commonpb.workspace = true
-ynpb.workspace = true
+device-client.workspace = true
 ync.workspace = true
 clap = { workspace = true, features = ["wrap_help"] }
 clap_complete.workspace = true

@@ -93,7 +93,10 @@ Replay verifies each pipeline Get response on load and sends it unchanged
 as an Update request. Verification compares function references in order,
 including duplicates. Recapture snapshots that contain `pipelines/*.json`.
 
-The gateway registry is stored as `services.fb` for inspection only.
+The device and gateway registries are stored as `devices.fb` and `services.fb`
+for inspection only. Replay uses `instance.fb` for registry order and
+the per-device JSON files for configuration.
+
 ACL uses FlatBuffers. Verification compares its stored bytes exactly.
 Capture a new snapshot after upgrading the gateway and tools together.
 Older JSON rule files cannot be replayed as binary ACL configurations.
@@ -101,7 +104,7 @@ Older JSON rule files cannot be replayed as binary ACL configurations.
 A snapshot has this layout:
 
 ```
-instance.fb    devices.json  services.fb  workers.fb  manifest.json
+instance.fb    devices.fb    services.fb  workers.fb  manifest.json
 configs/acl/<name>.fb               configs/<other module type>/<name>.json
 functions/<name>.fb                 pipelines/<name>.fb
 devices/<device type>/<name>.json   frames/<device type>/<name>.json

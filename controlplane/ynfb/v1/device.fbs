@@ -1,0 +1,27 @@
+namespace controlplane.ynfb.v1;
+
+rpc_service DeviceService {
+  /// List the devices in registry order.
+  List(ListDevicesRequest):ListDevicesResponse;
+  /// Predefined topology devices cannot be deleted.
+  Delete(DeleteDeviceRequest):DeleteDeviceResponse;
+}
+
+table ListDevicesRequest {}
+
+table ListDevicesResponse {
+  ids:[DeviceId];
+}
+
+table DeviceId {
+  type:string;
+  name:string;
+  /// Device registry index.
+  index:uint;
+}
+
+table DeleteDeviceRequest {
+  name:string;
+}
+
+table DeleteDeviceResponse {}

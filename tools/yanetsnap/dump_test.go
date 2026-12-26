@@ -21,7 +21,6 @@ import (
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	plainpb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
 	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
@@ -95,18 +94,23 @@ func (m *fakePorts) ShowDevice(
 	return &plainpb.ShowDevicePlainResponse{Device: &commonpb.Device{}}, nil
 }
 
-// fakeRegistries reports one service, one worker and no devices.
+// fakeRegistries reports one service, one worker and its device.
 type fakeRegistries struct {
-	ynpb.UnimplementedDeviceServiceServer
+	ynfb.UnimplementedDeviceServiceServer
 	ynfb.UnimplementedGatewayServer
 	ynfb.UnimplementedCountersServiceServer
 }
 
 func (m *fakeRegistries) List(
 	ctx context.Context,
-	request *ynpb.ListDevicesRequest,
-) (*ynpb.ListDevicesResponse, error) {
-	return &ynpb.ListDevicesResponse{}, nil
+	request *ynfb.ListDevicesRequest,
+) (*xgrpc.FlatBuffer[ynfb.ListDevicesResponse], error) {
+	builder := flatbuffers.NewBuilder(128)
+	response := ynfb.ListDevicesResponseT{Ids: []*ynfb.DeviceIdT{
+		{Type: "plain", Name: "port0", Index: 7},
+	}}
+	builder.Finish(response.Pack(builder))
+	return xgrpc.TakeFlatBuffer[ynfb.ListDevicesResponse](builder), nil
 }
 
 func (m *fakeRegistries) ListServices(
@@ -195,7 +199,7 @@ func dialFake(
 		func(server *grpc.Server) { ynfb.RegisterFunctionServiceServer(server, &fakeFunctions{}) },
 		func(server *grpc.Server) { plainpb.RegisterDevicePlainServiceServer(server, &fakePorts{}) },
 		func(server *grpc.Server) {
-			ynpb.RegisterDeviceServiceServer(server, &fakeRegistries{})
+			ynfb.RegisterDeviceServiceServer(server, &fakeRegistries{})
 			ynfb.RegisterGatewayServer(server, &fakeRegistries{})
 			ynfb.RegisterCountersServiceServer(server, &fakeRegistries{})
 		},
@@ -339,6 +343,24 @@ func Test_Dump_CapturesInstance(t *testing.T) {
 	require.Equal(t, uint32(3), snapshot.Instance.InstanceIdx())
 	require.Equal(t, uint64(1<<60+7), snapshot.Instance.CpMemory(nil).FreeBytes())
 	require.Equal(t, snaptest.Inspect(inspected), snapshot.Instance.Table().Bytes)
+}
+
+// Test_Dump_CapturesDeviceRegistry verifies that the binary listing records
+// the device's registry index independently of its position in the vector.
+func Test_Dump_CapturesDeviceRegistry(t *testing.T) {
+	snapshot, problems := captureFrom(t, &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{}})
+	require.Empty(t, problems)
+	require.Contains(t, snapshot.Manifest.Files, yanetsnap.Entry{
+		Kind: yanetsnap.KindDevices, Path: "devices.fb",
+		Service: ynfb.DeviceService_ServiceDesc.ServiceName, Method: "List",
+	})
+	data, err := os.ReadFile(filepath.Join(snapshot.Dir, "devices.fb"))
+	require.NoError(t, err)
+	var listing ynfb.ListDevicesResponse
+	require.True(t, listing.InitFlatBuffer(data))
+	require.Equal(t, []*ynfb.DeviceIdT{
+		{Type: "plain", Name: "port0", Index: 7},
+	}, listing.UnPack().Ids)
 }
 
 // Test_Dump_CapturesServiceRegistry verifies that the manifest points to a

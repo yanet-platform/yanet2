@@ -5,19 +5,21 @@ import (
 	"testing"
 
 	"github.com/c2h5oh/datasize"
+	flatbuffers "github.com/google/flatbuffers/go"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/builtin"
 	"github.com/yanet-platform/yanet2/controlplane/configstore"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	plain "github.com/yanet-platform/yanet2/devices/plain/controlplane"
 	plainpb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
 	trafgen "github.com/yanet-platform/yanet2/devices/trafgen/controlplane"
@@ -83,39 +85,50 @@ func deviceNames(t *testing.T, harness *nativetest.Dataplane) []string {
 	return names
 }
 
-// newDeviceService returns a Device service over the harness's dataplane
-// with the owners, delivering what its own deletes publish.
-func newDeviceService(t *testing.T, harness *nativetest.Dataplane, owners ...builtin.DeviceOwner) *builtin.Device {
+// newDeviceClient connects through validation to a device registry backed
+// by the harness and the given owners.
+func newDeviceClient(
+	t *testing.T,
+	harness *nativetest.Dataplane,
+	owners ...builtin.DeviceOwner,
+) *ynfb.DeviceServiceClient {
 	t.Helper()
 
-	return builtin.NewDevice(
+	service := builtin.NewDevice(
 		harness.Instance(),
 		deviceOwnerPath,
 		owners,
 		cpconfig.WithDelivery(harness.Deliver),
 	)
+	return ynfb.NewDeviceServiceClient(builtinConnection(t, service.RegisterService))
 }
 
-// Test_Device_List_ReportsDevicesInRegistryOrder verifies that List
-// reports every device the dataplane publishes with its type and registry
-// index, the topology device first.
+// deleteDeviceRequest addresses a single device by its exact name.
+func deleteDeviceRequest(name string) *xgrpc.FlatBuffer[ynfb.DeleteDeviceRequest] {
+	builder := flatbuffers.NewBuilder(64)
+	builder.Finish((&ynfb.DeleteDeviceRequestT{Name: name}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[ynfb.DeleteDeviceRequest](builder)
+}
+
+// Test_Device_List_ReportsDevicesInRegistryOrder verifies that deletion
+// leaves a gap in the indices and preserves the remaining names exactly.
 func Test_Device_List_ReportsDevicesInRegistryOrder(t *testing.T) {
 	harness := newDeviceHarness(t)
 	owner := attachDeviceAgent(t, harness)
 	publishPlainDevice(t, harness, owner, "extra")
-	service := newDeviceService(t, harness)
-
-	response, err := service.List(t.Context(), &ynpb.ListDevicesRequest{})
+	publishPlainDevice(t, harness, owner, "\ufeffextra")
+	client := newDeviceClient(t, harness)
+	_, err := client.Delete(t.Context(), deleteDeviceRequest("extra"))
 	require.NoError(t, err)
 
-	want := []*ynpb.DeviceId{
+	response, err := requireReadReleasesPin(t, harness, func() (*ynfb.ListDevicesResponse, error) {
+		return client.List(t.Context(), ynfb.NewListDevicesRequest())
+	})
+	require.NoError(t, err)
+	require.Equal(t, []*ynfb.DeviceIdT{
 		{Type: "plain", Name: "d0", Index: 0},
-		{Type: "plain", Name: "extra", Index: 1},
-	}
-	require.Len(t, response.GetIds(), len(want))
-	for idx := range want {
-		require.True(t, proto.Equal(want[idx], response.GetIds()[idx]), "device %d: %v", idx, response.GetIds()[idx])
-	}
+		{Type: "plain", Name: "\ufeffextra", Index: 2},
+	}, response.UnPack().Ids)
 }
 
 // Test_Device_Delete_RemovesDevice verifies that Delete removes a
@@ -128,9 +141,9 @@ func Test_Device_Delete_RemovesDevice(t *testing.T) {
 	publishPlainDevice(t, harness, owner, "extra")
 	require.Contains(t, deviceNames(t, harness), "extra")
 
-	service := newDeviceService(t, harness)
+	client := newDeviceClient(t, harness)
 
-	_, err := service.Delete(t.Context(), &ynpb.DeleteDeviceRequest{Name: "extra"})
+	_, err := client.Delete(t.Context(), deleteDeviceRequest("extra"))
 	require.NoError(t, err)
 
 	names := deviceNames(t, harness)
@@ -143,26 +156,27 @@ func Test_Device_Delete_RemovesDevice(t *testing.T) {
 func Test_Device_Delete_RefusesTopologyDevice(t *testing.T) {
 	harness := newDeviceHarness(t)
 
-	service := newDeviceService(t, harness)
+	client := newDeviceClient(t, harness)
 
-	_, err := service.Delete(t.Context(), &ynpb.DeleteDeviceRequest{Name: "d0"})
+	_, err := client.Delete(t.Context(), deleteDeviceRequest("d0"))
 
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 	require.Contains(t, deviceNames(t, harness), "d0")
 }
 
-// Test_Device_Delete_RefusesOverlongName verifies that Delete refuses a
-// name a device cannot hold whole as an invalid argument, even one that
-// opens with a topology device's name, and leaves the registry unchanged.
-func Test_Device_Delete_RefusesOverlongName(t *testing.T) {
+// Test_Device_Delete_RejectsInvalidNames verifies that invalid input never
+// reaches the owner or removes a matching prefix from the registry.
+func Test_Device_Delete_RejectsInvalidNames(t *testing.T) {
 	harness := newDeviceHarness(t)
-
-	service := newDeviceService(t, harness)
-
-	_, err := service.Delete(t.Context(), &ynpb.DeleteDeviceRequest{Name: "d0" + strings.Repeat("x", 128)})
-
-	require.Equal(t, codes.InvalidArgument, status.Code(err))
-	require.Contains(t, deviceNames(t, harness), "d0")
+	owner := &recordingOwner{deviceType: "plain", memoryPath: deviceOwnerPath}
+	client := newDeviceClient(t, harness, owner)
+	require.Equal(t, len(layout.CpDevice{}.Name), commonfb.MaxDeviceNameLen)
+	for _, name := range []string{"", "d0\x00backup", "d0" + strings.Repeat("x", 128)} {
+		_, err := client.Delete(t.Context(), deleteDeviceRequest(name))
+		require.Equal(t, codes.InvalidArgument, status.Code(err))
+	}
+	require.Empty(t, owner.deleted)
+	require.Equal(t, []string{"d0"}, deviceNames(t, harness))
 }
 
 // Test_Device_Delete_MissingDevice verifies that Delete reports NotFound
@@ -170,9 +184,9 @@ func Test_Device_Delete_RefusesOverlongName(t *testing.T) {
 func Test_Device_Delete_MissingDevice(t *testing.T) {
 	harness := newDeviceHarness(t)
 
-	service := newDeviceService(t, harness)
+	client := newDeviceClient(t, harness)
 
-	_, err := service.Delete(t.Context(), &ynpb.DeleteDeviceRequest{Name: "absent"})
+	_, err := client.Delete(t.Context(), deleteDeviceRequest("absent"))
 
 	require.Equal(t, codes.NotFound, status.Code(err))
 }
@@ -249,9 +263,9 @@ func Test_Device_Delete_ReclaimsOwnerEntry(t *testing.T) {
 	harness, ownerService := newPlainOwnerHarness(t, "extra")
 	require.Contains(t, deviceNames(t, harness), "extra")
 
-	service := newDeviceService(t, harness, &plainOwner{service: ownerService})
+	client := newDeviceClient(t, harness, &plainOwner{service: ownerService})
 
-	_, err := service.Delete(t.Context(), &ynpb.DeleteDeviceRequest{Name: "extra"})
+	_, err := client.Delete(t.Context(), deleteDeviceRequest("extra"))
 	require.NoError(t, err)
 
 	require.NotContains(t, deviceNames(t, harness), "extra")
@@ -269,9 +283,10 @@ func Test_Device_Delete_RemovesDevicePublishedBesideOwner(t *testing.T) {
 
 	publishPlainDevice(t, harness, owner, "extra")
 
-	service := newDeviceService(t, harness, &plainOwner{service: plain.NewDevicePlainService(plain.NewBackend(owner, cpconfig.WithDelivery(harness.Deliver)))})
+	backend := plain.NewBackend(owner, cpconfig.WithDelivery(harness.Deliver))
+	client := newDeviceClient(t, harness, &plainOwner{service: plain.NewDevicePlainService(backend)})
 
-	_, err := service.Delete(t.Context(), &ynpb.DeleteDeviceRequest{Name: "extra"})
+	_, err := client.Delete(t.Context(), deleteDeviceRequest("extra"))
 	require.NoError(t, err)
 
 	require.NotContains(t, deviceNames(t, harness), "extra")
@@ -286,9 +301,9 @@ func Test_Device_Delete_IgnoresOwnerOfOtherType(t *testing.T) {
 	publishPlainDevice(t, harness, owner, "extra")
 
 	other := &recordingOwner{deviceType: "vlan", memoryPath: deviceOwnerPath}
-	service := newDeviceService(t, harness, other)
+	client := newDeviceClient(t, harness, other)
 
-	_, err := service.Delete(t.Context(), &ynpb.DeleteDeviceRequest{Name: "extra"})
+	_, err := client.Delete(t.Context(), deleteDeviceRequest("extra"))
 	require.NoError(t, err)
 
 	require.Empty(t, other.deleted)
@@ -306,9 +321,9 @@ func Test_Device_Delete_ReportsOwnerRefusal(t *testing.T) {
 		memoryPath: deviceOwnerPath,
 		err:        cpconfig.ErrTopologyDevice,
 	}
-	service := newDeviceService(t, harness, owner)
+	client := newDeviceClient(t, harness, owner)
 
-	_, err := service.Delete(t.Context(), &ynpb.DeleteDeviceRequest{Name: "d0"})
+	_, err := client.Delete(t.Context(), deleteDeviceRequest("d0"))
 
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 	require.Equal(t, []string{"d0"}, owner.deleted)
@@ -328,9 +343,9 @@ func Test_Device_Delete_IgnoresOwnerOfOtherDataplane(t *testing.T) {
 		deviceType: "plain",
 		memoryPath: "/dev/hugepages/other",
 	}
-	service := newDeviceService(t, harness, foreign)
+	client := newDeviceClient(t, harness, foreign)
 
-	_, err := service.Delete(t.Context(), &ynpb.DeleteDeviceRequest{Name: "extra"})
+	_, err := client.Delete(t.Context(), deleteDeviceRequest("extra"))
 	require.NoError(t, err)
 
 	require.Empty(t, foreign.deleted)
@@ -351,9 +366,9 @@ func Test_Device_Delete_IgnoresOwnerOfOtherInstance(t *testing.T) {
 		memoryPath: deviceOwnerPath,
 		instanceID: 1,
 	}
-	service := newDeviceService(t, harness, foreign)
+	client := newDeviceClient(t, harness, foreign)
 
-	_, err := service.Delete(t.Context(), &ynpb.DeleteDeviceRequest{Name: "extra"})
+	_, err := client.Delete(t.Context(), deleteDeviceRequest("extra"))
 	require.NoError(t, err)
 
 	require.Empty(t, foreign.deleted)

@@ -2707,14 +2707,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "yanet-cli-device-client"
+version = "0.8.0"
+dependencies = [
+ "clap",
+ "clap_complete",
+ "flatbuffers 26.12.11",
+ "serde",
+ "serde_json",
+ "tonic",
+ "yanet-cli",
+ "yanet-cli-build",
+]
+
+[[package]]
 name = "yanet-cli-device-delete"
 version = "0.8.0"
 dependencies = [
  "clap",
  "clap_complete",
- "tonic",
  "yanet-cli",
- "yanet-ynpb",
+ "yanet-cli-device-client",
 ]
 
 [[package]]
@@ -2723,9 +2736,8 @@ version = "0.8.0"
 dependencies = [
  "clap",
  "colored",
- "tonic",
  "yanet-cli",
- "yanet-ynpb",
+ "yanet-cli-device-client",
 ]
 
 [[package]]
@@ -2740,8 +2752,8 @@ dependencies = [
  "tonic",
  "yanet-cli",
  "yanet-cli-build",
+ "yanet-cli-device-client",
  "yanet-commonpb",
- "yanet-ynpb",
 ]
 
 [[package]]
@@ -2770,8 +2782,8 @@ dependencies = [
  "tonic",
  "yanet-cli",
  "yanet-cli-build",
+ "yanet-cli-device-client",
  "yanet-commonpb",
- "yanet-ynpb",
 ]
 
 [[package]]
@@ -2787,8 +2799,8 @@ dependencies = [
  "tonic",
  "yanet-cli",
  "yanet-cli-build",
+ "yanet-cli-device-client",
  "yanet-commonpb",
- "yanet-ynpb",
 ]
 
 [[package]]
@@ -3186,17 +3198,6 @@ dependencies = [
  "serde_json",
  "tonic",
  "tonic-prost-build",
-]
-
-[[package]]
-name = "yanet-ynpb"
-version = "0.8.0"
-dependencies = [
- "prost",
- "serde",
- "tonic",
- "yanet-cli-build",
- "yanet-cli-rpc",
 ]
 
 [[package]]

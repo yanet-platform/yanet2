@@ -125,6 +125,19 @@ The operator YAML format is unchanged. Recapture [snapshots](../tools/README.md)
 that contain `pipelines/*.json` before replay. Keep the old snapshots and tools
 for rollback.
 
+## Upgrading device registry clients
+
+Upgrade the control plane, CLI, web UI and snapshot tools together.
+In clients and access policies, replace `controlplane.ynpb.v1.DeviceService`
+with `controlplane.ynfb.v1.DeviceService`.
+[List and Delete](../controlplane/ynfb/v1/device.fbs) require
+`application/grpc+flatbuffers` over gRPC and `application/flatbuffers` over HTTP.
+The plain, VLAN, VXLAN and traffic generator services keep their existing APIs.
+
+Run `ync device list` to check the registry indices and names. New
+[snapshots](../tools/README.md) store the listing in `devices.fb` for
+inspection. Keep previous snapshots with their matching tools for rollback.
+
 ## Rebuilding Go clients
 
 When rebuilding an existing checkout, remove the obsolete Go bindings
@@ -140,6 +153,7 @@ rm -f controlplane/ynpb/v1/memory.pb.go controlplane/ynpb/v1/memory_grpc.pb.go
 rm -f controlplane/ynpb/v1/counters.pb.go controlplane/ynpb/v1/counters_grpc.pb.go
 rm -f controlplane/ynpb/v1/function.pb.go controlplane/ynpb/v1/function_grpc.pb.go
 rm -f controlplane/ynpb/v1/pipeline.pb.go controlplane/ynpb/v1/pipeline_grpc.pb.go
+rm -f controlplane/ynpb/v1/device.pb.go controlplane/ynpb/v1/device_grpc.pb.go
 rm -f operators/pipeline/operatorpb/v1/operator.pb.go operators/pipeline/operatorpb/v1/operator_grpc.pb.go
 make proto-go flatbuffers-go
 ```
