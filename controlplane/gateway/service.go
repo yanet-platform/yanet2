@@ -5,48 +5,44 @@ import (
 	"errors"
 	"strings"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/internal/auth/core"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 )
 
-func backendKindToProto(k BackendKind) ynpb.BackendKind {
+func backendKindToWire(k BackendKind) ynfb.BackendKind {
 	switch k {
 	case BackendKindBuiltin:
-		return ynpb.BackendKind_BACKEND_KIND_BUILTIN
+		return ynfb.BackendKindBACKEND_KIND_BUILTIN
 	case BackendKindInProcess:
-		return ynpb.BackendKind_BACKEND_KIND_IN_PROCESS
+		return ynfb.BackendKindBACKEND_KIND_IN_PROCESS
 	case BackendKindExternal:
-		return ynpb.BackendKind_BACKEND_KIND_EXTERNAL
+		return ynfb.BackendKindBACKEND_KIND_EXTERNAL
 	default:
-		return ynpb.BackendKind_BACKEND_KIND_UNSPECIFIED
+		return ynfb.BackendKindBACKEND_KIND_UNSPECIFIED
 	}
 }
 
-func registrationStatusToProto(s RegistrationStatus) ynpb.RegistrationStatus {
-	switch s {
-	case RegistrationRegistered:
-		return ynpb.RegistrationStatus_REGISTRATION_STATUS_REGISTERED
-	case RegistrationRenewed:
-		return ynpb.RegistrationStatus_REGISTRATION_STATUS_RENEWED
-	case RegistrationUpdated:
-		return ynpb.RegistrationStatus_REGISTRATION_STATUS_UPDATED
-	default:
-		return ynpb.RegistrationStatus_REGISTRATION_STATUS_UNSPECIFIED
-	}
-}
+// A registration reply carries only its status. Each immutable message can
+// be shared across concurrent calls.
+var (
+	registeredResponse = ynfb.NewRegisterResponse(ynfb.RegistrationStatusREGISTRATION_STATUS_REGISTERED)
+	renewedResponse    = ynfb.NewRegisterResponse(ynfb.RegistrationStatusREGISTRATION_STATUS_RENEWED)
+	updatedResponse    = ynfb.NewRegisterResponse(ynfb.RegistrationStatusREGISTRATION_STATUS_UPDATED)
+)
 
 // registerUnsafeEndpointPermission gates registration endpoint forms beyond
 // a plain TCP host:port, such as a unix socket path.
 //
 // Dialing happens with the gateway's own privileges, so an endpoint outside
 // the plain form is granted only to callers explicitly trusted with it.
-const registerUnsafeEndpointPermission = "/controlplane.ynpb.v1.Gateway/Register/UnsafeEndpoint"
+const registerUnsafeEndpointPermission = ynfb.Gateway_Register_FullMethodName + "/UnsafeEndpoint"
 
 // registerAuthorizer decides whether the caller of a registration may use a
 // restricted endpoint form.
@@ -56,7 +52,6 @@ type registerAuthorizer interface {
 
 // GatewayService is the gRPC service for the Gateway API.
 type GatewayService struct {
-	ynpb.UnimplementedGatewayServer
 	registry   *BackendRegistry
 	authorizer registerAuthorizer
 	log        *zap.Logger
@@ -110,50 +105,52 @@ func NewGatewayService(registry *BackendRegistry, options ...GatewayServiceOptio
 // ListServices returns all currently registered backends.
 func (m *GatewayService) ListServices(
 	ctx context.Context,
-	req *ynpb.ListServicesRequest,
-) (*ynpb.ListServicesResponse, error) {
+	req *ynfb.ListServicesRequest,
+) (*xgrpc.FlatBuffer[ynfb.ListServicesResponse], error) {
 	backends := m.registry.ListBackends()
-
-	services := make([]*ynpb.RegisteredBackend, 0, len(backends))
-	for _, b := range backends {
-		registeredBackend := &ynpb.RegisteredBackend{
-			Backend: &ynpb.BackendDesc{
-				Name:     b.Service(),
-				Endpoint: b.Endpoint(),
+	builder := flatbuffers.NewBuilder(128 * len(backends))
+	offsets := make([]flatbuffers.UOffsetT, len(backends))
+	for idx, backend := range backends {
+		lastSeen := backend.LastSeenAt()
+		entry := ynfb.RegisteredBackendT{
+			Backend: &ynfb.BackendDescT{
+				Name:     backend.Service(),
+				Endpoint: backend.Endpoint(),
 			},
-			LastSeenAt: timestamppb.New(b.LastSeenAt()),
-			Kind:       backendKindToProto(b.Kind()),
+			LastSeenAt: &ynfb.TimestampT{Seconds: lastSeen.Unix(), Nanos: int32(lastSeen.Nanosecond())},
+			Kind:       backendKindToWire(backend.Kind()),
 		}
-
-		services = append(services, registeredBackend)
+		offsets[idx] = entry.Pack(builder)
 	}
-
-	return &ynpb.ListServicesResponse{
-		Services: services,
-	}, nil
+	services := builder.CreateVectorOfTables(offsets)
+	ynfb.ListServicesResponseStart(builder)
+	ynfb.ListServicesResponseAddServices(builder, services)
+	builder.Finish(ynfb.ListServicesResponseEnd(builder))
+	return xgrpc.TakeFlatBuffer[ynfb.ListServicesResponse](builder), nil
 }
 
 // Register registers a new module in the Gateway API.
 func (m *GatewayService) Register(
 	ctx context.Context,
-	req *ynpb.RegisterRequest,
-) (*ynpb.RegisterResponse, error) {
-	backendDesc := req.GetBackend()
+	req *ynfb.RegisterRequest,
+) (*xgrpc.FlatBuffer[ynfb.RegisterResponse], error) {
+	backend := req.Backend(nil)
+	name := string(backend.Name())
+	endpoint := string(backend.Endpoint())
 
 	// Every registrant that reaches this RPC runs outside the gateway
 	// process: in-process services register directly and never call it.
 	kind := BackendKindExternal
 
 	log := m.log.With(
-		zap.String("service", backendDesc.GetName()),
-		zap.String("endpoint", backendDesc.GetEndpoint()),
+		zap.String("service", name),
+		zap.String("endpoint", endpoint),
 		zap.Stringer("kind", kind),
 	)
 	log.Debug("registering service in registry")
 
 	// A unix endpoint is dialed with the gateway's own privileges, so it
 	// needs an explicit grant. A gateway without an authorizer runs open.
-	endpoint := backendDesc.GetEndpoint()
 	if strings.HasPrefix(endpoint, "/") && m.authorizer != nil {
 		if authErr := m.authorizer.Authorize(ctx, core.FromContext(ctx), registerUnsafeEndpointPermission); authErr != nil {
 			log.Warn("denied unsafe registration endpoint", zap.Error(authErr))
@@ -171,9 +168,9 @@ func (m *GatewayService) Register(
 	// A registration that races in between this check and RegisterBackend
 	// below is resolved there authoritatively (the redundant connection is
 	// closed), so this check need not be the linearization point.
-	if m.registry.Renew(backendDesc.GetName(), endpoint) {
+	if m.registry.Renew(name, endpoint) {
 		log.Debug("renewed service registration in registry")
-		return &ynpb.RegisterResponse{Status: registrationStatusToProto(RegistrationRenewed)}, nil
+		return renewedResponse, nil
 	}
 
 	b, err := dialBackend(endpoint, insecure.NewCredentials())
@@ -181,7 +178,7 @@ func (m *GatewayService) Register(
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 
-	regStatus, err := m.registry.RegisterBackend(backendDesc.GetName(), b, kind)
+	regStatus, err := m.registry.RegisterBackend(name, b, kind)
 	if err != nil {
 		// The registry never took ownership of the backend.
 		_ = b.Close()
@@ -190,7 +187,7 @@ func (m *GatewayService) Register(
 			return nil, status.Errorf(
 				codes.PermissionDenied,
 				"service name %q is not available for external registration",
-				backendDesc.GetName(),
+				name,
 			)
 		}
 		return nil, status.Error(codes.Internal, err.Error())
@@ -198,11 +195,12 @@ func (m *GatewayService) Register(
 	switch regStatus {
 	case RegistrationRegistered:
 		log.Info("registered service in registry")
+		return registeredResponse, nil
 	case RegistrationUpdated:
 		log.Info("updated service endpoint in registry")
+		return updatedResponse, nil
 	default:
 		log.Debug("renewed service registration in registry")
+		return renewedResponse, nil
 	}
-
-	return &ynpb.RegisterResponse{Status: registrationStatusToProto(regStatus)}, nil
 }

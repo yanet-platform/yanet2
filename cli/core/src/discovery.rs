@@ -13,13 +13,12 @@ use std::collections::BTreeMap;
 
 use clap::Command;
 use clap_complete::engine::CompletionCandidate;
-use tonic::codec::CompressionEncoding;
-use ynpb::pb::{ListServicesRequest, gateway_client::GatewayClient, gateway_server::SERVICE_NAME as GATEWAY_SERVICE};
 
 use crate::{
-    client::{Connection, ConnectionArgs, LayeredChannel, Service},
+    client::{Connection, ConnectionArgs},
     completion, config,
     errors::{Error, ErrorKind},
+    gateway,
 };
 
 /// Budget for a best-effort gateway lookup: an error hint, a shell completion.
@@ -212,24 +211,10 @@ impl Family {
 /// runs, since the registry itself is unordered.
 pub fn list_services<'a>(connection: &'a Connection, suffix: &'a str) -> Discovery<'a, Result<Vec<String>, Error>> {
     Box::pin(async move {
-        let mut service = Service::new(connection, GATEWAY_SERVICE, |channel: LayeredChannel| {
-            GatewayClient::new(channel)
-                .send_compressed(CompressionEncoding::Zstd)
-                .accept_compressed(CompressionEncoding::Zstd)
-                .accept_compressed(CompressionEncoding::Gzip)
-        });
-
-        let response = service
-            .unary("discover", ListServicesRequest {}, async |client, request| {
-                client.list_services(request).await
-            })
-            .await?;
-
-        let mut services: Vec<String> = response
-            .services
-            .iter()
-            .filter_map(|registered| registered.backend.as_ref())
-            .map(|backend| backend.name.as_str())
+        let registry = gateway::list_services(connection, "discover").await?;
+        let mut services: Vec<String> = registry
+            .services()
+            .filter_map(|entry| entry.backend.map(|backend| backend.name))
             .filter(|name| has_suffix(name, suffix))
             .map(str::to_owned)
             .collect();
@@ -446,7 +431,7 @@ mod test {
 
     #[test]
     fn other_services_do_not_match() {
-        assert!(!has_suffix("controlplane.ynpb.v1.Gateway", "ReadinessService"));
+        assert!(!has_suffix("controlplane.ynfb.v1.Gateway", "ReadinessService"));
         assert!(!has_suffix(
             "operators.route.operatorfb.v1.MetricsService",
             "ReadinessService"

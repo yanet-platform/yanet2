@@ -15,7 +15,7 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/yanet-platform/yanet2/controlplane/gateway"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 )
 
 // cancelProbeServiceName is the arbitrary, non-compiled service name the
@@ -131,14 +131,12 @@ func startCancelProbeGateway(t *testing.T) (gatewayAddr string, entered chan str
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = registerConn.Close() })
 
-	registerClient := ynpb.NewGatewayClient(registerConn)
+	registerClient := ynfb.NewGatewayClient(registerConn)
 	// A fresh gRPC server is not immediately reachable after Run starts, so
 	// retry past a transient dial failure instead of requiring a fixed
 	// sleep.
 	require.Eventually(t, func() bool {
-		_, regErr := registerClient.Register(t.Context(), &ynpb.RegisterRequest{
-			Backend: &ynpb.BackendDesc{Name: cancelProbeServiceName, Endpoint: backendAddr},
-		})
+		_, regErr := registerClient.Register(t.Context(), ynfb.NewRegisterRequest(cancelProbeServiceName, backendAddr))
 		return regErr == nil
 	}, 5*time.Second, 50*time.Millisecond, "failed to register the fake module backend with the gateway")
 

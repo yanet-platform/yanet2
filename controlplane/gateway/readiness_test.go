@@ -22,7 +22,6 @@ import (
 	readinessfb "github.com/yanet-platform/yanet2/common/readinessfb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/gateway"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	pipelinefb "github.com/yanet-platform/yanet2/operators/pipeline/operatorfb/v1"
 	routefb "github.com/yanet-platform/yanet2/operators/route/operatorfb/v1"
 )
@@ -197,14 +196,14 @@ func Test_GatewayRun_ReadinessDrainLatchesLateReady(t *testing.T) {
 	conn, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
-	client := ynpb.NewGatewayClient(conn)
+	client := ynfb.NewGatewayClient(conn)
 	require.Eventually(t, func() bool {
-		response, listErr := client.ListServices(t.Context(), &ynpb.ListServicesRequest{})
+		response, listErr := client.ListServices(t.Context(), ynfb.NewListServicesRequest())
 		if listErr != nil {
 			return false
 		}
-		for _, entry := range response.GetServices() {
-			if entry.GetBackend().GetName() == "test.ReadinessLatchService" {
+		for _, entry := range response.UnPack().Services {
+			if entry.Backend.Name == "test.ReadinessLatchService" {
 				return true
 			}
 		}
@@ -250,7 +249,7 @@ func Test_Gateway_Readiness_RegisteredOperators(t *testing.T) {
 	listener := NewTestListener(t)
 	runGateway(t, gateway.DefaultConfig(), gateway.WithListener(listener))
 	connection := dialGateway(t, listener.Addr().String(), insecure.NewCredentials())
-	registry := ynpb.NewGatewayClient(connection)
+	registry := ynfb.NewGatewayClient(connection)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
@@ -283,9 +282,7 @@ func Test_Gateway_Readiness_RegisteredOperators(t *testing.T) {
 				stopBackend()
 				require.NoError(t, group.Wait())
 			})
-			_, err := registry.Register(ctx, &ynpb.RegisterRequest{
-				Backend: &ynpb.BackendDesc{Name: names[0], Endpoint: backend.Addr().String()},
-			}, grpc.WaitForReady(true))
+			_, err := registry.Register(ctx, ynfb.NewRegisterRequest(names[0], backend.Addr().String()), grpc.WaitForReady(true))
 			require.NoError(t, err)
 
 			request := readinessfb.NewRequest("selected", "missing", "selected")

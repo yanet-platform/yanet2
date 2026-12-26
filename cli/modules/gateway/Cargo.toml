@@ -9,9 +9,6 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-ynpb.workspace = true
 ync.workspace = true
 clap = { workspace = true, features = ["wrap_help"] }
-prost-types.workspace = true
-tonic.workspace = true
 tabled = { workspace = true, features = ["derive"] }

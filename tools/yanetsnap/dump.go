@@ -15,6 +15,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	plainpb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
 	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
@@ -89,15 +90,6 @@ func (m Modules) Dump(ctx context.Context, connection grpc.ClientConnInterface, 
 			},
 		},
 		{
-			Kind:    KindServices,
-			Path:    "services.json",
-			Service: ynpb.Gateway_ServiceDesc.ServiceName,
-			Method:  "ListServices",
-			Read: func(ctx context.Context) (proto.Message, error) {
-				return ynpb.NewGatewayClient(connection).ListServices(ctx, &ynpb.ListServicesRequest{})
-			},
-		},
-		{
 			Kind:    KindWorkers,
 			Path:    "workers.json",
 			Service: ynpb.CountersService_ServiceDesc.ServiceName,
@@ -115,6 +107,25 @@ func (m Modules) Dump(ctx context.Context, connection grpc.ClientConnInterface, 
 		}, whole.Read); err != nil {
 			problems = append(problems, err.Error())
 		}
+	}
+
+	services := Entry{
+		Kind:    KindServices,
+		Path:    "services.fb",
+		Service: ynfb.Gateway_ServiceDesc.ServiceName,
+		Method:  "ListServices",
+	}
+	if err := writer.ReadFlatBuffer(ctx, services, func(ctx context.Context) ([]byte, error) {
+		listing, err := ynfb.NewGatewayClient(connection).ListServices(ctx, ynfb.NewListServicesRequest())
+		if err != nil {
+			return nil, err
+		}
+		return listing.Table().Bytes, nil
+	}); err != nil {
+		progress("missed " + err.Error())
+		problems = append(problems, err.Error())
+	} else {
+		progress(fmt.Sprintf("captured %s %s", services.Kind, services.Path))
 	}
 
 	for _, config := range instance.GetCpConfigs() {
@@ -273,6 +284,24 @@ func (m Modules) Dump(ctx context.Context, connection grpc.ClientConnInterface, 
 	return nil
 }
 
+// ReadFlatBuffer stores a response already verified by the transport.
+// A failed read or write leaves the reason in the manifest.
+func (m *Writer) ReadFlatBuffer(
+	ctx context.Context,
+	entry Entry,
+	read func(context.Context) ([]byte, error),
+) error {
+	data, err := read(ctx)
+	if err == nil {
+		err = m.store(entry, data)
+	}
+	if err != nil {
+		err = fmt.Errorf("%s %s: %s", entry.Kind, describe(entry), describeError(err))
+		m.Fail(entry, err)
+	}
+	return err
+}
+
 // ReadConfig records one module response in its registered format.
 //
 // The binary response goes to disk unchanged after verification by gRPC.
@@ -292,11 +321,9 @@ func (m *Writer) ReadConfig(
 		err = fmt.Errorf("this tool captures no module type %q", entry.Type)
 	case kind.FlatBuffers != nil:
 		entry.Service, entry.Method = kind.Service, "ShowConfig"
-		var data []byte
-		data, err = kind.FlatBuffers.Show(ctx, connection, entry.Name)
-		if err == nil {
-			err = m.store(entry, data)
-		}
+		return m.ReadFlatBuffer(ctx, entry, func(ctx context.Context) ([]byte, error) {
+			return kind.FlatBuffers.Show(ctx, connection, entry.Name)
+		})
 	case kind.NewRead == nil || kind.Read == nil:
 		err = fmt.Errorf("module type %s returns its configuration by no read", entry.Type)
 	default:
@@ -306,10 +333,8 @@ func (m *Writer) ReadConfig(
 		})
 		return err
 	}
-	if err != nil {
-		err = fmt.Errorf("%s %s: %s", entry.Kind, describe(entry), describeError(err))
-		m.Fail(entry, err)
-	}
+	err = fmt.Errorf("%s %s: %s", entry.Kind, describe(entry), describeError(err))
+	m.Fail(entry, err)
 	return err
 }
 

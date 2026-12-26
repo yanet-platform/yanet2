@@ -5,17 +5,6 @@ pub mod pb {
 
 mod function;
 
-/// Serializes a `BackendKind` discriminant as its lowercased short name
-/// (e.g. `builtin`, `in_process`, `external`), or `unspecified` when unknown.
-pub fn serialize_backend_kind<S>(value: &i32, serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    let kind = pb::BackendKind::try_from(*value).unwrap_or_default();
-
-    commonpb::serde_with::lowercase_name(kind.as_str_name(), "BACKEND_KIND_", serializer)
-}
-
 /// Returns the lowercase name of a logging-level wire value (e.g. `debug`,
 /// `info`), or its decimal text when the value is unknown.
 pub fn log_level_name(value: i32) -> String {

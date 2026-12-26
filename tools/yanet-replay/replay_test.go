@@ -305,7 +305,7 @@ func Test_Whole_RefusesASnapshotThatMissesAnObject(t *testing.T) {
 	snapshot := &yanetsnap.Snapshot{
 		Instance: &ynpb.InstanceInfo{},
 		Manifest: yanetsnap.Manifest{Files: []yanetsnap.Entry{
-			{Kind: yanetsnap.KindServices, Path: "services.json", Error: "services: away"},
+			{Kind: yanetsnap.KindServices, Path: "services.fb", Error: "services: away"},
 			{Kind: yanetsnap.KindDevices, Path: "devices.json", Error: "devices: away"},
 		}},
 	}

@@ -16,8 +16,30 @@ flowchart LR
 
 The gateway applies the access policy and dispatches RPCs. It serves
 built-in APIs for functions, pipelines and counters, and routes calls to
-module and device services. [External services](../controlplane/ynpb/v1/gateway.proto)
-renew their registration periodically; in-process services register once.
+module and device services. [External services](../controlplane/ynfb/v1/gateway.fbs)
+renew their registration periodically. In-process services register once.
+
+## Upgrading the gateway registry
+
+Upgrade the gateway, operators, CLI and snapshot tools together. Replace
+`controlplane.ynpb.v1.Gateway` with `controlplane.ynfb.v1.Gateway` in
+custom clients and permission rules, including the `Register/UnsafeEndpoint`
+grant for Unix sockets. Both `Register` and `ListServices` require
+`application/grpc+flatbuffers` over gRPC and `application/flatbuffers`
+over HTTP. The old service name is no longer registered.
+
+When rebuilding an existing checkout, remove both obsolete Go bindings
+before regenerating the clients. Otherwise, a local build can still compile
+code that imports the old client.
+
+```sh
+rm -f controlplane/ynpb/v1/gateway.pb.go controlplane/ynpb/v1/gateway_grpc.pb.go
+make proto-go flatbuffers-go
+```
+
+Run `ync gateway list` to check registrations. Heartbeats update the last
+seen time of external services. A changed endpoint replaces the old one.
+`ync ready` and `ync metrics` use the same registry for discovery.
 
 ## How a route update reaches workers
 

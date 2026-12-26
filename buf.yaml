@@ -39,16 +39,16 @@ breaking:
     # under the gate.
     RPC_NO_DELETE:
       - modules/pdump/controlplane/pdumppb/v1/pdump.proto
-    # Remove these exceptions once the readiness migration reaches the base.
+    # Remove these exceptions once the gateway migration reaches the base.
+    # Timestamp was the last import from the well-known types package.
     PACKAGE_NO_DELETE:
-      - common/readinesspb/v1
+      - google/protobuf
     PACKAGE_SERVICE_NO_DELETE:
-      - controlplane/ynpb/v1/readiness.proto
-      - operators/pipeline/operatorpb/v1/readiness.proto
-      - operators/route/operatorpb/v1/readiness.proto
+      - controlplane/ynpb/v1/gateway.proto
+    PACKAGE_ENUM_NO_DELETE:
+      - controlplane/ynpb/v1/gateway.proto
     PACKAGE_MESSAGE_NO_DELETE:
-      # The readiness migration removes the last import of Duration.
-      - google/protobuf/duration.proto
+      - controlplane/ynpb/v1/gateway.proto
       - modules/pdump/controlplane/pdumppb/v1/pdump.proto
       # FeedRIB replaces single-route updates with batches.
       - operators/route/operatorpb/v1/route.proto

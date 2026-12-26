@@ -6,5 +6,5 @@ permissions:
   users:
     - username: anonymous
       permissions:
-        - "/controlplane.ynpb.v1.Gateway/Register"
+        - "/controlplane.ynfb.v1.Gateway/Register"
         - "/controlplane.ynfb.v1.ReadinessService/Ready"

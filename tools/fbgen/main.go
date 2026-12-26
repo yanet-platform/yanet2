@@ -87,6 +87,8 @@ func generate(schema *rpcSchema, packageName string, binary []byte, shared strin
 			"context"
 			"slices"
 			"google.golang.org/grpc"
+			"google.golang.org/grpc/codes"
+			"google.golang.org/grpc/status"
 			"github.com/yanet-platform/yanet2/common/go/xgrpc"
 		)`)
 	}

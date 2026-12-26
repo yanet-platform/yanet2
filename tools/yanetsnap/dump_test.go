@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -17,6 +18,8 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	plainpb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
 	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
@@ -73,7 +76,7 @@ func (m *fakePorts) ShowDevice(
 // with nothing in them.
 type fakeRegistries struct {
 	ynpb.UnimplementedDeviceServiceServer
-	ynpb.UnimplementedGatewayServer
+	ynfb.UnimplementedGatewayServer
 	ynpb.UnimplementedCountersServiceServer
 }
 
@@ -86,9 +89,14 @@ func (m *fakeRegistries) List(
 
 func (m *fakeRegistries) ListServices(
 	ctx context.Context,
-	request *ynpb.ListServicesRequest,
-) (*ynpb.ListServicesResponse, error) {
-	return &ynpb.ListServicesResponse{}, nil
+	request *ynfb.ListServicesRequest,
+) (*xgrpc.FlatBuffer[ynfb.ListServicesResponse], error) {
+	builder := flatbuffers.NewBuilder(128)
+	response := ynfb.ListServicesResponseT{Services: []*ynfb.RegisteredBackendT{
+		{Backend: &ynfb.BackendDescT{Name: "test.Service"}},
+	}}
+	builder.Finish(response.Pack(builder))
+	return xgrpc.TakeFlatBuffer[ynfb.ListServicesResponse](builder), nil
 }
 
 func (m *fakeRegistries) Workers(
@@ -160,7 +168,7 @@ func dialFake(
 		func(server *grpc.Server) { plainpb.RegisterDevicePlainServiceServer(server, &fakePorts{}) },
 		func(server *grpc.Server) {
 			ynpb.RegisterDeviceServiceServer(server, &fakeRegistries{})
-			ynpb.RegisterGatewayServer(server, &fakeRegistries{})
+			ynfb.RegisterGatewayServer(server, &fakeRegistries{})
 			ynpb.RegisterCountersServiceServer(server, &fakeRegistries{})
 		},
 	}
@@ -271,6 +279,28 @@ func Test_Dump_RecordsWhatItCouldNotRead(t *testing.T) {
 	// and after it.
 	require.Equal(t, "fn:route", snapshot.Functions[0].GetId().GetName())
 	require.Len(t, snapshot.Devices, 1)
+}
+
+// Test_Dump_CapturesServiceRegistry verifies that the manifest points to a
+// binary listing with the backend the gateway returned.
+func Test_Dump_CapturesServiceRegistry(t *testing.T) {
+	snapshot, _ := captureFrom(t, &ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{}})
+	var services []yanetsnap.Entry
+	for _, entry := range snapshot.Manifest.Files {
+		if entry.Kind == yanetsnap.KindServices {
+			services = append(services, entry)
+		}
+	}
+	require.Len(t, services, 1)
+	require.Equal(t, "services.fb", services[0].Path)
+	require.Equal(t, ynfb.Gateway_ServiceDesc.ServiceName, services[0].Service)
+	data, err := os.ReadFile(filepath.Join(snapshot.Dir, services[0].Path))
+	require.NoError(t, err)
+	var listing ynfb.ListServicesResponse
+	require.True(t, listing.InitFlatBuffer(data))
+	entries := listing.UnPack().Services
+	require.Len(t, entries, 1)
+	require.Equal(t, "test.Service", entries[0].Backend.Name)
 }
 
 // Test_Dump_CapturesAnUnboundDevice verifies that a device which binds no

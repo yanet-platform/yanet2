@@ -78,6 +78,7 @@ module, the capture writes the verified response directly to a `.fb`
 file. Loading verifies that file before replay starts. The `--compact`
 option affects JSON only.
 
+The gateway registry is stored as `services.fb` for inspection only.
 ACL uses FlatBuffers. Verification compares its stored bytes exactly.
 Capture a new snapshot after upgrading the gateway and tools together.
 Older JSON rule files cannot be replayed as binary ACL configurations.
@@ -85,7 +86,7 @@ Older JSON rule files cannot be replayed as binary ACL configurations.
 A snapshot has this layout:
 
 ```
-instance.json  devices.json  services.json  workers.json  manifest.json
+instance.json  devices.json  services.fb  workers.json  manifest.json
 configs/acl/<name>.fb               configs/<other module type>/<name>.json
 functions/<name>.json               pipelines/<name>.json
 devices/<device type>/<name>.json   frames/<device type>/<name>.json

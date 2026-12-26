@@ -13,7 +13,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 )
 
 type gatewayRegRunnerOptions struct {
@@ -108,6 +108,12 @@ func (m *GatewayRegRunner) Run(ctx context.Context) error {
 		return nil
 	}
 
+	// Every gateway and retry can send the same immutable announcement.
+	registrations := make([]registration, len(m.services))
+	for idx, name := range m.services {
+		registrations[idx] = registration{Name: name, Request: ynfb.NewRegisterRequest(name, m.endpoint)}
+	}
+
 	wg, ctx := errgroup.WithContext(ctx)
 	for _, cfg := range m.gateways {
 		log := m.log.With(
@@ -121,12 +127,11 @@ func (m *GatewayRegRunner) Run(ctx context.Context) error {
 		}
 
 		heartbeat := &gatewayHeartbeat{
-			client:          ynpb.NewGatewayClient(conn),
+			client:          ynfb.NewGatewayClient(conn),
 			gatewayEndpoint: cfg.Endpoint.Unwrap(),
-			services:        m.services,
-			backendEndpoint: m.endpoint,
+			registrations:   registrations,
 			interval:        m.interval,
-			log:             log,
+			log:             log.With(zap.Strings("services", m.services)),
 		}
 
 		wg.Go(func() error {
@@ -147,17 +152,21 @@ func (m *GatewayRegRunner) Run(ctx context.Context) error {
 type gatewayRegisterer interface {
 	Register(
 		ctx context.Context,
-		request *ynpb.RegisterRequest,
+		request *xgrpc.FlatBuffer[ynfb.RegisterRequest],
 		options ...grpc.CallOption,
-	) (*ynpb.RegisterResponse, error)
+	) (*ynfb.RegisterResponse, error)
+}
+
+type registration struct {
+	Name    string
+	Request *xgrpc.FlatBuffer[ynfb.RegisterRequest]
 }
 
 // gatewayHeartbeat keeps a service set registered in one gateway.
 type gatewayHeartbeat struct {
 	client          gatewayRegisterer
 	gatewayEndpoint string
-	services        []string
-	backendEndpoint string
+	registrations   []registration
 	interval        time.Duration
 	log             *zap.Logger
 }
@@ -165,12 +174,11 @@ type gatewayHeartbeat struct {
 // Run registers the services, waits interval and repeats until ctx is
 // cancelled.
 func (m *gatewayHeartbeat) Run(ctx context.Context) error {
-	log := m.log.With(zap.Strings("services", m.services))
-	defer log.Info("stopped gateway registration heartbeat")
+	defer m.log.Info("stopped gateway registration heartbeat")
 
 	for {
 		if err := m.registerServices(ctx); err != nil {
-			log.Warn("failed to register in gateway", zap.Error(err))
+			m.log.Warn("failed to register in gateway", zap.Error(err))
 		}
 
 		timer := time.NewTimer(m.interval)
@@ -192,9 +200,9 @@ func (m *gatewayHeartbeat) registerServices(ctx context.Context) error {
 	defer cancel()
 
 	wg, ctx := errgroup.WithContext(ctx)
-	for _, name := range m.services {
+	for _, service := range m.registrations {
 		wg.Go(func() error {
-			return m.registerService(ctx, name)
+			return m.registerService(ctx, service)
 		})
 	}
 
@@ -203,16 +211,9 @@ func (m *gatewayHeartbeat) registerServices(ctx context.Context) error {
 
 // registerService registers one service at the advertised endpoint,
 // retrying transient failures until the attempt ends.
-func (m *gatewayHeartbeat) registerService(ctx context.Context, name string) error {
-	request := &ynpb.RegisterRequest{
-		Backend: &ynpb.BackendDesc{
-			Name:     name,
-			Endpoint: m.backendEndpoint,
-		},
-	}
-
-	_, err := backoff.Retry(ctx, func() (*ynpb.RegisterResponse, error) {
-		return m.register(ctx, request)
+func (m *gatewayHeartbeat) registerService(ctx context.Context, service registration) error {
+	_, err := backoff.Retry(ctx, func() (*ynfb.RegisterResponse, error) {
+		return m.register(ctx, service)
 	})
 
 	return err
@@ -222,30 +223,29 @@ func (m *gatewayHeartbeat) registerService(ctx context.Context, name string) err
 // can fix as permanent.
 func (m *gatewayHeartbeat) register(
 	ctx context.Context,
-	request *ynpb.RegisterRequest,
-) (*ynpb.RegisterResponse, error) {
-	name := request.GetBackend().GetName()
-	log := m.log.With(zap.String("service", name))
+	service registration,
+) (*ynfb.RegisterResponse, error) {
+	log := m.log.With(zap.String("service", service.Name))
 
-	response, err := m.client.Register(ctx, request)
+	response, err := m.client.Register(ctx, service.Request)
 	if err != nil {
 		if isPermanentRegisterError(err) {
 			log.Error("gateway rejected registration permanently, abandoning this attempt", zap.Error(err))
 			return nil, backoff.Permanent(fmt.Errorf(
 				"gateway %q permanently rejected registration of service %q: %w",
-				m.gatewayEndpoint, name, err,
+				m.gatewayEndpoint, service.Name, err,
 			))
 		}
 		log.Warn("failed to register in gateway", zap.Error(err))
 		return nil, err
 	}
 
-	switch response.GetStatus() {
-	case ynpb.RegistrationStatus_REGISTRATION_STATUS_REGISTERED:
+	switch response.Status() {
+	case ynfb.RegistrationStatusREGISTRATION_STATUS_REGISTERED:
 		log.Info("registered in gateway")
-	case ynpb.RegistrationStatus_REGISTRATION_STATUS_UPDATED:
+	case ynfb.RegistrationStatusREGISTRATION_STATUS_UPDATED:
 		log.Info("updated registration in gateway")
-	case ynpb.RegistrationStatus_REGISTRATION_STATUS_RENEWED:
+	case ynfb.RegistrationStatusREGISTRATION_STATUS_RENEWED:
 		log.Debug("registration renewed in gateway")
 	default:
 		log.Info("registered in gateway")
