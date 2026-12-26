@@ -1,4 +1,7 @@
-//! Device registry client shared by the device commands and shell completion.
+//! Clients and pipeline bindings shared by device commands and shell
+//! completion.
+
+pub mod bindings;
 
 use clap::Command;
 use clap_complete::engine::CompletionCandidate;
@@ -7,10 +10,27 @@ use tonic::codec::CompressionEncoding;
 use ync::{client::LayeredChannel, completion, rpc::FlatRequest};
 
 mod wire {
-    include!(concat!(env!("OUT_DIR"), "/device_client.rs"));
+    include!(concat!(env!("OUT_DIR"), "/devices_client.rs"));
 }
 
 pub use self::wire::device_service_server::SERVICE_NAME;
+
+/// Plain device RPCs.
+pub mod plain {
+    pub use crate::wire::{
+        device_plain_service_client::DevicePlainServiceClient, device_plain_service_server::SERVICE_NAME,
+        devices::plain::controlplane::plainfb::v_1 as fb,
+    };
+}
+
+/// VLAN device RPCs.
+pub mod vlan {
+    pub use crate::wire::{
+        device_vlan_service_client::DeviceVlanServiceClient, device_vlan_service_server::SERVICE_NAME,
+        devices::vlan::controlplane::vlanfb::v_1 as fb,
+    };
+}
+
 use self::wire::{controlplane::ynfb::v_1 as fb, device_service_client::DeviceServiceClient};
 
 /// Shares compression settings across interactive and completion requests.
@@ -59,6 +79,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::wire::common::commonfb::v_1 as common;
 
     #[test]
     fn test_device_json_and_completion_keep_registry_order_and_exact_names() {
@@ -91,5 +112,41 @@ mod tests {
         builder.finish_minimal(root);
         let response = flatbuffers::root::<fb::ListDevicesResponse>(builder.finished_data()).unwrap();
         assert_eq!(json!({"ids":[]}), serde_json::to_value(response).unwrap());
+    }
+
+    /// Verifies that absent vectors serialize as empty arrays.
+    #[test]
+    fn test_plain_json_keeps_empty_directions() {
+        use crate::plain::fb::{ShowDevicePlainResponse, ShowDevicePlainResponseArgs};
+
+        let mut builder = FlatBufferBuilder::new();
+        let device = common::Device::create(&mut builder, &common::DeviceArgs::default());
+        let root = ShowDevicePlainResponse::create(&mut builder, &ShowDevicePlainResponseArgs { device: Some(device) });
+        builder.finish_minimal(root);
+        let response = flatbuffers::root::<ShowDevicePlainResponse>(builder.finished_data()).unwrap();
+        assert_eq!(
+            json!({"device":{"input":[],"output":[]}}),
+            serde_json::to_value(response).unwrap()
+        );
+    }
+
+    /// Verifies that absent vectors serialize as empty arrays and VID zero is
+    /// preserved.
+    #[test]
+    fn test_vlan_json_keeps_empty_directions() {
+        use crate::vlan::fb::{ShowDeviceVlanResponse, ShowDeviceVlanResponseArgs};
+
+        let mut builder = FlatBufferBuilder::new();
+        let device = common::Device::create(&mut builder, &common::DeviceArgs::default());
+        let root = ShowDeviceVlanResponse::create(
+            &mut builder,
+            &ShowDeviceVlanResponseArgs { device: Some(device), vlan: 0 },
+        );
+        builder.finish_minimal(root);
+        let response = flatbuffers::root::<ShowDeviceVlanResponse>(builder.finished_data()).unwrap();
+        assert_eq!(
+            json!({"device":{"input":[],"output":[]},"vlan":0}),
+            serde_json::to_value(response).unwrap()
+        );
     }
 }

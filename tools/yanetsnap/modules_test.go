@@ -8,7 +8,7 @@ import (
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
-	vlanpb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanpb/v1"
+	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
 	fwstatepb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
@@ -18,15 +18,12 @@ import (
 // every member its read returned and the name of the object, so what the
 // dataplane compiles is what the gateway was captured holding.
 func Test_WriteRequest_CopiesWhatTheReadHolds(t *testing.T) {
-	bindings := &commonpb.Device{Input: []*commonpb.DevicePipeline{{Name: "in", Weight: 1}}}
-	response := &vlanpb.ShowDeviceVlanResponse{Device: bindings, Vlan: 100}
-
-	request, err := yanetsnap.WriteRequest(response, &vlanpb.UpdateDeviceVlanRequest{}, "name", "vlan100")
+	rules := []*forwardpb.Rule{{VlanRanges: []*filterpb.VlanRange{{From: 100, To: 200}}}}
+	response := &forwardpb.ShowConfigResponse{Rules: rules}
+	request, err := yanetsnap.WriteRequest(response, &forwardpb.UpdateConfigRequest{}, "name", "forward0")
 	require.NoError(t, err)
-	written, ok := request.(*vlanpb.UpdateDeviceVlanRequest)
-	require.True(t, ok)
-	expected := &vlanpb.UpdateDeviceVlanRequest{Name: "vlan100", Device: bindings, Vlan: 100}
-	require.Equal(t, expected.String(), written.String())
+	expected := &forwardpb.UpdateConfigRequest{Name: "forward0", Rules: rules}
+	require.True(t, proto.Equal(expected, request))
 }
 
 // Test_WriteRequest_SetsALinkTheReadLeavesOut verifies that a field the
@@ -83,10 +80,10 @@ func Test_WriteRequest_RefusesAFieldOfAnotherShape(t *testing.T) {
 // being sent unnamed.
 func Test_WriteRequest_RefusesANameFieldTheWriteLacks(t *testing.T) {
 	_, err := yanetsnap.WriteRequest(
-		&vlanpb.ShowDeviceVlanResponse{},
-		&vlanpb.ShowDeviceVlanResponse{},
+		&commonpb.Device{},
+		&commonpb.Device{},
 		"name",
-		"vlan100",
+		"port0",
 	)
 	require.ErrorContains(t, err, `the write has no "name" field to bind the name to`)
 }

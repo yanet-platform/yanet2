@@ -15,7 +15,6 @@ import (
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	vlanpb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanpb/v1"
 	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
@@ -201,20 +200,18 @@ func Test_Writer_Capture_RefusesWhatDoesNotEncode(t *testing.T) {
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
-// Test_Encode_KeepsASetEmptyMessage verifies that a message which is set
-// and empty, such as the device of a port that binds no pipeline, is
-// written as an empty object and reads back as set: no device at all is
-// another configuration.
+// Test_Encode_KeepsASetEmptyMessage verifies that an explicitly present
+// empty action survives JSON encoding and decoding.
 func Test_Encode_KeepsASetEmptyMessage(t *testing.T) {
-	message := &vlanpb.ShowDeviceVlanResponse{Device: &commonpb.Device{}}
+	message := &forwardpb.Rule{Action: &forwardpb.Action{}}
 
 	document, err := yanetsnap.Encode(message)
 	require.NoError(t, err)
-	require.Equal(t, "{\n  \"device\": {}\n}", string(document))
+	require.Equal(t, "{\n  \"action\": {}\n}", string(document))
 
-	fresh := &vlanpb.ShowDeviceVlanResponse{}
+	fresh := &forwardpb.Rule{}
 	require.NoError(t, yanetsnap.Decode(document, fresh))
-	require.NotNil(t, fresh.GetDevice())
+	require.NotNil(t, fresh.GetAction())
 	require.True(t, proto.Equal(message, fresh))
 }
 

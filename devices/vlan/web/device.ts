@@ -1,4 +1,4 @@
-import { devices, toDevicePayload } from '@yanet/core/api';
+import { devices } from '@yanet/core/api';
 import type { BaseDevice, DeviceTypeManifest } from '@yanet/core/registry';
 import { IconVlan } from './icon';
 
@@ -11,12 +11,15 @@ const vlanExt = (device: BaseDevice): VlanExt =>
 
 const save = async (device: BaseDevice): Promise<Record<string, unknown>> => {
     const { vlanId } = vlanExt(device);
+    if (vlanId === undefined) {
+        throw new Error('VLAN ID has not been loaded');
+    }
     await devices.updateVlan({
-        name: device.id.name,
-        device: toDevicePayload(device.inputPipelines, device.outputPipelines),
-        vlan: vlanId ?? 0,
+        name: device.id.name ?? '',
+        device: { input: device.inputPipelines, output: device.outputPipelines },
+        vlan: vlanId,
     });
-    return { vlanId: vlanId ?? 0 };
+    return { vlanId };
 };
 
 export const deviceType: DeviceTypeManifest = {
@@ -45,11 +48,16 @@ export const deviceType: DeviceTypeManifest = {
         ];
     },
     createDefaults: () => ({ vlanId: 0 }),
+    loadData: async (device) => {
+        const response = await devices.showVlan(device.id.name ?? '');
+        return { vlanId: response.vlan() };
+    },
+    extValid: (device) => vlanExt(device).vlanId !== undefined,
     extDirty: (device, snapshot) => {
         const current = vlanExt(device);
         const clean = snapshot ? vlanExt(snapshot) : undefined;
         return device.isNew || (clean != null && current.vlanId !== clean.vlanId);
     },
-    diffYaml: (device) => ({ vlan_id: vlanExt(device).vlanId ?? 0 }),
+    diffYaml: (device) => ({ vlan_id: vlanExt(device).vlanId }),
     save,
 };

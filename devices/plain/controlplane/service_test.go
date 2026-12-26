@@ -11,7 +11,6 @@ import (
 	"google.golang.org/grpc/status"
 
 	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	"github.com/yanet-platform/yanet2/controlplane/configstore"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
@@ -20,7 +19,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
 	vlan "github.com/yanet-platform/yanet2/devices/vlan/controlplane"
-	"github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanpb/v1"
+	vlanfb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanfb/v1"
 )
 
 // Test_Plain_ReclaimsSupersededDevice verifies that repeated publications
@@ -154,11 +153,8 @@ func Test_DevicePlainService_ShowDevice_IgnoresOtherDeviceTypes(t *testing.T) {
 
 	vlanAgent := attachAgent(t, dataplane, "vlan")
 
-	_, err := vlan.NewDeviceVlanService(vlan.NewBackend(vlanAgent, cpconfig.WithDelivery(dataplane.Deliver))).UpdateDevice(t.Context(), &vlanpb.UpdateDeviceVlanRequest{
-		Name:   "v0",
-		Device: &commonpb.Device{},
-		Vlan:   100,
-	})
+	other := vlan.NewDeviceVlanService(vlan.NewBackend(vlanAgent, cpconfig.WithDelivery(dataplane.Deliver)))
+	_, err := other.UpdateDevice(t.Context(), fbtest.Receive(vlanfb.NewUpdateDeviceVlanRequest("v0", nil, 100)))
 	require.NoError(t, err)
 
 	plainAgent := attachAgent(t, dataplane, "plain")

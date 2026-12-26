@@ -9,15 +9,9 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-commonpb.workspace = true
 device-client.workspace = true
 ync.workspace = true
 clap = { workspace = true, features = ["wrap_help"] }
 clap_complete.workspace = true
-prost.workspace = true
-serde = { workspace = true, features = ["derive"] }
-tabled.workspace = true
+flatbuffers.workspace = true
 tonic.workspace = true
-
-[build-dependencies]
-ync-build.workspace = true

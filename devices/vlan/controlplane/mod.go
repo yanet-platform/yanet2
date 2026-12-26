@@ -7,7 +7,7 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/yanet-platform/yanet2/controlplane/modulebase"
-	"github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanpb/v1"
+	vlanfb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanfb/v1"
 )
 
 // Option configures the DeviceVlanDevice constructor.
@@ -40,8 +40,8 @@ func NewDeviceVlanDevice(cfg *Config, options ...Option) (*DeviceVlanDevice, err
 	}
 
 	service := NewDeviceVlanService(NewBackend(base.NativeAgent()))
-	base.AddService(vlanpb.DeviceVlanService_ServiceDesc.ServiceName, func(server *grpc.Server) {
-		vlanpb.RegisterDeviceVlanServiceServer(server, service)
+	base.AddService(vlanfb.DeviceVlanService_ServiceDesc.ServiceName, func(server *grpc.Server) {
+		vlanfb.RegisterDeviceVlanServiceServer(server, service)
 	})
 
 	return &DeviceVlanDevice{Base: base, cfg: cfg, service: service}, nil

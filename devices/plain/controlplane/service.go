@@ -7,7 +7,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
@@ -54,11 +53,7 @@ func (m *DevicePlainService) UpdateDevice(
 ) (*xgrpc.FlatBuffer[plainfb.UpdateDevicePlainResponse], error) {
 	name := string(request.Name())
 	var pipelines DevicePipelines
-	var device commonfb.Device
-	if request.Device(&device) != nil {
-		pipelines.Input = devicePipelines(device.InputLength(), device.Input)
-		pipelines.Output = devicePipelines(device.OutputLength(), device.Output)
-	}
+	pipelines.Input, pipelines.Output = crud.DevicePipelines(request.Device(nil))
 
 	if err := m.core.Replace(name, pipelines); err != nil {
 		return nil, crud.PublishError(name, err)
@@ -91,28 +86,7 @@ func (m *DevicePlainService) ShowDevice(
 	}
 
 	builder := flatbuffers.NewBuilder(256)
-	response := plainfb.ShowDevicePlainResponseT{Device: &commonfb.DeviceT{
-		Input:  bindings(device.Input),
-		Output: bindings(device.Output),
-	}}
+	response := plainfb.ShowDevicePlainResponseT{Device: crud.DeviceBindings(device)}
 	builder.Finish(response.Pack(builder))
 	return xgrpc.TakeFlatBuffer[plainfb.ShowDevicePlainResponse](builder), nil
-}
-
-func devicePipelines(count int, at func(*commonfb.DevicePipeline, int) bool) []cpconfig.DevicePipelineConfig {
-	pipelines := make([]cpconfig.DevicePipelineConfig, count)
-	var binding commonfb.DevicePipeline
-	for idx := range pipelines {
-		at(&binding, idx)
-		pipelines[idx] = cpconfig.DevicePipelineConfig{Name: string(binding.Name()), Weight: binding.Weight()}
-	}
-	return pipelines
-}
-
-func bindings(pipelines []zone.DevicePipeline) []*commonfb.DevicePipelineT {
-	bindings := make([]*commonfb.DevicePipelineT, len(pipelines))
-	for idx, pipeline := range pipelines {
-		bindings[idx] = &commonfb.DevicePipelineT{Name: pipeline.Name, Weight: pipeline.Weight}
-	}
-	return bindings
 }

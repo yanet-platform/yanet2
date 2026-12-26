@@ -4,6 +4,8 @@ import * as fb from '@yanet/flatbuffers/controlplane/ynfb/v1';
 import { DeviceService } from '@yanet/flatbuffers/device';
 import * as plain from '@yanet/flatbuffers/devices/plain/controlplane/plainfb/v1';
 import { DevicePlainService } from '@yanet/flatbuffers/plain';
+import * as vlan from '@yanet/flatbuffers/devices/vlan/controlplane/vlanfb/v1';
+import { DeviceVlanService } from '@yanet/flatbuffers/vlan';
 import { createService, type CallOptions } from './client';
 import { call, decodeString } from './fb';
 
@@ -33,14 +35,11 @@ export interface UpdateDevicePlainRequest {
     device?: Device;
 }
 
-// VLAN device update request/response
 export interface UpdateDeviceVlanRequest {
-    name?: string;
-    device?: Device;
-    vlan?: number;
+    name: string;
+    device: Device;
+    vlan: number;
 }
-
-export interface UpdateDeviceVlanResponse {}
 
 // VXLAN device update request/response
 export interface UpdateDeviceVxlanRequest {
@@ -102,7 +101,6 @@ const packDevice = (builder: Builder, device: Device) => {
     return common.Device.createDevice(builder, input, output);
 };
 
-const vlanService = createService('devices.vlan.controlplane.vlanpb.v1.DeviceVlanService');
 const vxlanService = createService('devices.vxlan.controlplane.vxlanpb.v1.DeviceVxlanService');
 
 export const devices = {
@@ -121,8 +119,24 @@ export const devices = {
         builder.finish(plain.UpdateDevicePlainRequest.endUpdateDevicePlainRequest(builder));
         await call(DevicePlainService.UpdateDevice, builder.asUint8Array(), options);
     },
-    updateVlan: (request: UpdateDeviceVlanRequest, options?: CallOptions): Promise<UpdateDeviceVlanResponse> => {
-        return vlanService.callWithBody<UpdateDeviceVlanResponse>('UpdateDevice', request, options);
+    showVlan: (name: string, options?: CallOptions): Promise<vlan.ShowDeviceVlanResponse> => {
+        const builder = new Builder();
+        builder.finish(vlan.ShowDeviceVlanRequest.createShowDeviceVlanRequest(builder, builder.createString(name)));
+        return call(DeviceVlanService.ShowDevice, builder.asUint8Array(), options);
+    },
+    updateVlan: async (request: UpdateDeviceVlanRequest, options?: CallOptions): Promise<void> => {
+        if (!Number.isInteger(request.vlan) || request.vlan < 0 || request.vlan > 4094) {
+            throw new RangeError('VLAN ID must be an integer from 0 to 4094');
+        }
+        const builder = new Builder();
+        const name = builder.createString(request.name);
+        const device = packDevice(builder, request.device);
+        vlan.UpdateDeviceVlanRequest.startUpdateDeviceVlanRequest(builder);
+        vlan.UpdateDeviceVlanRequest.addName(builder, name);
+        vlan.UpdateDeviceVlanRequest.addDevice(builder, device);
+        vlan.UpdateDeviceVlanRequest.addVlan(builder, request.vlan);
+        builder.finish(vlan.UpdateDeviceVlanRequest.endUpdateDeviceVlanRequest(builder));
+        await call(DeviceVlanService.UpdateDevice, builder.asUint8Array(), options);
     },
     updateVxlan: (request: UpdateDeviceVxlanRequest, options?: CallOptions): Promise<UpdateDeviceVxlanResponse> => {
         return vxlanService.callWithBody<UpdateDeviceVxlanResponse>('UpdateDevice', request, options);

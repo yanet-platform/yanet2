@@ -18,7 +18,6 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 
 	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
-	vlanpb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanpb/v1"
 	vxlanpb "github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanpb/v1"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	blackholepb "github.com/yanet-platform/yanet2/modules/blackhole/controlplane/blackholepb/v1"
@@ -280,16 +279,7 @@ type deviceKind struct {
 // deviceKinds maps the device type of the registry to its kind.
 var deviceKinds = map[string]deviceKind{
 	"plain": {FlatBuffers: plainDevice{}},
-	"vlan": {
-		NewRead: func() proto.Message { return &vlanpb.ShowDeviceVlanResponse{} },
-		Read: func(ctx context.Context, connection grpc.ClientConnInterface, name string) (proto.Message, error) {
-			return vlanpb.NewDeviceVlanServiceClient(connection).ShowDevice(ctx, &vlanpb.ShowDeviceVlanRequest{Name: name})
-		},
-		Write: func(ctx context.Context, connection grpc.ClientConnInterface, request proto.Message) error {
-			_, err := vlanpb.NewDeviceVlanServiceClient(connection).UpdateDevice(ctx, request.(*vlanpb.UpdateDeviceVlanRequest))
-			return err
-		},
-	},
+	"vlan":  {FlatBuffers: vlanDevice{}},
 	// The overlay device is read from the control plane's own state, so a
 	// tunnel of a control plane that restarted since is lost.
 	"vxlan": {
@@ -406,8 +396,6 @@ func captureFile(frames [][]byte) ([]byte, error) {
 // newWriteRequest returns the empty write request of a device type.
 func newDeviceWriteRequest(deviceType string) proto.Message {
 	switch deviceType {
-	case "vlan":
-		return &vlanpb.UpdateDeviceVlanRequest{}
 	case "vxlan":
 		return &vxlanpb.UpdateDeviceVxlanRequest{}
 	case "trafgen":

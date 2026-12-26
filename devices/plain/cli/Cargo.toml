@@ -13,13 +13,5 @@ device-client.workspace = true
 ync.workspace = true
 clap = { workspace = true, features = ["wrap_help"] }
 clap_complete.workspace = true
-flatbuffers = { workspace = true, features = ["serialize"] }
-serde.workspace = true
-tabled.workspace = true
+flatbuffers.workspace = true
 tonic.workspace = true
-
-[build-dependencies]
-ync-build.workspace = true
-
-[dev-dependencies]
-serde_json.workspace = true

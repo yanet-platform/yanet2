@@ -10,7 +10,6 @@ import (
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
-	vlanpb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanpb/v1"
 	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
 	pdumppb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
 	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
@@ -26,7 +25,8 @@ import (
 //
 // Every call builds its own messages, so a test may change one side of a
 // comparison without touching the other.
-func capturedSnapshot() *yanetsnap.Snapshot {
+func capturedSnapshot(t *testing.T) *yanetsnap.Snapshot {
+	t.Helper()
 	return &yanetsnap.Snapshot{
 		Instance: snaptest.Instance(&ynfb.InstanceInfoT{
 			DpModules: []*ynfb.DPModuleInfoT{{Name: "forward"}},
@@ -42,15 +42,7 @@ func capturedSnapshot() *yanetsnap.Snapshot {
 			},
 		}),
 		Devices: []yanetsnap.Config{
-			{
-				Type: "vlan", Name: "vlan100",
-				Response: &vlanpb.ShowDeviceVlanResponse{
-					Vlan: 100,
-					Device: &commonpb.Device{
-						Input: []*commonpb.DevicePipeline{{Name: "in", Weight: 1}},
-					},
-				},
-			},
+			vlanSnapshot(t, 100).Devices[0],
 			{
 				Type: "trafgen", Name: "tg0",
 				Response: &trafgenpb.ShowConfigResponse{RatePps: 1000, FrameCount: 2, TotalBytes: 2},
@@ -70,12 +62,6 @@ func capturedSnapshot() *yanetsnap.Snapshot {
 	}
 }
 
-// vlanOf returns the message the capture holds for the device of the
-// VLAN, which the test may then change.
-func vlanOf(snapshot *yanetsnap.Snapshot) *vlanpb.ShowDeviceVlanResponse {
-	return snapshot.DeviceResponse("vlan", "vlan100").(*vlanpb.ShowDeviceVlanResponse)
-}
-
 // generatorOf returns the message the capture holds for the configuration
 // of the generator, which the test may then change.
 func generatorOf(snapshot *yanetsnap.Snapshot) *trafgenpb.ShowConfigResponse {
@@ -93,6 +79,7 @@ func compare(expected, actual *yanetsnap.Snapshot, messages bool) []string {
 // other frames of a generator, and another sizing of a table. A message
 // one side does not hold is a difference of its own.
 func Test_Compare_ReportsWhatDiffers(t *testing.T) {
+	changedVLAN := vlanSnapshot(t, 999).Devices[0]
 	cases := []struct {
 		name     string
 		messages bool
@@ -103,14 +90,14 @@ func Test_Compare_ReportsWhatDiffers(t *testing.T) {
 			name:     "another VLAN of the device",
 			messages: true,
 			change: func(_ *yanetsnap.Snapshot, actual *yanetsnap.Snapshot) {
-				vlanOf(actual).Vlan = 999
+				actual.Devices[0] = changedVLAN
 			},
 			want: []string{"device vlan/vlan100 differs"},
 		},
 		{
 			name: "another VLAN of the device, names and bindings alone",
 			change: func(_ *yanetsnap.Snapshot, actual *yanetsnap.Snapshot) {
-				vlanOf(actual).Vlan = 999
+				actual.Devices[0] = changedVLAN
 			},
 			want: []string{},
 		},
@@ -149,7 +136,7 @@ func Test_Compare_ReportsWhatDiffers(t *testing.T) {
 			name:     "a read the capture missed",
 			messages: true,
 			change: func(expected, _ *yanetsnap.Snapshot) {
-				expected.Devices[0].Response = nil
+				expected.Devices[0].Binary = nil
 			},
 			want: []string{"device vlan/vlan100 was not captured"},
 		},
@@ -157,14 +144,14 @@ func Test_Compare_ReportsWhatDiffers(t *testing.T) {
 			name:     "a read the target refused",
 			messages: true,
 			change: func(_ *yanetsnap.Snapshot, actual *yanetsnap.Snapshot) {
-				actual.Devices[0].Response = nil
+				actual.Devices[0].Binary = nil
 			},
 			want: []string{"device vlan/vlan100 could not be read from the target"},
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			expected, actual := capturedSnapshot(), capturedSnapshot()
+			expected, actual := capturedSnapshot(t), capturedSnapshot(t)
 			tc.change(expected, actual)
 
 			require.Equal(t, tc.want, compare(expected, actual, tc.messages))
@@ -176,7 +163,7 @@ func Test_Compare_ReportsWhatDiffers(t *testing.T) {
 // the target lacks, or holds beyond the snapshot, is reported once, by its
 // bindings, and not again as a message there is nothing to compare with.
 func Test_Compare_ReportsADeviceOneInstanceLacksOnce(t *testing.T) {
-	expected, actual := capturedSnapshot(), capturedSnapshot()
+	expected, actual := capturedSnapshot(t), capturedSnapshot(t)
 
 	// The target holds neither the device of the VLAN nor its messages.
 	instance := actual.Instance.UnPack()
@@ -188,7 +175,7 @@ func Test_Compare_ReportsADeviceOneInstanceLacksOnce(t *testing.T) {
 	require.Equal(t, []string{"device vlan/vlan100 is not in the snapshot"}, compare(actual, expected, true))
 
 	// A generator goes the same way, its frames included.
-	expected, actual = capturedSnapshot(), capturedSnapshot()
+	expected, actual = capturedSnapshot(t), capturedSnapshot(t)
 	instance = actual.Instance.UnPack()
 	instance.Devices = instance.Devices[:1]
 	actual.Instance = snaptest.Instance(instance)
@@ -396,7 +383,7 @@ func Test_Compare_IgnoresTheOrderOfRulesThatHaveNone(t *testing.T) {
 // a configuration equals another capture of it, by messages or by names.
 func Test_Compare_ReportsNothingForTheSameCapture(t *testing.T) {
 	for _, messages := range []bool{false, true} {
-		require.Empty(t, compare(capturedSnapshot(), capturedSnapshot(), messages))
+		require.Empty(t, compare(capturedSnapshot(t), capturedSnapshot(t), messages))
 	}
 }
 

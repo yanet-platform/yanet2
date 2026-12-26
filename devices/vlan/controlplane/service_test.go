@@ -9,9 +9,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	"github.com/yanet-platform/yanet2/controlplane/configstore"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
@@ -20,7 +19,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	plain "github.com/yanet-platform/yanet2/devices/plain/controlplane"
 	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
-	"github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanpb/v1"
+	vlanfb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanfb/v1"
 )
 
 // TestUpdateDevice_DrainsUnusedDevices verifies that repeated UpdateDevice
@@ -34,11 +33,7 @@ func TestUpdateDevice_DrainsUnusedDevices(t *testing.T) {
 	owner := attachAgent(t, dataplane, "vlan")
 
 	service := NewDeviceVlanService(NewBackend(owner, cpconfig.WithDelivery(dataplane.Deliver)))
-	request := &vlanpb.UpdateDeviceVlanRequest{
-		Name:   "d0",
-		Device: &commonpb.Device{},
-		Vlan:   100,
-	}
+	request := fbtest.Receive(vlanfb.NewUpdateDeviceVlanRequest("d0", nil, 100))
 
 	const updateCount = 32
 
@@ -74,17 +69,15 @@ func Test_DeviceVlanService_ShowDevice_UnknownName(t *testing.T) {
 
 	service := NewDeviceVlanService(NewBackend(owner, cpconfig.WithDelivery(dataplane.Deliver)))
 
-	resp, err := service.ShowDevice(t.Context(), &vlanpb.ShowDeviceVlanRequest{Name: "absent"})
+	resp, err := service.ShowDevice(t.Context(), fbtest.Receive(vlanfb.NewShowDeviceVlanRequest("absent")))
 
 	require.Nil(t, resp)
 	require.Equal(t, codes.NotFound, status.Code(err))
 }
 
 // Test_DeviceVlanService_ShowDevice_ReportsVlanAndBindings verifies that
-// ShowDevice follows the latest published generation.
-//
-// The device is republished with a different vlan id and binding set
-// between two reads, so the second read must report the replacement.
+// a replacement updates the VLAN ID and both directions, including
+// untagged output and removal of all bindings.
 func Test_DeviceVlanService_ShowDevice_ReportsVlanAndBindings(t *testing.T) {
 	dataplane := newDataplane(t, nil, "vlan")
 	owner := attachAgent(t, dataplane, "vlan")
@@ -97,39 +90,33 @@ func Test_DeviceVlanService_ShowDevice_ReportsVlanAndBindings(t *testing.T) {
 
 	service := NewDeviceVlanService(NewBackend(owner, cpconfig.WithDelivery(dataplane.Deliver)))
 
-	_, err := service.UpdateDevice(t.Context(), &vlanpb.UpdateDeviceVlanRequest{
-		Name: "d0",
-		Device: &commonpb.Device{
-			Input:  []*commonpb.DevicePipeline{{Name: "p-in", Weight: 3}},
-			Output: []*commonpb.DevicePipeline{{Name: "p-out", Weight: 1}},
-		},
-		Vlan: 100,
-	})
-	require.NoError(t, err)
-
-	resp, err := service.ShowDevice(t.Context(), &vlanpb.ShowDeviceVlanRequest{Name: "d0"})
-	require.NoError(t, err)
-	require.Equal(t, uint32(100), resp.GetVlan())
-	require.True(t, proto.Equal(&commonpb.Device{
-		Input:  []*commonpb.DevicePipeline{{Name: "p-in", Weight: 3}},
-		Output: []*commonpb.DevicePipeline{{Name: "p-out", Weight: 1}},
-	}, resp.GetDevice()))
-
-	_, err = service.UpdateDevice(t.Context(), &vlanpb.UpdateDeviceVlanRequest{
-		Name: "d0",
-		Device: &commonpb.Device{
-			Output: []*commonpb.DevicePipeline{{Name: "p-out", Weight: 5}},
-		},
-		Vlan: 200,
-	})
-	require.NoError(t, err)
-
-	resp, err = service.ShowDevice(t.Context(), &vlanpb.ShowDeviceVlanRequest{Name: "d0"})
-	require.NoError(t, err)
-	require.Equal(t, uint32(200), resp.GetVlan())
-	require.True(t, proto.Equal(&commonpb.Device{
-		Output: []*commonpb.DevicePipeline{{Name: "p-out", Weight: 5}},
-	}, resp.GetDevice()))
+	for _, tc := range []struct {
+		id     uint32
+		device *commonfb.DeviceT
+	}{
+		{4094, &commonfb.DeviceT{
+			Input:  []*commonfb.DevicePipelineT{{Name: "p-in", Weight: 3}},
+			Output: []*commonfb.DevicePipelineT{{Name: "p-out", Weight: 1}},
+		}},
+		{0, &commonfb.DeviceT{Output: []*commonfb.DevicePipelineT{{Name: "p-out", Weight: 5}}}},
+		{100, nil},
+	} {
+		update := fbtest.Receive(vlanfb.NewUpdateDeviceVlanRequest("d0", tc.device, tc.id))
+		_, err := service.UpdateDevice(t.Context(), update)
+		require.NoError(t, err)
+		response, err := service.ShowDevice(t.Context(), fbtest.Receive(vlanfb.NewShowDeviceVlanRequest("d0")))
+		require.NoError(t, err)
+		actual := fbtest.Receive(response)
+		require.Equal(t, tc.id, actual.Vlan())
+		bindings := actual.Device(nil)
+		require.NotNil(t, bindings)
+		if tc.device == nil {
+			require.Zero(t, bindings.InputLength())
+			require.Zero(t, bindings.OutputLength())
+		} else {
+			require.Equal(t, update.Device(nil).UnPack(), bindings.UnPack())
+		}
+	}
 }
 
 // Test_DeviceVlanService_ShowDevice_IgnoresOtherDeviceTypes verifies that
@@ -148,7 +135,7 @@ func Test_DeviceVlanService_ShowDevice_IgnoresOtherDeviceTypes(t *testing.T) {
 
 	service := NewDeviceVlanService(NewBackend(vlanAgent, cpconfig.WithDelivery(dataplane.Deliver)))
 
-	resp, err := service.ShowDevice(t.Context(), &vlanpb.ShowDeviceVlanRequest{Name: "p0"})
+	resp, err := service.ShowDevice(t.Context(), fbtest.Receive(vlanfb.NewShowDeviceVlanRequest("p0")))
 
 	require.Nil(t, resp)
 	require.Equal(t, codes.NotFound, status.Code(err))
@@ -182,18 +169,14 @@ func TestDeleteDevice_ReleasesPublishedDevice(t *testing.T) {
 	owner := attachAgent(t, dataplane, "vlan")
 
 	service := NewDeviceVlanService(NewBackend(owner, cpconfig.WithDelivery(dataplane.Deliver)))
-	_, err := service.UpdateDevice(t.Context(), &vlanpb.UpdateDeviceVlanRequest{
-		Name:   "v0",
-		Device: &commonpb.Device{},
-		Vlan:   100,
-	})
+	_, err := service.UpdateDevice(t.Context(), fbtest.Receive(vlanfb.NewUpdateDeviceVlanRequest("v0", nil, 100)))
 	require.NoError(t, err)
-	_, err = service.ShowDevice(t.Context(), &vlanpb.ShowDeviceVlanRequest{Name: "v0"})
+	_, err = service.ShowDevice(t.Context(), fbtest.Receive(vlanfb.NewShowDeviceVlanRequest("v0")))
 	require.NoError(t, err)
 
 	require.NoError(t, service.DeleteDevice("v0"))
 
-	_, err = service.ShowDevice(t.Context(), &vlanpb.ShowDeviceVlanRequest{Name: "v0"})
+	_, err = service.ShowDevice(t.Context(), fbtest.Receive(vlanfb.NewShowDeviceVlanRequest("v0")))
 	require.Equal(t, codes.NotFound, status.Code(err))
 	err = service.DeleteDevice("v0")
 	require.ErrorIs(t, err, configstore.ErrNotFound)
@@ -220,16 +203,16 @@ func TestDeleteDevice_MissingDevice(t *testing.T) {
 // argument, a pipeline no generation holds a failed precondition and
 // exhausted agent memory exhausted resources.
 func Test_DeviceVlanService_UpdateDevice_ReportsRefusalStatuses(t *testing.T) {
-	many := make([]*commonpb.DevicePipeline, 4096)
+	many := make([]*commonfb.DevicePipelineT, 4096)
 	for idx := range many {
-		many[idx] = &commonpb.DevicePipeline{Name: fmt.Sprintf("pipeline-%d", idx), Weight: 1}
+		many[idx] = &commonfb.DevicePipelineT{Name: fmt.Sprintf("pipeline-%d", idx), Weight: 1}
 	}
 
 	cases := []struct {
 		name        string
 		agentMemory datasize.ByteSize
 		device      string
-		pipelines   []*commonpb.DevicePipeline
+		pipelines   []*commonfb.DevicePipelineT
 		code        codes.Code
 	}{
 		{
@@ -242,14 +225,14 @@ func Test_DeviceVlanService_UpdateDevice_ReportsRefusalStatuses(t *testing.T) {
 			name:        "weight past the bound",
 			agentMemory: 2 * datasize.MB,
 			device:      "d0",
-			pipelines:   []*commonpb.DevicePipeline{{Name: "p0", Weight: 65536}},
+			pipelines:   []*commonfb.DevicePipelineT{{Name: "p0", Weight: 65536}},
 			code:        codes.InvalidArgument,
 		},
 		{
 			name:        "missing pipeline",
 			agentMemory: 2 * datasize.MB,
 			device:      "d0",
-			pipelines:   []*commonpb.DevicePipeline{{Name: "absent", Weight: 1}},
+			pipelines:   []*commonfb.DevicePipelineT{{Name: "absent", Weight: 1}},
 			code:        codes.FailedPrecondition,
 		},
 		{
@@ -267,14 +250,11 @@ func Test_DeviceVlanService_UpdateDevice_ReportsRefusalStatuses(t *testing.T) {
 			require.NoError(t, err)
 			service := NewDeviceVlanService(NewBackend(owner, cpconfig.WithDelivery(dataplane.Deliver)))
 
-			_, err = service.UpdateDevice(t.Context(), &vlanpb.UpdateDeviceVlanRequest{
-				Name:   tc.device,
-				Device: &commonpb.Device{Input: tc.pipelines},
-				Vlan:   100,
-			})
+			request := vlanfb.NewUpdateDeviceVlanRequest(tc.device, &commonfb.DeviceT{Input: tc.pipelines}, 100)
+			_, err = service.UpdateDevice(t.Context(), fbtest.Receive(request))
 			require.Equal(t, tc.code, status.Code(err), "error: %v", err)
 
-			_, err = service.ShowDevice(t.Context(), &vlanpb.ShowDeviceVlanRequest{Name: tc.device})
+			_, err = service.ShowDevice(t.Context(), fbtest.Receive(vlanfb.NewShowDeviceVlanRequest(tc.device)))
 			require.Equal(t, codes.NotFound, status.Code(err), "a refused update publishes nothing")
 		})
 	}

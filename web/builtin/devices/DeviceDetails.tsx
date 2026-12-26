@@ -8,7 +8,7 @@ import {
 } from './components/Icons';
 import { DeviceDiffModal } from './components/DeviceDiffModal';
 import { BigSpark } from './components/BigSpark';
-import { formatBps, formatPps } from '@yanet/core/utils';
+import { formatBps, formatPps, toaster } from '@yanet/core/utils';
 import { PipelineTable } from './PipelineTable';
 import { deviceTypeManifest } from '@yanet/core/registry';
 import type { LocalDevice } from './types';
@@ -302,12 +302,15 @@ export const DeviceDetails: React.FC<DeviceDetailsProps> = ({
         load();
     }, [device, loadPipelineList]);
 
-    // Lazily hydrate the device's type-specific ext the first time it opens.
+    // Editing weights replaces the draft while the same settings request is in flight.
+    const serverDevice = device?.id.name ? getServerDevice(device.id.name) : null;
     useEffect(() => {
-        if (device && !device.loaded) {
-            loadDeviceExt(device);
+        if (serverDevice && !serverDevice.loaded) {
+            loadDeviceExt(serverDevice).catch(err => {
+                toaster.error('device-load-error', 'Failed to load device settings', err);
+            });
         }
-    }, [device, loadDeviceExt]);
+    }, [serverDevice, loadDeviceExt]);
 
     const handleSaveClick = useCallback(async () => {
         // A type that opts out of the diff modal commits whatever changed
@@ -363,7 +366,6 @@ export const DeviceDetails: React.FC<DeviceDetailsProps> = ({
     const kindTag = manifest?.kindTag(device) ?? device.type.toUpperCase();
     const canSave = (device.isDirty || device.isNew) && !saving
         && (manifest?.extValid?.(device) ?? true);
-    const serverDevice = name ? getServerDevice(name) : null;
 
     return (
         <div className="dv-detail">

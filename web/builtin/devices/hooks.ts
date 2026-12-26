@@ -141,10 +141,8 @@ export const useDeviceData = (): UseDeviceDataResult => {
         }));
     }, []);
 
-    // loadDeviceExt hydrates a device's type-specific ext from the server the
-    // first time it is opened, for types that declare a loadData hook.
-    //
-    // Types without loadData and already-loaded devices are a no-op.
+    // The device list omits type-specific settings. Load them into both the
+    // editor and its baseline so opening a device preserves pending edits.
     const loadDeviceExt = useCallback(async (device: LocalDevice): Promise<void> => {
         const manifest = deviceTypeManifest(device.type);
         if (!manifest?.loadData || device.loaded) {
@@ -152,19 +150,18 @@ export const useDeviceData = (): UseDeviceDataResult => {
         }
 
         const name = device.id.name || '';
-        const ext = await manifest.loadData(device);
-
-        // Refresh the clean snapshot first so the dirty check below compares
-        // against the freshly loaded server ext, not the empty baseline.
         const snapshot = serverSnapshotRef.current.get(name);
-        if (snapshot) {
-            const newSnapshot: LocalDevice = {
-                ...snapshot,
-                ext: { ...snapshot.ext, [device.type]: ext },
-                loaded: true,
-            };
-            serverSnapshotRef.current = new Map(serverSnapshotRef.current).set(name, newSnapshot);
-        }
+        if (!snapshot) return;
+        const ext = await manifest.loadData(device);
+        // Ignore an old response after a reload or a newer successful read.
+        if (serverSnapshotRef.current.get(name) !== snapshot) return;
+
+        const newSnapshot: LocalDevice = {
+            ...snapshot,
+            ext: { ...snapshot.ext, [device.type]: ext },
+            loaded: true,
+        };
+        serverSnapshotRef.current = new Map(serverSnapshotRef.current).set(name, newSnapshot);
 
         setDevices(prev => prev.map(d => {
             if (d.id.name !== name) return d;
@@ -173,7 +170,7 @@ export const useDeviceData = (): UseDeviceDataResult => {
                 ext: { ...d.ext, [device.type]: ext },
                 loaded: true,
             };
-            return { ...next, isDirty: computeDirty(next, serverSnapshotRef.current.get(name)) };
+            return { ...next, isDirty: computeDirty(next, newSnapshot) };
         }));
     }, []);
 

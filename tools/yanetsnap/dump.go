@@ -17,7 +17,7 @@ import (
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
 	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
-	vlanpb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanpb/v1"
+	vlanfb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanfb/v1"
 	vxlanpb "github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanpb/v1"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
@@ -453,7 +453,7 @@ func deviceServiceName(deviceType string) string {
 	case "plain":
 		return plainfb.DevicePlainService_ServiceDesc.ServiceName
 	case "vlan":
-		return vlanpb.DeviceVlanService_ServiceDesc.ServiceName
+		return vlanfb.DeviceVlanService_ServiceDesc.ServiceName
 	case "vxlan":
 		return vxlanpb.DeviceVxlanService_ServiceDesc.ServiceName
 	case "trafgen":

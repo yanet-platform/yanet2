@@ -5,6 +5,8 @@ import * as fb from '@yanet/flatbuffers/controlplane/ynfb/v1';
 import { decodeListDevicesRequest } from '@yanet/flatbuffers/device';
 import { UpdateDevicePlainResponse } from '@yanet/flatbuffers/devices/plain/controlplane/plainfb/v1';
 import { decodeUpdateDevicePlainRequest } from '@yanet/flatbuffers/plain';
+import { ShowDeviceVlanResponse, UpdateDeviceVlanResponse } from '@yanet/flatbuffers/devices/vlan/controlplane/vlanfb/v1';
+import { decodeShowDeviceVlanRequest, decodeUpdateDeviceVlanRequest } from '@yanet/flatbuffers/vlan';
 import { decodeString } from './fb';
 import { deviceIdentity, devices, toDevicePayload } from './devices';
 
@@ -69,6 +71,40 @@ describe('Plain device updates', () => {
         const device = decodeUpdateDevicePlainRequest(options?.body as Uint8Array).device()!;
         expect(device.inputLength()).toBe(0);
         expect(device.outputLength()).toBe(0);
+    });
+});
+
+describe('VLAN device bindings', () => {
+    it('reads the VID and sends it with both pipeline directions', async () => {
+        const builder = new Builder();
+        ShowDeviceVlanResponse.startShowDeviceVlanResponse(builder);
+        ShowDeviceVlanResponse.addVlan(builder, 4094);
+        builder.finish(ShowDeviceVlanResponse.endShowDeviceVlanResponse(builder));
+        respond(builder.asUint8Array());
+        const response = await devices.showVlan('\uFEFFport');
+        const [path, options] = vi.mocked(fetch).mock.calls[0];
+        expect(path).toBe('/api/devices.vlan.controlplane.vlanfb.v1.DeviceVlanService/ShowDevice');
+        const read = decodeShowDeviceVlanRequest(options?.body as Uint8Array);
+        expect(decodeString(read.name(Encoding.UTF8_BYTES))).toBe('\uFEFFport');
+
+        builder.clear();
+        builder.finish(UpdateDeviceVlanResponse.createUpdateDeviceVlanResponse(builder));
+        respond(builder.asUint8Array());
+        await devices.updateVlan({
+            name: '\uFEFFport', vlan: response.vlan(),
+            device: { input: [{ name: 'in', weight: '3' }], output: [{ name: 'out', weight: '0' }] },
+        });
+        const [updatePath, updateOptions] = vi.mocked(fetch).mock.calls[0];
+        expect(updatePath).toBe('/api/devices.vlan.controlplane.vlanfb.v1.DeviceVlanService/UpdateDevice');
+        const request = decodeUpdateDeviceVlanRequest(updateOptions?.body as Uint8Array);
+        expect(decodeString(request.name(Encoding.UTF8_BYTES))).toBe('\uFEFFport');
+        expect(request.vlan()).toBe(4094);
+        expect(request.device()?.input(0)?.weight()).toBe(3n);
+        expect(request.device()?.output(0)?.weight()).toBe(0n);
+    });
+
+    it.each([-1, 0.5, 4095, 65536, 2 ** 32, NaN])('rejects VID %j before serialization', async vlan => {
+        await expect(devices.updateVlan({ name: 'port', vlan, device: {} })).rejects.toThrow(RangeError);
     });
 });
 
