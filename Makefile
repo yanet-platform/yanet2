@@ -204,7 +204,9 @@ ACL_FB_INPUTS := $(ACL_FB)/acl.fbs $(ACL_FB)/transport.fbs $(FILTER_FB)/filter.f
 	$(COMMON_FB)/ipv4addr.fbs $(COMMON_FB)/ipv4network.fbs \
 	$(COMMON_FB)/ipv6addr.fbs $(COMMON_FB)/ipv6network.fbs common/commonfb/flatc-version Makefile
 YN_FB := controlplane/ynfb/v1
-GATEWAY_INPUTS := $(YN_FB)/gateway.fbs common/commonfb/flatc-version Makefile
+YN_SERVICES := $(addprefix $(YN_FB)/,auth gateway)
+YN_INPUTS := common/commonfb/flatc-version Makefile
+YN_SCHEMAS := $(addprefix $(FB_BUILD_DIR)/,$(addsuffix .bfbs,$(YN_SERVICES)))
 METRICS_FB := common/metricsfb/v1
 METRICS_SERVICES := controlplane/ynfb/v1 $(ACL_FB) modules/forward/controlplane/forwardfb/v1 \
 	modules/fwstate/controlplane/fwstatefb/v1 modules/route/controlplane/routefb/v1 \
@@ -230,7 +232,7 @@ flatbuffers-go: $(COMMON_FB)/all.fb.go $(FB_MESSAGES)/messages.fb.go $(FB_MESSAG
 	$(FILTER_FB)/filter.fb.go $(ACL_FB)/transport.fb.go $(ACL_FB)/acl.fb.go $(ACL_FB)/verify.fb.go \
 	$(METRICS_FB)/metric.fb.go $(METRICS_FB)/verify.fb.go $(ACL_FB)/metrics_rules.fb.go $(METRICS_BINDINGS) \
 	$(READINESS_FB)/readiness.fb.go $(READINESS_FB)/verify.fb.go $(READINESS_BINDINGS) \
-	$(YN_FB)/gateway.fb.go $(YN_FB)/gateway_rpc.fb.go
+	$(addsuffix .fb.go,$(YN_SERVICES)) $(addsuffix _rpc.fb.go,$(YN_SERVICES))
 
 # Compile flatc output separately. Its union helpers include unused imports
 # and type parameters, while handwritten web sources forbid both.
@@ -298,13 +300,13 @@ $(FB_BUILD_DIR)/acl.bfbs: $(ACL_FB_INPUTS) | check-flatc
 $(ACL_FB)/verify.fb.go: $(FB_BUILD_DIR)/acl.bfbs $(FBGEN)
 	"$(FBGEN)" -package aclfb -out $@ $<
 
-$(YN_FB)/gateway.fb.go: $(GATEWAY_INPUTS) | check-flatc
+$(addsuffix .fb.go,$(YN_SERVICES)): %.fb.go: %.fbs $(YN_INPUTS) | check-flatc
 	flatc --go --gen-onefile --gen-object-api --go-namespace ynfb --filename-suffix .fb -o $(@D) $<
 
-$(FB_BUILD_DIR)/$(YN_FB)/gateway.bfbs: $(GATEWAY_INPUTS) | check-flatc
+$(YN_SCHEMAS): $(FB_BUILD_DIR)/%.bfbs: %.fbs $(YN_INPUTS) | check-flatc
 	flatc -b --schema --bfbs-builtins -I . -o "$(@D)" $<
 
-$(YN_FB)/gateway_rpc.fb.go: $(FB_BUILD_DIR)/$(YN_FB)/gateway.bfbs $(FBGEN)
+$(addsuffix _rpc.fb.go,$(YN_SERVICES)): %_rpc.fb.go: $(FB_BUILD_DIR)/%.bfbs $(FBGEN)
 	"$(FBGEN)" -package ynfb -out $@ $<
 
 $(METRICS_FB)/metric.fb.go: $(METRICS_INPUTS) | check-flatc

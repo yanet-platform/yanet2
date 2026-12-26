@@ -25,7 +25,7 @@ import (
 
 	commonxgrpc "github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/internal/xgrpc"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 )
 
 // Backend returns the gRPC connection a call goes over and the context the
@@ -264,7 +264,7 @@ func (m *TransparentWebGRPCProxy) ServeHTTP(w http.ResponseWriter, r *http.Reque
 			zap.String("status", status.Code(err).String()),
 		}
 		// Credential parsing errors may contain fragments of the supplied token.
-		if fullMethodName != ynpb.AuthService_IntrospectToken_FullMethodName {
+		if fullMethodName != ynfb.AuthService_IntrospectToken_FullMethodName {
 			fields = append(fields, zap.Error(err))
 		}
 		m.log.Error("failed to proxy gRPC", fields...)

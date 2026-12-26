@@ -6,6 +6,7 @@ use std::{collections::HashSet, path::PathBuf, sync::LazyLock};
 
 use clap::{ArgMatches, Args as _, Command, FromArgMatches, crate_name, parser::ValueSource};
 use colored::{ColoredString, Colorize};
+use flatbuffers::FlatBufferBuilder;
 use serde::Serialize;
 use tonic::{Status, codec::CompressionEncoding};
 use yanet_cli::{
@@ -17,10 +18,16 @@ use yanet_cli::{
     display::Mark,
     errors::Error,
     init, output,
+    rpc::FlatRequest,
 };
-use ynpb::pb::{
-    IntrospectTokenRequest, Principal, auth_service_client::AuthServiceClient,
-    auth_service_server::SERVICE_NAME as AUTH_SERVICE_NAME,
+
+mod wire {
+    include!(concat!(env!("OUT_DIR"), "/auth_client.rs"));
+}
+
+use self::wire::{
+    auth_service_client::AuthServiceClient, auth_service_server::SERVICE_NAME as AUTH_SERVICE_NAME,
+    controlplane::ynfb::v_1 as fb,
 };
 
 static ERROR: LazyLock<ColoredString> = LazyLock::new(|| "error".bold().bright_red());
@@ -230,10 +237,7 @@ fn run_auth_whoami(matches: &ArgMatches) -> i32 {
         .expect("failed to build the CLI runtime");
 
     match runtime.block_on(whoami(&connection)) {
-        Ok((endpoint, principal)) => {
-            output::data(|| &principal, || print_principal(&endpoint, &principal));
-            0
-        }
+        Ok(()) => 0,
         Err(err) => {
             output::failure(&err);
             err.exit_code()
@@ -241,10 +245,29 @@ fn run_auth_whoami(matches: &ArgMatches) -> i32 {
     }
 }
 
-/// Introspects the call's own credential: an empty token makes the gateway
-/// look at what the connection itself presents. Returns the endpoint reached
-/// along with the principal, since who one is depends on where one asked.
-async fn whoami(connection: &ConnectionArgs) -> Result<(String, Principal), Error> {
+#[derive(Serialize)]
+struct Principal<'a> {
+    user: &'a str,
+    groups: Vec<&'a str>,
+    auth_method: &'a str,
+    auth_time: i64,
+    is_anonymous: bool,
+}
+
+impl<'a> From<fb::Principal<'a>> for Principal<'a> {
+    fn from(principal: fb::Principal<'a>) -> Self {
+        Self {
+            user: principal.user().unwrap_or_default(),
+            groups: principal.groups().into_iter().flatten().collect(),
+            auth_method: principal.auth_method().unwrap_or_default(),
+            auth_time: principal.auth_time(),
+            is_anonymous: principal.is_anonymous(),
+        }
+    }
+}
+
+/// An empty token asks the gateway to identify the caller from the connection.
+async fn whoami(connection: &ConnectionArgs) -> Result<(), Error> {
     let mut service = Service::connect_for(connection, "whoami", AUTH_SERVICE_NAME, |channel| {
         AuthServiceClient::new(channel)
             .send_compressed(CompressionEncoding::Zstd)
@@ -254,14 +277,14 @@ async fn whoami(connection: &ConnectionArgs) -> Result<(String, Principal), Erro
     .await?;
 
     let response = service
-        .unary(
-            "whoami",
-            IntrospectTokenRequest { token: String::new() },
-            async |client, request| client.introspect_token(request).await,
-        )
+        .unary("whoami", (), async |client, ()| {
+            let mut builder = FlatBufferBuilder::new();
+            let root = fb::IntrospectTokenRequest::create(&mut builder, &fb::IntrospectTokenRequestArgs::default());
+            client.introspect_token(FlatRequest::finish(builder, root)).await
+        })
         .await?;
 
-    let principal = response.principal.ok_or_else(|| {
+    let principal = response.root().principal().ok_or_else(|| {
         Error::from_status(
             Status::internal("the gateway returned no principal"),
             "whoami",
@@ -270,7 +293,9 @@ async fn whoami(connection: &ConnectionArgs) -> Result<(String, Principal), Erro
         )
     })?;
 
-    Ok((service.endpoint().to_owned(), principal))
+    let principal = Principal::from(principal);
+    output::data(|| &principal, || print_principal(service.endpoint(), &principal));
+    Ok(())
 }
 
 /// Width of the widest detail label (`Auth method`) plus two separating
@@ -280,7 +305,7 @@ const DETAIL_WIDTH: usize = 13;
 /// Renders a verdict line and its details in the mark style of `ready`: a
 /// green mark for an authenticated caller, a yellow one for anonymous, the
 /// details indented under the name.
-fn print_principal(endpoint: &str, principal: &Principal) {
+fn print_principal(endpoint: &str, principal: &Principal<'_>) {
     let colored = output::is_colored();
     let mark = if principal.is_anonymous {
         Mark {
@@ -300,14 +325,14 @@ fn print_principal(endpoint: &str, principal: &Principal) {
     let user = if colored {
         principal.user.bold().to_string()
     } else {
-        principal.user.clone()
+        principal.user.to_owned()
     };
 
     println!("{mark} {user} at {endpoint}");
     if !principal.is_anonymous {
         print_detail(&indent, "Groups", &groups_str(&principal.groups));
     }
-    print_detail(&indent, "Auth method", &auth_method_str(&principal.auth_method));
+    print_detail(&indent, "Auth method", &auth_method_str(principal.auth_method));
     if principal.is_anonymous {
         let hint = if colored {
             "hint".bright_green().to_string()
@@ -337,7 +362,7 @@ fn auth_method_str(method: &str) -> String {
     }
 }
 
-fn groups_str(groups: &[String]) -> String {
+fn groups_str(groups: &[&str]) -> String {
     if groups.is_empty() {
         "-".to_owned()
     } else {

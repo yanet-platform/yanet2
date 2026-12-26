@@ -52,7 +52,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/gateway"
 	"github.com/yanet-platform/yanet2/controlplane/internal/auth/sshcert"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 )
 
 // kindProbeService is a test Service with no endpoint and no gRPC services
@@ -129,8 +128,9 @@ func TestNewGateway_DeclaredKindsWired(t *testing.T) {
 
 	// Framework services registered with WithBuiltinService must be built-in.
 	require.Equal(t, ynfb.BackendKindBACKEND_KIND_BUILTIN, kinds[ynfb.Gateway_ServiceDesc.ServiceName], "Gateway must be built-in")
-	require.Equal(t, ynfb.BackendKindBACKEND_KIND_BUILTIN, kinds[ynpb.AuthService_ServiceDesc.ServiceName], "AuthService must be built-in")
+	require.Equal(t, ynfb.BackendKindBACKEND_KIND_BUILTIN, kinds[ynfb.AuthService_ServiceDesc.ServiceName], "AuthService must be built-in")
 	require.NotContains(t, kinds, "controlplane.ynpb.v1.Auth", "stale Auth identity must be absent")
+	require.NotContains(t, kinds, "controlplane.ynpb.v1.AuthService")
 	require.Equal(t, ynfb.BackendKindBACKEND_KIND_BUILTIN, kinds["test.BuiltinService"], "WithBuiltinService must yield built-in kind")
 
 	// Module/device services registered with WithService must be in-process.
@@ -295,6 +295,13 @@ func requireListServices(t *testing.T, conn *grpc.ClientConn) {
 
 	_, err := ynfb.NewGatewayClient(conn).ListServices(ctx, ynfb.NewListServicesRequest(), grpc.WaitForReady(true))
 	require.NoError(t, err)
+}
+
+// introspectionBody builds an HTTP request for the caller's own identity.
+func introspectionBody() []byte {
+	builder := flatbuffers.NewBuilder(32)
+	builder.Finish((&ynfb.IntrospectTokenRequestT{}).Pack(builder))
+	return builder.FinishedBytes()
 }
 
 // listServicesBody builds the binary request for the HTTP registry endpoint.
@@ -1671,6 +1678,22 @@ func Test_GatewayService_Register_RejectsInvalidRequest(t *testing.T) {
 	}
 }
 
+// Test_Gateway_RejectsInvalidTokenUTF8 verifies that a structurally valid
+// FlatBuffer with non-text token bytes fails request validation.
+func Test_Gateway_RejectsInvalidTokenUTF8(t *testing.T) {
+	t.Parallel()
+
+	listener := NewTestListener(t)
+	runGateway(t, gateway.DefaultConfig(), gateway.WithListener(listener))
+	conn := dialGateway(t, listener.Addr().String(), insecure.NewCredentials())
+	client := ynfb.NewAuthServiceClient(conn)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, err := client.IntrospectToken(ctx, ynfb.NewIntrospectTokenRequest("\xff"), grpc.WaitForReady(true))
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+}
+
 // auditProbeServer returns a backend failure so proxy logs must retain its status.
 type auditProbeServer struct{}
 
@@ -1808,12 +1831,12 @@ func Test_Gateway_Audit_LogsVerifiedAndAnonymousRPCOutcomes(t *testing.T) {
 		Certificate: base64.StdEncoding.EncodeToString(ssh.Marshal(struct{ Algorithm string }{"introspection-secret"})),
 		Timestamp:   time.Now().UnixNano(),
 		Nonce:       "audit-test-nonce",
-		Method:      ynpb.AuthService_IntrospectToken_FullMethodName,
+		Method:      ynfb.AuthService_IntrospectToken_FullMethodName,
 		Signature:   "unused",
 	}
 	malformedPayload, err := json.Marshal(malformedCertificate)
 	require.NoError(t, err)
-	authClient := ynpb.NewAuthServiceClient(connection)
+	authClient := ynfb.NewAuthServiceClient(connection)
 	for _, tc := range []struct {
 		token        string
 		parsingError bool
@@ -1823,11 +1846,15 @@ func Test_Gateway_Audit_LogsVerifiedAndAnonymousRPCOutcomes(t *testing.T) {
 		{token: "sshcert " + base64.StdEncoding.EncodeToString(malformedPayload), parsingError: true},
 	} {
 		logs.TakeAll()
-		_, err := authClient.IntrospectToken(t.Context(), &ynpb.IntrospectTokenRequest{Token: tc.token})
+		_, err := authClient.IntrospectToken(t.Context(), ynfb.NewIntrospectTokenRequest(tc.token))
 		require.Equal(t, codes.Unauthenticated, status.Code(err))
 		if tc.parsingError {
 			require.ErrorContains(t, err, "ssh: unknown key algorithm: introspection-secret")
 		}
+		started := logs.FilterMessage("started gRPC execution").
+			FilterField(zap.String("method", ynfb.AuthService_IntrospectToken_FullMethodName)).All()
+		require.Len(t, started, 1)
+		require.Equal(t, map[string]any{"value": "<redacted>"}, started[0].ContextMap()["request"])
 		for _, entry := range logs.All() {
 			require.NotContains(t, fmt.Sprint(entry.ContextMap()), "introspection-secret")
 		}
@@ -1848,19 +1875,20 @@ func Test_Gateway_HTTPProxy_AuthenticatesHeaderToken(t *testing.T) {
 	cfg.Server.HTTP = &gateway.ListenerConfig{Endpoint: httpListener.Addr().String()}
 	runGateway(t, cfg, gateway.WithListener(NewTestListener(t)), gateway.WithHTTPListener(httpListener))
 
-	method := ynpb.AuthService_IntrospectToken_FullMethodName
+	method := ynfb.AuthService_IntrospectToken_FullMethodName
 	token := signAuditToken(t, authority, signer, method)
 	url := "http://" + cfg.Server.HTTP.Endpoint + "/api" + method
 	client := &http.Client{Timeout: 5 * time.Second}
 
+	payload := introspectionBody()
 	var body []byte
 	var statusCode int
 	require.Eventually(t, func() bool {
-		request, requestErr := http.NewRequest(http.MethodPost, url, strings.NewReader("{}"))
+		request, requestErr := http.NewRequest(http.MethodPost, url, bytes.NewReader(payload))
 		if requestErr != nil {
 			return false
 		}
-		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Content-Type", "application/flatbuffers")
 		request.Header.Set("X-Yanet-Authentication", token)
 
 		response, postErr := client.Do(request)
@@ -1875,10 +1903,12 @@ func Test_Gateway_HTTPProxy_AuthenticatesHeaderToken(t *testing.T) {
 	}, 5*time.Second, 50*time.Millisecond, "HTTP proxy did not answer")
 	require.Equal(t, http.StatusOK, statusCode, string(body))
 
-	var response ynpb.IntrospectTokenResponse
-	require.NoError(t, json.Unmarshal(body, &response))
-	require.Equal(t, "verified-operator", response.GetPrincipal().GetUser())
-	require.Equal(t, "sshcert", response.GetPrincipal().GetAuthMethod())
+	var response ynfb.IntrospectTokenResponse
+	require.True(t, response.InitFlatBuffer(body))
+	principal := response.Principal(nil)
+	require.NotNil(t, principal)
+	require.Equal(t, "verified-operator", string(principal.User()))
+	require.Equal(t, "sshcert", string(principal.AuthMethod()))
 }
 
 // Test_Gateway_HTTPProxy_AuthorizesEveryBackendKind verifies that a caller
@@ -2028,7 +2058,7 @@ func Test_Gateway_HTTPProxy_KeepsLoopbackWhenTakeoverIsRejected(t *testing.T) {
 	foreignEndpoint := NewTestListener(t).Addr().String()
 	for _, service := range []string{
 		ynfb.Gateway_ServiceDesc.ServiceName,
-		ynpb.AuthService_ServiceDesc.ServiceName,
+		ynfb.AuthService_ServiceDesc.ServiceName,
 		ynfb.ReadinessService_ServiceDesc.ServiceName,
 		ynfb.MetricsService_ServiceDesc.ServiceName,
 		ynfb.PortMetricsService_ServiceDesc.ServiceName,

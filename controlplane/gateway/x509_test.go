@@ -5,13 +5,12 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/base64"
-	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -32,7 +31,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/gateway"
 	"github.com/yanet-platform/yanet2/controlplane/internal/auth"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 )
 
 // writeTestFile writes content under the test's temporary directory and
@@ -63,7 +62,7 @@ func newX509AuthConfig(t *testing.T, ca *tlscert.CA) auth.Config {
 	permissions := writeTestFile(t, "permissions.yaml", "permissions:\n"+
 		"  groups:\n    - name: operators\n      permissions: [\"/*/*\"]\n"+
 		"  users:\n    - username: anonymous\n      permissions:\n"+
-		"        - \"/controlplane.ynpb.v1.AuthService/IntrospectToken\"\n"+
+		"        - \"/controlplane.ynfb.v1.AuthService/IntrospectToken\"\n"+
 		"        - \"/controlplane.ynfb.v1.Gateway/ListServices\"\n")
 	credentials := writeTestFile(t, "basic_auth.yaml", "credentials:\n"+
 		"  - username: alice\n    password_hash: "+string(hash)+"\n")
@@ -111,7 +110,7 @@ func startX509Gateway(t *testing.T, ca *tlscert.CA, cfg gateway.Config, options 
 
 // dialAuth opens a TLS connection trusting ca, presenting the given client
 // certificates if any, and returns an auth client over it.
-func dialAuth(t *testing.T, address string, ca *tlscert.CA, certificates ...tls.Certificate) ynpb.AuthServiceClient {
+func dialAuth(t *testing.T, address string, ca *tlscert.CA, certificates ...tls.Certificate) *ynfb.AuthServiceClient {
 	t.Helper()
 
 	creds := credentials.NewTLS(&tls.Config{
@@ -123,22 +122,24 @@ func dialAuth(t *testing.T, address string, ca *tlscert.CA, certificates ...tls.
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
 
-	return ynpb.NewAuthServiceClient(conn)
+	return ynfb.NewAuthServiceClient(conn)
 }
 
 // introspectSelf asks the gateway who the caller is, with a bounded wait.
-func introspectSelf(t *testing.T, ctx context.Context, client ynpb.AuthServiceClient) (*ynpb.Principal, error) {
-	t.Helper()
-
+func introspectSelf(ctx context.Context, client *ynfb.AuthServiceClient) (*ynfb.PrincipalT, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
-	response, err := client.IntrospectToken(ctx, &ynpb.IntrospectTokenRequest{})
+	response, err := client.IntrospectToken(ctx, ynfb.NewIntrospectTokenRequest(""))
 	if err != nil {
 		return nil, err
 	}
 
-	return response.GetPrincipal(), nil
+	principal := response.Principal(nil)
+	if principal == nil {
+		return nil, errors.New("introspection returned no principal")
+	}
+	return principal.UnPack(), nil
 }
 
 // Test_Gateway_X509_ClientCertificateBecomesPrincipal verifies that a call
@@ -154,13 +155,13 @@ func Test_Gateway_X509_ClientCertificateBecomesPrincipal(t *testing.T) {
 	address := startX509Gateway(t, ca, cfg)
 
 	client := dialAuth(t, address, ca, ca.IssueClient(t, "route-operator").Certificate)
-	principal, err := introspectSelf(t, t.Context(), client)
+	principal, err := introspectSelf(t.Context(), client)
 	require.NoError(t, err)
 
-	require.Equal(t, "route-operator", principal.GetUser())
-	require.Equal(t, []string{"operators"}, principal.GetGroups())
-	require.Equal(t, "x509", principal.GetAuthMethod())
-	require.False(t, principal.GetIsAnonymous())
+	require.Equal(t, "route-operator", principal.User)
+	require.Equal(t, []string{"operators"}, principal.Groups)
+	require.Equal(t, "x509", principal.AuthMethod)
+	require.False(t, principal.IsAnonymous)
 }
 
 // Test_Gateway_IdentityRefresh verifies that account revocation and recovery
@@ -179,7 +180,7 @@ func Test_Gateway_IdentityRefresh(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	require.Eventually(t, func() bool {
-		_, err := introspectSelf(t, ctx, client)
+		_, err := introspectSelf(ctx, client)
 		return err == nil
 	}, time.Second, 5*time.Millisecond)
 
@@ -195,7 +196,7 @@ func Test_Gateway_IdentityRefresh(t *testing.T) {
 		require.NoError(t, os.WriteFile(next, tc.content, 0o600))
 		require.NoError(t, os.Rename(next, path))
 		require.Eventually(t, func() bool {
-			_, err := introspectSelf(t, ctx, client)
+			_, err := introspectSelf(ctx, client)
 			return status.Code(err) == tc.code
 		}, time.Second, 5*time.Millisecond)
 	}
@@ -216,7 +217,7 @@ func Test_Gateway_PermissionsRefresh(t *testing.T) {
 	client := dialAuth(t, address, ca, ca.IssueClient(t, "route-operator").Certificate)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	_, err = introspectSelf(t, ctx, client)
+	_, err = introspectSelf(ctx, client)
 	require.NoError(t, err)
 
 	for _, tc := range []struct {
@@ -225,7 +226,7 @@ func Test_Gateway_PermissionsRefresh(t *testing.T) {
 		code    codes.Code
 	}{
 		{name: "revoke group grant", content: []byte("permissions: {}\n"), code: codes.PermissionDenied},
-		{name: "grant directly to user", content: []byte("permissions: {users: [{username: route-operator, permissions: ['/controlplane.ynpb.v1.AuthService/IntrospectToken']}]}\n"), code: codes.OK},
+		{name: "grant directly to user", content: []byte("permissions: {users: [{username: route-operator, permissions: ['/controlplane.ynfb.v1.AuthService/IntrospectToken']}]}\n"), code: codes.OK},
 		{name: "revoke direct grant", content: []byte("permissions: {}\n"), code: codes.PermissionDenied},
 		{name: "restore group grant", content: initial, code: codes.OK},
 	} {
@@ -234,7 +235,7 @@ func Test_Gateway_PermissionsRefresh(t *testing.T) {
 			require.NoError(t, os.WriteFile(next, tc.content, 0o600))
 			require.NoError(t, os.Rename(next, path))
 			require.Eventually(t, func() bool {
-				_, err := introspectSelf(t, ctx, client)
+				_, err := introspectSelf(ctx, client)
 				return status.Code(err) == tc.code
 			}, time.Second, 5*time.Millisecond)
 		})
@@ -252,11 +253,11 @@ func Test_Gateway_X509_NoCertificateIsAnonymous(t *testing.T) {
 	cfg.Auth = newX509AuthConfig(t, ca)
 	address := startX509Gateway(t, ca, cfg)
 
-	principal, err := introspectSelf(t, t.Context(), dialAuth(t, address, ca))
+	principal, err := introspectSelf(t.Context(), dialAuth(t, address, ca))
 	require.NoError(t, err)
 
-	require.True(t, principal.GetIsAnonymous())
-	require.Equal(t, "none", principal.GetAuthMethod())
+	require.True(t, principal.IsAnonymous)
+	require.Equal(t, "none", principal.AuthMethod)
 }
 
 // Test_Gateway_X509_TokenWinsOverCertificate verifies that a token in the
@@ -274,11 +275,36 @@ func Test_Gateway_X509_TokenWinsOverCertificate(t *testing.T) {
 	token := "Basic " + base64.StdEncoding.EncodeToString([]byte("alice:s3cret"))
 	ctx := metadata.AppendToOutgoingContext(t.Context(), "x-yanet-authentication", token)
 
-	principal, err := introspectSelf(t, ctx, client)
+	principal, err := introspectSelf(ctx, client)
 	require.NoError(t, err)
 
-	require.Equal(t, "alice", principal.GetUser())
-	require.Equal(t, "basic", principal.GetAuthMethod())
+	require.Equal(t, "alice", principal.User)
+	require.Equal(t, "basic", principal.AuthMethod)
+}
+
+// Test_Gateway_X509_ExplicitTokenSelectsPrincipal verifies that an explicit
+// token selects the subject even when the caller uses a client certificate.
+func Test_Gateway_X509_ExplicitTokenSelectsPrincipal(t *testing.T) {
+	t.Parallel()
+
+	ca := tlscert.NewCA(t)
+	cfg := gateway.DefaultConfig()
+	cfg.Auth = newX509AuthConfig(t, ca)
+	address := startX509Gateway(t, ca, cfg)
+	client := dialAuth(t, address, ca, ca.IssueClient(t, "route-operator").Certificate)
+
+	token := "Basic " + base64.StdEncoding.EncodeToString([]byte("alice:s3cret"))
+	started := time.Now().Unix()
+	response, err := client.IntrospectToken(t.Context(), ynfb.NewIntrospectTokenRequest(token))
+	require.NoError(t, err)
+	principal := response.UnPack().Principal
+	require.NotNil(t, principal)
+	require.Equal(t, "alice", principal.User)
+	require.Equal(t, []string{"operators"}, principal.Groups)
+	require.Equal(t, "basic", principal.AuthMethod)
+	require.False(t, principal.IsAnonymous)
+	require.GreaterOrEqual(t, principal.AuthTime, started)
+	require.LessOrEqual(t, principal.AuthTime, time.Now().Unix())
 }
 
 // Test_Gateway_X509_UnknownCommonNameIsRejected verifies that a trusted
@@ -293,7 +319,7 @@ func Test_Gateway_X509_UnknownCommonNameIsRejected(t *testing.T) {
 	address := startX509Gateway(t, ca, cfg)
 
 	client := dialAuth(t, address, ca, ca.IssueClient(t, "stranger").Certificate)
-	_, err := introspectSelf(t, t.Context(), client)
+	_, err := introspectSelf(t.Context(), client)
 	require.Equal(t, codes.Unauthenticated, status.Code(err))
 }
 
@@ -310,7 +336,7 @@ func Test_Gateway_X509_UntrustedCertificateFailsHandshake(t *testing.T) {
 	address := startX509Gateway(t, ca, cfg)
 
 	client := dialAuth(t, address, ca, other.IssueClient(t, "route-operator").Certificate)
-	_, err := introspectSelf(t, t.Context(), client)
+	_, err := introspectSelf(t.Context(), client)
 	require.Equal(t, codes.Unavailable, status.Code(err))
 }
 
@@ -438,15 +464,18 @@ func Test_Gateway_HTTPS_ClientCertificateBecomesPrincipal(t *testing.T) {
 				},
 				Timeout: 5 * time.Second,
 			}
-			url := tc.origin + "/api" + ynpb.AuthService_IntrospectToken_FullMethodName
+			url := tc.origin + "/api" + ynfb.AuthService_IntrospectToken_FullMethodName
 
-			response, body := postUntilAnswered(t, httpClient, url, "application/json", []byte("{}"))
+			response, body := postUntilAnswered(t, httpClient, url, "application/flatbuffers", introspectionBody())
 			require.Equal(t, http.StatusOK, response.StatusCode, string(body))
 			require.Equal(t, tc.http2, response.ProtoMajor == 2, "whether the call went over HTTP/2")
 
-			var introspection ynpb.IntrospectTokenResponse
-			require.NoError(t, json.Unmarshal(body, &introspection))
-			require.Equal(t, tc.user, introspection.GetPrincipal().GetUser())
+			var introspection ynfb.IntrospectTokenResponse
+			require.Equal(t, "application/flatbuffers", response.Header.Get("Content-Type"))
+			require.True(t, introspection.InitFlatBuffer(body))
+			principal := introspection.Principal(nil)
+			require.NotNil(t, principal)
+			require.Equal(t, tc.user, string(principal.User()))
 		})
 	}
 }
@@ -473,7 +502,7 @@ func Test_Gateway_HTTPS_ConnectionsShareTheLoopback(t *testing.T) {
 	}
 	runGateway(t, cfg, gateway.WithListener(NewTestListener(t)), gateway.WithHTTPSListener(httpsListener))
 
-	url := "https://" + httpsListener.Addr().String() + "/api" + ynpb.AuthService_IntrospectToken_FullMethodName
+	url := "https://" + httpsListener.Addr().String() + "/api" + ynfb.AuthService_IntrospectToken_FullMethodName
 	// Each client has a transport of its own, so each opens a connection of
 	// its own and keeps it open until the test ends.
 	newClient := func(certificates []tls.Certificate) *http.Client {
@@ -491,7 +520,7 @@ func Test_Gateway_HTTPS_ConnectionsShareTheLoopback(t *testing.T) {
 	}
 
 	// The first call opens the shared way into the loopback server.
-	response, body := postUntilAnswered(t, newClient(nil), url, "application/json", []byte("{}"))
+	response, body := postUntilAnswered(t, newClient(nil), url, "application/flatbuffers", introspectionBody())
 	require.Equal(t, http.StatusOK, response.StatusCode, string(body))
 
 	for _, tc := range []struct {
@@ -504,7 +533,7 @@ func Test_Gateway_HTTPS_ConnectionsShareTheLoopback(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			before := runtime.NumGoroutine()
 			for range connections {
-				response, err := newClient(tc.certificates).Post(url, "application/json", strings.NewReader("{}"))
+				response, err := newClient(tc.certificates).Post(url, "application/flatbuffers", bytes.NewReader(introspectionBody()))
 				require.NoError(t, err)
 				_, err = io.Copy(io.Discard, response.Body)
 				require.NoError(t, err)
@@ -555,7 +584,7 @@ func Test_Gateway_X509_DedicatedTLS_VerifiesCertificatesOnlyOverTLS(t *testing.T
 
 	cases := []struct {
 		name       string
-		client     ynpb.AuthServiceClient
+		client     *ynfb.AuthServiceClient
 		user       string
 		authMethod string
 		anonymous  bool
@@ -568,7 +597,7 @@ func Test_Gateway_X509_DedicatedTLS_VerifiesCertificatesOnlyOverTLS(t *testing.T
 		},
 		{
 			name:       "plaintext caller is anonymous",
-			client:     ynpb.NewAuthServiceClient(plaintext),
+			client:     ynfb.NewAuthServiceClient(plaintext),
 			user:       "anonymous",
 			authMethod: "none",
 			anonymous:  true,
@@ -577,12 +606,12 @@ func Test_Gateway_X509_DedicatedTLS_VerifiesCertificatesOnlyOverTLS(t *testing.T
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			principal, err := introspectSelf(t, t.Context(), tc.client)
+			principal, err := introspectSelf(t.Context(), tc.client)
 			require.NoError(t, err)
 
-			require.Equal(t, tc.user, principal.GetUser())
-			require.Equal(t, tc.authMethod, principal.GetAuthMethod())
-			require.Equal(t, tc.anonymous, principal.GetIsAnonymous())
+			require.Equal(t, tc.user, principal.User)
+			require.Equal(t, tc.authMethod, principal.AuthMethod)
+			require.Equal(t, tc.anonymous, principal.IsAnonymous)
 		})
 	}
 }

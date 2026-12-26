@@ -3,18 +3,18 @@ package gateway
 import (
 	"context"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/internal/auth"
 	"github.com/yanet-platform/yanet2/controlplane/internal/auth/core"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 )
 
 // AuthService provides authentication introspection.
 type AuthService struct {
-	ynpb.UnimplementedAuthServiceServer
-
 	manager *auth.Manager
 }
 
@@ -31,9 +31,9 @@ func NewAuthService(manager *auth.Manager) *AuthService {
 // its metadata or the client certificate of its connection.
 func (m *AuthService) IntrospectToken(
 	ctx context.Context,
-	request *ynpb.IntrospectTokenRequest,
-) (*ynpb.IntrospectTokenResponse, error) {
-	credential := core.Credential{Token: request.GetToken()}
+	request *ynfb.IntrospectTokenRequest,
+) (*xgrpc.FlatBuffer[ynfb.IntrospectTokenResponse], error) {
+	credential := core.Credential{Token: string(request.Token())}
 	if credential.Token == "" {
 		credential = auth.ExtractCredential(ctx)
 	}
@@ -46,13 +46,16 @@ func (m *AuthService) IntrospectToken(
 		return nil, status.Errorf(codes.Unauthenticated, "authentication failed: %v", err)
 	}
 
-	return &ynpb.IntrospectTokenResponse{
-		Principal: &ynpb.Principal{
+	response := ynfb.IntrospectTokenResponseT{
+		Principal: &ynfb.PrincipalT{
 			User:        principal.User,
 			Groups:      principal.Groups,
 			AuthMethod:  principal.AuthMethod,
 			AuthTime:    principal.AuthTime.Unix(),
 			IsAnonymous: principal.IsAnonymous,
 		},
-	}, nil
+	}
+	builder := flatbuffers.NewBuilder(128)
+	builder.Finish(response.Pack(builder))
+	return xgrpc.TakeFlatBuffer[ynfb.IntrospectTokenResponse](builder), nil
 }

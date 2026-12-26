@@ -1,0 +1,24 @@
+namespace controlplane.ynfb.v1;
+
+rpc_service AuthService {
+  /// Report the identity authenticated by the supplied token or the call itself.
+  IntrospectToken(IntrospectTokenRequest):IntrospectTokenResponse;
+}
+
+table IntrospectTokenRequest {
+  /// An empty token uses the call's metadata or client certificate.
+  token:string;
+}
+
+table IntrospectTokenResponse {
+  principal:Principal;
+}
+
+table Principal {
+  user:string;
+  groups:[string];
+  auth_method:string;
+  /// Seconds since the Unix epoch.
+  auth_time:long;
+  is_anonymous:bool;
+}

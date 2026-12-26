@@ -2614,7 +2614,6 @@ dependencies = [
  "uuid",
  "yanet-cli-build",
  "yanet-cli-rpc",
- "yanet-ynpb",
 ]
 
 [[package]]
