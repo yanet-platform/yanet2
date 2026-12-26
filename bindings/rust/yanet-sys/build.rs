@@ -136,7 +136,7 @@ fn generate_bindings(flags: &CFlags, shim_dir: &Path, out: &Path) {
         .allowlist_type("packet_flag")
         .allowlist_type("rte_mbuf")
         // The C objects of a classifier, which the tree mirrors.
-        .allowlist_type("classify_attr_(line|net4|net6|port)")
+        .allowlist_type("classify_attr_(device|line|net4|net6|port)")
         .allowlist_type("rule_table")
         .allowlist_type("value_table")
         .allowlist_type("vline")

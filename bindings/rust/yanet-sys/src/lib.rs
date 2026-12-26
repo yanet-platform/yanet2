@@ -31,3 +31,8 @@ pub mod classify;
 pub mod common;
 pub mod counters;
 pub mod dp;
+
+/// The classifier indexes devices in the module's own namespace.
+trait Placement {
+    fn module_device(&self) -> u32;
+}

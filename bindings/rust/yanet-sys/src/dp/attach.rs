@@ -256,6 +256,12 @@ impl ModuleEctx {
     }
 
     #[inline]
+    pub fn module_device(&self) -> u32 {
+        let Self(ectx) = self;
+        ectx.module_device_id
+    }
+
+    #[inline]
     pub fn physical_port<'id>(
         &'id self,
         graph: Graph<'id>,

@@ -15,8 +15,11 @@
 //! every edge of the tree once, into a prepared tree of the same shape
 //! ([`RulesRef`], [`DecodeRef`]). The handler looks a packet's fields up
 //! through it, for one packet or a burst of them, with Rust ports of the C
-//! lookups over those layouts, as the LPM's is: no call into C. Classes never
-//! leave the tree. Table indices are checked in debug builds.
+//! lookups over those layouts, as the LPM's is: no call into C. Table indices
+//! are checked in debug builds.
+//!
+//! The device is fixed for a module placement. Its [`DeviceAttr`] is outside
+//! the packet tree: the prepare step can select a row once for all packets.
 //!
 //! A rule is known by its index in the ruleset. The first match is the rule
 //! of the lowest index, so the order of the ruleset is the precedence.
@@ -36,9 +39,9 @@ use yanet_shm::{
 
 pub use self::tree::{BURST, Decode, DecodeRef, Join, JoinRef, Node, NodeRef, Rules, RulesRef};
 use crate::{
-    bindings,
+    Placement, bindings,
     common::lpm::{Lpm, LpmRef},
-    dp::{PrepareCx, Refusal, VSlice},
+    dp::{CommitCx, Module, PrepareCx, Refusal, VSlice},
 };
 
 mod tree;
@@ -199,7 +202,7 @@ const _: fn(&bindings::vline) -> (*mut bindings::memory_context, u32, *mut u32) 
 const _: fn(&bindings::value_table) -> (*mut bindings::memory_context, u32, u32, &bindings::shm_vmap_desc) =
     |table| (table.memory_context, table.v_dim, table.h_dim, &table.values);
 
-// TCB: C-built classifier geometry and classes supplied by the sealed tree.
+// TCB: the control plane builds the tables and the classes they store.
 //
 // The resolving context keeps storage frozen. These private accessors rely on
 // built dimensions and offsets, not arbitrary caller-supplied metadata.
@@ -212,8 +215,8 @@ impl Line {
             .graph()
             .root()
             .rel(ptr::from_ref(&self.values).addr(), self.values.offset());
-        // SAFETY: the line's built length covers every class its node emits,
-        // checked above in debug builds.
+        // SAFETY: the line covers the sealed node's input domain. For a
+        // device the caller bounds the index by the nonzero line length.
         let word = unsafe { values.add(index as usize) };
         // SAFETY: the selected word is initialized and frozen for the call.
         unsafe { word.read() }
@@ -266,6 +269,29 @@ impl Net6Ref<'_> {
         }
         let column = lpm_value(&self.lo, lo);
         self.comb.get(value & !ROW_MARK, column)
+    }
+}
+
+/// Devices matched by the same set of rules share a class.
+#[repr(C)]
+pub struct DeviceAttr {
+    line: Line,
+}
+
+impl DeviceAttr {
+    /// Class of the device whose pipeline runs this module.
+    ///
+    /// The class belongs to this classifier. An unlinked device or one
+    /// outside the match table uses the first entry, not a fixed class.
+    /// Returns [`Refusal::INVALID`] for an empty table or a null values
+    /// pointer.
+    pub fn class<'p, M: Module>(&'p self, cx: &CommitCx<'p, M>) -> Result<u32, Refusal> {
+        let line = &self.line;
+        if line.size == 0 || line.values.offset() == 0 {
+            return Err(Refusal::INVALID);
+        }
+        let device = cx.module_device();
+        Ok(line.get(cx, if device < line.size { device } else { 0 }))
     }
 }
 
@@ -378,6 +404,7 @@ const _: () = {
     assert!(offset_of!(Net6Attr, hi) == offset_of!(bindings::classify_attr_net6, hi));
     assert!(offset_of!(Net6Attr, lo) == offset_of!(bindings::classify_attr_net6, lo));
     assert!(offset_of!(Net6Attr, comb) == offset_of!(bindings::classify_attr_net6, comb));
+    assert!(core::mem::offset_of!(DeviceAttr, line) == core::mem::offset_of!(bindings::classify_attr_device, line));
     assert!(offset_of!(PortAttr, line) == offset_of!(bindings::classify_attr_port, line));
     assert!(offset_of!(LineAttr, line) == offset_of!(bindings::classify_attr_line, line));
     type C = bindings::rule_table;
@@ -395,6 +422,7 @@ const _: () = {
 const _: fn(&bindings::classify_attr_net4) -> &bindings::lpm = |attr| &attr.lpm;
 const _: fn(&bindings::classify_attr_net6) -> (&bindings::lpm, &bindings::lpm, &bindings::value_table) =
     |attr| (&attr.hi, &attr.lo, &attr.comb);
+const _: fn(&bindings::classify_attr_device) -> &bindings::vline = |attr| &attr.line;
 const _: fn(&bindings::classify_attr_port) -> &bindings::vline = |attr| &attr.line;
 const _: fn(&bindings::classify_attr_line) -> &bindings::vline = |attr| &attr.line;
 const _: fn(&bindings::rule_table) -> (*mut bindings::memory_context, u32, u32, u32, &bindings::shm_vmap_desc) =
@@ -434,6 +462,7 @@ macro_rules! classifiers {
 classifiers! {
     Net4Attr: classify_attr_net4;
     Net6Attr: classify_attr_net6;
+    DeviceAttr: classify_attr_device;
     PortAttr: classify_attr_port;
     LineAttr: classify_attr_line;
     Joint: value_table;

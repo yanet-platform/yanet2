@@ -972,6 +972,12 @@ impl<'c, M: Module> CommitCx<'c, M> {
     }
 }
 
+impl<M: Module> crate::Placement for CommitCx<'_, M> {
+    fn module_device(&self) -> u32 {
+        self.ectx.module_device()
+    }
+}
+
 impl<'c, M: Module> Resolve<'c> for CommitCx<'c, M> {
     #[inline(always)]
     fn graph(&self) -> Graph<'c> {

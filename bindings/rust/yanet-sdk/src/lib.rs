@@ -169,8 +169,8 @@ pub use yanet_shm::{
 };
 pub use yanet_sys::{
     classify::{
-        BURST, Decode, DecodeRef, Join, JoinRef, LineAttr, Net4Attr, Net4Ref, Net6Attr, Net6Ref, Node, NodeRef,
-        PortAttr, Rule, Rules, RulesRef, results_min,
+        BURST, Decode, DecodeRef, DeviceAttr, Join, JoinRef, LineAttr, Net4Attr, Net4Ref, Net6Attr, Net6Ref, Node,
+        NodeRef, PortAttr, Rule, Rules, RulesRef, results_min,
     },
     common::{
         index::HashIndex,

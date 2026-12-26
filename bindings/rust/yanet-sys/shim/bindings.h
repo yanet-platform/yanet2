@@ -9,6 +9,7 @@
 #include <errno.h>
 
 #include "common/lpm.h"
+#include "lib/classify/classifiers/device.h"
 #include "lib/classify/classifiers/line.h"
 #include "lib/classify/classifiers/net4.h"
 #include "lib/classify/classifiers/net6.h"
