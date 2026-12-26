@@ -3,21 +3,112 @@
 package l3bshm
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"math"
 	"net/netip"
+	"os"
+	"runtime"
+	"strings"
 	"sync/atomic"
 	"unsafe"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/statemap"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
-// ReadSessions preserves v1's best-effort physical-slot listing.
+// ClockDomain distinguishes boots and Linux time namespaces.
+func ClockDomain() (string, error) {
+	namespace, err := os.Readlink("/proc/self/ns/time")
+	if err != nil {
+		return "", err
+	}
+	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return "", err
+	}
+	identity := strings.TrimSpace(string(boot))
+	if len(identity) != 36 || namespace == "" {
+		return "", fmt.Errorf("invalid Linux clock identity")
+	}
+	return "CLOCK_BOOTTIME:" + identity + ":" + namespace, nil
+}
+
+// MonotonicMillis counts time spent suspended, just like the workers.
+func MonotonicMillis() (uint64, error) {
+	var now unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_BOOTTIME, &now); err != nil {
+		return 0, err
+	}
+	if now.Sec < 0 || uint64(now.Sec) > (math.MaxUint64-999)/1000 {
+		return 0, fmt.Errorf("invalid monotonic time")
+	}
+	return uint64(now.Sec)*1000 + uint64(now.Nsec)/1_000_000, nil
+}
+
+var errSlotChanged = errors.New("session slot changed while reading")
+
+// ReadStableSlot gives a concurrent writer a bounded chance to finish.
 //
-// The caller holds service and table leases. Comparing two copies can detect
-// concurrent changes but does not guarantee a consistent record or snapshot.
-// Listing never rotates or frees layers.
+// The caller keeps the layer pinned across yields. A retry never consumes
+// another physical position in the page.
+func ReadStableSlot(ctx context.Context, layer *layout.Fwmap, slot uint32) (layout.L3sKey, layout.L3sValue, error) {
+	const attempts = 8
+	for attempt := 1; ; attempt++ {
+		key, value, err := ReadSlot(layer, slot)
+		if err != errSlotChanged || attempt == attempts {
+			return key, value, err
+		}
+		runtime.Gosched()
+		select {
+		case <-ctx.Done():
+			return layout.L3sKey{}, layout.L3sValue{}, ctx.Err()
+		default:
+		}
+	}
+}
+
+// ReadSlot copies a physical record under the sequence published by l3s_commit.
+//
+// The caller pins the generation. Never pin a writer lock across processes:
+// a reader exiting mid-copy must not strand workers.
+func ReadSlot(layer *layout.Fwmap, slot uint32) (layout.L3sKey, layout.L3sValue, error) {
+	var key layout.L3sKey
+	var value layout.L3sValue
+	if layer == nil || slot >= layer.IndexSize || uintptr(layer.KeySize) != unsafe.Sizeof(key) || uintptr(layer.ValueSize) != unsafe.Sizeof(value) || layer.KeysInChunk == 0 || layer.ValuesInChunk == 0 {
+		return key, value, fmt.Errorf("invalid L3B session geometry")
+	}
+	k, v := statemap.Key(layer, slot), statemap.Value(layer, slot)
+	if k == nil || v == nil || uintptr(k)%8 != 0 || uintptr(v)%8 != 0 {
+		return key, value, fmt.Errorf("invalid L3B session storage")
+	}
+	sequence := &(*layout.L3sValue)(v).Sequence
+	before := atomic.LoadUint64(sequence)
+	if before == 0 {
+		return key, value, nil
+	}
+	if before&1 == 0 {
+		loadWords(unsafe.Pointer(&key), k, unsafe.Sizeof(key))
+		loadWords(unsafe.Pointer(&value), v, unsafe.Offsetof(value.Sequence))
+		if before == atomic.LoadUint64(sequence) {
+			value.Sequence = before
+			return key, value, nil
+		}
+	}
+	return layout.L3sKey{}, layout.L3sValue{}, errSlotChanged
+}
+
+func loadWords(dst, src unsafe.Pointer, size uintptr) {
+	for offset := uintptr(0); offset < size; offset += 8 {
+		*(*uint64)(unsafe.Add(dst, offset)) = atomic.LoadUint64((*uint64)(unsafe.Add(src, offset)))
+	}
+}
+
+// ReadSessions pages over records while the caller holds service and table leases.
 func (m *VirtualService) ReadSessions(instance *zone.Instance, cursor uint64, limit uint32) ([]Session, uint64, uint64, error) {
 	if limit == 0 {
 		limit = 1
@@ -25,9 +116,9 @@ func (m *VirtualService) ReadSessions(instance *zone.Instance, cursor uint64, li
 	if m.object == nil {
 		return nil, 0, 0, fmt.Errorf("virtual service is freed")
 	}
-	now, ok := instance.CurrentTime()
-	if !ok {
-		return nil, 0, 0, fmt.Errorf("dataplane current time is unavailable")
+	now, err := MonotonicMillis()
+	if err != nil {
+		return nil, 0, 0, err
 	}
 	if cursor == ^uint64(0) {
 		return nil, 0, now, nil
@@ -40,15 +131,13 @@ func (m *VirtualService) ReadSessions(instance *zone.Instance, cursor uint64, li
 		if index < layerIndex {
 			continue
 		}
-		end := atomic.LoadUint32(&layer.KeyCursor)
+		end := min(layer.IndexSize, atomic.LoadUint32(&layer.KeyCursor))
 		for ; slot < end && uint32(len(sessions)) < limit; slot++ {
-			value := (*layout.L3sValue)(statemap.Value(layer, slot))
-			key := (*layout.L3sKey)(statemap.Key(layer, slot))
-			if key == nil || value == nil {
-				continue
+			firstKey, firstValue, err := ReadSlot(layer, slot)
+			if err != nil {
+				return nil, 0, 0, err
 			}
-			firstKey, firstValue := *key, *value
-			if firstKey != *key || firstValue != *value || firstValue.ExpiresAt <= now {
+			if firstValue.ExpiresAt <= now {
 				continue
 			}
 			source, validSource := sessionAddress(firstKey.Family, firstKey.SrcAddr)
@@ -56,7 +145,13 @@ func (m *VirtualService) ReadSessions(instance *zone.Instance, cursor uint64, li
 			if !validSource || !validReal {
 				continue
 			}
-			sessions = append(sessions, Session{SourceAddress: source, SourcePort: firstKey.SrcPort, RealAddress: real, ExpiresAt: firstValue.ExpiresAt})
+			vip, _ := sessionAddress(firstKey.Family, firstKey.DstAddr)
+			sessions = append(sessions, Session{
+				SourceAddress: source, SourcePort: firstKey.SrcPort, VIPAddress: vip, VIPPort: firstKey.DstPort,
+				Transport: firstKey.Transport, PortsPresent: firstKey.PortsPresent != 0,
+				RealAddress: real, RealPort: firstValue.Port, RealPortPresent: firstValue.PortPresent != 0,
+				RealIncarnation: firstValue.Incarnation, ExpiresAt: firstValue.ExpiresAt,
+			})
 		}
 		if uint32(len(sessions)) == limit {
 			return sessions, uint64(index)<<32 | uint64(slot), now, nil

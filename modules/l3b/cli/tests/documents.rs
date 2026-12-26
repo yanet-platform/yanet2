@@ -10,9 +10,6 @@ use std::{
 };
 
 use flatbuffers as _;
-use netip as _;
-use rules as _;
-use tabled as _;
 use tokio::{process::Command, time::timeout};
 use tonic::{
     Status,
@@ -69,12 +66,22 @@ async fn test_document_commands_reject_before_mutation_rpc() {
     fs::write(&config, "{}").unwrap();
 
     let commands = async {
-        let service = "key: {vip: 192.0.2.10}\nparent: {name: parent, incarnation: Cg==}\nreals: []\nscheduler: hash\n";
+        let service = "key: {vip: 192.0.2.10}\nparent: {name: parent, incarnation: Cg==}\nreals: {members: []}\nscheduler: hash\n";
         for (kind, command, method, valid) in [
             ("vs", "create", "CreateVirtualService", service),
             ("vs", "update", "UpdateVirtualService", service),
-            ("module-config", "create", "CreateModuleConfig", "bindings: []\n"),
-            ("module-config", "update", "UpdateModuleConfig", "bindings: []\n"),
+            (
+                "module-config",
+                "create",
+                "CreateModuleConfig",
+                "services: {members: []}\n",
+            ),
+            (
+                "module-config",
+                "update",
+                "UpdateModuleConfig",
+                "services: {members: []}\n",
+            ),
         ] {
             let identity = if command == "create" {
                 "--permit"
@@ -150,7 +157,7 @@ async fn test_invalid_documents_are_rejected_offline() {
     // A listener without a server makes any accidental connection wait or fail.
     let directory = tempfile::tempdir().unwrap();
     let file = directory.path().join("document.yaml");
-    for (kind, invalid) in [("vs", "reals: null\n"), ("module-config", "bindings: null\n")] {
+    for (kind, invalid) in [("vs", "reals: null\n"), ("module-config", "services: null\n")] {
         for document in ["future: null", invalid] {
             fs::write(&file, document).unwrap();
             let output = timeout(

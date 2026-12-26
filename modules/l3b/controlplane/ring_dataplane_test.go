@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/gopacket/gopacket"
@@ -21,6 +23,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 	moduleshm "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bshm"
 	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
@@ -31,10 +34,15 @@ import (
 // none reaches a real that only mixed ring words select; the run counts only
 // once replacement, drops and accepted packets were observed together.
 func Test_L3B_RingGoWriterAndCReader(t *testing.T) {
+	// Keep the writer runnable while the test waits for the C helper.
+	if runtime.GOMAXPROCS(0) == 1 {
+		defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(2))
+	}
+	t.Setenv("YANET_DATAPLANE_UT_YIELD_ON_CLOCK", "1")
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
 		CPMemory: uint64(128 * datasize.MB), DPMemory: uint64(64 * datasize.MB),
 		Devices: []string{"port0"}, DeviceTypes: []string{"plain"},
-		Modules: []string{"l3b", "forward"}, ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table"},
+		Modules: []string{"l3b", "forward"}, ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table", "l3b_ownership"},
 	})
 	owner, err := agent.Attach(dataplane.Instance(), "l3b", uint64(64*datasize.MB))
 	require.NoError(t, err)
@@ -51,11 +59,13 @@ func Test_L3B_RingGoWriterAndCReader(t *testing.T) {
 		address := netip.MustParseAddr(fmt.Sprintf("192.0.2.%d", index+1))
 		addresses = append(addresses, address)
 		config.RealServers = append(config.RealServers, objectshm.RealServer{
-			Type: objectshm.IPv4, DestinationAddress: address, SourceNet: xnetip.MustParseNetwork("198.51.100.0/24"),
+			EligibleUntilMs: ^uint64(0),
+			Type:            objectshm.IPv4, DestinationAddress: address, SourceNet: xnetip.MustParseNetwork("198.51.100.0/24"),
 		})
 	}
 	service, err := objectshm.NewVirtualService(owner, "ring", config, table)
 	require.NoError(t, err)
+	allowNativePackets(t, owner, service)
 	for index := range uint32(4) {
 		require.NoError(t, service.SetRealServerState(index, true))
 	}
@@ -101,11 +111,9 @@ func Test_L3B_RingGoWriterAndCReader(t *testing.T) {
 
 	// Each source address is unique, so session pins cannot bypass
 	// scheduling. The pool holds 1024 mbufs, so a round takes at most
-	// 512 frames. The schedule value is the link counter low bits, and
-	// every dispatched packet advances it, so this test tracks its own
-	// position N in the 2048-value cycle with whole rounds only.
+	// 512 frames. Only a coherent selection advances this worker's cursor.
 	const batchSize = 512
-	var dispatched uint64
+	var dispatched, position uint64
 	frames := func(count uint64) [][]byte {
 		result := make([][]byte, count)
 		for index := range result {
@@ -123,7 +131,7 @@ func Test_L3B_RingGoWriterAndCReader(t *testing.T) {
 		}
 		return result
 	}
-	runRound := func() (int, int) {
+	runRound := func(empty bool) (int, int) {
 		t.Helper()
 		batch := frames(batchSize)
 		before := nativeServiceCounts(t, owner.Instance, "ring")
@@ -134,7 +142,12 @@ func Test_L3B_RingGoWriterAndCReader(t *testing.T) {
 		require.EqualValues(t, batchSize, after["incoming"]-before["incoming"])
 		require.Equal(t, before["filter_rejected"], after["filter_rejected"])
 		require.Equal(t, before["real_disabled"], after["real_disabled"])
-		dropped := after["ring_empty"] - before["ring_empty"]
+		reason, excluded := "selector_failure", "ring_empty"
+		if empty {
+			reason, excluded = excluded, reason
+		}
+		require.Equal(t, before[excluded], after[excluded])
+		dropped := after[reason] - before[reason]
 		require.EqualValues(t, len(result.Drop), dropped)
 		var accepted uint64
 		for index := range 4 {
@@ -146,7 +159,7 @@ func Test_L3B_RingGoWriterAndCReader(t *testing.T) {
 			require.EqualValues(t, batchSize, dropped, "a round without output must drop everything")
 			return 0, int(dropped)
 		}
-		seen := map[uint64]bool{}
+		seen := map[uint64]string{}
 		targets := 0
 		for _, frame := range result.Output {
 			packet := gopacket.NewPacket(frame, layers.LayerTypeEthernet, gopacket.Default)
@@ -156,43 +169,33 @@ func Test_L3B_RingGoWriterAndCReader(t *testing.T) {
 			serial := binary.BigEndian.Uint64(udp.Payload)
 			require.Greater(t, serial, dispatched-batchSize)
 			require.LessOrEqual(t, serial, dispatched)
-			require.False(t, seen[serial], "duplicate packet %d", serial)
-			seen[serial] = true
-			// The link counter drives the schedule value: its low bits at
-			// this packet's dispatch equal the serial low bits. In the
-			// band 1536..2047 a stable ring of either shape can only pick
-			// real0 or real1; real2 or real3 proves mixed ring words.
-			if value := serial & 2047; value >= 1536 {
+			require.NotContains(t, seen, serial, "duplicate packet %d", serial)
+			seen[serial] = packet.NetworkLayer().NetworkFlow().Dst().String()
+		}
+		for serial := dispatched - batchSize + 1; serial <= dispatched; serial++ {
+			destination, ok := seen[serial]
+			if !ok {
+				continue
+			}
+			position++
+			first, second := ringA[position%uint64(len(ringA))], ringB[position%uint64(len(ringB))]
+			require.Contains(t, []string{addresses[first].String(), addresses[second].String()}, destination, "packet %d selection %d", serial, position)
+			if first == 0 && second == 1 {
 				targets++
-				destination := packet.NetworkLayer().NetworkFlow().Dst().String()
-				require.True(t,
-					destination == addresses[0].String() || destination == addresses[1].String(),
-					"packet %d value %d selected forbidden destination %s", serial, value, destination,
-				)
 			}
 		}
 		require.EqualValues(t, batchSize, int(dropped)+len(seen), "accepted and dropped packets must account for the batch")
 		return targets, int(dropped)
 	}
-	// alignPads spends whole rounds until the next round opens the
-	// forbidden-mixture band; a boundary value in the last pad is checked
-	// by runRound itself.
-	alignPads := func() {
-		t.Helper()
-		for (dispatched+1)&2047 < 1536 {
-			runRound()
-		}
-	}
-	targetRound := func() (int, int) {
-		t.Helper()
-		alignPads()
-		return runRound()
-	}
-	targetRound()
-	targetRound()
+	runRound(false)
+	runRound(false)
+	checkSelectorFailures(t, dataplane, service, table, ringA, position)
 	require.NoError(t, service.UpdateRing(nil))
-	targetRound()
+	runRound(true)
 	require.NoError(t, service.UpdateRing(ringA))
+	// Start at the first mixed-word band: drops cannot advance the cursor.
+	runRound(false)
+	require.EqualValues(t, 1536, position)
 
 	writerContext, cancelWriter := context.WithCancel(t.Context())
 	finished := make(chan error, 1)
@@ -216,10 +219,11 @@ func Test_L3B_RingGoWriterAndCReader(t *testing.T) {
 		finished <- fmt.Errorf("writer reached its update bound before overlap was observed")
 	}()
 	defer func() { cancelWriter(); require.NoError(t, <-finished) }()
+	require.Eventually(t, func() bool { return updates.Load() >= 2 }, time.Second, time.Millisecond)
 	witnesses, targetAccepts, totalDrops, rounds := 0, 0, 0, 0
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) && rounds < 64 {
-		targets, dropped := targetRound()
+		targets, dropped := runRound(false)
 		targetAccepts += targets
 		totalDrops += dropped
 		rounds++
@@ -234,4 +238,89 @@ func Test_L3B_RingGoWriterAndCReader(t *testing.T) {
 	require.Positive(t, updates.Load())
 	require.Positive(t, witnesses, "overlap not observed; this run is not protocol evidence")
 	require.Positive(t, targetAccepts)
+}
+
+// checkSelectorFailures injects one fault at a time before the concurrent writer starts.
+func checkSelectorFailures(t *testing.T, dataplane *nativetest.Dataplane, service *objectshm.VirtualService, table *objectshm.SessionTable, indexes []uint32, position uint64) {
+	t.Helper()
+	generation, err := dataplane.Instance().Pin()
+	require.NoError(t, err)
+	defer generation.Release()
+	positions := generation.NamedModulePositions("l3b", "test")
+	require.Len(t, positions, 1)
+	value := &(*layout.L3bVirtualServiceObject)(unsafe.Pointer(service.Object())).VirtualService
+	ring := &value.RealRing
+	cursor := (*layout.L3bSessionTableObject)(unsafe.Pointer(table.Object())).WorkerCursors.Get()
+	require.NotNil(t, cursor)
+	require.Positive(t, position)
+	require.Equal(t, position, atomic.LoadUint64(cursor))
+	type pair = [2]uint64
+	read := func(t *testing.T) map[string]pair {
+		t.Helper()
+		counts := map[string]pair{}
+		collect := func(prefix string, counters []zone.Counter) {
+			for _, counter := range counters {
+				for _, words := range counter.Values {
+					if len(words) == 2 {
+						counts[prefix+counter.Name] = pair{words[0], words[1]}
+					}
+				}
+			}
+		}
+		module, err := generation.ModuleCounters(positions[0], nil)
+		require.NoError(t, err)
+		collect("module/", module)
+		groups, err := generation.Counters([]zone.CounterTag{{Key: "object_name", Value: "ring"}, {Key: "kind", Value: "object"}})
+		require.NoError(t, err)
+		for _, group := range groups {
+			collect("vs/", group.Counters)
+		}
+		return counts
+	}
+	for idx, tc := range []struct{ name, reason string }{
+		{"empty", "ring_empty"},
+		{"odd", "selector_failure"},
+		{"invalid index", "selector_failure"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := read(t)
+			for _, prefix := range []string{"module/", "vs/"} {
+				require.Contains(t, want, prefix+"ring_empty")
+				require.Contains(t, want, prefix+"selector_failure")
+			}
+			for server := range value.RealServerCount {
+				require.Contains(t, want, fmt.Sprintf("vs/real/%d", server))
+			}
+			switch tc.name {
+			case "empty":
+				require.NoError(t, service.UpdateRing(nil))
+				defer func() { require.NoError(t, service.UpdateRing(indexes)) }()
+			case "odd":
+				sequence := atomic.LoadUint32(&ring.Sequence)
+				require.Zero(t, sequence&1)
+				defer atomic.StoreUint32(&ring.Sequence, sequence+2)
+				atomic.StoreUint32(&ring.Sequence, sequence+1)
+			case "invalid index":
+				// UpdateRing rejects invalid indexes, so alter just the next slot while idle.
+				entries := unsafe.Slice(ring.ServerIndexes.Get(), atomic.LoadUint32(&ring.Count))
+				slot := &entries[(position+1)%uint64(len(entries))]
+				original := atomic.LoadUint32(slot)
+				require.Less(t, original, value.RealServerCount)
+				defer atomic.StoreUint32(slot, original)
+				atomic.StoreUint32(slot, value.RealServerCount)
+			}
+			frame := nativeFrame(t, false, layers.IPProtocolUDP, "198.51.100.11", "192.0.2.100", uint16(20000+idx), 80)
+			result, err := dataplane.Round(0, 0, frame)
+			require.NoError(t, err)
+			require.Empty(t, result.Output)
+			require.Equal(t, [][]byte{frame}, result.Drop)
+			require.Equal(t, position, atomic.LoadUint64(cursor))
+			for _, metric := range []string{"module/rx", "module/drop", "module/" + tc.reason, "vs/incoming", "vs/drop", "vs/" + tc.reason} {
+				require.Contains(t, want, metric)
+				previous := want[metric]
+				want[metric] = pair{previous[0] + 1, previous[1] + uint64(len(frame))}
+			}
+			require.Equal(t, want, read(t))
+		})
+	}
 }

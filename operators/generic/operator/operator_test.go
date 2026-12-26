@@ -34,7 +34,7 @@ import (
 	dscpfb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpfb/v1"
 	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
 	fwstatefb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatefb/v1"
-	l3bfb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bfb/v1"
+	l3bfb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bfb/v2"
 	mirrorfb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorfb/v1"
 	nat64fb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64fb/v1"
 	pdumpfb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpfb/v1"
@@ -904,20 +904,22 @@ rules:
 	}
 }
 
-// Test_NewOperator_L3BNestedRules verifies that linked and external schemas
-// retain both network families and the service beside an unknown rule field.
+// Test_NewOperator_L3BNestedRules checks service bindings with either schema source.
 func Test_NewOperator_L3BNestedRules(t *testing.T) {
 	for _, source := range []string{"linked", "external"} {
 		t.Run(source, func(t *testing.T) {
 			path := writeModuleConfig(t, `
 config:
   name: l3b0
-  destination_filter_rules:
-    - net4s: [192.0.2.9/24]
-      net6s: ["2001:db8::1/64"]
-      proto_ranges: [{from: 1536, to: 1791}]
-      future: true
-      service: frontend
+  services:
+    members:
+      - service: {name: frontend, incarnation: [1, 2]}
+        membership_revision: [3, 4]
+        future: true
+  excluded_vips:
+    - address: [192, 0, 2, 1]
+    - address: [32, 1, 13, 184, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+expected_token: [5, 6]
 `)
 			gateway, endpoint := startPollingGateway(t)
 			config := decodeConfig(t, moduleInstance("l3b", l3bfb.L3bService_UpdateModuleConfig_FullMethodName, path))
@@ -940,16 +942,14 @@ config:
 			require.NoError(t, request.Validate())
 			module := request.Config(nil).UnPack()
 			require.Equal(t, "l3b0", module.Name)
-			require.Len(t, module.DestinationFilterRules, 1)
-			rule := module.DestinationFilterRules[0]
-			require.Equal(t, "frontend", rule.Service)
-			require.Len(t, rule.Net4s, 1)
-			require.Equal(t, uint32(0xc0000200), rule.Net4s[0].Addr.Addr)
-			require.Len(t, rule.Net6s, 1)
-			require.Equal(t, uint64(0x20010db800000000), rule.Net6s[0].Addr.Hi)
-			require.Len(t, rule.ProtoRanges, 1)
-			require.Equal(t, uint32(1536), rule.ProtoRanges[0].From)
-			require.Equal(t, uint32(1791), rule.ProtoRanges[0].To)
+			require.Len(t, module.Services.Members, 1)
+			link := module.Services.Members[0]
+			require.Equal(t, "frontend", link.Service.Name)
+			require.Equal(t, []byte{1, 2}, link.Service.Incarnation)
+			require.Equal(t, []byte{3, 4}, link.MembershipRevision)
+			require.Len(t, module.ExcludedVips, 2)
+			require.Equal(t, []byte{192, 0, 2, 1}, module.ExcludedVips[0].Address)
+			require.Equal(t, []byte{32, 1, 13, 184, 15: 1}, module.ExcludedVips[1].Address)
 		})
 	}
 }
@@ -1250,12 +1250,17 @@ func Test_NewOperator_UnrdupServices(t *testing.T) {
 		t.Run(source, func(t *testing.T) {
 			path := writeModuleConfig(t, `
 config:
-  source_v4: 10.0.0.1/30
-  source_v6: "2001:db8:a::1/96"
+  source_v4: 10.0.0.1/32
+  source_v6: "2001:db8:a::1/128"
   services:
     - vip: 192.0.2.1
+      ingress: port0
+      module_incarnation: [1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]
+      fanout_rate: 1
+      fanout_burst: 2
+      locals: []
       peers: [10.0.0.10, "2001:db8:b::11"]
-      endpoints: [{port: 443, protocol: PROTOCOL_TCP}, {port: 53, protocol: 2}]
+      endpoints: [{port: 443, vs_incarnation: [1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1], protocol: PROTOCOL_TCP}, {port: 53, vs_incarnation: [1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1], protocol: 2}]
 `)
 			gateway, endpoint := startPollingGateway(t)
 			config := decodeConfig(t, moduleInstance("unrdup", unrdupfb.UnrdupService_UpdateConfig_FullMethodName, path))
@@ -1278,8 +1283,8 @@ config:
 			require.Equal(t, "unrdup0", string(request.Name()))
 			settings, err := unrdupfb.ReadConfig(request.Config(nil))
 			require.NoError(t, err)
-			require.Equal(t, "10.0.0.0/30", settings.SourceV4.String())
-			require.Equal(t, "2001:db8:a::/96", settings.SourceV6.String())
+			require.Equal(t, "10.0.0.1/32", settings.SourceV4.String())
+			require.Equal(t, "2001:db8:a::1/128", settings.SourceV6.String())
 			require.Len(t, settings.Services, 1)
 			service := settings.Services[0]
 			require.Equal(t, netip.MustParseAddr("192.0.2.1"), service.VIP)
@@ -1287,7 +1292,7 @@ config:
 				netip.MustParseAddr("10.0.0.10"), netip.MustParseAddr("2001:db8:b::11"),
 			}, service.Peers)
 			require.Equal(t, []*unrdupfb.EndpointT{
-				{Port: 443, Protocol: unrdupfb.ProtocolPROTOCOL_TCP}, {Port: 53, Protocol: unrdupfb.ProtocolPROTOCOL_UDP},
+				{VsIncarnation: []byte{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}, Port: 443, Protocol: unrdupfb.ProtocolPROTOCOL_TCP}, {VsIncarnation: []byte{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}, Port: 53, Protocol: unrdupfb.ProtocolPROTOCOL_UDP},
 			}, request.Config(nil).UnPack().Services[0].Endpoints)
 		})
 	}

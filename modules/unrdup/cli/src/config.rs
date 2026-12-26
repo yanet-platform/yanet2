@@ -1,33 +1,122 @@
-//! Parse module documents and render borrowed services in the CLI's YAML form.
+//! Parse module documents and render services in the CLI's YAML form.
 
-use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::path::Path;
+use core::{
+    fmt::{self, Display, Formatter},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    num::{NonZeroU16, NonZeroU32},
+    str::FromStr,
+};
+use std::{collections::HashSet, path::Path};
 
 use flatbuffers::{FlatBufferBuilder, WIPOffset};
 use netip::{Ipv4Network, Ipv6Network};
-use serde::{
-    Deserialize, Deserializer, Serialize, Serializer, de,
-    ser::{self, SerializeSeq},
-};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
 use ync::{rpc::FlatRequest, yaml};
 
 use crate::{fb, net};
 
-pub fn load(path: &Path, name: &str) -> Result<FlatRequest<fb::UpdateConfigRequest<'static>>, yaml::Error> {
-    let config: Config = yaml::load(path)?;
-    Ok(config.pack(name))
+/// A nonzero revision or incarnation, printed as 64 hexadecimal digits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Identity([u8; 32]);
+
+impl TryFrom<&[u8]> for Identity {
+    type Error = &'static str;
+
+    fn try_from(value: &[u8]) -> Result<Self, Self::Error> {
+        let bytes: [u8; 32] = value.try_into().map_err(|_| "expected exactly 32 bytes")?;
+        if bytes == [0; 32] {
+            return Err("expected a nonzero 32-byte value");
+        }
+        Ok(Self(bytes))
+    }
+}
+
+impl Identity {
+    pub fn bytes(self) -> [u8; 32] {
+        self.0
+    }
+}
+impl FromStr for Identity {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        const INVALID: &str = "expected exactly 64 hexadecimal digits";
+        if text.len() != 64 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(INVALID);
+        }
+        let mut bytes = [0; 32];
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).map_err(|_| INVALID)?;
+        }
+        Self::try_from(bytes.as_slice())
+    }
+}
+
+impl Display for Identity {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> Result<(), fmt::Error> {
+        let Self(bytes) = self;
+        for byte in bytes {
+            write!(formatter, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+impl Serialize for Identity {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Identity {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        String::deserialize(deserializer)?.parse().map_err(de::Error::custom)
+    }
+}
+
+pub fn load(
+    path: &Path,
+    name: &str,
+    revision: Option<Identity>,
+) -> Result<FlatRequest<fb::UpdateConfigRequest<'static>>, String> {
+    let config: Config = yaml::load(path).map_err(|e| e.to_string())?;
+    config.validate()?;
+    Ok(config.pack(name, revision))
 }
 
 #[derive(Debug, PartialEq, Deserialize, Serialize)]
-struct Config<Services = Vec<Service>> {
+#[serde(deny_unknown_fields)]
+pub struct Config {
     source_v4: Option<net::IPv4Network>,
     source_v6: Option<net::IPv6Network>,
     #[serde(default)]
-    services: Services,
+    services: Vec<Service>,
 }
 
 impl Config {
-    fn pack(&self, name: &str) -> FlatRequest<fb::UpdateConfigRequest<'static>> {
+    pub fn validate(&self) -> Result<(), String> {
+        for (index, service) in self.services.iter().enumerate() {
+            if service.ingress.is_empty() || service.endpoints.is_empty() {
+                return Err(format!(
+                    "services[{index}]: ingress and at least one endpoint are required"
+                ));
+            }
+            let mut seen = HashSet::new();
+            for endpoint in &service.endpoints {
+                if !seen.insert((endpoint.port, endpoint.proto)) {
+                    return Err(format!("services[{index}]: duplicate port and protocol"));
+                }
+            }
+        }
+        Ok(())
+    }
+    fn pack(&self, name: &str, revision: Option<Identity>) -> FlatRequest<fb::UpdateConfigRequest<'static>> {
         let mut builder = FlatBufferBuilder::new();
         let name = Some(builder.create_string(name));
         let mut peers = Vec::new();
@@ -42,16 +131,32 @@ impl Config {
             services: Some(builder.create_vector(&services)),
         };
         let config = Some(fb::Config::create(&mut builder, &args));
-        let root = fb::UpdateConfigRequest::create(&mut builder, &fb::UpdateConfigRequestArgs { name, config });
+        let expected_revision = revision.map(|id| builder.create_vector(&id.0));
+        let root = fb::UpdateConfigRequest::create(
+            &mut builder,
+            &fb::UpdateConfigRequestArgs { name, config, expected_revision },
+        );
         FlatRequest::finish(builder, root)
     }
 }
 
 #[derive(Debug, PartialEq, Deserialize, Serialize)]
-struct Service<Peers = Vec<IpAddr>, Endpoints = Vec<Endpoint>> {
+#[serde(deny_unknown_fields)]
+struct Service {
     vip: IpAddr,
-    peers: Peers,
-    endpoints: Endpoints,
+    module_incarnation: Identity,
+    ingress: String,
+    #[serde(deserialize_with = "membership")]
+    peers: Vec<IpAddr>,
+    #[serde(deserialize_with = "membership")]
+    locals: Vec<IpAddr>,
+    fanout_rate: NonZeroU32,
+    fanout_burst: NonZeroU32,
+    endpoints: Vec<Endpoint>,
+}
+// serde_yaml otherwise accepts a null sequence as an empty membership.
+fn membership<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<IpAddr>, D::Error> {
+    Option::<Vec<IpAddr>>::deserialize(input)?.ok_or_else(|| serde::de::Error::custom("expected an address list"))
 }
 
 impl Service {
@@ -62,43 +167,66 @@ impl Service {
     ) -> WIPOffset<fb::Service<'a>> {
         peers.clear();
         peers.extend(self.peers.iter().map(|&address| pack_address(builder, address)));
+        let peers_offset = builder.create_vector(peers);
+        peers.clear();
+        peers.extend(self.locals.iter().map(|&address| pack_address(builder, address)));
+        let endpoints: Vec<_> = self.endpoints.iter().map(|e| e.pack(builder)).collect();
         let args = fb::ServiceArgs {
+            module_incarnation: Some(builder.create_vector(&self.module_incarnation.0)),
+            ingress: Some(builder.create_string(&self.ingress)),
+            fanout_rate: self.fanout_rate.get(),
+            fanout_burst: self.fanout_burst.get(),
+            peers: Some(peers_offset),
             vip: Some(pack_address(builder, self.vip)),
-            peers: Some(builder.create_vector(peers)),
-            endpoints: Some(builder.create_vector_from_iter(self.endpoints.iter().copied().map(fb::Endpoint::from))),
+            locals: Some(builder.create_vector(peers)),
+            endpoints: Some(builder.create_vector(&endpoints)),
         };
         fb::Service::create(builder, &args)
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Endpoint {
-    port: u16,
+    port: NonZeroU16,
+    vs_incarnation: Identity,
     proto: Transport,
 }
 
-impl From<Endpoint> for fb::Endpoint {
-    fn from(endpoint: Endpoint) -> Self {
-        let protocol = match endpoint.proto {
+impl Endpoint {
+    fn pack<'a>(&self, builder: &mut FlatBufferBuilder<'a>) -> WIPOffset<fb::Endpoint<'a>> {
+        let protocol = match self.proto {
             Transport::Tcp => fb::Protocol::PROTOCOL_TCP,
             Transport::Udp => fb::Protocol::PROTOCOL_UDP,
         };
-        Self::new(u32::from(endpoint.port), protocol)
+        let vs_incarnation = Some(builder.create_vector(&self.vs_incarnation.0));
+        fb::Endpoint::create(
+            builder,
+            &fb::EndpointArgs {
+                port: self.port.get().into(),
+                protocol,
+                vs_incarnation,
+            },
+        )
     }
 }
 
-impl TryFrom<&fb::Endpoint> for Endpoint {
+impl TryFrom<fb::Endpoint<'_>> for Endpoint {
     type Error = &'static str;
 
-    fn try_from(endpoint: &fb::Endpoint) -> Result<Self, Self::Error> {
+    fn try_from(endpoint: fb::Endpoint<'_>) -> Result<Self, Self::Error> {
         Ok(Self {
-            port: u16::try_from(endpoint.port()).map_err(|_| "endpoint port exceeds 65535")?,
+            port: u16::try_from(endpoint.port())
+                .ok()
+                .and_then(NonZeroU16::new)
+                .ok_or("invalid port")?,
+            vs_incarnation: Identity::try_from(endpoint.vs_incarnation().unwrap_or_default().bytes())?,
             proto: Transport::try_from(endpoint.protocol())?,
         })
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Transport {
     Tcp,
@@ -199,53 +327,42 @@ impl Serialize for net::IPv6Network {
     }
 }
 
-/// Check the sizes and discriminants the wire verifier leaves to the
-/// application before handing the result to the infallible output backend.
-pub fn validate(config: fb::Config<'_>) -> Result<(), &'static str> {
-    for service in config.services().unwrap_or_default() {
-        let vip = service.vip().ok_or("service carries no vip")?;
-        for address in core::iter::once(vip).chain(service.peers().unwrap_or_default()) {
-            if !matches!(address.addr().unwrap_or_default().len(), 4 | 16) {
-                return Err("expected four or sixteen IP address octets");
-            }
+impl TryFrom<fb::Config<'_>> for Config {
+    type Error = &'static str;
+    fn try_from(config: fb::Config<'_>) -> Result<Self, Self::Error> {
+        let mut services = Vec::new();
+        for service in config.services().unwrap_or_default() {
+            services.push(Service {
+                vip: IpAddr::try_from(service.vip().ok_or("missing vip")?)?,
+                module_incarnation: Identity::try_from(service.module_incarnation().unwrap_or_default().bytes())?,
+                ingress: service.ingress().ok_or("missing ingress")?.into(),
+                fanout_rate: NonZeroU32::new(service.fanout_rate()).ok_or("invalid rate")?,
+                fanout_burst: NonZeroU32::new(service.fanout_burst()).ok_or("invalid burst")?,
+                peers: service
+                    .peers()
+                    .ok_or("missing peers")?
+                    .iter()
+                    .map(IpAddr::try_from)
+                    .collect::<Result<_, _>>()?,
+                locals: service
+                    .locals()
+                    .ok_or("missing locals")?
+                    .iter()
+                    .map(IpAddr::try_from)
+                    .collect::<Result<_, _>>()?,
+                endpoints: service
+                    .endpoints()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(Endpoint::try_from)
+                    .collect::<Result<_, _>>()?,
+            });
         }
-        for endpoint in service.endpoints().unwrap_or_default() {
-            Endpoint::try_from(endpoint)?;
-        }
-    }
-    Ok(())
-}
-
-// The YAML document names transports while JSON keeps their wire numbers.
-// Serialize both nested lists lazily from the verified response.
-pub fn yaml(config: fb::Config<'_>) -> impl Serialize {
-    Config {
-        source_v4: config.source_v4().copied(),
-        source_v6: config.source_v6().copied(),
-        services: Sequence(config.services().unwrap_or_default().iter().map(|service| {
-            Ok(Service {
-                vip: IpAddr::try_from(service.vip().ok_or("service carries no vip")?)?,
-                peers: service.peers().unwrap_or_default(),
-                endpoints: Sequence(service.endpoints().unwrap_or_default().iter().map(Endpoint::try_from)),
-            })
-        })),
-    }
-}
-
-struct Sequence<I>(I);
-
-impl<I, T> Serialize for Sequence<I>
-where
-    I: ExactSizeIterator<Item = Result<T, &'static str>> + Clone,
-    T: Serialize,
-{
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let Self(items) = self;
-        let mut sequence = serializer.serialize_seq(Some(items.len()))?;
-        for item in items.clone() {
-            sequence.serialize_element(&item.map_err(ser::Error::custom)?)?;
-        }
-        sequence.end()
+        Ok(Self {
+            source_v4: config.source_v4().copied(),
+            source_v6: config.source_v6().copied(),
+            services,
+        })
     }
 }
 
@@ -267,20 +384,30 @@ source_v4: 10.0.0.1/30
 source_v6: "2001:db8:a::1/96"
 services:
   - vip: 192.0.2.1
+    module_incarnation: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    ingress: port0
+    locals: []
+    fanout_rate: 3
+    fanout_burst: 2
     peers: [10.0.0.10, "2001:db8:b::11"]
-    endpoints: [{port: 443, proto: tcp}, {port: 53, proto: udp}]
+    endpoints: [{port: 443, proto: tcp, vs_incarnation: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}, {port: 53, proto: udp, vs_incarnation: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}]
   - vip: "2001:db8::1"
+    module_incarnation: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    ingress: port0
+    locals: []
+    fanout_rate: 3
+    fanout_burst: 2
     peers: ["::ffff:10.0.0.10"]
-    endpoints: [{port: 65535, proto: udp}]
+    endpoints: [{port: 65535, proto: udp, vs_incarnation: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}]
 "#,
         )
         .unwrap();
-        let bytes = FlatRequest::encode_request(Request::new(config.pack("edge"))).into_inner();
-        let response = flatbuffers::root::<fb::ShowConfigResponse>(&bytes).unwrap();
+        let bytes = FlatRequest::encode_request(Request::new(config.pack("edge", None))).into_inner();
+        let response = flatbuffers::root::<fb::UpdateConfigRequest>(&bytes).unwrap();
         assert_eq!(Some("edge"), response.name());
         let shown = response.config().unwrap();
-        validate(shown).unwrap();
-        let text = serde_yaml::to_string(&yaml(shown)).unwrap();
+        assert!(response.expected_revision().is_none());
+        let text = serde_yaml::to_string(&Config::try_from(shown).unwrap()).unwrap();
         assert_eq!(config, serde_yaml::from_str::<Config>(&text).unwrap());
         let document: serde_yaml::Value = serde_yaml::from_str(&text).unwrap();
         assert_eq!(Some("tcp"), document["services"][0]["endpoints"][0]["proto"].as_str());
@@ -291,7 +418,7 @@ services:
         assert_eq!(json!("192.0.2.1"), value["services"][0]["vip"]);
         assert_eq!(json!(["10.0.0.10", "2001:db8:b::11"]), value["services"][0]["peers"]);
         assert_eq!(
-            json!([{"port":443,"protocol":1},{"port":53,"protocol":2}]),
+            json!([{"port":443,"protocol":1,"vs_incarnation":vec![204;32]},{"port":53,"protocol":2,"vs_incarnation":vec![204;32]}]),
             value["services"][0]["endpoints"]
         );
     }
@@ -299,12 +426,12 @@ services:
     #[test]
     fn test_empty_config_keeps_both_sources_absent() {
         let config: Config = serde_yaml::from_str("{}").unwrap();
-        let bytes = FlatRequest::encode_request(Request::new(config.pack("clear"))).into_inner();
-        let shown = flatbuffers::root::<fb::ShowConfigResponse>(&bytes)
+        let bytes = FlatRequest::encode_request(Request::new(config.pack("clear", None))).into_inner();
+        let shown = flatbuffers::root::<fb::UpdateConfigRequest>(&bytes)
             .unwrap()
             .config()
             .unwrap();
-        let text = serde_yaml::to_string(&yaml(shown)).unwrap();
+        let text = serde_yaml::to_string(&Config::try_from(shown).unwrap()).unwrap();
         assert_eq!(config, serde_yaml::from_str::<Config>(&text).unwrap());
         assert_eq!(
             json!({"source_v4":null,"source_v6":null,"services":[]}),
@@ -323,14 +450,15 @@ services:
             "port: 53\nprotocol: 2",
             "port: 53\nproto: 2",
         ] {
-            assert_matches!(serde_yaml::from_str::<Endpoint>(text), Err(_));
+            let text = format!("{text}\nvs_incarnation: '{}'", "aa".repeat(32));
+            assert_matches!(serde_yaml::from_str::<Endpoint>(&text), Err(_));
         }
     }
 
     #[test]
     fn test_invalid_response_values_cannot_be_rendered_as_valid_endpoints() {
         for protocol in [fb::Protocol::PROTOCOL_UNSPECIFIED, fb::Protocol(-1)] {
-            assert_matches!(Endpoint::try_from(&fb::Endpoint::new(443, protocol)), Err(_));
+            assert_matches!(Transport::try_from(protocol), Err(_));
         }
         let mut builder = FlatBufferBuilder::new();
         let addr = Some(builder.create_vector(&[1_u8, 2, 3]));

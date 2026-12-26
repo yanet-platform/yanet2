@@ -22,6 +22,8 @@ struct unrdup_peer {
 struct unrdup_endpoint {
 	uint64_t service_idx;
 	uint32_t proto_mask;
+	uint8_t tcp_incarnation[32];
+	uint8_t udp_incarnation[32];
 };
 
 // Endpoint classifier of the IPv4 family: the source address and the source
@@ -44,6 +46,17 @@ struct unrdup_classifier_ip6 {
 struct unrdup_service {
 	uint64_t peer_count;
 	struct unrdup_peer *peers;
+	uint8_t incarnation[32];
+	uint8_t module_incarnation[32];
+	uint64_t local_count;
+	struct unrdup_peer *locals;
+	uint64_t ingress;
+	uint32_t fanout_rate;
+	uint32_t fanout_burst;
+	uint32_t locked;
+	uint32_t active;
+	uint64_t credit;
+	uint64_t last_ms;
 };
 
 // An all-zero source leaves that family unconfigured and skips its peers.
@@ -77,4 +90,28 @@ struct unrdup_module_config {
 	uint64_t unserved_counter_id;
 	uint64_t misaddressed_counter_id;
 	uint64_t malformed_counter_id;
+	uint64_t unprovable;
+	uint64_t ambiguous;
+	uint64_t stale;
+	uint64_t owned;
+	uint64_t not_owned;
+	uint64_t indeterminate;
+	uint64_t clone_miss;
+	uint64_t not_ready;
+	uint64_t exhausted;
+	uint64_t untrusted;
+	uint64_t budget_unavailable;
+	uint64_t above_burst;
+	uint64_t unsupported_icmp;
+	uint64_t bad_ipv4_checksum;
+	uint64_t bad_icmp4_checksum;
+	uint64_t bad_icmp6_checksum;
+	uint64_t malformed_quote;
+	uint64_t quote_fragment;
+	uint64_t quote_ports;
+	uint8_t revision[32];
+	uint8_t clock_domain[32];
+	uint64_t export_size;
+	uint8_t *accepted_export;
+	uint8_t bound;
 };

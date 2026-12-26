@@ -8,6 +8,7 @@
 package modulebase
 
 import (
+	"context"
 	"time"
 
 	"go.uber.org/zap"
@@ -90,10 +91,15 @@ type Base struct {
 // The module publishes through the native agent. The returned base
 // carries a logger scoped to the module.
 func NewNativeBase(cfg agent.AttachConfig, name, endpoint string, options ...Option) (*Base, error) {
+	return NewNativeBaseContext(context.Background(), cfg, name, endpoint, options...)
+}
+
+// NewNativeBaseContext observes cancellation while waiting for storage and registering the agent.
+func NewNativeBaseContext(ctx context.Context, cfg agent.AttachConfig, name, endpoint string, options ...Option) (*Base, error) {
 	opts := moduleOptions(name, options)
 	log := opts.Log
 
-	native, err := attachNative(cfg, name, opts.ReadyDeadline, log)
+	native, err := attachNative(ctx, cfg, name, opts.ReadyDeadline, log)
 	if err != nil {
 		return nil, err
 	}

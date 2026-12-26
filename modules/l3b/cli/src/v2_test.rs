@@ -65,6 +65,7 @@ parent:
   name: parent
   incarnation: Cgs=
 reals:
+  members:
   - destination: 10.0.0.1
     port: 8080
     initial_weight: 100
@@ -113,10 +114,10 @@ fn test_service_document_keeps_absent_optionals_absent() {
 key:
   vip: 2001:db8::1
 parent: {name: parent, incarnation: Cg==}
-reals: []
+reals: {members: []}
 session_timeouts: {}
 ";
-    let omitted = minimal.replace("reals: []\n", "");
+    let omitted = minimal.replace("reals: {members: []}\n", "");
     assert!(document::parse::<VirtualServiceDocument>(&omitted, false).is_err());
     let (parsed, _) = document::parse::<VirtualServiceDocument>(minimal, false).unwrap();
     let raw = service_bytes(&parsed, "vs-b");
@@ -140,11 +141,12 @@ fn test_service_document_rejects_unknown_field_in_strict_mode() {
 #[test]
 fn test_module_document_maps_bindings() {
     let document = "\
-bindings:
-  - name: vs-a
-    incarnation: Cgs=
-  - name: vs-b
-    incarnation: DA==
+services:
+  members:
+  - service: {name: vs-a, incarnation: Cgs=}
+    membership_revision: AQ==
+  - service: {name: vs-b, incarnation: DA==}
+    membership_revision: AQ==
 metadata: fixture
 ";
     let (parsed, _) = document::parse::<ModuleConfigDocument>(document, false).unwrap();
@@ -152,9 +154,9 @@ metadata: fixture
     let message = flatbuffers::root::<fb::ModuleConfig>(&raw).unwrap();
 
     assert_eq!(message.name(), Some("module-a"));
-    let members = message.bindings().unwrap().members().unwrap();
+    let members = message.services().unwrap().members().unwrap();
     assert_eq!(members.len(), 2);
-    assert_eq!(bytes(members.get(1).incarnation()), &[0x0c]);
+    assert_eq!(bytes(members.get(1).service().unwrap().incarnation()), &[0x0c]);
     assert_eq!(message.metadata(), Some("fixture"));
 }
 
@@ -175,14 +177,7 @@ targets:
         "Cg=="
     );
 
-    let weight = "\
-targets:
-  - real: {destination: 10.0.0.1, incarnation: Cw==}
-    weight: 0
-";
-    let (parsed, _) = document::parse::<WeightTargetsDocument>(weight, false).unwrap();
-    assert_eq!(parsed.targets[0].weight, 0);
-    assert_eq!(parsed.targets[0].real.port, None);
+    assert!(document::parse::<StateTargetsDocument>(&state.replace("enabled: false", "weight: 0"), true).is_err());
 }
 
 #[test]
@@ -245,6 +240,7 @@ parent:
   name: parent
   incarnation: Cgs=
 reals:
+  members:
   - destination: 10.0.0.1
     port: 8080
     initial_weight: 100
@@ -296,11 +292,12 @@ fn test_virtual_service_descriptor_round_trips_through_update_input() {
 #[test]
 fn test_module_config_descriptor_round_trips_through_update_input() {
     const DOCUMENT: &str = "\
-bindings:
-  - name: a
-    incarnation: Cg==
-  - name: b
-    incarnation: Cw==
+services:
+  members:
+  - service: {name: a, incarnation: Cg==}
+    membership_revision: AQ==
+  - service: {name: b, incarnation: Cw==}
+    membership_revision: AQ==
 metadata: fixture
 ";
     let (parsed, _) = document::parse::<ModuleConfigDocument>(DOCUMENT, false).unwrap();
@@ -355,18 +352,8 @@ fn test_v2_surface_groups_operations_under_their_object() {
             "update-real-server-state",
         ),
         (
-            &[
-                "v2",
-                "vs",
-                "set-real-weight",
-                "--name",
-                "vs-a",
-                "--expected-token",
-                "AA==",
-                "--file",
-                "f.yaml",
-            ],
-            "update-real-server-weight",
+            &["v2", "vs", "retire", "--name", "vs-a", "--expected-token", "AA=="],
+            "retire-virtual-service",
         ),
         (
             &[
@@ -533,8 +520,7 @@ fn test_references_reject_a_null_identity() {
     let error = document::parse::<StateTargetsDocument>(targets, true).unwrap_err();
     assert!(error.contains("a required string must not be null"), "{error}");
 
-    let text =
-        "key:\n  vip: 10.0.0.1\nparent:\n  name: \"null\"\n  incarnation: AA==\nreals: []\nsession_timeouts: {}\n";
+    let text = "key:\n  vip: 10.0.0.1\nparent:\n  name: \"null\"\n  incarnation: AA==\nreals: {members: []}\nsession_timeouts: {}\n";
     let (parsed, warnings) = document::parse::<VirtualServiceDocument>(text, true).unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!(parsed.parent.name, "null");
@@ -561,8 +547,7 @@ fn test_references_reject_a_number_and_a_boolean() {
     assert!(error.contains("real.incarnation: invalid type"), "{error}");
 
     // A quoted number is a name, as a quoted null is.
-    let text =
-        "key:\n  vip: 10.0.0.1\nparent:\n  name: \"123\"\n  incarnation: AA==\nreals: []\nsession_timeouts: {}\n";
+    let text = "key:\n  vip: 10.0.0.1\nparent:\n  name: \"123\"\n  incarnation: AA==\nreals: {members: []}\nsession_timeouts: {}\n";
     let (parsed, warnings) = document::parse::<VirtualServiceDocument>(text, true).unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!("123", parsed.parent.name);
@@ -614,7 +599,11 @@ fn test_an_explicitly_empty_cursor_is_refused() {
 fn test_a_response_without_a_page_is_an_error() {
     // `output::empty` is suppressed off a terminal and under `--format json`,
     // so a missing page would otherwise exit zero with nothing on any channel.
-    assert!(inventory(None, None).unwrap_err().contains("carries no page"));
+    assert!(
+        inventory(None, fb::Kind::Service, None)
+            .unwrap_err()
+            .contains("carries no page")
+    );
     assert!(sessions(None, "vs0").unwrap_err().contains("carries no page"));
     assert!(
         virtual_service_status(None, "vs0", None)
@@ -628,7 +617,7 @@ fn test_a_response_without_a_page_is_an_error() {
 fn test_timeouts_container_absent_null_or_empty_means_defaults() {
     // F18: absent, null and `{}` all mean every child absent, and an explicit
     // zero is a value rather than an absence.
-    let head = "key:\n  vip: 10.0.0.1\nparent: {name: parent, incarnation: Cg==}\nreals: []\n";
+    let head = "key:\n  vip: 10.0.0.1\nparent: {name: parent, incarnation: Cg==}\nreals: {members: []}\n";
     for body in ["", "session_timeouts: null\n", "session_timeouts: {}\n"] {
         let text = format!("{head}{body}");
         let (parsed, warnings) =
@@ -679,7 +668,7 @@ fn test_timeouts_container_absent_null_or_empty_means_defaults() {
 fn test_module_config_document_has_no_session_timeouts() {
     // A v2 module-config document has no such field, so a strict write input
     // rejects it instead of accepting a document that means something else.
-    let text = "bindings: []\nsession_timeouts: {}\n";
+    let text = "services: {members: []}\nsession_timeouts: {}\n";
     let error = document::parse::<ModuleConfigDocument>(text, true).unwrap_err();
     assert!(error.contains("session_timeouts"), "{error}");
 }
@@ -700,7 +689,7 @@ fn test_metadata_rejects_a_boolean_and_a_number() {
                 "{scalar}: {error}"
             );
         }
-        let text = format!("bindings: []\nmetadata: {scalar}\n");
+        let text = format!("services: {{members: []}}\nmetadata: {scalar}\n");
         let error = document::parse::<ModuleConfigDocument>(&text, true).unwrap_err();
         assert!(
             error.contains("metadata") && error.contains("invalid type"),
@@ -723,7 +712,7 @@ fn test_metadata_null_empty_and_quoted_number_are_valid() {
         let (parsed, _) = document::parse::<VirtualServiceDocument>(&text, true).unwrap();
         assert_eq!(expected, parsed.reals[0].metadata.as_deref(), "real {scalar}");
 
-        let text = format!("bindings: []\nmetadata: {scalar}\n");
+        let text = format!("services: {{members: []}}\nmetadata: {scalar}\n");
         let (parsed, _) = document::parse::<ModuleConfigDocument>(&text, true).unwrap();
         assert_eq!(expected, parsed.metadata.as_deref(), "module config {scalar}");
     }
@@ -1049,7 +1038,19 @@ fn test_inventory_and_requested_object_identities() {
         let mut b = FlatBufferBuilder::new();
         let first = object_ref(&mut b, "first", &[1]);
         let second = object_ref(&mut b, name, incarnation);
+        let token = Some(b.create_vector(&[1u8]));
+        let [first, second] = [first, second].map(|r| {
+            fb::ObjectSummary::create(
+                &mut b,
+                &fb::ObjectSummaryArgs {
+                    ref_: Some(r),
+                    token,
+                    ..Default::default()
+                },
+            )
+        });
         let args = fb::InventoryPageArgs {
+            membership_revision: token,
             members: Some(b.create_vector(&[first, second])),
             complete: true,
             next_cursor: None,
@@ -1057,7 +1058,7 @@ fn test_inventory_and_requested_object_identities() {
         let root = fb::InventoryPage::create(&mut b, &args);
         b.finish_minimal(root);
         let page = flatbuffers::root::<fb::InventoryPage>(b.finished_data()).unwrap();
-        let object = Some(page.members().unwrap().get(1));
+        let object = page.members().unwrap().get(1).ref_();
         if valid {
             let rows = inventory_rows(page).unwrap();
             assert_eq!(2, rows.len());

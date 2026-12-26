@@ -61,9 +61,13 @@ func EncodeModuleConfigExport(config *ModuleConfigT) ([]byte, error) {
 	if config == nil {
 		return nil, errors.New("the module config export carries no configuration")
 	}
+	canonical := Clone(config, GetRootAsModuleConfig)
+	if len(canonical.ExcludedVips) == 0 {
+		canonical.ExcludedVips = nil
+	}
 	return encodeSnapshot(&ExportT{
 		Type:  ExportModuleConfigExport,
-		Value: &ModuleConfigExportT{Config: config},
+		Value: &ModuleConfigExportT{Config: canonical},
 	}), nil
 }
 
@@ -180,4 +184,73 @@ func DecodeServiceExport(body []byte) (string, error) {
 		return "", err
 	}
 	return name, nil
+}
+
+// EncodeVirtualState keeps observations in the publisher's contiguous storage.
+func EncodeVirtualState(service *VirtualServiceT, slots uint32, states []AcceptedRealT) ([]byte, error) {
+	refs := make([]*AcceptedRealT, len(states))
+	for i := range states {
+		refs[i] = &states[i]
+	}
+	return EncodeVirtualServiceExport(service, slots, refs)
+}
+
+func DecodeVirtualState(body []byte) (*VirtualServiceT, uint32, []AcceptedRealT, error) {
+	view, err := DecodeVirtualServiceExport(body)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	states := make([]AcceptedRealT, view.RealStateLength())
+	var row AcceptedReal
+	for i := range states {
+		view.RealState(&row, i)
+		row.UnPackTo(&states[i])
+	}
+	return view.Vs(nil).UnPack(), view.ActualSlots(), states, nil
+}
+
+func CompareRealKeys(a, b *RealKeyT) int {
+	return compareIdentities(a.DestinationAddress, a.Port, nil, b.DestinationAddress, b.Port, nil)
+}
+
+func EncodeServiceState(s *ServiceExportT) ([]byte, error) {
+	if s == nil {
+		return nil, errors.New("missing service")
+	}
+	if err := validateName("name", s.Name); err != nil {
+		return nil, err
+	}
+	if err := s.PolicyRef.Validate(); err != nil {
+		return nil, err
+	}
+	if s.Policy != nil {
+		if err := s.Policy.Validate(); err != nil {
+			return nil, err
+		}
+		if !Equal(s.PolicyRef, s.Policy.PolicyRef) {
+			return nil, errors.New("policy reference mismatch")
+		}
+		if err := validateIdentity("policy_token", s.PolicyToken); err != nil {
+			return nil, err
+		}
+	} else if len(s.PolicyToken) != 0 {
+		return nil, errors.New("unexpected policy token")
+	}
+
+	return encodeSnapshot(&ExportT{Type: ExportServiceExport, Value: Clone(s, GetRootAsServiceExport)}), nil
+}
+
+func DecodeServiceState(body []byte) (*ServiceExportT, error) {
+	table, err := decodeSnapshot(body, ExportServiceExport)
+	if err != nil {
+		return nil, err
+	}
+	var view ServiceExport
+	view.Init(table.Bytes, table.Pos)
+	state := view.UnPack()
+	encoded, err := EncodeServiceState(state)
+	if err != nil || !bytes.Equal(body, encoded) {
+		return nil, errors.New("invalid canonical service export")
+	}
+	return state, nil
 }

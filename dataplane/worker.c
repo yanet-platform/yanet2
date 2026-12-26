@@ -472,6 +472,7 @@ worker_loop_round(struct dataplane_worker *worker) {
 static void *
 worker_thread_start(void *arg) {
 	struct dataplane_worker *worker = (struct dataplane_worker *)arg;
+	pthread_setname_np(pthread_self(), "yanet-worker");
 
 	// Give the thread an lcore id so the pool cache serves it.
 	//

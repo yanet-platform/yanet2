@@ -1,6 +1,7 @@
 package l3b_test
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net"
@@ -14,18 +15,17 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/yanet-platform/xnetip"
 	"golang.org/x/sync/errgroup"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
-	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
-	filterfb "github.com/yanet-platform/yanet2/common/filterfb/v1"
 	"github.com/yanet-platform/yanet2/common/go/filter"
-	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
-	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
+	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
-	l3bfb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bfb/v1"
+	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bfb/v2"
 	moduleshm "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bshm"
 	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
 	"github.com/yanet-platform/yanet2/tests/functional/framework"
@@ -69,6 +69,140 @@ func outerDestination(t *testing.T, harness *nativetest.Dataplane, packet gopack
 	require.NoError(t, err)
 	require.True(t, parsed.IsTunneled)
 	return parsed.DstIP.String()
+}
+
+// Test_L3b_AdmissionAuthority verifies that missing bindings never look like
+// an unclaimed VIP and that incomplete Echo headers fail before VIP lookup.
+func Test_L3b_AdmissionAuthority(t *testing.T) {
+	harness, owner := setupL3bHarness(t, "port0", "test")
+	wirePipeline(t, harness, owner, "port0", "test")
+	settings := counterServiceConfig()
+	settings.SchedulerFlags = objectshm.SchedulerCounter
+	active, activeTable := newVirtualService(t, owner, "active", settings)
+	require.NoError(t, active.Publish())
+	settings.RealServers = nil
+	service, table := newVirtualService(t, owner, "svc", settings)
+	require.NoError(t, service.Publish())
+	const vip = "192.168.1.1"
+	rule := func(address, name string) moduleshm.DestinationFilterRule {
+		binding := moduleshm.DestinationFilterRule{VIP: netip.MustParseAddr(address), VirtualService: name}
+		if binding.VIP.Is4() {
+			binding.Net4s = []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4(address + "/32")}
+			binding.ProtoRanges = filter.ProtoRanges{filter.NewProtoRange(1, filter.ExactSubtype(8)), filter.NewProtoRange(6, filter.AnySubtype())}
+		} else {
+			binding.Net6s = []xnetip.BiContiguous{xnetip.MustParseBiContiguous(address + "/128")}
+			binding.ProtoRanges = filter.ProtoRanges{filter.NewProtoRange(58, filter.ExactSubtype(128))}
+		}
+		return binding
+	}
+	rules := []moduleshm.DestinationFilterRule{
+		rule(vip, "svc"), rule("192.168.1.3", "active"), rule("224.0.0.1", "svc"),
+		rule("2001:db8::3", "active"), rule("2001:db8::4", "svc"), rule("ff02::1", "svc"),
+	}
+	rules[0].ProtoRanges = append(rules[0].ProtoRanges, filter.NewProtoRange(17, filter.AnySubtype()))
+	module := publishClassifyModule(t, owner, "test", rules)
+	config := (*layout.ModuleConfig)(unsafe.Pointer(module.Module()))
+	cursor := (*layout.L3bSessionTableObject)(unsafe.Pointer(table.Object())).WorkerCursors.Get()
+	*cursor = 41
+	activeCursor := (*layout.L3bSessionTableObject)(unsafe.Pointer(activeTable.Object())).WorkerCursors.Get()
+	*activeCursor = 23
+	metrics := append(moduleshm.ReasonNames(config), "echo_replied")
+	for _, binding := range rules {
+		metrics = append(metrics, moduleshm.EchoCounter(binding.VIP.AsSlice()))
+	}
+	check := func(t *testing.T, reason string, frame []byte) {
+		t.Helper()
+		before := make(map[string][2]uint64, len(metrics))
+		for _, metric := range metrics {
+			before[metric] = moduleCounter(t, harness.Instance(), metric)
+		}
+		result, err := harness.Round(0, 0, frame)
+		require.NoError(t, err)
+		require.Empty(t, result.Output)
+		require.Equal(t, [][]byte{frame}, result.Drop)
+		require.Contains(t, before, reason)
+		for metric, expected := range before {
+			if metric == reason {
+				expected[0]++
+				expected[1] += uint64(len(frame))
+			}
+			require.Equal(t, expected, moduleCounter(t, harness.Instance(), metric), metric)
+		}
+		require.EqualValues(t, 41, *cursor)
+		require.EqualValues(t, 23, *activeCursor)
+		for _, name := range []string{"svc", "active"} {
+			packets, octets := counterOf(t, harness, name, "incoming")
+			require.Zero(t, packets)
+			require.Zero(t, octets)
+		}
+	}
+	echo := func(client, destination string) []byte { return classifyFrame(client, destination, 0, 0, 1, 8, nil) }
+	claimed := echo("10.0.0.1", vip)
+	unclaimed := echo("10.0.0.1", "192.168.1.2")
+	check(t, "echo_vip", echo("0.1.2.3", "224.0.0.1"))
+	check(t, "echo_client", echo("0.1.2.3", vip))
+	check(t, "echo_inactive", claimed)
+	echo6 := func(destination string) []byte { return classifyFrame("2001:db8::1", destination, 0, 0, 58, 128, nil) }
+	check(t, "echo_vip", echo("10.0.0.1", "224.0.0.1"))
+	check(t, "echo_vip", echo6("ff02::1"))
+	for _, frame := range [][]byte{claimed, echo6("2001:db8::4")} {
+		for length := 1; length < 8; length++ {
+			check(t, "malformed_icmp", shortICMPFrame(frame, len(frame)-8, length))
+		}
+	}
+	check(t, "no_match", unclaimed)
+	check(t, "no_match", echo6("2001:db8::2"))
+	check(t, "echo_inactive", echo6("2001:db8::4"))
+	// The native harness runs workers only on demand. Restore each omitted
+	// part before releasing the configuration to its allocator.
+	t.Run("missing descriptor", func(t *testing.T) {
+		bindings := config.Bindings.Get()
+		defer config.Bindings.Set(bindings)
+		config.Bindings.Set(nil)
+		check(t, "acquisition", claimed)
+		check(t, "acquisition", echo6("2001:db8::3"))
+		check(t, "acquisition", unclaimed)
+		check(t, "acquisition", classifyFrame("10.0.0.1", "192.168.1.2", 12345, 80, 6, 2, nil))
+		check(t, "echo_vip", echo("0.1.2.3", "224.0.0.1"))
+	})
+	t.Run("broken transport chain", func(t *testing.T) {
+		binding := config.Bindings.Get()
+		original := *binding
+		defer func() { *binding = original }()
+		binding.PortPresent, binding.Port = 1, 80
+		for _, protocol := range []byte{6, 17} {
+			match := classifyFrame("10.0.0.1", vip, 12345, 80, protocol, 2, nil)
+			miss := classifyFrame("10.0.0.1", vip, 12345, 81, protocol, 2, nil)
+			binding.Next = original.Next
+			check(t, "no_match", miss)
+			for _, next := range []uint32{0, config.DestinationFilterRuleCount, 1} {
+				binding.Next = next
+				check(t, "acquisition", miss)
+				check(t, "acquisition", match)
+			}
+		}
+		binding.Next = 1
+		check(t, "acquisition", claimed)
+	})
+	t.Run("missing VIP groups", func(t *testing.T) {
+		groups := config.EchoGroups.Get()
+		defer config.EchoGroups.Set(groups)
+		config.EchoGroups.Set(nil)
+		check(t, "acquisition", unclaimed)
+		check(t, "acquisition", claimed)
+	})
+	t.Run("invalid echo counter", func(t *testing.T) {
+		group := config.EchoGroups.Get()
+		index := group.Replied
+		defer func() { group.Replied = index }()
+		group.Replied = config.CpModule.CounterRegistry.Count
+		check(t, "acquisition", claimed)
+	})
+	check(t, "echo_inactive", claimed)
+	sessions, _ := readEchoSessions(t, service)
+	require.Empty(t, sessions)
+	sessions, _ = readEchoSessions(t, active)
+	require.Empty(t, sessions)
 }
 
 // Test_L3bVirtualService_EachAllocationFailurePreservesPublishedState
@@ -169,94 +303,143 @@ func Test_L3bBackend_AllocationFailurePreservesActiveState(t *testing.T) {
 		{name: "one object block", blocks: []uintptr{2048}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			harness, agent := setupL3bHarness(t, "port0", "test")
-			wirePipeline(t, harness, agent, "port0", "test")
-			backend := l3b.NewBackend(agent.Native, agent.Delivery)
-			request := &l3bfb.VirtualServiceT{
-				Name:             "svc",
-				SessionIndexSize: 64,
-				SourceFilterRules: []*l3bfb.SourceFilterRuleT{{
-					Net4s:      []*commonfb.IPv4NetworkT{commonfb.NewIPv4Network(xnetip.MustParseNetwork4("0.0.0.0/0"))},
-					PortRanges: []*filterfb.PortRangeT{{From: 1, To: 65535}},
-				}},
-				RealServers: []*l3bfb.RealServerT{
-					{DestinationAddress: []byte{172, 16, 0, 10}, SourceNetwork: commonfb.NewIPNetwork(xnetip.MustParseNetwork("192.0.2.0/24"))},
-					{DestinationAddress: []byte{172, 16, 0, 11}, SourceNetwork: commonfb.NewIPNetwork(xnetip.MustParseNetwork("192.0.2.0/24"))},
-				},
+			harness, agent := setupL3bHarness(t, "port0", "bootstrap")
+			// The harness bootstrap has no accepted v2 identity.
+			require.NoError(t, cpconfig.DeleteModule(harness.Instance(), "l3b", "bootstrap", agent.Delivery))
+			ctx := t.Context()
+			request := &pb.VirtualServiceT{Name: "svc", Key: &pb.VsKeyT{Vip: []byte{192, 168, 1, 1}, Port: new(uint32(80))}, Scheduler: new(pb.SchedulerHash), MaxSessionSlots: new(uint32(64)), SourceBaseIpv4: []byte{192, 0, 2, 1}, Reals: &pb.RealListT{}}
+			for idx, addr := range []string{"172.16.0.10", "172.16.0.11"} {
+				request.Reals.Members = append(request.Reals.Members, &pb.RealT{Key: &pb.RealKeyT{DestinationAddress: netip.MustParseAddr(addr).AsSlice()}, AssignmentId: make([]byte, 32), InitialWeight: new(uint32(1 - idx))})
 			}
-			require.NoError(t, backend.CreateService(fbtest.Receive(l3bfb.NewCreateServiceRequest(request)).Service(nil)))
-			require.NoError(t, backend.UpdateRealServerWeight("svc", 1, 0))
-			require.NoError(t, backend.UpdateRealServerState("svc", 0, true))
-			require.NoError(t, backend.UpdateRealServerState("svc", 1, true))
-			module := publishModuleConfig(t, agent, "test", "svc")
-			t.Cleanup(func() { _ = module.Free() })
-			instance := harness.Instance()
-			names, err := counterNames(instance, objectCounters("svc"))
+			backend := l3b.NewModulePublisher(agent.Native, agent.Delivery)
+			permit := func(kind pb.Kind, name string) []byte {
+				t.Helper()
+				grant, err := backend.PrepareCreate(ctx, &pb.PrepareCreateRequestT{Kind: new(kind), Name: name})
+				require.NoError(t, err)
+				return grant.Permit
+			}
+			parent, err := backend.CreateService(ctx, &pb.CreateServiceRequestT{PolicyRef: &pb.PolicyRefT{Source: "test", Key: "allow"}, Name: "parent", Permit: permit(pb.KindService, "parent")})
 			require.NoError(t, err)
-			require.Equal(t, []string{"filter_rejected", "icmp_replied", "incoming", "real/0", "real/1", "real_disabled", "ring_empty"}, names)
+			_, err = backend.ApplyServicePolicy(ctx, &pb.ApplyServicePolicyRequestT{Service: &pb.ObjectRefT{Name: "parent", Incarnation: parent.Accepted.Incarnation}, ExpectedToken: parent.Accepted.Token, Policy: &pb.PolicyBindingT{PolicyRef: &pb.PolicyRefT{Source: "test", Key: "allow"}, Revision: "1", Rules: []*aclfb.RuleT{{Kind: aclfb.RuleKindL2, Actions: []*aclfb.ActionT{{Kind: aclfb.ActionKindPass}}}}}})
+			require.NoError(t, err)
+			request.Parent = &pb.ObjectRefT{Name: "parent", Incarnation: parent.Accepted.Incarnation}
+			created, err := backend.CreateVirtualService(ctx, &pb.CreateVirtualServiceRequestT{Vs: request, InitialSessionSlots: new(uint32(64)), Permit: permit(pb.KindVirtualService, "svc")})
+			require.NoError(t, err)
+			ref := &pb.ObjectRefT{Name: "svc", Incarnation: created.Accepted.Incarnation}
+			runtime, err := backend.GetVirtualServiceStatus(ctx, &pb.GetVirtualServiceStatusRequestT{Name: "svc"})
+			require.NoError(t, err)
+
+			update := &pb.UpdateRealServerStateRequestT{Name: "svc", ExpectedToken: created.Accepted.Token}
+			group := &pb.BatchUpdateRealServerStateGroupT{Vs: ref}
+			now, err := objectshm.MonotonicMillis()
+			require.NoError(t, err)
+			for idx, row := range runtime.Page.Reals {
+				update.Targets = append(update.Targets, &pb.SetStateT{Real: row.Real, Enabled: new(true)})
+				input := created.CreatedReals[idx]
+				group.Targets = append(group.Targets, &pb.SetOperationalStateT{Real: input.Real, AssignmentId: input.AssignmentId, ExpectedToken: input.Token, Sequence: 1, Enabled: new(true), ValidUntilMs: new(now + 30000), Weight: &input.Weight})
+			}
+			enabled, err := backend.UpdateRealServerState(ctx, update)
+			require.NoError(t, err)
+			batch, err := backend.BatchUpdateRealServerState(ctx, &pb.BatchUpdateRealServerStateRequestT{Groups: []*pb.BatchUpdateRealServerStateGroupT{group}})
+			require.NoError(t, err)
+			require.Nil(t, batch.Results[0].Error)
+			for _, target := range batch.Results[0].Targets {
+				require.NotEmpty(t, target.Token)
+			}
+			inventory, err := backend.ListVirtualServices(ctx, &pb.ListVirtualServicesRequestT{Parent: request.Parent})
+			require.NoError(t, err)
+			require.Equal(t, ref.Name, inventory.Page.Members[0].Ref.Name)
+			_, err = backend.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequestT{Config: &pb.ModuleConfigT{Name: "test", Services: &pb.ServiceListT{Members: []*pb.ServiceBindingT{{Service: request.Parent, MembershipRevision: inventory.Page.MembershipRevision}}}}, Permit: permit(pb.KindModuleConfig, "test")})
+			require.NoError(t, err)
+			wirePipeline(t, harness, agent, "port0", "test")
+			key := fmt.Sprintf("vs-%x", sha256.Sum256([]byte("svc")))
+			instance := harness.Instance()
+			names, err := counterNames(instance, objectCounters(key))
+			require.NoError(t, err)
+			firstCounter := fmt.Sprintf("real/%x", runtime.Page.Reals[0].Real.Incarnation)
+			secondCounter := fmt.Sprintf("real/%x", runtime.Page.Reals[1].Real.Incarnation)
+			expected := objectshm.ServiceMetrics()
+			for _, counter := range []string{firstCounter, secondCounter} {
+				expected = append(expected, counter)
+				for _, reason := range objectshm.RealMetrics()[1:] {
+					expected = append(expected, counter+"/"+reason)
+				}
+			}
+			require.ElementsMatch(t, expected, names)
 
 			flow := servicePacket(t, 12345)
 			require.Equal(t, "172.16.0.10", outerDestination(t, harness, flow))
-			state := readServiceState(t, agent, "svc")
+			state := readServiceState(t, agent, key)
 			require.Positive(t, state.TableReferences)
-			incoming, err := readCounter(instance, objectCounters("svc"), "incoming")
+			incoming, err := readCounter(instance, objectCounters(key), "incoming")
 			require.NoError(t, err)
 			require.Equal(t, []uint64{1, uint64(len(flow.Data()))}, incoming)
-			real, err := readCounter(instance, objectCounters("svc"), "real/0")
+			real, err := readCounter(instance, objectCounters(key), firstCounter)
 			require.NoError(t, err)
-			require.Equal(t, incoming, real)
-			link, err := readCounter(instance, linkCounter("svc", "test"), "packets")
+			require.Equal(t, []uint64{1, uint64(len(flow.Data()) + 20)}, real)
+			link, err := readCounter(instance, linkCounter(key, "test"), "packets")
 			require.NoError(t, err)
 			require.Equal(t, []uint64{1}, link)
 
-			replacement := *request
-			replacement.IndexMask = 1
-			replacement.SchedulerFlags = objectshm.SchedulerCounter
+			replacement := &pb.UpdateVirtualServiceRequestT{Vs: pb.Clone(request, pb.GetRootAsVirtualService), ExpectedToken: enabled.Accepted.Token}
+			replacement.Vs.Scheduler = new(pb.SchedulerWrr)
+			for _, member := range replacement.Vs.Reals.Members {
+				member.InitialWeight = nil
+			}
+			read := func() *pb.SnapshotPageT {
+				t.Helper()
+				view, err := backend.GetVirtualService(ctx, &pb.GetVirtualServiceRequestT{Name: "svc"})
+				require.NoError(t, err)
+				return view.Page
+			}
+			list := func() []*pb.SessionRecordT {
+				t.Helper()
+				view, err := backend.ListSessions(ctx, &pb.ListSessionsRequestT{Name: "svc"})
+				require.NoError(t, err)
+				require.True(t, view.Page.Complete)
+				return view.Page.Records
+			}
 			for idx := range 3 {
-				accepted, err := backend.GetService("svc")
-				require.NoError(t, err)
-				sessions, next, _, err := backend.ListSessions("svc", 0, 100)
-				require.NoError(t, err)
-				require.Zero(t, next)
-				before := readServiceState(t, agent, "svc")
+				accepted, sessions := read(), list()
+				require.Len(t, sessions, idx+1)
+				before := readServiceState(t, agent, key)
 				capacity := agent.BlockAllocatorFreeSize()
 				restore := nativetest.LeaveOnly(t, &agent.Native.Agent.BlockAllocator, tc.blocks...)
-				err = backend.UpdateService(fbtest.Receive(l3bfb.NewUpdateServiceRequest(&replacement)).Service(nil))
+				_, err = backend.UpdateVirtualService(ctx, replacement)
 				restore()
-				require.ErrorIs(t, err, shmalloc.ErrNoMemory)
+				require.Equal(t, codes.ResourceExhausted, status.Code(err), "%v", err)
 				require.Equal(t, capacity, agent.BlockAllocatorFreeSize())
-				require.Equal(t, before, readServiceState(t, agent, "svc"))
-				view, err := backend.GetService("svc")
+				require.Equal(t, before, readServiceState(t, agent, key))
+				require.True(t, pb.Equal(accepted, read()))
+				members, err := backend.ListVirtualServices(ctx, &pb.ListVirtualServicesRequestT{})
 				require.NoError(t, err)
-				require.Equal(t, accepted, view)
-				require.Equal(t, []string{"svc"}, backend.ListServices())
-				preserved, next, _, err := backend.ListSessions("svc", 0, 100)
-				require.NoError(t, err)
-				require.Zero(t, next)
-				require.Equal(t, sessions, preserved)
+				require.Len(t, members.Page.Members, 1)
+				require.True(t, pb.Equal(ref, members.Page.Members[0].Ref))
+				preserved := list()
+				require.Len(t, preserved, len(sessions))
+				for idx, row := range sessions {
+					require.True(t, pb.Equal(row, preserved[idx]))
+				}
 				require.Equal(t, "172.16.0.10", outerDestination(t, harness, flow))
 				require.Equal(t, "172.16.0.10", outerDestination(t, harness, servicePacket(t, uint16(20000+idx))))
 			}
-			previous := readServiceState(t, agent, "svc")
-			require.NoError(t, backend.UpdateService(fbtest.Receive(l3bfb.NewUpdateServiceRequest(&replacement)).Service(nil)))
-			current := readServiceState(t, agent, "svc")
+			previous := readServiceState(t, agent, key)
+			_, err = backend.UpdateVirtualService(ctx, replacement)
+			require.NoError(t, err)
+			current := readServiceState(t, agent, key)
 			require.NotEqual(t, previous.Service, current.Service)
 			require.Equal(t, previous.Table, current.Table)
 			require.Positive(t, current.TableReferences)
 			require.Equal(t, previous.Counters, current.Counters)
-			view, err := backend.GetService("svc")
+			view, _, states, err := pb.DecodeVirtualState(read().Chunk)
 			require.NoError(t, err)
-			response := fbtest.Receive(view).UnPack()
-			require.EqualValues(t, 1, response.IndexMask)
-			require.Zero(t, response.RealServers[1].Weight)
+			require.Equal(t, pb.SchedulerWrr, pb.Value(view.Scheduler))
+			require.Zero(t, states[1].ConfiguredWeight)
 			require.Equal(t, "172.16.0.10", outerDestination(t, harness, flow))
 			require.Equal(t, "172.16.0.10", outerDestination(t, harness, servicePacket(t, 54321)))
-			sessions, next, _, err := backend.ListSessions("svc", 0, 100)
-			require.NoError(t, err)
-			require.Zero(t, next)
-			pins := map[uint16]string{}
-			for _, session := range sessions {
-				pins[session.SourcePort] = session.RealAddress.String()
+			pins := map[uint32]string{}
+			for _, session := range list() {
+				pins[pb.Value(session.Key.ClientPort)] = net.IP(session.Real.Key.DestinationAddress).String()
 			}
 			require.Equal(t, "172.16.0.10", pins[12345])
 			require.Equal(t, "172.16.0.10", pins[54321])
@@ -307,7 +490,7 @@ func Test_L3bModuleConfig_UpdateProtectsLinkedServiceLookup(t *testing.T) {
 				require.Equal(t, links[0], links[2], "rules naming one service share its link")
 				require.NotEqual(t, links[0], links[1])
 			}
-			require.NoError(t, moduleshm.Free(module))
+			require.NoError(t, moduleshm.Free(agent.Native.Instance, module))
 			require.NoError(t, agent.DeleteObject(objectshm.VirtualServiceObjectType, "other"))
 		})
 	}
@@ -338,7 +521,7 @@ func Test_L3bModuleConfig_UpdateDuringOtherAgentPublication(t *testing.T) {
 			config := (*layout.ModuleConfig)(unsafe.Pointer(module))
 			ids := unsafe.Slice(config.RuleLinkCounterIds.Get(), 2)
 			lost := ids[0] == layout.CounterInvalid || ids[0] != ids[1]
-			err = moduleshm.Free(module)
+			err = moduleshm.Free(updatingAgent.Native.Instance, module)
 			if lost {
 				return fmt.Errorf("a rule lost the counter of the published service: %v", ids)
 			}

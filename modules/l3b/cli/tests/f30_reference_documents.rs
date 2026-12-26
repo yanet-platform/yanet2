@@ -9,10 +9,7 @@ use core::time::Duration;
 use std::{fs, sync::Arc};
 
 use flatbuffers::FlatBufferBuilder;
-use netip as _;
-use rules as _;
 use support::{Page, fb, finish, hex, object, real};
-use tabled as _;
 use tokio::{process::Command, time::timeout};
 use tonic::transport::{Server, server::TcpIncoming};
 
@@ -76,21 +73,33 @@ c0 00 02 0a 00 00 00 00 03 00 00 00 76 73 30 00
 /// Bindings retain the order of the two virtual services.
 const MODULE_CONFIG_EXPORT: &str = "\
 0c 00 00 00 08 00 0c 00 0b 00 04 00 08 00 00 00
-08 00 00 00 00 00 00 02 ea ff ff ff 04 00 00 00
-bc ff ff ff 10 00 00 00 60 00 00 00 00 00 06 00
-08 00 04 00 06 00 00 00 04 00 00 00 02 00 00 00
-2c 00 00 00 04 00 00 00 e4 ff ff ff 08 00 00 00
-0c 00 00 00 02 00 00 00 02 02 00 00 03 00 00 00
-76 73 31 00 08 00 0c 00 08 00 04 00 08 00 00 00
+08 00 00 00 00 00 00 02 8e ff ff ff 10 00 00 00
+0c 00 10 00 0c 00 08 00 00 00 04 00 0c 00 00 00
+0c 00 00 00 5c 00 00 00 d4 00 00 00 b2 ff ff ff
+04 00 00 00 02 00 00 00 24 00 00 00 04 00 00 00
+68 ff ff ff 08 00 00 00 0c 00 00 00 02 00 00 00
+02 02 00 00 03 00 00 00 76 73 31 00 84 ff ff ff
 08 00 00 00 0c 00 00 00 01 00 00 00 01 00 00 00
-03 00 00 00 76 73 30 00 03 00 00 00 6d 63 30 00
+03 00 00 00 76 73 30 00 00 00 06 00 08 00 04 00
+06 00 00 00 04 00 00 00 02 00 00 00 38 00 00 00
+04 00 00 00 bc ff ff ff 08 00 00 00 0c 00 00 00
+01 00 00 00 03 00 00 00 d0 ff ff ff 08 00 00 00
+0c 00 00 00 02 00 00 00 02 02 00 00 03 00 00 00
+76 73 31 00 ec ff ff ff 08 00 00 00 14 00 00 00
+01 00 00 00 03 00 00 00 08 00 0c 00 08 00 04 00
+08 00 00 00 08 00 00 00 0c 00 00 00 01 00 00 00
+01 00 00 00 03 00 00 00 76 73 30 00 03 00 00 00
+6d 63 30 00
 ";
 
-/// A service snapshot carries only the name.
+/// A service snapshot binds a name to its policy reference.
 const SERVICE_EXPORT: &str = "\
-0c 00 00 00 08 00 0a 00 09 00 04 00 08 00 00 00
-0c 00 00 00 00 03 06 00 08 00 04 00 06 00 00 00
-04 00 00 00 04 00 00 00 73 76 63 30 00 00 00 00
+0c 00 00 00 08 00 0c 00 0b 00 04 00 08 00 00 00
+08 00 00 00 00 00 00 03 f4 ff ff ff 10 00 00 00
+2c 00 00 00 08 00 0c 00 08 00 04 00 08 00 00 00
+08 00 00 00 10 00 00 00 04 00 00 00 73 76 63 30
+00 00 00 00 03 00 00 00 73 6c 62 00 04 00 00 00
+73 76 63 30 00 00 00 00
 ";
 
 #[derive(Clone)]
@@ -142,6 +151,8 @@ fn vs_export(states: &[Observation]) -> Vec<u8> {
             &fb::RealArgs {
                 key: Some(key),
                 initial_weight: Some(item.weight),
+                assignment_id: None,
+                initial_admin_enabled: None,
                 metadata: None,
             },
         )

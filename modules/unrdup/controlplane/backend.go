@@ -1,22 +1,21 @@
 package unrdup
 
 import (
-	"fmt"
+	"golang.org/x/sync/semaphore"
 
-	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
-	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupconfig"
-	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupshm"
 )
 
 // moduleType identifies the unrdup module to the shared-memory agent.
 const moduleType = "unrdup"
 
-// backend is the real Backend implementation backed by shared memory,
-// which it builds and publishes without cgo.
+// backend publishes revisioned projections in shared memory without cgo.
 type backend struct {
+	writer  *semaphore.Weighted
+	retired []*layout.CpModule
+	History map[[32]byte]SavedBalance
 	agent   *agent.Agent
 	options []cpconfig.UpdateOption
 }
@@ -29,54 +28,8 @@ type backend struct {
 func NewBackend(owner *agent.Agent, options ...cpconfig.UpdateOption) *backend {
 	return &backend{
 		agent:   owner,
+		writer:  semaphore.NewWeighted(1),
+		History: map[[32]byte]SavedBalance{},
 		options: options,
 	}
-}
-
-func (m *backend) Update(name string, payload *unrdupconfig.Config) (crud.Handle, error) {
-	module, err := unrdupshm.NewConfig(m.agent, name, *payload)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create module config: %w", err)
-	}
-	handle := &moduleHandle{module: module}
-
-	err = cpconfig.UpdateModules(m.agent.Instance, []*layout.CpModule{module}, m.options...)
-	if err != nil {
-		err = fmt.Errorf("failed to publish module config: %w", err)
-		if freeErr := handle.Free(); freeErr != nil {
-			return nil, fmt.Errorf("%w; also failed to free the abandoned config: %w", err, freeErr)
-		}
-		return nil, err
-	}
-
-	return handle, nil
-}
-
-func (m *backend) Delete(name string) error {
-	if err := cpconfig.DeleteModule(m.agent.Instance, moduleType, name, m.options...); err != nil {
-		return fmt.Errorf("failed to delete module config type %q name %q: %w", moduleType, name, err)
-	}
-	return nil
-}
-
-// moduleHandle owns an unrdup configuration the backend built until its
-// free succeeds.
-type moduleHandle struct {
-	module *layout.CpModule
-}
-
-// Free frees the configuration once no generation holds it.
-//
-// A refused free reports the configuration as still referenced and
-// leaves the handle usable for a retry. Repeated calls after a success
-// do nothing.
-func (m *moduleHandle) Free() error {
-	if m.module == nil {
-		return nil
-	}
-	if err := unrdupshm.FreeConfig(m.module); err != nil {
-		return fmt.Errorf("failed to free module config: %w", err)
-	}
-	m.module = nil
-	return nil
 }

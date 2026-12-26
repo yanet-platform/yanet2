@@ -21,11 +21,11 @@ func address(value string) *commonfb.IPAddressT {
 // wireConfig serves one VIP at the upper port limit from an IPv4 source.
 func wireConfig() *unrdupfb.ConfigT {
 	return &unrdupfb.ConfigT{
-		SourceV4: commonfb.NewIPv4Network(xnetip.MustParseNetwork4("10.0.0.0/30")),
+		SourceV4: commonfb.NewIPv4Network(xnetip.MustParseNetwork4("10.0.0.1/32")),
 		Services: []*unrdupfb.ServiceT{{
-			Vip:       address("192.0.2.1"),
+			ModuleIncarnation: append([]byte{1}, make([]byte, 31)...), Ingress: "port0", FanoutRate: 1, FanoutBurst: 2, Locals: []*commonfb.IPAddressT{}, Vip: address("192.0.2.1"),
 			Peers:     []*commonfb.IPAddressT{address("10.0.0.10")},
-			Endpoints: []*unrdupfb.EndpointT{{Port: 65535, Protocol: unrdupfb.ProtocolPROTOCOL_TCP}},
+			Endpoints: []*unrdupfb.EndpointT{{VsIncarnation: append([]byte{2}, make([]byte, 31)...), Port: 65535, Protocol: unrdupfb.ProtocolPROTOCOL_TCP}},
 		}},
 	}
 }
@@ -52,23 +52,23 @@ func Test_ReadConfig_Endpoints(t *testing.T) {
 		{"duplicate transport", 65535, tcp, "", "endpoints[1]: endpoint 65535 is listed twice"},
 		{"both transports in one service", 65535, udp, "", ""},
 		{"same endpoint in two services", 65535, tcp, "192.0.2.1", "already served"},
-		{"other transport after unmapping", 65535, udp, "::ffff:192.0.2.1", "already served"},
+		{"mapped VIP", 65535, udp, "::ffff:192.0.2.1", "IPv4-mapped"},
 		{"same VIP on another port", 1, tcp, "192.0.2.1", ""},
 		{"same port on another VIP", 65535, udp, "2001:db8::1", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			config := wireConfig()
-			endpoint := &unrdupfb.EndpointT{Port: tc.port, Protocol: tc.protocol}
+			endpoint := &unrdupfb.EndpointT{VsIncarnation: append([]byte{2}, make([]byte, 31)...), Port: tc.port, Protocol: tc.protocol}
 			if tc.otherVIP == "" {
 				service := config.Services[0]
 				service.Endpoints = append(service.Endpoints, endpoint)
 			} else {
 				config.Services = append(config.Services, &unrdupfb.ServiceT{
-					Vip: address(tc.otherVIP), Peers: config.Services[0].Peers,
+					ModuleIncarnation: append([]byte{1}, make([]byte, 31)...), Ingress: "port0", FanoutRate: 1, FanoutBurst: 2, Locals: []*commonfb.IPAddressT{}, Vip: address(tc.otherVIP), Peers: config.Services[0].Peers,
 					Endpoints: []*unrdupfb.EndpointT{endpoint},
 				})
 			}
-			request := fbtest.Receive(unrdupfb.NewUpdateConfigRequest("test", config))
+			request := fbtest.Receive(unrdupfb.NewUpdateConfigRequest("test", config, nil))
 			settings, err := unrdupfb.ReadConfig(request.Config(nil))
 			if tc.problem != "" {
 				require.ErrorContains(t, err, tc.problem)
@@ -92,21 +92,25 @@ func Test_ReadConfig_Addresses(t *testing.T) {
 		{"missing VIP", func(service *unrdupfb.ServiceT) { service.Vip = nil }, "vip:"},
 		{"VIP with three octets", func(service *unrdupfb.ServiceT) { service.Vip.Addr = service.Vip.Addr[:3] }, "vip: invalid IP address length"},
 		{"unspecified VIP", func(service *unrdupfb.ServiceT) { service.Vip = address("::") }, "vip must not be unspecified"},
-		{"missing peers", func(service *unrdupfb.ServiceT) { service.Peers = nil }, "at least one peer"},
+		{"missing peers", func(service *unrdupfb.ServiceT) { service.Peers = nil }, "peers are required"},
 		{"missing endpoints", func(service *unrdupfb.ServiceT) { service.Endpoints = nil }, "at least one endpoint"},
 		{"peer without octets", func(service *unrdupfb.ServiceT) { service.Peers[0].Addr = nil }, "peers[0]: invalid IP address length"},
 		{"unspecified peer", func(service *unrdupfb.ServiceT) { service.Peers[0] = address("::ffff:0.0.0.0") }, "peers[0]: address must not be unspecified"},
 		{"peer repeated after unmapping", func(service *unrdupfb.ServiceT) {
 			service.Peers = append(service.Peers, address("::ffff:10.0.0.10"))
-		}, "peers[1]: peer 10.0.0.10 is listed twice"},
-		{"IPv6 peer missing its source", func(service *unrdupfb.ServiceT) { service.Peers[0] = address("2001:db8::1") }, "needs source_v6"},
+		}, "peers[1]: address must not be unspecified or IPv4-mapped"},
+		{"IPv6 peer missing its source", func(service *unrdupfb.ServiceT) { service.Peers[0] = address("2001:db8::1") }, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			config := wireConfig()
 			tc.change(config.Services[0])
-			request := fbtest.Receive(unrdupfb.NewUpdateConfigRequest("test", config))
+			request := fbtest.Receive(unrdupfb.NewUpdateConfigRequest("test", config, nil))
 			_, err := unrdupfb.ReadConfig(request.Config(nil))
-			require.ErrorContains(t, err, tc.problem)
+			if tc.problem == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.problem)
+			}
 		})
 	}
 }
@@ -117,7 +121,7 @@ func Test_ReadConfig_Sources(t *testing.T) {
 	for _, tc := range []struct {
 		name, source4, source6, problem string
 	}{
-		{"missing IPv4 source", "", "", "needs source_v4"},
+		{"missing IPv4 source", "", "", ""},
 		{"unspecified IPv4", "0.0.0.0/32", "", "source_v4"},
 		{"zero IPv4 mask", "10.0.0.1/0", "", "source_v4"},
 		{"scattered IPv4 mask", "10.0.0.1/255.0.255.0", "", "contiguous"},
@@ -134,8 +138,13 @@ func Test_ReadConfig_Sources(t *testing.T) {
 			if tc.source6 != "" {
 				config.SourceV6 = commonfb.NewIPv6Network(xnetip.MustParseNetwork6(tc.source6))
 			}
-			request := fbtest.Receive(unrdupfb.NewUpdateConfigRequest("test", config))
-			_, err := unrdupfb.ReadConfig(request.Config(nil))
+			request := fbtest.Receive(unrdupfb.NewUpdateConfigRequest("test", config, nil))
+			settings, err := unrdupfb.ReadConfig(request.Config(nil))
+			if tc.problem == "" {
+				require.NoError(t, err)
+				require.True(t, settings.SourceV4.Addr().IsUnspecified())
+				return
+			}
 			require.ErrorContains(t, err, tc.problem)
 		})
 	}
@@ -146,7 +155,7 @@ func Test_ReadConfig_Sources(t *testing.T) {
 func Test_ReadConfig_SharedVectors(t *testing.T) {
 	builder := flatbuffers.NewBuilder(0)
 	service := wireConfig().Services[0].Pack(builder)
-	offsets := make([]flatbuffers.UOffsetT, 64)
+	offsets := make([]flatbuffers.UOffsetT, 128)
 	for idx := range offsets {
 		offsets[idx] = service
 	}

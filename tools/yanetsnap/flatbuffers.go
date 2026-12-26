@@ -298,7 +298,7 @@ func (m mirrorConfig) Equal(other BinaryConfig) bool {
 type unrdupModule struct{}
 
 func (m unrdupModule) Show(ctx context.Context, connection grpc.ClientConnInterface, name string) ([]byte, error) {
-	response, err := unrdupfb.NewUnrdupServiceClient(connection).ShowConfig(ctx, unrdupfb.NewShowConfigRequest(name))
+	response, err := unrdupfb.NewUnrdupServiceClient(connection).ShowConfig(ctx, unrdupfb.NewShowConfigRequest(name, true))
 	if err != nil {
 		return nil, err
 	}
@@ -308,7 +308,9 @@ func (m unrdupModule) Show(ctx context.Context, connection grpc.ClientConnInterf
 	if string(response.Name()) != name {
 		return nil, fmt.Errorf("received unrdup %q, expected %q", response.Name(), name)
 	}
-	return response.Table().Bytes, nil
+	builder := flatbuffers.NewBuilder(256)
+	builder.Finish((&unrdupfb.UpdateConfigRequestT{Name: name, Config: response.Config(nil).UnPack()}).Pack(builder))
+	return builder.FinishedBytes(), nil
 }
 
 func (m unrdupModule) Load(name string, data []byte) (BinaryConfig, error) {

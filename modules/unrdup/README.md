@@ -2,41 +2,50 @@
 
 ## Configuration
 
-Save the complete configuration in `edge.yaml`. Each service needs a VIP,
-at least one peer and at least one endpoint. Set a source network for
-each address family used by the peers.
+Save the complete configuration in `edge.yaml`. Replace the example ingress
+with a configured device and the two example incarnations with the current
+L3B module and virtual service IDs (64 hexadecimal digits each).
 
 ```yaml
-source_v4: 10.0.0.0/30
-source_v6: "2001:db8:a::/96"
+source_v4: 10.0.0.1/32
 services:
   - vip: 192.0.2.1
-    peers: [10.0.0.10, "2001:db8:b::11"]
+    module_incarnation: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    ingress: port0
+    locals: [10.0.0.1]
+    peers: [10.0.0.10]
+    fanout_rate: 3
+    fanout_burst: 2
     endpoints:
-      - {port: 443, proto: tcp}
-      - {port: 443, proto: udp}
+      - port: 443
+        proto: tcp
+        vs_incarnation: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
 ```
 
-Pass the configuration name separately. The YAML returned by `show`
-can be fed back to `update`.
+Pass the configuration name separately. Omit the revision only when
+creating a configuration. For replacement or deletion, use the revision
+from `show` as `$revision`. Use `show --config-only` to save reusable YAML.
 
 ```sh
 ync unrdup update --name edge edge.yaml
 ync unrdup show --name edge
+ync unrdup show --name edge --config-only > saved.yaml
+ync unrdup update --name edge --expected-revision "$revision" saved.yaml
 ```
 
-The control plane masks host bits in source networks and converts
-IPv4-mapped VIPs and peers to IPv4. Peers must be unique within each
-service. One service owns each VIP and port pair. It can serve both TCP
-and UDP on that port, each once. Valid ports range from 1 through 65535.
+Use a single source address per family (`/32` or `/128`). Omit a source
+to disable fanout for that family. Use native IPv4 or IPv6 addresses,
+not IPv4-mapped IPv6. Both `locals` and `peers` are required and may be
+empty. Set a positive rate and burst. The burst must cover all distinct
+nonlocal peers. One service owns each VIP and port pair. It can serve both
+TCP and UDP on that port, each once. Ports range from 1 through 65535.
 Sending `{}` clears the services and sources. A failed replacement leaves
 the previous configuration in effect.
 
-The CLI reports endpoints in JSON as `{"port":443,"protocol":1}` for TCP
-and `{"port":443,"protocol":2}` for UDP. The generic operator accepts the
+The generic operator takes the name from its entry. Use the FlatBuffers
 [update request](controlplane/unrdupfb/v1/unrdup.fbs) with a top-level
-`config` field, IP address strings and `protocol: PROTOCOL_TCP` or
-`protocol: PROTOCOL_UDP`. It takes the name from the operator entry.
+`config` field, 32-byte arrays for incarnations, IP address strings and
+`protocol: PROTOCOL_TCP` or `protocol: PROTOCOL_UDP`.
 
 ## Control plane
 
