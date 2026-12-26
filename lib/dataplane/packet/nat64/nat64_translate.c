@@ -183,16 +183,15 @@ nat64_v6_pseudo_words(
 /**
  * @brief Carries a transport checksum over to the other IP version
  *
- * The incremental update of RFC 1624 over the words that changed: the
- * pseudo-header, and for an ICMP message its type word and length as well.
- * The transport data takes no part, which is what makes the update right
- * for a first fragment: its checksum covers a datagram the translator does
- * not hold, and neither would a sum over the fragment.
+ * The incremental update of RFC 1624 over the words that changed, in wire
+ * order; the transport data takes no part, as a fragment's checksum covers
+ * a datagram the translator does not hold. A zero checksum is carried like
+ * any other: a UDP one the sender omitted never reaches here.
  *
  * @param cksum Checksum the sender stored in the transport header
  * @param old_words Sum of the words dropped from the checksum
  * @param new_words Sum of the words added in their place
- * @return Checksum to store in the transport header
+ * @return The checksum to store, all ones where carried to zero
  */
 static uint16_t
 nat64_carry_pseudo_cksum(
@@ -201,8 +200,9 @@ nat64_carry_pseudo_cksum(
 	uint32_t sum = (~(uint32_t)cksum & 0xffff) +
 		       (~__rte_raw_cksum_reduce(old_words) & 0xffff) +
 		       __rte_raw_cksum_reduce(new_words);
+	uint16_t carried = (uint16_t)~__rte_raw_cksum_reduce(sum);
 
-	return (uint16_t)~__rte_raw_cksum_reduce(sum);
+	return carried ? carried : 0xffff;
 }
 
 /**
@@ -1110,8 +1110,7 @@ icmp_v6_to_v4(
 				// none of, and across the change of type. An
 				// ICMPv6 pseudo-header counts the length of its
 				// message, where the one of UDP or TCP holds a
-				// length that stays and cancels out. A computed
-				// zero is transmitted as all ones.
+				// length that stays and cancels out.
 				struct yanet_icmp_hdr *embedded_icmp4 =
 					(struct yanet_icmp_hdr *)embedded_icmp6;
 
@@ -1124,9 +1123,6 @@ icmp_v6_to_v4(
 						),
 					*(const rte_be16_t *)embedded_icmp4
 				);
-				if (embedded_icmp4->icmp_cksum == 0) {
-					embedded_icmp4->icmp_cksum = 0xffff;
-				}
 				break;
 			}
 			case IPPROTO_UDP: {
@@ -1175,11 +1171,6 @@ icmp_v6_to_v4(
 								new_ipv4_payload_header
 							)
 						);
-					// RFC768: a computed zero is
-					// transmitted as all ones
-					if (udp_hdr->dgram_cksum == 0) {
-						udp_hdr->dgram_cksum = 0xffff;
-					}
 				}
 				break;
 			}
@@ -2721,12 +2712,6 @@ icmp_v4_to_v6(
 							quoted_old_words,
 							quoted_new_words
 						);
-					// RFC768: a computed zero is
-					// transmitted as all ones
-					if (udp_header->dgram_cksum == 0) {
-						udp_header->dgram_cksum =
-							0xffff;
-					}
 				}
 				break;
 			}
@@ -3051,10 +3036,6 @@ nat64_translate_v6_to_v4(
 				old_words,
 				nat64_v4_pseudo_words(new_ipv4_header)
 			);
-			// RFC768: a computed zero is transmitted as all ones
-			if (udp_hdr->dgram_cksum == 0) {
-				udp_hdr->dgram_cksum = 0xffff;
-			}
 		} else {
 			// A first fragment without a UDP checksum is dropped
 			//
@@ -3420,11 +3401,6 @@ nat64_translate_v4_to_v6(
 							transport_proto
 						)
 					);
-				// RFC768: a computed zero is transmitted as all
-				// ones
-				if (udp_header->dgram_cksum == 0) {
-					udp_header->dgram_cksum = 0xffff;
-				}
 			} else {
 				// Recalculate UDP checksum for IPv6
 				udp_header->dgram_cksum = 0;

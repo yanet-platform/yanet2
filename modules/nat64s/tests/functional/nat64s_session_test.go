@@ -97,8 +97,8 @@ func Test_NAT64s_Config_WithoutStateLinkDropsEveryPacket(t *testing.T) {
 // Test_NAT64s_Translation_UsesThePrefixOfTheDestination verifies that a
 // session translates under the prefix its destination sits under.
 //
-// Its lan entry records that prefix, and the remote's answer returns to the
-// client under it.
+// Its lan entry records that prefix, and the remote's answer and an error
+// about the flow return to the client under it.
 func Test_NAT64s_Translation_UsesThePrefixOfTheDestination(t *testing.T) {
 	config := sessionConfig()
 	config.Prefixes = append(config.Prefixes, prefixNetwork(otherNat64Prefix))
@@ -117,6 +117,15 @@ func Test_NAT64s_Translation_UsesThePrefixOfTheDestination(t *testing.T) {
 	require.Equal(t, remoteUnderOther, source, "the answer returns under the prefix the session left by")
 	require.Equal(t, client, destination)
 	require.Equal(t, clientPort, destinationPort)
+
+	// The remote's error about the client's datagram to it comes back
+	// under the same prefix.
+	pool := netip.MustParseAddr(poolAddress)
+	remote := netip.MustParseAddr(remoteAddress)
+	aboutFlow := quotedPacket(t, pool, remote, layers.IPProtocolUDP,
+		&layers.UDP{SrcPort: layers.UDPPort(clientPort), DstPort: layers.UDPPort(remotePort)})
+	from, _ := addressesOf(t, oneOutput(t, nat64s.wanRound(t, v4ErrorFrame(t, remote, pool, uint8(layers.ICMPv4TypeDestinationUnreachable), v4PortUnreachable, [4]byte{}, aboutFlow))))
+	require.Equal(t, remoteUnderOther, from, "the error returns under the prefix the session left by")
 }
 
 // Test_NAT64s_Allocation_HashesThePoolAddress verifies that a new session
